@@ -1,0 +1,8 @@
+# 默认：Maintainer 审全部改动。各文字 owner 认领后在下面追加 conformance/corpus/**/<文字>/ 行。
+* @hajisensai
+
+# 公共契约与治理只由 Maintainer 批准
+/crates/fl_tree/ @hajisensai
+/GOVERNANCE.md @hajisensai
+/conformance/divergences.toml @hajisensai
+/conformance/matrix.toml @hajisensai

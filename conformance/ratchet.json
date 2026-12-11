@@ -1,0 +1,188 @@
+{
+  "cells": {
+    "arabic/bidi": {
+      "pass": 0,
+      "total": 0
+    },
+    "arabic/joining": {
+      "pass": 0,
+      "total": 0
+    },
+    "arabic/line-break": {
+      "pass": 0,
+      "total": 0
+    },
+    "arabic/marks": {
+      "pass": 0,
+      "total": 0
+    },
+    "arabic/numerals": {
+      "pass": 0,
+      "total": 0
+    },
+    "arabic/text-align-justify": {
+      "pass": 0,
+      "total": 0
+    },
+    "cyrillic/combining-marks": {
+      "pass": 0,
+      "total": 0
+    },
+    "cyrillic/hyphens": {
+      "pass": 0,
+      "total": 0
+    },
+    "cyrillic/line-break": {
+      "pass": 0,
+      "total": 0
+    },
+    "cyrillic/text-decoration": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-simplified/font-fallback": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-simplified/horizontal": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-simplified/kinsoku": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-simplified/punctuation-trim": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-simplified/ruby": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-simplified/vertical": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-traditional/font-fallback": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-traditional/horizontal": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-traditional/kinsoku": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-traditional/punctuation-centered": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-traditional/ruby": {
+      "pass": 0,
+      "total": 0
+    },
+    "han-traditional/vertical": {
+      "pass": 0,
+      "total": 0
+    },
+    "hangul/font-fallback": {
+      "pass": 0,
+      "total": 0
+    },
+    "hangul/horizontal": {
+      "pass": 0,
+      "total": 0
+    },
+    "hangul/line-break": {
+      "pass": 0,
+      "total": 0
+    },
+    "hangul/vertical": {
+      "pass": 0,
+      "total": 0
+    },
+    "hangul/word-break-keep-all": {
+      "pass": 0,
+      "total": 0
+    },
+    "japanese/emphasis-marks": {
+      "pass": 0,
+      "total": 0
+    },
+    "japanese/font-fallback": {
+      "pass": 0,
+      "total": 0
+    },
+    "japanese/horizontal": {
+      "pass": 0,
+      "total": 0
+    },
+    "japanese/kinsoku": {
+      "pass": 0,
+      "total": 0
+    },
+    "japanese/punctuation-trim": {
+      "pass": 0,
+      "total": 0
+    },
+    "japanese/ruby": {
+      "pass": 0,
+      "total": 0
+    },
+    "japanese/tate-chu-yoko": {
+      "pass": 0,
+      "total": 0
+    },
+    "japanese/vertical": {
+      "pass": 0,
+      "total": 0
+    },
+    "japanese/vertical-ruby": {
+      "pass": 0,
+      "total": 0
+    },
+    "latin/combining-marks": {
+      "pass": 0,
+      "total": 0
+    },
+    "latin/hyphens": {
+      "pass": 0,
+      "total": 0
+    },
+    "latin/letter-word-spacing": {
+      "pass": 0,
+      "total": 0
+    },
+    "latin/line-break": {
+      "pass": 0,
+      "total": 0
+    },
+    "latin/text-align-justify": {
+      "pass": 0,
+      "total": 0
+    },
+    "latin/text-decoration": {
+      "pass": 0,
+      "total": 0
+    },
+    "latin/text-transform": {
+      "pass": 0,
+      "total": 0
+    },
+    "thai/dictionary-line-break": {
+      "pass": 0,
+      "total": 0
+    },
+    "thai/marks": {
+      "pass": 0,
+      "total": 0
+    },
+    "thai/text-align-justify": {
+      "pass": 0,
+      "total": 0
+    }
+  }
+}

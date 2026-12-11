@@ -1,0 +1,19 @@
+# Fushi 界面语言清单，来源：hajisensai/Fushi 仓库 fushi/i18n_src/_misc/<语言>.json 的文件名。
+# Fushi 新增界面语言时同步这里；scripts.toml 没接上就 CI 红。
+ar
+de
+en
+es
+fr
+id
+it
+ja
+ko
+nl
+pt-BR
+ru
+th
+tr
+vi
+zh-CN
+zh-HK

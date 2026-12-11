@@ -1,0 +1,21 @@
+/* 对照字体（文件由 fetch_fonts.mjs 下载到 files/，按 fonts.json 校验 sha256）。
+ * 每个文字一个字体栈：主字体 + 锁定的拉丁 / 汉字后备。不写通用族（serif 等），
+ * 落到系统字体会被 extract.mjs 判失败。 */
+@font-face { font-family: "FL Noto Serif"; src: url("files/NotoSerif.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Naskh Arabic"; src: url("files/NotoNaskhArabic.ttf"); font-weight: 400 700; }
+@font-face { font-family: "FL Noto Sans Thai"; src: url("files/NotoSansThai.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans JP"; src: url("files/NotoSansJP.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans SC"; src: url("files/NotoSansSC.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans HK"; src: url("files/NotoSansHK.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans KR"; src: url("files/NotoSansKR.ttf"); font-weight: 100 900; }
+
+:root {
+  --fl-font-latin: "FL Noto Serif";
+  --fl-font-cyrillic: "FL Noto Serif";
+  --fl-font-arabic: "FL Noto Naskh Arabic", "FL Noto Serif";
+  --fl-font-thai: "FL Noto Sans Thai", "FL Noto Serif";
+  --fl-font-japanese: "FL Noto Sans JP", "FL Noto Serif";
+  --fl-font-han-simplified: "FL Noto Sans SC", "FL Noto Serif";
+  --fl-font-han-traditional: "FL Noto Sans HK", "FL Noto Serif";
+  --fl-font-hangul: "FL Noto Sans KR", "FL Noto Sans JP", "FL Noto Serif";
+}

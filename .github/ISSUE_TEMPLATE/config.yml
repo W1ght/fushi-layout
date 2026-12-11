@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Fushi app 本身的问题
+    url: https://github.com/hajisensai/Fushi/issues
+    about: 应用功能、界面、崩溃请到 Fushi 主仓库

@@ -1,0 +1,206 @@
+# 语言 / 文字支持的唯一登记源。守卫：crates/fl_conformance/src/coverage.rs。
+#
+# tier 0：Fushi 界面语言用到的文字。某类内容（查词弹窗、歌词、Anki 模板、阅读器）
+#         从 WebView 切到 fushi-layout 之前，所有 T0 格子必须 100%。
+# tier 1：其余主要文字（「绝大多数语言」目标），按认领推进，同样走只升不降守卫。
+#
+# 新增文字：加一节 [scripts.<id>]，tier 0 的还要在 corpus/smoke/<id>/ 放冒烟用例、
+# 在 ratchet.json 给每个特性加格子，否则 CI 红。owners 填 GitHub 账号即认领。
+
+# Fushi 界面语言 → 文字（与 ui_locales.txt 对齐）
+[locales]
+en = "latin"
+de = "latin"
+es = "latin"
+fr = "latin"
+id = "latin"
+it = "latin"
+nl = "latin"
+pt-BR = "latin"
+tr = "latin"
+vi = "latin"
+ru = "cyrillic"
+ar = "arabic"
+th = "thai"
+ja = "japanese"
+zh-CN = "han-simplified"
+zh-HK = "han-traditional"
+ko = "hangul"
+
+# ---------------- tier 0 ----------------
+
+[scripts.latin]
+name = "Latin"
+tier = 0
+features = [
+  "line-break",          # UAX #14 断行、溢出、overflow-wrap / word-break
+  "hyphens",             # 软连字符与 hyphens:auto（按 lang）
+  "combining-marks",     # 越南语叠加声调符、组合附加符定位
+  "text-transform",      # 土耳其语 i/İ 等按 lang 的大小写映射
+  "text-decoration",     # 下划线 / 删除线 / text-underline-position
+  "letter-word-spacing",
+  "text-align-justify",
+]
+owners = []
+
+[scripts.cyrillic]
+name = "Cyrillic"
+tier = 0
+features = ["line-break", "hyphens", "combining-marks", "text-decoration"]
+owners = []
+
+[scripts.arabic]
+name = "Arabic"
+tier = 0
+features = [
+  "bidi",                # UBA（UAX #9）、direction / unicode-bidi、与拉丁和数字混排
+  "joining",             # 连写形与 OpenType 整形
+  "marks",               # 元音符号（harakat）定位
+  "line-break",
+  "text-align-justify",  # kashida 之外的拉伸对齐
+  "numerals",            # 阿拉伯-印度数字与 bidi
+]
+owners = []
+
+[scripts.thai]
+name = "Thai"
+tier = 0
+features = [
+  "dictionary-line-break", # 无空格断词：必须与参考端同一套 ICU 词典数据
+  "marks",                 # 上下元音与声调符叠放
+  "text-align-justify",
+]
+owners = []
+
+[scripts.japanese]
+name = "Japanese (Kana + Kanji)"
+tier = 0
+features = [
+  "horizontal",
+  "vertical",            # writing-mode: vertical-rl、text-orientation
+  "ruby",                # 来源自带的 <ruby>（不做自动注音）
+  "vertical-ruby",
+  "kinsoku",             # 行首行尾禁则（line-break: strict/normal/loose）
+  "punctuation-trim",    # 标点挤压（text-spacing-trim）
+  "tate-chu-yoko",       # 纵中横 text-combine-upright
+  "emphasis-marks",      # 着重号 text-emphasis
+  "font-fallback",
+]
+owners = []
+
+[scripts.han-simplified]
+name = "Han (Simplified Chinese)"
+tier = 0
+features = ["horizontal", "vertical", "ruby", "kinsoku", "punctuation-trim", "font-fallback"]
+owners = []
+
+[scripts.han-traditional]
+name = "Han (Traditional Chinese, HK)"
+tier = 0
+features = [
+  "horizontal",
+  "vertical",
+  "punctuation-centered", # 港台标点居中放置，与日文 / 简体位置不同
+  "ruby",
+  "kinsoku",
+  "font-fallback",
+]
+owners = []
+
+[scripts.hangul]
+name = "Hangul"
+tier = 0
+features = ["horizontal", "vertical", "word-break-keep-all", "line-break", "font-fallback"]
+owners = []
+
+# ---------------- tier 1 ----------------
+
+[scripts.hebrew]
+name = "Hebrew"
+tier = 1
+features = ["bidi", "marks", "line-break"]
+
+[scripts.persian-urdu]
+name = "Arabic script (Persian / Urdu Nastaliq)"
+tier = 1
+features = ["bidi", "joining", "nastaliq"]
+
+[scripts.devanagari]
+name = "Devanagari"
+tier = 1
+features = ["shaping", "line-break"]
+
+[scripts.bengali]
+name = "Bengali"
+tier = 1
+features = ["shaping", "line-break"]
+
+[scripts.tamil]
+name = "Tamil"
+tier = 1
+features = ["shaping", "line-break"]
+
+[scripts.telugu]
+name = "Telugu"
+tier = 1
+features = ["shaping", "line-break"]
+
+[scripts.gujarati]
+name = "Gujarati"
+tier = 1
+features = ["shaping", "line-break"]
+
+[scripts.sinhala]
+name = "Sinhala"
+tier = 1
+features = ["shaping", "line-break"]
+
+[scripts.khmer]
+name = "Khmer"
+tier = 1
+features = ["shaping", "dictionary-line-break"]
+
+[scripts.lao]
+name = "Lao"
+tier = 1
+features = ["marks", "dictionary-line-break"]
+
+[scripts.myanmar]
+name = "Myanmar"
+tier = 1
+features = ["shaping", "dictionary-line-break"]
+
+[scripts.tibetan]
+name = "Tibetan"
+tier = 1
+features = ["shaping", "line-break"]
+
+[scripts.mongolian]
+name = "Mongolian"
+tier = 1
+features = ["vertical", "joining"]
+
+[scripts.greek]
+name = "Greek"
+tier = 1
+features = ["line-break", "text-transform", "combining-marks"]
+
+[scripts.armenian]
+name = "Armenian"
+tier = 1
+features = ["line-break", "hyphens"]
+
+[scripts.georgian]
+name = "Georgian"
+tier = 1
+features = ["line-break"]
+
+[scripts.ethiopic]
+name = "Ethiopic"
+tier = 1
+features = ["line-break"]
+
+[scripts.emoji]
+name = "Emoji"
+tier = 1
+features = ["zwj-sequences", "variation-selectors", "font-fallback"]

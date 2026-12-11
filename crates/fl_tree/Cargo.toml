@@ -1,0 +1,16 @@
+[package]
+name = "fl_tree"
+description = "L1 布局树转储格式：参考引擎（Chromium / WebKit）与 fushi-layout 引擎共用的唯一对照格式。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

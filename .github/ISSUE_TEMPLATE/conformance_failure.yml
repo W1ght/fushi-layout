@@ -1,0 +1,37 @@
+name: 对照失败 / Conformance failure
+description: 某个用例在某个矩阵组合上 L1 / L2 / L3 不一致
+labels: ["conformance"]
+body:
+  - type: input
+    id: cell
+    attributes:
+      label: 格子（文字/特性）
+      placeholder: japanese/vertical-ruby
+    validations:
+      required: true
+  - type: input
+    id: case
+    attributes:
+      label: 用例与矩阵组合
+      placeholder: smoke/japanese/vertical.html @ w360-h640-dpr2-f16-lhnormal
+    validations:
+      required: true
+  - type: dropdown
+    id: layer
+    attributes:
+      label: 层
+      options: ["L1 布局几何", "L2 像素", "L3 WPT reftest"]
+    validations:
+      required: true
+  - type: textarea
+    id: diff
+    attributes:
+      label: fl-conformance diff 输出（或截图差异）
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: minimal
+    attributes:
+      label: 最小复现 HTML
+      render: html

@@ -1,0 +1,22 @@
+[package]
+name = "fl_conformance"
+description = "对照框架：L1 布局树比对、通过率只升不降守卫、语言覆盖守卫。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "fl-conformance"
+path = "src/main.rs"
+
+[dependencies]
+fl_tree = { path = "../fl_tree" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

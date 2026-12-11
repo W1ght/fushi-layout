@@ -1,0 +1,40 @@
+# 对照矩阵。每个用例 × 每个组合都要分别在参考端和被测端渲染再比对。
+# 全排列会爆炸：core 组合全量跑，其余维度用两两覆盖（pairwise）生成。
+# variant id 由各维度取值拼成，如 w360-h640-dpr2-f16-lh1.5-hor-light。
+
+[dimensions]
+viewport = ["360x640", "390x844", "768x1024", "1280x800", "1920x1080"]
+device_pixel_ratio = [1.0, 1.5, 2.0, 3.0]
+font_size_px = [12, 14, 16, 20, 24, 32]
+line_height = ["normal", "1.5", "2.0"]
+writing_mode = ["horizontal-tb", "vertical-rl"]
+theme = ["light", "dark", "sepia"]
+ui_scale = [1.0, 1.25]
+
+# 每个用例必跑的组合（其余由 pairwise 生成）。
+[[core]]
+viewport = "360x640"
+device_pixel_ratio = 2.0
+font_size_px = 16
+line_height = "normal"
+writing_mode = "horizontal-tb"
+theme = "light"
+ui_scale = 1.0
+
+[[core]]
+viewport = "390x844"
+device_pixel_ratio = 3.0
+font_size_px = 20
+line_height = "1.5"
+writing_mode = "vertical-rl"
+theme = "dark"
+ui_scale = 1.0
+
+[[core]]
+viewport = "1920x1080"
+device_pixel_ratio = 1.0
+font_size_px = 14
+line_height = "2.0"
+writing_mode = "horizontal-tb"
+theme = "sepia"
+ui_scale = 1.25
