@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="hangul/font-fallback">
+<title>Hangul three-tier locked font fallback stack</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-hangul); }
+p { width: 17em; }
+</style>
+</head>
+<body>
+<!-- 回退分级：Noto Sans KR 的 cmap 有假名，没有日本国字 / 日式新字体 込 働 枠 榊 凪，这些落到第二级 Noto Sans JP；
+     KR 与 JP 都没有的 Ł ź 与 IPA ŋ ɯ 落到第三级 Noto Serif。 -->
+<p>한글 주 글꼴(KR) + 일본어 국자(JP) 込み・働く・枠・榊・凪 + 유럽어 발음기호(Serif) café, naïve, Łódź, [ŋ], [ɯ], слово.</p>
+</body>
+</html>

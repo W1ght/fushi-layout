@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/font-fallback">
+<title>Japanese primary font with locked Latin serif fallback</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+p { width: 17em; }
+</style>
+</head>
+<body>
+<!-- 回退分级：Noto Sans JP 的 cmap 没有 IPA 扩展（ɸ ɯ ʑ ɕ ɾ ɴ ː ʲ）与中欧拉丁 Ł ź，
+     也没有乌克兰语 ї；这些字符只能落到第二级 Noto Serif。其余字符由主字体 Noto Sans JP 承担。 -->
+<p>日本語と欧州語の混植：café、naïve、Straße、Łódź、Tiếng Việt、искусство・їжак（キリル文字）。</p>
+<p>発音記号と数式記号：富士 [ɸɯʑi]、写真 [ɕaɕiɴ]、ら行 [ɾa]、東京 [toːkʲoː]、α + β = γ、2026–2027。</p>
+</body>
+</html>

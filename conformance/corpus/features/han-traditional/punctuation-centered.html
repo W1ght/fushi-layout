@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-traditional/horizontal,han-traditional/punctuation-centered,han-traditional/kinsoku">
+<title>Traditional Chinese (HK) centered punctuation and kinsoku</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-traditional); }
+.narrow { width: 10em; border-left: 2px solid #888; padding-left: 4px; }
+</style>
+</head>
+<body>
+<p class="narrow">香港繁體標點置中：逗號，頓號、分號；冒號：句號。「引號」與『雙引號』、《書名號》。</p>
+<!-- 第二段推算：.narrow 内容宽 10em，全角字与全角标点宽 1em，一行恰好 10 字。
+     第 1 行「窄欄禁則換行測試：一」= 10 字；
+     第 2 行若不做禁则是「二三四五六七八九十百」= 10 字，下一字「，」会落在第 3 行行首；
+     行首禁则不许「，」起行，于是「百」被带到下一行：第 2 行「二…十」9 字，第 3 行「百，句尾標點不可落到」10 字，
+     第 4 行「行首。」。「：」「，」两侧都是汉字，不触发相邻标点挤压（text-spacing-trim），宽度不变。 -->
+<p class="narrow">窄欄禁則換行測試：一二三四五六七八九十百，句尾標點不可落到行首。</p>
+</body>
+</html>

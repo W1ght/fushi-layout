@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="hangul/horizontal,hangul/word-break-keep-all,hangul/line-break">
+<title>Hangul word-break keep-all versus normal and break-all</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-hangul); }
+.col { width: 11em; border-left: 2px solid #888; padding-left: 5px; }
+.keep { word-break: keep-all; }
+.all { word-break: break-all; }
+</style>
+</head>
+<body>
+<p class="col">기본 줄바꿈: 한국어 어절이 좁은 폭에서 음절 단위로 나뉩니다. 사전 예문입니다.</p>
+<p class="col keep">keep-all 줄바꿈: 한국어는 어절 단위로 띄어 쓰므로 단어를 중간에서 쪼개지 않습니다.</p>
+<p class="col all">break-all 줄바꿈: Supercalifragilistic 영문과 한글단어가 모두 문자 단위로 나뉩니다.</p>
+</body>
+</html>
