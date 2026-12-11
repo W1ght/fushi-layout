@@ -137,7 +137,7 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 ## 5. 构建与许可证
 
 - `rquickjs-sys` 内置 QuickJS-ng 源码，构建时用 `cc` 调本机 C 编译器编译，并使用 crate 自带的预生成绑定（不需要 libclang）。
-- 已验证：Windows x64 MSVC 本地（rustc 1.96.0）`cargo build` / `cargo test` / `cargo clippy --all-targets -- -D warnings` 通过；CI（ubuntu-latest，rustc 1.100.1，系统 gcc）`fmt` / `clippy -D warnings` / `test` 全绿；macOS arm64（Apple clang 21，rustc 1.99.1）在临时目录 clone 分支后离线（`cargo vendor` 依赖）`cargo test -p fl_script` 23 项全部通过。
+- 已验证：Windows x64 MSVC 本地（rustc 1.96.0）`cargo build` / `cargo test` / `cargo clippy --all-targets -- -D warnings` 通过；CI（ubuntu-latest，rustc 1.100.1，系统 gcc）`fmt` / `clippy -D warnings` / `test` 全绿；macOS arm64（Apple clang 21，rustc 1.99.1）在临时目录 clone 分支后离线（`cargo vendor` 依赖）`cargo test -p fl_script` 23 项全部通过；审查修复后（a9239a8）同法离线构建，debug 与 release 下 37 项（集成 36 + 单元 1）全部通过。
 - **iOS / Android 未测**：`rquickjs-sys 0.11` 自带的预生成绑定只覆盖 Linux / macOS / Windows / wasm 等目标，不含 `*-apple-ios` 与 `*-linux-android`；这两端需要开启 `rquickjs` 的 `bindgen` 特性（构建机需 libclang）或等上游补绑定，接入移动端时再定。
 - 许可证：`rquickjs`、`rquickjs-core`、`rquickjs-sys` 为 MIT；内置的 QuickJS-ng 为 MIT（版权归 Fabrice Bellard、Charlie Gordon、Ben Noordhuis、Saúl Ibarra Corretgé）。MIT 与本仓 `GPL-3.0-only` 兼容，分发时保留其版权与许可声明。
 
