@@ -40,8 +40,8 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      - name: 参考端提取冒烟语料（字体回退即红）
-        run: node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)"
+      - name: 参考端提取冒烟与词典语料（字体回退即红）
+        run: node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)" conformance/corpus/smoke conformance/corpus/dict
       - uses: actions/upload-artifact@v4
         with:
           name: reference-smoke

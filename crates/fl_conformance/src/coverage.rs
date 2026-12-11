@@ -7,6 +7,8 @@
 //! 4. 每个 T0 文字的每个特性在 `conformance/ratchet.json` 里都有守卫格子。
 //!
 //! 新增界面语言、新增文字或特性而没接上语料 / 守卫，CI 就红。
+//!
+//! 词典格式的同类守卫见 [`crate::dictionaries`]；[`check_dir`] 两者一起跑。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,8 +36,15 @@ pub struct Script {
     pub owners: Vec<String>,
 }
 
-/// 读取 `<conformance_dir>` 下的登记源并检查；返回全部问题，空表示通过。
+/// 读取 `<conformance_dir>` 下的全部登记源（文字 + 词典格式）并检查；返回全部问题，空表示通过。
 pub fn check_dir(conformance_dir: &Path) -> Result<Vec<String>, String> {
+    let mut errors = check_scripts_dir(conformance_dir)?;
+    errors.extend(crate::dictionaries::check_dir(conformance_dir)?);
+    Ok(errors)
+}
+
+/// 只检查文字登记源（`scripts.toml` / `ui_locales.txt`）。
+pub fn check_scripts_dir(conformance_dir: &Path) -> Result<Vec<String>, String> {
     let read = |name: &str| -> Result<String, String> {
         fs::read_to_string(conformance_dir.join(name)).map_err(|e| format!("读不到 {name}：{e}"))
     };
