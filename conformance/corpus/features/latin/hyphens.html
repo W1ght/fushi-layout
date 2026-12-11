@@ -11,6 +11,12 @@ body { margin: 8px; font-family: var(--fl-font-latin); }
 .auto { hyphens: auto; }
 .none { hyphens: none; }
 </style>
+<!--
+  环境依赖（待维护者裁定）：hyphens: auto 在 Chromium 的 Windows / Linux / ChromeOS 上依赖
+  浏览器按需下载的连字符词典组件（hyphen-data），macOS / Android 用系统词典。CI 里新建的
+  浏览器 profile 可能还没有该组件，此时 hyphens: auto 段不出连字符，参考答案会随环境变化。
+  用例保留不删；是否预置词典组件、或把 hyphens: auto 段移出 CI 必跑集，由维护者决定。
+-->
 </head>
 <body>
 <p class="col">Donau&shy;dampf&shy;schiff&shy;fahrts&shy;gesell&shy;schaft mit weichem Trenn&shy;strich.</p>
