@@ -1,5 +1,5 @@
-# 默认：Maintainer 审全部改动。各文字 owner 认领后在下面追加 conformance/corpus/**/<文字>/ 行。
-* @hajisensai
+# 默认由以下任一人审批。各文字 owner 认领后在下面追加 conformance/corpus/**/<文字>/ 行。
+* @hajisensai @W1ght
 
 # 公共契约与治理只由 Maintainer 批准
 /crates/fl_tree/ @hajisensai
