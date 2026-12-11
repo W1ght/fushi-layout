@@ -49,6 +49,35 @@ fn html5_parser_preserves_paths_entities_and_implicit_structure() {
 }
 
 #[test]
+fn empty_lang_blocks_inherited_text_transform_locale() {
+    let dom = DomTree::parse(
+        r#"<!DOCTYPE html><html lang="tr">
+        <p id="inherited">I</p>
+        <p id="empty" lang="">I<span id="nested">I</span><span id="override" lang="TR">I</span></p>
+        </html>"#,
+    );
+
+    for (id, expected) in [
+        ("inherited", "ı"),
+        ("empty", "i"),
+        ("nested", "i"),
+        ("override", "ı"),
+    ] {
+        let element = dom
+            .nodes
+            .iter()
+            .find(|node| dom.attr(node.id, "id") == Some(id))
+            .expect("应存在要检查的元素");
+        let lang = dom.effective_lang(element.id);
+        assert_eq!(
+            apply_text_transform("I", TextTransform::Lowercase, lang.as_deref()),
+            expected,
+            "元素 #{id} 的小写结果"
+        );
+    }
+}
+
+#[test]
 fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
     // Emoji 占 2 个 UTF-16 code units，后面字符偏移应为 2。
     let clusters = segment_graphemes("😀a");
