@@ -64,7 +64,7 @@ fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
 
     // 泰文无空格词典断行：应产出多处词间断点。
     let thai = "ภาษาไทยเขียนติดกันโดยไม่มีช่องว่างระหว่างคำ";
-    let breaks = line_break_opportunities(thai, LineBreak::Normal, WordBreak::Normal);
+    let breaks = line_break_opportunities(thai, LineBreak::Normal, WordBreak::Normal, Some("th"));
     assert!(
         breaks.len() >= 6,
         "ICU4X 泰文词典断行应产生多处词边界，实际仅 {} 处",
@@ -447,6 +447,451 @@ fn hyphenation_matches_blink_with_chromium_dictionaries() {
         .hyphen_locations(quoted)
         .iter()
         .any(|&i| &quoted[..i] == "«Достопри"));
+}
+
+/// 将文本按允许的断行字节边界用 `|` 连接，便于与 UAX #14 / CSS Text 3 规范样例对照。
+fn join_breaks(
+    text: &str,
+    line_break: LineBreak,
+    word_break: WordBreak,
+    lang: Option<&str>,
+) -> String {
+    let breaks = line_break_opportunities(text, line_break, word_break, lang);
+    let mut parts: Vec<&str> = Vec::new();
+    let mut prev: usize = 0;
+    for pos in breaks {
+        if pos > prev && pos <= text.len() {
+            parts.push(&text[prev..pos]);
+            prev = pos;
+        }
+    }
+    if prev < text.len() {
+        parts.push(&text[prev..]);
+    }
+    parts.join("|")
+}
+
+/// UAX #14（Unicode 15.1+ LB19/LB19a）与 CSS Text 3 §5.3 / ICU4C CJ 规则单测：
+/// 覆盖简中/港繁/日/韩/英文下 auto/normal/strict/loose/anywhere 及 word-break 组合。
+#[test]
+fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
+    // 1. 波浪号（U+301C）与双连字符（U+30A0）：中文 auto/normal 允许前断，strict 禁断；
+    //    日文显式 normal 允许前断、auto 走 line_normal 禁断、strict 禁断；英文均禁断。
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "少|女|〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "少|女|〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "少|女〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-HK")
+        ),
+        "少|女|〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("ja")
+        ),
+        "少|女|〜|少|年"
+    );
+    assert_eq!(
+        join_breaks("少女〜少年", LineBreak::Auto, WordBreak::Normal, Some("ja")),
+        "少|女〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("ja")
+        ),
+        "少|女〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("en")
+        ),
+        "少|女〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女゠少年",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "少|女|゠|少|年"
+    );
+
+    // 2. 引号 QU：strict 走 UAX #14 LB19/LB19a（依赖两侧 EA ∈ {F, W, H}）；
+    //    中文 auto/normal 走 ICU4C line_normal_cj（“ 按非东亚宽 OP 遵守 LB30，” 按 CL）。
+    assert_eq!(
+        join_breaks(
+            "English“中文”English",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "English“中|文”|English"
+    );
+    assert_eq!(
+        join_breaks(
+            "English“中文”English",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "English“中|文”English"
+    );
+    assert_eq!(
+        join_breaks(
+            "中“English”文字",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|“English”|文|字"
+    );
+    assert_eq!(
+        join_breaks(
+            "中“English”文字",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中“English”文|字"
+    );
+    assert_eq!(
+        join_breaks(
+            "汉字“A”汉字",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "汉|字“A”汉|字"
+    );
+    assert_eq!(
+        join_breaks(
+            "中文“”中文",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|文“”中|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "中文“”中文",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|文|“”|中|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "‘单引号’测试",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "‘单|引|号’|测|试"
+    );
+    assert_eq!(
+        join_breaks(
+            "‘单引号’测试",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "‘单|引|号’|测|试"
+    );
+    assert_eq!(
+        join_breaks(
+            "中‘English’文字",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中‘English’文|字"
+    );
+    // QU_Other（ASCII 直引号）两侧均禁断；QU_Pi/QU_Pf（法语尖引号）在东亚宽字符间可断。
+    assert_eq!(
+        join_breaks(
+            "中\"文\"字",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中\"文\"字"
+    );
+    assert_eq!(
+        join_breaks(
+            "中«文»字",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|«文»|字"
+    );
+    // LB9 组合字符透明吸收：基字符的东亚宽度决定 LB19a。
+    assert_eq!(
+        join_breaks(
+            "e\u{0301}“中”e\u{0301}",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "e\u{0301}“中”e\u{0301}"
+    );
+    assert_eq!(
+        join_breaks(
+            "中\u{0301}“文”中",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中\u{0301}|“文”|中"
+    );
+
+    // 3. 破折号（B2）与小假名（CJ）。
+    assert_eq!(
+        join_breaks(
+            "测试——断行",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "测|试|——|断|行"
+    );
+    assert_eq!(
+        join_breaks(
+            "中——“文”——中",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|——“文”——|中"
+    );
+    assert_eq!(
+        join_breaks(
+            "中——“文”——中",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|——|“文”|——|中"
+    );
+    assert_eq!(
+        join_breaks(
+            "ぁあぃいっ",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "ぁ|あ|ぃ|い|っ"
+    );
+    assert_eq!(
+        join_breaks(
+            "ぁあぃいっ",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "ぁ|あぃ|いっ"
+    );
+    assert_eq!(
+        join_breaks(
+            "ぁあぃいっ",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("ko")
+        ),
+        "ぁ|あ|ぃ|い|っ"
+    );
+
+    // 4. CSS Text 3 §5.3 loose：IN 仅在 IN 之间可断（略…|…，不断 略|…），迭代符、居中标点、
+    //    ID 后连字符与东亚宽 PO/PR 按规范放开，且不得短路破坏 LB14（OP ×）。
+    assert_eq!(
+        join_breaks("略……", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "略…|…"
+    );
+    assert_eq!(
+        join_breaks("略……测试", LineBreak::Loose, WordBreak::Normal, Some("ja")),
+        "略…|…|测|试"
+    );
+    assert_eq!(
+        join_breaks("略……测试", LineBreak::Normal, WordBreak::Normal, Some("ja")),
+        "略……|测|试"
+    );
+    assert_eq!(
+        join_breaks("人々", LineBreak::Loose, WordBreak::Normal, Some("en")),
+        "人|々"
+    );
+    assert_eq!(
+        join_breaks("中・文", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "中|・|文"
+    );
+    assert_eq!(
+        join_breaks("中・文", LineBreak::Loose, WordBreak::Normal, Some("en")),
+        "中・|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "（〜中",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "（〜|中"
+    );
+    assert_eq!(
+        join_breaks("（・中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "（・|中"
+    );
+    assert_eq!(
+        join_breaks("（々中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "（々|中"
+    );
+    assert_eq!(
+        join_breaks("中‐中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "中|‐|中"
+    );
+    assert_eq!(
+        join_breaks("a‐中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "a‐|中"
+    );
+    assert_eq!(
+        join_breaks(
+            "100％中",
+            LineBreak::Loose,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "100|％|中"
+    );
+    assert_eq!(
+        join_breaks("a％b", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "a％b"
+    );
+    assert_eq!(
+        join_breaks("100°中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "100°|中"
+    );
+    assert_eq!(
+        join_breaks("中°文", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "中|°|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "中￥100",
+            LineBreak::Loose,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|￥|100"
+    );
+
+    // 5. line-break: anywhere 与 word-break: keep-all / break-all 交互。
+    assert_eq!(
+        join_breaks(
+            "女〜少",
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "女|〜|少"
+    );
+    assert_eq!(
+        join_breaks(
+            "ぁあぃいっ",
+            LineBreak::Strict,
+            WordBreak::BreakAll,
+            Some("zh-CN")
+        ),
+        "ぁ|あぃ|いっ"
+    );
+    assert_eq!(
+        join_breaks(
+            "English“中文”English",
+            LineBreak::Normal,
+            WordBreak::BreakAll,
+            Some("zh-CN")
+        ),
+        "E|n|g|l|i|s|h“中|文”|E|n|g|l|i|s|h"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Normal,
+            WordBreak::KeepAll,
+            Some("zh-CN")
+        ),
+        "少女|〜|少年"
+    );
+    assert_eq!(
+        join_breaks(
+            "中“English”文字",
+            LineBreak::Strict,
+            WordBreak::KeepAll,
+            Some("zh-CN")
+        ),
+        "中“English”文字"
+    );
+}
+
+/// CSS Logical Properties `inline-size`/`block-size` 与 CSS Writing Modes §7.3.1
+/// 正交竖排容器 `height: auto` 的 `fit-content` 收缩包裹单测。
+#[test]
+fn logical_sizes_and_orthogonal_vertical_auto_height() {
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; font-size: 16px; line-height: 24px; }
+        .h { inline-size: 80px; block-size: 30px; }
+        .v { writing-mode: vertical-rl; }
+        .v p { inline-size: 64px; margin: 0 16px; }
+        </style></head><body>
+        <div class="h"></div>
+        <section class="v"><p></p><p></p></section>
+        </body></html>"#,
+    );
+    let h_div = node(&dump, "1/0").rect;
+    assert_eq!((h_div.width, h_div.height), (80.0, 30.0));
+    let v_sec = node(&dump, "1/1").rect;
+    // 竖排正交容器 height: auto 应收缩到子 <p> 的 inline-size（64px），而非视口高 640px。
+    assert_eq!(v_sec.height, 64.0);
+    assert_eq!(node(&dump, "1/1/0").rect.height, 64.0);
 }
 
 fn conformance_env(name: &str, default: &str) -> String {

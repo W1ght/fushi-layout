@@ -374,7 +374,8 @@ pub fn layout_document(
     };
 
     let (doc_width, doc_height) = if root_wm == WritingMode::VerticalRl {
-        let res = ctx.layout_vertical_rl_block(root_id, 0.0, 0.0, cfg.viewport_height, true, true);
+        let res =
+            ctx.layout_vertical_rl_block(root_id, 0.0, 0.0, cfg.viewport_height, true, true, false);
         let dx = cfg.viewport_width - res.border_width;
         if dx.abs() > 1e-6 {
             ctx.shift_subtree_x(root_id, dx);
@@ -1355,6 +1356,9 @@ impl<'a> LayoutContext<'a> {
         inner_main
     }
     /// 水平父容器内的 `writing-mode: vertical-rl` 正交块盒（建立独立竖排 BFC）。
+    ///
+    /// 按 CSS Writing Modes Level 3 §7.3.1：当正交块盒的物理高度（行内尺寸）为 `auto` 时，
+    /// 须在可用行内尺寸（包含块高度未定时回退到视口高度）约束下按 `fit-content` 收缩包裹内容。
     fn layout_orthogonal_vertical_block(
         &mut self,
         id: NodeId,
@@ -1367,12 +1371,21 @@ impl<'a> LayoutContext<'a> {
         let ml = style.margin[3];
         let box_x = avail_x + ml;
         let box_y = avail_y + mt;
+        let shrink_inline = matches!(style.height, LengthOrAuto::Auto);
         let containing_h = match style.height {
             LengthOrAuto::Px(h) => h,
             LengthOrAuto::Percent(p) => self.viewport_height * p / 100.0,
             LengthOrAuto::Auto => self.viewport_height,
         };
-        let _ = self.layout_vertical_rl_block(id, box_x, box_y, containing_h, true, false);
+        let _ = self.layout_vertical_rl_block(
+            id,
+            box_x,
+            box_y,
+            containing_h,
+            true,
+            false,
+            shrink_inline,
+        );
         let rect = self.box_rects[&id];
         BlockResult {
             border_height: rect.height,
@@ -1385,6 +1398,7 @@ impl<'a> LayoutContext<'a> {
 
     /// 竖排（`vertical-rl`）块格式化上下文布局：块方向从右向左推进并折叠水平外边距，
     /// 行内方向自上而下排布列。
+    #[allow(clippy::too_many_arguments)]
     fn layout_vertical_rl_block(
         &mut self,
         id: NodeId,
@@ -1393,6 +1407,7 @@ impl<'a> LayoutContext<'a> {
         containing_height: f64,
         is_bfc_root: bool,
         is_root_html: bool,
+        shrink_inline_to_fit: bool,
     ) -> VerticalBlockResult {
         let style = self.style(id).clone();
         if style.display == Display::None {
@@ -1425,7 +1440,7 @@ impl<'a> LayoutContext<'a> {
         let bb = style.border_width[2];
         let bl = style.border_width[3];
 
-        let content_height = if is_root_html {
+        let avail_content_h = if is_root_html || shrink_inline_to_fit {
             (containing_height - bt - bb - pt - pb).max(0.0)
         } else {
             match style.height {
@@ -1434,7 +1449,6 @@ impl<'a> LayoutContext<'a> {
                 LengthOrAuto::Auto => (containing_height - mt - mb - bt - bb - pt - pb).max(0.0),
             }
         };
-        let border_height = snap_layout_unit(content_height + bt + bb + pt + pb);
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_y = box_y + bt + pt;
 
@@ -1453,29 +1467,54 @@ impl<'a> LayoutContext<'a> {
         };
         let content_x = origin_x + bl + pl;
 
-        let (resolved_content_w, eff_mr, eff_ml) = if has_block_child {
-            self.layout_vertical_rl_block_children(
+        let (resolved_content_w, resolved_content_h, eff_mr, eff_ml) = if has_block_child {
+            let (w, r_mr, r_ml) = self.layout_vertical_rl_block_children(
                 &children,
                 content_x,
                 content_y,
-                content_height,
+                avail_content_h,
                 explicit_w,
                 mr,
                 ml,
                 has_right_barrier,
                 has_left_barrier,
-            )
+            );
+            let h = if shrink_inline_to_fit {
+                let max_child_h = children
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        matches!(self.dom.node(c).kind, NodeKind::Element { .. })
+                            && self.style(c).display != Display::None
+                    })
+                    .filter_map(|c| {
+                        let r = self.box_rects.get(&c)?;
+                        let cs = self.style(c);
+                        Some(cs.margin[0] + r.height + cs.margin[2])
+                    })
+                    .fold(0.0_f64, f64::max);
+                max_child_h.min(avail_content_h)
+            } else {
+                avail_content_h
+            };
+            (w, h, r_mr, r_ml)
         } else {
-            let natural_w = self.layout_inline_vertical_rl(
+            let (natural_w, max_col_h) = self.layout_inline_vertical_rl(
                 id,
                 content_x,
                 content_y,
-                content_height,
+                avail_content_h,
                 explicit_w,
             );
-            (explicit_w.unwrap_or(natural_w), mr, ml)
+            let h = if shrink_inline_to_fit {
+                max_col_h.min(avail_content_h)
+            } else {
+                avail_content_h
+            };
+            (explicit_w.unwrap_or(natural_w), h, mr, ml)
         };
 
+        let border_height = snap_layout_unit(resolved_content_h + bt + bb + pt + pb);
         let border_width = snap_layout_unit(resolved_content_w + bl + br + pl + pr);
         let rect = Rect {
             x: snap_layout_unit(origin_x),
@@ -1517,11 +1556,26 @@ impl<'a> LayoutContext<'a> {
                 continue;
             }
             if self.style(child).display == Display::None {
-                self.layout_vertical_rl_block(child, 0.0, content_y, content_height, false, false);
+                self.layout_vertical_rl_block(
+                    child,
+                    0.0,
+                    content_y,
+                    content_height,
+                    false,
+                    false,
+                    false,
+                );
                 continue;
             }
-            let res =
-                self.layout_vertical_rl_block(child, 0.0, content_y, content_height, false, false);
+            let res = self.layout_vertical_rl_block(
+                child,
+                0.0,
+                content_y,
+                content_height,
+                false,
+                false,
+                false,
+            );
             let right_offset = if !has_flow_child {
                 first_child_mr = Some(res.margin_right);
                 has_flow_child = true;
@@ -1701,6 +1755,7 @@ impl<'a> LayoutContext<'a> {
 
         self.measure_atomics(&items, max_width);
         let lines = self.compute_line_breaks(
+            container_id,
             &items,
             &logical_buf,
             &container_style,
@@ -2194,8 +2249,15 @@ impl<'a> LayoutContext<'a> {
                 );
             }
             let limit = if use_min { 0.0 } else { f64::INFINITY };
-            let lines =
-                ctx.compute_line_breaks(&items, &buf, &container_style, limit, false, use_min);
+            let lines = ctx.compute_line_breaks(
+                container_id,
+                &items,
+                &buf,
+                &container_style,
+                limit,
+                false,
+                use_min,
+            );
             let mut w: f64 = 0.0;
             for line in &lines {
                 let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
@@ -2211,7 +2273,7 @@ impl<'a> LayoutContext<'a> {
         let max_c = widest(self, false);
         (min_c, max_c.max(min_c))
     }
-    /// 在 `vertical-rl` 行内格式化上下文中排版元素 `container_id` 的所有列，返回自然总宽度。
+    /// 在 `vertical-rl` 行内格式化上下文中排版元素 `container_id` 的所有列，返回 `(自然总宽度, 最大列高)`。
     fn layout_inline_vertical_rl(
         &mut self,
         container_id: NodeId,
@@ -2219,7 +2281,7 @@ impl<'a> LayoutContext<'a> {
         content_y: f64,
         max_height: f64,
         explicit_width: Option<f64>,
-    ) -> f64 {
+    ) -> (f64, f64) {
         let container_style = self.style(container_id).clone();
         let mut items: Vec<InlineItem> = Vec::new();
         let mut logical_buf = String::new();
@@ -2239,7 +2301,7 @@ impl<'a> LayoutContext<'a> {
             }
         }
         if items.is_empty() {
-            return 0.0;
+            return (0.0, 0.0);
         }
 
         let line_height = self.resolve_line_height(&container_style);
@@ -2250,6 +2312,7 @@ impl<'a> LayoutContext<'a> {
         let left_half_leading = ((line_height - font_box_width) / 2.0).ceil();
 
         let lines = self.compute_line_breaks(
+            container_id,
             &items,
             &logical_buf,
             &container_style,
@@ -2261,6 +2324,7 @@ impl<'a> LayoutContext<'a> {
         let natural_w = (col_count as f64) * line_height;
         let total_w = explicit_width.unwrap_or(natural_w);
 
+        let mut max_col_h: f64 = 0.0;
         let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
         for (col_idx, line) in lines.iter().enumerate() {
             let range = &line.range;
@@ -2270,6 +2334,7 @@ impl<'a> LayoutContext<'a> {
             if col_items.is_empty() {
                 continue;
             }
+            max_col_h = max_col_h.max(self.measure_line_inline_size(col_items, true));
             self.place_single_vertical_column(
                 col_items,
                 &container_style,
@@ -2287,7 +2352,7 @@ impl<'a> LayoutContext<'a> {
             }
         }
 
-        natural_w
+        (natural_w, max_col_h)
     }
 
     fn resolve_font_metrics(&self, style: &ComputedStyle) -> FontMetrics {
@@ -2314,8 +2379,10 @@ impl<'a> LayoutContext<'a> {
     /// （后两者在行尾插入连字符，其宽度计入本行）。贪心取能放下的最后一个断点（与 Blink
     /// `ShapingLineBreaker` 一致：断字点只在溢出的词内才会晚于最后一个空格断点）。
     /// `for_min_content` 为真时只把 `overflow-wrap: anywhere` 视为词内可断（CSS Text 3 §5.5）。
+    #[allow(clippy::too_many_arguments)]
     fn compute_line_breaks(
         &self,
+        container_id: NodeId,
         items: &[InlineItem],
         logical_buf: &str,
         container_style: &ComputedStyle,
@@ -2323,10 +2390,12 @@ impl<'a> LayoutContext<'a> {
         vertical: bool,
         for_min_content: bool,
     ) -> Vec<LineInfo> {
+        let lang = self.dom.effective_lang(container_id);
         let break_bytes = line_break_opportunities(
             logical_buf,
             container_style.line_break,
             container_style.word_break,
+            lang.as_deref(),
         );
         let hyphen_points = if vertical {
             BTreeMap::new()

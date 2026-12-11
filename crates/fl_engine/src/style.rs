@@ -81,6 +81,7 @@ pub enum LineBreak {
     Loose,
     Normal,
     Strict,
+    Anywhere,
 }
 
 /// CSS Text 3 `hyphens`。
@@ -821,6 +822,7 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 "loose" => LineBreak::Loose,
                 "normal" => LineBreak::Normal,
                 "strict" => LineBreak::Strict,
+                "anywhere" => LineBreak::Anywhere,
                 _ => style.line_break,
             };
         }
@@ -892,6 +894,23 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
         "height" => {
             if let Some(l) = parse_length_or_auto(val, em, root_fs) {
                 style.height = l;
+            }
+        }
+        // CSS Logical Properties and Values Level 1 §4.1：按书写模式映射逻辑尺寸至物理宽高。
+        "inline-size" => {
+            if let Some(l) = parse_length_or_auto(val, em, root_fs) {
+                match style.writing_mode {
+                    WritingMode::HorizontalTb => style.width = l,
+                    WritingMode::VerticalRl | WritingMode::VerticalLr => style.height = l,
+                }
+            }
+        }
+        "block-size" => {
+            if let Some(l) = parse_length_or_auto(val, em, root_fs) {
+                match style.writing_mode {
+                    WritingMode::HorizontalTb => style.height = l,
+                    WritingMode::VerticalRl | WritingMode::VerticalLr => style.width = l,
+                }
             }
         }
         "margin" => {
