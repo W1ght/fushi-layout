@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>审查项 13：基础 flex（方向、伸缩、换行、主轴 / 交叉轴对齐、gap）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.row { display: flex; width: 320px; gap: 8px; border: 1px solid; } .row > div { border: 1px solid; }
+.g1 { flex: 1; } .g2 { flex: 2; } .fixed { width: 60px; flex-shrink: 0; }
+.center { justify-content: center; align-items: center; height: 60px; } .between { justify-content: space-between; } .end { align-items: flex-end; }
+.wrap { flex-wrap: wrap; } .wrap > div { width: 120px; }
+.col { display: flex; flex-direction: column; width: 200px; height: 120px; border: 1px solid; } .col > div { border: 1px solid; } .col .g1 { flex: 1; }
+</style>
+</head>
+<body>
+<div class="row"><div class="g1">one</div><div class="g2">two two</div><div class="fixed">fixed</div></div>
+<div class="row center"><div>a</div><div>bb</div></div>
+<div class="row between end"><div>left<br>tall</div><div>right</div></div>
+<div class="row wrap"><div>w1</div><div>w2</div><div>w3</div></div>
+<div class="row">anonymous text <div class="g1">item</div></div>
+<div class="col"><div>top</div><div class="g1">grow</div><div>bottom</div></div>
+<div class="row"><div>averyveryverylongunbreakablewordthatshrinks</div><div>x</div></div>
+</body>
+</html>

@@ -1,0 +1,408 @@
+//! WHATWG HTML5 解析与紧凑 Arena DOM 树。
+//!
+//! 直接使用 `html5ever` 解析 HTML，保证隐式 `<html>`/`<head>`/`<body>` 补全、自闭合标签、
+//! 字符实体（如 `&shy;`）及子节点顺序与 Chromium DOM 完全一致，从而天然对齐 `fl-tree/1` 的
+//! 元素 `path` 与文本 `node_index`。
+
+use std::borrow::Cow;
+use std::cell::{Ref, RefCell};
+use std::collections::BTreeMap;
+
+use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::{parse_document, Attribute, ParseOpts, QualName};
+
+/// DOM 节点在 Arena 中的索引。
+pub type NodeId = usize;
+
+/// DOM 节点类型。
+#[derive(Debug, Clone)]
+pub enum NodeKind {
+    Document,
+    Element {
+        tag: String,
+        attrs: BTreeMap<String, String>,
+    },
+    Text(String),
+    Comment,
+}
+
+/// 文档内的一个样式来源。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StyleSource {
+    /// `<link rel="stylesheet" href>`
+    Link(String),
+    /// `<style>` 的文本内容
+    Inline(String),
+}
+
+/// Arena 中的单个 DOM 节点。
+#[derive(Debug, Clone)]
+pub struct DomNode {
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    pub kind: NodeKind,
+}
+
+/// 完整的 HTML5 DOM 树。
+#[derive(Debug, Clone)]
+pub struct DomTree {
+    pub nodes: Vec<DomNode>,
+    pub document: NodeId,
+}
+
+impl DomTree {
+    /// 解析 HTML5 文档字符串。
+    pub fn parse(html: &str) -> DomTree {
+        let sink = ArenaSink::new();
+        let parser = parse_document(sink, ParseOpts::default());
+        parser.one(html)
+    }
+
+    pub fn node(&self, id: NodeId) -> &DomNode {
+        &self.nodes[id]
+    }
+
+    /// 查找文档根 `<html>` 元素。
+    pub fn document_element(&self) -> Option<NodeId> {
+        self.nodes[self.document]
+            .children
+            .iter()
+            .copied()
+            .find(|&id| {
+                matches!(
+                    &self.nodes[id].kind,
+                    NodeKind::Element { tag, .. } if tag == "html"
+                )
+            })
+    }
+
+    /// 按文档顺序收集样式来源（`<link rel="stylesheet">` 与 `<style>` 交错时保持原顺序，
+    /// 这是 CSS 层叠「出现顺序」的依据）。
+    pub fn stylesheet_sources(&self) -> Vec<StyleSource> {
+        let mut out: Vec<StyleSource> = Vec::new();
+        self.walk_elements(self.document, &mut |id| {
+            let NodeKind::Element { tag, attrs } = &self.nodes[id].kind else {
+                return;
+            };
+            if tag == "link"
+                && attrs.get("rel").is_some_and(|r| {
+                    r.split_ascii_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                })
+            {
+                if let Some(href) = attrs.get("href") {
+                    out.push(StyleSource::Link(href.clone()));
+                }
+            } else if tag == "style" {
+                let mut text = String::new();
+                for &c in &self.nodes[id].children {
+                    if let NodeKind::Text(t) = &self.nodes[c].kind {
+                        text.push_str(t);
+                    }
+                }
+                out.push(StyleSource::Inline(text));
+            }
+        });
+        out
+    }
+
+    /// 在 `<head>` 的最前面插入一个 `<style>` 元素（与 DOM `head.prepend(style)` 等价）。
+    /// 返回新元素的 id；文档没有 `<head>` 时返回 `None`。
+    pub fn prepend_style_to_head(&mut self, css: &str) -> Option<NodeId> {
+        let root = self.document_element()?;
+        let head = self.nodes[root]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| self.tag_name(c) == Some("head"))?;
+        let style_id = self.nodes.len();
+        self.nodes.push(DomNode {
+            id: style_id,
+            parent: Some(head),
+            children: Vec::new(),
+            kind: NodeKind::Element {
+                tag: "style".to_owned(),
+                attrs: BTreeMap::new(),
+            },
+        });
+        let text_id = self.nodes.len();
+        self.nodes.push(DomNode {
+            id: text_id,
+            parent: Some(style_id),
+            children: Vec::new(),
+            kind: NodeKind::Text(css.to_owned()),
+        });
+        self.nodes[style_id].children.push(text_id);
+        self.nodes[head].children.insert(0, style_id);
+        Some(style_id)
+    }
+
+    fn walk_elements(&self, id: NodeId, f: &mut impl FnMut(NodeId)) {
+        if matches!(self.nodes[id].kind, NodeKind::Element { .. }) {
+            f(id);
+        }
+        for &child in &self.nodes[id].children {
+            self.walk_elements(child, f);
+        }
+    }
+
+    pub fn tag_name(&self, id: NodeId) -> Option<&str> {
+        match &self.nodes[id].kind {
+            NodeKind::Element { tag, .. } => Some(tag.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
+        match &self.nodes[id].kind {
+            NodeKind::Element { attrs, .. } => attrs.get(name).map(String::as_str),
+            _ => None,
+        }
+    }
+
+    pub fn has_class(&self, id: NodeId, class_name: &str) -> bool {
+        self.attr(id, "class")
+            .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == class_name))
+    }
+
+    /// 沿祖先链解析生效的 `lang` 属性（小写）。
+    pub fn effective_lang(&self, id: NodeId) -> Option<String> {
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            if let Some(lang) = self.attr(nid, "lang") {
+                let trimmed = lang.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_ascii_lowercase());
+                }
+            }
+            cur = self.nodes[nid].parent;
+        }
+        None
+    }
+}
+
+struct ArenaSink {
+    nodes: RefCell<Vec<DomNode>>,
+    qual_names: RefCell<Vec<Option<QualName>>>,
+}
+
+impl ArenaSink {
+    fn new() -> Self {
+        let doc = DomNode {
+            id: 0,
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Document,
+        };
+        Self {
+            nodes: RefCell::new(vec![doc]),
+            qual_names: RefCell::new(vec![None]),
+        }
+    }
+
+    fn alloc(&self, kind: NodeKind, qname: Option<QualName>) -> NodeId {
+        let mut nodes = self.nodes.borrow_mut();
+        let id = nodes.len();
+        nodes.push(DomNode {
+            id,
+            parent: None,
+            children: Vec::new(),
+            kind,
+        });
+        self.qual_names.borrow_mut().push(qname);
+        id
+    }
+
+    fn detach(&self, child: NodeId) {
+        let mut nodes = self.nodes.borrow_mut();
+        if let Some(old_parent) = nodes[child].parent.take() {
+            nodes[old_parent].children.retain(|&c| c != child);
+        }
+    }
+}
+
+impl TreeSink for ArenaSink {
+    type Handle = NodeId;
+    type Output = DomTree;
+    type ElemName<'a>
+        = Ref<'a, QualName>
+    where
+        Self: 'a;
+
+    fn finish(self) -> Self::Output {
+        DomTree {
+            nodes: self.nodes.into_inner(),
+            document: 0,
+        }
+    }
+
+    fn parse_error(&self, _msg: Cow<'static, str>) {}
+
+    fn get_document(&self) -> Self::Handle {
+        0
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
+        let idx = *target;
+        Ref::map(self.qual_names.borrow(), |names| {
+            names[idx].as_ref().expect("elem_name 仅对元素节点调用")
+        })
+    }
+
+    fn create_element(
+        &self,
+        name: QualName,
+        attrs: Vec<Attribute>,
+        _flags: ElementFlags,
+    ) -> Self::Handle {
+        let tag = name.local.as_ref().to_ascii_lowercase();
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for a in attrs {
+            map.entry(a.name.local.as_ref().to_ascii_lowercase())
+                .or_insert_with(|| a.value.to_string());
+        }
+        self.alloc(NodeKind::Element { tag, attrs: map }, Some(name))
+    }
+
+    fn create_comment(&self, _text: StrTendril) -> Self::Handle {
+        self.alloc(NodeKind::Comment, None)
+    }
+
+    fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
+        self.alloc(NodeKind::Comment, None)
+    }
+
+    fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        match child {
+            NodeOrText::AppendNode(id) => {
+                self.detach(id);
+                let mut nodes = self.nodes.borrow_mut();
+                nodes[id].parent = Some(*parent);
+                nodes[*parent].children.push(id);
+            }
+            NodeOrText::AppendText(text) => {
+                {
+                    let mut nodes = self.nodes.borrow_mut();
+                    if let Some(&last_id) = nodes[*parent].children.last() {
+                        if let NodeKind::Text(ref mut existing) = nodes[last_id].kind {
+                            existing.push_str(&text);
+                            return;
+                        }
+                    }
+                }
+                let id = self.alloc(NodeKind::Text(text.to_string()), None);
+                let mut nodes = self.nodes.borrow_mut();
+                nodes[id].parent = Some(*parent);
+                nodes[*parent].children.push(id);
+            }
+        }
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Self::Handle,
+        prev_element: &Self::Handle,
+        child: NodeOrText<Self::Handle>,
+    ) {
+        let has_parent = self.nodes.borrow()[*element].parent.is_some();
+        if has_parent {
+            self.append_before_sibling(element, child);
+        } else {
+            self.append(prev_element, child);
+        }
+    }
+
+    fn append_doctype_to_document(
+        &self,
+        _name: StrTendril,
+        _public_id: StrTendril,
+        _system_id: StrTendril,
+    ) {
+    }
+
+    fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+        *target
+    }
+
+    fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+        x == y
+    }
+
+    fn set_quirks_mode(&self, _mode: QuirksMode) {}
+
+    fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
+        let parent = self.nodes.borrow()[*sibling]
+            .parent
+            .expect("append_before_sibling 要求 sibling 有父节点");
+        match new_node {
+            NodeOrText::AppendNode(id) => {
+                self.detach(id);
+                let mut nodes = self.nodes.borrow_mut();
+                let pos = nodes[parent]
+                    .children
+                    .iter()
+                    .position(|&c| c == *sibling)
+                    .expect("sibling 必在父节点子列表中");
+                nodes[id].parent = Some(parent);
+                nodes[parent].children.insert(pos, id);
+            }
+            NodeOrText::AppendText(text) => {
+                {
+                    let mut nodes = self.nodes.borrow_mut();
+                    let pos = nodes[parent]
+                        .children
+                        .iter()
+                        .position(|&c| c == *sibling)
+                        .expect("sibling 必在父节点子列表中");
+                    if pos > 0 {
+                        let prev_id = nodes[parent].children[pos - 1];
+                        if let NodeKind::Text(ref mut existing) = nodes[prev_id].kind {
+                            existing.push_str(&text);
+                            return;
+                        }
+                    }
+                }
+                let id = self.alloc(NodeKind::Text(text.to_string()), None);
+                let mut nodes = self.nodes.borrow_mut();
+                let pos = nodes[parent]
+                    .children
+                    .iter()
+                    .position(|&c| c == *sibling)
+                    .expect("sibling 必在父节点子列表中");
+                nodes[id].parent = Some(parent);
+                nodes[parent].children.insert(pos, id);
+            }
+        }
+    }
+
+    fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+        let mut nodes = self.nodes.borrow_mut();
+        if let NodeKind::Element {
+            attrs: ref mut map, ..
+        } = nodes[*target].kind
+        {
+            for a in attrs {
+                map.entry(a.name.local.as_ref().to_ascii_lowercase())
+                    .or_insert_with(|| a.value.to_string());
+            }
+        }
+    }
+
+    fn remove_from_parent(&self, target: &Self::Handle) {
+        self.detach(*target);
+    }
+
+    fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
+        let children: Vec<NodeId> = {
+            let mut nodes = self.nodes.borrow_mut();
+            std::mem::take(&mut nodes[*node].children)
+        };
+        let mut nodes = self.nodes.borrow_mut();
+        for c in children {
+            nodes[c].parent = Some(*new_parent);
+            nodes[*new_parent].children.push(c);
+        }
+    }
+}

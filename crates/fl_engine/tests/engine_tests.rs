@@ -1,0 +1,566 @@
+use std::path::{Path, PathBuf};
+
+use fl_conformance::diff;
+use fl_engine::dom::DomTree;
+use fl_engine::fonts::FontMetrics;
+use fl_engine::hyphenation::HyphenationRegistry;
+use fl_engine::ruby::{
+    compute_ruby_overhang, distribute_ruby_space_around, horizontal_rt_vertical_span,
+    vertical_rl_rt_horizontal_span,
+};
+use fl_engine::style::{LineBreak, MatrixInjection, TextTransform, WordBreak};
+use fl_engine::text::{
+    apply_text_transform, is_vertical_upright, is_word_separator, line_break_opportunities,
+    segment_graphemes,
+};
+use fl_engine::vertical_orientation::{vertical_orientation, VerticalOrientation};
+use fl_engine::{render_file, render_html, RenderOptions};
+use fl_tree::{BoxNode, LayoutDump};
+
+#[test]
+fn html5_parser_preserves_paths_entities_and_implicit_structure() {
+    let dom = DomTree::parse("<!DOCTYPE html><html lang='de'><p>Donau&shy;dampf</p></html>");
+    let root = dom.document_element().expect("应自动存在 html 根");
+    assert_eq!(dom.tag_name(root), Some("html"));
+    assert_eq!(dom.effective_lang(root).as_deref(), Some("de"));
+
+    let opts = RenderOptions {
+        case_id: "unit/basic.html".to_owned(),
+        viewport_width: 360.0,
+        viewport_height: 640.0,
+        device_pixel_ratio: 2.0,
+        font_size_px: 16.0,
+        line_height: "normal".to_owned(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let out = render_html(
+        "<!DOCTYPE html><html><head><title>T</title></head><body><p>Hello</p></body></html>",
+        Path::new("."),
+        &opts,
+    )
+    .unwrap();
+    let roundtrip = LayoutDump::from_json(&out.layout_dump.to_json()).unwrap();
+    assert_eq!(roundtrip, out.layout_dump);
+    assert_eq!(out.layout_dump.root.tag, "html");
+    assert_eq!(out.layout_dump.root.children[0].tag, "head");
+    assert_eq!(out.layout_dump.root.children[1].tag, "body");
+    assert!(out.layout_dump.root.children[0].texts.is_empty());
+}
+
+#[test]
+fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
+    // Emoji 占 2 个 UTF-16 code units，后面字符偏移应为 2。
+    let clusters = segment_graphemes("😀a");
+    assert_eq!(clusters.len(), 2);
+    assert_eq!(clusters[0].utf16_offset, 0);
+    assert_eq!(clusters[1].utf16_offset, 2);
+
+    // 土耳其语大小写规则：i -> İ
+    assert_eq!(
+        apply_text_transform("istanbul ılık", TextTransform::Uppercase, Some("tr")),
+        "İSTANBUL ILIK"
+    );
+
+    // 泰文无空格词典断行：应产出多处词间断点。
+    let thai = "ภาษาไทยเขียนติดกันโดยไม่มีช่องว่างระหว่างคำ";
+    let breaks = line_break_opportunities(thai, LineBreak::Normal, WordBreak::Normal);
+    assert!(
+        breaks.len() >= 6,
+        "ICU4X 泰文词典断行应产生多处词边界，实际仅 {} 处",
+        breaks.len()
+    );
+
+    // UAX #50 竖排直立判定：汉字/假名/谚文/全宽拉丁直立，ASCII 侧转。
+    assert!(is_vertical_upright('漢'));
+    assert!(is_vertical_upright('あ'));
+    assert!(is_vertical_upright('한'));
+    assert!(is_vertical_upright('Ａ'));
+    assert!(!is_vertical_upright('a'));
+    assert!(!is_vertical_upright(' '));
+}
+
+#[test]
+fn ruby_space_around_overhang_and_rt_cross_axis_metrics() {
+    // 「かんじ」(3 个 8px 假名) 在 32px 上均分：12 + 10.6667 + 9.3333 = 32。
+    let (advs, inset) = distribute_ruby_space_around(&["か", "ん", "じ"], &[8.0, 8.0, 8.0], 32.0);
+    assert!((advs[0] - 12.0).abs() < 1e-6);
+    assert!((advs[1] - (8.0 + 8.0 / 3.0)).abs() < 1e-6);
+    assert!((advs[2] - (8.0 + 4.0 / 3.0)).abs() < 1e-6);
+    assert!((inset - 4.0 / 3.0).abs() < 1e-6);
+
+    // 拉丁整词无内部机会：首尾各分得一半额外宽度。
+    let (latin_advs, latin_inset) = distribute_ruby_space_around(&["z", "ì"], &[3.8, 2.2], 16.0);
+    assert!((latin_inset - 5.0).abs() < 1e-6);
+    assert!((latin_advs[0] - 8.8).abs() < 1e-6);
+    assert!((latin_advs[1] - 7.2).abs() < 1e-6);
+
+    // 「東京」配「とうきょう」(40px > 32px)：base_inset = 2.0，首侧可探出 2.0，尾侧无邻接为 0。
+    let (start_oh, end_oh) = compute_ruby_overhang(2.0, 8.0, true, false);
+    assert!((start_oh - 2.0).abs() < 1e-6);
+    assert!((end_oh - 0.0).abs() < 1e-6);
+
+    // 水平与竖排 <rt> 交叉轴定位（含空 <rt></rt> 基线高度为 0）。
+    let base_m = FontMetrics {
+        ascent: 19.0,
+        descent: 5.0,
+        line_gap: 0.0,
+        line_height_normal: 24.0,
+        typo_ascent: 14.0,
+        typo_descent: 1.0,
+    };
+    let rt_m = FontMetrics {
+        ascent: 9.0,
+        descent: 2.0,
+        line_gap: 0.0,
+        line_height_normal: 11.0,
+        typo_ascent: 7.0,
+        typo_descent: 0.0,
+    };
+    assert_eq!(
+        horizontal_rt_vertical_span(104.0, base_m, rt_m, false, false),
+        (98.0, 11.0)
+    );
+    assert_eq!(
+        horizontal_rt_vertical_span(104.0, base_m, rt_m, true, false),
+        (107.0, 0.0)
+    );
+    assert_eq!(
+        vertical_rl_rt_horizontal_span(256.0, 24.0, 16.0, 8.0, rt_m, false, false),
+        (274.5, 11.0)
+    );
+    assert_eq!(
+        vertical_rl_rt_horizontal_span(256.0, 24.0, 16.0, 8.0, rt_m, false, true),
+        (250.5, 11.0)
+    );
+}
+
+#[test]
+fn vertical_rl_logical_margins_and_root_right_alignment() {
+    let opts = RenderOptions {
+        case_id: "unit/vertical.html".to_owned(),
+        viewport_width: 360.0,
+        viewport_height: 640.0,
+        device_pixel_ratio: 2.0,
+        font_size_px: 16.0,
+        line_height: "normal".to_owned(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let html = r#"<!DOCTYPE html><html><head><style>
+        body { margin: 8px; writing-mode: vertical-rl; height: 20em; }
+        p { width: 48px; }
+    </style></head><body><p></p><p></p></body></html>"#;
+    let out = render_html(html, Path::new("."), &opts).unwrap();
+    // 两个 48px 宽段落，中间逻辑 margin-block: 1em = 16px 折叠，首尾与 body 8px 折叠为 16px：
+    // body 宽 = 48 + 16 + 48 = 112，html 宽 = 16 + 112 + 16 = 144，靠右对齐 x = 360 - 144 = 216。
+    assert_eq!(out.layout_dump.root.rect.x, 216.0);
+    assert_eq!(out.layout_dump.root.rect.width, 144.0);
+    assert_eq!(out.layout_dump.root.rect.height, 640.0);
+    let body = &out.layout_dump.root.children[1];
+    assert_eq!(body.rect.x, 232.0);
+    assert_eq!(body.rect.width, 112.0);
+    assert_eq!(body.rect.height, 320.0);
+}
+
+/// 单元测试用渲染参数（基准 16px / normal，等同参考端默认）。
+fn unit_opts(case_id: &str) -> RenderOptions {
+    RenderOptions {
+        case_id: case_id.to_owned(),
+        viewport_width: 360.0,
+        viewport_height: 640.0,
+        device_pixel_ratio: 2.0,
+        font_size_px: 16.0,
+        line_height: "normal".to_owned(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    }
+}
+
+fn render(html: &str) -> LayoutDump {
+    render_html(html, Path::new("."), &unit_opts("unit/case.html"))
+        .unwrap()
+        .layout_dump
+}
+
+/// 按 `path` 取节点（与 fl-tree 的 path 一致，如 "1/0/2"）。
+fn node<'a>(dump: &'a LayoutDump, path: &str) -> &'a BoxNode {
+    fn find<'a>(n: &'a BoxNode, path: &str) -> Option<&'a BoxNode> {
+        if n.path == path {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find(c, path))
+    }
+    find(&dump.root, path).unwrap_or_else(|| panic!("找不到节点 {path}"))
+}
+
+/// 审查项 4：块容器里文本与块兄弟并列时包进匿名块盒（CSS 2 §9.2.1.1），文本不丢、占行高。
+#[test]
+fn anonymous_block_boxes_keep_text_around_block_siblings() {
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; line-height: 20px; } p { margin: 0; height: 30px; }
+        </style></head><body><div>Hello <p></p> world</div></body></html>"#,
+    );
+    let div = node(&dump, "1/0");
+    // 匿名块（20）+ p（30）+ 匿名块（20）。
+    assert_eq!(div.rect.height, 70.0);
+    assert_eq!(node(&dump, "1/0/0").rect.y, 20.0);
+    assert_eq!(
+        div.texts.len(),
+        2,
+        "Hello 与 world 两个文本节点都应出现在转储里"
+    );
+}
+
+/// 审查项 5：与块兄弟并列的行内元素进匿名块按行内排，宽度不是容器宽。
+#[test]
+fn inline_element_beside_block_sibling_stays_inline() {
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; line-height: 20px; } div { width: 320px; } p { margin: 0; height: 10px; }
+        </style></head><body><div><span></span><p></p></div></body></html>"#,
+    );
+    let span = node(&dump, "1/0/0");
+    assert_eq!(span.rect.width, 0.0, "空 span 宽应为 0 而非 320");
+    assert_eq!(
+        node(&dump, "1/0").rect.height,
+        10.0,
+        "只含空行内元素的匿名块不产生行盒"
+    );
+}
+
+/// 审查项 6：`<br>` 强制断行；inline-block 的 width / padding / border 计入原子盒。
+#[test]
+fn br_forces_line_break_and_inline_block_uses_its_width() {
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; line-height: 20px; }
+        .ib { display: inline-block; width: 80px; height: 30px; padding: 3px; border: 2px solid; }
+        </style></head><body><p style="margin:0">a<br>b<br><br>c</p><p style="margin:0"><span class="ib"></span></p></body></html>"#,
+    );
+    assert_eq!(
+        node(&dump, "1/0").rect.height,
+        80.0,
+        "a / b / 空行 / c 共 4 行"
+    );
+    // 第二个 <br> 在第 2 行：矩形顶 = 行顶 20 + 半行距 (20 - 16) / 2 = 22（无字体时回退度量 13 + 3）。
+    assert_eq!(node(&dump, "1/0/1").rect.y, 22.0);
+    let ib = node(&dump, "1/1/0");
+    assert_eq!(ib.rect.width, 90.0);
+    assert_eq!(ib.rect.height, 40.0);
+}
+
+/// 审查项 7：空块的上下外边距穿透折叠（CSS 2 §8.3.1），并与前后兄弟一起折叠。
+#[test]
+fn empty_block_margins_collapse_through() {
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; } .wrap { border-top: 1px solid; }
+        .a { margin: 10px 0; height: 10px; } .e { margin: 30px 0 20px; } .n { margin-top: -12px; }
+        </style></head><body><div class="wrap"><div class="a"></div><div class="e"></div><div class="a"></div><div class="e"><div class="n"></div></div><div class="a"></div></div></body></html>"#,
+    );
+    // 第一个 .a：1 + 10 = 11；与空块折叠 max(10, 30, 20, 10) = 30 → 第二个 .a 在 11 + 10 + 30 = 51。
+    assert_eq!(node(&dump, "1/0/0").rect.y, 11.0);
+    assert_eq!(node(&dump, "1/0/2").rect.y, 51.0);
+    // 第二个空块含负外边距子块：正最大 30 + 负最小 -12 = 18 → 第三个 .a 在 51 + 10 + 18 = 79。
+    assert_eq!(node(&dump, "1/0/4").rect.y, 79.0);
+}
+
+/// 审查项 8：行盒高度由支柱与各行内盒（自身字号、半行距）按基线对齐取并集，大字号内容撑高行盒。
+#[test]
+fn line_box_grows_with_larger_inline_content() {
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>body { margin: 0; } p { margin: 0; width: 300px; }</style></head>
+        <body><p>a</p><p>a<span style="font-size:2em">B</span></p><p style="line-height:20px">a<span style="font-size:2em">B</span></p></body></html>"#,
+    );
+    let plain = node(&dump, "1/0").rect.height;
+    let big = node(&dump, "1/1").rect.height;
+    assert!(big > plain, "2em 内容应撑高 normal 行盒：{big} <= {plain}");
+    // 固定 line-height 下，行内盒高度 = 20px 但基线对齐后 32px 字号的半行距为负，行盒仍 ≥ 20。
+    assert!(node(&dump, "1/2").rect.height >= 20.0);
+}
+
+/// 审查项 9：word-spacing 作用于全部 CSS 词分隔符（含 NBSP）。
+#[test]
+fn word_separators_include_nbsp() {
+    for ch in [
+        '\u{0020}',
+        '\u{00A0}',
+        '\u{1361}',
+        '\u{10100}',
+        '\u{10101}',
+        '\u{1039F}',
+        '\u{1091F}',
+    ] {
+        assert!(is_word_separator(ch), "U+{:04X} 应为词分隔符", ch as u32);
+    }
+    for ch in ['\u{3000}', '\t', 'a', '\u{2009}'] {
+        assert!(!is_word_separator(ch), "U+{:04X} 不是词分隔符", ch as u32);
+    }
+}
+
+/// 审查项 10：UAX #50 表由 Unicode 17.0.0 VerticalOrientation.txt 生成。
+#[test]
+fn vertical_orientation_table_matches_unicode_data() {
+    assert_eq!(vertical_orientation('a'), VerticalOrientation::Rotated);
+    assert_eq!(vertical_orientation('漢'), VerticalOrientation::Upright);
+    assert_eq!(vertical_orientation('§'), VerticalOrientation::Upright);
+    assert_eq!(vertical_orientation('©'), VerticalOrientation::Upright);
+    assert_eq!(vertical_orientation('←'), VerticalOrientation::Rotated);
+    assert_eq!(
+        vertical_orientation('、'),
+        VerticalOrientation::TransformedUpright
+    );
+    assert_eq!(
+        vertical_orientation('ー'),
+        VerticalOrientation::TransformedRotated
+    );
+    assert_eq!(
+        vertical_orientation('（'),
+        VerticalOrientation::TransformedRotated
+    );
+    assert_eq!(vertical_orientation('😀'), VerticalOrientation::Upright);
+    // 未分配的 CJK 扩展平面默认 U。
+    assert_eq!(
+        vertical_orientation('\u{3FFFD}'),
+        VerticalOrientation::Upright
+    );
+    // Blink IsUprightInMixedVertical：VO ≠ R 即直立（Tr 用 vert 替换字形直立排）。
+    assert!(is_vertical_upright('、'));
+    assert!(is_vertical_upright('ー'));
+    assert!(!is_vertical_upright('←'));
+}
+
+/// 审查项 1：`@layer` 与 `:where()` 按 CSS Cascade 5 处理；两种矩阵注入方式按各自的层叠位置生效。
+#[test]
+fn cascade_layers_where_and_both_matrix_injections() {
+    // 未分层作者样式胜过分层样式，与特异性无关。
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>
+        @layer base { body div#x { width: 100px; } }
+        div { width: 50px; }
+        :where(div) { height: 7px; }
+        div { height: 9px; }
+        </style></head><body><div id="x"></div></body></html>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.width, 50.0);
+    assert_eq!(node(&dump, "1/0").rect.height, 9.0);
+
+    // `:where(html)` 特异性为 0：普通 <style> 注入（html，特异性 1）胜出；@layer 注入输给未分层作者样式。
+    let html = r#"<!DOCTYPE html><html><head><style>:where(html) { font-size: 10px; } div { width: 10em; }</style></head><body><div></div></body></html>"#;
+    let mut opts = unit_opts("unit/inject.html");
+    opts.font_size_px = 20.0;
+    opts.matrix_injection = MatrixInjection::Layer;
+    let layer = render_html(html, Path::new("."), &opts)
+        .unwrap()
+        .layout_dump;
+    assert_eq!(node(&layer, "1/0").rect.width, 100.0);
+    opts.matrix_injection = MatrixInjection::StyleElement;
+    let style_el = render_html(html, Path::new("."), &opts)
+        .unwrap()
+        .layout_dump;
+    assert_eq!(node(&style_el, "1/0").rect.width, 200.0);
+    // 普通 <style> 注入真的出现在 <head> 首位（参考端 DOM 也会有这个元素）。
+    assert_eq!(style_el.root.children[0].children[0].tag, "style");
+    opts.matrix_injection = MatrixInjection::None;
+    let none = render_html(html, Path::new("."), &opts)
+        .unwrap()
+        .layout_dump;
+    assert_eq!(node(&none, "1/0").rect.width, 100.0);
+}
+
+/// 审查项 13：基础 flex（伸缩、gap、对齐、换行、列方向）。
+#[test]
+fn flex_container_distributes_main_axis_and_aligns_cross_axis() {
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; }
+        .row { display: flex; width: 320px; gap: 8px; }
+        .g1 { flex: 1; height: 10px; } .g2 { flex: 2; height: 20px; } .fx { width: 60px; flex-shrink: 0; height: 30px; }
+        .c { display: flex; width: 300px; height: 50px; justify-content: center; align-items: center; }
+        .c > div { width: 40px; height: 10px; }
+        .w { display: flex; flex-wrap: wrap; width: 300px; } .w > div { width: 120px; height: 10px; }
+        .col { display: flex; flex-direction: column; height: 100px; } .col > div { height: 10px; } .col .g1 { flex: 1; }
+        </style></head><body>
+        <div class="row"><div class="g1"></div><div class="g2"></div><div class="fx"></div></div>
+        <div class="c"><div></div><div></div></div>
+        <div class="w"><div></div><div></div><div></div></div>
+        <div class="col"><div></div><div class="g1"></div><div></div></div>
+        </body></html>"#,
+    );
+    // 320 - 60 - 2×8 = 244 按 1:2 分：81.33 / 162.67。
+    let g1 = node(&dump, "1/0/0").rect;
+    let g2 = node(&dump, "1/0/1").rect;
+    let fx = node(&dump, "1/0/2").rect;
+    assert!((g1.width - 244.0 / 3.0).abs() < 1.0 / 32.0);
+    assert!((g2.width - 488.0 / 3.0).abs() < 1.0 / 32.0);
+    assert_eq!(fx.x, 260.0);
+    // 默认 align-items: stretch：自动高度项目拉伸到行高 30，显式高度不变。
+    assert_eq!(node(&dump, "1/0").rect.height, 30.0);
+    assert_eq!(g1.height, 10.0);
+    // 居中：主轴 (300 - 80) / 2 = 110，交叉轴 (50 - 10) / 2 = 20。
+    let c0 = node(&dump, "1/1/0").rect;
+    assert_eq!((c0.x, c0.y - node(&dump, "1/1").rect.y), (110.0, 20.0));
+    // 换行：两项一行，第三项换到第二行。
+    assert_eq!(node(&dump, "1/2").rect.height, 20.0);
+    assert_eq!(node(&dump, "1/2/2").rect.x, 0.0);
+    // 列方向：100 - 20 = 80 给 flex:1 的中间项。
+    assert_eq!(node(&dump, "1/3/1").rect.height, 80.0);
+    assert_eq!(
+        node(&dump, "1/3/2").rect.y - node(&dump, "1/3").rect.y,
+        90.0
+    );
+}
+
+/// 审查项 3：hyphens:auto 用 Chromium 自带的 `hyph-*.hyb`（minikin 格式）断字，规则同 Blink。
+/// 词典随 Chromium 发布、不进本仓库；用 `FL_HYPHEN_DATA=<chrome>/hyphen-data cargo test -- --ignored` 运行。
+#[test]
+#[ignore = "需要 Chromium 的 hyphen-data 目录：设置 FL_HYPHEN_DATA 后用 --ignored 运行"]
+fn hyphenation_matches_blink_with_chromium_dictionaries() {
+    let dir = std::env::var("FL_HYPHEN_DATA")
+        .expect("未设置 FL_HYPHEN_DATA（Chromium hyphen-data 目录）");
+    let reg = HyphenationRegistry::from_dir(Path::new(&dir)).expect("读取 hyphen-data 失败");
+    let de = reg.for_lang(Some("de")).expect("缺 de 词典");
+    let word = "Rechtsschutzversicherungsgesellschaften";
+    let cuts: Vec<&str> = de
+        .hyphen_locations(word)
+        .iter()
+        .map(|&i| &word[..i])
+        .collect();
+    assert!(
+        cuts.contains(&"Rechtsschutzversicherungsgesell"),
+        "{cuts:?}"
+    );
+    // Blink：英语不断首字母大写的词；词长 < 5 不断；前缀 ≥ 2、后缀 ≥ 2。
+    let en = reg.for_lang(Some("en")).expect("缺 en 词典");
+    assert!(en.hyphen_locations("Internationalization").is_empty());
+    assert!(!en.hyphen_locations("internationalization").is_empty());
+    assert!(en.hyphen_locations("abcd").is_empty());
+    for loc in en.hyphen_locations("internationalization") {
+        assert!(loc >= 2 && "internationalization".len() - loc >= 2);
+    }
+    // 词首引号 / 词尾标点不参与断字，但偏移仍按原串计。
+    let quoted = "«Достопримечательности».";
+    let ru = reg.for_lang(Some("ru")).expect("缺 ru 词典");
+    assert!(ru
+        .hyphen_locations(quoted)
+        .iter()
+        .any(|&i| &quoted[..i] == "«Достопри"));
+}
+
+fn conformance_env(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+/// 冒烟用例（`conformance/corpus/smoke`）与引擎回归语料（`crates/fl_engine/tests/corpus`）
+/// × 三个 core 变体 L1 严格比对（不过滤任何差异）。`features/` 用例按格子计入 ratchet，见对照脚本。
+///
+/// 前置：锁定字体（`node conformance/fonts/fetch_fonts.mjs`）与参考答案
+/// （`node crates/fl_engine/scripts/conformance.mjs` 生成；回归语料的答案在参考目录的
+/// `fl_engine-regression/` 下，由 extract.mjs 以 `--case-root crates/fl_engine/tests/corpus` 提取）。环境变量：
+/// `FL_REFERENCE_DIR`（默认 conformance/out/reference）、`FL_MATRIX_INJECTION`（默认 layer，
+/// 必须与生成参考答案的提取器一致）、`FL_HYPHEN_DATA`（Chromium hyphen-data 目录）。
+/// 缺任何前置条件直接失败，不跳过。
+#[test]
+#[ignore = "需要锁定字体与参考端转储（Chromium），见 crates/fl_engine/README.md；用 cargo test -- --ignored 运行"]
+fn conformance_all_cases_all_core_variants_strict() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fonts_dir = repo_root.join("conformance/fonts/files");
+    assert!(
+        fonts_dir.is_dir(),
+        "缺锁定字体目录 {}：先跑 node conformance/fonts/fetch_fonts.mjs",
+        fonts_dir.display()
+    );
+    let ref_root = repo_root.join(conformance_env(
+        "FL_REFERENCE_DIR",
+        "conformance/out/reference",
+    ));
+    assert!(ref_root.is_dir(), "缺参考答案目录 {}", ref_root.display());
+    let injection = MatrixInjection::parse(&conformance_env("FL_MATRIX_INJECTION", "layer"))
+        .expect("FL_MATRIX_INJECTION 只能是 layer / style-element / none");
+    let hyphen_data_dir = std::env::var("FL_HYPHEN_DATA").ok().map(PathBuf::from);
+    assert!(
+        hyphen_data_dir.as_ref().is_some_and(|d| d.is_dir()),
+        "未设置 FL_HYPHEN_DATA 或目录不存在：参考端 Chromium 会按 hyph-*.hyb 断字，引擎必须用同一份词典"
+    );
+
+    // (用例根目录, 参考答案根目录, 用例)：case_id 是用例相对其根目录的路径。
+    let corpus = repo_root.join("conformance/corpus");
+    let regression = repo_root.join("crates/fl_engine/tests/corpus");
+    let regression_ref = ref_root.join("fl_engine-regression");
+    let mut smoke: Vec<String> = Vec::new();
+    collect_html(&corpus.join("smoke"), &corpus, &mut smoke);
+    let mut reg: Vec<String> = Vec::new();
+    collect_html(&regression, &regression, &mut reg);
+    assert!(smoke.len() >= 9, "冒烟用例数异常：{}", smoke.len());
+    assert!(
+        !reg.is_empty(),
+        "引擎回归语料为空：{}",
+        regression.display()
+    );
+    let mut cases: Vec<(&Path, &Path, String)> = Vec::new();
+    cases.extend(
+        smoke
+            .into_iter()
+            .map(|c| (corpus.as_path(), ref_root.as_path(), c)),
+    );
+    cases.extend(
+        reg.into_iter()
+            .map(|c| (regression.as_path(), regression_ref.as_path(), c)),
+    );
+    cases.sort_by(|a, b| a.2.cmp(&b.2));
+
+    let variants = [
+        (360.0, 640.0, 2.0, 16.0, "normal"),
+        (390.0, 844.0, 3.0, 20.0, "1.5"),
+        (1920.0, 1080.0, 1.0, 14.0, "2.0"),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (w, h, dpr, fs, lh) in variants {
+        for (case_root, case_ref_root, case) in &cases {
+            let opts = RenderOptions {
+                case_id: case.clone(),
+                viewport_width: w,
+                viewport_height: h,
+                device_pixel_ratio: dpr,
+                font_size_px: fs,
+                line_height: lh.to_owned(),
+                matrix_injection: injection,
+                hyphen_data_dir: hyphen_data_dir.clone(),
+            };
+            let base = case.trim_end_matches(".html");
+            let ref_path = case_ref_root
+                .join(base)
+                .join(format!("{}.json", opts.variant_id()));
+            let ref_text = std::fs::read_to_string(&ref_path)
+                .unwrap_or_else(|e| panic!("缺参考答案 {}：{e}", ref_path.display()));
+            let ref_dump = LayoutDump::from_json(&ref_text).unwrap();
+            let out = render_file(&case_root.join(case), &opts).unwrap();
+            let mismatches = diff::compare(&ref_dump, &out.layout_dump, diff::DEFAULT_TOLERANCE);
+            if !mismatches.is_empty() {
+                failures.push(format!(
+                    "{case} {}：{} 处不一致，首处 {:?}",
+                    opts.variant_id(),
+                    mismatches.len(),
+                    mismatches[0]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "L1 不一致：\n{}", failures.join("\n"));
+}
+
+fn collect_html(dir: &Path, corpus: &Path, out: &mut Vec<String>) {
+    let entries =
+        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("读不了 {}：{e}", dir.display()));
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_html(&path, corpus, out);
+        } else if path.extension().is_some_and(|e| e == "html") {
+            let rel = path.strip_prefix(corpus).unwrap();
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}

@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>审查项 7：空块上下外边距穿透折叠（CSS 2 §8.3.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.a { margin: 10px 0; } .e { margin: 30px 0 20px; } .n { margin-top: -12px; } .wrap { border-top: 1px solid; }
+</style>
+</head>
+<body>
+<div class="wrap"><p class="a">one</p><div class="e"></div><p class="a">two</p><div class="e"><div class="n"></div></div><p>three</p></div>
+</body>
+</html>
