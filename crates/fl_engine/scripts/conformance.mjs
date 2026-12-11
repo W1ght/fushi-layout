@@ -27,6 +27,8 @@ import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'nod
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { MATRIX_DEFAULTS, formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
 const corpus = join(repo, 'conformance', 'corpus');
@@ -94,8 +96,15 @@ function listCases(root, dirs) {
 }
 
 function variantId(v) {
-  const [w, h] = v.viewport.split('x');
-  return `w${w}-h${h}-dpr${v.dpr}-f${v.fontSize}-lh${v.lineHeight}`;
+  const [vw, vh] = v.viewport.split('x').map(Number);
+  return formatVariantId({
+    ...MATRIX_DEFAULTS,
+    vw,
+    vh,
+    dpr: Number(v.dpr),
+    fontSize: Number(v.fontSize),
+    lineHeight: v.lineHeight,
+  });
 }
 
 function run(cmd, args, quiet = false) {
