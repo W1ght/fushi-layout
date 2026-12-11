@@ -1,4 +1,4 @@
-// 词典用 DOM 子集与 W3C 事件/样式/虚拟时钟垫片（由 fl_script 在沙箱 Boa 上下文中初始化）。
+// 词典用 DOM 子集与 W3C 事件/样式/虚拟时钟垫片（由 fl_script 在沙箱 QuickJS 上下文中初始化）。
 // 零网络能力（不暴露 fetch / XMLHttpRequest / WebSocket / EventSource）。
 //
 // 本文件求值结果是一个函数，由 Rust 以 (globalThis, native, options) 调用一次：
@@ -347,7 +347,10 @@
   function reportError(err) {
     let text;
     try {
-      text = err && err.stack ? String(err.stack) : String(err);
+      // QuickJS 的 `stack` 只有调用帧、不含 "Name: message"，两者拼起来上报。
+      text = String(err);
+      const stack = err !== null && typeof err === 'object' ? err.stack : undefined;
+      if (typeof stack === 'string' && stack !== '') text += '\n' + stack;
     } catch (_) {
       text = '<无法转成字符串的异常>';
     }
@@ -879,7 +882,120 @@
     return createComputedStyleProxy(raw);
   };
 
-  // 确定性：Date 的当前时间由 Rust HostHooks 返回虚拟时钟、时区固定为 UTC；
+  // 确定性 Date：QuickJS 没有宿主时钟 / 时区钩子，这里把全局 Date 包成「虚拟时钟 + 固定 UTC」：
+  // 当前时间取 Rust 侧虚拟时钟（native.now），按本地时间解释的构造 / 解析 / 读写 / 格式化
+  // 一律改走 UTC，结果与宿主机时区无关。
+  const NativeDate = Date;
+  const nativeDateProto = NativeDate.prototype;
+  const nativeUTC = NativeDate.UTC;
+  const nativeParse = NativeDate.parse;
+  const nativeGetTime = nativeDateProto.getTime;
+  const nativeGetTzOffset = nativeDateProto.getTimezoneOffset;
+  const reflectConstruct = Reflect.construct;
+  const zoneSuffix = /(?:Z|[+-]\d\d:?\d\d|GMT|UTC)\s*(?:\([^)]*\))?\s*$/i;
+  const isoDateOnly = /^\s*[+-]?\d{4,6}(?:-\d\d(?:-\d\d)?)?\s*$/;
+  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  function parseAsUtc(value) {
+    const str = String(value);
+    const t = reflectApply(nativeParse, NativeDate, [str]);
+    if (t !== t || zoneSuffix.test(str) || isoDateOnly.test(str)) return t;
+    // 原生按宿主本地时间解析了不带时区的串：扣掉宿主时区偏移，改为按 UTC 解释。
+    const off = reflectApply(nativeGetTzOffset, reflectConstruct(NativeDate, [t]), []);
+    return t - off * 60000;
+  }
+
+  function pad(n, width) {
+    return String(n).padStart(width, '0');
+  }
+
+  function timeValue(d) {
+    return reflectApply(nativeGetTime, d, []);
+  }
+
+  function datePart(d) {
+    const y = d.getUTCFullYear();
+    const year = y < 0 ? '-' + pad(-y, 6) : pad(y, 4);
+    return dayNames[d.getUTCDay()] + ' ' + monthNames[d.getUTCMonth()] + ' ' +
+      pad(d.getUTCDate(), 2) + ' ' + year;
+  }
+
+  function timePart(d) {
+    return pad(d.getUTCHours(), 2) + ':' + pad(d.getUTCMinutes(), 2) + ':' +
+      pad(d.getUTCSeconds(), 2) + ' GMT+0000 (Coordinated Universal Time)';
+  }
+
+  function localeDate(d) {
+    return (d.getUTCMonth() + 1) + '/' + d.getUTCDate() + '/' + d.getUTCFullYear();
+  }
+
+  function localeTime(d) {
+    const h = d.getUTCHours();
+    return ((h % 12) || 12) + ':' + pad(d.getUTCMinutes(), 2) + ':' + pad(d.getUTCSeconds(), 2) +
+      (h < 12 ? ' AM' : ' PM');
+  }
+
+  function formatter(fn) {
+    return function () {
+      const t = timeValue(this);
+      return t !== t ? 'Invalid Date' : fn(this);
+    };
+  }
+
+  function FlDate(...args) {
+    if (new.target === undefined) {
+      return datePart(reflectConstruct(NativeDate, [native.now()])) + ' ' +
+        timePart(reflectConstruct(NativeDate, [native.now()]));
+    }
+    let t;
+    if (args.length === 0) {
+      t = native.now();
+    } else if (args.length === 1) {
+      const v = args[0];
+      if (v instanceof NativeDate) t = timeValue(v);
+      else t = typeof v === 'string' ? parseAsUtc(v) : Number(v);
+    } else {
+      t = reflectApply(nativeUTC, NativeDate, args);
+    }
+    return reflectConstruct(NativeDate, [t], new.target);
+  }
+
+  function defineHidden(obj, name, value) {
+    Object.defineProperty(obj, name, { value, writable: true, configurable: true, enumerable: false });
+  }
+
+  Object.defineProperty(FlDate, 'length', { value: 7, configurable: true });
+  Object.defineProperty(FlDate, 'prototype', { value: nativeDateProto, writable: false });
+  defineHidden(nativeDateProto, 'constructor', FlDate);
+  defineHidden(FlDate, 'UTC', nativeUTC);
+  defineHidden(FlDate, 'parse', function parse(s) {
+    return parseAsUtc(s);
+  });
+  defineHidden(FlDate, 'now', function now() {
+    return native.now();
+  });
+  for (const unit of ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds']) {
+    defineHidden(nativeDateProto, 'get' + unit, nativeDateProto['getUTC' + unit]);
+    if (unit !== 'Day') defineHidden(nativeDateProto, 'set' + unit, nativeDateProto['setUTC' + unit]);
+  }
+  defineHidden(nativeDateProto, 'getTimezoneOffset', function getTimezoneOffset() {
+    const t = timeValue(this);
+    return t !== t ? NaN : 0;
+  });
+  if (typeof nativeDateProto.getYear === 'function') {
+    defineHidden(nativeDateProto, 'getYear', function getYear() {
+      return this.getUTCFullYear() - 1900;
+    });
+  }
+  defineHidden(nativeDateProto, 'toString', formatter((d) => datePart(d) + ' ' + timePart(d)));
+  defineHidden(nativeDateProto, 'toDateString', formatter(datePart));
+  defineHidden(nativeDateProto, 'toTimeString', formatter(timePart));
+  defineHidden(nativeDateProto, 'toLocaleString', formatter((d) => localeDate(d) + ', ' + localeTime(d)));
+  defineHidden(nativeDateProto, 'toLocaleDateString', formatter(localeDate));
+  defineHidden(nativeDateProto, 'toLocaleTimeString', formatter(localeTime));
+  global.Date = FlDate;
+
   // Math.random 使用固定种子的 mulberry32（种子来自 ScriptConfig::random_seed）。
   let randomState = Number(options.randomSeed) >>> 0;
   Math.random = function random() {

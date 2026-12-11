@@ -179,14 +179,7 @@ document.getElementById('blocked').addEventListener('click', function (ev) {
 #[test]
 fn security_sandbox_blocks_network_traversal_and_infinite_loops() {
     let html = r#"<!DOCTYPE html><html><body><a id="ext" href="https://example.com/x">ext</a></body></html>"#;
-    let mut sess = ScriptSession::new(
-        html,
-        ScriptConfig {
-            loop_iteration_limit: 50_000,
-            ..ScriptConfig::default()
-        },
-    )
-    .unwrap();
+    let mut sess = session(html);
 
     // 不暴露任何联网 API。
     let net_check = sess
@@ -200,10 +193,23 @@ fn security_sandbox_blocks_network_traversal_and_infinite_loops() {
     assert!(sess.click("#ext").unwrap());
     assert!(sess.host_actions().unwrap().is_empty());
 
-    // 朴素死循环被单帧迭代上限及时中断，会话仍可继续使用。
-    let err = sess.eval_script("while (true) {}").unwrap_err();
-    assert!(err.contains("JS 执行失败"), "应因循环上限报错：{err}");
-    assert_eq!(sess.eval_script("1 + 1").unwrap(), "2");
+    // 朴素死循环（含被 try/catch 包住的）由 QuickJS 中断回调在墙钟上限内打断，中断异常不可捕获，
+    // 会话作废。
+    let mut spin = ScriptSession::new(
+        "<html><body></body></html>",
+        ScriptConfig {
+            call_time_limit: Duration::from_millis(300),
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let t = Instant::now();
+    let err = spin
+        .eval_script("try { while (true) {} } catch (e) { 'caught' }")
+        .unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(err.contains("墙钟"), "应因墙钟上限报错：{err}");
+    assert!(spin.is_dead());
 
     // 拒绝加载 http/https 外链 <script src>：记为脚本错误，不中断文档。
     let remote_html = r#"<!DOCTYPE html><html><head><script src="https://evil.example/x.js"></script></head><body></body></html>"#;
@@ -407,7 +413,7 @@ fn s4_nested_loops_through_calls_hit_wall_clock() {
 
 #[test]
 fn s4_callbacks_inside_natives_are_bounded() {
-    // forEach 回调里跑的代码不经过顶层让出点，仍受墙钟（宿主侧）与指令预算约束。
+    // forEach 回调里跑的代码同样会被 QuickJS 中断回调打断（墙钟 / 指令预算）。
     let mut sess = ScriptSession::new("<html><body></body></html>", timed_config()).unwrap();
     let t = Instant::now();
     let err = sess
@@ -419,7 +425,7 @@ fn s4_callbacks_inside_natives_are_bounded() {
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     assert!(err.contains("作废"), "{err}");
 
-    // 指令预算：会话生命周期内的总指令数有硬上限。
+    // 指令预算：会话生命周期内的总执行步（QuickJS 轮询计数）有硬上限。
     let mut small = ScriptSession::new(
         "<html><body></body></html>",
         ScriptConfig {
@@ -448,7 +454,7 @@ fn s4_settle_timers_is_bounded() {
 
 #[test]
 fn s4_catastrophic_regex_returns_control_to_host() {
-    // regress 回溯无法被打断：宿主在墙钟上限后拿回控制权，工作线程被丢弃。
+    // QuickJS 的正则回溯会轮询中断回调：墙钟上限内在引擎内被打断，会话作废。
     let mut sess = ScriptSession::new("<html><body></body></html>", timed_config()).unwrap();
     let t = Instant::now();
     let err = sess
@@ -481,7 +487,11 @@ fn s4_memory_and_dom_quotas() {
             "#,
         )
         .unwrap();
-    assert_eq!(out, "QuotaExceededError,true,QuotaExceededError,RangeError");
+    // ArrayBuffer 不再单设上限，统一受 JS 堆上限约束：超限抛 QuickJS 的 InternalError（out of memory）。
+    assert_eq!(
+        out,
+        "QuotaExceededError,true,QuotaExceededError,InternalError"
+    );
 }
 
 // ---------- H1：本地脚本路径在访问文件系统前拒绝 ----------
@@ -608,7 +618,12 @@ window.addEventListener('load', function () { log.push('load'); setTimeout(funct
     assert_eq!(report.errors.len(), 4, "{:?}", report.errors);
     assert!(report.errors[0].contains("boom"));
     assert!(report.errors[1].contains("未配置本地脚本目录"));
-    assert!(report.errors[2].contains("语法错误"));
+    // QuickJS 的解析错误是 SyntaxError 异常（Boa 时代的「JS 语法错误」前缀不再单列）。
+    assert!(
+        report.errors[2].contains("SyntaxError"),
+        "{:?}",
+        report.errors
+    );
     assert!(report.errors[3].contains("in listener"));
 }
 
@@ -737,6 +752,18 @@ fn c5_protocol_case_whitespace_determinism_and_attribute_order() {
         first.starts_with("1700000000000,1700000000000,22,0,"),
         "{first}"
     );
+    // 本地时间格式化、多参数构造与不带时区的解析都按 UTC（与宿主机时区无关），不暴露真实时钟。
+    assert_eq!(
+        other
+            .eval_script(
+                "[String(new Date(0)), new Date(2020, 0, 2, 3, 4, 5).getTime(), \
+                 Date.parse('2020-01-02T03:04:05'), new Date(0).toLocaleString(), \
+                 typeof performance, new Date(0) instanceof Date].join('|')"
+            )
+            .unwrap(),
+        "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)|1577934245000|\
+         1577934245000|1/1/1970, 12:00:00 AM|undefined|true"
+    );
 
     sess.eval_script("var p = document.getElementById('p'); p.setAttribute('id', 'p2'); p.setAttribute('aria-x', '1');")
         .unwrap();
@@ -747,22 +774,104 @@ fn c5_protocol_case_whitespace_determinism_and_attribute_order() {
     );
 }
 
+// ---------- Q1–Q3：QuickJS 原生防护（Boa 0.20 下分别是进程崩溃 / 不受限 / 不可中断） ----------
+
+#[test]
+fn q1_deep_nesting_reports_error_instead_of_crashing() {
+    // Boa 0.20 在 release 约 7 千层、debug 约 1 千层即栈溢出让整个进程中止；QuickJS 受
+    // `max_stack_size` 约束，抛 RangeError，会话继续可用。
+    let mut sess = session("<html><body></body></html>");
+    let depth = 100_000;
+    let literal = format!("var x = {}1{}; 'ok'", "[".repeat(depth), "]".repeat(depth));
+    let err = sess.eval_script(&literal).unwrap_err();
+    assert!(err.contains("RangeError"), "数组字面量：{err}");
+
+    let json_src = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+    sess.eval_script(&format!("var deepJson = '{json_src}'; deepJson.length"))
+        .unwrap();
+    let err = sess.eval_script("JSON.parse(deepJson)").unwrap_err();
+    assert!(err.contains("RangeError"), "JSON.parse：{err}");
+
+    sess.eval_script("var deep = []; for (var i = 0; i < 100000; i++) deep = [deep]; 0")
+        .unwrap();
+    let err = sess.eval_script("JSON.stringify(deep).length").unwrap_err();
+    assert!(err.contains("RangeError"), "JSON.stringify：{err}");
+    let err = sess.eval_script("String(deep).length").unwrap_err();
+    assert!(err.contains("RangeError"), "String(嵌套数组)：{err}");
+
+    // 栈上限异常是普通异常：脚本可以捕获，会话不作废。
+    assert_eq!(
+        sess.eval_script("try { JSON.parse(deepJson); 'no' } catch (e) { e.name }")
+            .unwrap(),
+        "RangeError"
+    );
+    assert!(!sess.is_dead());
+    assert_eq!(sess.eval_script("1 + 1").unwrap(), "2");
+}
+
+#[test]
+fn q2_large_allocations_hit_memory_limit() {
+    // Boa 0.20 没有堆上限，'x'.repeat(2**28) 会真的分配约 512 MiB；QuickJS 受 `memory_limit` 约束。
+    let mut sess = ScriptSession::new(
+        "<html><body></body></html>",
+        ScriptConfig {
+            memory_limit: 32 * 1024 * 1024,
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let t = Instant::now();
+    let err = sess.eval_script("'x'.repeat(2 ** 28).length").unwrap_err();
+    assert!(err.contains("out of memory"), "{err}");
+    let out = sess
+        .eval_script(
+            "var keep = []; \
+             try { for (;;) keep.push(new Array(100000).fill(1)); } \
+             catch (e) { keep = null; e.message }",
+        )
+        .unwrap();
+    assert_eq!(out, "out of memory");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    // 超限后释放引用即可继续使用会话。
+    assert!(!sess.is_dead());
+    assert_eq!(
+        sess.eval_script("document.body.appendChild(document.createElement('p')); 'ok'")
+            .unwrap(),
+        "ok"
+    );
+}
+
+#[test]
+fn q3_catastrophic_regex_is_interrupted_inside_engine() {
+    // Boa 的 regress 回溯不可中断，只能靠宿主丢弃线程（线程在后台继续跑）。QuickJS-ng 的 libregexp
+    // 每 1 万回溯步轮询一次中断回调：墙钟上限一到就在引擎内被打断（不可被 catch），工作线程正常
+    // 返回作废应答，而不是走宿主「限时等待超时 → 丢弃线程」的兜底路径。
+    let mut sess = ScriptSession::new("<html><body></body></html>", timed_config()).unwrap();
+    let t = Instant::now();
+    let err = sess
+        .eval_script("try { /^(a+)+$/.test('a'.repeat(40) + 'b') } catch (e) { 'caught' }")
+        .unwrap_err();
+    let elapsed = t.elapsed();
+    assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(700), "{elapsed:?}");
+    assert_eq!(err, "脚本执行超过墙钟上限，会话已作废");
+    assert!(sess.is_dead());
+}
+
 // ---------- 真实 jQuery 3.7.1 ----------
 
-/// 需要通过环境变量 `FL_TEST_JQUERY_DIR` 提供真实上游 jQuery 3.7.1（slim / full）。
-/// 缺文件时测试失败而不是空过；默认 ignored，PR #34 把 jQuery 语料合入后改为必跑。
-#[test]
-#[ignore = "需要 FL_TEST_JQUERY_DIR 指向含 jquery-3.7.1(.slim).min.js 的目录；PR #34 合并后改为必跑"]
-fn real_jquery_3_7_1_runs_in_boa_dom_subset() {
-    let dir = std::env::var_os("FL_TEST_JQUERY_DIR")
-        .map(PathBuf::from)
-        .expect("FL_TEST_JQUERY_DIR 未设置");
+/// 仓库内固定的官方 jQuery 3.7.1 min（PR #34 合入的词典语料，见同目录 manifest.json 的 sha256）。
+fn repo_jquery_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/corpus/dict/mdx/vendor/jquery-3.7.1.min.js")
+}
 
-    for (label, test_anim) in [
-        ("jquery-3.7.1.slim.min.js", false),
-        ("jquery-3.7.1.min.js", true),
-    ] {
-        let path = dir.join(label);
+#[test]
+fn real_jquery_3_7_1_runs_in_quickjs_dom_subset() {
+    {
+        let path = repo_jquery_path();
+        let label = "jquery-3.7.1.min.js";
+        let test_anim = true;
         let jq_code = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", path.display()));
         let html = r#"<!DOCTYPE html>

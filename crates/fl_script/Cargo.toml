@@ -5,12 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Sandboxed JavaScript engine (Boa) and dictionary DOM subset for fushi-layout"
+description = "Sandboxed JavaScript engine (QuickJS via rquickjs) and dictionary DOM subset for fushi-layout"
 
 [dependencies]
-# `fuzz` 特性提供 Context 级的字节码指令计数（同步 / 异步、回调内外都递减），
-# 是 Boa 0.20 唯一能给整个会话设硬性指令预算的钩子，见 docs/script-engine.md §4。
-boa_engine = { version = "0.20", features = ["fuzz"] }
+# QuickJS-ng（MIT）随 rquickjs-sys 以源码形式内置并用 cc 编译，需要各端 C 编译器；
+# 0.11 是 MSRV 1.85（与本仓 rust-version 一致）的最新版本，0.12+ 需要更新的 rustc。
+# 只用安全 API：内存 / 栈上限与中断回调都是 rquickjs::Runtime 的安全方法，本 crate 零 unsafe。
+# `allocator`：QuickJS 的堆分配经 RustAllocator 走 Rust 全局分配器（与宿主统一记账、便于基准测内存）。
+rquickjs = { version = "0.11", default-features = false, features = ["std", "allocator"] }
 html5ever = "0.29"
 serde.workspace = true
 serde_json.workspace = true

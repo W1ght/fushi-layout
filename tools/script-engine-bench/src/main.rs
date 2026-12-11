@@ -1,25 +1,28 @@
 //! Issue #18 引擎选型实测：同一份 DOM 子集垫片（`crates/fl_script/src/dom_shim.js`）、同一个 Rust DOM
 //! （`fl_script::dom::ScriptDom`）、同一段 jQuery 3.7.1 与同一组操作，分别跑在
-//! - Boa 0.20：直接用 `fl_script::ScriptSession`（含工作线程、墙钟 / 指令预算等全部沙箱开销）；
-//! - QuickJS（rquickjs 0.11）：本文件内实现同名原生桥，垫片与操作完全相同。
+//! - QuickJS（rquickjs 0.11 / QuickJS-ng）：直接用 `fl_script::ScriptSession`（已选定的生产实现，
+//!   含工作线程、中断回调、内存 / 栈上限等全部沙箱开销）；
+//! - Boa 0.20：本文件内实现同名原生桥（线程局部状态 + 函数指针，不含沙箱预算），垫片与操作完全相同。
 //!
-//! 内存用计数型全局分配器统计（QuickJS 通过 `RustAllocator` 也走 Rust 分配器，两边口径一致）。
+//! 内存用计数型全局分配器统计（`fl_script` 让 QuickJS 经 `RustAllocator` 走 Rust 分配器，两边口径一致）。
 //!
-//! 用法：`cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- <jquery.js> [轮数]`
+//! 用法：
+//! - `cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- <jquery.js> [轮数]`
+//! - `cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- --probe`
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-
 use std::time::{Duration, Instant};
 
-use fl_script::dom::{DomError, ScriptDom};
+use boa_engine::object::ObjectInitializer;
+use boa_engine::{
+    js_string, Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source,
+};
+use fl_script::dom::{DomError, NodeId, ScriptDom};
 use fl_script::{ScriptConfig, ScriptSession};
 use peak_alloc::PeakAlloc;
-use rquickjs::allocator::RustAllocator;
-
-use either::Either;
-use rquickjs::{Ctx, Function, Object};
+use serde::Serialize;
 
 // 计数型全局分配器（peak_alloc 提供，本文件不写 unsafe）。
 #[global_allocator]
@@ -39,6 +42,7 @@ fn reset_peak() -> usize {
 }
 
 const DOM_SHIM_JS: &str = include_str!("../../../crates/fl_script/src/dom_shim.js");
+const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 
 const HTML: &str = r#"<!DOCTYPE html>
 <html lang="en"><head><style>
@@ -82,419 +86,376 @@ fn panel_display(dom: &ScriptDom) -> String {
         .unwrap_or_default()
 }
 
-fn bench_boa(jq: &str) -> Sample {
-    let mut s = Sample::default();
-    let t = Instant::now();
-    let bare = boa_engine::Context::default();
-    s.cold_engine = t.elapsed();
-    drop(bare);
-
-    let base = reset_peak();
-    let config = ScriptConfig {
+fn bench_config() -> ScriptConfig {
+    ScriptConfig {
         call_time_limit: Duration::from_secs(30),
         ..ScriptConfig::default()
-    };
+    }
+}
+
+fn bench_qjs(jq: &str) -> Sample {
+    let mut s = Sample::default();
     let t = Instant::now();
-    let mut sess = ScriptSession::new(HTML, config).expect("Boa 会话");
+    let bare_rt = rquickjs::Runtime::new().expect("qjs rt");
+    let bare_ctx = rquickjs::Context::full(&bare_rt).expect("qjs ctx");
+    s.cold_engine = t.elapsed();
+    drop(bare_ctx);
+    drop(bare_rt);
+
+    let base = reset_peak();
+    let t = Instant::now();
+    let mut sess = ScriptSession::new(HTML, bench_config()).expect("QuickJS 会话");
     s.init = t.elapsed();
 
     let t = Instant::now();
-    sess.eval_script(jq).expect("Boa 加载 jQuery");
+    sess.eval_script(jq).expect("QuickJS 加载 jQuery");
     s.load_jq = t.elapsed();
 
     let t = Instant::now();
-    sess.eval_script(READY_JS).expect("Boa ready");
-    let report = sess.run_document_scripts().expect("Boa 生命周期");
+    sess.eval_script(READY_JS).expect("QuickJS ready");
+    let report = sess.run_document_scripts().expect("QuickJS 生命周期");
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     s.ready = t.elapsed();
 
     let t = Instant::now();
-    assert!(sess.click("#btn").expect("Boa 点击"));
+    assert!(sess.click("#btn").expect("QuickJS 点击"));
     s.click = t.elapsed();
 
-    let display = sess.with_dom(panel_display).expect("Boa DOM");
-    assert_eq!(display, "block", "Boa: jQuery .toggle() 未生效");
+    let display = sess.with_dom(panel_display).expect("QuickJS DOM");
+    assert_eq!(display, "block", "QuickJS: jQuery .toggle() 未生效");
     s.peak_bytes = peak_bytes().saturating_sub(base);
     s.retained_bytes = current_bytes().saturating_sub(base);
     drop(sess);
     s
 }
 
-/// QuickJS 侧共享状态：同一个 Rust DOM + 虚拟时钟定时器。
-struct QjsState {
+// ---------------- Boa：最小原生桥（对照用，不含沙箱预算） ----------------
+
+/// Boa 侧共享状态：同一个 Rust DOM + 虚拟时钟定时器。
+struct BoaState {
     dom: ScriptDom,
     now_ms: u64,
     next_timer: u64,
     timers: BTreeMap<u64, (u64, u64, bool)>,
 }
 
-type St = Rc<RefCell<QjsState>>;
-
-fn dom_err(e: &DomError) -> String {
-    format!("{}:{e}", e.dom_exception_name())
+thread_local! {
+    static BOA_STATE: RefCell<Option<Rc<RefCell<BoaState>>>> = const { RefCell::new(None) };
 }
 
-fn id_or_err(r: Result<usize, DomError>) -> Either<i32, String> {
-    match r {
-        Ok(id) => Either::Left(id as i32),
-        Err(e) => Either::Right(dom_err(&e)),
-    }
+fn st() -> Rc<RefCell<BoaState>> {
+    BOA_STATE.with(|s| s.borrow().clone()).expect("Boa 状态未初始化")
 }
 
-fn unit_or_err<T>(r: Result<T, DomError>) -> Option<String> {
-    r.err().map(|e| dom_err(&e))
+fn s_val(s: &str) -> JsValue {
+    JsValue::from(js_string!(s))
 }
 
-fn opt_id(id: Option<usize>) -> i32 {
-    id.map_or(-1, |v| v as i32)
+fn json_val<T: Serialize>(v: &T) -> JsValue {
+    s_val(&serde_json::to_string(v).unwrap_or_default())
 }
 
-fn json<T: serde_json_lite::ToJson>(v: T) -> String {
-    v.to_json()
+fn dom_err(e: &DomError) -> JsValue {
+    s_val(&format!("{}:{e}", e.dom_exception_name()))
 }
 
-/// 极简 JSON 输出（避免给基准再引 serde_json）。
-mod serde_json_lite {
-    pub trait ToJson {
-        fn to_json(&self) -> String;
-    }
-    impl ToJson for Vec<usize> {
-        fn to_json(&self) -> String {
-            let parts: Vec<String> = self.iter().map(ToString::to_string).collect();
-            format!("[{}]", parts.join(","))
-        }
-    }
-    pub fn quote(s: &str) -> String {
-        let mut out = String::from("\"");
-        for c in s.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-        out
-    }
+fn id_val(id: NodeId) -> JsValue {
+    JsValue::from(i32::try_from(id).unwrap_or(i32::MAX))
 }
 
-macro_rules! bridge_fn {
-    ($ctx:expr, $obj:expr, $st:expr, $name:literal, $f:expr) => {{
-        let st = $st.clone();
-        let f = $f;
-        $obj.set(
-            $name,
-            Function::new(
-                $ctx.clone(),
-                move |a: rquickjs::function::Rest<rquickjs::Value>| f(&st, a.0),
-            )?,
-        )?;
-    }};
+fn opt_id(id: Option<NodeId>) -> JsValue {
+    JsValue::from(id.map_or(-1, |v| i32::try_from(v).unwrap_or(i32::MAX)))
 }
 
-fn arg_i(a: &[rquickjs::Value], i: usize) -> i64 {
-    a.get(i).and_then(|v| v.as_number()).unwrap_or(-1.0) as i64
+fn id_or_err(r: Result<NodeId, DomError>) -> JsValue {
+    r.map_or_else(|e| dom_err(&e), id_val)
 }
 
-fn arg_s(a: &[rquickjs::Value], i: usize) -> String {
-    a.get(i)
-        .and_then(|v| v.as_string())
-        .and_then(|s| s.to_string().ok())
-        .unwrap_or_default()
+fn unit_or_err<T>(r: Result<T, DomError>) -> JsValue {
+    r.map_or_else(|e| dom_err(&e), |_| JsValue::undefined())
 }
 
-fn arg_b(a: &[rquickjs::Value], i: usize) -> bool {
-    a.get(i).and_then(|v| v.as_bool()).unwrap_or(false)
+fn a_num(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<f64> {
+    a.get_or_undefined(i).to_number(ctx)
 }
 
-fn valid(st: &St, id: i64) -> Option<usize> {
-    let id = usize::try_from(id).ok()?;
-    st.borrow().dom.check_id(id).ok()
+fn a_str(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<String> {
+    Ok(a.get_or_undefined(i).to_string(ctx)?.to_std_string_escaped())
 }
 
-fn build_bridge<'js>(ctx: &Ctx<'js>, st: &St) -> rquickjs::Result<Object<'js>> {
-    let b = Object::new(ctx.clone())?;
-    type A<'a> = Vec<rquickjs::Value<'a>>;
-    bridge_fn!(ctx, b, st, "getNodeInfoJson", |st: &St, a: A| {
-        let id = valid(st, arg_i(&a, 0)).unwrap_or(0);
-        let s = st.borrow();
-        format!(
-            "{{\"nodeType\":{},\"tag\":{}}}",
-            s.dom.nodes[id].kind.node_type(),
-            serde_json_lite::quote(s.dom.tag_name(id).unwrap_or(""))
-        )
-    });
-    bridge_fn!(ctx, b, st, "getSpecialNode", |st: &St, a: A| {
-        opt_id(valid(st, arg_i(&a, 0)).and_then(|d| st.borrow().dom.special_node(d, &arg_s(&a, 1))))
-    });
-    bridge_fn!(ctx, b, st, "createSubDocument", |st: &St, _a: A| {
-        id_or_err(st.borrow_mut().dom.create_sub_document())
-    });
-    bridge_fn!(ctx, b, st, "createElem", |st: &St, a: A| {
-        id_or_err(st.borrow_mut().dom.create_element(&arg_s(&a, 0)))
-    });
-    bridge_fn!(ctx, b, st, "createText", |st: &St, a: A| {
-        id_or_err(st.borrow_mut().dom.create_text(&arg_s(&a, 0)))
-    });
-    bridge_fn!(ctx, b, st, "createComment", |st: &St, a: A| {
-        id_or_err(st.borrow_mut().dom.create_comment(&arg_s(&a, 0)))
-    });
-    bridge_fn!(ctx, b, st, "createFragment", |st: &St, _a: A| {
-        id_or_err(st.borrow_mut().dom.create_fragment())
-    });
-    let st2 = st.clone();
-    b.set(
-        "getAttr",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, id: f64, name: String| -> rquickjs::Result<rquickjs::Value<'js>> {
-                let v = valid(&st2, id as i64)
-                    .and_then(|id| st2.borrow().dom.attr(id, &name).map(str::to_owned));
-                match v {
-                    Some(s) => Ok(rquickjs::String::from_str(ctx, &s)?.into_value()),
-                    None => Ok(rquickjs::Value::new_null(ctx)),
-                }
-            },
-        )?,
-    )?;
-    bridge_fn!(ctx, b, st, "setAttr", |st: &St, a: A| {
-        if let Some(id) = valid(st, arg_i(&a, 0)) {
-            st.borrow_mut()
-                .dom
-                .set_attr(id, &arg_s(&a, 1), &arg_s(&a, 2));
-        }
-    });
-    bridge_fn!(ctx, b, st, "removeAttr", |st: &St, a: A| {
-        if let Some(id) = valid(st, arg_i(&a, 0)) {
-            st.borrow_mut().dom.remove_attr(id, &arg_s(&a, 1));
-        }
-    });
-    bridge_fn!(ctx, b, st, "hasAttr", |st: &St, a: A| {
-        valid(st, arg_i(&a, 0)).is_some_and(|id| st.borrow().dom.has_attr(id, &arg_s(&a, 1)))
-    });
-    bridge_fn!(ctx, b, st, "getAttrsJson", |st: &St, a: A| {
-        let pairs = valid(st, arg_i(&a, 0))
-            .map(|id| st.borrow().dom.attrs_pairs(id))
-            .unwrap_or_default();
-        let parts: Vec<String> = pairs
-            .iter()
-            .map(|(k, v)| {
-                format!(
-                    "[{},{}]",
-                    serde_json_lite::quote(k),
-                    serde_json_lite::quote(v)
-                )
-            })
-            .collect();
-        format!("[{}]", parts.join(","))
-    });
-    bridge_fn!(ctx, b, st, "getText", |st: &St, a: A| {
-        valid(st, arg_i(&a, 0))
-            .map(|id| st.borrow().dom.text_content(id))
-            .unwrap_or_default()
-    });
-    bridge_fn!(ctx, b, st, "setText", |st: &St, a: A| {
-        let id = arg_i(&a, 0).max(0) as usize;
-        unit_or_err(st.borrow_mut().dom.set_text_content(id, &arg_s(&a, 1)))
-    });
-    bridge_fn!(ctx, b, st, "getInnerHtml", |st: &St, a: A| {
-        valid(st, arg_i(&a, 0))
-            .map(|id| st.borrow().dom.inner_html(id))
-            .unwrap_or_default()
-    });
-    bridge_fn!(ctx, b, st, "setInnerHtml", |st: &St, a: A| {
-        let id = arg_i(&a, 0).max(0) as usize;
-        unit_or_err(st.borrow_mut().dom.set_inner_html(id, &arg_s(&a, 1)))
-    });
-    bridge_fn!(ctx, b, st, "getOuterHtml", |st: &St, a: A| {
-        valid(st, arg_i(&a, 0))
-            .map(|id| st.borrow().dom.outer_html(id))
-            .unwrap_or_default()
-    });
-    bridge_fn!(ctx, b, st, "getParent", |st: &St, a: A| {
-        opt_id(valid(st, arg_i(&a, 0)).and_then(|id| st.borrow().dom.nodes[id].parent))
-    });
-    bridge_fn!(ctx, b, st, "getSibling", |st: &St, a: A| {
-        let delta = arg_i(&a, 1) as i32;
-        opt_id(
-            valid(st, arg_i(&a, 0)).and_then(|id| st.borrow().dom.sibling(id, delta, arg_b(&a, 2))),
-        )
-    });
-    bridge_fn!(ctx, b, st, "getChildNodesJson", |st: &St, a: A| {
-        json(
-            valid(st, arg_i(&a, 0))
-                .map(|id| st.borrow().dom.nodes[id].children.clone())
-                .unwrap_or_default(),
-        )
-    });
-    bridge_fn!(ctx, b, st, "getChildrenJson", |st: &St, a: A| {
-        json(
-            valid(st, arg_i(&a, 0))
-                .map(|id| st.borrow().dom.element_children(id))
-                .unwrap_or_default(),
-        )
-    });
-    bridge_fn!(ctx, b, st, "appendChild", |st: &St, a: A| {
-        let (p, c) = (arg_i(&a, 0).max(0) as usize, arg_i(&a, 1).max(0) as usize);
-        unit_or_err(st.borrow_mut().dom.append_child(p, c))
-    });
-    bridge_fn!(ctx, b, st, "insertBefore", |st: &St, a: A| {
-        let (p, c, r) = (
-            arg_i(&a, 0).max(0) as usize,
-            arg_i(&a, 1).max(0) as usize,
-            arg_i(&a, 2),
-        );
-        let r = usize::try_from(r).ok();
-        unit_or_err(st.borrow_mut().dom.insert_before(p, c, r))
-    });
-    bridge_fn!(ctx, b, st, "removeChild", |st: &St, a: A| {
-        let (p, c) = (arg_i(&a, 0).max(0) as usize, arg_i(&a, 1).max(0) as usize);
-        unit_or_err(st.borrow_mut().dom.remove_child(p, c))
-    });
-    bridge_fn!(ctx, b, st, "replaceChild", |st: &St, a: A| {
-        let (p, n, o) = (
-            arg_i(&a, 0).max(0) as usize,
-            arg_i(&a, 1).max(0) as usize,
-            arg_i(&a, 2).max(0) as usize,
-        );
-        unit_or_err(st.borrow_mut().dom.replace_child(p, n, o))
-    });
-    bridge_fn!(ctx, b, st, "cloneNode", |st: &St, a: A| {
-        let id = arg_i(&a, 0).max(0) as usize;
-        id_or_err(st.borrow_mut().dom.clone_node(id, arg_b(&a, 1)))
-    });
-    bridge_fn!(ctx, b, st, "contains", |st: &St, a: A| {
-        match (valid(st, arg_i(&a, 0)), valid(st, arg_i(&a, 1))) {
-            (Some(x), Some(y)) => st.borrow().dom.contains(x, y),
-            _ => false,
-        }
-    });
-    bridge_fn!(ctx, b, st, "isConnected", |st: &St, a: A| {
-        valid(st, arg_i(&a, 0)).is_some_and(|id| st.borrow().dom.is_connected(id))
-    });
-    bridge_fn!(ctx, b, st, "comparePos", |st: &St, a: A| {
-        match (valid(st, arg_i(&a, 0)), valid(st, arg_i(&a, 1))) {
-            (Some(x), Some(y)) => i32::from(st.borrow().dom.compare_document_position(x, y)),
-            _ => 1,
-        }
-    });
-    bridge_fn!(ctx, b, st, "getById", |st: &St, a: A| {
-        opt_id(
-            valid(st, arg_i(&a, 0))
-                .and_then(|r| st.borrow().dom.get_element_by_id(r, &arg_s(&a, 1))),
-        )
-    });
-    bridge_fn!(ctx, b, st, "getByTagJson", |st: &St, a: A| {
-        json(
-            valid(st, arg_i(&a, 0))
-                .map(|r| st.borrow().dom.get_elements_by_tag_name(r, &arg_s(&a, 1)))
-                .unwrap_or_default(),
-        )
-    });
-    bridge_fn!(ctx, b, st, "getByClassJson", |st: &St, a: A| {
-        json(
-            valid(st, arg_i(&a, 0))
-                .map(|r| st.borrow().dom.get_elements_by_class_name(r, &arg_s(&a, 1)))
-                .unwrap_or_default(),
-        )
-    });
-    // 选择器错误需要变成 JS SyntaxError：返回 Err 由 rquickjs 抛异常。
-    let st2 = st.clone();
-    b.set(
-        "queryOne",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, root: i32, sel: String| {
-            let r = st2.borrow().dom.query_selector(root.max(0) as usize, &sel);
-            r.map(opt_id)
-                .map_err(|e| rquickjs::Exception::throw_syntax(&ctx, &e))
-        })?,
-    )?;
-    let st2 = st.clone();
-    b.set(
-        "queryAllJson",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, root: i32, sel: String| {
-            let r = st2
+/// 节点 ID：越界或非法时报 TypeError（与 fl_script 一致）。
+fn a_node(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<NodeId> {
+    let n = a_num(a, i, ctx)?;
+    let id = if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
+        n as NodeId
+    } else {
+        usize::MAX
+    };
+    st().borrow()
+        .dom
+        .check_id(id)
+        .map_err(|_| JsNativeError::typ().with_message("无效节点").into())
+}
+
+fn syntax_err(e: String) -> boa_engine::JsError {
+    JsNativeError::syntax().with_message(e).into()
+}
+
+type BoaFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
+
+fn boa_bridge(ctx: &mut Context) -> JsObject {
+    let functions: &[(&str, BoaFn)] = &[
+        ("getNodeInfoJson", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let s = st();
+            let s = s.borrow();
+            Ok(s_val(
+                &serde_json::json!({
+                    "nodeType": s.dom.nodes[id].kind.node_type(),
+                    "tag": s.dom.tag_name(id).unwrap_or(""),
+                })
+                .to_string(),
+            ))
+        }),
+        ("getSpecialNode", |_, a, c| {
+            let d = a_node(a, 0, c)?;
+            let name = a_str(a, 1, c)?;
+            Ok(opt_id(st().borrow().dom.special_node(d, &name)))
+        }),
+        ("createSubDocument", |_, _, _| {
+            Ok(id_or_err(st().borrow_mut().dom.create_sub_document()))
+        }),
+        ("createElem", |_, a, c| {
+            let t = a_str(a, 0, c)?;
+            Ok(id_or_err(st().borrow_mut().dom.create_element(&t)))
+        }),
+        ("createText", |_, a, c| {
+            let t = a_str(a, 0, c)?;
+            Ok(id_or_err(st().borrow_mut().dom.create_text(&t)))
+        }),
+        ("createComment", |_, a, c| {
+            let t = a_str(a, 0, c)?;
+            Ok(id_or_err(st().borrow_mut().dom.create_comment(&t)))
+        }),
+        ("createFragment", |_, _, _| {
+            Ok(id_or_err(st().borrow_mut().dom.create_fragment()))
+        }),
+        ("getAttr", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let name = a_str(a, 1, c)?;
+            Ok(st()
                 .borrow()
                 .dom
-                .query_selector_all(root.max(0) as usize, &sel);
-            r.map(json)
-                .map_err(|e| rquickjs::Exception::throw_syntax(&ctx, &e))
-        })?,
-    )?;
-    let st2 = st.clone();
-    b.set(
-        "matches",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: i32, sel: String| {
-            let dom = &st2.borrow().dom;
-            fl_script::selector::matches_selector_list(dom, id.max(0) as usize, &sel)
-                .map_err(|e| rquickjs::Exception::throw_syntax(&ctx, &e))
-        })?,
-    )?;
-    bridge_fn!(ctx, b, st, "getComputedStyleJson", |st: &St, a: A| {
-        let map = valid(st, arg_i(&a, 0))
-            .map(|id| st.borrow().dom.computed_style_map(id))
-            .unwrap_or_default();
-        let parts: Vec<String> = map
-            .iter()
-            .map(|(k, v)| {
-                format!(
-                    "{}:{}",
-                    serde_json_lite::quote(k),
-                    serde_json_lite::quote(v)
-                )
-            })
-            .collect();
-        format!("{{{}}}", parts.join(","))
-    });
-    bridge_fn!(ctx, b, st, "getRectJson", |st: &St, a: A| {
-        let visible = valid(st, arg_i(&a, 0)).is_some_and(|id| {
-            let s = st.borrow();
+                .attr(id, &name)
+                .map_or_else(JsValue::null, s_val))
+        }),
+        ("setAttr", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let (n, v) = (a_str(a, 1, c)?, a_str(a, 2, c)?);
+            st().borrow_mut().dom.set_attr(id, &n, &v);
+            Ok(JsValue::undefined())
+        }),
+        ("removeAttr", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let n = a_str(a, 1, c)?;
+            st().borrow_mut().dom.remove_attr(id, &n);
+            Ok(JsValue::undefined())
+        }),
+        ("hasAttr", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let n = a_str(a, 1, c)?;
+            Ok(JsValue::from(st().borrow().dom.has_attr(id, &n)))
+        }),
+        ("getAttrsJson", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            Ok(json_val(&st().borrow().dom.attrs_pairs(id)))
+        }),
+        ("getText", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            Ok(s_val(&st().borrow().dom.text_content(id)))
+        }),
+        ("setText", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let v = a_str(a, 1, c)?;
+            Ok(unit_or_err(st().borrow_mut().dom.set_text_content(id, &v)))
+        }),
+        ("getInnerHtml", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            Ok(s_val(&st().borrow().dom.inner_html(id)))
+        }),
+        ("setInnerHtml", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let v = a_str(a, 1, c)?;
+            Ok(unit_or_err(st().borrow_mut().dom.set_inner_html(id, &v)))
+        }),
+        ("getOuterHtml", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            Ok(s_val(&st().borrow().dom.outer_html(id)))
+        }),
+        ("getParent", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            Ok(opt_id(st().borrow().dom.nodes[id].parent))
+        }),
+        ("getSibling", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let delta = a.get_or_undefined(1).to_i32(c)?;
+            let elems = a.get_or_undefined(2).to_boolean();
+            Ok(opt_id(st().borrow().dom.sibling(id, delta, elems)))
+        }),
+        ("getChildNodesJson", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            Ok(json_val(&st().borrow().dom.nodes[id].children))
+        }),
+        ("getChildrenJson", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            Ok(json_val(&st().borrow().dom.element_children(id)))
+        }),
+        ("appendChild", |_, a, c| {
+            let (p, ch) = (a_node(a, 0, c)?, a_node(a, 1, c)?);
+            Ok(unit_or_err(st().borrow_mut().dom.append_child(p, ch)))
+        }),
+        ("insertBefore", |_, a, c| {
+            let (p, ch) = (a_node(a, 0, c)?, a_node(a, 1, c)?);
+            let r = if a_num(a, 2, c)? < 0.0 {
+                None
+            } else {
+                Some(a_node(a, 2, c)?)
+            };
+            Ok(unit_or_err(st().borrow_mut().dom.insert_before(p, ch, r)))
+        }),
+        ("removeChild", |_, a, c| {
+            let (p, ch) = (a_node(a, 0, c)?, a_node(a, 1, c)?);
+            Ok(unit_or_err(st().borrow_mut().dom.remove_child(p, ch)))
+        }),
+        ("replaceChild", |_, a, c| {
+            let (p, n, o) = (a_node(a, 0, c)?, a_node(a, 1, c)?, a_node(a, 2, c)?);
+            Ok(unit_or_err(st().borrow_mut().dom.replace_child(p, n, o)))
+        }),
+        ("cloneNode", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let deep = a.get_or_undefined(1).to_boolean();
+            Ok(id_or_err(st().borrow_mut().dom.clone_node(id, deep)))
+        }),
+        ("contains", |_, a, c| {
+            let (x, y) = (a_node(a, 0, c)?, a_node(a, 1, c)?);
+            Ok(JsValue::from(st().borrow().dom.contains(x, y)))
+        }),
+        ("isConnected", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            Ok(JsValue::from(st().borrow().dom.is_connected(id)))
+        }),
+        ("comparePos", |_, a, c| {
+            let (x, y) = (a_node(a, 0, c)?, a_node(a, 1, c)?);
+            Ok(JsValue::from(i32::from(
+                st().borrow().dom.compare_document_position(x, y),
+            )))
+        }),
+        ("getById", |_, a, c| {
+            let r = a_node(a, 0, c)?;
+            let t = a_str(a, 1, c)?;
+            Ok(opt_id(st().borrow().dom.get_element_by_id(r, &t)))
+        }),
+        ("getByTagJson", |_, a, c| {
+            let r = a_node(a, 0, c)?;
+            let t = a_str(a, 1, c)?;
+            Ok(json_val(&st().borrow().dom.get_elements_by_tag_name(r, &t)))
+        }),
+        ("getByClassJson", |_, a, c| {
+            let r = a_node(a, 0, c)?;
+            let t = a_str(a, 1, c)?;
+            Ok(json_val(&st().borrow().dom.get_elements_by_class_name(r, &t)))
+        }),
+        ("queryOne", |_, a, c| {
+            let r = a_node(a, 0, c)?;
+            let sel = a_str(a, 1, c)?;
+            let found = st().borrow().dom.query_selector(r, &sel);
+            found.map(opt_id).map_err(syntax_err)
+        }),
+        ("queryAllJson", |_, a, c| {
+            let r = a_node(a, 0, c)?;
+            let sel = a_str(a, 1, c)?;
+            let found = st().borrow().dom.query_selector_all(r, &sel);
+            found.map(|ids| json_val(&ids)).map_err(syntax_err)
+        }),
+        ("matches", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let sel = a_str(a, 1, c)?;
+            let s = st();
+            let m = fl_script::selector::matches_selector_list(&s.borrow().dom, id, &sel);
+            m.map(JsValue::from).map_err(syntax_err)
+        }),
+        ("getComputedStyleJson", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            Ok(json_val(&st().borrow().dom.computed_style_map(id)))
+        }),
+        ("getRectJson", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let s = st();
+            let s = s.borrow();
             let dom = &s.dom;
-            let mut ok = dom.is_connected(id);
+            let mut visible = dom.is_connected(id);
             let mut cur = Some(id);
-            while ok {
+            while visible {
                 let Some(n) = cur else { break };
                 if dom.tag_name(n).is_some()
                     && dom.computed_style_map(n).get("display").map(String::as_str) == Some("none")
                 {
-                    ok = false;
+                    visible = false;
                 }
                 cur = dom.nodes[n].parent;
             }
-            ok
-        });
-        let (w, h) = if visible { (100, 20) } else { (0, 0) };
-        format!("{{\"x\":0,\"y\":0,\"top\":0,\"left\":0,\"width\":{w},\"height\":{h},\"right\":{w},\"bottom\":{h}}}")
-    });
-    bridge_fn!(ctx, b, st, "activateAnchor", |_st: &St, _a: A| {});
-    bridge_fn!(ctx, b, st, "navigate", |_st: &St, _a: A| {});
-    bridge_fn!(ctx, b, st, "reportError", |_st: &St, a: A| {
-        eprintln!("[qjs] 脚本错误：{}", arg_s(&a, 0));
-    });
-    bridge_fn!(ctx, b, st, "scheduleTimer", |st: &St, a: A| {
-        let delay = a
-            .first()
-            .and_then(|v| v.as_number())
-            .unwrap_or(0.0)
-            .max(0.0) as u64;
-        let mut s = st.borrow_mut();
-        let id = s.next_timer;
-        s.next_timer += 1;
-        let at = s.now_ms + delay;
-        s.timers.insert(id, (at, delay.max(16), arg_b(&a, 1)));
-        id as f64
-    });
-    bridge_fn!(ctx, b, st, "cancelTimer", |st: &St, a: A| {
-        let id = a.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u64;
-        st.borrow_mut().timers.remove(&id);
-    });
-    Ok(b)
+            let (w, h) = if visible { (100, 20) } else { (0, 0) };
+            Ok(s_val(&format!(
+                "{{\"x\":0,\"y\":0,\"top\":0,\"left\":0,\"width\":{w},\"height\":{h},\"right\":{w},\"bottom\":{h}}}"
+            )))
+        }),
+        ("activateAnchor", |_, _, _| Ok(JsValue::undefined())),
+        ("navigate", |_, _, _| Ok(JsValue::undefined())),
+        ("reportError", |_, a, c| {
+            eprintln!("[boa] 脚本错误：{}", a_str(a, 0, c)?);
+            Ok(JsValue::undefined())
+        }),
+        ("scheduleTimer", |_, a, c| {
+            let delay = a_num(a, 0, c)?.max(0.0) as u64;
+            let repeat = a.get_or_undefined(1).to_boolean();
+            let s = st();
+            let mut s = s.borrow_mut();
+            let id = s.next_timer;
+            s.next_timer += 1;
+            let at = s.now_ms + delay;
+            s.timers.insert(id, (at, delay.max(16), repeat));
+            Ok(JsValue::from(id as f64))
+        }),
+        ("cancelTimer", |_, a, c| {
+            let id = a_num(a, 0, c)? as u64;
+            st().borrow_mut().timers.remove(&id);
+            Ok(JsValue::undefined())
+        }),
+        ("now", |_, _, _| Ok(JsValue::from(st().borrow().now_ms as f64))),
+    ];
+    let mut init = ObjectInitializer::new(ctx);
+    for &(name, f) in functions {
+        init.function(NativeFunction::from_fn_ptr(f), js_string!(name), 0);
+    }
+    init.build()
 }
 
-fn qjs_settle<'js>(st: &St, invoke: &Function<'js>) -> rquickjs::Result<()> {
+fn boa_call(entry: &JsObject, name: &str, args: &[JsValue], ctx: &mut Context) {
+    let f = entry
+        .get(js_string!(name), ctx)
+        .expect("入口")
+        .as_callable()
+        .cloned()
+        .expect("入口函数");
+    f.call(&JsValue::undefined(), args, ctx).expect(name);
+    ctx.run_jobs();
+}
+
+fn boa_settle(entry: &JsObject, ctx: &mut Context) {
     for _ in 0..256 {
         let next = {
-            let mut s = st.borrow_mut();
+            let s = st();
+            let mut s = s.borrow_mut();
             let Some((&id, &(at, interval, repeat))) =
                 s.timers.iter().min_by_key(|(id, t)| (t.0, **id))
             else {
@@ -509,98 +470,92 @@ fn qjs_settle<'js>(st: &St, invoke: &Function<'js>) -> rquickjs::Result<()> {
             }
             (id, now)
         };
-        invoke.call::<_, ()>((next.0 as f64, next.1 as f64))?;
+        boa_call(
+            entry,
+            "invokeTimer",
+            &[JsValue::from(next.0 as f64), JsValue::from(next.1 as f64)],
+            ctx,
+        );
     }
-    Ok(())
 }
 
-fn bench_qjs(jq: &str) -> Sample {
+fn bench_boa(jq: &str) -> Sample {
     let mut s = Sample::default();
     let t = Instant::now();
-    let bare_rt = rquickjs::Runtime::new_with_alloc(RustAllocator).expect("qjs rt");
-    let bare_ctx = rquickjs::Context::full(&bare_rt).expect("qjs ctx");
+    let bare = Context::default();
     s.cold_engine = t.elapsed();
-    drop(bare_ctx);
-    drop(bare_rt);
+    drop(bare);
 
     let base = reset_peak();
     let t = Instant::now();
-    let rt = rquickjs::Runtime::new_with_alloc(RustAllocator).expect("qjs rt");
-    let ctx = rquickjs::Context::full(&rt).expect("qjs ctx");
-    let st: St = Rc::new(RefCell::new(QjsState {
+    let mut ctx = Context::default();
+    let state = Rc::new(RefCell::new(BoaState {
         dom: ScriptDom::parse_document(HTML),
-        now_ms: 1_700_000_000_000,
+        now_ms: VIRTUAL_EPOCH_MS,
         next_timer: 1,
         timers: BTreeMap::new(),
     }));
-    ctx.with(|ctx| -> rquickjs::Result<()> {
-        let bridge = build_bridge(&ctx, &st)?;
-        let init: Function = ctx.eval(DOM_SHIM_JS)?;
-        let options = Object::new(ctx.clone())?;
-        options.set("randomSeed", 1)?;
-        let entry: Object = init.call((ctx.globals(), bridge, options))?;
-        ctx.globals().set("__bench_entry", entry)?;
-        Ok(())
-    })
-    .expect("qjs 垫片");
+    BOA_STATE.with(|s| *s.borrow_mut() = Some(Rc::clone(&state)));
+    let bridge = boa_bridge(&mut ctx);
+    let init = ctx
+        .eval(Source::from_bytes(DOM_SHIM_JS.as_bytes()))
+        .expect("Boa 垫片");
+    let init = init.as_callable().cloned().expect("垫片初始化函数");
+    let options = ObjectInitializer::new(&mut ctx)
+        .property(
+            js_string!("randomSeed"),
+            1,
+            boa_engine::property::Attribute::all(),
+        )
+        .build();
+    let global = ctx.global_object();
+    let entry = init
+        .call(
+            &JsValue::undefined(),
+            &[global.into(), bridge.into(), options.into()],
+            &mut ctx,
+        )
+        .expect("Boa 垫片初始化");
+    let entry = entry.as_object().cloned().expect("宿主入口");
     s.init = t.elapsed();
 
     let t = Instant::now();
-    ctx.with(|ctx| ctx.eval::<(), _>(jq))
-        .expect("qjs 加载 jQuery");
+    ctx.eval(Source::from_bytes(jq.as_bytes()))
+        .expect("Boa 加载 jQuery");
+    ctx.run_jobs();
     s.load_jq = t.elapsed();
 
     let t = Instant::now();
-    ctx.with(|ctx| -> rquickjs::Result<()> {
-        ctx.eval::<(), _>(READY_JS)?;
-        let entry: Object = ctx.globals().get("__bench_entry")?;
-        entry
-            .get::<_, Function>("fireDomContentLoaded")?
-            .call::<_, ()>(())?;
-        entry.get::<_, Function>("fireLoad")?.call::<_, ()>(())?;
-        qjs_settle(&st, &entry.get("invokeTimer")?)?;
-        while ctx.execute_pending_job() {}
-        Ok(())
-    })
-    .expect("qjs ready");
+    ctx.eval(Source::from_bytes(READY_JS.as_bytes()))
+        .expect("Boa ready");
+    boa_call(&entry, "fireDomContentLoaded", &[], &mut ctx);
+    boa_call(&entry, "fireLoad", &[], &mut ctx);
+    boa_settle(&entry, &mut ctx);
     s.ready = t.elapsed();
 
     let t = Instant::now();
-    ctx.with(|ctx| -> rquickjs::Result<()> {
-        let target = {
-            let s = st.borrow();
-            s.dom
-                .query_selector(s.dom.document, "#btn")
-                .ok()
-                .flatten()
-                .expect("#btn")
-        };
-        let entry: Object = ctx.globals().get("__bench_entry")?;
-        entry
-            .get::<_, Function>("dispatchClick")?
-            .call::<_, ()>((target as i32,))?;
-        qjs_settle(&st, &entry.get("invokeTimer")?)?;
-        Ok(())
-    })
-    .expect("qjs 点击");
+    let target = {
+        let st = state.borrow();
+        st.dom
+            .query_selector(st.dom.document, "#btn")
+            .ok()
+            .flatten()
+            .expect("#btn")
+    };
+    boa_call(&entry, "dispatchClick", &[id_val(target)], &mut ctx);
+    boa_settle(&entry, &mut ctx);
     s.click = t.elapsed();
 
     assert_eq!(
-        panel_display(&st.borrow().dom),
+        panel_display(&state.borrow().dom),
         "block",
-        "QuickJS: jQuery .toggle() 未生效"
+        "Boa: jQuery .toggle() 未生效"
     );
     s.peak_bytes = peak_bytes().saturating_sub(base);
     s.retained_bytes = current_bytes().saturating_sub(base);
-    let qjs_usage = rt.memory_usage();
-    if std::env::var_os("BENCH_VERBOSE").is_some() {
-        eprintln!(
-            "[qjs] JS_ComputeMemoryUsage: malloc_size={} memory_used_size={}",
-            qjs_usage.malloc_size, qjs_usage.memory_used_size
-        );
-    }
+    drop(entry);
     drop(ctx);
-    drop(rt);
+    BOA_STATE.with(|s| s.borrow_mut().take());
     s
 }
 
@@ -633,13 +588,12 @@ fn report(name: &str, samples: &[Sample]) {
     );
 }
 
-/// 二分出 jQuery 加载 + ready + 点击所需的最小 Boa 指令预算（校准 `instruction_budget` 默认值）。
-fn boa_instruction_need(jq: &str) -> u64 {
+/// 二分出 jQuery 加载 + ready + 点击所需的最小 QuickJS 执行步预算（校准 `instruction_budget` 默认值）。
+fn qjs_step_need(jq: &str) -> u64 {
     let run = |budget: u64| -> bool {
         let config = ScriptConfig {
-            call_time_limit: Duration::from_secs(30),
             instruction_budget: budget,
-            ..ScriptConfig::default()
+            ..bench_config()
         };
         let Ok(mut sess) = ScriptSession::new(HTML, config) else {
             return false;
@@ -649,7 +603,7 @@ fn boa_instruction_need(jq: &str) -> u64 {
             && sess.run_document_scripts().is_ok()
             && sess.click("#btn").unwrap_or(false)
     };
-    let (mut lo, mut hi) = (10_000u64, 100_000_000u64);
+    let (mut lo, mut hi) = (10_000u64, ScriptConfig::default().instruction_budget);
     if !run(hi) {
         return u64::MAX;
     }
@@ -675,6 +629,7 @@ const PROBES: &[(&str, &str)] = &[
     ("大字符串 'x'.repeat(2**28)", "'x'.repeat(2 ** 28).length"),
     ("源码数组嵌套 1 万层", "NEST_ARRAY_10000"),
     ("源码数组嵌套 10 万层", "NEST_ARRAY_100000"),
+    ("JSON.parse 10 万层", "NEST_JSON_100000"),
     (
         "JSON.stringify 10 万层",
         "var a = []; for (var i = 0; i < 100000; i++) a = [a]; JSON.stringify(a).length",
@@ -686,75 +641,65 @@ const PROBES: &[(&str, &str)] = &[
 ];
 
 fn probe_source(code: &str) -> String {
+    let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
     match code {
-        "NEST_ARRAY_10000" => format!(
-            "var x = {}1{}; 'ok'",
-            "[".repeat(10_000),
-            "]".repeat(10_000)
-        ),
-        "NEST_ARRAY_100000" => format!(
-            "var x = {}1{}; 'ok'",
-            "[".repeat(100_000),
-            "]".repeat(100_000)
-        ),
+        "NEST_ARRAY_10000" => format!("var x = {}; 'ok'", nest(10_000)),
+        "NEST_ARRAY_100000" => format!("var x = {}; 'ok'", nest(100_000)),
+        "NEST_JSON_100000" => format!("JSON.parse('{}').length", nest(100_000)),
         other => other.to_owned(),
     }
+}
+
+fn short(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
 }
 
 fn probe_child(engine: &str, idx: usize) {
     let code = probe_source(PROBES[idx].1);
     let limit = Duration::from_secs(2);
     let t = Instant::now();
-    let outcome = if engine == "boa" {
-        let config = ScriptConfig {
-            call_time_limit: limit,
-            ..ScriptConfig::default()
-        };
-        let mut sess = ScriptSession::new("<html><body></body></html>", config).expect("会话");
+    let outcome = if engine == "qjs" {
+        // 已选定的生产实现：fl_script 默认配置（2 s 墙钟、64 MiB 堆、1 MiB JS 栈、16 MiB 工作线程栈）。
+        let mut sess =
+            ScriptSession::new("<html><body></body></html>", ScriptConfig::default()).expect("会话");
         match sess.eval_script(&code) {
-            Ok(v) => format!("返回 {}", &v[..v.len().min(40)]),
-            Err(e) => format!("报错：{}", &e[..e.len().min(120)]),
+            Ok(v) => format!("返回 {}", short(&v, 40)),
+            Err(e) => format!("报错：{}", short(e.lines().next().unwrap_or(""), 80)),
         }
     } else {
-        // QuickJS 跑在 8 MiB 栈的线程上（与 Boa 工作线程同为「专属线程」），开启全部沙箱钩子：
-        // 内存上限 64 MiB、JS 栈上限 1 MiB、中断回调按 2 s 墙钟中断。
-        let handle = std::thread::Builder::new()
-            .stack_size(8 << 20)
+        // Boa 0.20 按 PR #33 的 fl_script 配置：64 MiB 栈的专属线程、循环上限 500 万、递归上限 512；
+        // Boa 没有中断回调，宿主等 2 s 后放弃（失控线程在后台继续跑）。
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
             .spawn(move || {
-                let rt = rquickjs::Runtime::new().expect("rt");
-                rt.set_memory_limit(64 << 20);
-                rt.set_max_stack_size(1 << 20);
-                let deadline = Instant::now() + limit;
-                rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
-                let ctx = rquickjs::Context::full(&rt).expect("ctx");
-                ctx.with(|ctx| match ctx.eval::<rquickjs::Value, _>(code.as_str()) {
+                let mut ctx = Context::default();
+                ctx.runtime_limits_mut().set_loop_iteration_limit(5_000_000);
+                ctx.runtime_limits_mut().set_recursion_limit(512);
+                let out = match ctx.eval(Source::from_bytes(code.as_bytes())) {
                     Ok(v) => format!(
                         "返回 {}",
-                        v.as_string()
-                            .and_then(|s| s.to_string().ok())
-                            .or_else(|| v.as_number().map(|n| n.to_string()))
-                            .or_else(|| v.as_bool().map(|b| b.to_string()))
-                            .unwrap_or_else(|| "<值>".to_owned())
+                        short(
+                            &v.to_string(&mut ctx)
+                                .map(|s| s.to_std_string_escaped())
+                                .unwrap_or_default(),
+                            40
+                        )
                     ),
-                    Err(_) => {
-                        let exc = ctx.catch();
-                        let text = exc
-                            .as_exception()
-                            .map(|e| e.message().unwrap_or_default())
-                            .unwrap_or_else(|| format!("{exc:?}"));
-                        format!("报错：{}", &text[..text.len().min(120)])
-                    }
-                })
+                    Err(e) => format!("报错：{}", short(&e.to_string(), 80)),
+                };
+                let _ = tx.send(out);
             })
             .expect("线程");
-        handle.join().unwrap_or_else(|_| "线程 panic".to_owned())
+        rx.recv_timeout(limit + Duration::from_millis(200))
+            .unwrap_or_else(|_| "**宿主 2.2 s 超时放弃，线程仍在后台运行**".to_owned())
     };
     println!("{outcome}（{:.2} s）", t.elapsed().as_secs_f64());
 }
 
 fn probe_parent() {
     let exe = std::env::current_exe().expect("exe");
-    println!("| 探针 | Boa 0.20（fl_script，墙钟 2 s，默认配置） | QuickJS（64 MiB 内存上限 / 1 MiB 栈上限 / 2 s 中断） |");
+    println!("| 探针 | Boa 0.20（64 MiB 栈线程，循环 / 递归上限，宿主 2 s 放弃） | QuickJS（fl_script 默认配置） |");
     println!("|---|---|---|");
     for (idx, (name, _)) in PROBES.iter().enumerate() {
         let mut cells = Vec::new();
@@ -796,7 +741,7 @@ fn main() {
         let engine = args.next().expect("engine");
         let idx: usize = args.next().and_then(|s| s.parse().ok()).expect("idx");
         probe_child(&engine, idx);
-        // 被丢弃的 Boa 工作线程可能仍在跑（如正则回溯），直接结束子进程。
+        // 被放弃的 Boa 线程可能仍在跑（如正则回溯），直接结束子进程。
         std::process::exit(0);
     }
     let path = first;
@@ -818,26 +763,26 @@ fn main() {
     }
     println!("| 引擎 | 裸引擎冷启动 ms | 引擎+DOM 垫片初始化 ms | 加载 jQuery ms | ready+生命周期 ms | 点击 .toggle() ms | 峰值堆 MiB | 常驻堆 MiB |");
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");
-    report("Boa 0.20（fl_script 会话）", &boa);
-    report("QuickJS（rquickjs 0.11）", &qjs);
+    report("Boa 0.20（最小原生桥）", &boa);
+    report("QuickJS（fl_script 会话）", &qjs);
     println!(
-        "Boa 跑完 jQuery 加载 + ready + 点击所需最小指令预算 ≈ {}",
-        boa_instruction_need(&jq)
+        "QuickJS 跑完 jQuery 加载 + ready + 点击所需最小执行步预算 ≈ {}",
+        qjs_step_need(&jq)
     );
 
-    // 默认指令预算被死循环耗尽所需的墙钟时间（即被宿主丢弃的失控线程最多再跑多久）。
+    // 默认执行步预算被死循环耗尽所需的墙钟时间（会话生命周期内的 CPU 总量上限）。
     let config = ScriptConfig {
         call_time_limit: Duration::from_secs(120),
         ..ScriptConfig::default()
     };
     let budget = config.instruction_budget;
-    let mut sess = ScriptSession::new(HTML, config).expect("Boa 会话");
+    let mut sess = ScriptSession::new(HTML, config).expect("QuickJS 会话");
     let t = Instant::now();
     let err = sess
         .eval_script("function f(){ for (var i = 0; i < 1000000; i++) {} } for (;;) { f(); }")
-        .expect_err("应耗尽指令预算");
+        .expect_err("应耗尽执行步预算");
     println!(
-        "Boa 默认指令预算 {budget} 被死循环耗尽用时 {:.2} s（{err}）",
+        "QuickJS 默认执行步预算 {budget} 被死循环耗尽用时 {:.2} s（{err}）",
         t.elapsed().as_secs_f64()
     );
 }

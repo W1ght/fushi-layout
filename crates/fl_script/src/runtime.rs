@@ -1,28 +1,35 @@
-//! 沙箱 Boa JS 运行时：独立工作线程、墙钟 / 指令预算、零 `unsafe` 私有原生 DOM 桥、
-//! 虚拟时钟与只在用户点击时生效的宿主协议拦截。
+//! 沙箱 QuickJS（`rquickjs`）运行时：独立工作线程、引擎内中断（墙钟 / 执行步预算）、
+//! JS 堆与栈上限、零 `unsafe` 私有原生 DOM 桥、虚拟时钟与只在用户点击时生效的宿主协议拦截。
 //!
-//! 结构：[`ScriptSession`] 是宿主侧句柄，真正的 Boa `Context` 与 DOM 住在会话专属的工作线程里，
-//! 每次宿主调用通过通道发请求并按 [`ScriptConfig::call_time_limit`] 限时等待。超时或指令预算
-//! 耗尽时会话被整体作废（工作线程被通知取消并丢弃，宿主立即拿回控制权）。
+//! 结构：[`ScriptSession`] 是宿主侧句柄，真正的 QuickJS `Runtime` / `Context` 与 DOM 住在会话专属的
+//! 工作线程里，每次宿主调用通过通道发请求并按 [`ScriptConfig::call_time_limit`] 限时等待。
+//!
+//! 执行预算全部走 QuickJS 原生机制：
+//! - `JS_SetInterruptHandler`：引擎在函数调用、循环回跳与正则回溯中定期回调，回调检查墙钟截止、
+//!   宿主取消与会话执行步预算，超限时引擎抛出不可被 `catch` 的中断异常并正常展开；
+//! - `JS_SetMemoryLimit`：JS 堆上限，超限抛 `InternalError: out of memory`；
+//! - `JS_SetMaxStackSize`：JS 栈上限，深嵌套（解析器、`JSON`、`toString` 等）抛
+//!   `RangeError: Maximum call stack size exceeded` 而不是让进程栈溢出。
+//!
+//! 墙钟超时或预算耗尽时会话作废。宿主侧另保留「限时等待 + 丢弃工作线程」兜底，覆盖引擎不轮询中断
+//! 的长时间原生操作（中断回调同时检查取消标志，被丢弃的线程会在下一个轮询点自行退出）。
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::task::{Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use boa_engine::context::{ContextBuilder, HostHooks};
-use boa_engine::object::ObjectInitializer;
-use boa_engine::{
-    js_string, Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue,
-    NativeFunction, Script, Source,
+use rquickjs::allocator::RustAllocator;
+use rquickjs::context::intrinsic;
+use rquickjs::context::EvalOptions;
+use rquickjs::function::Rest;
+use rquickjs::{
+    Coerced, Context, Ctx, Exception, FromJs, Function, Object, Persistent, Runtime, Value,
 };
 use serde::Serialize;
 
@@ -30,9 +37,10 @@ use crate::dom::{DomError, NodeId, ScriptDom};
 
 const DOM_SHIM_JS: &str = include_str!("dom_shim.js");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
-/// 顶层脚本每执行这么多「指令成本」让出一次，检查墙钟截止时间。
-const YIELD_BUDGET: u32 = 4_096;
-/// 宿主等待工作线程时在墙钟上限之外多给的宽限（让工作线程先自行报超时）。
+/// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
+/// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`），执行步预算按此粒度扣减。
+const STEPS_PER_INTERRUPT_POLL: u64 = 10_000;
+/// 宿主等待工作线程时在墙钟上限之外多给的宽限（让工作线程先在引擎内自行中断并报超时）。
 const HOST_WAIT_GRACE: Duration = Duration::from_millis(200);
 
 /// 词典脚本向宿主（Fushi）发出的受控协议请求（非网络）。
@@ -51,25 +59,26 @@ pub struct ScriptConfig {
     pub base_dir: Option<PathBuf>,
     /// 允许读取本地脚本的根目录上界（默认同 `base_dir`，防路径穿越）。
     pub allowed_script_root: Option<PathBuf>,
-    /// 单个调用帧内单个循环的最大迭代数（Boa `RuntimeLimits`，快速打断朴素死循环）。
-    pub loop_iteration_limit: u64,
-    /// 最大 JS 调用栈深度。
-    pub recursion_limit: usize,
-    /// 每次宿主调用（执行脚本、点击、结算定时器等）的墙钟上限；超时后会话作废。
+    /// 每次宿主调用（执行脚本、点击、结算定时器等）的墙钟上限；由 QuickJS 中断回调在引擎内执行，
+    /// 超时后会话作废。
     pub call_time_limit: Duration,
-    /// 整个会话生命周期内可执行的字节码指令总数（同步 / 异步、回调内外都计数）；耗尽后会话作废。
+    /// 整个会话生命周期内可执行的 QuickJS 执行步总数：引擎轮询中断的计数点（函数调用、循环回跳、
+    /// 正则回溯步），同步 / 异步、回调内外都计数，按 1 万步粒度扣减；耗尽后会话作废。
     pub instruction_budget: u64,
+    /// JS 堆上限（字节，`JS_SetMemoryLimit`）；超限抛 `InternalError: out of memory`。
+    pub memory_limit: usize,
+    /// JS 栈上限（字节，`JS_SetMaxStackSize`）；超限抛 `RangeError`，须明显小于 `worker_stack_size`。
+    pub max_stack_size: usize,
     /// DOM 节点总数上限（含解析出的初始文档；脚本创建节点超限时抛 `QuotaExceededError`）。
     pub max_dom_nodes: usize,
     /// 脚本插入节点后允许的最大 DOM 嵌套深度。
     pub max_dom_depth: usize,
-    /// 单个 `ArrayBuffer` / `SharedArrayBuffer` 的最大字节数。
-    pub max_array_buffer_bytes: u64,
     /// 单个本地脚本文件的最大字节数。
     pub max_script_bytes: u64,
     /// 宿主动作队列上限（每次用户点击最多产生 1 个宿主动作）。
     pub max_host_actions: usize,
-    /// 工作线程栈大小（字节）。所有 DOM 遍历都是迭代的，此值只服务于 JS 解析 / 调用的原生递归。
+    /// 工作线程栈大小（字节）。所有 DOM 遍历都是迭代的；JS 侧递归受 `max_stack_size` 约束，
+    /// 余量留给原生桥与 HTML 解析的 Rust 栈帧。
     pub worker_stack_size: usize,
     /// 虚拟时钟单次结算最大推进毫秒数（用于 jQuery 动画等定时器收尾）。
     pub settle_max_ms: u64,
@@ -84,16 +93,15 @@ impl Default for ScriptConfig {
         Self {
             base_dir: None,
             allowed_script_root: None,
-            loop_iteration_limit: 5_000_000,
-            recursion_limit: 512,
             call_time_limit: Duration::from_secs(2),
-            instruction_budget: 100_000_000,
+            instruction_budget: 200_000_000,
+            memory_limit: 64 * 1024 * 1024,
+            max_stack_size: 1024 * 1024,
             max_dom_nodes: 200_000,
             max_dom_depth: 512,
-            max_array_buffer_bytes: 16 * 1024 * 1024,
             max_script_bytes: 4 * 1024 * 1024,
             max_host_actions: 64,
-            worker_stack_size: 64 * 1024 * 1024,
+            worker_stack_size: 16 * 1024 * 1024,
             settle_max_ms: 2_000,
             settle_max_steps: 256,
             random_seed: 0x5eed_f1a5,
@@ -131,7 +139,7 @@ impl Drop for ScriptSession {
 }
 
 impl ScriptSession {
-    /// 解析 HTML5 文档并在专属工作线程中初始化沙箱 Boa 上下文与 DOM 子集。
+    /// 解析 HTML5 文档并在专属工作线程中初始化沙箱 QuickJS 运行时与 DOM 子集。
     pub fn new(html: &str, config: ScriptConfig) -> Result<Self, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let (req_tx, req_rx) = mpsc::channel::<Envelope>();
@@ -173,7 +181,7 @@ impl ScriptSession {
     /// `DOMContentLoaded`、`load` 并结算虚拟定时器。
     ///
     /// 单个脚本报错 / 找不到 `src` 不会中断后续脚本与生命周期事件，错误收集在返回的
-    /// [`ScriptReport`] 里；只有会话级失败（超时、指令预算耗尽）才返回 `Err`。
+    /// [`ScriptReport`] 里；只有会话级失败（超时、执行步预算耗尽）才返回 `Err`。
     pub fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
         match self.call(Request::RunDocumentScripts)? {
             Reply::Report(r) => Ok(r),
@@ -248,7 +256,7 @@ impl ScriptSession {
         }
     }
 
-    /// 会话是否已因超时 / 预算耗尽 / 工作线程退出而作废。
+    /// 会话是否已因超时 / 执行步预算耗尽 / 工作线程退出而作废。
     pub fn is_dead(&self) -> bool {
         self.dead.is_some()
     }
@@ -342,93 +350,101 @@ struct HostInner {
     activation: Option<usize>,
 }
 
-thread_local! {
-    static WORKER_STATE: RefCell<Option<Rc<RefCell<HostInner>>>> = const { RefCell::new(None) };
-    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
-    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
-    static VIRTUAL_NOW_MS: Cell<u64> = const { Cell::new(VIRTUAL_EPOCH_MS) };
-    static ARRAY_BUFFER_LIMIT: Cell<u64> = const { Cell::new(0) };
+/// 中断原因：一旦触发，中断回调此后一直返回 `true`，会话作废。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trip {
+    Deadline,
+    Budget,
+    Cancelled,
 }
 
-/// 确定性宿主钩子：`Date` 取虚拟时钟、时区固定 UTC、限制 `ArrayBuffer` 大小。
-struct FlHooks;
-
-impl HostHooks for FlHooks {
-    fn utc_now(&self) -> i64 {
-        i64::try_from(VIRTUAL_NOW_MS.with(Cell::get)).unwrap_or(i64::MAX)
-    }
-
-    fn local_timezone_offset_seconds(&self, _unix_time_seconds: i64) -> i32 {
-        0
-    }
-
-    fn max_buffer_size(&self, _context: &mut Context) -> u64 {
-        ARRAY_BUFFER_LIMIT.with(Cell::get)
+impl Trip {
+    fn message(self) -> String {
+        match self {
+            Trip::Deadline => "脚本执行超过墙钟上限，会话已作废".to_owned(),
+            Trip::Budget => "脚本耗尽会话指令预算，会话已作废".to_owned(),
+            Trip::Cancelled => "脚本会话已被宿主取消".to_owned(),
+        }
     }
 }
 
-static FL_HOOKS: FlHooks = FlHooks;
+/// 执行预算守卫：由 QuickJS 中断回调与原生桥共同检查。
+struct Guard {
+    deadline: Cell<Option<Instant>>,
+    cancel: Arc<AtomicBool>,
+    steps_left: Cell<u64>,
+    tripped: Cell<Option<Trip>>,
+}
 
-/// 墙钟截止或宿主取消时返回不可被 JS `catch` 的错误。
-fn check_deadline() -> JsResult<()> {
-    let cancelled = CANCEL.with(|c| {
-        c.borrow()
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-    });
-    let expired = DEADLINE
-        .with(Cell::get)
-        .is_some_and(|d| Instant::now() >= d);
-    if cancelled || expired {
-        return Err(JsNativeError::runtime_limit()
-            .with_message("脚本执行超过墙钟上限")
-            .into());
+impl Guard {
+    /// 中断回调：扣减执行步预算并检查墙钟 / 取消；返回 `true` 让引擎抛出不可捕获的中断异常。
+    fn on_interrupt_poll(&self) -> bool {
+        if self.tripped.get().is_some() {
+            return true;
+        }
+        let left = self.steps_left.get();
+        if left < STEPS_PER_INTERRUPT_POLL {
+            self.steps_left.set(0);
+            self.tripped.set(Some(Trip::Budget));
+            return true;
+        }
+        self.steps_left.set(left - STEPS_PER_INTERRUPT_POLL);
+        self.expired()
     }
-    Ok(())
+
+    /// 检查墙钟截止与宿主取消（不扣预算）；超限时记录原因。
+    fn expired(&self) -> bool {
+        if self.tripped.get().is_some() {
+            return true;
+        }
+        let trip = if self.cancel.load(Ordering::Relaxed) {
+            Some(Trip::Cancelled)
+        } else if self.deadline.get().is_some_and(|d| Instant::now() >= d) {
+            Some(Trip::Deadline)
+        } else {
+            None
+        };
+        self.tripped.set(trip);
+        trip.is_some()
+    }
 }
 
-fn deadline_passed() -> bool {
-    check_deadline().is_err()
-}
-
-fn current_state() -> JsResult<Rc<RefCell<HostInner>>> {
-    WORKER_STATE.with(|s| s.borrow().clone()).ok_or_else(|| {
-        JsNativeError::error()
-            .with_message("脚本会话未初始化")
-            .into()
-    })
-}
-
-/// 在宿主状态上执行闭包：先检查墙钟，再以 `try_borrow_mut` 取状态（重入时报错而非 panic）。
-fn with_inner<R>(f: impl FnOnce(&mut HostInner) -> R) -> JsResult<R> {
-    check_deadline()?;
-    let st = current_state()?;
-    let mut guard = st
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("宿主状态重入"))?;
-    Ok(f(&mut guard))
+/// 工作线程内原生桥与 Rust 宿主共享的状态。
+struct Shared {
+    state: RefCell<HostInner>,
+    guard: Guard,
 }
 
 /// 宿主入口（由垫片闭包返回、Rust 持有引用，不在任何全局对象上）。
 struct HostEntry {
-    fire_dom_content_loaded: JsObject,
-    fire_load: JsObject,
-    dispatch_click: JsObject,
-    invoke_timer: JsObject,
+    fire_dom_content_loaded: Persistent<Function<'static>>,
+    fire_load: Persistent<Function<'static>>,
+    dispatch_click: Persistent<Function<'static>>,
+    invoke_timer: Persistent<Function<'static>>,
 }
 
 /// 脚本执行失败的分类。
 enum ExecError {
-    /// 普通 JS 异常或单帧运行时上限：记录后继续。
+    /// 普通 JS 异常（含内存 / 栈上限异常）：记录后继续。
     Script(String),
-    /// 墙钟超时 / 指令预算耗尽：会话作废。
+    /// 墙钟超时 / 执行步预算耗尽 / 宿主取消：会话作废。
     Fatal(String),
 }
 
+/// 字段按声明顺序析构：持久化的 JS 引用必须先于 `Context` / `Runtime` 释放。
 struct Worker {
-    context: Context,
-    state: Rc<RefCell<HostInner>>,
     entry: HostEntry,
+    context: Context,
+    runtime: Runtime,
+    shared: Rc<Shared>,
+}
+
+/// 求值选项：全局代码、非严格模式（词典脚本按经典脚本执行）。
+fn script_eval_options() -> EvalOptions {
+    let mut options = EvalOptions::default();
+    options.global = true;
+    options.strict = false;
+    options
 }
 
 fn worker_main(
@@ -438,37 +454,38 @@ fn worker_main(
     init_tx: mpsc::Sender<Result<(), String>>,
     requests: mpsc::Receiver<Envelope>,
 ) {
-    CANCEL.with(|c| *c.borrow_mut() = Some(cancel));
-    ARRAY_BUFFER_LIMIT.with(|c| c.set(config.max_array_buffer_bytes));
-    DEADLINE.with(|d| d.set(Some(Instant::now() + config.call_time_limit)));
-    let mut worker = match Worker::new(&html, config) {
+    let mut worker = match Worker::new(&html, config, cancel) {
         Ok(w) => w,
         Err(e) => {
             let _ = init_tx.send(Err(e));
             return;
         }
     };
-    DEADLINE.with(|d| d.set(None));
+    worker.shared.guard.deadline.set(None);
     if init_tx.send(Ok(())).is_err() {
         return;
     }
     drop(html);
 
     while let Ok((request, reply)) = requests.recv() {
-        let limit = worker.state.borrow().config.call_time_limit;
-        DEADLINE.with(|d| d.set(Some(Instant::now() + limit)));
+        let limit = worker.shared.state.borrow().config.call_time_limit;
+        worker
+            .shared
+            .guard
+            .deadline
+            .set(Some(Instant::now() + limit));
         let result = worker.handle(request);
-        DEADLINE.with(|d| d.set(None));
+        worker.shared.guard.deadline.set(None);
         let fatal = result.is_err();
         if reply.send(result).is_err() || fatal {
             break;
         }
     }
-    WORKER_STATE.with(|s| s.borrow_mut().take());
 }
 
 impl Worker {
-    fn new(html: &str, config: ScriptConfig) -> Result<Self, String> {
+    fn new(html: &str, config: ScriptConfig, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        let deadline = Instant::now() + config.call_time_limit;
         let mut dom = ScriptDom::parse_document(html);
         if dom.nodes.len() > config.max_dom_nodes {
             return Err(format!(
@@ -482,46 +499,68 @@ impl Worker {
         let started_scripts: HashSet<NodeId> =
             dom.script_elements_in(dom.document).into_iter().collect();
 
-        let mut context = ContextBuilder::new()
-            .host_hooks(&FL_HOOKS)
-            .instructions_remaining(
-                usize::try_from(config.instruction_budget).unwrap_or(usize::MAX),
-            )
-            .build()
-            .map_err(|e| format!("创建 JS 上下文失败：{e}"))?;
-        context
-            .runtime_limits_mut()
-            .set_loop_iteration_limit(config.loop_iteration_limit);
-        context
-            .runtime_limits_mut()
-            .set_recursion_limit(config.recursion_limit);
+        let runtime = Runtime::new_with_alloc(RustAllocator)
+            .map_err(|e| format!("创建 JS 运行时失败：{e}"))?;
+        runtime.set_memory_limit(config.memory_limit);
+        runtime.set_max_stack_size(config.max_stack_size);
 
         let random_seed = config.random_seed;
-        let state = Rc::new(RefCell::new(HostInner {
-            dom,
-            config,
-            host_actions: Vec::new(),
-            errors: Vec::new(),
-            virtual_now_ms: VIRTUAL_EPOCH_MS,
-            next_timer_id: 1,
-            timers: BTreeMap::new(),
-            started_scripts,
-            pending_external: VecDeque::new(),
-            activation: None,
-        }));
-        WORKER_STATE.with(|s| *s.borrow_mut() = Some(Rc::clone(&state)));
-        VIRTUAL_NOW_MS.with(|c| c.set(VIRTUAL_EPOCH_MS));
+        let shared = Rc::new(Shared {
+            guard: Guard {
+                deadline: Cell::new(Some(deadline)),
+                cancel,
+                steps_left: Cell::new(config.instruction_budget),
+                tripped: Cell::new(None),
+            },
+            state: RefCell::new(HostInner {
+                dom,
+                config,
+                host_actions: Vec::new(),
+                errors: Vec::new(),
+                virtual_now_ms: VIRTUAL_EPOCH_MS,
+                next_timer_id: 1,
+                timers: BTreeMap::new(),
+                started_scripts,
+                pending_external: VecDeque::new(),
+                activation: None,
+            }),
+        });
+        let handler_shared = Rc::clone(&shared);
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            handler_shared.guard.on_interrupt_poll()
+        })));
 
-        let entry = install_shim(&mut context, random_seed).map_err(|e| {
-            format!(
-                "初始化 DOM 子集垫片失败：{}",
-                js_error_text(&e, &mut context)
-            )
-        })?;
+        // 不注册 `Performance`（`performance.now()` 读真实时钟，破坏确定性）；其余标准内建全开。
+        let context = Context::custom::<(
+            intrinsic::Date,
+            intrinsic::Eval,
+            intrinsic::RegExpCompiler,
+            intrinsic::RegExp,
+            intrinsic::Json,
+            intrinsic::Proxy,
+            intrinsic::MapSet,
+            intrinsic::TypedArrays,
+            intrinsic::Promise,
+            intrinsic::BigInt,
+            intrinsic::WeakRef,
+        )>(&runtime)
+        .map_err(|e| format!("创建 JS 上下文失败：{e}"))?;
+
+        let entry = context
+            .with(|ctx| match install_shim(&ctx, &shared, random_seed) {
+                Ok(entry) => Ok(entry),
+                Err(e) if e.is_exception() => {
+                    let exc = ctx.catch();
+                    Err(error_text(&ctx, exc))
+                }
+                Err(e) => Err(e.to_string()),
+            })
+            .map_err(|detail| format!("初始化 DOM 子集垫片失败：{detail}"))?;
         Ok(Self {
-            context,
-            state,
             entry,
+            context,
+            runtime,
+            shared,
         })
     }
 
@@ -535,10 +574,12 @@ impl Worker {
             Request::RunDocumentScripts => self.run_document_scripts().map(Reply::Report),
             Request::Click(selector) => self.click(&selector).map(Reply::Bool),
             Request::Settle => self.settle_timers().map(Reply::Count),
-            Request::Serialize => Ok(Reply::Html(self.state.borrow().dom.serialize_document())),
-            Request::Snapshot => Ok(Reply::Dom(Box::new(self.state.borrow().dom.clone()))),
+            Request::Serialize => Ok(Reply::Html(
+                self.shared.state.borrow().dom.serialize_document(),
+            )),
+            Request::Snapshot => Ok(Reply::Dom(Box::new(self.shared.state.borrow().dom.clone()))),
             Request::HostActions { take } => {
-                let mut inner = self.state.borrow_mut();
+                let mut inner = self.shared.state.borrow_mut();
                 Ok(Reply::Actions(if take {
                     std::mem::take(&mut inner.host_actions)
                 } else {
@@ -546,100 +587,107 @@ impl Worker {
                 }))
             }
             Request::TakeErrors => Ok(Reply::Errors(std::mem::take(
-                &mut self.state.borrow_mut().errors,
+                &mut self.shared.state.borrow_mut().errors,
             ))),
         }
     }
 
-    /// 以「让出预算」方式执行顶层脚本：每 [`YIELD_BUDGET`] 指令成本检查一次墙钟，超时即丢弃。
+    fn fatal(&self) -> Option<String> {
+        self.shared.guard.tripped.get().map(Trip::message)
+    }
+
+    fn push_error(&self, msg: String) {
+        self.shared.state.borrow_mut().errors.push(msg);
+    }
+
+    /// 执行顶层脚本；中断（墙钟 / 预算 / 取消）由 QuickJS 在引擎内完成。
     fn eval_top_level(&mut self, code: &str) -> Result<String, ExecError> {
-        let script = Script::parse(Source::from_bytes(code.as_bytes()), None, &mut self.context)
-            .map_err(|e| ExecError::Script(format!("JS 语法错误：{e}")))?;
-        let outcome = {
-            let mut fut = pin!(script.evaluate_async_with_budget(&mut self.context, YIELD_BUDGET));
-            let mut cx = std::task::Context::from_waker(Waker::noop());
-            loop {
-                match fut.as_mut().poll(&mut cx) {
-                    Poll::Ready(r) => break Some(r),
-                    Poll::Pending => {
-                        if deadline_passed() {
-                            break None;
-                        }
-                    }
-                }
+        let shared = Rc::clone(&self.shared);
+        let outcome = self.context.with(|ctx| {
+            match ctx.eval_with_options::<Value, _>(code, script_eval_options()) {
+                Ok(value) => Ok(value_to_string(&ctx, value)),
+                Err(e) => Err(classify(&ctx, &shared, e)),
             }
-        };
-        // 截止时 VM 停在半途，状态不可再用：会话作废。
-        let Some(result) = outcome else {
-            return Err(ExecError::Fatal(
-                "脚本执行超过墙钟上限，会话已作废".to_owned(),
-            ));
-        };
-        let value = result.map_err(|e| self.classify(&e))?;
-        self.context.run_jobs();
-        Ok(value
-            .to_string(&mut self.context)
-            .map(|s| s.to_std_string_escaped())
-            .unwrap_or_default())
-    }
-
-    fn classify(&mut self, err: &JsError) -> ExecError {
-        let exhausted = err
-            .as_native()
-            .is_some_and(JsNativeError::is_no_instructions_remain);
-        if exhausted {
-            return ExecError::Fatal("脚本耗尽会话指令预算，会话已作废".to_owned());
-        }
-        if deadline_passed() {
-            return ExecError::Fatal("脚本执行超过墙钟上限，会话已作废".to_owned());
-        }
-        ExecError::Script(format!(
-            "JS 执行失败：{}",
-            js_error_text(err, &mut self.context)
-        ))
-    }
-
-    /// 调用宿主入口函数；普通错误记入错误列表，致命错误上抛。
-    fn call_entry(&mut self, func: &JsObject, args: &[JsValue]) -> Result<(), String> {
-        let result = func.call(&JsValue::undefined(), args, &mut self.context);
-        let outcome = match result {
-            Ok(_) => Ok(()),
-            Err(e) => match self.classify(&e) {
-                ExecError::Script(msg) => {
-                    self.state.borrow_mut().errors.push(msg);
-                    Ok(())
-                }
-                ExecError::Fatal(msg) => Err(msg),
-            },
-        };
-        self.context.run_jobs();
+        });
+        self.run_jobs()?;
         outcome
     }
 
+    /// 执行排队的 Promise 任务；任务异常只上报，中断则会话作废。
+    fn run_jobs(&mut self) -> Result<(), ExecError> {
+        loop {
+            if let Some(msg) = self.fatal() {
+                return Err(ExecError::Fatal(msg));
+            }
+            match self.runtime.execute_pending_job() {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(job) => {
+                    let text = job.0.with(|ctx| {
+                        let exc = ctx.catch();
+                        error_text(&ctx, exc)
+                    });
+                    if let Some(msg) = self.fatal() {
+                        return Err(ExecError::Fatal(msg));
+                    }
+                    self.push_error(format!("JS 执行失败：{text}"));
+                }
+            }
+        }
+    }
+
+    /// 调用宿主入口函数；普通错误记入错误列表，致命错误上抛。
+    fn call_entry(
+        &mut self,
+        func: &Persistent<Function<'static>>,
+        args: &[f64],
+    ) -> Result<(), String> {
+        let shared = Rc::clone(&self.shared);
+        let outcome = self.context.with(|ctx| {
+            let result = func.clone().restore(&ctx).and_then(|f| {
+                let args: Vec<Value> = args
+                    .iter()
+                    .map(|&n| Value::new_number(ctx.clone(), n))
+                    .collect();
+                f.call::<_, ()>((Rest(args),))
+            });
+            result.map_err(|e| classify(&ctx, &shared, e))
+        });
+        let outcome = match outcome {
+            Ok(()) => Ok(()),
+            Err(ExecError::Script(msg)) => {
+                self.push_error(msg);
+                Ok(())
+            }
+            Err(ExecError::Fatal(msg)) => Err(msg),
+        };
+        outcome?;
+        match self.run_jobs() {
+            Ok(()) => Ok(()),
+            Err(ExecError::Fatal(msg)) => Err(msg),
+            Err(ExecError::Script(msg)) => {
+                self.push_error(msg);
+                Ok(())
+            }
+        }
+    }
+
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
-        let errors_before = self.state.borrow().errors.len();
+        let errors_before = self.shared.state.borrow().errors.len();
         let scripts = {
-            let inner = self.state.borrow();
+            let inner = self.shared.state.borrow();
             inner.dom.script_elements_in(inner.dom.document)
         };
         for id in scripts {
             let source = {
-                let inner = self.state.borrow();
+                let inner = self.shared.state.borrow();
                 // 被前面的脚本移出文档的脚本不再执行。
                 if !inner.dom.is_connected(id) {
                     continue;
                 }
                 script_source(&inner, id)
             };
-            match source {
-                ScriptSource::Skip => {}
-                ScriptSource::Error(msg) => self.state.borrow_mut().errors.push(msg),
-                ScriptSource::Code(code) => match self.eval_top_level(&code) {
-                    Ok(_) => {}
-                    Err(ExecError::Script(msg)) => self.state.borrow_mut().errors.push(msg),
-                    Err(ExecError::Fatal(msg)) => return Err(msg),
-                },
-            }
+            self.run_source(source)?;
         }
 
         let dcl = self.entry.fire_dom_content_loaded.clone();
@@ -647,13 +695,32 @@ impl Worker {
         let load = self.entry.fire_load.clone();
         self.call_entry(&load, &[])?;
         self.settle_timers()?;
-        let errors = self.state.borrow().errors[errors_before..].to_vec();
+        let errors = self.shared.state.borrow().errors[errors_before..].to_vec();
         Ok(ScriptReport { errors })
+    }
+
+    /// 执行一段脚本源码；普通错误记录，致命错误上抛。
+    fn run_source(&mut self, source: ScriptSource) -> Result<(), String> {
+        match source {
+            ScriptSource::Skip => Ok(()),
+            ScriptSource::Error(msg) => {
+                self.push_error(msg);
+                Ok(())
+            }
+            ScriptSource::Code(code) => match self.eval_top_level(&code) {
+                Ok(_) => Ok(()),
+                Err(ExecError::Script(msg)) => {
+                    self.push_error(msg);
+                    Ok(())
+                }
+                Err(ExecError::Fatal(msg)) => Err(msg),
+            },
+        }
     }
 
     fn click(&mut self, selector: &str) -> Result<Result<bool, String>, String> {
         let target = {
-            let inner = self.state.borrow();
+            let inner = self.shared.state.borrow();
             inner.dom.query_selector(inner.dom.document, selector)
         };
         let id = match target {
@@ -661,10 +728,10 @@ impl Worker {
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(format!("选择器无效：{e}"))),
         };
-        self.state.borrow_mut().activation = Some(1);
+        self.shared.state.borrow_mut().activation = Some(1);
         let func = self.entry.dispatch_click.clone();
-        let outcome = self.call_entry(&func, &[JsValue::from(node_to_js(id))]);
-        self.state.borrow_mut().activation = None;
+        let outcome = self.call_entry(&func, &[f64::from(node_to_js(id))]);
+        self.shared.state.borrow_mut().activation = None;
         outcome?;
         self.settle_timers()?;
         Ok(Ok(true))
@@ -672,7 +739,7 @@ impl Worker {
 
     fn settle_timers(&mut self) -> Result<usize, String> {
         let (start_ms, max_ms, max_steps) = {
-            let inner = self.state.borrow();
+            let inner = self.shared.state.borrow();
             (
                 inner.virtual_now_ms,
                 inner.config.settle_max_ms,
@@ -683,18 +750,19 @@ impl Worker {
         let mut fired = 0usize;
 
         while fired < max_steps {
-            if deadline_passed() {
-                return Err("定时器结算超过墙钟上限，会话已作废".to_owned());
+            if self.shared.guard.expired() {
+                return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
             }
             // 动态插入的外链脚本按「异步脚本」语义在下一个任务执行。
-            let pending = self.state.borrow_mut().pending_external.pop_front();
+            let pending = self.shared.state.borrow_mut().pending_external.pop_front();
             if let Some(script_id) = pending {
-                self.execute_script_element(script_id)?;
+                let source = script_source(&self.shared.state.borrow(), script_id);
+                self.run_source(source)?;
                 fired += 1;
                 continue;
             }
             let next = {
-                let mut inner = self.state.borrow_mut();
+                let mut inner = self.shared.state.borrow_mut();
                 let earliest = inner
                     .timers
                     .iter()
@@ -706,7 +774,6 @@ impl Worker {
                 };
                 if entry.fire_at_ms > inner.virtual_now_ms {
                     inner.virtual_now_ms = entry.fire_at_ms;
-                    VIRTUAL_NOW_MS.with(|c| c.set(entry.fire_at_ms));
                 }
                 let current_now = inner.virtual_now_ms;
                 if entry.repeat {
@@ -720,32 +787,66 @@ impl Worker {
             };
 
             let func = self.entry.invoke_timer.clone();
-            self.call_entry(
-                &func,
-                &[JsValue::from(next.0 as f64), JsValue::from(next.1 as f64)],
-            )?;
+            self.call_entry(&func, &[next.0 as f64, next.1 as f64])?;
             fired += 1;
         }
         Ok(fired)
     }
+}
 
-    /// 执行一个（动态插入的外链）脚本元素；普通错误记录，致命错误上抛。
-    fn execute_script_element(&mut self, id: NodeId) -> Result<(), String> {
-        let source = script_source(&self.state.borrow(), id);
-        match source {
-            ScriptSource::Skip => Ok(()),
-            ScriptSource::Error(msg) => {
-                self.state.borrow_mut().errors.push(msg);
-                Ok(())
+/// 把执行失败分类：守卫已触发即致命；否则取出挂起的 JS 异常转成文本。
+fn classify<'js>(ctx: &Ctx<'js>, shared: &Shared, err: rquickjs::Error) -> ExecError {
+    let pending = if err.is_exception() {
+        Some(ctx.catch())
+    } else {
+        None
+    };
+    if let Some(trip) = shared.guard.tripped.get() {
+        return ExecError::Fatal(trip.message());
+    }
+    let text = match pending {
+        Some(exc) => error_text(ctx, exc),
+        None => err.to_string(),
+    };
+    ExecError::Script(format!("JS 执行失败：{text}"))
+}
+
+/// 异常值转文本：`String(e)`（Error 为 "Name: message"），带调用栈时附在后面。
+fn error_text<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
+    let stack = match value.as_object().map(|o| o.get::<_, Value>("stack")) {
+        Some(Ok(v)) => v
+            .as_string()
+            .and_then(|s| s.to_string().ok())
+            .unwrap_or_default(),
+        Some(Err(e)) => {
+            if e.is_exception() {
+                let _ = ctx.catch();
             }
-            ScriptSource::Code(code) => match self.eval_top_level(&code) {
-                Ok(_) => Ok(()),
-                Err(ExecError::Script(msg)) => {
-                    self.state.borrow_mut().errors.push(msg);
-                    Ok(())
-                }
-                Err(ExecError::Fatal(msg)) => Err(msg),
-            },
+            String::new()
+        }
+        None => String::new(),
+    };
+    let head = match Coerced::<String>::from_js(ctx, value) {
+        Ok(s) => s.0,
+        Err(_) => {
+            let _ = ctx.catch();
+            "<无法转成字符串的异常>".to_owned()
+        }
+    };
+    if stack.trim().is_empty() {
+        head
+    } else {
+        format!("{head}\n{}", stack.trim_end())
+    }
+}
+
+/// 求值结果转成字符串（JS `ToString` 语义），转换失败返回空串。
+fn value_to_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
+    match Coerced::<String>::from_js(ctx, value) {
+        Ok(s) => s.0,
+        Err(_) => {
+            let _ = ctx.catch();
+            String::new()
         }
     }
 }
@@ -925,88 +1026,125 @@ fn record_host_action(inner: &mut HostInner, href: &str) {
     inner.host_actions.push(action);
 }
 
-fn js_error_text(err: &JsError, ctx: &mut Context) -> String {
-    match err.try_native(ctx) {
-        Ok(native) => native.to_string(),
-        Err(_) => err.to_string(),
-    }
-}
-
 fn node_to_js(id: NodeId) -> i32 {
     i32::try_from(id).unwrap_or(i32::MAX)
 }
 
-fn dom_error_to_js(err: &DomError) -> JsValue {
-    JsValue::from(js_string!(format!("{}:{err}", err.dom_exception_name())))
+type JsResult<T> = rquickjs::Result<T>;
+
+fn js_string<'js>(ctx: &Ctx<'js>, s: &str) -> JsResult<Value<'js>> {
+    rquickjs::String::from_str(ctx.clone(), s).map(rquickjs::String::into_value)
 }
 
-fn invalid_node(id: NodeId) -> JsError {
-    JsNativeError::typ()
-        .with_message(format!("节点 {id} 不存在"))
-        .into()
+fn dom_error_to_js<'js>(ctx: &Ctx<'js>, err: &DomError) -> JsResult<Value<'js>> {
+    js_string(ctx, &format!("{}:{err}", err.dom_exception_name()))
+}
+
+fn id_value<'js>(ctx: &Ctx<'js>, id: NodeId) -> Value<'js> {
+    Value::new_int(ctx.clone(), node_to_js(id))
+}
+
+fn opt_id_value<'js>(ctx: &Ctx<'js>, id: Option<NodeId>) -> Value<'js> {
+    Value::new_int(ctx.clone(), id.map_or(-1, node_to_js))
+}
+
+fn json_value<'js, T: Serialize>(ctx: &Ctx<'js>, v: &T, fallback: &str) -> JsResult<Value<'js>> {
+    let json = serde_json::to_string(v).unwrap_or_else(|_| fallback.to_owned());
+    js_string(ctx, &json)
+}
+
+fn arg<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> Value<'js> {
+    args.get(idx)
+        .cloned()
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()))
+}
+
+fn arg_num<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<f64> {
+    Coerced::<f64>::from_js(ctx, arg(ctx, args, idx)).map(|c| c.0)
+}
+
+fn arg_i32<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<i32> {
+    Coerced::<i32>::from_js(ctx, arg(ctx, args, idx)).map(|c| c.0)
+}
+
+fn arg_bool<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<bool> {
+    Coerced::<bool>::from_js(ctx, arg(ctx, args, idx)).map(|c| c.0)
+}
+
+fn arg_str<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<String> {
+    Coerced::<String>::from_js(ctx, arg(ctx, args, idx)).map(|c| c.0)
 }
 
 /// 读取节点 ID 参数（只接受非负整数，范围校验在取到 DOM 后进行）。
-fn arg_node(args: &[JsValue], idx: usize, ctx: &mut Context) -> JsResult<NodeId> {
-    let n = args.get_or_undefined(idx).to_number(ctx)?;
+fn arg_node<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<NodeId> {
+    let n = arg_num(ctx, args, idx)?;
     if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= f64::from(i32::MAX) {
         Ok(n as NodeId)
     } else {
-        Err(JsNativeError::range().with_message("无效 NodeId").into())
+        Err(Exception::throw_range(ctx, "无效 NodeId"))
     }
 }
 
-fn arg_str(args: &[JsValue], idx: usize, ctx: &mut Context) -> JsResult<String> {
-    Ok(args
-        .get_or_undefined(idx)
-        .to_string(ctx)?
-        .to_std_string_escaped())
+/// 在宿主状态上执行闭包：先检查墙钟 / 取消，再以 `try_borrow_mut` 取状态（重入时报错而非 panic）。
+/// 超时后这里抛出的错误即使被脚本捕获，引擎也会在下一个轮询点再次中断。
+fn with_inner<'js, R>(
+    ctx: &Ctx<'js>,
+    shared: &Shared,
+    f: impl FnOnce(&mut HostInner) -> R,
+) -> JsResult<R> {
+    if shared.guard.expired() {
+        return Err(Exception::throw_internal(ctx, "脚本执行超过墙钟上限"));
+    }
+    let mut guard = shared
+        .state
+        .try_borrow_mut()
+        .map_err(|_| Exception::throw_message(ctx, "宿主状态重入"))?;
+    Ok(f(&mut guard))
 }
 
-fn opt_id_to_js(id: Option<NodeId>) -> JsValue {
-    JsValue::from(id.map_or(-1, node_to_js))
+/// 读取型原生函数：校验节点后在只读 DOM 上计算结果（纯 Rust 数据，JS 值在借用结束后再创建）。
+fn read_node<'js, R>(
+    ctx: &Ctx<'js>,
+    shared: &Shared,
+    id: NodeId,
+    f: impl FnOnce(&ScriptDom) -> R,
+) -> JsResult<R> {
+    with_inner(ctx, shared, |inner| {
+        inner.dom.check_id(id).ok().map(|_| f(&inner.dom))
+    })?
+    .ok_or_else(|| Exception::throw_type(ctx, &format!("节点 {id} 不存在")))
 }
 
-fn json_value<T: Serialize>(v: &T, fallback: &str) -> JsValue {
-    let json = serde_json::to_string(v).unwrap_or_else(|_| fallback.to_owned());
-    JsValue::from(js_string!(json))
+/// 创建型原生函数：成功返回新节点 ID，失败返回 `"Name:message"` 由垫片抛 DOMException。
+fn create_with<'js>(
+    ctx: &Ctx<'js>,
+    shared: &Shared,
+    f: impl FnOnce(&mut ScriptDom) -> Result<NodeId, DomError>,
+) -> JsResult<Value<'js>> {
+    match with_inner(ctx, shared, |inner| f(&mut inner.dom))? {
+        Ok(id) => Ok(id_value(ctx, id)),
+        Err(e) => dom_error_to_js(ctx, &e),
+    }
+}
+
+/// 变更型原生函数：成功返回 `undefined`，失败返回 `"Name:message"`。
+fn unit_or_dom_error<'js, T>(ctx: &Ctx<'js>, r: Result<T, DomError>) -> JsResult<Value<'js>> {
+    match r {
+        Ok(_) => Ok(Value::new_undefined(ctx.clone())),
+        Err(e) => dom_error_to_js(ctx, &e),
+    }
 }
 
 /// 求值垫片得到初始化函数，以 (globalThis, 私有原生桥, 选项) 调用，取回宿主入口。
-fn install_shim(ctx: &mut Context, random_seed: u32) -> JsResult<HostEntry> {
-    let bridge = build_native_bridge(ctx);
-    let init = ctx.eval(Source::from_bytes(DOM_SHIM_JS.as_bytes()))?;
-    let init = init
-        .as_callable()
-        .cloned()
-        .ok_or_else(|| JsNativeError::typ().with_message("垫片未返回初始化函数"))?;
-    let options = ObjectInitializer::new(ctx)
-        .property(
-            js_string!("randomSeed"),
-            f64::from(random_seed),
-            boa_engine::property::Attribute::all(),
-        )
-        .build();
-    let global = ctx.global_object();
-    let entry = init.call(
-        &JsValue::undefined(),
-        &[global.into(), bridge.into(), options.into()],
-        ctx,
-    )?;
-    let entry = entry
-        .as_object()
-        .cloned()
-        .ok_or_else(|| JsNativeError::typ().with_message("垫片未返回宿主入口"))?;
-    let mut get_fn = |name: &str| -> JsResult<JsObject> {
-        entry
-            .get(js_string!(name), ctx)?
-            .as_callable()
-            .cloned()
-            .ok_or_else(|| {
-                JsNativeError::typ()
-                    .with_message(format!("宿主入口缺少 {name}"))
-                    .into()
-            })
+fn install_shim<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, random_seed: u32) -> JsResult<HostEntry> {
+    let bridge = build_native_bridge(ctx, shared)?;
+    let init: Function = ctx.eval_with_options(DOM_SHIM_JS, script_eval_options())?;
+    let options = Object::new(ctx.clone())?;
+    options.set("randomSeed", f64::from(random_seed))?;
+    let entry: Object = init.call((ctx.globals(), bridge, options))?;
+    let get_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
+        let f: Function = entry.get(name)?;
+        Ok(Persistent::save(ctx, f))
     };
     Ok(HostEntry {
         fire_dom_content_loaded: get_fn("fireDomContentLoaded")?,
@@ -1016,233 +1154,307 @@ fn install_shim(ctx: &mut Context, random_seed: u32) -> JsResult<HostEntry> {
     })
 }
 
-type NativeFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
+type NativeFn = for<'js> fn(&Ctx<'js>, &Shared, &[Value<'js>]) -> JsResult<Value<'js>>;
 
-fn build_native_bridge(ctx: &mut Context) -> JsObject {
-    let functions: &[(&str, NativeFn, usize)] = &[
-        ("getNodeInfoJson", native_get_node_info, 1),
-        ("getSpecialNode", native_get_special_node, 2),
-        ("createSubDocument", native_create_sub_document, 0),
-        ("createElem", native_create_elem, 1),
-        ("createText", native_create_text, 1),
-        ("createComment", native_create_comment, 1),
-        ("createFragment", native_create_fragment, 0),
-        ("getAttr", native_get_attr, 2),
-        ("setAttr", native_set_attr, 3),
-        ("removeAttr", native_remove_attr, 2),
-        ("hasAttr", native_has_attr, 2),
-        ("getAttrsJson", native_get_attrs_json, 1),
-        ("getText", native_get_text, 1),
-        ("setText", native_set_text, 2),
-        ("getInnerHtml", native_get_inner_html, 1),
-        ("setInnerHtml", native_set_inner_html, 2),
-        ("getOuterHtml", native_get_outer_html, 1),
-        ("getParent", native_get_parent, 1),
-        ("getSibling", native_get_sibling, 3),
-        ("getChildNodesJson", native_get_child_nodes_json, 1),
-        ("getChildrenJson", native_get_children_json, 1),
-        ("appendChild", native_append_child, 2),
-        ("insertBefore", native_insert_before, 3),
-        ("removeChild", native_remove_child, 2),
-        ("replaceChild", native_replace_child, 3),
-        ("cloneNode", native_clone_node, 2),
-        ("contains", native_contains, 2),
-        ("isConnected", native_is_connected, 1),
-        ("comparePos", native_compare_pos, 2),
-        ("getById", native_get_by_id, 2),
-        ("getByTagJson", native_get_by_tag_json, 2),
-        ("getByClassJson", native_get_by_class_json, 2),
-        ("queryOne", native_query_one, 2),
-        ("queryAllJson", native_query_all_json, 2),
-        ("matches", native_matches, 2),
-        ("getComputedStyleJson", native_get_computed_style_json, 1),
-        ("getRectJson", native_get_rect_json, 1),
-        ("activateAnchor", native_activate_anchor, 1),
-        ("navigate", native_navigate, 1),
-        ("reportError", native_report_error, 1),
-        ("scheduleTimer", native_schedule_timer, 2),
-        ("cancelTimer", native_cancel_timer, 1),
+/// 原生桥：普通对象，只作为参数交给垫片初始化函数，不挂到任何全局对象上。
+fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Object<'js>> {
+    let functions: &[(&str, NativeFn)] = &[
+        ("getNodeInfoJson", native_get_node_info),
+        ("getSpecialNode", native_get_special_node),
+        ("createSubDocument", native_create_sub_document),
+        ("createElem", native_create_elem),
+        ("createText", native_create_text),
+        ("createComment", native_create_comment),
+        ("createFragment", native_create_fragment),
+        ("getAttr", native_get_attr),
+        ("setAttr", native_set_attr),
+        ("removeAttr", native_remove_attr),
+        ("hasAttr", native_has_attr),
+        ("getAttrsJson", native_get_attrs_json),
+        ("getText", native_get_text),
+        ("setText", native_set_text),
+        ("getInnerHtml", native_get_inner_html),
+        ("setInnerHtml", native_set_inner_html),
+        ("getOuterHtml", native_get_outer_html),
+        ("getParent", native_get_parent),
+        ("getSibling", native_get_sibling),
+        ("getChildNodesJson", native_get_child_nodes_json),
+        ("getChildrenJson", native_get_children_json),
+        ("appendChild", native_append_child),
+        ("insertBefore", native_insert_before),
+        ("removeChild", native_remove_child),
+        ("replaceChild", native_replace_child),
+        ("cloneNode", native_clone_node),
+        ("contains", native_contains),
+        ("isConnected", native_is_connected),
+        ("comparePos", native_compare_pos),
+        ("getById", native_get_by_id),
+        ("getByTagJson", native_get_by_tag_json),
+        ("getByClassJson", native_get_by_class_json),
+        ("queryOne", native_query_one),
+        ("queryAllJson", native_query_all_json),
+        ("matches", native_matches),
+        ("getComputedStyleJson", native_get_computed_style_json),
+        ("getRectJson", native_get_rect_json),
+        ("activateAnchor", native_activate_anchor),
+        ("navigate", native_navigate),
+        ("reportError", native_report_error),
+        ("scheduleTimer", native_schedule_timer),
+        ("cancelTimer", native_cancel_timer),
+        ("now", native_now),
     ];
-    let mut init = ObjectInitializer::new(ctx);
-    for &(name, f, len) in functions {
-        init.function(NativeFunction::from_fn_ptr(f), js_string!(name), len);
+    let bridge = Object::new(ctx.clone())?;
+    for &(name, f) in functions {
+        let sh = Rc::clone(shared);
+        let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            f(&ctx, &sh, &args.0)
+        })?
+        .with_name(name)?;
+        bridge.set(name, func)?;
     }
-    init.build()
+    Ok(bridge)
 }
 
-/// 读取型原生函数：校验节点后在只读 DOM 上计算结果。
-fn read_node<R>(id: NodeId, f: impl FnOnce(&ScriptDom) -> R) -> JsResult<R> {
-    with_inner(|inner| {
-        inner.dom.check_id(id).map_err(|_| invalid_node(id))?;
-        Ok(f(&inner.dom))
-    })?
-}
-
-fn native_get_node_info(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| {
-        let json = serde_json::json!({
+fn native_get_node_info<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let json = read_node(ctx, sh, id, |dom| {
+        serde_json::json!({
             "nodeType": dom.nodes[id].kind.node_type(),
             "tag": dom.tag_name(id).unwrap_or(""),
         })
-        .to_string();
-        JsValue::from(js_string!(json))
-    })
+        .to_string()
+    })?;
+    js_string(ctx, &json)
 }
 
-fn native_get_special_node(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let doc_id = arg_node(args, 0, ctx)?;
-    let name = arg_str(args, 1, ctx)?;
-    read_node(doc_id, |dom| opt_id_to_js(dom.special_node(doc_id, &name)))
+fn native_get_special_node<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let doc_id = arg_node(ctx, args, 0)?;
+    let name = arg_str(ctx, args, 1)?;
+    let found = read_node(ctx, sh, doc_id, |dom| dom.special_node(doc_id, &name))?;
+    Ok(opt_id_value(ctx, found))
 }
 
-/// 创建型原生函数：成功返回新节点 ID，失败返回 `"Name:message"` 由垫片抛 DOMException。
-fn create_with(f: impl FnOnce(&mut ScriptDom) -> Result<NodeId, DomError>) -> JsResult<JsValue> {
-    with_inner(|inner| match f(&mut inner.dom) {
-        Ok(id) => JsValue::from(node_to_js(id)),
-        Err(e) => dom_error_to_js(&e),
-    })
+fn native_create_sub_document<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    create_with(ctx, sh, ScriptDom::create_sub_document)
 }
 
-fn native_create_sub_document(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    create_with(ScriptDom::create_sub_document)
+fn native_create_elem<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let tag = arg_str(ctx, args, 0)?;
+    create_with(ctx, sh, |dom| dom.create_element(&tag))
 }
 
-fn native_create_elem(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let tag = arg_str(args, 0, ctx)?;
-    create_with(|dom| dom.create_element(&tag))
+fn native_create_text<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let text = arg_str(ctx, args, 0)?;
+    create_with(ctx, sh, |dom| dom.create_text(&text))
 }
 
-fn native_create_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let text = arg_str(args, 0, ctx)?;
-    create_with(|dom| dom.create_text(&text))
+fn native_create_comment<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let text = arg_str(ctx, args, 0)?;
+    create_with(ctx, sh, |dom| dom.create_comment(&text))
 }
 
-fn native_create_comment(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let text = arg_str(args, 0, ctx)?;
-    create_with(|dom| dom.create_comment(&text))
+fn native_create_fragment<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    create_with(ctx, sh, ScriptDom::create_fragment)
 }
 
-fn native_create_fragment(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    create_with(ScriptDom::create_fragment)
+fn native_get_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let name = arg_str(ctx, args, 1)?;
+    match read_node(ctx, sh, id, |dom| dom.attr(id, &name).map(str::to_owned))? {
+        Some(v) => js_string(ctx, &v),
+        None => Ok(Value::new_null(ctx.clone())),
+    }
 }
 
-fn native_get_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    let name = arg_str(args, 1, ctx)?;
-    read_node(id, |dom| match dom.attr(id, &name) {
-        Some(v) => JsValue::from(js_string!(v)),
-        None => JsValue::null(),
-    })
+fn native_set_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let name = arg_str(ctx, args, 1)?;
+    let val = arg_str(ctx, args, 2)?;
+    let ok = with_inner(ctx, sh, |inner| {
+        let ok = inner.dom.check_id(id).is_ok();
+        if ok {
+            inner.dom.set_attr(id, &name, &val);
+        }
+        ok
+    })?;
+    if !ok {
+        return Err(Exception::throw_type(ctx, &format!("节点 {id} 不存在")));
+    }
+    Ok(Value::new_undefined(ctx.clone()))
 }
 
-fn native_set_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    let name = arg_str(args, 1, ctx)?;
-    let val = arg_str(args, 2, ctx)?;
-    with_inner(|inner| {
-        inner.dom.check_id(id).map_err(|_| invalid_node(id))?;
-        inner.dom.set_attr(id, &name, &val);
-        Ok(JsValue::undefined())
-    })?
+fn native_remove_attr<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let name = arg_str(ctx, args, 1)?;
+    let ok = with_inner(ctx, sh, |inner| {
+        let ok = inner.dom.check_id(id).is_ok();
+        if ok {
+            inner.dom.remove_attr(id, &name);
+        }
+        ok
+    })?;
+    if !ok {
+        return Err(Exception::throw_type(ctx, &format!("节点 {id} 不存在")));
+    }
+    Ok(Value::new_undefined(ctx.clone()))
 }
 
-fn native_remove_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    let name = arg_str(args, 1, ctx)?;
-    with_inner(|inner| {
-        inner.dom.check_id(id).map_err(|_| invalid_node(id))?;
-        inner.dom.remove_attr(id, &name);
-        Ok(JsValue::undefined())
-    })?
+fn native_has_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let name = arg_str(ctx, args, 1)?;
+    let has = read_node(ctx, sh, id, |dom| dom.has_attr(id, &name))?;
+    Ok(Value::new_bool(ctx.clone(), has))
 }
 
-fn native_has_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    let name = arg_str(args, 1, ctx)?;
-    read_node(id, |dom| JsValue::from(dom.has_attr(id, &name)))
+fn native_get_attrs_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let pairs = read_node(ctx, sh, id, |dom| dom.attrs_pairs(id))?;
+    json_value(ctx, &pairs, "[]")
 }
 
-fn native_get_attrs_json(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| json_value(&dom.attrs_pairs(id), "[]"))
+fn native_get_text<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let text = read_node(ctx, sh, id, |dom| dom.text_content(id))?;
+    js_string(ctx, &text)
 }
 
-fn native_get_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| JsValue::from(js_string!(dom.text_content(id))))
+fn native_set_text<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let val = arg_str(ctx, args, 1)?;
+    let r = with_inner(ctx, sh, |inner| inner.dom.set_text_content(id, &val))?;
+    unit_or_dom_error(ctx, r)
 }
 
-fn native_set_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    let val = arg_str(args, 1, ctx)?;
-    with_inner(|inner| match inner.dom.set_text_content(id, &val) {
-        Ok(()) => JsValue::undefined(),
-        Err(e) => dom_error_to_js(&e),
-    })
+fn native_get_inner_html<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let html = read_node(ctx, sh, id, |dom| dom.inner_html(id))?;
+    js_string(ctx, &html)
 }
 
-fn native_get_inner_html(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| JsValue::from(js_string!(dom.inner_html(id))))
-}
-
-fn native_set_inner_html(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    let html = arg_str(args, 1, ctx)?;
-    with_inner(|inner| match inner.dom.set_inner_html(id, &html) {
-        Ok(inserted) => {
+fn native_set_inner_html<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let html = arg_str(ctx, args, 1)?;
+    let r = with_inner(ctx, sh, |inner| {
+        inner.dom.set_inner_html(id, &html).map(|inserted| {
             // innerHTML 插入的脚本按规范永不执行（即使之后被移动）。
             for root in inserted {
                 for s in inner.dom.script_elements_in(root) {
                     inner.started_scripts.insert(s);
                 }
             }
-            JsValue::undefined()
-        }
-        Err(e) => dom_error_to_js(&e),
-    })
+        })
+    })?;
+    unit_or_dom_error(ctx, r)
 }
 
-fn native_get_outer_html(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| JsValue::from(js_string!(dom.outer_html(id))))
+fn native_get_outer_html<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let html = read_node(ctx, sh, id, |dom| dom.outer_html(id))?;
+    js_string(ctx, &html)
 }
 
-fn native_get_parent(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| opt_id_to_js(dom.nodes[id].parent))
+fn native_get_parent<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let parent = read_node(ctx, sh, id, |dom| dom.nodes[id].parent)?;
+    Ok(opt_id_value(ctx, parent))
 }
 
-fn native_get_sibling(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    let delta = args.get_or_undefined(1).to_i32(ctx)?;
-    let elems_only = args.get_or_undefined(2).to_boolean();
-    read_node(id, |dom| opt_id_to_js(dom.sibling(id, delta, elems_only)))
+fn native_get_sibling<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let delta = arg_i32(ctx, args, 1)?;
+    let elems_only = arg_bool(ctx, args, 2)?;
+    let sib = read_node(ctx, sh, id, |dom| dom.sibling(id, delta, elems_only))?;
+    Ok(opt_id_value(ctx, sib))
 }
 
-fn native_get_child_nodes_json(
-    _: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| json_value(&dom.nodes[id].children, "[]"))
+fn native_get_child_nodes_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let ids = read_node(ctx, sh, id, |dom| dom.nodes[id].children.clone())?;
+    json_value(ctx, &ids, "[]")
 }
 
-fn native_get_children_json(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| json_value(&dom.element_children(id), "[]"))
+fn native_get_children_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let ids = read_node(ctx, sh, id, |dom| dom.element_children(id))?;
+    json_value(ctx, &ids, "[]")
 }
 
 /// 插入类原生函数的公共尾部：变更成功后同步执行新连入文档的内联 `<script>`，
 /// 外链脚本排入异步队列。返回值交给垫片（`undefined` 或 `"Name:message"`）。
-fn finish_insertion(result: Result<Vec<NodeId>, DomError>, ctx: &mut Context) -> JsResult<JsValue> {
+fn finish_insertion<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    result: Result<Vec<NodeId>, DomError>,
+) -> JsResult<Value<'js>> {
     let inserted = match result {
         Ok(v) => v,
-        Err(e) => return Ok(dom_error_to_js(&e)),
+        Err(e) => return dom_error_to_js(ctx, &e),
     };
-    let to_run = with_inner(|inner| {
+    let to_run = with_inner(ctx, sh, |inner| {
         let mut out = Vec::new();
         for root in inserted {
             if !inner.dom.is_connected(root) {
@@ -1257,7 +1469,7 @@ fn finish_insertion(result: Result<Vec<NodeId>, DomError>, ctx: &mut Context) ->
         out
     })?;
     for script_id in to_run {
-        let source = with_inner(|inner| {
+        let source = with_inner(ctx, sh, |inner| {
             // 前一个动态脚本可能已把它移出文档。
             if !inner.dom.is_connected(script_id) {
                 return ScriptSource::Skip;
@@ -1272,164 +1484,214 @@ fn finish_insertion(result: Result<Vec<NodeId>, DomError>, ctx: &mut Context) ->
         })?;
         match source {
             ScriptSource::Skip => {}
-            ScriptSource::Error(msg) => with_inner(|inner| inner.errors.push(msg))?,
+            ScriptSource::Error(msg) => with_inner(ctx, sh, |inner| inner.errors.push(msg))?,
             ScriptSource::Code(code) => {
                 // 与浏览器一致：被插入脚本的异常只上报，不抛给执行插入的调用方；
-                // 墙钟 / 预算类不可捕获错误继续上抛以终止整个调用。
-                if let Err(e) = ctx.eval(Source::from_bytes(code.as_bytes())) {
-                    if !e.is_catchable_by_script() {
+                // 中断（墙钟 / 预算 / 取消）保持挂起继续上抛，终止整个调用。
+                if let Err(e) = ctx.eval_with_options::<(), _>(code, script_eval_options()) {
+                    if sh.guard.tripped.get().is_some() {
                         return Err(e);
                     }
-                    let msg = format!("JS 执行失败：{}", js_error_text(&e, ctx));
-                    with_inner(|inner| inner.errors.push(msg))?;
+                    let text = if e.is_exception() {
+                        let exc = ctx.catch();
+                        error_text(ctx, exc)
+                    } else {
+                        e.to_string()
+                    };
+                    with_inner(ctx, sh, |inner| {
+                        inner.errors.push(format!("JS 执行失败：{text}"));
+                    })?;
                 }
             }
         }
     }
-    Ok(JsValue::undefined())
+    Ok(Value::new_undefined(ctx.clone()))
 }
 
-/// 判断错误能否被脚本 `catch`（运行时上限、指令预算耗尽不能）。
-trait CatchableExt {
-    fn is_catchable_by_script(&self) -> bool;
+fn native_append_child<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let parent = arg_node(ctx, args, 0)?;
+    let child = arg_node(ctx, args, 1)?;
+    let result = with_inner(ctx, sh, |inner| inner.dom.append_child(parent, child))?;
+    finish_insertion(ctx, sh, result)
 }
 
-impl CatchableExt for JsError {
-    fn is_catchable_by_script(&self) -> bool {
-        self.as_native()
-            .is_none_or(|n| !n.is_runtime_limit() && !n.is_no_instructions_remain())
-    }
-}
-
-fn native_append_child(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let parent = arg_node(args, 0, ctx)?;
-    let child = arg_node(args, 1, ctx)?;
-    let result = with_inner(|inner| inner.dom.append_child(parent, child))?;
-    finish_insertion(result, ctx)
-}
-
-fn native_insert_before(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let parent = arg_node(args, 0, ctx)?;
-    let child = arg_node(args, 1, ctx)?;
-    let ref_raw = args.get_or_undefined(2).to_number(ctx)?;
+fn native_insert_before<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let parent = arg_node(ctx, args, 0)?;
+    let child = arg_node(ctx, args, 1)?;
+    let ref_raw = arg_num(ctx, args, 2)?;
     let ref_child = if ref_raw < 0.0 {
         None
     } else {
-        Some(arg_node(args, 2, ctx)?)
+        Some(arg_node(ctx, args, 2)?)
     };
-    let result = with_inner(|inner| inner.dom.insert_before(parent, child, ref_child))?;
-    finish_insertion(result, ctx)
+    let result = with_inner(ctx, sh, |inner| {
+        inner.dom.insert_before(parent, child, ref_child)
+    })?;
+    finish_insertion(ctx, sh, result)
 }
 
-fn native_remove_child(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let parent = arg_node(args, 0, ctx)?;
-    let child = arg_node(args, 1, ctx)?;
-    with_inner(|inner| match inner.dom.remove_child(parent, child) {
-        Ok(_) => JsValue::undefined(),
-        Err(e) => dom_error_to_js(&e),
-    })
+fn native_remove_child<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let parent = arg_node(ctx, args, 0)?;
+    let child = arg_node(ctx, args, 1)?;
+    let r = with_inner(ctx, sh, |inner| inner.dom.remove_child(parent, child))?;
+    unit_or_dom_error(ctx, r)
 }
 
-fn native_replace_child(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let parent = arg_node(args, 0, ctx)?;
-    let new_c = arg_node(args, 1, ctx)?;
-    let old_c = arg_node(args, 2, ctx)?;
-    let result = with_inner(|inner| inner.dom.replace_child(parent, new_c, old_c))?;
-    finish_insertion(result, ctx)
+fn native_replace_child<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let parent = arg_node(ctx, args, 0)?;
+    let new_c = arg_node(ctx, args, 1)?;
+    let old_c = arg_node(ctx, args, 2)?;
+    let result = with_inner(ctx, sh, |inner| {
+        inner.dom.replace_child(parent, new_c, old_c)
+    })?;
+    finish_insertion(ctx, sh, result)
 }
 
-fn native_clone_node(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    let deep = args.get_or_undefined(1).to_boolean();
-    create_with(|dom| dom.clone_node(id, deep))
+fn native_clone_node<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let deep = arg_bool(ctx, args, 1)?;
+    create_with(ctx, sh, |dom| dom.clone_node(id, deep))
 }
 
-fn native_contains(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let a = arg_node(args, 0, ctx)?;
-    let b = arg_node(args, 1, ctx)?;
-    read_node(a, |dom| {
-        JsValue::from(dom.check_id(b).is_ok() && dom.contains(a, b))
-    })
+fn native_contains<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let a = arg_node(ctx, args, 0)?;
+    let b = arg_node(ctx, args, 1)?;
+    let r = read_node(ctx, sh, a, |dom| {
+        dom.check_id(b).is_ok() && dom.contains(a, b)
+    })?;
+    Ok(Value::new_bool(ctx.clone(), r))
 }
 
-fn native_is_connected(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| JsValue::from(dom.is_connected(id)))
+fn native_is_connected<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let r = read_node(ctx, sh, id, |dom| dom.is_connected(id))?;
+    Ok(Value::new_bool(ctx.clone(), r))
 }
 
-fn native_compare_pos(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let a = arg_node(args, 0, ctx)?;
-    let b = arg_node(args, 1, ctx)?;
-    read_node(a, |dom| {
+fn native_compare_pos<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let a = arg_node(ctx, args, 0)?;
+    let b = arg_node(ctx, args, 1)?;
+    let r = read_node(ctx, sh, a, |dom| {
         if dom.check_id(b).is_err() {
-            return JsValue::from(1);
+            1
+        } else {
+            i32::from(dom.compare_document_position(a, b))
         }
-        JsValue::from(i32::from(dom.compare_document_position(a, b)))
-    })
+    })?;
+    Ok(Value::new_int(ctx.clone(), r))
 }
 
-fn native_get_by_id(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let root = arg_node(args, 0, ctx)?;
-    let target = arg_str(args, 1, ctx)?;
-    read_node(root, |dom| {
-        opt_id_to_js(dom.get_element_by_id(root, &target))
-    })
+fn native_get_by_id<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let root = arg_node(ctx, args, 0)?;
+    let target = arg_str(ctx, args, 1)?;
+    let found = read_node(ctx, sh, root, |dom| dom.get_element_by_id(root, &target))?;
+    Ok(opt_id_value(ctx, found))
 }
 
-fn native_get_by_tag_json(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let root = arg_node(args, 0, ctx)?;
-    let tag = arg_str(args, 1, ctx)?;
-    read_node(root, |dom| {
-        json_value(&dom.get_elements_by_tag_name(root, &tag), "[]")
-    })
+fn native_get_by_tag_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let root = arg_node(ctx, args, 0)?;
+    let tag = arg_str(ctx, args, 1)?;
+    let ids = read_node(ctx, sh, root, |dom| {
+        dom.get_elements_by_tag_name(root, &tag)
+    })?;
+    json_value(ctx, &ids, "[]")
 }
 
-fn native_get_by_class_json(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let root = arg_node(args, 0, ctx)?;
-    let cls = arg_str(args, 1, ctx)?;
-    read_node(root, |dom| {
-        json_value(&dom.get_elements_by_class_name(root, &cls), "[]")
-    })
+fn native_get_by_class_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let root = arg_node(ctx, args, 0)?;
+    let cls = arg_str(ctx, args, 1)?;
+    let ids = read_node(ctx, sh, root, |dom| {
+        dom.get_elements_by_class_name(root, &cls)
+    })?;
+    json_value(ctx, &ids, "[]")
 }
 
-fn native_query_one(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let root = arg_node(args, 0, ctx)?;
-    let sel = arg_str(args, 1, ctx)?;
-    read_node(root, |dom| dom.query_selector(root, &sel))?
-        .map(opt_id_to_js)
-        .map_err(|e| JsNativeError::syntax().with_message(e).into())
+fn native_query_one<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let root = arg_node(ctx, args, 0)?;
+    let sel = arg_str(ctx, args, 1)?;
+    match read_node(ctx, sh, root, |dom| dom.query_selector(root, &sel))? {
+        Ok(found) => Ok(opt_id_value(ctx, found)),
+        Err(e) => Err(Exception::throw_syntax(ctx, &e)),
+    }
 }
 
-fn native_query_all_json(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let root = arg_node(args, 0, ctx)?;
-    let sel = arg_str(args, 1, ctx)?;
-    read_node(root, |dom| dom.query_selector_all(root, &sel))?
-        .map(|ids| json_value(&ids, "[]"))
-        .map_err(|e| JsNativeError::syntax().with_message(e).into())
+fn native_query_all_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let root = arg_node(ctx, args, 0)?;
+    let sel = arg_str(ctx, args, 1)?;
+    match read_node(ctx, sh, root, |dom| dom.query_selector_all(root, &sel))? {
+        Ok(ids) => json_value(ctx, &ids, "[]"),
+        Err(e) => Err(Exception::throw_syntax(ctx, &e)),
+    }
 }
 
-fn native_matches(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    let sel = arg_str(args, 1, ctx)?;
-    read_node(id, |dom| {
+fn native_matches<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let sel = arg_str(ctx, args, 1)?;
+    match read_node(ctx, sh, id, |dom| {
         crate::selector::matches_selector_list(dom, id, &sel)
-    })?
-    .map(JsValue::from)
-    .map_err(|e| JsNativeError::syntax().with_message(e).into())
+    })? {
+        Ok(m) => Ok(Value::new_bool(ctx.clone(), m)),
+        Err(e) => Err(Exception::throw_syntax(ctx, &e)),
+    }
 }
 
-fn native_get_computed_style_json(
-    _: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| json_value(&dom.computed_style_map(id), "{}"))
+fn native_get_computed_style_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let map = read_node(ctx, sh, id, |dom| dom.computed_style_map(id))?;
+    json_value(ctx, &map, "{}")
 }
 
-fn native_get_rect_json(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    read_node(id, |dom| {
+fn native_get_rect_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let visible = read_node(ctx, sh, id, |dom| {
         // 若节点未挂树或自身/祖先 display: none 则返回全零框（对齐 jQuery `:visible` 判定）。
         let mut visible = dom.is_connected(id);
         let mut cur = Some(id);
@@ -1444,21 +1706,28 @@ fn native_get_rect_json(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
             }
             cur = dom.node(nid).and_then(|n| n.parent);
         }
-        let (w, h) = if visible { (100.0, 20.0) } else { (0.0, 0.0) };
-        let json = serde_json::json!({
-            "x": 0.0, "y": 0.0, "top": 0.0, "left": 0.0,
-            "width": w, "height": h, "right": w, "bottom": h
-        })
-        .to_string();
-        JsValue::from(js_string!(json))
+        visible
+    })?;
+    let (w, h) = if visible { (100.0, 20.0) } else { (0.0, 0.0) };
+    let json = serde_json::json!({
+        "x": 0.0, "y": 0.0, "top": 0.0, "left": 0.0,
+        "width": w, "height": h, "right": w, "bottom": h
     })
+    .to_string();
+    js_string(ctx, &json)
 }
 
 /// 点击事件未被取消时的 `<a href>` 默认动作：沿祖先找最近的 `<a>`，在用户激活期间记录宿主动作。
-fn native_activate_anchor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = arg_node(args, 0, ctx)?;
-    with_inner(|inner| {
-        inner.dom.check_id(id).map_err(|_| invalid_node(id))?;
+fn native_activate_anchor<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_node(ctx, args, 0)?;
+    let ok = with_inner(ctx, sh, |inner| {
+        if inner.dom.check_id(id).is_err() {
+            return false;
+        }
         let mut cur = Some(id);
         while let Some(nid) = cur {
             match inner.dom.tag_name(nid) {
@@ -1472,31 +1741,43 @@ fn native_activate_anchor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
                 None => break,
             }
         }
-        Ok(JsValue::undefined())
-    })?
+        true
+    })?;
+    if !ok {
+        return Err(Exception::throw_type(ctx, &format!("节点 {id} 不存在")));
+    }
+    Ok(Value::new_undefined(ctx.clone()))
 }
 
-fn native_navigate(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let href = arg_str(args, 0, ctx)?;
-    with_inner(|inner| record_host_action(inner, &href))?;
-    Ok(JsValue::undefined())
+fn native_navigate<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let href = arg_str(ctx, args, 0)?;
+    with_inner(ctx, sh, |inner| record_host_action(inner, &href))?;
+    Ok(Value::new_undefined(ctx.clone()))
 }
 
-fn native_report_error(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let text = arg_str(args, 0, ctx)?;
-    with_inner(|inner| inner.errors.push(text))?;
-    Ok(JsValue::undefined())
+fn native_report_error<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let text = arg_str(ctx, args, 0)?;
+    with_inner(ctx, sh, |inner| inner.errors.push(text))?;
+    Ok(Value::new_undefined(ctx.clone()))
 }
 
-fn native_schedule_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let delay = args.get_or_undefined(0).to_number(ctx)?;
-    let repeat = args.get_or_undefined(1).to_boolean();
+fn native_schedule_timer<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let delay = arg_num(ctx, args, 0)?;
+    let repeat = arg_bool(ctx, args, 1)?;
     let delay_ms = if delay.is_finite() && delay >= 0.0 {
         delay.round() as u64
     } else {
         0
     };
-    with_inner(|inner| {
+    let id = with_inner(ctx, sh, |inner| {
         let id = inner.next_timer_id;
         inner.next_timer_id += 1;
         let fire_at_ms = inner.virtual_now_ms.saturating_add(delay_ms);
@@ -1508,14 +1789,25 @@ fn native_schedule_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
                 repeat,
             },
         );
-        JsValue::from(id as f64)
-    })
+        id
+    })?;
+    Ok(Value::new_number(ctx.clone(), id as f64))
 }
 
-fn native_cancel_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = args.get_or_undefined(0).to_number(ctx)?;
+fn native_cancel_timer<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let id = arg_num(ctx, args, 0)?;
     if id.is_finite() && id >= 1.0 {
-        with_inner(|inner| inner.timers.remove(&(id as u64)))?;
+        with_inner(ctx, sh, |inner| inner.timers.remove(&(id as u64)))?;
     }
-    Ok(JsValue::undefined())
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// 虚拟时钟当前毫秒数（`Date.now()` / `new Date()` 的唯一时间来源）。
+fn native_now<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let now = with_inner(ctx, sh, |inner| inner.virtual_now_ms)?;
+    Ok(Value::new_number(ctx.clone(), now as f64))
 }

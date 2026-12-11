@@ -1,77 +1,88 @@
 # 词典脚本引擎选型与 DOM 子集方案
 
-本文档对应 Issue #18，记录 `crates/fl_script` 的 JS 引擎选型评估、Boa 与 QuickJS 的实测数据、词典用 DOM 子集实现清单及安全沙箱边界。文中数字都来自本仓库可复跑的基准（§2.1），不是引用值；没测的项明确标「未测」。
+本文档对应 Issue #18，记录 `crates/fl_script` 的 JS 引擎选型、Boa 与 QuickJS 的实测数据、词典用 DOM 子集实现清单及安全沙箱边界。文中数字都来自本仓库可复跑的基准（§2），不是引用值；没测的项明确标「未测」。
 
-## 1. 引擎选型：Boa（`boa_engine 0.20`）vs QuickJS（`rquickjs 0.11`）
+## 1. 引擎选型：QuickJS（`rquickjs 0.11` / QuickJS-ng）vs Boa（`boa_engine 0.20`）
 
-| 评估维度 | Boa（`boa_engine 0.20`） | QuickJS（`rquickjs 0.11`） |
+### 选型结论（已裁定：QuickJS）
+
+**裁定人：W1ght；日期：2026-12-11；记录：Issue #18。** `fl_script` 的 JS 引擎从 Boa 切换为 QuickJS（`rquickjs`，MIT）。
+
+依据（PR #33 实测，复测见 §2）：
+
+- Boa 0.20 有三处 `fl_script` 层补不上的沙箱缺口：深嵌套（解析器 / `JSON.stringify` / `String(嵌套数组)`）栈溢出直接让**整个进程中止**（release 约 7 000 层、debug 约 1 000 层）；JS 堆无上限；正则灾难回溯不可中断。
+- QuickJS 对这三项都有原生防护，且都是「报错而不是崩溃」：`JS_SetMaxStackSize` 让深嵌套抛 `RangeError`；`JS_SetMemoryLimit` 让大分配抛 `out of memory`；正则回溯每 1 万步轮询一次中断回调，可在墙钟上限内打断。
+- QuickJS 加载 jQuery 3.7.1 约快 3 倍、峰值堆约为 1/3～1/5（§2.1）。
+- 代价：需要各端 C 编译器（§5），引擎内部是 FFI。`fl_script` 只用 `rquickjs` 的安全 API，本 crate 仍是零 `unsafe`（workspace `unsafe_code = "deny"` 不放宽）。
+
+`ScriptSession` 的对外接口基本不变，变化见 §6。Boa 只保留在 `tools/script-engine-bench` 里作为对照。
+
+### 对比
+
+| 评估维度 | QuickJS（`rquickjs 0.11`，内置 QuickJS-ng 0.11） | Boa（`boa_engine 0.20`） |
 |---|---|---|
-| 实现语言与构建 | 纯 Rust，零 C 工具链 | C 引擎 + Rust 绑定，需要各端 C 编译器（本机 Windows x64 MSVC 目标实测可构建；iOS / Android 交叉编译**未测**） |
-| `unsafe` 边界 | `fl_script` 全 crate 零 `unsafe`，满足 workspace `unsafe_code = "deny"` | 绑定层内部是 FFI；使用方代码可以不写 `unsafe`（基准 `tools/script-engine-bench` 即如此） |
-| 许可证（本仓 `GPL-3.0-only`） | `MIT OR Unlicense`，兼容 | `MIT`，兼容 |
-| Rust MSRV（本仓 `1.85`） | `0.20` 为 1.82，兼容；`0.21+` 需 1.88 | `0.11` 为 1.85，兼容 |
-| 真实 jQuery 3.7.1 | **实测可加载运行**：min / slim 零修改通过 `ready`、`.addClass/.attr/.css`、`.on('click')`、`.toggle()`、`.html('<script>…')`（DOMEval），min 另通过 `.fadeIn(200)` 虚拟时钟动画（`real_jquery_3_7_1_runs_in_boa_dom_subset`）；未压缩版通过基准中的 `ready` + `.toggle()` | **实测可加载运行**：同一垫片、同一 Rust DOM 下 min / slim / 未压缩三版通过 `ready` + `.toggle()`（基准未覆盖动画与 DOMEval） |
-| 冷启动 / 加载 jQuery / 内存 | 见 §2.1：加载 jQuery min **30.0 ms**，峰值堆 **6.5 MiB** | 见 §2.1：加载 jQuery min **9.6 ms**，峰值堆 **1.3 MiB** |
-| 执行中断 | 无中断回调。`fl_script` 用「顶层让出预算 + 原生桥检查墙钟 + `fuzz` 特性的全局指令计数 + 宿主侧限时等待」组合实现（§4） | `JS_SetInterruptHandler`：任意位置（含回调、正则）可中断 |
-| 内存上限 | **无**（无分配钩子）；只能限 `ArrayBuffer`（HostHooks）与 DOM 节点数 | `JS_SetMemoryLimit`：超限抛 `out of memory` |
-| 深嵌套防护 | **无**：解析器、`JSON.stringify`、`Array.prototype.join` 递归无深度检查，release 下 4 千～7 千层之间的嵌套即栈溢出、**整个进程中止**（§2.2） | `JS_SetMaxStackSize`：同样输入抛 `RangeError: Maximum call stack size exceeded` |
-| 正则灾难回溯 | `regress` 不可中断；`fl_script` 只能让宿主按时拿回控制权，失控线程在后台跑完才释放 | 可被中断回调打断 |
-
-### 选型结论（待 Maintainer 在 #18 裁定）
-
-- **Boa 能跑通词典脚本与 jQuery**，加载 jQuery 约 30 ms、点击交互约 1 ms，满足查词弹窗响应预算；纯 Rust、零 `unsafe`、单一 `cargo build` 覆盖五端，这是起步选 Boa 的理由，仍然成立。
-- **但 Boa 0.20 的沙箱能力有引擎层缺口**，`fl_script` 在不改引擎的前提下补不上：恶意词典可以用约 7 千层嵌套的数组字面量 / `JSON.stringify` / `String(嵌套数组)` 让整个进程栈溢出中止；JS 堆没有上限；正则回溯不可中断。QuickJS 对这几项都有原生防护（§2.2 实测）。
-- QuickJS 加载 jQuery 快约 3 倍、峰值堆约为 1/5，代价是 C 工具链与 FFI 边界。
-- 因此：若「恶意词典不能让 App 崩溃」是硬性要求，应选 QuickJS，或给 Boa 上游补深度检查后再用；若接受这一风险（词典来源可信），Boa 可以继续作为起步实现。`ScriptSession` 的对外接口与引擎无关（`tools/script-engine-bench` 已用同一垫片、同一 Rust DOM 跑通 QuickJS），换后端不改 DOM API。
+| 实现语言与构建 | C 引擎 + Rust 绑定，`rquickjs-sys` 用 `cc` 编译内置源码，需要各端 C 编译器（§5） | 纯 Rust，零 C 工具链 |
+| `unsafe` 边界 | 绑定层内部是 FFI；`fl_script` 只用安全 API，全 crate 零 `unsafe` | 零 `unsafe` |
+| 许可证（本仓 `GPL-3.0-only`） | `rquickjs` / `rquickjs-core` / `rquickjs-sys`：MIT；QuickJS-ng：MIT。均与 GPL-3.0 兼容 | `MIT OR Unlicense`，兼容 |
+| Rust MSRV（本仓 `1.85`） | `0.11` 为 1.85，兼容；`0.12+` 需要 1.87 | `0.20` 为 1.82；`0.21+` 需 1.88 |
+| 真实 jQuery 3.7.1 | **必跑测试**（读仓库内 `conformance/corpus/dict/mdx/vendor/jquery-3.7.1.min.js`）：`ready`、`.addClass/.attr/.css`、`.on('click')`、`.toggle()`、`.html('<script>…')`（DOMEval）、`.fadeIn(200)` 虚拟时钟动画全部通过（`real_jquery_3_7_1_runs_in_quickjs_dom_subset`） | PR #33 时实测可跑通同样操作（本基准的最小桥跑通 `ready` + `.toggle()`） |
+| 冷启动 / 加载 jQuery / 内存 | 见 §2.1：加载 jQuery min **10.2 ms**，峰值堆 **1.4 MiB**（含全部沙箱开销） | 见 §2.1：加载 jQuery min **34.2 ms**，峰值堆 **4.9 MiB**（最小桥，不含沙箱开销） |
+| 执行中断 | `JS_SetInterruptHandler`：函数调用、循环回跳、正则回溯中定期回调，中断异常不可 `catch` | 无中断回调（PR #33 用顶层让出 + `fuzz` 特性指令计数 + 宿主限时等待拼出来） |
+| 内存上限 | `JS_SetMemoryLimit`：超限抛 `InternalError: out of memory` | **无** |
+| 深嵌套防护 | `JS_SetMaxStackSize`：抛 `RangeError: Maximum call stack size exceeded` | **无**：解析器 / `String(嵌套数组)` 栈溢出、**进程中止**（§2.2） |
+| 正则灾难回溯 | 可被中断回调打断（§2.2、回归 `q3_…`） | 不可中断，只能放弃线程、让它在后台跑完 |
 
 ## 2. 实测
 
 ### 2.1 jQuery 3.7.1 加载与交互基准
 
-方法：`tools/script-engine-bench`（独立 Cargo workspace，不进仓库默认构建；jQuery 不入库，需自备）。两个引擎跑**同一份** `crates/fl_script/src/dom_shim.js`、**同一个** Rust DOM（`fl_script::dom::ScriptDom`）、同一段 HTML 与操作：
+方法：`tools/script-engine-bench`（独立 Cargo workspace，不进仓库默认构建）。两个引擎跑**同一份** `crates/fl_script/src/dom_shim.js`、**同一个** Rust DOM（`fl_script::dom::ScriptDom`）、同一段 HTML 与操作：
 
-- 裸引擎冷启动：Boa `Context::default()`；QuickJS `Runtime` + `Context::full`。
-- 引擎 + DOM 垫片初始化：Boa 为 `ScriptSession::new`（含工作线程启动、HTML 解析、垫片安装及全部沙箱设置）；QuickJS 为建运行时 + 解析 HTML + 安装同名原生桥 + 执行垫片。
-- 加载 jQuery：执行整个 jQuery 源码。ready：绑定 `$(document).ready` 处理器（`.addClass/.attr/.css/.on`）+ 派发 `DOMContentLoaded`/`load` + 结算定时器。点击：宿主点击 `#btn` 触发 `$('#panel').toggle()`，结束后校验 `#panel` 计算样式为 `block`。
-- 内存：计数型全局分配器（`peak_alloc`）；QuickJS 用 `RustAllocator` 让 C 侧分配也走同一分配器，两边口径一致。「峰值」为初始化到点击结束期间的峰值增量，「常驻」为点击结束时仍占用的增量。
-- 每项 15 轮取中位数，先预热一轮。环境：Windows 11 x64，Intel i5-12600KF，32 GB，`--release`，rustc 1.96.0。
+- QuickJS：直接用生产实现 `fl_script::ScriptSession`，**含全部沙箱开销**（工作线程、通道往返、中断回调、内存 / 栈上限、私有原生桥的参数校验）。
+- Boa：基准内的最小原生桥（线程局部状态 + 函数指针，同名 43 个原生函数），**不含**沙箱预算与工作线程，因此 Boa 一侧的数字偏乐观。
+- 裸引擎冷启动：QuickJS `Runtime` + `Context::full`；Boa `Context::default()`。「引擎+DOM 垫片初始化」：QuickJS 为 `ScriptSession::new`；Boa 为建上下文 + 解析 HTML + 安装原生桥 + 执行垫片。
+- 加载 jQuery：执行整个 jQuery 源码。ready：绑定 `$(document).ready` 处理器（`.addClass/.attr/.css/.on`）+ 派发 `DOMContentLoaded` / `load` + 结算定时器。点击：宿主点击 `#btn` 触发 `$('#panel').toggle()`，结束后校验 `#panel` 计算样式为 `block`。
+- 内存：计数型全局分配器（`peak_alloc`）；`fl_script` 让 QuickJS 经 `RustAllocator` 走 Rust 分配器，两边口径一致。「峰值」为初始化到点击结束期间的峰值增量，「常驻」为点击结束时仍占用的增量。
+- 每项 15 轮取中位数，先预热一轮。环境：Windows 11 x64，Intel i5-12600KF，32 GB，`--release`，rustc 1.96.0（MSVC）。
 
 ```sh
-cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- <jquery-3.7.1.min.js> 15
+cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- conformance/corpus/dict/mdx/vendor/jquery-3.7.1.min.js 15
 cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- --probe
 ```
 
-| jQuery 文件 | 引擎 | 裸引擎冷启动 ms | 引擎+DOM 垫片初始化 ms | 加载 jQuery ms | ready+生命周期 ms | 点击 `.toggle()` ms | 峰值堆 MiB | 常驻堆 MiB |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| `jquery-3.7.1.min.js`（87 533 B，sha256 `fc9a93dd…0b1a`） | Boa | 0.45 | 5.14 | 30.02 | 2.49 | 1.24 | 6.52 | 6.33 |
-| | QuickJS | 0.22 | 1.89 | 9.64 | 0.40 | 0.34 | 1.32 | 1.03 |
-| `jquery-3.7.1.slim.min.js`（70 264 B） | Boa | 0.47 | 5.08 | 24.76 | 2.40 | 1.19 | 5.87 | 5.50 |
-| | QuickJS | 0.24 | 1.89 | 8.02 | 0.41 | 0.34 | 1.11 | 0.93 |
-| `jquery-3.7.1.js`（未压缩，285 314 B） | Boa | 0.46 | 4.99 | 35.58 | 2.77 | 1.97 | 7.30 | 6.36 |
-| | QuickJS | 0.23 | 1.95 | 11.21 | 0.41 | 0.34 | 2.04 | 1.28 |
+`jquery-3.7.1.min.js`（87 533 B，sha256 `fc9a93dd…0b1a`，仓库内语料）：
+
+| 引擎 | 裸引擎冷启动 ms | 引擎+DOM 垫片初始化 ms | 加载 jQuery ms | ready+生命周期 ms | 点击 `.toggle()` ms | 峰值堆 MiB | 常驻堆 MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| QuickJS（`fl_script` 会话，含沙箱） | 0.21 | 2.43 | 10.19 | 0.53 | 0.42 | 1.42 | 1.05 |
+| Boa 0.20（最小原生桥） | 1.12 | 6.08 | 34.20 | 2.24 | 1.91 | 4.89 | 0.55 |
 
 补充（同一基准输出）：
 
-- Boa 跑完「垫片初始化 + 加载 jQuery min + ready + 点击」所需的最小指令预算约 **8.3 万条**（二分测得），默认会话预算 1 亿条约为其 1200 倍。
-- 1 亿条默认预算被 `function f(){for(…1e6…){}} for(;;) f()` 耗尽用时 **0.87 s**（release），即被宿主丢弃的失控线程最多再占用约 1 秒 CPU（正则回溯除外，见 §2.2）。
-- 未测：移动端（iOS / Android）上的数字、QuickJS 交叉编译、两引擎在 Fushi 真实词典语料上的表现。
+- QuickJS 跑完「垫片初始化 + 加载 jQuery min + ready + 点击」只消耗约 **2.2 万**执行步（§4 的计数口径，按 1 万步粒度二分）；默认会话预算 2 亿步约为其 9 000 倍。
+- 2 亿步默认预算被 `function f(){for(…1e6…){}} for(;;) f()` 耗尽用时 **2.89 s**；被空循环 `for(;;){}` 耗尽用时 0.32 s（§2.2）。执行步数的是循环回跳 / 调用 / 正则回溯次数，不是字节码条数，所以不同负载的耗时不同；单次调用仍先受 2 s 墙钟约束。
+- PR #33 时（Boa 跑完整 `fl_script` 沙箱、QuickJS 跑最小桥）测得 Boa 加载 30.0 ms / 峰值 6.5 MiB、QuickJS 9.6 ms / 1.3 MiB；本次对调后结论不变。slim / 未压缩版不在仓库语料里，本次未复测（PR #33 数据：slim Boa 24.8 / QuickJS 8.0 ms，未压缩 Boa 35.6 / QuickJS 11.2 ms）。
+- 未测：移动端（iOS / Android）上的数字、两引擎在 Fushi 真实词典语料上的表现。
 
 ### 2.2 沙箱能力探针
 
-每个探针在独立子进程里执行（进程崩溃也能记录）。Boa 为 `fl_script` 默认配置（墙钟 2 s、64 MiB 工作线程栈）；QuickJS 跑在 8 MiB 栈的专属线程上，开启内存上限 64 MiB、JS 栈上限 1 MiB、2 s 中断回调。
+每个探针在独立子进程里执行（进程崩溃也能记录）。QuickJS 为 `fl_script` 默认配置（墙钟 2 s、执行步预算 2 亿、JS 堆 64 MiB、JS 栈 1 MiB、16 MiB 工作线程栈）。Boa 按 PR #33 的 `fl_script` 配置：64 MiB 栈的专属线程、单循环迭代上限 500 万、递归上限 512；Boa 没有中断回调，宿主等 2.2 s 后放弃。
 
-| 探针 | Boa 0.20（`fl_script`） | QuickJS |
+| 探针 | Boa 0.20 | QuickJS（`fl_script`） |
 |---|---|---|
-| `for(;;){}` | 单帧循环上限中断（0.14 s），会话可继续用 | 中断回调打断（2.00 s） |
-| 循环里反复调用含循环的函数 | 指令预算耗尽，会话作废（0.82 s） | 中断（2.00 s） |
-| `/^(a+)+$/.test('a'.repeat(30)+'b')` | 宿主 2.2 s 拿回控制权、会话作废；**后台线程继续回溯直到结束** | 中断（2.00 s） |
-| `'x'.repeat(2**28)` | 宿主 2.2 s 拿回控制权、会话作废；**约 512 MiB 分配不受限** | `out of memory`（立即） |
-| 源码数组嵌套 1 万层 | **进程崩溃：栈溢出** | `RangeError`（立即） |
-| 源码数组嵌套 10 万层 | **进程崩溃：栈溢出** | `RangeError`（立即） |
-| `JSON.stringify` 10 万层 | **进程崩溃：栈溢出** | `RangeError` |
-| `String(嵌套数组)` 10 万层 | **进程崩溃：栈溢出** | `RangeError` |
+| `for(;;){}` | 单帧循环上限报错（0.08 s） | 执行步预算耗尽，会话作废（0.32 s） |
+| 循环里反复调用含循环的函数 | **宿主 2.2 s 放弃，线程仍在后台运行** | 墙钟中断，会话作废（2.00 s） |
+| `/^(a+)+$/.test('a'.repeat(30)+'b')` | **宿主 2.2 s 放弃，线程仍在后台回溯** | 正则回溯中被中断（执行步预算先到，1.85 s） |
+| `'x'.repeat(2**28)` | **宿主 2.2 s 放弃，约 512 MiB 分配不受限** | `InternalError: out of memory`（0.01 s） |
+| 源码数组嵌套 1 万层 | **进程崩溃：栈溢出** | `RangeError: Maximum call stack size exceeded`（0.01 s） |
+| 源码数组嵌套 10 万层 | **进程崩溃：栈溢出** | `RangeError`（0.01 s） |
+| `JSON.parse` 10 万层 | `SyntaxError: recursion limit exceeded`（Boa 的 JSON 解析器自带深度限制） | `RangeError`（0.01 s） |
+| `JSON.stringify` 10 万层 | **宿主 2.2 s 放弃**（PR #33 在完整沙箱配置下为进程崩溃） | `RangeError`（0.06 s） |
+| `String(嵌套数组)` 10 万层 | **进程崩溃：栈溢出** | `RangeError`（0.09 s） |
 
-另测：Boa 源码数组嵌套在 release / 64 MiB 栈下 4 000 层通过、7 000 层溢出；debug 构建 1 000 层即溢出。
+QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_of_crashing`（数组字面量 / `JSON.parse` / `JSON.stringify` / `String` 10 万层报错、可捕获、会话可继续）、`q2_large_allocations_hit_memory_limit`（`'x'.repeat(2**28)` 与循环分配超 `memory_limit` 报 `out of memory`，释放后会话可继续）、`q3_catastrophic_regex_is_interrupted_inside_engine`（`/^(a+)+$/` 被 `try` 包住，仍在 500 ms 墙钟后约 0～200 ms 内由引擎内中断返回，走的是工作线程正常应答而不是宿主丢弃线程的兜底）。
+
+**正则回溯与中断**：已核对内置 QuickJS-ng 0.11 源码——`libregexp.c` 的回溯循环每 `INTERRUPT_COUNTER_INIT`（1 万）步调用 `lre_check_timeout`，后者调用运行时的中断回调（`quickjs.c` `lre_check_timeout`）。因此正则回溯受墙钟、执行步预算与宿主取消三者约束，`q3` 回归实测通过。
 
 ## 3. 词典用 DOM 子集清单与实现顺序
 
@@ -80,10 +91,10 @@ cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- --pr
 1. **HTML5 DOM 与节点身份**：`html5ever` 文档与片段（`innerHTML`）解析、`outerHTML` / 整页序列化（属性保留书写顺序）、`Node` / `Element` / `HTMLElement` / `Document` / `DocumentFragment` / `Text` / `Comment` 原型链与按 `NodeId` 缓存的包装对象身份一致性（支持 jQuery `expando` 数据挂载）。所有树遍历、序列化、克隆都是显式栈迭代。
 2. **查询与选择器**：`getElementById`、`getElementsByTagName`、`getElementsByClassName`、`querySelector`、`querySelectorAll`、`matches`、`closest`、`compareDocumentPosition`；选择器覆盖标签、`*`、`#id`、`.class`、全部属性操作符（`=`/`~=`/`|=`/`^=`/`$=`/`*=`）、组合器（` `、`>`、`+`、`~`）、逗号列表与 `:first-child`/`:last-child`/`:only-child`/`:empty`/`:root`/`:nth-child`/`:not`/`:checked`/`:disabled`/`:enabled`。未实现的伪类（含出现在 `:not()` 里的，如 jQuery 扩展 `:visible`）一律抛 `SyntaxError`，jQuery 据此回退到 Sizzle。
 3. **节点与属性变更**：`createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`document.implementation.createHTMLDocument`、`appendChild`、`insertBefore`、`removeChild`、`replaceChild`、`remove`、`cloneNode`、`textContent`、`innerHTML`、`getAttribute`/`setAttribute`/`removeAttribute`/`hasAttribute`、`dataset`、`classList`、`style`（camelCase / kebab-case `Proxy` 同步到 `style="..."`）。插入按 DOM 规范做 pre-insert 校验：成环、非法父节点抛 `HierarchyRequestError`，参考节点不是子节点抛 `NotFoundError`（`DOMException`）。
-4. **脚本执行**：文档 `<script>` 按序执行，单个脚本报错或 `src` 缺失只记入 `ScriptReport.errors`，不影响后续脚本与 `DOMContentLoaded` / `load` / 定时器；动态插入并连入文档的内联 `<script>` 同步执行（jQuery DOMEval 依赖此行为），外链脚本按异步脚本在下一次定时器结算时执行；`innerHTML` 插入的脚本按规范永不执行。
-5. **事件与生命周期**：`addEventListener` / `removeEventListener` / `dispatchEvent`（捕获 + 目标 + 冒泡、`stopPropagation`、`stopImmediatePropagation`、`preventDefault`）、`click()`、`DOMContentLoaded`、`load`、`document.readyState`。监听器 / 定时器回调抛错只上报，不打断后续监听器。
+4. **脚本执行**：文档 `<script>` 按序执行（经典脚本、非严格模式），单个脚本报错（含 `SyntaxError`）或 `src` 缺失只记入 `ScriptReport.errors`，不影响后续脚本与 `DOMContentLoaded` / `load` / 定时器；动态插入并连入文档的内联 `<script>` 同步执行（jQuery DOMEval 依赖此行为），外链脚本按异步脚本在下一次定时器结算时执行；`innerHTML` 插入的脚本按规范永不执行。
+5. **事件与生命周期**：`addEventListener` / `removeEventListener` / `dispatchEvent`（捕获 + 目标 + 冒泡、`stopPropagation`、`stopImmediatePropagation`、`preventDefault`）、`click()`、`DOMContentLoaded`、`load`、`document.readyState`。监听器 / 定时器回调抛错只上报（文本为 `String(e)` 加 QuickJS 调用栈），不打断后续监听器。Promise 任务在每次宿主调用后排空。
 6. **样式与几何查询**：`window.getComputedStyle`（UA 默认显示值 + 文档 `<style>` + 行内 `style`，按「普通 < 行内 < 样式表 `!important` < 行内 `!important`」分层、层内按选择器特异性再按书写顺序级联）、`getBoundingClientRect` / `getClientRects` / `offsetWidth` / `offsetHeight`（未挂树或祖先 `display: none` 返回 0×0，满足 jQuery `:visible` / `.toggle()`）。
-7. **确定性**：`setTimeout` / `setInterval` / `requestAnimationFrame` 走虚拟时钟，由 `ScriptSession::settle_timers()` 推进、零真实睡眠；`Date.now()` / `new Date()` 取虚拟时钟、时区固定 UTC（Boa `HostHooks`）；`Math.random` 为固定种子（`ScriptConfig::random_seed`）的 mulberry32。
+7. **确定性**：`setTimeout` / `setInterval` / `requestAnimationFrame` 走虚拟时钟，由 `ScriptSession::settle_timers()` 推进、零真实睡眠。QuickJS 没有宿主时钟 / 时区钩子，垫片把全局 `Date` 换成包装构造器：`Date.now()` / `new Date()` / `Date()` 取 Rust 侧虚拟时钟（私有原生桥 `now`），`getHours` 等本地时间读写、`getTimezoneOffset`（恒为 0）、`toString` / `toLocale*String`、多参数构造与不带时区的 `Date.parse` 一律按 UTC，结果与宿主机时区无关。不注册 QuickJS 的 `Performance` 内建（`performance.now()` 读真实时钟）。`Math.random` 为固定种子（`ScriptConfig::random_seed`）的 mulberry32。
 
 ### 第二阶段（与排版引擎联调）
 
@@ -93,24 +104,44 @@ cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- --pr
 
 ## 4. 安全边界（与实现一一对应）
 
-### 已实现
-
-- **严格无网络**：全局环境不暴露 `fetch`、`XMLHttpRequest`、`WebSocket`、`EventSource`、`importScripts`。
+- **严格无网络**：全局环境不暴露 `fetch`、`XMLHttpRequest`、`WebSocket`、`EventSource`、`importScripts`；不启用 `rquickjs` 的模块加载器。
 - **本地脚本路径**：`<script src>` 先做纯字符串校验，**在访问文件系统之前**拒绝任何协议（`http:`、`file:`、`data:` 等）、`//` 与 `\\` 开头（UNC / 网络路径）、盘符与带 `:` 的路径（含 NTFS 备用流）、绝对路径、Windows 设备名（`CON`、`NUL`、`COM1` 等）、以 `.` 或空格结尾的段，以及越出根目录的 `..`；通过后才 `canonicalize` 并再次确认（解析符号链接后）仍在 `allowed_script_root` 内。查询串 / 片段会被去掉；文件大小受 `max_script_bytes` 限制。
-- **原生桥私有**：`dom_shim.js` 求值得到一个初始化函数，Rust 以 `(globalThis, 原生桥, 选项)` 调用一次；原生桥只存在于垫片闭包内，脚本取不到（不存在 `__fl_dom` / `__fl_internal` 全局）。原生函数对每个节点 ID 做越界校验，垫片只接受自己创建的节点包装（`_id` 不可写），伪造对象抛 `TypeError`。
-- **宿主入口不可篡改**：生命周期事件、点击、定时器的入口是垫片返回给 Rust 的函数引用，不挂在任何全局对象上，并只使用初始化时捕获的原始 `dispatchEvent`。`ScriptSession::click` 的选择器匹配在 Rust 侧完成，脚本改写原型不影响「是否命中」的结果。
+- **原生桥私有**：`dom_shim.js` 求值得到一个初始化函数，Rust 以 `(globalThis, 原生桥, 选项)` 调用一次；原生桥是普通对象，只存在于垫片闭包内，脚本取不到（不存在 `__fl_dom` / `__fl_internal` 全局）。原生函数对每个节点 ID 做越界校验，垫片只接受自己创建的节点包装（`_id` 不可写），伪造对象抛 `TypeError`。
+- **宿主入口不可篡改**：生命周期事件、点击、定时器的入口是垫片返回给 Rust 的函数引用（Rust 以 `Persistent<Function>` 持有），不挂在任何全局对象上，并只使用初始化时捕获的原始 `dispatchEvent`。`ScriptSession::click` 的选择器匹配在 Rust 侧完成，脚本改写原型不影响「是否命中」的结果。
 - **宿主协议只来自用户点击**：`entry://` / `sound://`（协议名大小写不敏感，去首尾空白与内部制表 / 换行）只在 `ScriptSession::click` 驱动的点击派发期间、事件未被 `preventDefault()` 时记录为 `HostAction`；每次点击最多 1 个，总量受 `max_host_actions` 限制。脚本加载期的 `location.href = 'entry://…'`、脚本自己调用的 `el.click()` 都被忽略。
-- **执行时间**：每个 `ScriptSession` 拥有一个专属工作线程（栈 `worker_stack_size`，默认 64 MiB），Boa `Context` 与 DOM 都在其中。每次宿主调用按 `call_time_limit`（默认 2 s）限时：
-  - 顶层脚本用 `Script::evaluate_async_with_budget` 执行，每 4096 指令成本让出一次并检查墙钟，超时立即丢弃执行；
-  - 所有原生桥调用先检查墙钟，超时抛不可被 `catch` 的错误；
-  - Boa 的 `fuzz` 特性提供 `Context` 级字节码指令计数（同步 / 异步、原生回调内外都递减），`instruction_budget`（默认 1 亿条，release 约 0.9 s 纯计算）是会话生命周期内的硬上限，耗尽后会话作废；
-  - 宿主侧按 `call_time_limit + 200 ms` 限时等待应答，超时即通知取消并丢弃工作线程，会话作废，宿主立即拿回控制权；
-  - 另保留 Boa `RuntimeLimits`：单帧单循环迭代上限（默认 500 万）与调用深度上限（默认 512）。
-- **资源上限**：DOM 节点总数 `max_dom_nodes`（默认 20 万，含初始文档）、脚本插入后的嵌套深度 `max_dom_depth`（默认 512），超限抛 `QuotaExceededError`；单个 `ArrayBuffer` 上限 `max_array_buffer_bytes`（默认 16 MiB）；`:not()` 嵌套最多 32 层。
+- **执行时间（QuickJS 原生中断）**：每个 `ScriptSession` 拥有一个专属工作线程（栈 `worker_stack_size`，默认 16 MiB），QuickJS `Runtime` / `Context` 与 DOM 都在其中。`JS_SetInterruptHandler` 注册的回调由引擎在函数调用、循环回跳、Promise 任务与正则回溯中每 1 万个轮询点调用一次，回调：
+  - 检查本次宿主调用的墙钟截止（`call_time_limit`，默认 2 s）；
+  - 扣减会话执行步预算 `instruction_budget`（默认 2 亿步，按 1 万步粒度；同步 / 异步、回调内外都计数，会话生命周期内的硬上限）；
+  - 检查宿主取消标志。
+  任一触发即返回 `true`，引擎抛出**不可被 `catch` 的**中断异常并正常展开，工作线程报告致命错误，会话作废。原生桥调用前也检查墙钟 / 取消。
+- **宿主侧兜底**：宿主按 `call_time_limit + 200 ms` 限时等待应答，超时即置取消标志并丢弃工作线程，会话作废，宿主立即拿回控制权。这只覆盖引擎不轮询中断的长时间原生操作（如超大 DOM 上的 Rust 侧查询）；被丢弃的线程会在下一个轮询点因取消标志自行退出。
+- **资源上限**：JS 堆 `memory_limit`（默认 64 MiB，`JS_SetMemoryLimit`，超限抛 `InternalError: out of memory`，`ArrayBuffer` 同受此限）；JS 栈 `max_stack_size`（默认 1 MiB，`JS_SetMaxStackSize`，深递归 / 深嵌套抛 `RangeError`）；DOM 节点总数 `max_dom_nodes`（默认 20 万，含初始文档）、脚本插入后的嵌套深度 `max_dom_depth`（默认 512），超限抛 `QuotaExceededError`；`:not()` 嵌套最多 32 层。
 
-### 已知缺口（Boa 0.20 引擎层，`fl_script` 无法在不改引擎的前提下补上）
+### 已知限制
 
-- **深嵌套导致进程中止**：Boa 解析器、`JSON.stringify`、`Array.prototype.join` / `toString` 按嵌套深度递归且不检查栈，release 下 4 千～7 千层之间即栈溢出，Rust 运行时会中止整个进程（§2.2）。加大工作线程栈只能推迟阈值。要彻底防护需要 Boa 增加栈深度检查，或换 QuickJS（有 `JS_SetMaxStackSize`）。
-- **JS 堆无上限**：Boa 没有分配钩子，`'x'.repeat(2**28)` 这类单条指令的大分配无法拦截，只能靠指令预算间接限制分配循环。
-- **正则回溯不可中断**：`regress` 内部没有让出点。宿主会按时拿回控制权并作废会话，但被丢弃的线程会在后台继续运行到回溯结束。
-- **被丢弃线程的善后**：超时后工作线程只会在下一个让出点 / 原生桥调用 / 指令预算耗尽时退出；在此之前它仍占用 CPU 与内存。
+- **内存 / 栈上限异常可被捕获**：`out of memory` 与 `RangeError` 是普通异常，脚本可以 `catch` 后继续；它们不让会话作废（与浏览器一致），持续占满堆的脚本会在后续分配中继续失败，最终仍受墙钟 / 执行步预算约束。
+- **执行步不是指令条数**：按 QuickJS 的中断轮询点计数（1 万粒度），空循环与正则回溯每步极便宜、函数体里的循环每步较贵，同一预算对应的 CPU 时间随负载在约 0.3～3 s 之间变化（§2.1）。
+- **不轮询中断的原生操作**：C 内建里不回调 JS 的长操作（如大数组无比较器 `sort`）与 Rust 侧 DOM 操作不在中断点上；它们受内存 / DOM 配额限制，必要时由宿主侧兜底丢弃线程。
+- **`Date` 的 UTC 化在垫片层**：不带时区的日期时间串先经 QuickJS 按宿主本地时间解析，再扣掉该时刻的宿主时区偏移；夏令时切换边界附近的不存在 / 重复本地时刻可能差 1 小时。词典脚本基本不解析日期串，暂不处理。
+
+## 5. 构建与许可证
+
+- `rquickjs-sys` 内置 QuickJS-ng 源码，构建时用 `cc` 调本机 C 编译器编译，并使用 crate 自带的预生成绑定（不需要 libclang）。
+- 已验证：Windows x64 MSVC 本地（rustc 1.96.0）`cargo build` / `cargo test` / `cargo clippy --all-targets -D warnings` 通过；CI（ubuntu-latest，stable toolchain）见 PR #33 的 `rust` 作业；macOS（Apple Silicon）在 Mac 上从 fork 分支临时 clone 后 `cargo test -p fl_script` 通过。
+- **iOS / Android 未测**：`rquickjs-sys 0.11` 自带的预生成绑定只覆盖 Linux / macOS / Windows / wasm 等目标，不含 `*-apple-ios` 与 `*-linux-android`；这两端需要开启 `rquickjs` 的 `bindgen` 特性（构建机需 libclang）或等上游补绑定，接入移动端时再定。
+- 许可证：`rquickjs`、`rquickjs-core`、`rquickjs-sys` 为 MIT；内置的 QuickJS-ng 为 MIT（版权归 Fabrice Bellard、Charlie Gordon、Ben Noordhuis、Saúl Ibarra Corretgé）。MIT 与本仓 `GPL-3.0-only` 兼容，分发时保留其版权与许可声明。
+
+## 6. 迁移带来的接口变化（相对 PR #33 的 Boa 版）
+
+- `ScriptSession` 的方法与签名不变：`new`、`run_document_scripts`（返回 `ScriptReport` 错误报告）、`eval_script`、`click`、`settle_timers`、`serialize_html` / `with_dom` / `host_actions` / `take_host_actions` / `take_script_errors`（均为 `&mut self` 且返回 `Result`）、`is_dead`；`HostAction`、`ScriptReport`、`parse_host_href` 不变。
+- `ScriptConfig`：
+  - 删除 `loop_iteration_limit`、`recursion_limit`（Boa `RuntimeLimits`），由墙钟中断与 `max_stack_size` 取代；
+  - 删除 `max_array_buffer_bytes`（Boa `HostHooks`），`ArrayBuffer` 改受 `memory_limit` 约束；
+  - 新增 `memory_limit`（默认 64 MiB）、`max_stack_size`（默认 1 MiB）；
+  - `instruction_budget` 保留，口径改为 QuickJS 执行步（§4），默认 2 亿；
+  - `worker_stack_size` 默认由 64 MiB 降为 16 MiB（JS 递归已受 `max_stack_size` 约束）。
+- 行为变化：
+  - 朴素死循环 `while (true) {}` 以前被 Boa 单帧循环上限打断、会话可继续；现在由墙钟 / 执行步预算中断，会话作废（与「失控脚本作废会话」的其余路径一致）。
+  - 脚本语法错误以 `SyntaxError` 异常文本上报（不再有「JS 语法错误」前缀）；大 `ArrayBuffer` 报 `InternalError: out of memory`（以前是 `RangeError`）。
+  - 错误文本为 `String(e)` 加 QuickJS 调用栈。
+- 去掉了 Boa 的 `fuzz` 特性借用（PR #33 用它做指令计数）。

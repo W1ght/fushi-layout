@@ -4,14 +4,15 @@ version = "0.0.0"
 edition = "2021"
 license = "GPL-3.0-only"
 publish = false
-description = "Issue #18：Boa（fl_script）与 QuickJS（rquickjs）加载运行 jQuery 3.7.1 的实测基准，不进 workspace 默认构建"
+description = "Issue #18：QuickJS（fl_script 生产实现）与 Boa 加载运行 jQuery 3.7.1 的对比基准，不进 workspace 默认构建"
 
-# 独立 workspace：仓库根目录的 `cargo build` / `cargo test` 不会构建本基准（rquickjs 需要 C 工具链）。
+# 独立 workspace：仓库根目录的 `cargo build` / `cargo test` 不会构建本基准（只为对照保留 Boa 依赖）。
 [workspace]
 
 [dependencies]
 boa_engine = "0.20"
 fl_script = { path = "../../crates/fl_script" }
-either = "1"
 peak_alloc = "0.2"
-rquickjs = { version = "0.11", features = ["allocator", "either"] }
+rquickjs = { version = "0.11", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
