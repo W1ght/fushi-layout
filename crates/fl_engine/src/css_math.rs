@@ -207,7 +207,7 @@ impl<'a> Parser<'a> {
             if args.len() != 3 {
                 None
             } else {
-                // CSS Values 4 §10.4：clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX))。
+                // CSS Values 4 §10.2：clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX))。
                 let is_len = args.iter().any(|a| a.is_length);
                 let val = args[0].value.max(args[1].value.min(args[2].value));
                 Some(MathVal {
@@ -252,7 +252,7 @@ impl<'a> Parser<'a> {
                 Some(b'-') => b'-',
                 _ => break,
             };
-            // CSS Values 4 §10.1：`+` / `-` 运算符两侧需要空白（或前接 `)`）。
+            // CSS Values 4 §10.8：`+` / `-` 运算符两侧需要空白（或前接 `)`）。
             let after_op = self.bytes.get(self.pos + 1).copied();
             if !had_ws_before && after_op.is_none_or(|b| !b.is_ascii_whitespace()) {
                 break;
@@ -388,5 +388,112 @@ impl<'a> Parser<'a> {
                 is_length: true,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> LengthContext {
+        LengthContext {
+            em: 20.0,
+            root_fs: 16.0,
+            viewport_w: 400.0,
+            viewport_h: 800.0,
+            percent_base: Some(250.0),
+        }
+    }
+
+    fn assert_near(actual: Option<f64>, expected: f64) {
+        let v = actual.unwrap_or_else(|| panic!("期望 {expected}，实际 None"));
+        assert!(
+            (v - expected).abs() < 1e-9,
+            "实际 {v} 与期望 {expected} 偏差过大"
+        );
+    }
+
+    #[test]
+    fn simple_units_and_cqw() {
+        let c = ctx();
+        assert_near(parse_simple_length_px("0", c), 0.0);
+        assert_near(parse_simple_length_px("+0", c), 0.0);
+        assert_near(parse_simple_length_px("-0", c), 0.0);
+        assert_near(parse_simple_length_px("12.5px", c), 12.5);
+        assert_near(parse_simple_length_px("-4PX", c), -4.0);
+        assert_near(parse_simple_length_px("1.5em", c), 30.0);
+        assert_near(parse_simple_length_px("2REM", c), 32.0);
+        assert_near(parse_simple_length_px("10vw", c), 40.0);
+        assert_near(parse_simple_length_px("5vh", c), 40.0);
+        assert_near(parse_simple_length_px("10vmin", c), 40.0);
+        assert_near(parse_simple_length_px("10vmax", c), 80.0);
+        assert_near(parse_simple_length_px("12pt", c), 16.0);
+        assert_near(parse_simple_length_px("2pc", c), 32.0);
+        assert_near(parse_simple_length_px("1in", c), 96.0);
+        assert_near(parse_simple_length_px("2.54cm", c), 96.0);
+        assert_near(parse_simple_length_px("25.4mm", c), 96.0);
+        assert_near(parse_simple_length_px("20%", c), 50.0);
+
+        let no_pct = LengthContext {
+            percent_base: None,
+            ..c
+        };
+        assert_eq!(parse_simple_length_px("20%", no_pct), None);
+
+        assert_near(parse_cqw("100cqw"), 100.0);
+        assert_near(parse_cqw(" 50.5CQW "), 50.5);
+        assert_eq!(parse_cqw("50px"), None);
+        assert_eq!(parse_cqw("cqw"), None);
+    }
+
+    #[test]
+    fn calc_min_max_clamp_and_precedence() {
+        let c = ctx();
+        assert_near(eval_length_px("calc(10px + 2 * 5px)", c), 20.0);
+        assert_near(eval_length_px("calc((10px + 2px) * 3 / 2)", c), 18.0);
+        assert_near(eval_length_px("calc(1rem + 1em - 2vw)", c), 28.0);
+        assert_near(eval_length_px("calc(50% - 25px)", c), 100.0);
+        assert_near(eval_length_px("calc(-10px + +4px)", c), -6.0);
+        assert_near(eval_length_px("calc(0 + 12px)", c), 12.0);
+        assert_near(eval_length_px("calc(10px - 10px)", c), 0.0);
+        assert_near(eval_length_px("CALC(2 * 3rem)", c), 96.0);
+
+        assert_near(eval_length_px("min(100px, 50%, 10vw)", c), 40.0);
+        assert_near(eval_length_px("max(10px, 1em, calc(1rem + 8px))", c), 24.0);
+        assert_near(eval_length_px("clamp(20px, 10vw, 32px)", c), 32.0);
+        assert_near(eval_length_px("clamp(20px, 2vw, 32px)", c), 20.0);
+        assert_near(eval_length_px("clamp(20px, 6vw, 32px)", c), 24.0);
+        // CSS Values 4 §10.2 clamp()：MIN 大于 MAX 时 MIN 胜出。
+        assert_near(eval_length_px("clamp(50px, 30px, 20px)", c), 50.0);
+    }
+
+    #[test]
+    fn rejects_invalid_expressions_dimensions_and_overflow() {
+        let c = ctx();
+        assert_eq!(eval_length_px("", c), None);
+        assert_eq!(eval_length_px("auto", c), None);
+        assert_eq!(eval_length_px("12", c), None);
+        // CSS Values 4 §10.8 语法：`+` / `-` 两侧必须有空白。
+        assert_eq!(eval_length_px("calc(10px+5px)", c), None);
+        assert_eq!(eval_length_px("calc(10px-5px)", c), None);
+        // 维度非法：长度 * 长度、数 / 长度、长度 + 非零无单位数、除以零。
+        assert_eq!(eval_length_px("calc(10px * 2px)", c), None);
+        assert_eq!(eval_length_px("calc(10 / 2px)", c), None);
+        assert_eq!(eval_length_px("calc(10px + 5)", c), None);
+        assert_eq!(eval_length_px("calc(10px / 0)", c), None);
+        // 无单位非零结果不是合法长度。
+        assert_eq!(eval_length_px("calc(2 + 3)", c), None);
+        // 参数个数与括号错误、尾随垃圾、超深嵌套、非 ASCII。
+        assert_eq!(eval_length_px("clamp(10px, 20px)", c), None);
+        assert_eq!(eval_length_px("clamp(10px, 20px, 30px, 40px)", c), None);
+        assert_eq!(eval_length_px("calc(10px", c), None);
+        assert_eq!(eval_length_px("calc(10px) extra", c), None);
+        assert_eq!(eval_length_px("calc(日本語)", c), None);
+
+        let mut deep = "10px".to_owned();
+        for _ in 0..40 {
+            deep = format!("calc({deep})");
+        }
+        assert_eq!(eval_length_px(&deep, c), None);
     }
 }
