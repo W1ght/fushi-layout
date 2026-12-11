@@ -1,0 +1,128 @@
+{
+  "_comment": "从 web-platform-tests/wpt 固定提交引入的 L3 reftest 子集（BSD-3-Clause，见 LICENSE.md）。所有用例字体均替换为 conformance/fonts/fonts.css 锁定字体。",
+  "repository": "https://github.com/web-platform-tests/wpt",
+  "commit": "ad629d27cb65939098a0f994681e44c0c07f28d2",
+  "license": "BSD-3-Clause",
+  "pairs": [
+    {
+      "suite": "css-writing-modes",
+      "id": "abs-pos-vlr-padding-001",
+      "test": "css-writing-modes/abs-pos-vlr-padding-001.html",
+      "reference": "css-writing-modes/abs-pos-vlr-padding-001-ref.html",
+      "upstream_test": "css/css-writing-modes/abs-pos-vlr-padding-001.html",
+      "upstream_reference": "css/css-writing-modes/abs-pos-vlr-padding-001-ref.html",
+      "upstream_test_sha256": "6e845a3e54f6ca5e3def20b46d84b560445d0d44455ced06b128581371f39f6f",
+      "upstream_reference_sha256": "13c6e341bbecf7ad2fed8017410657bcc83f369012e1b744c6136d37b518ec9a",
+      "locked_font_var": "--fl-font-latin",
+      "requires_ahem": false
+    },
+    {
+      "suite": "css-writing-modes",
+      "id": "abs-pos-border-offset-001",
+      "test": "css-writing-modes/abs-pos-border-offset-001.html",
+      "reference": "css-writing-modes/abs-pos-border-offset-001-ref.html",
+      "upstream_test": "css/css-writing-modes/abs-pos-border-offset-001.html",
+      "upstream_reference": "css/css-writing-modes/abs-pos-border-offset-001-ref.html",
+      "upstream_test_sha256": "d94be90cb81396c37467510fe4d35481197364c59982174d1f9714c1e0026821",
+      "upstream_reference_sha256": "85d0a88b6fde77518c4c2ac386c0d585364579296017179039e063632e07b963",
+      "locked_font_var": "--fl-font-latin",
+      "requires_ahem": false
+    },
+    {
+      "suite": "css-ruby",
+      "id": "ruby-with-floats-001",
+      "test": "css-ruby/ruby-with-floats-001.html",
+      "reference": "css-ruby/ruby-with-floats-001-ref.html",
+      "upstream_test": "css/css-ruby/ruby-with-floats-001.html",
+      "upstream_reference": "css/css-ruby/ruby-with-floats-001-ref.html",
+      "upstream_test_sha256": "61baf73ac1a0060f6354948fc0d5d0045072742edc80841b446460836f6ecd3d",
+      "upstream_reference_sha256": "9ec3f8b5f069e911e172c30243a03d4eab21b9637dafaebafb87226164f2d5b7",
+      "locked_font_var": "--fl-font-japanese",
+      "requires_ahem": false
+    },
+    {
+      "suite": "css-ruby",
+      "id": "ruby-bidi-001",
+      "test": "css-ruby/ruby-bidi-001.html",
+      "reference": "css-ruby/ruby-bidi-001-ref.html",
+      "upstream_test": "css/css-ruby/ruby-bidi-001.html",
+      "upstream_reference": "css/css-ruby/ruby-bidi-001-ref.html",
+      "upstream_test_sha256": "7f6382cc77b5d72bf1a653d1c01f240209b947ba335f25069ec37fd554beb877",
+      "upstream_reference_sha256": "5a063742c9a4676f4296218a3eb7c771535ff7c41d817dc7f0b306976aaab6ac",
+      "locked_font_var": "--fl-font-latin",
+      "requires_ahem": false
+    },
+    {
+      "suite": "css-text",
+      "id": "text-transform-capitalize-033",
+      "test": "css-text/text-transform-capitalize-033.html",
+      "reference": "css-text/text-transform-capitalize-033-ref.html",
+      "upstream_test": "css/css-text/text-transform/text-transform-capitalize-033.html",
+      "upstream_reference": "css/css-text/text-transform/text-transform-capitalize-033-ref.html",
+      "upstream_test_sha256": "26803d75a3baeb8d24a31cd55058d6f39eda36f769d84e30b08e3130ca489922",
+      "upstream_reference_sha256": "fd8b79ab58bc00866b0ed152a81502c5a74feff2b1a807f6f8c62eec36ca85f6",
+      "locked_font_var": "--fl-font-latin",
+      "requires_ahem": false
+    },
+    {
+      "suite": "css-text",
+      "id": "word-break-break-word-overflow-wrap-interactions",
+      "test": "css-text/word-break-break-word-overflow-wrap-interactions.html",
+      "reference": "css-text/word-break-break-word-overflow-wrap-interactions-ref.html",
+      "upstream_test": "css/css-text/word-break/word-break-break-word-overflow-wrap-interactions.html",
+      "upstream_reference": "css/css-text/word-break/word-break-break-word-overflow-wrap-interactions-ref.html",
+      "upstream_test_sha256": "36fa94d21c906ae011794656819539ba70308fa77d5a301c9a7c4b4acdd552eb",
+      "upstream_reference_sha256": "9e8d84938877f3a77a02289b6b1837ee24a6c4bdb0ed2269422ace4a83a9f680",
+      "locked_font_var": "--fl-font-latin",
+      "requires_ahem": false
+    },
+    {
+      "suite": "css-text-decor",
+      "id": "line-through-vertical",
+      "test": "css-text-decor/line-through-vertical.html",
+      "reference": "css-text-decor/line-through-vertical-ref.html",
+      "upstream_test": "css/css-text-decor/line-through-vertical.html",
+      "upstream_reference": "css/css-text-decor/reference/line-through-vertical-ref.html",
+      "upstream_test_sha256": "6dd51abe8b55c35cbe68f505860642f625fbd7c3199afa38bb59ed2837083648",
+      "upstream_reference_sha256": "2dfbba1ef5b760ab4113cbc85b0814e40e3c11f3f172891732df9773876f462d",
+      "locked_font_var": "--fl-font-japanese",
+      "requires_ahem": false
+    },
+    {
+      "suite": "css-text-decor",
+      "id": "ruby-text-decoration-01",
+      "test": "css-text-decor/ruby-text-decoration-01.html",
+      "reference": "css-text-decor/ruby-text-decoration-01-ref.html",
+      "upstream_test": "css/css-text-decor/ruby-text-decoration-01.html",
+      "upstream_reference": "css/css-text-decor/reference/ruby-text-decoration-01-ref.html",
+      "upstream_test_sha256": "f3ae817d520e2d02fe69d52d3011a7359a83fc4ec1c7e58ae921882da34d70e5",
+      "upstream_reference_sha256": "8a9ca66bc71ba40498c4015ece64d423d72f0d9ced59cbf4b4b142ea46d96674",
+      "locked_font_var": "--fl-font-japanese",
+      "requires_ahem": false
+    },
+    {
+      "suite": "css-fonts",
+      "id": "font-face-weight-auto-variable",
+      "test": "css-fonts/font-face-weight-auto-variable.html",
+      "reference": "css-fonts/font-face-weight-auto-variable-ref.html",
+      "upstream_test": "css/css-fonts/font-face-weight-auto-variable.html",
+      "upstream_reference": "css/css-fonts/font-face-weight-auto-variable-ref.html",
+      "upstream_test_sha256": "20e6092f98bf66fba18a49f9c4f43a7a788dead4d4900da1a3c0a27cce3ba372",
+      "upstream_reference_sha256": "7a02bb4ea4e1d453142c5bde9a86f90da2fbb65998ed8a460d5ce455f1e8cf6c",
+      "locked_font_var": "--fl-font-latin",
+      "requires_ahem": false
+    },
+    {
+      "suite": "css-fonts",
+      "id": "font-face-unicode-range-2",
+      "test": "css-fonts/font-face-unicode-range-2.html",
+      "reference": "css-fonts/font-face-unicode-range-2-ref.html",
+      "upstream_test": "css/css-fonts/font-face-unicode-range-2.html",
+      "upstream_reference": "css/css-fonts/font-face-unicode-range-2-ref.html",
+      "upstream_test_sha256": "0ab9b2d821fefe70fe2ce2159850d263344b482d2b50e9aeffd229ba77719b15",
+      "upstream_reference_sha256": "3e875fec0718ea63b0c5c8cf2362e3e2a6cf49d942b72fee3515d17176507e1a",
+      "locked_font_var": "--fl-font-latin",
+      "requires_ahem": false
+    }
+  ]
+}

@@ -43,7 +43,7 @@
 | 目录 | 内容 |
 |---|---|
 | `corpus/smoke/<文字>/` | 每个 T0 文字的冒烟用例（覆盖守卫要求至少一个） |
-| `corpus/wpt/` | 从 WPT 引入的 css-writing-modes / css-ruby / css-text / css-text-decor / css-fonts 子集（待接入） |
+| `corpus/wpt/` | 从 WPT 固定提交引入的 css-writing-modes / css-ruby / css-text / css-text-decor / css-fonts reftest 子集（清单见 `corpus/wpt/wpt.json`，均已替换为锁定字体，L3 校验见 `verify_l3.mjs`） |
 | `corpus/dict/` | 词典结构化内容（查词弹窗），从可再分发的词典生成（待接入） |
 | `corpus/fuzz/` | 按 CSS 子集随机生成的用例，失败的自动 delta 缩减后收进来（待接入） |
 
