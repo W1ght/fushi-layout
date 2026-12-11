@@ -833,6 +833,35 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
         ),
         "女|〜|少"
     );
+    // CSS Text 3 §5.3 anywhere：保留可折叠空格在行尾悬挂（不在空格前断，在空格后断），
+    // 非断行空格（U+00A0）两侧可断，组合标记与 ZWJ 表情字素簇不拆开。
+    assert_eq!(
+        join_breaks(
+            "He said hi",
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            Some("en")
+        ),
+        "H|e |s|a|i|d |h|i"
+    );
+    assert_eq!(
+        join_breaks(
+            "中文 英文",
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|文 |英|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "a\u{00A0}b e\u{0301} 👨‍👩‍👧c",
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            Some("en")
+        ),
+        "a|\u{00A0}|b |e\u{0301} |👨‍👩‍👧|c"
+    );
     assert_eq!(
         join_breaks(
             "ぁあぃいっ",
@@ -851,6 +880,44 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
         ),
         "E|n|g|l|i|s|h“中|文”|E|n|g|l|i|s|h"
     );
+    // CSS Text 3 §5.2 break-all：AL/HL/NU/SA 按 ID 处理，放开 a|(、)|c、,|b、0|$、°|C，
+    // 但保留 LB=CM 组合标记与 ZWJ 不断，且在 loose 下允许 ID ÷ {‐, –}。
+    assert_eq!(
+        join_breaks(
+            "word,break.a(b)c",
+            LineBreak::Normal,
+            WordBreak::BreakAll,
+            Some("en")
+        ),
+        "w|o|r|d,|b|r|e|a|k.|a|(b)|c"
+    );
+    assert_eq!(
+        join_breaks(
+            "1,000.50$ 100°C",
+            LineBreak::Loose,
+            WordBreak::BreakAll,
+            Some("zh-CN")
+        ),
+        "1,|0|0|0.|5|0|$ |1|0|0°|C"
+    );
+    assert_eq!(
+        join_breaks(
+            "日‐本–語",
+            LineBreak::Loose,
+            WordBreak::BreakAll,
+            Some("en")
+        ),
+        "日|‐|本|–|語"
+    );
+    assert_eq!(
+        join_breaks(
+            "e\u{0301}a\u{0300} 👨‍👩‍👧中文",
+            LineBreak::Normal,
+            WordBreak::BreakAll,
+            Some("en")
+        ),
+        "e\u{0301}|a\u{0300} |👨‍👩‍👧|中|文"
+    );
     assert_eq!(
         join_breaks(
             "少女〜少年",
@@ -859,6 +926,15 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
             Some("zh-CN")
         ),
         "少女|〜|少年"
+    );
+    assert_eq!(
+        join_breaks(
+            "々々ゝゞヽヾ",
+            LineBreak::Loose,
+            WordBreak::KeepAll,
+            Some("ja")
+        ),
+        "々々ゝゞヽヾ"
     );
     assert_eq!(
         join_breaks(
@@ -875,23 +951,52 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
 /// 正交竖排容器 `height: auto` 的 `fit-content` 收缩包裹单测。
 #[test]
 fn logical_sizes_and_orthogonal_vertical_auto_height() {
-    let dump = render(
+    // 单元单测环境不依赖外部字体文件：使用 `text-combine-upright: all`（每项在竖排中占
+    // 1em 行内高度，40 项 × 20px = 800px 超过 640px 视口，且 635px / 20px = 31 项 = 620px < 635px，
+    // 精确区分 fit-content 上限与折列后最大实际列高）。
+    let long_tcy = "<span class=\"tcy\">12</span> ".repeat(40);
+    let short_tcy = "<span class=\"tcy\">12</span> ".repeat(6);
+    let html = format!(
         r#"<!DOCTYPE html><html><head><style>
-        body { margin: 0; font-size: 16px; line-height: 24px; }
-        .h { inline-size: 80px; block-size: 30px; }
-        .v { writing-mode: vertical-rl; }
-        .v p { inline-size: 64px; margin: 0 16px; }
+        body {{ margin: 0; font-size: 20px; line-height: 24px; }}
+        .h {{ inline-size: 80px; block-size: 30px; }}
+        .v {{ writing-mode: vertical-rl; }}
+        .tcy {{ text-combine-upright: all; }}
+        .v-explicit p {{ inline-size: 64px; margin: 0 16px; }}
+        .v-pad {{ padding-top: 5px; }}
+        .v-mar {{ margin: 20px 0; }}
+        .v-block p {{ margin: 0; }}
+        .v-block-mbp p {{ margin: 10px 0; padding: 4px 0; border-top: 2px solid #000; }}
+        .v-definite {{ height: 200px; }}
         </style></head><body>
         <div class="h"></div>
-        <section class="v"><p></p><p></p></section>
-        </body></html>"#,
+        <section class="v v-explicit"><p></p><p></p></section>
+        <div class="v v-pad">{long_tcy}</div>
+        <div class="v v-mar">{long_tcy}</div>
+        <div class="v v-block"><p>{short_tcy}</p></div>
+        <div class="v v-block-mbp"><p>{short_tcy}</p></div>
+        <div class="v-definite"><div class="v">{long_tcy}</div></div>
+        </body></html>"#
     );
+    let dump = render(&html);
     let h_div = node(&dump, "1/0").rect;
     assert_eq!((h_div.width, h_div.height), (80.0, 30.0));
     let v_sec = node(&dump, "1/1").rect;
     // 竖排正交容器 height: auto 应收缩到子 <p> 的 inline-size（64px），而非视口高 640px。
     assert_eq!(v_sec.height, 64.0);
     assert_eq!(node(&dump, "1/1/0").rect.height, 64.0);
+    // 超视口长内容 + padding-top: 5px：fit-content 内容高 = 635，边框盒高 = 640（非 620 + 5 = 625）。
+    assert_eq!(node(&dump, "1/2").rect.height, 640.0);
+    // 超视口长内容 + margin: 20px 0：可用空间扣除上下外边距 40，边框盒高 = 600。
+    assert_eq!(node(&dump, "1/3").rect.height, 600.0);
+    // 未设 inline-size 的块子元素 <p>（6 × 20px = 120px）：按内在 max-content 收缩到 120px。
+    assert_eq!(node(&dump, "1/4").rect.height, 120.0);
+    assert_eq!(node(&dump, "1/4/0").rect.height, 120.0);
+    // 块子元素带行内方向 margin(20) + padding(8) + border(2) = 30：父高 150，子边框高 130。
+    assert_eq!(node(&dump, "1/5").rect.height, 150.0);
+    assert_eq!(node(&dump, "1/5/0").rect.height, 130.0);
+    // 父块具有确定高度 200px 时，正交竖排容器以 200px 为可用行内空间。
+    assert_eq!(node(&dump, "1/6/0").rect.height, 200.0);
 }
 
 fn conformance_env(name: &str, default: &str) -> String {

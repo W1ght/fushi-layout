@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>line-break: anywhere 允许字素簇间断行并保留可折叠空格行尾悬挂（CSS Text 3 §5.3）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.any { width: 52px; line-break: anywhere; }
+.cjk { width: 48px; line-break: anywhere; font-family: var(--fl-font-han-simplified); }
+</style>
+</head>
+<body>
+<p class="any">He said hello to them there.</p>
+<p class="any">a&#x00A0;b c d</p>
+<p class="cjk" lang="zh-CN">中文 英文 测试 断行</p>
+</body>
+</html>

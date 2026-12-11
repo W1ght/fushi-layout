@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>正交竖排自动高度：超视口长文本带顶部内边距应保持可用空间上限（CSS Writing Modes 3 §7.3.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+.ortho { writing-mode: vertical-rl; padding-top: 5px; }
+</style>
+</head>
+<body>
+<div class="ortho">排版引擎在处理正交竖排容器的自动高度时，需要先分别求出内容区的最小内容高度与最大内容高度，再与包含块回退到视口高度并扣除自身行内方向外边距、边框及内边距之后的可用空间做夹取运算，最后把得到的定值作为子内容折列上限，而不是在折列之后按最长实际列高二次收缩，否则顶部或底部内边距会导致边框盒高度比视口高度莫名短缺一截。</div>
+</body>
+</html>

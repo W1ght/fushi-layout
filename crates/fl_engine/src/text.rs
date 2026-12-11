@@ -119,12 +119,13 @@ pub fn capitalize_cluster(text: &str, prev_was_alnum: bool, lang: Option<&str>) 
 /// `brkitr`）实测映射：
 /// - `Strict`：`line.txt`（UAX #14 Unicode 15.1+ 默认，`CJ` 解析为 `NS`）；
 /// - `Normal`：`line_normal.txt`（UAX #14 Unicode 15.1+，`CJ` 解析为 `ID`）；
-/// - `NormalCj`：`line_normal_cj.txt`（`Normal` + CJ normal 规则：`U+301C`/`U+30A0` 归入 `ID`，
-///   `U+201C` 按非东亚宽 `OP`、`U+201D` 按 `CL`）；
-/// - `Loose`：`line_loose.txt`（`Normal` + CSS Text 3 非 CJ loose 规则：迭代符归入 `ID`、`IN ÷ IN`）；
-/// - `LooseCj`：`line_loose_cj.txt`（`NormalCj` + `Loose` + CJ loose 规则：居中标点、`ID ÷ {U+2010, U+2013}`、
-///   东亚宽 `PO`/`PR`）；
-/// - `Anywhere`：CSS Text 3 `line-break: anywhere`（任意扩展字素簇边界可断）。
+/// - `NormalCj`：`line_normal_cj.txt`（`Normal` + CSS Text 3 CJ normal `U+301C`/`U+30A0`→`ID`，
+///   以及 ICU4C `line_normal_cj.txt` 对 `U+201C`→非东亚宽 `OP`、`U+201D`→`CL` 的重分类）；
+/// - `Loose`：`line_loose.txt`（`Normal` + CSS Text 3 非 CJ loose 规则：迭代符→`ID`、`IN ÷ IN`）；
+/// - `LooseCj`：`line_loose_cj.txt`（`NormalCj` + `Loose` + CSS Text 3 CJ loose 居中标点、
+///   `ID ÷ {U+2010, U+2013}`，以及 ICU4C `line_loose_cj.txt` 东亚宽 `PO`/`PR` 规则）；
+/// - `Anywhere`：CSS Text 3 §5.3 `line-break: anywhere`（任意扩展字素簇边界可断，
+///   可折叠空白与强制换行符前除外以保留行尾空格悬挂/折叠）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineBreakProfile {
     Strict,
@@ -133,6 +134,26 @@ enum LineBreakProfile {
     Loose,
     LooseCj,
     Anywhere,
+}
+
+impl LineBreakProfile {
+    /// 是否启用 CJ normal/loose 重分类（ICU4C `line_normal_cj.txt` / `line_loose_cj.txt`）。
+    #[inline]
+    fn is_cj(self) -> bool {
+        matches!(self, Self::NormalCj | Self::LooseCj)
+    }
+
+    /// 是否处于 `line-break: loose`（含 CJ 与非 CJ）。
+    #[inline]
+    fn is_loose(self) -> bool {
+        matches!(self, Self::Loose | Self::LooseCj)
+    }
+
+    /// 是否启用 CJ loose 规则（ICU4C `line_loose_cj.txt`）。
+    #[inline]
+    fn is_loose_cj(self) -> bool {
+        self == Self::LooseCj
+    }
 }
 
 /// 将 CSS `line-break` 与生效 `lang` 映射为断行规则配置档（对齐 Blink `LayoutLocale` + ICU4C）。
@@ -148,8 +169,8 @@ fn resolve_line_break_profile(line_break: LineBreak, lang: Option<&str>) -> Line
 
     match line_break {
         LineBreak::Anywhere => LineBreakProfile::Anywhere,
-        // 中文（简/繁）未声明或 auto 与 normal 同走 line_normal_cj；
-        // 日/韩及其他语言未声明或 auto 走 line_normal（CJ→ID，引号走 UAX #14 LB19a）。
+        // Blink 中中文（zh_Hans / zh_Hant）在 auto 与 normal 下均走 line_normal_cj；
+        // 日/韩及其他语言在 auto 下走 line_normal（CJ→ID，引号走 UAX #14 LB19a）。
         LineBreak::Auto => {
             if is_zh {
                 LineBreakProfile::NormalCj
@@ -157,6 +178,7 @@ fn resolve_line_break_profile(line_break: LineBreak, lang: Option<&str>) -> Line
                 LineBreakProfile::Normal
             }
         }
+        // Blink 中显式 normal 在 zh / ja / ko 下均映射到 line_normal_cj。
         LineBreak::Normal => {
             if is_cjk {
                 LineBreakProfile::NormalCj
@@ -164,7 +186,8 @@ fn resolve_line_break_profile(line_break: LineBreak, lang: Option<&str>) -> Line
                 LineBreakProfile::Normal
             }
         }
-        // 韩语无日文小假名严格禁则（ICU4C `ko` 仍走 `line_normal`）。
+        // Blink（LayoutLocale / LazyLineBreakIterator）对韩语（ko）的 line-break: strict
+        // 不启用日文小假名严格禁则，仍映射到 line_normal（这是 Blink 的语言映射策略，而非 ICU4C 默认）。
         LineBreak::Strict => {
             if is_ko {
                 LineBreakProfile::Normal
@@ -191,7 +214,8 @@ fn is_east_asian_fwh(ea: EastAsianWidth) -> bool {
     )
 }
 
-/// CSS Text 3 §5.3 loose 下前后缀（`PO` / `PR`）的东亚宽字符判定：`East_Asian_Width ∈ {A, F, W}`。
+/// ICU4C `line_loose_cj.txt` / CSS Text 3 §5.3 loose 下前后缀（`PO` / `PR`）的东亚宽判定：
+/// `East_Asian_Width ∈ {A, F, W}`。
 #[inline]
 fn is_east_asian_afw(ea: EastAsianWidth) -> bool {
     matches!(
@@ -200,46 +224,108 @@ fn is_east_asian_afw(ea: EastAsianWidth) -> bool {
     )
 }
 
-/// CSS Text 3 §5.3 normal/loose（CJ）：允许在其前断行的中日文波浪号/双连字符。
+/// Unicode 通用类别是否为字母或数字（CSS Text 3 §5.2 `word-break: keep-all` 词内字符判定）。
 #[inline]
-fn is_cj_normal_hyphen_like(ch: char) -> bool {
-    matches!(ch, '\u{301C}' | '\u{30A0}')
-}
-
-/// CSS Text 3 §5.3 loose：允许在其前断行的迭代符。
-#[inline]
-fn is_loose_iteration_mark(ch: char) -> bool {
+fn is_letter_or_number(gc: GeneralCategory) -> bool {
     matches!(
-        ch,
-        '\u{3005}' | '\u{303B}' | '\u{309D}' | '\u{309E}' | '\u{30FD}' | '\u{30FE}'
+        gc,
+        GeneralCategory::UppercaseLetter
+            | GeneralCategory::LowercaseLetter
+            | GeneralCategory::TitlecaseLetter
+            | GeneralCategory::ModifierLetter
+            | GeneralCategory::OtherLetter
+            | GeneralCategory::DecimalNumber
+            | GeneralCategory::LetterNumber
+            | GeneralCategory::OtherNumber
     )
 }
 
-/// CSS Text 3 §5.3 loose（CJ）：允许在其前断行的居中标点。
-#[inline]
-fn is_loose_cj_centered_punct(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}' | '\u{FF65}' | '\u{203C}' | '\u{FF01}' | '\u{FF1F}'
-    ) || ('\u{2047}'..='\u{2049}').contains(&ch)
+/// 统一计算 CSS Text 3 §5.3 与 ICU4C CJ 规则对单字符行断类的无条件重分类。
+///
+/// 收拢 `compute_effective_lb`、`boundary_needs_rule_override` 与 `allow_break_at` 的共用判定，
+/// 返回 `Some(新行断类)` 表示当前配置档对该字符进行了重分类：
+/// - `NormalCj` / `LooseCj`：
+///   - `U+301C`（〜）、`U+30A0`（゠）→ `ID`（CSS Text 3 §5.3 normal/loose CJ）；
+///   - `U+201C`（“）→ `OP`、`U+201D`（”）→ `CL`（来自 ICU4C `line_normal_cj.txt`，适用于
+///     `zh_Hans` / `zh_Hant` / `ja` 以及 Blink 在显式 `normal`/`loose` 下同样选用的 `ko`）；
+/// - `Loose` / `LooseCj`：迭代符 `U+3005/303B/309D/309E/30FD/30FE` → `ID`（CSS Text 3 §5.3）；
+/// - `LooseCj`：
+///   - 居中标点 `U+30FB/FF1A/FF1B/FF65/203C/2047–2049/FF01/FF1F` → `ID`（CSS Text 3 §5.3）；
+///   - 东亚宽前缀 `LB=PR ∧ EA∈{A,F,W}` 除 `±`（`U+00B1`）外 → `ID`（来自 ICU4C
+///     `line_loose_cj.txt`，非 CSS Text 3 §5.3 原文）。
+fn profile_override_lb(
+    ch: char,
+    raw_lb: UaxLb,
+    ea: EastAsianWidth,
+    profile: LineBreakProfile,
+) -> Option<UaxLb> {
+    if profile.is_cj() {
+        match ch {
+            '\u{301C}' | '\u{30A0}' => return Some(UaxLb::Ideographic),
+            '\u{201C}' => return Some(UaxLb::OpenPunctuation),
+            '\u{201D}' => return Some(UaxLb::ClosePunctuation),
+            _ => {}
+        }
+    }
+    if profile.is_loose()
+        && matches!(
+            ch,
+            '\u{3005}' | '\u{303B}' | '\u{309D}' | '\u{309E}' | '\u{30FD}' | '\u{30FE}'
+        )
+    {
+        return Some(UaxLb::Ideographic);
+    }
+    if profile.is_loose_cj() {
+        if matches!(
+            ch,
+            '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}' | '\u{FF65}' | '\u{203C}' | '\u{2047}'
+                ..='\u{2049}' | '\u{FF01}' | '\u{FF1F}'
+        ) {
+            return Some(UaxLb::Ideographic);
+        }
+        if raw_lb == UaxLb::PrefixNumeric && is_east_asian_afw(ea) && ch != '\u{00B1}' {
+            return Some(UaxLb::Ideographic);
+        }
+    }
+    None
 }
 
-/// CSS Text 3 §5.3 loose（CJ）：允许在 `ID` 后、其前断行的连字符。
+/// CSS Text 3 §5.3 loose：是否允许在 `ID` 后、连字符 `{U+2010, U+2013}` 前断行。
+///
+/// 在 `word-break: normal` / `keep-all` 下 Blink 走 ICU4C，仅 `line_loose_cj.txt`（`LooseCj`）
+/// 放开 `ID ÷ {U+2010, U+2013}`；在 `word-break: break-all` 下 Blink 走自研迭代器，按 CSS Text 3
+/// §5.3 对所有 `loose`（含非 CJ）放开该断点。
 #[inline]
-fn is_loose_cj_hyphen(ch: char) -> bool {
-    matches!(ch, '\u{2010}' | '\u{2013}')
+fn allows_loose_hyphen_break(
+    left: LbUnit,
+    right: LbUnit,
+    profile: LineBreakProfile,
+    word_break: WordBreak,
+) -> bool {
+    let enabled =
+        profile.is_loose_cj() || (profile.is_loose() && word_break == WordBreak::BreakAll);
+    enabled
+        && left.eff_lb == UaxLb::Ideographic
+        && matches!(right.base_char, '\u{2010}' | '\u{2013}')
 }
 
-/// CSS Text 3 §5.3 loose（CJ）：东亚宽后缀（`LB=PO` 且 `EA ∈ {A, F, W}`）。
+/// CSS Text 3 §5.3 loose：是否允许在两个不可分字符之间断行（仅 `IN ÷ IN`，非 `IN` 后接 `IN` 仍禁断）。
 #[inline]
-fn is_loose_cj_po(raw_lb: UaxLb, ea: EastAsianWidth) -> bool {
-    raw_lb == UaxLb::PostfixNumeric && is_east_asian_afw(ea)
+fn allows_loose_inseparable_break(left: LbUnit, right: LbUnit, profile: LineBreakProfile) -> bool {
+    profile.is_loose() && left.eff_lb == UaxLb::Inseparable && right.eff_lb == UaxLb::Inseparable
 }
 
-/// CSS Text 3 §5.3 loose（CJ）：东亚宽前缀（`LB=PR` 且 `EA ∈ {A, F, W}`）。
+/// ICU4C `line_loose_cj.txt`：`LooseCj` 下东亚宽后缀 `LB=PO ∧ EA∈{A,F,W}` 是否允许在 `ID`/谚文前放开断行。
 #[inline]
-fn is_loose_cj_pr(raw_lb: UaxLb, ea: EastAsianWidth) -> bool {
-    raw_lb == UaxLb::PrefixNumeric && is_east_asian_afw(ea)
+fn allows_loose_cj_po_break(right: LbUnit, profile: LineBreakProfile) -> bool {
+    profile.is_loose_cj() && right.raw_lb == UaxLb::PostfixNumeric && is_east_asian_afw(right.ea)
+}
+
+/// ICU4C `line_loose_cj.txt`（非 CSS Text 3 原文）：`LooseCj` 下东亚宽 `PO` 除 `°`（`U+00B0`）外
+/// 允许在数字（`NU`）后断行。
+#[inline]
+fn allows_loose_cj_po_after_nu(right: LbUnit, profile: LineBreakProfile) -> bool {
+    allows_loose_cj_po_break(right, profile) && right.base_char != '\u{00B0}'
 }
 
 /// 按 UAX #14 LB9 折叠组合字符（`X (CM | ZWJ)*`）后的基础断行单元。
@@ -248,11 +334,18 @@ struct LbUnit {
     byte_start: usize,
     base_char: char,
     raw_lb: UaxLb,
+    /// 应用 LB1 与配置档重分类后、`word-break: break-all` 之前的行断类。
+    base_lb: UaxLb,
+    /// 最终生效行断类（在 `word-break: break-all` 下将 `AL/HL/NU/SA` 映射为 `ID`）。
     eff_lb: UaxLb,
     gc: GeneralCategory,
     ea: EastAsianWidth,
     /// 该单元末尾是否为 `ZWJ`（用于 UAX #14 LB8a：`ZWJ ×`）。
     ends_with_zwj: bool,
+    /// 是否命中 [`profile_override_lb`] 重分类。
+    profile_reclassified: bool,
+    /// 是否在 `word-break: break-all` 下由 `AL/HL/NU/SA` 转为 `ID`。
+    break_all_reclassified: bool,
 }
 
 impl LbUnit {
@@ -274,16 +367,24 @@ impl LbUnit {
     }
 }
 
-/// 按 UAX #14 LB1 与当前配置档（CSS Text 3 §5.3 / ICU4C CJ）计算字符的有效行断类。
+/// 按 UAX #14 LB1、当前配置档与 CSS Text 3 §5.2 `word-break: break-all` 计算字符的行断类。
+///
+/// 返回 `(base_lb, eff_lb, profile_reclassified, break_all_reclassified)`：
+/// - `base_lb`：LB1 + [`profile_override_lb`] 后的类；
+/// - `eff_lb`：`word-break: break-all` 时按 CSS Text 3 §5.2 将 `AL/HL/NU/SA` 视为 `ID`
+///   （原始 `LB=CM` 组合标记与 `ZWJ` 不受影响，仍由 LB9 折叠进基字符不被拆开；`raw_lb == SA`
+///   直接映射为 `ID` 与 ICU4X `BreakAll` 及 Chromium 160 一致，同时排版层以扩展字素簇为原子单元，
+///   不拆开字素簇）。
 fn compute_effective_lb(
     ch: char,
     raw_lb: UaxLb,
     gc: GeneralCategory,
     ea: EastAsianWidth,
     profile: LineBreakProfile,
-) -> UaxLb {
+    word_break: WordBreak,
+) -> (UaxLb, UaxLb, bool, bool) {
     // UAX #14 LB1：将 AI / SG / XX / SA / CJ 解析为默认类。
-    let mut lb = match raw_lb {
+    let mut base_lb = match raw_lb {
         UaxLb::Ambiguous | UaxLb::Surrogate | UaxLb::Unknown => UaxLb::Alphabetic,
         UaxLb::ComplexContext => {
             if matches!(
@@ -305,42 +406,35 @@ fn compute_effective_lb(
         other => other,
     };
 
-    // ICU4C `line_normal_cj.txt` / `line_loose_cj.txt` 与 CSS Text 3 §5.3 重分类。
-    if matches!(
-        profile,
-        LineBreakProfile::NormalCj | LineBreakProfile::LooseCj
-    ) {
-        if is_cj_normal_hyphen_like(ch) {
-            lb = UaxLb::Ideographic;
-        } else if ch == '\u{201C}' {
-            // ICU4C `line_normal_cj`：U+201C（“）归入 OP（因 EA=A ∉ {F,W,H}，仍遵循 LB30）。
-            lb = UaxLb::OpenPunctuation;
-        } else if ch == '\u{201D}' {
-            // ICU4C `line_normal_cj`：U+201D（”）归入 CL（遵循 LB13/LB16，不触发 LB30）。
-            lb = UaxLb::ClosePunctuation;
-        }
-    }
+    let profile_reclassified = if let Some(ov) = profile_override_lb(ch, raw_lb, ea, profile) {
+        base_lb = ov;
+        true
+    } else {
+        false
+    };
 
-    if matches!(profile, LineBreakProfile::Loose | LineBreakProfile::LooseCj)
-        && is_loose_iteration_mark(ch)
-    {
-        lb = UaxLb::Ideographic;
-    }
+    let break_all_reclassified = word_break == WordBreak::BreakAll
+        && (raw_lb == UaxLb::ComplexContext
+            || matches!(
+                base_lb,
+                UaxLb::Alphabetic | UaxLb::HebrewLetter | UaxLb::Numeric
+            ));
+    let eff_lb = if break_all_reclassified {
+        UaxLb::Ideographic
+    } else {
+        base_lb
+    };
 
-    if profile == LineBreakProfile::LooseCj {
-        if is_loose_cj_centered_punct(ch) {
-            lb = UaxLb::Ideographic;
-        } else if is_loose_cj_pr(raw_lb, ea) && ch != '\u{00B1}' {
-            // ICU4C `line_loose_cj`：东亚宽前缀（除 ± 外）在 loose CJ 下按 ID 放开前后断行。
-            lb = UaxLb::Ideographic;
-        }
-    }
-
-    lb
+    (
+        base_lb,
+        eff_lb,
+        profile_reclassified,
+        break_all_reclassified,
+    )
 }
 
 /// 将字符串按 UAX #14 LB9/LB10 折叠为基础断行单元列表。
-fn collect_lb_units(text: &str, profile: LineBreakProfile) -> Vec<LbUnit> {
+fn collect_lb_units(text: &str, profile: LineBreakProfile, word_break: WordBreak) -> Vec<LbUnit> {
     let lb_map = maps::line_break();
     let gc_map = maps::general_category();
     let ea_map = maps::east_asian_width();
@@ -350,7 +444,8 @@ fn collect_lb_units(text: &str, profile: LineBreakProfile) -> Vec<LbUnit> {
         let raw_lb = lb_map.get(ch);
         let gc = gc_map.get(ch);
         let ea = ea_map.get(ch);
-        let eff_lb = compute_effective_lb(ch, raw_lb, gc, ea, profile);
+        let (base_lb, eff_lb, profile_reclassified, break_all_reclassified) =
+            compute_effective_lb(ch, raw_lb, gc, ea, profile, word_break);
         let is_cm_or_zwj = matches!(eff_lb, UaxLb::CombiningMark | UaxLb::ZWJ);
 
         if is_cm_or_zwj {
@@ -369,15 +464,23 @@ fn collect_lb_units(text: &str, profile: LineBreakProfile) -> Vec<LbUnit> {
                     continue;
                 }
             }
-            // UAX #14 LB10：孤立的 CM / ZWJ 视作 AL（若为 ZWJ 仍保留 LB8a 标记）。
+            // UAX #14 LB10：孤立的 CM / ZWJ 视作 AL（break-all 下进一步视为 ID；ZWJ 保留 LB8a）。
+            let isolated_eff = if word_break == WordBreak::BreakAll {
+                UaxLb::Ideographic
+            } else {
+                UaxLb::Alphabetic
+            };
             units.push(LbUnit {
                 byte_start,
                 base_char: ch,
                 raw_lb,
-                eff_lb: UaxLb::Alphabetic,
+                base_lb: UaxLb::Alphabetic,
+                eff_lb: isolated_eff,
                 gc,
                 ea,
                 ends_with_zwj: eff_lb == UaxLb::ZWJ,
+                profile_reclassified: false,
+                break_all_reclassified: word_break == WordBreak::BreakAll,
             });
             continue;
         }
@@ -386,10 +489,13 @@ fn collect_lb_units(text: &str, profile: LineBreakProfile) -> Vec<LbUnit> {
             byte_start,
             base_char: ch,
             raw_lb,
+            base_lb,
             eff_lb,
             gc,
             ea,
             ends_with_zwj: false,
+            profile_reclassified,
+            break_all_reclassified,
         });
     }
     units
@@ -410,6 +516,13 @@ fn preceded_by_numeric_expr(units: &[LbUnit], idx: usize) -> bool {
 }
 
 /// 判断边界 `i`（位于 `units[i - 1]` 与 `units[i]` 之间）是否属于需由规范修正层重算的边界。
+///
+/// 仅在以下四类边界接管 ICU4X 结果，其余边界（含强制换行、空格、东南亚词典词界、谚文组合、
+/// 印度语系连字、区域指示符配对、表情修饰符等）直接沿用底盘 ICU4X：
+/// 1. 涉及引号 `QU`（Unicode 15.1+ LB19/LB19a 及 ICU4C `line_normal_cj.txt` `“`/`”`）；
+/// 2. 任一侧命中 [`profile_override_lb`] 重分类；
+/// 3. 命中上下文相关的 `loose` 例外（`IN ÷ IN`、`ID ÷ {U+2010, U+2013}`、东亚宽 `PO`）；
+/// 4. `word-break: break-all` 下任一侧由 `AL/HL/NU/SA` 转为 `ID` 的边界。
 fn boundary_needs_rule_override(
     units: &[LbUnit],
     i: usize,
@@ -419,7 +532,7 @@ fn boundary_needs_rule_override(
     let left = units[i - 1];
     let right = units[i];
 
-    // 强制换行、空格、零宽空格（LB4-LB8, LB18）保留 ICU4X 原有结果。
+    // 强制换行、空格、零宽空格（LB4–LB8, LB18）保留 ICU4X 原有结果。
     if matches!(
         left.eff_lb,
         UaxLb::MandatoryBreak
@@ -432,85 +545,49 @@ fn boundary_needs_rule_override(
         return false;
     }
 
-    // 1. UAX #14 15.1+ LB19 / LB19a 及 ICU4C `line_normal_cj` 对 `“`/`”` 的重分类。
-    if left.raw_lb == UaxLb::Quotation || right.raw_lb == UaxLb::Quotation {
-        return true;
-    }
-    // 2. CSS Text 3 §5.3 normal/loose（CJ）：波浪号/双连字符（U+301C, U+30A0）。
-    if matches!(
-        profile,
-        LineBreakProfile::NormalCj | LineBreakProfile::LooseCj
-    ) && is_cj_normal_hyphen_like(right.base_char)
-    {
-        return true;
-    }
-    // 3. CSS Text 3 §5.3 loose：迭代符与 `IN ÷ IN`（不可分字符之间）。
-    if matches!(profile, LineBreakProfile::Loose | LineBreakProfile::LooseCj)
-        && (is_loose_iteration_mark(right.base_char)
-            || (left.eff_lb == UaxLb::Inseparable && right.eff_lb == UaxLb::Inseparable))
-    {
-        return true;
-    }
-    // 4. CSS Text 3 §5.3 loose（CJ）：居中标点、ID 后连字符、东亚宽 PO/PR。
-    if profile == LineBreakProfile::LooseCj
-        && (is_loose_cj_centered_punct(right.base_char)
-            || (left.eff_lb == UaxLb::Ideographic && is_loose_cj_hyphen(right.base_char))
-            || is_loose_cj_po(right.raw_lb, right.ea)
-            || is_loose_cj_pr(left.raw_lb, left.ea)
-            || is_loose_cj_pr(right.raw_lb, right.ea))
-    {
-        return true;
-    }
-    // 5. CSS Text 3 §5.2 `word-break: break-all`：允许字母/数字间断行，同时遵守 LB13/LB19a/LB21/LB30。
-    word_break == WordBreak::BreakAll
-        && matches!(
-            left.eff_lb,
-            UaxLb::Alphabetic | UaxLb::HebrewLetter | UaxLb::Numeric
-        )
+    left.raw_lb == UaxLb::Quotation
+        || right.raw_lb == UaxLb::Quotation
+        || left.profile_reclassified
+        || right.profile_reclassified
+        || left.break_all_reclassified
+        || right.break_all_reclassified
+        || allows_loose_inseparable_break(left, right, profile)
+        || allows_loose_hyphen_break(left, right, profile, word_break)
+        || allows_loose_cj_po_break(right, profile)
 }
 
-/// 按 UAX #14（Unicode 15.1+，LB6–LB31）与 CSS Text 3 §5.3 规则求值边界 `i` 是否允许断行。
-fn allow_break_at(
-    units: &[LbUnit],
-    i: usize,
-    profile: LineBreakProfile,
-    word_break: WordBreak,
-) -> bool {
-    let left = units[i - 1];
-    let right = units[i];
-
+/// UAX #14 LB6、LB7、LB8a、LB11、LB12、LB12a：强制换行/空格/ZWJ/WJ/GL 禁断。
+fn blocked_by_mandatory_and_glue(left: LbUnit, right: LbUnit) -> bool {
     // LB6: × (BK | CR | LF | NL)
     if matches!(
         right.eff_lb,
         UaxLb::MandatoryBreak | UaxLb::CarriageReturn | UaxLb::LineFeed | UaxLb::NextLine
     ) {
-        return false;
+        return true;
     }
     // LB7: × (SP | ZW)
     if matches!(right.eff_lb, UaxLb::Space | UaxLb::ZWSpace) {
-        return false;
+        return true;
     }
     // LB8a: ZWJ ×
     if left.ends_with_zwj {
-        return false;
+        return true;
     }
     // LB11: × WJ, WJ ×
     if left.eff_lb == UaxLb::WordJoiner || right.eff_lb == UaxLb::WordJoiner {
-        return false;
+        return true;
     }
-    // LB12: GL ×
-    if left.eff_lb == UaxLb::Glue {
-        return false;
-    }
-    // LB12a: [^SP BA HY] × GL
-    if right.eff_lb == UaxLb::Glue
-        && !matches!(
-            left.eff_lb,
-            UaxLb::Space | UaxLb::BreakAfter | UaxLb::Hyphen
-        )
-    {
-        return false;
-    }
+    // LB12: GL ×；LB12a: [^SP BA HY] × GL
+    left.eff_lb == UaxLb::Glue
+        || (right.eff_lb == UaxLb::Glue
+            && !matches!(
+                left.eff_lb,
+                UaxLb::Space | UaxLb::BreakAfter | UaxLb::Hyphen
+            ))
+}
+
+/// UAX #14 LB13、LB14、LB16、LB17：闭合标点、开括号、闭括号后非首字与双连破折号禁断。
+fn blocked_by_punctuation_and_brackets(left: LbUnit, right: LbUnit) -> bool {
     // LB13: × (CL | CP | EX | IS | SY)
     if matches!(
         right.eff_lb,
@@ -520,11 +597,11 @@ fn allow_break_at(
             | UaxLb::InfixNumeric
             | UaxLb::BreakSymbols
     ) {
-        return false;
+        return true;
     }
-    // LB14: OP ×（含 NormalCj/LooseCj 中重分类为 OP 的 U+201C）
+    // LB14: OP ×（含 NormalCj/LooseCj 中由 ICU4C line_normal_cj.txt 重分类为 OP 的 U+201C）
     if left.eff_lb == UaxLb::OpenPunctuation {
-        return false;
+        return true;
     }
     // LB16: (CL | CP) × NS
     if matches!(
@@ -532,42 +609,51 @@ fn allow_break_at(
         UaxLb::ClosePunctuation | UaxLb::CloseParenthesis
     ) && right.eff_lb == UaxLb::Nonstarter
     {
-        return false;
+        return true;
     }
     // LB17: B2 × B2
-    if left.eff_lb == UaxLb::BreakBoth && right.eff_lb == UaxLb::BreakBoth {
-        return false;
-    }
-    // LB19 & LB19a（Unicode 15.1+）：
-    //   LB19:  × [QU - \p{Pi}], [QU - \p{Pf}] ×
-    //   LB19a: [^$EastAsian] × QU, × QU ([^$EastAsian] | eot),
-    //          QU × [^$EastAsian], (sot | [^$EastAsian]) QU ×
+    left.eff_lb == UaxLb::BreakBoth && right.eff_lb == UaxLb::BreakBoth
+}
+
+/// UAX #14 Unicode 15.1+ LB19 与 LB19a 引号禁断规则：
+/// - LB19：`× [QU - \p{Pi}]`，`[QU - \p{Pf}] ×`
+/// - LB19a：`[^$EastAsian] × QU`，`× QU ([^$EastAsian] | eot)`，
+///   `QU × [^$EastAsian]`，`(sot | [^$EastAsian]) QU ×`
+fn blocked_by_quotations(units: &[LbUnit], i: usize) -> bool {
+    let left = units[i - 1];
+    let right = units[i];
     if right.eff_lb == UaxLb::Quotation
         && (!right.is_qu_pi()
             || !left.is_ea_fwh()
             || units.get(i + 1).is_none_or(|next| !next.is_ea_fwh()))
     {
-        return false;
+        return true;
     }
-    if left.eff_lb == UaxLb::Quotation
+    left.eff_lb == UaxLb::Quotation
         && (!left.is_qu_pf() || !right.is_ea_fwh() || i < 2 || !units[i - 2].is_ea_fwh())
-    {
-        return false;
-    }
-    // LB21: × (BA | HY | NS), BB ×；CSS Text 3 §5.3 loose CJ 例外：ID ÷ {U+2010, U+2013}。
-    let loose_cj_hyphen_break = profile == LineBreakProfile::LooseCj
-        && left.eff_lb == UaxLb::Ideographic
-        && is_loose_cj_hyphen(right.base_char);
-    if !loose_cj_hyphen_break
+}
+
+/// UAX #14 LB21、LB21a、LB21b、LB22 及 CSS Text 3 §5.3 loose 例外（`ID ÷ {‐,–}`、`IN ÷ IN`）。
+fn blocked_by_hyphens_and_inseparables(
+    units: &[LbUnit],
+    i: usize,
+    profile: LineBreakProfile,
+    word_break: WordBreak,
+) -> bool {
+    let left = units[i - 1];
+    let right = units[i];
+
+    // LB21: × (BA | HY | NS), BB ×；loose 例外：ID ÷ {U+2010, U+2013}。
+    if !allows_loose_hyphen_break(left, right, profile, word_break)
         && matches!(
             right.eff_lb,
             UaxLb::BreakAfter | UaxLb::Hyphen | UaxLb::Nonstarter
         )
     {
-        return false;
+        return true;
     }
     if left.eff_lb == UaxLb::BreakBefore {
-        return false;
+        return true;
     }
     // LB21a: HL (HY | BA) × [^HL]
     if matches!(left.eff_lb, UaxLb::Hyphen | UaxLb::BreakAfter)
@@ -575,104 +661,163 @@ fn allow_break_at(
         && units[i - 2].eff_lb == UaxLb::HebrewLetter
         && right.eff_lb != UaxLb::HebrewLetter
     {
-        return false;
+        return true;
     }
     // LB21b: SY × HL
     if left.eff_lb == UaxLb::BreakSymbols && right.eff_lb == UaxLb::HebrewLetter {
-        return false;
+        return true;
     }
-    // LB22: × IN；CSS Text 3 §5.3 loose 例外：IN ÷ IN（非 IN 后接 IN 仍禁止断行）。
-    if right.eff_lb == UaxLb::Inseparable
-        && !(matches!(profile, LineBreakProfile::Loose | LineBreakProfile::LooseCj)
-            && left.eff_lb == UaxLb::Inseparable)
-    {
-        return false;
+    // LB22: × IN；CSS Text 3 §5.3 loose 例外：IN ÷ IN。
+    right.eff_lb == UaxLb::Inseparable && !allows_loose_inseparable_break(left, right, profile)
+}
+
+/// 判断行断类是否属于表意/表情/谚文音节（用于 LB23a 与 LB27）。
+#[inline]
+fn is_ideographic_or_hangul(lb: UaxLb) -> bool {
+    matches!(
+        lb,
+        UaxLb::Ideographic
+            | UaxLb::EBase
+            | UaxLb::EModifier
+            | UaxLb::H2
+            | UaxLb::H3
+            | UaxLb::JL
+            | UaxLb::JV
+            | UaxLb::JT
+    )
+}
+
+/// UAX #14 LB23、LB23a、LB24、LB25、LB27、LB28、LB29：数字表达式、前后缀及字母/数字粘连。
+fn blocked_by_numeric_and_alphanumeric(
+    units: &[LbUnit],
+    i: usize,
+    profile: LineBreakProfile,
+) -> bool {
+    let left = units[i - 1];
+    let right = units[i];
+
+    // LB23a / LB27: PR × (ID | EB | EM | Hangul), (ID | EB | EM | Hangul) × PO
+    // 注：LooseCj 下除 ± 外东亚宽 PR 已在 profile_override_lb 中重分类为 ID，不再触发 PR ×；
+    // break-all 下数字 NU 映射为 ID 时，仍按原始类区分 ICU4C line_loose_cj.txt 对 `NU × °` 的禁断。
+    if left.eff_lb == UaxLb::PrefixNumeric && is_ideographic_or_hangul(right.eff_lb) {
+        return true;
     }
-    // LB23a: PR × (ID | EB | EM), (ID | EB | EM) × PO；CSS Text 3 §5.3 loose CJ 放开东亚宽 PO/PR。
-    let allow_loose_po =
-        profile == LineBreakProfile::LooseCj && is_loose_cj_po(right.raw_lb, right.ea);
-    let allow_loose_pr =
-        profile == LineBreakProfile::LooseCj && is_loose_cj_pr(left.raw_lb, left.ea);
-    if left.eff_lb == UaxLb::PrefixNumeric
-        && matches!(
-            right.eff_lb,
-            UaxLb::Ideographic | UaxLb::EBase | UaxLb::EModifier
-        )
-        && !allow_loose_pr
-    {
-        return false;
-    }
-    if matches!(
-        left.eff_lb,
-        UaxLb::Ideographic | UaxLb::EBase | UaxLb::EModifier
-    ) && right.eff_lb == UaxLb::PostfixNumeric
+    let allow_loose_po = if left.base_lb == UaxLb::Numeric {
+        allows_loose_cj_po_after_nu(right, profile)
+    } else {
+        allows_loose_cj_po_break(right, profile)
+    };
+    if is_ideographic_or_hangul(left.eff_lb)
+        && right.eff_lb == UaxLb::PostfixNumeric
         && !allow_loose_po
     {
-        return false;
+        return true;
     }
     // LB24: (PR | PO) × (AL | HL), (AL | HL) × (PR | PO)
-    if (matches!(left.eff_lb, UaxLb::PrefixNumeric | UaxLb::PostfixNumeric)
-        && matches!(right.eff_lb, UaxLb::Alphabetic | UaxLb::HebrewLetter))
-        || (matches!(left.eff_lb, UaxLb::Alphabetic | UaxLb::HebrewLetter)
-            && matches!(right.eff_lb, UaxLb::PrefixNumeric | UaxLb::PostfixNumeric))
+    let is_pr_po = |lb| matches!(lb, UaxLb::PrefixNumeric | UaxLb::PostfixNumeric);
+    let is_al_hl = |lb| matches!(lb, UaxLb::Alphabetic | UaxLb::HebrewLetter);
+    if (is_pr_po(left.eff_lb) && is_al_hl(right.eff_lb))
+        || (is_al_hl(left.eff_lb) && is_pr_po(right.eff_lb))
     {
-        return false;
+        return true;
     }
-    // LB25: 数字表达式（PR/PO 与 NU 粘连；LooseCj 下除 U+00B0 外东亚宽 PO 在数字后放开）。
-    let allow_loose_po_after_nu = allow_loose_po && right.base_char != '\u{00B0}';
-    if matches!(left.eff_lb, UaxLb::PrefixNumeric | UaxLb::PostfixNumeric)
+    // LB25: 数字表达式（PR/PO 与 NU 粘连；LooseCj 下 ICU4C line_loose_cj.txt 放开除 ° 外东亚宽 PO）。
+    let loose_po_after_nu = allows_loose_cj_po_after_nu(right, profile);
+    if is_pr_po(left.eff_lb)
         && (right.eff_lb == UaxLb::Numeric
             || (matches!(right.eff_lb, UaxLb::OpenPunctuation | UaxLb::Hyphen)
                 && units.get(i + 1).is_some_and(|n| n.eff_lb == UaxLb::Numeric)))
     {
-        return false;
+        return true;
     }
-    if left.eff_lb == UaxLb::Numeric
-        && matches!(right.eff_lb, UaxLb::PostfixNumeric | UaxLb::PrefixNumeric)
-        && !allow_loose_po_after_nu
-    {
-        return false;
+    if left.eff_lb == UaxLb::Numeric && is_pr_po(right.eff_lb) && !loose_po_after_nu {
+        return true;
     }
     if matches!(
         left.eff_lb,
         UaxLb::ClosePunctuation | UaxLb::CloseParenthesis
-    ) && matches!(right.eff_lb, UaxLb::PostfixNumeric | UaxLb::PrefixNumeric)
+    ) && is_pr_po(right.eff_lb)
         && preceded_by_numeric_expr(units, i - 1)
-        && !allow_loose_po_after_nu
+        && !loose_po_after_nu
     {
-        return false;
+        return true;
     }
-    // LB23 / LB28（仅在非 break-all 下禁止 AL/HL/NU 之间断行；例如非东亚宽 PR 旁的字母仍受 LB24 约束）。
-    if word_break != WordBreak::BreakAll
-        && matches!(
-            left.eff_lb,
-            UaxLb::Alphabetic | UaxLb::HebrewLetter | UaxLb::Numeric
-        )
-        && matches!(
-            right.eff_lb,
-            UaxLb::Alphabetic | UaxLb::HebrewLetter | UaxLb::Numeric
-        )
+    if matches!(left.eff_lb, UaxLb::BreakSymbols | UaxLb::InfixNumeric)
+        && right.eff_lb == UaxLb::Numeric
+        && preceded_by_numeric_expr(units, i)
     {
-        return false;
+        return true;
     }
+    // LB23 / LB28: (AL | HL | NU) × (AL | HL | NU)
+    // 注：word-break: break-all 下 AL/HL/NU 已映射为 ID，此处自然放行词内断行。
+    let is_al_hl_nu = |lb| matches!(lb, UaxLb::Alphabetic | UaxLb::HebrewLetter | UaxLb::Numeric);
+    if is_al_hl_nu(left.eff_lb) && is_al_hl_nu(right.eff_lb) {
+        return true;
+    }
+    // LB29: IS × (AL | HL)
+    left.eff_lb == UaxLb::InfixNumeric && is_al_hl(right.eff_lb)
+}
+
+/// UAX #14 LB30 与 CSS Text 3 §5.2 `word-break: keep-all` 禁断。
+fn blocked_by_lb30_and_keep_all(left: LbUnit, right: LbUnit, word_break: WordBreak) -> bool {
+    let is_al_hl_nu = |lb| matches!(lb, UaxLb::Alphabetic | UaxLb::HebrewLetter | UaxLb::Numeric);
     // LB30: (AL | HL | NU) × [OP - $EastAsian], [CP - $EastAsian] × (AL | HL | NU)
-    // LB31: 其余位置允许断行。
-    let blocked_by_lb30_open = matches!(
-        left.eff_lb,
-        UaxLb::Alphabetic | UaxLb::HebrewLetter | UaxLb::Numeric
-    ) && right.eff_lb == UaxLb::OpenPunctuation
-        && !right.is_ea_fwh();
-    let blocked_by_lb30_close = left.eff_lb == UaxLb::CloseParenthesis
-        && !left.is_ea_fwh()
-        && matches!(
-            right.eff_lb,
-            UaxLb::Alphabetic | UaxLb::HebrewLetter | UaxLb::Numeric
-        );
-    !(blocked_by_lb30_open || blocked_by_lb30_close)
+    // 注：对于原始类为 QU（如 ICU4C line_normal_cj.txt 转为 OP 的 U+201C），Blink 在 break-all
+    // 下仍回退给 ICU4C，因此使用 break-all 之前的 `left.base_lb`；普通括号（如 `(` / `)`）则使用
+    // 已按 CSS Text 3 §5.2 转为 ID 的 `eff_lb`，故 `a|(`、`) |c` 放开断行。
+    let lb30_left = if right.raw_lb == UaxLb::Quotation {
+        left.base_lb
+    } else {
+        left.eff_lb
+    };
+    let blocked_by_lb30_open =
+        is_al_hl_nu(lb30_left) && right.eff_lb == UaxLb::OpenPunctuation && !right.is_ea_fwh();
+    let blocked_by_lb30_close =
+        left.eff_lb == UaxLb::CloseParenthesis && !left.is_ea_fwh() && is_al_hl_nu(right.eff_lb);
+    if blocked_by_lb30_open || blocked_by_lb30_close {
+        return true;
+    }
+    // CSS Text 3 §5.2 `word-break: keep-all`：抑制词内字符（字母/数字，含迭代符 Lm）之间的断行，
+    // 但不抑制标点/符号（如 `〜`、`・`、`￥`、`％`、`‐`）旁的断行。
+    word_break == WordBreak::KeepAll
+        && is_letter_or_number(left.gc)
+        && is_letter_or_number(right.gc)
+}
+
+/// 对 [`boundary_needs_rule_override`] 选中的边界求值是否允许断行（UAX #14 + CSS Text 3 §5.2/§5.3）。
+///
+/// 本函数如实实现以下 UAX #14（Unicode 15.1+）规则（LB9/LB10 已在 [`collect_lb_units`] 折叠完成）：
+/// - LB6、LB7、LB8a、LB11、LB12/12a（[`blocked_by_mandatory_and_glue`]）；
+/// - LB13、LB14、LB16、LB17（[`blocked_by_punctuation_and_brackets`]）；
+/// - LB19、LB19a（[`blocked_by_quotations`]）；
+/// - LB21、LB21a、LB21b、LB22（[`blocked_by_hyphens_and_inseparables`]）；
+/// - LB23、LB23a、LB24、LB25、LB27、LB28、LB29（[`blocked_by_numeric_and_alphanumeric`]）；
+/// - LB30 与 LB31 默认放行（[`blocked_by_lb30_and_keep_all`]）。
+///
+/// 其余规则无需在此重复实现，原因如下：
+/// - LB4、LB5、LB8、LB15a–d（空格相邻引号）与 LB18：以 `BK/CR/LF/NL/SP/ZW` 为左侧的边界直接沿用底盘
+///   ICU4X 结果；
+/// - LB20（`÷ CB` / `CB ÷`）：上方禁断规则均不匹配 `CB`，自然落到 LB31 放行；
+/// - LB20a（词首连字符）、LB26（谚文字母组合）、LB28a（印度语系连字）、LB30a（区域指示符配对）、
+///   LB30b（表情修饰符）：涉及的边界不命中 `boundary_needs_rule_override`，由底盘 ICU4X 原样保留。
+fn allow_break_at(
+    units: &[LbUnit],
+    i: usize,
+    profile: LineBreakProfile,
+    word_break: WordBreak,
+) -> bool {
+    let left = units[i - 1];
+    let right = units[i];
+    !(blocked_by_mandatory_and_glue(left, right)
+        || blocked_by_punctuation_and_brackets(left, right)
+        || blocked_by_quotations(units, i)
+        || blocked_by_hyphens_and_inseparables(units, i, profile, word_break)
+        || blocked_by_numeric_and_alphanumeric(units, i, profile)
+        || blocked_by_lb30_and_keep_all(left, right, word_break))
 }
 
 /// 使用 ICU4X（含 ICU 东南亚词典数据）计算逻辑文本中所有允许断行的字节边界集合，
-/// 并在断点层面按 UAX #14（Unicode 15.1+ LB19/LB19a）与 CSS Text 3 §5.3 / ICU4C CJ 规则修正。
+/// 并在断点层面按 UAX #14（Unicode 15.1+ LB19/LB19a）、CSS Text 3 §5.2/§5.3 及 ICU4C CJ 规则修正。
 pub fn line_break_opportunities(
     text: &str,
     line_break: LineBreak,
@@ -685,17 +830,27 @@ pub fn line_break_opportunities(
 
     let profile = resolve_line_break_profile(line_break, lang);
 
-    // CSS Text 3 §5.3 `line-break: anywhere`：任意扩展字素簇边界均可断行。
+    // CSS Text 3 §5.3 `line-break: anywhere`：任意扩展字素簇边界均可断行，
+    // 但遵循 UAX #14 LB6/LB7 不在可折叠空格或强制换行符前断开，以保留行尾空格悬挂/折叠。
     if profile == LineBreakProfile::Anywhere {
         let seg = GraphemeClusterSegmenter::new();
         return seg
             .segment_str(text)
-            .filter(|&pos| pos > 0 && pos <= text.len())
+            .filter(|&pos| {
+                pos > 0
+                    && pos <= text.len()
+                    && !text[pos..]
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+            })
             .collect();
     }
 
     // 底盘使用 ICU4X 1.5：仅启用 Strict/Normal（保持 ja_zh = false 规避 1.5 对 OP/QU 短路与
-    // loose IN 漏检左值的缺陷），BreakAll 由下方统一规则处理以避免 1.5 错误将 Strict 下的 CJ 转为 ID。
+    // loose IN 漏检左值的缺陷）；`word-break: break-all` 经 `compute_effective_lb` 按 CSS Text 3
+    // §5.2 语义将 AL/HL/NU/SA 映射为 ID，既避开 ICU4X 1.5 仅改写左操作数及 Strict+BreakAll
+    // 误改 CJ 的缺陷，又完整覆盖 `a|(`、`0|$`、`,|b`、`°|C` 等双侧规则。
     let mut opts = LineBreakOptions::default();
     opts.strictness = if profile == LineBreakProfile::Strict {
         LineBreakStrictness::Strict
@@ -715,7 +870,7 @@ pub fn line_break_opportunities(
         .filter(|&pos| pos > 0 && pos <= text.len())
         .collect();
 
-    let units = collect_lb_units(text, profile);
+    let units = collect_lb_units(text, profile, word_break);
     for i in 1..units.len() {
         if !boundary_needs_rule_override(&units, i, profile, word_break) {
             continue;
