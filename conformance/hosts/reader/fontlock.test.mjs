@@ -10,7 +10,6 @@ import {
   lockCss,
   lockHtml,
   lockStack,
-  standardsModeHtml,
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 
@@ -73,16 +72,4 @@ test('引擎可加载性：远程 / 缺文件 / 非 TrueType 判问题，只有 
   const r = stripEngineUnloadableFontFaces(css, dir);
   assert.deepEqual(r.problems, { format: 1, remote: 1, missing: 1 });
   assert.equal(r.css, '@font-face{font-family:A;src:url(a.ttf)}\n\n\n\n@font-face{font-family:E;src:local("Noto Serif CJK JP")}');
-});
-
-test('standardsModeHtml：去 XML 声明、缺 doctype 时补上，已有 doctype 不重复', () => {
-  assert.equal(
-    standardsModeHtml('<?xml version="1.0" encoding="UTF-8"?>\n<html><body/></html>'),
-    '<!DOCTYPE html>\n<html><body/></html>',
-  );
-  assert.equal(standardsModeHtml('<!DOCTYPE html>\n<html></html>'), '<!DOCTYPE html>\n<html></html>');
-  assert.equal(
-    standardsModeHtml('\uFEFF<?xml version="1.0"?><!DOCTYPE html PUBLIC "x" "y"><html></html>'),
-    '<!DOCTYPE html PUBLIC "x" "y"><html></html>',
-  );
 });

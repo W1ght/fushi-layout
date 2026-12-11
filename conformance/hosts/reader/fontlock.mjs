@@ -140,23 +140,34 @@ function rewriteFamilyList(value, embedded, stack, quote) {
  * @returns {string}
  */
 export function lockCss(css, embedded, stack, quote = '"') {
-  // 先把 @font-face 块挖出来，避免改到它们的 font-family 描述符。
-  /** @type {string[]} */
-  const faces = [];
-  const masked = css.replace(/@font-face\s*{[^}]*}/gi, (m) => {
-    faces.push(m);
-    return `\u0000FACE${faces.length - 1}\u0000`;
-  });
-  let out = masked.replace(
+  // @font-face 块原样保留（不改它们的 font-family 描述符），只改写块与块之间的文本。
+  let out = '';
+  let last = 0;
+  for (const m of css.matchAll(/@font-face\s*{[^}]*}/gi)) {
+    out += lockDeclarations(css.slice(last, m.index), embedded, stack, quote) + m[0];
+    last = m.index + m[0].length;
+  }
+  return out + lockDeclarations(css.slice(last), embedded, stack, quote);
+}
+
+/**
+ * 改写一段不含 @font-face 的 CSS 文本里的 font-family 与 font 简写。
+ * @param {string} css
+ * @param {Set<string>} embedded
+ * @param {readonly string[]} stack
+ * @param {string} quote
+ * @returns {string}
+ */
+function lockDeclarations(css, embedded, stack, quote) {
+  const out = css.replace(
     /(^|[;{\s])(font-family\s*:\s*)([^;{}]+)/gi,
     (_m, pre, head, value) => `${pre}${head}${rewriteFamilyList(value, embedded, stack, quote)}`,
   );
   // font 简写：<…> <size>[/<line-height>] <family-list>
-  out = out.replace(
+  return out.replace(
     /(^|[;{\s])(font\s*:\s*)([^;{}]*?(?:\d|\))(?:[a-z%]*)(?:\s*\/\s*[^\s;{}]+)?\s+)([^;{}]+)/gi,
     (_m, pre, head, lead, value) => `${pre}${head}${lead}${rewriteFamilyList(value, embedded, stack, quote)}`,
   );
-  return out.replace(/\u0000FACE(\d+)\u0000/g, (_m, i) => faces[Number(i)]);
 }
 
 /**
@@ -238,8 +249,9 @@ export function engineFontFaceProblem(block, cssDir) {
   if (/^data:/i.test(href)) return 'format';
   const file = /^file:\/\/\//i.test(href) ? href.slice(8) : join(cssDir, href);
   if (!existsSync(file)) return 'missing';
-  const head = readFileSync(file).subarray(0, 4).toString('latin1');
-  return ['\u0000\u0001\u0000\u0000', 'OTTO', 'true', 'ttcf'].includes(head) ? null : 'format';
+  // sfnt 版本号：00010000（TrueType）、'OTTO'（CFF）、'true'（旧 Mac TrueType）、'ttcf'（字体集）。
+  const head = readFileSync(file).subarray(0, 4).toString('hex');
+  return ['00010000', '4f54544f', '74727565', '74746366'].includes(head) ? null : 'format';
 }
 
 /**
@@ -259,17 +271,4 @@ export function stripEngineUnloadableFontFaces(css, cssDir) {
     return '';
   });
   return { css: out, problems };
-}
-
-/**
- * 让静态页按标准模式（no-quirks）渲染：EPUB 3 的 XHTML 内容文档按规范走 XML 解析，XML 文档没有
- * 怪异模式；Fushi 为容错一律以 text/html 下发，缺 doctype 的章节在 WebView 里落入怪异模式。
- * 主对照不继承这一偏差：去掉 XML 声明（text/html 下它只是一个注释），补 `<!DOCTYPE html>`。
- * 已有 doctype 的文档只去掉 XML 声明。不改元素结构。
- * @param {string} html
- * @returns {string}
- */
-export function standardsModeHtml(html) {
-  const body = html.replace(/^\uFEFF?\s*<\?xml[^>]*\?>\s*/i, '');
-  return /^\s*<!DOCTYPE/i.test(body) ? body : `<!DOCTYPE html>\n${body}`;
 }
