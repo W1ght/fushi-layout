@@ -108,18 +108,17 @@ export const ROWGROUP_MAX_DELTA = 1;
 
 /**
  * 保真差异是否全部是「脚本造出的无 tbody 行组 → 快照显式 tbody」带来的边框级几何差：
- * 只允许 box_rect / cluster_rect，只落在补过 tbody 的表格的行组层（表格的直接子行及其后代），
- * 且每个坐标与尺寸的差都不超过 ROWGROUP_MAX_DELTA。结构差异或幅度更大的一律算失真。
- * @param {Array<{ kind: string, path?: string, reference?: any, actual?: any }>} mismatches
- * @param {string[]} fixes 快照里补出的 tbody 路径（补完后的树）
+ * 只允许 box_rect / cluster_rect；只落在补出的 tbody 那一层，即原来在补出的 tbody 里、摘掉 tbody
+ * 后上提到表格下的行及其后代（hoisted，见 unwrapPaths），表格自身、同表里原有的 thead / tbody / 行
+ * 与表格外都不算；且每个坐标与尺寸的差都不超过 maxDelta。结构差异或幅度更大的一律算失真。
+ * @param {Array<{ kind: string, path?: string, reference?: any, actual?: any }>} mismatches 比对树（已摘 tbody）上的差异
+ * @param {string[]} hoisted 被上提的行在比对树里的路径
  * @param {number} [maxDelta]
  * @returns {boolean}
  */
-export function isRowGroupOnly(mismatches, fixes, maxDelta = ROWGROUP_MAX_DELTA) {
-  if (mismatches.length === 0 || fixes.length === 0) return false;
-  // 摘掉 tbody 后，行在比对树里是表格的直接子元素：允许的路径是「表格路径/下标」及其后代。
-  const tables = [...new Set(fixes.map((p) => p.split('/').slice(0, -1).join('/')))];
-  const inRowGroup = (/** @type {string} */ p) => tables.some((t) => p.startsWith(t === '' ? '' : `${t}/`) && p !== t);
+export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELTA) {
+  if (mismatches.length === 0 || hoisted.length === 0) return false;
+  const inRowGroup = (/** @type {string} */ p) => hoisted.some((h) => p === h || p.startsWith(`${h}/`));
   const rectOk = (/** @type {any} */ r, /** @type {any} */ a) =>
     r && a && ['x', 'y', 'width', 'height'].every((k) => Math.abs(Number(r[k]) - Number(a[k])) <= maxDelta);
   return mismatches.every((m) => {
@@ -223,9 +222,11 @@ export async function runEngine(opt) {
         // 快照里解析器补出的 <tbody> 在 Fushi 真实 DOM 里没有，摘掉（子节点上提）后再比。
         const fixes = existsSync(featuresFile) ? JSON.parse(readFileSync(featuresFile, 'utf8')).stable.parserFixes ?? [] : [];
         let refForFidelity = ref;
+        /** @type {string[]} */
+        const hoisted = [];
         if (fixes.length > 0) {
           const dump = JSON.parse(readFileSync(ref, 'utf8'));
-          dump.root = unwrapPaths(dump.root, new Set(fixes));
+          dump.root = unwrapPaths(dump.root, new Set(fixes), hoisted);
           refForFidelity = join(opt.work, 'ref-unwrapped', hostKey, `${j.id}.json`);
           mkdirSync(dirname(refForFidelity), { recursive: true });
           writeFileSync(refForFidelity, JSON.stringify(dump));
@@ -238,7 +239,7 @@ export async function runEngine(opt) {
           // 脚本直接挂在 <table> 下的 <tr>（匿名行组）HTML 语法表达不了，快照只能写成显式 <tbody>；
           // Blink 在折叠边框下给两者的行 / 单元格几何差半个到一个边框。只有差异全是这种边框级
           // 几何差（见 isRowGroupOnly）时才单列为「已知不可还原」，其余算失真。
-          if (isRowGroupOnly(ms, fixes)) res.fidelity = 'table-rowgroup';
+          if (isRowGroupOnly(ms, hoisted)) res.fidelity = 'table-rowgroup';
         }
       }
       const caseId = JSON.parse(readFileSync(ref, 'utf8')).meta.case_id;
@@ -330,17 +331,25 @@ export function assertReferencesFound(results) {
  * 从 L1 树里摘掉给定路径的元素（子元素上提到原位置），并按 BoxNode.path 规则重编全部路径。
  * @param {any} root
  * @param {Set<string>} paths 原树里的元素路径
+ * @param {string[]} [hoisted] 若给出，追加「被上提的元素」在新树里的路径（即原来补出的 tbody 里的行）
  * @returns {any}
  */
-export function unwrapPaths(root, paths) {
-  /** @param {any} node @returns {any[]} */
-  const flatten = (node) => (paths.has(node.path) ? (node.children ?? []).flatMap(flatten) : [node]);
+export function unwrapPaths(root, paths, hoisted) {
+  /** @param {any} node @param {boolean} lifted @returns {Array<{ node: any, lifted: boolean }>} */
+  const flatten = (node, lifted) =>
+    paths.has(node.path) ? (node.children ?? []).flatMap((/** @type {any} */ c) => flatten(c, true)) : [{ node, lifted }];
   /** @param {any} node @param {string} path @returns {any} */
   const renumber = (node, path) => {
-    const kids = (node.children ?? []).flatMap(flatten);
+    const kids = (node.children ?? []).flatMap((/** @type {any} */ c) => flatten(c, false));
     const out = { ...node, path };
     delete out.children;
-    if (kids.length > 0) out.children = kids.map((c, i) => renumber(c, path === '' ? String(i) : `${path}/${i}`));
+    if (kids.length > 0) {
+      out.children = kids.map((k, i) => {
+        const p = path === '' ? String(i) : `${path}/${i}`;
+        if (k.lifted) hoisted?.push(p);
+        return renumber(k.node, p);
+      });
+    }
     return out;
   };
   return renumber(root, root.path);

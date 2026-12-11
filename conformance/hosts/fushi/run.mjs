@@ -27,7 +27,7 @@
 //   --only-dicts <名,...>   export 只逐条抽样这些词典（Fushi 里的词典名；默认全部）
 //   --query-ja-dict <名>    正常查词的日文常用词来源词典（默认按格式与频度自动选）
 //   --query-en-dict <名>    正常查词的英文词头来源词典（默认自动选）
-// --work 与 --report-out 不能落在仓库里已跟踪的目录（导出物、报告含版权内容或本机信息）。
+// --work 与 --report-out 必须在仓库外或 gitignore 忽略的位置（导出物、报告含版权内容或本机信息）。
 // 引擎一律用本仓库的 crates/fl_engine（cargo build --release）。
 // 退出码：0 成功；1 有步骤失败（导出、快照、参考端或引擎出错，或找不到参考答案）；2 用法错误。
 
@@ -106,7 +106,7 @@ export function parseArgs(argv) {
   if (!opt.reportOut) opt.reportOut = join(opt.work, 'report.local.md');
   for (const [flag, p] of /** @type {const} */ ([['--work', opt.work], ['--report-out', opt.reportOut]])) {
     const why = trackedLocation(p);
-    if (why) usage(`${flag} 不能指向仓库里已跟踪的位置（${why}）：导出物与报告不得进入版本库`);
+    if (why) usage(`${flag} 必须在仓库外或 gitignore 忽略的位置（${why}）：导出物与报告不得进入版本库`);
   }
   const needs = (/** @type {string[]} */ steps) => cmd === 'all' || steps.includes(cmd);
   if (needs(['export', 'snapshot']) && !opt.fushiRepo) usage('缺 --fushi-repo');
@@ -199,26 +199,23 @@ async function runExport(opt) {
 }
 
 /**
- * 路径是否落在仓库里已跟踪的位置：conformance/corpus 及其下一律拒绝；其余看 git ls-files
- * 在该路径（或其下）有没有已跟踪文件。仓库外与 gitignore 的工作目录返回 null。
- * @param {string} p 绝对路径
+ * 输出位置是否允许：仓库外一律允许；仓库内必须被 gitignore 忽略（`git check-ignore`），否则拒绝。
+ * 白名单方向：新建目录（如仓库根下的 fushi-out）、大小写变体（Windows 上 Conformance/Corpus 就是
+ * conformance/corpus）、相似前缀（conformance/local-dictX）都不在忽略规则里，都会被拒绝。
+ * check-ignore 只看忽略规则，对尚不存在的路径同样能判；已跟踪的路径即使匹配规则也报未忽略。
+ * @param {string} p 目标路径（绝对或相对当前目录）
+ * @param {string} [root] 仓库根（单测可替换）
  * @returns {string | null} 拒绝原因；允许时 null
  */
-export function trackedLocation(p) {
-  const rel = relative(repo, p);
-  if (rel === '') return '仓库根目录';
+export function trackedLocation(p, root = repo) {
+  // Windows 上 path.relative 按不区分大小写比较，大小写变体也会被认作仓库内。
+  const rel = relative(root, resolve(p));
   if (rel.startsWith('..') || isAbsolute(rel)) return null;
+  if (rel === '') return '仓库根目录';
   const posix = rel.split(sep).join('/');
-  if (posix === 'conformance/corpus' || posix.startsWith('conformance/corpus/')) return 'conformance/corpus';
-  const r = spawnSync(resolveExecutable('git'), ['-C', repo, 'ls-files', '--', posix], { encoding: 'utf8' });
-  if (r.status === 0 && r.stdout.trim() !== '') return posix;
-  // 父目录本身已跟踪（例如直接写进 docs/ 或 crates/ 下）也拒绝；local-dict 等 gitignore 目录不受影响。
-  const parent = posix.split('/').slice(0, -1).join('/');
-  if (parent !== '' && !posix.startsWith('conformance/local-dict')) {
-    const q = spawnSync(resolveExecutable('git'), ['-C', repo, 'ls-files', '--', parent], { encoding: 'utf8' });
-    if (q.status === 0 && q.stdout.trim() !== '') return parent;
-  }
-  return null;
+  const r = spawnSync(resolveExecutable('git'), ['-C', root, 'check-ignore', '-q', '--', posix], { encoding: 'utf8' });
+  if (r.status === 0) return null;
+  return r.status === 1 ? `${posix} 不在 gitignore 里` : `git check-ignore 出错（${r.status}）：${posix}`;
 }
 
 /** @returns {Promise<void>} */

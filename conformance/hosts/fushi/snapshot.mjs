@@ -347,13 +347,15 @@ function freezeDocument(frames, lockCss, fontsHref, isFrame, skipAttr) {
     const sheet = styleEl.sheet;
     if (!sheet) return text;
     try {
+      // 构造样式表的 replaceSync 会静默丢弃 @import 规则（不抛错），所以比对时把活样式表里的
+      // @import 也去掉，只比其余规则；@import 本身照原文本保留。
       const probe = new CSSStyleSheet();
       probe.replaceSync(text);
-      const a = [...sheet.cssRules].map((r) => r.cssText);
+      const a = [...sheet.cssRules].filter((r) => !(r instanceof CSSImportRule)).map((r) => r.cssText);
       const b = [...probe.cssRules].map((r) => r.cssText);
       if (a.length === b.length && a.every((x, i) => x === b[i])) return text;
     } catch {
-      // replaceSync 不支持 @import 等：保守按原文本处理（@import 不受 CSSOM 改写影响）。
+      // replaceSync 抛错（语法上无法构造）：无从比对，保守按原文本处理。
       return text;
     }
     stats.cssom++;

@@ -1,10 +1,14 @@
 // node --test conformance/hosts/fushi/classify.test.mjs
 import assert from 'node:assert/strict';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { ancestorsOf, attribute, contentDiff, contentRoots, findCause } from './classify.mjs';
 import { assertReferencesFound, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
 import { safeToken, scCssToken } from './report.mjs';
+import { trackedLocation } from './run.mjs';
 import { variantOf } from './snapshot.mjs';
 
 const rect = (/** @type {number} */ x, /** @type {number} */ y, /** @type {number} */ w, /** @type {number} */ h) => ({ x, y, width: w, height: h });
@@ -57,8 +61,11 @@ test('unwrapPaths 摘掉补出的 tbody 并重编路径', () => {
       },
     ],
   };
-  const out = unwrapPaths(tree, new Set(['0/0']));
+  /** @type {string[]} */
+  const hoisted = [];
+  const out = unwrapPaths(tree, new Set(['0/0']), hoisted);
   assert.deepEqual(out.children[0].children.map((c) => [c.path, c.tag]), [['0/0', 'tr'], ['0/1', 'tr']]);
+  assert.deepEqual(hoisted, ['0/0', '0/1']);
   assert.equal(out.children[0].children[1].children[0].path, '0/1/0');
 });
 
@@ -118,20 +125,23 @@ test('scCssToken 白名单：丢弃 --* 自定义属性名与自定义计数样�
 
 test('isRowGroupOnly：只放过补 tbody 那层的边框级几何差', () => {
   const rect = (/** @type {number} */ x, /** @type {number} */ h) => ({ x, y: 0, width: 100, height: h });
-  const fixes = ['1/2/0'];
-  // 表格 1/2，摘掉 tbody 后行是 1/2/0、1/2/1。
-  assert.equal(isRowGroupOnly([{ kind: 'box_rect', path: '1/2/0', reference: rect(0, 20), actual: rect(0, 20.5) }], fixes), true);
+  // 表格 1/2：原有 thead 在 1/2/0；补出的 tbody 摘掉后，它的两行上提为 1/2/1、1/2/2。
+  const fixes = ['1/2/1', '1/2/2'];
+  assert.equal(isRowGroupOnly([{ kind: 'box_rect', path: '1/2/1', reference: rect(0, 20), actual: rect(0, 20.5) }], fixes), true);
+  // 同表里原有的 thead 不在补出的那一层。
+  assert.equal(isRowGroupOnly([{ kind: 'box_rect', path: '1/2/0', reference: rect(0, 20), actual: rect(0, 20.5) }], fixes), false);
+  assert.equal(isRowGroupOnly([{ kind: 'box_rect', path: '1/2/0/0', reference: rect(0, 20), actual: rect(0, 20.5) }], fixes), false);
   assert.equal(
-    isRowGroupOnly([{ kind: 'cluster_rect', path: '1/2/1/0', reference: [rect(1, 10)], actual: [rect(1.5, 10)] }], fixes),
+    isRowGroupOnly([{ kind: 'cluster_rect', path: '1/2/2/0', reference: [rect(1, 10)], actual: [rect(1.5, 10)] }], fixes),
     true,
   );
   // 9×14px 级的差异不算。
-  assert.equal(isRowGroupOnly([{ kind: 'box_rect', path: '1/2/0', reference: rect(0, 20), actual: rect(9, 34) }], fixes), false);
+  assert.equal(isRowGroupOnly([{ kind: 'box_rect', path: '1/2/1', reference: rect(0, 20), actual: rect(9, 34) }], fixes), false);
   // 表格自身或表格外的差异不算。
   assert.equal(isRowGroupOnly([{ kind: 'box_rect', path: '1/2', reference: rect(0, 20), actual: rect(0, 21) }], fixes), false);
   assert.equal(isRowGroupOnly([{ kind: 'box_rect', path: '1/3', reference: rect(0, 20), actual: rect(0, 21) }], fixes), false);
   // 结构差异不算。
-  assert.equal(isRowGroupOnly([{ kind: 'children', path: '1/2/0' }], fixes), false);
+  assert.equal(isRowGroupOnly([{ kind: 'children', path: '1/2/1' }], fixes), false);
   assert.equal(isRowGroupOnly([], fixes), false);
 });
 
@@ -142,4 +152,15 @@ test('assertReferencesFound：有快照却静默缺参考答案时报红', () =>
 
 test('variantOf 与参考端同口径（8 段）', () => {
   assert.equal(variantOf('480x480'), 'w480-h480-dpr1-f16-lhnormal-hor-light-s1');
+});
+
+test('trackedLocation：仓库内只放行 gitignore 忽略的位置，仓库外照旧放行', () => {
+  const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  // 拒绝：大小写变体（Windows 上就是 conformance/corpus）、仓库根下新建目录、相似前缀、已跟踪目录、仓库根。
+  for (const p of ['Conformance/Corpus/x', 'conformance/CORPUS/dict/x', 'conformance/corpus/x', 'fushi-out', 'conformance/local-dictX/fushi', 'docs', '']) {
+    assert.notEqual(trackedLocation(join(repo, p)), null, p);
+  }
+  // 放行：gitignore 的 local-dict（含尚不存在的子目录）与仓库外。
+  assert.equal(trackedLocation(join(repo, 'conformance', 'local-dict', 'fushi', 'not-yet', 'r.md')), null);
+  assert.equal(trackedLocation(join(tmpdir(), 'fl-host-out')), null);
 });
