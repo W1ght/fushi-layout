@@ -23,8 +23,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      # 含语言覆盖守卫（repository_registry_is_complete）
+      # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
       - run: cargo test
+      - name: 覆盖守卫 CLI 自检
+        run: cargo run -q -p fl_conformance -- coverage conformance
       - name: ratchet 守卫（引擎接入前用基线自检格式）
         run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
 
@@ -35,13 +37,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: JS 工具语法检查与单测
+        run: |
+          node --check conformance/fonts/fetch_fonts.mjs
+          node --check conformance/reference/extract.mjs
+          node --test conformance/reference/extract.test.mjs
       - uses: actions/cache@v4
         with:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      - name: 参考端提取冒烟与词典语料（字体回退即红）
-        run: node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)" conformance/corpus/smoke conformance/corpus/dict
+      - name: 参考端提取全部语料（含冒烟与词典；字体回退或外网请求即红）
+        run: node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)" conformance/corpus
       - uses: actions/upload-artifact@v4
         with:
           name: reference-smoke

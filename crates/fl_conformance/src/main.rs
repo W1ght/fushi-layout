@@ -40,10 +40,20 @@ fn read(path: &str) -> Result<String, String> {
 
 fn run(argv: &[&str]) -> Result<bool, String> {
     match argv {
+        ["-h" | "--help"] => {
+            println!("{USAGE}");
+            Ok(true)
+        }
         ["diff", reference, actual, rest @ ..] => {
             let tolerance: f64 = match rest {
                 [] => diff::DEFAULT_TOLERANCE,
-                ["--tolerance", v] => v.parse().map_err(|_| format!("容差不是数字：{v}"))?,
+                ["--tolerance", v] => {
+                    let parsed: f64 = v.parse().map_err(|_| format!("容差不是数字：{v}"))?;
+                    if !parsed.is_finite() || parsed < 0.0 {
+                        return Err(format!("容差必须是有限非负数：{v}"));
+                    }
+                    parsed
+                }
                 _ => return Err(USAGE.to_owned()),
             };
             let r = LayoutDump::from_json(&read(reference)?)?;
@@ -53,7 +63,14 @@ fn run(argv: &[&str]) -> Result<bool, String> {
                 "{}",
                 serde_json::to_string_pretty(&mismatches).expect("Mismatch 序列化不会失败")
             );
-            eprintln!("{} 处不一致", mismatches.len());
+            if let Some(delta) = diff::max_rect_delta(&mismatches) {
+                eprintln!(
+                    "{} 处不一致（最大几何偏差 {delta:.4} px）",
+                    mismatches.len()
+                );
+            } else {
+                eprintln!("{} 处不一致", mismatches.len());
+            }
             Ok(mismatches.is_empty())
         }
         ["coverage", dir] => {
@@ -86,7 +103,8 @@ fn run(argv: &[&str]) -> Result<bool, String> {
                 for e in &errors {
                     eprintln!("✗ {e}");
                 }
-                return Err("有退步，拒绝抬基线".to_owned());
+                eprintln!("有退步或非法结果，拒绝抬基线");
+                return Ok(false);
             }
             fs::write(baseline, ratchet::bump(&b, &r).to_json())
                 .map_err(|e| format!("写不了 {baseline}：{e}"))?;
