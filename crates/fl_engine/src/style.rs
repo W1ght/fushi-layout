@@ -745,11 +745,6 @@ impl StyleEngine {
         }
     }
 
-    /// 为整棵 DOM 树计算所有元素节点的 `ComputedStyle`（默认视口 360×640）。
-    pub fn compute_tree(&self, dom: &DomTree) -> BTreeMap<NodeId, ComputedStyle> {
-        self.compute_tree_with_viewport(dom, 360.0, 640.0)
-    }
-
     /// 为整棵 DOM 树计算所有元素节点的 `ComputedStyle`（传入视口尺寸以求值 `vw` / `vh` / `clamp()`）。
     ///
     /// 根元素从 CSS 初始值出发（`font-size: medium` = 16px、`line-height: normal`）；
@@ -1197,7 +1192,7 @@ fn apply_declaration(
         "line-height" => {
             if val.eq_ignore_ascii_case("inherit") {
                 style.line_height = parent.line_height;
-            } else if let Some(lh) = parse_line_height_ctx(val, ctx) {
+            } else if let Some(lh) = parse_line_height(val, ctx) {
                 style.line_height = lh;
             }
         }
@@ -2092,18 +2087,7 @@ fn parse_text_align(val: &str) -> Option<TextAlign> {
     }
 }
 
-pub fn parse_line_height(raw: &str, em: f64) -> Option<LineHeight> {
-    let ctx = LengthContext {
-        em,
-        root_fs: em,
-        viewport_w: 360.0,
-        viewport_h: 640.0,
-        percent_base: None,
-    };
-    parse_line_height_ctx(raw, ctx)
-}
-
-fn parse_line_height_ctx(raw: &str, ctx: LengthContext) -> Option<LineHeight> {
+fn parse_line_height(raw: &str, ctx: LengthContext) -> Option<LineHeight> {
     let val = raw.trim();
     if val.eq_ignore_ascii_case("normal") {
         return Some(LineHeight::Normal);
