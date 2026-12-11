@@ -1526,15 +1526,11 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
             _ => return false,
         }
     }
-    if !s.where_alternatives.is_empty()
-        && !s
-            .where_alternatives
+    // `:where()` 为空表示没有该约束；否则至少要命中其中一个备选。
+    s.where_alternatives.is_empty()
+        || s.where_alternatives
             .iter()
             .any(|alt| matches_simple(dom, id, alt))
-    {
-        return false;
-    }
-    true
 }
 
 fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
