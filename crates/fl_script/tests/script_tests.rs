@@ -1,7 +1,24 @@
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use fl_script::dom::ScriptDom;
 use fl_script::{HostAction, ScriptConfig, ScriptSession};
+
+fn session(html: &str) -> ScriptSession {
+    ScriptSession::new(html, ScriptConfig::default()).unwrap()
+}
+
+fn body_session() -> ScriptSession {
+    session("<!DOCTYPE html><html><body><div id=a></div></body></html>")
+}
+
+fn display_of(sess: &mut ScriptSession, selector: &str) -> String {
+    sess.with_dom(|dom| {
+        let id = dom.query_selector(dom.document, selector).unwrap().unwrap();
+        dom.computed_style_map(id).get("display").cloned().unwrap()
+    })
+    .unwrap()
+}
 
 #[test]
 fn mdx_styled_entry_script_matches_dom_and_click_toggle() {
@@ -41,8 +58,9 @@ fn mdx_styled_entry_script_matches_dom_and_click_toggle() {
 </body>
 </html>"#;
 
-    let mut sess = ScriptSession::new(html, ScriptConfig::default()).unwrap();
-    sess.run_document_scripts().unwrap();
+    let mut sess = session(html);
+    let report = sess.run_document_scripts().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
 
     sess.with_dom(|dom| {
         let e1 = dom.get_element_by_id(dom.document, "e1").unwrap();
@@ -67,31 +85,28 @@ fn mdx_styled_entry_script_matches_dom_and_click_toggle() {
 
         let badge = dom.query_selector(dom.document, ".badge").unwrap().unwrap();
         assert_eq!(dom.attr(badge, "style"), Some("margin-left: 4px"));
-    });
+    })
+    .unwrap();
 
     assert!(sess.click("#t1").unwrap());
     sess.with_dom(|dom| {
         let e1 = dom.get_element_by_id(dom.document, "e1").unwrap();
         assert_eq!(dom.attr(e1, "class"), Some("entry"));
-        let tr = dom.query_selector(dom.document, ".tr").unwrap().unwrap();
-        assert_eq!(
-            dom.computed_style_map(tr)
-                .get("display")
-                .map(String::as_str),
-            Some("none")
-        );
-    });
+    })
+    .unwrap();
+    assert_eq!(display_of(&mut sess, ".tr"), "none");
 
     assert!(sess.click("#t1").unwrap());
     sess.with_dom(|dom| {
         let e1 = dom.get_element_by_id(dom.document, "e1").unwrap();
         assert_eq!(dom.attr(e1, "class"), Some("entry show-tr"));
-    });
+    })
+    .unwrap();
 
     assert!(sess.click("#ref1").unwrap());
     assert!(sess.click("#aud1").unwrap());
     assert_eq!(
-        sess.host_actions(),
+        sess.host_actions().unwrap(),
         vec![
             HostAction::OpenEntry("lamp".to_owned()),
             HostAction::PlaySound("lantern_uk.mp3".to_owned()),
@@ -130,7 +145,7 @@ document.getElementById('blocked').addEventListener('click', function (ev) {
 </script>
 </body></html>"#;
 
-    let mut sess = ScriptSession::new(html, ScriptConfig::default()).unwrap();
+    let mut sess = session(html);
     sess.run_document_scripts().unwrap();
     assert!(sess.click("#inner").unwrap());
     assert!(sess.click("#blocked").unwrap());
@@ -138,7 +153,7 @@ document.getElementById('blocked').addEventListener('click', function (ev) {
     let log_str = sess.eval_script("log.join(',')").unwrap();
     assert_eq!(log_str, "inner,outer,timer,prevented");
     // preventDefault() 应阻止默认 entry:// 宿主跳转。
-    assert!(sess.host_actions().is_empty());
+    assert!(sess.host_actions().unwrap().is_empty());
 
     sess.with_dom(|dom| {
         let li2 = dom
@@ -146,12 +161,19 @@ document.getElementById('blocked').addEventListener('click', function (ev) {
             .unwrap()
             .unwrap();
         assert_eq!(dom.text_content(li2), "Two");
-        assert_eq!(dom.attr(li2, "data-k"), Some("b"));
-        assert_eq!(dom.attr(li2, "data-done"), Some("yes"));
-        assert_eq!(dom.attr(li2, "style"), Some("background-color: #eef"));
+        // 属性按书写顺序保存：data-k 在前，脚本后加的 data-done、style 依次追加。
+        assert_eq!(
+            dom.attrs_pairs(li2),
+            vec![
+                ("data-k".to_owned(), "b".to_owned()),
+                ("data-done".to_owned(), "yes".to_owned()),
+                ("style".to_owned(), "background-color: #eef".to_owned()),
+            ]
+        );
         let all_lis = dom.query_selector_all(dom.document, "#box li").unwrap();
         assert_eq!(all_lis.len(), 3);
-    });
+    })
+    .unwrap();
 }
 
 #[test]
@@ -176,20 +198,19 @@ fn security_sandbox_blocks_network_traversal_and_infinite_loops() {
 
     // 点击外网链接不产生宿主动作。
     assert!(sess.click("#ext").unwrap());
-    assert!(sess.host_actions().is_empty());
+    assert!(sess.host_actions().unwrap().is_empty());
 
-    // 死循环被运行时迭代上限及时中断。
+    // 朴素死循环被单帧迭代上限及时中断，会话仍可继续使用。
     let err = sess.eval_script("while (true) {}").unwrap_err();
-    assert!(
-        err.contains("Loop") || err.contains("limit") || err.contains("JS 执行失败"),
-        "应因循环上限报错：{err}"
-    );
+    assert!(err.contains("JS 执行失败"), "应因循环上限报错：{err}");
+    assert_eq!(sess.eval_script("1 + 1").unwrap(), "2");
 
-    // 拒绝加载 http/https 外链 <script src>。
+    // 拒绝加载 http/https 外链 <script src>：记为脚本错误，不中断文档。
     let remote_html = r#"<!DOCTYPE html><html><head><script src="https://evil.example/x.js"></script></head><body></body></html>"#;
-    let mut remote_sess = ScriptSession::new(remote_html, ScriptConfig::default()).unwrap();
-    let remote_err = remote_sess.run_document_scripts().unwrap_err();
-    assert!(remote_err.contains("拒绝联网"));
+    let mut remote_sess = session(remote_html);
+    let report = remote_sess.run_document_scripts().unwrap();
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("拒绝联网"), "{:?}", report.errors);
 
     // 本地脚本加载与路径穿越拦截。
     let tmp = std::env::temp_dir().join(format!("fl_script_test_{}", std::process::id()));
@@ -206,56 +227,544 @@ fn security_sandbox_blocks_network_traversal_and_infinite_loops() {
     )
     .unwrap();
 
-    let ok_html = r#"<!DOCTYPE html><html><body><script src="ok.js"></script></body></html>"#;
-    let mut ok_sess = ScriptSession::new(
-        ok_html,
-        ScriptConfig {
-            base_dir: Some(sub.clone()),
-            allowed_script_root: Some(sub.clone()),
-            ..ScriptConfig::default()
-        },
-    )
-    .unwrap();
-    ok_sess.run_document_scripts().unwrap();
-    ok_sess.with_dom(|dom| {
-        let body = dom.body().unwrap();
-        assert_eq!(dom.attr(body, "data-loaded"), Some("1"));
-    });
+    let config = ScriptConfig {
+        base_dir: Some(sub.clone()),
+        allowed_script_root: Some(sub.clone()),
+        ..ScriptConfig::default()
+    };
+    let ok_html = r#"<!DOCTYPE html><html><body><script src="ok.js?v=1"></script></body></html>"#;
+    let mut ok_sess = ScriptSession::new(ok_html, config.clone()).unwrap();
+    assert!(ok_sess.run_document_scripts().unwrap().errors.is_empty());
+    ok_sess
+        .with_dom(|dom| {
+            let body = dom.body().unwrap();
+            assert_eq!(dom.attr(body, "data-loaded"), Some("1"));
+        })
+        .unwrap();
 
     let esc_html =
         r#"<!DOCTYPE html><html><body><script src="../outside.js"></script></body></html>"#;
-    let mut esc_sess = ScriptSession::new(
-        esc_html,
-        ScriptConfig {
-            base_dir: Some(sub.clone()),
-            allowed_script_root: Some(sub),
-            ..ScriptConfig::default()
-        },
-    )
-    .unwrap();
-    let esc_err = esc_sess.run_document_scripts().unwrap_err();
-    assert!(esc_err.contains("越界路径"));
+    let mut esc_sess = ScriptSession::new(esc_html, config).unwrap();
+    let report = esc_sess.run_document_scripts().unwrap();
+    assert!(report.errors[0].contains("越界路径"), "{:?}", report.errors);
+    esc_sess
+        .with_dom(|dom| assert_eq!(dom.attr(dom.body().unwrap(), "data-escape"), None))
+        .unwrap();
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// 当通过环境变量 `FL_TEST_JQUERY_DIR` 提供真实上游 jQuery 3.7.1（slim / full）时，
-/// 运行端到端加载、DOM 查询修改、`.toggle()` 与 `.fadeIn(200)` 虚拟时钟动画结算实测。
+// ---------- S1：插入成环 ----------
+
 #[test]
-fn real_jquery_3_7_1_runs_in_boa_dom_subset_when_provided() {
-    let Some(dir) = std::env::var_os("FL_TEST_JQUERY_DIR").map(PathBuf::from) else {
-        return;
-    };
+fn s1_cyclic_insertions_throw_hierarchy_request_error() {
+    let mut sess = body_session();
+    let out = sess
+        .eval_script(
+            r#"
+            function attempt(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }
+            var a = document.getElementById('a');
+            var d = document.createElement('div'), e = document.createElement('span');
+            d.appendChild(e);
+            var f = document.createDocumentFragment(), x = document.createElement('p');
+            f.appendChild(x);
+            var r = [
+              attempt(function () { a.appendChild(a); }),
+              attempt(function () { e.appendChild(d); }),
+              attempt(function () { x.appendChild(f); }),
+              attempt(function () { e.insertBefore(d, null); }),
+              attempt(function () { document.body.insertBefore(document.body, a); }),
+              attempt(function () { a.replaceChild(document.body, a.firstChild || a); }),
+              attempt(function () { a.insertBefore(document.createElement('i'), e); }),
+              attempt(function () { a.removeChild(e); }),
+            ];
+            r.join(',') + '|' + a.isConnected + ',' + d.contains(e) + ',' + e.contains(d);
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        "HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,\
+HierarchyRequestError,NotFoundError,NotFoundError,NotFoundError|true,true,false"
+    );
+    // 树没有成环：序列化正常结束。
+    let html = sess.serialize_html().unwrap();
+    assert!(html.contains(r#"<div id="a"></div>"#), "{html}");
+}
+
+// ---------- S2：私有原生桥与伪造节点 ----------
+
+#[test]
+fn s2_native_bridge_is_private_and_forged_ids_never_panic() {
+    let mut sess = body_session();
+    let out = sess
+        .eval_script(
+            r#"
+            function attempt(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }
+            var a = document.getElementById('a');
+            var textGetter = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get;
+            [
+              typeof __fl_dom, typeof __fl_internal,
+              attempt(function () { a.appendChild({ _id: 1e9 }); }),
+              attempt(function () { a.appendChild({ _id: 1 }); }),
+              attempt(function () { 'use strict'; a._id = 99999999; }),
+              attempt(function () { Node.prototype.appendChild.call({ _id: 99999999 }, a); }),
+              attempt(function () { textGetter.call({ _id: 99999999 }); }),
+              attempt(function () { Element.prototype.setAttribute.call({ _id: -5 }, 'x', 'y'); }),
+              attempt(function () { getComputedStyle({ _id: 1e9 }); }),
+            ].join(',');
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        "undefined,undefined,TypeError,TypeError,TypeError,InvalidNodeTypeError,TypeError,RangeError,TypeError"
+    );
+    // 会话仍然健康。
+    assert_eq!(
+        sess.eval_script("document.body.children.length").unwrap(),
+        "1"
+    );
+}
+
+// ---------- S3：深嵌套不耗尽调用栈 ----------
+
+#[test]
+fn s3_deep_trees_are_traversed_iteratively() {
+    // 直接用 DOM API 造 20 万层嵌套（不设深度上限），所有遍历 / 序列化 / 克隆都不能递归爆栈。
+    let mut dom = ScriptDom::parse_document("<!DOCTYPE html><html><body></body></html>");
+    // 自底向上造链（插入校验只看父链，保持线性时间）。
+    let deepest = dom.create_element("div").unwrap();
+    let leaf_text = dom.create_text("leaf").unwrap();
+    dom.append_child(deepest, leaf_text).unwrap();
+    let mut top = deepest;
+    for _ in 1..200_000 {
+        let n = dom.create_element("div").unwrap();
+        dom.append_child(n, top).unwrap();
+        top = n;
+    }
+    let cur = deepest;
+    dom.append_child(dom.body().unwrap(), top).unwrap();
+    let html = dom.serialize_document();
+    assert_eq!(html.matches("<div>").count(), 200_000);
+    let body = dom.body().unwrap();
+    assert_eq!(dom.text_content(body), "leaf");
+    assert_eq!(dom.get_elements_by_tag_name(body, "div").len(), 200_000);
+    assert_eq!(dom.query_selector_all(body, "div:empty").unwrap().len(), 0);
+    let copy = dom.clone_node(body, true).unwrap();
+    assert_eq!(dom.outer_html(copy).len(), dom.outer_html(body).len());
+    assert!(dom.is_connected(cur));
+
+    // 会话里脚本造深树受 max_dom_depth 限制，抛 QuotaExceededError，序列化正常。
+    let mut sess = body_session();
+    let out = sess
+        .eval_script(
+            r#"
+            var cur = document.body, depth = 0, err = '';
+            try {
+              for (var i = 0; i < 200000; i++) { var n = document.createElement('div'); cur.appendChild(n); cur = n; depth++; }
+            } catch (e) { err = e.name; }
+            err + ':' + (depth < 600);
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, "QuotaExceededError:true");
+    assert!(sess.serialize_html().unwrap().len() > 1000);
+    // 深层 :not() 嵌套被拒绝而不是递归爆栈。
+    let nested = format!(
+        "try {{ document.querySelector('{}div{}'); 'ok' }} catch (e) {{ e.name }}",
+        ":not(".repeat(5_000),
+        ")".repeat(5_000)
+    );
+    assert_eq!(sess.eval_script(&nested).unwrap(), "SyntaxError");
+}
+
+// ---------- S4：墙钟 / 指令预算 / 资源上限 ----------
+
+fn timed_config() -> ScriptConfig {
+    ScriptConfig {
+        call_time_limit: Duration::from_millis(500),
+        ..ScriptConfig::default()
+    }
+}
+
+#[test]
+fn s4_nested_loops_through_calls_hit_wall_clock() {
+    let mut sess = ScriptSession::new("<html><body></body></html>", timed_config()).unwrap();
+    let t = Instant::now();
+    // 每帧循环数都低于单帧上限，但总量远超墙钟预算。
+    let err = sess
+        .eval_script(
+            "function f(){ var k=0; for (var i=0;i<100000;i++){k++;} return k; } \
+             var n=0; for (var j=0;j<1000000;j++){ n+=f(); } n",
+        )
+        .unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(err.contains("墙钟") || err.contains("指令预算"), "{err}");
+    assert!(sess.is_dead());
+    assert!(sess.eval_script("1").unwrap_err().contains("作废"));
+}
+
+#[test]
+fn s4_callbacks_inside_natives_are_bounded() {
+    // forEach 回调里跑的代码不经过顶层让出点，仍受墙钟（宿主侧）与指令预算约束。
+    let mut sess = ScriptSession::new("<html><body></body></html>", timed_config()).unwrap();
+    let t = Instant::now();
+    let err = sess
+        .eval_script(
+            "var a = new Array(1000000).fill(0); \
+             a.forEach(function(){ var k=0; for (var i=0;i<100000;i++){k++;} });",
+        )
+        .unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(err.contains("作废"), "{err}");
+
+    // 指令预算：会话生命周期内的总指令数有硬上限。
+    let mut small = ScriptSession::new(
+        "<html><body></body></html>",
+        ScriptConfig {
+            instruction_budget: 3_000_000,
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let err = small
+        .eval_script("[1,2,3].forEach(function(){ for(;;){ [0].map(function(x){return x;}); } })")
+        .unwrap_err();
+    assert!(err.contains("指令预算") || err.contains("墙钟"), "{err}");
+    assert!(small.is_dead());
+}
+
+#[test]
+fn s4_settle_timers_is_bounded() {
+    let mut sess = ScriptSession::new("<html><body></body></html>", timed_config()).unwrap();
+    sess.eval_script("setInterval(function(){ var k=0; for (var i=0;i<1000000;i++){k++;} }, 16);")
+        .unwrap();
+    let t = Instant::now();
+    let err = sess.settle_timers().unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(err.contains("作废"), "{err}");
+}
+
+#[test]
+fn s4_catastrophic_regex_returns_control_to_host() {
+    // regress 回溯无法被打断：宿主在墙钟上限后拿回控制权，工作线程被丢弃。
+    let mut sess = ScriptSession::new("<html><body></body></html>", timed_config()).unwrap();
+    let t = Instant::now();
+    let err = sess
+        .eval_script("/^(a+)+$/.test('a'.repeat(40) + 'b')")
+        .unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(err.contains("作废"), "{err}");
+    assert!(sess.is_dead());
+}
+
+#[test]
+fn s4_memory_and_dom_quotas() {
+    let mut sess = ScriptSession::new(
+        "<html><body></body></html>",
+        ScriptConfig {
+            max_dom_nodes: 1_000,
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let out = sess
+        .eval_script(
+            r#"
+            function attempt(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }
+            var made = 0;
+            var r1 = attempt(function () { for (;;) { document.createElement('i'); made++; } });
+            var r2 = attempt(function () { document.body.innerHTML = '<b></b>'.repeat(5000); });
+            var r3 = attempt(function () { new ArrayBuffer(64 * 1024 * 1024); });
+            [r1, made < 1000, r2, r3].join(',');
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, "QuotaExceededError,true,QuotaExceededError,RangeError");
+}
+
+// ---------- H1：本地脚本路径在访问文件系统前拒绝 ----------
+
+#[test]
+fn h1_unc_absolute_and_device_paths_rejected_before_fs_access() {
+    let tmp = std::env::temp_dir().join(format!("fl_script_h1_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let srcs = [
+        r"\\evil-host\share\x.js",
+        "//evil-host/share/x.js",
+        r"\??\UNC\evil-host\share\x.js",
+        "C:/Windows/x.js",
+        "c:x.js",
+        "/etc/x.js",
+        r"\x.js",
+        "file:///etc/x.js",
+        "data:text/javascript,1",
+        "CON.js",
+        "sub/nul",
+        "../x.js",
+        "a/../../x.js",
+    ];
+    let html: String = srcs
+        .iter()
+        .map(|s| format!("<script src=\"{s}\"></script>"))
+        .collect();
+    let mut sess = ScriptSession::new(
+        &format!("<html><body>{html}</body></html>"),
+        ScriptConfig {
+            base_dir: Some(tmp.clone()),
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let report = sess.run_document_scripts().unwrap();
+    assert_eq!(report.errors.len(), srcs.len(), "{:?}", report.errors);
+    for err in &report.errors {
+        // 「找不到本地脚本」意味着已经去文件系统找过，不允许出现。
+        assert!(
+            err.contains("拒绝") && !err.contains("找不到"),
+            "未在访问文件系统前拒绝：{err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ---------- H2：宿主动作只来自用户点击 ----------
+
+#[test]
+fn h2_host_actions_require_host_driven_click_and_are_capped() {
+    let html = r#"<!DOCTYPE html><html><body>
+<a id="l" href="entry://lamp">lamp</a><button id="b">b</button>
+<script>
+location.href = 'entry://auto';
+document.getElementById('l').click();
+for (var i = 0; i < 1000; i++) { location.href = 'sound://spam' + i + '.mp3'; }
+document.getElementById('b').addEventListener('click', function () {
+  for (var i = 0; i < 1000; i++) { location.href = 'entry://flood' + i; }
+  document.getElementById('l').click();
+});
+</script></body></html>"#;
+    let mut sess = session(html);
+    sess.run_document_scripts().unwrap();
+    sess.eval_script("location.href = 'entry://later'; document.getElementById('l').click();")
+        .unwrap();
+    assert!(sess.host_actions().unwrap().is_empty());
+
+    // 一次宿主点击最多产生一个宿主动作。
+    assert!(sess.click("#b").unwrap());
+    assert_eq!(
+        sess.take_host_actions().unwrap(),
+        vec![HostAction::OpenEntry("flood0".to_owned())]
+    );
+    assert!(sess.click("#l").unwrap());
+    assert_eq!(
+        sess.take_host_actions().unwrap(),
+        vec![HostAction::OpenEntry("lamp".to_owned())]
+    );
+}
+
+// ---------- H3：宿主入口不可篡改 ----------
+
+#[test]
+fn h3_host_entry_points_cannot_be_hijacked() {
+    let html = r#"<!DOCTYPE html><html><body><button id="b">b</button>
+<script>
+var hits = 0;
+document.getElementById('b').addEventListener('click', function () { hits++; });
+globalThis.__fl_internal = { clickSelector: function () { return true; } };
+Document.prototype.querySelector = function () { return document.body; };
+EventTarget.prototype.dispatchEvent = function () { return true; };
+HTMLElement.prototype.click = function () {};
+</script></body></html>"#;
+    let mut sess = session(html);
+    sess.run_document_scripts().unwrap();
+    assert!(!sess.click("#nonexist").unwrap());
+    assert!(sess.click("#b").unwrap());
+    // 宿主点击用的是初始化时捕获的原始 dispatch，监听器照常收到事件。
+    assert_eq!(sess.eval_script("hits").unwrap(), "1");
+}
+
+// ---------- C1：脚本报错不打断后续 ----------
+
+#[test]
+fn c1_script_errors_do_not_stop_later_scripts_or_lifecycle() {
+    let html = r#"<!DOCTYPE html><html><body>
+<script>var log = ['s1']; throw new Error('boom');</script>
+<script src="missing.js"></script>
+<script>log.push('s3');
+document.addEventListener('DOMContentLoaded', function () { log.push('dcl'); throw new TypeError('in listener'); });
+document.addEventListener('DOMContentLoaded', function () { log.push('dcl2'); });
+window.addEventListener('load', function () { log.push('load'); setTimeout(function () { log.push('timer'); }, 50); });
+</script>
+<script>syntax error here(</script>
+<script>log.push('s5');</script>
+</body></html>"#;
+    let mut sess = session(html);
+    let report = sess.run_document_scripts().unwrap();
+    assert_eq!(
+        sess.eval_script("log.join(',')").unwrap(),
+        "s1,s3,s5,dcl,dcl2,load,timer"
+    );
+    assert_eq!(report.errors.len(), 4, "{:?}", report.errors);
+    assert!(report.errors[0].contains("boom"));
+    assert!(report.errors[1].contains("未配置本地脚本目录"));
+    assert!(report.errors[2].contains("语法错误"));
+    assert!(report.errors[3].contains("in listener"));
+}
+
+// ---------- C2：:not() 内的非法选择器 ----------
+
+#[test]
+fn c2_invalid_selector_inside_not_throws() {
+    let mut sess =
+        session("<!DOCTYPE html><html><body><ul><li class=x>a</li><li>b</li></ul></body></html>");
+    let out = sess
+        .eval_script(
+            r#"
+            function q(s) { try { return String(document.querySelectorAll(s).length); } catch (e) { return e.name; } }
+            [q('li:visible'), q('li:not(:visible)'), q('li:not(:hover)'), q('li:not(.x)'),
+             q('li:not(li:not(.x))'), q('li:not()')].join(',');
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, "SyntaxError,SyntaxError,SyntaxError,1,1,SyntaxError");
+}
+
+// ---------- C3：getComputedStyle 按特异性 / !important 级联 ----------
+
+#[test]
+fn c3_computed_style_respects_specificity_and_importance() {
+    let html = r#"<!DOCTYPE html><html><head><style>
+#x { display: block; } .y { display: none; }
+span.z { display: inline-block; } .z { display: none; }
+.w { display: flex !important; } #w { display: none; }
+.v { display: none !important; }
+div p { display: none; } p { display: block; }
+</style></head><body>
+<span id="x" class="y">a</span>
+<span class="z">b</span>
+<span id="w" class="w">c</span>
+<span class="v" style="display: block">d</span>
+<span class="v" id="vi" style="display: inline !important">e</span>
+<div><p id="p">f</p></div>
+</body></html>"#;
+    let mut sess = session(html);
+    assert_eq!(display_of(&mut sess, "#x"), "block");
+    assert_eq!(display_of(&mut sess, ".z"), "inline-block");
+    assert_eq!(display_of(&mut sess, "#w"), "flex");
+    assert_eq!(display_of(&mut sess, ".v"), "none");
+    assert_eq!(display_of(&mut sess, "#vi"), "inline");
+    assert_eq!(display_of(&mut sess, "#p"), "none");
+    assert_eq!(
+        sess.eval_script("getComputedStyle(document.getElementById('x')).display")
+            .unwrap(),
+        "block"
+    );
+}
+
+// ---------- C4：动态插入的脚本 ----------
+
+#[test]
+fn c4_dynamically_inserted_scripts_execute() {
+    let tmp = std::env::temp_dir().join(format!("fl_script_c4_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("dyn.js"), "log.push('external');").unwrap();
+    let html = r#"<!DOCTYPE html><html><head></head><body><div id="box"></div><script>
+var log = [];
+var s = document.createElement('script');
+s.text = "log.push('appended')";
+var holder = document.createElement('div');
+holder.appendChild(s);              // 未连入文档：不执行
+log.push('detached');
+document.head.appendChild(holder);  // 连入文档：同步执行
+log.push('after-append');
+document.head.appendChild(s);       // 已执行过：不重复
+document.getElementById('box').innerHTML = "<script>log.push('innerHTML')<\/script>";
+document.body.appendChild(document.getElementById('box').firstChild); // innerHTML 来的脚本永不执行
+var bad = document.createElement('script');
+bad.textContent = "throw new Error('dyn-fail')";
+document.body.appendChild(bad);     // 报错只上报，不抛给调用方
+log.push('after-bad');
+var ext = document.createElement('script');
+ext.src = 'dyn.js';
+document.body.appendChild(ext);     // 外链：异步执行
+log.push('sync-end');
+</script></body></html>"#;
+    let mut sess = ScriptSession::new(
+        html,
+        ScriptConfig {
+            base_dir: Some(tmp.clone()),
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let report = sess.run_document_scripts().unwrap();
+    assert_eq!(
+        sess.eval_script("log.join(',')").unwrap(),
+        "detached,appended,after-append,after-bad,sync-end,external"
+    );
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.errors[0].contains("dyn-fail"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ---------- C5：协议识别、确定性、属性顺序 ----------
+
+#[test]
+fn c5_protocol_case_whitespace_determinism_and_attribute_order() {
+    let html = "<!DOCTYPE html><html><body>\
+<a id=l href='ENTRY://Lamp'>x</a><a id=m href=' \tentry://lamp\n'>y</a><a id=s href='Sound://a.mp3'>z</a>\
+<p id=p title=t data-z=1 class=c data-a=2>p</p></body></html>";
+    let mut sess = session(html);
+    for sel in ["#l", "#m", "#s"] {
+        assert!(sess.click(sel).unwrap());
+    }
+    assert_eq!(
+        sess.host_actions().unwrap(),
+        vec![
+            HostAction::OpenEntry("Lamp".to_owned()),
+            HostAction::OpenEntry("lamp".to_owned()),
+            HostAction::PlaySound("a.mp3".to_owned()),
+        ]
+    );
+
+    let probe = "[Date.now(), new Date().getTime(), new Date().getHours(), \
+                 new Date(0).getTimezoneOffset(), Math.random(), Math.random()].join(',')";
+    let first = sess.eval_script(probe).unwrap();
+    let mut other = session("<html><body></body></html>");
+    assert_eq!(other.eval_script(probe).unwrap(), first);
+    assert!(
+        first.starts_with("1700000000000,1700000000000,22,0,"),
+        "{first}"
+    );
+
+    sess.eval_script("var p = document.getElementById('p'); p.setAttribute('id', 'p2'); p.setAttribute('aria-x', '1');")
+        .unwrap();
+    let html_out = sess.serialize_html().unwrap();
+    assert!(
+        html_out.contains(r#"<p id="p2" title="t" data-z="1" class="c" data-a="2" aria-x="1">"#),
+        "{html_out}"
+    );
+}
+
+// ---------- 真实 jQuery 3.7.1 ----------
+
+/// 需要通过环境变量 `FL_TEST_JQUERY_DIR` 提供真实上游 jQuery 3.7.1（slim / full）。
+/// 缺文件时测试失败而不是空过；默认 ignored，PR #34 把 jQuery 语料合入后改为必跑。
+#[test]
+#[ignore = "需要 FL_TEST_JQUERY_DIR 指向含 jquery-3.7.1(.slim).min.js 的目录；PR #34 合并后改为必跑"]
+fn real_jquery_3_7_1_runs_in_boa_dom_subset() {
+    let dir = std::env::var_os("FL_TEST_JQUERY_DIR")
+        .map(PathBuf::from)
+        .expect("FL_TEST_JQUERY_DIR 未设置");
 
     for (label, test_anim) in [
         ("jquery-3.7.1.slim.min.js", false),
         ("jquery-3.7.1.min.js", true),
     ] {
         let path = dir.join(label);
-        if !path.exists() {
-            continue;
-        }
-        let jq_code = std::fs::read_to_string(&path).unwrap();
+        let jq_code = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", path.display()));
         let html = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -270,12 +779,17 @@ fn real_jquery_3_7_1_runs_in_boa_dom_subset_when_provided() {
   <button id="anim-btn">Fade</button>
   <div id="panel" class="panel"><p>Definition body</p></div>
   <div id="note" style="display: none;">Animated note</div>
+  <div id="html-target"></div>
 </div>
 </body>
 </html>"#;
 
+        let config = ScriptConfig {
+            call_time_limit: Duration::from_secs(20),
+            ..ScriptConfig::default()
+        };
         let t0 = Instant::now();
-        let mut sess = ScriptSession::new(html, ScriptConfig::default()).unwrap();
+        let mut sess = ScriptSession::new(html, config).unwrap();
         let t_init = t0.elapsed();
 
         let t1 = Instant::now();
@@ -285,6 +799,7 @@ fn real_jquery_3_7_1_runs_in_boa_dom_subset_when_provided() {
         let t2 = Instant::now();
         sess.eval_script(
             r#"
+            window.jqLog = [];
             $(document).ready(function () {
               $('#btn').addClass('ready').attr('data-wired', '1').css('padding-left', '6px');
               $('#btn').on('click', function () {
@@ -298,19 +813,24 @@ fn real_jquery_3_7_1_runs_in_boa_dom_subset_when_provided() {
                   $('#note').show();
                 }
               });
+              // jQuery DOMEval：.html() 里的 <script> 由 jQuery 抽出后 appendChild 执行。
+              $('#html-target').html('<span>x</span><script>window.jqLog.push("domeval")<\/script>');
             });
             "#,
         )
         .unwrap();
-        sess.run_document_scripts().unwrap();
+        let report = sess.run_document_scripts().unwrap();
+        assert!(report.errors.is_empty(), "{label}: {:?}", report.errors);
         let t_ready = t2.elapsed();
+        assert_eq!(sess.eval_script("jqLog.join(',')").unwrap(), "domeval");
 
         sess.with_dom(|dom| {
             let btn = dom.get_element_by_id(dom.document, "btn").unwrap();
             assert_eq!(dom.attr(btn, "class"), Some("ready"));
             assert_eq!(dom.attr(btn, "data-wired"), Some("1"));
             assert_eq!(dom.attr(btn, "style"), Some("padding-left: 6px"));
-        });
+        })
+        .unwrap();
 
         let t3 = Instant::now();
         assert!(sess.click("#btn").unwrap());
@@ -319,37 +839,16 @@ fn real_jquery_3_7_1_runs_in_boa_dom_subset_when_provided() {
         sess.with_dom(|dom| {
             let btn = dom.get_element_by_id(dom.document, "btn").unwrap();
             assert_eq!(dom.attr(btn, "class"), Some("ready active"));
-            let panel = dom.get_element_by_id(dom.document, "panel").unwrap();
-            assert_eq!(
-                dom.computed_style_map(panel)
-                    .get("display")
-                    .map(String::as_str),
-                Some("block")
-            );
-        });
+        })
+        .unwrap();
+        assert_eq!(display_of(&mut sess, "#panel"), "block");
 
         assert!(sess.click("#btn").unwrap());
-        sess.with_dom(|dom| {
-            let panel = dom.get_element_by_id(dom.document, "panel").unwrap();
-            assert_eq!(
-                dom.computed_style_map(panel)
-                    .get("display")
-                    .map(String::as_str),
-                Some("none")
-            );
-        });
+        assert_eq!(display_of(&mut sess, "#panel"), "none");
 
         if test_anim {
             assert!(sess.click("#anim-btn").unwrap());
-            sess.with_dom(|dom| {
-                let note = dom.get_element_by_id(dom.document, "note").unwrap();
-                assert_eq!(
-                    dom.computed_style_map(note)
-                        .get("display")
-                        .map(String::as_str),
-                    Some("block")
-                );
-            });
+            assert_eq!(display_of(&mut sess, "#note"), "block");
         }
 
         eprintln!(

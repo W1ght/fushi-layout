@@ -1,9 +1,13 @@
 // 词典用 DOM 子集与 W3C 事件/样式/虚拟时钟垫片（由 fl_script 在沙箱 Boa 上下文中初始化）。
 // 零网络能力（不暴露 fetch / XMLHttpRequest / WebSocket / EventSource）。
-(function (global) {
+//
+// 本文件求值结果是一个函数，由 Rust 以 (globalThis, native, options) 调用一次：
+// - `native` 是 Rust 原生桥，只存在于本闭包内，词典脚本无法取得；
+// - 返回值是宿主入口（生命周期事件、点击、定时器），由 Rust 持有引用，不挂到任何全局对象上。
+(function (global, native, options) {
   'use strict';
 
-  const native = global.__fl_dom;
+  const reflectApply = Reflect.apply;
   const nodeCache = new Map();
   const listenerMap = new Map();
   const timerCallbacks = new Map();
@@ -19,6 +23,31 @@
     if (prop === 'float') return 'cssFloat';
     if (prop.startsWith('--')) return prop;
     return prop.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+  }
+
+  class DOMException extends Error {
+    constructor(message, name) {
+      super(message === undefined ? '' : String(message));
+      this.name = name === undefined ? 'Error' : String(name);
+    }
+  }
+
+  // 原生桥的变更类调用失败时返回 "Name:message" 字符串，这里转成 DOMException。
+  function domResult(r) {
+    if (typeof r === 'string') {
+      const i = r.indexOf(':');
+      throw new DOMException(r.slice(i + 1), r.slice(0, i));
+    }
+    return r;
+  }
+
+  // 只接受本垫片创建的节点包装对象，拒绝 `{ _id: 123 }` 之类的伪造对象。
+  function idOf(node, what) {
+    if (node !== null && typeof node === 'object') {
+      const id = node._id;
+      if (typeof id === 'number' && nodeCache.get(id) === node) return id;
+    }
+    throw new TypeError((what || 'parameter') + " is not of type 'Node'.");
   }
 
   function parseInlineStyleMap(raw) {
@@ -288,10 +317,15 @@
       if (entry.once) {
         target.removeEventListener(event.type, entry.fn, entry.capture);
       }
-      if (typeof entry.fn === 'function') {
-        entry.fn.call(target, event);
-      } else if (entry.fn && typeof entry.fn.handleEvent === 'function') {
-        entry.fn.handleEvent(event);
+      // 监听器抛错只上报、不打断后续监听器与事件传播（与浏览器一致）。
+      try {
+        if (typeof entry.fn === 'function') {
+          reflectApply(entry.fn, target, [event]);
+        } else if (entry.fn && typeof entry.fn.handleEvent === 'function') {
+          entry.fn.handleEvent(event);
+        }
+      } catch (err) {
+        reportError(err);
       }
     }
   }
@@ -310,19 +344,21 @@
     return path;
   }
 
+  function reportError(err) {
+    let text;
+    try {
+      text = err && err.stack ? String(err.stack) : String(err);
+    } catch (_) {
+      text = '<无法转成字符串的异常>';
+    }
+    native.reportError(text);
+  }
+
+  // `<a href>` 的默认动作：由 Rust 沿祖先找 `<a>` 并判断协议（大小写不敏感、去首尾空白），
+  // 且只在宿主驱动的用户点击期间生效；脚本自行 dispatch 的点击不会产生宿主动作。
   function maybeDispatchAnchorProtocol(target, event) {
     if (event.type !== 'click' || event.defaultPrevented) return;
-    let cur = target;
-    while (cur && cur.nodeType === 1) {
-      if (cur.tagName === 'A') {
-        const href = cur.getAttribute('href') || '';
-        if (href.startsWith('entry://') || href.startsWith('sound://')) {
-          native.emitHostAction(href);
-        }
-        return;
-      }
-      cur = cur.parentNode;
-    }
+    if (typeof target._id === 'number') native.activateAnchor(target._id);
   }
 
   class EventTarget {
@@ -399,7 +435,12 @@
   class Node extends EventTarget {
     constructor(id, nodeType, nodeName) {
       super();
-      this._id = id;
+      Object.defineProperty(this, '_id', {
+        value: id,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+      });
       this.nodeType = nodeType;
       this.nodeName = nodeName;
       this.namespaceURI = null;
@@ -435,7 +476,7 @@
       return native.getText(this._id);
     }
     set textContent(val) {
-      native.setText(this._id, val == null ? '' : String(val));
+      domResult(native.setText(this._id, val == null ? '' : String(val)));
     }
     get nodeValue() {
       if (this.nodeType === 3 || this.nodeType === 8) return native.getText(this._id);
@@ -443,38 +484,38 @@
     }
     set nodeValue(val) {
       if (this.nodeType === 3 || this.nodeType === 8) {
-        native.setText(this._id, val == null ? '' : String(val));
+        domResult(native.setText(this._id, val == null ? '' : String(val)));
       }
     }
     get isConnected() {
       return native.isConnected(this._id);
     }
     appendChild(child) {
-      native.appendChild(this._id, child._id);
+      domResult(native.appendChild(this._id, idOf(child, 'node')));
       return child;
     }
     insertBefore(newChild, refChild) {
-      native.insertBefore(this._id, newChild._id, refChild ? refChild._id : -1);
+      const refId = refChild == null ? -1 : idOf(refChild, 'child');
+      domResult(native.insertBefore(this._id, idOf(newChild, 'node'), refId));
       return newChild;
     }
     removeChild(child) {
-      native.removeChild(this._id, child._id);
+      domResult(native.removeChild(this._id, idOf(child, 'child')));
       return child;
     }
     replaceChild(newChild, oldChild) {
-      native.replaceChild(this._id, newChild._id, oldChild._id);
+      domResult(native.replaceChild(this._id, idOf(newChild, 'node'), idOf(oldChild, 'child')));
       return oldChild;
     }
     cloneNode(deep) {
-      return wrapNode(native.cloneNode(this._id, Boolean(deep)));
+      return wrapNode(domResult(native.cloneNode(this._id, Boolean(deep))));
     }
     contains(other) {
-      if (!other || typeof other._id !== 'number') return false;
-      return native.contains(this._id, other._id);
+      if (other == null) return false;
+      return native.contains(this._id, idOf(other, 'other'));
     }
     compareDocumentPosition(other) {
-      if (!other || typeof other._id !== 'number') return 1;
-      return native.comparePos(this._id, other._id);
+      return native.comparePos(this._id, idOf(other, 'other'));
     }
     hasChildNodes() {
       return this.childNodes.length > 0;
@@ -498,7 +539,7 @@
       return native.getText(this._id);
     }
     set data(val) {
-      native.setText(this._id, val == null ? '' : String(val));
+      domResult(native.setText(this._id, val == null ? '' : String(val)));
     }
     get length() {
       return this.data.length;
@@ -513,7 +554,7 @@
       return native.getText(this._id);
     }
     set data(val) {
-      native.setText(this._id, val == null ? '' : String(val));
+      domResult(native.setText(this._id, val == null ? '' : String(val)));
     }
   }
 
@@ -604,7 +645,7 @@
       return native.getInnerHtml(this._id);
     }
     set innerHTML(val) {
-      native.setInnerHtml(this._id, val == null ? '' : String(val));
+      domResult(native.setInnerHtml(this._id, val == null ? '' : String(val)));
     }
     get outerHTML() {
       return native.getOuterHtml(this._id);
@@ -718,7 +759,7 @@
       this.location = global.location;
       this.implementation = {
         createHTMLDocument() {
-          return wrapNode(native.createSubDocument());
+          return wrapNode(domResult(native.createSubDocument()));
         },
       };
     }
@@ -735,19 +776,19 @@
       return wrapNullable(native.getSpecialNode(this._id, 'body'));
     }
     createElement(tag) {
-      return wrapNode(native.createElem(String(tag)));
+      return wrapNode(domResult(native.createElem(String(tag))));
     }
     createElementNS(_, tag) {
       return this.createElement(tag);
     }
     createTextNode(text) {
-      return wrapNode(native.createText(String(text)));
+      return wrapNode(domResult(native.createText(String(text))));
     }
     createComment(text) {
-      return wrapNode(native.createComment(String(text)));
+      return wrapNode(domResult(native.createComment(String(text))));
     }
     createDocumentFragment() {
-      return wrapNode(native.createFragment());
+      return wrapNode(domResult(native.createFragment()));
     }
     getElementById(id) {
       return wrapNullable(native.getById(this._id, String(id)));
@@ -808,10 +849,8 @@
       return this._href;
     },
     set href(val) {
-      const s = String(val);
-      if (s.startsWith('entry://') || s.startsWith('sound://')) {
-        native.emitHostAction(s);
-      }
+      // 仅在宿主驱动的用户点击期间生效（Rust 侧判定协议与用户激活），否则静默忽略。
+      native.navigate(String(val));
     },
     protocol: 'about:',
     hostname: '',
@@ -829,21 +868,26 @@
   global.Text = Text;
   global.Comment = Comment;
   global.DOMTokenList = DOMTokenList;
+  global.DOMException = DOMException;
   global.Event = Event;
   global.CustomEvent = CustomEvent;
 
   global.document = wrapNode(0);
 
   global.getComputedStyle = function (el) {
-    if (!el || typeof el._id !== 'number') {
-      return createComputedStyleProxy({});
-    }
-    const raw = JSON.parse(native.getComputedStyleJson(el._id));
+    const raw = JSON.parse(native.getComputedStyleJson(idOf(el, 'elt')));
     return createComputedStyleProxy(raw);
   };
 
-  Date.now = function () {
-    return native.nowMs();
+  // 确定性：Date 的当前时间由 Rust HostHooks 返回虚拟时钟、时区固定为 UTC；
+  // Math.random 使用固定种子的 mulberry32（种子来自 ScriptConfig::random_seed）。
+  let randomState = Number(options.randomSeed) >>> 0;
+  Math.random = function random() {
+    randomState = (randomState + 0x6d2b79f5) >>> 0;
+    let t = randomState;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 
   function scheduleCallback(fn, delayMs, repeat, extraArgs) {
@@ -877,31 +921,38 @@
     native.cancelTimer(Number(id));
   };
 
-  // 内部生命周期入口（由 Rust ScriptRuntime 驱动）。
-  global.__fl_internal = {
-    setReadyState(state) {
-      readyStateValue = String(state);
-    },
+  // 宿主入口：作为返回值交给 Rust 持有，不挂到全局。函数体只用初始化时捕获的原始实现，
+  // 词典脚本改写 EventTarget.prototype 等只会影响它自己的监听器，不影响宿主点击的匹配结果
+  // （选择器匹配在 Rust 侧完成）。
+  const originalDispatch = EventTarget.prototype.dispatchEvent;
+  const documentNode = global.document;
+  return {
     fireDomContentLoaded() {
       readyStateValue = 'interactive';
-      global.document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
+      reflectApply(originalDispatch, documentNode, [
+        new Event('DOMContentLoaded', { bubbles: true }),
+      ]);
     },
     fireLoad() {
       readyStateValue = 'complete';
-      global.dispatchEvent(new Event('load', { bubbles: false }));
+      reflectApply(originalDispatch, windowEvents, [new Event('load', { bubbles: false })]);
     },
-    clickSelector(selector) {
-      const target = global.document.querySelector(String(selector));
-      if (!target) return false;
-      target.click();
-      return true;
+    dispatchClick(id) {
+      const target = wrapNode(id);
+      const ev = new Event('click', { bubbles: true, cancelable: true });
+      reflectApply(originalDispatch, target, [ev]);
     },
     invokeTimer(id, nowMs) {
       const entry = timerCallbacks.get(id);
       if (!entry) return;
       if (!entry.repeat) timerCallbacks.delete(id);
       const args = entry.args.length > 0 ? entry.args : [nowMs];
-      entry.fn.apply(global, args);
+      try {
+        reflectApply(entry.fn, global, args);
+      } catch (err) {
+        reportError(err);
+      }
     },
+    reportError,
   };
-})(globalThis);
+});

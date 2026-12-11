@@ -8,7 +8,9 @@ rust-version.workspace = true
 description = "Sandboxed JavaScript engine (Boa) and dictionary DOM subset for fushi-layout"
 
 [dependencies]
-boa_engine = "0.20"
+# `fuzz` 特性提供 Context 级的字节码指令计数（同步 / 异步、回调内外都递减），
+# 是 Boa 0.20 唯一能给整个会话设硬性指令预算的钩子，见 docs/script-engine.md §4。
+boa_engine = { version = "0.20", features = ["fuzz"] }
 html5ever = "0.29"
 serde.workspace = true
 serde_json.workspace = true

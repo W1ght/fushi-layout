@@ -3,7 +3,8 @@
 //! 支持：标签、`*`、`#id`、`.class`、属性选择器（`[a]` / `=` / `~=` / `|=` / `^=` / `$=` / `*=`）、
 //! 组合器（后代 ` `、直接子代 `>`、相邻兄弟 `+`、通用兄弟 `~`）、逗号列表，以及常用伪类
 //! （`:first-child`、`:last-child`、`:only-child`、`:empty`、`:root`、`:nth-child(...)`、
-//! `:not(...)`、`:checked`、`:disabled`、`:enabled`）。
+//! `:not(...)`、`:checked`、`:disabled`、`:enabled`）。未实现的伪类（如 jQuery 扩展 `:visible`）
+//! 一律报 SyntaxError（含出现在 `:not()` 内部时），交由 jQuery 回退到 Sizzle。
 
 use crate::dom::{NodeId, NodeKind, ScriptDom};
 
@@ -46,7 +47,8 @@ enum PseudoClass {
     Disabled,
     Enabled,
     NthChild(i32, i32), // a*n + b
-    Not(String),
+    /// `:not(...)` 的参数在解析期即编译，参数非法时整个选择器抛 SyntaxError。
+    Not(Vec<ComplexSelector>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,28 +65,121 @@ struct ComplexSelector {
     parts: Vec<(Combinator, CompoundSelector)>,
 }
 
+/// CSS 选择器特异性 `(id 数, class/属性/伪类数, 类型数)`，按字典序比较。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct Specificity(pub u32, pub u32, pub u32);
+
+impl Specificity {
+    /// 行内样式使用的最高特异性。
+    pub const MAX: Specificity = Specificity(u32::MAX, u32::MAX, u32::MAX);
+
+    fn add(self, other: Specificity) -> Specificity {
+        Specificity(
+            self.0.saturating_add(other.0),
+            self.1.saturating_add(other.1),
+            self.2.saturating_add(other.2),
+        )
+    }
+}
+
+/// `:not()` 允许的最大嵌套层数（防止恶意选择器递归耗尽调用栈）。
+const MAX_SELECTOR_NESTING: usize = 32;
+
+/// 已编译的逗号分隔选择器列表。
+#[derive(Debug, Clone)]
+pub struct SelectorList {
+    selectors: Vec<ComplexSelector>,
+}
+
+impl SelectorList {
+    /// 解析选择器列表；任一分量非法（含 `:not()` 内部）即返回错误。
+    pub fn parse(selector_list: &str) -> Result<Self, String> {
+        parse_selector_list(selector_list, 0).map(|selectors| Self { selectors })
+    }
+
+    /// 节点是否匹配列表中任一选择器。
+    pub fn matches(&self, dom: &ScriptDom, node_id: NodeId) -> bool {
+        self.selectors
+            .iter()
+            .any(|complex| matches_complex(dom, node_id, complex))
+    }
+
+    /// 匹配的选择器中最高的特异性；不匹配返回 `None`。
+    pub fn matching_specificity(&self, dom: &ScriptDom, node_id: NodeId) -> Option<Specificity> {
+        self.selectors
+            .iter()
+            .filter(|complex| matches_complex(dom, node_id, complex))
+            .map(complex_specificity)
+            .max()
+    }
+}
+
 /// 判断节点 `node_id` 是否匹配逗号分隔的 CSS 选择器列表。
 pub fn matches_selector_list(
     dom: &ScriptDom,
     node_id: NodeId,
     selector_list: &str,
 ) -> Result<bool, String> {
+    Ok(SelectorList::parse(selector_list)?.matches(dom, node_id))
+}
+
+/// 选择器列表中与节点匹配的最高特异性（供 `getComputedStyle` 级联排序）。
+pub fn matching_specificity(
+    dom: &ScriptDom,
+    node_id: NodeId,
+    selector_list: &str,
+) -> Result<Option<Specificity>, String> {
+    Ok(SelectorList::parse(selector_list)?.matching_specificity(dom, node_id))
+}
+
+fn parse_selector_list(selector_list: &str, depth: usize) -> Result<Vec<ComplexSelector>, String> {
+    if depth > MAX_SELECTOR_NESTING {
+        return Err(format!("选择器嵌套过深：{selector_list}"));
+    }
     let trimmed = selector_list.trim();
     if trimmed.is_empty() {
         return Err("空的 CSS 选择器".to_owned());
     }
-    let selectors = split_top_level(trimmed, ',');
-    for raw in selectors {
+    let mut out = Vec::new();
+    for raw in split_top_level(trimmed, ',') {
         let s = raw.trim();
         if s.is_empty() {
             return Err(format!("无效 CSS 选择器：{selector_list}"));
         }
-        let complex = parse_complex_selector(s)?;
-        if matches_complex(dom, node_id, &complex) {
-            return Ok(true);
-        }
+        out.push(parse_complex_selector(s, depth)?);
     }
-    Ok(false)
+    Ok(out)
+}
+
+fn complex_specificity(complex: &ComplexSelector) -> Specificity {
+    complex
+        .parts
+        .iter()
+        .fold(Specificity::default(), |acc, (_, comp)| {
+            acc.add(compound_specificity(comp))
+        })
+}
+
+fn compound_specificity(comp: &CompoundSelector) -> Specificity {
+    let mut spec = Specificity(
+        u32::from(comp.id.is_some()),
+        (comp.classes.len() + comp.attrs.len()) as u32,
+        u32::from(comp.tag.is_some()),
+    );
+    for pseudo in &comp.pseudos {
+        spec = match pseudo {
+            // `:not()` 的特异性取其参数中最高者（Selectors Level 4）。
+            PseudoClass::Not(inner) => spec.add(
+                inner
+                    .iter()
+                    .map(complex_specificity)
+                    .max()
+                    .unwrap_or_default(),
+            ),
+            _ => spec.add(Specificity(0, 1, 0)),
+        };
+    }
+    spec
 }
 
 fn split_top_level(input: &str, sep: char) -> Vec<&str> {
@@ -127,7 +222,7 @@ fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     parts
 }
 
-fn parse_complex_selector(input: &str) -> Result<ComplexSelector, String> {
+fn parse_complex_selector(input: &str, depth: usize) -> Result<ComplexSelector, String> {
     let mut parts: Vec<(Combinator, CompoundSelector)> = Vec::new();
     let mut bytes = input.as_bytes();
     let mut s = input;
@@ -158,7 +253,7 @@ fn parse_complex_selector(input: &str) -> Result<ComplexSelector, String> {
             pending_comb = Combinator::Descendant;
         }
 
-        let (compound, consumed) = parse_compound_selector(s)?;
+        let (compound, consumed) = parse_compound_selector(s, depth)?;
         if consumed == 0 {
             return Err(format!("无法解析选择器片段：{s}"));
         }
@@ -174,7 +269,7 @@ fn parse_complex_selector(input: &str) -> Result<ComplexSelector, String> {
     Ok(ComplexSelector { parts })
 }
 
-fn parse_compound_selector(input: &str) -> Result<(CompoundSelector, usize), String> {
+fn parse_compound_selector(input: &str, depth: usize) -> Result<(CompoundSelector, usize), String> {
     let mut comp = CompoundSelector::default();
     let mut i = 0usize;
     let bytes = input.as_bytes();
@@ -212,7 +307,7 @@ fn parse_compound_selector(input: &str) -> Result<(CompoundSelector, usize), Str
                 i += len;
             }
             b':' => {
-                let (pseudo_opt, len) = parse_pseudo(&input[i..])?;
+                let (pseudo_opt, len) = parse_pseudo(&input[i..], depth)?;
                 if let Some(p) = pseudo_opt {
                     comp.pseudos.push(p);
                 }
@@ -350,7 +445,7 @@ fn parse_attr_value(raw: &str) -> (String, bool) {
     (s.to_owned(), ci)
 }
 
-fn parse_pseudo(input: &str) -> Result<(Option<PseudoClass>, usize), String> {
+fn parse_pseudo(input: &str, depth: usize) -> Result<(Option<PseudoClass>, usize), String> {
     // `::before` / `::after` 等伪元素不匹配任何真实 DOM 元素，向调用方报错使 jQuery 回退 Sizzle 或安全跳过。
     if input.starts_with("::") {
         return Err(format!("DOM 查询不支持伪元素：{input}"));
@@ -365,14 +460,14 @@ fn parse_pseudo(input: &str) -> Result<(Option<PseudoClass>, usize), String> {
 
     let mut arg: Option<&str> = None;
     if input[consumed..].starts_with('(') {
-        let mut depth = 0usize;
+        let mut paren_depth = 0usize;
         let mut close_rel = None;
         for (idx, ch) in input[consumed..].char_indices() {
             match ch {
-                '(' => depth += 1,
+                '(' => paren_depth += 1,
                 ')' => {
-                    depth -= 1;
-                    if depth == 0 {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
                         close_rel = Some(idx);
                         break;
                     }
@@ -400,7 +495,7 @@ fn parse_pseudo(input: &str) -> Result<(Option<PseudoClass>, usize), String> {
             let (a, b) = parse_nth_expr(arg.unwrap_or(""))?;
             PseudoClass::NthChild(a, b)
         }
-        "not" => PseudoClass::Not(arg.unwrap_or("").to_owned()),
+        "not" => PseudoClass::Not(parse_selector_list(arg.unwrap_or(""), depth + 1)?),
         _ => return Err(format!("未实现的 CSS 伪类：:{lower}")),
     };
     Ok((Some(pseudo), consumed))
@@ -512,12 +607,12 @@ fn matches_compound(dom: &ScriptDom, node_id: NodeId, comp: &CompoundSelector) -
         }
     }
     if let Some(ref want_id) = comp.id {
-        if attrs.get("id").map(String::as_str) != Some(want_id.as_str()) {
+        if attrs.get("id") != Some(want_id.as_str()) {
             return false;
         }
     }
     if !comp.classes.is_empty() {
-        let actual = attrs.get("class").map_or("", String::as_str);
+        let actual = attrs.get("class").unwrap_or("");
         for want_cls in &comp.classes {
             if !actual.split_ascii_whitespace().any(|c| c == want_cls) {
                 return false;
@@ -525,7 +620,7 @@ fn matches_compound(dom: &ScriptDom, node_id: NodeId, comp: &CompoundSelector) -
         }
     }
     for attr in &comp.attrs {
-        if !matches_attr(attrs.get(&attr.name).map(String::as_str), attr) {
+        if !matches_attr(attrs.get(&attr.name), attr) {
             return false;
         }
     }
@@ -596,7 +691,9 @@ fn matches_pseudo(dom: &ScriptDom, node_id: NodeId, pseudo: &PseudoClass) -> boo
                 diff % *a == 0 && diff / *a >= 0
             }
         }),
-        PseudoClass::Not(inner) => !matches_selector_list(dom, node_id, inner).unwrap_or(false),
+        PseudoClass::Not(inner) => !inner
+            .iter()
+            .any(|complex| matches_complex(dom, node_id, complex)),
     }
 }
 
