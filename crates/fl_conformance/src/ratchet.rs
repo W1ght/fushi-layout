@@ -32,10 +32,16 @@ impl Ratchet {
     }
 }
 
-/// 返回所有退步；空表示守卫通过。
+/// 返回所有退步与非法格子；空表示守卫通过。
 pub fn check(baseline: &Ratchet, results: &Ratchet) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
     for (key, base) in &baseline.cells {
+        if base.pass > base.total {
+            errors.push(format!(
+                "{key}：基线非法，通过数 {} 大于总数 {}",
+                base.pass, base.total
+            ));
+        }
         match results.cells.get(key) {
             None => errors.push(format!(
                 "{key}：本次结果里没有这个格子（基线 {}/{}）",
@@ -52,6 +58,14 @@ pub fn check(baseline: &Ratchet, results: &Ratchet) -> Vec<String> {
                     errors.push(format!("{key}：通过数 {} 大于总数 {}", now.pass, now.total));
                 }
             }
+        }
+    }
+    for (key, now) in &results.cells {
+        if !baseline.cells.contains_key(key) && now.pass > now.total {
+            errors.push(format!(
+                "{key}：新增格子通过数 {} 大于总数 {}",
+                now.pass, now.total
+            ));
         }
     }
     errors

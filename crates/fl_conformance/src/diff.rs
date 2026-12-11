@@ -19,6 +19,11 @@ pub enum Mismatch {
         reference: String,
         actual: String,
     },
+    /// 同一位置节点的 `path` 字段不一致（说明某端路径生成有误）。
+    Path {
+        reference: String,
+        actual: String,
+    },
     Tag {
         path: String,
         reference: String,
@@ -48,6 +53,15 @@ pub enum Mismatch {
         reference: Vec<String>,
         actual: Vec<String>,
     },
+    /// 字素簇文本一致但 UTF-16 偏移不一致（常见于误用 UTF-8 字节偏移）。
+    ClusterOffset {
+        path: String,
+        node_index: u32,
+        index: usize,
+        text: String,
+        reference: u32,
+        actual: u32,
+    },
     ClusterRect {
         path: String,
         node_index: u32,
@@ -66,39 +80,85 @@ pub fn compare(reference: &LayoutDump, actual: &LayoutDump, tolerance: f64) -> V
     out
 }
 
+/// 统计所有矩形不一致中的最大分量偏差（CSS px），用于命令行摘要诊断。
+pub fn max_rect_delta(mismatches: &[Mismatch]) -> Option<f64> {
+    let mut max_delta: Option<f64> = None;
+    let mut update = |a: &Rect, b: &Rect| {
+        for d in [
+            (a.x - b.x).abs(),
+            (a.y - b.y).abs(),
+            (a.width - b.width).abs(),
+            (a.height - b.height).abs(),
+        ] {
+            if d.is_finite() {
+                max_delta = Some(max_delta.map_or(d, |cur| cur.max(d)));
+            }
+        }
+    };
+    for m in mismatches {
+        match m {
+            Mismatch::BoxRect {
+                reference, actual, ..
+            } => update(reference, actual),
+            Mismatch::ClusterRect {
+                reference, actual, ..
+            } if reference.len() == actual.len() => {
+                for (r, a) in reference.iter().zip(actual) {
+                    update(r, a);
+                }
+            }
+            _ => {}
+        }
+    }
+    max_delta
+}
+
+fn float_eq(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && a == b
+}
+
 fn compare_meta(reference: &LayoutDump, actual: &LayoutDump, out: &mut Vec<Mismatch>) {
     let r = &reference.meta;
     let a = &actual.meta;
-    let pairs: [(&'static str, String, String); 4] = [
-        ("case_id", r.case_id.clone(), a.case_id.clone()),
-        ("variant", r.variant.clone(), a.variant.clone()),
-        (
-            "viewport",
-            format!("{}x{}", r.viewport.width, r.viewport.height),
-            format!("{}x{}", a.viewport.width, a.viewport.height),
-        ),
-        (
-            "device_pixel_ratio",
-            r.device_pixel_ratio.to_string(),
-            a.device_pixel_ratio.to_string(),
-        ),
-    ];
-    for (field, reference, actual) in pairs {
-        if reference != actual {
-            out.push(Mismatch::Meta {
-                field,
-                reference,
-                actual,
-            });
-        }
+    if r.case_id != a.case_id {
+        out.push(Mismatch::Meta {
+            field: "case_id",
+            reference: r.case_id.clone(),
+            actual: a.case_id.clone(),
+        });
+    }
+    if r.variant != a.variant {
+        out.push(Mismatch::Meta {
+            field: "variant",
+            reference: r.variant.clone(),
+            actual: a.variant.clone(),
+        });
+    }
+    if !float_eq(r.viewport.width, a.viewport.width)
+        || !float_eq(r.viewport.height, a.viewport.height)
+    {
+        out.push(Mismatch::Meta {
+            field: "viewport",
+            reference: format!("{}x{}", r.viewport.width, r.viewport.height),
+            actual: format!("{}x{}", a.viewport.width, a.viewport.height),
+        });
+    }
+    if !float_eq(r.device_pixel_ratio, a.device_pixel_ratio) {
+        out.push(Mismatch::Meta {
+            field: "device_pixel_ratio",
+            reference: r.device_pixel_ratio.to_string(),
+            actual: a.device_pixel_ratio.to_string(),
+        });
     }
 }
 
 fn rect_close(a: &Rect, b: &Rect, tolerance: f64) -> bool {
-    (a.x - b.x).abs() <= tolerance
-        && (a.y - b.y).abs() <= tolerance
-        && (a.width - b.width).abs() <= tolerance
-        && (a.height - b.height).abs() <= tolerance
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return false;
+    }
+    let close =
+        |x: f64, y: f64| -> bool { x.is_finite() && y.is_finite() && (x - y).abs() <= tolerance };
+    close(a.x, b.x) && close(a.y, b.y) && close(a.width, b.width) && close(a.height, b.height)
 }
 
 fn rects_close(a: &[Rect], b: &[Rect], tolerance: f64) -> bool {
@@ -106,6 +166,12 @@ fn rects_close(a: &[Rect], b: &[Rect], tolerance: f64) -> bool {
 }
 
 fn compare_box(r: &BoxNode, a: &BoxNode, tolerance: f64, out: &mut Vec<Mismatch>) {
+    if r.path != a.path {
+        out.push(Mismatch::Path {
+            reference: r.path.clone(),
+            actual: a.path.clone(),
+        });
+    }
     if r.tag != a.tag {
         // 标签都对不上时子树比较只会产生噪音。
         out.push(Mismatch::Tag {
@@ -148,13 +214,15 @@ fn compare_texts(
     tolerance: f64,
     out: &mut Vec<Mismatch>,
 ) {
-    let r_idx: Vec<u32> = r.iter().map(|t| t.node_index).collect();
-    let a_idx: Vec<u32> = a.iter().map(|t| t.node_index).collect();
-    if r_idx != a_idx {
+    if r.len() != a.len()
+        || r.iter()
+            .zip(a)
+            .any(|(rt, at)| rt.node_index != at.node_index)
+    {
         out.push(Mismatch::TextNodes {
             path: path.to_owned(),
-            reference: r_idx,
-            actual: a_idx,
+            reference: r.iter().map(|t| t.node_index).collect(),
+            actual: a.iter().map(|t| t.node_index).collect(),
         });
         return;
     }
@@ -178,19 +246,27 @@ fn compare_clusters(
     tolerance: f64,
     out: &mut Vec<Mismatch>,
 ) {
-    let r_text: Vec<String> = r.iter().map(|c| c.text.clone()).collect();
-    let a_text: Vec<String> = a.iter().map(|c| c.text.clone()).collect();
-    if r_text != a_text {
+    if r.len() != a.len() || r.iter().zip(a).any(|(rc, ac)| rc.text != ac.text) {
         // 字素簇切分不同（UAX #29 实现差异）——位置逐个比已无意义。
         out.push(Mismatch::Clusters {
             path: path.to_owned(),
             node_index,
-            reference: r_text,
-            actual: a_text,
+            reference: r.iter().map(|c| c.text.clone()).collect(),
+            actual: a.iter().map(|c| c.text.clone()).collect(),
         });
         return;
     }
-    for (rc, ac) in r.iter().zip(a) {
+    for (index, (rc, ac)) in r.iter().zip(a).enumerate() {
+        if rc.offset != ac.offset {
+            out.push(Mismatch::ClusterOffset {
+                path: path.to_owned(),
+                node_index,
+                index,
+                text: rc.text.clone(),
+                reference: rc.offset,
+                actual: ac.offset,
+            });
+        }
         if !rects_close(&rc.rects, &ac.rects, tolerance) {
             out.push(Mismatch::ClusterRect {
                 path: path.to_owned(),
