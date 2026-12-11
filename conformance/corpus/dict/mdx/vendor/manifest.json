@@ -1,0 +1,10 @@
+{
+  "package": "jquery",
+  "version": "3.7.1",
+  "license": "MIT",
+  "license_file": "LICENSE.txt",
+  "file": "jquery-3.7.1.min.js",
+  "source": "https://code.jquery.com/jquery-3.7.1.min.js",
+  "sha256": "fc9a93dd241f6b045cbff0481cf4e1901becd0e12fb45166a8f17f95823f0b1a",
+  "notes": "Pinned unmodified upstream jQuery 3.7.1 minified build for offline dictionary MDX script conformance tests (Issue #20)."
+}
