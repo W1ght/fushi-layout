@@ -48,6 +48,17 @@
 | `corpus/dict/<格式>/` | 词典条目冒烟用例（MDX / Yomitan / DSL / StarDict，原创内容，含带脚本的 MDX 条目）；真实词典只在本机对照，见 [dictionaries.md](dictionaries.md) |
 | `corpus/fuzz/` | 按 CSS 子集随机生成的用例，失败的自动 delta 缩减后收进来：`fl-conformance fuzz run <工作目录> --engine-cmd <模板>` 串起「生成 → 参考端 `extract.mjs` 与被测端成对提取比对 → 失败自动缩减 → 按内容重推 `fl-features` 归档到 `corpus/fuzz/<文字>/`」；退出码约定见 `crates/fl_conformance/src/fuzz_run.rs` 与 `pair_run.rs` |
 
+## 本地词典对照
+
+真实词典受版权保护，不进语料。`fl-conformance local-dict <条目目录> --engine-cmd <模板> --name <词典名> --format <格式> [--sample N]`
+在本机抽样 N 个条目，对每个抽中的条目自己调用参考端 `extract.mjs`（`--case-root` 指向条目目录，条目原地渲染）与被测端并比对：
+
+- 条目目录放在仓库外，或放在已被 `.gitignore` 忽略的 `conformance/local-dict/`；工具拒绝 `conformance/corpus/` 下的条目目录。
+- 条目按 BOM / `<meta charset>` 解码（GBK、Shift_JIS、UTF-16 等）；解不出来的记为单条失败，继续跑。
+- 对外报告（stdout JSON、`--markdown-out`）只含通过数、差异类型计数、结构特征计数、匿名编号、大小分桶与差异的结构摘要，
+  按白名单脱敏，不含任何来自条目内容的字符串；抽中了哪些条目只写进本机清单 `*.local.json`（已忽略，勿公开）。
+- 参考端给不出可信答案（字体回退等）的条目单独计数，不计入通过率；命令崩溃等工具错误中止运行（退出码 2）。
+
 ## 守卫
 
 - **只升不降**：`conformance/ratchet.json` 每个「文字/特性」格子的通过数，CI 里下降即红。
