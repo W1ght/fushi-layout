@@ -13,10 +13,12 @@ name = "fl-engine"
 path = "src/main.rs"
 
 [dependencies]
+brotli-decompressor.workspace = true
 fl_tree = { path = "../fl_tree" }
 html5ever.workspace = true
 icu_properties.workspace = true
 icu_segmenter.workspace = true
+miniz_oxide.workspace = true
 rustybuzz.workspace = true
 serde.workspace = true
 serde_json.workspace = true

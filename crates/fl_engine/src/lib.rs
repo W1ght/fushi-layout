@@ -14,6 +14,7 @@ pub mod ruby;
 pub mod style;
 pub mod text;
 pub mod vertical_orientation;
+pub mod woff;
 
 use std::fs;
 use std::path::{Path, PathBuf};

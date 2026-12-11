@@ -2974,29 +2974,80 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     None
 }
 
-/// 从 `@font-face` 的 `src` 描述符中按顺序提取全部候选 `url(...)`（跳过 `local(...)`）。
+/// 从 `@font-face` 的 `src` 描述符中按顺序提取全部候选 `url(...)`：跳过 `local(...)`，并按
+/// CSS Fonts 4 §4.3.1 丢弃 `format()` 提示不受支持的条目（字体数据本身解不开时由调用方回退到下一个条目）。
 fn extract_src_urls(v: &str) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     for item in split_top_level(v, b',') {
         let trimmed = item.trim();
-        // 找到候选里的 `url(`（大小写不敏感）。
-        let bytes = trimmed.as_bytes();
-        let mut i: usize = 0;
-        while i + 4 <= bytes.len() {
-            if bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
-                let open = i + 4;
-                if let Some(rel_close) = find_matching_paren(&trimmed[open..]) {
-                    let raw_u = unquote(&trimmed[open..open + rel_close]);
-                    if !raw_u.is_empty() {
-                        urls.push(raw_u.to_owned());
-                    }
-                    break;
-                }
+        if let Some(fmt) = extract_top_level_func_arg(trimmed, b"format(") {
+            if !is_supported_font_format(fmt) {
+                continue;
             }
-            i += 1;
+        }
+        if let Some(raw_u) = extract_top_level_func_arg(trimmed, b"url(") {
+            let unq = unquote(raw_u);
+            if !unq.is_empty() {
+                urls.push(unq.to_owned());
+            }
         }
     }
     urls
+}
+
+fn is_supported_font_format(fmt: &str) -> bool {
+    matches!(
+        unquote(fmt).to_ascii_lowercase().as_str(),
+        "truetype"
+            | "opentype"
+            | "woff"
+            | "woff2"
+            | "collection"
+            | "truetype-variations"
+            | "opentype-variations"
+            | "woff-variations"
+            | "woff2-variations"
+    )
+}
+
+fn extract_top_level_func_arg<'a>(s: &'a str, func_prefix: &[u8]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let plen = func_prefix.len();
+    let mut i: usize = 0;
+    let mut quote: Option<u8> = None;
+    let mut paren: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if paren == 0
+            && i + plen <= bytes.len()
+            && bytes[i..i + plen].eq_ignore_ascii_case(func_prefix)
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-')
+        {
+            let open = i + plen;
+            if let Some(rel_close) = find_matching_paren(&s[open..]) {
+                return Some(&s[open..open + rel_close]);
+            }
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {

@@ -890,3 +890,80 @@ fn collect_html(dir: &Path, corpus: &Path, out: &mut Vec<String>) {
         }
     }
 }
+
+/// WOFF 1.0 / 2.0 解码：回归语料用到的 `assets/ahem.woff(2)` 还原后与锁定的 Ahem.ttf 逐字形一致
+/// （轮廓、advance、lsb 与未变换表逐字节相同；glyf / loca / hmtx 经 WOFF2 §5 逆变换重建）。
+#[test]
+#[ignore = "需要锁定字体（node conformance/fonts/fetch_fonts.mjs）；用 cargo test -- --ignored 运行"]
+fn woff_containers_decode_to_locked_ahem() {
+    use rustybuzz::ttf_parser::{Face, GlyphId, OutlineBuilder, Tag};
+
+    #[derive(Default)]
+    struct Path2d(Vec<String>);
+    impl OutlineBuilder for Path2d {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.push(format!("M{x},{y}"));
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.push(format!("L{x},{y}"));
+        }
+        fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+            self.0.push(format!("Q{x1},{y1},{x},{y}"));
+        }
+        fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+            self.0.push(format!("C{x1},{y1},{x2},{y2},{x},{y}"));
+        }
+        fn close(&mut self) {
+            self.0.push("Z".to_owned());
+        }
+    }
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ttf_path = manifest.join("../../conformance/fonts/files/Ahem.ttf");
+    let ttf = std::fs::read(&ttf_path)
+        .unwrap_or_else(|e| panic!("缺锁定字体 {}：{e}", ttf_path.display()));
+    let expected = Face::parse(&ttf, 0).expect("Ahem.ttf 应可解析");
+    for name in ["ahem.woff", "ahem.woff2"] {
+        let raw = std::fs::read(manifest.join("tests/corpus/assets").join(name)).unwrap();
+        let sfnt = fl_engine::woff::decode_font_container(raw).unwrap();
+        let actual = Face::parse(&sfnt, 0).unwrap_or_else(|e| panic!("{name} 还原后不可解析：{e}"));
+        assert_eq!(
+            expected.number_of_glyphs(),
+            actual.number_of_glyphs(),
+            "{name}"
+        );
+        for g in 0..expected.number_of_glyphs() {
+            let g = GlyphId(g);
+            assert_eq!(
+                expected.glyph_hor_advance(g),
+                actual.glyph_hor_advance(g),
+                "{name} {g:?}"
+            );
+            assert_eq!(
+                expected.glyph_hor_side_bearing(g),
+                actual.glyph_hor_side_bearing(g),
+                "{name} {g:?}"
+            );
+            let (mut pe, mut pa) = (Path2d::default(), Path2d::default());
+            assert_eq!(
+                expected.outline_glyph(g, &mut pe),
+                actual.outline_glyph(g, &mut pa),
+                "{name} {g:?}"
+            );
+            assert_eq!(pe.0, pa.0, "{name} {g:?}");
+        }
+        for rec in expected.raw_face().table_records {
+            let rebuilt = [b"glyf", b"loca", b"hmtx", b"head"]
+                .iter()
+                .any(|t| rec.tag == Tag::from_bytes(t));
+            if !rebuilt {
+                assert_eq!(
+                    expected.raw_face().table(rec.tag),
+                    actual.raw_face().table(rec.tag),
+                    "{name} {:?}",
+                    rec.tag
+                );
+            }
+        }
+    }
+}
