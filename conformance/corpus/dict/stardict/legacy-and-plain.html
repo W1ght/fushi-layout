@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-stardict/html,dict-stardict/plain-text,dict-stardict/xdxf,dict-stardict/pango-markup,dict-stardict/images,latin/line-break,han-simplified/horizontal">
+<title>StarDict HTML, plain text, XDXF and Pango markup</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+  color: #1f2328;
+}
+.sd-section {
+  border: 1px solid #d4dbe2;
+  border-radius: 5px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+}
+.sd-label {
+  display: inline-block;
+  font-size: 0.75em;
+  font-weight: 700;
+  color: #5b6673;
+  margin-bottom: 4px;
+}
+.sd-plain {
+  white-space: pre-wrap;
+  margin: 0;
+  font-family: var(--fl-font-latin);
+}
+.sd-zh {
+  font-family: var(--fl-font-han-simplified);
+}
+.xdxf-k {
+  font-weight: 700;
+  font-size: 1.15em;
+  color: #1c4e80;
+}
+.xdxf-tr {
+  color: #57606a;
+  margin-left: 6px;
+}
+.xdxf-dtrn {
+  display: block;
+  margin-top: 3px;
+}
+.xdxf-ex {
+  display: block;
+  margin-left: 12px;
+  color: #4f5b66;
+  font-style: italic;
+}
+.pango-hi {
+  background: #fff3b0;
+  color: #6b4e00;
+  text-decoration: underline;
+}
+.sd-thumb {
+  width: 24px;
+  height: 16px;
+  vertical-align: middle;
+  margin-left: 6px;
+}
+</style>
+</head>
+<body>
+<div class="sd-section">
+  <span class="sd-label">sametypesequence=m (plain text)</span>
+  <p class="sd-plain">beacon  /biːkən/
+  1. A guiding light placed on a hill or coast.
+  2. A radio transmitter emitting periodic signals.</p>
+</div>
+
+<div class="sd-section">
+  <span class="sd-label">sametypesequence=h (legacy HTML)</span>
+  <div>
+    <b>beacon</b> <font color="#7b2cbf" size="2"><i>n.</i></font>
+    <img class="sd-thumb" alt="signal" src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2016%27%3E%3Crect%20x%3D%271%27%20y%3D%271%27%20width%3D%2722%27%20height%3D%2714%27%20rx%3D%272%27%20fill%3D%27%237b2cbf%27%2F%3E%3C%2Fsvg%3E"><br>
+    <span class="sd-zh">灯塔；信标；烽火台。</span>
+  </div>
+</div>
+
+<div class="sd-section">
+  <span class="sd-label">sametypesequence=x (XDXF)</span>
+  <div>
+    <span class="xdxf-k">beacon</span><span class="xdxf-tr">/ˈbiː.kən/</span>
+    <span class="xdxf-dtrn">signal fire or coastal tower <span class="sd-zh">（航标灯）</span></span>
+    <span class="xdxf-ex">The harbor beacon blinked through the mist.</span>
+  </div>
+</div>
+
+<div class="sd-section">
+  <span class="sd-label">sametypesequence=g (Pango markup)</span>
+  <div>
+    <span class="pango-hi"><b>Warning signal</b></span> used by ships and aircraft along dark routes.
+  </div>
+</div>
+</body>
+</html>

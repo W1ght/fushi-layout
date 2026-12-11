@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-yomitan/structured-content,dict-yomitan/styles-css,dict-yomitan/ruby,dict-yomitan/pitch-accent,dict-yomitan/frequency-tags,dict-yomitan/images,japanese/ruby,japanese/horizontal">
+<title>Yomitan structured-content popup</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-japanese);
+  color: #1e242b;
+}
+.ym-popup {
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #ffffff;
+}
+.ym-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid #e5e9ef;
+  padding-bottom: 6px;
+}
+.ym-term {
+  font-size: 1.55em;
+  font-weight: 700;
+}
+.ym-term rt {
+  font-size: 0.48em;
+  font-weight: 400;
+  color: #57606a;
+}
+.ym-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+[data-sc-code="freq"] {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.75em;
+  background: #e8f3ee;
+  color: #1b5e3a;
+  font-family: var(--fl-font-latin);
+}
+[data-sc-code="pos"] {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 0.75em;
+  background: #eef2f8;
+  color: #24477a;
+}
+.ym-pitch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 0.92em;
+}
+.mora-high {
+  border-top: 2px solid #c93b2b;
+  padding-top: 1px;
+}
+.mora-drop {
+  border-top: 2px solid #c93b2b;
+  border-right: 2px solid #c93b2b;
+  padding: 1px 2px 0 0;
+}
+.mora-low {
+  padding-top: 3px;
+}
+.ym-senses {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+[data-sc-content="glossary"] {
+  margin: 4px 0;
+}
+[data-sc-content="example-sentence"] {
+  display: block;
+  margin-top: 3px;
+  padding-left: 8px;
+  border-left: 2px solid #b6c5d6;
+  color: #4b5563;
+  font-size: 0.92em;
+}
+[data-sc-content="gloss-en"] {
+  font-family: var(--fl-font-latin);
+  color: #374151;
+}
+.ym-conj {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 6px;
+  font-size: 0.88em;
+}
+.ym-conj th,
+.ym-conj td {
+  border: 1px solid #d8dee4;
+  padding: 3px 6px;
+  text-align: left;
+}
+.ym-conj th {
+  background: #f6f8fa;
+}
+details {
+  margin-top: 8px;
+}
+summary {
+  cursor: pointer;
+  color: #1f4f82;
+  font-size: 0.9em;
+}
+.ym-icon {
+  width: 14px;
+  height: 14px;
+  vertical-align: middle;
+}
+</style>
+</head>
+<body>
+<section class="ym-popup" data-sc-content="entry">
+  <div class="ym-head">
+    <span class="ym-term"><ruby>風<rt>かぜ</rt>車<rt>ぐるま</rt></ruby></span>
+    <img class="ym-icon" alt="badge" src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2016%2016%27%3E%3Ccircle%20cx%3D%278%27%20cy%3D%278%27%20r%3D%276%27%20fill%3D%27%231b5e3a%27%2F%3E%3C%2Fsvg%3E">
+    <div class="ym-tags">
+      <span data-sc-code="pos">名詞</span>
+      <span data-sc-code="freq">JPDB #4120</span>
+      <span data-sc-code="freq">BCCWJ #3890</span>
+    </div>
+  </div>
+  <div class="ym-pitch" data-sc-content="pitch-accent-list">
+    <span>アクセント：</span>
+    <span><span class="mora-low">か</span><span class="mora-high">ぜ</span><span class="mora-drop">ぐ</span><span class="mora-low">るま</span>［3］</span>
+    <svg width="54" height="18" viewBox="0 0 54 18" aria-hidden="true">
+      <polyline points="4,14 16,4 28,4 40,14 50,14" fill="none" stroke="#c93b2b" stroke-width="2"></polyline>
+      <circle cx="4" cy="14" r="2.5" fill="#c93b2b"></circle>
+      <circle cx="16" cy="4" r="2.5" fill="#c93b2b"></circle>
+      <circle cx="28" cy="4" r="2.5" fill="#c93b2b"></circle>
+      <circle cx="40" cy="14" r="2.5" fill="#ffffff" stroke="#c93b2b" stroke-width="1.5"></circle>
+    </svg>
+  </div>
+  <ol class="ym-senses">
+    <li data-sc-content="glossary">
+      風の力で羽根を回す装置。<span data-sc-content="gloss-en">windmill; pinwheel.</span>
+      <span data-sc-content="example-sentence"><ruby>丘<rt>おか</rt></ruby>の上に白い風車がゆっくり回っている。</span>
+    </li>
+    <li data-sc-content="glossary">
+      紙や竹で作る玩具。<span data-sc-content="gloss-en">paper pinwheel toy.</span>
+    </li>
+  </ol>
+  <details open>
+    <summary>関連表現・語形</summary>
+    <table class="ym-conj">
+      <thead>
+        <tr><th>種別</th><th>表記</th><th>読み</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>和語</td><td>風車</td><td>かざぐるま</td></tr>
+        <tr><td>漢語</td><td>風車</td><td>ふうしゃ</td></tr>
+      </tbody>
+    </table>
+  </details>
+</section>
+</body>
+</html>
