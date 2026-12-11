@@ -113,16 +113,20 @@ fn ruby_space_around_overhang_and_rt_cross_axis_metrics() {
         typo_descent: 0.0,
     };
     assert_eq!(
-        horizontal_rt_vertical_span(104.0, base_m, rt_m, false),
+        horizontal_rt_vertical_span(104.0, base_m, rt_m, false, false),
         (98.0, 11.0)
     );
     assert_eq!(
-        horizontal_rt_vertical_span(104.0, base_m, rt_m, true),
+        horizontal_rt_vertical_span(104.0, base_m, rt_m, true, false),
         (107.0, 0.0)
     );
     assert_eq!(
-        vertical_rl_rt_horizontal_span(256.0, 24.0, 16.0, 8.0, rt_m, false),
+        vertical_rl_rt_horizontal_span(256.0, 24.0, 16.0, 8.0, rt_m, false, false),
         (274.5, 11.0)
+    );
+    assert_eq!(
+        vertical_rl_rt_horizontal_span(256.0, 24.0, 16.0, 8.0, rt_m, false, true),
+        (250.5, 11.0)
     );
 }
 

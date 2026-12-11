@@ -49,6 +49,20 @@ pub enum TextTransform {
     None,
     Uppercase,
     Lowercase,
+    Capitalize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowWrap {
+    Normal,
+    BreakWord,
+    Anywhere,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RubyPosition {
+    Over,
+    Under,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,9 +118,12 @@ pub struct ComputedStyle {
     pub font_weight: u16,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
+    pub text_align_last: Option<TextAlign>,
     pub text_transform: TextTransform,
     pub word_break: WordBreak,
+    pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreak,
+    pub ruby_position: RubyPosition,
     pub text_combine_upright: TextCombineUpright,
     pub text_spacing_trim: TextSpacingTrim,
     pub text_emphasis: Option<String>,
@@ -137,9 +154,12 @@ impl ComputedStyle {
             font_weight: 400,
             line_height: base_line_height,
             text_align: TextAlign::Start,
+            text_align_last: None,
             text_transform: TextTransform::None,
             word_break: WordBreak::Normal,
+            overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreak::Auto,
+            ruby_position: RubyPosition::Over,
             text_combine_upright: TextCombineUpright::None,
             text_spacing_trim: TextSpacingTrim::Normal,
             text_emphasis: None,
@@ -170,9 +190,12 @@ impl ComputedStyle {
             font_weight: parent.font_weight,
             line_height: parent.line_height,
             text_align: parent.text_align,
+            text_align_last: parent.text_align_last,
             text_transform: parent.text_transform,
             word_break: parent.word_break,
+            overflow_wrap: parent.overflow_wrap,
             line_break: parent.line_break,
+            ruby_position: parent.ruby_position,
             text_combine_upright: parent.text_combine_upright,
             text_spacing_trim: parent.text_spacing_trim,
             text_emphasis: parent.text_emphasis.clone(),
@@ -489,6 +512,17 @@ impl StyleEngine {
             }
         }
 
+        // 对齐 Blink `LayoutUnit(float)`：盒模型外边距/内边距/边框宽度按 1/64 CSS px 截断量化。
+        for edge in &mut style.margin {
+            *edge = (*edge * 64.0).trunc() / 64.0;
+        }
+        for edge in &mut style.padding {
+            *edge = (*edge * 64.0).trunc() / 64.0;
+        }
+        for edge in &mut style.border_width {
+            *edge = (*edge * 64.0).trunc() / 64.0;
+        }
+
         out.insert(id, style.clone());
         for &child in &dom.node(id).children {
             if matches!(dom.node(child).kind, NodeKind::Element { .. }) {
@@ -569,21 +603,23 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
             }
         }
         "text-align" => {
-            style.text_align = match val.to_ascii_lowercase().as_str() {
-                "start" => TextAlign::Start,
-                "end" => TextAlign::End,
-                "left" => TextAlign::Left,
-                "right" => TextAlign::Right,
-                "center" => TextAlign::Center,
-                "justify" => TextAlign::Justify,
-                _ => style.text_align,
-            };
+            if let Some(a) = parse_text_align(val) {
+                style.text_align = a;
+            }
+        }
+        "text-align-last" => {
+            if val.eq_ignore_ascii_case("auto") {
+                style.text_align_last = None;
+            } else if let Some(a) = parse_text_align(val) {
+                style.text_align_last = Some(a);
+            }
         }
         "text-transform" => {
             style.text_transform = match val.to_ascii_lowercase().as_str() {
                 "none" => TextTransform::None,
                 "uppercase" => TextTransform::Uppercase,
                 "lowercase" => TextTransform::Lowercase,
+                "capitalize" => TextTransform::Capitalize,
                 _ => style.text_transform,
             };
         }
@@ -594,6 +630,22 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 "break-all" => WordBreak::BreakAll,
                 _ => style.word_break,
             };
+        }
+        "overflow-wrap" | "word-wrap" => {
+            style.overflow_wrap = match val.to_ascii_lowercase().as_str() {
+                "normal" => OverflowWrap::Normal,
+                "break-word" => OverflowWrap::BreakWord,
+                "anywhere" => OverflowWrap::Anywhere,
+                _ => style.overflow_wrap,
+            };
+        }
+        "ruby-position" => {
+            let lower = val.to_ascii_lowercase();
+            if lower.contains("under") {
+                style.ruby_position = RubyPosition::Under;
+            } else if lower.contains("over") {
+                style.ruby_position = RubyPosition::Over;
+            }
         }
         "line-break" => {
             style.line_break = match val.to_ascii_lowercase().as_str() {
@@ -783,12 +835,39 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 }
             }
         }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let side = match key {
+                "border-top" => 0,
+                "border-right" => 1,
+                "border-bottom" => 2,
+                _ => 3,
+            };
+            for token in val.split_ascii_whitespace() {
+                if let Some(px) = parse_length_px(token, em, root_fs) {
+                    style.border_width[side] = px;
+                } else if let Some(c) = parse_color(token) {
+                    style.border_color = c;
+                }
+            }
+        }
         "gap" => {
             if let Some(px) = parse_length_px(val, em, root_fs) {
                 style.gap = px;
             }
         }
         _ => {}
+    }
+}
+
+fn parse_text_align(val: &str) -> Option<TextAlign> {
+    match val.to_ascii_lowercase().as_str() {
+        "start" => Some(TextAlign::Start),
+        "end" => Some(TextAlign::End),
+        "left" => Some(TextAlign::Left),
+        "right" => Some(TextAlign::Right),
+        "center" => Some(TextAlign::Center),
+        "justify" => Some(TextAlign::Justify),
+        _ => None,
     }
 }
 

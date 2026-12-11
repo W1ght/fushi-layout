@@ -92,7 +92,23 @@ pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&
                 text.to_lowercase()
             }
         }
+        TextTransform::Capitalize => text.to_owned(),
     }
+}
+
+/// 在整段收集完成后，按词首规则处理 `text-transform: capitalize`。
+pub fn capitalize_cluster(text: &str, prev_was_alnum: bool, lang: Option<&str>) -> String {
+    if prev_was_alnum {
+        return text.to_owned();
+    }
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let head = apply_text_transform(&first.to_string(), TextTransform::Uppercase, lang);
+    let mut out = head;
+    out.push_str(chars.as_str());
+    out
 }
 
 /// 使用 ICU4X（含 ICU 泰文词典数据）计算逻辑文本中所有允许断行的字节边界集合。
@@ -176,6 +192,7 @@ enum HanPunctType {
     Open,
     Close,
     Dot,
+    Colon,
 }
 
 fn classify_han_punct(ch: char, font: &LoadedFont) -> HanPunctType {
@@ -187,6 +204,7 @@ fn classify_han_punct(ch: char, font: &LoadedFont) -> HanPunctType {
             HanPunctType::Close
         }
         '、' | '。' | '，' | '．' => HanPunctType::Dot,
+        '：' | '；' => HanPunctType::Colon,
         _ => return HanPunctType::Other,
     };
     // 仅对字体中真正为全宽字形的标点启用 CJK 挤压（避免拉丁字体比例弯引号被误挤）。
@@ -197,8 +215,11 @@ fn classify_han_punct(ch: char, font: &LoadedFont) -> HanPunctType {
     }
 }
 
-fn is_close_or_dot(t: HanPunctType) -> bool {
-    matches!(t, HanPunctType::Close | HanPunctType::Dot)
+fn is_close_dot_or_colon(t: HanPunctType) -> bool {
+    matches!(
+        t,
+        HanPunctType::Close | HanPunctType::Dot | HanPunctType::Colon
+    )
 }
 
 /// 为行内 CJK 标点计算 Blink `HanKerning`（CSS Text 4 `text-spacing-trim: normal`）对应的
@@ -236,8 +257,8 @@ fn compute_han_kerning_features(
         };
         let should_trim = match cur {
             HanPunctType::Open => prev_t != HanPunctType::Other,
-            HanPunctType::Close | HanPunctType::Dot => is_close_or_dot(next_t),
-            HanPunctType::Other => false,
+            HanPunctType::Close | HanPunctType::Dot => is_close_dot_or_colon(next_t),
+            HanPunctType::Colon | HanPunctType::Other => false,
         };
         if should_trim {
             features.push(Feature::new(tag, 1, bs..be));
@@ -282,6 +303,11 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
     }
 
     let mut features: Vec<Feature> = Vec::new();
+    // CSS Text 3 §8.2：非零 letter-spacing 禁用可选连字（liga / clig）。
+    if opts.letter_spacing.abs() > 1e-6 {
+        features.push(Feature::new(Tag::from_bytes(b"liga"), 0, ..));
+        features.push(Feature::new(Tag::from_bytes(b"clig"), 0, ..));
+    }
     if opts.han_kerning {
         features.extend(compute_han_kerning_features(
             text,

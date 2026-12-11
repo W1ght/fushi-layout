@@ -21,13 +21,13 @@ use crate::ruby::{
     shape_text_combine, vertical_rl_rt_horizontal_span,
 };
 use crate::style::{
-    ComputedStyle, Direction, Display, LengthOrAuto, LineHeight, TextAlign, TextCombineUpright,
-    TextSpacingTrim, WritingMode,
+    ComputedStyle, Direction, Display, LengthOrAuto, LineHeight, OverflowWrap, RubyPosition,
+    TextAlign, TextCombineUpright, TextSpacingTrim, TextTransform, WritingMode,
 };
 use crate::text::{
-    apply_text_transform, bidi_visual_runs, ceil_layout_unit, floor_layout_unit,
-    is_vertical_upright, line_break_opportunities, pick_font_for_cluster, segment_graphemes,
-    shape_run, snap_layout_unit, GraphemeSlice, ShapeOptions,
+    apply_text_transform, bidi_visual_runs, capitalize_cluster, ceil_layout_unit,
+    floor_layout_unit, is_vertical_upright, line_break_opportunities, pick_font_for_cluster,
+    segment_graphemes, shape_run, snap_layout_unit, GraphemeSlice, ShapeOptions,
 };
 
 /// 不导出文本字素簇的标签集合（与 `crates/fl_tree` 和 `extract.mjs` 保持一致）。
@@ -1043,19 +1043,38 @@ impl<'a> LayoutContext<'a> {
                 idx = next_idx;
             }
 
-            // 若整段第一个可断点就超宽，把该完整不可断词放入本行。
+            // 若整段第一个可断点就超宽：在 `overflow-wrap: break-word / anywhere` 下于词内按字素簇截断，
+            // 否则将完整不可断词放入本行避免死循环。
             if best_end == line_start + 1 && best_end < items.len() {
                 let is_legal = break_bytes.contains(&items[best_end - 1].buf_end)
                     || items[best_end - 1].is_soft_hyphen();
                 if !is_legal {
-                    let mut forced = best_end;
-                    while forced < items.len()
-                        && !break_bytes.contains(&items[forced - 1].buf_end)
-                        && !items[forced - 1].is_soft_hyphen()
-                    {
-                        forced += 1;
+                    let allow_midword = matches!(
+                        container_style.overflow_wrap,
+                        OverflowWrap::BreakWord | OverflowWrap::Anywhere
+                    );
+                    if allow_midword {
+                        let mut fit_end = line_start + 1;
+                        while fit_end < items.len() {
+                            let w = self
+                                .measure_line_inline_size(&items[line_start..=fit_end], vertical);
+                            if w <= max_inline_size + (1.0 / 64.0) {
+                                fit_end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        best_end = fit_end;
+                    } else {
+                        let mut forced = best_end;
+                        while forced < items.len()
+                            && !break_bytes.contains(&items[forced - 1].buf_end)
+                            && !items[forced - 1].is_soft_hyphen()
+                        {
+                            forced += 1;
+                        }
+                        best_end = forced;
                     }
-                    best_end = forced;
                 }
             }
 
@@ -1245,11 +1264,13 @@ impl<'a> LayoutContext<'a> {
                         }
                         *prev_was_space = false;
                         let is_shy = slice.text == "\u{00AD}";
-                        let transformed = apply_text_transform(
-                            &slice.text,
-                            style.text_transform,
-                            lang.as_deref(),
-                        );
+                        let prev_was_alnum =
+                            buf.chars().next_back().is_some_and(char::is_alphanumeric);
+                        let transformed = if style.text_transform == TextTransform::Capitalize {
+                            capitalize_cluster(&slice.text, prev_was_alnum, lang.as_deref())
+                        } else {
+                            apply_text_transform(&slice.text, style.text_transform, lang.as_deref())
+                        };
                         let buf_start = buf.len();
                         if !is_shy {
                             buf.push_str(&transformed);
@@ -1779,12 +1800,17 @@ impl<'a> LayoutContext<'a> {
             }
         }
 
-        // 4. 计算水平对齐起始 x 与两端对齐额外词距。
-        let extra_space_per_gap = if container_style.text_align == TextAlign::Justify
-            && !is_last_line
-            && space_count > 0
-            && max_width > line_width
-        {
+        // 4. 计算水平对齐起始 x 与两端对齐额外词距（支持 `text-align-last`）。
+        let effective_align = if is_last_line {
+            container_style
+                .text_align_last
+                .unwrap_or(container_style.text_align)
+        } else {
+            container_style.text_align
+        };
+        let should_justify = effective_align == TextAlign::Justify
+            && (!is_last_line || container_style.text_align_last == Some(TextAlign::Justify));
+        let extra_space_per_gap = if should_justify && space_count > 0 && max_width > line_width {
             (max_width - line_width) / (space_count as f64)
         } else {
             0.0
@@ -1794,7 +1820,7 @@ impl<'a> LayoutContext<'a> {
             origin_x,
             max_width,
             aligned_width,
-            container_style.text_align,
+            effective_align,
             container_style.direction,
         );
 
@@ -2036,11 +2062,13 @@ impl<'a> LayoutContext<'a> {
         if let Some(rt_id) = rt_elem {
             let rt_style = self.style(*rt_id).clone();
             let rt_metrics = self.resolve_font_metrics(&rt_style);
+            let under = self.style(*ruby_elem).ruby_position == RubyPosition::Under;
             let (rt_y, rt_h) = horizontal_rt_vertical_span(
                 text_top_y,
                 base_metrics,
                 rt_metrics,
                 rt_items.is_empty(),
+                under,
             );
             let rt_y = snap_layout_unit(rt_y);
             let rt_h = snap_layout_unit(rt_h);
@@ -2397,6 +2425,7 @@ impl<'a> LayoutContext<'a> {
         if let Some(rt_id) = rt_elem {
             let rt_style = self.style(*rt_id).clone();
             let rt_metrics = self.resolve_font_metrics(&rt_style);
+            let under = self.style(*ruby_elem).ruby_position == RubyPosition::Under;
             let (rt_x, rt_w) = vertical_rl_rt_horizontal_span(
                 text_x,
                 box_w,
@@ -2404,6 +2433,7 @@ impl<'a> LayoutContext<'a> {
                 rt_style.font_size,
                 rt_metrics,
                 rt_items.is_empty(),
+                under,
             );
             let rt_x = snap_layout_unit(rt_x);
             let rt_w = snap_layout_unit(rt_w);

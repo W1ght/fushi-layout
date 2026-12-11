@@ -82,17 +82,27 @@ pub fn horizontal_rt_vertical_span(
     base_metrics: FontMetrics,
     rt_metrics: FontMetrics,
     rt_is_empty: bool,
+    under: bool,
 ) -> (f64, f64) {
-    let base_em_top = base_text_top_y + (base_metrics.ascent - base_metrics.typo_ascent);
-    let rt_top = base_em_top - rt_metrics.line_height_normal;
-    if rt_is_empty {
-        (rt_top + rt_metrics.ascent, 0.0)
+    if under {
+        let base_em_bottom = base_text_top_y + base_metrics.ascent + base_metrics.typo_descent;
+        if rt_is_empty {
+            (base_em_bottom + rt_metrics.ascent, 0.0)
+        } else {
+            (base_em_bottom, rt_metrics.line_height_normal)
+        }
     } else {
-        (rt_top, rt_metrics.line_height_normal)
+        let base_em_top = base_text_top_y + (base_metrics.ascent - base_metrics.typo_ascent);
+        let rt_top = base_em_top - rt_metrics.line_height_normal;
+        if rt_is_empty {
+            (rt_top + rt_metrics.ascent, 0.0)
+        } else {
+            (rt_top, rt_metrics.line_height_normal)
+        }
     }
 }
 
-/// 计算 `vertical-rl` 排版下 `<rt>` 盒子的左边缘 `x` 坐标与宽度（位于基文右侧）。
+/// 计算 `vertical-rl` 排版下 `<rt>` 盒子的左边缘 `x` 坐标与宽度（over 位于右侧，under 位于左侧）。
 pub fn vertical_rl_rt_horizontal_span(
     base_col_x: f64,
     base_font_box_width: f64,
@@ -100,19 +110,33 @@ pub fn vertical_rl_rt_horizontal_span(
     rt_font_size: f64,
     rt_metrics: FontMetrics,
     rt_is_empty: bool,
+    under: bool,
 ) -> (f64, f64) {
     // Blink `FontMetrics` 中央基线（`kCentralBaseline`）：em-box 上半向下取整、下半向上取整。
     let central_x = base_col_x + base_font_box_width / 2.0;
-    let base_em_over = (base_font_size / 2.0).floor();
-    let base_over_edge = central_x + base_em_over;
     let rt_width = rt_metrics.line_height_normal;
-    let rt_em_under = (rt_font_size / 2.0).ceil();
-    let rt_under_leading = rt_width / 2.0 - rt_em_under;
-    let rt_x = base_over_edge - rt_under_leading;
-    if rt_is_empty {
-        (rt_x + rt_width / 2.0, 0.0)
+    if under {
+        let base_em_under = (base_font_size / 2.0).ceil();
+        let base_under_edge = central_x - base_em_under;
+        let rt_em_over = (rt_font_size / 2.0).floor();
+        let rt_over_leading = rt_width / 2.0 - rt_em_over;
+        let rt_x = base_under_edge + rt_over_leading - rt_width;
+        if rt_is_empty {
+            (rt_x + rt_width / 2.0, 0.0)
+        } else {
+            (rt_x, rt_width)
+        }
     } else {
-        (rt_x, rt_width)
+        let base_em_over = (base_font_size / 2.0).floor();
+        let base_over_edge = central_x + base_em_over;
+        let rt_em_under = (rt_font_size / 2.0).ceil();
+        let rt_under_leading = rt_width / 2.0 - rt_em_under;
+        let rt_x = base_over_edge - rt_under_leading;
+        if rt_is_empty {
+            (rt_x + rt_width / 2.0, 0.0)
+        } else {
+            (rt_x, rt_width)
+        }
     }
 }
 
