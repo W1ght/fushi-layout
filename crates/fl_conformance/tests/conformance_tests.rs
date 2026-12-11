@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use fl_conformance::{coverage, diff, ratchet};
+use fl_conformance::{coverage, dictionaries, diff, ratchet};
 use fl_tree::{BoxNode, Cluster, DumpMeta, LayoutDump, Rect, Size, TextRun, SCHEMA};
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -260,9 +260,9 @@ features = ["line-break"]
 "#,
     )
     .unwrap();
-    // 与词典登记源（dictionaries.toml）同形：未知字段（name / content / targets）忽略。
-    let dict_cells = coverage::dictionary_cells(
-        r#"
+    let dict_cells = dictionaries::registered_cells(
+        &dictionaries::parse(
+            r#"
 [formats.mdx]
 name = "MDict"
 content = "html"
@@ -273,8 +273,9 @@ name = "Some MDX"
 format = "mdx"
 needs = ["scripts"]
 "#,
-    )
-    .unwrap();
+        )
+        .unwrap(),
+    );
     assert!(dict_cells.contains("dict-mdx/scripts"));
     assert!(dict_cells.contains("dict-mdx/ruby"));
 
@@ -297,7 +298,7 @@ needs = ["scripts"]
     let errors = coverage::check(&scripts, &locales, &r, |_| true);
     assert_eq!(errors.len(), 2, "{errors:?}");
 
-    assert!(coverage::dictionary_cells("formats = 1").is_err());
+    assert!(dictionaries::parse("formats = 1").is_err());
 }
 
 #[test]

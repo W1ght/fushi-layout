@@ -6,7 +6,7 @@
 //! 2. 界面语言用到的文字必须是 T0；
 //! 3. 每个 T0 文字在 `conformance/corpus/smoke/<文字>/` 下至少有一个 `.html` 冒烟用例；
 //! 4. 每个 T0 文字的每个特性在 `conformance/ratchet.json` 里都有守卫格子，且不存在未登记的孤儿格子
-//!    （`dict-<格式>/<能力>` 格子的登记源是 `dictionaries.toml`，见 [`dictionary_cells`]）；
+//!    （`dict-<格式>/<能力>` 格子的登记源是 `dictionaries.toml`，见 [`crate::dictionaries::registered_cells`]）；
 //! 5. 锁定字体清单、矩阵配置与分歧裁定表结构合法且与文字登记源一致。
 //!
 //! 新增界面语言、新增文字或特性而没接上语料 / 守卫 / 锁定字体，CI 就红。
@@ -37,42 +37,6 @@ pub struct Script {
     /// GitHub 账号；空表示还没人认领，欢迎认领。
     #[serde(default)]
     pub owners: Vec<String>,
-}
-
-/// 词典格式登记源 `dictionaries.toml` 中覆盖守卫需要的最小子集（只读 `[formats.<id>].capabilities`）。
-///
-/// 完整结构与守卫由词典登记源本身负责；这里只用它确认 `ratchet.json` 里的
-/// `dict-<格式>/<能力>` 格子有登记来源，未知字段一律忽略，与完整格式兼容。
-#[derive(Debug, Deserialize)]
-pub struct DictionaryRegistry {
-    #[serde(default)]
-    pub formats: BTreeMap<String, DictionaryFormat>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DictionaryFormat {
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-}
-
-/// 词典格子键：`dict-<格式>/<能力>`（与 ratchet 格子命名一致）。
-pub fn dictionary_cell_key(format: &str, capability: &str) -> String {
-    format!("dict-{format}/{capability}")
-}
-
-/// 从 `dictionaries.toml` 源文本求出全部已登记的词典格子键。
-pub fn dictionary_cells(dictionaries_toml: &str) -> Result<BTreeSet<String>, String> {
-    let registry: DictionaryRegistry = toml::from_str(dictionaries_toml)
-        .map_err(|e| format!("dictionaries.toml 无法解析：{e}"))?;
-    Ok(registry
-        .formats
-        .iter()
-        .flat_map(|(format, f)| {
-            f.capabilities
-                .iter()
-                .map(move |c| dictionary_cell_key(format, c))
-        })
-        .collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,7 +107,8 @@ pub fn check_dir(conformance_dir: &Path) -> Result<Vec<String>, String> {
     Ok(errors)
 }
 
-/// 只检查文字登记源（`scripts.toml` / `ui_locales.txt`）。
+/// 只检查文字登记源（`scripts.toml` / `ui_locales.txt`）及其配套的字体、矩阵、分歧裁定表；
+/// 词典格式守卫不在这里跑，`dictionaries.toml` 只用来认可 `ratchet.json` 里的 `dict-*` 格子。
 pub fn check_scripts_dir(conformance_dir: &Path) -> Result<Vec<String>, String> {
     let read = |name: &str| -> Result<String, String> {
         fs::read_to_string(conformance_dir.join(name)).map_err(|e| format!("读不到 {name}：{e}"))
@@ -176,13 +141,10 @@ pub fn check_scripts_dir(conformance_dir: &Path) -> Result<Vec<String>, String> 
             .unwrap_or(false)
     };
 
-    // 词典登记源可选：不存在时任何 dict-* 格子都没有登记来源，照常判孤儿。
-    let dictionaries_path = conformance_dir.join("dictionaries.toml");
-    let dict_cells = if dictionaries_path.exists() {
-        dictionary_cells(&read("dictionaries.toml")?)?
-    } else {
-        BTreeSet::new()
-    };
+    // dict-<格式>/<能力> 格子的登记源是 dictionaries.toml。
+    let dict_cells = crate::dictionaries::registered_cells(&crate::dictionaries::parse(&read(
+        "dictionaries.toml",
+    )?)?);
 
     let mut errors =
         check_with_registered_cells(&scripts, &ui_locales, &ratchet, has_smoke, &dict_cells);
@@ -202,7 +164,7 @@ pub fn check(
     check_with_registered_cells(scripts, ui_locales, ratchet, has_smoke, &BTreeSet::new())
 }
 
-/// 同 [`check`]，另外把 `other_registered` 里的格子（如 [`dictionary_cells`] 求出的
+/// 同 [`check`]，另外把 `other_registered` 里的格子（如 [`crate::dictionaries::registered_cells`] 求出的
 /// `dict-<格式>/<能力>`）视为已在其他登记源登记，不判孤儿。
 pub fn check_with_registered_cells(
     scripts: &ScriptsFile,

@@ -8,7 +8,7 @@
 //!
 //! Fushi 新增导入格式、或格式新增能力而没接上语料 / 守卫，CI 就红。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -48,13 +48,28 @@ pub fn cell_key(format: &str, capability: &str) -> String {
     format!("dict-{format}/{capability}")
 }
 
+/// 解析 `dictionaries.toml` 源文本。
+pub fn parse(src: &str) -> Result<DictionariesFile, String> {
+    toml::from_str(src).map_err(|e| format!("dictionaries.toml 无法解析：{e}"))
+}
+
+/// 登记源里每个格式每项能力对应的守卫格子键（见 [`cell_key`]）。
+///
+/// 文字覆盖守卫（[`crate::coverage`]）据此认可 `ratchet.json` 里的 `dict-*` 格子不是孤儿。
+pub fn registered_cells(dicts: &DictionariesFile) -> BTreeSet<String> {
+    dicts
+        .formats
+        .iter()
+        .flat_map(|(format, f)| f.capabilities.iter().map(move |c| cell_key(format, c)))
+        .collect()
+}
+
 /// 读取 `<conformance_dir>` 下的词典登记源并检查；返回全部问题，空表示通过。
 pub fn check_dir(conformance_dir: &Path) -> Result<Vec<String>, String> {
     let read = |name: &str| -> Result<String, String> {
         fs::read_to_string(conformance_dir.join(name)).map_err(|e| format!("读不到 {name}：{e}"))
     };
-    let dicts: DictionariesFile = toml::from_str(&read("dictionaries.toml")?)
-        .map_err(|e| format!("dictionaries.toml 无法解析：{e}"))?;
+    let dicts = parse(&read("dictionaries.toml")?)?;
     let fushi_formats: Vec<String> = read("dict_formats.txt")?
         .lines()
         .map(str::trim)
