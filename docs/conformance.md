@@ -23,6 +23,27 @@
 
 比对：`cargo run -p fl_conformance -- diff <参考.json> <被测.json>`，输出全部不一致（JSON），退出码 0 = 通过。
 
+## L2 像素比对
+
+实现：`crates/fl_conformance/src/pixel.rs`；命令 `cargo run -p fl_conformance -- pixel-diff <参考.png> <被测.png> --layout <参考.json> [--diff-out <差异.png>] [--mask-out <掩码.png>]`，退出码 0 = 通过。
+
+判据（已于 2026-12-11 由 W1ght 裁定）：
+
+1. **字形边缘掩码**：把 L1 转储里全部字素簇矩形按 `device_pixel_ratio` 换算为物理像素，向外扩展 `L2_AA_RADIUS` 作为候选区；候选区内参考图在该像素 `L2_AA_RADIUS` 邻域里出现两种以上颜色的，记为边缘。候选区外、邻域只有一种颜色的像素（空白、平色背景、粗笔画纯色内部）都不在掩码内。
+2. **掩码外**：逐像素零差异。
+3. **掩码内**：只放行「抗锯齿能解释」的差异——存在参考图邻域里的两种颜色 `c0`、`c1`，使参考像素与被测像素都落在 `c0 → c1` 混合线段上（逐通道残差 ≤ `L2_BLEND_QUANT_TOLERANCE`），且两者覆盖率之差 ≤ `L2_MAX_COVERAGE_DELTA`。颜色错误、缺字、缺装饰线即使整条落在掩码里也判失败；三色以上交界的像素只能完全相等。
+4. 两张截图都必须与转储是同一用例、同一矩阵组合，否则直接报错（防止掩码静默错位）。
+
+容差只有 `pixel.rs` 里的三个常量，是唯一来源，命令行不提供覆盖入口：
+
+| 常量 | 值 | 含义 |
+|---|---|---|
+| `L2_AA_RADIUS` | `1`（物理像素，切比雪夫距离） | 抗锯齿邻域半径；参考图 3×3 邻域只有一种颜色的像素不可能是过渡带 |
+| `L2_MAX_COVERAGE_DELTA` | `0.5` | 同一像素两端覆盖率之差上限；超过意味着墨迹移动或缺失半个像素以上 |
+| `L2_BLEND_QUANT_TOLERANCE` | `2.0`（0–255 级，每通道） | 两端各自把混合色舍入到 8 位，每端最多 ±1 级 |
+
+修改任一常量或判据都是容差变更，按 [GOVERNANCE.md](../GOVERNANCE.md) 走。L3 用 `--exact`，要求全部像素完全相等。
+
 ## 参考端
 
 `conformance/reference/extract.mjs`：只用 Node 内置模块，直连 Chrome DevTools Protocol 驱动无头 Chromium（Chrome / Edge），输出 L1 JSON 和 L2 PNG。
