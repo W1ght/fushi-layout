@@ -1,0 +1,385 @@
+// Fushi 宿主对照 · 参考端与引擎：
+// 1. 对每个宿主的快照目录跑参考端 extract.mjs（同一视口 / DPR / 字号 / 行高矩阵），得参考 L1；
+// 2. 快照保真：参考 L1（快照渲染）与 snapshot 步骤记下的原宿主页面 L1 逐项比对，必须 0 差异；
+// 3. 引擎基线：fl-engine 渲染快照（--matrix-injection layer，与 main 提取器一致；断字数据取参考端
+//    Chromium 自带的 hyphen-data），fl-conformance diff 比对参考 L1。
+// 结果写 <work>/results.local.json（本机文件，含 case 编号；对外报告由 report.mjs 脱敏汇总）。
+
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { Cdp, launch, resolveCaseId } from '../../reference/extract.mjs';
+import { contentDiff, contentRoots, findCause } from './classify.mjs';
+import { resolveExecutable } from './proc.mjs';
+import { HOSTS, MATRIX, loadJobs, variantOf } from './snapshot.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repo = resolve(here, '..', '..', '..');
+
+/**
+ * @typedef {{ kind: string, path?: string, index?: number, node_index?: number, field?: string }} SlimMismatch
+ * @typedef {{
+ *   id: string, host: string, format: string,
+ *   snapshot: boolean, reference: boolean, referenceError?: string, referenceFallbackFonts?: string[],
+ *   fidelity: 'exact' | 'table-rowgroup' | 'mismatch' | null, fidelityKinds: Record<string, number>,
+ *   engineExit: number | null, engineError?: string,
+ *   pass: boolean | null, mismatchCount: number, mismatches: SlimMismatch[],
+ *   cause?: import('./classify.mjs').Cause | null, content?: import('./classify.mjs').ContentDiff
+ * }} CaseResult
+ */
+
+/**
+ * 只保留结构字段（kind / path / 下标），丢掉两端取值（文本、矩形）。
+ * @param {any} m
+ * @returns {SlimMismatch}
+ */
+export function slimMismatch(m) {
+  /** @type {SlimMismatch} */
+  const out = { kind: String(m.kind) };
+  if (typeof m.path === 'string') out.path = m.path;
+  if (typeof m.index === 'number') out.index = m.index;
+  if (typeof m.node_index === 'number') out.node_index = m.node_index;
+  if (m.kind === 'meta' && typeof m.field === 'string') out.field = m.field;
+  return out;
+}
+
+/**
+ * 异步跑一个命令，带超时。
+ * @param {string} cmd
+ * @param {string[]} args
+ * @param {number} timeoutMs
+ * @returns {Promise<{ code: number | null, stdout: string, stderr: string, timedOut: boolean }>}
+ */
+function run(cmd, args, timeoutMs) {
+  return new Promise((ok) => {
+    const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    p.stdout.on('data', (d) => (stdout += d));
+    p.stderr.on('data', (d) => (stderr += d));
+    const t = setTimeout(() => {
+      timedOut = true;
+      p.kill();
+    }, timeoutMs);
+    p.on('close', (code) => {
+      clearTimeout(t);
+      ok({ code, stdout, stderr, timedOut });
+    });
+  });
+}
+
+/**
+ * 并发池。
+ * @template T
+ * @param {T[]} items
+ * @param {number} n
+ * @param {(item: T) => Promise<void>} fn
+ * @returns {Promise<void>}
+ */
+async function pool(items, n, fn) {
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(n, items.length) }, async () => {
+      while (next < items.length) await fn(items[next++]);
+    }),
+  );
+}
+
+/**
+ * 找某个快照的参考答案：按快照当前内容算出 extract.mjs 会给的 case_id（external/<名>-<内容哈希>.html），
+ * 只认这一份。快照重新生成后旧哈希目录里的答案不会被误用。
+ * @param {string} refDir
+ * @param {string} snap 快照文件
+ * @param {string} variant
+ * @returns {string | null}
+ */
+function findReference(refDir, snap, variant) {
+  const caseId = resolveCaseId(snap);
+  const f = join(refDir, caseId.replace(/\.html$/, ''), `${variant}.json`);
+  return existsSync(f) ? f : null;
+}
+
+/** 「只差无 tbody 表格行组」允许的最大几何差（px）：折叠边框下行组边界差半个到一个边框宽。 */
+export const ROWGROUP_MAX_DELTA = 1;
+
+/**
+ * 保真差异是否全部是「脚本造出的无 tbody 行组 → 快照显式 tbody」带来的边框级几何差：
+ * 只允许 box_rect / cluster_rect，只落在补过 tbody 的表格的行组层（表格的直接子行及其后代），
+ * 且每个坐标与尺寸的差都不超过 ROWGROUP_MAX_DELTA。结构差异或幅度更大的一律算失真。
+ * @param {Array<{ kind: string, path?: string, reference?: any, actual?: any }>} mismatches
+ * @param {string[]} fixes 快照里补出的 tbody 路径（补完后的树）
+ * @param {number} [maxDelta]
+ * @returns {boolean}
+ */
+export function isRowGroupOnly(mismatches, fixes, maxDelta = ROWGROUP_MAX_DELTA) {
+  if (mismatches.length === 0 || fixes.length === 0) return false;
+  // 摘掉 tbody 后，行在比对树里是表格的直接子元素：允许的路径是「表格路径/下标」及其后代。
+  const tables = [...new Set(fixes.map((p) => p.split('/').slice(0, -1).join('/')))];
+  const inRowGroup = (/** @type {string} */ p) => tables.some((t) => p.startsWith(t === '' ? '' : `${t}/`) && p !== t);
+  const rectOk = (/** @type {any} */ r, /** @type {any} */ a) =>
+    r && a && ['x', 'y', 'width', 'height'].every((k) => Math.abs(Number(r[k]) - Number(a[k])) <= maxDelta);
+  return mismatches.every((m) => {
+    if (typeof m.path !== 'string' || !inRowGroup(m.path)) return false;
+    if (m.kind === 'box_rect') return rectOk(m.reference, m.actual);
+    if (m.kind === 'cluster_rect') {
+      const r = /** @type {any[]} */ (m.reference ?? []);
+      const a = /** @type {any[]} */ (m.actual ?? []);
+      return r.length === a.length && r.length > 0 && r.every((x, i) => rectOk(x, a[i]));
+    }
+    return false;
+  });
+}
+
+/**
+ * engine 步骤：用本仓库的 fl_engine / fl_conformance。
+ * @param {{ work: string, only: string[], chrome: string, concurrency: number }} opt
+ * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
+ */
+export async function runEngine(opt) {
+  if (!opt.chrome || !existsSync(opt.chrome)) throw new Error('engine 需要 --chrome（参考端）');
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const b = spawnSync(resolveExecutable('cargo'), ['build', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance'], {
+    cwd: repo,
+    stdio: 'inherit',
+  });
+  if (b.status !== 0) throw new Error('cargo build 失败');
+  const engine = join(repo, 'target', 'release', `fl-engine${exe}`);
+  const differ = join(repo, 'target', 'release', `fl-conformance${exe}`);
+  const hyphenData = join(dirname(opt.chrome), 'hyphen-data');
+  const { jobs } = loadJobs(opt);
+  /** @type {CaseResult[]} */
+  const results = [];
+  let refCrashes = 0;
+
+  for (const hostKey of /** @type {(keyof typeof HOSTS)[]} */ (Object.keys(HOSTS))) {
+    const hostJobs = jobs.filter((j) => j.hostKey === hostKey);
+    if (hostJobs.length === 0) continue;
+    const viewport = HOSTS[hostKey].viewport;
+    const variant = variantOf(viewport);
+    const snapDir = join(opt.work, 'snapshots', hostKey);
+    const refDir = join(opt.work, 'ref', hostKey);
+    const files = hostJobs.map((j) => join(snapDir, `${j.id}.html`)).filter((f) => existsSync(f));
+    // 每轮清空参考答案目录：快照内容变了 case_id（内容哈希）也变，旧答案留着只会混淆。
+    rmSync(refDir, { recursive: true, force: true });
+    // 参考端：分批调 extract.mjs（命令行长度有限）。失败的用例照常落盘其余结果，逐条记失败原因。
+    /** @type {Record<string, string>} */
+    const refErrors = {};
+    /** @type {Record<string, string[]>} */
+    const refFallback = {};
+    for (let i = 0; i < files.length; i += 100) {
+      const batch = files.slice(i, i + 100);
+      const r = spawnSync(
+        process.execPath,
+        [
+          join(repo, 'conformance', 'reference', 'extract.mjs'),
+          '--chrome', opt.chrome, '--out', refDir, '--viewport', viewport, '--dpr', String(MATRIX.dpr),
+          '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
+          '--writing-mode', MATRIX.writingMode, '--theme', MATRIX.theme, '--ui-scale', String(MATRIX.uiScale),
+          '--concurrency', String(opt.concurrency), '--timeout', '60000',
+          ...batch,
+        ],
+        { encoding: 'utf8', maxBuffer: 64 << 20 },
+      );
+      // 退出码 1 是「有用例失败」（逐条记在 refErrors）；其他退出码是参考端本身出错。
+      if (r.status !== 0 && r.status !== 1) {
+        refCrashes++;
+        console.error(`[engine] ${hostKey} 参考端异常退出（${r.status}）：${(r.error?.message ?? r.stderr).slice(-400)}`);
+      }
+      for (const line of r.stderr.split('\n')) {
+        const m = /^✗ external\/(.+?)-[0-9a-f]{8}\.html：(.*)$/.exec(line.trim());
+        if (m) {
+          refErrors[m[1]] = classifyReferenceError(m[2]);
+          refFallback[m[1]] = fallbackFontsOf(m[2]);
+        }
+      }
+      console.log(`[engine] ${hostKey} 参考端 ${Math.min(i + 100, files.length)}/${files.length}`);
+    }
+
+    await pool(hostJobs, Math.max(1, availableParallelism() - 1), async (j) => {
+      /** @type {CaseResult} */
+      const res = {
+        id: j.id, host: hostKey, format: j.format, snapshot: false, reference: false,
+        fidelity: null, fidelityKinds: {}, engineExit: null, pass: null, mismatchCount: 0, mismatches: [],
+      };
+      results.push(res);
+      const snap = join(snapDir, `${j.id}.html`);
+      if (!existsSync(snap)) return;
+      res.snapshot = true;
+      const ref = findReference(refDir, snap, variant);
+      if (!ref) {
+        res.referenceError = refErrors[j.id] ?? 'missing';
+        if (refFallback[j.id]?.length) res.referenceFallbackFonts = refFallback[j.id];
+        return;
+      }
+      res.reference = true;
+      // 快照保真：参考端（快照）vs 原宿主页面。
+      const live = join(opt.work, 'live', hostKey, `${j.id}.json`);
+      const featuresFile = join(opt.work, 'features', hostKey, `${j.id}.json`);
+      if (existsSync(live)) {
+        // 快照里解析器补出的 <tbody> 在 Fushi 真实 DOM 里没有，摘掉（子节点上提）后再比。
+        const fixes = existsSync(featuresFile) ? JSON.parse(readFileSync(featuresFile, 'utf8')).stable.parserFixes ?? [] : [];
+        let refForFidelity = ref;
+        if (fixes.length > 0) {
+          const dump = JSON.parse(readFileSync(ref, 'utf8'));
+          dump.root = unwrapPaths(dump.root, new Set(fixes));
+          refForFidelity = join(opt.work, 'ref-unwrapped', hostKey, `${j.id}.json`);
+          mkdirSync(dirname(refForFidelity), { recursive: true });
+          writeFileSync(refForFidelity, JSON.stringify(dump));
+        }
+        const f = await run(differ, ['diff', refForFidelity, live], 120000);
+        res.fidelity = f.code === 0 ? 'exact' : 'mismatch';
+        if (f.code === 1) {
+          const ms = JSON.parse(f.stdout);
+          for (const m of ms) res.fidelityKinds[m.kind] = (res.fidelityKinds[m.kind] ?? 0) + 1;
+          // 脚本直接挂在 <table> 下的 <tr>（匿名行组）HTML 语法表达不了，快照只能写成显式 <tbody>；
+          // Blink 在折叠边框下给两者的行 / 单元格几何差半个到一个边框。只有差异全是这种边框级
+          // 几何差（见 isRowGroupOnly）时才单列为「已知不可还原」，其余算失真。
+          if (isRowGroupOnly(ms, fixes)) res.fidelity = 'table-rowgroup';
+        }
+      }
+      const caseId = JSON.parse(readFileSync(ref, 'utf8')).meta.case_id;
+      const act = join(opt.work, 'engine', hostKey, `${j.id}.json`);
+      mkdirSync(dirname(act), { recursive: true });
+      const args = [
+        snap, '--case-id', caseId, '--viewport', viewport, '--dpr', String(MATRIX.dpr),
+        '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
+        '--matrix-injection', 'layer', '--out', act,
+      ];
+      if (existsSync(hyphenData)) args.push('--hyphen-data', hyphenData);
+      const e = await run(engine, args, 180000);
+      res.engineExit = e.timedOut ? -1 : e.code;
+      if (e.code !== 0) {
+        res.engineError = e.timedOut ? 'timeout' : e.code === 2 ? classifyEngineError(e.stderr) : e.code === 101 ? 'panic' : 'crash';
+        res.pass = false;
+        return;
+      }
+      const d = await run(differ, ['diff', ref, act], 180000);
+      if (d.code !== 0 && d.code !== 1) {
+        res.engineError = 'diff-failed';
+        res.pass = false;
+        return;
+      }
+      const mismatches = JSON.parse(d.stdout);
+      res.pass = mismatches.length === 0;
+      res.mismatchCount = mismatches.length;
+      res.mismatches = mismatches.slice(0, 400).map(slimMismatch);
+      res.cause = findCause(mismatches);
+      if (!res.pass && existsSync(featuresFile)) {
+        const roots = contentRoots(JSON.parse(readFileSync(featuresFile, 'utf8')).features);
+        if (roots.length > 0) {
+          res.content = contentDiff(JSON.parse(readFileSync(ref, 'utf8')).root, JSON.parse(readFileSync(act, 'utf8')).root, roots);
+        }
+      }
+    });
+    console.log(`[engine] ${hostKey} 完成 ${hostJobs.length} 个`);
+  }
+  writeFileSync(join(opt.work, 'results.local.json'), JSON.stringify(results));
+  const engineCommit = spawnSync(resolveExecutable('git'), ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(opt.work, 'engine-provenance.local.json'), JSON.stringify({ engineCommit, browser: await browserVersion(opt.chrome) }));
+  const judged = results.filter((r) => r.pass !== null);
+  console.log(`[engine] 引擎 L1 通过 ${judged.filter((r) => r.pass).length}/${judged.length}`);
+  assertReferencesFound(results);
+  const toolFailures = results.filter((r) => r.engineError === 'diff-failed').length + refCrashes;
+  return toolFailures;
+}
+
+/**
+ * 实际使用的参考端浏览器版本（CDP Browser.getVersion 的 product，如 HeadlessChrome/148.0.7778.0）。
+ * @param {string} chrome
+ * @returns {Promise<string>}
+ */
+export async function browserVersion(chrome) {
+  const { proc, transport, profile } = await launch(chrome, 30000);
+  try {
+    const cdp = await Cdp.connect(transport, 30000);
+    const v = await cdp.send('Browser.getVersion');
+    cdp.ws.close();
+    return String(v.product ?? '?');
+  } finally {
+    proc.kill();
+    await new Promise((ok) => (proc.exitCode !== null ? ok(undefined) : proc.once('exit', ok)));
+    try {
+      rmSync(profile, { recursive: true, force: true });
+    } catch {
+      // Windows 上 Chromium 子进程偶尔晚一点释放文件锁；临时目录留给系统清理。
+    }
+  }
+}
+
+/**
+ * 守卫：有快照却既没参考答案、参考端也没报错（referenceError === 'missing'）的用例必须为 0。
+ * 这通常是 variant id 或 case_id 口径和参考端对不上，静默记成 missing 会让整轮基线失真。
+ * @param {Array<{ snapshot: boolean, reference: boolean, referenceError?: string }>} results
+ * @returns {void}
+ */
+export function assertReferencesFound(results) {
+  const withSnap = results.filter((r) => r.snapshot);
+  const missing = withSnap.filter((r) => !r.reference && r.referenceError === 'missing').length;
+  if (missing > 0) {
+    throw new Error(
+      `${missing}/${withSnap.length} 个快照找不到参考答案且参考端没有报错：多半是 variant / case_id 口径不一致，基线不可信`,
+    );
+  }
+}
+
+/**
+ * 从 L1 树里摘掉给定路径的元素（子元素上提到原位置），并按 BoxNode.path 规则重编全部路径。
+ * @param {any} root
+ * @param {Set<string>} paths 原树里的元素路径
+ * @returns {any}
+ */
+export function unwrapPaths(root, paths) {
+  /** @param {any} node @returns {any[]} */
+  const flatten = (node) => (paths.has(node.path) ? (node.children ?? []).flatMap(flatten) : [node]);
+  /** @param {any} node @param {string} path @returns {any} */
+  const renumber = (node, path) => {
+    const kids = (node.children ?? []).flatMap(flatten);
+    const out = { ...node, path };
+    delete out.children;
+    if (kids.length > 0) out.children = kids.map((c, i) => renumber(c, path === '' ? String(i) : `${path}/${i}`));
+    return out;
+  };
+  return renumber(root, root.path);
+}
+
+/**
+ * 参考端失败原因归类（不保留原文：原文可能含字体族名以外的 URL / 路径）。
+ * @param {string} msg
+ * @returns {string}
+ */
+export function classifyReferenceError(msg) {
+  if (msg.includes('字体不确定')) return 'font-fallback';
+  if (msg.includes('禁止外网请求')) return 'external-request';
+  if (msg.includes('超时')) return 'timeout';
+  return 'other';
+}
+
+/**
+ * 字体回退报错里的系统字体名（只是字体族名，用来推断缺的字符区块；不含条目内容）。
+ * @param {string} msg
+ * @returns {string[]}
+ */
+export function fallbackFontsOf(msg) {
+  const m = /回退到系统字体 \[([^\]]*)\]/.exec(msg);
+  return m ? m[1].split(',').map((x) => x.trim()).filter(Boolean) : [];
+}
+
+/**
+ * 引擎失败原因归类（同上，不保留原文）。
+ * @param {string} stderr
+ * @returns {string}
+ */
+export function classifyEngineError(stderr) {
+  if (/panicked/.test(stderr)) return 'panic';
+  if (/读不到样式表 \S*data:/.test(stderr)) return 'stylesheet-data-url';
+  if (/读不到样式表/.test(stderr)) return 'stylesheet-unreadable';
+  if (/读不到字体文件 \S*data:/.test(stderr)) return 'font-data-url';
+  if (/读不到字体文件/.test(stderr)) return 'font-file-missing';
+  if (/不是合法 TrueType/.test(stderr)) return 'font-format';
+  if (/stack overflow/i.test(stderr)) return 'stack-overflow';
+  return 'error';
+}

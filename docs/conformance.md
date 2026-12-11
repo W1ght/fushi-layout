@@ -110,6 +110,22 @@ WebKit 经 Playwright 拿不到「实际用了哪些平台字体」，字体回�
   按白名单脱敏，不含任何来自条目内容的字符串；抽中了哪些条目只写进本机清单 `*.local.json`（已忽略，勿公开）。
 - 参考端给不出可信答案（字体回退等）的条目单独计数，不计入通过率；命令崩溃等工具错误中止运行（退出码 2）。
 
+## Fushi 宿主对照（本机）
+
+`conformance/hosts/fushi/`：用本机 Fushi 已导入的真实词典，按 Fushi 弹窗 WebView 的真实方式（popup.html / popup.css / popup.js、注入顺序、默认设置、桥接替身）渲染查词弹窗与翻阅整条阅读（横排 / 竖排），定格成静态快照，再跑参考端与引擎 L1 对照。
+
+```
+node conformance/hosts/fushi/run.mjs all --fushi-repo <Fushi 仓库> --article-repo <带翻阅模式的 Fushi 工作树> \
+  --data <Fushi 用户数据根> --fushidicts-lib <同版本 fushidicts_ffi> --chrome <chrome-headless-shell>
+```
+
+- **export**：Dart 脚本复用 Fushi 工作区的 `fushi_dictionary`（FushiDicts FFI + `buildPopupJsonFromLookup`，与 app 同一条查词链）。每部词典确定性抽样 `--per-dict` 条（默认 20），另抽 `--queries` 个正常查词（默认 50：常用词、活用形、英文），全部启用词典按 Fushi 顺序混排。查询词的来源词典默认按格式与频度自动选（日文取抽样词头里常用词占比最高的 Yomitan 词典，英文取小写拉丁词头过半的词典），可用 `--query-ja-dict` / `--query-en-dict` 指定；`--only-dicts` 限定逐条抽样的词典。来源格式按条目形态判（Yomitan structured-content / MDX HTML）。
+- **snapshot**：chrome-headless-shell 加载与 Fushi 同构的弹窗页，等脚本、字体、图片与动画稳定后，把 DOM 与沙箱 iframe 内部定格成无脚本静态 HTML，同时取原页面 L1。`<style>` 保留原始 CSS 文本（只有被页面脚本经 CSSOM 改过的才退回 CSSOM 序列化，报告里计数）；词典自带的 `dictmedia://` 样式表内联成 `<style>`。iframe 内部不参与 L1 比对（提取只走主文档），报告里统计带 iframe 的用例数。
+- **engine**：参考端提取快照 L1，先和原页面 L1 比对（快照保真），保真的用例再跑本仓库的 `crates/fl_engine` 并按差异起因节点的计算样式特征归机制。有快照却静默缺参考答案（variant / case_id 口径不一致）时直接报红。
+- **report**：脱敏 Markdown，只含计数、机制名、匿名词典编号（`dNN`）与 CSS 属性名。
+
+导出物、快照、结果与报告草稿只写 `conformance/local-dict/`（已 gitignore）或仓库外，不入库、不进 PR；`--work` / `--report-out` 指向仓库里已跟踪的位置（含 `conformance/corpus/`）时拒绝运行。快照、参考端或 diff 出错时退出码为 1。
+
 ## 守卫
 
 - **只升不降**：`conformance/ratchet.json` 每个「文字/特性」格子的通过数，CI 里下降即红。
