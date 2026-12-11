@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/letter-word-spacing">
+<title>Latin letter-spacing, word-spacing and ligatures</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.box { width: 18em; }
+.ls-pos { letter-spacing: 0.14em; }
+.ls-neg { letter-spacing: -0.04em; }
+.ws-wide { word-spacing: 0.45em; }
+</style>
+</head>
+<body>
+<p class="box">Default ligatures: difficult office waffle flying fjord.</p>
+<p class="box ls-pos">Positive letter-spacing splits ligatures: difficult office waffle.</p>
+<p class="box ls-neg">Tight tracking reduces width across narrow lines cleanly.</p>
+<p class="box ws-wide">Expanded word spacing separates words without altering glyphs.</p>
+</body>
+</html>

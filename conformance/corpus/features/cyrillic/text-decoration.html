@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="cyrillic/text-decoration">
+<title>Cyrillic text-decoration across descenders</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-cyrillic); }
+.under { text-decoration: underline; text-underline-position: under; }
+.del { text-decoration: line-through #666; }
+.dashed { text-decoration: underline dashed #1d4e89; text-underline-offset: 2px; }
+</style>
+</head>
+<body>
+<p>Выносные элементы: <u>д, ц, щ, у, р, ф</u> против <span class="under">подчёркивания д, ц, щ, у, р, ф</span>.</p>
+<p>Устаревшая форма <span class="del">ста́рое написа́ние</span> и <span class="dashed">пунктирное выделение</span>.</p>
+</body>
+</html>

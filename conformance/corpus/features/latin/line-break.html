@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/line-break">
+<title>Latin line-break and overflow wrapping</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.narrow { width: 11em; border-left: 2px solid #999; padding-left: 4px; }
+.break-word { overflow-wrap: break-word; }
+.break-all { word-break: break-all; }
+</style>
+</head>
+<body>
+<p class="narrow">Standard UAX&nbsp;#14 wrapping keeps non-breaking&nbsp;spaces together and breaks at hyphens like well-known.</p>
+<p class="narrow break-word">Long German compound: Rechtsschutzversicherungsgesellschaften and slash/separated/tokens/inside/narrow/column.</p>
+<p class="narrow break-all">Explicit zero&#8203;width&#8203;breaks and break-all behavior for unspacedIdentifierSequences12345.</p>
+</body>
+</html>
