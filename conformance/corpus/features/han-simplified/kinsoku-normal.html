@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-simplified/kinsoku">
+<title>简体中文普通断行中的标点禁则</title>
+<link rel="help" href="https://drafts.csswg.org/css-text-3/#line-break-property">
+<link rel="match" href="../../../reftests/han-simplified/kinsoku-normal.html">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); line-break: normal; }
+p { inline-size: 4em; }
+.vertical { writing-mode: vertical-rl; }
+</style>
+</head>
+<body>
+<section>
+  <p>池边春水。风过桥头。</p>
+  <p>他问道“风停了吗？”</p>
+</section>
+<section class="vertical">
+  <p>池边春水。风过桥头。</p>
+  <p>他问道“风停了吗？”</p>
+</section>
+</body>
+</html>

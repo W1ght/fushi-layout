@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-simplified/kinsoku">
+<title>简体中文默认断行与波浪号</title>
+<link rel="help" href="https://drafts.csswg.org/css-text-3/#line-break-property">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+p { inline-size: 1px; margin: 0; }
+.auto { line-break: auto; }
+.normal { line-break: normal; }
+.strict { line-break: strict; }
+</style>
+</head>
+<body>
+<!-- 1px 窄行让每个允许的断点都可见。初始值、auto、normal 可在波浪号前断行。 -->
+<p>少女〜少年</p>
+<p class="auto">少女〜少年</p>
+<p class="normal">少女〜少年</p>
+<p class="strict">少女〜少年</p>
+</body>
+</html>

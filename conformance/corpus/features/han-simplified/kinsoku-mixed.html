@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-simplified/kinsoku">
+<title>简体中文混排引号、破折号和小假名断行</title>
+<link rel="help" href="https://drafts.csswg.org/css-text-3/#line-break-property">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+p { inline-size: 1px; margin: 0; }
+.strict { line-break: strict; }
+</style>
+</head>
+<body>
+<!-- 1px 窄行隔开所有合法断点，比较引号两侧不同文字时的换行。 -->
+<p>English“中文”English</p>
+<p class="strict">中“English”文字</p>
+<p>‘单引号’测试</p>
+<p>测试——断行</p>
+<!-- 简中语言环境下，小假名在初始值和 strict 下的行首禁则不同。 -->
+<p>ぁあぃいっ</p>
+<p class="strict">ぁあぃいっ</p>
+</body>
+</html>

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-simplified/kinsoku">
+<title>简体中文断行禁则</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); line-break: strict; }
+p { inline-size: 4em; }
+.vertical { writing-mode: vertical-rl; }
+</style>
+</head>
+<body>
+<!-- 窄行边界依次落在逗号前、起始引号后，以及连续闭合标点前。 -->
+<section>
+  <p>窗前风雨，灯火微明。</p>
+  <p>她低声“等等”又回头。</p>
+  <p>“风雨来！”灯火微明。</p>
+</section>
+<section class="vertical">
+  <p>窗前风雨，灯火微明。</p>
+  <p>她低声“等等”又回头。</p>
+  <p>“风雨来！”灯火微明。</p>
+</section>
+</body>
+</html>
