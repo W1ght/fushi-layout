@@ -25,7 +25,7 @@
 // - 页面尝试发起 http/https 外网请求（load 前后、每个交互步骤后均检查，直到写出参考答案前）；
 // - 交互步骤声明非法、找不到目标元素或目标类型不符。
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -38,6 +38,7 @@ import {
   buildDump,
   caseIdFor,
   collectCases,
+  isEntryPoint,
   matrixCliDefaults,
   matrixSetters,
   matrixVariant,
@@ -575,21 +576,6 @@ async function main() {
   process.exit(failures ? 1 : 0);
 }
 
-/**
- * 本模块是否作为入口脚本运行（被测试 import 时只导出函数、不跑 main）。
- * 两边都取 realpath，Windows 上再忽略大小写，避免盘符 / 符号链接差异导致 main 被静默跳过。
- * @returns {boolean}
- */
-function isEntryPoint() {
-  if (!process.argv[1]) return false;
-  /** @param {string} p @returns {string} */
-  const norm = (p) => {
-    const real = realpathSync(p);
-    return process.platform === 'win32' ? real.toLowerCase() : real;
-  };
-  return norm(resolve(process.argv[1])) === norm(fileURLToPath(import.meta.url));
-}
-
-if (isEntryPoint()) {
+if (isEntryPoint(import.meta.url)) {
   await main();
 }

@@ -37,6 +37,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 第二参考端（WebKit）与双端比对工具单测
+        run: |
+          node --check conformance/reference/extract_webkit.mjs
+          node --check conformance/reference/compare_refs.mjs
+          node --check conformance/reference/font_coverage.mjs
+          node --test conformance/reference/font_coverage.test.mjs conformance/reference/compare_refs.test.mjs
       - name: JS 工具语法检查与单测
         run: |
           node --check conformance/fonts/fetch_fonts.mjs

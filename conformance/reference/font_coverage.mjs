@@ -1,0 +1,361 @@
+// 字体回退守卫（静态模型），供拿不到「实际用了哪些平台字体」的参考端使用（WebKit / Playwright）。
+//
+// Chromium 参考端用 CSS.getPlatformFontsForNode 直接问排版引擎每个节点实际用了哪些字体，是精确的。
+// WebKit 经 Playwright 没有等价接口，这里按 CSS 字体匹配规则做一个保守的静态判定：
+// 1. 锁定字体 = conformance/fonts/fonts.css 里的 @font-face（族名 → 文件 → cmap 覆盖 + unicode-range）；
+// 2. 页面里每段会被渲染的文字（文本节点、::before / ::after 的 content、::marker、着重号、省略号、
+//    自动断字连字符、表单控件的值与占位符）连同它的计算后 font-family 列表一起取出；
+// 3. 逐个扩展字素簇按 font-family 顺序找第一个能覆盖它的族：
+//    - 在找到之前先遇到非锁定族（通用族、系统字体名、用例自带 @font-face）→ 判失败；
+//    - 列表里没有任何锁定族覆盖 → 会落到系统回退 → 判失败；
+//    - 覆盖了首个字符却不覆盖簇内全部字符（组合附加符等）→ 浏览器可能整簇改用系统字体 → 判失败；
+// 4. 用到的锁定族必须在 document.fonts 里有 status === 'loaded' 的 FontFace（没链接 fonts.css 时
+//    同名族会被当成本地字体名去系统里找）。
+// 宁可红：模型拿不准的情况（未知的 list-style-type 等）一律判失败。不等价之处见 docs/conformance.md。
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+
+import { LAYER_ORDER_ATTR } from './matrix_inject.mjs';
+
+/** @typedef {{ family: string, file: string, ranges: Array<[number, number]> | null }} LockedFace */
+/** @typedef {{ families: string, text: string, where: string }} TextUsage */
+/** @typedef {{ usages: TextUsage[], faces: Array<{ family: string, status: string }>, unknown: string[] }} PageFontReport */
+
+/**
+ * 解析 TrueType / OpenType 字体的 cmap，返回映射到非 0 字形的码位集合。
+ * 支持 (3,10)/(0,4)/(0,6) 的 format 12 与 (3,1)/(0,3)/(0,*) 的 format 4。
+ * @param {Uint8Array} buf
+ * @returns {Set<number>}
+ */
+export function parseCmap(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const numTables = dv.getUint16(4);
+  let cmapOffset = -1;
+  for (let i = 0; i < numTables; i++) {
+    const rec = 12 + i * 16;
+    const tag = String.fromCharCode(buf[rec], buf[rec + 1], buf[rec + 2], buf[rec + 3]);
+    if (tag === 'cmap') cmapOffset = dv.getUint32(rec + 8);
+  }
+  if (cmapOffset < 0) throw new Error('字体没有 cmap 表');
+  const n = dv.getUint16(cmapOffset + 2);
+  /** @type {Array<{ score: number, offset: number }>} */
+  const subtables = [];
+  for (let i = 0; i < n; i++) {
+    const rec = cmapOffset + 4 + i * 8;
+    const platform = dv.getUint16(rec);
+    const encoding = dv.getUint16(rec + 2);
+    const offset = cmapOffset + dv.getUint32(rec + 4);
+    const format = dv.getUint16(offset);
+    let score = 0;
+    if (format === 12 && (platform === 0 || (platform === 3 && encoding === 10))) score = 2;
+    else if (format === 4 && (platform === 0 || (platform === 3 && encoding === 1))) score = 1;
+    if (score > 0) subtables.push({ score, offset });
+  }
+  subtables.sort((a, b) => b.score - a.score);
+  if (subtables.length === 0) throw new Error('字体没有可用的 Unicode cmap 子表（format 4 / 12）');
+  const { score, offset } = subtables[0];
+  /** @type {Set<number>} */
+  const out = new Set();
+  if (score === 2) {
+    const groups = dv.getUint32(offset + 12);
+    for (let g = 0; g < groups; g++) {
+      const p = offset + 16 + g * 12;
+      const start = dv.getUint32(p);
+      const end = dv.getUint32(p + 4);
+      const glyph = dv.getUint32(p + 8);
+      for (let cp = start; cp <= end; cp++) {
+        if (glyph + (cp - start) !== 0) out.add(cp);
+      }
+    }
+    return out;
+  }
+  const segX2 = dv.getUint16(offset + 6);
+  const ends = offset + 14;
+  const starts = ends + segX2 + 2;
+  const deltas = starts + segX2;
+  const rangeOffsets = deltas + segX2;
+  for (let s = 0; s < segX2 / 2; s++) {
+    const end = dv.getUint16(ends + s * 2);
+    const start = dv.getUint16(starts + s * 2);
+    const delta = dv.getInt16(deltas + s * 2);
+    const ro = dv.getUint16(rangeOffsets + s * 2);
+    for (let cp = start; cp <= end && cp !== 0xffff; cp++) {
+      let glyph;
+      if (ro === 0) {
+        glyph = (cp + delta) & 0xffff;
+      } else {
+        const at = rangeOffsets + s * 2 + ro + (cp - start) * 2;
+        glyph = dv.getUint16(at);
+        if (glyph !== 0) glyph = (glyph + delta) & 0xffff;
+      }
+      if (glyph !== 0) out.add(cp);
+    }
+  }
+  return out;
+}
+
+/**
+ * 解析 unicode-range 描述符（如 `U+0000-00FF, U+4??`）。
+ * @param {string} v
+ * @returns {Array<[number, number]>}
+ */
+export function parseUnicodeRange(v) {
+  return v.split(',').map((part) => {
+    const t = part.trim().replace(/^u\+/i, '');
+    if (t.includes('?')) {
+      return /** @type {[number, number]} */ ([
+        Number.parseInt(t.replaceAll('?', '0'), 16),
+        Number.parseInt(t.replaceAll('?', 'F'), 16),
+      ]);
+    }
+    const [a, b] = t.split('-');
+    const lo = Number.parseInt(a, 16);
+    return /** @type {[number, number]} */ ([lo, b === undefined ? lo : Number.parseInt(b, 16)]);
+  });
+}
+
+/**
+ * 从 fonts.css 文本解析锁定的 @font-face（族名、文件路径、unicode-range）。
+ * @param {string} css
+ * @param {string} baseDir fonts.css 所在目录（解析 url()）
+ * @returns {LockedFace[]}
+ */
+export function parseLockedFaces(css, baseDir) {
+  const text = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  /** @type {LockedFace[]} */
+  const faces = [];
+  for (const m of text.matchAll(/@font-face\s*\{([^}]*)\}/g)) {
+    const body = m[1];
+    const family = /font-family\s*:\s*(["'])(.*?)\1/.exec(body)?.[2];
+    const url = /src\s*:\s*url\(\s*(["']?)(.*?)\1\s*\)/.exec(body)?.[2];
+    const range = /unicode-range\s*:\s*([^;]+)/.exec(body)?.[1];
+    if (!family || !url) throw new Error(`fonts.css 的 @font-face 缺少 font-family 或 src：${body.trim()}`);
+    faces.push({ family, file: resolve(baseDir, url), ranges: range ? parseUnicodeRange(range) : null });
+  }
+  return faces;
+}
+
+/**
+ * 锁定字体覆盖表：族名（小写）→ 若干 { cmap, ranges }。
+ * @typedef {Map<string, Array<{ cmap: Set<number>, ranges: Array<[number, number]> | null }>>} Coverage
+ */
+
+/**
+ * 读取 fonts.css 及其字体文件，构建覆盖表。
+ * @param {string} fontsCssPath
+ * @returns {Coverage}
+ */
+export function loadLockedCoverage(fontsCssPath) {
+  const faces = parseLockedFaces(readFileSync(fontsCssPath, 'utf8'), dirname(fontsCssPath));
+  /** @type {Coverage} */
+  const cov = new Map();
+  for (const f of faces) {
+    let buf;
+    try {
+      buf = readFileSync(f.file);
+    } catch {
+      throw new Error(`锁定字体文件不存在：${f.file}（先跑 node conformance/fonts/fetch_fonts.mjs）`);
+    }
+    const key = f.family.toLowerCase();
+    const list = cov.get(key) ?? [];
+    list.push({ cmap: parseCmap(buf), ranges: f.ranges });
+    cov.set(key, list);
+  }
+  return cov;
+}
+
+/**
+ * 拆计算后的 font-family 列表（处理引号与转义）。
+ * @param {string} v
+ * @returns {string[]}
+ */
+export function splitFontFamilies(v) {
+  /** @type {string[]} */
+  const out = [];
+  for (const m of v.matchAll(/\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^,]+))\s*(?:,|$)/g)) {
+    const name = (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1').trim();
+    if (name) out.push(name);
+  }
+  return out;
+}
+
+// 不需要字形的码位：控制字符、默认可忽略字符（ZWJ / ZWNJ / 变体选择符 / 双向控制符等）、软连字符。
+const IGNORABLE =
+  /[\0-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFF8\u{1BCA0}-\u{1BCA3}\u{E0000}-\u{E0FFF}]/u;
+
+/**
+ * @param {Array<{ cmap: Set<number>, ranges: Array<[number, number]> | null }>} faces
+ * @param {number} cp
+ * @returns {boolean}
+ */
+function familyCovers(faces, cp) {
+  return faces.some((f) => (f.ranges === null || f.ranges.some(([a, b]) => cp >= a && cp <= b)) && f.cmap.has(cp));
+}
+
+/**
+ * 按静态模型找出会落到非锁定字体的字素簇；返回问题列表（空 = 通过）。
+ * @param {PageFontReport} report 页面侧 PAGE_FONT_REPORT_JS 的结果
+ * @param {Coverage} cov
+ * @returns {string[]}
+ */
+export function findFontProblems(report, cov) {
+  const seg = new Intl.Segmenter('und', { granularity: 'grapheme' });
+  /** @type {Set<string>} */
+  const problems = new Set(report.unknown.map((u) => `无法判定的生成内容：${u}`));
+  /** @type {Set<string>} */
+  const usedLocked = new Set();
+  for (const u of report.usages) {
+    const families = splitFontFamilies(u.families);
+    for (const { segment } of seg.segment(u.text)) {
+      const cps = [...segment]
+        .filter((ch) => !IGNORABLE.test(ch))
+        .map((ch) => (ch === ' ' ? 0x20 : /** @type {number} */ (ch.codePointAt(0))));
+      if (cps.length === 0) continue;
+      const shown = JSON.stringify(segment);
+      let resolved = false;
+      for (const name of families) {
+        const faces = cov.get(name.toLowerCase());
+        if (!faces) {
+          problems.add(`${u.where}：${shown} 先遇到非锁定字体「${name}」（font-family: ${u.families}）`);
+          resolved = true;
+          break;
+        }
+        if (!familyCovers(faces, cps[0])) continue;
+        usedLocked.add(name.toLowerCase());
+        const missing = cps.filter((cp) => !familyCovers(faces, cp));
+        if (missing.length > 0) {
+          const hex = missing.map((cp) => `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`).join(' ');
+          problems.add(`${u.where}：${shown} 的 ${hex} 不在「${name}」里，整簇可能回退到系统字体`);
+        }
+        resolved = true;
+        break;
+      }
+      if (!resolved) {
+        problems.add(`${u.where}：${shown} 不在任何锁定字体里，会回退到系统字体（font-family: ${u.families}）`);
+      }
+    }
+  }
+  for (const fam of usedLocked) {
+    const faces = report.faces.filter((f) => f.family.replace(/^["']|["']$/g, '').toLowerCase() === fam);
+    if (!faces.some((f) => f.status === 'loaded')) {
+      problems.add(`锁定字体「${fam}」没有以 @font-face 加载（status: ${faces.map((f) => f.status).join('/') || '未声明'}），会被当作本地字体名查找`);
+    }
+  }
+  return [...problems].sort();
+}
+
+// 在页面里执行（document.fonts.ready 之后）：收集每段会被渲染的文字及其计算后 font-family。
+// 规则与 common.mjs 的 EXTRACT_JS 一致：跳过 head / script / style / title / template / noscript
+// 与矩阵注入标记；文本节点没有任何矩形（display:none 等）即视为未渲染。
+export const PAGE_FONT_REPORT_JS = String.raw`(() => {
+  const SKIP = new Set(['head', 'script', 'style', 'title', 'template', 'noscript']);
+  const INJECTED_ATTR = ${JSON.stringify(LAYER_ORDER_ATTR)};
+  const usages = [];
+  const unknown = [];
+  const EMPHASIS = {
+    dot: ['•', '◦'], circle: ['●', '○'], 'double-circle': ['◉', '◎'],
+    triangle: ['▲', '△'], sesame: ['﹅', '﹆'],
+  };
+  const MARKERS = {
+    disc: '•', circle: '◦', square: '▪', 'disclosure-open': '▾', 'disclosure-closed': '▸',
+    decimal: '0123456789.', 'decimal-leading-zero': '0123456789.',
+    'lower-alpha': 'abcdefghijklmnopqrstuvwxyz.', 'lower-latin': 'abcdefghijklmnopqrstuvwxyz.',
+    'upper-alpha': 'ABCDEFGHIJKLMNOPQRSTUVWXYZ.', 'upper-latin': 'ABCDEFGHIJKLMNOPQRSTUVWXYZ.',
+    'lower-roman': 'ivxlcdm.', 'upper-roman': 'IVXLCDM.',
+  };
+  const unescapeCss = (s) => s.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g, (_, hex, ch) => hex ? String.fromCodePoint(parseInt(hex, 16)) : ch);
+  const langOf = (el) => (el.closest('[lang]')?.getAttribute('lang')) || undefined;
+  const transform = (text, cs, el) => {
+    const t = cs.textTransform;
+    const lang = langOf(el);
+    if (t === 'uppercase') return text.toLocaleUpperCase(lang);
+    if (t === 'lowercase') return text.toLocaleLowerCase(lang);
+    if (t === 'capitalize') return text + text.toLocaleUpperCase(lang);
+    if (t === 'full-width') return text.replace(/[!-~]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0xFEE0)).replace(/ /g, '　');
+    return text;
+  };
+  const where = (el) => {
+    const parts = [];
+    for (let e = el; e && e !== document.documentElement; e = e.parentElement) parts.unshift(e.tagName.toLowerCase());
+    return parts.join('>') || 'html';
+  };
+  const extras = (cs) => {
+    let s = '';
+    const em = (cs.textEmphasisStyle || cs.webkitTextEmphasisStyle || 'none').trim();
+    if (em !== 'none' && em !== '') {
+      const q = /^["'](.*)["']$/.exec(em);
+      if (q) s += unescapeCss(q[1]);
+      else {
+        const shape = Object.keys(EMPHASIS).find((k) => em.split(/\s+/).includes(k)) || 'circle';
+        s += EMPHASIS[shape][em.includes('open') ? 1 : 0];
+      }
+    }
+    if (cs.textOverflow === 'ellipsis') s += '…';
+    if ((cs.hyphens || cs.webkitHyphens) === 'auto') s += '-‐';
+    return s;
+  };
+  const contentText = (cs, el, label) => {
+    const c = cs.content;
+    if (!c || c === 'none' || c === 'normal') return null;
+    let s = '';
+    const re = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|attr\(\s*([^)\s]+)\s*\)|(open-quote|close-quote)|(counters?\()|(url\(|image-set\(|-webkit-image-set\(|(?:linear|radial|conic)-gradient\()/g;
+    let m;
+    while ((m = re.exec(c))) {
+      if (m[1] !== undefined || m[2] !== undefined) s += unescapeCss(m[1] ?? m[2]);
+      else if (m[3]) s += el.getAttribute(m[3]) ?? '';
+      else if (m[4]) s += cs.quotes && cs.quotes !== 'auto' && cs.quotes !== 'none' ? (cs.quotes.match(/"((?:[^"\\]|\\.)*)"/g) || []).map((x) => unescapeCss(x.slice(1, -1))).join('') : '“”‘’';
+      else if (m[5]) s += '0123456789.';
+    }
+    if (s === '' && !/url\(|gradient|image-set/.test(c)) unknown.push(where(el) + label + ' content: ' + c);
+    return s;
+  };
+  const visit = (el) => {
+    const tag = el.tagName.toLowerCase();
+    if (SKIP.has(tag) || el.hasAttribute(INJECTED_ATTR)) return;
+    const cs = getComputedStyle(el);
+    const extra = extras(cs);
+    let hasText = false;
+    for (const c of el.childNodes) {
+      if (c.nodeType !== Node.TEXT_NODE || c.data.length === 0) continue;
+      const range = document.createRange();
+      range.selectNodeContents(c);
+      if (range.getClientRects().length === 0) continue;
+      hasText = true;
+      usages.push({ families: cs.fontFamily, text: transform(c.data, cs, el) + extra, where: where(el) });
+    }
+    if (!hasText && extra && el.getClientRects().length > 0 && el.textContent.trim() !== '') {
+      usages.push({ families: cs.fontFamily, text: extra, where: where(el) });
+    }
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      const t = el.value || el.placeholder || '';
+      if (t && el.getClientRects().length > 0) usages.push({ families: cs.fontFamily, text: t, where: where(el) + '[value]' });
+    }
+    if (el instanceof HTMLSelectElement && el.getClientRects().length > 0) {
+      const t = el.selectedOptions[0]?.text ?? '';
+      if (t) usages.push({ families: cs.fontFamily, text: t, where: where(el) + '[selected]' });
+    }
+    for (const pseudo of ['::before', '::after']) {
+      const pcs = getComputedStyle(el, pseudo);
+      if (pcs.display === 'none') continue;
+      const t = contentText(pcs, el, pseudo);
+      if (t) usages.push({ families: pcs.fontFamily, text: transform(t, pcs, el) + extras(pcs), where: where(el) + pseudo });
+    }
+    if (cs.display.includes('list-item') && el.getClientRects().length > 0) {
+      const mcs = getComputedStyle(el, '::marker');
+      const fam = mcs.fontFamily || cs.fontFamily;
+      const mc = contentText(mcs, el, '::marker');
+      if (mc) usages.push({ families: fam, text: mc, where: where(el) + '::marker' });
+      else if (cs.listStyleImage === 'none' && cs.listStyleType !== 'none') {
+        const lst = cs.listStyleType;
+        const q = /^["'](.*)["']$/.exec(lst);
+        const t = q ? unescapeCss(q[1]) : MARKERS[lst];
+        if (t === undefined) unknown.push(where(el) + '::marker list-style-type: ' + lst);
+        else usages.push({ families: fam, text: t, where: where(el) + '::marker' });
+      }
+    }
+    for (const child of el.children) visit(child);
+  };
+  visit(document.documentElement);
+  const faces = [...document.fonts].map((f) => ({ family: f.family, status: f.status }));
+  return { usages, faces, unknown };
+})()`;

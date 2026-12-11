@@ -384,6 +384,79 @@ date = "2026-12-11"
     assert!(d_errors.iter().any(|e| e.contains("decided_by")));
 }
 
+/// compare_refs.mjs 生成的模板原样贴进 divergences.toml 不算已裁定。
+const TEMPLATE_DIVERGENCE: &str = r#"
+[[divergence]]
+case       = "smoke/arabic/basic.html"
+variant    = "w360-h640-dpr2-f16-lhnormal-hor-light-s1"
+chromium   = "TODO：记录 Chromium 表现"
+webkit     = "TODO：记录 WebKit 表现"
+spec       = "none"
+ruling     = "TODO"
+decided_by = "TODO"
+date       = "2026-12-11"
+
+[[divergence]]
+case       = "smoke/japanese/vertical.html"
+variant    = '*'               # 单引号字符串与行尾注释
+chromium   = "句点 # 号不是注释"
+webkit     = "B"
+spec       = "https://drafts.csswg.org/css-writing-modes-4/#x"
+ruling     = "spec"
+decided_by = "hajisensai"
+date       = "2026-12-11"
+"#;
+
+#[test]
+fn divergence_template_placeholders_are_not_rulings() {
+    let file: coverage::DivergencesFile = toml::from_str(TEMPLATE_DIVERGENCE).unwrap();
+    let statuses = coverage::divergence_statuses(&file);
+    assert_eq!(statuses.len(), 2);
+    let tpl = &statuses[0].errors;
+    assert!(tpl.iter().any(|e| e.contains("ruling=TODO")));
+    assert!(tpl.iter().any(|e| e.contains("decided_by 仍是模板占位")));
+    assert!(tpl.iter().any(|e| e.contains("chromium 仍是模板占位")));
+    assert_eq!(statuses[1].variant, "*");
+    assert!(statuses[1].errors.is_empty(), "{:?}", statuses[1].errors);
+    assert_eq!(file.divergences[1].chromium, "句点 # 号不是注释");
+    assert_eq!(coverage::check_divergences(&file).len(), tpl.len());
+}
+
+#[test]
+fn cli_divergences_reports_statuses_and_exit_codes() {
+    let bin = env!("CARGO_BIN_EXE_fl-conformance");
+    let tmp = std::env::temp_dir().join(format!("fl-divergences-test-{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let path = tmp.join("divergences.toml");
+
+    fs::write(&path, TEMPLATE_DIVERGENCE).unwrap();
+    let out = Command::new(bin)
+        .args(["divergences", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 2);
+    assert_eq!(json[1]["errors"].as_array().unwrap().len(), 0);
+
+    fs::write(&path, "").unwrap();
+    let out = Command::new(bin)
+        .args(["divergences", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+
+    // 缺字段：TOML 结构不符，工具错误（2）。
+    fs::write(&path, "[[divergence]]\ncase = \"a\"\n").unwrap();
+    let out = Command::new(bin)
+        .args(["divergences", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    fs::remove_dir_all(&tmp).ok();
+}
+
 #[test]
 fn cli_validates_tolerance_and_ratchet_bump_exit_code() {
     let bin = env!("CARGO_BIN_EXE_fl-conformance");

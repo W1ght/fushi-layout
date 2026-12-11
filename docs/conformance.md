@@ -63,7 +63,20 @@ L3 要求同一引擎把 WPT 测试页和参考页画成像素全等。若 CI �
 
 两条同属一个机制：Linux 参考端字形前进宽度的定点误差经 LayoutUnit 取整后，在测试页与参考页走了不同的取整路径。wpt.fyi 上游通过不构成「上游本就失败」的依据，失败只在本仓库的参考配置（锁定 1000 upem 字体、`--font-render-hinting=none`、dpr2）下出现，因此登记为参考端已知失败而非删用例或改参考页。
 
-第二参考端（WebKit，经 Playwright WebKit 或 WPE）待接入；两端不一致的点按 [GOVERNANCE.md](../GOVERNANCE.md) 的仲裁顺序登记进 `conformance/divergences.toml`。
+### 第二参考端：WebKit
+
+`conformance/reference/extract_webkit.mjs`：经 Playwright WebKit（Apache-2.0，按需 `npm install --no-save playwright && npx playwright install webkit`，不写进仓库依赖）渲染同一批用例，输出同构的 `fl-tree/1` L1 JSON 与 L2 PNG（默认 `conformance/out/reference-webkit/`）。命令行参数、矩阵注入、case_id、fl-tree 提取脚本与输出写出和 Chromium 端共用 `common.mjs` / `matrix_inject.mjs`。
+
+WebKit 经 Playwright 拿不到「实际用了哪些平台字体」，字体回退守卫改用 `font_coverage.mjs` 的**静态模型**：锁定字体 = `conformance/fonts/fonts.css` 的 `@font-face`（读字体文件 cmap + `unicode-range`）；页面里每段会渲染的文字（文本节点、`::before` / `::after` 的 `content`、`::marker`、着重号、省略号、自动断字连字符、表单控件的值与占位符）按计算后的 `font-family` 顺序逐个字素簇找第一个覆盖它的族——先遇到非锁定族、没有锁定族覆盖、或覆盖首字符却不覆盖簇内全部字符，都判失败；用到的锁定族还必须在 `document.fonts` 里已加载。与 Chromium 端的差别（都偏严或在文档里明示）：
+
+- 只认 `fonts.css` 里的 `@font-face`；用例自带的 `@font-face` 在 Chromium 端算自定义字体，在这里判失败；
+- 按「一簇一个字体」建模；浏览器实际可能给组合附加符单独找字体，这里一律判失败（宁可红）；
+- 计数器只按十进制 / 拉丁 / 罗马数字近似，未知的 `list-style-type` 判失败；`::first-letter` / `::first-line` 单独指定的 `font-family`、`<img alt>` 替代文字、表单控件 UA 内部文字（除值与占位符外）不检查；
+- cmap 里有映射即视为可渲染；OpenType 整形（合字、`font-feature-settings` 等）引入的字形不单独检查——它们来自同一个字体文件，不会引入系统字体。
+
+这套静态守卫比 Chromium 端偏严（宁可误红、不可误绿），已于 2026-12-11 由 W1ght 裁定接受：WebKit 端因此多判失败的用例按「补锁定字体覆盖 / 改用例」处理，不为放行而放宽守卫。
+
+两端比对：`node conformance/reference/compare_refs.mjs`（默认读 `conformance/out/reference` 与 `conformance/out/reference-webkit`）对两边都有的转储逐个调 `fl-conformance diff`，只有一端有的分别列为缺 WebKit / 缺 Chromium；`fl-conformance diff` 自身出错（退出码 2）单列为工具错误，退出码 2，不会被当成分歧或已裁定。两端不一致的点按 [GOVERNANCE.md](../GOVERNANCE.md) 的仲裁顺序登记进 `conformance/divergences.toml`：裁定表由 `fl-conformance divergences`（Rust `toml` crate，与覆盖守卫同一份校验）解析，只有全部字段齐全、不是 `TODO` 占位、`ruling` 属于 `chromium` / `webkit` / `spec` 的条目才算已裁定并自动沿用；工具为新分歧生成的模板里待填项都是 `TODO`，原样贴进去不算裁定，覆盖守卫也会判红。分歧条目必须人工裁定、工具不代填的这条校验保留（2026-12-11 由 W1ght 裁定）。
 
 ## 锁定字体
 

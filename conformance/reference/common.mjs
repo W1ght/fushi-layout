@@ -2,7 +2,7 @@
 // 命令行参数、用例收集、case_id、fl-tree/1 提取脚本与输出写出。只用 Node 内置模块。
 // 矩阵注入见 matrix_inject.mjs（唯一注入实现）。
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -289,4 +289,20 @@ export function writeReference(outDir, dump, png) {
   writeFileSync(`${outBase}.json`, JSON.stringify(dump, null, 2) + '\n');
   writeFileSync(`${outBase}.png`, png);
   return outBase;
+}
+
+/**
+ * 模块是否作为入口脚本运行（被测试 import 时只导出函数、不跑 main）。
+ * 两边都取 realpath，Windows 上再忽略大小写，避免盘符 / 符号链接差异导致 main 被静默跳过。
+ * @param {string} metaUrl 调用方的 import.meta.url
+ * @returns {boolean}
+ */
+export function isEntryPoint(metaUrl) {
+  if (!process.argv[1]) return false;
+  /** @param {string} p @returns {string} */
+  const norm = (p) => {
+    const real = realpathSync(p);
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  };
+  return norm(resolve(process.argv[1])) === norm(fileURLToPath(metaUrl));
 }

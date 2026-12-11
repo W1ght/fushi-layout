@@ -15,6 +15,7 @@
 //!                [--work <目录>] [--debug]
 //! fl-conformance pixel-diff <参考.png> <被测.png> --layout <参考.json> [--diff-out <差异.png>] [--mask-out <掩码.png>]
 //! fl-conformance pixel-diff <参考.png> <被测.png> --exact [--diff-out <差异.png>]
+//! fl-conformance divergences <divergences.toml>
 //! fl-conformance ratchet check <基线 ratchet.json> <本次结果.json>
 //! fl-conformance ratchet bump  <基线 ratchet.json> <本次结果.json>
 //! ```
@@ -43,6 +44,7 @@ const USAGE: &str = "用法：
       对抽中的条目自己调用参考端 extract.mjs（--case-root 指向条目目录）与被测端；模板占位符 {html} {out} {case_id} {variant}，退出码 0 成功 / 1 该条给不出结果 / 其他为工具错误
   fl-conformance pixel-diff <参考.png> <被测.png> --layout <参考.json> [--diff-out <差异.png>] [--mask-out <掩码.png>]
   fl-conformance pixel-diff <参考.png> <被测.png> --exact [--diff-out <差异.png>]
+  fl-conformance divergences <divergences.toml>
   fl-conformance ratchet check <基线.json> <结果.json>
   fl-conformance ratchet bump  <基线.json> <结果.json>";
 
@@ -117,6 +119,20 @@ fn run(argv: &[&str]) -> Result<bool, String> {
         ["fuzz", "reduce", input_html, rest @ ..] => run_fuzz_reduce(input_html, rest),
         ["fuzz", "run", work_dir, rest @ ..] => run_fuzz_run(work_dir, rest),
         ["local-dict", entries_dir, rest @ ..] => run_local_dict(entries_dir, rest),
+        ["divergences", path] => {
+            // 逐条输出裁定状态（JSON）；有不完整 / 模板占位的条目时退出码 1，TOML 无法解析时 2。
+            let file: coverage::DivergencesFile =
+                toml::from_str(&read(path)?).map_err(|e| format!("{path} 无法解析：{e}"))?;
+            let statuses = coverage::divergence_statuses(&file);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&statuses).expect("DivergenceStatus 序列化不会失败")
+            );
+            for e in statuses.iter().flat_map(|s| &s.errors) {
+                eprintln!("✗ {e}");
+            }
+            Ok(statuses.iter().all(|s| s.errors.is_empty()))
+        }
         ["ratchet", "check", baseline, results] => {
             let b = ratchet::Ratchet::from_json(&read(baseline)?)?;
             let r = ratchet::Ratchet::from_json(&read(results)?)?;
