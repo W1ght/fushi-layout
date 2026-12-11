@@ -1,6 +1,6 @@
-# 脚本用例交互步骤声明规范（草案）
+# 脚本用例交互步骤声明规范
 
-> **状态：草案，需 Maintainer 批准。** 本格式与 `meta.variant` 步号后缀属于公共契约（Issue #19，`contract` 标签；见 [GOVERNANCE.md](../GOVERNANCE.md) 合并规则），Maintainer 批准后才去掉「草案」。批准前参考端已按本文实现，引擎侧暂不要依赖细节。
+> **状态：定稿（2026-12-11 由 W1ght 裁定）。** 本格式与 `meta.variant` 的 `-step<k>` 步号后缀属于公共契约（Issue #19，`contract` 标签）；之后的修改按 [GOVERNANCE.md](../GOVERNANCE.md) 合并规则走公共契约变更流程。参考端已按本文实现，引擎侧按本文对接。
 
 本文件定义带脚本用例（如词典条目中的译文开关、折叠面板、标签切换）的交互步骤声明与逐步 L1/L2 导出格式。参考端由 `conformance/reference/extract.mjs` 逐步执行（解析与执行逻辑在 `steps.mjs`），引擎侧按同一顺序执行。
 
