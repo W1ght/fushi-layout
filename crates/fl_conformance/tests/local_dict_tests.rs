@@ -112,12 +112,47 @@ fn redaction_whitelist_covers_every_mismatch_variant() {
             reference: vec![rect(0.0)],
             actual: vec![rect(0.25)],
         },
+        Mismatch::Path {
+            reference: s(),
+            actual: s(),
+        },
+        Mismatch::ClusterOffset {
+            path: s(),
+            node_index: 2,
+            index: 1,
+            text: s(),
+            reference: 3,
+            actual: 6,
+        },
     ];
+    // 每个变体都必须出现在上面的哨兵清单里：新增变体时这里的穷举匹配编译失败，逼着补哨兵。
+    let mut covered = std::collections::BTreeSet::new();
+    for m in &all {
+        covered.insert(match m {
+            Mismatch::Meta { .. } => "meta",
+            Mismatch::Path { .. } => "path",
+            Mismatch::Tag { .. } => "tag",
+            Mismatch::MissingChild { .. } => "missing_child",
+            Mismatch::ExtraChild { .. } => "extra_child",
+            Mismatch::BoxRect { .. } => "box_rect",
+            Mismatch::TextNodes { .. } => "text_nodes",
+            Mismatch::Clusters { .. } => "clusters",
+            Mismatch::ClusterOffset { .. } => "cluster_offset",
+            Mismatch::ClusterRect { .. } => "cluster_rect",
+        });
+    }
+    assert_eq!(covered.len(), 10, "哨兵清单漏了变体：{covered:?}");
     for m in &all {
         let r = local_dict::redact_mismatch(m);
         assert_no_secret(&r);
         assert_ne!(r.kind, "unknown");
     }
+    let co = local_dict::redact_mismatch(&all[10]);
+    assert_eq!(
+        (co.kind.as_str(), co.node_index, co.index, co.path),
+        ("cluster_offset", Some(2), Some(1), None)
+    );
+    assert_eq!(local_dict::redact_mismatch(&all[9]).kind, "path");
     let tag = local_dict::redact_mismatch(&all[2]);
     assert_eq!(tag.kind, "tag");
     assert_eq!(tag.path.as_deref(), Some("1/0"));
