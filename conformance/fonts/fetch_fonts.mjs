@@ -28,30 +28,31 @@ const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
  * @returns {Promise<Uint8Array>}
  */
 async function fetchWithRetry(url) {
-  /** @type {unknown} */
-  let lastError;
+  let lastError = new Error('下载失败');
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
       if (res.ok) {
         return new Uint8Array(await res.arrayBuffer());
       }
+      const err = new Error(`HTTP ${res.status}`);
       // 4xx（除 429 限流）属于确定性失败，不重试。
       if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-        throw new Error(`HTTP ${res.status}`);
+        throw err;
       }
-      lastError = new Error(`HTTP ${res.status}`);
+      lastError = err;
     } catch (e) {
-      lastError = e;
-      if (e instanceof Error && /^HTTP 4\d\d$/.test(e.message) && e.message !== 'HTTP 429') {
-        throw e;
+      const err = e instanceof Error ? e : new Error('网络请求异常');
+      lastError = err;
+      if (/^HTTP 4\d\d$/.test(err.message) && err.message !== 'HTTP 429') {
+        throw err;
       }
     }
     if (attempt < MAX_RETRIES) {
       await sleep(500 * 2 ** (attempt - 1));
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  throw lastError;
 }
 
 /** @param {{ file: string, path: string, sha256: string }} f */

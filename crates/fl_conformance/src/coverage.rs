@@ -154,8 +154,14 @@ pub fn check(
     has_smoke: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
-    let mut seen_locales: BTreeSet<&str> = BTreeSet::new();
+    check_locales(scripts, ui_locales, &mut errors);
+    let valid_cells = check_scripts_and_collect_cells(scripts, ratchet, has_smoke, &mut errors);
+    check_ratchet_cells(ratchet, &valid_cells, &mut errors);
+    errors
+}
 
+fn check_locales(scripts: &ScriptsFile, ui_locales: &[String], errors: &mut Vec<String>) {
+    let mut seen_locales: BTreeSet<&str> = BTreeSet::new();
     for locale in ui_locales {
         if !seen_locales.insert(locale.as_str()) {
             errors.push(format!("ui_locales.txt 存在重复界面语言：{locale}"));
@@ -185,7 +191,14 @@ pub fn check(
             errors.push(format!("[locales] {locale} 映射到不存在的文字 {script_id}"));
         }
     }
+}
 
+fn check_scripts_and_collect_cells(
+    scripts: &ScriptsFile,
+    ratchet: &Ratchet,
+    has_smoke: impl Fn(&str) -> bool,
+    errors: &mut Vec<String>,
+) -> BTreeSet<String> {
     let mut valid_cells: BTreeSet<String> = BTreeSet::new();
     for (id, s) in &scripts.scripts {
         if s.name.trim().is_empty() {
@@ -226,7 +239,14 @@ pub fn check(
             }
         }
     }
+    valid_cells
+}
 
+fn check_ratchet_cells(
+    ratchet: &Ratchet,
+    valid_cells: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
     for (key, cell) in &ratchet.cells {
         if cell.pass > cell.total {
             errors.push(format!(
@@ -240,8 +260,6 @@ pub fn check(
             ));
         }
     }
-
-    errors
 }
 
 /// 校验锁定字体清单（`fonts.json`）、`fonts.css` 与 T0 文字变量的一致性。

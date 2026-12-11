@@ -50,28 +50,53 @@ function parseArgs(argv) {
     timeout: 30000,
     inputs: [],
   };
+  const setters = {
+    '--chrome': (v) => {
+      opt.chrome = v;
+    },
+    '--out': (v) => {
+      opt.out = resolve(v);
+    },
+    '--viewport': (v) => {
+      opt.viewport = v;
+    },
+    '--dpr': (v) => {
+      opt.dpr = Number(v);
+    },
+    '--font-size': (v) => {
+      opt.fontSize = Number(v);
+    },
+    '--line-height': (v) => {
+      opt.lineHeight = v;
+    },
+    '--concurrency': (v) => {
+      opt.concurrency = Number(v);
+    },
+    '--timeout': (v) => {
+      opt.timeout = Number(v);
+    },
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    const next = () => {
+    if (a in setters) {
       if (i + 1 >= argv.length) usage(`${a} 缺参数`);
-      return argv[++i];
-    };
-    if (a === '--chrome') opt.chrome = next();
-    else if (a === '--out') opt.out = resolve(next());
-    else if (a === '--viewport') opt.viewport = next();
-    else if (a === '--dpr') opt.dpr = Number(next());
-    else if (a === '--font-size') opt.fontSize = Number(next());
-    else if (a === '--line-height') opt.lineHeight = next();
-    else if (a === '--concurrency') opt.concurrency = Number(next());
-    else if (a === '--timeout') opt.timeout = Number(next());
-    else if (a.startsWith('--')) usage(`未知参数 ${a}`);
-    else opt.inputs.push(resolve(a));
+      setters[a](argv[++i]);
+    } else if (a.startsWith('--')) {
+      usage(`未知参数 ${a}`);
+    } else {
+      opt.inputs.push(resolve(a));
+    }
   }
+  validateOptions(opt);
+  return opt;
+}
+
+function validateOptions(opt) {
   if (!/^\d+x\d+$/.test(opt.viewport)) usage('--viewport 形如 360x640');
   const [vw, vh] = opt.viewport.split('x').map(Number);
-  if (!(vw > 0) || !(vh > 0)) usage('--viewport 宽高必须是正整数');
-  if (!Number.isFinite(opt.dpr) || !(opt.dpr > 0)) usage('--dpr 必须是有限正数');
-  if (!Number.isFinite(opt.fontSize) || !(opt.fontSize > 0)) usage('--font-size 必须是有限正数');
+  if (vw <= 0 || vh <= 0) usage('--viewport 宽高必须是正整数');
+  if (!Number.isFinite(opt.dpr) || opt.dpr <= 0) usage('--dpr 必须是有限正数');
+  if (!Number.isFinite(opt.fontSize) || opt.fontSize <= 0) usage('--font-size 必须是有限正数');
   if (!isValidLineHeight(opt.lineHeight)) {
     usage(`--line-height 非法：${opt.lineHeight}（应为 normal 或正数/合法长度值）`);
   }
@@ -85,7 +110,6 @@ function parseArgs(argv) {
   if (!opt.chrome || !existsSync(opt.chrome)) {
     usage(`找不到 Chromium：${opt.chrome}（用 --chrome 或 CHROME 指定）`);
   }
-  return opt;
 }
 
 /** @param {string} v @returns {boolean} */
@@ -276,9 +300,10 @@ class Cdp {
   }
 
   /** @param {string} method @param {object} [params] @param {string} [sessionId] @param {number} [timeoutMs] */
-  send(method, params = {}, sessionId, timeoutMs = this.defaultTimeoutMs) {
+  send(method, params, sessionId, timeoutMs = this.defaultTimeoutMs) {
     if (this.closed) return Promise.reject(new Error(`CDP 已关闭，无法调用 ${method}`));
     const id = this.nextId++;
+    const payloadParams = params ?? {};
     return new Promise((ok, fail) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -286,7 +311,7 @@ class Cdp {
       }, timeoutMs);
       this.pending.set(id, { ok, fail, timer });
       try {
-        this.ws.send(JSON.stringify({ id, method, params, sessionId }));
+        this.ws.send(JSON.stringify({ id, method, params: payloadParams, sessionId }));
       } catch (e) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -407,7 +432,7 @@ async function unlockedFonts(cdp, sid) {
       }
     }
   }
-  return [...bad].sort();
+  return [...bad].sort((a, b) => a.localeCompare(b));
 }
 
 /**
@@ -432,11 +457,7 @@ async function extractCase(cdp, file, engine, variant, opt, vw, vh) {
       cdp.send('Page.enable', {}, sid),
       cdp.send('DOM.enable', {}, sid),
       cdp.send('CSS.enable', {}, sid),
-      cdp.send(
-        'Fetch.enable',
-        { patterns: [{ urlPattern: 'http://*' }, { urlPattern: 'https://*' }] },
-        sid,
-      ),
+      cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*://*' }] }, sid),
       cdp.send(
         'Emulation.setDeviceMetricsOverride',
         { width: vw, height: vh, deviceScaleFactor: opt.dpr, mobile: false },
@@ -451,8 +472,14 @@ async function extractCase(cdp, file, engine, variant, opt, vw, vh) {
 
     /** @type {string[]} */
     const blockedUrls = [];
+    const ALLOWED_LOCAL_SCHEMES = /^(file:|data:|about:|blob:)/i;
     offFetch = cdp.on('Fetch.requestPaused', sid, (params) => {
-      blockedUrls.push(params.request?.url ?? 'unknown');
+      const url = params.request?.url ?? '';
+      if (ALLOWED_LOCAL_SCHEMES.test(url)) {
+        cdp.send('Fetch.continueRequest', { requestId: params.requestId }, sid).catch(() => {});
+        return;
+      }
+      blockedUrls.push(url || 'unknown');
       cdp
         .send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }, sid)
         .catch(() => {});
