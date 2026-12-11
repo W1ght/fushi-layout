@@ -596,6 +596,14 @@ struct SimpleSelector {
     unsupported: bool,
 }
 
+/// 一次级联计算里整棵树共用的输入（文档与求值 `vw` / `vh` 用的视口尺寸）。
+#[derive(Clone, Copy)]
+struct CascadeTree<'a> {
+    dom: &'a DomTree,
+    viewport_w: f64,
+    viewport_h: f64,
+}
+
 /// 已解析的样式表集合（含收集到的 `@font-face` 与规则列表）。
 pub struct StyleEngine {
     rules: Vec<StyleRule>,
@@ -791,30 +799,29 @@ impl StyleEngine {
         let mut styles: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         if let Some(root) = dom.document_element() {
             let root_style = ComputedStyle::root_default(INITIAL_FONT_SIZE_PX, LineHeight::Normal);
-            self.compute_node(
+            let tree = CascadeTree {
                 dom,
-                root,
-                &root_style,
-                INITIAL_FONT_SIZE_PX,
                 viewport_w,
                 viewport_h,
-                &mut styles,
-            );
+            };
+            self.compute_node(&tree, root, &root_style, INITIAL_FONT_SIZE_PX, &mut styles);
         }
         styles
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compute_node(
         &self,
-        dom: &DomTree,
+        tree: &CascadeTree<'_>,
         id: NodeId,
         parent_style: &ComputedStyle,
         root_font_size: f64,
-        viewport_w: f64,
-        viewport_h: f64,
         out: &mut BTreeMap<NodeId, ComputedStyle>,
     ) {
+        let CascadeTree {
+            dom,
+            viewport_w,
+            viewport_h,
+        } = *tree;
         let is_root = dom.document_element() == Some(id);
         let mut style = if is_root {
             parent_style.clone()
@@ -1001,7 +1008,7 @@ impl StyleEngine {
         out.insert(id, style.clone());
         for &child in &dom.node(id).children {
             if matches!(dom.node(child).kind, NodeKind::Element { .. }) {
-                self.compute_node(dom, child, &style, cur_root_fs, viewport_w, viewport_h, out);
+                self.compute_node(tree, child, &style, cur_root_fs, out);
             }
         }
     }
@@ -1112,14 +1119,34 @@ fn inline_end_idx(wm: WritingMode, dir: Direction) -> usize {
     }
 }
 
+/// 把一条已解析 `var()` 的声明应用到计算样式上：按属性类别分派给下面的 `apply_*_declaration`，
+/// 返回引擎是否支持该属性（不支持的属性直接忽略）。
 fn apply_declaration(
     style: &mut ComputedStyle,
     parent: &ComputedStyle,
     key: &str,
     value: &str,
     ctx: LengthContext,
-) {
+) -> bool {
     let val = value.trim();
+    apply_display_declaration(style, parent, key, val)
+        || apply_writing_and_font_declaration(style, parent, key, val, ctx)
+        || apply_text_declaration(style, parent, key, val, ctx)
+        || apply_color_declaration(style, parent, key, val)
+        || apply_sizing_declaration(style, key, val, ctx)
+        || apply_margin_padding_declaration(style, key, val, ctx)
+        || apply_border_declaration(style, key, val, ctx)
+        || apply_flex_declaration(style, key, val, ctx)
+        || apply_overflow_and_transform_declaration(style, key, val, ctx)
+}
+
+/// `display`、`box-sizing` 与列表标记（CSS Display 3、CSS Box Sizing 3、CSS Lists 3）。返回 `key` 是否属于本类。
+fn apply_display_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    val: &str,
+) -> bool {
     match key {
         "display" => {
             style.display = match val.to_ascii_lowercase().as_str() {
@@ -1167,21 +1194,20 @@ fn apply_declaration(
                 style.list_style_position = parent.list_style_position;
             }
         }
-        "white-space" => {
-            style.white_space = match val.to_ascii_lowercase().as_str() {
-                "normal" => WhiteSpace::Normal,
-                "nowrap" => WhiteSpace::Nowrap,
-                "inherit" => parent.white_space,
-                _ => style.white_space,
-            };
-        }
-        "text-wrap-mode" => {
-            if val.eq_ignore_ascii_case("nowrap") {
-                style.white_space = WhiteSpace::Nowrap;
-            } else if val.eq_ignore_ascii_case("wrap") {
-                style.white_space = WhiteSpace::Normal;
-            }
-        }
+        _ => return false,
+    }
+    true
+}
+
+/// 书写模式、方向与字体（CSS Writing Modes 4、CSS Fonts 4、CSS Inline 3 `line-height`）。返回 `key` 是否属于本类。
+fn apply_writing_and_font_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
         "direction" => {
             if val.eq_ignore_ascii_case("rtl") {
                 style.direction = Direction::Rtl;
@@ -1200,7 +1226,7 @@ fn apply_declaration(
         "font-family" => {
             if val.eq_ignore_ascii_case("inherit") {
                 style.font_family = parent.font_family.clone();
-                return;
+                return true;
             }
             let stack: Vec<String> = split_top_level(val, b',')
                 .into_iter()
@@ -1227,6 +1253,35 @@ fn apply_declaration(
                 style.line_height = parent.line_height;
             } else if let Some(lh) = parse_line_height(val, ctx) {
                 style.line_height = lh;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// 文本排版（CSS Text 3/4、CSS Text Decoration 3、CSS Ruby 1）。返回 `key` 是否属于本类。
+fn apply_text_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
+        "white-space" => {
+            style.white_space = match val.to_ascii_lowercase().as_str() {
+                "normal" => WhiteSpace::Normal,
+                "nowrap" => WhiteSpace::Nowrap,
+                "inherit" => parent.white_space,
+                _ => style.white_space,
+            };
+        }
+        "text-wrap-mode" => {
+            if val.eq_ignore_ascii_case("nowrap") {
+                style.white_space = WhiteSpace::Nowrap;
+            } else if val.eq_ignore_ascii_case("wrap") {
+                style.white_space = WhiteSpace::Normal;
             }
         }
         "text-align" => {
@@ -1340,6 +1395,27 @@ fn apply_declaration(
                 }
             }
         }
+        "hyphens" | "-webkit-hyphens" => {
+            style.hyphens = match val.to_ascii_lowercase().as_str() {
+                "none" => Hyphens::None,
+                "manual" => Hyphens::Manual,
+                "auto" => Hyphens::Auto,
+                _ => style.hyphens,
+            };
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// 颜色与背景色（CSS Color 4、CSS Backgrounds 3）。返回 `key` 是否属于本类。
+fn apply_color_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    val: &str,
+) -> bool {
+    match key {
         "color" => {
             if val.eq_ignore_ascii_case("inherit") {
                 style.color = parent.color;
@@ -1352,6 +1428,19 @@ fn apply_declaration(
                 style.background_color = c;
             }
         }
+        _ => return false,
+    }
+    true
+}
+
+/// 尺寸与最小 / 最大尺寸，含逻辑属性（CSS Sizing 3、CSS Logical 1）。返回 `key` 是否属于本类。
+fn apply_sizing_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
         "width" => {
             if let Some(l) = parse_length_or_auto(val, ctx) {
                 style.width = l;
@@ -1436,6 +1525,19 @@ fn apply_declaration(
                 }
             }
         }
+        _ => return false,
+    }
+    true
+}
+
+/// 外边距与内边距，含逻辑属性（CSS Box 3、CSS Logical 1）。返回 `key` 是否属于本类。
+fn apply_margin_padding_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
         "margin" => {
             if let Some((edges, autos)) = parse_margin_edges(val, ctx) {
                 style.margin = edges;
@@ -1550,6 +1652,19 @@ fn apply_declaration(
                 style.padding[inline_end_idx(style.writing_mode, style.direction)] = px.max(0.0);
             }
         }
+        _ => return false,
+    }
+    true
+}
+
+/// 边框宽度 / 样式 / 颜色简写与逐边属性（CSS Backgrounds 3、CSS Logical 1）。返回 `key` 是否属于本类。
+fn apply_border_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
         "border" => apply_border_shorthand(style, &[0, 1, 2, 3], val, ctx),
         "border-top" => apply_border_shorthand(style, &[0], val, ctx),
         "border-right" => apply_border_shorthand(style, &[1], val, ctx),
@@ -1644,6 +1759,19 @@ fn apply_declaration(
                 style.border_color = c;
             }
         }
+        _ => return false,
+    }
+    true
+}
+
+/// Flex 布局与间距（CSS Flexbox 1、CSS Box Alignment 3）。返回 `key` 是否属于本类。
+fn apply_flex_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
         "gap" => {
             // `gap: <row-gap> <column-gap>?`
             let parts = split_top_level_ws(val);
@@ -1665,14 +1793,6 @@ fn apply_declaration(
             if let Some(px) = eval_length_px(val, ctx) {
                 style.row_gap = px.max(0.0);
             }
-        }
-        "hyphens" | "-webkit-hyphens" => {
-            style.hyphens = match val.to_ascii_lowercase().as_str() {
-                "none" => Hyphens::None,
-                "manual" => Hyphens::Manual,
-                "auto" => Hyphens::Auto,
-                _ => style.hyphens,
-            };
         }
         "flex-direction" => {
             style.flex_direction = match val.to_ascii_lowercase().as_str() {
@@ -1789,6 +1909,19 @@ fn apply_declaration(
                 style.order = n;
             }
         }
+        _ => return false,
+    }
+    true
+}
+
+/// 溢出、容器类型与变换（CSS Overflow 3、CSS Conditional 5、CSS Transforms 1）。返回 `key` 是否属于本类。
+fn apply_overflow_and_transform_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
         "overflow" | "overflow-x" | "overflow-y" => {
             let lower = val.to_ascii_lowercase();
             if split_top_level_ws(&lower)
@@ -1810,8 +1943,9 @@ fn apply_declaration(
         "transform-origin" => {
             apply_transform_origin(style, val, ctx);
         }
-        _ => {}
+        _ => return false,
     }
+    true
 }
 
 fn apply_margin_side(style: &mut ComputedStyle, side: usize, raw: &str, ctx: LengthContext) {
