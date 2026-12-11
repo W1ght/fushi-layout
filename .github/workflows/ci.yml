@@ -37,10 +37,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: JS 工具语法检查
+      - name: JS 工具语法检查与单测
         run: |
           node --check conformance/fonts/fetch_fonts.mjs
           node --check conformance/reference/extract.mjs
+          node --test conformance/reference/extract.test.mjs
       - uses: actions/cache@v4
         with:
           path: conformance/fonts/files

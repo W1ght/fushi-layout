@@ -248,6 +248,59 @@ features = ["basic"]
 }
 
 #[test]
+fn coverage_accepts_dict_cells_registered_in_dictionaries_toml() {
+    let scripts: coverage::ScriptsFile = toml::from_str(
+        r#"
+[locales]
+en = "latin"
+[scripts.latin]
+name = "Latin"
+tier = 0
+features = ["line-break"]
+"#,
+    )
+    .unwrap();
+    // 与词典登记源（dictionaries.toml）同形：未知字段（name / content / targets）忽略。
+    let dict_cells = coverage::dictionary_cells(
+        r#"
+[formats.mdx]
+name = "MDict"
+content = "html"
+capabilities = ["scripts", "ruby"]
+
+[[targets]]
+name = "Some MDX"
+format = "mdx"
+needs = ["scripts"]
+"#,
+    )
+    .unwrap();
+    assert!(dict_cells.contains("dict-mdx/scripts"));
+    assert!(dict_cells.contains("dict-mdx/ruby"));
+
+    let r = ratchet::Ratchet::from_json(
+        r#"{"cells":{
+            "latin/line-break":{"pass":0,"total":0},
+            "dict-mdx/scripts":{"pass":0,"total":0},
+            "dict-mdx/jquery":{"pass":0,"total":0}
+        }}"#,
+    )
+    .unwrap();
+    let locales = vec!["en".to_owned()];
+    let errors =
+        coverage::check_with_registered_cells(&scripts, &locales, &r, |_| true, &dict_cells);
+    // 登记过的 dict 格子放行；没登记的能力（jquery）仍判孤儿。
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("dict-mdx/jquery"));
+
+    // 没有词典登记源时，dict 格子一律无登记来源。
+    let errors = coverage::check(&scripts, &locales, &r, |_| true);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+
+    assert!(coverage::dictionary_cells("formats = 1").is_err());
+}
+
+#[test]
 fn fonts_guard_catches_manifest_css_and_t0_mismatches() {
     let scripts: coverage::ScriptsFile = toml::from_str(
         r#"

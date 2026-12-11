@@ -12,11 +12,22 @@
 //
 // 判定为失败的情况（宁可红，不出不可信的参考答案）：
 // - 页面里任何元素或伪元素（::before / ::after / ::marker）用到了非 @font-face 锁定字体；
+// - 任何受检节点的平台字体查询出错（查不到不等于没用系统字体）；
 // - 字体加载失败；
-// - 页面尝试发起 http/https 外网请求。
+// - 页面尝试发起 http/https 外网请求（load 前后均检查，直到写出参考答案前）。
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -156,16 +167,19 @@ function collectCases(inputs) {
 
 /**
  * 为用例生成安全的相对 case_id（位于 corpusRoot 之外的外部用例收进 external/，防止写出越界）。
+ * 语料内用例取相对 corpus/ 的路径；外部用例取「文件名 + 文件内容 sha256 前 8 位」，
+ * 只依赖文件内容，不依赖绝对路径，跨机器、跨检出位置稳定。
  * @param {string} file
+ * @param {string} [root] 语料根目录（默认 conformance/corpus）
  * @returns {string}
  */
-function resolveCaseId(file) {
-  const rel = relative(corpusRoot, file);
+export function resolveCaseId(file, root = corpusRoot) {
+  const rel = relative(root, file);
   const insideCorpus = rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
   if (insideCorpus) {
     return rel.split(sep).join('/');
   }
-  const hash = createHash('sha256').update(file).digest('hex').slice(0, 8);
+  const hash = createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 8);
   const stem = basename(file, '.html').replace(/[^A-Za-z0-9._-]/g, '_') || 'case';
   return `external/${stem}-${hash}.html`;
 }
@@ -213,7 +227,7 @@ async function launch(chrome, timeoutMs) {
 }
 
 /** 极简 CDP 客户端（flatten 会话，支持超时、断连清理与事件监听）。 */
-class Cdp {
+export class Cdp {
   /** @param {WebSocket} ws @param {number} defaultTimeoutMs */
   constructor(ws, defaultTimeoutMs) {
     this.ws = ws;
@@ -397,11 +411,12 @@ const FONT_CHECK_SKIP_TAGS = new Set(['head', 'script', 'style', 'title', 'templ
 
 /**
  * 收集页面里每个可见元素及伪元素（::before / ::after / ::marker）实际用到的平台字体；返回不在锁定集里的。
- * @param {Cdp} cdp
+ * 任何节点的字体查询出错都直接抛出（判用例失败）：查不到不等于没用系统字体，宁可红。
+ * @param {Pick<Cdp, 'send'>} cdp
  * @param {string} sid
  * @returns {Promise<string[]>}
  */
-async function unlockedFonts(cdp, sid) {
+export async function unlockedFonts(cdp, sid) {
   const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, sid);
   /** @type {number[]} */
   const ids = [];
@@ -423,7 +438,11 @@ async function unlockedFonts(cdp, sid) {
     const batch = ids.slice(i, i + BATCH_SIZE);
     const results = await Promise.all(
       batch.map((nodeId) =>
-        cdp.send('CSS.getPlatformFontsForNode', { nodeId }, sid).catch(() => ({ fonts: [] })),
+        cdp.send('CSS.getPlatformFontsForNode', { nodeId }, sid).catch((e) => {
+          throw new Error(
+            `字体检查失败：节点 ${nodeId} 查询平台字体出错（${e instanceof Error ? e.message : String(e)}）`,
+          );
+        }),
       ),
     );
     for (const { fonts } of results) {
@@ -433,6 +452,34 @@ async function unlockedFonts(cdp, sid) {
     }
   }
   return [...bad].sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * 被拦截的外网请求非空即抛错。load 前后各查一次（load 之后发出的请求同样判红）。
+ * @param {readonly string[]} blockedUrls
+ * @param {string} stage 检查时机，写进错误信息
+ * @returns {void}
+ */
+export function assertNoBlockedRequests(blockedUrls, stage) {
+  if (blockedUrls.length > 0) {
+    throw new Error(`禁止外网请求（${stage}）：[${[...new Set(blockedUrls)].join(', ')}]`);
+  }
+}
+
+/**
+ * 导航并等待 load 事件。先挂上 load 等待再导航；导航失败时 load 等待仍会按超时 reject，
+ * 用 Promise.all 同时接住两者，避免出现无人处理的 rejection 让 Node 进程退出。
+ * @param {Pick<Cdp, 'send' | 'once'>} cdp
+ * @param {string} sid
+ * @param {string} url
+ * @returns {Promise<void>}
+ */
+export async function navigateAndWaitLoad(cdp, sid, url) {
+  const loaded = cdp.once('Page.loadEventFired', sid);
+  const navigated = cdp.send('Page.navigate', { url }, sid).then((r) => {
+    if (r?.errorText) throw new Error(`导航失败：${r.errorText}`);
+  });
+  await Promise.all([navigated, loaded]);
 }
 
 /**
@@ -485,13 +532,8 @@ async function extractCase(cdp, file, engine, variant, opt, vw, vh) {
         .catch(() => {});
     });
 
-    const loaded = cdp.once('Page.loadEventFired', sid);
-    await cdp.send('Page.navigate', { url: pathToFileURL(file).href }, sid);
-    await loaded;
-
-    if (blockedUrls.length > 0) {
-      throw new Error(`禁止外网请求：[${[...new Set(blockedUrls)].join(', ')}]`);
-    }
+    await navigateAndWaitLoad(cdp, sid, pathToFileURL(file).href);
+    assertNoBlockedRequests(blockedUrls, 'load 前');
 
     const fontState = await cdp.send(
       'Runtime.evaluate',
@@ -524,6 +566,8 @@ async function extractCase(cdp, file, engine, variant, opt, vw, vh) {
       root: JSON.parse(tree.result.value),
     };
     const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
+    // load 之后（字体加载、脚本定时器等）发出的外网请求：提取结束、写出参考答案前再查一次。
+    assertNoBlockedRequests(blockedUrls, 'load 后');
     const outBase = resolve(opt.out, caseId.replace(/\.html$/, ''), variant);
     const relOut = relative(opt.out, outBase);
     if (relOut.startsWith('..') || isAbsolute(relOut)) {
@@ -594,4 +638,21 @@ async function main() {
   process.exit(failures ? 1 : 0);
 }
 
-await main();
+/**
+ * 本模块是否作为入口脚本运行（被测试 import 时只导出函数、不跑 main）。
+ * 两边都取 realpath，Windows 上再忽略大小写，避免盘符 / 符号链接差异导致 main 被静默跳过。
+ * @returns {boolean}
+ */
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  /** @param {string} p @returns {string} */
+  const norm = (p) => {
+    const real = realpathSync(p);
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  };
+  return norm(resolve(process.argv[1])) === norm(fileURLToPath(import.meta.url));
+}
+
+if (isEntryPoint()) {
+  await main();
+}
