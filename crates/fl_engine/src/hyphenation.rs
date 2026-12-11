@@ -8,7 +8,7 @@
 //! `.hyb` 文件**，不在仓库里复制任何断字模式：调用方用 `--hyphen-data <目录>` 指向参考端 Chromium
 //! 自带的 `hyphen-data` 目录（Chrome for Testing / chrome-headless-shell 安装目录里就有）。
 //! 词典文件各自的许可（多数为 MIT / LPPL / 自定义宽松许可）随数据一起由 Chromium 分发；本仓库
-//! 只包含读取格式的 GPL-3.0 代码，不分发词典，因此不产生许可兼容问题。
+//! 只包含读取格式的 MPL-2.0 代码，不分发词典，因此不产生许可兼容问题。
 //!
 //! ## 算法（逐项对应 Blink 源码）
 //!

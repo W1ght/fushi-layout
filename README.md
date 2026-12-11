@@ -44,4 +44,4 @@ cargo run -p fl_conformance -- diff <参考.json> <被测.json>
 
 ## 许可
 
-GPL-3.0-only，见 [LICENSE](LICENSE)。对照字体为 OFL-1.1（不入库，由脚本下载）。
+MPL-2.0，见 [LICENSE](LICENSE)。对照字体为 OFL-1.1（不入库，由脚本下载）。
