@@ -1,6 +1,7 @@
 # 对照矩阵。每个用例 × 每个组合都要分别在参考端和被测端渲染再比对。
 # 全排列会爆炸：core 组合全量跑，其余维度用两两覆盖（pairwise）生成。
-# variant id 由各维度取值拼成，如 w360-h640-dpr2-f16-lh1.5-hor-light。
+# variant id 由全部 7 个维度的取值拼成（未指定的取默认值，见 docs/matrix-injection.md），
+# 如 w360-h640-dpr2-f16-lh1.5-hor-light-s1。
 
 [dimensions]
 viewport = ["360x640", "390x844", "768x1024", "1280x800", "1920x1080"]

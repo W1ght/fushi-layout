@@ -26,7 +26,10 @@ pub struct DumpMeta {
     pub engine: String,
     /// 用例 id：相对 `conformance/corpus/` 的路径。
     pub case_id: String,
-    /// 矩阵组合 id（见 `conformance/matrix.toml`）。
+    /// 矩阵组合 id（见 `conformance/matrix.toml` 与 `docs/matrix-injection.md`）：始终包含全部
+    /// 7 个维度，未指定的取默认值，形如
+    /// `w<宽>-h<高>-dpr<dpr>-f<字号>-lh<行高>-<hor|vrl|vlr>-<主题>-s<UI 缩放>`，
+    /// 例如 `w360-h640-dpr2-f16-lhnormal-hor-light-s1`。
     pub variant: String,
     pub viewport: Size,
     pub device_pixel_ratio: f64,

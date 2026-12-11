@@ -53,11 +53,11 @@ node conformance/fonts/fetch_fonts.mjs
 node conformance/reference/extract.mjs conformance/corpus/wpt
 
 # 3. 验证所有 (测试页, 参考页) 截图 L3 像素完全相等
-node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w360-h640-dpr2-f16-lhnormal
+node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w360-h640-dpr2-f16-lhnormal-hor-light-s1
 
 # 4. 在 WPT 默认 800x600@1x 视口再次验证（CI 两个视口都跑）
 node conformance/reference/extract.mjs --viewport 800x600 --dpr 1 conformance/corpus/wpt
-node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal
+node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal-hor-light-s1
 ```
 
 参考答案以 CI（Linux `google-chrome`）为准。`wpt.toml` 里登记了 `reference_known_failure` 的用例在对应 variant 上应当「仍失败」，校验器把它们单独计数；在 Windows / macOS 本地跑时这些用例可能像素全等、被报成「已通过」，这是字体后端差异而非回归，见 [docs/conformance.md](../../../docs/conformance.md#参考端已知失败)。

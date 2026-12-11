@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // WPT L3 reftest 像素完全相等校验器（只用 Node 内置模块）。
 // 用法：
-//   node conformance/corpus/wpt/verify_reftests.mjs [--dir conformance/out/reference] [--variant w360-h640-dpr2-f16-lhnormal]
+//   node conformance/corpus/wpt/verify_reftests.mjs [--dir conformance/out/reference] [--variant w360-h640-dpr2-f16-lhnormal-hor-light-s1]
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
@@ -27,7 +27,7 @@ function parseArgs(argv) {
   const opt = {
     manifest: defaultManifest,
     dir: join(repoRoot, 'conformance', 'out', 'reference'),
-    variant: 'w360-h640-dpr2-f16-lhnormal',
+    variant: 'w360-h640-dpr2-f16-lhnormal-hor-light-s1',
   };
   for (let i = 0; i < argv.length; i += 2) {
     const key = FLAGS[argv[i]];

@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildBatchArgs, isInsideCorpus, parseArgs } from './batch.mjs';
+import { buildBatchArgs, buildExtractArgs, isInsideCorpus, parseArgs } from './batch.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const corpus = resolve(here, '..', 'corpus');
@@ -45,4 +45,31 @@ test('指定 --actual 时语料外输入是用法错误（退出码 2，在提�
   });
   assert.equal(res.status, 2, res.stderr);
   assert.match(res.stderr, /必须位于/);
+});
+
+test('提取与比对都按完整 7 维组合 id：extract.mjs 收到全部维度，batch 不做 4 维去重', () => {
+  const opt = parseArgs(['--actual', join(tmpdir(), 'actual')]);
+  const args = buildBatchArgs(opt, join(tmpdir(), 'r.json'), false);
+  assert.ok(!args.includes('--active-dims'));
+  const v = {
+    id: 'w390-h844-dpr3-f20-lh1.5-vrl-dark-s1',
+    viewport: '390x844',
+    device_pixel_ratio: 3,
+    font_size_px: 20,
+    line_height: '1.5',
+    writing_mode: 'vertical-rl',
+    theme: 'dark',
+    ui_scale: 1,
+    core: true,
+  };
+  const ex = buildExtractArgs(v, opt);
+  const flag = (name) => ex[ex.indexOf(name) + 1];
+  assert.equal(flag('--viewport'), '390x844');
+  assert.equal(flag('--dpr'), '3');
+  assert.equal(flag('--font-size'), '20');
+  assert.equal(flag('--line-height'), '1.5');
+  assert.equal(flag('--writing-mode'), 'vertical-rl');
+  assert.equal(flag('--theme'), 'dark');
+  assert.equal(flag('--ui-scale'), '1');
+  assert.deepEqual(ex.slice(-opt.inputs.length), opt.inputs);
 });
