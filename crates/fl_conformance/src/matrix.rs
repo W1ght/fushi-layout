@@ -135,6 +135,15 @@ fn validate_dimensions(d: &Dimensions) -> Result<[usize; 7], String> {
     check_non_empty("theme", d.theme.len())?;
     check_non_empty("ui_scale", d.ui_scale.len())?;
 
+    // 取值重复会展开出 id 相同的重复组合（参考端输出互相覆盖、格子重复计数）。
+    check_unique("viewport", &d.viewport)?;
+    check_unique("device_pixel_ratio", &d.device_pixel_ratio)?;
+    check_unique("font_size_px", &d.font_size_px)?;
+    check_unique("line_height", &d.line_height)?;
+    check_unique("writing_mode", &d.writing_mode)?;
+    check_unique("theme", &d.theme)?;
+    check_unique("ui_scale", &d.ui_scale)?;
+
     for vp in &d.viewport {
         parse_viewport(vp)?;
     }
@@ -163,6 +172,16 @@ fn validate_dimensions(d: &Dimensions) -> Result<[usize; 7], String> {
         d.theme.len(),
         d.ui_scale.len(),
     ])
+}
+
+/// 维度取值不得重复（浮点按数值相等判断，`2` 与 `2.0` 视为重复）。
+fn check_unique<T: PartialEq + std::fmt::Display>(name: &str, values: &[T]) -> Result<(), String> {
+    for (i, v) in values.iter().enumerate() {
+        if values[..i].contains(v) {
+            return Err(format!("matrix.toml [dimensions] {name} 存在重复取值：{v}"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_viewport(vp: &str) -> Result<(u32, u32), String> {

@@ -134,6 +134,12 @@ fn repository_smoke_declared_features_exist_in_ratchet() {
     assert!(cases.len() >= 9, "至少包含 9 个冒烟用例");
     for c in &cases {
         assert!(
+            c.mapping_error.is_none(),
+            "用例 {} 格子映射失败：{:?}",
+            c.case_id,
+            c.mapping_error
+        );
+        assert!(
             !c.features.is_empty(),
             "用例 {} 缺少 <meta name=\"fl-features\"> 声明",
             c.case_id
@@ -174,27 +180,171 @@ fn parse_declared_features_handles_quotes_comments_scripts_and_order() {
 }
 
 #[test]
-fn case_cells_maps_smoke_dict_and_explicit_cross_cells() {
+fn case_cells_maps_smoke_dict_and_own_prefix_explicit_cells() {
     let smoke = runner::case_cells(
         "smoke/japanese/vertical.html",
-        &["vertical".to_owned(), "latin/line-break".to_owned()],
-    );
+        &["vertical".to_owned(), "japanese/kinsoku".to_owned()],
+    )
+    .unwrap();
     assert_eq!(
         smoke,
         vec![
             "japanese/vertical".to_owned(),
-            "latin/line-break".to_owned()
+            "japanese/kinsoku".to_owned()
         ]
     );
 
     let dict = runner::case_cells(
         "dict/mdx/styled-entry.html",
-        &["scripts".to_owned(), "flex".to_owned()],
-    );
+        &[
+            "scripts".to_owned(),
+            "flex".to_owned(),
+            "dict-mdx/flex".to_owned(),
+        ],
+    )
+    .unwrap();
     assert_eq!(
         dict,
         vec!["dict-mdx/scripts".to_owned(), "dict-mdx/flex".to_owned()]
     );
+}
+
+#[test]
+fn case_cells_rejects_foreign_prefix_unmapped_dir_and_empty_features() {
+    let f = |s: &str| s.to_owned();
+    // 文字用例不能给其他文字 / 词典格式的格子计数；词典用例同理。
+    let e = runner::case_cells(
+        "smoke/japanese/vertical.html",
+        &[f("vertical"), f("latin/line-break")],
+    )
+    .unwrap_err();
+    assert!(e.contains("latin/line-break"), "{e}");
+    assert!(runner::case_cells("smoke/latin/basic.html", &[f("dict-mdx/scripts")]).is_err());
+    assert!(runner::case_cells("dict/mdx/a.html", &[f("dict-dsl/images")]).is_err());
+    assert!(runner::case_cells("dict/mdx/a.html", &[f("mdx/images")]).is_err());
+    assert!(runner::case_cells("smoke/latin/basic.html", &[f("latin/a/b")]).is_err());
+    // 不在 smoke/<文字>/ 或 dict/<格式>/ 下、或没有声明特性的用例映射不到格子。
+    assert!(runner::case_cells("wpt/css-text/a.html", &[f("line-break")]).is_err());
+    assert!(runner::case_cells("smoke/latin.html", &[f("line-break")]).is_err());
+    let e = runner::case_cells("smoke/latin/basic.html", &[]).unwrap_err();
+    assert!(e.contains("fl-features"), "{e}");
+}
+
+#[test]
+fn batch_runner_fails_cases_without_reference_or_cells_and_scopes_discovery() {
+    let tmp = std::env::temp_dir().join(format!("fl-batch-case-errors-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let corpus = tmp.join("corpus");
+    let ref_dir = tmp.join("ref");
+    let actual_dir = tmp.join("actual");
+    fs::create_dir_all(corpus.join("smoke/latin")).unwrap();
+    fs::create_dir_all(corpus.join("smoke/thai")).unwrap();
+    fs::create_dir_all(corpus.join("wpt")).unwrap();
+    let meta = |features: &str| {
+        format!(r#"<!DOCTYPE html><head><meta name="fl-features" content="{features}"></head>"#)
+    };
+    fs::write(corpus.join("smoke/latin/basic.html"), meta("line-break")).unwrap();
+    // 参考端提取失败：没有任何参考转储。
+    fs::write(corpus.join("smoke/thai/basic.html"), meta("marks")).unwrap();
+    // 无 fl-features、且不在 smoke/ dict/ 下。
+    fs::write(corpus.join("wpt/a.html"), "<!DOCTYPE html><p>x</p>").unwrap();
+
+    let v1 = "w360-h640-dpr2-f16-lhnormal";
+    let stem = "smoke/latin/basic";
+    for (base, engine) in [(&ref_dir, "chromium/1"), (&actual_dir, "fushi/0.1")] {
+        let path = base.join(stem).join(format!("{v1}.json"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            sample_dump(engine, "smoke/latin/basic.html", v1, 8.0).to_json(),
+        )
+        .unwrap();
+    }
+
+    // 自动发现 variant：thai 无参考转储、wpt 无格子，都计为用例级失败，不被静默跳过。
+    let cases = runner::discover_cases(&corpus).unwrap();
+    assert_eq!(cases.len(), 3);
+    let report = runner::run_batch(&cases, &[], &ref_dir, &actual_dir, 1.0 / 64.0, None).unwrap();
+    assert_eq!(report.total_runs, 1);
+    assert_eq!(report.failed_runs, 0);
+    let errored: Vec<&str> = report
+        .case_errors
+        .iter()
+        .map(|e| e.case_id.as_str())
+        .collect();
+    assert_eq!(errored, vec!["smoke/thai/basic.html", "wpt/a.html"]);
+    assert!(!report.is_success());
+
+    // 限定范围后只比对 latin：case_id 仍相对语料根，整批通过。
+    let scoped = runner::discover_cases_in(&corpus, &[corpus.join("smoke/latin")]).unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].case_id, "smoke/latin/basic.html");
+    assert_eq!(scoped[0].cells, vec!["latin/line-break".to_owned()]);
+    let report = runner::run_batch(&scoped, &[], &ref_dir, &actual_dir, 1.0 / 64.0, None).unwrap();
+    assert!(report.is_success(), "{report:?}");
+    let single =
+        runner::discover_cases_in(&corpus, &[corpus.join("smoke/latin/basic.html")]).unwrap();
+    assert_eq!(single, scoped);
+    // 范围不在语料根下判错。
+    assert!(runner::discover_cases_in(&corpus, std::slice::from_ref(&ref_dir)).is_err());
+
+    // CLI：整个语料 → 退出码 1；--scope 只比 latin → 退出码 0。
+    let bin = env!("CARGO_BIN_EXE_fl-conformance");
+    let report_out = tmp.join("report.json");
+    let base_args = [
+        "batch",
+        corpus.to_str().unwrap(),
+        ref_dir.to_str().unwrap(),
+        actual_dir.to_str().unwrap(),
+        "--variant",
+        v1,
+        "--report-out",
+        report_out.to_str().unwrap(),
+    ];
+    let whole = Command::new(bin).args(base_args).status().unwrap();
+    assert_eq!(whole.code(), Some(1));
+    let latin_scope = corpus.join("smoke/latin");
+    let scoped_cli = Command::new(bin)
+        .args(base_args)
+        .args(["--scope", latin_scope.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(scoped_cli.success());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn matrix_rejects_duplicate_dimension_values() {
+    let base = r#"
+[dimensions]
+viewport = ["360x640", "390x844"]
+device_pixel_ratio = [2, 3]
+font_size_px = [16, 20]
+line_height = ["normal", "1.5"]
+writing_mode = ["horizontal-tb", "vertical-rl"]
+theme = ["light", "dark"]
+ui_scale = [1, 1.25]
+"#;
+    let config = matrix::MatrixConfig::from_toml(base).unwrap();
+    assert!(matrix::expand(&config, false).is_ok());
+
+    for (from, to, dim) in [
+        (
+            r#"["360x640", "390x844"]"#,
+            r#"["360x640", "360x640"]"#,
+            "viewport",
+        ),
+        ("[2, 3]", "[2, 2.0]", "device_pixel_ratio"),
+        ("[16, 20]", "[16, 16]", "font_size_px"),
+        (r#"["normal", "1.5"]"#, r#"["1.5", "1.5"]"#, "line_height"),
+        (r#"["light", "dark"]"#, r#"["dark", "dark"]"#, "theme"),
+        ("[1, 1.25]", "[1.25, 1.25]", "ui_scale"),
+    ] {
+        let config = matrix::MatrixConfig::from_toml(&base.replace(from, to)).unwrap();
+        let err = matrix::expand(&config, false).unwrap_err();
+        assert!(err.contains(dim) && err.contains("重复"), "{dim}: {err}");
+    }
 }
 
 #[test]

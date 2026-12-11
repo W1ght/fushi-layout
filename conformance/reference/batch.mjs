@@ -13,15 +13,34 @@
 //        [--actual <被测输出目录>] [--baseline conformance/ratchet.json]
 //        [--ratchet-out <结果.json>] [--report-out <报告.json>] [--check-baseline]
 //        [--fl-bin <fl-conformance 路径>] [<语料目录或文件> ...]
+//
+// 比对范围与提取范围一致：给出的语料目录 / 文件（默认 corpus/smoke）以 `--scope` 传给 batch，
+// 只比对这些用例；指定 --actual 时它们必须位于 conformance/corpus/ 下（case_id 相对语料根计算）。
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const conformanceDir = resolve(here, '..');
 const repoRoot = resolve(conformanceDir, '..');
 const extractScript = join(here, 'extract.mjs');
+const corpusRoot = join(conformanceDir, 'corpus');
+
+/**
+ * @typedef {object} BatchOptions
+ * @property {string} matrix matrix.toml 绝对路径
+ * @property {boolean} coreOnly 只跑 [[core]] 组合
+ * @property {string} chrome Chromium 可执行文件（空串表示交给 extract.mjs 自动探测）
+ * @property {string} out 参考端输出目录
+ * @property {string} actual 被测端输出目录（空串表示只提取、不比对）
+ * @property {string} baseline ratchet 基线路径
+ * @property {string} ratchetOut 本次 ratchet 结果输出路径（空串用默认值）
+ * @property {string} reportOut 批量报告输出路径（空串打印到 stdout）
+ * @property {boolean} checkBaseline 比对后执行 ratchet check
+ * @property {string} flBin fl-conformance 可执行文件（空串表示 cargo run）
+ * @property {string[]} inputs 语料目录或 .html 用例（绝对路径）；提取与比对共用
+ */
 
 /** @param {string} msg @returns {never} */
 function usage(msg) {
@@ -29,7 +48,13 @@ function usage(msg) {
   process.exit(2);
 }
 
-function parseArgs(argv) {
+/**
+ * 解析命令行参数；非法参数以退出码 2 退出。
+ * @param {string[]} argv 去掉 node 与脚本路径后的参数
+ * @returns {BatchOptions}
+ */
+export function parseArgs(argv) {
+  /** @type {BatchOptions} */
   const opt = {
     matrix: join(conformanceDir, 'matrix.toml'),
     coreOnly: false,
@@ -63,15 +88,51 @@ function parseArgs(argv) {
     else opt.inputs.push(resolve(a));
   }
   if (!existsSync(opt.matrix)) usage(`找不到矩阵配置：${opt.matrix}`);
-  if (opt.inputs.length === 0) opt.inputs.push(join(conformanceDir, 'corpus', 'smoke'));
+  if (opt.inputs.length === 0) opt.inputs.push(join(corpusRoot, 'smoke'));
+  if (opt.actual) {
+    for (const input of opt.inputs) {
+      if (!isInsideCorpus(input)) usage(`指定 --actual 时语料输入必须位于 ${corpusRoot} 下：${input}`);
+    }
+  }
   return opt;
+}
+
+/**
+ * 路径是否位于语料根目录内（含根目录本身）。存在时按 realpath 比较。
+ * @param {string} p 绝对路径
+ * @param {string} [root] 语料根目录
+ * @returns {boolean}
+ */
+export function isInsideCorpus(p, root = corpusRoot) {
+  /** @param {string} x @returns {string} */
+  const real = (x) => (existsSync(x) ? realpathSync(x) : x);
+  const rel = relative(real(root), real(p));
+  return !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * 构造 `fl-conformance batch` 参数：比对范围用 `--scope` 限定为与提取相同的输入。
+ * @param {BatchOptions} opt
+ * @param {string} ratchetOut 本次 ratchet 结果输出路径
+ * @param {boolean} hasBaseline 基线文件是否存在
+ * @returns {string[]}
+ */
+export function buildBatchArgs(opt, ratchetOut, hasBaseline) {
+  const args = ['batch', corpusRoot, opt.out, opt.actual, '--matrix', opt.matrix, '--active-dims'];
+  if (opt.coreOnly) args.push('--core-only');
+  for (const input of opt.inputs) args.push('--scope', input);
+  if (hasBaseline) args.push('--baseline', opt.baseline);
+  args.push('--ratchet-out', ratchetOut);
+  if (opt.reportOut) args.push('--report-out', opt.reportOut);
+  return args;
 }
 
 /**
  * 调用 fl-conformance（优先使用 --fl-bin，否则通过 cargo run 调用）。
  * @param {string} flBin
  * @param {string[]} args
- * @param {boolean} captureStdout
+ * @param {boolean} [captureStdout]
+ * @returns {import('node:child_process').SpawnSyncReturns<string>}
  */
 function runFlConformance(flBin, args, captureStdout = false) {
   const cmd = flBin || 'cargo';
@@ -83,6 +144,10 @@ function runFlConformance(flBin, args, captureStdout = false) {
   });
 }
 
+/**
+ * 入口：展开矩阵 → 逐组合提取参考端 → （可选）批量比对与 ratchet 守卫；以退出码结束进程。
+ * @returns {void}
+ */
 function main() {
   const opt = parseArgs(process.argv.slice(2));
 
@@ -131,21 +196,8 @@ function main() {
     process.exit(0);
   }
 
-  const corpusRoot = join(conformanceDir, 'corpus');
-  const batchArgs = [
-    'batch',
-    corpusRoot,
-    opt.out,
-    opt.actual,
-    '--matrix',
-    opt.matrix,
-    '--active-dims',
-  ];
-  if (opt.coreOnly) batchArgs.push('--core-only');
-  if (existsSync(opt.baseline)) batchArgs.push('--baseline', opt.baseline);
   const ratchetOut = opt.ratchetOut || join(conformanceDir, 'out', 'ratchet-result.json');
-  batchArgs.push('--ratchet-out', ratchetOut);
-  if (opt.reportOut) batchArgs.push('--report-out', opt.reportOut);
+  const batchArgs = buildBatchArgs(opt, ratchetOut, existsSync(opt.baseline));
 
   const batchRes = runFlConformance(opt.flBin, batchArgs, false);
   if (opt.checkBaseline && existsSync(opt.baseline) && existsSync(ratchetOut)) {
@@ -157,4 +209,18 @@ function main() {
   process.exit(batchRes.status ?? 1);
 }
 
-main();
+/**
+ * 本模块是否作为入口脚本运行（被测试 import 时不跑 main）。
+ * @returns {boolean}
+ */
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  /** @param {string} p @returns {string} */
+  const norm = (p) => {
+    const real = realpathSync(p);
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  };
+  return norm(resolve(process.argv[1])) === norm(fileURLToPath(import.meta.url));
+}
+
+if (isEntryPoint()) main();

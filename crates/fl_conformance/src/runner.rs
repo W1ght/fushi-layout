@@ -3,7 +3,9 @@
 //! 工作流：
 //! 1. 扫描语料目录（`conformance/corpus/`）下的 `.html` 用例，解析 `<meta name="fl-features" content="...">`；
 //! 2. 根据用例所在目录（`smoke/<文字>/`、`dict/<格式>/`）与声明的特性映射到 `ratchet.json` 格子键；
+//!    特性只能落到用例自己所属的格子前缀，映射不到任何格子的用例判失败；
 //! 3. 对每个 `用例 × variant` 调用 [`crate::diff::compare`] 比对参考端与被测端的 L1 JSON；
+//!    自动发现 variant 时参考端一个转储都没有的用例判失败（参考端提取失败不能被静默跳过）；
 //! 4. 汇总每个格子的 `pass / total`，输出 [`Ratchet`] 结果与失败清单。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +27,16 @@ pub struct CorpusCase {
     pub features: Vec<String>,
     /// 映射后的 `ratchet.json` 格子键列表，如 `japanese/vertical`。
     pub cells: Vec<String>,
+    /// 格子映射失败的原因（见 [`case_cells`]）；有值时用例不参与比对、直接计为失败。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mapping_error: Option<String>,
+}
+
+/// 用例级失败：格子映射失败、或参考端没有任何转储，无法产生任何 `(用例, variant)` 比对。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CaseError {
+    pub case_id: String,
+    pub error: String,
 }
 
 /// 单个 `(用例, variant)` 的比对结果。
@@ -48,6 +60,15 @@ pub struct BatchReport {
     pub failed_runs: usize,
     pub ratchet: Ratchet,
     pub failures: Vec<RunOutcome>,
+    /// 用例级失败；非空时整批判失败。
+    pub case_errors: Vec<CaseError>,
+}
+
+impl BatchReport {
+    /// 整批是否通过：至少跑了一次比对、没有比对失败、也没有用例级失败。
+    pub fn is_success(&self) -> bool {
+        self.total_runs > 0 && self.failed_runs == 0 && self.case_errors.is_empty()
+    }
 }
 
 /// 从 HTML 源码中提取 `<meta name="fl-features" content="...">` 声明的特性名。
@@ -120,37 +141,87 @@ pub fn parse_declared_features(html: &str) -> Vec<String> {
 ///
 /// - `smoke/<文字>/...` → `<文字>/<特性>`
 /// - `dict/<格式>/...` → `dict-<格式>/<特性>`
-/// - 若特性本身已含 `/`（显式跨格子写法），则原样保留。
-pub fn case_cells(case_id: &str, features: &[String]) -> Vec<String> {
+/// - 特性也可写成完整格子键 `<前缀>/<特性>`，但前缀必须是该用例自己的（文字或 `dict-<格式>`），
+///   不能给其他文字 / 格式的格子计数。
+///
+/// 以下情况返回错误（用例判失败）：用例不在 `smoke/<文字>/` 或 `dict/<格式>/` 下、
+/// 特性指向其他前缀的格子、映射结果为空（缺 `fl-features` 声明）。
+pub fn case_cells(case_id: &str, features: &[String]) -> Result<Vec<String>, String> {
     let parts: Vec<&str> = case_id.split('/').collect();
-    let prefix: Option<String> = match parts.as_slice() {
-        ["smoke", script, ..] if !script.is_empty() => Some((*script).to_owned()),
-        ["dict", format, ..] if !format.is_empty() => Some(format!("dict-{format}")),
-        _ => None,
+    let prefix: String = match parts.as_slice() {
+        ["smoke", script, _, ..] if !script.is_empty() => (*script).to_owned(),
+        ["dict", format, _, ..] if !format.is_empty() => format!("dict-{format}"),
+        _ => {
+            return Err(format!(
+                "用例 {case_id} 不在 smoke/<文字>/ 或 dict/<格式>/ 下，无法映射到 ratchet 格子"
+            ))
+        }
     };
 
     let mut out: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for feature in features {
-        let key = if feature.contains('/') {
-            feature.clone()
-        } else if let Some(p) = &prefix {
-            format!("{p}/{feature}")
-        } else {
-            continue;
+        let key = match feature.split_once('/') {
+            Some((p, f)) if p == prefix && !f.is_empty() && !f.contains('/') => feature.clone(),
+            Some(_) => {
+                return Err(format!(
+                    "用例 {case_id} 的 fl-features 项 {feature} 不属于本用例的格子前缀 {prefix}/"
+                ))
+            }
+            None => format!("{prefix}/{feature}"),
         };
         if seen.insert(key.clone()) {
             out.push(key);
         }
     }
-    out
+    if out.is_empty() {
+        return Err(format!(
+            "用例 {case_id} 没有映射到任何 ratchet 格子（缺 <meta name=\"fl-features\"> 声明）"
+        ));
+    }
+    Ok(out)
 }
 
 /// 递归扫描语料目录，返回按 `case_id` 排序的全部 `.html` 用例。
 pub fn discover_cases(corpus_dir: &Path) -> Result<Vec<CorpusCase>, String> {
+    discover_cases_in(corpus_dir, &[])
+}
+
+/// 同 [`discover_cases`]，但只收 `scopes`（语料根目录下的子目录或 `.html` 文件）里的用例；
+/// `case_id` 仍相对 `corpus_dir` 计算。`scopes` 为空表示整个语料目录。
+/// 用于让比对范围与参考端提取范围一致。
+pub fn discover_cases_in(corpus_dir: &Path, scopes: &[PathBuf]) -> Result<Vec<CorpusCase>, String> {
     let mut files: Vec<PathBuf> = Vec::new();
-    collect_html_files(corpus_dir, &mut files)?;
+    if scopes.is_empty() {
+        collect_html_files(corpus_dir, &mut files)?;
+    } else {
+        let root = fs::canonicalize(corpus_dir)
+            .map_err(|e| format!("读不到语料目录 {}：{e}", corpus_dir.display()))?;
+        for scope in scopes {
+            let abs = fs::canonicalize(scope)
+                .map_err(|e| format!("找不到比对范围 {}：{e}", scope.display()))?;
+            let rel = abs.strip_prefix(&root).map_err(|_| {
+                format!(
+                    "比对范围 {} 不在语料目录 {} 下",
+                    scope.display(),
+                    corpus_dir.display()
+                )
+            })?;
+            let inside = corpus_dir.join(rel);
+            if inside.is_dir() {
+                collect_html_files(&inside, &mut files)?;
+            } else if inside.extension().is_some_and(|ext| ext == "html") {
+                files.push(inside);
+            } else {
+                return Err(format!(
+                    "比对范围 {} 不是目录或 .html 用例",
+                    scope.display()
+                ));
+            }
+        }
+    }
     files.sort();
+    files.dedup();
 
     let mut cases: Vec<CorpusCase> = Vec::with_capacity(files.len());
     for file in files {
@@ -161,11 +232,15 @@ pub fn discover_cases(corpus_dir: &Path) -> Result<Vec<CorpusCase>, String> {
         let html =
             fs::read_to_string(&file).map_err(|e| format!("读不到用例 {}：{e}", file.display()))?;
         let features = parse_declared_features(&html);
-        let cells = case_cells(&case_id, &features);
+        let (cells, mapping_error) = match case_cells(&case_id, &features) {
+            Ok(cells) => (cells, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
         cases.push(CorpusCase {
             case_id,
             features,
             cells,
+            mapping_error,
         });
     }
     Ok(cases)
@@ -194,14 +269,32 @@ pub fn run_batch(
     let mut total_runs: usize = 0;
     let mut passed_runs: usize = 0;
     let mut failures: Vec<RunOutcome> = Vec::new();
+    let mut case_errors: Vec<CaseError> = Vec::new();
 
     for case in cases {
+        if let Some(e) = &case.mapping_error {
+            case_errors.push(CaseError {
+                case_id: case.case_id.clone(),
+                error: e.clone(),
+            });
+            continue;
+        }
         let case_stem = case.case_id.strip_suffix(".html").unwrap_or(&case.case_id);
         let variants: Vec<String> = if explicit_variants.is_empty() {
             discover_case_variants(ref_dir, case_stem)?
         } else {
             explicit_variants.to_vec()
         };
+        if variants.is_empty() {
+            case_errors.push(CaseError {
+                case_id: case.case_id.clone(),
+                error: format!(
+                    "参考目录 {} 下没有任何参考转储（参考端提取失败？），无法比对",
+                    ref_dir.join(case_stem).display()
+                ),
+            });
+            continue;
+        }
 
         for variant in variants {
             total_runs += 1;
@@ -233,6 +326,7 @@ pub fn run_batch(
         failed_runs: total_runs - passed_runs,
         ratchet: Ratchet { cells },
         failures,
+        case_errors,
     })
 }
 

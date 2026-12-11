@@ -21,7 +21,7 @@ const USAGE: &str = "用法：
   fl-conformance diff <参考.json> <被测.json> [--tolerance <px>]
   fl-conformance coverage <conformance 目录>
   fl-conformance matrix <matrix.toml> [--core-only] [--active-dims] [--json]
-  fl-conformance batch <corpus 目录> <参考目录> <被测目录> [--matrix <matrix.toml>] [--core-only] [--active-dims] [--variant <id>] [--baseline <ratchet.json>] [--tolerance <px>] [--ratchet-out <结果.json>] [--report-out <报告.json>]
+  fl-conformance batch <corpus 目录> <参考目录> <被测目录> [--matrix <matrix.toml>] [--core-only] [--active-dims] [--variant <id>] [--scope <语料子目录或用例>]... [--baseline <ratchet.json>] [--tolerance <px>] [--ratchet-out <结果.json>] [--report-out <报告.json>]
   fl-conformance ratchet check <基线.json> <结果.json>
   fl-conformance ratchet bump  <基线.json> <结果.json>";
 
@@ -147,6 +147,7 @@ fn run_batch(
     let mut core_only = false;
     let mut active_dims = false;
     let mut explicit_variants: Vec<String> = Vec::new();
+    let mut scopes: Vec<std::path::PathBuf> = Vec::new();
     let mut baseline_path: Option<&str> = None;
     let mut tolerance: f64 = diff::DEFAULT_TOLERANCE;
     let mut ratchet_out: Option<&str> = None;
@@ -167,6 +168,7 @@ fn run_batch(
             "--core-only" => core_only = true,
             "--active-dims" => active_dims = true,
             "--variant" => explicit_variants.push(next(&mut i)?.to_owned()),
+            "--scope" => scopes.push(std::path::PathBuf::from(next(&mut i)?)),
             "--baseline" => baseline_path = Some(next(&mut i)?),
             "--tolerance" => {
                 let raw = next(&mut i)?;
@@ -200,7 +202,7 @@ fn run_batch(
         Some(bp) => Some(ratchet::Ratchet::from_json(&read(bp)?)?),
         None => None,
     };
-    let cases = runner::discover_cases(Path::new(corpus_dir))?;
+    let cases = runner::discover_cases_in(Path::new(corpus_dir), &scopes)?;
     if cases.is_empty() {
         return Err(format!("语料目录 {corpus_dir} 下没有找到任何 .html 用例"));
     }
@@ -239,12 +241,16 @@ fn run_batch(
         println!("{report_json}");
     }
 
+    for e in &report.case_errors {
+        eprintln!("✗ {}：{}", e.case_id, e.error);
+    }
     eprintln!(
-        "{}/{} 个（用例 × 组合）通过，{} 处失败（汇总 {} 个格子）",
+        "{}/{} 个（用例 × 组合）通过，{} 处失败，{} 个用例级失败（汇总 {} 个格子）",
         report.passed_runs,
         report.total_runs,
         report.failed_runs,
+        report.case_errors.len(),
         report.ratchet.cells.len()
     );
-    Ok(report.total_runs > 0 && report.failed_runs == 0)
+    Ok(report.is_success())
 }
