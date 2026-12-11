@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fl_conformance::fuzz::{self, Verdict};
-use fl_conformance::{fuzz_run, ratchet};
+use fl_conformance::{fuzz_run, ratchet, runner};
 
 fn conformance_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance")
@@ -619,6 +619,22 @@ fn cli_fuzz_run_generates_compares_reduces_and_archives() {
         assert_eq!(feats, fuzz::classify_html(&html).1);
         assert!(feats.iter().any(|f| f == "ruby" || f == "vertical-ruby"));
         assert!(f["minimized_bytes"].as_u64() < f["original_bytes"].as_u64());
+    }
+    // 归档用例能被批量运行器按 fuzz/<文字>/ 映射到本文字的 ratchet 格子，不会判映射失败。
+    let cases = runner::discover_cases(&tmp.join("conformance/corpus")).unwrap();
+    let fuzz_cases: Vec<&runner::CorpusCase> = cases
+        .iter()
+        .filter(|c| c.case_id.starts_with("fuzz/japanese/"))
+        .collect();
+    assert!(!fuzz_cases.is_empty());
+    for c in fuzz_cases {
+        assert_eq!(c.mapping_error, None, "{}", c.case_id);
+        assert!(!c.cells.is_empty());
+        assert!(
+            c.cells.iter().all(|k| k.starts_with("japanese/")),
+            "{:?}",
+            c.cells
+        );
     }
     let _ = fs::remove_dir_all(&tmp);
 }
