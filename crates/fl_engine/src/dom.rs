@@ -27,6 +27,15 @@ pub enum NodeKind {
     Comment,
 }
 
+/// 文档内的一个样式来源。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StyleSource {
+    /// `<link rel="stylesheet" href>`
+    Link(String),
+    /// `<style>` 的文本内容
+    Inline(String),
+}
+
 /// Arena 中的单个 DOM 节点。
 #[derive(Debug, Clone)]
 pub struct DomNode {
@@ -69,43 +78,65 @@ impl DomTree {
             })
     }
 
-    /// 收集文档中全部 `<link rel="stylesheet">` 的 `href` 值（按文档顺序）。
-    pub fn stylesheet_links(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+    /// 按文档顺序收集样式来源（`<link rel="stylesheet">` 与 `<style>` 交错时保持原顺序，
+    /// 这是 CSS 层叠「出现顺序」的依据）。
+    pub fn stylesheet_sources(&self) -> Vec<StyleSource> {
+        let mut out: Vec<StyleSource> = Vec::new();
         self.walk_elements(self.document, &mut |id| {
-            if let NodeKind::Element { tag, attrs } = &self.nodes[id].kind {
-                if tag == "link"
-                    && attrs.get("rel").is_some_and(|r| {
-                        r.split_ascii_whitespace()
-                            .any(|t| t.eq_ignore_ascii_case("stylesheet"))
-                    })
-                {
-                    if let Some(href) = attrs.get("href") {
-                        out.push(href.clone());
+            let NodeKind::Element { tag, attrs } = &self.nodes[id].kind else {
+                return;
+            };
+            if tag == "link"
+                && attrs.get("rel").is_some_and(|r| {
+                    r.split_ascii_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                })
+            {
+                if let Some(href) = attrs.get("href") {
+                    out.push(StyleSource::Link(href.clone()));
+                }
+            } else if tag == "style" {
+                let mut text = String::new();
+                for &c in &self.nodes[id].children {
+                    if let NodeKind::Text(t) = &self.nodes[c].kind {
+                        text.push_str(t);
                     }
                 }
+                out.push(StyleSource::Inline(text));
             }
         });
         out
     }
 
-    /// 收集文档中全部 `<style>` 标签的文本内容（按文档顺序）。
-    pub fn inline_styles(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        self.walk_elements(self.document, &mut |id| {
-            if let NodeKind::Element { tag, .. } = &self.nodes[id].kind {
-                if tag == "style" {
-                    let mut text = String::new();
-                    for &c in &self.nodes[id].children {
-                        if let NodeKind::Text(t) = &self.nodes[c].kind {
-                            text.push_str(t);
-                        }
-                    }
-                    out.push(text);
-                }
-            }
+    /// 在 `<head>` 的最前面插入一个 `<style>` 元素（与 DOM `head.prepend(style)` 等价）。
+    /// 返回新元素的 id；文档没有 `<head>` 时返回 `None`。
+    pub fn prepend_style_to_head(&mut self, css: &str) -> Option<NodeId> {
+        let root = self.document_element()?;
+        let head = self.nodes[root]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| self.tag_name(c) == Some("head"))?;
+        let style_id = self.nodes.len();
+        self.nodes.push(DomNode {
+            id: style_id,
+            parent: Some(head),
+            children: Vec::new(),
+            kind: NodeKind::Element {
+                tag: "style".to_owned(),
+                attrs: BTreeMap::new(),
+            },
         });
-        out
+        let text_id = self.nodes.len();
+        self.nodes.push(DomNode {
+            id: text_id,
+            parent: Some(style_id),
+            children: Vec::new(),
+            kind: NodeKind::Text(css.to_owned()),
+        });
+        self.nodes[style_id].children.push(text_id);
+        self.nodes[head].children.insert(0, style_id);
+        Some(style_id)
     }
 
     fn walk_elements(&self, id: NodeId, f: &mut impl FnMut(NodeId)) {

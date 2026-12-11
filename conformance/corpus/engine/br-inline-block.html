@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>审查项 6：br 强制换行；inline-block 的宽度、收缩适应与基线</title>
+<link rel="stylesheet" href="../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+p { width: 240px; } .ib { display: inline-block; width: 80px; border: 2px solid; padding: 3px; } .fit { display: inline-block; border: 1px solid; }
+</style>
+</head>
+<body>
+<p>first<br>second<br><br>fourth</p>
+<p>before <span class="ib">box text that wraps</span> after</p>
+<p>a <span class="fit">shrink to fit</span> b <span class="ib"></span> c</p>
+</body>
+</html>

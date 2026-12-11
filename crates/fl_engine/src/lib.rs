@@ -6,18 +6,21 @@
 pub mod display_list;
 pub mod dom;
 pub mod fonts;
+pub mod hyphenation;
 pub mod layout;
 pub mod ruby;
 pub mod style;
 pub mod text;
+pub mod vertical_orientation;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::dom::DomTree;
 use crate::fonts::FontRegistry;
+use crate::hyphenation::HyphenationRegistry;
 use crate::layout::{layout_document, LayoutConfig, LayoutOutput};
-use crate::style::load_document_styles;
+use crate::style::{load_document_styles, MatrixInjection};
 
 /// 单次渲染的矩阵视口参数。
 #[derive(Debug, Clone)]
@@ -28,6 +31,11 @@ pub struct RenderOptions {
     pub device_pixel_ratio: f64,
     pub font_size_px: f64,
     pub line_height: String,
+    /// 矩阵基准字号 / 行高的注入方式（必须与生成参考答案的提取器一致）。
+    pub matrix_injection: MatrixInjection,
+    /// `hyphens: auto` 用的断字词典目录（Chromium `hyphen-data` 格式 `hyph-<locale>.hyb`）；
+    /// `None` 时不做自动断字（等同参考端没有词典的环境）。
+    pub hyphen_data_dir: Option<PathBuf>,
 }
 
 impl RenderOptions {
@@ -49,16 +57,28 @@ pub fn render_html(
     base_dir: &Path,
     opts: &RenderOptions,
 ) -> Result<LayoutOutput, String> {
-    let dom = DomTree::parse(html);
+    let mut dom = DomTree::parse(html);
+    let injected_css = opts
+        .matrix_injection
+        .css(opts.font_size_px, &opts.line_height);
+    let adopted_css = match (opts.matrix_injection, injected_css) {
+        (MatrixInjection::StyleElement, Some(css)) => {
+            // main 版提取器：`document.head.prepend(<style>)`，DOM 与层叠都按真实元素处理。
+            dom.prepend_style_to_head(&css).ok_or_else(|| {
+                "文档没有 <head>，无法按 style-element 方式注入矩阵样式".to_owned()
+            })?;
+            None
+        }
+        (_, css) => css,
+    };
     let mut font_registry = FontRegistry::new();
-    let style_engine = load_document_styles(
-        &dom,
-        base_dir,
-        opts.font_size_px,
-        &opts.line_height,
-        &mut font_registry,
-    )?;
-    let styles = style_engine.compute_tree(&dom, opts.font_size_px, &opts.line_height);
+    let style_engine =
+        load_document_styles(&dom, base_dir, adopted_css.as_deref(), &mut font_registry)?;
+    let styles = style_engine.compute_tree(&dom);
+    let hyphenation = match &opts.hyphen_data_dir {
+        Some(dir) => HyphenationRegistry::from_dir(dir)?,
+        None => HyphenationRegistry::empty(),
+    };
     let cfg = LayoutConfig {
         case_id: opts.case_id.clone(),
         variant: opts.variant_id(),
@@ -66,7 +86,7 @@ pub fn render_html(
         viewport_height: opts.viewport_height,
         device_pixel_ratio: opts.device_pixel_ratio,
     };
-    layout_document(&dom, &styles, &font_registry, &cfg)
+    layout_document(&dom, &styles, &font_registry, &hyphenation, &cfg)
 }
 
 /// 从本地 HTML 文件渲染。

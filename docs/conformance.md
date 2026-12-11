@@ -44,6 +44,7 @@
 | 目录 | 内容 |
 |---|---|
 | `corpus/smoke/<文字>/` | 每个 T0 文字的冒烟用例（覆盖守卫要求至少一个） |
+| `corpus/engine/` | 引擎机制的最小回归用例（匿名块、外边距折叠、`<br>`、inline-block、flex、断字等），对照方式同冒烟用例，见 [crates/fl_engine/README.md](../crates/fl_engine/README.md) |
 | `corpus/wpt/` | 从 WPT 引入的 css-writing-modes / css-ruby / css-text / css-text-decor / css-fonts 子集（待接入） |
 | `corpus/dict/<格式>/` | 词典条目冒烟用例（MDX / Yomitan / DSL / StarDict，原创内容，含带脚本的 MDX 条目）；真实词典只在本机对照，见 [dictionaries.md](dictionaries.md) |
 | `corpus/fuzz/` | 按 CSS 子集随机生成的用例，失败的自动 delta 缩减后收进来：`fl-conformance fuzz run <工作目录> --engine-cmd <模板>` 串起「生成 → 参考端 `extract.mjs` 与被测端成对提取比对 → 失败自动缩减 → 按内容重推 `fl-features` 归档到 `corpus/fuzz/<文字>/`」；退出码约定见 `crates/fl_conformance/src/fuzz_run.rs` 与 `pair_run.rs` |

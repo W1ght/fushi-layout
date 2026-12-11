@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>审查项 3：hyphens:auto 按 lang 断字（段末词与首词规则、手动 &shy;）</title>
+<link rel="stylesheet" href="../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+p { width: 18em; hyphens: auto; } .en { width: 9em; } .none { hyphens: manual; }
+</style>
+</head>
+<body>
+<p>gesellschaft und Rechtsschutzversicherungsgesellschaften.</p>
+<p>Donau&shy;dampf und Rechtsschutzversicherungsgesellschaften und mehr.</p>
+<p class="en" lang="en">Extraordinary internationalization considerations</p>
+<p class="none">Rechtsschutzversicherungsgesellschaften Rechtsschutz&shy;versicherung</p>
+<p lang="ru">Достопримечательности Достопримечательности</p>
+</body>
+</html>

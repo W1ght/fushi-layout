@@ -19,6 +19,7 @@ use unicode_bidi::{BidiInfo, Level};
 
 use crate::fonts::{FontRegistry, LoadedFont};
 use crate::style::{Direction, LineBreak, TextTransform, WordBreak};
+use crate::vertical_orientation::{vertical_orientation, VerticalOrientation};
 
 /// 一个原始 DOM 文本节点切分出的单个扩展字素簇（对应 `fl_tree::Cluster`）。
 #[derive(Debug, Clone)]
@@ -267,6 +268,21 @@ fn compute_han_kerning_features(
     features
 }
 
+/// CSS Text 3 §8.1 词分隔符（`word-spacing` 作用对象）：U+0020、U+00A0、U+1361、
+/// U+10100、U+10101、U+1039F、U+1091F。
+pub fn is_word_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1361}'
+            | '\u{10100}'
+            | '\u{10101}'
+            | '\u{1039F}'
+            | '\u{1091F}'
+    )
+}
+
 /// 对一段同字体、同方向的连续文本执行 `rustybuzz` HarfBuzz 整形。
 pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> ShapedRun {
     let Some(face) = font.rustybuzz_face(opts.font_weight) else {
@@ -337,7 +353,11 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
             let mut v_adv = -y_adv;
             if v_adv > 0.0 {
                 v_adv += opts.letter_spacing;
-                if text[cluster_byte..].starts_with(' ') {
+                if text[cluster_byte..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_word_separator)
+                {
                     v_adv += opts.word_spacing;
                 }
             }
@@ -347,7 +367,11 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
             // 仅在有前进宽度的基字形上叠加字距 / 词距（避免附加组合符号被拉开）。
             if x_adv > 0.0 {
                 x_adv += opts.letter_spacing;
-                if text[cluster_byte..].starts_with(' ') {
+                if text[cluster_byte..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_word_separator)
+                {
                     x_adv += opts.word_spacing;
                 }
             }
@@ -385,35 +409,38 @@ fn default_script_for_lang(lang: &str) -> Option<Script> {
 }
 
 /// 按 UAX #50（CSS Writing Modes `text-orientation: mixed`）判断字符在竖排中是否直立显示。
+///
+/// 对齐 Blink `Character::IsUprightInMixedVertical`：`Vertical_Orientation` 不是 `R` 即直立
+/// （`Tr` / `Tu` 的竖排变体由整形时的 `vert` 特性负责）。数据表见 [`crate::vertical_orientation`]。
 pub fn is_vertical_upright(ch: char) -> bool {
+    vertical_orientation(ch) != VerticalOrientation::Rotated
+}
+
+/// 判断字符是否属于在 CSS Ruby `space-around` 均分时允许展开间距的 CJK 字符
+/// （汉字、假名、谚文及全角形式；不含 UAX #50 里其余直立符号）。
+pub fn is_cjk_expansion_char(ch: char) -> bool {
     let cp = ch as u32;
     matches!(
         cp,
-        0x1100..=0x11FF       // Hangul Jamo
-        | 0x2018..=0x201F     // Curly quotes (U+201C/201D in CJK fonts)
-        | 0x2026              // Horizontal ellipsis
-        | 0x2E80..=0x2FDF     // CJK Radicals / Kangxi
-        | 0x3000..=0x303F     // CJK Symbols and Punctuation
-        | 0x3040..=0x309F     // Hiragana
-        | 0x30A0..=0x30FF     // Katakana
-        | 0x3130..=0x318F     // Hangul Compatibility Jamo
-        | 0x31F0..=0x33FF     // Katakana Ext / CJK Enclosed / Compatibility
-        | 0x3400..=0x4DBF     // CJK Unified Ideographs Ext A
-        | 0x4E00..=0x9FFF     // CJK Unified Ideographs
-        | 0xA960..=0xA97F     // Hangul Jamo Ext A
-        | 0xAC00..=0xD7AF     // Hangul Syllables
-        | 0xF900..=0xFAFF     // CJK Compatibility Ideographs
-        | 0xFE10..=0xFE1F     // Vertical Forms
-        | 0xFE30..=0xFE4F     // CJK Compatibility Forms
-        | 0xFF01..=0xFF60     // Fullwidth ASCII variants
-        | 0xFFE0..=0xFFE6     // Fullwidth symbols
-        | 0x20000..=0x2FA1F   // CJK Unified Ideographs Ext B+
+        0x1100..=0x11FF
+            | 0x2018..=0x201F
+            | 0x2026
+            | 0x2E80..=0x2FDF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3130..=0x318F
+            | 0x31F0..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE1F
+            | 0xFE30..=0xFE4F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FA1F
     )
-}
-
-/// 判断字符是否属于在 CSS Ruby `space-around` 均分时允许展开间距的 CJK 字符。
-pub fn is_cjk_expansion_char(ch: char) -> bool {
-    is_vertical_upright(ch)
 }
 
 /// 双向重排后的视觉段（从左到右顺序）。

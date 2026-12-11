@@ -1,13 +1,16 @@
 //! CSS 样式解析、自定义属性（`var(--*)`）、`@font-face` 提取、选择器级联与计算值。
 //!
 //! 覆盖冒烟语料与查词弹窗核心子集，严格遵守 CSS 级联优先级：
-//! UA 默认表 < 矩阵基准层（`@layer`） < 作者外部/内联样式表（按特异度与文档顺序） < 行内 `style` 属性。
+//! UA 默认表 < 作者样式（`@layer` 分层规则 < 未分层规则；同层按特异度与出现顺序） < 行内 `style` 属性。
+//!
+//! 对照矩阵的基准字号 / 行高不在引擎里写死优先级：调用方按参考端提取器实际的注入方式
+//! （[`MatrixInjection`]）把同一段 CSS 交给本模块，由层叠规则自然决定谁覆盖谁。
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::dom::{DomTree, NodeId, NodeKind};
+use crate::dom::{DomTree, NodeId, NodeKind, StyleSource};
 use crate::fonts::FontRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,82 @@ pub enum LineBreak {
     Strict,
 }
 
+/// CSS Text 3 `hyphens`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hyphens {
+    None,
+    Manual,
+    Auto,
+}
+
+/// CSS Flexbox `flex-direction`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+/// CSS Flexbox `justify-content`（基础子集）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JustifyContent {
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+/// CSS Flexbox `align-items` / `align-self`（基础子集；`Auto` 只用于 `align-self`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignItems {
+    Auto,
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+}
+
+/// 矩阵基准字号 / 行高注入方式：必须与生成参考答案的提取器一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatrixInjection {
+    /// PR #22 版 `extract.mjs`：`adoptedStyleSheets` 注入
+    /// `@layer __fl_matrix_base { :where(html) { ... } }`（作者来源、具名层、特异度 0，不改 DOM）。
+    Layer,
+    /// main 版 `extract.mjs` 的写法：在 `<head>` 最前插入普通 `<style>`（作者来源、未分层、
+    /// 出现顺序最早，DOM 里 `head` 多出一个子元素）。
+    StyleElement,
+    /// 不注入（根元素取 CSS 初始值）。
+    None,
+}
+
+impl MatrixInjection {
+    /// 命令行取值：`layer` / `style-element` / `none`。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "layer" => Some(Self::Layer),
+            "style-element" => Some(Self::StyleElement),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// 生成与提取器逐字一致的注入 CSS 文本。
+    pub fn css(self, font_size_px: f64, line_height: &str) -> Option<String> {
+        match self {
+            Self::Layer => Some(format!(
+                "@layer __fl_matrix_base {{ :where(html) {{ font-size: {font_size_px}px; line-height: {line_height}; }} }}"
+            )),
+            Self::StyleElement => Some(format!(
+                "html{{font-size:{font_size_px}px;line-height:{line_height}}}"
+            )),
+            Self::None => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LineHeight {
     Normal,
@@ -140,6 +219,16 @@ pub struct ComputedStyle {
     pub border_width: [f64; 4], // top, right, bottom, left
     pub border_color: [u8; 4],
     pub gap: f64,
+    pub row_gap: f64,
+    pub hyphens: Hyphens,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: bool,
+    pub justify_content: JustifyContent,
+    pub align_items: AlignItems,
+    pub align_self: AlignItems,
+    pub flex_grow: f64,
+    pub flex_shrink: f64,
+    pub flex_basis: LengthOrAuto,
     pub custom_props: BTreeMap<String, String>,
 }
 
@@ -176,6 +265,16 @@ impl ComputedStyle {
             border_width: [0.0; 4],
             border_color: [0, 0, 0, 255],
             gap: 0.0,
+            row_gap: 0.0,
+            hyphens: Hyphens::Manual,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: false,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            align_self: AlignItems::Auto,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: LengthOrAuto::Auto,
             custom_props: BTreeMap::new(),
         }
     }
@@ -212,6 +311,16 @@ impl ComputedStyle {
             border_width: [0.0; 4],
             border_color: parent.color,
             gap: 0.0,
+            row_gap: 0.0,
+            hyphens: parent.hyphens,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: false,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            align_self: AlignItems::Auto,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: LengthOrAuto::Auto,
             custom_props: parent.custom_props.clone(),
         }
     }
@@ -221,13 +330,17 @@ impl ComputedStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Origin {
     Ua = 0,
-    MatrixBase = 1,
-    Author = 2,
+    Author = 1,
 }
+
+/// 未分层规则的层序（CSS Cascade 5：普通声明里未分层规则高于任何具名层）。
+const UNLAYERED: u32 = u32::MAX;
 
 #[derive(Debug, Clone)]
 struct StyleRule {
     origin: Origin,
+    /// 级联层序号（按层名首次出现顺序递增；未分层为 [`UNLAYERED`]）。
+    layer: u32,
     order: usize,
     selector: Selector,
     decls: Vec<(String, String)>,
@@ -254,6 +367,8 @@ struct SimpleSelector {
     classes: Vec<String>,
     attrs: Vec<(String, Option<String>)>,
     root_pseudo: bool,
+    /// `:where(...)` 内的备选复合选择器（任一匹配即可，不计特异度）。
+    where_alternatives: Vec<SimpleSelector>,
     unsupported: bool,
 }
 
@@ -261,51 +376,67 @@ struct SimpleSelector {
 pub struct StyleEngine {
     rules: Vec<StyleRule>,
     next_order: usize,
+    layer_names: Vec<String>,
 }
 
-/// 解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
+/// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
+///
+/// `adopted_css` 对应 `document.adoptedStyleSheets`：作者来源，出现顺序排在全部文档样式表之后
+/// （PR #22 版提取器用它注入 `@layer` 矩阵基准层）。
 pub fn load_document_styles(
     dom: &DomTree,
     base_dir: &Path,
-    base_font_size: f64,
-    base_line_height: &str,
+    adopted_css: Option<&str>,
     fonts: &mut FontRegistry,
 ) -> Result<StyleEngine, String> {
     let mut engine = StyleEngine {
         rules: Vec::new(),
         next_order: 0,
+        layer_names: Vec::new(),
     };
 
     // 1. UA 默认样式表（对齐 Chromium html.css 核心块/行内/外边距规则）。
-    engine.parse_stylesheet(UA_STYLESHEET, Origin::Ua, base_dir, fonts)?;
+    engine.parse_stylesheet(UA_STYLESHEET, Origin::Ua, UNLAYERED, base_dir, fonts)?;
 
-    // 2. 矩阵基准层（低于作者样式，对齐 extract.mjs @layer __fl_matrix_base）。
-    let matrix_css =
-        format!("html {{ font-size: {base_font_size}px; line-height: {base_line_height}; }}");
-    engine.parse_stylesheet(&matrix_css, Origin::MatrixBase, base_dir, fonts)?;
-
-    // 3. 文档外链 <link rel="stylesheet">
-    for href in dom.stylesheet_links() {
-        let css_path = resolve_local_path(base_dir, &href);
-        let css_text = fs::read_to_string(&css_path)
-            .map_err(|e| format!("读不到样式表 {}：{e}", css_path.display()))?;
-        let css_dir = css_path.parent().unwrap_or(base_dir);
-        engine.parse_stylesheet(&css_text, Origin::Author, css_dir, fonts)?;
+    // 2. 文档样式表，严格按文档顺序（含 main 版提取器插入到 <head> 最前的 <style>）。
+    for source in dom.stylesheet_sources() {
+        match source {
+            StyleSource::Link(href) => {
+                let css_path = resolve_local_path(base_dir, &href);
+                let css_text = fs::read_to_string(&css_path)
+                    .map_err(|e| format!("读不到样式表 {}：{e}", css_path.display()))?;
+                let css_dir = css_path.parent().unwrap_or(base_dir);
+                engine.parse_stylesheet(&css_text, Origin::Author, UNLAYERED, css_dir, fonts)?;
+            }
+            StyleSource::Inline(css_text) => {
+                engine.parse_stylesheet(&css_text, Origin::Author, UNLAYERED, base_dir, fonts)?;
+            }
+        }
     }
 
-    // 4. 文档内联 <style>
-    for css_text in dom.inline_styles() {
-        engine.parse_stylesheet(&css_text, Origin::Author, base_dir, fonts)?;
+    // 3. adoptedStyleSheets（排在文档样式表之后）。
+    if let Some(css) = adopted_css {
+        engine.parse_stylesheet(css, Origin::Author, UNLAYERED, base_dir, fonts)?;
     }
 
     Ok(engine)
 }
 
 impl StyleEngine {
+    /// 取（必要时登记）具名级联层的序号。
+    fn layer_index(&mut self, name: &str) -> u32 {
+        if let Some(pos) = self.layer_names.iter().position(|n| n == name) {
+            return pos as u32;
+        }
+        self.layer_names.push(name.to_owned());
+        (self.layer_names.len() - 1) as u32
+    }
+
     fn parse_stylesheet(
         &mut self,
         css: &str,
         origin: Origin,
+        layer: u32,
         css_dir: &Path,
         fonts: &mut FontRegistry,
     ) -> Result<(), String> {
@@ -319,6 +450,26 @@ impl StyleEngine {
             }
             if i >= bytes.len() {
                 break;
+            }
+            // 语句式 at 规则（`@layer a, b;`、`@import ...;`）：以 `;` 结束、没有块。
+            if bytes[i] == b'@' {
+                let semi = cleaned[i..].find(';');
+                let brace = cleaned[i..].find('{');
+                if let Some(semi_pos) = semi {
+                    if brace.is_none_or(|b| semi_pos < b) {
+                        let stmt = cleaned[i..i + semi_pos].trim();
+                        if let Some(names) = stmt.strip_prefix("@layer") {
+                            for name in names.split(',') {
+                                let n = name.trim();
+                                if !n.is_empty() {
+                                    self.layer_index(n);
+                                }
+                            }
+                        }
+                        i += semi_pos + 1;
+                        continue;
+                    }
+                }
             }
             let Some(open) = cleaned[i..].find('{') else {
                 break;
@@ -348,6 +499,18 @@ impl StyleEngine {
                 }
                 continue;
             }
+            if let Some(layer_name) = header.strip_prefix("@layer") {
+                // 块式 `@layer name { ... }`：内部规则归入该层（每个匿名层各自独立）。
+                let name = layer_name.trim();
+                let idx = if name.is_empty() {
+                    let anon = format!("__anon_{}", self.layer_names.len());
+                    self.layer_index(&anon)
+                } else {
+                    self.layer_index(name)
+                };
+                self.parse_stylesheet(body, origin, idx, css_dir, fonts)?;
+                continue;
+            }
             if header.starts_with('@') {
                 continue;
             }
@@ -365,6 +528,7 @@ impl StyleEngine {
                 self.next_order += 1;
                 self.rules.push(StyleRule {
                     origin,
+                    layer,
                     order,
                     selector: sel,
                     decls: decls.clone(),
@@ -375,18 +539,14 @@ impl StyleEngine {
     }
 
     /// 为整棵 DOM 树计算所有元素节点的 `ComputedStyle`。
-    pub fn compute_tree(
-        &self,
-        dom: &DomTree,
-        base_font_size: f64,
-        base_line_height: &str,
-    ) -> BTreeMap<NodeId, ComputedStyle> {
+    ///
+    /// 根元素从 CSS 初始值出发（`font-size: medium` = 16px、`line-height: normal`）；
+    /// 矩阵基准值只经由注入的样式表参与层叠。
+    pub fn compute_tree(&self, dom: &DomTree) -> BTreeMap<NodeId, ComputedStyle> {
         let mut styles: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
-        let default_lh =
-            parse_line_height(base_line_height, base_font_size).unwrap_or(LineHeight::Normal);
         if let Some(root) = dom.document_element() {
-            let root_style = ComputedStyle::root_default(base_font_size, default_lh);
-            self.compute_node(dom, root, &root_style, base_font_size, &mut styles);
+            let root_style = ComputedStyle::root_default(INITIAL_FONT_SIZE_PX, LineHeight::Normal);
+            self.compute_node(dom, root, &root_style, INITIAL_FONT_SIZE_PX, &mut styles);
         }
         styles
     }
@@ -415,19 +575,24 @@ impl StyleEngine {
             }
         }
 
-        type MatchedRule<'r> = (Origin, (u32, u32, u32), usize, &'r [(String, String)]);
+        type CascadeKey = (Origin, u32, (u32, u32, u32), usize);
+        type MatchedRule<'r> = (CascadeKey, &'r [(String, String)]);
         let mut matched: Vec<MatchedRule<'_>> = Vec::new();
         for rule in &self.rules {
             if matches_selector(dom, id, &rule.selector) {
                 matched.push((
-                    rule.origin,
-                    rule.selector.specificity,
-                    rule.order,
+                    (
+                        rule.origin,
+                        rule.layer,
+                        rule.selector.specificity,
+                        rule.order,
+                    ),
                     &rule.decls,
                 ));
             }
         }
-        matched.sort_by_key(|&(origin, spec, order, _)| (origin, spec, order));
+        // 层叠排序：来源 → 级联层 → 特异度 → 出现顺序（后者覆盖前者）。
+        matched.sort_by_key(|&(key, _)| key);
 
         let inline_decls = dom
             .attr(id, "style")
@@ -435,7 +600,7 @@ impl StyleEngine {
             .unwrap_or_default();
 
         // 第一遍：收集自定义属性 `--*`（含继承与本节点声明）。
-        for (_, _, _, decls) in &matched {
+        for (_, decls) in &matched {
             for (k, v) in *decls {
                 if k.starts_with("--") {
                     style.custom_props.insert(k.clone(), v.clone());
@@ -477,7 +642,7 @@ impl StyleEngine {
                 _ => {}
             }
         };
-        for (_, _, _, decls) in &matched {
+        for (_, decls) in &matched {
             for (k, v) in *decls {
                 apply_early(&mut style, k, v);
             }
@@ -493,7 +658,7 @@ impl StyleEngine {
         };
 
         // 第三遍：应用全部其余 CSS 声明。
-        for (_, _, _, decls) in &matched {
+        for (_, decls) in &matched {
             for (k, v) in *decls {
                 if !matches!(k.as_str(), "font-size" | "writing-mode" | "direction")
                     && !k.starts_with("--")
@@ -531,6 +696,9 @@ impl StyleEngine {
         }
     }
 }
+
+/// CSS `font-size` 初始值 `medium`（Chromium 默认 16px）。
+const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 
 /// Chromium UA 默认样式表核心子集（块级默认外边距采用逻辑属性，自动适配竖排）。
 const UA_STYLESHEET: &str = r#"
@@ -851,11 +1019,146 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
             }
         }
         "gap" => {
+            // `gap: <row-gap> <column-gap>?`
+            let mut parts = val.split_ascii_whitespace();
+            if let Some(row) = parts.next().and_then(|t| parse_length_px(t, em, root_fs)) {
+                let col = parts
+                    .next()
+                    .and_then(|t| parse_length_px(t, em, root_fs))
+                    .unwrap_or(row);
+                style.row_gap = row;
+                style.gap = col;
+            }
+        }
+        "column-gap" => {
             if let Some(px) = parse_length_px(val, em, root_fs) {
                 style.gap = px;
             }
         }
+        "row-gap" => {
+            if let Some(px) = parse_length_px(val, em, root_fs) {
+                style.row_gap = px;
+            }
+        }
+        "hyphens" | "-webkit-hyphens" => {
+            style.hyphens = match val.to_ascii_lowercase().as_str() {
+                "none" => Hyphens::None,
+                "manual" => Hyphens::Manual,
+                "auto" => Hyphens::Auto,
+                _ => style.hyphens,
+            };
+        }
+        "flex-direction" => {
+            style.flex_direction = match val.to_ascii_lowercase().as_str() {
+                "row" => FlexDirection::Row,
+                "row-reverse" => FlexDirection::RowReverse,
+                "column" => FlexDirection::Column,
+                "column-reverse" => FlexDirection::ColumnReverse,
+                _ => style.flex_direction,
+            };
+        }
+        "flex-wrap" => {
+            match val.to_ascii_lowercase().as_str() {
+                "nowrap" => style.flex_wrap = false,
+                "wrap" => style.flex_wrap = true,
+                _ => {}
+            };
+        }
+        "justify-content" => {
+            style.justify_content = match val.to_ascii_lowercase().as_str() {
+                "flex-start" | "start" | "normal" | "left" => JustifyContent::FlexStart,
+                "flex-end" | "end" | "right" => JustifyContent::FlexEnd,
+                "center" => JustifyContent::Center,
+                "space-between" => JustifyContent::SpaceBetween,
+                "space-around" => JustifyContent::SpaceAround,
+                "space-evenly" => JustifyContent::SpaceEvenly,
+                _ => style.justify_content,
+            };
+        }
+        "align-items" => {
+            if let Some(a) = parse_align(val) {
+                if a != AlignItems::Auto {
+                    style.align_items = a;
+                }
+            }
+        }
+        "align-self" => {
+            if let Some(a) = parse_align(val) {
+                style.align_self = a;
+            }
+        }
+        "flex-grow" => {
+            if let Ok(n) = val.parse::<f64>() {
+                if n.is_finite() && n >= 0.0 {
+                    style.flex_grow = n;
+                }
+            }
+        }
+        "flex-shrink" => {
+            if let Ok(n) = val.parse::<f64>() {
+                if n.is_finite() && n >= 0.0 {
+                    style.flex_shrink = n;
+                }
+            }
+        }
+        "flex-basis" => {
+            if let Some(l) = parse_length_or_auto(val, em, root_fs) {
+                style.flex_basis = l;
+            }
+        }
+        "flex" => {
+            // CSS Flexbox §7.1.1：`none` = 0 0 auto，`auto` = 1 1 auto，
+            // 单个数字 = <n> 1 0%，其余按 <grow> <shrink>? <basis>? 解析。
+            let lower = val.to_ascii_lowercase();
+            match lower.as_str() {
+                "none" => {
+                    style.flex_grow = 0.0;
+                    style.flex_shrink = 0.0;
+                    style.flex_basis = LengthOrAuto::Auto;
+                }
+                "auto" => {
+                    style.flex_grow = 1.0;
+                    style.flex_shrink = 1.0;
+                    style.flex_basis = LengthOrAuto::Auto;
+                }
+                "initial" => {
+                    style.flex_grow = 0.0;
+                    style.flex_shrink = 1.0;
+                    style.flex_basis = LengthOrAuto::Auto;
+                }
+                _ => {
+                    let mut nums: Vec<f64> = Vec::new();
+                    let mut basis: Option<LengthOrAuto> = None;
+                    for tok in lower.split_ascii_whitespace() {
+                        match tok.parse::<f64>() {
+                            Ok(n) if nums.len() < 2 && basis.is_none() => nums.push(n),
+                            _ => basis = parse_length_or_auto(tok, em, root_fs),
+                        }
+                    }
+                    if let Some(&g) = nums.first() {
+                        style.flex_grow = g;
+                        style.flex_shrink = nums.get(1).copied().unwrap_or(1.0);
+                        style.flex_basis = basis.unwrap_or(LengthOrAuto::Percent(0.0));
+                    } else if let Some(b) = basis {
+                        style.flex_grow = 1.0;
+                        style.flex_shrink = 1.0;
+                        style.flex_basis = b;
+                    }
+                }
+            }
+        }
         _ => {}
+    }
+}
+
+fn parse_align(val: &str) -> Option<AlignItems> {
+    match val.to_ascii_lowercase().as_str() {
+        "auto" => Some(AlignItems::Auto),
+        "stretch" | "normal" => Some(AlignItems::Stretch),
+        "flex-start" | "start" | "self-start" => Some(AlignItems::FlexStart),
+        "flex-end" | "end" | "self-end" => Some(AlignItems::FlexEnd),
+        "center" => Some(AlignItems::Center),
+        _ => None,
     }
 }
 
@@ -1110,6 +1413,23 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
             b':' => {
                 let start = i;
                 i += 1;
+                if token[i..].to_ascii_lowercase().starts_with("where(") {
+                    // `:where(<复合选择器列表>)`：特异度恒为 0（Selectors 4 §17）。
+                    let open = i + "where(".len();
+                    let Some(rel_close) = token[open..].find(')') else {
+                        s.unsupported = true;
+                        break;
+                    };
+                    for alt in token[open..open + rel_close].split(',') {
+                        let inner = parse_simple_selector(alt.trim());
+                        if inner.unsupported || !inner.where_alternatives.is_empty() {
+                            s.unsupported = true;
+                        }
+                        s.where_alternatives.push(inner);
+                    }
+                    i = open + rel_close + 1;
+                    continue;
+                }
                 while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
                     i += 1;
                 }
@@ -1205,6 +1525,14 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
             (Some(actual), Some(expected)) if actual == expected => {}
             _ => return false,
         }
+    }
+    if !s.where_alternatives.is_empty()
+        && !s
+            .where_alternatives
+            .iter()
+            .any(|alt| matches_simple(dom, id, alt))
+    {
+        return false;
     }
     true
 }

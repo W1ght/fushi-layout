@@ -11,6 +11,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 html5ever = "0.29"
+icu_properties = "1.5"
 icu_segmenter = "1.5"
 rustybuzz = "0.20"
 serde = { version = "1", features = ["derive"] }

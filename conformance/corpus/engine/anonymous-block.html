@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>审查项 4：块容器内文本与块兄弟并列时生成匿名块盒（CSS 2 §9.2.1.1）</title>
+<link rel="stylesheet" href="../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+div { width: 200px; }
+</style>
+</head>
+<body>
+<div>Hello <p>para</p> world</div>
+<div><em>lead</em> text<p>block</p></div>
+</body>
+</html>

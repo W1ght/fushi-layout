@@ -1,0 +1,64 @@
+# fl_engine
+
+fushi-layout 排版引擎原型：HTML 解析 → 级联 → 块 / 行内 / 基础 flex 布局 → `fl-tree/1` 转储与显示列表。
+对照标准见 [docs/conformance.md](../../docs/conformance.md)。
+
+## 复现对照
+
+一条命令跑完「参考端提取 → 引擎渲染 → L1 比对 → 按格子汇总」，覆盖 `conformance/corpus/smoke` 与
+`conformance/corpus/engine` 全部用例 × 三个 `[[core]]` 变体（360×640@2x 16px normal、390×844@3x 20px 1.5、
+1920×1080@1x 14px 2.0）：
+
+```sh
+node conformance/fonts/fetch_fonts.mjs          # 锁定字体（一次）
+npx playwright install chromium-headless-shell  # 或任一 Chromium；本机系统 Chrome / Edge 的 headless 可能直接退出
+
+node crates/fl_engine/scripts/conformance.mjs \
+  --chrome <chrome-headless-shell 可执行文件> \
+  --extractor <提取器 extract.mjs> \
+  --matrix-injection layer \
+  --results conformance/out/engine-results.json
+```
+
+- 退出码 0 = 全部用例 L1 0 差异；不一致的 diff 写在 `conformance/out/engine/<用例>/<变体>.diff`。
+- `--results` 是 ratchet 格式的结果，`cargo run -p fl_conformance -- ratchet bump conformance/ratchet.json <结果>` 抬基线。
+  用例 → 格子的映射在 [scripts/cells.json](scripts/cells.json)：只把用例里确实写到的特性算进格子。
+- 严格对照也做成了测试（默认 `#[ignore]`，缺字体 / 参考答案 / 词典直接失败，不跳过）：
+
+  ```sh
+  FL_REFERENCE_DIR=conformance/out/reference FL_MATRIX_INJECTION=layer \
+  FL_HYPHEN_DATA=<chrome 目录>/hyphen-data cargo test --release -p fl_engine -- --ignored
+  ```
+
+### 提取器版本与矩阵注入方式
+
+引擎要和参考端用**同一种**方式注入矩阵的基准字号 / 行高，`--matrix-injection` 选择：
+
+| 取值 | 对应提取器 | 注入内容 | 层叠位置 |
+|---|---|---|---|
+| `layer`（默认） | PR #22（`fix/conformance-harness-hardening`，`extract.mjs` 最后改动于 37ea30f，分支头 d59059c） | adoptedStyleSheets：`@layer __fl_matrix_base { :where(html) { font-size; line-height } }` | 作者源、最先声明的层、特异性 0：用例自己的任何 `html` 规则都覆盖它 |
+| `style-element` | main 的 `extract.mjs` 本意（`<head>` 最前插入普通 `<style>html{…}</style>`） | 普通 `<style>`，DOM 里多出一个 `head` 子元素 | 作者源、未分层、文档顺序最早、特异性 (0,0,1) |
+| `none` | main 的 `extract.mjs` 在 Chromium 160 上的实际效果 | 无 | — |
+
+引擎不假设某一种：注入的样式按 CSS Cascade 5 进入级联（`@layer` 声明顺序、未分层优先、`:where()` 特异性 0、文档顺序），
+`style-element` 还会真的把 `<style>` 插到 `<head>` 首位，转储的 `head` 子树与参考端一致。
+
+main 的提取器用 `Page.addScriptToEvaluateOnNewDocument` 注册 `DOMContentLoaded` 监听，在 Chrome for Testing
+160.0.8195.19 的 headless shell 上该监听不触发，变体 2 / 3 实际按 16px / normal 渲染。因此对照数字以 PR #22 提取器为准；
+`style-element` 用在 `load` 之后经 `Runtime.evaluate` 插入同一段 `<style>` 的提取器验证过。
+
+### 自动断字（`hyphens: auto`）
+
+Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-<locale>.hyb`（Android minikin 格式，
+源自 TeX hyph-utf8 的 Liang 断字模式）。引擎读取**同一批文件**（`--hyphen-data`，脚本默认取 `<chrome 目录>/hyphen-data`），
+算法与 Blink 逐项对应，见 [src/hyphenation.rs](src/hyphenation.rs) 头注释。仓库不分发词典。
+
+参考端是否断字取决于环境：没有 `hyphen-data` 的 Chromium（或 macOS 上走系统断字的 Chrome / Safari）结果不同。
+对照时引擎必须指向参考端那份 Chromium 的 `hyphen-data`；不给 `--hyphen-data` 时引擎不做自动断字，
+对应「参考端没有词典」的环境，而不是把断字差异当成通过。
+
+## 已知限制
+
+- 行内非替换元素（如 `<span>`）的 margin / border / padding 既不参与行内排布，也不计入它的盒矩形。
+- flex 只实现单行 / 多行的基础算法：`order`、`align-content`、`flex-flow` 简写、基线对齐、竖排 flex 未实现。
+- 竖排里不支持 inline-block 原子盒；`hyphens: auto` 只在横排生效。

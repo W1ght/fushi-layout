@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>审查项 8：行盒高度随大字号内容与 line-height:normal 下的回退字体度量增高</title>
+<link rel="stylesheet" href="../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+p { width: 300px; } .mix { font-family: var(--fl-font-latin), var(--fl-font-japanese); } .big { font-size: 2em; } .fixed { line-height: 20px; }
+</style>
+</head>
+<body>
+<p>small <span class="big">Big</span> small text wraps onto the next line here</p>
+<p class="mix">latin 日本語 mixed with fallback glyphs</p>
+<p class="fixed">fixed <span class="big">Big</span> line height</p>
+</body>
+</html>

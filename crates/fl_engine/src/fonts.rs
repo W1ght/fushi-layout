@@ -159,6 +159,12 @@ impl LoadedFont {
         }
     }
 
+    /// 字体 cmap 是否含字符 `ch`。
+    pub fn has_glyph(&self, ch: char) -> bool {
+        ttf_parser::Face::parse(&self.data, self.face_index)
+            .is_ok_and(|face| face.glyph_index(ch).is_some())
+    }
+
     /// 检查字符 `ch` 在该字体中是否为全宽字形（水平前进宽度 >= 0.9 * upem）。
     pub fn is_fullwidth_char(&self, ch: char) -> bool {
         let Ok(face) = ttf_parser::Face::parse(&self.data, self.face_index) else {

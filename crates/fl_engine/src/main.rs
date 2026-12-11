@@ -3,17 +3,24 @@
 //! ```text
 //! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
+//!           [--matrix-injection layer|style-element|none] [--hyphen-data <目录>]
 //! ```
+//!
+//! `--matrix-injection` 必须与生成参考答案的提取器一致：PR #22 版 `extract.mjs` 用 `layer`（默认），
+//! main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
+//! 目录（`hyph-<locale>.hyb`），不给则不做 `hyphens: auto` 自动断字。
 
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use fl_engine::style::MatrixInjection;
 use fl_engine::{render_file, RenderOptions};
 
 const USAGE: &str = "用法：
   fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>]
-            [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]";
+            [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
+            [--matrix-injection layer|style-element|none] [--hyphen-data <目录>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,6 +48,8 @@ fn run(argv: &[&str]) -> Result<(), String> {
     let mut dpr: f64 = 2.0;
     let mut font_size: f64 = 16.0;
     let mut line_height = "normal".to_owned();
+    let mut matrix_injection = MatrixInjection::Layer;
+    let mut hyphen_data_dir: Option<std::path::PathBuf> = None;
 
     let mut i: usize = 0;
     while i < argv.len() {
@@ -75,6 +84,13 @@ fn run(argv: &[&str]) -> Result<(), String> {
                     .map_err(|_| format!("--font-size 非法：{raw}"))?;
             }
             "--line-height" => line_height = next(&mut i)?.to_owned(),
+            "--matrix-injection" => {
+                let raw = next(&mut i)?;
+                matrix_injection = MatrixInjection::parse(raw).ok_or_else(|| {
+                    format!("--matrix-injection 只接受 layer / style-element / none：{raw}")
+                })?;
+            }
+            "--hyphen-data" => hyphen_data_dir = Some(next(&mut i)?.into()),
             other if other.starts_with("--") => return Err(format!("未知参数：{other}\n{USAGE}")),
             other => {
                 if html_path.is_some() {
@@ -95,6 +111,8 @@ fn run(argv: &[&str]) -> Result<(), String> {
         device_pixel_ratio: dpr,
         font_size_px: font_size,
         line_height,
+        matrix_injection,
+        hyphen_data_dir,
     };
 
     let output = render_file(path, &opts)?;
