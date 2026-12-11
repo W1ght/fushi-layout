@@ -8,10 +8,10 @@ use fl_engine::ruby::{
     compute_ruby_overhang, distribute_ruby_space_around, horizontal_rt_vertical_span,
     vertical_rl_rt_horizontal_span,
 };
-use fl_engine::style::{LineBreak, MatrixInjection, TextTransform, WordBreak};
+use fl_engine::style::{LineBreak, MatrixInjection, TextTransform, WhiteSpace, WordBreak};
 use fl_engine::text::{
     apply_text_transform, is_vertical_upright, is_word_separator, line_break_opportunities,
-    segment_graphemes,
+    line_break_opportunities_with_white_space, segment_graphemes,
 };
 use fl_engine::vertical_orientation::{vertical_orientation, VerticalOrientation};
 use fl_engine::{render_file, render_html, RenderOptions};
@@ -945,6 +945,79 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
         ),
         "中“English”文字"
     );
+}
+
+/// break-all 下的 `SA`、LB21a 与 `line-break: anywhere` 的悬挂空白（均经 Chromium 实测）。
+#[test]
+fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
+    // CSS Text 3 §5.2：原始类 SA（含 Mn/Mc 组合标记）在 break-all 下按 ID 处理，与 Blink 的
+    // break-all 表一致；原始类 CM 的组合标记与 ZWJ 仍由 LB9 附着在基字上。
+    assert_eq!(
+        join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "ข|ี"
+    );
+    assert_eq!(
+        join_breaks(
+            "a\u{301}b",
+            LineBreak::Auto,
+            WordBreak::BreakAll,
+            Some("en")
+        ),
+        "a\u{301}|b"
+    );
+    // UAX #14 LB21a（Unicode 16.0）：HL (HY | BA) × [^HL]，HY 后接 HL 可断、接非 HL 不断。
+    assert_eq!(
+        join_breaks("שלום-עולם", LineBreak::Auto, WordBreak::Normal, Some("he")),
+        "שלום-|עולם"
+    );
+    assert_eq!(
+        join_breaks(
+            "שלום\u{2010}abc",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("he")
+        ),
+        "שלום\u{2010}abc"
+    );
+    let anywhere = |t: &str, ws: WhiteSpace| -> String {
+        let breaks = line_break_opportunities_with_white_space(
+            t,
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            ws,
+            None,
+        );
+        let mut out = String::new();
+        let mut prev = 0;
+        for b in breaks {
+            if b > prev && b <= t.len() {
+                if !out.is_empty() {
+                    out.push('|');
+                }
+                out.push_str(&t[prev..b]);
+                prev = b;
+            }
+        }
+        out
+    };
+    // U+3000 在行尾悬挂，其前不断；其他 Zs（U+2002）不悬挂。
+    assert_eq!(
+        anywhere("中\u{3000}文", WhiteSpace::Normal),
+        "中\u{3000}|文"
+    );
+    assert_eq!(anywhere("a\u{2002}b", WhiteSpace::Normal), "a|\u{2002}|b");
+    // 可折叠空白之后的 U+3000 落到下一行行首；悬挂段以 U+3000 开头时整段不断。
+    assert_eq!(
+        anywhere("a \u{3000}\u{3000}b", WhiteSpace::Normal),
+        "a |\u{3000}\u{3000}|b"
+    );
+    assert_eq!(
+        anywhere("a\u{3000} \u{3000}b", WhiteSpace::Normal),
+        "a\u{3000} \u{3000}|b"
+    );
+    // pre-wrap 保留的空白无条件悬挂；break-spaces 不悬挂，空白前也可断。
+    assert_eq!(anywhere("a \u{3000}b", WhiteSpace::PreWrap), "a \u{3000}|b");
+    assert_eq!(anywhere("a b", WhiteSpace::BreakSpaces), "a| |b");
 }
 
 /// CSS Logical Properties `inline-size`/`block-size` 与 CSS Writing Modes §7.3.1

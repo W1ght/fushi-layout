@@ -1,14 +1,27 @@
 #!/usr/bin/env node
-// 断行断点矩阵探针：生成「文本 × lang × line-break × word-break」矩阵（6,210 组），
+// 断行断点矩阵探针：生成「文本 × lang × line-break × word-break」矩阵（每条文本 135 组），
 // 在 Chromium 中用 Range 逐标量测量断点，再调用 `fl-engine line-breaks` 逐组比对。
+//
+// 文本分两组（--set）：
+//   dev      开发集：原 46 条 + 第二批 50 条中的 25 条（71 条，9,585 组），调规则只看这一组；
+//   holdout  留出集：第二批 50 条中的另 25 条（3,375 组），只在最终验证时跑，不用来调规则；
+//   white-space  `line-break: anywhere` × `white-space`（normal / pre-wrap / break-spaces / pre-line）子矩阵。
 //
 // 用法（仓库根目录执行）：
 //   node crates/fl_engine/scripts/line_break_probe.mjs --chrome <chrome-headless-shell>
-//        [--engine <fl-engine>] [--baseline <修复前引擎输出.txt>]
+//        [--set dev|holdout] [--engine <fl-engine>]
+//        [--baseline <修复前引擎输出.txt> | --baseline-engine <修复前 fl-engine>]
 //        [--reuse-chrome <已有chrome输出.txt>] [--dump-chrome <输出.txt>]
 //        [--dump-engine <输出.txt>] [--verbose]
 //
-// 退出码：0 无退步（未传 --baseline 时恒为 0）；1 相对 --baseline 存在断点退步；2 用法或运行错误。
+// --baseline-engine 指向另一份支持 `line-breaks --input <tsv>` 的可执行文件（如 main 构建），
+// 与当前引擎读同一份 TSV，用来统计相对它的断点退步。
+//
+// 退步判定：先按 width:0 逐标量测量比对；退步边界再做定宽复测（见 verifyFitWidth），复测显示
+// Chromium 在该处的断点与引擎一致的，归为 width:0 排版层差异单独列出（LAYOUT），其余为确认退步（REG）。
+// 只给 --reuse-chrome 时无法复测，全部按退步计。
+//
+// 退出码：0 无确认退步（未给基线时恒为 0）；1 相对基线存在确认断点退步；2 用法或运行错误。
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -69,6 +82,43 @@ export const TEXTS = [
   'ﾀﾞｲｽ“ｶﾅ”ﾃｽﾄ',
 ];
 
+/**
+ * 第二批 50 条探针文本（希伯来、天城文、泰文组合标记、emoji 修饰符 / 旗帜、全角符号、
+ * NBSP、ZWSP、软连字符、全角空格等），按下标奇偶分入开发集 / 留出集。
+ * 例外：审查报告中已点名的 `น้ำใจดีมาก`、`שלום-עולם` 视为已见样本，与相邻条目对调后放进开发集。
+ */
+const SECOND_BATCH = [
+  'สวัสดีครับ', 'น้ำใจดีมาก', 'กำลังเรียน', 'foo-bar/baz', 'x:y;z!w?', "it's fine", 'e.g.,test',
+  '50%off', '$5.00USD', 'a[b]c{d}', 'abc…def', 'a—b—c', 'α-βγ', 'שלום-עולם', 'नमस्ते दुनिया',
+  'क्षत्रियों', '👍🏽👍🏽中', '🇯🇵🇨🇳中', '안녕하세요', '100%입니다', '가나“다라”마', 'ーーー中', 'ゃゅょ',
+  '中、文。字', '１２３円中', '€100中', '¥100中', '±5中', '中±5', '℃中', '10℃中', '《书名》中', '…中文',
+  '中‥中', '中〜〜中', '"straight"中', '„German“text', '»x«中', '中「“A”」中', 'a\u00A0b\u00A0c',
+  'a\u200Bb', 'co\u00ADop', '中\u3000文', '(中)A', 'A(中)', '中)A', '12:30中', '3.14中', '中・ア・イ',
+  '日本語ｶﾀｶﾅﾃｽﾄ',
+];
+const SEEN_IN_REVIEW = new Set([1, 13]);
+const isDevIndex = (i) =>
+  SEEN_IN_REVIEW.has(i) || (i % 2 === 0 && !SEEN_IN_REVIEW.has(i + 1));
+
+/** 开发集：原 46 条 + 第二批中的 25 条。 */
+export const DEV_TEXTS = [...TEXTS, ...SECOND_BATCH.filter((_, i) => isDevIndex(i))];
+/** 留出集：第二批中的另 25 条，仅用于最终验证。 */
+export const HOLDOUT_TEXTS = SECOND_BATCH.filter((_, i) => !isDevIndex(i));
+
+/**
+ * `line-break: anywhere` × `white-space` 子矩阵（--set white-space）：空白、U+3000 与其他
+ * `Zs` 空格分隔符在可折叠 / 保留 / break-spaces 下是否悬挂。不含零宽字符：`width: 0` 时
+ * 零宽字符本身放得下，测得的是排版层而非断点层。
+ */
+const WS_SEPARATORS = [' ', '\t', '\u3000', '\u00A0', '\u2002', '\u2009'];
+export const WHITE_SPACE_TEXTS = [
+  ...WS_SEPARATORS.flatMap((x) => [`a${x}b`, `a ${x}${x}b`, `a${x} b`, `中${x}文`]),
+  'a\u3000 \u3000b',
+  '中 \u3000文',
+  '中\u3000 文',
+];
+export const WHITE_SPACES = ['normal', 'pre-wrap', 'break-spaces', 'pre-line'];
+
 export const LANGS = ['zh-CN', 'zh-HK', 'ja', 'ko', 'en', 'ru', 'ar', 'th', ''];
 export const LINE_BREAKS = ['auto', 'normal', 'strict', 'loose', 'anywhere'];
 export const WORD_BREAKS = ['normal', 'break-all', 'keep-all'];
@@ -84,6 +134,8 @@ function parseArgs(argv) {
     chrome: null,
     engine: null,
     baseline: null,
+    baselineEngine: null,
+    set: 'dev',
     reuseChrome: null,
     dumpChrome: null,
     dumpEngine: null,
@@ -95,26 +147,48 @@ function parseArgs(argv) {
     if (a === '--chrome') opt.chrome = resolve(next());
     else if (a === '--engine') opt.engine = resolve(next());
     else if (a === '--baseline') opt.baseline = resolve(next());
+    else if (a === '--baseline-engine') opt.baselineEngine = resolve(next());
+    else if (a === '--set') opt.set = next();
     else if (a === '--reuse-chrome') opt.reuseChrome = resolve(next());
     else if (a === '--dump-chrome') opt.dumpChrome = resolve(next());
     else if (a === '--dump-engine') opt.dumpEngine = resolve(next());
     else if (a === '--verbose') opt.verbose = true;
     else fail(`未知参数：${a}`);
   }
+  if (!['dev', 'holdout', 'white-space'].includes(opt.set)) fail(`--set 取值无效：${opt.set}`);
+  if (opt.set === 'white-space' && (opt.baseline || opt.baselineEngine)) {
+    fail('--set white-space 不支持基线（main 的引擎没有 line-break: anywhere 与 white-space 列）');
+  }
+  if (opt.baseline && opt.baselineEngine) fail('--baseline 与 --baseline-engine 只能给一个');
   if (!opt.chrome && !opt.reuseChrome) {
     fail('需要 --chrome <chrome-headless-shell>（或 --reuse-chrome <文件>）');
   }
   return opt;
 }
 
-/** 构造全部矩阵用例。 */
-export function buildCases() {
+/** 构造指定文本集的全部矩阵用例。 */
+export function buildCases(set) {
+  if (set === 'white-space') {
+    // 可折叠模式下连续空白会先被折叠（CSS Text 3 §4.1.1），引擎断点函数只见到折叠后的文本，
+    // 这类组合不比对。
+    const collapsesRun = (t, ws) => (ws === 'normal' || ws === 'pre-line') && /[ \t]{2}/.test(t);
+    return WHITE_SPACE_TEXTS.flatMap((t) =>
+      WHITE_SPACES.filter((ws) => !collapsesRun(t, ws)).map((ws) => ({
+        t,
+        l: '',
+        lb: 'anywhere',
+        wb: 'normal',
+        ws,
+      })),
+    );
+  }
+  const texts = set === 'holdout' ? HOLDOUT_TEXTS : DEV_TEXTS;
   const cases = [];
-  for (const t of TEXTS) {
+  for (const t of texts) {
     for (const l of LANGS) {
       for (const lb of LINE_BREAKS) {
         for (const wb of WORD_BREAKS) {
-          cases.push({ t, l, lb, wb });
+          cases.push({ t, l, lb, wb, ws: 'normal' });
         }
       }
     }
@@ -149,7 +223,7 @@ const cases=${JSON.stringify(cases)};
 const res=[];
 for (const c of cases){
   const d=document.createElement('div');
-  d.style.cssText='width:0;font-size:16px;white-space:normal;line-break:'+c.lb+';word-break:'+c.wb;
+  d.style.cssText='width:0;font-size:16px;white-space:'+c.ws+';line-break:'+c.lb+';word-break:'+c.wb;
   if(c.l) d.lang=c.l;
   d.textContent=c.t;
   document.body.appendChild(d);
@@ -175,7 +249,12 @@ for (const c of cases){
 }
 document.getElementById('out').textContent=res.join('\\n');
 </script></body></html>`;
-  const pagePath = join(workDir, 'probe.html');
+  return runChromePage(chromePath, html, workDir, 'probe.html', cases.length);
+}
+
+/** 用 `--dump-dom` 运行一页探针，返回 `#out` 中按行输出的结果（行数必须等于 expected）。 */
+function runChromePage(chromePath, html, workDir, name, expected) {
+  const pagePath = join(workDir, name);
   writeFileSync(pagePath, html, 'utf8');
   const r = spawnSync(
     chromePath,
@@ -187,18 +266,65 @@ document.getElementById('out').textContent=res.join('\\n');
   const match = r.stdout.match(/<pre id="out">([\s\S]*?)<\/pre>/);
   if (!match) fail('Chromium 输出中未找到 #out 节点');
   const lines = match[1].replace(/\r/g, '').split('\n');
-  if (lines.length !== cases.length) {
-    fail(`Chromium 输出行数（${lines.length}）与用例数（${cases.length}）不一致`);
+  if (lines.length !== expected) {
+    fail(`Chromium 输出行数（${lines.length}）与用例数（${expected}）不一致`);
   }
   return lines;
 }
 
+/**
+ * 定宽复测：`width: 0` 下每一行都溢出，Blink 的断行器会把行首上下文、HarfBuzz 字形簇等
+ * 排版层因素混进断点（例如行首的连字符按 UAX #14 LB20a 词首连字符处理、组合标记并入基字
+ * 的字形簇）。对每个待复测边界 k，把容器宽度设为前缀 [0, k) 的实测宽度 + 0.5px，让第一行
+ * 恰好在 k 处可容纳：Chromium 第一处断点落在 k 即说明 k 是断行机会，否则不是。
+ * 返回与 items 等长的布尔数组。前缀之后紧跟零宽字符（如组合标记）时宽度无法区分，复测
+ * 结果记为 null（不采信）。
+ */
+function verifyFitWidth(chromePath, items, workDir) {
+  if (items.length === 0) return [];
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><pre id="out"></pre><script>
+const items=${JSON.stringify(items)};
+const res=[];
+for (const c of items){
+  const d=document.createElement('div');
+  d.style.cssText='width:max-content;font-size:16px;white-space:'+c.ws+';line-break:'+c.lb+';word-break:'+c.wb;
+  if(c.l) d.lang=c.l;
+  d.textContent=c.t;
+  document.body.appendChild(d);
+  const tn=d.firstChild;
+  const cps=Array.from(c.t);
+  const unit=(n)=>cps.slice(0,n).join('').length;
+  const rg=(a,b)=>{const r=document.createRange(); r.setStart(tn,unit(a)); r.setEnd(tn,unit(b)); return r;};
+  const w=rg(0,c.k).getBoundingClientRect().width;
+  const nextW=rg(c.k,c.k+1).getBoundingClientRect().width;
+  if(nextW<1){ res.push('?'); d.remove(); continue; }
+  d.style.width=(w+0.5)+'px';
+  let prevTop=null, first=-1;
+  for(let i=0;i<cps.length;i++){
+    const rs=rg(i,i+1).getClientRects();
+    if(!rs.length) continue;
+    const top=rs[0].top;
+    if(prevTop!==null && top>prevTop+0.5){ first=i; break; }
+    prevTop=top;
+  }
+  res.push(first===c.k?'1':'0');
+  d.remove();
+}
+document.getElementById('out').textContent=res.join('\\n');
+</script></body></html>`;
+  return runChromePage(chromePath, html, workDir, 'verify.html', items.length).map((v) =>
+    v === '?' ? null : v === '1',
+  );
+}
+
 /** 调用 `fl-engine line-breaks` 计算全部用例断点。 */
-function probeEngine(enginePath, cases, workDir) {
+function probeEngine(enginePath, cases, workDir, withWhiteSpace = false) {
   const tsvPath = join(workDir, 'cases.tsv');
-  const tsv = cases.map((c) => [c.l, c.lb, c.wb, c.t].join('\t')).join('\n') + '\n';
+  const cols = (c) => (withWhiteSpace ? [c.l, c.lb, c.wb, c.ws, c.t] : [c.l, c.lb, c.wb, c.t]);
+  const tsv = cases.map((c) => cols(c).join('\t')).join('\n') + '\n';
   writeFileSync(tsvPath, tsv, 'utf8');
-  const r = spawnSync(enginePath, ['line-breaks', '--input', tsvPath], {
+  const args = ['line-breaks', '--input', tsvPath, ...(withWhiteSpace ? ['--with-white-space'] : [])];
+  const r = spawnSync(enginePath, args, {
     cwd: repo,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
@@ -234,7 +360,7 @@ function writeOut(path, lines) {
 
 function main() {
   const opt = parseArgs(process.argv.slice(2));
-  const cases = buildCases();
+  const cases = buildCases(opt.set);
   const enginePath = resolveEngineBinary(opt.engine);
   const workDir = mkdtempSync(join(tmpdir(), 'fl-lb-probe-'));
 
@@ -247,10 +373,14 @@ function main() {
     }
     if (opt.dumpChrome) writeOut(opt.dumpChrome, chromeLines);
 
-    const engineLines = probeEngine(enginePath, cases, workDir);
+    const engineLines = probeEngine(enginePath, cases, workDir, opt.set === 'white-space');
     if (opt.dumpEngine) writeOut(opt.dumpEngine, engineLines);
 
-    const baselineLines = opt.baseline ? readLines(opt.baseline) : null;
+    const baselineLines = opt.baseline
+      ? readLines(opt.baseline)
+      : opt.baselineEngine
+        ? probeEngine(opt.baselineEngine, cases, workDir)
+        : null;
     if (baselineLines && baselineLines.length !== cases.length) {
       fail(`基线断点行数（${baselineLines.length}）与用例数（${cases.length}）不一致`);
     }
@@ -264,8 +394,8 @@ function main() {
     };
 
     const misses = new Map();
-    const regBoundaries = new Map();
-    let regBoundaryCount = 0;
+    /** @type {{ key: string, tag: string, item: object, engineBreak: boolean }[]} */
+    const regItems = [];
     let fixBoundaryCount = 0;
 
     for (let i = 0; i < cases.length; i++) {
@@ -276,7 +406,8 @@ function main() {
       const ok = en === ch;
       const baseOk = bf !== null && bf === ch;
 
-      const bucket = c.lb === 'anywhere' ? `anywhere/${c.wb}` : c.wb;
+      const bucket =
+        opt.set === 'white-space' ? `anywhere/ws:${c.ws}` : c.lb === 'anywhere' ? `anywhere/${c.wb}` : c.wb;
       addStat(bucket, ok, baseOk);
       addStat(c.lb === 'anywhere' ? 'anywhere(合计)' : '非anywhere(合计)', ok, baseOk);
       addStat('总计', ok, baseOk);
@@ -284,7 +415,7 @@ function main() {
       if (!ok) {
         const mk = `${bucket}\t${c.t}\tchrome=${formatBreaks(c.t, ch)}\tengine=${formatBreaks(c.t, en)}`;
         if (!misses.has(mk)) misses.set(mk, []);
-        misses.get(mk).push(`${c.l || '-'}/${c.lb}`);
+        misses.get(mk).push(`${c.l || '-'}/${c.lb}/${c.ws}`);
       }
 
       if (bf !== null) {
@@ -297,10 +428,12 @@ function main() {
           const bb = bs.has(k);
           const eb = es.has(k);
           if (bb === cb && eb !== cb) {
-            regBoundaryCount++;
-            const key = `${c.wb}\t${cps[k - 1]}${cb ? '|' : '×'}${cps[k]}\t(${c.t})`;
-            if (!regBoundaries.has(key)) regBoundaries.set(key, new Set());
-            regBoundaries.get(key).add(`${c.l || '-'}/${c.lb}`);
+            regItems.push({
+              key: `${c.wb}\t${cps[k - 1]}${cb ? '|' : '×'}${cps[k]}\t(${c.t})`,
+              tag: `${c.l || '-'}/${c.lb}`,
+              item: { ...c, k },
+              engineBreak: eb,
+            });
           } else if (bb !== cb && eb === cb) {
             fixBoundaryCount++;
           }
@@ -308,7 +441,7 @@ function main() {
       }
     }
 
-    console.log(`=== 断行矩阵探针汇总（共 ${cases.length} 组）===`);
+    console.log(`=== 断行矩阵探针汇总（${opt.set}，共 ${cases.length} 组）===`);
     const order = [
       'normal',
       'keep-all',
@@ -317,6 +450,7 @@ function main() {
       'anywhere/normal',
       'anywhere/keep-all',
       'anywhere/break-all',
+      ...WHITE_SPACES.map((ws) => `anywhere/ws:${ws}`),
       'anywhere(合计)',
       '总计',
     ];
@@ -336,17 +470,31 @@ function main() {
     }
 
     if (baselineLines) {
-      console.log(`\n相对基线边界变化：退步 ${regBoundaryCount} 处，修复 ${fixBoundaryCount} 处`);
-      if (regBoundaryCount > 0) {
-        for (const [k, tags] of regBoundaries) {
-          console.log(`  REG ${k}  ${[...tags].join(' ')}`);
-        }
-        process.exit(1);
+      console.log(`\n相对基线边界变化（width:0）：退步 ${regItems.length} 处，修复 ${fixBoundaryCount} 处`);
+      // 退步边界交给定宽复测区分「断点层退步」与「width:0 排版层差异」；没有 --chrome 时全部按退步计。
+      const fit = opt.chrome ? verifyFitWidth(opt.chrome, regItems.map((r) => r.item), workDir) : [];
+      const groups = { confirmed: new Map(), layout: new Map() };
+      regItems.forEach((r, idx) => {
+        const f = fit[idx];
+        const kind = f !== undefined && f !== null && f === r.engineBreak ? 'layout' : 'confirmed';
+        const g = groups[kind];
+        if (!g.has(r.key)) g.set(r.key, new Set());
+        g.get(r.key).add(r.tag);
+      });
+      const count = (g) => [...g.values()].reduce((n, s) => n + s.size, 0);
+      if (opt.chrome) {
+        console.log(
+          `定宽复测：${count(groups.layout)} 处 Chromium 定宽排版与引擎一致（width:0 排版层差异，断点层无退步）；` +
+            `确认断点退步 ${count(groups.confirmed)} 处`,
+        );
       }
+      for (const [k, tags] of groups.layout) console.log(`  LAYOUT ${k}  ${[...tags].join(' ')}`);
+      for (const [k, tags] of groups.confirmed) console.log(`  REG ${k}  ${[...tags].join(' ')}`);
+      if (groups.confirmed.size > 0) process.exit(1);
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
 }
 
-main();
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main();

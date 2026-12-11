@@ -64,6 +64,16 @@ Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-
 对照时引擎必须指向参考端那份 Chromium 的 `hyphen-data`；不给 `--hyphen-data` 时引擎不做自动断字，
 对应「参考端没有词典」的环境，而不是把断字差异当成通过。
 
+## 断行与排版探针
+
+- `scripts/line_break_probe.mjs`（断点层）：文本 × lang × `line-break` × `word-break` 矩阵，Chromium 在 `width: 0`
+  下逐标量取行位置，与 `fl-engine line-breaks` 比对。`--set dev`（开发集，调规则只看它）、`--set holdout`
+  （留出集，只在最终验证时跑）、`--set white-space`（`line-break: anywhere` × `white-space` 子矩阵）；
+  `--baseline-engine <main 构建>` 统计相对 main 的断点退步，退步边界再做定宽复测，区分断点层退步与
+  `width: 0` 才出现的排版层差异。
+- `scripts/layout_probe.mjs`（排版层）：锁定字体的用例走 extract.mjs + L1 比对（泰文、U+3000 悬挂、正交流），
+  没有锁定字体的文字（天城文、希伯来文、emoji）只比 `width: 0` 的行结构。
+
 ## 已知问题
 
 - 参考端 `extract.mjs` 默认 4 路并发提取时，`smoke/japanese/vertical` 在 390×844@3x 20px 1.5 变体下偶发与
@@ -74,3 +84,9 @@ Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-
 - 行内非替换元素（如 `<span>`）的 margin / border / padding 既不参与行内排布，也不计入它的盒矩形。
 - flex 只实现单行 / 多行的基础算法：`order`、`align-content`、`flex-flow` 简写、基线对齐、竖排 flex 未实现。
 - 竖排里不支持 inline-block 原子盒；`hyphens: auto` 只在横排生效。
+- `white-space` 未进级联，排版一律按 `normal` 折叠空白；断点函数
+  `line_break_opportunities_with_white_space`（及 `line-breaks --with-white-space`）已按 `white-space` 处理
+  `line-break: anywhere` 的悬挂空白与 `nowrap` / `pre`。
+- 排版以扩展字素簇为最小单位：Chromium 在 `word-break: break-all` 下会在泰文等 `SA` 字素簇内部断行
+  （如 `ก|ำ`、`ข|ี`，断点层已一致），引擎不会。
+- 泰文按 ICU4X 词典切词，个别词界与 Chromium（ICU4C 词典）不同（如 `ดี|มาก` 与 `ดีม|า|ก`）。

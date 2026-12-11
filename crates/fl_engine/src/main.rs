@@ -18,15 +18,15 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use fl_engine::style::{LineBreak, MatrixInjection, WordBreak};
-use fl_engine::text::line_break_opportunities;
+use fl_engine::style::{LineBreak, MatrixInjection, WhiteSpace, WordBreak};
+use fl_engine::text::line_break_opportunities_with_white_space;
 use fl_engine::{render_file, RenderOptions};
 
 const USAGE: &str = "用法：
   fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
             [--matrix-injection layer|style-element|none] [--hyphen-data <目录>]
-  fl-engine line-breaks [--input <cases.tsv>]";
+  fl-engine line-breaks [--input <cases.tsv>] [--with-white-space]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -154,9 +154,11 @@ fn run(argv: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// 解析 `line-breaks` 子命令并按 TSV（`lang\tline-break\tword-break\ttext`）逐行输出断行标量下标。
+/// 解析 `line-breaks` 子命令并按 TSV（`lang\tline-break\tword-break\ttext` 或可选
+/// `lang\tline-break\tword-break\twhite-space\ttext`）逐行输出断行标量下标。
 fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
     let mut input_path: Option<&str> = None;
+    let mut has_white_space_col = false;
     let mut i = 0;
     while i < argv.len() {
         match argv[i] {
@@ -167,6 +169,7 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
                 i += 1;
                 input_path = Some(argv[i]);
             }
+            "--with-white-space" => has_white_space_col = true,
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("line-breaks 未知参数：{other}\n{USAGE}")),
         }
@@ -189,7 +192,8 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
         if line.is_empty() {
             continue;
         }
-        let mut fields = line.splitn(4, '\t');
+        let col_count = if has_white_space_col { 5 } else { 4 };
+        let mut fields = line.splitn(col_count, '\t');
         let lang_raw = fields
             .next()
             .ok_or_else(|| format!("第 {} 行缺少 lang 列", line_no + 1))?;
@@ -199,6 +203,22 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
         let wb_raw = fields
             .next()
             .ok_or_else(|| format!("第 {} 行缺少 word-break 列", line_no + 1))?;
+        let ws = if has_white_space_col {
+            let ws_raw = fields
+                .next()
+                .ok_or_else(|| format!("第 {} 行缺少 white-space 列", line_no + 1))?;
+            match ws_raw {
+                "normal" => WhiteSpace::Normal,
+                "nowrap" => WhiteSpace::Nowrap,
+                "pre" => WhiteSpace::Pre,
+                "pre-wrap" => WhiteSpace::PreWrap,
+                "pre-line" => WhiteSpace::PreLine,
+                "break-spaces" => WhiteSpace::BreakSpaces,
+                other => return Err(format!("第 {} 行未知 white-space：{other}", line_no + 1)),
+            }
+        } else {
+            WhiteSpace::Normal
+        };
         let text = fields
             .next()
             .ok_or_else(|| format!("第 {} 行缺少 text 列", line_no + 1))?;
@@ -228,7 +248,7 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
             .enumerate()
             .map(|(char_idx, (byte_idx, _))| (byte_idx, char_idx))
             .collect();
-        let breaks = line_break_opportunities(text, lb, wb, lang);
+        let breaks = line_break_opportunities_with_white_space(text, lb, wb, ws, lang);
         let indices: Vec<String> = breaks
             .into_iter()
             .filter(|&b| b > 0 && b < text.len())

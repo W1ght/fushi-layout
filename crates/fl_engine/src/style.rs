@@ -84,6 +84,18 @@ pub enum LineBreak {
     Anywhere,
 }
 
+/// CSS Text 3 §3 `white-space`（断行层用：决定 `line-break: anywhere` 下哪些空白悬挂、
+/// `nowrap` / `pre` 是否允许软换行）。级联与排版尚未实现该属性，排版一律按 `normal` 处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+    BreakSpaces,
+}
+
 /// CSS Text 3 `hyphens`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hyphens {

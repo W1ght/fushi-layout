@@ -141,6 +141,7 @@ struct LayoutContext<'a> {
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
     fonts: &'a FontRegistry,
     hyphenation: &'a HyphenationRegistry,
+    viewport_width: f64,
     viewport_height: f64,
     box_rects: BTreeMap<NodeId, Rect>,
     /// `inline-block` 原子盒的外边距盒尺寸（行内排版前测得）。
@@ -344,6 +345,7 @@ pub fn layout_document(
         styles,
         fonts,
         hyphenation,
+        viewport_width: cfg.viewport_width,
         viewport_height: cfg.viewport_height,
         box_rects: BTreeMap::new(),
         atomic_boxes: BTreeMap::new(),
@@ -923,6 +925,14 @@ impl<'a> LayoutContext<'a> {
 
     fn flex_item_intrinsic(&mut self, container_id: NodeId, item: &FlexItem) -> (f64, f64) {
         match &item.kind {
+            FlexItemKind::Element(c) if self.is_orthogonal_vertical_auto_width(*c) => {
+                // 与 `outer_intrinsic_contribution` 同一机制：正交竖排项目的内在宽度取其块尺寸。
+                let s = self.style(*c);
+                let h = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
+                let (border_w, _) = self.measure_orthogonal_vertical_block(*c);
+                let content_w = (border_w - h).max(0.0);
+                (content_w, content_w)
+            }
             FlexItemKind::Element(c) => self.intrinsic_widths(*c),
             FlexItemKind::Anonymous(nodes) => {
                 let nodes = nodes.clone();
@@ -1355,7 +1365,7 @@ impl<'a> LayoutContext<'a> {
         }
         inner_main
     }
-    /// 查询水平包含块是否具有确定内容高度（CSS Writing Modes 3 §7.3.1）。
+    /// 查询包含块是否具有确定内容高度（CSS Writing Modes 3 §7.3.1）。
     fn containing_block_definite_height(&self, id: NodeId) -> Option<f64> {
         let parent = self.dom.node(id).parent?;
         if let Some(&h) = self.height_override.get(&parent) {
@@ -1367,6 +1377,167 @@ impl<'a> LayoutContext<'a> {
                 .containing_block_definite_height(parent)
                 .map(|ph| ph * p / 100.0),
             LengthOrAuto::Auto => None,
+        }
+    }
+
+    /// 查询包含块是否具有确定内容宽度（CSS Writing Modes 3 §7.3.1）。
+    fn containing_block_definite_width(&self, id: NodeId) -> Option<f64> {
+        let parent = self.dom.node(id).parent?;
+        if let Some(&w) = self.width_override.get(&parent) {
+            return Some(w);
+        }
+        match self.style(parent).width {
+            LengthOrAuto::Px(w) => Some(w),
+            LengthOrAuto::Percent(p) => self
+                .containing_block_definite_width(parent)
+                .map(|pw| pw * p / 100.0),
+            LengthOrAuto::Auto => None,
+        }
+    }
+
+    /// 收集子树中所有文本节点的字素簇矩形快照（供正交子盒试排版后无副作用恢复）。
+    fn collect_subtree_text_rects(&self, root: NodeId, out: &mut Vec<(NodeId, Vec<Vec<Rect>>)>) {
+        let children = &self.dom.node(root).children;
+        for &c in children {
+            match self.dom.node(c).kind {
+                NodeKind::Element { .. } => self.collect_subtree_text_rects(c, out),
+                NodeKind::Text(_) => {
+                    if let Some(tc) = self.text_clusters.get(&c) {
+                        out.push((c, tc.rects.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 按 CSS Writing Modes 3 §7.3.1 与 CSS Sizing 3 §5 解析竖排父盒中正交横排子盒的内容宽度。
+    ///
+    /// 子盒的行内轴（物理宽度）对应竖排包含块的块轴。包含块宽度确定时直接用它；不确定时按
+    /// §7.3.1 以初始包含块（视口）宽度作为可用空间：百分比宽度相对它解析（Chromium 实测
+    /// `width: 50%` 在 360px 视口下得 180px），`auto` 时扣除自身水平 margin / border / padding
+    /// 后按 `fit-content` 收缩包裹。
+    fn resolve_orthogonal_horizontal_content_width(
+        &mut self,
+        id: NodeId,
+        style: &ComputedStyle,
+    ) -> f64 {
+        let avail_space = self
+            .containing_block_definite_width(id)
+            .unwrap_or(self.viewport_width);
+        match style.width {
+            LengthOrAuto::Px(w) => w,
+            LengthOrAuto::Percent(p) => avail_space * p / 100.0,
+            LengthOrAuto::Auto => {
+                let hp = style.margin[1]
+                    + style.margin[3]
+                    + style.padding[1]
+                    + style.padding[3]
+                    + style.border_width[1]
+                    + style.border_width[3];
+                let avail_content_w = (avail_space - hp).max(0.0);
+                let (min_c, max_c) = self.intrinsic_widths(id);
+                max_c.min(min_c.max(avail_content_w))
+            }
+        }
+    }
+
+    /// 无副作用试排版竖排容器内的正交横排子盒，返回其 `(border_width, border_height)`。
+    fn measure_orthogonal_horizontal_block(&mut self, id: NodeId) -> (f64, f64) {
+        let style = self.style(id).clone();
+        let content_w = self.resolve_orthogonal_horizontal_content_width(id, &style);
+        let h_mbp = style.margin[1]
+            + style.margin[3]
+            + style.padding[1]
+            + style.padding[3]
+            + style.border_width[1]
+            + style.border_width[3];
+
+        let saved_boxes = self.box_rects.clone();
+        let saved_atomics = self.atomic_boxes.clone();
+        let saved_carets = self.cluster_caret_end.clone();
+        let saved_display_len = self.display_items.len();
+        let mut saved_text_rects: Vec<(NodeId, Vec<Vec<Rect>>)> = Vec::new();
+        self.collect_subtree_text_rects(id, &mut saved_text_rects);
+        let prev_override = self.width_override.insert(id, content_w);
+
+        let res = self.layout_block(id, 0.0, 0.0, content_w + h_mbp, true);
+        let border_w = self.box_rects.get(&id).map_or(0.0, |r| r.width);
+        let border_h = res.border_height;
+
+        match prev_override {
+            Some(v) => {
+                self.width_override.insert(id, v);
+            }
+            None => {
+                self.width_override.remove(&id);
+            }
+        }
+        self.box_rects = saved_boxes;
+        self.atomic_boxes = saved_atomics;
+        self.cluster_caret_end = saved_carets;
+        self.display_items.truncate(saved_display_len);
+        for (tid, rects) in saved_text_rects {
+            if let Some(tc) = self.text_clusters.get_mut(&tid) {
+                tc.rects = rects;
+            }
+        }
+        (border_w, border_h)
+    }
+
+    /// 无副作用试排版水平容器内的正交竖排子盒，返回其 `(border_width, border_height)`。
+    fn measure_orthogonal_vertical_block(&mut self, id: NodeId) -> (f64, f64) {
+        let style = self.style(id).clone();
+        let saved_boxes = self.box_rects.clone();
+        let saved_atomics = self.atomic_boxes.clone();
+        let saved_carets = self.cluster_caret_end.clone();
+        let saved_display_len = self.display_items.len();
+        let mut saved_text_rects: Vec<(NodeId, Vec<Vec<Rect>>)> = Vec::new();
+        self.collect_subtree_text_rects(id, &mut saved_text_rects);
+
+        let res = self.layout_orthogonal_vertical_block(id, 0.0, 0.0, &style);
+        let border_w = self.box_rects.get(&id).map_or(0.0, |r| r.width);
+        let border_h = res.border_height;
+
+        self.box_rects = saved_boxes;
+        self.atomic_boxes = saved_atomics;
+        self.cluster_caret_end = saved_carets;
+        self.display_items.truncate(saved_display_len);
+        for (tid, rects) in saved_text_rects {
+            if let Some(tc) = self.text_clusters.get_mut(&tid) {
+                tc.rects = rects;
+            }
+        }
+        (border_w, border_h)
+    }
+
+    /// 竖排容器内的 `writing-mode: horizontal-tb` 正交块盒（建立独立横排 BFC）。
+    fn layout_orthogonal_horizontal_block(
+        &mut self,
+        id: NodeId,
+        origin_x: f64,
+        avail_y: f64,
+        style: &ComputedStyle,
+    ) -> VerticalBlockResult {
+        let [mt, mr, _, ml] = style.margin;
+        let hp =
+            style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
+        let content_w = self.resolve_orthogonal_horizontal_content_width(id, style);
+        let prev_override = self.width_override.insert(id, content_w);
+        let _ = self.layout_block(id, origin_x, avail_y + mt, content_w + hp + ml + mr, true);
+        match prev_override {
+            Some(v) => {
+                self.width_override.insert(id, v);
+            }
+            None => {
+                self.width_override.remove(&id);
+            }
+        }
+        let border_w = self.box_rects.get(&id).map_or(0.0, |r| r.width);
+        VerticalBlockResult {
+            border_width: border_w,
+            margin_right: mr,
+            margin_left: ml,
         }
     }
 
@@ -1399,6 +1570,11 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 竖排子盒对父盒行内方向（物理高度）内在尺寸的外边距盒贡献。
+    ///
+    /// 子盒与竖排父盒正交（`writing-mode: horizontal-tb`）时，按 CSS Writing Modes 3 §7.3 的要求
+    /// 先完成子盒的尺寸阶段：按其宽度排版求出块尺寸（物理高度），以它（加上下外边距）作为对
+    /// 父盒行内方向 min-content / max-content 的贡献（CSS Sizing 3 §5.1 的内在尺寸贡献），
+    /// 而不是把它的文字按竖排行内方向累加。
     fn vertical_outer_intrinsic_contribution(&mut self, c: NodeId) -> (f64, f64) {
         let cs = self.style(c).clone();
         if cs.display == Display::None {
@@ -1412,6 +1588,11 @@ impl<'a> LayoutContext<'a> {
             + cs.border_width[2];
         match cs.height {
             LengthOrAuto::Px(h) => (h + mbp, h + mbp),
+            _ if cs.writing_mode == WritingMode::HorizontalTb => {
+                let (_, border_h) = self.measure_orthogonal_horizontal_block(c);
+                let outer_h = border_h + cs.margin[0] + cs.margin[2];
+                (outer_h, outer_h)
+            }
             _ => {
                 let (mn, mx) = self.vertical_intrinsic_heights(c);
                 (mn + mbp, mx + mbp)
@@ -1551,6 +1732,11 @@ impl<'a> LayoutContext<'a> {
                 margin_right: 0.0,
                 margin_left: 0.0,
             };
+        }
+
+        // 若竖排父盒内的子块为正交横排流（horizontal-tb），建立独立横排 BFC 排版。
+        if !is_root_html && style.writing_mode == WritingMode::HorizontalTb {
+            return self.layout_orthogonal_horizontal_block(id, origin_x, avail_y, &style);
         }
 
         let mt = style.margin[0];
@@ -2286,6 +2472,18 @@ impl<'a> LayoutContext<'a> {
         (min_w, max_w)
     }
 
+    /// 是否为水平父盒里 `width` 非定值的 `vertical-rl` 正交子盒（其内在宽度要先排版求块尺寸）。
+    fn is_orthogonal_vertical_auto_width(&self, c: NodeId) -> bool {
+        let cs = self.style(c);
+        cs.writing_mode == WritingMode::VerticalRl
+            && !matches!(cs.width, LengthOrAuto::Px(_))
+            && self
+                .dom
+                .node(c)
+                .parent
+                .is_some_and(|p| self.style(p).writing_mode == WritingMode::HorizontalTb)
+    }
+
     /// 子盒对父盒内在宽度的外边距盒贡献。
     fn outer_intrinsic_contribution(&mut self, c: NodeId) -> (f64, f64) {
         let cs = self.style(c).clone();
@@ -2300,6 +2498,13 @@ impl<'a> LayoutContext<'a> {
             + cs.border_width[3];
         match cs.width {
             LengthOrAuto::Px(w) => (w + mbp, w + mbp),
+            _ if self.is_orthogonal_vertical_auto_width(c) => {
+                // CSS Writing Modes 3 §7.3：正交竖排子盒先完成尺寸阶段，它排版后的块尺寸（物理宽度）
+                // 作为水平父盒行内方向 min-content / max-content 的输入（两者相同）。
+                let (border_w, _) = self.measure_orthogonal_vertical_block(c);
+                let outer_w = border_w + cs.margin[1] + cs.margin[3];
+                (outer_w, outer_w)
+            }
             _ => {
                 let (mn, mx) = self.intrinsic_widths(c);
                 (mn + mbp, mx + mbp)
@@ -2544,9 +2749,10 @@ impl<'a> LayoutContext<'a> {
                     || break_bytes.contains(&items[idx].buf_end)
                     || hyphen.is_some();
                 if is_break_after {
-                    let trim_end = trim_trailing_spaces(items, line_start, next_idx);
+                    let fit_end =
+                        hang_trailing_white_space(items, logical_buf, line_start, next_idx);
                     let mut w =
-                        self.measure_line_inline_size(&items[line_start..trim_end], vertical);
+                        self.measure_line_inline_size(&items[line_start..fit_end], vertical);
                     if let Some(owner) = hyphen {
                         w += self.hyphen_advance(owner);
                     }
@@ -4673,6 +4879,20 @@ fn find_sub_item_for_byte(ranges: &[(usize, usize)], byte: usize) -> Option<usiz
 fn trim_trailing_spaces(items: &[InlineItem], start: usize, mut end: usize) -> usize {
     while end > start && items[end - 1].is_space() {
         end -= 1;
+    }
+    end
+}
+
+/// 断行时判断「能否放下」所用的行尾：在 [`trim_trailing_spaces`] 的基础上，再让行尾的
+/// U+3000 悬挂（CSS Text 3 §4.1.3 第 4 步：行尾的其他空格分隔符悬挂；Blink
+/// `IsOtherSpaceSeparator` 只认 U+3000）。悬挂的 U+3000 仍留在行内正常排布，只是不计入
+/// 行宽判断；其后若还有可折叠空白，一并跳过。
+fn hang_trailing_white_space(items: &[InlineItem], buf: &str, start: usize, end: usize) -> usize {
+    let mut end = trim_trailing_spaces(items, start, end);
+    while end > start
+        && buf.get(items[end - 1].buf_start..items[end - 1].buf_end) == Some("\u{3000}")
+    {
+        end = trim_trailing_spaces(items, start, end - 1);
     }
     end
 }
