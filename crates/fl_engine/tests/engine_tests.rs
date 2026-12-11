@@ -453,10 +453,12 @@ fn conformance_env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
 
-/// 全部对照用例（`corpus/smoke` 与 `corpus/engine`）× 三个 core 变体 L1 严格比对（不过滤任何差异）。
+/// 冒烟用例（`conformance/corpus/smoke`）与引擎回归语料（`crates/fl_engine/tests/corpus`）
+/// × 三个 core 变体 L1 严格比对（不过滤任何差异）。`features/` 用例按格子计入 ratchet，见对照脚本。
 ///
 /// 前置：锁定字体（`node conformance/fonts/fetch_fonts.mjs`）与参考答案
-/// （`node crates/fl_engine/scripts/conformance.mjs` 或任一提取器生成）。环境变量：
+/// （`node crates/fl_engine/scripts/conformance.mjs` 生成；回归语料的答案在参考目录的
+/// `fl_engine-regression/` 下，由 extract.mjs 以 `--case-root crates/fl_engine/tests/corpus` 提取）。环境变量：
 /// `FL_REFERENCE_DIR`（默认 conformance/out/reference）、`FL_MATRIX_INJECTION`（默认 layer，
 /// 必须与生成参考答案的提取器一致）、`FL_HYPHEN_DATA`（Chromium hyphen-data 目录）。
 /// 缺任何前置条件直接失败，不跳过。
@@ -483,13 +485,31 @@ fn conformance_all_cases_all_core_variants_strict() {
         "未设置 FL_HYPHEN_DATA 或目录不存在：参考端 Chromium 会按 hyph-*.hyb 断字，引擎必须用同一份词典"
     );
 
+    // (用例根目录, 参考答案根目录, 用例)：case_id 是用例相对其根目录的路径。
     let corpus = repo_root.join("conformance/corpus");
-    let mut cases: Vec<String> = Vec::new();
-    for suite in ["smoke", "engine"] {
-        collect_html(&corpus.join(suite), &corpus, &mut cases);
-    }
-    cases.sort();
-    assert!(cases.len() >= 9, "对照用例数异常：{}", cases.len());
+    let regression = repo_root.join("crates/fl_engine/tests/corpus");
+    let regression_ref = ref_root.join("fl_engine-regression");
+    let mut smoke: Vec<String> = Vec::new();
+    collect_html(&corpus.join("smoke"), &corpus, &mut smoke);
+    let mut reg: Vec<String> = Vec::new();
+    collect_html(&regression, &regression, &mut reg);
+    assert!(smoke.len() >= 9, "冒烟用例数异常：{}", smoke.len());
+    assert!(
+        !reg.is_empty(),
+        "引擎回归语料为空：{}",
+        regression.display()
+    );
+    let mut cases: Vec<(&Path, &Path, String)> = Vec::new();
+    cases.extend(
+        smoke
+            .into_iter()
+            .map(|c| (corpus.as_path(), ref_root.as_path(), c)),
+    );
+    cases.extend(
+        reg.into_iter()
+            .map(|c| (regression.as_path(), regression_ref.as_path(), c)),
+    );
+    cases.sort_by(|a, b| a.2.cmp(&b.2));
 
     let variants = [
         (360.0, 640.0, 2.0, 16.0, "normal"),
@@ -498,7 +518,7 @@ fn conformance_all_cases_all_core_variants_strict() {
     ];
     let mut failures: Vec<String> = Vec::new();
     for (w, h, dpr, fs, lh) in variants {
-        for case in &cases {
+        for (case_root, case_ref_root, case) in &cases {
             let opts = RenderOptions {
                 case_id: case.clone(),
                 viewport_width: w,
@@ -510,13 +530,13 @@ fn conformance_all_cases_all_core_variants_strict() {
                 hyphen_data_dir: hyphen_data_dir.clone(),
             };
             let base = case.trim_end_matches(".html");
-            let ref_path = ref_root
+            let ref_path = case_ref_root
                 .join(base)
                 .join(format!("{}.json", opts.variant_id()));
             let ref_text = std::fs::read_to_string(&ref_path)
                 .unwrap_or_else(|e| panic!("缺参考答案 {}：{e}", ref_path.display()));
             let ref_dump = LayoutDump::from_json(&ref_text).unwrap();
-            let out = render_file(&corpus.join(case), &opts).unwrap();
+            let out = render_file(&case_root.join(case), &opts).unwrap();
             let mismatches = diff::compare(&ref_dump, &out.layout_dump, diff::DEFAULT_TOLERANCE);
             if !mismatches.is_empty() {
                 failures.push(format!(

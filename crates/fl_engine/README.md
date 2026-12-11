@@ -5,9 +5,14 @@ fushi-layout 排版引擎原型：HTML 解析 → 级联 → 块 / 行内 / 基�
 
 ## 复现对照
 
-一条命令跑完「参考端提取 → 引擎渲染 → L1 比对 → 按格子汇总」，覆盖 `conformance/corpus/smoke` 与
-`conformance/corpus/engine` 全部用例 × 三个 `[[core]]` 变体（360×640@2x 16px normal、390×844@3x 20px 1.5、
-1920×1080@1x 14px 2.0）：
+一条命令跑完「参考端提取 → 引擎渲染 → L1 比对 → 按格子汇总」，覆盖两组用例 × 三个 `[[core]]` 变体
+（360×640@2x 16px normal、390×844@3x 20px 1.5、1920×1080@1x 14px 2.0）：
+
+- **语料**：`conformance/corpus/smoke` 与 `conformance/corpus/features`，按用例的 `<meta name="fl-features">`
+  计入 ratchet 格子（与 `fl-conformance batch` 同一套映射规则）；
+- **引擎回归语料**：[tests/corpus](tests/corpus)，匿名块、外边距折叠、`<br>`、inline-block、flex 等引擎机制的最小用例，
+  不对应任何「文字/特性」格子、不计入 ratchet。参考端用 `extract.mjs --case-root crates/fl_engine/tests/corpus` 提取，
+  答案写在参考目录的 `fl_engine-regression/` 下。
 
 ```sh
 node conformance/fonts/fetch_fonts.mjs          # 锁定字体（一次）
@@ -15,15 +20,16 @@ npx playwright install chromium-headless-shell  # 或任一 Chromium；本机系
 
 node crates/fl_engine/scripts/conformance.mjs \
   --chrome <chrome-headless-shell 可执行文件> \
-  --extractor <提取器 extract.mjs> \
   --matrix-injection layer \
   --results conformance/out/engine-results.json
 ```
 
-- 退出码 0 = 全部用例 L1 0 差异；不一致的 diff 写在 `conformance/out/engine/<用例>/<变体>.diff`。
-- `--results` 是 ratchet 格式的结果，`cargo run -p fl_conformance -- ratchet bump conformance/ratchet.json <结果>` 抬基线。
-  用例 → 格子的映射在 [scripts/cells.json](scripts/cells.json)：只把用例里确实写到的特性算进格子。
-- 严格对照也做成了测试（默认 `#[ignore]`，缺字体 / 参考答案 / 词典直接失败，不跳过）：
+- 退出码 0 = 全部用例 L1 0 差异；不一致的 diff 写在 `conformance/out/engine/<用例>/<变体>.diff`
+  （回归语料在 `conformance/out/engine-regression/`）。
+- `--results` 是 ratchet 格式的结果（由 `fl-conformance batch` 按 `fl-features` 汇总，列出基线全部格子），
+  `cargo run -p fl_conformance -- ratchet check|bump conformance/ratchet.json <结果>` 检查 / 抬基线。
+- 参考端默认串行提取（`--concurrency 1`）：提取器多路并发时参考答案偶发不稳定，见下文「已知问题」。
+- 冒烟用例与回归语料的严格对照也做成了测试（默认 `#[ignore]`，缺字体 / 参考答案 / 词典直接失败，不跳过）：
 
   ```sh
   FL_REFERENCE_DIR=conformance/out/reference FL_MATRIX_INJECTION=layer \
@@ -57,6 +63,11 @@ Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-
 参考端是否断字取决于环境：没有 `hyphen-data` 的 Chromium（或 macOS 上走系统断字的 Chrome / Safari）结果不同。
 对照时引擎必须指向参考端那份 Chromium 的 `hyphen-data`；不给 `--hyphen-data` 时引擎不做自动断字，
 对应「参考端没有词典」的环境，而不是把断字差异当成通过。
+
+## 已知问题
+
+- 参考端 `extract.mjs` 默认 4 路并发提取时，`smoke/japanese/vertical` 在 390×844@3x 20px 1.5 变体下偶发与
+  串行提取结果相差 3.5px（`1/1/0`、`1/1/1` 的字素簇 x 坐标），单独提取稳定。对照脚本因此默认 `--concurrency 1`。
 
 ## 已知限制
 
