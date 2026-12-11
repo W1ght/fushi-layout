@@ -64,22 +64,15 @@ pub fn render_html(
     opts: &RenderOptions,
 ) -> Result<LayoutOutput, String> {
     let mut dom = DomTree::parse(html);
-    let injected_css = opts
-        .matrix_injection
-        .css(opts.font_size_px, &opts.line_height);
-    let adopted_css = match (opts.matrix_injection, injected_css) {
-        (MatrixInjection::StyleElement, Some(css)) => {
-            // main 版提取器：`document.head.prepend(<style>)`，DOM 与层叠都按真实元素处理。
-            dom.prepend_style_to_head(&css).ok_or_else(|| {
-                "文档没有 <head>，无法按 style-element 方式注入矩阵样式".to_owned()
-            })?;
-            None
-        }
-        (_, css) => css,
-    };
+    let injection = opts.matrix_injection;
+    if let Some(css) = injection.head_style_element(opts.font_size_px, &opts.line_height) {
+        // #22 之前 main 版提取器：`document.head.prepend(<style>)`，DOM 与层叠都按真实元素处理。
+        dom.prepend_style_to_head(&css)
+            .ok_or_else(|| "文档没有 <head>，无法按 style-element 方式注入矩阵样式".to_owned())?;
+    }
+    let adopted = injection.adopted_sheet(opts.font_size_px, &opts.line_height);
     let mut font_registry = FontRegistry::new();
-    let style_engine =
-        load_document_styles(&dom, base_dir, adopted_css.as_deref(), &mut font_registry)?;
+    let style_engine = load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
     let styles =
         style_engine.compute_tree_with_viewport(&dom, opts.viewport_width, opts.viewport_height);
     let hyphenation = match &opts.hyphen_data_dir {

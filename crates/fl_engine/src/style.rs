@@ -171,7 +171,20 @@ pub enum MatrixInjection {
     None,
 }
 
+/// 经 `document.adoptedStyleSheets` 进入层叠的注入样式表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedSheet {
+    pub css: String,
+    /// 参考端另在 `<head>` 首位用 `<style data-fl-matrix-layer-order>@layer <名字>;</style>` 声明的层
+    /// （`docs/matrix-injection.md` §1）。引擎不改 DOM，改为在解析全部文档样式表之前先登记这个层，
+    /// 使它成为序号 0、最早声明的层。
+    pub predeclared_layer: Option<&'static str>,
+}
+
 impl MatrixInjection {
+    /// `layer` 方式的矩阵基准层名（与 `conformance/reference/matrix_inject.mjs` 的 `MATRIX_LAYER` 一致）。
+    pub const LAYER_NAME: &'static str = "__fl_matrix_base";
+
     /// 命令行取值：`layer` / `style-element` / `none`。
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
@@ -186,17 +199,37 @@ impl MatrixInjection {
     pub fn css(self, font_size_px: f64, line_height: &str) -> Option<String> {
         match self {
             Self::Layer => Some(format!(
-                "@layer __fl_matrix_base {{\n\
+                "@layer {layer} {{\n\
                  :where(html) {{ font-size: {font_size_px}px; line-height: {line_height}; }}\n\
                  :where(html[data-fl-flow=\"neutral\"]) {{ writing-mode: horizontal-tb; }}\n\
                  :where(:root) {{ --fl-bg: #ffffff; --fl-fg: #111111; --fl-muted: #595959; --fl-border: #d0d7de; --fl-accent: #1d4e89; }}\n\
                  :where(html:not([data-fl-theme=\"fixed\"]) body) {{ background-color: var(--fl-bg); color: var(--fl-fg); }}\n\
-                 }}"
+                 }}",
+                layer = Self::LAYER_NAME
             )),
             Self::StyleElement => Some(format!(
                 "html{{font-size:{font_size_px}px;line-height:{line_height}}}"
             )),
             Self::None => None,
+        }
+    }
+
+    /// 经 `adoptedStyleSheets` 注入的部分：只有 `layer` 方式有，并带上需要预先登记的层名。
+    pub fn adopted_sheet(self, font_size_px: f64, line_height: &str) -> Option<AdoptedSheet> {
+        match self {
+            Self::Layer => self.css(font_size_px, line_height).map(|css| AdoptedSheet {
+                css,
+                predeclared_layer: Some(Self::LAYER_NAME),
+            }),
+            Self::StyleElement | Self::None => None,
+        }
+    }
+
+    /// 以 `<head>` 首位 `<style>` 元素注入的部分：只有 `style-element` 方式有。
+    pub fn head_style_element(self, font_size_px: f64, line_height: &str) -> Option<String> {
+        match self {
+            Self::StyleElement => self.css(font_size_px, line_height),
+            Self::Layer | Self::None => None,
         }
     }
 }
@@ -572,13 +605,13 @@ pub struct StyleEngine {
 
 /// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
 ///
-/// `adopted_css` 对应 `document.adoptedStyleSheets`：作者来源，出现顺序排在全部文档样式表之后
-/// （main 的提取器用它注入 `@layer __fl_matrix_base` 矩阵基准层，同时在 `<head>` 首位声明该层，
-/// 使之成为序号 0 的最早层，见 `docs/matrix-injection.md`）。
+/// `adopted` 对应 `document.adoptedStyleSheets`：作者来源，出现顺序排在全部文档样式表之后；
+/// 它的 [`AdoptedSheet::predeclared_layer`] 在文档样式表之前登记为最早的层
+/// （由 [`MatrixInjection::adopted_sheet`] 给出，见 `docs/matrix-injection.md`）。
 pub fn load_document_styles(
     dom: &DomTree,
     base_dir: &Path,
-    adopted_css: Option<&str>,
+    adopted: Option<&AdoptedSheet>,
     fonts: &mut FontRegistry,
 ) -> Result<StyleEngine, String> {
     let mut engine = StyleEngine {
@@ -590,9 +623,9 @@ pub fn load_document_styles(
     // 1. UA 默认样式表（对齐 Chromium html.css 核心块/行内/外边距/details/button 规则）。
     engine.parse_stylesheet(UA_STYLESHEET, Origin::Ua, UNLAYERED, base_dir, fonts);
 
-    // 对齐 docs/matrix-injection.md §1：若存在矩阵基准层，预先登记为第 0 层（早于作者全部层）。
-    if adopted_css.is_some_and(|css| css.contains("__fl_matrix_base")) {
-        engine.layer_index("__fl_matrix_base");
+    // docs/matrix-injection.md §1：参考端在 <head> 首位声明的注入层，先于作者全部层登记。
+    if let Some(layer) = adopted.and_then(|a| a.predeclared_layer) {
+        engine.layer_index(layer);
     }
 
     // 2. 文档样式表，严格按文档顺序（含 style-element 方式插入到 <head> 最前的 <style>）。
@@ -632,8 +665,8 @@ pub fn load_document_styles(
     }
 
     // 3. adoptedStyleSheets（排在文档样式表之后）。
-    if let Some(css) = adopted_css {
-        engine.parse_stylesheet(css, Origin::Author, UNLAYERED, base_dir, fonts);
+    if let Some(sheet) = adopted {
+        engine.parse_stylesheet(&sheet.css, Origin::Author, UNLAYERED, base_dir, fonts);
     }
 
     Ok(engine)

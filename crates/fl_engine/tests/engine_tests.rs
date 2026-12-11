@@ -967,3 +967,45 @@ fn woff_containers_decode_to_locked_ahem() {
         }
     }
 }
+
+/// 注入层是否先于作者层登记只由 `AdoptedSheet::predeclared_layer`（即 `MatrixInjection::Layer`）决定，
+/// 不看 CSS 文本里有没有层名：同一段 CSS 不预先登记时，注入层排在作者 `@layer base` 之后、反而胜出。
+#[test]
+fn matrix_layer_predeclaration_is_driven_by_injection() {
+    use fl_engine::fonts::FontRegistry;
+    use fl_engine::style::{load_document_styles, AdoptedSheet};
+
+    let html = r#"<!DOCTYPE html><html><head><style>
+        @layer base { html { font-size: 12px; } }
+    </style></head><body></body></html>"#;
+    let dom = DomTree::parse(html);
+    let root = dom.document_element().expect("有根元素");
+    let root_font_size = |adopted: Option<&AdoptedSheet>| -> f64 {
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), adopted, &mut fonts).unwrap();
+        engine.compute_tree_with_viewport(&dom, 360.0, 640.0)[&root].font_size
+    };
+
+    let layered = MatrixInjection::Layer
+        .adopted_sheet(20.0, "normal")
+        .unwrap();
+    assert_eq!(layered.predeclared_layer, Some(MatrixInjection::LAYER_NAME));
+    assert_eq!(root_font_size(Some(&layered)), 12.0);
+
+    let not_predeclared = AdoptedSheet {
+        predeclared_layer: None,
+        ..layered
+    };
+    assert_eq!(root_font_size(Some(&not_predeclared)), 20.0);
+    assert_eq!(root_font_size(None), 12.0);
+
+    assert!(MatrixInjection::StyleElement
+        .adopted_sheet(20.0, "normal")
+        .is_none());
+    assert!(MatrixInjection::StyleElement
+        .head_style_element(20.0, "normal")
+        .is_some());
+    assert!(MatrixInjection::None
+        .adopted_sheet(20.0, "normal")
+        .is_none());
+}
