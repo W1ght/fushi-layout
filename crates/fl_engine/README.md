@@ -67,7 +67,7 @@ Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-
 ## 已知问题
 
 - 参考端 `extract.mjs` 默认 4 路并发提取时，`smoke/japanese/vertical` 在 390×844@3x 20px 1.5 变体下偶发与
-  串行提取结果相差 3.5px（`1/1/0`、`1/1/1` 的字素簇 x 坐标），单独提取稳定。对照脚本因此默认 `--concurrency 1`。
+  串行提取结果相差 3.5px（`1/1/0`、`1/1/1` 的字素簇 x 坐标），单独提取稳定，见 issue #41。对照脚本因此默认 `--concurrency 1`。
 
 ## 已知限制
 
