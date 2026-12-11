@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/script,dict-mdx/css-var,latin/basic,han-simplified/basic">
+<title>MDX jQuery dictionary entry</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+:root {
+  --accent: #1d4e89;
+  --muted: #5a6470;
+  --surface: #f4f7fb;
+  --border: #c9d6e4;
+}
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+  color: #1c2430;
+}
+button {
+  font-family: inherit;
+  font-size: 0.85em;
+  line-height: 1.4;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: #ffffff;
+  color: var(--accent);
+  padding: 2px 8px;
+  cursor: pointer;
+}
+button.is-open {
+  background: var(--accent);
+  color: #ffffff;
+}
+.entry {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+.entry.jq-ready {
+  border-left: 1px solid var(--accent);
+}
+.header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.headword {
+  margin: 0;
+  font-size: 1.5em;
+  color: var(--accent);
+}
+.pos {
+  font-style: italic;
+  color: var(--muted);
+  margin-left: 6px;
+}
+.controls {
+  display: flex;
+  gap: 6px;
+}
+.senses {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+.senses > li {
+  margin: 4px 0;
+}
+.example {
+  display: block;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.tr {
+  display: none;
+  font-family: var(--fl-font-han-simplified);
+  color: #2f5d50;
+  margin-top: 2px;
+}
+.note-box {
+  display: none;
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.note-box p {
+  margin: 0;
+}
+.note-zh {
+  font-family: var(--fl-font-han-simplified);
+}
+.refs {
+  margin: 8px 0 0;
+  font-size: 0.9em;
+}
+.refs a {
+  color: var(--accent);
+}
+</style>
+</head>
+<body>
+<article class="entry" id="entry-compass">
+  <div class="header">
+    <div>
+      <span class="headword">compass</span>
+      <span class="pos">noun</span>
+    </div>
+    <div class="controls">
+      <button type="button" id="toggle-tr">CN</button>
+      <button type="button" id="toggle-notes">Notes</button>
+    </div>
+  </div>
+  <ol class="senses">
+    <li>
+      An instrument with a magnetized needle that points north.
+      <span class="example">Keep a compass in your pack when crossing fog.</span>
+      <span class="tr">指南针；罗盘。</span>
+    </li>
+    <li>
+      The range or scope within which something can happen.
+      <span class="example">The topic lies beyond the compass of this guide.</span>
+      <span class="tr">范围；界限。</span>
+    </li>
+  </ol>
+  <div class="note-box" id="usage-note">
+    <p>In technical drawing, a pair of compasses draws circles. <span class="note-zh">作图圆规常使用复数形式。</span></p>
+  </div>
+  <p class="refs">
+    See <a href="entry://navigation">navigation</a> · <a href="sound://compass_en.mp3">pronunciation</a>
+  </p>
+</article>
+
+<script src="vendor/jquery-3.7.1.min.js"></script>
+<script>
+$(document).ready(function () {
+  var $entry = $('#entry-compass');
+  var $trBtn = $('#toggle-tr');
+  var $noteBtn = $('#toggle-notes');
+  var $noteBox = $('#usage-note');
+
+  $entry.addClass('jq-ready').css({
+    borderLeftWidth: '4px',
+    paddingLeft: '10px'
+  });
+
+  // 初始展开中文释义（通过 .toggle() 切换 CSS display: none -> block）
+  $('.tr').toggle();
+  $trBtn.addClass('is-open');
+
+  // 标注每条义项序号
+  $('.senses > li').each(function (idx) {
+    $(this).attr('data-sense', String(idx + 1));
+  });
+
+  // 点击切换中文释义
+  $trBtn.on('click', function () {
+    $('.tr').toggle();
+    $trBtn.toggleClass('is-open');
+  });
+
+  // 点击通过 jQuery 动画展开 / 收起用法说明（短时长在两帧内确定性收尾，校验动画结束后的布局）
+  $noteBtn.on('click', function () {
+    $noteBox.stop(true, true).slideToggle(16, function () {
+      $noteBox.attr('data-anim-state', $noteBox.is(':visible') ? 'expanded' : 'collapsed');
+    });
+    $noteBtn.toggleClass('is-open');
+  });
+});
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#toggle-tr" },
+  { "click": "#toggle-notes" },
+  { "click": "#toggle-notes" }
+]
+</script>
+</body>
+</html>
