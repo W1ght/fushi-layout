@@ -11,15 +11,25 @@
 //! - `JS_SetMaxStackSize`：JS 栈上限，深嵌套（解析器、`JSON`、`toString` 等）抛
 //!   `RangeError: Maximum call stack size exceeded` 而不是让进程栈溢出。
 //!
-//! 墙钟超时或预算耗尽时会话作废。宿主侧另保留「限时等待 + 丢弃工作线程」兜底，覆盖引擎不轮询中断
-//! 的长时间原生操作（中断回调同时检查取消标志，被丢弃的线程会在下一个轮询点自行退出）。
+//! 墙钟超时或预算耗尽时会话作废。
+//!
+//! 不经过 JS 轮询点的长操作另行约束：
+//! - Rust 原生桥：每次调用先查墙钟 / 取消；选择器匹配、HTML 解析、样式级联等长循环经
+//!   [`crate::interrupt`] 定期询问同一检查，超时即中止并让会话作废；
+//! - QuickJS C 内建里按 `length` 做纯 C 循环的数组 / 字符串方法由垫片包装（见 `dom_shim.js`
+//!   「C 内建长循环防护」）。
+//!
+//! 注意 QuickJS 每 1 万个轮询点才调用一次中断回调：单个轮询点之间的 C 操作越贵，超时后到
+//! 真正中断的延迟越长（受 JS 堆上限约束的操作，最坏为数十秒量级，见 `docs/script-engine.md` §4）。
+//! 宿主侧因此保留「限时等待 + 丢弃工作线程」兜底：被丢弃的线程在下一个检查点因取消标志退出，
+//! 同时存在的被丢弃线程数有上限（[`MAX_ABANDONED_WORKERS`]），超过时拒绝新建会话。
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,7 +43,8 @@ use rquickjs::{
 };
 use serde::Serialize;
 
-use crate::dom::{DomError, NodeId, ScriptDom};
+use crate::dom::{DomError, DomLimits, NodeId, ScriptDom};
+use crate::interrupt;
 
 const DOM_SHIM_JS: &str = include_str!("dom_shim.js");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
@@ -42,6 +53,44 @@ const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 const STEPS_PER_INTERRUPT_POLL: u64 = 10_000;
 /// 宿主等待工作线程时在墙钟上限之外多给的宽限（让工作线程先在引擎内自行中断并报超时）。
 const HOST_WAIT_GRACE: Duration = Duration::from_millis(200);
+
+/// 进程内同时存在的「已被宿主丢弃、仍在运行」的工作线程上限；达到时 [`ScriptSession::new`]
+/// 拒绝新建会话，避免失控脚本把 CPU 与内存堆积在后台线程里。
+pub const MAX_ABANDONED_WORKERS: usize = 4;
+
+/// 当前已被丢弃、尚未退出的工作线程数。
+static ABANDONED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// 当前进程里已被宿主丢弃（超时未应答）且仍在运行的脚本工作线程数。
+pub fn abandoned_worker_count() -> usize {
+    ABANDONED_WORKERS.load(Ordering::SeqCst)
+}
+
+const WORKER_RUNNING: u8 = 0;
+const WORKER_ABANDONED: u8 = 1;
+const WORKER_FINISHED: u8 = 2;
+
+/// 工作线程生命周期的只读观察句柄（宿主诊断 / 测试用）。
+#[derive(Debug, Clone)]
+pub struct WorkerMonitor(Arc<AtomicU8>);
+
+impl WorkerMonitor {
+    /// 工作线程是否已经退出（`Runtime` / DOM 均已释放）。
+    pub fn is_finished(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == WORKER_FINISHED
+    }
+}
+
+/// 工作线程退出时（含 panic 展开）置「已结束」；若它此前被宿主丢弃，同时归还丢弃计数。
+struct WorkerExitGuard(Arc<AtomicU8>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if self.0.swap(WORKER_FINISHED, Ordering::SeqCst) == WORKER_ABANDONED {
+            ABANDONED_WORKERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 /// 词典脚本向宿主（Fushi）发出的受控协议请求（非网络）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -69,10 +118,26 @@ pub struct ScriptConfig {
     pub memory_limit: usize,
     /// JS 栈上限（字节，`JS_SetMaxStackSize`）；超限抛 `RangeError`，须明显小于 `worker_stack_size`。
     pub max_stack_size: usize,
-    /// DOM 节点总数上限（含解析出的初始文档；脚本创建节点超限时抛 `QuotaExceededError`）。
+    /// DOM 存活节点总数上限（含解析出的初始文档；脚本创建节点超限时抛 `QuotaExceededError`）。
+    /// 被 `textContent` / `innerHTML` 替换掉、脚本已无法触及的节点会回收。
     pub max_dom_nodes: usize,
     /// 脚本插入节点后允许的最大 DOM 嵌套深度。
     pub max_dom_depth: usize,
+    /// DOM 中标签名、属性名与值、文本 / 注释数据的 UTF-8 字节总量上限（含初始文档；
+    /// 超限抛 `QuotaExceededError`）。这部分内存在 Rust 侧，不受 `memory_limit` 约束。
+    pub max_dom_string_bytes: usize,
+    /// DOM 属性总条数上限（含初始文档；超限抛 `QuotaExceededError`）。
+    pub max_dom_attributes: usize,
+    /// 错误列表（[`ScriptReport::errors`] / [`ScriptSession::take_script_errors`]）最多保留的条数；
+    /// 之后的错误只计数，读取时追加一条「另有 N 条被丢弃」。
+    pub max_errors: usize,
+    /// 错误列表的 UTF-8 字节总量上限；单条超出剩余额度时截断。读取（take）后额度恢复。
+    pub max_error_bytes: usize,
+    /// 待触发定时器（`setTimeout` / `setInterval` / `requestAnimationFrame`）个数上限；
+    /// 超限时这些函数抛 `QuotaExceededError`。
+    pub max_timers: usize,
+    /// 单个宿主动作链接（`entry://` / `sound://`）的最大字节数，超过的链接不记录。
+    pub max_host_action_bytes: usize,
     /// 单个本地脚本文件的最大字节数。
     pub max_script_bytes: u64,
     /// 宿主动作队列上限（每次用户点击最多产生 1 个宿主动作）。
@@ -99,6 +164,12 @@ impl Default for ScriptConfig {
             max_stack_size: 1024 * 1024,
             max_dom_nodes: 200_000,
             max_dom_depth: 512,
+            max_dom_string_bytes: 32 * 1024 * 1024,
+            max_dom_attributes: 200_000,
+            max_errors: 256,
+            max_error_bytes: 1024 * 1024,
+            max_timers: 10_000,
+            max_host_action_bytes: 4096,
             max_script_bytes: 4 * 1024 * 1024,
             max_host_actions: 64,
             worker_stack_size: 16 * 1024 * 1024,
@@ -121,6 +192,7 @@ pub struct ScriptSession {
     requests: Option<mpsc::Sender<Envelope>>,
     worker: Option<thread::JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
+    life: Arc<AtomicU8>,
     dead: Option<String>,
     call_time_limit: Duration,
 }
@@ -140,8 +212,18 @@ impl Drop for ScriptSession {
 
 impl ScriptSession {
     /// 解析 HTML5 文档并在专属工作线程中初始化沙箱 QuickJS 运行时与 DOM 子集。
+    ///
+    /// 已被丢弃且仍在运行的工作线程达到 [`MAX_ABANDONED_WORKERS`] 时拒绝新建会话。
     pub fn new(html: &str, config: ScriptConfig) -> Result<Self, String> {
+        let abandoned = abandoned_worker_count();
+        if abandoned >= MAX_ABANDONED_WORKERS {
+            return Err(format!(
+                "已有 {abandoned} 个被丢弃的脚本工作线程仍在运行（上限 {MAX_ABANDONED_WORKERS}），拒绝新建会话"
+            ));
+        }
         let cancel = Arc::new(AtomicBool::new(false));
+        let life = Arc::new(AtomicU8::new(WORKER_RUNNING));
+        let worker_life = Arc::clone(&life);
         let (req_tx, req_rx) = mpsc::channel::<Envelope>();
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
         let html_owned = html.to_owned();
@@ -150,13 +232,17 @@ impl ScriptSession {
         let handle = thread::Builder::new()
             .name("fl_script-worker".to_owned())
             .stack_size(config.worker_stack_size)
-            .spawn(move || worker_main(html_owned, worker_config, worker_cancel, init_tx, req_rx))
+            .spawn(move || {
+                let _exit = WorkerExitGuard(worker_life);
+                worker_main(html_owned, worker_config, worker_cancel, init_tx, req_rx);
+            })
             .map_err(|e| format!("无法启动脚本工作线程：{e}"))?;
 
         let mut session = Self {
             requests: Some(req_tx),
             worker: Some(handle),
             cancel,
+            life,
             dead: None,
             call_time_limit: config.call_time_limit,
         };
@@ -261,6 +347,11 @@ impl ScriptSession {
         self.dead.is_some()
     }
 
+    /// 观察工作线程是否已退出（会话被丢弃 / 作废之后仍可查询）。
+    pub fn worker_monitor(&self) -> WorkerMonitor {
+        WorkerMonitor(Arc::clone(&self.life))
+    }
+
     fn call(&mut self, request: Request) -> Result<Reply, String> {
         if let Some(reason) = &self.dead {
             return Err(format!("脚本会话已作废：{reason}"));
@@ -292,6 +383,21 @@ impl ScriptSession {
         self.cancel.store(true, Ordering::Relaxed);
         self.requests.take();
         self.worker.take();
+        // 线程仍在运行时计入「被丢弃」，它退出时（WorkerExitGuard）归还。先加后标记，
+        // 保证退出方看到「已丢弃」时计数已经加上；线程恰好已结束则撤销。
+        ABANDONED_WORKERS.fetch_add(1, Ordering::SeqCst);
+        if self
+            .life
+            .compare_exchange(
+                WORKER_RUNNING,
+                WORKER_ABANDONED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            ABANDONED_WORKERS.fetch_sub(1, Ordering::SeqCst);
+        }
         let msg = format!(
             "脚本{what}超过墙钟上限 {} ms，会话已作废",
             self.call_time_limit.as_millis()
@@ -339,6 +445,10 @@ struct HostInner {
     config: ScriptConfig,
     host_actions: Vec<HostAction>,
     errors: Vec<String>,
+    /// `errors` 里文本的 UTF-8 字节总量（受 `max_error_bytes` 约束）。
+    error_bytes: usize,
+    /// 因 `max_errors` / `max_error_bytes` 被丢弃、尚未报告的错误条数。
+    errors_dropped: usize,
     virtual_now_ms: u64,
     next_timer_id: u64,
     timers: BTreeMap<u64, TimerEntry>,
@@ -348,6 +458,50 @@ struct HostInner {
     pending_external: VecDeque<NodeId>,
     /// 当前用户激活剩余可产生的宿主动作数；`None` 表示不在用户点击中。
     activation: Option<usize>,
+}
+
+impl HostInner {
+    /// 记录一条错误：受条数与字节总量配额约束，超出剩余字节额度的截断，额度用完后只计数。
+    fn push_error(&mut self, msg: String) {
+        const TRUNCATED: &str = "…（已截断）";
+        if self.errors.len() >= self.config.max_errors
+            || self.error_bytes >= self.config.max_error_bytes
+        {
+            self.errors_dropped += 1;
+            return;
+        }
+        let room = self.config.max_error_bytes - self.error_bytes;
+        let msg = if msg.len() <= room {
+            msg
+        } else {
+            let mut cut = room.saturating_sub(TRUNCATED.len());
+            while !msg.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let mut short = msg[..cut].to_owned();
+            if short.len() + TRUNCATED.len() <= room {
+                short.push_str(TRUNCATED);
+            }
+            short
+        };
+        self.error_bytes += msg.len();
+        self.errors.push(msg);
+    }
+
+    /// 被丢弃错误的汇总行（有丢弃时）。
+    fn dropped_note(dropped: usize) -> Option<String> {
+        (dropped > 0).then(|| {
+            format!("另有 {dropped} 条错误超出会话错误配额（max_errors / max_error_bytes）被丢弃")
+        })
+    }
+
+    /// 清空并返回错误列表（含丢弃汇总），额度随之恢复。
+    fn take_errors(&mut self) -> Vec<String> {
+        let mut out = std::mem::take(&mut self.errors);
+        out.extend(Self::dropped_note(std::mem::take(&mut self.errors_dropped)));
+        self.error_bytes = 0;
+        out
+    }
 }
 
 /// 中断原因：一旦触发，中断回调此后一直返回 `true`，会话作废。
@@ -412,7 +566,7 @@ impl Guard {
 /// 工作线程内原生桥与 Rust 宿主共享的状态。
 struct Shared {
     state: RefCell<HostInner>,
-    guard: Guard,
+    guard: Rc<Guard>,
 }
 
 /// 宿主入口（由垫片闭包返回、Rust 持有引用，不在任何全局对象上）。
@@ -457,6 +611,7 @@ fn worker_main(
     let mut worker = match Worker::new(&html, config, cancel) {
         Ok(w) => w,
         Err(e) => {
+            interrupt::install(None);
             let _ = init_tx.send(Err(e));
             return;
         }
@@ -481,20 +636,34 @@ fn worker_main(
             break;
         }
     }
+    interrupt::install(None);
 }
 
 impl Worker {
     fn new(html: &str, config: ScriptConfig, cancel: Arc<AtomicBool>) -> Result<Self, String> {
-        let deadline = Instant::now() + config.call_time_limit;
-        let mut dom = ScriptDom::parse_document(html);
-        if dom.nodes.len() > config.max_dom_nodes {
-            return Err(format!(
-                "文档节点数 {} 超出上限 {}",
-                dom.nodes.len(),
-                config.max_dom_nodes
-            ));
-        }
-        dom.set_limits(config.max_dom_nodes, config.max_dom_depth);
+        let guard = Rc::new(Guard {
+            deadline: Cell::new(Some(Instant::now() + config.call_time_limit)),
+            cancel,
+            steps_left: Cell::new(config.instruction_budget),
+            tripped: Cell::new(None),
+        });
+        // Rust 侧长操作（HTML 解析、选择器匹配、样式级联）经此询问墙钟截止 / 宿主取消。
+        let check_guard = Rc::clone(&guard);
+        interrupt::install(Some(Rc::new(move || check_guard.expired())));
+
+        let limits = DomLimits {
+            max_nodes: config.max_dom_nodes,
+            max_depth: config.max_dom_depth,
+            max_string_bytes: config.max_dom_string_bytes,
+            max_attributes: config.max_dom_attributes,
+        };
+        let mut dom = ScriptDom::parse_document_limited(html, &limits).map_err(|e| match e {
+            DomError::Interrupted => guard.tripped.get().unwrap_or(Trip::Deadline).message(),
+            other => format!("文档超出会话配额：{other}"),
+        })?;
+        // 文档节点（脚本经 `document` 持有）永不回收。
+        let document = dom.document;
+        dom.mark_exposed(document);
         // 解析器插入的脚本由 run_document_scripts 按序执行，先标记为已开始，避免被移动时重复执行。
         let started_scripts: HashSet<NodeId> =
             dom.script_elements_in(dom.document).into_iter().collect();
@@ -505,18 +674,16 @@ impl Worker {
         runtime.set_max_stack_size(config.max_stack_size);
 
         let random_seed = config.random_seed;
+        let max_error_bytes = config.max_error_bytes;
         let shared = Rc::new(Shared {
-            guard: Guard {
-                deadline: Cell::new(Some(deadline)),
-                cancel,
-                steps_left: Cell::new(config.instruction_budget),
-                tripped: Cell::new(None),
-            },
+            guard,
             state: RefCell::new(HostInner {
                 dom,
                 config,
                 host_actions: Vec::new(),
                 errors: Vec::new(),
+                error_bytes: 0,
+                errors_dropped: 0,
                 virtual_now_ms: VIRTUAL_EPOCH_MS,
                 next_timer_id: 1,
                 timers: BTreeMap::new(),
@@ -547,14 +714,16 @@ impl Worker {
         .map_err(|e| format!("创建 JS 上下文失败：{e}"))?;
 
         let entry = context
-            .with(|ctx| match install_shim(&ctx, &shared, random_seed) {
-                Ok(entry) => Ok(entry),
-                Err(e) if e.is_exception() => {
-                    let exc = ctx.catch();
-                    Err(error_text(&ctx, exc))
-                }
-                Err(e) => Err(e.to_string()),
-            })
+            .with(
+                |ctx| match install_shim(&ctx, &shared, random_seed, max_error_bytes) {
+                    Ok(entry) => Ok(entry),
+                    Err(e) if e.is_exception() => {
+                        let exc = ctx.catch();
+                        Err(error_text(&ctx, exc))
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+            )
             .map_err(|detail| format!("初始化 DOM 子集垫片失败：{detail}"))?;
         Ok(Self {
             entry,
@@ -586,9 +755,7 @@ impl Worker {
                     inner.host_actions.clone()
                 }))
             }
-            Request::TakeErrors => Ok(Reply::Errors(std::mem::take(
-                &mut self.shared.state.borrow_mut().errors,
-            ))),
+            Request::TakeErrors => Ok(Reply::Errors(self.shared.state.borrow_mut().take_errors())),
         }
     }
 
@@ -597,7 +764,7 @@ impl Worker {
     }
 
     fn push_error(&self, msg: String) {
-        self.shared.state.borrow_mut().errors.push(msg);
+        self.shared.state.borrow_mut().push_error(msg);
     }
 
     /// 执行顶层脚本；中断（墙钟 / 预算 / 取消）由 QuickJS 在引擎内完成。
@@ -673,7 +840,10 @@ impl Worker {
     }
 
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
-        let errors_before = self.shared.state.borrow().errors.len();
+        let (errors_before, dropped_before) = {
+            let inner = self.shared.state.borrow();
+            (inner.errors.len(), inner.errors_dropped)
+        };
         let scripts = {
             let inner = self.shared.state.borrow();
             inner.dom.script_elements_in(inner.dom.document)
@@ -695,7 +865,14 @@ impl Worker {
         let load = self.entry.fire_load.clone();
         self.call_entry(&load, &[])?;
         self.settle_timers()?;
-        let errors = self.shared.state.borrow().errors[errors_before..].to_vec();
+        let mut errors = {
+            let inner = self.shared.state.borrow();
+            inner.errors[errors_before.min(inner.errors.len())..].to_vec()
+        };
+        let dropped = self.shared.state.borrow().errors_dropped;
+        errors.extend(HostInner::dropped_note(
+            dropped.saturating_sub(dropped_before),
+        ));
         Ok(ScriptReport { errors })
     }
 
@@ -1013,6 +1190,9 @@ pub fn parse_host_href(href: &str) -> Option<HostAction> {
 
 /// 只在用户激活期间记录宿主动作，每次激活最多 1 个，总量受 `max_host_actions` 限制。
 fn record_host_action(inner: &mut HostInner, href: &str) {
+    if href.len() > inner.config.max_host_action_bytes {
+        return;
+    }
     let Some(action) = parse_host_href(href) else {
         return;
     };
@@ -1086,6 +1266,7 @@ fn arg_node<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<No
 }
 
 /// 在宿主状态上执行闭包：先检查墙钟 / 取消，再以 `try_borrow_mut` 取状态（重入时报错而非 panic）。
+/// 闭包里的长循环经 [`crate::interrupt`] 询问同一检查，被中断时结果作废、这里同样抛错。
 /// 超时后这里抛出的错误即使被脚本捕获，引擎也会在下一个轮询点再次中断。
 fn with_inner<'js, R>(
     ctx: &Ctx<'js>,
@@ -1095,11 +1276,17 @@ fn with_inner<'js, R>(
     if shared.guard.expired() {
         return Err(Exception::throw_internal(ctx, "脚本执行超过墙钟上限"));
     }
-    let mut guard = shared
-        .state
-        .try_borrow_mut()
-        .map_err(|_| Exception::throw_message(ctx, "宿主状态重入"))?;
-    Ok(f(&mut guard))
+    let result = {
+        let mut guard = shared
+            .state
+            .try_borrow_mut()
+            .map_err(|_| Exception::throw_message(ctx, "宿主状态重入"))?;
+        f(&mut guard)
+    };
+    if shared.guard.tripped.get().is_some() {
+        return Err(Exception::throw_internal(ctx, "脚本执行超过墙钟上限"));
+    }
+    Ok(result)
 }
 
 /// 读取型原生函数：校验节点后在只读 DOM 上计算结果（纯 Rust 数据，JS 值在借用结束后再创建）。
@@ -1136,11 +1323,18 @@ fn unit_or_dom_error<'js, T>(ctx: &Ctx<'js>, r: Result<T, DomError>) -> JsResult
 }
 
 /// 求值垫片得到初始化函数，以 (globalThis, 私有原生桥, 选项) 调用，取回宿主入口。
-fn install_shim<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, random_seed: u32) -> JsResult<HostEntry> {
+fn install_shim<'js>(
+    ctx: &Ctx<'js>,
+    shared: &Rc<Shared>,
+    random_seed: u32,
+    max_error_bytes: usize,
+) -> JsResult<HostEntry> {
     let bridge = build_native_bridge(ctx, shared)?;
     let init: Function = ctx.eval_with_options(DOM_SHIM_JS, script_eval_options())?;
     let options = Object::new(ctx.clone())?;
     options.set("randomSeed", f64::from(random_seed))?;
+    // 垫片上报错误前先按这个 UTF-16 长度截断，避免把超大异常文本整份复制进 Rust。
+    options.set("maxErrorChars", max_error_bytes as f64)?;
     let entry: Object = init.call((ctx.globals(), bridge, options))?;
     let get_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = entry.get(name)?;
@@ -1202,6 +1396,8 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("scheduleTimer", native_schedule_timer),
         ("cancelTimer", native_cancel_timer),
         ("now", native_now),
+        ("arrayLength", native_array_length),
+        ("checkpoint", native_checkpoint),
     ];
     let bridge = Object::new(ctx.clone())?;
     for &(name, f) in functions {
@@ -1215,19 +1411,27 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
     Ok(bridge)
 }
 
+/// 垫片为节点建包装对象时调用（`wrapNode` 是节点交给脚本的唯一入口）：同时把节点标记为
+/// 已暴露，此后它不会被回收、槽位不会被复用。
 fn native_get_node_info<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let id = arg_node(ctx, args, 0)?;
-    let json = read_node(ctx, sh, id, |dom| {
-        serde_json::json!({
-            "nodeType": dom.nodes[id].kind.node_type(),
-            "tag": dom.tag_name(id).unwrap_or(""),
-        })
-        .to_string()
-    })?;
+    let json = with_inner(ctx, sh, |inner| {
+        inner.dom.check_id(id).ok()?;
+        inner.dom.mark_exposed(id);
+        let dom = &inner.dom;
+        Some(
+            serde_json::json!({
+                "nodeType": dom.nodes[id].kind.node_type(),
+                "tag": dom.tag_name(id).unwrap_or(""),
+            })
+            .to_string(),
+        )
+    })?
+    .ok_or_else(|| Exception::throw_type(ctx, &format!("节点 {id} 不存在")))?;
     js_string(ctx, &json)
 }
 
@@ -1298,17 +1502,12 @@ fn native_set_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsR
     let id = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
     let val = arg_str(ctx, args, 2)?;
-    let ok = with_inner(ctx, sh, |inner| {
-        let ok = inner.dom.check_id(id).is_ok();
-        if ok {
-            inner.dom.set_attr(id, &name, &val);
-        }
-        ok
-    })?;
-    if !ok {
-        return Err(Exception::throw_type(ctx, &format!("节点 {id} 不存在")));
-    }
-    Ok(Value::new_undefined(ctx.clone()))
+    let r = with_inner(ctx, sh, |inner| {
+        inner.dom.check_id(id).ok()?;
+        Some(inner.dom.set_attr(id, &name, &val))
+    })?
+    .ok_or_else(|| Exception::throw_type(ctx, &format!("节点 {id} 不存在")))?;
+    unit_or_dom_error(ctx, r)
 }
 
 fn native_remove_attr<'js>(
@@ -1484,7 +1683,7 @@ fn finish_insertion<'js>(
         })?;
         match source {
             ScriptSource::Skip => {}
-            ScriptSource::Error(msg) => with_inner(ctx, sh, |inner| inner.errors.push(msg))?,
+            ScriptSource::Error(msg) => with_inner(ctx, sh, |inner| inner.push_error(msg))?,
             ScriptSource::Code(code) => {
                 // 与浏览器一致：被插入脚本的异常只上报，不抛给执行插入的调用方；
                 // 中断（墙钟 / 预算 / 取消）保持挂起继续上抛，终止整个调用。
@@ -1499,7 +1698,7 @@ fn finish_insertion<'js>(
                         e.to_string()
                     };
                     with_inner(ctx, sh, |inner| {
-                        inner.errors.push(format!("JS 执行失败：{text}"));
+                        inner.push_error(format!("JS 执行失败：{text}"));
                     })?;
                 }
             }
@@ -1691,23 +1890,8 @@ fn native_get_rect_json<'js>(
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let id = arg_node(ctx, args, 0)?;
-    let visible = read_node(ctx, sh, id, |dom| {
-        // 若节点未挂树或自身/祖先 display: none 则返回全零框（对齐 jQuery `:visible` 判定）。
-        let mut visible = dom.is_connected(id);
-        let mut cur = Some(id);
-        while visible {
-            let Some(nid) = cur else { break };
-            if dom.tag_name(nid).is_some() {
-                let cs = dom.computed_style_map(nid);
-                if cs.get("display").map(String::as_str) == Some("none") {
-                    visible = false;
-                    break;
-                }
-            }
-            cur = dom.node(nid).and_then(|n| n.parent);
-        }
-        visible
-    })?;
+    // 若节点未挂树或自身/祖先 display: none 则返回全零框（对齐 jQuery `:visible` 判定）。
+    let visible = read_node(ctx, sh, id, |dom| dom.is_rendered(id))?;
     let (w, h) = if visible { (100.0, 20.0) } else { (0.0, 0.0) };
     let json = serde_json::json!({
         "x": 0.0, "y": 0.0, "top": 0.0, "left": 0.0,
@@ -1761,7 +1945,7 @@ fn native_report_error<'js>(
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let text = arg_str(ctx, args, 0)?;
-    with_inner(ctx, sh, |inner| inner.errors.push(text))?;
+    with_inner(ctx, sh, |inner| inner.push_error(text))?;
     Ok(Value::new_undefined(ctx.clone()))
 }
 
@@ -1778,6 +1962,9 @@ fn native_schedule_timer<'js>(
         0
     };
     let id = with_inner(ctx, sh, |inner| {
+        if inner.timers.len() >= inner.config.max_timers {
+            return None;
+        }
         let id = inner.next_timer_id;
         inner.next_timer_id += 1;
         let fire_at_ms = inner.virtual_now_ms.saturating_add(delay_ms);
@@ -1789,9 +1976,18 @@ fn native_schedule_timer<'js>(
                 repeat,
             },
         );
-        id
+        Some(id)
     })?;
-    Ok(Value::new_number(ctx.clone(), id as f64))
+    match id {
+        Some(id) => Ok(Value::new_number(ctx.clone(), id as f64)),
+        None => js_string(
+            ctx,
+            &format!(
+                "QuotaExceededError:待触发定时器数超出上限 {}",
+                sh.state.borrow().config.max_timers
+            ),
+        ),
+    }
 }
 
 fn native_cancel_timer<'js>(
@@ -1810,4 +2006,63 @@ fn native_cancel_timer<'js>(
 fn native_now<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
     let now = with_inner(ctx, sh, |inner| inner.virtual_now_ms)?;
     Ok(Value::new_number(ctx.clone(), now as f64))
+}
+
+/// 真正的 JS 数组（`Array.isArray` 为真且不是 Proxy）返回其 `length`，其他值返回 -1。
+/// 垫片据此决定数组方法能否直接交给 QuickJS 的 C 实现（长度已知、读取无副作用）；
+/// 同时充当检查点：墙钟超时 / 宿主取消后抛错。
+fn native_array_length<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    if sh.guard.expired() {
+        return Err(Exception::throw_internal(ctx, "脚本执行超过墙钟上限"));
+    }
+    let v = arg(ctx, args, 0);
+    let len = match v.as_object() {
+        // 真数组的 `length` 是自有数据属性，读取不会执行脚本。
+        Some(obj) if v.is_array() => obj.get::<_, f64>("length")?,
+        _ => -1.0,
+    };
+    Ok(Value::new_number(ctx.clone(), len))
+}
+
+/// 检查点：墙钟超时 / 宿主取消后抛错（垫片在可能很慢的 C 内建调用前调用）。
+fn native_checkpoint<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
+    if sh.guard.expired() {
+        return Err(Exception::throw_internal(ctx, "脚本执行超过墙钟上限"));
+    }
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 单次运算（大 BigInt 乘法）不经过轮询点时，QuickJS 每 1 万个轮询点才询问一次中断，
+    /// 工作线程在宿主丢弃后还会运行很久：同时存在的被丢弃线程达到上限后必须拒绝新建会话。
+    /// （放在单元测试里：本测试二进制没有其他会话，计数不受并行测试干扰。）
+    #[test]
+    fn abandoned_workers_are_capped() {
+        let config = || ScriptConfig {
+            call_time_limit: Duration::from_millis(100),
+            ..ScriptConfig::default()
+        };
+        let mut monitors = Vec::new();
+        for _ in 0..MAX_ABANDONED_WORKERS {
+            let mut sess = ScriptSession::new("<html><body></body></html>", config()).unwrap();
+            let err = sess
+                .eval_script("var x = 2n ** 500000n; for (;;) x * x")
+                .unwrap_err();
+            assert!(err.contains("墙钟上限"), "{err}");
+            monitors.push(sess.worker_monitor());
+        }
+        assert!(monitors.iter().all(|m| !m.is_finished()));
+        assert_eq!(abandoned_worker_count(), MAX_ABANDONED_WORKERS);
+        let err = ScriptSession::new("<html><body></body></html>", config())
+            .err()
+            .expect("达到上限时应拒绝新建会话");
+        assert!(err.contains("被丢弃"), "{err}");
+    }
 }

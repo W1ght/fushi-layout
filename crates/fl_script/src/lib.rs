@@ -6,11 +6,15 @@
 //!   `classList`、`style`、属性、事件捕获/冒泡、`getComputedStyle`、`getBoundingClientRect`、
 //!   动态 `<script>`、虚拟时钟定时器）；
 //! - 沙箱：不暴露联网 API；每个会话一个专属工作线程，由 QuickJS 原生机制限制执行
-//!   （中断回调做墙钟 / 执行步预算、`JS_SetMemoryLimit` 限 JS 堆、`JS_SetMaxStackSize` 限栈深），
-//!   另有 DOM 配额；超限即会话作废，宿主侧限时等待兜底；原生桥与宿主入口对脚本不可见；
+//!   （中断回调做墙钟 / 执行步预算、`JS_SetMemoryLimit` 限 JS 堆、`JS_SetMaxStackSize` 限栈深）；
+//!   Rust 侧另有配额（DOM 节点 / 深度、属性与文本字节、属性条数、错误列表、待触发定时器），
+//!   选择器匹配 / HTML 解析等 Rust 长操作与垫片包装过的 C 内建都会定期检查截止；
+//!   超时即会话作废，宿主侧限时等待并丢弃线程兜底（被丢弃线程数有上限）；原生桥与宿主入口
+//!   对脚本不可见（`Error.prepareStackTrace` 已删除，调用栈拿不到垫片函数）；
 //!   `entry://` / `sound://` 只在宿主驱动的用户点击中交给宿主处理。
 
 pub mod dom;
+mod interrupt;
 pub mod runtime;
 pub mod selector;
 

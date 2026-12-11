@@ -7,11 +7,21 @@
 //! - 轻量样式表级联（按 `!important`、来源、特异性、书写顺序排序，供 `window.getComputedStyle`）。
 //!
 //! 所有树遍历均为显式栈迭代，深度只受节点数上限约束，不会因深嵌套耗尽调用栈。
+//!
+//! 资源记账（脚本可控的 Rust 侧内存都有会话级上限，超限返回 `QuotaExceededError` 类错误）：
+//! - 存活节点数（[`DomLimits::max_nodes`]）；脚本不再能触及的节点（见 [`ScriptDom::mark_exposed`]）
+//!   在被 `textContent` / `innerHTML` 整体替换时回收，槽位复用；
+//! - 全部标签名、属性名与值、文本 / 注释数据的 UTF-8 字节总量（[`DomLimits::max_string_bytes`]）；
+//! - 属性总条数（[`DomLimits::max_attributes`]）。
+//!
+//! HTML 解析按小块喂给 `html5ever`：解析期间就检查节点 / 字节 / 属性 / 嵌套深度上限，并在块间询问
+//! 中断检查（[`crate::interrupt`]），恶意输入不会让解析器在超限后继续空转。
 
 use std::borrow::Cow;
-use std::cell::{Ref, RefCell};
-use std::collections::BTreeMap;
+use std::cell::{Cell, Ref, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::rc::Rc;
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -19,7 +29,8 @@ use html5ever::{
     namespace_url, ns, parse_document, parse_fragment, Attribute, LocalName, ParseOpts, QualName,
 };
 
-use crate::selector::{matching_specificity, Specificity};
+use crate::interrupt::{self, Poller};
+use crate::selector::{MatchContext, SelectorList, Specificity};
 
 /// Arena 中的 DOM 节点标识。
 pub type NodeId = usize;
@@ -61,6 +72,21 @@ impl Attributes {
     /// 按书写顺序迭代 `(name, value)`。
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    /// 属性条数。
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// 是否没有属性。
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// 全部属性名与值的 UTF-8 字节数。
+    pub fn byte_len(&self) -> usize {
+        self.0.iter().map(|(k, v)| k.len() + v.len()).sum()
     }
 }
 
@@ -108,6 +134,12 @@ pub enum DomError {
     NodeLimit(usize),
     /// 超出会话的 DOM 嵌套深度上限。
     DepthLimit(usize),
+    /// 超出会话的 DOM 字符串（标签名、属性、文本）字节总量上限。
+    StringLimit(usize),
+    /// 超出会话的属性总条数上限。
+    AttributeLimit(usize),
+    /// 原生长操作被中断（墙钟超时 / 宿主取消），会话随即作废。
+    Interrupted,
 }
 
 impl DomError {
@@ -117,7 +149,11 @@ impl DomError {
             DomError::HierarchyRequest(_) => "HierarchyRequestError",
             DomError::NotFound(_) => "NotFoundError",
             DomError::InvalidNode(_) => "InvalidNodeTypeError",
-            DomError::NodeLimit(_) | DomError::DepthLimit(_) => "QuotaExceededError",
+            DomError::NodeLimit(_)
+            | DomError::DepthLimit(_)
+            | DomError::StringLimit(_)
+            | DomError::AttributeLimit(_) => "QuotaExceededError",
+            DomError::Interrupted => "AbortError",
         }
     }
 }
@@ -129,6 +165,9 @@ impl fmt::Display for DomError {
             DomError::InvalidNode(id) => write!(f, "节点 {id} 不存在"),
             DomError::NodeLimit(max) => write!(f, "DOM 节点数超出上限 {max}"),
             DomError::DepthLimit(max) => write!(f, "DOM 嵌套深度超出上限 {max}"),
+            DomError::StringLimit(max) => write!(f, "DOM 字符串总量超出上限 {max} 字节"),
+            DomError::AttributeLimit(max) => write!(f, "DOM 属性总数超出上限 {max}"),
+            DomError::Interrupted => f.write_str("DOM 操作被中断（墙钟超时或宿主取消）"),
         }
     }
 }
@@ -143,27 +182,156 @@ struct CssRule {
     decls: Vec<Declaration>,
 }
 
+/// 脚本变更 DOM 时的会话级上限（解析出的初始文档也计入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DomLimits {
+    /// 存活节点总数上限。
+    pub max_nodes: usize,
+    /// 脚本插入后的最大嵌套深度。
+    pub max_depth: usize,
+    /// 标签名、属性名与值、文本 / 注释数据的 UTF-8 字节总量上限。
+    pub max_string_bytes: usize,
+    /// 属性总条数上限。
+    pub max_attributes: usize,
+}
+
+impl DomLimits {
+    /// 不设任何上限。
+    pub const UNLIMITED: DomLimits = DomLimits {
+        max_nodes: usize::MAX,
+        max_depth: usize::MAX,
+        max_string_bytes: usize::MAX,
+        max_attributes: usize::MAX,
+    };
+}
+
+/// 一个节点自身占用的字符串字节数与属性条数（不含子节点）。
+fn kind_cost(kind: &NodeKind) -> (usize, usize) {
+    match kind {
+        NodeKind::Element { tag, attrs } => (tag.len() + attrs.byte_len(), attrs.len()),
+        NodeKind::Text(s) | NodeKind::Comment(s) => (s.len(), 0),
+        NodeKind::Document | NodeKind::DocumentFragment => (0, 0),
+    }
+}
+
 /// 可变 HTML5 DOM 树。
 #[derive(Debug, Clone)]
 pub struct ScriptDom {
+    /// 节点 Arena。已回收的槽位是无父无子的空注释节点，等待复用（见 [`ScriptDom::live_nodes`]）。
     pub nodes: Vec<DomNode>,
     pub document: NodeId,
-    max_nodes: usize,
-    max_depth: usize,
+    limits: DomLimits,
+    /// 当前存活节点的字符串字节总量。
+    string_bytes: usize,
+    /// 当前存活节点的属性总条数。
+    attributes: usize,
+    /// 节点是否已交给脚本（垫片为它建过包装对象）；已暴露的节点永不回收。
+    exposed: Vec<bool>,
+    /// 已回收、可复用的槽位。
+    free: Vec<NodeId>,
 }
 
 impl ScriptDom {
-    /// 解析完整 HTML5 文档（不设节点数 / 深度上限，见 [`ScriptDom::set_limits`]）。
+    /// 解析完整 HTML5 文档（不设任何上限，见 [`ScriptDom::set_dom_limits`]）。
     pub fn parse_document(html: &str) -> Self {
-        let sink = ArenaSink::new(NodeKind::Document);
+        Self::parse_with(html, &DomLimits::UNLIMITED, false)
+            .expect("不设上限、不询问中断时解析不会失败")
+    }
+
+    /// 解析完整 HTML5 文档，解析期间检查节点 / 字节 / 属性上限（初始文档不限深度）与中断。
+    /// 成功时上限已设置为 `limits`。
+    pub fn parse_document_limited(html: &str, limits: &DomLimits) -> Result<Self, DomError> {
+        Self::parse_with(html, limits, true)
+    }
+
+    fn parse_with(html: &str, limits: &DomLimits, poll: bool) -> Result<Self, DomError> {
+        let status = Rc::new(SinkStatus::default());
+        let sink = ArenaSink::new(
+            NodeKind::Document,
+            SinkLimits {
+                max_nodes: limits.max_nodes,
+                max_bytes: limits.max_string_bytes,
+                max_attrs: limits.max_attributes,
+                max_depth: usize::MAX,
+                depth_offset: 0,
+            },
+            Rc::clone(&status),
+        );
         let parser = parse_document(sink, ParseOpts::default());
-        parser.one(html)
+        let mut dom = feed_in_chunks(parser, html, &status, poll)?;
+        dom.set_dom_limits(*limits);
+        Ok(dom)
     }
 
     /// 设置脚本变更时的节点总数与嵌套深度上限（解析阶段不受限，脚本增长受限）。
     pub fn set_limits(&mut self, max_nodes: usize, max_depth: usize) {
-        self.max_nodes = max_nodes;
-        self.max_depth = max_depth;
+        self.limits.max_nodes = max_nodes;
+        self.limits.max_depth = max_depth;
+    }
+
+    /// 设置全部会话级上限。
+    pub fn set_dom_limits(&mut self, limits: DomLimits) {
+        self.limits = limits;
+    }
+
+    /// 当前上限。
+    pub fn limits(&self) -> DomLimits {
+        self.limits
+    }
+
+    /// 存活节点数（不含已回收待复用的槽位）。
+    pub fn live_nodes(&self) -> usize {
+        self.nodes.len() - self.free.len()
+    }
+
+    /// 存活节点的字符串（标签名、属性、文本）UTF-8 字节总量。
+    pub fn string_bytes(&self) -> usize {
+        self.string_bytes
+    }
+
+    /// 存活节点的属性总条数。
+    pub fn attribute_count(&self) -> usize {
+        self.attributes
+    }
+
+    /// 标记节点已交给脚本（垫片建了包装对象，脚本可能长期持有它）：此后永不回收。
+    pub fn mark_exposed(&mut self, id: NodeId) {
+        if let Some(flag) = self.exposed.get_mut(id) {
+            *flag = true;
+        }
+    }
+
+    /// 节点是否已交给脚本。
+    pub fn is_exposed(&self, id: NodeId) -> bool {
+        self.exposed.get(id).copied().unwrap_or(false)
+    }
+
+    /// 由 Arena 内容重新统计字节 / 属性记账（解析产物用）。
+    fn recount(&mut self) {
+        let (mut bytes, mut attrs) = (0usize, 0usize);
+        for node in &self.nodes {
+            let (b, a) = kind_cost(&node.kind);
+            bytes += b;
+            attrs += a;
+        }
+        self.string_bytes = bytes;
+        self.attributes = attrs;
+        self.exposed = vec![false; self.nodes.len()];
+        self.free.clear();
+    }
+
+    /// 在现有记账上再加 `nodes` 个节点、`bytes` 字节、`attrs` 条属性是否仍在上限内。
+    fn check_room(&self, nodes: usize, bytes: usize, attrs: usize) -> Result<(), DomError> {
+        if self.live_nodes().saturating_add(nodes) > self.limits.max_nodes {
+            return Err(DomError::NodeLimit(self.limits.max_nodes));
+        }
+        if self.string_bytes.saturating_add(bytes) > self.limits.max_string_bytes {
+            return Err(DomError::StringLimit(self.limits.max_string_bytes));
+        }
+        if self.attributes.saturating_add(attrs) > self.limits.max_attributes {
+            return Err(DomError::AttributeLimit(self.limits.max_attributes));
+        }
+        Ok(())
     }
 
     /// 校验节点 ID 存在。
@@ -176,15 +344,57 @@ impl ScriptDom {
     }
 
     /// 解析 HTML5 片段（用于 `element.innerHTML = ...`），返回导入到本 Arena 的顶层节点。
+    ///
+    /// 解析期间按剩余配额检查节点 / 字节 / 属性；任何一项超限或被中断都在导入前返回错误，
+    /// 不留下半截子树。
     pub fn parse_fragment_into(
         &mut self,
         context_tag: &str,
         html: &str,
     ) -> Result<Vec<NodeId>, DomError> {
-        let sink = ArenaSink::new(NodeKind::DocumentFragment);
+        self.parse_fragment_limited(context_tag, html, usize::MAX)
+    }
+
+    /// 同 [`ScriptDom::parse_fragment_into`]，另要求片段高度（顶层节点为 1）不超过 `max_height`，
+    /// 超过时在解析途中就停止。
+    fn parse_fragment_limited(
+        &mut self,
+        context_tag: &str,
+        html: &str,
+        max_height: usize,
+    ) -> Result<Vec<NodeId>, DomError> {
+        let status = Rc::new(SinkStatus::default());
+        // 片段 Arena 自带根节点与隐式 `<html>` 容器（不导入），配额上为它们多留余量。
+        let sink = ArenaSink::new(
+            NodeKind::DocumentFragment,
+            SinkLimits {
+                max_nodes: self
+                    .limits
+                    .max_nodes
+                    .saturating_sub(self.live_nodes())
+                    .saturating_add(2),
+                max_bytes: self
+                    .limits
+                    .max_string_bytes
+                    .saturating_sub(self.string_bytes)
+                    .saturating_add(4),
+                max_attrs: self.limits.max_attributes.saturating_sub(self.attributes),
+                max_depth: max_height,
+                depth_offset: 1,
+            },
+            Rc::clone(&status),
+        );
         let context_name = QualName::new(None, ns!(html), LocalName::from(context_tag));
         let parser = parse_fragment(sink, ParseOpts::default(), context_name, Vec::new());
-        let frag = parser.one(html);
+        // 汇报错误时用会话配置的上限值，而不是片段解析用的剩余量。
+        let limits = self.limits;
+        let frag = feed_in_chunks(parser, html, &status, true).map_err(|e| match e {
+            DomError::NodeLimit(_) => DomError::NodeLimit(limits.max_nodes),
+            DomError::StringLimit(_) => DomError::StringLimit(limits.max_string_bytes),
+            DomError::AttributeLimit(_) => DomError::AttributeLimit(limits.max_attributes),
+            DomError::DepthLimit(_) => DomError::DepthLimit(limits.max_depth),
+            other => other,
+        })?;
 
         // html5ever `parse_fragment` 会在根下生成一个隐式 `<html>` 容器，子节点位于其下。
         let top_children = frag.nodes[frag.document].children.clone();
@@ -198,10 +408,17 @@ impl ScriptDom {
             top_children
         };
 
-        // 片段 Arena 内节点数即为导入量的上界，先整体校验，避免半途失败留下孤儿。
-        if self.nodes.len().saturating_add(frag.nodes.len()) > self.max_nodes {
-            return Err(DomError::NodeLimit(self.max_nodes));
+        // 先整体核算要导入的节点 / 字节 / 属性，避免半途失败留下孤儿。
+        let (mut nodes, mut bytes, mut attrs) = (0usize, 0usize, 0usize);
+        for &src in &source_ids {
+            frag.walk_descendants(src, true, &mut |nid| {
+                let (b, a) = kind_cost(&frag.nodes[nid].kind);
+                nodes += 1;
+                bytes += b;
+                attrs += a;
+            });
         }
+        self.check_room(nodes, bytes, attrs)?;
         let mut imported = Vec::with_capacity(source_ids.len());
         for src_id in source_ids {
             imported.push(self.import_subtree(&frag, src_id)?);
@@ -223,19 +440,62 @@ impl ScriptDom {
         Ok(new_root)
     }
 
-    /// 分配新节点（受节点总数上限约束）。
+    /// 分配新节点（受节点总数、字符串字节与属性条数上限约束；优先复用已回收槽位）。
     pub fn alloc(&mut self, kind: NodeKind) -> Result<NodeId, DomError> {
-        if self.nodes.len() >= self.max_nodes {
-            return Err(DomError::NodeLimit(self.max_nodes));
-        }
-        let id = self.nodes.len();
-        self.nodes.push(DomNode {
+        let (bytes, attrs) = kind_cost(&kind);
+        self.check_room(1, bytes, attrs)?;
+        self.string_bytes += bytes;
+        self.attributes += attrs;
+        let id = match self.free.pop() {
+            Some(id) => id,
+            None => {
+                self.nodes.push(DomNode {
+                    id: self.nodes.len(),
+                    parent: None,
+                    children: Vec::new(),
+                    kind: NodeKind::Document,
+                });
+                self.exposed.push(false);
+                self.nodes.len() - 1
+            }
+        };
+        self.nodes[id] = DomNode {
             id,
             parent: None,
             children: Vec::new(),
             kind,
-        });
+        };
+        self.exposed[id] = false;
         Ok(id)
+    }
+
+    /// 回收脱离树的子树：子树里没有已暴露给脚本的节点、也没有 `<script>` 元素（运行时按节点 ID
+    /// 记录脚本执行状态）时，整棵子树的槽位与记账一并释放；否则原样保留。
+    fn release_if_unreachable(&mut self, root: NodeId) {
+        if self.nodes.get(root).is_none_or(|n| n.parent.is_some()) {
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if self.exposed[id] || self.tag_name(id) == Some("script") {
+                return;
+            }
+            ids.push(id);
+            stack.extend(self.nodes[id].children.iter().copied());
+        }
+        for id in ids {
+            let (bytes, attrs) = kind_cost(&self.nodes[id].kind);
+            self.string_bytes -= bytes;
+            self.attributes -= attrs;
+            self.nodes[id] = DomNode {
+                id,
+                parent: None,
+                children: Vec::new(),
+                kind: NodeKind::Comment(String::new()),
+            };
+            self.free.push(id);
+        }
     }
 
     pub fn node(&self, id: NodeId) -> Option<&DomNode> {
@@ -388,17 +648,39 @@ impl ScriptDom {
         }
     }
 
-    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+    /// 设置属性（受字符串字节与属性条数上限约束；超限时属性保持原值）。非元素节点忽略。
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), DomError> {
         let key = name.to_ascii_lowercase();
-        if let Some(NodeKind::Element { attrs, .. }) = self.nodes.get_mut(id).map(|n| &mut n.kind) {
+        let old_len = match self.nodes.get(id).map(|n| &n.kind) {
+            Some(NodeKind::Element { attrs, .. }) => attrs.get(&key).map(str::len),
+            _ => return Ok(()),
+        };
+        let (add_bytes, add_attrs) = match old_len {
+            Some(old) => (value.len().saturating_sub(old), 0),
+            None => (key.len() + value.len(), 1),
+        };
+        self.check_room(0, add_bytes, add_attrs)?;
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id].kind {
             attrs.set(key, value.to_owned());
         }
+        match old_len {
+            Some(old) => self.string_bytes = self.string_bytes - old + value.len(),
+            None => {
+                self.string_bytes += add_bytes;
+                self.attributes += 1;
+            }
+        }
+        Ok(())
     }
 
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let key = name.to_ascii_lowercase();
         if let Some(NodeKind::Element { attrs, .. }) = self.nodes.get_mut(id).map(|n| &mut n.kind) {
-            attrs.remove(&key);
+            if let Some(old) = attrs.get(&key).map(str::len) {
+                attrs.remove(&key);
+                self.string_bytes -= key.len() + old;
+                self.attributes -= 1;
+            }
         }
     }
 
@@ -426,19 +708,19 @@ impl ScriptDom {
     /// 在 `parent` 下挂入高度为 `inserted_height()` 的子树后是否超出深度上限。
     /// 未设上限时不做任何遍历；祖先链只走到上限为止。
     fn exceeds_depth_limit(&self, parent: NodeId, inserted_height: impl FnOnce() -> usize) -> bool {
-        if self.max_depth == usize::MAX {
+        if self.limits.max_depth == usize::MAX {
             return false;
         }
         let mut depth = 0usize;
         let mut cur = self.nodes.get(parent).and_then(|n| n.parent);
         while let Some(p) = cur {
             depth += 1;
-            if depth > self.max_depth {
+            if depth > self.limits.max_depth {
                 return true;
             }
             cur = self.nodes.get(p).and_then(|n| n.parent);
         }
-        depth.saturating_add(inserted_height()) > self.max_depth
+        depth.saturating_add(inserted_height()) > self.limits.max_depth
     }
 
     /// 子树高度（单节点为 1）。
@@ -509,7 +791,7 @@ impl ScriptDom {
                 h
             }
         }) {
-            return Err(DomError::DepthLimit(self.max_depth));
+            return Err(DomError::DepthLimit(self.limits.max_depth));
         }
         Ok(())
     }
@@ -602,9 +884,22 @@ impl ScriptDom {
         self.insert_checked(parent, new_child, reference)
     }
 
-    /// 克隆节点（`deep` 时克隆整棵子树），迭代实现。
+    /// 克隆节点（`deep` 时克隆整棵子树），迭代实现。先整体核算配额，不留下半截克隆。
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Result<NodeId, DomError> {
         self.check_id(id)?;
+        let (mut nodes, mut bytes, mut attrs) = (0usize, 0usize, 0usize);
+        let mut count = |nid: NodeId| {
+            let (b, a) = kind_cost(&self.nodes[nid].kind);
+            nodes += 1;
+            bytes += b;
+            attrs += a;
+        };
+        if deep {
+            self.walk_descendants(id, true, &mut count);
+        } else {
+            count(id);
+        }
+        self.check_room(nodes, bytes, attrs)?;
         let root = self.alloc(self.nodes[id].kind.clone())?;
         if deep {
             let mut stack = vec![(id, root)];
@@ -637,29 +932,67 @@ impl ScriptDom {
         }
     }
 
+    /// `node.textContent = value`（文本 / 注释节点为改写数据）。
+    ///
+    /// 元素 / 片段：先回收被替换掉、脚本已无法触及的旧子树（见 [`ScriptDom::mark_exposed`]），
+    /// 再建新文本节点（优先复用刚回收的槽位），所以反复改写 `textContent` 不会累积节点。
+    /// 新文本超出字符串配额时报错，旧内容保持不变。
     pub fn set_text_content(&mut self, id: NodeId, value: &str) -> Result<(), DomError> {
         self.check_id(id)?;
-        match &mut self.nodes[id].kind {
-            NodeKind::Text(s) | NodeKind::Comment(s) => {
-                *s = value.to_owned();
+        match &self.nodes[id].kind {
+            NodeKind::Text(old) | NodeKind::Comment(old) => {
+                let old_len = old.len();
+                self.check_room(0, value.len().saturating_sub(old_len), 0)?;
+                if let NodeKind::Text(s) | NodeKind::Comment(s) = &mut self.nodes[id].kind {
+                    *s = value.to_owned();
+                }
+                self.string_bytes = self.string_bytes - old_len + value.len();
             }
             NodeKind::Element { .. } | NodeKind::DocumentFragment => {
-                let tid = if value.is_empty() {
-                    None
-                } else {
-                    Some(self.create_text(value)?)
-                };
+                // 先确认新文本放得下：可回收的旧子树会腾出配额，但只有确认成功后才真正替换。
+                let (mut reclaim_nodes, mut reclaim_bytes) = (0usize, 0usize);
+                for &c in &self.nodes[id].children {
+                    let (n, b) = self.reclaimable(c);
+                    reclaim_nodes += n;
+                    reclaim_bytes += b;
+                }
+                if !value.is_empty() {
+                    self.check_room(
+                        1usize.saturating_sub(reclaim_nodes),
+                        value.len().saturating_sub(reclaim_bytes),
+                        0,
+                    )?;
+                }
                 let old = std::mem::take(&mut self.nodes[id].children);
-                for c in old {
+                for &c in &old {
                     self.nodes[c].parent = None;
                 }
-                if let Some(tid) = tid {
+                for c in old {
+                    self.release_if_unreachable(c);
+                }
+                if !value.is_empty() {
+                    let tid = self.create_text(value)?;
                     self.insert_raw(id, tid, None);
                 }
             }
             NodeKind::Document => {}
         }
         Ok(())
+    }
+
+    /// 子树若可回收（无已暴露节点、无 `<script>`），回收能腾出的 `(节点数, 字符串字节数)`；否则 `(0, 0)`。
+    fn reclaimable(&self, root: NodeId) -> (usize, usize) {
+        let (mut nodes, mut bytes) = (0usize, 0usize);
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if self.exposed[id] || self.tag_name(id) == Some("script") {
+                return (0, 0);
+            }
+            nodes += 1;
+            bytes += kind_cost(&self.nodes[id].kind).0;
+            stack.extend(self.nodes[id].children.iter().copied());
+        }
+        (nodes, bytes)
     }
 
     /// `element.innerHTML = html`，返回新插入的顶层节点。
@@ -674,7 +1007,15 @@ impl ScriptDom {
             ));
         }
         let context_tag = self.tag_name(id).unwrap_or("div").to_owned();
-        let parsed = self.parse_fragment_into(&context_tag, html)?;
+        // 解析途中就按剩余深度截停（恶意输入如 `'<div>'.repeat(1e5)` 不会先完整解析再报错）。
+        let max_height = if self.limits.max_depth == usize::MAX {
+            usize::MAX
+        } else {
+            self.limits
+                .max_depth
+                .saturating_sub(self.ancestor_count(id).min(self.limits.max_depth))
+        };
+        let parsed = self.parse_fragment_limited(&context_tag, html, max_height)?;
         if self.exceeds_depth_limit(id, || {
             parsed
                 .iter()
@@ -682,16 +1023,30 @@ impl ScriptDom {
                 .max()
                 .unwrap_or(0)
         }) {
-            return Err(DomError::DepthLimit(self.max_depth));
+            return Err(DomError::DepthLimit(self.limits.max_depth));
         }
         let old = std::mem::take(&mut self.nodes[id].children);
-        for c in old {
+        for &c in &old {
             self.nodes[c].parent = None;
+        }
+        for c in old {
+            self.release_if_unreachable(c);
         }
         for &c in &parsed {
             self.insert_raw(id, c, None);
         }
         Ok(parsed)
+    }
+
+    /// 祖先个数（与 [`ScriptDom::exceeds_depth_limit`] 的计法一致：不含自身）。
+    fn ancestor_count(&self, id: NodeId) -> usize {
+        let mut n = 0usize;
+        let mut cur = self.nodes.get(id).and_then(|node| node.parent);
+        while let Some(p) = cur {
+            n += 1;
+            cur = self.nodes.get(p).and_then(|node| node.parent);
+        }
+        n
     }
 
     pub fn inner_html(&self, id: NodeId) -> String {
@@ -853,20 +1208,59 @@ impl ScriptDom {
         out
     }
 
+    /// 树序中第一个匹配的后代元素。整次查询共用一个匹配上下文（记忆化 + 中断轮询），
+    /// 被中断时返回错误。
     pub fn query_selector(&self, root: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
-        let all = self.query_selector_all(root, selector)?;
-        Ok(all.into_iter().next())
+        let compiled = SelectorList::parse(selector)?;
+        let mut cx = MatchContext::new();
+        let mut found = None;
+        self.walk_until(root, false, &mut |nid| {
+            if self.is_element(nid) && compiled.matches_in(self, nid, &mut cx) {
+                found = Some(nid);
+                return false;
+            }
+            !cx.aborted()
+        });
+        if cx.aborted() {
+            return Err(DomError::Interrupted.to_string());
+        }
+        Ok(found)
     }
 
+    /// 全部匹配的后代元素（树序）。整次查询共用一个匹配上下文（记忆化 + 中断轮询）。
     pub fn query_selector_all(&self, root: NodeId, selector: &str) -> Result<Vec<NodeId>, String> {
-        let compiled = crate::selector::SelectorList::parse(selector)?;
+        let compiled = SelectorList::parse(selector)?;
+        let mut cx = MatchContext::new();
         let mut out = Vec::new();
-        self.walk_descendant_elements(root, false, &mut |nid| {
-            if compiled.matches(self, nid) {
+        self.walk_until(root, false, &mut |nid| {
+            if self.is_element(nid) && compiled.matches_in(self, nid, &mut cx) {
                 out.push(nid);
             }
+            !cx.aborted()
         });
+        if cx.aborted() {
+            return Err(DomError::Interrupted.to_string());
+        }
         Ok(out)
+    }
+
+    /// 先序遍历（显式栈）；`f` 返回 `false` 时提前结束。
+    fn walk_until(&self, id: NodeId, include_self: bool, f: &mut impl FnMut(NodeId) -> bool) {
+        let Some(node) = self.nodes.get(id) else {
+            return;
+        };
+        let mut stack: Vec<NodeId> = Vec::new();
+        if include_self {
+            stack.push(id);
+        } else {
+            stack.extend(node.children.iter().rev());
+        }
+        while let Some(nid) = stack.pop() {
+            if !f(nid) {
+                return;
+            }
+            stack.extend(self.nodes[nid].children.iter().rev());
+        }
     }
 
     /// 先序遍历 `id` 的后代（`include_self` 时含自身），显式栈实现。
@@ -916,6 +1310,41 @@ impl ScriptDom {
     /// 级联顺序：普通声明 < 行内普通声明 < `!important` 样式表声明 < 行内 `!important`；
     /// 同层按选择器特异性、再按书写顺序。
     pub fn computed_style_map(&self, id: NodeId) -> BTreeMap<String, String> {
+        let rules = self.compiled_stylesheet_rules();
+        let mut cx = MatchContext::new();
+        self.computed_style_with(id, &rules, &mut cx)
+    }
+
+    /// 节点是否「被渲染」：已连入文档，且自身与祖先元素都不是 `display: none`
+    /// （供 `getBoundingClientRect` 等几何查询；样式表只解析一次，整条祖先链共用匹配上下文）。
+    pub fn is_rendered(&self, id: NodeId) -> bool {
+        if !self.is_connected(id) {
+            return false;
+        }
+        let rules = self.compiled_stylesheet_rules();
+        let mut cx = MatchContext::new();
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            if self.tag_name(nid).is_some() {
+                let cs = self.computed_style_with(nid, &rules, &mut cx);
+                if cs.get("display").map(String::as_str) == Some("none") {
+                    return false;
+                }
+            }
+            if cx.aborted() {
+                return false;
+            }
+            cur = self.nodes.get(nid).and_then(|n| n.parent);
+        }
+        true
+    }
+
+    fn computed_style_with(
+        &self,
+        id: NodeId,
+        rules: &[CompiledRule],
+        cx: &mut MatchContext,
+    ) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
         let tag = self.tag_name(id).unwrap_or("");
         map.insert("display".to_owned(), ua_default_display(tag).to_owned());
@@ -926,13 +1355,22 @@ impl ScriptDom {
         // (层, 特异性, 顺序, 属性, 值)；层：0 样式表普通、1 行内普通、2 样式表 important、3 行内 important。
         let mut cascade: Vec<(u8, Specificity, usize, String, String)> = Vec::new();
         let mut order = 0usize;
-        for rule in self.collect_inline_css_rules() {
+        for rule in rules {
             // 无效选择器的规则整条丢弃（与浏览器一致）。
-            let Ok(Some(spec)) = matching_specificity(self, id, &rule.selector) else {
+            let Some(selector) = &rule.selector else {
                 continue;
             };
-            for (k, v, important) in rule.decls {
-                cascade.push((if important { 2 } else { 0 }, spec, order, k, v));
+            let Some(spec) = selector.matching_specificity_in(self, id, cx) else {
+                continue;
+            };
+            for (k, v, important) in &rule.decls {
+                cascade.push((
+                    if *important { 2 } else { 0 },
+                    spec,
+                    order,
+                    k.clone(),
+                    v.clone(),
+                ));
                 order += 1;
             }
         }
@@ -959,11 +1397,35 @@ impl ScriptDom {
         });
         rules
     }
+
+    /// 文档样式表规则，选择器预先编译（非法选择器记为 `None`，整条规则丢弃）。
+    fn compiled_stylesheet_rules(&self) -> Vec<CompiledRule> {
+        let mut poll = Poller::new();
+        let mut out = Vec::new();
+        for rule in self.collect_inline_css_rules() {
+            if poll.tick() {
+                break;
+            }
+            out.push(CompiledRule {
+                selector: SelectorList::parse(&rule.selector).ok(),
+                decls: rule.decls,
+            });
+        }
+        out
+    }
+}
+
+/// 选择器已编译的样式规则。
+struct CompiledRule {
+    selector: Option<SelectorList>,
+    decls: Vec<Declaration>,
 }
 
 /// 解析声明块为有序 `(property, value, important)` 列表（同名后者覆盖前者）。
 fn parse_declarations(raw: &str) -> Vec<Declaration> {
     let mut out: Vec<Declaration> = Vec::new();
+    // 属性名 → `out` 下标，同名查找 O(1)（恶意的超长声明块不会退化成平方复杂度）。
+    let mut index: HashMap<String, usize> = HashMap::new();
     for part in raw.split(';') {
         let Some((k, v)) = part.trim().split_once(':') else {
             continue;
@@ -978,13 +1440,15 @@ fn parse_declarations(raw: &str) -> Vec<Declaration> {
         if key.is_empty() || val.is_empty() {
             continue;
         }
-        if let Some(existing) = out.iter_mut().find(|(ek, _, _)| *ek == key) {
+        if let Some(&idx) = index.get(&key) {
             // 同一声明块内：important 不被后来的普通声明覆盖。
+            let existing: &mut Declaration = &mut out[idx];
             if important || !existing.2 {
                 existing.1 = val.to_owned();
                 existing.2 = important;
             }
         } else {
+            index.insert(key.clone(), out.len());
             out.push((key, val.to_owned(), important));
         }
     }
@@ -1126,13 +1590,84 @@ fn escape_html_attr(s: &str, out: &mut String) {
     }
 }
 
+/// 每次喂给 `html5ever` 的输入块大小（字节）。块间检查超限标记与中断，解析器在恶意输入上
+/// 最多多做一块的工作。
+const PARSE_CHUNK_BYTES: usize = 1024;
+
+/// 按块解析：每块之后检查 sink 的超限标记，`poll` 时再询问中断检查。
+fn feed_in_chunks(
+    mut parser: html5ever::driver::Parser<ArenaSink>,
+    html: &str,
+    status: &SinkStatus,
+    poll: bool,
+) -> Result<ScriptDom, DomError> {
+    let mut rest = html;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(PARSE_CHUNK_BYTES);
+        while !rest.is_char_boundary(end) {
+            end += 1;
+        }
+        parser.process(StrTendril::from_slice(&rest[..end]));
+        rest = &rest[end..];
+        if let Some(e) = status.overflow.take() {
+            return Err(e);
+        }
+        if poll && interrupt::should_abort() {
+            return Err(DomError::Interrupted);
+        }
+    }
+    let dom = parser.finish();
+    match status.overflow.take() {
+        Some(e) => Err(e),
+        None => Ok(dom),
+    }
+}
+
+/// 解析期间的上限（片段解析时为会话剩余配额）。
+#[derive(Debug, Clone, Copy)]
+struct SinkLimits {
+    max_nodes: usize,
+    max_bytes: usize,
+    max_attrs: usize,
+    /// 节点深度减去 `depth_offset` 后允许的最大值（片段：顶层节点为 1）。
+    max_depth: usize,
+    depth_offset: usize,
+}
+
+/// 解析期间的记账与超限标记（sink 与驱动循环共享）。
+#[derive(Default)]
+struct SinkStatus {
+    bytes: Cell<usize>,
+    attrs: Cell<usize>,
+    overflow: Cell<Option<DomError>>,
+}
+
+impl SinkStatus {
+    fn tripped(&self) -> bool {
+        let e = self.overflow.take();
+        let tripped = e.is_some();
+        self.overflow.set(e);
+        tripped
+    }
+
+    fn trip(&self, e: DomError) {
+        if !self.tripped() {
+            self.overflow.set(Some(e));
+        }
+    }
+}
+
 struct ArenaSink {
     nodes: RefCell<Vec<DomNode>>,
     qual_names: RefCell<Vec<Option<QualName>>>,
+    /// 每个节点到根的深度（根为 0）；只在追加时维护，用于解析途中的深度截停。
+    depths: RefCell<Vec<usize>>,
+    limits: SinkLimits,
+    status: Rc<SinkStatus>,
 }
 
 impl ArenaSink {
-    fn new(root_kind: NodeKind) -> Self {
+    fn new(root_kind: NodeKind, limits: SinkLimits, status: Rc<SinkStatus>) -> Self {
         let root = DomNode {
             id: 0,
             parent: None,
@@ -1142,11 +1677,30 @@ impl ArenaSink {
         Self {
             nodes: RefCell::new(vec![root]),
             qual_names: RefCell::new(vec![None]),
+            depths: RefCell::new(vec![0]),
+            limits,
+            status,
         }
     }
 
+    /// 分配节点并记账。超限时置标记并改发「虚拟句柄」：只登记元素名（tree builder 仍要用
+    /// `elem_name` / `same_node` 区分它们），不建节点；此后的树操作全部忽略，输出整体丢弃。
+    /// 解析在下一个分块边界停下，虚拟句柄最多一块输入的量。
     fn alloc(&self, kind: NodeKind, qname: Option<QualName>) -> NodeId {
+        if self.status.tripped() {
+            return self.virtual_handle(qname);
+        }
+        let (bytes, attrs) = kind_cost(&kind);
         let mut nodes = self.nodes.borrow_mut();
+        if nodes.len() >= self.limits.max_nodes {
+            self.status.trip(DomError::NodeLimit(self.limits.max_nodes));
+            drop(nodes);
+            return self.virtual_handle(qname);
+        }
+        if !self.charge(bytes, attrs) {
+            drop(nodes);
+            return self.virtual_handle(qname);
+        }
         let id = nodes.len();
         nodes.push(DomNode {
             id,
@@ -1155,7 +1709,50 @@ impl ArenaSink {
             kind,
         });
         self.qual_names.borrow_mut().push(qname);
+        self.depths.borrow_mut().push(0);
         id
+    }
+
+    /// 超限后的句柄：与已有句柄互不相同（编号接在 `qual_names` 之后），不对应任何节点。
+    fn virtual_handle(&self, qname: Option<QualName>) -> NodeId {
+        let mut names = self.qual_names.borrow_mut();
+        names.push(qname);
+        names.len() - 1
+    }
+
+    /// 记入字符串字节与属性条数；超限时置标记并返回 `false`。
+    fn charge(&self, bytes: usize, attrs: usize) -> bool {
+        let b = self.status.bytes.get().saturating_add(bytes);
+        if b > self.limits.max_bytes {
+            self.status
+                .trip(DomError::StringLimit(self.limits.max_bytes));
+            return false;
+        }
+        let a = self.status.attrs.get().saturating_add(attrs);
+        if a > self.limits.max_attrs {
+            self.status
+                .trip(DomError::AttributeLimit(self.limits.max_attrs));
+            return false;
+        }
+        self.status.bytes.set(b);
+        self.status.attrs.set(a);
+        true
+    }
+
+    /// 记录 `child` 挂到 `parent` 下后的深度（连同它已有的后代一起平移），超过上限时置标记。
+    fn track_depth(&self, parent: NodeId, child: NodeId) {
+        let nodes = self.nodes.borrow();
+        let mut depths = self.depths.borrow_mut();
+        let mut stack = vec![(child, depths[parent] + 1)];
+        while let Some((id, d)) = stack.pop() {
+            depths[id] = d;
+            if d.saturating_sub(self.limits.depth_offset) > self.limits.max_depth {
+                self.status
+                    .trip(DomError::DepthLimit(self.limits.max_depth));
+                return;
+            }
+            stack.extend(nodes[id].children.iter().map(|&c| (c, d + 1)));
+        }
     }
 
     fn detach(&self, child: NodeId) {
@@ -1163,6 +1760,17 @@ impl ArenaSink {
         if let Some(old_parent) = nodes[child].parent.take() {
             nodes[old_parent].children.retain(|&c| c != child);
         }
+    }
+
+    fn attributes_from(&self, attrs: Vec<Attribute>) -> Attributes {
+        let mut list = Attributes::default();
+        for a in attrs {
+            list.set_if_absent(
+                a.name.local.as_ref().to_ascii_lowercase(),
+                a.value.to_string(),
+            );
+        }
+        list
     }
 }
 
@@ -1175,12 +1783,17 @@ impl TreeSink for ArenaSink {
         Self: 'a;
 
     fn finish(self) -> Self::Output {
-        ScriptDom {
+        let mut dom = ScriptDom {
             nodes: self.nodes.into_inner(),
             document: 0,
-            max_nodes: usize::MAX,
-            max_depth: usize::MAX,
-        }
+            limits: DomLimits::UNLIMITED,
+            string_bytes: 0,
+            attributes: 0,
+            exposed: Vec::new(),
+            free: Vec::new(),
+        };
+        dom.recount();
+        dom
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
@@ -1202,14 +1815,11 @@ impl TreeSink for ArenaSink {
         attrs: Vec<Attribute>,
         _flags: ElementFlags,
     ) -> Self::Handle {
-        let tag = name.local.as_ref().to_ascii_lowercase();
-        let mut list = Attributes::default();
-        for a in attrs {
-            list.set_if_absent(
-                a.name.local.as_ref().to_ascii_lowercase(),
-                a.value.to_string(),
-            );
+        if self.status.tripped() {
+            return self.virtual_handle(Some(name));
         }
+        let tag = name.local.as_ref().to_ascii_lowercase();
+        let list = self.attributes_from(attrs);
         self.alloc(NodeKind::Element { tag, attrs: list }, Some(name))
     }
 
@@ -1222,27 +1832,41 @@ impl TreeSink for ArenaSink {
     }
 
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        if self.status.tripped() {
+            return;
+        }
         match child {
             NodeOrText::AppendNode(id) => {
                 self.detach(id);
-                let mut nodes = self.nodes.borrow_mut();
-                nodes[id].parent = Some(*parent);
-                nodes[*parent].children.push(id);
+                {
+                    let mut nodes = self.nodes.borrow_mut();
+                    nodes[id].parent = Some(*parent);
+                    nodes[*parent].children.push(id);
+                }
+                self.track_depth(*parent, id);
             }
             NodeOrText::AppendText(text) => {
                 {
                     let mut nodes = self.nodes.borrow_mut();
                     if let Some(&last_id) = nodes[*parent].children.last() {
                         if let NodeKind::Text(ref mut existing) = nodes[last_id].kind {
-                            existing.push_str(&text);
+                            if self.charge(text.len(), 0) {
+                                existing.push_str(&text);
+                            }
                             return;
                         }
                     }
                 }
                 let id = self.alloc(NodeKind::Text(text.to_string()), None);
-                let mut nodes = self.nodes.borrow_mut();
-                nodes[id].parent = Some(*parent);
-                nodes[*parent].children.push(id);
+                if self.status.tripped() {
+                    return;
+                }
+                {
+                    let mut nodes = self.nodes.borrow_mut();
+                    nodes[id].parent = Some(*parent);
+                    nodes[*parent].children.push(id);
+                }
+                self.track_depth(*parent, id);
             }
         }
     }
@@ -1253,6 +1877,9 @@ impl TreeSink for ArenaSink {
         prev_element: &Self::Handle,
         child: NodeOrText<Self::Handle>,
     ) {
+        if self.status.tripped() {
+            return;
+        }
         let has_parent = self.nodes.borrow()[*element].parent.is_some();
         if has_parent {
             self.append_before_sibling(element, child);
@@ -1280,20 +1907,26 @@ impl TreeSink for ArenaSink {
     fn set_quirks_mode(&self, _mode: QuirksMode) {}
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
-        let parent = self.nodes.borrow()[*sibling]
-            .parent
-            .expect("append_before_sibling 要求 sibling 有父节点");
+        if self.status.tripped() {
+            return;
+        }
+        let Some(parent) = self.nodes.borrow()[*sibling].parent else {
+            return;
+        };
         match new_node {
             NodeOrText::AppendNode(id) => {
                 self.detach(id);
-                let mut nodes = self.nodes.borrow_mut();
-                let pos = nodes[parent]
-                    .children
-                    .iter()
-                    .position(|&c| c == *sibling)
-                    .unwrap_or(nodes[parent].children.len());
-                nodes[id].parent = Some(parent);
-                nodes[parent].children.insert(pos, id);
+                {
+                    let mut nodes = self.nodes.borrow_mut();
+                    let pos = nodes[parent]
+                        .children
+                        .iter()
+                        .position(|&c| c == *sibling)
+                        .unwrap_or(nodes[parent].children.len());
+                    nodes[id].parent = Some(parent);
+                    nodes[parent].children.insert(pos, id);
+                }
+                self.track_depth(parent, id);
             }
             NodeOrText::AppendText(text) => {
                 {
@@ -1306,25 +1939,36 @@ impl TreeSink for ArenaSink {
                     if pos > 0 {
                         let prev_id = nodes[parent].children[pos - 1];
                         if let NodeKind::Text(ref mut existing) = nodes[prev_id].kind {
-                            existing.push_str(&text);
+                            if self.charge(text.len(), 0) {
+                                existing.push_str(&text);
+                            }
                             return;
                         }
                     }
                 }
                 let id = self.alloc(NodeKind::Text(text.to_string()), None);
-                let mut nodes = self.nodes.borrow_mut();
-                let pos = nodes[parent]
-                    .children
-                    .iter()
-                    .position(|&c| c == *sibling)
-                    .unwrap_or(nodes[parent].children.len());
-                nodes[id].parent = Some(parent);
-                nodes[parent].children.insert(pos, id);
+                if self.status.tripped() {
+                    return;
+                }
+                {
+                    let mut nodes = self.nodes.borrow_mut();
+                    let pos = nodes[parent]
+                        .children
+                        .iter()
+                        .position(|&c| c == *sibling)
+                        .unwrap_or(nodes[parent].children.len());
+                    nodes[id].parent = Some(parent);
+                    nodes[parent].children.insert(pos, id);
+                }
+                self.track_depth(parent, id);
             }
         }
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+        if self.status.tripped() {
+            return;
+        }
         let mut nodes = self.nodes.borrow_mut();
         if let NodeKind::Element {
             attrs: ref mut list,
@@ -1332,27 +1976,42 @@ impl TreeSink for ArenaSink {
         } = nodes[*target].kind
         {
             for a in attrs {
-                list.set_if_absent(
-                    a.name.local.as_ref().to_ascii_lowercase(),
-                    a.value.to_string(),
-                );
+                let name = a.name.local.as_ref().to_ascii_lowercase();
+                if list.get(&name).is_some() {
+                    continue;
+                }
+                if !self.charge(name.len() + a.value.len(), 1) {
+                    return;
+                }
+                list.set_if_absent(name, a.value.to_string());
             }
         }
     }
 
     fn remove_from_parent(&self, target: &Self::Handle) {
+        if self.status.tripped() {
+            return;
+        }
         self.detach(*target);
     }
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
+        if self.status.tripped() {
+            return;
+        }
         let children = {
             let mut nodes = self.nodes.borrow_mut();
             std::mem::take(&mut nodes[*node].children)
         };
-        let mut nodes = self.nodes.borrow_mut();
+        {
+            let mut nodes = self.nodes.borrow_mut();
+            for &c in &children {
+                nodes[c].parent = Some(*new_parent);
+                nodes[*new_parent].children.push(c);
+            }
+        }
         for c in children {
-            nodes[c].parent = Some(*new_parent);
-            nodes[*new_parent].children.push(c);
+            self.track_depth(*new_parent, c);
         }
     }
 }

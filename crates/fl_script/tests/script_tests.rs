@@ -969,3 +969,473 @@ fn real_jquery_3_7_1_runs_in_quickjs_dom_subset() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 审查回归：Rust 侧配额、不经轮询点的长操作、垫片函数泄漏、Date 与文本节点回收。
+// ---------------------------------------------------------------------------
+
+fn quick_config(ms: u64) -> ScriptConfig {
+    ScriptConfig {
+        call_time_limit: Duration::from_millis(ms),
+        ..ScriptConfig::default()
+    }
+}
+
+/// 宿主丢弃 / 作废会话并 drop 之后，工作线程必须在 `within` 内退出（不再空转）。
+fn assert_worker_exits(sess: ScriptSession, within: Duration) {
+    let monitor = sess.worker_monitor();
+    drop(sess);
+    let start = Instant::now();
+    while !monitor.is_finished() {
+        assert!(
+            start.elapsed() < within,
+            "drop 会话 {within:?} 后工作线程仍在运行"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn quota_set_attribute_bytes_is_catchable() {
+    // 原探针：40 × 16 MiB 属性值，修复前 Rust 侧持有 640 MiB。
+    let mut sess = body_session();
+    let r = sess
+        .eval_script(
+            "var e = document.body; var r = 'ok';\
+             try { for (var i = 0; i < 40; i++) e.setAttribute('a' + i, 'x'.repeat(16 << 20)); }\
+             catch (err) { r = err.name + ':' + (err instanceof DOMException) + ':' + i; } r",
+        )
+        .unwrap();
+    assert_eq!(r, "QuotaExceededError:true:1");
+    let max = ScriptConfig::default().max_dom_string_bytes;
+    let held = sess.with_dom(|d| d.string_bytes()).unwrap();
+    assert!(held <= max, "DOM 字符串 {held} 字节超过配额 {max}");
+    // 覆盖同名属性按增量记账，移除属性退还额度。
+    let r = sess
+        .eval_script(
+            "for (var j = 0; j < 100; j++) e.setAttribute('a0', 'y'.repeat(1 << 20));\
+             e.removeAttribute('a0');\
+             e.setAttribute('z', 'w'.repeat(16 << 20)); e.getAttribute('z').length",
+        )
+        .unwrap();
+    assert_eq!(r, (16 << 20).to_string());
+}
+
+#[test]
+fn quota_attribute_count_is_catchable() {
+    // 20 万次原生调用：debug 构建较慢，放宽墙钟（本测试不测时间）。
+    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(60_000)).unwrap();
+    let r = sess
+        .eval_script(
+            "var r = 'ok'; try { for (var i = 0; i < 3000; i++) {\
+               var d = document.createElement('div');\
+               for (var k = 0; k < 100; k++) d.setAttribute('a' + k, ''); } }\
+             catch (err) { r = err.name + ':' + (i * 100 + k); } r",
+        )
+        .unwrap();
+    let max = ScriptConfig::default().max_dom_attributes;
+    assert_eq!(r, format!("QuotaExceededError:{max}"));
+    assert!(sess.with_dom(|d| d.attribute_count()).unwrap() <= max);
+}
+
+#[test]
+fn quota_text_content_bytes_is_catchable() {
+    // 原探针：40 个 16 MiB 文本节点。
+    let mut sess = body_session();
+    let r = sess
+        .eval_script(
+            "var r = 'ok'; try { for (var i = 0; i < 40; i++) {\
+               var d = document.createElement('div'); d.textContent = 'x'.repeat(16 << 20);\
+               document.body.appendChild(d); } } catch (err) { r = err.name + ':' + i; } r",
+        )
+        .unwrap();
+    assert_eq!(r, "QuotaExceededError:1");
+    let max = ScriptConfig::default().max_dom_string_bytes;
+    assert!(sess.with_dom(|d| d.string_bytes()).unwrap() <= max);
+    // innerHTML 解析出的文本同样计入同一配额（已有 16 MiB，再解析 17 MiB 文本即超限）。
+    let r = sess
+        .eval_script(
+            "var q = document.createElement('div'); document.body.appendChild(q);\
+             try { q.innerHTML = '<p>' + 'x'.repeat(17 << 20) + '</p>'; 'ok' }\
+             catch (err) { err.name + ':' + q.childNodes.length }",
+        )
+        .unwrap();
+    assert_eq!(r, "QuotaExceededError:0");
+}
+
+#[test]
+fn listener_errors_are_bounded_in_rust() {
+    // 原探针：64 个监听器各抛 16 MiB 字符串，修复前 errors 达 1024 MiB。
+    let html = "<html><body><button id=b></button><script>\
+        var b = document.getElementById('b');\
+        for (var i = 0; i < 64; i++) b.addEventListener('click', function () { throw 'x'.repeat(16 << 20); });\
+        b.addEventListener('click', function () { document.body.setAttribute('data-last', 'ran'); });\
+        </script></body></html>";
+    let mut sess = ScriptSession::new(html, quick_config(20_000)).unwrap();
+    sess.run_document_scripts().unwrap();
+    assert!(sess.click("#b").unwrap());
+    let errors = sess.take_script_errors().unwrap();
+    let total: usize = errors.iter().map(String::len).sum();
+    let cfg = ScriptConfig::default();
+    assert!(errors.len() <= cfg.max_errors + 1, "{} 条", errors.len());
+    assert!(total <= cfg.max_error_bytes + 256, "{total} 字节");
+    assert!(
+        errors.last().unwrap().contains("丢弃"),
+        "{:?}",
+        errors.last()
+    );
+    // 监听器报错不打断后续监听器。
+    let last = sess
+        .eval_script("document.body.getAttribute('data-last')")
+        .unwrap();
+    assert_eq!(last, "ran");
+    // 取走后额度重置：再次报错仍然能记录。
+    sess.eval_script("setTimeout(function () { throw new Error('again'); }, 0); 1")
+        .unwrap();
+    sess.settle_timers().unwrap();
+    let errors = sess.take_script_errors().unwrap();
+    assert!(errors.iter().any(|e| e.contains("again")), "{errors:?}");
+}
+
+#[test]
+fn quota_pending_timers_is_catchable() {
+    let mut sess = body_session();
+    let r = sess
+        .eval_script(
+            "var r = 'ok'; try { for (var i = 0; i < 20000; i++) setTimeout(function () {}, 1000); }\
+             catch (err) { r = err.name + ':' + i; } r",
+        )
+        .unwrap();
+    assert_eq!(
+        r,
+        format!("QuotaExceededError:{}", ScriptConfig::default().max_timers)
+    );
+}
+
+#[test]
+fn replaced_text_nodes_are_reclaimed() {
+    // 原探针：反复写 textContent，修复前每次新建文本节点不回收，20 万次后撞节点配额。
+    let mut sess = ScriptSession::new(
+        "<html><body><div id=c></div></body></html>",
+        quick_config(60_000),
+    )
+    .unwrap();
+    let before = sess.with_dom(|d| d.nodes.len()).unwrap();
+    let r = sess
+        .eval_script(
+            "var c = document.getElementById('c');\
+             for (var i = 0; i < 300000; i++) c.textContent = String(i); c.textContent",
+        )
+        .unwrap();
+    assert_eq!(r, "299999");
+    let after = sess.with_dom(|d| d.nodes.len()).unwrap();
+    assert!(after <= before + 2, "节点槽 {before} → {after}");
+    // 脚本拿到过包装对象的节点不回收：旧引用仍然可用、不会被复用成别的节点。
+    let r = sess
+        .eval_script(
+            "c.textContent = 'old'; var t = c.firstChild; c.textContent = 'new';\
+             c.innerHTML = '<b>x</b>'; c.textContent = 'z';\
+             t.data + '|' + (t.parentNode === null) + '|' + c.textContent",
+        )
+        .unwrap();
+    assert_eq!(r, "old|true|z");
+}
+
+/// 原探针：这些操作在 QuickJS 的 C 内建 / Rust 原生代码里长时间不经过中断轮询点。
+/// 修复后它们按墙钟上限中断，drop 会话后工作线程立即退出。
+#[test]
+fn uninterruptible_builtins_respect_deadline_and_worker_exits() {
+    let cases = [
+        "Array.prototype.indexOf.call({length: 2 ** 53 - 1}, 1)",
+        "Array.prototype.lastIndexOf.call({length: 2 ** 53 - 1}, 1)",
+        "Array.prototype.includes.call({length: 2 ** 53 - 1}, 1)",
+        "Array.prototype.join.call({length: 2 ** 53 - 1}, '')",
+        "Array.prototype.copyWithin.call({length: 2 ** 53 - 1}, 0, 1)",
+        "Array.prototype.fill.call({length: 2 ** 53 - 1}, 0)",
+        "Array.prototype.reverse.call({length: 2 ** 53 - 1})",
+        "Array.prototype.forEach.call({length: 2 ** 53 - 1}, function () {})",
+        "Array.prototype.reduce.call({length: 2 ** 53 - 1}, function (a) { return a; }, 0)",
+        "var a = []; a.length = 2 ** 32 - 1; a.indexOf(1)",
+        "var a = []; a.length = 2 ** 32 - 1; a.lastIndexOf(1)",
+        "var a = []; a.length = 2 ** 32 - 1; a.every(function () { return true; })",
+        "var a = []; a.length = 2 ** 32 - 1; a.sort()",
+        "var a = []; a.length = 2 ** 32 - 1; [a].flat().length",
+        "var a = []; a.length = 2 ** 32 - 1; [].concat(a).length",
+        "var a = []; a.length = 2 ** 32 - 1; [1].flatMap(function () { return a; }).length",
+        "var h = 'a'.repeat(1 << 24), n = 'a'.repeat(1 << 22) + 'b'; h.indexOf(n)",
+        "var h = 'a'.repeat(1 << 24), n = 'b' + 'a'.repeat(1 << 22); h.lastIndexOf(n)",
+        "var h = 'a'.repeat(1 << 24), n = 'a'.repeat(1 << 22) + 'b'; for (;;) h.split(n)",
+        "var u = new Uint8Array(4e7); for (;;) u.sort()",
+    ];
+    for code in cases {
+        let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(300)).unwrap();
+        let start = Instant::now();
+        let r = sess.eval_script(code);
+        let elapsed = start.elapsed();
+        assert!(r.is_err(), "{code} 应当超时：{r:?}");
+        assert!(elapsed < Duration::from_secs(2), "{code} 用时 {elapsed:?}");
+        assert_worker_exits(sess, Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn backtracking_selector_is_polynomial() {
+    // 原探针：200 层 div 链，后代组合子无记忆回溯是指数级。
+    let html = format!(
+        "<html><body>{}<p></p>{}</body></html>",
+        "<div>".repeat(200),
+        "</div>".repeat(200)
+    );
+    let mut sess = ScriptSession::new(&html, quick_config(300)).unwrap();
+    let start = Instant::now();
+    let r = sess
+        .eval_script(
+            "[document.querySelectorAll('q ' + 'div '.repeat(25) + 'p').length,\
+              document.querySelectorAll('div '.repeat(25) + 'p').length,\
+              document.querySelectorAll('div ~ '.repeat(10) + 'p').length,\
+              document.querySelector('body > ' + 'div > '.repeat(200) + 'p').tagName].join()",
+        )
+        .unwrap();
+    assert_eq!(r, "0,1,0,P");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_worker_exits(sess, Duration::from_secs(2));
+}
+
+#[test]
+fn inner_html_limits_apply_while_parsing() {
+    // 原探针：10 万层未闭合标签，修复前 html5ever 先整棵建完才检查深度。
+    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(300)).unwrap();
+    let start = Instant::now();
+    let r = sess
+        .eval_script(
+            "try { document.body.innerHTML = '<div>'.repeat(100000); 'ok' }\
+             catch (e) { e.name + ':' + document.body.childNodes.length }",
+        )
+        .unwrap();
+    assert_eq!(r, "QuotaExceededError:0");
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        start.elapsed()
+    );
+    // 节点数超限同样在解析途中截停，不先建出整棵树。
+    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(5000)).unwrap();
+    let r = sess
+        .eval_script(
+            "try { document.body.innerHTML = '<i></i>'.repeat(1000000); 'ok' }\
+             catch (e) { e.name + ':' + document.body.childNodes.length }",
+        )
+        .unwrap();
+    assert_eq!(r, "QuotaExceededError:0");
+    // 深度上限按插入点的实际深度计：body 之下可用的层数相应减少。
+    let max = ScriptConfig::default().max_dom_depth;
+    let r = sess
+        .eval_script(&format!(
+            "var r = []; try {{ document.body.innerHTML = '<div>'.repeat({}); r.push('ok') }}\
+             catch (e) {{ r.push(e.name) }}\
+             try {{ document.body.innerHTML = '<div>'.repeat({}); r.push('ok') }}\
+             catch (e) {{ r.push(e.name) }} r.join()",
+            max - 2,
+            max - 1
+        ))
+        .unwrap();
+    assert_eq!(r, "ok,QuotaExceededError");
+    assert_worker_exits(sess, Duration::from_secs(2));
+}
+
+#[test]
+fn guarded_builtins_keep_semantics() {
+    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(30_000)).unwrap();
+    let checks: Vec<(&str, &str)> = vec![
+        // 类数组对象走转发 Proxy，结果与原生一致。
+        (
+            "Array.prototype.indexOf.call({length: 3, 0: 'a', 1: 'b', 2: 'c'}, 'c')",
+            "2",
+        ),
+        ("Array.prototype.includes.call({length: 2, 1: NaN}, NaN)", "true"),
+        (
+            "var o = {length: 3, 0: 1, 1: 2, 2: 3}; Array.prototype.reverse.call(o) === o && o[0]",
+            "3",
+        ),
+        (
+            "Array.prototype.map.call({length: 3, 0: 1, 1: 2, 2: 3}, function (x) { return x * 2; }).join()",
+            "2,4,6",
+        ),
+        ("Array.prototype.join.call({length: 3, 0: 'x', 2: 'z'}, '-')", "x--z"),
+        ("[1, [2, [3, [4]]]].flat(Infinity).join()", "1,2,3,4"),
+        (
+            "[1, 2].flatMap(function (x) { return [x, [x * 10]]; }).length",
+            "4",
+        ),
+        (
+            "[1].concat([2], 3, {length: 1, 0: 4, [Symbol.isConcatSpreadable]: true}).join()",
+            "1,2,3,4",
+        ),
+        (
+            "var b = [9]; b[Symbol.isConcatSpreadable] = false; [].concat(b).length",
+            "1",
+        ),
+        (
+            "class A extends Array {}; new A(1, 2).concat([3]) instanceof A",
+            "true",
+        ),
+        (
+            "var s = []; for (var i = 0; i < 40000; i++) s.push(String(40000 - i)); s.sort(); s[0] + ',' + s[39999]",
+            "1,9999",
+        ),
+        (
+            "var t = []; for (var i = 0; i < 40000; i++) t.push(i % 7); t.push(undefined); t.toSorted().slice(-2).join('|')",
+            "6|",
+        ),
+        (
+            "Array.prototype.indexOf.name + Array.prototype.indexOf.length + Array.prototype.concat.length",
+            "indexOf11",
+        ),
+        // 估算代价超过 C 排序预算的无比较器排序改走 JS 比较器，结果一致。
+        (
+            "var w = []; for (var i = 0; i < 5000; i++) w.push(String(5000 - i).padStart(4000, '0'));\
+             w.sort(); w[0].slice(-4) + ',' + w[4999].slice(-4)",
+            "0001,5000",
+        ),
+        (
+            "[{toString: function () { return 'b'; }}, 'a', undefined, , 'c'].sort().map(String).join()",
+            "a,b,c,undefined,",
+        ),
+        ("try { 'abc'.includes(/a/); 'no' } catch (e) { e.name }", "TypeError"),
+        ("'a,b,,c'.split(',', 3).join('|')", "a|b|"),
+    ];
+    for (code, want) in checks {
+        assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
+    }
+
+    // 长字符串搜索（剩余长度 × 模式长度超过 C 实现的预算）走 KMP：结果与 Rust 标准库算出的一致。
+    let h1 = format!("{}abc{}", "ab".repeat(1 << 17), "ab".repeat(1 << 17));
+    let n1 = format!("{}c", "ab".repeat(100));
+    let at = h1.find(&n1).unwrap();
+    let r = sess
+        .eval_script(&format!(
+            "var h = 'ab'.repeat(1 << 17) + 'abc' + 'ab'.repeat(1 << 17); var n = 'ab'.repeat(100) + 'c';\
+             [h.indexOf(n), h.lastIndexOf(n), h.includes(n), h.indexOf(n, {}), h.lastIndexOf(n, {}),\
+              h.lastIndexOf(n, {at})].join()",
+            at + 1,
+            at - 1
+        ))
+        .unwrap();
+    assert_eq!(r, format!("{at},{at},true,-1,-1,{at}"));
+
+    let h2 = "xy".repeat(1 << 17);
+    let n2 = format!("y{}", "xy".repeat(128));
+    let count = h2.matches(&n2).count();
+    let first = h2.find(&n2).unwrap();
+    let split3 = h2.split(&n2).take(3).collect::<Vec<_>>().join("|").len();
+    let mut by_fn = String::new();
+    let mut last = 0;
+    for (p, m) in h2.match_indices(&n2) {
+        by_fn.push_str(&h2[last..p]);
+        by_fn.push_str(&format!("{p};"));
+        last = p + m.len();
+    }
+    by_fn.push_str(&h2[last..]);
+    let r = sess
+        .eval_script(
+            "var h = 'xy'.repeat(1 << 17); var n = 'y' + 'xy'.repeat(128);\
+             [h.split(n).length, h.replace(n, '#').indexOf('#'), h.replaceAll(n, '<$&>').length,\
+              h.split(n, 3).join('|').length,\
+              h.replaceAll(n, function (m, p) { return p + ';'; }).length].join()",
+        )
+        .unwrap();
+    assert_eq!(
+        r,
+        format!(
+            "{},{first},{},{split3},{}",
+            count + 1,
+            h2.len() + 2 * count,
+            by_fn.len()
+        )
+    );
+
+    let r = sess
+        .eval_script(
+            "var h = 'q' + 'a'.repeat(1 << 18) + 'q'; var n = 'a'.repeat(256) + 'q';\
+             var p = h.length - n.length; var pre = h.slice(0, p);\
+             h.replace(n, '[$`|$\\'|$$|$1]') === pre + '[' + pre + '||$|$1]'",
+        )
+        .unwrap();
+    assert_eq!(r, "true");
+}
+
+#[test]
+fn stack_trace_callsites_never_reach_shim_internals() {
+    // 原探针：Error.prepareStackTrace 的 CallSite.getFunction() 能拿到 fireLoad / invokeTimer /
+    // invokeTargetListeners / dispatchEvent 并调用它们（重新触发 load、提前执行定时器）。
+    let html = "<html><body><button id=b></button><script>\
+        window.leaked = [];\
+        window.hookCalls = 0;\
+        window.stacks = [];\
+        Error.prepareStackTrace = function (err, sites) {\
+          window.hookCalls++;\
+          for (var i = 0; i < sites.length; i++) {\
+            var f = sites[i].getFunction && sites[i].getFunction();\
+            if (typeof f === 'function') window.leaked.push(f.name || '?');\
+          }\
+          return 'hooked';\
+        };\
+        function probe() { var e = new Error('x'); window.stacks.push(typeof e.stack, e.stack === 'hooked'); }\
+        window.addEventListener('load', probe);\
+        document.getElementById('b').addEventListener('click', probe);\
+        setTimeout(probe, 0);\
+        </script></body></html>";
+    let mut sess = ScriptSession::new(html, ScriptConfig::default()).unwrap();
+    sess.run_document_scripts().unwrap();
+    sess.click("#b").unwrap();
+    sess.settle_timers().unwrap();
+    let r = sess
+        .eval_script(
+            "probe(); [window.hookCalls, window.leaked.length, window.stacks.join()].join('|')",
+        )
+        .unwrap();
+    assert_eq!(r, "0|0|string,false,string,false,string,false,string,false");
+}
+
+#[test]
+fn date_parsing_is_host_timezone_independent() {
+    let mut sess = body_session();
+    let checks = [
+        ("Date.parse('2020-01-01 00:00 PST') === Date.UTC(2020, 0, 1, 8)", "true"),
+        ("Date.parse('2020-07-01 00:00 PDT') === Date.UTC(2020, 6, 1, 7)", "true"),
+        ("Date.parse('Jan 1, 2020 10:30 EST') === Date.UTC(2020, 0, 1, 15, 30)", "true"),
+        ("Date.parse('Wed, 01 Jan 2020 00:00:00 CEST') === Date.UTC(2019, 11, 31, 22)", "true"),
+        ("Date.parse('Wed, 01 Jan 2020 00:00:00 GMT+0530') === Date.UTC(2019, 11, 31, 18, 30)", "true"),
+        ("Date.parse('2020-01-01T00:00:00') === Date.UTC(2020, 0, 1)", "true"),
+        ("Date.parse('2020-01-01') === Date.UTC(2020, 0, 1)", "true"),
+        ("Date.parse('2020-01-01T12:00:00.5-02:00') === Date.UTC(2020, 0, 1, 14, 0, 0, 500)", "true"),
+        ("Date.parse('+002020-02-29T00:00Z') === Date.UTC(2020, 1, 29)", "true"),
+        ("Date.parse('12/25/1999 11:00 PM') === Date.UTC(1999, 11, 25, 23)", "true"),
+        ("Date.parse('0099-01-01T00:00Z')", "-59042995200000"),
+        ("[Date.parse('2020-13-01'), Date.parse('nonsense'), Date.parse('2020-01-01T25:00')].join()", "NaN,NaN,NaN"),
+        ("new Date('2020-01-01 00:00 PST').toISOString()", "2020-01-01T08:00:00.000Z"),
+    ];
+    for (code, want) in checks {
+        assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
+    }
+}
+
+#[test]
+fn date_set_year_uses_utc() {
+    let mut sess = body_session();
+    let r = sess
+        .eval_script(
+            "var d = new Date(Date.UTC(2020, 5, 15, 23, 30));\
+             var r = [d.setYear(99) === Date.UTC(1999, 5, 15, 23, 30), d.getUTCFullYear()];\
+             d.setYear(2005); r.push(d.getUTCFullYear(), d.getUTCHours());\
+             var n = new Date(NaN); n.setYear(2001); r.push(n.toISOString());\
+             r.push(isNaN(d.setYear('x')));\
+             r.join()",
+        )
+        .unwrap();
+    assert_eq!(r, "true,1999,2005,23,2001-01-01T00:00:00.000Z,true");
+}

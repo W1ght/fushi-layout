@@ -5,8 +5,15 @@
 //! （`:first-child`、`:last-child`、`:only-child`、`:empty`、`:root`、`:nth-child(...)`、
 //! `:not(...)`、`:checked`、`:disabled`、`:enabled`）。未实现的伪类（如 jQuery 扩展 `:visible`）
 //! 一律报 SyntaxError（含出现在 `:not()` 内部时），交由 jQuery 回退到 Sizzle。
+//!
+//! 匹配是右到左、显式栈、失败状态记忆化的（见 [`MatchContext`]）：恶意选择器（如
+//! `'q ' + 'div '.repeat(25) + 'p'` 配深层 DOM）不会触发指数回溯，超长选择器也不会耗尽 Rust 栈；
+//! 剩余的多项式开销由中断轮询约束。
+
+use std::collections::{HashMap, HashSet};
 
 use crate::dom::{NodeId, NodeKind, ScriptDom};
+use crate::interrupt::Poller;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Combinator {
@@ -99,16 +106,31 @@ impl SelectorList {
 
     /// 节点是否匹配列表中任一选择器。
     pub fn matches(&self, dom: &ScriptDom, node_id: NodeId) -> bool {
+        self.matches_in(dom, node_id, &mut MatchContext::new())
+    }
+
+    /// 同 [`SelectorList::matches`]，在调用方提供的上下文里匹配（一次查询内复用记忆与轮询）。
+    pub fn matches_in(&self, dom: &ScriptDom, node_id: NodeId, cx: &mut MatchContext) -> bool {
         self.selectors
             .iter()
-            .any(|complex| matches_complex(dom, node_id, complex))
+            .any(|complex| matches_complex(dom, node_id, complex, cx))
     }
 
     /// 匹配的选择器中最高的特异性；不匹配返回 `None`。
     pub fn matching_specificity(&self, dom: &ScriptDom, node_id: NodeId) -> Option<Specificity> {
+        self.matching_specificity_in(dom, node_id, &mut MatchContext::new())
+    }
+
+    /// 同 [`SelectorList::matching_specificity`]，在调用方提供的上下文里匹配。
+    pub fn matching_specificity_in(
+        &self,
+        dom: &ScriptDom,
+        node_id: NodeId,
+        cx: &mut MatchContext,
+    ) -> Option<Specificity> {
         self.selectors
             .iter()
-            .filter(|complex| matches_complex(dom, node_id, complex))
+            .filter(|complex| matches_complex(dom, node_id, complex, cx))
             .map(complex_specificity)
             .max()
     }
@@ -326,24 +348,24 @@ fn parse_compound_selector(input: &str, depth: usize) -> Result<(CompoundSelecto
     Ok((comp, i))
 }
 
+/// 读一个标识符（支持 `\\` 转义），返回 `(标识符, 消耗字节数)`。逐字符惰性读取，
+/// 开销与标识符长度成正比（不随剩余输入长度增长）。
 fn read_ident(s: &str) -> (String, usize) {
     let mut out = String::new();
     let mut i = 0usize;
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    let mut idx = 0usize;
-    while idx < chars.len() {
-        let (pos, ch) = chars[idx];
-        if ch == '\\' && idx + 1 < chars.len() {
-            let (next_pos, next_ch) = chars[idx + 1];
-            out.push(next_ch);
-            i = next_pos + next_ch.len_utf8();
-            idx += 2;
-            continue;
+    let mut chars = s.char_indices();
+    while let Some((pos, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((next_pos, next_ch)) = chars.next() {
+                out.push(next_ch);
+                i = next_pos + next_ch.len_utf8();
+                continue;
+            }
+            break;
         }
         if ch.is_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii() {
             out.push(ch);
             i = pos + ch.len_utf8();
-            idx += 1;
         } else {
             break;
         }
@@ -532,72 +554,214 @@ fn parse_nth_expr(expr: &str) -> Result<(i32, i32), String> {
     Err(format!("无效 nth-child 表达式：{expr}"))
 }
 
-fn matches_complex(dom: &ScriptDom, node_id: NodeId, sel: &ComplexSelector) -> bool {
-    matches_part_rev(dom, node_id, &sel.parts, sel.parts.len() - 1)
+/// 记忆表最多记录这么多个「(复杂选择器, 节点, 部分下标) 不匹配」状态（约十几 MiB）；
+/// 满了以后不再新增（结果仍正确，只是可能重复计算），时间由中断轮询兜底。
+const MAX_MEMO_ENTRIES: usize = 1 << 19;
+
+/// 一次查询（`querySelectorAll`、一次样式级联等）内共享的匹配状态：
+/// - 失败记忆：右到左匹配遇到后代 / 兄弟组合器要回溯，记住「节点 n 作为第 i 部分的主体时整段
+///   前缀匹配失败」，同一状态不再重算，把无记忆回溯的指数复杂度压到「状态数 × 候选数」；
+/// - 兄弟位置缓存：`:nth-child` / `+` / `~` 需要的元素序号按父节点一次算好；
+/// - 中断轮询：每步计数，定期询问墙钟截止 / 宿主取消（[`crate::interrupt`]），中断后所有匹配
+///   立即返回 `false`，调用方据 [`MatchContext::aborted`] 报错。
+///
+/// 只在 DOM 不变的一次查询内复用；DOM 变更后必须换新的上下文。
+#[derive(Debug, Default)]
+pub struct MatchContext {
+    failed: HashSet<(usize, NodeId, usize)>,
+    /// 子节点 → (在父节点 children 中的下标, 在元素兄弟中的下标)。
+    positions: HashMap<NodeId, (usize, usize)>,
+    /// 父节点 → 元素子节点个数（同时表示该父节点的位置已缓存）。
+    element_counts: HashMap<NodeId, usize>,
+    poll: Poller,
 }
 
-fn matches_part_rev(
+impl MatchContext {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 是否已被中断（墙钟超时 / 宿主取消）；中断后的匹配结果无效。
+    pub fn aborted(&self) -> bool {
+        self.poll.aborted()
+    }
+
+    fn tick(&mut self) -> bool {
+        self.poll.tick()
+    }
+
+    /// 节点在父节点中的位置：`(父节点, children 下标, 元素兄弟下标, 元素兄弟总数)`。
+    fn position(
+        &mut self,
+        dom: &ScriptDom,
+        node_id: NodeId,
+    ) -> Option<(NodeId, usize, usize, usize)> {
+        let parent = dom.node(node_id)?.parent?;
+        if !self.element_counts.contains_key(&parent) {
+            let mut elems = 0usize;
+            for (i, &c) in dom.node(parent)?.children.iter().enumerate() {
+                self.positions.insert(c, (i, elems));
+                if is_element(dom, c) {
+                    elems += 1;
+                }
+            }
+            self.element_counts.insert(parent, elems);
+        }
+        let &(pos, elem_pos) = self.positions.get(&node_id)?;
+        let count = *self.element_counts.get(&parent)?;
+        Some((parent, pos, elem_pos, count))
+    }
+}
+
+fn is_element(dom: &ScriptDom, id: NodeId) -> bool {
+    matches!(dom.nodes[id].kind, NodeKind::Element { .. })
+}
+
+/// 回溯时下一个候选节点的游标（对应 `parts[idx]` 前面的组合器）。
+enum Cursor {
+    /// `>`：父节点，只试一次。
+    Parent(Option<NodeId>),
+    /// 后代组合器：从父节点起依次向上。
+    Ancestors(Option<NodeId>),
+    /// `+`：紧邻的前一个元素兄弟，只试一次。
+    PrevElement {
+        parent: NodeId,
+        pos: usize,
+        done: bool,
+    },
+    /// `~`：前面所有元素兄弟，由近到远。
+    PrevElements { parent: NodeId, pos: usize },
+}
+
+impl Cursor {
+    fn start(dom: &ScriptDom, cx: &mut MatchContext, node_id: NodeId, comb: Combinator) -> Self {
+        let parent = dom.node(node_id).and_then(|n| n.parent);
+        match comb {
+            Combinator::Child => Cursor::Parent(parent),
+            Combinator::Descendant => Cursor::Ancestors(parent),
+            Combinator::NextSibling | Combinator::SubsequentSibling => {
+                match cx.position(dom, node_id) {
+                    Some((parent, pos, _, _)) if comb == Combinator::NextSibling => {
+                        Cursor::PrevElement {
+                            parent,
+                            pos,
+                            done: false,
+                        }
+                    }
+                    Some((parent, pos, _, _)) => Cursor::PrevElements { parent, pos },
+                    None => Cursor::Parent(None),
+                }
+            }
+            // 首部分之外不会出现「无组合器」；按无候选处理。
+            Combinator::None => Cursor::Parent(None),
+        }
+    }
+
+    fn next(&mut self, dom: &ScriptDom) -> Option<NodeId> {
+        match self {
+            Cursor::Parent(slot) => slot.take(),
+            Cursor::Ancestors(cur) => {
+                let id = (*cur)?;
+                *cur = dom.node(id).and_then(|n| n.parent);
+                Some(id)
+            }
+            Cursor::PrevElement { parent, pos, done } => {
+                if *done {
+                    return None;
+                }
+                *done = true;
+                let siblings = &dom.node(*parent)?.children;
+                siblings[..*pos]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&c| is_element(dom, c))
+            }
+            Cursor::PrevElements { parent, pos } => {
+                let siblings = &dom.node(*parent)?.children;
+                while *pos > 0 {
+                    *pos -= 1;
+                    let c = siblings[*pos];
+                    if is_element(dom, c) {
+                        return Some(c);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// 一帧：`node` 已匹配 `parts[idx]` 的复合选择器，正在为 `parts[idx - 1]` 找候选。
+struct Frame {
+    node: NodeId,
+    idx: usize,
+    cursor: Cursor,
+}
+
+/// 右到左匹配复杂选择器（显式栈，深度与选择器长度无关；失败状态记忆化）。
+fn matches_complex(
     dom: &ScriptDom,
     node_id: NodeId,
-    parts: &[(Combinator, CompoundSelector)],
-    idx: usize,
+    sel: &ComplexSelector,
+    cx: &mut MatchContext,
 ) -> bool {
-    let (comb, comp) = &parts[idx];
-    if !matches_compound(dom, node_id, comp) {
+    let parts = &sel.parts;
+    let last = parts.len() - 1;
+    if !matches_compound(dom, node_id, &parts[last].1, cx) {
         return false;
     }
-    if idx == 0 {
+    if last == 0 || parts[last].0 == Combinator::None {
         return true;
     }
-    match comb {
-        Combinator::None => true,
-        Combinator::Child => {
-            let Some(parent) = dom.node(node_id).and_then(|n| n.parent) else {
-                return false;
+    // 同一次查询里每个复杂选择器的地址稳定，用作记忆键的一部分。
+    let key = parts.as_ptr() as usize;
+    let cursor = Cursor::start(dom, cx, node_id, parts[last].0);
+    let mut stack = vec![Frame {
+        node: node_id,
+        idx: last,
+        cursor,
+    }];
+    while let Some(top) = stack.last_mut() {
+        if cx.tick() {
+            return false;
+        }
+        let want = top.idx - 1;
+        let Some(cand) = top.cursor.next(dom) else {
+            // 该帧所有候选都失败：记住，回到上一帧试下一个候选。
+            let Some(done) = stack.pop() else {
+                break;
             };
-            matches_part_rev(dom, parent, parts, idx - 1)
-        }
-        Combinator::Descendant => {
-            let mut cur = dom.node(node_id).and_then(|n| n.parent);
-            while let Some(anc) = cur {
-                if matches_part_rev(dom, anc, parts, idx - 1) {
-                    return true;
-                }
-                cur = dom.node(anc).and_then(|n| n.parent);
+            if cx.failed.len() < MAX_MEMO_ENTRIES {
+                cx.failed.insert((key, done.node, done.idx));
             }
-            false
+            continue;
+        };
+        if cx.failed.contains(&(key, cand, want)) {
+            continue;
         }
-        Combinator::NextSibling => {
-            let Some(prev) = prev_element_sibling(dom, node_id) else {
-                return false;
-            };
-            matches_part_rev(dom, prev, parts, idx - 1)
+        if !matches_compound(dom, cand, &parts[want].1, cx) {
+            continue;
         }
-        Combinator::SubsequentSibling => {
-            let mut cur = prev_element_sibling(dom, node_id);
-            while let Some(sib) = cur {
-                if matches_part_rev(dom, sib, parts, idx - 1) {
-                    return true;
-                }
-                cur = prev_element_sibling(dom, sib);
-            }
-            false
+        if want == 0 || parts[want].0 == Combinator::None {
+            return true;
         }
+        let cursor = Cursor::start(dom, cx, cand, parts[want].0);
+        stack.push(Frame {
+            node: cand,
+            idx: want,
+            cursor,
+        });
     }
+    false
 }
 
-fn prev_element_sibling(dom: &ScriptDom, node_id: NodeId) -> Option<NodeId> {
-    let parent = dom.node(node_id)?.parent?;
-    let siblings = &dom.node(parent)?.children;
-    let pos = siblings.iter().position(|&c| c == node_id)?;
-    siblings[..pos]
-        .iter()
-        .rev()
-        .copied()
-        .find(|&c| matches!(dom.nodes[c].kind, NodeKind::Element { .. }))
-}
-
-fn matches_compound(dom: &ScriptDom, node_id: NodeId, comp: &CompoundSelector) -> bool {
+fn matches_compound(
+    dom: &ScriptDom,
+    node_id: NodeId,
+    comp: &CompoundSelector,
+    cx: &mut MatchContext,
+) -> bool {
     let Some(NodeKind::Element { tag, attrs }) = dom.node(node_id).map(|n| &n.kind) else {
         return false;
     };
@@ -614,18 +778,27 @@ fn matches_compound(dom: &ScriptDom, node_id: NodeId, comp: &CompoundSelector) -
     if !comp.classes.is_empty() {
         let actual = attrs.get("class").unwrap_or("");
         for want_cls in &comp.classes {
+            if cx.tick() {
+                return false;
+            }
             if !actual.split_ascii_whitespace().any(|c| c == want_cls) {
                 return false;
             }
         }
     }
     for attr in &comp.attrs {
+        if cx.tick() {
+            return false;
+        }
         if !matches_attr(attrs.get(&attr.name), attr) {
             return false;
         }
     }
     for pseudo in &comp.pseudos {
-        if !matches_pseudo(dom, node_id, pseudo) {
+        if cx.tick() {
+            return false;
+        }
+        if !matches_pseudo(dom, node_id, pseudo, cx) {
             return false;
         }
     }
@@ -660,15 +833,22 @@ fn matches_attr(actual: Option<&str>, sel: &AttrSelector) -> bool {
     }
 }
 
-fn matches_pseudo(dom: &ScriptDom, node_id: NodeId, pseudo: &PseudoClass) -> bool {
+fn matches_pseudo(
+    dom: &ScriptDom,
+    node_id: NodeId,
+    pseudo: &PseudoClass,
+    cx: &mut MatchContext,
+) -> bool {
     match pseudo {
         PseudoClass::Root => dom.document_element() == Some(node_id),
-        PseudoClass::FirstChild => element_child_index(dom, node_id).is_some_and(|(i, _)| i == 1),
+        PseudoClass::FirstChild => {
+            element_child_index(dom, node_id, cx).is_some_and(|(i, _)| i == 1)
+        }
         PseudoClass::LastChild => {
-            element_child_index(dom, node_id).is_some_and(|(i, len)| i == len)
+            element_child_index(dom, node_id, cx).is_some_and(|(i, len)| i == len)
         }
         PseudoClass::OnlyChild => {
-            element_child_index(dom, node_id).is_some_and(|(i, len)| i == 1 && len == 1)
+            element_child_index(dom, node_id, cx).is_some_and(|(i, len)| i == 1 && len == 1)
         }
         PseudoClass::Empty => dom.node(node_id).is_some_and(|n| {
             n.children.iter().all(|&c| match &dom.nodes[c].kind {
@@ -682,24 +862,29 @@ fn matches_pseudo(dom: &ScriptDom, node_id: NodeId, pseudo: &PseudoClass) -> boo
         }
         PseudoClass::Disabled => dom.has_attr(node_id, "disabled"),
         PseudoClass::Enabled => !dom.has_attr(node_id, "disabled"),
-        PseudoClass::NthChild(a, b) => element_child_index(dom, node_id).is_some_and(|(i, _)| {
-            let idx = i as i32;
-            if *a == 0 {
-                idx == *b
-            } else {
-                let diff = idx - *b;
-                diff % *a == 0 && diff / *a >= 0
-            }
-        }),
+        PseudoClass::NthChild(a, b) => {
+            element_child_index(dom, node_id, cx).is_some_and(|(i, _)| {
+                let idx = i as i32;
+                if *a == 0 {
+                    idx == *b
+                } else {
+                    let diff = idx - *b;
+                    diff % *a == 0 && diff / *a >= 0
+                }
+            })
+        }
         PseudoClass::Not(inner) => !inner
             .iter()
-            .any(|complex| matches_complex(dom, node_id, complex)),
+            .any(|complex| matches_complex(dom, node_id, complex, cx)),
     }
 }
 
-fn element_child_index(dom: &ScriptDom, node_id: NodeId) -> Option<(usize, usize)> {
-    let parent = dom.node(node_id)?.parent?;
-    let elems = dom.element_children(parent);
-    let pos = elems.iter().position(|&c| c == node_id)?;
-    Some((pos + 1, elems.len()))
+/// 元素在元素兄弟中的 1 起序号与元素兄弟总数（按父节点缓存，不再每次重建兄弟列表）。
+fn element_child_index(
+    dom: &ScriptDom,
+    node_id: NodeId,
+    cx: &mut MatchContext,
+) -> Option<(usize, usize)> {
+    let (_, _, elem_pos, count) = cx.position(dom, node_id)?;
+    Some((elem_pos + 1, count))
 }

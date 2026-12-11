@@ -92,9 +92,9 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 2. **查询与选择器**：`getElementById`、`getElementsByTagName`、`getElementsByClassName`、`querySelector`、`querySelectorAll`、`matches`、`closest`、`compareDocumentPosition`；选择器覆盖标签、`*`、`#id`、`.class`、全部属性操作符（`=`/`~=`/`|=`/`^=`/`$=`/`*=`）、组合器（` `、`>`、`+`、`~`）、逗号列表与 `:first-child`/`:last-child`/`:only-child`/`:empty`/`:root`/`:nth-child`/`:not`/`:checked`/`:disabled`/`:enabled`。未实现的伪类（含出现在 `:not()` 里的，如 jQuery 扩展 `:visible`）一律抛 `SyntaxError`，jQuery 据此回退到 Sizzle。
 3. **节点与属性变更**：`createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`document.implementation.createHTMLDocument`、`appendChild`、`insertBefore`、`removeChild`、`replaceChild`、`remove`、`cloneNode`、`textContent`、`innerHTML`、`getAttribute`/`setAttribute`/`removeAttribute`/`hasAttribute`、`dataset`、`classList`、`style`（camelCase / kebab-case `Proxy` 同步到 `style="..."`）。插入按 DOM 规范做 pre-insert 校验：成环、非法父节点抛 `HierarchyRequestError`，参考节点不是子节点抛 `NotFoundError`（`DOMException`）。
 4. **脚本执行**：文档 `<script>` 按序执行（经典脚本、非严格模式），单个脚本报错（含 `SyntaxError`）或 `src` 缺失只记入 `ScriptReport.errors`，不影响后续脚本与 `DOMContentLoaded` / `load` / 定时器；动态插入并连入文档的内联 `<script>` 同步执行（jQuery DOMEval 依赖此行为），外链脚本按异步脚本在下一次定时器结算时执行；`innerHTML` 插入的脚本按规范永不执行。
-5. **事件与生命周期**：`addEventListener` / `removeEventListener` / `dispatchEvent`（捕获 + 目标 + 冒泡、`stopPropagation`、`stopImmediatePropagation`、`preventDefault`）、`click()`、`DOMContentLoaded`、`load`、`document.readyState`。监听器 / 定时器回调抛错只上报（文本为 `String(e)` 加 QuickJS 调用栈），不打断后续监听器。Promise 任务在每次宿主调用后排空。
+5. **事件与生命周期**：`addEventListener` / `removeEventListener` / `dispatchEvent`（捕获 + 目标 + 冒泡、`stopPropagation`、`stopImmediatePropagation`、`preventDefault`）、`click()`、`DOMContentLoaded`、`load`、`document.readyState`。监听器 / 定时器回调抛错只上报（文本为 `String(e)` 加 QuickJS 调用栈，受错误列表配额约束，见 §4），不打断后续监听器。Promise 任务在每次宿主调用后排空。
 6. **样式与几何查询**：`window.getComputedStyle`（UA 默认显示值 + 文档 `<style>` + 行内 `style`，按「普通 < 行内 < 样式表 `!important` < 行内 `!important`」分层、层内按选择器特异性再按书写顺序级联）、`getBoundingClientRect` / `getClientRects` / `offsetWidth` / `offsetHeight`（未挂树或祖先 `display: none` 返回 0×0，满足 jQuery `:visible` / `.toggle()`）。
-7. **确定性**：`setTimeout` / `setInterval` / `requestAnimationFrame` 走虚拟时钟，由 `ScriptSession::settle_timers()` 推进、零真实睡眠。QuickJS 没有宿主时钟 / 时区钩子，垫片把全局 `Date` 换成包装构造器：`Date.now()` / `new Date()` / `Date()` 取 Rust 侧虚拟时钟（私有原生桥 `now`），`getHours` 等本地时间读写、`getTimezoneOffset`（恒为 0）、`toString` / `toLocale*String`、多参数构造与不带时区的 `Date.parse` 一律按 UTC，结果与宿主机时区无关。不注册 QuickJS 的 `Performance` 内建（`performance.now()` 读真实时钟）。`Math.random` 为固定种子（`ScriptConfig::random_seed`）的 mulberry32。
+7. **确定性**：`setTimeout` / `setInterval` / `requestAnimationFrame` 走虚拟时钟，由 `ScriptSession::settle_timers()` 推进、零真实睡眠。QuickJS 没有宿主时钟 / 时区钩子，垫片把全局 `Date` 换成包装构造器：`Date.now()` / `new Date()` / `Date()` 取 Rust 侧虚拟时钟（私有原生桥 `now`），`getHours` 等本地时间读写、`getTimezoneOffset`（恒为 0）、`toString` / `toLocale*String`、多参数构造、`setYear` 与不带时区的 `Date.parse` 一律按 UTC，结果与宿主机时区无关。`Date.parse` 在垫片里逐字移植 QuickJS-ng 的解析语法（ISO 与 `toString` / `toUTCString` 等格式、`PST` / `EST` / `CEST` 等时区缩写表），只把「不带时区」解释为 UTC，不调用读宿主时区的原生实现（Windows 上 QuickJS-ng 不认 `TZ` 环境变量）。不注册 QuickJS 的 `Performance` 内建（`performance.now()` 读真实时钟）。`Math.random` 为固定种子（`ScriptConfig::random_seed`）的 mulberry32。
 
 ### 第二阶段（与排版引擎联调）
 
@@ -108,21 +108,31 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 - **本地脚本路径**：`<script src>` 先做纯字符串校验，**在访问文件系统之前**拒绝任何协议（`http:`、`file:`、`data:` 等）、`//` 与 `\\` 开头（UNC / 网络路径）、盘符与带 `:` 的路径（含 NTFS 备用流）、绝对路径、Windows 设备名（`CON`、`NUL`、`COM1` 等）、以 `.` 或空格结尾的段，以及越出根目录的 `..`；通过后才 `canonicalize` 并再次确认（解析符号链接后）仍在 `allowed_script_root` 内。查询串 / 片段会被去掉；文件大小受 `max_script_bytes` 限制。
 - **原生桥私有**：`dom_shim.js` 求值得到一个初始化函数，Rust 以 `(globalThis, 原生桥, 选项)` 调用一次；原生桥是普通对象，只存在于垫片闭包内，脚本取不到（不存在 `__fl_dom` / `__fl_internal` 全局）。原生函数对每个节点 ID 做越界校验，垫片只接受自己创建的节点包装（`_id` 不可写），伪造对象抛 `TypeError`。
 - **宿主入口不可篡改**：生命周期事件、点击、定时器的入口是垫片返回给 Rust 的函数引用（Rust 以 `Persistent<Function>` 持有），不挂在任何全局对象上，并只使用初始化时捕获的原始 `dispatchEvent`。`ScriptSession::click` 的选择器匹配在 Rust 侧完成，脚本改写原型不影响「是否命中」的结果。
+- **调用栈不泄漏垫片函数**：QuickJS-ng 支持 V8 风格的 `Error.prepareStackTrace`，其 `CallSite.getFunction()` 能拿到帧上的函数本身（包括 `fireLoad`、`invokeTimer`、`invokeTargetListeners`、`dispatchEvent` 等垫片内部函数）。这个访问器是设置 CallSite 回调的唯一途径，垫片在任何词典脚本运行前删除它；之后脚本赋值 `Error.prepareStackTrace` 只是普通属性，引擎不再调用。`Error.captureStackTrace` 保留（只产生字符串 `stack`）；`Function.prototype.caller` / `arguments` 在 QuickJS 中对所有函数抛 `TypeError`。
 - **宿主协议只来自用户点击**：`entry://` / `sound://`（协议名大小写不敏感，去首尾空白与内部制表 / 换行）只在 `ScriptSession::click` 驱动的点击派发期间、事件未被 `preventDefault()` 时记录为 `HostAction`；每次点击最多 1 个，总量受 `max_host_actions` 限制。脚本加载期的 `location.href = 'entry://…'`、脚本自己调用的 `el.click()` 都被忽略。
 - **执行时间（QuickJS 原生中断）**：每个 `ScriptSession` 拥有一个专属工作线程（栈 `worker_stack_size`，默认 16 MiB），QuickJS `Runtime` / `Context` 与 DOM 都在其中。`JS_SetInterruptHandler` 注册的回调由引擎在函数调用、循环回跳、Promise 任务与正则回溯中每 1 万个轮询点调用一次，回调：
   - 检查本次宿主调用的墙钟截止（`call_time_limit`，默认 2 s）；
   - 扣减会话执行步预算 `instruction_budget`（默认 2 亿步，按 1 万步粒度；同步 / 异步、回调内外都计数，会话生命周期内的硬上限）；
   - 检查宿主取消标志。
   任一触发即返回 `true`，引擎抛出**不可被 `catch` 的**中断异常并正常展开，工作线程报告致命错误，会话作废。原生桥调用前也检查墙钟 / 取消。
-- **宿主侧兜底**：宿主按 `call_time_limit + 200 ms` 限时等待应答，超时即置取消标志并丢弃工作线程，会话作废，宿主立即拿回控制权。这只覆盖引擎不轮询中断的长时间原生操作（如超大 DOM 上的 Rust 侧查询）；被丢弃的线程会在下一个轮询点因取消标志自行退出。
-- **资源上限**：JS 堆 `memory_limit`（默认 64 MiB，`JS_SetMemoryLimit`，超限抛 `InternalError: out of memory`，`ArrayBuffer` 同受此限）；JS 栈 `max_stack_size`（默认 1 MiB，`JS_SetMaxStackSize`，深递归 / 深嵌套抛 `RangeError`）；DOM 节点总数 `max_dom_nodes`（默认 20 万，含初始文档）、脚本插入后的嵌套深度 `max_dom_depth`（默认 512），超限抛 `QuotaExceededError`；`:not()` 嵌套最多 32 层。
+- **不经过轮询点的长操作**（审查实测：修复前宿主丢弃后线程仍空转）：
+  - *Rust 侧*：选择器匹配、HTML 解析（初始文档与 `innerHTML`）、样式级联、子树遍历经 `crate::interrupt` 每 1024 步询问一次同一个墙钟 / 取消检查，超时即中止，原生桥返回后会话作废。选择器匹配按 (选择器部分, 节点, 位置) 记忆失败结果，后代 / 兄弟组合子不再指数回溯（200 层链上 `q div×25 p` 由约 3.5 s CPU 降到毫秒级）；`innerHTML` 按 1 KiB 分块喂给 html5ever，节点数、嵌套深度、文本 / 属性字节在解析途中超限即停（不先建出整棵树）。
+  - *QuickJS C 内建*：逐个核对 QuickJS-ng 0.11 源码，按 `length` 做纯 C 循环、空洞不触发任何调用的数组方法（`indexOf` / `lastIndexOf` / `includes` / `join` / `toLocaleString` / `reverse` / `copyWithin` / `fill` / `shift` / `unshift` / `slice` / `splice` / `sort` / `toSorted` / `every` / `some` / `forEach` / `map` / `filter` / `reduce` / `reduceRight` / `concat` / `flat` / `flatMap`），以及朴素 O(n·m) 子串搜索的 `String.prototype.indexOf` / `lastIndexOf` / `includes` / `split` / `replace` / `replaceAll`，由垫片包装：长度不超过 2^20 的真数组直接用 C 实现；否则经转发 Proxy 调用同一 C 实现（每次元素访问进一次 JS trap，C 循环随之逐元素经过轮询点）；`concat` 参数与 `flat` / `flatMap` 的嵌套子数组改用规范算法的 JS 实现；估算代价超预算的无比较器排序改用等价 JS 比较器；字符串搜索的最坏代价超过 2^24 时改用 KMP（线性、可中断）。其余单次耗时与数据量成正比、数据量受 JS 堆约束的内建（类型化数组方法、字符串转换、`JSON`、`Array.from` 等）调用前过一次检查点。`find*` 每个下标都调用回调、`Atomics.wait` 抛 `TypeError`，无需处理。
+- **宿主侧兜底**：宿主按 `call_time_limit + 200 ms` 限时等待应答，超时即置取消标志并丢弃工作线程，会话作废，宿主立即拿回控制权；被丢弃的线程在下一个检查点因取消标志退出（`ScriptSession::worker_monitor()` 可观察）。同时存在的被丢弃线程最多 `MAX_ABANDONED_WORKERS`（4）个，达到时 `ScriptSession::new` 拒绝新建会话并报错（`abandoned_worker_count()` 可查），失控脚本无法在后台无限堆积 CPU 与内存。
+- **资源上限**：JS 堆 `memory_limit`（默认 64 MiB，`JS_SetMemoryLimit`，超限抛 `InternalError: out of memory`，`ArrayBuffer` 同受此限）；JS 栈 `max_stack_size`（默认 1 MiB，`JS_SetMaxStackSize`，深递归 / 深嵌套抛 `RangeError`）；`:not()` 嵌套最多 32 层。`memory_limit` 只管 JS 堆，原生桥复制进 Rust 的数据另有配额，超限抛脚本可捕获的 `QuotaExceededError`（`DOMException`）：
+  - DOM 节点总数 `max_dom_nodes`（默认 20 万，含初始文档）、脚本插入后的嵌套深度 `max_dom_depth`（默认 512，按插入点的实际深度计）；
+  - DOM 中属性名 / 值与文本 / 注释的 UTF-8 字节总量 `max_dom_string_bytes`（默认 32 MiB）、属性总条数 `max_dom_attributes`（默认 20 万），覆盖写按增量记账，移除 / 回收时退还；
+  - 待触发定时器个数 `max_timers`（默认 1 万）；宿主协议 URL 长度 `max_host_action_bytes`（默认 4096，超长的不记录）。
+  - 错误列表：最多 `max_errors`（默认 256）条、`max_error_bytes`（默认 1 MiB）字节；垫片先按该长度截断异常文本再交给 Rust，超额部分截断或只计数，`take_script_errors` / 报告末尾附「另有 N 条已丢弃」，取走后额度重置。这里**不抛异常**：错误来自监听器 / 定时器回调，抛给谁都会打断后续监听器。
+  - 被替换的子树（`textContent` / `innerHTML` 覆写、节点移除后不可达）在脚本从未拿到其中任何节点的包装对象时立即回收，槽位复用，不再计入 `max_dom_nodes`；拿到过包装的节点保留（旧引用仍可用）。`with_dom` 克隆一份 DOM 交给宿主，大小同样受上述配额约束（宿主侧最多再多一倍）。
 
 ### 已知限制
 
 - **内存 / 栈上限异常可被捕获**：`out of memory` 与 `RangeError` 是普通异常，脚本可以 `catch` 后继续；它们不让会话作废（与浏览器一致），持续占满堆的脚本会在后续分配中继续失败，最终仍受墙钟 / 执行步预算约束。
 - **执行步不是指令条数**：按 QuickJS 的中断轮询点计数（1 万粒度），空循环与正则回溯每步极便宜、函数体里的循环每步较贵，同一预算对应的 CPU 时间随负载在约 0.3～3 s 之间变化（§2.1）。
-- **不轮询中断的原生操作**：C 内建里不回调 JS 的长操作（如大数组无比较器 `sort`）与 Rust 侧 DOM 操作不在中断点上；它们受内存 / DOM 配额限制，必要时由宿主侧兜底丢弃线程。
-- **`Date` 的 UTC 化在垫片层**：不带时区的日期时间串先经 QuickJS 按宿主本地时间解析，再扣掉该时刻的宿主时区偏移；夏令时切换边界附近的不存在 / 重复本地时刻可能差 1 小时。词典脚本基本不解析日期串，暂不处理。
+- **中断延迟与单步代价成正比**：QuickJS 每 1 万个轮询点才调用一次中断回调（`JS_INTERRUPT_COUNTER_INIT`，安全 API 无法调整）。单个运算符本身很贵时（大 BigInt 乘法、两个数十 MB 字符串的比较 / 拼接、一次 2^20 元素的类型化数组排序），超时后到真正中断要再执行最多 1 万次这样的运算：受 JS 堆上限约束，最坏为数十秒量级（`2n ** 500000n` 循环自乘实测宿主丢弃后 5 s 内仍占满 CPU）。运算符无法在垫片里包装；这种情况由宿主侧兜底丢弃线程，并靠被丢弃线程数上限防止堆积。
+- **防护包装的代价**：超长 / 稀疏数组经 Proxy 逐元素访问、长字符串的 KMP 与 JS 比较器排序都比 C 实现慢一到两个数量级（例如 2^18 长度串上的 KMP 约 0.1 s），只在超过阈值时启用；转发 Proxy 路径上回调的第三个参数是 Proxy 而不是原对象。
+- **`Date` 只认 UTC**：不带时区的日期时间串按 UTC 解释（不是宿主本地时间），与 §3 第 7 条的确定性设计一致。
 
 ## 5. 构建与许可证
 
@@ -140,6 +150,7 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
   - 新增 `memory_limit`（默认 64 MiB）、`max_stack_size`（默认 1 MiB）；
   - `instruction_budget` 保留，口径改为 QuickJS 执行步（§4），默认 2 亿；
   - `worker_stack_size` 默认由 64 MiB 降为 16 MiB（JS 递归已受 `max_stack_size` 约束）。
+- 审查修复新增：`ScriptConfig` 的 `max_dom_string_bytes`、`max_dom_attributes`、`max_errors`、`max_error_bytes`、`max_timers`、`max_host_action_bytes`；`runtime::MAX_ABANDONED_WORKERS`、`runtime::abandoned_worker_count()`、`ScriptSession::worker_monitor()`；`ScriptDom::set_attr` 返回 `Result<(), DomError>`，`DomError` 增加 `StringLimit` / `AttributeLimit` / `Interrupted`，新增 `ScriptDom::parse_document_limited` / `set_dom_limits` / `string_bytes` / `attribute_count` / `live_nodes`。
 - 行为变化：
   - 朴素死循环 `while (true) {}` 以前被 Boa 单帧循环上限打断、会话可继续；现在由墙钟 / 执行步预算中断，会话作废（与「失控脚本作废会话」的其余路径一致）。
   - 脚本语法错误以 `SyntaxError` 异常文本上报（不再有「JS 语法错误」前缀）；大 `ArrayBuffer` 报 `InternalError: out of memory`（以前是 `RangeError`）。

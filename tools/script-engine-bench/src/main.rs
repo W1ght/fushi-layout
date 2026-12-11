@@ -252,8 +252,7 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
         ("setAttr", |_, a, c| {
             let id = a_node(a, 0, c)?;
             let (n, v) = (a_str(a, 1, c)?, a_str(a, 2, c)?);
-            st().borrow_mut().dom.set_attr(id, &n, &v);
-            Ok(JsValue::undefined())
+            Ok(unit_or_err(st().borrow_mut().dom.set_attr(id, &n, &v)))
         }),
         ("removeAttr", |_, a, c| {
             let id = a_node(a, 0, c)?;
