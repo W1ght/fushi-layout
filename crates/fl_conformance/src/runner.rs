@@ -2,7 +2,7 @@
 //!
 //! 工作流：
 //! 1. 扫描语料目录（`conformance/corpus/`）下的 `.html` 用例，解析 `<meta name="fl-features" content="...">`；
-//! 2. 根据用例所在目录（`smoke/<文字>/`、`features/<文字>/`、`dict/<格式>/`）与声明的特性映射到
+//! 2. 根据用例所在目录（`smoke/<文字>/`、`features/<文字>/`、`fuzz/<文字>/`、`dict/<格式>/`）与声明的特性映射到
 //!    `ratchet.json` 格子键；文字用例只能落到本文字的格子，词典用例可落到本格式或已登记文字的格子，
 //!    映射不到任何格子的用例判失败；
 //! 3. 对每个 `用例 × variant` 调用 [`crate::diff::compare`] 比对参考端与被测端的 L1 JSON；
@@ -140,7 +140,7 @@ pub fn parse_declared_features(html: &str) -> Vec<String> {
 
 /// 根据用例路径与声明特性计算其归属的 `ratchet.json` 格子键。
 ///
-/// - `smoke/<文字>/...`、`features/<文字>/...` → `<文字>/<特性>`
+/// - `smoke/<文字>/...`、`features/<文字>/...`、`fuzz/<文字>/...`（fuzz 缩减归档）→ `<文字>/<特性>`
 /// - `dict/<格式>/...` → `dict-<格式>/<特性>`
 /// - 特性也可写成完整格子键 `<前缀>/<特性>`：
 ///   - 文字用例只能用本文字前缀，不能给其他文字 / 词典格式的格子计数；
@@ -156,11 +156,11 @@ pub fn case_cells(
 ) -> Result<Vec<String>, String> {
     let parts: Vec<&str> = case_id.split('/').collect();
     let (prefix, is_dict): (String, bool) = match parts.as_slice() {
-        ["smoke" | "features", script, _, ..] if !script.is_empty() => ((*script).to_owned(), false),
+        ["smoke" | "features" | "fuzz", script, _, ..] if !script.is_empty() => ((*script).to_owned(), false),
         ["dict", format, _, ..] if !format.is_empty() => (format!("dict-{format}"), true),
         _ => {
             return Err(format!(
-                "用例 {case_id} 不在 smoke/<文字>/、features/<文字>/ 或 dict/<格式>/ 下，无法映射到 ratchet 格子"
+                "用例 {case_id} 不在 smoke/<文字>/、features/<文字>/、fuzz/<文字>/ 或 dict/<格式>/ 下，无法映射到 ratchet 格子"
             ))
         }
     };

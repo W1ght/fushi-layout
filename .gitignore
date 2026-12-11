@@ -2,3 +2,5 @@
 /conformance/out/
 /conformance/fonts/files/
 node_modules/
+# fuzz reduce 写在原用例旁边的临时候选（正常退出会删除）
+*.fl-reduce-*.html

@@ -1,6 +1,9 @@
 //! fushi-layout 对照框架。标准见 `docs/conformance.md`。
 //!
 //! - [`diff`]：L1 布局树比对（参考引擎 vs 被测引擎）。
+//! - [`fuzz`]：CSS 子集模糊用例生成与失败用例自动 delta 缩减。
+//! - [`fuzz_run`]：fuzz 校验命令约定与「生成 → 对照 → 缩减 → 归档」流水线。
+//! - [`pair_run`]：对同一用例成对运行参考端与被测端并比对，统一退出码约定。
 //! - [`ratchet`]：每个「文字 × 特性」格子的通过数只升不降。
 //! - [`coverage`]：Fushi 界面语言全部落到 T0 文字、每个 T0 文字有冒烟语料、每个特性有守卫格子。
 //! - [`dictionaries`]：Fushi 能导入的词典格式全部登记、每种格式有冒烟语料、每项能力有守卫格子。
@@ -10,6 +13,9 @@
 pub mod coverage;
 pub mod dictionaries;
 pub mod diff;
+pub mod fuzz;
+pub mod fuzz_run;
 pub mod matrix;
+pub mod pair_run;
 pub mod ratchet;
 pub mod runner;

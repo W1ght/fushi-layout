@@ -8,6 +8,7 @@ import { test } from 'node:test';
 
 import {
   assertNoBlockedRequests,
+  caseIdFor,
   navigateAndWaitLoad,
   resolveCaseId,
   unlockedFonts,
@@ -104,5 +105,23 @@ test('resolveCaseId：语料内用相对路径，外部用例只依赖文件内�
   } finally {
     rmSync(a, { recursive: true, force: true });
     rmSync(b, { recursive: true, force: true });
+  }
+});
+
+test('caseIdFor：显式 --case-root 时取相对路径，根外用例判失败；未显式给时沿用默认规则', () => {
+  const a = mkdtempSync(join(tmpdir(), 'fl-case-root-'));
+  try {
+    const root = join(a, 'work');
+    const explicit = { caseRoot: root, caseRootExplicit: true };
+    assert.equal(caseIdFor(join(root, 'latin', 'fuzz-1.html'), explicit), 'latin/fuzz-1.html');
+    assert.throws(() => caseIdFor(join(a, 'x.html'), explicit), /不在 --case-root 之下/);
+    assert.throws(() => caseIdFor(root, explicit), /不在 --case-root 之下/);
+
+    writeFileSync(join(a, 'x.html'), '<p>same</p>');
+    const implicit = { caseRoot: root, caseRootExplicit: false };
+    assert.match(caseIdFor(join(a, 'x.html'), implicit), /^external\/x-[0-9a-f]{8}\.html$/);
+    assert.equal(caseIdFor(join(root, 'smoke', 'a.html'), implicit), 'smoke/a.html');
+  } finally {
+    rmSync(a, { recursive: true, force: true });
   }
 });

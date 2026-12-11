@@ -242,6 +242,26 @@ fn case_cells_rejects_foreign_prefix_unmapped_dir_and_empty_features() {
 }
 
 #[test]
+fn case_cells_maps_fuzz_archive_like_script_dirs() {
+    let f = |s: &str| s.to_owned();
+    // fuzz 缩减归档到 corpus/fuzz/<文字>/，与 smoke/、features/ 同等按文字映射。
+    assert_eq!(
+        cells(
+            "fuzz/japanese/reduced-0123456789abcdef.html",
+            &[f("vertical"), f("japanese/kinsoku")]
+        )
+        .unwrap(),
+        vec![f("japanese/vertical"), f("japanese/kinsoku")]
+    );
+    // 只能用本文字前缀，不能借用已登记文字或词典格式的格子。
+    assert!(cells("fuzz/japanese/a.html", &[f("latin/line-break")]).is_err());
+    assert!(cells("fuzz/japanese/a.html", &[f("dict-mdx/scripts")]).is_err());
+    // 必须位于 fuzz/<文字>/ 之下，且声明了特性。
+    assert!(cells("fuzz/a.html", &[f("line-break")]).is_err());
+    assert!(cells("fuzz/latin/a.html", &[]).is_err());
+}
+
+#[test]
 fn case_cells_lets_dict_cases_count_registered_script_cells() {
     let f = |s: &str| s.to_owned();
     // 词典条目是多语言内容：可以给已登记文字的格子计数。
