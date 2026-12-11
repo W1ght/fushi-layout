@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-writing-modes/reference/text-combine-upright-inherit-all-001.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 显式设置锁定字体 var(--fl-font-japanese)，相对化 match 参考路径。 -->
+<title>CSS Writing Modes Test: text-combine-upright:all inherits</title>
+<link rel="author" title="Koji Ishii" href="mailto:kojiishi@gmail.com">
+<link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-japanese); }
+</style>
+<style>
+#container {
+    font-size:50px;
+}
+.vrl {
+    writing-mode:vertical-rl;
+}
+.tcy {
+    text-combine-upright:all;
+}
+</style>
+<p>Test passes if all two-digit numbers are <b>upright</b> in <b>horizontal</b> flow.
+<div id=container>
+    <div>66</div>
+    <div class=vrl><span class=tcy>66</span></div>
+    <div class=vrl><span class=tcy>66</span></div>
+</div>

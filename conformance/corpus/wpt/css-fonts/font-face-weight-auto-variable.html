@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-fonts/font-face-weight-auto-variable.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 设置锁定字体 var(--fl-font-latin)；@font-face Roboto 的 src 由 support/fonts/RobotoExtremo-VF.subset.ttf 换成锁定可变字体 NotoSerif.ttf（wght 100–900），参考页收归至 reference/。 -->
+<html lang="en">
+<meta charset="utf-8"/>
+<title>CSS Test: Support for font-weight:auto in @font-face</title>
+<link rel="match" href="reference/font-face-weight-auto-variable-ref.html">
+<meta name="fl-wpt-topics" content="css-fonts/font-face-descriptors">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<link rel="help" href="https://www.w3.org/TR/css-fonts-4/#font-prop-desc" />
+<meta name="assert" content="font-weight: auto applies automatic weight range for variable fonts in @font-face descriptor">
+<style>
+    @font-face {
+        font-family: "Roboto";
+        src: url("../../../fonts/files/NotoSerif.ttf") format('truetype');
+        font-display: swap;
+        font-style: normal;
+        font-weight: auto;
+    }
+    .weight50 {
+        font-family: "Roboto";
+        font-size: 3em;
+        font-weight: 50;
+    }
+    .weight100 {
+        font-family: "Roboto";
+        font-size: 3em;
+        font-weight: 100;
+    }
+    .weight400 {
+        font-family: "Roboto";
+        font-size: 3em;
+        font-weight: 400;
+    }
+    .weight900 {
+        font-family: "Roboto";
+        font-size: 3em;
+        font-weight: 900;
+    }
+    .weight990 {
+        font-family: "Roboto";
+        font-size: 3em;
+        font-weight: 990;
+    }
+</style>
+
+<p class="weight50">text</p>
+<p class="weight100">text</p>
+<p class="weight400">text</p>
+<p class="weight900">text</p>
+<p class="weight990">text</p>

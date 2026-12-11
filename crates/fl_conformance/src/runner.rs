@@ -2,6 +2,8 @@
 //!
 //! 工作流：
 //! 1. 扫描语料目录（`conformance/corpus/`）下的 `.html` 用例，解析 `<meta name="fl-features" content="...">`；
+//!    `wpt/` 是 L3 规范自测语料（测试页 vs 参考页，由 `corpus/wpt/verify_reftests.mjs` 校验），
+//!    不进 L1 ratchet，整目录扫描时跳过；
 //! 2. 根据用例所在目录（`smoke/<文字>/`、`features/<文字>/`、`fuzz/<文字>/`、`dict/<格式>/`）与声明的特性映射到
 //!    `ratchet.json` 格子键；文字用例只能落到本文字的格子，词典用例可落到本格式或已登记文字的格子，
 //!    映射不到任何格子的用例判失败；
@@ -211,7 +213,10 @@ fn registered_scripts(corpus_dir: &Path) -> Result<BTreeSet<String>, String> {
     Ok(file.scripts.into_keys().collect())
 }
 
-/// 递归扫描语料目录，返回按 `case_id` 排序的全部 `.html` 用例。
+/// 只走 L3 校验、不映射 ratchet 格子的语料子目录（整目录扫描时跳过）。
+const L3_ONLY_DIRS: [&str; 1] = ["wpt"];
+
+/// 递归扫描语料目录，返回按 `case_id` 排序的全部 `.html` 用例（跳过 [`L3_ONLY_DIRS`]）。
 pub fn discover_cases(corpus_dir: &Path) -> Result<Vec<CorpusCase>, String> {
     discover_cases_in(corpus_dir, &[])
 }
@@ -223,6 +228,8 @@ pub fn discover_cases_in(corpus_dir: &Path, scopes: &[PathBuf]) -> Result<Vec<Co
     let mut files: Vec<PathBuf> = Vec::new();
     if scopes.is_empty() {
         collect_html_files(corpus_dir, &mut files)?;
+        let l3_only: Vec<PathBuf> = L3_ONLY_DIRS.iter().map(|d| corpus_dir.join(d)).collect();
+        files.retain(|f| !l3_only.iter().any(|d| f.starts_with(d)));
     } else {
         let root = fs::canonicalize(corpus_dir)
             .map_err(|e| format!("读不到语料目录 {}：{e}", corpus_dir.display()))?;

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-writing-modes/text-combine-upright-layout-rules-001.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：移除 /fonts/ahem.css 外链，将 #container 字体替换为 var(--fl-font-ahem)，指导文字使用 var(--fl-font-latin)。 -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>CSS Writing Modes: Layout rules of text-combine-upright</title>
+<link rel="author" title="Masataka Yakura" href="https://google.com/+MasatakaYakura">
+<link rel="author" title="Koji Ishii" href="mailto:kojiishi@gmail.com">
+<link rel="help" href="http://www.w3.org/TR/css-writing-modes-3/#text-combine-layout">
+<link rel="match" href="reference/text-combine-upright-layout-rules-001-ref.html">
+<meta name="assert" content="Anything outside the 1em-composition does not affect layout.">
+<meta name="flags" content="ahem">
+<style>
+#container {
+  writing-mode: vertical-rl;
+  font-family: var(--fl-font-ahem); font-size: 50px; line-height: 1;
+}
+#container > div {
+  margin:.2em;
+}
+.tcy {
+  text-combine-upright: all;
+  color:transparent;
+}
+</style>
+<meta name="fl-features" content="japanese/vertical,japanese/tate-chu-yoko">
+<meta name="fl-ahem" content="true">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+</head>
+<body>
+<p>Test passes if there are 2 <strong>identical</strong> hollow squares.</p>
+<div id="container">
+  <div>AAA<br>A<span class="tcy">12345</span>A<br>AAA</div>
+  <div>AAA<br>A A<br>AAA</div>
+</div>
+</body>
+</html>

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-fonts/font-size-adjust-002.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：移除 /fonts/ahem.css 外链，将 div 字体替换为 var(--fl-font-ahem)，指导文字用 var(--fl-font-latin)，参考页收归至 reference/。 -->
+<meta charset="utf-8">
+<title>CSS Fonts Test: font-size-adjust - less than aspect value of font</title>
+<link rel="author" title="Intel" href="http://www.intel.com/">
+<link rel="author" title="Shiyou Tan" href="mailto:shiyoux.tan@intel.com">
+<link rel="help" title="3.6 Relative sizing: the font-size-adjust property" href="http://www.w3.org/TR/css-fonts-3/#font-size-adjust-prop">
+<link rel="match" href="reference/font-size-adjust-002-ref.html">
+<meta name="flags" content="Ahem">
+<meta name="assert" content="Test checks that the actual font size is less than the specified size when the value of font-size-adjust
+is less than the aspect value of font">
+<meta name="fl-wpt-topics" content="css-fonts/font-size-adjust">
+<meta name="fl-ahem" content="true">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<style>
+  div {
+    position: absolute;
+    font-family: var(--fl-font-ahem); font-size: 40px; line-height: 40px;
+    color: blue;
+  }
+  #test {
+    color: orange;
+    font-size-adjust: 0.2;
+  }
+</style>
+<body>
+  <p>Test passes if the size of the blue rectangle is greater than the orange rectangle.</p>
+  <div>FillerText</div>
+  <div id="test">FillerText</div>
+</body>

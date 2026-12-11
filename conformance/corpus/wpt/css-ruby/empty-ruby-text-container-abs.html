@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-ruby/empty-ruby-text-container-abs.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。 -->
+<meta charset="UTF-8">
+<title>Empty ruby text container</title>
+<link rel="author" title="Xidorn Quan" href="https://www.upsuper.org">
+<link rel="author" title="Florian Rivoal" href="https://florian.rivoal.net">
+<link rel="help" href="https://drafts.csswg.org/css-ruby-1/#ruby-layout">
+<link rel="match" href="reference/empty-ruby-text-container-abs-ref.html">
+<meta name="fl-features" content="japanese/ruby">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<style>
+a { position: absolute; }
+</style>
+<div style="font-size: 64px; line-height: 5">a<ruby><rb>b</rb><rtc><a>&nbsp;</a></rtc><rt>c</rt></ruby>d</div>

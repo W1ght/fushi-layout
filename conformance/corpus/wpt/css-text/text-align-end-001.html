@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-text/text-align/text-align-end-001.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：移除 /fonts/ahem.css 外链，将 .test/.ref 字体替换为 var(--fl-font-ahem)，指导文字用 var(--fl-font-latin)。 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>text-align: end, direction: rtl</title>
+<link rel='author' title='Richard Ishida' href='mailto:ishida@w3.org'>
+<link rel='help' href='https://drafts.csswg.org/css-text-3/#text-align-property'>
+<link rel="match" href="reference/text-align-end-ref-001.html">
+<meta name="assert" content="text-align:end aligns inline-level content to the end edge of the line box – ie. left when direction is horizontal, rtl.">
+<style type='text/css'>
+.test { text-align: end; direction: rtl; }
+.ref { text-align: left; }
+/* the CSS below is not part of the test */
+.test, .ref { border: 1px solid orange; margin: 20px; width: 300px; color: orange; font-family: var(--fl-font-ahem); font-size: 25px; line-height: 1; }
+</style>
+<meta name="fl-wpt-topics" content="css-text/text-align-direction">
+<meta name="fl-ahem" content="true">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+</head>
+<body>
+<div id='instructions'>Test passes if the shading in both orange boxes looks the same.</div>
+<div class="test">TESTI</div>
+<div class="ref">REFER</div>
+</body>
+</html>

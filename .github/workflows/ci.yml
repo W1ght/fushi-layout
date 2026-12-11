@@ -47,10 +47,23 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      - name: 参考端提取全部语料（含冒烟与词典；字体回退或外网请求即红）
+      # 参考答案以这里的 Linux Chrome 为准（docs/conformance.md「参考端」），版本写进日志便于追溯。
+      - run: google-chrome --version
+      - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
         run: node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)" conformance/corpus
+      - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
+        run: |
+          node --check conformance/fonts/fetch_fonts.mjs
+          node --check conformance/corpus/wpt/wpt_manifest.mjs
+          node --check conformance/corpus/wpt/verify_reftests.mjs
+          node --check conformance/corpus/wpt/check_upstream.mjs
+          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w360-h640-dpr2-f16-lhnormal
+          node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)" --viewport 800x600 --dpr 1 conformance/corpus/wpt
+          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal
+      # 失败时也上传截图，便于看差异图。
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: reference-smoke
+          name: reference-smoke-wpt
           path: conformance/out/reference
           retention-days: 14

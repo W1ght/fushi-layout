@@ -1,0 +1,12 @@
+<!doctype html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-text/word-break/reference/word-break-keep-all-005-ref.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 设置锁定字体 var(--fl-font-japanese) 以覆盖测试汉字与 U+3000 空格。 -->
+<meta charset=utf-8>
+<title>CSS-Text reference file</title>
+<link rel="author" title="Florian Rivoal" href="https://florian.rivoal.net">
+
+<link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-japanese); }
+</style>
+<p>This test passes if the four characters below are arranged in a two-by-two square.
+<div>字字<br>字字</div>

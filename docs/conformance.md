@@ -50,6 +50,19 @@
 
 **确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。
 
+**参考答案以 CI 为准**：`reference` job（`ubuntu-latest` + `google-chrome` stable，`--headless=new`）产出的才是参考答案。Chromium 的字体后端随平台而变（Linux FreeType / Windows DirectWrite / macOS CoreText），同一锁定字体的字形前进宽度在 LayoutUnit（1/64 px）精度上不一致：例如 1000 upem 字体在 Linux 上经 FreeType 16.16 定点缩放，Ahem 20px 的 `1ch` 是 19.984375px、Noto Sans JP 16px 的全角宽在盒尺寸上取整为 16.015625px，而 Windows 上都是整数。所以本地 Windows / macOS（含 Playwright 的 `chrome-headless-shell`）跑出的 L1 / L3 结果只作参考，与 CI 不一致时以 CI 为准；要在本地复现 CI，用 Linux 上的 `google-chrome` 或 `chrome-headless-shell`（两者在这一点上表现相同）。
+
+### 参考端已知失败
+
+L3 要求同一引擎把 WPT 测试页和参考页画成像素全等。若 CI 参考端本身做不到（不是改编错误，而是 Chromium 在本仓库参考配置下的行为与规范不符），在 [wpt.toml](../conformance/corpus/wpt/wpt.toml) 该用例上登记 `reference_known_failure`（失败的 variant 列表）与 `reference_known_failure_reason`（机制、证据、wpt.fyi 上游结果）。`verify_reftests.mjs` 对这些 variant 断言「仍失败」：一旦像素全等就报红，提示删掉标记；截图缺失等「没比成」仍按失败处理。登记不得用来掩盖改编错误，也不放宽任何比对；每条登记由 Maintainer 裁定是否保留。
+
+| 用例 | 失败 variant | 机制 | wpt.fyi（Chrome 159.0.8154.59 linux） | 裁定 |
+|---|---|---|---|---|
+| `css-writing-modes/available-size-001` | `w360-h640-dpr2`、`w800-h600-dpr1` | Ahem 20px 的 `1ch` 在 Linux 上为 19.984375px；参考页 `border-top: 1ch` 按边框宽度向下取整为 19px，测试页 `padding: 1ch` 不取整，绿块错开 1 CSS px | PASS（上游用系统 `monospace`、800x600@1） | 保留，W1ght，2026-12-11 |
+| `css-text-decor/text-emphasis-position-property-001` | `w360-h640-dpr2` | Noto Sans JP 16px 全角宽在 Linux 上略大于 16px；参考页每个 ruby 基底盒宽上取整为 16.015625px 并逐字累积，测试页同一文本串内为整 16px，末字及其圈点在 dpr2 下亚像素错位、抗锯齿不同 | PASS（800x600@1，本仓库同 variant 也通过） | 保留，W1ght，2026-12-11 |
+
+两条同属一个机制：Linux 参考端字形前进宽度的定点误差经 LayoutUnit 取整后，在测试页与参考页走了不同的取整路径。wpt.fyi 上游通过不构成「上游本就失败」的依据，失败只在本仓库的参考配置（锁定 1000 upem 字体、`--font-render-hinting=none`、dpr2）下出现，因此登记为参考端已知失败而非删用例或改参考页。
+
 第二参考端（WebKit，经 Playwright WebKit 或 WPE）待接入；两端不一致的点按 [GOVERNANCE.md](../GOVERNANCE.md) 的仲裁顺序登记进 `conformance/divergences.toml`。
 
 ## 锁定字体
@@ -65,7 +78,7 @@
 | 目录 | 内容 |
 |---|---|
 | `corpus/smoke/<文字>/` | 每个 T0 文字的冒烟用例（覆盖守卫要求至少一个） |
-| `corpus/wpt/` | 从 WPT 引入的 css-writing-modes / css-ruby / css-text / css-text-decor / css-fonts 子集（待接入） |
+| `corpus/wpt/` | 从 WPT 固定提交引入的 css-writing-modes / css-ruby / css-text / css-text-decor / css-fonts 子集（见 [wpt.toml](../conformance/corpus/wpt/wpt.toml)，含锁定 `Ahem.ttf` 与 L3 像素校验脚本 `verify_reftests.mjs`） |
 | `corpus/dict/<格式>/` | 词典条目冒烟用例（MDX / Yomitan / DSL / StarDict，原创内容，含带脚本的 MDX 条目）；真实词典只在本机对照，见 [dictionaries.md](dictionaries.md) |
 | `corpus/fuzz/` | 按 CSS 子集随机生成的用例，失败的自动 delta 缩减后收进来：`fl-conformance fuzz run <工作目录> --engine-cmd <模板>` 串起「生成 → 参考端 `extract.mjs` 与被测端成对提取比对 → 失败自动缩减 → 按内容重推 `fl-features` 归档到 `corpus/fuzz/<文字>/`」；退出码约定见 `crates/fl_conformance/src/fuzz_run.rs` 与 `pair_run.rs` |
 

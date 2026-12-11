@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-text/word-break/reference/word-break-keep-all-ref-000.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：将 sans-serif 通用族替换为锁定字体 var(--fl-font-latin)。 -->
+<html  lang="en" >
+<head>
+<meta charset="utf-8">
+<title>word-break: keep-all, latin</title>
+<link rel='author' title='Richard Ishida' href='mailto:ishida@w3.org'>
+<style type='text/css'>
+.test > div { word-break: keep-all; width: 1ch; }
+/* the CSS below is not part of the test */
+.test, .ref { float: left; border: 1px solid orange;  margin: 20px;  padding: 10px; width: 7em; font-family: var(--fl-font-latin); font-size: 36px; line-height: 1; }
+.ref > div { white-space: nowrap; }
+</style>
+<link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+</head>
+<body>
+<div id='instructions'>Test passes if the two orange boxes are the same.</div>
+<div class="ref" lang="en"><div>He<br/>said,<br/>“The<br/>ticket<br/>(round<br/>trip)<br/>is<br/>$1,250.50.”</div></div>
+<div class="ref" lang="en"><div>He<br/>said,<br/>“The<br/>ticket<br/>(round<br/>trip)<br/>is<br/>$1,250.50.”</div></div>
+</body>
+</html>

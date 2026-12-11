@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-text-decor/line-through-vertical.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：将 Times 系统字体替换为锁定字体 var(--fl-font-japanese)。 -->
+<link rel="help" href="https://www.w3.org/TR/css-text-decor-3/#text-decoration-line-property">
+<link rel="help" href="https://www.w3.org/TR/css-writing-modes-3/#propdef-writing-mode">
+<link rel="match" href="reference/line-through-vertical-ref.html">
+<meta name="fl-features" content="japanese/vertical,latin/text-decoration">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-japanese); }
+</style>
+<style>
+div {
+  writing-mode: vertical-rl;
+  text-decoration: line-through;
+  font-family: var(--fl-font-japanese);
+  font-size: 50px;
+}
+</style>
+<div>
+  <span lang="ja">ABC</span>
+  <span lang="en">ABC</span>
+</div>

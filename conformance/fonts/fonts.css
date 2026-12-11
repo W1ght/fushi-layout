@@ -8,6 +8,7 @@
 @font-face { font-family: "FL Noto Sans SC"; src: url("files/NotoSansSC.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans HK"; src: url("files/NotoSansHK.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans KR"; src: url("files/NotoSansKR.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Ahem"; src: url("files/Ahem.ttf"); }
 
 :root {
   --fl-font-latin: "FL Noto Serif";
@@ -18,4 +19,5 @@
   --fl-font-han-simplified: "FL Noto Sans SC", "FL Noto Serif";
   --fl-font-han-traditional: "FL Noto Sans HK", "FL Noto Serif";
   --fl-font-hangul: "FL Noto Sans KR", "FL Noto Sans JP", "FL Noto Serif";
+  --fl-font-ahem: "FL Ahem";
 }

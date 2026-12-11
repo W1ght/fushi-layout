@@ -1,0 +1,508 @@
+# WPT reftest 子集清单（L3 规范自测基础）。
+# 每个条目都来自固定提交的上游 WPT，只做路径相对化、锁定字体/Ahem 替换与元数据标注。
+#
+# 标注分两类（守卫：crates/fl_conformance/tests/wpt_tests.rs）：
+# - features：scripts.toml 已登记的「文字/特性」键，计入 T0 格子，只标用例真实测到的；
+# - wpt_topics：WPT 专用的 CSS 机制标签，不计入 T0 格子，只能取自下方 [topics]，
+#   且不得与 scripts.toml 的键重名。两者至少有一个非空。
+# reference_known_failure（可选）：参考端（CI 的 Linux Chromium）在这些 variant 上本身渲染不出
+#   测试页 == 参考页，必须同时写 reference_known_failure_reason（机制 + wpt.fyi 结果）。
+#   verify_reftests.mjs 断言它们「仍失败」，转为通过即红、提示删掉标记；
+#   登记与裁定见 docs/conformance.md「参考端已知失败」。不得用它掩盖改编错误。
+# upstream_*_sha256 是上游固定提交原始文件的 sha256；在线比对：
+#   node conformance/corpus/wpt/check_upstream.mjs
+
+[upstream]
+repo = "https://github.com/web-platform-tests/wpt"
+commit = "ad629d27cb65939098a0f994681e44c0c07f28d2"
+date = "2026-12-11"
+license = "BSD-3-Clause"
+suites = ["css-writing-modes", "css-ruby", "css-text", "css-text-decor", "css-fonts"]
+
+[topics]
+"css-fonts/font-face-descriptors" = "@font-face 描述符（unicode-range、font-weight: auto 等）的字体选择"
+"css-fonts/font-kerning" = "font-kerning 属性"
+"css-fonts/font-size-adjust" = "font-size-adjust 按 x 高度缩放字号"
+"css-fonts/font-size-zero" = "font-size: 0 的行高与固有尺寸贡献"
+"css-ruby/bidi" = "RTL 中 ruby 注音的位置"
+"css-ruby/floats" = "ruby 与浮动共存时的定位"
+"css-text/text-align-direction" = "text-align: start / end 随 direction 解析"
+"css-writing-modes/abspos-writing-mode" = "跨书写模式的绝对定位偏移（含 padding / border）"
+
+[[cases]]
+id = "wpt/css-writing-modes/text-combine-upright-layout-rules-001"
+suite = "css-writing-modes"
+test = "css-writing-modes/text-combine-upright-layout-rules-001.html"
+reference = "css-writing-modes/reference/text-combine-upright-layout-rules-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-writing-modes/text-combine-upright-layout-rules-001.html"
+upstream_test_sha256 = "f12349d2e582532d77b7cb11a5e8344d1af3f4b8b2045092cd4c8f739d743d55"
+upstream_reference = "css/css-writing-modes/reference/text-combine-upright-layout-rules-001-ref.html"
+upstream_reference_sha256 = "703c93464a04b1e7da688d7188881ee956c96fec121cd5755c0962587560c753"
+ahem = true
+features = ["japanese/vertical", "japanese/tate-chu-yoko"]
+adaptation = "移除 /fonts/ahem.css 外链，将 #container 字体替换为 var(--fl-font-ahem)，指导文字使用 var(--fl-font-latin)。"
+
+[[cases]]
+id = "wpt/css-writing-modes/text-combine-upright-inherit-all-001"
+suite = "css-writing-modes"
+test = "css-writing-modes/text-combine-upright-inherit-all-001.html"
+reference = "css-writing-modes/reference/text-combine-upright-inherit-all-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-writing-modes/text-combine-upright-inherit-all-001.html"
+upstream_test_sha256 = "7bb75004ca611450e19b6bd12b269480748289df47aa560155c49dff79ffb625"
+upstream_reference = "css/css-writing-modes/reference/text-combine-upright-inherit-all-001.html"
+upstream_reference_sha256 = "033d6379f497cab0eeaa6d0aee6af088d37f5c347e6b8e37f4e691e101067596"
+ahem = false
+features = ["japanese/vertical", "japanese/tate-chu-yoko"]
+adaptation = "为 html/body 显式设置锁定字体 var(--fl-font-japanese)，相对化 match 参考路径。"
+
+[[cases]]
+id = "wpt/css-writing-modes/text-orientation-020"
+suite = "css-writing-modes"
+test = "css-writing-modes/text-orientation-020.html"
+reference = "css-writing-modes/reference/text-orientation-020-ref.html"
+match_type = "match"
+upstream_test = "css/css-writing-modes/text-orientation-020.html"
+upstream_test_sha256 = "fd7d71679906e369af97bd3cbb4658bd81facf7cbd4e4ae65abb80e0bb1949af"
+upstream_reference = "css/css-writing-modes/reference/text-orientation-020-ref.html"
+upstream_reference_sha256 = "4a1aae4964a4f298b512f2ee294d310351bc5e320164ddae775330c26defbc45"
+ahem = false
+features = ["japanese/vertical"]
+adaptation = "为 html/body 显式设置锁定字体 var(--fl-font-japanese)，覆盖中日英混排与 ::marker 列表标记。"
+
+[[cases]]
+id = "wpt/css-writing-modes/writing-mode-horizontal-001l"
+suite = "css-writing-modes"
+test = "css-writing-modes/writing-mode-horizontal-001l.html"
+reference = "css-writing-modes/reference/writing-mode-horizontal-001l-ref.html"
+match_type = "match"
+upstream_test = "css/css-writing-modes/writing-mode-horizontal-001l.html"
+upstream_test_sha256 = "00bba974b547dd7033eb7a929071593475c7afdcd4331036f6d5db19e70e31c2"
+upstream_reference = "css/css-writing-modes/reference/writing-mode-horizontal-001l-ref.html"
+upstream_reference_sha256 = "2f29ea5357d092806df1d95cb6088921822a34933f7083ce077ed56ee4b4c098"
+ahem = false
+features = ["japanese/horizontal", "japanese/tate-chu-yoko"]
+adaptation = "为 html/body 显式设置锁定字体 var(--fl-font-japanese)。"
+
+[[cases]]
+id = "wpt/css-writing-modes/available-size-001"
+suite = "css-writing-modes"
+test = "css-writing-modes/available-size-001.html"
+reference = "css-writing-modes/reference/available-size-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-writing-modes/available-size-001.html"
+upstream_test_sha256 = "035b3e93b1ad2820ff9b2a093b959201304918a3641fea2a5d1455608ae18b33"
+upstream_reference = "css/css-writing-modes/reference/available-size-001-ref.html"
+upstream_reference_sha256 = "8445c25522e5f941ce17cd1fec76c74160b6141c095fe45bf21afa183bf44443"
+ahem = true
+features = ["japanese/vertical"]
+adaptation = "将用于 ch 单位度量的 monospace 通用族替换为等宽方块字体 var(--fl-font-ahem)，指导文字使用 var(--fl-font-latin)。"
+reference_known_failure = ["w360-h640-dpr2-f16-lhnormal", "w800-h600-dpr1-f16-lhnormal"]
+reference_known_failure_reason = "Linux 参考端（FreeType）对 1000 upem 字体的 16.16 定点缩放使 Ahem 20px 的 1ch 算成 19.984375px（规范值 20px）；参考页 border-top: 1ch 按边框宽度向下取整为 19px，测试页 padding: 1ch 保留 19.984375px，绿块错开 1 CSS px。wpt.fyi 上游 Chrome 159.0.8154.59 linux 为 PASS（系统 monospace 字体、800x600@1，ch 取整路径不同），不构成上游失败依据；已裁定保留（W1ght，2026-12-11）。"
+
+[[cases]]
+id = "wpt/css-writing-modes/abs-pos-vlr-padding-001"
+suite = "css-writing-modes"
+test = "css-writing-modes/abs-pos-vlr-padding-001.html"
+reference = "css-writing-modes/reference/abs-pos-vlr-padding-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-writing-modes/abs-pos-vlr-padding-001.html"
+upstream_test_sha256 = "6e845a3e54f6ca5e3def20b46d84b560445d0d44455ced06b128581371f39f6f"
+upstream_reference = "css/css-writing-modes/abs-pos-vlr-padding-001-ref.html"
+upstream_reference_sha256 = "13c6e341bbecf7ad2fed8017410657bcc83f369012e1b744c6136d37b518ec9a"
+ahem = false
+features = []
+wpt_topics = ["css-writing-modes/abspos-writing-mode"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-writing-modes/abs-pos-border-offset-001"
+suite = "css-writing-modes"
+test = "css-writing-modes/abs-pos-border-offset-001.html"
+reference = "css-writing-modes/reference/abs-pos-border-offset-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-writing-modes/abs-pos-border-offset-001.html"
+upstream_test_sha256 = "d94be90cb81396c37467510fe4d35481197364c59982174d1f9714c1e0026821"
+upstream_reference = "css/css-writing-modes/abs-pos-border-offset-001-ref.html"
+upstream_reference_sha256 = "85d0a88b6fde77518c4c2ac386c0d585364579296017179039e063632e07b963"
+ahem = false
+features = []
+wpt_topics = ["css-writing-modes/abspos-writing-mode"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-ruby/ruby-align-001"
+suite = "css-ruby"
+test = "css-ruby/ruby-align-001.html"
+reference = "css-ruby/reference/ruby-align-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-ruby/ruby-align-001.html"
+upstream_test_sha256 = "e994df90e249995f331656f216004007978c1a64b44fede62882d10e6f0d5616"
+upstream_reference = "css/css-ruby/ruby-align-001-ref.html"
+upstream_reference_sha256 = "9ad39d87fdeaf046280d22958c3c4e8e7dfbdd6cda644a0433dce5326e0e688b"
+ahem = true
+features = ["japanese/ruby"]
+adaptation = "移除 /fonts/ahem.css 外链并内联 support/ruby-common.css，将 body 字体替换为 var(--fl-font-ahem)。"
+
+[[cases]]
+id = "wpt/css-ruby/ruby-align-002"
+suite = "css-ruby"
+test = "css-ruby/ruby-align-002.html"
+reference = "css-ruby/reference/ruby-align-002-ref.html"
+match_type = "match"
+upstream_test = "css/css-ruby/ruby-align-002.html"
+upstream_test_sha256 = "4b482791b56b17ea6a3f2fa301ebd97a43adbb09c62d9e41d8a93cdde0f5f035"
+upstream_reference = "css/css-ruby/ruby-align-002-ref.html"
+upstream_reference_sha256 = "7a62325a243f43952928899b4ad08f5d7c33326d9bdd653e60e9ffc0586f3e67"
+ahem = true
+features = ["japanese/ruby"]
+adaptation = "移除 /fonts/ahem.css 外链并内联 support/ruby-common.css，将 body 字体替换为 var(--fl-font-ahem)。"
+
+[[cases]]
+id = "wpt/css-ruby/collapse-trailing-whitespace"
+suite = "css-ruby"
+test = "css-ruby/collapse-trailing-whitespace.html"
+reference = "css-ruby/reference/collapse-trailing-whitespace-ref.html"
+match_type = "match"
+upstream_test = "css/css-ruby/collapse-trailing-whitespace.html"
+upstream_test_sha256 = "00f407c9d39d189eb5b829d2ad4a6975c5e089e7cf4bcd5675bba9107e61c51b"
+upstream_reference = "css/css-ruby/collapse-trailing-whitespace-ref.html"
+upstream_reference_sha256 = "98ea13fba5ce02a3712b7baa4befc9347bb192624c869d61df616528d7142fed"
+ahem = true
+features = ["japanese/ruby"]
+adaptation = "移除 /fonts/ahem.css 外链，将 p 字体替换为 var(--fl-font-ahem)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-ruby/empty-ruby-text-container"
+suite = "css-ruby"
+test = "css-ruby/empty-ruby-text-container.html"
+reference = "css-ruby/reference/empty-ruby-text-container-ref.html"
+match_type = "match"
+upstream_test = "css/css-ruby/empty-ruby-text-container.html"
+upstream_test_sha256 = "81826d970450867ee9d48e4f3de270ad6892f3cf20a2fcd70bf5e6e6ab789266"
+upstream_reference = "css/css-ruby/empty-ruby-text-container-ref.html"
+upstream_reference_sha256 = "315f2cb94324046afd5675967cf11e5744c98a265b88dc5c35933f8a74aa358c"
+ahem = false
+features = ["japanese/ruby"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-ruby/empty-ruby-text-container-abs"
+suite = "css-ruby"
+test = "css-ruby/empty-ruby-text-container-abs.html"
+reference = "css-ruby/reference/empty-ruby-text-container-abs-ref.html"
+match_type = "match"
+upstream_test = "css/css-ruby/empty-ruby-text-container-abs.html"
+upstream_test_sha256 = "1355da903106a727b25ed6125e519662957f33961d68f79f4b6e174643fa7922"
+upstream_reference = "css/css-ruby/empty-ruby-text-container-ref.html"
+upstream_reference_sha256 = "315f2cb94324046afd5675967cf11e5744c98a265b88dc5c35933f8a74aa358c"
+ahem = false
+features = ["japanese/ruby"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-ruby/ruby-with-floats-001"
+suite = "css-ruby"
+test = "css-ruby/ruby-with-floats-001.html"
+reference = "css-ruby/reference/ruby-with-floats-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-ruby/ruby-with-floats-001.html"
+upstream_test_sha256 = "61baf73ac1a0060f6354948fc0d5d0045072742edc80841b446460836f6ecd3d"
+upstream_reference = "css/css-ruby/ruby-with-floats-001-ref.html"
+upstream_reference_sha256 = "9ec3f8b5f069e911e172c30243a03d4eab21b9637dafaebafb87226164f2d5b7"
+ahem = false
+features = ["japanese/ruby"]
+wpt_topics = ["css-ruby/floats"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-ruby/ruby-bidi-001"
+suite = "css-ruby"
+test = "css-ruby/ruby-bidi-001.html"
+reference = "css-ruby/reference/ruby-bidi-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-ruby/ruby-bidi-001.html"
+upstream_test_sha256 = "7f6382cc77b5d72bf1a653d1c01f240209b947ba335f25069ec37fd554beb877"
+upstream_reference = "css/css-ruby/ruby-bidi-001-ref.html"
+upstream_reference_sha256 = "5a063742c9a4676f4296218a3eb7c771535ff7c41d817dc7f0b306976aaab6ac"
+ahem = false
+features = ["japanese/ruby"]
+wpt_topics = ["css-ruby/bidi"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-text/word-break-keep-all-000"
+suite = "css-text"
+test = "css-text/word-break-keep-all-000.html"
+reference = "css-text/reference/word-break-keep-all-ref-000.html"
+match_type = "match"
+upstream_test = "css/css-text/word-break/word-break-keep-all-000.html"
+upstream_test_sha256 = "9a92492ecef15d51a1322ba64d50cff653286709e1d69092d19f40e5eb0c1570"
+upstream_reference = "css/css-text/word-break/reference/word-break-keep-all-ref-000.html"
+upstream_reference_sha256 = "d10a99d1189b1ab42d3cdc33e35e38583a809f9484b6bd22404ca3fbe8941c11"
+ahem = false
+features = ["latin/line-break"]
+adaptation = "将 sans-serif 通用族替换为锁定字体 var(--fl-font-latin)。"
+
+[[cases]]
+id = "wpt/css-text/word-break-keep-all-005"
+suite = "css-text"
+test = "css-text/word-break-keep-all-005.html"
+reference = "css-text/reference/word-break-keep-all-005-ref.html"
+match_type = "match"
+upstream_test = "css/css-text/word-break/word-break-keep-all-005.html"
+upstream_test_sha256 = "c0139ebe9e87c566df822c1d0091e051378e0cd44002ecb265518d1deb03e85f"
+upstream_reference = "css/css-text/word-break/reference/word-break-keep-all-005-ref.html"
+upstream_reference_sha256 = "32d3329423ac81e9d87d66bc16e59f29201ff5f433c00c8f68a63c58dae3cd83"
+ahem = false
+features = ["japanese/kinsoku", "han-simplified/kinsoku"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-japanese) 以覆盖测试汉字与 U+3000 空格。"
+
+[[cases]]
+id = "wpt/css-text/text-align-end-001"
+suite = "css-text"
+test = "css-text/text-align-end-001.html"
+reference = "css-text/reference/text-align-end-ref-001.html"
+match_type = "match"
+upstream_test = "css/css-text/text-align/text-align-end-001.html"
+upstream_test_sha256 = "d613fbdd2c26aee16bc2139900e7fb298325ba11dc7d565bdbb63daeafdcaba5"
+upstream_reference = "css/css-text/text-align/reference/text-align-end-ref-001.html"
+upstream_reference_sha256 = "145e9017c61afcccc9e811ca893c39f89833e7c49998ed2eca0595b07536a7c5"
+ahem = true
+features = []
+wpt_topics = ["css-text/text-align-direction"]
+adaptation = "移除 /fonts/ahem.css 外链，将 .test/.ref 字体替换为 var(--fl-font-ahem)，指导文字用 var(--fl-font-latin)。"
+
+[[cases]]
+id = "wpt/css-text/hyphens-none-011"
+suite = "css-text"
+test = "css-text/hyphens-none-011.html"
+reference = "css-text/reference/hyphens-manual-010-ref.html"
+match_type = "match"
+upstream_test = "css/css-text/hyphens/hyphens-none-011.html"
+upstream_test_sha256 = "1d90ea9a6c8d95edf86ac95e2a38f05bd0929f68aa66952be92303560124df13"
+upstream_reference = "css/css-text/hyphens/reference/hyphens-manual-010-ref.html"
+upstream_reference_sha256 = "0606e4220a4b3b33291bd7f229c2ecdd1276fc19ce976b883aa696045dd5dd76"
+ahem = true
+features = ["latin/hyphens"]
+adaptation = "将 div 的 monospace 通用族替换为锁定 Ahem（var(--fl-font-ahem)，每个字形 1em 方块，'0' 宽度即 1ch，保持上游等宽 + ch 的断行语义），指导文字用 var(--fl-font-latin)。"
+
+[[cases]]
+id = "wpt/css-text/hyphens-none-012"
+suite = "css-text"
+test = "css-text/hyphens-none-012.html"
+reference = "css-text/reference/hyphens-auto-010M-ref.html"
+match_type = "match"
+upstream_test = "css/css-text/hyphens/hyphens-none-012.html"
+upstream_test_sha256 = "96ac9d6266bb4bd6df2446296a764a006467b041959dfc4016bc34d1131ce343"
+upstream_reference = "css/css-text/hyphens/reference/hyphens-auto-010M-ref.html"
+upstream_reference_sha256 = "cc3694cac525bcf995f446dfd750a9315cfa16d3cc31d116e5009aaec0e5f8bb"
+ahem = true
+features = ["latin/hyphens"]
+adaptation = "将 div 的 monospace 通用族替换为锁定 Ahem（var(--fl-font-ahem)，每个字形 1em 方块，'0' 宽度即 1ch，保持上游等宽 + ch 的断行语义），指导文字用 var(--fl-font-latin)。"
+
+[[cases]]
+id = "wpt/css-text/text-transform-capitalize-033"
+suite = "css-text"
+test = "css-text/text-transform-capitalize-033.html"
+reference = "css-text/reference/text-transform-capitalize-033-ref.html"
+match_type = "match"
+upstream_test = "css/css-text/text-transform/text-transform-capitalize-033.html"
+upstream_test_sha256 = "26803d75a3baeb8d24a31cd55058d6f39eda36f769d84e30b08e3130ca489922"
+upstream_reference = "css/css-text/text-transform/text-transform-capitalize-033-ref.html"
+upstream_reference_sha256 = "fd8b79ab58bc00866b0ed152a81502c5a74feff2b1a807f6f8c62eec36ca85f6"
+ahem = false
+features = ["latin/text-transform"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-text/word-break-break-word-overflow-wrap-interactions"
+suite = "css-text"
+test = "css-text/word-break-break-word-overflow-wrap-interactions.html"
+reference = "css-text/reference/word-break-break-word-overflow-wrap-interactions-ref.html"
+match_type = "match"
+upstream_test = "css/css-text/word-break/word-break-break-word-overflow-wrap-interactions.html"
+upstream_test_sha256 = "36fa94d21c906ae011794656819539ba70308fa77d5a301c9a7c4b4acdd552eb"
+upstream_reference = "css/css-text/word-break/word-break-break-word-overflow-wrap-interactions-ref.html"
+upstream_reference_sha256 = "9e8d84938877f3a77a02289b6b1837ee24a6c4bdb0ed2269422ace4a83a9f680"
+ahem = false
+features = ["latin/line-break"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-text-decor/line-through-vertical"
+suite = "css-text-decor"
+test = "css-text-decor/line-through-vertical.html"
+reference = "css-text-decor/reference/line-through-vertical-ref.html"
+match_type = "match"
+upstream_test = "css/css-text-decor/line-through-vertical.html"
+upstream_test_sha256 = "6dd51abe8b55c35cbe68f505860642f625fbd7c3199afa38bb59ed2837083648"
+upstream_reference = "css/css-text-decor/reference/line-through-vertical-ref.html"
+upstream_reference_sha256 = "2dfbba1ef5b760ab4113cbc85b0814e40e3c11f3f172891732df9773876f462d"
+ahem = false
+features = ["japanese/vertical", "latin/text-decoration"]
+adaptation = "将 Times 系统字体替换为锁定字体 var(--fl-font-japanese)。"
+
+[[cases]]
+id = "wpt/css-text-decor/ruby-text-decoration-01"
+suite = "css-text-decor"
+test = "css-text-decor/ruby-text-decoration-01.html"
+reference = "css-text-decor/reference/ruby-text-decoration-01-ref.html"
+match_type = "match"
+upstream_test = "css/css-text-decor/ruby-text-decoration-01.html"
+upstream_test_sha256 = "f3ae817d520e2d02fe69d52d3011a7359a83fc4ec1c7e58ae921882da34d70e5"
+upstream_reference = "css/css-text-decor/reference/ruby-text-decoration-01-ref.html"
+upstream_reference_sha256 = "8a9ca66bc71ba40498c4015ece64d423d72f0d9ced59cbf4b4b142ea46d96674"
+ahem = false
+features = ["japanese/ruby", "latin/text-decoration"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-japanese)。"
+
+[[cases]]
+id = "wpt/css-text-decor/text-decoration-line"
+suite = "css-text-decor"
+test = "css-text-decor/text-decoration-line.html"
+reference = "css-text-decor/reference/text-decoration-line-ref.html"
+match_type = "match"
+upstream_test = "css/css-text-decor/text-decoration-line.html"
+upstream_test_sha256 = "ab0e06d08ff21c24972ce533721b7c4aa145ee283d6902d5731e6074847e174f"
+upstream_reference = "css/css-text-decor/reference/text-decoration-line-ref.html"
+upstream_reference_sha256 = "9bcadcda9d5a7854fffeda4e59b44195f51db098f156018c8a807877010a5216"
+ahem = false
+features = ["latin/text-decoration"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)。上游测试页与参考页均无 DOCTYPE（怪异模式），保持不加，来源注释放在首行不改变渲染模式。"
+
+[[cases]]
+id = "wpt/css-text-decor/text-emphasis-position-property-001"
+suite = "css-text-decor"
+test = "css-text-decor/text-emphasis-position-property-001.html"
+reference = "css-text-decor/reference/text-emphasis-position-property-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-text-decor/text-emphasis-position-property-001.html"
+upstream_test_sha256 = "d1389011e979c6914f24ad35fccadef12ec19fbc2b59c79310255012dbe16a4d"
+upstream_reference = "css/css-text-decor/text-emphasis-position-property-001-ref.html"
+upstream_reference_sha256 = "d1432987ef5c89926bfac49e9f60e5c3ecc6db10f913ae6798b5a9a8fde51909"
+ahem = false
+features = ["japanese/emphasis-marks"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-japanese)，参考页收归至 reference/。"
+reference_known_failure = ["w360-h640-dpr2-f16-lhnormal"]
+reference_known_failure_reason = "Linux 参考端（FreeType）对 1000 upem 字体的 16.16 定点缩放使 Noto Sans JP 16px 的全角前进宽度算成略大于 16px；参考页每个 ruby 基底盒宽向上取整到 16.015625px 并逐字累积，测试页同一文本串内为整 16px 前进，末字「ト」及其圈点在 dpr2 下错开亚像素、抗锯齿不同。800x600@1 下两者相等。wpt.fyi 上游 Chrome 159.0.8154.59 linux 为 PASS（800x600@1），不构成上游失败依据；已裁定保留（W1ght，2026-12-11）。"
+
+[[cases]]
+id = "wpt/css-text-decor/text-emphasis-style-property-001"
+suite = "css-text-decor"
+test = "css-text-decor/text-emphasis-style-property-001.html"
+reference = "css-text-decor/reference/text-emphasis-style-property-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-text-decor/text-emphasis-style-property-001.html"
+upstream_test_sha256 = "0b42309d66671e014e01c1d46820dad298c3ec190a20b5948fd017c7156e6513"
+upstream_reference = "css/css-text-decor/text-emphasis-style-property-001-ref.html"
+upstream_reference_sha256 = "e188aa062a44bbcedfc95c0e3fd86383ed4efca43f0fc0a4f435492b5db489e0"
+ahem = false
+features = ["japanese/emphasis-marks"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-japanese)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-fonts/font-kerning-01"
+suite = "css-fonts"
+test = "css-fonts/font-kerning-01.html"
+reference = "css-fonts/reference/font-kerning-01-ref.html"
+match_type = "match"
+upstream_test = "css/css-fonts/font-kerning-01.html"
+upstream_test_sha256 = "d00a5af8dbe0c0cabda9fb07863705ff7636be931a5569ca5b641621cf6a9b3f"
+upstream_reference = "css/css-fonts/font-kerning-01-ref.html"
+upstream_reference_sha256 = "c43d90211aece34926fdde798502ad6f7b186e91571d356a34f27d803cb8ff0c"
+ahem = false
+features = []
+wpt_topics = ["css-fonts/font-kerning"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-fonts/font-size-adjust-001"
+suite = "css-fonts"
+test = "css-fonts/font-size-adjust-001.html"
+reference = "css-fonts/reference/font-size-adjust-001-ref.html"
+match_type = "match"
+upstream_test = "css/css-fonts/font-size-adjust-001.html"
+upstream_test_sha256 = "18c65160774308033c07892b885d13f7ba0cc0f47359eafec52739781d9a1ffb"
+upstream_reference = "css/css-fonts/font-size-adjust-001-ref.html"
+upstream_reference_sha256 = "5ba8779298752a6323498ab141709efd7e62b9804a4582e6c626f6eda0eb0aa3"
+ahem = true
+features = []
+wpt_topics = ["css-fonts/font-size-adjust"]
+adaptation = "移除 /fonts/ahem.css 外链，将 div 字体替换为 var(--fl-font-ahem)，指导文字用 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-fonts/font-size-adjust-002"
+suite = "css-fonts"
+test = "css-fonts/font-size-adjust-002.html"
+reference = "css-fonts/reference/font-size-adjust-002-ref.html"
+match_type = "match"
+upstream_test = "css/css-fonts/font-size-adjust-002.html"
+upstream_test_sha256 = "256f9d96ebf18c972e77f0eacdbfa1833295481e08e2bcacc0572cf2b955a85d"
+upstream_reference = "css/css-fonts/font-size-adjust-002-ref.html"
+upstream_reference_sha256 = "300a659577782ecb6892d482e72d2521380ad9fe860aed77ac13964a59153a94"
+ahem = true
+features = []
+wpt_topics = ["css-fonts/font-size-adjust"]
+adaptation = "移除 /fonts/ahem.css 外链，将 div 字体替换为 var(--fl-font-ahem)，指导文字用 var(--fl-font-latin)，参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-fonts/font-size-zero-1"
+suite = "css-fonts"
+test = "css-fonts/font-size-zero-1.html"
+reference = "css-fonts/reference/font-size-zero-1-ref.html"
+match_type = "match"
+upstream_test = "css/css-fonts/font-size-zero-1.html"
+upstream_test_sha256 = "d959c06c6dc468ae06b392693b18bfb48ad178f2f06ab97c618890ce031b5915"
+upstream_reference = "css/css-fonts/font-size-zero-1-ref.html"
+upstream_reference_sha256 = "fb1bd4ec80eb591ea145888318009715cfc777475adae7b1cfd4f0977a14fdee"
+ahem = false
+features = []
+wpt_topics = ["css-fonts/font-size-zero"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，移除参考页 mismatch 链接并收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-fonts/font-size-zero-3"
+suite = "css-fonts"
+test = "css-fonts/font-size-zero-3.html"
+reference = "css-fonts/reference/ref-filled-green-200px-square.html"
+match_type = "match"
+upstream_test = "css/css-fonts/font-size-zero-3.html"
+upstream_test_sha256 = "3e71373b446468ef3ca750627f66eddf04e919fe5e54193ddec8c1717090aac1"
+upstream_reference = "css/reference/ref-filled-green-200px-square.html"
+upstream_reference_sha256 = "6a0bda50a3e358356fcf79c51b8de1d2d62ceebca0fdfe857f782b7cf4c7391e"
+ahem = false
+features = []
+wpt_topics = ["css-fonts/font-size-zero"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)，将公共参考页引入 css-fonts/reference/。"
+
+[[cases]]
+id = "wpt/css-fonts/font-face-unicode-range-2"
+suite = "css-fonts"
+test = "css-fonts/font-face-unicode-range-2.html"
+reference = "css-fonts/reference/font-face-unicode-range-2-ref.html"
+match_type = "match"
+upstream_test = "css/css-fonts/font-face-unicode-range-2.html"
+upstream_test_sha256 = "0ab9b2d821fefe70fe2ce2159850d263344b482d2b50e9aeffd229ba77719b15"
+upstream_reference = "css/css-fonts/font-face-unicode-range-2-ref.html"
+upstream_reference_sha256 = "3e875fec0718ea63b0c5c8cf2362e3e2a6cf49d942b72fee3515d17176507e1a"
+ahem = false
+features = []
+wpt_topics = ["css-fonts/font-face-descriptors"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)；@font-face base 的 src 由 support/fonts/LigatureSymbolsWithSpaces.woff 换成锁定 NotoSerif.ttf，swoosh 由 support/fonts/Rochester.otf 换成锁定 NotoSansJP.ttf（两者 & 字形不同，unicode-range 语义不变），参考页收归至 reference/。"
+
+[[cases]]
+id = "wpt/css-fonts/font-face-weight-auto-variable"
+suite = "css-fonts"
+test = "css-fonts/font-face-weight-auto-variable.html"
+reference = "css-fonts/reference/font-face-weight-auto-variable-ref.html"
+match_type = "match"
+upstream_test = "css/css-fonts/font-face-weight-auto-variable.html"
+upstream_test_sha256 = "20e6092f98bf66fba18a49f9c4f43a7a788dead4d4900da1a3c0a27cce3ba372"
+upstream_reference = "css/css-fonts/font-face-weight-auto-variable-ref.html"
+upstream_reference_sha256 = "7a02bb4ea4e1d453142c5bde9a86f90da2fbb65998ed8a460d5ce455f1e8cf6c"
+ahem = false
+features = []
+wpt_topics = ["css-fonts/font-face-descriptors"]
+adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)；@font-face Roboto 的 src 由 support/fonts/RobotoExtremo-VF.subset.ttf 换成锁定可变字体 NotoSerif.ttf（wght 100–900），参考页收归至 reference/。"

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-fonts/font-kerning-01-ref.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 设置锁定字体 var(--fl-font-latin)，参考页收归至 reference/。 -->
+<html lang="en">
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>
+<title>CSS Test:  font-kerning basic syntax support</title>
+<link rel="author" title="Chris Lilley" href="chris@w3.org">
+<link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<style>
+  .test {
+    margin: 20px;
+	  width: 100px;
+    height: 100px;
+    background-color: green
+  }
+</style>
+<body>
+
+<p>Test passes if there is a green square, and no red. </p>
+<section class="test">
+
+</section>

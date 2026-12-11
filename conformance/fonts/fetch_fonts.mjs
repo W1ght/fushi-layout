@@ -55,7 +55,7 @@ async function fetchWithRetry(url) {
   throw lastError;
 }
 
-/** @param {{ file: string, path: string, sha256: string }} f */
+/** @param {{ file: string, path: string, sha256: string, source?: string }} f */
 async function ensureFont(f) {
   const dest = join(outDir, f.file);
   if (existsSync(dest) && sha256(readFileSync(dest)) === f.sha256) {
@@ -63,7 +63,7 @@ async function ensureFont(f) {
   }
   const tmp = `${dest}.${process.pid}.tmp`;
   try {
-    const bytes = await fetchWithRetry(manifest.source + f.path);
+    const bytes = await fetchWithRetry((f.source ?? manifest.source) + f.path);
     const got = sha256(bytes);
     if (got !== f.sha256) {
       return { ok: false, message: `✗ ${f.file}：sha256 ${got} ≠ ${f.sha256}` };

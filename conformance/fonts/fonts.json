@@ -1,5 +1,5 @@
 {
-  "_comment": "锁死的对照字体。两端只用这些文件，系统字体回退一律视为失败（extract.mjs 用 CSS.getPlatformFontsForNode 检查）。改动须同时更新 sha256。来源 google/fonts 固定提交，许可均为 OFL-1.1。",
+  "_comment": "锁死的对照字体。两端只用这些文件，系统字体回退一律视为失败（extract.mjs 用 CSS.getPlatformFontsForNode 检查）。改动须同时更新 sha256。Noto 字体来自 google/fonts 固定提交（OFL-1.1），Ahem.ttf 来自 web-platform-tests/wpt 固定提交（字体 name 表声明为公有领域，不承认公有领域的法域适用 CC0 1.0）。",
   "source": "https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/",
   "files": [
     { "family": "FL Noto Serif", "path": "ofl/notoserif/NotoSerif%5Bwdth,wght%5D.ttf", "file": "NotoSerif.ttf", "sha256": "4d8e6761424656867019081a1a01336f3cb086982682698714054fc33f782713" },
@@ -8,6 +8,7 @@
     { "family": "FL Noto Sans JP", "path": "ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf", "file": "NotoSansJP.ttf", "sha256": "c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f" },
     { "family": "FL Noto Sans SC", "path": "ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf", "file": "NotoSansSC.ttf", "sha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da" },
     { "family": "FL Noto Sans HK", "path": "ofl/notosanshk/NotoSansHK%5Bwght%5D.ttf", "file": "NotoSansHK.ttf", "sha256": "76098ee78ec234cd4f8c950742b3f766fea2f8b43d5180d901048f4fc86c6849" },
-    { "family": "FL Noto Sans KR", "path": "ofl/notosanskr/NotoSansKR%5Bwght%5D.ttf", "file": "NotoSansKR.ttf", "sha256": "194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252" }
+    { "family": "FL Noto Sans KR", "path": "ofl/notosanskr/NotoSansKR%5Bwght%5D.ttf", "file": "NotoSansKR.ttf", "sha256": "194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252" },
+    { "family": "FL Ahem", "source": "https://raw.githubusercontent.com/web-platform-tests/wpt/ad629d27cb65939098a0f994681e44c0c07f28d2/", "path": "fonts/Ahem.ttf", "file": "Ahem.ttf", "sha256": "b719ecb31c5b21fc573c03f6421c74ac63c271a5a3ff841e34f9705fb94b8448" }
   ]
 }

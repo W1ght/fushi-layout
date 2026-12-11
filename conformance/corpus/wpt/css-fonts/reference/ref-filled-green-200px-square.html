@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/reference/ref-filled-green-200px-square.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 设置锁定字体 var(--fl-font-latin)，将公共参考页引入 css-fonts/reference/。 -->
+<meta charset="utf-8">
+<title>CSS Reftest Reference</title>
+<link rel="author" title="Javier Fernandez Garcia-Boente" href="jfernandez@igalia.com" />
+<link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<style>
+div {
+  background-color: green;
+  height: 200px;
+  width: 200px;
+}
+</style>
+<p>Test passes if there is a filled green square and <strong>no red</strong>.</p>
+<div></div>

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-writing-modes/reference/available-size-001-ref.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：将用于 ch 单位度量的 monospace 通用族替换为等宽方块字体 var(--fl-font-ahem)，指导文字使用 var(--fl-font-latin)。 -->
+<meta charset="utf-8">
+<title>Test reference</title>
+<link rel="author" title="Florian Rivoal" href="https://florian.rivoal.net/">
+<link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<style>
+body > div {
+  font-family: var(--fl-font-ahem);
+  font-size: 20px;
+  color: transparent;
+  writing-mode: vertical-rl;
+  background: green;
+  border-top: 1ch solid white;
+  height: 1ch;
+}
+</style>
+
+<p>Test passes if there is a <strong>green rectangle</strong> below and <strong>no red</strong>.
+
+<div>0</div>

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-ruby/collapse-trailing-whitespace.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：移除 /fonts/ahem.css 外链，将 p 字体替换为 var(--fl-font-ahem)，参考页收归至 reference/。 -->
+<link rel="help" href="https://drafts.csswg.org/css-text-3/#white-space-phase-2">
+<link rel="help" href="https://crbug.com/376097115">
+<link rel="match" href="reference/collapse-trailing-whitespace-ref.html">
+<meta name="assert" content="A space after '|' should be preserved,
+    a space after 'n' should be collapsed,
+    and a space after 'go' should be preserved.">
+<meta name="fl-features" content="japanese/ruby">
+<meta name="fl-ahem" content="true">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<style>
+p {
+  font-family: var(--fl-font-ahem); font-size: 20px; line-height: 1;
+  xtext-align: justify;
+  xtext-align-last: justify;
+  width: 12em;
+}
+ruby { color: blue; }
+rt { color: orange; }
+</style>
+
+<p>nihongo | <ruby>n <rt>n</ruby><ruby>hon<rt>hon</ruby><ruby>go <rt>go</ruby>|</p>

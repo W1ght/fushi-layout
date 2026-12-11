@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-text/hyphens/reference/hyphens-auto-010M-ref.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：将 div 的 monospace 通用族替换为锁定 Ahem（var(--fl-font-ahem)，每个字形 1em 方块，'0' 宽度即 1ch，保持上游等宽 + ch 的断行语义），指导文字用 var(--fl-font-latin)。 -->
+<meta charset="UTF-8">
+
+  <title>CSS Reference Test</title>
+
+  <link rel="author" title="Gérard Talbot" href="http://www.gtalbot.org/BrowserBugsSection/css21testsuite/">
+
+  <link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<style>
+  div
+    {
+      border: black solid 2px;
+      font-family: var(--fl-font-ahem);
+      font-size: 32px;
+      width: 6ch;
+    }
+  </style>
+
+ <body lang="en">
+
+  <div>regu&#x002D;<br>lation<br>imple&#x002D;<br>menta&#x002D;<br>tion<br>now</div>
+
+<!--
+
+  Hyphen-minus == &#x002D; == &#0045;
+
+  Hyphen == &#x2010; == &#8208;
+
+-->

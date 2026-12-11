@@ -132,6 +132,10 @@ fn repository_smoke_declared_features_exist_in_ratchet() {
     let cases = runner::discover_cases(&conf_dir.join("corpus")).unwrap();
 
     assert!(cases.len() >= 9, "至少包含 9 个冒烟用例");
+    assert!(
+        cases.iter().all(|c| !c.case_id.starts_with("wpt/")),
+        "wpt/ 是 L3 语料，不应进入 L1 ratchet 批量对照"
+    );
     for c in &cases {
         assert!(
             c.mapping_error.is_none(),
@@ -295,7 +299,8 @@ fn batch_runner_fails_cases_without_reference_or_cells_and_scopes_discovery() {
     let actual_dir = tmp.join("actual");
     fs::create_dir_all(corpus.join("smoke/latin")).unwrap();
     fs::create_dir_all(corpus.join("smoke/thai")).unwrap();
-    fs::create_dir_all(corpus.join("wpt")).unwrap();
+    fs::create_dir_all(corpus.join("misc")).unwrap();
+    fs::create_dir_all(corpus.join("wpt/css-text")).unwrap();
     let meta = |features: &str| {
         format!(r#"<!DOCTYPE html><head><meta name="fl-features" content="{features}"></head>"#)
     };
@@ -303,7 +308,13 @@ fn batch_runner_fails_cases_without_reference_or_cells_and_scopes_discovery() {
     // 参考端提取失败：没有任何参考转储。
     fs::write(corpus.join("smoke/thai/basic.html"), meta("marks")).unwrap();
     // 无 fl-features、且不在 smoke/ dict/ 下。
-    fs::write(corpus.join("wpt/a.html"), "<!DOCTYPE html><p>x</p>").unwrap();
+    fs::write(corpus.join("misc/a.html"), "<!DOCTYPE html><p>x</p>").unwrap();
+    // wpt/ 是 L3 语料（verify_reftests.mjs 校验），整目录扫描时跳过，不算用例级失败。
+    fs::write(
+        corpus.join("wpt/css-text/b.html"),
+        "<!DOCTYPE html><p>x</p>",
+    )
+    .unwrap();
 
     let v1 = "w360-h640-dpr2-f16-lhnormal";
     let stem = "smoke/latin/basic";
@@ -317,7 +328,7 @@ fn batch_runner_fails_cases_without_reference_or_cells_and_scopes_discovery() {
         .unwrap();
     }
 
-    // 自动发现 variant：thai 无参考转储、wpt 无格子，都计为用例级失败，不被静默跳过。
+    // 自动发现 variant：thai 无参考转储、misc 无格子，都计为用例级失败，不被静默跳过。
     let cases = runner::discover_cases(&corpus).unwrap();
     assert_eq!(cases.len(), 3);
     let report = runner::run_batch(&cases, &[], &ref_dir, &actual_dir, 1.0 / 64.0, None).unwrap();
@@ -328,7 +339,7 @@ fn batch_runner_fails_cases_without_reference_or_cells_and_scopes_discovery() {
         .iter()
         .map(|e| e.case_id.as_str())
         .collect();
-    assert_eq!(errored, vec!["smoke/thai/basic.html", "wpt/a.html"]);
+    assert_eq!(errored, vec!["misc/a.html", "smoke/thai/basic.html"]);
     assert!(!report.is_success());
 
     // 限定范围后只比对 latin：case_id 仍相对语料根，整批通过。

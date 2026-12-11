@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-fonts/font-face-unicode-range-2-ref.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 设置锁定字体 var(--fl-font-latin)；@font-face base 的 src 由 support/fonts/LigatureSymbolsWithSpaces.woff 换成锁定 NotoSerif.ttf，swoosh 由 support/fonts/Rochester.otf 换成锁定 NotoSansJP.ttf（两者 & 字形不同，unicode-range 语义不变），参考页收归至 reference/。 -->
+<meta charset="utf-8">
+<link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<title>CSS Reference: font-face unicode-range</title>
+<style>
+  @font-face {
+    font-family: base;
+    src: url("../../../../fonts/files/NotoSerif.ttf");
+  }
+  @font-face {
+    font-family: swoosh;
+    src: url("../../../../fonts/files/NotoSansJP.ttf");
+  }
+  .ref {
+    font-family: base;
+  }
+  .ref .amp {
+	  font-family: swoosh, base;
+  }
+  div {
+	  font-size: 5em;
+  }
+</style>
+<body>
+  <p>Test passes if the two lines look the same, with just the ampersand in italic</p>
+  <div class="ref">This <span class="amp">&amp;</span> That</div>
+  <div class="ref">This <span class="amp">&amp;</span> That</div>
+</body>

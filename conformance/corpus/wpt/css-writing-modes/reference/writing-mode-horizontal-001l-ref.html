@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-writing-modes/reference/writing-mode-horizontal-001l-ref.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 显式设置锁定字体 var(--fl-font-japanese)。 -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>CSS Test Reference</title>
+<link rel="author" title="Masataka Yakura" href="http://google.com/+MasatakaYakura">
+<style>
+.test {
+  font-size: 5em;
+  line-height: 1;
+}
+</style>
+<link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-japanese); }
+</style>
+</head>
+<body>
+
+<p>Test passes if the following texts are identical:</p>
+
+<div class="test">
+  <p>2014</p>
+  <p>2014</p>
+</div>
+
+</body>
+</html>

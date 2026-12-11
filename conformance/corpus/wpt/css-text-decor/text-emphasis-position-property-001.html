@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-text-decor/text-emphasis-position-property-001.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 设置锁定字体 var(--fl-font-japanese)，参考页收归至 reference/。 -->
+<meta charset="utf-8">
+<!-- This file was generated automatically by the script
+     ./support/generate-text-emphasis-position-property-tests.py -->
+<title>CSS Test: text-emphasis-position: over right, horizontal-tb</title>
+<link rel="author" title="Xidorn Quan" href="https://www.upsuper.org">
+<link rel="author" title="Mozilla" href="https://www.mozilla.org">
+<link rel="help" href="https://drafts.csswg.org/css-text-decor-3/#text-emphasis-position-property">
+<meta name="assert" content="'text-emphasis-position: over right' with 'writing-mode: horizontal-tb' puts emphasis marks over the text.">
+<link rel="match" href="reference/text-emphasis-position-property-001-ref.html">
+<meta name="fl-features" content="japanese/emphasis-marks">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-japanese); }
+</style>
+<p>Pass if the emphasis marks are over the text below:</p>
+<div lang="ja" style="line-height: 5; text-emphasis: circle; writing-mode: horizontal-tb; text-orientation: mixed; text-emphasis-position: over right">試験テスト</div>

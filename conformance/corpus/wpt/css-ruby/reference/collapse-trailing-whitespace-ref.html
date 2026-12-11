@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<!-- 上游来源：web-platform-tests/wpt (css/css-ruby/collapse-trailing-whitespace-ref.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：移除 /fonts/ahem.css 外链，将 p 字体替换为 var(--fl-font-ahem)，参考页收归至 reference/。 -->
+<link rel="stylesheet" href="../../../../fonts/fonts.css">
+<style>
+html, body { font-family: var(--fl-font-latin); }
+</style>
+<style>
+p {
+  font-family: var(--fl-font-ahem); font-size: 20px; line-height: 1;
+  width: 12em;
+}
+ruby { color: blue; }
+rt { color: orange; }
+</style>
+
+<p>nihongo |&nbsp;<ruby>n<rt>n</ruby><br><ruby>hon<rt>hon</ruby><ruby>go&nbsp;<rt>go</ruby>|</p>
