@@ -13,6 +13,8 @@
 //!                [--tolerance <px>] [--markdown-out <报告.md>] [--sample-list <本机清单.local.json>]
 //!                [--ref-cmd <模板>] [--conformance <目录>] [--node <node>] [--chrome|--viewport|--dpr|--font-size|--line-height <值>]
 //!                [--work <目录>] [--debug]
+//! fl-conformance pixel-diff <参考.png> <被测.png> --layout <参考.json> [--diff-out <差异.png>] [--mask-out <掩码.png>]
+//! fl-conformance pixel-diff <参考.png> <被测.png> --exact [--diff-out <差异.png>]
 //! fl-conformance ratchet check <基线 ratchet.json> <本次结果.json>
 //! fl-conformance ratchet bump  <基线 ratchet.json> <本次结果.json>
 //! ```
@@ -23,7 +25,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fl_conformance::{
-    coverage, diff, fuzz, fuzz_run, local_dict, matrix, pair_run, ratchet, runner,
+    coverage, diff, fuzz, fuzz_run, local_dict, matrix, pair_run, pixel, ratchet, runner,
 };
 use fl_tree::LayoutDump;
 
@@ -39,6 +41,8 @@ const USAGE: &str = "用法：
       被测端 / 参考端模板占位符 {html} {out} {case_id} {variant}；退出码 0 成功，1 该用例给不出结果，其他为工具错误
   fl-conformance local-dict <条目目录> --engine-cmd <模板> --name <词典名> --format <格式> [--sample <N>] [--seed <S>] [--tolerance <px>] [--markdown-out <报告.md>] [--sample-list <本机清单.local.json>] [--ref-cmd <模板>] [--conformance <目录>] [--node <node>] [--chrome|--viewport|--dpr|--font-size|--line-height <值>] [--work <目录>] [--debug]
       对抽中的条目自己调用参考端 extract.mjs（--case-root 指向条目目录）与被测端；模板占位符 {html} {out} {case_id} {variant}，退出码 0 成功 / 1 该条给不出结果 / 其他为工具错误
+  fl-conformance pixel-diff <参考.png> <被测.png> --layout <参考.json> [--diff-out <差异.png>] [--mask-out <掩码.png>]
+  fl-conformance pixel-diff <参考.png> <被测.png> --exact [--diff-out <差异.png>]
   fl-conformance ratchet check <基线.json> <结果.json>
   fl-conformance ratchet bump  <基线.json> <结果.json>";
 
@@ -94,6 +98,7 @@ fn run(argv: &[&str]) -> Result<bool, String> {
             }
             Ok(mismatches.is_empty())
         }
+        ["pixel-diff", reference, actual, rest @ ..] => run_pixel_diff(reference, actual, rest),
         ["coverage", dir] => {
             let errors = coverage::check_dir(Path::new(dir))?;
             for e in &errors {
@@ -674,4 +679,79 @@ fn run_local_dict(entries_dir: &str, rest: &[&str]) -> Result<bool, String> {
         report.reference_unavailable
     );
     Ok(report.failed == 0)
+}
+
+fn run_pixel_diff(reference: &str, actual: &str, rest: &[&str]) -> Result<bool, String> {
+    let mut layout_path: Option<&str> = None;
+    let mut exact = false;
+    let mut diff_out: Option<&str> = None;
+    let mut mask_out: Option<&str> = None;
+
+    let mut i: usize = 0;
+    while i < rest.len() {
+        let flag = rest[i];
+        let next = |idx: &mut usize| -> Result<&str, String> {
+            if *idx + 1 >= rest.len() {
+                return Err(format!("{flag} 缺少参数"));
+            }
+            *idx += 1;
+            Ok(rest[*idx])
+        };
+        match flag {
+            "--layout" => layout_path = Some(next(&mut i)?),
+            "--exact" => exact = true,
+            "--diff-out" => diff_out = Some(next(&mut i)?),
+            "--mask-out" => mask_out = Some(next(&mut i)?),
+            _ => return Err(USAGE.to_owned()),
+        }
+        i += 1;
+    }
+
+    if exact == layout_path.is_some() {
+        return Err(
+            "pixel-diff 必须在 --layout <参考.json>（L2）与 --exact（L3）之间二选一".to_owned(),
+        );
+    }
+    if exact && mask_out.is_some() {
+        return Err("--exact（L3）模式不支持 --mask-out".to_owned());
+    }
+
+    let ref_img = pixel::RgbaImage::read_png(Path::new(reference))?;
+    let actual_img = pixel::RgbaImage::read_png(Path::new(actual))?;
+
+    let (report, diff_img, mask_opt) = if let Some(lp) = layout_path {
+        let dump = LayoutDump::from_json(&read(lp)?)?;
+        // 两张截图都必须与转储是同一用例、同一矩阵组合，否则掩码会静默错位。
+        pixel::ensure_png_path_matches_case(Path::new(reference), &dump.meta)?;
+        pixel::ensure_png_path_matches_case(Path::new(actual), &dump.meta)?;
+        // L2 容差固定在 pixel 模块常量里（单一来源），命令行不提供放宽入口。
+        let (rep, diff_img, mask) = pixel::compare_l2(&ref_img, &actual_img, &dump)?;
+        (rep, diff_img, Some(mask))
+    } else {
+        let (rep, diff_img) = pixel::compare_l3_exact(&ref_img, &actual_img)?;
+        (rep, diff_img, None)
+    };
+
+    if let Some(out_path) = diff_out {
+        diff_img.write_png(Path::new(out_path))?;
+    }
+    if let (Some(out_path), Some(mask)) = (mask_out, mask_opt) {
+        mask.to_debug_image().write_png(Path::new(out_path))?;
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).expect("PixelDiffReport 序列化不会失败")
+    );
+    eprintln!(
+        "[{}] {}x{}：失败像素 {}（最大通道差 {}），边缘掩码放宽差异 {} / 掩码总像素 {}",
+        report.mode,
+        report.width,
+        report.height,
+        report.failed_pixels,
+        report.max_failed_channel_delta,
+        report.masked_diff_pixels,
+        report.masked_pixels
+    );
+    Ok(report.passed)
 }
