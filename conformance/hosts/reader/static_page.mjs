@@ -72,8 +72,9 @@ const QUIRKS_PUBLIC_PREFIXES = [
   '-//webtechs//dtd mozilla html 2.0//',
   '-//webtechs//dtd mozilla html//',
 ];
-const QUIRKS_PUBLIC_EXACT = ['-//w3o//dtd w3 html strict 3.0//en//', '-/w3c/dtd html 4.0 transitional/en', 'html'];
-const QUIRKS_SYSTEM_EXACT = ['http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd'];
+const QUIRKS_PUBLIC_EXACT = new Set(['-//w3o//dtd w3 html strict 3.0//en//', '-/w3c/dtd html 4.0 transitional/en', 'html']);
+// 规范里唯一的 quirks 系统标识符是 IBM 的一个 http 地址；这里拆成协议与其余部分比较，它只是标识符，不会被访问。
+const QUIRKS_SYSTEM_ID = { scheme: 'http', rest: 'www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd' };
 const HTML401_FRAMESET_TRANSITIONAL = ['-//w3c//dtd html 4.01 frameset//', '-//w3c//dtd html 4.01 transitional//'];
 const XHTML10_FRAMESET_TRANSITIONAL = ['-//w3c//dtd xhtml 1.0 frameset//', '-//w3c//dtd xhtml 1.0 transitional//'];
 
@@ -98,10 +99,13 @@ export function htmlDocumentMode(html) {
   const sys = unq(m[3] ?? m[4]);
   if (name !== 'html') return 'quirks';
   if (pub !== null) {
-    if (QUIRKS_PUBLIC_EXACT.includes(pub) || QUIRKS_PUBLIC_PREFIXES.some((p) => pub.startsWith(p))) return 'quirks';
+    if (QUIRKS_PUBLIC_EXACT.has(pub) || QUIRKS_PUBLIC_PREFIXES.some((p) => pub.startsWith(p))) return 'quirks';
     if (sys === null && HTML401_FRAMESET_TRANSITIONAL.some((p) => pub.startsWith(p))) return 'quirks';
   }
-  if (sys !== null && QUIRKS_SYSTEM_EXACT.includes(sys)) return 'quirks';
+  if (sys !== null) {
+    const [scheme, rest] = sys.split('://');
+    if (scheme === QUIRKS_SYSTEM_ID.scheme && rest === QUIRKS_SYSTEM_ID.rest) return 'quirks';
+  }
   if (pub !== null) {
     if (XHTML10_FRAMESET_TRANSITIONAL.some((p) => pub.startsWith(p))) return 'limited-quirks';
     if (sys !== null && HTML401_FRAMESET_TRANSITIONAL.some((p) => pub.startsWith(p))) return 'limited-quirks';

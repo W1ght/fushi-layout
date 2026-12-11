@@ -116,7 +116,8 @@ function parseArgs(argv, opt, setters) {
 }
 
 /**
- * 输出目录必须在仓库之外，或在仓库里被 gitignore 且不含被跟踪文件；语料目录一律拒绝。
+ * 输出目录必须在仓库之外，或在仓库已 gitignore 的 conformance/out/ 之下（不调用 git，
+ * 只认这一处固定的忽略目录）；仓库里其余位置（含语料目录）一律拒绝。
  * @param {string} out 绝对路径
  * @param {string} [root] 仓库根（测试用）
  * @returns {void}
@@ -125,13 +126,9 @@ export function assertSafeOut(out, root = repo) {
   const rel = relative(root, out);
   if (rel.startsWith('..') || isAbsolute(rel)) return;
   const relPosix = rel.split(sep).join('/');
-  if (relPosix === '' || relPosix === 'conformance' || relPosix === 'conformance/corpus' || relPosix.startsWith('conformance/corpus/')) {
-    throw new Error(`--out 不能是仓库根或语料目录：${relPosix || '.'}`);
+  if (!relPosix.startsWith('conformance/out/')) {
+    throw new Error(`--out 在仓库里时只能放在已 gitignore 的 conformance/out/ 之下：${relPosix || '.'}`);
   }
-  const ignored = spawnSync('git', ['-C', root, 'check-ignore', '-q', '--', relPosix], { encoding: 'utf8' });
-  if (ignored.status !== 0) throw new Error(`--out 在仓库里但没有被 gitignore：${relPosix}`);
-  const tracked = spawnSync('git', ['-C', root, 'ls-files', '--', relPosix], { encoding: 'utf8' });
-  if (tracked.stdout.trim()) throw new Error(`--out 下有被跟踪的文件：${relPosix}`);
 }
 
 /**

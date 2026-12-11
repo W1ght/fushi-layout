@@ -147,12 +147,14 @@ test('buildSummary：匿名章节编号、计数分桶、参考端无法判定�
   assert.deepEqual(s.byGroup.primary.primaryChapters, { image: 1 });
 });
 
-test('assertSafeOut：仓库外放行；语料目录与未 gitignore 的仓库路径拒绝；/conformance/out/ 放行', () => {
+test('assertSafeOut：仓库外与 conformance/out/ 之下放行；仓库里其余位置（含语料目录）拒绝', () => {
   const repo = resolve(import.meta.dirname, '..', '..', '..');
   assert.doesNotThrow(() => assertSafeOut(join(tmpdir(), 'fl-reader-out'), repo));
   assert.doesNotThrow(() => assertSafeOut(join(repo, 'conformance', 'out', 'reader'), repo));
-  assert.throws(() => assertSafeOut(join(repo, 'conformance', 'corpus', 'x'), repo), /语料/);
+  assert.throws(() => assertSafeOut(join(repo, 'conformance', 'corpus', 'x'), repo), /conformance\/out/);
   assert.throws(() => assertSafeOut(join(repo, 'crates', 'x'), repo), /gitignore/);
+  assert.throws(() => assertSafeOut(repo, repo), /gitignore/);
+  assert.throws(() => assertSafeOut(join(repo, 'conformance', 'out'), repo), /gitignore/);
 });
 
 test('htmlDocumentMode：按 HTML 规范的 doctype 判定表', () => {
@@ -174,6 +176,10 @@ test('htmlDocumentMode：按 HTML 规范的 doctype 判定表', () => {
     'limited-quirks',
   );
   assert.equal(htmlDocumentMode('<!-- c --><!DOCTYPE svg><svg/>'), 'quirks');
+  assert.equal(
+    htmlDocumentMode('<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd">'),
+    'quirks',
+  );
 });
 
 test('toStandardsMode：去 XML 声明、原 doctype 统一换成 <!DOCTYPE html>', () => {
