@@ -14,13 +14,16 @@
 // case_id 是用例相对 --case-root（默认 conformance/corpus）的路径。显式给了 --case-root 时，不在其下的用例判失败；
 // 未给时沿用默认规则（语料外用例收进 external/）。输出绝不写到 <out> 之外。
 // 库外用例（本地词典、fuzz 工作目录）用 --case-root 指定自己的根。
+// 用例声明了 <script type="application/fl-steps"> 交互步骤时，初始态照常输出 <variant>，
+// 之后逐步执行，第 k 步后再输出 <variant>-step<k>（见 docs/interaction-steps.md）。
 // 退出码：0 全部成功；1 有用例失败（含字体回退到锁定字体之外或外网请求）；2 用法错误。
 //
 // 判定为失败的情况（宁可红，不出不可信的参考答案）：
 // - 页面里任何元素或伪元素（::before / ::after / ::marker）用到了非 @font-face 锁定字体；
 // - 任何受检节点的平台字体查询出错（查不到不等于没用系统字体）；
 // - 字体加载失败；
-// - 页面尝试发起 http/https 外网请求（load 前后均检查，直到写出参考答案前）。
+// - 页面尝试发起 http/https 外网请求（load 前后、每个交互步骤后均检查，直到写出参考答案前）；
+// - 交互步骤声明非法、找不到目标元素或目标类型不符。
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -46,6 +49,7 @@ import {
   writeReference,
 } from './common.mjs';
 import { buildMatrixInjectScript } from './matrix_inject.mjs';
+import { SETTLE_JS, STEPS_SOURCE_JS, buildStepExecJs, parseStepBlocks, stepVariantId } from './steps.mjs';
 
 // 公共部分已移到 common.mjs；这里再导出，保持原有导入路径可用。
 export { EXTRACT_JS, assertNoBlockedRequests, caseIdFor, resolveCaseId };
@@ -408,24 +412,44 @@ async function assertLockedFonts(cdp, sid) {
 }
 
 /**
- * 导出当前页面状态的 L1 树与 L2 截图（字体守卫通过后）。
+ * 求值页面表达式（等 Promise），异常即抛错。
+ * @param {Cdp} cdp
+ * @param {string} sid
+ * @param {string} expression
+ * @param {string} what 写进错误信息
+ * @returns {Promise<unknown>}
+ */
+async function evaluateOrThrow(cdp, sid, expression, what) {
+  const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sid);
+  if (r.exceptionDetails) {
+    const desc = r.exceptionDetails.exception?.description ?? r.exceptionDetails.text;
+    throw new Error(`${what}失败：${desc}`);
+  }
+  return r.result?.value;
+}
+
+/**
+ * 导出当前页面状态的 L1 树与 L2 截图：先等字体就绪与两帧，再过字体守卫。
  * @param {Cdp} cdp
  * @param {string} sid
  * @param {string} caseId
+ * @param {string} variant 本次快照的 variant（交互步骤带步号后缀）
  * @param {ExtractContext} ctx
  * @returns {Promise<{ dump: object, png: Buffer }>}
  */
-async function snapshot(cdp, sid, caseId, ctx) {
+async function snapshot(cdp, sid, caseId, variant, ctx) {
+  await evaluateOrThrow(cdp, sid, SETTLE_JS, '等待布局稳定');
   await assertLockedFonts(cdp, sid);
   const tree = await cdp.send('Runtime.evaluate', { expression: EXTRACT_JS, returnByValue: true }, sid);
   if (tree.exceptionDetails) throw new Error(`提取脚本异常：${tree.exceptionDetails.text}`);
-  const dump = buildDump({ ...ctx, caseId }, JSON.parse(tree.result.value));
+  const dump = buildDump({ ...ctx, caseId, variant }, JSON.parse(tree.result.value));
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
   return { dump, png: Buffer.from(shot.data, 'base64') };
 }
 
 /**
- * 提取单个用例的 L1 JSON 与 L2 PNG。
+ * 提取单个用例的 L1 JSON 与 L2 PNG；有交互步骤时逐步执行，每步后再导出一次。
+ * 全部状态都成功才写出（任何一步失败，该用例不留下部分参考答案）。
  * @param {Cdp} cdp
  * @param {string} file
  * @param {string} caseId 由 caseIdFor 解析好的 case_id
@@ -468,11 +492,19 @@ async function extractCase(cdp, file, caseId, ctx) {
     await navigateAndWaitLoad(cdp, sid, pathToFileURL(file).href);
     assertNoBlockedRequests(blockedUrls, 'load 前');
 
-    const { dump, png } = await snapshot(cdp, sid, caseId, ctx);
+    const blocks = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, STEPS_SOURCE_JS, '读取交互步骤'));
+    const steps = parseStepBlocks(blocks);
+    const shots = [await snapshot(cdp, sid, caseId, stepVariantId(ctx.variant, 0), ctx)];
+    for (let k = 1; k <= steps.length; k++) {
+      await evaluateOrThrow(cdp, sid, buildStepExecJs(steps[k - 1]), `交互步骤 ${k}（${steps[k - 1].action}）`);
+      assertNoBlockedRequests(blockedUrls, `交互步骤 ${k} 后`);
+      shots.push(await snapshot(cdp, sid, caseId, stepVariantId(ctx.variant, k), ctx));
+    }
     // load 之后（字体加载、脚本定时器等）发出的外网请求：提取结束、写出参考答案前再查一次。
     assertNoBlockedRequests(blockedUrls, 'load 后');
-    const outBase = writeReference(ctx.out, dump, png);
-    return `✓ ${caseId} → ${relative(process.cwd(), outBase)}.json`;
+    const outBases = shots.map(({ dump, png }) => writeReference(ctx.out, dump, png));
+    const stepNote = steps.length > 0 ? `（初始态 + ${steps.length} 步交互）` : '';
+    return `✓ ${caseId} → ${relative(process.cwd(), outBases[0])}.json${stepNote}`;
   } finally {
     offFetch();
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {});

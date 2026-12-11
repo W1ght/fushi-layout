@@ -30,6 +30,12 @@ pub struct DumpMeta {
     /// 7 个维度，未指定的取默认值，形如
     /// `w<宽>-h<高>-dpr<dpr>-f<字号>-lh<行高>-<hor|vrl|vlr>-<主题>-s<UI 缩放>`，
     /// 例如 `w360-h640-dpr2-f16-lhnormal-hor-light-s1`。
+    ///
+    /// 交互步骤后缀（`docs/interaction-steps.md`，Issue #19）：用例声明了
+    /// `<script type="application/fl-steps">` 时，`load` 后的初始态用上面的 id 本身（与无步骤
+    /// 用例相同、不加后缀），执行第 k 步（k 从 1 起）之后的状态用 `<矩阵组合 id>-step<k>`，
+    /// 例如 `w360-h640-dpr2-f16-lhnormal-hor-light-s1-step1`。两端按同一步骤序列各自导出，
+    /// 再按相同的 `variant` 两两比对。
     pub variant: String,
     pub viewport: Size,
     pub device_pixel_ratio: f64,
