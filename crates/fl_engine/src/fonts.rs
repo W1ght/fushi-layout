@@ -24,6 +24,10 @@ pub struct FontMetrics {
     pub line_gap: f64,
     /// `line-height: normal` 对应的整数 CSS px 行高（对齐 Blink `LineSpacing`）。
     pub line_height_normal: f64,
+    /// OS/2 `sTypoAscender` 对应像素值（用于 Ruby 文本上沿定位）。
+    pub typo_ascent: f64,
+    /// OS/2 `-sTypoDescender` 对应像素值（用于 Ruby 文本下沿定位）。
+    pub typo_descent: f64,
 }
 
 /// 文档级字体注册表（只加载 `@font-face` 声明的锁定字体，不做系统字体回退）。
@@ -100,11 +104,15 @@ impl LoadedFont {
     /// 计算对齐 Blink `SimpleFontData::PlatformInit` 的垂直度量。
     pub fn metrics(&self, font_size: f64) -> FontMetrics {
         let Ok(face) = ttf_parser::Face::parse(&self.data, self.face_index) else {
+            let asc = (font_size * 0.8).round();
+            let desc = (font_size * 0.2).round();
             return FontMetrics {
-                ascent: (font_size * 0.8).round(),
-                descent: (font_size * 0.2).round(),
+                ascent: asc,
+                descent: desc,
                 line_gap: 0.0,
                 line_height_normal: (font_size * 1.2).round(),
+                typo_ascent: asc,
+                typo_descent: desc,
             };
         };
 
@@ -132,12 +140,36 @@ impl LoadedFont {
         let line_gap = (raw_gap * scale).round();
         let line_height_normal = (ascent + descent + line_gap).max(1.0);
 
+        let (typo_ascent, typo_descent) = match face.tables().os2 {
+            Some(os2) => (
+                // Blink `SimpleFontData::PlatformInit` 对 OS/2 typo 度量向零取整（截断为整数像素）。
+                (f64::from(os2.typographic_ascender()) * scale).floor(),
+                (f64::from(-os2.typographic_descender()) * scale).floor(),
+            ),
+            None => (ascent, descent),
+        };
+
         FontMetrics {
             ascent,
             descent,
             line_gap,
             line_height_normal,
+            typo_ascent,
+            typo_descent,
         }
+    }
+
+    /// 检查字符 `ch` 在该字体中是否为全宽字形（水平前进宽度 >= 0.9 * upem）。
+    pub fn is_fullwidth_char(&self, ch: char) -> bool {
+        let Ok(face) = ttf_parser::Face::parse(&self.data, self.face_index) else {
+            return false;
+        };
+        let Some(gid) = face.glyph_index(ch) else {
+            return false;
+        };
+        let upem = f64::from(face.units_per_em()).max(1.0);
+        face.glyph_hor_advance(gid)
+            .is_some_and(|adv| f64::from(adv) >= upem * 0.9)
     }
 }
 

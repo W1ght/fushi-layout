@@ -7,6 +7,7 @@ pub mod display_list;
 pub mod dom;
 pub mod fonts;
 pub mod layout;
+pub mod ruby;
 pub mod style;
 pub mod text;
 

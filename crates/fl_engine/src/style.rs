@@ -80,6 +80,19 @@ pub enum LengthOrAuto {
     Percent(f64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextCombineUpright {
+    None,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSpacingTrim {
+    Normal,
+    SpaceAll,
+    TrimStart,
+}
+
 /// 单个元素的计算样式（ComputedStyle）。
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
@@ -94,6 +107,9 @@ pub struct ComputedStyle {
     pub text_transform: TextTransform,
     pub word_break: WordBreak,
     pub line_break: LineBreak,
+    pub text_combine_upright: TextCombineUpright,
+    pub text_spacing_trim: TextSpacingTrim,
+    pub text_emphasis: Option<String>,
     pub letter_spacing: f64,
     pub word_spacing: f64,
     pub color: [u8; 4],
@@ -124,6 +140,9 @@ impl ComputedStyle {
             text_transform: TextTransform::None,
             word_break: WordBreak::Normal,
             line_break: LineBreak::Auto,
+            text_combine_upright: TextCombineUpright::None,
+            text_spacing_trim: TextSpacingTrim::Normal,
+            text_emphasis: None,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             color: [0, 0, 0, 255],
@@ -154,6 +173,9 @@ impl ComputedStyle {
             text_transform: parent.text_transform,
             word_break: parent.word_break,
             line_break: parent.line_break,
+            text_combine_upright: parent.text_combine_upright,
+            text_spacing_trim: parent.text_spacing_trim,
+            text_emphasis: parent.text_emphasis.clone(),
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             color: parent.color,
@@ -403,23 +425,42 @@ impl StyleEngine {
             }
         }
 
-        // 第二遍：先应用 `font-size`，使后续 `em` 长度能基于本节点最终字号计算。
+        // 第二遍：先应用 `font-size`、`writing-mode`、`direction`，使后续 `em` 与逻辑外边距基于最终书写方向计算。
         let parent_fs = parent_style.font_size;
-        let apply_font_size = |style: &mut ComputedStyle, k: &str, raw_v: &str| {
-            if k == "font-size" {
-                let resolved = resolve_vars(raw_v, &style.custom_props);
-                if let Some(px) = parse_font_size(&resolved, parent_fs, root_font_size) {
-                    style.font_size = px;
+        let apply_early = |style: &mut ComputedStyle, k: &str, raw_v: &str| {
+            let resolved = resolve_vars(raw_v, &style.custom_props);
+            match k {
+                "font-size" => {
+                    if let Some(px) = parse_font_size(&resolved, parent_fs, root_font_size) {
+                        style.font_size = px;
+                    }
                 }
+                "writing-mode" => {
+                    style.writing_mode = match resolved.trim().to_ascii_lowercase().as_str() {
+                        "horizontal-tb" => WritingMode::HorizontalTb,
+                        "vertical-rl" => WritingMode::VerticalRl,
+                        "vertical-lr" => WritingMode::VerticalLr,
+                        _ => style.writing_mode,
+                    };
+                }
+                "direction" => {
+                    let val = resolved.trim();
+                    if val.eq_ignore_ascii_case("rtl") {
+                        style.direction = Direction::Rtl;
+                    } else if val.eq_ignore_ascii_case("ltr") {
+                        style.direction = Direction::Ltr;
+                    }
+                }
+                _ => {}
             }
         };
         for (_, _, _, decls) in &matched {
             for (k, v) in *decls {
-                apply_font_size(&mut style, k, v);
+                apply_early(&mut style, k, v);
             }
         }
         for (k, v) in &inline_decls {
-            apply_font_size(&mut style, k, v);
+            apply_early(&mut style, k, v);
         }
 
         let cur_root_fs = if is_root {
@@ -431,14 +472,18 @@ impl StyleEngine {
         // 第三遍：应用全部其余 CSS 声明。
         for (_, _, _, decls) in &matched {
             for (k, v) in *decls {
-                if k != "font-size" && !k.starts_with("--") {
+                if !matches!(k.as_str(), "font-size" | "writing-mode" | "direction")
+                    && !k.starts_with("--")
+                {
                     let resolved = resolve_vars(v, &style.custom_props);
                     apply_declaration(&mut style, k, &resolved, cur_root_fs);
                 }
             }
         }
         for (k, v) in &inline_decls {
-            if k != "font-size" && !k.starts_with("--") {
+            if !matches!(k.as_str(), "font-size" | "writing-mode" | "direction")
+                && !k.starts_with("--")
+            {
                 let resolved = resolve_vars(v, &style.custom_props);
                 apply_declaration(&mut style, k, &resolved, cur_root_fs);
             }
@@ -453,14 +498,14 @@ impl StyleEngine {
     }
 }
 
-/// Chromium UA 默认样式表核心子集。
+/// Chromium UA 默认样式表核心子集（块级默认外边距采用逻辑属性，自动适配竖排）。
 const UA_STYLESHEET: &str = r#"
 head, title, meta, link, style, script, template, noscript, rp { display: none; }
 html, body, div, p, ul, ol, li, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre { display: block; }
 body { margin: 8px; }
-p { margin-top: 1em; margin-bottom: 1em; }
-h1 { font-size: 2em; font-weight: 700; margin-top: 0.67em; margin-bottom: 0.67em; }
-h2 { font-size: 1.5em; font-weight: 700; margin-top: 0.83em; margin-bottom: 0.83em; }
+p { margin-block-start: 1em; margin-block-end: 1em; }
+h1 { font-size: 2em; font-weight: 700; margin-block-start: 0.67em; margin-block-end: 0.67em; }
+h2 { font-size: 1.5em; font-weight: 700; margin-block-start: 0.83em; margin-block-end: 0.83em; }
 b, strong { font-weight: 700; }
 u { text-decoration: underline; }
 s, del { text-decoration: line-through; }
@@ -559,6 +604,28 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 _ => style.line_break,
             };
         }
+        "text-combine-upright" => {
+            style.text_combine_upright = match val.to_ascii_lowercase().as_str() {
+                "all" => TextCombineUpright::All,
+                "none" => TextCombineUpright::None,
+                _ => style.text_combine_upright,
+            };
+        }
+        "text-spacing-trim" => {
+            style.text_spacing_trim = match val.to_ascii_lowercase().as_str() {
+                "normal" => TextSpacingTrim::Normal,
+                "space-all" => TextSpacingTrim::SpaceAll,
+                "trim-start" => TextSpacingTrim::TrimStart,
+                _ => style.text_spacing_trim,
+            };
+        }
+        "text-emphasis" | "text-emphasis-style" => {
+            if val.eq_ignore_ascii_case("none") {
+                style.text_emphasis = None;
+            } else {
+                style.text_emphasis = Some(val.to_owned());
+            }
+        }
         "letter-spacing" => {
             if val.eq_ignore_ascii_case("normal") {
                 style.letter_spacing = 0.0;
@@ -630,6 +697,56 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
         "margin-left" => {
             if let Some(px) = parse_length_px(val, em, root_fs) {
                 style.margin[3] = px;
+            }
+        }
+        "margin-block-start" => {
+            if let Some(px) = parse_length_px(val, em, root_fs) {
+                let idx = match style.writing_mode {
+                    WritingMode::HorizontalTb => 0,
+                    WritingMode::VerticalRl => 1,
+                    WritingMode::VerticalLr => 3,
+                };
+                style.margin[idx] = px;
+            }
+        }
+        "margin-block-end" => {
+            if let Some(px) = parse_length_px(val, em, root_fs) {
+                let idx = match style.writing_mode {
+                    WritingMode::HorizontalTb => 2,
+                    WritingMode::VerticalRl => 3,
+                    WritingMode::VerticalLr => 1,
+                };
+                style.margin[idx] = px;
+            }
+        }
+        "margin-inline-start" => {
+            if let Some(px) = parse_length_px(val, em, root_fs) {
+                let idx = match style.writing_mode {
+                    WritingMode::HorizontalTb => {
+                        if style.direction == Direction::Rtl {
+                            1
+                        } else {
+                            3
+                        }
+                    }
+                    WritingMode::VerticalRl | WritingMode::VerticalLr => 0,
+                };
+                style.margin[idx] = px;
+            }
+        }
+        "margin-inline-end" => {
+            if let Some(px) = parse_length_px(val, em, root_fs) {
+                let idx = match style.writing_mode {
+                    WritingMode::HorizontalTb => {
+                        if style.direction == Direction::Rtl {
+                            3
+                        } else {
+                            1
+                        }
+                    }
+                    WritingMode::VerticalRl | WritingMode::VerticalLr => 2,
+                };
+                style.margin[idx] = px;
             }
         }
         "padding" => {

@@ -7,12 +7,14 @@
 //! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
 
 use std::collections::BTreeSet;
+use std::str::FromStr;
 
 use icu_segmenter::{
     GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineBreakWordOption,
     LineSegmenter,
 };
-use rustybuzz::{Direction as HbDirection, UnicodeBuffer};
+use rustybuzz::ttf_parser::Tag;
+use rustybuzz::{script, Direction as HbDirection, Feature, Language, Script, UnicodeBuffer};
 use unicode_bidi::{BidiInfo, Level};
 
 use crate::fonts::{FontRegistry, LoadedFont};
@@ -131,7 +133,19 @@ pub struct ShapedGlyph {
     pub y_offset: f64,
 }
 
-/// 一次整形的结果（视觉从左到右排列）。
+impl ShapedGlyph {
+    /// 取当前排版行进轴上的正向前进距离（水平取 `x_advance`，竖排取 `-y_advance`）。
+    #[inline]
+    pub fn inline_advance(&self, vertical: bool) -> f64 {
+        if vertical {
+            -self.y_advance
+        } else {
+            self.x_advance
+        }
+    }
+}
+
+/// 一次整形的结果（视觉顺序排列）。
 #[derive(Debug, Clone)]
 pub struct ShapedRun {
     pub font_family: String,
@@ -139,17 +153,102 @@ pub struct ShapedRun {
     pub glyphs: Vec<ShapedGlyph>,
 }
 
-/// 对一段同字体、同方向的连续文本执行 `rustybuzz` HarfBuzz 整形。
-pub fn shape_run(
+/// `shape_run` 参数集合。
+#[derive(Debug, Clone, Copy)]
+pub struct ShapeOptions<'a> {
+    pub font_size: f64,
+    pub font_weight: u16,
+    pub rtl: bool,
+    pub vertical: bool,
+    pub lang: Option<&'a str>,
+    pub letter_spacing: f64,
+    pub word_spacing: f64,
+    pub han_kerning: bool,
+    pub prev_char: Option<char>,
+    pub next_char: Option<char>,
+    pub extra_features: &'a [Feature],
+}
+
+/// CJK 标点挤压分类（对应 Blink `HanKerning::CharType` / CSS Text 4 `text-spacing-trim`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HanPunctType {
+    Other,
+    Open,
+    Close,
+    Dot,
+}
+
+fn classify_han_punct(ch: char, font: &LoadedFont) -> HanPunctType {
+    let kind = match ch {
+        '「' | '『' | '（' | '〔' | '［' | '｛' | '〈' | '《' | '【' | '〝' | '‘' | '“' => {
+            HanPunctType::Open
+        }
+        '」' | '』' | '）' | '〕' | '］' | '｝' | '〉' | '》' | '】' | '〞' | '〟' | '’' | '”' => {
+            HanPunctType::Close
+        }
+        '、' | '。' | '，' | '．' => HanPunctType::Dot,
+        _ => return HanPunctType::Other,
+    };
+    // 仅对字体中真正为全宽字形的标点启用 CJK 挤压（避免拉丁字体比例弯引号被误挤）。
+    if font.is_fullwidth_char(ch) {
+        kind
+    } else {
+        HanPunctType::Other
+    }
+}
+
+fn is_close_or_dot(t: HanPunctType) -> bool {
+    matches!(t, HanPunctType::Close | HanPunctType::Dot)
+}
+
+/// 为行内 CJK 标点计算 Blink `HanKerning`（CSS Text 4 `text-spacing-trim: normal`）对应的
+/// OpenType `halt` / `vhal` 特性范围列表。
+fn compute_han_kerning_features(
     text: &str,
     font: &LoadedFont,
-    font_size: f64,
-    font_weight: u16,
-    rtl: bool,
-    letter_spacing: f64,
-    word_spacing: f64,
-) -> ShapedRun {
-    let Some(face) = font.rustybuzz_face(font_weight) else {
+    vertical: bool,
+    prev_char: Option<char>,
+    next_char: Option<char>,
+) -> Vec<Feature> {
+    let chars: Vec<(usize, usize, HanPunctType)> = text
+        .char_indices()
+        .map(|(s, ch)| (s, s + ch.len_utf8(), classify_han_punct(ch, font)))
+        .collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+
+    let tag = if vertical {
+        Tag::from_bytes(b"vhal")
+    } else {
+        Tag::from_bytes(b"halt")
+    };
+    let prev_outer = prev_char.map_or(HanPunctType::Other, |c| classify_han_punct(c, font));
+    let next_outer = next_char.map_or(HanPunctType::Other, |c| classify_han_punct(c, font));
+
+    let mut features: Vec<Feature> = Vec::new();
+    for (i, &(bs, be, cur)) in chars.iter().enumerate() {
+        let prev_t = if i > 0 { chars[i - 1].2 } else { prev_outer };
+        let next_t = if i + 1 < chars.len() {
+            chars[i + 1].2
+        } else {
+            next_outer
+        };
+        let should_trim = match cur {
+            HanPunctType::Open => prev_t != HanPunctType::Other,
+            HanPunctType::Close | HanPunctType::Dot => is_close_or_dot(next_t),
+            HanPunctType::Other => false,
+        };
+        if should_trim {
+            features.push(Feature::new(tag, 1, bs..be));
+        }
+    }
+    features
+}
+
+/// 对一段同字体、同方向的连续文本执行 `rustybuzz` HarfBuzz 整形。
+pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> ShapedRun {
+    let Some(face) = font.rustybuzz_face(opts.font_weight) else {
         return ShapedRun {
             font_family: font.family.clone(),
             total_advance: 0.0,
@@ -158,17 +257,43 @@ pub fn shape_run(
     };
 
     let upem = f64::from(face.units_per_em()).max(1.0);
-    let scale = font_size / upem;
+    let scale = opts.font_size / upem;
 
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(text);
-    buffer.set_direction(if rtl {
+    buffer.set_direction(if opts.vertical {
+        HbDirection::TopToBottom
+    } else if opts.rtl {
         HbDirection::RightToLeft
     } else {
         HbDirection::LeftToRight
     });
+    if let Some(lang) = opts.lang {
+        if let Ok(hb_lang) = Language::from_str(lang) {
+            buffer.set_language(hb_lang);
+        }
+        // 当分段仅含空格/标点（UAX #24 Common）时，结合文档语言设置默认脚本，
+        // 对齐 Blink ScriptRunIterator 使字体 `locl`（如 NotoSansKR `hang/KOR ` 空格）生效。
+        if text.chars().all(|c| !c.is_alphabetic()) {
+            if let Some(sc) = default_script_for_lang(lang) {
+                buffer.set_script(sc);
+            }
+        }
+    }
 
-    let output = rustybuzz::shape(&face, &[], buffer);
+    let mut features: Vec<Feature> = Vec::new();
+    if opts.han_kerning {
+        features.extend(compute_han_kerning_features(
+            text,
+            font,
+            opts.vertical,
+            opts.prev_char,
+            opts.next_char,
+        ));
+    }
+    features.extend_from_slice(opts.extra_features);
+
+    let output = rustybuzz::shape(&face, &features, buffer);
     let infos = output.glyph_infos();
     let positions = output.glyph_positions();
 
@@ -178,18 +303,31 @@ pub fn shape_run(
     for (info, pos) in infos.iter().zip(positions.iter()) {
         let cluster_byte = info.cluster as usize;
         let mut x_adv = f64::from(pos.x_advance) * scale;
-        let y_adv = f64::from(pos.y_advance) * scale;
+        let mut y_adv = f64::from(pos.y_advance) * scale;
         let x_off = f64::from(pos.x_offset) * scale;
         let y_off = f64::from(pos.y_offset) * scale;
 
-        // 仅在有前进宽度的基字形上叠加字距 / 词距（避免附加组合符号被拉开）。
-        if x_adv > 0.0 {
-            x_adv += letter_spacing;
-            if text[cluster_byte..].starts_with(' ') {
-                x_adv += word_spacing;
+        if opts.vertical {
+            let mut v_adv = -y_adv;
+            if v_adv > 0.0 {
+                v_adv += opts.letter_spacing;
+                if text[cluster_byte..].starts_with(' ') {
+                    v_adv += opts.word_spacing;
+                }
             }
+            y_adv = -v_adv;
+            total_advance += v_adv;
+        } else {
+            // 仅在有前进宽度的基字形上叠加字距 / 词距（避免附加组合符号被拉开）。
+            if x_adv > 0.0 {
+                x_adv += opts.letter_spacing;
+                if text[cluster_byte..].starts_with(' ') {
+                    x_adv += opts.word_spacing;
+                }
+            }
+            total_advance += x_adv;
         }
-        total_advance += x_adv;
+
         glyphs.push(ShapedGlyph {
             glyph_id: info.glyph_id as u16,
             cluster_byte,
@@ -205,6 +343,51 @@ pub fn shape_run(
         total_advance,
         glyphs,
     }
+}
+
+fn default_script_for_lang(lang: &str) -> Option<Script> {
+    let primary = lang.split(['-', '_']).next().unwrap_or("");
+    match primary {
+        "ko" => Some(script::HANGUL),
+        "ja" => Some(script::HAN),
+        "zh" => Some(script::HAN),
+        "ar" | "fa" | "ur" => Some(script::ARABIC),
+        "th" => Some(script::THAI),
+        "ru" | "uk" | "bg" | "sr" => Some(script::CYRILLIC),
+        _ => None,
+    }
+}
+
+/// 按 UAX #50（CSS Writing Modes `text-orientation: mixed`）判断字符在竖排中是否直立显示。
+pub fn is_vertical_upright(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x11FF       // Hangul Jamo
+        | 0x2018..=0x201F     // Curly quotes (U+201C/201D in CJK fonts)
+        | 0x2026              // Horizontal ellipsis
+        | 0x2E80..=0x2FDF     // CJK Radicals / Kangxi
+        | 0x3000..=0x303F     // CJK Symbols and Punctuation
+        | 0x3040..=0x309F     // Hiragana
+        | 0x30A0..=0x30FF     // Katakana
+        | 0x3130..=0x318F     // Hangul Compatibility Jamo
+        | 0x31F0..=0x33FF     // Katakana Ext / CJK Enclosed / Compatibility
+        | 0x3400..=0x4DBF     // CJK Unified Ideographs Ext A
+        | 0x4E00..=0x9FFF     // CJK Unified Ideographs
+        | 0xA960..=0xA97F     // Hangul Jamo Ext A
+        | 0xAC00..=0xD7AF     // Hangul Syllables
+        | 0xF900..=0xFAFF     // CJK Compatibility Ideographs
+        | 0xFE10..=0xFE1F     // Vertical Forms
+        | 0xFE30..=0xFE4F     // CJK Compatibility Forms
+        | 0xFF01..=0xFF60     // Fullwidth ASCII variants
+        | 0xFFE0..=0xFFE6     // Fullwidth symbols
+        | 0x20000..=0x2FA1F   // CJK Unified Ideographs Ext B+
+    )
+}
+
+/// 判断字符是否属于在 CSS Ruby `space-around` 均分时允许展开间距的 CJK 字符。
+pub fn is_cjk_expansion_char(ch: char) -> bool {
+    is_vertical_upright(ch)
 }
 
 /// 双向重排后的视觉段（从左到右顺序）。
