@@ -13,7 +13,8 @@ body { margin: 8px; font-family: var(--fl-font-arabic); }
 </head>
 <body>
 <p class="sample">الأشكال السياقية: هـ ـهـ ـه ه، كتابة متصلة مع لام ألف: لا، لأ، لإ، لآ، والإسلام والسلام.</p>
-<p class="sample">فصل بـ ZWNJ: مي&#x200C;خواهم / كتاب&#x200C;ها؛ وصل بـ ZWJ: &#x200D;ب&#x200D; و&#x200D;س&#x200D;.</p>
+<!-- ZWNJ 的样例是波斯语（阿拉伯语正字法里几乎不用 ZWNJ），按波斯语正字法用 ی / ک，并以 lang="fa" 标注 -->
+<p class="sample">فصل بـ ZWNJ: <span lang="fa">می&#x200C;خواهم / کتاب&#x200C;ها</span>؛ وصل بـ ZWJ: &#x200D;ب&#x200D; و&#x200D;س&#x200D;.</p>
 <p class="sample">تلوين حرف داخل كلمة متصلة: م<span class="hl">رح</span>با بالعالم.</p>
 </body>
 </html>
