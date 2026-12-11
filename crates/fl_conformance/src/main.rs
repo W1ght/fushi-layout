@@ -9,7 +9,10 @@
 //! fl-conformance fuzz reduce <失败用例.html> --cmd <校验命令> [--out <最小用例.html>] [--archive-corpus <corpus 目录>]
 //! fl-conformance fuzz run <工作目录> --engine-cmd <模板> [--script <文字|all>] [--count <N>] [--seed <S>]
 //!                [--conformance <目录>] [--ref-cmd <模板>] [--node <node>] [--chrome <路径>] [--tolerance <px>] [--no-archive]
-//! fl-conformance local-dict <条目目录> <参考目录> <被测目录> --name <词典名> --format <格式> --variant <组合> [--sample <N>] [--seed <S>] [--tolerance <px>] [--markdown-out <报告.md>]
+//! fl-conformance local-dict <条目目录> --engine-cmd <模板> --name <词典名> --format <格式> [--sample <N>] [--seed <S>]
+//!                [--tolerance <px>] [--markdown-out <报告.md>] [--sample-list <本机清单.local.json>]
+//!                [--ref-cmd <模板>] [--conformance <目录>] [--node <node>] [--chrome|--viewport|--dpr|--font-size|--line-height <值>]
+//!                [--work <目录>] [--debug]
 //! fl-conformance ratchet check <基线 ratchet.json> <本次结果.json>
 //! fl-conformance ratchet bump  <基线 ratchet.json> <本次结果.json>
 //! ```
@@ -34,7 +37,8 @@ const USAGE: &str = "用法：
       校验命令退出码：0 不复现，1 复现，125 无法判定；其他按工具错误中止
   fl-conformance fuzz run <工作目录> --engine-cmd <模板> [--script <文字|all>] [--count <N>] [--seed <S>] [--conformance <目录>] [--ref-cmd <模板>] [--node <node>] [--chrome <路径>] [--tolerance <px>] [--no-archive]
       被测端 / 参考端模板占位符 {html} {out} {case_id} {variant}；退出码 0 成功，1 该用例给不出结果，其他为工具错误
-  fl-conformance local-dict <条目目录> <参考目录> <被测目录> --name <词典名> --format <格式> --variant <组合> [--sample <N>] [--seed <S>] [--tolerance <px>] [--markdown-out <报告.md>]
+  fl-conformance local-dict <条目目录> --engine-cmd <模板> --name <词典名> --format <格式> [--sample <N>] [--seed <S>] [--tolerance <px>] [--markdown-out <报告.md>] [--sample-list <本机清单.local.json>] [--ref-cmd <模板>] [--conformance <目录>] [--node <node>] [--chrome|--viewport|--dpr|--font-size|--line-height <值>] [--work <目录>] [--debug]
+      对抽中的条目自己调用参考端 extract.mjs（--case-root 指向条目目录）与被测端；模板占位符 {html} {out} {case_id} {variant}，退出码 0 成功 / 1 该条给不出结果 / 其他为工具错误
   fl-conformance ratchet check <基线.json> <结果.json>
   fl-conformance ratchet bump  <基线.json> <结果.json>";
 
@@ -107,9 +111,7 @@ fn run(argv: &[&str]) -> Result<bool, String> {
         ["fuzz", "generate", out_dir, rest @ ..] => run_fuzz_generate(out_dir, rest),
         ["fuzz", "reduce", input_html, rest @ ..] => run_fuzz_reduce(input_html, rest),
         ["fuzz", "run", work_dir, rest @ ..] => run_fuzz_run(work_dir, rest),
-        ["local-dict", entries_dir, ref_dir, actual_dir, rest @ ..] => {
-            run_local_dict(entries_dir, ref_dir, actual_dir, rest)
-        }
+        ["local-dict", entries_dir, rest @ ..] => run_local_dict(entries_dir, rest),
         ["ratchet", "check", baseline, results] => {
             let b = ratchet::Ratchet::from_json(&read(baseline)?)?;
             let r = ratchet::Ratchet::from_json(&read(results)?)?;
@@ -524,19 +526,21 @@ fn run_fuzz_run(work_dir: &str, rest: &[&str]) -> Result<bool, String> {
     Ok(report.all_passed())
 }
 
-fn run_local_dict(
-    entries_dir: &str,
-    ref_dir: &str,
-    actual_dir: &str,
-    rest: &[&str],
-) -> Result<bool, String> {
+fn run_local_dict(entries_dir: &str, rest: &[&str]) -> Result<bool, String> {
     let mut dict_name: Option<&str> = None;
     let mut format: Option<&str> = None;
-    let mut variant: Option<&str> = None;
+    let mut engine_cmd: Option<&str> = None;
+    let mut ref_cmd: Option<&str> = None;
+    let mut conformance = "conformance";
+    let mut node = "node";
+    let mut extract_args: Vec<String> = Vec::new();
     let mut sample_size: usize = 100;
     let mut seed: u64 = 1;
     let mut tolerance: f64 = diff::DEFAULT_TOLERANCE;
     let mut markdown_out: Option<&str> = None;
+    let mut sample_list: Option<&str> = None;
+    let mut work: Option<&str> = None;
+    let mut debug = false;
 
     let mut i: usize = 0;
     while i < rest.len() {
@@ -551,7 +555,15 @@ fn run_local_dict(
         match flag {
             "--name" => dict_name = Some(next(&mut i)?),
             "--format" => format = Some(next(&mut i)?),
-            "--variant" => variant = Some(next(&mut i)?),
+            "--engine-cmd" => engine_cmd = Some(next(&mut i)?),
+            "--ref-cmd" => ref_cmd = Some(next(&mut i)?),
+            "--conformance" => conformance = next(&mut i)?,
+            "--node" => node = next(&mut i)?,
+            "--chrome" | "--viewport" | "--dpr" | "--font-size" | "--line-height" => {
+                let v = next(&mut i)?;
+                extract_args.push(flag.to_owned());
+                extract_args.push(v.to_owned());
+            }
             "--sample" => {
                 let raw = next(&mut i)?;
                 sample_size = raw
@@ -573,6 +585,9 @@ fn run_local_dict(
                 tolerance = parsed;
             }
             "--markdown-out" => markdown_out = Some(next(&mut i)?),
+            "--sample-list" => sample_list = Some(next(&mut i)?),
+            "--work" => work = Some(next(&mut i)?),
+            "--debug" => debug = true,
             _ => return Err(USAGE.to_owned()),
         }
         i += 1;
@@ -580,21 +595,58 @@ fn run_local_dict(
 
     let name = dict_name.ok_or_else(|| "local-dict 必须提供 --name <词典名>".to_owned())?;
     let fmt = format.ok_or_else(|| "local-dict 必须提供 --format <格式>".to_owned())?;
-    let var = variant.ok_or_else(|| "local-dict 必须提供 --variant <组合>".to_owned())?;
+    let engine_cmd =
+        engine_cmd.ok_or_else(|| "local-dict 必须提供 --engine-cmd <被测端命令模板>".to_owned())?;
+    let entries_path = Path::new(entries_dir);
+    local_dict::check_entries_dir_outside_corpus(entries_path)?;
 
-    let (total_discovered, entries) =
-        local_dict::sample_entries(Path::new(entries_dir), sample_size, seed)?;
-    let report = local_dict::evaluate_sample(
-        name,
-        fmt,
-        var,
-        seed,
-        total_discovered,
-        &entries,
-        Path::new(ref_dir),
-        Path::new(actual_dir),
+    let (total_discovered, entries) = local_dict::sample_entries(entries_path, sample_size, seed)?;
+
+    // 抽中了哪些条目只写本机清单（*.local.json 已被 .gitignore 忽略），不进报告。
+    let list_path = sample_list.map_or_else(
+        || format!("local-dict-seed{seed}.sample.local.json"),
+        str::to_owned,
+    );
+    fs::write(&list_path, local_dict::sample_manifest_json(&entries))
+        .map_err(|e| format!("写不了本机抽样清单 {list_path}：{e}"))?;
+
+    // 只在自己建的子目录里放中间转储，清理时也只删它。
+    let work_dir = work
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("fl-local-dict-{}", std::process::id()));
+    let reference = match ref_cmd {
+        Some(t) => pair_run::Reference::Command(t.to_owned()),
+        None => pair_run::Reference::Extract {
+            node: node.to_owned(),
+            script: Path::new(conformance).join("reference").join("extract.mjs"),
+            extra_args: extract_args,
+        },
+    };
+    let runner = pair_run::PairRunner {
+        reference,
+        engine_cmd: engine_cmd.to_owned(),
         tolerance,
-    )?;
+        work_dir: work_dir.clone(),
+    };
+    let info = local_dict::ReportInfo {
+        dict_name: name.to_owned(),
+        format: fmt.to_owned(),
+        seed,
+    };
+    let result =
+        local_dict::evaluate_sample(&info, total_discovered, &entries, entries_path, &runner);
+    // 中间转储里有条目文本，跑完就删。
+    let _ = fs::remove_dir_all(&work_dir);
+    let report = result.map_err(|e| {
+        if debug {
+            e.full()
+        } else {
+            format!(
+                "工具错误，已中止：{}（加 --debug 查看本机诊断细节，可能含条目路径，勿公开）",
+                e.summary
+            )
+        }
+    })?;
 
     if let Some(md_path) = markdown_out {
         if let Some(parent) = Path::new(md_path).parent() {
@@ -612,13 +664,14 @@ fn run_local_dict(
         serde_json::to_string_pretty(&report).expect("LocalDictReport 序列化不会失败")
     );
     eprintln!(
-        "「{}」({fmt}) 抽样 {}/{} 条：通过 {}/{}（{:.2}%），所有词头与正文已脱敏",
+        "「{}」({fmt}) 抽样 {}/{} 条：通过 {}/{}（{:.2}%），参考端不可用 {}；报告已脱敏。\n本机抽样清单（含词头，勿公开）：{list_path}",
         report.dict_name,
         report.sampled,
         report.total_discovered,
         report.passed,
-        report.sampled,
-        report.pass_rate_pct
+        report.judged,
+        report.pass_rate_pct,
+        report.reference_unavailable
     );
     Ok(report.failed == 0)
 }

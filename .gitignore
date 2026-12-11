@@ -4,3 +4,9 @@
 node_modules/
 # fuzz reduce 写在原用例旁边的临时候选（正常退出会删除）
 *.fl-reduce-*.html
+# 本地词典对照（issue #21）：受版权保护的条目、本机抽样清单、本机报告草稿绝不入库
+/conformance/local-dict/
+*.local.json
+*.local.md
+*.mdx
+*.mdd

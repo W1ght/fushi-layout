@@ -1,53 +1,88 @@
 //! 本地真实词典抽样对照与脱敏汇总（Issue #21）。
 //!
 //! 真实词典（MDX/MDD、Yomitan、DSL、StarDict）受版权保护，不进入公共语料库。
-//! 本模块对本机导出的词典条目 HTML 做确定性抽样并比对参考端与被测端的 L1 转储，
-//! 严格剥离全部词头文件名、正文文本与字素簇字符串，仅输出通过数、失败类型计数与
-//! 结构指纹摘要，可直接用于向 `dictionaries.toml` 的 `[[targets]]` 回报兼容情况。
+//! 本模块对本机导出的词典条目 HTML 做确定性抽样，对抽中的每个条目**自己**调用参考端
+//! （`conformance/reference/extract.mjs`，`--case-root` 指向条目目录，条目原地渲染、
+//! 不需要也不应该复制进 `conformance/corpus/`）与被测端并比对（见 [`crate::pair_run`]）。
+//!
+//! 对外报告（JSON 与 Markdown）只含：通过数、差异类型计数、结构特征计数、失败条目的匿名编号、
+//! 大小分桶与首个差异的结构摘要。**报告里不出现任何来自条目内容的字符串**：脱敏按白名单
+//! 进行（差异类型名、纯数字 DOM 路径、数值字段、数组长度、几何偏差），新增字段默认被丢弃，
+//! 所以 `diff::Mismatch` 以后加变体或加字段也不会泄漏。抽中了哪些条目只写进本机清单
+//! （`*.local.json`，已在 .gitignore 忽略），供本机复现，不进报告。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use fl_tree::{LayoutDump, Rect};
+use fl_tree::Rect;
 use serde::Serialize;
+use serde_json::Value;
 
-use crate::diff::{self, Mismatch};
+use crate::diff::Mismatch;
+use crate::pair_run::{PairOutcome, PairRunner, ToolError};
 
 /// 单个被抽样条目的本机输入定位（不序列化到对外报告中）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SampledEntry {
     /// 脱敏匿名编号，如 `entry-0001`。
     pub anon_id: String,
-    /// 相对条目根目录的 POSIX 路径（仅本机读取文件用，严禁写入对外报告）。
+    /// 相对条目根目录的 POSIX 路径（只写进本机清单，严禁写入对外报告）。
     pub rel_path: String,
+    #[serde(skip)]
     pub html_path: PathBuf,
 }
 
-/// 单个失败条目的脱敏结构摘要（不含任何正文、词头或本机路径）。
+/// 单条失败的类别（不含任何条目内容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// L1 有不一致。
+    Mismatch,
+    /// 被测端报告无法排版（退出码 1）。
+    EngineFailed,
+    /// 按 BOM / `<meta charset>` 都解不出合法文本（编码声明错误或文件损坏）。
+    Undecodable,
+}
+
+/// 单个失败条目的脱敏结构摘要（不含任何正文、词头、标签名、属性值或本机路径）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RedactedFailure {
     pub anon_id: String,
-    pub html_bytes: usize,
+    /// 大小分桶（不给精确字节数，避免按长度反查词条）。
+    pub size_bucket: &'static str,
     /// 检测到的 HTML/CSS 结构特征（如 `custom-properties`、`pseudo-elements`、`scripts`）。
     pub features: Vec<String>,
-    /// 若缺少参考/被测转储或 JSON 无效，记录脱敏错误类别。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub io_error_kind: Option<&'static str>,
+    pub kind: FailureKind,
     pub mismatch_count: usize,
     pub mismatches_by_kind: BTreeMap<String, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_mismatch: Option<RedactedMismatch>,
 }
 
-/// 单处 L1 差异的脱敏视图（剥离全部文本与字符串，仅保留结构路径、类型与数值偏差）。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// 单处 L1 差异的脱敏视图：只保留白名单里的结构信息。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RedactedMismatch {
-    pub kind: &'static str,
+    /// 差异类型（`diff::Mismatch` 的变体名，snake_case）；不合规时为 `unknown`。
+    pub kind: String,
+    /// 元素路径，只在它是纯数字下标路径（如 `1/0/3`）时保留。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// `meta` 差异的字段名，只在已知字段集内保留（不含两端的值）。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    pub field: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_index: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// 两端是数组时的长度（文本数组只给长度，不给内容）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_len: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_len: Option<usize>,
+    /// 两端是矩形（或等长矩形数组）时的最大分量偏差（CSS px）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_rect_delta: Option<f64>,
 }
@@ -57,12 +92,17 @@ pub struct RedactedMismatch {
 pub struct LocalDictReport {
     pub dict_name: String,
     pub format: String,
+    /// 参考端转储里的矩阵组合 id（全部条目都给不出参考答案时为 `-`）。
     pub variant: String,
     pub seed: u64,
     pub total_discovered: usize,
     pub sampled: usize,
+    /// 参考端给出了可信答案、参与判定的条数（= passed + failed）。
+    pub judged: usize,
     pub passed: usize,
     pub failed: usize,
+    /// 参考端给不出可信答案（字体回退到锁定字体之外等），不计入通过率。
+    pub reference_unavailable: usize,
     pub pass_rate_pct: f64,
     /// 所有抽样条目的特征出现次数统计。
     pub sampled_feature_counts: BTreeMap<String, usize>,
@@ -73,7 +113,38 @@ pub struct LocalDictReport {
     pub failures: Vec<RedactedFailure>,
 }
 
-/// 递归发现目录下全部 `.html` 条目，按确定性种子抽样最多 `sample_size` 条。
+/// 报告里的元信息（使用者自己填写的词典名与格式）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReportInfo {
+    pub dict_name: String,
+    pub format: String,
+    pub seed: u64,
+}
+
+/// 条目目录不能放在 `conformance/corpus/` 下：受版权条目不进仓库，工具也不需要它们在那里。
+pub fn check_entries_dir_outside_corpus(entries_dir: &Path) -> Result<(), String> {
+    let abs = std::path::absolute(entries_dir).map_err(|e| format!("无法解析条目目录：{e}"))?;
+    let names: Vec<String> = abs
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if names
+        .windows(2)
+        .any(|w| w[0] == "conformance" && w[1] == "corpus")
+    {
+        return Err(
+            "条目目录位于 conformance/corpus/ 之下：受版权保护的词典条目不得放进语料库。\
+             请放在仓库外，或放在已被 .gitignore 忽略的 conformance/local-dict/ 下。"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// 递归发现目录下全部 `.html` / `.htm` 条目，按确定性种子抽样最多 `sample_size` 条。
 pub fn sample_entries(
     entries_dir: &Path,
     sample_size: usize,
@@ -87,10 +158,7 @@ pub fn sample_entries(
     files.sort();
     let total = files.len();
     if total == 0 {
-        return Err(format!(
-            "条目目录 {} 下没有找到任何 .html 文件",
-            entries_dir.display()
-        ));
+        return Err("条目目录下没有找到任何 .html 文件".to_owned());
     }
 
     let k = sample_size.min(total);
@@ -109,7 +177,7 @@ pub fn sample_entries(
         let html_path = files[idx].clone();
         let rel = html_path
             .strip_prefix(entries_dir)
-            .map_err(|e| format!("无法计算相对路径：{e}"))?;
+            .map_err(|_| "无法计算条目的相对路径".to_owned())?;
         out.push(SampledEntry {
             anon_id: format!("entry-{:04}", seq + 1),
             rel_path: path_to_posix(rel),
@@ -119,7 +187,60 @@ pub fn sample_entries(
     Ok((total, out))
 }
 
-/// 提取 HTML/CSS 的纯结构特征指纹（绝不读取或保留任何词条正文）。
+/// 按 BOM 与 `<meta charset>` 解码条目（HTML 编码嗅探的子集）；没有声明时按 UTF-8。
+/// 解不出合法文本返回 `None`，调用方把该条记为单条失败，继续跑其余条目。
+pub fn decode_entry(bytes: &[u8]) -> Option<String> {
+    if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding
+            .decode_without_bom_handling_and_without_replacement(&bytes[bom_len..])
+            .map(|s| s.into_owned());
+    }
+    let encoding = sniff_meta_charset(bytes).unwrap_or(encoding_rs::UTF_8);
+    // UTF-16 只能靠 BOM 识别；meta 里声明 utf-16 按 HTML 规范视为 UTF-8。
+    let encoding = if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        encoding_rs::UTF_8
+    } else {
+        encoding
+    };
+    encoding
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .map(|s| s.into_owned())
+}
+
+/// 在前 1024 字节里找 `charset=<标签>`（覆盖 `<meta charset>` 与 `http-equiv` 两种写法）。
+fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let head = &bytes[..bytes.len().min(1024)];
+    let lower: Vec<u8> = head.iter().map(u8::to_ascii_lowercase).collect();
+    let needle = b"charset=";
+    let pos = lower.windows(needle.len()).position(|w| w == needle)?;
+    let rest = &lower[pos + needle.len()..];
+    let rest = rest
+        .strip_prefix(b"\"")
+        .or_else(|| rest.strip_prefix(b"'"))
+        .unwrap_or(rest);
+    let end = rest
+        .iter()
+        .position(|b| {
+            matches!(
+                b,
+                b'"' | b'\'' | b';' | b'>' | b' ' | b'/' | b'\t' | b'\n' | b'\r'
+            )
+        })
+        .unwrap_or(rest.len());
+    encoding_rs::Encoding::for_label(&rest[..end])
+}
+
+/// 文件大小分桶。
+pub fn size_bucket(bytes: usize) -> &'static str {
+    match bytes {
+        0..=1023 => "<1KiB",
+        1024..=4095 => "1-4KiB",
+        4096..=16383 => "4-16KiB",
+        16384..=65535 => "16-64KiB",
+        _ => ">=64KiB",
+    }
+}
+
 pub fn fingerprint_html(html: &str) -> Vec<String> {
     let lower = html.to_ascii_lowercase();
     let mut features: BTreeSet<&'static str> = BTreeSet::new();
@@ -204,126 +325,117 @@ pub fn fingerprint_html(html: &str) -> Vec<String> {
     features.into_iter().map(str::to_owned).collect()
 }
 
-/// 批量比对抽样词条的参考转储与被测转储，产出严格脱敏报告。
-#[allow(clippy::too_many_arguments)]
+/// 对抽中的条目逐条跑参考端与被测端并比对，产出脱敏报告。
+///
+/// 单条的问题（解码失败、参考端给不出答案、被测端报告无法排版、L1 不一致）记进报告后继续；
+/// 只有工具错误（命令崩溃、契约被违反）才中止，返回的 [`ToolError::summary`] 不含条目路径。
 pub fn evaluate_sample(
-    dict_name: &str,
-    format: &str,
-    variant: &str,
-    seed: u64,
+    info: &ReportInfo,
     total_discovered: usize,
     entries: &[SampledEntry],
-    ref_dir: &Path,
-    actual_dir: &Path,
-    tolerance: f64,
-) -> Result<LocalDictReport, String> {
-    if !tolerance.is_finite() || tolerance < 0.0 {
-        return Err(format!("容差必须是有限非负数：{tolerance}"));
-    }
-
+    entries_dir: &Path,
+    runner: &PairRunner,
+) -> Result<LocalDictReport, ToolError> {
     let mut passed: usize = 0;
+    let mut reference_unavailable: usize = 0;
+    let mut variant: Option<String> = None;
     let mut sampled_feature_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut failing_feature_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_mismatches_by_kind: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures: Vec<RedactedFailure> = Vec::new();
 
     for entry in entries {
-        let html = fs::read_to_string(&entry.html_path)
-            .map_err(|e| format!("读不到抽样条目 {}：{e}", entry.anon_id))?;
+        let bytes = fs::read(&entry.html_path).map_err(|e| ToolError {
+            summary: format!("读不到抽样条目 {}（{:?}）", entry.anon_id, e.kind()),
+            detail: String::new(),
+        })?;
+        let size = size_bucket(bytes.len());
+        let mut fail = |kind: FailureKind,
+                        features: Vec<String>,
+                        mismatches: &[Mismatch],
+                        failures: &mut Vec<RedactedFailure>| {
+            for f in &features {
+                *failing_feature_counts.entry(f.clone()).or_insert(0) += 1;
+            }
+            let redacted: Vec<RedactedMismatch> = mismatches.iter().map(redact_mismatch).collect();
+            let mut per_entry: BTreeMap<String, usize> = BTreeMap::new();
+            for r in &redacted {
+                *per_entry.entry(r.kind.clone()).or_insert(0) += 1;
+                *total_mismatches_by_kind.entry(r.kind.clone()).or_insert(0) += 1;
+            }
+            failures.push(RedactedFailure {
+                anon_id: entry.anon_id.clone(),
+                size_bucket: size,
+                features,
+                kind,
+                mismatch_count: redacted.len(),
+                mismatches_by_kind: per_entry,
+                first_mismatch: redacted.into_iter().next(),
+            });
+        };
+
+        let Some(html) = decode_entry(&bytes) else {
+            fail(FailureKind::Undecodable, Vec::new(), &[], &mut failures);
+            continue;
+        };
         let features = fingerprint_html(&html);
         for f in &features {
             *sampled_feature_counts.entry(f.clone()).or_insert(0) += 1;
         }
 
-        let stem = entry
-            .rel_path
-            .strip_suffix(".html")
-            .unwrap_or(&entry.rel_path);
-        let ref_path = ref_dir.join(stem).join(format!("{variant}.json"));
-        let actual_path = actual_dir.join(stem).join(format!("{variant}.json"));
-
-        let ref_dump = match load_dump(&ref_path, "reference") {
-            Ok(d) => d,
-            Err(kind) => {
-                for f in &features {
-                    *failing_feature_counts.entry(f.clone()).or_insert(0) += 1;
-                }
-                failures.push(RedactedFailure {
-                    anon_id: entry.anon_id.clone(),
-                    html_bytes: html.len(),
-                    features,
-                    io_error_kind: Some(kind),
-                    mismatch_count: 0,
-                    mismatches_by_kind: BTreeMap::new(),
-                    first_mismatch: None,
-                });
+        let reference = match runner.run_reference(&entry.html_path, entries_dir)? {
+            crate::pair_run::SideResult::Dump(d) => d,
+            crate::pair_run::SideResult::Unavailable => {
+                reference_unavailable += 1;
                 continue;
             }
         };
-        let actual_dump = match load_dump(&actual_path, "actual") {
-            Ok(d) => d,
-            Err(kind) => {
-                for f in &features {
-                    *failing_feature_counts.entry(f.clone()).or_insert(0) += 1;
-                }
-                failures.push(RedactedFailure {
-                    anon_id: entry.anon_id.clone(),
-                    html_bytes: html.len(),
-                    features,
-                    io_error_kind: Some(kind),
-                    mismatch_count: 0,
-                    mismatches_by_kind: BTreeMap::new(),
-                    first_mismatch: None,
-                });
-                continue;
+        if variant.is_none() {
+            variant = Some(reference.meta.variant.clone());
+        }
+        let outcome = match runner.run_engine(
+            &entry.html_path,
+            entries_dir,
+            &reference.meta.case_id,
+            &reference.meta.variant,
+        )? {
+            crate::pair_run::SideResult::Dump(actual) => {
+                PairOutcome::Compared(crate::diff::compare(&reference, &actual, runner.tolerance))
             }
+            crate::pair_run::SideResult::Unavailable => PairOutcome::EngineFailed,
         };
-
-        let mismatches = diff::compare(&ref_dump, &actual_dump, tolerance);
-        if mismatches.is_empty() {
-            passed += 1;
-            continue;
+        match outcome {
+            PairOutcome::Compared(m) if m.is_empty() => passed += 1,
+            PairOutcome::Compared(m) => fail(FailureKind::Mismatch, features, &m, &mut failures),
+            PairOutcome::EngineFailed => {
+                fail(FailureKind::EngineFailed, features, &[], &mut failures)
+            }
+            PairOutcome::ReferenceUnavailable => reference_unavailable += 1,
         }
-
-        for f in &features {
-            *failing_feature_counts.entry(f.clone()).or_insert(0) += 1;
-        }
-        let mut per_entry_kinds: BTreeMap<String, usize> = BTreeMap::new();
-        for m in &mismatches {
-            let k = mismatch_kind_name(m).to_owned();
-            *per_entry_kinds.entry(k.clone()).or_insert(0) += 1;
-            *total_mismatches_by_kind.entry(k).or_insert(0) += 1;
-        }
-        let first_mismatch = mismatches.first().map(redact_mismatch);
-
-        failures.push(RedactedFailure {
-            anon_id: entry.anon_id.clone(),
-            html_bytes: html.len(),
-            features,
-            io_error_kind: None,
-            mismatch_count: mismatches.len(),
-            mismatches_by_kind: per_entry_kinds,
-            first_mismatch,
-        });
     }
 
     let sampled = entries.len();
-    let failed = sampled - passed;
-    let pass_rate_pct = if sampled == 0 {
+    let judged = sampled - reference_unavailable;
+    let failed = judged - passed;
+    let pass_rate_pct = if judged == 0 {
         0.0
     } else {
-        ((passed as f64) * 10000.0 / (sampled as f64)).round() / 100.0
+        ((passed as f64) * 10000.0 / (judged as f64)).round() / 100.0
     };
 
     Ok(LocalDictReport {
-        dict_name: dict_name.to_owned(),
-        format: format.to_owned(),
-        variant: variant.to_owned(),
-        seed,
+        dict_name: info.dict_name.clone(),
+        format: info.format.clone(),
+        variant: variant
+            .filter(|v| is_safe_token(v))
+            .unwrap_or_else(|| "-".to_owned()),
+        seed: info.seed,
         total_discovered,
         sampled,
+        judged,
         passed,
         failed,
+        reference_unavailable,
         pass_rate_pct,
         sampled_feature_counts,
         failing_feature_counts,
@@ -332,19 +444,25 @@ pub fn evaluate_sample(
     })
 }
 
+/// 本机清单：匿名编号 → 条目相对路径。只供本机复现，**不要公开**（文件名通常就是词头）。
+pub fn sample_manifest_json(entries: &[SampledEntry]) -> String {
+    serde_json::to_string_pretty(entries).expect("SampledEntry 序列化不会失败")
+}
+
 /// 将脱敏报告格式化为可直接贴进 GitHub issue / PR 的 Markdown 摘要。
 pub fn render_markdown(report: &LocalDictReport) -> String {
     let mut md = String::new();
     md.push_str(&format!("### 本地词典兼容回报：{}\n\n", report.dict_name));
     md.push_str(&format!(
-        "- 格式：`{}`\n- 组合：`{}`\n- 抽样：`{}` / `{}`（seed `{}`）\n- 通过率：**{}/{}（{:.2}%）**\n",
+        "- 格式：`{}`\n- 组合：`{}`\n- 抽样：`{}` / `{}`（seed `{}`）\n- 参考端不可用（不计入）：`{}`\n- 通过率：**{}/{}（{:.2}%）**\n",
         report.format,
         report.variant,
         report.sampled,
         report.total_discovered,
         report.seed,
+        report.reference_unavailable,
         report.passed,
-        report.sampled,
+        report.judged,
         report.pass_rate_pct
     ));
     if !report.mismatches_by_kind.is_empty() {
@@ -365,23 +483,24 @@ pub fn render_markdown(report: &LocalDictReport) -> String {
         }
     }
     if !report.failures.is_empty() {
-        md.push_str("\n#### 失败条目脱敏摘要（不含词头与正文）\n\n| 编号 | 字节 | 差异数 | 首个差异 | 结构特征 |\n|---|---|---|---|---|\n");
+        md.push_str("\n#### 失败条目脱敏摘要（不含词头与正文）\n\n| 编号 | 大小 | 类别 | 差异数 | 首个差异 | 结构特征 |\n|---|---|---|---|---|---|\n");
         for f in &report.failures {
-            let first = if let Some(io) = f.io_error_kind {
-                format!("`{io}`")
-            } else if let Some(m) = &f.first_mismatch {
-                match (&m.path, m.max_rect_delta) {
+            let first = match &f.first_mismatch {
+                Some(m) => match (&m.path, m.max_rect_delta) {
                     (Some(p), Some(d)) => format!("`{}` @ `{p}` (Δ{d:.3}px)", m.kind),
                     (Some(p), None) => format!("`{}` @ `{p}`", m.kind),
                     _ => format!("`{}`", m.kind),
-                }
-            } else {
-                "-".to_owned()
+                },
+                None => "-".to_owned(),
             };
+            let kind = serde_json::to_value(f.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
             md.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} |\n",
+                "| `{}` | {} | `{kind}` | {} | {} | {} |\n",
                 f.anon_id,
-                f.html_bytes,
+                f.size_bucket,
                 f.mismatch_count,
                 first,
                 if f.features.is_empty() {
@@ -395,167 +514,97 @@ pub fn render_markdown(report: &LocalDictReport) -> String {
     md
 }
 
-fn load_dump(path: &Path, role: &str) -> Result<LayoutDump, &'static str> {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => {
-            return Err(if role == "reference" {
-                "missing_reference"
-            } else {
-                "missing_actual"
-            });
-        }
-    };
-    LayoutDump::from_json(&text).map_err(|_| {
-        if role == "reference" {
-            "invalid_reference_json"
-        } else {
-            "invalid_actual_json"
-        }
-    })
+/// 脱敏一处差异。经由序列化后的 JSON 按白名单取字段，不对 `Mismatch` 做穷举匹配：
+/// 以后新增变体或字段（例如带 `text` 的变体）默认被丢弃，既不会编译失败也不会泄漏。
+pub fn redact_mismatch(m: &Mismatch) -> RedactedMismatch {
+    serde_json::to_value(m).map_or_else(
+        |_| RedactedMismatch {
+            kind: "unknown".to_owned(),
+            ..RedactedMismatch::default()
+        },
+        |v| redact_mismatch_value(&v),
+    )
 }
 
-fn mismatch_kind_name(m: &Mismatch) -> &'static str {
-    match m {
-        Mismatch::Meta { .. } => "meta",
-        Mismatch::Path { .. } => "path",
-        Mismatch::Tag { .. } => "tag",
-        Mismatch::MissingChild { .. } => "missing_child",
-        Mismatch::ExtraChild { .. } => "extra_child",
-        Mismatch::BoxRect { .. } => "box_rect",
-        Mismatch::TextNodes { .. } => "text_nodes",
-        Mismatch::Clusters { .. } => "clusters",
-        Mismatch::ClusterOffset { .. } => "cluster_offset",
-        Mismatch::ClusterRect { .. } => "cluster_rect",
+/// [`redact_mismatch`] 的 JSON 版本（`diff` 输出的任意一条差异）。
+pub fn redact_mismatch_value(v: &Value) -> RedactedMismatch {
+    const META_FIELDS: [&str; 4] = ["case_id", "variant", "viewport", "device_pixel_ratio"];
+    let kind = v
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        .unwrap_or("unknown")
+        .to_owned();
+    let uint = |key: &str| v.get(key).and_then(Value::as_u64);
+    let path = v
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| p.chars().all(|c| c.is_ascii_digit() || c == '/'))
+        .map(str::to_owned);
+    let field = v
+        .get("field")
+        .and_then(Value::as_str)
+        .and_then(|f| META_FIELDS.iter().copied().find(|k| *k == f));
+    let (reference, actual) = (v.get("reference"), v.get("actual"));
+    let len = |x: Option<&Value>| x.and_then(Value::as_array).map(Vec::len);
+    RedactedMismatch {
+        kind,
+        path,
+        field,
+        index: uint("index"),
+        node_index: uint("node_index"),
+        offset: uint("offset"),
+        reference_len: len(reference),
+        actual_len: len(actual),
+        max_rect_delta: rect_values_delta(reference, actual),
     }
 }
 
-/// 将单处 `Mismatch` 脱敏：剥离 `case_id`、`Cluster.text`、`Clusters` 文本数组，仅留结构元数据与几何差。
-fn redact_mismatch(m: &Mismatch) -> RedactedMismatch {
-    match m {
-        Mismatch::Meta { field, .. } => RedactedMismatch {
-            kind: "meta",
-            path: None,
-            detail: Some(format!("field={field}")),
-            max_rect_delta: None,
-        },
-        // 路径字符串可能含条目里的类名 / id，不输出。
-        Mismatch::Path { .. } => RedactedMismatch {
-            kind: "path",
-            path: None,
-            detail: None,
-            max_rect_delta: None,
-        },
-        // 不输出 text（条目正文）。
-        Mismatch::ClusterOffset {
-            path,
-            node_index,
-            index,
-            reference,
-            actual,
-            ..
-        } => RedactedMismatch {
-            kind: "cluster_offset",
-            path: Some(path.clone()),
-            detail: Some(format!(
-                "node={node_index} index={index} ref_offset={reference} actual_offset={actual}"
-            )),
-            max_rect_delta: None,
-        },
-        Mismatch::Tag {
-            path,
-            reference,
-            actual,
-        } => RedactedMismatch {
-            kind: "tag",
-            path: Some(path.clone()),
-            detail: Some(format!("{reference} != {actual}")),
-            max_rect_delta: None,
-        },
-        Mismatch::MissingChild { path, index } => RedactedMismatch {
-            kind: "missing_child",
-            path: Some(path.clone()),
-            detail: Some(format!("index={index}")),
-            max_rect_delta: None,
-        },
-        Mismatch::ExtraChild { path, index } => RedactedMismatch {
-            kind: "extra_child",
-            path: Some(path.clone()),
-            detail: Some(format!("index={index}")),
-            max_rect_delta: None,
-        },
-        Mismatch::BoxRect {
-            path,
-            reference,
-            actual,
-        } => RedactedMismatch {
-            kind: "box_rect",
-            path: Some(path.clone()),
-            detail: None,
-            max_rect_delta: Some(rect_delta(reference, actual)),
-        },
-        Mismatch::TextNodes {
-            path,
-            reference,
-            actual,
-        } => RedactedMismatch {
-            kind: "text_nodes",
-            path: Some(path.clone()),
-            detail: Some(format!(
-                "ref_count={} actual_count={}",
-                reference.len(),
-                actual.len()
-            )),
-            max_rect_delta: None,
-        },
-        Mismatch::Clusters {
-            path,
-            node_index,
-            reference,
-            actual,
-        } => RedactedMismatch {
-            kind: "clusters",
-            path: Some(path.clone()),
-            detail: Some(format!(
-                "node={node_index} ref_clusters={} actual_clusters={}",
-                reference.len(),
-                actual.len()
-            )),
-            max_rect_delta: None,
-        },
-        Mismatch::ClusterRect {
-            path,
-            node_index,
-            offset,
-            reference,
-            actual,
-            ..
-        } => {
-            let max_d = if reference.len() == actual.len() && !reference.is_empty() {
-                reference
-                    .iter()
-                    .zip(actual)
-                    .map(|(r, a)| rect_delta(r, a))
-                    .fold(0.0_f64, f64::max)
-            } else {
-                0.0
-            };
-            RedactedMismatch {
-                kind: "cluster_rect",
-                path: Some(path.clone()),
-                detail: Some(format!(
-                    "node={node_index} offset={offset} ref_rects={} actual_rects={}",
-                    reference.len(),
-                    actual.len()
-                )),
-                max_rect_delta: if reference.len() == actual.len() && !reference.is_empty() {
-                    Some(max_d)
-                } else {
-                    None
-                },
+fn rect_values_delta(reference: Option<&Value>, actual: Option<&Value>) -> Option<f64> {
+    let as_rect = |v: &Value| serde_json::from_value::<Rect>(v.clone()).ok();
+    match (reference?, actual?) {
+        (Value::Array(r), Value::Array(a)) if r.len() == a.len() && !r.is_empty() => {
+            let mut max = 0.0_f64;
+            for (x, y) in r.iter().zip(a) {
+                max = max.max(rect_delta(&as_rect(x)?, &as_rect(y)?));
             }
+            Some(max)
+        }
+        (r @ Value::Object(_), a @ Value::Object(_)) => {
+            Some(rect_delta(&as_rect(r)?, &as_rect(a)?))
+        }
+        _ => None,
+    }
+}
+
+/// 矩阵组合 id 之类的标识只允许 `[A-Za-z0-9._-]`。
+fn is_safe_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn collect_html_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    // 错误信息不带路径：子目录名同样可能是词头。
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("读不到条目目录或其子目录（{:?}）", e.kind()))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历条目目录失败（{:?}）", e.kind()))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_html_files(&path, out)?;
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+        {
+            out.push(path);
         }
     }
+    Ok(())
 }
 
 fn rect_delta(a: &Rect, b: &Rect) -> f64 {
@@ -565,7 +614,6 @@ fn rect_delta(a: &Rect, b: &Rect) -> f64 {
         .max((a.width - b.width).abs())
         .max((a.height - b.height).abs())
 }
-
 fn has_css_custom_prop_decl(lower: &str) -> bool {
     let bytes = lower.as_bytes();
     let mut i: usize = 0;
@@ -590,32 +638,12 @@ fn has_css_custom_prop_decl(lower: &str) -> bool {
     }
     false
 }
-
 fn splitmix64_next(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
-
-fn collect_html_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("读不到目录 {}：{e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("遍历目录 {} 失败：{e}", dir.display()))?;
-        paths.push(entry.path());
-    }
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            collect_html_files(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "html") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn path_to_posix(path: &Path) -> String {
     path.components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
