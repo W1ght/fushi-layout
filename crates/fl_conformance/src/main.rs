@@ -3,6 +3,8 @@
 //! ```text
 //! fl-conformance diff <参考.json> <被测.json> [--tolerance <px>]
 //! fl-conformance coverage <conformance 目录>
+//! fl-conformance matrix <matrix.toml> [--core-only] [--active-dims] [--json]
+//! fl-conformance batch <corpus 目录> <参考目录> <被测目录> [选项]
 //! fl-conformance ratchet check <基线 ratchet.json> <本次结果.json>
 //! fl-conformance ratchet bump  <基线 ratchet.json> <本次结果.json>
 //! ```
@@ -12,12 +14,14 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use fl_conformance::{coverage, diff, ratchet};
+use fl_conformance::{coverage, diff, matrix, ratchet, runner};
 use fl_tree::LayoutDump;
 
 const USAGE: &str = "用法：
   fl-conformance diff <参考.json> <被测.json> [--tolerance <px>]
   fl-conformance coverage <conformance 目录>
+  fl-conformance matrix <matrix.toml> [--core-only] [--active-dims] [--json]
+  fl-conformance batch <corpus 目录> <参考目录> <被测目录> [--matrix <matrix.toml>] [--core-only] [--active-dims] [--variant <id>] [--scope <语料子目录或用例>]... [--baseline <ratchet.json>] [--tolerance <px>] [--ratchet-out <结果.json>] [--report-out <报告.json>]
   fl-conformance ratchet check <基线.json> <结果.json>
   fl-conformance ratchet bump  <基线.json> <结果.json>";
 
@@ -83,6 +87,10 @@ fn run(argv: &[&str]) -> Result<bool, String> {
             }
             Ok(errors.is_empty())
         }
+        ["matrix", path, rest @ ..] => run_matrix(path, rest),
+        ["batch", corpus_dir, ref_dir, actual_dir, rest @ ..] => {
+            run_batch(corpus_dir, ref_dir, actual_dir, rest)
+        }
         ["ratchet", "check", baseline, results] => {
             let b = ratchet::Ratchet::from_json(&read(baseline)?)?;
             let r = ratchet::Ratchet::from_json(&read(results)?)?;
@@ -113,4 +121,154 @@ fn run(argv: &[&str]) -> Result<bool, String> {
         }
         _ => Err(USAGE.to_owned()),
     }
+}
+
+fn run_matrix(path: &str, rest: &[&str]) -> Result<bool, String> {
+    let mut core_only = false;
+    let mut active_dims = false;
+    let mut as_json = false;
+    for &arg in rest {
+        match arg {
+            "--core-only" => core_only = true,
+            "--active-dims" => active_dims = true,
+            "--json" => as_json = true,
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+    let config = matrix::MatrixConfig::from_toml(&read(path)?)?;
+    let mut variants = matrix::expand(&config, core_only)?;
+    if active_dims {
+        variants = matrix::dedup_active_extract(&variants);
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&variants).expect("ExpandedVariant 序列化不会失败")
+        );
+    } else {
+        for v in &variants {
+            let id = if active_dims { &v.extract_id } else { &v.id };
+            println!("{id}");
+        }
+    }
+    eprintln!("共展开 {} 个矩阵组合", variants.len());
+    Ok(true)
+}
+
+fn run_batch(
+    corpus_dir: &str,
+    ref_dir: &str,
+    actual_dir: &str,
+    rest: &[&str],
+) -> Result<bool, String> {
+    let mut matrix_path: Option<&str> = None;
+    let mut core_only = false;
+    let mut active_dims = false;
+    let mut explicit_variants: Vec<String> = Vec::new();
+    let mut scopes: Vec<std::path::PathBuf> = Vec::new();
+    let mut baseline_path: Option<&str> = None;
+    let mut tolerance: f64 = diff::DEFAULT_TOLERANCE;
+    let mut ratchet_out: Option<&str> = None;
+    let mut report_out: Option<&str> = None;
+
+    let mut i: usize = 0;
+    while i < rest.len() {
+        let flag = rest[i];
+        let next = |idx: &mut usize| -> Result<&str, String> {
+            if *idx + 1 >= rest.len() {
+                return Err(format!("{flag} 缺少参数"));
+            }
+            *idx += 1;
+            Ok(rest[*idx])
+        };
+        match flag {
+            "--matrix" => matrix_path = Some(next(&mut i)?),
+            "--core-only" => core_only = true,
+            "--active-dims" => active_dims = true,
+            "--variant" => explicit_variants.push(next(&mut i)?.to_owned()),
+            "--scope" => scopes.push(std::path::PathBuf::from(next(&mut i)?)),
+            "--baseline" => baseline_path = Some(next(&mut i)?),
+            "--tolerance" => {
+                let raw = next(&mut i)?;
+                let parsed: f64 = raw.parse().map_err(|_| format!("容差不是数字：{raw}"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!("容差必须是有限非负数：{raw}"));
+                }
+                tolerance = parsed;
+            }
+            "--ratchet-out" => ratchet_out = Some(next(&mut i)?),
+            "--report-out" => report_out = Some(next(&mut i)?),
+            _ => return Err(USAGE.to_owned()),
+        }
+        i += 1;
+    }
+
+    if let Some(mp) = matrix_path {
+        let config = matrix::MatrixConfig::from_toml(&read(mp)?)?;
+        let mut variants = matrix::expand(&config, core_only)?;
+        if active_dims {
+            variants = matrix::dedup_active_extract(&variants);
+        }
+        for v in variants {
+            explicit_variants.push(if active_dims { v.extract_id } else { v.id });
+        }
+    }
+    let mut seen_variants = std::collections::BTreeSet::<String>::new();
+    explicit_variants.retain(|v| seen_variants.insert(v.clone()));
+
+    let baseline = match baseline_path {
+        Some(bp) => Some(ratchet::Ratchet::from_json(&read(bp)?)?),
+        None => None,
+    };
+    let cases = runner::discover_cases_in(Path::new(corpus_dir), &scopes)?;
+    if cases.is_empty() {
+        return Err(format!("语料目录 {corpus_dir} 下没有找到任何 .html 用例"));
+    }
+
+    let report = runner::run_batch(
+        &cases,
+        &explicit_variants,
+        Path::new(ref_dir),
+        Path::new(actual_dir),
+        tolerance,
+        baseline.as_ref(),
+    )?;
+
+    if let Some(out_path) = ratchet_out {
+        if let Some(parent) = Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+            }
+        }
+        fs::write(out_path, report.ratchet.to_json())
+            .map_err(|e| format!("写不了 {out_path}：{e}"))?;
+    }
+
+    let report_json = serde_json::to_string_pretty(&report).expect("BatchReport 序列化不会失败");
+    if let Some(out_path) = report_out {
+        if let Some(parent) = Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+            }
+        }
+        fs::write(out_path, format!("{report_json}\n"))
+            .map_err(|e| format!("写不了 {out_path}：{e}"))?;
+    } else {
+        println!("{report_json}");
+    }
+
+    for e in &report.case_errors {
+        eprintln!("✗ {}：{}", e.case_id, e.error);
+    }
+    eprintln!(
+        "{}/{} 个（用例 × 组合）通过，{} 处失败，{} 个用例级失败（汇总 {} 个格子）",
+        report.passed_runs,
+        report.total_runs,
+        report.failed_runs,
+        report.case_errors.len(),
+        report.ratchet.cells.len()
+    );
+    Ok(report.is_success())
 }

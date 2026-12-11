@@ -4,8 +4,12 @@
 //! - [`ratchet`]：每个「文字 × 特性」格子的通过数只升不降。
 //! - [`coverage`]：Fushi 界面语言全部落到 T0 文字、每个 T0 文字有冒烟语料、每个特性有守卫格子。
 //! - [`dictionaries`]：Fushi 能导入的词典格式全部登记、每种格式有冒烟语料、每项能力有守卫格子。
+//! - [`matrix`]：对照矩阵展开（`[[core]]` 全量 + 确定性 pairwise 两两覆盖）。
+//! - [`runner`]：批量对照运行器与 `ratchet` 结果汇总。
 
 pub mod coverage;
 pub mod dictionaries;
 pub mod diff;
+pub mod matrix;
 pub mod ratchet;
+pub mod runner;

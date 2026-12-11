@@ -1,0 +1,48 @@
+// batch.mjs 参数解析与比对范围的单测（node --test，只用内置模块，不需要 Chromium）。
+// 用法：node --test conformance/reference/batch.test.mjs
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { buildBatchArgs, isInsideCorpus, parseArgs } from './batch.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const corpus = resolve(here, '..', 'corpus');
+const batchScript = join(here, 'batch.mjs');
+
+test('比对范围与提取范围一致：输入以 --scope 传给 batch', () => {
+  const latin = join(corpus, 'smoke', 'latin');
+  const opt = parseArgs(['--actual', join(tmpdir(), 'actual'), latin]);
+  assert.deepEqual(opt.inputs, [latin]);
+  const args = buildBatchArgs(opt, join(tmpdir(), 'r.json'), false);
+  assert.equal(args[1], corpus, '语料根仍是整个 corpus/（case_id 相对它计算）');
+  const scopes = args.flatMap((a, i) => (a === '--scope' ? [args[i + 1]] : []));
+  assert.deepEqual(scopes, [latin]);
+  assert.ok(!args.includes('--baseline'));
+});
+
+test('默认输入为 corpus/smoke，且同样限定比对范围', () => {
+  const opt = parseArgs(['--actual', join(tmpdir(), 'actual')]);
+  const args = buildBatchArgs(opt, join(tmpdir(), 'r.json'), true);
+  const scopes = args.flatMap((a, i) => (a === '--scope' ? [args[i + 1]] : []));
+  assert.deepEqual(scopes, [join(corpus, 'smoke')]);
+  assert.ok(args.includes('--baseline'));
+});
+
+test('isInsideCorpus：语料根内为真，外部为假', () => {
+  assert.ok(isInsideCorpus(corpus));
+  assert.ok(isInsideCorpus(join(corpus, 'smoke', 'latin', 'basic.html')));
+  assert.ok(!isInsideCorpus(here));
+  assert.ok(!isInsideCorpus(tmpdir()));
+});
+
+test('指定 --actual 时语料外输入是用法错误（退出码 2，在提取前拒绝）', () => {
+  const res = spawnSync(process.execPath, [batchScript, '--actual', tmpdir(), tmpdir()], {
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 2, res.stderr);
+  assert.match(res.stderr, /必须位于/);
+});
