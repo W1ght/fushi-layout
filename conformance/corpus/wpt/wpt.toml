@@ -98,7 +98,7 @@ upstream_reference_sha256 = "8445c25522e5f941ce17cd1fec76c74160b6141c095fe45bf21
 ahem = true
 features = ["japanese/vertical"]
 adaptation = "将用于 ch 单位度量的 monospace 通用族替换为等宽方块字体 var(--fl-font-ahem)，指导文字使用 var(--fl-font-latin)。"
-reference_known_failure = ["w360-h640-dpr2-f16-lhnormal", "w800-h600-dpr1-f16-lhnormal"]
+reference_known_failure = ["w360-h640-dpr2-f16-lhnormal-hor-light-s1", "w800-h600-dpr1-f16-lhnormal-hor-light-s1"]
 reference_known_failure_reason = "Linux 参考端（FreeType）对 1000 upem 字体的 16.16 定点缩放使 Ahem 20px 的 1ch 算成 19.984375px（规范值 20px）；参考页 border-top: 1ch 按边框宽度向下取整为 19px，测试页 padding: 1ch 保留 19.984375px，绿块错开 1 CSS px。wpt.fyi 上游 Chrome 159.0.8154.59 linux 为 PASS（系统 monospace 字体、800x600@1，ch 取整路径不同），不构成上游失败依据；已裁定保留（W1ght，2026-12-11）。"
 
 [[cases]]
@@ -385,7 +385,7 @@ upstream_reference_sha256 = "d1432987ef5c89926bfac49e9f60e5c3ecc6db10f913ae6798b
 ahem = false
 features = ["japanese/emphasis-marks"]
 adaptation = "为 html/body 设置锁定字体 var(--fl-font-japanese)，参考页收归至 reference/。"
-reference_known_failure = ["w360-h640-dpr2-f16-lhnormal"]
+reference_known_failure = ["w360-h640-dpr2-f16-lhnormal-hor-light-s1"]
 reference_known_failure_reason = "Linux 参考端（FreeType）对 1000 upem 字体的 16.16 定点缩放使 Noto Sans JP 16px 的全角前进宽度算成略大于 16px；参考页每个 ruby 基底盒宽向上取整到 16.015625px 并逐字累积，测试页同一文本串内为整 16px 前进，末字「ト」及其圈点在 dpr2 下错开亚像素、抗锯齿不同。800x600@1 下两者相等。wpt.fyi 上游 Chrome 159.0.8154.59 linux 为 PASS（800x600@1），不构成上游失败依据；已裁定保留（W1ght，2026-12-11）。"
 
 [[cases]]

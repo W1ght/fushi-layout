@@ -1,7 +1,7 @@
 # 参考引擎分歧裁定记录（仲裁顺序见 GOVERNANCE.md）。
 # 每条一个 [[divergence]]：
 #   case     = "smoke/japanese/vertical.html"      # 用例
-#   variant  = "w360-h640-dpr2-f16-lhnormal"       # 矩阵组合，全部组合都适用写 "*"
+#   variant  = "w360-h640-dpr2-f16-lhnormal-hor-light-s1" # 矩阵组合，全部组合都适用写 "*"
 #   chromium = "…"                                 # Chromium 的表现
 #   webkit   = "…"                                 # WebKit 的表现
 #   spec     = "https://drafts.csswg.org/…"        # 规范依据，没有写 "none"

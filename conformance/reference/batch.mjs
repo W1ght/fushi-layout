@@ -3,7 +3,8 @@
 //
 // 流程：
 // 1. 调用 `fl-conformance matrix` 展开 `conformance/matrix.toml`（core 全量 + pairwise）；
-// 2. 逐个组合调用 `conformance/reference/extract.mjs` 产出参考端 L1 JSON 与 L2 PNG；
+// 2. 逐个组合调用 `conformance/reference/extract.mjs` 产出参考端 L1 JSON 与 L2 PNG（7 个维度全部注入，
+//    输出文件名即矩阵组合的完整 id）；
 // 3. 若指定 `--actual <被测目录>`，再调用 `fl-conformance batch` 比对并产出 `ratchet` 结果，
 //    若同时指定 `--check-baseline <ratchet.json>`，自动执行 `ratchet check` 守卫。
 //
@@ -118,12 +119,58 @@ export function isInsideCorpus(p, root = corpusRoot) {
  * @returns {string[]}
  */
 export function buildBatchArgs(opt, ratchetOut, hasBaseline) {
-  const args = ['batch', corpusRoot, opt.out, opt.actual, '--matrix', opt.matrix, '--active-dims'];
+  // 提取器注入全部 7 个维度，参考答案按完整组合 id 落盘，比对也按完整 id（不用 --active-dims 的 4 维去重）。
+  const args = ['batch', corpusRoot, opt.out, opt.actual, '--matrix', opt.matrix];
   if (opt.coreOnly) args.push('--core-only');
   for (const input of opt.inputs) args.push('--scope', input);
   if (hasBaseline) args.push('--baseline', opt.baseline);
   args.push('--ratchet-out', ratchetOut);
   if (opt.reportOut) args.push('--report-out', opt.reportOut);
+  return args;
+}
+
+/**
+ * `fl-conformance matrix --json` 展开出的一个矩阵组合（只列提取需要的字段）。
+ * @typedef {object} MatrixVariant
+ * @property {string} id 完整组合 id（与 extract.mjs 输出的 variant 一致）
+ * @property {string} viewport
+ * @property {number} device_pixel_ratio
+ * @property {number} font_size_px
+ * @property {string} line_height
+ * @property {string} writing_mode
+ * @property {string} theme
+ * @property {number} ui_scale
+ * @property {boolean} core
+ */
+
+/**
+ * 构造单个矩阵组合的 extract.mjs 参数：7 个维度全部传入。
+ * @param {MatrixVariant} v
+ * @param {BatchOptions} opt
+ * @returns {string[]}
+ */
+export function buildExtractArgs(v, opt) {
+  const args = [
+    extractScript,
+    '--out',
+    opt.out,
+    '--viewport',
+    v.viewport,
+    '--dpr',
+    String(v.device_pixel_ratio),
+    '--font-size',
+    String(v.font_size_px),
+    '--line-height',
+    v.line_height,
+    '--writing-mode',
+    v.writing_mode,
+    '--theme',
+    v.theme,
+    '--ui-scale',
+    String(v.ui_scale),
+  ];
+  if (opt.chrome) args.push('--chrome', opt.chrome);
+  args.push(...opt.inputs);
   return args;
 }
 
@@ -151,34 +198,20 @@ function runFlConformance(flBin, args, captureStdout = false) {
 function main() {
   const opt = parseArgs(process.argv.slice(2));
 
-  const matrixArgs = ['matrix', opt.matrix, '--active-dims', '--json'];
+  const matrixArgs = ['matrix', opt.matrix, '--json'];
   if (opt.coreOnly) matrixArgs.push('--core-only');
   const matRes = runFlConformance(opt.flBin, matrixArgs, true);
   if (matRes.status !== 0) {
     process.exit(matRes.status ?? 1);
   }
-  /** @type {Array<{ extract_id: string, viewport: string, device_pixel_ratio: number, font_size_px: number, line_height: string, core: boolean }>} */
+  /** @type {MatrixVariant[]} */
   const variants = JSON.parse(matRes.stdout);
   console.log(`矩阵展开得到 ${variants.length} 个有效提取组合（core_only=${opt.coreOnly}）`);
 
   let extractFailures = 0;
   for (const [idx, v] of variants.entries()) {
-    console.log(`\n[${idx + 1}/${variants.length}] 提取组合 ${v.extract_id}${v.core ? '（core）' : ''}`);
-    const args = [
-      extractScript,
-      '--out',
-      opt.out,
-      '--viewport',
-      v.viewport,
-      '--dpr',
-      String(v.device_pixel_ratio),
-      '--font-size',
-      String(v.font_size_px),
-      '--line-height',
-      v.line_height,
-    ];
-    if (opt.chrome) args.push('--chrome', opt.chrome);
-    args.push(...opt.inputs);
+    console.log(`\n[${idx + 1}/${variants.length}] 提取组合 ${v.id}${v.core ? '（core）' : ''}`);
+    const args = buildExtractArgs(v, opt);
 
     const res = spawnSync(process.execPath, args, { cwd: repoRoot, stdio: 'inherit' });
     if (res.status !== 0) {

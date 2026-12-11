@@ -46,7 +46,7 @@
 
 ## 参考端
 
-`conformance/reference/extract.mjs`：只用 Node 内置模块，直连 Chrome DevTools Protocol 驱动无头 Chromium（Chrome / Edge），输出 L1 JSON 和 L2 PNG。
+`conformance/reference/extract.mjs`：只用 Node 内置模块，直连 Chrome DevTools Protocol 驱动无头 Chromium（Chrome / Edge），输出 L1 JSON 和 L2 PNG。参考端共用的部分（命令行矩阵参数、用例收集与 case_id、fl-tree 提取脚本、输出写出）在 `common.mjs`，矩阵注入在 `matrix_inject.mjs`，各参考端只实现自己的浏览器驱动。
 
 **确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。
 
@@ -71,7 +71,7 @@ L3 要求同一引擎把 WPT 测试页和参考页画成像素全等。若 CI �
 
 ## 矩阵
 
-`conformance/matrix.toml`：视口 × 设备像素比 × 基准字号 × 行高 × 横竖排 × 主题 × UI 缩放。`[[core]]` 组合每个用例必跑，其余维度用两两覆盖（pairwise）生成。现阶段提取器支持视口、设备像素比、基准字号、行高四个维度；横竖排与主题由用例自身决定，作为矩阵维度注入的方式待定（见 issue）。
+`conformance/matrix.toml`：视口 × 设备像素比 × 基准字号 × 行高 × 横竖排 × 主题 × UI 缩放。`[[core]]` 组合每个用例必跑，其余维度用两两覆盖（pairwise）生成。参考端提取器支持全部 7 个维度（`--viewport` / `--dpr` / `--font-size` / `--line-height` / `--writing-mode` / `--theme` / `--ui-scale`），注入方式、用例声明契约（`data-fl-flow="neutral"`、`data-fl-theme="fixed"`）与 variant id 格式见 [matrix-injection.md](matrix-injection.md)。UI 缩放的语义是「基准字号 × 缩放」。矩阵注入不是零 DOM 改动：参考端会在 `<head>` 首位插入一个标记 `<style data-fl-matrix-layer-order>` 以固定层序，fl-tree 提取排除它（不导出、不计入元素下标），除此之外不注入任何 DOM 节点（2026-12-11 由 W1ght 裁定）。
 
 ## 语料
 

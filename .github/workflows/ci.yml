@@ -41,7 +41,11 @@ jobs:
         run: |
           node --check conformance/fonts/fetch_fonts.mjs
           node --check conformance/reference/extract.mjs
-          node --test conformance/reference/extract.test.mjs
+          node --check conformance/reference/matrix_inject.mjs
+          node --check conformance/reference/common.mjs
+          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs
+      - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
+        run: CHROME="$(command -v google-chrome)" node --test conformance/reference/matrix_inject.browser.test.mjs
       - uses: actions/cache@v4
         with:
           path: conformance/fonts/files
@@ -57,9 +61,14 @@ jobs:
           node --check conformance/corpus/wpt/wpt_manifest.mjs
           node --check conformance/corpus/wpt/verify_reftests.mjs
           node --check conformance/corpus/wpt/check_upstream.mjs
-          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w360-h640-dpr2-f16-lhnormal
+          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w360-h640-dpr2-f16-lhnormal-hor-light-s1
           node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)" --viewport 800x600 --dpr 1 conformance/corpus/wpt
-          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal
+          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal-hor-light-s1
+      - name: 参考端提取语料（竖排 / 深色 core 组合，覆盖 data-fl-flow="neutral" 用例）
+        run: >-
+          node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)"
+          --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5
+          --writing-mode vertical-rl --theme dark --ui-scale 1 conformance/corpus
       # 失败时也上传截图，便于看差异图。
       - uses: actions/upload-artifact@v4
         if: always()

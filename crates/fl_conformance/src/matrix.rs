@@ -42,8 +42,9 @@ pub struct Variant {
 pub struct ExpandedVariant {
     /// 完整 7 维度组合 id，如 `w360-h640-dpr2-f16-lhnormal-hor-light-s1`。
     pub id: String,
-    /// 当前参考端提取器已支持 4 维度（视口、DPR、字号、行高）对应的 id，
-    /// 如 `w360-h640-dpr2-f16-lhnormal`。
+    /// 只含 4 个文档维度（视口、DPR、字号、行高）的 id，如 `w360-h640-dpr2-f16-lhnormal`。
+    /// 参考端提取器现已注入全部 7 个维度、按 [`Self::id`] 落盘，批量对照用完整 id；
+    /// 这个 id 只供 `--active-dims` 按 4 维去重的旧用法。
     pub extract_id: String,
     /// 是否来自 `[[core]]`。
     pub core: bool,
@@ -106,7 +107,7 @@ pub fn expand(config: &MatrixConfig, core_only: bool) -> Result<Vec<ExpandedVari
         .collect()
 }
 
-/// 按当前参考端提取器已支持的 4 维度（`extract_id`）去重，保持原有顺序与 `core` 标记。
+/// 按 4 个文档维度（`extract_id`）去重，保持原有顺序与 `core` 标记（`--active-dims` 用）。
 pub fn dedup_active_extract(variants: &[ExpandedVariant]) -> Vec<ExpandedVariant> {
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut out: Vec<ExpandedVariant> = Vec::new();

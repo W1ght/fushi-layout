@@ -160,16 +160,20 @@ fn check_case_labels(
     );
 }
 
-/// 判断是否形如 `w360-h640-dpr2-f16-lhnormal` 的矩阵 variant 名（与 extract.mjs 的输出目录一致）。
+/// 判断是否形如 `w360-h640-dpr2-f16-lhnormal-hor-light-s1` 的完整 7 维矩阵 variant 名
+/// （与 extract.mjs 的输出目录一致，见 docs/matrix-injection.md）。
 fn is_variant_name(v: &str) -> bool {
     let parts: Vec<&str> = v.split('-').collect();
     let num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    parts.len() == 5
+    parts.len() == 8
         && parts[0].strip_prefix('w').is_some_and(num)
         && parts[1].strip_prefix('h').is_some_and(num)
         && parts[2].strip_prefix("dpr").is_some_and(num)
         && parts[3].strip_prefix('f').is_some_and(num)
         && parts[4].strip_prefix("lh").is_some_and(|s| !s.is_empty())
+        && matches!(parts[5], "hor" | "vrl" | "vlr")
+        && !parts[6].is_empty()
+        && parts[7].strip_prefix('s').is_some_and(num)
 }
 
 /// 校验「参考端已知失败」登记：variant 名合法、不重复，且必须附带原因。
@@ -206,8 +210,11 @@ fn check_known_reference_failure(case: &WptCase) {
 
 #[test]
 fn variant_name_format() {
-    assert!(is_variant_name("w360-h640-dpr2-f16-lhnormal"));
-    assert!(is_variant_name("w800-h600-dpr1.5-f16-lh1.5"));
+    assert!(is_variant_name("w360-h640-dpr2-f16-lhnormal-hor-light-s1"));
+    assert!(is_variant_name("w800-h600-dpr1.5-f16-lh1.5-vrl-dark-s1.25"));
+    // 只含 4 个文档维度的旧 id 不再合法（参考端始终输出完整 7 维）。
+    assert!(!is_variant_name("w360-h640-dpr2-f16-lhnormal"));
+    assert!(!is_variant_name("w360-h640-dpr2-f16-lhnormal-ttb-light-s1"));
     assert!(!is_variant_name("w360-h640-dpr2-f16"));
     assert!(!is_variant_name("360x640@2"));
 }

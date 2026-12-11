@@ -39,9 +39,12 @@ pub struct RenderOptions {
 }
 
 impl RenderOptions {
+    /// 完整 7 维矩阵组合 id（`fl_tree::DumpMeta::variant` 的约定）。引擎尚未接入横竖排、主题、
+    /// UI 缩放三个维度（Issue #2），这三维固定取默认值 `hor` / `light` / `s1`，与参考端不传这三个
+    /// 参数时的输出一致。
     pub fn variant_id(&self) -> String {
         format!(
-            "w{}-h{}-dpr{}-f{}-lh{}",
+            "w{}-h{}-dpr{}-f{}-lh{}-hor-light-s1",
             self.viewport_width as u32,
             self.viewport_height as u32,
             self.device_pixel_ratio,

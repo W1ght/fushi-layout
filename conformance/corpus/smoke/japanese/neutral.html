@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="ja" data-fl-flow="neutral">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="horizontal,vertical,ruby,vertical-ruby,kinsoku,punctuation-trim,tate-chu-yoko,font-fallback">
+<title>Japanese flow-neutral smoke</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+/* 横竖排由矩阵 writing_mode 维度注入（data-fl-flow="neutral"），用例本身不写 writing-mode，
+   尺寸只用逻辑属性，横排与竖排都能排开。 */
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+p { max-inline-size: 15em; line-break: strict; }
+.note { border-block-end: 1px solid var(--fl-border); color: var(--fl-muted); }
+.tcy { text-combine-upright: all; }
+</style>
+</head>
+<body>
+<p>「吾輩は猫である。名前はまだ無い。」どこで生れたかとんと見当がつかぬ。</p>
+<p>令和<span class="tcy">12</span>年、<ruby>漢字<rt>かんじ</rt></ruby>の<ruby>振<rt>ふ</rt></ruby>り仮名とＡＢＣ、abc。</p>
+<p class="note">句読点、。」「の約物と行頭禁則ーっ、ゃゅょ。</p>
+</body>
+</html>
