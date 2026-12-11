@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MDX styled entry</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+
+:root { --accent: #1d4e89; --muted: #666; --pad: 6px; }
+.entry { border: 1px solid var(--accent); border-radius: 8px; padding: calc(var(--pad) * 2); box-shadow: 0 1px 3px rgba(0,0,0,.25); }
+.hw { display: flex; align-items: baseline; gap: 8px; }
+.hw h1 { font-size: 1.6em; margin: 0; color: var(--accent); }
+.pos { font-style: italic; color: var(--muted); }
+.pron { position: relative; padding-left: 14px; }
+.pron::before { content: "/"; position: absolute; left: 4px; }
+.pron::after { content: "/"; }
+ol.senses { counter-reset: sense; list-style: none; padding: 0; }
+ol.senses > li { counter-increment: sense; margin: 4px 0; }
+ol.senses > li::before { content: counter(sense) ". "; font-weight: bold; color: var(--accent); }
+ol.senses > li:nth-child(even) { background: #f3f6fa; }
+.ex { display: block; margin-left: 1.2em; color: var(--muted); }
+.tr { display: none; color: #8a2be2; font-family: var(--fl-font-han-simplified); }
+.show-tr .tr { display: block; }
+.badge { display: inline-block; border-radius: 3px; padding: 0 4px; font-size: .75em; background: linear-gradient(#fff, #ddd); transform: translateY(-1px); }
+table.forms { border-collapse: collapse; margin-top: 6px; }
+table.forms td { border: 1px solid #ccc; padding: 2px 6px; }
+.toggle { float: right; border: 1px solid var(--accent); border-radius: 4px; padding: 0 6px; cursor: pointer; }
+
+</style>
+</head>
+<body>
+<div class="entry" id="e1">
+<span class="toggle" id="t1">CN</span>
+<div class="hw"><h1>lantern</h1><span class="pos">noun</span><span class="pron">lan-tern</span><span class="badge">B1</span></div>
+<ol class="senses">
+<li>A portable light in a case with transparent sides. <span class="ex">She carried a lantern down the path.</span><span class="tr">提灯；灯笼。</span></li>
+<li>The top part of a lighthouse that holds the light. <span class="ex">The lantern was cleaned every week.</span><span class="tr">灯塔的灯室。</span></li>
+<li>A raised structure on a roof with windows. <span class="tr">屋顶采光亭。</span></li>
+</ol>
+<table class="forms"><tr><td>singular</td><td>lantern</td></tr><tr><td>plural</td><td>lanterns</td></tr></table>
+<p>See also <a href="entry://lamp">lamp</a> and <a href="sound://lantern_uk.mp3">UK audio</a>.</p>
+</div>
+<script>
+
+// 模仿常见 MDX 的「中文翻译开关」：默认展开，点击切换；执行后的布局进入对照。
+(function () {
+  var entry = document.getElementById('e1');
+  entry.classList.add('show-tr');
+  document.getElementById('t1').addEventListener('click', function () {
+    entry.classList.toggle('show-tr');
+  });
+  var senses = entry.querySelectorAll('ol.senses > li');
+  for (var i = 0; i < senses.length; i++) senses[i].setAttribute('data-n', String(i + 1));
+  entry.querySelector('.badge').style.marginLeft = '4px';
+})();
+</script>
+</body>
+</html>

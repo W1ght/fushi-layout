@@ -62,7 +62,7 @@ fn run(argv: &[&str]) -> Result<bool, String> {
                 eprintln!("✗ {e}");
             }
             if errors.is_empty() {
-                eprintln!("✓ 语言覆盖守卫通过");
+                eprintln!("✓ 覆盖守卫通过（文字 + 词典格式）");
             }
             Ok(errors.is_empty())
         }

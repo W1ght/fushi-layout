@@ -40,6 +40,154 @@
       "pass": 0,
       "total": 0
     },
+    "dict-dsl/entry-links": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-dsl/images": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-dsl/indentation": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-dsl/inline-markup": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-dsl/sound-links": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/block-inline": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/box-decoration": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/css-cascade": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/custom-properties": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/entry-links": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/flex": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/grid": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/images": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/jquery": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/media-queries": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/positioning": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/pseudo-elements": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/ruby": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/script-src": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/scripts": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/selectors": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/sound-links": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/table": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/transforms-transitions": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/vertical": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-mdx/web-fonts": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-stardict/html": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-stardict/images": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-stardict/pango-markup": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-stardict/plain-text": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-stardict/xdxf": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-yomitan/frequency-tags": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-yomitan/images": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-yomitan/pitch-accent": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-yomitan/ruby": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-yomitan/structured-content": {
+      "pass": 0,
+      "total": 0
+    },
+    "dict-yomitan/styles-css": {
+      "pass": 0,
+      "total": 0
+    },
     "han-simplified/font-fallback": {
       "pass": 0,
       "total": 0

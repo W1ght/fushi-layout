@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Yomitan structured content</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+
+.glossary-content [data-sc-content="kanji"] { font-weight: bold; }
+.glossary-content [data-sc-content="example"] { display: block; margin-left: 1em; color: #555; }
+.glossary-content [data-sc-content="example"]::before { content: "例："; }
+.glossary-content table { border-collapse: collapse; }
+.glossary-content td, .glossary-content th { border: 1px solid #bbb; padding: 1px 4px; }
+.tag { display: inline-block; border-radius: 4px; padding: 0 4px; background: #e0e7ff; font-size: .8em; }
+.pitch { border-top: 1px solid currentColor; }
+.pitch-drop { border-right: 1px solid currentColor; }
+.freq { display: inline-flex; gap: 2px; } .freq span { background: #eee; padding: 0 3px; border-radius: 3px; }
+
+</style>
+</head>
+<body>
+<div class="glossary-content">
+<span class="tag">名</span> <span class="freq"><span>JPDB</span><span>4821</span></span>
+<ul><li><span data-sc-content="kanji">灯籠</span>：火をともす道具。</li>
+<li><span data-sc-content="example">庭の<ruby>灯籠<rt>とうろう</rt></ruby>。</span></li></ul>
+<p>と<span class="pitch">うろ</span><span class="pitch pitch-drop">う</span></p>
+<table><tr><th>表記</th><th>読み</th></tr><tr><td>灯籠</td><td>とうろう</td></tr><tr><td>灯篭</td><td>とうろう</td></tr></table>
+<details open><summary>補足</summary><span>灯篭とも書く。</span></details>
+</div>
+</body>
+</html>

@@ -135,3 +135,29 @@ features = ["line-break"]
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("fa"));
 }
+
+#[test]
+fn dictionary_guard_catches_unregistered_format_and_bad_target() {
+    use fl_conformance::dictionaries;
+    let dicts: dictionaries::DictionariesFile = toml::from_str(
+        r#"
+[formats.mdx]
+name = "MDict"
+content = "html"
+capabilities = ["scripts"]
+
+[[targets]]
+name = "Some MDX"
+format = "mdx"
+needs = ["scripts", "jquery"]
+"#,
+    )
+    .unwrap();
+    let r = ratchet::Ratchet::from_json(r#"{"cells":{"dict-mdx/scripts":{"pass":0,"total":0}}}"#)
+        .unwrap();
+    let formats = vec!["mdx".to_owned(), "epwing".to_owned()];
+    let errors = dictionaries::check(&dicts, &formats, &r, |_| true);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("epwing")));
+    assert!(errors.iter().any(|e| e.contains("jquery")));
+}

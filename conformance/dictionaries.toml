@@ -1,0 +1,113 @@
+# 词典支持的唯一登记源。守卫：crates/fl_conformance/src/dictionaries.rs。
+#
+# 目标：Fushi 能导入的词典（MDX/MDD、Yomitan、DSL、StarDict）绝大多数能在 fushi-layout 里
+# 与 Chromium 一致地显示和交互，包括条目自带的脚本（内嵌 JS 引擎 + 词典用 DOM 子集）。
+#
+# 每个格式的每项能力对应 ratchet.json 里的 dict-<格式>/<能力> 格子，冒烟用例在
+# corpus/dict/<格式>/。能力清单来自对真实词典的抽样统计（见 docs/dictionaries.md）。
+
+[formats.mdx]
+name = "MDict (MDX / MDD)"
+content = "html"           # 条目是作者手写的整段 HTML，样式表与脚本、图片、字体、音频在 MDD 里
+capabilities = [
+  "css-cascade",           # 级联、继承、!important、多样式表
+  "selectors",             # 后代 / 子 / 属性选择器、:nth-child、:not、:hover
+  "custom-properties",     # var(--x)；抽样中出现最多的特性
+  "pseudo-elements",       # ::before / ::after（content、counter）、::marker
+  "block-inline",          # block / inline / inline-block / display:none / contents
+  "flex",
+  "table",
+  "grid",
+  "positioning",           # relative / absolute / float
+  "box-decoration",        # border-radius、box-shadow、background-image、渐变
+  "transforms-transitions",# transform、transition、animation、filter
+  "web-fonts",             # @font-face，字体文件来自 MDD
+  "media-queries",
+  "images",                # MDD 里的 png/jpg/gif/svg
+  "entry-links",           # entry://词、entry://#锚点、相对链接
+  "sound-links",           # sound://…，宿主从 MDD 取字节播放
+  "scripts",               # 内联 <script>：DOM 操作、事件、classList、style
+  "script-src",            # <script src>，源码从 MDD 取
+  "jquery",                # 抽样里最常见的脚本依赖
+  "ruby",
+  "vertical",
+]
+
+[formats.yomitan]
+name = "Yomitan"
+content = "structured-content"  # JSON 结构化内容由 Fushi 生成受限 HTML，词典 styles.css 叠加
+capabilities = [
+  "structured-content",    # ruby / table / list / details / img / a / span 及其 style 子集
+  "styles-css",            # 词典自带 styles.css（作用于 data-sc-* 属性选择器）
+  "images",
+  "ruby",
+  "pitch-accent",          # 音调图（SVG / 带 class 的下划线标注）
+  "frequency-tags",        # 频度 / 标签徽章
+]
+
+[formats.dsl]
+name = "ABBYY Lingvo DSL"
+content = "html"           # DSL 标记由导入器转成 HTML（缩进 [m1]、[c]、[i]、[ref]、[s]…）
+capabilities = [
+  "indentation",           # [m0]–[m9] 缩进层级
+  "inline-markup",         # [b] [i] [u] [c 颜色] [sup] [sub]
+  "entry-links",           # [ref] / <<词>>
+  "sound-links",           # [s]…wav/ogg[/s]
+  "images",
+]
+
+[formats.stardict]
+name = "StarDict"
+content = "html"           # sametypesequence h（HTML）/ m、t（纯文本）/ x（XDXF）/ g（Pango）由导入器统一成 HTML
+capabilities = [
+  "html",
+  "plain-text",            # 换行与空白保留
+  "xdxf",
+  "pango-markup",
+  "images",
+]
+
+# ---------------- 兼容目标（真实词典，只在本机对照） ----------------
+# 抽样来源：Fushi 维护者本机词典库（26 本，数据库里全部登记为 Yomitan 存储；OALDPE 的
+# 样式表是 MDX 版 oaldpe.css，按 MDX 计）。本机库没有原生 MDX 的日文辞书，MDX 的覆盖
+# 需要贡献者用自己的 MDX 词典补充目标。
+
+[[targets]]
+name = "OALDPE En-Cn 精装版（牛津高阶英汉双解，MDX 版样式）"
+format = "mdx"
+needs = ["css-cascade", "selectors", "custom-properties", "pseudo-elements", "flex", "positioning", "box-decoration", "transforms-transitions", "web-fonts", "images", "entry-links", "sound-links", "scripts", "script-src", "jquery"]
+
+[[targets]]
+name = "大辞泉 第二版"
+format = "yomitan"
+needs = ["structured-content", "styles-css", "ruby"]
+
+[[targets]]
+name = "明鏡国語辞典 第三版"
+format = "yomitan"
+needs = ["structured-content", "styles-css", "ruby"]
+
+[[targets]]
+name = "旺文社国語辞典 第十二版"
+format = "yomitan"
+needs = ["structured-content", "styles-css", "ruby"]
+
+[[targets]]
+name = "[画像付き] 絵でわかる日本語"
+format = "yomitan"
+needs = ["structured-content", "images"]
+
+[[targets]]
+name = "NHK日本語発音アクセント新辞典"
+format = "yomitan"
+needs = ["structured-content", "pitch-accent"]
+
+[[targets]]
+name = "JPDB 频度"
+format = "yomitan"
+needs = ["frequency-tags"]
+
+[[targets]]
+name = "[Almaany] AR-AR"
+format = "yomitan"
+needs = ["structured-content"]

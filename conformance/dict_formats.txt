@@ -1,0 +1,6 @@
+# Fushi 能导入的词典格式，来源：hajisensai/Fushi 仓库 native/fushidicts 的导入器（mdx/、stardict/、json/ 的 Yomitan、DSL）。
+# Fushi 新增导入格式时同步这里；dictionaries.toml 没接上就 CI 红。
+mdx
+yomitan
+dsl
+stardict
