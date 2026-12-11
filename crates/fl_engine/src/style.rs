@@ -1028,7 +1028,9 @@ html, body, div, p, ul, ol, h1, h2, h3, h4, h5, h6, section, article, main, head
 li { display: list-item; }
 details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
-button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; font-size: 13.333333px; font-weight: 400; line-height: normal; }
+/* HTML §15.3.10 Form controls 与 Chromium html.css：表单控件把 letter-spacing / word-spacing /
+   text-transform / text-indent 重置为初始值，不从祖先继承（引擎尚未实现 text-indent，先照 html.css 写上）。 */
+button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; font-size: 13.333333px; font-weight: 400; line-height: normal; }
 body { margin: 8px; }
 p { margin-block-start: 1em; margin-block-end: 1em; }
 h1 { font-size: 2em; font-weight: 700; margin-block-start: 0.67em; margin-block-end: 0.67em; }
@@ -1215,10 +1217,11 @@ fn apply_declaration(
         }
         "text-transform" => {
             style.text_transform = match val.to_ascii_lowercase().as_str() {
-                "none" => TextTransform::None,
+                "none" | "initial" => TextTransform::None,
                 "uppercase" => TextTransform::Uppercase,
                 "lowercase" => TextTransform::Lowercase,
                 "capitalize" => TextTransform::Capitalize,
+                "inherit" => parent.text_transform,
                 _ => style.text_transform,
             };
         }
@@ -1278,15 +1281,19 @@ fn apply_declaration(
             }
         }
         "letter-spacing" => {
-            if val.eq_ignore_ascii_case("normal") {
+            if val.eq_ignore_ascii_case("normal") || val.eq_ignore_ascii_case("initial") {
                 style.letter_spacing = 0.0;
+            } else if val.eq_ignore_ascii_case("inherit") {
+                style.letter_spacing = parent.letter_spacing;
             } else if let Some(px) = eval_length_px(val, ctx) {
                 style.letter_spacing = px;
             }
         }
         "word-spacing" => {
-            if val.eq_ignore_ascii_case("normal") {
+            if val.eq_ignore_ascii_case("normal") || val.eq_ignore_ascii_case("initial") {
                 style.word_spacing = 0.0;
+            } else if val.eq_ignore_ascii_case("inherit") {
+                style.word_spacing = parent.word_spacing;
             } else if let Some(px) = eval_length_px(val, ctx) {
                 style.word_spacing = px;
             }
