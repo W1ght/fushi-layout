@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 参考端提取器：用无头 Chromium（Chrome / Edge）渲染用例，导出 L1 布局树（fl-tree/1）和 L2 截图。
-// 只用 Node 内置模块（Node ≥ 22，内置 WebSocket），直连 Chrome DevTools Protocol。
+// 只用 Node 内置模块（Node ≥ 22），经 --remote-debugging-pipe 直连 Chrome DevTools Protocol。
 //
 // 用法：
 //   node conformance/reference/extract.mjs [--chrome <可执行文件>] [--out <目录>]
@@ -138,10 +138,53 @@ function defaultChrome() {
 }
 
 /**
- * 启动无头 Chromium，返回浏览器级 WebSocket 地址与进程。
+ * CDP 管道传输（--remote-debugging-pipe：fd 3 写命令、fd 4 读结果，消息以 NUL 分隔）。
+ * 不走 WebSocket：Node 内置 WebSocket（undici）对 permessage-deflate 解压后的单条消息硬限 4 MiB，
+ * Chromium 又总会协商压缩，大页面的 DOM.getDocument / 提取结果一超就断连；管道没有这个上限。
+ * 只实现 Cdp 用到的 WebSocket 子集：send / close 与 message、close、error 事件。
+ */
+export class PipeTransport extends EventTarget {
+  /** @param {import('node:stream').Writable} out @param {import('node:stream').Readable} input */
+  constructor(out, input) {
+    super();
+    this.out = out;
+    /** @type {Buffer[]} */
+    this.parts = [];
+    input.on('data', (/** @type {Buffer} */ chunk) => {
+      let start = 0;
+      for (;;) {
+        const end = chunk.indexOf(0, start);
+        if (end < 0) break;
+        this.parts.push(chunk.subarray(start, end));
+        const data = Buffer.concat(this.parts).toString('utf8');
+        this.parts = [];
+        this.dispatchEvent(new MessageEvent('message', { data }));
+        start = end + 1;
+      }
+      if (start < chunk.length) this.parts.push(chunk.subarray(start));
+    });
+    input.on('close', () => this.dispatchEvent(new Event('close')));
+    input.on('error', () => this.dispatchEvent(new Event('error')));
+    out.on('error', () => this.dispatchEvent(new Event('error')));
+  }
+
+  /** @param {string} text @returns {void} */
+  send(text) {
+    this.out.write(`${text}\0`);
+  }
+
+  /** @returns {void} */
+  close() {
+    this.out.end();
+  }
+}
+
+/**
+ * 启动无头 Chromium，返回进程与 CDP 管道传输（首条命令有回应才算就绪）。
+ * 启动失败（spawn 出错、提前退出、超时）时杀掉子进程并删掉临时用户目录再抛错。
  * @param {string} chrome
  * @param {number} timeoutMs
- * @returns {Promise<{ proc: import('node:child_process').ChildProcess, wsUrl: string, profile: string }>}
+ * @returns {Promise<{ proc: import('node:child_process').ChildProcess, transport: PipeTransport, profile: string }>}
  */
 export async function launch(chrome, timeoutMs) {
   const profile = mkdtempSync(join(tmpdir(), 'fl-chrome-'));
@@ -149,7 +192,7 @@ export async function launch(chrome, timeoutMs) {
     chrome,
     [
       '--headless=new',
-      '--remote-debugging-port=0',
+      '--remote-debugging-pipe',
       `--user-data-dir=${profile}`,
       '--no-first-run',
       '--no-default-browser-check',
@@ -160,33 +203,53 @@ export async function launch(chrome, timeoutMs) {
       '--allow-file-access-from-files',
       'about:blank',
     ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
+    { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] },
   );
-  const wsUrl = await new Promise((ok, fail) => {
-    let buf = '';
-    const timer = setTimeout(
-      () => fail(new Error(`Chromium ${Math.round(timeoutMs / 1000)} 秒内没有给出调试地址：\n${buf}`)),
-      timeoutMs,
-    );
-    proc.stderr.on('data', (d) => {
-      buf += d;
-      const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (m) {
-        clearTimeout(timer);
-        ok(m[1]);
-      }
-    });
-    proc.on('exit', (code) => {
-      clearTimeout(timer);
-      fail(new Error(`Chromium 提前退出（${code}）：\n${buf}`));
-    });
+  let stderr = '';
+  proc.stderr?.on('data', (d) => {
+    stderr = (stderr + d).slice(-8192);
   });
-  return { proc, wsUrl, profile };
+  const toChrome = /** @type {import('node:stream').Writable} */ (proc.stdio[3]);
+  const fromChrome = /** @type {import('node:stream').Readable} */ (proc.stdio[4]);
+  const transport = new PipeTransport(toChrome, fromChrome);
+  try {
+    await new Promise((ok, fail) => {
+      const done = (/** @type {Error | null} */ err) => {
+        clearTimeout(timer);
+        proc.off('exit', onExit);
+        proc.off('error', onError);
+        transport.removeEventListener('message', onMessage);
+        if (err) fail(err);
+        else ok(undefined);
+      };
+      const timer = setTimeout(
+        () => done(new Error(`Chromium ${Math.round(timeoutMs / 1000)} 秒内没有就绪：\n${stderr}`)),
+        timeoutMs,
+      );
+      const onExit = (/** @type {number | null} */ code) => done(new Error(`Chromium 提前退出（${code}）：\n${stderr}`));
+      const onError = (/** @type {Error} */ e) => done(new Error(`启动 Chromium 失败（${chrome}）：${e.message}`));
+      const onMessage = () => done(null);
+      proc.once('exit', onExit);
+      proc.once('error', onError);
+      transport.addEventListener('message', onMessage);
+      // id 0 不会和 Cdp 的请求冲突（Cdp 从 1 开始编号），回应只用来确认管道已就绪。
+      transport.send(JSON.stringify({ id: 0, method: 'Browser.getVersion' }));
+    });
+  } catch (e) {
+    proc.kill();
+    try {
+      rmSync(profile, { recursive: true, force: true });
+    } catch {
+      // Chromium 可能还没释放文件锁；临时目录留给系统清理。
+    }
+    throw e;
+  }
+  return { proc, transport, profile };
 }
 
 /** 极简 CDP 客户端（flatten 会话，支持超时、断连清理与事件监听）。 */
 export class Cdp {
-  /** @param {WebSocket} ws @param {number} defaultTimeoutMs */
+  /** @param {PipeTransport} ws @param {number} defaultTimeoutMs */
   constructor(ws, defaultTimeoutMs) {
     this.ws = ws;
     this.defaultTimeoutMs = defaultTimeoutMs;
@@ -242,33 +305,21 @@ export class Cdp {
       this.listeners = [];
     };
 
-    ws.addEventListener('close', () => failAll('CDP WebSocket 连接已关闭'));
-    ws.addEventListener('error', () => failAll('CDP WebSocket 连接出错'));
+    ws.addEventListener('close', () => failAll('CDP 管道已关闭'));
+    ws.addEventListener('error', () => failAll('CDP 管道出错'));
   }
 
-  /** @param {string} url @param {number} defaultTimeoutMs @returns {Promise<Cdp>} */
-  static async connect(url, defaultTimeoutMs) {
-    const ws = new WebSocket(url);
-    await new Promise((ok, fail) => {
-      const timer = setTimeout(() => fail(new Error(`连接 ${url} 超时`)), defaultTimeoutMs);
-      ws.addEventListener(
-        'open',
-        () => {
-          clearTimeout(timer);
-          ok();
-        },
-        { once: true },
-      );
-      ws.addEventListener(
-        'error',
-        () => {
-          clearTimeout(timer);
-          fail(new Error(`连不上 ${url}`));
-        },
-        { once: true },
-      );
-    });
-    return new Cdp(ws, defaultTimeoutMs);
+  /**
+   * 包装 launch() 返回的管道传输。
+   * @param {PipeTransport} transport
+   * @param {number} defaultTimeoutMs
+   * @returns {Promise<Cdp>}
+   */
+  static async connect(transport, defaultTimeoutMs) {
+    if (!(transport instanceof PipeTransport)) {
+      throw new TypeError('Cdp.connect 需要 launch() 返回的 transport（参考端已改走 --remote-debugging-pipe）');
+    }
+    return new Cdp(transport, defaultTimeoutMs);
   }
 
   /** @param {string} method @param {object} [params] @param {string} [sessionId] @param {number} [timeoutMs] */
@@ -430,6 +481,71 @@ async function evaluateOrThrow(cdp, sid, expression, what) {
 }
 
 /**
+ * evaluateString 的选项。
+ * @typedef {object} EvaluateStringOptions
+ * @property {number} [contextId] 执行上下文（缺省为页面主世界；隔离世界 / iframe 用 Page.createIsolatedWorld 拿到的 id）
+ * @property {number} [chunkChars] 大于 0 时按这么多 UTF-16 码元分块取回（结果先暂存在页面全局变量里）。
+ *   管道传输没有单条消息上限，一般不需要；留给仍走 WebSocket 的调用方或需要控制单条消息大小的场合。
+ * @property {boolean} [awaitPromise] 表达式返回 Promise 时等待其结果（默认 false）
+ */
+
+/**
+ * 在页面里求值一个返回字符串的表达式（参考端提取、宿主工具共用）。
+ * 第 4 个参数是选项对象；为兼容旧调用，也接受一个数字，视为 chunkChars。
+ * @param {Pick<Cdp, 'send'>} cdp
+ * @param {string} sid
+ * @param {string} expression 求值结果必须是字符串
+ * @param {EvaluateStringOptions | number} [options]
+ * @returns {Promise<string>}
+ */
+export async function evaluateString(cdp, sid, expression, options = {}) {
+  const opt = typeof options === 'number' ? { chunkChars: options } : options;
+  const ctx = opt.contextId === undefined ? {} : { contextId: opt.contextId };
+  const chunk = opt.chunkChars ?? 0;
+  const fail = (/** @type {any} */ r) =>
+    new Error(`页面脚本异常：${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+  if (!(chunk > 0)) {
+    const r = await cdp.send(
+      'Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: opt.awaitPromise ?? false, ...ctx },
+      sid,
+    );
+    if (r.exceptionDetails) throw fail(r);
+    if (typeof r.result?.value !== 'string') throw new TypeError('求值结果不是字符串');
+    return r.result.value;
+  }
+  const key = '__flEvaluateString';
+  const head = await cdp.send(
+    'Runtime.evaluate',
+    {
+      expression: `(async () => { const v = await (${expression}); if (typeof v !== 'string') throw new TypeError('求值结果不是字符串'); globalThis.${key} = v; return v.length; })()`,
+      returnByValue: true,
+      awaitPromise: true,
+      ...ctx,
+    },
+    sid,
+  );
+  if (head.exceptionDetails) throw fail(head);
+  const total = Number(head.result?.value);
+  /** @type {string[]} */
+  const parts = [];
+  try {
+    for (let at = 0; at < total; at += chunk) {
+      const r = await cdp.send(
+        'Runtime.evaluate',
+        { expression: `globalThis.${key}.slice(${at}, ${at + chunk})`, returnByValue: true, ...ctx },
+        sid,
+      );
+      if (r.exceptionDetails || typeof r.result?.value !== 'string') throw new Error('分块取回失败');
+      parts.push(r.result.value);
+    }
+  } finally {
+    await cdp.send('Runtime.evaluate', { expression: `delete globalThis.${key}`, ...ctx }, sid);
+  }
+  return parts.join('');
+}
+
+/**
  * 导出当前页面状态的 L1 树与 L2 截图：先等字体就绪与两帧，再过字体守卫。
  * @param {Cdp} cdp
  * @param {string} sid
@@ -441,9 +557,8 @@ async function evaluateOrThrow(cdp, sid, expression, what) {
 async function snapshot(cdp, sid, caseId, variant, ctx) {
   await evaluateOrThrow(cdp, sid, SETTLE_JS, '等待布局稳定');
   await assertLockedFonts(cdp, sid);
-  const tree = await cdp.send('Runtime.evaluate', { expression: EXTRACT_JS, returnByValue: true }, sid);
-  if (tree.exceptionDetails) throw new Error(`提取脚本异常：${tree.exceptionDetails.text}`);
-  const dump = buildDump({ ...ctx, caseId, variant }, JSON.parse(tree.result.value));
+  const tree = await evaluateString(cdp, sid, EXTRACT_JS);
+  const dump = buildDump({ ...ctx, caseId, variant }, JSON.parse(tree));
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
   return { dump, png: Buffer.from(shot.data, 'base64') };
 }
@@ -524,13 +639,13 @@ async function main() {
   if (cases.length === 0) usage('没有找到任何 .html 用例');
   const { vw, vh, variant } = matrixVariant(opt);
   const injectScript = buildMatrixInjectScript(opt);
-  const { proc, wsUrl, profile } = await launch(opt.chrome, opt.timeout);
+  const { proc, transport, profile } = await launch(opt.chrome, opt.timeout);
   /** @type {Array<{ ok: boolean, message: string }>} */
   const results = new Array(cases.length);
   let failures = 0;
 
   try {
-    const cdp = await Cdp.connect(wsUrl, opt.timeout);
+    const cdp = await Cdp.connect(transport, opt.timeout);
     const { product } = await cdp.send('Browser.getVersion');
     const engine = `chromium/${product.split('/')[1] ?? product}`;
     /** @type {ExtractContext} */

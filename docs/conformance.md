@@ -46,7 +46,7 @@
 
 ## 参考端
 
-`conformance/reference/extract.mjs`：只用 Node 内置模块，直连 Chrome DevTools Protocol 驱动无头 Chromium（Chrome / Edge），输出 L1 JSON 和 L2 PNG。参考端共用的部分（命令行矩阵参数、用例收集与 case_id、fl-tree 提取脚本、输出写出）在 `common.mjs`，矩阵注入在 `matrix_inject.mjs`，各参考端只实现自己的浏览器驱动。脚本用例可声明交互步骤，参考端逐步执行、每步后导出一次，见 [interaction-steps.md](interaction-steps.md)。
+`conformance/reference/extract.mjs`：只用 Node 内置模块，经 `--remote-debugging-pipe` 直连 Chrome DevTools Protocol 驱动无头 Chromium（Chrome / Edge），输出 L1 JSON 和 L2 PNG。不用 WebSocket：Node 内置 WebSocket 对压缩消息解压后单条硬限 4 MiB，大页面的 `DOM.getDocument` 与提取结果会断连；管道没有这个上限。宿主工具复用其导出的 `launch`（返回 `{ proc, transport, profile }`）、`Cdp.connect(transport)` 与 `evaluateString(cdp, sid, expr, { contextId, chunkChars, awaitPromise })`。参考端共用的部分（命令行矩阵参数、用例收集与 case_id、fl-tree 提取脚本、输出写出）在 `common.mjs`，矩阵注入在 `matrix_inject.mjs`，各参考端只实现自己的浏览器驱动。脚本用例可声明交互步骤，参考端逐步执行、每步后导出一次，见 [interaction-steps.md](interaction-steps.md)。
 
 **确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。
 
