@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>!important 的层叠顺序（CSS Cascade 5 §6.1 / §6.4）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+/* 每个方块的宽度只取决于哪条声明胜出：若把 !important 当成普通声明，宽度都会变成右侧的「错误值」。 */
+@font-face {
+  font-family: "検証用等幅";
+  src: url("../../../../conformance/fonts/files/Ahem.ttf");
+}
+@layer base, theme;
+
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.k { height: 6px; margin-bottom: 4px; border: 1px solid; }
+
+/* k1：两个具名层的 important，先声明的 base 胜出（错误值 202px）。 */
+@layer theme { .k1 { width: 202px !important; } }
+@layer base { .k1 { width: 101px !important; } }
+
+/* k2：base 层 important 胜过未分层 important（错误值 204px）。 */
+.k2 { width: 204px !important; }
+@layer base { .k2 { width: 103px !important; } }
+
+/* k3：较晚声明的 theme 层 important 也胜过未分层 important（错误值 206px）。 */
+@layer theme { .k3 { width: 105px !important; } }
+div.k3.k { width: 206px !important; }
+
+/* k4：低特异度 important 胜过高特异度普通声明（错误值 208px）。 */
+.k4 { width: 107px !important; }
+html body div#k4.k4.k { width: 208px; }
+
+/* k5：作者 important 胜过 style 属性里的普通声明（错误值 210px）。 */
+.k5 { width: 109px !important; }
+
+/* k6：同一声明块里先写的 important 胜过后写的普通声明；空格与大小写不影响（错误值 212px）。 */
+.k6 { width: 111px ! IMPORTANT; width: 212px; }
+
+/* k7：style 属性里的 important 胜过作者各层的 important（错误值 214px / 216px / 218px）。 */
+#k7 { width: 214px !important; }
+@layer base { .k7 { width: 216px !important; } }
+
+/* k8：值里含非 ASCII 字符的 important（自定义属性与字体族名），
+ * 胜过后写的普通声明与更高特异度的普通声明（错误值 220px，字形回退到 Noto Serif）。 */
+.k8 {
+  --横幅: 115px !important;
+  --横幅: 220px;
+  width: var(--横幅);
+  font-family: "検証用等幅" !important;
+  font-size: 10px;
+  line-height: 10px;
+  height: auto;
+}
+body div.k8.k { font-family: var(--fl-font-latin); }
+</style>
+</head>
+<body>
+<div id="k1" class="k k1"></div>
+<div id="k2" class="k k2"></div>
+<div id="k3" class="k k3"></div>
+<div id="k4" class="k k4"></div>
+<div id="k5" class="k k5" style="width: 210px;"></div>
+<div id="k6" class="k k6"></div>
+<div id="k7" class="k k7" style="width: 113px !important; width: 218px;"></div>
+<div id="k8" class="k k8" style="font-family: var(--fl-font-latin);">Ab Éé</div>
+</body>
+</html>

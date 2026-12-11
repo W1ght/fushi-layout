@@ -658,6 +658,7 @@ fn css_math_selectors_important_button_and_popup_flex_chrome() {
         body { margin: 0; font-family: "メイリオ", sans-serif; }
         :is(.entry, .other) { padding: 12px 0; }
         .entry:first-child { padding-top: 0 !important; }
+        body > div.entry:first-child { padding-top: 24px; }
         .header { display: flex; flex-wrap: wrap; align-items: center; min-height: 48px; gap: 12px; }
         .main { flex: 1 1 auto; min-width: 0; height: 24px; }
         .wrap-contents { display: contents; }
