@@ -51,7 +51,7 @@ import {
   parseCli,
   usage,
 } from '../../reference/common.mjs';
-import * as extract from '../../reference/extract.mjs';
+import { Cdp, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
 import {
   collectEmbedded,
   lockCssFiles,
@@ -62,8 +62,6 @@ import {
 } from './fontlock.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
 import { htmlDocumentMode, markBlockImages, toStandardsMode } from './static_page.mjs';
-
-const { Cdp, EXTRACT_JS, launch, navigateAndWaitLoad, unlockedFonts } = extract;
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
@@ -98,48 +96,6 @@ function onInterrupt(fn) {
   }
   cleanups.add(fn);
   return () => cleanups.delete(fn);
-}
-
-/**
- * 在页面里求值一个返回字符串的表达式。
- * 参考端改用 --remote-debugging-pipe（PR 分支 feat/extract-cdp-pipe）后，extract.mjs 导出
- * `evaluateString`，单条 CDP 消息没有上限，直接复用；在那之前的 WebSocket 传输里，Node 内置 WebSocket
- * 对解压后的单条消息硬限 4 MiB，大章节的 L1 会断连，所以临时按 256K 码元分块取回。
- * feat/extract-cdp-pipe 合入后删掉本函数的分块分支。
- * @param {any} cdp
- * @param {string} sid
- * @param {string} expression 求值结果必须是字符串
- * @returns {Promise<string>}
- */
-async function evalString(cdp, sid, expression) {
-  if (typeof extract.evaluateString === 'function') return extract.evaluateString(cdp, sid, expression);
-  const KEY = '__flHostString';
-  const CHUNK = 256 * 1024;
-  const head = await cdp.send(
-    'Runtime.evaluate',
-    {
-      expression: `(() => { const v = (${expression}); if (typeof v !== 'string') throw new TypeError('结果不是字符串'); globalThis.${KEY} = v; return v.length; })()`,
-      returnByValue: true,
-    },
-    sid,
-  );
-  if (head.exceptionDetails) {
-    throw new Error(`页面脚本异常：${head.exceptionDetails.exception?.description ?? head.exceptionDetails.text}`);
-  }
-  const total = Number(head.result?.value);
-  /** @type {string[]} */
-  const parts = [];
-  for (let i = 0; i < total; i += CHUNK) {
-    const r = await cdp.send(
-      'Runtime.evaluate',
-      { expression: `globalThis.${KEY}.slice(${i}, ${i + CHUNK})`, returnByValue: true },
-      sid,
-    );
-    if (r.exceptionDetails || typeof r.result?.value !== 'string') throw new Error('分块取回失败');
-    parts.push(r.result.value);
-  }
-  await cdp.send('Runtime.evaluate', { expression: `delete globalThis.${KEY}` }, sid);
-  return parts.join('');
 }
 
 /**
@@ -654,10 +610,10 @@ async function renderPage(cdp, job) {
     );
     const fontErrors = await cdp.send('Runtime.evaluate', { expression: FONT_ERRORS_JS, awaitPromise: true, returnByValue: true }, sid);
     const unlocked = await unlockedFonts(cdp, sid);
-    const tree = await evalString(cdp, sid, EXTRACT_JS);
+    const tree = await evaluateString(cdp, sid, EXTRACT_JS);
     const compat = await cdp.send('Runtime.evaluate', { expression: 'document.compatMode', returnByValue: true }, sid);
-    const features = job.features ? JSON.parse(await evalString(cdp, sid, FEATURES_JS)) : null;
-    const frozen = job.freeze ? JSON.parse(await evalString(cdp, sid, FREEZE_JS)) : null;
+    const features = job.features ? JSON.parse(await evaluateString(cdp, sid, FEATURES_JS)) : null;
+    const frozen = job.freeze ? JSON.parse(await evaluateString(cdp, sid, FREEZE_JS)) : null;
     const errs = await cdp.send('Runtime.evaluate', { expression: 'window.__flErrors || []', returnByValue: true }, sid);
     return {
       root: JSON.parse(tree),
@@ -773,15 +729,15 @@ async function render(argv) {
       }
     }
   }
-  // 兼容两种传输：WebSocket（main 现状，返回 wsUrl）与 pipe（feat/extract-cdp-pipe，返回 transport）。
-  const { proc, wsUrl, transport, profile: userDir } = await launch(o.chrome, o.timeout);
+  // 参考端走 --remote-debugging-pipe：单条 CDP 消息没有上限，大章节的 L1 一次取回。
+  const { proc, transport, profile: userDir } = await launch(o.chrome, o.timeout);
   const off = onInterrupt(() => {
     proc.kill();
     rmSync(userDir, { recursive: true, force: true });
   });
   let failures = 0;
   try {
-    const cdp = await Cdp.connect(transport ?? wsUrl, o.timeout);
+    const cdp = await Cdp.connect(transport, o.timeout);
     const { product } = await cdp.send('Browser.getVersion');
     const engine = `chromium/${product.split('/')[1] ?? product}`;
     manifest.chromium = engine;
