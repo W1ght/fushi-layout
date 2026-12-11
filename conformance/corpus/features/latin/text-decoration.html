@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/text-decoration">
+<title>Latin text-decoration styles and underline positioning</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.u-under { text-decoration: underline; text-underline-position: under; }
+.u-offset { text-decoration: underline dashed #1d4e89; text-underline-offset: 3px; }
+.u-wavy { text-decoration: underline wavy #c1121f; }
+.strike { text-decoration: line-through #555; }
+.multi { text-decoration: underline overline #2a6f62; }
+</style>
+</head>
+<body>
+<p>Default <u>descenders gjpqy</u> versus <span class="u-under">under-positioned gjpqy</span>.</p>
+<p>Styled lines: <span class="u-offset">dashed offset</span>, <span class="u-wavy">wavy spelling mark</span>, <span class="strike">obsolete sense</span>, and <span class="multi">over+under</span>.</p>
+</body>
+</html>

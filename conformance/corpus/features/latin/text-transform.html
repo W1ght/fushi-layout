@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/text-transform">
+<title>Latin locale-aware text-transform</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.up { text-transform: uppercase; }
+.lo { text-transform: lowercase; }
+.cap { text-transform: capitalize; }
+</style>
+</head>
+<body>
+<p class="up" lang="tr">istanbul ılık iğne ışık şiir — Turkish dotted and dotless I.</p>
+<p class="lo" lang="tr">İSTANBUL ILIK IŞIK ŞİİR — Turkish lowercase mapping.</p>
+<p class="up" lang="de">Straße, Maß, großartig — German sharp s expansion.</p>
+<p class="cap" lang="fr">l'école d'été à paris et saint-étienne.</p>
+</body>
+</html>
