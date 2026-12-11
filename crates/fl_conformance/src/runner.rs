@@ -2,8 +2,9 @@
 //!
 //! 工作流：
 //! 1. 扫描语料目录（`conformance/corpus/`）下的 `.html` 用例，解析 `<meta name="fl-features" content="...">`；
-//! 2. 根据用例所在目录（`smoke/<文字>/`、`dict/<格式>/`）与声明的特性映射到 `ratchet.json` 格子键；
-//!    特性只能落到用例自己所属的格子前缀，映射不到任何格子的用例判失败；
+//! 2. 根据用例所在目录（`smoke/<文字>/`、`features/<文字>/`、`dict/<格式>/`）与声明的特性映射到
+//!    `ratchet.json` 格子键；文字用例只能落到本文字的格子，词典用例可落到本格式或已登记文字的格子，
+//!    映射不到任何格子的用例判失败；
 //! 3. 对每个 `用例 × variant` 调用 [`crate::diff::compare`] 比对参考端与被测端的 L1 JSON；
 //!    自动发现 variant 时参考端一个转储都没有的用例判失败（参考端提取失败不能被静默跳过）；
 //! 4. 汇总每个格子的 `pass / total`，输出 [`Ratchet`] 结果与失败清单。
@@ -139,21 +140,27 @@ pub fn parse_declared_features(html: &str) -> Vec<String> {
 
 /// 根据用例路径与声明特性计算其归属的 `ratchet.json` 格子键。
 ///
-/// - `smoke/<文字>/...` → `<文字>/<特性>`
+/// - `smoke/<文字>/...`、`features/<文字>/...` → `<文字>/<特性>`
 /// - `dict/<格式>/...` → `dict-<格式>/<特性>`
-/// - 特性也可写成完整格子键 `<前缀>/<特性>`，但前缀必须是该用例自己的（文字或 `dict-<格式>`），
-///   不能给其他文字 / 格式的格子计数。
+/// - 特性也可写成完整格子键 `<前缀>/<特性>`：
+///   - 文字用例只能用本文字前缀，不能给其他文字 / 词典格式的格子计数；
+///   - 词典用例可用本格式前缀 `dict-<格式>`，也可用 `scripts`（`scripts.toml` 登记的文字 id）
+///     中的文字前缀——词典条目本身是多语言内容，给文字格子计数是正当的；不能给其他词典格式计数。
 ///
-/// 以下情况返回错误（用例判失败）：用例不在 `smoke/<文字>/` 或 `dict/<格式>/` 下、
-/// 特性指向其他前缀的格子、映射结果为空（缺 `fl-features` 声明）。
-pub fn case_cells(case_id: &str, features: &[String]) -> Result<Vec<String>, String> {
+/// 以下情况返回错误（用例判失败）：用例不在上述目录下、特性指向不允许的前缀、
+/// 映射结果为空（缺 `fl-features` 声明）。
+pub fn case_cells(
+    case_id: &str,
+    features: &[String],
+    scripts: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
     let parts: Vec<&str> = case_id.split('/').collect();
-    let prefix: String = match parts.as_slice() {
-        ["smoke", script, _, ..] if !script.is_empty() => (*script).to_owned(),
-        ["dict", format, _, ..] if !format.is_empty() => format!("dict-{format}"),
+    let (prefix, is_dict): (String, bool) = match parts.as_slice() {
+        ["smoke" | "features", script, _, ..] if !script.is_empty() => ((*script).to_owned(), false),
+        ["dict", format, _, ..] if !format.is_empty() => (format!("dict-{format}"), true),
         _ => {
             return Err(format!(
-                "用例 {case_id} 不在 smoke/<文字>/ 或 dict/<格式>/ 下，无法映射到 ratchet 格子"
+                "用例 {case_id} 不在 smoke/<文字>/、features/<文字>/ 或 dict/<格式>/ 下，无法映射到 ratchet 格子"
             ))
         }
     };
@@ -162,7 +169,13 @@ pub fn case_cells(case_id: &str, features: &[String]) -> Result<Vec<String>, Str
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for feature in features {
         let key = match feature.split_once('/') {
-            Some((p, f)) if p == prefix && !f.is_empty() && !f.contains('/') => feature.clone(),
+            Some((p, f))
+                if !f.is_empty()
+                    && !f.contains('/')
+                    && (p == prefix || (is_dict && scripts.contains(p))) =>
+            {
+                feature.clone()
+            }
             Some(_) => {
                 return Err(format!(
                     "用例 {case_id} 的 fl-features 项 {feature} 不属于本用例的格子前缀 {prefix}/"
@@ -180,6 +193,22 @@ pub fn case_cells(case_id: &str, features: &[String]) -> Result<Vec<String>, Str
         ));
     }
     Ok(out)
+}
+
+/// 读取语料目录上一级 `scripts.toml` 登记的文字 id（词典用例可给这些文字的格子计数）。
+fn registered_scripts(corpus_dir: &Path) -> Result<BTreeSet<String>, String> {
+    let path = corpus_dir
+        .parent()
+        .map(|d| d.join("scripts.toml"))
+        .ok_or_else(|| format!("语料目录 {} 没有上级目录", corpus_dir.display()))?;
+    // 文件不存在时视为没有登记任何文字：只会让映射更严（词典用例不能给文字格子计数），不会放宽。
+    if !path.exists() {
+        return Ok(BTreeSet::new());
+    }
+    let src = fs::read_to_string(&path).map_err(|e| format!("读不到 {}：{e}", path.display()))?;
+    let file: crate::coverage::ScriptsFile =
+        toml::from_str(&src).map_err(|e| format!("{} 无法解析：{e}", path.display()))?;
+    Ok(file.scripts.into_keys().collect())
 }
 
 /// 递归扫描语料目录，返回按 `case_id` 排序的全部 `.html` 用例。
@@ -222,6 +251,7 @@ pub fn discover_cases_in(corpus_dir: &Path, scopes: &[PathBuf]) -> Result<Vec<Co
     }
     files.sort();
     files.dedup();
+    let scripts = registered_scripts(corpus_dir)?;
 
     let mut cases: Vec<CorpusCase> = Vec::with_capacity(files.len());
     for file in files {
@@ -232,7 +262,7 @@ pub fn discover_cases_in(corpus_dir: &Path, scopes: &[PathBuf]) -> Result<Vec<Co
         let html =
             fs::read_to_string(&file).map_err(|e| format!("读不到用例 {}：{e}", file.display()))?;
         let features = parse_declared_features(&html);
-        let (cells, mapping_error) = match case_cells(&case_id, &features) {
+        let (cells, mapping_error) = match case_cells(&case_id, &features, &scripts) {
             Ok(cells) => (cells, None),
             Err(e) => (Vec::new(), Some(e)),
         };

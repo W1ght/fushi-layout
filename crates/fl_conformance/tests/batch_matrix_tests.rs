@@ -179,9 +179,18 @@ fn parse_declared_features_handles_quotes_comments_scripts_and_order() {
     );
 }
 
+/// 测试用的已登记文字集合（与 `scripts.toml` 的 id 同形）。
+fn cells(case_id: &str, features: &[String]) -> Result<Vec<String>, String> {
+    let scripts: std::collections::BTreeSet<String> = ["latin", "cyrillic", "japanese", "arabic"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    runner::case_cells(case_id, features, &scripts)
+}
+
 #[test]
 fn case_cells_maps_smoke_dict_and_own_prefix_explicit_cells() {
-    let smoke = runner::case_cells(
+    let smoke = cells(
         "smoke/japanese/vertical.html",
         &["vertical".to_owned(), "japanese/kinsoku".to_owned()],
     )
@@ -194,7 +203,7 @@ fn case_cells_maps_smoke_dict_and_own_prefix_explicit_cells() {
         ]
     );
 
-    let dict = runner::case_cells(
+    let dict = cells(
         "dict/mdx/styled-entry.html",
         &[
             "scripts".to_owned(),
@@ -213,21 +222,48 @@ fn case_cells_maps_smoke_dict_and_own_prefix_explicit_cells() {
 fn case_cells_rejects_foreign_prefix_unmapped_dir_and_empty_features() {
     let f = |s: &str| s.to_owned();
     // 文字用例不能给其他文字 / 词典格式的格子计数；词典用例同理。
-    let e = runner::case_cells(
+    let e = cells(
         "smoke/japanese/vertical.html",
         &[f("vertical"), f("latin/line-break")],
     )
     .unwrap_err();
     assert!(e.contains("latin/line-break"), "{e}");
-    assert!(runner::case_cells("smoke/latin/basic.html", &[f("dict-mdx/scripts")]).is_err());
-    assert!(runner::case_cells("dict/mdx/a.html", &[f("dict-dsl/images")]).is_err());
-    assert!(runner::case_cells("dict/mdx/a.html", &[f("mdx/images")]).is_err());
-    assert!(runner::case_cells("smoke/latin/basic.html", &[f("latin/a/b")]).is_err());
+    assert!(cells("smoke/latin/basic.html", &[f("dict-mdx/scripts")]).is_err());
+    assert!(cells("dict/mdx/a.html", &[f("dict-dsl/images")]).is_err());
+    assert!(cells("dict/mdx/a.html", &[f("mdx/images")]).is_err());
+    assert!(cells("smoke/latin/basic.html", &[f("latin/a/b")]).is_err());
     // 不在 smoke/<文字>/ 或 dict/<格式>/ 下、或没有声明特性的用例映射不到格子。
-    assert!(runner::case_cells("wpt/css-text/a.html", &[f("line-break")]).is_err());
-    assert!(runner::case_cells("smoke/latin.html", &[f("line-break")]).is_err());
-    let e = runner::case_cells("smoke/latin/basic.html", &[]).unwrap_err();
+    assert!(cells("wpt/css-text/a.html", &[f("line-break")]).is_err());
+    assert!(cells("smoke/latin.html", &[f("line-break")]).is_err());
+    let e = cells("smoke/latin/basic.html", &[]).unwrap_err();
     assert!(e.contains("fl-features"), "{e}");
+    // features/<文字>/ 同样只能用本文字前缀。
+    assert!(cells("features/arabic/bidi.html", &[f("latin/line-break")]).is_err());
+}
+
+#[test]
+fn case_cells_lets_dict_cases_count_registered_script_cells() {
+    let f = |s: &str| s.to_owned();
+    // 词典条目是多语言内容：可以给已登记文字的格子计数。
+    assert_eq!(
+        cells(
+            "dict/dsl/nested-indents.html",
+            &[f("indentation"), f("cyrillic/line-break")]
+        )
+        .unwrap(),
+        vec![f("dict-dsl/indentation"), f("cyrillic/line-break")]
+    );
+    // 未登记的前缀（不是文字 id）仍然拒绝。
+    assert!(cells("dict/mdx/a.html", &[f("thai/marks")]).is_err());
+    // features/<文字>/ 目录按文字映射。
+    assert_eq!(
+        cells(
+            "features/arabic/bidi.html",
+            &[f("arabic/bidi"), f("joining")]
+        )
+        .unwrap(),
+        vec![f("arabic/bidi"), f("arabic/joining")]
+    );
 }
 
 #[test]
