@@ -5,9 +5,12 @@
 // 用法：
 //   node conformance/reference/extract.mjs [--chrome <可执行文件>] [--out <目录>]
 //        [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-//        [--concurrency 4] [--timeout 30000]
+//        [--concurrency 4] [--timeout 30000] [--case-root <目录>]
 //        <用例.html | 目录> ...
 // 输出：<out>/<case_id 去掉 .html>/<variant>.json 与 .png。
+// case_id 是用例相对 --case-root（默认 conformance/corpus）的路径。显式给了 --case-root 时，不在其下的用例判失败；
+// 未给时沿用默认规则（语料外用例收进 external/）。输出绝不写到 <out> 之外。
+// 库外用例（本地词典、fuzz 工作目录）用 --case-root 指定自己的根。
 // 退出码：0 全部成功；1 有用例失败（含字体回退到锁定字体之外或外网请求）；2 用法错误。
 //
 // 判定为失败的情况（宁可红，不出不可信的参考答案）：
@@ -40,6 +43,8 @@ const LINE_HEIGHT_RE = /^(normal|\d+(?:\.\d+)?(?:px|em|rem|%|lh|rlh)?)$/;
  * @returns {{
  *   chrome: string,
  *   out: string,
+ *   caseRoot: string,
+ *   caseRootExplicit: boolean,
  *   viewport: string,
  *   dpr: number,
  *   fontSize: number,
@@ -53,6 +58,8 @@ function parseArgs(argv) {
   const opt = {
     chrome: process.env.CHROME ?? defaultChrome(),
     out: resolve(here, '..', 'out', 'reference'),
+    caseRoot: corpusRoot,
+    caseRootExplicit: false,
     viewport: '360x640',
     dpr: 2,
     fontSize: 16,
@@ -67,6 +74,10 @@ function parseArgs(argv) {
     },
     '--out': (v) => {
       opt.out = resolve(v);
+    },
+    '--case-root': (v) => {
+      opt.caseRoot = resolve(v);
+      opt.caseRootExplicit = true;
     },
     '--viewport': (v) => {
       opt.viewport = v;
@@ -182,6 +193,22 @@ export function resolveCaseId(file, root = corpusRoot) {
   const hash = createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 8);
   const stem = basename(file, '.html').replace(/[^A-Za-z0-9._-]/g, '_') || 'case';
   return `external/${stem}-${hash}.html`;
+}
+
+/**
+ * 按选项解析 case_id：显式给了 --case-root 时，用例必须位于其下（否则判失败，由调用方记为该用例失败）；
+ * 未给时沿用 resolveCaseId 的默认规则（语料外用例收进 external/）。
+ * @param {string} file
+ * @param {{ caseRoot: string, caseRootExplicit: boolean }} opt
+ * @returns {string}
+ */
+export function caseIdFor(file, opt) {
+  if (!opt.caseRootExplicit) return resolveCaseId(file, opt.caseRoot);
+  const rel = relative(opt.caseRoot, file);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error('用例不在 --case-root 之下');
+  }
+  return rel.split(sep).join('/');
 }
 
 /** 启动无头 Chromium，返回浏览器级 WebSocket 地址与进程。 */
@@ -486,6 +513,7 @@ export async function navigateAndWaitLoad(cdp, sid, url) {
  * 提取单个用例的 L1 JSON 与 L2 PNG。
  * @param {Cdp} cdp
  * @param {string} file
+ * @param {string} caseId 由 caseIdFor 解析好的 case_id
  * @param {string} engine
  * @param {string} variant
  * @param {{ out: string, dpr: number, fontSize: number, lineHeight: string }} opt
@@ -493,8 +521,7 @@ export async function navigateAndWaitLoad(cdp, sid, url) {
  * @param {number} vh
  * @returns {Promise<string>}
  */
-async function extractCase(cdp, file, engine, variant, opt, vw, vh) {
-  const caseId = resolveCaseId(file);
+async function extractCase(cdp, file, caseId, engine, variant, opt, vw, vh) {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   /** @type {() => void} */
   let offFetch = () => {};
@@ -605,9 +632,10 @@ async function main() {
         const index = nextIndex++;
         if (index >= cases.length) return;
         const file = cases[index];
-        const caseId = resolveCaseId(file);
+        let caseId = file;
         try {
-          const message = await extractCase(cdp, file, engine, variant, opt, vw, vh);
+          caseId = caseIdFor(file, opt);
+          const message = await extractCase(cdp, file, caseId, engine, variant, opt, vw, vh);
           results[index] = { ok: true, message };
         } catch (e) {
           failures++;

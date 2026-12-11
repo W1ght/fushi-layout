@@ -7,6 +7,8 @@
 //! fl-conformance batch <corpus 目录> <参考目录> <被测目录> [选项]
 //! fl-conformance fuzz generate <输出目录> [--script <文字|all>] [--count <N>] [--seed <S>] [--fonts-css <相对路径>]
 //! fl-conformance fuzz reduce <失败用例.html> --cmd <校验命令> [--out <最小用例.html>] [--archive-corpus <corpus 目录>]
+//! fl-conformance fuzz run <工作目录> --engine-cmd <模板> [--script <文字|all>] [--count <N>] [--seed <S>]
+//!                [--conformance <目录>] [--ref-cmd <模板>] [--node <node>] [--chrome <路径>] [--tolerance <px>] [--no-archive]
 //! fl-conformance ratchet check <基线 ratchet.json> <本次结果.json>
 //! fl-conformance ratchet bump  <基线 ratchet.json> <本次结果.json>
 //! ```
@@ -14,9 +16,9 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
-use fl_conformance::{coverage, diff, fuzz, matrix, ratchet, runner};
+use fl_conformance::{coverage, diff, fuzz, fuzz_run, matrix, pair_run, ratchet, runner};
 use fl_tree::LayoutDump;
 
 const USAGE: &str = "用法：
@@ -26,6 +28,9 @@ const USAGE: &str = "用法：
   fl-conformance batch <corpus 目录> <参考目录> <被测目录> [--matrix <matrix.toml>] [--core-only] [--active-dims] [--variant <id>] [--scope <语料子目录或用例>]... [--baseline <ratchet.json>] [--tolerance <px>] [--ratchet-out <结果.json>] [--report-out <报告.json>]
   fl-conformance fuzz generate <输出目录> [--script <文字|all>] [--count <N>] [--seed <S>] [--fonts-css <相对路径>]
   fl-conformance fuzz reduce <失败用例.html> --cmd <校验命令> [--out <最小用例.html>] [--archive-corpus <corpus 目录>]
+      校验命令退出码：0 不复现，1 复现，125 无法判定；其他按工具错误中止
+  fl-conformance fuzz run <工作目录> --engine-cmd <模板> [--script <文字|all>] [--count <N>] [--seed <S>] [--conformance <目录>] [--ref-cmd <模板>] [--node <node>] [--chrome <路径>] [--tolerance <px>] [--no-archive]
+      被测端 / 参考端模板占位符 {html} {out} {case_id} {variant}；退出码 0 成功，1 该用例给不出结果，其他为工具错误
   fl-conformance ratchet check <基线.json> <结果.json>
   fl-conformance ratchet bump  <基线.json> <结果.json>";
 
@@ -97,6 +102,7 @@ fn run(argv: &[&str]) -> Result<bool, String> {
         }
         ["fuzz", "generate", out_dir, rest @ ..] => run_fuzz_generate(out_dir, rest),
         ["fuzz", "reduce", input_html, rest @ ..] => run_fuzz_reduce(input_html, rest),
+        ["fuzz", "run", work_dir, rest @ ..] => run_fuzz_run(work_dir, rest),
         ["ratchet", "check", baseline, results] => {
             let b = ratchet::Ratchet::from_json(&read(baseline)?)?;
             let r = ratchet::Ratchet::from_json(&read(results)?)?;
@@ -371,49 +377,27 @@ fn run_fuzz_reduce(input_html: &str, rest: &[&str]) -> Result<bool, String> {
 
     let template =
         cmd_template.ok_or_else(|| "fuzz reduce 必须提供 --cmd <校验命令>".to_owned())?;
-    let original = read(input_html)?;
-    let tmp_dir = std::env::temp_dir().join(format!("fl-fuzz-reduce-{}", std::process::id()));
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("创建临时目录 {} 失败：{e}", tmp_dir.display()))?;
-    let candidate_file = tmp_dir.join("candidate.html");
-
-    let report_res = fuzz::reduce_html(&original, |candidate| {
-        if fs::write(&candidate_file, candidate).is_err() {
-            return false;
-        }
-        let file_str = candidate_file.to_string_lossy();
-        let command_line = if template.contains("{file}") {
-            template.replace("{file}", &file_str)
-        } else {
-            format!("{template} \"{file_str}\"")
-        };
-        let status = run_shell_command(&command_line);
-        // 非 0 退出码表示该候选仍复现对照失败。
-        status.is_ok_and(|s| !s.success())
-    });
-    let _ = fs::remove_dir_all(&tmp_dir);
-    let report = report_res?;
+    let input = Path::new(input_html);
+    // 候选写在原用例同目录，相对资源路径照样可解析；校验命令退出码见 fuzz_run 模块文档。
+    let report = fuzz_run::reduce_file(input, |candidate| {
+        fuzz_run::command_verdict(template, candidate)
+    })?;
 
     if let Some(out) = out_path {
-        if let Some(parent) = Path::new(out).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
-            }
-        }
-        fs::write(out, &report.minimized_html).map_err(|e| format!("写不了 {out}：{e}"))?;
+        let out_dir = match Path::new(out).parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("创建目录 {} 失败：{e}", out_dir.display()))?;
+        let source_dir = input.parent().unwrap_or(Path::new("."));
+        let rebased = fuzz::rebase_relative_urls(&report.minimized_html, source_dir, &out_dir)?;
+        fs::write(out, rebased).map_err(|e| format!("写不了 {out}：{e}"))?;
     }
     if let Some(corpus) = archive_corpus {
-        let dir = Path::new(corpus).join("fuzz").join(&report.inferred_script);
-        fs::create_dir_all(&dir).map_err(|e| format!("创建目录 {} 失败：{e}", dir.display()))?;
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in report.minimized_html.as_bytes() {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let archived = dir.join(format!("reduced-{h:016x}.html"));
-        fs::write(&archived, &report.minimized_html)
-            .map_err(|e| format!("归档失败 {}：{e}", archived.display()))?;
+        let source_dir = input.parent().unwrap_or(Path::new("."));
+        let archived =
+            fuzz::archive_reduced(&report.minimized_html, source_dir, Path::new(corpus))?;
         eprintln!("✓ 已归档最小复现至 {}", archived.display());
     }
 
@@ -434,13 +418,101 @@ fn run_fuzz_reduce(input_html: &str, rest: &[&str]) -> Result<bool, String> {
     Ok(true)
 }
 
-#[cfg(windows)]
-fn run_shell_command(command_line: &str) -> std::io::Result<std::process::ExitStatus> {
-    use std::os::windows::process::CommandExt;
-    Command::new("cmd").arg("/C").raw_arg(command_line).status()
-}
+fn run_fuzz_run(work_dir: &str, rest: &[&str]) -> Result<bool, String> {
+    let mut script_arg = "all";
+    let mut count: usize = 1;
+    let mut seed: u64 = 1;
+    let mut conformance = "conformance";
+    let mut engine_cmd: Option<&str> = None;
+    let mut ref_cmd: Option<&str> = None;
+    let mut node = "node";
+    let mut chrome: Option<&str> = None;
+    let mut tolerance: f64 = diff::DEFAULT_TOLERANCE;
+    let mut archive = true;
 
-#[cfg(not(windows))]
-fn run_shell_command(command_line: &str) -> std::io::Result<std::process::ExitStatus> {
-    Command::new("sh").args(["-c", command_line]).status()
+    let mut i: usize = 0;
+    while i < rest.len() {
+        let flag = rest[i];
+        let next = |idx: &mut usize| -> Result<&str, String> {
+            if *idx + 1 >= rest.len() {
+                return Err(format!("{flag} 缺少参数"));
+            }
+            *idx += 1;
+            Ok(rest[*idx])
+        };
+        match flag {
+            "--script" => script_arg = next(&mut i)?,
+            "--count" => {
+                let raw = next(&mut i)?;
+                count = raw
+                    .parse()
+                    .map_err(|_| format!("--count 必须是正整数：{raw}"))?;
+                if count == 0 {
+                    return Err("--count 必须大于 0".to_owned());
+                }
+            }
+            "--seed" => {
+                let raw = next(&mut i)?;
+                seed = raw
+                    .parse()
+                    .map_err(|_| format!("--seed 必须是非负整数：{raw}"))?;
+            }
+            "--conformance" => conformance = next(&mut i)?,
+            "--engine-cmd" => engine_cmd = Some(next(&mut i)?),
+            "--ref-cmd" => ref_cmd = Some(next(&mut i)?),
+            "--node" => node = next(&mut i)?,
+            "--chrome" => chrome = Some(next(&mut i)?),
+            "--tolerance" => {
+                let raw = next(&mut i)?;
+                tolerance = raw.parse().map_err(|_| format!("容差不是数字：{raw}"))?;
+                if !tolerance.is_finite() || tolerance < 0.0 {
+                    return Err(format!("容差必须是有限非负数：{raw}"));
+                }
+            }
+            "--no-archive" => archive = false,
+            _ => return Err(USAGE.to_owned()),
+        }
+        i += 1;
+    }
+    let engine_cmd =
+        engine_cmd.ok_or_else(|| "fuzz run 必须提供 --engine-cmd <被测端命令模板>".to_owned())?;
+    let scripts: Vec<String> = if script_arg == "all" {
+        fuzz::T0_SCRIPTS.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        vec![script_arg.to_owned()]
+    };
+    let reference = match ref_cmd {
+        Some(t) => pair_run::Reference::Command(t.to_owned()),
+        None => pair_run::Reference::Extract {
+            node: node.to_owned(),
+            script: Path::new(conformance).join("reference").join("extract.mjs"),
+            extra_args: chrome
+                .map(|c| vec!["--chrome".to_owned(), c.to_owned()])
+                .unwrap_or_default(),
+        },
+    };
+    let cfg = fuzz_run::PipelineConfig {
+        work_dir: work_dir.into(),
+        conformance_dir: conformance.into(),
+        scripts,
+        count,
+        seed,
+        reference,
+        engine_cmd: engine_cmd.to_owned(),
+        tolerance,
+        archive,
+    };
+    let report = fuzz_run::run_pipeline(&cfg)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).expect("PipelineReport 序列化不会失败")
+    );
+    eprintln!(
+        "fuzz：生成 {}，通过 {}，失败并缩减 {}，参考端不可用 {}",
+        report.generated,
+        report.passed,
+        report.failures.len(),
+        report.reference_unavailable.len()
+    );
+    Ok(report.all_passed())
 }
