@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/grid,dict-mdx/table,dict-mdx/flex,dict-mdx/positioning,dict-mdx/box-decoration,dict-mdx/pseudo-elements,dict-mdx/selectors,dict-mdx/custom-properties,dict-mdx/media-queries,dict-mdx/images,dict-mdx/entry-links,dict-mdx/sound-links">
+<title>MDX grid and positioned badge popup</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+:root {
+  --ink: #1b222c;
+  --brand: #264653;
+  --accent: #e76f51;
+  --panel: #f7f9fb;
+  --line: #cfd8e3;
+}
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+  color: var(--ink);
+}
+.mdx-card {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  box-shadow: 0 2px 6px rgba(27, 34, 44, 0.14);
+  background: linear-gradient(180deg, #ffffff, #f8fafc);
+}
+.ribbon {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 0.72em;
+  font-weight: 700;
+}
+.meta-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 10px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.meta-grid h1 {
+  margin: 0;
+  font-size: 1.5em;
+  color: var(--brand);
+}
+.ipa::before {
+  content: "[";
+  color: var(--accent);
+}
+.ipa::after {
+  content: "]";
+  color: var(--accent);
+}
+.sense-list {
+  counter-reset: item;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.sense-list > li {
+  counter-increment: item;
+  padding: 5px 8px;
+  border-radius: 4px;
+}
+.sense-list > li:nth-child(odd) {
+  background: var(--panel);
+}
+.sense-list > li::before {
+  content: counter(item) ") ";
+  font-weight: 700;
+  color: var(--brand);
+}
+.sense-list > li:not(.secondary) {
+  border-left: 3px solid var(--brand);
+}
+.zh-gloss {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--fl-font-han-simplified);
+  color: #2a6f62;
+}
+.colloc-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 8px;
+}
+.colloc-cell {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px 6px;
+  font-size: 0.88em;
+}
+.forms-table {
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 0.88em;
+}
+.forms-table caption {
+  caption-side: top;
+  text-align: left;
+  font-weight: 700;
+  color: var(--brand);
+}
+.forms-table th,
+.forms-table td {
+  border: 1px solid var(--line);
+  padding: 2px 8px;
+  text-align: left;
+}
+.forms-table th {
+  background: var(--panel);
+}
+.diagram {
+  display: block;
+  width: 64px;
+  height: 24px;
+  margin-top: 8px;
+}
+.footer-links {
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 0.88em;
+}
+.footer-links a {
+  color: var(--brand);
+}
+@media (min-width: 900px) {
+  .colloc-grid {
+    grid-template-columns: 1fr 1fr 1fr;
+  }
+}
+</style>
+</head>
+<body>
+<div class="mdx-card">
+  <span class="ribbon">C1</span>
+  <div class="meta-grid">
+    <h1>harbor</h1>
+    <span class="ipa">hɑːrbər</span>
+    <span>noun / verb</span>
+    <span><a href="sound://harbor_us.mp3">US Audio</a></span>
+  </div>
+  <ol class="sense-list">
+    <li>
+      A sheltered body of water where vessels anchor safely.
+      <span class="zh-gloss" lang="zh-CN">海港；避风港。</span>
+    </li>
+    <li class="secondary">
+      To keep a thought or feeling secretly in mind.
+      <span class="zh-gloss" lang="zh-CN">心怀（疑虑、希望等）。</span>
+    </li>
+  </ol>
+  <div class="colloc-grid">
+    <div class="colloc-cell">deep-water harbor</div>
+    <div class="colloc-cell">harbor a doubt</div>
+  </div>
+  <table class="forms-table">
+    <caption>Forms</caption>
+    <thead>
+      <tr><th>form</th><th>noun</th><th>verb</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>base</td><td>harbor</td><td>harbor</td></tr>
+      <tr><td>-s</td><td>harbors</td><td>harbors</td></tr>
+      <tr><td>-ed / -ing</td><td colspan="2">harbored / harboring</td></tr>
+    </tbody>
+  </table>
+  <img class="diagram" alt="frequency bar" src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2064%2024%27%3E%3Crect%20x%3D%272%27%20y%3D%2712%27%20width%3D%2714%27%20height%3D%2710%27%20fill%3D%27%23264653%27%2F%3E%3Crect%20x%3D%2722%27%20y%3D%276%27%20width%3D%2714%27%20height%3D%2716%27%20fill%3D%27%232a9d8f%27%2F%3E%3Crect%20x%3D%2742%27%20y%3D%272%27%20width%3D%2714%27%20height%3D%2720%27%20fill%3D%27%23e76f51%27%2F%3E%3C%2Fsvg%3E">
+  <div class="footer-links">
+    <a href="entry://anchor">anchor</a>
+    <a href="entry://quay">quay</a>
+  </div>
+</div>
+</body>
+</html>

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-yomitan/structured-content,dict-yomitan/styles-css,dict-yomitan/ruby,dict-yomitan/pitch-accent,dict-yomitan/frequency-tags,dict-yomitan/images,japanese/ruby,japanese/horizontal">
+<title>Yomitan structured-content popup</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<!--
+  形态说明：本页按 Yomitan 弹窗把一条词条渲染完之后的 DOM 形态手写（内容原创）。
+  - 外层 .entry / .headword / .definition-item / .gloss-list / .tag 对应 Yomitan
+    templates-display.html 的模板结构；
+  - .structured-content 以下是 ext/js/display/structured-content-generator.js 的输出形态：
+    每个元素带 gloss-sc-<标签名> 类；JSON 的 data 映射为 data-sc-* 属性；JSON 的 style
+    映射为内联 style（marginLeft 等数字按 em 写出）；th/td 的 rowSpan / colSpan 写成属性；
+    table 外包 div.gloss-sc-table-container；img 生成 a.gloss-image-link 包
+    span.gloss-image-container（宽度按 em）+ span.gloss-image-sizer（padding-top 为高宽比）
+    + img.gloss-image（Anki 渲染器路径，width/height 属性按 sizeUnits=em、14px、DPR 1 换算）；
+    内部链接 a.gloss-link[data-external=false] > span.gloss-link-text。
+  - 第一个 <style> 是宿主（Yomitan 自身）样式的简化原创版，第二个 <style> 模拟词典 styles.css
+    （作用于 data-sc-* 属性选择器）。
+-->
+<style>
+/* 宿主样式（简化原创版，取值不照搬 Yomitan） */
+:root {
+  --text-color: #222222;
+  --text-color-light2: #8a8a8a;
+  --background-color-dark1: #f0f0f0;
+  --tag-text-color: #ffffff;
+  --tag-border-radius: 0.3em;
+  --tag-frequency-background-color: #5d7a4a;
+  --tag-part-of-speech-background-color: #565656;
+  --tag-dictionary-background-color: #9057ad;
+  --list-padding1: 1.4em;
+  --list-padding2: 1.3em;
+}
+body {
+  margin: 8px;
+  font-family: var(--fl-font-japanese);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-color);
+}
+.entry { padding: 0.5em 0.6em; border: 1px solid #d6d6d6; border-radius: 6px; }
+.headword-term { font-size: 1.9em; }
+.headword-term > ruby > rt { font-size: 0.5em; color: #666666; }
+.tag-list, .frequency-group-list { display: flex; flex-wrap: wrap; gap: 0.3em; margin: 0.25em 0; }
+.tag { display: inline-flex; flex-flow: row nowrap; align-items: stretch; font-size: 0.8em; }
+.tag-label {
+  display: flex;
+  align-items: center;
+  padding: 0.15em 0.375em;
+  border-radius: var(--tag-border-radius);
+  background-color: var(--tag-color, #888888);
+  color: var(--tag-text-color);
+}
+.tag-label-content { display: block; font-weight: bold; }
+.tag-body {
+  display: flex;
+  align-items: center;
+  padding: 0 0.375em;
+  border: 1px solid var(--tag-color, #888888);
+  border-left: none;
+  border-radius: 0 var(--tag-border-radius) var(--tag-border-radius) 0;
+}
+.tag-body-content { display: block; }
+.tag:not(.tag-has-body) > .tag-body { display: none; }
+.tag.tag-has-body > .tag-label { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.tag[data-category=frequency] { --tag-color: var(--tag-frequency-background-color); }
+.tag[data-category=partOfSpeech] { --tag-color: var(--tag-part-of-speech-background-color); }
+.tag[data-category=dictionary] { --tag-color: var(--tag-dictionary-background-color); }
+.definition-list { margin: 0.3em 0 0; padding: 0; list-style-type: none; }
+.gloss-list { margin: 0; padding: 0 0 0 var(--list-padding2); list-style-type: circle; }
+
+/* structured-content 宿主规则 */
+.gloss-sc-table-container { display: block; }
+.gloss-sc-table { table-layout: auto; border-collapse: collapse; }
+.gloss-sc-thead, .gloss-sc-th { font-weight: bold; background-color: var(--background-color-dark1); }
+.gloss-sc-th, .gloss-sc-td {
+  border: 1px solid var(--text-color-light2);
+  padding: 0.25em;
+  vertical-align: top;
+}
+.gloss-sc-ol, .gloss-sc-ul { padding-left: var(--list-padding2); }
+.gloss-sc-details { padding-left: var(--list-padding1); }
+.gloss-sc-summary { list-style-position: outside; }
+.gloss-image-link { display: inline-block; position: relative; line-height: 1; max-width: 100%; color: #4a72b0; }
+.gloss-image-container {
+  display: inline-block;
+  position: relative;
+  max-width: 100%;
+  vertical-align: top;
+  white-space: nowrap;
+  line-height: 0;
+  overflow: hidden;
+}
+.gloss-image-link[data-background=true] > .gloss-image-container { background-color: #eef2f6; }
+.gloss-image-link[data-has-aspect-ratio=true] .gloss-image-sizer { display: inline-block; width: 0; vertical-align: top; font-size: 0; }
+.gloss-image-background { display: none; }
+.gloss-image-container-overlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+.gloss-image { display: inline-block; vertical-align: top; object-fit: contain; border: none; }
+.gloss-image-link[data-has-aspect-ratio=true] .gloss-image { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+.gloss-image-link[data-size-units=em] .gloss-image-container { font-size: 1em; }
+.gloss-image-link[data-vertical-align=middle] { vertical-align: middle; }
+.gloss-image-link-text { display: none; }
+.gloss-link { color: #4a72b0; }
+</style>
+<style>
+/* 词典 styles.css（原创，作用于 data-sc-* 属性） */
+.structured-content [data-sc-content="sense-number"] { color: #8a5a00; }
+.structured-content [data-sc-content="example-sentence"] {
+  margin-top: 0.2em;
+  padding-left: 0.5em;
+  border-left: 2px solid #b6c5d6;
+  color: #4b5563;
+}
+.structured-content [data-sc-content="example-sentence-b"] { font-size: 0.85em; color: #6b7280; }
+.structured-content [data-sc-content="forms"] .gloss-sc-td[data-sc-class="reading"] { font-size: 0.9em; }
+.structured-content [data-sc-content="attribution"] { font-size: 0.7em; text-align: right; color: #9ca3af; }
+</style>
+</head>
+<body>
+<div class="entry" data-type="term">
+  <div class="headword-list">
+    <div class="headword">
+      <div class="headword-text-container">
+        <span class="headword-term-outer"><span class="headword-term"><ruby>風<rt>かざ</rt></ruby><ruby>車<rt>ぐるま</rt></ruby></span></span>
+      </div>
+    </div>
+  </div>
+  <div class="frequency-group-list">
+    <span class="frequency-group-item"><span class="tag tag-has-body frequency-group-tag" data-category="frequency"><span class="tag-label"><span class="tag-label-content">JPDB</span></span><span class="tag-body"><span class="tag-body-content frequency-list">4120</span></span></span></span>
+    <span class="frequency-group-item"><span class="tag tag-has-body frequency-group-tag" data-category="frequency"><span class="tag-label"><span class="tag-label-content">BCCWJ</span></span><span class="tag-body"><span class="tag-body-content frequency-list">3890</span></span></span></span>
+  </div>
+  <ol class="definition-list" data-count="1">
+    <li class="definition-item">
+      <div class="definition-item-inner">
+        <div class="definition-item-content">
+          <div class="definition-tag-list tag-list">
+            <span class="tag" data-category="dictionary"><span class="tag-label"><span class="tag-label-content">試作辞書</span></span></span>
+          </div>
+          <ul class="gloss-list" data-count="1">
+            <li class="gloss-item"><span class="gloss-separator"> </span><span class="gloss-content"><span class="structured-content"><div class="gloss-sc-div" data-sc-content="pitch-accent" lang="ja"><span class="gloss-sc-span" style="font-size: 0.85em; font-weight: bold; color: white; background-color: rgb(201, 59, 43); padding: 0.1em 0.3em; border-radius: 0.3em; vertical-align: text-bottom; margin-right: 0.25em;">③</span><span class="gloss-sc-span" data-sc-class="mora-low">か</span><span class="gloss-sc-span" data-sc-class="mora-high" style="border-color: rgb(201, 59, 43); border-style: solid; border-width: 2px 0px 0px;">ざ</span><span class="gloss-sc-span" data-sc-class="mora-drop" style="border-color: rgb(201, 59, 43); border-style: solid; border-width: 2px 2px 0px 0px; margin-right: 0.1em;">ぐ</span><span class="gloss-sc-span" data-sc-class="mora-low">るま</span><a class="gloss-image-link" target="_blank" rel="noreferrer noopener" data-path="img/kazaguruma.svg" data-dictionary="試作辞書" data-image-load-state="loaded" data-has-aspect-ratio="true" data-image-rendering="auto" data-appearance="auto" data-background="true" data-collapsed="false" data-collapsible="true" data-vertical-align="middle" data-size-units="em"><span class="gloss-image-container" style="width: 2.5em; margin-left: 0.5em;" title="風車"><span class="gloss-image-sizer" style="padding-top: 50%;"></span><span class="gloss-image-background"></span><span class="gloss-image-container-overlay"></span><img class="gloss-image" width="70" height="35" style="width: 100%; height: 100%;" alt="" src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%2050%27%3E%3Cpath%20d%3D%27M50%2025L50%203L68%2025ZM50%2025L72%2025L50%2047ZM50%2025L50%2047L32%2025ZM50%2025L28%2025L50%203Z%27%20fill%3D%27%23c93b2b%27%2F%3E%3Crect%20x%3D%2749%27%20y%3D%2725%27%20width%3D%272%27%20height%3D%2724%27%20fill%3D%27%23555%27%2F%3E%3C%2Fsvg%3E"></span><span class="gloss-image-link-text">Image</span></a></div><ol class="gloss-sc-ol" data-sc-content="glossary" style="list-style-type: &quot;・&quot;;"><li class="gloss-sc-li" lang="ja"><span class="gloss-sc-span" data-sc-content="part-of-speech-info" title="名詞" style="font-size: 0.8em; font-weight: bold; padding: 0.2em 0.3em; word-break: keep-all; border-radius: 0.3em; vertical-align: text-bottom; background-color: rgb(86, 86, 86); color: white; cursor: help; margin-right: 0.25em;">名</span>羽根車に柄をつけ、<span class="gloss-sc-span" style="text-emphasis: filled sesame;">風</span>を受けて回る玩具。<div class="gloss-sc-div" data-sc-content="example-sentence" style="margin-left: 0.5em;"><span class="gloss-sc-span" data-sc-content="example-sentence-a">子どもが<span class="gloss-sc-ruby"><span class="gloss-sc-span" style="font-weight: bold;">風車</span><rt class="gloss-sc-rt">かざぐるま</rt></span>を持って走る。</span><br class="gloss-sc-br"><span class="gloss-sc-span" data-sc-content="example-sentence-b" lang="en">A child runs holding a pinwheel.</span></div></li><li class="gloss-sc-li" lang="ja"><span class="gloss-sc-span" data-sc-content="sense-number" style="font-size: 0.7em; vertical-align: super;">2</span>風力で羽根を回して動力を得る装置。→<a class="gloss-link" data-external="false" href="?query=%E9%A2%A8%E8%BB%8A&amp;wildcards=off"><span class="gloss-link-text">ふうしゃ</span></a></li></ol><details class="gloss-sc-details" open=""><summary class="gloss-sc-summary" style="font-weight: bold;">表記・読み</summary><div class="gloss-sc-table-container"><table class="gloss-sc-table" data-sc-content="forms"><thead class="gloss-sc-thead"><tr class="gloss-sc-tr"><th class="gloss-sc-th" style="text-align: center;">表記</th><th class="gloss-sc-th" colspan="2" style="text-align: center;">読み・語種</th></tr></thead><tbody class="gloss-sc-tbody"><tr class="gloss-sc-tr"><td class="gloss-sc-td" rowspan="2" style="vertical-align: middle;">風車</td><td class="gloss-sc-td" data-sc-class="reading">かざぐるま</td><td class="gloss-sc-td">和語</td></tr><tr class="gloss-sc-tr"><td class="gloss-sc-td" data-sc-class="reading">ふうしゃ</td><td class="gloss-sc-td">漢語</td></tr><tr class="gloss-sc-tr"><td class="gloss-sc-td">風ぐるま</td><td class="gloss-sc-td" colspan="2" style="color: rgb(107, 114, 128);">（まれ）</td></tr></tbody></table></div></details><div class="gloss-sc-div" data-sc-content="attribution">試作辞書・作例</div></span></span></li>
+          </ul>
+        </div>
+      </div>
+    </li>
+  </ol>
+</div>
+</body>
+</html>
