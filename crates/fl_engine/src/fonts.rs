@@ -46,9 +46,15 @@ impl FontRegistry {
     pub fn load_file(&mut self, family: &str, path: &Path) -> Result<(), String> {
         let bytes =
             fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+        self.load_bytes(family, bytes)
+            .map_err(|_| format!("字体文件 {} 不是合法 TrueType/OpenType", path.display()))
+    }
+
+    /// 从原始字节注册一个 `@font-face` 字体（供本地文件与 `data:` URL 共用）。
+    pub fn load_bytes(&mut self, family: &str, bytes: Vec<u8>) -> Result<(), String> {
         // 预先验证字体头合法。
         Face::from_slice(&bytes, 0)
-            .ok_or_else(|| format!("字体文件 {} 不是合法 TrueType/OpenType", path.display()))?;
+            .ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
         let key = normalize_family(family);
         self.faces.insert(
             key,

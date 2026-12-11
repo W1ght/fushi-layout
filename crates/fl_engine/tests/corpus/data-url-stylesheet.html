@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>data:text/css 样式表（百分号编码、Base64、空表与非 CSS MIME，RFC 2397）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<link rel="stylesheet" href="data:text/css;charset=utf-8,.pct%7Bwidth%3A180px%3Bpadding%3A6px%2010px%3Bborder%3A2px%20solid%3B%7D">
+<link rel="stylesheet" href="data:text/css;base64,LmI2NHt3aWR0aDoxNDBweDttYXJnaW46MTJweCAwO2JvcmRlcjoxcHggc29saWQ7fQ==">
+<link rel="stylesheet" href="data:text/css,">
+<link rel="stylesheet" href="data:text/plain,.ignored{width:50px;}">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+</style>
+</head>
+<body>
+<div class="pct">Percent encoded stylesheet applies box model.</div>
+<div class="b64">Base64 stylesheet applies width and margin.</div>
+<div class="ignored">Non-CSS data URL stylesheet is ignored in standards mode.</div>
+</body>
+</html>

@@ -1,6 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use fl_conformance::diff;
+use fl_engine::css_math::{eval_length_px, LengthContext};
+use fl_engine::data_url::{
+    is_data_url, is_remote_or_unsupported_scheme, parse_data_url, percent_decode_str,
+};
+use fl_engine::display_list::DisplayItem;
 use fl_engine::dom::DomTree;
 use fl_engine::fonts::FontMetrics;
 use fl_engine::hyphenation::HyphenationRegistry;
@@ -410,6 +415,326 @@ fn flex_container_distributes_main_axis_and_aligns_cross_axis() {
     assert_eq!(
         node(&dump, "1/3/2").rect.y - node(&dump, "1/3").rect.y,
         90.0
+    );
+}
+
+/// 机制 1（CSS Fonts 4 §4.3 / §4.5 / §5.2）：`@font-face` 字体文件缺失、远程 URL、不支持格式或损坏
+/// `data:` URL 时不报错，视为该 face 不可用并按 `font-family` 列表回退到下一个族；多 `src` 跳过失效源，
+/// 失败不会覆盖同族已有面。
+#[test]
+fn font_face_missing_remote_and_invalid_src_fallback_without_error() {
+    let opts = unit_opts("unit/font-fallback.html");
+
+    // 1. 不依赖磁盘字体文件：首选族指向缺失文件、远程 URL、不支持的 data:font/woff、损坏的 data:font/ttf，
+    //    排在 font-family 首位时不报错，且与直接无失效 @font-face 时产出完全一致的 L1 布局树。
+    let html_broken_only = r#"<!DOCTYPE html><html><head><style>
+        @font-face { font-family: "MissingLocal"; src: url("no-such-font-file.ttf"); }
+        @font-face { font-family: "RemoteFace"; src: url("https://example.invalid/font.ttf"); }
+        @font-face { font-family: "UnsupportedWoff"; src: url("data:font/woff;base64,d09GRgABAAAAAA=="); }
+        @font-face { font-family: "CorruptTtf"; src: url("data:font/ttf;base64,AAAA"); }
+        body { margin: 0; font-family: "MissingLocal", "RemoteFace", "UnsupportedWoff", "CorruptTtf", serif; }
+        p { margin: 0; }
+    </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+
+    let html_plain = r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; font-family: serif; }
+        p { margin: 0; }
+    </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+
+    let out_broken = render_html(html_broken_only, Path::new("."), &opts).unwrap();
+    let out_plain = render_html(html_plain, Path::new("."), &opts).unwrap();
+    let mismatches = diff::compare(
+        &out_plain.layout_dump,
+        &out_broken.layout_dump,
+        diff::DEFAULT_TOLERANCE,
+    );
+    assert!(
+        mismatches.is_empty(),
+        "失效 @font-face 回退后的 L1 树应与直接使用后备族完全一致：{mismatches:?}"
+    );
+
+    // 2. 若本机已下载锁定字体，额外验证：多 src 跳过失效源命中真实 TTF，且后续同名失败声明不覆盖有效面。
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fonts_dir = repo_root.join("conformance/fonts/files");
+    if fonts_dir.join("NotoSerif.ttf").is_file() {
+        let html_direct_fallback = r#"<!DOCTYPE html><html><head><style>
+            @font-face { font-family: "LockedFallback"; src: url("NotoSerif.ttf"); }
+            body { margin: 0; font-family: "LockedFallback"; }
+            p { margin: 0; }
+        </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+        let html_with_broken_and_locked = r#"<!DOCTYPE html><html><head><style>
+            @font-face { font-family: "MissingLocal"; src: url("no-such-font-file.ttf"); }
+            @font-face { font-family: "RemoteFace"; src: url("https://example.invalid/font.ttf"); }
+            @font-face { font-family: "CorruptTtf"; src: url("data:font/ttf;base64,AAAA"); }
+            @font-face { font-family: "LockedFallback"; src: url("NotoSerif.ttf"); }
+            body { margin: 0; font-family: "MissingLocal", "RemoteFace", "CorruptTtf", "LockedFallback"; }
+            p { margin: 0; }
+        </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+        let html_multi_src = r#"<!DOCTYPE html><html><head><style>
+            @font-face {
+                font-family: "MultiSrc";
+                src: url("https://example.invalid/a.woff2") format("woff2"),
+                     url("does-not-exist.ttf") format("truetype"),
+                     url("NotoSerif.ttf") format("truetype");
+            }
+            @font-face {
+                font-family: "MultiSrc";
+                src: url("still-missing.ttf");
+            }
+            body { margin: 0; font-family: "MultiSrc"; }
+            p { margin: 0; }
+        </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+        let out_direct = render_html(html_direct_fallback, &fonts_dir, &opts).unwrap();
+        let out_fb = render_html(html_with_broken_and_locked, &fonts_dir, &opts).unwrap();
+        let out_multi = render_html(html_multi_src, &fonts_dir, &opts).unwrap();
+        assert!(diff::compare(
+            &out_direct.layout_dump,
+            &out_fb.layout_dump,
+            diff::DEFAULT_TOLERANCE,
+        )
+        .is_empty());
+        assert!(diff::compare(
+            &out_direct.layout_dump,
+            &out_multi.layout_dump,
+            diff::DEFAULT_TOLERANCE,
+        )
+        .is_empty());
+    }
+}
+
+/// 机制 2（RFC 2397 + WHATWG Fetch §6）：`data:` URL 解码器与 `<link rel="stylesheet" href="data:text/css,...">`。
+#[test]
+fn data_url_parser_and_stylesheet_link_decoding() {
+    // 协议识别：大小写不敏感、避开 Windows 盘符、非 ASCII 前缀不 panic。
+    assert!(is_data_url("data:text/css,body{}"));
+    assert!(is_data_url("  DATA:text/css;base64,Cg== "));
+    assert!(!is_data_url("日本語テスト"));
+    assert!(!is_remote_or_unsupported_scheme("C:\\fonts\\a.ttf"));
+    assert!(!is_remote_or_unsupported_scheme("D:/fonts/a.ttf"));
+    assert!(!is_remote_or_unsupported_scheme("file:///D:/a.css"));
+    assert!(!is_remote_or_unsupported_scheme("data:text/css,"));
+    assert!(is_remote_or_unsupported_scheme("https://example.com/a.css"));
+    assert!(is_remote_or_unsupported_scheme("//cdn.example.com/a.css"));
+    assert!(is_remote_or_unsupported_scheme("dictmedia://res/a.ttf"));
+
+    // 百分号解码与非法 % 保留。
+    assert_eq!(percent_decode_str("a%20b%ZZ%E4%B8%AD"), "a b%ZZ中");
+
+    // 百分号编码 + fragment 截断。
+    let parsed_pct =
+        parse_data_url("data:text/css;charset=utf-8,body%20%7B%20margin%3A0%20%7D#frag").unwrap();
+    assert_eq!(parsed_pct.media_type, "text/css");
+    assert_eq!(parsed_pct.charset.as_deref(), Some("utf-8"));
+    assert_eq!(parsed_pct.decode_text(), "body { margin:0 }");
+
+    // forgiving-base64（含换行/空格与无 `=` 填充）与 UTF-8 BOM 剥除。
+    // EF BB BF + "p{width:40px}" -> 77u/cHt3aWR0aDo0MHB4fQ==
+    let parsed_b64 = parse_data_url("data:text/css;base64, 77u/cHt3aWR0aDo0MHB4fQ\n").unwrap();
+    assert_eq!(parsed_b64.media_type, "text/css");
+    assert_eq!(parsed_b64.decode_text(), "p{width:40px}");
+
+    // 省略媒体类型默认为 text/plain；空样式表允许通过。
+    let parsed_plain = parse_data_url("data:,div%7Bwidth%3A99px%7D").unwrap();
+    assert_eq!(parsed_plain.media_type, "text/plain");
+    let parsed_empty = parse_data_url("data:text/css,").unwrap();
+    assert_eq!(parsed_empty.media_type, "text/css");
+    assert_eq!(parsed_empty.decode_text(), "");
+
+    // 端到端渲染：百分号编码 + Base64 + 空表生效；非 text/css 忽略；远程与缺失外链不报错。
+    // Base64(".b{height:30px}") = LmJ7aGVpZ2h0OjMwcHh9
+    let dump = render(
+        r#"<!DOCTYPE html><html><head>
+        <link rel="stylesheet" href="data:text/css,body%7Bmargin%3A0%7D.a%7Bwidth%3A120px%3Bheight%3A20px%7D#ignored">
+        <link rel="stylesheet" href="data:text/css;base64,LmJ7aGVpZ2h0OjMwcHh9">
+        <link rel="stylesheet" href="data:text/css,">
+        <link rel="stylesheet" href="data:,.a%7Bwidth%3A10px%7D">
+        <link rel="stylesheet" href="https://example.invalid/style.css">
+        <link rel="stylesheet" href="missing-local.css">
+        </head><body><div class="a"></div><div class="b"></div></body></html>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/0").rect.height, 20.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 30.0);
+}
+
+/// 机制 3（HTML Living Standard §15.3.4 + CSS Containment 2 §4.2）：`<details>` / `<summary>` 折叠、
+/// 展开、首个直接子 `<summary>` 提升、无 `<summary>` 合成占位与闭态隐藏内容不入显示列表。
+#[test]
+fn details_summary_closed_open_anonymous_and_display_list() {
+    let opts = unit_opts("unit/details.html");
+    let html = r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; line-height: 20px; }
+        summary { margin-bottom: 15px; }
+        p { margin: 0; height: 40px; }
+        .hid { background: red; }
+        .vis { background: green; }
+    </style></head><body>
+        <details id="closed"><p class="hid">Hidden body</p><summary>Title</summary></details>
+        <details id="opened" open><summary>Title</summary><p class="vis">Visible body</p></details>
+        <details id="nosum"><p class="hid">No summary body</p></details>
+        <div id="after" style="height:10px"></div>
+    </body></html>"#;
+    let out = render_html(html, Path::new("."), &opts).unwrap();
+    let dump = &out.layout_dump;
+
+    // 1. 闭态 <details>：后方的 <summary> 提升到首槽，::details-content 为高 0 且建立布局隔离的块槽，
+    //    summary 的 margin-bottom（15px）被包裹在 details 内部（20 + 15 = 35）而不穿透到后续兄弟。
+    let closed = node(dump, "1/0");
+    let closed_p = node(dump, "1/0/0");
+    let closed_sum = node(dump, "1/0/1");
+    assert_eq!(closed.rect.height, 35.0);
+    assert_eq!(closed_sum.rect.y, 0.0);
+    assert_eq!(
+        closed_p.rect.height, 40.0,
+        "闭态隐藏后代仍应完成强制布局以匹配 getBoundingClientRect"
+    );
+
+    // 2. 展开态 <details open>：紧接在闭态下方（y = 35），包含 summary(20) + margin-bottom(15) + p(40) = 75。
+    let opened = node(dump, "1/1");
+    assert_eq!(opened.rect.y, 35.0);
+    assert_eq!(opened.rect.height, 75.0);
+
+    // 3. 无直接子 <summary> 的闭态 <details>：合成单行 UA summary 占位（高度 20）。
+    let nosum = node(dump, "1/2");
+    assert_eq!(nosum.rect.y, 110.0);
+    assert_eq!(nosum.rect.height, 20.0);
+    assert_eq!(node(dump, "1/3").rect.y, 130.0);
+
+    // 4. 显示列表绝不包含闭态隐藏内容的背景绘制项（red），但包含展开态内容（green）。
+    let fill_colors: Vec<[u8; 4]> = out
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::FillRect { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !fill_colors.contains(&[255, 0, 0, 255]),
+        "闭态隐藏后代不应写入显示列表：{fill_colors:?}"
+    );
+    assert!(
+        fill_colors.contains(&[0, 128, 0, 255]),
+        "展开态后代应写入显示列表：{fill_colors:?}"
+    );
+}
+
+/// 机制 4（CSS Values 4 / Selectors 4 / Cascade 5 / Flexbox 1 / HTML §15.5.4）：数学函数、
+/// `!important`（含非 ASCII 值不 panic）、结构/逻辑伪类、`box-sizing`、`<button>`、Flex 标题栏与
+/// `data-fl-matrix-layer-order` 路径跳过契约。
+#[test]
+fn css_math_selectors_important_button_and_popup_flex_chrome() {
+    // 1. CSS Values 4 数学函数与视口单位。
+    let ctx = LengthContext {
+        em: 16.0,
+        root_fs: 16.0,
+        viewport_w: 480.0,
+        viewport_h: 480.0,
+        percent_base: Some(200.0),
+    };
+    assert_eq!(eval_length_px("clamp(32px, 9vw, 40px)", ctx), Some(40.0));
+    assert_eq!(
+        eval_length_px("max(0px, calc((48px - 40px) / 2))", ctx),
+        Some(4.0)
+    );
+    assert_eq!(eval_length_px("min(50%, 80px)", ctx), Some(80.0));
+    assert_eq!(
+        eval_length_px("calc(1rem + 2 * 10px - 4px)", ctx),
+        Some(32.0)
+    );
+
+    // 2. 弹窗标题栏综合：!important（含非 ASCII 值不 panic）、:is()/:first-child、border-box、
+    //    inline-flex、margin-left:auto、min-height + flex-wrap、order、display:contents、
+    //    transform:translateY 与 data-fl-matrix-layer-order 路径跳过。
+    let mut opts = unit_opts("unit/popup-chrome.html");
+    opts.viewport_width = 480.0;
+    opts.viewport_height = 480.0;
+    opts.device_pixel_ratio = 1.0;
+    let html = r#"<!DOCTYPE html><html><head>
+        <style data-fl-matrix-layer-order="">@layer __fl_matrix_base;</style>
+        <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: "メイリオ", sans-serif; }
+        :is(.entry, .other) { padding: 12px 0; }
+        .entry:first-child { padding-top: 0 !important; }
+        .header { display: flex; flex-wrap: wrap; align-items: center; min-height: 48px; gap: 12px; }
+        .main { flex: 1 1 auto; min-width: 0; height: 24px; }
+        .wrap-contents { display: contents; }
+        .btns { display: flex; gap: 4px; margin-left: auto; }
+        button.act {
+            display: inline-flex; align-items: center; justify-content: center;
+            width: clamp(32px, 9vw, 40px); height: clamp(32px, 9vw, 40px);
+            padding: 8px; border: 0;
+        }
+        button.shifted { transform: translateY(1px); }
+        button.act > span { display: block; width: 20px; height: 20px; }
+        .second { order: 2; }
+        .first { order: 1; }
+        </style>
+    </head><body>
+        <div class="entry">
+            <div class="header">
+                <div class="main"></div>
+                <div class="wrap-contents">
+                    <div class="btns">
+                        <button class="act shifted second"><span></span></button>
+                        <button class="act first"><span></span></button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </body></html>"#;
+    let dump = render_html(html, Path::new("."), &opts)
+        .unwrap()
+        .layout_dump;
+
+    // head 中带 data-fl-matrix-layer-order 的 <style> 必须被跳过，仅剩 1 个作者 <style>。
+    assert_eq!(dump.root.children[0].children.len(), 1);
+    assert_eq!(dump.root.children[0].children[0].path, "0/0");
+
+    // :first-child 消除 padding-top: 12px，标题行顶对齐 y = 0 且由 min-height 撑至 48px。
+    let header = node(&dump, "1/0/0");
+    assert_eq!(header.rect.y, 0.0);
+    assert_eq!(header.rect.height, 48.0);
+
+    // 标题区 flex:1 占满 480 - 12(gap) - 84(btns) = 384px，纵向居中 y = (48 - 24) / 2 = 12。
+    let main = node(&dump, "1/0/0/0");
+    assert_eq!(main.rect.width, 384.0);
+    assert_eq!(main.rect.y, 12.0);
+
+    // .btns 穿过 display:contents 参与 Flex，margin-left:auto 推至右端 480 - 84 = 396。
+    let btns = node(&dump, "1/0/0/1/0");
+    assert_eq!(btns.rect.x, 396.0);
+    assert_eq!(btns.rect.width, 84.0);
+    assert_eq!(btns.rect.y, 4.0);
+
+    // 按钮尺寸为 40x40；order:1 的第二个按钮排在左（x=396），order:2 且 translateY(1px) 的在右（x=440, y=5）。
+    let btn_shifted = node(&dump, "1/0/0/1/0/0");
+    let btn_first = node(&dump, "1/0/0/1/0/1");
+    assert_eq!(
+        (
+            btn_first.rect.x,
+            btn_first.rect.y,
+            btn_first.rect.width,
+            btn_first.rect.height
+        ),
+        (396.0, 4.0, 40.0, 40.0)
+    );
+    assert_eq!(
+        (
+            btn_shifted.rect.x,
+            btn_shifted.rect.y,
+            btn_shifted.rect.width,
+            btn_shifted.rect.height
+        ),
+        (440.0, 5.0, 40.0, 40.0)
+    );
+    // 按钮内 20x20 图标在 40x40 border-box 中居中（x + 10, y + 10）。
+    let icon = node(&dump, "1/0/0/1/0/0/0");
+    assert_eq!(
+        (icon.rect.x, icon.rect.y, icon.rect.width, icon.rect.height),
+        (450.0, 15.0, 20.0, 20.0)
     );
 }
 

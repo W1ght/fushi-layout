@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>弹窗标题栏 Flex、button UA 样式、clamp/calc/vw、border-box 与伪类（CSS Flexbox 1 / HTML §15.5.4）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { padding: 0 10px 10px; font-family: var(--fl-font-latin); }
+button { font-family: var(--fl-font-latin); }
+
+.entry { padding: 12px 0; }
+.entry:first-child { padding-top: 0; }
+
+.bar {
+  --title-sz: clamp(24px, 7vw, 36px);
+  --btn-sz: clamp(32px, 9vw, 40px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 4px;
+  min-height: 48px;
+  container-type: inline-size;
+}
+.bar-main {
+  flex: 1 1 0;
+  min-width: min-content;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 12px;
+}
+.title-scroll {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100cqw;
+  overflow-x: auto;
+}
+.title {
+  display: inline-block;
+  white-space: nowrap;
+  font-size: var(--title-sz);
+  line-height: 1.2;
+}
+.bar-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-left: auto;
+  align-self: flex-start;
+  gap: 4px;
+  margin-top: max(0px, calc(var(--title-sz) * 0.6 - var(--btn-sz) / 2));
+}
+.act-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--btn-sz);
+  height: var(--btn-sz);
+  padding: 0;
+  border: none;
+  font-size: 20px;
+}
+.act-btn > svg {
+  width: 1em;
+  height: 1em;
+  display: block;
+}
+.shift-btn { transform: translateY(1px); }
+
+.ua-row { display: flex; gap: 6px; margin-top: 8px; }
+.ua-btn { padding: 1px 6px; border: 2px solid; font-size: 13.333333px; }
+.ua-tall { height: 40px; }
+
+.stacked { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.stacked > .group { display: contents; }
+.stacked .meta { order: 1; flex: 1 1 100%; }
+</style>
+</head>
+<body>
+<div class="entry">
+  <div class="bar">
+    <div class="bar-main">
+      <div class="title-scroll"><span class="title">Headword</span></div>
+    </div>
+    <div class="bar-actions">
+      <button class="act-btn shift-btn"><svg></svg></button>
+      <button class="act-btn">+</button>
+      <button class="act-btn">A</button>
+    </div>
+  </div>
+</div>
+<div class="entry">
+  <div class="ua-row">
+    <button class="ua-btn">Plain</button>
+    <button class="ua-btn ua-tall">Tall</button>
+    <button class="ua-btn" style="flex:1">Grow</button>
+  </div>
+  <div class="stacked">
+    <div class="group">
+      <div>Primary</div>
+      <div class="meta">Meta row moved below</div>
+    </div>
+    <div style="margin-left:auto">Right</div>
+  </div>
+</div>
+</body>
+</html>
