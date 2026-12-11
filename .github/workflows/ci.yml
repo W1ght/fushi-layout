@@ -53,6 +53,8 @@ jobs:
           node --check conformance/reference/common.mjs
           node --check conformance/reference/steps.mjs
           node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs
+          node --check conformance/hosts/reader/host.mjs
+          node --test conformance/hosts/reader/fontlock.test.mjs
       - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
         run: CHROME="$(command -v google-chrome)" node --test conformance/reference/matrix_inject.browser.test.mjs
       - name: 交互步骤真浏览器测试（逐步输出、原生 toggle、类型校验）
