@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ratchet::Ratchet;
 
@@ -447,29 +447,69 @@ pub fn check_matrix(matrix: &MatrixFile) -> Vec<String> {
 
 /// 校验 `divergences.toml` 分歧裁定条目合法性。
 pub fn check_divergences(file: &DivergencesFile) -> Vec<String> {
+    file.divergences
+        .iter()
+        .enumerate()
+        .flat_map(|(i, d)| divergence_errors(i, d))
+        .collect()
+}
+
+/// GOVERNANCE.md 规定的裁定取值。
+pub const RULINGS: [&str; 3] = ["chromium", "webkit", "spec"];
+
+/// 单条裁定的问题：字段为空、仍是模板占位（`TODO` 开头）、`ruling` 不在枚举里。
+/// 空表示这条裁定完整、可以自动沿用。
+pub fn divergence_errors(i: usize, d: &Divergence) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
-    for (i, d) in file.divergences.iter().enumerate() {
-        for (field, value) in [
-            ("case", &d.case),
-            ("variant", &d.variant),
-            ("chromium", &d.chromium),
-            ("webkit", &d.webkit),
-            ("spec", &d.spec),
-            ("decided_by", &d.decided_by),
-            ("date", &d.date),
-        ] {
-            if value.trim().is_empty() {
-                errors.push(format!("divergences.toml 第 {i} 条缺少 {field}"));
-            }
-        }
-        if !matches!(d.ruling.as_str(), "chromium" | "webkit" | "spec") {
+    for (field, value) in [
+        ("case", &d.case),
+        ("variant", &d.variant),
+        ("chromium", &d.chromium),
+        ("webkit", &d.webkit),
+        ("spec", &d.spec),
+        ("decided_by", &d.decided_by),
+        ("date", &d.date),
+    ] {
+        let v = value.trim();
+        if v.is_empty() {
+            errors.push(format!("divergences.toml 第 {i} 条缺少 {field}"));
+        } else if v.to_ascii_uppercase().starts_with("TODO") {
             errors.push(format!(
-                "divergences.toml 第 {i} 条的 ruling={} 非法（须为 chromium / webkit / spec）",
-                d.ruling
+                "divergences.toml 第 {i} 条的 {field} 仍是模板占位（{v}），未裁定"
             ));
         }
     }
+    if !RULINGS.contains(&d.ruling.as_str()) {
+        errors.push(format!(
+            "divergences.toml 第 {i} 条的 ruling={} 非法（须为 chromium / webkit / spec）",
+            d.ruling
+        ));
+    }
     errors
+}
+
+/// `fl-conformance divergences` 的逐条结果（供 `compare_refs.mjs` 读取）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DivergenceStatus {
+    pub case: String,
+    pub variant: String,
+    pub ruling: String,
+    /// 空表示裁定完整、可自动沿用；非空时这条不算已裁定。
+    pub errors: Vec<String>,
+}
+
+/// 逐条给出裁定状态。
+pub fn divergence_statuses(file: &DivergencesFile) -> Vec<DivergenceStatus> {
+    file.divergences
+        .iter()
+        .enumerate()
+        .map(|(i, d)| DivergenceStatus {
+            case: d.case.clone(),
+            variant: d.variant.clone(),
+            ruling: d.ruling.clone(),
+            errors: divergence_errors(i, d),
+        })
+        .collect()
 }
 
 fn check_positive_f64_dim(name: &str, values: &[f64], errors: &mut Vec<String>) {
