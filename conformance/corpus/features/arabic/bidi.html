@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="arabic/bidi">
+<title>Arabic bidirectional isolation, mirroring and embedding</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-arabic); }
+.rtl { width: 17em; direction: rtl; }
+.ltr { width: 17em; direction: ltr; }
+.iso { unicode-bidi: isolate; }
+</style>
+</head>
+<body>
+<p class="rtl">المرجع الأساسي (CSS Writing Modes) يحتوي على نص إنجليزي مثل <bdi>OpenType 1.9</bdi> داخل فقرة عربية.</p>
+<p class="rtl">ترتيب المعزول: <span class="iso">Alpha - Beta</span> ثم كلمة عربية (قوس معكوس).</p>
+<p class="ltr">LTR sentence embedding <bdi dir="rtl">اللغة العربية الجميلة (تجربة)</bdi> followed by Latin text.</p>
+</body>
+</html>
