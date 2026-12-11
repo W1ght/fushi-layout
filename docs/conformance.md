@@ -50,7 +50,11 @@
 
 **确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。
 
-**参考答案以 CI 为准**：`reference` job（`ubuntu-latest` + `google-chrome` stable，`--headless=new`）产出的才是参考答案。Chromium 的字体后端随平台而变（Linux FreeType / Windows DirectWrite / macOS CoreText），同一锁定字体的字形前进宽度在 LayoutUnit（1/64 px）精度上不一致：例如 1000 upem 字体在 Linux 上经 FreeType 16.16 定点缩放，Ahem 20px 的 `1ch` 是 19.984375px、Noto Sans JP 16px 的全角宽在盒尺寸上取整为 16.015625px，而 Windows 上都是整数。所以本地 Windows / macOS（含 Playwright 的 `chrome-headless-shell`）跑出的 L1 / L3 结果只作参考，与 CI 不一致时以 CI 为准；要在本地复现 CI，用 Linux 上的 `google-chrome` 或 `chrome-headless-shell`（两者在这一点上表现相同）。
+**参考答案以 CI 为准**：`reference` job 在 `ubuntu-latest` 上用锁定的 Linux x64 Chrome for Testing（`--headless=new`）生成参考答案。[工作流](../.github/workflows/ci.yml)记录版本与下载包的 SHA-256；校验通过后打印实际版本，两个浏览器测试和全部参考提取步骤使用同一个可执行文件。
+
+Chromium 的字体后端随平台而变（Linux FreeType / Windows DirectWrite / macOS CoreText），同一锁定字体的字形前进宽度在 LayoutUnit（1/64 px）精度上不一致：例如 1000 upem 字体在 Linux 上经 FreeType 16.16 定点缩放，Ahem 20px 的 `1ch` 是 19.984375px、Noto Sans JP 16px 的全角宽在盒尺寸上取整为 16.015625px，而 Windows 上都是整数。所以本地 Windows / macOS 跑出的 L1 / L3 结果只作参考，与 CI 不一致时以 CI 为准；要在本地复现 CI，请在 Linux 上使用工作流锁定的同一 Chrome for Testing 版本。
+
+**升级 Chrome**：单独开 PR，在工作流里一起更新版本与对应 Linux x64 ZIP 的 SHA-256。用候选版本重新生成全部参考答案，跑完工作流中的两组 WPT 像素验证，并逐项复核 [wpt.toml](../conformance/corpus/wpt/wpt.toml) 里的 `reference_known_failure`。按下文的登记规则记录确认发生的变化，在 PR 里附旧版、新版和验证结果。
 
 ### 参考端已知失败
 

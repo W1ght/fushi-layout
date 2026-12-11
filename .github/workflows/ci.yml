@@ -56,19 +56,43 @@ jobs:
           node --check conformance/reference/common.mjs
           node --check conformance/reference/steps.mjs
           node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs
+      - name: 安装锁定版本的 Chrome for Testing
+        env:
+          CHROME_VERSION: '158.0.8127.88'
+          CHROME_SHA256: '59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e'
+        run: |
+          set -euo pipefail
+          install_dir="$(mktemp -d "$RUNNER_TEMP/chrome-for-testing.XXXXXX")"
+          archive="$install_dir/chrome-linux64.zip"
+          trap 'rm -f -- "$archive"' EXIT
+          url="https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
+          printf '%s  %s\n' "$CHROME_SHA256" "$archive" | sha256sum --check --strict
+          unzip -q "$archive" -d "$install_dir"
+          chrome="$install_dir/chrome-linux64/chrome"
+          # Ubuntu 的 AppArmor 配置只覆盖系统 Chrome，使用同包的沙箱辅助程序。
+          sandbox=/usr/local/libexec/fushi-layout-chrome-sandbox
+          sudo install -D -o root -g root -m 4755 "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"
+          version="$("$chrome" --version)"
+          printf '%s\n' "$version"
+          # `--version` 的输出末尾带空格，按空白切词取最后一个字段。
+          read -r -a version_words <<< "$version"
+          if [[ "${version_words[-1]}" != "$CHROME_VERSION" ]]; then
+            printf 'Chrome 版本不符，预期 %s\n' "$CHROME_VERSION" >&2
+            exit 1
+          fi
+          printf 'CHROME=%s\nCHROME_DEVEL_SANDBOX=%s\n' "$chrome" "$sandbox" >> "$GITHUB_ENV"
       - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
-        run: CHROME="$(command -v google-chrome)" node --test conformance/reference/matrix_inject.browser.test.mjs
+        run: node --test conformance/reference/matrix_inject.browser.test.mjs
       - name: 交互步骤真浏览器测试（逐步输出、原生 toggle、类型校验）
-        run: CHROME="$(command -v google-chrome)" node --test conformance/reference/steps.browser.test.mjs
+        run: node --test conformance/reference/steps.browser.test.mjs
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      # 参考答案以这里的 Linux Chrome 为准（docs/conformance.md「参考端」），版本写进日志便于追溯。
-      - run: google-chrome --version
       - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
-        run: node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)" conformance/corpus
+        run: node conformance/reference/extract.mjs --chrome "$CHROME" conformance/corpus
       - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
         run: |
           node --check conformance/fonts/fetch_fonts.mjs
@@ -76,11 +100,11 @@ jobs:
           node --check conformance/corpus/wpt/verify_reftests.mjs
           node --check conformance/corpus/wpt/check_upstream.mjs
           node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w360-h640-dpr2-f16-lhnormal-hor-light-s1
-          node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)" --viewport 800x600 --dpr 1 conformance/corpus/wpt
+          node conformance/reference/extract.mjs --chrome "$CHROME" --viewport 800x600 --dpr 1 conformance/corpus/wpt
           node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal-hor-light-s1
       - name: 参考端提取语料（竖排 / 深色 core 组合，覆盖 data-fl-flow="neutral" 用例）
         run: >-
-          node conformance/reference/extract.mjs --chrome "$(command -v google-chrome)"
+          node conformance/reference/extract.mjs --chrome "$CHROME"
           --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5
           --writing-mode vertical-rl --theme dark --ui-scale 1 conformance/corpus
       # 失败时也上传截图，便于看差异图。
