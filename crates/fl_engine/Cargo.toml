@@ -1,0 +1,28 @@
+[package]
+name = "fl_engine"
+description = "fushi-layout 排版核心起步原型：HTML5 解析、CSS 级联、ICU4X 切分、HarfBuzz 系整形、块/行内布局、显示列表与 fl-tree/1 转储。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "fl-engine"
+path = "src/main.rs"
+
+[dependencies]
+fl_tree = { path = "../fl_tree" }
+html5ever.workspace = true
+icu_segmenter.workspace = true
+rustybuzz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-bidi.workspace = true
+
+[dev-dependencies]
+fl_conformance = { path = "../fl_conformance" }
+
+[lints]
+workspace = true

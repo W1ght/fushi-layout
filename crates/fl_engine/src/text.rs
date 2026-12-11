@@ -1,0 +1,279 @@
+//! 文本切分（ICU4X）、双向重排（UAX #9）与 HarfBuzz 系整形（`rustybuzz`）。
+//!
+//! 严格对齐 `docs/architecture.md` 要求：
+//! - 扩展字素簇切分使用 ICU4X `GraphemeClusterSegmenter`（UAX #29，根区域设置，与参考端 `'und'` 一致）；
+//! - 断行使用 ICU4X `LineSegmenter::new_dictionary()`（UAX #14 + ICU 泰/老挝/高棉/缅甸词典数据）；
+//! - 双向文本使用 `unicode-bidi`（UAX #9）；
+//! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
+
+use std::collections::BTreeSet;
+
+use icu_segmenter::{
+    GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineBreakWordOption,
+    LineSegmenter,
+};
+use rustybuzz::{Direction as HbDirection, UnicodeBuffer};
+use unicode_bidi::{BidiInfo, Level};
+
+use crate::fonts::{FontRegistry, LoadedFont};
+use crate::style::{Direction, LineBreak, TextTransform, WordBreak};
+
+/// 一个原始 DOM 文本节点切分出的单个扩展字素簇（对应 `fl_tree::Cluster`）。
+#[derive(Debug, Clone)]
+pub struct GraphemeSlice {
+    /// UTF-16 起始偏移（与 DOM Range 一致）。
+    pub utf16_offset: u32,
+    /// UTF-8 起始字节偏移。
+    pub byte_start: usize,
+    /// 原始文本片段。
+    pub text: String,
+}
+
+/// 用 ICU4X 按 UAX #29 将 DOM 文本节点切分为扩展字素簇并计算 UTF-16 偏移。
+pub fn segment_graphemes(text: &str) -> Vec<GraphemeSlice> {
+    let seg = GraphemeClusterSegmenter::new();
+    let boundaries: Vec<usize> = seg.segment_str(text).collect();
+    let mut out: Vec<GraphemeSlice> = Vec::with_capacity(boundaries.len().saturating_sub(1));
+    let mut utf16_offset: u32 = 0;
+
+    for pair in boundaries.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        if start >= end {
+            continue;
+        }
+        let slice = &text[start..end];
+        out.push(GraphemeSlice {
+            utf16_offset,
+            byte_start: start,
+            text: slice.to_owned(),
+        });
+        utf16_offset += slice.encode_utf16().count() as u32;
+    }
+    out
+}
+
+/// 按 CSS `text-transform` 与语言（支持土耳其语 `tr` 的 `i → İ` / `I → ı`）转换单个字素簇文本。
+pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&str>) -> String {
+    let is_turkish = lang.is_some_and(|l| l == "tr" || l.starts_with("tr-"));
+    match transform {
+        TextTransform::None => text.to_owned(),
+        TextTransform::Uppercase => {
+            if is_turkish {
+                let mut out = String::with_capacity(text.len());
+                for ch in text.chars() {
+                    if ch == 'i' {
+                        out.push('İ');
+                    } else {
+                        out.extend(ch.to_uppercase());
+                    }
+                }
+                out
+            } else {
+                text.to_uppercase()
+            }
+        }
+        TextTransform::Lowercase => {
+            if is_turkish {
+                let mut out = String::with_capacity(text.len());
+                for ch in text.chars() {
+                    if ch == 'I' {
+                        out.push('ı');
+                    } else if ch == 'İ' {
+                        out.push('i');
+                    } else {
+                        out.extend(ch.to_lowercase());
+                    }
+                }
+                out
+            } else {
+                text.to_lowercase()
+            }
+        }
+    }
+}
+
+/// 使用 ICU4X（含 ICU 泰文词典数据）计算逻辑文本中所有允许断行的字节边界集合。
+pub fn line_break_opportunities(
+    text: &str,
+    line_break: LineBreak,
+    word_break: WordBreak,
+) -> BTreeSet<usize> {
+    let mut opts = LineBreakOptions::default();
+    opts.strictness = match line_break {
+        LineBreak::Loose => LineBreakStrictness::Loose,
+        LineBreak::Normal => LineBreakStrictness::Normal,
+        LineBreak::Strict => LineBreakStrictness::Strict,
+        LineBreak::Auto => LineBreakStrictness::Normal,
+    };
+    opts.word_option = match word_break {
+        WordBreak::Normal => LineBreakWordOption::Normal,
+        WordBreak::KeepAll => LineBreakWordOption::KeepAll,
+        WordBreak::BreakAll => LineBreakWordOption::BreakAll,
+    };
+
+    let segmenter = LineSegmenter::new_dictionary_with_options(opts);
+    segmenter
+        .segment_str(text)
+        .filter(|&pos| pos > 0 && pos <= text.len())
+        .collect()
+}
+
+/// 单个整形后的字形及其归属的字符字节偏移。
+#[derive(Debug, Clone)]
+pub struct ShapedGlyph {
+    pub glyph_id: u16,
+    /// 对应输入 `run_text` 里的 UTF-8 字节偏移（HarfBuzz cluster）。
+    pub cluster_byte: usize,
+    pub x_advance: f64,
+    pub y_advance: f64,
+    pub x_offset: f64,
+    pub y_offset: f64,
+}
+
+/// 一次整形的结果（视觉从左到右排列）。
+#[derive(Debug, Clone)]
+pub struct ShapedRun {
+    pub font_family: String,
+    pub total_advance: f64,
+    pub glyphs: Vec<ShapedGlyph>,
+}
+
+/// 对一段同字体、同方向的连续文本执行 `rustybuzz` HarfBuzz 整形。
+pub fn shape_run(
+    text: &str,
+    font: &LoadedFont,
+    font_size: f64,
+    font_weight: u16,
+    rtl: bool,
+    letter_spacing: f64,
+    word_spacing: f64,
+) -> ShapedRun {
+    let Some(face) = font.rustybuzz_face(font_weight) else {
+        return ShapedRun {
+            font_family: font.family.clone(),
+            total_advance: 0.0,
+            glyphs: Vec::new(),
+        };
+    };
+
+    let upem = f64::from(face.units_per_em()).max(1.0);
+    let scale = font_size / upem;
+
+    let mut buffer = UnicodeBuffer::new();
+    buffer.push_str(text);
+    buffer.set_direction(if rtl {
+        HbDirection::RightToLeft
+    } else {
+        HbDirection::LeftToRight
+    });
+
+    let output = rustybuzz::shape(&face, &[], buffer);
+    let infos = output.glyph_infos();
+    let positions = output.glyph_positions();
+
+    let mut glyphs: Vec<ShapedGlyph> = Vec::with_capacity(infos.len());
+    let mut total_advance: f64 = 0.0;
+
+    for (info, pos) in infos.iter().zip(positions.iter()) {
+        let cluster_byte = info.cluster as usize;
+        let mut x_adv = f64::from(pos.x_advance) * scale;
+        let y_adv = f64::from(pos.y_advance) * scale;
+        let x_off = f64::from(pos.x_offset) * scale;
+        let y_off = f64::from(pos.y_offset) * scale;
+
+        // 仅在有前进宽度的基字形上叠加字距 / 词距（避免附加组合符号被拉开）。
+        if x_adv > 0.0 {
+            x_adv += letter_spacing;
+            if text[cluster_byte..].starts_with(' ') {
+                x_adv += word_spacing;
+            }
+        }
+        total_advance += x_adv;
+        glyphs.push(ShapedGlyph {
+            glyph_id: info.glyph_id as u16,
+            cluster_byte,
+            x_advance: x_adv,
+            y_advance: y_adv,
+            x_offset: x_off,
+            y_offset: y_off,
+        });
+    }
+
+    ShapedRun {
+        font_family: font.family.clone(),
+        total_advance,
+        glyphs,
+    }
+}
+
+/// 双向重排后的视觉段（从左到右顺序）。
+#[derive(Debug, Clone)]
+pub struct VisualBidiRun {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub rtl: bool,
+}
+
+/// 对单行逻辑文本运行 UAX #9 双向算法，返回从左到右排列的视觉段列表。
+pub fn bidi_visual_runs(line_text: &str, base_direction: Direction) -> Vec<VisualBidiRun> {
+    if line_text.is_empty() {
+        return Vec::new();
+    }
+    let base_level = match base_direction {
+        Direction::Ltr => Level::ltr(),
+        Direction::Rtl => Level::rtl(),
+    };
+    let bidi = BidiInfo::new(line_text, Some(base_level));
+    let Some(para) = bidi.paragraphs.first() else {
+        return vec![VisualBidiRun {
+            byte_start: 0,
+            byte_end: line_text.len(),
+            rtl: base_direction == Direction::Rtl,
+        }];
+    };
+    let (levels, runs) = bidi.visual_runs(para, 0..line_text.len());
+    runs.into_iter()
+        .map(|range| {
+            let rtl = levels
+                .get(range.start)
+                .map_or(base_direction == Direction::Rtl, Level::is_rtl);
+            VisualBidiRun {
+                byte_start: range.start,
+                byte_end: range.end,
+                rtl,
+            }
+        })
+        .collect()
+}
+
+/// 按字符在 `font-family` 回退栈中挑出第一个包含字形的锁定字体。
+pub fn pick_font_for_cluster<'a>(
+    fonts: &'a FontRegistry,
+    stack: &[String],
+    cluster_text: &str,
+) -> Option<&'a LoadedFont> {
+    let base_ch = cluster_text
+        .chars()
+        .find(|&c| !c.is_control())
+        .or_else(|| cluster_text.chars().next())?;
+    fonts.resolve_for_char(stack, base_ch)
+}
+
+/// 按 Blink `LayoutUnit`（1/64 CSS px）量化坐标。
+#[inline]
+pub fn snap_layout_unit(px: f64) -> f64 {
+    (px * 64.0).round() / 64.0
+}
+
+/// 按 Blink `LayoutUnit::FromFloatFloor` 向下量化至 1/64 CSS px（用于字素簇左边界）。
+#[inline]
+pub fn floor_layout_unit(px: f64) -> f64 {
+    (px * 64.0).floor() / 64.0
+}
+
+/// 按 Blink `LayoutUnit::FromFloatCeil` 向上量化至 1/64 CSS px（用于字素簇右边界）。
+#[inline]
+pub fn ceil_layout_unit(px: f64) -> f64 {
+    (px * 64.0).ceil() / 64.0
+}
