@@ -6,8 +6,8 @@
 //!           [--matrix-injection layer|style-element|none] [--hyphen-data <目录>]
 //! ```
 //!
-//! `--matrix-injection` 必须与生成参考答案的提取器一致：PR #22 版 `extract.mjs` 用 `layer`（默认），
-//! main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
+//! `--matrix-injection` 必须与生成参考答案的提取器一致：main 的 `extract.mjs`（#22 合入后）用 `layer`（默认），
+//! #22 之前 main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
 //! 目录（`hyph-<locale>.hyb`），不给则不做 `hyphens: auto` 自动断字。
 
 use std::fs;

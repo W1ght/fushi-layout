@@ -124,10 +124,10 @@ pub enum AlignItems {
 /// 矩阵基准字号 / 行高注入方式：必须与生成参考答案的提取器一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatrixInjection {
-    /// PR #22 版 `extract.mjs`：`adoptedStyleSheets` 注入
+    /// main 的 `extract.mjs`（#22 合入后）：`adoptedStyleSheets` 注入
     /// `@layer __fl_matrix_base { :where(html) { ... } }`（作者来源、具名层、特异度 0，不改 DOM）。
     Layer,
-    /// main 版 `extract.mjs` 的写法：在 `<head>` 最前插入普通 `<style>`（作者来源、未分层、
+    /// #22 之前 main 版 `extract.mjs` 的写法：在 `<head>` 最前插入普通 `<style>`（作者来源、未分层、
     /// 出现顺序最早，DOM 里 `head` 多出一个子元素）。
     StyleElement,
     /// 不注入（根元素取 CSS 初始值）。
@@ -382,7 +382,7 @@ pub struct StyleEngine {
 /// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
 ///
 /// `adopted_css` 对应 `document.adoptedStyleSheets`：作者来源，出现顺序排在全部文档样式表之后
-/// （PR #22 版提取器用它注入 `@layer` 矩阵基准层）。
+/// （main 的提取器用它注入 `@layer` 矩阵基准层）。
 pub fn load_document_styles(
     dom: &DomTree,
     base_dir: &Path,

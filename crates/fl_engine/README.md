@@ -36,15 +36,16 @@ node crates/fl_engine/scripts/conformance.mjs \
 
 | 取值 | 对应提取器 | 注入内容 | 层叠位置 |
 |---|---|---|---|
-| `layer`（默认） | PR #22（`fix/conformance-harness-hardening`，`extract.mjs` 最后改动于 37ea30f，分支头 d59059c） | adoptedStyleSheets：`@layer __fl_matrix_base { :where(html) { font-size; line-height } }` | 作者源、最先声明的层、特异性 0：用例自己的任何 `html` 规则都覆盖它 |
-| `style-element` | main 的 `extract.mjs` 本意（`<head>` 最前插入普通 `<style>html{…}</style>`） | 普通 `<style>`，DOM 里多出一个 `head` 子元素 | 作者源、未分层、文档顺序最早、特异性 (0,0,1) |
-| `none` | main 的 `extract.mjs` 在 Chromium 160 上的实际效果 | 无 | — |
+| `layer`（默认） | main 的 `conformance/reference/extract.mjs`（#22 合入后的写法） | adoptedStyleSheets：`@layer __fl_matrix_base { :where(html) { font-size; line-height } }` | 作者源、最先声明的层、特异性 0：用例自己的任何 `html` 规则都覆盖它 |
+| `style-element` | #22 之前 main 的 `extract.mjs` 本意（`<head>` 最前插入普通 `<style>html{…}</style>`） | 普通 `<style>`，DOM 里多出一个 `head` 子元素 | 作者源、未分层、文档顺序最早、特异性 (0,0,1) |
+| `none` | #22 之前 main 的 `extract.mjs` 在 Chromium 160 上的实际效果 | 无 | — |
 
 引擎不假设某一种：注入的样式按 CSS Cascade 5 进入级联（`@layer` 声明顺序、未分层优先、`:where()` 特异性 0、文档顺序），
 `style-element` 还会真的把 `<style>` 插到 `<head>` 首位，转储的 `head` 子树与参考端一致。
 
-main 的提取器用 `Page.addScriptToEvaluateOnNewDocument` 注册 `DOMContentLoaded` 监听，在 Chrome for Testing
-160.0.8195.19 的 headless shell 上该监听不触发，变体 2 / 3 实际按 16px / normal 渲染。因此对照数字以 PR #22 提取器为准；
+#22 之前 main 的提取器用 `Page.addScriptToEvaluateOnNewDocument` 注册 `DOMContentLoaded` 监听，在 Chrome for Testing
+160.0.8195.19 的 headless shell 上该监听不触发，变体 2 / 3 实际按 16px / normal 渲染。#22 合入后 main 的提取器改用
+`@layer` 注入，对照数字以 main 的 `extract.mjs`（`layer`）为准；
 `style-element` 用在 `load` 之后经 `Runtime.evaluate` 插入同一段 `<style>` 的提取器验证过。
 
 ### 自动断字（`hyphens: auto`）

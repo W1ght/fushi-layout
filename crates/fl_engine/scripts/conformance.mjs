@@ -8,9 +8,9 @@
 //        [--skip-extract] [--results conformance/out/engine-results.json]
 //
 // 矩阵注入方式必须与生成参考答案的提取器一致（见 crates/fl_engine/README.md）：
-//   layer          PR #22 提取器：adoptedStyleSheets 里的 `@layer __fl_matrix_base { :where(html) {…} }`
-//   style-element  在 <head> 最前插入普通 <style>html{…}</style>（main 提取器的本意）
-//   none           参考端没有注入（main 提取器在 Chromium 160 上 DOMContentLoaded 监听不触发时的实际情况）
+//   layer          main 的 extract.mjs（#22 合入后）：adoptedStyleSheets 里的 `@layer __fl_matrix_base { :where(html) {…} }`
+//   style-element  在 <head> 最前插入普通 <style>html{…}</style>（#22 之前 main 提取器的本意）
+//   none           参考端没有注入（#22 之前 main 提取器在 Chromium 160 上 DOMContentLoaded 监听不触发时的实际情况）
 // --hyphen-data 缺省取 <chrome 所在目录>/hyphen-data（Chromium 自带的 hyph-*.hyb）；不存在则不做自动断字。
 //
 // 退出码：0 全部通过；1 有用例不一致；2 用法 / 前置条件错误。
