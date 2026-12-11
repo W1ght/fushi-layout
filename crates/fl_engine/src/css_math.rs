@@ -2,7 +2,7 @@
 //! 数学函数（`calc()`、`min()`、`max()`、`clamp()`）求值器。
 
 /// 长度求值所需的字号与视口上下文（单位均为 CSS px）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LengthContext {
     pub em: f64,
     pub root_fs: f64,

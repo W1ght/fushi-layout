@@ -238,6 +238,40 @@ pub enum MaxSize {
     MaxContent,
 }
 
+/// CSS `<length-percentage>`（支持确定长度、百分比与含百分比的数学表达式）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LengthPercentage {
+    Px(f64),
+    Percent(f64),
+    Expr { raw: String, ctx: LengthContext },
+}
+
+impl LengthPercentage {
+    pub const ZERO: Self = Self::Px(0.0);
+
+    /// 按参照尺寸求值为 CSS px（`percent_base` 为 `None` 时百分比按 0 处理）。
+    pub fn resolve(&self, percent_base: Option<f64>) -> f64 {
+        match self {
+            Self::Px(v) => *v,
+            Self::Percent(p) => percent_base.map_or(0.0, |b| b * p / 100.0),
+            Self::Expr { raw, ctx } => {
+                let eval_ctx = LengthContext {
+                    percent_base: Some(percent_base.unwrap_or(0.0)),
+                    ..*ctx
+                };
+                eval_length_px(raw, eval_ctx).unwrap_or(0.0)
+            }
+        }
+    }
+}
+
+/// CSS Transforms 1 单个 2D 变换操作（保留列表顺序，以支持 `translate` 与 `scale` 组合）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum TransformOp {
+    Translate(LengthPercentage, LengthPercentage),
+    Scale(f64, f64),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextCombineUpright {
     None,
@@ -308,8 +342,8 @@ pub struct ComputedStyle {
     pub order: i32,
     pub overflow_scroll_or_clip: bool,
     pub container_inline_size: bool,
-    pub translate_x: f64,
-    pub translate_y: f64,
+    pub transform_origin: [LengthPercentage; 2],
+    pub transforms: Vec<TransformOp>,
     pub custom_props: BTreeMap<String, String>,
 }
 
@@ -370,8 +404,11 @@ impl ComputedStyle {
             order: 0,
             overflow_scroll_or_clip: false,
             container_inline_size: false,
-            translate_x: 0.0,
-            translate_y: 0.0,
+            transform_origin: [
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(50.0),
+            ],
+            transforms: Vec::new(),
             custom_props: BTreeMap::new(),
         }
     }
@@ -432,8 +469,11 @@ impl ComputedStyle {
             order: 0,
             overflow_scroll_or_clip: false,
             container_inline_size: false,
-            translate_x: 0.0,
-            translate_y: 0.0,
+            transform_origin: [
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(50.0),
+            ],
+            transforms: Vec::new(),
             custom_props: parent.custom_props.clone(),
         }
     }
@@ -929,8 +969,6 @@ impl StyleEngine {
         }
         style.gap = quantize(style.gap);
         style.row_gap = quantize(style.row_gap);
-        style.translate_x = quantize(style.translate_x);
-        style.translate_y = quantize(style.translate_y);
 
         out.insert(id, style.clone());
         for &child in &dom.node(id).children {
@@ -1734,6 +1772,9 @@ fn apply_declaration(
         "transform" => {
             apply_transform(style, val, ctx);
         }
+        "transform-origin" => {
+            apply_transform_origin(style, val, ctx);
+        }
         _ => {}
     }
 }
@@ -1809,49 +1850,195 @@ fn parse_border_style_visible(tok: &str) -> Option<bool> {
     }
 }
 
+fn parse_length_percentage(raw: &str, ctx: LengthContext) -> Option<LengthPercentage> {
+    let val = raw.trim();
+    if val.is_empty() {
+        return None;
+    }
+    if let Some(pct) = val.strip_suffix('%') {
+        let n = pct.trim().parse::<f64>().ok()?;
+        if n.is_finite() {
+            return Some(LengthPercentage::Percent(n));
+        }
+        return None;
+    }
+    if let Some(px) = eval_length_px(val, ctx) {
+        return Some(LengthPercentage::Px(px));
+    }
+    // 含 `%` 的数学表达式（如 `calc(50% - 10px)`）：先校验语法合法性，再延后到布局阶段按参照尺寸求值。
+    let probe_ctx = LengthContext {
+        percent_base: Some(100.0),
+        ..ctx
+    };
+    eval_length_px(val, probe_ctx)?;
+    Some(LengthPercentage::Expr {
+        raw: val.to_owned(),
+        ctx,
+    })
+}
+
+fn parse_scale_factor(raw: &str) -> Option<f64> {
+    let val = raw.trim();
+    if let Some(pct) = val.strip_suffix('%') {
+        let n = pct.trim().parse::<f64>().ok()?;
+        return n.is_finite().then_some(n / 100.0);
+    }
+    let n = val.parse::<f64>().ok()?;
+    n.is_finite().then_some(n)
+}
+
 fn apply_transform(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
     let trimmed = val.trim();
-    if trimmed.eq_ignore_ascii_case("none") {
-        style.translate_x = 0.0;
-        style.translate_y = 0.0;
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("initial") {
+        style.transforms.clear();
         return;
     }
-    let mut tx: f64 = 0.0;
-    let mut ty: f64 = 0.0;
+    let mut ops: Vec<TransformOp> = Vec::new();
     for tok in split_top_level_ws(trimmed) {
         let Some(open) = tok.find('(') else {
-            continue;
+            return;
         };
         if !tok.ends_with(')') {
-            continue;
+            return;
         }
         let name = tok[..open].trim().to_ascii_lowercase();
         let inner = &tok[open + 1..tok.len() - 1];
         match name.as_str() {
             "translatex" => {
-                if let Some(px) = eval_length_px(inner, ctx) {
-                    tx += px;
-                }
+                let Some(x) = parse_length_percentage(inner, ctx) else {
+                    return;
+                };
+                ops.push(TransformOp::Translate(x, LengthPercentage::ZERO));
             }
             "translatey" => {
-                if let Some(px) = eval_length_px(inner, ctx) {
-                    ty += px;
-                }
+                let Some(y) = parse_length_percentage(inner, ctx) else {
+                    return;
+                };
+                ops.push(TransformOp::Translate(LengthPercentage::ZERO, y));
             }
             "translate" => {
                 let args = split_top_level(inner, b',');
-                if let Some(x) = args.first().and_then(|a| eval_length_px(a, ctx)) {
-                    tx += x;
+                if args.is_empty() || args.len() > 2 {
+                    return;
                 }
-                if let Some(y) = args.get(1).and_then(|a| eval_length_px(a, ctx)) {
-                    ty += y;
-                }
+                let Some(x) = parse_length_percentage(args[0], ctx) else {
+                    return;
+                };
+                let y = match args.get(1) {
+                    Some(a) => {
+                        let Some(v) = parse_length_percentage(a, ctx) else {
+                            return;
+                        };
+                        v
+                    }
+                    None => LengthPercentage::ZERO,
+                };
+                ops.push(TransformOp::Translate(x, y));
             }
-            _ => {}
+            "scale" => {
+                let args = split_top_level(inner, b',');
+                if args.is_empty() || args.len() > 2 {
+                    return;
+                }
+                let Some(sx) = parse_scale_factor(args[0]) else {
+                    return;
+                };
+                let sy = match args.get(1) {
+                    Some(a) => {
+                        let Some(v) = parse_scale_factor(a) else {
+                            return;
+                        };
+                        v
+                    }
+                    None => sx,
+                };
+                ops.push(TransformOp::Scale(sx, sy));
+            }
+            "scalex" => {
+                let Some(sx) = parse_scale_factor(inner) else {
+                    return;
+                };
+                ops.push(TransformOp::Scale(sx, 1.0));
+            }
+            "scaley" => {
+                let Some(sy) = parse_scale_factor(inner) else {
+                    return;
+                };
+                ops.push(TransformOp::Scale(1.0, sy));
+            }
+            _ => return,
         }
     }
-    style.translate_x = tx;
-    style.translate_y = ty;
+    if !ops.is_empty() {
+        style.transforms = ops;
+    }
+}
+
+fn apply_transform_origin(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("initial") {
+        style.transform_origin = [
+            LengthPercentage::Percent(50.0),
+            LengthPercentage::Percent(50.0),
+        ];
+        return;
+    }
+    let toks = split_top_level_ws(trimmed);
+    if toks.is_empty() || toks.len() > 3 {
+        return;
+    }
+    let parse_horiz = |t: &str| -> Option<LengthPercentage> {
+        match t.to_ascii_lowercase().as_str() {
+            "left" => Some(LengthPercentage::Percent(0.0)),
+            "center" => Some(LengthPercentage::Percent(50.0)),
+            "right" => Some(LengthPercentage::Percent(100.0)),
+            _ => parse_length_percentage(t, ctx),
+        }
+    };
+    let parse_vert = |t: &str| -> Option<LengthPercentage> {
+        match t.to_ascii_lowercase().as_str() {
+            "top" => Some(LengthPercentage::Percent(0.0)),
+            "center" => Some(LengthPercentage::Percent(50.0)),
+            "bottom" => Some(LengthPercentage::Percent(100.0)),
+            _ => parse_length_percentage(t, ctx),
+        }
+    };
+    let (ox, oy) = match toks.len() {
+        1 => match toks[0].to_ascii_lowercase().as_str() {
+            "top" => (
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(0.0),
+            ),
+            "bottom" => (
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(100.0),
+            ),
+            _ => {
+                let Some(x) = parse_horiz(toks[0]) else {
+                    return;
+                };
+                (x, LengthPercentage::Percent(50.0))
+            }
+        },
+        _ => {
+            let t0 = toks[0].to_ascii_lowercase();
+            let t1 = toks[1].to_ascii_lowercase();
+            let swapped =
+                matches!(t0.as_str(), "top" | "bottom") || matches!(t1.as_str(), "left" | "right");
+            if swapped {
+                let (Some(y), Some(x)) = (parse_vert(toks[0]), parse_horiz(toks[1])) else {
+                    return;
+                };
+                (x, y)
+            } else {
+                let (Some(x), Some(y)) = (parse_horiz(toks[0]), parse_vert(toks[1])) else {
+                    return;
+                };
+                (x, y)
+            }
+        }
+    };
+    style.transform_origin = [ox, oy];
 }
 
 fn parse_list_style_type(val: &str) -> Option<ListStyleType> {

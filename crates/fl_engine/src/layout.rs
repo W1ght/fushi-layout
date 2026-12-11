@@ -25,7 +25,7 @@ use crate::style::{
     AlignItems, BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens,
     JustifyContent, LengthOrAuto, LineHeight, ListStylePosition, ListStyleType, MaxSize, MinSize,
     OverflowWrap, RubyPosition, TextAlign, TextCombineUpright, TextSpacingTrim, TextTransform,
-    WhiteSpace, WritingMode,
+    TransformOp, WhiteSpace, WritingMode,
 };
 use crate::text::{
     apply_text_transform, bidi_visual_runs, capitalize_cluster, ceil_layout_unit,
@@ -706,9 +706,12 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// CSS Transforms 1：布局结束后，按元素 `translateX` / `translateY` 平移可见子树的视觉坐标。
+    /// CSS Transforms 1（§4 transform、§5 transform-origin、§6 参照盒、§9.1 2D 变换函数）：布局结束后，
+    /// 按后序遍历对可变换元素的可见子树应用 2D 仿射变换
+    /// （百分比 `translate` 相对自身 border box、`scale()` 与 `transform-origin`）。
     fn apply_visual_transforms(&mut self, id: NodeId) {
-        if self.style(id).display == Display::None {
+        let display = self.style(id).display;
+        if display == Display::None {
             return;
         }
         let children = self.dom.node(id).children.clone();
@@ -717,14 +720,75 @@ impl<'a> LayoutContext<'a> {
                 self.apply_visual_transforms(c);
             }
         }
-        let s = self.style(id);
-        let tx = s.translate_x;
-        let ty = s.translate_y;
-        if tx.abs() > 1e-9 {
-            self.shift_subtree_x(id, tx);
+        // CSS Transforms 1 §2：非原子行内盒（`display: inline`）与 `display: contents` 不受 transform 影响。
+        if matches!(display, Display::Inline | Display::Contents) {
+            return;
         }
-        if ty.abs() > 1e-9 {
-            self.shift_subtree_y(id, ty);
+        let style = self.style(id).clone();
+        if style.transforms.is_empty() {
+            return;
+        }
+        let Some(border_rect) = self.box_rects.get(&id).copied() else {
+            return;
+        };
+        let mut sx: f64 = 1.0;
+        let mut sy: f64 = 1.0;
+        let mut tx: f64 = 0.0;
+        let mut ty: f64 = 0.0;
+        for op in &style.transforms {
+            match op {
+                TransformOp::Translate(lx, ly) => {
+                    let dx = lx.resolve(Some(border_rect.width));
+                    let dy = ly.resolve(Some(border_rect.height));
+                    tx += sx * dx;
+                    ty += sy * dy;
+                }
+                TransformOp::Scale(fx, fy) => {
+                    sx *= *fx;
+                    sy *= *fy;
+                }
+            }
+        }
+        let is_identity = (sx - 1.0).abs() <= 1e-9
+            && (sy - 1.0).abs() <= 1e-9
+            && tx.abs() <= 1e-9
+            && ty.abs() <= 1e-9;
+        if is_identity {
+            return;
+        }
+        let ox = border_rect.x + style.transform_origin[0].resolve(Some(border_rect.width));
+        let oy = border_rect.y + style.transform_origin[1].resolve(Some(border_rect.height));
+        let page_tx = ox * (1.0 - sx) + tx;
+        let page_ty = oy * (1.0 - sy) + ty;
+        self.transform_subtree(id, sx, sy, page_tx, page_ty);
+    }
+
+    /// 对整棵可见子树的 `box_rects` 与 `text_clusters` 应用轴对齐仿射变换 `(x' = sx*x + tx, y' = sy*y + ty)`。
+    fn transform_subtree(&mut self, root: NodeId, sx: f64, sy: f64, tx: f64, ty: f64) {
+        let display = self.style(root).display;
+        if display == Display::None {
+            return;
+        }
+        if display != Display::Contents {
+            if let Some(rect) = self.box_rects.get_mut(&root) {
+                apply_affine_to_rect(rect, sx, sy, tx, ty);
+            }
+        }
+        let children = self.dom.node(root).children.clone();
+        for c in children {
+            match self.dom.node(c).kind {
+                NodeKind::Element { .. } => self.transform_subtree(c, sx, sy, tx, ty),
+                NodeKind::Text(_) => {
+                    if let Some(tc) = self.text_clusters.get_mut(&c) {
+                        for rect_list in &mut tc.rects {
+                            for r in rect_list {
+                                apply_affine_to_rect(r, sx, sy, tx, ty);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -5449,6 +5513,17 @@ fn zero_rect() -> Rect {
         width: 0.0,
         height: 0.0,
     }
+}
+
+fn apply_affine_to_rect(r: &mut Rect, sx: f64, sy: f64, tx: f64, ty: f64) {
+    let x0 = sx * r.x + tx;
+    let x1 = sx * (r.x + r.width) + tx;
+    let y0 = sy * r.y + ty;
+    let y1 = sy * (r.y + r.height) + ty;
+    r.x = x0.min(x1);
+    r.width = (x1 - x0).abs();
+    r.y = y0.min(y1);
+    r.height = (y1 - y0).abs();
 }
 
 fn compute_horizontal_start_x(
