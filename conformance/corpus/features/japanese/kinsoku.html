@@ -11,11 +11,17 @@ body { margin: 8px; font-family: var(--fl-font-japanese); }
 .strict { line-break: strict; }
 .normal { line-break: normal; }
 .loose { line-break: loose; }
+.label { font-size: 0.8em; color: #666; }
 </style>
 </head>
 <body>
-<p class="col strict">行頭禁則 strict：あいうえおかきくっゃゅょー、。」『括弧』。</p>
-<p class="col normal">行頭禁則 normal：あいうえおかきくっゃゅょー、。」『括弧』。</p>
-<p class="col loose">行頭禁則 loose：あいうえおかきくっゃゅょー、。」『括弧』。</p>
+<!-- 三段正文完全相同，只有 line-break 值不同；标签放在段外，避免前缀宽度不同导致断点错位。
+     .col 宽 9em：第 10 字「ゃ」落在第 2 行行首，strict 禁止小假名起行、normal / loose 允许。 -->
+<div class="label">line-break: strict</div>
+<p class="col strict">あいうえおかきくっゃゅょー、。」『括弧』。</p>
+<div class="label">line-break: normal</div>
+<p class="col normal">あいうえおかきくっゃゅょー、。」『括弧』。</p>
+<div class="label">line-break: loose</div>
+<p class="col loose">あいうえおかきくっゃゅょー、。」『括弧』。</p>
 </body>
 </html>
