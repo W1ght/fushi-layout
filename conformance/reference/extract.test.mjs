@@ -12,6 +12,7 @@ import {
   PipeTransport,
   assertNoBlockedRequests,
   caseIdFor,
+  createPageTarget,
   evaluateString,
   launch,
   navigateAndWaitLoad,
@@ -216,4 +217,17 @@ test('launch：可执行文件不存在时按 spawn 的 error 事件报错，不
 test('launch：子进程提前退出时报错并清理，不挂起', async () => {
   // 用 node 冒充浏览器：它不认识 Chromium 的参数，会立即退出。
   await assert.rejects(launch(process.execPath, 10000), /提前退出/);
+});
+
+test('createPageTarget：每个用例单独开窗口（newWindow），避免并发时后台标签页 hidden 不出帧', async () => {
+  /** @type {Array<{ method: string, params: any }>} */
+  const calls = [];
+  const cdp = {
+    send: async (/** @type {string} */ method, /** @type {any} */ params) => {
+      calls.push({ method, params });
+      return { targetId: `t${calls.length}` };
+    },
+  };
+  assert.equal(await createPageTarget(cdp), 't1');
+  assert.deepEqual(calls, [{ method: 'Target.createTarget', params: { url: 'about:blank', newWindow: true } }]);
 });

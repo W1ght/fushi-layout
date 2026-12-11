@@ -564,6 +564,19 @@ async function snapshot(cdp, sid, caseId, variant, ctx) {
 }
 
 /**
+ * 新建一个渲染用例的页面目标，每个目标单独开一个窗口（newWindow）。
+ * 提取是并发的（--concurrency），若都开成同一窗口里的标签页，只有最后创建 / 激活的那个在前台，
+ * 其余标签页 document.visibilityState 为 hidden：hidden 文档不跑 requestAnimationFrame，
+ * SETTLE_JS（等两帧）就一直挂到 CDP 超时。单独开窗口后每个页面都是 visible，互不抢前台。
+ * @param {Pick<Cdp, 'send'>} cdp
+ * @returns {Promise<string>} targetId
+ */
+export async function createPageTarget(cdp) {
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true });
+  return targetId;
+}
+
+/**
  * 提取单个用例的 L1 JSON 与 L2 PNG；有交互步骤时逐步执行，每步后再导出一次。
  * 全部状态都成功才写出（任何一步失败，该用例不留下部分参考答案）。
  * @param {Cdp} cdp
@@ -573,7 +586,7 @@ async function snapshot(cdp, sid, caseId, variant, ctx) {
  * @returns {Promise<string>}
  */
 async function extractCase(cdp, file, caseId, ctx) {
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const targetId = await createPageTarget(cdp);
   /** @type {() => void} */
   let offFetch = () => {};
   try {
