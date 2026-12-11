@@ -2,7 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="fl-features" content="dict-mdx/script,dict-mdx/css-var,latin/basic,han-simplified/basic">
+<meta name="fl-features" content="dict-mdx/jquery,dict-mdx/scripts,dict-mdx/script-src,dict-mdx/custom-properties,dict-mdx/flex,dict-mdx/block-inline,dict-mdx/entry-links,dict-mdx/sound-links">
+<!--
+  依赖（合入顺序）：
+  - PR #17（feat/dictionary-coverage）：上面 fl-features 里的 dict-mdx/* 格子由 #17 的
+    conformance/dictionaries.toml 与 ratchet.json 登记；#17 合入前这些格子不存在。
+  - PR #31（feat/interaction-steps）：页尾 <script type="application/fl-steps"> 的交互步骤
+    由 #31 的 conformance/reference/extract_steps.mjs 执行；没有 #31 时只能对照 load 后的初始态。
+-->
 <title>MDX jQuery dictionary entry</title>
 <link rel="stylesheet" href="../../../fonts/fonts.css">
 <style>
@@ -118,16 +125,16 @@ button.is-open {
     <li>
       An instrument with a magnetized needle that points north.
       <span class="example">Keep a compass in your pack when crossing fog.</span>
-      <span class="tr">指南针；罗盘。</span>
+      <span class="tr" lang="zh-CN">指南针；罗盘。</span>
     </li>
     <li>
       The range or scope within which something can happen.
       <span class="example">The topic lies beyond the compass of this guide.</span>
-      <span class="tr">范围；界限。</span>
+      <span class="tr" lang="zh-CN">范围；界限。</span>
     </li>
   </ol>
   <div class="note-box" id="usage-note">
-    <p>In technical drawing, a pair of compasses draws circles. <span class="note-zh">作图圆规常使用复数形式。</span></p>
+    <p>In technical drawing, a pair of compasses draws circles. <span class="note-zh" lang="zh-CN">作图圆规常使用复数形式。</span></p>
   </div>
   <p class="refs">
     See <a href="entry://navigation">navigation</a> · <a href="sound://compass_en.mp3">pronunciation</a>
@@ -147,7 +154,8 @@ $(document).ready(function () {
     paddingLeft: '10px'
   });
 
-  // 初始展开中文释义（通过 .toggle() 切换 CSS display: none -> block）
+  // 初始展开中文释义。.tr 由样式表设为 display: none；jQuery 3 的 .toggle() 显示时写入的是
+  // 该元素名的默认 display（<span> 为 inline），不是 block，所以译文以行内形式接在例句块之后。
   $('.tr').toggle();
   $trBtn.addClass('is-open');
 
