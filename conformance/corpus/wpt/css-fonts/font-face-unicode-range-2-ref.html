@@ -7,16 +7,22 @@
   @font-face {
     font-family: base;
     src: url("../../../fonts/files/NotoSerif.ttf");
+    font-display: swap;
   }
   @font-face {
     font-family: swoosh;
     src: url("../../../fonts/files/NotoSansJP.ttf");
+    font-display: swap;
+  }
+  :root {
+    --fl-wpt-base: base;
+    --fl-wpt-swoosh: swoosh, base;
   }
   .ref {
-    font-family: base;
+    font-family: var(--fl-wpt-base);
   }
   .ref .amp {
-	  font-family: swoosh, base;
+	  font-family: var(--fl-wpt-swoosh);
   }
   div {
 	  font-size: 5em;
