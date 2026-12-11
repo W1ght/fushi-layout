@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/ruby,japanese/horizontal">
+<title>Japanese horizontal ruby alignment, empty rt and overhang</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+p { width: 16em; }
+.under { ruby-position: under; }
+</style>
+</head>
+<body>
+<p><ruby>日本語<rt>にほんご</rt></ruby>の<ruby>振<rt>ふ</rt>り<rt></rt>仮名<rt>がな</rt></ruby>は均等に配置される。</p>
+<p>前後にはみ出す例：昨日<ruby>東京<rp>（</rp><rt>とうきょう</rt><rp>）</rp></ruby>駅へ行った。</p>
+<p class="under">下付きルビ：<ruby>太陽<rt>たいよう</rt></ruby>と<ruby>銀河<rt>ぎんが</rt></ruby>。</p>
+</body>
+</html>

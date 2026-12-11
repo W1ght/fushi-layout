@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/punctuation-trim">
+<title>Japanese text-spacing-trim punctuation compression</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.trim { width: 15em; text-spacing-trim: normal; }
+.all { width: 15em; text-spacing-trim: space-all; }
+.vert { writing-mode: vertical-rl; height: 12em; text-spacing-trim: normal; }
+</style>
+</head>
+<body>
+<p class="trim">約物詰め（normal）：「晴れ。」『静かな夜』、（例：一、二。）。</p>
+<p class="all">詰めなし（space-all）：「晴れ。」『静かな夜』、（例：一、二。）。</p>
+<div class="vert"><p>縦書きの約物詰め。「一」『二』、。」の連続。</p></div>
+</body>
+</html>

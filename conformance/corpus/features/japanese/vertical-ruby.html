@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/vertical,japanese/vertical-ruby">
+<title>Japanese vertical-rl ruby and mixed orientation</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); writing-mode: vertical-rl; height: 18em; }
+.left-ruby { ruby-position: under; }
+</style>
+</head>
+<body>
+<p>縦書きの<ruby>漢字<rt>かんじ</rt></ruby>には右側に<ruby>振<rt>ふ</rt></ruby>り仮名が付く。</p>
+<p class="left-ruby">左ルビの指定：<ruby>図書館<rt>としょかん</rt></ruby>とABC・abc混在。</p>
+</body>
+</html>

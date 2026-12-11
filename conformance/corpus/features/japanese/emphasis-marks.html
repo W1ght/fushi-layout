@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/emphasis-marks">
+<title>Japanese text-emphasis marks horizontal and vertical</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.sesame { text-emphasis: filled sesame #1d4e89; }
+.dot { text-emphasis: open dot #c1121f; }
+.under { text-emphasis: filled circle; text-emphasis-position: under left; }
+.vert { writing-mode: vertical-rl; height: 12em; }
+</style>
+</head>
+<body>
+<p>横書きの<span class="sesame">傍点強調</span>と<span class="dot">白点</span>、<span class="under">下側丸点</span>。</p>
+<div class="vert"><p>縦書きの<span class="sesame">胡麻点</span>と<span class="dot">開いた点</span>。</p></div>
+</body>
+</html>

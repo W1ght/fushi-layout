@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-simplified/horizontal,han-simplified/punctuation-trim">
+<title>Simplified Chinese punctuation trim normal vs space-all</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+.trim { width: 14em; text-spacing-trim: normal; }
+.full { width: 14em; text-spacing-trim: space-all; }
+</style>
+</head>
+<body>
+<p class="trim">连续标点挤压：“春风”、顿号与《词典》。（注释：“示例”。）</p>
+<p class="full">关闭标点挤压：“春风”、顿号与《词典》。（注释：“示例”。）</p>
+</body>
+</html>

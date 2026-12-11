@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/kinsoku">
+<title>Japanese kinsoku line-break strict, normal and loose</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.col { width: 9em; border-left: 2px solid #999; padding-left: 4px; }
+.strict { line-break: strict; }
+.normal { line-break: normal; }
+.loose { line-break: loose; }
+</style>
+</head>
+<body>
+<p class="col strict">行頭禁則 strict：あいうえおかきくっゃゅょー、。」『括弧』。</p>
+<p class="col normal">行頭禁則 normal：あいうえおかきくっゃゅょー、。」『括弧』。</p>
+<p class="col loose">行頭禁則 loose：あいうえおかきくっゃゅょー、。」『括弧』。</p>
+</body>
+</html>
