@@ -74,7 +74,9 @@ WebKit 经 Playwright 拿不到「实际用了哪些平台字体」，字体回�
 - 计数器只按十进制 / 拉丁 / 罗马数字近似，未知的 `list-style-type` 判失败；`::first-letter` / `::first-line` 单独指定的 `font-family`、`<img alt>` 替代文字、表单控件 UA 内部文字（除值与占位符外）不检查；
 - cmap 里有映射即视为可渲染；OpenType 整形（合字、`font-feature-settings` 等）引入的字形不单独检查——它们来自同一个字体文件，不会引入系统字体。
 
-两端比对：`node conformance/reference/compare_refs.mjs`（默认读 `conformance/out/reference` 与 `conformance/out/reference-webkit`）对两边都有的转储逐个调 `fl-conformance diff`，只有一端有的分别列为缺 WebKit / 缺 Chromium；`fl-conformance diff` 自身出错（退出码 2）单列为工具错误，退出码 2，不会被当成分歧或已裁定。两端不一致的点按 [GOVERNANCE.md](../GOVERNANCE.md) 的仲裁顺序登记进 `conformance/divergences.toml`：裁定表由 `fl-conformance divergences`（Rust `toml` crate，与覆盖守卫同一份校验）解析，只有全部字段齐全、不是 `TODO` 占位、`ruling` 属于 `chromium` / `webkit` / `spec` 的条目才算已裁定并自动沿用；工具为新分歧生成的模板里待填项都是 `TODO`，原样贴进去不算裁定，覆盖守卫也会判红。
+这套静态守卫比 Chromium 端偏严（宁可误红、不可误绿），已于 2026-12-11 由 W1ght 裁定接受：WebKit 端因此多判失败的用例按「补锁定字体覆盖 / 改用例」处理，不为放行而放宽守卫。
+
+两端比对：`node conformance/reference/compare_refs.mjs`（默认读 `conformance/out/reference` 与 `conformance/out/reference-webkit`）对两边都有的转储逐个调 `fl-conformance diff`，只有一端有的分别列为缺 WebKit / 缺 Chromium；`fl-conformance diff` 自身出错（退出码 2）单列为工具错误，退出码 2，不会被当成分歧或已裁定。两端不一致的点按 [GOVERNANCE.md](../GOVERNANCE.md) 的仲裁顺序登记进 `conformance/divergences.toml`：裁定表由 `fl-conformance divergences`（Rust `toml` crate，与覆盖守卫同一份校验）解析，只有全部字段齐全、不是 `TODO` 占位、`ruling` 属于 `chromium` / `webkit` / `spec` 的条目才算已裁定并自动沿用；工具为新分歧生成的模板里待填项都是 `TODO`，原样贴进去不算裁定，覆盖守卫也会判红。分歧条目必须人工裁定、工具不代填的这条校验保留（2026-12-11 由 W1ght 裁定）。
 
 ## 锁定字体
 
