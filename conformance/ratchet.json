@@ -198,7 +198,7 @@
     },
     "han-simplified/kinsoku": {
       "pass": 3,
-      "total": 3
+      "total": 15
     },
     "han-simplified/punctuation-trim": {
       "pass": 6,
@@ -261,36 +261,36 @@
       "total": 9
     },
     "japanese/font-fallback": {
-      "pass": 3,
-      "total": 6
+      "pass": 6,
+      "total": 9
     },
     "japanese/horizontal": {
-      "pass": 3,
-      "total": 6
+      "pass": 6,
+      "total": 9
     },
     "japanese/kinsoku": {
-      "pass": 9,
-      "total": 9
+      "pass": 12,
+      "total": 12
     },
     "japanese/punctuation-trim": {
-      "pass": 8,
-      "total": 9
+      "pass": 11,
+      "total": 12
     },
     "japanese/ruby": {
-      "pass": 3,
-      "total": 6
+      "pass": 6,
+      "total": 9
     },
     "japanese/tate-chu-yoko": {
-      "pass": 3,
-      "total": 6
+      "pass": 6,
+      "total": 9
     },
     "japanese/vertical": {
-      "pass": 4,
-      "total": 6
+      "pass": 7,
+      "total": 9
     },
     "japanese/vertical-ruby": {
-      "pass": 4,
-      "total": 6
+      "pass": 7,
+      "total": 9
     },
     "latin/combining-marks": {
       "pass": 5,
