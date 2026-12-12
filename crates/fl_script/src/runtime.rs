@@ -72,11 +72,16 @@ static ABANDONED_WORKERS: AtomicUsize = AtomicUsize::new(0);
 /// 原子预占一个「被丢弃线程」名额（计数未达上限时加一）；名额已满返回 `false`。
 /// 名额由工作线程退出时的 [`WorkerExitGuard`] 归还。
 fn try_reserve_abandon_slot() -> bool {
-    ABANDONED_WORKERS
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            (n < MAX_ABANDONED_WORKERS).then_some(n + 1)
-        })
-        .is_ok()
+    // 手写 CAS 循环：`fetch_update` 在新版 std 里已弃用（改名 `try_update`），而旧工具链还没有后者。
+    let mut n = ABANDONED_WORKERS.load(Ordering::SeqCst);
+    while n < MAX_ABANDONED_WORKERS {
+        match ABANDONED_WORKERS.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => return true,
+            Err(current) => n = current,
+        }
+    }
+    false
 }
 
 /// 等工作线程退出至多 `wait`：退出了就 join 并返回 `true`，否则放手（detach）返回 `false`。
