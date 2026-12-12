@@ -265,6 +265,21 @@ export function bucketKinds(o) {
 }
 
 /**
+ * 渲染失败的类别：Node 错误码（ENOENT 等）、超时，或错误类型名。不含错误原文，可放进 summary。
+ * @param {unknown} e
+ * @returns {string}
+ */
+export function errorKind(e) {
+  if (e && typeof e === 'object') {
+    const code = /** @type {{ code?: unknown }} */ (e).code;
+    if (typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)) return code;
+  }
+  const msg = e instanceof Error ? e.message : String(e);
+  if (/timed? ?out|timeout|超时/i.test(msg)) return 'timeout';
+  return e instanceof Error && /^[A-Za-z]+$/.test(e.name) ? e.name : 'error';
+}
+
+/**
  * 去掉错误信息里的路径与文件名：Windows 路径、POSIX 绝对路径、file:// 等 URL。
  * @param {string} s
  * @returns {string}
@@ -510,7 +525,9 @@ const FREEZE_JS = String.raw`(() => {
   for (const el of document.querySelectorAll('*')) {
     if (el !== se && (el.scrollLeft !== 0 || el.scrollTop !== 0)) { notes.push('element-scrolled'); break; }
   }
-  const dt = document.doctype;
+  // quirks 页（含 force-quirks 的 doctype，如带内部子集）按 document.doctype 重建会变成 no-quirks，
+  // 不写 doctype 才能保持 quirks。
+  const dt = document.compatMode === 'BackCompat' ? null : document.doctype;
   const doctype = dt ? '<!DOCTYPE ' + dt.name + (dt.publicId ? ' PUBLIC "' + dt.publicId + '"' : '') +
     (dt.systemId ? (dt.publicId ? '' : ' SYSTEM') + ' "' + dt.systemId + '"' : '') + '>\n' : '';
   return JSON.stringify({ html: doctype + clone.outerHTML, notes, compatMode: document.compatMode });
@@ -777,7 +794,9 @@ async function render(argv) {
           });
           writeDump(join(dir, 'frozen.json'), engine, caseId, p, ref.root);
           writeJson(join(dir, 'features.json'), ref.features);
-          const problems = [...new Set([...(live?.problems ?? []), ...ref.problems])];
+          // 分页脚本没等到 onRestoreComplete 就定格，页面可能停在分页途中：不能当作确定的参考答案。
+          const restoreProblems = live && !live.restored ? ['restore-timeout'] : [];
+          const problems = [...new Set([...(live?.problems ?? []), ...ref.problems, ...restoreProblems])];
           // 诊断变体：去掉引擎加载不了的 @font-face 后同样交给 Chromium 渲染一遍（参考端同输入）。
           const diag = buildDiag(pageFile, j.profile);
           if (diag) {
@@ -808,7 +827,8 @@ async function render(argv) {
           });
         } catch (e) {
           failures++;
-          Object.assign(info, { ok: false, error: e instanceof Error ? e.message : String(e) });
+          // error 原文只留在本机 render.json；summary.json 只用 errorKind（不含路径 / 文件名）。
+          Object.assign(info, { ok: false, error: e instanceof Error ? e.message : String(e), errorKind: errorKind(e) });
         }
         writeJson(join(dir, 'render.json'), info);
         done++;
@@ -1140,21 +1160,21 @@ export function buildSummary(manifest, load) {
           writingMode: c.served[pid].writingMode,
           viewMode: c.served[pid].viewMode,
           render: info.ok ? 'ok' : 'failed',
-          renderError: info.ok ? undefined : redact(String(info.error)),
+          renderError: info.ok ? undefined : (info.errorKind ?? 'error'),
           reference: info.ok ? info.reference : undefined,
           referenceProblems: info.referenceProblems,
           sourceMode: c.sourceMode,
           compatMode: info.compatMode,
           liveCompatMode: info.liveCompatMode,
           restored: info.restored,
-          jsErrors: info.jsErrors,
-          freezeNotes: info.freezeNotes,
-          blockImages: c.served[pid].blockImages,
+          jsErrors: bucket(info.jsErrors),
+          freezeNotes: info.freezeNotes?.map((/** @type {string} */ n) => (n.startsWith('scrolled:') ? 'scrolled' : n)),
+          blockImages: bucket(c.served[pid].blockImages),
           fidelity:
             group === 'paged-reference' && base.fidelityMismatches !== undefined
               ? { ok: base.fidelityMismatches === 0, mismatches: bucket(base.fidelityMismatches), kinds: bucketKinds(base.fidelityKinds) }
               : null,
-          diagProblems: info.diagProblems,
+          diagProblems: bucketKinds(info.diagProblems),
           strict: redactResult(base.strict),
           diag: redactResult(base.diag),
         });

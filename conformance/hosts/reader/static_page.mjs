@@ -80,17 +80,23 @@ const XHTML10_FRAMESET_TRANSITIONAL = ['-//w3c//dtd xhtml 1.0 frameset//', '-//w
 
 // 文档开头可以出现在 doctype 之前、不影响模式判定的部分：BOM、空白、XML 声明（HTML 解析下是注释）、注释。
 const LEADING_RE = /^(?:﻿|\s+|<\?[^>]*>|<!--[\s\S]*?-->)*/;
+// PUBLIC / SYSTEM 关键字与标识符之间缺空白只是解析错误，标识符照样生效（HTML 规范「after DOCTYPE
+// public keyword」等状态），所以这里用 `\s*`。
 const DOCTYPE_RE =
-  /^<!DOCTYPE\s+([^\s>]+)(?:\s+PUBLIC\s+("[^"]*"|'[^']*')(?:\s+("[^"]*"|'[^']*'))?|\s+SYSTEM\s+("[^"]*"|'[^']*'))?\s*>/i;
+  /^<!DOCTYPE\s+([^\s>\[]+)(?:\s+PUBLIC\s*("[^"]*"|'[^']*')(?:\s*("[^"]*"|'[^']*'))?|\s+SYSTEM\s*("[^"]*"|'[^']*'))?\s*>/i;
+// 任意 doctype（含 XML 内部子集 `<!DOCTYPE html [<!ENTITY ...>]>`），用于整体剥掉。
+const ANY_DOCTYPE_RE = /^<!DOCTYPE\b[^>\[]*(?:\[[\s\S]*?\]\s*)?>/i;
 
 /**
  * 按 HTML 规范的 doctype 判定表，算出这份文本被 HTML 解析器解析时的文档模式。
- * 简化：不处理 doctype 记号的畸形写法（force-quirks 标志），它们在 EPUB 里不常见。
+ * 带内部子集的 doctype（部分 EPUB2 用来声明 `&nbsp;`）在 HTML 解析下进入 bogus DOCTYPE 状态并置
+ * force-quirks，判 quirks。其余畸形写法不细分。
  * @param {string} html
  * @returns {DocumentMode}
  */
 export function htmlDocumentMode(html) {
   const rest = html.slice((html.match(LEADING_RE)?.[0] ?? '').length);
+  if (/^<!DOCTYPE\s+[^\s>\[]*\s*\[/i.test(rest)) return 'quirks';
   const m = rest.match(DOCTYPE_RE);
   if (!m) return 'quirks';
   const unq = (/** @type {string | undefined} */ v) => (v === undefined ? null : v.slice(1, -1).toLowerCase());
@@ -122,7 +128,7 @@ export function htmlDocumentMode(html) {
 export function toStandardsMode(html) {
   const lead = html.match(LEADING_RE)?.[0] ?? '';
   const keptLead = lead.replace(/^﻿/, '').replace(/<\?[^>]*>/g, '');
-  const rest = html.slice(lead.length).replace(DOCTYPE_RE, '');
+  const rest = html.slice(lead.length).replace(ANY_DOCTYPE_RE, '');
   return `<!DOCTYPE html>\n${keptLead.trimStart()}${rest.replace(/^\s+/, '')}`;
 }
 

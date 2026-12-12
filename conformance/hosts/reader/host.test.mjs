@@ -14,6 +14,7 @@ import {
   classifyEngineError,
   primaryOf,
   redact,
+  errorKind,
   referenceProblems,
 } from './host.mjs';
 import { htmlDocumentMode, imageSize, markBlockImages, toStandardsMode } from './static_page.mjs';
@@ -242,4 +243,22 @@ test('markBlockImages：大图加 block-img（不包 wrapper），小图与 gaij
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('errorKind：只给错误类别，不带路径或文件名', () => {
+  const enoent = Object.assign(new Error("ENOENT: no such file, open 'C:\\Users\\me\\My Books\\Some Title Vol 1\\OEBPS\\c1.xhtml'"), { code: 'ENOENT' });
+  assert.equal(errorKind(enoent), 'ENOENT');
+  assert.equal(errorKind(new Error('Runtime.evaluate timed out after 30000ms')), 'timeout');
+  assert.equal(errorKind(new TypeError('/home/u/My Books/Title X.epub 无法读取')), 'TypeError');
+  assert.equal(errorKind('\\\\server\\share\\Book Name.epub 失败'), 'error');
+});
+
+test('doctype 边缘写法：内部子集判 quirks 且能整体剥掉；PUBLIC 后缺空白标识符照样生效', () => {
+  const subset = '<?xml version="1.0"?>\n<!DOCTYPE html [<!ENTITY nbsp "&#160;">]>\n<html><body>x</body></html>';
+  assert.equal(htmlDocumentMode(subset), 'quirks');
+  assert.equal(toStandardsMode(subset), '<!DOCTYPE html>\n<html><body>x</body></html>');
+  assert.equal(
+    htmlDocumentMode('<!DOCTYPE html PUBLIC"-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html></html>'),
+    'limited-quirks',
+  );
 });
