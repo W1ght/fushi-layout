@@ -357,6 +357,5 @@ mod tests {
         assert_eq!((s, e), (3.0, 3.0));
         let (s2, e2) = compute_ruby_overhang(3.5, 8.0, false, true);
         assert_eq!((s2, e2), (0.0, 3.5));
->>>>>>> 51a10ec (fix(fl_engine): support breakable ruby columns, single-space ruby expansion, and over-ruby overflow)
     }
 }

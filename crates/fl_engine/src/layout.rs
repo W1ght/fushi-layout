@@ -4925,16 +4925,12 @@ impl<'a> LayoutContext<'a> {
             };
             let rt_y = snap_layout_unit(rt_y);
             let rt_h = snap_layout_unit(rt_h);
-            for &(text_node_id, cluster_idx) in rt_leading_spaces {
-                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                    tc.rects[cluster_idx].push(Rect {
-                        x: floor_layout_unit(col_start_x),
-                        y: rt_y,
-                        width: 0.0,
-                        height: rt_h,
-                    });
-                }
-            }
+            self.emit_ruby_rt_zero_width_spaces(
+                rt_leading_spaces,
+                floor_layout_unit(col_start_x),
+                rt_y,
+                rt_h,
+            );
             let mut rx = col_start_x;
             for (rit, &adv) in rt_items.iter().zip(m.rt_advs.iter()) {
                 if let InlinePayload::Text {
@@ -4957,16 +4953,12 @@ impl<'a> LayoutContext<'a> {
                     rx += adv;
                 }
             }
-            for &(text_node_id, cluster_idx) in rt_trailing_spaces {
-                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                    tc.rects[cluster_idx].push(Rect {
-                        x: floor_layout_unit(rx),
-                        y: rt_y,
-                        width: 0.0,
-                        height: rt_h,
-                    });
-                }
-            }
+            self.emit_ruby_rt_zero_width_spaces(
+                rt_trailing_spaces,
+                floor_layout_unit(rx),
+                rt_y,
+                rt_h,
+            );
             let rt_x0 = snap_layout_unit(col_start_x);
             let rt_x1 = snap_layout_unit(col_start_x + m.col_size);
             record_inline_bound(
@@ -4979,6 +4971,26 @@ impl<'a> LayoutContext<'a> {
                     height: rt_h,
                 },
             );
+        }
+    }
+
+    /// 为跨行拆分 `<rt>` 处被折叠的空格字素簇写入零宽矩形。
+    fn emit_ruby_rt_zero_width_spaces(
+        &mut self,
+        spaces: &[(NodeId, usize)],
+        x: f64,
+        y: f64,
+        height: f64,
+    ) {
+        for &(text_node_id, cluster_idx) in spaces {
+            if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                tc.rects[cluster_idx].push(Rect {
+                    x,
+                    y,
+                    width: 0.0,
+                    height,
+                });
+            }
         }
     }
 
