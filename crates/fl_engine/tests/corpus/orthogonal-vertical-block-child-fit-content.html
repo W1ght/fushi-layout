@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>正交竖排自动高度：未设行内尺寸的块级子元素应按内在尺寸收缩包裹（CSS Writing Modes 3 §7.3.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+.ortho { writing-mode: vertical-rl; }
+.plain p { margin: 0; }
+.boxed p { margin: 10px 0; padding: 4px 0; border-top: 2px solid #333; }
+</style>
+</head>
+<body>
+<div class="ortho plain"><p>清风拂柳绿满园池</p></div>
+<div class="ortho plain"><p>短句一</p><p>稍微长一点的段落</p></div>
+<div class="ortho boxed"><p>带边距边框的竖排段落</p></div>
+</body>
+</html>

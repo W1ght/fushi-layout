@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>横排收缩包裹容器（inline-block、flex 项目）里的竖排正交子盒：内在宽度取其块尺寸（CSS Writing Modes 3 §7.3）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+.v { writing-mode: vertical-rl; height: 80px; }
+.ib { display: inline-block; border: 1px solid #333; }
+.fx { display: flex; }
+</style>
+</head>
+<body>
+<div class="ib"><div class="v">窗前风雨灯火微明夜深</div></div>
+<div class="fx"><div class="v">竖排一</div><div class="v">竖排文字二号</div></div>
+</body>
+</html>

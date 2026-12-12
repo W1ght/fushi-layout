@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>break-all 行首连字符：后接非 ASCII 字母时同排（UAX #14 LB20a），两侧 ASCII 时可断</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-cyrillic); }
+div { width: 0; word-break: break-all; }
+.th { font-family: var(--fl-font-thai), var(--fl-font-latin); }
+</style>
+</head>
+<body>
+<div>аб-вг</div>
+<div lang="en">ab-cd</div>
+<div lang="en">ab-éc</div>
+<div lang="en">a-1</div>
+<div lang="en">ab-§c</div>
+<div lang="en">‐éc</div>
+<div lang="en">‐cd</div>
+<div class="th" lang="th">ab-กขค</div>
+</body>
+</html>

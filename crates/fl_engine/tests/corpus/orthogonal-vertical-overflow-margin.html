@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>正交竖排自动高度：超视口长文本带上下外边距应从可用空间扣除行内外边距（CSS Writing Modes 3 §7.3.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+.ortho { writing-mode: vertical-rl; margin: 20px 0; }
+</style>
+</head>
+<body>
+<div class="ortho">当水平文档流里嵌入一个竖排块级容器且高度保持自动时，该容器自身在物理垂直方向上的外边距属于行内轴外边距，计算适应内容尺寸的可用行内空间必须从初始包含块高度中扣除上下外边距、上下边框与上下内边距，若遗漏扣除行内方向外边距，超长竖排文本就会错误撑满整个视口高度并产生多余溢出。</div>
+</body>
+</html>
