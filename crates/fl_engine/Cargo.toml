@@ -21,6 +21,7 @@ rustybuzz.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unicode-bidi.workspace = true
+unicode-ccc.workspace = true
 
 [dev-dependencies]
 fl_conformance = { path = "../fl_conformance" }

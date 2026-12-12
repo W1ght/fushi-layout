@@ -49,6 +49,59 @@ fn html5_parser_preserves_paths_entities_and_implicit_structure() {
 }
 
 #[test]
+fn empty_lang_blocks_inherited_text_transform_locale() {
+    let dom = DomTree::parse(
+        r#"<!DOCTYPE html><html lang="tr">
+        <p id="inherited">I</p>
+        <p id="empty" lang="">I<span id="nested">I</span><span id="override" lang="TR">I</span></p>
+        </html>"#,
+    );
+
+    for (id, expected) in [
+        ("inherited", "ı"),
+        ("empty", "i"),
+        ("nested", "i"),
+        ("override", "ı"),
+    ] {
+        let element = dom
+            .nodes
+            .iter()
+            .find(|node| dom.attr(node.id, "id") == Some(id))
+            .expect("应存在要检查的元素");
+        let lang = dom.effective_lang(element.id);
+        assert_eq!(
+            apply_text_transform("I", TextTransform::Lowercase, lang.as_deref()),
+            expected,
+            "元素 #{id} 的小写结果"
+        );
+    }
+}
+
+#[test]
+fn turkic_case_mapping_respects_dot_context() {
+    for lang in ["tr", "tr-TR", "az", "az-Latn"] {
+        let lower = |text| apply_text_transform(text, TextTransform::Lowercase, Some(lang));
+        assert_eq!(lower("I\u{307}"), "i");
+        assert_eq!(lower("İI"), "iı");
+        // 下加点（CCC 220）可跨过，上加锐音（230）和新基字符（0）会阻断。
+        assert_eq!(lower("I\u{323}\u{307}"), "i\u{323}");
+        assert_eq!(lower("I\u{301}\u{307}"), "ı\u{301}\u{307}");
+        assert_eq!(lower("IA\u{307}"), "ıa\u{307}");
+        assert_eq!(lower("I\u{307}\u{307}"), "i\u{307}");
+        assert_eq!(
+            apply_text_transform("iı", TextTransform::Uppercase, Some(lang)),
+            "İI"
+        );
+    }
+    for lang in [None, Some("en"), Some("aze")] {
+        assert_eq!(
+            apply_text_transform("I\u{307}", TextTransform::Lowercase, lang),
+            "i\u{307}"
+        );
+    }
+}
+
+#[test]
 fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
     // Emoji 占 2 个 UTF-16 code units，后面字符偏移应为 2。
     let clusters = segment_graphemes("😀a");
@@ -192,6 +245,14 @@ fn node<'a>(dump: &'a LayoutDump, path: &str) -> &'a BoxNode {
         n.children.iter().find_map(|c| find(c, path))
     }
     find(&dump.root, path).unwrap_or_else(|| panic!("找不到节点 {path}"))
+}
+
+#[test]
+fn nested_var_fallback_preserves_width() {
+    let dump = render(include_str!("corpus/nested-var-fallback.html"));
+    assert_eq!(node(&dump, "1/0").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2").rect.width, 42.0);
 }
 
 /// 审查项 4：块容器里文本与块兄弟并列时包进匿名块盒（CSS 2 §9.2.1.1），文本不丢、占行高。

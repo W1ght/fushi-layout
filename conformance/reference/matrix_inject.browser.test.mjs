@@ -29,7 +29,7 @@ before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'fl-matrix-'));
   const launched = await launch(chrome, 30000);
   browser = launched;
-  cdp = await Cdp.connect(launched.wsUrl, 30000);
+  cdp = await Cdp.connect(launched.transport, 30000);
 });
 
 after(async () => {

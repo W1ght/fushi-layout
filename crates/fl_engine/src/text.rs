@@ -16,6 +16,7 @@ use icu_segmenter::{
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::{script, Direction as HbDirection, Feature, Language, Script, UnicodeBuffer};
 use unicode_bidi::{BidiInfo, Level};
+use unicode_ccc::{get_canonical_combining_class, CanonicalCombiningClass};
 
 use crate::fonts::{FontRegistry, LoadedFont};
 use crate::style::{Direction, LineBreak, TextTransform, WordBreak};
@@ -56,13 +57,47 @@ pub fn segment_graphemes(text: &str) -> Vec<GraphemeSlice> {
     out
 }
 
-/// 按 CSS `text-transform` 与语言（支持土耳其语 `tr` 的 `i → İ` / `I → ı`）转换单个字素簇文本。
+/// Unicode SpecialCasing 的 Before_Dot / After_I 共用同一个匹配点。
+/// 从 I 向后找第一个组合类为 0 或 230 的字符，只有它是 U+0307 时才消去该点。
+fn turkic_lowercase(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.char_indices();
+    let mut dot = None;
+    while let Some((i, ch)) = chars.next() {
+        if dot == Some(i) {
+            dot = None;
+            continue;
+        }
+        match ch {
+            'I' => {
+                dot = chars
+                    .clone()
+                    .find(|&(_, c)| {
+                        matches!(
+                            get_canonical_combining_class(c),
+                            CanonicalCombiningClass::NotReordered | CanonicalCombiningClass::Above
+                        )
+                    })
+                    .and_then(|(pos, c)| (c == '\u{0307}').then_some(pos));
+                out.push(if dot.is_some() { 'i' } else { 'ı' });
+            }
+            'İ' => out.push('i'),
+            _ => out.extend(ch.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// 按 CSS `text-transform` 与语言转换单个字素簇，含土耳其语和阿塞拜疆语的 I 映射。
 pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&str>) -> String {
-    let is_turkish = lang.is_some_and(|l| l == "tr" || l.starts_with("tr-"));
+    let is_turkic = lang.is_some_and(|tag| {
+        let primary = tag.split('-').next().unwrap_or_default();
+        primary.eq_ignore_ascii_case("tr") || primary.eq_ignore_ascii_case("az")
+    });
     match transform {
         TextTransform::None => text.to_owned(),
         TextTransform::Uppercase => {
-            if is_turkish {
+            if is_turkic {
                 let mut out = String::with_capacity(text.len());
                 for ch in text.chars() {
                     if ch == 'i' {
@@ -77,18 +112,8 @@ pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&
             }
         }
         TextTransform::Lowercase => {
-            if is_turkish {
-                let mut out = String::with_capacity(text.len());
-                for ch in text.chars() {
-                    if ch == 'I' {
-                        out.push('ı');
-                    } else if ch == 'İ' {
-                        out.push('i');
-                    } else {
-                        out.extend(ch.to_lowercase());
-                    }
-                }
-                out
+            if is_turkic {
+                turkic_lowercase(text)
             } else {
                 text.to_lowercase()
             }

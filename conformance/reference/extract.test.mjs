@@ -6,9 +6,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { PassThrough } from 'node:stream';
+
 import {
+  PipeTransport,
   assertNoBlockedRequests,
   caseIdFor,
+  createPageTarget,
+  evaluateString,
+  launch,
   navigateAndWaitLoad,
   resolveCaseId,
   unlockedFonts,
@@ -124,4 +130,104 @@ test('caseIdFor：显式 --case-root 时取相对路径，根外用例判失败�
   } finally {
     rmSync(a, { recursive: true, force: true });
   }
+});
+
+test('PipeTransport：按 NUL 切分消息，跨 chunk 拼接，多条消息同 chunk 也能拆开', async () => {
+  const toChrome = new PassThrough();
+  const fromChrome = new PassThrough();
+  const t = new PipeTransport(toChrome, fromChrome);
+  /** @type {string[]} */
+  const got = [];
+  t.addEventListener('message', (ev) => got.push(String(/** @type {MessageEvent} */ (ev).data)));
+  const big = 'x'.repeat(5 << 20); // 超过 WebSocket 路径 4 MiB 的上限
+  fromChrome.write(Buffer.from(`{"id":1,"r":"${big.slice(0, 3)}`));
+  fromChrome.write(Buffer.from(`${big.slice(3)}"}\0{"id":2}\0{"id":`));
+  fromChrome.write(Buffer.from('3}\0'));
+  await new Promise((ok) => setImmediate(ok));
+  assert.equal(got.length, 3);
+  assert.equal(JSON.parse(got[0]).r.length, big.length);
+  assert.deepEqual(got.slice(1).map((m) => JSON.parse(m).id), [2, 3]);
+  /** @type {Buffer[]} */
+  const sent = [];
+  toChrome.on('data', (d) => sent.push(d));
+  t.send('{"id":9}');
+  await new Promise((ok) => setImmediate(ok));
+  assert.equal(Buffer.concat(sent).toString(), '{"id":9}\0');
+});
+
+test('PipeTransport：UTF-8 多字节字符被 chunk 截断时不乱码', async () => {
+  const fromChrome = new PassThrough();
+  const t = new PipeTransport(new PassThrough(), fromChrome);
+  /** @type {string[]} */
+  const got = [];
+  t.addEventListener('message', (ev) => got.push(String(/** @type {MessageEvent} */ (ev).data)));
+  const bytes = Buffer.from('"漢字"\0');
+  fromChrome.write(bytes.subarray(0, 2));
+  fromChrome.write(bytes.subarray(2));
+  await new Promise((ok) => setImmediate(ok));
+  assert.deepEqual(got, ['"漢字"']);
+});
+
+/**
+ * 记录调用的假 CDP：Runtime.evaluate 在一个假的页面全局对象上执行表达式。
+ * @param {(expr: string) => any} evaluate
+ */
+function fakeCdp(evaluate) {
+  /** @type {any[]} */
+  const calls = [];
+  return {
+    calls,
+    send: async (/** @type {string} */ method, /** @type {any} */ params) => {
+      calls.push({ method, params });
+      return evaluate(params.expression);
+    },
+  };
+}
+
+test('evaluateString：默认一次取回，非字符串结果与页面异常都抛错，contextId 透传', async () => {
+  const cdp = fakeCdp(() => ({ result: { value: 'abc' } }));
+  assert.equal(await evaluateString(cdp, 's', '"abc"', { contextId: 7 }), 'abc');
+  assert.equal(cdp.calls[0].params.contextId, 7);
+  await assert.rejects(evaluateString(fakeCdp(() => ({ result: { value: 1 } })), 's', '1'), /不是字符串/);
+  await assert.rejects(
+    evaluateString(fakeCdp(() => ({ exceptionDetails: { text: 'boom' } })), 's', 'x'),
+    /页面脚本异常：boom/,
+  );
+});
+
+test('evaluateString：chunkChars（选项或兼容的数字参数）分块取回并清理页面暂存', async () => {
+  const value = 'abcdefghij';
+  for (const opt of [{ chunkChars: 4 }, 4]) {
+    const cdp = fakeCdp((expr) => {
+      const m = /\.slice\((\d+), (\d+)\)/.exec(expr);
+      if (m) return { result: { value: value.slice(Number(m[1]), Number(m[2])) } };
+      if (expr.startsWith('delete')) return { result: { value: true } };
+      return { result: { value: value.length } };
+    });
+    assert.equal(await evaluateString(cdp, 's', 'x', opt), value);
+    assert.equal(cdp.calls.filter((c) => /\.slice\(/.test(c.params.expression)).length, 3);
+    assert.match(cdp.calls.at(-1).params.expression, /^delete /);
+  }
+});
+
+test('launch：可执行文件不存在时按 spawn 的 error 事件报错，不挂起', async () => {
+  await assert.rejects(launch(join(tmpdir(), 'fl-no-such-chrome', 'chrome.exe'), 5000), /启动 Chromium 失败/);
+});
+
+test('launch：子进程提前退出时报错并清理，不挂起', async () => {
+  // 用 node 冒充浏览器：它不认识 Chromium 的参数，会立即退出。
+  await assert.rejects(launch(process.execPath, 10000), /提前退出/);
+});
+
+test('createPageTarget：每个用例单独开窗口（newWindow），避免并发时后台标签页 hidden 不出帧', async () => {
+  /** @type {Array<{ method: string, params: any }>} */
+  const calls = [];
+  const cdp = {
+    send: async (/** @type {string} */ method, /** @type {any} */ params) => {
+      calls.push({ method, params });
+      return { targetId: `t${calls.length}` };
+    },
+  };
+  assert.equal(await createPageTarget(cdp), 't1');
+  assert.deepEqual(calls, [{ method: 'Target.createTarget', params: { url: 'about:blank', newWindow: true } }]);
 });

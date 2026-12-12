@@ -39,12 +39,12 @@ cargo run -p fl_conformance -- ratchet bump conformance/ratchet.json <本次结�
 - 词典用例放 `conformance/corpus/dict/<格式>/`，只写原创内容；真实词典（受版权保护）只在本机对照，回报通过数并在 `dictionaries.toml` 的 `[[targets]]` 登记词典名。
 - 新用例放 `conformance/corpus/<类别>/<文字>/`，只用 `conformance/fonts/fonts.css` 里的锁定字体（用 `var(--fl-font-<文字>)`），不写 `serif` 等通用族——参考端遇到系统字体回退会直接判失败。
 - 失败用例先缩到最小再提交（最小复现比整本书有用）。
-- 语料必须可以按 GPL-3.0 或更宽松许可再分发；不提交受版权保护的书籍正文。
+- 语料必须可以按 MPL-2.0 或与之兼容的更宽松许可再分发；不提交受版权保护的书籍正文。
 
 ## 6. 提交
 
 - 提交信息写真实改动；与 Fushi 主仓库一致使用 Conventional Commits 前缀（`feat:` / `fix:` / `test:` / `docs:` / `chore:`）。
-- 贡献按 inbound = outbound 原则以 GPL-3.0-only 授权，不需要另签 CLA。
+- 贡献按 inbound = outbound 原则以 MPL-2.0 授权，不需要另签 CLA。
 
 ## 7. AI 代理
 
