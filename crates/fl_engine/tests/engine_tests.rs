@@ -1638,6 +1638,50 @@ fn cross_inline_shaping_preserves_kerning_and_splits_paint_items() {
     );
 }
 
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn breakable_ruby_column_splits_across_lines_with_over_overflow() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="zh-HK"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 8px; font-family: var(--fl-font-han-traditional); }
+        p { width: 16em; }
+      </style></head><body>
+      <p>常見詞彙：<ruby>早晨<rt>zou2 san4</rt></ruby>、<ruby>唔該<rt>m4 goi1</rt></ruby>、<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>。</p>
+    </body></html>"#;
+    let dump = render_html(html, &repo_root, &unit_opts("unit/breakable-ruby.html"))
+        .unwrap()
+        .layout_dump;
+    let ruby = node(&dump, "1/0/2");
+    let rt = node(&dump, "1/0/2/0");
+    let base_clusters = &ruby.texts[0].clusters;
+    assert_eq!(base_clusters.len(), 5);
+    // 前 4 字「維多利亞」在第 1 行，第 5 字「港」与句号一起折到第 2 行。
+    assert_eq!(base_clusters[0].rects[0].y, base_clusters[3].rects[0].y);
+    assert!(
+        base_clusters[4].rects[0].y > base_clusters[0].rects[0].y,
+        "多字 ruby 第 5 字应折到第 2 行：{:?}",
+        base_clusters
+    );
+    // 第 2 行因上置 <rt> 注解溢出而比纯单行高度下移 2px（24 -> 26）。
+    let line_gap = base_clusters[4].rects[0].y - base_clusters[0].rects[0].y;
+    assert_eq!(
+        line_gap,
+        base_clusters[0].rects[0].height + 2.0,
+        "第 2 行上置 <rt> 应计入 2px 注解溢出：line_gap={line_gap}"
+    );
+    // <rt> 跨行断行处的空格应产出 2 个零宽矩形（行 1 尾 + 行 2 首）。
+    let wrapped_sp = rt.texts[0]
+        .clusters
+        .iter()
+        .find(|c| c.text == " " && c.rects.len() == 2)
+        .expect("跨行拆分的 <rt> 折叠空格应产出两个零宽矩形");
+    assert_eq!(wrapped_sp.rects[0].width, 0.0);
+    assert_eq!(wrapped_sp.rects[1].width, 0.0);
+    assert!(wrapped_sp.rects[1].y > wrapped_sp.rects[0].y);
+}
+
 fn conformance_env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }

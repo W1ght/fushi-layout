@@ -121,7 +121,7 @@ enum InlinePayload {
         is_space: bool,
         is_soft_hyphen: bool,
     },
-    /// 单个 `<ruby>` 内部的一对（基文 + 可选 `<rt>`），作为原子单元参与断行与排版。
+    /// 单个 `<ruby>` 内部的一对（基文 + 可选 `<rt>`），宽于行末剩余空间时可按基文与注音同步断行拆分。
     RubyColumn {
         ruby_elem: NodeId,
         is_first_in_ruby: bool,
@@ -129,6 +129,10 @@ enum InlinePayload {
         base_items: Vec<InlineItem>,
         rt_elem: Option<NodeId>,
         rt_items: Vec<InlineItem>,
+        /// 多字注音柱断行拆分时，被裁剪在当前行 `<rt>` 末尾的折叠空格簇（行尾零宽矩形）。
+        rt_trailing_spaces: Vec<(NodeId, usize)>,
+        /// 多字注音柱断行拆分时，上一行 `<rt>` 尾随折叠空格在续行起点的零宽矩形。
+        rt_leading_spaces: Vec<(NodeId, usize)>,
     },
     /// 竖排纵中横（`text-combine-upright: all`）原子单元。
     TextCombine {
@@ -1693,9 +1697,10 @@ impl<'a> LayoutContext<'a> {
         }
         let tallest = |use_min: bool| -> f64 {
             let limit = if use_min { 0.0 } else { f64::INFINITY };
+            let mut trial_items = items.clone();
             let lines = self.compute_line_breaks(
                 container_id,
-                &items,
+                &mut trial_items,
                 &buf,
                 &container_style,
                 limit,
@@ -1704,8 +1709,8 @@ impl<'a> LayoutContext<'a> {
             );
             let mut h: f64 = 0.0;
             for line in &lines {
-                let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
-                let lh = self.measure_line_inline_size(&items[line.range.start..end], true);
+                let end = trim_trailing_spaces(&trial_items, line.range.start, line.range.end);
+                let lh = self.measure_line_inline_size(&trial_items[line.range.start..end], true);
                 h = h.max(lh);
             }
             h
@@ -2114,7 +2119,7 @@ impl<'a> LayoutContext<'a> {
         self.measure_atomics(&items, max_width);
         let lines = self.compute_line_breaks(
             container_id,
-            &items,
+            &mut items,
             &logical_buf,
             &container_style,
             max_width,
@@ -2124,7 +2129,7 @@ impl<'a> LayoutContext<'a> {
 
         let font_metrics = self.resolve_font_metrics(&container_style);
 
-        // 1. 逐行求行盒高度、基线与着重号注解溢出（对齐 Blink `ComputeAnnotationOverflow`）。
+        // 1. 逐行求行盒高度、基线与注解溢出（统一着重号与注音，对齐 Blink `ComputeAnnotationOverflow`）。
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
         let mut y = origin_y;
         let mut prev_space_under = if container_style.border_width[0] > 0.0 {
@@ -2148,7 +2153,12 @@ impl<'a> LayoutContext<'a> {
                 &container_style,
                 line.hyphen_owner,
             );
-            let annot = self.horizontal_emphasis_annotation(line_items, ext);
+            let under_rt_offset = if has_ruby {
+                self.under_ruby_offset(line_items, &mut ext)
+            } else {
+                None
+            };
+            let annot = self.horizontal_line_annotation(line_items, ext);
             let gap = annotation_line_gap(
                 prev_overflow_under,
                 prev_space_under,
@@ -2157,12 +2167,7 @@ impl<'a> LayoutContext<'a> {
             );
             y += gap;
             let baseline = y + ext.ascent;
-            let under_rt_baseline = if has_ruby {
-                self.under_ruby_offset(line_items, &mut ext)
-                    .map(|offset| baseline + offset)
-            } else {
-                None
-            };
+            let under_rt_baseline = under_rt_offset.map(|offset| baseline + offset);
             geoms.push(LineGeom {
                 baseline,
                 under_rt_baseline,
@@ -2661,9 +2666,10 @@ impl<'a> LayoutContext<'a> {
                 );
             }
             let limit = if use_min { 0.0 } else { f64::INFINITY };
+            let mut trial_items = items.clone();
             let lines = ctx.compute_line_breaks(
                 container_id,
-                &items,
+                &mut trial_items,
                 &buf,
                 &container_style,
                 limit,
@@ -2672,8 +2678,9 @@ impl<'a> LayoutContext<'a> {
             );
             let mut w: f64 = 0.0;
             for line in &lines {
-                let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
-                let mut lw = ctx.measure_line_inline_size(&items[line.range.start..end], false);
+                let end = trim_trailing_spaces(&trial_items, line.range.start, line.range.end);
+                let mut lw =
+                    ctx.measure_line_inline_size(&trial_items[line.range.start..end], false);
                 if let Some(o) = line.hyphen_owner {
                     lw += ctx.hyphen_advance(o);
                 }
@@ -2725,7 +2732,7 @@ impl<'a> LayoutContext<'a> {
 
         let lines = self.compute_line_breaks(
             container_id,
-            &items,
+            &mut items,
             &logical_buf,
             &container_style,
             max_height,
@@ -2788,9 +2795,9 @@ impl<'a> LayoutContext<'a> {
         natural_w
     }
 
-    /// 计算横排行内 `text-emphasis` 着重号的注解溢出与可用空间（对齐 Blink `ComputeAnnotationOverflow`
-    /// 与 `AdjustTextOverUnderOffsetsForEmHeight`）。
-    fn horizontal_emphasis_annotation(
+    /// 计算横排行内 `text-emphasis` 着重号与 `<ruby>` 注音的综合注解溢出与可用空间
+    /// （对齐 Blink `ComputeAnnotationOverflow` 与 `AdjustTextOverUnderOffsetsForEmHeight`）。
+    fn horizontal_line_annotation(
         &self,
         line_items: &[InlineItem],
         ext: VExtent,
@@ -2802,6 +2809,21 @@ impl<'a> LayoutContext<'a> {
         let mut has_under = false;
 
         for it in line_items {
+            if let InlinePayload::RubyColumn {
+                ruby_elem,
+                rt_elem,
+                rt_items,
+                ..
+            } = &it.payload
+            {
+                let (item_over, item_under, ruby_over, ruby_under) =
+                    self.ruby_column_annotation_bounds(*ruby_elem, *rt_elem, rt_items, ext.ascent);
+                content_over = content_over.min(item_over);
+                content_under = content_under.max(item_under);
+                has_over |= ruby_over;
+                has_under |= ruby_under;
+                continue;
+            }
             if !it.is_plain_text() || it.shaped_text.is_empty() {
                 continue;
             }
@@ -2832,6 +2854,35 @@ impl<'a> LayoutContext<'a> {
             content_under = content_under.max(item_under);
         }
         finalize_annotation_space(line_under, content_over, content_under, has_over, has_under)
+    }
+
+    /// 计算单个水平 `<ruby>` 列在行内坐标系（行顶 `0`，基线 `line_ascent`）下的上下注解边界。
+    fn ruby_column_annotation_bounds(
+        &self,
+        ruby_elem: NodeId,
+        rt_elem: Option<NodeId>,
+        rt_items: &[InlineItem],
+        line_ascent: f64,
+    ) -> (f64, f64, bool, bool) {
+        let base = self.style(ruby_elem);
+        let base_em = self.ruby_em_extent(base);
+        let mut item_over = line_ascent - base_em.ascent;
+        let mut item_under = line_ascent + base_em.descent;
+        let (mut has_over, mut has_under) = (false, false);
+        if let Some(rt) = rt_elem {
+            if !rt_items.is_empty() {
+                let rt_em = self.ruby_em_extent(self.style(rt));
+                let rt_h = rt_em.ascent + rt_em.descent;
+                if base.ruby_position == RubyPosition::Under {
+                    item_under += rt_h;
+                    has_under = true;
+                } else {
+                    item_over -= rt_h;
+                    has_over = true;
+                }
+            }
+        }
+        (item_over, item_under, has_over, has_under)
     }
 
     /// 计算竖排（`vertical-rl`）列内 `text-emphasis` 着重号的注解溢出与可用空间。
@@ -2908,7 +2959,7 @@ impl<'a> LayoutContext<'a> {
     fn compute_line_breaks(
         &self,
         container_id: NodeId,
-        items: &[InlineItem],
+        items: &mut Vec<InlineItem>,
         logical_buf: &str,
         container_style: &ComputedStyle,
         max_inline_size: f64,
@@ -2928,20 +2979,21 @@ impl<'a> LayoutContext<'a> {
             self.hyphenation_opportunities(items, logical_buf, &break_bytes)
         };
         // 断在 `idx` 之后时若需插入连字符，返回连字符的样式元素。
-        let hyphen_after = |line_start: usize, idx: usize| -> Option<NodeId> {
-            if idx + 1 >= items.len() {
-                return None;
-            }
-            if items[idx].is_soft_hyphen() {
-                return Some(items[idx].owner_elem);
-            }
-            let point = hyphen_points.get(&items[idx].buf_end)?;
-            // Blink `ShouldHyphenate`：段落最后一个词只有在它是行首词（或整段只有这一个词）时才断字。
-            if point.last_word_of_paragraph && items[line_start].buf_start < point.word_start {
-                return None;
-            }
-            Some(point.owner)
-        };
+        let hyphen_after =
+            |items: &[InlineItem], line_start: usize, idx: usize| -> Option<NodeId> {
+                if idx + 1 >= items.len() {
+                    return None;
+                }
+                if items[idx].is_soft_hyphen() {
+                    return Some(items[idx].owner_elem);
+                }
+                let point = hyphen_points.get(&items[idx].buf_end)?;
+                // Blink `ShouldHyphenate`：段落最后一个词只有在它是行首词（或整段只有这一个词）时才断字。
+                if point.last_word_of_paragraph && items[line_start].buf_start < point.word_start {
+                    return None;
+                }
+                Some(point.owner)
+            };
         let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
 
         let mut lines: Vec<LineInfo> = Vec::new();
@@ -2961,7 +3013,7 @@ impl<'a> LayoutContext<'a> {
             while idx < items.len() {
                 let next_idx = idx + 1;
                 let forced = items[idx].is_forced_break();
-                let hyphen = hyphen_after(line_start, idx);
+                let hyphen = hyphen_after(items, line_start, idx);
                 let initial_hyphen = idx == line_start
                     && container_style.word_break == WordBreak::BreakAll
                     && container_style.line_break != LineBreak::Anywhere
@@ -2989,6 +3041,21 @@ impl<'a> LayoutContext<'a> {
                     } else {
                         if best.is_none() {
                             first_overflow = Some((next_idx, hyphen));
+                        }
+                        // 对齐 Blink `LineBreaker::HandleRuby`：当行末溢出的下一项是多字 `<ruby>` 柱时，
+                        // 尝试在剩余空间内同步拆分其基文与注音，将前半段放入本行、后半段接续到下一行。
+                        let cand_idx = best.map_or(line_start, |(e, _)| e);
+                        if self.try_split_ruby_column(
+                            items,
+                            line_start,
+                            cand_idx,
+                            max_inline_size,
+                            container_style,
+                            &break_bytes,
+                            lang.as_deref(),
+                            vertical,
+                        ) {
+                            best = Some((cand_idx + 1, None));
                         }
                         break;
                     }
@@ -3036,6 +3103,212 @@ impl<'a> LayoutContext<'a> {
             line_start = end;
         }
         lines
+    }
+
+    /// 对齐 Blink `LineBreaker::HandleRuby`：当 `items[cand_idx]` 为可断行的多字 `RubyColumn` 时，
+    /// 在当前行剩余空间内分别按合法断行点截断基文与注音，将原项拆分为前后两项写回 `items`。
+    #[allow(clippy::too_many_arguments)]
+    fn try_split_ruby_column(
+        &self,
+        items: &mut Vec<InlineItem>,
+        line_start: usize,
+        cand_idx: usize,
+        max_inline_size: f64,
+        container_style: &ComputedStyle,
+        break_bytes: &BTreeSet<usize>,
+        lang: Option<&str>,
+        vertical: bool,
+    ) -> bool {
+        if !max_inline_size.is_finite() || max_inline_size <= 0.0 || cand_idx >= items.len() {
+            return false;
+        }
+        let InlinePayload::RubyColumn {
+            ruby_elem,
+            is_first_in_ruby,
+            is_last_in_ruby,
+            base_items,
+            rt_elem,
+            rt_items,
+            rt_leading_spaces,
+            ..
+        } = &items[cand_idx].payload
+        else {
+            return false;
+        };
+        if base_items.len() <= 1 && rt_items.len() <= 1 {
+            return false;
+        }
+        let prefix_w = self.measure_line_inline_size(&items[line_start..cand_idx], vertical);
+        let avail = max_inline_size - prefix_w;
+        if avail <= 0.0 {
+            return false;
+        }
+
+        let ruby_elem = *ruby_elem;
+        let is_first_in_ruby = *is_first_in_ruby;
+        let is_last_in_ruby = *is_last_in_ruby;
+        let rt_elem = *rt_elem;
+        let orig_leading = rt_leading_spaces.clone();
+
+        // 若 `<ruby>` 之后紧跟不可前置标点（如句号 `。`），不能只拆出全部基文而把标点留在下一行首。
+        let must_leave_base =
+            cand_idx + 1 < items.len() && !break_bytes.contains(&items[cand_idx].buf_end);
+        let max_base_split = if must_leave_base {
+            base_items.len().saturating_sub(1)
+        } else {
+            base_items.len()
+        };
+        let base_split = self.find_ruby_sub_break(
+            base_items,
+            max_base_split,
+            avail,
+            container_style,
+            lang,
+            vertical,
+        );
+        if base_split == 0 {
+            return false;
+        }
+
+        let (rt_split, rt_trim) = if rt_items.is_empty() {
+            (0, 0)
+        } else {
+            let rt_style = rt_elem.map_or(container_style, |id| self.style(id));
+            let rt_lang = rt_elem.and_then(|id| self.dom.effective_lang(id));
+            let s = self.find_ruby_sub_break(
+                rt_items,
+                rt_items.len(),
+                avail,
+                rt_style,
+                rt_lang.as_deref().or(lang),
+                vertical,
+            );
+            if s == 0 {
+                return false;
+            }
+            let trim = trim_trailing_spaces(rt_items, 0, s);
+            (s, trim)
+        };
+
+        if base_split >= base_items.len() && rt_split >= rt_items.len() {
+            return false;
+        }
+
+        let orig = items[cand_idx].clone();
+        let InlinePayload::RubyColumn {
+            mut base_items,
+            mut rt_items,
+            rt_trailing_spaces: orig_trailing,
+            ..
+        } = orig.payload
+        else {
+            return false;
+        };
+        let mut rt_next = rt_split;
+        while rt_next < rt_items.len() && rt_items[rt_next].is_space() {
+            rt_next += 1;
+        }
+        let wrapped_spaces: Vec<(NodeId, usize)> = rt_items[rt_trim..rt_next]
+            .iter()
+            .filter_map(|it| match it.payload {
+                InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    is_space: true,
+                    ..
+                } => Some((text_node_id, cluster_idx)),
+                _ => None,
+            })
+            .collect();
+
+        let base_rest = base_items.split_off(base_split);
+        let rt_rest = if rt_next <= rt_items.len() {
+            rt_items.split_off(rt_next)
+        } else {
+            Vec::new()
+        };
+        rt_items.truncate(rt_trim);
+
+        let part1_text: String = base_items
+            .iter()
+            .map(|it| it.shaped_text.as_str())
+            .collect();
+        let part2_text: String = base_rest.iter().map(|it| it.shaped_text.as_str()).collect();
+        let mid_byte = (orig.buf_start + part1_text.len()).min(orig.buf_end);
+
+        let part1 = InlineItem {
+            owner_elem: ruby_elem,
+            shaped_text: part1_text,
+            buf_start: orig.buf_start,
+            buf_end: mid_byte,
+            payload: InlinePayload::RubyColumn {
+                ruby_elem,
+                is_first_in_ruby,
+                is_last_in_ruby: false,
+                base_items,
+                rt_elem,
+                rt_items,
+                rt_trailing_spaces: wrapped_spaces.clone(),
+                rt_leading_spaces: orig_leading,
+            },
+        };
+        let part2 = InlineItem {
+            owner_elem: ruby_elem,
+            shaped_text: part2_text,
+            buf_start: mid_byte,
+            buf_end: orig.buf_end,
+            payload: InlinePayload::RubyColumn {
+                ruby_elem,
+                is_first_in_ruby: false,
+                is_last_in_ruby,
+                base_items: base_rest,
+                rt_elem,
+                rt_items: rt_rest,
+                rt_trailing_spaces: orig_trailing,
+                rt_leading_spaces: wrapped_spaces,
+            },
+        };
+        items[cand_idx] = part1;
+        items.insert(cand_idx + 1, part2);
+        true
+    }
+
+    /// 在 `sub_items` 中按 UAX #14 合法断行机会求不超过 `avail`（允许 1/64 px 误差）的最长前缀项数。
+    fn find_ruby_sub_break(
+        &self,
+        sub_items: &[InlineItem],
+        max_len: usize,
+        avail: f64,
+        style: &ComputedStyle,
+        lang: Option<&str>,
+        vertical: bool,
+    ) -> usize {
+        let mut text = String::new();
+        let mut byte_ends: Vec<usize> = Vec::with_capacity(sub_items.len());
+        for it in sub_items {
+            text.push_str(&it.shaped_text);
+            byte_ends.push(text.len());
+        }
+        let breaks =
+            line_break_opportunities_for_lang(&text, style.line_break, style.word_break, lang);
+        let mut best = 0;
+        for k in 1..=max_len.min(sub_items.len()) {
+            let legal = k == sub_items.len() || breaks.contains(&byte_ends[k - 1]);
+            if !legal {
+                continue;
+            }
+            let trim = trim_trailing_spaces(sub_items, 0, k);
+            let w: f64 = self
+                .shape_plain_items_advances(&sub_items[..trim], vertical)
+                .into_iter()
+                .sum();
+            if w <= avail + (1.0 / 64.0) {
+                best = k;
+            } else {
+                break;
+            }
+        }
+        best
     }
 
     /// `hyphens: auto` 的断字点：按 UAX #14 断行机会切出「词」，交给对应语言的断字器
@@ -3685,6 +3958,8 @@ impl<'a> LayoutContext<'a> {
                     base_items,
                     rt_elem,
                     rt_items,
+                    rt_trailing_spaces: Vec::new(),
+                    rt_leading_spaces: Vec::new(),
                 },
             });
         }
@@ -3872,6 +4147,7 @@ impl<'a> LayoutContext<'a> {
             base_items,
             rt_elem,
             rt_items,
+            ..
         } = &line_items[idx].payload
         else {
             return MeasuredRuby::empty();
@@ -4580,6 +4856,8 @@ impl<'a> LayoutContext<'a> {
             base_items,
             rt_elem,
             rt_items,
+            rt_trailing_spaces,
+            rt_leading_spaces,
             ..
         } = &item.payload
         else {
@@ -4647,6 +4925,16 @@ impl<'a> LayoutContext<'a> {
             };
             let rt_y = snap_layout_unit(rt_y);
             let rt_h = snap_layout_unit(rt_h);
+            for &(text_node_id, cluster_idx) in rt_leading_spaces {
+                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                    tc.rects[cluster_idx].push(Rect {
+                        x: floor_layout_unit(col_start_x),
+                        y: rt_y,
+                        width: 0.0,
+                        height: rt_h,
+                    });
+                }
+            }
             let mut rx = col_start_x;
             for (rit, &adv) in rt_items.iter().zip(m.rt_advs.iter()) {
                 if let InlinePayload::Text {
@@ -4669,9 +4957,20 @@ impl<'a> LayoutContext<'a> {
                     rx += adv;
                 }
             }
+            for &(text_node_id, cluster_idx) in rt_trailing_spaces {
+                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                    tc.rects[cluster_idx].push(Rect {
+                        x: floor_layout_unit(rx),
+                        y: rt_y,
+                        width: 0.0,
+                        height: rt_h,
+                    });
+                }
+            }
             let rt_x0 = snap_layout_unit(col_start_x);
             let rt_x1 = snap_layout_unit(col_start_x + m.col_size);
-            self.box_rects.insert(
+            record_inline_bound(
+                inline_elem_bounds,
                 *rt_id,
                 Rect {
                     x: rt_x0,

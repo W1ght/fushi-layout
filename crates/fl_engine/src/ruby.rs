@@ -29,19 +29,17 @@ pub fn distribute_ruby_space_around(
         return (natural_advances.to_vec(), 0.0);
     }
 
-    // 统计相邻字素簇之间的内部扩展机会（任意一侧为 CJK 字符或空白）。
+    // 统计相邻字素簇之间的内部扩展机会（对齐 Blink `JustificationUtils`：
+    // 空格只在自身计 1 次扩展机会，不再同时在前一字素簇后重复计入；CJK 字符在两侧计扩展机会）。
     let mut gap_after = vec![false; n];
     let mut num_gaps: usize = 0;
     for i in 0..n.saturating_sub(1) {
-        let left_cjk = cluster_texts[i]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c == ' ' || is_cjk_expansion_char(c));
-        let right_cjk = cluster_texts[i + 1]
-            .chars()
-            .next()
-            .is_some_and(|c| c == ' ' || is_cjk_expansion_char(c));
-        if left_cjk || right_cjk {
+        let left_ch = cluster_texts[i].chars().next_back();
+        let right_ch = cluster_texts[i + 1].chars().next();
+        let is_space = left_ch == Some(' ');
+        let is_cjk = left_ch.is_some_and(is_cjk_expansion_char)
+            || right_ch.is_some_and(is_cjk_expansion_char);
+        if is_space || (is_cjk && right_ch != Some(' ')) {
             gap_after[i] = true;
             num_gaps += 1;
         }
@@ -64,14 +62,16 @@ pub fn distribute_ruby_space_around(
     (out, inset)
 }
 
-/// 计算 Ruby 首尾允许探出（overhang）量，对齐 Blink `ComputeRubyOverhang`。
+/// 计算 Ruby 首尾允许探出（overhang）量，对齐 Blink `ComputeRubyOverhang` / `GetOverhang`：
+/// 上限为 `min(base_inset, floor(rt_font_size) / 2)`（Blink `ComputedPixelSize() / 2` 整数除法）。
 pub fn compute_ruby_overhang(
     base_inset: f64,
     rt_font_size: f64,
     can_overhang_start: bool,
     can_overhang_end: bool,
 ) -> (f64, f64) {
-    let limit = (base_inset.max(0.0).min(rt_font_size / 2.0) * 64.0).trunc() / 64.0;
+    let half_rt = (rt_font_size.floor() / 2.0).floor().max(0.0);
+    let limit = (base_inset.max(0.0).min(half_rt) * 64.0).trunc() / 64.0;
     let start = if can_overhang_start { limit } else { 0.0 };
     let end = if can_overhang_end { limit } else { 0.0 };
     (start, end)
@@ -287,11 +287,11 @@ mod tests {
         assert_eq!(even_inset, 206.0 / 64.0);
         assert_eq!(even_advs, vec![even_col]);
 
-        // 探出量上限亦向零截断至 1/64 px 网格。
-        let (s, e) = compute_ruby_overhang(17.0 / 64.0, 8.0, true, false);
+        // 探出量上限亦向零截断至 1/64 px 网格，且按 Blink ComputedPixelSize() / 2 取整封顶。
+        let (s, e) = compute_ruby_overhang(17.0 / 64.0 + 0.005, 8.0, true, false);
         assert_eq!((s, e), (17.0 / 64.0, 0.0));
         let (s2, e2) = compute_ruby_overhang(5.0, 7.0, true, true);
-        assert_eq!((s2, e2), (3.5, 3.5));
+        assert_eq!((s2, e2), (3.0, 3.0));
     }
 
     fn stub_metrics(line_height_normal: f64) -> FontMetrics {
@@ -337,5 +337,26 @@ mod tests {
                 "under base_fs={base_fs}"
             );
         }
+    }
+
+    #[test]
+    fn space_around_counts_single_opportunity_on_space_and_integer_overhang_cap() {
+        // "m4 goi1" 只有一个空格扩展机会：'4' 保持自然宽，仅 ' ' 获得完整 gap，首尾 'm'/'1' 各得半份 inset。
+        let texts = ["m", "4", " ", "g", "o", "i", "1"];
+        let nat = [6.5, 4.0, 1.5, 4.0, 4.0, 2.0, 4.0]; // sum = 26.0, target = 28.0 -> extra = 2.0
+        let (advs, inset) = distribute_ruby_space_around(&texts, &nat, 28.0);
+        // num_gaps = 1 -> total_units = 2 -> gap = 1.0, inset = 0.5
+        assert!((inset - 0.5).abs() < 1e-6);
+        assert!((advs[0] - 7.0).abs() < 1e-6, "m 得半份 inset");
+        assert!((advs[1] - 4.0).abs() < 1e-6, "'4' 不应被空格前重复扩展");
+        assert!((advs[2] - 2.5).abs() < 1e-6, "' ' 得完整 1 份 gap");
+        assert!((advs[6] - 4.5).abs() < 1e-6, "'1' 得半份 inset");
+
+        // Blink ComputedPixelSize() / 2 整数除法：7px 注音字号探出上限为 3px 而非 3.5px。
+        let (s, e) = compute_ruby_overhang(3.2, 7.0, true, true);
+        assert_eq!((s, e), (3.0, 3.0));
+        let (s2, e2) = compute_ruby_overhang(3.5, 8.0, false, true);
+        assert_eq!((s2, e2), (0.0, 3.5));
+>>>>>>> 51a10ec (fix(fl_engine): support breakable ruby columns, single-space ruby expansion, and over-ruby overflow)
     }
 }
