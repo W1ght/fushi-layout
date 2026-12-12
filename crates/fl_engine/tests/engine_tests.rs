@@ -285,6 +285,42 @@ fn node<'a>(dump: &'a LayoutDump, path: &str) -> &'a BoxNode {
 }
 
 #[test]
+fn max_inline_size_limits_the_content_box_before_layout() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px; font-size: 10px }
+        div { max-inline-size: 12em }
+        </style><body><div style="padding: 2px"><section style="width: 100%"></section></div>
+        <div style="width: 180px; max-inline-size: 40%"></div>
+        <div style="width: 60px"></div>
+        <div style="max-inline-size: -10px; max-inline-size: auto"></div>
+        <div style="max-inline-size: none"></div>
+        <div style="max-inline-size: 0"></div></body>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.width, 124.0);
+    assert_eq!(node(&dump, "1/0/0").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2").rect.width, 60.0);
+    assert_eq!(node(&dump, "1/3").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/4").rect.width, 200.0);
+    assert_eq!(node(&dump, "1/5").rect.width, 0.0);
+}
+
+#[test]
+fn vertical_rl_max_inline_size_limits_height() {
+    let dump = render(
+        r#"<!doctype html><style>
+        html { writing-mode: vertical-rl }
+        body { margin: 0; height: 200px }
+        div { width: 70px; height: 160px; max-inline-size: 25% }
+        </style><body><div></div></body>"#,
+    );
+    let rect = &node(&dump, "1/0").rect;
+    assert_eq!(rect.width, 70.0);
+    assert_eq!(rect.height, 50.0);
+}
+
+#[test]
 fn nested_var_fallback_preserves_width() {
     let dump = render(include_str!("corpus/nested-var-fallback.html"));
     assert_eq!(node(&dump, "1/0").rect.width, 80.0);

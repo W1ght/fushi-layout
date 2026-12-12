@@ -461,10 +461,15 @@ impl<'a> LayoutContext<'a> {
         let [_, mr, _, ml] = style.margin;
         let [_, pr, _, pl] = style.padding;
         let [_, br, _, bl] = style.border_width;
-        match style.width {
+        let width = match style.width {
             LengthOrAuto::Px(w) => w,
             LengthOrAuto::Percent(p) => containing * p / 100.0,
             LengthOrAuto::Auto => (containing - ml - mr - bl - br - pl - pr).max(0.0),
+        };
+        if style.writing_mode == WritingMode::HorizontalTb {
+            style.max_inline_size.clamp(width, containing)
+        } else {
+            width
         }
     }
 
@@ -1720,11 +1725,12 @@ impl<'a> LayoutContext<'a> {
         } else if is_root_html {
             (containing_height - bt - bb - pt - pb).max(0.0)
         } else {
-            match style.height {
+            let height = match style.height {
                 LengthOrAuto::Px(h) => h,
                 LengthOrAuto::Percent(p) => containing_height * p / 100.0,
                 LengthOrAuto::Auto => (containing_height - mt - mb - bt - bb - pt - pb).max(0.0),
-            }
+            };
+            style.max_inline_size.clamp(height, containing_height)
         };
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_y = box_y + bt + pt;
