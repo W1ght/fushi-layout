@@ -8,7 +8,7 @@
 //
 // 正确性以规范 > Chromium 为准；Fushi 只提供真实输入（设置、原生 sanitize、注入样式）。
 // 主对照（primary）是连续模式静态页：不跑阅读器脚本；只做不改结构的输入整理（static_page.mjs：
-// 标准模式、大图 class）。分页参考组（paged-reference）按阅读器装配顺序注入脚本后定格，不计入通过率。
+// 标准模式）。分页参考组（paged-reference）按阅读器装配顺序注入脚本后定格，不计入通过率。
 //
 // 用法（仓库根目录）：
 //   node conformance/hosts/reader/host.mjs prepare --codehibiki <codehibiki 检出> [--out <目录>]
@@ -61,7 +61,7 @@ import {
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
-import { htmlDocumentMode, markBlockImages, toStandardsMode } from './static_page.mjs';
+import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
@@ -124,7 +124,7 @@ function parseArgs(argv, opt, setters) {
  */
 export function assertSafeOut(out, root = repo) {
   const rel = relative(root, out);
-  if (rel.startsWith('..') || isAbsolute(rel)) return;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return;
   const relPosix = rel.split(sep).join('/');
   if (!relPosix.startsWith('conformance/out/')) {
     throw new Error(`--out 在仓库里时只能放在已 gitignore 的 conformance/out/ 之下：${relPosix || '.'}`);
@@ -412,10 +412,8 @@ function prepare(argv) {
         // 原始文档模式（Fushi 以 text/html 下发时 WebView 实际进入的模式），各组合同一份源，记一次即可。
         c.sourceMode ??= htmlDocumentMode(html);
         if (staticIds.has(pid)) {
-          // 主对照静态页：标准模式 + 大图 class（与 Fushi 生效的样式规则一致，不包 wrapper）。
-          const marked = markBlockImages(toStandardsMode(html), dirname(sv.file));
-          html = marked.html;
-          sv.blockImages = marked.images;
+          // 主对照静态页：标准模式；运行时脚本的 DOM 改写（含大图 block-img）不进主对照。
+          html = toStandardsMode(html);
         }
         writeFileSync(sv.file, html);
       }
@@ -964,23 +962,32 @@ export function classifyDiff(mism, features, refRoot) {
 
 /**
  * 引擎失败归类。fl-engine 没有结构化错误码（失败一律退出 2、stderr 是自由文本），所以不匹配报错文字：
- * 退出码 101（Rust panic）记 panic；输入里含引擎加载不了的 @font-face（诊断变体已统计）记 font-face；
- * 其余记 other。
+ * 退出码 101（Rust panic）记 panic；去掉引擎加载不了的 @font-face 后的诊断变体能让引擎跑通，才确认
+ * 是字体所致、记 font-face（只看页面里有这类 @font-face 不够：别的原因的失败也会被算进去）；其余记 other。
  * @param {number | null} status
- * @param {boolean} hasUnloadableFontFace
+ * @param {boolean} fontFaceConfirmed 诊断变体（同页去掉这类 @font-face）引擎没有报错
  * @returns {string}
  */
-export function classifyEngineError(status, hasUnloadableFontFace) {
+export function classifyEngineError(status, fontFaceConfirmed) {
   if (status === 101) return 'engine-error:panic';
-  if (hasUnloadableFontFace) return 'engine-error:font-face';
+  if (fontFaceConfirmed) return 'engine-error:font-face';
   return 'engine-error:other';
+}
+
+/**
+ * 一次比对结果是不是引擎本身报错（而不是跑通后与参考答案不一致）。
+ * @param {{ primary?: string } | undefined} r
+ * @returns {boolean}
+ */
+export function isEngineError(r) {
+  return String(r?.primary ?? '').startsWith('engine-error:');
 }
 
 /**
  * 引擎渲染 [input]，与参考端 L1（[refName].json）比对并按机制归类。
  * @param {{ engineBin: string, differ: string, hyphen: string | undefined }} tools
  * @param {import('./profiles.mjs').Profile} p
- * @param {{ caseId: string, input: string, dir: string, refName: string, featuresName: string, unloadableFontFace: boolean }} c
+ * @param {{ caseId: string, input: string, dir: string, refName: string, featuresName: string, fontFaceConfirmed: boolean }} c
  * @returns {Record<string, unknown>}
  */
 function engineVsReference(tools, p, c) {
@@ -992,7 +999,7 @@ function engineVsReference(tools, p, c) {
   if (tools.hyphen) args.push('--hyphen-data', tools.hyphen);
   const e = run(tools.engineBin, args);
   if (e.status !== 0) {
-    const kind = classifyEngineError(e.status, c.unloadableFontFace);
+    const kind = classifyEngineError(e.status, c.fontFaceConfirmed);
     return { pass: false, primary: kind, mechanisms: [kind] };
   }
   const mism = diffDumps(tools.differ, join(c.dir, `${c.refName}.json`), actual);
@@ -1050,26 +1057,28 @@ function baseline(argv) {
           res.fidelityMismatches = fidelity.length;
           res.fidelityKinds = countBy(fidelity.map((m) => m.kind));
         }
-        const unloadable = Boolean(info.diagFile);
+        // 诊断：去掉引擎加载不了的 @font-face 后的同一页（参考端同样重渲染）。先跑它：严格结果整页报错时，
+        // 要靠它跑通与否确认是不是字体所致。
+        const diag =
+          info.diagFile && (info.diagReferenceProblems ?? []).length === 0
+            ? engineVsReference(tools, p, {
+                caseId: info.caseId,
+                input: info.diagFile,
+                dir,
+                refName: 'diag',
+                featuresName: 'diag.features',
+                fontFaceConfirmed: false,
+              })
+            : undefined;
         res.strict = engineVsReference(tools, p, {
           caseId: info.caseId,
           input: info.pageFile,
           dir,
           refName: 'frozen',
           featuresName: 'features',
-          unloadableFontFace: unloadable,
+          fontFaceConfirmed: diag !== undefined && !isEngineError(diag),
         });
-        // 诊断：去掉引擎加载不了的 @font-face 后的同一页（参考端同样重渲染）。
-        if (info.diagFile && (info.diagReferenceProblems ?? []).length === 0) {
-          res.diag = engineVsReference(tools, p, {
-            caseId: info.caseId,
-            input: info.diagFile,
-            dir,
-            refName: 'diag',
-            featuresName: 'diag.features',
-            unloadableFontFace: false,
-          });
-        }
+        if (diag) res.diag = diag;
         writeJson(join(dir, 'baseline.json'), res);
         n++;
       }
@@ -1169,7 +1178,6 @@ export function buildSummary(manifest, load) {
           restored: info.restored,
           jsErrors: bucket(info.jsErrors),
           freezeNotes: info.freezeNotes?.map((/** @type {string} */ n) => (n.startsWith('scrolled:') ? 'scrolled' : n)),
-          blockImages: bucket(c.served[pid].blockImages),
           fidelity:
             group === 'paged-reference' && base.fidelityMismatches !== undefined
               ? { ok: base.fidelityMismatches === 0, mismatches: bucket(base.fidelityMismatches), kinds: bucketKinds(base.fidelityKinds) }

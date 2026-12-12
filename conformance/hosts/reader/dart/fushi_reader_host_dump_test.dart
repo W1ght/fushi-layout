@@ -12,7 +12,8 @@
 //   boot = `readerFushiEngineBoot(ReaderEngineConfig)`，config 按 `_buildReaderEngineConfig`。
 //
 // 本文件由 host.mjs 临时复制进 codehibiki/fushi/test/ 运行（需要 fushi 包的依赖与原生库），
-// 运行完即删除。任务描述从环境变量 FL_READER_JOB（JSON 文件路径）读入。
+// 运行完即删除。下面 import 的 `package:fushi/src/...` 是 Fushi 的内部 API，本仓库 CI 编译不到：
+// codehibiki 改名或改签名后这里会在 prepare 时编译失败，按报错同步即可（manifest 记有 codehibiki 提交号）。任务描述从环境变量 FL_READER_JOB（JSON 文件路径）读入。
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
