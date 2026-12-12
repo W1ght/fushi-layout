@@ -11,6 +11,10 @@
 @font-face { font-family: "FL Noto Sans Math"; src: url("files/NotoSansMath.ttf"); }
 @font-face { font-family: "FL Noto Sans Symbols 2"; src: url("files/NotoSansSymbols2.ttf"); }
 @font-face { font-family: "FL Noto Emoji"; src: url("files/NotoEmoji.ttf"); font-weight: 300 700; }
+@font-face { font-family: "FL Noto Sans Khmer"; src: url("files/NotoSansKhmer.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Lao"; src: url("files/NotoSansLao.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Myanmar"; src: url("files/NotoSansMyanmar.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Serif Tibetan"; src: url("files/NotoSerifTibetan.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Plangothic P1"; src: url("files/PlangothicP1.ttf"); }
 @font-face { font-family: "FL Ahem"; src: url("files/Ahem.ttf"); }
 
@@ -23,5 +27,9 @@
   --fl-font-han-simplified: "FL Noto Sans SC", "FL Noto Serif";
   --fl-font-han-traditional: "FL Noto Sans HK", "FL Noto Serif";
   --fl-font-hangul: "FL Noto Sans KR", "FL Noto Sans JP", "FL Noto Serif";
+  --fl-font-khmer: "FL Noto Sans Khmer", "FL Noto Serif";
+  --fl-font-lao: "FL Noto Sans Lao", "FL Noto Serif";
+  --fl-font-myanmar: "FL Noto Sans Myanmar", "FL Noto Serif";
+  --fl-font-tibetan: "FL Noto Serif Tibetan", "FL Noto Serif";
   --fl-font-ahem: "FL Ahem";
 }
