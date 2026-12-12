@@ -6,6 +6,10 @@
 //! - 双向文本使用 `unicode-bidi`（UAX #9）；
 //! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
 
+mod khmer;
+mod line_start;
+pub(crate) use line_start::joins_initial_hyphen;
+
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
@@ -20,6 +24,7 @@ use rustybuzz::ttf_parser::Tag;
 use rustybuzz::{script, Direction as HbDirection, Feature, Language, Script, UnicodeBuffer};
 use unicode_bidi::{BidiInfo, Level};
 use unicode_ccc::{get_canonical_combining_class, CanonicalCombiningClass};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::fonts::{FontRegistry, LoadedFont};
 use crate::style::{Direction, LineBreak, TextTransform, WhiteSpace, WordBreak};
@@ -36,10 +41,26 @@ pub struct GraphemeSlice {
     pub text: String,
 }
 
-/// 用 ICU4X 按 UAX #29 将 DOM 文本节点切分为扩展字素簇并计算 UTF-16 偏移。
+/// ICU4X 1.5 尚未覆盖 Unicode 17 GB9c 新增的叠写文字。遇到隐形叠加符时
+/// 用 Unicode 17 的 InCB 数据判定连写；DOM Range 与 anywhere 共用同一套边界。
+fn extended_boundaries(text: &str) -> Vec<usize> {
+    if !text.is_ascii()
+        && text.chars().any(|c| {
+            maps::indic_syllabic_category().get(c) == IndicSyllabicCategory::InvisibleStacker
+        })
+    {
+        return text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .collect();
+    }
+    GraphemeClusterSegmenter::new().segment_str(text).collect()
+}
+
+/// 按 UAX #29 将 DOM 文本节点切分为扩展字素簇并计算 UTF-16 偏移。
 pub fn segment_graphemes(text: &str) -> Vec<GraphemeSlice> {
-    let seg = GraphemeClusterSegmenter::new();
-    let boundaries: Vec<usize> = seg.segment_str(text).collect();
+    let boundaries = extended_boundaries(text);
     let mut out: Vec<GraphemeSlice> = Vec::with_capacity(boundaries.len().saturating_sub(1));
     let mut utf16_offset: u32 = 0;
 
@@ -1021,9 +1042,8 @@ const IDEOGRAPHIC_SPACE: char = '\u{3000}';
 ///   `a\u{3000}␠\u{3000}b` 断成 `a\u{3000}␠\u{3000}|b`。
 fn anywhere_line_break_opportunities(text: &str, white_space: WhiteSpace) -> BTreeSet<usize> {
     let lb_map = maps::line_break();
-    let seg = GraphemeClusterSegmenter::new();
-
-    seg.segment_str(text)
+    extended_boundaries(text)
+        .into_iter()
         .filter(|&pos| {
             if pos == 0 || pos > text.len() {
                 return false;
@@ -1095,35 +1115,6 @@ pub fn line_break_opportunities(
     word_break: WordBreak,
 ) -> BTreeSet<usize> {
     line_break_opportunities_for_lang(text, line_break, word_break, None)
-}
-
-/// 行首重新应用 UAX #14 LB20a（`^ (HY | U+2010) × AL`，Unicode 16.0 起 U+2010 归 `HH`）：
-/// break-all 允许在连字符前换行，但落在行首的连字符不能与后面的字母分离。`AL` 取 LB1 解析后的类：
-/// `AL | HL | AI | SG | XX`，以及非 `Mn`/`Mc` 的 `SA`。
-///
-/// Chromium 对「两侧都是 ASCII」的字符对走自带的 ASCII 断行表（break-all 下 `-` 与 ASCII 字母之间
-/// 可断），不经 ICU，因此这一对都是 ASCII 时不并。Chrome 160 `width: 0` 实测：`ab-cd` → `-|c`，
-/// `ab-éc` → `-é`，`аб-вг` → `-в`，`ab-§c` → `-§`，`ab-กขค` → `-ก`，`‐cd` → `‐c`，`a-1` → `-|1`，
-/// `ab-Ａc` → `-|Ａ`（ID 不属于 AL）。
-pub(crate) fn joins_initial_hyphen(first: &str, rest: &str) -> bool {
-    let lb = maps::line_break();
-    let (Some(hyphen), Some(next)) = (first.chars().next(), rest.chars().next()) else {
-        return false;
-    };
-    let is_hyphen = hyphen == '\u{2010}' || lb.get(hyphen) == UaxLb::Hyphen;
-    let next_is_al = match lb.get(next) {
-        UaxLb::Alphabetic
-        | UaxLb::HebrewLetter
-        | UaxLb::Ambiguous
-        | UaxLb::Surrogate
-        | UaxLb::Unknown => true,
-        UaxLb::ComplexContext => !matches!(
-            maps::general_category().get(next),
-            GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
-        ),
-        _ => false,
-    };
-    is_hyphen && next_is_al && !(hyphen.is_ascii() && next.is_ascii())
 }
 
 /// Chromium 在 break-all 下允许复杂文字（原始行断类 `SA`）字素簇的末尾单独换行。
@@ -1215,6 +1206,7 @@ pub fn line_break_opportunities_with_white_space(
 
     if word_break != WordBreak::BreakAll {
         thai_dictionary_breaks(text, &mut breaks);
+        khmer::dictionary_breaks(text, &mut breaks);
     }
     let units = collect_lb_units(text, profile, word_break);
     for i in 1..units.len() {
@@ -1279,7 +1271,8 @@ pub fn line_break_opportunities_with_white_space(
         }
     }
 
-    // 字母重分类不能拆开天城文连写或 emoji 序列。与排版层共用 SA 的簇内分段规则。
+    // 字母重分类不能拆开天城文连写或 emoji 序列。这里计算原始候选断点，
+    // 真实排版按 GB9c 合并叠写辅音，连写簇只在 complex_break_tail 处提供行内项边界。
     if word_break == WordBreak::BreakAll && !text.is_ascii() {
         let mut start = 0;
         for end in GraphemeClusterSegmenter::new().segment_str(text).skip(1) {
@@ -1289,6 +1282,20 @@ pub fn line_break_opportunities_with_white_space(
                 breaks.remove(&(start + offset));
             }
             start = end;
+        }
+        // 部分复杂文字的依附元音（如缅文 AA）本身就是新字素簇。连续的 SA 标记
+        // 仍属一个基字，只允许最后一个标记单独换行，不能沿字素簇边界重复拆分。
+        let sa_mark = |u: &LbUnit| {
+            u.raw_lb == UaxLb::ComplexContext
+                && matches!(
+                    u.gc,
+                    GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
+                )
+        };
+        for pair in units.windows(2) {
+            if sa_mark(&pair[0]) && sa_mark(&pair[1]) {
+                breaks.remove(&pair[0].byte_start);
+            }
         }
     }
     breaks

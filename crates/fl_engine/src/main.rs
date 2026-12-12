@@ -5,7 +5,7 @@
 //! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
 //!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>]
-//! fl-engine line-breaks [--input <cases.tsv>]
+//! fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
 //! ```
 //!
 //! `--matrix-injection` 必须与生成参考答案的提取器一致：main 的 `extract.mjs`（#22 合入后）用 `layer`（默认），
@@ -23,6 +23,8 @@ use fl_engine::style::{LineBreak, MatrixInjection, WhiteSpace, WordBreak};
 use fl_engine::text::line_break_opportunities_with_white_space;
 use fl_engine::RenderOptions;
 mod layers;
+#[path = "text/line_start.rs"]
+mod line_start;
 mod painter;
 mod scripted;
 #[cfg(all(windows, feature = "windows-skia"))]
@@ -65,7 +67,9 @@ const USAGE: &str = "用法：
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
             [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
-  fl-engine line-breaks [--input <cases.tsv>] [--with-white-space]";
+  fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
+  默认导出整段候选断点；--zero-width 依次取最早可断位置，并像实际排版一样重判行首连字符。
+  此选项只模拟行首上下文，不度量字形；完整行结构由 layout_probe.mjs 验证。";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -319,11 +323,28 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     Ok(None)
 }
 
+/// 零宽探针假设每个不可断片段都会溢出。保留最早的合法边界，再从新行起点
+/// 重判 LB20a。连字符已经和后面的字母一起排入本行时，不能再粘住整个单词。
+fn apply_zero_width_line_starts(text: &str, breaks: &mut std::collections::BTreeSet<usize>) {
+    let mut start = 0;
+    breaks.retain(|&end| {
+        let prefix = &text[start..end];
+        if line_start::joins_initial_hyphen(prefix, &text[end..])
+            && fl_engine::text::segment_graphemes(prefix).len() == 1
+        {
+            return false;
+        }
+        start = end;
+        true
+    });
+}
+
 /// 解析 `line-breaks` 子命令并按 TSV（`lang\tline-break\tword-break\ttext` 或可选
 /// `lang\tline-break\tword-break\twhite-space\ttext`）逐行输出断行标量下标。
 fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
     let mut input_path: Option<&str> = None;
     let mut has_white_space_col = false;
+    let mut zero_width = false;
     let mut i = 0;
     while i < argv.len() {
         match argv[i] {
@@ -335,6 +356,7 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
                 input_path = Some(argv[i]);
             }
             "--with-white-space" => has_white_space_col = true,
+            "--zero-width" => zero_width = true,
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("line-breaks 未知参数：{other}\n{USAGE}")),
         }
@@ -413,7 +435,10 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
             .enumerate()
             .map(|(char_idx, (byte_idx, _))| (byte_idx, char_idx))
             .collect();
-        let breaks = line_break_opportunities_with_white_space(text, lb, wb, ws, lang);
+        let mut breaks = line_break_opportunities_with_white_space(text, lb, wb, ws, lang);
+        if zero_width && wb == WordBreak::BreakAll && lb != LineBreak::Anywhere {
+            apply_zero_width_line_starts(text, &mut breaks);
+        }
         let indices: Vec<String> = breaks
             .into_iter()
             .filter(|&b| b > 0 && b < text.len())

@@ -171,16 +171,9 @@ pub(super) fn apply(
     true
 }
 
-// 设备坐标上的 8×8 Bayer 有序抖动。采用与 Skia 相同的格点次序。
-// https://github.com/google/skia/blob/main/src/opts/SkRasterPipeline_opts.h
-fn dither(x: u32, y: u32) -> f64 {
-    const QUADRANT: [[u32; 2]; 2] = [[0, 3], [2, 1]];
-    let mut rank = 0;
-    for bit in 0..3 {
-        rank = rank * 4 + QUADRANT[((y >> bit) & 1) as usize][((x >> bit) & 1) as usize];
-    }
-    (f64::from(rank) + 0.5) / 64. - 0.5
-}
+#[path = "gradient_noise.rs"]
+mod noise;
+use noise::dither;
 
 // Chromium CPU 合成器按 256 像素的光栅块绘制，块的两边各保留 1 像素采样边缘。
 // 抖动以光栅块为原点。独立重复的背景图先栅格化，抖动以图像自身为原点。

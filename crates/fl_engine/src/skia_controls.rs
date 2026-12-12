@@ -9,6 +9,14 @@ mod tiles;
 use tiles::SIDE;
 
 pub(super) fn paint(canvas: &Canvas, rect: Rect, draw: impl Fn(&Canvas)) -> Result<(), String> {
+    paint_tiles(canvas, rect, |c, _| draw(c))
+}
+
+pub(super) fn paint_tiles(
+    canvas: &Canvas,
+    rect: Rect,
+    draw: impl Fn(&Canvas, Option<[i32; 4]>),
+) -> Result<(), String> {
     let Some(clip) = canvas.device_clip_bounds() else {
         return Ok(());
     };
@@ -25,7 +33,8 @@ pub(super) fn paint(canvas: &Canvas, rect: Rect, draw: impl Fn(&Canvas)) -> Resu
         // 即使完全位于一个分块内，局部原点也会影响圆弧浮点细分。只有首块可以原地绘制。
         || (tiles::index(x1 - 1) == 0 && tiles::index(y1 - 1) == 0)
     {
-        draw(canvas);
+        let first = (canvas.save_count() == 1 && canvas.is_clip_rect()).then_some([0, 0, x1, y1]);
+        draw(canvas, first);
         return Ok(());
     }
     let info = ImageInfo::new_n32((SIDE, SIDE), AlphaType::Opaque, None);
@@ -42,7 +51,7 @@ pub(super) fn paint(canvas: &Canvas, rect: Rect, draw: impl Fn(&Canvas)) -> Resu
                 .ok_or("无法分配控件栅格块")?;
             let target = surface.canvas();
             target.translate((-x as f32, -y as f32));
-            draw(target);
+            draw(target, Some([x, y, right - x, bottom - y]));
         }
         if !canvas.write_pixels(&part, &storage[offset..], stride, (left, top)) {
             return Err("控件绘制回写像素失败".into());

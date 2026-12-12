@@ -105,3 +105,128 @@ fn unitless_line_height_rounds_font_before_multiplication() {
     assert_eq!(boxes[2].rect.height, 3. * 50.3125);
     assert_eq!(boxes[2].rect.width, 488.75);
 }
+
+/// 叠写辅音按 GB9c 合并，纵使有 Emoji 前缀也要使用 DOM 的 UTF-16 起点。
+#[test]
+fn complex_conjunct_offsets_and_anywhere_agree() {
+    use fl_engine::text::segment_graphemes;
+    let text = "😀ក្កខ្មែរ";
+    let slices = segment_graphemes(text);
+    let offsets: Vec<_> = slices
+        .iter()
+        .map(|s| (s.utf16_offset, s.text.as_str()))
+        .collect();
+    assert_eq!(offsets, [(0, "😀"), (2, "ក្ក"), (5, "ខ្មែ"), (9, "រ")]);
+    let anywhere: Vec<_> =
+        line_break_opportunities_for_lang(text, LineBreak::Anywhere, WordBreak::Normal, None)
+            .into_iter()
+            .collect();
+    assert_eq!(
+        anywhere,
+        slices
+            .iter()
+            .map(|s| s.byte_start + s.text.len())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        segment_graphemes("အင်္ဂလိပ်")
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        ["အ", "င်္ဂ", "လိ", "ပ်"]
+    );
+}
+
+/// 两种拼写在 Chromium 的精简词典中覆盖不同。不能靠字素数推断词边界。
+#[test]
+fn khmer_dictionary_resynchronizes_at_independent_letters() {
+    for mode in [WordBreak::Normal, WordBreak::KeepAll] {
+        assert_eq!(fragments("សួស្តីខ្មែរ", mode), ["សួ", "ស្តី", "ខ្មែរ"]);
+        assert_eq!(fragments("សួស្ដី", mode), ["សួស្ដី"]);
+        assert_eq!(fragments("ក្កខ្មែរ", mode), ["ក្ក", "ខ្មែរ"]);
+        assert_eq!(fragments("ការងារ", mode), ["ការងារ"]);
+    }
+}
+
+#[test]
+fn consecutive_complex_marks_across_graphemes_allow_only_a_final_split() {
+    assert_eq!(fragments("တေ", WordBreak::BreakAll), ["တ", "ေ"]);
+    assert_eq!(fragments("တော", WordBreak::BreakAll), ["တေ", "ာ"]);
+    assert_eq!(fragments("တော်", WordBreak::BreakAll), ["တော", "်"]);
+    assert_eq!(
+        fragments("ကျွန်တော်", WordBreak::BreakAll),
+        ["ကျ", "ွ", "န", "်", "တော", "်"]
+    );
+}
+
+#[test]
+fn cli_zero_width_applies_line_start_rule_without_rewriting_candidates() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let run = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fl-engine"))
+            .arg("line-breaks")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let data="he\tstrict\tbreak-all\tאב-גד\nen\tloose\tbreak-all\tre‐enter\nen\tloose\tbreak-all\tre-enter\nhe\tanywhere\tbreak-all\tאב-גד\n";
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(data.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    assert_eq!(run(&[]), "1,2,3,4\n1,2,3,4,5,6,7\n1,2,3,4,5,6,7\n1,2,3,4\n");
+    assert_eq!(
+        run(&["--zero-width"]),
+        "1,2,4\n1,2,4,5,6,7\n1,2,3,4,5,6,7\n1,2,3,4\n"
+    );
+}
+
+#[test]
+#[ignore = "需要锁定字体，见 crates/fl_engine/README.md"]
+fn hyphen_can_end_a_fitting_line_but_cannot_stand_alone_at_its_start() {
+    use fl_engine::{render_html, style::MatrixInjection, RenderOptions};
+    use std::path::Path;
+    let opts = RenderOptions {
+        case_id: "hyphen-context.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 2.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let positions = |width: f64| {
+        let html = format!(
+            r#"<!doctype html><html lang="en"><link rel="stylesheet" href="fonts.css">
+            <style>div{{width:{width}px;font-family:var(--fl-font-latin);line-break:loose;word-break:break-all}}</style>
+            <div>re‐enter</div>"#
+        );
+        let out = render_html(&html, &dir, &opts).unwrap();
+        out.layout_dump.root.children[1].children[0].texts[0]
+            .clusters
+            .iter()
+            .map(|c| c.rects[0])
+            .collect::<Vec<_>>()
+    };
+    let inline = positions(300.);
+    let prefix = inline[2].x + inline[2].width - inline[0].x;
+    let fit = positions(prefix + 0.5);
+    assert_eq!(fit[0].y, fit[2].y);
+    assert!(fit[3].y > fit[2].y);
+    let zero = positions(0.);
+    assert!(zero[2].y > zero[1].y);
+    assert_eq!(zero[2].y, zero[3].y);
+    assert!(zero[4].y > zero[3].y);
+}

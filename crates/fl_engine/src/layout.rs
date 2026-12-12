@@ -7162,6 +7162,7 @@ impl<'a> LayoutContext<'a> {
         };
         let mut paint_pen: Option<(NodeId, NodeId, f64, f64)> = None;
         let mut previous_face = None;
+        let mut previous_item: Option<usize> = None;
         let mut expanded_spaces = 0;
         for (starts_run, ends_fragment, piece) in pieces {
             if starts_run || piece.edges[0] != 0.0 || !matches!(piece.kind, PieceKind::Text { .. })
@@ -7264,6 +7265,17 @@ impl<'a> LayoutContext<'a> {
                     {
                         return false;
                     }
+                    // 字体回退本身不截断笔尖；但在 DOM 片段边界同时切换
+                    // 文字系统时，下一段整形有独立的 LayoutUnit 起点。
+                    if previous_node != paint_owner && previous_face != face {
+                        if let (Some(left), Some(&(right, _))) =
+                            (previous_item, piece.cluster_advances.first())
+                        {
+                            if crosses_script_boundary(&line_items[left], &line_items[right]) {
+                                return false;
+                            }
+                        }
+                    }
                     let a = self.style(prev);
                     let b = self.style(owner);
                     if prev == owner {
@@ -7284,6 +7296,7 @@ impl<'a> LayoutContext<'a> {
                     (piece_start_x + paint_dx, piece_start_x + paint_dx),
                     |(_, _, origin, x)| (x, origin),
                 );
+            previous_item = piece.cluster_advances.last().map(|&(li, _)| li);
             // pre-wrap 保留的行首空格是一段独立的缩进。使正文起笔与下方
             // 字素簇的片段边界一致，不能把空格的分数尾差带入后续文字。
             let mut indent = self.style(owner).white_space == WhiteSpace::PreWrap
@@ -8669,6 +8682,19 @@ impl<'a> LayoutContext<'a> {
         }
         out
     }
+}
+
+/// UAX #24 的 Common / Inherited 不自行开启新的文字系统段。
+fn crosses_script_boundary(left: &InlineItem, right: &InlineItem) -> bool {
+    use icu_properties::{maps, Script};
+    let scripts = maps::script();
+    let strong = |ch: char| {
+        let script = scripts.get(ch);
+        (!matches!(script, Script::Common | Script::Inherited | Script::Unknown)).then_some(script)
+    };
+    let before = left.shaped_text.chars().rev().find_map(strong);
+    let after = right.shaped_text.chars().find_map(strong);
+    matches!((before, after), (Some(a), Some(b)) if a != b)
 }
 
 struct StyledFontSubrun {

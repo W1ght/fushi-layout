@@ -6,6 +6,9 @@ use skia_safe::{
     gradient, Canvas, ClipOp, Color4f, FilterMode, Paint, PictureRecorder, Rect, TileMode,
 };
 
+#[path = "skia_ramp.rs"]
+mod ramp;
+
 pub(super) fn draw(
     canvas: &Canvas,
     img: &VectorImage,
@@ -135,7 +138,10 @@ pub(super) fn draw(
         (clip.width * dpr) as f32,
         (clip.height * dpr) as f32,
     );
-    super::super::skia_controls::paint(canvas, limits, |c| {
+    let sampler = ramp::Sampler::new(rect, dpr, &colors, &stops, repeat);
+    super::super::skia_controls::paint_tiles(canvas, limits, |c, region| {
+        let exact = region.and_then(|r| sampler.as_ref()?.paint(r, expanded));
+        let paint = exact.as_ref().unwrap_or(&paint);
         let save = c.save();
         c.scale((dpr as f32, dpr as f32));
         if rx > 0. && ry > 0. {
@@ -166,10 +172,10 @@ pub(super) fn draw(
                     rect.width as f32,
                     rect.height as f32,
                 ),
-                &paint,
+                paint,
             );
         } else {
-            c.draw_paint(&paint);
+            c.draw_paint(paint);
         }
         c.restore_to_count(save);
     })?;

@@ -22,6 +22,10 @@ function run(cmd, args) {
 
 const cases = {
   gradient: 'background:linear-gradient(to bottom,#fff,#abc)',
+  // 半像素原点、跨分块的渐变以及被面积上限缩小后再采样的重复纹理。
+  'gradient-tall': 'height:473px;background:linear-gradient(white,#f8fafc)',
+  'gradient-repeat': 'height:469.25px;background:linear-gradient(white,#f5f8fc)',
+  'gradient-downsample': 'width:1061px;height:559.25px;background:linear-gradient(#f0f7ff,#eff3f5)',
   'gradient-clip': 'border:0;background:linear-gradient(#445599,#ffda60)',
   split: 'border-left:4px solid #c64f28',
   rotated: 'border-bottom:4px solid #925fc3',

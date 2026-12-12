@@ -325,6 +325,7 @@ dependencies = [
  "tiny-skia",
  "unicode-bidi",
  "unicode-ccc",
+ "unicode-segmentation",
 ]
 
 [[package]]
