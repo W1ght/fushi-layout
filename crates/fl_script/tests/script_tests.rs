@@ -2143,3 +2143,122 @@ fn chunked_native_loops_results_unchanged() {
         assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
     }
 }
+
+// ---------- 正则回溯、数组复制、直线代码、类型化数组排序（PATCHES.md P7） ----------
+
+/// `lre_exec` 每次调用都把自己的中断计数复位为 1 万：每个匹配回溯不到 1 万步时永不询问，
+/// 全局替换 / `match` 一次调用里的上万次匹配合起来就是秒级（复审实测单次 1.5 s）。
+#[test]
+fn regexp_steps_are_charged_across_matches() {
+    let setup = "var re = /(?:(a|a)+c)?a*b/g; var t = ('a'.repeat(10) + 'b').repeat(20000);";
+    assert_loops_interrupted_in_engine(&[
+        (setup, "t.replace(re, '')"),
+        (setup, "t.replace(re, 'x')"),
+        (setup, "t.match(re)"),
+    ]);
+}
+
+/// 不改原数组的复制方法与 `Object.getOwnPropertyDescriptors` 在 C 里按长度循环，没有轮询点。
+#[test]
+fn array_copy_methods_are_interrupted_in_engine() {
+    let setup = "var a = new Array(1 << 18).fill(1);";
+    assert_loops_interrupted_in_engine(&[
+        (setup, "a.toReversed()"),
+        (setup, "a.with(0, 2)"),
+        (setup, "a.toSpliced(0, 1)"),
+        (
+            "var a = new Array(3e4).fill(1);",
+            "Object.getOwnPropertyDescriptors(a)",
+        ),
+    ]);
+}
+
+/// 直线代码没有回跳：巨大的函数体、对象字面量、字面量多参数调用每次调用只算一个轮询点。
+#[test]
+fn straight_line_code_is_interrupted_in_engine() {
+    assert_loops_interrupted_in_engine(&[
+        (
+            "var f = eval('(function () { var x = 0;' + 'x = x + 1;'.repeat(1e5) + 'return x; })');",
+            "f()",
+        ),
+        (
+            "var f = eval('(function () { return {' + \
+             Array.from({length: 30000}, (_, i) => 'p' + i + ': 1').join(',') + '}; })');",
+            "f()",
+        ),
+        (
+            "var f = eval('(function () { return Math.max(' + '1,'.repeat(60000) + '1); })');",
+            "f()",
+        ),
+    ]);
+}
+
+/// 类型化数组无比较器排序（`rqsort` 没有轮询点，单次 4000 万元素约 1 s）与 `JSON.stringify`。
+#[test]
+fn typed_array_sort_and_json_are_interrupted_in_engine() {
+    assert_loops_interrupted_in_engine(&[
+        (
+            "var t = new Uint8Array(4e7), b = new Uint8Array(65536); \
+             for (var i = 0; i < 65536; i++) b[i] = (i * 2654435761) >>> 24; \
+             for (var o = 0; o + 65536 <= t.length; o += 65536) t.set(b, o);",
+            "t.sort()",
+        ),
+        ("var a = new Array(1e6).fill(1.5);", "JSON.stringify(a)"),
+    ]);
+}
+
+/// 计费不改变结果：正则全局替换 / 匹配、复制方法、长函数与多参数调用、类型化数组排序、JSON。
+#[test]
+fn p7_charged_paths_results_unchanged() {
+    let mut sess = body_session();
+    let checks = [
+        (
+            "var re = /(?:(a|a)+c)?a*b/g; var t = ('aab').repeat(5000); \
+             [t.replace(re, '').length, t.replace(re, 'x').length, t.match(re).length, \
+              t.split(/b/).length].join()",
+            "0,5000,5000,5001",
+        ),
+        (
+            "var a = []; for (var i = 0; i < 10000; i++) a.push(i); \
+             var r = a.toReversed(), w = a.with(5000, -1), s = a.toSpliced(1, 9998); \
+             [r[0], r[9999], w[5000], w[5001], s.join()].join()",
+            "9999,0,-1,5001,0,9999",
+        ),
+        (
+            "var d = Object.getOwnPropertyDescriptors(new Array(5000).fill(7)); \
+             [Object.keys(d).length, d[4999].value, d.length.value].join()",
+            "5001,7,5000",
+        ),
+        (
+            "var f = eval('(function () { var x = 0;' + 'x = x + 1;'.repeat(3000) + 'return x; })'); \
+             var g = eval('(function () { return Math.max(' + '1,'.repeat(5000) + '2); })'); \
+             [f(), g(), Math.min.apply(null, new Array(5000).fill(3))].join()",
+            "3000,2,3",
+        ),
+        (
+            "var t = new Int16Array(20000); for (var i = 0; i < t.length; i++) t[i] = (i * 7919) % 20011 - 10000; \
+             t.sort(); var ok = true; for (var i = 1; i < t.length; i++) if (t[i - 1] > t[i]) ok = false; \
+             var u = new Float64Array([3, NaN, -0, 0, -1]).sort(); [ok, t[0], t[19999], Array.from(u).join(' ')].join()",
+            "true,-10000,10010,-1 0 0 3 NaN",
+        ),
+        (
+            "var a = new Int8Array(10000), b = new Uint16Array(10000), c = new Uint8ClampedArray(10000), \
+             d = new Int16Array(9000); \
+             for (var i = 0; i < 10000; i++) { a[i] = i * 37; b[i] = i * 7919; c[i] = i * 13; } \
+             for (var i = 0; i < 9000; i++) d[i] = i * 7919; \
+             a.sort(); b.sort(); c.sort(); d.sort(); \
+             function ok(t) { for (var i = 1; i < t.length; i++) if (t[i - 1] > t[i]) return false; return true; } \
+             [ok(a), ok(b), ok(c), ok(d), a[0], a[9999], b[0], b[9999], c[5000], d[0], d[8999], \
+              a.reduce((x, y) => x + y, 0), d.reduce((x, y) => x + y, 0)].join()",
+            "true,true,true,true,-128,127,0,65530,255,-32766,32765,-4904,-36428",
+        ),
+        (
+            "var o = {a: [1, 2, {b: 'x'}], c: new Array(5000).fill(null)}; \
+             var s = JSON.stringify(o); [s.length, JSON.stringify(JSON.parse(s)) === s].join()",
+            "25027,true",
+        ),
+    ];
+    for (code, want) in checks {
+        assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
+    }
+}

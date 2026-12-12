@@ -523,6 +523,11 @@ static inline void js_charge_deferred(JSContext *ctx, int64_t bytes)
 /* fushi-layout patch (PATCHES.md P6) */
 #define JS_CHARGE_W_CHAR   16  /* per-character transcoding (URI, escape) */
 #define JS_CHARGE_CHUNK    4096 /* loop iterations between two eager charges */
+/* fushi-layout patch (PATCHES.md P7) */
+#define JS_CHARGE_W_CMP    16  /* typed array sort, per numeric comparison */
+#define JS_CHARGE_W_ARG    16  /* per call argument (copy + native loop) */
+/* bytecode functions at least this long are charged on entry */
+#define JS_CHARGE_BIG_FUNCTION 4096
 
 typedef union JSFloat64Union {
     double d;
@@ -8342,9 +8347,6 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     *ptab = NULL;
     *plen = 0;
 
-    /* fushi-layout patch (PATCHES.md P5): O(property count) */
-    js_charge_deferred(ctx, (int64_t)p->shape->prop_count * JS_CHARGE_W_ELEM);
-
     /* compute the number of returned properties */
     num_keys_count = 0;
     str_keys_count = 0;
@@ -8429,6 +8431,10 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     /* fill them */
 
     atom_count = num_keys_count + str_keys_count + sym_keys_count + exotic_keys_count;
+    /* fushi-layout patch (PATCHES.md P5, P7): O(shape properties + returned
+       keys); the keys include the elements of fast arrays and strings */
+    js_charge_deferred(ctx, ((int64_t)p->shape->prop_count + atom_count) *
+                       JS_CHARGE_W_ELEM);
     /* avoid allocating 0 bytes */
     tab_atom = js_malloc(ctx, sizeof(tab_atom[0]) * max_int(atom_count, 1));
     if (!tab_atom) {
@@ -16013,7 +16019,10 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     return 0;
 
 exception:
-    JS_IteratorClose(ctx, enumobj, true);
+    /* fushi-layout patch (PATCHES.md P7): like the interpreter, do not run
+       a user defined return() after an uncatchable error (interrupt) */
+    if (!JS_IsUncatchableError(ctx->rt->current_exception))
+        JS_IteratorClose(ctx, enumobj, true);
     JS_FreeValue(ctx, enumobj);
     JS_FreeValue(ctx, method);
     return -1;
@@ -16625,6 +16634,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
     if (js_poll_interrupts(caller_ctx))
         return JS_EXCEPTION;
+    /* fushi-layout patch (PATCHES.md P7): copying the arguments and native
+       callees that loop over them (Math.max(...), f.apply(), bound
+       functions) are O(argc) without a poll point */
+    if (unlikely(argc >= JS_CHARGE_BYTES_PER_TICK))
+        js_charge_deferred(caller_ctx, (int64_t)argc * JS_CHARGE_W_ARG);
     if (unlikely(JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)) {
         if (flags & JS_CALL_FLAG_GENERATOR) {
             JSAsyncFunctionState *s = JS_VALUE_GET_PTR(func_obj);
@@ -16663,6 +16677,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                          argv, flags);
     }
     b = p->u.func.function_bytecode;
+    /* fushi-layout patch (PATCHES.md P7): straight-line code (huge
+       function bodies, object / array literals, calls with literal
+       arguments) has no poll point; charge the bytecode length of big
+       functions on entry (an upper bound of the work done without a
+       backward jump) */
+    if (unlikely(b->byte_code_len >= JS_CHARGE_BIG_FUNCTION))
+        js_charge_deferred(caller_ctx, b->byte_code_len);
 
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;
@@ -38452,9 +38473,15 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
     r = JS_NewObject(ctx);
     if (JS_IsException(r))
         goto exception;
+    int chk = JS_CHARGE_CHUNK;
     for(i = 0; i < len; i++) {
         JSValue atomValue, desc;
         JSValueConst args[2];
+
+        /* fushi-layout patch (PATCHES.md P7): no poll point here */
+        if (unlikely((int64_t)i >= chk) &&
+            (chk = js_charge_chunk(ctx, i, JS_CHARGE_W_ELEM)) < 0)
+            goto exception;
 
         atomValue = JS_AtomToValue(ctx, props[i].atom);
         if (JS_IsException(atomValue))
@@ -39417,9 +39444,6 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
                            JS_MAX_LOCAL_VARS);
         return NULL;
     }
-    /* fushi-layout patch (PATCHES.md P6): the callee may also loop over
-       all the arguments without a poll point (Math.max etc.) */
-    js_charge_deferred(ctx, (int64_t)len * JS_CHARGE_W_ELEM);
     /* avoid allocating 0 bytes */
     tab = js_mallocz(ctx, sizeof(tab[0]) * max_uint32(1, len));
     if (!tab)
@@ -40259,6 +40283,8 @@ static JSValue js_array_with(JSContext *ctx, JSValueConst this_val,
 
     i = 0;
     pval = p->u.array.u.values;
+    /* fushi-layout patch (PATCHES.md P7): O(len), no poll point */
+    js_charge_deferred(ctx, len * JS_CHARGE_W_ELEM);
     if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
         for (; i < idx; i++, pval++)
             *pval = js_dup(arrp[i]);
@@ -41176,6 +41202,8 @@ static JSValue js_array_toReversed(JSContext *ctx, JSValueConst this_val,
 
         i = len - 1;
         pval = p->u.array.u.values;
+        /* fushi-layout patch (PATCHES.md P7): O(len), no poll point */
+        js_charge_deferred(ctx, len * JS_CHARGE_W_ELEM);
         if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
             for (; i >= 0; i--, pval++)
                 *pval = js_dup(arrp[i]);
@@ -41368,6 +41396,8 @@ static JSValue js_array_toSpliced(JSContext *ctx, JSValueConst this_val,
     p->u.array.count = newlen;
     pval = &p->u.array.u.values[0];
     last = &p->u.array.u.values[newlen];
+    /* fushi-layout patch (PATCHES.md P7): O(len), no poll point */
+    js_charge_deferred(ctx, (len + add) * JS_CHARGE_W_ELEM);
 
     if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
         for (i = 0; i < start; i++, pval++)
@@ -46135,6 +46165,13 @@ int lre_check_timeout(void *opaque)
             rt->interrupt_handler(rt, rt->interrupt_opaque));
 }
 
+/* fushi-layout patch (PATCHES.md P7): one regexp step = one poll point */
+void lre_charge_steps(void *opaque, int steps)
+{
+    JSContext *ctx = opaque;
+    js_charge_deferred(ctx, (int64_t)steps * JS_CHARGE_BYTES_PER_TICK);
+}
+
 void *lre_realloc(void *opaque, void *ptr, size_t size)
 {
     JSContext *ctx = opaque;
@@ -47565,6 +47602,7 @@ typedef struct JSONStringifyContext {
     JSValue gap;
     JSValue empty;
     StringBuffer *b;
+    int charge_count; /* fushi-layout patch (PATCHES.md P7) */
 } JSONStringifyContext;
 
 static JSValue JS_ToQuotedStringFree(JSContext *ctx, JSValue val) {
@@ -47648,6 +47686,13 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
     if (js_check_stack_overflow(ctx->rt, 0)) {
         JS_ThrowStackOverflow(ctx);
         goto exception;
+    }
+    /* fushi-layout patch (PATCHES.md P7): the serialization loops have no
+       poll point; charge once per JS_CHARGE_CHUNK values (all levels) */
+    if (unlikely(++jsc->charge_count >= JS_CHARGE_CHUNK)) {
+        jsc->charge_count = 0;
+        if (js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_ELEM))
+            goto exception;
     }
 
     if (JS_IsObject(val)) {
@@ -47830,6 +47875,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     jsc->property_list = JS_UNDEFINED;
     jsc->gap = JS_UNDEFINED;
     jsc->b = &b_s;
+    jsc->charge_count = 0;
     jsc->empty = js_empty_string(ctx->rt);
     ret = JS_UNDEFINED;
     wrapper = JS_UNDEFINED;
@@ -56284,6 +56330,74 @@ struct TA_sort_context {
     int elt_size;
 };
 
+/* fushi-layout patch (PATCHES.md P7): rqsort() has no poll point; charge
+   each partitioning pass eagerly and stop the sort when interrupted (the
+   array is left partially sorted, the caller returns the exception) */
+static int js_TA_sort_progress(void *opaque, size_t n)
+{
+    struct TA_sort_context *psc = opaque;
+    if (js_charge_eager(psc->ctx, (int64_t)n * JS_CHARGE_W_CMP)) {
+        psc->exception = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* fushi-layout patch (PATCHES.md P7): 8 and 16 bit integer arrays without a
+   comparator are sorted by counting (same result: equal integers are
+   indistinguishable), in chunks of JS_CHARGE_CHUNK elements with an eager
+   charge per chunk. Linear and interruptible, instead of an
+   uninterruptible rqsort(). 'bits' is 8 or 16; signed values are biased so
+   that the bucket order is the numeric order. Return -1 on exception. */
+static int js_TA_counting_sort(JSContext *ctx, JSObject *p, int len,
+                               int bits, bool is_signed)
+{
+    uint32_t nb = 1u << bits, bias = is_signed ? nb >> 1 : 0;
+    uint32_t *cnt, b, k;
+    int i, end;
+
+    cnt = js_mallocz(ctx, sizeof(cnt[0]) * nb);
+    if (!cnt)
+        return -1;
+    for (i = 0; i < len;) {
+        if (i > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CMP))
+            goto fail;
+        end = min_int(len, i + JS_CHARGE_CHUNK);
+        if (bits == 8) {
+            for (; i < end; i++)
+                cnt[(uint8_t)(p->u.array.u.uint8_ptr[i] + bias)]++;
+        } else {
+            for (; i < end; i++)
+                cnt[(uint16_t)(p->u.array.u.uint16_ptr[i] + bias)]++;
+        }
+    }
+    i = 0;
+    for (b = 0; b < nb; b++) {
+        for (k = cnt[b]; k > 0;) {
+            uint32_t n = min_uint32(k, JS_CHARGE_CHUNK);
+            if (i > 0 &&
+                js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CMP))
+                goto fail;
+            if (bits == 8) {
+                memset(p->u.array.u.uint8_ptr + i, (uint8_t)(b - bias), n);
+            } else {
+                uint16_t v = (uint16_t)(b - bias);
+                uint32_t j;
+                for (j = 0; j < n; j++)
+                    p->u.array.u.uint16_ptr[i + j] = v;
+            }
+            i += n;
+            k -= n;
+        }
+    }
+    js_free(ctx, cnt);
+    return 0;
+ fail:
+    js_free(ctx, cnt);
+    return -1;
+}
+
 static int js_TA_cmp_generic(const void *a, const void *b, void *opaque) {
     struct TA_sort_context *psc = opaque;
     JSContext *ctx = psc->ctx;
@@ -56470,8 +56584,17 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
             js_free(ctx, array_tmp);
         done:
             js_free(ctx, array_idx);
+        } else if (p->class_id >= JS_CLASS_UINT8C_ARRAY &&
+                   p->class_id <= JS_CLASS_UINT16_ARRAY) {
+            /* fushi-layout patch (PATCHES.md P7) */
+            if (js_TA_counting_sort(ctx, p, len, elt_size * 8,
+                                    p->class_id == JS_CLASS_INT8_ARRAY ||
+                                    p->class_id == JS_CLASS_INT16_ARRAY))
+                return JS_EXCEPTION;
         } else {
-            rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
+            /* fushi-layout patch (PATCHES.md P7) */
+            rqsort_progress(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc,
+                            js_TA_sort_progress);
             if (tsc.exception)
                 return JS_EXCEPTION;
         }

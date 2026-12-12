@@ -2522,6 +2522,10 @@ int lre_exec(uint8_t **capture,
     ret = lre_exec_backtrack(s, capture, stack_buf, 0, bc_buf + RE_HEADER_LEN,
                              cbuf + (cindex << cbuf_type), false);
     lre_realloc(s->opaque, s->state_stack, 0);
+    /* fushi-layout patch (PATCHES.md P7): report the steps executed since
+       the last lre_check_timeout() call; otherwise every call restarts at
+       INTERRUPT_COUNTER_INIT and short matches never reach a check */
+    lre_charge_steps(s->opaque, INTERRUPT_COUNTER_INIT - s->interrupt_counter);
     return ret;
 }
 
@@ -2625,6 +2629,10 @@ void lre_byte_swap(uint8_t *buf, size_t len, bool is_byte_swapped)
 bool lre_check_stack_overflow(void *opaque, size_t alloca_size)
 {
     return false;
+}
+
+void lre_charge_steps(void *opaque, int steps)
+{
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)

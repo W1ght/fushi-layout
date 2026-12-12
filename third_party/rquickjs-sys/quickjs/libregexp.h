@@ -65,6 +65,10 @@ void lre_byte_swap(uint8_t *buf, size_t len, bool is_byte_swapped);
 bool lre_check_stack_overflow(void *opaque, size_t alloca_size);
 /* must be provided by the user, return non zero if time out */
 int lre_check_timeout(void *opaque);
+/* fushi-layout patch (PATCHES.md P7): must be provided by the user, called
+   by lre_exec() with the number of steps executed since the last
+   lre_check_timeout() call */
+void lre_charge_steps(void *opaque, int steps);
 void *lre_realloc(void *opaque, void *ptr, size_t size);
 
 /* JS identifier test */
