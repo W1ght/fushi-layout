@@ -6,6 +6,8 @@ use resvg::usvg;
 use skia_safe::{paint, Canvas, Matrix, Paint, PathBuilder, PathFillType, Rect};
 use tiny_skia::PathSegment;
 
+#[path = "skia_svg_color.rs"]
+mod filter_color;
 #[path = "skia_svg_gradient.rs"]
 mod skia_gradient;
 #[path = "skia_pattern.rs"]
@@ -14,9 +16,14 @@ pub(super) use skia_pattern::Cache as PatternCache;
 
 /// 先检查整棵树，不支持的图片整体走原有渲染，不允许只画一部分。
 fn supported(group: &usvg::Group) -> bool {
-    !group.should_isolate()
+    supported_at(group, 0)
+}
+
+fn supported_at(group: &usvg::Group, depth: usize) -> bool {
+    let isolated = group.should_isolate();
+    (!isolated || (depth < 4 && filter_color::paint(group).is_some()))
         && group.children().iter().all(|node| match node {
-            usvg::Node::Group(g) => supported(g),
+            usvg::Node::Group(g) => supported_at(g, depth + usize::from(isolated)),
             usvg::Node::Path(p) => {
                 p.fill()
                     .is_none_or(|f| matches!(f.paint(), usvg::Paint::Color(_)))
@@ -125,12 +132,23 @@ fn draw_path(canvas: &Canvas, path: &usvg::Path, img: &VectorImage) {
 }
 
 fn draw_group(canvas: &Canvas, group: &usvg::Group, img: &VectorImage) {
+    let layer = filter_color::paint(group).map(|paint| {
+        let bounds = group.abs_stroke_bounding_box();
+        let clip = Rect::from_xywh(bounds.x(), bounds.y(), bounds.width(), bounds.height());
+        let rec = skia_safe::canvas::SaveLayerRec::default()
+            .bounds(&clip)
+            .paint(&paint);
+        canvas.save_layer(&rec)
+    });
     for node in group.children() {
         match node {
             usvg::Node::Group(g) => draw_group(canvas, g, img),
             usvg::Node::Path(p) if p.is_visible() => draw_path(canvas, p, img),
             _ => {}
         }
+    }
+    if let Some(saved) = layer {
+        canvas.restore_to_count(saved);
     }
 }
 

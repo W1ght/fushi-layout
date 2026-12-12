@@ -72,7 +72,7 @@ const FONT_HREFS = ['fonts.css', 'supplemental.css'].map((file) =>
   pathToFileURL(join(repo, 'conformance', 'fonts', file)).href,
 );
 
-/** 日中韩、拉丁、阿拉伯、泰文之后补表情、数学、符号和扩展 B，最后是 popup.css 内嵌的图标字体。 */
+/** 日中韩、拉丁、阿拉伯、泰文之后补表情、数学、符号和扩展 B–F/I，最后是 popup.css 内嵌的图标字体。 */
 const LOCKED_STACK =
   '"FL Noto Sans JP", "FL Noto Sans SC", "FL Noto Sans HK", "FL Noto Sans KR", "FL Noto Naskh Arabic", "FL Noto Sans Thai", "FL Noto Serif", var(--fl-font-supplemental), "Hibiki Symbols"';
 

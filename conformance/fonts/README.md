@@ -8,7 +8,7 @@
 | 2 | [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/blob/f3ae03f5e9b3b8516fa151f7168159ca1a3e7515/fonts/LICENSE) | 显式要求表情呈现的变体序列，如 ❤️（U+2764 U+FE0F）。使用不带 SVG 副本的 COLRv1 版 |
 | 3 | [Noto Sans Math](https://github.com/google/fonts/blob/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notosansmath/OFL.txt) | 数学字符与词典列表标记 ⧉（U+29C9） |
 | 4 | [Noto Sans Symbols 2](https://github.com/google/fonts/blob/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notosanssymbols2/OFL.txt) | 其他符号，如盲文 |
-| 5 | [Plangothic P1](https://github.com/Losketch/Plangothic-Project/blob/V2.9.5795/LICENSE-OFL.txt) | 只允许 U+20000–2A6DF（扩展 B 全部 42,720 个码位），防止字体中的私用区字形遮住图标 |
+| 5 | [Plangothic P1](https://github.com/Losketch/Plangothic-Project/blob/V2.9.5795/LICENSE-OFL.txt) | 在 U+20000–2EE5F 范围内覆盖扩展 B–F/I 的 60,972 个码位（含扩展 B 全部 42,720 个码位），防止字体中的私用区字形遮住图标 |
 
 以上文件均按 SIL OFL 1.1 发布。下载文件留在已忽略的 files/ 目录，重分发时保留相应版权与许可文本。
 

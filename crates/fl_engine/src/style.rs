@@ -36,6 +36,8 @@ mod position_style;
 mod quirks;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
+#[path = "svg_color.rs"]
+pub(crate) mod svg_color;
 pub use effects::{inset_radii, Overflow};
 pub use position_style::Position;
 
@@ -481,6 +483,7 @@ pub struct ComputedStyle {
     pub order: i32,
     pub opacity: f64,
     pub(crate) shadows: Vec<shadow::Shadow>,
+    pub(crate) color_filters: Vec<svg_color::Matrix>,
     pub border_radius: [[LengthPercentage; 2]; 4],
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
@@ -593,6 +596,7 @@ impl ComputedStyle {
             order: 0,
             opacity: 1.0,
             shadows: Vec::new(),
+            color_filters: Vec::new(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
@@ -707,6 +711,7 @@ impl ComputedStyle {
             order: 0,
             opacity: 1.0,
             shadows: Vec::new(),
+            color_filters: Vec::new(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
@@ -1664,6 +1669,7 @@ fn apply_declaration(
         || columns::apply(style, parent, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
+        || svg_color::apply(style, parent, key, val)
         || shadow::apply(style, parent, key, val, ctx)
         || apply_transform_declaration(style, key, val, ctx)
 }
@@ -3990,55 +3996,9 @@ fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
     base_dir.join(decoded)
 }
 
-/// 剥除 CSS `/* ... */` 注释（跳过引号字符串内部，避免误删 `data:` URL 或 `content` 中的内容）。
-fn strip_css_comments(css: &str) -> String {
-    let bytes = css.as_bytes();
-    let mut out = String::with_capacity(css.len());
-    let mut i: usize = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push('\\');
-                i += 1;
-                let ch = css[i..].chars().next().expect("UTF-8 边界");
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            let ch = css[i..].chars().next().expect("UTF-8 边界");
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            out.push(char::from(b));
-            i += 1;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                i += 2;
-            } else {
-                break;
-            }
-            continue;
-        }
-        let ch = css[i..].chars().next().expect("UTF-8 边界");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
+#[path = "css_comments.rs"]
+mod css_comments;
+use css_comments::strip_css_comments;
 
 /// 在引号、圆括号、方括号外部查找目标 ASCII 字节的首次出现位置。
 fn find_top_level_byte(s: &str, target: u8) -> Option<usize> {

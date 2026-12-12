@@ -91,7 +91,7 @@ test('诊断不应删除首项失败但后备字体存在的规则', () => {
   }
 });
 
-test('引用公共锁定字体，保持扩展 B 限定，路径相对当前文档', () => {
+test('引用公共锁定字体，保留扩展 B–F/I 的码位限定，路径相对当前文档', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fl-reader-stack-'));
   try {
     const fonts = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
@@ -100,7 +100,7 @@ test('引用公共锁定字体，保持扩展 B 限定，路径相对当前文�
     const css = lockedFontFaces(dir, book, join(book, 'EPUB'));
     assert.match(css, /url\("\.\.\/__fl_fonts\/NotoSerif\.ttf"\)/);
     assert.doesNotMatch(css, /url\("files\/|FL Ahem/);
-    assert.match(css, /unicode-range:\s*U\+20000-2A6DF/);
+    assert.match(css, /unicode-range:\s*U\+20000-2A6DF, U\+2A700-2B73F, U\+2B740-2B81E, U\+2B820-2CEAD, U\+2CEB0-2EBE0, U\+2EBF0-2EE5D;/);
     for (const family of supplementalFamilies) assert.ok(css.includes('"' + family + '"'));
     assert.equal(lockStack('th-TH')[0], 'FL Noto Sans Thai');
     assert.equal(lockStack('ar')[0], 'FL Noto Naskh Arabic');

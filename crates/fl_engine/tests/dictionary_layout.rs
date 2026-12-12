@@ -155,3 +155,25 @@ fn collapsed_space_ends_a_segment_before_punctuation() {
         line_break_opportunities_for_lang("path/to", LineBreak::Normal, WordBreak::Normal, None);
     assert!(!path.contains(&4));
 }
+
+#[test]
+fn folded_spaces_at_wrap_follow_the_next_fragment_in_the_same_node() {
+    let body = render(
+        "div{width:36px}",
+        "<div>AA    <span>BB</span></div><div>AA    BB</div><div>AA    <br>BB</div>",
+    );
+    let [split, same, forced] = body.children.as_slice() else {
+        panic!()
+    };
+    let spaces = &split.texts[0].clusters[2..6];
+    assert_eq!(spaces[0].rects.len(), 1);
+    assert_eq!(spaces[0].rects[0].width, 0.);
+    assert!(spaces[1..].iter().all(|c| c.rects.is_empty()));
+    let spaces = &same.texts[0].clusters[2..6];
+    assert_eq!(spaces[0].rects.len(), 2);
+    assert!(spaces[1..].iter().all(|c| c.rects == spaces[0].rects[1..]));
+    for c in &forced.texts[0].clusters[2..6] {
+        assert_eq!(c.rects.len(), 1);
+        assert_eq!((c.rects[0].x, c.rects[0].width), (32., 0.));
+    }
+}

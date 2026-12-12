@@ -12,16 +12,16 @@ import { findFontProblems, loadLockedCoverage } from './font_coverage.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fonts = resolve(here, '../fonts');
-const sample = '😀 👍🏾 ☀️ ❤️ 👨‍👩‍👧 👩🏽‍💻 🇯🇵 ☑️ ❄️ ⚠️ 🔊 📖 ⛳ 🔍 𝔸 ∠ ⋂ ⧉ ⠁ 𠀀 𪛟';
+const sample = '😀 👍🏾 ☀️ ❤️ 👨‍👩‍👧 👩🏽‍💻 🇯🇵 ☑️ ❄️ ⚠️ 🔊 📖 ⛳ 🔍 𝔸 ∠ ⋂ ⧉ ⠁ 𠀀 𪛟 𫜴 𫠞 𬺭 𮯠 𮹝';
 
-test('锁定字体覆盖词典常见标记、emoji 和扩展 B 全段', () => {
+test('锁定字体覆盖词典常见标记、emoji 和扩展 B 全段及 C–F/I', () => {
   const coverage = loadLockedCoverage(join(fonts, 'fonts.css'));
   const required = new Map([
     ['fl noto emoji', '😀👍🏾'],
     ['fl noto color emoji', '☀️❤️☑️❄️⚠️'],
     ['fl noto sans math', '𝐀⧉'],
     ['fl noto sans symbols 2', '⠁'],
-    ['fl plangothic p1', '𠀀𪛟'],
+    ['fl plangothic p1', '𠀀𪛟𫜴𫠞𬺭𮯠𮹝'],
   ]);
   for (const [family, text] of required) {
     const report = {
@@ -38,9 +38,13 @@ test('锁定字体覆盖词典常见标记、emoji 和扩展 B 全段', () => {
     unknown: [],
   };
   assert.match(findFontProblems(heart, coverage).join(), /不在任何锁定字体里/);
-  const [extB] = coverage.get('fl plangothic p1');
-  assert.deepEqual(extB.ranges, [[0x20000, 0x2a6df]]);
-  for (let cp = 0x20000; cp <= 0x2a6df; ++cp) assert.ok(extB.cmap.has(cp), '缺字 U+' + cp.toString(16));
+  const [extension] = coverage.get('fl plangothic p1');
+  const ranges = [[0x20000, 0x2a6df], [0x2a700, 0x2b73f], [0x2b740, 0x2b81e],
+    [0x2b820, 0x2cead], [0x2ceb0, 0x2ebe0], [0x2ebf0, 0x2ee5d]];
+  assert.deepEqual(extension.ranges, ranges);
+  for (const [lo, hi] of ranges) {
+    for (let cp = lo; cp <= hi; ++cp) assert.ok(extension.cmap.has(cp), '缺字 U+' + cp.toString(16));
+  }
 });
 
 test('Chromium 的宿主字体栈可显示词典标记与整簇表情，不借用系统字体', { skip: !process.env.CHROME }, (t) => {

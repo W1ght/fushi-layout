@@ -33,6 +33,17 @@ node crates/fl_engine/scripts/conformance.mjs --chrome "$env:CHROME" --full --pa
 
 报告中的整页通过数与失败像素总数分别衡量通过门槛和剩余差异规模。WPT 两页不等时，用[双端采集工具](../../conformance/corpus/wpt/collect_evidence.md)检查两页各自的几何和浏览器自比。
 
+### Windows 对照记录（2026-12-12）
+
+Chrome for Testing 158.0.8127.88，七维两两覆盖矩阵 30 组。每组包括 11 页冒烟、43 页特性、11 页词典、3 个交互状态和 32 页引擎回归。主线新增的 MDX 字体样例也计入。L2 使用仓库既有字形边缘掩码。
+
+| 绘制端 | L1 几何 | L2 整帧 | L3 原始 WPT | 独立复核 |
+|---|---:|---:|---:|---:|
+| Windows Skia | 3000/3000 | 3000/3000 | 958/990 | 986/990 |
+| tiny-skia | 3000/3000 | 41/3000 | 958/990 | 986/990 |
+
+核心矩阵的 L1 基线在 83 个格子中合计 549/549 次通过，同一页可能计入多个格子。原始 L3 仍有 32 组失败，涉及可用尺寸 14 组、字体分段 14 组和着重号 4 组。[隔离复核](../../conformance/corpus/wpt/isolate_reftests.md)固定浅色主题与普通行高，仍有 4 组[着重号差异](../../docs/wpt-emphasis-decision.md)。这两份报告各自保留分母。结果不能外推到 Linux、真实词典或 Flutter，仍须遵守宿主切换门槛。
+
 ### 单页重放
 
 ```sh
@@ -49,7 +60,7 @@ cargo run --release -p fl_engine -- conformance/corpus/dict/mdx/jquery-entry.htm
 
 Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-<locale>.hyb`（Android minikin 格式，
 源自 TeX hyph-utf8 的 Liang 断字模式）。引擎读取**同一批文件**（`--hyphen-data`，脚本默认取 `<chrome 目录>/hyphen-data`），
-算法与 Blink 逐项对应，见 [src/hyphenation.rs](src/hyphenation.rs) 头注释。仓库不分发词典。
+算法与 Blink 逐项对应，见 [src/hyphenation.rs](src/hyphenation.rs) 头注释。仓库不分发 .hyb 自动断字文件。高棉文分词另用[随引擎提供的 ICU 词表](data/khmer/README.md)。
 
 参考端是否断字取决于环境：没有 `hyphen-data` 的 Chromium（或 macOS 上走系统断字的 Chrome / Safari）结果不同。
 对照时引擎必须指向参考端那份 Chromium 的 `hyphen-data`；不给 `--hyphen-data` 时引擎不做自动断字，
@@ -84,6 +95,8 @@ node crates/fl_engine/scripts/line_break_probe.mjs --chrome "$CHROME" --set dev 
 node crates/fl_engine/scripts/line_break_probe.mjs --chrome "$CHROME" --set white-space
 node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 ```
+
+新增 `--zero-width` 选项可同时报告全段候选与零宽行首复查。若提供浏览器路径，还对全段差异逐个做定宽复查。全段候选按原样保留，零宽换行时需要再次应用行首规则。
 
 断点探针未给基线时只汇报匹配数。有基线时，开发集和留出集分别传入同一份旧版引擎；
 如需比对没有 `line-breaks` 命令的旧版，可在旧版的独立副本中仅移植 TSV 读取与输出代码，

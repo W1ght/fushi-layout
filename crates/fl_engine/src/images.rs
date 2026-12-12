@@ -113,6 +113,61 @@ pub struct VectorImage {
     pub rounded_rects: std::collections::BTreeMap<String, [f32; 2]>,
 }
 
+/// 单幅图像组成独立滤镜组时，以标准 SVG 色彩矩阵保存原声明顺序，不改变帧协议。
+/// 仅处理已通过本地字节预算和 XML 守卫的 SVG。保留原始图形、变换与 viewBox。
+pub(crate) fn colored_svg(src: &str, matrices: &[[f32; 20]]) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::fmt::Write;
+    let url = data(src).ok()?;
+    if url.media_type != "image/svg+xml" {
+        return None;
+    }
+    let text = url.decode_text();
+    let doc = svg_document(&text).ok()?;
+    let root = doc.root_element();
+    if root.attribute("filter").is_some()
+        || root.tag_name().namespace() != Some("http://www.w3.org/2000/svg")
+    {
+        return None;
+    }
+    let start = root.first_child()?.range().start;
+    let end = root.last_child()?.range().end;
+    let mut id = String::from("__fl_color");
+    for i in 0..128 {
+        if !text.contains(&id) {
+            break;
+        }
+        id = format!("__fl_color_{i}");
+    }
+    if text.contains(&id) {
+        return None;
+    }
+    let mut img = text[..start].to_owned();
+    write!(
+        img,
+        r#"<defs><filter id="{id}" color-interpolation-filters="sRGB">"#
+    )
+    .ok()?;
+    for m in matrices {
+        img.push_str(r#"<feColorMatrix type="matrix" values=""#);
+        for v in m {
+            write!(img, "{v} ").ok()?;
+        }
+        img.push_str(r#""/>"#);
+    }
+    write!(img, r#"</filter></defs><g filter="url(#{id})">"#).ok()?;
+    img.push_str(&text[start..end]);
+    img.push_str("</g>");
+    img.push_str(&text[end..]);
+    if img.len() > MAX_BYTES {
+        return None;
+    }
+    Some(format!(
+        "data:image/svg+xml;base64,{}",
+        STANDARD.encode(img)
+    ))
+}
+
 /// 可供显示列表消费端重建的内嵌图片。只接受 data: 资源，SVG 不解析外部引用。
 pub struct Image(Source);
 
@@ -121,11 +176,11 @@ enum Source {
     Png(Pixmap),
 }
 
-/// usvg 会把直角矩形转换为路径，丢失原本使用矩形光栅器的信息。若同一文档
-/// 含多个匿名图形，只在用于原生绘制的内存副本里给直角矩形补唯一编号。
+/// usvg 会把矩形和椭圆转换为普通路径，丢失原生图元类型。若同一文档
+/// 含多个匿名图形，只在用于原生绘制的内存副本里给图元补唯一编号。
 /// 含选择器或实例引用时不能引入可被匹配的新 id，保留通用路径。
 #[cfg(all(windows, feature = "windows-skia"))]
-fn identify_rectangles(text: &str, doc: &roxmltree::Document<'_>) -> Option<String> {
+fn identify_primitives(text: &str, doc: &roxmltree::Document<'_>) -> Option<String> {
     const PREFIX: &str = "__fl_rect_";
     if text.contains(PREFIX)
         || doc
@@ -139,10 +194,12 @@ fn identify_rectangles(text: &str, doc: &roxmltree::Document<'_>) -> Option<Stri
     let mut out = String::new();
     let mut start = 0;
     for node in doc.descendants().filter(|node| {
-        node.has_tag_name("rect")
+        (node.has_tag_name("ellipse")
+            || node.has_tag_name("circle")
+            || (node.has_tag_name("rect")
+                && !node.has_attribute("rx")
+                && !node.has_attribute("ry")))
             && !node.has_attribute("id")
-            && !node.has_attribute("rx")
-            && !node.has_attribute("ry")
             && (multiple || node.parent() != Some(root))
     }) {
         let end = node.attributes().next()?.range().start;
@@ -201,7 +258,7 @@ impl Image {
         }
         let doc = svg_viewport(text, viewport[0], viewport[1])?;
         let parsed = svg_document(&doc)?;
-        let tagged = identify_rectangles(&doc, &parsed);
+        let tagged = identify_primitives(&doc, &parsed);
         let xml = if let Some(text) = tagged.as_deref() {
             svg_document(text)?
         } else {

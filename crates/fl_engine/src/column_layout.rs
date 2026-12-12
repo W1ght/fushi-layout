@@ -274,6 +274,14 @@ impl LayoutContext<'_> {
                             self.move_column_box(child, pos, cols);
                             continue;
                         }
+                        // 跨行的行内盒可以落在不同的栏，不能整盒跟随中线所在的栏。
+                        if let Some(parts) = self.tracks.fragments.get_mut(&child) {
+                            for part in parts {
+                                let offset = shift(part.y + part.height / 2.);
+                                part.x += offset.dx(cols);
+                                part.y += offset.dy;
+                            }
+                        }
                         self.box_rects.insert(
                             child,
                             Rect {

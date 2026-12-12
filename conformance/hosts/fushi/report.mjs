@@ -208,7 +208,7 @@ export function writeReport(opt) {
   for (const r of results.filter((/** @type {any} */ r) => r.snapshot && !r.reference)) bump(refErr, safeToken(r.referenceError ?? 'missing'));
   if (Object.keys(refErr).length) {
     push(`参考端不可判（不计入引擎基线）：${Object.entries(refErr).map(([k, n]) => `${k} ${n}`).join('，')}。`);
-    push('`font-fallback` = 条目里有锁定字体栈（含表情、数学、符号与扩展 B 后备）未能覆盖的文字，Chromium 落到系统字体。');
+    push('`font-fallback` = 条目里有锁定字体栈（含表情、数学、符号与扩展 B–F/I 后备）未能覆盖的文字，Chromium 落到系统字体。');
     /** @type {Record<string, number>} */
     const fb = {};
     for (const r of results) for (const f of r.referenceFallbackFonts ?? []) bump(fb, safeToken(f));

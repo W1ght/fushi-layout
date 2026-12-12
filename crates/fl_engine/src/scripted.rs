@@ -94,6 +94,67 @@ pub(crate) fn validate_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[path = "css_comments.rs"]
+mod css_comments;
+
+/// 快照允许为锁定字体注册别名和码位分段。先与样式解析器按同一规则移除注释，
+/// 再检查所有候选，不能只验证第一个 src，也不接受脚本给出的任意相对路径。
+fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
+    let clean = css_comments::strip_css_comments(css);
+    let lower = clean.to_ascii_lowercase();
+    let mut has_font = false;
+    for rule in lower.split('@').skip(1) {
+        if rule
+            .strip_prefix("font-face")
+            .is_some_and(|rest| rest.trim_start().starts_with('{'))
+        {
+            has_font = true;
+        } else if !rule.starts_with("media ") {
+            return Err("对照快照的内联样式只允许 @media 与锁定的 @font-face".into());
+        }
+    }
+    if !has_font {
+        return Ok(());
+    }
+    if clean.contains("/*") || clean.contains('\\') {
+        return Err("内联字体规则不支持嵌套注释或转义路径".into());
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../conformance/fonts/fonts.json"))
+            .map_err(|e| e.to_string())?;
+    let fonts = manifest["files"].as_array().ok_or("无字体清单")?;
+    let base = path.parent().ok_or("缺少词典目录")?;
+    let root = repo().join("conformance/fonts");
+    check_components(&root, false)?;
+    if base
+        .join("../../../fonts")
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        != root.canonicalize().map_err(|e| e.to_string())?
+    {
+        return Err("词典脚本字体目录不匹配".into());
+    }
+    for (start, _) in lower.match_indices("url(") {
+        let (raw, _) = clean[start + 4..]
+            .split_once(')')
+            .ok_or("字体 URL 未闭合")?;
+        let raw = raw.trim();
+        let url = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(raw);
+        let name = url
+            .strip_prefix("../../../fonts/files/")
+            .ok_or("仅支持锁定的字体目录")?;
+        if !fonts.iter().any(|f| f["file"].as_str() == Some(name)) {
+            return Err("内联规则引用了未锁定的字体".into());
+        }
+        check_components(&root.join("files").join(name), true)?;
+    }
+    Ok(())
+}
+
 /// 按排版器的 HTML 解析方式重新检查快照，脚本不能通过新增样式表或字体执行本地文件读取。
 fn check_resources(html: &str, path: &Path) -> Result<(), String> {
     let dom = DomTree::parse(html);
@@ -124,11 +185,7 @@ fn check_resources(html: &str, path: &Path) -> Result<(), String> {
                     check_components(&repo().join("conformance/fonts/files").join(name), true)?;
                 }
             }
-            StyleSource::Inline(css) => {
-                if css.split('@').skip(1).any(|at| !at.starts_with("media ")) {
-                    return Err("对照快照的内联样式只允许 @media 规则".into());
-                }
-            }
+            StyleSource::Inline(css) => check_inline_css(&css, path)?,
         }
     }
     for node in dom.nodes {
@@ -195,6 +252,26 @@ mod tests {
         assert!(check_resources("<style>@font-face { src:url(x) }</style>", &file).is_err());
         assert!(check_resources("<link rel='stylesheet' href='other.css'>", &file).is_err());
         assert!(check_resources("<img src='other.png'>", &file).is_err());
+    }
+
+    #[test]
+    fn inline_font_sources_must_all_be_locked() {
+        let path = repo().join("conformance/corpus/dict/mdx/styled-entry.html");
+        let locked = "../../../fonts/files/NotoSerif.ttf";
+        let rule = |value: &str| {
+            format!("@media screen {{@font-face{{font-family:test;src:URL('{locked}') format('truetype'),{value}}}}}")
+        };
+        check_inline_css(&rule(&format!("url({locked})")), &path).unwrap();
+        for bad in [
+            "url(../../../fonts/files/no.ttf)",
+            "url(../../../fonts/files/../no.ttf)",
+            "u/**/rl(../../no.ttf)",
+            "url('https://example.invalid/file.ttf')",
+            "url(file:///no.ttf)",
+            "url('x')",
+        ] {
+            assert!(check_inline_css(&rule(bad), &path).is_err(), "{bad}");
+        }
     }
 
     #[test]

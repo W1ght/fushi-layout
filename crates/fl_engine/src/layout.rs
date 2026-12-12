@@ -3481,10 +3481,105 @@ impl<'a> LayoutContext<'a> {
                 && s.float == FloatSide::None
                 && s.transforms.is_empty()
                 && !self.rotated.contains_key(&child)
+                && s.color_filters.is_empty()
                 && s.opacity == 1.
                 && s.table.role == crate::style::TableRole::Other
                 && s.button.is_none()
         })
+    }
+
+    /// CSS Fragmentation 的默认 slice 语义。行内起止边的 padding 已在
+    /// record_inline_ancestors 计入；断行的切口不再额外绘制边框和圆角。
+    fn paint_inline_surface(
+        style: &ComputedStyle,
+        scene: &mut Scene,
+        scale: BoxScale,
+        parts: &[Rect],
+    ) {
+        let width = parts.iter().map(|part| part.width).sum();
+        let rtl = style.direction == Direction::Rtl;
+        let from_right = scale.edges([false, rtl, false, !rtl])[1];
+        let mut advance = 0.;
+        for (i, &part) in parts.iter().enumerate() {
+            let offset = if from_right {
+                width - advance - part.width
+            } else {
+                advance
+            };
+            advance += part.width;
+            // 把各片段在行内轴上接回一条连续的装饰盒，再按本行的可见区域裁剪。
+            // 逐片画单侧圆角会改变抗锯齿覆盖，渐变也会在每行开头重新开始。
+            let ribbon = Rect {
+                x: part.x - offset,
+                width,
+                ..part
+            };
+            let mut radii = scale.radii(style, ribbon);
+            crate::style::shadow::enqueue(scene, style, part, false);
+            let color = style.background_color;
+            if style.gradient.is_some() || (color[3] != 0 && radii != [[0.; 2]; 4]) {
+                let snap = |r| {
+                    if scale.active {
+                        r
+                    } else {
+                        crate::frame::snapped(r, 1.)
+                    }
+                };
+                let clip = snap(part);
+                scene.commands.push(Command::Push {
+                    opacity: 1.,
+                    clip: Some(Clip {
+                        rect: clip,
+                        radii: [[0.; 2]; 4],
+                    }),
+                });
+                if color[3] != 0 {
+                    scene.commands.push(Command::Box {
+                        rect: snap(ribbon),
+                        radii,
+                        widths: None,
+                        color,
+                    });
+                    // 旧协议没有裁剪指令，只导出本片段的填充矩形。
+                    scene.legacy.push(DisplayItem::FillRect {
+                        rect: clip.into(),
+                        color,
+                    });
+                }
+                crate::style::gradient::enqueue(scene, style, ribbon, radii, scale.active);
+                scene.commands.push(Command::Pop);
+            } else if color[3] != 0 {
+                scene.background_item(part, radii, color, scale.active);
+            }
+            crate::style::shadow::enqueue(scene, style, part, true);
+            let first = i == 0;
+            let last = i + 1 == parts.len();
+            let (left, right) = if from_right {
+                (last, first)
+            } else {
+                (first, last)
+            };
+            let mut widths = scale.widths(style.border_width);
+            if !left {
+                radii[0] = [0.; 2];
+                radii[3] = [0.; 2];
+                widths[3] = 0.;
+            }
+            if !right {
+                radii[1] = [0.; 2];
+                radii[2] = [0.; 2];
+                widths[1] = 0.;
+            }
+            if widths.iter().any(|&v| v > 0.) {
+                scene.border_item(
+                    part,
+                    radii,
+                    widths,
+                    scale.edges(style.border_colors()),
+                    scale.active,
+                );
+            }
+        }
     }
 
     fn paint_box_surface(
@@ -3496,6 +3591,12 @@ impl<'a> LayoutContext<'a> {
         rect: Rect,
     ) {
         let style = self.style(id);
+        if style.display == Display::Inline {
+            if let Some(parts) = self.tracks.fragments.get(&id) {
+                Self::paint_inline_surface(style, scene, scale, parts);
+                return;
+            }
+        }
         let transformed = scale.active;
         let scaled_widths = scale.widths(style.border_width);
         crate::style::shadow::enqueue(scene, style, rect, false);
@@ -3585,6 +3686,7 @@ impl<'a> LayoutContext<'a> {
         }
         (positioned
             || style.opacity < 1.
+            || !style.color_filters.is_empty()
             || (!matches!(style.display, Display::Inline)
                 && (!style.transforms.is_empty() || self.rotated.contains_key(&id))))
         .then_some(0)
@@ -3596,6 +3698,7 @@ impl<'a> LayoutContext<'a> {
             || s.overflow_x.clips()
             || s.overflow_y.clips()
             || s.opacity < 1.
+            || !s.color_filters.is_empty()
             || matches!(
                 s.position,
                 crate::style::Position::Fixed | crate::style::Position::Sticky
@@ -3658,9 +3761,11 @@ impl<'a> LayoutContext<'a> {
         if in_flow && self.paint_level(id).is_some() {
             return;
         }
+        let filter_start = scene.commands.len();
         let transformable = !matches!(style.display, Display::Inline | Display::Contents);
         if let Some(surface) = self.rotated.get(&id) {
             surface.paint(scene, style);
+            crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
             return;
         }
         let ops = if transformable {
@@ -3882,6 +3987,7 @@ impl<'a> LayoutContext<'a> {
         if translucent {
             scene.commands.push(Command::Pop);
         }
+        crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
     }
 
     /// 水平平移可见子树（跳过 `display: none` 节点），用于竖排右对齐与水平外边距折叠对齐。
@@ -3892,6 +3998,11 @@ impl<'a> LayoutContext<'a> {
         }
         // display:contents 只移动子内容，元素自身没有可平移的盒。
         if self.style(root).display != Display::Contents {
+            if let Some(parts) = self.tracks.fragments.get_mut(&root) {
+                for part in parts {
+                    part.x = snap_layout_unit(part.x + dx);
+                }
+            }
             if let Some(rect) = self.box_rects.get_mut(&root) {
                 rect.x = snap_layout_unit(rect.x + dx);
             }
@@ -3923,6 +4034,11 @@ impl<'a> LayoutContext<'a> {
         }
         // display:contents 只移动子内容，元素自身没有可平移的盒。
         if self.style(root).display != Display::Contents {
+            if let Some(parts) = self.tracks.fragments.get_mut(&root) {
+                for part in parts {
+                    part.y = snap_layout_unit(part.y + dy);
+                }
+            }
             if let Some(rect) = self.box_rects.get_mut(&root) {
                 rect.y = snap_layout_unit(rect.y + dy);
             }
@@ -4105,7 +4221,9 @@ impl<'a> LayoutContext<'a> {
         y += annotations[lines.len()].gap_before;
 
         // 2. 逐行排版，再为跨行尾随折叠空格定位下一行首逻辑字符的光标位置（支持混排 bidi）。
-        let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
+        // CSS Fragmentation §5.4：各行的行内边框盒分别绘制。只有几何转储
+        // 需要联合矩形，过早合并会把两行之间和其它文字的背景一起覆盖。
+        let mut fragments: BTreeMap<NodeId, Vec<Rect>> = BTreeMap::new();
         let line_count = lines.len();
         let mut track = Vec::new();
         let mut line_edges: Vec<(f64, f64)> = Vec::with_capacity(line_count);
@@ -4130,6 +4248,7 @@ impl<'a> LayoutContext<'a> {
                 origin_x
             };
             let max_width = (max_width - indent).max(0.);
+            let mut inline_elem_bounds = BTreeMap::new();
             let edges = if line_items
                 .iter()
                 .any(|it| matches!(it.payload, InlinePayload::RubyColumn { .. }))
@@ -4165,6 +4284,11 @@ impl<'a> LayoutContext<'a> {
                 self.marker_edges
                     .insert(container_id, (delta, geoms[0].baseline - origin_y));
             }
+            for (elem_id, rect) in inline_elem_bounds {
+                if elem_id != container_id {
+                    fragments.entry(elem_id).or_default().push(rect);
+                }
+            }
             line_edges.push(edges);
         }
 
@@ -4184,12 +4308,23 @@ impl<'a> LayoutContext<'a> {
             max_width,
         );
 
-        for (elem_id, rect) in inline_elem_bounds {
-            if elem_id != container_id {
-                self.box_rects.insert(elem_id, rect);
+        for (id, parts) in fragments {
+            let bounds = parts
+                .iter()
+                .copied()
+                .reduce(union_rect)
+                .expect("行内片段非空");
+            self.box_rects.insert(id, bounds);
+            if self.style(id).display == Display::Inline {
+                if parts.len() > 1 {
+                    self.tracks.fragments.insert(id, parts);
+                } else {
+                    // 收缩包裹和弹性项目可能按新宽度重新排成单行。
+                    self.tracks.fragments.remove(&id);
+                }
             }
         }
-        self.emit_collapsed_marks(&items, &collapsed, container_style.direction);
+        self.emit_collapsed_marks(&items, &collapsed, &lines, container_style.direction);
 
         InlineResult {
             height: y - origin_y,
@@ -4307,6 +4442,7 @@ impl<'a> LayoutContext<'a> {
         &mut self,
         items: &[InlineItem],
         marks: &[CollapsedMark],
+        lines: &[LineInfo],
         direction: Direction,
     ) {
         let visible_nodes: BTreeSet<NodeId> = items
@@ -4331,6 +4467,25 @@ impl<'a> LayoutContext<'a> {
                 } => {
                     if !visible_nodes.contains(&text_node) {
                         continue;
+                    }
+                    // 软换行前的首个空格只在与它同一文本节点的行片段上有光标。
+                    // 其余被折叠的字符只映射到下一片段。若新行从另一节点开始，
+                    // 原节点已结束，不能把首个空格在上一行的光标复制给它们。
+                    if let Some(i) =
+                        after_item.filter(|&i| items.get(i).is_some_and(InlineItem::is_space))
+                    {
+                        let same_node = |item: &InlineItem| {
+                            matches!(item.payload,
+                            InlinePayload::Text { text_node_id, .. } if text_node_id == text_node)
+                        };
+                        if same_node(&items[i])
+                            && !items.get(i + 1).is_some_and(same_node)
+                            && lines
+                                .binary_search_by_key(&(i + 1), |line| line.range.start)
+                                .is_ok()
+                        {
+                            continue;
+                        }
                     }
                     // 若折叠的是下一文本节点的前导空白，其光标归属该节点第一个可见簇。
                     // 不可使用前一个整形段未经舍入的末端，尤其是不同字号的行内兄弟。
@@ -5274,11 +5429,20 @@ impl<'a> LayoutContext<'a> {
                 let next_idx = idx + 1;
                 let forced = items[idx].is_forced_break();
                 let hyphen = hyphen_after(line_start, idx);
+                // anywhere 可在 SHY 前断行，但已有更早合法断点时，应先把连字符的
+                // 宽度计入当前候选。放不下就退回前一断点，不把零宽 SHY 推到行首。
+                let defer_to_hyphen = best.is_some()
+                    && container_style.line_break == crate::style::LineBreak::Anywhere
+                    && items.get(next_idx).is_some_and(|next| {
+                        next.is_soft_hyphen()
+                            && self.style(next.owner_elem).hyphens != Hyphens::None
+                    });
                 let is_break_after = next_idx == items.len()
                     || forced
                     || atomic(&items[idx])
                     || atomic(&items[next_idx])
-                    || (break_bytes.contains(&items[idx].buf_end)
+                    || (!defer_to_hyphen
+                        && break_bytes.contains(&items[idx].buf_end)
                         && !(idx == line_start
                             && self.style(items[idx].owner_elem).word_break
                                 == WordBreak::BreakAll
@@ -5747,6 +5911,41 @@ impl<'a> LayoutContext<'a> {
                             prev_was_space,
                         );
                     } else if is_br {
+                        // 强制断行前可折叠的空格没有字宽，整个尾串映射到行末。
+                        // 保留带边缘的行内项，避免丢失盒的边距和装饰。
+                        if !vertical
+                            && items
+                                .last()
+                                .is_some_and(|it| it.is_space() && it.edges.is_empty())
+                        {
+                            let tail = items.pop().unwrap();
+                            buf.truncate(tail.buf_start);
+                            if let (
+                                Some(log),
+                                InlinePayload::Text {
+                                    text_node_id,
+                                    cluster_idx,
+                                    ..
+                                },
+                            ) = (self.collapse_log.as_mut(), tail.payload)
+                            {
+                                let before = items.len().checked_sub(1);
+                                for mark in log.iter_mut().rev() {
+                                    let (CollapsedMark::Space { after_item, .. }
+                                    | CollapsedMark::EmptyInline { after_item, .. }) = mark;
+                                    if *after_item != Some(items.len()) {
+                                        break;
+                                    }
+                                    *after_item = before;
+                                }
+                                log.push(CollapsedMark::Space {
+                                    text_node: text_node_id,
+                                    cluster_idx,
+                                    owner: tail.owner_elem,
+                                    after_item: before,
+                                });
+                            }
+                        }
                         // `<br>`：强制断行（UAX #14 BK），其后的行首空白照常折叠。
                         let buf_start = buf.len();
                         buf.push('\n');
@@ -5948,7 +6147,14 @@ impl<'a> LayoutContext<'a> {
                         for to in split.into_iter().chain(std::iter::once(text.len())) {
                             let buf_start = buf.len();
                             let fragment = &text[from..to];
-                            buf.push_str(fragment);
+                            // U+00AD 本身没有墨迹，但断行算法必须看见它。抹掉它会使前一个字母
+                            // 与软连字符共用 buf_end，从而凭空多出一个不计连字符宽度的断点。
+                            // hyphens:none 仍按未插入过软连字符的单词断行。
+                            if is_shy && style.hyphens != Hyphens::None {
+                                buf.push('\u{00ad}');
+                            } else {
+                                buf.push_str(fragment);
+                            }
                             items.push(InlineItem {
                                 edges: Vec::new(),
                                 owner_elem: elem_id,

@@ -18,7 +18,7 @@ cargo run --locked -p fl_engine -- conformance/corpus/dict/mdx/jquery-entry.html
 
 - 每个页面建一个 ScriptSession。run_document_scripts 处理脚本、DOMContentLoaded、load、任务队列和虚拟定时器，调用者要检查返回的 errors。未捕获异常、无效声明、未命中选择器、类型错误、非法步号均会使脚本对照失败。
 - step_count 在加载后的 DOM 中读取[交互步骤](../../docs/interaction-steps.md)。run_steps(k) 从当前会话按顺序回放前 k 步。CLI 为每个状态创建独立会话，所以不会累积上次的点击。单块声明上限 256 KiB，合计最多 1024 步。仅支持 click、focus、toggle_details、set_value。宿主调度代码通过私有函数传参，不拼接脚本源码。
-- --scripts 仅用于仓库 conformance/corpus/dict 下的 HTML。路径逐级排除符号链接与 Windows 重解析点，脚本执行前核对原文。script_sources 精确匹配已预载脚本，打开时完全禁用本地目录回退。CLI 只提供固定的 jQuery，允许锁定字体样式表与内嵌图片。该模式假设本地仓库受信且在运行中保持不变。
+- --scripts 仅用于仓库 conformance/corpus/dict 下的 HTML。路径逐级排除符号链接与 Windows 重解析点，脚本执行前核对原文。script_sources 精确匹配已预载脚本，打开时完全禁用本地目录回退。CLI 只提供固定的 jQuery，允许锁定字体样式表与内嵌图片。内联 @font-face 可为清单里的字体指定别名与码位范围，每个 url() 都必须直接指向 ../../../fonts/files/ 下锁定的文件。该模式假设本地仓库受信且在运行中保持不变。
 - 用户显式点击调用 click。只有这条路径可以产生 entry:// 或 sound:// 动作，脚本自行派发事件、语料步骤回放都没有此权限。动作只进入宿主待处理队列。
 
 ## 限制

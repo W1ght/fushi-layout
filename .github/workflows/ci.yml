@@ -41,7 +41,7 @@ jobs:
         run: |
           node conformance/fonts/fetch_fonts.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine skia_painter::tests -- --include-ignored
+          cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine -- --include-ignored
 
   reference:
     runs-on: ubuntu-latest
