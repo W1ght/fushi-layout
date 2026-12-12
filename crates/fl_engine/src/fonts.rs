@@ -159,6 +159,15 @@ impl LoadedFont {
         }
     }
 
+    /// OS/2 的上下度量之和未必是 1em。保留其比例供注音布局按实际字号归一化。
+    pub(crate) fn typo_ascent_ratio(&self) -> Option<f64> {
+        let face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
+        let os2 = face.tables().os2?;
+        let ascent = f64::from(os2.typographic_ascender());
+        let descent = -f64::from(os2.typographic_descender());
+        (ascent > 0.0 && descent >= 0.0).then(|| ascent / (ascent + descent))
+    }
+
     /// 字体 cmap 是否含字符 `ch`。
     pub fn has_glyph(&self, ch: char) -> bool {
         ttf_parser::Face::parse(&self.data, self.face_index)

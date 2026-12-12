@@ -285,6 +285,29 @@ fn node<'a>(dump: &'a LayoutDump, path: &str) -> &'a BoxNode {
 }
 
 #[test]
+fn under_ruby_extends_only_the_missing_descent() {
+    // 无外部字体时引擎的 20px 基文度量为 16 + 4，10px 注音为 8 + 2。
+    // 24px 行高各分 2px 行距。基线在 18px，基文下沿在 22px，下置注音再占 10px。
+    // 同行两列只占一层，已有的下行距可容纳时不再增高。
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; font-size: 20px; line-height: 24px; ruby-position: under }
+        </style><body>
+        <div><ruby>山<rt>やま</rt></ruby><ruby>川<rt>かわ</rt></ruby></div>
+        <div style="line-height: 48px"><ruby>日<rt>ひ</rt></ruby></div>
+        <div><ruby>木<rt></rt></ruby></div>
+        </body>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.height, 32.0);
+    assert_eq!(node(&dump, "1/0/0").rect.y, 2.0);
+    assert_eq!(node(&dump, "1/0/0/0").rect.y, 22.0);
+    assert_eq!(node(&dump, "1/0/1/0").rect.y, 22.0);
+    assert_eq!(node(&dump, "1/1").rect.y, 32.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 48.0);
+    assert_eq!(node(&dump, "1/2").rect.height, 24.0);
+}
+
+#[test]
 fn max_inline_size_limits_the_content_box_before_layout() {
     let dump = render(
         r#"<!doctype html><style>

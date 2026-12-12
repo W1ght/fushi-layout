@@ -279,8 +279,9 @@ impl VExtent {
 /// 单行几何。
 #[derive(Debug, Clone, Copy)]
 struct LineGeom {
-    top: f64,
     baseline: f64,
+    /// 同行下置注音共享的基线。空注音不单独占用行高。
+    under_rt_baseline: Option<f64>,
 }
 
 /// 行内收集时没有生成行内项、但 Blink `getClientRects()` 仍给出零宽矩形的对象：
@@ -2024,10 +2025,6 @@ impl<'a> LayoutContext<'a> {
         );
 
         let font_metrics = self.resolve_font_metrics(&container_style);
-        // 注音行沿用整数半行距模型（与 Blink 对 ruby 列的处理一致的既有实现）。
-        let ruby_line_height = self.resolve_line_height(&container_style);
-        let ruby_half_leading =
-            ((ruby_line_height - font_metrics.line_height_normal) / 2.0).floor();
 
         // 1. 逐行求行盒高度与基线。
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
@@ -2038,22 +2035,23 @@ impl<'a> LayoutContext<'a> {
             let has_ruby = line_items
                 .iter()
                 .any(|it| matches!(it.payload, InlinePayload::RubyColumn { .. }));
-            let ext = if has_ruby {
-                VExtent {
-                    ascent: ruby_half_leading + font_metrics.ascent,
-                    descent: ruby_line_height - ruby_half_leading - font_metrics.ascent,
-                }
+            // 注音列旁边的普通文字也参与行盒计算，尤其是 normal 行高下的回退字体。
+            let mut ext = self.line_extent(
+                line_items,
+                container_id,
+                &container_style,
+                line.hyphen_owner,
+            );
+            let baseline = y + ext.ascent;
+            let under_rt_baseline = if has_ruby {
+                self.under_ruby_offset(line_items, &mut ext)
+                    .map(|offset| baseline + offset)
             } else {
-                self.line_extent(
-                    line_items,
-                    container_id,
-                    &container_style,
-                    line.hyphen_owner,
-                )
+                None
             };
             geoms.push(LineGeom {
-                top: y,
-                baseline: y + ext.ascent,
+                baseline,
+                under_rt_baseline,
             });
             y += ext.ascent + ext.descent;
         }
@@ -2078,10 +2076,9 @@ impl<'a> LayoutContext<'a> {
                     line_items,
                     &container_style,
                     origin_x,
-                    geoms[line_idx].top,
+                    geoms[line_idx],
                     max_width,
                     font_metrics,
-                    ruby_half_leading,
                     &mut inline_elem_bounds,
                 )
             } else {
@@ -4018,6 +4015,56 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 对齐 Blink 的 ComputeEmHeight。先把上下度量归一为 1em，再分别向上取整，
+    /// 且不超过主字体行框的上下沿。不能直接用已截断为整像素的 typo 度量。
+    fn ruby_em_extent(&self, style: &ComputedStyle) -> VExtent {
+        let metrics = self.resolve_font_metrics(style);
+        let ratio = self
+            .fonts
+            .primary_font(&style.font_family)
+            .and_then(LoadedFont::typo_ascent_ratio)
+            .unwrap_or_else(|| metrics.ascent / (metrics.ascent + metrics.descent).max(1.0));
+        let ascent = snap_layout_unit(style.font_size * ratio);
+        let descent = snap_layout_unit(style.font_size) - ascent;
+        VExtent {
+            ascent: ascent.ceil().min(metrics.ascent),
+            descent: descent.ceil().min(metrics.descent),
+        }
+    }
+
+    /// 基文的 em 下沿紧贴下置注音的 em 上沿。同行多列共用一条注音基线，
+    /// 只扩展原有下行距容不下的部分，基文本身的基线不动。
+    fn under_ruby_offset(&self, items: &[InlineItem], line: &mut VExtent) -> Option<f64> {
+        let mut base_descent = 0.0_f64;
+        let mut annotations: Option<VExtent> = None;
+        for item in items {
+            let InlinePayload::RubyColumn {
+                ruby_elem,
+                rt_elem: Some(rt),
+                rt_items,
+                ..
+            } = &item.payload
+            else {
+                continue;
+            };
+            let base = self.style(*ruby_elem);
+            if rt_items.is_empty() || base.ruby_position != RubyPosition::Under {
+                continue;
+            }
+            base_descent = base_descent.max(self.ruby_em_extent(base).descent);
+            let rt_extent = self.ruby_em_extent(self.style(*rt));
+            if let Some(extent) = &mut annotations {
+                extent.unite(rt_extent);
+            } else {
+                annotations = Some(rt_extent);
+            }
+        }
+        let rt = annotations?;
+        let offset = base_descent + rt.ascent;
+        line.descent = line.descent.max(offset + rt.descent);
+        Some(offset)
+    }
+
     /// 排布包含 `<ruby>` 列的水平行（依次处理普通文本片段与 Ruby 列并支持 overhang）。
     #[allow(clippy::too_many_arguments)]
     fn place_single_line_with_ruby(
@@ -4025,10 +4072,9 @@ impl<'a> LayoutContext<'a> {
         line_items: &[InlineItem],
         container_style: &ComputedStyle,
         origin_x: f64,
-        line_y: f64,
+        geom: LineGeom,
         max_width: f64,
         font_metrics: FontMetrics,
-        half_leading: f64,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
         let mut clusters_on_line: BTreeSet<(NodeId, usize)> = BTreeSet::new();
@@ -4041,7 +4087,7 @@ impl<'a> LayoutContext<'a> {
             container_style.text_align,
             container_style.direction,
         );
-        let text_top_y = snap_layout_unit(line_y + half_leading);
+        let text_top_y = snap_layout_unit(geom.baseline - font_metrics.ascent);
 
         let mut cursor_x = start_x;
         let mut i: usize = 0;
@@ -4088,7 +4134,7 @@ impl<'a> LayoutContext<'a> {
                         &line_items[i],
                         &m,
                         cursor_x,
-                        text_top_y,
+                        geom,
                         font_metrics,
                         inline_elem_bounds,
                     );
@@ -4110,7 +4156,7 @@ impl<'a> LayoutContext<'a> {
         item: &InlineItem,
         m: &MeasuredRuby,
         cursor_x: f64,
-        text_top_y: f64,
+        geom: LineGeom,
         base_metrics: FontMetrics,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) {
@@ -4125,6 +4171,7 @@ impl<'a> LayoutContext<'a> {
             return;
         };
 
+        let text_top_y = snap_layout_unit(geom.baseline - base_metrics.ascent);
         let base_h = snap_layout_unit(base_metrics.line_height_normal);
         let col_start_x = cursor_x - m.start_overhang;
 
@@ -4168,13 +4215,21 @@ impl<'a> LayoutContext<'a> {
             let rt_style = self.style(*rt_id).clone();
             let rt_metrics = self.resolve_font_metrics(&rt_style);
             let under = self.style(*ruby_elem).ruby_position == RubyPosition::Under;
-            let (rt_y, rt_h) = horizontal_rt_vertical_span(
-                text_top_y,
-                base_metrics,
-                rt_metrics,
-                rt_items.is_empty(),
-                under,
-            );
+            let (rt_y, rt_h) = if let Some(baseline) = geom.under_rt_baseline.filter(|_| under) {
+                if rt_items.is_empty() {
+                    (baseline, 0.0)
+                } else {
+                    (baseline - rt_metrics.ascent, rt_metrics.line_height_normal)
+                }
+            } else {
+                horizontal_rt_vertical_span(
+                    text_top_y,
+                    base_metrics,
+                    rt_metrics,
+                    rt_items.is_empty(),
+                    under,
+                )
+            };
             let rt_y = snap_layout_unit(rt_y);
             let rt_h = snap_layout_unit(rt_h);
             let mut rx = col_start_x;
