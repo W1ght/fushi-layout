@@ -95,6 +95,8 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+      - name: 用锁定字体检查词典宿主的符号覆盖
+        run: node --test conformance/hosts/fushi/fonts.test.mjs
       - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
         run: node conformance/reference/extract.mjs --chrome "$CHROME" conformance/corpus
       - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）

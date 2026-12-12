@@ -208,7 +208,7 @@ export function writeReport(opt) {
   for (const r of results.filter((/** @type {any} */ r) => r.snapshot && !r.reference)) bump(refErr, safeToken(r.referenceError ?? 'missing'));
   if (Object.keys(refErr).length) {
     push(`参考端不可判（不计入引擎基线）：${Object.entries(refErr).map(([k, n]) => `${k} ${n}`).join('，')}。`);
-    push('`font-fallback` = 条目里有锁定字体（Noto Sans JP/SC/HK/KR、Naskh Arabic、Sans Thai、Serif）都不含的字符，Chromium 落到系统字体。');
+    push('`font-fallback` = 条目里有宿主锁定字体栈未覆盖的字符，Chromium 落到系统字体。');
     /** @type {Record<string, number>} */
     const fb = {};
     for (const r of results) for (const f of r.referenceFallbackFonts ?? []) bump(fb, safeToken(f));
