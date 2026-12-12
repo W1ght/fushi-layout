@@ -78,6 +78,30 @@ fn empty_lang_blocks_inherited_text_transform_locale() {
 }
 
 #[test]
+fn turkic_case_mapping_respects_dot_context() {
+    for lang in ["tr", "tr-TR", "az", "az-Latn"] {
+        let lower = |text| apply_text_transform(text, TextTransform::Lowercase, Some(lang));
+        assert_eq!(lower("I\u{307}"), "i");
+        assert_eq!(lower("İI"), "iı");
+        // 下加点（CCC 220）可跨过，上加锐音（230）和新基字符（0）会阻断。
+        assert_eq!(lower("I\u{323}\u{307}"), "i\u{323}");
+        assert_eq!(lower("I\u{301}\u{307}"), "ı\u{301}\u{307}");
+        assert_eq!(lower("IA\u{307}"), "ıa\u{307}");
+        assert_eq!(lower("I\u{307}\u{307}"), "i\u{307}");
+        assert_eq!(
+            apply_text_transform("iı", TextTransform::Uppercase, Some(lang)),
+            "İI"
+        );
+    }
+    for lang in [None, Some("en"), Some("aze")] {
+        assert_eq!(
+            apply_text_transform("I\u{307}", TextTransform::Lowercase, lang),
+            "i\u{307}"
+        );
+    }
+}
+
+#[test]
 fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
     // Emoji 占 2 个 UTF-16 code units，后面字符偏移应为 2。
     let clusters = segment_graphemes("😀a");

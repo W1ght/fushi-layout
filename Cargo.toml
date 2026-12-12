@@ -21,6 +21,7 @@ encoding_rs = "0.8"
 toml = "0.8"
 unicode-segmentation = "1"
 unicode-bidi = "0.3"
+unicode-ccc = "0.4"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
