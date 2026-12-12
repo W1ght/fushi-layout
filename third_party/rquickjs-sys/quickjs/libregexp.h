@@ -69,6 +69,10 @@ int lre_check_timeout(void *opaque);
    by lre_exec() with the number of steps executed since the last
    lre_check_timeout() call */
 void lre_charge_steps(void *opaque, int steps);
+/* fushi-layout patch (PATCHES.md P8): called during compilation with the
+   number of char range points processed; return non zero to abort the
+   compilation (the error message is then "interrupted") */
+int lre_compile_charge(void *opaque, int64_t points);
 void *lre_realloc(void *opaque, void *ptr, size_t size);
 
 /* JS identifier test */

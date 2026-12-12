@@ -1702,7 +1702,7 @@
   //   JS 比较器；
   // - 字符串搜索的最坏代价（剩余长度 × 模式长度）超过 STRING_SEARCH_NATIVE_COST 时改用线性的 KMP；
   // - 其他单次耗时与数据量成正比、但数据量受 JS 堆上限约束的内建（字符串转换、类型化数组、JSON
-  //   等）在调用前过一次检查点（native.checkpoint），超时后不必再等 QuickJS 的 1 万个轮询点。
+  //   等）在调用前过一次检查点（native.checkpoint），超时后不必再等 QuickJS 的一个中断间隔（1000 个轮询点）。
   const NativeObject = Object;
   const NativeArray = Array;
   const NativeInt32Array = Int32Array;

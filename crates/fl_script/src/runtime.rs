@@ -19,7 +19,7 @@
 //! - QuickJS C 内建里按 `length` 做纯 C 循环的数组 / 字符串方法由垫片包装（见 `dom_shim.js`
 //!   「C 内建长循环防护」）。
 //!
-//! QuickJS 每扣满 1 万个轮询点调用一次中断回调。BigInt 运算的耗时随操作数长度超线性增长，
+//! QuickJS 每扣满 1000 个轮询点调用一次中断回调（内置补丁把上游的 1 万降到 1000）。BigInt 运算的耗时随操作数长度超线性增长，
 //! 内置的 `rquickjs-sys`（`third_party/rquickjs-sys`，见其 `PATCHES.md`）按代价折算轮询点
 //! （64 次 limb 运算 = 1 点，大运算内部按块扣减），并把 BigInt 上限降到 64K 位，任意 BigInt
 //! 运算从中断请求到返回的延迟有上界；与输入长度成正比的字符串 / 数字解析 / 正则编译 / 类型化
@@ -53,10 +53,12 @@ use crate::interrupt;
 const DOM_SHIM_JS: &str = include_str!("dom_shim.js");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
-/// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`），执行步预算按此粒度扣减。
-/// 内置补丁把 BigInt 运算按代价折算成轮询点（每 64 次 limb 运算 1 点），计数器扣到 0 时同样
-/// 回调一次，所以「一次回调 = 1 万执行步」的口径不变，BigInt 计算也消耗执行步预算。
-const STEPS_PER_INTERRUPT_POLL: u64 = 10_000;
+/// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`，内置补丁 P8 从上游的 1 万
+/// 降到 1000，必须与这两个 C 常量一致），执行步预算按此粒度扣减。内置补丁把 BigInt 运算等原生
+/// 工作按代价折算成轮询点，计数器扣到 0 时同样回调一次，所以「一次回调 = 1000 执行步」的口径
+/// 不变；单次计费超过一个间隔的只按一个间隔扣预算。回调本身只做几次 `Cell` 读写和一次读时钟，
+/// 间隔降到 1000 后普通代码的开销仍在噪声内（`docs/script-engine.md` §4）。
+const STEPS_PER_INTERRUPT_POLL: u64 = 1_000;
 /// 宿主等待工作线程时在墙钟上限之外多给的宽限（让工作线程先在引擎内自行中断并报超时）。
 const HOST_WAIT_GRACE: Duration = Duration::from_millis(200);
 
@@ -149,7 +151,7 @@ pub struct ScriptConfig {
     /// 超时后会话作废。
     pub call_time_limit: Duration,
     /// 整个会话生命周期内可执行的 QuickJS 执行步总数：引擎轮询中断的计数点（函数调用、循环回跳、
-    /// 正则回溯步），同步 / 异步、回调内外都计数，按 1 万步粒度扣减；耗尽后会话作废。
+    /// 正则回溯步），同步 / 异步、回调内外都计数，按 1000 步粒度扣减；耗尽后会话作废。
     pub instruction_budget: u64,
     /// JS 堆上限（字节，`JS_SetMemoryLimit`）；超限抛 `InternalError: out of memory`。
     pub memory_limit: usize,

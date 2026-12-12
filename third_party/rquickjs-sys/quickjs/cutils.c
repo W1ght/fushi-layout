@@ -915,6 +915,10 @@ void rqsort_progress(void *base, size_t nmemb, size_t size, cmp_f cmp,
                 swap(pj, pj - size, size);
         }
     }
+    /* fushi-layout patch (PATCHES.md P7): report the rest, so that many
+       small sorts are charged too */
+    if (progress && pending)
+        progress(opaque, pending);
 }
 
 /*---- Portable time functions ----*/

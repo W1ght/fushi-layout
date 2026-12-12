@@ -846,7 +846,7 @@ fn q2_large_allocations_hit_memory_limit() {
 #[test]
 fn q3_catastrophic_regex_is_interrupted_inside_engine() {
     // Boa 的 regress 回溯不可中断，只能靠宿主丢弃线程（线程在后台继续跑）。QuickJS-ng 的 libregexp
-    // 每 1 万回溯步轮询一次中断回调：墙钟上限一到就在引擎内被打断（不可被 catch），工作线程正常
+    // 每 1000 回溯步（P8，上游 1 万）轮询一次中断回调：墙钟上限一到就在引擎内被打断（不可被 catch），工作线程正常
     // 返回作废应答，而不是走宿主「限时等待超时 → 丢弃线程」的兜底路径。
     let mut sess = ScriptSession::new("<html><body></body></html>", timed_config()).unwrap();
     let t = Instant::now();
@@ -2020,6 +2020,22 @@ fn assert_loops_interrupted_in_engine(cases: &[(&str, &str)]) {
     }
 }
 
+/// 同 [`assert_loops_interrupted_in_engine`]，但只接受墙钟超时：计费按工作量折算执行步，
+/// 若折算偏重，默认 2 亿步的预算会先于 1 s 墙钟耗尽，这里把这种过量计费当作失败。
+fn assert_loops_hit_wall_clock(cases: &[(&str, &str)]) {
+    for &(setup, op) in cases {
+        let mut sess =
+            ScriptSession::new("<html><body></body></html>", quick_config(1000)).unwrap();
+        sess.eval_script(setup)
+            .unwrap_or_else(|e| panic!("{setup}：{e}"));
+        let err = sess
+            .eval_script(&format!("for (;;) {{ try {{ {op}; }} catch (e) {{}} }}"))
+            .unwrap_err();
+        assert_eq!(err, "脚本执行超过墙钟上限，会话已作废", "{op}");
+        assert_worker_exits(sess, Duration::from_secs(1));
+    }
+}
+
 /// 逐字符转写（URI 编解码、`escape` / `unescape`、`RegExp.escape`、`re.source` 的转义）在 C 循环里
 /// 没有轮询点，修复前每次调用只算一个轮询点（复审实测 `escape(1e7)` 循环要 88 分钟才询问一次）。
 #[test]
@@ -2176,9 +2192,9 @@ fn array_copy_methods_are_interrupted_in_engine() {
 /// 直线代码没有回跳：巨大的函数体、对象字面量、字面量多参数调用每次调用只算一个轮询点。
 #[test]
 fn straight_line_code_is_interrupted_in_engine() {
-    assert_loops_interrupted_in_engine(&[
+    assert_loops_hit_wall_clock(&[
         (
-            "var f = eval('(function () { var x = 0;' + 'x = x + 1;'.repeat(1e5) + 'return x; })');",
+            "var f = eval('(function () { var x = 0;' + 'x = x + 1;'.repeat(3e4) + 'return x; })');",
             "f()",
         ),
         (
@@ -2194,9 +2210,10 @@ fn straight_line_code_is_interrupted_in_engine() {
 }
 
 /// 类型化数组无比较器排序（`rqsort` 没有轮询点，单次 4000 万元素约 1 s）与 `JSON.stringify`。
+/// 只接受墙钟超时：P7 的计数排序计费偏重，4000 万元素的循环 0.7 s 就耗尽了预算（P8 修正）。
 #[test]
 fn typed_array_sort_and_json_are_interrupted_in_engine() {
-    assert_loops_interrupted_in_engine(&[
+    assert_loops_hit_wall_clock(&[
         (
             "var t = new Uint8Array(4e7), b = new Uint8Array(65536); \
              for (var i = 0; i < 65536; i++) b[i] = (i * 2654435761) >>> 24; \
@@ -2256,6 +2273,157 @@ fn p7_charged_paths_results_unchanged() {
             "var o = {a: [1, 2, {b: 'x'}], c: new Array(5000).fill(null)}; \
              var s = JSON.stringify(o); [s.length, JSON.stringify(JSON.parse(s)) === s].join()",
             "25027,true",
+        ),
+    ];
+    for (code, want) in checks {
+        assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
+    }
+}
+
+// ---- PATCHES.md P8 ----
+
+/// 大量小数组排序：计数排序只用于足够长的 8 / 16 位数组，写回阶段按写出的元素数计费；
+/// 小数组走快排，按实际比较次数计费，不会把预算耗在空桶上。
+#[test]
+fn many_small_typed_array_sorts_do_not_exhaust_budget() {
+    // 只测预算是否被误耗尽，墙钟放宽到 60 s（不测时间）。
+    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(60_000)).unwrap();
+    let checks = [
+        (
+            "var n = 0; for (var k = 0; k < 4000; k++) { var s = new Int16Array(64); \
+             for (var i = 0; i < 64; i++) s[i] = 64 - i; s.sort(); n += s[0]; } n",
+            "4000",
+        ),
+        (
+            "var n = 0; for (var k = 0; k < 2e4; k++) { var s = new Uint8Array(16); \
+             for (var i = 0; i < 16; i++) s[i] = 16 - i; s.sort(); n += s[0]; } n",
+            "20000",
+        ),
+        (
+            "var t = new Uint16Array(65536); for (var i = 0; i < 65536; i++) t[i] = 65535 - i; \
+             for (var k = 0; k < 3; k++) { t.reverse(); t.sort(); } t[0] + ',' + t[65535]",
+            "0,65535",
+        ),
+    ];
+    for (code, want) in checks {
+        assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
+    }
+}
+
+/// 原生构造器（`Reflect.construct`、`new X(...a)`）不经过 `JS_CallInternal` 入口，参数个数在
+/// 构造入口计费。
+#[test]
+fn native_constructor_arguments_are_interrupted_in_engine() {
+    let arr = "var a = new Array(65535).fill(1);";
+    assert_loops_hit_wall_clock(&[
+        ("var o = {length: 65535};", "Reflect.construct(Array, o)"),
+        ("var o = {length: 65535};", "Reflect.construct(Boolean, o)"),
+        (arr, "new Boolean(...a)"),
+    ]);
+}
+
+/// 长循环体、async 函数体与生成器：入口计费只在调用时一次，循环回跳与生成器恢复也要按长度计费。
+#[test]
+fn long_loop_bodies_and_generators_are_interrupted_in_engine() {
+    let body = "'x = x + 1;'.repeat(3e4)";
+    let fn_loop =
+        format!("var f = eval('(function () {{ var x = 0; for (;;) {{' + {body} + '}} }})');");
+    let do_loop = format!(
+        "var f = eval('(function () {{ var x = 0; do {{' + {body} + '}} while (x > 0); }})');"
+    );
+    let async_fn = format!("var f = eval('(async function () {{ var x = 0;' + {body} + '}})');");
+    let gen = format!(
+        "var g = eval('(function* () {{ var x = 0; for (;;) {{ yield;' + {body} + '}} }})'); var it = g();"
+    );
+    let gen_once = format!("var g = eval('(function* () {{ var x = 0;' + {body} + 'yield; }})');");
+    assert_loops_hit_wall_clock(&[
+        (&fn_loop, "f()"),
+        (&do_loop, "f()"),
+        (&async_fn, "f()"),
+        (&gen, "it.next()"),
+        (&gen_once, "g().next()"),
+    ]);
+}
+
+/// 深原型链：每次取不存在的属性、`in`、`instanceof` 都走完整条链，链上没有轮询点。
+#[test]
+fn deep_prototype_chains_are_interrupted_in_engine() {
+    let setup = "var o = {}; for (var i = 0; i < 3e4; i++) o = Object.create(o);";
+    assert_loops_hit_wall_clock(&[
+        (setup, "o.zz"),
+        (setup, "'zz' in o"),
+        (setup, "o instanceof Date"),
+    ]);
+}
+
+/// 正则编译：字符类逐个并入区间是平方级，`\p{…}` 加 `i` 的大小写折叠单个字符类就很贵；编译期
+/// 按处理的区间端点计费、可被中断。
+#[test]
+fn regexp_compilation_is_interrupted_in_engine() {
+    assert_loops_interrupted_in_engine(&[
+        (
+            "var pat = '[' + Array.from({length: 2e4}, (_, i) => String.fromCharCode(0x1000 + 2 * i)).join('') + ']';",
+            "new RegExp(pat)",
+        ),
+        ("var pat = '[\\\\p{L}]'.repeat(2e4);", "new RegExp(pat, 'iu')"),
+    ]);
+}
+
+/// 错误栈：每个栈帧都线性扫一遍所在函数的行号表，大函数里深调用栈上的每次抛错都很贵（最内层
+/// 的抛错循环只有回跳，没有调用入口的计费）。
+#[test]
+fn error_stack_construction_is_interrupted_in_engine() {
+    assert_loops_interrupted_in_engine(&[(
+        "Error.stackTraceLimit = 64; var f = eval('(function f(d) { var x = 0; if (d < -1) {' + \
+         'x = x + 1;\\n'.repeat(3e4) + '} if (d > 0) return f(d - 1); \
+         for (;;) { try { null.x } catch (e) {} } })');",
+        "f(63)",
+    )]);
+}
+
+/// 计费不改变结果：长计数排序、原生构造器、长循环 / 生成器、原型链、正则编译、错误栈。
+#[test]
+fn p8_charged_paths_results_unchanged() {
+    // 只比结果，墙钟放宽到 60 s（debug 构建下这些循环较慢）。
+    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(60_000)).unwrap();
+    let checks = [
+        (
+            "var t = new Int16Array(40000); for (var i = 0; i < t.length; i++) t[i] = Math.imul(i, 2654435761) >> 16; \
+             var u = new Uint16Array(70000); for (var i = 0; i < u.length; i++) u[i] = Math.imul(i, 40503) >>> 16; \
+             var v = new Uint8Array(300); for (var i = 0; i < 300; i++) v[i] = (i * 97) & 255; \
+             t.sort(); u.sort(); v.sort(); \
+             function ok(a) { for (var i = 1; i < a.length; i++) if (a[i - 1] > a[i]) return false; return true; } \
+             function h(a) { var x = 0; for (var i = 0; i < a.length; i++) x = (Math.imul(x, 31) + a[i]) | 0; return x; } \
+             [ok(t), ok(u), ok(v), t[0], t[39999], u[0], u[69999], v[0], v[299], h(t), h(u), h(v)].join()",
+            "true,true,true,-32768,32765,0,43261,0,255,667097743,-1769511361,-979185666",
+        ),
+        (
+            "var a = new Array(70).fill(2); \
+             [Reflect.construct(Array, a).length, new Boolean(...a).valueOf(), Reflect.construct(Array, [3]).length].join()",
+            "70,true,3",
+        ),
+        (
+            "var f = eval('(function () { var x = 0, n = 0; for (;;) {' + 'x = x + 1;'.repeat(1000) + \
+             'if (++n == 3) return x; } })'); \
+             var g = eval('(function* () { var x = 0; for (;;) { yield x;' + 'x = x + 1;'.repeat(1000) + '} })'); \
+             var it = g(); it.next(); it.next(); [f(), it.next().value].join()",
+            "3000,2000",
+        ),
+        (
+            "var o = {}, b = o; b.q = 5; for (var i = 0; i < 100; i++) o = Object.create(o); \
+             o.w = 1; [o.q, 'q' in o, o.zz, o instanceof Object, Object.getPrototypeOf(o).w].join()",
+            "5,true,,true,",
+        ),
+        (
+            "var re = new RegExp('[' + Array.from({length: 200}, (_, i) => String.fromCharCode(0x1000 + 2 * i)).join('') + ']'); \
+             var ri = new RegExp('[\\\\p{Lu}]', 'iu'); \
+             [re.test('\\u1002'), re.test('\\u1003'), ri.test('a'), ri.test('1')].join()",
+            "true,false,true,false",
+        ),
+        (
+            "function d(n) { if (n) return d(n - 1); try { null.x } catch (e) { return e.stack.split('\\n').length > 5; } } \
+             d(10)",
+            "true",
         ),
     ];
     for (code, want) in checks {

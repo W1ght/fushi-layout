@@ -549,8 +549,8 @@ void rqsort(void *base, size_t nmemb, size_t size,
 /* fushi-layout patch (PATCHES.md P7): like rqsort(), but calls
    progress(arg, n) with an upper bound n of the comparisons done since the
    last call (in batches of at least 65536, between segments) and during the
-   heapsort fallback; a non zero return stops the sort, leaving the array
-   partially sorted. */
+   heapsort fallback, and once more at the end with the rest; a non zero
+   return stops the sort, leaving the array partially sorted. */
 void rqsort_progress(void *base, size_t nmemb, size_t size,
                      int (*cmp)(const void *, const void *, void *),
                      void *arg, int (*progress)(void *, size_t));
