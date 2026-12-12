@@ -998,7 +998,12 @@ fn assert_worker_exits(sess: ScriptSession, within: Duration) {
 #[test]
 fn quota_set_attribute_bytes_is_catchable() {
     // 原探针：40 × 16 MiB 属性值，修复前 Rust 侧持有 640 MiB。
-    let mut sess = body_session();
+    // 造 16 MiB 字符串在 debug 构建、并行负载下可能超过默认 2 s 墙钟：放宽墙钟（本测试不测时间）。
+    let mut sess = ScriptSession::new(
+        "<!DOCTYPE html><html><body><div id=a></div></body></html>",
+        quick_config(60_000),
+    )
+    .unwrap();
     let r = sess
         .eval_script(
             "var e = document.body; var r = 'ok';\
@@ -1099,7 +1104,12 @@ fn listener_errors_are_bounded_in_rust() {
 
 #[test]
 fn quota_pending_timers_is_catchable() {
-    let mut sess = body_session();
+    // 2 万次原生调用：debug 构建、并行负载下可能超过默认 2 s 墙钟，放宽墙钟（本测试不测时间）。
+    let mut sess = ScriptSession::new(
+        "<!DOCTYPE html><html><body><div id=a></div></body></html>",
+        quick_config(60_000),
+    )
+    .unwrap();
     let r = sess
         .eval_script(
             "var r = 'ok'; try { for (var i = 0; i < 20000; i++) setTimeout(function () {}, 1000); }\
