@@ -3367,7 +3367,8 @@ impl<'a> LayoutContext<'a> {
                 .map_or((style.font_size * 1.2).round(), |f| {
                     f.metrics(style.font_size).line_height_normal
                 }),
-            LineHeight::Number(n) => snap_layout_unit(style.font_size * n),
+            // 无单位行高继承倍率。先将当前元素字号就近量化，再截取乘积的布局单位。
+            LineHeight::Number(n) => floor_layout_unit(snap_layout_unit(style.font_size) * n),
             LineHeight::LengthPx(px) => snap_layout_unit(px),
         }
     }

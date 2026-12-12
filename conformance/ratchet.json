@@ -13,7 +13,7 @@
       "total": 6
     },
     "arabic/marks": {
-      "pass": 4,
+      "pass": 5,
       "total": 6
     },
     "arabic/numerals": {
@@ -25,7 +25,7 @@
       "total": 6
     },
     "cyrillic/combining-marks": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "cyrillic/hyphens": {
@@ -293,7 +293,7 @@
       "total": 9
     },
     "latin/combining-marks": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "latin/hyphens": {
@@ -325,7 +325,7 @@
       "total": 6
     },
     "thai/marks": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "thai/text-align-justify": {

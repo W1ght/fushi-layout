@@ -401,6 +401,22 @@ fn empty_block_margins_collapse_through() {
     assert_eq!(node(&dump, "1/0/4").rect.y, 79.0);
 }
 
+#[test]
+fn unitless_line_height_uses_the_childs_rounded_font_size() {
+    let dump = render(
+        r#"<!doctype html><style>body { margin: 0; line-height: 2 }</style><body>
+        <div style="font-size: 15.4px">a<br>b<br>c</div>
+        <div style="font-size: 16.1px">a<br>b<br>c</div>
+        <div style="font-size: 18.4px; line-height: 1.75">a<br>b<br>c</div>
+        <div style="font-size: 15.4px; line-height: 28px">a<br>b</div></body>"#,
+    );
+    // 三个小数字号分别覆盖进位、舍去和倍率乘积仍有不足一个布局单位的尾数。
+    assert_eq!(node(&dump, "1/0").rect.height, 3.0 * 30.8125);
+    assert_eq!(node(&dump, "1/1").rect.height, 3.0 * 32.1875);
+    assert_eq!(node(&dump, "1/2").rect.height, 3.0 * 32.203125);
+    assert_eq!(node(&dump, "1/3").rect.height, 56.0);
+}
+
 /// 审查项 8：行盒高度由支柱与各行内盒（自身字号、半行距）按基线对齐取并集，大字号内容撑高行盒。
 #[test]
 fn line_box_grows_with_larger_inline_content() {
