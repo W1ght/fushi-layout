@@ -10,3 +10,4 @@ node_modules/
 *.local.md
 *.mdx
 *.mdd
+/tools/script-engine-bench/target/

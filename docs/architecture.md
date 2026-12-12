@@ -27,7 +27,7 @@ HTML 解析 → 样式（级联 / 计算值）→ 盒树 → 布局（块 / 行�
 
 ## 脚本（词典条目）
 
-MDX 词典条目常自带脚本（常见 jQuery），因此引擎内嵌 JS 引擎（Boa 或 QuickJS，实测选型）并实现词典用 DOM 子集，验收标准是跑通 jQuery 与抽样词典脚本。详见 [dictionaries.md](dictionaries.md#脚本)。脚本只能改 DOM / 样式，不能联网；`entry://`、`sound://` 等交给宿主。
+MDX 词典条目常自带脚本（常见 jQuery），因此引擎内嵌 JS 引擎（QuickJS，经 `rquickjs`；2026-12-11 在 #18 按实测裁定，见 [script-engine.md](script-engine.md)）并实现词典用 DOM 子集，验收标准是跑通 jQuery 与抽样词典脚本。详见 [dictionaries.md](dictionaries.md#脚本)。脚本只能改 DOM / 样式，不能联网；`entry://`、`sound://` 等交给宿主。
 
 ## 样式层
 
@@ -36,7 +36,7 @@ MDX 词典条目常自带脚本（常见 jQuery），因此引擎内嵌 JS 引�
 ## 候选依赖（待评估，需实测再定）
 
 - 样式：Stylo（Servo 的 CSS 引擎，MPL-2.0，与本仓库同许可）；
-- 脚本：Boa（纯 Rust）或 QuickJS（rquickjs）；
+- 脚本：QuickJS（rquickjs，已选定，见 [script-engine.md](script-engine.md)；Boa 仅留作基准对照）；
 - 布局：Taffy（弹性 / 网格）+ 自研块 / 行内 / 竖排；
 - 文本：ICU4X、HarfBuzz 的 Rust 实现、Parley 的部分组件。
 
