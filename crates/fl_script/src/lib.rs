@@ -1,7 +1,7 @@
 //! fushi-layout 沙箱词典脚本运行时与 DOM 子集（基于 QuickJS-ng，经 `rquickjs` 安全 API 调用，本 crate 零 `unsafe`）。
 //!
 //! 对齐 Issue #18 与 `docs/script-engine.md`（2026-12-11 裁定选 QuickJS）：
-//! - 使用 `rquickjs`（MIT）内置的 QuickJS-ng（MIT），均兼容本仓 GPL-3.0；
+//! - 使用 `rquickjs`（MIT）内置的 QuickJS-ng（MIT），均兼容本仓 MPL-2.0；
 //! - 提供覆盖词典脚本与 jQuery 3.x 的 DOM 子集（查询、节点增删改、`innerHTML`/`textContent`、
 //!   `classList`、`style`、属性、事件捕获/冒泡、`getComputedStyle`、`getBoundingClientRect`、
 //!   动态 `<script>`、虚拟时钟定时器）；

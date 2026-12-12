@@ -23,7 +23,7 @@
 |---|---|---|
 | 实现语言与构建 | C 引擎 + Rust 绑定，`rquickjs-sys` 用 `cc` 编译内置源码，需要各端 C 编译器（§5） | 纯 Rust，零 C 工具链 |
 | `unsafe` 边界 | 绑定层内部是 FFI；`fl_script` 只用安全 API，全 crate 零 `unsafe` | 零 `unsafe` |
-| 许可证（本仓 `GPL-3.0-only`） | `rquickjs` / `rquickjs-core` / `rquickjs-sys`：MIT；QuickJS-ng：MIT。均与 GPL-3.0 兼容 | `MIT OR Unlicense`，兼容 |
+| 许可证（本仓 `MPL-2.0`） | `rquickjs` / `rquickjs-core` / `rquickjs-sys`：MIT；QuickJS-ng：MIT。均与 MPL-2.0 兼容 | `MIT OR Unlicense`，兼容 |
 | Rust MSRV（本仓 `1.85`） | `0.11` 为 1.85，兼容；`0.12+` 需要 1.87 | `0.20` 为 1.82；`0.21+` 需 1.88 |
 | 真实 jQuery 3.7.1 | **必跑测试**（读仓库内 `conformance/corpus/dict/mdx/vendor/jquery-3.7.1.min.js`）：`ready`、`.addClass/.attr/.css`、`.on('click')`、`.toggle()`、`.html('<script>…')`（DOMEval）、`.fadeIn(200)` 虚拟时钟动画全部通过（`real_jquery_3_7_1_runs_in_quickjs_dom_subset`） | PR #33 时实测可跑通同样操作（本基准的最小桥跑通 `ready` + `.toggle()`） |
 | 冷启动 / 加载 jQuery / 内存 | 见 §2.1：加载 jQuery min **10.2 ms**，峰值堆 **1.4 MiB**（含全部沙箱开销） | 见 §2.1：加载 jQuery min **34.2 ms**，峰值堆 **4.9 MiB**（最小桥，不含沙箱开销） |
@@ -139,7 +139,7 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 - `rquickjs-sys` 内置 QuickJS-ng 源码，构建时用 `cc` 调本机 C 编译器编译，并使用 crate 自带的预生成绑定（不需要 libclang）。
 - 已验证：Windows x64 MSVC 本地（rustc 1.96.0）`cargo build` / `cargo test` / `cargo clippy --all-targets -- -D warnings` 通过；CI（ubuntu-latest，rustc 1.100.1，系统 gcc）`fmt` / `clippy -D warnings` / `test` 全绿；macOS arm64（Apple clang 21，rustc 1.99.1）在临时目录 clone 分支后离线（`cargo vendor` 依赖）`cargo test -p fl_script` 23 项全部通过；审查修复后（a9239a8）同法离线构建，debug 与 release 下 37 项（集成 36 + 单元 1）全部通过。
 - **iOS / Android 未测**：`rquickjs-sys 0.11` 自带的预生成绑定只覆盖 Linux / macOS / Windows / wasm 等目标，不含 `*-apple-ios` 与 `*-linux-android`；这两端需要开启 `rquickjs` 的 `bindgen` 特性（构建机需 libclang）或等上游补绑定，接入移动端时再定。
-- 许可证：`rquickjs`、`rquickjs-core`、`rquickjs-sys` 为 MIT；内置的 QuickJS-ng 为 MIT（版权归 Fabrice Bellard、Charlie Gordon、Ben Noordhuis、Saúl Ibarra Corretgé）。MIT 与本仓 `GPL-3.0-only` 兼容，分发时保留其版权与许可声明。
+- 许可证：`rquickjs`、`rquickjs-core`、`rquickjs-sys` 为 MIT；内置的 QuickJS-ng 为 MIT（版权归 Fabrice Bellard、Charlie Gordon、Ben Noordhuis、Saúl Ibarra Corretgé）。MIT 与本仓 `MPL-2.0` 兼容，分发时保留其版权与许可声明。
 
 ## 6. 迁移带来的接口变化（相对 PR #33 的 Boa 版）
 

@@ -2,7 +2,7 @@
 name = "script-engine-bench"
 version = "0.0.0"
 edition = "2021"
-license = "GPL-3.0-only"
+license = "MPL-2.0"
 publish = false
 description = "Issue #18：QuickJS（fl_script 生产实现）与 Boa 加载运行 jQuery 3.7.1 的对比基准，不进 workspace 默认构建"
 
