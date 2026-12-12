@@ -25,11 +25,11 @@
       "total": 6
     },
     "armenian/hyphens": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "armenian/line-break": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "cyrillic/combining-marks": {
@@ -201,7 +201,7 @@
       "total": 6
     },
     "georgian/line-break": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "greek/combining-marks": {
@@ -209,7 +209,7 @@
       "total": 6
     },
     "greek/line-break": {
-      "pass": 2,
+      "pass": 3,
       "total": 6
     },
     "greek/text-transform": {
