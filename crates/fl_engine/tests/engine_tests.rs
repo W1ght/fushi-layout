@@ -223,6 +223,14 @@ fn node<'a>(dump: &'a LayoutDump, path: &str) -> &'a BoxNode {
     find(&dump.root, path).unwrap_or_else(|| panic!("找不到节点 {path}"))
 }
 
+#[test]
+fn nested_var_fallback_preserves_width() {
+    let dump = render(include_str!("corpus/nested-var-fallback.html"));
+    assert_eq!(node(&dump, "1/0").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2").rect.width, 42.0);
+}
+
 /// 审查项 4：块容器里文本与块兄弟并列时包进匿名块盒（CSS 2 §9.2.1.1），文本不丢、占行高。
 #[test]
 fn anonymous_block_boxes_keep_text_around_block_siblings() {
