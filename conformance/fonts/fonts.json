@@ -12,6 +12,8 @@
     { "family": "FL Noto Sans Math", "path": "ofl/notosansmath/NotoSansMath-Regular.ttf", "file": "NotoSansMath.ttf", "sha256": "3f495fe933c06786e4d5f6d86b8ee70b6753a68ee3b9d87528726de0f6e2c47d" },
     { "family": "FL Noto Sans Symbols 2", "path": "ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf", "file": "NotoSansSymbols2.ttf", "sha256": "7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21" },
     { "family": "FL Noto Emoji", "path": "ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf", "file": "NotoEmoji.ttf", "sha256": "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551" },
+    { "family": "FL Noto Color Emoji", "path": "ofl/notocoloremoji/NotoColorEmoji-Regular.ttf", "file": "NotoColorEmoji.ttf", "sha256": "4d82a18d8d95f60ba883ce242bbadbf84a576e987745dd7ba38d71c67cff2d73" },
+    { "family": "FL Noto Sans Mongolian", "path": "ofl/notosansmongolian/NotoSansMongolian-Regular.ttf", "file": "NotoSansMongolian.ttf", "sha256": "caea465b44ff4a2c0ab7bc4a2da4abcb1cf10658d70c5e49f08c9e07ae589c3a" },
     { "family": "FL Plangothic P1", "source": "https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic_Project/releases/download/V2.9.5795/", "path": "PlangothicP1-Regular.ttf", "file": "PlangothicP1.ttf", "sha256": "550b5d0775b15405946b18f4843df439a51e69508d7e6778d94c1f7a53dc5ad6" },
     { "family": "FL Ahem", "source": "https://raw.githubusercontent.com/web-platform-tests/wpt/ad629d27cb65939098a0f994681e44c0c07f28d2/", "path": "fonts/Ahem.ttf", "file": "Ahem.ttf", "sha256": "b719ecb31c5b21fc573c03f6421c74ac63c271a5a3ff841e34f9705fb94b8448" }
   ]

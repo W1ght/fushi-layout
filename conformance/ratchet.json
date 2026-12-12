@@ -188,6 +188,18 @@
       "pass": 0,
       "total": 0
     },
+    "emoji/font-fallback": {
+      "pass": 3,
+      "total": 6
+    },
+    "emoji/variation-selectors": {
+      "pass": 0,
+      "total": 6
+    },
+    "emoji/zwj-sequences": {
+      "pass": 0,
+      "total": 6
+    },
     "han-simplified/font-fallback": {
       "pass": 6,
       "total": 6
@@ -318,6 +330,14 @@
     },
     "latin/text-transform": {
       "pass": 5,
+      "total": 6
+    },
+    "mongolian/joining": {
+      "pass": 3,
+      "total": 6
+    },
+    "mongolian/vertical": {
+      "pass": 0,
       "total": 6
     },
     "thai/dictionary-line-break": {
