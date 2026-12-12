@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crates/fl_script"]
+# 内置的第三方 crate 只经下方 [patch] 使用，不作为工作区成员（不跑本仓的 fmt / clippy / lints）。
+exclude = ["third_party/rquickjs-sys"]
 
 [workspace.package]
 version = "0.1.0"
@@ -28,3 +30,8 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# rquickjs-sys 0.11.0 的内置副本：给 QuickJS-ng 打了「BigInt 运算按代价扣中断计数、BigInt 上限 64K 位」补丁，
+# 修改逐条见 third_party/rquickjs-sys/PATCHES.md。升级 rquickjs 时须同步重做补丁。
+[patch.crates-io]
+rquickjs-sys = { path = "third_party/rquickjs-sys" }

@@ -7,23 +7,167 @@
 (function (global, native, options) {
   'use strict';
 
+  // ---------- 初始化时捕获的内建 ----------
+  // 词典脚本可以改写全局绑定（`JSON = …`）与内建对象 / 原型上的方法（`JSON.parse`、
+  // `Array.prototype.map`、`Map.prototype.get`、`Array.prototype[Symbol.iterator]`、
+  // `Object.prototype` 上的访问器……）。垫片若在运行时再去查找这些方法，脚本就能截获垫片
+  // 传入的内部数据与闭包：改写 `JSON.parse` 可让 `wrapNode` 包装任意句柄，改写数组 `map`
+  // 能拿到 `wrapNode` 回调，改写 `Map.prototype.get` 能让 `idOf` 接受伪造对象。
+  //
+  // 因此这里在任何词典脚本运行之前一次性捕获所需的全局构造函数与方法，之后垫片的运行时路径
+  // 只经这些引用调用（`mapGet(nodeCache, k)` 而不是 `nodeCache.get(k)`）；内部数组 / Map
+  // 不用 `for…of`、展开、数组解构（它们走可改写的迭代器协议），属性描述符、Proxy handler 与
+  // 内部记录对象都不带原型（`__proto__: null`），缺失的键不会落到可改写的 `Object.prototype`。
+  // 初始化阶段（脚本运行前）的代码不受此限制。
+  const {
+    Object, Array, String, Number, Boolean, Map, WeakMap, Proxy, Reflect, JSON, Math, Symbol,
+    Error, TypeError, Date, Int32Array, Uint8Array, RegExp, ArrayBuffer,
+  } = global;
   const reflectApply = Reflect.apply;
-  const maxErrorChars = Math.max(0, Number(options.maxErrorChars) || 0);
-  const nodeCache = new Map();
-  const listenerMap = new Map();
-  const timerCallbacks = new Map();
-  let readyStateValue = 'loading';
+  const functionCall = Function.prototype.call;
+  const functionBind = Function.prototype.bind;
+  // `uncurry(Map.prototype.get)(m, k)` 等价于原始的 `m.get(k)`：绑定函数直接调用捕获的
+  // `Function.prototype.call`，不再查找任何可改写的属性。
+  const uncurry = (fn) => reflectApply(functionBind, functionCall, [fn]);
 
-  function camelToKebab(prop) {
-    if (prop === 'cssFloat' || prop === 'styleFloat') return 'float';
-    if (prop.startsWith('--')) return prop;
-    return prop.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
+  const objectDefineProperty = Object.defineProperty;
+  const objectSetPrototypeOf = Object.setPrototypeOf;
+  const objectHasOwn = Object.hasOwn;
+  const jsonParse = JSON.parse;
+  const mathMax = Math.max;
+  const mathImul = Math.imul;
+  const reflectGet = Reflect.get;
+  const reflectSet = Reflect.set;
+  const NativeMap = Map;
+  const NativeWeakMap = WeakMap;
+  const NativeProxy = Proxy;
+  const mapGet = uncurry(Map.prototype.get);
+  const mapSet = uncurry(Map.prototype.set);
+  const mapHas = uncurry(Map.prototype.has);
+  const mapDelete = uncurry(Map.prototype.delete);
+  const mapForEach = uncurry(Map.prototype.forEach);
+  const weakMapGet = uncurry(WeakMap.prototype.get);
+  const weakMapSet = uncurry(WeakMap.prototype.set);
+  const arrayJoin = uncurry(Array.prototype.join);
+  const stringSlice = uncurry(String.prototype.slice);
+  const stringIndexOf = uncurry(String.prototype.indexOf);
+  const stringCharCodeAt = uncurry(String.prototype.charCodeAt);
+  const stringToLowerCase = uncurry(String.prototype.toLowerCase);
+  const stringToUpperCase = uncurry(String.prototype.toUpperCase);
+  const stringTrim = uncurry(String.prototype.trim);
+  const stringPadStart = uncurry(String.prototype.padStart);
+  const stringFromCharCode = String.fromCharCode;
+
+  // 原生桥不带原型：读一个它没有的键不会走到脚本在 `Object.prototype` 上装的访问器（那会把
+  // `native` 作为 `this` 交出去）。
+  objectSetPrototypeOf(native, null);
+
+  // 内部列表：无原型数组，按下标读写不会触发 `Array.prototype` 上脚本装的访问器。
+  function newList() {
+    const list = [];
+    objectSetPrototypeOf(list, null);
+    return list;
   }
 
+  function listPush(list, value) {
+    list[list.length] = value;
+  }
+
+  // 为新对象定义普通数据属性（等价于赋值，但不会触发原型链上脚本装的 setter）。
+  function defineData(obj, name, value) {
+    objectDefineProperty(obj, name, {
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  function startsWithAt(s, prefix, at) {
+    if (s.length - at < prefix.length) return false;
+    for (let i = 0; i < prefix.length; i++) {
+      if (stringCharCodeAt(s, at + i) !== stringCharCodeAt(prefix, i)) return false;
+    }
+    return true;
+  }
+
+  // ASCII 空白（HTML 的 class / token 分隔符）。
+  function isAsciiSpace(c) {
+    return c === 32 || c === 9 || c === 10 || c === 12 || c === 13;
+  }
+
+  // 按 ASCII 空白切分（不经过正则与可改写的 `split`）。
+  function splitTokens(raw) {
+    const out = newList();
+    const s = String(raw);
+    let start = -1;
+    for (let i = 0; i <= s.length; i++) {
+      const space = i === s.length || isAsciiSpace(stringCharCodeAt(s, i));
+      if (space) {
+        if (start >= 0) listPush(out, stringSlice(s, start, i));
+        start = -1;
+      } else if (start < 0) {
+        start = i;
+      }
+    }
+    return out;
+  }
+
+  function listIndexOf(list, value) {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] === value) return i;
+    }
+    return -1;
+  }
+
+  // 把内部列表复制成交给脚本的普通数组。
+  function toScriptArray(list) {
+    const out = new Array(list.length);
+    for (let i = 0; i < list.length; i++) out[i] = list[i];
+    return out;
+  }
+
+  const maxErrorChars = mathMax(0, Number(options.maxErrorChars) || 0);
+  const documentHandle = Number(options.documentHandle) || 0;
+  // 句柄 → 包装对象（同一节点始终是同一个包装）。
+  const nodeCache = new NativeMap();
+  // 包装对象 → 句柄：`idOf` 只认这里登记过的对象（不读脚本可伪造的 `_id`）。
+  const wrapperIds = new NativeWeakMap();
+  // DOMTokenList → 所属元素句柄（不放在脚本可改写的属性上）。
+  const tokenListIds = new NativeWeakMap();
+  const listenerMap = new NativeMap();
+  const timerCallbacks = new NativeMap();
+  let readyStateValue = 'loading';
+
+  // `fontSize` → `font-size`（逐字符处理，不经过可改写的正则 / `replace`）。
+  function camelToKebab(prop) {
+    if (prop === 'cssFloat' || prop === 'styleFloat') return 'float';
+    if (startsWithAt(prop, '--', 0)) return prop;
+    let out = '';
+    for (let i = 0; i < prop.length; i++) {
+      const c = stringCharCodeAt(prop, i);
+      out += c >= 65 && c <= 90 ? '-' + stringFromCharCode(c + 32) : stringFromCharCode(c);
+    }
+    return out;
+  }
+
+  // `font-size` → `fontSize`（只把 `-` 后的小写 ASCII 字母转大写，与原 `/-([a-z])/g` 一致）。
   function kebabToCamel(prop) {
     if (prop === 'float') return 'cssFloat';
-    if (prop.startsWith('--')) return prop;
-    return prop.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+    if (startsWithAt(prop, '--', 0)) return prop;
+    let out = '';
+    for (let i = 0; i < prop.length; i++) {
+      const c = stringCharCodeAt(prop, i);
+      const next = i + 1 < prop.length ? stringCharCodeAt(prop, i + 1) : -1;
+      if (c === 45 && next >= 97 && next <= 122) {
+        out += stringFromCharCode(next - 32);
+        i++;
+      } else {
+        out += stringFromCharCode(c);
+      }
+    }
+    return out;
   }
 
   class DOMException extends Error {
@@ -36,8 +180,8 @@
   // 原生桥的变更类调用失败时返回 "Name:message" 字符串，这里转成 DOMException。
   function domResult(r) {
     if (typeof r === 'string') {
-      const i = r.indexOf(':');
-      throw new DOMException(r.slice(i + 1), r.slice(0, i));
+      const i = stringIndexOf(r, ':');
+      throw new DOMException(stringSlice(r, i + 1), stringSlice(r, 0, i));
     }
     return r;
   }
@@ -51,37 +195,51 @@
     };
   }
 
-  // 只接受本垫片创建的节点包装对象，拒绝 `{ _id: 123 }` 之类的伪造对象。
+  // 只接受本垫片创建的节点包装对象，拒绝 `{ _id: 123 }`、Proxy 等伪造对象。
   function idOf(node, what) {
     if (node !== null && typeof node === 'object') {
-      const id = node._id;
-      if (typeof id === 'number' && nodeCache.get(id) === node) return id;
+      const id = weakMapGet(wrapperIds, node);
+      if (id !== undefined) return id;
     }
     throw new TypeError((what || 'parameter') + " is not of type 'Node'.");
   }
 
+  // 原型方法 / 访问器的接收者校验（`Node.prototype.appendChild.call({ _id: 1 }, …)` 抛 TypeError）。
+  function thisId(self) {
+    if (self !== null && typeof self === 'object') {
+      const id = weakMapGet(wrapperIds, self);
+      if (id !== undefined) return id;
+    }
+    throw new TypeError('Illegal invocation');
+  }
+
   function parseInlineStyleMap(raw) {
-    const map = new Map();
+    const map = new NativeMap();
     if (!raw) return map;
-    for (const part of String(raw).split(';')) {
-      const idx = part.indexOf(':');
+    const s = String(raw);
+    let start = 0;
+    for (let end = 0; end <= s.length; end++) {
+      if (end < s.length && stringCharCodeAt(s, end) !== 59) continue; // ';'
+      const part = stringSlice(s, start, end);
+      start = end + 1;
+      const idx = stringIndexOf(part, ':');
       if (idx <= 0) continue;
-      const key = part.slice(0, idx).trim().toLowerCase();
-      let val = part.slice(idx + 1).trim();
-      if (val.toLowerCase().endsWith('!important')) {
-        val = val.slice(0, -10).trim();
+      const key = stringToLowerCase(stringTrim(stringSlice(part, 0, idx)));
+      let val = stringTrim(stringSlice(part, idx + 1));
+      if (val.length >= 10 && stringToLowerCase(stringSlice(val, -10)) === '!important') {
+        val = stringTrim(stringSlice(val, 0, -10));
       }
-      if (key && val) map.set(key, val);
+      if (key && val) mapSet(map, key, val);
     }
     return map;
   }
 
   function serializeInlineStyleMap(map) {
-    const parts = [];
-    for (const [k, v] of map.entries()) {
-      parts.push(k + ': ' + v);
-    }
-    return parts.join('; ');
+    const parts = newList();
+    mapForEach(map, (v, k) => {
+      listPush(parts, k + ': ' + v);
+    });
+    return arrayJoin(parts, '; ');
   }
 
   function createStyleProxy(nodeId) {
@@ -90,7 +248,7 @@
         return native.getAttr(nodeId, 'style') || '';
       },
       set cssText(val) {
-        const s = val == null ? '' : String(val).trim();
+        const s = val == null ? '' : stringTrim(String(val));
         if (s) {
           native.setAttr(nodeId, 'style', s);
         } else {
@@ -99,16 +257,16 @@
       },
       getPropertyValue(name) {
         const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        return map.get(String(name).trim().toLowerCase()) || '';
+        return mapGet(map, stringToLowerCase(stringTrim(String(name)))) || '';
       },
       setProperty(name, value) {
-        const key = String(name).trim().toLowerCase();
+        const key = stringToLowerCase(stringTrim(String(name)));
         const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        const s = value == null ? '' : String(value).trim();
+        const s = value == null ? '' : stringTrim(String(value));
         if (!s) {
-          map.delete(key);
+          mapDelete(map, key);
         } else {
-          map.set(key, s);
+          mapSet(map, key, s);
         }
         const serialized = serializeInlineStyleMap(map);
         if (serialized) {
@@ -118,10 +276,10 @@
         }
       },
       removeProperty(name) {
-        const key = String(name).trim().toLowerCase();
+        const key = stringToLowerCase(stringTrim(String(name)));
         const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        const prev = map.get(key) || '';
-        map.delete(key);
+        const prev = mapGet(map, key) || '';
+        mapDelete(map, key);
         const serialized = serializeInlineStyleMap(map);
         if (serialized) {
           native.setAttr(nodeId, 'style', serialized);
@@ -131,19 +289,22 @@
         return prev;
       },
     };
+    const getPropertyValue = target.getPropertyValue;
+    const setProperty = target.setProperty;
 
-    return new Proxy(target, {
+    return new NativeProxy(target, {
+      __proto__: null,
       get(obj, prop, receiver) {
         if (typeof prop === 'symbol' || prop in obj) {
-          return Reflect.get(obj, prop, receiver);
+          return reflectGet(obj, prop, receiver);
         }
-        return obj.getPropertyValue(camelToKebab(String(prop)));
+        return reflectApply(getPropertyValue, obj, [camelToKebab(String(prop))]);
       },
       set(obj, prop, value, receiver) {
         if (typeof prop === 'symbol' || prop in obj) {
-          return Reflect.set(obj, prop, value, receiver);
+          return reflectSet(obj, prop, value, receiver);
         }
-        obj.setProperty(camelToKebab(String(prop)), value);
+        reflectApply(setProperty, obj, [camelToKebab(String(prop)), value]);
         return true;
       },
       has(obj, prop) {
@@ -154,26 +315,27 @@
   }
 
   function createComputedStyleProxy(styleObj) {
-    const target = {
-      getPropertyValue(name) {
-        const key = String(name).trim().toLowerCase();
-        return Object.hasOwn(styleObj, key) ? styleObj[key] : '';
-      },
-    };
-    return new Proxy(target, {
+    function getPropertyValue(name) {
+      const key = stringToLowerCase(stringTrim(String(name)));
+      return objectHasOwn(styleObj, key) ? styleObj[key] : '';
+    }
+    const target = { getPropertyValue };
+    return new NativeProxy(target, {
+      __proto__: null,
       get(obj, prop, receiver) {
         if (typeof prop === 'symbol' || prop in obj) {
-          return Reflect.get(obj, prop, receiver);
+          return reflectGet(obj, prop, receiver);
         }
-        return obj.getPropertyValue(camelToKebab(String(prop)));
+        return getPropertyValue(camelToKebab(String(prop)));
       },
     });
   }
 
   function createDatasetProxy(nodeId) {
-    return new Proxy(
+    return new NativeProxy(
       {},
       {
+        __proto__: null,
         get(_, prop) {
           if (typeof prop === 'symbol') return undefined;
           const attr = 'data-' + camelToKebab(String(prop));
@@ -193,58 +355,78 @@
           return true;
         },
         ownKeys() {
-          const pairs = JSON.parse(native.getAttrsJson(nodeId));
-          const keys = [];
-          for (const [k] of pairs) {
-            if (k.startsWith('data-')) keys.push(kebabToCamel(k.slice(5)));
+          const pairs = jsonParse(native.getAttrsJson(nodeId));
+          const keys = newList();
+          for (let i = 0; i < pairs.length; i++) {
+            const k = pairs[i][0];
+            if (startsWithAt(k, 'data-', 0)) listPush(keys, kebabToCamel(stringSlice(k, 5)));
           }
+          // 引擎按类数组复制这个列表，脚本拿不到它本身。
           return keys;
         },
         getOwnPropertyDescriptor(_, prop) {
           const attr = 'data-' + camelToKebab(String(prop));
           const val = native.getAttr(nodeId, attr);
           if (val === null) return undefined;
-          return { enumerable: true, configurable: true, value: val };
+          return { __proto__: null, enumerable: true, configurable: true, value: val };
         },
       }
     );
   }
 
+  // classList：所属元素句柄存在垫片私有的 WeakMap 里，脚本改不了它指向哪个节点。
+  function tokenListId(self) {
+    if (self !== null && typeof self === 'object') {
+      const id = weakMapGet(tokenListIds, self);
+      if (id !== undefined) return id;
+    }
+    throw new TypeError('Illegal invocation');
+  }
+
+  function readTokens(id) {
+    return splitTokens(native.getAttr(id, 'class') || '');
+  }
+
+  function saveTokens(id, list) {
+    native.setAttr(id, 'class', arrayJoin(list, ' '));
+  }
+
   class DOMTokenList {
     constructor(nodeId) {
-      this._id = nodeId;
-    }
-    _tokens() {
-      const raw = native.getAttr(this._id, 'class') || '';
-      return raw.trim() ? raw.trim().split(/\s+/) : [];
-    }
-    _save(tokens) {
-      native.setAttr(this._id, 'class', tokens.join(' '));
+      weakMapSet(tokenListIds, this, nodeId);
     }
     get length() {
-      return this._tokens().length;
+      return readTokens(tokenListId(this)).length;
     }
     item(index) {
-      const list = this._tokens();
+      const list = readTokens(tokenListId(this));
       return index >= 0 && index < list.length ? list[index] : null;
     }
     contains(token) {
-      return this._tokens().includes(String(token));
+      return listIndexOf(readTokens(tokenListId(this)), String(token)) >= 0;
     }
     add(...tokens) {
-      const list = this._tokens();
-      for (const t of tokens) {
-        const s = String(t).trim();
-        if (s && !list.includes(s)) list.push(s);
+      const id = tokenListId(this);
+      const list = readTokens(id);
+      for (let i = 0; i < tokens.length; i++) {
+        const s = stringTrim(String(tokens[i]));
+        if (s && listIndexOf(list, s) < 0) listPush(list, s);
       }
-      this._save(list);
+      saveTokens(id, list);
     }
     remove(...tokens) {
-      const rm = new Set(tokens.map((t) => String(t).trim()));
-      this._save(this._tokens().filter((t) => !rm.has(t)));
+      const id = tokenListId(this);
+      const rm = newList();
+      for (let i = 0; i < tokens.length; i++) listPush(rm, stringTrim(String(tokens[i])));
+      const old = readTokens(id);
+      const kept = newList();
+      for (let i = 0; i < old.length; i++) {
+        if (listIndexOf(rm, old[i]) < 0) listPush(kept, old[i]);
+      }
+      saveTokens(id, kept);
     }
     toggle(token, force) {
-      const s = String(token).trim();
+      const s = stringTrim(String(token));
       const has = this.contains(s);
       if (force === true) {
         this.add(s);
@@ -262,15 +444,16 @@
       return true;
     }
     replace(oldTok, newTok) {
-      const list = this._tokens();
-      const idx = list.indexOf(String(oldTok));
+      const id = tokenListId(this);
+      const list = readTokens(id);
+      const idx = listIndexOf(list, String(oldTok));
       if (idx < 0) return false;
       list[idx] = String(newTok);
-      this._save(list);
+      saveTokens(id, list);
       return true;
     }
     toString() {
-      return native.getAttr(this._id, 'class') || '';
+      return native.getAttr(tokenListId(this), 'class') || '';
     }
   }
 
@@ -285,7 +468,8 @@
       this.target = null;
       this.currentTarget = null;
       this.eventPhase = 0;
-      this.timeStamp = Date.now();
+      // 虚拟时钟（与全局 Date.now 一致；局部 `Date` 是原始构造函数，读的是宿主真实时钟）。
+      this.timeStamp = native.now();
       this._stopped = false;
       this._immediateStopped = false;
     }
@@ -314,18 +498,54 @@
     return false;
   }
 
-  function invokeTargetListeners(target, event, capturePhase) {
-    const map = listenerMap.get(target);
+  // 监听器表：target → (type → 内部列表 [{fn, capture, once}])。列表与记录都不带原型。
+  function addListener(target, type, fn, capture, once) {
+    let map = mapGet(listenerMap, target);
+    if (!map) {
+      map = new NativeMap();
+      mapSet(listenerMap, target, map);
+    }
+    let list = mapGet(map, type);
+    if (!list) {
+      list = newList();
+      mapSet(map, type, list);
+    }
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].fn === fn && list[i].capture === capture) return;
+    }
+    listPush(list, { __proto__: null, fn, capture, once });
+  }
+
+  function removeListener(target, type, fn, capture) {
+    const map = mapGet(listenerMap, target);
     if (!map) return;
-    const entries = map.get(event.type);
+    const list = mapGet(map, type);
+    if (!list) return;
+    const kept = newList();
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      if (e.fn !== fn || e.capture !== capture) listPush(kept, e);
+    }
+    mapSet(map, type, kept);
+  }
+
+  function invokeTargetListeners(target, event, capturePhase) {
+    const map = mapGet(listenerMap, target);
+    if (!map) return;
+    const type = event.type;
+    const entries = mapGet(map, type);
     if (!entries || entries.length === 0) return;
 
     event.currentTarget = target;
-    for (const entry of entries.slice()) {
+    // 先复制：监听器里增删监听器不影响本轮派发。
+    const snapshot = newList();
+    for (let i = 0; i < entries.length; i++) listPush(snapshot, entries[i]);
+    for (let i = 0; i < snapshot.length; i++) {
+      const entry = snapshot[i];
       if (event._immediateStopped) break;
       if (entry.capture !== capturePhase) continue;
       if (entry.once) {
-        target.removeEventListener(event.type, entry.fn, entry.capture);
+        removeListener(target, type, entry.fn, entry.capture);
       }
       // 监听器抛错只上报、不打断后续监听器与事件传播（与浏览器一致）。
       try {
@@ -340,16 +560,20 @@
     }
   }
 
+  // 事件路径：沿 Rust 侧的真实父链向上（不调用脚本可改写的 `parentNode` 访问器），
+  // 主文档之后接 window。
   function buildEventPath(target) {
-    const path = [];
+    const path = newList();
     let cur = target;
     while (cur) {
-      path.push(cur);
-      if (cur === global.document) {
-        path.push(global);
+      listPush(path, cur);
+      if (cur === documentNode) {
+        listPush(path, global);
         break;
       }
-      cur = cur.parentNode || null;
+      const id = weakMapGet(wrapperIds, cur);
+      if (id === undefined) break;
+      cur = wrapNullable(native.getParent(id));
     }
     return path;
   }
@@ -365,7 +589,7 @@
       text = '<无法转成字符串的异常>';
     }
     // Rust 侧错误列表有字节配额；超长文本先在这里截断，不把整份复制过去。
-    if (text.length > maxErrorChars) text = text.slice(0, maxErrorChars);
+    if (text.length > maxErrorChars) text = stringSlice(text, 0, maxErrorChars);
     native.reportError(text);
   }
 
@@ -373,7 +597,8 @@
   // 且只在宿主驱动的用户点击期间生效；脚本自行 dispatch 的点击不会产生宿主动作。
   function maybeDispatchAnchorProtocol(target, event) {
     if (event.type !== 'click' || event.defaultPrevented) return;
-    if (typeof target._id === 'number') native.activateAnchor(target._id);
+    const id = weakMapGet(wrapperIds, target);
+    if (id !== undefined) native.activateAnchor(id);
   }
 
   class EventTarget {
@@ -381,30 +606,11 @@
       if (!fn) return;
       const capture = normalizeCapture(options);
       const once = Boolean(options && typeof options === 'object' && options.once);
-      let map = listenerMap.get(this);
-      if (!map) {
-        map = new Map();
-        listenerMap.set(this, map);
-      }
-      let list = map.get(type);
-      if (!list) {
-        list = [];
-        map.set(type, list);
-      }
-      const exists = list.some((e) => e.fn === fn && e.capture === capture);
-      if (!exists) list.push({ fn, capture, once });
+      addListener(this, type, fn, capture, once);
     }
 
     removeEventListener(type, fn, options) {
-      const map = listenerMap.get(this);
-      if (!map) return;
-      const list = map.get(type);
-      if (!list) return;
-      const capture = normalizeCapture(options);
-      map.set(
-        type,
-        list.filter((e) => e.fn !== fn || e.capture !== capture)
-      );
+      removeListener(this, type, fn, normalizeCapture(options));
     }
 
     dispatchEvent(event) {
@@ -439,8 +645,13 @@
     }
   }
 
-  function wrapIdList(ids) {
-    return ids.map((id) => wrapNode(id));
+  // 原生桥返回的句柄列表（JSON 串）→ 包装对象数组。解析与遍历都只用捕获的内建；结果数组
+  // 本来就交给脚本，按下标赋值即可。
+  function wrapIdList(json) {
+    const ids = jsonParse(json);
+    const out = new Array(ids.length);
+    for (let i = 0; i < ids.length; i++) out[i] = wrapNode(ids[i]);
+    return out;
   }
 
   function wrapNullable(id) {
@@ -450,93 +661,103 @@
   class Node extends EventTarget {
     constructor(id, nodeType, nodeName) {
       super();
-      Object.defineProperty(this, '_id', {
+      // `_id` 只作信息展示；垫片识别包装对象只看私有的 wrapperIds。
+      objectDefineProperty(this, '_id', {
+        __proto__: null,
         value: id,
         writable: false,
         enumerable: false,
         configurable: false,
       });
-      this.nodeType = nodeType;
-      this.nodeName = nodeName;
-      this.namespaceURI = null;
+      defineData(this, 'nodeType', nodeType);
+      defineData(this, 'nodeName', nodeName);
+      defineData(this, 'namespaceURI', null);
     }
     get ownerDocument() {
-      return this.nodeType === 9 ? null : global.document;
+      thisId(this);
+      return this.nodeType === 9 ? null : documentNode;
     }
     get parentNode() {
-      return wrapNullable(native.getParent(this._id));
+      return wrapNullable(native.getParent(thisId(this)));
     }
     get parentElement() {
-      const p = this.parentNode;
+      const p = wrapNullable(native.getParent(thisId(this)));
       return p && p.nodeType === 1 ? p : null;
     }
     get childNodes() {
-      return wrapIdList(JSON.parse(native.getChildNodesJson(this._id)));
+      return wrapIdList(native.getChildNodesJson(thisId(this)));
     }
     get firstChild() {
-      const list = this.childNodes;
+      const list = wrapIdList(native.getChildNodesJson(thisId(this)));
       return list.length > 0 ? list[0] : null;
     }
     get lastChild() {
-      const list = this.childNodes;
+      const list = wrapIdList(native.getChildNodesJson(thisId(this)));
       return list.length > 0 ? list[list.length - 1] : null;
     }
     get previousSibling() {
-      return wrapNullable(native.getSibling(this._id, -1, false));
+      return wrapNullable(native.getSibling(thisId(this), -1, false));
     }
     get nextSibling() {
-      return wrapNullable(native.getSibling(this._id, 1, false));
+      return wrapNullable(native.getSibling(thisId(this), 1, false));
     }
     get textContent() {
-      return native.getText(this._id);
+      return native.getText(thisId(this));
     }
     set textContent(val) {
-      domResult(native.setText(this._id, val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : String(val)));
     }
     get nodeValue() {
-      if (this.nodeType === 3 || this.nodeType === 8) return native.getText(this._id);
+      const id = thisId(this);
+      if (this.nodeType === 3 || this.nodeType === 8) return native.getText(id);
       return null;
     }
     set nodeValue(val) {
+      const id = thisId(this);
       if (this.nodeType === 3 || this.nodeType === 8) {
-        domResult(native.setText(this._id, val == null ? '' : String(val)));
+        domResult(native.setText(id, val == null ? '' : String(val)));
       }
     }
     get isConnected() {
-      return native.isConnected(this._id);
+      return native.isConnected(thisId(this));
     }
     appendChild(child) {
-      domResult(native.appendChild(this._id, idOf(child, 'node')));
+      domResult(native.appendChild(thisId(this), idOf(child, 'node')));
       return child;
     }
     insertBefore(newChild, refChild) {
+      const id = thisId(this);
       const refId = refChild == null ? -1 : idOf(refChild, 'child');
-      domResult(native.insertBefore(this._id, idOf(newChild, 'node'), refId));
+      domResult(native.insertBefore(id, idOf(newChild, 'node'), refId));
       return newChild;
     }
     removeChild(child) {
-      domResult(native.removeChild(this._id, idOf(child, 'child')));
+      domResult(native.removeChild(thisId(this), idOf(child, 'child')));
       return child;
     }
     replaceChild(newChild, oldChild) {
-      domResult(native.replaceChild(this._id, idOf(newChild, 'node'), idOf(oldChild, 'child')));
+      const id = thisId(this);
+      domResult(native.replaceChild(id, idOf(newChild, 'node'), idOf(oldChild, 'child')));
       return oldChild;
     }
     cloneNode(deep) {
-      return wrapNode(domResult(native.cloneNode(this._id, Boolean(deep))));
+      return wrapNode(domResult(native.cloneNode(thisId(this), Boolean(deep))));
     }
     contains(other) {
+      const id = thisId(this);
       if (other == null) return false;
-      return native.contains(this._id, idOf(other, 'other'));
+      return native.contains(id, idOf(other, 'other'));
     }
     compareDocumentPosition(other) {
-      return native.comparePos(this._id, idOf(other, 'other'));
+      return native.comparePos(thisId(this), idOf(other, 'other'));
     }
     hasChildNodes() {
-      return this.childNodes.length > 0;
+      return jsonParse(native.getChildNodesJson(thisId(this))).length > 0;
     }
     remove() {
-      if (this.parentNode) this.parentNode.removeChild(this);
+      const id = thisId(this);
+      const parent = native.getParent(id);
+      if (parent >= 0) domResult(native.removeChild(parent, id));
     }
   }
 
@@ -551,13 +772,13 @@
       super(id, 3, '#text');
     }
     get data() {
-      return native.getText(this._id);
+      return native.getText(thisId(this));
     }
     set data(val) {
-      domResult(native.setText(this._id, val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : String(val)));
     }
     get length() {
-      return this.data.length;
+      return native.getText(thisId(this)).length;
     }
   }
 
@@ -566,10 +787,10 @@
       super(id, 8, '#comment');
     }
     get data() {
-      return native.getText(this._id);
+      return native.getText(thisId(this));
     }
     set data(val) {
-      domResult(native.setText(this._id, val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : String(val)));
     }
   }
 
@@ -578,146 +799,156 @@
       super(id, 11, '#document-fragment');
     }
     get children() {
-      return wrapIdList(JSON.parse(native.getChildrenJson(this._id)));
+      return wrapIdList(native.getChildrenJson(thisId(this)));
     }
     querySelector(sel) {
-      return wrapNullable(native.queryOne(this._id, String(sel)));
+      return wrapNullable(native.queryOne(thisId(this), String(sel)));
     }
     querySelectorAll(sel) {
-      return wrapIdList(JSON.parse(native.queryAllJson(this._id, String(sel))));
+      return wrapIdList(native.queryAllJson(thisId(this), String(sel)));
     }
   }
 
   class Element extends Node {
     constructor(id, tagLower) {
-      super(id, 1, tagLower.toUpperCase());
-      this.tagName = tagLower.toUpperCase();
-      this._style = createStyleProxy(id);
-      this._classList = new DOMTokenList(id);
-      this._dataset = createDatasetProxy(id);
+      const upper = stringToUpperCase(tagLower);
+      super(id, 1, upper);
+      defineData(this, 'tagName', upper);
+      defineData(this, '_style', createStyleProxy(id));
+      defineData(this, '_classList', new DOMTokenList(id));
+      defineData(this, '_dataset', createDatasetProxy(id));
     }
     get style() {
+      thisId(this);
       return this._style;
     }
     get classList() {
+      thisId(this);
       return this._classList;
     }
     get dataset() {
+      thisId(this);
       return this._dataset;
     }
     get id() {
-      return native.getAttr(this._id, 'id') || '';
+      return native.getAttr(thisId(this), 'id') || '';
     }
     set id(val) {
-      native.setAttr(this._id, 'id', String(val));
+      native.setAttr(thisId(this), 'id', String(val));
     }
     get className() {
-      return native.getAttr(this._id, 'class') || '';
+      return native.getAttr(thisId(this), 'class') || '';
     }
     set className(val) {
-      native.setAttr(this._id, 'class', String(val));
+      native.setAttr(thisId(this), 'class', String(val));
     }
     get href() {
-      return native.getAttr(this._id, 'href') || '';
+      return native.getAttr(thisId(this), 'href') || '';
     }
     set href(val) {
-      native.setAttr(this._id, 'href', String(val));
+      native.setAttr(thisId(this), 'href', String(val));
     }
     get src() {
-      return native.getAttr(this._id, 'src') || '';
+      return native.getAttr(thisId(this), 'src') || '';
     }
     set src(val) {
-      native.setAttr(this._id, 'src', String(val));
+      native.setAttr(thisId(this), 'src', String(val));
     }
     get type() {
-      return native.getAttr(this._id, 'type') || '';
+      return native.getAttr(thisId(this), 'type') || '';
     }
     set type(val) {
-      native.setAttr(this._id, 'type', String(val));
+      native.setAttr(thisId(this), 'type', String(val));
     }
     get value() {
-      const v = native.getAttr(this._id, 'value');
+      const v = native.getAttr(thisId(this), 'value');
       return v === null ? '' : v;
     }
     set value(val) {
-      native.setAttr(this._id, 'value', String(val));
+      native.setAttr(thisId(this), 'value', String(val));
     }
     get checked() {
-      return native.hasAttr(this._id, 'checked');
+      return native.hasAttr(thisId(this), 'checked');
     }
     set checked(val) {
-      if (val) native.setAttr(this._id, 'checked', '');
-      else native.removeAttr(this._id, 'checked');
+      const id = thisId(this);
+      if (val) native.setAttr(id, 'checked', '');
+      else native.removeAttr(id, 'checked');
     }
     get disabled() {
-      return native.hasAttr(this._id, 'disabled');
+      return native.hasAttr(thisId(this), 'disabled');
     }
     set disabled(val) {
-      if (val) native.setAttr(this._id, 'disabled', '');
-      else native.removeAttr(this._id, 'disabled');
+      const id = thisId(this);
+      if (val) native.setAttr(id, 'disabled', '');
+      else native.removeAttr(id, 'disabled');
     }
     get innerHTML() {
-      return native.getInnerHtml(this._id);
+      return native.getInnerHtml(thisId(this));
     }
     set innerHTML(val) {
-      domResult(native.setInnerHtml(this._id, val == null ? '' : String(val)));
+      domResult(native.setInnerHtml(thisId(this), val == null ? '' : String(val)));
     }
     get outerHTML() {
-      return native.getOuterHtml(this._id);
+      return native.getOuterHtml(thisId(this));
     }
     get text() {
-      return this.textContent;
+      return native.getText(thisId(this));
     }
     set text(val) {
-      this.textContent = val;
+      domResult(native.setText(thisId(this), val == null ? '' : String(val)));
     }
     get children() {
-      return wrapIdList(JSON.parse(native.getChildrenJson(this._id)));
+      return wrapIdList(native.getChildrenJson(thisId(this)));
     }
     get firstElementChild() {
-      const c = this.children;
+      const c = wrapIdList(native.getChildrenJson(thisId(this)));
       return c.length > 0 ? c[0] : null;
     }
     get lastElementChild() {
-      const c = this.children;
+      const c = wrapIdList(native.getChildrenJson(thisId(this)));
       return c.length > 0 ? c[c.length - 1] : null;
     }
     get previousElementSibling() {
-      return wrapNullable(native.getSibling(this._id, -1, true));
+      return wrapNullable(native.getSibling(thisId(this), -1, true));
     }
     get nextElementSibling() {
-      return wrapNullable(native.getSibling(this._id, 1, true));
+      return wrapNullable(native.getSibling(thisId(this), 1, true));
     }
     get attributes() {
-      const pairs = JSON.parse(native.getAttrsJson(this._id));
-      return pairs.map(([name, value]) => ({ name, value, specified: true }));
+      const pairs = jsonParse(native.getAttrsJson(thisId(this)));
+      const list = newList();
+      for (let i = 0; i < pairs.length; i++) {
+        listPush(list, { name: pairs[i][0], value: pairs[i][1], specified: true });
+      }
+      return toScriptArray(list);
     }
     getAttribute(name) {
-      return native.getAttr(this._id, String(name));
+      return native.getAttr(thisId(this), String(name));
     }
     setAttribute(name, value) {
-      native.setAttr(this._id, String(name), String(value));
+      native.setAttr(thisId(this), String(name), String(value));
     }
     removeAttribute(name) {
-      native.removeAttr(this._id, String(name));
+      native.removeAttr(thisId(this), String(name));
     }
     hasAttribute(name) {
-      return native.hasAttr(this._id, String(name));
+      return native.hasAttr(thisId(this), String(name));
     }
     querySelector(sel) {
-      return wrapNullable(native.queryOne(this._id, String(sel)));
+      return wrapNullable(native.queryOne(thisId(this), String(sel)));
     }
     querySelectorAll(sel) {
-      return wrapIdList(JSON.parse(native.queryAllJson(this._id, String(sel))));
+      return wrapIdList(native.queryAllJson(thisId(this), String(sel)));
     }
     getElementsByTagName(tag) {
-      return wrapIdList(JSON.parse(native.getByTagJson(this._id, String(tag))));
+      return wrapIdList(native.getByTagJson(thisId(this), String(tag)));
     }
     getElementsByClassName(cls) {
-      return wrapIdList(JSON.parse(native.getByClassJson(this._id, String(cls))));
+      return wrapIdList(native.getByClassJson(thisId(this), String(cls)));
     }
     matches(sel) {
-      return native.matches(this._id, String(sel));
+      return native.matches(thisId(this), String(sel));
     }
     webkitMatchesSelector(sel) {
       return this.matches(sel);
@@ -731,21 +962,22 @@
       return null;
     }
     click() {
+      thisId(this);
       const ev = new Event('click', { bubbles: true, cancelable: true });
       this.dispatchEvent(ev);
     }
     getBoundingClientRect() {
-      return JSON.parse(native.getRectJson(this._id));
+      return jsonParse(native.getRectJson(thisId(this)));
     }
     getClientRects() {
-      const r = this.getBoundingClientRect();
+      const r = jsonParse(native.getRectJson(thisId(this)));
       return r.width > 0 || r.height > 0 ? [r] : [];
     }
     get offsetWidth() {
-      return this.getBoundingClientRect().width;
+      return jsonParse(native.getRectJson(thisId(this))).width;
     }
     get offsetHeight() {
-      return this.getBoundingClientRect().height;
+      return jsonParse(native.getRectJson(thisId(this))).height;
     }
     get clientWidth() {
       return this.offsetWidth;
@@ -769,63 +1001,70 @@
   class Document extends Node {
     constructor(id) {
       super(id, 9, '#document');
-      this.compatMode = 'CSS1Compat';
-      this.defaultView = global;
-      this.location = global.location;
-      this.implementation = {
+      defineData(this, 'compatMode', 'CSS1Compat');
+      defineData(this, 'defaultView', global);
+      defineData(this, 'location', global.location);
+      defineData(this, 'implementation', {
         createHTMLDocument() {
           return wrapNode(domResult(native.createSubDocument()));
         },
-      };
+      });
     }
     get readyState() {
+      thisId(this);
       return readyStateValue;
     }
     get documentElement() {
-      return wrapNullable(native.getSpecialNode(this._id, 'html'));
+      return wrapNullable(native.getSpecialNode(thisId(this), 'html'));
     }
     get head() {
-      return wrapNullable(native.getSpecialNode(this._id, 'head'));
+      return wrapNullable(native.getSpecialNode(thisId(this), 'head'));
     }
     get body() {
-      return wrapNullable(native.getSpecialNode(this._id, 'body'));
+      return wrapNullable(native.getSpecialNode(thisId(this), 'body'));
     }
     createElement(tag) {
+      thisId(this);
       return wrapNode(domResult(native.createElem(String(tag))));
     }
     createElementNS(_, tag) {
       return this.createElement(tag);
     }
     createTextNode(text) {
+      thisId(this);
       return wrapNode(domResult(native.createText(String(text))));
     }
     createComment(text) {
+      thisId(this);
       return wrapNode(domResult(native.createComment(String(text))));
     }
     createDocumentFragment() {
+      thisId(this);
       return wrapNode(domResult(native.createFragment()));
     }
     getElementById(id) {
-      return wrapNullable(native.getById(this._id, String(id)));
+      return wrapNullable(native.getById(thisId(this), String(id)));
     }
     getElementsByTagName(tag) {
-      return wrapIdList(JSON.parse(native.getByTagJson(this._id, String(tag))));
+      return wrapIdList(native.getByTagJson(thisId(this), String(tag)));
     }
     getElementsByClassName(cls) {
-      return wrapIdList(JSON.parse(native.getByClassJson(this._id, String(cls))));
+      return wrapIdList(native.getByClassJson(thisId(this), String(cls)));
     }
     querySelector(sel) {
-      return wrapNullable(native.queryOne(this._id, String(sel)));
+      return wrapNullable(native.queryOne(thisId(this), String(sel)));
     }
     querySelectorAll(sel) {
-      return wrapIdList(JSON.parse(native.queryAllJson(this._id, String(sel))));
+      return wrapIdList(native.queryAllJson(thisId(this), String(sel)));
     }
   }
 
+  // 节点交给脚本的唯一入口。句柄只来自原生桥的返回值（不经过任何脚本可改写的内建）；
+  // getNodeInfoJson 同时校验句柄（已回收 / 代际不符抛 InvalidStateError）并把节点标为已暴露。
   function wrapNode(id) {
-    const cached = nodeCache.get(id);
-    if (cached) return cached;
-    const info = JSON.parse(native.getNodeInfoJson(id));
+    const cached = mapGet(nodeCache, id);
+    if (cached !== undefined) return cached;
+    const info = jsonParse(native.getNodeInfoJson(id));
     let inst;
     if (info.nodeType === 9) {
       inst = new Document(id);
@@ -838,7 +1077,8 @@
     } else {
       inst = new DocumentFragment(id);
     }
-    nodeCache.set(id, inst);
+    mapSet(nodeCache, id, inst);
+    weakMapSet(wrapperIds, inst, id);
     return inst;
   }
 
@@ -887,10 +1127,11 @@
   global.Event = Event;
   global.CustomEvent = CustomEvent;
 
-  global.document = wrapNode(0);
+  const documentNode = wrapNode(documentHandle);
+  global.document = documentNode;
 
   global.getComputedStyle = function (el) {
-    const raw = JSON.parse(native.getComputedStyleJson(idOf(el, 'elt')));
+    const raw = jsonParse(native.getComputedStyleJson(idOf(el, 'elt')));
     return createComputedStyleProxy(raw);
   };
 
@@ -1043,8 +1284,9 @@
   }
 
   function dpTzAbbr(sp, st) {
-    for (const [name, offset] of tzAbbreviations) {
-      if (dpMatch(sp, st, name)) return offset;
+    for (let i = 0; i < tzAbbreviations.length; i++) {
+      const entry = tzAbbreviations[i];
+      if (dpMatch(sp, st, entry[0])) return entry[1];
     }
     return null;
   }
@@ -1273,7 +1515,7 @@
   }
 
   function pad(n, width) {
-    return String(n).padStart(width, '0');
+    return stringPadStart(String(n), width, '0');
   }
 
   function timeValue(d) {
@@ -1328,7 +1570,13 @@
   }
 
   function defineHidden(obj, name, value) {
-    Object.defineProperty(obj, name, { value, writable: true, configurable: true, enumerable: false });
+    objectDefineProperty(obj, name, {
+      __proto__: null,
+      value,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
   }
 
   Object.defineProperty(FlDate, 'length', { value: 7, configurable: true });
@@ -1384,16 +1632,16 @@
   Math.random = function random() {
     randomState = (randomState + 0x6d2b79f5) >>> 0;
     let t = randomState;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    t = mathImul(t ^ (t >>> 15), t | 1);
+    t ^= t + mathImul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 
   function scheduleCallback(fn, delayMs, repeat, extraArgs) {
     if (typeof fn !== 'function') return 0;
-    const delay = Math.max(0, Number(delayMs) || 0);
+    const delay = mathMax(0, Number(delayMs) || 0);
     const id = native.scheduleTimer(delay, Boolean(repeat));
-    timerCallbacks.set(id, { fn, repeat: Boolean(repeat), args: extraArgs });
+    mapSet(timerCallbacks, id, { __proto__: null, fn, repeat: Boolean(repeat), args: extraArgs });
     return id;
   }
 
@@ -1401,22 +1649,22 @@
     return scheduleCallback(fn, delayMs, false, args);
   };
   global.clearTimeout = function (id) {
-    timerCallbacks.delete(Number(id));
+    mapDelete(timerCallbacks, Number(id));
     native.cancelTimer(Number(id));
   };
   global.setInterval = function (fn, delayMs, ...args) {
-    const interval = Math.max(16, Number(delayMs) || 16);
+    const interval = mathMax(16, Number(delayMs) || 16);
     return scheduleCallback(fn, interval, true, args);
   };
   global.clearInterval = function (id) {
-    timerCallbacks.delete(Number(id));
+    mapDelete(timerCallbacks, Number(id));
     native.cancelTimer(Number(id));
   };
   global.requestAnimationFrame = function (fn) {
     return scheduleCallback(fn, 16, false, []);
   };
   global.cancelAnimationFrame = function (id) {
-    timerCallbacks.delete(Number(id));
+    mapDelete(timerCallbacks, Number(id));
     native.cancelTimer(Number(id));
   };
 
@@ -1457,16 +1705,12 @@
   //   等）在调用前过一次检查点（native.checkpoint），超时后不必再等 QuickJS 的 1 万个轮询点。
   const NativeObject = Object;
   const NativeArray = Array;
-  const NativeProxy = Proxy;
   const NativeInt32Array = Int32Array;
   const NativeString = String;
   const ArrayProto = Array.prototype;
   const nativeArrayJoin = ArrayProto.join;
   const arrayIsArray = Array.isArray;
-  const objectDefineProperty = Object.defineProperty;
   const objectGetPrototypeOf = Object.getPrototypeOf;
-  const reflectGet = Reflect.get;
-  const reflectSet = Reflect.set;
   const reflectHas = Reflect.has;
   const reflectDeleteProperty = Reflect.deleteProperty;
   const reflectDefineProperty = Reflect.defineProperty;
@@ -2076,7 +2320,6 @@
   // 词典脚本改写 EventTarget.prototype 等只会影响它自己的监听器，不影响宿主点击的匹配结果
   // （选择器匹配在 Rust 侧完成）。
   const originalDispatch = EventTarget.prototype.dispatchEvent;
-  const documentNode = global.document;
   return {
     fireDomContentLoaded() {
       readyStateValue = 'interactive';
@@ -2094,9 +2337,9 @@
       reflectApply(originalDispatch, target, [ev]);
     },
     invokeTimer(id, nowMs) {
-      const entry = timerCallbacks.get(id);
+      const entry = mapGet(timerCallbacks, id);
       if (!entry) return;
-      if (!entry.repeat) timerCallbacks.delete(id);
+      if (!entry.repeat) mapDelete(timerCallbacks, id);
       const args = entry.args.length > 0 ? entry.args : [nowMs];
       try {
         reflectApply(entry.fn, global, args);
@@ -2105,5 +2348,9 @@
       }
     },
     reportError,
+    // 原生桥遇到无效节点句柄（伪造、越界、已回收或代际不符）时经它抛 DOMException。
+    invalidNodeError(message) {
+      return new DOMException(message, 'InvalidStateError');
+    },
   };
 });

@@ -322,9 +322,11 @@ fn s2_native_bridge_is_private_and_forged_ids_never_panic() {
             "#,
         )
         .unwrap();
+    // 伪造对象无论作参数还是作 `this`，都在垫片的包装对象校验处抛 TypeError，不会把伪造的
+    // 句柄交给原生桥。
     assert_eq!(
         out,
-        "undefined,undefined,TypeError,TypeError,TypeError,InvalidNodeTypeError,TypeError,RangeError,TypeError"
+        "undefined,undefined,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"
     );
     // 会话仍然健康。
     assert_eq!(
@@ -1438,4 +1440,523 @@ fn date_set_year_uses_utc() {
         )
         .unwrap();
     assert_eq!(r, "true,1999,2005,23,2001-01-01T00:00:00.000Z,true");
+}
+
+// ---------- 沙箱突破回归：已回收槽位、内建改写与成环 ----------
+
+/// 按 Arena 内容重新统计存活节点的字符串字节，与 DOM 的增量记账比对。
+fn assert_string_bytes_consistent(sess: &mut ScriptSession) {
+    let (counted, recorded) = sess
+        .with_dom(|dom| {
+            let mut bytes = 0usize;
+            for node in &dom.nodes {
+                if dom.check_id(node.id).is_err() {
+                    continue;
+                }
+                bytes += match &node.kind {
+                    fl_script::dom::NodeKind::Element { tag, attrs } => {
+                        tag.len() + attrs.byte_len()
+                    }
+                    fl_script::dom::NodeKind::Text(s) | fl_script::dom::NodeKind::Comment(s) => {
+                        s.len()
+                    }
+                    _ => 0,
+                };
+            }
+            (bytes, dom.string_bytes())
+        })
+        .unwrap();
+    assert_eq!(counted, recorded, "string_bytes 记账与 Arena 内容不一致");
+}
+
+/// 审查探针 uaf.js：改写 `JSON.parse` 让 `childNodes` 包装一个已回收的槽位，再借槽位复用
+/// 造出「一个槽位两个身份」。修复后垫片只用初始化时捕获的 `JSON.parse`，拿不到这个槽位。
+#[test]
+fn freed_slot_cannot_be_wrapped_via_json_parse() {
+    let mut sess = body_session();
+    let out = sess
+        .eval_script(
+            r#"
+            function attempt(f) { try { return String(f()); } catch (e) { return e.name; } }
+            var host = document.createElement('div');
+            host.innerHTML = '<b></b>';            // <b> 从未交给脚本
+            var F = host._id + 1;
+            host.innerHTML = '';                   // <b> 的槽位被回收
+            var realParse = JSON.parse;
+            var calls = 0;
+            JSON.parse = function (s) { calls++; return s.charAt(0) === '[' ? [F] : realParse(s); };
+            var W = host.childNodes[0];
+            JSON.parse = realParse;
+            var before = document.body.childNodes.length;
+            var r = [
+              String(W), calls,
+              attempt(function () { return document.body.appendChild(W); }),
+            ];
+            var E = document.createElement('div'); // 复用 F 的槽位
+            r.push(E === W, document.body.childNodes.length === before, E.parentNode === null);
+            document.body.appendChild(E);
+            r.push(attempt(function () { return E.appendChild(document.body); }));
+            r.push(document.body.parentNode === document.documentElement);
+            r.join();
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        "undefined,0,TypeError,false,true,true,HierarchyRequestError,true"
+    );
+    assert_string_bytes_consistent(&mut sess);
+}
+
+/// 审查探针 cycle.js：同一手法拼出 body → F → body 的环，序列化无限增长、宿主丢弃线程后仍吃
+/// 内存。修复后环根本拼不出来：脚本在墙钟上限内以错误返回，工作线程正常。
+#[test]
+fn cycle_via_freed_slot_errors_within_deadline() {
+    let mut sess = ScriptSession::new(
+        "<html><body><p id=a>x</p></body></html>",
+        quick_config(2_000),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let r = sess.eval_script(
+        r#"
+        var host = document.createElement('div');
+        host.innerHTML = '<b></b>';
+        var F = host._id + 1;
+        host.innerHTML = '';
+        var realParse = JSON.parse;
+        JSON.parse = function (s) { return s.charAt(0) === '[' ? [F] : realParse(s); };
+        var W = host.childNodes[0];
+        JSON.parse = realParse;
+        document.body.appendChild(W);
+        var E = document.createElement('div');
+        E.appendChild(document.body);
+        var g = Object.getOwnPropertyDescriptor(Element.prototype, 'outerHTML').get;
+        g.call(E).length;
+        "#,
+    );
+    let elapsed = start.elapsed();
+    let err = r.expect_err("拼环脚本必须以错误返回");
+    assert!(err.contains("TypeError"), "{err}");
+    assert!(elapsed < Duration::from_millis(2_000), "耗时 {elapsed:?}");
+    // 会话仍健康，文档结构未被破坏。
+    assert_eq!(
+        sess.eval_script("document.documentElement.outerHTML")
+            .unwrap(),
+        "<html><head></head><body><p id=\"a\">x</p></body></html>"
+    );
+    assert_string_bytes_consistent(&mut sess);
+    assert_worker_exits(sess, Duration::from_secs(2));
+}
+
+/// 审查探针 forge.js 及同类：脚本改写垫片运行时可能用到的内建（`JSON.parse`、数组方法与
+/// 迭代器、`Map` / `WeakMap` 方法、`Function.prototype.call/apply/bind`、`Reflect.apply`、
+/// `Object.prototype` 上的访问器），既截获不到垫片内部数据 / 闭包，也造不出伪造或已回收的节点；
+/// 原型方法以非包装对象为 `this` 一律抛 TypeError。
+#[test]
+fn rewritten_builtins_never_reach_shim_internals() {
+    let mut sess = body_session();
+    let out = sess
+        .eval_script(
+            r#"
+            var host = document.createElement('div');
+            host.innerHTML = '<i></i>';
+            var F = host._id + 1;
+            host.innerHTML = '';
+            var fake = { _id: 1 };
+            var seen = [];
+            var saved = {
+              parse: JSON.parse, stringify: JSON.stringify,
+              map: Array.prototype.map, forEach: Array.prototype.forEach,
+              slice: Array.prototype.slice, some: Array.prototype.some,
+              filter: Array.prototype.filter, push: Array.prototype.push,
+              join: Array.prototype.join, iter: Array.prototype[Symbol.iterator],
+              mget: Map.prototype.get, mset: Map.prototype.set, mentries: Map.prototype.entries,
+              wget: WeakMap.prototype.get, wset: WeakMap.prototype.set,
+              call: Function.prototype.call, apply: Function.prototype.apply,
+              bind: Function.prototype.bind, rapply: Reflect.apply, rget: Reflect.get,
+              sslice: String.prototype.slice, sindex: String.prototype.indexOf,
+              ssplit: String.prototype.split, sreplace: String.prototype.replace,
+              strim: String.prototype.trim, starts: String.prototype.startsWith,
+            };
+            var callAppend = saved.call.bind(Node.prototype.appendChild);
+            function spy(name, impl) { return function () { seen[seen.length] = name; return impl.apply(this, arguments); }; }
+            JSON.parse = function (s) { seen[seen.length] = 'parse'; return [F]; };
+            JSON.stringify = spy('stringify', saved.stringify);
+            Array.prototype.map = function (cb) { seen[seen.length] = 'map'; return [cb(F)]; };
+            Array.prototype.forEach = function (cb) { seen[seen.length] = 'forEach'; cb(F); };
+            Array.prototype.slice = function () { seen[seen.length] = 'slice:' + typeof this; return [F]; };
+            Array.prototype.some = function () { seen[seen.length] = 'some'; return false; };
+            Array.prototype.filter = function () { seen[seen.length] = 'filter'; return []; };
+            Array.prototype[Symbol.iterator] = function () { seen[seen.length] = 'iter'; return saved.iter.apply(this, arguments); };
+            Map.prototype.get = function (k) { seen[seen.length] = 'mget'; return fake; };
+            Map.prototype.set = function (k, v) { seen[seen.length] = 'mset'; return this; };
+            Map.prototype.entries = function () { seen[seen.length] = 'mentries'; return saved.mentries.apply(this, arguments); };
+            WeakMap.prototype.get = function (k) { seen[seen.length] = 'wget'; return 1; };
+            WeakMap.prototype.set = function (k, v) { seen[seen.length] = 'wset'; return this; };
+            String.prototype.slice = function () { seen[seen.length] = 'sslice'; return 'x'; };
+            String.prototype.indexOf = function () { seen[seen.length] = 'sindex'; return 0; };
+            String.prototype.split = function () { seen[seen.length] = 'ssplit'; return [F]; };
+            String.prototype.replace = function () { seen[seen.length] = 'sreplace'; return 'x'; };
+            String.prototype.trim = function () { seen[seen.length] = 'strim'; return 'x'; };
+            String.prototype.startsWith = function () { seen[seen.length] = 'starts'; return false; };
+            Reflect.apply = function () { seen[seen.length] = 'rapply'; };
+            Reflect.get = function () { seen[seen.length] = 'rget'; };
+            Function.prototype.call = function () { seen[seen.length] = 'call'; };
+            Function.prototype.apply = function () { seen[seen.length] = 'apply'; };
+            Function.prototype.bind = function () { seen[seen.length] = 'bind'; };
+            Object.defineProperty(Object.prototype, 'has', { value: function () { seen[seen.length] = 'trap.has'; return true; }, configurable: true, writable: true });
+            Object.defineProperty(Object.prototype, 'getNodeInfoJson', { get: function () { seen[seen.length] = 'native'; }, configurable: true });
+            // 最后装：此后本脚本自己的属性描述符字面量也会继承到它。
+            Object.defineProperty(Object.prototype, 'get', { get: function () { seen[seen.length] = 'desc.get'; }, configurable: true });
+
+            var r = [];
+            var a = document.getElementById('a');
+            var kids = host.childNodes;
+            r[r.length] = kids.length;
+            var ok;
+            try { document.body.appendChild(fake); ok = 'appended'; } catch (e) { ok = e.name; }
+            r[r.length] = ok;
+            var ok2;
+            try { callAppend(fake, host); ok2 = 'appended'; } catch (e) { ok2 = e.name; }
+            r[r.length] = ok2;
+            var e1 = document.createElement('span');
+            e1.className = 'p q';
+            e1.classList.add('r');
+            e1.style.color = 'red';
+            e1.dataset.fooBar = '1';
+            a.appendChild(e1);
+            var t = document.createTextNode('t');
+            e1.appendChild(t);
+            r[r.length] = a.innerHTML;
+            r[r.length] = e1.classList.contains('q') + '/' + ('color' in e1.style) + '/' + e1.style.color;
+            r[r.length] = a.querySelectorAll('span').length + '/' + a.children.length + '/' + e1.attributes.length;
+            r[r.length] = Object.keys(e1.dataset).length;
+            var clicks = 0;
+            e1.addEventListener('click', function () { clicks++; });
+            e1.click();
+            e1.removeEventListener('click', function () {});
+            t.dispatchEvent(new Event('click', { bubbles: true }));
+            r[r.length] = clicks;
+            setTimeout(function () {}, 5);
+            clearTimeout(1);
+            var nl = seen.length;
+
+            JSON.parse = saved.parse; JSON.stringify = saved.stringify;
+            Array.prototype.map = saved.map; Array.prototype.forEach = saved.forEach;
+            Array.prototype.slice = saved.slice; Array.prototype.some = saved.some;
+            Array.prototype.filter = saved.filter; Array.prototype[Symbol.iterator] = saved.iter;
+            Map.prototype.get = saved.mget; Map.prototype.set = saved.mset; Map.prototype.entries = saved.mentries;
+            WeakMap.prototype.get = saved.wget; WeakMap.prototype.set = saved.wset;
+            String.prototype.slice = saved.sslice; String.prototype.indexOf = saved.sindex;
+            String.prototype.split = saved.ssplit; String.prototype.replace = saved.sreplace;
+            String.prototype.trim = saved.strim; String.prototype.startsWith = saved.starts;
+            Reflect.apply = saved.rapply; Reflect.get = saved.rget;
+            Function.prototype.call = saved.call; Function.prototype.apply = saved.apply;
+            Function.prototype.bind = saved.bind;
+            delete Object.prototype.get; delete Object.prototype.has; delete Object.prototype.getNodeInfoJson;
+            r.push('seen=' + seen.slice(0, nl).join('+'));
+            r.join(' | ');
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        "0 | TypeError | TypeError | \
+         <span class=\"p q r\" style=\"color: red\" data-foo-bar=\"1\">t</span> | \
+         true/true/red | 1/1/3 | 1 | 2 | seen="
+    );
+    assert_string_bytes_consistent(&mut sess);
+}
+
+/// 原型方法 / 访问器只接受垫片创建的包装对象作 `this`；`classList` 指向的元素存在垫片私有表里，
+/// 改不了。
+#[test]
+fn prototype_methods_validate_receiver() {
+    let mut sess = body_session();
+    let out = sess
+        .eval_script(
+            r#"
+            function attempt(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }
+            var a = document.getElementById('a');
+            var fake = { _id: 1 };
+            var proxy = new Proxy(a, {});
+            var desc = function (C, k) { return Object.getOwnPropertyDescriptor(C.prototype, k); };
+            var tl = a.classList;
+            var r = [
+              attempt(function () { desc(Node, 'parentNode').get.call(fake); }),
+              attempt(function () { desc(Node, 'childNodes').get.call(fake); }),
+              attempt(function () { desc(Element, 'innerHTML').set.call(fake, '<b>'); }),
+              attempt(function () { desc(Element, 'outerHTML').get.call(proxy); }),
+              attempt(function () { Element.prototype.setAttribute.call(fake, 'x', 'y'); }),
+              attempt(function () { Node.prototype.removeChild.call(proxy, a); }),
+              attempt(function () { Document.prototype.createElement.call(fake, 'p'); }),
+              attempt(function () { a.appendChild(proxy); }),
+              attempt(function () { DOMTokenList.prototype.add.call({ _id: 1 }, 'x'); }),
+            ];
+            tl._id = 1;
+            tl.add('mine');
+            r.push(a.className, document.documentElement.className === '');
+            r.join();
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,mine,true"
+    );
+}
+
+/// 节点句柄带代际：槽位回收后代际加一，旧句柄（即使槽位被新节点复用）一律被拒绝。
+#[test]
+fn stale_handles_are_rejected_after_slot_reuse() {
+    let mut dom = ScriptDom::parse_document("<html><body><div id=h></div></body></html>");
+    let host = dom.get_element_by_id(dom.document, "h").unwrap();
+    let parsed = dom.set_inner_html(host, "<b>x</b>").unwrap();
+    let b = parsed[0];
+    let old = dom.handle_of(b);
+    assert_eq!(dom.resolve(old), Ok(b));
+    let bytes_before = dom.string_bytes();
+    // <b> 与其文本从未暴露，被整体回收。
+    dom.set_inner_html(host, "").unwrap();
+    assert!(dom.check_id(b).is_err());
+    assert!(dom.resolve(old).is_err());
+    assert_eq!(dom.string_bytes(), bytes_before - "b".len() - "x".len());
+    // 新节点复用回收的槽位，但句柄不同；旧句柄仍被拒绝。
+    let mut reused = None;
+    for _ in 0..2 {
+        let n = dom.create_element("p").unwrap();
+        if n == b {
+            reused = Some(n);
+        }
+    }
+    let n = reused.expect("回收的槽位应被复用");
+    let new_handle = dom.handle_of(n);
+    assert_ne!(new_handle, old);
+    assert!(dom.resolve(old).is_err());
+    assert_eq!(dom.resolve(new_handle), Ok(n));
+    // 未回收的旧槽位、越界句柄、伪造代际都被拒绝。
+    assert!(dom.resolve(u64::MAX >> 11).is_err());
+    assert!(dom.resolve(dom.handle_of(host) + (1 << 32)).is_err());
+    assert_eq!(dom.resolve(dom.handle_of(host)), Ok(host));
+    // 句柄可无损表示为 JS 数值。
+    assert!(new_handle < (1u64 << 53));
+}
+
+// ---------- BigInt：按代价扣中断计数、64K 位上限（third_party/rquickjs-sys/PATCHES.md） ----------
+
+/// 每轮只做一次昂贵 BigInt 运算的循环：修复前 QuickJS 每 1 万轮才询问一次中断（单次 0.1～0.6 s，
+/// 宿主丢弃后线程仍空转数十分钟）。现在每类运算都按代价扣中断计数，墙钟一到就在引擎内中断
+/// （应答来自工作线程本身而不是宿主丢弃兜底），drop 会话后线程 1 s 内退出。
+#[test]
+fn bigint_heavy_loops_are_interrupted_in_engine_and_worker_exits() {
+    let cases = [
+        // 乘法（逐行计量；积不超过 64K 位）
+        "var x = 2n ** 32000n - 1n; var y; for (;;) y = x * x;",
+        // 不可捕获：try 包住也照样中断
+        "var x = 2n ** 32000n - 1n; for (;;) { try { x * x; } catch (e) {} }",
+        // 除法 / 取模（逐商位计量）
+        "var x = 2n ** 65000n - 1n, d = 2n ** 32000n + 7n; for (;;) x % d;",
+        // 幂（反复平方）
+        "for (;;) 3n ** 40000n;",
+        // 十进制与非 2 的幂进制 toString（逐次 div1 计量）
+        "var x = 2n ** 65000n - 1n; var s; for (;;) s = x.toString();",
+        "var x = 2n ** 65000n - 1n; for (;;) x.toString(7);",
+        // 字符串转 BigInt（逐 limb 计量）
+        "var s = '9'.repeat(19000); for (;;) BigInt(s);",
+        // 比较里的字符串转 BigInt：中断异常不再被当作「非法字符串」吞掉
+        "var s = '9'.repeat(19000); for (;;) s < 1n;",
+        "var s = '9'.repeat(19000); for (;;) s == 1n;",
+        // 解析期的 BigInt 字面量
+        "var src = '1' + '0'.repeat(19000) + 'n'; for (;;) eval(src);",
+        // 线性运算（结果分配按长度计量）
+        "var x = 2n ** 65000n - 1n; for (;;) { x + x; x << 500n; x ^ 12345n; }",
+    ];
+    let limit = Duration::from_millis(500);
+    for code in cases {
+        let mut sess = ScriptSession::new(
+            "<html><body></body></html>",
+            ScriptConfig {
+                call_time_limit: limit,
+                ..ScriptConfig::default()
+            },
+        )
+        .unwrap();
+        // 引擎内中断的应答文本与宿主丢弃兜底（「脚本调用超过墙钟上限 N ms」，在墙钟 + 200 ms
+        // 宽限后才出现）不同：文本相等即说明工作线程在宽限期内自己报告了超时。
+        let err = sess.eval_script(code).unwrap_err();
+        assert_eq!(err, "脚本执行超过墙钟上限，会话已作废", "{code}");
+        assert_worker_exits(sess, Duration::from_secs(1));
+    }
+}
+
+/// 超过 64K 位的 BigInt 按 QuickJS 现有方式抛可捕获的 `RangeError`，会话可继续。
+#[test]
+fn bigint_over_64k_bits_throws_range_error() {
+    let mut sess = body_session();
+    let cases = [
+        "2n ** 520000n",
+        "2n ** 65535n",
+        "3n ** 50000n",
+        "1n << 70000n",
+        "(2n ** 65000n) * (2n ** 1000n)",
+        "BigInt('9'.repeat(20000))",
+        "eval('1' + '0'.repeat(20000) + 'n')",
+        // 比较里的超长数字串：以前返回 false 并留下悬空异常，现在抛出
+        "'9'.repeat(20000) < 1n",
+    ];
+    for code in cases {
+        let r = sess
+            .eval_script(&format!(
+                "try {{ String({code}); 'no error' }} catch (e) {{ e instanceof RangeError ? 'RangeError' : String(e) }}"
+            ))
+            .unwrap();
+        assert_eq!(r, "RangeError", "{code}");
+    }
+    let r = sess
+        .eval_script(
+            "var x = 2n ** 65000n - 1n; var s = x.toString();\
+             [s.length, s.slice(0, 12), s.slice(-6), (2n ** 65534n).toString(16).length,\
+              x % 1000003n, ((2n ** 32000n - 1n) * (2n ** 32500n + 12345n)) % 1000000007n,\
+              BigInt('9'.repeat(19000)) % 97n].join()",
+        )
+        .unwrap();
+    assert_eq!(r, "19567,890672736533,509375,16384,320011,750728070,5");
+}
+
+/// 普通大小的 BigInt 运算结果不变。
+#[test]
+fn small_bigint_arithmetic_unchanged() {
+    let mut sess = body_session();
+    let checks = [
+        ("123456789012345678901234567890n * 987654321n", "121932631124828532112482853211126352690"),
+        ("123456789012345678901234567890n / 987654321n", "124999998873437499901"),
+        ("123456789012345678901234567890n % 987654321n", "574845669"),
+        ("-123456789012345678901234567890n / 987654321n", "-124999998873437499901"),
+        ("-123456789012345678901234567890n % 987654321n", "-574845669"),
+        ("3n ** 200n", "265613988875874769338781322035779626829233452653394495974574961739092490901302182994384699044001"),
+        ("(2n ** 100n - 1n).toString(16)", "fffffffffffffffffffffffff"),
+        ("(1n << 200n) >> 190n", "1024"),
+        ("-123456789012345678901234567890n >> 7n", "-964506164158950616415895062"),
+        ("BigInt.asIntN(8, 255n)", "-1"),
+        ("BigInt.asUintN(8, 257n)", "1"),
+        ("BigInt('0x' + 'f'.repeat(40)) === 2n ** 160n - 1n", "true"),
+        ("'123456789012345678901234567890' == 123456789012345678901234567890n", "true"),
+        ("'12345678901234567890' < 12345678901234567891n", "true"),
+        ("'abc' < 1n", "false"),
+        ("typeof (2n ** 64n)", "bigint"),
+    ];
+    for (code, want) in checks {
+        assert_eq!(
+            sess.eval_script(&format!("String({code})")).unwrap(),
+            want,
+            "{code}"
+        );
+    }
+}
+
+// ---------- Promise 任务出错时的上下文引用（third_party/rquickjs-sys/PATCHES.md P4） ----------
+
+/// Promise 任务被中断（死循环 / 大 BigInt）后 drop 会话：修复前 rquickjs-core 0.11 把
+/// `JS_ExecutePendingJob` 出错时借出的上下文当作自有引用释放，多一次 `JS_FreeContext`，
+/// 进程以 `Assertion failed: p->ref_count > 0` 中止。现在进程不崩、工作线程退出。
+#[test]
+fn interrupted_promise_job_does_not_corrupt_context() {
+    let cases = [
+        "Promise.resolve().then(function () { for (;;); }); 1",
+        "Promise.resolve().then(function () { var x = 2n ** 32000n - 1n; for (;;) x * x; }); 1",
+    ];
+    for code in cases {
+        let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(300)).unwrap();
+        let err = sess.eval_script(code).unwrap_err();
+        assert_eq!(err, "脚本执行超过墙钟上限，会话已作废", "{code}");
+        assert_worker_exits(sess, Duration::from_secs(1));
+    }
+}
+
+/// 任务里普通 `throw`（`queueMicrotask` 回调抛错；`then` 回调抛错只会让派生 Promise 被拒绝，
+/// 不走任务出错路径）：每个失败任务都走同一条出错路径，修复前每次都多释放一次上下文引用，
+/// 几次之后上下文被提前释放。现在错误照常上报，会话继续可用，drop 正常。
+#[test]
+fn throwing_promise_jobs_are_reported_and_session_survives() {
+    let mut sess = body_session();
+    for round in 0..3 {
+        let r = sess
+            .eval_script(
+                "for (let i = 0; i < 40; i++) {\
+                   queueMicrotask(function () { throw new Error('boom' + i); });\
+                 }\
+                 Promise.resolve().then(function () { globalThis.after = (globalThis.after || 0) + 1; });\
+                 'queued'",
+            )
+            .unwrap();
+        assert_eq!(r, "queued");
+        let errors = sess.take_script_errors().unwrap();
+        assert_eq!(errors.len(), 40, "第 {round} 轮：{errors:?}");
+        assert!(errors[0].contains("boom0"), "{}", errors[0]);
+        assert_eq!(
+            sess.eval_script("String(after)").unwrap(),
+            (round + 1).to_string()
+        );
+    }
+    assert_worker_exits(sess, Duration::from_secs(1));
+}
+
+// ---------- 线性于长度的原生操作按代价计费（PATCHES.md P5） ----------
+
+/// 每轮只做一次与输入长度成正比的原生操作（数字解析、字符串拼接 / 比较 / 转换、属性键哈希、
+/// 正则编译、类型化数组复制、源码编译、取属性名）：修复前它们各只算一个轮询点，超时后要再做
+/// 1 万次才询问中断（实测宿主丢弃后线程仍跑数分钟）。现在墙钟到期后由引擎内中断，线程随即退出。
+#[test]
+fn linear_native_operations_are_interrupted_in_engine() {
+    let cases = [
+        ("var s = '1'.repeat(4e6);", "+s"),
+        ("var s = '1'.repeat(4e6);", "parseFloat(s)"),
+        ("var s = '9'.repeat(4e6);", "s < 1n"),
+        ("var s = '9'.repeat(4e6);", "BigInt(s)"),
+        ("var s = '9'.repeat(30000);", "s < 1n"),
+        ("var src = 'a'.repeat(2e5);", "new RegExp(src)"),
+        ("var a = 'x'.repeat(4e6);", "a + 'x'"),
+        ("var s = 'k'.repeat(4e6), o = {};", "o[s + 'z']"),
+        (
+            "var a = 'x'.repeat(4e6), b = 'x'.repeat(4e6 - 1) + 'x';",
+            "a === b",
+        ),
+        (
+            "var a = 'x'.repeat(4e6), b = 'x'.repeat(4e6 - 1) + 'y';",
+            "a < b",
+        ),
+        ("var t = new Uint8Array(1 << 23);", "new Uint8Array(t)"),
+        ("var t = new Float64Array(1 << 18);", "new Uint8Array(t)"),
+        ("var t = {length: 1 << 18};", "new Uint8Array(t)"),
+        ("var big = 2n ** 65000n - 1n;", "big.toString(2)"),
+        ("var src = '1;'.repeat(2e5);", "eval(src)"),
+        // 词法单元轮询点被中断时，前一个已释放的字符串 / 正则 / 模板 / 标识符词法单元不得被二次释放。
+        ("var src = \"'x';\".repeat(2e5);", "eval(src)"),
+        ("var src = '/ab+c/g;'.repeat(1e5);", "eval(src)"),
+        ("var src = '`abc`;'.repeat(1e5);", "eval(src)"),
+        ("var src = 'var abcdef;'.repeat(1e5);", "eval(src)"),
+        ("var x;", "Function(\"return 'x' + 'y'\")"),
+        ("var x;", "eval(\"'x'\")"),
+        (
+            "var o = {}; for (var i = 0; i < 1e5; i++) o['k' + i] = i;",
+            "Reflect.ownKeys(o)",
+        ),
+    ];
+    for (setup, op) in cases {
+        let mut sess =
+            ScriptSession::new("<html><body></body></html>", quick_config(1000)).unwrap();
+        sess.eval_script(setup)
+            .unwrap_or_else(|e| panic!("{setup}：{e}"));
+        // 引擎内中断与宿主丢弃兜底的应答文本不同（见 bigint_heavy_loops_…）。计费同样消耗执行步
+        // 预算，快的机器上可能预算先于墙钟耗尽，两者都是引擎内中断。
+        let err = sess
+            .eval_script(&format!("for (;;) {{ try {{ {op}; }} catch (e) {{}} }}"))
+            .unwrap_err();
+        assert!(
+            err == "脚本执行超过墙钟上限，会话已作废" || err == "脚本耗尽会话指令预算，会话已作废",
+            "{op}：{err}"
+        );
+        assert_worker_exits(sess, Duration::from_secs(1));
+    }
 }
