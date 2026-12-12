@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use fl_conformance::diff;
-use fl_engine::dom::DomTree;
+use fl_engine::dom::{DomTree, NodeKind};
 use fl_engine::fonts::FontMetrics;
 use fl_engine::hyphenation::HyphenationRegistry;
 use fl_engine::ruby::{
@@ -97,6 +97,42 @@ fn turkic_case_mapping_respects_dot_context() {
         assert_eq!(
             apply_text_transform("I\u{307}", TextTransform::Lowercase, lang),
             "i\u{307}"
+        );
+    }
+}
+
+/// 回归语料 `turkic-dotted-i.html` 走 DOM 的 `lang` 继承（`tr` 根 / `az-Latn` / `az`，取值统一为小写）后再做
+/// text-transform。L1 不比较变换后的字形，这里锁住「继承来的语言标签 → 土耳其语大小写映射」整条路径。
+#[test]
+fn turkic_dotted_i_corpus_uses_inherited_lang() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/turkic-dotted-i.html");
+    let dom = DomTree::parse(&std::fs::read_to_string(path).expect("读取 turkic-dotted-i.html"));
+    let divs: Vec<_> = dom
+        .nodes
+        .iter()
+        .filter(|n| dom.tag_name(n.id) == Some("div"))
+        .collect();
+    let expected = [
+        (Some("tr"), TextTransform::Lowercase, "i i ı"),
+        (Some("az-latn"), TextTransform::Lowercase, "i i ı"),
+        (Some("az"), TextTransform::Uppercase, "İ I"),
+    ];
+    assert_eq!(divs.len(), expected.len());
+    for (div, (lang, transform, out)) in divs.iter().zip(expected) {
+        let text: String = div
+            .children
+            .iter()
+            .filter_map(|&c| match &dom.node(c).kind {
+                NodeKind::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let effective = dom.effective_lang(div.id);
+        assert_eq!(effective.as_deref(), lang);
+        assert_eq!(
+            apply_text_transform(&text, transform, effective.as_deref()),
+            out,
+            "lang={lang:?} 文本 {text:?}"
         );
     }
 }
