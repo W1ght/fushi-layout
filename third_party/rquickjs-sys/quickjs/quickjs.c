@@ -43531,7 +43531,10 @@ static JSValue js_string_raw(JSContext *ctx, JSValueConst this_val,
         val = JS_ToStringFree(ctx, JS_GetPropertyInt64(ctx, raw, i));
         if (JS_IsException(val))
             goto exception;
-        string_buffer_concat_value_free(b, val);
+        /* fushi-layout patch (PATCHES.md P6): upstream ignored the error
+           and kept looping after the buffer ran out of memory */
+        if (string_buffer_concat_value_free(b, val))
+            goto exception;
         if (i < n - 1 && i + 1 < argc) {
             if (string_buffer_concat_value(b, argv[i + 1]))
                 goto exception;

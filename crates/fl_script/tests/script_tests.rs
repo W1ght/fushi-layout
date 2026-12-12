@@ -1970,3 +1970,32 @@ fn linear_native_operations_are_interrupted_in_engine() {
         assert_worker_exits(sess, Duration::from_secs(1));
     }
 }
+
+// ---------- 没有轮询点的原生循环按块计费（PATCHES.md P6） ----------
+
+/// `String.raw` 拼接失败（堆耗尽）时上游忽略返回值继续循环：`raw.length` 为 2^40 时永不返回。
+/// 现在按现有失败出口抛 `out of memory`，可被捕获。
+#[test]
+fn string_raw_out_of_memory_throws() {
+    let mut sess = ScriptSession::new(
+        "<html><body></body></html>",
+        ScriptConfig {
+            call_time_limit: Duration::from_secs(20),
+            memory_limit: 16 << 20,
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let out = sess
+        .eval_script(
+            "var r; try { String.raw({raw: {length: 2 ** 40}}); r = 'returned'; } \
+             catch (e) { r = String(e); } r",
+        )
+        .unwrap();
+    assert!(out.contains("out of memory"), "{out}");
+    assert_eq!(
+        sess.eval_script("String.raw({raw: ['a', 'b']}, 1)")
+            .unwrap(),
+        "a1b"
+    );
+}
