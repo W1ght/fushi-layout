@@ -43,7 +43,6 @@
   const NativeProxy = Proxy;
   const mapGet = uncurry(Map.prototype.get);
   const mapSet = uncurry(Map.prototype.set);
-  const mapHas = uncurry(Map.prototype.has);
   const mapDelete = uncurry(Map.prototype.delete);
   const mapForEach = uncurry(Map.prototype.forEach);
   const weakMapGet = uncurry(WeakMap.prototype.get);
