@@ -256,6 +256,18 @@
       "pass": 6,
       "total": 6
     },
+    "hebrew/bidi": {
+      "pass": 0,
+      "total": 6
+    },
+    "hebrew/line-break": {
+      "pass": 0,
+      "total": 6
+    },
+    "hebrew/marks": {
+      "pass": 0,
+      "total": 6
+    },
     "japanese/emphasis-marks": {
       "pass": 9,
       "total": 9
@@ -318,6 +330,18 @@
     },
     "latin/text-transform": {
       "pass": 5,
+      "total": 6
+    },
+    "persian-urdu/bidi": {
+      "pass": 6,
+      "total": 6
+    },
+    "persian-urdu/joining": {
+      "pass": 6,
+      "total": 6
+    },
+    "persian-urdu/nastaliq": {
+      "pass": 6,
       "total": 6
     },
     "thai/dictionary-line-break": {
