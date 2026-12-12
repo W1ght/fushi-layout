@@ -8,7 +8,7 @@
 - 构建：与上游相同，用 `cc` 编译 C 源码、使用 `src/bindings/` 下的预生成绑定，不需要 bindgen / libclang。补丁不改 `quickjs.h`、不改任何结构体布局，预生成绑定继续有效。
 - 补丁里的 C 注释用英文，并以 `fushi-layout patch (PATCHES.md Pn)` 开头，便于 `grep` 定位和整理成上游（quickjs-ng）补丁。
 
-升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
+升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
 
 ## P0 `build.rs`：源文件变化时重新构建
 
@@ -109,6 +109,64 @@
 
 **词法单元轮询点的失败出口**：`next_token` 在 `free_token(s, &s->token)` 之后询问中断；被中断时必须像函数原有的 `fail:` 出口一样把 `s->token.val` 置为 `TOK_ERROR` 再返回，否则上层（`__JS_EvalInternal` 的 `fail:`、`js_parse_seek_token`）会把已释放的字符串 / 正则 / 模板 / 标识符词法单元再释放一次。回归用例在 `linear_native_operations_are_interrupted_in_engine` 里（eval 含这些词法单元的源码直到超时）。
 
+## P6 `quickjs/quickjs.c`：没有轮询点的原生循环按块即时计费，补齐绕过 P5 的复制路径
+
+**问题**（与 P1 / P5 同类，17d0b9c 上就有）：下列原生操作在 C 循环里逐字符 / 逐元素工作，循环内没有轮询点，整个调用只算一个轮询点（`JS_CallInternal` 入口），每轮只做一次的循环要 1 万轮才询问一次中断。对抗复审实测（release、64 MiB 堆、墙钟 1 s、`for (;;) { try { 操作 } catch (e) {} }`；单次 / 最坏间隔 = 单次 × 1 万；修复前全部要宿主丢弃线程，drop 后线程 8 s 仍未退出或退出很慢）：
+
+| 操作 | 单次 | × 1 万 | 原因 |
+|---|---|---|---|
+| `encodeURIComponent` / `encodeURI`（1000 万字符） | 44～126 ms | 7～21 分钟 | `js_global_encodeURI` 逐字符循环 |
+| `decodeURIComponent` / `decodeURI`（1000 万字符） | 49～184 ms | 8～31 分钟 | `js_global_decodeURI` 逐字符循环 |
+| `escape` / `unescape`（1000 万字符） | 49～526 ms | 8～88 分钟 | `js_global_escape` / `js_global_unescape` |
+| `RegExp.escape`（1000 万字符） | 66～72 ms | 11～12 分钟 | `js_regexp_escape` |
+| `re.source`（400 万个 `/`） | 34～181 ms | 6～30 分钟 | `js_regexp_get_source` 的转义循环 |
+| `s.replace(/x/g, '')` / `replaceAll(/x/g, '')`（400 万） | 0.49～1.16 s | 单次即超过墙钟 | `JS_RegExpDelete` 快路径每个匹配调一次 `lre_exec`，`lre_exec` 每次调用都把自己的中断计数复位为 1 万，短匹配永远数不到 0；外层循环没有轮询点 |
+| `String.raw({raw: {length: 2 ** 40}})` | 永不返回 | — | 拼接循环没有轮询点；`string_buffer_concat_value_free` 的返回值没检查，缓冲区内存耗尽后继续空转到 2^40（上游缺陷） |
+| `String.raw({raw: {length: 1e8}})` / `{raw: new Uint8Array(8e6)}` | 1.1～8.6 s | — | 同上（逐元素取值 + 转字符串 + 拼接） |
+| `[...a]`（2^20 元素快数组） | 48～58 ms | 8～10 分钟 | `js_append_enumerate` 快数组分支 |
+| `Symbol(1000 万字符)` | 2.3～5.6 ms | 23～56 s | `JS_NewSymbolInternal` 直接调 `__JS_NewAtom`：描述串已是 atom 时整串复制一份，绕过了 P5 在 `JS_NewAtomStr` 的计费 |
+| `Math.max.apply(null, 65535 个参数)` | 0.4～3.1 ms | 4～31 s | `build_arg_list` 复制参数表，被调用的 C 函数再遍历一遍参数 |
+| `f.toString()`（1 MB 源码） | 0.17～0.3 ms | 1.7～3 s | `JS_NewStringLen` 扫描 UTF-8 并复制源码 |
+| `t.set({length: 3e7})` | 1.3～2.4 s | — | `js_typed_array_set_internal` 逐元素循环；垫片在调用前检查，但单次就超过墙钟 |
+
+**机制**：沿用 P5 的两种计费，按函数能否失败选择：
+
+- 循环所在的函数本来就有失败出口（返回 `JS_EXCEPTION` / -1）的，用**即时计费**：每 `JS_CHARGE_CHUNK`（4096）次迭代调用一次 `js_charge_eager(ctx, 4096 × weight)`，扣到 ≤ 0 就调用中断回调，被中断时走函数原有的失败出口（释放 `StringBuffer` / 临时值后返回异常）。于是这些循环内部也有询问点，单次调用再长，中断延迟也只有「一块」的工作量（4096 次迭代，微秒级），与输入长度无关。`escape` / `unescape` / `RegExp.escape` / `re.source` 原本没有失败出口，补上了与原有清理一致的出口（`JS_FreeValue` 输入串、`string_buffer_free`、返回 `JS_EXCEPTION`）。
+  - 逐字符转写的紧循环（每字符几纳秒）**拆成按块的两层循环**：外层每块结算一次，内层是原来的循环体（只把上界换成块尾 `chunk_end`，缩进加一层），内层不增加任何指令。最初在循环体里加「计数 + 比较」的写法在 MSVC release 下让 `encodeURIComponent` / `decodeURIComponent` / `escape` 的长输入吞吐慢了 11～27%（代码布局变化，不是比较本身的代价），改成两层循环后回到噪声范围。
+  - 逐元素的循环（每次迭代本来就有属性读写，几十纳秒）用 `js_charge_chunk()`：循环里只比较一次「位置 ≥ 本地阈值」，到阈值时调用不内联的 `js_charge_chunk()` 结算并返回下一个阈值（被中断返回 -1）。
+- 不能失败、或调用方不期望失败的地方用**延后计费** `js_charge_deferred()`（不引入新的失败点，下一个普通轮询点询问）。
+
+新增权重 `JS_CHARGE_W_CHAR`（16，逐字符转写，介于 P5 的哈希 8 与数字解析 32 之间）与块长 `JS_CHARGE_CHUNK`（4096）。
+
+**计费点**：
+
+| 位置 | 计费 | 方式 |
+|---|---|---|
+| `js_global_encodeURI()`、`js_global_decodeURI()`、`js_global_escape()`、`js_global_unescape()`、`js_regexp_escape()`、`js_regexp_get_source()` | 每 4096 个输入字符计 4096 × 16（两层循环，外层结算） | 即时（`goto fail` / 新增的同等清理出口） |
+| `JS_RegExpDelete()` | 每个匹配计「本次 `lre_exec` 扫过的字节数 + 64」 | 即时（`goto fail`） |
+| `js_string_raw()` | 每 4096 个元素计 4096 × 64；**并检查 `string_buffer_concat_value_free()` 的返回值**，失败（内存耗尽 / 转字符串异常）走 `goto exception` | 即时 |
+| `js_append_enumerate()` 快数组分支（`[...a]`、`f(...a)`、`new C(...a)`） | 每 4096 个元素计 4096 × 64 | 即时（`goto exception`，与原有失败一样关闭迭代器） |
+| `js_typed_array_set_internal()` 逐元素分支 | 每 4096 个元素计 4096 × 64 | 即时（`goto fail`） |
+| `JS_NewSymbolInternal()`（`Symbol()`、`Symbol.for()`、私有符号） | 描述串字节数 | 延后 |
+| `build_arg_list()`（`Function#apply`、`Reflect.apply`、`Reflect.construct`、展开调用） | 参数个数 × 64 | 延后 |
+| `JS_NewStringLen()`（`Function#toString`、宿主传入的字符串等） | UTF-8 字节数 × 2（扫描 + 复制 / 解码） | 延后 |
+| `js_array_cmp_generic()`（P5 已有） | 改为按**字节**计：较短一方长度左移「任一方为宽字符」位（P5 按字符计，宽字符串少算一半） | 延后 |
+
+**取舍**：
+
+- 短输入（≤ 4096 次迭代）从不进入计费分支：两层循环的外层只走一次且第一块不结算；逐元素循环的阈值比较始终为假。`JS_RegExpDelete` 每个匹配一次 `js_charge_eager()`（一次除法 + 比较），相对一次 `lre_exec` 可忽略。
+- 被中断时这些函数的部分结果直接丢弃（与内存耗尽时一样），不会留下半成品：`JS_RegExpDelete` 被中断时 `lastIndex` 可能停在中间某个匹配之前的值——与原有 `goto fail`（例如 `JS_SetProperty` 失败）一致，中断不可捕获，会话随即作废，这个值不可观察。
+- `JS_NewStringLen` 是公共 API，rquickjs 把 Rust 字符串传进 JS 时也经过它；延后计费不改变返回值、不引入失败，只让宿主大量传入长字符串时更早询问一次中断、多消耗执行步（1 步 ≈ 32 字节 UTF-8）。
+- `build_arg_list` 在复制之前计费：被调用的 C 函数（`Math.max` 等）遍历参数时没有轮询点，计在这里让下一个轮询点（被调用函数返回后的那一个）立即询问。参数个数上限 65535（`JS_MAX_LOCAL_VARS`），单次最多约 3 ms，延后计费足够。
+
+**修复后实测**见下（本机 release，64 MiB 堆，墙钟 1.5 s 的 `for (;;)` 循环，每项 3 次取最大）：
+
+全部由引擎内中断返回，墙钟到期后的超时量：`[...a]`（2^20）≤ 5.5 ms、`String.raw`（三种）≤ 2.5 ms、`encodeURIComponent`（200 万个 `\u4e00`）≤ 2.2 ms、`Symbol(s)` ≤ 1.5 ms、`decodeURI` ≤ 1.3 ms，其余（URI 编解码、`escape` / `unescape`、`RegExp.escape`、`re.source`、`replace` / `replaceAll`、`apply`、`f.toString()`、`t.set({length: 3e7})`）≤ 1 ms；drop 后工作线程 0.5～4.4 ms 内退出。复审端到端（墙钟 1 s、默认配置）18 项修复前除 `replaceAll`（垫片检查，1119 ms 才中断）外全部要宿主丢弃线程（1.2 s），其中 13 项 drop 后 8 s 仍未退出；修复后全部在 1000～1005 ms 由引擎内中断、5 ms 内退出。
+
+微基准（各路径的短输入，前后交错 3 轮取中位数）：18 项（URI 编解码、`escape`、`RegExp.escape`、`re.source`、`replace(/x/g, '')`、`String.raw` 模板、`[...a]`、`apply`、`f.toString()`、`Symbol()`、`t.set(数组)`、展开调用，以及 P5 的短字符串拼接 / 比较 / 属性键 / `parseFloat` / `eval`）前后差在 −6.3%～+4.9%，正负都有，属于噪声。长输入吞吐（100 万字符 / 2^18～2^20 元素）：`encodeURIComponent` −20%、`RegExp.escape` −10%、`String.raw` −6%、`escape` +4.5%、`decodeURIComponent` +9%、其余 ±3%；内层循环体没变，差异来自 MSVC 的代码布局，同一份代码换一种写法会在 ±20% 之间摆动。
+
 ## 未处理（上游已有，与本补丁无关）
 
 - `BigInt.asUintN(bits, x)` 对负数 `x` 返回错误结果（例如 `BigInt.asUintN(64, -1n)` 得 `-1n`，应为 `18446744073709551615n`）：短 BigInt 的快速路径和长 BigInt 的 `bits >= len * 32` 分支都直接返回原值。补丁前后行为一致。
+- `js_parse_skip_parens_token()`（向前扫描括号以区分箭头函数 / 解构赋值）在 `next_token()` 失败时直接 `break`，不传播异常（上游 `XXX: should clear the exception` 注释）。P5 让 `next_token()` 成为轮询点后，这里被中断时中断异常会暂时留在 `current_exception`，随后的解析错误可能用一个可捕获的 `SyntaxError` 覆盖它。对 fl_script 不构成泄漏：中断回调一旦触发就保持触发（`Guard::tripped`），下一次询问（至多约 1 万个轮询点之后，P5 / P6 的计费会更早）再次抛出不可捕获的中断。没有改动，以免改变上游的解析回退语义。
+- P5 的 `js_strict_eq2()` / `js_relational_slow()` 字符串分支按较短一方的全长计费，是上界（实际在第一个不同字符处就停止）；只影响执行步预算的消耗速度，不影响正确性与中断延迟。

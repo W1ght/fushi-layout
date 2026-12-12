@@ -520,6 +520,9 @@ static inline void js_charge_deferred(JSContext *ctx, int64_t bytes)
 #define JS_CHARGE_W_ATOF   32  /* decimal number parsing, per character */
 #define JS_CHARGE_W_REGEXP 256 /* regexp compilation, per pattern byte */
 #define JS_CHARGE_W_ELEM   64  /* generic element get + set */
+/* fushi-layout patch (PATCHES.md P6) */
+#define JS_CHARGE_W_CHAR   16  /* per-character transcoding (URI, escape) */
+#define JS_CHARGE_CHUNK    4096 /* loop iterations between two eager charges */
 
 typedef union JSFloat64Union {
     double d;
@@ -3278,6 +3281,9 @@ static JSValue JS_NewSymbolInternal(JSContext *ctx, JSString *p, int atom_type)
 {
     JSRuntime *rt = ctx->rt;
     JSAtom atom;
+    /* fushi-layout patch (PATCHES.md P6): the description may be copied */
+    if (p)
+        js_charge_deferred(ctx, (int64_t)p->len << p->is_wide_char);
     atom = __JS_NewAtom(rt, p, atom_type);
     if (atom == JS_ATOM_NULL)
         return JS_ThrowOutOfMemory(ctx);
@@ -4190,6 +4196,8 @@ JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
     if (buf_len <= 0) {
         return js_empty_string(ctx->rt);
     }
+    /* fushi-layout patch (PATCHES.md P6): UTF-8 scan + copy/decode */
+    js_charge_deferred(ctx, (int64_t)buf_len * 2);
     /* Compute string kind and length: 7-bit, 8-bit, 16-bit, 16-bit UTF-16 */
     kind = utf8_scan(buf, buf_len, &len);
     if (len > JS_STRING_LEN_MAX)
@@ -7566,6 +7574,28 @@ static __exception int js_charge_eager(JSContext *ctx, int64_t bytes)
         return __js_poll_interrupts(ctx);
     ctx->interrupt_counter -= (int)ticks;
     return 0;
+}
+
+/* fushi-layout patch (PATCHES.md P6): eager charge for C loops without a
+   poll point whose iterations are costly anyway (element get/set); tight
+   per-character loops are split into chunks instead so that their inner
+   loop is unchanged. The loop keeps a local threshold 'next' (initially
+   JS_CHARGE_CHUNK) and, when its position 'pos' reaches it, charges
+   JS_CHARGE_CHUNK units of 'weight' bytes:
+
+       if (unlikely(pos >= next) &&
+           (next = js_charge_chunk(ctx, pos, W)) < 0)
+           goto fail;
+
+   Return the next threshold, or -1 if interrupted (the caller takes its
+   existing failure exit). Kept out of line so that the loop itself only
+   pays for one compare. The threshold is clamped to INT32_MAX; a loop
+   that goes past it charges on every iteration. */
+static no_inline int js_charge_chunk(JSContext *ctx, int64_t pos, int weight)
+{
+    if (js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * weight))
+        return -1;
+    return (int)min_int64(pos + JS_CHARGE_CHUNK, INT32_MAX);
 }
 
 /* accumulate 'ops' and charge them in chunks. Return -1 if interrupted. */
@@ -15951,7 +15981,12 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
         if (len != count32)
             goto general_case;
         /* Handle fast arrays explicitly */
+        int chk = JS_CHARGE_CHUNK;
         for (i = 0; i < count32; i++) {
+            /* fushi-layout patch (PATCHES.md P6): no poll point here */
+            if (unlikely((int64_t)i >= chk) &&
+                (chk = js_charge_chunk(ctx, i, JS_CHARGE_W_ELEM)) < 0)
+                goto exception;
             if (JS_DefinePropertyValueUint32(ctx, sp[-3], pos++,
                                              js_dup(arrp[i]), JS_PROP_C_W_E) < 0)
                 goto exception;
@@ -39382,6 +39417,9 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
                            JS_MAX_LOCAL_VARS);
         return NULL;
     }
+    /* fushi-layout patch (PATCHES.md P6): the callee may also loop over
+       all the arguments without a poll point (Math.max etc.) */
+    js_charge_deferred(ctx, (int64_t)len * JS_CHARGE_W_ELEM);
     /* avoid allocating 0 bytes */
     tab = js_mallocz(ctx, sizeof(tab[0]) * max_uint32(1, len));
     if (!tab)
@@ -41574,7 +41612,8 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
             bp->str = JS_VALUE_GET_STRING(str);
         }
         /* fushi-layout patch (PATCHES.md P5) */
-        js_charge_deferred(ctx, min_int(ap->str->len, bp->str->len));
+        js_charge_deferred(ctx, (int64_t)min_int(ap->str->len, bp->str->len) <<
+                           (ap->str->is_wide_char | bp->str->is_wide_char));
         cmp = js_string_compare(ap->str, bp->str);
     }
     if (cmp != 0)
@@ -43527,7 +43566,12 @@ static JSValue js_string_raw(JSContext *ctx, JSValueConst this_val,
     if (js_get_length64(ctx, &n, raw) < 0)
         goto exception;
 
+    int chk = JS_CHARGE_CHUNK;
     for (i = 0; i < n; i++) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point here */
+        if (unlikely((int64_t)i >= chk) &&
+            (chk = js_charge_chunk(ctx, i, JS_CHARGE_W_ELEM)) < 0)
+            goto exception;
         val = JS_ToStringFree(ctx, JS_GetPropertyInt64(ctx, raw, i));
         if (JS_IsException(val))
             goto exception;
@@ -45928,40 +45972,50 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
     /* Escape '/' and newline sequences as needed */
     bra = 0;
     for (i = 0, n = p->len; i < n;) {
-        c2 = -1;
-        switch (c = string_get(p, i++)) {
-        case '\\':
-            if (i < n)
-                c2 = string_get(p, i++);
-            break;
-        case ']':
-            bra = 0;
-            break;
-        case '[':
-            if (!bra) {
-                if (i < n && string_get(p, i) == ']')
-                    c2 = string_get(p, i++);
-                bra = 1;
-            }
-            break;
-        case '\n':
-            c = '\\';
-            c2 = 'n';
-            break;
-        case '\r':
-            c = '\\';
-            c2 = 'r';
-            break;
-        case '/':
-            if (!bra) {
-                c = '\\';
-                c2 = '/';
-            }
-            break;
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (i > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR)) {
+            string_buffer_free(b);
+            return JS_EXCEPTION;
         }
-        string_buffer_putc16(b, c);
-        if (c2 >= 0)
-            string_buffer_putc16(b, c2);
+        int chunk_end = min_int(n, i + JS_CHARGE_CHUNK);
+        while (i < chunk_end) {
+            c2 = -1;
+            switch (c = string_get(p, i++)) {
+            case '\\':
+                if (i < n)
+                    c2 = string_get(p, i++);
+                break;
+            case ']':
+                bra = 0;
+                break;
+            case '[':
+                if (!bra) {
+                    if (i < n && string_get(p, i) == ']')
+                        c2 = string_get(p, i++);
+                    bra = 1;
+                }
+                break;
+            case '\n':
+                c = '\\';
+                c2 = 'n';
+                break;
+            case '\r':
+                c = '\\';
+                c2 = 'r';
+                break;
+            case '/':
+                if (!bra) {
+                    c = '\\';
+                    c2 = '/';
+                }
+                break;
+            }
+            string_buffer_putc16(b, c);
+            if (c2 >= 0)
+                string_buffer_putc16(b, c2);
+        }
     }
     return string_buffer_end(b);
 }
@@ -46100,36 +46154,46 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeError(ctx, "not a string");
     p = JS_VALUE_GET_STRING(argv[0]);
     string_buffer_init2(ctx, b, 0, p->is_wide_char);
-    for (i = 0; i < p->len; i++) {
-        c = p->is_wide_char ? (uint32_t)str16(p)[i] : (uint32_t)str8(p)[i];
-        if (c < 33) {
-            if (c >= 9 && c <= 13) {
-                string_buffer_putc8(b, '\\');
-                string_buffer_putc8(b, "tnvfr"[c - 9]);
-            } else {
-                goto hex2;
-            }
-        } else if (c < 128) {
-            if ((c >= '0' && c <= '9')
-             || (c >= 'A' && c <= 'Z')
-             || (c >= 'a' && c <= 'z')) {
-                if (i == 0)
+    for (i = 0; i < p->len;) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (i > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR)) {
+            string_buffer_free(b);
+            return JS_EXCEPTION;
+        }
+        uint32_t chunk_end = min_uint32(p->len, i + JS_CHARGE_CHUNK);
+        for (; i < chunk_end; i++) {
+            c = p->is_wide_char ? (uint32_t)str16(p)[i] : (uint32_t)str8(p)[i];
+            if (c < 33) {
+                if (c >= 9 && c <= 13) {
+                    string_buffer_putc8(b, '\\');
+                    string_buffer_putc8(b, "tnvfr"[c - 9]);
+                } else {
                     goto hex2;
-            } else if (strchr(",-=<>#&!%:;@~'`\"", c)) {
-                goto hex2;
-            } else if (c != '_') {
-                string_buffer_putc8(b, '\\');
+                }
+            } else if (c < 128) {
+                if ((c >= '0' && c <= '9')
+                 || (c >= 'A' && c <= 'Z')
+                 || (c >= 'a' && c <= 'z')) {
+                    if (i == 0)
+                        goto hex2;
+                } else if (strchr(",-=<>#&!%:;@~'`\"", c)) {
+                    goto hex2;
+                } else if (c != '_') {
+                    string_buffer_putc8(b, '\\');
+                }
+                string_buffer_putc8(b, c);
+            } else if (c < 256) {
+            hex2:
+                snprintf(s, sizeof(s), "\\x%02x", c);
+                string_buffer_puts8(b, s);
+            } else if (is_surrogate(c) || lre_is_white_space(c) || c == 0xFEFF) {
+                snprintf(s, sizeof(s), "\\u%04x", c);
+                string_buffer_puts8(b, s);
+            } else {
+                string_buffer_putc16(b, c);
             }
-            string_buffer_putc8(b, c);
-        } else if (c < 256) {
-        hex2:
-            snprintf(s, sizeof(s), "\\x%02x", c);
-            string_buffer_puts8(b, s);
-        } else if (is_surrogate(c) || lre_is_white_space(c) || c == 0xFEFF) {
-            snprintf(s, sizeof(s), "\\u%04x", c);
-            string_buffer_puts8(b, s);
-        } else {
-            string_buffer_putc16(b, c);
         }
     }
     return string_buffer_end(b);
@@ -46405,6 +46469,12 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
         }
         start = (capture[0] - str_buf) >> shift;
         end = (capture[1] - str_buf) >> shift;
+        /* fushi-layout patch (PATCHES.md P6): charge the scanned span plus
+           a fixed cost per match; lre_exec() restarts its own interrupt
+           counter on every call and this loop has no poll point */
+        if (js_charge_eager(ctx, (((int64_t)end - last_index) << shift) +
+                            JS_CHARGE_W_ELEM))
+            goto fail;
         last_index = end;
         if (next_src_pos < start) {
             if (string_buffer_concat(b, str, next_src_pos, start))
@@ -52226,56 +52296,64 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
 
     p = JS_VALUE_GET_STRING(str);
     for (k = 0; k < p->len;) {
-        c = string_get(p, k);
-        if (c == '%') {
-            c = hex_decode(ctx, p, k);
-            if (c < 0)
-                goto fail;
-            k += 3;
-            if (c < 0x80) {
-                if (!isComponent && isURIReserved(c)) {
-                    c = '%';
-                    k -= 2;
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (k > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR))
+            goto fail;
+        int chunk_end = min_int(p->len, k + JS_CHARGE_CHUNK);
+        while (k < chunk_end) {
+            c = string_get(p, k);
+            if (c == '%') {
+                c = hex_decode(ctx, p, k);
+                if (c < 0)
+                    goto fail;
+                k += 3;
+                if (c < 0x80) {
+                    if (!isComponent && isURIReserved(c)) {
+                        c = '%';
+                        k -= 2;
+                    }
+                } else {
+                    /* Decode URI-encoded UTF-8 sequence */
+                    if (c >= 0xc0 && c <= 0xdf) {
+                        n = 1;
+                        c_min = 0x80;
+                        c &= 0x1f;
+                    } else if (c >= 0xe0 && c <= 0xef) {
+                        n = 2;
+                        c_min = 0x800;
+                        c &= 0xf;
+                    } else if (c >= 0xf0 && c <= 0xf7) {
+                        n = 3;
+                        c_min = 0x10000;
+                        c &= 0x7;
+                    } else {
+                        n = 0;
+                        c_min = 1;
+                        c = 0;
+                    }
+                    while (n-- > 0) {
+                        c1 = hex_decode(ctx, p, k);
+                        if (c1 < 0)
+                            goto fail;
+                        k += 3;
+                        if ((c1 & 0xc0) != 0x80) {
+                            c = 0;
+                            break;
+                        }
+                        c = (c << 6) | (c1 & 0x3f);
+                    }
+                    if (c < c_min || c > 0x10FFFF || is_surrogate(c)) {
+                        js_throw_URIError(ctx, "malformed UTF-8");
+                        goto fail;
+                    }
                 }
             } else {
-                /* Decode URI-encoded UTF-8 sequence */
-                if (c >= 0xc0 && c <= 0xdf) {
-                    n = 1;
-                    c_min = 0x80;
-                    c &= 0x1f;
-                } else if (c >= 0xe0 && c <= 0xef) {
-                    n = 2;
-                    c_min = 0x800;
-                    c &= 0xf;
-                } else if (c >= 0xf0 && c <= 0xf7) {
-                    n = 3;
-                    c_min = 0x10000;
-                    c &= 0x7;
-                } else {
-                    n = 0;
-                    c_min = 1;
-                    c = 0;
-                }
-                while (n-- > 0) {
-                    c1 = hex_decode(ctx, p, k);
-                    if (c1 < 0)
-                        goto fail;
-                    k += 3;
-                    if ((c1 & 0xc0) != 0x80) {
-                        c = 0;
-                        break;
-                    }
-                    c = (c << 6) | (c1 & 0x3f);
-                }
-                if (c < c_min || c > 0x10FFFF || is_surrogate(c)) {
-                    js_throw_URIError(ctx, "malformed UTF-8");
-                    goto fail;
-                }
+                k++;
             }
-        } else {
-            k++;
+            string_buffer_putc(b, c);
         }
-        string_buffer_putc(b, c);
     }
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
@@ -52337,43 +52415,51 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init(ctx, b, p->len);
     for (k = 0; k < p->len;) {
-        c = string_get(p, k);
-        k++;
-        if (isURIUnescaped(c, isComponent)) {
-            string_buffer_putc16(b, c);
-        } else {
-            if (is_lo_surrogate(c)) {
-                js_throw_URIError(ctx, "invalid character");
-                goto fail;
-            } else if (is_hi_surrogate(c)) {
-                if (k >= p->len) {
-                    js_throw_URIError(ctx, "expecting surrogate pair");
-                    goto fail;
-                }
-                c1 = string_get(p, k);
-                k++;
-                if (!is_lo_surrogate(c1)) {
-                    js_throw_URIError(ctx, "expecting surrogate pair");
-                    goto fail;
-                }
-                c = from_surrogate(c, c1);
-            }
-            if (c < 0x80) {
-                encodeURI_hex(b, c);
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (k > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR))
+            goto fail;
+        int chunk_end = min_int(p->len, k + JS_CHARGE_CHUNK);
+        while (k < chunk_end) {
+            c = string_get(p, k);
+            k++;
+            if (isURIUnescaped(c, isComponent)) {
+                string_buffer_putc16(b, c);
             } else {
-                /* XXX: use C UTF-8 conversion ? */
-                if (c < 0x800) {
-                    encodeURI_hex(b, (c >> 6) | 0xc0);
-                } else {
-                    if (c < 0x10000) {
-                        encodeURI_hex(b, (c >> 12) | 0xe0);
-                    } else {
-                        encodeURI_hex(b, (c >> 18) | 0xf0);
-                        encodeURI_hex(b, ((c >> 12) & 0x3f) | 0x80);
+                if (is_lo_surrogate(c)) {
+                    js_throw_URIError(ctx, "invalid character");
+                    goto fail;
+                } else if (is_hi_surrogate(c)) {
+                    if (k >= p->len) {
+                        js_throw_URIError(ctx, "expecting surrogate pair");
+                        goto fail;
                     }
-                    encodeURI_hex(b, ((c >> 6) & 0x3f) | 0x80);
+                    c1 = string_get(p, k);
+                    k++;
+                    if (!is_lo_surrogate(c1)) {
+                        js_throw_URIError(ctx, "expecting surrogate pair");
+                        goto fail;
+                    }
+                    c = from_surrogate(c, c1);
                 }
-                encodeURI_hex(b, (c & 0x3f) | 0x80);
+                if (c < 0x80) {
+                    encodeURI_hex(b, c);
+                } else {
+                    /* XXX: use C UTF-8 conversion ? */
+                    if (c < 0x800) {
+                        encodeURI_hex(b, (c >> 6) | 0xc0);
+                    } else {
+                        if (c < 0x10000) {
+                            encodeURI_hex(b, (c >> 12) | 0xe0);
+                        } else {
+                            encodeURI_hex(b, (c >> 18) | 0xf0);
+                            encodeURI_hex(b, ((c >> 12) & 0x3f) | 0x80);
+                        }
+                        encodeURI_hex(b, ((c >> 6) & 0x3f) | 0x80);
+                    }
+                    encodeURI_hex(b, (c & 0x3f) | 0x80);
+                }
             }
         }
     }
@@ -52400,16 +52486,28 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
 
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init(ctx, b, p->len);
-    for (i = 0, len = p->len; i < len; i++) {
-        c = string_get(p, i);
-        if (isUnescaped(c)) {
-            string_buffer_putc16(b, c);
-        } else {
-            encodeURI_hex(b, c);
+    for (i = 0, len = p->len; i < len;) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (i > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR))
+            goto fail;
+        int chunk_end = min_int(len, i + JS_CHARGE_CHUNK);
+        for (; i < chunk_end; i++) {
+            c = string_get(p, i);
+            if (isUnescaped(c)) {
+                string_buffer_putc16(b, c);
+            } else {
+                encodeURI_hex(b, c);
+            }
         }
     }
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
+fail:
+    JS_FreeValue(ctx, str);
+    string_buffer_free(b);
+    return JS_EXCEPTION;
 }
 
 static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
@@ -52426,22 +52524,33 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
 
     string_buffer_init(ctx, b, 0);
     p = JS_VALUE_GET_STRING(str);
-    for (i = 0, len = p->len; i < len; i++) {
-        c = string_get(p, i);
-        if (c == '%') {
-            if (i + 6 <= len
-            &&  string_get(p, i + 1) == 'u'
-            &&  (n = string_get_hex(p, i + 2, 4)) >= 0) {
-                c = n;
-                i += 6 - 1;
-            } else
-            if (i + 3 <= len
-            &&  (n = string_get_hex(p, i + 1, 2)) >= 0) {
-                c = n;
-                i += 3 - 1;
-            }
+    for (i = 0, len = p->len; i < len;) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (i > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR)) {
+            JS_FreeValue(ctx, str);
+            string_buffer_free(b);
+            return JS_EXCEPTION;
         }
-        string_buffer_putc16(b, c);
+        int chunk_end = min_int(len, i + JS_CHARGE_CHUNK);
+        for (; i < chunk_end; i++) {
+            c = string_get(p, i);
+            if (c == '%') {
+                if (i + 6 <= len
+                &&  string_get(p, i + 1) == 'u'
+                &&  (n = string_get_hex(p, i + 2, 4)) >= 0) {
+                    c = n;
+                    i += 6 - 1;
+                } else
+                if (i + 3 <= len
+                &&  (n = string_get_hex(p, i + 1, 2)) >= 0) {
+                    c = n;
+                    i += 3 - 1;
+                }
+            }
+            string_buffer_putc16(b, c);
+        }
     }
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
@@ -54973,7 +55082,12 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
             goto fail;
         }
     }
+    int chk = JS_CHARGE_CHUNK;
     for(i = 0; i < src_len; i++) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point here */
+        if (unlikely((int64_t)i >= chk) &&
+            (chk = js_charge_chunk(ctx, i, JS_CHARGE_W_ELEM)) < 0)
+            goto fail;
         val = JS_GetPropertyUint32(ctx, src_obj, i);
         if (JS_IsException(val))
             goto fail;

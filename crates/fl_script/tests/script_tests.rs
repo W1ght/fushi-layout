@@ -1999,3 +1999,147 @@ fn string_raw_out_of_memory_throws() {
         "a1b"
     );
 }
+
+/// 对每个 `(setup, op)` 跑 `for (;;) { try { op } catch {} }`：墙钟（1 s）到期后必须由引擎内中断
+/// 返回（不是宿主丢弃的应答），且 drop 会话后工作线程 1 s 内退出。计费同样消耗执行步预算，
+/// 快的机器上可能预算先于墙钟耗尽，两者都是引擎内中断。
+fn assert_loops_interrupted_in_engine(cases: &[(&str, &str)]) {
+    for &(setup, op) in cases {
+        let mut sess =
+            ScriptSession::new("<html><body></body></html>", quick_config(1000)).unwrap();
+        sess.eval_script(setup)
+            .unwrap_or_else(|e| panic!("{setup}：{e}"));
+        let err = sess
+            .eval_script(&format!("for (;;) {{ try {{ {op}; }} catch (e) {{}} }}"))
+            .unwrap_err();
+        assert!(
+            err == "脚本执行超过墙钟上限，会话已作废" || err == "脚本耗尽会话指令预算，会话已作废",
+            "{op}：{err}"
+        );
+        assert_worker_exits(sess, Duration::from_secs(1));
+    }
+}
+
+/// 逐字符转写（URI 编解码、`escape` / `unescape`、`RegExp.escape`、`re.source` 的转义）在 C 循环里
+/// 没有轮询点，修复前每次调用只算一个轮询点（复审实测 `escape(1e7)` 循环要 88 分钟才询问一次）。
+#[test]
+fn string_transcoding_loops_are_interrupted_in_engine() {
+    assert_loops_interrupted_in_engine(&[
+        ("var s = 'a'.repeat(1e6);", "encodeURIComponent(s)"),
+        ("var s = 'a'.repeat(1e6);", "encodeURI(s)"),
+        ("var s = 'a'.repeat(1e6);", "decodeURIComponent(s)"),
+        ("var s = 'a'.repeat(1e6);", "decodeURI(s)"),
+        ("var s = 'a'.repeat(1e6);", "escape(s)"),
+        ("var s = 'a'.repeat(1e6);", "unescape(s)"),
+        ("var s = 'a'.repeat(1e6);", "RegExp.escape(s)"),
+        ("var re = new RegExp('/'.repeat(4e5));", "re.source"),
+    ]);
+}
+
+/// `replace` / `replaceAll` 用空串替换全局正则时走 `JS_RegExpDelete` 快路径：每个匹配调一次
+/// `lre_exec`，而 `lre_exec` 每次调用都把自己的中断计数复位，循环里也没有轮询点。
+/// （`replaceAll` 另有垫片在调用前检查，修复前超时量约为一次调用的耗时。）
+#[test]
+fn regexp_global_delete_is_interrupted_in_engine() {
+    assert_loops_interrupted_in_engine(&[
+        ("var s = 'x'.repeat(1e6);", "s.replace(/x/g, '')"),
+        ("var s = 'x'.repeat(1e6);", "s.replaceAll(/x/g, '')"),
+    ]);
+}
+
+/// 逐元素的原生循环：展开快数组、`String.raw`、`TypedArray#set(类数组)`、`apply` 的参数表
+/// （被调用的 `Math.max` 还要再遍历一遍参数）。
+#[test]
+fn element_loops_are_interrupted_in_engine() {
+    assert_loops_interrupted_in_engine(&[
+        ("var a = new Array(1 << 18).fill(1);", "[...a]"),
+        ("var r = {raw: {length: 1e6}};", "String.raw(r)"),
+        ("var r = {raw: {length: 2 ** 40}};", "String.raw(r)"),
+        // 垫片在每次调用前检查，但单次 3000 万元素的 `set` 本身就超过 1 s（release 实测 1.3 s）。
+        (
+            "var t = new Uint8Array(3e7), o = {length: 3e7};",
+            "t.set(o)",
+        ),
+        (
+            "var a = new Array(65535).fill(1);",
+            "Math.max.apply(null, a)",
+        ),
+    ]);
+}
+
+/// 绕过 P5 计费点的整串复制：`Symbol(描述)`（描述已是原子时 `__JS_NewAtom` 会复制一份）、
+/// `Function#toString`（`JS_NewStringLen` 扫描并复制源码）。
+#[test]
+fn string_copies_are_interrupted_in_engine() {
+    assert_loops_interrupted_in_engine(&[
+        ("var s = 'x'.repeat(4e6);", "Symbol(s)"),
+        (
+            "var f = eval('(function () {\"' + 'a'.repeat(4e6) + '\"})');",
+            "f.toString()",
+        ),
+    ]);
+}
+
+/// 分块计费不改变结果：输入跨过 4096 的块边界（含块边界处的代理对、`%XX` 序列与转义）。
+#[test]
+fn chunked_native_loops_results_unchanged() {
+    let mut sess = body_session();
+    let checks = [
+        // 第 4095 / 4096 个码元是一对代理对，横跨块边界。
+        (
+            "var s = 'a'.repeat(4095) + '\\u{1F600}' + 'é/ ?'.repeat(3000); \
+             var e = encodeURIComponent(s); \
+             [e.length, decodeURIComponent(e) === s, e.slice(4095, 4107)].join()",
+            "49107,true,%F0%9F%98%80",
+        ),
+        (
+            "var s = 'a'.repeat(4094) + '/ ?#'.repeat(3000); \
+             var e = encodeURI(s); [e.length, decodeURI(e) === s, e.slice(4094, 4102)].join()",
+            "22094,true,/%20?#/%",
+        ),
+        (
+            "var s = 'x'.repeat(4095) + '\\u4e00 +'.repeat(3000); \
+             var e = escape(s); [e.length, unescape(e) === s, e.slice(4095, 4107)].join()",
+            "34095,true,%u4E00%20+%u",
+        ),
+        (
+            "var s = '1' + 'a.'.repeat(5000); var e = RegExp.escape(s); \
+             [e.length, new RegExp('^' + e + '$').test(s)].join()",
+            "15004,true",
+        ),
+        (
+            "var re = new RegExp('/'.repeat(5000) + '[/]' + '\\n'); \
+             [re.source.length, re.source.slice(9998)].join()",
+            "10005,\\/[/]\\n",
+        ),
+        (
+            "var s = ('xay').repeat(5000); s.replace(/x/g, '').length + ',' + \
+             s.replaceAll(/y/g, '').slice(0, 4)",
+            "10000,xaxa",
+        ),
+        (
+            "var a = []; for (var i = 0; i < 10000; i++) a.push(i); var b = [...a]; \
+             [b.length, b[4095], b[4096], b[9999], Math.max.apply(null, a)].join()",
+            "10000,4095,4096,9999,9999",
+        ),
+        (
+            "var raw = []; for (var i = 0; i < 10000; i++) raw.push(i % 10); \
+             var r = String.raw({raw: raw}, '-', '-'); [r.length, r.slice(0, 6)].join()",
+            "10002,0-1-23",
+        ),
+        (
+            "var t = new Uint8Array(10000); var o = {length: 9000}; \
+             for (var i = 0; i < 9000; i++) o[i] = i; t.set(o, 1000); \
+             [t[999], t[1000], t[5095], t[9999]].join()",
+            "0,0,255,39",
+        ),
+        (
+            "var d = 'k'.repeat(10000); var y = Symbol(d); \
+             [y.description === d, Symbol(d).description.length].join()",
+            "true,10000",
+        ),
+    ];
+    for (code, want) in checks {
+        assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
+    }
+}
