@@ -1196,7 +1196,9 @@ fn backtracking_selector_is_polynomial() {
         "<div>".repeat(200),
         "</div>".repeat(200)
     );
-    let mut sess = ScriptSession::new(&html, quick_config(300)).unwrap();
+    // 只测「多项式」：无记忆回溯要试 C(200, 25) 级的组合，任何秒级上限都区分得开。墙钟给宽，
+    // 免得 CI 负载高时 debug 构建在 300 ms 的调用上限内跑不完而误报。
+    let mut sess = ScriptSession::new(&html, quick_config(10_000)).unwrap();
     let start = Instant::now();
     let r = sess
         .eval_script(
@@ -1208,7 +1210,7 @@ fn backtracking_selector_is_polynomial() {
         .unwrap();
     assert_eq!(r, "0,1,0,P");
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < Duration::from_secs(5),
         "{:?}",
         start.elapsed()
     );
