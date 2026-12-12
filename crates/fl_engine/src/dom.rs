@@ -167,15 +167,13 @@ impl DomTree {
             .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == class_name))
     }
 
-    /// 沿祖先链解析生效的 `lang` 属性（小写）。
+    /// 沿祖先链解析生效的 `lang` 属性（小写）。显式空值表示语言未知。
     pub fn effective_lang(&self, id: NodeId) -> Option<String> {
         let mut cur = Some(id);
         while let Some(nid) = cur {
             if let Some(lang) = self.attr(nid, "lang") {
                 let trimmed = lang.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_ascii_lowercase());
-                }
+                return (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase());
             }
             cur = self.nodes[nid].parent;
         }

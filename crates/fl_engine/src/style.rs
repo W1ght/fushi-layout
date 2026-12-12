@@ -1283,17 +1283,50 @@ fn parse_color(raw: &str) -> Option<[u8; 4]> {
     None
 }
 
+/// 找到第一个 var() 的两端。回退值可以嵌套函数，字符串与转义里的括号不参与配对。
+fn first_var(value: &str) -> Option<(usize, usize)> {
+    if !value.contains("var(") {
+        return None;
+    }
+    let mut chars = value.char_indices();
+    let mut quote = None;
+    let mut start = None;
+    let mut depth = 0;
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if let Some(pos) = start {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth == 1 => return Some((pos, i)),
+                ')' => depth -= 1,
+                _ => {}
+            }
+        } else if ch == 'v'
+            && value[i..].starts_with("var(")
+            && !value[..i].ends_with(|c: char| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
+            })
+        {
+            start = Some(i);
+        }
+    }
+    None
+}
+
 fn resolve_vars(value: &str, custom_props: &BTreeMap<String, String>) -> String {
     let mut cur = value.to_owned();
     for _depth in 0..8 {
-        let Some(pos) = cur.find("var(") else {
+        let Some((pos, end)) = first_var(&cur) else {
             break;
         };
-        let after = &cur[pos + 4..];
-        let Some(end) = after.find(')') else {
-            break;
-        };
-        let inside = &after[..end];
+        let inside = &cur[pos + 4..end];
         let (name, fallback) = match inside.split_once(',') {
             Some((n, fb)) => (n.trim(), Some(fb.trim())),
             None => (inside.trim(), None),
@@ -1303,7 +1336,7 @@ fn resolve_vars(value: &str, custom_props: &BTreeMap<String, String>) -> String 
             .map(String::as_str)
             .or(fallback)
             .unwrap_or("");
-        cur = format!("{}{replacement}{}", &cur[..pos], &after[end + 1..]);
+        cur = format!("{}{replacement}{}", &cur[..pos], &cur[end + 1..]);
     }
     cur
 }
@@ -1587,4 +1620,35 @@ fn unquote(s: &str) -> &str {
         .or_else(|| t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
         .unwrap_or(t)
         .trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn var_preserves_nested_functions_and_siblings() {
+        let props = BTreeMap::from([("--尺寸".to_owned(), "8px".to_owned())]);
+        assert_eq!(
+            resolve_vars(
+                "var(--a, calc(100vw - min(1vh, var(--尺寸)))) var(--尺寸, rgb(1, 2, 3))",
+                &props,
+            ),
+            "calc(100vw - min(1vh, 8px)) 8px"
+        );
+        let incomplete = "var(--尺寸, calc(100vh - 1px)";
+        assert_eq!(resolve_vars(incomplete, &props), incomplete);
+    }
+
+    #[test]
+    fn var_ignores_literals_and_escaped_parentheses() {
+        let props = BTreeMap::from([("--x".to_owned(), "ok".to_owned())]);
+        assert_eq!(
+            resolve_vars(
+                r#""var(--x)" var(--x, 'a)b') var(--x, a\)b) my-var(--x)"#,
+                &props
+            ),
+            r#""var(--x)" ok ok my-var(--x)"#
+        );
+    }
 }

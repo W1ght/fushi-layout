@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>自定义属性存在时跳过整个函数回退值，缺失时逐层替换</title>
+<style>
+body { margin: 0; --size: 80px; }
+div { height: 12px; }
+.defined { width: var(--size, calc(100vw - min(2vh, 4px))); }
+.nested { width: var(--missing, var(--size, calc(50vw - 1px))); }
+.fallback { width: var(--missing, var(--other, 42px)); }
+</style>
+</head>
+<body>
+<div class="defined"></div>
+<div class="nested"></div>
+<div class="fallback"></div>
+</body>
+</html>

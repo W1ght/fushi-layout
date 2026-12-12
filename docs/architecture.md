@@ -35,7 +35,7 @@ MDX 词典条目常自带脚本（常见 jQuery），因此引擎内嵌 JS 引�
 
 ## 候选依赖（待评估，需实测再定）
 
-- 样式：Stylo（Servo 的 CSS 引擎，MPL-2.0；GPL-3.0 可兼容引入）；
+- 样式：Stylo（Servo 的 CSS 引擎，MPL-2.0，与本仓库同许可）；
 - 脚本：Boa（纯 Rust）或 QuickJS（rquickjs）；
 - 布局：Taffy（弹性 / 网格）+ 自研块 / 行内 / 竖排；
 - 文本：ICU4X、HarfBuzz 的 Rust 实现、Parley 的部分组件。

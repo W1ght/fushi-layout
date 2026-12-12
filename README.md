@@ -1,47 +1,76 @@
 # fushi-layout
 
-**A Rust HTML/CSS layout & text engine for [Fushi](https://github.com/hajisensai/Fushi), held to a fully automatic, multi-language conformance standard.**
-Fushi 用的 Rust 排版引擎：替代应用里「我们自己生成的 HTML」与词典条目用到的 WebView（查词弹窗、歌词、Anki 模板预览、EPUB 阅读器），由全自动多语言、多词典格式对照来保证正确。
+**A native HTML/CSS layout engine in Rust, built for text in every script, and checked against real browsers automatically.**
 
-> 状态：**起步阶段**。目前仓库里有的是对照框架（布局树格式、比对、守卫、参考端提取器、锁定字体、冒烟语料），引擎本体由第一批 PR 建立。
+It takes HTML and CSS and lays them out: line breaking, shaping, bidi, vertical writing, ruby. It does not paint. The output is a display list of positioned glyph runs and rectangles, and the host app draws it with its own renderer, so it can show rich text without embedding a WebView. This repository ships no painter.
 
-## 为什么
+## Why
 
-第三方网页（在线源、浏览器、视频站、Cloudflare 验证）继续用系统 WebView。我们自己生成的内容和词典条目不需要兼容任意网页（词典自带的脚本由内嵌 JS 引擎 + 词典用 DOM 子集执行），换成 Rust 排版核心 + Flutter（Impeller）绘制以后：不再起 WebView 进程、没有焦点 / 快捷键桥接问题、五个平台渲染一致、分页和高亮可以测试。
+A WebView is a whole browser. Using one just to show your own HTML costs a lot:
 
-## 「完美」怎么判定
+- a heavy process and slow first paint;
+- focus and keyboard trouble at the boundary with the host UI;
+- rendering that differs from platform to platform;
+- layout you cannot inspect or test from the host side.
 
-一切以自动对照为准，标准见 [docs/conformance.md](docs/conformance.md)：
+This engine is for content you control: reader pages, dictionary entries, lyrics, card templates. It is not a general-purpose browser. Arbitrary websites still belong in a real browser engine.
 
-| 层 | 比什么 | 通过条件 |
+## Goals
+
+- **Every major script.** The first tier is Latin, Cyrillic, Arabic, Thai, Japanese, Simplified Chinese, Traditional Chinese and Korean. Eighteen more follow, including Hebrew, Devanagari, Bengali, Tamil, Khmer, Myanmar, Mongolian and Tibetan.
+- **East Asian typography done properly.** This covers `writing-mode: vertical-rl`, ruby, line-breaking rules (kinsoku), punctuation compression and tate-chū-yoko.
+- **Real-world dictionary content.** Entries from MDX/MDD, Yomitan, DSL and StarDict dictionaries must render correctly, including their CSS. Scripts that MDX entries ship with, jQuery among them, run on an embedded JS engine with a DOM subset.
+
+## How correctness is measured
+
+Correctness is not judged by eye. Every test page is rendered by reference browsers (headless Chromium, with WebKit as a second opinion) and by this engine, and the results are compared automatically. Each page runs across a matrix of viewport size, pixel density, font size, line height, writing mode and theme.
+
+| Layer | What is compared | Pass condition |
 |---|---|---|
-| L1 布局几何 | 每个盒子、每个字素簇的矩形 | 与参考引擎相差 ≤ 1/64 px |
-| L2 像素 | 最终画面 vs 参考截图 | 非字形边缘像素零差异 |
-| L3 规范自测 | WPT reftest | 像素完全相等 |
+| L1 geometry | the rect of every box and every grapheme cluster | within 1/64 px of the reference |
+| L2 pixels | the final frame vs a reference screenshot | identical except at glyph edges |
+| L3 spec | WPT reftests | pixel-identical |
 
-某类内容只有在它的语料 × 全部矩阵组合 × 全部 T0 文字上 **100% 通过** 才会在 Fushi 里从 WebView 切过来。
+Fonts are pinned and hash-checked. A test that falls back to a system font fails instead of producing a reference. Each "script × feature" cell has a ratchet, so its pass count can only go up. A content type is considered done only when it passes 100%. Details: [docs/conformance.md](docs/conformance.md).
 
-## 语言
+## Status
 
-Fushi 全部界面语言（17 种）用到的文字是 **T0**：拉丁、西里尔、阿拉伯、泰、日文（含竖排 / ruby / 禁则 / 纵中横）、简体中文、繁体中文（港）、韩文。另有 18 种主要文字列为 **T1**（希伯来、天城、孟加拉、泰米尔、高棉、缅甸、蒙古、藏……）。唯一登记源是 [conformance/scripts.toml](conformance/scripts.toml)，进度见 [docs/scripts.md](docs/scripts.md)。
+**Early prototype.** The pipeline runs end to end: HTML5 parsing (html5ever), style cascade with custom properties, ICU4X segmentation, bidi, HarfBuzz-style shaping (rustybuzz), block and inline layout, ruby, vertical text orientation and hyphenation. It currently passes 216 of the 282 checks tracked in [conformance/ratchet.json](conformance/ratchet.json). The display list only covers rects, borders, glyph runs and text decorations so far, and the layout code still builds the conformance dump (`fl_tree`) itself instead of producing it as a separate export. The script engine for dictionary JS is still in progress. The open issues list what comes next.
 
-## 词典
+## Quick start
 
-Fushi 能导入的 MDX/MDD、Yomitan、DSL、StarDict 词典要绝大多数显示与交互一致，**包括 MDX 条目自带的脚本**（内嵌 JS 引擎 + 词典用 DOM 子集）。登记源 [conformance/dictionaries.toml](conformance/dictionaries.toml)，说明见 [docs/dictionaries.md](docs/dictionaries.md)。
-
-## 快速开始
+Requires Rust 1.85+, Node 22+, and Chrome or Edge.
 
 ```sh
-cargo test                                         # 框架自测 + 语言覆盖守卫
-node conformance/fonts/fetch_fonts.mjs             # 下载锁定字体（校验 sha256）
-node conformance/reference/extract.mjs             # 用本机 Chrome / Edge 生成冒烟语料的参考答案
-cargo run -p fl_conformance -- diff <参考.json> <被测.json>
+cargo test                                         # engine and harness tests, coverage guards
+node conformance/fonts/fetch_fonts.mjs             # download pinned fonts (sha256-checked)
+node conformance/reference/extract.mjs             # build reference dumps with local Chrome/Edge
+cargo run -p fl_engine -- page.html --out actual.json
+cargo run -p fl_conformance -- diff reference.json actual.json
 ```
 
-## 参与
+`fl-conformance batch` runs the whole corpus across the matrix; run `fl-conformance --help` for every subcommand.
 
-欢迎认领一个文字或特性。流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，角色与决策见 [GOVERNANCE.md](GOVERNANCE.md)。Issues and PRs in English are welcome too.
+## Documentation
 
-## 许可
+- [docs/architecture.md](docs/architecture.md): engine design and crate layout
+- [docs/conformance.md](docs/conformance.md): comparison rules, matrix, arbitration between browsers
+- [docs/scripts.md](docs/scripts.md): script tiers and per-feature progress
+- [docs/dictionaries.md](docs/dictionaries.md): dictionary formats and capabilities
+- [docs/matrix-injection.md](docs/matrix-injection.md), [docs/interaction-steps.md](docs/interaction-steps.md): how test variants and scripted interactions are defined
 
-GPL-3.0-only，见 [LICENSE](LICENSE)。对照字体为 OFL-1.1（不入库，由脚本下载）。
+## Contributing
+
+Pick a script or a feature, claim the issue, and fix things one class at a time. See [CONTRIBUTING.md](CONTRIBUTING.md) and [GOVERNANCE.md](GOVERNANCE.md). Issues and PRs in English or Chinese are both welcome.
+
+## License
+
+MPL-2.0. See [LICENSE](LICENSE). The test fonts are under OFL-1.1; they are downloaded by script and not stored in the repo.
+
+## 中文简介
+
+用 Rust 写的原生 HTML/CSS 排版引擎，目标是覆盖所有主要文字，包括竖排、注音和词典条目，并且全自动地与真实浏览器对照验证。引擎原型已能端到端跑通，对照通过 216 / 282 项检查。欢迎认领文字或特性，中英文 issue / PR 都可以。
+
+---
+
+Built first for [Fushi](https://github.com/hajisensai/Fushi), an immersion language-learning suite, where it replaces the WebViews used for reading and dictionary lookup.

@@ -5,7 +5,7 @@ members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "GPL-3.0-only"
+license = "MPL-2.0"
 repository = "https://github.com/hajisensai/fushi-layout"
 rust-version = "1.85"
 
@@ -21,6 +21,7 @@ encoding_rs = "0.8"
 toml = "0.8"
 unicode-segmentation = "1"
 unicode-bidi = "0.3"
+unicode-ccc = "0.4"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
