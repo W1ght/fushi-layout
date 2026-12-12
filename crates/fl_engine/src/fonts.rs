@@ -1,9 +1,10 @@
 //! 锁定字体加载器、度量计算（对齐 Blink `line-height: normal`）与字体回退栈。
 
+use rustybuzz::UnicodeBuffer;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustybuzz::ttf_parser;
 use rustybuzz::Face;
@@ -40,11 +41,31 @@ pub struct FontRegistry {
 #[derive(Debug, Clone)]
 struct RegisteredFace {
     font: LoadedFont,
+    decompositions: Arc<Mutex<BTreeMap<char, bool>>>,
     /// 空表示未声明范围，即 U+0-10FFFF。
     ranges: Vec<(u32, u32)>,
 }
 
 impl RegisteredFace {
+    fn supports(&self, ch: char) -> bool {
+        let Ok(face) = ttf_parser::Face::parse(&self.font.data, self.font.face_index) else {
+            return false;
+        };
+        if face.glyph_index(ch).is_some() {
+            return true;
+        }
+        if icu_properties::sets::nfd_inert().contains(ch) {
+            return false;
+        }
+        let mut cache = self
+            .decompositions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cache
+            .entry(ch)
+            .or_insert_with(|| can_shape_decomposition(face, ch))
+    }
+
     fn allows(&self, ch: char) -> bool {
         self.ranges.is_empty()
             || self
@@ -61,7 +82,11 @@ impl FontRegistry {
 
     /// 注册一个 @font-face 字体文件（TrueType / OpenType / WOFF / WOFF2）。
     pub fn load_file(&mut self, family: &str, path: &Path) -> Result<(), String> {
-        self.load_file_with_ranges(family, path, &[])
+        // 注册表 API 的再次加载替换旧族；样式表内部仍通过带范围的入口追加字体分片。
+        let mut replacement = Self::new();
+        replacement.load_file_with_ranges(family, path, &[])?;
+        self.faces.extend(replacement.faces);
+        Ok(())
     }
 
     pub(crate) fn load_file_with_ranges(
@@ -108,6 +133,7 @@ impl FontRegistry {
                 face_index: 0,
             },
             ranges: ranges.to_vec(),
+            decompositions: Default::default(),
         });
         Ok(())
     }
@@ -125,11 +151,11 @@ impl FontRegistry {
     }
 
     /// CSS Fonts 4 §4.5.1：先按族顺序、再按声明逆序尝试允许该字符的分片。
-    pub(crate) fn candidates_for_char<'a, 'b>(
+    fn registered_for_char<'a, 'b>(
         &'a self,
         stack: &'b [String],
         ch: char,
-    ) -> impl Iterator<Item = &'a LoadedFont> + 'b
+    ) -> impl Iterator<Item = &'a RegisteredFace> + 'b
     where
         'a: 'b,
     {
@@ -140,8 +166,18 @@ impl FontRegistry {
                 .flatten()
                 .rev()
                 .filter(move |face| face.allows(ch))
-                .map(|face| &face.font)
         })
+    }
+
+    pub(crate) fn candidates_for_char<'a, 'b>(
+        &'a self,
+        stack: &'b [String],
+        ch: char,
+    ) -> impl Iterator<Item = &'a LoadedFont> + 'b
+    where
+        'a: 'b,
+    {
+        self.registered_for_char(stack, ch).map(|face| &face.font)
     }
 
     /// 基字符和变体选择符组成的单个序列，先尝试支持该变体的 cmap format 14。
@@ -166,10 +202,10 @@ impl FontRegistry {
     /// 沿 font-family 回退栈寻找包含字符的锁定字体。全都缺字时只允许范围内的字体显示缺字框。
     pub fn resolve_for_char(&self, stack: &[String], ch: char) -> Option<&LoadedFont> {
         let mut first_loaded = None;
-        for font in self.candidates_for_char(stack, ch) {
-            first_loaded.get_or_insert(font);
-            if font.has_glyph(ch) {
-                return Some(font);
+        for face in self.registered_for_char(stack, ch) {
+            first_loaded.get_or_insert(&face.font);
+            if face.supports(ch) {
+                return Some(&face.font);
             }
         }
         first_loaded
@@ -300,4 +336,40 @@ fn normalize_family(family: &str) -> String {
 /// 输入与返回值均为 CSS px；在乘以设备像素比以前只换算一次。
 pub fn cached_font_size(px: f64) -> f64 {
     f64::from((px as f32 * 100.0).floor()) / 100.0
+}
+
+/// 预组字符可能没有自己的 cmap 条目，但可由同一字体的基字和附加符号组成。
+/// 仅在查表失败且字符可能发生规范分解时试整形，缺少任何一个字形都继续回退。
+fn can_shape_decomposition(face: ttf_parser::Face<'_>, ch: char) -> bool {
+    let mut buf = UnicodeBuffer::new();
+    buf.add(ch, 0);
+    let shaped = rustybuzz::shape(&Face::from_face(face), &[], buf);
+    let glyphs = shaped.glyph_infos();
+    !glyphs.is_empty() && glyphs.iter().all(|g| g.glyph_id != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+    fn fallback_checks_the_whole_decomposition() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts/files");
+        let mut fonts = FontRegistry::new();
+        fonts.load_file("kr", &dir.join("NotoSansKR.ttf")).unwrap();
+        fonts
+            .load_file("serif", &dir.join("NotoSerif.ttf"))
+            .unwrap();
+        let stack = ["kr".to_owned(), "serif".to_owned()];
+        let kr = fonts.get("kr").unwrap();
+        assert!(!kr.has_glyph('ź') && kr.has_glyph('z') && kr.has_glyph('\u{301}'));
+        assert!(!kr.has_glyph('ą') && kr.has_glyph('a') && !kr.has_glyph('\u{328}'));
+        for (ch, expected) in [('ź', "kr"), ('ą', "serif"), ('Ł', "serif")] {
+            assert_eq!(fonts.resolve_for_char(&stack, ch).unwrap().family, expected);
+        }
+        // 同名字体被替换后，不能沿用之前的阴性缓存。
+        fonts.load_file("kr", &dir.join("NotoSerif.ttf")).unwrap();
+        assert_eq!(fonts.resolve_for_char(&stack, 'ą').unwrap().family, "kr");
+    }
 }

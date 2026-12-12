@@ -5,19 +5,21 @@
 //   l1     只用锁定字体：参考端 extract.mjs 提取 → fl-engine 渲染 → fl-conformance diff（L1 全量比对，
 //          三个 [[core]] 变体）。覆盖泰文 break-all / normal、line-break: anywhere 与 U+3000、正交流内在尺寸。
 //   lines  文字没有锁定字体（天城文、希伯来文、emoji），无法过 extract.mjs 的字体守卫：Chromium 用系统字体、
-//          引擎用锁定字体栈，只比较 `width: 0` 下每个标量所在的行（断行位置与行数），不比较几何。
+//          引擎用锁定字体栈，只比较 `width: 0` 下每个字素簇占用的行和总行数，不比较像素宽度。
 //
 // 用法（仓库根目录执行）：
+//   cargo build --release -p fl_engine -p fl_conformance
 //   node crates/fl_engine/scripts/layout_probe.mjs --chrome <chrome-headless-shell> [--verbose]
 //
-// 用例、参考答案与引擎输出写在 conformance/out/layout-probe/（每次运行先清空）。
+// 用例、参考答案与引擎输出写在 conformance/out/layout-probe/ 下的独立目录。
 //
 // 退出码：0 全部一致；1 有不一致；2 用法或运行错误。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
@@ -92,6 +94,30 @@ const L1_CASES = [
       '<div class="fx"><div class="v">竖排一</div><div class="v">竖排文字二号</div></div>',
   },
   {
+    // UAX #14 LB20a：行首连字符与后面的非 ASCII 字母同排；两侧都是 ASCII 时 Chromium 走 ASCII 表可断。
+    id: 'hyphen-initial-break-all-w0',
+    lang: 'ru',
+    css:
+      'body{margin:8px;font-family:var(--fl-font-cyrillic)} div{width:0;word-break:break-all}' +
+      ' .th{font-family:var(--fl-font-thai),var(--fl-font-latin)}',
+    body:
+      '<div>аб-вг</div><div lang="en">ab-cd</div><div lang="en">ab-éc</div><div lang="en">a-1</div>' +
+      '<div lang="en">ab-§c</div><div lang="en">\u2010éc</div><div lang="en">\u2010cd</div>' +
+      '<div class="th" lang="th">ab-กขค</div>',
+  },
+  {
+    id: 'cluster-split-zero-line-height',
+    lang: 'th',
+    css: 'body{margin:8px;font-family:var(--fl-font-thai)} div{width:0;word-break:break-all;line-height:0}',
+    body: '<div>น้ำใจดีมาก</div>',
+  },
+  {
+    id: 'ruby-line-cluster-split',
+    lang: 'th',
+    css: 'body{margin:8px;font-family:var(--fl-font-japanese),var(--fl-font-thai)} div{width:300px;word-break:break-all}',
+    body: '<div><ruby>漢<rt>かん</rt></ruby>น้ำใจดีมาก</div>',
+  },
+  {
     id: 'ideographic-space-hang-normal',
     lang: 'ja',
     css: 'body{margin:8px;font-family:var(--fl-font-japanese)} p{width:64px}',
@@ -107,6 +133,13 @@ const LINE_TEXTS = [
   ['devanagari', 'क्षत्रियों'],
   ['hebrew', 'שלום-עולם'],
   ['hebrew', 'אב-גד שלום'],
+  ['arabic-hyphen', 'ab-ثم'],
+  ['khmer', 'ក្កខ្មែរ'],
+  ['khmer', 'សួស្តី'],
+  ['myanmar', 'ကျွန်တော်'],
+  ['myanmar', 'မြန်မာ'],
+  ['lao', 'ນ້ຳໃຈ'],
+  ['lao', 'ພາສາລາວ'],
   ['emoji-zwj', '👨‍👩‍👧中文'],
   ['emoji-zwj', '🏳️‍🌈a👩🏽‍💻b'],
   ['emoji-modifier', '👍🏽👍🏽中'],
@@ -169,14 +202,14 @@ function engineArgs(html, v, out) {
 }
 
 /** L1：参考端提取 + 引擎渲染 + fl-conformance diff。 */
-function runL1(opt, work, engine, differ, variants) {
+function runL1(opt, work, engine, differ,variants) {
   const caseRoot = join(work, 'l1');
   mkdirSync(caseRoot, { recursive: true });
   for (const c of L1_CASES) writeFileSync(join(caseRoot, `${c.id}.html`), page(caseRoot, c.lang, c.css, c.body));
   const ref = join(work, 'l1-ref');
   const results = [];
   for (const v of variants) {
-    const r = run('node', [
+    const r = run(process.execPath, [
       join(repo, 'conformance', 'reference', 'extract.mjs'), '--chrome', opt.chrome, '--out', ref,
       '--case-root', caseRoot, '--concurrency', '1', ...matrixArgs(v), caseRoot,
     ]);
@@ -201,8 +234,8 @@ function runL1(opt, work, engine, differ, variants) {
   return results;
 }
 
-/** 行结构：Chromium 逐标量 Range 行号 vs 引擎 fl-tree 字素簇矩形行号。 */
-function runLines(opt, work, engine, first) {
+/** 行结构：两端都取每个字素簇的全部矩形。标量断点另由 line_break_probe 检查。 */
+function runLines(opt, work, engine,first) {
   const dir = join(work, 'lines');
   mkdirSync(dir, { recursive: true });
   const cases = [];
@@ -214,7 +247,7 @@ function runLines(opt, work, engine, first) {
   const html = join(dir, 'lines.html');
   writeFileSync(html, page(dir, 'en', css, body));
 
-  // Chromium：按标量取行顶，换算成断点（标量下标）。
+  // Chromium：整簇取 Range，跨行时同一簇的多个片段可落在不同行。
   const probe = join(dir, 'chrome.html');
   writeFileSync(
     probe,
@@ -223,23 +256,32 @@ function runLines(opt, work, engine, first) {
       `<pre id="out"></pre><script>
 document.fonts.ready.then(()=>{
 const res=[];
+const segmenter=new Intl.Segmenter('und',{granularity:'grapheme'});
 for (const d of document.querySelectorAll('body > div')){
-  const tn=d.firstChild; const cps=Array.from(tn.data); let u=0; let prev=null; const br=[];
-  cps.forEach((ch,i)=>{const r=document.createRange(); r.setStart(tn,u); r.setEnd(tn,u+ch.length);
-    const rs=r.getClientRects(); if(rs.length){const top=rs[0].top; if(prev!==null&&top>prev+0.5)br.push(i); prev=top;} u+=ch.length;});
+  const tn=d.firstChild; let prev=null; const br=[];
+  for (const {index,segment} of segmenter.segment(tn.data)){
+    const r=document.createRange(); r.setStart(tn,index); r.setEnd(tn,index+segment.length);
+    for (const [j,rect] of Array.from(r.getClientRects()).entries()){
+      if(prev!==null&&rect.top>prev+0.5)br.push(index+(j?'+'+j:''));
+      prev=rect.top;
+    }
+  }
   res.push(br.join(',')+';'+Math.round(d.getBoundingClientRect().height/20));
 }
 document.getElementById('out').textContent=res.join('\\n');});
 </script></body>`,
     ),
   );
-  const r = run(opt.chrome, ['--headless', '--disable-gpu', '--allow-file-access-from-files', '--virtual-time-budget=5000', '--dump-dom', pathToFileURL(probe).href]);
+  const profile = mkdtempSync(join(dir, 'profile-'));
+  const r = run(opt.chrome, ['--headless', '--disable-gpu', '--user-data-dir=' + profile, '--allow-file-access-from-files', '--virtual-time-budget=5000', '--dump-dom', pathToFileURL(probe).href]);
+  rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+  if (r.status !== 0) fail(`Chromium 行结构探针退出码 ${r.status}：${r.stderr}`);
   const m = r.stdout.match(/<pre id="out">([\s\S]*?)<\/pre>/);
   if (!m) fail(`Chromium 行结构探针没有输出：${r.stderr}`);
   const chrome = m[1].replace(/\r/g, '').split('\n');
   if (chrome.length !== cases.length) fail(`Chromium 行结构输出 ${chrome.length} 行，应为 ${cases.length}`);
 
-  // 引擎：每个 div 的字素簇矩形 y → 断点（字素簇起点的标量下标），行数取盒高 / 行高。
+  // 引擎：用 UTF-16 起点和簇内矩形序号标记换行，行数独立取盒高 / 行高。
   const out = join(dir, 'engine.json');
   const e = run(engine, engineArgs(html, first, out));
   if (e.status !== 0) fail(`引擎渲染行结构用例失败：${e.stderr}`);
@@ -248,38 +290,16 @@ document.getElementById('out').textContent=res.join('\\n');});
   const divs = bodyNode.children.filter((n) => n.tag === 'div');
   if (divs.length !== cases.length) fail(`引擎输出 ${divs.length} 个 div，应为 ${cases.length}`);
 
-  // 一个 DOM 字素簇可跨多行，fl-tree/1 仅导出整簇的 UTF-16 起点和每段矩形。
-  // 对有多段的簇，从引擎独立的断点接口取标量偏移。段数与偏移数无法对应时直接失败。
-  const tsv = join(dir, 'breaks.tsv');
-  const inputs = cases.map(({ text, mode }) => [
-    'en', mode.name === 'anywhere' ? 'anywhere' : 'auto',
-    mode.name === 'anywhere' ? 'normal' : mode.name, text,
-  ].join('\t'));
-  writeFileSync(tsv, inputs.join('\n') + '\n');
-  const result = run(engine, ['line-breaks', '--input', tsv]);
-  if (result.status !== 0) fail(result.stderr);
-  const boundaries = result.stdout.replace(/\r/g, '').split('\n');
-  if (boundaries.length !== cases.length + 1) fail('引擎断点输出数量不正确');
-
   return cases.map((c, i) => {
     const node = divs[i];
     const clusters = (node.texts?.[0]?.clusters ?? []).filter((k) => k.rects.length > 0);
     const br = [];
     let prev = null;
     for (const k of clusters) {
-      const cp = Array.from(c.text.slice(0, k.offset)).length;
-      const starts = [cp];
-      // 折叠空格在行尾和次行行首各有一个零宽光标。标量 Range 只取首个光标。
-      const rects = k.text === ' ' ? k.rects.slice(0, 1) : k.rects;
-      if (rects.length > 1) {
-        const end = cp + Array.from(k.text).length;
-        starts.push(...boundaries[i].split(',').map(Number).filter((b) => b > cp && b < end));
-        if (starts.length !== rects.length) fail('跨行簇的断点数与实际片段数不符');
+      for (const [j, rect] of k.rects.entries()) {
+        if (prev !== null && rect.y > prev + 0.5) br.push(k.offset + (j ? '+' + j : ''));
+        prev = rect.y;
       }
-      rects.forEach(({ y }, j) => {
-        if (prev !== null && y > prev + 0.5) br.push(starts[j]);
-        prev = y;
-      });
     }
     const engine = `${br.join(',')};${Math.round(node.rect.height / 20)}`;
     return { id: `${c.script}/${c.mode.name}`, text: c.text, chrome: chrome[i], engine, pass: chrome[i] === engine };
@@ -288,33 +308,34 @@ document.getElementById('out').textContent=res.join('\\n');});
 
 function fmt(text, spec) {
   const [br, lines] = spec.split(';');
-  const set = new Set(br.split(',').filter(Boolean).map(Number));
-  return `${Array.from(text).map((ch, i) => (set.has(i) ? '|' : '') + ch).join('')}（${lines} 行）`;
+  return `${text}（${lines} 行，换行位置 [${br}]）`;
 }
 
 function main() {
   const opt = parseArgs(process.argv.slice(2));
-  if (run('cargo', ['build', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance']).status !== 0) {
-    fail('cargo build 失败');
-  }
   if (!existsSync(join(repo, 'conformance', 'fonts', 'files'))) fail('缺锁定字体：先跑 node conformance/fonts/fetch_fonts.mjs');
-  const engine = join(repo, 'target', 'release', `fl-engine${exe}`);
-  const differ = join(repo, 'target', 'release', `fl-conformance${exe}`);
+  const release = resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release');
+  const engine = join(release, `fl-engine${exe}`);
+  const differ = join(release, `fl-conformance${exe}`);
+  if (!existsSync(engine) || !existsSync(differ)) {
+    fail(`缺少 ${release} 下的引擎或比对程序，请先 cargo build --release -p fl_engine -p fl_conformance`);
+  }
   const matrix = run(differ, ['matrix', 'conformance/matrix.toml', '--core-only', '--json']);
   if (matrix.status !== 0) fail(matrix.stderr);
   const variants = JSON.parse(matrix.stdout);
   if (!variants.length) fail('未定义核心组合');
-  const work = join(repo, 'conformance', 'out', 'layout-probe');
-  rmSync(work, { recursive: true, force: true });
-  mkdirSync(work, { recursive: true });
+  const root = join(repo, 'conformance', 'out', 'layout-probe');
+  mkdirSync(root, { recursive: true });
+  const work = mkdtempSync(join(root, 'run-'));
+  console.log(`本轮输出：${relative(repo, work)}`);
   {
-    const l1 = runL1(opt, work, engine, differ, variants);
-    console.log('=== L1（锁定字体，全部 core 变体）===');
+    const l1 = runL1(opt, work, engine, differ,variants);
+    console.log('=== L1（锁定字体，三个 core 变体）===');
     for (const r of l1) {
       console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.id} ${r.vid}`);
       if (!r.pass && opt.verbose) console.log(r.detail.split('\n').slice(0, 12).map((l) => `    ${l}`).join('\n'));
     }
-    const lines = runLines(opt, work, engine, variants[0]);
+    const lines = runLines(opt, work, engine,variants[0]);
     console.log('\n=== 行结构（width:0，Chromium 系统字体 vs 引擎）===');
     for (const r of lines) {
       console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.id.padEnd(26)} chrome=${fmt(r.text, r.chrome)}  engine=${fmt(r.text, r.engine)}`);

@@ -65,6 +65,31 @@ Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-
 - `scripts/layout_probe.mjs`（排版层）：锁定字体的用例走 extract.mjs + L1 比对（泰文、U+3000 悬挂、正交流），
   没有锁定字体的文字（天城文、希伯来文、emoji）只比 `width: 0` 的行结构。
 
+## 主线断行探针的基准版本与运行选项
+
+- `scripts/line_break_probe.mjs`（断点层）：文本 × lang × `line-break` × `word-break` 矩阵，Chromium 在 `width: 0`
+  下逐标量取行位置，与 `fl-engine line-breaks` 比对。`--set dev`（开发集，调规则只看它）、`--set holdout`
+  （留出集，只在最终验证时跑）、`--set white-space`（`line-break: anywhere` × `white-space` 子矩阵）；
+  `--baseline-engine <支持 line-breaks 的旧版引擎>` 统计相对基线的断点退步，退步边界再做定宽复测，区分断点层退步与
+  `width: 0` 才出现的排版层差异。
+- `scripts/layout_probe.mjs`（排版层）：锁定字体的用例走 extract.mjs + L1 比对（泰文、U+3000 悬挂、正交流），
+  另用 `width: 0` 比较泰文及缺锁定字体的文字（天城文、希伯来文、emoji）的行结构。输出中的
+  `8+1` 表示 UTF-16 偏移 8 处的字素簇从第二个矩形起换行。
+
+在仓库根目录运行（先下载锁定字体）：
+
+```sh
+cargo build --release -p fl_engine -p fl_conformance
+node crates/fl_engine/scripts/line_break_probe.mjs --chrome "$CHROME" --set dev --verbose
+node crates/fl_engine/scripts/line_break_probe.mjs --chrome "$CHROME" --set white-space
+node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
+```
+
+断点探针未给基线时只汇报匹配数。有基线时，开发集和留出集分别传入同一份旧版引擎；
+如需比对没有 `line-breaks` 命令的旧版，可在旧版的独立副本中仅移植 TSV 读取与输出代码，
+调用其三参数 `line_break_opportunities`，忽略语言列；旧版不支持的 `anywhere` 按其默认值 `auto` 处理。
+也可用 `--baseline` 读取对应集合的旧版输出。先冻结规则，再运行一次 `--set holdout`。
+
 ## 验证限制
 
 - 静态页面在加载锁定字体表前预热页面使用的字体，避免纵中横回退布局漂移（#41）。脚本和嵌入文档不做预热。可用 `conformance/reference/extract.stress.mjs` 在独立目录比较 L1 与图片。
@@ -75,4 +100,4 @@ Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-
 
 - [#59](https://github.com/hajisensai/fushi-layout/issues/59) 的断行和正交排版整合自 W1ght 的 [5b0afcb](https://github.com/W1ght/fushi-layout/commit/5b0afcb)，随后补充词典前瞻、混合文字、跨行簇和排版探针。
 - [#60](https://github.com/hajisensai/fushi-layout/issues/60) 的层叠、字体容器、弹窗布局整合自 W1ght 的 [ac49fe8](https://github.com/W1ght/fushi-layout/commit/ac49fe8)，矩阵实现共用本仓库配置。
-- 词典脚本和阅读器工具分别见 [脚本说明](../fl_script/README.md) 和 [阅读器宿主](../../conformance/hosts/reader/README.md)。这些分支基于主仓库变更许可证前的版本。合并或发布前应单独核对贡献授权，不能直接从主仓库的许可证推断。
+- 词典脚本和阅读器工具分别见 [脚本说明](../fl_script/README.md) 和 [阅读器宿主](../../conformance/hosts/reader/README.md)。脚本引擎以主线正式合入版本为基础。其余早期分支基于主仓库变更许可证前的版本。合并或发布前应单独核对贡献授权，不能直接从主仓库的许可证推断。

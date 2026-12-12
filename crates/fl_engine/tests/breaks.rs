@@ -1,10 +1,10 @@
 use fl_engine::style::{LineBreak, WordBreak};
-use fl_engine::text::line_break_opportunities;
+use fl_engine::text::line_break_opportunities_for_lang;
 
 /// 返回包括行尾在内的可断片段，保留原文用于检查 UTF-8 偏移。
 fn fragments(text: &str, word: WordBreak) -> Vec<&str> {
     let mut start = 0;
-    line_break_opportunities(text, LineBreak::Auto, word, None)
+    line_break_opportunities_for_lang(text, LineBreak::Auto, word, None)
         .into_iter()
         .map(|end| {
             let part = &text[start..end];

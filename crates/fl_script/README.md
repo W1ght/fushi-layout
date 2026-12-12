@@ -1,6 +1,8 @@
 # fl_script
 
-本地接入基于 [W1ght（Git 作者 shishamo）的 PR #33](https://github.com/hajisensai/fushi-layout/pull/33)，取自 [89ee44a](https://github.com/hajisensai/fushi-layout/commit/89ee44abf4134fe53a145535dc5a908e6a5b4cae)。上游的 [选型与实测记录](https://github.com/hajisensai/fushi-layout/blob/89ee44abf4134fe53a145535dc5a908e6a5b4cae/docs/script-engine.md) 说明了从 Boa 迁移至 QuickJS-ng 的理由。本地保留该提交时工作区的 GPL-3.0-only 标记，发布前应核实该分支的重新授权。rquickjs 和 QuickJS-ng 使用 MIT 许可，jQuery 的许可见 [vendor/LICENSE.txt](../../conformance/corpus/dict/mdx/vendor/LICENSE.txt)。
+脚本引擎来自 [W1ght（Git 作者 shishamo）的 PR #33](https://github.com/hajisensai/fushi-layout/pull/33)，以主线 [bd9d649](https://github.com/hajisensai/fushi-layout/commit/bd9d649) 为准，沿用仓库 MPL-2.0。见[选型与实测记录](../../docs/script-engine.md)。本地增加了内存资源表和按语料声明回放交互的功能。rquickjs 和 QuickJS-ng 使用 MIT 许可，jQuery 的许可见 [vendor/LICENSE.txt](../../conformance/corpus/dict/mdx/vendor/LICENSE.txt)。
+
+**仅用于受信任的离线对照语料。** 本次整合的 [PR #33](https://github.com/hajisensai/fushi-layout/pull/33) 版本缺少 [PR #78](https://github.com/hajisensai/fushi-layout/pull/78) 的脚本隔离与中断加固。已知问题包括宿主进程异常退出、内存耗尽与长时间无法中断。请勿用该版本执行用户导入的词典脚本。路径校验、内存脚本表和墙钟预算无法消除这些风险。
 
 ## 接入与复测
 

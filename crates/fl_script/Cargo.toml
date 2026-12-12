@@ -2,8 +2,7 @@
 name = "fl_script"
 version.workspace = true
 edition.workspace = true
-# 引入自 PR #33，保留其提交时的许可，待贡献者确认迁移。
-license = "GPL-3.0-only"
+license.workspace = true
 publish = false
 repository.workspace = true
 rust-version.workspace = true

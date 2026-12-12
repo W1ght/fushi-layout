@@ -6,7 +6,7 @@ use fl_engine::data_url::{
     is_data_url, is_remote_or_unsupported_scheme, parse_data_url, percent_decode_str,
 };
 use fl_engine::display_list::DisplayItem;
-use fl_engine::dom::DomTree;
+use fl_engine::dom::{DomTree, NodeKind};
 use fl_engine::fonts::FontMetrics;
 use fl_engine::hyphenation::HyphenationRegistry;
 use fl_engine::pipeline;
@@ -17,7 +17,8 @@ use fl_engine::ruby::{
 use fl_engine::style::{LineBreak, MatrixInjection, TextTransform, WhiteSpace, WordBreak};
 use fl_engine::text::{
     apply_text_transform, is_vertical_upright, is_word_separator, line_break_opportunities,
-    line_break_opportunities_with_white_space, segment_graphemes,
+    line_break_opportunities_for_lang, line_break_opportunities_with_white_space,
+    segment_graphemes,
 };
 use fl_engine::vertical_orientation::{vertical_orientation, VerticalOrientation};
 use fl_engine::{render_html, RenderOptions};
@@ -99,7 +100,7 @@ fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
 
     // 泰文无空格词典断行：应产出多处词间断点。
     let thai = "ภาษาไทยเขียนติดกันโดยไม่มีช่องว่างระหว่างคำ";
-    let breaks = line_break_opportunities(thai, LineBreak::Normal, WordBreak::Normal, Some("th"));
+    let breaks = line_break_opportunities(thai, LineBreak::Normal, WordBreak::Normal);
     assert!(
         breaks.len() >= 6,
         "ICU4X 泰文词典断行应产生多处词边界，实际仅 {} 处",
@@ -812,7 +813,7 @@ fn join_breaks(
     word_break: WordBreak,
     lang: Option<&str>,
 ) -> String {
-    let breaks = line_break_opportunities(text, line_break, word_break, lang);
+    let breaks = line_break_opportunities_for_lang(text, line_break, word_break, lang);
     let mut parts: Vec<&str> = Vec::new();
     let mut prev: usize = 0;
     for pos in breaks {
@@ -1306,6 +1307,55 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
 /// break-all 下的 `SA`、LB21a 与 `line-break: anywhere` 的悬挂空白（均经 Chromium 实测）。
 #[test]
 fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
+    assert_eq!(
+        join_breaks("नमस्ते", LineBreak::Auto, WordBreak::BreakAll, Some("hi")),
+        "न|म|स्ते"
+    );
+    assert_eq!(
+        join_breaks("👩🏽‍💻ab", LineBreak::Auto, WordBreak::KeepAll, None),
+        "👩🏽‍💻|ab"
+    );
+    assert_eq!(
+        join_breaks("co-operate", LineBreak::Auto, WordBreak::KeepAll, None),
+        "co-|operate"
+    );
+    assert_eq!(
+        join_breaks("น้ำใจดีมาก", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
+    );
+    assert_eq!(
+        join_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "กิ|้"
+    );
+    // SA 簇末标量单独换行（Chrome 160 width:0 实测）：老挝、缅文与 Chrome 一致。
+    assert_eq!(
+        join_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
+        "မ|ြ|န|်|မ|ာ"
+    );
+    assert_eq!(
+        join_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
+        "ນ້|ຳ|ໃ|ຈ"
+    );
+    // 高棉 coeng（隐形叠加符）前不断，下一行不会以孤立的 U+17D2 开头。Chrome 的簇把 coeng
+    // 与后一个辅音并在一起（`ក្|ក|ខ្ម|ែ|រ`），引擎按 UAX #29 分簇，仍多出 `ខ្|ម`（见 README 已知限制）。
+    assert_eq!(
+        join_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
+        "ក្|ក|ខ្|ម|ែ|រ"
+    );
+    assert_eq!(
+        join_breaks("ขี", LineBreak::Anywhere, WordBreak::BreakAll, Some("th")),
+        "ขี"
+    );
+    // 整段有两个候选断点。连字符落到下一行行首时才与后面的希伯来字母相连。
+    assert_eq!(
+        join_breaks("אב-גד", LineBreak::Normal, WordBreak::BreakAll, Some("he")),
+        "א|ב|-|ג|ד"
+    );
+    assert_eq!(
+        join_breaks("中-文", LineBreak::Normal, WordBreak::BreakAll, Some("zh")),
+        "中-|文"
+    );
+
     // CSS Text 3 §5.2：原始类 SA（含 Mn/Mc 组合标记）在 break-all 下按 ID 处理，与 Blink 的
     // break-all 表一致；原始类 CM 的组合标记与 ZWJ 仍由 LB9 附着在基字上。
     assert_eq!(
@@ -1676,4 +1726,145 @@ fn matrix_layer_predeclaration_is_driven_by_injection() {
     assert!(MatrixInjection::None
         .adopted_sheet(20.0, "normal")
         .is_none());
+}
+
+#[test]
+fn turkic_case_mapping_respects_dot_context() {
+    for lang in ["tr", "tr-TR", "az", "az-Latn"] {
+        let lower = |text| apply_text_transform(text, TextTransform::Lowercase, Some(lang));
+        assert_eq!(lower("I\u{307}"), "i");
+        assert_eq!(lower("İI"), "iı");
+        // 下加点（CCC 220）可跨过，上加锐音（230）和新基字符（0）会阻断。
+        assert_eq!(lower("I\u{323}\u{307}"), "i\u{323}");
+        assert_eq!(lower("I\u{301}\u{307}"), "ı\u{301}\u{307}");
+        assert_eq!(lower("IA\u{307}"), "ıa\u{307}");
+        assert_eq!(lower("I\u{307}\u{307}"), "i\u{307}");
+        assert_eq!(
+            apply_text_transform("iı", TextTransform::Uppercase, Some(lang)),
+            "İI"
+        );
+    }
+    for lang in [None, Some("en"), Some("aze")] {
+        assert_eq!(
+            apply_text_transform("I\u{307}", TextTransform::Lowercase, lang),
+            "i\u{307}"
+        );
+    }
+}
+
+#[test]
+fn turkic_dotted_i_corpus_uses_inherited_lang() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/turkic-dotted-i.html");
+    let dom = DomTree::parse(&std::fs::read_to_string(path).expect("读取 turkic-dotted-i.html"));
+    let divs: Vec<_> = dom
+        .nodes
+        .iter()
+        .filter(|n| dom.tag_name(n.id) == Some("div"))
+        .collect();
+    let expected = [
+        (Some("tr"), TextTransform::Lowercase, "i i ı"),
+        (Some("az-latn"), TextTransform::Lowercase, "i i ı"),
+        (Some("az"), TextTransform::Uppercase, "İ I"),
+    ];
+    assert_eq!(divs.len(), expected.len());
+    for (div, (lang, transform, out)) in divs.iter().zip(expected) {
+        let text: String = div
+            .children
+            .iter()
+            .filter_map(|&c| match &dom.node(c).kind {
+                NodeKind::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let effective = dom.effective_lang(div.id);
+        assert_eq!(effective.as_deref(), lang);
+        assert_eq!(
+            apply_text_transform(&text, transform, effective.as_deref()),
+            out,
+            "lang={lang:?} 文本 {text:?}"
+        );
+    }
+}
+
+#[test]
+fn under_ruby_extends_only_the_missing_descent() {
+    // 无外部字体时引擎的 20px 基文度量为 16 + 4，10px 注音为 8 + 2。
+    // 24px 行高各分 2px 行距。基线在 18px，基文下沿在 22px，下置注音再占 10px。
+    // 同行两列只占一层，已有的下行距可容纳时不再增高。
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; font-size: 20px; line-height: 24px; ruby-position: under }
+        </style><body>
+        <div><ruby>山<rt>やま</rt></ruby><ruby>川<rt>かわ</rt></ruby></div>
+        <div style="line-height: 48px"><ruby>日<rt>ひ</rt></ruby></div>
+        <div><ruby>木<rt></rt></ruby></div>
+        </body>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.height, 32.0);
+    assert_eq!(node(&dump, "1/0/0").rect.y, 2.0);
+    assert_eq!(node(&dump, "1/0/0/0").rect.y, 22.0);
+    assert_eq!(node(&dump, "1/0/1/0").rect.y, 22.0);
+    assert_eq!(node(&dump, "1/1").rect.y, 32.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 48.0);
+    assert_eq!(node(&dump, "1/2").rect.height, 24.0);
+}
+
+#[test]
+fn max_inline_size_limits_the_content_box_before_layout() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px; font-size: 10px }
+        div { max-inline-size: 12em }
+        </style><body><div style="padding: 2px"><section style="width: 100%"></section></div>
+        <div style="width: 180px; max-inline-size: 40%"></div>
+        <div style="width: 60px"></div>
+        <div style="max-inline-size: -10px; max-inline-size: auto"></div>
+        <div style="max-inline-size: none"></div>
+        <div style="max-inline-size: 0"></div></body>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.width, 124.0);
+    assert_eq!(node(&dump, "1/0/0").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2").rect.width, 60.0);
+    assert_eq!(node(&dump, "1/3").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/4").rect.width, 200.0);
+    assert_eq!(node(&dump, "1/5").rect.width, 0.0);
+}
+
+#[test]
+fn vertical_rl_max_inline_size_limits_height() {
+    let dump = render(
+        r#"<!doctype html><style>
+        html { writing-mode: vertical-rl }
+        body { margin: 0; height: 200px }
+        div { width: 70px; height: 160px; max-inline-size: 25% }
+        </style><body><div></div></body>"#,
+    );
+    let rect = &node(&dump, "1/0").rect;
+    assert_eq!(rect.width, 70.0);
+    assert_eq!(rect.height, 50.0);
+}
+
+#[test]
+fn nested_var_fallback_preserves_width() {
+    let dump = render(include_str!("corpus/nested-var-fallback.html"));
+    assert_eq!(node(&dump, "1/0").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2").rect.width, 42.0);
+}
+
+#[test]
+fn unitless_line_height_uses_the_childs_rounded_font_size() {
+    let dump = render(
+        r#"<!doctype html><style>body { margin: 0; line-height: 2 }</style><body>
+        <div style="font-size: 15.4px">a<br>b<br>c</div>
+        <div style="font-size: 16.1px">a<br>b<br>c</div>
+        <div style="font-size: 18.4px; line-height: 1.75">a<br>b<br>c</div>
+        <div style="font-size: 15.4px; line-height: 28px">a<br>b</div></body>"#,
+    );
+    // 三个小数字号分别覆盖进位、舍去和倍率乘积仍有不足一个布局单位的尾数。
+    assert_eq!(node(&dump, "1/0").rect.height, 3.0 * 30.8125);
+    assert_eq!(node(&dump, "1/1").rect.height, 3.0 * 32.1875);
+    assert_eq!(node(&dump, "1/2").rect.height, 3.0 * 32.203125);
+    assert_eq!(node(&dump, "1/3").rect.height, 56.0);
 }

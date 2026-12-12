@@ -3,18 +3,19 @@
 // 在 Chromium 中用 Range 逐标量测量断点，再调用 `fl-engine line-breaks` 逐组比对。
 //
 // 文本分两组（--set）：
-//   dev      开发集：原 46 条 + 第二批 50 条中的 25 条（71 条，9,585 组），调规则只看这一组；
-//   holdout  留出集：第二批 50 条中的另 25 条（3,375 组），只在最终验证时跑，不用来调规则；
+//   dev      开发集：原 46 条 + 第二批中的 26 条（72 条，9,720 组），调规则只看这一组；
+//   holdout  留出集：第二批的其余 24 条 + 一条独立样本（3,375 组），仅在最终验证时跑；
 //   white-space  `line-break: anywhere` × `white-space`（normal / pre-wrap / break-spaces / pre-line）子矩阵。
 //
 // 用法（仓库根目录执行）：
+//   cargo build --release -p fl_engine
 //   node crates/fl_engine/scripts/line_break_probe.mjs --chrome <chrome-headless-shell>
-//        [--set dev|holdout] [--engine <fl-engine>]
+//        [--set dev|holdout|white-space] [--engine <fl-engine>]
 //        [--baseline <修复前引擎输出.txt> | --baseline-engine <修复前 fl-engine>]
 //        [--reuse-chrome <已有chrome输出.txt>] [--dump-chrome <输出.txt>]
 //        [--dump-engine <输出.txt>] [--verbose]
 //
-// --baseline-engine 指向另一份支持 `line-breaks --input <tsv>` 的可执行文件（如 main 构建），
+// --baseline-engine 指向另一份支持 `line-breaks --input <tsv>` 的可执行文件（旧版适配见 README），
 // 与当前引擎读同一份 TSV，用来统计相对它的断点退步。
 //
 // 退步判定：先按 width:0 逐标量测量比对；退步边界再做定宽复测（见 verifyFitWidth），复测显示
@@ -97,13 +98,14 @@ const SECOND_BATCH = [
   '日本語ｶﾀｶﾅﾃｽﾄ',
 ];
 const SEEN_IN_REVIEW = new Set([1, 13]);
+// 行结构探针已经测过的天城文不能再充当留出样本。保留所有原样本，另补一条独立文本。
 const isDevIndex = (i) =>
-  SEEN_IN_REVIEW.has(i) || (i % 2 === 0 && !SEEN_IN_REVIEW.has(i + 1));
+  SECOND_BATCH[i] === 'क्षत्रियों' || SEEN_IN_REVIEW.has(i) || (i % 2 === 0 && !SEEN_IN_REVIEW.has(i + 1));
 
-/** 开发集：原 46 条 + 第二批中的 25 条。 */
+/** 开发集含审查和行结构验证中已经用过的样本。 */
 export const DEV_TEXTS = [...TEXTS, ...SECOND_BATCH.filter((_, i) => isDevIndex(i))];
-/** 留出集：第二批中的另 25 条，仅用于最终验证。 */
-export const HOLDOUT_TEXTS = SECOND_BATCH.filter((_, i) => !isDevIndex(i));
+/** 独立留出集，仅用于最终验证。 */
+export const HOLDOUT_TEXTS = [...SECOND_BATCH.filter((_, i) => !isDevIndex(i)), 'विद्यालय में पुस्तकें'];
 
 /**
  * `line-break: anywhere` × `white-space` 子矩阵（--set white-space）：空白、U+3000 与其他
@@ -258,7 +260,7 @@ function runChromePage(chromePath, html, workDir, name, expected) {
   writeFileSync(pagePath, html, 'utf8');
   const r = spawnSync(
     chromePath,
-    ['--headless', '--disable-gpu', '--dump-dom', pathToFileURL(pagePath).href],
+    ['--headless', '--disable-gpu', '--user-data-dir=' + join(workDir, 'profile'), '--dump-dom', pathToFileURL(pagePath).href],
     { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
   );
   if (r.error) fail(`启动 Chromium 失败：${r.error.message}`);
@@ -340,17 +342,10 @@ function probeEngine(enginePath, cases, workDir, withWhiteSpace = false) {
 }
 
 function resolveEngineBinary(explicitPath) {
-  if (explicitPath) {
-    if (!existsSync(explicitPath)) fail(`找不到引擎可执行文件：${explicitPath}`);
-    return explicitPath;
-  }
-  const b = spawnSync('cargo', ['build', '--release', '-q', '-p', 'fl_engine'], {
-    cwd: repo,
-    stdio: 'inherit',
-  });
-  if (b.status !== 0) fail('cargo build -p fl_engine 失败');
   const exe = process.platform === 'win32' ? '.exe' : '';
-  return join(repo, 'target', 'release', `fl-engine${exe}`);
+  const engine = explicitPath ?? resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release', `fl-engine${exe}`);
+  if (!existsSync(engine)) fail(`找不到 ${engine}，请先 cargo build --release -p fl_engine 或指定 --engine`);
+  return engine;
 }
 
 function writeOut(path, lines) {
@@ -490,10 +485,10 @@ function main() {
       }
       for (const [k, tags] of groups.layout) console.log(`  LAYOUT ${k}  ${[...tags].join(' ')}`);
       for (const [k, tags] of groups.confirmed) console.log(`  REG ${k}  ${[...tags].join(' ')}`);
-      if (groups.confirmed.size > 0) process.exit(1);
+      if (groups.confirmed.size > 0) process.exitCode = 1;
     }
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 

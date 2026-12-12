@@ -3169,7 +3169,7 @@ fn parse_max_size(raw: &str, ctx: LengthContext) -> Option<MaxSize> {
         _ => {}
     }
     if let Some(cqw) = parse_cqw(val) {
-        return Some(MaxSize::Cqw(cqw));
+        return (cqw.is_finite() && cqw >= 0.0).then_some(MaxSize::Cqw(cqw));
     }
     if let Some(pct) = val.strip_suffix('%') {
         if let Ok(n) = pct.parse::<f64>() {
@@ -3178,7 +3178,11 @@ fn parse_max_size(raw: &str, ctx: LengthContext) -> Option<MaxSize> {
             }
         }
     }
-    eval_length_px(val, ctx).map(|px| MaxSize::Px(px.max(0.0)))
+    // 负的字面长度是无效声明，不可清除前一个有效上限。数学函数合法但
+    // 结果越界时则在计算值阶段限到零。
+    eval_length_px(val, ctx)
+        .filter(|px| px.is_finite() && (*px >= 0.0 || !val.starts_with('-')))
+        .map(|px| MaxSize::Px(px.max(0.0)))
 }
 
 fn parse_box_edges(raw: &str, ctx: LengthContext) -> Option<[f64; 4]> {
@@ -3238,7 +3242,7 @@ fn resolve_custom_prop(
     }
     let mut cur = raw.clone();
     for _depth in 0..16 {
-        let Some((start, open, close)) = find_innermost_var(&cur) else {
+        let Some((start, open, close)) = first_var(&cur) else {
             break;
         };
         let inside = &cur[open..close];
@@ -3253,11 +3257,11 @@ fn resolve_custom_prop(
     Some(cur)
 }
 
-/// 括号感知地由内向外展开 `var(--name, fallback)`（支持任意嵌套如 `var(--a, var(--b, 12px))`）。
+/// 按配对的括号展开 `var(--name, fallback)`（支持任意嵌套如 `var(--a, var(--b, 12px))`）。
 fn resolve_vars(value: &str, custom_props: &BTreeMap<String, String>) -> String {
     let mut cur = value.to_owned();
     for _depth in 0..16 {
-        let Some((start, open, close)) = find_innermost_var(&cur) else {
+        let Some((start, open, close)) = first_var(&cur) else {
             break;
         };
         let inside = &cur[open..close];
@@ -3272,25 +3276,35 @@ fn resolve_vars(value: &str, custom_props: &BTreeMap<String, String>) -> String 
     cur
 }
 
-/// 查找最内层（或从左到右第一个不含嵌套 `var(`）的 `var(...)` 起止字节位置。
-fn find_innermost_var(s: &str) -> Option<(usize, usize, usize)> {
-    let bytes = s.as_bytes();
-    let mut best: Option<(usize, usize, usize)> = None;
-    let mut i: usize = 0;
-    while i + 4 <= bytes.len() {
-        if bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
-            let open = i + 4;
-            if let Some(rel_close) = find_matching_paren(&s[open..]) {
-                let close = open + rel_close;
-                best = Some((i, open, close));
-                // 继续往里扫，找到嵌套在其中的内层 var(。
-                i = open;
-                continue;
-            }
-        }
-        i += 1;
+/// 找到第一个独立 var() 的函数名、参数起点和闭括号。先决定是否需要回退，
+/// 避免展开无效的备用分支，也不替换 CSS 字符串或其他函数名的一部分。
+fn first_var(s: &str) -> Option<(usize, usize, usize)> {
+    if !s.contains('(') {
+        return None;
     }
-    best
+    let mut chars = s.char_indices();
+    let mut quote = None;
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if matches!(ch, 'v' | 'V')
+            && strip_prefix_ci(&s[i..], "var(").is_some()
+            && !s[..i].ends_with(|c: char| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
+            })
+        {
+            let open = i + 4;
+            let close = open + find_matching_paren(&s[open..])?;
+            return Some((i, open, close));
+        }
+    }
+    None
 }
 
 fn split_var_args(inside: &str) -> (&str, Option<&str>) {
@@ -4189,11 +4203,12 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
+        // CSS 转义在引号外也有效，例如回退值中的 a\)b。
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
         if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
             if b == q {
                 quote = None;
             }
@@ -4310,4 +4325,54 @@ fn unquote(s: &str) -> &str {
         .or_else(|| t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
         .unwrap_or(t)
         .trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_borders_follow_the_block_axis() {
+        for (mode, expected, end) in [
+            ("horizontal-tb", [2.0, 0.0, 3.0, 0.0], 2),
+            ("vertical-rl", [0.0, 2.0, 0.0, 3.0], 3),
+            ("vertical-lr", [0.0, 3.0, 0.0, 2.0], 1),
+        ] {
+            let dom = DomTree::parse(&format!(
+                r#"<!doctype html><html style="direction:rtl; border-block-start:2px solid; border-block-end:3px solid #123456; writing-mode:{mode}">"#
+            ));
+            let mut fonts = FontRegistry::new();
+            let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+            let styles = engine.compute_tree_with_viewport(&dom, 360.0, 640.0);
+            let style = &styles[&dom.document_element().unwrap()];
+            assert_eq!(style.border_width, expected);
+            assert_eq!(style.border_colors()[end], [0x12, 0x34, 0x56, 255]);
+        }
+    }
+
+    #[test]
+    fn var_preserves_nested_functions_and_siblings() {
+        let props = BTreeMap::from([("--尺寸".to_owned(), "8px".to_owned())]);
+        assert_eq!(
+            resolve_vars(
+                "var(--a, calc(100vw - min(1vh, var(--尺寸)))) var(--尺寸, rgb(1, 2, 3))",
+                &props,
+            ),
+            "calc(100vw - min(1vh, 8px)) 8px"
+        );
+        let incomplete = "var(--尺寸, calc(100vh - 1px)";
+        assert_eq!(resolve_vars(incomplete, &props), incomplete);
+    }
+
+    #[test]
+    fn var_ignores_literals_and_escaped_parentheses() {
+        let props = BTreeMap::from([("--x".to_owned(), "ok".to_owned())]);
+        assert_eq!(
+            resolve_vars(
+                r#""var(--x)" var(--x, 'a)b') var(--x, a\)b) my-var(--x)"#,
+                &props
+            ),
+            r#""var(--x)" ok ok my-var(--x)"#
+        );
+    }
 }

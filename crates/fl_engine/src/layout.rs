@@ -359,12 +359,20 @@ impl VExtent {
     }
 }
 
+/// 行间避让和注音定位使用同一次度量，避免混合字号的注音各自选择基线。
+#[derive(Debug, Default, Clone, Copy)]
+struct LineAnnotations {
+    gap_before: f64,
+    under_offset: Option<f64>,
+}
+
 /// 单行几何。
 #[derive(Debug, Clone, Copy)]
 struct LineGeom {
     top: f64,
     bottom: f64,
     baseline: f64,
+    under_rt_baseline: Option<f64>,
 }
 
 /// 行内收集时没有生成行内项、但 Blink `getClientRects()` 仍给出零宽矩形的对象：
@@ -2094,7 +2102,7 @@ impl<'a> LayoutContext<'a> {
                 // 与 `outer_intrinsic_contribution` 同一机制：正交竖排项目的内在宽度取其块尺寸。
                 let s = self.style(*c);
                 let h = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
-                let (border_w, _) = self.measure_orthogonal_vertical_block(*c);
+                let border_w = self.measure_orthogonal_block(*c).width;
                 let content_w = (border_w - h).max(0.0);
                 (content_w, content_w)
             }
@@ -2830,57 +2838,44 @@ impl<'a> LayoutContext<'a> {
         let avail_space = self
             .containing_block_definite_width(id)
             .unwrap_or(self.viewport_width);
-        match self.resolve_length_raw(style.width, Some(avail_space)) {
-            Some(w) => Self::to_content_size(
-                w,
-                style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3],
-                style.box_sizing,
-            ),
+        let hp =
+            style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
+        let preferred = match self.resolve_length_raw(style.width, Some(avail_space)) {
+            Some(w) => Self::to_content_size(w, hp, style.box_sizing),
             None => {
-                let hp = style.margin[1]
-                    + style.margin[3]
-                    + style.padding[1]
-                    + style.padding[3]
-                    + style.border_width[1]
-                    + style.border_width[3];
-                let avail_content_w = (avail_space - hp).max(0.0);
+                let avail_content_w =
+                    (avail_space - hp - style.margin[1] - style.margin[3]).max(0.0);
                 let (min_c, max_c) = self.intrinsic_widths(id);
                 max_c.min(min_c.max(avail_content_w))
             }
-        }
+        };
+        // 实排通过 width_override 传入内容宽度，逻辑 min/max 必须在这里先约束。
+        self.clamp_content_width(preferred, style, avail_space, hp)
     }
 
-    /// 无副作用试排版竖排容器内的正交横排子盒，返回其 `(border_width, border_height)`。
-    fn measure_orthogonal_horizontal_block(&mut self, id: NodeId) -> (f64, f64) {
+    /// 复用实际排版路径测量正交子盒的边框盒。试排时只写临时几何表，
+    /// 不复制已经排好的兄弟子树，父级指定的尺寸仍由原来的 override 表提供。
+    fn measure_orthogonal_block(&mut self, id: NodeId) -> Rect {
         let style = self.style(id).clone();
-        let content_w = self.resolve_orthogonal_horizontal_content_width(id, &style);
-        let h_mbp = style.margin[1]
-            + style.margin[3]
-            + style.padding[1]
-            + style.padding[3]
-            + style.border_width[1]
-            + style.border_width[3];
-
-        let saved_boxes = self.box_rects.clone();
-        let saved_atomics = self.atomic_boxes.clone();
-        let saved_carets = self.cluster_caret_end.clone();
+        let saved_boxes = std::mem::take(&mut self.box_rects);
+        let saved_atomics = std::mem::take(&mut self.atomic_boxes);
+        let saved_carets = std::mem::take(&mut self.cluster_caret_end);
+        let saved_log = self.collapse_log.take();
+        let saved_markers = std::mem::take(&mut self.marker_edges);
+        let saved_splits = std::mem::take(&mut self.split_inlines);
         let saved_display_len = self.display_items.len();
-        let mut saved_text_rects: Vec<(NodeId, Vec<Vec<Rect>>)> = Vec::new();
+        let mut saved_text_rects = Vec::new();
         self.collect_subtree_text_rects(id, &mut saved_text_rects);
-        let prev_override = self.width_override.insert(id, content_w);
 
-        let res = self.layout_block(id, 0.0, 0.0, content_w + h_mbp, true);
-        let border_w = self.box_rects.get(&id).map_or(0.0, |r| r.width);
-        let border_h = res.border_height;
-
-        match prev_override {
-            Some(v) => {
-                self.width_override.insert(id, v);
-            }
-            None => {
-                self.width_override.remove(&id);
-            }
+        if style.writing_mode == WritingMode::HorizontalTb {
+            self.layout_orthogonal_horizontal_block(id, 0.0, 0.0, &style);
+        } else {
+            self.layout_orthogonal_vertical_block(id, 0.0, 0.0, &style);
         }
+        let rect = self.box_rects[&id];
+        self.collapse_log = saved_log;
+        self.marker_edges = saved_markers;
+        self.split_inlines = saved_splits;
         self.box_rects = saved_boxes;
         self.atomic_boxes = saved_atomics;
         self.cluster_caret_end = saved_carets;
@@ -2891,34 +2886,7 @@ impl<'a> LayoutContext<'a> {
                 tc.rects = rects;
             }
         }
-        (border_w, border_h)
-    }
-
-    /// 无副作用试排版水平容器内的正交竖排子盒，返回其 `(border_width, border_height)`。
-    fn measure_orthogonal_vertical_block(&mut self, id: NodeId) -> (f64, f64) {
-        let style = self.style(id).clone();
-        let saved_boxes = self.box_rects.clone();
-        let saved_atomics = self.atomic_boxes.clone();
-        let saved_carets = self.cluster_caret_end.clone();
-        let saved_display_len = self.display_items.len();
-        let mut saved_text_rects: Vec<(NodeId, Vec<Vec<Rect>>)> = Vec::new();
-        self.collect_subtree_text_rects(id, &mut saved_text_rects);
-
-        let res = self.layout_orthogonal_vertical_block(id, 0.0, 0.0, &style);
-        let border_w = self.box_rects.get(&id).map_or(0.0, |r| r.width);
-        let border_h = res.border_height;
-
-        self.box_rects = saved_boxes;
-        self.atomic_boxes = saved_atomics;
-        self.cluster_caret_end = saved_carets;
-        self.tracks.rollback(saved_display_len);
-        self.display_items.truncate(saved_display_len);
-        for (tid, rects) in saved_text_rects {
-            if let Some(tc) = self.text_clusters.get_mut(&tid) {
-                tc.rects = rects;
-            }
-        }
-        (border_w, border_h)
+        rect
     }
 
     /// 竖排容器内的 `writing-mode: horizontal-tb` 正交块盒（建立独立横排 BFC）。
@@ -2998,7 +2966,7 @@ impl<'a> LayoutContext<'a> {
                 (h, h)
             }
             None if cs.writing_mode == WritingMode::HorizontalTb => {
-                let h = (self.measure_orthogonal_horizontal_block(c).1 - vp).max(0.0);
+                let h = (self.measure_orthogonal_block(c).height - vp).max(0.0);
                 (h, h)
             }
             None => self.vertical_intrinsic_heights(c),
@@ -4092,10 +4060,10 @@ impl<'a> LayoutContext<'a> {
 
         // 1. 逐行求行盒高度与基线。
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
-        let gaps = self.ruby_line_gaps(container_id, &lines, &items, false);
+        let annotations = self.line_annotations(container_id, &lines, &items, false);
         let mut y = origin_y;
         for (idx, line) in lines.iter().enumerate() {
-            y += gaps[idx];
+            y += annotations[idx].gap_before;
             let trim_end = trim_trailing_spaces(&items, line.range.start, line.range.end);
             let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
             let line_items = merged.as_ref();
@@ -4123,14 +4091,18 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
+            let baseline = y + ext.ascent;
             geoms.push(LineGeom {
                 top: y,
-                bottom: y + ext.ascent + ext.descent,
-                baseline: y + ext.ascent,
+                bottom: baseline + ext.descent,
+                baseline,
+                under_rt_baseline: annotations[idx]
+                    .under_offset
+                    .map(|offset| baseline + offset),
             });
             y += ext.ascent + ext.descent;
         }
-        y += gaps[lines.len()];
+        y += annotations[lines.len()].gap_before;
 
         // 2. 逐行排版，再为跨行尾随折叠空格定位下一行首逻辑字符的光标位置（支持混排 bidi）。
         let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
@@ -4166,7 +4138,7 @@ impl<'a> LayoutContext<'a> {
                     line_items,
                     &container_style,
                     origin_x,
-                    geoms[line_idx].baseline,
+                    geoms[line_idx],
                     max_width,
                     &mut inline_elem_bounds,
                 )
@@ -4801,7 +4773,7 @@ impl<'a> LayoutContext<'a> {
             }
             None if self.is_orthogonal_vertical_auto_width(c) => {
                 // 正交盒试排得到边框盒，先换回内容尺寸，再统一应用最小 / 最大宽度。
-                let w = (self.measure_orthogonal_vertical_block(c).0 - hp).max(0.0);
+                let w = (self.measure_orthogonal_block(c).width - hp).max(0.0);
                 (w, w)
             }
             None => self.intrinsic_widths(c),
@@ -4986,7 +4958,7 @@ impl<'a> LayoutContext<'a> {
             false,
         );
         let col_count = lines.len();
-        let gaps = self.ruby_line_gaps(container_id, &lines, &items, true);
+        let annotations = self.line_annotations(container_id, &lines, &items, true);
         let mut extra = 0.0;
         let column_widths: Vec<f64> = lines
             .iter()
@@ -5002,14 +4974,15 @@ impl<'a> LayoutContext<'a> {
                     .fold(line_height, f64::max)
             })
             .collect();
-        let natural_w = column_widths.iter().sum::<f64>() + gaps.iter().sum::<f64>();
+        let natural_w = column_widths.iter().sum::<f64>()
+            + annotations.iter().map(|a| a.gap_before).sum::<f64>();
         let total_w = explicit_width.unwrap_or(natural_w);
 
         let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
         for (col_idx, line) in lines.iter().enumerate() {
             let range = &line.range;
             let width = column_widths[col_idx];
-            extra += gaps[col_idx] + width;
+            extra += annotations[col_idx].gap_before + width;
             let col_x = content_x + total_w - extra + (width - line_height) * 0.5;
             let trim_end = trim_trailing_spaces(&items, range.start, range.end);
             let merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
@@ -5310,9 +5283,9 @@ impl<'a> LayoutContext<'a> {
                             && self.style(items[idx].owner_elem).word_break
                                 == WordBreak::BreakAll
                             && container_style.line_break != crate::style::LineBreak::Anywhere
-                            && crate::text::starts_hyphenated_word(
+                            && crate::text::joins_initial_hyphen(
                                 &items[idx].shaped_text,
-                                &items[next_idx].shaped_text,
+                                &logical_buf[items[idx].buf_end..],
                             )))
                     || hyphen.is_some();
                 if is_break_after {
@@ -5962,8 +5935,11 @@ impl<'a> LayoutContext<'a> {
                         } else {
                             apply_text_transform(&slice.text, style.text_transform, lang.as_deref())
                         };
-                        let split = if style.word_break == crate::style::WordBreak::BreakAll {
-                            crate::text::complex_cluster_split(&transformed)
+                        let split = if !vertical
+                            && style.word_break == crate::style::WordBreak::BreakAll
+                            && style.line_break != crate::style::LineBreak::Anywhere
+                        {
+                            crate::text::complex_break_tail(&transformed)
                         } else {
                             None
                         };
@@ -6108,19 +6084,19 @@ impl<'a> LayoutContext<'a> {
 
     /// 注音或着重号超出行盒的部分可以借用相邻行的空白，剩余部分才会推开两行。
     /// 返回每行之前的附加间距和末行之后的附加间距。空注音不参与避让。
-    fn ruby_line_gaps(
+    fn line_annotations(
         &self,
         container: NodeId,
         lines: &[LineInfo],
         items: &[InlineItem],
         vertical: bool,
-    ) -> Vec<f64> {
-        let mut gaps = vec![0.0; lines.len() + 1];
+    ) -> Vec<LineAnnotations> {
+        let mut rows = vec![LineAnnotations::default(); lines.len() + 1];
         if !items.iter().any(|it| {
             matches!(it.payload, InlinePayload::RubyColumn { .. })
                 || (it.is_plain_text() && self.style(it.owner_elem).text_emphasis.is_some())
         }) {
-            return gaps;
+            return rows;
         }
         let style = self.style(container);
         let fm = self.resolve_font_metrics(style);
@@ -6183,6 +6159,8 @@ impl<'a> LayoutContext<'a> {
             let mut end = end_blank;
             let mut has_over = false;
             let mut has_under = false;
+            let mut base_descent = 0.0_f64;
+            let mut under_rt: Option<VExtent> = None;
             for item in &items[line.range.clone()] {
                 // 着重号和同侧注音共用行间区域。着重号采用半个 em 的标记盒，按整像素
                 // 向外取整；同一行内多个标记取最大占用量，不累加、不扩大字素选择框。
@@ -6230,15 +6208,23 @@ impl<'a> LayoutContext<'a> {
                     fm.line_height_normal / 2.0 + if under { after } else { before } - dist
                 } else {
                     let m = self.resolve_font_metrics(rt_style);
-                    let h =
-                        (m.typo_ascent + 1.0).min(m.ascent) + (m.typo_descent + 1.0).min(m.descent);
+                    // 字体度量已按 1em 归一化，末像素下标加一后再限定在字体框内。
+                    let rt_box = VExtent {
+                        ascent: (m.typo_ascent + 1.0).min(m.ascent),
+                        descent: (m.typo_descent + 1.0).min(m.descent),
+                    };
                     let base = self.resolve_font_metrics(self.style(*ruby_elem));
-                    let line = extent.expect("横排行盒");
                     if under {
-                        line.descent - (base.typo_descent + 1.0).min(base.descent) - h
-                    } else {
-                        line.ascent - (base.typo_ascent + 1.0).min(base.ascent) - h
+                        base_descent =
+                            base_descent.max((base.typo_descent + 1.0).min(base.descent));
+                        under_rt.get_or_insert(rt_box).unite(rt_box);
+                        continue;
                     }
+                    let line = extent.expect("横排行盒");
+                    line.ascent
+                        - (base.typo_ascent + 1.0).min(base.ascent)
+                        - rt_box.ascent
+                        - rt_box.descent
                 };
                 if under {
                     has_under = true;
@@ -6248,16 +6234,24 @@ impl<'a> LayoutContext<'a> {
                     start = start.min(available);
                 }
             }
+            // 横排同行的下置注音共享基线。叠加最大基文下沿与注音升部，
+            // 只补足行距容纳不下的部分；空注音可以对齐，但不独自撑高行盒。
+            if let (Some(line), Some(rt)) = (extent, under_rt) {
+                let offset = base_descent + rt.ascent;
+                rows[i].under_offset = Some(offset);
+                end = end.min(line.descent - offset - rt.descent);
+                has_under = true;
+            }
             if prev_has_under || has_over {
-                gaps[i] = (-previous - start).max(0.0);
+                rows[i].gap_before = (-previous - start).max(0.0);
             }
             previous = end;
             prev_has_under = has_under;
         }
         if prev_has_under {
-            gaps[lines.len()] = (-previous).max(0.0);
+            rows[lines.len()].gap_before = (-previous).max(0.0);
         }
-        gaps
+        rows
     }
 
     /// 将 `<ruby>` 内部子节点成对收集为 `RubyColumn`（基文 + 可选 `<rt>`，跳过 `<rp>`）。
@@ -7675,7 +7669,7 @@ impl<'a> LayoutContext<'a> {
         line_items: &[InlineItem],
         container_style: &ComputedStyle,
         origin_x: f64,
-        baseline: f64,
+        geom: LineGeom,
         max_width: f64,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
@@ -7699,7 +7693,14 @@ impl<'a> LayoutContext<'a> {
                     }
                     let slice = &line_items[start..i];
                     let run = self.shape_ruby_run(slice, false);
-                    self.place_ruby_run(slice, &run, cursor_x, baseline, false, inline_elem_bounds);
+                    self.place_ruby_run(
+                        slice,
+                        &run,
+                        cursor_x,
+                        geom.baseline,
+                        false,
+                        inline_elem_bounds,
+                    );
                     cursor_x = ceil_layout_unit(cursor_x + run.advances.iter().sum::<f64>());
                 }
                 InlinePayload::RubyColumn { .. } => {
@@ -7709,7 +7710,7 @@ impl<'a> LayoutContext<'a> {
                         &line_items[i],
                         &m,
                         cursor_x,
-                        baseline - metrics.ascent,
+                        geom,
                         metrics,
                         inline_elem_bounds,
                     );
@@ -7903,7 +7904,7 @@ impl<'a> LayoutContext<'a> {
         item: &InlineItem,
         m: &MeasuredRuby,
         cursor_x: f64,
-        text_top_y: f64,
+        geom: LineGeom,
         base_metrics: FontMetrics,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) {
@@ -7918,6 +7919,7 @@ impl<'a> LayoutContext<'a> {
             return;
         };
 
+        let text_top_y = snap_layout_unit(geom.baseline - base_metrics.ascent);
         let base_h = snap_layout_unit(base_metrics.line_height_normal);
         let col_start_x = cursor_x - m.start_overhang;
 
@@ -7990,13 +7992,21 @@ impl<'a> LayoutContext<'a> {
             let rt_style = self.style(*rt_id).clone();
             let rt_metrics = self.resolve_font_metrics(&rt_style);
             let under = self.style(*ruby_elem).ruby_position == RubyPosition::Under;
-            let (rt_y, rt_h) = horizontal_rt_vertical_span(
-                text_top_y,
-                base_metrics,
-                rt_metrics,
-                rt_items.is_empty(),
-                under,
-            );
+            let (rt_y, rt_h) = if let Some(baseline) = geom.under_rt_baseline.filter(|_| under) {
+                if rt_items.is_empty() {
+                    (baseline, 0.0)
+                } else {
+                    (baseline - rt_metrics.ascent, rt_metrics.line_height_normal)
+                }
+            } else {
+                horizontal_rt_vertical_span(
+                    text_top_y,
+                    base_metrics,
+                    rt_metrics,
+                    rt_items.is_empty(),
+                    under,
+                )
+            };
             let rt_y = snap_layout_unit(rt_y);
             let rt_h = snap_layout_unit(rt_h);
             let rt_x0 = snap_layout_unit(col_start_x);

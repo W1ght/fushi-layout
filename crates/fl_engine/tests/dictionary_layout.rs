@@ -136,7 +136,7 @@ fn pre_wrap_hangs_preserved_spaces_at_soft_breaks() {
 fn collapsed_space_ends_a_segment_before_punctuation() {
     use fl_engine::{
         style::{LineBreak, WordBreak},
-        text::line_break_opportunities,
+        text::line_break_opportunities_for_lang,
     };
     for (word, punctuation) in [
         ("мосте́", "/"),
@@ -146,10 +146,12 @@ fn collapsed_space_ends_a_segment_before_punctuation() {
         ("one", ","),
     ] {
         let text = format!("{word} {punctuation}");
-        let breaks = line_break_opportunities(&text, LineBreak::Normal, WordBreak::Normal, None);
+        let breaks =
+            line_break_opportunities_for_lang(&text, LineBreak::Normal, WordBreak::Normal, None);
         assert!(breaks.contains(&(word.len() + 1)), "{text}");
         assert!(!breaks.contains(&word.len()), "{text}");
     }
-    let path = line_break_opportunities("path/to", LineBreak::Normal, WordBreak::Normal, None);
+    let path =
+        line_break_opportunities_for_lang("path/to", LineBreak::Normal, WordBreak::Normal, None);
     assert!(!path.contains(&4));
 }
