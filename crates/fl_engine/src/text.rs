@@ -2062,40 +2062,45 @@ fn shape_script(
     // GPOS 锚点和附标偏移按字体的 em 缩放到最近的 16.16 定点，
     // 与字体后端返回的字形前进量分开处理。负偏移也不能直接向零截断。
     let offset = |units: i32| (f64::from(units) * size * 65536.0 / upem).round() / 65536.0;
-    let mut buffer = UnicodeBuffer::new();
-    buffer.push_str(text);
-    // U+200D 等连接字符可能被归入相邻的 Script 段。保留两侧上下文供
-    // HarfBuzz 判定连接形式，不在当前段重复输出相邻字符。
-    buffer.set_pre_context(before);
-    buffer.set_post_context(after);
-    buffer.set_direction(if opts.vertical {
-        HbDirection::TopToBottom
-    } else if opts.rtl {
-        HbDirection::RightToLeft
-    } else {
-        HbDirection::LeftToRight
-    });
-    if let Some(lang) = opts.lang {
-        if let Ok(hb_lang) = Language::from_str(lang) {
-            buffer.set_language(hb_lang);
-        }
-        // 当分段仅含空格/标点（UAX #24 Common）时，结合文档语言设置默认脚本，
-        // 对齐 Blink ScriptRunIterator 使字体 `locl`（如 NotoSansKR `hang/KOR ` 空格）生效。
-        // 已知前文时下方改用前文的文字系统。
-        if text.chars().all(|c| !c.is_alphabetic()) {
-            if let Some(sc) = default_script_for_lang(lang) {
-                buffer.set_script(sc);
+    // 同一缓冲区可能要整形两次（见下方连笔附着探测），构建过程放进闭包。
+    let make_buffer = || {
+        let mut buffer = UnicodeBuffer::new();
+        buffer.push_str(text);
+        // U+200D 等连接字符可能被归入相邻的 Script 段。保留两侧上下文供
+        // HarfBuzz 判定连接形式，不在当前段重复输出相邻字符。
+        buffer.set_pre_context(before);
+        buffer.set_post_context(after);
+        buffer.set_direction(if opts.vertical {
+            HbDirection::TopToBottom
+        } else if opts.rtl {
+            HbDirection::RightToLeft
+        } else {
+            HbDirection::LeftToRight
+        });
+        if let Some(lang) = opts.lang {
+            if let Ok(hb_lang) = Language::from_str(lang) {
+                buffer.set_language(hb_lang);
+            }
+            // 当分段仅含空格/标点（UAX #24 Common）时，结合文档语言设置默认脚本，
+            // 对齐 Blink ScriptRunIterator 使字体 `locl`（如 NotoSansKR `hang/KOR ` 空格）生效。
+            // 已知前文时下方改用前文的文字系统。
+            if text.chars().all(|c| !c.is_alphabetic()) {
+                if let Some(sc) = default_script_for_lang(lang) {
+                    buffer.set_script(sc);
+                }
             }
         }
-    }
 
-    if let Some(ch) = previous {
-        // 只借用 script，不能把前文塞进待绘字串或改变 cluster 的字节偏移。
-        let mut context = UnicodeBuffer::new();
-        context.add(ch, 0);
-        context.guess_segment_properties();
-        buffer.set_script(context.script());
-    }
+        if let Some(ch) = previous {
+            // 只借用 script，不能把前文塞进待绘字串或改变 cluster 的字节偏移。
+            let mut context = UnicodeBuffer::new();
+            context.add(ch, 0);
+            context.guess_segment_properties();
+            buffer.set_script(context.script());
+        }
+        buffer.guess_segment_properties();
+        buffer
+    };
 
     let mut features: Vec<Feature> = Vec::new();
     // CSS Text 3 §8.2：非零 letter-spacing 禁用可选连字（liga / clig）。
@@ -2108,11 +2113,25 @@ fn shape_script(
     }
     features.extend_from_slice(opts.extra_features);
 
-    buffer.guess_segment_properties();
+    let buffer = make_buffer();
     let shaped_script = buffer.script();
     let output = rustybuzz::shape(&face, &features, buffer);
     let infos = output.glyph_infos();
     let positions = output.glyph_positions();
+    let freetype =
+        crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::FreeType;
+    // FreeType 后端的标称前进与 HarfBuzz 按字号缩放的锚点不在同一尺度。连笔附着
+    // 改写的前进只含锚点，不能再拆出 FreeType 标称前进；用探测字体找出这些字形。
+    let probe = (freetype && !opts.vertical)
+        .then(|| font.advance_probe_face(opts.font_weight))
+        .flatten()
+        .map(|probe| rustybuzz::shape(&probe, &features, make_buffer()));
+    let rewritten = |idx: usize| {
+        probe.as_ref().is_some_and(|probe| {
+            probe.glyph_positions().len() == positions.len()
+                && probe.glyph_positions()[idx].x_advance == positions[idx].x_advance
+        })
+    };
     let var_residuals = variable_font_advance_residuals(
         &face,
         infos,
@@ -2139,7 +2158,18 @@ fn shape_script(
         // 字体后端返回的标称前进先截断到 16.16，GPOS 字距则单独缩放、舍入后
         // 累加。在设计单位合并再缩放会让子像素相位临界点跨越一档。
         // 非默认变体轴的字距保留下方的插值余量；拆分其整数分量会额外舍入一次。
-        let mut x_adv = if !opts.vertical && !variable_kerning && pos.x_advance > 0 {
+        let mut x_adv = if !opts.vertical && freetype && pos.x_advance > 0 && rewritten(idx) {
+            offset(pos.x_advance)
+        } else if !opts.vertical && freetype && pos.x_advance > 0 {
+            // FreeType 后端：标称前进取 linearHoriAdvance（已是 16.16 定点），
+            // HarfBuzz 在其上叠加按自身字号缩放的 GPOS 字距。
+            let nominal = face
+                .glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
+                .map_or(pos.x_advance, i32::from);
+            let kerning = pos.x_advance - nominal;
+            crate::glyph_metrics::freetype_advance_px(nominal, face.units_per_em(), size)
+                + if kerning == 0 { 0.0 } else { offset(kerning) }
+        } else if !opts.vertical && !variable_kerning && pos.x_advance > 0 {
             match face
                 .glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
                 .map(i32::from)

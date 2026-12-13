@@ -4,13 +4,15 @@
 //! ```text
 //! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>]
+//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype]
 //! fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
 //! ```
 //!
 //! `--matrix-injection` 必须与生成参考答案的提取器一致：main 的 `extract.mjs`（#22 合入后）用 `layer`（默认），
 //! #22 之前 main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
-//! 目录（`hyph-<locale>.hyb`），不给则不做 `hyphens: auto` 自动断字。
+//! 目录（`hyph-<locale>.hyb`），不给则不做 `hyphens: auto` 自动断字。`--glyph-metrics` 选择字形前进宽度
+//! 模拟的 Chromium 字体后端（见 `glyph_metrics`），默认取环境变量 `FL_GLYPH_METRICS`，未设置时按编译目标：
+//! Linux 为 `freetype`，其余为 `directwrite`。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,6 +20,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use fl_engine::glyph_metrics::GlyphMetricsBackend;
 use fl_engine::pipeline;
 use fl_engine::style::{LineBreak, MatrixInjection, WhiteSpace, WordBreak};
 use fl_engine::text::line_break_opportunities_with_white_space;
@@ -65,7 +68,7 @@ fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
 const USAGE: &str = "用法：
   fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>]
+            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
   fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
   默认导出整段候选断点；--zero-width 依次取最早可断位置，并像实际排版一样重判行首连字符。
@@ -144,6 +147,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut line_height = "normal".to_owned();
     let mut matrix_injection = MatrixInjection::Layer;
     let mut hyphen_data_dir: Option<std::path::PathBuf> = None;
+    let mut glyph_metrics = fl_engine::glyph_metrics::initial_backend();
 
     let mut i: usize = 0;
     while i < argv.len() {
@@ -203,6 +207,12 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
                 })?;
             }
             "--hyphen-data" => hyphen_data_dir = Some(next(&mut i)?.into()),
+            "--glyph-metrics" => {
+                let raw = next(&mut i)?;
+                glyph_metrics = GlyphMetricsBackend::parse(raw).ok_or_else(|| {
+                    format!("--glyph-metrics 只接受 directwrite / freetype：{raw}")
+                })?;
+            }
             other if other.starts_with("--") => return Err(format!("未知参数：{other}\n{USAGE}")),
             other => {
                 if html_path.is_some() {
@@ -218,6 +228,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         return Err("--painter 只用于 --png-out".into());
     }
     let (build_frame, draw) = select_painter(painter_name.unwrap_or("tiny-skia"))?;
+    // 批量模式逐行重设，未给参数的行回到初始后端（环境变量或编译目标默认）。
+    fl_engine::glyph_metrics::set_backend(glyph_metrics);
     let path = Path::new(html_path.ok_or_else(|| USAGE.to_owned())?);
     let resolved_case_id = case_id.unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
     let opts = RenderOptions {

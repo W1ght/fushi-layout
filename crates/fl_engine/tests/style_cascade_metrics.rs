@@ -18,7 +18,11 @@ fn computed(html: &str) -> BTreeMap<String, ComputedStyle> {
         &mut fonts,
     )
     .unwrap();
-    let styles = engine.compute_tree_with_viewport(&tree, 600., 400.);
+    // 期望值按 DirectWrite 的整数前进宽度推导；FreeType 模型见 tests/glyph_metrics.rs。
+    let styles = fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+        || engine.compute_tree_with_viewport(&tree, 600., 400.),
+    );
     styles
         .into_iter()
         .filter_map(|(node, style)| Some((tree.attr(node, "id")?.to_owned(), style)))

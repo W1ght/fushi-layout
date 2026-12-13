@@ -61,15 +61,27 @@ impl FontUnits {
         } else {
             style.font_size
         };
-        let zero = face('0')
+        // `ch` 来自 Blink `SimpleFontData` 对 '0' 的 `SkFont::getWidths`，随字体后端变化：
+        // FreeType 下是 linearHoriAdvance 的 16.16 值（Ahem 20px 为 19.99998px）。
+        let freetype =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::FreeType;
+        let ch = face('0')
             .and_then(|face| {
                 let advance = face.glyph_hor_advance(face.glyph_index('0')?)?;
-                Some(f64::from(advance) / f64::from(face.units_per_em()))
+                Some(if freetype {
+                    crate::glyph_metrics::freetype_advance_px(
+                        i32::from(advance),
+                        face.units_per_em(),
+                        crate::fonts::cached_font_size(used_size),
+                    )
+                } else {
+                    f64::from(advance) / f64::from(face.units_per_em()) * used_size
+                })
             })
-            .unwrap_or(0.5);
+            .unwrap_or(0.5 * used_size);
         Self {
             ex: aspect * used_size,
-            ch: zero * used_size,
+            ch,
             used_size,
         }
     }

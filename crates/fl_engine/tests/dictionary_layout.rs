@@ -16,12 +16,16 @@ fn render(css: &str, body: &str) -> BoxNode {
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
     };
-    render_html(&html, Path::new(env!("CARGO_MANIFEST_DIR")), &options)
-        .unwrap()
-        .layout_dump
-        .root
-        .children
-        .remove(1)
+    // 期望值按 DirectWrite 的整数前进宽度推导；FreeType 模型见 tests/glyph_metrics.rs。
+    fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+        || render_html(&html, Path::new(env!("CARGO_MANIFEST_DIR")), &options),
+    )
+    .unwrap()
+    .layout_dump
+    .root
+    .children
+    .remove(1)
 }
 
 #[test]
