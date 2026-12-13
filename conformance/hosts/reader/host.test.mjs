@@ -21,7 +21,7 @@ import {
   referenceProblems,
 } from './host.mjs';
 import { expandProfiles } from './profiles.mjs';
-import { htmlDocumentMode, imageSize, markBlockImages, toStandardsMode } from './static_page.mjs';
+import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 
 /** 参考端 L1：html > body > (p「文字」, img)。 */
 const REF = {
@@ -226,65 +226,12 @@ test('doctype 边缘写法：内部子集判 quirks 且能整体剥掉；PUBLIC 
   );
 });
 
-/**
- * 最小 PNG 头（只到 IHDR 宽高）。
- * @param {number} w
- * @param {number} h
- * @returns {Buffer}
- */
-function pngHead(w, h) {
-  const b = Buffer.alloc(24);
-  b.writeUInt32BE(0x89504e47, 0);
-  b.writeUInt32BE(0x0d0a1a0a, 4);
-  b.writeUInt32BE(w, 16);
-  b.writeUInt32BE(h, 20);
-  return b;
-}
-
-test('imageSize：PNG / GIF / JPEG 文件头', () => {
-  assert.deepEqual(imageSize(pngHead(2048, 941)), { width: 2048, height: 941 });
-  const gif = Buffer.from('GIF89a\x10\x00\x20\x00', 'latin1');
-  assert.deepEqual(imageSize(gif), { width: 16, height: 32 });
-  const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0, 0, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0x2c, 0x01, 0x90, 0, 0, 0]);
-  assert.deepEqual(imageSize(jpg), { width: 400, height: 300 });
-  assert.equal(imageSize(Buffer.from('nope')), null);
-});
-
-test('markBlockImages：大图加 block-img（不包 wrapper），小图与 gaiji 不动，svg 改 preserveAspectRatio', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-img-'));
-  try {
-    writeFileSync(join(dir, 'big.png'), pngHead(600, 400));
-    writeFileSync(join(dir, 'small.png'), pngHead(32, 32));
-    const html = [
-      '<p><img src="big.png" alt=""/></p>',
-      '<img class="x" src="big.png">',
-      '<img class="gaiji" src="big.png">',
-      '<img src="small.png">',
-      '<svg viewBox="0 0 1000 1400" preserveAspectRatio="none"><image width="100" height="100" href="big.png"/></svg>',
-    ].join('');
-    const r = markBlockImages(html, dir);
-    assert.equal(r.images, 3);
-    assert.equal(
-      r.html,
-      [
-        '<p><img class="block-img" src="big.png" alt=""/></p>',
-        '<img class="x block-img" src="big.png">',
-        '<img class="gaiji" src="big.png">',
-        '<img src="small.png">',
-        '<svg class="block-img" viewBox="0 0 1000 1400" preserveAspectRatio="xMidYMid meet"><image width="100" height="100" href="big.png"/></svg>',
-      ].join(''),
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test('汇总不携带错误原文、语言字段中的自由文本、实际滚动坐标和精确计数', () => {
   const manifest = {
     profiles: [{ id: 'desktop-paged', group: 'paged-reference' }],
     books: [{
       id: 'b01', language: 'private-title', originalWritingMode: 'private',
-      chapters: [{ index: 7, served: { 'desktop-paged': { blockImages: 4756 } } }],
+      chapters: [{ index: 7, served: { 'desktop-paged': {} } }],
     }],
   };
   const info = {
@@ -336,9 +283,6 @@ test('只将外部样式表的诊断副本写入当前解包目录', () => {
     writeFileSync(page, '<link rel="stylesheet" href="../unrelated.css">');
     assert.equal(buildDiag(page, 'phone-horizontal'), null);
     assert.equal(existsSync(join(dir, 'unrelated.fl-diag.phone-horizontal.css')), false);
-    writeFileSync(join(dir, 'outside.png'), pngHead(512, 800));
-    assert.equal(markBlockImages('<img src="../outside.png">', sub).images, 0);
-    assert.equal(markBlockImages('<img src="../outside.png">', sub, dir).images, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

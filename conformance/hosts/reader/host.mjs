@@ -63,7 +63,7 @@ import {
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
-import { htmlDocumentMode, markBlockImages, toStandardsMode } from './static_page.mjs';
+import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
@@ -428,10 +428,8 @@ function prepare(argv) {
         // 原始文档模式（Fushi 以 text/html 下发时 WebView 实际进入的模式），各组合同一份源，记一次即可。
         c.sourceMode ??= htmlDocumentMode(html);
         if (staticIds.has(pid)) {
-          // 主对照静态页：标准模式 + 大图 class（与 Fushi 生效的样式规则一致，不包 wrapper）。
-          const marked = markBlockImages(toStandardsMode(html), dirname(sv.file), extractDir);
-          html = marked.html;
-          sv.blockImages = marked.images;
+          // 主对照静态页只统一为标准模式；大图 `block-img` 属于运行时 DOM 改写，不进主对照。
+          html = toStandardsMode(html);
         }
         writeFileSync(sv.file, html);
       }
@@ -1224,7 +1222,6 @@ export function buildSummary(manifest, load) {
           restored: info.restored,
           jsErrors: bucket(info.jsErrors),
           freezeNotes: info.freezeNotes && [...new Set(info.freezeNotes.map((note) => note.split(':')[0]))],
-          blockImages: bucket(c.served[pid].blockImages),
           fidelity:
             group === 'paged-reference' && base.fidelityMismatches !== undefined
               ? { ok: base.fidelityMismatches === 0, mismatches: bucket(base.fidelityMismatches), kinds: bucketKinds(base.fidelityKinds) }

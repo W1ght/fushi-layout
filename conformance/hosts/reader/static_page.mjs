@@ -5,17 +5,14 @@
 //   HTML 解析器 + 标准模式近似 XML 解析：去掉 XML 声明、doctype 统一换成 `<!DOCTYPE html>`。
 //   原始 doctype 在 HTML 解析下会落入哪种模式（quirks / limited-quirks / no-quirks）照 HTML 规范的
 //   判定表算出来另记，供 Fushi 问题清单用（Fushi 以 text/html 下发章节）。
-// - 大图分类：Fushi 分页脚本给大于 256px 的 <img> / <svg><image> 加 class `block-img`（并包一层
-//   div.block-img-wrapper）。主对照只加 class、不包 wrapper（包 wrapper 会把 <p> 拆开，破坏内容结构），
-//   这样命中的是 Fushi 实际生效的 `img.block-img` 规则而不是 `img:not(.block-img)`。
+// - 不做大图分类：`block-img` class 由 Fushi 运行时脚本（`_sharedInitImages`）添加，属于运行时
+//   DOM 改写，与分页脚本一样不进主对照；这里不手写复刻它的阈值。它的效果只在分页参考组里
+//   （跑真实脚本后定格）出现。
 
-import { existsSync, readFileSync } from 'node:fs';
-import { join, relative, isAbsolute, sep } from 'node:path';
+/** @typedef {'quirks' | 'limited-quirks' | 'no-quirks'} DocumentMode */
 
 // HTML 规范 §13.2.6.4.1 的标识符表仅用于字符串比较，不作为资源地址。
 import ids from './doctype_ids.json' with { type: 'json' };
-
-/** @typedef {'quirks' | 'limited-quirks' | 'no-quirks'} DocumentMode */
 
 const { QUIRKS_PUBLIC_PREFIXES, QUIRKS_SYSTEM_ID, HTML401_FRAMESET_TRANSITIONAL, XHTML10_FRAMESET_TRANSITIONAL } = ids;
 const QUIRKS_PUBLIC_EXACT = new Set(ids.QUIRKS_PUBLIC_EXACT);
@@ -70,123 +67,4 @@ export function toStandardsMode(html) {
   const keptLead = lead.replace(/^﻿/, '').replace(/<\?[^>]*>/g, '');
   const rest = html.slice(lead.length).replace(ANY_DOCTYPE_RE, '');
   return `<!DOCTYPE html>\n${keptLead.trimStart()}${rest.replace(/^\s+/, '')}`;
-}
-
-/**
- * 读位图的固有尺寸（PNG / JPEG / GIF / WebP）；读不出时返回 null。
- * @param {Buffer} b
- * @returns {{ width: number, height: number } | null}
- */
-export function imageSize(b) {
-  if (b.length >= 24 && b.readUInt32BE(0) === 0x89504e47) return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
-  if (b.length >= 10 && b.toString('latin1', 0, 3) === 'GIF') return { width: b.readUInt16LE(6), height: b.readUInt16LE(8) };
-  if (b.length >= 30 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') {
-    const kind = b.toString('latin1', 12, 16);
-    if (kind === 'VP8X') return { width: 1 + b.readUIntLE(24, 3), height: 1 + b.readUIntLE(27, 3) };
-    if (kind === 'VP8 ') return { width: b.readUInt16LE(26) & 0x3fff, height: b.readUInt16LE(28) & 0x3fff };
-    if (kind === 'VP8L') {
-      const v = b.readUInt32LE(21);
-      return { width: 1 + (v & 0x3fff), height: 1 + ((v >> 14) & 0x3fff) };
-    }
-    return null;
-  }
-  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
-    let i = 2;
-    while (i + 9 < b.length) {
-      if (b[i] !== 0xff) {
-        i++;
-        continue;
-      }
-      const marker = b[i + 1];
-      // SOF0–SOF15，除去 DHT(C4)、JPG(C8)、DAC(CC)。
-      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
-        return { width: b.readUInt16BE(i + 7), height: b.readUInt16BE(i + 5) };
-      }
-      i += 2 + b.readUInt16BE(i + 2);
-    }
-  }
-  return null;
-}
-
-/**
- * 读一个属性值（双 / 单引号或无引号）。
- * @param {string} tag
- * @param {string} name
- * @returns {string | null}
- */
-function attr(tag, name) {
-  const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i'));
-  return m ? (m[1] ?? m[2] ?? m[3] ?? '') : null;
-}
-
-/**
- * 给开始标签加一个 class（已有则不重复）。
- * @param {string} tag
- * @param {string} cls
- * @returns {string}
- */
-function addClass(tag, cls) {
-  const cur = attr(tag, 'class');
-  if (cur === null) return tag.replace(/^<([a-z0-9:-]+)/i, `<$1 class="${cls}"`);
-  if (cur.split(/\s+/).includes(cls)) return tag;
-  return tag.replace(/(\sclass\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s>]+)/i, `$1"${`${cur} ${cls}`.trim()}"`);
-}
-
-/** @param {string} tag @returns {boolean} */
-function isGaiji(tag) {
-  const c = (attr(tag, 'class') ?? '').split(/\s+/);
-  return c.includes('gaiji') || c.includes('gaiji-line');
-}
-
-/**
- * 与 Fushi `_sharedInitImages` 同口径给大图加 class `block-img`（不包 wrapper、不改结构）：
- * - `<img>`：固有宽或高 > 256（读图片文件头）；
- * - `<svg>` 内含 `<image>`：`<image>` 的 width / height 属性，都不超过 256 时改取 viewBox 的宽高；
- *   同时照 Fushi 把 `preserveAspectRatio="none"` 改成 `xMidYMid meet`。
- * gaiji / gaiji-line 不动。返回改写后的文本与命中数。
- * @param {string} html
- * @param {string} dir 章节文件所在目录（解析相对 src）
- * @returns {{ html: string, images: number }}
- */
-export function markBlockImages(html, dir, bookRoot = dir) {
-  let images = 0;
-  let out = html.replace(/<img\b[^>]*>/gi, (tag) => {
-    if (isGaiji(tag)) return tag;
-    const src = attr(tag, 'src');
-    if (!src || /^[a-z][a-z0-9+.-]*:/i.test(src)) return tag;
-    let file;
-    try {
-      file = join(dir, decodeURIComponent(src.split(/[?#]/)[0]));
-    } catch {
-      return tag;
-    }
-    const rel = relative(bookRoot, file);
-    if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep) || !existsSync(file)) return tag;
-    const size = imageSize(readFileSync(file));
-    if (!size || (size.width <= 256 && size.height <= 256)) return tag;
-    images++;
-    return addClass(tag, 'block-img');
-  });
-  out = out.replace(/(<svg\b[^>]*>)([\s\S]*?<\/svg>)/gi, (whole, open, body) => {
-    const image = body.match(/<image\b[^>]*>/i)?.[0];
-    if (!image) return whole;
-    let tag = open;
-    if (attr(tag, 'preserveAspectRatio') === 'none') {
-      tag = tag.replace(/(\spreserveAspectRatio\s*=\s*)(["']?)none\2/i, '$1"xMidYMid meet"');
-    }
-    if (isGaiji(open)) return tag + body;
-    let w = Number.parseFloat(attr(image, 'width') ?? '') || 0;
-    let h = Number.parseFloat(attr(image, 'height') ?? '') || 0;
-    if (w <= 256 && h <= 256) {
-      const vb = (attr(open, 'viewBox') ?? '').trim().split(/[\s,]+/);
-      w = Number.parseFloat(vb[2] ?? '') || w;
-      h = Number.parseFloat(vb[3] ?? '') || h;
-    }
-    if (w > 256 || h > 256) {
-      images++;
-      tag = addClass(tag, 'block-img');
-    }
-    return tag + body;
-  });
-  return { html: out, images };
 }
