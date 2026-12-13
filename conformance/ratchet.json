@@ -24,6 +24,14 @@
       "pass": 6,
       "total": 6
     },
+    "armenian/hyphens": {
+      "pass": 6,
+      "total": 6
+    },
+    "armenian/line-break": {
+      "pass": 6,
+      "total": 6
+    },
     "bengali/line-break": {
       "pass": 6,
       "total": 6
@@ -203,6 +211,26 @@
     "dict-yomitan/styles-css": {
       "pass": 0,
       "total": 0
+    },
+    "ethiopic/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "georgian/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "greek/combining-marks": {
+      "pass": 3,
+      "total": 6
+    },
+    "greek/line-break": {
+      "pass": 3,
+      "total": 6
+    },
+    "greek/text-transform": {
+      "pass": 0,
+      "total": 6
     },
     "gujarati/line-break": {
       "pass": 6,

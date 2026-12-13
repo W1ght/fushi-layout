@@ -2,6 +2,9 @@
  * 每个文字一个字体栈：主字体 + 锁定的拉丁 / 汉字后备。不写通用族（serif 等），
  * 落到系统字体会被 extract.mjs 判失败。 */
 @font-face { font-family: "FL Noto Serif"; src: url("files/NotoSerif.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Armenian"; src: url("files/NotoSansArmenian.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Georgian"; src: url("files/NotoSansGeorgian.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Ethiopic"; src: url("files/NotoSansEthiopic.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Naskh Arabic"; src: url("files/NotoNaskhArabic.ttf"); font-weight: 400 700; }
 @font-face { font-family: "FL Noto Sans Thai"; src: url("files/NotoSansThai.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans JP"; src: url("files/NotoSansJP.ttf"); font-weight: 100 900; }
@@ -23,6 +26,10 @@
 :root {
   --fl-font-latin: "FL Noto Serif";
   --fl-font-cyrillic: "FL Noto Serif";
+  --fl-font-greek: "FL Noto Serif";
+  --fl-font-armenian: "FL Noto Sans Armenian", "FL Noto Serif";
+  --fl-font-georgian: "FL Noto Sans Georgian", "FL Noto Serif";
+  --fl-font-ethiopic: "FL Noto Sans Ethiopic", "FL Noto Serif";
   --fl-font-arabic: "FL Noto Naskh Arabic", "FL Noto Serif";
   --fl-font-thai: "FL Noto Sans Thai", "FL Noto Serif";
   --fl-font-japanese: "FL Noto Sans JP", "FL Noto Serif";
