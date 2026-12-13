@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ASCII 斜杠不断行与上下文连字符数字断点</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.narrow { width: 10em; overflow-wrap: break-word; }
+.tiny { width: 3em; }
+</style>
+</head>
+<body>
+<p class="narrow">and slash/separated/tokens/inside/column.</p>
+<p class="tiny">HK-2026</p>
+<p class="tiny">1-2026</p>
+<p class="tiny">-2026</p>
+<p class="tiny">$-2026</p>
+</body>
+</html>

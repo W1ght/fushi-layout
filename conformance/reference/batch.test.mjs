@@ -47,6 +47,16 @@ test('指定 --actual 时语料外输入是用法错误（退出码 2，在提�
   assert.match(res.stderr, /必须位于/);
 });
 
+test('并发度缺参或非法时在提取前退出', () => {
+  for (const values of [[], ['0'], ['-1'], ['1.5'], ['1e2'], ['4x'], ['9007199254740993']]) {
+    const res = spawnSync(process.execPath, [batchScript, '--concurrency', ...values], {
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 2, res.stderr);
+    assert.match(res.stderr, /--concurrency (缺参数|必须是正整数)/);
+  }
+});
+
 test('提取与比对都按完整 7 维组合 id：extract.mjs 收到全部维度，batch 不做 4 维去重', () => {
   const opt = parseArgs(['--actual', join(tmpdir(), 'actual')]);
   const args = buildBatchArgs(opt, join(tmpdir(), 'r.json'), false);
@@ -64,6 +74,7 @@ test('提取与比对都按完整 7 维组合 id：extract.mjs 收到全部维�
   };
   const ex = buildExtractArgs(v, opt);
   const flag = (name) => ex[ex.indexOf(name) + 1];
+  assert.equal(flag('--concurrency'), '1');
   assert.equal(flag('--viewport'), '390x844');
   assert.equal(flag('--dpr'), '3');
   assert.equal(flag('--font-size'), '20');
@@ -72,4 +83,10 @@ test('提取与比对都按完整 7 维组合 id：extract.mjs 收到全部维�
   assert.equal(flag('--theme'), 'dark');
   assert.equal(flag('--ui-scale'), '1');
   assert.deepEqual(ex.slice(-opt.inputs.length), opt.inputs);
+
+  const parallel = parseArgs(['--concurrency', '4', ...opt.inputs]);
+  const expected = [...ex];
+  expected[expected.indexOf('--concurrency') + 1] = '4';
+  assert.deepEqual(buildExtractArgs(v, parallel), expected);
+  assert.ok(!args.includes('--concurrency'));
 });

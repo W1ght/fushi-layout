@@ -5,7 +5,7 @@
 //   node crates/fl_engine/scripts/conformance.mjs --chrome <chrome-headless-shell>
 //        [--extractor conformance/reference/extract.mjs] [--reference conformance/out/reference]
 //        [--matrix-injection layer|style-element|none] [--hyphen-data <dir>]
-//        [--concurrency 1] [--skip-extract] [--results conformance/out/engine-results.json]
+//        [--concurrency 1] [--skip-extract] [--output-dir conformance/out] [--results <文件>]
 //
 // 用例分两组：
 //   语料      conformance/corpus 下的 smoke/ 与 features/：按用例的 <meta name="fl-features"> 计入 ratchet 格子，
@@ -23,11 +23,12 @@
 // 退出码：0 全部通过；1 有用例不一致（或引擎对该用例报错）；2 用法 / 前置条件错误。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { MATRIX_DEFAULTS, formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
+import { compareCase, outputPaths } from './conformance_output.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
@@ -51,12 +52,13 @@ function parseArgs(argv) {
   const opt = {
     chrome: null,
     extractor: join(repo, 'conformance', 'reference', 'extract.mjs'),
-    reference: join(repo, 'conformance', 'out', 'reference'),
+    reference: null,
+    outputDir: null,
     injection: 'layer',
     hyphenData: null,
     concurrency: '1',
     skipExtract: false,
-    results: join(repo, 'conformance', 'out', 'engine-results.json'),
+    results: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -68,6 +70,7 @@ function parseArgs(argv) {
     else if (a === '--hyphen-data') opt.hyphenData = resolve(next());
     else if (a === '--concurrency') opt.concurrency = next();
     else if (a === '--skip-extract') opt.skipExtract = true;
+    else if (a === '--output-dir') opt.outputDir = resolve(next());
     else if (a === '--results') opt.results = resolve(next());
     else fail(`未知参数 ${a}`);
   }
@@ -78,7 +81,7 @@ function parseArgs(argv) {
     const d = join(dirname(opt.chrome), 'hyphen-data');
     if (existsSync(d)) opt.hyphenData = d;
   }
-  return opt;
+  return { ...opt, ...outputPaths(join(repo, 'conformance', 'out'), opt) };
 }
 
 /** 列出 root 下（限 dirs 子目录）全部 .html，返回相对 root 的 POSIX 路径。 */
@@ -127,7 +130,7 @@ const groups = [
     inputs: SUITES.map((s) => join(corpus, s)),
     caseRootArgs: [],
     reference: opt.reference,
-    out: join(repo, 'conformance', 'out', 'engine'),
+    out: opt.engineDir,
   },
   {
     name: '引擎回归语料',
@@ -135,7 +138,7 @@ const groups = [
     inputs: [regressionRoot],
     caseRootArgs: ['--case-root', regressionRoot],
     reference: join(opt.reference, 'fl_engine-regression'),
-    out: join(repo, 'conformance', 'out', 'engine-regression'),
+    out: opt.regressionDir,
   },
 ];
 for (const g of groups) {
@@ -168,15 +171,15 @@ for (const v of VARIANTS) {
         '--out', act,
       ];
       if (opt.hyphenData) args.push('--hyphen-data', opt.hyphenData);
-      const e = run(engine, args, true);
-      let pass = false;
-      if (e.status !== 0) {
-        // 引擎对单个用例报错只记为该用例失败，不中止整轮对照。
-        writeFileSync(join(g.out, base, `${vid}.diff`), `引擎报错（退出码 ${e.status}）：\n${e.stderr}`);
-      } else {
-        const d = run(differ, ['diff', ref, act], true);
-        pass = d.status === 0;
-        if (!pass) writeFileSync(join(g.out, base, `${vid}.diff`), d.stdout + d.stderr);
+      let pass;
+      try {
+        pass = compareCase(
+          ref, act,
+          () => run(engine, args, true),
+          () => run(differ, ['diff', ref, act], true),
+        );
+      } catch (error) {
+        fail(`对照文件处理失败：${error.message}`);
       }
       results.push({ group: g.name, case: base, variant: vid, pass });
       console.log(`${pass ? 'PASS' : 'FAIL'} ${g === groups[1] ? 'regression/' : ''}${base} ${vid}`);
@@ -200,7 +203,7 @@ for (const v of VARIANTS) batchArgs.push('--variant', variantId(v));
 for (const s of SUITES) batchArgs.push('--scope', join(corpus, s));
 // 带上基线：结果里列出基线全部格子（未覆盖的为 0/0），可直接 ratchet check / bump。
 batchArgs.push('--baseline', join(repo, 'conformance', 'ratchet.json'));
-batchArgs.push('--ratchet-out', opt.results, '--report-out', join(dirname(opt.results), 'engine-batch-report.json'));
+batchArgs.push('--ratchet-out', opt.results, '--report-out', opt.report);
 const b = run(differ, batchArgs, true);
 if (b.status !== 0 && b.status !== 1) fail(`fl-conformance batch 失败（退出码 ${b.status}）：${b.stderr}`);
 

@@ -63,11 +63,11 @@ export function variantOf(viewport) {
   return formatVariantId({ ...MATRIX, vw, vh });
 }
 
-/** 正文字体优先，数学、符号与单色 emoji 在其后，最后是 popup.css 内嵌的图标字体。 */
+/** 正文字体优先，数学、符号、单色 emoji 与 CJK 扩展区（B–F/I）在其后，最后是 popup.css 内嵌的图标字体。 */
 const LOCKED_STACK =
   '"FL Noto Sans JP", "FL Noto Sans SC", "FL Noto Sans HK", "FL Noto Sans KR", ' +
   '"FL Noto Naskh Arabic", "FL Noto Sans Thai", "FL Noto Serif", ' +
-  '"FL Noto Sans Math", "FL Noto Sans Symbols 2", "FL Noto Emoji", "Hibiki Symbols"';
+  '"FL Noto Sans Math", "FL Noto Sans Symbols 2", "FL Noto Emoji", "FL Plangothic P1", "Hibiki Symbols"';
 
 /** 宿主替身样式：字体锁 + 动画归零。 */
 export const HOST_LOCK_CSS = [

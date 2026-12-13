@@ -14,14 +14,14 @@ use icu_properties::{
 };
 use icu_segmenter::{
     GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineBreakWordOption,
-    LineSegmenter,
+    LineSegmenter, WordSegmenter,
 };
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::{script, Direction as HbDirection, Feature, Language, Script, UnicodeBuffer};
 use unicode_bidi::{BidiInfo, Level};
 use unicode_ccc::{get_canonical_combining_class, CanonicalCombiningClass};
 
-use crate::fonts::{FontRegistry, LoadedFont};
+use crate::fonts::{FontRegistry, HanKerningFontData, HanPunctClass, LoadedFont};
 use crate::style::{Direction, LineBreak, TextTransform, WhiteSpace, WordBreak};
 use crate::vertical_orientation::{vertical_orientation, VerticalOrientation};
 
@@ -125,9 +125,32 @@ pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&
     }
 }
 
-/// 在整段收集完成后，按词首规则处理 `text-transform: capitalize`。
-pub fn capitalize_cluster(text: &str, prev_was_alnum: bool, lang: Option<&str>) -> String {
-    if prev_was_alnum {
+/// 按原文的 UTF-8 字节位置标记词界，避免大小写映射改变后续偏移。
+/// 行内文本沿用前一字符作为分词上下文。例如 `l<span>'été</span>` 的撇号在词内，
+/// 而 `l'<span>été</span>` 的后一个节点只看到前置引号，首字母会大写。
+pub(crate) fn capitalize_boundaries(text: &str, previous: Option<char>) -> BTreeSet<usize> {
+    let mut input = String::with_capacity(text.len() + 4);
+    if let Some(ch) = previous {
+        input.push(ch);
+    }
+    let prefix_len = input.len();
+    // Chromium 的词界规则把句点类（`.` `．`）和冒号类（`:` `：` `﹕`）当作分隔符，
+    // 区别于词内撇号、中点和小句点 U+FE52。分词副本里换成同字节长度的空白
+    // （单字节换 U+0020，三字节换 U+3000），保留组合标记、软连字符及原文的字节偏移。
+    input.extend(text.chars().map(|ch| match ch {
+        '.' | ':' => ' ',
+        '\u{FF0E}' | '\u{FF1A}' | '\u{FE55}' => '\u{3000}',
+        _ => ch,
+    }));
+    WordSegmenter::new_dictionary()
+        .segment_str(&input)
+        .filter_map(|boundary| boundary.checked_sub(prefix_len))
+        .collect()
+}
+
+/// 仅在词首转换字素簇中的首字符，其余字符保持原样。
+pub fn capitalize_cluster(text: &str, continues_word: bool, lang: Option<&str>) -> String {
+    if continues_word {
         return text.to_owned();
     }
     let mut chars = text.chars();
@@ -376,6 +399,14 @@ struct LbUnit {
 }
 
 impl LbUnit {
+    fn is_sa_mark(&self) -> bool {
+        self.raw_lb == UaxLb::ComplexContext
+            && matches!(
+                self.gc,
+                GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
+            )
+    }
+
     #[inline]
     fn is_ea_fwh(self) -> bool {
         is_east_asian_fwh(self.ea)
@@ -1028,7 +1059,60 @@ pub(crate) fn complex_break_tail(cluster: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{complex_break_tail, joins_initial_hyphen};
+    use super::{
+        capitalize_boundaries, capitalize_cluster, complex_break_tail, joins_initial_hyphen,
+        segment_graphemes,
+    };
+
+    #[test]
+    fn capitalize_follows_word_boundaries_in_the_original_text() {
+        let capitalize = |text: &str, previous: Option<char>| -> String {
+            let boundaries = capitalize_boundaries(text, previous);
+            segment_graphemes(text)
+                .iter()
+                .map(|slice| {
+                    capitalize_cluster(
+                        &slice.text,
+                        !boundaries.contains(&slice.byte_start),
+                        Some("fr"),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(capitalize("l'été d’hiver", None), "L'été D’hiver");
+        assert_eq!(capitalize("e.g. foo.bar a:b", None), "E.G. Foo.Bar A:B");
+        assert_eq!(
+            capitalize("a'b a’b a‘b a·b a_b", None),
+            "A'b A’b A‘b A·b A_b"
+        );
+        assert_eq!(
+            capitalize(
+                "ab\u{FF0E}cd ab\u{FF1A}cd ab\u{FE55}cd é\u{FF0E}\u{301}cole",
+                None
+            ),
+            "Ab\u{FF0E}Cd Ab\u{FF1A}Cd Ab\u{FE55}Cd É\u{FF0E}\u{301}Cole"
+        );
+        assert_eq!(
+            capitalize(
+                "a\u{FE52}b a\u{2024}b a\u{FF07}b a\u{FE13}b a\u{387}b",
+                None
+            ),
+            "A\u{FE52}b A\u{2024}b A\u{FF07}b A\u{FE13}b A\u{387}b"
+        );
+        assert_eq!(
+            capitalize("é.\u{301}cole a:b.c", None),
+            "É.\u{301}Cole A:B.C"
+        );
+        assert_eq!(capitalize("'ami' saint-malo", None), "'Ami' Saint-Malo");
+        assert_eq!(
+            capitalize("e\u{301}cole co\u{ad}de", None),
+            "E\u{301}cole Co\u{ad}de"
+        );
+        assert_eq!(capitalize("té doux", Some('é')), "té Doux");
+        assert_eq!(capitalize("été", Some('\'')), "Été");
+        assert_eq!(capitalize("'été", Some('l')), "'été");
+        assert_eq!(capitalize("ami", Some(' ')), "Ami");
+    }
 
     /// Chrome 160 `width: 0` 实测。
     #[test]
@@ -1057,12 +1141,175 @@ mod tests {
     }
 
     #[test]
+    fn break_all_keeps_only_the_last_of_consecutive_sa_marks_breakable() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+        let check = |parts: &[&str]| {
+            let text = parts.concat();
+            let expected: Vec<_> = parts
+                .iter()
+                .scan(0, |end, part| {
+                    *end += part.len();
+                    Some(*end)
+                })
+                .collect();
+            let breaks = line_break_opportunities_for_lang(
+                &text,
+                LineBreak::Auto,
+                WordBreak::BreakAll,
+                Some("my"),
+            );
+            assert_eq!(breaks.into_iter().collect::<Vec<_>>(), expected, "{text}");
+        };
+        // 同一元音单独使用、带 AA 元音和再带 asat 时，最后一个可断的附标不同。
+        check(&["တ", "ေ"]);
+        check(&["တေ", "ာ"]);
+        check(&["တော", "်"]);
+        check(&["ပေ", "ါ", "င်", "း"]);
+        check(&["ကျ", "ွ", "န", "်", "တော", "်"]);
+        check(&["မ", "ြ", "န", "်", "မ", "ာ"]);
+        check(&["န", "ေ", "ကေ", "ာ", "င်", "း"]);
+        // 同簇附标仍按原规则处理，隐形叠加符不单独移到行首。
+        check(&["กิ", "้"]);
+        check(&["က\u{1039}", "က"]);
+    }
+
+    #[test]
     fn complex_tail_never_splits_before_invisible_stacker() {
         assert_eq!(complex_break_tail("น้ำ"), Some("น้".len()));
         assert_eq!(complex_break_tail("ក្"), None);
         assert_eq!(complex_break_tail("ក\u{1039}"), None);
         assert_eq!(complex_break_tail("ก"), None);
         assert_eq!(complex_break_tail("é"), None);
+    }
+
+    #[test]
+    fn opentype_script_and_lang_tags_map_expected_values() {
+        use super::{opentype_lang_tag, opentype_script_tag, script, Tag};
+        assert_eq!(opentype_script_tag(script::LATIN), Tag::from_bytes(b"latn"));
+        assert_eq!(
+            opentype_script_tag(script::HIRAGANA),
+            Tag::from_bytes(b"kana")
+        );
+        assert_eq!(
+            opentype_script_tag(script::KATAKANA),
+            Tag::from_bytes(b"kana")
+        );
+        assert_eq!(opentype_script_tag(script::HAN), Tag::from_bytes(b"hani"));
+        assert_eq!(
+            opentype_script_tag(script::COMMON),
+            Tag::from_bytes(b"DFLT")
+        );
+        assert_eq!(opentype_lang_tag("ja"), Some(Tag::from_bytes(b"JAN ")));
+        assert_eq!(opentype_lang_tag("zh-CN"), Some(Tag::from_bytes(b"ZHS ")));
+        assert_eq!(opentype_lang_tag("zh-HK"), Some(Tag::from_bytes(b"ZHH ")));
+        assert_eq!(opentype_lang_tag("tr"), Some(Tag::from_bytes(b"TRK ")));
+        assert_eq!(opentype_lang_tag("en"), None);
+    }
+
+    #[test]
+    #[ignore = "需要本地锁定字体 conformance/fonts/files/NotoSansJP.ttf"]
+    fn variable_font_gpos_kern_preserves_fractional_variation_deltas() {
+        use super::{shape_run, Feature, FontRegistry, ShapeOptions, Tag};
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fonts/files/NotoSansJP.ttf");
+        let mut fonts = FontRegistry::new();
+        fonts
+            .load_file("FL Noto Sans JP", &font_path)
+            .expect("加载 NotoSansJP.ttf 失败");
+        let font = fonts.get("FL Noto Sans JP").expect("字体已注册");
+
+        // wght=400 相对默认轴 100 的 GPOS PairPos 含小数变化量（如 ce、e-）；
+        // 1000 px 下 1 设计单位 = 1.0 px，补回小数残差后不应全部是整数。
+        let base_opts = ShapeOptions {
+            font_size: 1000.0,
+            font_weight: 400,
+            rtl: false,
+            vertical: false,
+            lang: Some("ja"),
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            han_kerning: false,
+            prev_char: None,
+            next_char: None,
+            extra_features: &[],
+        };
+        let run_400 = shape_run("space-all", font, base_opts);
+        let has_fractional_400 = run_400
+            .glyphs
+            .iter()
+            .any(|g| (g.x_advance - g.x_advance.round()).abs() > 0.05);
+        assert!(
+            has_fractional_400,
+            "wght=400 下应保留 GPOS Device::Variation 的小数前进量：{:?}",
+            run_400
+                .glyphs
+                .iter()
+                .map(|g| g.x_advance)
+                .collect::<Vec<_>>()
+        );
+
+        // 显式关闭 kern=0 时不应再施加 GPOS 字距小数残差。
+        let no_kern = [Feature::new(Tag::from_bytes(b"kern"), 0, ..)];
+        let run_no_kern = shape_run(
+            "space-all",
+            font,
+            ShapeOptions {
+                extra_features: &no_kern,
+                ..base_opts
+            },
+        );
+        assert!(
+            run_no_kern
+                .glyphs
+                .iter()
+                .all(|g| (g.x_advance - g.x_advance.round()).abs() < 1e-6),
+            "kern=0 时不应包含 PairPos 小数残差"
+        );
+    }
+
+    #[test]
+    fn blink_ascii_fast_break_matches_chromium_rules() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+
+        let join = |s: &str, wb: WordBreak| -> String {
+            let breaks = line_break_opportunities_for_lang(s, LineBreak::Auto, wb, Some("en"));
+            let mut out = String::new();
+            let mut prev = 0;
+            for b in breaks {
+                if b > prev && b <= s.len() {
+                    if !out.is_empty() {
+                        out.push('|');
+                    }
+                    out.push_str(&s[prev..b]);
+                    prev = b;
+                }
+            }
+            out
+        };
+
+        // 字母/数字后的 `-` 与数字之间可断，前导或负号语境不断。
+        assert_eq!(join("HK-2026", WordBreak::Normal), "HK-|2026");
+        assert_eq!(join("a-2026", WordBreak::Normal), "a-|2026");
+        assert_eq!(join("1-2026", WordBreak::Normal), "1-|2026");
+        assert_eq!(join("-2026", WordBreak::Normal), "-2026");
+        assert_eq!(join("$-2026", WordBreak::Normal), "$-2026");
+        assert_eq!(join("(-2026)", WordBreak::Normal), "(-2026)");
+        assert_eq!(join("a -2026", WordBreak::Normal), "a |-2026");
+        assert_eq!(join("中-2026", WordBreak::Normal), "中-2026");
+
+        // `/` 后在常规与 keep-all 模式下不断行；break-all 仍可按字断行。
+        assert_eq!(
+            join("slash/separated/tokens", WordBreak::Normal),
+            "slash/separated/tokens"
+        );
+        assert_eq!(join("a/b/c", WordBreak::KeepAll), "a/b/c");
+        assert_eq!(join("a/b", WordBreak::BreakAll), "a/|b");
+
+        // FillAscii 常规兼容断点。
+        assert_eq!(join("well-known", WordBreak::Normal), "well-|known");
+        assert_eq!(join("a?b", WordBreak::Normal), "a?|b");
+        assert_eq!(join("](", WordBreak::Normal), "]|(");
+        assert_eq!(join("a(b", WordBreak::Normal), "a(b");
     }
 }
 
@@ -1082,6 +1329,58 @@ pub fn line_break_opportunities_for_lang(
         WhiteSpace::Normal,
         lang,
     )
+}
+
+/// 对齐 Blink `LazyLineBreakIterator::ShouldBreakFast` 与 `LineBreakData::FillAscii`：
+/// 可打印 ASCII 对（`0x21..=0x7F`）按 Blink 兼容性快表判定断点。
+/// 特别处理 `-` 后接数字（仅当 `-` 前一字符为 ASCII 字母或数字时允许断，如 `HK-2026`、
+/// `1-2026`；`-2026`、`$-2026`、`(-2026)`、`中-2026` 均不断）以及 `/` 后在常规模式下不断行。
+fn blink_ascii_fast_break(prev_prev: Option<char>, left: char, right: char) -> Option<bool> {
+    if !matches!(left, '!'..='\x7F') || !matches!(right, '!'..='\x7F') {
+        return None;
+    }
+    if left == '-' {
+        if right.is_ascii_digit() {
+            return Some(prev_prev.is_some_and(|c| c.is_ascii_alphanumeric()));
+        }
+        return Some(!matches!(
+            right,
+            '$' | '!' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}'
+        ));
+    }
+    if left == '?' {
+        return Some(!matches!(
+            right,
+            '!' | '"' | '\'' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}'
+        ));
+    }
+    if matches!(right, '(' | '<' | '[' | '{') {
+        return Some(!matches!(
+            left,
+            '$' | '\''
+                | '('
+                | '/'
+                | '0'..='9'
+                | '<'
+                | '@'
+                | 'A'..='Z'
+                | '['
+                | '^'..='`'
+                | 'a'..='z'
+                | '{'
+                | '\x7F'
+        ));
+    }
+    Some(false)
+}
+
+fn ascii_fast_break_at(text: &str, pos: usize) -> Option<bool> {
+    let before = text.get(..pos)?;
+    let after = text.get(pos..)?;
+    let left = before.chars().next_back()?;
+    let right = after.chars().next()?;
+    let prev_prev = before[..before.len() - left.len_utf8()].chars().next_back();
+    blink_ascii_fast_break(prev_prev, left, right)
 }
 
 /// 同 [`line_break_opportunities`]，并按 CSS Text 3 `white-space` 调整：`nowrap` 只保留文本末尾，
@@ -1136,19 +1435,40 @@ pub fn line_break_opportunities_with_white_space(
     for i in 1..units.len() {
         let left = units[i - 1];
         let right = units[i];
+        let pos = right.byte_start;
+        if let Some(fast_can_break) = ascii_fast_break_at(text, pos) {
+            if fast_can_break {
+                breaks.insert(pos);
+                continue;
+            }
+            if word_break != WordBreak::BreakAll {
+                breaks.remove(&pos);
+                continue;
+            }
+        }
+        // break-all 把 SA 重分类成 ID。连续附标有时分属多个字素簇（如缅文
+        // တေ + ာ်），只检查簇内末标量会多放断点。保留最后一个附标前的
+        // 候选位置，交给原有禁则和簇内规则决定，不能拆开前面的附标串。
+        if word_break == WordBreak::BreakAll
+            && left.raw_lb == UaxLb::ComplexContext
+            && right.is_sa_mark()
+            && units.get(i + 1).is_some_and(LbUnit::is_sa_mark)
+        {
+            breaks.remove(&pos);
+            continue;
+        }
         if word_break == WordBreak::KeepAll
             && left.raw_lb != UaxLb::ComplexContext
             && right.raw_lb != UaxLb::ComplexContext
             && is_letter_or_number(left.gc)
             && is_letter_or_number(right.gc)
         {
-            breaks.remove(&right.byte_start);
+            breaks.remove(&pos);
             continue;
         }
         if !boundary_needs_rule_override(&units, i, profile, word_break) {
             continue;
         }
-        let pos = units[i].byte_start;
         if allow_break_at(&units, i, profile, word_break) {
             breaks.insert(pos);
         } else {
@@ -1219,41 +1539,62 @@ pub struct ShapeOptions<'a> {
     pub extra_features: &'a [Feature],
 }
 
-/// CJK 标点挤压分类（对应 Blink `HanKerning::CharType` / CSS Text 4 `text-spacing-trim`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HanPunctType {
-    Other,
-    Open,
-    Close,
-    Dot,
-    Colon,
-}
-
-fn classify_han_punct(ch: char, font: &LoadedFont) -> HanPunctType {
-    let kind = match ch {
-        '「' | '『' | '（' | '〔' | '［' | '｛' | '〈' | '《' | '【' | '〝' | '‘' | '“' => {
-            HanPunctType::Open
+/// 按 Blink `SetHanKerning` 与 `HanKerning::GetCharType` 判定字符的标点挤压类别。
+fn classify_han_punct(ch: char, data: &HanKerningFontData) -> HanPunctClass {
+    match ch {
+        '‘' | '“' => {
+            if data.is_quote_fullwidth {
+                HanPunctClass::Open
+            } else {
+                HanPunctClass::OpenNarrow
+            }
         }
-        '」' | '』' | '）' | '〕' | '］' | '｝' | '〉' | '》' | '】' | '〞' | '〟' | '’' | '”' => {
-            HanPunctType::Close
+        '’' | '”' => {
+            if data.is_quote_fullwidth {
+                HanPunctClass::Close
+            } else {
+                HanPunctClass::CloseNarrow
+            }
         }
-        '、' | '。' | '，' | '．' => HanPunctType::Dot,
-        '：' | '；' => HanPunctType::Colon,
-        _ => return HanPunctType::Other,
-    };
-    // 仅对字体中真正为全宽字形的标点启用 CJK 挤压（避免拉丁字体比例弯引号被误挤）。
-    if font.is_fullwidth_char(ch) {
-        kind
-    } else {
-        HanPunctType::Other
+        '、' | '。' | '，' | '．' => data.type_for_dot,
+        '：' => data.type_for_colon,
+        '；' => data.type_for_semicolon,
+        '\u{3000}' | '\u{00B7}' | '\u{2027}' | '\u{30FB}' => HanPunctClass::Middle,
+        '「' | '『' | '（' | '〔' | '［' | '｛' | '〈' | '《' | '【' | '〝' | '｟' => {
+            HanPunctClass::Open
+        }
+        '」' | '』' | '）' | '〕' | '］' | '｝' | '〉' | '》' | '】' | '〞' | '〟' | '｠' => {
+            HanPunctClass::Close
+        }
+        _ => match maps::general_category().get(ch) {
+            icu_properties::GeneralCategory::OpenPunctuation => HanPunctClass::OpenNarrow,
+            icu_properties::GeneralCategory::ClosePunctuation => HanPunctClass::CloseNarrow,
+            _ => HanPunctClass::Other,
+        },
     }
 }
 
-fn is_close_dot_or_colon(t: HanPunctType) -> bool {
-    matches!(
-        t,
-        HanPunctType::Close | HanPunctType::Dot | HanPunctType::Colon
-    )
+/// Blink `HanKerning::ShouldKern`：开标点前接开/居中/闭/窄开标点时挤压自身。
+#[inline]
+fn should_kern_open(cur: HanPunctClass, prev: HanPunctClass) -> bool {
+    cur == HanPunctClass::Open
+        && matches!(
+            prev,
+            HanPunctClass::Open
+                | HanPunctClass::Middle
+                | HanPunctClass::Close
+                | HanPunctClass::OpenNarrow
+        )
+}
+
+/// Blink `HanKerning::ShouldKernLast`：闭标点后接闭/居中/窄闭标点时挤压自身。
+#[inline]
+fn should_kern_close(next: HanPunctClass, cur: HanPunctClass) -> bool {
+    cur == HanPunctClass::Close
+        && matches!(
+            next,
+            HanPunctClass::Close | HanPunctClass::Middle | HanPunctClass::CloseNarrow
+        )
 }
 
 /// 为行内 CJK 标点计算 Blink `HanKerning`（CSS Text 4 `text-spacing-trim: normal`）对应的
@@ -1262,12 +1603,17 @@ fn compute_han_kerning_features(
     text: &str,
     font: &LoadedFont,
     vertical: bool,
+    lang: Option<&str>,
     prev_char: Option<char>,
     next_char: Option<char>,
 ) -> Vec<Feature> {
-    let chars: Vec<(usize, usize, HanPunctType)> = text
+    let font_data = font.han_kerning_data(vertical, lang);
+    if !font_data.has_alternate_spacing {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, usize, HanPunctClass)> = text
         .char_indices()
-        .map(|(s, ch)| (s, s + ch.len_utf8(), classify_han_punct(ch, font)))
+        .map(|(s, ch)| (s, s + ch.len_utf8(), classify_han_punct(ch, &font_data)))
         .collect();
     if chars.is_empty() {
         return Vec::new();
@@ -1278,8 +1624,8 @@ fn compute_han_kerning_features(
     } else {
         Tag::from_bytes(b"halt")
     };
-    let prev_outer = prev_char.map_or(HanPunctType::Other, |c| classify_han_punct(c, font));
-    let next_outer = next_char.map_or(HanPunctType::Other, |c| classify_han_punct(c, font));
+    let prev_outer = prev_char.map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
+    let next_outer = next_char.map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
 
     let mut features: Vec<Feature> = Vec::new();
     for (i, &(bs, be, cur)) in chars.iter().enumerate() {
@@ -1289,12 +1635,7 @@ fn compute_han_kerning_features(
         } else {
             next_outer
         };
-        let should_trim = match cur {
-            HanPunctType::Open => prev_t != HanPunctType::Other,
-            HanPunctType::Close | HanPunctType::Dot => is_close_dot_or_colon(next_t),
-            HanPunctType::Colon | HanPunctType::Other => false,
-        };
-        if should_trim {
+        if should_kern_open(cur, prev_t) || should_kern_close(next_t, cur) {
             features.push(Feature::new(tag, 1, bs..be));
         }
     }
@@ -1318,6 +1659,15 @@ pub fn is_word_separator(ch: char) -> bool {
 
 /// 对一段同字体、同方向的连续文本执行 `rustybuzz` HarfBuzz 整形。
 pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> ShapedRun {
+    shape_with_script(None, text, font, opts)
+}
+
+pub(crate) fn shape_with_script(
+    script: Option<icu_properties::Script>,
+    text: &str,
+    font: &LoadedFont,
+    opts: ShapeOptions<'_>,
+) -> ShapedRun {
     let Some(face) = font.rustybuzz_face(opts.font_weight) else {
         return ShapedRun {
             font_family: font.family.clone(),
@@ -1327,7 +1677,7 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
     };
 
     let upem = f64::from(face.units_per_em()).max(1.0);
-    let scale = opts.font_size / upem;
+    let scale = crate::fonts::cached_font_size(opts.font_size) / upem;
 
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(text);
@@ -1342,12 +1692,14 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
         if let Ok(hb_lang) = Language::from_str(lang) {
             buffer.set_language(hb_lang);
         }
-        // 当分段仅含空格/标点（UAX #24 Common）时，结合文档语言设置默认脚本，
-        // 对齐 Blink ScriptRunIterator 使字体 `locl`（如 NotoSansKR `hang/KOR ` 空格）生效。
-        if text.chars().all(|c| !c.is_alphabetic()) {
-            if let Some(sc) = default_script_for_lang(lang) {
-                buffer.set_script(sc);
-            }
+    }
+    // 已知前文时优先沿用逻辑文字系统，仅在没有上下文时回退到文档语言。
+    if text.chars().all(|c| !c.is_alphabetic()) {
+        let contextual = script
+            .and_then(|sc| icu_properties::Script::enum_to_short_name_mapper().get(sc))
+            .and_then(|name| name.as_str().parse::<Script>().ok());
+        if let Some(sc) = contextual.or_else(|| opts.lang.and_then(default_script_for_lang)) {
+            buffer.set_script(sc);
         }
     }
 
@@ -1362,23 +1714,37 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
             text,
             font,
             opts.vertical,
+            opts.lang,
             opts.prev_char,
             opts.next_char,
         ));
     }
     features.extend_from_slice(opts.extra_features);
 
+    buffer.guess_segment_properties();
+    let shaped_script = buffer.script();
     let output = rustybuzz::shape(&face, &features, buffer);
     let infos = output.glyph_infos();
     let positions = output.glyph_positions();
+    let var_residuals = variable_font_advance_residuals(
+        &face,
+        infos,
+        shaped_script,
+        opts.lang,
+        opts.vertical,
+        &features,
+    );
 
     let mut glyphs: Vec<ShapedGlyph> = Vec::with_capacity(infos.len());
     let mut total_advance: f64 = 0.0;
 
-    for (info, pos) in infos.iter().zip(positions.iter()) {
+    for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
         let cluster_byte = info.cluster as usize;
-        let mut x_adv = f64::from(pos.x_advance) * scale;
-        let mut y_adv = f64::from(pos.y_advance) * scale;
+        let residual = var_residuals.get(idx).copied().unwrap_or(0.0);
+        let mut x_adv =
+            (f64::from(pos.x_advance) + if opts.vertical { 0.0 } else { residual }) * scale;
+        let mut y_adv =
+            (f64::from(pos.y_advance) - if opts.vertical { residual } else { 0.0 }) * scale;
         let x_off = f64::from(pos.x_offset) * scale;
         let y_off = f64::from(pos.y_offset) * scale;
 
@@ -1426,6 +1792,243 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
         total_advance,
         glyphs,
     }
+}
+
+/// 恢复可变字体在非默认轴坐标下的小数前进量残差（设计单位）。
+///
+/// `ttf-parser` 的 `HVAR`/`VVAR` 与 `rustybuzz` 的 `GPOS` `Device::Variation` 在缩放前将浮点增量
+/// 四舍五入为整数设计单位，而 Blink/HarfBuzz 在 16.16 定点像素尺度下保留小数增量。
+/// 此处逐字形补回 `exact - rounded` 残差，使 `x_advance` / `y_advance` 与 HarfBuzz 缩放精度一致。
+fn variable_font_advance_residuals(
+    face: &rustybuzz::Face<'_>,
+    infos: &[rustybuzz::GlyphInfo],
+    shaped_script: Script,
+    lang: Option<&str>,
+    vertical: bool,
+    features: &[Feature],
+) -> Vec<f64> {
+    if infos.is_empty() || !face.is_variable() || !face.has_non_default_variation_coordinates() {
+        return Vec::new();
+    }
+    let mut residuals = vec![0.0_f64; infos.len()];
+    add_gpos_kern_variation_residuals(
+        face,
+        infos,
+        shaped_script,
+        lang,
+        vertical,
+        features,
+        &mut residuals,
+    );
+    residuals
+}
+
+fn add_gpos_kern_variation_residuals(
+    face: &rustybuzz::Face<'_>,
+    infos: &[rustybuzz::GlyphInfo],
+    shaped_script: Script,
+    lang: Option<&str>,
+    vertical: bool,
+    features: &[Feature],
+    residuals: &mut [f64],
+) {
+    let kern_tag = if vertical {
+        Tag::from_bytes(b"vkrn")
+    } else {
+        Tag::from_bytes(b"kern")
+    };
+    if features.iter().any(|f| f.tag == kern_tag && f.value == 0) {
+        return;
+    }
+    let tables = face.tables();
+    let (Some(gpos), Some(gdef)) = (tables.gpos, tables.gdef) else {
+        return;
+    };
+    let lookup_indices = collect_gpos_feature_lookups(gpos, shaped_script, lang, kern_tag);
+    if lookup_indices.is_empty() {
+        return;
+    }
+    let coords = face.variation_coordinates();
+    for lookup_idx in lookup_indices {
+        if let Some(lookup) = gpos.lookups.get(lookup_idx) {
+            apply_pair_lookup_residuals(lookup, gdef, coords, infos, vertical, residuals);
+        }
+    }
+}
+
+fn apply_pair_lookup_residuals(
+    lookup: rustybuzz::ttf_parser::opentype_layout::Lookup<'_>,
+    gdef: rustybuzz::ttf_parser::gdef::Table<'_>,
+    coords: &[rustybuzz::ttf_parser::NormalizedCoordinate],
+    infos: &[rustybuzz::GlyphInfo],
+    vertical: bool,
+    residuals: &mut [f64],
+) {
+    use rustybuzz::ttf_parser::gpos::PositioningSubtable;
+    use rustybuzz::ttf_parser::GlyphId;
+
+    let mut i = 0;
+    while i < infos.len() {
+        if is_lookup_ignored_glyph(lookup.flags, gdef, GlyphId(infos[i].glyph_id as u16)) {
+            i += 1;
+            continue;
+        }
+        let Some(j) = ((i + 1)..infos.len()).find(|&k| {
+            !is_lookup_ignored_glyph(lookup.flags, gdef, GlyphId(infos[k].glyph_id as u16))
+        }) else {
+            break;
+        };
+        let g1 = GlyphId(infos[i].glyph_id as u16);
+        let g2 = GlyphId(infos[j].glyph_id as u16);
+        let matched = lookup
+            .subtables
+            .into_iter::<PositioningSubtable<'_>>()
+            .find_map(|sub| match sub {
+                PositioningSubtable::Pair(pair) => lookup_pair_adjustment(pair, g1, g2),
+                _ => None,
+            });
+        if let Some((v1, v2)) = matched {
+            residuals[i] += variation_device_advance_residual(&v1, gdef, coords, vertical);
+            residuals[j] += variation_device_advance_residual(&v2, gdef, coords, vertical);
+            // 对齐 HarfBuzz `PairSet::apply`：匹配后 `if (len2) pos++; buffer->idx = pos;`。
+            // 第二个值记录非空时第二个字形已被本对调整过，下一对从它之后开始；否则它作为下一对的首字形。
+            i = if is_empty_value_record(&v2) { j } else { j + 1 };
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn is_lookup_ignored_glyph(
+    flags: rustybuzz::ttf_parser::opentype_layout::LookupFlags,
+    gdef: rustybuzz::ttf_parser::gdef::Table<'_>,
+    gid: rustybuzz::ttf_parser::GlyphId,
+) -> bool {
+    use rustybuzz::ttf_parser::gdef::GlyphClass;
+    match gdef.glyph_class(gid) {
+        Some(GlyphClass::Mark) => flags.ignore_marks(),
+        Some(GlyphClass::Base) => flags.ignore_base_glyphs(),
+        Some(GlyphClass::Ligature) => flags.ignore_ligatures(),
+        _ => false,
+    }
+}
+
+fn variation_device_advance_residual(
+    rec: &rustybuzz::ttf_parser::gpos::ValueRecord<'_>,
+    gdef: rustybuzz::ttf_parser::gdef::Table<'_>,
+    coords: &[rustybuzz::ttf_parser::NormalizedCoordinate],
+    vertical: bool,
+) -> f64 {
+    use rustybuzz::ttf_parser::gpos::Device;
+    let dev = if vertical {
+        rec.y_advance_device
+    } else {
+        rec.x_advance_device
+    };
+    let Some(Device::Variation(var)) = dev else {
+        return 0.0;
+    };
+    gdef.glyph_variation_delta(var.outer_index, var.inner_index, coords)
+        .map_or(0.0, |v| f64::from(v) - f64::from(v.round()))
+}
+
+fn collect_gpos_feature_lookups(
+    gpos: rustybuzz::ttf_parser::opentype_layout::LayoutTable<'_>,
+    shaped_script: Script,
+    lang: Option<&str>,
+    feature_tag: Tag,
+) -> Vec<u16> {
+    let script_tag = opentype_script_tag(shaped_script);
+    let script = gpos
+        .scripts
+        .find(script_tag)
+        .or_else(|| gpos.scripts.find(Tag::from_bytes(b"DFLT")))
+        .or_else(|| gpos.scripts.find(Tag::from_bytes(b"dflt")))
+        .or_else(|| gpos.scripts.find(Tag::from_bytes(b"latn")));
+    let Some(script) = script else {
+        return Vec::new();
+    };
+    let lang_sys = lang
+        .and_then(opentype_lang_tag)
+        .and_then(|tag| script.languages.find(tag))
+        .or(script.default_language);
+    let Some(lang_sys) = lang_sys else {
+        return Vec::new();
+    };
+    let mut lookups = BTreeSet::new();
+    for feat_idx in lang_sys.feature_indices {
+        if let Some(feat) = gpos.features.get(feat_idx) {
+            if feat.tag == feature_tag {
+                for li in feat.lookup_indices {
+                    lookups.insert(li);
+                }
+            }
+        }
+    }
+    lookups.into_iter().collect()
+}
+
+fn lookup_pair_adjustment<'a>(
+    pair: rustybuzz::ttf_parser::gpos::PairAdjustment<'a>,
+    g1: rustybuzz::ttf_parser::GlyphId,
+    g2: rustybuzz::ttf_parser::GlyphId,
+) -> Option<(
+    rustybuzz::ttf_parser::gpos::ValueRecord<'a>,
+    rustybuzz::ttf_parser::gpos::ValueRecord<'a>,
+)> {
+    use rustybuzz::ttf_parser::gpos::PairAdjustment;
+    match pair {
+        PairAdjustment::Format1 { coverage, sets } => {
+            let cov_idx = coverage.get(g1)?;
+            sets.get(cov_idx)?.get(g2)
+        }
+        PairAdjustment::Format2 {
+            coverage,
+            classes,
+            matrix,
+        } => {
+            coverage.get(g1)?;
+            matrix.get((classes.0.get(g1), classes.1.get(g2)))
+        }
+    }
+}
+
+fn is_empty_value_record(rec: &rustybuzz::ttf_parser::gpos::ValueRecord<'_>) -> bool {
+    rec.x_placement == 0
+        && rec.y_placement == 0
+        && rec.x_advance == 0
+        && rec.y_advance == 0
+        && rec.x_placement_device.is_none()
+        && rec.y_placement_device.is_none()
+        && rec.x_advance_device.is_none()
+        && rec.y_advance_device.is_none()
+}
+
+fn opentype_script_tag(shaped_script: Script) -> Tag {
+    let bytes = shaped_script.tag().to_bytes();
+    match &bytes {
+        b"Hira" | b"Kana" => Tag::from_bytes(b"kana"),
+        b"Hani" => Tag::from_bytes(b"hani"),
+        b"Zyyy" | b"Zinh" | b"Zzzz" => Tag::from_bytes(b"DFLT"),
+        _ => Tag::from_bytes(&bytes.map(|b| b.to_ascii_lowercase())),
+    }
+}
+
+fn opentype_lang_tag(lang: &str) -> Option<Tag> {
+    let lower = lang.to_ascii_lowercase();
+    let tag = match lower.as_str() {
+        "ja" | "ja-jp" => b"JAN ",
+        "zh-hk" | "zh-mo" => b"ZHH ",
+        "zh-tw" => b"ZHT ",
+        "zh" | "zh-cn" | "zh-sg" => b"ZHS ",
+        "ko" | "ko-kr" => b"KOR ",
+        "tr" | "tr-tr" => b"TRK ",
+        "ar" => b"ARA ",
+        "th" => b"THA ",
+        "ru" => b"RUS ",
+        _ => return None,
+    };
+    Some(Tag::from_bytes(tag))
 }
 
 fn default_script_for_lang(lang: &str) -> Option<Script> {

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>横竖排着重号注解溢出与多行间距</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+p { margin: 0; }
+.mb { margin: 1em 0; }
+.over { text-emphasis: filled sesame; }
+.under { text-emphasis: filled circle; text-emphasis-position: under left; }
+.narrow { width: 4em; }
+.vert { writing-mode: vertical-rl; height: 4em; }
+</style>
+</head>
+<body>
+<p><span class="over">傍点</span></p>
+<p class="narrow"><span class="over">傍点強調傍点強調</span></p>
+<p class="narrow"><span class="under">傍点強調傍点強調</span></p>
+<p class="mb"><span class="over">上点</span>と<span class="under">下点</span></p>
+<div class="vert"><p><span class="over">傍点強調傍点強調</span></p></div>
+</body>
+</html>

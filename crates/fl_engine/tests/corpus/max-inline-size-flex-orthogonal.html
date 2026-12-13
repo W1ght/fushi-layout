@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>max-inline-size on flex, inline-block and orthogonal blocks</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; width: 300px; }
+.row { display: flex; width: 200px; }
+.row > div { flex: 1 1 0px; }
+.col { display: flex; flex-direction: column; width: 200px; }
+.ib { display: inline-block; }
+.vparent-def { writing-mode: vertical-rl; width: 200px; height: 120px; }
+.vparent-auto { writing-mode: vertical-rl; height: 120px; }
+.hchild { writing-mode: horizontal-tb; width: 250px; }
+.hparent-def { writing-mode: horizontal-tb; width: 200px; height: 160px; }
+.hparent-auto { writing-mode: horizontal-tb; width: 200px; }
+.vchild { writing-mode: vertical-rl; height: 200px; width: 40px; }
+</style>
+</head>
+<body>
+<div class="row"><div style="max-inline-size: 60px">a</div><div>b</div></div>
+<div class="row"><div style="max-inline-size: 25%">a</div><div>b</div></div>
+<div class="col"><div style="max-inline-size: 80px">a</div><div style="max-inline-size: 40%">b</div></div>
+<div style="width: 200px"><span class="ib" style="width: 150px; max-inline-size: 70px">a</span><span class="ib" style="max-inline-size: 40%">hello world long text here</span></div>
+<div class="vparent-def"><div class="hchild" style="max-inline-size: 50%">x</div><div class="hchild" style="max-inline-size: 70px">y</div></div>
+<div class="vparent-auto"><div class="hchild" style="max-inline-size: 50%">x</div><div class="hchild" style="max-inline-size: 70px">y</div></div>
+<div class="hparent-def"><div class="vchild" style="max-inline-size: 50%">x</div><div class="vchild" style="max-inline-size: 60px">y</div></div>
+<div class="hparent-auto"><div class="vchild" style="max-inline-size: 50%">x</div><div class="vchild" style="max-inline-size: 60px">y</div></div>
+</body>
+</html>

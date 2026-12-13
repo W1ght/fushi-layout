@@ -20,42 +20,59 @@
   // 内部记录对象都不带原型（`__proto__: null`），缺失的键不会落到可改写的 `Object.prototype`。
   // 初始化阶段（脚本运行前）的代码不受此限制。
   const {
-    Object, Array, String, Number, Boolean, Map, WeakMap, Proxy, Reflect, JSON, Math, Symbol,
-    Error, TypeError, Date, Int32Array, Uint8Array, RegExp, ArrayBuffer,
+    Object: intrinsicObject,
+    Array: intrinsicArray,
+    String: intrinsicString,
+    Number: intrinsicNumber,
+    Boolean: intrinsicBoolean,
+    Map: intrinsicMap,
+    WeakMap: intrinsicWeakMap,
+    Proxy: intrinsicProxy,
+    Reflect: intrinsicReflect,
+    JSON: intrinsicJSON,
+    Math: intrinsicMath,
+    Symbol: intrinsicSymbol,
+    Error: intrinsicError,
+    TypeError: intrinsicTypeError,
+    Date: intrinsicDate,
+    Int32Array: intrinsicInt32Array,
+    Uint8Array: intrinsicUint8Array,
+    RegExp: intrinsicRegExp,
+    ArrayBuffer: intrinsicArrayBuffer,
   } = global;
-  const reflectApply = Reflect.apply;
+  const reflectApply = intrinsicReflect.apply;
   const functionCall = Function.prototype.call;
   const functionBind = Function.prototype.bind;
   // `uncurry(Map.prototype.get)(m, k)` 等价于原始的 `m.get(k)`：绑定函数直接调用捕获的
   // `Function.prototype.call`，不再查找任何可改写的属性。
   const uncurry = (fn) => reflectApply(functionBind, functionCall, [fn]);
 
-  const objectDefineProperty = Object.defineProperty;
-  const objectSetPrototypeOf = Object.setPrototypeOf;
-  const objectHasOwn = Object.hasOwn;
-  const jsonParse = JSON.parse;
-  const mathMax = Math.max;
-  const mathImul = Math.imul;
-  const reflectGet = Reflect.get;
-  const reflectSet = Reflect.set;
-  const NativeMap = Map;
-  const NativeWeakMap = WeakMap;
-  const NativeProxy = Proxy;
-  const mapGet = uncurry(Map.prototype.get);
-  const mapSet = uncurry(Map.prototype.set);
-  const mapDelete = uncurry(Map.prototype.delete);
-  const mapForEach = uncurry(Map.prototype.forEach);
-  const weakMapGet = uncurry(WeakMap.prototype.get);
-  const weakMapSet = uncurry(WeakMap.prototype.set);
-  const arrayJoin = uncurry(Array.prototype.join);
-  const stringSlice = uncurry(String.prototype.slice);
-  const stringIndexOf = uncurry(String.prototype.indexOf);
-  const stringCharCodeAt = uncurry(String.prototype.charCodeAt);
-  const stringToLowerCase = uncurry(String.prototype.toLowerCase);
-  const stringToUpperCase = uncurry(String.prototype.toUpperCase);
-  const stringTrim = uncurry(String.prototype.trim);
-  const stringPadStart = uncurry(String.prototype.padStart);
-  const stringFromCharCode = String.fromCharCode;
+  const objectDefineProperty = intrinsicObject.defineProperty;
+  const objectSetPrototypeOf = intrinsicObject.setPrototypeOf;
+  const objectHasOwn = intrinsicObject.hasOwn;
+  const jsonParse = intrinsicJSON.parse;
+  const mathMax = intrinsicMath.max;
+  const mathImul = intrinsicMath.imul;
+  const reflectGet = intrinsicReflect.get;
+  const reflectSet = intrinsicReflect.set;
+  const NativeMap = intrinsicMap;
+  const NativeWeakMap = intrinsicWeakMap;
+  const NativeProxy = intrinsicProxy;
+  const mapGet = uncurry(intrinsicMap.prototype.get);
+  const mapSet = uncurry(intrinsicMap.prototype.set);
+  const mapDelete = uncurry(intrinsicMap.prototype.delete);
+  const mapForEach = uncurry(intrinsicMap.prototype.forEach);
+  const weakMapGet = uncurry(intrinsicWeakMap.prototype.get);
+  const weakMapSet = uncurry(intrinsicWeakMap.prototype.set);
+  const arrayJoin = uncurry(intrinsicArray.prototype.join);
+  const stringSlice = uncurry(intrinsicString.prototype.slice);
+  const stringIndexOf = uncurry(intrinsicString.prototype.indexOf);
+  const stringCharCodeAt = uncurry(intrinsicString.prototype.charCodeAt);
+  const stringToLowerCase = uncurry(intrinsicString.prototype.toLowerCase);
+  const stringToUpperCase = uncurry(intrinsicString.prototype.toUpperCase);
+  const stringTrim = uncurry(intrinsicString.prototype.trim);
+  const stringPadStart = uncurry(intrinsicString.prototype.padStart);
+  const stringFromCharCode = intrinsicString.fromCharCode;
 
   // 原生桥不带原型：读一个它没有的键不会走到脚本在 `Object.prototype` 上装的访问器（那会把
   // `native` 作为 `this` 交出去）。
@@ -99,7 +116,7 @@
   // 按 ASCII 空白切分（不经过正则与可改写的 `split`）。
   function splitTokens(raw) {
     const out = newList();
-    const s = String(raw);
+    const s = intrinsicString(raw);
     let start = -1;
     for (let i = 0; i <= s.length; i++) {
       const space = i === s.length || isAsciiSpace(stringCharCodeAt(s, i));
@@ -122,13 +139,13 @@
 
   // 把内部列表复制成交给脚本的普通数组。
   function toScriptArray(list) {
-    const out = new Array(list.length);
+    const out = new intrinsicArray(list.length);
     for (let i = 0; i < list.length; i++) out[i] = list[i];
     return out;
   }
 
-  const maxErrorChars = mathMax(0, Number(options.maxErrorChars) || 0);
-  const documentHandle = Number(options.documentHandle) || 0;
+  const maxErrorChars = mathMax(0, intrinsicNumber(options.maxErrorChars) || 0);
+  const documentHandle = intrinsicNumber(options.documentHandle) || 0;
   // 句柄 → 包装对象（同一节点始终是同一个包装）。
   const nodeCache = new NativeMap();
   // 包装对象 → 句柄：`idOf` 只认这里登记过的对象（不读脚本可伪造的 `_id`）。
@@ -169,10 +186,10 @@
     return out;
   }
 
-  class DOMException extends Error {
+  class DOMException extends intrinsicError {
     constructor(message, name) {
-      super(message === undefined ? '' : String(message));
-      this.name = name === undefined ? 'Error' : String(name);
+      super(message === undefined ? '' : intrinsicString(message));
+      this.name = name === undefined ? 'Error' : intrinsicString(name);
     }
   }
 
@@ -200,7 +217,7 @@
       const id = weakMapGet(wrapperIds, node);
       if (id !== undefined) return id;
     }
-    throw new TypeError((what || 'parameter') + " is not of type 'Node'.");
+    throw new intrinsicTypeError((what || 'parameter') + " is not of type 'Node'.");
   }
 
   // 原型方法 / 访问器的接收者校验（`Node.prototype.appendChild.call({ _id: 1 }, …)` 抛 TypeError）。
@@ -209,13 +226,13 @@
       const id = weakMapGet(wrapperIds, self);
       if (id !== undefined) return id;
     }
-    throw new TypeError('Illegal invocation');
+    throw new intrinsicTypeError('Illegal invocation');
   }
 
   function parseInlineStyleMap(raw) {
     const map = new NativeMap();
     if (!raw) return map;
-    const s = String(raw);
+    const s = intrinsicString(raw);
     let start = 0;
     for (let end = 0; end <= s.length; end++) {
       if (end < s.length && stringCharCodeAt(s, end) !== 59) continue; // ';'
@@ -247,7 +264,7 @@
         return native.getAttr(nodeId, 'style') || '';
       },
       set cssText(val) {
-        const s = val == null ? '' : stringTrim(String(val));
+        const s = val == null ? '' : stringTrim(intrinsicString(val));
         if (s) {
           native.setAttr(nodeId, 'style', s);
         } else {
@@ -256,12 +273,12 @@
       },
       getPropertyValue(name) {
         const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        return mapGet(map, stringToLowerCase(stringTrim(String(name)))) || '';
+        return mapGet(map, stringToLowerCase(stringTrim(intrinsicString(name)))) || '';
       },
       setProperty(name, value) {
-        const key = stringToLowerCase(stringTrim(String(name)));
+        const key = stringToLowerCase(stringTrim(intrinsicString(name)));
         const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        const s = value == null ? '' : stringTrim(String(value));
+        const s = value == null ? '' : stringTrim(intrinsicString(value));
         if (!s) {
           mapDelete(map, key);
         } else {
@@ -275,7 +292,7 @@
         }
       },
       removeProperty(name) {
-        const key = stringToLowerCase(stringTrim(String(name)));
+        const key = stringToLowerCase(stringTrim(intrinsicString(name)));
         const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
         const prev = mapGet(map, key) || '';
         mapDelete(map, key);
@@ -297,13 +314,13 @@
         if (typeof prop === 'symbol' || prop in obj) {
           return reflectGet(obj, prop, receiver);
         }
-        return reflectApply(getPropertyValue, obj, [camelToKebab(String(prop))]);
+        return reflectApply(getPropertyValue, obj, [camelToKebab(intrinsicString(prop))]);
       },
       set(obj, prop, value, receiver) {
         if (typeof prop === 'symbol' || prop in obj) {
           return reflectSet(obj, prop, value, receiver);
         }
-        reflectApply(setProperty, obj, [camelToKebab(String(prop)), value]);
+        reflectApply(setProperty, obj, [camelToKebab(intrinsicString(prop)), value]);
         return true;
       },
       has(obj, prop) {
@@ -315,7 +332,7 @@
 
   function createComputedStyleProxy(styleObj) {
     function getPropertyValue(name) {
-      const key = stringToLowerCase(stringTrim(String(name)));
+      const key = stringToLowerCase(stringTrim(intrinsicString(name)));
       return objectHasOwn(styleObj, key) ? styleObj[key] : '';
     }
     const target = { getPropertyValue };
@@ -325,7 +342,7 @@
         if (typeof prop === 'symbol' || prop in obj) {
           return reflectGet(obj, prop, receiver);
         }
-        return getPropertyValue(camelToKebab(String(prop)));
+        return getPropertyValue(camelToKebab(intrinsicString(prop)));
       },
     });
   }
@@ -337,19 +354,19 @@
         __proto__: null,
         get(_, prop) {
           if (typeof prop === 'symbol') return undefined;
-          const attr = 'data-' + camelToKebab(String(prop));
+          const attr = 'data-' + camelToKebab(intrinsicString(prop));
           const val = native.getAttr(nodeId, attr);
           return val === null ? undefined : val;
         },
         set(_, prop, value) {
           if (typeof prop === 'symbol') return false;
-          const attr = 'data-' + camelToKebab(String(prop));
-          native.setAttr(nodeId, attr, String(value));
+          const attr = 'data-' + camelToKebab(intrinsicString(prop));
+          native.setAttr(nodeId, attr, intrinsicString(value));
           return true;
         },
         deleteProperty(_, prop) {
           if (typeof prop === 'symbol') return false;
-          const attr = 'data-' + camelToKebab(String(prop));
+          const attr = 'data-' + camelToKebab(intrinsicString(prop));
           native.removeAttr(nodeId, attr);
           return true;
         },
@@ -364,7 +381,7 @@
           return keys;
         },
         getOwnPropertyDescriptor(_, prop) {
-          const attr = 'data-' + camelToKebab(String(prop));
+          const attr = 'data-' + camelToKebab(intrinsicString(prop));
           const val = native.getAttr(nodeId, attr);
           if (val === null) return undefined;
           return { __proto__: null, enumerable: true, configurable: true, value: val };
@@ -379,7 +396,7 @@
       const id = weakMapGet(tokenListIds, self);
       if (id !== undefined) return id;
     }
-    throw new TypeError('Illegal invocation');
+    throw new intrinsicTypeError('Illegal invocation');
   }
 
   function readTokens(id) {
@@ -402,13 +419,13 @@
       return index >= 0 && index < list.length ? list[index] : null;
     }
     contains(token) {
-      return listIndexOf(readTokens(tokenListId(this)), String(token)) >= 0;
+      return listIndexOf(readTokens(tokenListId(this)), intrinsicString(token)) >= 0;
     }
     add(...tokens) {
       const id = tokenListId(this);
       const list = readTokens(id);
       for (let i = 0; i < tokens.length; i++) {
-        const s = stringTrim(String(tokens[i]));
+        const s = stringTrim(intrinsicString(tokens[i]));
         if (s && listIndexOf(list, s) < 0) listPush(list, s);
       }
       saveTokens(id, list);
@@ -416,7 +433,7 @@
     remove(...tokens) {
       const id = tokenListId(this);
       const rm = newList();
-      for (let i = 0; i < tokens.length; i++) listPush(rm, stringTrim(String(tokens[i])));
+      for (let i = 0; i < tokens.length; i++) listPush(rm, stringTrim(intrinsicString(tokens[i])));
       const old = readTokens(id);
       const kept = newList();
       for (let i = 0; i < old.length; i++) {
@@ -425,7 +442,7 @@
       saveTokens(id, kept);
     }
     toggle(token, force) {
-      const s = stringTrim(String(token));
+      const s = stringTrim(intrinsicString(token));
       const has = this.contains(s);
       if (force === true) {
         this.add(s);
@@ -445,9 +462,9 @@
     replace(oldTok, newTok) {
       const id = tokenListId(this);
       const list = readTokens(id);
-      const idx = listIndexOf(list, String(oldTok));
+      const idx = listIndexOf(list, intrinsicString(oldTok));
       if (idx < 0) return false;
-      list[idx] = String(newTok);
+      list[idx] = intrinsicString(newTok);
       saveTokens(id, list);
       return true;
     }
@@ -459,10 +476,10 @@
   class Event {
     constructor(type, init) {
       const opts = init || {};
-      this.type = String(type);
-      this.bubbles = Boolean(opts.bubbles);
-      this.cancelable = Boolean(opts.cancelable);
-      this.composed = Boolean(opts.composed);
+      this.type = intrinsicString(type);
+      this.bubbles = intrinsicBoolean(opts.bubbles);
+      this.cancelable = intrinsicBoolean(opts.cancelable);
+      this.composed = intrinsicBoolean(opts.composed);
       this.defaultPrevented = false;
       this.target = null;
       this.currentTarget = null;
@@ -493,7 +510,7 @@
 
   function normalizeCapture(options) {
     if (typeof options === 'boolean') return options;
-    if (options && typeof options === 'object') return Boolean(options.capture);
+    if (options && typeof options === 'object') return intrinsicBoolean(options.capture);
     return false;
   }
 
@@ -581,7 +598,7 @@
     let text;
     try {
       // QuickJS 的 `stack` 只有调用帧、不含 "Name: message"，两者拼起来上报。
-      text = String(err);
+      text = intrinsicString(err);
       const stack = err !== null && typeof err === 'object' ? err.stack : undefined;
       if (typeof stack === 'string' && stack !== '') text += '\n' + stack;
     } catch (_) {
@@ -604,7 +621,7 @@
     addEventListener(type, fn, options) {
       if (!fn) return;
       const capture = normalizeCapture(options);
-      const once = Boolean(options && typeof options === 'object' && options.once);
+      const once = intrinsicBoolean(options && typeof options === 'object' && options.once);
       addListener(this, type, fn, capture, once);
     }
 
@@ -648,7 +665,7 @@
   // 本来就交给脚本，按下标赋值即可。
   function wrapIdList(json) {
     const ids = jsonParse(json);
-    const out = new Array(ids.length);
+    const out = new intrinsicArray(ids.length);
     for (let i = 0; i < ids.length; i++) out[i] = wrapNode(ids[i]);
     return out;
   }
@@ -704,7 +721,7 @@
       return native.getText(thisId(this));
     }
     set textContent(val) {
-      domResult(native.setText(thisId(this), val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : intrinsicString(val)));
     }
     get nodeValue() {
       const id = thisId(this);
@@ -714,7 +731,7 @@
     set nodeValue(val) {
       const id = thisId(this);
       if (this.nodeType === 3 || this.nodeType === 8) {
-        domResult(native.setText(id, val == null ? '' : String(val)));
+        domResult(native.setText(id, val == null ? '' : intrinsicString(val)));
       }
     }
     get isConnected() {
@@ -740,7 +757,7 @@
       return oldChild;
     }
     cloneNode(deep) {
-      return wrapNode(domResult(native.cloneNode(thisId(this), Boolean(deep))));
+      return wrapNode(domResult(native.cloneNode(thisId(this), intrinsicBoolean(deep))));
     }
     contains(other) {
       const id = thisId(this);
@@ -774,7 +791,7 @@
       return native.getText(thisId(this));
     }
     set data(val) {
-      domResult(native.setText(thisId(this), val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : intrinsicString(val)));
     }
     get length() {
       return native.getText(thisId(this)).length;
@@ -789,7 +806,7 @@
       return native.getText(thisId(this));
     }
     set data(val) {
-      domResult(native.setText(thisId(this), val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : intrinsicString(val)));
     }
   }
 
@@ -801,10 +818,10 @@
       return wrapIdList(native.getChildrenJson(thisId(this)));
     }
     querySelector(sel) {
-      return wrapNullable(native.queryOne(thisId(this), String(sel)));
+      return wrapNullable(native.queryOne(thisId(this), intrinsicString(sel)));
     }
     querySelectorAll(sel) {
-      return wrapIdList(native.queryAllJson(thisId(this), String(sel)));
+      return wrapIdList(native.queryAllJson(thisId(this), intrinsicString(sel)));
     }
   }
 
@@ -833,38 +850,38 @@
       return native.getAttr(thisId(this), 'id') || '';
     }
     set id(val) {
-      native.setAttr(thisId(this), 'id', String(val));
+      native.setAttr(thisId(this), 'id', intrinsicString(val));
     }
     get className() {
       return native.getAttr(thisId(this), 'class') || '';
     }
     set className(val) {
-      native.setAttr(thisId(this), 'class', String(val));
+      native.setAttr(thisId(this), 'class', intrinsicString(val));
     }
     get href() {
       return native.getAttr(thisId(this), 'href') || '';
     }
     set href(val) {
-      native.setAttr(thisId(this), 'href', String(val));
+      native.setAttr(thisId(this), 'href', intrinsicString(val));
     }
     get src() {
       return native.getAttr(thisId(this), 'src') || '';
     }
     set src(val) {
-      native.setAttr(thisId(this), 'src', String(val));
+      native.setAttr(thisId(this), 'src', intrinsicString(val));
     }
     get type() {
       return native.getAttr(thisId(this), 'type') || '';
     }
     set type(val) {
-      native.setAttr(thisId(this), 'type', String(val));
+      native.setAttr(thisId(this), 'type', intrinsicString(val));
     }
     get value() {
       const v = native.getAttr(thisId(this), 'value');
       return v === null ? '' : v;
     }
     set value(val) {
-      native.setAttr(thisId(this), 'value', String(val));
+      native.setAttr(thisId(this), 'value', intrinsicString(val));
     }
     get checked() {
       return native.hasAttr(thisId(this), 'checked');
@@ -886,7 +903,7 @@
       return native.getInnerHtml(thisId(this));
     }
     set innerHTML(val) {
-      domResult(native.setInnerHtml(thisId(this), val == null ? '' : String(val)));
+      domResult(native.setInnerHtml(thisId(this), val == null ? '' : intrinsicString(val)));
     }
     get outerHTML() {
       return native.getOuterHtml(thisId(this));
@@ -895,7 +912,7 @@
       return native.getText(thisId(this));
     }
     set text(val) {
-      domResult(native.setText(thisId(this), val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : intrinsicString(val)));
     }
     get children() {
       return wrapIdList(native.getChildrenJson(thisId(this)));
@@ -923,31 +940,31 @@
       return toScriptArray(list);
     }
     getAttribute(name) {
-      return native.getAttr(thisId(this), String(name));
+      return native.getAttr(thisId(this), intrinsicString(name));
     }
     setAttribute(name, value) {
-      native.setAttr(thisId(this), String(name), String(value));
+      native.setAttr(thisId(this), intrinsicString(name), intrinsicString(value));
     }
     removeAttribute(name) {
-      native.removeAttr(thisId(this), String(name));
+      native.removeAttr(thisId(this), intrinsicString(name));
     }
     hasAttribute(name) {
-      return native.hasAttr(thisId(this), String(name));
+      return native.hasAttr(thisId(this), intrinsicString(name));
     }
     querySelector(sel) {
-      return wrapNullable(native.queryOne(thisId(this), String(sel)));
+      return wrapNullable(native.queryOne(thisId(this), intrinsicString(sel)));
     }
     querySelectorAll(sel) {
-      return wrapIdList(native.queryAllJson(thisId(this), String(sel)));
+      return wrapIdList(native.queryAllJson(thisId(this), intrinsicString(sel)));
     }
     getElementsByTagName(tag) {
-      return wrapIdList(native.getByTagJson(thisId(this), String(tag)));
+      return wrapIdList(native.getByTagJson(thisId(this), intrinsicString(tag)));
     }
     getElementsByClassName(cls) {
-      return wrapIdList(native.getByClassJson(thisId(this), String(cls)));
+      return wrapIdList(native.getByClassJson(thisId(this), intrinsicString(cls)));
     }
     matches(sel) {
-      return native.matches(thisId(this), String(sel));
+      return native.matches(thisId(this), intrinsicString(sel));
     }
     webkitMatchesSelector(sel) {
       return this.matches(sel);
@@ -1024,37 +1041,37 @@
     }
     createElement(tag) {
       thisId(this);
-      return wrapNode(domResult(native.createElem(String(tag))));
+      return wrapNode(domResult(native.createElem(intrinsicString(tag))));
     }
     createElementNS(_, tag) {
       return this.createElement(tag);
     }
     createTextNode(text) {
       thisId(this);
-      return wrapNode(domResult(native.createText(String(text))));
+      return wrapNode(domResult(native.createText(intrinsicString(text))));
     }
     createComment(text) {
       thisId(this);
-      return wrapNode(domResult(native.createComment(String(text))));
+      return wrapNode(domResult(native.createComment(intrinsicString(text))));
     }
     createDocumentFragment() {
       thisId(this);
       return wrapNode(domResult(native.createFragment()));
     }
     getElementById(id) {
-      return wrapNullable(native.getById(thisId(this), String(id)));
+      return wrapNullable(native.getById(thisId(this), intrinsicString(id)));
     }
     getElementsByTagName(tag) {
-      return wrapIdList(native.getByTagJson(thisId(this), String(tag)));
+      return wrapIdList(native.getByTagJson(thisId(this), intrinsicString(tag)));
     }
     getElementsByClassName(cls) {
-      return wrapIdList(native.getByClassJson(thisId(this), String(cls)));
+      return wrapIdList(native.getByClassJson(thisId(this), intrinsicString(cls)));
     }
     querySelector(sel) {
-      return wrapNullable(native.queryOne(thisId(this), String(sel)));
+      return wrapNullable(native.queryOne(thisId(this), intrinsicString(sel)));
     }
     querySelectorAll(sel) {
-      return wrapIdList(native.queryAllJson(thisId(this), String(sel)));
+      return wrapIdList(native.queryAllJson(thisId(this), intrinsicString(sel)));
     }
   }
 
@@ -1104,7 +1121,7 @@
     },
     set href(val) {
       // 仅在宿主驱动的用户点击期间生效（Rust 侧判定协议与用户激活），否则静默忽略。
-      native.navigate(String(val));
+      native.navigate(intrinsicString(val));
     },
     protocol: 'about:',
     hostname: '',
@@ -1137,15 +1154,15 @@
   // 确定性 Date：QuickJS 没有宿主时钟 / 时区钩子，这里把全局 Date 包成「虚拟时钟 + 固定 UTC」：
   // 当前时间取 Rust 侧虚拟时钟（native.now），按本地时间解释的构造 / 解析 / 读写 / 格式化
   // 一律改走 UTC，结果与宿主机时区无关（不调用任何读宿主时区的原生实现）。
-  const NativeDate = Date;
+  const NativeDate = intrinsicDate;
   const nativeDateProto = NativeDate.prototype;
   const nativeUTC = NativeDate.UTC;
   const nativeGetTime = nativeDateProto.getTime;
   const nativeSetTime = nativeDateProto.setTime;
   const nativeSetUTCFullYear = nativeDateProto.setUTCFullYear;
   const nativeSetUTCHours = nativeDateProto.setUTCHours;
-  const reflectConstruct = Reflect.construct;
-  const mathFloor = Math.floor;
+  const reflectConstruct = intrinsicReflect.construct;
+  const mathFloor = intrinsicMath.floor;
   const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -1492,9 +1509,9 @@
   }
 
   function parseAsUtc(value) {
-    const str = String(value);
+    const str = intrinsicString(value);
     const n = str.length < 127 ? str.length : 127;
-    const sp = new Array(n + 1);
+    const sp = new intrinsicArray(n + 1);
     for (let i = 0; i < n; i++) {
       let c = str.charCodeAt(i);
       if (c > 255) c = c === 0x2212 ? 45 : 120;
@@ -1514,7 +1531,7 @@
   }
 
   function pad(n, width) {
-    return stringPadStart(String(n), width, '0');
+    return stringPadStart(intrinsicString(n), width, '0');
   }
 
   function timeValue(d) {
@@ -1561,7 +1578,7 @@
     } else if (args.length === 1) {
       const v = args[0];
       if (v instanceof NativeDate) t = timeValue(v);
-      else t = typeof v === 'string' ? parseAsUtc(v) : Number(v);
+      else t = typeof v === 'string' ? parseAsUtc(v) : intrinsicNumber(v);
     } else {
       t = reflectApply(nativeUTC, NativeDate, args);
     }
@@ -1578,8 +1595,8 @@
     });
   }
 
-  Object.defineProperty(FlDate, 'length', { value: 7, configurable: true });
-  Object.defineProperty(FlDate, 'prototype', { value: nativeDateProto, writable: false });
+  intrinsicObject.defineProperty(FlDate, 'length', { value: 7, configurable: true });
+  intrinsicObject.defineProperty(FlDate, 'prototype', { value: nativeDateProto, writable: false });
   defineHidden(nativeDateProto, 'constructor', FlDate);
   defineHidden(FlDate, 'UTC', nativeUTC);
   defineHidden(FlDate, 'parse', function parse(s) {
@@ -1627,8 +1644,8 @@
   global.Date = FlDate;
 
   // Math.random 使用固定种子的 mulberry32（种子来自 ScriptConfig::random_seed）。
-  let randomState = Number(options.randomSeed) >>> 0;
-  Math.random = function random() {
+  let randomState = intrinsicNumber(options.randomSeed) >>> 0;
+  intrinsicMath.random = function random() {
     randomState = (randomState + 0x6d2b79f5) >>> 0;
     let t = randomState;
     t = mathImul(t ^ (t >>> 15), t | 1);
@@ -1638,9 +1655,9 @@
 
   function scheduleCallback(fn, delayMs, repeat, extraArgs) {
     if (typeof fn !== 'function') return 0;
-    const delay = mathMax(0, Number(delayMs) || 0);
-    const id = native.scheduleTimer(delay, Boolean(repeat));
-    mapSet(timerCallbacks, id, { __proto__: null, fn, repeat: Boolean(repeat), args: extraArgs });
+    const delay = mathMax(0, intrinsicNumber(delayMs) || 0);
+    const id = native.scheduleTimer(delay, intrinsicBoolean(repeat));
+    mapSet(timerCallbacks, id, { __proto__: null, fn, repeat: intrinsicBoolean(repeat), args: extraArgs });
     return id;
   }
 
@@ -1648,23 +1665,23 @@
     return scheduleCallback(fn, delayMs, false, args);
   };
   global.clearTimeout = function (id) {
-    mapDelete(timerCallbacks, Number(id));
-    native.cancelTimer(Number(id));
+    mapDelete(timerCallbacks, intrinsicNumber(id));
+    native.cancelTimer(intrinsicNumber(id));
   };
   global.setInterval = function (fn, delayMs, ...args) {
-    const interval = mathMax(16, Number(delayMs) || 16);
+    const interval = mathMax(16, intrinsicNumber(delayMs) || 16);
     return scheduleCallback(fn, interval, true, args);
   };
   global.clearInterval = function (id) {
-    mapDelete(timerCallbacks, Number(id));
-    native.cancelTimer(Number(id));
+    mapDelete(timerCallbacks, intrinsicNumber(id));
+    native.cancelTimer(intrinsicNumber(id));
   };
   global.requestAnimationFrame = function (fn) {
     return scheduleCallback(fn, 16, false, []);
   };
   global.cancelAnimationFrame = function (id) {
-    mapDelete(timerCallbacks, Number(id));
-    native.cancelTimer(Number(id));
+    mapDelete(timerCallbacks, intrinsicNumber(id));
+    native.cancelTimer(intrinsicNumber(id));
   };
 
   // ---------- 调用栈不暴露垫片函数 ----------
@@ -1674,7 +1691,7 @@
   // CallSite 回调的唯一途径（引擎读的是上下文内部字段，不是属性），在任何词典脚本运行前删掉它；
   // 之后给 `Error.prepareStackTrace` 赋值只会建一个普通属性，引擎不再理会。
   // `Error.captureStackTrace` 保留：没有 prepareStackTrace 时它只写入字符串形式的 `stack`。
-  delete Error.prepareStackTrace;
+  delete intrinsicError.prepareStackTrace;
 
   // ---------- C 内建长循环防护 ----------
   // QuickJS 的中断回调只在 JS 轮询点被调用。下面这些 C 内建的循环不经过轮询点，而循环次数由脚本
@@ -1702,23 +1719,23 @@
   // - 字符串搜索的最坏代价（剩余长度 × 模式长度）超过 STRING_SEARCH_NATIVE_COST 时改用线性的 KMP；
   // - 其他单次耗时与数据量成正比、但数据量受 JS 堆上限约束的内建（字符串转换、类型化数组、JSON
   //   等）在调用前过一次检查点（native.checkpoint），超时后不必再等 QuickJS 的 1 万个轮询点。
-  const NativeObject = Object;
-  const NativeArray = Array;
-  const NativeInt32Array = Int32Array;
-  const NativeString = String;
-  const ArrayProto = Array.prototype;
+  const NativeObject = intrinsicObject;
+  const NativeArray = intrinsicArray;
+  const NativeInt32Array = intrinsicInt32Array;
+  const NativeString = intrinsicString;
+  const ArrayProto = intrinsicArray.prototype;
   const nativeArrayJoin = ArrayProto.join;
-  const arrayIsArray = Array.isArray;
-  const objectGetPrototypeOf = Object.getPrototypeOf;
-  const reflectHas = Reflect.has;
-  const reflectDeleteProperty = Reflect.deleteProperty;
-  const reflectDefineProperty = Reflect.defineProperty;
-  const reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
-  const symbolSpecies = Symbol.species;
-  const symbolSpreadable = Symbol.isConcatSpreadable;
-  const symbolSplit = Symbol.split;
-  const symbolReplace = Symbol.replace;
-  const symbolMatch = Symbol.match;
+  const arrayIsArray = intrinsicArray.isArray;
+  const objectGetPrototypeOf = intrinsicObject.getPrototypeOf;
+  const reflectHas = intrinsicReflect.has;
+  const reflectDeleteProperty = intrinsicReflect.deleteProperty;
+  const reflectDefineProperty = intrinsicReflect.defineProperty;
+  const reflectGetOwnPropertyDescriptor = intrinsicReflect.getOwnPropertyDescriptor;
+  const symbolSpecies = intrinsicSymbol.species;
+  const symbolSpreadable = intrinsicSymbol.isConcatSpreadable;
+  const symbolSplit = intrinsicSymbol.split;
+  const symbolReplace = intrinsicSymbol.replace;
+  const symbolMatch = intrinsicSymbol.match;
   const ARRAY_NATIVE_LIMIT = 1 << 20;
   const SORT_NATIVE_COST = 1 << 27;
   const STRING_SEARCH_NATIVE_COST = 1 << 24;
@@ -1773,14 +1790,14 @@
 
   function requireObjectCoercible(value, method) {
     if (value === null || value === undefined) {
-      throw new TypeError(method + ' called on null or undefined');
+      throw new intrinsicTypeError(method + ' called on null or undefined');
     }
   }
 
   function createDataPropertyOrThrow(target, key, value) {
     const desc = { __proto__: null, value, writable: true, enumerable: true, configurable: true };
     if (!reflectDefineProperty(target, key, desc)) {
-      throw new TypeError('Cannot define property ' + NativeString(key));
+      throw new intrinsicTypeError('Cannot define property ' + NativeString(key));
     }
   }
 
@@ -1792,7 +1809,7 @@
       if (C === null) C = undefined;
     }
     if (C === undefined) return new NativeArray(length);
-    if (typeof C !== 'function') throw new TypeError('species is not a constructor');
+    if (typeof C !== 'function') throw new intrinsicTypeError('species is not a constructor');
     return reflectConstruct(C, [length]);
   }
 
@@ -1859,7 +1876,7 @@
   function isConcatSpreadable(value) {
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
     const spreadable = value[symbolSpreadable];
-    if (spreadable !== undefined) return Boolean(spreadable);
+    if (spreadable !== undefined) return intrinsicBoolean(spreadable);
     return arrayIsArray(value);
   }
 
@@ -1884,17 +1901,17 @@
           const E = i < 0 ? O : items[i];
           if (isConcatSpreadable(E)) {
             const len = toLength(E.length);
-            if (n + len > MAX_SAFE_LENGTH) throw new TypeError('Array too long');
+            if (n + len > MAX_SAFE_LENGTH) throw new intrinsicTypeError('Array too long');
             for (let k = 0; k < len; k++, n++) {
               if (reflectHas(E, k)) createDataPropertyOrThrow(A, n, E[k]);
             }
           } else {
-            if (n >= MAX_SAFE_LENGTH) throw new TypeError('Array too long');
+            if (n >= MAX_SAFE_LENGTH) throw new intrinsicTypeError('Array too long');
             createDataPropertyOrThrow(A, n, E);
             n++;
           }
         }
-        if (!reflectSet(A, 'length', n)) throw new TypeError('Cannot set length');
+        if (!reflectSet(A, 'length', n)) throw new intrinsicTypeError('Cannot set length');
         return A;
       },
     }.concat;
@@ -1913,7 +1930,7 @@
           target, element, toLength(element.length), targetIndex, depth - 1, undefined, undefined
         );
       } else {
-        if (targetIndex >= MAX_SAFE_LENGTH) throw new TypeError('Array too long');
+        if (targetIndex >= MAX_SAFE_LENGTH) throw new intrinsicTypeError('Array too long');
         createDataPropertyOrThrow(target, targetIndex, element);
         targetIndex++;
       }
@@ -1948,7 +1965,7 @@
         requireObjectCoercible(this, 'Array.prototype.flatMap');
         const O = NativeObject(this);
         const sourceLen = toLength(O.length);
-        if (typeof mapper !== 'function') throw new TypeError('flatMap mapper is not a function');
+        if (typeof mapper !== 'function') throw new intrinsicTypeError('flatMap mapper is not a function');
         const A = arraySpeciesCreate(O, 0);
         flattenIntoArray(A, O, sourceLen, 0, 1, mapper, thisArg);
         return A;
@@ -1959,7 +1976,7 @@
 
   // 类型化数组：长度受 JS 堆上限约束（sort / toSorted 等在下面统一过检查点：单次调用的 C 循环
   // 不超过 O(n log n)，n 受堆上限约束）；join 每个元素都要转字符串，长数组改成 JS 循环。
-  const TypedArrayProto = objectGetPrototypeOf(Uint8Array.prototype);
+  const TypedArrayProto = objectGetPrototypeOf(intrinsicUint8Array.prototype);
   const typedArrayLength = reflectGetOwnPropertyDescriptor(TypedArrayProto, 'length').get;
 
   {
@@ -1982,9 +1999,9 @@
   }
 
   // ---- 字符串搜索 ----
-  const stringProto = String.prototype;
-  const regExpSourceGetter = reflectGetOwnPropertyDescriptor(RegExp.prototype, 'source').get;
-  const RegExpProto = RegExp.prototype;
+  const stringProto = intrinsicString.prototype;
+  const regExpSourceGetter = reflectGetOwnPropertyDescriptor(intrinsicRegExp.prototype, 'source').get;
+  const RegExpProto = intrinsicRegExp.prototype;
 
   function kmpTable(pat, reversed) {
     const m = pat.length;
@@ -2052,7 +2069,7 @@
   function isRegExpValue(value) {
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
     const matcher = value[symbolMatch];
-    if (matcher !== undefined) return Boolean(matcher);
+    if (matcher !== undefined) return intrinsicBoolean(matcher);
     if (value === RegExpProto) return false;
     try {
       reflectApply(regExpSourceGetter, value, []);
@@ -2086,7 +2103,7 @@
         requireObjectCoercible(this, 'String.prototype.includes');
         const S = `${this}`;
         if (isRegExpValue(searchString)) {
-          throw new TypeError('First argument to String.prototype.includes must not be a regular expression');
+          throw new intrinsicTypeError('First argument to String.prototype.includes must not be a regular expression');
         }
         const search = `${searchString}`;
         const start = clampPosition(position, S.length);
@@ -2208,7 +2225,7 @@
             const flags = searchValue.flags;
             requireObjectCoercible(flags, 'String.prototype.replaceAll');
             if (!reflectApply(nativeStringIncludes, `${flags}`, ['g'])) {
-              throw new TypeError('replaceAll must be called with a global RegExp');
+              throw new intrinsicTypeError('replaceAll must be called with a global RegExp');
             }
           }
           const replacer = searchValue[symbolReplace];
@@ -2307,13 +2324,13 @@
   ]) {
     checkpointed(TypedArrayProto, name);
   }
-  checkpointed(JSON, 'parse');
-  checkpointed(JSON, 'stringify');
-  checkpointed(Array, 'from');
+  checkpointed(intrinsicJSON, 'parse');
+  checkpointed(intrinsicJSON, 'stringify');
+  checkpointed(intrinsicArray, 'from');
   for (const name of ['keys', 'values', 'entries', 'assign', 'getOwnPropertyNames', 'fromEntries']) {
     checkpointed(NativeObject, name);
   }
-  if (typeof ArrayBuffer.prototype.slice === 'function') checkpointed(ArrayBuffer.prototype, 'slice');
+  if (typeof intrinsicArrayBuffer.prototype.slice === 'function') checkpointed(intrinsicArrayBuffer.prototype, 'slice');
 
   // 宿主入口：作为返回值交给 Rust 持有，不挂到全局。函数体只用初始化时捕获的原始实现，
   // 词典脚本改写 EventTarget.prototype 等只会影响它自己的监听器，不影响宿主点击的匹配结果
