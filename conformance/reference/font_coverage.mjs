@@ -181,7 +181,7 @@ export function splitFontFamilies(v) {
 
 // 不需要字形的码位：控制字符、默认可忽略字符（ZWJ / ZWNJ / 变体选择符 / 双向控制符等）、软连字符。
 const IGNORABLE =
-  /[\0-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFF8\u{1BCA0}-\u{1BCA3}\u{E0000}-\u{E0FFF}]/u;
+  /\u034F|[\uFE00-\uFE0F]|[\0-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0\uFFF0-\uFFF8\u{1BCA0}-\u{1BCA3}\u{E0000}-\u{E0FFF}]/u;
 
 /**
  * @param {Array<{ cmap: Set<number>, ranges: Array<[number, number]> | null }>} faces
@@ -241,7 +241,7 @@ export function findFontProblems(report, cov) {
       problems.add(`锁定字体「${fam}」没有以 @font-face 加载（status: ${faces.map((f) => f.status).join('/') || '未声明'}），会被当作本地字体名查找`);
     }
   }
-  return [...problems].sort();
+  return [...problems].sort((a, b) => a.localeCompare(b, 'en'));
 }
 
 // 在页面里执行（document.fonts.ready 之后）：收集每段会被渲染的文字及其计算后 font-family。

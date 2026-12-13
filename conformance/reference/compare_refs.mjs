@@ -20,7 +20,8 @@
 // 退出码：0 无未裁定分歧且两端齐全；1 有未裁定分歧或缺转储；2 用法错误或工具错误。
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { isEntryPoint } from './common.mjs';
@@ -92,6 +93,23 @@ function keyOf(rel) {
   return { caseId: `${parts.join('/')}.html`, variant };
 }
 
+// 构建工具从 Rust 安装目录解析，避免在当前工作目录或 PATH 中执行同名程序。
+/** @param {NodeJS.ProcessEnv} env @returns {string} */
+export function resolveCargo(env) {
+  if (env.CARGO) {
+    if (!isAbsolute(env.CARGO)) throw new Error('CARGO 必须是绝对路径');
+    return env.CARGO;
+  }
+  const home = env.CARGO_HOME || join(homedir(), '.cargo');
+  if (!isAbsolute(home)) throw new Error('CARGO_HOME 必须是绝对路径');
+  const win = process.platform === 'win32';
+  const candidates = [join(home, 'bin', win ? 'cargo.exe' : 'cargo')];
+  if (!win) candidates.push('/usr/local/bin/cargo', '/usr/bin/cargo', '/opt/homebrew/bin/cargo');
+  const cargo = candidates.find((path) => existsSync(path) && statSync(path).isFile());
+  if (!cargo) throw new Error('找不到 Cargo，请设置 CARGO 绝对路径或传入 --fl-bin');
+  return cargo;
+}
+
 /**
  * 找到（必要时构建）fl-conformance 可执行文件。
  * @param {string | undefined} flBin
@@ -99,7 +117,7 @@ function keyOf(rel) {
  */
 export function resolveFlBin(flBin) {
   if (flBin) return flBin;
-  const build = spawnSync('cargo', ['build', '-q', '-p', 'fl_conformance'], { cwd: repoRoot, encoding: 'utf8' });
+  const build = spawnSync(resolveCargo(process.env), ['build', '-q', '-p', 'fl_conformance'], { cwd: repoRoot, encoding: 'utf8' });
   if (build.status !== 0) {
     throw new Error(`构建 fl-conformance 失败（退出码 ${build.status}）：${build.stderr ?? build.error?.message ?? ''}`);
   }
@@ -146,7 +164,7 @@ export function compareReferenceDirs(cfg) {
   const rulings = loadRulings(bin, cfg.divergencesPath);
   const chromium = new Set(collectJsonRelPaths(cfg.chromiumDir));
   const webkit = new Set(collectJsonRelPaths(cfg.webkitDir));
-  const all = [...new Set([...chromium, ...webkit])].sort();
+  const all = [...new Set([...chromium, ...webkit])].sort((a, b) => a.localeCompare(b, 'en'));
 
   /** @type {DumpKey[]} */
   const identical = [];

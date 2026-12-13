@@ -46,7 +46,8 @@ use serde::Serialize;
 use crate::dom::{DomError, DomLimits, NodeId, ScriptDom};
 use crate::interrupt;
 
-const DOM_SHIM_JS: &str = include_str!("dom_shim.js");
+// 以函数表达式求值，初始化函数的名字不会写入词典脚本的全局作用域。
+const DOM_SHIM_JS: &str = concat!("(", include_str!("dom_shim.js"), "\n)");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
 /// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`），执行步预算按此粒度扣减。

@@ -107,6 +107,7 @@ test('findFontProblems：按 font-family 顺序找首个覆盖族', () => {
         { families: '"FL Latin", "FL CJK"', text: 'Ab 中文\n', where: 'p' },
         { families: '"FL CJK", "FL Latin"', text: 'ab中', where: 'q' },
         { families: '"FL Latin"', text: 'é‍️ ', where: 'r' },
+        { families: '"FL Latin"', text: '\u00AD\u034F\u3164\uFE00\uFE0F', where: 's' },
       ],
       faces: loaded,
       unknown: [],
