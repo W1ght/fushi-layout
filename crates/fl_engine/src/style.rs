@@ -38,6 +38,11 @@ pub enum WritingMode {
 }
 
 impl WritingMode {
+    /// 是否为竖排书写模式（`vertical-rl` 或 `vertical-lr`）。
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::VerticalRl | Self::VerticalLr)
+    }
+
     /// 块轴起、止边在物理边数组（上、右、下、左）中的下标。
     fn block_sides(self) -> (usize, usize) {
         match self {

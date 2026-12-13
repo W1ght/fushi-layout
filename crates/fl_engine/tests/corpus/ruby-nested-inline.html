@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>基文和注音内嵌套行内盒</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { font-family: var(--fl-font-japanese); margin:8px; }
+div { line-height: 2.5; }
+.vertical { writing-mode: vertical-rl; height: 12em; }
+.under { ruby-position: under; }
+</style>
+</head>
+<body>
+<div>前<ruby><span><span>漢</span></span><rt><span>かん</span></rt></ruby>後</div>
+<div><ruby>東<span>京</span><rt>とう<span>きょう</span></rt></ruby></div>
+<div><ruby class="under"><span>仮</span>名<rt><span>か</span>な</rt></ruby></div>
+<div><ruby><span>花</span><rt><span>hana</span></rt></ruby></div>
+<div><ruby>日<rt><span style="font-size: 75%">にち</span></rt></ruby></div>
+<div><ruby><span style="font-size: 75%">日</span><rt><span>にち</span></rt></ruby></div>
+<div><ruby><span style="font-size: 125%">花</span><rt>はな</rt></ruby></div>
+<div class="vertical">前<ruby><span>言</span><rt><span><span>げん</span></span></rt></ruby>後</div>
+<div class="vertical"><ruby class="under">東<span>京</span><rt>とう<span>きょう</span></rt></ruby></div>
+</body>
+</html>

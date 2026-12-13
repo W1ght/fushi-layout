@@ -3,13 +3,19 @@
  * 落到系统字体会被 extract.mjs 判失败。 */
 @font-face { font-family: "FL Noto Serif"; src: url("files/NotoSerif.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Naskh Arabic"; src: url("files/NotoNaskhArabic.ttf"); font-weight: 400 700; }
+@font-face { font-family: "FL Noto Sans Thai"; src: url("files/NotoSansThai.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Nastaliq Urdu"; src: url("files/NotoNastaliqUrdu.ttf"); font-weight: 400 700; }
 @font-face { font-family: "FL Noto Sans Hebrew"; src: url("files/NotoSansHebrew.ttf"); font-weight: 100 900; }
-@font-face { font-family: "FL Noto Sans Thai"; src: url("files/NotoSansThai.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans JP"; src: url("files/NotoSansJP.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans SC"; src: url("files/NotoSansSC.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans HK"; src: url("files/NotoSansHK.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans KR"; src: url("files/NotoSansKR.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Devanagari"; src: url("files/NotoSansDevanagari.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Bengali"; src: url("files/NotoSansBengali.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Tamil"; src: url("files/NotoSansTamil.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Telugu"; src: url("files/NotoSansTelugu.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Gujarati"; src: url("files/NotoSansGujarati.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Sinhala"; src: url("files/NotoSansSinhala.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans Math"; src: url("files/NotoSansMath.ttf"); }
 @font-face { font-family: "FL Noto Sans Symbols 2"; src: url("files/NotoSansSymbols2.ttf"); }
 @font-face { font-family: "FL Noto Emoji"; src: url("files/NotoEmoji.ttf"); font-weight: 300 700; }
@@ -20,12 +26,18 @@
   --fl-font-latin: "FL Noto Serif";
   --fl-font-cyrillic: "FL Noto Serif";
   --fl-font-arabic: "FL Noto Naskh Arabic", "FL Noto Serif";
+  --fl-font-thai: "FL Noto Sans Thai", "FL Noto Serif";
   --fl-font-hebrew: "FL Noto Sans Hebrew", "FL Noto Serif";
   --fl-font-persian-urdu: "FL Noto Nastaliq Urdu", "FL Noto Naskh Arabic", "FL Noto Serif";
-  --fl-font-thai: "FL Noto Sans Thai", "FL Noto Serif";
   --fl-font-japanese: "FL Noto Sans JP", "FL Noto Serif";
   --fl-font-han-simplified: "FL Noto Sans SC", "FL Noto Serif";
   --fl-font-han-traditional: "FL Noto Sans HK", "FL Noto Serif";
   --fl-font-hangul: "FL Noto Sans KR", "FL Noto Sans JP", "FL Noto Serif";
+  --fl-font-devanagari: "FL Noto Sans Devanagari", "FL Noto Serif";
+  --fl-font-bengali: "FL Noto Sans Bengali", "FL Noto Serif";
+  --fl-font-tamil: "FL Noto Sans Tamil", "FL Noto Serif";
+  --fl-font-telugu: "FL Noto Sans Telugu", "FL Noto Serif";
+  --fl-font-gujarati: "FL Noto Sans Gujarati", "FL Noto Serif";
+  --fl-font-sinhala: "FL Noto Sans Sinhala", "FL Noto Serif";
   --fl-font-ahem: "FL Ahem";
 }

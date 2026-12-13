@@ -48,9 +48,10 @@ pub fn distribute_ruby_space_around(
     }
 
     // 首尾各 0.5 份 + 每个内部间隔 1.0 份 = num_gaps + 1 份。
+    // 对齐 Blink `LayoutUnit` 整除：首尾内缩向零截断到 1/64 px 网格。
     let total_units = (num_gaps as f64) + 1.0;
     let gap = extra / total_units;
-    let inset = gap / 2.0;
+    let inset = ((gap * 0.5) * 64.0).trunc() / 64.0;
 
     let mut out = natural_advances.to_vec();
     out[0] += inset;
@@ -70,7 +71,7 @@ pub fn compute_ruby_overhang(
     can_overhang_start: bool,
     can_overhang_end: bool,
 ) -> (f64, f64) {
-    let limit = base_inset.max(0.0).min(rt_font_size / 2.0);
+    let limit = (base_inset.max(0.0).min(rt_font_size / 2.0) * 64.0).trunc() / 64.0;
     let start = if can_overhang_start { limit } else { 0.0 };
     let end = if can_overhang_end { limit } else { 0.0 };
     (start, end)
@@ -269,6 +270,28 @@ mod tests {
         assert_eq!(select(&[14.0, 10.0], 11.0), (10.0, 1.0));
         assert_eq!(select(&[22.0, 16.0, 9.0], 11.0), (9.0, 1.0));
         assert_eq!(select(&[22.0, 18.0, 16.0, 14.0], 11.0), (22.0, 0.5));
+    }
+
+    #[test]
+    fn space_around_truncates_inset_and_overhang_to_layout_unit() {
+        // 奇数 1/64 px 余量（35/64 px）：对称首尾 inset 各向零截断为 17/64 px，
+        // 单字符基文总宽为 16 + 34/64 = 16.53125（对齐 Blink LayoutUnit 整数除以 2）。
+        let col_size = 16.0 + 35.0 / 64.0;
+        let (advs, inset) = distribute_ruby_space_around(&["典"], &[16.0], col_size);
+        assert_eq!(inset, 17.0 / 64.0);
+        assert_eq!(advs, vec![16.0 + 34.0 / 64.0]);
+
+        // 偶数 1/64 px 余量（412/64 px）：对称 inset 各为 206/64 px，单字符总宽精确等于列宽。
+        let even_col = 16.0 + 412.0 / 64.0;
+        let (even_advs, even_inset) = distribute_ruby_space_around(&["声"], &[16.0], even_col);
+        assert_eq!(even_inset, 206.0 / 64.0);
+        assert_eq!(even_advs, vec![even_col]);
+
+        // 探出量上限亦向零截断至 1/64 px 网格。
+        let (s, e) = compute_ruby_overhang(17.0 / 64.0, 8.0, true, false);
+        assert_eq!((s, e), (17.0 / 64.0, 0.0));
+        let (s2, e2) = compute_ruby_overhang(5.0, 7.0, true, true);
+        assert_eq!((s2, e2), (3.5, 3.5));
     }
 
     fn stub_metrics(line_height_normal: f64) -> FontMetrics {

@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Vertical-lr block flow, line progression, max-inline-size, emphasis, ruby, and orthogonal child</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); writing-mode: vertical-lr; height: 240px; }
+p { margin: 0 10px 0 6px; }
+.odd-lh { line-height: 29px; }
+.max-px { max-inline-size: 100px; }
+.max-pct { max-inline-size: 50%; }
+.emph-r { text-emphasis: filled dot; text-emphasis-position: over right; line-height: 1.2; height: 6em; }
+.emph-l { text-emphasis: filled dot; text-emphasis-position: under left; line-height: 1.2; height: 6em; }
+.ruby-over { height: 8em; }
+.ruby-under { height: 8em; ruby-position: under; }
+.horiz { writing-mode: horizontal-tb; max-inline-size: 120px; border: 1px solid #000; }
+</style>
+</head>
+<body>
+<p class="odd-lh">縦書き左から右へ進む行の配置テスト。</p>
+<p class="max-px">最大行内寸法百ピクセルで折り返す段落。</p>
+<p class="max-pct">五十パーセント制限の段落テスト。</p>
+<p class="emph-r">右側傍点のある二列以上の縦書き文章です。</p>
+<p class="emph-l">左側傍点のある二列以上の縦書き文章です。</p>
+<p class="ruby-over"><ruby>漢字<rt>かんじ</rt></ruby>と上側ルビ</p>
+<p class="ruby-under"><ruby>漢字<rt>かんじ</rt></ruby>と下側ルビ</p>
+<div class="horiz">横書き正交子要素の折り返しテスト</div>
+</body>
+</html>

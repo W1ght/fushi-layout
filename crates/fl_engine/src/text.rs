@@ -399,6 +399,14 @@ struct LbUnit {
 }
 
 impl LbUnit {
+    fn is_sa_mark(&self) -> bool {
+        self.raw_lb == UaxLb::ComplexContext
+            && matches!(
+                self.gc,
+                GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
+            )
+    }
+
     #[inline]
     fn is_ea_fwh(self) -> bool {
         is_east_asian_fwh(self.ea)
@@ -1133,6 +1141,39 @@ mod tests {
     }
 
     #[test]
+    fn break_all_keeps_only_the_last_of_consecutive_sa_marks_breakable() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+        let check = |parts: &[&str]| {
+            let text = parts.concat();
+            let expected: Vec<_> = parts
+                .iter()
+                .scan(0, |end, part| {
+                    *end += part.len();
+                    Some(*end)
+                })
+                .collect();
+            let breaks = line_break_opportunities_for_lang(
+                &text,
+                LineBreak::Auto,
+                WordBreak::BreakAll,
+                Some("my"),
+            );
+            assert_eq!(breaks.into_iter().collect::<Vec<_>>(), expected, "{text}");
+        };
+        // 同一元音单独使用、带 AA 元音和再带 asat 时，最后一个可断的附标不同。
+        check(&["တ", "ေ"]);
+        check(&["တေ", "ာ"]);
+        check(&["တော", "်"]);
+        check(&["ပေ", "ါ", "င်", "း"]);
+        check(&["ကျ", "ွ", "န", "်", "တော", "်"]);
+        check(&["မ", "ြ", "န", "်", "မ", "ာ"]);
+        check(&["န", "ေ", "ကေ", "ာ", "င်", "း"]);
+        // 同簇附标仍按原规则处理，隐形叠加符不单独移到行首。
+        check(&["กิ", "้"]);
+        check(&["က\u{1039}", "က"]);
+    }
+
+    #[test]
     fn complex_tail_never_splits_before_invisible_stacker() {
         assert_eq!(complex_break_tail("น้ำ"), Some("น้".len()));
         assert_eq!(complex_break_tail("ក្"), None);
@@ -1404,6 +1445,17 @@ pub fn line_break_opportunities_with_white_space(
                 breaks.remove(&pos);
                 continue;
             }
+        }
+        // break-all 把 SA 重分类成 ID。连续附标有时分属多个字素簇（如缅文
+        // တေ + ာ်），只检查簇内末标量会多放断点。保留最后一个附标前的
+        // 候选位置，交给原有禁则和簇内规则决定，不能拆开前面的附标串。
+        if word_break == WordBreak::BreakAll
+            && left.raw_lb == UaxLb::ComplexContext
+            && right.is_sa_mark()
+            && units.get(i + 1).is_some_and(LbUnit::is_sa_mark)
+        {
+            breaks.remove(&pos);
+            continue;
         }
         if word_break == WordBreak::KeepAll
             && left.raw_lb != UaxLb::ComplexContext

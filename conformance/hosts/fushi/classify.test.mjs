@@ -1,17 +1,71 @@
 // node --test conformance/hosts/fushi/classify.test.mjs
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { ancestorsOf, attribute, contentDiff, contentRoots, findCause } from './classify.mjs';
-import { assertReferencesFound, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
-import { safeToken, scCssToken } from './report.mjs';
+import { assertReferencesFound, hasNestedAnchorSplit, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
+import { safeToken, scCssToken, writeReport } from './report.mjs';
 import { trackedLocation } from './run.mjs';
 import { variantOf } from './snapshot.mjs';
 
 const rect = (/** @type {number} */ x, /** @type {number} */ y, /** @type {number} */ w, /** @type {number} */ h) => ({ x, y, width: w, height: h });
+
+test('嵌套链接重解析后紧跟外层链接，允许中间隔着行内元素', () => {
+  const a = { tag: 'a' };
+  const nested = { tag: 'a', children: [a] };
+  const pair = { tag: 'p', children: [a, a] };
+  assert.equal(hasNestedAnchorSplit({ tag: 'p', children: [nested] }, pair), true);
+  const live = { tag: 'p', children: [{ tag: 'a', children: [{ tag: 'span', children: [a] }] }, a] };
+  const snapshot = { tag: 'p', children: [{ tag: 'a', children: [{ tag: 'span' }] }, a, a] };
+  assert.equal(hasNestedAnchorSplit(live, snapshot), true);
+  assert.equal(hasNestedAnchorSplit(live, live), false);
+  assert.equal(hasNestedAnchorSplit(live, pair), false);
+  // em 等格式化元素可能被解析器重建，多出节点时不能按前序推断对应关系。
+  const em = { tag: 'em', children: [a] };
+  assert.equal(hasNestedAnchorSplit(
+    { tag: 'p', children: [{ tag: 'a', children: [em] }] },
+    { tag: 'p', children: [{ tag: 'a', children: [{ tag: 'em' }] }, em] },
+  ), false);
+});
+
+test('标签替换、无关节点移动及 SVG 链接都不归因于嵌套链接拆分', () => {
+  const a = { tag: 'a' };
+  const nested = { tag: 'a', children: [a] };
+  const live = { tag: 'p', children: [nested] };
+  assert.equal(hasNestedAnchorSplit(live, { tag: 'p', children: [a, { tag: 'i' }] }), false);
+  assert.equal(hasNestedAnchorSplit(
+    { tag: 'p', children: [nested, { tag: 'i' }] },
+    { tag: 'p', children: [a, { tag: 'a', children: [{ tag: 'i' }] }] },
+  ), false);
+  assert.equal(hasNestedAnchorSplit({ tag: 'svg', children: [nested] }, { tag: 'svg', children: [a, a] }), false);
+});
+
+test('宿主报告只汇总失真用例的链接拆分证据，旧结果计入未确认', (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'fl-anchor-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const reportOut = join(work, 'report.md');
+  mkdirSync(join(work, 'export'));
+  mkdirSync(join(work, 'features', 'popup'), { recursive: true });
+  writeFileSync(join(work, 'export', 'dictionaries.local.json'), JSON.stringify({ dictionaries: [] }));
+  const rows = [true, false, undefined, undefined, undefined].map((nestedAnchorSplit, i) => {
+    const id = `private-synthetic-${i}`;
+    const stable = { nestedAnchors: i === 3 ? 0 : 1 };
+    writeFileSync(join(work, 'features', 'popup', `${id}.json`), JSON.stringify({ stable }));
+    return {
+      id, host: 'popup', snapshot: true, reference: true, pass: true,
+      fidelity: i === 4 ? 'exact' : 'mismatch', fidelityKinds: { box_rect: 1 }, nestedAnchorSplit,
+    };
+  });
+  writeFileSync(join(work, 'results.local.json'), JSON.stringify(rows));
+  writeReport({ work, reportOut });
+  const report = readFileSync(reportOut, 'utf8');
+  assert.match(report, /其中 3\/4 个含嵌套.*，1 个观察到.*，另 2 个未确认/);
+  assert.doesNotMatch(report, /private-synthetic/);
+});
 
 test('ancestorsOf 由近到远列出祖先，含根', () => {
   assert.deepEqual(ancestorsOf('1/0/3'), ['1/0', '1', '']);
