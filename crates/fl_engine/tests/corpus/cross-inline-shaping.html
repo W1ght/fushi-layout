@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>跨行内元素边界保留字距调整与阿拉伯文连写</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.u { text-decoration: underline; }
+.hl { color: #1d4e89; }
+.bold { font-weight: 700; }
+.ar { direction: rtl; font-family: var(--fl-font-arabic); }
+</style>
+</head>
+<body>
+<p><span class="u">gjpqy</span>. <span class="hl">over</span>. <u>A</u>V <span><span>A</span></span>V</p>
+<p><span class="bold">gjpqy</span>. <span style="letter-spacing: 1px">over</span>.</p>
+<p class="ar" lang="ar">م<span class="hl">رح</span>با بالعالم.</p>
+</body>
+</html>

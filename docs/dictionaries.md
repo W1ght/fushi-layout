@@ -35,7 +35,7 @@ MDX 条目自带 `<script>` 是常态（例：OALDPE 的中文翻译开关与设
 
 fushi-layout 的做法（2026-12-11 拍板）：**内嵌 JS 引擎 + 词典用 DOM 子集**，查词弹窗彻底不用 WebView。
 
-- JS 引擎候选：Boa（纯 Rust）或 QuickJS（经 rquickjs）。按「jQuery 与抽样词典脚本能否跑通 + 启动 / 内存开销」实测选型。
+- JS 引擎：QuickJS（经 rquickjs）。Boa 与 QuickJS 按「jQuery 与抽样词典脚本能否跑通 + 启动 / 内存开销 + 沙箱能力」实测后，2026-12-11 在 #18 裁定选 QuickJS，依据见 [script-engine.md](script-engine.md)。
 - DOM 子集：以「跑通 jQuery + 抽样词典脚本」为验收，至少包括 `document` 查询（`querySelector[All]`、`getElementById`、`getElementsBy*`）、节点增删改与 `innerHTML` / `textContent`、`classList`、`style`、属性读写、事件（`addEventListener`、冒泡、`click`、`DOMContentLoaded`、`load`）、`getComputedStyle`、`getBoundingClientRect`、定时器。
 - 安全边界与 Fushi 现状一致：脚本不能联网、不能访问宿主桥以外的能力；`sound://`、`entry://` 由宿主处理。
 - 对照方式：两端都执行脚本；`load` 后导出一次 L1，之后按用例声明的交互步骤（点击某个选择器等）逐步执行，每步后再导出一次 L1，逐步比对。交互步骤的声明格式见对应 issue。

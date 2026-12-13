@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Orthogonal vertical-lr block, inline-block, and flex item with max-inline-size</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.vlr-box { writing-mode: vertical-lr; border: 1px solid #000; max-inline-size: 100px; margin: 8px 0; }
+.vlr-pct-wrap { height: 200px; border: 1px solid #888; }
+.vlr-pct { writing-mode: vertical-lr; max-inline-size: 50%; border: 1px solid #000; }
+.vlr-ib { display: inline-block; writing-mode: vertical-lr; max-inline-size: 80px; border: 1px solid #000; }
+.flex-col { display: flex; flex-direction: column; height: 200px; }
+.flex-vlr { writing-mode: vertical-lr; max-inline-size: 90px; border: 1px solid #000; }
+</style>
+</head>
+<body>
+<div class="vlr-box"><p>第一段落の縦書き文章。</p><p>第二段落の縦書き文章。</p></div>
+<div class="vlr-pct-wrap"><div class="vlr-pct">五十パーセント高さの正交縦書き。</div></div>
+<div>前<span class="vlr-ib">行内塊の縦書き</span>後</div>
+<div class="flex-col"><div class="flex-vlr">フレックス列内の縦書き項目。</div></div>
+</body>
+</html>

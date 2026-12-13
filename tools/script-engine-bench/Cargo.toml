@@ -1,0 +1,18 @@
+[package]
+name = "script-engine-bench"
+version = "0.0.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Issue #18：QuickJS（fl_script 生产实现）与 Boa 加载运行 jQuery 3.7.1 的对比基准，不进 workspace 默认构建"
+
+# 独立 workspace：仓库根目录的 `cargo build` / `cargo test` 不会构建本基准（只为对照保留 Boa 依赖）。
+[workspace]
+
+[dependencies]
+boa_engine = "0.20"
+fl_script = { path = "../../crates/fl_script" }
+peak_alloc = "0.2"
+rquickjs = { version = "0.11", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

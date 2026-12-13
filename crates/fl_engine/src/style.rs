@@ -37,6 +37,22 @@ pub enum WritingMode {
     VerticalLr,
 }
 
+impl WritingMode {
+    /// 是否为竖排书写模式（`vertical-rl` 或 `vertical-lr`）。
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::VerticalRl | Self::VerticalLr)
+    }
+
+    /// 块轴起、止边在物理边数组（上、右、下、左）中的下标。
+    fn block_sides(self) -> (usize, usize) {
+        match self {
+            Self::HorizontalTb => (0, 2),
+            Self::VerticalRl => (1, 3),
+            Self::VerticalLr => (3, 1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     Start,
@@ -81,6 +97,19 @@ pub enum LineBreak {
     Loose,
     Normal,
     Strict,
+    Anywhere,
+}
+
+/// CSS Text 3 §3 `white-space`（断行层用：决定 `line-break: anywhere` 下哪些空白悬挂、
+/// `nowrap` / `pre` 是否允许软换行）。级联与排版尚未实现该属性，排版一律按 `normal` 处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+    BreakSpaces,
 }
 
 /// CSS Text 3 `hyphens`。
@@ -173,6 +202,41 @@ pub enum LengthOrAuto {
     Percent(f64),
 }
 
+/// 行内轴的最大内容尺寸。百分比留到布局时按包含块的同行内轴尺寸解析。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaxSize {
+    None,
+    Px(f64),
+    Percent(f64),
+}
+
+impl MaxSize {
+    pub fn resolve(self, containing: f64) -> Option<f64> {
+        match self {
+            Self::None => None,
+            Self::Px(px) => Some(px),
+            Self::Percent(p) => Some(containing * p / 100.0),
+        }
+    }
+
+    pub fn resolve_optional(self, containing: Option<f64>) -> Option<f64> {
+        match self {
+            Self::None => None,
+            Self::Px(px) => Some(px),
+            Self::Percent(p) => containing.map(|c| c * p / 100.0),
+        }
+    }
+
+    pub fn clamp(self, size: f64, containing: f64) -> f64 {
+        self.resolve(containing).map_or(size, |max| size.min(max))
+    }
+
+    pub fn clamp_optional(self, size: f64, containing: Option<f64>) -> f64 {
+        self.resolve_optional(containing)
+            .map_or(size, |max| size.min(max))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextCombineUpright {
     None,
@@ -184,6 +248,46 @@ pub enum TextSpacingTrim {
     Normal,
     SpaceAll,
     TrimStart,
+}
+
+/// 解析 `text-emphasis-position` 的 `[ over | under ] && [ right | left ]?`；不合语法返回 `None`。
+fn parse_text_emphasis_position(val: &str) -> Option<TextEmphasisPosition> {
+    let mut horizontal: Option<bool> = None;
+    let mut vertical: Option<bool> = None;
+    for tok in val.split_ascii_whitespace() {
+        let (slot, under_or_left) = match tok.to_ascii_lowercase().as_str() {
+            "over" => (&mut horizontal, false),
+            "under" => (&mut horizontal, true),
+            "right" => (&mut vertical, false),
+            "left" => (&mut vertical, true),
+            _ => return None,
+        };
+        if slot.replace(under_or_left).is_some() {
+            return None;
+        }
+    }
+    Some(TextEmphasisPosition {
+        horizontal_under: horizontal?,
+        vertical_left: vertical.unwrap_or(false),
+    })
+}
+
+/// CSS Text Decoration 4 `text-emphasis-position`：分别记录横排（over/under）与竖排（right/left）的着重号位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextEmphasisPosition {
+    pub horizontal_under: bool,
+    pub vertical_left: bool,
+}
+
+impl TextEmphasisPosition {
+    /// 按书写方向返回着重号是否位于逻辑 over 侧（横排为 over，竖排 `vertical-rl` 为 right）。
+    pub fn is_over(self, vertical: bool) -> bool {
+        if vertical {
+            !self.vertical_left
+        } else {
+            !self.horizontal_under
+        }
+    }
 }
 
 /// 单个元素的计算样式（ComputedStyle）。
@@ -206,14 +310,17 @@ pub struct ComputedStyle {
     pub text_combine_upright: TextCombineUpright,
     pub text_spacing_trim: TextSpacingTrim,
     pub text_emphasis: Option<String>,
+    pub text_emphasis_position: TextEmphasisPosition,
     pub letter_spacing: f64,
     pub word_spacing: f64,
     pub color: [u8; 4],
     pub background_color: [u8; 4],
     pub text_underline: bool,
+    pub text_overline: bool,
     pub text_line_through: bool,
     pub width: LengthOrAuto,
     pub height: LengthOrAuto,
+    pub max_inline_size: MaxSize,
     pub margin: [f64; 4],       // top, right, bottom, left
     pub padding: [f64; 4],      // top, right, bottom, left
     pub border_width: [f64; 4], // top, right, bottom, left
@@ -252,14 +359,17 @@ impl ComputedStyle {
             text_combine_upright: TextCombineUpright::None,
             text_spacing_trim: TextSpacingTrim::Normal,
             text_emphasis: None,
+            text_emphasis_position: TextEmphasisPosition::default(),
             letter_spacing: 0.0,
             word_spacing: 0.0,
             color: [0, 0, 0, 255],
             background_color: [0, 0, 0, 0],
             text_underline: false,
+            text_overline: false,
             text_line_through: false,
             width: LengthOrAuto::Auto,
             height: LengthOrAuto::Auto,
+            max_inline_size: MaxSize::None,
             margin: [0.0; 4],
             padding: [0.0; 4],
             border_width: [0.0; 4],
@@ -298,14 +408,17 @@ impl ComputedStyle {
             text_combine_upright: parent.text_combine_upright,
             text_spacing_trim: parent.text_spacing_trim,
             text_emphasis: parent.text_emphasis.clone(),
+            text_emphasis_position: parent.text_emphasis_position,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             color: parent.color,
             background_color: [0, 0, 0, 0],
             text_underline: false,
+            text_overline: false,
             text_line_through: false,
             width: LengthOrAuto::Auto,
             height: LengthOrAuto::Auto,
+            max_inline_size: MaxSize::None,
             margin: [0.0; 4],
             padding: [0.0; 4],
             border_width: [0.0; 4],
@@ -697,6 +810,29 @@ impl StyleEngine {
     }
 }
 
+/// 纵中横的宽度受当前生效的上、下划线限制。装饰线沿盒树传播，子元素的
+/// `none` 不会取消祖先画的线，但行内原子盒只向内部传播它自身的装饰线。
+pub(crate) fn has_text_combine_decoration(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    id: NodeId,
+) -> bool {
+    let mut current = Some(id);
+    while let Some(elem) = current {
+        let Some(style) = styles.get(&elem) else {
+            break;
+        };
+        if style.text_underline || style.text_overline {
+            return true;
+        }
+        if style.display == Display::InlineBlock {
+            break;
+        }
+        current = dom.node(elem).parent;
+    }
+    false
+}
+
 /// CSS `font-size` 初始值 `medium`（Chromium 默认 16px）。
 const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 
@@ -821,6 +957,7 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 "loose" => LineBreak::Loose,
                 "normal" => LineBreak::Normal,
                 "strict" => LineBreak::Strict,
+                "anywhere" => LineBreak::Anywhere,
                 _ => style.line_break,
             };
         }
@@ -846,6 +983,15 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 style.text_emphasis = Some(val.to_owned());
             }
         }
+        "text-emphasis-position" => {
+            // 语法 `[ over | under ] && [ right | left ]?`（顺序不限，竖排默认 right）；
+            // 不合语法的整条声明作废（保留继承值），`initial` 回到 `over right`。
+            if val.eq_ignore_ascii_case("initial") {
+                style.text_emphasis_position = TextEmphasisPosition::default();
+            } else if let Some(pos) = parse_text_emphasis_position(val) {
+                style.text_emphasis_position = pos;
+            }
+        }
         "letter-spacing" => {
             if val.eq_ignore_ascii_case("normal") {
                 style.letter_spacing = 0.0;
@@ -861,18 +1007,14 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
             }
         }
         "text-decoration" | "text-decoration-line" => {
-            let lower = val.to_ascii_lowercase();
-            if lower == "none" {
-                style.text_underline = false;
-                style.text_line_through = false;
-            } else {
-                if lower.contains("underline") {
-                    style.text_underline = true;
-                }
-                if lower.contains("line-through") {
-                    style.text_line_through = true;
-                }
-            }
+            // 同一元素的后一个声明替换整组线型，不与先前声明相加。
+            let has_line = |line: &str| {
+                val.split_ascii_whitespace()
+                    .any(|s| s.eq_ignore_ascii_case(line))
+            };
+            style.text_underline = has_line("underline");
+            style.text_overline = has_line("overline");
+            style.text_line_through = has_line("line-through");
         }
         "color" => {
             if let Some(c) = parse_color(val) {
@@ -884,6 +1026,21 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 style.background_color = c;
             }
         }
+        "max-inline-size" => {
+            if val.eq_ignore_ascii_case("none") {
+                style.max_inline_size = MaxSize::None;
+            } else {
+                match parse_length_or_auto(val, em, root_fs) {
+                    Some(LengthOrAuto::Px(px)) if px.is_finite() && px >= 0.0 => {
+                        style.max_inline_size = MaxSize::Px(px);
+                    }
+                    Some(LengthOrAuto::Percent(p)) if p.is_finite() && p >= 0.0 => {
+                        style.max_inline_size = MaxSize::Percent(p);
+                    }
+                    _ => {}
+                }
+            }
+        }
         "width" => {
             if let Some(l) = parse_length_or_auto(val, em, root_fs) {
                 style.width = l;
@@ -892,6 +1049,23 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
         "height" => {
             if let Some(l) = parse_length_or_auto(val, em, root_fs) {
                 style.height = l;
+            }
+        }
+        // CSS Logical Properties and Values Level 1 §4.1：按书写模式映射逻辑尺寸至物理宽高。
+        "inline-size" => {
+            if let Some(l) = parse_length_or_auto(val, em, root_fs) {
+                match style.writing_mode {
+                    WritingMode::HorizontalTb => style.width = l,
+                    WritingMode::VerticalRl | WritingMode::VerticalLr => style.height = l,
+                }
+            }
+        }
+        "block-size" => {
+            if let Some(l) = parse_length_or_auto(val, em, root_fs) {
+                match style.writing_mode {
+                    WritingMode::HorizontalTb => style.height = l,
+                    WritingMode::VerticalRl | WritingMode::VerticalLr => style.width = l,
+                }
             }
         }
         "margin" => {
@@ -921,22 +1095,12 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
         }
         "margin-block-start" => {
             if let Some(px) = parse_length_px(val, em, root_fs) {
-                let idx = match style.writing_mode {
-                    WritingMode::HorizontalTb => 0,
-                    WritingMode::VerticalRl => 1,
-                    WritingMode::VerticalLr => 3,
-                };
-                style.margin[idx] = px;
+                style.margin[style.writing_mode.block_sides().0] = px;
             }
         }
         "margin-block-end" => {
             if let Some(px) = parse_length_px(val, em, root_fs) {
-                let idx = match style.writing_mode {
-                    WritingMode::HorizontalTb => 2,
-                    WritingMode::VerticalRl => 3,
-                    WritingMode::VerticalLr => 1,
-                };
-                style.margin[idx] = px;
+                style.margin[style.writing_mode.block_sides().1] = px;
             }
         }
         "margin-inline-start" => {
@@ -1003,11 +1167,14 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 }
             }
         }
-        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+        "border-top" | "border-right" | "border-bottom" | "border-left" | "border-block-start"
+        | "border-block-end" => {
             let side = match key {
                 "border-top" => 0,
                 "border-right" => 1,
                 "border-bottom" => 2,
+                "border-block-start" => style.writing_mode.block_sides().0,
+                "border-block-end" => style.writing_mode.block_sides().1,
                 _ => 3,
             };
             for token in val.split_ascii_whitespace() {
@@ -1627,6 +1794,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_combine_uses_effective_decorations_up_to_atomic_boxes() {
+        let dom = DomTree::parse(
+            r#"<!doctype html><body>
+            <u><span><i id="nested" style="text-decoration:none">123</i></span></u>
+            <u><span style="display:inline-block"><i id="isolated">123</i></span></u>
+            <span style="display:inline-block;text-decoration:overline red"><i id="inner">123</i></span>
+            <i id="both" style="text-decoration-line:overline line-through">123</i>
+            <i id="strike" style="text-decoration:underline;text-decoration-line:line-through">123</i>
+            </body>"#,
+        );
+        let styles = load_document_styles(&dom, Path::new("."), None, &mut FontRegistry::new())
+            .unwrap()
+            .compute_tree(&dom);
+        let by_id = |id: &str| {
+            styles
+                .keys()
+                .copied()
+                .find(|&n| dom.attr(n, "id") == Some(id))
+                .unwrap()
+        };
+        // 传播不改变元素自身的计算值。
+        assert!(!styles[&by_id("nested")].text_underline);
+        assert!(styles[&by_id("strike")].text_line_through);
+        for (id, expected) in [
+            ("nested", true),
+            ("isolated", false),
+            ("inner", true),
+            ("both", true),
+            ("strike", false),
+        ] {
+            assert_eq!(
+                has_text_combine_decoration(&dom, &styles, by_id(id)),
+                expected,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn logical_borders_follow_the_block_axis() {
+        for (mode, expected) in [
+            (WritingMode::HorizontalTb, [2.0, 0.0, 3.0, 0.0]),
+            (WritingMode::VerticalRl, [0.0, 2.0, 0.0, 3.0]),
+            (WritingMode::VerticalLr, [0.0, 3.0, 0.0, 2.0]),
+        ] {
+            let mut style = ComputedStyle::root_default(16.0, LineHeight::Normal);
+            style.writing_mode = mode;
+            style.direction = Direction::Rtl;
+            apply_declaration(&mut style, "border-block-start", "2px solid", 16.0);
+            apply_declaration(&mut style, "border-block-end", "3px solid #123456", 16.0);
+            assert_eq!(style.border_width, expected);
+            assert_eq!(style.border_color, [0x12, 0x34, 0x56, 255]);
+        }
+    }
+
+    #[test]
     fn var_preserves_nested_functions_and_siblings() {
         let props = BTreeMap::from([("--尺寸".to_owned(), "8px".to_owned())]);
         assert_eq!(
@@ -1650,5 +1873,46 @@ mod tests {
             ),
             r#""var(--x)" ok ok my-var(--x)"#
         );
+    }
+
+    #[test]
+    fn text_emphasis_position_parses_horizontal_and_vertical_axes() {
+        let mut style = ComputedStyle::root_default(16.0, LineHeight::Normal);
+        assert!(style.text_emphasis_position.is_over(false));
+        assert!(style.text_emphasis_position.is_over(true));
+
+        apply_declaration(&mut style, "text-emphasis-position", "under left", 16.0);
+        assert!(!style.text_emphasis_position.is_over(false));
+        assert!(!style.text_emphasis_position.is_over(true));
+
+        apply_declaration(&mut style, "text-emphasis-position", "under", 16.0);
+        assert!(!style.text_emphasis_position.is_over(false));
+        assert!(style.text_emphasis_position.is_over(true));
+
+        apply_declaration(&mut style, "text-emphasis-position", "over left", 16.0);
+        assert!(style.text_emphasis_position.is_over(false));
+        assert!(!style.text_emphasis_position.is_over(true));
+
+        // 不合语法的整条作废，保留原值（Chrome 160 实测）；initial 回到 over right。
+        for invalid in [
+            "left",
+            "right",
+            "over under",
+            "left right",
+            "over foo",
+            "foo",
+            "",
+        ] {
+            apply_declaration(&mut style, "text-emphasis-position", "under left", 16.0);
+            apply_declaration(&mut style, "text-emphasis-position", invalid, 16.0);
+            assert!(!style.text_emphasis_position.is_over(false), "{invalid:?}");
+            assert!(!style.text_emphasis_position.is_over(true), "{invalid:?}");
+        }
+        apply_declaration(&mut style, "text-emphasis-position", "LEFT OVER", 16.0);
+        assert!(style.text_emphasis_position.is_over(false));
+        assert!(!style.text_emphasis_position.is_over(true));
+        apply_declaration(&mut style, "text-emphasis-position", "initial", 16.0);
+        assert!(style.text_emphasis_position.is_over(false));
+        assert!(style.text_emphasis_position.is_over(true));
     }
 }

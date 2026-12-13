@@ -11,69 +11,11 @@
 
 /** @typedef {'quirks' | 'limited-quirks' | 'no-quirks'} DocumentMode */
 
-// HTML 规范 §13.2.6.4.1「initial」插入模式：公共标识符以这些前缀开头即为 quirks（不区分大小写）。
-const QUIRKS_PUBLIC_PREFIXES = [
-  '+//silmaril//dtd html pro v0r11 19970101//',
-  '-//as//dtd html 3.0 aswedit + extensions//',
-  '-//advasoft ltd//dtd html 3.0 aswedit + extensions//',
-  '-//ietf//dtd html 2.0 level 1//',
-  '-//ietf//dtd html 2.0 level 2//',
-  '-//ietf//dtd html 2.0 strict level 1//',
-  '-//ietf//dtd html 2.0 strict level 2//',
-  '-//ietf//dtd html 2.0 strict//',
-  '-//ietf//dtd html 2.0//',
-  '-//ietf//dtd html 2.1e//',
-  '-//ietf//dtd html 3.0//',
-  '-//ietf//dtd html 3.2 final//',
-  '-//ietf//dtd html 3.2//',
-  '-//ietf//dtd html 3//',
-  '-//ietf//dtd html level 0//',
-  '-//ietf//dtd html level 1//',
-  '-//ietf//dtd html level 2//',
-  '-//ietf//dtd html level 3//',
-  '-//ietf//dtd html strict level 0//',
-  '-//ietf//dtd html strict level 1//',
-  '-//ietf//dtd html strict level 2//',
-  '-//ietf//dtd html strict level 3//',
-  '-//ietf//dtd html strict//',
-  '-//ietf//dtd html//',
-  '-//metrius//dtd metrius presentational//',
-  '-//microsoft//dtd internet explorer 2.0 html strict//',
-  '-//microsoft//dtd internet explorer 2.0 html//',
-  '-//microsoft//dtd internet explorer 2.0 tables//',
-  '-//microsoft//dtd internet explorer 3.0 html strict//',
-  '-//microsoft//dtd internet explorer 3.0 html//',
-  '-//microsoft//dtd internet explorer 3.0 tables//',
-  '-//netscape comm. corp.//dtd html//',
-  '-//netscape comm. corp.//dtd strict html//',
-  "-//o'reilly and associates//dtd html 2.0//",
-  "-//o'reilly and associates//dtd html extended 1.0//",
-  "-//o'reilly and associates//dtd html extended relaxed 1.0//",
-  '-//sq//dtd html 2.0 hotmetal + extensions//',
-  '-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//',
-  '-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//',
-  '-//spyglass//dtd html 2.0 extended//',
-  '-//sun microsystems corp.//dtd hotjava html//',
-  '-//sun microsystems corp.//dtd hotjava strict html//',
-  '-//w3c//dtd html 3 1995-03-24//',
-  '-//w3c//dtd html 3.2 draft//',
-  '-//w3c//dtd html 3.2 final//',
-  '-//w3c//dtd html 3.2//',
-  '-//w3c//dtd html 3.2s draft//',
-  '-//w3c//dtd html 4.0 frameset//',
-  '-//w3c//dtd html 4.0 transitional//',
-  '-//w3c//dtd html experimental 19960712//',
-  '-//w3c//dtd html experimental 970421//',
-  '-//w3c//dtd w3 html//',
-  '-//w3o//dtd w3 html 3.0//',
-  '-//webtechs//dtd mozilla html 2.0//',
-  '-//webtechs//dtd mozilla html//',
-];
-const QUIRKS_PUBLIC_EXACT = new Set(['-//w3o//dtd w3 html strict 3.0//en//', '-/w3c/dtd html 4.0 transitional/en', 'html']);
-// 规范里唯一的 quirks 系统标识符（只是标识符，不会被访问）。
-const QUIRKS_SYSTEM_ID = 'http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd';
-const HTML401_FRAMESET_TRANSITIONAL = ['-//w3c//dtd html 4.01 frameset//', '-//w3c//dtd html 4.01 transitional//'];
-const XHTML10_FRAMESET_TRANSITIONAL = ['-//w3c//dtd xhtml 1.0 frameset//', '-//w3c//dtd xhtml 1.0 transitional//'];
+// HTML 规范 §13.2.6.4.1 的标识符表仅用于字符串比较，不作为资源地址。
+import ids from './doctype_ids.json' with { type: 'json' };
+
+const { QUIRKS_PUBLIC_PREFIXES, QUIRKS_SYSTEM_ID, HTML401_FRAMESET_TRANSITIONAL, XHTML10_FRAMESET_TRANSITIONAL } = ids;
+const QUIRKS_PUBLIC_EXACT = new Set(ids.QUIRKS_PUBLIC_EXACT);
 
 // 文档开头可以出现在 doctype 之前、不影响模式判定的部分：BOM、空白、XML 声明（HTML 解析下是注释）、注释。
 const LEADING_RE = /^(?:﻿|\s+|<\?[^>]*>|<!--[\s\S]*?-->)*/;

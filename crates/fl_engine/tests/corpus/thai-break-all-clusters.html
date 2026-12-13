@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<title>泰文 break-all：同一字素簇在同行和跨行时的矩形</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-thai); }
+div { width: 0; word-break: break-all; }
+.narrow { width: 70px; }
+</style>
+</head>
+<body>
+<div>ภาษาไทยเขียน</div>
+<div>น้ำใจดีมาก</div>
+<div>กำลังเรียน</div>
+<div class="narrow">น้ำใจดีมากกำลังเรียนหนังสือ</div>
+</body>
+</html>

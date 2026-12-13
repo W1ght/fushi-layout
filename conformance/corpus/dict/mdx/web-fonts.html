@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/web-fonts,dict-mdx/css-cascade,dict-mdx/custom-properties,dict-mdx/block-inline,dict-mdx/entry-links,dict-mdx/sound-links,latin/line-break,han-simplified/horizontal">
+<title>MDX bundled @font-face entry</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+/* 模拟 MDD 内置字体：独立别名、format("truetype")、不带引号的 url()、以及同族按 unicode-range 拆分。
+ * 全部指向仓库锁定字体文件，不引入外部网络或系统字体回退。 */
+@font-face {
+  font-family: "MDX Headword Serif";
+  src: url("../../../fonts/files/NotoSerif.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+}
+
+@font-face {
+  font-family: "MDX Phonetic";
+  src: url(../../../fonts/files/NotoSerif.ttf) format("truetype");
+  font-weight: 400;
+  font-style: normal;
+}
+
+@font-face {
+  font-family: "MDX Bilingual";
+  src: url("../../../fonts/files/NotoSerif.ttf") format("truetype");
+  font-weight: 100 900;
+  unicode-range: U+0020-02AF, U+0300-036F, U+2010-2027;
+}
+
+@font-face {
+  font-family: "MDX Bilingual";
+  src: url("../../../fonts/files/NotoSansSC.ttf") format("truetype");
+  font-weight: 100 900;
+  unicode-range: U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
+}
+
+:root {
+  --ink: #1b222c;
+  --accent: #1d4e89;
+  --muted: #59636e;
+  --border: #d0d7de;
+  --surface: #f6f8fa;
+}
+
+body {
+  margin: 8px;
+  color: var(--ink);
+  font-family: "MDX Bilingual", var(--fl-font-latin);
+}
+
+.entry {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.header {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 6px;
+  margin-bottom: 8px;
+}
+
+.headword {
+  font-family: "MDX Headword Serif", var(--fl-font-latin);
+  font-size: 1.5em;
+  font-weight: 700;
+  color: var(--accent);
+  margin: 0 8px 0 0;
+  display: inline-block;
+}
+
+.ipa {
+  font-family: "MDX Phonetic", var(--fl-font-latin);
+  font-weight: 400;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+  display: inline-block;
+}
+
+.pos {
+  font-weight: 600;
+  color: var(--accent);
+  margin-left: 6px;
+}
+
+.sense {
+  margin: 6px 0;
+}
+
+.sense-num {
+  font-weight: 700;
+  color: var(--accent);
+  margin-right: 4px;
+}
+
+.gloss-zh {
+  font-weight: 500;
+}
+
+.example {
+  display: block;
+  margin: 3px 0 0 16px;
+  color: var(--muted);
+}
+
+.links {
+  margin: 8px 0 0;
+  font-size: 0.9em;
+}
+
+.links a {
+  color: var(--accent);
+}
+
+code {
+  font-family: inherit;
+  font-size: 0.92em;
+  background: var(--surface);
+  padding: 0 3px;
+  border-radius: 3px;
+}
+</style>
+</head>
+<body>
+<article class="entry">
+  <div class="header">
+    <h1 class="headword">lintel</h1>
+    <span class="ipa">/ˈlɪn.təl/</span>
+    <span class="pos">noun</span>
+  </div>
+  <div class="sense">
+    <span class="sense-num">1.</span>
+    A horizontal beam placed across the top of a doorway or window to bear the weight above.
+    <span class="gloss-zh" lang="zh-CN">门楣；过梁（承托门窗上方荷载的横梁）。</span>
+    <span class="example">A carved stone lintel spans the entrance. <span lang="zh-CN">一根雕花石过梁横跨在入口上方。</span></span>
+  </div>
+  <div class="sense">
+    <span class="sense-num">2.</span>
+    Mixed Latin and CJK terms such as <strong>timber lintel</strong> <span lang="zh-CN">木过梁</span> share one composite font family via <code>unicode-range</code>.
+  </div>
+  <p class="links">
+    See also <a href="entry://architrave">architrave</a> · <a href="sound://lintel_uk.mp3">UK audio</a>
+  </p>
+</article>
+</body>
+</html>

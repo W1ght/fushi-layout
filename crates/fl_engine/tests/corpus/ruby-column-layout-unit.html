@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Ruby 列宽 FromFloatCeil 与 space-around 对称 LayoutUnit 量化</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+.h { width: 16em; }
+.v { writing-mode: vertical-rl; height: 12em; }
+</style>
+</head>
+<body>
+<p class="h"><ruby>拼<rt>pīn</rt>音<rt>yīn</rt>声<rt>shēng</rt>调<rt>diào</rt></ruby>：<ruby>词<rt>cí</rt>典<rt>diǎn</rt>排<rt>pái</rt>版<rt>bǎn</rt></ruby>测试与<ruby>旅<rt>lǚ</rt>行<rt>xíng</rt></ruby>。</p>
+<div class="v"><p>竖排注音：<ruby>山<rt>shān</rt>水<rt>shuǐ</rt></ruby>之间。</p></div>
+</body>
+</html>

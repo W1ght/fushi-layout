@@ -200,7 +200,8 @@ export function writeReport(opt) {
     const bad = results.filter((/** @type {any} */ r) => r.fidelity === 'mismatch');
     const nested = bad.filter((/** @type {any} */ r) => r.nestedAnchors > 0).length;
     push(`失真用例的差异类型：${Object.entries(badKinds).map(([k, n]) => `${k} ${n}`).join('，')}。`);
-    push(`其中 ${nested}/${bad.length} 个含脚本造出的嵌套 \`<a>\`（HTML 解析器会提前关闭外层 a，静态快照无法还原这种 DOM），其余原因待查。`);
+    const split = bad.filter((/** @type {any} */ r) => r.nestedAnchors > 0 && r.nestedAnchorSplit === true).length;
+    push(`其中 ${nested}/${bad.length} 个含嵌套 \`<a>\`，${split} 个观察到内层链接变为外层链接的相邻兄弟，另 ${nested - split} 个未确认此结构变化（含旧结果未检测的用例）。该结构变化不一定是唯一原因，仍按失真排除。`);
     push();
   }
   /** @type {Record<string, number>} */

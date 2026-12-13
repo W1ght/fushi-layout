@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>竖排容器里的横排正交子盒：按其宽度排版，以块尺寸（物理高度）作为父盒行内方向的内在贡献（CSS Writing Modes 3 §7.3、§7.3.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+section { writing-mode: vertical-rl; }
+.h { writing-mode: horizontal-tb; width: 50px; }
+.hp { writing-mode: horizontal-tb; width: 50px; padding: 4px 6px; border: 2px solid #333; margin: 10px 3px; }
+.auto { writing-mode: horizontal-tb; }
+.pct { writing-mode: horizontal-tb; width: 50%; }
+</style>
+</head>
+<body>
+<section><div class="h">窗前风雨灯火微明</div><p>她低声</p></section>
+<section><div class="hp">窗前风雨灯火微明</div><p>她低声说</p></section>
+<section><div class="auto">短句</div><p>竖排段落文字</p></section>
+<section style="height: 200px"><div class="auto">窗前风雨灯火微明夜深人静</div></section>
+<div style="width: 300px"><section><div class="pct">窗前风雨灯火微明</div></section></div>
+</body>
+</html>

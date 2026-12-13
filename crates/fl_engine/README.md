@@ -36,6 +36,20 @@ node crates/fl_engine/scripts/conformance.mjs \
   FL_HYPHEN_DATA=<chrome 目录>/hyphen-data cargo test --release -p fl_engine -- --ignored
   ```
 
+### 分开保存不同平台的对照产物
+
+在同一提交上复用已生成的参考时，给每轮指定独立目录。比如已经准备好两套参考和同版断字词典时，可依次执行
+
+```sh
+node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conformance/out/ref-linux --output-dir conformance/out/run-linux --hyphen-data "$FL_HYPHEN_DATA"
+node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conformance/out/ref-win --output-dir conformance/out/run-win --hyphen-data "$FL_HYPHEN_DATA"
+```
+
+每个目录各有 `engine/`、`engine-regression/`、`engine-results.json` 和 `engine-batch-report.json`。
+未指定 `--reference` 时也在该目录的 `reference/` 写入或读取参考。显式 `--results` 只覆盖格子结果路径。
+不传 `--output-dir` 保持原路径约定。重跑会替换当前用例和变体的旧转储与差异，保留其他变体。
+平台标签由调用者按参考来源指定。脚本不会按运行 Node 的平台推断参考来源，也不会自动改动基线。
+
 ### 提取器版本与矩阵注入方式
 
 引擎要和参考端用**同一种**方式注入矩阵的基准字号 / 行高，`--matrix-injection` 选择：
@@ -64,13 +78,52 @@ Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-
 对照时引擎必须指向参考端那份 Chromium 的 `hyphen-data`；不给 `--hyphen-data` 时引擎不做自动断字，
 对应「参考端没有词典」的环境，而不是把断字差异当成通过。
 
+## 断行与排版探针
+
+- `scripts/line_break_probe.mjs`（断点层）：文本 × lang × `line-break` × `word-break` 矩阵，Chromium 在 `width: 0`
+  下逐标量取行位置，与 `fl-engine line-breaks` 比对。`--set dev`（开发集，调规则只看它）、`--set holdout`
+  （留出集，只在最终验证时跑）、`--set white-space`（`line-break: anywhere` × `white-space` 子矩阵）；
+  `--baseline-engine <支持 line-breaks 的旧版引擎>` 统计相对基线的断点退步，退步边界再做定宽复测，区分断点层退步与
+  `width: 0` 才出现的排版层差异。
+- `scripts/layout_probe.mjs`（排版层）：锁定字体的用例走 extract.mjs + L1 比对（泰文、U+3000 悬挂、正交流），
+  另用 `width: 0` 比较泰文及缺锁定字体的文字（天城文、希伯来文、emoji）的行结构。输出中的
+  `8+1` 表示 UTF-16 偏移 8 处的字素簇从第二个矩形起换行。
+
+在仓库根目录运行（先下载锁定字体）：
+
+```sh
+cargo build --release -p fl_engine -p fl_conformance
+node crates/fl_engine/scripts/line_break_probe.mjs --chrome "$CHROME" --set dev --verbose
+node crates/fl_engine/scripts/line_break_probe.mjs --chrome "$CHROME" --set white-space
+node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
+```
+
+断点探针未给基线时只汇报匹配数。有基线时，开发集和留出集分别传入同一份旧版引擎；
+如需比对没有 `line-breaks` 命令的旧版，可在旧版的独立副本中仅移植 TSV 读取与输出代码，
+调用其三参数 `line_break_opportunities`，忽略语言列；旧版不支持的 `anywhere` 按其默认值 `auto` 处理。
+也可用 `--baseline` 读取对应集合的旧版输出。先冻结规则，再运行一次 `--set holdout`。
+
 ## 已知问题
 
 - 参考端 `extract.mjs` 默认 4 路并发提取时，`smoke/japanese/vertical` 在 390×844@3x 20px 1.5 变体下偶发与
   串行提取结果相差 3.5px（`1/1/0`、`1/1/1` 的字素簇 x 坐标），单独提取稳定，见 issue #41。对照脚本因此默认 `--concurrency 1`。
+  矩阵入口 `conformance/reference/batch.mjs` 也默认串行，CI 采集参考时显式指定单并发。
+  要复查并发差异，可对同一组用例分别执行默认配置和 `--concurrency 4`，用不同的 `--out` 保留两批结果。
+  单独调用 `extract.mjs` 的默认并发度不变。
 
 ## 已知限制
 
 - 行内非替换元素（如 `<span>`）的 margin / border / padding 既不参与行内排布，也不计入它的盒矩形。
 - flex 只实现单行 / 多行的基础算法：`order`、`align-content`、`flex-flow` 简写、基线对齐、竖排 flex 未实现。
 - 竖排里不支持 inline-block 原子盒；`hyphens: auto` 只在横排生效。
+- `white-space` 未进级联，排版一律按 `normal` 折叠空白；断点函数
+  `line_break_opportunities_with_white_space`（及 `line-breaks --with-white-space`）已按 `white-space` 处理
+  `line-break: anywhere` 的悬挂空白与 `nowrap` / `pre`。
+- 横排 `word-break: break-all` 支持在泰文等 `SA` 字素簇的末标量前换行（如 `น้|ำ`、`ข|ี`），
+  同一簇跨行时保留多个矩形。竖排仍以整个扩展字素簇为最小单位。
+- break-all 下连续的 SA 附标即使分属多个字素簇，也只在最后一个附标前保留候选断点。
+  缅文的 `တ|ေ`、`တေ|ာ`、`တော|်` 因此有不同的断点（Chrome 158，width:0）。
+  隐形叠加符仍不会被拆到行首。高棉文 Chromium 把 coeng 与后一辅音并入同一簇
+  （`ក្|ក|ខ្ម|ែ|រ`），引擎多出 `ខ្|ម`。高棉文在 normal / keep-all / anywhere 下同样因簇划分与
+  词典切词和 Chromium 不同（`scripts/layout_probe.mjs` 行结构用例保留失败输出）。
+- 泰文按 ICU4X 词典切词，个别词界与 Chromium（ICU4C 词典）不同（如 `ดี|มาก` 与 `ดีม|า|ก`）。

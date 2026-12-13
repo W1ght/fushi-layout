@@ -1,16 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use fl_conformance::diff;
-use fl_engine::dom::DomTree;
+use fl_engine::dom::{DomTree, NodeKind};
 use fl_engine::fonts::FontMetrics;
 use fl_engine::hyphenation::HyphenationRegistry;
 use fl_engine::ruby::{
     compute_ruby_overhang, distribute_ruby_space_around, horizontal_rt_vertical_span,
     vertical_rl_rt_horizontal_span,
 };
-use fl_engine::style::{LineBreak, MatrixInjection, TextTransform, WordBreak};
+use fl_engine::style::{LineBreak, MatrixInjection, TextTransform, WhiteSpace, WordBreak};
 use fl_engine::text::{
     apply_text_transform, is_vertical_upright, is_word_separator, line_break_opportunities,
+    line_break_opportunities_for_lang, line_break_opportunities_with_white_space,
     segment_graphemes,
 };
 use fl_engine::vertical_orientation::{vertical_orientation, VerticalOrientation};
@@ -101,6 +102,42 @@ fn turkic_case_mapping_respects_dot_context() {
     }
 }
 
+/// 回归语料 `turkic-dotted-i.html` 走 DOM 的 `lang` 继承（`tr` 根 / `az-Latn` / `az`，取值统一为小写）后再做
+/// text-transform。L1 不比较变换后的字形，这里锁住「继承来的语言标签 → 土耳其语大小写映射」整条路径。
+#[test]
+fn turkic_dotted_i_corpus_uses_inherited_lang() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/turkic-dotted-i.html");
+    let dom = DomTree::parse(&std::fs::read_to_string(path).expect("读取 turkic-dotted-i.html"));
+    let divs: Vec<_> = dom
+        .nodes
+        .iter()
+        .filter(|n| dom.tag_name(n.id) == Some("div"))
+        .collect();
+    let expected = [
+        (Some("tr"), TextTransform::Lowercase, "i i ı"),
+        (Some("az-latn"), TextTransform::Lowercase, "i i ı"),
+        (Some("az"), TextTransform::Uppercase, "İ I"),
+    ];
+    assert_eq!(divs.len(), expected.len());
+    for (div, (lang, transform, out)) in divs.iter().zip(expected) {
+        let text: String = div
+            .children
+            .iter()
+            .filter_map(|&c| match &dom.node(c).kind {
+                NodeKind::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let effective = dom.effective_lang(div.id);
+        assert_eq!(effective.as_deref(), lang);
+        assert_eq!(
+            apply_text_transform(&text, transform, effective.as_deref()),
+            out,
+            "lang={lang:?} 文本 {text:?}"
+        );
+    }
+}
+
 #[test]
 fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
     // Emoji 占 2 个 UTF-16 code units，后面字符偏移应为 2。
@@ -135,12 +172,14 @@ fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
 
 #[test]
 fn ruby_space_around_overhang_and_rt_cross_axis_metrics() {
-    // 「かんじ」(3 个 8px 假名) 在 32px 上均分：12 + 10.6667 + 9.3333 = 32。
+    // 「かんじ」(3 个 8px 假名) 在 32px 上均分：内部间隔 8/3 px，首尾 inset 按 Blink LayoutUnit
+    // 向零截断为 85/64 = 1.328125 px（与 Chromium 实测 じ 宽 9.328125 px 一致）。
     let (advs, inset) = distribute_ruby_space_around(&["か", "ん", "じ"], &[8.0, 8.0, 8.0], 32.0);
-    assert!((advs[0] - 12.0).abs() < 1e-6);
+    let expected_inset = 85.0 / 64.0;
+    assert!((inset - expected_inset).abs() < 1e-6);
+    assert!((advs[0] - (8.0 + 8.0 / 3.0 + expected_inset)).abs() < 1e-6);
     assert!((advs[1] - (8.0 + 8.0 / 3.0)).abs() < 1e-6);
-    assert!((advs[2] - (8.0 + 4.0 / 3.0)).abs() < 1e-6);
-    assert!((inset - 4.0 / 3.0).abs() < 1e-6);
+    assert!((advs[2] - (8.0 + expected_inset)).abs() < 1e-6);
 
     // 拉丁整词无内部机会：首尾各分得一半额外宽度。
     let (latin_advs, latin_inset) = distribute_ruby_space_around(&["z", "ì"], &[3.8, 2.2], 16.0);
@@ -248,6 +287,127 @@ fn node<'a>(dump: &'a LayoutDump, path: &str) -> &'a BoxNode {
 }
 
 #[test]
+fn under_ruby_extends_only_the_missing_descent() {
+    // 无外部字体时引擎的 20px 基文度量为 16 + 4，10px 注音为 8 + 2。
+    // 24px 行高各分 2px 行距。基线在 18px，基文下沿在 22px，下置注音再占 10px。
+    // 同行两列只占一层，已有的下行距可容纳时不再增高。
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; font-size: 20px; line-height: 24px; ruby-position: under }
+        </style><body>
+        <div><ruby>山<rt>やま</rt></ruby><ruby>川<rt>かわ</rt></ruby></div>
+        <div style="line-height: 48px"><ruby>日<rt>ひ</rt></ruby></div>
+        <div><ruby>木<rt></rt></ruby></div>
+        </body>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.height, 32.0);
+    assert_eq!(node(&dump, "1/0/0").rect.y, 2.0);
+    assert_eq!(node(&dump, "1/0/0/0").rect.y, 22.0);
+    assert_eq!(node(&dump, "1/0/1/0").rect.y, 22.0);
+    assert_eq!(node(&dump, "1/1").rect.y, 32.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 48.0);
+    assert_eq!(node(&dump, "1/2").rect.height, 24.0);
+}
+
+#[test]
+fn max_inline_size_limits_the_content_box_before_layout() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px; font-size: 10px }
+        div { max-inline-size: 12em }
+        </style><body><div style="padding: 2px"><section style="width: 100%"></section></div>
+        <div style="width: 180px; max-inline-size: 40%"></div>
+        <div style="width: 60px"></div>
+        <div style="max-inline-size: -10px; max-inline-size: auto"></div>
+        <div style="max-inline-size: none"></div>
+        <div style="max-inline-size: 0"></div></body>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.width, 124.0);
+    assert_eq!(node(&dump, "1/0/0").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2").rect.width, 60.0);
+    assert_eq!(node(&dump, "1/3").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/4").rect.width, 200.0);
+    assert_eq!(node(&dump, "1/5").rect.width, 0.0);
+}
+
+#[test]
+fn vertical_rl_max_inline_size_limits_height() {
+    let dump = render(
+        r#"<!doctype html><style>
+        html { writing-mode: vertical-rl }
+        body { margin: 0; height: 200px }
+        div { width: 70px; height: 160px; max-inline-size: 25% }
+        </style><body><div></div></body>"#,
+    );
+    let rect = &node(&dump, "1/0").rect;
+    assert_eq!(rect.width, 70.0);
+    assert_eq!(rect.height, 50.0);
+}
+
+#[test]
+fn flex_and_inline_block_respect_max_inline_size() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 300px; font-size: 16px; line-height: 20px }
+        .row { display: flex; width: 200px }
+        .row > div { flex: 1 1 0px }
+        .col { display: flex; flex-direction: column; width: 200px }
+        .ib { display: inline-block }
+        </style><body>
+        <div class="row"><div style="max-inline-size: 60px">a</div><div>b</div></div>
+        <div class="row"><div style="max-inline-size: 25%">a</div><div>b</div></div>
+        <div class="col"><div style="max-inline-size: 80px">a</div><div style="max-inline-size: 40%">b</div></div>
+        <div style="width: 200px"><span class="ib" style="width: 150px; max-inline-size: 70px">a</span><span class="ib" style="max-inline-size: 40%"><div style="width: 150px"></div></span></div>
+        <div style="width: 200px"><span class="ib"><div style="width: 150px; max-inline-size: 55px">x</div></span></div>
+        </body>"#,
+    );
+    // flex row：受 max-inline-size 钳制后，剩余主轴空间重新分配给未冻结的兄弟项。
+    assert_eq!(node(&dump, "1/0/0").rect.width, 60.0);
+    assert_eq!(node(&dump, "1/0/1").rect.width, 140.0);
+    assert_eq!(node(&dump, "1/1/0").rect.width, 50.0);
+    assert_eq!(node(&dump, "1/1/1").rect.width, 150.0);
+    // flex column：交叉轴宽度受 px / 百分比 max-inline-size 钳制。
+    assert_eq!(node(&dump, "1/2/0").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2/1").rect.width, 80.0);
+    // inline-block：显式宽度、auto 收缩适应及子块内在宽度贡献均受钳制。
+    assert_eq!(node(&dump, "1/3/0").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/3/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/4/0").rect.width, 55.0);
+}
+
+#[test]
+fn orthogonal_flow_max_inline_size_uses_inline_axis_containing_size() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 300px; font-size: 16px; line-height: 20px }
+        .vdef { writing-mode: vertical-rl; width: 200px; height: 120px }
+        .vauto { writing-mode: vertical-rl; height: 120px }
+        .hchild { writing-mode: horizontal-tb; width: 250px }
+        .hdef { writing-mode: horizontal-tb; width: 200px; height: 160px }
+        .hauto { writing-mode: horizontal-tb; width: 200px }
+        .vchild { writing-mode: vertical-rl; height: 200px; width: 40px }
+        </style><body>
+        <div class="vdef"><div class="hchild" style="max-inline-size: 50%">x</div><div class="hchild" style="max-inline-size: 70px">y</div></div>
+        <div class="vauto"><div class="hchild" style="max-inline-size: 50%">x</div><div class="hchild" style="max-inline-size: 70px">y</div></div>
+        <div class="hdef"><div class="vchild" style="max-inline-size: 50%">x</div><div class="vchild" style="max-inline-size: 60px">y</div></div>
+        <div class="hauto"><div class="vchild" style="max-inline-size: 50%">x</div><div class="vchild" style="max-inline-size: 60px">y</div></div>
+        </body>"#,
+    );
+    // 竖排父盒内横排子块：有确定宽度按父盒宽度（200px）算百分比，auto 回退视口宽度（360px）。
+    assert_eq!(node(&dump, "1/0/0").rect.width, 100.0);
+    assert_eq!(node(&dump, "1/0/1").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/1/0").rect.width, 180.0);
+    assert_eq!(node(&dump, "1/1/1").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 250.0);
+    // 横排父盒内竖排子块：有确定高度按父盒高度（160px）算百分比；高度 auto 时百分比忽略、px 仍生效。
+    assert_eq!(node(&dump, "1/2/0").rect.height, 80.0);
+    assert_eq!(node(&dump, "1/2/1").rect.height, 60.0);
+    assert_eq!(node(&dump, "1/3/0").rect.height, 200.0);
+    assert_eq!(node(&dump, "1/3/1").rect.height, 60.0);
+}
+
+#[test]
 fn nested_var_fallback_preserves_width() {
     let dump = render(include_str!("corpus/nested-var-fallback.html"));
     assert_eq!(node(&dump, "1/0").rect.width, 80.0);
@@ -326,6 +486,22 @@ fn empty_block_margins_collapse_through() {
     assert_eq!(node(&dump, "1/0/2").rect.y, 51.0);
     // 第二个空块含负外边距子块：正最大 30 + 负最小 -12 = 18 → 第三个 .a 在 51 + 10 + 18 = 79。
     assert_eq!(node(&dump, "1/0/4").rect.y, 79.0);
+}
+
+#[test]
+fn unitless_line_height_uses_the_childs_rounded_font_size() {
+    let dump = render(
+        r#"<!doctype html><style>body { margin: 0; line-height: 2 }</style><body>
+        <div style="font-size: 15.4px">a<br>b<br>c</div>
+        <div style="font-size: 16.1px">a<br>b<br>c</div>
+        <div style="font-size: 18.4px; line-height: 1.75">a<br>b<br>c</div>
+        <div style="font-size: 15.4px; line-height: 28px">a<br>b</div></body>"#,
+    );
+    // 三个小数字号分别覆盖进位、舍去和倍率乘积仍有不足一个布局单位的尾数。
+    assert_eq!(node(&dump, "1/0").rect.height, 3.0 * 30.8125);
+    assert_eq!(node(&dump, "1/1").rect.height, 3.0 * 32.1875);
+    assert_eq!(node(&dump, "1/2").rect.height, 3.0 * 32.203125);
+    assert_eq!(node(&dump, "1/3").rect.height, 56.0);
 }
 
 /// 审查项 8：行盒高度由支柱与各行内盒（自身字号、半行距）按基线对齐取并集，大字号内容撑高行盒。
@@ -510,6 +686,958 @@ fn hyphenation_matches_blink_with_chromium_dictionaries() {
         .any(|&i| &quoted[..i] == "«Достопри"));
 }
 
+/// 将文本按允许的断行字节边界用 `|` 连接，便于与 UAX #14 / CSS Text 3 规范样例对照。
+fn join_breaks(
+    text: &str,
+    line_break: LineBreak,
+    word_break: WordBreak,
+    lang: Option<&str>,
+) -> String {
+    let breaks = line_break_opportunities_for_lang(text, line_break, word_break, lang);
+    let mut parts: Vec<&str> = Vec::new();
+    let mut prev: usize = 0;
+    for pos in breaks {
+        if pos > prev && pos <= text.len() {
+            parts.push(&text[prev..pos]);
+            prev = pos;
+        }
+    }
+    if prev < text.len() {
+        parts.push(&text[prev..]);
+    }
+    parts.join("|")
+}
+
+/// UAX #14（Unicode 15.1+ LB19/LB19a）与 CSS Text 3 §5.3 / ICU4C CJ 规则单测：
+/// 覆盖简中/港繁/日/韩/英文下 auto/normal/strict/loose/anywhere 及 word-break 组合。
+#[test]
+fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
+    // 1. 波浪号（U+301C）与双连字符（U+30A0）：中文 auto/normal 允许前断，strict 禁断；
+    //    日文显式 normal 允许前断、auto 走 line_normal 禁断、strict 禁断；英文均禁断。
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "少|女|〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "少|女|〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "少|女〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-HK")
+        ),
+        "少|女|〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("ja")
+        ),
+        "少|女|〜|少|年"
+    );
+    assert_eq!(
+        join_breaks("少女〜少年", LineBreak::Auto, WordBreak::Normal, Some("ja")),
+        "少|女〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("ja")
+        ),
+        "少|女〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("en")
+        ),
+        "少|女〜|少|年"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女゠少年",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "少|女|゠|少|年"
+    );
+
+    // 2. 引号 QU：strict 走 UAX #14 LB19/LB19a（依赖两侧 EA ∈ {F, W, H}）；
+    //    中文 auto/normal 走 ICU4C line_normal_cj（“ 按非东亚宽 OP 遵守 LB30，” 按 CL）。
+    assert_eq!(
+        join_breaks(
+            "English“中文”English",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "English“中|文”|English"
+    );
+    assert_eq!(
+        join_breaks(
+            "English“中文”English",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "English“中|文”English"
+    );
+    assert_eq!(
+        join_breaks(
+            "中“English”文字",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|“English”|文|字"
+    );
+    assert_eq!(
+        join_breaks(
+            "中“English”文字",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中“English”文|字"
+    );
+    assert_eq!(
+        join_breaks(
+            "汉字“A”汉字",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "汉|字“A”汉|字"
+    );
+    assert_eq!(
+        join_breaks(
+            "中文“”中文",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|文“”中|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "中文“”中文",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|文|“”|中|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "‘单引号’测试",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "‘单|引|号’|测|试"
+    );
+    assert_eq!(
+        join_breaks(
+            "‘单引号’测试",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "‘单|引|号’|测|试"
+    );
+    assert_eq!(
+        join_breaks(
+            "中‘English’文字",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中‘English’文|字"
+    );
+    // QU_Other（ASCII 直引号）两侧均禁断；QU_Pi/QU_Pf（法语尖引号）在东亚宽字符间可断。
+    assert_eq!(
+        join_breaks(
+            "中\"文\"字",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中\"文\"字"
+    );
+    assert_eq!(
+        join_breaks(
+            "中«文»字",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|«文»|字"
+    );
+    // LB9 组合字符透明吸收：基字符的东亚宽度决定 LB19a。
+    assert_eq!(
+        join_breaks(
+            "e\u{0301}“中”e\u{0301}",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "e\u{0301}“中”e\u{0301}"
+    );
+    assert_eq!(
+        join_breaks(
+            "中\u{0301}“文”中",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中\u{0301}|“文”|中"
+    );
+
+    // 3. 破折号（B2）与小假名（CJ）。
+    assert_eq!(
+        join_breaks(
+            "测试——断行",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "测|试|——|断|行"
+    );
+    assert_eq!(
+        join_breaks(
+            "中——“文”——中",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|——“文”——|中"
+    );
+    assert_eq!(
+        join_breaks(
+            "中——“文”——中",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|——|“文”|——|中"
+    );
+    assert_eq!(
+        join_breaks(
+            "ぁあぃいっ",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "ぁ|あ|ぃ|い|っ"
+    );
+    assert_eq!(
+        join_breaks(
+            "ぁあぃいっ",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "ぁ|あぃ|いっ"
+    );
+    assert_eq!(
+        join_breaks(
+            "ぁあぃいっ",
+            LineBreak::Strict,
+            WordBreak::Normal,
+            Some("ko")
+        ),
+        "ぁ|あ|ぃ|い|っ"
+    );
+
+    // 4. CSS Text 3 §5.3 loose：IN 仅在 IN 之间可断（略…|…，不断 略|…），迭代符、居中标点、
+    //    ID 后连字符与东亚宽 PO/PR 按规范放开，且不得短路破坏 LB14（OP ×）。
+    assert_eq!(
+        join_breaks("略……", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "略…|…"
+    );
+    assert_eq!(
+        join_breaks("略……测试", LineBreak::Loose, WordBreak::Normal, Some("ja")),
+        "略…|…|测|试"
+    );
+    assert_eq!(
+        join_breaks("略……测试", LineBreak::Normal, WordBreak::Normal, Some("ja")),
+        "略……|测|试"
+    );
+    assert_eq!(
+        join_breaks("人々", LineBreak::Loose, WordBreak::Normal, Some("en")),
+        "人|々"
+    );
+    assert_eq!(
+        join_breaks("中・文", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "中|・|文"
+    );
+    assert_eq!(
+        join_breaks("中・文", LineBreak::Loose, WordBreak::Normal, Some("en")),
+        "中・|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "（〜中",
+            LineBreak::Normal,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "（〜|中"
+    );
+    assert_eq!(
+        join_breaks("（・中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "（・|中"
+    );
+    assert_eq!(
+        join_breaks("（々中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "（々|中"
+    );
+    assert_eq!(
+        join_breaks("中‐中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "中|‐|中"
+    );
+    assert_eq!(
+        join_breaks("a‐中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "a‐|中"
+    );
+    assert_eq!(
+        join_breaks(
+            "100％中",
+            LineBreak::Loose,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "100|％|中"
+    );
+    assert_eq!(
+        join_breaks("a％b", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "a％b"
+    );
+    assert_eq!(
+        join_breaks("100°中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "100°|中"
+    );
+    assert_eq!(
+        join_breaks("中°文", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
+        "中|°|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "中￥100",
+            LineBreak::Loose,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|￥|100"
+    );
+
+    // 5. line-break: anywhere 与 word-break: keep-all / break-all 交互。
+    assert_eq!(
+        join_breaks(
+            "女〜少",
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "女|〜|少"
+    );
+    // CSS Text 3 §5.3 anywhere：保留可折叠空格在行尾悬挂（不在空格前断，在空格后断），
+    // 非断行空格（U+00A0）两侧可断，组合标记与 ZWJ 表情字素簇不拆开。
+    assert_eq!(
+        join_breaks(
+            "He said hi",
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            Some("en")
+        ),
+        "H|e |s|a|i|d |h|i"
+    );
+    assert_eq!(
+        join_breaks(
+            "中文 英文",
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            Some("zh-CN")
+        ),
+        "中|文 |英|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "a\u{00A0}b e\u{0301} 👨‍👩‍👧c",
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            Some("en")
+        ),
+        "a|\u{00A0}|b |e\u{0301} |👨‍👩‍👧|c"
+    );
+    assert_eq!(
+        join_breaks(
+            "ぁあぃいっ",
+            LineBreak::Strict,
+            WordBreak::BreakAll,
+            Some("zh-CN")
+        ),
+        "ぁ|あぃ|いっ"
+    );
+    assert_eq!(
+        join_breaks(
+            "English“中文”English",
+            LineBreak::Normal,
+            WordBreak::BreakAll,
+            Some("zh-CN")
+        ),
+        "E|n|g|l|i|s|h“中|文”|E|n|g|l|i|s|h"
+    );
+    // CSS Text 3 §5.2 break-all：AL/HL/NU/SA 按 ID 处理，放开 a|(、)|c、,|b、0|$、°|C，
+    // 但保留 LB=CM 组合标记与 ZWJ 不断，且在 loose 下允许 ID ÷ {‐, –}。
+    assert_eq!(
+        join_breaks(
+            "word,break.a(b)c",
+            LineBreak::Normal,
+            WordBreak::BreakAll,
+            Some("en")
+        ),
+        "w|o|r|d,|b|r|e|a|k.|a|(b)|c"
+    );
+    assert_eq!(
+        join_breaks(
+            "1,000.50$ 100°C",
+            LineBreak::Loose,
+            WordBreak::BreakAll,
+            Some("zh-CN")
+        ),
+        "1,|0|0|0.|5|0|$ |1|0|0°|C"
+    );
+    assert_eq!(
+        join_breaks(
+            "日‐本–語",
+            LineBreak::Loose,
+            WordBreak::BreakAll,
+            Some("en")
+        ),
+        "日|‐|本|–|語"
+    );
+    assert_eq!(
+        join_breaks(
+            "e\u{0301}a\u{0300} 👨‍👩‍👧中文",
+            LineBreak::Normal,
+            WordBreak::BreakAll,
+            Some("en")
+        ),
+        "e\u{0301}|a\u{0300} |👨‍👩‍👧|中|文"
+    );
+    assert_eq!(
+        join_breaks(
+            "少女〜少年",
+            LineBreak::Normal,
+            WordBreak::KeepAll,
+            Some("zh-CN")
+        ),
+        "少女|〜|少年"
+    );
+    assert_eq!(
+        join_breaks(
+            "々々ゝゞヽヾ",
+            LineBreak::Loose,
+            WordBreak::KeepAll,
+            Some("ja")
+        ),
+        "々々ゝゞヽヾ"
+    );
+    assert_eq!(
+        join_breaks(
+            "中“English”文字",
+            LineBreak::Strict,
+            WordBreak::KeepAll,
+            Some("zh-CN")
+        ),
+        "中“English”文字"
+    );
+}
+
+/// break-all 下的 `SA`、LB21a 与 `line-break: anywhere` 的悬挂空白（均经 Chromium 实测）。
+#[test]
+fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
+    assert_eq!(
+        join_breaks("नमस्ते", LineBreak::Auto, WordBreak::BreakAll, Some("hi")),
+        "न|म|स्ते"
+    );
+    assert_eq!(
+        join_breaks("👩🏽‍💻ab", LineBreak::Auto, WordBreak::KeepAll, None),
+        "👩🏽‍💻|ab"
+    );
+    assert_eq!(
+        join_breaks("co-operate", LineBreak::Auto, WordBreak::KeepAll, None),
+        "co-|operate"
+    );
+    assert_eq!(
+        join_breaks("น้ำใจดีมาก", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
+    );
+    assert_eq!(
+        join_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "กิ|้"
+    );
+    // SA 簇末标量单独换行（Chrome 160 width:0 实测）：老挝、缅文与 Chrome 一致。
+    assert_eq!(
+        join_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
+        "မ|ြ|န|်|မ|ာ"
+    );
+    assert_eq!(
+        join_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
+        "ນ້|ຳ|ໃ|ຈ"
+    );
+    // 高棉 coeng（隐形叠加符）前不断，下一行不会以孤立的 U+17D2 开头。Chrome 的簇把 coeng
+    // 与后一个辅音并在一起（`ក្|ក|ខ្ម|ែ|រ`），引擎按 UAX #29 分簇，仍多出 `ខ្|ម`（见 README 已知限制）。
+    assert_eq!(
+        join_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
+        "ក្|ក|ខ្|ម|ែ|រ"
+    );
+    assert_eq!(
+        join_breaks("ขี", LineBreak::Anywhere, WordBreak::BreakAll, Some("th")),
+        "ขี"
+    );
+    // 整段有两个候选断点。连字符落到下一行行首时才与后面的希伯来字母相连。
+    assert_eq!(
+        join_breaks("אב-גד", LineBreak::Normal, WordBreak::BreakAll, Some("he")),
+        "א|ב|-|ג|ד"
+    );
+    assert_eq!(
+        join_breaks("中-文", LineBreak::Normal, WordBreak::BreakAll, Some("zh")),
+        "中-|文"
+    );
+    // CSS Text 3 §5.2：原始类 SA（含 Mn/Mc 组合标记）在 break-all 下按 ID 处理，与 Blink 的
+    // break-all 表一致；原始类 CM 的组合标记与 ZWJ 仍由 LB9 附着在基字上。
+    assert_eq!(
+        join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "ข|ี"
+    );
+    assert_eq!(
+        join_breaks(
+            "a\u{301}b",
+            LineBreak::Auto,
+            WordBreak::BreakAll,
+            Some("en")
+        ),
+        "a\u{301}|b"
+    );
+    // UAX #14 LB21a（Unicode 16.0）：HL (HY | BA) × [^HL]，HY 后接 HL 可断、接非 HL 不断。
+    assert_eq!(
+        join_breaks("שלום-עולם", LineBreak::Auto, WordBreak::Normal, Some("he")),
+        "שלום-|עולם"
+    );
+    assert_eq!(
+        join_breaks(
+            "שלום\u{2010}abc",
+            LineBreak::Auto,
+            WordBreak::Normal,
+            Some("he")
+        ),
+        "שלום\u{2010}abc"
+    );
+    let anywhere = |t: &str, ws: WhiteSpace| -> String {
+        let breaks = line_break_opportunities_with_white_space(
+            t,
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            ws,
+            None,
+        );
+        let mut out = String::new();
+        let mut prev = 0;
+        for b in breaks {
+            if b > prev && b <= t.len() {
+                if !out.is_empty() {
+                    out.push('|');
+                }
+                out.push_str(&t[prev..b]);
+                prev = b;
+            }
+        }
+        out
+    };
+    // U+3000 在行尾悬挂，其前不断；其他 Zs（U+2002）不悬挂。
+    assert_eq!(
+        anywhere("中\u{3000}文", WhiteSpace::Normal),
+        "中\u{3000}|文"
+    );
+    assert_eq!(anywhere("a\u{2002}b", WhiteSpace::Normal), "a|\u{2002}|b");
+    // 可折叠空白之后的 U+3000 落到下一行行首；悬挂段以 U+3000 开头时整段不断。
+    assert_eq!(
+        anywhere("a \u{3000}\u{3000}b", WhiteSpace::Normal),
+        "a |\u{3000}\u{3000}|b"
+    );
+    assert_eq!(
+        anywhere("a\u{3000} \u{3000}b", WhiteSpace::Normal),
+        "a\u{3000} \u{3000}|b"
+    );
+    // pre-wrap 保留的空白无条件悬挂；break-spaces 不悬挂，空白前也可断。
+    assert_eq!(anywhere("a \u{3000}b", WhiteSpace::PreWrap), "a \u{3000}|b");
+    assert_eq!(anywhere("a b", WhiteSpace::BreakSpaces), "a| |b");
+}
+
+/// CSS Logical Properties `inline-size`/`block-size` 与 CSS Writing Modes §7.3.1
+/// 正交竖排容器 `height: auto` 的 `fit-content` 收缩包裹单测。
+#[test]
+fn logical_sizes_and_orthogonal_vertical_auto_height() {
+    // 单元单测环境不依赖外部字体文件：使用 `text-combine-upright: all`（每项在竖排中占
+    // 1em 行内高度，40 项 × 20px = 800px 超过 640px 视口，且 635px / 20px = 31 项 = 620px < 635px，
+    // 精确区分 fit-content 上限与折列后最大实际列高）。
+    let long_tcy = "<span class=\"tcy\">12</span> ".repeat(40);
+    let short_tcy = "<span class=\"tcy\">12</span> ".repeat(6);
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><style>
+        body {{ margin: 0; font-size: 20px; line-height: 24px; }}
+        .h {{ inline-size: 80px; block-size: 30px; }}
+        .v {{ writing-mode: vertical-rl; }}
+        .tcy {{ text-combine-upright: all; }}
+        .v-explicit p {{ inline-size: 64px; margin: 0 16px; }}
+        .v-pad {{ padding-top: 5px; }}
+        .v-mar {{ margin: 20px 0; }}
+        .v-block p {{ margin: 0; }}
+        .v-block-mbp p {{ margin: 10px 0; padding: 4px 0; border-top: 2px solid #000; }}
+        .v-definite {{ height: 200px; }}
+        </style></head><body>
+        <div class="h"></div>
+        <section class="v v-explicit"><p></p><p></p></section>
+        <div class="v v-pad">{long_tcy}</div>
+        <div class="v v-mar">{long_tcy}</div>
+        <div class="v v-block"><p>{short_tcy}</p></div>
+        <div class="v v-block-mbp"><p>{short_tcy}</p></div>
+        <div class="v-definite"><div class="v">{long_tcy}</div></div>
+        </body></html>"#
+    );
+    let dump = render(&html);
+    let h_div = node(&dump, "1/0").rect;
+    assert_eq!((h_div.width, h_div.height), (80.0, 30.0));
+    let v_sec = node(&dump, "1/1").rect;
+    // 竖排正交容器 height: auto 应收缩到子 <p> 的 inline-size（64px），而非视口高 640px。
+    assert_eq!(v_sec.height, 64.0);
+    assert_eq!(node(&dump, "1/1/0").rect.height, 64.0);
+    // 超视口长内容 + padding-top: 5px：fit-content 内容高 = 635，边框盒高 = 640（非 620 + 5 = 625）。
+    assert_eq!(node(&dump, "1/2").rect.height, 640.0);
+    // 超视口长内容 + margin: 20px 0：可用空间扣除上下外边距 40，边框盒高 = 600。
+    assert_eq!(node(&dump, "1/3").rect.height, 600.0);
+    // 未设 inline-size 的块子元素 <p>（6 × 20px = 120px）：按内在 max-content 收缩到 120px。
+    assert_eq!(node(&dump, "1/4").rect.height, 120.0);
+    assert_eq!(node(&dump, "1/4/0").rect.height, 120.0);
+    // 块子元素带行内方向 margin(20) + padding(8) + border(2) = 30：父高 150，子边框高 130。
+    assert_eq!(node(&dump, "1/5").rect.height, 150.0);
+    assert_eq!(node(&dump, "1/5/0").rect.height, 130.0);
+    // 父块具有确定高度 200px 时，正交竖排容器以 200px 为可用行内空间。
+    assert_eq!(node(&dump, "1/6/0").rect.height, 200.0);
+}
+
+#[test]
+fn wrapped_space_rects_follow_text_node_line_presence() {
+    // 用确定宽度的 inline-block + U+2060 词连接符在空格处触发软换行（不依赖外部字体）：
+    // 1. 同一文本节点跨两行：在第一行尾与第二行首各产出 1 个矩形（共 2 个）；
+    // 2. `</u>` 后文本节点开头的空格：本节点只在第二行有文本，仅在第二行起点产出 1 个矩形；
+    // 3. `<span>` 前文本节点末尾的空格：本节点只在第一行有文本，仅在第一行尾产出 1 个矩形；
+    // 4. 两个行内元素之间的孤立空格文本节点：两行都无本节点文本，产出 0 个矩形。
+    let html = r#"<!doctype html><style>
+      body { margin: 0; }
+      p { width: 100px; margin: 0; }
+      .b { display: inline-block; width: 70px; height: 10px; }
+    </style>
+    <p><span class="b"></span>x y&#x2060;<span class="b"></span></p>
+    <p><u><span class="b"></span>x</u> y&#x2060;<span class="b"></span></p>
+    <p><span class="b"></span>x <span>y&#x2060;<span class="b"></span></span></p>
+    <p><span><span class="b"></span>x</span> <span>y&#x2060;<span class="b"></span></span></p>"#;
+    let dump = render(html);
+
+    let find_space = |p_path: &str| {
+        node(&dump, p_path)
+            .texts
+            .iter()
+            .flat_map(|t| t.clusters.iter())
+            .find(|c| c.text == " ")
+            .expect("段落应包含空格字素簇")
+            .rects
+            .clone()
+    };
+
+    let same_node = find_space("1/0");
+    let p0_y = node(&dump, "1/0").rect.y;
+    assert_eq!(
+        same_node.len(),
+        2,
+        "同节点跨行应产出 2 个矩形：{same_node:?}"
+    );
+    assert!(same_node[0].x >= 70.0 && same_node[0].y < p0_y + 10.0);
+    assert!(same_node[1].x == 0.0 && same_node[1].y > same_node[0].y);
+
+    let after_u = find_space("1/1");
+    let p1_y = node(&dump, "1/1").rect.y;
+    assert_eq!(after_u.len(), 1, "仅下一行有同节点文本时应只产出 1 个矩形");
+    assert_eq!(after_u[0].x, 0.0);
+    assert!(
+        after_u[0].y > p1_y + 10.0,
+        "矩形应位于第二行：p1_y={p1_y}, {after_u:?}"
+    );
+
+    let before_span = find_space("1/2");
+    let p2_y = node(&dump, "1/2").rect.y;
+    assert_eq!(
+        before_span.len(),
+        1,
+        "仅当前行有同节点文本时应只产出 1 个矩形"
+    );
+    assert!(
+        before_span[0].x >= 70.0,
+        "矩形应位于第一行尾：{before_span:?}"
+    );
+    assert!(
+        before_span[0].y < p2_y + 10.0,
+        "矩形应位于第一行：p2_y={p2_y}, {before_span:?}"
+    );
+
+    let isolated = find_space("1/3");
+    assert!(
+        isolated.is_empty(),
+        "两行都无同节点文本的孤立空格不应产出矩形：{isolated:?}"
+    );
+}
+
+#[test]
+fn text_emphasis_annotation_overflow_extends_line_box_and_column_gap() {
+    // 无外部字体时，20px 字号度量 ascent=16 / descent=4 / line-height=20px，
+    // norm=(16, 4)，over_diff=0 / under_diff=0，mark_h = round(20 * 0.5) = 10px：
+    // 1. margin: 0 + over：无前置边距吸收，行盒高度增至 20 + 10 = 30px；
+    // 2. margin-top: 16px + over：16px 前置边距吸收全部 10px 溢出，行盒保持 20px；
+    // 3. under：无论边距均计入块尾高度 20 + 10 = 30px。
+    let html = r#"<!doctype html><style>
+      body { margin: 0; font-size: 20px; line-height: 20px; }
+      p { margin: 0; }
+      .over { text-emphasis: filled sesame; }
+      .under { text-emphasis: filled circle; text-emphasis-position: under left; }
+    </style>
+    <p><span class="over">傍点</span></p>
+    <p style="margin-top: 16px"><span class="over">傍点</span></p>
+    <p style="margin-bottom: 16px"><span class="under">傍点</span></p>"#;
+    let dump = render(html);
+    assert_eq!(node(&dump, "1/0").rect.height, 30.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 20.0);
+    assert_eq!(node(&dump, "1/2").rect.height, 30.0);
+}
+
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn rtl_center_quantization_and_bidi_wrapped_space_end_caret() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 8px; font-family: var(--fl-font-arabic); }
+        .j-center { width: 16em; text-align: justify; text-align-last: center; }
+        .rtl { width: 17em; direction: rtl; }
+        .ltr { width: 17em; direction: ltr; }
+      </style></head><body>
+      <p class="j-center">فقرة ثانية مضبوطة الطرفين يتوسّط سطرها الأخير بوضوح داخل العمود.</p>
+      <p class="rtl">المرجع الأساسي (CSS Writing Modes) يحتوي على نص إنجليزي مثل <bdi>OpenType Layout</bdi> داخل فقرة عربية.</p>
+      <p class="ltr">LTR sentence embedding <bdi dir="rtl">اللغة العربية الجميلة الرائعة</bdi> followed by Latin text.</p>
+    </body></html>"#;
+    let dump = render_html(html, &repo_root, &unit_opts("unit/bidi-caret.html"))
+        .unwrap()
+        .layout_dump;
+
+    // 居中对齐按 1/64px 向零截断：(max_width - aligned_width) / 2 应落在 1/64px 网格上。
+    let j_center = node(&dump, "1/0");
+    let last_line_y = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first().map(|r| r.y))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let last_line_min_x = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first())
+        .filter(|r| (r.y - last_line_y).abs() < 0.5 && r.width > 0.0)
+        .map(|r| r.x)
+        .fold(f64::INFINITY, f64::min);
+    let last_line_max_x = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first())
+        .filter(|r| (r.y - last_line_y).abs() < 0.5 && r.width > 0.0)
+        .map(|r| r.x + r.width)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let expected_offset =
+        (((j_center.rect.width - (last_line_max_x - last_line_min_x)) * 0.5) * 64.0).trunc() / 64.0;
+    assert!(
+        (last_line_min_x - (j_center.rect.x + expected_offset)).abs() <= 1.0 / 32.0,
+        "RTL 居中末行应按 1/64px 向零截断：min_x={last_line_min_x}, expected={}",
+        j_center.rect.x + expected_offset
+    );
+
+    // RTL 段落内嵌入 LTR `<bdi>` 断行时，尾随空格行尾矩形应落在 LTR 词右缘（而非整行左缘）。
+    let rtl_bdi = node(&dump, "1/1/0");
+    let e_rect = rtl_bdi.texts[0].clusters[7].rects[0]; // 'e' in "OpenType"
+    let sp_rects = &rtl_bdi.texts[0].clusters[8].rects;
+    assert_eq!(sp_rects.len(), 2, "应产出当前行尾与下一行首两个零宽矩形");
+    assert!(
+        (sp_rects[0].x - (e_rect.x + e_rect.width)).abs() <= 1.0 / 32.0,
+        "RTL 段落内 LTR 嵌入段断行空格应落在 'e' 右缘：sp={:?}, e={:?}",
+        sp_rects[0],
+        e_rect
+    );
+
+    // LTR 段落内嵌入 RTL `<bdi dir="rtl">` 断行时，尾随空格行尾矩形应落在 RTL 词左缘（而非整行右缘）。
+    let ltr_bdi = node(&dump, "1/2/0");
+    let sp2 = ltr_bdi.texts[0]
+        .clusters
+        .iter()
+        .find(|c| c.text == " " && c.rects.len() == 2)
+        .expect("LTR 段落内的 RTL bdi 应发生断行");
+    let prev_word_min_x = ltr_bdi.texts[0]
+        .clusters
+        .iter()
+        .take_while(|c| c.offset < sp2.offset)
+        .filter_map(|c| c.rects.first().map(|r| r.x))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        (sp2.rects[0].x - prev_word_min_x).abs() <= 1.0 / 32.0,
+        "LTR 段落内 RTL 嵌入段断行空格应落在词左缘：sp={:?}, min_x={prev_word_min_x}",
+        sp2.rects[0]
+    );
+}
+
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn cross_inline_shaping_preserves_kerning_and_splits_paint_items() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 0; font-family: var(--fl-font-latin); }
+        .u { color: #1d4e89; text-decoration: underline; }
+        .av { font-size: 40px; }
+        .av b, .av i { font-weight: 400; font-style: normal; }
+      </style></head><body>
+      <p>y.</p>
+      <p><span class="u">y</span>.</p>
+      <p><span style="letter-spacing: 2px">y</span>.</p>
+      <p>y</p>
+      <p class="av">AV</p>
+      <p class="av"><span>A</span>V</p>
+      <p class="av"><b style="padding-right:5px"><span>A</span></b>V</p>
+      <p class="av"><i style="margin-right:5px"><span>A</span></i>V</p>
+      <p class="av">A<b style="padding-left:5px"><span>V</span></b></p>
+      <p class="av">A<i style="margin-left:5px"><span>V</span></i></p>
+      <p class="av">A</p>
+    </body></html>"#;
+    let out = render_html(html, &repo_root, &unit_opts("unit/cross-inline.html")).unwrap();
+    let dump = &out.layout_dump;
+
+    let plain_dot = &node(dump, "1/0").texts[0].clusters[1].rects[0];
+    let span_dot = &node(dump, "1/1").texts[0].clusters[0].rects[0];
+    let spaced_dot = &node(dump, "1/2").texts[0].clusters[0].rects[0];
+    let lone_y = &node(dump, "1/3").texts[0].clusters[0].rects[0];
+
+    // 仅改变颜色/装饰线的行内边界保留 y. 字距调整（相对孤立 y 明显收紧，且与纯文本差不超过 1/64px 边界量化）。
+    assert!(
+        (span_dot.x - plain_dot.x).abs() <= 1.0 / 64.0,
+        "span_dot.x={} vs plain_dot.x={}",
+        span_dot.x,
+        plain_dot.x
+    );
+    assert!(
+        span_dot.x < lone_y.width - 1.0,
+        "跨 span 应触发 y. 字距调整：span_dot.x={} vs lone_y.width={}",
+        span_dot.x,
+        lone_y.width
+    );
+    // letter-spacing 不同时不得合并整形，句点位置明显右移。
+    assert!(spaced_dot.x > span_dot.x + 1.0);
+
+    // 嵌套祖先盒边（padding/margin，无论在起始侧还是结束侧）都应切断整形，不套用 AV 字距调整。
+    let av_plain_v = &node(dump, "1/4").texts[0].clusters[1].rects[0];
+    let av_span_v = &node(dump, "1/5").texts[0].clusters[0].rects[0];
+    let av_pad_r_v = &node(dump, "1/6").texts[0].clusters[0].rects[0];
+    let av_mar_r_v = &node(dump, "1/7").texts[0].clusters[0].rects[0];
+    let av_pad_l_v = &node(dump, "1/8/0/0").texts[0].clusters[0].rects[0];
+    let av_mar_l_v = &node(dump, "1/9/0/0").texts[0].clusters[0].rects[0];
+    let lone_a = &node(dump, "1/10").texts[0].clusters[0].rects[0];
+    assert!(
+        (av_span_v.x - av_plain_v.x).abs() <= 1.0 / 64.0,
+        "无间距跨 span 应保留 AV 字距：span={} vs plain={}",
+        av_span_v.x,
+        av_plain_v.x
+    );
+    for (label, v_rect) in [
+        ("padding-right ancestor", av_pad_r_v),
+        ("margin-right ancestor", av_mar_r_v),
+        ("padding-left ancestor", av_pad_l_v),
+        ("margin-left ancestor", av_mar_l_v),
+    ] {
+        assert!(
+            v_rect.x >= lone_a.width - 0.1 && v_rect.x > av_plain_v.x + 1.0,
+            "{label} 应切断整形而不套用 AV 字距：v.x={} vs lone_a.w={}, plain_v.x={}",
+            v_rect.x,
+            lone_a.width,
+            av_plain_v.x
+        );
+    }
+
+    // 合并整形后仍按 owner_elem 拆回显示项：蓝色文字和黑点分开，下划线只覆盖 span。
+    let blue = [0x1d, 0x4e, 0x89, 0xff];
+    let has_blue_run = out.display_list.items.iter().any(|it| {
+        matches!(
+            it,
+            fl_engine::display_list::DisplayItem::GlyphRun { color, .. } if *color == blue
+        )
+    });
+    let underline_widths: Vec<f64> = out
+        .display_list
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            fl_engine::display_list::DisplayItem::TextDecoration { width, color, .. }
+                if *color == blue =>
+            {
+                Some(*width)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(has_blue_run, "span 应保持独立颜色的 GlyphRun");
+    assert_eq!(underline_widths.len(), 1, "仅 span 产出下划线装饰");
+    assert!(
+        (underline_widths[0] - span_dot.x).abs() <= 0.1,
+        "下划线宽度应与 span 对齐而非延伸到句点：{underline_widths:?} vs {}",
+        span_dot.x
+    );
+}
+
 fn conformance_env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
@@ -624,4 +1752,69 @@ fn collect_html(dir: &Path, corpus: &Path, out: &mut Vec<String>) {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
+}
+
+#[test]
+fn vertical_lr_block_flow_margins_max_inline_size_and_orthogonal_children() {
+    // 1. 根文档 vertical-lr：从左向右堆叠，x=0 左对齐，水平外边距折叠，max-inline-size 限制物理高度。
+    let html = r#"<!DOCTYPE html><html lang="ja"><head><style>
+        body { margin: 8px; writing-mode: vertical-lr; height: 240px; }
+        p { margin: 0 10px 0 6px; width: 30px; }
+        .px { max-inline-size: 100px; }
+        .pct { max-inline-size: 50%; }
+        .horiz { writing-mode: horizontal-tb; max-inline-size: 120px; width: 200px; height: 40px; }
+    </style></head><body>
+        <p class="px">A</p>
+        <p class="pct">B</p>
+        <div class="horiz">C</div>
+    </body></html>"#;
+    let out = render(html);
+    let root = &out.root;
+    assert_eq!(root.rect.x, 0.0, "vertical-lr 根盒应左对齐至 x=0");
+    let body = &root.children[1];
+    let p0 = &body.children[0];
+    let p1 = &body.children[1];
+    let horiz = &body.children[2];
+    assert_eq!(body.rect.x, 8.0);
+    assert_eq!(p0.rect.x, 8.0, "首块左外边距 6 与 body 8 折叠为 8");
+    assert_eq!(p0.rect.height, 100.0, "max-inline-size: 100px 钳制竖排高度");
+    assert_eq!(
+        p1.rect.x,
+        8.0 + 30.0 + 10.0,
+        "次块按 max(10, 6)=10 向右推进"
+    );
+    assert_eq!(
+        p1.rect.height, 120.0,
+        "max-inline-size: 50% 按 240px 钳制为 120px"
+    );
+    assert_eq!(horiz.rect.x, p1.rect.x + 30.0 + 10.0);
+    assert_eq!(
+        horiz.rect.width, 120.0,
+        "vertical-lr 内正交横排子块受 max-inline-size 限制"
+    );
+
+    // 2. 横排父盒内的正交 vertical-lr 块、inline-block 与 flex-direction: column 项。
+    let ortho_html = r#"<!DOCTYPE html><html lang="ja"><head><style>
+        body { margin: 8px; }
+        .wrap { height: 200px; }
+        .vlr { writing-mode: vertical-lr; max-inline-size: 50%; width: 40px; height: 180px; }
+        .flex { display: flex; flex-direction: column; width: 300px; height: 200px; }
+        .flex-vlr { writing-mode: vertical-lr; max-inline-size: 90px; height: 150px; }
+    </style></head><body>
+        <div class="wrap"><div class="vlr">A</div></div>
+        <div class="flex"><div class="flex-vlr">B</div></div>
+    </body></html>"#;
+    let ortho = render(ortho_html);
+    let ortho_body = &ortho.root.children[1];
+    let vlr = &ortho_body.children[0].children[0];
+    let flex_vlr = &ortho_body.children[1].children[0];
+    assert_eq!(
+        vlr.rect.height, 100.0,
+        "正交 vertical-lr 的 50% 按父高度 200px 算"
+    );
+    assert_eq!(
+        flex_vlr.rect.height, 90.0,
+        "flex 列容器内 vertical-lr 受 max-inline-size 钳制"
+    );
+    assert_eq!(flex_vlr.rect.width, 300.0, "flex 列容器交叉轴拉伸至 300px");
 }
