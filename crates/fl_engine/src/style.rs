@@ -202,28 +202,51 @@ pub enum LengthOrAuto {
     Percent(f64),
 }
 
-/// 行内轴的最大内容尺寸。百分比留到布局时按包含块的同行内轴尺寸解析。
+/// 行内轴的最大内容尺寸。百分比留到布局时按包含块的同行内轴尺寸解析；固有尺寸关键字
+/// （CSS Sizing 3 §3.2）留到布局时按元素内容区的 min-content / max-content 解析。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MaxSize {
     None,
     Px(f64),
     Percent(f64),
+    MinContent,
+    MaxContent,
+    FitContent,
 }
 
 impl MaxSize {
+    /// 是否为固有尺寸关键字，解析时需要元素内容区的 `(min-content, max-content)`。
+    pub fn is_intrinsic(self) -> bool {
+        matches!(self, Self::MinContent | Self::MaxContent | Self::FitContent)
+    }
+
+    /// 不需要固有尺寸的解析：关键字视为不限制（调用方无法提供固有尺寸时使用）。
     pub fn resolve(self, containing: f64) -> Option<f64> {
-        match self {
-            Self::None => None,
-            Self::Px(px) => Some(px),
-            Self::Percent(p) => Some(containing * p / 100.0),
-        }
+        self.resolve_optional(Some(containing))
     }
 
     pub fn resolve_optional(self, containing: Option<f64>) -> Option<f64> {
+        self.resolve_with(containing, None, None)
+    }
+
+    /// 完整解析。`intrinsic` 为元素内容区的 `(min-content, max-content)` 行内尺寸，
+    /// `avail` 为 `fit-content` 用的可用内容区尺寸（拉伸适配尺寸）；不确定时按 max-content。
+    pub fn resolve_with(
+        self,
+        containing: Option<f64>,
+        intrinsic: Option<(f64, f64)>,
+        avail: Option<f64>,
+    ) -> Option<f64> {
         match self {
             Self::None => None,
             Self::Px(px) => Some(px),
             Self::Percent(p) => containing.map(|c| c * p / 100.0),
+            Self::MinContent => intrinsic.map(|(min, _)| min),
+            Self::MaxContent => intrinsic.map(|(_, max)| max),
+            Self::FitContent => intrinsic.map(|(min, max)| match avail {
+                Some(a) => max.min(min.max(a)),
+                None => max,
+            }),
         }
     }
 
@@ -1027,8 +1050,15 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
             }
         }
         "max-inline-size" => {
-            if val.eq_ignore_ascii_case("none") {
-                style.max_inline_size = MaxSize::None;
+            let keyword = match val.trim().to_ascii_lowercase().as_str() {
+                "none" => Some(MaxSize::None),
+                "min-content" => Some(MaxSize::MinContent),
+                "max-content" => Some(MaxSize::MaxContent),
+                "fit-content" => Some(MaxSize::FitContent),
+                _ => None,
+            };
+            if let Some(k) = keyword {
+                style.max_inline_size = k;
             } else {
                 match parse_length_or_auto(val, em, root_fs) {
                     Some(LengthOrAuto::Px(px)) if px.is_finite() && px >= 0.0 => {

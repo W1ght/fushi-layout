@@ -10,6 +10,7 @@ description = "Sandboxed JavaScript engine (QuickJS via rquickjs) and dictionary
 [dependencies]
 # QuickJS-ng（MIT）随 rquickjs-sys 以源码形式内置并用 cc 编译，需要各端 C 编译器；
 # 0.11 是 MSRV 1.85（与本仓 rust-version 一致）的最新版本，0.12+ 需要更新的 rustc。
+# rquickjs-sys 经工作区 [patch.crates-io] 换成 third_party/rquickjs-sys（BigInt 中断补丁，见其 PATCHES.md）。
 # 只用安全 API：内存 / 栈上限与中断回调都是 rquickjs::Runtime 的安全方法，本 crate 零 unsafe。
 # `allocator`：QuickJS 的堆分配经 RustAllocator 走 Rust 全局分配器（与宿主统一记账、便于基准测内存）。
 rquickjs = { version = "0.11", default-features = false, features = ["std", "allocator"] }
