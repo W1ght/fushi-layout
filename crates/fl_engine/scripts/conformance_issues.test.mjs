@@ -30,33 +30,39 @@ function fixture() {
   return { report, issues, comments, writes, api };
 }
 
-test('不同视口和同类矩形差异共用工单，重复运行不写入，复发重开', async () => {
+test('同类跨页面和视口合并，计数变化更新，复发重开，缺测不关闭', async () => {
   const { report, issues, writes, api } = fixture();
-  const page = report.pages.find((p) => p.id.startsWith('regression/'));
+  const [page, other] = report.pages.filter((p) => p.id.startsWith('regression/'));
   page.results = [{ box_rect: 1, cluster_rect: 2 }, {}, { cluster_rect: 3 }];
-  await sync(api, report, run);
-  assert.equal(issues.length, 1);
-  assert.match(issues[0].body, /box_rect × 1，cluster_rect × 2/);
-  assert.ok(issues[0].body.includes(report.variants[2]));
-  issues[0].body += '\n人工笔记';
-  await sync(api, report, { ...run, id: '51' });
-  assert.equal(writes.length, 1);
-  page.results[0].box_rect++;
-  await sync(api, report, run);
-  assert.equal(writes.length, 2);
-  assert.ok(issues[0].body.endsWith('人工笔记'));
-  page.results = [{ tag: 1 }, {}, {}];
+  other.results[2] = { box_rect: 8 };
   await sync(api, report, run);
   assert.equal(issues.length, 2);
-  assert.equal(issues[0].state, 'open');
-  page.results[0] = {};
+  const box = issues.find((item) => item.title.includes('box_rect'));
+  assert.ok(box.body.includes(page.id) && box.body.includes(other.id));
+  assert.ok(box.body.includes(report.variants[2]));
+  assert.match(box.body, /\| 0 \| 0 \| 8 \|/);
+  box.body += '\n人工笔记';
+  await sync(api, report, { ...run, id: '51' });
+  assert.equal(writes.length, 2);
+  page.results[0].box_rect++;
+  await sync(api, report, run);
+  assert.equal(writes.length, 3);
+  assert.ok(box.body.endsWith('人工笔记'));
+  page.results = [{}, {}, {}];
+  other.results[2] = {};
+  const saved = box.body;
+  box.body = box.body.replaceAll(other.id, 'regression/removed.html');
+  await sync(api, report, run);
+  assert.match(box.body, /未复测/);
+  assert.equal(box.state, 'open');
+  box.body = saved;
   await sync(api, report, run);
   assert.ok(issues.every((item) => item.state === 'closed'));
   page.results[1] = { box_rect: 1 };
   await sync(api, report, run);
   assert.equal(issues.length, 2);
-  assert.equal(issues[0].state, 'open');
-  assert.equal(issues[1].state, 'closed');
+  assert.equal(box.state, 'open');
+  assert.equal(issues.filter((item) => item.state === 'closed').length, 1);
 });
 
 test('不接管人工正文或 PR，不重开标记为不计划处理的工单', async () => {

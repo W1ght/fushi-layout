@@ -40,10 +40,10 @@ export function caseIds() {
   ];
 }
 
-export const families = new Map([
-  ['box_rect', 'geometry'], ['cluster_rect', 'geometry'],
-  ['path', 'tree'], ['tag', 'tree'], ['missing_child', 'tree'], ['extra_child', 'tree'],
-  ['text_nodes', 'text'], ['clusters', 'text'], ['cluster_offset', 'text'],
+export const kinds = new Map([
+  ['box_rect', '元素矩形'], ['cluster_rect', '字素簇矩形'],
+  ['path', '元素路径'], ['tag', '元素标签'], ['missing_child', '缺少子元素'], ['extra_child', '多出子元素'],
+  ['text_nodes', '文本节点'], ['clusters', '字素簇切分'], ['cluster_offset', '字素簇偏移'],
 ]);
 
 /** @typedef {Record<string, number>} Counts */
@@ -59,7 +59,7 @@ export function mismatchCounts(result) {
   const counts = {};
   for (const { kind } of items) {
     // meta 不同表示环境不一致，不能把这一轮当成排版差异。
-    if (!families.has(kind)) throw new Error('对照环境不匹配或差异类型未知');
+    if (!kinds.has(kind)) throw new Error('对照环境不匹配或差异类型未知');
     counts[kind] = (counts[kind] ?? 0) + 1;
   }
   return counts;
@@ -80,7 +80,7 @@ export function validate(report, expected = caseIds()) {
     for (const counts of results) {
       if (!counts || typeof counts !== 'object' || Array.isArray(counts)) throw new Error('变体无结果');
       for (const [kind, n] of Object.entries(counts)) {
-        if (!families.has(kind) || !Number.isSafeInteger(n) || n < 1) throw new Error('差异计数无效');
+        if (!kinds.has(kind) || !Number.isSafeInteger(n) || n < 1) throw new Error('差异计数无效');
       }
     }
   }
