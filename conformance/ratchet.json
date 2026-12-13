@@ -24,6 +24,14 @@
       "pass": 6,
       "total": 6
     },
+    "armenian/hyphens": {
+      "pass": 6,
+      "total": 6
+    },
+    "armenian/line-break": {
+      "pass": 6,
+      "total": 6
+    },
     "bengali/line-break": {
       "pass": 6,
       "total": 6
@@ -216,6 +224,26 @@
       "pass": 0,
       "total": 6
     },
+    "ethiopic/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "georgian/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "greek/combining-marks": {
+      "pass": 3,
+      "total": 6
+    },
+    "greek/line-break": {
+      "pass": 3,
+      "total": 6
+    },
+    "greek/text-transform": {
+      "pass": 0,
+      "total": 6
+    },
     "gujarati/line-break": {
       "pass": 6,
       "total": 6
@@ -292,6 +320,18 @@
       "pass": 6,
       "total": 6
     },
+    "hebrew/bidi": {
+      "pass": 0,
+      "total": 6
+    },
+    "hebrew/line-break": {
+      "pass": 0,
+      "total": 6
+    },
+    "hebrew/marks": {
+      "pass": 0,
+      "total": 6
+    },
     "japanese/emphasis-marks": {
       "pass": 9,
       "total": 9
@@ -327,6 +367,22 @@
     "japanese/vertical-ruby": {
       "pass": 9,
       "total": 9
+    },
+    "khmer/dictionary-line-break": {
+      "pass": 0,
+      "total": 6
+    },
+    "khmer/shaping": {
+      "pass": 0,
+      "total": 6
+    },
+    "lao/dictionary-line-break": {
+      "pass": 3,
+      "total": 6
+    },
+    "lao/marks": {
+      "pass": 3,
+      "total": 6
     },
     "latin/combining-marks": {
       "pass": 6,
@@ -364,6 +420,26 @@
       "pass": 0,
       "total": 6
     },
+    "myanmar/dictionary-line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "myanmar/shaping": {
+      "pass": 3,
+      "total": 6
+    },
+    "persian-urdu/bidi": {
+      "pass": 6,
+      "total": 6
+    },
+    "persian-urdu/joining": {
+      "pass": 6,
+      "total": 6
+    },
+    "persian-urdu/nastaliq": {
+      "pass": 6,
+      "total": 6
+    },
     "sinhala/line-break": {
       "pass": 6,
       "total": 6
@@ -399,6 +475,14 @@
     "thai/text-align-justify": {
       "pass": 3,
       "total": 3
+    },
+    "tibetan/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "tibetan/shaping": {
+      "pass": 6,
+      "total": 6
     }
   }
 }
