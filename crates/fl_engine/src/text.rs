@@ -1268,6 +1268,59 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要本地锁定字体 conformance/fonts/files/NotoSansHebrew.ttf"]
+    fn variable_font_pairpos_format1_applies_full_variation_delta_in_internal_order() {
+        use super::{shape_run, FontRegistry, ShapeOptions};
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fonts/files/NotoSansHebrew.ttf");
+        let mut fonts = FontRegistry::new();
+        fonts
+            .load_file("FL Noto Sans Hebrew", &font_path)
+            .expect("加载 NotoSansHebrew.ttf 失败");
+        let font = fonts.get("FL Noto Sans Hebrew").expect("字体已注册");
+
+        // 默认轴为 wght=100。PairPos Format 1 的 ר→פ 在默认主轴上字距为 0，全部来自
+        // Device::Variation（wght=400 下 −11.25）；ל→פ 为 −20 + 4.25。期望值为 fontTools
+        // 在 wght=400 下算出的首字形前进量（ר 523、ל 522 设计单位，1000 px 下 1 单位 = 1 px）。
+        let opts = |rtl: bool| ShapeOptions {
+            font_size: 1000.0,
+            font_weight: 400,
+            rtl,
+            vertical: false,
+            lang: Some("he"),
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            han_kerning: false,
+            prev_char: None,
+            next_char: None,
+            extra_features: &[],
+        };
+        let advances = |text: &str, rtl: bool| -> Vec<f64> {
+            shape_run(text, font, opts(rtl))
+                .glyphs
+                .iter()
+                .map(|g| g.x_advance)
+                .collect()
+        };
+        for (text, reversed, first_advance) in [("רפ", "פר", 511.75), ("לפ", "פל", 505.75)]
+        {
+            // RTL 输出为视觉顺序，逻辑首字形在末尾。
+            assert_eq!(
+                advances(text, true).last().copied(),
+                Some(first_advance),
+                "{text:?} rtl"
+            );
+            // 强制 LTR 时 HarfBuzz 倒转字素后仍按 RTL 整形（hb_ensure_native_direction），
+            // 字形与前进量应与倒序文本的 RTL 整形逐一相同。
+            assert_eq!(
+                advances(text, false),
+                advances(reversed, true),
+                "{text:?} 强制 LTR"
+            );
+        }
+    }
+
+    #[test]
     fn blink_ascii_fast_break_matches_chromium_rules() {
         use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
 
@@ -1732,6 +1785,7 @@ pub(crate) fn shape_with_script(
         shaped_script,
         opts.lang,
         opts.vertical,
+        gpos_order_is_backward(shaped_script, text, opts.rtl, opts.vertical),
         &features,
     );
 
@@ -1794,26 +1848,41 @@ pub(crate) fn shape_with_script(
     }
 }
 
-/// 恢复可变字体在非默认轴坐标下的小数前进量残差（设计单位）。
+/// 补回可变字体在非默认轴坐标下 `GPOS` 字距变化量与 `rustybuzz` 实际施加值之差（设计单位）。
 ///
-/// `ttf-parser` 的 `HVAR`/`VVAR` 与 `rustybuzz` 的 `GPOS` `Device::Variation` 在缩放前将浮点增量
-/// 四舍五入为整数设计单位，而 Blink/HarfBuzz 在 16.16 定点像素尺度下保留小数增量。
-/// 此处逐字形补回 `exact - rounded` 残差，使 `x_advance` / `y_advance` 与 HarfBuzz 缩放精度一致。
+/// 两类偏差，按 HarfBuzz（Blink 同款）的结果补齐：
+/// - 小数部分：`rustybuzz` 把 `Device::Variation` 增量四舍五入为整数设计单位，HarfBuzz 在
+///   16.16 定点像素尺度下保留小数；
+/// - PairPos Format 1 的整个增量：`ttf-parser` 0.25 解析 PairValueRecord 的设备表偏移时以
+///   记录数组为基准，而 OpenType 规定以 PairSet 起点为基准，设备表落在切片外即丢失，
+///   `rustybuzz` 只施加了默认主轴上的字距（Noto Sans Hebrew 等默认轴为细体的字体在
+///   `wght=400` 下整对字距缺失）。这里从原始 `GPOS` 字节按规范偏移重新取设备表。
+///
+/// `GPOS` 按内部整形方向的顺序施加；内部方向为反向时输出是其倒序，`backward` 时倒序走字形。
 fn variable_font_advance_residuals(
     face: &rustybuzz::Face<'_>,
     infos: &[rustybuzz::GlyphInfo],
     shaped_script: Script,
     lang: Option<&str>,
     vertical: bool,
+    backward: bool,
     features: &[Feature],
 ) -> Vec<f64> {
     if infos.is_empty() || !face.is_variable() || !face.has_non_default_variation_coordinates() {
         return Vec::new();
     }
+    let mut logical: Vec<(usize, rustybuzz::ttf_parser::GlyphId)> = infos
+        .iter()
+        .enumerate()
+        .map(|(idx, info)| (idx, rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16)))
+        .collect();
+    if backward {
+        logical.reverse();
+    }
     let mut residuals = vec![0.0_f64; infos.len()];
     add_gpos_kern_variation_residuals(
         face,
-        infos,
+        &logical,
         shaped_script,
         lang,
         vertical,
@@ -1823,9 +1892,96 @@ fn variable_font_advance_residuals(
     residuals
 }
 
+/// `rustybuzz`（同 HarfBuzz `hb_ensure_native_direction`）内部整形方向是否为反向（RTL）。
+///
+/// 水平方向与文字系统固有方向不一致时，HarfBuzz 先倒转字素再按固有方向整形，最后输出
+/// 请求方向的视觉顺序：强制 LTR 的希伯来文内部仍按 RTL 施加 `GPOS`，RTL 中的拉丁文与
+/// 公用字符内部按 LTR 施加。固有方向表镜像 `hb_script_get_horizontal_direction`。
+fn gpos_order_is_backward(script: Script, text: &str, rtl: bool, vertical: bool) -> bool {
+    use rustybuzz::script as sc;
+    if vertical {
+        return false;
+    }
+    // `UnicodeBuffer::script` 对未定文字系统返回 UNKNOWN，内部此时不改方向。
+    if script == sc::UNKNOWN {
+        return rtl;
+    }
+    let native_rtl = match script {
+        sc::ARABIC
+        | sc::HEBREW
+        | sc::SYRIAC
+        | sc::THAANA
+        | sc::CYPRIOT
+        | sc::KHAROSHTHI
+        | sc::PHOENICIAN
+        | sc::NKO
+        | sc::LYDIAN
+        | sc::AVESTAN
+        | sc::IMPERIAL_ARAMAIC
+        | sc::INSCRIPTIONAL_PAHLAVI
+        | sc::INSCRIPTIONAL_PARTHIAN
+        | sc::OLD_SOUTH_ARABIAN
+        | sc::OLD_TURKIC
+        | sc::SAMARITAN
+        | sc::MANDAIC
+        | sc::MEROITIC_CURSIVE
+        | sc::MEROITIC_HIEROGLYPHS
+        | sc::MANICHAEAN
+        | sc::MENDE_KIKAKUI
+        | sc::NABATAEAN
+        | sc::OLD_NORTH_ARABIAN
+        | sc::PALMYRENE
+        | sc::PSALTER_PAHLAVI
+        | sc::HATRAN
+        | sc::ADLAM
+        | sc::HANIFI_ROHINGYA
+        | sc::OLD_SOGDIAN
+        | sc::SOGDIAN
+        | sc::ELYMAIC
+        | sc::CHORASMIAN
+        | sc::YEZIDI
+        | sc::OLD_UYGHUR => Some(true),
+        // harfbuzz#1000：这些文字系统两种方向都有，不改请求方向。
+        sc::OLD_HUNGARIAN | sc::OLD_ITALIC | sc::RUNIC | sc::TIFINAGH => None,
+        _ => Some(false),
+    };
+    match native_rtl {
+        // 固有 RTL 文字系统里只有数字（或区域指示符）、没有字母的 LTR 段按 LTR 整形。
+        Some(true) if !rtl => !only_numbers_or_regional_indicators(text),
+        Some(native) => native,
+        None => rtl,
+    }
+}
+
+/// 镜像 HarfBuzz 的判断：含十进制数字或区域指示符且不含字母。
+fn only_numbers_or_regional_indicators(text: &str) -> bool {
+    use icu_properties::GeneralCategoryGroup;
+    let mut found = false;
+    for c in text.chars() {
+        let gc = maps::general_category().get(c);
+        if gc == GeneralCategory::DecimalNumber {
+            found = true;
+        } else if GeneralCategoryGroup::Letter.contains(gc) {
+            return false;
+        } else if matches!(u32::from(c), 0x1F1E6..=0x1F1FF) {
+            found = true;
+        }
+    }
+    found
+}
+
+/// 逐对补字距变化量时共用的只读上下文。
+struct PairResidualContext<'a> {
+    gdef: rustybuzz::ttf_parser::gdef::Table<'a>,
+    coords: &'a [rustybuzz::ttf_parser::NormalizedCoordinate],
+    /// 原始 `GPOS` 表字节，用于按规范偏移解析 PairPos Format 1 的设备表。
+    raw_gpos: Option<&'a [u8]>,
+    vertical: bool,
+}
+
 fn add_gpos_kern_variation_residuals(
     face: &rustybuzz::Face<'_>,
-    infos: &[rustybuzz::GlyphInfo],
+    glyphs: &[(usize, rustybuzz::ttf_parser::GlyphId)],
     shaped_script: Script,
     lang: Option<&str>,
     vertical: bool,
@@ -1848,48 +2004,68 @@ fn add_gpos_kern_variation_residuals(
     if lookup_indices.is_empty() {
         return;
     }
-    let coords = face.variation_coordinates();
+    let ctx = PairResidualContext {
+        gdef,
+        coords: face.variation_coordinates(),
+        raw_gpos: face.raw_face().table(Tag::from_bytes(b"GPOS")),
+        vertical,
+    };
     for lookup_idx in lookup_indices {
         if let Some(lookup) = gpos.lookups.get(lookup_idx) {
-            apply_pair_lookup_residuals(lookup, gdef, coords, infos, vertical, residuals);
+            apply_pair_lookup_residuals(lookup, lookup_idx, &ctx, glyphs, residuals);
         }
     }
 }
 
+/// `glyphs` 为逻辑顺序的 `(输出下标, 字形)`，残差按输出下标累加。
 fn apply_pair_lookup_residuals(
     lookup: rustybuzz::ttf_parser::opentype_layout::Lookup<'_>,
-    gdef: rustybuzz::ttf_parser::gdef::Table<'_>,
-    coords: &[rustybuzz::ttf_parser::NormalizedCoordinate],
-    infos: &[rustybuzz::GlyphInfo],
-    vertical: bool,
+    lookup_idx: u16,
+    ctx: &PairResidualContext<'_>,
+    glyphs: &[(usize, rustybuzz::ttf_parser::GlyphId)],
     residuals: &mut [f64],
 ) {
-    use rustybuzz::ttf_parser::gpos::PositioningSubtable;
-    use rustybuzz::ttf_parser::GlyphId;
+    use rustybuzz::ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
 
+    let ignored = |gid| is_lookup_ignored_glyph(lookup.flags, ctx.gdef, gid);
     let mut i = 0;
-    while i < infos.len() {
-        if is_lookup_ignored_glyph(lookup.flags, gdef, GlyphId(infos[i].glyph_id as u16)) {
+    while i < glyphs.len() {
+        let (out1, g1) = glyphs[i];
+        if ignored(g1) {
             i += 1;
             continue;
         }
-        let Some(j) = ((i + 1)..infos.len()).find(|&k| {
-            !is_lookup_ignored_glyph(lookup.flags, gdef, GlyphId(infos[k].glyph_id as u16))
-        }) else {
+        let Some(j) = ((i + 1)..glyphs.len()).find(|&k| !ignored(glyphs[k].1)) else {
             break;
         };
-        let g1 = GlyphId(infos[i].glyph_id as u16);
-        let g2 = GlyphId(infos[j].glyph_id as u16);
+        let (out2, g2) = glyphs[j];
         let matched = lookup
             .subtables
             .into_iter::<PositioningSubtable<'_>>()
-            .find_map(|sub| match sub {
-                PositioningSubtable::Pair(pair) => lookup_pair_adjustment(pair, g1, g2),
+            .enumerate()
+            .find_map(|(sub_idx, sub)| match sub {
+                PositioningSubtable::Pair(pair) => {
+                    lookup_pair_adjustment(pair, g1, g2).map(|recs| (sub_idx, pair, recs))
+                }
                 _ => None,
             });
-        if let Some((v1, v2)) = matched {
-            residuals[i] += variation_device_advance_residual(&v1, gdef, coords, vertical);
-            residuals[j] += variation_device_advance_residual(&v2, gdef, coords, vertical);
+        if let Some((sub_idx, pair, (v1, v2))) = matched {
+            let true_devices = match pair {
+                PairAdjustment::Format1 { coverage, .. } => coverage
+                    .get(g1)
+                    .and_then(|cov_idx| {
+                        let sub = raw_gpos_subtable(ctx.raw_gpos?, lookup_idx, sub_idx)?;
+                        raw_pair_format1_devices(sub, cov_idx, g2.0, ctx.vertical)
+                    })
+                    .unwrap_or([None, None]),
+                // Format 2 的设备表偏移以子表为基准，`ttf-parser` 解析正确。
+                PairAdjustment::Format2 { .. } => [
+                    parsed_variation_device(&v1, ctx.vertical),
+                    parsed_variation_device(&v2, ctx.vertical),
+                ],
+            };
+            residuals[out1] += device_advance_correction(&v1, true_devices[0], ctx);
+            residuals[out2] += device_advance_correction(&v2, true_devices[1], ctx);
             // 对齐 HarfBuzz `PairSet::apply`：匹配后 `if (len2) pos++; buffer->idx = pos;`。
             // 第二个值记录非空时第二个字形已被本对调整过，下一对从它之后开始；否则它作为下一对的首字形。
             i = if is_empty_value_record(&v2) { j } else { j + 1 };
@@ -1913,23 +2089,124 @@ fn is_lookup_ignored_glyph(
     }
 }
 
-fn variation_device_advance_residual(
+/// `ttf-parser` 解析出的前进方向 `Device::Variation` 索引 `(外层, 内层)`。
+fn parsed_variation_device(
     rec: &rustybuzz::ttf_parser::gpos::ValueRecord<'_>,
-    gdef: rustybuzz::ttf_parser::gdef::Table<'_>,
-    coords: &[rustybuzz::ttf_parser::NormalizedCoordinate],
     vertical: bool,
-) -> f64 {
+) -> Option<(u16, u16)> {
     use rustybuzz::ttf_parser::gpos::Device;
     let dev = if vertical {
         rec.y_advance_device
     } else {
         rec.x_advance_device
     };
-    let Some(Device::Variation(var)) = dev else {
-        return 0.0;
+    match dev {
+        Some(Device::Variation(var)) => Some((var.outer_index, var.inner_index)),
+        _ => None,
+    }
+}
+
+/// 应得的变化量（`true_device` 的精确值）减去 `rustybuzz` 已施加的值
+/// （它按 `ttf-parser` 解析出的设备表取整施加；`Device::Hinting` 在无 ppem 时不施加）。
+fn device_advance_correction(
+    parsed: &rustybuzz::ttf_parser::gpos::ValueRecord<'_>,
+    true_device: Option<(u16, u16)>,
+    ctx: &PairResidualContext<'_>,
+) -> f64 {
+    let delta = |dev: Option<(u16, u16)>| {
+        dev.and_then(|(outer, inner)| ctx.gdef.glyph_variation_delta(outer, inner, ctx.coords))
     };
-    gdef.glyph_variation_delta(var.outer_index, var.inner_index, coords)
-        .map_or(0.0, |v| f64::from(v) - f64::from(v.round()))
+    let exact = delta(true_device).map_or(0.0, f64::from);
+    let applied =
+        delta(parsed_variation_device(parsed, ctx.vertical)).map_or(0.0, |v| f64::from(v.round()));
+    exact - applied
+}
+
+fn read_be_u16(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes = data.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// 原始 `GPOS` 字节里第 `lookup_idx` 个查找的第 `sub_idx` 个子表（展开 Extension 查找）。
+fn raw_gpos_subtable(gpos: &[u8], lookup_idx: u16, sub_idx: usize) -> Option<&[u8]> {
+    // GPOS 头：majorVersion、minorVersion、scriptList、featureList、lookupList（均为 Offset16）。
+    let lookup_list = gpos.get(usize::from(read_be_u16(gpos, 8)?)..)?;
+    let lookup_offset = read_be_u16(lookup_list, 2 + 2 * usize::from(lookup_idx))?;
+    let lookup = lookup_list.get(usize::from(lookup_offset)..)?;
+    let lookup_type = read_be_u16(lookup, 0)?;
+    if sub_idx >= usize::from(read_be_u16(lookup, 4)?) {
+        return None;
+    }
+    let sub = lookup.get(usize::from(read_be_u16(lookup, 6 + 2 * sub_idx)?)..)?;
+    if lookup_type == 9 {
+        // ExtensionPosFormat1：posFormat、extensionLookupType、Offset32 extensionOffset。
+        let ext = usize::try_from(read_be_u32(sub, 4)?).ok()?;
+        return sub.get(ext..);
+    }
+    Some(sub)
+}
+
+/// PairPos Format 1 子表里 `(第一字形的覆盖下标, 第二字形)` 两个值记录的前进方向
+/// `Device::Variation` 索引。设备表偏移以 PairSet 起点为基准（OpenType GPOS PairPosFormat1）。
+fn raw_pair_format1_devices(
+    sub: &[u8],
+    cov_idx: u16,
+    second: u16,
+    vertical: bool,
+) -> Option<[Option<(u16, u16)>; 2]> {
+    if read_be_u16(sub, 0)? != 1 {
+        return None;
+    }
+    let formats = [read_be_u16(sub, 4)?, read_be_u16(sub, 6)?];
+    if cov_idx >= read_be_u16(sub, 8)? {
+        return None;
+    }
+    let set = sub.get(usize::from(read_be_u16(sub, 10 + 2 * usize::from(cov_idx))?)..)?;
+    let count = usize::from(read_be_u16(set, 0)?);
+    let lens = formats.map(|f| 2 * f.count_ones() as usize);
+    let record_len = 2 + lens[0] + lens[1];
+    let record_at = |k: usize| 2 + k * record_len;
+    // PairValueRecord 按第二字形升序排列，二分查找。
+    let (mut lo, mut hi) = (0, count);
+    let mut found = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match read_be_u16(set, record_at(mid))?.cmp(&second) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
+                found = Some(mid);
+                break;
+            }
+        }
+    }
+    let record = record_at(found?);
+    let device_bit: u16 = if vertical { 0x0080 } else { 0x0040 };
+    let device = |format: u16, start: usize| -> Option<(u16, u16)> {
+        if format & device_bit == 0 {
+            return None;
+        }
+        // 值记录字段按格式位从低到高排列，每个 2 字节。
+        let field = (format & (device_bit - 1)).count_ones() as usize;
+        let offset = usize::from(read_be_u16(set, start + 2 * field)?);
+        if offset == 0 {
+            return None;
+        }
+        let table = set.get(offset..)?;
+        // deltaFormat 0x8000 = VariationIndex：deltaSetOuterIndex、deltaSetInnerIndex。
+        (read_be_u16(table, 4)? == 0x8000)
+            .then(|| Some((read_be_u16(table, 0)?, read_be_u16(table, 2)?)))
+            .flatten()
+    };
+    Some([
+        device(formats[0], record + 2),
+        device(formats[1], record + 2 + lens[0]),
+    ])
 }
 
 fn collect_gpos_feature_lookups(

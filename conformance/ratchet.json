@@ -321,15 +321,15 @@
       "total": 6
     },
     "hebrew/bidi": {
-      "pass": 0,
+      "pass": 6,
       "total": 6
     },
     "hebrew/line-break": {
-      "pass": 0,
+      "pass": 6,
       "total": 6
     },
     "hebrew/marks": {
-      "pass": 0,
+      "pass": 6,
       "total": 6
     },
     "japanese/emphasis-marks": {
