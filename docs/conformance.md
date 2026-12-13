@@ -145,6 +145,26 @@ node conformance/hosts/reader/host.mjs summary
 
 书的内容（解包、章节、L1、diff）只写 `--out`（默认 `conformance/out/reader`，已 gitignore）或仓库外；`--out` 指向仓库里其余位置时拒绝运行。
 
+## L1 差异自动跟踪
+
+PR 和主线 CI 使用锁定的 Linux Chrome 对照 `smoke/`、`features/` 和引擎回归页的三个视口。
+在 Actions 的 `l1-differences` 中查看逐页 `.diff`、格子统计和 `l1-issues.json`。
+只有本仓库推送到 `main` 且两个只读作业均成功后，独立作业才有权写入 Issue。
+完整对照中已知的不一致会进入跟踪。渲染错误、环境错配、漏跑和解析失败会阻止同步。
+这与格子基线检查独立。当前范围不含 L2、WPT L3、真实词典或本地书籍。
+
+- 同一页面按布局几何、元素结构、字素与文本分组。同类差异在一个 Issue 汇总各视口的数量，计数不变时不重复通知。
+- 整页三个视口全部通过后才关闭机器人创建的 Issue。再次出现时重开原单。手工锁定或标记为不计划处理的工单不自动重开。删除或改名的页面留给维护者确认。
+- 已有工单在 `crates/fl_engine/scripts/conformance_issues.mjs` 的 `existing` 中按用例路径登记。机器人只更新自己的单条评论，不改人工工单正文或状态。首次登记前请核对工单范围。
+- 机器人管理的正文区块以 `<!-- /fl-l1 -->` 结束，人工补充请写在其后。运行链接指向最近一次差异计数变化，附件保留 14 天。
+
+本机复现时使用同版浏览器和锁定字体。以下命令只生成本地文件，退出码 1 表示有差异，报告须在本次运行中完整生成。
+
+```sh
+node conformance/fonts/fetch_fonts.mjs
+node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --output-dir conformance/out/l1-local --issue-report
+```
+
 ## 守卫
 
 - **只升不降**：`conformance/ratchet.json` 每个「文字/特性」格子的通过数，CI 里下降即红。

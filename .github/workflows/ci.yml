@@ -32,6 +32,8 @@ jobs:
         run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
 
   reference:
+    outputs:
+      l1_report: ${{ steps.engine.outputs.report }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,6 +61,7 @@ jobs:
           node --test crates/fl_engine/scripts/conformance_output.test.mjs
           node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs
           node --test conformance/reference/batch.test.mjs
+          node --test crates/fl_engine/scripts/conformance_issues.test.mjs
           for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/fushi/classify.test.mjs
           node --check conformance/hosts/reader/host.mjs
@@ -126,3 +129,44 @@ jobs:
           name: reference-smoke-wpt
           path: conformance/out/reference
           retention-days: 14
+      - name: 引擎 L1 三视口对照
+        id: engine
+        run: |
+          set -euo pipefail
+          out=conformance/out/l1-ci
+          mkdir "$out"
+          status=0
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --output-dir "$out" --issue-report || status=$?
+          # 退出码 1 只有在完整报告写出后才代表可跟踪的差异。
+          if (( status > 1 )); then exit "$status"; fi
+          test -s "$out/l1-issues.json"
+          printf 'report=%s\n' "$(cat "$out/l1-issues.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: l1-differences
+          path: |
+            conformance/out/l1-ci/*.json
+            conformance/out/l1-ci/engine/**/*.diff
+            conformance/out/l1-ci/engine-regression/**/*.diff
+          retention-days: 14
+
+  sync-l1-issues:
+    needs: [rust, reference]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'hajisensai/fushi-layout'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: 更新对照差异工单
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          L1_REPORT: ${{ needs.reference.outputs.l1_report }}
+        run: node crates/fl_engine/scripts/conformance_issues.mjs

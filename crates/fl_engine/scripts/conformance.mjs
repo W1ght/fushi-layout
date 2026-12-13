@@ -5,7 +5,7 @@
 //   node crates/fl_engine/scripts/conformance.mjs --chrome <chrome-headless-shell>
 //        [--extractor conformance/reference/extract.mjs] [--reference conformance/out/reference]
 //        [--matrix-injection layer|style-element|none] [--hyphen-data <dir>]
-//        [--concurrency 1] [--skip-extract] [--output-dir conformance/out] [--results <文件>]
+//        [--concurrency 1] [--skip-extract] [--output-dir conformance/out] [--issue-report] [--results <文件>]
 //
 // 用例分两组：
 //   语料      conformance/corpus 下的 smoke/ 与 features/：按用例的 <meta name="fl-features"> 计入 ratchet 格子，
@@ -23,25 +23,17 @@
 // 退出码：0 全部通过；1 有用例不一致（或引擎对该用例报错）；2 用法 / 前置条件错误。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { MATRIX_DEFAULTS, formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
+import {
+  caseIds, checkBatch, corpus, mismatchCounts, regressionRoot, SUITES, validate, VARIANTS, variantId,
+} from './conformance_report.mjs';
 import { compareCase, outputPaths } from './conformance_output.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
-const corpus = join(repo, 'conformance', 'corpus');
-const regressionRoot = join(repo, 'crates', 'fl_engine', 'tests', 'corpus');
-/** 计入 ratchet 格子的语料子目录。 */
-const SUITES = ['smoke', 'features'];
-const VARIANTS = [
-  { viewport: '360x640', dpr: '2', fontSize: '16', lineHeight: 'normal' },
-  { viewport: '390x844', dpr: '3', fontSize: '20', lineHeight: '1.5' },
-  { viewport: '1920x1080', dpr: '1', fontSize: '14', lineHeight: '2.0' },
-];
-
 /** @param {string} msg @returns {never} */
 function fail(msg) {
   console.error(msg);
@@ -58,6 +50,7 @@ function parseArgs(argv) {
     hyphenData: null,
     concurrency: '1',
     skipExtract: false,
+    issueReport: false,
     results: null,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -69,6 +62,7 @@ function parseArgs(argv) {
     else if (a === '--matrix-injection') opt.injection = next();
     else if (a === '--hyphen-data') opt.hyphenData = resolve(next());
     else if (a === '--concurrency') opt.concurrency = next();
+    else if (a === '--issue-report') opt.issueReport = true;
     else if (a === '--skip-extract') opt.skipExtract = true;
     else if (a === '--output-dir') opt.outputDir = resolve(next());
     else if (a === '--results') opt.results = resolve(next());
@@ -82,32 +76,6 @@ function parseArgs(argv) {
     if (existsSync(d)) opt.hyphenData = d;
   }
   return { ...opt, ...outputPaths(join(repo, 'conformance', 'out'), opt) };
-}
-
-/** 列出 root 下（限 dirs 子目录）全部 .html，返回相对 root 的 POSIX 路径。 */
-function listCases(root, dirs) {
-  const out = [];
-  const walk = (dir) => {
-    for (const name of readdirSync(dir).sort()) {
-      const p = join(dir, name);
-      if (statSync(p).isDirectory()) walk(p);
-      else if (name.endsWith('.html')) out.push(relative(root, p).split(sep).join('/'));
-    }
-  };
-  for (const d of dirs) if (existsSync(d)) walk(d);
-  return out;
-}
-
-function variantId(v) {
-  const [vw, vh] = v.viewport.split('x').map(Number);
-  return formatVariantId({
-    ...MATRIX_DEFAULTS,
-    vw,
-    vh,
-    dpr: Number(v.dpr),
-    fontSize: Number(v.fontSize),
-    lineHeight: v.lineHeight,
-  });
 }
 
 function run(cmd, args, quiet = false) {
@@ -127,6 +95,7 @@ const groups = [
   {
     name: '语料（smoke + features）',
     root: corpus,
+    prefix: '',
     inputs: SUITES.map((s) => join(corpus, s)),
     caseRootArgs: [],
     reference: opt.reference,
@@ -135,14 +104,18 @@ const groups = [
   {
     name: '引擎回归语料',
     root: regressionRoot,
+    prefix: 'regression/',
     inputs: [regressionRoot],
     caseRootArgs: ['--case-root', regressionRoot],
     reference: join(opt.reference, 'fl_engine-regression'),
     out: opt.regressionDir,
   },
 ];
+const ids = caseIds();
+const pages = new Map(ids.map((id) => [id, { id, results: [] }]));
 for (const g of groups) {
-  g.cases = listCases(g.root, g.inputs);
+  g.cases = ids.filter((id) => id.startsWith('regression/') === Boolean(g.prefix))
+    .map((id) => id.slice(g.prefix.length));
   if (g.cases.length === 0) fail(`${g.name} 没有用例`);
 }
 
@@ -172,12 +145,17 @@ for (const v of VARIANTS) {
       ];
       if (opt.hyphenData) args.push('--hyphen-data', opt.hyphenData);
       let pass;
+      let compared;
       try {
         pass = compareCase(
           ref, act,
           () => run(engine, args, true),
-          () => run(differ, ['diff', ref, act], true),
+          () => {
+            compared = run(differ, ['diff', ref, act], true);
+            return compared;
+          },
         );
+        if (opt.issueReport) pages.get(g.prefix + id).results.push(mismatchCounts(compared));
       } catch (error) {
         fail(`对照文件处理失败：${error.message}`);
       }
@@ -206,6 +184,13 @@ batchArgs.push('--baseline', join(repo, 'conformance', 'ratchet.json'));
 batchArgs.push('--ratchet-out', opt.results, '--report-out', opt.report);
 const b = run(differ, batchArgs, true);
 if (b.status !== 0 && b.status !== 1) fail(`fl-conformance batch 失败（退出码 ${b.status}）：${b.stderr}`);
+
+if (opt.issueReport) {
+  const report = { variants: VARIANTS.map(variantId), pages: [...pages.values()] };
+  validate(report, ids);
+  checkBatch(report, JSON.parse(readFileSync(opt.report, 'utf8')));
+  writeFileSync(join(dirname(opt.report), 'l1-issues.json'), JSON.stringify(report) + '\n');
+}
 
 const passed = results.filter((r) => r.pass).length;
 console.log(`总计 ${passed}/${results.length}；ratchet 结果写入 ${relative(repo, opt.results)}`);
