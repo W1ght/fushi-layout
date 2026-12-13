@@ -2481,6 +2481,21 @@ impl<'a> LayoutContext<'a> {
         for it in line_items {
             self.unite_inline_ancestors(it.owner_elem, container_id, &mut seen, &mut ext);
             match &it.payload {
+                InlinePayload::RubyColumn {
+                    ruby_elem,
+                    base_items,
+                    ..
+                } => {
+                    // 基文中的大字号行内盒也参与本行高度。rt 使用独立的注音基线。
+                    for base in base_items {
+                        self.unite_inline_ancestors(
+                            base.owner_elem,
+                            *ruby_elem,
+                            &mut seen,
+                            &mut ext,
+                        );
+                    }
+                }
                 InlinePayload::Atomic { elem_id } => {
                     if let Some(a) = self.atomic_boxes.get(elem_id) {
                         ext.unite(VExtent {
@@ -4589,6 +4604,23 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 由实际排字的行内片段决定 em 边界，避免把仅用来包裹小字的外层字号也计入。
+    fn ruby_run_extent(&self, items: &[InlineItem], fallback: NodeId) -> VExtent {
+        let mut owners = items
+            .iter()
+            .filter(|it| it.is_plain_text())
+            .map(|it| it.owner_elem);
+        let mut last = owners.next().unwrap_or(fallback);
+        let mut extent = self.ruby_em_extent(self.style(last));
+        for owner in owners {
+            if owner != last {
+                extent.unite(self.ruby_em_extent(self.style(owner)));
+                last = owner;
+            }
+        }
+        extent
+    }
+
     /// 基文的 em 下沿紧贴下置注音的 em 上沿。同行多列共用一条注音基线，
     /// 只扩展原有下行距容不下的部分，基文本身的基线不动。
     fn under_ruby_offset(&self, items: &[InlineItem], line: &mut VExtent) -> Option<f64> {
@@ -4598,6 +4630,7 @@ impl<'a> LayoutContext<'a> {
             let InlinePayload::RubyColumn {
                 ruby_elem,
                 rt_elem: Some(rt),
+                base_items,
                 rt_items,
                 ..
             } = &item.payload
@@ -4608,8 +4641,8 @@ impl<'a> LayoutContext<'a> {
             if rt_items.is_empty() || base.ruby_position != RubyPosition::Under {
                 continue;
             }
-            base_descent = base_descent.max(self.ruby_em_extent(base).descent);
-            let rt_extent = self.ruby_em_extent(self.style(*rt));
+            base_descent = base_descent.max(self.ruby_run_extent(base_items, *ruby_elem).descent);
+            let rt_extent = self.ruby_run_extent(rt_items, *rt);
             if let Some(extent) = &mut annotations {
                 extent.unite(rt_extent);
             } else {
@@ -4708,6 +4741,55 @@ impl<'a> LayoutContext<'a> {
         (start_x, cursor_x)
     }
 
+    /// Ruby 列单独排布，不经过普通行内片段的祖先盒收集。基文和注音各用
+    /// 自己的基线，遇到 ruby 或 rt 本身就停止，避免把探出计入外层盒。
+    fn place_ruby_text(
+        &mut self,
+        bounds: &mut BTreeMap<NodeId, Rect>,
+        item: &InlineItem,
+        container: NodeId,
+        fragment: Rect,
+        baseline: RubyBaseline,
+    ) {
+        let InlinePayload::Text {
+            text_node_id,
+            cluster_idx,
+            ..
+        } = item.payload
+        else {
+            return;
+        };
+        let mut text_rect = fragment;
+        let mut current = Some(item.owner_elem);
+        while let Some(id) = current {
+            if id == container {
+                break;
+            }
+            let metrics = self.resolve_font_metrics(self.style(id));
+            let size = metrics.ascent + metrics.descent;
+            let rect = match baseline {
+                RubyBaseline::Horizontal(y) => Rect {
+                    y: snap_layout_unit(y - metrics.ascent),
+                    height: size,
+                    ..fragment
+                },
+                RubyBaseline::Vertical(x) => Rect {
+                    x: snap_layout_unit(x - size / 2.0),
+                    width: size,
+                    ..fragment
+                },
+            };
+            if id == item.owner_elem {
+                text_rect = rect;
+            }
+            record_inline_bound(bounds, id, rect);
+            current = self.dom.node(id).parent;
+        }
+        if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+            tc.rects[cluster_idx].push(text_rect);
+        }
+    }
+
     fn place_ruby_column_horizontal(
         &mut self,
         item: &InlineItem,
@@ -4735,12 +4817,7 @@ impl<'a> LayoutContext<'a> {
         // 放置基文字素簇。
         let mut bx = col_start_x;
         for (bit, &adv) in base_items.iter().zip(m.base_advs.iter()) {
-            if let InlinePayload::Text {
-                text_node_id,
-                cluster_idx,
-                ..
-            } = bit.payload
-            {
+            if bit.is_plain_text() {
                 let x0 = floor_layout_unit(bx);
                 let x1 = ceil_layout_unit(bx + adv);
                 let rect = Rect {
@@ -4749,9 +4826,13 @@ impl<'a> LayoutContext<'a> {
                     width: snap_layout_unit((x1 - x0).max(0.0)),
                     height: base_h,
                 };
-                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                    tc.rects[cluster_idx].push(rect);
-                }
+                self.place_ruby_text(
+                    inline_elem_bounds,
+                    bit,
+                    *ruby_elem,
+                    rect,
+                    RubyBaseline::Horizontal(geom.baseline),
+                );
                 bx += adv;
             }
         }
@@ -4778,6 +4859,15 @@ impl<'a> LayoutContext<'a> {
                 } else {
                     (baseline - rt_metrics.ascent, rt_metrics.line_height_normal)
                 }
+            } else if !under
+                && !rt_items.is_empty()
+                && (base_items.iter().any(|it| it.owner_elem != *ruby_elem)
+                    || rt_items.iter().any(|it| it.owner_elem != *rt_id))
+            {
+                let base = self.ruby_run_extent(base_items, *ruby_elem);
+                let rt = self.ruby_run_extent(rt_items, *rt_id);
+                let baseline = geom.baseline - base.ascent - rt.descent;
+                (baseline - rt_metrics.ascent, rt_metrics.line_height_normal)
             } else {
                 horizontal_rt_vertical_span(
                     text_top_y,
@@ -4791,12 +4881,7 @@ impl<'a> LayoutContext<'a> {
             let rt_h = snap_layout_unit(rt_h);
             let mut rx = col_start_x;
             for (rit, &adv) in rt_items.iter().zip(m.rt_advs.iter()) {
-                if let InlinePayload::Text {
-                    text_node_id,
-                    cluster_idx,
-                    ..
-                } = rit.payload
-                {
+                if rit.is_plain_text() {
                     let x0 = floor_layout_unit(rx);
                     let x1 = ceil_layout_unit(rx + adv);
                     let rect = Rect {
@@ -4805,9 +4890,13 @@ impl<'a> LayoutContext<'a> {
                         width: snap_layout_unit((x1 - x0).max(0.0)),
                         height: rt_h,
                     };
-                    if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                        tc.rects[cluster_idx].push(rect);
-                    }
+                    self.place_ruby_text(
+                        inline_elem_bounds,
+                        rit,
+                        *rt_id,
+                        rect,
+                        RubyBaseline::Horizontal(rt_y + rt_metrics.ascent),
+                    );
                     rx += adv;
                 }
             }
@@ -5171,12 +5260,7 @@ impl<'a> LayoutContext<'a> {
         let col_start_y = cursor_y - m.start_overhang;
         let mut by = col_start_y;
         for (bit, &adv) in base_items.iter().zip(m.base_advs.iter()) {
-            if let InlinePayload::Text {
-                text_node_id,
-                cluster_idx,
-                ..
-            } = bit.payload
-            {
+            if bit.is_plain_text() {
                 let y0 = floor_layout_unit(by);
                 let y1 = ceil_layout_unit(by + adv);
                 let rect = Rect {
@@ -5185,9 +5269,13 @@ impl<'a> LayoutContext<'a> {
                     width: box_w,
                     height: snap_layout_unit((y1 - y0).max(0.0)),
                 };
-                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                    tc.rects[cluster_idx].push(rect);
-                }
+                self.place_ruby_text(
+                    inline_elem_bounds,
+                    bit,
+                    *ruby_elem,
+                    rect,
+                    RubyBaseline::Vertical(text_x + box_w / 2.0),
+                );
                 by += adv;
             }
         }
@@ -5217,12 +5305,7 @@ impl<'a> LayoutContext<'a> {
             let rt_w = snap_layout_unit(rt_w);
             let mut ry = col_start_y;
             for (rit, &adv) in rt_items.iter().zip(m.rt_advs.iter()) {
-                if let InlinePayload::Text {
-                    text_node_id,
-                    cluster_idx,
-                    ..
-                } = rit.payload
-                {
+                if rit.is_plain_text() {
                     let y0 = floor_layout_unit(ry);
                     let y1 = ceil_layout_unit(ry + adv);
                     let rect = Rect {
@@ -5231,9 +5314,13 @@ impl<'a> LayoutContext<'a> {
                         width: rt_w,
                         height: snap_layout_unit((y1 - y0).max(0.0)),
                     };
-                    if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                        tc.rects[cluster_idx].push(rect);
-                    }
+                    self.place_ruby_text(
+                        inline_elem_bounds,
+                        rit,
+                        *rt_id,
+                        rect,
+                        RubyBaseline::Vertical(rt_x + rt_w / 2.0),
+                    );
                     ry += adv;
                 }
             }
@@ -5495,6 +5582,12 @@ struct StyledFontSubrun {
     text: String,
     item_indices: Vec<usize>,
     local_ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+enum RubyBaseline {
+    Horizontal(f64),
+    Vertical(f64),
 }
 
 struct MeasuredRuby {
