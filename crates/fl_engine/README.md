@@ -121,9 +121,9 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
   `line-break: anywhere` 的悬挂空白与 `nowrap` / `pre`。
 - 横排 `word-break: break-all` 支持在泰文等 `SA` 字素簇的末标量前换行（如 `น้|ำ`、`ข|ี`），
   同一簇跨行时保留多个矩形。竖排仍以整个扩展字素簇为最小单位。
-- break-all 下 SA 簇的边界按 UAX #29 计算，与 Chromium 不完全一致（Chrome 160 width:0 实测）：
-  高棉文 Chromium 把 coeng 与后一辅音并入同一簇（`ក្|ក|ខ្ម|ែ|រ`），引擎多出 `ខ្|ម`；
-  缅文 Chromium 不在前置元音 `ေ` 两侧断（`တော|်`），引擎断成 `တ|ေ|ာ|်`。
-  两者都不会让行首出现孤立的隐形叠加符。高棉文在 normal / keep-all / anywhere 下同样因簇划分与
+- break-all 下连续的 SA 附标即使分属多个字素簇，也只在最后一个附标前保留候选断点。
+  缅文的 `တ|ေ`、`တေ|ာ`、`တော|်` 因此有不同的断点（Chrome 158，width:0）。
+  隐形叠加符仍不会被拆到行首。高棉文 Chromium 把 coeng 与后一辅音并入同一簇
+  （`ក្|ក|ខ្ម|ែ|រ`），引擎多出 `ខ្|ម`。高棉文在 normal / keep-all / anywhere 下同样因簇划分与
   词典切词和 Chromium 不同（`scripts/layout_probe.mjs` 行结构用例保留失败输出）。
 - 泰文按 ICU4X 词典切词，个别词界与 Chromium（ICU4C 词典）不同（如 `ดี|มาก` 与 `ดีม|า|ก`）。
