@@ -10,21 +10,27 @@ fn render(face: &str, text: &str, width: u32) -> fl_engine::layout::LayoutOutput
     body{{font-size:16px;line-height:1;font-family:test;margin:0;width:{width}px}}
     </style><body>{text}</body>"#
     );
-    render_html(
-        &html,
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        &RenderOptions {
-            case_id: "arabic".into(),
-            viewport_width: 360.,
-            viewport_height: 640.,
-            device_pixel_ratio: 2.,
-            font_size_px: 16.,
-            line_height: "normal".into(),
-            matrix_injection: MatrixInjection::Layer,
-            hyphen_data_dir: None,
+    // 期望值按 DirectWrite 的整数前进宽度推导；FreeType 模型见 tests/glyph_metrics.rs。
+    fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+        || {
+            render_html(
+                &html,
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                &RenderOptions {
+                    case_id: "arabic".into(),
+                    viewport_width: 360.,
+                    viewport_height: 640.,
+                    device_pixel_ratio: 2.,
+                    font_size_px: 16.,
+                    line_height: "normal".into(),
+                    matrix_injection: MatrixInjection::Layer,
+                    hyphen_data_dir: None,
+                },
+            )
+            .unwrap()
         },
     )
-    .unwrap()
 }
 
 fn clusters(face: &str, text: &str, width: u32) -> Vec<Cluster> {

@@ -6854,28 +6854,50 @@ impl<'a> LayoutContext<'a> {
                     let indices: Vec<usize> = (start..i).collect();
                     let subruns =
                         self.split_indexed_style_font_runs(line_items, &indices, vertical);
-                    // 独立行内片段在各自的末端转为 LayoutUnit，不能在跨越盒边时合并余数。
+                    // Blink 断行器给每个文本项结果记 `ShapeResultView::SnappedWidth()`
+                    // （LayoutUnit 上取整），再与可用宽度 + 1 LayoutUnit 比较。
+                    // 跨元素合并整形的子段也要按所属元素分段取整，不能在跨越盒边时合并余数；
+                    // 行末的最后一段同样取整。
                     let mut width = 0.0;
                     let mut owner = None;
                     for sub in subruns {
-                        if !vertical && owner.is_some_and(|id| id != sub.owner_elem) {
-                            total += ceil_layout_unit(width);
-                            width = 0.0;
-                        }
-                        owner = Some(sub.owner_elem);
                         // 与最终字形排布一致：相邻标点的压缩取决于该字体/样式子段
                         // 的直接邻字，不能把整段首尾的上下文套到每一个子段。
                         let first = sub.item_indices[0];
                         let end = sub.item_indices.last().expect("子段非空") + 1;
-                        width += self.measure_subrun(
+                        let shaped = self.measure_subrun(
                             &sub,
                             vertical,
                             prev_line_char(line_items, first),
                             next_line_char(line_items, end),
                             &line_items[sub.item_indices[0]],
                         );
+                        if vertical {
+                            owner = Some(sub.owner_elem);
+                            width += shaped.total_advance;
+                            continue;
+                        }
+                        for g in &shaped.glyphs {
+                            let local = sub
+                                .local_ranges
+                                .partition_point(|&(_, end)| end <= g.cluster_byte);
+                            let item_owner = sub
+                                .item_indices
+                                .get(local)
+                                .map_or(sub.owner_elem, |&k| line_items[k].owner_elem);
+                            if owner.is_some_and(|id| id != item_owner) {
+                                total += ceil_layout_unit(width);
+                                width = 0.0;
+                            }
+                            owner = Some(item_owner);
+                            width += g.x_advance;
+                        }
                     }
-                    total += width;
+                    total += if vertical {
+                        width
+                    } else {
+                        ceil_layout_unit(width)
+                    };
                 }
                 InlinePayload::RubyColumn { .. } => {
                     let m = self.measure_ruby_column(line_items, i, vertical);
@@ -7008,14 +7030,18 @@ impl<'a> LayoutContext<'a> {
         prev_char: Option<char>,
         next_char: Option<char>,
         first: &InlineItem,
-    ) -> f64 {
+    ) -> crate::text::ShapedRun {
         let style = self.style(sub.owner_elem);
         let Some(font) = self.fonts.get(&sub.font_family) else {
-            return 0.0;
+            return crate::text::ShapedRun {
+                font_family: sub.font_family.clone(),
+                total_advance: 0.0,
+                glyphs: Vec::new(),
+            };
         };
         let lang = self.dom.effective_lang(sub.owner_elem);
         let shape_vert = vertical && sub.upright;
-        let shaped = crate::text::shape_context_run(
+        crate::text::shape_context_run(
             &sub.text,
             font,
             ShapeOptions {
@@ -7037,8 +7063,7 @@ impl<'a> LayoutContext<'a> {
             } else {
                 self.script_context(first)
             },
-        );
-        shaped.total_advance
+        )
     }
 
     /// 基文、注音与同行普通文本复用整形结果，布局与绘制使用同一批字形。
@@ -8084,7 +8109,7 @@ impl<'a> LayoutContext<'a> {
                     }
                     let slice = &line_items[start..i];
                     let run = self.shape_ruby_run(slice, false);
-                    self.place_ruby_run(
+                    let end = self.place_ruby_run(
                         slice,
                         &run,
                         cursor_x,
@@ -8092,7 +8117,7 @@ impl<'a> LayoutContext<'a> {
                         false,
                         inline_elem_bounds,
                     );
-                    cursor_x = ceil_layout_unit(cursor_x + run.advances.iter().sum::<f64>());
+                    cursor_x = ceil_layout_unit(end);
                 }
                 InlinePayload::RubyColumn { .. } => {
                     let m = self.measure_ruby_column(line_items, i, false);
@@ -8163,16 +8188,17 @@ impl<'a> LayoutContext<'a> {
         baseline: f64,
         vertical: bool,
         bounds: &mut BTreeMap<NodeId, Rect>,
-    ) {
+    ) -> f64 {
         let mut pen = start;
-        let mut paint_offset = 0.0;
         let mut origins = Vec::with_capacity(items.len());
         for (i, it) in items[..run.advances.len()].iter().enumerate() {
-            // 相邻行内盒可以联合整形（保留字偶距），但每段绘制从自身的布局边缘起笔。
+            // 相邻行内盒可以联合整形（保留字偶距），但 Blink 每个文本项的布局宽度是
+            // `SnappedWidth()`（LayoutUnit 上取整），下一个文本节点从取整后的边缘起排，
+            // 绘制也从这个边缘起笔。
             if !vertical && i > 0 && items[i - 1].paint_owner() != it.paint_owner() {
-                paint_offset = ceil_layout_unit(pen) - pen;
+                pen = ceil_layout_unit(pen);
             }
-            origins.push(pen + paint_offset + if i == 0 { run.inset } else { 0.0 });
+            origins.push(pen + if i == 0 { run.inset } else { 0.0 });
             let a = floor_layout_unit(pen);
             pen += run.advances[i];
             let width = ceil_layout_unit(pen) - a;
@@ -8260,6 +8286,7 @@ impl<'a> LayoutContext<'a> {
             }
             self.emit_ruby_glyphs(fragment, &shaped.font_family, baseline, glyphs);
         }
+        pen
     }
 
     /// 以实际文本节点归属绘制命令，避免共享整形结果时丢失内嵌 span 的颜色和变换。

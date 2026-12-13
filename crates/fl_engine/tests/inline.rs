@@ -12,21 +12,27 @@ fn render(css: &str, body: &str) -> LayoutOutput {
         body {{margin:0; font-family:test; font-size:16px; line-height:1}}
         {css}</style><body>{body}</body>"#
     );
-    render_html(
-        &html,
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        &RenderOptions {
-            case_id: "inline".into(),
-            viewport_width: 360.0,
-            viewport_height: 640.0,
-            device_pixel_ratio: 1.0,
-            font_size_px: 16.0,
-            line_height: "normal".into(),
-            matrix_injection: MatrixInjection::Layer,
-            hyphen_data_dir: None,
+    // 期望值按 DirectWrite 的整数前进宽度推导；FreeType 模型见 tests/glyph_metrics.rs。
+    fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+        || {
+            render_html(
+                &html,
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                &RenderOptions {
+                    case_id: "inline".into(),
+                    viewport_width: 360.0,
+                    viewport_height: 640.0,
+                    device_pixel_ratio: 1.0,
+                    font_size_px: 16.0,
+                    line_height: "normal".into(),
+                    matrix_injection: MatrixInjection::Layer,
+                    hyphen_data_dir: None,
+                },
+            )
+            .unwrap()
         },
     )
-    .unwrap()
 }
 
 fn glyph_ids(frame: LayoutOutput) -> Vec<u16> {

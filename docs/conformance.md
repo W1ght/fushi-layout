@@ -70,6 +70,8 @@
 
 Chromium 的字体后端随平台而变（Linux FreeType / Windows DirectWrite / macOS CoreText），同一锁定字体的字形前进宽度在 LayoutUnit（1/64 px）精度上不一致：例如 1000 upem 字体在 Linux 上经 FreeType 16.16 定点缩放，Ahem 20px 的 `1ch` 是 19.984375px、Noto Sans JP 16px 的全角宽在盒尺寸上取整为 16.015625px，而 Windows 上都是整数。所以本地 Windows / macOS 跑出的 L1 / L3 结果只作参考，与 CI 不一致时以 CI 为准；要在本地复现 CI，请在 Linux 上使用工作流锁定的同一 Chrome for Testing 版本。
 
+引擎按字体后端模拟这条差异（`crates/fl_engine/src/glyph_metrics.rs`）：FreeType 模型按 Skia 无微调时的线性度量链计算标称前进——`FT_Set_Char_Size` 的 26.6 字号向零截断、`x_scale = FT_DivFix(字号, upem)`、`linearHoriAdvance = FT_MulDiv(设计前进, x_scale, 64)`；DirectWrite 模型按单精度线性缩放。GPOS 字距与锚点、竖排前进不经字体后端，两种模型相同。后端默认按编译目标选择（Linux 构建为 `freetype`，其余为 `directwrite`），与同一平台上生成的参考答案对照；`fl-engine --glyph-metrics directwrite|freetype` 或环境变量 `FL_GLYPH_METRICS` 可以覆盖，例如在 Windows 上用 `FL_GLYPH_METRICS=freetype` 对照从 CI 下载的 Linux 参考答案。
+
 **升级 Chrome**：单独开 PR，在工作流里一起更新版本与对应 Linux x64 ZIP 的 SHA-256。用候选版本重新生成全部参考答案，跑完工作流中的两组 WPT 像素验证，并逐项复核 [wpt.toml](../conformance/corpus/wpt/wpt.toml) 里的 `reference_known_failure`。按下文的登记规则记录确认发生的变化，在 PR 里附旧版、新版和验证结果。
 
 ### 参考端已知失败

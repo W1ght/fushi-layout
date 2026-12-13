@@ -16,7 +16,12 @@ fn runs(css: &str, text: &str) -> Vec<(Vec<f64>, Vec<f64>)> {
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
     };
-    let output = render_html(&html, Path::new(env!("CARGO_MANIFEST_DIR")), &opts).unwrap();
+    // 期望值按 DirectWrite 的整数前进宽度推导；FreeType 模型见 tests/glyph_metrics.rs。
+    let output = fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+        || render_html(&html, Path::new(env!("CARGO_MANIFEST_DIR")), &opts),
+    )
+    .unwrap();
     output
         .display_list
         .items

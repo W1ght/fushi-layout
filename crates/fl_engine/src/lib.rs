@@ -12,6 +12,7 @@ mod export;
 pub mod fonts;
 pub mod fragments;
 pub mod frame;
+pub mod glyph_metrics;
 mod grapheme;
 mod greek_upper_data;
 pub mod hyphenation;

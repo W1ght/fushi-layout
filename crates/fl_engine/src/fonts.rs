@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rustybuzz::ttf_parser;
 use rustybuzz::{Direction as HbDirection, Face, Language, UnicodeBuffer};
@@ -49,6 +49,8 @@ pub struct LoadedFont {
     pub data: Arc<Vec<u8>>,
     pub face_index: u32,
     han_kerning_cache: Arc<Mutex<BTreeMap<(bool, String), HanKerningFontData>>>,
+    /// 见 [`LoadedFont::advance_probe_face`]：`None` 表示字体没有 GPOS 连笔附着。
+    advance_probe: Arc<OnceLock<Option<Vec<u8>>>>,
 }
 
 /// 从字体表按指定字号算出的垂直度量（CSS px）。
@@ -190,6 +192,7 @@ impl FontRegistry {
                 data: Arc::new(bytes),
                 face_index: 0,
                 han_kerning_cache: Arc::new(Mutex::default()),
+                advance_probe: Arc::default(),
             },
             ranges: ranges.to_vec(),
             decompositions: Default::default(),
@@ -302,6 +305,24 @@ impl LoadedFont {
     /// 构建指定字重（可变字体 `wght` 轴）的 `rustybuzz::Face`。
     pub fn rustybuzz_face(&self, weight: u16) -> Option<Face<'_>> {
         let mut face = Face::from_slice(&self.data, self.face_index)?;
+        if face.is_variable() {
+            let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+        }
+        Some(face)
+    }
+
+    /// 把每个 `hmtx` 标称前进加 1 设计单位的探测字体，只在字体含 GPOS 连笔附着
+    /// （LookupType 3）时构建。
+    ///
+    /// HarfBuzz 的连笔附着会用锚点坐标整体改写一部分字形的前进量（RTL 时改写
+    /// 后一个字形），这些前进量不再含字体后端给的标称前进。对同一缓冲区用探测字体
+    /// 再整形一次，前进量没有随之加 1 的字形就是被改写的字形。
+    pub fn advance_probe_face(&self, weight: u16) -> Option<Face<'_>> {
+        let data = self
+            .advance_probe
+            .get_or_init(|| advance_probe_data(&self.data, self.face_index))
+            .as_ref()?;
+        let mut face = Face::from_slice(data, self.face_index)?;
         if face.is_variable() {
             let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
         }
@@ -563,6 +584,44 @@ fn normalize_family(family: &str) -> String {
 /// 输入与返回值均为 CSS px；在乘以设备像素比以前只换算一次。
 pub fn cached_font_size(px: f64) -> f64 {
     f64::from((px as f32 * 100.0).floor()) / 100.0
+}
+
+/// 构建 [`LoadedFont::advance_probe_face`] 的字体数据；没有 GPOS 连笔附着时返回 `None`。
+fn advance_probe_data(data: &[u8], face_index: u32) -> Option<Vec<u8>> {
+    use ttf_parser::gpos::PositioningSubtable;
+    let face = ttf_parser::Face::parse(data, face_index).ok()?;
+    let gpos = face.tables().gpos?;
+    let cursive = gpos.lookups.into_iter().any(|lookup| {
+        lookup
+            .subtables
+            .into_iter::<PositioningSubtable>()
+            .any(|sub| matches!(sub, PositioningSubtable::Cursive(_)))
+    });
+    if !cursive {
+        return None;
+    }
+    let raw = ttf_parser::RawFace::parse(data, face_index).ok()?;
+    let record = |tag: &[u8; 4]| {
+        let tag = ttf_parser::Tag::from_bytes(tag);
+        raw.table_records.into_iter().find(|r| r.tag == tag)
+    };
+    let hhea = record(b"hhea")?;
+    let hmtx = record(b"hmtx")?;
+    let count_at = usize::try_from(hhea.offset).ok()? + 34;
+    let count = usize::from(u16::from_be_bytes(
+        data.get(count_at..count_at + 2)?.try_into().ok()?,
+    ));
+    let start = usize::try_from(hmtx.offset).ok()?;
+    if count * 4 > usize::try_from(hmtx.length).ok()? {
+        return None;
+    }
+    let mut probe = data.to_vec();
+    for i in 0..count {
+        let at = start + i * 4;
+        let advance = u16::from_be_bytes(probe.get(at..at + 2)?.try_into().ok()?);
+        probe[at..at + 2].copy_from_slice(&advance.saturating_add(1).to_be_bytes());
+    }
+    Some(probe)
 }
 
 /// 预组字符可能没有自己的 cmap 条目，但可由同一字体的基字和附加符号组成。
