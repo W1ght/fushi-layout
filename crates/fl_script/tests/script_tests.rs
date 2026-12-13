@@ -998,7 +998,12 @@ fn assert_worker_exits(sess: ScriptSession, within: Duration) {
 #[test]
 fn quota_set_attribute_bytes_is_catchable() {
     // 原探针：40 × 16 MiB 属性值，修复前 Rust 侧持有 640 MiB。
-    let mut sess = body_session();
+    // 造 16 MiB 字符串在 debug 构建、并行负载下可能超过默认 2 s 墙钟：放宽墙钟（本测试不测时间）。
+    let mut sess = ScriptSession::new(
+        "<!DOCTYPE html><html><body><div id=a></div></body></html>",
+        quick_config(60_000),
+    )
+    .unwrap();
     let r = sess
         .eval_script(
             "var e = document.body; var r = 'ok';\
@@ -1099,7 +1104,12 @@ fn listener_errors_are_bounded_in_rust() {
 
 #[test]
 fn quota_pending_timers_is_catchable() {
-    let mut sess = body_session();
+    // 2 万次原生调用：debug 构建、并行负载下可能超过默认 2 s 墙钟，放宽墙钟（本测试不测时间）。
+    let mut sess = ScriptSession::new(
+        "<!DOCTYPE html><html><body><div id=a></div></body></html>",
+        quick_config(60_000),
+    )
+    .unwrap();
     let r = sess
         .eval_script(
             "var r = 'ok'; try { for (var i = 0; i < 20000; i++) setTimeout(function () {}, 1000); }\
@@ -1186,7 +1196,9 @@ fn backtracking_selector_is_polynomial() {
         "<div>".repeat(200),
         "</div>".repeat(200)
     );
-    let mut sess = ScriptSession::new(&html, quick_config(300)).unwrap();
+    // 只测「多项式」：无记忆回溯要试 C(200, 25) 级的组合，任何秒级上限都区分得开。墙钟给宽，
+    // 免得 CI 负载高时 debug 构建在 300 ms 的调用上限内跑不完而误报。
+    let mut sess = ScriptSession::new(&html, quick_config(10_000)).unwrap();
     let start = Instant::now();
     let r = sess
         .eval_script(
@@ -1198,7 +1210,7 @@ fn backtracking_selector_is_polynomial() {
         .unwrap();
     assert_eq!(r, "0,1,0,P");
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < Duration::from_secs(5),
         "{:?}",
         start.elapsed()
     );
