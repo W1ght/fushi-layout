@@ -13,6 +13,10 @@
 @font-face { font-family: "FL Noto Sans SC"; src: url("files/NotoSansSC.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans HK"; src: url("files/NotoSansHK.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans KR"; src: url("files/NotoSansKR.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Khmer"; src: url("files/NotoSansKhmer.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Lao"; src: url("files/NotoSansLao.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Sans Myanmar"; src: url("files/NotoSansMyanmar.ttf"); font-weight: 100 900; }
+@font-face { font-family: "FL Noto Serif Tibetan"; src: url("files/NotoSerifTibetan.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans Devanagari"; src: url("files/NotoSansDevanagari.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans Bengali"; src: url("files/NotoSansBengali.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans Tamil"; src: url("files/NotoSansTamil.ttf"); font-weight: 100 900; }
@@ -40,6 +44,10 @@
   --fl-font-han-simplified: "FL Noto Sans SC", "FL Noto Serif";
   --fl-font-han-traditional: "FL Noto Sans HK", "FL Noto Serif";
   --fl-font-hangul: "FL Noto Sans KR", "FL Noto Sans JP", "FL Noto Serif";
+  --fl-font-khmer: "FL Noto Sans Khmer", "FL Noto Serif";
+  --fl-font-lao: "FL Noto Sans Lao", "FL Noto Serif";
+  --fl-font-myanmar: "FL Noto Sans Myanmar", "FL Noto Serif";
+  --fl-font-tibetan: "FL Noto Serif Tibetan", "FL Noto Serif";
   --fl-font-devanagari: "FL Noto Sans Devanagari", "FL Noto Serif";
   --fl-font-bengali: "FL Noto Sans Bengali", "FL Noto Serif";
   --fl-font-tamil: "FL Noto Sans Tamil", "FL Noto Serif";
