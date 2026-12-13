@@ -1753,3 +1753,68 @@ fn collect_html(dir: &Path, corpus: &Path, out: &mut Vec<String>) {
         }
     }
 }
+
+#[test]
+fn vertical_lr_block_flow_margins_max_inline_size_and_orthogonal_children() {
+    // 1. 根文档 vertical-lr：从左向右堆叠，x=0 左对齐，水平外边距折叠，max-inline-size 限制物理高度。
+    let html = r#"<!DOCTYPE html><html lang="ja"><head><style>
+        body { margin: 8px; writing-mode: vertical-lr; height: 240px; }
+        p { margin: 0 10px 0 6px; width: 30px; }
+        .px { max-inline-size: 100px; }
+        .pct { max-inline-size: 50%; }
+        .horiz { writing-mode: horizontal-tb; max-inline-size: 120px; width: 200px; height: 40px; }
+    </style></head><body>
+        <p class="px">A</p>
+        <p class="pct">B</p>
+        <div class="horiz">C</div>
+    </body></html>"#;
+    let out = render(html);
+    let root = &out.root;
+    assert_eq!(root.rect.x, 0.0, "vertical-lr 根盒应左对齐至 x=0");
+    let body = &root.children[1];
+    let p0 = &body.children[0];
+    let p1 = &body.children[1];
+    let horiz = &body.children[2];
+    assert_eq!(body.rect.x, 8.0);
+    assert_eq!(p0.rect.x, 8.0, "首块左外边距 6 与 body 8 折叠为 8");
+    assert_eq!(p0.rect.height, 100.0, "max-inline-size: 100px 钳制竖排高度");
+    assert_eq!(
+        p1.rect.x,
+        8.0 + 30.0 + 10.0,
+        "次块按 max(10, 6)=10 向右推进"
+    );
+    assert_eq!(
+        p1.rect.height, 120.0,
+        "max-inline-size: 50% 按 240px 钳制为 120px"
+    );
+    assert_eq!(horiz.rect.x, p1.rect.x + 30.0 + 10.0);
+    assert_eq!(
+        horiz.rect.width, 120.0,
+        "vertical-lr 内正交横排子块受 max-inline-size 限制"
+    );
+
+    // 2. 横排父盒内的正交 vertical-lr 块、inline-block 与 flex-direction: column 项。
+    let ortho_html = r#"<!DOCTYPE html><html lang="ja"><head><style>
+        body { margin: 8px; }
+        .wrap { height: 200px; }
+        .vlr { writing-mode: vertical-lr; max-inline-size: 50%; width: 40px; height: 180px; }
+        .flex { display: flex; flex-direction: column; width: 300px; height: 200px; }
+        .flex-vlr { writing-mode: vertical-lr; max-inline-size: 90px; height: 150px; }
+    </style></head><body>
+        <div class="wrap"><div class="vlr">A</div></div>
+        <div class="flex"><div class="flex-vlr">B</div></div>
+    </body></html>"#;
+    let ortho = render(ortho_html);
+    let ortho_body = &ortho.root.children[1];
+    let vlr = &ortho_body.children[0].children[0];
+    let flex_vlr = &ortho_body.children[1].children[0];
+    assert_eq!(
+        vlr.rect.height, 100.0,
+        "正交 vertical-lr 的 50% 按父高度 200px 算"
+    );
+    assert_eq!(
+        flex_vlr.rect.height, 90.0,
+        "flex 列容器内 vertical-lr 受 max-inline-size 钳制"
+    );
+    assert_eq!(flex_vlr.rect.width, 300.0, "flex 列容器交叉轴拉伸至 300px");
+}
