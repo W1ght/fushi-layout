@@ -524,23 +524,47 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 按 CSS 2.1 §10.3.3 求块盒内容区宽度（flex / inline-block 可经 `width_override` 指定）。
-    fn resolve_content_width(&self, id: NodeId, style: &ComputedStyle, containing: f64) -> f64 {
+    fn resolve_content_width(&mut self, id: NodeId, style: &ComputedStyle, containing: f64) -> f64 {
         if let Some(&w) = self.width_override.get(&id) {
             return w;
         }
         let [_, mr, _, ml] = style.margin;
         let [_, pr, _, pl] = style.padding;
         let [_, br, _, bl] = style.border_width;
+        let stretch = (containing - ml - mr - bl - br - pl - pr).max(0.0);
         let width = match style.width {
             LengthOrAuto::Px(w) => w,
             LengthOrAuto::Percent(p) => containing * p / 100.0,
-            LengthOrAuto::Auto => (containing - ml - mr - bl - br - pl - pr).max(0.0),
+            LengthOrAuto::Auto => stretch,
         };
         if style.writing_mode == WritingMode::HorizontalTb {
-            style.max_inline_size.clamp(width, containing)
+            self.max_inline_limit(id, Some(containing), Some(stretch))
+                .map_or(width, |max| width.min(max))
         } else {
             width
         }
+    }
+
+    /// 解析元素自身 `max-inline-size` 的上限（内容区行内尺寸）。固有尺寸关键字按元素内容区的
+    /// `(min-content, max-content)` 行内尺寸解析（横排为宽度，`vertical-rl` 为高度），
+    /// `fit-content` 用 `avail`（拉伸适配的可用内容区尺寸）收缩。
+    fn max_inline_limit(
+        &mut self,
+        id: NodeId,
+        containing: Option<f64>,
+        avail: Option<f64>,
+    ) -> Option<f64> {
+        let style = self.style(id);
+        let max = style.max_inline_size;
+        let vertical = style.writing_mode.is_vertical();
+        let intrinsic = if !max.is_intrinsic() {
+            None
+        } else if vertical {
+            Some(self.vertical_intrinsic_heights(id))
+        } else {
+            Some(self.intrinsic_widths(id))
+        };
+        max.resolve_with(containing, intrinsic, avail)
     }
 
     /// 布局块级元素，返回其 border-box 高度与向上/下暴露的折叠外边距。
@@ -1225,12 +1249,13 @@ impl<'a> LayoutContext<'a> {
             let (min_c, max_c) = self.flex_item_intrinsic(id, it);
             let (basis, width, grow, shrink, max_main) = match it.kind {
                 FlexItemKind::Element(c) => {
-                    let s = self.style(c);
-                    let max_main = if s.writing_mode == WritingMode::HorizontalTb {
-                        s.max_inline_size.resolve(inner_main)
+                    let max_main = if self.style(c).writing_mode == WritingMode::HorizontalTb {
+                        let avail = (inner_main - it.main_mbp).max(0.0);
+                        self.max_inline_limit(c, Some(inner_main), Some(avail))
                     } else {
                         None
                     };
+                    let s = self.style(c);
                     (s.flex_basis, s.width, s.flex_grow, s.flex_shrink, max_main)
                 }
                 FlexItemKind::Anonymous(_) => {
@@ -1389,7 +1414,8 @@ impl<'a> LayoutContext<'a> {
                         }
                     };
                     if cs.writing_mode == WritingMode::HorizontalTb {
-                        cs.max_inline_size.clamp(w, inner_cross)
+                        self.max_inline_limit(c, Some(inner_cross), Some(avail))
+                            .map_or(w, |max| w.min(max))
                     } else {
                         w
                     }
@@ -1402,12 +1428,13 @@ impl<'a> LayoutContext<'a> {
             let natural = h - vp;
             let (basis, height, grow, shrink, max_main) = match it.kind {
                 FlexItemKind::Element(c) => {
-                    let s = self.style(c);
-                    let max_main = if s.writing_mode.is_vertical() {
-                        s.max_inline_size.resolve_optional(explicit_height)
+                    let max_main = if self.style(c).writing_mode.is_vertical() {
+                        let avail = explicit_height.map(|h| (h - it.main_mbp).max(0.0));
+                        self.max_inline_limit(c, explicit_height, avail)
                     } else {
                         None
                     };
+                    let s = self.style(c);
                     (s.flex_basis, s.height, s.flex_grow, s.flex_shrink, max_main)
                 }
                 FlexItemKind::Anonymous(_) => {
@@ -1545,22 +1572,23 @@ impl<'a> LayoutContext<'a> {
         let avail_space = self
             .containing_block_definite_width(id)
             .unwrap_or(self.viewport_width);
+        let hp = style.margin[1]
+            + style.margin[3]
+            + style.padding[1]
+            + style.padding[3]
+            + style.border_width[1]
+            + style.border_width[3];
+        let avail_content_w = (avail_space - hp).max(0.0);
         let width = match style.width {
             LengthOrAuto::Px(w) => w,
             LengthOrAuto::Percent(p) => avail_space * p / 100.0,
             LengthOrAuto::Auto => {
-                let hp = style.margin[1]
-                    + style.margin[3]
-                    + style.padding[1]
-                    + style.padding[3]
-                    + style.border_width[1]
-                    + style.border_width[3];
-                let avail_content_w = (avail_space - hp).max(0.0);
                 let (min_c, max_c) = self.intrinsic_widths(id);
                 max_c.min(min_c.max(avail_content_w))
             }
         };
-        style.max_inline_size.clamp(width, avail_space)
+        self.max_inline_limit(id, Some(avail_space), Some(avail_content_w))
+            .map_or(width, |max| width.min(max))
     }
 
     /// 复用实际排版路径测量正交子盒的边框盒。试排时只写临时几何表，
@@ -1758,19 +1786,19 @@ impl<'a> LayoutContext<'a> {
         let box_x = avail_x + ml;
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let definite_cb_h = self.containing_block_definite_height(id);
+        let avail_space = definite_cb_h.unwrap_or(self.viewport_height);
+        let avail_content_h = (avail_space - mt - mb - bt - bb - pt - pb).max(0.0);
         let resolved_content_h = match (style.height, definite_cb_h) {
             (LengthOrAuto::Px(h), _) => h,
             (LengthOrAuto::Percent(p), Some(cb_h)) => cb_h * p / 100.0,
             (LengthOrAuto::Percent(_), None) | (LengthOrAuto::Auto, _) => {
-                let avail_space = definite_cb_h.unwrap_or(self.viewport_height);
-                let avail_content_h = (avail_space - mt - mb - bt - bb - pt - pb).max(0.0);
                 let (min_c, max_c) = self.vertical_intrinsic_heights(id);
                 max_c.min(min_c.max(avail_content_h))
             }
         };
-        let resolved_content_h = style
-            .max_inline_size
-            .clamp_optional(resolved_content_h, definite_cb_h);
+        let resolved_content_h = self
+            .max_inline_limit(id, definite_cb_h, Some(avail_content_h))
+            .map_or(resolved_content_h, |max| resolved_content_h.min(max));
         let _ = self.layout_vertical_block(
             id,
             box_x,
@@ -1859,12 +1887,14 @@ impl<'a> LayoutContext<'a> {
         } else if is_root_html {
             (containing_height - bt - bb - pt - pb).max(0.0)
         } else {
+            let stretch = (containing_height - mt - mb - bt - bb - pt - pb).max(0.0);
             let height = match style.height {
                 LengthOrAuto::Px(h) => h,
                 LengthOrAuto::Percent(p) => containing_height * p / 100.0,
-                LengthOrAuto::Auto => (containing_height - mt - mb - bt - bb - pt - pb).max(0.0),
+                LengthOrAuto::Auto => stretch,
             };
-            style.max_inline_size.clamp(height, containing_height)
+            self.max_inline_limit(id, Some(containing_height), Some(stretch))
+                .map_or(height, |max| height.min(max))
         };
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_y = box_y + bt + pt;
@@ -2547,17 +2577,18 @@ impl<'a> LayoutContext<'a> {
         let [mt, mr, mb, ml] = style.margin;
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
+        let avail_content = (avail_width - ml - mr - hp).max(0.0);
         let content_w = match style.width {
             LengthOrAuto::Px(w) => w,
             LengthOrAuto::Percent(p) => avail_width * p / 100.0,
             LengthOrAuto::Auto => {
                 let (min_c, max_c) = self.intrinsic_widths(elem);
-                let avail_content = (avail_width - ml - mr - hp).max(0.0);
                 max_c.min(avail_content.max(min_c))
             }
         };
         let content_w = if style.writing_mode == WritingMode::HorizontalTb {
-            style.max_inline_size.clamp(content_w, avail_width)
+            self.max_inline_limit(elem, Some(avail_width), Some(avail_content))
+                .map_or(content_w, |max| content_w.min(max))
         } else {
             content_w
         };
@@ -2659,16 +2690,24 @@ impl<'a> LayoutContext<'a> {
             + cs.padding[3]
             + cs.border_width[1]
             + cs.border_width[3];
-        let clamp_px = |w: f64| {
-            if cs.writing_mode == WritingMode::HorizontalTb {
-                cs.max_inline_size.clamp_optional(w, None)
+        // 内在尺寸贡献里包含块尺寸未定：百分比上限不生效；固有尺寸关键字按子盒自身内容区的
+        // min-content / max-content 解析，`fit-content` 在 min-content / max-content 约束下
+        // 分别取二者（CSS Sizing 3 §5.2）。
+        let horizontal = cs.writing_mode == WritingMode::HorizontalTb;
+        let intrinsic =
+            (horizontal && cs.max_inline_size.is_intrinsic()).then(|| self.intrinsic_widths(c));
+        let clamp_px = |w: f64, avail: Option<f64>| {
+            if horizontal {
+                cs.max_inline_size
+                    .resolve_with(None, intrinsic, avail)
+                    .map_or(w, |max| w.min(max))
             } else {
                 w
             }
         };
         match cs.width {
             LengthOrAuto::Px(w) => {
-                let w = clamp_px(w);
+                let w = clamp_px(w, Some(w));
                 (w + mbp, w + mbp)
             }
             _ if self.is_orthogonal_vertical_auto_width(c) => {
@@ -2679,8 +2718,8 @@ impl<'a> LayoutContext<'a> {
                 (outer_w, outer_w)
             }
             _ => {
-                let (mn, mx) = self.intrinsic_widths(c);
-                (clamp_px(mn) + mbp, clamp_px(mx) + mbp)
+                let (mn, mx) = intrinsic.unwrap_or_else(|| self.intrinsic_widths(c));
+                (clamp_px(mn, Some(mn)) + mbp, clamp_px(mx, Some(mx)) + mbp)
             }
         }
     }

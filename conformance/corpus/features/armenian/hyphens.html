@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="hy">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="armenian/hyphens">
+<title>Armenian soft hyphens and automatic hyphenation</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-armenian); }
+.narrow { width: 9.5em; }
+.auto { hyphens: auto; }
+</style>
+<!--
+  环境依赖同 cyrillic/hyphens：hyphens: auto 依赖 Chromium 的 hyphen-data 组件（hyph-hy.hyb）。
+-->
+</head>
+<body>
+<p class="narrow">Գի&shy;տա&shy;հե&shy;տա&shy;զո&shy;տա&shy;կան և հա&shy;կա&shy;հա&shy;մա&shy;ճա&shy;րա&shy;կա&shy;յին բառարան։</p>
+<p class="narrow auto">Ավտոմատ տողադարձը օգնում է հավասարեցնել երկար հայերեն բառերը նեղ սյունակում։</p>
+</body>
+</html>

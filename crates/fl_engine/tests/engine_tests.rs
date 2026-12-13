@@ -377,6 +377,47 @@ fn flex_and_inline_block_respect_max_inline_size() {
 }
 
 #[test]
+fn max_inline_size_intrinsic_keywords_use_own_content_sizes() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px }
+        .w70 { width: 70px; height: 10px }
+        .w300 { width: 300px; height: 10px }
+        .ib { display: inline-block }
+        .row { display: flex; width: 200px }
+        .v { writing-mode: vertical-rl; height: 150px }
+        .h40 { width: 10px; height: 40px }
+        </style><body>
+        <div style="max-inline-size: min-content"><div class="w70"></div></div>
+        <div style="max-inline-size: max-content"><div class="w70"></div></div>
+        <div style="max-inline-size: fit-content"><div class="w300"></div></div>
+        <div style="width: 30px; max-inline-size: max-content"><div class="w70"></div></div>
+        <div style="max-inline-size: bogus"><div class="w70"></div></div>
+        <div class="row"><div style="flex: 1 1 0px; max-inline-size: max-content"><div class="w70"></div></div><div style="flex: 1 1 0px"></div></div>
+        <div><span class="ib" style="width: 150px; max-inline-size: min-content"><div class="w70"></div></span></div>
+        <div class="v"><div style="max-inline-size: max-content"><div class="h40"></div></div></div>
+        <div class="v" style="writing-mode: vertical-lr"><div style="max-inline-size: max-content"><div class="h40"></div></div></div>
+        </body>"#,
+    );
+    // 关键字按元素自身内容区的 min-content / max-content 解析。
+    assert_eq!(node(&dump, "1/0").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 70.0);
+    // fit-content：内容比可用空间宽时取可用空间（min(max-content, max(min-content, 200))）。
+    assert_eq!(node(&dump, "1/2").rect.width, 200.0);
+    // 上限只收紧不放宽；不认识的值被忽略。
+    assert_eq!(node(&dump, "1/3").rect.width, 30.0);
+    assert_eq!(node(&dump, "1/4").rect.width, 200.0);
+    // flex 项受钳制后，剩余主轴空间分给兄弟项。
+    assert_eq!(node(&dump, "1/5/0").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/5/1").rect.width, 130.0);
+    // inline-block 显式宽度受钳制。
+    assert_eq!(node(&dump, "1/6/0").rect.width, 70.0);
+    // vertical-rl：行内尺寸为物理高度。
+    assert_eq!(node(&dump, "1/7/0").rect.height, 40.0);
+    assert_eq!(node(&dump, "1/8/0").rect.height, 40.0);
+}
+
+#[test]
 fn orthogonal_flow_max_inline_size_uses_inline_axis_containing_size() {
     let dump = render(
         r#"<!doctype html><style>
