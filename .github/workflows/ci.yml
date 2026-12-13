@@ -55,6 +55,8 @@ jobs:
           node --check conformance/reference/matrix_inject.mjs
           node --check conformance/reference/common.mjs
           node --check conformance/reference/steps.mjs
+          node --check crates/fl_engine/scripts/conformance.mjs
+          node --test crates/fl_engine/scripts/conformance_output.test.mjs
           node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs
           node --test conformance/reference/batch.test.mjs
           for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done

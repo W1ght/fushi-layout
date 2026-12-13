@@ -36,6 +36,20 @@ node crates/fl_engine/scripts/conformance.mjs \
   FL_HYPHEN_DATA=<chrome 目录>/hyphen-data cargo test --release -p fl_engine -- --ignored
   ```
 
+### 分开保存不同平台的对照产物
+
+在同一提交上复用已生成的参考时，给每轮指定独立目录。比如已经准备好两套参考和同版断字词典时，可依次执行
+
+```sh
+node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conformance/out/ref-linux --output-dir conformance/out/run-linux --hyphen-data "$FL_HYPHEN_DATA"
+node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conformance/out/ref-win --output-dir conformance/out/run-win --hyphen-data "$FL_HYPHEN_DATA"
+```
+
+每个目录各有 `engine/`、`engine-regression/`、`engine-results.json` 和 `engine-batch-report.json`。
+未指定 `--reference` 时也在该目录的 `reference/` 写入或读取参考。显式 `--results` 只覆盖格子结果路径。
+不传 `--output-dir` 保持原路径约定。重跑会替换当前用例和变体的旧转储与差异，保留其他变体。
+平台标签由调用者按参考来源指定。脚本不会按运行 Node 的平台推断参考来源，也不会自动改动基线。
+
 ### 提取器版本与矩阵注入方式
 
 引擎要和参考端用**同一种**方式注入矩阵的基准字号 / 行高，`--matrix-injection` 选择：
