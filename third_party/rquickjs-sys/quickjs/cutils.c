@@ -730,7 +730,8 @@ static inline exchange_f exchange_func(const void *base, size_t size) {
     }
 }
 
-static void heapsortx(void *base, size_t nmemb, size_t size, cmp_f cmp, void *opaque)
+static void heapsortx(void *base, size_t nmemb, size_t size, cmp_f cmp, void *opaque,
+                      int (*progress)(void *, size_t))
 {
     uint8_t *basep = (uint8_t *)base;
     size_t i, n, c, r;
@@ -742,6 +743,9 @@ static void heapsortx(void *base, size_t nmemb, size_t size, cmp_f cmp, void *op
 
         while (i > 0) {
             i -= size;
+            /* fushi-layout patch (PATCHES.md P7): O(log n) per step */
+            if (progress && progress(opaque, 64))
+                return;
             for (r = i; (c = r * 2 + size) < n; r = c) {
                 if (c < n - size && cmp(basep + c, basep + c + size, opaque) <= 0)
                     c += size;
@@ -751,6 +755,8 @@ static void heapsortx(void *base, size_t nmemb, size_t size, cmp_f cmp, void *op
             }
         }
         for (i = n - size; i > 0; i -= size) {
+            if (progress && progress(opaque, 64))
+                return;
             swap(basep, basep + i, size);
 
             for (r = 0; (c = r * 2 + size) < i; r = c) {
@@ -774,12 +780,20 @@ static inline void *med3(void *a, void *b, void *c, cmp_f cmp, void *opaque)
 /* pointer based version with local stack and insertion sort threshhold */
 void rqsort(void *base, size_t nmemb, size_t size, cmp_f cmp, void *opaque)
 {
+    rqsort_progress(base, nmemb, size, cmp, opaque, NULL);
+}
+
+/* fushi-layout patch (PATCHES.md P7): rqsort() with a progress callback */
+void rqsort_progress(void *base, size_t nmemb, size_t size, cmp_f cmp,
+                     void *opaque, int (*progress)(void *, size_t))
+{
     struct { uint8_t *base; size_t count; int depth; } stack[50], *sp = stack;
     uint8_t *ptr, *pi, *pj, *plt, *pgt, *top, *m;
     size_t m4, i, lt, gt, span, span2;
     int c, depth;
     exchange_f swap = exchange_func(base, size);
     exchange_f swap_block = exchange_func(base, size | 128);
+    size_t pending = 0; /* fushi-layout patch (PATCHES.md P7) */
 
     if (nmemb < 2 || size <= 0)
         return;
@@ -794,11 +808,23 @@ void rqsort(void *base, size_t nmemb, size_t size, cmp_f cmp, void *opaque)
         ptr = sp->base;
         nmemb = sp->count;
         depth = sp->depth;
+        /* fushi-layout patch (PATCHES.md P7): the loop below keeps
+           partitioning the smaller part, so it does at most about 2 * nmemb
+           comparisons; report in batches of at least 65536 elements, outside
+           the hot loops */
+        if (progress && nmemb > 6) {
+            pending += 2 * nmemb;
+            if (pending >= 65536) {
+                if (progress(opaque, pending))
+                    return;
+                pending = 0;
+            }
+        }
 
         while (nmemb > 6) {
             if (++depth > 50) {
                 /* depth check to ensure worst case logarithmic time */
-                heapsortx(ptr, nmemb, size, cmp, opaque);
+                heapsortx(ptr, nmemb, size, cmp, opaque, progress);
                 nmemb = 0;
                 break;
             }
@@ -889,6 +915,10 @@ void rqsort(void *base, size_t nmemb, size_t size, cmp_f cmp, void *opaque)
                 swap(pj, pj - size, size);
         }
     }
+    /* fushi-layout patch (PATCHES.md P7): report the rest, so that many
+       small sorts are charged too */
+    if (progress && pending)
+        progress(opaque, pending);
 }
 
 /*---- Portable time functions ----*/

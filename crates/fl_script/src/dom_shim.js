@@ -1705,8 +1705,9 @@
   // - 字符串 indexOf / lastIndexOf / includes / split / replace / replaceAll 用朴素子串搜索，
   //   最坏 O(n·m)（几十 MB 的串上等于不返回）。
   // find / findIndex / findLast / findLastIndex 每个下标都调用回调（回调经过轮询点）；at / push /
-  // pop / with / toReversed / toSpliced / Array.from 的循环要么 O(1)、要么每步分配内存而先撞上
-  // JS 堆上限，不需要处理。
+  // pop 是 O(1)；with / toReversed / toSpliced 每次调用分配与长度成正比的新数组（单次受 JS 堆上限
+  // 约束，但循环调用时旧数组被回收，并不会撞上上限），其复制循环由内置 QuickJS 补丁按长度计费
+  // （third_party/rquickjs-sys/PATCHES.md P7），这里不处理；Array.from 调用前过检查点（见下）。
   //
   // 处理方式：
   // - 真数组（native.arrayLength 判定：Array.isArray 且不是 Proxy）且长度不超过 ARRAY_NATIVE_LIMIT
@@ -1718,7 +1719,7 @@
   //   JS 比较器；
   // - 字符串搜索的最坏代价（剩余长度 × 模式长度）超过 STRING_SEARCH_NATIVE_COST 时改用线性的 KMP；
   // - 其他单次耗时与数据量成正比、但数据量受 JS 堆上限约束的内建（字符串转换、类型化数组、JSON
-  //   等）在调用前过一次检查点（native.checkpoint），超时后不必再等 QuickJS 的 1 万个轮询点。
+  //   等）在调用前过一次检查点（native.checkpoint），超时后不必再等 QuickJS 的一个中断间隔（1000 个轮询点）。
   const NativeObject = intrinsicObject;
   const NativeArray = intrinsicArray;
   const NativeInt32Array = intrinsicInt32Array;

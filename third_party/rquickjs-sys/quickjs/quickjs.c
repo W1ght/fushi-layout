@@ -440,7 +440,13 @@ enum {
 
 /* must be large enough to have a negligible runtime cost and small
    enough to call the interrupt callback often. */
-#define JS_INTERRUPT_COUNTER_INIT 10000
+/* fushi-layout patch (PATCHES.md P8): 1000 instead of 10000. Every path
+   that does O(n) work per poll point without its own charge is amplified
+   by this factor; the embedder's callback is cheap (a few Cell updates and
+   a clock read), so asking 10 times as often costs nothing measurable.
+   Keep in sync with INTERRUPT_COUNTER_INIT in libregexp.c and
+   STEPS_PER_INTERRUPT_POLL in fl_script. */
+#define JS_INTERRUPT_COUNTER_INIT 1000
 
 struct JSContext {
     JSGCObjectHeader header; /* must come first */
@@ -515,11 +521,39 @@ static inline void js_charge_deferred(JSContext *ctx, int64_t bytes)
     }
 }
 
+/* fushi-layout patch (PATCHES.md P8): property lookups walk the prototype
+   chain without a poll point; every hop past the first
+   JS_CHARGE_PROTO_FREE of one lookup counts as one poll point (deferred).
+   'depth' is a local counter of the walking loop. */
+#define js_charge_proto_hop(ctx, depth)                                  \
+    do {                                                                 \
+        if (unlikely(++(depth) > JS_CHARGE_PROTO_FREE) &&                \
+            (ctx)->interrupt_counter > JS_CHARGE_COUNTER_MIN)            \
+            (ctx)->interrupt_counter--;                                  \
+    } while (0)
+
 /* relative cost per input unit, in "bytes of memcpy-like work" */
 #define JS_CHARGE_W_HASH   8   /* atom hashing, per character */
 #define JS_CHARGE_W_ATOF   32  /* decimal number parsing, per character */
 #define JS_CHARGE_W_REGEXP 256 /* regexp compilation, per pattern byte */
 #define JS_CHARGE_W_ELEM   64  /* generic element get + set */
+/* fushi-layout patch (PATCHES.md P6) */
+#define JS_CHARGE_W_CHAR   16  /* per-character transcoding (URI, escape) */
+#define JS_CHARGE_CHUNK    4096 /* loop iterations between two eager charges */
+/* fushi-layout patch (PATCHES.md P7) */
+#define JS_CHARGE_W_CMP    16  /* typed array sort, per numeric comparison */
+#define JS_CHARGE_W_COUNT  4   /* counting sort, per element counted */
+#define JS_CHARGE_W_FILL   1   /* counting sort, per element written */
+#define JS_CHARGE_W_ARG    16  /* per call argument (copy + native loop) */
+/* bytecode functions at least this long are charged on entry and resume,
+   backward jumps at least this long are charged when taken */
+#define JS_CHARGE_BIG_FUNCTION 4096
+/* calls with at least this many arguments are charged per argument */
+#define JS_CHARGE_BIG_ARGC 64
+/* fushi-layout patch (PATCHES.md P8) */
+#define JS_CHARGE_W_LINE   4   /* pc2line table scan, per byte */
+#define JS_CHARGE_W_RANGE  4   /* regexp char class operations, per point */
+#define JS_CHARGE_PROTO_FREE 32 /* prototype hops per lookup not charged */
 
 typedef union JSFloat64Union {
     double d;
@@ -3278,6 +3312,9 @@ static JSValue JS_NewSymbolInternal(JSContext *ctx, JSString *p, int atom_type)
 {
     JSRuntime *rt = ctx->rt;
     JSAtom atom;
+    /* fushi-layout patch (PATCHES.md P6): the description may be copied */
+    if (p)
+        js_charge_deferred(ctx, (int64_t)p->len << p->is_wide_char);
     atom = __JS_NewAtom(rt, p, atom_type);
     if (atom == JS_ATOM_NULL)
         return JS_ThrowOutOfMemory(ctx);
@@ -4190,6 +4227,8 @@ JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
     if (buf_len <= 0) {
         return js_empty_string(ctx->rt);
     }
+    /* fushi-layout patch (PATCHES.md P6): UTF-8 scan + copy/decode */
+    js_charge_deferred(ctx, (int64_t)buf_len * 2);
     /* Compute string kind and length: 7-bit, 8-bit, 16-bit, 16-bit UTF-16 */
     kind = utf8_scan(buf, buf_len, &len);
     if (len > JS_STRING_LEN_MAX)
@@ -6955,6 +6994,9 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
     p = b->pc2line_buf;
     if (!p)
         goto fail;
+    /* fushi-layout patch (PATCHES.md P8): the table is scanned linearly for
+       every stack frame of every Error; charge its length (upper bound) */
+    js_charge_deferred(ctx, (int64_t)b->pc2line_len * JS_CHARGE_W_LINE);
     p_end = p + b->pc2line_len;
     pc = 0;
     line_num = b->line_num;
@@ -7568,6 +7610,28 @@ static __exception int js_charge_eager(JSContext *ctx, int64_t bytes)
     return 0;
 }
 
+/* fushi-layout patch (PATCHES.md P6): eager charge for C loops without a
+   poll point whose iterations are costly anyway (element get/set); tight
+   per-character loops are split into chunks instead so that their inner
+   loop is unchanged. The loop keeps a local threshold 'next' (initially
+   JS_CHARGE_CHUNK) and, when its position 'pos' reaches it, charges
+   JS_CHARGE_CHUNK units of 'weight' bytes:
+
+       if (unlikely(pos >= next) &&
+           (next = js_charge_chunk(ctx, pos, W)) < 0)
+           goto fail;
+
+   Return the next threshold, or -1 if interrupted (the caller takes its
+   existing failure exit). Kept out of line so that the loop itself only
+   pays for one compare. The threshold is clamped to INT32_MAX; a loop
+   that goes past it charges on every iteration. */
+static no_inline int js_charge_chunk(JSContext *ctx, int64_t pos, int weight)
+{
+    if (js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * weight))
+        return -1;
+    return (int)min_int64(pos + JS_CHARGE_CHUNK, INT32_MAX);
+}
+
 /* accumulate 'ops' and charge them in chunks. Return -1 if interrupted. */
 static inline __exception int js_bigint_meter(JSContext *ctx, JSBigIntMeter *m,
                                               int64_t ops)
@@ -7632,6 +7696,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
         }
     }
     if (proto) {
+        int depth = 0; /* fushi-layout patch (PATCHES.md P8) */
         /* check if there is a cycle */
         p1 = proto;
         do {
@@ -7645,6 +7710,8 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
             }
             /* Note: for Proxy objects, proto is NULL */
             p1 = p1->shape->proto;
+            /* fushi-layout patch (PATCHES.md P8) */
+            js_charge_proto_hop(ctx, depth);
         } while (p1 != NULL);
         js_dup(proto_val);
     }
@@ -7742,6 +7809,7 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
     JSObject *proto;
     const JSObject *p, *proto1;
     int ret;
+    int depth = 0; /* fushi-layout patch (PATCHES.md P8) */
 
     if (!JS_IsFunction(ctx, obj))
         return false;
@@ -7802,6 +7870,7 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
             ret = true;
             break;
         }
+        js_charge_proto_hop(ctx, depth); /* fushi-layout patch (PATCHES.md P8) */
     }
 done:
     JS_FreeValue(ctx, obj_proto);
@@ -7917,6 +7986,7 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
                                       JSAtom prop, JSValueConst this_obj,
                                       bool throw_ref_error)
 {
+    int depth = 0; /* fushi-layout patch (PATCHES.md P8) */
     JSObject *p;
     JSProperty *pr;
     JSShapeProperty *prs;
@@ -8046,6 +8116,8 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
         p = p->shape->proto;
         if (!p)
             break;
+        /* fushi-layout patch (PATCHES.md P8) */
+        js_charge_proto_hop(ctx, depth);
     }
     if (unlikely(throw_ref_error)) {
         return JS_ThrowReferenceErrorNotDefined(ctx, prop);
@@ -8312,9 +8384,6 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     *ptab = NULL;
     *plen = 0;
 
-    /* fushi-layout patch (PATCHES.md P5): O(property count) */
-    js_charge_deferred(ctx, (int64_t)p->shape->prop_count * JS_CHARGE_W_ELEM);
-
     /* compute the number of returned properties */
     num_keys_count = 0;
     str_keys_count = 0;
@@ -8399,6 +8468,10 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     /* fill them */
 
     atom_count = num_keys_count + str_keys_count + sym_keys_count + exotic_keys_count;
+    /* fushi-layout patch (PATCHES.md P5, P7): O(shape properties + returned
+       keys); the keys include the elements of fast arrays and strings */
+    js_charge_deferred(ctx, ((int64_t)p->shape->prop_count + atom_count) *
+                       JS_CHARGE_W_ELEM);
     /* avoid allocating 0 bytes */
     tab_atom = js_malloc(ctx, sizeof(tab_atom[0]) * max_int(atom_count, 1));
     if (!tab_atom) {
@@ -8628,6 +8701,7 @@ int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
     JSObject *p;
     int ret;
     JSValue obj1;
+    int depth = 0; /* fushi-layout patch (PATCHES.md P8) */
 
     if (unlikely(JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT))
         return false;
@@ -8660,6 +8734,7 @@ int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
         p = p->shape->proto;
         if (!p)
             break;
+        js_charge_proto_hop(ctx, depth); /* fushi-layout patch (PATCHES.md P8) */
     }
     return false;
 }
@@ -9228,6 +9303,7 @@ static void js_free_desc(JSContext *ctx, JSPropertyDescriptor *desc)
 static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop,
                                    JSValue val, JSValueConst this_obj, int flags)
 {
+    int depth = 0; /* fushi-layout patch (PATCHES.md P8) */
     JSObject *p, *p1;
     JSShapeProperty *prs;
     JSProperty *pr;
@@ -9376,6 +9452,7 @@ retry:
     prototype_lookup:
         if (!p1)
             break;
+        js_charge_proto_hop(ctx, depth); /* fushi-layout patch (PATCHES.md P8) */
 
     retry2:
         prs = find_own_property(&pr, p1, prop);
@@ -15951,7 +16028,12 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
         if (len != count32)
             goto general_case;
         /* Handle fast arrays explicitly */
+        int chk = JS_CHARGE_CHUNK;
         for (i = 0; i < count32; i++) {
+            /* fushi-layout patch (PATCHES.md P6): no poll point here */
+            if (unlikely((int64_t)i >= chk) &&
+                (chk = js_charge_chunk(ctx, i, JS_CHARGE_W_ELEM)) < 0)
+                goto exception;
             if (JS_DefinePropertyValueUint32(ctx, sp[-3], pos++,
                                              js_dup(arrp[i]), JS_PROP_C_W_E) < 0)
                 goto exception;
@@ -15978,7 +16060,10 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     return 0;
 
 exception:
-    JS_IteratorClose(ctx, enumobj, true);
+    /* fushi-layout patch (PATCHES.md P7): like the interpreter, do not run
+       a user defined return() after an uncatchable error (interrupt) */
+    if (!JS_IsUncatchableError(ctx->rt->current_exception))
+        JS_IteratorClose(ctx, enumobj, true);
     JS_FreeValue(ctx, enumobj);
     JS_FreeValue(ctx, method);
     return -1;
@@ -16590,6 +16675,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
     if (js_poll_interrupts(caller_ctx))
         return JS_EXCEPTION;
+    /* fushi-layout patch (PATCHES.md P7): copying the arguments and native
+       callees that loop over them (Math.max(...), f.apply(), bound
+       functions) are O(argc) without a poll point */
+    if (unlikely(argc >= JS_CHARGE_BIG_ARGC))
+        js_charge_deferred(caller_ctx, (int64_t)argc * JS_CHARGE_W_ARG);
     if (unlikely(JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)) {
         if (flags & JS_CALL_FLAG_GENERATOR) {
             JSAsyncFunctionState *s = JS_VALUE_GET_PTR(func_obj);
@@ -16608,6 +16698,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             pc = sf->cur_pc;
             sf->prev_frame = rt->current_stack_frame;
             rt->current_stack_frame = sf;
+            /* fushi-layout patch (PATCHES.md P8): a resumed generator /
+               async function runs straight-line code like a call */
+            if (unlikely(b->byte_code_len >= JS_CHARGE_BIG_FUNCTION))
+                js_charge_deferred(caller_ctx, b->byte_code_len);
             if (s->throw_flag)
                 goto exception;
             else
@@ -16628,6 +16722,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                          argv, flags);
     }
     b = p->u.func.function_bytecode;
+    /* fushi-layout patch (PATCHES.md P7): straight-line code (huge
+       function bodies, object / array literals, calls with literal
+       arguments) has no poll point; charge the bytecode length of big
+       functions on entry (an upper bound of the work done without a
+       backward jump) */
+    if (unlikely(b->byte_code_len >= JS_CHARGE_BIG_FUNCTION))
+        js_charge_deferred(caller_ctx, b->byte_code_len);
 
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;
@@ -17658,12 +17759,24 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
         CASE(OP_goto):
-            pc += (int32_t)get_u32(pc);
+            {
+                int32_t diff = get_u32(pc);
+                pc += diff;
+                /* fushi-layout patch (PATCHES.md P8): a loop body of
+                   straight-line code is charged by its length */
+                if (unlikely(diff <= -JS_CHARGE_BIG_FUNCTION))
+                    js_charge_deferred(ctx, -(int64_t)diff);
+            }
             if (unlikely(js_poll_interrupts(ctx)))
                 goto exception;
             BREAK;
         CASE(OP_goto16):
-            pc += (int16_t)get_u16(pc);
+            {
+                int diff = (int16_t)get_u16(pc);
+                pc += diff;
+                if (unlikely(diff <= -JS_CHARGE_BIG_FUNCTION))
+                    js_charge_deferred(ctx, -(int64_t)diff);
+            }
             if (unlikely(js_poll_interrupts(ctx)))
                 goto exception;
             BREAK;
@@ -17686,7 +17799,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (res) {
-                    pc += (int32_t)get_u32(pc - 4) - 4;
+                    int32_t diff = (int32_t)get_u32(pc - 4) - 4;
+                    pc += diff;
+                    /* fushi-layout patch (PATCHES.md P8) */
+                    if (unlikely(diff <= -JS_CHARGE_BIG_FUNCTION))
+                        js_charge_deferred(ctx, -(int64_t)diff);
                 }
                 if (unlikely(js_poll_interrupts(ctx)))
                     goto exception;
@@ -17706,7 +17823,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (!res) {
-                    pc += (int32_t)get_u32(pc - 4) - 4;
+                    int32_t diff = (int32_t)get_u32(pc - 4) - 4;
+                    pc += diff;
+                    /* fushi-layout patch (PATCHES.md P8) */
+                    if (unlikely(diff <= -JS_CHARGE_BIG_FUNCTION))
+                        js_charge_deferred(ctx, -(int64_t)diff);
                 }
                 if (unlikely(js_poll_interrupts(ctx)))
                     goto exception;
@@ -19204,6 +19325,12 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
         not_a_function:
             return JS_ThrowTypeErrorNotAFunction(ctx);
         }
+        /* fushi-layout patch (PATCHES.md P8): native constructors
+           (Reflect.construct(Array, a), new Boolean(...a)) do not go
+           through the JS_CallInternal() entry charge; bytecode
+           constructors are charged there */
+        if (unlikely(argc >= JS_CHARGE_BIG_ARGC))
+            js_charge_deferred(ctx, (int64_t)argc * JS_CHARGE_W_ARG);
         return call_func(ctx, func_obj, new_target, argc,
                          argv, flags);
     }
@@ -38417,9 +38544,15 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
     r = JS_NewObject(ctx);
     if (JS_IsException(r))
         goto exception;
+    int chk = JS_CHARGE_CHUNK;
     for(i = 0; i < len; i++) {
         JSValue atomValue, desc;
         JSValueConst args[2];
+
+        /* fushi-layout patch (PATCHES.md P7): no poll point here */
+        if (unlikely((int64_t)i >= chk) &&
+            (chk = js_charge_chunk(ctx, i, JS_CHARGE_W_ELEM)) < 0)
+            goto exception;
 
         atomValue = JS_AtomToValue(ctx, props[i].atom);
         if (JS_IsException(atomValue))
@@ -40221,6 +40354,8 @@ static JSValue js_array_with(JSContext *ctx, JSValueConst this_val,
 
     i = 0;
     pval = p->u.array.u.values;
+    /* fushi-layout patch (PATCHES.md P7): O(len), no poll point */
+    js_charge_deferred(ctx, len * JS_CHARGE_W_ELEM);
     if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
         for (; i < idx; i++, pval++)
             *pval = js_dup(arrp[i]);
@@ -41138,6 +41273,8 @@ static JSValue js_array_toReversed(JSContext *ctx, JSValueConst this_val,
 
         i = len - 1;
         pval = p->u.array.u.values;
+        /* fushi-layout patch (PATCHES.md P7): O(len), no poll point */
+        js_charge_deferred(ctx, len * JS_CHARGE_W_ELEM);
         if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
             for (; i >= 0; i--, pval++)
                 *pval = js_dup(arrp[i]);
@@ -41330,6 +41467,8 @@ static JSValue js_array_toSpliced(JSContext *ctx, JSValueConst this_val,
     p->u.array.count = newlen;
     pval = &p->u.array.u.values[0];
     last = &p->u.array.u.values[newlen];
+    /* fushi-layout patch (PATCHES.md P7): O(len), no poll point */
+    js_charge_deferred(ctx, (len + add) * JS_CHARGE_W_ELEM);
 
     if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
         for (i = 0; i < start; i++, pval++)
@@ -41574,7 +41713,8 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
             bp->str = JS_VALUE_GET_STRING(str);
         }
         /* fushi-layout patch (PATCHES.md P5) */
-        js_charge_deferred(ctx, min_int(ap->str->len, bp->str->len));
+        js_charge_deferred(ctx, (int64_t)min_int(ap->str->len, bp->str->len) <<
+                           (ap->str->is_wide_char | bp->str->is_wide_char));
         cmp = js_string_compare(ap->str, bp->str);
     }
     if (cmp != 0)
@@ -43527,11 +43667,19 @@ static JSValue js_string_raw(JSContext *ctx, JSValueConst this_val,
     if (js_get_length64(ctx, &n, raw) < 0)
         goto exception;
 
+    int chk = JS_CHARGE_CHUNK;
     for (i = 0; i < n; i++) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point here */
+        if (unlikely((int64_t)i >= chk) &&
+            (chk = js_charge_chunk(ctx, i, JS_CHARGE_W_ELEM)) < 0)
+            goto exception;
         val = JS_ToStringFree(ctx, JS_GetPropertyInt64(ctx, raw, i));
         if (JS_IsException(val))
             goto exception;
-        string_buffer_concat_value_free(b, val);
+        /* fushi-layout patch (PATCHES.md P6): upstream ignored the error
+           and kept looping after the buffer ran out of memory */
+        if (string_buffer_concat_value_free(b, val))
+            goto exception;
         if (i < n - 1 && i + 1 < argc) {
             if (string_buffer_concat_value(b, argv[i + 1]))
                 goto exception;
@@ -45706,6 +45854,10 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
     js_charge_deferred(ctx, (int64_t)len * JS_CHARGE_W_REGEXP);
     JS_FreeCString(ctx, str);
     if (!re_bytecode_buf) {
+        /* fushi-layout patch (PATCHES.md P8): interrupted by
+           lre_compile_charge(), the uncatchable exception is pending */
+        if (JS_HasException(ctx))
+            return JS_EXCEPTION;
         JS_ThrowSyntaxError(ctx, "%s", error_msg);
         return JS_EXCEPTION;
     }
@@ -45925,40 +46077,50 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
     /* Escape '/' and newline sequences as needed */
     bra = 0;
     for (i = 0, n = p->len; i < n;) {
-        c2 = -1;
-        switch (c = string_get(p, i++)) {
-        case '\\':
-            if (i < n)
-                c2 = string_get(p, i++);
-            break;
-        case ']':
-            bra = 0;
-            break;
-        case '[':
-            if (!bra) {
-                if (i < n && string_get(p, i) == ']')
-                    c2 = string_get(p, i++);
-                bra = 1;
-            }
-            break;
-        case '\n':
-            c = '\\';
-            c2 = 'n';
-            break;
-        case '\r':
-            c = '\\';
-            c2 = 'r';
-            break;
-        case '/':
-            if (!bra) {
-                c = '\\';
-                c2 = '/';
-            }
-            break;
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (i > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR)) {
+            string_buffer_free(b);
+            return JS_EXCEPTION;
         }
-        string_buffer_putc16(b, c);
-        if (c2 >= 0)
-            string_buffer_putc16(b, c2);
+        int chunk_end = min_int(n, i + JS_CHARGE_CHUNK);
+        while (i < chunk_end) {
+            c2 = -1;
+            switch (c = string_get(p, i++)) {
+            case '\\':
+                if (i < n)
+                    c2 = string_get(p, i++);
+                break;
+            case ']':
+                bra = 0;
+                break;
+            case '[':
+                if (!bra) {
+                    if (i < n && string_get(p, i) == ']')
+                        c2 = string_get(p, i++);
+                    bra = 1;
+                }
+                break;
+            case '\n':
+                c = '\\';
+                c2 = 'n';
+                break;
+            case '\r':
+                c = '\\';
+                c2 = 'r';
+                break;
+            case '/':
+                if (!bra) {
+                    c = '\\';
+                    c2 = '/';
+                }
+                break;
+            }
+            string_buffer_putc16(b, c);
+            if (c2 >= 0)
+                string_buffer_putc16(b, c2);
+        }
     }
     return string_buffer_end(b);
 }
@@ -46078,6 +46240,22 @@ int lre_check_timeout(void *opaque)
             rt->interrupt_handler(rt, rt->interrupt_opaque));
 }
 
+/* fushi-layout patch (PATCHES.md P8): regexp compilation work ('points'
+   char range points processed); eager, may interrupt. Return non zero if
+   interrupted (the uncatchable exception is pending). */
+int lre_compile_charge(void *opaque, int64_t points)
+{
+    JSContext *ctx = opaque;
+    return js_charge_eager(ctx, points * JS_CHARGE_W_RANGE);
+}
+
+/* fushi-layout patch (PATCHES.md P7): one regexp step = one poll point */
+void lre_charge_steps(void *opaque, int steps)
+{
+    JSContext *ctx = opaque;
+    js_charge_deferred(ctx, (int64_t)steps * JS_CHARGE_BYTES_PER_TICK);
+}
+
 void *lre_realloc(void *opaque, void *ptr, size_t size)
 {
     JSContext *ctx = opaque;
@@ -46097,36 +46275,46 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeError(ctx, "not a string");
     p = JS_VALUE_GET_STRING(argv[0]);
     string_buffer_init2(ctx, b, 0, p->is_wide_char);
-    for (i = 0; i < p->len; i++) {
-        c = p->is_wide_char ? (uint32_t)str16(p)[i] : (uint32_t)str8(p)[i];
-        if (c < 33) {
-            if (c >= 9 && c <= 13) {
-                string_buffer_putc8(b, '\\');
-                string_buffer_putc8(b, "tnvfr"[c - 9]);
-            } else {
-                goto hex2;
-            }
-        } else if (c < 128) {
-            if ((c >= '0' && c <= '9')
-             || (c >= 'A' && c <= 'Z')
-             || (c >= 'a' && c <= 'z')) {
-                if (i == 0)
+    for (i = 0; i < p->len;) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (i > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR)) {
+            string_buffer_free(b);
+            return JS_EXCEPTION;
+        }
+        uint32_t chunk_end = min_uint32(p->len, i + JS_CHARGE_CHUNK);
+        for (; i < chunk_end; i++) {
+            c = p->is_wide_char ? (uint32_t)str16(p)[i] : (uint32_t)str8(p)[i];
+            if (c < 33) {
+                if (c >= 9 && c <= 13) {
+                    string_buffer_putc8(b, '\\');
+                    string_buffer_putc8(b, "tnvfr"[c - 9]);
+                } else {
                     goto hex2;
-            } else if (strchr(",-=<>#&!%:;@~'`\"", c)) {
-                goto hex2;
-            } else if (c != '_') {
-                string_buffer_putc8(b, '\\');
+                }
+            } else if (c < 128) {
+                if ((c >= '0' && c <= '9')
+                 || (c >= 'A' && c <= 'Z')
+                 || (c >= 'a' && c <= 'z')) {
+                    if (i == 0)
+                        goto hex2;
+                } else if (strchr(",-=<>#&!%:;@~'`\"", c)) {
+                    goto hex2;
+                } else if (c != '_') {
+                    string_buffer_putc8(b, '\\');
+                }
+                string_buffer_putc8(b, c);
+            } else if (c < 256) {
+            hex2:
+                snprintf(s, sizeof(s), "\\x%02x", c);
+                string_buffer_puts8(b, s);
+            } else if (is_surrogate(c) || lre_is_white_space(c) || c == 0xFEFF) {
+                snprintf(s, sizeof(s), "\\u%04x", c);
+                string_buffer_puts8(b, s);
+            } else {
+                string_buffer_putc16(b, c);
             }
-            string_buffer_putc8(b, c);
-        } else if (c < 256) {
-        hex2:
-            snprintf(s, sizeof(s), "\\x%02x", c);
-            string_buffer_puts8(b, s);
-        } else if (is_surrogate(c) || lre_is_white_space(c) || c == 0xFEFF) {
-            snprintf(s, sizeof(s), "\\u%04x", c);
-            string_buffer_puts8(b, s);
-        } else {
-            string_buffer_putc16(b, c);
         }
     }
     return string_buffer_end(b);
@@ -46402,6 +46590,12 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
         }
         start = (capture[0] - str_buf) >> shift;
         end = (capture[1] - str_buf) >> shift;
+        /* fushi-layout patch (PATCHES.md P6): charge the scanned span plus
+           a fixed cost per match; lre_exec() restarts its own interrupt
+           counter on every call and this loop has no poll point */
+        if (js_charge_eager(ctx, (((int64_t)end - last_index) << shift) +
+                            JS_CHARGE_W_ELEM))
+            goto fail;
         last_index = end;
         if (next_src_pos < start) {
             if (string_buffer_concat(b, str, next_src_pos, start))
@@ -47492,6 +47686,7 @@ typedef struct JSONStringifyContext {
     JSValue gap;
     JSValue empty;
     StringBuffer *b;
+    int charge_count; /* fushi-layout patch (PATCHES.md P7) */
 } JSONStringifyContext;
 
 static JSValue JS_ToQuotedStringFree(JSContext *ctx, JSValue val) {
@@ -47575,6 +47770,13 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
     if (js_check_stack_overflow(ctx->rt, 0)) {
         JS_ThrowStackOverflow(ctx);
         goto exception;
+    }
+    /* fushi-layout patch (PATCHES.md P7): the serialization loops have no
+       poll point; charge once per JS_CHARGE_CHUNK values (all levels) */
+    if (unlikely(++jsc->charge_count >= JS_CHARGE_CHUNK)) {
+        jsc->charge_count = 0;
+        if (js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_ELEM))
+            goto exception;
     }
 
     if (JS_IsObject(val)) {
@@ -47757,6 +47959,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     jsc->property_list = JS_UNDEFINED;
     jsc->gap = JS_UNDEFINED;
     jsc->b = &b_s;
+    jsc->charge_count = 0;
     jsc->empty = js_empty_string(ctx->rt);
     ret = JS_UNDEFINED;
     wrapper = JS_UNDEFINED;
@@ -52223,56 +52426,64 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
 
     p = JS_VALUE_GET_STRING(str);
     for (k = 0; k < p->len;) {
-        c = string_get(p, k);
-        if (c == '%') {
-            c = hex_decode(ctx, p, k);
-            if (c < 0)
-                goto fail;
-            k += 3;
-            if (c < 0x80) {
-                if (!isComponent && isURIReserved(c)) {
-                    c = '%';
-                    k -= 2;
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (k > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR))
+            goto fail;
+        int chunk_end = min_int(p->len, k + JS_CHARGE_CHUNK);
+        while (k < chunk_end) {
+            c = string_get(p, k);
+            if (c == '%') {
+                c = hex_decode(ctx, p, k);
+                if (c < 0)
+                    goto fail;
+                k += 3;
+                if (c < 0x80) {
+                    if (!isComponent && isURIReserved(c)) {
+                        c = '%';
+                        k -= 2;
+                    }
+                } else {
+                    /* Decode URI-encoded UTF-8 sequence */
+                    if (c >= 0xc0 && c <= 0xdf) {
+                        n = 1;
+                        c_min = 0x80;
+                        c &= 0x1f;
+                    } else if (c >= 0xe0 && c <= 0xef) {
+                        n = 2;
+                        c_min = 0x800;
+                        c &= 0xf;
+                    } else if (c >= 0xf0 && c <= 0xf7) {
+                        n = 3;
+                        c_min = 0x10000;
+                        c &= 0x7;
+                    } else {
+                        n = 0;
+                        c_min = 1;
+                        c = 0;
+                    }
+                    while (n-- > 0) {
+                        c1 = hex_decode(ctx, p, k);
+                        if (c1 < 0)
+                            goto fail;
+                        k += 3;
+                        if ((c1 & 0xc0) != 0x80) {
+                            c = 0;
+                            break;
+                        }
+                        c = (c << 6) | (c1 & 0x3f);
+                    }
+                    if (c < c_min || c > 0x10FFFF || is_surrogate(c)) {
+                        js_throw_URIError(ctx, "malformed UTF-8");
+                        goto fail;
+                    }
                 }
             } else {
-                /* Decode URI-encoded UTF-8 sequence */
-                if (c >= 0xc0 && c <= 0xdf) {
-                    n = 1;
-                    c_min = 0x80;
-                    c &= 0x1f;
-                } else if (c >= 0xe0 && c <= 0xef) {
-                    n = 2;
-                    c_min = 0x800;
-                    c &= 0xf;
-                } else if (c >= 0xf0 && c <= 0xf7) {
-                    n = 3;
-                    c_min = 0x10000;
-                    c &= 0x7;
-                } else {
-                    n = 0;
-                    c_min = 1;
-                    c = 0;
-                }
-                while (n-- > 0) {
-                    c1 = hex_decode(ctx, p, k);
-                    if (c1 < 0)
-                        goto fail;
-                    k += 3;
-                    if ((c1 & 0xc0) != 0x80) {
-                        c = 0;
-                        break;
-                    }
-                    c = (c << 6) | (c1 & 0x3f);
-                }
-                if (c < c_min || c > 0x10FFFF || is_surrogate(c)) {
-                    js_throw_URIError(ctx, "malformed UTF-8");
-                    goto fail;
-                }
+                k++;
             }
-        } else {
-            k++;
+            string_buffer_putc(b, c);
         }
-        string_buffer_putc(b, c);
     }
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
@@ -52334,43 +52545,51 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init(ctx, b, p->len);
     for (k = 0; k < p->len;) {
-        c = string_get(p, k);
-        k++;
-        if (isURIUnescaped(c, isComponent)) {
-            string_buffer_putc16(b, c);
-        } else {
-            if (is_lo_surrogate(c)) {
-                js_throw_URIError(ctx, "invalid character");
-                goto fail;
-            } else if (is_hi_surrogate(c)) {
-                if (k >= p->len) {
-                    js_throw_URIError(ctx, "expecting surrogate pair");
-                    goto fail;
-                }
-                c1 = string_get(p, k);
-                k++;
-                if (!is_lo_surrogate(c1)) {
-                    js_throw_URIError(ctx, "expecting surrogate pair");
-                    goto fail;
-                }
-                c = from_surrogate(c, c1);
-            }
-            if (c < 0x80) {
-                encodeURI_hex(b, c);
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (k > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR))
+            goto fail;
+        int chunk_end = min_int(p->len, k + JS_CHARGE_CHUNK);
+        while (k < chunk_end) {
+            c = string_get(p, k);
+            k++;
+            if (isURIUnescaped(c, isComponent)) {
+                string_buffer_putc16(b, c);
             } else {
-                /* XXX: use C UTF-8 conversion ? */
-                if (c < 0x800) {
-                    encodeURI_hex(b, (c >> 6) | 0xc0);
-                } else {
-                    if (c < 0x10000) {
-                        encodeURI_hex(b, (c >> 12) | 0xe0);
-                    } else {
-                        encodeURI_hex(b, (c >> 18) | 0xf0);
-                        encodeURI_hex(b, ((c >> 12) & 0x3f) | 0x80);
+                if (is_lo_surrogate(c)) {
+                    js_throw_URIError(ctx, "invalid character");
+                    goto fail;
+                } else if (is_hi_surrogate(c)) {
+                    if (k >= p->len) {
+                        js_throw_URIError(ctx, "expecting surrogate pair");
+                        goto fail;
                     }
-                    encodeURI_hex(b, ((c >> 6) & 0x3f) | 0x80);
+                    c1 = string_get(p, k);
+                    k++;
+                    if (!is_lo_surrogate(c1)) {
+                        js_throw_URIError(ctx, "expecting surrogate pair");
+                        goto fail;
+                    }
+                    c = from_surrogate(c, c1);
                 }
-                encodeURI_hex(b, (c & 0x3f) | 0x80);
+                if (c < 0x80) {
+                    encodeURI_hex(b, c);
+                } else {
+                    /* XXX: use C UTF-8 conversion ? */
+                    if (c < 0x800) {
+                        encodeURI_hex(b, (c >> 6) | 0xc0);
+                    } else {
+                        if (c < 0x10000) {
+                            encodeURI_hex(b, (c >> 12) | 0xe0);
+                        } else {
+                            encodeURI_hex(b, (c >> 18) | 0xf0);
+                            encodeURI_hex(b, ((c >> 12) & 0x3f) | 0x80);
+                        }
+                        encodeURI_hex(b, ((c >> 6) & 0x3f) | 0x80);
+                    }
+                    encodeURI_hex(b, (c & 0x3f) | 0x80);
+                }
             }
         }
     }
@@ -52397,16 +52616,28 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
 
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init(ctx, b, p->len);
-    for (i = 0, len = p->len; i < len; i++) {
-        c = string_get(p, i);
-        if (isUnescaped(c)) {
-            string_buffer_putc16(b, c);
-        } else {
-            encodeURI_hex(b, c);
+    for (i = 0, len = p->len; i < len;) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (i > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR))
+            goto fail;
+        int chunk_end = min_int(len, i + JS_CHARGE_CHUNK);
+        for (; i < chunk_end; i++) {
+            c = string_get(p, i);
+            if (isUnescaped(c)) {
+                string_buffer_putc16(b, c);
+            } else {
+                encodeURI_hex(b, c);
+            }
         }
     }
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
+fail:
+    JS_FreeValue(ctx, str);
+    string_buffer_free(b);
+    return JS_EXCEPTION;
 }
 
 static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
@@ -52423,22 +52654,33 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
 
     string_buffer_init(ctx, b, 0);
     p = JS_VALUE_GET_STRING(str);
-    for (i = 0, len = p->len; i < len; i++) {
-        c = string_get(p, i);
-        if (c == '%') {
-            if (i + 6 <= len
-            &&  string_get(p, i + 1) == 'u'
-            &&  (n = string_get_hex(p, i + 2, 4)) >= 0) {
-                c = n;
-                i += 6 - 1;
-            } else
-            if (i + 3 <= len
-            &&  (n = string_get_hex(p, i + 1, 2)) >= 0) {
-                c = n;
-                i += 3 - 1;
-            }
+    for (i = 0, len = p->len; i < len;) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point in this loop;
+           charge once per chunk of JS_CHARGE_CHUNK units */
+        if (i > 0 &&
+            js_charge_eager(ctx, (int64_t)JS_CHARGE_CHUNK * JS_CHARGE_W_CHAR)) {
+            JS_FreeValue(ctx, str);
+            string_buffer_free(b);
+            return JS_EXCEPTION;
         }
-        string_buffer_putc16(b, c);
+        int chunk_end = min_int(len, i + JS_CHARGE_CHUNK);
+        for (; i < chunk_end; i++) {
+            c = string_get(p, i);
+            if (c == '%') {
+                if (i + 6 <= len
+                &&  string_get(p, i + 1) == 'u'
+                &&  (n = string_get_hex(p, i + 2, 4)) >= 0) {
+                    c = n;
+                    i += 6 - 1;
+                } else
+                if (i + 3 <= len
+                &&  (n = string_get_hex(p, i + 1, 2)) >= 0) {
+                    c = n;
+                    i += 3 - 1;
+                }
+            }
+            string_buffer_putc16(b, c);
+        }
     }
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
@@ -54970,7 +55212,12 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
             goto fail;
         }
     }
+    int chk = JS_CHARGE_CHUNK;
     for(i = 0; i < src_len; i++) {
+        /* fushi-layout patch (PATCHES.md P6): no poll point here */
+        if (unlikely((int64_t)i >= chk) &&
+            (chk = js_charge_chunk(ctx, i, JS_CHARGE_W_ELEM)) < 0)
+            goto fail;
         val = JS_GetPropertyUint32(ctx, src_obj, i);
         if (JS_IsException(val))
             goto fail;
@@ -56167,6 +56414,95 @@ struct TA_sort_context {
     int elt_size;
 };
 
+/* fushi-layout patch (PATCHES.md P7): rqsort() has no poll point; charge
+   each partitioning pass eagerly and stop the sort when interrupted (the
+   array is left partially sorted, the caller returns the exception) */
+static int js_TA_sort_progress(void *opaque, size_t n)
+{
+    struct TA_sort_context *psc = opaque;
+    if (js_charge_eager(psc->ctx, (int64_t)n * JS_CHARGE_W_CMP)) {
+        psc->exception = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* fushi-layout patch (PATCHES.md P7): 8 and 16 bit integer arrays without a
+   comparator are sorted by counting (same result: equal integers are
+   indistinguishable): linear and interruptible, instead of an
+   uninterruptible rqsort(). Only used for arrays of at least
+   JS_TA_COUNTING_MIN(bits) elements, so that the bucket array (256 or
+   65536 counters) is small compared with the input. The count pass
+   charges JS_CHARGE_W_COUNT bytes per element and the write pass
+   JS_CHARGE_W_FILL bytes per element written (not per bucket), eagerly
+   every JS_CHARGE_CHUNK elements; the bucket scan is charged once. 'bits' is 8
+   or 16; signed values are biased so that the bucket order is the numeric
+   order. Return -1 on exception. */
+#define JS_TA_COUNTING_MIN(bits) ((bits) == 8 ? 256 : 16384)
+
+static int js_TA_counting_sort(JSContext *ctx, JSObject *p, int len,
+                               int bits, bool is_signed)
+{
+    uint32_t nb = 1u << bits, bias = is_signed ? nb >> 1 : 0;
+    uint32_t cnt8[256], *cnt, b, k;
+    int i, end, next;
+
+    if (bits == 8) {
+        cnt = cnt8;
+        memset(cnt8, 0, sizeof(cnt8));
+    } else {
+        cnt = js_mallocz(ctx, sizeof(cnt[0]) * nb);
+        if (!cnt)
+            return -1;
+    }
+    for (i = 0; i < len;) {
+        end = min_int(len, i + JS_CHARGE_CHUNK);
+        if (js_charge_eager(ctx, (int64_t)(end - i) * JS_CHARGE_W_COUNT))
+            goto fail;
+        if (bits == 8) {
+            for (; i < end; i++)
+                cnt[(uint8_t)(p->u.array.u.uint8_ptr[i] + bias)]++;
+        } else {
+            for (; i < end; i++)
+                cnt[(uint16_t)(p->u.array.u.uint16_ptr[i] + bias)]++;
+        }
+    }
+    /* bucket scan */
+    if (js_charge_eager(ctx, nb))
+        goto fail;
+    i = 0;
+    next = JS_CHARGE_CHUNK;
+    for (b = 0; b < nb; b++) {
+        k = cnt[b];
+        if (k == 0)
+            continue;
+        if (bits == 8) {
+            memset(p->u.array.u.uint8_ptr + i, (uint8_t)(b - bias), k);
+        } else {
+            uint16_t v = (uint16_t)(b - bias);
+            uint16_t *q = p->u.array.u.uint16_ptr + i;
+            uint32_t j;
+            for (j = 0; j < k; j++)
+                q[j] = v;
+        }
+        i += k;
+        /* charged by elements written, not by bucket */
+        if (unlikely(i >= next)) {
+            if (js_charge_eager(ctx, (int64_t)(i - next + JS_CHARGE_CHUNK) *
+                                JS_CHARGE_W_FILL))
+                goto fail;
+            next = i + JS_CHARGE_CHUNK;
+        }
+    }
+    if (cnt != cnt8)
+        js_free(ctx, cnt);
+    return 0;
+ fail:
+    if (cnt != cnt8)
+        js_free(ctx, cnt);
+    return -1;
+}
+
 static int js_TA_cmp_generic(const void *a, const void *b, void *opaque) {
     struct TA_sort_context *psc = opaque;
     JSContext *ctx = psc->ctx;
@@ -56353,8 +56689,18 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
             js_free(ctx, array_tmp);
         done:
             js_free(ctx, array_idx);
+        } else if (p->class_id >= JS_CLASS_UINT8C_ARRAY &&
+                   p->class_id <= JS_CLASS_UINT16_ARRAY &&
+                   len >= JS_TA_COUNTING_MIN(elt_size * 8)) {
+            /* fushi-layout patch (PATCHES.md P7) */
+            if (js_TA_counting_sort(ctx, p, len, elt_size * 8,
+                                    p->class_id == JS_CLASS_INT8_ARRAY ||
+                                    p->class_id == JS_CLASS_INT16_ARRAY))
+                return JS_EXCEPTION;
         } else {
-            rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
+            /* fushi-layout patch (PATCHES.md P7) */
+            rqsort_progress(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc,
+                            js_TA_sort_progress);
             if (tsc.exception)
                 return JS_EXCEPTION;
         }
