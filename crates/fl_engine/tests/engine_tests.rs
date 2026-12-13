@@ -1257,11 +1257,11 @@ fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
         join_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
         "ນ້|ຳ|ໃ|ຈ"
     );
-    // 高棉 coeng（隐形叠加符）前不断，下一行不会以孤立的 U+17D2 开头。Chrome 的簇把 coeng
-    // 与后一个辅音并在一起（`ក្|ក|ខ្ម|ែ|រ`），引擎按 UAX #29 分簇，仍多出 `ខ្|ម`（见 README 已知限制）。
+    // 高棉 coeng（隐形叠加符）前不断，下一行不会以孤立的 U+17D2 开头。按 Unicode 17.0 GB9c，
+    // coeng 与后一个辅音同簇，结果与 Chrome 160 width:0 实测一致。
     assert_eq!(
         join_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
-        "ក្|ក|ខ្|ម|ែ|រ"
+        "ក្|ក|ខ្ម|ែ|រ"
     );
     assert_eq!(
         join_breaks("ขี", LineBreak::Anywhere, WordBreak::BreakAll, Some("th")),

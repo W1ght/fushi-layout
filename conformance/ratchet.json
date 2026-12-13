@@ -369,11 +369,11 @@
       "total": 9
     },
     "khmer/dictionary-line-break": {
-      "pass": 0,
+      "pass": 6,
       "total": 6
     },
     "khmer/shaping": {
-      "pass": 0,
+      "pass": 6,
       "total": 6
     },
     "lao/dictionary-line-break": {
@@ -425,7 +425,7 @@
       "total": 6
     },
     "myanmar/shaping": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "persian-urdu/bidi": {

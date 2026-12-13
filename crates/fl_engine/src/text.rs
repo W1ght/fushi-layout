@@ -1,7 +1,8 @@
 //! 文本切分（ICU4X）、双向重排（UAX #9）与 HarfBuzz 系整形（`rustybuzz`）。
 //!
 //! 严格对齐 `docs/architecture.md` 要求：
-//! - 扩展字素簇切分使用 ICU4X `GraphemeClusterSegmenter`（UAX #29，根区域设置，与参考端 `'und'` 一致）；
+//! - 扩展字素簇切分使用 ICU4X `GraphemeClusterSegmenter`（UAX #29，根区域设置，与参考端 `'und'` 一致），
+//!   并按 Unicode 17.0 的 GB9c 补齐连写（见 `grapheme` 模块）；
 //! - 断行使用 ICU4X `LineSegmenter::new_dictionary()`（UAX #14 + ICU 泰/老挝/高棉/缅甸词典数据）；
 //! - 双向文本使用 `unicode-bidi`（UAX #9）；
 //! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
@@ -9,12 +10,12 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+use crate::grapheme::grapheme_boundaries;
 use icu_properties::{
     maps, EastAsianWidth, GeneralCategory, IndicSyllabicCategory, LineBreak as UaxLb,
 };
 use icu_segmenter::{
-    GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineBreakWordOption,
-    LineSegmenter, WordSegmenter,
+    LineBreakOptions, LineBreakStrictness, LineBreakWordOption, LineSegmenter, WordSegmenter,
 };
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::{script, Direction as HbDirection, Feature, Language, Script, UnicodeBuffer};
@@ -38,8 +39,7 @@ pub struct GraphemeSlice {
 
 /// 用 ICU4X 按 UAX #29 将 DOM 文本节点切分为扩展字素簇并计算 UTF-16 偏移。
 pub fn segment_graphemes(text: &str) -> Vec<GraphemeSlice> {
-    let seg = GraphemeClusterSegmenter::new();
-    let boundaries: Vec<usize> = seg.segment_str(text).collect();
+    let boundaries = grapheme_boundaries(text);
     let mut out: Vec<GraphemeSlice> = Vec::with_capacity(boundaries.len().saturating_sub(1));
     let mut utf16_offset: u32 = 0;
 
@@ -931,9 +931,9 @@ const IDEOGRAPHIC_SPACE: char = '\u{3000}';
 ///   `a\u{3000}␠\u{3000}b` 断成 `a\u{3000}␠\u{3000}|b`。
 fn anywhere_line_break_opportunities(text: &str, white_space: WhiteSpace) -> BTreeSet<usize> {
     let lb_map = maps::line_break();
-    let seg = GraphemeClusterSegmenter::new();
 
-    seg.segment_str(text)
+    grapheme_boundaries(text)
+        .into_iter()
         .filter(|&pos| {
             if pos == 0 || pos > text.len() {
                 return false;
@@ -981,8 +981,8 @@ fn anywhere_line_break_opportunities(text: &str, white_space: WhiteSpace) -> BTr
 /// 仅提取 UAX #14 强制换行类（`BK | CR | LF | NL`）之后的断点（用于 `white-space: pre`）。
 fn mandatory_break_opportunities(text: &str) -> BTreeSet<usize> {
     let lb_map = maps::line_break();
-    let seg = GraphemeClusterSegmenter::new();
-    seg.segment_str(text)
+    grapheme_boundaries(text)
+        .into_iter()
         .filter(|&pos| {
             if pos == 0 || pos > text.len() {
                 return false;
@@ -1532,7 +1532,7 @@ pub fn line_break_opportunities_with_white_space(
     // 字母重分类不能拆开天城文连写或 emoji 序列。与排版层共用 SA 的簇内分段规则。
     if word_break == WordBreak::BreakAll && !text.is_ascii() {
         let mut start = 0;
-        for end in GraphemeClusterSegmenter::new().segment_str(text).skip(1) {
+        for end in grapheme_boundaries(text).into_iter().skip(1) {
             let cluster = &text[start..end];
             let limit = complex_break_tail(cluster).unwrap_or(cluster.len());
             for (offset, _) in cluster[..limit].char_indices().skip(1) {
