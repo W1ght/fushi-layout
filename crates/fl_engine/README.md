@@ -93,6 +93,9 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 
 - 参考端 `extract.mjs` 默认 4 路并发提取时，`smoke/japanese/vertical` 在 390×844@3x 20px 1.5 变体下偶发与
   串行提取结果相差 3.5px（`1/1/0`、`1/1/1` 的字素簇 x 坐标），单独提取稳定，见 issue #41。对照脚本因此默认 `--concurrency 1`。
+  矩阵入口 `conformance/reference/batch.mjs` 也默认串行，CI 采集参考时显式指定单并发。
+  要复查并发差异，可对同一组用例分别执行默认配置和 `--concurrency 4`，用不同的 `--out` 保留两批结果。
+  单独调用 `extract.mjs` 的默认并发度不变。
 
 ## 已知限制
 
