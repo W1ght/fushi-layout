@@ -1,6 +1,6 @@
 # 词典宿主的锁定字体
 
-每个文件的地址、版本、SHA-256 和所属样式表都登记在 [fonts.json](fonts.json)。普通语料只需 [fonts.css](fonts.css)。宿主页面和定格的 iframe 还加载 [supplemental.css](supplemental.css)，将 `var(--fl-font-supplemental)` 接在原有文字栈之后、图标字体之前。这样普通语料不会多读五个字体文件，宿主也保留原有日中韩等字体的优先级。
+每个文件的地址、版本、SHA-256 和所属样式表都登记在 [fonts.json](fonts.json)。普通语料只需 [fonts.css](fonts.css)。宿主页面和定格的 iframe 还加载 [supplemental.css](supplemental.css)，将 `var(--fl-font-supplemental)` 接在原有文字栈之后、图标字体之前。这样普通语料不会多读三个大字体文件，宿主也保留原有日中韩等字体的优先级。两个表情字体的 `@font-face` 登记在 fonts.css，供链接 fonts.css 的表情语料通过 `var(--fl-font-emoji)` 使用（每个文件只属于一份样式表）；宿主仍按下表次序把它们接入 `--fl-font-supplemental`。
 
 | 追加次序 | 文件及上游许可 | 负责的字符 |
 |---|---|---|

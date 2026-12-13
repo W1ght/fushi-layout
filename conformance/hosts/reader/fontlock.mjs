@@ -15,11 +15,24 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 // 字体与字重只登记在公共字体清单及其样式表。Ahem 仅用于 WPT。
 const registry = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
-export const supplementalFamilies = registry.filter((f) => f.stylesheet === 'supplemental.css').map((f) => f.family);
-const rules = ['fonts.css', 'supplemental.css'].flatMap((file) => {
-  const css = readFileSync(new URL('../../fonts/' + file, import.meta.url), 'utf8');
-  return [...css.matchAll(/@font-face\s*\{[^}]+\}/gi)].map((m) => m[0]).filter((rule) => !rule.includes('FL Ahem'));
-});
+/** @type {Record<string, string>} */
+const sheets = Object.fromEntries(
+  ['fonts.css', 'supplemental.css'].map((file) => [file, readFileSync(new URL('../../fonts/' + file, import.meta.url), 'utf8')]),
+);
+/**
+ * 宿主附加字体栈：以 supplemental.css 的 `--fl-font-supplemental` 为准（含 @font-face 写在 fonts.css 里的 emoji 族），
+ * 不按 fonts.json 的 stylesheet 字段筛，次序即回退次序。
+ * @type {string[]}
+ */
+export const supplementalFamilies = (() => {
+  const m = sheets['supplemental.css'].match(/--fl-font-supplemental\s*:\s*([^;}]+)/);
+  if (!m) throw new Error('supplemental.css 缺 --fl-font-supplemental');
+  return [...m[1].matchAll(/"([^"]+)"|'([^']+)'/g)].map((q) => q[1] ?? q[2]);
+})();
+// 两份样式表的 @font-face 都要读到：emoji 族在 fonts.css，数学 / 符号 / 遍黑体在 supplemental.css。
+const rules = Object.values(sheets).flatMap((css) =>
+  [...css.matchAll(/@font-face\s*\{[^}]+\}/gi)].map((m) => m[0]).filter((rule) => !rule.includes('FL Ahem')),
+);
 
 /** 锁定字体在解包目录里的子目录名。 */
 export const LOCK_DIR = '__fl_fonts';

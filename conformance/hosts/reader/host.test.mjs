@@ -14,6 +14,8 @@ import {
   buildSummary,
   classifyDiff,
   classifyEngineError,
+  errorKind,
+  isEngineError,
   primaryOf,
   redact,
   referenceProblems,
@@ -57,10 +59,18 @@ test('primaryOf：按优先级取；竖排细分为 vertical/<次级机制>', ()
   assert.equal(primaryOf([]), null);
 });
 
-test('classifyEngineError：只看退出码与输入特征，不匹配报错文字', () => {
+test('classifyEngineError：只看退出码与诊断变体是否跑通，不匹配报错文字', () => {
   assert.equal(classifyEngineError(101, true), 'engine-error:panic');
   assert.equal(classifyEngineError(2, true), 'engine-error:font-face');
   assert.equal(classifyEngineError(2, false), 'engine-error:other');
+});
+
+test('isEngineError：只认引擎报错，不把跑通后的差异算进去', () => {
+  assert.equal(isEngineError({ primary: 'engine-error:other' }), true);
+  assert.equal(isEngineError({ primary: 'engine-error:font-face' }), true);
+  assert.equal(isEngineError({ primary: 'line-break' }), false);
+  assert.equal(isEngineError({ pass: true }), false);
+  assert.equal(isEngineError(undefined), false);
 });
 
 test('referenceProblems：字体回退、字体加载失败、外网请求都判为参考端无法判定', () => {
@@ -158,6 +168,9 @@ test('assertSafeOut：仓库外与 conformance/out/ 之下放行；仓库里其�
   assert.throws(() => assertSafeOut(join(repo, 'crates', 'x'), repo), /gitignore/);
   assert.throws(() => assertSafeOut(repo, repo), /gitignore/);
   assert.throws(() => assertSafeOut(join(repo, 'conformance', 'out'), repo), /gitignore/);
+  // 仓库里名字以 .. 开头的目录不是仓库外
+  assert.throws(() => assertSafeOut(join(repo, '..tmp', 'x'), repo), /gitignore/);
+  assert.doesNotThrow(() => assertSafeOut(join(repo, '..', 'sibling'), repo));
 });
 
 test('htmlDocumentMode：按 HTML 规范的 doctype 判定表', () => {
@@ -193,6 +206,24 @@ test('toStandardsMode：去 XML 声明、原 doctype 统一换成 <!DOCTYPE html
     '<!DOCTYPE html>\n<html></html>',
   );
   assert.equal(htmlDocumentMode(toStandardsMode('<html></html>')), 'no-quirks');
+});
+
+test('errorKind：只给错误类别，不带路径或文件名', () => {
+  const enoent = Object.assign(new Error("ENOENT: no such file, open 'C:\\Users\\me\\My Books\\Some Title Vol 1\\OEBPS\\c1.xhtml'"), { code: 'ENOENT' });
+  assert.equal(errorKind(enoent), 'ENOENT');
+  assert.equal(errorKind(new Error('Runtime.evaluate timed out after 30000ms')), 'timeout');
+  assert.equal(errorKind(new TypeError('/home/u/My Books/Title X.epub 无法读取')), 'TypeError');
+  assert.equal(errorKind('\\\\server\\share\\Book Name.epub 失败'), 'error');
+});
+
+test('doctype 边缘写法：内部子集判 quirks 且能整体剥掉；PUBLIC 后缺空白标识符照样生效', () => {
+  const subset = '<?xml version="1.0"?>\n<!DOCTYPE html [<!ENTITY nbsp "&#160;">]>\n<html><body>x</body></html>';
+  assert.equal(htmlDocumentMode(subset), 'quirks');
+  assert.equal(toStandardsMode(subset), '<!DOCTYPE html>\n<html><body>x</body></html>');
+  assert.equal(
+    htmlDocumentMode('<!DOCTYPE html PUBLIC"-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html></html>'),
+    'limited-quirks',
+  );
 });
 
 /**

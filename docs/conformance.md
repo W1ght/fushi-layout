@@ -142,6 +142,25 @@ node conformance/hosts/fushi/run.mjs all --fushi-repo <Fushi 仓库> --article-r
 
 导出物、快照、结果与报告草稿只写 `conformance/local-dict/`（已 gitignore）或仓库外，不入库、不进 PR；`--work` / `--report-out` 指向仓库里已跟踪的位置（含 `conformance/corpus/`）时拒绝运行。快照、参考端或 diff 出错时退出码为 1。
 
+## Fushi 阅读器宿主对照（本机）
+
+`conformance/hosts/reader/`：用本机的 EPUB，按 Fushi 阅读器的真实输入（设置、原生 sanitize、注入样式表）还原章节页，跑参考端与引擎 L1 对照。正确性以规范 > Chromium 为准，Fushi 只提供输入。
+
+```
+node conformance/hosts/reader/host.mjs prepare --codehibiki <codehibiki 检出> [--fushi-compute-lib <库>] <a.epub | 目录> ...
+node conformance/hosts/reader/host.mjs render --chrome <chrome-headless-shell>
+node conformance/hosts/reader/host.mjs baseline --engine <fl-engine> --differ <fl-conformance>
+node conformance/hosts/reader/host.mjs summary
+```
+
+- **prepare**：把 `dart/fushi_reader_host_dump_test.dart` 临时复制进 codehibiki 的 `fushi/test/` 用 `flutter test` 运行，直接调用 Fushi 自己的 EPUB 解析、原生 sanitize、`ReaderContentStyles.css` 与阅读器引擎脚本，不手抄 CSS / JS；再做字体锁定（`fontlock.mjs`）与静态页整理（`static_page.mjs`），记录 codehibiki 提交号。这份 Dart 脚本用的是 `package:fushi/src/...` 内部 API，本仓库 CI 不覆盖：codehibiki 一改名就会编译失败，届时按报错同步脚本。
+- **组合**（`profiles.mjs`）：primary 主对照是连续模式静态页（横排 / 竖排 / 深色 × 桌面 / 手机），不跑阅读器脚本、不带 FOUC cloak，统一标准模式；Fushi 运行时脚本的 DOM 改写（分页、大图 `block-img` 等）不进主对照，也不在静态页里手写复刻。paged-reference 分页参考组按阅读器装配顺序注入脚本、跑完后定格成静态页，只作参考、不计入通过率，并统计定格保真。
+- **render**：参考端渲染。字体回退到锁定字体之外、加载失败或有外网请求的用例记为「参考端无法判定」，不计入通过率；页面里有引擎加载不了的 `@font-face` 时，另渲染一份去掉它们的诊断变体。
+- **baseline**：引擎渲染同一输入，与参考端 L1 比对并按差异起因节点的计算样式特征归机制。引擎整页报错时，只有诊断变体能跑通才归为 `engine-error:font-face`，否则记 `engine-error:other`（退出码 101 记 panic）。
+- **summary**：`summary.json` 只含通过数与脱敏后的失败结构（无正文、书名、文件名；书与章节用本次运行内的匿名编号，计数分桶）。
+
+书的内容（解包、章节、L1、diff）只写 `--out`（默认 `conformance/out/reader`，已 gitignore）或仓库外；`--out` 指向仓库里其余位置时拒绝运行。
+
 ## 守卫
 
 - **只升不降**：`conformance/ratchet.json` 每个「文字/特性」格子的通过数，CI 里下降即红。

@@ -49,9 +49,11 @@ fn capitalize_uses_unicode_word_boundaries() {
         glyph_ids(render(css, input)),
         glyph_ids(render("", expected))
     );
+    // Blink `LayoutText::PreviousCharacter` 只把前一文本节点的末字符带入分词：
+    // 跨节点时 `'t` 中撇号后的字母成为新词首（与 corpus/capitalize-context.html 同一机制）。
     assert_eq!(
         glyph_ids(render(css, "can&apos;<span>t</span>")),
-        glyph_ids(render("", "Can&apos;<span>t</span>"))
+        glyph_ids(render("", "Can&apos;<span>T</span>"))
     );
 }
 

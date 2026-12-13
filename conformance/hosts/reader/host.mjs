@@ -280,6 +280,21 @@ export function bucketKinds(o) {
 }
 
 /**
+ * 渲染失败的类别：Node 错误码（ENOENT 等）、超时，或错误类型名。不含错误原文，可放进 summary。
+ * @param {unknown} e
+ * @returns {string}
+ */
+export function errorKind(e) {
+  if (e && typeof e === 'object') {
+    const code = /** @type {{ code?: unknown }} */ (e).code;
+    if (typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)) return code;
+  }
+  const msg = e instanceof Error ? e.message : String(e);
+  if (/timed? ?out|timeout|超时/i.test(msg)) return 'timeout';
+  return e instanceof Error && /^[A-Za-z]+$/.test(e.name) ? e.name : 'error';
+}
+
+/**
  * 去掉错误信息里的路径与文件名：Windows 路径、POSIX 绝对路径、file:// 等 URL。
  * @param {string} s
  * @returns {string}
@@ -527,7 +542,9 @@ const FREEZE_JS = String.raw`(() => {
   for (const el of document.querySelectorAll('*')) {
     if (el !== se && (el.scrollLeft !== 0 || el.scrollTop !== 0)) { notes.push('element-scrolled'); break; }
   }
-  const dt = document.doctype;
+  // quirks 页（含 force-quirks 的 doctype，如带内部子集）按 document.doctype 重建会变成 no-quirks，
+  // 不写 doctype 才能保持 quirks。
+  const dt = document.compatMode === 'BackCompat' ? null : document.doctype;
   const doctype = dt ? '<!DOCTYPE ' + dt.name + (dt.publicId ? ' PUBLIC "' + dt.publicId + '"' : '') +
     (dt.systemId ? (dt.publicId ? '' : ' SYSTEM') + ' "' + dt.systemId + '"' : '') + '>\n' : '';
   return JSON.stringify({ html: doctype + clone.outerHTML, notes, compatMode: document.compatMode });
@@ -836,7 +853,8 @@ async function render(argv) {
           });
         } catch (e) {
           failures++;
-          Object.assign(info, { ok: false, error: e instanceof Error ? e.message : String(e) });
+          // error 原文只留在本机 render.json；summary.json 只用 errorKind（不含路径 / 文件名）。
+          Object.assign(info, { ok: false, error: e instanceof Error ? e.message : String(e), errorKind: errorKind(e) });
         }
         writeJson(join(dir, 'render.json'), info);
         done++;
@@ -953,8 +971,10 @@ export function classifyDiff(mism, features, refRoot) {
     for (const c of n.children ?? []) walk(c);
   };
   walk(refRoot);
+  // meta 是两端渲染环境不同，没有元素路径，不参与叶子与主因判定。
+  const real = mism.filter((m) => m.kind !== 'meta');
   const containers = new Set();
-  for (const { path } of mism) {
+  for (const { path } of real) {
     let p = path;
     while (p) {
       p = p.slice(0, Math.max(0, p.lastIndexOf('/')));
@@ -962,7 +982,7 @@ export function classifyDiff(mism, features, refRoot) {
       containers.add(p);
     }
   }
-  const leaves = mism.filter((m) => STRUCTURE_KINDS.has(m.kind) || !containers.has(m.path));
+  const leaves = real.filter((m) => STRUCTURE_KINDS.has(m.kind) || !containers.has(m.path));
   const mech = new Set();
   for (const m of leaves) for (const k of mechanismsOf(m, features, textPaths)) mech.add(k);
   const first = [...leaves].sort((x, y) => (order.get(x.path) ?? 1e9) - (order.get(y.path) ?? 1e9))[0];
@@ -978,23 +998,32 @@ export function classifyDiff(mism, features, refRoot) {
 
 /**
  * 引擎失败归类。fl-engine 没有结构化错误码（失败一律退出 2、stderr 是自由文本），所以不匹配报错文字：
- * 退出码 101（Rust panic）记 panic；输入里含引擎加载不了的 @font-face（诊断变体已统计）记 font-face；
- * 其余记 other。
+ * 退出码 101（Rust panic）记 panic；去掉引擎加载不了的 @font-face 后的诊断变体能让引擎跑通，才确认
+ * 是字体所致、记 font-face（只看页面里有这类 @font-face 不够：别的原因的失败也会被算进去）；其余记 other。
  * @param {number | null} status
- * @param {boolean} hasUnloadableFontFace
+ * @param {boolean} fontFaceConfirmed 诊断变体（同页去掉这类 @font-face）引擎没有报错
  * @returns {string}
  */
-export function classifyEngineError(status, hasUnloadableFontFace) {
+export function classifyEngineError(status, fontFaceConfirmed) {
   if (status === 101) return 'engine-error:panic';
-  if (hasUnloadableFontFace) return 'engine-error:font-face';
+  if (fontFaceConfirmed) return 'engine-error:font-face';
   return 'engine-error:other';
+}
+
+/**
+ * 一次比对结果是不是引擎本身报错（而不是跑通后与参考答案不一致）。
+ * @param {{ primary?: string } | undefined} r
+ * @returns {boolean}
+ */
+export function isEngineError(r) {
+  return String(r?.primary ?? '').startsWith('engine-error:');
 }
 
 /**
  * 引擎渲染 [input]，与参考端 L1（[refName].json）比对并按机制归类。
  * @param {{ engineBin: string, differ: string, hyphen: string | undefined }} tools
  * @param {import('./profiles.mjs').Profile} p
- * @param {{ caseId: string, input: string, dir: string, refName: string, featuresName: string, unloadableFontFace: boolean }} c
+ * @param {{ caseId: string, input: string, dir: string, refName: string, featuresName: string, fontFaceConfirmed: boolean }} c
  * @returns {Record<string, unknown>}
  */
 function engineVsReference(tools, p, c) {
@@ -1006,7 +1035,7 @@ function engineVsReference(tools, p, c) {
   if (tools.hyphen) args.push('--hyphen-data', tools.hyphen);
   const e = run(tools.engineBin, args);
   if (e.status !== 0) {
-    const kind = classifyEngineError(e.status, c.unloadableFontFace);
+    const kind = classifyEngineError(e.status, c.fontFaceConfirmed);
     return { pass: false, primary: kind, mechanisms: [kind] };
   }
   const mism = diffDumps(tools.differ, join(c.dir, `${c.refName}.json`), actual);
@@ -1066,26 +1095,28 @@ function baseline(argv) {
           res.fidelityMismatches = fidelity.length;
           res.fidelityKinds = countBy(fidelity.map((m) => m.kind));
         }
-        const unloadable = Boolean(info.diagFile);
+        // 诊断：去掉引擎加载不了的 @font-face 后的同一页（参考端同样重渲染）。先跑它：严格结果整页报错时，
+        // 要靠它跑通与否确认是不是字体所致。
+        const diag =
+          info.diagFile && (info.diagReferenceProblems ?? []).length === 0
+            ? engineVsReference(tools, p, {
+                caseId: info.caseId,
+                input: info.diagFile,
+                dir,
+                refName: 'diag',
+                featuresName: 'diag.features',
+                fontFaceConfirmed: false,
+              })
+            : undefined;
         res.strict = engineVsReference(tools, p, {
           caseId: info.caseId,
           input: info.pageFile,
           dir,
           refName: 'frozen',
           featuresName: 'features',
-          unloadableFontFace: unloadable,
+          fontFaceConfirmed: diag !== undefined && !isEngineError(diag),
         });
-        // 诊断：去掉引擎加载不了的 @font-face 后的同一页（参考端同样重渲染）。
-        if (info.diagFile && (info.diagReferenceProblems ?? []).length === 0) {
-          res.diag = engineVsReference(tools, p, {
-            caseId: info.caseId,
-            input: info.diagFile,
-            dir,
-            refName: 'diag',
-            featuresName: 'diag.features',
-            unloadableFontFace: false,
-          });
-        }
+        if (diag) res.diag = diag;
         writeJson(join(dir, 'baseline.json'), res);
         n++;
       }
@@ -1119,7 +1150,7 @@ function classify(argv) {
         if (res.version !== readJson(join(dir, 'render.json')).version) continue;
         for (const [key, ref, feat] of [['strict', 'frozen', 'features'], ['diag', 'diag', 'diag.features']]) {
           const df = join(dir, `engine.${ref}.diff.json`);
-          if (!res[key] || res[key].primary?.startsWith('engine-error:') || !existsSync(df)) continue;
+          if (!res[key] || isEngineError(res[key]) || !existsSync(df)) continue;
           res[key] = classifyDiff(readJson(df), readJson(join(dir, `${feat}.json`)), readJson(join(dir, `${ref}.json`)).root);
         }
         writeJson(bp, res);
@@ -1184,7 +1215,7 @@ export function buildSummary(manifest, load) {
           writingMode: modeOf(c.served[pid].writingMode),
           viewMode: c.served[pid].viewMode,
           render: info.ok ? 'ok' : 'failed',
-          renderError: info.ok ? undefined : 'render-failed',
+          renderError: info.ok ? undefined : (info.errorKind ?? 'render-failed'),
           reference: info.ok ? info.reference : undefined,
           referenceProblems: info.referenceProblems,
           sourceMode: c.sourceMode,

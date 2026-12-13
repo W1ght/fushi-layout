@@ -87,7 +87,10 @@ fn invalid_range_list_does_not_override_previous_valid_descriptor() {
 #[ignore = "需要 node conformance/fonts/fetch_fonts.mjs 下载锁定字体"]
 fn emoji_variation_selector_prefers_explicit_cmap14_mapping() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
-    let dom = DomTree::parse(r#"<link rel="stylesheet" href="supplemental.css">"#);
+    // 两个表情族的 @font-face 登记在 fonts.css，宿主另加载 supplemental.css。
+    let dom = DomTree::parse(
+        r#"<link rel="stylesheet" href="fonts.css"><link rel="stylesheet" href="supplemental.css">"#,
+    );
     let mut fonts = FontRegistry::new();
     load_document_styles(&dom, &root, None, &mut fonts).unwrap();
     let stack = ["FL Noto Emoji".into(), "FL Noto Color Emoji".into()];

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>max-inline-size 的固有尺寸关键字（min-content / max-content / fit-content）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+div { background: #eee; margin-bottom: 4px; }
+.w { width: 160px; }
+.v { writing-mode: vertical-rl; height: 200px; }
+.vp { writing-mode: vertical-rl; font-family: var(--fl-font-japanese); }
+.row { display: flex; width: 300px; }
+.ib { display: inline-block; background: #ddd; }
+</style>
+</head>
+<body>
+<div style="max-inline-size: min-content">alpha beta gamma</div>
+<div style="max-inline-size: max-content">alpha beta</div>
+<div style="max-inline-size: fit-content">alpha beta</div>
+<div style="width: 300px; max-inline-size: fit-content">alpha beta gamma</div>
+<div class="w"><div style="max-inline-size: fit-content">alpha beta gamma delta epsilon zeta</div></div>
+<div class="w"><div style="max-inline-size: max-content">alpha beta gamma delta epsilon zeta</div></div>
+<div class="row"><div style="max-inline-size: min-content">alpha beta</div><div>b</div></div>
+<div><span class="ib" style="width: 200px; max-inline-size: max-content">alpha beta</span></div>
+<div class="vp" style="height: 240px"><div style="max-inline-size: min-content">縦書きの文章です。</div><div style="max-inline-size: fit-content">短い</div></div>
+</body>
+</html>

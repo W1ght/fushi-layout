@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 // L1 逐例几何、L2 CPU 画面、L3 引擎自绘 WPT。核心矩阵默认全跑，--full 增加两两覆盖。--jobs N 并发运行 N 个组合的引擎比对（默认 1）。
+// --output-dir 把参考、转储、格子结果和报告放进同一目录，多轮对照互不覆盖；未给 --reference / --results 时取该目录下的默认位置。
 // 退出码 0 全过，1 对照失败，2 前置条件或工具错误。用法见 ../README.md。
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { painterFeatures } from './painter.mjs';
 import { markdown } from './report.mjs';
 import { orderedJobs, parseBatch } from './ordered_jobs.mjs';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
 import { stepVariantId } from '../../../conformance/reference/steps.mjs';
 import { loadCases } from '../../../conformance/corpus/wpt/wpt_manifest.mjs';
+import { outputPaths } from './conformance_output.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const corpus = join(repo, 'conformance/corpus');
@@ -29,12 +31,13 @@ function parseArgs(argv) {
     painter: 'tiny-skia',
     chrome: null,
     extractor: join(repo, 'conformance', 'reference', 'extract.mjs'),
-    reference: join(repo, 'conformance', 'out', 'reference'),
+    reference: null,
+    outputDir: null,
     injection: 'layer',
     hyphenData: null,
     concurrency: '1',
     skipExtract: false,
-    results: join(repo, 'conformance', 'out', 'engine-results.json'),
+    results: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -54,6 +57,7 @@ function parseArgs(argv) {
     else if (a === '--full') opt.full = true;
     else if (a === '--geometry-only') opt.geometryOnly = true;
     else if (a === '--skip-extract') opt.skipExtract = true;
+    else if (a === '--output-dir') opt.outputDir = resolve(next());
     else if (a === '--results') opt.results = resolve(next());
     else fail(`未知参数 ${a}`);
   }
@@ -64,7 +68,7 @@ function parseArgs(argv) {
     const d = join(dirname(opt.chrome), 'hyphen-data');
     if (existsSync(d)) opt.hyphenData = d;
   }
-  return opt;
+  return { ...opt, ...outputPaths(join(repo, 'conformance', 'out'), opt) };
 }
 
 /** 列出 root 下（限 dirs 子目录）全部 .html，返回相对 root 的 POSIX 路径。 */
@@ -142,13 +146,16 @@ function checkVariant({v, opt, groups, engine, differ, root, wpt}) {
         const variant = stepVariantId(vid,step);
         const ref = join(g.reference,id.slice(0,-5),variant);
         if (!existsSync(ref+'.json') || (!opt.geometryOnly && !existsSync(ref+'.png'))) fail('缺参考答案 ' + ref);
+        // plan 会先删掉本组合的旧产物；被测输出与参考答案是同一个文件时直接报错，不能删掉参考答案。
+        const act = join(g.out,id.slice(0,-5),variant)+'.json';
+        if (existsSync(act) && realpathSync(act) === realpathSync(ref+'.json')) fail('被测输出与参考答案指向同一个文件 ' + ref);
         const frame = plan(g,id,step);
         const group = step ? 'interaction' : g.root === corpus ? id.split('/')[0] : g.name;
-        const act = frame.stem;
+        const stem = frame.stem;
         checks.push({level:'L1', group,id,variant, frames:[frame],
-          args:['diff',ref+'.json',act+'.json','--report',act+'.diff']});
+          args:['diff',ref+'.json',stem+'.json','--report',stem+'.diff']});
         if (!opt.geometryOnly) checks.push({level:'L2',group,id,variant,frames:[frame],
-          args:['pixel-diff',ref+'.png',act+'.png','--layout',ref+'.json','--report',act+'.pixel.json']});
+          args:['pixel-diff',ref+'.png',stem+'.png','--layout',ref+'.json','--report',stem+'.pixel.json']});
       }
     }
   }
@@ -200,8 +207,10 @@ async function checkAll(opt,engine,differ) {
   if (matrix.status !== 0) fail(matrix.stderr);
   const variants = JSON.parse(matrix.stdout);
   if (!variants.length) fail('矩阵为空');
-  const root = dirname(opt.results);
+  // 与 outputPaths 一致：给了 --output-dir 时产物都在该目录，只给 --results 时沿用其父目录。
+  const root = opt.outputDir ?? dirname(opt.results);
   mkdirSync(root,{recursive:true});
+  mkdirSync(dirname(opt.results),{recursive:true});
   const report = join(root,'engine-checks.json');
   const scope = { painter:opt.geometryOnly ? null : opt.painter, matrix: opt.full ? 'pairwise' : 'core', geometryOnly: Boolean(opt.geometryOnly), variants: variants.map(v => v.id) };
   // 先使本轮报告处于未完成状态。中断时不能把旧的通过结果当成本次结果。
@@ -261,7 +270,7 @@ async function checkAll(opt,engine,differ) {
   for (const v of variants) batchArgs.push('--variant',v.id);
   for (const s of SUITES) batchArgs.push('--scope',join(corpus,s));
   batchArgs.push('--baseline',join(repo,'conformance/ratchet.json'),'--ratchet-out',opt.results,
-    '--report-out',join(root,'engine-batch-report.json'));
+    '--report-out',opt.report);
   const batch = compare(differ, batchArgs);
   console.table(summary);
   if (failures.length) fail('引擎运行错误 ' + failures.length + ' 项，详见 engine-checks.json');

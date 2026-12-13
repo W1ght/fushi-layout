@@ -1,13 +1,46 @@
 //! 锁定字体加载器、度量计算（对齐 Blink `line-height: normal`）与字体回退栈。
 
-use rustybuzz::UnicodeBuffer;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use rustybuzz::ttf_parser;
-use rustybuzz::Face;
+use rustybuzz::{Direction as HbDirection, Face, Language, UnicodeBuffer};
+
+/// Blink `HanKerning::CharType` 解析后的标点挤压类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HanPunctClass {
+    Other,
+    Open,
+    Close,
+    Middle,
+    OpenNarrow,
+    CloseNarrow,
+}
+
+/// 单个字体在特定书写方向与语言下的 `HanKerning` 字形特征（对齐 Blink `HanKerning::FontData`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HanKerningFontData {
+    pub has_alternate_spacing: bool,
+    pub is_quote_fullwidth: bool,
+    pub type_for_dot: HanPunctClass,
+    pub type_for_colon: HanPunctClass,
+    pub type_for_semicolon: HanPunctClass,
+}
+
+impl Default for HanKerningFontData {
+    fn default() -> Self {
+        Self {
+            has_alternate_spacing: false,
+            is_quote_fullwidth: false,
+            type_for_dot: HanPunctClass::Other,
+            type_for_colon: HanPunctClass::Other,
+            type_for_semicolon: HanPunctClass::Other,
+        }
+    }
+}
 
 /// 单个已加载的 `@font-face` 字体文件。
 #[derive(Debug, Clone)]
@@ -15,6 +48,7 @@ pub struct LoadedFont {
     pub family: String,
     pub data: Arc<Vec<u8>>,
     pub face_index: u32,
+    han_kerning_cache: Arc<Mutex<BTreeMap<(bool, String), HanKerningFontData>>>,
 }
 
 /// 从字体表按指定字号算出的垂直度量（CSS px）。
@@ -29,6 +63,30 @@ pub struct FontMetrics {
     pub typo_ascent: f64,
     /// OS/2 `-sTypoDescender` 归一化后降部的末像素下标（空时为 -1）。
     pub typo_descent: f64,
+}
+
+/// 字素簇用变体选择符显式要求的呈现方式（UTS #51 §4：VS15 文本呈现、VS16 emoji 呈现）。
+///
+/// 对齐 Blink 带变体选择符的回退优先级（`kEmojiTextWithVS` / `kEmojiEmojiWithVS`）：
+/// 只有显式的变体选择符才约束字体选择；没有变体选择符的簇（包括默认 emoji 呈现的 `⌚`、
+/// 肤色修饰序列）仍取回退栈中第一个有字形的字体，无论它是彩色还是单色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmojiPresentation {
+    /// U+FE0E：跳过字形为彩色的字体。
+    Text,
+    /// U+FE0F：跳过字形不是彩色的字体。
+    Emoji,
+}
+
+impl EmojiPresentation {
+    /// 取簇内第一个 VS15 / VS16 决定呈现方式；没有变体选择符时返回 `None`。
+    pub fn of_cluster(cluster: &str) -> Option<Self> {
+        cluster.chars().find_map(|c| match c {
+            '\u{FE0E}' => Some(Self::Text),
+            '\u{FE0F}' => Some(Self::Emoji),
+            _ => None,
+        })
+    }
 }
 
 /// 文档级字体注册表（只加载 `@font-face` 声明的锁定字体，不做系统字体回退）。
@@ -131,6 +189,7 @@ impl FontRegistry {
                 family: name,
                 data: Arc::new(bytes),
                 face_index: 0,
+                han_kerning_cache: Arc::new(Mutex::default()),
             },
             ranges: ranges.to_vec(),
             decompositions: Default::default(),
@@ -201,14 +260,34 @@ impl FontRegistry {
 
     /// 沿 font-family 回退栈寻找包含字符的锁定字体。全都缺字时只允许范围内的字体显示缺字框。
     pub fn resolve_for_char(&self, stack: &[String], ch: char) -> Option<&LoadedFont> {
-        let mut first_loaded = None;
+        self.resolve_for_presentation(stack, ch, None)
+    }
+
+    /// 同 [`Self::resolve_for_char`]，但按变体选择符要求的呈现方式跳过字形彩色与否不符的字体。
+    /// 栈中没有符合呈现方式的字体时，退回第一个含该字符的字体（锁定字体之外不做系统回退）。
+    pub fn resolve_for_presentation(
+        &self,
+        stack: &[String],
+        ch: char,
+        presentation: Option<EmojiPresentation>,
+    ) -> Option<&LoadedFont> {
+        let mut first_loaded: Option<&LoadedFont> = None;
+        let mut first_supporting: Option<&LoadedFont> = None;
         for face in self.registered_for_char(stack, ch) {
             first_loaded.get_or_insert(&face.font);
-            if face.supports(ch) {
+            if !face.supports(ch) {
+                continue;
+            }
+            let Some(presentation) = presentation else {
+                return Some(&face.font);
+            };
+            let wants_color = presentation == EmojiPresentation::Emoji;
+            if face.font.has_color_glyph(ch) == wants_color {
                 return Some(&face.font);
             }
+            first_supporting.get_or_insert(&face.font);
         }
-        first_loaded
+        first_supporting.or(first_loaded)
     }
 
     /// 行高的默认度量按空格所匹配的字体计算，不能让仅覆盖标点的分片替代正文。
@@ -309,17 +388,165 @@ impl LoadedFont {
             .is_ok_and(|face| face.glyph_index(ch).is_some())
     }
 
-    /// 检查字符 `ch` 在该字体中是否为全宽字形（水平前进宽度 >= 0.9 * upem）。
-    pub fn is_fullwidth_char(&self, ch: char) -> bool {
+    /// 字符 `ch` 的 cmap 字形是否为彩色字形：`COLR` 图层或绘制图、`SVG ` 文档、
+    /// 或 `sbix` / `CBDT` 等位图。同一彩色字体里的空格等普通轮廓字形不算彩色。
+    pub fn has_color_glyph(&self, ch: char) -> bool {
         let Ok(face) = ttf_parser::Face::parse(&self.data, self.face_index) else {
             return false;
         };
-        let Some(gid) = face.glyph_index(ch) else {
+        let Some(glyph) = face.glyph_index(ch) else {
             return false;
         };
-        let upem = f64::from(face.units_per_em()).max(1.0);
-        face.glyph_hor_advance(gid)
-            .is_some_and(|adv| f64::from(adv) >= upem * 0.9)
+        face.is_color_glyph(glyph)
+            || face.glyph_svg_image(glyph).is_some()
+            || face.glyph_raster_image(glyph, u16::MAX).is_some()
+    }
+
+    /// 按 Blink `HanKerning::FontData` 探测当前字体在指定方向与语言下的 `halt`/`vhal` 支持及
+    /// 句读、冒号、分号、弯引号的字形边界盒类别，并缓存结果。
+    pub(crate) fn han_kerning_data(
+        &self,
+        vertical: bool,
+        lang: Option<&str>,
+    ) -> HanKerningFontData {
+        let key = (vertical, lang.unwrap_or("").to_ascii_lowercase());
+        if let Some(&cached) = self
+            .han_kerning_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
+            return cached;
+        }
+        let computed = compute_han_kerning_font_data(&self.data, self.face_index, vertical, lang);
+        self.han_kerning_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, computed);
+        computed
+    }
+}
+
+fn han_punct_class_from_bounds(half_em: f64, start: f64, end: f64) -> HanPunctClass {
+    if half_em <= 0.0 {
+        return HanPunctClass::Other;
+    }
+    if end <= half_em {
+        HanPunctClass::Close
+    } else if start >= half_em {
+        HanPunctClass::Open
+    } else if (end - start) <= half_em && start >= half_em / 2.0 {
+        HanPunctClass::Middle
+    } else {
+        HanPunctClass::Other
+    }
+}
+
+fn han_punct_class_from_group(glyphs: &[(u16, f64, f64, f64)]) -> HanPunctClass {
+    let mut first: Option<(f64, HanPunctClass)> = None;
+    for &(gid, advance, start, end) in glyphs {
+        if gid == 0 {
+            continue;
+        }
+        let cls = han_punct_class_from_bounds(advance / 2.0, start, end);
+        match first {
+            None => first = Some((advance, cls)),
+            Some((adv0, cls0)) => {
+                if (advance - adv0).abs() > 1e-6 || cls != cls0 {
+                    return HanPunctClass::Other;
+                }
+            }
+        }
+    }
+    first.map_or(HanPunctClass::Other, |(_, cls)| cls)
+}
+
+fn compute_han_kerning_font_data(
+    data: &[u8],
+    face_index: u32,
+    vertical: bool,
+    lang: Option<&str>,
+) -> HanKerningFontData {
+    let Some(face) = Face::from_slice(data, face_index) else {
+        return HanKerningFontData::default();
+    };
+    let alt_tag = if vertical {
+        ttf_parser::Tag::from_bytes(b"vhal")
+    } else {
+        ttf_parser::Tag::from_bytes(b"halt")
+    };
+    let has_alternate_spacing = face
+        .tables()
+        .gpos
+        .is_some_and(|gpos| gpos.features.index(alt_tag).is_some());
+    if !has_alternate_spacing {
+        return HanKerningFontData::default();
+    }
+
+    // 与 Blink `HanKerning::FontData` 相同的 10 个探测字符：
+    // 0..4 句读（、。，．）、4 冒号（：）、5 分号（；）、6..8 开弯引号（“‘）、8..10 闭弯引号（”’）。
+    const PROBE_CHARS: [char; 10] = ['、', '。', '，', '．', '：', '；', '“', '‘', '”', '’'];
+    let mut buffer = UnicodeBuffer::new();
+    for (idx, &ch) in PROBE_CHARS.iter().enumerate() {
+        buffer.add(ch, idx as u32);
+    }
+    buffer.set_direction(if vertical {
+        HbDirection::TopToBottom
+    } else {
+        HbDirection::LeftToRight
+    });
+    buffer.set_script(rustybuzz::script::HAN);
+    if let Some(l) = lang {
+        if let Ok(hb_lang) = Language::from_str(l) {
+            buffer.set_language(hb_lang);
+        }
+    }
+    let output = rustybuzz::shape(&face, &[], buffer);
+    let infos = output.glyph_infos();
+    let positions = output.glyph_positions();
+    if infos.len() != PROBE_CHARS.len() {
+        return HanKerningFontData::default();
+    }
+
+    let mut metrics: [(u16, f64, f64, f64); 10] = [(0, 0.0, 0.0, 0.0); 10];
+    for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
+        if info.cluster as usize != idx {
+            return HanKerningFontData::default();
+        }
+        let gid = info.glyph_id as u16;
+        if gid == 0 {
+            continue;
+        }
+        let Some(bbox) = face.glyph_bounding_box(ttf_parser::GlyphId(gid)) else {
+            continue;
+        };
+        let (advance, start, end) = if vertical {
+            // HarfBuzz 竖排的 `y_offset` 已含 `-v_origin_y`（y 向上为正）；取反转为向下坐标。
+            let adv = f64::from(-pos.y_advance);
+            let top = -f64::from(pos.y_offset) - f64::from(bbox.y_max);
+            let bottom = -f64::from(pos.y_offset) - f64::from(bbox.y_min);
+            (adv, top, bottom)
+        } else {
+            let adv = f64::from(pos.x_advance);
+            let left = f64::from(bbox.x_min) + f64::from(pos.x_offset);
+            let right = f64::from(bbox.x_max) + f64::from(pos.x_offset);
+            (adv, left, right)
+        };
+        metrics[idx] = (gid, advance, start, end);
+    }
+
+    let type_for_dot = han_punct_class_from_group(&metrics[0..4]);
+    let type_for_colon = han_punct_class_from_group(&metrics[4..5]);
+    let type_for_semicolon = han_punct_class_from_group(&metrics[5..6]);
+    let is_quote_fullwidth = han_punct_class_from_group(&metrics[6..8]) == HanPunctClass::Open
+        && han_punct_class_from_group(&metrics[8..10]) == HanPunctClass::Close;
+
+    HanKerningFontData {
+        has_alternate_spacing: true,
+        is_quote_fullwidth,
+        type_for_dot,
+        type_for_colon,
+        type_for_semicolon,
     }
 }
 
@@ -353,6 +580,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn font_cache_truncates_after_single_precision_scaling() {
+        assert_eq!(cached_font_size(14.0 * 1.2), 16.79);
+        assert_eq!(cached_font_size(14.375), 14.37);
+        assert_eq!(cached_font_size(16.0 * 1.2), 19.2);
+        assert_eq!(cached_font_size(20.0), 20.0);
+    }
+
+    #[test]
     #[ignore = "需要 conformance/fonts/files 中的锁定字体"]
     fn fallback_checks_the_whole_decomposition() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts/files");
@@ -371,5 +606,128 @@ mod tests {
         // 同名字体被替换后，不能沿用之前的阴性缓存。
         fonts.load_file("kr", &dir.join("NotoSerif.ttf")).unwrap();
         assert_eq!(fonts.resolve_for_char(&stack, 'ą').unwrap().family, "kr");
+    }
+
+    #[test]
+    fn emoji_presentation_reads_the_first_variation_selector() {
+        assert_eq!(EmojiPresentation::of_cluster("\u{263A}"), None);
+        assert_eq!(
+            EmojiPresentation::of_cluster("\u{263A}\u{FE0E}"),
+            Some(EmojiPresentation::Text)
+        );
+        assert_eq!(
+            EmojiPresentation::of_cluster("\u{2764}\u{FE0F}\u{200D}\u{1F525}"),
+            Some(EmojiPresentation::Emoji)
+        );
+        assert_eq!(
+            EmojiPresentation::of_cluster("#\u{FE0F}\u{20E3}"),
+            Some(EmojiPresentation::Emoji)
+        );
+    }
+
+    #[test]
+    #[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+    fn variation_selectors_pick_fonts_by_color_glyph_in_either_stack_order() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts/files");
+        let mut fonts = FontRegistry::new();
+        fonts
+            .load_file("color", &dir.join("NotoColorEmoji.ttf"))
+            .unwrap();
+        fonts.load_file("mono", &dir.join("NotoEmoji.ttf")).unwrap();
+        let color = fonts.get("color").unwrap();
+        let mono = fonts.get("mono").unwrap();
+        // 彩色字体里的空格是普通字形，不算彩色。
+        assert!(color.has_color_glyph('\u{263A}') && !color.has_color_glyph(' '));
+        assert!(!mono.has_color_glyph('\u{263A}'));
+
+        for stack in [["color", "mono"], ["mono", "color"]] {
+            let stack = stack.map(str::to_owned);
+            let first = stack[0].as_str();
+            let pick = |p| {
+                fonts
+                    .resolve_for_presentation(&stack, '\u{263A}', p)
+                    .unwrap()
+                    .family
+                    .clone()
+            };
+            // 没有变体选择符：取栈中第一个有字形的字体，不看彩色与否。
+            assert_eq!(pick(None), first);
+            assert_eq!(pick(Some(EmojiPresentation::Text)), "mono");
+            assert_eq!(pick(Some(EmojiPresentation::Emoji)), "color");
+        }
+
+        // 栈里没有符合呈现方式的字体时，退回第一个有字形的字体。
+        let only_color = ["color".to_owned()];
+        let font =
+            fonts.resolve_for_presentation(&only_color, '\u{263A}', Some(EmojiPresentation::Text));
+        assert_eq!(font.unwrap().family, "color");
+    }
+
+    #[test]
+    fn han_punct_class_from_bounds_covers_open_close_middle_and_other() {
+        assert_eq!(
+            han_punct_class_from_bounds(500.0, 50.0, 480.0),
+            HanPunctClass::Close
+        );
+        assert_eq!(
+            han_punct_class_from_bounds(500.0, 520.0, 950.0),
+            HanPunctClass::Open
+        );
+        assert_eq!(
+            han_punct_class_from_bounds(500.0, 300.0, 700.0),
+            HanPunctClass::Middle
+        );
+        assert_eq!(
+            han_punct_class_from_bounds(500.0, 200.0, 800.0),
+            HanPunctClass::Other
+        );
+    }
+
+    #[test]
+    #[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+    fn han_kerning_font_data_matches_blink_glyph_bounds() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts/files");
+        let mut fonts = FontRegistry::new();
+        fonts.load_file("sc", &dir.join("NotoSansSC.ttf")).unwrap();
+        fonts.load_file("hk", &dir.join("NotoSansHK.ttf")).unwrap();
+        fonts.load_file("jp", &dir.join("NotoSansJP.ttf")).unwrap();
+        fonts
+            .load_file("serif", &dir.join("NotoSerif.ttf"))
+            .unwrap();
+
+        let sc = fonts.get("sc").unwrap();
+        let sc_h = sc.han_kerning_data(false, Some("zh-CN"));
+        assert!(sc_h.has_alternate_spacing && sc_h.is_quote_fullwidth);
+        assert_eq!(sc_h.type_for_dot, HanPunctClass::Close);
+        assert_eq!(sc_h.type_for_colon, HanPunctClass::Close);
+        assert_eq!(sc_h.type_for_semicolon, HanPunctClass::Close);
+        let sc_v = sc.han_kerning_data(true, Some("zh-CN"));
+        assert!(sc_v.has_alternate_spacing);
+        assert_eq!(sc_v.type_for_colon, HanPunctClass::Other);
+        assert_eq!(sc_v.type_for_semicolon, HanPunctClass::Other);
+
+        let hk = fonts.get("hk").unwrap();
+        let hk_h = hk.han_kerning_data(false, Some("zh-HK"));
+        assert!(hk_h.has_alternate_spacing && hk_h.is_quote_fullwidth);
+        assert_eq!(hk_h.type_for_dot, HanPunctClass::Middle);
+        assert_eq!(hk_h.type_for_colon, HanPunctClass::Middle);
+        assert_eq!(hk_h.type_for_semicolon, HanPunctClass::Middle);
+        let hk_v = hk.han_kerning_data(true, Some("zh-HK"));
+        assert!(hk_v.has_alternate_spacing);
+        assert_eq!(hk_v.type_for_colon, HanPunctClass::Other);
+        assert_eq!(hk_v.type_for_semicolon, HanPunctClass::Other);
+
+        let jp = fonts.get("jp").unwrap();
+        let jp_v = jp.han_kerning_data(true, Some("ja"));
+        assert!(jp_v.has_alternate_spacing);
+        assert_eq!(jp_v.type_for_colon, HanPunctClass::Middle);
+        assert_eq!(jp_v.type_for_semicolon, HanPunctClass::Other);
+
+        let serif = fonts.get("serif").unwrap();
+        assert!(
+            !serif
+                .han_kerning_data(false, Some("en"))
+                .has_alternate_spacing
+        );
     }
 }

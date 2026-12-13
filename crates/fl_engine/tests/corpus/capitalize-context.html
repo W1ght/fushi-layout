@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>词首转换中的标点与原子行内盒</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { font-family: var(--fl-font-latin); text-transform: capitalize; }
+span { display: inline-block; }
+</style>
+</head>
+<body>
+<div>e.g. foo.bar a:b</div>
+<div>a'b a’b a‘b a·b</div>
+<div>ab<span>c</span>de</div>
+<div>a<span><em>c</em></span>de</div>
+<div>ab<span>c!</span>de</div>
+</body>
+</html>

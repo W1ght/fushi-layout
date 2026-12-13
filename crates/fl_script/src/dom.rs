@@ -6,7 +6,11 @@
 //! - HTML 序列化（`innerHTML` / `outerHTML` / 整页回写）；
 //! - 轻量样式表级联（按 `!important`、来源、特异性、书写顺序排序，供 `window.getComputedStyle`）。
 //!
-//! 所有树遍历均为显式栈迭代，深度只受节点数上限约束，不会因深嵌套耗尽调用栈。
+//! 所有树遍历均为显式栈迭代，深度只受节点数上限约束，不会因深嵌套耗尽调用栈；遍历、序列化、
+//! 克隆与回收检查每 1024 步询问一次中断检查（[`crate::interrupt`]），不会在超时后继续空转。
+//!
+//! 交给脚本的节点标识是带代际的句柄（[`NodeHandle`]）：槽位回收时代际加一，旧句柄随即失效，
+//! 槽位复用后也不会指向新节点（[`ScriptDom::resolve`]）。
 //!
 //! 资源记账（脚本可控的 Rust 侧内存都有会话级上限，超限返回 `QuotaExceededError` 类错误）：
 //! - 存活节点数（[`DomLimits::max_nodes`]）；脚本不再能触及的节点（见 [`ScriptDom::mark_exposed`]）
@@ -32,8 +36,23 @@ use html5ever::{
 use crate::interrupt::{self, Poller};
 use crate::selector::{MatchContext, SelectorList, Specificity};
 
-/// Arena 中的 DOM 节点标识。
+/// Arena 中的 DOM 节点标识（槽位下标）。
 pub type NodeId = usize;
+
+/// 交给脚本的节点句柄：低 [`HANDLE_SLOT_BITS`] 位是槽位，其上是槽位的代际。
+///
+/// 槽位被回收时代际加一，回收前发出的句柄随即失效（[`ScriptDom::resolve`] 拒绝），即使槽位
+/// 之后被新节点复用。句柄不超过 2^53，可以无损地作为 JS 数值往返。
+pub type NodeHandle = u64;
+
+/// 句柄中槽位所占的位数（槽位总数因此不超过 2^32）。
+pub const HANDLE_SLOT_BITS: u32 = 32;
+
+/// 代际上限：`代际 << 32 | 槽位` 不超过 2^53 - 1。代际用完的槽位不再复用（退役）。
+const MAX_GENERATION: u32 = (1 << 21) - 1;
+
+/// 槽位总数上限（句柄编码决定）。
+const MAX_SLOTS: u64 = 1 << HANDLE_SLOT_BITS;
 
 /// 元素属性表：按首次出现（书写）顺序保存，名字已小写化。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -128,7 +147,7 @@ pub enum DomError {
     HierarchyRequest(String),
     /// 参考节点 / 被删节点不是该父节点的子节点（`NotFoundError`）。
     NotFound(String),
-    /// 节点 ID 不存在（脚本伪造或越界）。
+    /// 节点 ID / 句柄不存在、越界、槽位已回收或代际不符（脚本伪造或持有过期句柄）。
     InvalidNode(NodeId),
     /// 超出会话的 DOM 节点总数上限。
     NodeLimit(usize),
@@ -229,6 +248,12 @@ pub struct ScriptDom {
     exposed: Vec<bool>,
     /// 已回收、可复用的槽位。
     free: Vec<NodeId>,
+    /// 槽位是否处于回收状态（在 `free` 中待复用，或代际用完已退役）。
+    freed: Vec<bool>,
+    /// 每个槽位的代际：回收时加一，使旧句柄失效（见 [`NodeHandle`]）。
+    generations: Vec<u32>,
+    /// 代际用完、永不复用的槽位个数。
+    retired: usize,
 }
 
 impl ScriptDom {
@@ -279,9 +304,9 @@ impl ScriptDom {
         self.limits
     }
 
-    /// 存活节点数（不含已回收待复用的槽位）。
+    /// 存活节点数（不含已回收待复用或已退役的槽位）。
     pub fn live_nodes(&self) -> usize {
-        self.nodes.len() - self.free.len()
+        self.nodes.len() - self.free.len() - self.retired
     }
 
     /// 存活节点的字符串（标签名、属性、文本）UTF-8 字节总量。
@@ -318,6 +343,9 @@ impl ScriptDom {
         self.attributes = attrs;
         self.exposed = vec![false; self.nodes.len()];
         self.free.clear();
+        self.freed = vec![false; self.nodes.len()];
+        self.generations = vec![0; self.nodes.len()];
+        self.retired = 0;
     }
 
     /// 在现有记账上再加 `nodes` 个节点、`bytes` 字节、`attrs` 条属性是否仍在上限内。
@@ -334,13 +362,30 @@ impl ScriptDom {
         Ok(())
     }
 
-    /// 校验节点 ID 存在。
+    /// 校验节点 ID 指向存活节点（不越界、槽位未回收）。
     pub fn check_id(&self, id: NodeId) -> Result<NodeId, DomError> {
-        if id < self.nodes.len() {
+        if id < self.nodes.len() && !self.freed.get(id).copied().unwrap_or(false) {
             Ok(id)
         } else {
             Err(DomError::InvalidNode(id))
         }
+    }
+
+    /// 存活节点当前的句柄（槽位 + 代际），交给脚本时使用。
+    pub fn handle_of(&self, id: NodeId) -> NodeHandle {
+        let generation = self.generations.get(id).copied().unwrap_or(0);
+        (u64::from(generation) << HANDLE_SLOT_BITS) | id as u64
+    }
+
+    /// 把脚本传回的句柄解析为节点 ID：槽位越界、已回收或代际不符（槽位被回收后复用）都拒绝。
+    pub fn resolve(&self, handle: NodeHandle) -> Result<NodeId, DomError> {
+        let generation = handle >> HANDLE_SLOT_BITS;
+        let slot = usize::try_from(handle & (MAX_SLOTS - 1)).unwrap_or(usize::MAX);
+        self.check_id(slot)?;
+        if u64::from(self.generations[slot]) != generation {
+            return Err(DomError::InvalidNode(slot));
+        }
+        Ok(slot)
     }
 
     /// 解析 HTML5 片段（用于 `element.innerHTML = ...`），返回导入到本 Arena 的顶层节点。
@@ -411,12 +456,13 @@ impl ScriptDom {
         // 先整体核算要导入的节点 / 字节 / 属性，避免半途失败留下孤儿。
         let (mut nodes, mut bytes, mut attrs) = (0usize, 0usize, 0usize);
         for &src in &source_ids {
-            frag.walk_descendants(src, true, &mut |nid| {
+            frag.walk_polled(src, true, &mut |nid| {
                 let (b, a) = kind_cost(&frag.nodes[nid].kind);
                 nodes += 1;
                 bytes += b;
                 attrs += a;
-            });
+                true
+            })?;
         }
         self.check_room(nodes, bytes, attrs)?;
         let mut imported = Vec::with_capacity(source_ids.len());
@@ -429,7 +475,11 @@ impl ScriptDom {
     fn import_subtree(&mut self, other: &ScriptDom, src_root: NodeId) -> Result<NodeId, DomError> {
         let new_root = self.alloc(other.nodes[src_root].kind.clone())?;
         let mut stack = vec![(src_root, new_root)];
+        let mut poll = Poller::new();
         while let Some((src, dst)) = stack.pop() {
+            if poll.tick() {
+                return Err(DomError::Interrupted);
+            }
             for &c in &other.nodes[src].children {
                 let new_c = self.alloc(other.nodes[c].kind.clone())?;
                 self.nodes[new_c].parent = Some(dst);
@@ -444,10 +494,17 @@ impl ScriptDom {
     pub fn alloc(&mut self, kind: NodeKind) -> Result<NodeId, DomError> {
         let (bytes, attrs) = kind_cost(&kind);
         self.check_room(1, bytes, attrs)?;
+        if self.free.is_empty() && self.nodes.len() as u64 >= MAX_SLOTS {
+            return Err(DomError::NodeLimit(self.limits.max_nodes));
+        }
         self.string_bytes += bytes;
         self.attributes += attrs;
         let id = match self.free.pop() {
-            Some(id) => id,
+            Some(id) => {
+                // 代际已在回收时加一：复用后旧句柄全部失效。
+                self.freed[id] = false;
+                id
+            }
             None => {
                 self.nodes.push(DomNode {
                     id: self.nodes.len(),
@@ -456,6 +513,8 @@ impl ScriptDom {
                     kind: NodeKind::Document,
                 });
                 self.exposed.push(false);
+                self.freed.push(false);
+                self.generations.push(0);
                 self.nodes.len() - 1
             }
         };
@@ -471,14 +530,18 @@ impl ScriptDom {
 
     /// 回收脱离树的子树：子树里没有已暴露给脚本的节点、也没有 `<script>` 元素（运行时按节点 ID
     /// 记录脚本执行状态）时，整棵子树的槽位与记账一并释放；否则原样保留。
+    ///
+    /// 回收的槽位代际加一（此前发出的句柄全部失效）；代际用完的槽位退役，不再复用。
+    /// 收集阶段被中断时整棵子树保留（不留下半回收状态）。
     fn release_if_unreachable(&mut self, root: NodeId) {
-        if self.nodes.get(root).is_none_or(|n| n.parent.is_some()) {
+        if self.check_id(root).is_err() || self.nodes[root].parent.is_some() {
             return;
         }
         let mut ids = Vec::new();
         let mut stack = vec![root];
+        let mut poll = Poller::new();
         while let Some(id) = stack.pop() {
-            if self.exposed[id] || self.tag_name(id) == Some("script") {
+            if poll.tick() || self.exposed[id] || self.tag_name(id) == Some("script") {
                 return;
             }
             ids.push(id);
@@ -486,15 +549,23 @@ impl ScriptDom {
         }
         for id in ids {
             let (bytes, attrs) = kind_cost(&self.nodes[id].kind);
-            self.string_bytes -= bytes;
-            self.attributes -= attrs;
+            // 记账与 Arena 内容一致（父子关系无环、每个存活节点只计一次），不会下溢；
+            // 万一失配也只饱和到 0，不 panic。
+            self.string_bytes = self.string_bytes.saturating_sub(bytes);
+            self.attributes = self.attributes.saturating_sub(attrs);
             self.nodes[id] = DomNode {
                 id,
                 parent: None,
                 children: Vec::new(),
                 kind: NodeKind::Comment(String::new()),
             };
-            self.free.push(id);
+            self.freed[id] = true;
+            if self.generations[id] >= MAX_GENERATION {
+                self.retired += 1;
+            } else {
+                self.generations[id] += 1;
+                self.free.push(id);
+            }
         }
     }
 
@@ -723,11 +794,15 @@ impl ScriptDom {
         depth.saturating_add(inserted_height()) > self.limits.max_depth
     }
 
-    /// 子树高度（单节点为 1）。
+    /// 子树高度（单节点为 1）。被中断时返回 `usize::MAX`（调用方按超深处理，会话随即作废）。
     fn subtree_height(&self, id: NodeId) -> usize {
         let mut max = 0usize;
         let mut stack = vec![(id, 1usize)];
+        let mut poll = Poller::new();
         while let Some((nid, h)) = stack.pop() {
+            if poll.tick() {
+                return usize::MAX;
+            }
             max = max.max(h);
             for &c in &self.nodes[nid].children {
                 stack.push((c, h + 1));
@@ -895,7 +970,10 @@ impl ScriptDom {
             attrs += a;
         };
         if deep {
-            self.walk_descendants(id, true, &mut count);
+            self.walk_polled(id, true, &mut |nid| {
+                count(nid);
+                true
+            })?;
         } else {
             count(id);
         }
@@ -903,7 +981,11 @@ impl ScriptDom {
         let root = self.alloc(self.nodes[id].kind.clone())?;
         if deep {
             let mut stack = vec![(id, root)];
+            let mut poll = Poller::new();
             while let Some((src, dst)) = stack.pop() {
+                if poll.tick() {
+                    return Err(DomError::Interrupted);
+                }
                 let children = self.nodes[src].children.clone();
                 for c in children {
                     let cc = self.alloc(self.nodes[c].kind.clone())?;
@@ -984,8 +1066,9 @@ impl ScriptDom {
     fn reclaimable(&self, root: NodeId) -> (usize, usize) {
         let (mut nodes, mut bytes) = (0usize, 0usize);
         let mut stack = vec![root];
+        let mut poll = Poller::new();
         while let Some(id) = stack.pop() {
-            if self.exposed[id] || self.tag_name(id) == Some("script") {
+            if poll.tick() || self.exposed[id] || self.tag_name(id) == Some("script") {
                 return (0, 0);
             }
             nodes += 1;
@@ -1074,14 +1157,19 @@ impl ScriptDom {
         out
     }
 
-    /// 显式栈序列化（不递归），深嵌套文档不会耗尽调用栈。
+    /// 显式栈序列化（不递归），深嵌套文档不会耗尽调用栈。每 1024 步询问一次中断检查，
+    /// 被中断时停止（输出不完整，调用方随即因会话作废而丢弃）。
     fn serialize_node(&self, root: NodeId, out: &mut String) {
         enum Step {
             Open(NodeId),
             Close(NodeId),
         }
         let mut stack = vec![Step::Open(root)];
+        let mut poll = Poller::new();
         while let Some(step) = stack.pop() {
+            if poll.tick() {
+                return;
+            }
             let id = match step {
                 Step::Close(id) => {
                     if let Some(tag) = self.tag_name(id) {
@@ -1214,14 +1302,14 @@ impl ScriptDom {
         let compiled = SelectorList::parse(selector)?;
         let mut cx = MatchContext::new();
         let mut found = None;
-        self.walk_until(root, false, &mut |nid| {
+        let walked = self.walk_polled(root, false, &mut |nid| {
             if self.is_element(nid) && compiled.matches_in(self, nid, &mut cx) {
                 found = Some(nid);
                 return false;
             }
             !cx.aborted()
         });
-        if cx.aborted() {
+        if walked.is_err() || cx.aborted() {
             return Err(DomError::Interrupted.to_string());
         }
         Ok(found)
@@ -1232,22 +1320,28 @@ impl ScriptDom {
         let compiled = SelectorList::parse(selector)?;
         let mut cx = MatchContext::new();
         let mut out = Vec::new();
-        self.walk_until(root, false, &mut |nid| {
+        let walked = self.walk_polled(root, false, &mut |nid| {
             if self.is_element(nid) && compiled.matches_in(self, nid, &mut cx) {
                 out.push(nid);
             }
             !cx.aborted()
         });
-        if cx.aborted() {
+        if walked.is_err() || cx.aborted() {
             return Err(DomError::Interrupted.to_string());
         }
         Ok(out)
     }
 
-    /// 先序遍历（显式栈）；`f` 返回 `false` 时提前结束。
-    fn walk_until(&self, id: NodeId, include_self: bool, f: &mut impl FnMut(NodeId) -> bool) {
+    /// 先序遍历（显式栈）；`f` 返回 `false` 时提前结束。每 1024 步询问一次中断检查，
+    /// 被中断时停止并返回 [`DomError::Interrupted`]。
+    fn walk_polled(
+        &self,
+        id: NodeId,
+        include_self: bool,
+        f: &mut impl FnMut(NodeId) -> bool,
+    ) -> Result<(), DomError> {
         let Some(node) = self.nodes.get(id) else {
-            return;
+            return Ok(());
         };
         let mut stack: Vec<NodeId> = Vec::new();
         if include_self {
@@ -1255,29 +1349,32 @@ impl ScriptDom {
         } else {
             stack.extend(node.children.iter().rev());
         }
+        let mut poll = Poller::new();
         while let Some(nid) = stack.pop() {
+            if poll.tick() {
+                return Err(DomError::Interrupted);
+            }
             if !f(nid) {
-                return;
+                return Ok(());
             }
             stack.extend(self.nodes[nid].children.iter().rev());
         }
+        Ok(())
+    }
+
+    /// 先序遍历；`f` 返回 `false` 时提前结束。被中断时静默停止（结果由调用方的会话作废丢弃）。
+    fn walk_until(&self, id: NodeId, include_self: bool, f: &mut impl FnMut(NodeId) -> bool) {
+        // 中断已由 Poller 记入会话状态，原生桥返回后作废会话；这里只需尽快停下。
+        let _ = self.walk_polled(id, include_self, f);
     }
 
     /// 先序遍历 `id` 的后代（`include_self` 时含自身），显式栈实现。
+    /// 被中断时静默停止（同 [`ScriptDom::walk_until`]）。
     pub fn walk_descendants(&self, id: NodeId, include_self: bool, f: &mut impl FnMut(NodeId)) {
-        let Some(node) = self.nodes.get(id) else {
-            return;
-        };
-        let mut stack: Vec<NodeId> = Vec::new();
-        if include_self {
-            stack.push(id);
-        } else {
-            stack.extend(node.children.iter().rev());
-        }
-        while let Some(nid) = stack.pop() {
+        self.walk_until(id, include_self, &mut |nid| {
             f(nid);
-            stack.extend(self.nodes[nid].children.iter().rev());
-        }
+            true
+        });
     }
 
     /// 先序遍历 `id` 的后代元素（`include_self` 时含自身）。
@@ -1744,7 +1841,12 @@ impl ArenaSink {
         let nodes = self.nodes.borrow();
         let mut depths = self.depths.borrow_mut();
         let mut stack = vec![(child, depths[parent] + 1)];
+        let mut poll = Poller::new();
         while let Some((id, d)) = stack.pop() {
+            if poll.tick() {
+                self.status.trip(DomError::Interrupted);
+                return;
+            }
             depths[id] = d;
             if d.saturating_sub(self.limits.depth_offset) > self.limits.max_depth {
                 self.status
@@ -1791,6 +1893,9 @@ impl TreeSink for ArenaSink {
             attributes: 0,
             exposed: Vec::new(),
             free: Vec::new(),
+            freed: Vec::new(),
+            generations: Vec::new(),
+            retired: 0,
         };
         dom.recount();
         dom
@@ -2013,5 +2118,35 @@ impl TreeSink for ArenaSink {
         for c in children {
             self.track_depth(*new_parent, c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 人为构造父子环（公开 API 会拒绝成环，这里直接改 Arena）并装上「立即中断」的检查函数：
+    /// 序列化、克隆与各树遍历都必须在轮询点停下，而不是无限循环、输出无限增长。
+    #[test]
+    fn long_walks_stop_at_poll_points_even_on_cyclic_arena() {
+        let mut dom = ScriptDom::parse_document("<html><body><div id=a></div></body></html>");
+        let body = dom.body().unwrap();
+        let a = dom.get_element_by_id(dom.document, "a").unwrap();
+        dom.nodes[a].children.push(body); // body → div → body
+        interrupt::install(Some(Rc::new(|| true)));
+        let html = dom.outer_html(body);
+        let inner = dom.inner_html(a);
+        let text = dom.text_content(body);
+        let mut visited = 0usize;
+        dom.walk_descendants(body, true, &mut |_| visited += 1);
+        let query = dom.query_selector_all(body, "div");
+        let cloned = dom.clone_node(body, true);
+        interrupt::install(None);
+        assert!(html.len() < 64 * 1024, "outerHTML 长度 {}", html.len());
+        assert!(inner.len() < 64 * 1024, "innerHTML 长度 {}", inner.len());
+        assert!(text.is_empty());
+        assert!(visited <= 1024, "遍历了 {visited} 步");
+        assert!(query.is_err());
+        assert_eq!(cloned, Err(DomError::Interrupted));
     }
 }

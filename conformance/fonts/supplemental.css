@@ -1,7 +1,6 @@
 /* 宿主附加字体。普通语料只加载 fonts.css，避免读入大字库或改变原有回退次序。
+ * 两个 emoji 族的 @font-face 在 fonts.css（emoji 语料只链接 fonts.css），宿主栈仍按下列次序使用：
  * 默认使用单色轮廓字形，显式要求彩色呈现的变体序列可选择 COLRv1。遍黑体仅开放扩展 B–F/I，避免私用区字形遮住宿主图标。 */
-@font-face { font-family: "FL Noto Emoji"; src: url("files/NotoEmoji.ttf"); font-weight: 300 700; }
-@font-face { font-family: "FL Noto Color Emoji"; src: url("files/NotoColorEmoji.ttf"); }
 @font-face { font-family: "FL Noto Sans Math"; src: url("files/NotoSansMath.ttf"); }
 @font-face { font-family: "FL Noto Sans Symbols 2"; src: url("files/NotoSansSymbols2.ttf"); }
 @font-face { font-family: "FL Plangothic P1"; src: url("files/PlangothicP1.ttf"); unicode-range: U+20000-2A6DF, U+2A700-2B73F, U+2B740-2B81E, U+2B820-2CEAD, U+2CEB0-2EBE0, U+2EBF0-2EE5D; }

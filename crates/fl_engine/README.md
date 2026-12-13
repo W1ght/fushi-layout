@@ -19,6 +19,20 @@ node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --full --jobs 4 
 - 输出目录由 `--results` 的父目录决定。汇总表在 `engine-summary.md`，逐项结果在 `engine-checks.json`，含各层、组别、用例、组合、像素差和引擎错误。L1 按格子的统计沿用 `fl-conformance batch`，不把交互步和引擎回归重复计入格子。`engine-batch-report.json` 可查明细。
 - 退出码 0 表示选定范围通过，1 表示有差异，2 表示工具、输入或引擎出错。只有宿主、全部矩阵和三层检查均满足[切换门槛](../../GOVERNANCE.md)才能替换 WebView。
 
+### 分开保存不同平台的对照产物
+
+在同一提交上复用已生成的参考时，给每轮指定独立目录。比如已经准备好两套参考和同版断字词典时，可依次执行
+
+```sh
+node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conformance/out/ref-linux --output-dir conformance/out/run-linux --hyphen-data "$FL_HYPHEN_DATA"
+node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conformance/out/ref-win --output-dir conformance/out/run-win --hyphen-data "$FL_HYPHEN_DATA"
+```
+
+每个目录各有 `engine/`、`engine-regression/`、`engine-results.json`、`engine-checks.json`、`engine-summary.md` 和 `engine-batch-report.json`。
+未指定 `--reference` 时也在该目录的 `reference/` 写入或读取参考。显式 `--results` 只覆盖格子结果路径。
+不传 `--output-dir` 时产物放在 `--results` 的父目录。重跑会替换当前用例和变体的旧转储与差异，保留其他变体；被测输出与参考答案指向同一文件时直接报错。
+平台标签由调用者按参考来源指定。脚本不会按运行 Node 的平台推断参考来源，也不会自动改动基线。
+
 ### Windows 字形与像素对照
 
 默认绘制端是跨平台的 `tiny-skia`。在 Windows 上还可以显式选择 `windows-skia`。它按 `fl-display/1` 提供的字形编号与坐标绘制，使用同一份字体、变体轴和 DPR，不重新排版。两个绘制端都要用同一套 L2 标准。原始矩阵成绩与 [WPT 隔离复核](../../conformance/corpus/wpt/isolate_reftests.md) 分开报告，着重号的处理见[字号裁定](../../docs/wpt-emphasis-decision.md)。
@@ -106,6 +120,8 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 ## 验证限制
 
 - 静态页面在加载锁定字体表前预热页面使用的字体，避免纵中横回退布局漂移（#41）。脚本和嵌入文档不做预热。可用 `conformance/reference/extract.stress.mjs` 在独立目录比较 L1 与图片。
+- 矩阵入口 `conformance/reference/batch.mjs` 默认串行提取，CI 采集参考时显式指定单并发；单独调用 `extract.mjs` 的默认并发度不变。
+- 字素簇在 ICU4X 切分后按 Unicode 17.0 GB9c 合并连写，高棉 coeng、缅文 virama 等与后一辅音同簇。高棉文在 normal / keep-all / anywhere 下仍有词典切词差异，泰文个别词界与 Chromium（ICU4C 词典）不同，见 `scripts/layout_probe.mjs`。
 - 文字与盒布局覆盖部分 CSS；多栏支持固定高度的横排等宽列，顺序填充时依据实际行高、孤行、寡行和避免断开规则分片。默认栏平衡、竖向分栏、含浮动的分片和逐页导出仍有缺口。
 - 字体栅格化、复杂 SVG、动画和完整层叠上下文等仍需分别核验。L1 通过不能替代 L2 与 L3。
 

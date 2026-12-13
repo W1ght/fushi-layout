@@ -10,19 +10,27 @@ pub(super) fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, key: &str
                 style.emphasis_left = parent.emphasis_left;
                 return;
             }
+            let lower = val.trim().to_ascii_lowercase();
+            if lower == "initial" {
+                style.emphasis_left = false;
+                style.emphasis_under = false;
+                return;
+            }
+            // 语法 `[ over | under ] && [ right | left ]?`：横排侧必填，缺省或重复时整条作废。
             let mut under = None;
             let mut left = None;
-            let lower = val.to_ascii_lowercase();
             for token in lower.split_ascii_whitespace() {
                 match token {
-                    "initial" => {}
                     "over" | "under" if under.is_none() => under = Some(token == "under"),
                     "left" | "right" if left.is_none() => left = Some(token == "left"),
                     _ => return,
                 }
             }
+            let Some(under) = under else {
+                return;
+            };
             style.emphasis_left = left.unwrap_or(false);
-            style.emphasis_under = under.unwrap_or(false);
+            style.emphasis_under = under;
         }
         "text-emphasis-color" => {
             if inherit {

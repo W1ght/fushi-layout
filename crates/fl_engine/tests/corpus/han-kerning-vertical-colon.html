@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>简繁日横竖排冒号与分号邻接标点挤压</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; }
+.sc { font-family: var(--fl-font-han-simplified); }
+.hk { font-family: var(--fl-font-han-traditional); }
+.jp { font-family: var(--fl-font-japanese); }
+.v { writing-mode: vertical-rl; height: 18em; }
+</style>
+</head>
+<body>
+<p class="sc" lang="zh-CN">甲：“乙”，丙；“丁”。《戊》</p>
+<p class="sc v" lang="zh-CN">甲：“乙”，丙；“丁”。《戊》</p>
+<p class="hk" lang="zh-HK">甲：「乙」，丙；「丁」。《戊》</p>
+<p class="hk v" lang="zh-HK">甲：「乙」，丙；「丁」。《戊》</p>
+<p class="jp v" lang="ja">甲：「乙」、丙；「丁」。『戊』</p>
+</body>
+</html>
