@@ -61,6 +61,8 @@ jobs:
           node --test conformance/reference/batch.test.mjs
           for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/fushi/classify.test.mjs
+          node --check conformance/hosts/reader/host.mjs
+          node --test conformance/hosts/reader/fontlock.test.mjs conformance/hosts/reader/host.test.mjs
       - name: 安装锁定版本的 Chrome for Testing
         env:
           CHROME_VERSION: '158.0.8127.88'
