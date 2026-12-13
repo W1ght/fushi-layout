@@ -180,8 +180,19 @@ export function splitFontFamilies(v) {
 }
 
 // 不需要字形的码位：控制字符、默认可忽略字符（ZWJ / ZWNJ / 变体选择符 / 双向控制符等）、软连字符。
-const IGNORABLE =
-  /\u034F|[\uFE00-\uFE0F]|[\0-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0\uFFF0-\uFFF8\u{1BCA0}-\u{1BCA3}\u{E0000}-\u{E0FFF}]/u;
+// 按单个标量判断，组合附标与变体选择符在相邻码位之外也独立生效。
+const ignorableRanges = [
+  [0, 0x1f], [0x7f, 0x9f], [0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c],
+  [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180f], [0x200b, 0x200f],
+  [0x202a, 0x202e], [0x2060, 0x206f], [0x3164, 0x3164], [0xfe00, 0xfe0f],
+  [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xfff0, 0xfff8], [0x1bca0, 0x1bca3],
+  [0xe0000, 0xe0fff],
+];
+
+/** @param {number} cp @returns {boolean} */
+function isIgnorable(cp) {
+  return ignorableRanges.some(([lo, hi]) => cp >= lo && cp <= hi);
+}
 
 /**
  * @param {Array<{ cmap: Set<number>, ranges: Array<[number, number]> | null }>} faces
@@ -208,8 +219,8 @@ export function findFontProblems(report, cov) {
     const families = splitFontFamilies(u.families);
     for (const { segment } of seg.segment(u.text)) {
       const cps = [...segment]
-        .filter((ch) => !IGNORABLE.test(ch))
-        .map((ch) => (ch === ' ' ? 0x20 : /** @type {number} */ (ch.codePointAt(0))));
+        .map((ch) => (ch === ' ' ? 0x20 : /** @type {number} */ (ch.codePointAt(0))))
+        .filter((cp) => !isIgnorable(cp));
       if (cps.length === 0) continue;
       const shown = JSON.stringify(segment);
       let resolved = false;
