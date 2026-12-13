@@ -28,6 +28,8 @@ jobs:
       - run: cargo test
       - name: 覆盖守卫 CLI 自检
         run: cargo run -q -p fl_conformance -- coverage conformance
+      - name: ratchet 守卫（引擎接入前用基线自检格式）
+        run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
 
   windows-painter:
     runs-on: windows-latest

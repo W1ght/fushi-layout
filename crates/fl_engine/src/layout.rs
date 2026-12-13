@@ -237,6 +237,17 @@ struct LayoutContext<'a> {
     collapse_log: Option<Vec<CollapsedMark>>,
     /// 水平行内字素簇未取整的行内末端（逻辑方向），供折叠空白定位光标。
     cluster_caret_end: BTreeMap<(NodeId, usize), f64>,
+    /// 横排块格式化上下文中，前一个流内兄弟块留给当前块首行的注解空白：该兄弟末行
+    /// 下侧的富余、其后的块轴结束内边距与二者之间的折叠外边距。只供当前块自身的
+    /// 行内内容借用，不向其首个子块下传（祖先外边距由 `line_annotations` 另行计入）。
+    horizontal_annotation_space: f64,
+    /// 横排中最近排完的流内内容在块轴结束侧留下的注解空白，由下一个兄弟换算成
+    /// [`Self::horizontal_annotation_space`]。独立格式化上下文、边框或没有行盒的内容会清零。
+    horizontal_annotation_end: f64,
+    /// 竖排中与 [`Self::horizontal_annotation_space`] 对应的块轴起始侧注解空白。
+    vertical_annotation_space: f64,
+    /// 竖排中与 [`Self::horizontal_annotation_end`] 对应的块轴结束侧注解空白。
+    vertical_annotation_end: f64,
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     display_items: PaintRuns,
     tracks: column_layout::Tracks,
@@ -482,6 +493,10 @@ pub(crate) fn layout_scene(
         height_override: BTreeMap::new(),
         collapse_log: None,
         cluster_caret_end: BTreeMap::new(),
+        horizontal_annotation_space: 0.0,
+        horizontal_annotation_end: 0.0,
+        vertical_annotation_space: 0.0,
+        vertical_annotation_end: 0.0,
         text_clusters: BTreeMap::new(),
         display_items: PaintRuns::default(),
         tracks: column_layout::Tracks {
@@ -602,6 +617,29 @@ impl<'a> LayoutContext<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// 块级子盒是否自成独立格式化上下文（弹性 / 网格 / 表格 / 多列 / 滚动容器 /
+    /// `flow-root` / 替换元素 / 正交书写模式）。其内部行盒的注解空白不外泄给兄弟。
+    fn establishes_independent_fc(&self, id: NodeId) -> bool {
+        let style = self.style(id);
+        let parent_wm = self
+            .dom
+            .node(id)
+            .parent
+            .and_then(|p| self.styles.get(&p))
+            .map_or(style.writing_mode, |p| p.writing_mode);
+        matches!(style.display, Display::Flex | Display::InlineFlex)
+            || style.grid.active
+            || style.table.role == crate::style::TableRole::Table
+            || style.columns.active()
+            || style.flow_root
+            || style.overflow_scroll_or_clip
+            || style.writing_mode != parent_wm
+            || matches!(
+                self.dom.tag_name(id),
+                Some("svg" | "img" | "canvas" | "button")
+            )
     }
 
     /// 元素是否为块级盒（参与块格式化，而不是并入匿名块盒做行内格式化）。
@@ -1123,6 +1161,31 @@ impl<'a> LayoutContext<'a> {
         containing_width: f64,
         is_bfc_root: bool,
     ) -> BlockResult {
+        if !is_bfc_root {
+            return self.layout_block_box(id, avail_x, avail_y, containing_width, false);
+        }
+        // 独立格式化上下文（浮动、弹性项目、原子行内盒等）内部的注解空白自成一体，
+        // 排完后恢复外层兄弟之间正在传递的值。
+        let saved_annot = (
+            std::mem::take(&mut self.horizontal_annotation_space),
+            std::mem::take(&mut self.horizontal_annotation_end),
+        );
+        let result = self.layout_block_box(id, avail_x, avail_y, containing_width, true);
+        (
+            self.horizontal_annotation_space,
+            self.horizontal_annotation_end,
+        ) = saved_annot;
+        result
+    }
+
+    fn layout_block_box(
+        &mut self,
+        id: NodeId,
+        avail_x: f64,
+        avail_y: f64,
+        containing_width: f64,
+        is_bfc_root: bool,
+    ) -> BlockResult {
         let mut style = self.style(id).clone();
         for (i, val) in style.vertical_padding.iter().enumerate() {
             if let Some(value) = val {
@@ -1349,6 +1412,12 @@ impl<'a> LayoutContext<'a> {
             }
         };
 
+        // 本盒块轴结束侧：边框隔断，内边距并入留给后继兄弟的注解空白。
+        self.horizontal_annotation_end = if multicol || scroll_container || bb > 0.0 {
+            0.0
+        } else {
+            self.horizontal_annotation_end + pb
+        };
         self.container_inline_width = saved_container_w;
 
         let raw_content_h = explicit_height.unwrap_or(flow.content_height);
@@ -1445,6 +1514,8 @@ impl<'a> LayoutContext<'a> {
             .filter(|&c| Some(c) != first_summary)
             .collect();
         let rest_children = self.flatten_display_contents(&rest_raw);
+        // 双槽内容不参与兄弟之间的注解空白传递，首行只借用祖先外边距。
+        self.horizontal_annotation_space = 0.0;
 
         let temp_origin_y = avail_y + top_inset;
         let mut strut = MarginStrut::default();
@@ -1789,6 +1860,28 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
+            // 前一兄弟留下的块轴结束侧空白加上二者之间的折叠外边距，供本条目自身的首行
+            // 吸收上侧注解溢出。首个条目没有前一兄弟，外层兄弟的空白也不下传到这里；
+            // 独立格式化上下文同样不借用外部空白。
+            let child_mt = match &entry {
+                FlowEntry::Block(child) => self.style(*child).margin[0],
+                FlowEntry::Anonymous(_) => 0.0,
+            };
+            let independent_fc = match &entry {
+                FlowEntry::Block(child) => self.establishes_independent_fc(*child),
+                FlowEntry::Anonymous(_) => false,
+            };
+            self.horizontal_annotation_space = if leading || independent_fc {
+                0.0
+            } else {
+                self.horizontal_annotation_end
+                    + strut
+                        .joined(MarginStrut::from_margin(child_mt))
+                        .value()
+                        .max(0.0)
+            };
+            let prev_annot_end = std::mem::take(&mut self.horizontal_annotation_end);
+            let anonymous = matches!(entry, FlowEntry::Anonymous(_));
             let start_guess = temp_origin_y + cursor;
             let (res, actual_top, nodes) = match entry {
                 FlowEntry::Block(child) => {
@@ -1811,6 +1904,13 @@ impl<'a> LayoutContext<'a> {
                 }
             };
 
+            // 独立格式化上下文内部的行不向外留下注解空白。空块同样隔断；只含可折叠空白、
+            // 不产生行盒的匿名块并不存在，前一兄弟的空白越过它继续传递。
+            if independent_fc {
+                self.horizontal_annotation_end = 0.0;
+            } else if anonymous && res.collapsed_through {
+                self.horizontal_annotation_end = prev_annot_end;
+            }
             let pending = strut.joined(res.margin_top);
             let rel_y = if res.collapsed_through {
                 // 穿透块的位置：假设它有下边框时上边框边应在的位置。
@@ -1845,6 +1945,13 @@ impl<'a> LayoutContext<'a> {
             }
             placed_nodes.extend(nodes);
         }
+
+        // 末子的下外边距被本盒结束侧内边距挡在盒内时，同样是后继可借用的空白。
+        if has_bottom_barrier && !leading {
+            self.horizontal_annotation_end += strut.value().max(0.0);
+        }
+        // 传入值只属于本层条目，不能残留给外层后续的行内内容。
+        self.horizontal_annotation_space = 0.0;
 
         let self_top = MarginStrut::from_margin(self_mt);
         let self_bottom = MarginStrut::from_margin(self_mb);
@@ -3245,6 +3352,13 @@ impl<'a> LayoutContext<'a> {
         } else {
             style.writing_mode
         };
+        // 独立格式化上下文内的注解空白从零开始，排完后恢复外层兄弟之间正在传递的值。
+        let saved_v_annot = is_bfc_root.then(|| {
+            (
+                std::mem::take(&mut self.vertical_annotation_space),
+                std::mem::take(&mut self.vertical_annotation_end),
+            )
+        });
         let mt = style.margin[0];
         let mr = style.margin[1];
         let mb = style.margin[2];
@@ -3343,6 +3457,20 @@ impl<'a> LayoutContext<'a> {
             );
             (explicit_w.unwrap_or(natural_w), mr, ml)
         };
+        // 本盒块轴结束侧（rl 为左、lr 为右）：边框隔断，内边距并入留给后继兄弟的注解空白。
+        let (end_pad, end_border) = if effective_wm == WritingMode::VerticalLr {
+            (pr, br)
+        } else {
+            (pl, bl)
+        };
+        self.vertical_annotation_end = if end_border > 0.0 {
+            0.0
+        } else {
+            self.vertical_annotation_end + end_pad
+        };
+        if let Some(prev) = saved_v_annot {
+            (self.vertical_annotation_space, self.vertical_annotation_end) = prev;
+        }
 
         if explicit_w.is_some() {
             if let Some(w) = saved_width {
@@ -3410,6 +3538,20 @@ impl<'a> LayoutContext<'a> {
                 continue;
             }
             let is_none = self.style(child).display == Display::None;
+            // 前一兄弟留下的块轴结束侧空白加上二者之间的折叠外边距，只供本子块自身的
+            // 首列借用；首个子块的空白来自祖先外边距（见 `line_annotations`）。
+            let saved_end = self.vertical_annotation_end;
+            if !is_none {
+                let child_style = self.style(child);
+                let (child_start, _) =
+                    order_vertical_sides(is_lr, child_style.margin[1], child_style.margin[3]);
+                self.vertical_annotation_space = if placed.is_empty() {
+                    0.0
+                } else {
+                    self.vertical_annotation_end + collapse_margins(prev_end, child_start).max(0.0)
+                };
+                self.vertical_annotation_end = 0.0;
+            }
             let res = self.layout_vertical_block(
                 child,
                 0.0,
@@ -3421,7 +3563,11 @@ impl<'a> LayoutContext<'a> {
                 writing_mode,
             );
             if is_none {
+                self.vertical_annotation_end = saved_end;
                 continue;
+            }
+            if self.establishes_independent_fc(child) {
+                self.vertical_annotation_end = 0.0;
             }
             let (child_start, child_end) =
                 order_vertical_sides(is_lr, res.margin_right, res.margin_left);
@@ -3440,6 +3586,11 @@ impl<'a> LayoutContext<'a> {
             placed.push((child, offset, res.border_width));
         }
 
+        // 末子的结束侧外边距被本盒结束侧内边距挡在盒内时，同样是后继可借用的空白。
+        if has_end_barrier && !placed.is_empty() {
+            self.vertical_annotation_end += prev_end.max(0.0);
+        }
+        self.vertical_annotation_space = 0.0;
         let eff_start = if has_start_barrier {
             self_start
         } else {
@@ -4265,7 +4416,9 @@ impl<'a> LayoutContext<'a> {
 
         // 1. 逐行求行盒高度与基线。
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
-        let annotations = self.line_annotations(container_id, &lines, &items, false, false);
+        let (annotations, annot_end) =
+            self.line_annotations(container_id, &lines, &items, false, false);
+        self.horizontal_annotation_end = annot_end;
         let mut y = origin_y;
         for (idx, line) in lines.iter().enumerate() {
             y += annotations[idx].gap_before;
@@ -4707,6 +4860,33 @@ impl<'a> LayoutContext<'a> {
         shift
     }
 
+    /// 单个字号的 em 盒：字体度量已按 1em 归一化，末像素下标加一后再限定在字体框内。
+    fn ruby_em_box(&self, style: &ComputedStyle) -> VExtent {
+        let m = self.resolve_font_metrics(style);
+        VExtent {
+            ascent: (m.typo_ascent + 1.0).min(m.ascent),
+            descent: (m.typo_descent + 1.0).min(m.descent),
+        }
+    }
+
+    /// 由实际排字的行内片段决定基文或注音的 em 边界，避免把仅用来包裹小字的外层字号
+    /// 也计入；没有文字片段时退回 `fallback`（`<ruby>` 或 `<rt>` 本身）的字号。
+    fn ruby_run_extent(&self, items: &[InlineItem], fallback: NodeId) -> VExtent {
+        let mut owners = items
+            .iter()
+            .filter(|it| it.is_plain_text())
+            .map(|it| it.owner_elem);
+        let mut last = owners.next().unwrap_or(fallback);
+        let mut extent = self.ruby_em_box(self.style(last));
+        for owner in owners {
+            if owner != last {
+                extent.unite(self.ruby_em_box(self.style(owner)));
+                last = owner;
+            }
+        }
+        extent
+    }
+
     /// 把 `owner` 到容器（不含）之间每个行内盒的度量并入行盒。
     fn unite_inline_ancestors(
         &self,
@@ -4809,11 +4989,20 @@ impl<'a> LayoutContext<'a> {
 
     /// 先把行内的 `inline-block` 原子盒在原点排版一遍，得到外边距盒尺寸与基线。
     fn measure_atomics(&mut self, items: &[InlineItem], avail_width: f64) {
+        // 原子行内盒内部是独立格式化上下文，不得改写外层行盒待借用的注解空白。
+        let saved_annot = (
+            self.horizontal_annotation_space,
+            self.horizontal_annotation_end,
+        );
         for it in items {
             if let InlinePayload::Atomic { elem_id } = it.payload {
                 self.layout_atomic(elem_id, avail_width);
             }
         }
+        (
+            self.horizontal_annotation_space,
+            self.horizontal_annotation_end,
+        ) = saved_annot;
     }
 
     /// 原子行内盒（`inline-block` / `inline-flex` / `<svg>`）：宽度 `auto` 时按 CSS 2.1 §10.3.9 收缩适应
@@ -5231,7 +5420,9 @@ impl<'a> LayoutContext<'a> {
         );
         let col_count = lines.len();
         let is_lr = writing_mode == WritingMode::VerticalLr;
-        let annotations = self.line_annotations(container_id, &lines, &items, true, is_lr);
+        let (annotations, annot_end) =
+            self.line_annotations(container_id, &lines, &items, true, is_lr);
+        self.vertical_annotation_end = annot_end;
         let mut extra = 0.0;
         let column_widths: Vec<f64> = lines
             .iter()
@@ -6444,7 +6635,8 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 注音或着重号超出行盒的部分可以借用相邻行的空白，剩余部分才会推开两行。
-    /// 返回每行之前的附加间距和末行之后的附加间距。空注音不参与避让。
+    /// 返回每行之前的附加间距和末行之后的附加间距，以及末行在块轴结束侧留下、可供
+    /// 后继兄弟块首行借用的空白（不含本盒内边距，由块盒排版并入）。空注音不参与避让。
     /// `lr` 表示 `vertical-lr`：块轴从物理左侧（line-under）推进到右侧（line-over）。
     fn line_annotations(
         &self,
@@ -6453,14 +6645,8 @@ impl<'a> LayoutContext<'a> {
         items: &[InlineItem],
         vertical: bool,
         lr: bool,
-    ) -> Vec<LineAnnotations> {
+    ) -> (Vec<LineAnnotations>, f64) {
         let mut rows = vec![LineAnnotations::default(); lines.len() + 1];
-        if !items.iter().any(|it| {
-            matches!(it.payload, InlinePayload::RubyColumn { .. })
-                || (it.is_plain_text() && self.style(it.owner_elem).text_emphasis.is_some())
-        }) {
-            return rows;
-        }
         let style = self.style(container);
         let fm = self.resolve_font_metrics(style);
         let lh = self.resolve_line_height(style);
@@ -6483,6 +6669,13 @@ impl<'a> LayoutContext<'a> {
                 (fm.descent - fm.typo_descent - 1.0).max(0.0) + after,
             )
         };
+        if !items.iter().any(|it| {
+            matches!(it.payload, InlinePayload::RubyColumn { .. })
+                || (it.is_plain_text() && self.style(it.owner_elem).text_emphasis.is_some())
+        }) {
+            let end = if lines.is_empty() { 0.0 } else { end_blank };
+            return (rows, end);
+        }
         let edge = match (vertical, lr) {
             (false, _) => 0,
             (true, false) => 1,
@@ -6518,6 +6711,16 @@ impl<'a> LayoutContext<'a> {
             }
             previous = previous.max(style.padding[edge] + parent_style.margin[edge]);
             cur = parent;
+        }
+        // 前一流内兄弟末行下侧的富余、其结束侧内边距与二者之间的折叠外边距相加后
+        // 也可借用（块排版传入）；本盒起始边有边框时隔断。
+        let carried = if vertical {
+            self.vertical_annotation_space
+        } else {
+            self.horizontal_annotation_space
+        };
+        if style.border_width[edge] == 0.0 {
+            previous = previous.max(carried + style.padding[edge]);
         }
         let mut prev_has_under = false;
         for (i, line) in lines.iter().enumerate() {
@@ -6565,6 +6768,7 @@ impl<'a> LayoutContext<'a> {
                 let InlinePayload::RubyColumn {
                     ruby_elem,
                     rt_elem: Some(rt),
+                    base_items,
                     rt_items,
                     ..
                 } = &item.payload
@@ -6581,24 +6785,17 @@ impl<'a> LayoutContext<'a> {
                         (style.font_size / 2.0).ceil() + 2.0 * (rt_style.font_size / 2.0).ceil();
                     fm.line_height_normal / 2.0 + if under { after } else { before } - dist
                 } else {
-                    let m = self.resolve_font_metrics(rt_style);
-                    // 字体度量已按 1em 归一化，末像素下标加一后再限定在字体框内。
-                    let rt_box = VExtent {
-                        ascent: (m.typo_ascent + 1.0).min(m.ascent),
-                        descent: (m.typo_descent + 1.0).min(m.descent),
-                    };
-                    let base = self.resolve_font_metrics(self.style(*ruby_elem));
+                    // 基文与注音的 em 盒按实际排字片段的字号合并：内嵌行内盒改了字号时，
+                    // 不能沿用 ruby / rt 元素自身的字号。
+                    let rt_box = self.ruby_run_extent(rt_items, *rt);
+                    let base = self.ruby_run_extent(base_items, *ruby_elem);
                     if under {
-                        base_descent =
-                            base_descent.max((base.typo_descent + 1.0).min(base.descent));
+                        base_descent = base_descent.max(base.descent);
                         under_rt.get_or_insert(rt_box).unite(rt_box);
                         continue;
                     }
                     let line = extent.expect("横排行盒");
-                    line.ascent
-                        - (base.typo_ascent + 1.0).min(base.ascent)
-                        - rt_box.ascent
-                        - rt_box.descent
+                    line.ascent - base.ascent - rt_box.ascent - rt_box.descent
                 };
                 if under {
                     has_under = true;
@@ -6631,7 +6828,7 @@ impl<'a> LayoutContext<'a> {
         if prev_has_under {
             rows[lines.len()].gap_before = (-previous).max(0.0);
         }
-        rows
+        (rows, previous.max(0.0))
     }
 
     /// 将 `<ruby>` 内部子节点成对收集为 `RubyColumn`（基文 + 可选 `<rt>`，跳过 `<rp>`）。
@@ -8389,6 +8586,17 @@ impl<'a> LayoutContext<'a> {
                 } else {
                     (baseline - rt_metrics.ascent, rt_metrics.line_height_normal)
                 }
+            } else if !under {
+                // 上置注音的 em 下沿紧贴基文 em 上沿；两者都按实际排字片段的字号合并，
+                // 与行间避让（`line_annotations`）使用同一组 em 盒。
+                let base = self.ruby_run_extent(base_items, *ruby_elem);
+                let rt = self.ruby_run_extent(rt_items, *rt_id);
+                let baseline = geom.baseline - base.ascent - rt.descent;
+                if rt_items.is_empty() {
+                    (baseline, 0.0)
+                } else {
+                    (baseline - rt_metrics.ascent, rt_metrics.line_height_normal)
+                }
             } else {
                 horizontal_rt_vertical_span(
                     text_top_y,
@@ -9077,6 +9285,36 @@ fn crosses_script_boundary(left: &InlineItem, right: &InlineItem) -> bool {
     let before = left.shaped_text.chars().rev().find_map(strong);
     let after = right.shaped_text.chars().find_map(strong);
     matches!((before, after), (Some(a), Some(b)) if a != b)
+}
+
+#[test]
+fn neutral_clusters_preserve_script_and_leading_joiner() {
+    let item = |text: &str| InlineItem {
+        edges: Vec::new(),
+        owner_elem: 0,
+        shaped_text: text.to_owned(),
+        buf_start: 0,
+        buf_end: text.len(),
+        payload: InlinePayload::Text {
+            text_node_id: 0,
+            cluster_idx: 0,
+            is_space: false,
+            is_soft_hyphen: false,
+        },
+    };
+    // 强文字系统切换才算边界。
+    assert!(crosses_script_boundary(&item("A"), &item("ب")));
+    assert!(!crosses_script_boundary(&item("A"), &item("b")));
+    // 数字与标点是中性簇：既不结束前一段，也不开启新段。
+    assert!(!crosses_script_boundary(&item("A"), &item("1.9:")));
+    assert!(!crosses_script_boundary(&item("1.9:"), &item("ب")));
+    assert!(!crosses_script_boundary(&item("1."), &item("2.")));
+    // 左侧取最后一个强字符：前文已切到阿拉伯文时，后续阿拉伯字母不再是边界。
+    assert!(crosses_script_boundary(&item("A 1."), &item("ب")));
+    assert!(!crosses_script_boundary(&item("A ب1"), &item("ج")));
+    // 行首 ZWJ 属于 Inherited，跳过后由其后的字母决定文字系统。
+    assert!(crosses_script_boundary(&item("A "), &item("\u{200d}ب")));
+    assert!(!crosses_script_boundary(&item("\u{200d}"), &item("ب")));
 }
 
 struct StyledFontSubrun {
