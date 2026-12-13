@@ -65,6 +65,30 @@ pub struct FontMetrics {
     pub typo_descent: f64,
 }
 
+/// 字素簇用变体选择符显式要求的呈现方式（UTS #51 §4：VS15 文本呈现、VS16 emoji 呈现）。
+///
+/// 对齐 Blink 带变体选择符的回退优先级（`kEmojiTextWithVS` / `kEmojiEmojiWithVS`）：
+/// 只有显式的变体选择符才约束字体选择；没有变体选择符的簇（包括默认 emoji 呈现的 `⌚`、
+/// 肤色修饰序列）仍取回退栈中第一个有字形的字体，无论它是彩色还是单色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmojiPresentation {
+    /// U+FE0E：跳过字形为彩色的字体。
+    Text,
+    /// U+FE0F：跳过字形不是彩色的字体。
+    Emoji,
+}
+
+impl EmojiPresentation {
+    /// 取簇内第一个 VS15 / VS16 决定呈现方式；没有变体选择符时返回 `None`。
+    pub fn of_cluster(cluster: &str) -> Option<Self> {
+        cluster.chars().find_map(|c| match c {
+            '\u{FE0E}' => Some(Self::Text),
+            '\u{FE0F}' => Some(Self::Emoji),
+            _ => None,
+        })
+    }
+}
+
 /// 文档级字体注册表（只加载 `@font-face` 声明的锁定字体，不做系统字体回退）。
 #[derive(Debug, Default, Clone)]
 pub struct FontRegistry {
@@ -137,17 +161,37 @@ impl FontRegistry {
 
     /// 沿 `font-family` 回退栈查找第一个包含字符 `ch`（或其非控制基字符）的锁定字体。
     pub fn resolve_for_char(&self, stack: &[String], ch: char) -> Option<&LoadedFont> {
+        self.resolve_for_presentation(stack, ch, None)
+    }
+
+    /// 同 [`Self::resolve_for_char`]，但按变体选择符要求的呈现方式跳过字形彩色与否不符的字体。
+    /// 栈中没有符合呈现方式的字体时，退回第一个含该字符的字体（锁定字体之外不做系统回退）。
+    pub fn resolve_for_presentation(
+        &self,
+        stack: &[String],
+        ch: char,
+        presentation: Option<EmojiPresentation>,
+    ) -> Option<&LoadedFont> {
         let mut first_loaded: Option<&LoadedFont> = None;
+        let mut first_supporting: Option<&LoadedFont> = None;
         for fam in stack {
             let Some(entry) = self.faces.get(&normalize_family(fam)) else {
                 continue;
             };
             first_loaded.get_or_insert(&entry.font);
-            if entry.supports(ch) {
+            if !entry.supports(ch) {
+                continue;
+            }
+            let Some(presentation) = presentation else {
+                return Some(&entry.font);
+            };
+            let wants_color = presentation == EmojiPresentation::Emoji;
+            if entry.font.has_color_glyph(ch) == wants_color {
                 return Some(&entry.font);
             }
+            first_supporting.get_or_insert(&entry.font);
         }
-        first_loaded
+        first_supporting.or(first_loaded)
     }
 
     /// 按 `font-family` 栈取主字体（第一个可用锁定字体），用于计算默认行高。
@@ -243,6 +287,20 @@ impl LoadedFont {
     pub fn has_glyph(&self, ch: char) -> bool {
         ttf_parser::Face::parse(&self.data, self.face_index)
             .is_ok_and(|face| face.glyph_index(ch).is_some())
+    }
+
+    /// 字符 `ch` 的 cmap 字形是否为彩色字形：`COLR` 图层或绘制图、`SVG ` 文档、
+    /// 或 `sbix` / `CBDT` 等位图。同一彩色字体里的空格等普通轮廓字形不算彩色。
+    pub fn has_color_glyph(&self, ch: char) -> bool {
+        let Ok(face) = ttf_parser::Face::parse(&self.data, self.face_index) else {
+            return false;
+        };
+        let Some(glyph) = face.glyph_index(ch) else {
+            return false;
+        };
+        face.is_color_glyph(glyph)
+            || face.glyph_svg_image(glyph).is_some()
+            || face.glyph_raster_image(glyph, u16::MAX).is_some()
     }
 
     /// 按 Blink `HanKerning::FontData` 探测当前字体在指定方向与语言下的 `halt`/`vhal` 支持及
@@ -443,6 +501,61 @@ mod tests {
         // 同名字体被替换后，不能沿用之前的阴性缓存。
         fonts.load_file("kr", &dir.join("NotoSerif.ttf")).unwrap();
         assert_eq!(fonts.resolve_for_char(&stack, 'ą').unwrap().family, "kr");
+    }
+
+    #[test]
+    fn emoji_presentation_reads_the_first_variation_selector() {
+        assert_eq!(EmojiPresentation::of_cluster("\u{263A}"), None);
+        assert_eq!(
+            EmojiPresentation::of_cluster("\u{263A}\u{FE0E}"),
+            Some(EmojiPresentation::Text)
+        );
+        assert_eq!(
+            EmojiPresentation::of_cluster("\u{2764}\u{FE0F}\u{200D}\u{1F525}"),
+            Some(EmojiPresentation::Emoji)
+        );
+        assert_eq!(
+            EmojiPresentation::of_cluster("#\u{FE0F}\u{20E3}"),
+            Some(EmojiPresentation::Emoji)
+        );
+    }
+
+    #[test]
+    #[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+    fn variation_selectors_pick_fonts_by_color_glyph_in_either_stack_order() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts/files");
+        let mut fonts = FontRegistry::new();
+        fonts
+            .load_file("color", &dir.join("NotoColorEmoji.ttf"))
+            .unwrap();
+        fonts.load_file("mono", &dir.join("NotoEmoji.ttf")).unwrap();
+        let color = fonts.get("color").unwrap();
+        let mono = fonts.get("mono").unwrap();
+        // 彩色字体里的空格是普通字形，不算彩色。
+        assert!(color.has_color_glyph('\u{263A}') && !color.has_color_glyph(' '));
+        assert!(!mono.has_color_glyph('\u{263A}'));
+
+        for stack in [["color", "mono"], ["mono", "color"]] {
+            let stack = stack.map(str::to_owned);
+            let first = stack[0].as_str();
+            let pick = |p| {
+                fonts
+                    .resolve_for_presentation(&stack, '\u{263A}', p)
+                    .unwrap()
+                    .family
+                    .clone()
+            };
+            // 没有变体选择符：取栈中第一个有字形的字体，不看彩色与否。
+            assert_eq!(pick(None), first);
+            assert_eq!(pick(Some(EmojiPresentation::Text)), "mono");
+            assert_eq!(pick(Some(EmojiPresentation::Emoji)), "color");
+        }
+
+        // 栈里没有符合呈现方式的字体时，退回第一个有字形的字体。
+        let only_color = ["color".to_owned()];
+        let font =
+            fonts.resolve_for_presentation(&only_color, '\u{263A}', Some(EmojiPresentation::Text));
+        assert_eq!(font.unwrap().family, "color");
     }
 
     #[test]

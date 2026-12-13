@@ -22,7 +22,9 @@ use rustybuzz::{script, Direction as HbDirection, Feature, Language, Script, Uni
 use unicode_bidi::{BidiInfo, Level};
 use unicode_ccc::{get_canonical_combining_class, CanonicalCombiningClass};
 
-use crate::fonts::{FontRegistry, HanKerningFontData, HanPunctClass, LoadedFont};
+use crate::fonts::{
+    EmojiPresentation, FontRegistry, HanKerningFontData, HanPunctClass, LoadedFont,
+};
 use crate::style::{Direction, LineBreak, TextTransform, WhiteSpace, WordBreak};
 use crate::vertical_orientation::{vertical_orientation, VerticalOrientation};
 
@@ -2396,7 +2398,8 @@ pub fn bidi_visual_runs(line_text: &str, base_direction: Direction) -> Vec<Visua
         .collect()
 }
 
-/// 按字符在 `font-family` 回退栈中挑出第一个包含字形的锁定字体。
+/// 按字符在 `font-family` 回退栈中挑出第一个包含字形的锁定字体；
+/// 簇内带 VS15 / VS16 时只取字形彩色与否符合该呈现方式的字体（见 [`EmojiPresentation`]）。
 pub fn pick_font_for_cluster<'a>(
     fonts: &'a FontRegistry,
     stack: &[String],
@@ -2406,7 +2409,7 @@ pub fn pick_font_for_cluster<'a>(
         .chars()
         .find(|&c| !c.is_control())
         .or_else(|| cluster_text.chars().next())?;
-    fonts.resolve_for_char(stack, base_ch)
+    fonts.resolve_for_presentation(stack, base_ch, EmojiPresentation::of_cluster(cluster_text))
 }
 
 /// 按 Blink `LayoutUnit`（1/64 CSS px）量化坐标。

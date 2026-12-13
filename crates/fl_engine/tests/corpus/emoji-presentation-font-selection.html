@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>emoji 呈现方式决定字体选择：VS15 跳过彩色字形，emoji 呈现跳过单色字形（两种栈顺序）</title>
+<!-- 簇之间不放空格：Windows DirectWrite 把彩色字体里空格的前进取整为整像素，Linux 不取整；去掉空格让用例只测字体选择。 -->
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; --color-emoji: "FL Noto Color Emoji"; --mono-emoji: "FL Noto Emoji"; }
+p { width: 10em; }
+.color-first { font-family: var(--color-emoji), var(--mono-emoji); }
+.mono-first { font-family: var(--mono-emoji), var(--color-emoji); }
+</style>
+</head>
+<body>
+<p class="color-first">☺☺︎☺️⌚⌚︎⌚️❤❤︎❤️⭐⭐︎</p>
+<p class="color-first">👋👋🏽#️⃣🇯🇵✔✔︎✔️</p>
+<p class="mono-first">☺☺︎☺️⌚⌚︎⌚️❤❤︎❤️⭐⭐︎</p>
+<p class="mono-first">👋👋🏽#️⃣🇯🇵✔✔︎✔️</p>
+</body>
+</html>
