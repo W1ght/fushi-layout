@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fl_tree::{BoxNode, Cluster, DumpMeta, LayoutDump, Rect, Size, TextRun, SCHEMA};
 
+use crate::case_map::transform_text_node;
 use crate::display_list::{DisplayItem, DisplayList, PositionedGlyph};
 use crate::dom::{DomTree, NodeId, NodeKind};
 use crate::fonts::{FontMetrics, FontRegistry, LoadedFont};
@@ -27,10 +28,10 @@ use crate::style::{
     TextSpacingTrim, TextTransform, WordBreak, WritingMode,
 };
 use crate::text::{
-    apply_text_transform, bidi_visual_runs, capitalize_boundaries, capitalize_cluster,
-    ceil_layout_unit, complex_break_tail, floor_layout_unit, is_vertical_upright,
-    joins_initial_hyphen, line_break_opportunities_for_lang, pick_font_for_cluster,
-    segment_graphemes, shape_run, snap_layout_unit, GraphemeSlice, ShapeOptions,
+    bidi_visual_runs, capitalize_boundaries, capitalize_cluster, ceil_layout_unit,
+    complex_break_tail, floor_layout_unit, is_vertical_upright, joins_initial_hyphen,
+    line_break_opportunities_for_lang, pick_font_for_cluster, segment_graphemes, shape_run,
+    snap_layout_unit, GraphemeSlice, ShapeOptions,
 };
 
 /// 不导出文本字素簇的标签集合（与 `crates/fl_tree` 和 `extract.mjs` 保持一致）。
@@ -3663,6 +3664,12 @@ impl<'a> LayoutContext<'a> {
                         }
                         None => continue,
                     };
+                    // 大小写映射有跨字素簇的上下文（Final_Sigma、希腊语大写），按整个文本节点映射。
+                    let mut mapped = if boundaries.is_some() {
+                        Vec::new()
+                    } else {
+                        transform_text_node(&slices, style.text_transform, lang.as_deref())
+                    };
                     for (cluster_idx, slice) in slices.iter().enumerate() {
                         let is_ws = slice
                             .text
@@ -3708,7 +3715,7 @@ impl<'a> LayoutContext<'a> {
                                 lang.as_deref(),
                             )
                         } else {
-                            apply_text_transform(&slice.text, style.text_transform, lang.as_deref())
+                            std::mem::take(&mut mapped[cluster_idx])
                         };
                         // 两个断行项共享同一 DOM 字素簇。只有实际换行时才产生第二个矩形。
                         let tail = if !vertical
@@ -3818,6 +3825,8 @@ impl<'a> LayoutContext<'a> {
                         }
                         None => continue,
                     };
+                    let mut mapped =
+                        transform_text_node(&slices, ruby_style.text_transform, lang.as_deref());
                     for (cluster_idx, slice) in slices.iter().enumerate() {
                         let is_ws = slice
                             .text
@@ -3826,11 +3835,7 @@ impl<'a> LayoutContext<'a> {
                         if is_ws {
                             continue;
                         }
-                        let transformed = apply_text_transform(
-                            &slice.text,
-                            ruby_style.text_transform,
-                            lang.as_deref(),
-                        );
+                        let transformed = std::mem::take(&mut mapped[cluster_idx]);
                         let bs = base_buf.len();
                         base_buf.push_str(&transformed);
                         let be = base_buf.len();
