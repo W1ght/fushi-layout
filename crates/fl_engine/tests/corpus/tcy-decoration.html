@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>装饰线对纵中横组合宽度的影响</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { font-family: var(--fl-font-japanese); writing-mode: vertical-rl; height: 12em; }
+span { text-combine-upright: all; }
+.under { text-decoration: underline; }
+.over { text-decoration-line: overline; }
+.strike { text-decoration: line-through; }
+</style>
+</head>
+<body>
+<p class="under">第<span>123</span>回</p>
+<p class="over">第<span style="text-decoration: none">123</span>回</p>
+<p class="strike">第<span>123</span>回</p>
+<p>第<span class="under">123</span>回</p>
+<p>第<span class="over">123</span>回</p>
+<p>第<span>123</span>回</p>
+</body>
+</html>

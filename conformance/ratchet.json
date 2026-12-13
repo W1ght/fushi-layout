@@ -5,7 +5,7 @@
       "total": 6
     },
     "arabic/joining": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "arabic/line-break": {
@@ -13,7 +13,7 @@
       "total": 6
     },
     "arabic/marks": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "arabic/numerals": {
@@ -21,7 +21,15 @@
       "total": 6
     },
     "arabic/text-align-justify": {
-      "pass": 4,
+      "pass": 6,
+      "total": 6
+    },
+    "bengali/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "bengali/shaping": {
+      "pass": 6,
       "total": 6
     },
     "cyrillic/combining-marks": {
@@ -37,8 +45,16 @@
       "total": 6
     },
     "cyrillic/text-decoration": {
-      "pass": 1,
+      "pass": 3,
       "total": 3
+    },
+    "devanagari/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "devanagari/shaping": {
+      "pass": 6,
+      "total": 6
     },
     "dict-dsl/entry-links": {
       "pass": 0,
@@ -188,8 +204,16 @@
       "pass": 0,
       "total": 0
     },
+    "gujarati/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "gujarati/shaping": {
+      "pass": 6,
+      "total": 6
+    },
     "han-simplified/font-fallback": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "han-simplified/horizontal": {
@@ -205,15 +229,15 @@
       "total": 6
     },
     "han-simplified/ruby": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "han-simplified/vertical": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "han-traditional/font-fallback": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "han-traditional/horizontal": {
@@ -257,7 +281,7 @@
       "total": 6
     },
     "japanese/emphasis-marks": {
-      "pass": 6,
+      "pass": 9,
       "total": 9
     },
     "japanese/font-fallback": {
@@ -273,7 +297,7 @@
       "total": 12
     },
     "japanese/punctuation-trim": {
-      "pass": 11,
+      "pass": 12,
       "total": 12
     },
     "japanese/ruby": {
@@ -281,15 +305,15 @@
       "total": 9
     },
     "japanese/tate-chu-yoko": {
-      "pass": 6,
+      "pass": 9,
       "total": 9
     },
     "japanese/vertical": {
-      "pass": 7,
+      "pass": 9,
       "total": 9
     },
     "japanese/vertical-ruby": {
-      "pass": 7,
+      "pass": 9,
       "total": 9
     },
     "latin/combining-marks": {
@@ -305,7 +329,7 @@
       "total": 9
     },
     "latin/line-break": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "latin/text-align-justify": {
@@ -313,15 +337,39 @@
       "total": 6
     },
     "latin/text-decoration": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "latin/text-transform": {
-      "pass": 3,
+      "pass": 5,
+      "total": 6
+    },
+    "sinhala/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "sinhala/shaping": {
+      "pass": 6,
+      "total": 6
+    },
+    "tamil/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "tamil/shaping": {
+      "pass": 6,
+      "total": 6
+    },
+    "telugu/line-break": {
+      "pass": 6,
+      "total": 6
+    },
+    "telugu/shaping": {
+      "pass": 6,
       "total": 6
     },
     "thai/dictionary-line-break": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "thai/marks": {

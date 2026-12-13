@@ -3,13 +3,13 @@
 //! 对齐 Blink `ruby_utils.cc` / `JustificationUtils` 与 CSS Ruby / Writing Modes 规范：
 //! - `ruby-align: space-around`：在 CJK 扩展机会之间均分间距，并在首尾各留半个间距（拉丁整词无内部机会时首尾各半居中）；
 //! - `ruby-overhang: auto`：当 `<rt>` 宽于基文时，允许首尾探出相邻普通文本最多 `min(base_inset, rt_font_size / 2)`；
-//! - 纵中横：2/3/4 字符优先尝试 OpenType `hwid` / `twid` / `qwid`，仍超 `1.1em` 时按比例压缩至 `1em`。
+//! - 纵中横：保留能放下的自然字宽，否则按顺序尝试窄字形，最后才等比压缩原始字形的横向尺寸。
 
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::Feature;
 
 use crate::fonts::{FontMetrics, LoadedFont};
-use crate::text::{is_cjk_expansion_char, shape_run, ShapeOptions, ShapedGlyph};
+use crate::text::{is_cjk_expansion_char, shape_run, ShapeOptions, ShapedGlyph, ShapedRun};
 
 /// 对一条 Ruby 基文或注音的字素簇前进宽度按 `ruby-align: space-around` 展开到 `target_size`。
 ///
@@ -48,9 +48,10 @@ pub fn distribute_ruby_space_around(
     }
 
     // 首尾各 0.5 份 + 每个内部间隔 1.0 份 = num_gaps + 1 份。
+    // 对齐 Blink `LayoutUnit` 整除：首尾内缩向零截断到 1/64 px 网格。
     let total_units = (num_gaps as f64) + 1.0;
     let gap = extra / total_units;
-    let inset = gap / 2.0;
+    let inset = ((gap * 0.5) * 64.0).trunc() / 64.0;
 
     let mut out = natural_advances.to_vec();
     out[0] += inset;
@@ -70,7 +71,7 @@ pub fn compute_ruby_overhang(
     can_overhang_start: bool,
     can_overhang_end: bool,
 ) -> (f64, f64) {
-    let limit = base_inset.max(0.0).min(rt_font_size / 2.0);
+    let limit = (base_inset.max(0.0).min(rt_font_size / 2.0) * 64.0).trunc() / 64.0;
     let start = if can_overhang_start { limit } else { 0.0 };
     let end = if can_overhang_end { limit } else { 0.0 };
     (start, end)
@@ -112,31 +113,22 @@ pub fn vertical_rl_rt_horizontal_span(
     rt_is_empty: bool,
     under: bool,
 ) -> (f64, f64) {
-    // Blink `FontMetrics` 中央基线（`kCentralBaseline`）：em-box 上半向下取整、下半向上取整。
+    // Blink `kCentralBaseline` 下 em-box 上下半高均按 `(font_size / 2).ceil()` 对称取整，
+    // 再扣去 `<rt>` 行框外侧半行距 `rt_width / 2 - rt_em_half`，使 over/under 两侧关于中央基线完全对称。
     let central_x = base_col_x + base_font_box_width / 2.0;
     let rt_width = rt_metrics.line_height_normal;
-    if under {
-        let base_em_under = (base_font_size / 2.0).ceil();
-        let base_under_edge = central_x - base_em_under;
-        let rt_em_over = (rt_font_size / 2.0).floor();
-        let rt_over_leading = rt_width / 2.0 - rt_em_over;
-        let rt_x = base_under_edge + rt_over_leading - rt_width;
-        if rt_is_empty {
-            (rt_x + rt_width / 2.0, 0.0)
-        } else {
-            (rt_x, rt_width)
-        }
+    let base_em_half = (base_font_size / 2.0).ceil();
+    let rt_em_half = (rt_font_size / 2.0).ceil();
+    let rt_leading = rt_width / 2.0 - rt_em_half;
+    let rt_x = if under {
+        central_x - base_em_half + rt_leading - rt_width
     } else {
-        let base_em_over = (base_font_size / 2.0).floor();
-        let base_over_edge = central_x + base_em_over;
-        let rt_em_under = (rt_font_size / 2.0).ceil();
-        let rt_under_leading = rt_width / 2.0 - rt_em_under;
-        let rt_x = base_over_edge - rt_under_leading;
-        if rt_is_empty {
-            (rt_x + rt_width / 2.0, 0.0)
-        } else {
-            (rt_x, rt_width)
-        }
+        central_x + base_em_half - rt_leading
+    };
+    if rt_is_empty {
+        (rt_x + rt_width / 2.0, 0.0)
+    } else {
+        (rt_x, rt_width)
     }
 }
 
@@ -147,7 +139,7 @@ pub struct CombinedRun {
     pub glyphs: Vec<ShapedGlyph>,
 }
 
-/// 对 `text-combine-upright: all` 片段执行水平整形（2/3/4 字符优先尝试 `hwid`/`twid`/`qwid`）。
+/// 对没有装饰线的 `text-combine-upright: all` 片段执行水平整形。
 pub fn shape_text_combine(
     text: &str,
     cluster_ranges: &[(usize, usize)],
@@ -156,37 +148,58 @@ pub fn shape_text_combine(
     font_weight: u16,
     lang: Option<&str>,
 ) -> CombinedRun {
-    let count = cluster_ranges.len();
-    let width_tag = match count {
-        2 => Some(Tag::from_bytes(b"hwid")),
-        3 => Some(Tag::from_bytes(b"twid")),
-        4 => Some(Tag::from_bytes(b"qwid")),
-        _ => None,
-    };
-    let extra_feats: Vec<Feature> = width_tag
-        .into_iter()
-        .map(|tag| Feature::new(tag, 1, ..))
-        .collect();
-
-    let shaped = shape_run(
+    let (mut run, scale) = fit_text_combine(
         text,
+        cluster_ranges,
         font,
-        ShapeOptions {
-            font_size,
-            font_weight,
-            rtl: false,
-            vertical: false,
-            lang,
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            han_kerning: false,
-            prev_char: None,
-            next_char: None,
-            extra_features: &extra_feats,
-        },
+        font_size,
+        font_weight,
+        lang,
+        font_size * 1.1,
     );
+    run.total_width *= scale;
+    for w in &mut run.cluster_widths {
+        *w *= scale;
+    }
+    for glyph in &mut run.glyphs {
+        glyph.x_advance *= scale;
+        glyph.x_offset *= scale;
+    }
+    run
+}
 
-    let mut cluster_widths = vec![0.0_f64; count];
+/// 返回局部坐标中的整形结果和横向缩放率。布局端须先求每个簇的局部矩形，再变换到行内。
+pub(crate) fn fit_text_combine(
+    text: &str,
+    cluster_ranges: &[(usize, usize)],
+    font: &LoadedFont,
+    font_size: f64,
+    font_weight: u16,
+    lang: Option<&str>,
+    limit: f64,
+) -> (CombinedRun, f64) {
+    let shape = |features: &[Feature]| {
+        shape_run(
+            text,
+            font,
+            ShapeOptions {
+                font_size,
+                font_weight,
+                rtl: false,
+                vertical: false,
+                lang,
+                letter_spacing: 0.0,
+                word_spacing: 0.0,
+                han_kerning: false,
+                prev_char: None,
+                next_char: None,
+                extra_features: features,
+            },
+        )
+    };
+
+    let (shaped, scale) = select_combine_width(shape, limit);
+    let mut cluster_widths = vec![0.0_f64; cluster_ranges.len()];
     for g in &shaped.glyphs {
         if let Some(pos) = cluster_ranges
             .iter()
@@ -196,24 +209,133 @@ pub fn shape_text_combine(
         }
     }
 
-    let mut total_width = shaped.total_advance;
-    let mut glyphs = shaped.glyphs;
-    // 若仍超过 1.1em，按 CSS Writing Modes 缩放至 1em。
-    if total_width > font_size * 1.1 && total_width > 0.0 {
-        let ratio = font_size / total_width;
-        for w in &mut cluster_widths {
-            *w *= ratio;
+    (
+        CombinedRun {
+            total_width: shaped.total_advance,
+            cluster_widths,
+            glyphs: shaped.glyphs,
+        },
+        scale,
+    )
+}
+
+fn select_combine_width(
+    mut shape: impl FnMut(&[Feature]) -> ShapedRun,
+    limit: f64,
+) -> (ShapedRun, f64) {
+    let natural = shape(&[]);
+    if limit <= 0.0 || natural.total_advance <= limit {
+        return (natural, 1.0);
+    }
+    // Blink 按整段实测宽度选择首个能放下的变体。全部超宽时保留自然字宽之间的比例。
+    for tag in [b"hwid", b"twid", b"qwid"] {
+        let candidate = shape(&[Feature::new(Tag::from_bytes(tag), 1, ..)]);
+        if candidate.total_advance <= limit {
+            return (candidate, 1.0);
         }
-        for g in &mut glyphs {
-            g.x_advance *= ratio;
-            g.x_offset *= ratio;
-        }
-        total_width = font_size;
+    }
+    let scale = limit / natural.total_advance;
+    (natural, scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combine_chooses_the_widest_fitting_variant_before_scaling() {
+        let select = |widths: &[f64], limit: f64| {
+            let mut attempts = 0;
+            let (run, scale) = select_combine_width(
+                |features| {
+                    let expected = [None, Some(b"hwid"), Some(b"twid"), Some(b"qwid")];
+                    assert_eq!(
+                        features.first().map(|f| f.tag),
+                        expected[attempts].map(Tag::from_bytes)
+                    );
+                    let total_advance = widths[attempts];
+                    attempts += 1;
+                    ShapedRun {
+                        font_family: String::new(),
+                        total_advance,
+                        glyphs: vec![],
+                    }
+                },
+                limit,
+            );
+            (run.total_advance, scale)
+        };
+        assert_eq!(select(&[0.0], 0.0), (0.0, 1.0));
+        assert_eq!(select(&[11.0], 11.0), (11.0, 1.0));
+        assert_eq!(select(&[14.0, 10.0], 11.0), (10.0, 1.0));
+        assert_eq!(select(&[22.0, 16.0, 9.0], 11.0), (9.0, 1.0));
+        assert_eq!(select(&[22.0, 18.0, 16.0, 14.0], 11.0), (22.0, 0.5));
     }
 
-    CombinedRun {
-        total_width,
-        cluster_widths,
-        glyphs,
+    #[test]
+    fn space_around_truncates_inset_and_overhang_to_layout_unit() {
+        // 奇数 1/64 px 余量（35/64 px）：对称首尾 inset 各向零截断为 17/64 px，
+        // 单字符基文总宽为 16 + 34/64 = 16.53125（对齐 Blink LayoutUnit 整数除以 2）。
+        let col_size = 16.0 + 35.0 / 64.0;
+        let (advs, inset) = distribute_ruby_space_around(&["典"], &[16.0], col_size);
+        assert_eq!(inset, 17.0 / 64.0);
+        assert_eq!(advs, vec![16.0 + 34.0 / 64.0]);
+
+        // 偶数 1/64 px 余量（412/64 px）：对称 inset 各为 206/64 px，单字符总宽精确等于列宽。
+        let even_col = 16.0 + 412.0 / 64.0;
+        let (even_advs, even_inset) = distribute_ruby_space_around(&["声"], &[16.0], even_col);
+        assert_eq!(even_inset, 206.0 / 64.0);
+        assert_eq!(even_advs, vec![even_col]);
+
+        // 探出量上限亦向零截断至 1/64 px 网格。
+        let (s, e) = compute_ruby_overhang(17.0 / 64.0, 8.0, true, false);
+        assert_eq!((s, e), (17.0 / 64.0, 0.0));
+        let (s2, e2) = compute_ruby_overhang(5.0, 7.0, true, true);
+        assert_eq!((s2, e2), (3.5, 3.5));
+    }
+
+    fn stub_metrics(line_height_normal: f64) -> FontMetrics {
+        FontMetrics {
+            ascent: line_height_normal * 0.8,
+            descent: line_height_normal * 0.2,
+            line_height_normal,
+            typo_ascent: line_height_normal * 0.8,
+            typo_descent: line_height_normal * 0.2,
+            line_gap: 0.0,
+        }
+    }
+
+    #[test]
+    fn vertical_rl_rt_span_is_symmetric_for_odd_and_fractional_font_sizes() {
+        // 对应 Chromium 实测：(base_fs, base_w, rt_fs, rt_w, expected_gap_from_central)
+        let cases = [
+            (12.0, 17.0, 6.0, 9.0, 4.5),
+            (13.0, 19.0, 6.5, 10.0, 6.0),
+            (14.0, 20.0, 7.0, 10.0, 6.0),
+            (14.0, 20.0, 6.2, 9.0, 6.5),
+            (15.0, 21.0, 7.5, 11.0, 6.5),
+            (16.0, 24.0, 8.0, 11.0, 6.5),
+            (17.0, 25.0, 8.5, 12.0, 8.0),
+            (18.0, 26.0, 9.0, 13.0, 7.5),
+            (19.0, 27.0, 9.5, 14.0, 8.0),
+            (20.0, 29.0, 10.0, 15.0, 7.5),
+        ];
+        for (base_fs, base_w, rt_fs, rt_w, expected_gap) in cases {
+            let base_x = 1800.0;
+            let central = base_x + base_w / 2.0;
+            let m = stub_metrics(rt_w);
+            let (over_x, over_w) =
+                vertical_rl_rt_horizontal_span(base_x, base_w, base_fs, rt_fs, m, false, false);
+            let (under_x, under_w) =
+                vertical_rl_rt_horizontal_span(base_x, base_w, base_fs, rt_fs, m, false, true);
+            assert_eq!(over_w, rt_w);
+            assert_eq!(under_w, rt_w);
+            assert_eq!(over_x - central, expected_gap, "over base_fs={base_fs}");
+            assert_eq!(
+                central - (under_x + under_w),
+                expected_gap,
+                "under base_fs={base_fs}"
+            );
+        }
     }
 }

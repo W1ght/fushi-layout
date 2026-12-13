@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>RTL 居中末行与嵌入异向 bidi 断行空格光标</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-arabic); }
+.j-center { width: 16em; text-align: justify; text-align-last: center; }
+.rtl { width: 17em; direction: rtl; }
+.ltr { width: 17em; direction: ltr; }
+</style>
+</head>
+<body>
+<p class="j-center">فقرة ثانية مضبوطة الطرفين يتوسّط سطرها الأخير بوضوح داخل العمود.</p>
+<p class="rtl">المرجع الأساسي (CSS Writing Modes) يحتوي على نص إنجليزي مثل <bdi>OpenType Layout</bdi> داخل فقرة عربية.</p>
+<p class="ltr">LTR sentence embedding <bdi dir="rtl">اللغة العربية الجميلة الرائعة</bdi> followed by Latin text.</p>
+</body>
+</html>

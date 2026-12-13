@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>词首大写：词内撇号、连字符与行内元素</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { font-family: var(--fl-font-latin); text-transform: capitalize; }
+</style>
+</head>
+<body>
+<div>l'été d’hiver</div>
+<div>'ami' saint-malo</div>
+<div>bon<span>jour</span> e&#x301;cole</div>
+<!-- 保持相同单词，只改变撇号与行内元素的相对位置。 -->
+<div>d'<span>été</span> d<span>'été</span></div>
+</body>
+</html>
