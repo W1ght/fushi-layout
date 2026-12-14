@@ -149,7 +149,9 @@ thread_local! {
 }
 
 fn st() -> Rc<RefCell<BoaState>> {
-    BOA_STATE.with(|s| s.borrow().clone()).expect("Boa 状态未初始化")
+    BOA_STATE
+        .with(|s| s.borrow().clone())
+        .expect("Boa 状态未初始化")
 }
 
 fn s_val(s: &str) -> JsValue {
@@ -185,7 +187,9 @@ fn a_num(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<f64> {
 }
 
 fn a_str(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<String> {
-    Ok(a.get_or_undefined(i).to_string(ctx)?.to_std_string_escaped())
+    Ok(a.get_or_undefined(i)
+        .to_string(ctx)?
+        .to_std_string_escaped())
 }
 
 /// 节点 ID：越界或非法时报 TypeError（与 fl_script 一致）。
@@ -367,7 +371,9 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
         ("getByClassJson", |_, a, c| {
             let r = a_node(a, 0, c)?;
             let t = a_str(a, 1, c)?;
-            Ok(json_val(&st().borrow().dom.get_elements_by_class_name(r, &t)))
+            Ok(json_val(
+                &st().borrow().dom.get_elements_by_class_name(r, &t),
+            ))
         }),
         ("queryOne", |_, a, c| {
             let r = a_node(a, 0, c)?;
@@ -435,13 +441,61 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
             st().borrow_mut().timers.remove(&id);
             Ok(JsValue::undefined())
         }),
-        ("now", |_, _, _| Ok(JsValue::from(st().borrow().now_ms as f64))),
+        ("now", |_, _, _| {
+            Ok(JsValue::from(st().borrow().now_ms as f64))
+        }),
+        // 与 fl_script `native_array_length` 同语义：真数组（Array 异质对象，不含 Proxy）返回
+        // `length`，其他值返回 -1。垫片据此决定数组方法走引擎内建还是可中断的 JS 实现。
+        // fl_script 侧还兼作墙钟检查点；本基准的 Boa 侧不含沙箱预算，只保留判定语义。
+        ("arrayLength", |_, a, c| {
+            let len = match a.get_or_undefined(0).as_object() {
+                // Boa 的 `is_array` 只认 Array 异质对象（Proxy 的 vtable 不同），
+                // 与 QuickJS 侧「`is_array` 且不是 Proxy」一致；真数组的 `length` 是自有数据属性，读取不执行脚本。
+                Some(obj) if obj.is_array() => obj.get(js_string!("length"), c)?.to_number(c)?,
+                _ => -1.0,
+            };
+            Ok(JsValue::from(len))
+        }),
+        // fl_script 侧是墙钟超时 / 宿主取消检查点；本基准的 Boa 侧没有墙钟预算，空操作。
+        ("checkpoint", |_, _, _| Ok(JsValue::undefined())),
     ];
+    // 垫片对原生桥的调用是惰性的，缺函数只会在某个被包装的内建第一次被调用时报
+    // 「not a callable function」。这里在建桥时对照垫片源码里出现的每个 `native.<名字>`，
+    // 缺了就直接列出名字（fl_script 新增桥函数后本基准需同步补齐）。
+    let missing: Vec<&str> = shim_native_names()
+        .into_iter()
+        .filter(|n| !functions.iter().any(|(name, _)| name == n))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Boa 原生桥缺少垫片用到的函数：{missing:?}"
+    );
     let mut init = ObjectInitializer::new(ctx);
     for &(name, f) in functions {
         init.function(NativeFunction::from_fn_ptr(f), js_string!(name), 0);
     }
     init.build()
+}
+
+/// 垫片源码中以 `native.<标识符>` 形式引用的原生桥函数名（去重）。
+fn shim_native_names() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for (pos, _) in DOM_SHIM_JS.match_indices("native.") {
+        // 前一个字符是标识符字符时不是 `native` 这个变量（如 `isNative.`）。
+        let prev = DOM_SHIM_JS[..pos].chars().next_back();
+        if prev.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$') {
+            continue;
+        }
+        let rest = &DOM_SHIM_JS[pos + "native.".len()..];
+        let end = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn boa_call(entry: &JsObject, name: &str, args: &[JsValue], ctx: &mut Context) {
@@ -664,8 +718,8 @@ fn probe_child(engine: &str, idx: usize) {
     let t = Instant::now();
     let outcome = if engine == "qjs" {
         // 已选定的生产实现：fl_script 默认配置（2 s 墙钟、64 MiB 堆、1 MiB JS 栈、16 MiB 工作线程栈）。
-        let mut sess =
-            ScriptSession::new("<html><body></body></html>", ScriptConfig::default()).expect("会话");
+        let mut sess = ScriptSession::new("<html><body></body></html>", ScriptConfig::default())
+            .expect("会话");
         match sess.eval_script(&code) {
             Ok(v) => format!("返回 {}", short(&v, 40)),
             Err(e) => format!("报错：{}", short(e.lines().next().unwrap_or(""), 80)),
@@ -789,4 +843,19 @@ fn main() {
         "QuickJS 默认执行步预算 {budget} 被死循环耗尽用时 {:.2} s（{err}）",
         t.elapsed().as_secs_f64()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 两个引擎各完整跑一遍「垫片初始化 → 加载 jQuery → ready → 点击」，并校验面板切换生效。
+    /// Boa 侧建桥时会对照垫片里用到的每个 `native.<名字>`：fl_script 新增桥函数而本基准没跟上时，
+    /// 这里在 CI 里就失败，不必等到有人手动跑基准。
+    #[test]
+    fn both_engines_run_jquery_end_to_end() {
+        let jq = include_str!("../../../conformance/corpus/dict/mdx/vendor/jquery-3.7.1.min.js");
+        bench_boa(jq);
+        bench_qjs(jq);
+    }
 }
