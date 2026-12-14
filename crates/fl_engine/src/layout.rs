@@ -10597,6 +10597,79 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 排布一行（不含注音列）：UAX #9 视觉重排、逐段整形、对齐与两端对齐、原子盒与 `<br>`、
+    /// 行内盒在一行上的水平盒边（外边距、边框、内边距）按物理方向挂到该盒在**视觉顺序**里
+    /// 最左（line-left，物理左边 3）或最右（line-right，物理右边 1）的后代项上。
+    ///
+    /// 行内项构建时盒边按逻辑顺序挂在盒的首项 / 末项上，对应的物理侧按盒的 `direction` 取。
+    /// 双向重排后逻辑首末项不一定在视觉两端：`direction: rtl` 的盒里只有一段 LTR 文字时，
+    /// 起始边（右）挂在逻辑首项上，而它在视觉上是最左的字，盒边就落到了字之间。Blink
+    /// `InlineLayoutStateStack`（inline_box_state.cc）在重排之后按盒的视觉范围放盒边：
+    /// `BoxData` 的 line-left 边在盒最左的子项之前，line-right 边在最右的子项之后。
+    /// 没有需要移动的盒边时返回 `None`。
+    fn edges_at_visual_extremes(
+        &self,
+        line_items: &[InlineItem],
+        order: &LineVisualOrder,
+        container: NodeId,
+    ) -> Option<Vec<InlineItem>> {
+        if line_items.iter().all(|it| it.edges.is_empty()) {
+            return None;
+        }
+        let visual = order.visual_items();
+        let mut rank = vec![usize::MAX; line_items.len()];
+        for (pos, &(li, _)) in visual.iter().enumerate() {
+            if li < rank.len() {
+                rank[li] = pos;
+            }
+        }
+        let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+        for (from, item) in line_items.iter().enumerate() {
+            if rank[from] == usize::MAX {
+                continue;
+            }
+            for (k, edge) in item.edges.iter().enumerate() {
+                let inside = visual
+                    .iter()
+                    .map(|&(li, _)| li)
+                    .filter(|&li| self.item_inside(&line_items[li], edge.elem, container));
+                let target = match edge.side {
+                    3 => inside.min_by_key(|&li| rank[li]),
+                    1 => inside.max_by_key(|&li| rank[li]),
+                    _ => None,
+                };
+                if let Some(to) = target.filter(|&to| to != from) {
+                    moves.push((from, k, to));
+                }
+            }
+        }
+        if moves.is_empty() {
+            return None;
+        }
+        let mut out = line_items.to_vec();
+        let mut taken: Vec<Vec<usize>> = vec![Vec::new(); out.len()];
+        for &(from, k, to) in &moves {
+            let edge = line_items[from].edges[k];
+            out[to].edges.push(edge);
+            taken[from].push(k);
+        }
+        for (i, ks) in taken.into_iter().enumerate() {
+            if ks.is_empty() {
+                continue;
+            }
+            let kept: Vec<InlineEdge> = line_items[i]
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| !ks.contains(k))
+                .map(|(_, e)| *e)
+                .collect();
+            // 本项原有的盒边在前，移来的盒边追加在后。
+            let moved_in: Vec<InlineEdge> = out[i].edges[line_items[i].edges.len()..].to_vec();
+            out[i].edges = kept.into_iter().chain(moved_in).collect();
+        }
+        Some(out)
+    }
+
     /// 行尾连字符；每个字素簇的矩形取其所属行内盒主字体的 ascent / descent（Blink 文本片段高度）。
     #[allow(clippy::too_many_arguments)]
     fn place_single_line(
@@ -10616,10 +10689,14 @@ impl<'a> LayoutContext<'a> {
         line_frags: &mut client_rects::LineFragments,
     ) -> (f64, f64) {
         // 1–2. UAX #9 双向视觉重排：按视觉段（从左到右）列出各段的行内项。
+        let order = self.line_visual_runs(line_items, container_id, container_style);
+        // 行内盒的 line-left / line-right 盒边挂到该盒在视觉顺序里最左 / 最右的项上。
+        let relocated = self.edges_at_visual_extremes(line_items, &order, container_id);
+        let line_items: &[InlineItem] = relocated.as_deref().unwrap_or(line_items);
         let LineVisualOrder {
             runs: visual_runs,
             has_rtl,
-        } = self.line_visual_runs(line_items, container_id, container_style);
+        } = order;
 
         // 3. 按视觉段 × 样式/字体分段并整形，得到每个可见项的前进宽度与字形。
         enum PieceKind {

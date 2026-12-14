@@ -64,7 +64,7 @@ impl LayoutContext<'_> {
     }
 
     /// 行内项是否在元素 `elem` 之内（沿所属元素向上找，到 `container` 为止）。
-    fn item_inside(&self, item: &InlineItem, elem: NodeId, container: NodeId) -> bool {
+    pub(super) fn item_inside(&self, item: &InlineItem, elem: NodeId, container: NodeId) -> bool {
         let mut current = Some(item.owner_elem);
         while let Some(id) = current {
             if id == elem {
