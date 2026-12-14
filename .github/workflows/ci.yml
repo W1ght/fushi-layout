@@ -8,11 +8,35 @@ on:
 permissions:
   contents: read
 
+# 同一个 PR 的新提交取消旧运行（PR 的 ref 是 refs/pull/<n>/merge）；main 上的 push 不取消，每个合并提交都跑完。
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # 是否需要跑跨平台确定性矩阵：只看本 PR 改了哪些路径（crates/fl_engine/scripts/determinism_paths.mjs）。
+  # main 上的 push 始终跑；拿不到差异也按「要跑」处理。
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      engine: ${{ steps.paths.outputs.engine }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 判断改动路径
+        id: paths
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+        run: |
+          if [ -n "$BASE" ] && git diff --name-only -z "$BASE...$HEAD" > "$RUNNER_TEMP/changed.bin"; then
+            node crates/fl_engine/scripts/determinism_paths.mjs < "$RUNNER_TEMP/changed.bin"
+          else
+            node crates/fl_engine/scripts/determinism_paths.mjs --all
+          fi
+
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -89,6 +113,8 @@ jobs:
   # usize 与 32 位 x86 的 C 编译；windows-skia 一路检验 Windows 原生绘制特性不改变可移植输出。
   determinism:
     name: determinism (${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -162,6 +188,8 @@ jobs:
   # Android（bionic）：NDK 交叉编译 aarch64 与 x86_64，x86_64 在模拟器里实测（GitHub 托管的 arm64 runner
   # 不支持嵌套虚拟化，arm64 实测由上面的 linux-aarch64 / macos-arm64 覆盖）。
   determinism-android:
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -262,36 +290,55 @@ jobs:
           key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-android-x86_64
           enableCrossOsArchive: true
 
-  # 上游任何一路没成功也要运行并显式判红，不能因为被跳过而不出结论。
+  # 上游任何一路没成功也要运行并显式判红，不能因为被跳过而不出结论；整个运行被取消时不运行。
+  # 本 PR 没改引擎相关路径时矩阵被跳过，这里以成功结束并注明「已跳过」：分支保护的必需检查应设为本 job
+  # （矩阵各路在跳过时不展开，不适合作必需检查）。
   determinism-compare:
-    needs: [determinism, determinism-android]
-    if: always()
+    needs: [changes, determinism, determinism-android]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       actions: write # 结束时删除本次运行暂存的全量产物缓存
     steps:
-      - name: 上游各平台输出都已生成
+      - name: 上游各平台输出都已生成（或本 PR 无需比较）
+        id: gate
         env:
+          CHANGES: ${{ needs.changes.result }}
+          ENGINE: ${{ needs.changes.outputs.engine }}
           DESKTOP: ${{ needs.determinism.result }}
           ANDROID: ${{ needs.determinism-android.result }}
         run: |
+          if [ "$CHANGES" != success ]; then
+            echo "changes job 没有成功（$CHANGES），无法判断是否需要比较" >&2
+            exit 1
+          fi
+          if [ "$ENGINE" != true ]; then
+            echo "::notice::本 PR 没有改动引擎相关路径，跨平台确定性矩阵已跳过"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$DESKTOP" != success ] || [ "$ANDROID" != success ]; then
             echo "上游平台没有全部成功（determinism: $DESKTOP，determinism-android: $ANDROID），无法确认跨平台一致" >&2
             exit 1
           fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.run == 'true'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.gate.outputs.run == 'true'
         with:
           node-version: 24
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: steps.gate.outputs.run == 'true'
         with:
           pattern: determinism-hash-*
           path: determinism-hash
           merge-multiple: true
       - name: 先比各平台输出摘要
         id: hash
+        if: steps.gate.outputs.run == 'true'
         run: >-
           FL_DIFFERING=differing.txt node crates/fl_engine/scripts/determinism_dump.mjs compare-manifests
           determinism-hash/linux-x86_64.json determinism-hash/linux-i686.json determinism-hash/linux-aarch64.json determinism-hash/windows-x86_64.json determinism-hash/windows-i686.json determinism-hash/windows-x86_64-skia.json determinism-hash/macos-arm64.json determinism-hash/android-x86_64.json
@@ -370,7 +417,7 @@ jobs:
           path: determinism-diff
           retention-days: 7
       - name: 删除本次运行暂存的全量产物缓存
-        if: always()
+        if: always() && steps.gate.outputs.run == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
