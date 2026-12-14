@@ -26,6 +26,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// 行内的一个文本片段项：`(文本节点, 所在双向段, 最后所在槽, 组成该项的字素簇矩形下标)`。
 type LineTextItem = (NodeId, usize, usize, Vec<(usize, usize)>);
 
+/// 文本节点的一个片段项。
+#[derive(Debug, Clone)]
+pub(super) enum TextItem {
+    /// 文本片段项：组成它的字素簇矩形下标 `(簇, 第几个矩形)`。
+    Clusters(Vec<(usize, usize)>),
+    /// 省略号片段项：Blink `LineTruncator::PlaceEllipsisNextTo` 把省略号片段挂在被截断
+    /// （或紧邻省略号）的文字子项的布局对象上，以该子项的一个字素簇矩形为锚点。
+    Ellipsis(LineAnchor),
+}
+
 /// 一行（竖排为一列）里按视觉顺序收集的盒片段与文本片段项。
 #[derive(Default)]
 pub(super) struct LineFragments {
@@ -297,7 +307,10 @@ impl LayoutContext<'_> {
     /// 一行排完后，把本行的文本片段项按视觉顺序追加到各文本节点。
     pub(super) fn flush_line_texts(&mut self, frags: &mut LineFragments) {
         for (node, _, _, ids) in frags.texts.drain(..) {
-            self.text_items.entry(node).or_default().push(ids);
+            self.text_items
+                .entry(node)
+                .or_default()
+                .push(TextItem::Clusters(ids));
         }
     }
 
@@ -370,7 +383,10 @@ impl LayoutContext<'_> {
         }
         done.extend(current);
         for (node, ids) in done {
-            self.text_items.entry(node).or_default().push(ids);
+            self.text_items
+                .entry(node)
+                .or_default()
+                .push(TextItem::Clusters(ids));
         }
     }
 
@@ -381,23 +397,48 @@ impl LayoutContext<'_> {
         Some(
             items
                 .iter()
-                .filter_map(|ids| {
-                    ids.iter()
+                .filter_map(|item| match item {
+                    TextItem::Clusters(ids) => ids
+                        .iter()
                         .filter_map(|&(c, i)| tc.rects.get(c)?.get(i).copied())
-                        .reduce(union_rect)
+                        .reduce(union_rect),
+                    TextItem::Ellipsis(anchor) => self.resolve_anchor(anchor),
                 })
                 .collect(),
         )
     }
 
+    /// 文本节点的省略号片段项矩形。
+    fn text_ellipsis_rects(&self, node: NodeId) -> Vec<Rect> {
+        self.text_items.get(&node).map_or_else(Vec::new, |items| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    TextItem::Ellipsis(anchor) => self.resolve_anchor(anchor),
+                    TextItem::Clusters(_) => None,
+                })
+                .collect()
+        })
+    }
+
     /// 被剔除的行内盒：依 DOM 顺序逐个列出后代片段项。遇到未被剔除的子盒取其盒片段，
     /// 不再深入；被剔除的子盒继续展开。返回 `false` 表示有文本缺少片段项记录。
-    fn collect_culled_rects(&self, id: NodeId, out: &mut Vec<Rect>) -> bool {
+    ///
+    /// `ellipses` 另收集其中的省略号片段项矩形（它们也计入 `getBoundingClientRect()`）。
+    fn collect_culled_rects(
+        &self,
+        id: NodeId,
+        out: &mut Vec<Rect>,
+        ellipses: &mut Vec<Rect>,
+    ) -> bool {
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         for child in children {
             match &self.dom.node(child).kind {
                 NodeKind::Text(_) => match self.text_item_rects(child) {
-                    Some(rects) => out.extend(rects),
+                    Some(rects) => {
+                        out.extend(rects);
+                        ellipses.extend(self.text_ellipsis_rects(child));
+                    }
                     None => {
                         // 整个文本节点被折叠时没有片段项；还有非零宽矩形却没记录则无法还原。
                         let laid_out = self.text_clusters.get(&child).is_some_and(|tc| {
@@ -424,7 +465,7 @@ impl LayoutContext<'_> {
                     ) && !crate::images::is_replaced(self.dom.tag_name(child))
                         && self.dom.tag_name(child) != Some("br");
                     if plain_inline && !self.creates_box_fragment(child) {
-                        if !self.collect_culled_rects(child, out) {
+                        if !self.collect_culled_rects(child, out, ellipses) {
                             return false;
                         }
                     } else if let Some(parts) =
@@ -488,8 +529,15 @@ impl LayoutContext<'_> {
             .collect();
         for id in culled {
             let mut parts = Vec::new();
-            if !self.collect_culled_rects(id, &mut parts) || parts.is_empty() {
+            let mut ellipses = Vec::new();
+            if !self.collect_culled_rects(id, &mut parts, &mut ellipses) || parts.is_empty() {
                 continue;
+            }
+            // `getBoundingClientRect()` 是各片段的并集，省略号片段可能越出文字片段。
+            if let Some(bounds) = self.box_rects.get_mut(&id) {
+                for r in ellipses {
+                    *bounds = union_rect(*bounds, r);
+                }
             }
             if parts.len() > 1 {
                 self.tracks.fragments.insert(id, parts);
@@ -497,6 +545,42 @@ impl LayoutContext<'_> {
                 self.tracks.fragments.remove(&id);
             }
         }
+    }
+
+    /// 在文本节点上追加一个文本片段项（省略号截断插入的截断副本）。
+    pub(super) fn push_text_item(&mut self, node: NodeId, ids: Vec<(usize, usize)>) {
+        self.text_items
+            .entry(node)
+            .or_default()
+            .push(TextItem::Clusters(ids));
+    }
+
+    /// 在文本节点上追加省略号片段项：`rect` 为省略号矩形，锚定在第 `cluster` 个字素簇的
+    /// 第 `rect_idx` 个矩形上，之后的平移与变换随锚点生效。
+    pub(super) fn push_ellipsis_item(
+        &mut self,
+        node: NodeId,
+        cluster: usize,
+        rect_idx: usize,
+        rect: Rect,
+    ) {
+        let Some(at) = self
+            .text_clusters
+            .get(&node)
+            .and_then(|tc| tc.rects.get(cluster)?.get(rect_idx).copied())
+        else {
+            return;
+        };
+        self.text_items
+            .entry(node)
+            .or_default()
+            .push(TextItem::Ellipsis(LineAnchor {
+                anchor: Anchor::Cluster(node, cluster, rect_idx),
+                dx: rect.x - at.x,
+                dy: rect.y - at.y,
+                width: rect.width,
+                height: rect.height,
+            }));
     }
 
     /// 匿名块里的一行：保存包含块（块包在行内的行内盒）在该行的片段，以行内首个项为锚点。

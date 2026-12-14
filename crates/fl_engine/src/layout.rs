@@ -35,6 +35,9 @@ use transform_paint::BoxScale;
 
 #[path = "overflow_layout.rs"]
 mod overflow_layout;
+#[path = "vertical_line_box.rs"]
+mod vertical_line_box;
+use vertical_line_box::vertical_pass_sides;
 #[path = "position_layout.rs"]
 mod position_layout;
 #[path = "stacking.rs"]
@@ -164,9 +167,13 @@ enum InlinePayload {
         /// 该列是在 ruby 柱内断开后的前半列：Blink 在柱内断行后结束当前行（`LineBreakState::kDone`）。
         ends_line: bool,
     },
-    /// 竖排纵中横（`text-combine-upright: all`）原子单元。
+    /// 竖排纵中横（`text-combine-upright: all`）原子单元：同一父元素下相邻文本节点的一段
+    /// （Blink 为每个这样的 `LayoutText` 段包一个 `LayoutTextCombine`）。
     TextCombine {
+        /// 文本段的父元素（取字号与装饰）。
         elem_id: NodeId,
+        /// 声明纵中横的最外层元素；`elem_id` 到它之间的行内盒都包含这个组合盒。
+        root: NodeId,
         children: Vec<InlineItem>,
     },
     /// `<br>` 强制断行。
@@ -389,7 +396,7 @@ struct LayoutContext<'a> {
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     /// Blink 文本片段项：每个文本节点按片段顺序记录组成各项的字素簇矩形下标 `(簇, 第几个矩形)`。
     /// 只存下标，取用时再求并集，平移、分栏与变换对字素簇矩形的修改自动生效。
-    text_items: BTreeMap<NodeId, Vec<Vec<(usize, usize)>>>,
+    text_items: BTreeMap<NodeId, Vec<client_rects::TextItem>>,
     /// 块包在行内时，匿名块（以首个子节点为键）各行属于外层行内盒的片段。
     split_lines: BTreeMap<NodeId, Vec<client_rects::LineAnchor>>,
     display_items: PaintRuns,
@@ -2792,15 +2799,32 @@ impl<'a> LayoutContext<'a> {
         self.flex_items_from_flat(&flat)
     }
 
+    /// 未被块化时是行内级的流内元素（行内、行内块、行内弹性、ruby）。
+    fn is_inline_level_in_flow(&self, id: NodeId) -> bool {
+        let s = self.style(id);
+        matches!(
+            s.display,
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::Ruby
+        ) && s.float == crate::style::FloatSide::None
+            && !s.position.out_of_flow()
+    }
+
     /// 内在尺寸试算与实际布局必须生成相同的匿名项目，试算不写盒矩形。
     fn flex_items_from_flat(&self, flat: &[NodeId]) -> Vec<FlexItem> {
         let mut out: Vec<FlexItem> = Vec::new();
         let mut run: Vec<NodeId> = Vec::new();
+        // `display: -webkit-box` 不块化子元素（Blink `ComputedStyle::BlockifiesChildren` 只认
+        // flex / grid 等标准显示类型），行内级子元素与相邻文本一起进入匿名块项目。
+        let legacy = flat
+            .first()
+            .and_then(|&c| self.dom.node(c).parent)
+            .is_some_and(|p| self.style(p).overflow_ext.legacy_flex);
         let flush = |run: &mut Vec<NodeId>, out: &mut Vec<FlexItem>, dom: &DomTree| {
             let has_text = run.iter().any(|&n| match &dom.node(n).kind {
                 NodeKind::Text(t) => t
                     .chars()
                     .any(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')),
+                NodeKind::Element { .. } => true,
                 _ => false,
             });
             if has_text {
@@ -2814,6 +2838,9 @@ impl<'a> LayoutContext<'a> {
         };
         for &c in flat {
             match self.dom.node(c).kind {
+                NodeKind::Element { .. } if legacy && self.is_inline_level_in_flow(c) => {
+                    run.push(c);
+                }
                 NodeKind::Element { .. } => {
                     flush(&mut run, &mut out, self.dom);
                     if self.style(c).display != Display::None {
@@ -5086,20 +5113,6 @@ impl<'a> LayoutContext<'a> {
                 self.marker_edges
                     .insert(container_id, (delta, geoms[0].baseline - origin_y));
             }
-            // text-overflow 与 -webkit-line-clamp 的截断（只影响绘制，不改行盒几何）。
-            self.finish_line_overflow(overflow_layout::LineOverflow {
-                container_id,
-                style: container_style,
-                paint_start: line_paint_start,
-                line_left: origin_x,
-                line_width: max_width,
-                edges,
-                line_items,
-                more_lines: !is_last_line,
-                last_child: children.last().copied(),
-                block_end: geoms[line_idx].bottom,
-                axis: overflow_layout::LineAxis::Horizontal(geoms[line_idx]),
-            });
             if has_ruby {
                 for (elem_id, rect) in inline_elem_bounds {
                     if elem_id != container_id {
@@ -5124,6 +5137,21 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
+            // text-overflow 与 -webkit-line-clamp 的截断（只影响绘制，不改行盒几何）。
+            // 放在本行文本片段项写入之后：截断副本与省略号片段项排在原片段项之后。
+            self.finish_line_overflow(overflow_layout::LineOverflow {
+                container_id,
+                style: container_style,
+                paint_start: line_paint_start,
+                line_left: origin_x,
+                line_width: max_width,
+                edges,
+                line_items,
+                more_lines: !is_last_line,
+                last_child: children.last().copied(),
+                block_end: geoms[line_idx].bottom,
+                axis: overflow_layout::LineAxis::Horizontal(geoms[line_idx]),
+            });
             // 块包在行内：容器本身是行内盒，匿名块里的每行也是它的一个片段。
             if container_style.display == Display::Inline {
                 let m = self.resolve_font_metrics(container_style);
@@ -5869,9 +5897,13 @@ impl<'a> LayoutContext<'a> {
                             bottom_height = bottom_height.max(a.margin_height);
                             continue;
                         }
+                        // 原子盒随所在行内盒的基线偏移（Blink 在父盒 `ApplyBaselineShift` 时
+                        // 把子片段一并移动），按偏移后的位置计入行盒。
+                        let owner = self.dom.node(*elem_id).parent.unwrap_or(container_id);
+                        let shift = self.inline_shift(owner, container_id, None);
                         ext.unite(VExtent {
-                            ascent: a.baseline,
-                            descent: a.margin_height - a.baseline,
+                            ascent: a.baseline + shift,
+                            descent: a.margin_height - a.baseline - shift,
                         });
                     }
                 }
@@ -6365,10 +6397,15 @@ impl<'a> LayoutContext<'a> {
         let line_height = self.resolve_line_height(&container_style);
         let font_metrics = self.resolve_font_metrics(&container_style);
         let font_box_width = font_metrics.line_height_normal;
-        // `vertical-rl` 下 block-start 位于右侧、block-end 位于左侧：
-        // 先给右侧分配向下取整的半行距，余数全部保留在左侧，包括不足 1px 的部分。
+        // 行距按 `CalculateLeadingSpace` 分配：over 侧取向下取整的半行距，余数（包括不足
+        // 1px 的部分）给 under 侧。over 侧通常在右（左侧是 under 半行距）；`sideways-lr` 的
+        // over 侧在左。
         let leading = line_height - font_box_width;
-        let left_half_leading = leading - (leading / 2.0).floor();
+        let left_half_leading = if crate::writing_modes::sideways_over_is_right(&container_style) {
+            leading - (leading / 2.0).floor()
+        } else {
+            (leading / 2.0).floor()
+        };
 
         // 竖排与横排共用同一套断行：贪心断行、Blink `HandleRuby` 的 ruby 柱跨行拆分与
         // `text-wrap-style` 重排。竖排没有折叠空白标记。
@@ -6387,64 +6424,31 @@ impl<'a> LayoutContext<'a> {
             self.line_annotations(container_id, &lines, &items, true, is_lr, false);
         self.vertical_annotation_end = annot_end;
         let mut extra = 0.0;
-        // 行盒主基线（Blink `GetFontBaseline`）：central 时原子盒以中线对齐、列宽取最大者；
-        // alphabetic 时原子盒（合成基线）的 under 外边距边坐落在基线上，列宽 = over 伸展 + under 伸展。
-        let alphabetic = crate::writing_modes::font_baseline(&container_style)
-            == crate::writing_modes::FontBaseline::Alphabetic;
-        let strut = (font_metrics.ascent, font_metrics.descent);
-        let column_extents: Vec<(f64, f64)> = lines
+        // 每列的行盒伸展（Blink `InlineBoxState` 行盒度量，见 vertical_line_box.rs）：
+        // 主基线 central 或 alphabetic，计入各层行内盒的字号与行高、`line-height: normal`
+        // 时实际用到的字体，以及原子行内盒。
+        let ifc_baseline = crate::writing_modes::font_baseline(&container_style);
+        let over_is_right = crate::writing_modes::sideways_over_is_right(&container_style);
+        let column_extents: Vec<vertical_line_box::ColumnExtent> = lines
             .iter()
             .map(|line| {
-                let atomics = items[line.range.clone()]
-                    .iter()
-                    .filter_map(|it| match it.payload {
-                        InlinePayload::Atomic { elem_id } => {
-                            Some(self.atomic_boxes[&elem_id].margin_width)
-                        }
-                        _ => None,
-                    });
                 // 行高 quirk：只含原子盒的列不放根盒支柱（line_height_quirk.rs）。
                 let strut_size = self.vertical_column_strut(
                     &items[line.range.clone()],
                     &container_style,
                     line_height,
                 );
-                if alphabetic {
-                    if strut_size > 0.0 {
-                        crate::writing_modes::alphabetic_column_extent(
-                            line_height,
-                            strut.0,
-                            strut.1,
-                            atomics,
-                        )
-                    } else {
-                        // 没有支柱时列宽只由原子盒决定：under 外边距边坐落在基线上。
-                        (atomics.fold(0.0, f64::max), 0.0)
-                    }
-                } else {
-                    // central：原子盒按自身 over 侧伸展对齐中线（见 `vertical_atomic_over`）。
-                    items[line.range.clone()].iter().fold(
-                        (strut_size / 2.0, strut_size / 2.0),
-                        |(over, under), it| match it.payload {
-                            InlinePayload::Atomic { elem_id } => {
-                                let w = self.atomic_boxes[&elem_id].margin_width;
-                                let o = self.vertical_atomic_over(elem_id, w, writing_mode);
-                                (over.max(o), under.max(w - o))
-                            }
-                            _ => (over, under),
-                        },
-                    )
-                }
+                self.vertical_column_extent(
+                    &items[line.range.clone()],
+                    container_id,
+                    &container_style,
+                    strut_size > 0.0,
+                )
             })
             .collect();
-        let column_widths: Vec<f64> = column_extents.iter().map(|&(o, u)| o + u).collect();
-        let strut_over = crate::writing_modes::alphabetic_column_extent(
-            line_height,
-            strut.0,
-            strut.1,
-            std::iter::empty::<f64>(),
-        )
-        .0;
+        let column_widths: Vec<f64> = column_extents.iter().map(|e| e.width()).collect();
+        // 容器自身（根行内盒）的伸展：列内容以它的行高盒为参照定位（`col_x`）。
+        let (root_over, root_under) = self.vertical_box_height(&container_style, ifc_baseline);
         // `sideways-lr` 的行内方向自下而上：先按自上而下排，最后整体沿 y 轴镜像。
         let reversed = crate::writing_modes::is_inline_reversed(&container_style);
         let mirror_sum = 2.0 * content_y + max_height;
@@ -6483,15 +6487,12 @@ impl<'a> LayoutContext<'a> {
             } else {
                 total_w - extra
             };
-            let col_x = if !alphabetic {
-                // 列的 over 侧（右缘）减去本列 over 伸展是 central 基线；行高盒以它为中线。
-                content_x + col_offset + width - column_extents[col_idx].0 - line_height * 0.5
-            } else if crate::writing_modes::sideways_over_is_right(&container_style) {
-                // over 侧在右：基线 = 列左边 + strut under 伸展，行高盒贴列左边。
-                content_x + col_offset
+            // 列主基线距 over 侧为本列 over 伸展；`col_x` 是根行内盒行高盒的左边。
+            let extent = column_extents[col_idx];
+            let col_x = if over_is_right {
+                content_x + col_offset + extent.under - root_under
             } else {
-                // over 侧在左（sideways-lr）：基线 = 列左边 + 本列 over 伸展。
-                content_x + col_offset + column_extents[col_idx].0 - strut_over
+                content_x + col_offset + extent.over - root_over
             };
             let trim_end = trim_trailing_spaces(&items, range.start, range.end);
             let merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
@@ -7578,6 +7579,17 @@ impl<'a> LayoutContext<'a> {
             let next = items
                 .get(lines[line_idx + 1].range.start)
                 .and_then(text_node);
+            let next_first =
+                items
+                    .get(lines[line_idx + 1].range.start)
+                    .and_then(|it| match it.payload {
+                        InlinePayload::Text {
+                            text_node_id,
+                            cluster_idx,
+                            ..
+                        } => Some((text_node_id, cluster_idx)),
+                        _ => None,
+                    });
             for ws in &items[trim_end..range.end] {
                 if let InlinePayload::Text {
                     text_node_id,
@@ -7623,12 +7635,20 @@ impl<'a> LayoutContext<'a> {
                             });
                         }
                         if next == Some(text_node_id) {
-                            tc.rects[cluster_idx].push(Rect {
+                            let rect = Rect {
                                 x: next_start_x,
                                 y: snap_layout_unit(geoms[line_idx + 1].baseline - m.ascent),
                                 width: 0.0,
                                 height,
-                            });
+                            };
+                            tc.rects[cluster_idx].push(rect);
+                            // 下一行首个文字子项被省略号截断时另有一份截断副本片段，
+                            // 它同样从这个位置开始（见 `copy_truncated_child_rects`）。
+                            if next_first
+                                .is_some_and(|k| self.overflow.truncated_copy_starts.contains(&k))
+                            {
+                                tc.rects[cluster_idx].push(rect);
+                            }
                         }
                     }
                 }
@@ -7830,7 +7850,7 @@ impl<'a> LayoutContext<'a> {
                         });
                         *prev_was_space = true;
                     } else if matches!(cstyle.display, Display::InlineBlock | Display::InlineFlex)
-                        || (is_replaced && !vertical)
+                        || is_replaced
                         || (!vertical && self.ruby_base_depth > 0 && self.is_block_box(child))
                     {
                         // 原子行内盒：整体参与断行，按 U+FFFC 参与 UAX #14 / UAX #9。
@@ -7862,6 +7882,25 @@ impl<'a> LayoutContext<'a> {
                     } else {
                         let before = items.len();
                         self.collect_inline_items(child, vertical, items, buf, prev_was_space);
+                        if vertical && cstyle.display == Display::Inline && items.len() > before {
+                            // 竖排行内盒的行内轴边缘（物理上下边）：竖排列不做 bidi 重排，按
+                            // 自上而下的排版顺序挂在首末项上；`sideways-lr` 先自上而下排再镜像，
+                            // 排版时的上边是物理下边。
+                            let end = items.len() - 1;
+                            let [pass_top, pass_bottom] = vertical_pass_sides(&cstyle);
+                            for (side, at) in [(pass_top, before), (pass_bottom, end)] {
+                                let advance = cstyle.margin[side]
+                                    + cstyle.padding[side]
+                                    + cstyle.border_width[side];
+                                if advance != 0.0 {
+                                    items[at].edges.push(InlineEdge {
+                                        elem: child,
+                                        side,
+                                        advance,
+                                    });
+                                }
+                            }
+                        }
                         if !vertical && cstyle.display == Display::Inline && items.len() > before {
                             // CSS Inline §2：外边距参与行进，边框与内边距另计入 getBoundingClientRect。
                             // 这里按逻辑方向分配，后续 bidi 重排时盒边与对应字素一起排列。
@@ -8771,21 +8810,51 @@ impl<'a> LayoutContext<'a> {
         while children.last().is_some_and(InlineItem::is_space) {
             children.pop();
         }
-        let buf_start = buf.len();
-        buf.push('\u{FFFC}');
-        let buf_end = buf.len();
         *prev_was_space = false;
-        items.push(InlineItem {
-            edges: Vec::new(),
-            owner_elem: tcy_id,
-            shaped_text: tcy_buf,
-            buf_start,
-            buf_end,
-            payload: InlinePayload::TextCombine {
-                elem_id: tcy_id,
-                children,
-            },
-        });
+        if children.is_empty() {
+            let buf_start = buf.len();
+            buf.push('\u{FFFC}');
+            items.push(InlineItem {
+                edges: Vec::new(),
+                owner_elem: tcy_id,
+                shaped_text: String::new(),
+                buf_start,
+                buf_end: buf.len(),
+                payload: InlinePayload::TextCombine {
+                    elem_id: tcy_id,
+                    root: tcy_id,
+                    children,
+                },
+            });
+            return;
+        }
+        // Blink 给每段相邻的 `LayoutText`（同一父元素下）各包一个 `LayoutTextCombine`：
+        // 被内层行内元素隔开的文字各自组合成一个 1em 的组合盒。
+        let mut start = 0;
+        while start < children.len() {
+            let owner = children[start].owner_elem;
+            let mut end = start + 1;
+            while end < children.len() && children[end].owner_elem == owner {
+                end += 1;
+            }
+            let run: Vec<InlineItem> = children[start..end].to_vec();
+            let shaped_text: String = run.iter().map(|c| c.shaped_text.as_str()).collect();
+            let buf_start = buf.len();
+            buf.push('\u{FFFC}');
+            items.push(InlineItem {
+                edges: Vec::new(),
+                owner_elem: owner,
+                shaped_text,
+                buf_start,
+                buf_end: buf.len(),
+                payload: InlinePayload::TextCombine {
+                    elem_id: owner,
+                    root: tcy_id,
+                    children: run,
+                },
+            });
+            start = end;
+        }
     }
 
     fn resolve_line_height(&self, style: &ComputedStyle) -> f64 {
@@ -9955,7 +10024,11 @@ impl<'a> LayoutContext<'a> {
                         } else if self.style(elem_id).align_bottom {
                             geom.bottom - a.margin_height
                         } else {
-                            geom.baseline - a.baseline
+                            // 随所在行内盒的基线偏移一起移动。
+                            let owner = self.dom.node(elem_id).parent.unwrap_or(container_id);
+                            geom.baseline
+                                - self.inline_shift(owner, container_id, Some(geom))
+                                - a.baseline
                         };
                         self.shift_subtree_y(elem_id, y);
                         let owner = self.dom.node(elem_id).parent.unwrap_or(container_id);
@@ -11088,7 +11161,18 @@ impl<'a> LayoutContext<'a> {
         let saved_baseline =
             std::mem::replace(&mut self.vertical_alphabetic_baseline, alphabetic_baseline);
 
+        let pass_sides = vertical_pass_sides(container_style);
         while i < col_items.len() {
+            let single = (!col_items[i].is_plain_text()).then_some(i);
+            if let Some(si) = single {
+                cursor_y = self.vertical_inline_edges(
+                    &col_items[si],
+                    [pass_sides[0], 1],
+                    cursor_y,
+                    (text_x, box_w),
+                    inline_elem_bounds,
+                );
+            }
             match &col_items[i].payload {
                 InlinePayload::Text { .. } => {
                     let start = i;
@@ -11098,6 +11182,7 @@ impl<'a> LayoutContext<'a> {
                     cursor_y = self.place_vertical_text_slice(
                         col_items,
                         para,
+                        container_style,
                         start,
                         i,
                         text_x,
@@ -11158,16 +11243,23 @@ impl<'a> LayoutContext<'a> {
                     let r = self.box_rects[elem_id];
                     let margin = self.style(*elem_id).margin;
                     // central 主基线：原子盒以合成的中央基线（外边距盒中线）对齐，背景覆盖整个行盒。
+                    // 行的 central 基线距 over 侧（右）为 over 半行距 + 整数字体高的 central 升部
+                    // （`FontMetrics::IntAscentInternal`：`Height() - Height() / 2`），换算到左侧即
+                    // under 半行距 + `Height() / 2`（整数除法）。
                     // alphabetic 主基线：合成基线是外边距盒的 under 边（CSS Inline 3 §4.1），
                     // 侧转文字的 under 侧在 over 的对侧。
                     let desired_x = match alphabetic_baseline {
                         None => {
+                            // 原子盒的 over 侧伸展对齐中央基线：一般取外边距盒中线，行内表格取自身首行
+                            // 基线（见 `vertical_atomic_over`）。
                             let over = self.vertical_atomic_over(
                                 *elem_id,
                                 a.margin_width,
                                 container_style.writing_mode,
                             );
-                            col_x + line_height * 0.5 + over - a.margin_width + margin[3]
+                            col_x + half_leading + (font_box_width / 2.0).floor() + over
+                                - a.margin_width
+                                + margin[3]
                         }
                         Some(baseline) if over_is_right => baseline + margin[3],
                         Some(baseline) => baseline - a.margin_width + margin[3],
@@ -11180,6 +11272,15 @@ impl<'a> LayoutContext<'a> {
                     i += 1;
                 }
                 InlinePayload::ListMarker { .. } => i += 1,
+            }
+            if let Some(si) = single {
+                cursor_y = self.vertical_inline_edges(
+                    &col_items[si],
+                    [pass_sides[1], 0],
+                    cursor_y,
+                    (text_x, box_w),
+                    inline_elem_bounds,
+                );
             }
         }
         self.vertical_alphabetic_baseline = saved_baseline;
@@ -11225,6 +11326,7 @@ impl<'a> LayoutContext<'a> {
         &mut self,
         col_items: &[InlineItem],
         para: ParagraphContext<'_>,
+        root_style: &ComputedStyle,
         start: usize,
         end: usize,
         text_x: f64,
@@ -11240,12 +11342,15 @@ impl<'a> LayoutContext<'a> {
         let subruns = self.split_indexed_style_font_runs(col_items, &indices, true);
         let mut local_y = start_y;
         let mut prev_owner: Option<NodeId> = None;
+        let pass_sides = vertical_pass_sides(root_style);
 
         for sub in subruns {
             let style = self.style(sub.owner_elem).clone();
             let Some(font) = self.fonts.get(&sub.font_family) else {
                 continue;
             };
+            // 字号不同的行内盒：文字矩形按自身字体度量落在列主基线上。
+            let (text_x, box_w) = self.vertical_text_box(&style, root_style, text_x, box_w);
             let lang = self.dom.effective_lang(sub.owner_elem);
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
@@ -11301,10 +11406,11 @@ impl<'a> LayoutContext<'a> {
             }
             // 两端对齐时每个字素簇按（前置，后置）扩展重设笔位置；没有扩展时沿用连续累进。
             // 逐簇原点与下面的簇矩形循环同一累进：跨元素边界先按 LayoutUnit 向上取整，再加前置扩展。
+            // 行内盒的行内轴边缘（外边距、边框、内边距）同样打断连续累进。
             let justified = sub
                 .item_indices
                 .iter()
-                .any(|&li| justify_at(li) != (0.0, 0.0));
+                .any(|&li| justify_at(li) != (0.0, 0.0) || !col_items[li].edges.is_empty());
             let origins: Option<Vec<f64>> = justified.then(|| {
                 let mut origins = vec![0.0; col_items.len()];
                 let mut y = local_y;
@@ -11316,8 +11422,9 @@ impl<'a> LayoutContext<'a> {
                     }
                     owner = Some(elem);
                     let (before, after) = justify_at(li);
+                    y += col_items[li].edge_width(pass_sides[0]);
                     origins[li] = y + before;
-                    y += before + adv + after;
+                    y += before + adv + after + col_items[li].edge_width(pass_sides[1]);
                 }
                 origins
             });
@@ -11343,6 +11450,13 @@ impl<'a> LayoutContext<'a> {
                     ..
                 } = it.payload
                 {
+                    local_y = self.vertical_inline_edges(
+                        it,
+                        [pass_sides[0], 1],
+                        local_y,
+                        (text_x, box_w),
+                        inline_elem_bounds,
+                    );
                     let y0 = floor_layout_unit(local_y);
                     let y1 = ceil_layout_unit(local_y + adv);
                     let rect = Rect {
@@ -11359,6 +11473,13 @@ impl<'a> LayoutContext<'a> {
                         .insert((text_node_id, cluster_idx), local_y + adv);
                     record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
                     local_y += adv;
+                    local_y = self.vertical_inline_edges(
+                        it,
+                        [pass_sides[1], 0],
+                        local_y,
+                        (text_x, box_w),
+                        inline_elem_bounds,
+                    );
                 }
             }
         }
@@ -11644,7 +11765,12 @@ impl<'a> LayoutContext<'a> {
         cur_y: f64,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> f64 {
-        let InlinePayload::TextCombine { elem_id, children } = &item.payload else {
+        let InlinePayload::TextCombine {
+            elem_id,
+            root,
+            children,
+        } = &item.payload
+        else {
             return 0.0;
         };
         let style = self.style(*elem_id).clone();
@@ -11656,7 +11782,18 @@ impl<'a> LayoutContext<'a> {
             width: box_w,
             height: snap_layout_unit(em),
         };
-        record_inline_bound(inline_elem_bounds, *elem_id, tcy_rect);
+        // 从文本段的父元素到声明纵中横的元素，每层行内盒都包含这个组合盒。
+        let mut owner = *elem_id;
+        loop {
+            record_inline_bound(inline_elem_bounds, owner, tcy_rect);
+            if owner == *root {
+                break;
+            }
+            match self.dom.node(owner).parent {
+                Some(parent) => owner = parent,
+                None => break,
+            }
+        }
 
         if children.is_empty() {
             return em;
@@ -11664,15 +11801,6 @@ impl<'a> LayoutContext<'a> {
         let mut combined_text = String::new();
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(children.len());
         for ch in children {
-            // 继承纵中横的内嵌行内元素也生成同一个组合盒，不能只记录最外层。
-            let mut owner = ch.owner_elem;
-            while owner != *elem_id {
-                record_inline_bound(inline_elem_bounds, owner, tcy_rect);
-                let Some(parent) = self.dom.node(owner).parent else {
-                    break;
-                };
-                owner = parent;
-            }
             let s = combined_text.len();
             combined_text.push_str(&ch.shaped_text);
             let e = combined_text.len();

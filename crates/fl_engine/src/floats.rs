@@ -150,6 +150,11 @@ impl LayoutContext<'_> {
         let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
         let natural = match self.resolve_length_raw(s.width, Some(width)) {
             Some(v) => Self::to_content_size(v, hp, s.box_sizing),
+            // 正交竖排浮动（Blink `ComputeMinMaxSizes` 对正交子盒先排版取块尺寸）：
+            // 收缩适应宽度就是它按自身书写模式排版后的块尺寸。
+            None if self.is_orthogonal_vertical_auto_width(id) => {
+                (self.measure_orthogonal_block(id).width - hp).max(0.0)
+            }
             None => {
                 let (min, max) = self.intrinsic_widths(id);
                 (width - ml - mr - hp).max(min).min(max)
