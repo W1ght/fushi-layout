@@ -248,15 +248,6 @@ impl VectorRun {
     }
 }
 
-fn legacy_rect(r: &crate::export::LegacyRect) -> Rect {
-    Rect {
-        x: r.x,
-        y: r.y,
-        width: r.width,
-        height: r.height,
-    }
-}
-
 fn contains(outer: &Rect, r: &Rect) -> bool {
     r.x >= outer.x
         && r.y >= outer.y
@@ -570,9 +561,9 @@ impl Scene {
         for item in &child.legacy {
             match item {
                 DisplayItem::FillRect { rect, color } => {
-                    if let Some(r) = clipped(&axis_rect(m, &legacy_rect(rect)), clip) {
+                    if let Some(r) = clipped(&axis_rect(m, rect), clip) {
                         self.legacy.push(DisplayItem::FillRect {
-                            rect: r.into(),
+                            rect: r,
                             color: *color,
                         });
                     }
@@ -582,11 +573,11 @@ impl Scene {
                     widths,
                     color,
                 } => {
-                    let r = axis_rect(m, &legacy_rect(rect));
+                    let r = axis_rect(m, rect);
                     let [t, right, b, l] = axis_widths(m, *widths);
                     if contains(clip, &r) {
                         self.legacy.push(DisplayItem::BorderRect {
-                            rect: r.into(),
+                            rect: r,
                             widths: [t, right, b, l],
                             color: *color,
                         });
@@ -607,7 +598,7 @@ impl Scene {
                         };
                         if let Some(part) = intersect(&band, clip) {
                             self.legacy.push(DisplayItem::FillRect {
-                                rect: part.into(),
+                                rect: part,
                                 color: *color,
                             });
                         }
@@ -787,7 +778,7 @@ mod tests {
                 DisplayItem::FillRect {
                     rect,
                     color: [160, 176, 192, 255],
-                } => Some(legacy_rect(rect)),
+                } => Some(*rect),
                 _ => None,
             })
             .collect();

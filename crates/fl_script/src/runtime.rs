@@ -3603,12 +3603,14 @@ fn native_post_message<'js>(
         return Ok(Value::new_undefined(ctx.clone()));
     };
     let deliver = match parse_target_origin(&target_origin, source_origin) {
-        Err(()) => return js_string(
-            ctx,
-            &format!(
+        Err(()) => {
+            return js_string(
+                ctx,
+                &format!(
                 "SyntaxError:Invalid target origin '{target_origin}' in a call to 'postMessage'."
             ),
-        ),
+            )
+        }
         Ok(TargetOrigin::Any) => true,
         Ok(TargetOrigin::Is(origin)) => origin == destination,
         Ok(TargetOrigin::Foreign) => false,
