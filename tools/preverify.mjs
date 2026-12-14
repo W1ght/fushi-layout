@@ -9,7 +9,7 @@
 //   cargo 道：fmt → clippy（Windows 再加 windows-skia feature）→ cargo test → 覆盖 / ratchet 守卫
 //             → release 构建 → 确定性转储（改了引擎才跑）→ Windows 像素基准（--pixel）
 //   node 道：内置第三方 crate 守卫、第三方许可声明、锁定字体、全部 .mjs 语法检查、仓库内 Node 单测（不含真浏览器测试）
-//   （墙钟敏感的步骤——两侧确定性转储与 fl_script release 测试——互斥执行，避免 CPU 超额订阅触发引擎墙钟上限）
+//   （墙钟敏感的步骤——两侧的 cargo test 与确定性转储——互斥执行，编译仍并行，避免 CPU 超额订阅触发引擎脚本墙钟上限）
 //   wsl 道（仅 Windows，检测到装了 cargo 与 node 的 WSL 发行版时）：同一份工作区在 Linux 下跑 cargo test 与确定性转储，
 //             最后与 Windows 的转储逐文件比对 SHA-256（不一致即红，并逐字节列出首处差异）。
 //
@@ -130,7 +130,10 @@ let stepSeq = 0;
 
 class StepFailed extends Error {}
 
-/** 墙钟敏感的阶段（引擎脚本墙钟上限、fl_script 墙钟测试）串行执行：与另一道的重负载同时跑时会被 CPU 超额订阅拖过上限。 */
+/**
+ * 墙钟敏感的阶段串行执行：引擎词典脚本有墙钟上限（fl_engine 的 scripted 测试、确定性转储里的 script-clock 用例），
+ * fl_script 有墙钟测试；与另一道的重负载同时跑时会被 CPU 超额订阅拖过上限。编译（--no-run）不持锁，仍并行。
+ */
 let timingLock = Promise.resolve();
 /**
  * @template T @param {() => Promise<T>} fn @returns {Promise<T>}
@@ -238,12 +241,16 @@ async function attempt(body, logFile, append) {
  * @returns {Promise<{ code: number, note?: string }>}
  */
 async function attemptWithRetries(lane, name, body, logFile, retries) {
-  let result = await attempt(body, logFile, false);
-  for (let n = 1; n <= retries && result.code !== 0 && !aborted && NETWORK_ERROR.test(tail(logFile, 80)); n++) {
-    console.log(`[${lane}] ↻ ${name}：疑似网络抖动，第 ${n} 次重试`);
-    result = await attempt(body, logFile, true);
-  }
-  return result;
+  // 重试必须等上一次结束、看过它的日志才决定，天然串行，所以写成递归而不是并行：
+  // 第 n 次失败且像网络抖动、还有重试次数时才进行第 n + 1 次。
+  /** @param {number} n 已重试次数 @param {boolean} append @returns {Promise<{ code: number, note?: string }>} */
+  const run = async (n, append) => {
+    const result = await attempt(body, logFile, append);
+    if (result.code === 0 || aborted || n >= retries || !NETWORK_ERROR.test(tail(logFile, 80))) return result;
+    console.log(`[${lane}] ↻ ${name}：疑似网络抖动，第 ${n + 1} 次重试`);
+    return run(n + 1, true);
+  };
+  return run(0, false);
 }
 
 /**
@@ -435,7 +442,9 @@ async function cargoChecks(opt, debugDone) {
     await step(L, 'clippy（windows-skia）', ({ run }) =>
       run('cargo', ['clippy', '--locked', '--all-targets', '--features', 'fl_engine/windows-skia', '--', '-D', 'warnings']), { retries: 2 });
   } else skip(L, 'clippy（windows-skia）', '仅 Windows');
-  await step(L, 'cargo test --locked（除 fl_script，debug）', ({ run }) => run('cargo', ['test', '--locked', '--workspace', '--exclude', 'fl_script']));
+  await step(L, 'cargo test --locked（除 fl_script，debug）', async ({ run }) =>
+    (await run('cargo', ['test', '--locked', '--workspace', '--exclude', 'fl_script', '--no-run'])) ||
+    withTimingLock(() => run('cargo', ['test', '--locked', '--workspace', '--exclude', 'fl_script'])));
   await step(L, 'cargo test --locked --release -p fl_script（墙钟测试）', async ({ run }) =>
     (await run('cargo', ['test', '--locked', '--release', '-p', 'fl_script', '--no-run'])) ||
     withTimingLock(() => run('cargo', ['test', '--locked', '--release', '-p', 'fl_script'])));
@@ -566,7 +575,9 @@ async function wslLane(opt, det, distro, fontsReady) {
 
   await fontsReady;
   await step(L, `同步工作区到 WSL（${distro}:${work}/src）`, ({ log }) => syncToWsl(distro, work, log));
-  await step(L, 'Linux cargo test --locked（除 fl_script，debug）', ({ run }) => sh(run, 'cargo test --locked --workspace --exclude fl_script'));
+  await step(L, 'Linux cargo test --locked（除 fl_script，debug）', async ({ run }) =>
+    (await sh(run, 'cargo test --locked --workspace --exclude fl_script --no-run')) ||
+    withTimingLock(() => sh(run, 'cargo test --locked --workspace --exclude fl_script')));
   await step(L, 'Linux cargo test --locked --release -p fl_script', async ({ run }) =>
     (await sh(run, 'cargo test --locked --release -p fl_script --no-run')) ||
     withTimingLock(() => sh(run, 'cargo test --locked --release -p fl_script')));
