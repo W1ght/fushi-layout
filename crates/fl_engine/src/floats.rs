@@ -21,8 +21,9 @@ use super::{
     rejoin_cluster_fragments, trim_trailing_spaces, BlockResult, CollapsedMark, InlineItem,
     LayoutContext, LineInfo, NodeId,
 };
-use crate::style::FloatSide;
+use crate::style::{ComputedStyle, FloatSide};
 use crate::text::floor_layout_unit;
+use std::collections::HashMap;
 
 const EPS: f64 = 1e-9;
 /// 断行与逐行区间互相依赖（行高决定下一行的位置），迭代到不动点的最大轮数。
@@ -528,7 +529,8 @@ impl LayoutContext<'_> {
     /// `anchors` 是行内内容中间的浮动（Blink 的 `InlineItem::kFloating`），按文档顺序给出
     /// 浮动与它之前的行内项数。每一轮都撤销上一轮放下的这些浮动，再逐行重新放置：
     /// - 行内项之前的浮动是前导浮动，在首行之前放在 `origin_y`（Blink `PositionLeadingFloats`）；
-    /// - 其余浮动属于它所在的行（恰在行界上的属于下一行，与断行回退到浮动之前一致）。
+    /// - 其余浮动属于它所在的行。恰在行尾的浮动也属于本行：断行器在本行内容之后、下一段
+    ///   内容溢出之前先遇到它（Blink `HandleFloat` 在断行前处理），只有强制换行之后的才属于下一行。
     ///   本行已有内容宽度加上浮动外边距盒宽度放得进本行区间、本行还没有推迟的浮动、且规则 5
     ///   与 `clear` 都不会把它推到行顶之下时，放在本行顶边，并按放下后的区间收窄本行
     ///   （Blink `LineBreaker::HandleFloat` + `UpdateLineOpportunity`）；否则推迟到本行之后，
@@ -586,6 +588,7 @@ impl LayoutContext<'_> {
                 after_sibling,
                 &slots,
             );
+            let first_ends = self.first_segment_ends(container, items, text, &style, false);
             // 撤销上一轮放下的段内浮动，按本轮的行重新放置。
             if anchors.len() > leading {
                 self.restore_flow(start);
@@ -604,15 +607,15 @@ impl LayoutContext<'_> {
                 let top = geoms[i].top - old_skip + shift;
                 let height = geoms[i].bottom - geoms[i].top;
                 let indent = super::line_indent(&style, max_width, i == 0);
-                let used =
-                    self.line_content_width(items, line.range.start, line.range.end) + indent;
+                let first_end = first_segment_end(&first_ends, line);
+                let used = self.line_content_width(items, line.range.start, first_end) + indent;
                 let mut slot = self
                     .exclusions
                     .line_slot(top, height, left, right, Some(used));
                 let line_top = top + slot.skip;
                 let is_last = i + 1 == lines.len();
                 let mut deferred = Vec::new();
-                while a < anchors.len() && (anchors[a].1 < line.range.end || is_last) {
+                while a < anchors.len() && anchor_on_line(anchors[a].1, line, items, is_last) {
                     let (f, k) = anchors[a];
                     a += 1;
                     let k = k.clamp(line.range.start, line.range.end);
@@ -674,6 +677,26 @@ impl LayoutContext<'_> {
         (result, slots)
     }
 
+    /// 从每个断点起的第一个不可断段的终点（按 0 宽、min-content 规则断行），键为段起点。
+    ///
+    /// 被浮动压窄的行区间只要放得下行首这一段，Blink 就在窄区间里断行；连这一段都放不下
+    /// （`LineInfo::HasOverflow`）才移到下一个排除机会（`InlineLayoutAlgorithm::Layout`
+    /// 逐个尝试 `LayoutOpportunity`）。因此判断「放不放得下」看的是行首这一段，而不是上一轮
+    /// 按别的宽度断出来的整行内容。
+    pub(super) fn first_segment_ends(
+        &self,
+        container: NodeId,
+        items: &[InlineItem],
+        text: &str,
+        style: &ComputedStyle,
+        vertical: bool,
+    ) -> HashMap<usize, usize> {
+        self.compute_line_breaks(container, items, text, style, 0., vertical, true)
+            .into_iter()
+            .map(|l| (l.range.start, l.range.end))
+            .collect()
+    }
+
     /// 行内项 [start, end) 去掉行尾可折叠空格后的行内尺寸（Blink `LineBreaker::position_`
     /// 扣除 `TrailingCollapsibleSpaceWidth`）。
     fn line_content_width(&self, items: &[InlineItem], start: usize, end: usize) -> f64 {
@@ -702,6 +725,26 @@ impl LayoutContext<'_> {
         }
         slots
     }
+}
+
+/// 行 `line` 的行首不可断段的终点（见 `first_segment_ends`）；行首不是 min-content 断点时
+/// （如 `overflow-wrap: break-word` 在词内断开）退回整行。
+pub(super) fn first_segment_end(first_ends: &HashMap<usize, usize>, line: &LineInfo) -> usize {
+    first_ends
+        .get(&line.range.start)
+        .map_or(line.range.end, |&e| e.min(line.range.end))
+}
+
+/// 锚点 `k`（浮动之前的行内项数）是否属于行 `line`：在行内，或恰在行尾且本行不是强制换行
+/// 结束的（见 `break_lines_around_floats`）；末行收下其后全部锚点。
+pub(super) fn anchor_on_line(
+    k: usize,
+    line: &LineInfo,
+    items: &[InlineItem],
+    is_last: bool,
+) -> bool {
+    let (start, end) = (line.range.start, line.range.end);
+    k < end || is_last || (k == end && end > start && !items[end - 1].is_forced_break())
 }
 
 /// 分栏长条上越过栏界 `boundary` 的第一行的顶边：这一行是下一栏的首行，断在其前的

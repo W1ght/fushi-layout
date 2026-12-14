@@ -12,7 +12,7 @@
 //! 块级浮动、`clear`、行内浮动与列（竖排的行盒）的逐列可用高度都在这里处理；
 //! 列宽的逐列区间与横排一样经由 `line_width_at` 交给断行。
 
-use super::floats::{ExclusionSpace, LineSlot};
+use super::floats::{anchor_on_line, first_segment_end, ExclusionSpace, LineSlot};
 use super::{line_indent, rejoin_cluster_fragments, trim_trailing_spaces};
 use super::{ComputedStyle, InlineItem, InlinePayload, LayoutContext, LengthOrAuto, LineInfo};
 use crate::dom::NodeId;
@@ -179,6 +179,7 @@ impl LayoutContext<'_> {
                 self.compute_line_breaks(container, items, text, style, max_height, true, false);
             self.line_slots = None;
             let widths = column_width(self, &lines);
+            let first_ends = self.first_segment_ends(container, items, text, style, true);
             if anchors.len() > leading {
                 // 撤销上一轮放下的段内浮动，按本轮的列重新放置。
                 self.restore_flow(start);
@@ -195,15 +196,15 @@ impl LayoutContext<'_> {
                 let (gap, width) = widths.get(i).copied().unwrap_or((0., default_width));
                 b += gap;
                 let indent = line_indent(style, max_height, i == 0);
-                let used =
-                    self.column_content_height(items, line.range.start, line.range.end) + indent;
+                let first_end = first_segment_end(&first_ends, line);
+                let used = self.column_content_height(items, line.range.start, first_end) + indent;
                 let mut slot =
                     self.vertical_exclusions
                         .line_slot(b, width, 0., max_height, Some(used));
                 let col_b = b + slot.skip;
                 let is_last = i + 1 == lines.len();
                 let mut deferred = Vec::new();
-                while a < anchors.len() && (anchors[a].1 < line.range.end || is_last) {
+                while a < anchors.len() && anchor_on_line(anchors[a].1, line, items, is_last) {
                     let (f, k) = anchors[a];
                     a += 1;
                     let k = k.clamp(line.range.start, line.range.end);
