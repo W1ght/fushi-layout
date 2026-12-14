@@ -10500,7 +10500,7 @@ impl<'a> LayoutContext<'a> {
                             VerticalFragment {
                                 center_x,
                                 top: pen_min,
-                                bottom: pen_max,
+                                bottom: vertical_fragment_end(pen_min, pen_max),
                                 glyphs: std::mem::take(&mut abs_glyphs),
                                 sizes: std::mem::take(&mut abs_sizes),
                                 chars: std::mem::take(&mut ink_chars),
@@ -10576,7 +10576,7 @@ impl<'a> LayoutContext<'a> {
             VerticalFragment {
                 center_x,
                 top: pen_min,
-                bottom: pen_max,
+                bottom: vertical_fragment_end(pen_min, pen_max),
                 glyphs: abs_glyphs,
                 sizes: abs_sizes,
                 chars: ink_chars,
@@ -11095,6 +11095,13 @@ fn neutral_clusters_preserve_script_and_leading_joiner() {
     // 行首 ZWJ 属于 Inherited，跳过后由其后的字母决定文字系统。
     assert!(crosses_script_boundary(&item("A "), &item("\u{200d}ب")));
     assert!(!crosses_script_boundary(&item("\u{200d}"), &item("ب")));
+}
+
+/// 竖排文字片段在行内方向的末端：与横排一样，片段的行内尺寸是 LayoutUnit 上取整后的
+/// 整形宽度（Blink `ShapeResult::SnappedWidth`，见横排片段末端的 `ceil_layout_unit`），
+/// 装饰线沿片段的行内尺寸延伸，不取字形前进量的原始和。
+fn vertical_fragment_end(top: f64, bottom: f64) -> f64 {
+    top + ceil_layout_unit(bottom - top)
 }
 
 /// 竖排字形片段：同一绘制归属的字形、各字形的首字符与装饰覆盖的行内范围。
