@@ -1651,6 +1651,12 @@ impl LayoutContext<'_> {
             let (align, safe) = self.flex_cross_align(style, it, la[cs] || la[ce]);
             aligns.push((align, safe));
             let (min_i, max_i) = self.vflex_inline_intrinsic(id, it);
+            // aspect-ratio：`row` 的主轴是项目行内轴（物理高度），块尺寸（宽度）确定或单行拉伸时
+            // 内容尺寸取比例换算值（同横排行方向的 `flex_item_intrinsic`）。
+            let ratio_main = match it.kind {
+                FlexItemKind::Element(c) if !is_column => self.aspect_flex_item_intrinsic(id, c),
+                _ => None,
+            };
             let s = match it.kind {
                 FlexItemKind::Element(c) => Some(self.style(c).clone()),
                 FlexItemKind::Anonymous(_) => None,
@@ -1666,11 +1672,20 @@ impl LayoutContext<'_> {
             if is_column {
                 // 交叉轴是行内轴（物理高度）。
                 let avail = (inline_size - lm[0] - lm[1] - vp).max(0.0);
-                let raw = specified_h.unwrap_or(if !multi && align == CrossAlign::Stretch {
-                    avail
-                } else {
-                    max_i.min(avail.max(min_i))
-                });
+                let raw = match specified_h {
+                    Some(h) => h,
+                    None if !multi && align == CrossAlign::Stretch => avail,
+                    // aspect-ratio：不拉伸时由确定宽度反推高度，并受转移的 min/max 约束。
+                    None => match (&it.kind, &s) {
+                        (FlexItemKind::Element(c), Some(st)) => self.aspect_auto_inline_size(
+                            *c,
+                            st,
+                            InlineSpace::fit_content(inline_size),
+                        ),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| max_i.min(avail.max(min_i))),
+                };
                 let h = s.as_ref().map_or(raw, |s| {
                     self.clamp_content_height(raw, s, Some(inline_size), vp)
                 });
@@ -1708,7 +1723,16 @@ impl LayoutContext<'_> {
                                 )
                                 .unwrap_or(0.0),
                         };
-                        it.base = self.flex_base_size(s, s.width, explicit_block, hp, natural);
+                        // 比例盒的内容基准尺寸是由交叉尺寸（高度）换算的宽度，不含内容撑宽。
+                        let c = match it.kind {
+                            FlexItemKind::Element(c) => Some(c),
+                            FlexItemKind::Anonymous(_) => None,
+                        };
+                        let content_based = c
+                            .and_then(|c| self.aspect_block_from_inline(c, s, h))
+                            .unwrap_or(natural);
+                        it.base =
+                            self.flex_base_size(s, s.width, explicit_block, hp, content_based);
                         it.min_main = min_w.max(0.0);
                         it.max_main = max_w;
                         it.grow = s.flex_grow;
@@ -1738,7 +1762,12 @@ impl LayoutContext<'_> {
                             .unwrap_or(f64::INFINITY);
                         let min_h = match s.min_height {
                             MinSize::Auto if s.overflow_scroll_or_clip => 0.0,
-                            MinSize::Auto => specified_h.map_or(min_i, |h| h.min(min_i)).min(max_h),
+                            MinSize::Auto => {
+                                let suggestion = ratio_main.map_or(min_i, |r| r.0);
+                                specified_h
+                                    .map_or(suggestion, |h| h.min(suggestion))
+                                    .min(max_h)
+                            }
                             other => self
                                 .resolve_min_size_content(
                                     other,
@@ -1749,7 +1778,8 @@ impl LayoutContext<'_> {
                                 )
                                 .unwrap_or(0.0),
                         };
-                        it.base = self.flex_base_size(s, s.height, Some(inline_size), vp, max_i);
+                        let content = ratio_main.map_or(max_i, |r| r.1);
+                        it.base = self.flex_base_size(s, s.height, Some(inline_size), vp, content);
                         it.min_main = min_h.max(0.0);
                         it.max_main = max_h;
                         it.grow = s.flex_grow;

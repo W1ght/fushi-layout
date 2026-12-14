@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aspect-ratio：竖排弹性项目与网格项目按逻辑轴换算（行内轴为高度、块轴为宽度）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; }
+.c { border: 1px solid #456; margin: 0 6px 6px 0; }
+.rl { writing-mode: vertical-rl; } .lr { writing-mode: vertical-lr; } .srl { writing-mode: sideways-rl; }
+.f { display: flex; height: 200px; }
+.g { display: grid; }
+.i { background: #cde; } .j { background: #edc; }
+</style>
+</head>
+<body>
+<!-- row：主轴是行内轴（高度）。块尺寸（宽度）确定时弹性基准尺寸取比例换算的高度 40 * 2 = 80。 -->
+<div class="c f rl"><div class="i" style="width: 40px; aspect-ratio: 1 / 2"></div><div class="j">tail</div></div>
+<!-- row、单行、容器宽度确定且 stretch：按拉伸后的宽度 60 换算基准尺寸 120。 -->
+<div class="c f lr" style="width: 60px"><div class="i" style="aspect-ratio: 1 / 2"></div><div class="j">tail</div></div>
+<!-- 自动最小尺寸：比例高度 80 是内容尺寸建议，空间不足时不再收缩到它以下；min-height: 0 取消。 -->
+<div class="c f rl" style="height: 60px; align-items: flex-start"><div class="i" style="width: 20px; aspect-ratio: 1 / 4"></div><div class="j" style="height: 40px; flex-shrink: 0"></div></div>
+<div class="c f srl" style="height: 60px; align-items: flex-start"><div class="i" style="width: 20px; aspect-ratio: 1 / 4; min-height: 0"></div><div class="j" style="height: 40px; flex-shrink: 0"></div></div>
+<!-- 拉伸后的比例高度被 max-height 夹住；border-box 的比例作用于边框盒。 -->
+<div class="c f rl" style="width: 50px"><div class="i" style="aspect-ratio: 1 / 2; max-height: 80px"></div><div class="j" style="width: 30px; aspect-ratio: 1 / 2; padding: 3px; box-sizing: border-box"></div></div>
+<!-- column：交叉轴是行内轴。高度确定且不拉伸时宽度取比例值；拉伸时由拉伸后的高度换算宽度。 -->
+<div class="c f lr" style="flex-direction: column; align-items: flex-start"><div class="i" style="height: 50px; aspect-ratio: 2"></div><div class="j" style="width: 20px; aspect-ratio: 1 / 2; max-height: 30px"></div></div>
+<div class="c f rl" style="flex-direction: column; width: 60px"><div class="i" style="aspect-ratio: 1 / 2"></div><div class="j" style="width: 40px; flex-shrink: 0"></div></div>
+<!-- 网格：列轨道是行内轴。宽高都 auto 时高度拉伸到列，宽度由比例换算。 -->
+<div class="c g rl" style="grid-template-columns: 60px 80px 1fr; height: 220px"><div class="i" style="aspect-ratio: 2"></div><div class="j" style="aspect-ratio: 1 / 2"></div><div class="i"></div></div>
+<!-- 网格：宽度确定时 auto 列取比例换算的高度 60。 -->
+<div class="c g lr" style="grid-template-columns: auto 1fr; height: 200px"><div class="i" style="width: 20px; aspect-ratio: 1 / 3"></div><div class="j"></div></div>
+<!-- 网格：align-self: stretch 显式拉伸块尺寸（宽度 50），高度由比例换算为 25；
+     justify-self: start 时 normal 的块轴隐式拉伸到确定的行轨道，同样由比例换算高度。 -->
+<div class="c g rl" style="grid-template-columns: 60px 80px; grid-template-rows: 50px 30px"><div class="i" style="aspect-ratio: 2; align-self: stretch"></div><div class="j" style="aspect-ratio: 1 / 2; justify-self: stretch"></div><div class="i" style="aspect-ratio: 2; justify-self: start">ab</div><div class="j" style="aspect-ratio: 1 / 2; align-self: start">ab</div></div>
+<!-- 网格：块轴 max-width 经比例转移为行内轴上限，行内轴 min-height 转移为块轴下限。 -->
+<div class="c g srl" style="grid-template-columns: 60px 80px; grid-template-rows: 50px"><div class="i" style="aspect-ratio: 2; max-width: 20px"></div><div class="j" style="aspect-ratio: 1 / 2; min-height: 100px"></div></div>
+<!-- 横排网格同一机制：justify-self: start、行轨道确定时块尺寸隐式拉伸，宽度由比例换算。 -->
+<div class="c g" style="grid-template-columns: 50px 30px; grid-template-rows: 60px 80px"><div class="i" style="aspect-ratio: 1 / 2; align-self: start">ab</div><div class="j" style="aspect-ratio: 2; justify-self: start">ab</div><div class="i" style="aspect-ratio: 2; align-self: stretch"></div></div>
+<!-- 正交：横排弹性 / 网格 / 竖排块流里的正交比例项目，块尺寸由确定或拉伸后的行内尺寸换算。 -->
+<div class="c" style="display: flex; height: 100px"><div class="i rl" style="aspect-ratio: 2"></div><div class="j lr" style="height: 30px; aspect-ratio: 2"></div></div>
+<div class="c g" style="grid-template-columns: 60px 80px"><div class="i rl" style="width: 40px; aspect-ratio: 1 / 2"></div><div class="j lr" style="height: 30px; aspect-ratio: 2"></div></div>
+<div class="c rl" style="height: 150px"><div class="i" style="writing-mode: horizontal-tb; height: 30px; aspect-ratio: 2"></div><div class="j" style="writing-mode: horizontal-tb; aspect-ratio: 2"></div></div>
+</body>
+</html>

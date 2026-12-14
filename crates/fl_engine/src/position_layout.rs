@@ -299,23 +299,54 @@ impl LayoutContext<'_> {
         // 绝对定位表格的 auto 尺寸仍按表格内在尺寸求解，不因双侧偏移而拉伸。
         let table = s.table.role == crate::style::TableRole::Table;
         let replaced = crate::images::is_replaced(self.dom.tag_name(id));
-        let width = self
-            .resolve_length_raw(s.width, Some(cb.width))
-            .map(|w| Self::to_content_size(w, hp, s.box_sizing))
+        // 尺寸按元素自身书写模式的逻辑轴求解（Blink `ComputeOofInlineDimensions` /
+        // `ComputeOofBlockDimensions` 在子盒书写模式下进行）：竖排的行内轴是物理竖直方向，
+        // 行内偏移是 top / bottom，块偏移是 left / right。
+        let vertical = s.writing_mode.is_vertical();
+        let (i_cb, b_cb) = if vertical {
+            (cb.height, cb.width)
+        } else {
+            (cb.width, cb.height)
+        };
+        let ((i0, i1), (b0, b1)) = if vertical {
+            ((t, b), (l, r))
+        } else {
+            ((l, r), (t, b))
+        };
+        let (i_m, b_m) = if vertical {
+            (mt + mb, ml + mr)
+        } else {
+            (ml + mr, mt + mb)
+        };
+        let (i_pb, b_pb) = if vertical { (vp, hp) } else { (hp, vp) };
+        let (i_len, b_len) = if vertical {
+            (s.height, s.width)
+        } else {
+            (s.width, s.height)
+        };
+        let both_inline = i0.is_some() && i1.is_some();
+        let inline = self
+            .resolve_length_raw(i_len, Some(i_cb))
+            .map(|v| Self::to_content_size(v, i_pb, s.box_sizing))
             .or_else(|| {
                 if replaced {
                     return None;
                 }
-                if s.width_max_content {
+                if !vertical && s.width_max_content {
                     return Some(self.intrinsic_widths(id).1);
                 }
-                let avail = (cb.width - ml - mr - hp - l.unwrap_or(0.) - r.unwrap_or(0.)).max(0.);
+                let avail = (i_cb - i_m - i_pb - i0.unwrap_or(0.) - i1.unwrap_or(0.)).max(0.);
                 // aspect-ratio（Blink ComputeOofInlineDimensions）：块尺寸确定时按 fit-content 取比例
-                // 换算值；上下偏移都给定时，单侧行内偏移的 fit-content 以拉伸后的高度换算。
-                let inset_block = match (t, b, s.height) {
-                    (Some(t), Some(b), crate::style::LengthOrAuto::Auto) => {
-                        let border = (cb.height - t - b - mt - mb).max(vp);
-                        Some(self.clamp_content_height(border - vp, &s, Some(cb.height), vp) + vp)
+                // 换算值；块轴两侧偏移都给定时，单侧行内偏移的 fit-content 以拉伸后的块尺寸换算。
+                let inset_block = match (b0, b1, b_len) {
+                    (Some(b0), Some(b1), crate::style::LengthOrAuto::Auto) => {
+                        let border = (b_cb - b0 - b1 - b_m).max(b_pb);
+                        let content = if vertical {
+                            self.clamp_content_width(border - b_pb, &s, cb.width, b_pb)
+                        } else {
+                            self.clamp_content_height(border - b_pb, &s, Some(cb.height), b_pb)
+                        };
+                        Some(content + b_pb)
                     }
                     _ => None,
                 };
@@ -328,40 +359,45 @@ impl LayoutContext<'_> {
                     }
                 };
                 let space = InlineSpace {
-                    containing: Some(cb.width),
-                    available: cb.width - l.unwrap_or(0.) - r.unwrap_or(0.),
-                    inline: inset_auto(!table && l.is_some() && r.is_some()),
+                    containing: Some(i_cb),
+                    available: i_cb - i0.unwrap_or(0.) - i1.unwrap_or(0.),
+                    inline: inset_auto(!table && both_inline),
                     block: inset_auto(inset_block.is_some()),
                     stretched_block: inset_block,
                     out_of_flow: true,
                 };
-                if let Some(w) = self.aspect_auto_width(id, &s, space) {
-                    return Some(w);
+                if let Some(v) = self.aspect_auto_inline_size(id, &s, space) {
+                    return Some(v);
                 }
-                if !table && l.is_some() && r.is_some() {
+                if !table && both_inline {
                     return Some(avail);
                 }
-                if s.writing_mode != WritingMode::HorizontalTb {
+                // 竖排的 fit-content 行内尺寸由竖排排版自行求取。
+                if vertical {
                     return None;
                 }
                 let (mn, mx) = self.intrinsic_widths(id);
                 Some(mx.min(mn.max(avail)))
             });
-        let height = self
-            .resolve_length_raw(s.height, Some(cb.height))
-            .map(|h| Self::to_content_size(h, vp, s.box_sizing))
+        let block = self
+            .resolve_length_raw(b_len, Some(b_cb))
+            .map(|v| Self::to_content_size(v, b_pb, s.box_sizing))
             .or_else(|| {
-                // 有比例的盒在 height: auto 时由宽度换算，不随上下偏移拉伸。
-                // 竖排盒的高度是行内轴，照常拉伸。
-                if replaced
-                    || table
-                    || (self.aspect_applies(id, &s) && !s.writing_mode.is_vertical())
-                {
+                if vertical && !replaced && s.width_max_content {
+                    return Some(self.intrinsic_widths(id).1);
+                }
+                // 有比例的盒在块尺寸 auto 时由行内尺寸换算，不随块轴两侧偏移拉伸。
+                if replaced || table || self.aspect_applies(id, &s) {
                     None
                 } else {
-                    Some((cb.height - mt - mb - vp - t? - b?).max(0.))
+                    Some((b_cb - b_m - b_pb - b0? - b1?).max(0.))
                 }
             });
+        let (width, height) = if vertical {
+            (block, inline)
+        } else {
+            (inline, block)
+        };
         if let Some(w) = width {
             self.width_override
                 .insert(id, self.clamp_content_width(w, &s, cb.width, hp));

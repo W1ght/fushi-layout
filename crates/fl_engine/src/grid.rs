@@ -357,6 +357,20 @@ fn stretches(a: ContentAlign) -> bool {
 }
 
 /// 自身对齐在区域内的物理偏移（从区域的物理起边量起）。`reversed` 表示逻辑起点在物理终边。
+/// 竖排网格项目在区域内沿行内轴（物理竖直）的外边距盒偏移：auto 外边距优先，否则按
+/// `justify-self` 对齐。`ma` 是物理四边的 auto 外边距，`free` 是区域内的剩余空间。
+fn vertical_inline_offset(ma: [bool; 4], align: AlignItems, free: f64, rtl: bool) -> f64 {
+    if ma[0] && ma[2] {
+        free.max(0.) / 2.
+    } else if ma[0] {
+        free.max(0.)
+    } else if ma[2] {
+        0.
+    } else {
+        self_offset(align, free, rtl, false)
+    }
+}
+
 fn self_offset(align: AlignItems, free: f64, reversed: bool, physical_lr: bool) -> f64 {
     // left / right 只在物理水平轴上有意义，其余轴按 start 处理。
     match align {
@@ -1042,27 +1056,139 @@ impl LayoutContext<'_> {
             && self.aspect_applies(c, cs)
     }
 
+    /// 网格项目行内轴的自动尺寸行为（Blink `AxisEdgeFromItemPosition`）：行内轴有 auto 外边距时
+    /// fit-content，否则按 `justify-self` 解析（见 [`AutoSize::from_alignment`]）。`ma` 是物理四边
+    /// 的 auto 外边距，`vertical` 表示网格（与项目同向）的行内轴是物理竖直方向。
+    fn grid_item_inline_auto(
+        &self,
+        container: &ComputedStyle,
+        item: &FlexItem,
+        ma: [bool; 4],
+        vertical: bool,
+    ) -> AutoSize {
+        let auto_margin = if vertical {
+            ma[0] || ma[2]
+        } else {
+            ma[1] || ma[3]
+        };
+        if auto_margin {
+            AutoSize::FitContent
+        } else {
+            AutoSize::from_alignment(self.grid_self_align(container, item, true), false)
+        }
+    }
+
+    /// 网格区域块尺寸确定后，块轴拉伸决定块尺寸、进而经比例决定行内尺寸的项目：返回块轴自动尺寸
+    /// 行为与拉伸后的边框盒块尺寸。项目与网格同向、块尺寸 auto、块轴无 auto 外边距，且
+    /// （Blink `ComputeInlineSizeForFragmentInternal` / `ComputeReplacedSize`，CfT 158 实测）：
+    /// - 非替换比例项目：行内尺寸 auto；块轴显式 `stretch`，或块轴 `normal`（隐式拉伸）而行内轴
+    ///   fit-content；
+    /// - 替换元素：块轴显式 `stretch`（`normal` 对替换元素是 fit-content），块尺寸固定为拉伸值。
+    ///
+    /// `area_block` 是网格区域的块尺寸。
+    fn grid_item_ratio_block(
+        &self,
+        container: &ComputedStyle,
+        item: &FlexItem,
+        area_block: f64,
+    ) -> Option<(AutoSize, f64)> {
+        let FlexItemKind::Element(c) = item.kind else {
+            return None;
+        };
+        let vertical = container.writing_mode.is_vertical();
+        let cs = self.style(c);
+        let replaced = crate::images::is_replaced(self.dom.tag_name(c));
+        let (inline_len, block_len) = if vertical {
+            (cs.height, cs.width)
+        } else {
+            (cs.width, cs.height)
+        };
+        if cs.writing_mode.is_vertical() != vertical
+            || !matches!(block_len, LengthOrAuto::Auto)
+            || (!replaced
+                && (!self.aspect_applies(c, cs) || !matches!(inline_len, LengthOrAuto::Auto)))
+        {
+            return None;
+        }
+        let (m, ma, hp, vp) = self.flex_item_mbp(item);
+        let block_auto_margin = if vertical {
+            ma[1] || ma[3]
+        } else {
+            ma[0] || ma[2]
+        };
+        if block_auto_margin {
+            return None;
+        }
+        let block = AutoSize::from_alignment(self.grid_self_align(container, item, false), false);
+        let inline = self.grid_item_inline_auto(container, item, ma, vertical);
+        let resolves = block == AutoSize::StretchExplicit
+            || (!replaced && block == AutoSize::StretchImplicit && inline == AutoSize::FitContent);
+        if !resolves {
+            return None;
+        }
+        let border = if vertical {
+            let raw = (area_block - m[1] - m[3] - hp).max(0.);
+            self.clamp_content_width(raw, cs, area_block, hp) + hp
+        } else {
+            let raw = (area_block - m[0] - m[2] - vp).max(0.);
+            self.clamp_content_height(raw, cs, Some(area_block), vp) + vp
+        };
+        Some((block, border))
+    }
+
+    /// 与网格正交的比例项目在网格行内轴上的尺寸（内容区）：网格行内轴是项目的块轴，项目行内
+    /// 尺寸确定时块尺寸由比例换算（Blink `ComputeBlockSizeForFragmentInternal`：隐式拉伸遇到比例
+    /// 时让给比例；显式 `stretch` 仍拉伸）。`inline_auto` 是网格行内轴的自动尺寸行为。
+    fn grid_orthogonal_ratio_size(
+        &self,
+        container: &ComputedStyle,
+        c: NodeId,
+        inline_auto: AutoSize,
+    ) -> Option<f64> {
+        let cs = self.style(c);
+        let vertical = container.writing_mode.is_vertical();
+        if cs.writing_mode.is_vertical() == vertical || inline_auto == AutoSize::StretchExplicit {
+            return None;
+        }
+        // 项目自身的行内尺寸（网格块轴）：横排网格里的竖排项目是高度，反之是宽度。
+        let (own_inline, pb) = if vertical {
+            (
+                cs.width,
+                cs.padding[1] + cs.padding[3] + cs.border_width[1] + cs.border_width[3],
+            )
+        } else {
+            (
+                cs.height,
+                cs.padding[0] + cs.padding[2] + cs.border_width[0] + cs.border_width[2],
+            )
+        };
+        let inline = self
+            .resolve_length_raw(own_inline, None)
+            .map(|v| Self::to_content_size(v, pb, cs.box_sizing))?;
+        self.aspect_block_from_inline(c, cs, inline)
+    }
+
     /// 横排网格：项目在网格区域内的内容宽度与相对区域物理左边的外边距盒偏移。
+    /// `block` 是区域块尺寸确定后让比例生效的块轴拉伸（见 [`Self::grid_item_ratio_block`]）。
     fn grid_item_inline(
         &mut self,
         container: &ComputedStyle,
         item: &FlexItem,
         area_w: f64,
+        block: Option<(AutoSize, f64)>,
     ) -> (f64, f64) {
         let FlexItemKind::Element(c) = item.kind else {
             return (area_w, 0.);
         };
         let rtl = container.direction == Direction::Rtl;
         let cs = self.style(c).clone();
-        let (m, ma, hp, _) = self.flex_item_mbp(item);
+        let (m, ma, hp, vp) = self.flex_item_mbp(item);
         let align = self.grid_self_align(container, item, true);
-        let inline_auto = if ma[1] || ma[3] {
-            AutoSize::FitContent
-        } else {
-            AutoSize::from_alignment(align, false)
-        };
+        let inline_auto = self.grid_item_inline_auto(container, item, ma, false);
         let space = InlineSpace {
             inline: inline_auto,
+            block: block.map_or(AutoSize::FitContent, |b| b.0),
+            stretched_block: block.map(|b| b.1),
             ..InlineSpace::fit_content(area_w)
         };
         let mut size = if let Some(px) = self.resolve_length_raw(cs.width, Some(area_w)) {
@@ -1070,8 +1196,26 @@ impl LayoutContext<'_> {
         } else if let Some(w) = self.aspect_auto_width(c, &cs, space) {
             // aspect-ratio：高度确定时按比例取宽，否则按对齐拉伸或收缩适应，并受转移范围约束。
             w
+        } else if let Some(w) = self.grid_orthogonal_ratio_size(container, c, inline_auto) {
+            // 正交的竖排比例项目：宽度是它的块尺寸，由确定的高度经比例换算。
+            w
         } else if inline_auto != AutoSize::FitContent {
             (area_w - m[1] - m[3] - hp).max(0.)
+        } else if crate::images::is_replaced(self.dom.tag_name(c)) {
+            // 替换元素：按替换尺寸算法以网格区域为可用行内尺寸（Blink 网格项目的约束空间），
+            // 块轴显式拉伸时块尺寸固定为拉伸值。
+            let saved = block.map(|b| self.height_override.insert(c, (b.1 - vp).max(0.)));
+            let w = self.replaced_content_size(c, &cs, area_w).0;
+            match saved {
+                Some(Some(prev)) => {
+                    self.height_override.insert(c, prev);
+                }
+                Some(None) => {
+                    self.height_override.remove(&c);
+                }
+                None => {}
+            }
+            w
         } else {
             // fit-content：min(max-content, max(min-content, 区域))。
             let (mn, mx) = self.outer_intrinsic_contribution(c);
@@ -1185,7 +1329,7 @@ impl LayoutContext<'_> {
                 );
                 self.grid_subgrid.insert(*c, entry);
             }
-            let (cw, left) = self.grid_item_inline(style, item, area_w);
+            let (cw, left) = self.grid_item_inline(style, item, area_w, None);
             let ix = snap_layout_unit(area_left + left);
             pos_x.push(ix);
             let first = self.display_items.len();
@@ -1376,6 +1520,40 @@ impl LayoutContext<'_> {
             let a0 = row_start.get(r0).copied().unwrap_or(0.);
             let a1 = row_end.get(r1.saturating_sub(1)).copied().unwrap_or(a0);
             let area_h = (a1 - a0).max(0.);
+            // aspect-ratio：区域高度确定后，块轴拉伸让比例决定宽度的项目按新宽度重排。
+            if let Some(block) = self.grid_item_ratio_block(style, item, area_h) {
+                let (c0, c1) = setup.placed.columns[k];
+                let ca0 = col_start.get(c0).copied().unwrap_or(0.);
+                let ca1 = col_end.get(c1.saturating_sub(1)).copied().unwrap_or(ca0);
+                let area_w = (ca1 - ca0).max(0.);
+                let area_left = if rtl { x + available - ca1 } else { x + ca0 };
+                let (cw, left) = self.grid_item_inline(style, item, area_w, Some(block));
+                let replaced = matches!(item.kind, FlexItemKind::Element(c)
+                    if crate::images::is_replaced(self.dom.tag_name(c)));
+                if replaced || (cw - item.target).abs() > 1e-9 {
+                    self.display_items.discard(item.paint_range.clone());
+                    let ix = snap_layout_unit(area_left + left);
+                    let first = self.display_items.len();
+                    // 替换元素的块尺寸固定为拉伸值。
+                    let fixed = match item.kind {
+                        FlexItemKind::Element(c) if replaced => {
+                            let (_, _, _, vp_item) = self.flex_item_mbp(item);
+                            self.height_override.insert(c, (block.1 - vp_item).max(0.));
+                            Some(c)
+                        }
+                        _ => None,
+                    };
+                    let (h, base) = self.layout_flex_item_at(id, item, ix, y, cw);
+                    if let Some(c) = fixed {
+                        self.height_override.remove(&c);
+                    }
+                    item.paint_range = first..self.display_items.len();
+                    item.border_cross = h;
+                    item.target = cw;
+                    item.baseline = base;
+                    pos_x[k] = ix;
+                }
+            }
             let (m, ma, _, vp_item) = self.flex_item_mbp(item);
             let rem = area_h - m[0] - m[2] - item.border_cross;
             let align = aligns[k];
@@ -1534,7 +1712,10 @@ impl LayoutContext<'_> {
                     let h = Self::to_content_size(v, vp, cs.box_sizing);
                     (h, h)
                 }
-                None => self.vertical_intrinsic_heights(c),
+                // aspect-ratio：块尺寸（宽度）确定时贡献比例换算的高度。
+                None => self
+                    .aspect_contribution_inline(c)
+                    .unwrap_or_else(|| self.vertical_intrinsic_heights(c)),
             };
             if let Some(max) =
                 self.resolve_max_size_content(cs.max_height, None, vp, cs.box_sizing, None)
@@ -1638,6 +1819,7 @@ impl LayoutContext<'_> {
         let mut widths = vec![0f64; n];
         let mut tops = vec![0f64; n];
         let mut area_hs = vec![0f64; n];
+        let mut area_tops = vec![0f64; n];
         let mut inline_stretched = vec![false; n];
         for (k, item) in items.iter_mut().enumerate() {
             let (c0, c1) = setup.placed.columns[k];
@@ -1650,6 +1832,7 @@ impl LayoutContext<'_> {
                 content_y + a0
             };
             area_hs[k] = area_h;
+            area_tops[k] = area_top;
             let c = match &item.kind {
                 FlexItemKind::Anonymous(nodes) => {
                     // 匿名项目总是拉伸：行内尺寸即区域高度。
@@ -1684,35 +1867,57 @@ impl LayoutContext<'_> {
             let (m, ma, _, vp) = self.flex_item_mbp(item);
             let align = self.grid_self_align(style, item, true);
             let resolved = self.resolve_length_raw(cs.height, Some(area_h));
+            // aspect-ratio（同横排 `grid_item_inline`）：与网格同向的比例项目的行内尺寸（高度）
+            // 按自动尺寸行为求——宽度确定时取比例换算值，否则按对齐拉伸或收缩适应，并受转移范围
+            // 约束。行轨道此时未定，块轴拉伸让比例生效的情形在块轴遍重求。
+            let aspect_h = if resolved.is_none()
+                && map.columns.is_none()
+                && self.grid_item_ratio_parallel(style, c)
+            {
+                let space = InlineSpace {
+                    inline: self.grid_item_inline_auto(style, item, ma, true),
+                    ..InlineSpace::fit_content(area_h)
+                };
+                self.aspect_auto_inline_size(c, &cs, space)
+            } else {
+                None
+            };
             // 拉伸（含沿用列轴的 subgrid）：高度取区域高度。横排项目的高度是它的块尺寸，
             // 也一样拉伸（排版时以确定高度传入）。
-            // 隐式拉伸的比例项目宽度确定时，高度（行内轴）由比例从宽度换算。
-            let ratio_decides =
-                self.grid_item_ratio_parallel(style, c) && !matches!(cs.width, LengthOrAuto::Auto);
+            // 正交的横排比例项目：高度是它的块尺寸，由确定的宽度经比例换算。
+            let ortho_h = if resolved.is_none() && map.columns.is_none() {
+                let inline_auto = self.grid_item_inline_auto(style, item, ma, true);
+                self.grid_orthogonal_ratio_size(style, c, inline_auto)
+            } else {
+                None
+            };
             let stretched = resolved.is_none()
-                && (Self::grid_item_stretches(align, ratio_decides) || map.columns.is_some())
+                && aspect_h.is_none()
+                && ortho_h.is_none()
+                && (Self::grid_item_stretches(align, false) || map.columns.is_some())
                 && !ma[0]
                 && !ma[2];
             let mut h = if let Some(px) = resolved {
                 Self::to_content_size(px, vp, cs.box_sizing)
+            } else if let Some(h) = aspect_h {
+                h
+            } else if let Some(h) = ortho_h {
+                h
             } else if stretched {
                 (area_h - m[0] - m[2] - vp).max(0.)
+            } else if crate::images::is_replaced(self.dom.tag_name(c))
+                && cs.writing_mode.is_vertical()
+            {
+                // 替换元素：按替换尺寸算法以网格区域为可用行内尺寸（同横排网格）。
+                self.replaced_content_size(c, &cs, area_h).1
             } else {
                 let (mn, mx) = self.grid_vertical_inline_contribution(c);
                 (mx.min(mn.max(area_h)) - m[0] - m[2] - vp).max(0.)
             };
             h = self.clamp_content_height(h, &cs, Some(area_h), vp);
             let free = area_h - h - vp - m[0] - m[2];
-            let top = if ma[0] && ma[2] {
-                free.max(0.) / 2.
-            } else if ma[0] {
-                free.max(0.)
-            } else if ma[2] {
-                0.
-            } else {
-                self_offset(align, free, rtl, false)
-            };
-            let item_top = snap_layout_unit(area_top + top);
+            let item_top =
+                snap_layout_unit(area_top + vertical_inline_offset(ma, align, free, rtl));
             tops[k] = item_top;
             inline_stretched[k] = stretched;
             let first = self.display_items.len();
@@ -1887,6 +2092,52 @@ impl LayoutContext<'_> {
             let row_sub = map.rows.is_some();
             if row_sub {
                 self.grid_subgrid_set_tracks(style, c, &map, false, &row_sizes[r0..r1]);
+            }
+            // aspect-ratio：区域宽度确定后，块轴拉伸让比例决定高度（行内尺寸）的项目按新高度重排
+            // （同横排网格的块轴遍）。
+            if let Some(block) = self.grid_item_ratio_block(style, item, area_w) {
+                let (_, _, _, vp_item) = self.flex_item_mbp(item);
+                let replaced = crate::images::is_replaced(self.dom.tag_name(c));
+                let new_h = if replaced {
+                    // 替换元素的块尺寸（宽度）固定为拉伸值，行内尺寸行内轴拉伸时保持区域值，
+                    // 否则由替换尺寸算法经比例换算。
+                    self.width_override.insert(c, (block.1 - hp_item).max(0.));
+                    Some(if inline_stretched[k] {
+                        item.target
+                    } else {
+                        self.replaced_content_size(c, &cs, area_hs[k]).1
+                    })
+                } else {
+                    let space = InlineSpace {
+                        containing: Some(area_hs[k]),
+                        available: area_hs[k],
+                        inline: self.grid_item_inline_auto(style, item, ma, true),
+                        block: block.0,
+                        stretched_block: Some(block.1),
+                        out_of_flow: false,
+                    };
+                    self.aspect_auto_inline_size(c, &cs, space)
+                };
+                if let Some(h) = new_h {
+                    let h = self.clamp_content_height(h, &cs, Some(area_hs[k]), vp_item);
+                    if replaced || (h - item.target).abs() > 1e-9 {
+                        let align = self.grid_self_align(style, item, true);
+                        let free = area_hs[k] - h - vp_item - m[0] - m[2];
+                        let top = snap_layout_unit(
+                            area_tops[k] + vertical_inline_offset(ma, align, free, rtl),
+                        );
+                        self.display_items.discard(item.paint_range.clone());
+                        let first = self.display_items.len();
+                        widths[k] =
+                            self.grid_layout_vertical_item(c, &cs, top, area_hs[k], h, wm, false);
+                        item.paint_range = first..self.display_items.len();
+                        item.target = h;
+                        tops[k] = top;
+                    }
+                }
+                if replaced {
+                    self.width_override.remove(&c);
+                }
             }
             let mut w = widths[k];
             // 块轴拉伸：竖排项目拉伸其块尺寸，横排项目拉伸其行内尺寸（宽度），都以物理宽度传入。

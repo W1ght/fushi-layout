@@ -3403,6 +3403,10 @@ impl<'a> LayoutContext<'a> {
     fn flex_item_intrinsic(&mut self, container_id: NodeId, item: &FlexItem) -> (f64, f64) {
         match &item.kind {
             FlexItemKind::Element(c) if self.is_orthogonal_vertical_auto_width(*c) => {
+                // aspect-ratio：单行拉伸时以拉伸后的交叉尺寸为行内尺寸，块尺寸由比例换算。
+                if let Some(w) = self.aspect_orthogonal_flex_main(container_id, *c) {
+                    return (w, w);
+                }
                 // 与 `outer_intrinsic_contribution` 同一机制：正交竖排项目的内在宽度取其块尺寸。
                 let s = self.style(*c);
                 let h = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
@@ -3618,11 +3622,19 @@ impl<'a> LayoutContext<'a> {
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
         let preferred = match self.resolve_length_raw(style.width, Some(avail_space)) {
             Some(w) => Self::to_content_size(w, hp, style.box_sizing),
+            // aspect-ratio：正交盒的行内轴（宽度）auto 按 fit-content；块尺寸（高度）确定时取比例
+            // 换算值（同竖排正交盒 `layout_orthogonal_vertical_block`）。
             None => {
-                let avail_content_w =
-                    (avail_space - hp - style.margin[1] - style.margin[3]).max(0.0);
-                let (min_c, max_c) = self.intrinsic_widths(id);
-                max_c.min(min_c.max(avail_content_w))
+                match self.aspect_auto_inline_size(id, style, InlineSpace::fit_content(avail_space))
+                {
+                    Some(w) => w,
+                    None => {
+                        let avail_content_w =
+                            (avail_space - hp - style.margin[1] - style.margin[3]).max(0.0);
+                        let (min_c, max_c) = self.intrinsic_widths(id);
+                        max_c.min(min_c.max(avail_content_w))
+                    }
+                }
             }
         };
         // 实排通过 width_override 传入内容宽度，逻辑 min/max 必须在这里先约束。
@@ -3736,6 +3748,13 @@ impl<'a> LayoutContext<'a> {
         id: NodeId,
         style: &ComputedStyle,
     ) -> (f64, f64) {
+        // 竖排替换元素：行内尺寸（物理高度）取替换尺寸，同横排 `intrinsic_widths_flow`。
+        if style.writing_mode.is_vertical() && crate::images::is_replaced(self.dom.tag_name(id)) {
+            let h = self
+                .replaced_content_size(id, style, self.viewport_height)
+                .1;
+            return (h, h);
+        }
         if style.grid.active {
             return self.vertical_intrinsic_grid(id, style);
         }
@@ -3785,7 +3804,10 @@ impl<'a> LayoutContext<'a> {
                 let h = (self.measure_orthogonal_block(c).height - vp).max(0.0);
                 (h, h)
             }
-            None => self.vertical_intrinsic_heights(c),
+            // aspect-ratio：比例盒的贡献按逻辑行内轴求（同横排 `aspect_contribution_widths`）。
+            None => self
+                .aspect_contribution_inline(c)
+                .unwrap_or_else(|| self.vertical_intrinsic_heights(c)),
         };
         (
             self.clamp_content_height(mn, &cs, None, vp) + outer,
@@ -3893,34 +3915,64 @@ impl<'a> LayoutContext<'a> {
         let box_x = avail_x + ml;
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let definite_cb_h = self.containing_block_definite_height(id);
+        // 正交盒可用空间受父盒的 min/max 和盒模型约束。父盒高度不确定时，
+        // max-height 只约束 fit-content 的可用空间，不能用作百分比高度的基准。
+        let mut avail_space = definite_cb_h.unwrap_or(self.viewport_height);
+        if let Some(parent) = self.dom.node(id).parent {
+            if !self.height_override.contains_key(&parent) {
+                let parent_style = self.style(parent);
+                let vp = parent_style.padding[0]
+                    + parent_style.padding[2]
+                    + parent_style.border_width[0]
+                    + parent_style.border_width[2];
+                if definite_cb_h.is_some() {
+                    avail_space = Self::to_content_size(avail_space, vp, parent_style.box_sizing);
+                }
+                avail_space = self.clamp_content_height(
+                    avail_space,
+                    parent_style,
+                    self.containing_block_definite_height(parent),
+                    vp,
+                );
+            }
+        }
+        // 替换元素按自身逻辑轴求替换尺寸，行内轴的可用尺寸即上面的可用空间。
+        if crate::images::is_replaced(self.dom.tag_name(id)) {
+            let fixed = self.height_override.get(&id).copied();
+            let _ = self.layout_vertical_block(
+                id,
+                box_x,
+                box_y,
+                avail_space,
+                true,
+                false,
+                fixed,
+                style.writing_mode,
+            );
+            let rect = self.box_rects[&id];
+            return BlockResult {
+                border_height: rect.height,
+                margin_top: MarginStrut::from_margin(mt),
+                margin_bottom: MarginStrut::from_margin(mb),
+                collapsed_through: false,
+                first_baseline: None,
+                last_baseline: None,
+            };
+        }
         let resolved_content_h = match self.resolve_length_raw(style.height, definite_cb_h) {
             Some(h) => Self::to_content_size(h, bt + bb + pt + pb, style.box_sizing),
+            // aspect-ratio：正交盒的行内轴（高度）auto 按 fit-content；块尺寸（宽度）确定时
+            // 取比例换算值（Blink `ComputeInlineSizeForFragmentInternal`）。
             None => {
-                // 正交盒可用空间受父盒的 min/max 和盒模型约束。父盒高度不确定时，
-                // max-height 只约束 fit-content 的可用空间，不能用作百分比高度的基准。
-                let mut avail_space = definite_cb_h.unwrap_or(self.viewport_height);
-                if let Some(parent) = self.dom.node(id).parent {
-                    if !self.height_override.contains_key(&parent) {
-                        let parent_style = self.style(parent);
-                        let vp = parent_style.padding[0]
-                            + parent_style.padding[2]
-                            + parent_style.border_width[0]
-                            + parent_style.border_width[2];
-                        if definite_cb_h.is_some() {
-                            avail_space =
-                                Self::to_content_size(avail_space, vp, parent_style.box_sizing);
-                        }
-                        avail_space = self.clamp_content_height(
-                            avail_space,
-                            parent_style,
-                            self.containing_block_definite_height(parent),
-                            vp,
-                        );
+                match self.aspect_auto_inline_size(id, style, InlineSpace::fit_content(avail_space))
+                {
+                    Some(h) => h,
+                    None => {
+                        let avail_content_h = (avail_space - mt - mb - bt - bb - pt - pb).max(0.0);
+                        let (min_c, max_c) = self.vertical_intrinsic_heights(id);
+                        max_c.min(min_c.max(avail_content_h))
                     }
                 }
-                let avail_content_h = (avail_space - mt - mb - bt - bb - pt - pb).max(0.0);
-                let (min_c, max_c) = self.vertical_intrinsic_heights(id);
-                max_c.min(min_c.max(avail_content_h))
             }
         };
         let resolved_content_h = self
@@ -3946,6 +3998,57 @@ impl<'a> LayoutContext<'a> {
             collapsed_through: false,
             first_baseline: None,
             last_baseline: None,
+        }
+    }
+
+    /// 竖排替换元素的边框盒（Blink `ComputeReplacedSize` 在子盒书写模式下求解）。
+    /// `containing_height` 是行内轴的可用尺寸与百分比基准；`fixed_inline` 是父级给定的内容区
+    /// 行内尺寸（弹性主尺寸、网格拉伸等），与 `width_override` 给定的块尺寸一样按固定尺寸处理。
+    fn layout_vertical_replaced(
+        &mut self,
+        id: NodeId,
+        origin_x: f64,
+        avail_y: f64,
+        containing_height: f64,
+        is_bfc_root: bool,
+        fixed_inline: Option<f64>,
+    ) -> VerticalBlockResult {
+        let style = self.style(id).clone();
+        let saved = fixed_inline.map(|h| self.height_override.insert(id, h));
+        let (content_w, content_h) = self.replaced_content_size(id, &style, containing_height);
+        match saved {
+            Some(Some(prev)) => {
+                self.height_override.insert(id, prev);
+            }
+            Some(None) => {
+                self.height_override.remove(&id);
+            }
+            None => {}
+        }
+        let hp =
+            style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
+        let vp =
+            style.padding[0] + style.padding[2] + style.border_width[0] + style.border_width[2];
+        let box_y = if is_bfc_root {
+            avail_y
+        } else {
+            avail_y + style.margin[0]
+        };
+        let border_width = snap_layout_unit(content_w + hp);
+        self.box_rects.insert(
+            id,
+            Rect {
+                x: snap_layout_unit(origin_x),
+                y: snap_layout_unit(box_y),
+                width: border_width,
+                height: snap_layout_unit(content_h + vp),
+            },
+        );
+        self.vertical_baselines.remove(&id);
+        VerticalBlockResult {
+            border_width,
+            margin_right: style.margin[1],
+            margin_left: style.margin[3],
         }
     }
 
@@ -3985,6 +4088,17 @@ impl<'a> LayoutContext<'a> {
         // 若竖排父盒内的子块为正交横排流（horizontal-tb），建立独立横排 BFC 排版。
         if !is_root_html && style.writing_mode == WritingMode::HorizontalTb {
             return self.layout_orthogonal_horizontal_block(id, origin_x, avail_y, &style);
+        }
+        // 竖排替换元素：按自身书写模式的逻辑轴求替换尺寸（行内轴为物理高度），不做块流排版。
+        if crate::images::is_replaced(self.dom.tag_name(id)) {
+            return self.layout_vertical_replaced(
+                id,
+                origin_x,
+                avail_y,
+                containing_height,
+                is_bfc_root,
+                content_height_override,
+            );
         }
 
         let effective_wm = if is_root_html {

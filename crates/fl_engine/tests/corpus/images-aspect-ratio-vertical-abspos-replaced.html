@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aspect-ratio：竖排绝对定位盒的偏移组合与竖排替换元素按逻辑轴求尺寸</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; }
+.c { border: 1px solid #456; margin: 0 6px 6px 0; }
+.rl { writing-mode: vertical-rl; } .lr { writing-mode: vertical-lr; } .srl { writing-mode: sideways-rl; }
+.p { position: relative; width: 200px; height: 150px; }
+.p > div { position: absolute; background: #cde; }
+.p > div:nth-child(even) { background: #edc; }
+.r { height: 180px; }
+</style>
+</head>
+<body>
+<!-- 竖排绝对定位：行内偏移是 top / bottom，块偏移是 left / right。
+     单侧偏移按 fit-content：宽度确定时高度取比例值；上下都给定时行内轴隐式拉伸，宽度由比例换算；
+     左右都给定时块轴拉伸（200），高度由比例换算（100）；四边都给定时行内轴优先拉伸（150 -> 300）。 -->
+<div class="c p rl">
+<div style="top: 0; aspect-ratio: 2; width: 40px"></div>
+<div style="top: 0; bottom: 0; aspect-ratio: 1 / 2; max-width: 30px"></div>
+<div style="left: 0; right: 0; aspect-ratio: 2"></div>
+<div style="left: 0; right: 0; aspect-ratio: 2; height: 40px"></div>
+</div>
+<div class="c p lr">
+<div style="top: 0; bottom: 0; left: 0; right: 0; aspect-ratio: 2"></div>
+<div style="top: 0; bottom: 0; left: 0; right: 0; aspect-ratio: 2; margin: auto"></div>
+<div style="top: 10px; left: 10px; aspect-ratio: 1 / 2; min-height: 120px"></div>
+</div>
+<!-- 横排包含块里的竖排绝对定位盒：同样在自身逻辑轴上换算。 -->
+<div class="c p">
+<div class="rl" style="top: 0; bottom: 0; aspect-ratio: 2"></div>
+<div class="srl" style="right: 5px; bottom: 5px; aspect-ratio: 2">ab cd ef gh</div>
+<div class="lr" style="left: 0; right: 0; aspect-ratio: 2; width: 40px"></div>
+</div>
+<!-- 竖排替换元素：行内轴是高度。只给一个尺寸时另一轴按自然比例换算；只有比例没有自然尺寸时
+     拉伸到可用行内尺寸（容器高度 180）；min / max 按逻辑轴经比例转移。 -->
+<div class="c r rl"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E" style="width: 60px"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E" style="height: 60px; max-width: 50px"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E" style="min-width: 30px; max-height: 10px"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E" style="max-width: 30px; min-height: 40px"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E" style="max-width: 50px"></div>
+<div class="c r lr"><svg viewBox="0 0 40 20"><rect width="40" height="20" fill="#c84"/></svg><svg viewBox="0 0 40 20" style="width: 50px"><rect width="40" height="20" fill="#c84"/></svg><svg viewBox="0 0 40 20" style="max-height: 40px"><rect width="40" height="20" fill="#c84"/></svg><svg width="40" height="20" style="min-width: 80px; max-height: 30px"><rect width="40" height="20" fill="#c84"/></svg></div>
+<div class="c r srl"><video></video><video style="width: 100px"></video><video style="height: 100px"></video><video style="aspect-ratio: 2; height: 40px"></video><video style="max-height: 60px"></video></div>
+<!-- 块级替换元素与竖排网格里的替换元素：normal 按 fit-content，显式 stretch 拉伸到区域。 -->
+<div class="c r rl"><div><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E" style="display: block; height: 50px"></div></div>
+<div class="c rl" style="display: grid; grid-template-columns: 60px 80px; grid-template-rows: 50px 30px"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E" style="justify-self: stretch; align-self: stretch"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23c84'/%3E%3C/svg%3E" style="align-self: stretch"></div>
+</body>
+</html>

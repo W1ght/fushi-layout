@@ -1,6 +1,7 @@
 //! CSS Sizing 4 §5 `aspect-ratio` 与替换元素尺寸的唯一实现：比例的定点表示、按比例换算自动尺寸、
 //! min/max 经比例转移、`auto && <ratio>` 的 box-sizing 语义、自动最小尺寸。正常流、浮动、
-//! 行内块、弹性、网格与绝对定位的调用点都经这里，不各写一份。
+//! 行内块、弹性、网格与绝对定位的调用点都经这里，不各写一份。横排、竖排与正交的盒都在盒自身
+//! 书写模式的逻辑轴上求解（Blink 的约束空间取子盒书写模式），对外接口再换回物理尺寸。
 //!
 //! 对照 Chromium 158（Blink 分支 refs/branch-heads/8127）：
 //! - `platform/geometry/physical_size.cc` `LayoutRatioFromSizeF`：比例存分子 / 分母两个 LayoutUnit；
@@ -15,7 +16,8 @@
 //! - `layout/flex/flex_layout_algorithm.cc`：弹性基准尺寸与自动最小尺寸（内容尺寸建议取比例换算值与
 //!   min-intrinsic 的较大者），单行、交叉尺寸确定且 `stretch` 时以拉伸后的块尺寸换算；
 //! - `layout/grid/grid_item.cc` `AxisEdgeFromItemPosition`：网格项目各轴的自动尺寸行为；
-//! - `layout/absolute_utils.cc` `ComputeOofInlineDimensions`：绝对定位的 fit-content 与自动最小尺寸。
+//! - `layout/absolute_utils.cc` `ComputeOofInlineDimensions` / `ComputeOofBlockDimensions`：绝对定位的
+//!   fit-content、偏移拉伸与自动最小尺寸（竖排盒的行内偏移是 top / bottom）。
 //!
 //! 尺寸约定：模块内部按 Blink 用边框盒、逻辑轴计算，对外接口返回引擎通用的物理内容区尺寸。
 //! 表格部件与非原子行内盒不适用比例。
@@ -225,11 +227,6 @@ impl<'a> Axes<'a> {
             s,
             vertical: s.writing_mode.is_vertical(),
         }
-    }
-
-    /// 物理横排视图：调用方按物理宽高求尺寸、盒自身书写模式不改变轴向时使用（替换元素）。
-    fn physical(s: &'a ComputedStyle) -> Self {
-        Self { s, vertical: false }
     }
 
     fn inline_size(self) -> LengthOrAuto {
@@ -755,8 +752,15 @@ impl LayoutContext<'_> {
             } else {
                 None
             })
-        } else if block_auto && space.block != AutoSize::StretchExplicit {
-            // 块轴 auto 且非显式拉伸：即使隐式拉伸能得到尺寸也优先用行内轴。
+        } else if block_auto
+            && (space.block == AutoSize::FitContent
+                || (space.block == AutoSize::StretchImplicit
+                    && space.inline != AutoSize::FitContent))
+        {
+            // 块轴 auto 且 fit-content；或块轴隐式拉伸而行内轴自身也拉伸：即使隐式拉伸能得到
+            // 尺寸也优先用行内轴。行内轴 fit-content 时，隐式拉伸得到的确定块尺寸让比例生效
+            // （CfT 158：网格项目 `justify-self: start` 且行轨道确定时，块尺寸拉伸到区域、行内尺寸
+            // 由比例换算）。
             None
         } else {
             definite.or(if block_auto {
@@ -840,6 +844,19 @@ impl LayoutContext<'_> {
         self.aspect_auto_inline(id, Axes::of(style), &asp, space)
     }
 
+    /// 行内轴 auto 的非替换比例盒的内容区行内尺寸，按盒自身书写模式取轴（竖排为物理高度）：
+    /// 竖排的弹性 / 网格项目、绝对定位盒与正交流根用它，与横排的 [`Self::aspect_auto_width`]
+    /// 是同一个 `aspect_auto_inline`。不适用时返回 `None`。
+    pub(super) fn aspect_auto_inline_size(
+        &mut self,
+        id: NodeId,
+        style: &ComputedStyle,
+        space: InlineSpace,
+    ) -> Option<f64> {
+        let asp = self.aspect_for(id, style)?;
+        self.aspect_auto_inline(id, Axes::of(style), &asp, space)
+    }
+
     /// 正常流块级盒（含弹性 / 网格容器自身）的 `width: auto` 按比例解析后写回本地样式副本，
     /// 后续的外边距、`margin: auto` 与 RTL 对齐照常按确定宽度处理。父级已指定宽度时不处理。
     /// 正常流块级盒的行内轴是隐式拉伸，块轴 fit-content。
@@ -916,6 +933,18 @@ impl LayoutContext<'_> {
         Some((asp.block_from_inline(content_width + asp.ip) - asp.bp).max(0.))
     }
 
+    /// 由确定的内容区行内尺寸换算的内容区块尺寸（盒自身书写模式的逻辑轴，不含内容撑高）：
+    /// 竖排列方向弹性项目的弹性基准尺寸（主轴是块轴，物理宽度）。不适用时返回 `None`。
+    pub(super) fn aspect_block_from_inline(
+        &self,
+        id: NodeId,
+        style: &ComputedStyle,
+        content_inline: f64,
+    ) -> Option<f64> {
+        let asp = self.aspect_for(id, style)?;
+        Some((asp.block_from_inline(content_inline + asp.ip) - asp.bp).max(0.))
+    }
+
     /// 列方向弹性项目主轴（块轴）自动最小尺寸的内容尺寸建议（内容区）：Blink
     /// `ConstructAndAppendFlexItems` 中非替换比例盒取 `BlockSizeFunc(kContent)`（由交叉尺寸换算的
     /// 比例高度）与 `BlockSizeFunc(kIntrinsic)`（内容高度）的较大者；无比例时就是内容高度。
@@ -930,14 +959,22 @@ impl LayoutContext<'_> {
             .map_or(content_height, |h| h.max(content_height))
     }
 
-    /// 子盒对父盒内在宽度的贡献（内容区，`width: auto`），Blink
-    /// `ComputeMinAndMaxContentContributionInternal`：取 `kContent` 尺寸，块尺寸确定（比例生效）时
-    /// 施加自动最小尺寸，再经 min/max-width 与转移范围约束。无比例时就是 `intrinsic_widths`。
+    /// 子盒对父盒内在宽度的贡献（内容区，`width: auto`），见 [`Self::aspect_contribution_inline`]。
+    /// 无比例或竖排盒时就是 `intrinsic_widths`。
     pub(super) fn aspect_contribution_widths(&mut self, id: NodeId) -> (f64, f64) {
-        let style = self.style(id).clone();
-        let Some(asp) = self.horizontal_aspect(id, &style) else {
+        if self.style(id).writing_mode.is_vertical() {
             return self.intrinsic_widths(id);
-        };
+        }
+        self.aspect_contribution_inline(id)
+            .unwrap_or_else(|| self.intrinsic_widths(id))
+    }
+
+    /// 比例盒对父盒行内轴内在尺寸的贡献（内容区，盒自身行内轴 auto；竖排为物理高度），Blink
+    /// `ComputeMinAndMaxContentContributionInternal`：取 `kContent` 尺寸，块尺寸确定（比例生效）时
+    /// 施加自动最小尺寸，再经行内轴 min/max 与转移范围约束。不适用时返回 `None`。
+    pub(super) fn aspect_contribution_inline(&mut self, id: NodeId) -> Option<(f64, f64)> {
+        let style = self.style(id).clone();
+        let asp = self.aspect_for(id, &style)?;
         let ax = Axes::of(&style);
         let block = self.aspect_definite_block(id, ax, &asp);
         let c = self.aspect_content_sizes(id, ax, &asp, block);
@@ -950,11 +987,12 @@ impl LayoutContext<'_> {
         // `sizes.Constrain(max)` 后 `sizes.Encompass(min)`。
         let min = c.min.min(range.max).max(range.min);
         let max = c.max.min(range.max).max(range.min);
-        ((min - asp.ip).max(0.), (max - asp.ip).max(0.))
+        Some(((min - asp.ip).max(0.), (max - asp.ip).max(0.)))
     }
 
-    /// 行方向、单行、交叉尺寸确定且 `stretch` 的弹性项目（`height: auto`）在测量时的块尺寸
-    /// （边框盒）：Blink `BuildSpaceForLayout` 给它 `kStretchExplicit`，初始几何即拉伸后的高度。
+    /// 行方向、单行、交叉尺寸确定且 `stretch` 的弹性项目（块尺寸 auto）在测量时的块尺寸
+    /// （边框盒）：Blink `BuildSpaceForLayout` 给它 `kStretchExplicit`，初始几何即拉伸后的块尺寸。
+    /// 行方向的交叉轴是容器的块轴：横排为高度，竖排为宽度；项目与容器同向（平行）。
     fn flex_stretched_block(
         &self,
         container: NodeId,
@@ -962,50 +1000,107 @@ impl LayoutContext<'_> {
         asp: &Aspect,
     ) -> Option<f64> {
         let cs = self.style(container);
+        let (cax, ax) = (Axes::of(cs), Axes::of(style));
         if cs.grid.active
             || cs.flex_wrap
+            || cax.vertical != ax.vertical
             || !matches!(
                 cs.flex_direction,
                 FlexDirection::Row | FlexDirection::RowReverse
             )
-            || !matches!(style.height, LengthOrAuto::Auto)
+            || !matches!(ax.block_size(), LengthOrAuto::Auto)
         {
             return None;
         }
         if !style.align_self.or_items(cs.align_items).flex_stretches() {
             return None;
         }
-        let cvp = Axes::of(cs).vp();
-        let container_h = match self.height_override.get(&container) {
-            Some(&h) => h,
+        let cbp = cax.bp();
+        let container_b = match self.block_override(container, cax) {
+            Some(v) => v,
             None => {
-                let raw = self.resolve_length_raw(cs.height, None)?;
-                Self::to_content_size(raw, cvp, cs.box_sizing)
+                let raw = self.resolve_length_raw(cax.block_size(), None)?;
+                Self::to_content_size(raw, cbp, cs.box_sizing)
             }
         };
-        let container_h = self.clamp_content_height(container_h, cs, None, cvp);
-        let border = (container_h - style.margin[0] - style.margin[2]).max(asp.bp);
-        Some(self.clamp_content_height(border - asp.bp, style, Some(container_h), asp.bp) + asp.bp)
+        let margins = if ax.vertical {
+            style.margin[1] + style.margin[3]
+        } else {
+            style.margin[0] + style.margin[2]
+        };
+        if !ax.vertical {
+            let container_h = self.clamp_content_height(container_b, cs, None, cbp);
+            let border = (container_h - margins).max(asp.bp);
+            return Some(
+                self.clamp_content_height(border - asp.bp, style, Some(container_h), asp.bp)
+                    + asp.bp,
+            );
+        }
+        let container_w = self.clamp_block_content(container_b, cax, None);
+        let border = (container_w - margins).max(asp.bp);
+        Some(self.clamp_block_content(border - asp.bp, ax, Some(container_w)) + asp.bp)
     }
 
-    /// 行方向弹性项目的 `(自动最小尺寸的内容尺寸建议, max-content)`（内容区），Blink
+    /// 行方向弹性项目的 `(自动最小尺寸的内容尺寸建议, max-content)`（内容区，项目行内轴），Blink
     /// `FlexLayoutAlgorithm::ConstructAndAppendFlexItems`：`MinMaxSizesFunc(kContent)` 在块尺寸
-    /// （显式高度或单行拉伸）确定时就是比例换算值；非替换的比例盒的内容尺寸建议还要不小于
-    /// `kIntrinsic` 的 min-content。弹性基准尺寸（`flex-basis: auto` 且 `width: auto`）取 max-content。
+    /// （显式块尺寸或单行拉伸）确定时就是比例换算值；非替换的比例盒的内容尺寸建议还要不小于
+    /// `kIntrinsic` 的 min-content。弹性基准尺寸（`flex-basis: auto` 且主尺寸 auto）取 max-content。
+    /// 行方向的主轴是容器的行内轴，只处理与容器同向的项目（横排容器里的横排项目、竖排容器里的
+    /// 竖排项目）。
     pub(super) fn aspect_flex_item_intrinsic(
         &mut self,
         container: NodeId,
         id: NodeId,
     ) -> Option<(f64, f64)> {
         let style = self.style(id).clone();
-        let asp = self.horizontal_aspect(id, &style)?;
         let ax = Axes::of(&style);
+        if ax.vertical != self.style(container).writing_mode.is_vertical() {
+            return None;
+        }
+        let asp = self.aspect_for(id, &style)?;
         let block = self
             .aspect_definite_block(id, ax, &asp)
             .or_else(|| self.flex_stretched_block(container, &style, &asp));
         let c = self.aspect_content_sizes(id, ax, &asp, block);
         let suggestion = c.min.max(self.aspect_min_intrinsic(id, ax, &asp));
         Some(((suggestion - asp.ip).max(0.), (c.max - asp.ip).max(0.)))
+    }
+
+    /// 横排行方向弹性容器里正交（竖排）比例项目的弹性基准内容尺寸（物理宽度，即项目的块轴）：
+    /// 单行、容器交叉尺寸确定、`stretch` 且项目行内尺寸（物理高度）auto 时，项目以拉伸后的交叉
+    /// 尺寸为确定行内尺寸（Blink 对拉伸项目给 `kStretchExplicit`），块尺寸由比例换算。
+    /// 不适用时返回 `None`，由调用方按正交盒试排求块尺寸。
+    pub(super) fn aspect_orthogonal_flex_main(&self, container: NodeId, id: NodeId) -> Option<f64> {
+        let style = self.style(id);
+        let cs = self.style(container);
+        let (ax, cax) = (Axes::of(style), Axes::of(cs));
+        if !ax.vertical
+            || cax.vertical
+            || cs.grid.active
+            || cs.flex_wrap
+            || !matches!(
+                cs.flex_direction,
+                FlexDirection::Row | FlexDirection::RowReverse
+            )
+            || !matches!(ax.inline_size(), LengthOrAuto::Auto)
+            || !style.align_self.or_items(cs.align_items).flex_stretches()
+        {
+            return None;
+        }
+        let asp = self.aspect_for(id, style)?;
+        let cbp = cax.bp();
+        let container_h = match self.block_override(container, cax) {
+            Some(v) => v,
+            None => {
+                let raw = self.resolve_length_raw(cax.block_size(), None)?;
+                Self::to_content_size(raw, cbp, cs.box_sizing)
+            }
+        };
+        let container_h = self.clamp_content_height(container_h, cs, None, cbp);
+        let border = (container_h - style.margin[0] - style.margin[2]).max(asp.ip);
+        let inline =
+            self.clamp_content_height(border - asp.ip, style, Some(container_h), asp.ip) + asp.ip;
+        Some((asp.block_from_inline(inline) - asp.bp).max(0.))
     }
 
     /// 竖排块级盒 `height: auto`（行内轴）按比例解析的内容区高度：块轴（宽度）确定时比例优先，
@@ -1061,14 +1156,18 @@ impl LayoutContext<'_> {
     /// 比例取 `GetReplacedAspectRatio`：只写 `<ratio>` 时用它，否则用自然比例，`auto && <ratio>`
     /// 在没有自然比例时用给定比例；比例换算的 box-sizing 见 [`box_sizing_for_aspect_ratio`]。
     /// 父级给定的宽 / 高（`width_override` / `height_override`）是固定尺寸，不再经 min/max。
-    /// 按物理轴求解（替换元素的固有尺寸与比例都是物理量）。
+    ///
+    /// 按元素自身书写模式的逻辑轴求解（Blink 的约束空间取子盒书写模式）：自然尺寸与比例经
+    /// `ToLogicalSize` 转到 (行内, 块)，竖排时行内轴是物理高度。先定块轴、再由比例与转移的
+    /// min/max 定行内轴，只有比例、没有任何尺寸时拉伸到可用行内尺寸。`containing` 是行内轴的
+    /// 可用尺寸与百分比基准（横排为包含块宽度，竖排为包含块高度）。
     pub(super) fn replaced_content_size(
         &self,
         id: NodeId,
         style: &ComputedStyle,
         containing: f64,
     ) -> (f64, f64) {
-        let ax = Axes::physical(style);
+        let ax = Axes::of(style);
         let (ip, bp) = (ax.ip(), ax.bp());
         let natural = if self.dom.tag_name(id) == Some("svg") {
             crate::images::Intrinsic::svg_root(self.dom, id, style.font_size)
@@ -1082,15 +1181,16 @@ impl LayoutContext<'_> {
             _ => natural_ratio(&natural).or(style_ratio),
         };
         let border_box = box_sizing_for_aspect_ratio(style);
-        let aspect = ratio.map(|r| Aspect::new(r, false, border_box, ip, bp));
-        // `ComputeNormalizedNaturalSize`：缺失的自然尺寸在没有比例时取默认 300×150。
-        let [nw, nh] = natural.size();
-        let mut n_inline = nw.map(|w| w + ip);
-        let mut n_block = nh.map(|h| h + bp);
+        let aspect = ratio.map(|r| Aspect::new(r, ax.vertical, border_box, ip, bp));
+        // `ComputeNormalizedNaturalSize`：缺失的自然尺寸在没有比例时取默认 300×150（物理）。
+        let [mut nw, mut nh] = natural.size();
         if aspect.is_none() {
-            n_inline = n_inline.or(Some(300. + ip));
-            n_block = n_block.or(Some(150. + bp));
+            nw = nw.or(Some(300.));
+            nh = nh.or(Some(150.));
         }
+        let (ni, nb) = if ax.vertical { (nh, nw) } else { (nw, nh) };
+        let mut n_inline = ni.map(|v| v + ip);
+        let mut n_block = nb.map(|v| v + bp);
         if let (None, Some(b), Some(a)) = (n_inline, n_block, aspect) {
             n_inline = Some(a.inline_from_block(b));
         }
@@ -1100,9 +1200,15 @@ impl LayoutContext<'_> {
         }
         let natural_size = n_inline.zip(n_block);
 
-        let cb_h = self.containing_block_definite_height(id);
-        // quirks：替换元素的 min / max-height 百分比按可用块尺寸解析（quirky_sizing.rs）。
-        let min_max_h_base = self.replaced_min_max_percentage_base(id, cb_h);
+        // 块轴百分比基准：横排为包含块的确定高度（quirks 下 min / max-height 按可用块尺寸解析，
+        // 见 quirky_sizing.rs），竖排为包含块的确定宽度。
+        let (block_base, min_max_block_base) = if ax.vertical {
+            let w = self.containing_block_definite_width(id);
+            (w, w)
+        } else {
+            let h = self.containing_block_definite_height(id);
+            (h, self.replaced_min_max_percentage_base(id, h))
+        };
         let limit_min = |m: MinSize, base: Option<f64>, pb: f64| match m {
             MinSize::Auto => Limit::Unset,
             MinSize::MinContent | MinSize::MaxContent => Limit::Keyword,
@@ -1117,28 +1223,39 @@ impl LayoutContext<'_> {
                 .resolve_max_size_content(other, base, pb, style.box_sizing, None)
                 .map_or(Limit::Unset, |v| Limit::Px(v + pb)),
         };
+        let (fixed_inline, fixed_block) = if ax.vertical {
+            (self.height_override.get(&id), self.width_override.get(&id))
+        } else {
+            (self.width_override.get(&id), self.height_override.get(&id))
+        };
+        let inline_margins = if ax.vertical {
+            style.margin[0] + style.margin[2]
+        } else {
+            style.margin[1] + style.margin[3]
+        };
         let input = ReplacedInput {
             aspect,
             natural: natural_size,
             ip,
             bp,
-            fixed_inline: self.width_override.get(&id).map(|w| w + ip),
-            fixed_block: self.height_override.get(&id).map(|h| h + bp),
+            fixed_inline: fixed_inline.map(|v| v + ip),
+            fixed_block: fixed_block.map(|v| v + bp),
             inline_len: self
-                .resolve_length_raw(style.width, Some(containing))
-                .map(|w| border_box_length(w, ip, style.box_sizing)),
-            inline_keyword: style.width_max_content,
+                .resolve_length_raw(ax.inline_size(), Some(containing))
+                .map(|v| border_box_length(v, ip, style.box_sizing)),
+            inline_keyword: !ax.vertical && style.width_max_content,
             block_len: self
-                .resolve_length_raw(style.height, cb_h)
-                .map(|h| border_box_length(h, bp, style.box_sizing)),
-            min_inline: limit_min(style.min_width, Some(containing), ip),
-            max_inline: limit_max(style.max_width, Some(containing), ip),
-            min_block: limit_min(style.min_height, min_max_h_base, bp),
-            max_block: limit_max(style.max_height, min_max_h_base, bp),
-            stretch_inline: (containing - style.margin[1] - style.margin[3]).max(ip),
+                .resolve_length_raw(ax.block_size(), block_base)
+                .map(|v| border_box_length(v, bp, style.box_sizing)),
+            min_inline: limit_min(ax.min_inline(), Some(containing), ip),
+            max_inline: limit_max(ax.max_inline(), Some(containing), ip),
+            min_block: limit_min(ax.min_block(), min_max_block_base, bp),
+            max_block: limit_max(ax.max_block(), min_max_block_base, bp),
+            stretch_inline: (containing - inline_margins).max(ip),
         };
-        let (w, h) = Self::replaced_size(&input, ReplacedMode::Normal);
-        ((w - ip).max(0.), (h - bp).max(0.))
+        let (i, b) = Self::replaced_size(&input, ReplacedMode::Normal);
+        let (w, h) = if ax.vertical { (b, i) } else { (i, b) };
+        ((w - ax.hp()).max(0.), (h - ax.vp()).max(0.))
     }
 
     /// Blink `ComputeReplacedSizeInternal`（边框盒，逻辑轴）。
