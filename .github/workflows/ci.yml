@@ -107,7 +107,17 @@ jobs:
               echo "CARGO_TARGET_${up}_LINUX_ANDROID_LINKER=$bin/${t}-linux-android${ANDROID_API}-clang"
             } >> "$GITHUB_ENV"
           done
+      # 词典脚本用例只认编译期仓库根（CARGO_MANIFEST_DIR）下的语料，所以在主机上与设备镜像相同的绝对路径
+      # /data/local/tmp/fl 构建，产物仍放在工作区的 target/（沿用缓存）。
+      - name: 在与设备镜像相同的绝对路径放一份仓库
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /data/local/tmp/fl
+          sudo chown -R "$(id -u):$(id -g)" /data
+          rsync -a --exclude target --exclude .git ./ /data/local/tmp/fl/
+          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
       - name: 交叉编译 aarch64 与 x86_64 Android 引擎、主机 fl-conformance、Android 测试程序
+        working-directory: /data/local/tmp/fl
         run: |
           set -euo pipefail
           cargo build --release --target aarch64-linux-android -p fl_engine
@@ -117,7 +127,7 @@ jobs:
             --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)
           test -n "$exe"
           echo "SCRIPT_TESTS=$exe" >> "$GITHUB_ENV"
-          file target/aarch64-linux-android/release/fl-engine target/x86_64-linux-android/release/fl-engine
+          file "$CARGO_TARGET_DIR/aarch64-linux-android/release/fl-engine" "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine"
       - name: 启用 KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -132,11 +142,12 @@ jobs:
           disk-size: 6G
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: bash crates/fl_engine/scripts/android_determinism.sh target/x86_64-linux-android/release/fl-engine "$SCRIPT_TESTS" target/release/fl-conformance determinism-out
+          working-directory: /data/local/tmp/fl
+          script: bash crates/fl_engine/scripts/android_determinism.sh "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine" "$SCRIPT_TESTS" "$CARGO_TARGET_DIR/release/fl-conformance" determinism-out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: determinism-android-x86_64
-          path: determinism-out
+          path: /data/local/tmp/fl/determinism-out
           if-no-files-found: error
           retention-days: 7
 
