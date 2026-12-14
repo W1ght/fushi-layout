@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/max-inline-size">
+<title>max-inline-size on flex items and inline-blocks: main-axis freezing, cross-axis clamp, shrink-to-fit and intrinsic contributions</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.row { display: flex; width: 300px; margin-bottom: 6px; }
+.row > div { flex: 1 1 0px; border: 1px solid; }
+.col { display: flex; flex-direction: column; width: 300px; margin-bottom: 6px; }
+.col > div { border: 1px solid; }
+.wrap { width: 300px; margin-bottom: 6px; }
+.ib { display: inline-block; border: 1px solid; vertical-align: top; }
+.bb { box-sizing: border-box; padding: 0 10px; }
+</style>
+</head>
+<body>
+<div class="row"><div style="max-inline-size: 80px">Quiet harbor lights</div><div>drift past the old pier</div></div>
+<div class="row"><div style="max-inline-size: 30%">Amber</div><div style="max-inline-size: 20%">fog</div><div>morning tide rolls in</div></div>
+<div class="row"><div style="max-inline-size: max-content">Gull</div><div>calls over slate water</div></div>
+<div class="row"><div class="bb" style="max-inline-size: 90px">Boxed sail</div><div>rope and canvas</div></div>
+<div class="row"><div style="min-inline-size: 120px; max-inline-size: 60px">min wins</div><div>over the max</div></div>
+<div class="row"><div style="flex: 0 0 200px; max-inline-size: 110px">Lantern on a long quay</div><div>stone</div></div>
+<div class="col"><div style="max-inline-size: 140px">A narrow column of words that wraps twice</div><div style="max-inline-size: 45%">Percent of the flex container</div><div style="align-self: flex-start; max-inline-size: 70px">Start aligned wrapping text</div></div>
+<div class="wrap"><span class="ib" style="width: 180px; max-inline-size: 90px">Explicit width clamped</span><span class="ib" style="max-inline-size: 40%">Shrink to fit yet capped by a percent of the line</span></div>
+<div class="wrap"><span class="ib"><div style="width: 200px; max-inline-size: 75px; border: 1px solid">inner block</div></span>after the box</div>
+<div class="wrap"><span class="ib" style="max-inline-size: min-content">two words</span> <span class="ib" style="width: 50%; max-inline-size: fit-content">fit</span> <span class="ib bb" style="width: 160px; max-inline-size: 30%">padded</span></div>
+</body>
+</html>

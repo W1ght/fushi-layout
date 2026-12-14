@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/orthogonal-max-inline-size">
+<title>Orthogonal flows: max-inline-size percentages resolve against the containing block size along the child's inline axis</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.vdef { writing-mode: vertical-rl; width: 240px; height: 160px; border: 1px solid; margin-bottom: 8px; }
+.vauto { writing-mode: vertical-rl; height: 160px; border: 1px solid; margin-bottom: 8px; }
+.h { writing-mode: horizontal-tb; width: 300px; border: 1px solid; }
+.hdef { width: 300px; height: 200px; border: 1px solid; margin-bottom: 8px; }
+.hauto { width: 300px; border: 1px solid; margin-bottom: 8px; }
+.v { writing-mode: vertical-rl; height: 220px; border: 1px solid; }
+.flexcol { display: flex; flex-direction: column; width: 300px; height: 180px; border: 1px solid; margin-bottom: 8px; }
+.flexcol > div { writing-mode: vertical-rl; flex: 1 1 0px; border: 1px solid; }
+.bb { box-sizing: border-box; padding: 0 12px; }
+</style>
+</head>
+<body>
+<div class="vdef"><div class="h" style="max-inline-size: 50%">縦書きの箱に横書きの段落を置く。</div><div class="h" style="max-inline-size: 80px">幅の上限は八十。</div><div class="h bb" style="max-inline-size: 40%">内側に余白あり。</div></div>
+<div class="vauto"><div class="h" style="max-inline-size: 50%">親の幅が決まらないときは初期包含ブロックの幅を基準にする。</div><div class="h" style="max-inline-size: 90px">固定値は常に効く。</div></div>
+<div class="hdef"><div class="v" style="max-inline-size: 50%">横書きの親の高さで割合を解く。</div><div class="v" style="max-inline-size: 70px">七十まで。</div></div>
+<div class="hauto"><div class="v" style="max-inline-size: 50%">親の高さが自動なら割合は無視。</div><div class="v" style="max-inline-size: 70px">七十まで。</div></div>
+<div class="flexcol"><div style="max-inline-size: 40%">主軸は行の向き。</div><div>残りの空間を受け取る。</div></div>
+</body>
+</html>

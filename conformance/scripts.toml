@@ -42,6 +42,7 @@ features = [
   "text-align-justify",
   "text-wrap-balance",   # text-wrap: balance（Blink 打分断行 / 二分平衡宽度）
   "text-wrap-pretty",    # text-wrap: pretty（段末至多 4 行的打分断行）
+  "max-inline-size",     # flex 项（主轴冻结 / 交叉轴）与 inline-block 的行内轴上限及内在尺寸贡献
 ]
 owners = []
 
@@ -89,6 +90,7 @@ features = [
   "font-fallback",
   "text-wrap-balance",   # text-wrap: balance（含 ruby 时走二分平衡宽度）
   "text-wrap-pretty",    # text-wrap: pretty
+  "orthogonal-max-inline-size",  # 正交流里 max-inline-size 百分比按子盒行内轴方向的包含块尺寸解析
 ]
 owners = []
 
@@ -182,7 +184,11 @@ features = ["shaping", "line-break"]
 [scripts.mongolian]
 name = "Mongolian"
 tier = 1
-features = ["vertical", "joining"]
+features = [
+  "vertical",
+  "joining",
+  "max-inline-size",     # vertical-lr 块、inline-block、flex 项与正交子块的行内轴上限
+]
 
 [scripts.greek]
 name = "Greek"
