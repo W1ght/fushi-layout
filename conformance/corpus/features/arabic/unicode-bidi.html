@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="arabic/unicode-bidi">
+<title>Arabic paragraphs with isolate, embed, override and plaintext inline boxes</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-arabic); }
+p { width: 18em; margin: 4px 0; }
+.iso { direction: ltr; unicode-bidi: isolate; }
+.emb { direction: ltr; unicode-bidi: embed; }
+.ovr { direction: ltr; unicode-bidi: bidi-override; }
+.plain { unicode-bidi: plaintext; }
+</style>
+</head>
+<body>
+<p>اسم الملف <span class="iso">notes-v2.txt</span> وحجمه 14 كيلوبايت.</p>
+<p>الرمز <span class="emb">AB-12, CD</span> مكتوب هنا.</p>
+<p>ترتيب مفروض: <span class="ovr">مرحبا</span> انتهى.</p>
+<p>التعليق: <bdi>Great book!</bdi> من القارئ.</p>
+<div class="plain" style="width: 18em">Order first, ثم العربية.<br>العربية أولاً then Latin.</div>
+</body>
+</html>

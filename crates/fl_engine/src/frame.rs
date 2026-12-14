@@ -925,6 +925,43 @@ impl PaintRuns {
         }
     }
 
+    /// `sideways-lr` 的行内轴自下而上：把 `start` 起在排版阶段记录的文字与装饰线沿 y 轴镜像
+    /// （`y' = sum − y`）。侧转字形的线性变换同时把 `b`、`d` 取反（与 [`Self::transform`] 的
+    /// `sy = −1` 一致）；直立字形不翻转轮廓，只镜像原点。
+    pub fn mirror_y_from(&mut self, start: usize, sum: f64) {
+        for index in start..self.entries.len() {
+            let (_, linear, item) = &mut self.entries[index];
+            let Some(item) = item.as_mut() else {
+                continue;
+            };
+            let rotated = linear[1] != 0.0;
+            if rotated {
+                let [a, b, c, d] = *linear;
+                *linear = [a, -b, c, -d];
+            }
+            match item {
+                DisplayItem::GlyphRun {
+                    baseline_y, glyphs, ..
+                } => {
+                    // 竖排侧转 run 的 `baseline_y` 记的是物理 x 基线，不随 y 镜像。
+                    if !rotated {
+                        *baseline_y = sum - *baseline_y;
+                    }
+                    for g in glyphs {
+                        g.y = sum - g.y;
+                        if rotated {
+                            g.y_advance = -g.y_advance;
+                        }
+                    }
+                }
+                DisplayItem::TextDecoration { y, .. } => {
+                    *y = sum - *y;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// 先完成折叠、弹性布局及分栏平移，再在 CSS 像素上对齐基线。
     /// 整段只平移一次，保留基字与附标、装饰线的相对位置，不动 L1 几何。
     pub fn snap_line_origins(&mut self) {

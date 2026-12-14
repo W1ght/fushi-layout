@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>text-orientation mixed, upright, sideways and the legacy sideways-right alias</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); writing-mode: vertical-rl; height: 260px; }
+p { margin: 0 6px; }
+.up { text-orientation: upright; }
+.side { text-orientation: sideways; }
+.alias { text-orientation: sideways-right; }
+.lr { writing-mode: vertical-lr; }
+.big { font-size: 1.5em; }
+.bad { text-orientation: diagonal; }
+</style>
+</head>
+<body>
+<p>混排の列：ABC 2026年、「引用」とWeb。</p>
+<p class="up">直立の列：ABC 2026年、Web版。</p>
+<p class="side">横倒しの列：ABC 2026年、Web版。</p>
+<p class="alias">旧別名の列：Font &amp; Glyph。</p>
+<p class="side">基線<span class="big">Big</span>揃え<small>small</small>の列。</p>
+<p class="lr side">左から右へ横倒し：the second column wraps here.</p>
+<p>列内で<span class="up">UP</span>と<span class="side">side</span>を切替。</p>
+<p class="up bad">無効値は直立のまま：XYZ。</p>
+</body>
+</html>

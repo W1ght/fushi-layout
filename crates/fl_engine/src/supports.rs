@@ -80,7 +80,13 @@ fn term(group: &str, depth: usize) -> Option<bool> {
         "text-align" => parse_text_align(value).is_some(),
         "word-break" => matches!(value, "normal" | "keep-all" | "break-all" | "break-word"),
         "overflow-wrap" | "word-wrap" => matches!(value, "normal" | "break-word" | "anywhere"),
-        "writing-mode" => matches!(value, "horizontal-tb" | "vertical-rl"),
+        "writing-mode" => matches!(
+            value,
+            "horizontal-tb" | "vertical-rl" | "sideways-rl" | "sideways-lr"
+        ),
+        "text-orientation" | "unicode-bidi" => {
+            crate::writing_modes::supports(name.as_str(), value).unwrap_or(false)
+        }
         "box-sizing" => matches!(value, "content-box" | "border-box"),
         "direction" => matches!(value, "rtl" | "ltr"),
         _ => false,

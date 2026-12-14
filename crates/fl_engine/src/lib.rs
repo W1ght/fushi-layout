@@ -31,6 +31,7 @@ pub mod vertical_orientation;
 #[cfg(all(windows, feature = "windows-skia"))]
 mod windows_face;
 pub mod woff;
+pub mod writing_modes;
 
 use std::fs;
 use std::path::{Path, PathBuf};

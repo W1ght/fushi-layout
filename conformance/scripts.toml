@@ -62,6 +62,7 @@ features = [
   "line-break",
   "text-align-justify",  # kashida 之外的拉伸对齐
   "numerals",            # 阿拉伯-印度数字与 bidi
+  "unicode-bidi",        # 行内 isolate / embed / bidi-override / isolate-override / plaintext 与 bdi / bdo
 ]
 owners = []
 
@@ -86,6 +87,8 @@ features = [
   "kinsoku",             # 行首行尾禁则（line-break: strict/normal/loose）
   "punctuation-trim",    # 标点挤压（text-spacing-trim）
   "tate-chu-yoko",       # 纵中横 text-combine-upright
+  "text-orientation",    # text-orientation mixed / upright / sideways 与竖排 central / alphabetic 基线
+  "sideways-writing-mode", # writing-mode: sideways-rl / sideways-lr
   "emphasis-marks",      # 着重号 text-emphasis
   "font-fallback",
   "text-wrap-balance",   # text-wrap: balance（含 ruby 时走二分平衡宽度）

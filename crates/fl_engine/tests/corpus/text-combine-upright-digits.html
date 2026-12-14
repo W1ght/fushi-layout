@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>text-combine-upright digits is not supported by Blink and is dropped at parse time</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); writing-mode: vertical-rl; height: 220px; }
+p { margin: 0 6px; }
+.digits { text-combine-upright: digits 2; }
+.all { text-combine-upright: all; }
+.all .digits { text-combine-upright: digits; }
+@supports (text-combine-upright: digits 2) { .flag { color: #c00; } }
+</style>
+</head>
+<body>
+<p class="digits flag">平成12年3月の記録。</p>
+<p>令和<span class="all">8</span>年<span class="all">12</span>月<span class="all">345</span>号<span class="all">2026</span>。</p>
+<p>入れ子でも<span class="all">9<span class="digits">9</span></span>のまま。</p>
+</body>
+</html>
