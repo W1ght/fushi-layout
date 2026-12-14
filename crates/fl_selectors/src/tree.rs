@@ -97,7 +97,7 @@ pub fn legacy_case_insensitive_attr(name: &str) -> bool {
     )
 }
 
-fn element_children<T: Tree>(t: &T, id: T::Id) -> impl Iterator<Item = T::Id> + '_ {
+fn element_children<'a, T: Tree>(t: &'a T, id: T::Id) -> impl Iterator<Item = T::Id> + 'a {
     t.children(id).iter().copied().filter(move |&c| t.is_element(c))
 }
 
@@ -218,27 +218,23 @@ fn auto_direction<T: Tree>(t: &T, id: T::Id) -> Option<Dir> {
         Some("input") => return strong_dir(t.attr(id, "value").unwrap_or("")),
         _ => {}
     }
-    first_strong_in(t, id, true)
+    first_strong_in(t, id)
 }
 
-fn first_strong_in<T: Tree>(t: &T, id: T::Id, root: bool) -> Option<Dir> {
-    if !root {
-        if let Some(tag) = t.local_name(id) {
-            if matches!(tag, "bdi" | "script" | "style" | "textarea") || t.attr(id, "dir").is_some()
-            {
-                return None;
-            }
-        }
-    }
-    for &c in t.children(id) {
-        if let Some(s) = t.text(c) {
+/// 树序找首个强方向字符（显式栈，深 DOM 不耗尽调用栈）。
+fn first_strong_in<T: Tree>(t: &T, id: T::Id) -> Option<Dir> {
+    let mut stack: Vec<T::Id> = t.children(id).iter().rev().copied().collect();
+    while let Some(n) = stack.pop() {
+        if let Some(s) = t.text(n) {
             if let Some(d) = strong_dir(s) {
                 return Some(d);
             }
-        } else if t.is_element(c) {
-            if let Some(d) = first_strong_in(t, c, false) {
-                return Some(d);
+        } else if let Some(tag) = t.local_name(n) {
+            if matches!(tag, "bdi" | "script" | "style" | "textarea") || t.attr(n, "dir").is_some()
+            {
+                continue;
             }
+            stack.extend(t.children(n).iter().rev().copied());
         }
     }
     None
@@ -261,11 +257,12 @@ pub fn text_content<T: Tree>(t: &T, id: T::Id) -> String {
 }
 
 fn collect_text<T: Tree>(t: &T, id: T::Id, out: &mut String) {
-    for &c in t.children(id) {
-        if let Some(s) = t.text(c) {
+    let mut stack: Vec<T::Id> = t.children(id).iter().rev().copied().collect();
+    while let Some(n) = stack.pop() {
+        if let Some(s) = t.text(n) {
             out.push_str(s);
-        } else if t.is_element(c) {
-            collect_text(t, c, out);
+        } else if t.is_element(n) {
+            stack.extend(t.children(n).iter().rev().copied());
         }
     }
 }
@@ -509,11 +506,13 @@ fn form_owner<T: Tree>(t: &T, id: T::Id) -> Option<T::Id> {
     None
 }
 
+/// 树序遍历后代元素（显式栈）。
 fn walk_elements<T: Tree>(t: &T, id: T::Id, f: &mut dyn FnMut(T::Id)) {
-    for &c in t.children(id) {
-        if t.is_element(c) {
-            f(c);
-            walk_elements(t, c, f);
+    let mut stack: Vec<T::Id> = t.children(id).iter().rev().copied().collect();
+    while let Some(n) = stack.pop() {
+        if t.is_element(n) {
+            f(n);
+            stack.extend(t.children(n).iter().rev().copied());
         }
     }
 }
