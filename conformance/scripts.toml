@@ -40,6 +40,7 @@ features = [
   "text-decoration",     # 下划线 / 删除线 / text-underline-position
   "letter-word-spacing",
   "text-align-justify",
+  "max-inline-size",     # flex 项（主轴冻结 / 交叉轴）与 inline-block 的行内轴上限及内在尺寸贡献
 ]
 owners = []
 
@@ -85,6 +86,7 @@ features = [
   "tate-chu-yoko",       # 纵中横 text-combine-upright
   "emphasis-marks",      # 着重号 text-emphasis
   "font-fallback",
+  "orthogonal-max-inline-size",  # 正交流里 max-inline-size 百分比按子盒行内轴方向的包含块尺寸解析
 ]
 owners = []
 
@@ -178,7 +180,11 @@ features = ["shaping", "line-break"]
 [scripts.mongolian]
 name = "Mongolian"
 tier = 1
-features = ["vertical", "joining"]
+features = [
+  "vertical",
+  "joining",
+  "max-inline-size",     # vertical-lr 块、inline-block、flex 项与正交子块的行内轴上限
+]
 
 [scripts.greek]
 name = "Greek"

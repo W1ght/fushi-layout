@@ -356,6 +356,10 @@
       "pass": 12,
       "total": 12
     },
+    "japanese/orthogonal-max-inline-size": {
+      "pass": 0,
+      "total": 0
+    },
     "japanese/punctuation-trim": {
       "pass": 12,
       "total": 12
@@ -408,6 +412,10 @@
       "pass": 12,
       "total": 12
     },
+    "latin/max-inline-size": {
+      "pass": 0,
+      "total": 0
+    },
     "latin/text-align-justify": {
       "pass": 6,
       "total": 6
@@ -423,6 +431,10 @@
     "mongolian/joining": {
       "pass": 6,
       "total": 6
+    },
+    "mongolian/max-inline-size": {
+      "pass": 0,
+      "total": 0
     },
     "mongolian/vertical": {
       "pass": 6,

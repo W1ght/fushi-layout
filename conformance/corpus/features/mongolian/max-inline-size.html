@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="mn-Mong">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="mongolian/max-inline-size">
+<title>vertical-lr: max-inline-size limits the physical height of blocks, inline-blocks, flex items and orthogonal children</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-mongolian); }
+.lr { writing-mode: vertical-lr; height: 200px; border: 1px solid; margin-bottom: 8px; }
+.lr > div { border: 1px solid; }
+.bb { box-sizing: border-box; padding: 6px 0; }
+.line { width: 300px; margin-bottom: 8px; }
+.ib { display: inline-block; writing-mode: vertical-lr; border: 1px solid; }
+.flexcol { display: flex; flex-direction: column; width: 300px; height: 200px; border: 1px solid; margin-bottom: 8px; }
+.flexcol > div { writing-mode: vertical-lr; flex: 1 1 0px; border: 1px solid; }
+</style>
+</head>
+<body>
+<div class="lr"><div style="max-inline-size: 120px">ᠰᠠᠷ᠎ᠠ ᠣᠳᠣ ᠲᠠᠯ᠎ᠠ ᠤᠰᠤ ᠭᠠᠯ ᠮᠣᠷᠢ ᠨᠣᠮ ᠪᠢᠴᠢᠭ</div><div style="max-inline-size: 50%">ᠮᠣᠷᠢ ᠨᠣᠮ ᠰᠠᠷ᠎ᠠ ᠣᠳᠣ ᠤᠰᠤ ᠭᠠᠯ</div><div style="max-inline-size: max-content">ᠣᠳᠣ</div><div class="bb" style="max-inline-size: 90px">ᠤᠰᠤ ᠭᠠᠯ ᠲᠠᠯ᠎ᠠ ᠮᠣᠷᠢ</div><div style="min-inline-size: 150px; max-inline-size: 60px">ᠨᠣᠮ ᠪᠢᠴᠢᠭ</div></div>
+<div class="lr" style="width: 260px"><div style="writing-mode: horizontal-tb; width: 220px; max-inline-size: 50%">ᠮᠣᠩᠭᠣᠯ ᠪᠢᠴᠢᠭ 2026</div><div style="writing-mode: horizontal-tb; width: 220px; max-inline-size: 90px">ᠰᠠᠷ᠎ᠠ ᠣᠳᠣ</div></div>
+<div class="line">ᠮᠣᠷᠢ <span class="ib" style="height: 160px; max-inline-size: 90px">ᠲᠠᠯ᠎ᠠ ᠤᠰᠤ ᠭᠠᠯ ᠨᠣᠮ</span> <span class="ib" style="max-inline-size: min-content">ᠣᠳᠣ ᠰᠠᠷ᠎ᠠ</span> ᠨᠣᠮ</div>
+<div class="flexcol"><div style="max-inline-size: 30%">ᠮᠣᠷᠢ ᠨᠣᠮ</div><div>ᠤᠰᠤ ᠭᠠᠯ ᠰᠠᠷ᠎ᠠ</div></div>
+</body>
+</html>
