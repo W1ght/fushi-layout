@@ -38,6 +38,8 @@ features = [
   "combining-marks",     # 越南语叠加声调符、组合附加符定位
   "text-transform",      # 土耳其语 i/İ 等按 lang 的大小写映射
   "text-decoration",     # 下划线 / 删除线 / text-underline-position
+  "text-decoration-geometry", # 粗细、偏移、线型、skip-ink、跨盒传播（Blink DecorationGeometry）
+  "text-stroke",         # -webkit-text-stroke
   "letter-word-spacing",
   "text-align-justify",
 ]
@@ -84,6 +86,8 @@ features = [
   "punctuation-trim",    # 标点挤压（text-spacing-trim）
   "tate-chu-yoko",       # 纵中横 text-combine-upright
   "emphasis-marks",      # 着重号 text-emphasis
+  "emphasis-styles",     # 着重号全部形状、填充、字符串与位置组合（含竖排、纵中横）
+  "vertical-decoration", # 竖排装饰线：over/under 互换、left/right、线型
   "font-fallback",
 ]
 owners = []

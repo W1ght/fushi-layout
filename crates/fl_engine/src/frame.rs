@@ -1,4 +1,5 @@
-//! fl-display/1：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
+//! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
+//! 第 2 版只做加法：新增 `glyph_stroke`（`-webkit-text-stroke`）。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -23,7 +24,7 @@ pub(crate) mod tiles;
 #[path = "windows_marks.rs"]
 mod windows_marks;
 
-pub const SCHEMA: &str = "fl-display/1";
+pub const SCHEMA: &str = "fl-display/2";
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
@@ -88,6 +89,27 @@ pub enum Command {
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
     },
+    /// 字形轮廓描边（`-webkit-text-stroke`），紧跟在同一组字形的 `glyph_run` 之后绘制。
+    /// 字段与 `glyph_run` 相同；`width` 为 CSS px 笔宽，轮廓两侧各占一半，
+    /// 尖角连接（斜接上限 4）、平头端点，随 `linear` 一起变换。
+    GlyphStroke {
+        font: usize,
+        font_size: f64,
+        font_weight: u16,
+        color: [u8; 4],
+        width: f64,
+        linear: Linear,
+        glyphs: Vec<PositionedGlyph>,
+    },
+}
+
+/// 竖排装饰线的矢量图样（虚线、圆点、波浪线）。资源与矩形在排版时生成，
+/// 物化时只按首个兼容矩形的最终位移平移，覆盖其后 `count` 个兼容矩形。
+pub(crate) struct VerticalPath {
+    pub uri: String,
+    pub rect: Rect,
+    pub anchor: [f64; 2],
+    pub count: usize,
 }
 
 type RasterResult = Result<Option<(Rect, tiny_skia::Pixmap)>, String>;
@@ -505,6 +527,20 @@ impl Scene {
                     }
                 }
             }
+            if let Some(path) = runs.vertical_paths.remove(&index) {
+                if let (true, DisplayItem::TextDecoration { x, y, .. }) =
+                    (*linear == IDENTITY, &item)
+                {
+                    let rect = Rect {
+                        x: path.rect.x + x - path.anchor[0],
+                        y: path.rect.y + y - path.anchor[1],
+                        width: path.rect.width,
+                        height: path.rect.height,
+                    };
+                    self.image(&path.uri, rect);
+                    vector_end = index + path.count;
+                }
+            }
             if index < vector_end {
                 self.legacy.push(item);
                 continue;
@@ -554,6 +590,18 @@ impl Scene {
                         linear: *linear,
                         glyphs: glyphs.clone(),
                     });
+                    // Blink 先填充后描边（`kFillStroke`）。
+                    if let Some(&(width, stroke)) = runs.glyph_strokes.get(&index) {
+                        self.commands.push(Command::GlyphStroke {
+                            font,
+                            font_size: *font_size,
+                            font_weight: *font_weight,
+                            color: stroke,
+                            width,
+                            linear: *linear,
+                            glyphs: glyphs.clone(),
+                        });
+                    }
                 }
                 DisplayItem::TextDecoration {
                     x,
@@ -562,6 +610,26 @@ impl Scene {
                     thickness,
                     color,
                 } => {
+                    if runs.vertical_rules.contains_key(&index) {
+                        // 竖排的线沿 y 延伸，线框的物理 x 等同横排的块向 y，按 CSS 像素吸附。
+                        self.commands.push(Command::Box {
+                            rect: Rect {
+                                x: if *linear == IDENTITY {
+                                    (*x + 0.5).floor()
+                                } else {
+                                    *x
+                                },
+                                y: *y,
+                                width: *width,
+                                height: *thickness,
+                            },
+                            radii: [[0.; 2]; 4],
+                            widths: None,
+                            color: *color,
+                        });
+                        self.legacy.push(item);
+                        continue;
+                    }
                     let clip = runs.ink_clips.remove(&index);
                     let edge = |x: f64, clip: bool| {
                         if clip {
@@ -674,6 +742,11 @@ pub(crate) struct PaintRuns {
     vertical_marks: BTreeMap<usize, [f64; 2]>,
     ink_clips: BTreeMap<usize, InkClip>,
     decoration_paths: BTreeMap<usize, crate::layout::decoration_paint::Vector>,
+    /// 字形 run 的描边宽度与颜色（`-webkit-text-stroke`）。
+    glyph_strokes: BTreeMap<usize, (f64, [u8; 4])>,
+    /// 竖排装饰线；值为它跟随的字形 run，列原点吸附时一起平移。
+    vertical_rules: BTreeMap<usize, Option<usize>>,
+    vertical_paths: BTreeMap<usize, VerticalPath>,
     /// 横排字形段及其前后装饰。显式登记，避免将竖排和纵中横误当成普通横排。
     horizontal: Vec<(std::ops::Range<usize>, f64)>,
     /// 竖排各字形段的首字形相对整列起点的偏移。与横排基线独立，保留侧转文字的局部位置。
@@ -696,6 +769,26 @@ impl PaintRuns {
     #[cfg(all(windows, feature = "windows-skia"))]
     pub(crate) fn register_vertical_mark(&mut self, center: [f64; 2]) {
         self.vertical_marks.insert(self.entries.len(), center);
+    }
+
+    pub(crate) fn record_glyph_stroke(&mut self, index: usize, width: f64, color: [u8; 4]) {
+        self.glyph_strokes.insert(index, (width, color));
+    }
+    /// 逐个列出字形 run 的槽位与所有者，供描边等按样式补登记。
+    pub(crate) fn glyph_runs(&self) -> Vec<(usize, NodeId)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (owner, _, item))| {
+                matches!(item, Some(DisplayItem::GlyphRun { .. })).then_some((i, *owner))
+            })
+            .collect()
+    }
+    pub(crate) fn register_vertical_rule(&mut self, index: usize, follows: Option<usize>) {
+        self.vertical_rules.insert(index, follows);
+    }
+    pub(crate) fn register_vertical_path(&mut self, index: usize, path: VerticalPath) {
+        self.vertical_paths.insert(index, path);
     }
 
     pub fn record_ink_clip(&mut self, index: usize, clip: InkClip) {
@@ -798,6 +891,7 @@ impl PaintRuns {
     pub fn snap_line_origins(&mut self) {
         // 与 Blink ComputePhysicalBoxGeometry 一致，横竖排都只对齐物理 y 轴上的行框原点。
         // 先还原最终列顶再平移整段，不单独吸附每个字形，也不改变选择范围的几何。
+        let mut column_shift = BTreeMap::new();
         for (index, local_y) in std::mem::take(&mut self.vertical) {
             let Some(DisplayItem::GlyphRun { glyphs, .. }) = &mut self.entries[index].2 else {
                 continue;
@@ -807,6 +901,16 @@ impl PaintRuns {
             let dy = (top + 0.5).floor() - top;
             for g in glyphs {
                 g.y += dy;
+            }
+            column_shift.insert(index, dy);
+        }
+        // 竖排装饰线与所属字形 run 同步平移。
+        for (&index, follows) in &self.vertical_rules {
+            let Some(dy) = follows.and_then(|run| column_shift.get(&run)) else {
+                continue;
+            };
+            if let Some(DisplayItem::TextDecoration { y, .. }) = &mut self.entries[index].2 {
+                *y += dy;
             }
         }
         for (range, local_baseline) in std::mem::take(&mut self.horizontal) {
@@ -843,6 +947,15 @@ impl PaintRuns {
         }
         if !self.decoration_paths.is_empty() {
             self.decoration_paths.split_off(&n);
+        }
+        if !self.glyph_strokes.is_empty() {
+            self.glyph_strokes.split_off(&n);
+        }
+        if !self.vertical_rules.is_empty() {
+            self.vertical_rules.split_off(&n);
+        }
+        if !self.vertical_paths.is_empty() {
+            self.vertical_paths.split_off(&n);
         }
         while self.visual_lines.last().is_some_and(|range| range.end > n) {
             self.visual_lines.pop();

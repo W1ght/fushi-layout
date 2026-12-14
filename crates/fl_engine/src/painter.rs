@@ -260,6 +260,54 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     }
                 }
             }
+            Command::GlyphStroke {
+                font,
+                font_size,
+                font_weight,
+                color,
+                width,
+                glyphs,
+                linear,
+            } => {
+                if color[3] == 0 || *width <= 0. || *font_size <= 0. {
+                    continue;
+                }
+                let face = faces
+                    .get(*font)
+                    .and_then(|f| f.rustybuzz_face(*font_weight))
+                    .ok_or("未注册的字体")?;
+                let upem = f64::from(face.units_per_em());
+                let scale = (*font_size * dpr / upem) as f32;
+                let brush = paint(*color);
+                // 笔宽在字体设计单位中给出，随字形变换一起映射到设备像素。
+                let stroke = tiny_skia::Stroke {
+                    width: (*width * upem / *font_size) as f32,
+                    miter_limit: 4.,
+                    line_cap: tiny_skia::LineCap::Butt,
+                    line_join: tiny_skia::LineJoin::Miter,
+                    dash: None,
+                };
+                let [a, b, c, d] = linear.map(|k| k as f32 * scale);
+                for glyph in glyphs {
+                    let gid = GlyphId(glyph.glyph_id);
+                    if gid.0 >= face.number_of_glyphs() {
+                        return Err("字形编号越界".into());
+                    }
+                    let mut outline = Outline::default();
+                    face.outline_glyph(gid, &mut outline);
+                    if let Some(path) = outline.0.finish() {
+                        let transform = Transform::from_row(
+                            a,
+                            b,
+                            -c,
+                            -d,
+                            (glyph.x * dpr) as f32,
+                            (glyph.y * dpr) as f32,
+                        );
+                        surface.stroke_path(&path, &brush, &stroke, transform, None);
+                    }
+                }
+            }
         }
     }
     if !stack.is_empty() {

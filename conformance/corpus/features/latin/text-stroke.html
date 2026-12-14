@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/text-stroke">
+<title>Latin -webkit-text-stroke widths, colors and fill</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 30px; }
+.one { -webkit-text-stroke: 1px #be123c; }
+.thin { -webkit-text-stroke-width: thin; -webkit-text-stroke-color: #0f766e; }
+.medium { -webkit-text-stroke: medium; color: #1d4ed8; }
+.thick { -webkit-text-stroke: thick #7c2d12; -webkit-text-fill-color: #fde68a; }
+.hollow { -webkit-text-stroke: 1.5px #111827; -webkit-text-fill-color: transparent; }
+.inherit span { font-size: 20px; }
+.under { -webkit-text-stroke: 2px #6d28d9; text-decoration: underline; }
+</style>
+</head>
+<body>
+<p><span class="one">Stroked one</span> <span class="thin">thin keyword</span></p>
+<p><span class="medium">medium current color</span></p>
+<p><span class="thick">thick over pale fill</span></p>
+<p class="hollow inherit">Hollow outline <span>inherited by smaller text</span></p>
+<p><span class="under">rule is not stroked</span></p>
+</body>
+</html>

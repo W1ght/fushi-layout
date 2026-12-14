@@ -109,8 +109,10 @@ fn underline_position_and_explicit_lengths() {
     assert_eq!(offset[0].y, 3.);
     assert_eq!(offset[0].thickness, 3.);
     assert_eq!(offset[0].color, [170, 187, 204, 255]);
-    let none = marks("body{text-decoration:underline 0px}", "XX");
-    assert!(none.is_empty());
+    // Blink `TextDecorationInfo::ComputeThickness`：HTML 文字的线至少 1px，0px 不会去掉线。
+    let thin = marks("body{text-decoration:underline 0px}", "XX");
+    assert_eq!(thin.len(), 1);
+    assert_eq!(thin[0].thickness, 1.);
 }
 
 #[test]
@@ -191,7 +193,7 @@ fn patterned_text_uses_inert_vectors_without_changing_legacy_commands() {
         &Axes::default(),
     )
     .unwrap();
-    assert_eq!(frame.schema, "fl-display/1");
+    assert_eq!(frame.schema, fl_engine::frame::SCHEMA);
     let paths: Vec<_> = frame
         .images
         .iter()
@@ -440,4 +442,125 @@ fn skip_ink_auto_is_per_cluster_not_per_font_or_language() {
     // p 的墨迹避让区可以延伸到相邻字身。自动模式只保留这一个缺口，
     // 强制 all 会另行扣除两侧汉字轮廓所占的笔画带。
     assert!(width(&mixed) > width(&sample("all", "東p西")));
+}
+
+#[test]
+fn block_ancestors_propagate_but_atomic_inlines_stop_the_rule() {
+    // 块级祖先的装饰进入流内块后代（Blink 的行盒根装饰盒）。
+    let lines = marks(
+        "div{text-decoration:underline red} p{margin:0}",
+        "<div><p>XX</p></div>",
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].color, [255, 0, 0, 255]);
+    // inline-block 截断传播，它之后的普通文字仍有线。
+    let lines = marks(
+        "",
+        r#"<u>XX<span style="display:inline-block">XX</span>XX</u>"#,
+    );
+    assert_eq!(lines.len(), 2);
+    assert!(lines.iter().all(|m| m.width == 40.));
+}
+
+#[test]
+fn outer_decorations_paint_before_inner_ones() {
+    let lines = marks(
+        "body{text-decoration:underline red} span{text-decoration:underline blue}",
+        "<span>XX</span>",
+    );
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].color, [255, 0, 0, 255]);
+    assert_eq!(lines[1].color, [0, 0, 255, 255]);
+}
+
+#[test]
+fn rounded_lengths_and_auto_gap_follow_blink() {
+    // 长度粗细四舍五入；auto 偏移的间隙为 max(1, ceil(t/2))。
+    let lines = marks("body{text-decoration:underline 2.6px}", "XX");
+    assert_eq!(lines[0].thickness, 3.);
+    assert_eq!(lines[0].y, 2.);
+    // 双线的第二条相距粗细加 1px。
+    let lines = marks("body{text-decoration:underline double 2px}", "XX");
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1].y - lines[0].y, 3.);
+}
+
+#[test]
+fn text_stroke_follows_its_glyph_run() {
+    use fl_engine::{
+        dom::DomTree,
+        frame::Command,
+        pipeline::{render_frame, Axes},
+    };
+    let html = r#"<!doctype html><style>
+    @font-face {font-family:test;src:url("tests/corpus/assets/ahem.woff")}
+    body{margin:0;font-size:20px;font-family:test}
+    span{-webkit-text-stroke:2px blue}
+    </style><span>XX</span> YY"#;
+    let opts = RenderOptions {
+        case_id: "text-stroke".into(),
+        viewport_width: 200.,
+        viewport_height: 100.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let (_, _, frame) = render_frame(
+        DomTree::parse(html),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &opts,
+        &Axes::default(),
+    )
+    .unwrap();
+    let strokes: Vec<_> = frame
+        .commands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, cmd)| match cmd {
+            Command::GlyphStroke { width, color, .. } => Some((i, *width, *color)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(strokes.len(), 1);
+    let (index, width, color) = strokes[0];
+    assert_eq!((width, color), (2., [0, 0, 255, 255]));
+    assert!(matches!(
+        frame.commands[index - 1],
+        Command::GlyphRun { .. }
+    ));
+}
+
+#[test]
+fn vertical_text_gets_vertical_rules() {
+    let html = r#"<!doctype html><style>
+        @font-face {font-family:test;src:url("tests/corpus/assets/ahem.woff")}
+        body{margin:0;font-family:test;font-size:20px;writing-mode:vertical-rl;text-decoration-skip-ink:none}
+        </style><body><u>XXXX</u></body>"#;
+    let opts = RenderOptions {
+        case_id: "vertical-decoration".into(),
+        viewport_width: 200.,
+        viewport_height: 200.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let output = render_html(html, Path::new(env!("CARGO_MANIFEST_DIR")), &opts).unwrap();
+    let rules: Vec<_> = output
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::TextDecoration {
+                width, thickness, ..
+            } => Some((*width, *thickness)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rules.len(), 1);
+    // 竖排的线沿 y 延伸：宽为线粗，高为文字长度。
+    assert_eq!(rules[0], (2., 80.));
 }

@@ -56,7 +56,7 @@ use css_colors::parse_color;
 #[path = "decoration.rs"]
 pub(crate) mod decoration;
 #[path = "emphasis_style.rs"]
-mod emphasis_style;
+pub(crate) mod emphasis_style;
 #[path = "generated.rs"]
 pub(crate) mod generated;
 #[path = "supports.rs"]
@@ -440,7 +440,7 @@ pub struct ComputedStyle {
     pub ruby_align: RubyAlign,
     pub text_combine_upright: TextCombineUpright,
     pub text_spacing_trim: TextSpacingTrim,
-    pub text_emphasis: Option<String>,
+    pub(crate) text_emphasis: Option<emphasis_style::EmphasisMark>,
     pub(crate) emphasis_color: Option<[u8; 4]>,
     pub(crate) emphasis_under: bool,
     pub(crate) emphasis_left: bool,
@@ -2152,7 +2152,10 @@ fn apply_text_declaration(
         | "text-decoration-thickness"
         | "text-underline-position"
         | "text-underline-offset"
-        | "text-decoration-skip-ink" => {
+        | "text-decoration-skip-ink"
+        | "-webkit-text-stroke"
+        | "-webkit-text-stroke-width"
+        | "-webkit-text-stroke-color" => {
             decoration::apply(style, parent, key, val, ctx);
         }
         "hyphens" | "-webkit-hyphens" => {
@@ -4522,5 +4525,47 @@ mod tests {
         assert_eq!(pos(&style), (false, true));
         set(&mut style, "initial");
         assert_eq!(pos(&style), (false, false));
+    }
+
+    #[test]
+    fn emphasis_auto_shape_resolves_per_writing_mode_at_use_time() {
+        let parent = ComputedStyle::root_default(16.0, LineHeight::Normal);
+        let mut style = parent.clone();
+        emphasis_style::apply(&mut style, &parent, "text-emphasis", "open");
+        // Blink 158：横排排版模式下 auto 形状为 dot，竖排为 sesame。
+        assert_eq!(style.emphasis_mark().as_deref(), Some("\u{25E6}"));
+        let mut child = style.clone();
+        child.writing_mode = WritingMode::VerticalRl;
+        assert_eq!(child.emphasis_mark().as_deref(), Some("\u{FE46}"));
+        emphasis_style::apply(&mut style, &parent, "text-emphasis-style", "'\u{203B}x'");
+        assert_eq!(style.emphasis_mark().as_deref(), Some("\u{203B}"));
+        assert!(!emphasis_style::can_receive_emphasis(' '));
+        assert!(!emphasis_style::can_receive_emphasis('\u{200D}'));
+        assert!(emphasis_style::can_receive_emphasis('\u{3002}'));
+    }
+
+    #[test]
+    fn text_stroke_keywords_scale_with_the_font() {
+        let parent = ComputedStyle::root_default(16.0, LineHeight::Normal);
+        let mut style = parent.clone();
+        let ctx = LengthContext {
+            em: 48.,
+            root_fs: 16.,
+            viewport_w: 800.,
+            viewport_h: 600.,
+            percent_base: None,
+        };
+        decoration::apply(&mut style, &parent, "-webkit-text-stroke", "thick red", ctx);
+        assert_eq!(
+            style.decoration.stroke.resolve([0; 4]),
+            Some((5., [255, 0, 0, 255]))
+        );
+        decoration::apply(&mut style, &parent, "-webkit-text-stroke-width", "10%", ctx);
+        assert_eq!(
+            style.decoration.stroke.resolve([0; 4]),
+            Some((5., [255, 0, 0, 255]))
+        );
+        decoration::apply(&mut style, &parent, "-webkit-text-stroke", "initial", ctx);
+        assert_eq!(style.decoration.stroke.resolve([0; 4]), None);
     }
 }
