@@ -21,7 +21,7 @@
 use super::shapes::ShapeExclusion;
 use super::{
     rejoin_cluster_fragments, trim_trailing_spaces, BlockResult, CollapsedMark, InlineItem,
-    LayoutContext, LineInfo, NodeId,
+    InlineSpace, LayoutContext, LineInfo, NodeId,
 };
 use crate::style::{ComputedStyle, FloatSide, WritingMode};
 use crate::text::floor_layout_unit;
@@ -358,10 +358,19 @@ impl LayoutContext<'_> {
         let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
         let natural = match self.resolve_length_raw(s.width, Some(cb_width)) {
             Some(v) => Self::to_content_size(v, hp, s.box_sizing),
-            None => {
-                let (min, max) = self.intrinsic_widths(id);
-                (cb_width - ml - mr - hp).max(min).min(max)
+            // 正交竖排浮动（Blink `ComputeMinMaxSizes` 对正交子盒先排版取块尺寸）：
+            // 收缩适应宽度就是它按自身书写模式排版后的块尺寸。
+            None if self.is_orthogonal_vertical_auto_width(id) => {
+                (self.measure_orthogonal_block(id).width - hp).max(0.0)
             }
+            // aspect-ratio 由确定的块尺寸换算出行内尺寸，在收缩适应的可用空间里求值。
+            None => match self.aspect_auto_width(id, &s, InlineSpace::fit_content(cb_width)) {
+                Some(w) => w,
+                None => {
+                    let (min, max) = self.intrinsic_widths(id);
+                    (cb_width - ml - mr - hp).max(min).min(max)
+                }
+            },
         };
         let content = self.clamp_content_width(natural, &s, cb_width, hp);
         (content, ml + content + hp + mr)
