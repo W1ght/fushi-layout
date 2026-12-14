@@ -31,11 +31,11 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
         run: |
-          list=""
           if [ -n "$BASE" ] && git diff --name-only -z "$BASE...$HEAD" > "$RUNNER_TEMP/changed.bin"; then
-            list="$RUNNER_TEMP/changed.bin"
+            node crates/fl_engine/scripts/determinism_paths.mjs < "$RUNNER_TEMP/changed.bin"
+          else
+            node crates/fl_engine/scripts/determinism_paths.mjs --all
           fi
-          node crates/fl_engine/scripts/determinism_paths.mjs "$list"
 
   rust:
     runs-on: ubuntu-latest

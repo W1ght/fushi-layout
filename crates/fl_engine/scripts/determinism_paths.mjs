@@ -3,9 +3,10 @@
 // 只有可能改变引擎输出或其构建的路径才跑；纯文档、README、conformance/hosts 或其他 CI 辅助脚本跳过。
 // main 上的 push（以及任何非 pull_request 事件）始终跑全矩阵；拿不到差异时也按「要跑」处理。
 //
-//   node crates/fl_engine/scripts/determinism_paths.mjs [<变更文件列表>]
-//   列表是 `git diff --name-only -z base...head` 的输出（NUL 分隔），由 workflow 生成；
-//   不给参数（非 pull_request 事件）或文件读不出来时跑全矩阵。脚本本身不调用外部命令。
+//   git diff --name-only -z base...head | node crates/fl_engine/scripts/determinism_paths.mjs
+//   node crates/fl_engine/scripts/determinism_paths.mjs --all
+//   变更文件列表（NUL 分隔）从标准输入读，由 workflow 生成；非 pull_request 事件或拿不到差异时
+//   workflow 传 `--all`，跑全矩阵。脚本本身不调用外部命令、不按参数打开文件。
 //   输出：把 `engine=true|false` 追加到 $GITHUB_OUTPUT（未设置时打印到标准输出）。
 import { appendFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -34,22 +35,19 @@ export function needsDeterminism(files) {
   return files.some((f) => ENGINE_PATHS.some((re) => re.test(f)));
 }
 
-/**
- * @param {string} list 变更文件列表的路径（NUL 分隔）；空串表示没有
- * @returns {string[] | null} 拿不到列表时为 null
- */
-function changedFiles(list) {
-  if (!list) return null;
+/** @returns {string[] | null} 传 `--all` 或标准输入读不出来时为 null */
+function changedFiles() {
+  if (process.argv.includes('--all')) return null;
   try {
-    return readFileSync(list, 'utf8').split('\0').filter(Boolean);
+    return readFileSync(0, 'utf8').split('\0').filter(Boolean);
   } catch (e) {
-    console.error(`读不出变更文件列表 ${list}：${e.message}`);
+    console.error(`读不出变更文件列表：${e.message}`);
     return null;
   }
 }
 
 function main() {
-  const files = changedFiles(process.argv[2] ?? '');
+  const files = changedFiles();
   let engine;
   if (files === null) {
     engine = true;
