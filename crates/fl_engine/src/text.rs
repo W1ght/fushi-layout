@@ -7,9 +7,12 @@
 //! - 双向文本使用 `unicode-bidi`（UAX #9）；
 //! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
 
+mod burmese;
+mod dictbe;
 mod khmer;
 mod lao;
 mod line_start;
+mod thai;
 pub(crate) use line_start::joins_initial_hyphen;
 
 use std::collections::BTreeSet;
@@ -432,123 +435,6 @@ impl LbUnit {
     }
 }
 
-/// 泰文断词使用 ICU4X 自带的 ICU 词典。单纯最长匹配可能吞掉下一个词的首字，
-/// 因此仿照 ICU 的 ThaiBreakEngine，只有后续也能切出词才优先选择该候选。
-fn thai_dictionary_breaks(text: &str, breaks: &mut BTreeSet<usize>) {
-    use icu_collections::char16trie::{Char16Trie, TrieResult};
-    use icu_provider::prelude::*;
-    use icu_segmenter::provider::{Baked, DictionaryForWordLineExtendedV1Marker};
-
-    fn thai_letter(c: char) -> bool {
-        matches!(c, '\u{0e01}'..='\u{0e3a}'|'\u{0e40}'..='\u{0e4e}')
-    }
-    if !text.chars().any(thai_letter) {
-        return;
-    }
-    let req = DataRequest {
-        locale: &"th".parse().expect("泰文区域标识"),
-        metadata: Default::default(),
-    };
-    let Ok(data) = DataProvider::<DictionaryForWordLineExtendedV1Marker>::load(&Baked, req)
-        .and_then(|resp| resp.take_payload())
-    else {
-        return;
-    };
-    let trie = Char16Trie::new(data.get().trie_data.clone());
-
-    // 仅在同一段泰文内搜索，保留与数字、标点、其他文字的原始边界。
-    let mut start = 0;
-    while let Some((offset, _)) = text[start..]
-        .char_indices()
-        .find(|&(_, ch)| thai_letter(ch))
-    {
-        let base = start + offset;
-        let run = text[base..].split(|ch| !thai_letter(ch)).next().unwrap();
-        start = base + run.len();
-        let mut words = Vec::new();
-        let mut offsets = Vec::new();
-        for (pos, _) in run.char_indices() {
-            offsets.push(base + pos);
-            let mut candidates = Vec::new();
-            let mut iter = trie.iter();
-            for (i, c) in run[pos..].chars().enumerate() {
-                match iter.next(c) {
-                    TrieResult::NoMatch => break,
-                    TrieResult::NoValue => {}
-                    TrieResult::Intermediate(_) => candidates.push(i + 1),
-                    TrieResult::FinalValue(_) => {
-                        candidates.push(i + 1);
-                        break;
-                    }
-                }
-            }
-            words.push(candidates);
-        }
-        let chars: Vec<char> = run.chars().collect();
-        let n = words.len();
-        if n < 2 {
-            continue;
-        }
-        let mut at = 0;
-        let mut desired = Vec::new();
-        while at < n {
-            let mut next = at;
-            let mut rank = 0;
-            for &len in words[at].iter().rev() {
-                let end = at + len;
-                let score = if end == n
-                    || words[end]
-                        .iter()
-                        .any(|&step| end + step == n || !words[end + step].is_empty())
-                {
-                    3
-                } else if !words[end].is_empty() {
-                    2
-                } else {
-                    1
-                };
-                if score > rank {
-                    next = end;
-                    rank = score;
-                }
-                if rank == 3 {
-                    break;
-                }
-            }
-            // 无法识别的词段并入短词；遇到可作为下一个词起点的位置再恢复词典切分。
-            if next - at < 3 && next < n && words[next].is_empty() {
-                next += 1;
-                while next < n && words[next].is_empty() {
-                    next += 1;
-                }
-            }
-            while next < n
-                && matches!(
-                    maps::general_category().get(chars[next]),
-                    GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
-                )
-            {
-                next += 1;
-            }
-            // 泰文缩写符、重复符应附着在前一个词后。
-            if next < n && chars[next] == 'ฯ' && !matches!(chars[next - 1], 'ฯ' | 'ๆ') {
-                next += 1;
-            }
-            if next < n && chars[next] == 'ๆ' && chars[next - 1] != 'ๆ' {
-                next += 1;
-            }
-            if next < n {
-                desired.push(offsets[next]);
-            }
-            at = next;
-        }
-        let old: Vec<_> = breaks.range(base + 1..base + run.len()).copied().collect();
-        for b in old {
-            breaks.remove(&b);
-        }
-        breaks.extend(desired);
-    }
-}
 /// 按 UAX #14 LB1、当前配置档与 CSS Text 3 §5.2 `word-break: break-all` 计算字符的行断类。
 ///
 /// 返回 `(base_lb, eff_lb, profile_reclassified, break_all_reclassified)`：
@@ -862,13 +748,11 @@ fn blocked_by_hyphens_and_inseparables(
     let right = units[i];
 
     // LB21: × (BA | HY | NS), BB ×；loose 例外：ID ÷ {U+2010, U+2013}。
-    // Blink 的 break-all 允许在字母或数字后的 HY 前换行；普通 CJK 表意字仍受 LB21 限制。
+    // Blink 的 break-all 按类对表允许在字母、数字、SA（含其组合标记）与部分标点后的 HY 前换行；
+    // 普通 CJK 表意字仍受 LB21 限制。
     let before_hyphen = word_break == WordBreak::BreakAll
         && right.raw_lb == UaxLb::Hyphen
-        && matches!(
-            left.base_lb,
-            UaxLb::Alphabetic | UaxLb::HebrewLetter | UaxLb::Numeric
-        );
+        && break_all_table_breaks(left, right, profile);
     if !before_hyphen
         && !allows_loose_hyphen_break(left, right, profile, word_break)
         && matches!(
@@ -1005,6 +889,91 @@ fn blocked_by_lb30(left: LbUnit, right: LbUnit) -> bool {
     let blocked_by_lb30_close =
         left.eff_lb == UaxLb::CloseParenthesis && !left.is_ea_fwh() && is_al_hl_nu(right.eff_lb);
     blocked_by_lb30_open || blocked_by_lb30_close
+}
+
+/// Blink `kBreakAllLineBreakClassTable`（third_party/blink/renderer/platform/text/
+/// text_break_iterator.cc，Chromium 158）：`word-break: break-all` 在表中置位的类对之间额外断行，
+/// 未置位时不是禁断，而是回落到普通 ICU 规则。行、列都按 ICU `ULineBreak` 取值排列（与
+/// `icu_properties::LineBreak` 相同），第 `c` 列在第 `c / 8` 个字节的 `0x80 >> (c % 8)` 位。
+#[rustfmt::skip]
+const BREAK_ALL_TABLE: [[u8; 7]; 49] = [
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // XX
+    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // AI
+    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // AL
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // B2
+    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // BA
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // BB
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // BK
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // CB
+    [0b01101000, 0b00000100, 0b00010010, 0b00000000, 0b00000010, 0b00000000, 0b00000000], // CL
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // CM
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // CR
+    [0b01101000, 0b00000100, 0b00010110, 0b00000000, 0b00000010, 0b00000000, 0b00000000], // EX
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // GL
+    [0b00000000, 0b00000000, 0b00010000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // HY
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // ID
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // IN
+    [0b01101000, 0b00000100, 0b00010000, 0b00000000, 0b00000010, 0b00000000, 0b00000000], // IS
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // LF
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // NS
+    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // NUx
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // OP
+    [0b01101000, 0b00000100, 0b00010110, 0b00000000, 0b00000010, 0b00000000, 0b00000000], // PO
+    [0b00000000, 0b00000000, 0b00000100, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // PR
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // QU
+    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // SA
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // SG
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // SP
+    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // SY
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // ZW
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // NL
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // WJ
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // H2
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // H3
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // JL
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // JT
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // JV
+    [0b01101000, 0b00000100, 0b00010010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // CP
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // CJ
+    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // HL
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // RI
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // EB
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // EM
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // ZWJ
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // AK
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // AP
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // AS
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // VF
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // VI
+    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // HH
+];
+
+/// ICU 78 `ULineBreak` 中 `U_LB_UNAMBIGUOUS_HYPHEN`（HH）的取值，即 [`BREAK_ALL_TABLE`] 的最后一行。
+const BREAK_ALL_HH: usize = 48;
+
+/// Blink `LineBreakPropertyValue` 给出的表下标：break-all 下 `+` 按 IE 的做法视为 AL；
+/// Unicode 16.0 起属 HH 的字符（底盘 ICU4X 1.5 的数据仍记为 BA）取 HH；其余取原始行断类。
+fn break_all_class(unit: LbUnit) -> usize {
+    if unit.base_char == '+' {
+        usize::from(UaxLb::Alphabetic.0)
+    } else if line_start::is_unambiguous_hyphen(unit.base_char) {
+        BREAK_ALL_HH
+    } else {
+        usize::from(unit.raw_lb.0)
+    }
+}
+
+/// Blink `ShouldBreakAfterBreakAll`：左侧取跳过 CM 后的类（行断单元已按 LB9 折叠），查
+/// [`BREAK_ALL_TABLE`]；右侧为 BA 时按 LB21 仍不断（`|` 与 loose 除外）。
+fn break_all_table_breaks(left: LbUnit, right: LbUnit, profile: LineBreakProfile) -> bool {
+    let (row, col) = (break_all_class(left), break_all_class(right));
+    let set = BREAK_ALL_TABLE
+        .get(row)
+        .and_then(|bits| bits.get(col / 8))
+        .is_some_and(|byte| byte & (0x80 >> (col % 8)) != 0);
+    set && !(right.raw_lb == UaxLb::BreakAfter
+        && right.base_char != '|'
+        && !matches!(profile, LineBreakProfile::Loose | LineBreakProfile::LooseCj))
 }
 
 /// 对 [`boundary_needs_rule_override`] 选中的边界求值是否允许断行（UAX #14 + CSS Text 3 §5.2/§5.3）。
@@ -1255,7 +1224,9 @@ mod tests {
         for rest in ["cd", "1", "١٢", "Ａc", "あい", "\u{e34}"] {
             assert!(!joins_initial_hyphen("-", rest), "-{rest}");
         }
-        assert!(!joins_initial_hyphen("\u{2013}", "éc"));
+        // U+2013 在 Unicode 16.0 起属 `HH`，与 U+2010 一样参与 LB20a；破折号 U+2014 属 `B2`。
+        assert!(joins_initial_hyphen("\u{2013}", "éc"));
+        assert!(!joins_initial_hyphen("\u{2014}", "éc"));
     }
 
     #[test]
@@ -1603,19 +1574,20 @@ pub fn line_break_opportunities_with_white_space(
         .collect();
 
     if word_break != WordBreak::BreakAll {
-        thai_dictionary_breaks(text, &mut breaks);
-        khmer::dictionary_breaks(text, &mut breaks);
-        lao::dictionary_breaks(text, &mut breaks);
+        dictbe::dictionary_breaks(text, &mut breaks);
     }
     let units = collect_lb_units(text, profile, word_break);
+    // break-all 回落到普通规则时使用的行断单元（按需建立）。
+    let mut normal_units: Option<Vec<LbUnit>> = None;
     for i in 1..units.len() {
         let left = units[i - 1];
         let right = units[i];
         let pos = right.byte_start;
-        // Blink 先处理可折叠空格串的末端，再对非空白边界应用标点禁断。
-        // ICU4X 直接按 LB13 处理会把空格与随后的标点粘在一起，导致整词被挤到下一行。
+        // Blink `NextBreakablePosition`（`BreakSpaceType::kAfterSpaceRun`）在可断空格串之后
+        // 无条件返回断点，不经 ICU。ICU4X 按 LB13 会把空格与随后的标点粘在一起，按 LB14 /
+        // LB15 / LB16 / LB17 会把 `( `、`“ (`、`) ゃ`、`— —` 与后文粘在一起，这里统一恢复。
         if left.raw_lb == UaxLb::Space
-            && is_lb13_punctuation(right.eff_lb)
+            && right.raw_lb != UaxLb::Space
             && matches!(white_space, WhiteSpace::Normal | WhiteSpace::PreLine)
         {
             breaks.insert(pos);
@@ -1626,16 +1598,20 @@ pub fn line_break_opportunities_with_white_space(
             breaks.remove(&pos);
             continue;
         }
-        // Blink ASCII 快速断行表（见 blink_ascii_fast_break）；break-all 下不可断的仍交给后续规则。
-        if let Some(fast_can_break) = ascii_fast_break_at(text, pos) {
-            if fast_can_break {
-                breaks.insert(pos);
-                continue;
-            }
-            if word_break != WordBreak::BreakAll {
-                breaks.remove(&pos);
-                continue;
-            }
+        // Blink `NextBreakablePosition` 的判定顺序：ASCII 快速断行表（见 blink_ascii_fast_break）
+        // 可断即断；break-all 再查类对表，置位处无条件断行；快速表判为不可断的不再交给 ICU。
+        let fast = ascii_fast_break_at(text, pos);
+        if fast == Some(true) {
+            breaks.insert(pos);
+            continue;
+        }
+        if word_break == WordBreak::BreakAll && break_all_table_breaks(left, right, profile) {
+            breaks.insert(pos);
+            continue;
+        }
+        if fast == Some(false) {
+            breaks.remove(&pos);
+            continue;
         }
         if word_break != WordBreak::BreakAll && right.base_char.is_ascii_alphanumeric() {
             // Blink 在 ASCII 路径、单词与表达式中不在斜杠和感叹号后换行。
@@ -1671,6 +1647,26 @@ pub fn line_break_opportunities_with_white_space(
                 continue;
             }
         }
+        // Blink 的 break-all 不改写行断类：只在 `kBreakAllLineBreakClassTable` 置位的类对之间
+        // 额外断行，其余回落到普通 ICU 规则。该表的 SA 列只在少数行置位（见
+        // `BREAK_ALL_TABLE`），如 `.`（IS）、`%`（PO）后接 SA 时按普通规则判定：
+        // SA 经 LB1 归为 AL，LB29 / LB24 不断。
+        if word_break == WordBreak::BreakAll
+            && right.raw_lb == UaxLb::ComplexContext
+            && !right.is_sa_mark()
+            && !break_all_table_breaks(left, right, profile)
+        {
+            let normal = normal_units
+                .get_or_insert_with(|| collect_lb_units(text, profile, WordBreak::Normal));
+            if let Ok(j) = normal.binary_search_by_key(&pos, |unit| unit.byte_start) {
+                if allow_break_at(normal, j, profile, WordBreak::Normal) {
+                    breaks.insert(pos);
+                } else {
+                    breaks.remove(&pos);
+                }
+                continue;
+            }
+        }
         if !boundary_needs_rule_override(&units, i, profile, word_break) {
             continue;
         }
@@ -1678,6 +1674,38 @@ pub fn line_break_opportunities_with_white_space(
             breaks.insert(pos);
         } else {
             breaks.remove(&pos);
+        }
+    }
+
+    // UAX #14 LB20a（ICU 78 `line_normal.txt`：`^($HY | $HH) $CM* ($ALPlus | $HL)` 及 GL、
+    // `OP SP+` 之后的同类规则，ICU4X 1.5 未实现）：ICU 在连字符前给出断点（段首、空格、ZW、
+    // 强制换行之后）或连字符前是 GL 时，连字符不与后面的字母分开。break-all 下由 Blink 类对表
+    // 额外给出的连字符前断点不经 ICU，ICU 只在它自己的文本起点（即行首）对这类连字符应用此规则，
+    // 由排版在行首单独处理（见 `joins_initial_hyphen`）。
+    for i in 0..units.len().saturating_sub(1) {
+        let hyphen = units[i];
+        let icu_break_before = i == 0
+            || matches!(
+                units[i - 1].raw_lb,
+                UaxLb::Space
+                    | UaxLb::ZWSpace
+                    | UaxLb::MandatoryBreak
+                    | UaxLb::CarriageReturn
+                    | UaxLb::LineFeed
+                    | UaxLb::NextLine
+            )
+            || (word_break != WordBreak::BreakAll && breaks.contains(&hyphen.byte_start));
+        let preceded = icu_break_before
+            || units[i - 1].raw_lb == UaxLb::Glue
+            || (units[i - 1].raw_lb == UaxLb::Space
+                && units[..i]
+                    .iter()
+                    .rev()
+                    .find(|unit| unit.raw_lb != UaxLb::Space)
+                    .is_some_and(|unit| unit.raw_lb == UaxLb::OpenPunctuation));
+        let after = units[i + 1].byte_start;
+        if preceded && joins_initial_hyphen(&text[hyphen.byte_start..], &text[after..]) {
+            breaks.remove(&after);
         }
     }
 
@@ -1708,8 +1736,9 @@ pub fn line_break_opportunities_with_white_space(
 ///
 /// Blink `LineBreaker` 在每行开头调用 `LazyLineBreakIterator::SetStartOffset`（min-content 的
 /// `HandleTextForFastMinContent` 也在每个断点处这样做），ICU 断行器只看到行首之后的文本，
-/// 行首所在的词典段因此从行首重新切分。目前老挝文按 ICU `LaoBreakEngine` 精确建模；
-/// `line-break: anywhere` 与 `word-break: break-all` 不走词典，保持不变。
+/// 行首所在的词典段因此从行首重新切分。泰、老挝、缅甸、高棉文按 ICU `dictbe.cpp` 的四个
+/// 词典引擎建模（见 `text/dictbe.rs`）；`line-break: anywhere` 与 `word-break: break-all`
+/// 不走词典，保持不变。
 ///
 /// `breaks` 应是按同一组 `line-break` / `word-break` 求出的整段断点（逐元素样式过滤之前）；
 /// 返回断点可能改变的字节区间，调用方据此只对这一段重新应用逐元素过滤。
@@ -1726,7 +1755,7 @@ pub fn resegment_dictionary_at_line_start(
     {
         return None;
     }
-    lao::resegment_from(text, line_start, breaks)
+    dictbe::resegment_from(text, line_start, breaks)
 }
 
 /// 单个整形后的字形及其归属的字符字节偏移。

@@ -1,0 +1,10 @@
+# 缅文断行词典
+
+对照环境为 Chrome for Testing 158.0.8127.88。[Chromium DEPS](https://chromium.googlesource.com/chromium/src/+/refs/tags/158.0.8127.88/DEPS) 锁定 ICU 提交 `c670d124c9b6aa92c0b492cf543808300e0e6103`（ICU 78.2）。
+
+- [burmesedict.txt 原文件](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/data/brkitr/dictionaries/burmesedict.txt) 按原始 UTF-8 字节整体压缩为 `burmesedict.txt.zlib`，保留原文件内的版权声明与词表许可（LeRoy Benjamin Sharon，BSD 式条款）。解压后为 1164408 字节，SHA-256 为 `61d8abc3d9102b2f9bf0c9f44db0d7ab89b18172d8cd26832e4c83174bd8673b`。单测 `matches_chromium_dictionary` 校验该值。
+- [上游许可与第三方声明](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/LICENSE) 原样保留在 [LICENSE](LICENSE)，与 [../lao/LICENSE](../lao/LICENSE) 相同。
+- 上游 ICU 对缅文默认用 LSTM 模型；Chromium 的 [patches/lstm.patch](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/patches/lstm.patch)（[README.chromium](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/README.chromium)：「Remove the lstm block for Thai and Burmese」）从 `brkitr/root.txt` 删掉了它，[root.txt](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/data/brkitr/root.txt) 只剩 `Mymr:process(dependency){"burmesedict.dict"}`，所以断行走 `BurmeseBreakEngine` 词典引擎。数据构建参数见 [BUILDRULES.py](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/data/BUILDRULES.py)：`--bytes --transform offset-0x1000`。
+- 切分算法移植自同一提交的 [dictbe.cpp](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/common/dictbe.cpp)（`BurmeseBreakEngine`）与 [dictionarydata.cpp](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/common/dictionarydata.cpp)（`BytesDictionaryMatcher::matches`），实现见 `src/text/dictbe.rs` 与 `src/text/burmese.rs`。
+
+更新浏览器时核对新版本 DEPS、README.chromium、lstm.patch 与 root.txt、dictbe.cpp 的缅文参数与许可。下载原文件后使用 Python 的 `zlib.compress(raw, 9)` 压缩字节，按未压缩文件计算并更新校验值。

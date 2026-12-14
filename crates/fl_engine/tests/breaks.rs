@@ -240,3 +240,41 @@ fn adjacent_sa_scripts_do_not_break_at_the_script_change() {
         ["ภาษา", "ไทยພາສາ", "ລາວ"]
     );
 }
+
+/// Chromium 160 `width: 0` 实测：段首、空格后、NBSP 后的连字符（含 Unicode 16.0 起属 HH 的
+/// U+2010、U+2013）不与后面的字母分开（UAX #14 LB20a），两侧都是 ASCII 时走 Blink 的快速表。
+#[test]
+fn hyphen_after_a_break_joins_the_following_letter() {
+    for mode in [WordBreak::Normal, WordBreak::KeepAll] {
+        assert_eq!(fragments("-ภาษาไทย", mode), ["-ภาษา", "ไทย"]);
+        assert_eq!(fragments("–éabc", mode), ["–éabc"]);
+        assert_eq!(fragments("ab ‐абв", mode), ["ab ", "‐абв"]);
+        assert_eq!(fragments("-abc", mode), ["-", "abc"]);
+    }
+    // break-all 下 ICU 在空格、NBSP 后的连字符前给出边界时同样不分开。
+    assert_eq!(
+        fragments("ab\u{a0}-éa", WordBreak::BreakAll),
+        ["a", "b\u{a0}-é", "a"]
+    );
+}
+
+/// Blink `kAfterSpaceRun`：可断空格串之后无条件可断，不受 LB14 / LB15 约束。
+#[test]
+fn space_run_always_ends_with_a_break() {
+    assert_eq!(fragments("x( abc", WordBreak::Normal), ["x( ", "abc"]);
+    assert_eq!(fragments("x“ (y", WordBreak::Normal), ["x“ ", "(y"]);
+}
+
+/// Blink break-all 类对表：`.`、`:`、`%` 行没有 SA 列，回落到普通规则（LB29 / LB24 不断）；
+/// `+` 按 AL 处理；字母、SA 及部分标点后可在 HY 前断。均为 Chromium 160 `width: 0` 实测。
+#[test]
+fn break_all_follows_blink_class_pair_table() {
+    assert_eq!(
+        fragments("ไทย.ไทย%ไทย", WordBreak::BreakAll),
+        ["ไ", "ท", "ย.ไ", "ท", "ย%ไ", "ท", "ย"]
+    );
+    assert_eq!(fragments("x+é", WordBreak::BreakAll), ["x", "+", "é"]);
+    assert_eq!(fragments("b+中", WordBreak::BreakAll), ["b", "+中"]);
+    assert_eq!(fragments("b.-1", WordBreak::BreakAll), ["b.", "-", "1"]);
+    assert_eq!(fragments("b–-1", WordBreak::BreakAll), ["b–-", "1"]);
+}
