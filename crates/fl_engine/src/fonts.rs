@@ -101,6 +101,15 @@ type SharedFile = (Arc<Vec<u8>>, Arc<FaceCaches>);
 
 fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
     static FILES: OnceLock<Mutex<HashMap<FileKey, SharedFile>>> = OnceLock::new();
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    // `FL_FONT_CACHE=0` 关闭进程内共享（只供确定性比对：开与关的输出必须逐字节一致）。
+    if !*ENABLED.get_or_init(|| std::env::var_os("FL_FONT_CACHE").is_none_or(|v| v != "0")) {
+        let bytes =
+            fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+        let bytes = decode_checked(bytes)
+            .map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))?;
+        return Ok((Arc::new(bytes), Arc::default()));
+    }
     let meta = fs::metadata(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
     let key: FileKey = (path.to_path_buf(), meta.len(), meta.modified().ok());
     let files = FILES.get_or_init(Mutex::default);

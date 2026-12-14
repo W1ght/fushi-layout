@@ -2649,12 +2649,23 @@ fn shape_script(
         freetype: crate::glyph_metrics::backend()
             == crate::glyph_metrics::GlyphMetricsBackend::FreeType,
     };
-    if let Some(hit) = font.cached_shape(&key) {
-        return hit;
+    if shape_cache_enabled() {
+        if let Some(hit) = font.cached_shape(&key) {
+            return hit;
+        }
     }
     let run = shape_script_uncached(text, font, opts, previous, before, after, &features);
-    font.store_shape(key, &run);
+    if shape_cache_enabled() {
+        font.store_shape(key, &run);
+    }
     run
+}
+
+/// 整形缓存开关：环境变量 `FL_SHAPE_CACHE=0` 时关闭（只供确定性比对：缓存开与关的输出必须
+/// 逐字节一致），其余情况开启。进程内只读一次。
+fn shape_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FL_SHAPE_CACHE").is_none_or(|v| v != "0"))
 }
 
 fn shape_script_uncached(
