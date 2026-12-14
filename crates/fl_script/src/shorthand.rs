@@ -776,78 +776,238 @@ fn expand_flex_flow(value: &str) -> Option<Vec<(String, String)>> {
     ])
 }
 
-/// `font: [style || variant || weight || stretch]? size[/line-height]? family`。
-fn expand_font(value: &str) -> Option<Vec<(String, String)>> {
-    let t = tokens(value);
-    let (mut style, mut caps, mut weight, mut stretch) = (None, None, None, None);
-    let mut i = 0;
-    while i < t.len() {
-        let l = t[i].to_ascii_lowercase();
-        match l.as_str() {
-            "normal" => {}
-            "italic" | "oblique" if style.is_none() => style = Some(l),
-            "small-caps" if caps.is_none() => caps = Some(l),
-            "bold" if weight.is_none() => weight = Some("700".to_owned()),
-            "bolder" | "lighter" if weight.is_none() => weight = Some(l),
-            w if weight.is_none() && is_number(w) => weight = Some(number(w)),
-            s if stretch.is_none() && stretch_percent(s).is_some() => {
-                stretch = stretch_percent(s).map(str::to_owned);
+/// `font` 简写（CSS Fonts 4 §2.8）解析出的各部分，保留作者写的记号（小写化的关键字），
+/// 由调用方各自规范化：脚本的简化级联（[`expand_font`]）与排版引擎的样式解析
+/// （`fl_engine::style::font_shorthand`）共用这一份语法解析。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontShorthand {
+    /// `normal` 以外的 `font-style`（`italic`、`oblique`、`oblique <angle>`）。
+    pub style: Option<String>,
+    /// `small-caps`（`<font-variant-css2>`）。
+    pub variant_caps: Option<String>,
+    /// `font-weight`：`bold` / `bolder` / `lighter` 或 `[1, 1000]` 的数字。
+    pub weight: Option<String>,
+    /// `<font-width-css3>` 关键字。
+    pub stretch: Option<String>,
+    pub size: String,
+    pub line_height: Option<String>,
+    /// 字体族列表原文（逗号分隔）。
+    pub family: String,
+}
+
+/// 解析 `font` 简写：`[ <font-style> || <font-variant-css2> || <font-weight> || <font-width-css3> ]?
+/// <font-size> [ / <line-height> ]? <font-family>`。语法不合法时为 `None`（整条声明无效）。
+///
+/// 含 `var()` / `env()` 的值要等代入后才能解析（pending-substitution），这里返回 `None`；系统字体
+/// 关键字（`caption`、`menu` 等）没有确定的字体，同样不展开。
+pub fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("var(") || lower.contains("env(") {
+        return None;
+    }
+    let tokens = font_tokens(value);
+    let mut style: Option<String> = None;
+    let mut caps: Option<String> = None;
+    let mut weight: Option<String> = None;
+    let mut stretch: Option<String> = None;
+    let mut normals = 0usize;
+    let mut i = 0usize;
+    // 字号之前至多四个可选项，`normal` 可以占任意一个槽位。
+    while i < tokens.len() && i < 5 {
+        let t = tokens[i].to_ascii_lowercase();
+        match t.as_str() {
+            "normal" => normals += 1,
+            "italic" if style.is_none() => style = Some(t),
+            "oblique" if style.is_none() => {
+                // `oblique <angle>`：紧随的角度属于 font-style。
+                match tokens.get(i + 1).map(|a| a.to_ascii_lowercase()) {
+                    Some(a) if is_angle(&a) => {
+                        style = Some(format!("oblique {a}"));
+                        i += 1;
+                    }
+                    _ => style = Some(t),
+                }
             }
+            "small-caps" if caps.is_none() => caps = Some(t),
+            "bold" | "bolder" | "lighter" if weight.is_none() => weight = Some(t),
+            w if weight.is_none() && is_weight_number(w) => weight = Some(t.clone()),
+            s if stretch.is_none() && is_stretch_keyword(s) => stretch = Some(t.clone()),
             _ => break,
         }
         i += 1;
     }
-    let size_tok = t.get(i)?;
-    let (size, line_height) = match size_tok.split_once('/') {
-        Some((s, lh)) if !lh.is_empty() => (s.to_owned(), Some(lh.to_owned())),
-        Some((s, _)) => {
-            i += 1;
-            (
-                s.to_owned(),
-                t.get(i).map(|x| x.trim_start_matches('/').to_owned()),
-            )
-        }
-        None => match t.get(i + 1) {
-            Some(next) if next.starts_with('/') => {
-                let rest = next.trim_start_matches('/');
-                if rest.is_empty() {
-                    i += 1;
-                    (size_tok.clone(), t.get(i + 1).cloned())
-                } else {
-                    (size_tok.clone(), Some(rest.to_owned()))
-                }
-            }
-            _ => (size_tok.clone(), None),
-        },
-    };
-    let consumed = i + 1 + usize::from(line_height.is_some() && !size_tok.contains('/'));
-    let family = t.get(consumed..).map(|f| f.join(" ")).unwrap_or_default();
-    if family.is_empty() {
+    let specified = [&style, &caps, &weight, &stretch]
+        .iter()
+        .filter(|v| v.is_some())
+        .count();
+    if specified + normals > 4 {
         return None;
     }
+    let size = tokens.get(i)?.clone();
+    if !is_font_size(&size) {
+        return None;
+    }
+    i += 1;
+    let mut line_height: Option<String> = None;
+    if tokens.get(i).map(String::as_str) == Some("/") {
+        line_height = Some(tokens.get(i + 1)?.clone());
+        i += 2;
+    }
+    let family = tokens.get(i..)?.join(" ");
+    if family.trim().is_empty() || family.trim_start().starts_with(',') {
+        return None;
+    }
+    Some(FontShorthand {
+        style,
+        variant_caps: caps,
+        weight,
+        stretch,
+        size,
+        line_height,
+        family,
+    })
+}
+
+/// 按顶层空白切分，顶层的 `/` 单独成一个记号（引号、括号内不切）。
+fn font_tokens(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if !cur.is_empty() {
+            out.push(std::mem::take(cur));
+        }
+    };
+    for c in value.chars() {
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(c);
+            }
+            '/' if depth == 0 => {
+                flush(&mut cur, &mut out);
+                out.push("/".to_owned());
+            }
+            c if c.is_ascii_whitespace() && depth == 0 => flush(&mut cur, &mut out),
+            _ => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn is_angle(s: &str) -> bool {
+    s == "0"
+        || ["deg", "grad", "rad", "turn"].iter().any(|u| {
+            s.strip_suffix(u)
+                .is_some_and(|n| !n.is_empty() && n.parse::<f64>().is_ok_and(f64::is_finite))
+        })
+}
+
+/// `<font-weight-absolute>` 的数字形式：`[1, 1000]`。
+fn is_weight_number(s: &str) -> bool {
+    s.parse::<f64>()
+        .is_ok_and(|n| n.is_finite() && (1.0..=1000.0).contains(&n))
+}
+
+/// `<font-width-css3>`：简写里只认关键字。
+fn is_stretch_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "ultra-condensed"
+            | "extra-condensed"
+            | "condensed"
+            | "semi-condensed"
+            | "semi-expanded"
+            | "expanded"
+            | "extra-expanded"
+            | "ultra-expanded"
+    )
+}
+
+/// `<font-size>`：绝对 / 相对关键字、长度、百分比或数学函数（具体求值交给 `font-size` 长属性）。
+fn is_font_size(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    if matches!(
+        l.as_str(),
+        "xx-small"
+            | "x-small"
+            | "small"
+            | "medium"
+            | "large"
+            | "x-large"
+            | "xx-large"
+            | "xxx-large"
+            | "larger"
+            | "smaller"
+    ) {
+        return true;
+    }
+    if l.contains('(') {
+        return ["calc(", "min(", "max(", "clamp("]
+            .iter()
+            .any(|f| l.starts_with(f));
+    }
+    let split = l
+        .find(|c: char| c.is_ascii_alphabetic() || c == '%')
+        .unwrap_or(l.len());
+    let (num, unit) = l.split_at(split);
+    let Ok(v) = num.parse::<f64>() else {
+        return false;
+    };
+    // 字号不能为负；无单位只接受 0。
+    v.is_finite() && v >= 0.0 && (!unit.is_empty() || v == 0.0)
+}
+
+/// `font` 简写展开成简化级联用的长属性计算值（字重转数字、字宽转百分比、长度规范化）。
+fn expand_font(value: &str) -> Option<Vec<(String, String)>> {
+    let f = parse_font_shorthand(value)?;
+    let weight = match f.weight.as_deref() {
+        None => "400".to_owned(),
+        Some("bold") => "700".to_owned(),
+        Some(w @ ("bolder" | "lighter")) => w.to_owned(),
+        Some(w) => number(w),
+    };
+    let stretch = f
+        .stretch
+        .as_deref()
+        .and_then(stretch_percent)
+        .unwrap_or("100%")
+        .to_owned();
     Some(vec![
         (
             "font-style".to_owned(),
-            style.unwrap_or_else(|| "normal".to_owned()),
+            f.style.unwrap_or_else(|| "normal".to_owned()),
         ),
         (
             "font-variant-caps".to_owned(),
-            caps.unwrap_or_else(|| "normal".to_owned()),
+            f.variant_caps.unwrap_or_else(|| "normal".to_owned()),
         ),
-        (
-            "font-weight".to_owned(),
-            weight.unwrap_or_else(|| "400".to_owned()),
-        ),
-        (
-            "font-stretch".to_owned(),
-            stretch.unwrap_or_else(|| "100%".to_owned()),
-        ),
-        ("font-size".to_owned(), length(&size)),
+        ("font-weight".to_owned(), weight),
+        ("font-stretch".to_owned(), stretch),
+        ("font-size".to_owned(), length(&f.size)),
         (
             "line-height".to_owned(),
-            line_height.map_or_else(|| "normal".to_owned(), |l| length(&l)),
+            f.line_height
+                .map_or_else(|| "normal".to_owned(), |l| length(&l)),
         ),
-        ("font-family".to_owned(), family),
+        ("font-family".to_owned(), f.family),
     ])
 }
 
