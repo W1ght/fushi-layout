@@ -9,7 +9,7 @@
 
 use super::{
     ceil_layout_unit, floor_layout_unit, InlineItem, InlinePayload, LayoutContext, NodeId,
-    RubyPosition,
+    ParagraphContext, RubyPosition,
 };
 use crate::ruby::{compute_ruby_overhang, css_pixel_size, ruby_expansion_gap};
 use crate::style::{ComputedStyle, RubyAlign, RubyOverhang, TextSpacingTrim};
@@ -248,7 +248,11 @@ impl LayoutContext<'_> {
                     continue;
                 }
                 if !is_text(it) {
-                    sum += self.measure_line_inline_size(std::slice::from_ref(it), q.vertical);
+                    sum += self.measure_line_inline_size(
+                        std::slice::from_ref(it),
+                        q.vertical,
+                        ParagraphContext::around(items, end, end + 1),
+                    );
                     break;
                 }
                 let begin = Self::text_run_start(items, end);
