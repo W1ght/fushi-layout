@@ -1,0 +1,107 @@
+//! Web Animations、CSS 动画与脚本触发的 CSS 过渡：与参考端 `script_clock.mjs` 同一时间模型——
+//! 定时器结算完之后的静止阶段里有限动画一律 finish()，动画事件在此派发；快照带上仍有效果的动画。
+use fl_script::ScriptSession;
+
+fn run(html: &str) -> (String, Vec<String>) {
+    let mut s = ScriptSession::new(html, Default::default()).unwrap();
+    let report = s.run_document_scripts().unwrap();
+    (s.serialize_html().unwrap(), report.errors)
+}
+
+#[test]
+fn element_animate_finishes_and_exports_fill() {
+    let (html, errors) = run(
+        r#"<!doctype html><html><head></head><body><div id="a"></div><script>
+      var a = document.getElementById('a');
+      var anim = a.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 1000, fill: 'forwards' });
+      var log = [anim.playState, document.getAnimations().length];
+      anim.finished.then(function (x) { log.push(x === anim ? 'done' : 'bad', anim.playState); a.className = log.join(' '); });
+      anim.onfinish = function (e) { log.push('onfinish'); };
+    </script></body></html>"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(html.contains(r#"class="running 1 done finished"#), "{html}");
+    assert!(
+        html.contains(r#"<meta name="fushi-layout-animations""#),
+        "{html}"
+    );
+    assert!(html.contains("&quot;kind&quot;:&quot;web&quot;"), "{html}");
+}
+
+#[test]
+fn css_animation_events_follow_rest_phase() {
+    let (html, errors) = run(r#"<!doctype html><html><head><style>
+      @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+      .on { animation: fade 300ms 100ms both }
+    </style></head><body><p id="p"></p><script>
+      var p = document.getElementById('p');
+      var seen = [];
+      p.addEventListener('animationstart', function (e) { seen.push('start:' + e.animationName); });
+      p.addEventListener('animationend', function (e) { seen.push('end:' + e.elapsedTime); p.title = seen.join(','); });
+      window.addEventListener('load', function () {
+        p.className = 'on';
+        var list = p.getAnimations();
+        seen.push(list.length + ':' + list[0].animationName + ':' + list[0].playState);
+      });
+    </script></body></html>"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        html.contains(r#"title="1:fade:running,start:fade,end:0.3""#),
+        "{html}"
+    );
+}
+
+#[test]
+fn script_triggered_transition_runs_and_ends() {
+    let (html, errors) = run(r#"<!doctype html><html><head><style>
+      #b { opacity: 1; transition: opacity 200ms ease-out }
+      #b.hide { opacity: 0 }
+    </style></head><body><div id="b"></div><script>
+      var b = document.getElementById('b');
+      var seen = [];
+      ['transitionrun', 'transitionstart', 'transitionend'].forEach(function (t) {
+        b.addEventListener(t, function (e) { seen.push(t + ':' + e.propertyName); b.title = seen.join(','); });
+      });
+      window.addEventListener('load', function () {
+        setTimeout(function () { b.classList.add('hide'); }, 50);
+      });
+    </script></body></html>"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        html.contains(
+            r#"title="transitionrun:opacity,transitionstart:opacity,transitionend:opacity""#
+        ),
+        "{html}"
+    );
+}
+
+#[test]
+fn paused_and_cancelled_animations() {
+    let (html, errors) = run(
+        r#"<!doctype html><html><head></head><body><i id="i"></i><script>
+      var i = document.getElementById('i');
+      var a = i.animate({ opacity: [0, 1] }, 1000);
+      a.pause();
+      var b = i.animate({ width: ['0px', '10px'] }, { duration: 500, iterations: Infinity });
+      var c = i.animate({ color: ['red', 'blue'] }, 400);
+      c.cancel();
+      i.title = [a.playState, a.currentTime, b.effect.getComputedTiming().endTime, c.playState].join(',');
+    </script></body></html>"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(html.contains(r#"title="paused,0,Infinity,idle""#), "{html}");
+}
+
+#[test]
+fn keyframe_validation_throws_type_error() {
+    let (html, _) = run(
+        r#"<!doctype html><html><head></head><body><b id="b"></b><script>
+      var b = document.getElementById('b');
+      var out = [];
+      try { b.animate([{ offset: 0.8, opacity: 0 }, { offset: 0.2, opacity: 1 }], 100); } catch (e) { out.push(e.name); }
+      try { b.animate({ opacity: [0, 1] }, { duration: -1 }); } catch (e) { out.push(e.name); }
+      b.title = out.join(',');
+    </script></body></html>"#,
+    );
+    assert!(html.contains(r#"title="TypeError,TypeError""#), "{html}");
+}

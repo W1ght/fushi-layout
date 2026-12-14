@@ -13,6 +13,7 @@
 //!   对脚本不可见（`Error.prepareStackTrace` 已删除，调用栈拿不到垫片函数）；
 //!   `entry://` / `sound://` 只在宿主驱动的用户点击中交给宿主处理。
 
+mod anim;
 pub mod dom;
 mod interrupt;
 pub mod layout_bridge;

@@ -69,6 +69,8 @@ const DOM_SHIM_JS: &str = concat!(
     include_str!("dom_shim.js"),
     "\n);\n})()"
 );
+/// Web Animations / CSS 动画与过渡垫片（见 `anim_shim.js` 与 [`crate::anim`]），在 DOM 垫片之后安装。
+const ANIM_SHIM_JS: &str = concat!("(", include_str!("anim_shim.js"), "\n)");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
 /// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`，内置补丁 P8 从上游的 1 万
@@ -1101,6 +1103,8 @@ struct HostInner {
     pending_external: VecDeque<NodeId>,
     /// 当前用户激活剩余可产生的宿主动作数；`None` 表示不在用户点击中。
     activation: Option<usize>,
+    /// 样式变更事件之间保存的动画 / 过渡状态。
+    anim: crate::anim::AnimState,
 }
 
 impl HostInner {
@@ -1265,6 +1269,14 @@ struct HostEntry {
     dispatch_script_event: Persistent<Function<'static>>,
     /// 投递一条 `message` 事件（`postMessage` 排队的任务到期）。
     deliver_message: Persistent<Function<'static>>,
+    /// 样式变更事件（CSS 动画 / 过渡对账）。
+    animations_sync: Persistent<Function<'static>>,
+    /// 结算的静止阶段：有限动画 finish()（兑现 finished promise）。
+    animations_rest: Persistent<Function<'static>>,
+    /// 静止阶段里排队的动画事件派发；返回出现过的动画数。
+    animations_flush: Persistent<Function<'static>>,
+    /// 快照用的动画导出（JSON，节点以句柄标识；没有动画时为空串）。
+    export_animations: Persistent<Function<'static>>,
 }
 
 /// 脚本执行失败的分类。
@@ -1556,6 +1568,7 @@ impl Worker {
                 started_scripts,
                 pending_external: VecDeque::new(),
                 activation: None,
+                anim: crate::anim::AnimState::default(),
             }),
         });
         if base.is_none() {
@@ -1747,9 +1760,7 @@ impl Worker {
                 crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
             )),
             Request::Settle => self.settle_timers().map(Reply::Count),
-            Request::Serialize => Ok(Reply::Html(
-                self.shared.state.borrow().dom.serialize_document(),
-            )),
+            Request::Serialize => self.serialize_with_animations().map(Reply::Html),
             Request::Snapshot => Ok(Reply::Dom(Box::new(self.shared.state.borrow().dom.clone()))),
             Request::HostActions { take } => {
                 let mut inner = self.shared.state.borrow_mut();
@@ -1838,6 +1849,7 @@ impl Worker {
         self.call_entry_with_value(func, args, None)
     }
 
+    /// 调用一个宿主入口（一个宿主任务），任务结束后做一次样式变更事件（CSS 动画 / 过渡对账）。
     fn call_entry_with_value(
         &mut self,
         func: &Persistent<Function<'static>>,
@@ -1862,8 +1874,20 @@ impl Worker {
         }
     }
 
-    /// 调用宿主入口：先传数值参数，再传字符串参数。
+    /// 调用一个宿主入口（一个宿主任务），任务结束后做一次样式变更事件（CSS 动画 / 过渡对账）。
     fn call_entry_strings(
+        &mut self,
+        func: &Persistent<Function<'static>>,
+        args: &[f64],
+        strings: &[&str],
+    ) -> Result<(), String> {
+        self.invoke_entry(func, args, strings)?;
+        let sync = self.entry.animations_sync.clone();
+        self.invoke_entry(&sync, &[], &[])
+    }
+
+    /// 调用宿主入口：先传数值参数，再传字符串参数。
+    fn invoke_entry(
         &mut self,
         func: &Persistent<Function<'static>>,
         args: &[f64],
@@ -1900,6 +1924,63 @@ impl Worker {
                 Ok(())
             }
         }
+    }
+
+    /// 调用一个无参宿主入口并取回字符串结果；脚本异常记错误后返回空串。
+    fn call_entry_text(&mut self, func: &Persistent<Function<'static>>) -> Result<String, String> {
+        let shared = Rc::clone(&self.shared);
+        let outcome = self.context.with(|ctx| {
+            let result = func
+                .clone()
+                .restore(&ctx)
+                .and_then(|f| f.call::<_, Coerced<String>>(()));
+            result.map(|c| c.0).map_err(|e| classify(&ctx, &shared, e))
+        });
+        let text = match outcome {
+            Ok(text) => text,
+            Err(ExecError::Script(msg)) => {
+                self.push_error(msg);
+                String::new()
+            }
+            Err(ExecError::Fatal(msg)) => return Err(msg),
+        };
+        match self.run_jobs() {
+            Ok(()) => Ok(text),
+            Err(ExecError::Fatal(msg)) => Err(msg),
+            Err(ExecError::Script(msg)) => {
+                self.push_error(msg);
+                Ok(text)
+            }
+        }
+    }
+
+    /// 结算的静止阶段（与参考端 `script_clock.mjs` 的 `rest` 同语义）：播完有限动画、派发动画事件，
+    /// 报告这期间页面是否有变化（DOM 变动、出现新动画、截止前新到期的定时器、新的外链脚本）。
+    fn animations_rest(&mut self, deadline: u64, capped: bool) -> Result<bool, String> {
+        let before = self.shared.state.borrow().dom.serialize_document();
+        let rest = self.entry.animations_rest.clone();
+        self.call_entry_text(&rest)?;
+        let flush = self.entry.animations_flush.clone();
+        let seen = self.call_entry_text(&flush)?.parse::<f64>().unwrap_or(0.0);
+        let inner = self.shared.state.borrow();
+        let mutated = inner.dom.serialize_document() != before;
+        let due = !capped && inner.timers.values().any(|t| t.fire_at_ms <= deadline);
+        Ok(mutated || seen > 0.0 || due || !inner.pending_external.is_empty())
+    }
+
+    /// 导出 HTML，并把仍有效果的动画写进 `<head>` 末尾的快照标记（见 [`crate::anim::marker_json`]）。
+    fn serialize_with_animations(&mut self) -> Result<String, String> {
+        let func = self.entry.export_animations.clone();
+        let exported = self.call_entry_text(&func)?;
+        let inner = self.shared.state.borrow();
+        let html = inner.dom.serialize_document();
+        let Some(json) = (!exported.is_empty())
+            .then(|| crate::anim::marker_json(&inner.dom, &exported))
+            .flatten()
+        else {
+            return Ok(html);
+        };
+        Ok(crate::anim::insert_marker(&html, &json))
     }
 
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
@@ -2091,6 +2172,8 @@ impl Worker {
         self.call_entry(&func, &[handle as f64, if loaded { 1.0 } else { 0.0 }])
     }
 
+    /// 一次结算：触发到期定时器，再进入静止阶段（动画播完、事件派发）；静止阶段里页面有变化就再来一轮，
+    /// 最多 [`crate::anim::REST_MAX_ROUNDS`] 轮（与参考端 `settleScriptClock` 一致）。
     fn settle_timers(&mut self) -> Result<usize, String> {
         let (start_ms, max_ms, max_steps) = {
             let inner = self.shared.state.borrow();
@@ -2101,10 +2184,34 @@ impl Worker {
             )
         };
         let deadline = start_ms.saturating_add(max_ms);
-        let max_scripts = self.shared.state.borrow().config.settle_max_scripts;
         let mut fired = 0usize;
         let mut scripts = 0usize;
+        for _ in 0..crate::anim::REST_MAX_ROUNDS {
+            if self.fire_due_timers(deadline, max_steps, &mut fired, &mut scripts)? {
+                // 外链脚本超过上限：本次结算到此为止（与参考端判失败一致，不再进入静止阶段）。
+                return Ok(fired);
+            }
+            if !self.animations_rest(deadline, fired >= max_steps)? {
+                return Ok(fired);
+            }
+        }
+        self.push_error(format!(
+            "结算后页面在 {} 轮内仍未静止（动画结束事件等持续改动页面）",
+            crate::anim::REST_MAX_ROUNDS
+        ));
+        Ok(fired)
+    }
 
+    /// 按（到期时刻, id）顺序触发截止前到期的定时器，直到没有到期的或达到次数上限。
+    /// 外链脚本超过上限时返回 `true`（结算终止）。
+    fn fire_due_timers(
+        &mut self,
+        deadline: u64,
+        max_steps: usize,
+        fired: &mut usize,
+        scripts: &mut usize,
+    ) -> Result<bool, String> {
+        let max_scripts = self.shared.state.borrow().config.settle_max_scripts;
         loop {
             if self.shared.guard.expired() {
                 return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
@@ -2115,17 +2222,17 @@ impl Worker {
             // 确定地截停：超出即记错误并结束本次结算。
             let pending = self.shared.state.borrow_mut().pending_external.pop_front();
             if let Some(script_id) = pending {
-                if scripts >= max_scripts {
+                if *scripts >= max_scripts {
                     let mut inner = self.shared.state.borrow_mut();
                     inner.pending_external.push_front(script_id);
                     inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max_scripts}"));
-                    break;
+                    return Ok(true);
                 }
                 self.run_external(script_id)?;
-                scripts += 1;
+                *scripts += 1;
                 continue;
             }
-            if fired >= max_steps {
+            if *fired >= max_steps {
                 break;
             }
             let next = {
@@ -2145,9 +2252,9 @@ impl Worker {
             };
 
             self.run_task(next.0, next.1)?;
-            fired += 1;
+            *fired += 1;
         }
-        Ok(fired)
+        Ok(false)
     }
 }
 
@@ -2766,7 +2873,14 @@ fn install_shim<'js>(
             1.0
         },
     )?;
-    let entry: Object = init.call((ctx.globals(), bridge, options))?;
+    let entry: Object = init.call((ctx.globals(), bridge.clone(), options))?;
+    let hooks: Object = entry.get("animationHooks")?;
+    let anim_init: Function = ctx.eval_with_options(ANIM_SHIM_JS, script_eval_options())?;
+    let anim_entry: Object = anim_init.call((ctx.globals(), bridge, hooks))?;
+    let get_anim_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
+        let f: Function = anim_entry.get(name)?;
+        Ok(Persistent::save(ctx, f))
+    };
     let get_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = entry.get(name)?;
         Ok(Persistent::save(ctx, f))
@@ -2781,6 +2895,10 @@ fn install_shim<'js>(
         invoke_timer: get_fn("invokeTimer")?,
         dispatch_script_event: get_fn("dispatchScriptEvent")?,
         deliver_message: get_fn("deliverMessage")?,
+        animations_sync: get_anim_fn("sync")?,
+        animations_rest: get_anim_fn("rest")?,
+        animations_flush: get_anim_fn("flush")?,
+        export_animations: get_anim_fn("exportJson")?,
     };
     let wrap_node = get_fn("wrapNode")?;
     // 最后一步才存进 Shared：之后 Worker 一定建成，由它的 Drop 负责清空。
@@ -2830,6 +2948,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("queryAllJson", native_query_all_json),
         ("matches", native_matches),
         ("getComputedStyleJson", native_get_computed_style_json),
+        ("animSyncJson", native_anim_sync_json),
         ("getRectJson", native_get_rect_json),
         ("activateAnchor", native_activate_anchor),
         ("navigate", native_navigate),
@@ -3358,6 +3477,18 @@ fn native_get_computed_style_json<'js>(
     let h = arg_node(ctx, args, 0)?;
     let map = read_node(ctx, sh, h, |dom, id| dom.computed_style_map(id))?;
     json_value(ctx, &map, "{}")
+}
+
+/// 样式变更事件：全文档级联一次，返回 CSS 动画列表与新触发的过渡（见 [`crate::anim::sync`]）。
+fn native_anim_sync_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let report = with_inner(ctx, sh, |inner| {
+        crate::anim::sync(&inner.dom, &mut inner.anim)
+    })?;
+    json_value(ctx, &report, "{\"unchanged\":true}")
 }
 
 fn native_get_rect_json<'js>(
