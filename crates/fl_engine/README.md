@@ -4,7 +4,7 @@
 
 ## 复现对照
 
-在仓库根目录准备锁定字体和带断字数据的 Chromium。CI 的 Linux Chrome for Testing 版本与校验值在 [ci.yml](../../.github/workflows/ci.yml)。不同平台的结果分开报告。
+在仓库根目录准备锁定字体和带断字数据的 Chromium。CI 的 Linux Chrome for Testing 版本与校验值在 [chrome-for-testing 动作](../../.github/actions/chrome-for-testing/action.yml)。不同平台的结果分开报告。
 
 ```sh
 node conformance/fonts/fetch_fonts.mjs
@@ -14,7 +14,7 @@ node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --full --jobs 4 
 ```
 
 - 默认读取 [matrix.toml](../../conformance/matrix.toml) 的三组核心组合。第二组是竖排深色，第三组是纸色和 1.25 倍缩放。`--full` 展开所有两两覆盖组合。未声明 `data-fl-flow="neutral"` 的页面保留作者指定的方向。
-- `--concurrency` 控制参考端，默认串行。`--jobs` 并发运行相互独立的引擎组合，按矩阵原顺序汇总。只在浏览器、字体、样例、注入方式都未变化时用 `--skip-extract` 复用参考结果。
+- `--concurrency` 控制参考端，默认串行。`--jobs` 并发运行相互独立的引擎组合，按矩阵原顺序汇总。只在浏览器、字体、样例、注入方式都未变化时用 `--skip-extract` 复用参考结果。`--extract-only` 只提取参考答案、不运行引擎，配合 `--shard i/n` 只提取矩阵第 i 片（从 0 计）组合，供多台机器分别提取后合并到同一 `--reference` 目录，再用 `--skip-extract` 对全部组合比对；分片不改变任一组合的提取参数。
 - `--geometry-only` 只检查 L1。完整运行对文字、词典、逐步交互和引擎回归样例逐页执行 L1 和 L2。L3 从 WPT 清单取测试页和参考页，两页都由本引擎绘制，然后逐像素比较。浏览器自身的已知失败不豁免引擎。
 - 输出目录由 `--results` 的父目录决定。汇总表在 `engine-summary.md`，逐项结果在 `engine-checks.json`，含各层、组别、用例、组合、像素差和引擎错误。L1 按格子的统计沿用 `fl-conformance batch`，不把交互步和引擎回归重复计入格子。`engine-batch-report.json` 可查明细。
 - 退出码 0 表示选定范围通过，1 表示有差异，2 表示工具、输入或引擎出错。只有宿主、全部矩阵和三层检查均满足[切换门槛](../../GOVERNANCE.md)才能替换 WebView。

@@ -555,11 +555,15 @@ jobs:
             fi
           done
 
-  reference:
-    outputs:
-      l1_report: ${{ steps.l1.outputs.report }}
+  # reference 原是一个约 11 分钟的串行 job，按「互不依赖、各自独占一台 runner」拆成下面几个并行 job，
+  # 最后由必需检查 reference 汇总判定。各步骤的命令、参数与语料不变；浏览器提取在每台机器上仍是单浏览器、
+  # --concurrency 1，不与编译或其它提取争 CPU（#41：并发时序可能影响参考答案）。
+  # 前置 job 共用 shared-key 为 reference 的 rust-cache（与拆分前同一个缓存键），只有 engine-build 写回缓存。
+
+  # JS 与真浏览器单测、虚拟时钟确定性（原 reference 中提取语料之前的步骤，Math.tanh 移到 engine-build）。
+  reference-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -569,6 +573,9 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: reference
+          save-if: false
       - name: 第二参考端（WebKit）与双端比对工具单测
         run: |
           node --check conformance/reference/extract_webkit.mjs
@@ -590,53 +597,7 @@ jobs:
           node --test conformance/hosts/fushi/classify.test.mjs
           for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/reader/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/reference/extract.stress.test.mjs
-      # Math.tanh 与参考端一致性哨兵（third_party/rquickjs-sys/PATCHES.md P10）：Chrome 158 的 Math.tanh 是本机
-      # glibc 的 tanh。在这台与生成参考答案同种的 runner 上，用 C 程序调用 glibc tanh 输出约 4.9 万个输入
-      # （含 expm1 归约 k 的取整边界）的位模式，与引擎 QuickJS 的移植实现逐位比较；runner 的 glibc 一变就判红。
-      - name: Math.tanh 与参考机器 glibc 逐位比较
-        run: |
-          set -euo pipefail
-          libm="$(gcc -print-file-name=libm.so.6)"
-          [ -e "$libm" ] || libm="$(ldconfig -p | awk '/libm\.so\.6 .*x86-64/ {print $NF; exit}')"
-          dpkg-query -W libc6
-          sha256sum "$libm"
-          for sym in tanh expm1; do
-            read -r addr size < <(nm -D --defined-only -S "$libm" | awk -v s="$sym" '{n = $4; sub(/@.*/, "", n)} n == s && ($3 == "T" || $3 == "W" || $3 == "i") {print $1, $2; exit}')
-            echo "== $sym @0x$addr size 0x$size"
-            objdump -d --no-show-raw-insn --start-address="0x$addr" --stop-address="$(printf '0x%x' $((0x$addr + 0x$size)))" "$libm"
-          done
-          # -fno-builtin：不让 GCC 在编译期常量折叠或内联 tanh，结果必须来自运行时动态链接的 glibc。
-          gcc -O2 -fno-builtin -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
-          nm -D "$RUNNER_TEMP/tanh_ref" | grep -E '^ +U tanh(@|$)' || { echo "tanh_ref 没有动态导入 glibc 的 tanh" >&2; exit 1; }
-          "$RUNNER_TEMP/tanh_ref" > "$RUNNER_TEMP/tanh_pairs.txt"
-          FL_TANH_PAIRS="$RUNNER_TEMP/tanh_pairs.txt" cargo test --locked --release -p fl_script --test script_tests \
-            tanh_matches_reference_glibc -- --ignored --exact --nocapture
-      - name: 安装锁定版本的 Chrome for Testing
-        env:
-          CHROME_VERSION: '158.0.8127.88'
-          CHROME_SHA256: '59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e'
-        run: |
-          set -euo pipefail
-          install_dir="$(mktemp -d "$RUNNER_TEMP/chrome-for-testing.XXXXXX")"
-          archive="$install_dir/chrome-linux64.zip"
-          trap 'rm -f -- "$archive"' EXIT
-          url="https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip"
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
-          printf '%s  %s\n' "$CHROME_SHA256" "$archive" | sha256sum --check --strict
-          unzip -q "$archive" -d "$install_dir"
-          chrome="$install_dir/chrome-linux64/chrome"
-          # Ubuntu 的 AppArmor 配置只覆盖系统 Chrome，使用同包的沙箱辅助程序。
-          sandbox=/usr/local/libexec/fushi-layout-chrome-sandbox
-          sudo install -D -o root -g root -m 4755 "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"
-          version="$("$chrome" --version)"
-          printf '%s\n' "$version"
-          # `--version` 的输出末尾带空格，按空白切词取最后一个字段。
-          read -r -a version_words <<< "$version"
-          if [[ "${version_words[-1]}" != "$CHROME_VERSION" ]]; then
-            printf 'Chrome 版本不符，预期 %s\n' "$CHROME_VERSION" >&2
-            exit 1
-          fi
-          printf 'CHROME=%s\nCHROME_DEVEL_SANDBOX=%s\n' "$chrome" "$sandbox" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/chrome-for-testing
       - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
         run: node --test conformance/reference/matrix_inject.browser.test.mjs
       - name: 交互步骤真浏览器测试（逐步输出、原生 toggle、类型校验）
@@ -660,10 +621,34 @@ jobs:
           conformance/corpus/dict/mdx/jquery-entry.html conformance/corpus/dict/mdx/styled-entry.html
           conformance/corpus/dict/mdx/script-clock-timers.html conformance/corpus/dict/mdx/script-clock-time-model.html
           conformance/corpus/dict/mdx/script-clock-cap.html conformance/corpus/dict/mdx/script-clock-order.html
+
+  # 参考端自检：全部语料的两组提取各占一台 runner。两片的截图由 reference 合并成原来的 reference-smoke-wpt。
+  reference-extract:
+    name: reference-extract (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      # 一片失败时另一片照常跑完并上传截图，便于看差异图。
+      fail-fast: false
+      matrix:
+        part: [horizontal-wpt, vertical-dark]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: ./.github/actions/chrome-for-testing
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
       - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
+        if: matrix.part == 'horizontal-wpt'
         # #41：基线提取单并发，独立的 extract.browser.test.mjs 仍验证并发窗口。
         run: node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 conformance/corpus
       - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
+        if: matrix.part == 'horizontal-wpt'
         run: |
           node --check conformance/fonts/fetch_fonts.mjs
           node --test conformance/corpus/wpt/collect_evidence.test.mjs conformance/corpus/wpt/isolate_reftests.test.mjs
@@ -674,16 +659,176 @@ jobs:
           node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 --viewport 800x600 --dpr 1 conformance/corpus/wpt
           node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal-hor-light-s1
       - name: 参考端提取语料（竖排 / 深色 core 组合，覆盖 data-fl-flow="neutral" 用例）
+        if: matrix.part == 'vertical-dark'
         run: >-
           node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1
           --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5
           --writing-mode vertical-rl --theme dark --ui-scale 1 conformance/corpus
+      # 失败时也上传截图；reference 把两片合并为 reference-smoke-wpt（保留 14 天）。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: reference-smoke-wpt-${{ matrix.part }}
+          path: conformance/out/reference
+          retention-days: 1
+
+  # 引擎对照用的串行参考帧：核心矩阵按组合分片（conformance.mjs --extract-only --shard i/n），每片一台 runner。
+  # 片数取自 strategy.job-total；各片提取参数与不分片时逐项相同，并起来恰为全部组合。
+  engine-extract:
+    name: engine-extract (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: reference
+          save-if: false
+      - uses: ./.github/actions/chrome-for-testing
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+      - name: 提取引擎对照的串行参考帧（核心矩阵分片）
+        env:
+          SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
+        run: >-
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1
+          --extract-only --shard "$SHARD" --reference conformance/out/engine-reference
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-reference-${{ matrix.shard }}
+          path: conformance/out/engine-reference
+          if-no-files-found: error
+          retention-days: 1
+
+  # 引擎 release 构建与 Math.tanh 哨兵。构建命令与 reference 里 conformance.mjs、cargo test 的完全一致，
+  # 打包 target 交给 reference 复用；只有本 job 写回 rust-cache，缓存覆盖全部前置 job 的依赖。
+  engine-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: reference
+      - name: 构建引擎对照用的 release 二进制与测试
+        run: |
+          cargo build --locked --release -q -p fl_engine -p fl_conformance
+          cargo test --release --locked -p fl_engine --no-run
+      # tar 保留构建时的时间戳，reference 里 cargo 据此判为最新、不再编译。
+      - name: 打包 release 构建产物
+        run: |
+          set -euo pipefail
+          tar -C "$GITHUB_WORKSPACE" --exclude=target/debug -cf - target | zstd -T0 -3 -q -o "$RUNNER_TEMP/engine-target.tar.zst"
+          ls -l "$RUNNER_TEMP/engine-target.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-target
+          path: ${{ runner.temp }}/engine-target.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      # compare_refs 单测在 reference-tests 里构建 debug 版 fl-conformance：一并编译，写回的缓存才包含它的依赖。
+      - name: 补齐 rust-cache 的 debug 依赖
+        run: cargo build --locked -q -p fl_conformance
+      # Math.tanh 与参考端一致性哨兵（third_party/rquickjs-sys/PATCHES.md P10）：Chrome 158 的 Math.tanh 是本机
+      # glibc 的 tanh。在这台与生成参考答案同种的 runner 上，用 C 程序调用 glibc tanh 输出约 4.9 万个输入
+      # （含 expm1 归约 k 的取整边界）的位模式，与引擎 QuickJS 的移植实现逐位比较；runner 的 glibc 一变就判红。
+      - name: Math.tanh 与参考机器 glibc 逐位比较
+        run: |
+          set -euo pipefail
+          libm="$(gcc -print-file-name=libm.so.6)"
+          [ -e "$libm" ] || libm="$(ldconfig -p | awk '/libm\.so\.6 .*x86-64/ {print $NF; exit}')"
+          dpkg-query -W libc6
+          sha256sum "$libm"
+          for sym in tanh expm1; do
+            read -r addr size < <(nm -D --defined-only -S "$libm" | awk -v s="$sym" '{n = $4; sub(/@.*/, "", n)} n == s && ($3 == "T" || $3 == "W" || $3 == "i") {print $1, $2; exit}')
+            echo "== $sym @0x$addr size 0x$size"
+            objdump -d --no-show-raw-insn --start-address="0x$addr" --stop-address="$(printf '0x%x' $((0x$addr + 0x$size)))" "$libm"
+          done
+          # -fno-builtin：不让 GCC 在编译期常量折叠或内联 tanh，结果必须来自运行时动态链接的 glibc。
+          gcc -O2 -fno-builtin -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
+          nm -D "$RUNNER_TEMP/tanh_ref" | grep -E '^ +U tanh(@|$)' || { echo "tanh_ref 没有动态导入 glibc 的 tanh" >&2; exit 1; }
+          "$RUNNER_TEMP/tanh_ref" > "$RUNNER_TEMP/tanh_pairs.txt"
+          FL_TANH_PAIRS="$RUNNER_TEMP/tanh_pairs.txt" cargo test --locked --release -p fl_script --test script_tests \
+            tanh_matches_reference_glibc -- --ignored --exact --nocapture
+
+  # 必需检查：汇总上面的前置 job，并在一处对全部组合跑引擎核心矩阵 L1 / CPU L2 / 引擎 WPT L3。
+  # 用 !cancelled() 而不是默认条件：前置失败时本 job 仍运行并判红。默认条件下本 job 会被跳过，
+  # 而被跳过的必需检查按通过计。
+  reference:
+    needs: [reference-tests, reference-extract, engine-extract, engine-build]
+    if: ${{ !cancelled() }}
+    outputs:
+      l1_report: ${{ steps.l1.outputs.report }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 前置 job 全部成功
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          bad="$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"' <<< "$NEEDS")"
+          if [[ -n "$bad" ]]; then
+            printf '::error::前置 job 未全部成功：%s\n' "$(paste -sd ' ' <<< "$bad")"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: reference
+          save-if: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: engine-target
+          path: ${{ runner.temp }}/engine-target
+      # 产物保留 engine-build 的时间戳；检出文件的时间戳改为提交时间（早于构建），cargo 按时间戳判定源码未变。
+      # 两边是同一提交、同一工具链；若判定不成立，cargo 只会照常重新编译，结果不变。
+      - name: 复用 engine-build 的 release 构建产物
+        run: |
+          set -euo pipefail
+          zstd -dc "$RUNNER_TEMP/engine-target/engine-target.tar.zst" | tar -C "$GITHUB_WORKSPACE" -xf -
+          git ls-files -z | xargs -0 touch -m -d "@$(git log -1 --format=%ct)"
+          rm -rf -- "$RUNNER_TEMP/engine-target"
+      - uses: ./.github/actions/chrome-for-testing
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: engine-reference-*
+          merge-multiple: true
+          path: conformance/out/engine-reference
       - name: 引擎核心矩阵 L1、CPU L2 与引擎 WPT L3
         run: |
-          # 独立目录保留引擎所用的串行参考帧，避免覆写上面的参考端自检产物。
+          # 独立目录保留引擎所用的串行参考帧（engine-extract 各片在 ubuntu-latest 上用同一 Chrome 提取，
+          # 故字形度量后端为 freetype，与本机提取时按 Linux 推断的相同），不与参考端自检产物混用。
           status=0
-          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1 --jobs 2 \
-            --reference conformance/out/engine-reference || status=$?
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --glyph-metrics freetype \
+            --jobs "$(nproc)" --reference conformance/out/engine-reference || status=$?
           case "$status" in
             0) ;;
             1) echo '::warning::三层对照尚未全过，不能切换宿主。详见 engine-checks.json' ;;
@@ -712,12 +857,12 @@ jobs:
             conformance/out/engine*/**/*.diff
             conformance/out/engine*/**/*.pixel.json
           retention-days: 14
-      # 失败时也上传截图，便于看差异图。
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # 参考端自检两片的截图合并为原来的 reference-smoke-wpt；失败时也合并，便于看差异图。
+      - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: reference-smoke-wpt
-          path: conformance/out/reference
+          pattern: reference-smoke-wpt-*
           retention-days: 14
 
   # PR 上用同一份摘要演练建单逻辑：只读现有工单，打印将要执行的操作，不写入。
