@@ -104,7 +104,7 @@ impl LayoutContext<'_> {
         // `ComputeInitialShouldCreateBoxFragment`：盒装饰背景（背景、边框、阴影、外观）、
         // 内边距、外边距，以及自绘层（定位、透明度、滤镜）都需要自己的片段。
         let decorated = style.background_color[3] > 0
-            || style.gradient.is_some()
+            || style.backgrounds.is_some()
             || style.border_width.iter().any(|&w| w > 0.)
             || !style.shadows.is_empty()
             || style.button.is_some();

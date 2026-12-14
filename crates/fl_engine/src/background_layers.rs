@@ -1,15 +1,20 @@
 //! CSS Backgrounds 3 的多层背景：background-image / size / position / repeat /
 //! origin / clip / attachment 的列表值与 `background` 简写，以及每层的定位区、
 //! 图块尺寸、平铺相位、间距与绘制区（Blink `BackgroundImageGeometry`）。
-//! 只有渐变层会绘制；`url()` 等图片层占据列表位置但不绘制。
+//! 全仓 background-* 的解析只在这里。渐变层与 `url()` / `image-set()` 图片层走同一套几何：
+//! 渐变层按层栅格化（gradient.rs），图片层输出 `image_rect` / `image_pattern`（见 [`paint_image`]）。
 //! https://www.w3.org/TR/css-backgrounds-3/#backgrounds
 //! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/third_party/blink/renderer/core/paint/background_image_geometry.cc
 use super::super::{
+    image_style::{parse_image, ImageValue},
     parse_length_percentage, split_top_level, split_top_level_ws, CascadedColor, LengthContext,
     LengthPercentage,
 };
-use super::syntax::{position, Edge, Gradient};
-use crate::{fragments::Rect, frame::Radii};
+use super::syntax::{position, Edge, Gradient, Position};
+use crate::{
+    fragments::Rect,
+    frame::{Clip, Command, Interpolation, Radii, Scene},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BoxArea {
@@ -33,24 +38,47 @@ pub(crate) enum BgSize {
     Explicit(SizeAxis, SizeAxis),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Repeat {
+/// 平铺方式。背景与 `border-image-repeat` 共用（全仓只此一份）；`Stretch` 只出现在
+/// `border-image-repeat`，背景解析不会产生它，几何上按不重复处理。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RepeatStyle {
+    #[default]
     Repeat,
     Space,
     Round,
     NoRepeat,
+    Stretch,
+}
+
+/// `background-attachment`。本引擎的渲染单元不滚动：`local` 等同 `scroll`，
+/// `fixed` 以视口为定位区。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Attachment {
+    #[default]
+    Scroll,
+    Fixed,
+    Local,
+}
+
+/// 一层背景图片：渐变，或 `url()` / `image-set()` 引用的内嵌图片。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LayerImage {
+    Gradient(Box<Gradient>),
+    Url(ImageValue),
 }
 
 /// 各背景属性的列表值。层数由 background-image 决定，其余列表循环补齐。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Backgrounds {
-    pub(crate) images: Vec<Option<Gradient>>,
+    /// `None` 为 `none` 或暂不绘制的图片函数（`cross-fade()` 等），仍占据层位置。
+    pub(crate) images: Vec<Option<LayerImage>>,
     pub(crate) sizes: Vec<BgSize>,
     pub(crate) x: Vec<Edge>,
     pub(crate) y: Vec<Edge>,
-    pub(crate) repeats: Vec<[Repeat; 2]>,
+    pub(crate) repeats: Vec<[RepeatStyle; 2]>,
     pub(crate) origins: Vec<BoxArea>,
     pub(crate) clips: Vec<BoxArea>,
+    pub(crate) attachments: Vec<Attachment>,
 }
 
 impl Default for Backgrounds {
@@ -60,9 +88,10 @@ impl Default for Backgrounds {
             sizes: vec![BgSize::Explicit(SizeAxis::Auto, SizeAxis::Auto)],
             x: vec![Edge::start()],
             y: vec![Edge::start()],
-            repeats: vec![[Repeat::Repeat; 2]],
+            repeats: vec![[RepeatStyle::Repeat; 2]],
             origins: vec![BoxArea::Padding],
             clips: vec![BoxArea::Border],
+            attachments: vec![Attachment::Scroll],
         }
     }
 }
@@ -72,7 +101,7 @@ fn nth<T>(list: &[T], i: usize) -> &T {
 }
 
 impl Backgrounds {
-    /// 是否有需要绘制的渐变层。
+    /// 是否有需要绘制的图片层（渐变或 url）。
     pub(crate) fn paints(&self) -> bool {
         self.images.iter().any(Option::is_some)
     }
@@ -84,15 +113,18 @@ impl Backgrounds {
     }
 }
 
-fn image(token: &str, ctx: LengthContext) -> Option<Option<Gradient>> {
+fn image(token: &str, ctx: LengthContext) -> Option<Option<LayerImage>> {
     let lower = token.trim().to_ascii_lowercase();
     if lower == "none" {
         return Some(None);
     }
     if let Some(g) = Gradient::parse(token, ctx) {
-        return Some(Some(g));
+        return Some(Some(LayerImage::Gradient(Box::new(g))));
     }
-    // 位图与其他图片函数暂不绘制，但仍是合法的层。
+    if let Some(v) = parse_image(token) {
+        return Some(Some(LayerImage::Url(v)));
+    }
+    // 其他图片函数（以及没有可用候选的 image-set）暂不绘制，但仍是合法的层。
     for prefix in [
         "url(",
         "image-set(",
@@ -117,21 +149,21 @@ fn box_area(token: &str, clip: bool) -> Option<BoxArea> {
     })
 }
 
-fn repeat_keyword(token: &str) -> Option<Repeat> {
+pub(crate) fn repeat_keyword(token: &str) -> Option<RepeatStyle> {
     Some(match token.to_ascii_lowercase().as_str() {
-        "repeat" => Repeat::Repeat,
-        "space" => Repeat::Space,
-        "round" => Repeat::Round,
-        "no-repeat" => Repeat::NoRepeat,
+        "repeat" => RepeatStyle::Repeat,
+        "space" => RepeatStyle::Space,
+        "round" => RepeatStyle::Round,
+        "no-repeat" => RepeatStyle::NoRepeat,
         _ => return None,
     })
 }
 
-fn repeat_style(tokens: &[&str]) -> Option<[Repeat; 2]> {
+fn repeat_style(tokens: &[&str]) -> Option<[RepeatStyle; 2]> {
     match tokens {
         [one] => match one.to_ascii_lowercase().as_str() {
-            "repeat-x" => Some([Repeat::Repeat, Repeat::NoRepeat]),
-            "repeat-y" => Some([Repeat::NoRepeat, Repeat::Repeat]),
+            "repeat-x" => Some([RepeatStyle::Repeat, RepeatStyle::NoRepeat]),
+            "repeat-y" => Some([RepeatStyle::NoRepeat, RepeatStyle::Repeat]),
             _ => repeat_keyword(one).map(|r| [r, r]),
         },
         [a, b] => Some([repeat_keyword(a)?, repeat_keyword(b)?]),
@@ -177,6 +209,15 @@ fn tokens(layer: &str) -> Vec<&str> {
     out
 }
 
+fn attachment(token: &str) -> Option<Attachment> {
+    Some(match token.to_ascii_lowercase().as_str() {
+        "scroll" => Attachment::Scroll,
+        "fixed" => Attachment::Fixed,
+        "local" => Attachment::Local,
+        _ => return None,
+    })
+}
+
 fn position_like(token: &str, ctx: LengthContext) -> bool {
     matches!(
         token.to_ascii_lowercase().as_str(),
@@ -186,11 +227,11 @@ fn position_like(token: &str, ctx: LengthContext) -> bool {
 
 #[derive(Default)]
 struct ShorthandLayer {
-    image: Option<Option<Gradient>>,
-    position: Option<(Edge, Edge)>,
+    image: Option<Option<LayerImage>>,
+    position: Option<Position>,
     size: Option<BgSize>,
-    repeat: Option<[Repeat; 2]>,
-    attachment: bool,
+    repeat: Option<[RepeatStyle; 2]>,
+    attachment: Option<Attachment>,
     origin: Option<BoxArea>,
     clip: Option<BoxArea>,
     color: Option<CascadedColor>,
@@ -214,8 +255,7 @@ fn shorthand_layer(layer: &str, last: bool, ctx: LengthContext) -> Option<Shorth
             while end < toks.len() && end - i < 4 && position_like(toks[end], ctx) {
                 end += 1;
             }
-            let p = position(&toks[i..end], ctx)?;
-            out.position = Some((p.x, p.y));
+            out.position = Some(position(&toks[i..end], ctx)?);
             i = end;
             if toks.get(i) == Some(&"/") {
                 let mut end = i + 1;
@@ -249,16 +289,12 @@ fn shorthand_layer(layer: &str, last: bool, ctx: LengthContext) -> Option<Shorth
                 continue;
             }
         }
-        if !out.attachment
-            && matches!(
-                t.to_ascii_lowercase().as_str(),
-                "scroll" | "fixed" | "local"
-            )
-        {
-            // 背景附着按 scroll 处理：本引擎的渲染单元不滚动。
-            out.attachment = true;
-            i += 1;
-            continue;
+        if out.attachment.is_none() {
+            if let Some(a) = attachment(t) {
+                out.attachment = Some(a);
+                i += 1;
+                continue;
+            }
         }
         if let Some(b) = box_area(t, true) {
             if out.origin.is_none() && b != BoxArea::Text {
@@ -297,6 +333,7 @@ pub(super) fn parse_shorthand(
         repeats: Vec::new(),
         origins: Vec::new(),
         clips: Vec::new(),
+        attachments: Vec::new(),
     };
     let mut color = CascadedColor::Absolute([0; 4]);
     let n = layers.len();
@@ -306,14 +343,16 @@ pub(super) fn parse_shorthand(
         }
         let l = shorthand_layer(layer, i + 1 == n, ctx)?;
         bg.images.push(l.image.unwrap_or(None));
-        let (x, y) = l.position.unwrap_or((Edge::start(), Edge::start()));
-        bg.x.push(x);
-        bg.y.push(y);
+        let p = l.position.unwrap_or_else(Position::origin);
+        bg.x.push(p.x);
+        bg.y.push(p.y);
         bg.sizes.push(
             l.size
                 .unwrap_or(BgSize::Explicit(SizeAxis::Auto, SizeAxis::Auto)),
         );
-        bg.repeats.push(l.repeat.unwrap_or([Repeat::Repeat; 2]));
+        bg.repeats
+            .push(l.repeat.unwrap_or([RepeatStyle::Repeat; 2]));
+        bg.attachments.push(l.attachment.unwrap_or_default());
         let origin = l.origin.unwrap_or(BoxArea::Padding);
         bg.origins.push(origin);
         bg.clips.push(l.clip.unwrap_or(match l.origin {
@@ -421,7 +460,16 @@ pub(crate) fn apply_longhand(
                 bg.origins = out;
             }
         }
-        "background-attachment" => {}
+        "background-attachment" => {
+            let mut out = Vec::new();
+            for s in &items {
+                match attachment(s.trim()) {
+                    Some(a) => out.push(a),
+                    None => return false,
+                }
+            }
+            bg.attachments = out;
+        }
         _ => return false,
     }
     true
@@ -521,9 +569,65 @@ pub(crate) struct BoxInput {
     pub(crate) radii: Radii,
     pub(crate) trim: [f64; 4],
     pub(crate) transformed: bool,
+    /// 视口（CSS px）：`background-attachment: fixed` 的定位区。
+    pub(crate) viewport: Rect,
+    /// 画布背景（根元素背景传播到画布，CSS Backgrounds 3 §2.11.2）：绘制区为整个画布、
+    /// 不受 background-clip 与圆角约束；图片仍按根元素的盒定位。
+    pub(crate) canvas: Option<Rect>,
+}
+
+/// 图片的固有尺寸（CSS px，已除以 image-set 分辨率）与固有比例。渐变两者皆无。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Natural {
+    pub(crate) size: [Option<f64>; 2],
+    pub(crate) ratio: Option<f64>,
+}
+
+/// CSS Backgrounds 3 §3.9 图块尺寸（Blink `CalculateFillTileSize`）。`area` 为定位区尺寸。
+/// 没有固有尺寸与比例的图片（渐变）在 auto、cover、contain 下都取定位区尺寸。
+fn tile_size(size: &BgSize, [aw, ah]: [f64; 2], natural: Natural) -> [f64; 2] {
+    let ratio = natural.ratio.filter(|r| r.is_finite() && *r > 0.);
+    let fit = |cover: bool| match ratio {
+        Some(r) => {
+            let by_width = if cover { aw / r >= ah } else { aw / r <= ah };
+            if by_width {
+                [aw, aw / r]
+            } else {
+                [ah * r, ah]
+            }
+        }
+        None => [aw, ah],
+    };
+    match size {
+        BgSize::Cover => fit(true),
+        BgSize::Contain => fit(false),
+        BgSize::Explicit(x, y) => {
+            let res = |a: &SizeAxis, full: f64| match a {
+                SizeAxis::Auto => None,
+                SizeAxis::Length(l) => Some(l.resolve(Some(full))),
+            };
+            let [nw, nh] = natural.size;
+            match (res(x, aw), res(y, ah)) {
+                (Some(w), Some(h)) => [w, h],
+                (Some(w), None) => [w, ratio.map_or(nh.unwrap_or(ah), |r| w / r)],
+                (None, Some(h)) => [ratio.map_or(nw.unwrap_or(aw), |r| h * r), h],
+                // 两轴 auto：固有尺寸；缺一轴时由比例补全，都缺时按 contain。
+                (None, None) => match (nw, nh, ratio) {
+                    (Some(w), Some(h), _) => [w, h],
+                    (Some(w), None, Some(r)) => [w, w / r],
+                    (None, Some(h), Some(r)) => [h * r, h],
+                    (None, None, Some(_)) => fit(false),
+                    (w, h, None) => [w.unwrap_or(aw), h.unwrap_or(ah)],
+                },
+            }
+        }
+    }
 }
 
 fn clip_box(input: &BoxInput, area: BoxArea, snap: &dyn Fn(f64) -> f64) -> (Rect, Radii) {
+    if let Some(canvas) = input.canvas {
+        return (canvas, [[0.; 2]; 4]);
+    }
     let outer = snap_rect(input.border_box, snap);
     match area {
         BoxArea::Border | BoxArea::Text => (
@@ -556,8 +660,14 @@ pub(crate) fn color_box(input: &BoxInput, area: BoxArea) -> (Rect, Radii) {
     clip_box(input, area, &snap)
 }
 
-/// 第 `i` 层的几何；零尺寸或完全被裁掉时返回 `None`。
-pub(crate) fn layer(bg: &Backgrounds, i: usize, input: &BoxInput) -> Option<LayerGeometry> {
+/// 第 `i` 层的几何；零尺寸或完全被裁掉时返回 `None`。`natural` 为图片的固有尺寸与比例
+/// （渐变为缺省值）。
+pub(crate) fn layer(
+    bg: &Backgrounds,
+    i: usize,
+    input: &BoxInput,
+    natural: Natural,
+) -> Option<LayerGeometry> {
     let snap = |p: f64| {
         if input.transformed {
             p
@@ -569,7 +679,10 @@ pub(crate) fn layer(bg: &Backgrounds, i: usize, input: &BoxInput) -> Option<Laye
     if clip_area == BoxArea::Text {
         return None;
     }
+    // fixed 以视口为定位区（变换下 Blink 按 scroll 处理）。
+    let fixed = *nth(&bg.attachments, i) == Attachment::Fixed && !input.transformed;
     let origin_box = match nth(&bg.origins, i) {
+        _ if fixed => input.viewport,
         BoxArea::Border | BoxArea::Text => input.border_box,
         BoxArea::Padding => inset(input.border_box, input.border),
         BoxArea::Content => inset(
@@ -582,17 +695,10 @@ pub(crate) fn layer(bg: &Backgrounds, i: usize, input: &BoxInput) -> Option<Laye
     if !(aw > 0. && ah > 0.) {
         return None;
     }
-    // 渐变没有固有尺寸与比例：auto、cover、contain 都取定位区尺寸。
-    let mut tile = match nth(&bg.sizes, i) {
-        BgSize::Cover | BgSize::Contain => [aw, ah],
-        BgSize::Explicit(x, y) => {
-            let res = |a: &SizeAxis, full: f64| match a {
-                SizeAxis::Auto => full,
-                SizeAxis::Length(l) => l.resolve(Some(full)),
-            };
-            [res(x, aw), res(y, ah)]
-        }
-    };
+    let mut tile = tile_size(nth(&bg.sizes, i), [aw, ah], natural);
+    if !tile.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let height_auto = matches!(
         nth(&bg.sizes, i),
         BgSize::Explicit(_, SizeAxis::Auto) | BgSize::Cover | BgSize::Contain
@@ -603,18 +709,18 @@ pub(crate) fn layer(bg: &Backgrounds, i: usize, input: &BoxInput) -> Option<Laye
     );
     let repeat = *nth(&bg.repeats, i);
     // round：调整图块使整数个恰好铺满；另一轴为 auto 且不是 round 时保持比例。
-    if repeat[0] == Repeat::Round && tile[0] > 0. {
+    if repeat[0] == RepeatStyle::Round && tile[0] > 0. {
         let n = (aw / tile[0]).round().max(1.);
         let w = aw / n;
-        if height_auto && repeat[1] != Repeat::Round {
+        if height_auto && repeat[1] != RepeatStyle::Round {
             tile[1] *= w / tile[0];
         }
         tile[0] = w;
     }
-    if repeat[1] == Repeat::Round && tile[1] > 0. {
+    if repeat[1] == RepeatStyle::Round && tile[1] > 0. {
         let n = (ah / tile[1]).round().max(1.);
         let h = ah / n;
-        if width_auto && repeat[0] != Repeat::Round {
+        if width_auto && repeat[0] != RepeatStyle::Round {
             tile[0] *= h / tile[1];
         }
         tile[1] = h;
@@ -631,8 +737,11 @@ pub(crate) fn layer(bg: &Backgrounds, i: usize, input: &BoxInput) -> Option<Laye
     let extents = [aw, ah];
     for axis in 0..2 {
         let positioned = starts[axis] + edges[axis].resolve(extents[axis] - tile[axis]);
-        let mut mode = repeat[axis];
-        if mode == Repeat::Space {
+        let mut mode = match repeat[axis] {
+            RepeatStyle::Stretch => RepeatStyle::NoRepeat,
+            m => m,
+        };
+        if mode == RepeatStyle::Space {
             let n = (extents[axis] / tile[axis]).floor();
             if n > 1. {
                 // Blink 把间距四舍五入到 1/64 px（LayoutUnit）。
@@ -641,10 +750,10 @@ pub(crate) fn layer(bg: &Backgrounds, i: usize, input: &BoxInput) -> Option<Laye
                 origin[axis] = starts[axis];
                 continue;
             }
-            mode = Repeat::NoRepeat;
+            mode = RepeatStyle::NoRepeat;
         }
         origin[axis] = positioned;
-        if mode == Repeat::NoRepeat {
+        if mode == RepeatStyle::NoRepeat {
             let (lo, hi) = (positioned, positioned + tile[axis]);
             let (d0, d1) = if axis == 0 {
                 (dest.x, dest.x + dest.width)
@@ -694,6 +803,79 @@ pub(crate) fn layer(bg: &Backgrounds, i: usize, input: &BoxInput) -> Option<Laye
     })
 }
 
+/// 把 `part`（位于 `from` 内）按比例映射到 `to` 的坐标中。
+fn map_rect(part: Rect, from: Rect, to: Rect) -> Rect {
+    let sx = to.width / from.width;
+    let sy = to.height / from.height;
+    Rect {
+        x: to.x + (part.x - from.x) * sx,
+        y: to.y + (part.y - from.y) * sy,
+        width: part.width * sx,
+        height: part.height * sy,
+    }
+}
+
+/// 第 `i` 层的图片（`url()` / `image-set()`）：与渐变层同一套几何，单个图块即覆盖绘制区时
+/// 输出 `image_rect`（源矩形为绘制区在图块里的部分），否则输出以图块定相位、按 space 间距
+/// 平铺的 `image_pattern`。裁剪盒带圆角时外包一层圆角裁剪。
+pub(crate) fn paint_image(
+    scene: &mut Scene,
+    bg: &Backgrounds,
+    i: usize,
+    input: &BoxInput,
+    value: &ImageValue,
+    rendering: Interpolation,
+) {
+    let Some(picked) = value.resolve(scene.dpr()) else {
+        return;
+    };
+    let natural = Natural {
+        size: picked.natural,
+        ratio: picked.ratio,
+    };
+    let Some(geo) = layer(bg, i, input, natural) else {
+        return;
+    };
+    let tile = geo.tile;
+    // SVG 写入具体对象尺寸（图块尺寸，CSS Images 3 §5.2），源坐标即 CSS px。
+    let (url, pixels) = if picked.svg {
+        match crate::images::sized_svg(&picked.url, [tile.width, tile.height]) {
+            Some(u) => (u, [tile.width, tile.height]),
+            None => return,
+        }
+    } else {
+        (picked.url, picked.pixels)
+    };
+    let rounded = geo.radii.iter().any(|c| c[0] > 0. && c[1] > 0.);
+    if rounded {
+        scene.commands.push(Command::Push {
+            opacity: 1.,
+            clip: Some(Clip {
+                rect: geo.clip,
+                radii: geo.radii,
+                transform: None,
+            }),
+            fold: false,
+            transformed: false,
+        });
+    }
+    if geo.mode == Mode::Single {
+        let full = Rect {
+            x: 0.,
+            y: 0.,
+            width: pixels[0],
+            height: pixels[1],
+        };
+        let source = (geo.dest != tile).then(|| map_rect(geo.dest, tile, full));
+        scene.image_rect(&url, geo.dest, source, rendering);
+    } else {
+        scene.image_pattern(&url, geo.dest, tile, geo.space, None, rendering);
+    }
+    if rounded {
+        scene.commands.push(Command::Pop);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +903,13 @@ mod tests {
             radii: [[0.; 2]; 4],
             trim: [0.; 4],
             transformed: false,
+            viewport: Rect {
+                x: 0.,
+                y: 0.,
+                width: 300.,
+                height: 200.,
+            },
+            canvas: None,
         }
     }
 
@@ -733,10 +922,10 @@ mod tests {
         .unwrap();
         assert_eq!(bg.images.len(), 2);
         assert!(bg.x[0].from_end);
-        assert_eq!(bg.repeats[0], [Repeat::NoRepeat; 2]);
+        assert_eq!(bg.repeats[0], [RepeatStyle::NoRepeat; 2]);
         assert_eq!(bg.origins[0], BoxArea::Content);
         assert_eq!(bg.clips[0], BoxArea::Padding);
-        assert_eq!(bg.repeats[1], [Repeat::Repeat, Repeat::NoRepeat]);
+        assert_eq!(bg.repeats[1], [RepeatStyle::Repeat, RepeatStyle::NoRepeat]);
         assert_eq!(color, CascadedColor::Absolute([0, 128, 0, 255]));
         assert!(parse_shorthand("red, linear-gradient(red, blue)", ctx()).is_none());
         assert!(parse_shorthand("url(a.png) center/cover", ctx()).is_some());
@@ -745,10 +934,10 @@ mod tests {
     #[test]
     fn default_layer_wraps_into_the_border_area() {
         let (bg, _) = parse_shorthand("linear-gradient(red, blue)", ctx()).unwrap();
-        let g = layer(&bg, 0, &input(40., 30., 5.)).unwrap();
+        let g = layer(&bg, 0, &input(40., 30., 5.), Natural::default()).unwrap();
         assert_eq!(g.mode, Mode::Wrap);
         assert_eq!((g.tile.x, g.tile.width), (5., 30.));
-        let g = layer(&bg, 0, &input(40., 30., 0.)).unwrap();
+        let g = layer(&bg, 0, &input(40., 30., 0.), Natural::default()).unwrap();
         assert_eq!(g.mode, Mode::Single);
     }
 
@@ -773,7 +962,7 @@ mod tests {
             "space round",
             ctx()
         ));
-        let g = layer(&bg, 0, &input(100., 25., 0.)).unwrap();
+        let g = layer(&bg, 0, &input(100., 25., 0.), Natural::default()).unwrap();
         assert_eq!(g.space[0], 5.);
         assert!((g.tile.height - 25. / 3.).abs() < 1e-9);
         assert_eq!(g.mode, Mode::Texture);
@@ -791,8 +980,158 @@ mod tests {
         apply_longhand(&mut bg, "background-size", "10px 10px", ctx());
         apply_longhand(&mut bg, "background-repeat", "no-repeat", ctx());
         apply_longhand(&mut bg, "background-position", "center", ctx());
-        let g = layer(&bg, 0, &input(50., 30., 0.)).unwrap();
+        let g = layer(&bg, 0, &input(50., 30., 0.), Natural::default()).unwrap();
         assert_eq!((g.dest.x, g.dest.y, g.dest.width), (20., 10., 10.));
         assert_eq!(g.mode, Mode::Single);
+    }
+
+    /// 16×12 的 PNG（与回归语料 images-background-tiling 同一张）。
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAYAAABr5z2BAAABiUlEQVR4nF3SPUgWUBQG4Ee4qTkUoSBoFEFE5JBDRA5Ki3wOETYV1NIQQTUJtQlCNBjRVEGDm0ENGUSDQVC0KBFiZPYNDv0JUYnk4M/nYBw7g3jhDuee956f933rnn7q2jhkSptOO12wps9P7easm7Hko5qqet/tsmSHYl6LcQeM6jCtaJ3BJVzDXrzHQ0ziB9bQkLkTOIWL6MU9RdNlXMcKhvAIf3EQx7E74yoeZP58NhxUrEeBGm5msgO3UMEebKAOi3iJ+5ud/8dDij/tGMEYjuA2uvAGz/AN+3AG57A/Jw58p+JLjPcWqzide47jBn7lhwm8zuKVxA1v/iuqy1hIoqJTnA9J4FncxQCe5HslcYFfUMw2oTnZjnHjHE3WY4UpfM043iUu8M2Kz8FyD17hObrRh8YtHMRawcHJXCdwke8JDubRj+lUIXa/mqPGh60qPE4VZlPKfsXvME2wOpiyRZHQOHxweJsP5jKOfNx6RS0KhALxEEYKp71IJ77b5sQrmT+WJN/xD/mlcPLJU1D3AAAAAElFTkSuQmCC";
+
+    #[test]
+    fn url_layers_share_the_list_values_and_shorthand() {
+        let (bg, color) = parse_shorthand(
+            &format!("url({PNG}) center / 50% auto no-repeat fixed content-box, linear-gradient(red, blue)"),
+            ctx(),
+        )
+        .unwrap();
+        assert!(matches!(bg.images[0], Some(LayerImage::Url(_))));
+        assert!(matches!(bg.images[1], Some(LayerImage::Gradient(_))));
+        assert!(parse_shorthand(&format!("url({PNG}) red, none"), ctx()).is_none());
+        let (bg, color2) = parse_shorthand(
+            &format!("url({PNG}) center / 50% auto no-repeat fixed content-box red"),
+            ctx(),
+        )
+        .unwrap();
+        assert_eq!(color, CascadedColor::Absolute([0; 4]));
+        assert_eq!(color2, CascadedColor::Absolute([255, 0, 0, 255]));
+        assert_eq!(bg.repeats[0], [RepeatStyle::NoRepeat; 2]);
+        assert_eq!(bg.attachments[0], Attachment::Fixed);
+        assert_eq!(
+            (bg.origins[0], bg.clips[0]),
+            (BoxArea::Content, BoxArea::Content)
+        );
+        assert!(matches!(
+            bg.sizes[0],
+            BgSize::Explicit(SizeAxis::Length(_), SizeAxis::Auto)
+        ));
+        // image-set 只留可用的候选；没有可用候选时仍是合法但不绘制的层。
+        let mut bg = Backgrounds::default();
+        assert!(apply_longhand(
+            &mut bg,
+            "background-image",
+            "image-set(url(a.png) type('image/avif') 1x), none",
+            ctx()
+        ));
+        assert!(bg.images.is_empty());
+        assert!(apply_longhand(
+            &mut bg,
+            "background-attachment",
+            "local, fixed",
+            ctx()
+        ));
+        assert_eq!(bg.attachments, [Attachment::Local, Attachment::Fixed]);
+        assert!(!apply_longhand(
+            &mut bg,
+            "background-attachment",
+            "sticky",
+            ctx()
+        ));
+    }
+
+    #[test]
+    fn tile_size_follows_natural_size_and_ratio() {
+        let natural = Natural {
+            size: [Some(16.), Some(12.)],
+            ratio: Some(16. / 12.),
+        };
+        let auto = BgSize::Explicit(SizeAxis::Auto, SizeAxis::Auto);
+        assert_eq!(tile_size(&auto, [70., 46.], natural), [16., 12.]);
+        assert_eq!(tile_size(&BgSize::Cover, [70., 46.], natural), [70., 52.5]);
+        let contain = tile_size(&BgSize::Contain, [70., 46.], natural);
+        assert_eq!(contain[1], 46.);
+        assert!((contain[0] - 46. * 16. / 12.).abs() < 1e-12);
+        let half = BgSize::Explicit(SizeAxis::Length(LengthPercentage::Px(20.)), SizeAxis::Auto);
+        assert_eq!(tile_size(&half, [70., 46.], natural), [20., 15.]);
+        // 渐变没有固有尺寸：auto、cover、contain 都取定位区。
+        for size in [auto, BgSize::Cover, BgSize::Contain] {
+            assert_eq!(tile_size(&size, [70., 46.], Natural::default()), [70., 46.]);
+        }
+    }
+
+    #[test]
+    fn fixed_layers_are_positioned_against_the_viewport() {
+        let mut bg = Backgrounds::default();
+        apply_longhand(
+            &mut bg,
+            "background-image",
+            "linear-gradient(red, blue)",
+            ctx(),
+        );
+        apply_longhand(&mut bg, "background-attachment", "fixed", ctx());
+        let mut boxed = input(40., 30., 0.);
+        boxed.border_box.x = 50.;
+        let g = layer(&bg, 0, &boxed, Natural::default()).unwrap();
+        assert_eq!((g.tile.x, g.tile.width, g.tile.height), (0., 300., 200.));
+        assert_eq!((g.dest.x, g.dest.width), (50., 40.));
+        // 变换下按 scroll 处理。
+        boxed.transformed = true;
+        let g = layer(&bg, 0, &boxed, Natural::default()).unwrap();
+        assert_eq!((g.tile.x, g.tile.width), (50., 40.));
+    }
+
+    #[test]
+    fn canvas_layers_cover_the_canvas_but_position_against_the_root() {
+        let (bg, _) =
+            parse_shorthand("linear-gradient(red, blue) no-repeat content-box", ctx()).unwrap();
+        let mut root = input(100., 50., 4.);
+        root.border_box.x = 8.;
+        root.canvas = Some(Rect {
+            x: 0.,
+            y: 0.,
+            width: 300.,
+            height: 200.,
+        });
+        let g = layer(&bg, 0, &root, Natural::default()).unwrap();
+        assert_eq!((g.tile.x, g.tile.y, g.tile.width), (12., 4., 92.));
+        assert_eq!(g.clip.width, 300.);
+        assert_eq!((g.dest.x, g.dest.width), (12., 92.));
+    }
+
+    #[test]
+    fn url_layers_emit_image_rect_or_pattern() {
+        let scene_for = |val: &str, border: f64| {
+            let (bg, _) = parse_shorthand(val, ctx()).unwrap();
+            let mut scene = Scene::new(1., crate::frame::RasterMode::Portable);
+            let Some(LayerImage::Url(v)) = bg.images[0].as_ref() else {
+                panic!("不是 url 层");
+            };
+            paint_image(
+                &mut scene,
+                &bg,
+                0,
+                &input(40., 30., border),
+                v,
+                Interpolation::Default,
+            );
+            scene.commands
+        };
+        let cmds = scene_for(&format!("url({PNG}) no-repeat 30px 0"), 0.);
+        // 定位在 30px，绘制区被裁剪盒截到 10px 宽：源矩形取图块左侧 10 像素。
+        assert!(matches!(
+            cmds.as_slice(),
+            [Command::ImageRect { rect, source: Some(src), .. }]
+                if (rect.x, rect.width, rect.height) == (30., 10., 12.)
+                    && (src.x, src.width, src.height) == (0., 10., 12.)
+        ));
+        let cmds = scene_for(&format!("url({PNG}) space"), 2.);
+        // space：40 − 4 = 36 放 2 块，间距 4；纵向 26 放 2 块，间距 2。
+        assert!(matches!(
+            cmds.as_slice(),
+            [Command::ImagePattern { area, tile, gap, source: None, .. }]
+                if (area.x, area.width) == (0., 40.)
+                    && (tile.x, tile.y, tile.width) == (2., 2., 16.)
+                    && *gap == [4., 2.]
+        ));
     }
 }

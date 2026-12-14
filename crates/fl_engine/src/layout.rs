@@ -3767,8 +3767,12 @@ impl<'a> LayoutContext<'a> {
     ) -> Scene {
         let mut runs = std::mem::take(&mut self.display_items);
         let mut scene = Scene::new(dpr, mode);
-        // CSS Backgrounds §2.11：根透明时 body 背景传播到画布。
-        let canvas = if self.style(root).background_color[3] == 0 {
+        // CSS Backgrounds 3 §2.11.2：根元素的背景（底色与图片层）是画布背景；根的底色透明且
+        // 没有背景图片时，改用 body 的背景。
+        let root_style = self.style(root);
+        let canvas = if root_style.background_color[3] == 0
+            && !crate::style::gradient::has_image(root_style)
+        {
             self.dom
                 .node(root)
                 .children
@@ -3807,6 +3811,21 @@ impl<'a> LayoutContext<'a> {
                 color,
             );
         }
+        // 画布背景的图片层铺满整个画布，按根元素的盒定位（各层的 background-clip 不起作用）。
+        let root_box = self
+            .paint_boxes
+            .get(&root)
+            .or_else(|| self.box_rects.get(&root))
+            .copied();
+        if let Some(root_box) = root_box {
+            crate::style::gradient::enqueue_canvas(
+                &mut scene,
+                self.style(canvas),
+                root_style,
+                root_box,
+                viewport,
+            );
+        }
         self.register_text_strokes(&mut runs);
         self.paint_node(root, canvas, &mut runs, &mut scene, None, false, false);
         runs.restore_visual_order(&mut scene);
@@ -3842,6 +3861,7 @@ impl<'a> LayoutContext<'a> {
         scene: &mut Scene,
         scale: BoxScale,
         parts: &[Rect],
+        viewport: [f64; 2],
     ) {
         let width = parts.iter().map(|part| part.width).sum();
         let rtl = style.direction == Direction::Rtl;
@@ -3900,7 +3920,14 @@ impl<'a> LayoutContext<'a> {
                         .legacy
                         .push(DisplayItem::FillRect { rect: clip, color });
                 }
-                crate::style::gradient::enqueue(scene, style, ribbon, radii, scale.active);
+                crate::style::gradient::enqueue(
+                    scene,
+                    style,
+                    ribbon,
+                    radii,
+                    scale.active,
+                    viewport,
+                );
                 scene.commands.push(Command::Pop);
             } else if color[3] != 0 {
                 let source = style.background_paint_color().source;
@@ -3953,7 +3980,8 @@ impl<'a> LayoutContext<'a> {
         }
         if style.display == Display::Inline {
             if let Some(parts) = self.tracks.fragments.get(&id) {
-                Self::paint_inline_surface(style, scene, scale, parts);
+                let viewport = [self.viewport_width, self.viewport_height];
+                Self::paint_inline_surface(style, scene, scale, parts, viewport);
                 return;
             }
         }
@@ -3994,21 +4022,13 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        if let Some(parts) = self.tracks.fragments.get(&id) {
-            for &part in parts {
-                crate::style::gradient::enqueue(scene, style, part, radii, transformed);
+        // 背景图片层（渐变与 url）画在底色之上、边框之下；传播到画布的背景由画布绘制。
+        let viewport = [self.viewport_width, self.viewport_height];
+        let parts = self.tracks.fragments.get(&id).map(Vec::as_slice);
+        if id != canvas {
+            for &part in parts.unwrap_or(std::slice::from_ref(&rect)) {
+                crate::style::gradient::enqueue(scene, style, part, radii, transformed, viewport);
             }
-        } else {
-            crate::style::gradient::enqueue(scene, style, rect, radii, transformed);
-            // url / image-set 背景层画在底色与渐变之上、边框之下。
-            replaced_paint::paint_backgrounds(
-                scene,
-                style,
-                rect,
-                radii,
-                transformed,
-                [self.viewport_width, self.viewport_height],
-            );
         }
         // 列组与列的背景位于表格背景之上、行组背景之下（CSS 2.2 §17.5.1）。
         if style.table.role == crate::style::TableRole::Table {

@@ -1,19 +1,18 @@
-//! 替换元素内容、url 背景层与 border-image 的几何和绘制命令。样式解析在 `image_style.rs`。
+//! 替换元素内容与 border-image 的几何和绘制命令。样式解析在 `image_style.rs`；
+//! 背景图片层（渐变与 url）的几何与绘制统一在 `background_layers.rs`。
 //!
 //! - 替换元素：CSS Images 3 §5.5 的 object-fit / object-position 求出对象矩形，再按 Blink
 //!   `ImagePainter::PaintIntoRect` 处理溢出：位图不加裁剪层，而是把目标收缩到对齐后的内容盒、
 //!   按比例缩小源矩形；SVG 保持矢量，外加内容盒裁剪。
-//! - 背景：CSS Backgrounds 3 §3.6–3.9（定位区、绘制区、尺寸、round / space），
-//!   `background-attachment: fixed` 以视口为定位区。
 //! - border-image：CSS Backgrounds 3 §6 与 Blink `NinePieceImageGrid` / `NinePieceImagePainter`，
 //!   九宫格在设备像素整数网格上求宽度，四边与中间按 stretch / repeat / round / space 平铺。
 
 use crate::fragments::Rect;
-use crate::frame::{Clip, Command, Radii, Scene};
+use crate::frame::{Clip, Command, Scene};
 use crate::images::Intrinsic;
+use crate::style::gradient::layers::RepeatStyle;
 use crate::style::image_style::{
-    Attachment, BgSize, BorderImageOutset, BorderImageWidth, BoxArea, ImageStyle, ObjectFit,
-    Offset, RepeatMode, SizeComponent, SliceValue,
+    BorderImageOutset, BorderImageWidth, ImageStyle, ObjectFit, SliceValue,
 };
 use crate::style::ComputedStyle;
 
@@ -57,15 +56,6 @@ fn map_rect(part: Rect, from: Rect, to: Rect) -> Rect {
         y: to.y + (part.y - from.y) * sy,
         width: part.width * sx,
         height: part.height * sy,
-    }
-}
-
-fn inset(rect: Rect, [t, r, b, l]: [f64; 4]) -> Rect {
-    Rect {
-        x: rect.x + l,
-        y: rect.y + t,
-        width: (rect.width - l - r).max(0.),
-        height: (rect.height - t - b).max(0.),
     }
 }
 
@@ -199,257 +189,6 @@ pub(crate) fn paint_replaced_image(
     true
 }
 
-// ---------------------------------------------------------------- 背景层
-
-/// 盒的三个参照区：边框盒、内边距盒、内容盒。
-fn area_of(style: &ComputedStyle, border_box: Rect, area: BoxArea) -> Rect {
-    match area {
-        BoxArea::Border => border_box,
-        BoxArea::Padding => inset(border_box, style.border_width),
-        BoxArea::Content => inset(inset(border_box, style.border_width), style.padding),
-    }
-}
-
-fn radii_of(style: &ComputedStyle, radii: Radii, area: BoxArea) -> Radii {
-    let b = style.border_width;
-    let p = style.padding;
-    match area {
-        BoxArea::Border => radii,
-        BoxArea::Padding => crate::style::inset_radii(radii, b),
-        BoxArea::Content => {
-            crate::style::inset_radii(radii, [b[0] + p[0], b[1] + p[1], b[2] + p[2], b[3] + p[3]])
-        }
-    }
-}
-
-/// 解析后的图片：地址、自然尺寸（CSS px，已除以分辨率）与图片自身坐标的尺寸。
-struct Picked {
-    url: String,
-    natural: [Option<f64>; 2],
-    ratio: Option<f64>,
-    /// 图片自身坐标中的尺寸：位图为像素数，SVG 为写入的具体尺寸。
-    pixels: [f64; 2],
-}
-
-fn pick_image(value: &crate::style::image_style::ImageValue, dpr: f64) -> Option<Picked> {
-    let (url, resolution) = value.pick(dpr)?;
-    if !is_data_image(url) {
-        return None;
-    }
-    let intrinsic = Intrinsic::of_url(url)?;
-    let [w, h] = intrinsic.size();
-    let natural = [w.map(|v| v / resolution), h.map(|v| v / resolution)];
-    Some(Picked {
-        url: url.to_owned(),
-        natural,
-        ratio: intrinsic.ratio.filter(|r| r.is_finite() && *r > 0.),
-        pixels: [w.unwrap_or(0.), h.unwrap_or(0.)],
-    })
-}
-
-/// CSS Backgrounds 3 §3.9 背景尺寸。返回 None 表示不绘制该层。
-fn background_size(size: &BgSize, area: Rect, image: &Picked) -> Option<(f64, f64)> {
-    let [nw, nh] = image.natural;
-    let ratio = image.ratio;
-    let (aw, ah) = (area.width, area.height);
-    let fit = |cover: bool| match ratio {
-        Some(r) => {
-            let w_first = if cover { aw / r >= ah } else { aw / r <= ah };
-            if w_first {
-                (aw, aw / r)
-            } else {
-                (ah * r, ah)
-            }
-        }
-        None => (aw, ah),
-    };
-    let (w, h) = match size {
-        BgSize::Cover => fit(true),
-        BgSize::Contain => fit(false),
-        BgSize::Explicit(a, b) => {
-            let resolve = |c: &SizeComponent, base: f64| match c {
-                SizeComponent::Auto => None,
-                SizeComponent::Length(l) => Some(l.resolve(Some(base))),
-            };
-            match (resolve(a, aw), resolve(b, ah)) {
-                (Some(w), Some(h)) => (w, h),
-                (Some(w), None) => (w, ratio.map_or(nh.unwrap_or(ah), |r| w / r)),
-                (None, Some(h)) => (ratio.map_or(nw.unwrap_or(aw), |r| h * r), h),
-                (None, None) => match (nw, nh, ratio) {
-                    (Some(w), Some(h), _) => (w, h),
-                    (Some(w), None, Some(r)) => (w, w / r),
-                    (None, Some(h), Some(r)) => (h * r, h),
-                    (None, None, Some(_)) => fit(false),
-                    (w, h, None) => (w.unwrap_or(aw), h.unwrap_or(ah)),
-                },
-            }
-        }
-    };
-    (w > 0. && h > 0. && w.is_finite() && h.is_finite()).then_some((w, h))
-}
-
-/// 某轴的平铺：返回 (首块起点, 块尺寸, 间隙, 是否重复)。
-fn axis_tiling(
-    repeat: RepeatMode,
-    start: f64,
-    extent: f64,
-    size: f64,
-    offset: &Offset,
-) -> (f64, f64, f64, bool) {
-    match repeat {
-        RepeatMode::Space => {
-            let n = (extent / size).floor();
-            if n >= 2. {
-                (start, size, (extent - n * size) / (n - 1.), true)
-            } else {
-                (start + offset.resolve(extent - size), size, 0., false)
-            }
-        }
-        RepeatMode::Repeat | RepeatMode::Round => {
-            (start + offset.resolve(extent - size), size, 0., true)
-        }
-        RepeatMode::NoRepeat | RepeatMode::Stretch => {
-            (start + offset.resolve(extent - size), size, 0., false)
-        }
-    }
-}
-
-/// 绘制所有 url / image-set 背景层（底层先画）。在底色与渐变之后、边框之前调用。
-pub(crate) fn paint_backgrounds(
-    scene: &mut Scene,
-    style: &ComputedStyle,
-    border_box: Rect,
-    radii: Radii,
-    transformed: bool,
-    viewport: [f64; 2],
-) {
-    let dpr = scene.dpr();
-    for layer in style.image.backgrounds.layers_bottom_up() {
-        let Some(image) = pick_image(layer.image, dpr) else {
-            continue;
-        };
-        let positioning = if layer.attachment == Attachment::Fixed {
-            Rect {
-                x: 0.,
-                y: 0.,
-                width: viewport[0],
-                height: viewport[1],
-            }
-        } else {
-            area_of(style, border_box, layer.origin)
-        };
-        let mut painting = area_of(style, border_box, layer.clip);
-        if !transformed {
-            painting = crate::frame::snapped(painting, 1.);
-        }
-        if !(painting.width > 0. && painting.height > 0.) {
-            continue;
-        }
-        let Some((mut w, mut h)) = background_size(layer.size, positioning, &image) else {
-            continue;
-        };
-        // round：调整块尺寸使整数个块铺满定位区；只有一轴 round 且另一轴为 auto 时按比例还原。
-        let [rx, ry] = layer.repeat;
-        let auto_axis = match layer.size {
-            BgSize::Explicit(a, b) => [
-                matches!(a, SizeComponent::Auto),
-                matches!(b, SizeComponent::Auto),
-            ],
-            _ => [false, false],
-        };
-        if rx == RepeatMode::Round {
-            let n = (positioning.width / w).round().max(1.);
-            let nw = positioning.width / n;
-            if ry != RepeatMode::Round && auto_axis[1] {
-                h *= nw / w;
-            }
-            w = nw;
-        }
-        if ry == RepeatMode::Round {
-            let n = (positioning.height / h).round().max(1.);
-            let nh = positioning.height / n;
-            if rx != RepeatMode::Round && auto_axis[0] {
-                w *= nh / h;
-            }
-            h = nh;
-        }
-        let (tx, tw, gx, repeat_x) =
-            axis_tiling(rx, positioning.x, positioning.width, w, layer.position[0]);
-        let (ty, th, gy, repeat_y) =
-            axis_tiling(ry, positioning.y, positioning.height, h, layer.position[1]);
-        let tile = Rect {
-            x: tx,
-            y: ty,
-            width: tw,
-            height: th,
-        };
-        // SVG 写入具体对象尺寸，源坐标即 CSS px。
-        let (url, pixels) = if is_svg(&image.url) {
-            match crate::images::sized_svg(&image.url, [tw, th]) {
-                Some(u) => (u, [tw, th]),
-                None => continue,
-            }
-        } else {
-            (image.url.clone(), image.pixels)
-        };
-        let clip_radii = radii_of(style, radii, layer.clip);
-        let rounded = clip_radii.iter().any(|c| c[0] > 0. && c[1] > 0.);
-        if rounded {
-            scene.commands.push(Command::Push {
-                opacity: 1.,
-                clip: Some(Clip {
-                    rect: painting,
-                    radii: clip_radii,
-                    transform: None,
-                }),
-                fold: false,
-                transformed: false,
-            });
-        }
-        if !repeat_x && !repeat_y {
-            if let Some(visible) = intersect(painting, tile) {
-                let full = Rect {
-                    x: 0.,
-                    y: 0.,
-                    width: pixels[0],
-                    height: pixels[1],
-                };
-                let source = (visible != tile).then(|| map_rect(visible, tile, full));
-                scene.image_rect(&url, visible, source, style.image.rendering);
-            }
-        } else {
-            // 不重复的轴把铺满区域限制在单块范围内。
-            let mut area = painting;
-            if !repeat_x {
-                area = intersect(
-                    area,
-                    Rect {
-                        x: tx,
-                        width: tw,
-                        ..area
-                    },
-                )
-                .unwrap_or(Rect { width: 0., ..area });
-            }
-            if !repeat_y {
-                area = intersect(
-                    area,
-                    Rect {
-                        y: ty,
-                        height: th,
-                        ..area
-                    },
-                )
-                .unwrap_or(Rect { height: 0., ..area });
-            }
-            scene.image_pattern(&url, area, tile, [gx, gy], None, style.image.rendering);
-        }
-        if rounded {
-            scene.commands.push(Command::Pop);
-        }
-    }
-}
-
 // ---------------------------------------------------------------- border-image
 
 /// Blink `LayoutUnit(float)`：乘 64 后向零截断（饱和到 int 范围）。
@@ -486,18 +225,18 @@ fn layout_unit_round(v: f32) -> f32 {
 
 /// Blink `NinePieceImagePainter::ComputeTileParameters` 的单轴结果：
 /// (块尺寸, 首块相对目标起点的偏移, 间隙)。None 表示该块不绘制（space 放不下一块）。
-fn tile_parameters(rule: RepeatMode, dst: f64, tile: f64) -> Option<(f64, f64, f64)> {
+fn tile_parameters(rule: RepeatStyle, dst: f64, tile: f64) -> Option<(f64, f64, f64)> {
     if tile.is_nan() || tile <= 0. {
         return None;
     }
     match rule {
-        RepeatMode::Stretch => Some((dst, 0., 0.)),
-        RepeatMode::Repeat => Some((tile, (dst - tile) / 2., 0.)),
-        RepeatMode::Round => {
+        RepeatStyle::Stretch => Some((dst, 0., 0.)),
+        RepeatStyle::Repeat => Some((tile, (dst - tile) / 2., 0.)),
+        RepeatStyle::Round => {
             let n = (dst / tile).round().max(1.);
             Some((dst / n, 0., 0.))
         }
-        RepeatMode::Space | RepeatMode::NoRepeat => {
+        RepeatStyle::Space | RepeatStyle::NoRepeat => {
             let n = (dst / tile).floor();
             if n < 1. {
                 return None;
@@ -525,7 +264,7 @@ pub(crate) fn paint_border_image(
         return false;
     };
     let dpr = scene.dpr();
-    let Some(image) = pick_image(value, dpr) else {
+    let Some(image) = value.resolve(dpr) else {
         return false;
     };
     let bw = style.border_width;
@@ -556,7 +295,7 @@ pub(crate) fn paint_border_image(
         return false;
     }
     // SVG 没有自然尺寸时以边框图片区为具体尺寸。
-    let svg = is_svg(&image.url);
+    let svg = image.svg;
     let natural = [
         image.natural[0].or_else(|| image.ratio.zip(image.natural[1]).map(|(r, h)| h * r)),
         image.natural[1].or_else(|| image.ratio.zip(image.natural[0]).map(|(r, w)| w / r)),
@@ -678,16 +417,16 @@ pub(crate) fn paint_border_image(
                 }
                 (0 | 2, 1) => {
                     let k = dst.height / src.height;
-                    (bi.repeat[0], RepeatMode::Stretch, k, k)
+                    (bi.repeat[0], RepeatStyle::Stretch, k, k)
                 }
                 (1, 0 | 2) => {
                     let k = dst.width / src.width;
-                    (RepeatMode::Stretch, bi.repeat[1], k, k)
+                    (RepeatStyle::Stretch, bi.repeat[1], k, k)
                 }
-                _ => (RepeatMode::Stretch, RepeatMode::Stretch, 1., 1.),
+                _ => (RepeatStyle::Stretch, RepeatStyle::Stretch, 1., 1.),
             };
             let source = Some(src);
-            if rule_x == RepeatMode::Stretch && rule_y == RepeatMode::Stretch {
+            if rule_x == RepeatStyle::Stretch && rule_y == RepeatStyle::Stretch {
                 scene.image_rect(&url, to_css(dst), source, rendering);
                 continue;
             }
@@ -736,39 +475,21 @@ mod tests {
     #[test]
     fn border_image_tile_rules() {
         assert_eq!(
-            tile_parameters(RepeatMode::Stretch, 30., 10.),
+            tile_parameters(RepeatStyle::Stretch, 30., 10.),
             Some((30., 0., 0.))
         );
         assert_eq!(
-            tile_parameters(RepeatMode::Repeat, 30., 8.),
+            tile_parameters(RepeatStyle::Repeat, 30., 8.),
             Some((8., 11., 0.))
         );
         assert_eq!(
-            tile_parameters(RepeatMode::Round, 30., 8.),
+            tile_parameters(RepeatStyle::Round, 30., 8.),
             Some((7.5, 0., 0.))
         );
         assert_eq!(
-            tile_parameters(RepeatMode::Space, 30., 8.),
+            tile_parameters(RepeatStyle::Space, 30., 8.),
             Some((8., 1.5, 1.5))
         );
-        assert_eq!(tile_parameters(RepeatMode::Space, 7., 8.), None);
-    }
-
-    #[test]
-    fn background_space_and_position() {
-        let offset = Offset {
-            far: false,
-            value: crate::style::LengthPercentage::Percent(50.),
-        };
-        // 100px 放 3 块 30px：间隙 5px，位置被忽略。
-        assert_eq!(
-            axis_tiling(RepeatMode::Space, 0., 100., 30., &offset),
-            (0., 30., 5., true)
-        );
-        // 只放得下一块时按 background-position 定位且不重复。
-        assert_eq!(
-            axis_tiling(RepeatMode::Space, 0., 50., 30., &offset),
-            (10., 30., 0., false)
-        );
+        assert_eq!(tile_parameters(RepeatStyle::Space, 7., 8.), None);
     }
 }

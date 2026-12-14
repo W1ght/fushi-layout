@@ -609,9 +609,9 @@ pub struct ComputedStyle {
     dark_scheme: bool,
     pub(crate) button: Option<button::Button>,
     pub background_color: [u8; 4],
-    /// 多层背景（渐变层与各背景属性的列表值）；全为初始值时为 None。
-    pub(crate) gradient: Option<Box<gradient::Backgrounds>>,
-    /// object-fit / object-position / image-rendering / aspect-ratio、url 背景层与 border-image。
+    /// 多层背景（渐变层与 url 图片层，及各背景属性的列表值，见 background_layers.rs）；全为初始值时为 None。
+    pub(crate) backgrounds: Option<Box<gradient::Backgrounds>>,
+    /// object-fit / object-position / image-rendering / aspect-ratio 与 border-image。
     pub(crate) image: image_style::ImageStyle,
     pub(crate) decoration: decoration::Decoration,
     pub text_underline: bool,
@@ -775,7 +775,7 @@ impl ComputedStyle {
             dark_scheme: false,
             button: None,
             background_color: [0, 0, 0, 0],
-            gradient: None,
+            backgrounds: None,
             image: image_style::ImageStyle::default(),
             background_paint: CascadedColor::Absolute([0; 4]),
             text_fill: CascadedColor::Current,
@@ -926,7 +926,7 @@ impl ComputedStyle {
             dark_scheme: parent.dark_scheme,
             button: None,
             background_color: [0, 0, 0, 0],
-            gradient: None,
+            backgrounds: None,
             image: image_style::ImageStyle::inherit(&parent.image),
             background_paint: CascadedColor::Absolute([0; 4]),
             text_fill: parent.text_fill,
