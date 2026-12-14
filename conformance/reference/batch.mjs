@@ -22,6 +22,8 @@ import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { resolveExecutable } from './proc.mjs';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const conformanceDir = resolve(here, '..');
 const repoRoot = resolve(conformanceDir, '..');
@@ -193,7 +195,7 @@ export function buildExtractArgs(v, opt) {
  * @returns {import('node:child_process').SpawnSyncReturns<string>}
  */
 function runFlConformance(flBin, args, captureStdout = false) {
-  const cmd = flBin || 'cargo';
+  const cmd = flBin || resolveExecutable('cargo');
   const fullArgs = flBin ? args : ['run', '-q', '-p', 'fl_conformance', '--', ...args];
   return spawnSync(cmd, fullArgs, {
     cwd: repoRoot,

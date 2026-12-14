@@ -62,6 +62,7 @@ import {
   lockedFontFaces,
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
+import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
 import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
@@ -393,18 +394,19 @@ function prepare(argv) {
   const jobPath = join(out, 'job.json');
   writeJson(jobPath, job);
 
-  const revision = run('git', ['-C', o.codehibiki, 'rev-parse', 'HEAD']);
-  const status = run('git', ['-C', o.codehibiki, 'status', '--porcelain', '--', 'fushi/lib', 'fushi/assets/reader_engine', 'packages', 'native']);
+  const git = resolveExecutable('git');
+  const revision = run(git, ['-C', o.codehibiki, 'rev-parse', 'HEAD']);
+  const status = run(git, ['-C', o.codehibiki, 'status', '--porcelain', '--', 'fushi/lib', 'fushi/assets/reader_engine', 'packages', 'native']);
   if (revision.status !== 0 || status.status !== 0) throw new Error('无法确认 Fushi 源码版本');
   const commit = revision.stdout.trim();
   const dirty = status.stdout.trim();
   // 让 Flutter 使用现有工作区包配置；不复制、删除 Fushi 仓库中的任何测试源码。
   const testFile = join(here, 'dart', 'fushi_reader_host_dump_test.dart');
-  const env = { ...process.env, FL_READER_JOB: jobPath, FL_READER_TEST: testFile };
+  const env = { ...process.env, FL_READER_JOB: jobPath };
   if (o.lib) env.FUSHI_COMPUTE_LIB = o.lib;
-  const r = process.platform === 'win32'
-    ? run('flutter test --no-pub "%FL_READER_TEST%"', [], { cwd: fushiDir, env, shell: true })
-    : run('flutter', ['test', '--no-pub', testFile], { cwd: fushiDir, env });
+  // flutter 先解析成绝对路径；Windows 上是 flutter.bat，commandLine 经 %ComSpec% 起它，不开通用 shell。
+  const flutter = commandLine('flutter', ['test', '--no-pub', testFile]);
+  const r = run(flutter.cmd, flutter.args, { cwd: fushiDir, env, ...flutter.options });
   writeFileSync(join(out, 'flutter-test.log'), `${r.stdout}\n${r.stderr}`);
   if (r.status !== 0) {
     console.error(`flutter test 失败（退出码 ${r.status}），见 ${join(out, 'flutter-test.log')}`);

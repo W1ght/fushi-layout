@@ -22,6 +22,8 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
+import { resolveExecutable } from '../conformance/reference/proc.mjs';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const manifest = JSON.parse(readFileSync(join(here, 'vendor.json'), 'utf8'));
 
@@ -478,7 +480,7 @@ function writeTree(dir, files) {
 
 /** @param {string[]} args @param {string} cwd */
 function git(args, cwd) {
-  const r = spawnSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-c', 'core.quotePath=false',
+  const r = spawnSync(resolveExecutable('git'), ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-c', 'core.quotePath=false',
     '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.renames=false', ...args],
   { cwd, encoding: 'buffer', maxBuffer: 1 << 30 });
   if (r.error) fail(`git ${args[0]} 无法运行：${r.error.message}`);
@@ -813,7 +815,7 @@ async function rescanDeps(audit) {
 
 /** @returns {any} */
 function cargoMetadata() {
-  const r = spawnSync('cargo', ['metadata', '--format-version', '1', '--locked'], { cwd: dirname(here), encoding: 'utf8', maxBuffer: 1 << 30 });
+  const r = spawnSync(resolveExecutable('cargo'), ['metadata', '--format-version', '1', '--locked'], { cwd: dirname(here), encoding: 'utf8', maxBuffer: 1 << 30 });
   if (r.error) fail(`cargo metadata 无法运行：${r.error.message}`);
   if (r.status !== 0) fail(`cargo metadata 失败：\n${r.stderr}`);
   return JSON.parse(r.stdout);

@@ -42,7 +42,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { runEngine } from './engine.mjs';
-import { commandLine, resolveExecutable } from './proc.mjs';
+import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
 import { writeReport } from './report.mjs';
 import { runSnapshots } from './snapshot.mjs';
 
