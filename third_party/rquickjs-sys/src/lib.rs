@@ -23,10 +23,8 @@ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 #[cfg(not(feature = "bindgen"))]
 include!(concat!("bindings/", bindings_env!("TARGET"), ".rs"));
 
-#[cfg(target_pointer_width = "64")]
+// fushi-layout patch（PATCHES.md P12）：quickjs.h 在所有指针宽度上都用结构体表示 JSValue（不做 NaN-boxing），
+// Rust 侧的内联辅助函数因此统一用结构体版本；上游 32 位用的 `inlines/ptr_32_nan_boxing.rs` 不再参与编译。
 include!("inlines/ptr_64.rs");
-
-#[cfg(target_pointer_width = "32")]
-include!("inlines/ptr_32_nan_boxing.rs");
 
 include!("inlines/common.rs");

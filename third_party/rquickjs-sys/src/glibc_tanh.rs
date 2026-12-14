@@ -1,14 +1,39 @@
-//! fushi-layout patch (PATCHES.md P10): `Math.tanh` exactly as the reference engine computes it.
+// Ported from fdlibm s_tanh.c and s_expm1.c as distributed in glibc 2.43
+// (sysdeps/ieee754/dbl-64/s_tanh.c, sysdeps/ieee754/dbl-64/s_expm1.c). Those files carry the
+// following notices, which are preserved here as they require:
+//
+// /* @(#)s_tanh.c 5.1 93/09/24 */
+// /* @(#)s_expm1.c 5.1 93/09/24 */
+// /*
+//  * ====================================================
+//  * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//  *
+//  * Developed at SunPro, a Sun Microsystems, Inc. business.
+//  * Permission to use, copy, modify, and distribute this
+//  * software is freely granted, provided that this notice
+//  * is preserved.
+//  * ====================================================
+//  */
+// /* Modified by Naohiko Shimizu/Tokai University, Japan 1997/08/25,
+//    for performance improvement on pipelined processors.
+//  */
+//
+// These two files are under the Sun fdlibm license above, not the LGPL (glibc LICENSES lists them
+// among the files under that notice). The Rust translation is part of the fushi-layout patch set
+// (PATCHES.md P10) and is distributed under the same Sun notice.
+
+//! fushi-layout patch (PATCHES.md P10): `Math.tanh` as the reference engine computes it.
 //!
 //! The pinned Chrome 158 (V8 `b601a234…`, `src/base/ieee754.cc`) implements `Math.tanh` as
 //! `std::tanh`, i.e. the dynamically linked glibc `tanh` of the machine that generates the
 //! reference answers (CI `ubuntu-latest`: Ubuntu 26.04, glibc `2.43-2ubuntu2.7`, x86-64).
-//! That glibc is fdlibm `s_tanh.c` + `s_expm1.c`, compiled by GCC for an FMA-capable baseline,
-//! so GCC contracted several `a * b + c` into FMA instructions. This is a port of the machine
-//! code of the exported `tanh` and `expm1` of that `libm.so.6` (see PATCHES.md P10 for how it
-//! was verified): every contracted operation is written as `libm::fma` (exactly rounded, the
-//! same on every target) and every other operation is a plain IEEE 754 operation in the same
-//! order, so the result is bit-identical to Chrome on the reference machine everywhere.
+//! This is fdlibm `s_tanh.c` / `s_expm1.c` (glibc 2.43 version, Sun license). That glibc is
+//! compiled for an FMA-capable baseline and GCC contracted several `a * b + c` of `s_expm1.c`
+//! into FMA instructions; the contraction sites were determined against the reference machine's
+//! `libm.so.6` binary (PATCHES.md P10 lists the instructions). Every contracted operation is
+//! written as `libm::fma` (exactly rounded, the same on every target) and every other operation
+//! is a plain IEEE 754 operation in source order, so the result is bit-identical to Chrome on the
+//! reference machine everywhere.
 
 const ONE: f64 = 1.0;
 const TINY: f64 = 1.0e-300;

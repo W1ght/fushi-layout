@@ -1,3 +1,52 @@
+// The acosh / asinh / atanh / cosh / sinh functions below are translated from V8
+// `src/base/ieee754.cc` (commit b601a2347f005e8bfadd32f285df97ffba5cf1bd), which carries:
+//
+// // The following is adapted from fdlibm (http://www.netlib.org/fdlibm).
+// //
+// // ====================================================
+// // Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// //
+// // Developed at SunSoft, a Sun Microsystems, Inc. business.
+// // Permission to use, copy, modify, and distribute this
+// // software is freely granted, provided that this notice
+// // is preserved.
+// // ====================================================
+// //
+// // The original source code covered by the above license above has been
+// // modified significantly by Google Inc.
+// // Copyright 2016 the V8 project authors. All rights reserved.
+//
+// V8 is distributed under the following BSD license:
+//
+// Copyright 2014, the V8 project authors. All rights reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//     * Redistributions of source code must retain the above copyright
+//       notice, this list of conditions and the following disclaimer.
+//     * Redistributions in binary form must reproduce the above
+//       copyright notice, this list of conditions and the following
+//       disclaimer in the documentation and/or other materials provided
+//       with the distribution.
+//     * Neither the name of Google Inc. nor the names of its
+//       contributors may be used to endorse or promote products derived
+//       from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// The rest of this file is part of the fushi-layout patch set to rquickjs-sys (PATCHES.md P10).
+
 //! fushi-layout patch (PATCHES.md P10): deterministic transcendental functions for QuickJS.
 //!
 //! `quickjs.c` calls these instead of the platform C library (glibc / MSVC CRT / Apple libm /
@@ -12,7 +61,8 @@
 //!   single FMA path with a software-exact `libm::fma` (third_party/pxfm/PATCHES.md), so the
 //!   result does not depend on the CPU either.
 //! - `tanh` is `std::tanh` in that V8, i.e. the reference machine's glibc; `src/glibc_tanh.rs`
-//!   ports that exact machine code (fdlibm tanh + expm1 with GCC's FMA contractions).
+//!   ports fdlibm `s_tanh.c` / `s_expm1.c` (glibc 2.43 version, Sun license) with the FMA
+//!   contraction sites determined against the reference machine's binary.
 //! - V8 keeps its own fdlibm ports for `acosh` `asinh` `atanh` `cosh` `sinh`; they are
 //!   ported below line by line and call the correctly rounded `log` / `log1p` / `exp` /
 //!   `expm1` exactly where V8 does.

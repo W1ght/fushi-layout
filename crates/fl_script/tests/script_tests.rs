@@ -2801,3 +2801,77 @@ fn json_parse_numbers_are_platform_independent() {
         assert_eq!(got, "SyntaxError", "JSON.parse({bad})");
     }
 }
+
+/// Math.tanh 持续比对（PATCHES.md P10）：`FL_TANH_PAIRS` 指向 `tests/tanh_glibc/tanh_ref.c` 在参考机器上
+/// 输出的「输入 glibc 结果」位模式对，逐个与 QuickJS 的 Math.tanh 比较。CI 的 reference job 运行；
+/// 没设环境变量或文件为空时判红，不会以「比较了 0 个」通过。
+#[test]
+#[ignore = "需要参考机器上 glibc 的输出（FL_TANH_PAIRS），由 CI reference job 运行"]
+fn tanh_matches_reference_glibc() {
+    let path = std::env::var("FL_TANH_PAIRS").expect("FL_TANH_PAIRS 未设置");
+    let text = std::fs::read_to_string(&path).expect("读不到 FL_TANH_PAIRS");
+    let pairs: Vec<(&str, &str)> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let mut it = l.split_whitespace();
+            (it.next().unwrap(), it.next().expect("缺结果列"))
+        })
+        .collect();
+    assert!(pairs.len() >= 10_000, "输入太少：{}", pairs.len());
+    let mut sess = body_session();
+    sess.eval_script(
+        "var fl_dv = new DataView(new ArrayBuffer(8)); \
+         function fl_tanh_hex(h) { fl_dv.setUint32(0, parseInt(h.slice(0, 8), 16)); \
+           fl_dv.setUint32(4, parseInt(h.slice(8), 16)); var y = Math.tanh(fl_dv.getFloat64(0)); \
+           if (y !== y) return 'nan'; fl_dv.setFloat64(0, y); \
+           return ('0000000' + fl_dv.getUint32(0).toString(16)).slice(-8) + \
+             ('0000000' + fl_dv.getUint32(4).toString(16)).slice(-8); } ''",
+    )
+    .unwrap();
+    let mut mismatches = Vec::new();
+    for chunk in pairs.chunks(2000) {
+        let list = chunk
+            .iter()
+            .map(|(x, _)| format!("'{x}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let got = sess
+            .eval_script(&format!("[{list}].map(fl_tanh_hex).join(' ')"))
+            .unwrap();
+        for ((x, want), got) in chunk.iter().zip(got.split(' ')) {
+            let want_nan = u64::from_str_radix(want, 16).is_ok_and(|b| f64::from_bits(b).is_nan());
+            let ok = if want_nan { got == "nan" } else { got == *want };
+            if !ok {
+                mismatches.push(format!("x={x} glibc={want} quickjs={got}"));
+            }
+        }
+    }
+    eprintln!(
+        "tanh：比较了 {} 个输入，{} 个不一致",
+        pairs.len(),
+        mismatches.len()
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} 个不一致，前 20 个：\n{}",
+        mismatches.len(),
+        mismatches[..mismatches.len().min(20)].join("\n")
+    );
+}
+
+/// rquickjs-sys P12：JSValue 在所有指针宽度上都不做 NaN-boxing，NaN 的载荷经 JS 值传递后保持不变
+/// （上游 32 位构建会把它规范化成同一个位模式，i686 / armv7 与 64 位的输出字节因此不同）。
+#[test]
+fn nan_payload_survives_float64array_roundtrip() {
+    let mut sess = body_session();
+    let got = sess
+        .eval_script(
+            "var src = new Uint8Array([1, 0, 0, 0, 0, 0, 0xf8, 0x7f]); \
+             var x = new Float64Array(src.buffer)[0]; \
+             var out = new Float64Array(1); out[0] = x; \
+             Array.from(new Uint8Array(out.buffer)).join(',')",
+        )
+        .unwrap();
+    assert_eq!(got, "1,0,0,0,0,0,248,127");
+}

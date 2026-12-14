@@ -67,11 +67,11 @@
 #define DIRECT_DISPATCH  1
 #endif
 
-#if defined(__APPLE__)
-#define MALLOC_OVERHEAD  0
-#else
+/* fushi-layout patch (PATCHES.md P12): upstream used 0 on Apple and 8 elsewhere. The value is
+   added to every allocation in the memory accounting that drives the memory limit and the
+   automatic GC threshold, so GC timing (observable through WeakRef / FinalizationRegistry)
+   and the point where the memory limit throws differed between macOS and other platforms. */
 #define MALLOC_OVERHEAD  8
-#endif
 
 #if defined(__NEWLIB__)
 #define NO_TM_GMTOFF
@@ -45343,7 +45343,43 @@ static double js_math_round(double a)
 /* fushi-layout patch (PATCHES.md P10): same algorithm as V8's MathHypot builtin
    (src/builtins/math.tq): divide by the largest magnitude, then sum the squares
    (Kahan-compensated), instead of chaining C hypot(). Only IEEE 754 basic operations
-   and sqrt, so the result is the same on every platform and matches Chrome. */
+   and sqrt, so the result is the same on every platform and matches Chrome.
+
+   js_math_hypot is translated from V8 src/builtins/math.tq
+   (commit b601a2347f005e8bfadd32f285df97ffba5cf1bd), which carries:
+
+     Copyright 2019 the V8 project authors. All rights reserved. Use of this
+     source code is governed by a BSD-style license that can be found in the
+     LICENSE file.
+
+   V8's LICENSE:
+
+     Copyright 2014, the V8 project authors. All rights reserved.
+     Redistribution and use in source and binary forms, with or without
+     modification, are permitted provided that the following conditions are
+     met:
+
+         * Redistributions of source code must retain the above copyright
+           notice, this list of conditions and the following disclaimer.
+         * Redistributions in binary form must reproduce the above
+           copyright notice, this list of conditions and the following
+           disclaimer in the documentation and/or other materials provided
+           with the distribution.
+         * Neither the name of Google Inc. nor the names of its
+           contributors may be used to endorse or promote products derived
+           from this software without specific prior written permission.
+
+     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+     "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+     LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+     A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+     OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+     SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+     LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+     DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+     THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+     (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. */
 static JSValue js_math_hypot(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
