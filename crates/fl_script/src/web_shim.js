@@ -184,10 +184,25 @@ function installWebApis(api) {
   // =====================================================================================
   // 1. 布局代与 MutationObserver：包装所有会改树的原生调用
   // =====================================================================================
-  // 布局代：每次改树前后各加一。几何 / 计算样式查询把它交给 Rust，代没变就复用上次布局。
+  // 布局代 + 脏标记（Blink：改 DOM 只把样式 / 布局标脏，读几何时才同步重排）。
+  // - 会改树的原生调用先 touch：只有影响已连入文档的节点（目标或被移走的节点在文档里）才置脏；
+  //   改游离子树、模板内容、DOMParser 文档、同值写属性都不置脏。
+  // - 几何 / 计算样式读取经 currentEpoch()：脏时代加一并清脏。一次任务里「改多处、读多次」
+  //   只推进一次代，Rust 侧（layout_bridge.rs）代没变就复用上次布局，快照没变也复用。
   let layoutEpoch = 1;
-  function bump() {
-    layoutEpoch++;
+  let layoutDirty = false;
+  function touch(id) {
+    if (!layoutDirty && native.isConnected(id)) layoutDirty = true;
+  }
+  function invalidateLayout() {
+    layoutDirty = true;
+  }
+  function currentEpoch() {
+    if (layoutDirty) {
+      layoutEpoch++;
+      layoutDirty = false;
+    }
+    return layoutEpoch;
   }
 
   const raw = {
@@ -401,62 +416,52 @@ function installWebApis(api) {
   }
 
   native.setAttr = function setAttr(id, name, value) {
-    bump();
+    // 同值写入不改变排版快照，不置脏（jQuery 等库常反复写同一个 class / style）。
+    const before = reflectApply(raw.getAttr, native, [id, name]);
+    if (before !== value) touch(id);
     let made = null;
     if (registrationCount > 0 && anyInterest(id, 'attributes', name)) {
-      const old = reflectApply(raw.getAttr, native, [id, name]);
-      made = queueRecord('attributes', id, name, old, null, null, null, null);
+      made = queueRecord('attributes', id, name, before, null, null, null, null);
     }
     try {
       return reflectApply(raw.setAttr, native, [id, name, value]);
     } catch (err) {
       if (made !== null) retract(made);
       throw err;
-    } finally {
-      bump();
     }
   };
 
   native.removeAttr = function removeAttr(id, name) {
-    bump();
-    if (registrationCount > 0 && anyInterest(id, 'attributes', name)) {
-      const old = reflectApply(raw.getAttr, native, [id, name]);
-      if (old !== null) queueRecord('attributes', id, name, old, null, null, null, null);
+    const old = reflectApply(raw.getAttr, native, [id, name]);
+    if (old !== null) touch(id);
+    if (old !== null && registrationCount > 0 && anyInterest(id, 'attributes', name)) {
+      queueRecord('attributes', id, name, old, null, null, null, null);
     }
-    try {
-      return reflectApply(raw.removeAttr, native, [id, name]);
-    } finally {
-      bump();
-    }
+    return reflectApply(raw.removeAttr, native, [id, name]);
   };
 
   // 替换全部子节点（textContent / innerHTML 写入）：一条 childList 记录。被替换的旧子节点先包装
   // （标记为已暴露），Rust 侧就不会把它们回收，记录里的引用始终有效。
   function replaceAll(rawFn, id, value) {
-    bump();
-    let made = null;
+    touch(id);
     let removed = null;
     if (registrationCount > 0 && anyInterest(id, 'childList')) {
       removed = wrapHandles(childHandles(id));
     }
-    try {
-      const r = reflectApply(rawFn, native, [id, value]);
-      if (removed !== null && !failed(r)) {
-        const added = wrapHandles(childHandles(id));
-        if (added.length > 0 || removed.length > 0) {
-          made = queueRecord('childList', id, null, null, added, removed, null, null);
-        }
+    const r = reflectApply(rawFn, native, [id, value]);
+    if (removed !== null && !failed(r)) {
+      const added = wrapHandles(childHandles(id));
+      if (added.length > 0 || removed.length > 0) {
+        queueRecord('childList', id, null, null, added, removed, null, null);
       }
-      return r;
-    } finally {
-      bump();
     }
+    return r;
   }
 
   native.setText = function setText(id, value) {
     const type = registrationCount > 0 ? nodeTypeOf(id) : 0;
     if (type === 3 || type === 8 || type === 7) {
-      bump();
+      touch(id);
       let made = null;
       if (anyInterest(id, 'characterData')) {
         const old = reflectApply(raw.getText, native, [id]);
@@ -467,8 +472,6 @@ function installWebApis(api) {
       } catch (err) {
         if (made !== null) retract(made);
         throw err;
-      } finally {
-        bump();
       }
     }
     return replaceAll(raw.setText, id, value);
@@ -479,7 +482,9 @@ function installWebApis(api) {
   };
 
   function insertWith(rawFn, args, parentId, childId) {
-    bump();
+    // 插入到文档里，或把节点从文档里移走（移动到游离子树）都会改变排版。
+    touch(parentId);
+    touch(childId);
     const prep = prepareInsertion(childId);
     let made = list();
     if (prep.added !== null && prep.added.length > 0 && anyInterest(parentId, 'childList')) {
@@ -491,8 +496,6 @@ function installWebApis(api) {
     } catch (err) {
       retract(concatMade(prep.removals, made));
       throw err;
-    } finally {
-      bump();
     }
     if (failed(r)) retract(concatMade(prep.removals, made));
     else if (prep.added !== null) fillSiblings(made, parentId, prep.added);
@@ -508,19 +511,16 @@ function installWebApis(api) {
   };
 
   native.removeChild = function removeChild(parentId, childId) {
-    bump();
+    touch(parentId);
     const made = registrationCount > 0 ? queueRemoval(parentId, childId) : list();
-    try {
-      const r = reflectApply(raw.removeChild, native, [parentId, childId]);
-      if (failed(r)) retract(made);
-      return r;
-    } finally {
-      bump();
-    }
+    const r = reflectApply(raw.removeChild, native, [parentId, childId]);
+    if (failed(r)) retract(made);
+    return r;
   };
 
   native.replaceChild = function replaceChild(parentId, newId, oldId) {
-    bump();
+    touch(parentId);
+    touch(newId);
     let made = list();
     let prep = { __proto__: null, added: null, removals: list() };
     if (registrationCount > 0) {
@@ -538,13 +538,9 @@ function installWebApis(api) {
         made = queueRecord('childList', parentId, null, null, prep.added, [wrapNode(oldId)], prev, next);
       }
     }
-    try {
-      const r = reflectApply(raw.replaceChild, native, [parentId, newId, oldId]);
-      if (failed(r)) retract(concatMade(prep.removals, made));
-      return r;
-    } finally {
-      bump();
-    }
+    const r = reflectApply(raw.replaceChild, native, [parentId, newId, oldId]);
+    if (failed(r)) retract(concatMade(prep.removals, made));
+    return r;
   };
 
   function observerStateOf(self) {
@@ -685,11 +681,11 @@ function installWebApis(api) {
   }
 
   function geometryOf(el) {
-    return jsonParse(native.layoutGeometryJson(thisId(el), layoutEpoch));
+    return jsonParse(native.layoutGeometryJson(thisId(el), currentEpoch()));
   }
 
   function viewport() {
-    return jsonParse(native.viewportJson(layoutEpoch));
+    return jsonParse(native.viewportJson(currentEpoch()));
   }
 
   // Blink `SnapSizeToPixel`：尺寸按「终点取整 − 起点取整」对齐像素网格。
@@ -812,23 +808,16 @@ function installWebApis(api) {
     return isRootElement(this) ? mathMax(h, viewport()[1]) : h;
   });
 
-  // 元素滚动位置：只记在垫片里（排版引擎没有元素滚动偏移，画面不随之移动，见文档的已知限制），
-  // 按可滚动范围夹取；不是滚动容器（overflow 为 visible / clip）时恒为 0。
-  const scrollPositions = new NativeWeakMap();
+  // 元素滚动位置（CSSOM View §7）：偏移记在 Rust 侧的 DOM 上（ScriptDom::set_scroll_offset），
+  // 序列化进排版快照，引擎据此平移被滚动的内容并在容器的裁剪内绘制（fl_engine scroll_offset.rs），
+  // 所以写入会影响画面，也影响后代的 getBoundingClientRect。读取取引擎夹取后的值（内容变短后
+  // 偏移随之收回，同 Blink ClampScrollOffsetAfterLayout）。不是滚动容器（overflow 为
+  // visible / clip）时恒为 0、写入无效；根元素与 body 对应视口滚动，文档本身不滚动，恒为 0。
   function isScrollContainer(g, axis) {
     const v = g.overflow[axis];
     return v === 'hidden' || v === 'scroll' || v === 'auto';
   }
-  function scrollPos(el) {
-    let p = weakMapGet(scrollPositions, el);
-    if (p === undefined) {
-      p = { __proto__: null, left: 0, top: 0 };
-      weakMapSet(scrollPositions, el, p);
-    }
-    return p;
-  }
-  function clampScroll(el, axis, value) {
-    const g = geometryOf(el);
+  function clampScroll(g, axis, value) {
     if (!g.has_box || !isScrollContainer(g, axis)) return 0;
     const client = axis === 0
       ? g.rect.width - g.border[1] - g.border[3]
@@ -838,23 +827,32 @@ function installWebApis(api) {
     if (v !== v) return 0;
     return mathMax(0, mathMin(v, mathMax(0, extent - client)));
   }
+  function setScroll(el, axis, value) {
+    const g = geometryOf(el);
+    const next = clampScroll(g, axis, value);
+    if (next === g.scroll_offset[axis]) return;
+    const x = axis === 0 ? next : g.scroll_offset[0];
+    const y = axis === 1 ? next : g.scroll_offset[1];
+    native.setScrollOffset(thisId(el), x, y);
+    invalidateLayout();
+  }
   defineAccessor(elementProto, 'scrollLeft', function () {
     thisId(this);
     if (isRootElement(this) || isBodyElement(this)) return 0;
-    return scrollPos(this).left;
+    return geometryOf(this).scroll_offset[0];
   }, function (v) {
     thisId(this);
     if (isRootElement(this) || isBodyElement(this)) return;
-    scrollPos(this).left = clampScroll(this, 0, v);
+    setScroll(this, 0, v);
   });
   defineAccessor(elementProto, 'scrollTop', function () {
     thisId(this);
     if (isRootElement(this) || isBodyElement(this)) return 0;
-    return scrollPos(this).top;
+    return geometryOf(this).scroll_offset[1];
   }, function (v) {
     thisId(this);
     if (isRootElement(this) || isBodyElement(this)) return;
-    scrollPos(this).top = clampScroll(this, 1, v);
+    setScroll(this, 1, v);
   });
   function elementScrollTo(x, y) {
     let left = x;
@@ -1049,28 +1047,32 @@ function installWebApis(api) {
     return prop.length === 1 || sCharCodeAt(prop, 0) !== 48;
   }
 
-  function computedKeys(map) {
+  function computedKeys(names) {
     const keys = list();
-    const own = reflectOwnKeys(map);
-    for (let i = 0; i < own.length; i++) listPush(keys, own[i]);
+    for (let i = 0; i < names.length; i++) listPush(keys, names[i]);
     return keys;
   }
 
+  // Rust 侧回 `{values, longhands}`：values 含长属性与由它们序列化的简写（margin、border、
+  // font、flex……，Blink ComputedStyleUtils 的规则），longhands 是枚举顺序（只列长属性）。
   function createComputedStyle(nodeId) {
-    const cache = { __proto__: null, epoch: -1, map: null, keys: null };
+    const cache = { __proto__: null, epoch: -1, map: null, names: null, keys: null };
     function current() {
-      if (cache.epoch !== layoutEpoch) {
-        const m = jsonParse(native.getComputedStyleJson(nodeId, layoutEpoch));
+      const epoch = currentEpoch();
+      if (cache.epoch !== epoch) {
+        const reply = jsonParse(native.getComputedStyleJson(nodeId, epoch));
+        const m = reply.values;
         objectSetProto(m, null);
         cache.map = m;
+        cache.names = reply.longhands;
         cache.keys = null;
-        cache.epoch = layoutEpoch;
+        cache.epoch = epoch;
       }
       return cache.map;
     }
     function keys() {
-      const m = current();
-      if (cache.keys === null) cache.keys = computedKeys(m);
+      current();
+      if (cache.keys === null) cache.keys = computedKeys(cache.names);
       return cache.keys;
     }
     function getPropertyValue(name) {
@@ -3108,39 +3110,19 @@ function installWebApis(api) {
     }
   }
 
-  // template.content：首次访问时把模板的子节点深克隆进一个私有文档片段并缓存。本 DOM 里模板内容
-  // 仍是 <template> 的子节点（序列化与浏览器的 outerHTML 一致），之后再改模板子节点不反映到 content
-  // （已知限制）；对模板设置 innerHTML 会同步到已缓存的 content。
-  const templateContents = new NativeWeakMap();
-  function templateContent(tpl) {
-    let frag = weakMapGet(templateContents, tpl);
-    if (frag === undefined) {
-      frag = documentNode.createDocumentFragment();
-      const kids = childList(tpl);
-      for (let i = 0; i < kids.length; i++) {
-        reflectApply(originalAppendChild, frag, [reflectApply(originalCloneNode, kids[i], [true])]);
-      }
-      weakMapSet(templateContents, tpl, frag);
-    }
-    return frag;
-  }
+  // template.content：模板内容是独立的 DocumentFragment（Rust 侧 ScriptDom::template_content，
+  // 解析器把模板里的标记直接放进它）。它不是模板的子节点，选择器查不到、不连入文档、不参与布局；
+  // innerHTML / outerHTML 按规范序列化模板内容，对模板写 innerHTML 写进模板内容。
   const htmlContentDesc = objectGetOwnPropertyDescriptor(htmlProto, 'content');
   defineAccessor(htmlProto, 'content', function () {
-    if (tagOf(this) === 'template') return templateContent(this);
+    if (tagOf(this) === 'template') {
+      const h = domResult(native.templateContent(thisId(this)));
+      return h < 0 ? null : wrapNode(h);
+    }
     return reflectApply(htmlContentDesc.get, this, []);
   }, function (v) {
     if (tagOf(this) === 'template') return;
     reflectApply(htmlContentDesc.set, this, [v]);
-  });
-  const innerHtmlDesc = objectGetOwnPropertyDescriptor(elementProto, 'innerHTML');
-  defineAccessor(elementProto, 'innerHTML', function () {
-    return reflectApply(innerHtmlDesc.get, this, []);
-  }, function (v) {
-    reflectApply(innerHtmlDesc.set, this, [v]);
-    if (tagOf(this) === 'template') {
-      const frag = weakMapGet(templateContents, this);
-      if (frag !== undefined) domResult(native.setInnerHtml(thisId(frag), v === null || v === undefined ? '' : str(v)));
-    }
   });
   defineAccessor(fragmentProto, 'innerHTML', function () {
     return native.getInnerHtml(thisId(this));
@@ -4482,6 +4464,6 @@ function installWebApis(api) {
     postActivation,
     clickElement,
     onAbort,
-    epoch: () => layoutEpoch,
+    epoch: currentEpoch,
   };
 }

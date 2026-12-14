@@ -1,0 +1,165 @@
+//! 不属于属性、也不是子节点的节点内部状态：`<template>` 的模板内容与滚动容器的滚动偏移。
+//!
+//! - **模板内容**（HTML §4.12.3）：每个 `<template>` 有一个独立的 `DocumentFragment`
+//!   （`template.content`），解析器把模板里的标记放进它，而不是放在模板元素下面。所以模板内容
+//!   不是模板的子节点：选择器查不到它们（`querySelectorAll` 只走子节点），它们不连入文档、不参与
+//!   布局，脚本也不执行。序列化（`innerHTML` / `outerHTML`）时按规范输出模板内容。Blink 的
+//!   `HTMLTemplateElement::content()` 同样是独立片段（放在惰性的 template 文档里）。
+//! - **滚动偏移**（CSSOM View `scrollTop` / `scrollLeft`）：Blink 把它存在元素的
+//!   `PaintLayerScrollableArea` 上，不在 DOM 里。这里存一张「节点 → (x, y)」表。序列化完整文档
+//!   交给排版引擎时（[`ScriptDom::serialize_document`]），在连入文档的滚动容器上写一个保留属性
+//!   [`SCROLL_OFFSET_ATTR`]。引擎读到这个属性后夹取偏移、平移被滚动的内容，并在该容器的裁剪内
+//!   绘制（`fl_engine` 的 `scroll_offset.rs`）。脚本可见的序列化（`innerHTML` / `outerHTML`）
+//!   不带这个属性。节点脱离父节点时（移除或移动）偏移归零，与 Blink 销毁布局盒时丢弃滚动位置一致。
+
+use crate::dom::{DomError, NodeId, NodeKind, ScriptDom};
+use crate::interrupt::Poller;
+
+/// 排版快照里携带滚动偏移的保留属性（值为 `"x y"`，CSS 像素）。须与 `fl_engine` 的
+/// `scroll_offset::SCROLL_OFFSET_ATTR` 一致。
+pub const SCROLL_OFFSET_ATTR: &str = "data-fl-scroll-offset";
+
+impl ScriptDom {
+    /// `<template>` 的模板内容片段；元素不是模板时为 `None`，模板还没有内容片段时现建一个
+    /// （脚本 `createElement('template')` 建出的模板）。
+    pub fn template_content(&mut self, id: NodeId) -> Result<Option<NodeId>, DomError> {
+        if self.tag_name(id) != Some("template") {
+            return Ok(None);
+        }
+        if let Some(&frag) = self.template_contents.get(&id) {
+            return Ok(Some(frag));
+        }
+        let frag = self.create_fragment()?;
+        self.template_contents.insert(id, frag);
+        Ok(Some(frag))
+    }
+
+    /// 已有的模板内容片段（只读，不新建）。
+    pub fn existing_template_content(&self, id: NodeId) -> Option<NodeId> {
+        self.template_contents.get(&id).copied()
+    }
+
+    /// 序列化时用来代替子节点的节点：模板元素序列化它的模板内容（HTML 片段序列化算法），
+    /// 其余节点就是自身。模板还没有内容片段时返回 `None`（序列化为空）。
+    pub(crate) fn serialization_children_of(&self, id: NodeId) -> Option<&[NodeId]> {
+        if self.tag_name(id) == Some("template") {
+            let frag = self.template_contents.get(&id)?;
+            return self.nodes.get(*frag).map(|n| n.children.as_slice());
+        }
+        self.nodes.get(id).map(|n| n.children.as_slice())
+    }
+
+    /// 深克隆时把模板内容一并复制（HTML「模板的克隆步骤」：只在克隆子节点时复制）。
+    pub(crate) fn clone_template_contents(
+        &mut self,
+        pairs: &[(NodeId, NodeId)],
+    ) -> Result<(), DomError> {
+        for &(src, dst) in pairs {
+            let Some(content) = self.template_contents.get(&src).copied() else {
+                continue;
+            };
+            let copy = self.clone_node(content, true)?;
+            self.template_contents.insert(dst, copy);
+        }
+        Ok(())
+    }
+
+    /// 从另一棵 Arena（片段解析的结果）导入时，把模板内容一起导入。
+    pub(crate) fn import_template_contents(
+        &mut self,
+        other: &ScriptDom,
+        pairs: &[(NodeId, NodeId)],
+    ) -> Result<(), DomError> {
+        for &(src, dst) in pairs {
+            let Some(&content) = other.template_contents.get(&src) else {
+                continue;
+            };
+            let copy = self.import_subtree(other, content)?;
+            self.template_contents.insert(dst, copy);
+        }
+        Ok(())
+    }
+
+    /// `other` 里所有模板内容片段的节点数、字符串字节与属性条数（导入前的配额核算）。
+    pub(crate) fn template_contents_cost(
+        other: &ScriptDom,
+    ) -> Result<(usize, usize, usize), DomError> {
+        let (mut nodes, mut bytes, mut attrs) = (0usize, 0usize, 0usize);
+        let mut poll = Poller::new();
+        for &frag in other.template_contents.values() {
+            let mut stack = vec![frag];
+            while let Some(id) = stack.pop() {
+                if poll.tick() {
+                    return Err(DomError::Interrupted);
+                }
+                let Some(node) = other.nodes.get(id) else {
+                    continue;
+                };
+                let (b, a) = crate::dom::kind_cost(&node.kind);
+                nodes += 1;
+                bytes += b;
+                attrs += a;
+                stack.extend(node.children.iter().copied());
+            }
+        }
+        Ok((nodes, bytes, attrs))
+    }
+
+    /// 元素当前的滚动偏移（没有记录时为 0）。
+    pub fn scroll_offset(&self, id: NodeId) -> [f64; 2] {
+        self.scroll_offsets.get(&id).copied().unwrap_or([0.0, 0.0])
+    }
+
+    /// 记录元素的滚动偏移（非有限值按 0）。两轴都为 0 时删掉记录，序列化不再带保留属性。
+    pub fn set_scroll_offset(&mut self, id: NodeId, offset: [f64; 2]) {
+        let clean = offset.map(|v| if v.is_finite() { v } else { 0.0 });
+        if clean == [0.0, 0.0] {
+            self.scroll_offsets.remove(&id);
+        } else if matches!(self.nodes.get(id).map(|n| &n.kind), Some(NodeKind::Element { .. })) {
+            self.scroll_offsets.insert(id, clean);
+        }
+    }
+
+    /// 子树脱离父节点：子树里所有元素的滚动偏移归零（Blink 移除 / 移动元素时重建布局盒，滚动
+    /// 位置随旧的 `PaintLayerScrollableArea` 一起丢弃）。
+    pub(crate) fn forget_scroll_offsets(&mut self, root: NodeId) {
+        if self.scroll_offsets.is_empty() {
+            return;
+        }
+        let mut stack = vec![root];
+        let mut poll = Poller::new();
+        while let Some(id) = stack.pop() {
+            if poll.tick() {
+                return;
+            }
+            self.scroll_offsets.remove(&id);
+            if let Some(node) = self.nodes.get(id) {
+                stack.extend(node.children.iter().copied());
+            }
+        }
+    }
+
+    /// 序列化时在元素开始标签里追加的滚动偏移属性（只给连入主文档、偏移非零的元素）。
+    pub(crate) fn scroll_offset_attr(&self, id: NodeId) -> Option<String> {
+        let [x, y] = self.scroll_offsets.get(&id).copied()?;
+        if !self.is_connected(id) {
+            return None;
+        }
+        Some(format!("{} {}", css_number(x), css_number(y)))
+    }
+
+    /// 节点回收时清掉它的附属状态。
+    pub(crate) fn forget_node_state(&mut self, id: NodeId) {
+        self.template_contents.remove(&id);
+        self.scroll_offsets.remove(&id);
+    }
+}
+
+/// 偏移的序列化：整数不带小数点，其余用最短往返表示（两端都按 `f64` 解析，往返无损）。
+fn css_number(v: f64) -> String {
+    if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}

@@ -7,11 +7,24 @@ use crate::layout::LayoutConfig;
 pub(crate) use fl_tree::Rect as LegacyRect;
 use fl_tree::{BoxNode, Cluster, DumpMeta, LayoutDump, Size, TextRun, SCHEMA};
 
-/// 排版引擎完整输出：显示列表 + L1 布局树转储。
+/// 排版引擎完整输出：显示列表 + L1 布局树转储 + 脚本几何补充。
 #[derive(Debug, Clone)]
 pub struct LayoutOutput {
     pub display_list: DisplayList,
     pub layout_dump: LayoutDump,
+    /// 不进 `fl-tree/1` 契约的补充几何，供脚本的 CSSOM View 查询（`script_layout.rs`）。
+    pub script_geometry: ScriptGeometry,
+}
+
+/// 脚本几何补充，键为源 DOM 节点（排版前的文档节点，生成内容不在其中）。
+#[derive(Debug, Clone, Default)]
+pub struct ScriptGeometry {
+    /// 跨多个片段的盒的各片段 border box：行内元素折行时每个行盒片段一个（含首尾片段的
+    /// 行内边距 / 边框，即 Blink `LayoutInline::AbsoluteQuads` 的逐片段矩形），块盒跨列时
+    /// 每列一个。只有一个片段的盒不列出（`getClientRects` 用 border box）。
+    pub fragments: std::collections::BTreeMap<NodeId, Vec<Rect>>,
+    /// 滚动容器实际采用的滚动偏移（夹取后），见 `scroll_offset.rs`。
+    pub scroll_offsets: std::collections::BTreeMap<NodeId, [f64; 2]>,
 }
 
 impl From<Rect> for fl_tree::Rect {

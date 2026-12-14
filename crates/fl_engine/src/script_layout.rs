@@ -2,8 +2,13 @@
 //! 来自本引擎的真实排版（CSSOM View 的「读几何前先同步布局」）。
 //!
 //! 每次布局：按渲染同一套矩阵参数（视口、字号、注入方式）排一遍版，取 `fl-tree/1` 转储里的
-//! border box；再按同一份 DOM 做一次层叠，取边框宽度与 `getComputedStyle` 的已解析值。结果按
-//! 元素路径（`fl_tree::BoxNode::path` 口径）交给 `fl_script`，与脚本 DOM 的节点一一对应。
+//! border box、引擎的脚本几何补充（行内盒逐行片段、夹取后的滚动偏移，[`ScriptGeometry`]）；
+//! 再按同一份 DOM 做一次层叠，取边框宽度与 `getComputedStyle` 的已解析长属性（简写由
+//! `fl_script::shorthand` 从长属性拼出）。结果按元素路径（`fl_tree::BoxNode::path` 口径）交给
+//! `fl_script`，与脚本 DOM 的节点一一对应。
+//!
+//! 层叠用的 DOM 与排版用的 DOM 由同一份文档做同样的注入得到，节点编号一致，所以
+//! [`ScriptGeometry`] 的键（源 DOM 节点）可以直接按元素路径查到。
 //!
 //! 只依赖输入 HTML 与构造时给定的参数：同一份文档在各平台得到逐字节相同的结果。
 
@@ -16,12 +21,13 @@ use fl_tree::BoxNode;
 use html5ever::interface::QuirksMode;
 
 use crate::dom::{DomTree, NodeId, NodeKind, ParsedDocument};
+use crate::export::ScriptGeometry;
 use crate::fonts::FontRegistry;
 use crate::pipeline::{render_parsed_dom, Axes};
 use crate::style::{
     load_document_styles, AdoptedSheet, BoxSizing, ComputedStyle, Direction, Display,
-    LengthOrAuto, LineHeight, MatrixInjection, Overflow, Position, TextAlign, WhiteSpace,
-    WritingMode,
+    FlexDirection, LengthOrAuto, LengthPercentage, LineHeight, ListStylePosition, ListStyleType,
+    MatrixInjection, Overflow, Position, TextAlign, WhiteSpace, WritingMode,
 };
 use crate::RenderOptions;
 
@@ -58,9 +64,12 @@ impl EngineLayout {
         let mut elements = HashMap::new();
         collect(
             &output.layout_dump.root,
-            &paths,
-            &styles,
-            &styled_dom,
+            &Inputs {
+                paths: &paths,
+                styles: &styles,
+                dom: &styled_dom,
+                geometry: &output.script_geometry,
+            },
             true,
             &mut elements,
         );
@@ -199,34 +208,63 @@ fn content_extent(
     (right, bottom)
 }
 
+/// [`collect`] 的只读输入。
+struct Inputs<'a> {
+    paths: &'a HashMap<String, NodeId>,
+    styles: &'a BTreeMap<NodeId, ComputedStyle>,
+    dom: &'a DomTree,
+    geometry: &'a ScriptGeometry,
+}
+
 fn collect(
     node: &BoxNode,
-    paths: &HashMap<String, NodeId>,
-    styles: &BTreeMap<NodeId, ComputedStyle>,
-    dom: &DomTree,
+    inp: &Inputs<'_>,
     ancestors_rendered: bool,
     out: &mut HashMap<String, ElementLayout>,
 ) {
-    let style = paths.get(&node.path).and_then(|id| styles.get(id));
+    let id = inp.paths.get(&node.path).copied();
+    let style = id.and_then(|id| inp.styles.get(&id));
     let rendered = ancestors_rendered && style.is_some_and(|s| s.display != Display::None);
     let has_box = rendered && style.is_some_and(|s| s.display != Display::Contents);
     let border = style.map_or([0.0; 4], |s| s.border_width);
     let border_box = rect(&node.rect);
     let padding_w = (border_box.width - border[1] - border[3]).max(0.0);
     let padding_h = (border_box.height - border[0] - border[2]).max(0.0);
-    let (cr, cb) = content_extent(node, paths, styles);
+    let (cr, cb) = content_extent(node, inp.paths, inp.styles);
     let origin_x = border_box.x + border[3];
     let origin_y = border_box.y + border[0];
+    // 引擎已把被滚动的后代平移 (−x, −y)：可滚动溢出按未滚动的位置算，要把偏移加回来。
+    let scroll_offset = id
+        .and_then(|id| inp.geometry.scroll_offsets.get(&id))
+        .copied()
+        .unwrap_or([0.0, 0.0]);
+    // 滚动容器的可滚动溢出包含行末 / 块末内边距（LayoutNG，与 scroll_offset.rs 的夹取一致）。
+    let end_padding = match style {
+        Some(s) if s.overflow_x.clips() || s.overflow_y.clips() => [s.padding[1], s.padding[2]],
+        _ => [0.0, 0.0],
+    };
     let scroll_size = if has_box {
         [
-            padding_w.max(cr - origin_x),
-            padding_h.max(cb - origin_y),
+            padding_w.max(cr - origin_x + scroll_offset[0] + end_padding[0]),
+            padding_h.max(cb - origin_y + scroll_offset[1] + end_padding[1]),
         ]
     } else {
         [0.0, 0.0]
     };
-    let style_map = match (style, paths.get(&node.path)) {
-        (Some(s), Some(&id)) => resolved_style(s, dom, id, has_box.then_some(&border_box)),
+    let fragments = match id.and_then(|id| inp.geometry.fragments.get(&id)) {
+        Some(parts) if has_box && parts.len() > 1 => parts
+            .iter()
+            .map(|r| LayoutRect {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let style_map = match (style, id) {
+        (Some(s), Some(id)) => resolved_style(s, inp.dom, id, has_box.then_some(&border_box)),
         _ => BTreeMap::new(),
     };
     out.insert(
@@ -238,14 +276,15 @@ fn collect(
             } else {
                 LayoutRect::default()
             },
-            fragments: Vec::new(),
+            fragments,
             border,
             scroll_size,
             style: style_map,
+            scroll_offset: if has_box { scroll_offset } else { [0.0, 0.0] },
         },
     );
     for child in &node.children {
-        collect(child, paths, styles, dom, rendered, out);
+        collect(child, inp, rendered, out);
     }
 }
 
@@ -304,6 +343,14 @@ fn length_or_auto(v: LengthOrAuto) -> String {
         LengthOrAuto::Px(p) => px(p),
         LengthOrAuto::Percent(p) => format!("{}%", css_number(p)),
         LengthOrAuto::Cqw(p) => format!("{}cqw", css_number(p)),
+    }
+}
+
+fn length_percentage(v: &LengthPercentage) -> String {
+    match v {
+        LengthPercentage::Px(p) => px(*p),
+        LengthPercentage::Percent(p) => format!("{}%", css_number(*p)),
+        LengthPercentage::Expr { raw, .. } => raw.clone(),
     }
 }
 
@@ -479,22 +526,76 @@ fn resolved_style(
     let oy = overflow_keyword(s.overflow_y);
     put("overflow-x", ox.to_owned());
     put("overflow-y", oy.to_owned());
-    put(
-        "overflow",
-        if ox == oy {
-            ox.to_owned()
-        } else {
-            format!("{ox} {oy}")
-        },
-    );
     const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+    const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
+    let border_colors = s.border_flat_colors();
     for (i, side) in SIDES.iter().enumerate() {
         put(&format!("padding-{side}"), px(s.padding[i]));
         put(&format!("border-{side}-width"), px(s.border_width[i]));
+        // 边框颜色的计算值（currentcolor 已解析）；边框样式关键字引擎不保存，由简化级联给出。
+        put(&format!("border-{side}-color"), css_color(border_colors[i]));
         if !s.margin_auto[i] {
             put(&format!("margin-{side}"), px(s.margin[i]));
         }
+        // top / right / bottom / left：未定位元素与 auto 都是 auto。
+        let inset = match (&s.inset[i], s.position) {
+            (_, Position::Static) | (None, _) => "auto".to_owned(),
+            (Some(v), _) => length_percentage(v),
+        };
+        put(side, inset);
+        let [h, v] = &s.border_radius[i];
+        let (h, v) = (length_percentage(h), length_percentage(v));
+        put(
+            &format!("border-{}-radius", CORNERS[i]),
+            if h == v { h } else { format!("{h} {v}") },
+        );
     }
+    put("flex-grow", css_number(s.flex_grow));
+    put("flex-shrink", css_number(s.flex_shrink));
+    put("flex-basis", length_or_auto(s.flex_basis));
+    put(
+        "flex-direction",
+        match s.flex_direction {
+            FlexDirection::Row => "row",
+            FlexDirection::RowReverse => "row-reverse",
+            FlexDirection::Column => "column",
+            FlexDirection::ColumnReverse => "column-reverse",
+        }
+        .to_owned(),
+    );
+    put("flex-wrap", if s.flex_wrap { "wrap" } else { "nowrap" }.to_owned());
+    // 间距 0 与 normal 在引擎里不可区分：只给非零值，其余由简化级联（初始 normal）给出。
+    if s.row_gap > 0.0 {
+        put("row-gap", px(s.row_gap));
+    }
+    if s.gap > 0.0 {
+        put("column-gap", px(s.gap));
+    }
+    put(
+        "list-style-type",
+        match s.list_style_type {
+            ListStyleType::Disc => "disc",
+            ListStyleType::None => "none",
+            ListStyleType::DisclosureClosed => "disclosure-closed",
+            ListStyleType::DisclosureOpen => "disclosure-open",
+            ListStyleType::Circle => "circle",
+            ListStyleType::Square => "square",
+            ListStyleType::Decimal => "decimal",
+        }
+        .to_owned(),
+    );
+    put(
+        "list-style-position",
+        match s.list_style_position {
+            ListStylePosition::Outside => "outside",
+            ListStylePosition::Inside => "inside",
+        }
+        .to_owned(),
+    );
+    put(
+        "z-index",
+        s.z_index.map_or_else(|| "auto".to_owned(), |z| z.to_string()),
+    );
     // width / height 的已解析值：生成盒子的非行内元素取使用值（按 box-sizing 取内容盒或边框盒），
     // 否则取计算值（CSSOM §9 resolved value）。
     let inline = display == "inline" || display == "ruby" || display == "ruby-text";

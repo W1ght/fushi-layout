@@ -11,10 +11,19 @@
 //!   对回脚本 DOM 的节点：两端解析同一份序列化 HTML，路径天然一致，与 `fl_tree::BoxNode::path`
 //!   同一口径，不依赖 id / class。
 //! - 没有提供者时（单独使用 `fl_script`、单元测试）退回旧的近似：渲染中的元素 100×20、
-//!   未渲染的 0×0，计算样式只有 `ScriptDom::computed_style_map` 的简化级联。
+//!   未渲染的 0×0，计算样式只有 `ScriptDom::computed_longhand_map` 的简化级联。
+//!
+//! **布局代与脏标记**（Blink `Document::UpdateStyleAndLayout` 只在布局脏时重排）：垫片只在
+//! 影响已连入文档的节点的变更上置脏（改游离子树、模板内容、`DOMParser` 文档不置脏），
+//! 下一次几何读取才把代加一。所以一次脚本任务里「改多处、读多次」只排一次版。Rust 侧再按
+//! 排版快照（序列化文档）去重：代变了但快照与上次相同（同值写入、加了又删的类名）时直接复用。
+//! 同一次宿主调用（一个脚本任务）里真正排版的次数有确定的上限（`ScriptConfig::max_sync_layouts`）。
+//! 排版本身是原生代码，期间 QuickJS 不会轮询墙钟，超过上限后的读取沿用最近一次布局并记一条错误，
+//! 「改一次读一次」的循环因此不会把墙钟预算耗在反复整页重排上。
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
+use std::time::Instant;
 
 use serde::Serialize;
 
@@ -40,15 +49,19 @@ pub struct ElementLayout {
     pub has_box: bool,
     /// border box。
     pub border_box: LayoutRect,
-    /// 各片段的 border box（行内元素跨行时每行一个，供 `getClientRects`）；空时只用 `border_box`。
+    /// 各片段的 border box（行内元素跨行时每行一个、跨列的块每列一个，供 `getClientRects`）；
+    /// 空时只用 `border_box`。
     pub fragments: Vec<LayoutRect>,
     /// 上、右、下、左边框宽度（`clientTop` / `clientLeft` 与 `client*` 的扣减量）。
     pub border: [f64; 4],
     /// 可滚动溢出区域尺寸（`scrollWidth` / `scrollHeight`；至少为 padding box 尺寸）。
     pub scroll_size: [f64; 2],
-    /// 已解析的计算样式（`getComputedStyle` 的取值，键为小写属性名，含 `--*` 自定义属性）。
-    /// 未列出的属性由 `ScriptDom::computed_style_map` 的简化级联补齐。
+    /// 已解析的计算样式（`getComputedStyle` 的取值，键为小写长属性名，含 `--*` 自定义属性）。
+    /// 未列出的属性由 `ScriptDom::computed_longhand_map` 的简化级联补齐；简写由
+    /// [`crate::shorthand`] 从长属性拼出。
     pub style: BTreeMap<String, String>,
+    /// 引擎实际采用的滚动偏移（写入值经可滚动范围夹取后的结果；不是滚动容器时为 0）。
+    pub scroll_offset: [f64; 2],
 }
 
 /// 一次布局的结果。
@@ -109,23 +122,64 @@ pub fn element_path(dom: &ScriptDom, id: NodeId) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// 会话内的布局缓存：按垫片推进的「布局代」失效。
+/// 一次 [`LayoutCache::refresh`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refresh {
+    /// 代没变，或快照与上次相同：复用缓存。
+    Reused,
+    /// 调用了提供者。
+    Laid,
+    /// 本任务的排版次数已到上限，沿用最近一次布局（`true` 表示本任务里第一次撞上限）。
+    Capped(bool),
+}
+
+/// 会话内的布局缓存：按垫片推进的「布局代」失效，按排版快照去重。
 #[derive(Debug, Default)]
 pub(crate) struct LayoutCache {
     epoch: Option<u64>,
+    /// 最近一次交给提供者的排版快照（序列化文档）。
+    html: Option<String>,
     snapshot: Option<LayoutSnapshot>,
     /// 最近一次布局失败的原因（失败时退回近似几何，原因只上报一次）。
     pub(crate) last_error: Option<String>,
+    /// 当前任务的标识（宿主每次调用重设的墙钟截止时刻）与本任务里已排版的次数。
+    task: Option<Instant>,
+    layouts_in_task: usize,
+    capped_in_task: bool,
 }
 
 impl LayoutCache {
-    /// 确保缓存是 `epoch` 代的布局：代没变直接复用，否则同步调用提供者重排。
-    pub(crate) fn refresh(&mut self, epoch: u64, provider: &dyn LayoutProvider, dom: &ScriptDom) {
-        if self.epoch == Some(epoch) {
-            return;
+    /// 确保缓存是 `epoch` 代的布局：代没变直接复用；变了先序列化，快照与上次相同也复用，
+    /// 否则同步调用提供者重排（受每任务 `max_layouts` 次的上限约束）。
+    pub(crate) fn refresh(
+        &mut self,
+        epoch: u64,
+        task: Option<Instant>,
+        max_layouts: usize,
+        provider: &dyn LayoutProvider,
+        dom: &ScriptDom,
+    ) -> Refresh {
+        if self.task != task {
+            self.task = task;
+            self.layouts_in_task = 0;
+            self.capped_in_task = false;
         }
-        self.epoch = Some(epoch);
+        if self.epoch == Some(epoch) {
+            return Refresh::Reused;
+        }
         let html = dom.serialize_document();
+        if self.html.as_deref() == Some(html.as_str()) {
+            self.epoch = Some(epoch);
+            return Refresh::Reused;
+        }
+        if self.layouts_in_task >= max_layouts && self.html.is_some() {
+            // 不更新代：下一个任务里第一次读取仍会按最新文档重排。
+            let first = !self.capped_in_task;
+            self.capped_in_task = true;
+            return Refresh::Capped(first);
+        }
+        self.layouts_in_task += 1;
+        self.epoch = Some(epoch);
         match provider.layout(&html) {
             Ok(snapshot) => {
                 self.snapshot = Some(snapshot);
@@ -136,6 +190,8 @@ impl LayoutCache {
                 self.last_error = Some(e);
             }
         }
+        self.html = Some(html);
+        Refresh::Laid
     }
 
     /// 当前缓存的布局（最近一次布局失败时为 `None`）。
@@ -162,6 +218,8 @@ pub(crate) struct GeometryReply {
     pub display: String,
     /// `overflow-x` / `overflow-y`（决定元素是否为滚动容器，`scrollTop` 能否设置）。
     pub overflow: [String; 2],
+    /// 当前滚动偏移（`scrollLeft`、`scrollTop`）：有引擎时取引擎夹取后的值，否则取记录值。
+    pub scroll_offset: [f64; 2],
     /// 是否由引擎排版得出（`false` 为无提供者时的近似）。
     pub exact: bool,
 }
@@ -187,6 +245,7 @@ pub(crate) fn approximate_geometry(dom: &ScriptDom, id: NodeId) -> GeometryReply
         position: style.get("position").cloned().unwrap_or_else(|| "static".into()),
         display: style.get("display").cloned().unwrap_or_else(|| "inline".into()),
         overflow: overflow_pair(&style),
+        scroll_offset: dom.scroll_offset(id),
         exact: false,
     }
 }
@@ -226,6 +285,7 @@ pub(crate) fn geometry_from_snapshot(
             position,
             display,
             overflow,
+            scroll_offset: e.scroll_offset,
             exact: true,
         },
         _ => GeometryReply {
@@ -251,20 +311,41 @@ fn overflow_pair(style: &BTreeMap<String, String>) -> [String; 2] {
     ]
 }
 
-/// `getComputedStyle` 的取值：简化级联打底，引擎的已解析值覆盖其上。
+/// 交给垫片的计算样式：`values` 含长属性与由它们序列化出的简写，`longhands` 是枚举顺序
+/// （`length` / `item` 只列长属性，与 Chromium 一致）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct ComputedStyleReply {
+    pub values: BTreeMap<String, String>,
+    pub longhands: Vec<String>,
+}
+
+/// `getComputedStyle` 的取值：简化级联（简写已展开成长属性）打底，引擎的已解析长属性覆盖其上，
+/// 再解析 `currentcolor`、由长属性序列化简写（Blink `ComputedStyleUtils::ValuesFor*Shorthand`）。
 pub(crate) fn computed_style_from_snapshot(
     snapshot: Option<&LayoutSnapshot>,
     dom: &ScriptDom,
     id: NodeId,
-) -> BTreeMap<String, String> {
-    let mut map = dom.computed_style_map(id);
+) -> ComputedStyleReply {
+    let mut map = dom.computed_longhand_map(id);
     if let Some(entry) = snapshot
         .zip(element_path(dom, id))
         .and_then(|(s, p)| s.elements.get(&p))
     {
         for (k, v) in &entry.style {
-            map.insert(k.clone(), v.clone());
+            if !crate::shorthand::is_shorthand(k) {
+                map.insert(k.clone(), v.clone());
+            }
         }
     }
-    map
+    crate::shorthand::resolve_current_color(&mut map);
+    let longhands: Vec<String> = map
+        .keys()
+        .filter(|k| !crate::shorthand::is_shorthand(k))
+        .cloned()
+        .collect();
+    crate::shorthand::serialize_shorthands(&mut map);
+    ComputedStyleReply {
+        values: map,
+        longhands,
+    }
 }

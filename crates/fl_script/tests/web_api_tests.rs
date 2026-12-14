@@ -39,6 +39,7 @@ impl LayoutProvider for FakeLayout {
                     border: [border; 4],
                     scroll_size: [w - 2.0 * border, h - 2.0 * border + 40.0],
                     style: m,
+                    scroll_offset: [0.0, 0.0],
                 },
             );
         };
@@ -52,15 +53,36 @@ impl LayoutProvider for FakeLayout {
         if html.contains("data-wide") {
             boxed("1/0", 8.0, 8.0, 240.0, 20.25, 2.0, &[("display", "block")]);
         }
+        // #s 是折成两行的行内盒：两个行盒片段（border box 保持上面的值，旧用例的偏移不变）。
+        if let Some(span) = elements.get_mut("1/1/0") {
+            span.fragments = vec![
+                LayoutRect { x: 60.0, y: 52.0, width: 40.0, height: 16.0 },
+                LayoutRect { x: 20.0, y: 72.0, width: 30.0, height: 16.0 },
+            ];
+        }
+        // 排版快照里的滚动偏移（引擎会再夹取一次；这里原样采用，只给 #bar）。
+        if let Some(at) = html.find("data-fl-scroll-offset=\"") {
+            let rest = &html[at + "data-fl-scroll-offset=\"".len()..];
+            let raw = &rest[..rest.find('"').unwrap()];
+            let mut it = raw.split(' ').map(|v| v.parse::<f64>().unwrap());
+            let offset = [it.next().unwrap(), it.next().unwrap()];
+            if let Some(bar) = elements.get_mut("1/0") {
+                bar.scroll_offset = offset;
+            }
+        }
         Ok(LayoutSnapshot { viewport: [320.0, 480.0], elements })
     }
 }
 
 fn layout_session(html: &str) -> (ScriptSession, Arc<AtomicUsize>) {
+    layout_session_with(html, ScriptConfig::default())
+}
+
+fn layout_session_with(html: &str, base: ScriptConfig) -> (ScriptSession, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let cfg = ScriptConfig {
         layout_provider: Some(Arc::new(FakeLayout { calls: Arc::clone(&calls) })),
-        ..ScriptConfig::default()
+        ..base
     };
     (ScriptSession::new(html, cfg).unwrap(), calls)
 }
@@ -415,4 +437,153 @@ fn intl_subset_formats_deterministically() {
          2026年12月14日月曜日|2026年12月14日|Monday, December 14|few|yesterday|in 3 hours|a, b, and c|\
          abáB|x9x10|en-US"
     );
+}
+
+// ---------- 第二轮：简写、逐行片段、模板内容、滚动进快照、布局代 + 脏标记 ----------
+
+#[test]
+fn computed_style_serializes_shorthands_from_longhands() {
+    let mut s = session(
+        "<style>#d { margin: 0 4px; border: 2px solid #123; border-radius: 6px / 3px; \
+         font: italic bold 14px/20px Georgia, serif; flex: 1; overflow: hidden auto }\
+         #e { border: 1px solid red; border-top-style: none }</style>\
+         <div id=d style=\"margin-left: 2px\"></div><div id=e></div>",
+    );
+    let out = eval(
+        &mut s,
+        r#"
+        var cs = getComputedStyle(document.getElementById('d'));
+        var e = getComputedStyle(document.getElementById('e'));
+        var listed = [];
+        for (var i = 0; i < cs.length; i++) listed.push(cs[i]);
+        [cs.margin, cs.marginTop, cs.border, cs.borderTop, cs.borderRadius, cs.font, cs.flex,
+         cs.overflow, cs.getPropertyValue('padding'), e.border, e.borderStyle, e.borderWidth,
+         listed.indexOf('margin'), listed.indexOf('margin-top') >= 0].join('|')
+        "#,
+    );
+    assert_eq!(
+        out,
+        "0px 4px 0px 2px|0px|2px solid rgb(17, 34, 51)|2px solid rgb(17, 34, 51)|6px / 3px|\
+         italic 700 14px / 20px Georgia, serif|1 1 0%|hidden auto|0px||none solid solid|0px 1px 1px|\
+         -1|true"
+    );
+}
+
+#[test]
+fn client_rects_follow_line_box_fragments() {
+    let (mut s, _) = layout_session(GEOMETRY_DOC);
+    let out = eval(
+        &mut s,
+        r#"
+        var span = document.getElementById('s');
+        var rects = span.getClientRects();
+        var b = span.getBoundingClientRect();
+        [rects.length, rects[0].left, rects[0].top, rects[1].left, rects[1].bottom, rects.item(2),
+         b.width, b.height, document.getElementById('bar').getClientRects().length].join()
+        "#,
+    );
+    assert_eq!(out, "2,60,52,20,88,,10,10,1");
+}
+
+#[test]
+fn template_content_is_a_separate_fragment() {
+    let mut s = session(
+        "<ul id=list></ul><template id=t><li class=row>a</li><li>b<script>window.ran = 1</script></li></template>",
+    );
+    let out = eval(
+        &mut s,
+        r#"
+        var t = document.getElementById('t');
+        var r = [document.querySelectorAll('li').length, document.getElementsByClassName('row').length,
+                 t.childNodes.length, t.content.childNodes.length, t.content.querySelectorAll('li').length,
+                 t.content === t.content, t.content.nodeType, t.content.firstChild.isConnected,
+                 document.body.textContent.indexOf('a') < 0, typeof window.ran];
+        document.getElementById('list').appendChild(t.content.cloneNode(true));
+        r.push(document.querySelectorAll('#list li').length, t.content.childNodes.length);
+        t.innerHTML = '<tr><td>x</td></tr>';
+        r.push(t.content.firstChild.nodeName, t.childNodes.length, t.innerHTML);
+        var copy = t.cloneNode(true);
+        r.push(copy.content.firstChild.nodeName, copy.content !== t.content, t.cloneNode(false).content.childNodes.length);
+        r.push(t.outerHTML);
+        r.join('|')
+        "#,
+    );
+    assert_eq!(
+        out,
+        "0|0|0|2|2|true|11|false|true|undefined|2|2|TR|0|<tr><td>x</td></tr>|TR|true|0|\
+         <template id=\"t\"><tr><td>x</td></tr></template>"
+    );
+    let html = s.serialize_html().unwrap();
+    assert!(html.contains("<template id=\"t\"><tr><td>x</td></tr></template>"), "{html}");
+}
+
+#[test]
+fn scroll_offsets_enter_the_layout_snapshot() {
+    let (mut s, calls) = layout_session(GEOMETRY_DOC);
+    let out = eval(
+        &mut s,
+        r#"
+        var bar = document.getElementById('bar');
+        bar.scrollTop = 25;
+        [bar.scrollTop, document.body.innerHTML.indexOf('data-fl-scroll-offset')].join()
+        "#,
+    );
+    assert_eq!(out, "25,-1", "脚本可见的序列化不带保留属性");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "写入后读取按新快照重排一次");
+    let html = s.serialize_html().unwrap();
+    assert!(html.contains("<div id=\"bar\" data-fl-scroll-offset=\"0 25\">"), "{html}");
+    // 移走再放回：布局盒重建，偏移归零（同 Blink）。
+    let out = eval(
+        &mut s,
+        "var bar = document.getElementById('bar'); document.body.appendChild(bar); \
+         document.body.insertBefore(bar, document.body.firstChild); bar.scrollTop",
+    );
+    assert_eq!(out, "0");
+    assert!(!s.serialize_html().unwrap().contains("data-fl-scroll-offset"));
+}
+
+#[test]
+fn layout_epoch_coalesces_reads_and_skips_detached_mutations() {
+    let (mut s, calls) = layout_session(GEOMETRY_DOC);
+    eval(&mut s, "document.getElementById('bar').offsetWidth");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 游离子树与模板内容上的改动不置脏。
+    eval(
+        &mut s,
+        "var d = document.createElement('div'); d.className = 'x'; d.appendChild(document.createElement('i')); \
+         d.firstChild.textContent = 'y'; document.getElementById('bar').offsetWidth",
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "游离节点的改动不重排");
+    // 同值写入不置脏；改多处后多次读取只排一次。
+    eval(
+        &mut s,
+        "var bar = document.getElementById('bar'); bar.id = 'bar'; bar.offsetHeight; \
+         bar.title = 'a'; bar.className = 'b'; bar.offsetWidth; bar.clientWidth; getComputedStyle(bar).width",
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // 加了又删：代变了但排版快照不变，复用上次布局。
+    eval(&mut s, "var bar = document.getElementById('bar'); bar.classList.add('c'); bar.classList.remove('c'); bar.offsetWidth");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn sync_layouts_per_task_are_capped_deterministically() {
+    let base = ScriptConfig {
+        max_sync_layouts: 3,
+        ..ScriptConfig::default()
+    };
+    let (mut s, calls) = layout_session_with(GEOMETRY_DOC, base);
+    let out = eval(
+        &mut s,
+        "var bar = document.getElementById('bar'); var w = []; \
+         for (var i = 0; i < 6; i++) { bar.setAttribute('data-i', i); w.push(bar.offsetWidth); } w.join()",
+    );
+    assert_eq!(out, "121,121,121,121,121,121");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let errors = s.take_script_errors().unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("同步布局超过 3 次"), "{errors:?}");
+    // 下一个任务重新计数，读到最新文档。
+    eval(&mut s, "document.getElementById('bar').offsetWidth");
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }

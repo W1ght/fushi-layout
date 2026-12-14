@@ -1,4 +1,5 @@
-//! 原生桥的 Web API 扩展：与排版引擎联动的几何 / 计算样式（同步布局）与 `DOMParser`。
+//! 原生桥的 Web API 扩展：与排版引擎联动的几何 / 计算样式（同步布局）、元素滚动偏移、
+//! `<template>` 的模板内容与 `DOMParser`。
 //!
 //! 作为 `runtime` 的子模块，复用其私有的句柄解析与宿主状态访问（`with_node` / `with_inner`），
 //! 但状态（布局缓存）由这里的闭包自己持有，不往 `HostInner` 里加字段。
@@ -12,13 +13,13 @@ use rquickjs::function::Rest;
 use rquickjs::{Ctx, Function, Object, Value};
 
 use super::{
-    arg_node, arg_num, arg_str, create_with, js_string, json_value, with_inner, with_node,
-    JsResult, Shared,
+    arg_node, arg_num, arg_str, create_with, dom_error_to_js, handle_value, js_string, json_value,
+    with_inner, with_node, JsResult, Shared,
 };
 use crate::dom::{NodeId, ScriptDom};
 use crate::layout_bridge::{
     approximate_geometry, computed_style_from_snapshot, geometry_from_snapshot, LayoutCache,
-    LayoutSnapshot,
+    LayoutSnapshot, Refresh,
 };
 
 type WebFn = for<'js> fn(&Ctx<'js>, &Shared, &RefCell<LayoutCache>, &[Value<'js>]) -> JsResult<Value<'js>>;
@@ -37,6 +38,8 @@ pub(super) fn extend_bridge<'js>(
         ("getRectJson", native_rect_json),
         ("viewportJson", native_viewport_json),
         ("parseHtmlDocument", native_parse_html_document),
+        ("templateContent", native_template_content),
+        ("setScrollOffset", native_set_scroll_offset),
     ];
     for &(name, f) in functions {
         let sh = Rc::clone(shared);
@@ -62,8 +65,13 @@ fn arg_epoch<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<u
 
 /// 在宿主状态上取 `epoch` 代的布局快照并计算结果。没有提供者时 `f` 收到 `None`。
 /// 布局失败时记一条脚本错误（每次失败只记一次），退回近似几何。
+///
+/// 「任务」以宿主每次调用重设的墙钟截止时刻区分（每个宿主调用就是一次脚本任务）；同一任务里
+/// 排版次数到 `ScriptConfig::max_sync_layouts` 后沿用最近一次布局，并记一条错误。排完一次后
+/// 立即复查墙钟：排版是不经 QuickJS 轮询点的原生代码，超时要在这里就让会话作废。
 fn with_layout<R>(
     inner: &mut super::HostInner,
+    guard: &super::Guard,
     cache: &RefCell<LayoutCache>,
     epoch: u64,
     f: impl FnOnce(Option<&LayoutSnapshot>, &ScriptDom) -> R,
@@ -72,13 +80,23 @@ fn with_layout<R>(
     let Some(provider) = provider else {
         return f(None, &inner.dom);
     };
+    let max = inner.config.max_sync_layouts;
     let mut cache = cache.borrow_mut();
     let had_error = cache.last_error.is_some();
-    cache.refresh(epoch, provider.as_ref(), &inner.dom);
-    if !had_error {
-        if let Some(err) = cache.last_error.clone() {
-            inner.push_error(format!("同步布局失败，几何退回近似值：{err}"));
+    let outcome = cache.refresh(epoch, guard.deadline.get(), max, provider.as_ref(), &inner.dom);
+    match outcome {
+        Refresh::Laid => {
+            guard.expired();
+            if !had_error {
+                if let Some(err) = cache.last_error.clone() {
+                    inner.push_error(format!("同步布局失败，几何退回近似值：{err}"));
+                }
+            }
         }
+        Refresh::Capped(true) => inner.push_error(format!(
+            "同一脚本任务里同步布局超过 {max} 次，此后的几何读取沿用最近一次布局"
+        )),
+        Refresh::Capped(false) | Refresh::Reused => {}
     }
     f(cache.current(), &inner.dom)
 }
@@ -94,7 +112,7 @@ fn native_layout_geometry_json<'js>(
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
     let reply = with_node(ctx, sh, h, |inner, id| {
-        with_layout(inner, cache, epoch, |snapshot, dom| match snapshot {
+        with_layout(inner, &sh.guard, cache, epoch, |snapshot, dom| match snapshot {
             Some(s) => geometry_from_snapshot(s, dom, id),
             None => approximate_geometry(dom, id),
         })
@@ -102,7 +120,8 @@ fn native_layout_geometry_json<'js>(
     json_value(ctx, &reply, "{}")
 }
 
-/// `getComputedStyleJson(handle, epoch)`：简化级联打底、引擎已解析值覆盖。
+/// `getComputedStyleJson(handle, epoch)`：`{values, longhands}`。简化级联（简写已展开）打底、
+/// 引擎已解析值覆盖，简写由长属性序列化（见 [`crate::shorthand`]）。
 fn native_computed_style_json<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
@@ -112,11 +131,11 @@ fn native_computed_style_json<'js>(
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
     let map = with_node(ctx, sh, h, |inner, id| {
-        with_layout(inner, cache, epoch, |snapshot, dom| {
+        with_layout(inner, &sh.guard, cache, epoch, |snapshot, dom| {
             computed_style_from_snapshot(snapshot, dom, id)
         })
     })?;
-    json_value(ctx, &map, "{}")
+    json_value(ctx, &map, "{\"values\":{},\"longhands\":[]}")
 }
 
 /// 兼容旧调用方的 `getRectJson(handle, epoch)`：只回 border box（DOMRect 形状）。
@@ -129,7 +148,7 @@ fn native_rect_json<'js>(
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
     let r = with_node(ctx, sh, h, |inner, id: NodeId| {
-        with_layout(inner, cache, epoch, |snapshot, dom| match snapshot {
+        with_layout(inner, &sh.guard, cache, epoch, |snapshot, dom| match snapshot {
             Some(s) => geometry_from_snapshot(s, dom, id).rect,
             None => approximate_geometry(dom, id).rect,
         })
@@ -153,7 +172,7 @@ fn native_viewport_json<'js>(
 ) -> JsResult<Value<'js>> {
     let epoch = arg_epoch(ctx, args, 0)?;
     let viewport = with_inner(ctx, sh, |inner| {
-        with_layout(inner, cache, epoch, |snapshot, _| {
+        with_layout(inner, &sh.guard, cache, epoch, |snapshot, _| {
             snapshot.map_or([360.0, 640.0], |s| s.viewport)
         })
     })?;
@@ -196,4 +215,40 @@ fn native_parse_html_document<'js>(
         }
         Ok(doc)
     })
+}
+
+/// `templateContent(handle)`：`<template>` 的模板内容片段句柄（独立的 `DocumentFragment`，
+/// 不是模板的子节点，见 `node_state.rs`）；不是模板时返回 -1。
+fn native_template_content<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let h = arg_node(ctx, args, 0)?;
+    let r = with_node(ctx, sh, h, |inner, id| {
+        let dom = &mut inner.dom;
+        dom.template_content(id).map(|c| c.map(|c| dom.handle_of(c)))
+    })?;
+    match r {
+        Ok(Some(handle)) => Ok(handle_value(ctx, handle)),
+        Ok(None) => Ok(Value::new_number(ctx.clone(), -1.0)),
+        Err(e) => dom_error_to_js(ctx, &e),
+    }
+}
+
+/// `setScrollOffset(handle, x, y)`：记录元素的滚动偏移（垫片已按可滚动范围夹取）。之后
+/// 序列化的排版快照带上偏移，引擎据此平移被滚动的内容（`fl_engine` 的 `scroll_offset.rs`）。
+/// 垫片随后把布局置脏，下一次几何读取看到滚动后的位置。
+fn native_set_scroll_offset<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let h = arg_node(ctx, args, 0)?;
+    let x = arg_num(ctx, args, 1)?;
+    let y = arg_num(ctx, args, 2)?;
+    with_node(ctx, sh, h, |inner, id| inner.dom.set_scroll_offset(id, [x, y]))?;
+    Ok(Value::new_undefined(ctx.clone()))
 }

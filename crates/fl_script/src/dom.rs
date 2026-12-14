@@ -225,7 +225,7 @@ impl DomLimits {
 }
 
 /// 一个节点自身占用的字符串字节数与属性条数（不含子节点）。
-fn kind_cost(kind: &NodeKind) -> (usize, usize) {
+pub(crate) fn kind_cost(kind: &NodeKind) -> (usize, usize) {
     match kind {
         NodeKind::Element { tag, attrs } => (tag.len() + attrs.byte_len(), attrs.len()),
         NodeKind::Text(s) | NodeKind::Comment(s) => (s.len(), 0),
@@ -254,6 +254,10 @@ pub struct ScriptDom {
     generations: Vec<u32>,
     /// 代际用完、永不复用的槽位个数。
     retired: usize,
+    /// `<template>` → 它的模板内容片段（不是子节点，见 `node_state.rs`）。
+    pub(crate) template_contents: BTreeMap<NodeId, NodeId>,
+    /// 滚动容器 → 脚本写入的滚动偏移 `(x, y)`（见 `node_state.rs`）。
+    pub(crate) scroll_offsets: BTreeMap<NodeId, [f64; 2]>,
 }
 
 impl ScriptDom {
@@ -464,7 +468,9 @@ impl ScriptDom {
                 true
             })?;
         }
-        self.check_room(nodes, bytes, attrs)?;
+        // 模板内容不是子节点，单独核算（片段里的模板都在要导入的子树中）。
+        let (tn, tb, ta) = Self::template_contents_cost(&frag)?;
+        self.check_room(nodes + tn, bytes + tb, attrs + ta)?;
         let mut imported = Vec::with_capacity(source_ids.len());
         for src_id in source_ids {
             imported.push(self.import_subtree(&frag, src_id)?);
@@ -472,13 +478,22 @@ impl ScriptDom {
         Ok(imported)
     }
 
-    fn import_subtree(&mut self, other: &ScriptDom, src_root: NodeId) -> Result<NodeId, DomError> {
+    /// 从另一棵 Arena 导入子树（连同子树里模板元素的模板内容）。
+    pub(crate) fn import_subtree(
+        &mut self,
+        other: &ScriptDom,
+        src_root: NodeId,
+    ) -> Result<NodeId, DomError> {
         let new_root = self.alloc(other.nodes[src_root].kind.clone())?;
         let mut stack = vec![(src_root, new_root)];
+        let mut templates: Vec<(NodeId, NodeId)> = Vec::new();
         let mut poll = Poller::new();
         while let Some((src, dst)) = stack.pop() {
             if poll.tick() {
                 return Err(DomError::Interrupted);
+            }
+            if other.template_contents.contains_key(&src) {
+                templates.push((src, dst));
             }
             for &c in &other.nodes[src].children {
                 let new_c = self.alloc(other.nodes[c].kind.clone())?;
@@ -487,6 +502,7 @@ impl ScriptDom {
                 stack.push((c, new_c));
             }
         }
+        self.import_template_contents(other, &templates)?;
         Ok(new_root)
     }
 
@@ -546,8 +562,13 @@ impl ScriptDom {
             }
             ids.push(id);
             stack.extend(self.nodes[id].children.iter().copied());
+            // 模板内容随模板一起回收（片段本身已暴露给脚本时整棵保留）。
+            if let Some(&content) = self.template_contents.get(&id) {
+                stack.push(content);
+            }
         }
         for id in ids {
+            self.forget_node_state(id);
             let (bytes, attrs) = kind_cost(&self.nodes[id].kind);
             // 记账与 Arena 内容一致（父子关系无环、每个存活节点只计一次），不会下溢；
             // 万一失配也只饱和到 0，不 panic。
@@ -773,6 +794,7 @@ impl ScriptDom {
     pub fn detach(&mut self, child: NodeId) {
         if let Some(old_parent) = self.nodes.get_mut(child).and_then(|n| n.parent.take()) {
             self.nodes[old_parent].children.retain(|&c| c != child);
+            self.forget_scroll_offsets(child);
         }
     }
 
@@ -981,10 +1003,14 @@ impl ScriptDom {
         let root = self.alloc(self.nodes[id].kind.clone())?;
         if deep {
             let mut stack = vec![(id, root)];
+            let mut templates: Vec<(NodeId, NodeId)> = Vec::new();
             let mut poll = Poller::new();
             while let Some((src, dst)) = stack.pop() {
                 if poll.tick() {
                     return Err(DomError::Interrupted);
+                }
+                if self.template_contents.contains_key(&src) {
+                    templates.push((src, dst));
                 }
                 let children = self.nodes[src].children.clone();
                 for c in children {
@@ -994,6 +1020,8 @@ impl ScriptDom {
                     stack.push((c, cc));
                 }
             }
+            // HTML 模板的克隆步骤：深克隆时模板内容也复制一份。
+            self.clone_template_contents(&templates)?;
         }
         Ok(root)
     }
@@ -1074,6 +1102,9 @@ impl ScriptDom {
             nodes += 1;
             bytes += kind_cost(&self.nodes[id].kind).0;
             stack.extend(self.nodes[id].children.iter().copied());
+            if let Some(&content) = self.template_contents.get(&id) {
+                stack.push(content);
+            }
         }
         (nodes, bytes)
     }
@@ -1090,6 +1121,11 @@ impl ScriptDom {
             ));
         }
         let context_tag = self.tag_name(id).unwrap_or("div").to_owned();
+        // 模板元素的 innerHTML 写入它的模板内容（HTML §4.12.3），解析上下文仍是 template。
+        let id = match self.template_content(id)? {
+            Some(content) => content,
+            None => id,
+        };
         // 解析途中就按剩余深度截停（恶意输入如 `'<div>'.repeat(1e5)` 不会先完整解析再报错）。
         let max_height = if self.limits.max_depth == usize::MAX {
             usize::MAX
@@ -1134,8 +1170,9 @@ impl ScriptDom {
 
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut out = String::new();
-        if let Some(node) = self.nodes.get(id) {
-            for &c in &node.children {
+        // 模板元素序列化它的模板内容（HTML 片段序列化算法）。
+        if let Some(children) = self.serialization_children_of(id) {
+            for &c in children {
                 self.serialize_node(c, &mut out);
             }
         }
@@ -1148,18 +1185,24 @@ impl ScriptDom {
         out
     }
 
-    /// 序列化完整文档 HTML（带 `<!DOCTYPE html>`）。
+    /// 序列化完整文档 HTML（带 `<!DOCTYPE html>`），即交给排版引擎的排版快照：连入文档、
+    /// 滚动偏移非零的元素带保留属性 [`crate::node_state::SCROLL_OFFSET_ATTR`]（脚本可见的
+    /// `innerHTML` / `outerHTML` 不带）。
     pub fn serialize_document(&self) -> String {
         let mut out = String::from("<!DOCTYPE html>");
         for &c in &self.nodes[self.document].children {
-            self.serialize_node(c, &mut out);
+            self.serialize_node_with(c, &mut out, true);
         }
         out
     }
 
-    /// 显式栈序列化（不递归），深嵌套文档不会耗尽调用栈。每 1024 步询问一次中断检查，
-    /// 被中断时停止（输出不完整，调用方随即因会话作废而丢弃）。
     fn serialize_node(&self, root: NodeId, out: &mut String) {
+        self.serialize_node_with(root, out, false);
+    }
+
+    /// 显式栈序列化（不递归），深嵌套文档不会耗尽调用栈。每 1024 步询问一次中断检查，
+    /// 被中断时停止（输出不完整，调用方随即因会话作废而丢弃）。`snapshot` 时附带滚动偏移属性。
+    fn serialize_node_with(&self, root: NodeId, out: &mut String, snapshot: bool) {
         enum Step {
             Open(NodeId),
             Close(NodeId),
@@ -1214,10 +1257,20 @@ impl ScriptDom {
                         escape_html_attr(v, out);
                         out.push('"');
                     }
+                    if snapshot {
+                        if let Some(offset) = self.scroll_offset_attr(id) {
+                            out.push(' ');
+                            out.push_str(crate::node_state::SCROLL_OFFSET_ATTR);
+                            out.push_str("=\"");
+                            out.push_str(&offset);
+                            out.push('"');
+                        }
+                    }
                     out.push('>');
                     if !is_void_element(tag) {
                         stack.push(Step::Close(id));
-                        stack.extend(node.children.iter().rev().map(|&c| Step::Open(c)));
+                        let children = self.serialization_children_of(id).unwrap_or(&[]);
+                        stack.extend(children.iter().rev().map(|&c| Step::Open(c)));
                     }
                 }
             }
@@ -1409,7 +1462,17 @@ impl ScriptDom {
     pub fn computed_style_map(&self, id: NodeId) -> BTreeMap<String, String> {
         let rules = self.compiled_stylesheet_rules();
         let mut cx = MatchContext::new();
-        self.computed_style_with(id, &rules, &mut cx)
+        self.computed_style_with(id, &rules, &mut cx, false)
+    }
+
+    /// 同一级联，但简写按层叠顺序展开成长属性、补齐初始值（见 [`crate::shorthand`]），
+    /// 供 `getComputedStyle` 读长属性与序列化简写。表里不含简写本身；`currentcolor` 尚未解析。
+    pub fn computed_longhand_map(&self, id: NodeId) -> BTreeMap<String, String> {
+        let rules = self.compiled_stylesheet_rules();
+        let mut cx = MatchContext::new();
+        let mut map = self.computed_style_with(id, &rules, &mut cx, true);
+        crate::shorthand::add_initial_longhands(&mut map);
+        map
     }
 
     /// 节点是否「被渲染」：已连入文档，且自身与祖先元素都不是 `display: none`
@@ -1423,7 +1486,7 @@ impl ScriptDom {
         let mut cur = Some(id);
         while let Some(nid) = cur {
             if self.tag_name(nid).is_some() {
-                let cs = self.computed_style_with(nid, &rules, &mut cx);
+                let cs = self.computed_style_with(nid, &rules, &mut cx, false);
                 if cs.get("display").map(String::as_str) == Some("none") {
                     return false;
                 }
@@ -1441,6 +1504,7 @@ impl ScriptDom {
         id: NodeId,
         rules: &[CompiledRule],
         cx: &mut MatchContext,
+        expand_shorthands: bool,
     ) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
         let tag = self.tag_name(id).unwrap_or("");
@@ -1479,7 +1543,11 @@ impl ScriptDom {
         }
         cascade.sort_by_key(|a| (a.0, a.1, a.2));
         for (_, _, _, k, v) in cascade {
-            map.insert(k, v);
+            if expand_shorthands {
+                crate::shorthand::apply_declaration(&mut map, &k, &v);
+            } else {
+                map.insert(k, v);
+            }
         }
         map
     }
@@ -1761,6 +1829,8 @@ struct ArenaSink {
     depths: RefCell<Vec<usize>>,
     limits: SinkLimits,
     status: Rc<SinkStatus>,
+    /// `<template>` → 模板内容片段（解析器把模板里的标记放进片段，不挂在模板下）。
+    template_contents: RefCell<BTreeMap<NodeId, NodeId>>,
 }
 
 impl ArenaSink {
@@ -1777,6 +1847,7 @@ impl ArenaSink {
             depths: RefCell::new(vec![0]),
             limits,
             status,
+            template_contents: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -1896,6 +1967,8 @@ impl TreeSink for ArenaSink {
             freed: Vec::new(),
             generations: Vec::new(),
             retired: 0,
+            template_contents: self.template_contents.into_inner(),
+            scroll_offsets: BTreeMap::new(),
         };
         dom.recount();
         dom
@@ -2001,8 +2074,20 @@ impl TreeSink for ArenaSink {
     ) {
     }
 
+    /// 模板内容是独立的文档片段（HTML §4.12.3），首次需要时为该模板建一个。超限后的虚拟句柄
+    /// 原样返回（此后的树操作全部忽略）。
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
-        *target
+        if let Some(&frag) = self.template_contents.borrow().get(target) {
+            return frag;
+        }
+        if *target >= self.nodes.borrow().len() {
+            return *target;
+        }
+        let frag = self.alloc(NodeKind::DocumentFragment, None);
+        if frag < self.nodes.borrow().len() {
+            self.template_contents.borrow_mut().insert(*target, frag);
+        }
+        frag
     }
 
     fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {

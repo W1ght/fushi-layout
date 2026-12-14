@@ -211,6 +211,10 @@ pub struct ScriptConfig {
     /// `scroll*` / `getComputedStyle` 读引擎的真实排版结果（DOM 变过才重排），见
     /// [`crate::layout_bridge`]；`None` 时退回近似几何与简化级联。
     pub layout_provider: Option<Arc<dyn crate::layout_bridge::LayoutProvider>>,
+    /// 同一次宿主调用（一个脚本任务）里同步布局真正排版的次数上限。排版是不经 QuickJS 轮询点的
+    /// 原生代码，「改一次读一次」的循环每次都要整页重排；到上限后几何读取沿用最近一次布局并记一条
+    /// 错误，结果仍然确定（与墙钟无关），墙钟预算也不会耗在反复重排上。
+    pub max_sync_layouts: usize,
 }
 
 impl Default for ScriptConfig {
@@ -239,6 +243,7 @@ impl Default for ScriptConfig {
             settle_max_scripts: 256,
             random_seed: 0x5eed_f1a5,
             layout_provider: None,
+            max_sync_layouts: 64,
         }
     }
 }

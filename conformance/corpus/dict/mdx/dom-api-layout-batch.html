@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：对照词表的等高列。脚本按常见的两种写法读写几何：
+  1. 先批量改样式、再批量读高度（读之间不改 DOM，同步布局只需一次）；
+  2. 「改一个读一个」：逐行设宽度后立刻读 offsetHeight（每次读取前布局都已变脏）。
+  两种写法的读数都必须是最新的布局结果，最后把各列补成同高，并把读数写进页脚。游离节点上的
+  改动不影响版面，读取时不需要重排。点击「加词」后在一列追加内容，脚本重新对齐。
+-->
+<title>MDX entry: balanced columns</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px }
+.cols { display: flex; align-items: flex-start; gap: 6px }
+.col { width: 90px; background: #eef2f6; padding: 2px 4px }
+.col h5 { margin: 0; font-size: 12px; color: #1d4e89 }
+.bars div { height: 6px; margin: 2px 0; background: #3a6ea5 }
+#foot { margin-top: 6px; font-size: 12px; color: #5a6470 }
+#add { display: block; margin-top: 6px; width: 60px; height: 20px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<div class="cols" id="cols">
+  <div class="col"><h5>EN</h5>light, bright, clear</div>
+  <div class="col"><h5>DE</h5>hell, licht</div>
+  <div class="col"><h5>FR</h5>clair, lumineux, vif, brillant</div>
+</div>
+<div class="bars" id="bars"><div></div><div></div><div></div></div>
+<div id="foot"></div>
+<button id="add" type="button"></button>
+<script>
+(function () {
+  var cols = document.getElementById('cols').children;
+  var bars = document.getElementById('bars').children;
+  function balance() {
+    var i;
+    // 游离子树上的改动：不连入文档，不影响布局。
+    var scratch = document.createElement('div');
+    scratch.className = 'col';
+    scratch.textContent = 'scratch';
+    // 写法 1：先批量写，再批量读。
+    for (i = 0; i < cols.length; i++) cols[i].style.minHeight = '';
+    var heights = [];
+    for (i = 0; i < cols.length; i++) heights.push(cols[i].offsetHeight);
+    var max = Math.max.apply(null, heights);
+    for (i = 0; i < cols.length; i++) cols[i].style.minHeight = (max - 4) + 'px';
+    // 写法 2：改一个读一个。
+    var widths = [];
+    for (i = 0; i < bars.length; i++) {
+      bars[i].style.width = (heights[i] * 2) + 'px';
+      widths.push(bars[i].offsetWidth + '/' + cols[i].offsetHeight);
+    }
+    document.getElementById('foot').textContent =
+      'heights ' + heights.join(' ') + '; bars ' + widths.join(' ');
+  }
+  balance();
+  document.getElementById('add').addEventListener('click', function () {
+    cols[1].appendChild(document.createTextNode(', klar, deutlich, hell'));
+    balance();
+  });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#add" }
+]
+</script>
+</body>
+</html>
