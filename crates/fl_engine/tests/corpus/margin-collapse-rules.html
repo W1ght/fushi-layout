@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>外边距折叠的各条规则：负外边距、父子首末折叠、min-height 为零的空块穿透、flow-root 阻断、清除间隙（CSS 2.1 §8.3.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+div { background: rgba(0,0,0,0.05); }
+.a { margin: 20px 0 -8px; height: 10px; } .b { margin: -4px 0 12px; height: 10px; }
+.parent { margin-top: 6px; } .child { margin-top: 18px; height: 6px; }
+.empty { margin: 14px 0 -6px; min-height: 0; } .root { display: flow-root; margin: 8px 0; }
+.last { margin-bottom: 25px; height: 4px; } .fl { float: left; width: 30px; height: 50px; }
+.clr { clear: both; margin-top: 10px; height: 4px; }
+</style>
+</head>
+<body>
+<div class="a"></div><div class="b"></div>
+<div class="parent"><div class="child"></div></div>
+<div class="empty"></div><div class="empty"><div class="empty"></div></div>
+<div class="root"><div class="child"></div><div class="last"></div></div>
+<div><div class="last"></div></div><div style="height:3px"></div>
+<div><div class="fl"></div><div class="clr"></div></div>
+</body>
+</html>

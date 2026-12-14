@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>浮动属于整个块格式化上下文：伸出父块后仍让后续段落的行盒逐行避让（CSS 2.1 §9.5）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+.f { float: left; width: 60px; height: 70px; margin: 0 8px 4px 0; background: #9ab; }
+.r { float: right; width: 48px; height: 40px; margin-left: 6px; background: #db9; }
+p { margin: 0 0 6px; line-height: 20px; }
+</style>
+</head>
+<body>
+<div><p><span class="f"></span>Lanterns swayed above the quiet harbor while the ferry waited.</p>
+<p>Gulls circled the pier, calling over nets left to dry in the late sun.</p>
+<p><span class="r"></span>A bell rang twice from the hill, and the market stalls began to close one by one.</p>
+<p>By dusk the street smelled of bread and rain.</p></div>
+</body>
+</html>

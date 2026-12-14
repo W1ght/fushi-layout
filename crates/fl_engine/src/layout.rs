@@ -41,6 +41,8 @@ use crate::ruby::{
 mod emphasis;
 #[path = "floats.rs"]
 mod floats;
+#[path = "shapes.rs"]
+mod shapes;
 #[path = "grid.rs"]
 mod grid;
 #[path = "marker.rs"]
@@ -270,6 +272,13 @@ struct LayoutContext<'a> {
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     display_items: PaintRuns,
     tracks: column_layout::Tracks,
+    /// 当前块格式化上下文的浮动排除区（见 floats.rs）。
+    exclusions: floats::ExclusionSpace,
+    /// 断行期间第 i 行的可用区间（浮动逐行排除区）；只在断行调用前后短暂存在，
+    /// 断行代码经 [`Self::line_width_at`] 读取。
+    line_slots: Option<Vec<floats::LineSlot>>,
+    /// 有浮动时块流重排的本盒外边距预估与已重排次数（由重排方设置，块流入口取走）。
+    flow_guess: Option<(f64, u8)>,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -523,6 +532,9 @@ pub(crate) fn layout_scene(
             enabled: styles.values().any(|s| s.columns.sequential()),
             ..Default::default()
         },
+        exclusions: floats::ExclusionSpace::default(),
+        line_slots: None,
+        flow_guess: None,
     };
 
     // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
@@ -1177,20 +1189,28 @@ impl<'a> LayoutContext<'a> {
         containing_width: f64,
         is_bfc_root: bool,
     ) -> BlockResult {
-        if !is_bfc_root {
-            return self.layout_block_box(id, avail_x, avail_y, containing_width, false);
+        // 建立新块格式化上下文的盒子使用自己的浮动排除区，外层浮动不进入、内部浮动不外泄。
+        let outer_space = (is_bfc_root || self.establishes_independent_fc(id))
+            .then(|| std::mem::take(&mut self.exclusions));
+        let result = if !is_bfc_root {
+            self.layout_block_box(id, avail_x, avail_y, containing_width, false)
+        } else {
+            // 独立格式化上下文（浮动、弹性项目、原子行内盒等）内部的注解空白自成一体，
+            // 排完后恢复外层兄弟之间正在传递的值。
+            let saved_annot = (
+                std::mem::take(&mut self.horizontal_annotation_space),
+                std::mem::take(&mut self.horizontal_annotation_end),
+            );
+            let result = self.layout_block_box(id, avail_x, avail_y, containing_width, true);
+            (
+                self.horizontal_annotation_space,
+                self.horizontal_annotation_end,
+            ) = saved_annot;
+            result
+        };
+        if let Some(space) = outer_space {
+            self.exclusions = space;
         }
-        // 独立格式化上下文（浮动、弹性项目、原子行内盒等）内部的注解空白自成一体，
-        // 排完后恢复外层兄弟之间正在传递的值。
-        let saved_annot = (
-            std::mem::take(&mut self.horizontal_annotation_space),
-            std::mem::take(&mut self.horizontal_annotation_end),
-        );
-        let result = self.layout_block_box(id, avail_x, avail_y, containing_width, true);
-        (
-            self.horizontal_annotation_space,
-            self.horizontal_annotation_end,
-        ) = saved_annot;
         result
     }
 
@@ -1321,7 +1341,17 @@ impl<'a> LayoutContext<'a> {
                 .resolve_length_raw(style.height, self.containing_block_definite_height(id))
                 .map(|v| Self::to_content_size(v, vp, style.box_sizing)),
         };
-        let has_min_h = !matches!(style.min_height, MinSize::Auto);
+        // CSS 2.1 §8.3.1：只有解析为正值的 min-height 才使盒子不能穿透、末子外边距不与本盒折叠；
+        // `min-height: 0` 与不确定百分比都等同 auto。
+        let has_min_h = self
+            .resolve_min_size_content(
+                style.min_height,
+                self.containing_block_definite_height(id),
+                vp,
+                style.box_sizing,
+                None,
+            )
+            .is_some_and(|m| m > 0.);
         let no_top_edge = pt == 0.0 && bt == 0.0;
         let no_bottom_edge = pb == 0.0 && bb == 0.0;
         // CSS Multi-column Layout 1 §2：即使只容得下一栏，内外边距也不穿过列盒折叠。
@@ -1331,9 +1361,13 @@ impl<'a> LayoutContext<'a> {
             use crate::style::Overflow;
             matches!(v, Overflow::Auto | Overflow::Hidden | Overflow::Scroll)
         });
-        let has_top_barrier = is_bfc_root || multicol || scroll_container || !no_top_edge;
+        // 建立独立格式化上下文的流内块（`display: flow-root` 等）与子盒之间不折叠外边距。
+        let independent = self.establishes_independent_fc(id);
+        let has_top_barrier =
+            is_bfc_root || independent || multicol || scroll_container || !no_top_edge;
         // 末子元素下外边距只在本盒 `height: auto`（且无 min-height 撑高）时与本盒下外边距折叠。
         let has_bottom_barrier = is_bfc_root
+            || independent
             || multicol
             || scroll_container
             || !no_bottom_edge
@@ -1482,6 +1516,7 @@ impl<'a> LayoutContext<'a> {
             }
         }
         let collapsed_through = !is_bfc_root
+            && !independent
             && !multicol
             && !scroll_container
             && !is_button
@@ -1684,6 +1719,7 @@ impl<'a> LayoutContext<'a> {
 
             if !rest_children.is_empty() {
                 let saved_dl_len = self.display_items.len();
+                let saved_floats = self.exclusions.len();
                 let slot_y = temp_origin_y + slot_rel_y;
                 let has_block = rest_children.iter().any(|&c| self.is_block_level(c));
                 if has_block {
@@ -1711,6 +1747,7 @@ impl<'a> LayoutContext<'a> {
                 }
                 self.tracks.rollback(saved_dl_len);
                 self.display_items.truncate(saved_dl_len);
+                self.exclusions.truncate(saved_floats);
                 placed_nodes.extend(rest_children);
             }
         }
@@ -1780,7 +1817,15 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 块格式化上下文：依次排版流内条目并按 CSS 2.1 §8.3.1 折叠外边距
-    /// （相邻兄弟、父与首/末子、空块穿透）。
+    /// （相邻兄弟、父与首/末子、空块穿透），并按 CSS 2.1 §9.5 放置浮动、处理 `clear`
+    /// 与新格式化上下文的浮动避让（排除区见 floats.rs）。
+    ///
+    /// 坐标一致性：外边距折叠的结果要等内容排完才知道，所以内容先排在临时原点、事后平移。
+    /// BFC 里没有浮动时平移不影响结果；有浮动时，行盒与浮动必须在同一坐标下求交，于是
+    /// - 本盒按预估的外边距把内容排在最终位置附近；首个内容落定后本盒的折叠外边距与预估不同、
+    ///   且本盒之前已有的浮动会与平移后的内容相交时，按实际值重排本盒（Blink 在 BFC 块向偏移
+    ///   解析后重新排版的对应做法）；
+    /// - 每个条目按预期的折叠结果排版，事后平移量非零且会与此前的浮动错位时，在最终位置重排。
     #[allow(clippy::too_many_arguments)]
     fn layout_block_children(
         &mut self,
@@ -1796,8 +1841,21 @@ impl<'a> LayoutContext<'a> {
         has_bottom_barrier: bool,
         is_bfc_root: bool,
     ) -> FlowResult {
+        let (flow_guess, restarts) = self.flow_guess.take().unwrap_or((0., 0));
+        let outer_floats = self.exclusions.len();
+        let entry_checkpoint = self.flow_checkpoint();
+        let self_top = MarginStrut::from_margin(self_mt);
+        let self_bottom = MarginStrut::from_margin(self_mb);
+        // 本盒外边距的预估。BFC 根不带外边距；之前没有浮动时沿用 0（事后平移不影响结果）。
+        let guess = if is_bfc_root || outer_floats == 0 {
+            0.
+        } else if restarts > 0 {
+            flow_guess
+        } else {
+            self_mt
+        };
         // 先在临时原点排版，最后再整体平移到本盒最终的内容区顶边。
-        let temp_origin_y = avail_y + top_inset;
+        let temp_origin_y = avail_y + guess + top_inset;
         let mut strut = MarginStrut::default();
         let mut top_strut = MarginStrut::default();
         let mut leading = true;
@@ -1805,8 +1863,9 @@ impl<'a> LayoutContext<'a> {
         let mut first_baseline_rel: Option<f64> = None;
         let mut last_baseline_rel: Option<f64> = None;
         let mut placed_nodes: Vec<NodeId> = Vec::new();
+        // 最后放下的是带清除间隙的穿透空块：它的外边距不再与本盒的下外边距折叠（CSS 2.1 §8.3.1）。
+        let mut cleared_through_last = false;
 
-        let mut floats = floats::Floats::default();
         let mut entries = self.flow_entries(children);
         let mut pending_marker = self.inside_marker_width(container_id);
         if pending_marker.is_some() && !matches!(entries.first(), Some(FlowEntry::Anonymous(_))) {
@@ -1815,78 +1874,87 @@ impl<'a> LayoutContext<'a> {
 
         for entry in entries {
             let (mut child_x, mut child_width) = (content_x, content_width);
+            // 清除间隙或浮动避让把边框盒顶固定在的位置（相对临时原点）。此时上方的外边距
+            // 不再与该子盒折叠。
+            let mut forced_rel: Option<f64> = None;
+            let child_mt = match &entry {
+                FlowEntry::Block(child) => self.style(*child).margin[0],
+                FlowEntry::Anonymous(_) => 0.0,
+            };
+            let collapses_with_self = leading && !has_top_barrier;
             if let FlowEntry::Block(child) = entry {
-                let style = self.style(child);
-                if style.float != FloatSide::None {
+                let (float, clear) = {
+                    let style = self.style(child);
+                    (style.float, style.clear)
+                };
+                if float != FloatSide::None {
                     // 浮动脱离普通流；保留在平移列表中，跟随容器最终的外边距折叠结果。
-                    let y = if leading && !has_top_barrier {
+                    let y = if collapses_with_self {
                         0.
                     } else {
                         cursor + strut.value()
                     };
-                    self.place_float(
-                        child,
-                        &mut floats,
-                        (content_x, temp_origin_y),
-                        content_width,
-                        y,
-                    );
+                    self.place_float(child, content_x, content_width, temp_origin_y + y);
                     placed_nodes.push(child);
                     continue;
                 }
-                if let Some(bottom) = floats.clearance(style.clear) {
-                    let mt = style.margin[0];
-                    if cursor + strut.joined(MarginStrut::from_margin(mt)).value() < bottom {
-                        cursor = bottom - mt;
-                        strut = MarginStrut::default();
-                        leading = false;
+                let child_strut = MarginStrut::from_margin(child_mt);
+                // 子盒边框盒顶的假设位置（不考虑清除）。与本盒外边距折叠时，本盒内容顶还会随
+                // 该子盒的外边距移动：本盒内已放的浮动随本盒一起移动，之前已有的浮动不动。
+                let (hyp_outer, hyp_inner, hyp_rel, shift) = if collapses_with_self {
+                    let settled = self_top.joined(strut).value();
+                    let with_child = self_top.joined(strut).joined(child_strut).value();
+                    (
+                        temp_origin_y - guess + with_child,
+                        temp_origin_y,
+                        with_child - settled,
+                        settled - guess,
+                    )
+                } else {
+                    let y = cursor + strut.joined(child_strut).value();
+                    (temp_origin_y + y, temp_origin_y + y, y, 0.)
+                };
+                // CSS 2.1 §9.5.2：假设位置高于被清除浮动的底边时产生清除间隙，边框盒顶
+                // 放在那些浮动外边距盒的最低底边。
+                let n = self.exclusions.len();
+                let clear_outer = self
+                    .exclusions
+                    .clearance_in(clear, 0..outer_floats)
+                    .filter(|&c| c > hyp_outer + FLOW_EPS);
+                let clear_inner = self
+                    .exclusions
+                    .clearance_in(clear, outer_floats..n)
+                    .filter(|&c| c > hyp_inner + FLOW_EPS);
+                if clear_outer.is_some() || clear_inner.is_some() {
+                    let mut rel = hyp_rel;
+                    if let Some(c) = clear_outer {
+                        rel = rel.max(c - temp_origin_y - shift);
                     }
+                    if let Some(c) = clear_inner {
+                        rel = rel.max(c - temp_origin_y);
+                    }
+                    forced_rel = Some(rel);
                 }
                 // CSS 2.1 §9.5：建立独立格式化上下文的普通流块，其边框盒不能与浮动的外边距盒重叠。
-                // 定宽项目放不下时下移至可容纳该宽度的浮动底边，自动宽度则利用当前的剩余空间。
-                if matches!(style.display, Display::Flex | Display::InlineFlex)
-                    || style.grid.active
-                    || style.flow_root
-                    || style.overflow_scroll_or_clip
-                    || style.columns.active()
-                {
-                    let [mt, mr, _, ml] = style.margin;
-                    let y = if leading && !has_top_barrier {
-                        0.
-                    } else {
-                        cursor + strut.joined(MarginStrut::from_margin(mt)).value()
+                if self.establishes_independent_fc(child) && !self.exclusions.is_empty() {
+                    let frame = if outer_floats > 0 { shift } else { 0. };
+                    let top = match forced_rel {
+                        Some(r) => temp_origin_y + r + frame,
+                        None if outer_floats > 0 => hyp_outer,
+                        None => hyp_inner,
                     };
-                    let hp = style.padding[1]
-                        + style.padding[3]
-                        + style.border_width[1]
-                        + style.border_width[3];
-                    let fixed = self.resolve_length_raw(style.width, Some(content_width));
-                    let required = Self::to_content_size(fixed.unwrap_or(0.), hp, style.box_sizing);
-                    let border_width =
-                        self.clamp_content_width(required, style, content_width, hp) + hp;
-                    let (top, left, right) =
-                        floats.band(y, content_width, border_width.max(1. / 64.));
-                    if top > y {
-                        cursor = top - mt;
-                        strut = MarginStrut::default();
-                        leading = false;
-                    }
-                    // 正的相邻外边距可以与浮动占据的区域重叠，百分比宽度仍相对原包含块。
-                    let inset_left = (left - ml.max(0.)).max(0.);
-                    let inset_right = (content_width - right - mr.max(0.)).max(0.);
-                    child_x += inset_left;
-                    if fixed.is_none() {
-                        child_width = (content_width - inset_left - inset_right).max(0.);
+                    let (x, width, pushed) =
+                        self.place_beside_floats(child, content_x, content_width, top);
+                    child_x = x;
+                    child_width = width;
+                    if let Some(t) = pushed {
+                        forced_rel = Some(t - temp_origin_y - frame);
                     }
                 }
             }
             // 前一兄弟留下的块轴结束侧空白加上二者之间的折叠外边距，供本条目自身的首行
             // 吸收上侧注解溢出。首个条目没有前一兄弟，外层兄弟的空白也不下传到这里；
             // 独立格式化上下文同样不借用外部空白。
-            let child_mt = match &entry {
-                FlowEntry::Block(child) => self.style(*child).margin[0],
-                FlowEntry::Anonymous(_) => 0.0,
-            };
             let independent_fc = match &entry {
                 FlowEntry::Block(child) => self.establishes_independent_fc(*child),
                 FlowEntry::Anonymous(_) => false,
@@ -1903,26 +1971,65 @@ impl<'a> LayoutContext<'a> {
             let prev_annot_end = std::mem::take(&mut self.horizontal_annotation_end);
             let anonymous = matches!(entry, FlowEntry::Anonymous(_));
             self.anonymous_after_sibling = anonymous && !leading;
-            let start_guess = temp_origin_y + cursor;
-            let (res, actual_top, nodes) = match entry {
-                FlowEntry::Block(child) => {
-                    let r = self.layout_block(child, child_x, start_guess, child_width, false);
-                    let top = self.box_rects[&child].y;
-                    (r, top, vec![child])
+            // 排版起点：有浮动时按预期的最终位置排（行盒要在那里与浮动求交）；
+            // 没有浮动时沿用临时位置，事后平移。
+            let start_guess = match forced_rel {
+                Some(r) => temp_origin_y + r - child_mt,
+                None if self.exclusions.is_empty() => temp_origin_y + cursor,
+                None if collapses_with_self => temp_origin_y - child_mt,
+                None => {
+                    temp_origin_y + cursor
+                        + strut.joined(MarginStrut::from_margin(child_mt)).value()
+                        - child_mt
                 }
-                FlowEntry::Anonymous(nodes) => {
-                    let marker = pending_marker.take();
-                    let (_, left, right) = floats.band(cursor + strut.value(), content_width, 0.);
-                    let r = self.layout_anonymous_block_with_marker(
-                        container_id,
-                        &nodes,
-                        content_x + left,
-                        start_guess,
-                        (right - left).max(0.),
-                        marker,
-                    );
-                    (r, start_guess, nodes)
-                }
+            };
+            let marker = if anonymous {
+                pending_marker.take()
+            } else {
+                None
+            };
+            let checkpoint = self.flow_checkpoint();
+            let floats_before = self.exclusions.len();
+            let (mut res, mut actual_top) = self.layout_flow_entry(
+                container_id,
+                &entry,
+                child_x,
+                start_guess,
+                child_width,
+                marker,
+            );
+            let mut rel_y = entry_rel_y(
+                forced_rel,
+                collapses_with_self,
+                cursor,
+                strut.joined(res.margin_top),
+            );
+            let dy = temp_origin_y + rel_y - actual_top;
+            if dy.abs() > FLOW_EPS
+                && self
+                    .exclusions
+                    .reaches_below(floats_before, actual_top.min(actual_top + dy))
+            {
+                // 事后平移会让已排的行盒与此前的浮动错位：在最终位置重排一次。
+                self.restore_flow(checkpoint);
+                (res, actual_top) = self.layout_flow_entry(
+                    container_id,
+                    &entry,
+                    child_x,
+                    start_guess + dy,
+                    child_width,
+                    marker,
+                );
+                rel_y = entry_rel_y(
+                    forced_rel,
+                    collapses_with_self,
+                    cursor,
+                    strut.joined(res.margin_top),
+                );
+            }
+            let nodes = match entry {
+                FlowEntry::Block(child) => vec![child],
+                FlowEntry::Anonymous(nodes) => nodes,
             };
 
             // 独立格式化上下文内部的行不向外留下注解空白。空块同样隔断；只含可折叠空白、
@@ -1933,38 +2040,78 @@ impl<'a> LayoutContext<'a> {
                 self.horizontal_annotation_end = prev_annot_end;
             }
             let pending = strut.joined(res.margin_top);
-            let rel_y = if res.collapsed_through {
-                // 穿透块的位置：假设它有下边框时上边框边应在的位置。
-                let y = if leading && !has_top_barrier {
-                    0.0
+            let was_leading = leading;
+            if forced_rel.is_some() {
+                // 清除 / 避让：此前与本盒折叠的外边距仍归本盒，子盒边框盒顶固定在 rel_y。
+                if collapses_with_self {
+                    top_strut = strut;
+                }
+                if res.collapsed_through {
+                    cursor = rel_y;
+                    cleared_through_last = true;
                 } else {
-                    cursor + pending.value()
-                };
-                strut = pending.joined(res.margin_bottom);
-                y
-            } else {
-                let y = if leading && !has_top_barrier {
-                    // 首个非空子盒的上外边距与本盒上外边距相邻，并入本盒向上传递。
-                    top_strut = pending;
-                    0.0
-                } else {
-                    cursor + pending.value()
-                };
-                cursor = y + res.border_height;
+                    cursor = rel_y + res.border_height;
+                    cleared_through_last = false;
+                    first_baseline_rel =
+                        first_baseline_rel.or_else(|| res.first_baseline.map(|b| rel_y + b));
+                    if let Some(b) = res.last_baseline {
+                        last_baseline_rel = Some(rel_y + b);
+                    }
+                }
                 strut = res.margin_bottom;
                 leading = false;
-                first_baseline_rel =
-                    first_baseline_rel.or_else(|| res.first_baseline.map(|b| y + b));
-                if let Some(b) = res.last_baseline {
-                    last_baseline_rel = Some(y + b);
+            } else if res.collapsed_through {
+                // 穿透块的位置：假设它有下边框时上边框边应在的位置。
+                strut = pending.joined(res.margin_bottom);
+            } else {
+                if collapses_with_self {
+                    // 首个非空子盒的上外边距与本盒上外边距相邻，并入本盒向上传递。
+                    top_strut = pending;
                 }
-                y
-            };
+                cursor = rel_y + res.border_height;
+                strut = res.margin_bottom;
+                leading = false;
+                cleared_through_last = false;
+                first_baseline_rel =
+                    first_baseline_rel.or_else(|| res.first_baseline.map(|b| rel_y + b));
+                if let Some(b) = res.last_baseline {
+                    last_baseline_rel = Some(rel_y + b);
+                }
+            }
             let dy = temp_origin_y + rel_y - actual_top;
             if dy.abs() > 1e-9 {
                 self.shift_nodes_y(&nodes, dy);
             }
             placed_nodes.extend(nodes);
+
+            // 本盒的折叠上外边距在首个内容处落定。与预估不同、且之前已有的浮动会与平移后的
+            // 内容相交时，按实际值重排本盒。
+            if was_leading && !leading && !is_bfc_root && !has_top_barrier && restarts < 2 {
+                let settled = self_top.joined(top_strut).value();
+                let shift = settled - guess;
+                if outer_floats > 0
+                    && shift.abs() > FLOW_EPS
+                    && self
+                        .exclusions
+                        .reaches_below(outer_floats, temp_origin_y.min(temp_origin_y + shift))
+                {
+                    self.restore_flow(entry_checkpoint);
+                    self.flow_guess = Some((settled, restarts + 1));
+                    return self.layout_block_children(
+                        container_id,
+                        children,
+                        avail_y,
+                        content_x,
+                        content_width,
+                        self_mt,
+                        self_mb,
+                        top_inset,
+                        has_top_barrier,
+                        has_bottom_barrier,
+                        is_bfc_root,
+                    );
+                }
+            }
         }
 
         // 末子的下外边距被本盒结束侧内边距挡在盒内时，同样是后继可借用的空白。
@@ -1974,8 +2121,6 @@ impl<'a> LayoutContext<'a> {
         // 传入值只属于本层条目，不能残留给外层后续的行内内容。
         self.horizontal_annotation_space = 0.0;
 
-        let self_top = MarginStrut::from_margin(self_mt);
-        let self_bottom = MarginStrut::from_margin(self_mb);
         let (eff_mt, eff_mb, content_height) = if leading {
             if !has_top_barrier {
                 (self_top.joined(strut), self_bottom, 0.0)
@@ -1990,21 +2135,20 @@ impl<'a> LayoutContext<'a> {
             } else {
                 self_top.joined(top_strut)
             };
-            if has_bottom_barrier {
+            if has_bottom_barrier || cleared_through_last {
                 (mt, self_bottom, (cursor + strut.value()).max(0.0))
             } else {
                 (mt, self_bottom.joined(strut), cursor)
             }
         };
 
-        // 创建 BFC 的盒子在自动高度中包含本格式化上下文内的浮动。
-        let container = self.style(container_id);
-        let content_height = if is_bfc_root
-            || container.columns.active()
-            || container.flow_root
-            || container.overflow_scroll_or_clip
-        {
-            content_height.max(floats.clearance(FloatSide::Both).unwrap_or(0.))
+        // 建立 BFC 的盒子在自动高度中包含本格式化上下文内全部浮动的外边距盒。
+        let content_height = if is_bfc_root || self.establishes_independent_fc(container_id) {
+            content_height.max(
+                self.exclusions
+                    .max_bottom()
+                    .map_or(0., |bottom| bottom - temp_origin_y),
+            )
         } else {
             content_height
         };
@@ -2026,6 +2170,36 @@ impl<'a> LayoutContext<'a> {
             content_collapsible: leading && content_height == 0.,
             first_baseline: first_baseline_rel.map(|b| box_y + top_inset + b),
             last_baseline: last_baseline_rel.map(|b| box_y + top_inset + b),
+        }
+    }
+
+    /// 排版一个流内条目，返回结果与其边框盒（匿名块为行盒）实际的顶边。
+    fn layout_flow_entry(
+        &mut self,
+        container_id: NodeId,
+        entry: &FlowEntry,
+        x: f64,
+        y: f64,
+        width: f64,
+        marker: Option<f64>,
+    ) -> (BlockResult, f64) {
+        match entry {
+            FlowEntry::Block(child) => {
+                let r = self.layout_block(*child, x, y, width, false);
+                let top = self.box_rects[child].y;
+                (r, top)
+            }
+            FlowEntry::Anonymous(nodes) => {
+                let r = self.layout_anonymous_block_with_marker(
+                    container_id,
+                    nodes,
+                    x,
+                    y,
+                    width,
+                    marker,
+                );
+                (r, y)
+            }
         }
     }
 
@@ -4262,6 +4436,7 @@ impl<'a> LayoutContext<'a> {
     /// 水平平移可见子树（跳过 `display: none` 节点），用于竖排右对齐与水平外边距折叠对齐。
     fn shift_subtree_x(&mut self, root: NodeId, dx: f64) {
         self.display_items.transform(root, 1., 1., dx, 0.);
+        self.exclusions.shift_node(root, dx, 0.);
         if self.style(root).display == Display::None {
             return;
         }
@@ -4298,6 +4473,7 @@ impl<'a> LayoutContext<'a> {
     /// 垂直平移整个可见子树（跳过 `display: none` 节点），用于外边距折叠对齐。
     fn shift_subtree_y(&mut self, root: NodeId, dy: f64) {
         self.display_items.transform(root, 1., 1., 0., dy);
+        self.exclusions.shift_node(root, 0., dy);
         if self.style(root).display == Display::None {
             return;
         }
@@ -4437,67 +4613,47 @@ impl<'a> LayoutContext<'a> {
         }
 
         self.measure_atomics(&items, max_width);
-        let lines = self.break_ruby_lines(
-            container_id,
-            &mut items,
-            &logical_buf,
-            max_width,
-            &mut collapsed,
-        );
+        // 与 BFC 内的浮动相交时逐行求可用区间（Blink `LineLayoutOpportunity`），否则整段同宽。
+        let (lines, slots) = if max_width.is_finite()
+            && self
+                .exclusions
+                .max_bottom()
+                .is_some_and(|bottom| bottom > origin_y)
+        {
+            self.break_lines_around_floats(
+                container_id,
+                &mut items,
+                &logical_buf,
+                origin_x,
+                origin_y,
+                max_width,
+                &mut collapsed,
+                marker_width,
+                anonymous_after_sibling,
+            )
+        } else {
+            let lines = self.break_ruby_lines(
+                container_id,
+                &mut items,
+                &logical_buf,
+                max_width,
+                &mut collapsed,
+            );
+            (lines, Vec::new())
+        };
 
         // 1. 逐行求行盒高度与基线。
-        let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
-        let (annotations, annot_end) = self.line_annotations(
+        let (geoms, y, annot_end) = self.line_geoms(
             container_id,
+            &container_style,
             &lines,
             &items,
-            false,
-            false,
+            origin_y,
+            marker_width,
             anonymous_after_sibling,
+            &slots,
         );
         self.horizontal_annotation_end = annot_end;
-        let mut y = origin_y;
-        for (idx, line) in lines.iter().enumerate() {
-            y += annotations[idx].gap_before;
-            let trim_end = trim_trailing_spaces(&items, line.range.start, line.range.end);
-            let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
-            let line_items = merged.as_ref();
-            // 注音行同样需要合并祖先行内盒。基文可以继承与段落不同的字号。
-            let mut ext = self.line_extent(
-                line_items,
-                container_id,
-                &container_style,
-                line.hyphen_owner,
-            );
-            // 行内标记参与首行行盒。外置标记仅在自身基线更低时向下推开内容，
-            // 标记基线以下的部分不扩大列表项的首行行距。
-            if idx == 0 && container_style.display == Display::ListItem {
-                let (marker, text) = container_style.marker_content();
-                let visible = text.map_or(
-                    container_style.list_style_type != ListStyleType::None,
-                    |s| !s.is_empty(),
-                );
-                if visible && marker.font_size > 0. {
-                    let metrics = self.box_extent(marker);
-                    if marker_width.is_some() {
-                        ext.unite(metrics);
-                    } else if container_style.list_style_position == ListStylePosition::Outside {
-                        ext.ascent = ext.ascent.max(metrics.ascent);
-                    }
-                }
-            }
-            let baseline = y + ext.ascent;
-            geoms.push(LineGeom {
-                top: y,
-                bottom: baseline + ext.descent,
-                baseline,
-                under_rt_baseline: annotations[idx]
-                    .under_offset
-                    .map(|offset| baseline + offset),
-            });
-            y += ext.ascent + ext.descent;
-        }
-        y += annotations[lines.len()].gap_before;
 
         // 2. 逐行排版，再为跨行尾随折叠空格定位下一行首逻辑字符的光标位置（支持混排 bidi）。
         // CSS Fragmentation §5.4：各行的行内边框盒分别绘制。只有几何转储
@@ -4521,6 +4677,11 @@ impl<'a> LayoutContext<'a> {
             let content_left = origin_x;
             let content_right = origin_x + max_width;
             let indent = line_indent(&container_style, max_width, line_idx == 0);
+            // 浮动逐行排除区：本行在自己的可用区间内对齐与两端对齐。
+            let (origin_x, max_width) = match slots.get(line_idx) {
+                Some(slot) => (origin_x + slot.offset, slot.width),
+                None => (origin_x, max_width),
+            };
             let origin_x = if container_style.direction == Direction::Ltr {
                 origin_x + indent
             } else {
@@ -4611,6 +4772,76 @@ impl<'a> LayoutContext<'a> {
             first_baseline: geoms.first().map(|g| g.baseline),
             last_baseline: geoms.last().map(|g| g.baseline),
         }
+    }
+
+    /// 逐行求行盒高度与基线（CSS 2.1 §10.8）。`slots` 非空时各行先按浮动排除区下移。
+    /// 返回各行几何、末行之后的块向位置与留给后继兄弟的注解空白。
+    #[allow(clippy::too_many_arguments)]
+    fn line_geoms(
+        &self,
+        container: NodeId,
+        container_style: &ComputedStyle,
+        lines: &[LineInfo],
+        items: &[InlineItem],
+        origin_y: f64,
+        marker_width: Option<f64>,
+        anonymous_after_sibling: bool,
+        slots: &[floats::LineSlot],
+    ) -> (Vec<LineGeom>, f64, f64) {
+        let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
+        let (annotations, annot_end) = self.line_annotations(
+            container,
+            lines,
+            items,
+            false,
+            false,
+            anonymous_after_sibling,
+        );
+        let mut y = origin_y;
+        for (idx, line) in lines.iter().enumerate() {
+            // 被浮动挤到下方的行整体下移（见 floats.rs）。
+            y += slots.get(idx).map_or(0., |s| s.skip);
+            y += annotations[idx].gap_before;
+            let trim_end = trim_trailing_spaces(items, line.range.start, line.range.end);
+            let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
+            let line_items = merged.as_ref();
+            // 注音行同样需要合并祖先行内盒。基文可以继承与段落不同的字号。
+            let mut ext = self.line_extent(
+                line_items,
+                container,
+                container_style,
+                line.hyphen_owner,
+            );
+            // 行内标记参与首行行盒。外置标记仅在自身基线更低时向下推开内容，
+            // 标记基线以下的部分不扩大列表项的首行行距。
+            if idx == 0 && container_style.display == Display::ListItem {
+                let (marker, text) = container_style.marker_content();
+                let visible = text.map_or(
+                    container_style.list_style_type != ListStyleType::None,
+                    |s| !s.is_empty(),
+                );
+                if visible && marker.font_size > 0. {
+                    let metrics = self.box_extent(marker);
+                    if marker_width.is_some() {
+                        ext.unite(metrics);
+                    } else if container_style.list_style_position == ListStylePosition::Outside {
+                        ext.ascent = ext.ascent.max(metrics.ascent);
+                    }
+                }
+            }
+            let baseline = y + ext.ascent;
+            geoms.push(LineGeom {
+                top: y,
+                bottom: baseline + ext.descent,
+                baseline,
+                under_rt_baseline: annotations[idx]
+                    .under_offset
+                    .map(|offset| baseline + offset),
+            });
+            y += ext.ascent + ext.descent;
+        }
+        y += annotations[lines.len()].gap_before;
+        (geoms, y, annot_end)
     }
 
     /// 逻辑位置 `after_item` 之后的光标：前一个已排版文本项的行内末端，否则下一个已排版文本项的起点。
@@ -5225,20 +5456,54 @@ impl<'a> LayoutContext<'a> {
         let mut min_w: f64 = marker_w.unwrap_or(0.0);
         let mut max_w: f64 = marker_w.unwrap_or(0.0);
         let mut first_marker = marker_w;
+        // Blink `BlockLayoutAlgorithm::ComputeMinMaxSizes`：相邻的浮动（以及紧随其后的一个
+        // 新格式化上下文）在 max-content 下排在同一「行」，宽度相加；clear 与普通流块另起一行。
+        let (mut float_left, mut float_right): (f64, f64) = (0., 0.);
         for entry in self.flow_entries(&children) {
             let (mn, mx) = match entry {
                 FlowEntry::Block(c) => {
                     first_marker = None;
-                    self.outer_intrinsic_contribution(c)
+                    let (float, clear) = {
+                        let cs = self.style(c);
+                        (cs.float, cs.clear)
+                    };
+                    let new_fc = self.establishes_independent_fc(c);
+                    let (mn, mx) = self.outer_intrinsic_contribution(c);
+                    if float != FloatSide::None || new_fc {
+                        if clear != FloatSide::None {
+                            max_w = max_w.max(float_left + float_right);
+                        }
+                        if matches!(clear, FloatSide::Left | FloatSide::Both) {
+                            float_left = 0.;
+                        }
+                        if matches!(clear, FloatSide::Right | FloatSide::Both) {
+                            float_right = 0.;
+                        }
+                    }
+                    match float {
+                        FloatSide::Left => float_left += mx.max(0.),
+                        FloatSide::Right => float_right += mx.max(0.),
+                        _ => {
+                            let beside = if new_fc { float_left + float_right } else { 0. };
+                            max_w = max_w.max(float_left + float_right).max(mx + beside);
+                            float_left = 0.;
+                            float_right = 0.;
+                        }
+                    }
+                    min_w = min_w.max(mn);
+                    continue;
                 }
                 FlowEntry::Anonymous(nodes) => {
+                    max_w = max_w.max(float_left + float_right);
+                    float_left = 0.;
+                    float_right = 0.;
                     self.inline_intrinsic_with_marker(id, &nodes, first_marker.take())
                 }
             };
             min_w = min_w.max(mn);
             max_w = max_w.max(mx);
         }
-        (min_w, max_w)
+        (min_w, max_w.max(float_left + float_right))
     }
 
     /// 是否为水平父盒里 `width` 非定值的竖排正交子盒（其内在宽度要先排版求块尺寸）。
@@ -5801,7 +6066,13 @@ impl<'a> LayoutContext<'a> {
             }
 
             let indent = line_indent(container_style, max_inline_size, lines.is_empty());
-            let max_inline_size = (max_inline_size - indent).max(0.);
+            // 浮动逐行排除区给出的本行宽度（缩进百分比仍相对整个内容宽度）。
+            let line_size = if vertical || for_min_content {
+                max_inline_size
+            } else {
+                self.line_width_at(lines.len(), max_inline_size)
+            };
+            let max_inline_size = (line_size - indent).max(0.);
             let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
             let mut best: Option<(usize, Option<NodeId>)> = None;
             let mut first_overflow: Option<(usize, Option<NodeId>)> = None;
@@ -6659,8 +6930,9 @@ impl<'a> LayoutContext<'a> {
         while i < lines.len() {
             let line = lines[i].range.clone();
             // Blink `AvailableWidthToFit()`：可用宽度另加 1 个 LayoutUnit 的容差。
-            let available =
-                (width - line_indent(style, width, line.start == 0)).max(0.0) + 1.0 / 64.0;
+            let available = (self.line_width_at(i, width) - line_indent(style, width, line.start == 0))
+                .max(0.0)
+                + 1.0 / 64.0;
             let mut split: Option<(usize, InlineItem, InlineItem)> = None;
             // 行首 ruby 柱：自身比整行宽，或其后不可断开的内容使本行溢出。
             if is_ruby(&items[line.start]) {
@@ -9965,6 +10237,24 @@ fn resolve_vertical_end_margin(
         (cursor_b + prev_end, self_end)
     } else {
         (cursor_b, collapse_margins(self_end, prev_end))
+    }
+}
+
+/// 浮动相关几何比较的容差（坐标都在 1/64 网格上，只需吸收浮点误差）。
+const FLOW_EPS: f64 = 1e-9;
+
+/// 流内条目边框盒顶相对本盒临时原点的位置：清除 / 避让强制的位置，与本盒折叠时贴住
+/// 内容顶，否则为当前位置加上待折叠的外边距。
+fn entry_rel_y(
+    forced: Option<f64>,
+    collapses_with_self: bool,
+    cursor: f64,
+    pending: MarginStrut,
+) -> f64 {
+    match forced {
+        Some(rel) => rel,
+        None if collapses_with_self => 0.0,
+        None => cursor + pending.value(),
     }
 }
 

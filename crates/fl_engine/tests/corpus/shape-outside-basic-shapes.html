@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>shape-outside 基本形状：circle、ellipse、inset round、polygon 与 shape-margin 只影响行盒（CSS Shapes 1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+p { margin: 0 0 10px; line-height: 18px; width: 300px; }
+.c { float: left; width: 90px; height: 90px; shape-outside: circle(50%); }
+.e { float: right; width: 120px; height: 72px; shape-outside: ellipse(60px 36px at 100% 50%) border-box; shape-margin: 6px; }
+.i { float: left; width: 80px; height: 80px; margin: 4px; shape-outside: inset(10px 20px round 30px); }
+.p { float: left; width: 100px; height: 90px; shape-outside: polygon(0 0, 100% 0, 0 100%); shape-margin: 4px; }
+.k { float: left; width: 80px; height: 60px; padding: 6px; border: 3px solid; border-radius: 20px; shape-outside: content-box; }
+</style>
+</head>
+<body>
+<p><span class="c"></span>Round pebbles roll along the stream bed where children search for skipping stones every summer morning.</p>
+<p><span class="e"></span>Oval windows look over the valley, framing the orchards and the river that bends around the old mill.</p>
+<p><span class="i"></span>Rounded tiles line the kitchen wall behind the stove, warm in winter and cool when the doors stand open.</p>
+<p><span class="p"></span>A sail leans into the wind as the boat turns, its edge cutting a slanted path across the grey water.</p>
+<p><span class="k"></span>The framed card on the desk has soft corners, and the note inside follows the curve of its border.</p>
+</body>
+</html>
