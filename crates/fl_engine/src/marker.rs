@@ -42,12 +42,14 @@ impl LayoutContext<'_> {
         if let Some(value) = text {
             return self.marker_shape(id, marker, value);
         }
-        if style.list_style_type == ListStyleType::Decimal {
-            let number = style.marker_ordinal;
+        if let ListStyleType::Counter(counter) = style.list_style_type {
+            // Blink `ListMarker::MarkerText`：表示 + suffix；从右到左时 suffix 落在视觉左侧。
+            let number = counter.representation(style.marker_ordinal);
+            let suffix = counter.suffix();
             let value = if marker.direction == Direction::Rtl {
-                format!(" .{number}")
+                format!("{}{number}", suffix.chars().rev().collect::<String>())
             } else {
-                format!("{number}. ")
+                format!("{number}{suffix}")
             };
             return self.marker_shape(id, marker, &value);
         }
@@ -61,7 +63,7 @@ impl LayoutContext<'_> {
             return None;
         }
         let (marker, text) = style.marker_content();
-        if text.is_some() || style.list_style_type == ListStyleType::Decimal {
+        if text.is_some() || matches!(style.list_style_type, ListStyleType::Counter(_)) {
             return self
                 .marker_run(id, style)
                 .map(|r| ceil_layout_unit(r.total_advance))
@@ -126,7 +128,7 @@ impl LayoutContext<'_> {
         } else {
             style.list_style_type
         };
-        if !implicit && (text.is_some() || ty == ListStyleType::Decimal) {
+        if !implicit && (text.is_some() || matches!(ty, ListStyleType::Counter(_))) {
             if let Some(run) = self.marker_run(id, style) {
                 let x = start(ceil_layout_unit(run.total_advance));
                 paint_run(id, marker, run, x, baseline, scene);

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>预定义计数器样式：列表标记（inside 影响行内宽度）与 counter() 共用</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; }
+ol, ul { width: 300px; margin: 0 0 6px; padding-left: 2em; }
+.in { list-style-position: inside; }
+.la { list-style-type: lower-alpha; }
+.ur { list-style-type: upper-roman; }
+.lr { list-style-type: lower-roman; }
+.dz { list-style-type: decimal-leading-zero; }
+.cj { list-style-type: cjk-decimal; }
+.hi { list-style-type: hiragana; }
+.ki { list-style-type: katakana-iroha; }
+.gr { list-style-type: lower-greek; }
+.ul { list-style: upper-latin inside; }
+.cnt { counter-reset: sec 26; }
+.cnt p { counter-increment: sec; margin: 0; }
+.cnt p::before { content: counter(sec, lower-alpha) ") " counter(sec, upper-roman) "：" counter(sec, cjk-decimal) "　"; }
+</style>
+</head>
+<body>
+<ol class="la in" start="25"><li>二十五</li><li>二十六</li><li>二十七</li></ol>
+<ol class="ur in" start="3998"><li>上限前</li><li>上限</li><li>範囲外は十進</li></ol>
+<ol class="lr in" start="1"><li>一</li><li>二</li><li>三</li><li>四</li></ol>
+<ol class="dz in" start="-2"><li>負</li><li>零</li><li>正</li><li>正</li><li>正</li></ol>
+<ol class="cj in" start="9"><li>九</li><li>十</li></ol>
+<ol class="hi in"><li>あ</li><li>い</li></ol>
+<ol class="ki in" start="47"><li>末尾</li><li>繰り上がり</li></ol>
+<ol class="gr in" start="24"><li>omega</li><li>alpha alpha</li></ol>
+<ul class="ul"><li>ul 要素でも計数器標記</li><li>second</li></ul>
+<ol class="la"><li>外側マーカー</li><li>外側マーカー</li></ol>
+<div class="cnt"><p>二十七番目</p><p>二十八番目</p></div>
+</body>
+</html>

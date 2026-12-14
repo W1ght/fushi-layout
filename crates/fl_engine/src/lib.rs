@@ -4,6 +4,7 @@
 //! `HTML5 解析 (html5ever) → 样式级联与自定义属性 → 锁定字体加载与度量 → ICU4X 切分 / Bidi / HarfBuzz 整形 → 块与行内排版 → 显示列表 + L1 布局树 (fl-tree/1)`。
 
 pub mod case_map;
+pub mod counter_style;
 pub mod css_math;
 pub mod data_url;
 pub mod display_list;

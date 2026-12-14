@@ -2,6 +2,27 @@
 
 当前实现由四个 crate 组成。fl_engine 负责解析与排版，fl_tree 定义对照格式，fl_conformance 负责矩阵、差异与覆盖，fl_script 在单独的 QuickJS 运行时处理离线词典脚本。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
 
+## Crate 划分与依赖（Issue #8）
+
+| crate | 职责 | 主要依赖 |
+|---|---|---|
+| `fl_tree` | 对照格式 `fl-tree/1`（公共契约，改动须同步参考端 `extract.mjs` 并升 `SCHEMA`） | serde、serde_json |
+| `fl_engine` | HTML 解析、样式级联与计算值、盒树、块 / 行内 / 弹性 / 网格 / 表格 / 定位 / 浮动布局、文本切分与整形、显示列表、CPU 绘制 | html5ever、ICU4X（`icu_segmenter` / `icu_properties`）、unicode-bidi、rustybuzz、tiny-skia、resvg、libm |
+| `fl_conformance` | 矩阵展开、L1 差异、L2 像素判据、ratchet 与覆盖守卫、fuzz 缩减 | fl_tree、png、toml、encoding_rs |
+| `fl_script` | 词典脚本的 QuickJS 沙箱与 DOM 子集（选型见[脚本引擎](script-engine.md)） | rquickjs、html5ever |
+
+依赖取舍（相对于 issue 中列出的候选）：
+
+- **样式**：自研级联与计算值，不引入 Stylo。原因是计算值必须逐项对齐 Blink 的 `LayoutUnit` 量化与字体度量取整，且要支持矩阵基准层注入；Stylo 带来大量与对照无关的代码和 Servo 侧的数据结构。[dictionaries.md](dictionaries.md) 的抽样结论（级联、选择器、自定义属性是基本盘）由自研实现覆盖：`dict-mdx/css-cascade`、`selectors`、`custom-properties` 等格子 L1 全过。
+- **布局**：自研，不引入 Taffy。行内排版、ruby、竖排、表格与弹性盒的基线都要与 Blink LayoutNG 同一套取整规则，通用布局库无法按这一口径逐项对齐。
+- **文本**：ICU4X 负责字素 / 词 / 断行（含与参考端同一套 ICU 词典数据），unicode-bidi 负责双向，rustybuzz 负责整形（纯 Rust，便于跨平台逐字节一致）。不引入 Parley：其行内排版模型与 Blink 的断行和量化口径不同，只取了与它同类的底层组件。
+
+里程碑「查词弹窗 CSS 子集 + 全部 T0 文字横排」的 L1 证据（main CI run 49266090039，核心矩阵 3 组）：
+smoke 87/87、features 243/243、dict 72/72、交互步 18/18、引擎回归 189/189；`ratchet.json` 中全部 T0 格子通过数等于总数。
+L2（CPU 绘制对照）与两两覆盖全矩阵尚未达标，不在本里程碑内。
+
+未做的部分：issue 要求「每个候选先用冒烟语料跑 L1 再决定」，Stylo / Taffy / Parley 的候选实现没有做过并排对照，上面的取舍依据是自研实现的对照结果与上述对齐要求，不是候选间的实测比较。
+
 ## 边界
 
 - **输入**：HTML 字符串 + CSS + 字体集 + 视口参数，以及词典条目自带的脚本（见下「脚本」）。
