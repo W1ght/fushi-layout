@@ -49,13 +49,6 @@ impl GlyphMetricsBackend {
     /// Skia 的 FreeType 后端取字形前进。对照 Windows Chrome 的参考答案时显式选 [`Self::DirectWrite`]。
     pub const DEFAULT: Self = Self::FreeType;
 
-    /// 旧接口：曾按编译目标选择后端，导致同一输入在不同平台构建上排版不同。现在恒等于
-    /// [`Self::DEFAULT`]。
-    #[deprecated(note = "后端与编译平台无关，改用 GlyphMetricsBackend::DEFAULT")]
-    pub const fn platform_default() -> Self {
-        Self::DEFAULT
-    }
-
     /// 解析命令行取值 `directwrite` / `freetype`。
     pub fn parse(name: &str) -> Option<Self> {
         match name {

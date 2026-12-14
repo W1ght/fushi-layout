@@ -19,11 +19,14 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolveGlyphMetrics } from './glyph_metrics.mjs';
 
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
 const exe = process.platform === 'win32' ? '.exe' : '';
+// 参考端由本机 Chrome 提取，引擎按本机平台对应的字形度量后端对齐，并显式传 --glyph-metrics。
+const glyphMetrics = resolveGlyphMetrics({ env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
 
 function matrixArgs(v) {
   return [
@@ -197,7 +200,7 @@ ${body}
 function engineArgs(html, v, out) {
   return [
     html, '--case-id', html.split(/[\\/]/).pop(), ...matrixArgs(v),
-    '--matrix-injection', 'layer', '--out', out,
+    '--matrix-injection', 'layer', '--glyph-metrics', glyphMetrics, '--out', out,
   ];
 }
 

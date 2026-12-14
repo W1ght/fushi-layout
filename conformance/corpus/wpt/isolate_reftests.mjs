@@ -6,6 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { orderedJobs, parseBatch } from '../../../crates/fl_engine/scripts/ordered_jobs.mjs';
+import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
 import { painterFeatures } from '../../../crates/fl_engine/scripts/painter.mjs';
 import { formatVariantId } from '../../reference/matrix_inject.mjs';
 import { matrixArgs, selectCases, validateLayout } from './collect_evidence.mjs';
@@ -21,7 +22,7 @@ function check(ok, message) {
 }
 
 function parseArgs(argv) {
-  const flags = new Set(['--painter', '--out', '--bin-dir', '--engine-sha256', '--differ-sha256', '--jobs', '--hyphen-data']);
+  const flags = new Set(['--painter', '--out', '--bin-dir', '--engine-sha256', '--differ-sha256', '--jobs', '--hyphen-data', '--glyph-metrics']);
   const args = new Map();
   for (let i = 0; i < argv.length; i += 2) {
     const k = argv[i], v = argv[i + 1];
@@ -34,8 +35,10 @@ function parseArgs(argv) {
   const jobs = Number(args.get('--jobs') ?? 1);
   check(Number.isSafeInteger(jobs) && jobs >= 1, '--jobs 必须是正整数');
   const hyphens = args.get('--hyphen-data');
+  // 只比较引擎自己渲染的页面，没有本机参考端平台可推断：显式参数 > FL_GLYPH_METRICS > 引擎默认 freetype，并显式传给引擎。
+  const glyphMetrics = resolveGlyphMetrics({ explicit: args.get('--glyph-metrics') ?? process.env.FL_GLYPH_METRICS ?? 'freetype' });
   return {
-    painter, jobs, out: resolve(args.get('--out')),
+    painter, jobs, glyphMetrics, out: resolve(args.get('--out')),
     bin: resolve(args.get('--bin-dir') ?? resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release')),
     hyphens: hyphens && resolve(hyphens),
     pinned: { engine: args.get('--engine-sha256'), differ: args.get('--differ-sha256') },
@@ -109,7 +112,7 @@ export function validateImage(bytes, v) {
     '输出不是预期组合的 PNG ' + v.id);
 }
 
-async function checkOne(plan, { engine, differ, out, painter, hyphens, cases, pages }) {
+async function checkOne(plan, { engine, differ, out, painter, glyphMetrics, hyphens, cases, pages }) {
   const { original, effective } = plan;
   const flags = matrixArgs(effective);
   const paths = new Map();
@@ -118,7 +121,7 @@ async function checkOne(plan, { engine, differ, out, painter, hyphens, cases, pa
     mkdirSync(dir, { recursive: true });
     const stem = join(dir, effective.id);
     paths.set(page, stem);
-    const args = [join(wptDir, page), '--case-id', 'wpt/' + page, ...flags, '--matrix-injection', 'layer',
+    const args = [join(wptDir, page), '--case-id', 'wpt/' + page, ...flags, '--matrix-injection', 'layer', '--glyph-metrics', glyphMetrics,
       '--painter', painter, '--out', stem + '.json', '--png-out', stem + '.png'];
     if (hyphens) args.push('--hyphen-data', hyphens);
     return args;
@@ -188,7 +191,7 @@ function reportText(painter, summary, groups) {
 
 async function main(argv) {
   const opt = parseArgs(argv);
-  const { out, painter, hyphens } = opt;
+  const { out, painter, glyphMetrics, hyphens } = opt;
   check(!hyphens || existsSync(hyphens), '缺少断字目录');
   // 必须创建全新目录。程序快照与帧只在该目录内使用，不复用官方对照缓存。
   mkdirSync(dirname(out), { recursive: true });
@@ -210,7 +213,7 @@ async function main(argv) {
   };
   write(join(out, 'inputs.json'), inputs);
   const groups = [];
-  const ctx = { engine, differ, painter, out, hyphens, cases, pages };
+  const ctx = { engine, differ, painter, glyphMetrics, out, hyphens, cases, pages };
   await orderedJobs(plans, opt.jobs, p => checkOne(p, ctx), group => {
     groups.push(group);
     console.log(painter, groups.length + '/' + plans.length, group.originalId, '→', group.effectiveId,

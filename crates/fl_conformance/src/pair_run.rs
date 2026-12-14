@@ -207,7 +207,19 @@ impl PairRunner {
         );
         let mut command = shell_command(&line);
         if std::env::var_os(GLYPH_METRICS_ENV).is_none() {
-            command.env(GLYPH_METRICS_ENV, local_reference_glyph_metrics());
+            match &self.reference {
+                // 参考答案由本机 Chrome（extract.mjs）在本轮生成，参考端平台就是本机。
+                Reference::Extract { .. } => {
+                    command.env(GLYPH_METRICS_ENV, local_reference_glyph_metrics());
+                }
+                // 自定义参考命令可能在别处生成参考答案，不按本机平台猜。
+                Reference::Command(_) => {
+                    return Err(ToolError::new(
+                        "参考端是 --ref-cmd 自定义命令，无法推断被测端的字形度量后端",
+                        "请设置环境变量 FL_GLYPH_METRICS=directwrite|freetype（Linux / Android 参考为 freetype，Windows 参考为 directwrite）",
+                    ));
+                }
+            }
         }
         let output = command
             .output()
@@ -223,8 +235,9 @@ const GLYPH_METRICS_ENV: &str = "FL_GLYPH_METRICS";
 ///
 /// 引擎默认后端与编译平台无关（固定为 FreeType）；而成对提取的参考端默认是本机的 `extract.mjs`，
 /// 它的字体后端随本机平台变化：Windows 为 DirectWrite，Linux / Android 为 FreeType，macOS 的 CoreText
-/// 未建模、沿用 DirectWrite 近似。调用方已设置 `FL_GLYPH_METRICS`（例如 `--ref-cmd` 指向别处生成的参考）时
-/// 不覆盖。这里按平台分支选的是「参考端」的后端，引擎自身的排版不随平台变化。
+/// 未建模、沿用 DirectWrite 近似。只在参考端是本机 `extract.mjs` 时使用；调用方已设置 `FL_GLYPH_METRICS`
+/// 时不覆盖，`--ref-cmd` 自定义参考且未设置时报错（见 [`PairRunner::run_engine`]）。这里按平台分支选的是
+/// 「参考端」的后端，引擎自身的排版不随平台变化。
 pub fn local_reference_glyph_metrics() -> &'static str {
     if cfg!(any(target_os = "linux", target_os = "android")) {
         "freetype"
