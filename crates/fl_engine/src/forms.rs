@@ -969,16 +969,19 @@ fn char_widths(fonts: &FontRegistry, style: &ComputedStyle) -> (f64, Option<f64>
     };
     let size = crate::fonts::cached_font_size(style.font_size) as f32;
     let upem = f32::from(face.units_per_em().max(1));
+    // ttf-parser 0.25 未暴露 xAvgCharWidth，直接读 OS/2 表偏移 2 处的 FWORD（i16，大端）。
     let avg = face
-        .tables()
-        .os2
-        .map_or(0., |os2| f32::from(os2.average_char_width()) * size / upem);
+        .raw_face()
+        .table(ttf_parser::Tag::from_bytes(b"OS/2"))
+        .and_then(|os2| os2.get(2..4))
+        .map_or(0., |b| {
+            f32::from(i16::from_be_bytes([b[0], b[1]])) * size / upem
+        });
     let family = style.font_family.first().map_or("", String::as_str);
-    let valid = avg > 0.
-        && !(zero > 0. && f64::from(avg) > zero * 1.7)
-        && !family.is_empty()
-        && !INVALID.contains(&family);
-    if !valid {
+    // 平均字宽缺失、明显偏离 0 的宽度（超过 1.7 倍），或字体族在黑名单里时，退回 0 宽。
+    let suspicious = zero > 0. && f64::from(avg) > zero * 1.7;
+    let invalid = avg <= 0. || suspicious || family.is_empty() || INVALID.contains(&family);
+    if invalid {
         return (zero, None);
     }
     // 小数部分不小于 0.5 时向上取整，否则保留原值（Blink 的历史行为）。

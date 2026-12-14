@@ -11,11 +11,12 @@ use fl_engine::{
 use fl_tree::{BoxNode, Rect};
 use std::path::Path;
 
+/// 字体用长写属性：引擎尚未实现 `font` 简写，写成 `font: 10px/1 A` 会整条被丢弃。
 fn render(css: &str, body: &str) -> (BoxNode, Frame) {
     let html = format!(
         r#"<!doctype html><style>
          @font-face{{font-family:A;src:url('tests/corpus/assets/ahem.woff')}}
-         body{{margin:0;font:10px/1 A}}
+         body{{margin:0;font-family:A;font-size:10px;line-height:1}}
          input,select,textarea,button,option,optgroup{{font-family:A;font-size:10px}}
          {css}</style><body>{body}"#
     );
@@ -103,7 +104,9 @@ fn list_box_rows_and_content_width() {
     assert_eq!(r[0].width, 20. + 4. + 2.);
     // multiple 默认 4 行；optgroup 里的选项缩进 20px。
     assert_eq!(r[1].height, 13. * 4. + 2.);
-    assert_eq!(r[1].width, 10. + 22. + 2.);
+    // 最宽的是 ABC：3 字 + 左右内边距 2px = 34，宽于缩进的 D（1 字 + 20 + 2 = 32），再加边框。
+    // CfT 158（Linux，--hide-scrollbars）实测 36px。
+    assert_eq!(r[1].width, 30. + 4. + 2.);
     // 没有选项时行高取字体高度加 1。
     assert_eq!(r[2].height, 11. * 2. + 2.);
 }

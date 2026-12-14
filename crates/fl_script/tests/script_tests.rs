@@ -3128,8 +3128,10 @@ document.getElementById('p').addEventListener('click', function (e) { e.preventD
     .unwrap();
     assert_eq!(sess.eval_script("log.join(',')").unwrap(), "input,change");
     assert_eq!(
-        sess.eval_script("document.getElementById('s').selectedIndex + ':' + document.getElementById('t').value")
-            .unwrap(),
+        sess.eval_script(
+            "document.getElementById('s').selectedIndex + ':' + document.getElementById('t').value"
+        )
+        .unwrap(),
         "1:new"
     );
     sess.with_dom(|dom| {

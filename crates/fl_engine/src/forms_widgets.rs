@@ -590,6 +590,7 @@ mod tests {
     #[test]
     fn arrow_rect_puts_odd_pixels_top_left() {
         assert_eq!(arrow_rect(0, 0, 15, 7), [4., 0., 7., 7.]);
-        assert_eq!(arrow_rect(0, 0, 15, 8), [4., 0., 7., 7.]);
+        // 高 8、边长 7：余 1 个奇数像素放在上方，y = (8 - 7 + 1) / 2 = 1（与 Chromium 公式一致）。
+        assert_eq!(arrow_rect(0, 0, 15, 8), [4., 1., 7., 7.]);
     }
 }
