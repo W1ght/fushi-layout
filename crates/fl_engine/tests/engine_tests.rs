@@ -358,6 +358,27 @@ fn percentage_block_size_resolves_against_border_box_parent_content_box() {
     assert_eq!(node(&dump, "1/2/0").rect.height, 25.0);
 }
 
+/// 百分比宽度同样以包含块的内容盒为基准（`containing_block_definite_width`）：
+/// `box-sizing: border-box` 的父盒扣掉内边距与边框。CfT 158 实测：父盒 200px（内边距 20、
+/// 边框 5）里，横排父盒中正交流子盒的 `width: 50%`、竖排父盒中子盒的 width / min-width /
+/// max-width 50% 都是 75。
+#[test]
+fn percentage_width_resolves_against_border_box_parent_content_box() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; font-size: 16px; line-height: 20px }
+        .p { box-sizing: border-box; width: 200px; padding: 20px; border: 5px solid }
+        </style><body>
+        <div class="p"><div style="writing-mode: vertical-rl; width: 50%; height: 10px"></div></div>
+        <div class="p" style="writing-mode: vertical-rl; height: 300px"><div style="width: 50%"></div><div style="min-width: 50%; width: 10px"></div><div style="max-width: 50%; width: 190px"></div></div>
+        </body>"#,
+    );
+    assert_eq!(node(&dump, "1/0/0").rect.width, 75.0);
+    assert_eq!(node(&dump, "1/1/0").rect.width, 75.0);
+    assert_eq!(node(&dump, "1/1/1").rect.width, 75.0);
+    assert_eq!(node(&dump, "1/1/2").rect.width, 75.0);
+}
+
 /// 审查项 4：块容器里文本与块兄弟并列时包进匿名块盒（CSS 2 §9.2.1.1），文本不丢、占行高。
 #[test]
 fn anonymous_block_boxes_keep_text_around_block_siblings() {

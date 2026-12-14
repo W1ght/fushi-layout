@@ -3653,13 +3653,20 @@ impl<'a> LayoutContext<'a> {
         if let Some(&w) = self.width_override.get(&parent) {
             return Some(w);
         }
-        match self.style(parent).width {
+        // 百分比相对包含块的内容盒（Blink `ContainingBlockLogicalWidthForContent` 取父盒的
+        // `ContentLogicalWidth`）；父盒 `box-sizing: border-box` 时指定值含内边距与边框，要扣掉，
+        // 与 containing_block_definite_height 同一规则。
+        let ps = self.style(parent);
+        let [_, pr, _, pl] = ps.padding;
+        let [_, br, _, bl] = ps.border_width;
+        let specified = match ps.width {
             LengthOrAuto::Px(w) => Some(w),
             LengthOrAuto::Percent(p) => self
                 .containing_block_definite_width(parent)
                 .map(|pw| pw * p / 100.0),
             length => self.resolve_length_raw(length, None),
-        }
+        };
+        specified.map(|w| Self::to_content_size(w, pl + pr + bl + br, ps.box_sizing))
     }
 
     /// 收集子树中所有文本节点的字素簇矩形快照（供正交子盒试排版后无副作用恢复）。
