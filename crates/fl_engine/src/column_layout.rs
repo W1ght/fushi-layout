@@ -1129,7 +1129,7 @@ impl LayoutContext<'_> {
 
     /// 不可在内部断开的盒：嵌套碎片化上下文、与碎片化上下文正交的书写模式、非块容器、网格、
     /// 替换元素与表格。断点值也不跨过它们向上传播。
-    fn is_monolithic(&self, id: NodeId, wm: WritingMode) -> bool {
+    pub(super) fn is_monolithic(&self, id: NodeId, wm: WritingMode) -> bool {
         let style = self.style(id);
         style.columns.active()
             || self.used_writing_mode(id) != wm

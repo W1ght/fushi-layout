@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>shape-outside 的图片与渐变：参照盒为内容盒，位图按固有尺寸放在内容盒原点，渐变以内容盒为默认对象尺寸，按 alpha 阈值取形状（Blink ShapeOutsideInfo::CreateShapeForImage）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+p { margin: 0 0 10px; line-height: 18px; width: 300px; }
+.g { float: left; width: 120px; height: 90px; shape-outside: linear-gradient(to right, black 40%, transparent 80%); shape-image-threshold: 0.5; background: linear-gradient(to right, #9ab 40%, transparent 80%); }
+.d { float: right; width: 100px; height: 72px; shape-outside: linear-gradient(135deg, transparent 30%, black 70%); shape-margin: 4px; }
+.i { float: left; width: 96px; height: 96px; padding: 6px; margin: 4px; border: 2px solid #567; shape-outside: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAALUlEQVR4nGPQCFjwH4gZcGEGqAKcipAVYFWErgBDETYF/4lR8J8YBf+JUfAfAKtPad2BNe6OAAAAAElFTkSuQmCC"); }
+.s { float: left; width: 64px; height: 64px; shape-outside: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64'%3E%3Ccircle cx='32' cy='32' r='30'/%3E%3C/svg%3E"); shape-image-threshold: 0.2; }
+</style>
+</head>
+<body>
+<p><span class="g"></span>Mist fades toward the right edge, so only the solid part of the gradient keeps the words away.</p>
+<p><span class="d"></span>Diagonal light falls across the courtyard and the shadows of the arches stretch over the stones.</p>
+<p><span class="i"></span>The small triangle image keeps its natural size at the content box corner inside the padded frame.</p>
+<p><span class="s"></span>Pebbles collected on the shore fill a round jar that sits on the windowsill all year long.</p>
+</body>
+</html>

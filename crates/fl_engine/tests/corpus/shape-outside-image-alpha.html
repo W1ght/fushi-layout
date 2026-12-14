@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>shape-outside 图片：按 alpha 通道与 shape-image-threshold 取形状，shape-margin 外扩（CSS Shapes 1 §6）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+p { margin: 0 0 10px; line-height: 16px; width: 280px; }
+.a { float: left; width: 100px; height: 100px; shape-outside: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDAiIGhlaWdodD0iMTAwIj48cGF0aCBkPSJNMCAwSDEwMEwwIDEwMFoiIGZpbGw9IiMwMDAiIGZpbGwtb3BhY2l0eT0iMC44Ii8+PHJlY3QgeD0iMCIgeT0iMCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjEwMCIgZmlsbD0iIzAwMCIgZmlsbC1vcGFjaXR5PSIwLjMiLz48L3N2Zz4="); }
+.b { float: left; width: 100px; height: 100px; shape-outside: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDAiIGhlaWdodD0iMTAwIj48cGF0aCBkPSJNMCAwSDEwMEwwIDEwMFoiIGZpbGw9IiMwMDAiIGZpbGwtb3BhY2l0eT0iMC44Ii8+PHJlY3QgeD0iMCIgeT0iMCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjEwMCIgZmlsbD0iIzAwMCIgZmlsbC1vcGFjaXR5PSIwLjMiLz48L3N2Zz4="); shape-image-threshold: 0.5; shape-margin: 5px; }
+</style>
+</head>
+<body>
+<p><span class="a"></span>The faint strip on the left counts toward the shape because any visible alpha above zero belongs to it, so these lines keep their distance.</p>
+<p><span class="b"></span>With a threshold of one half only the darker triangle remains, and the margin pushes every line a few pixels further from its slope.</p>
+</body>
+</html>

@@ -124,7 +124,8 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 - 静态页面在加载锁定字体表前预热页面使用的字体，避免纵中横回退布局漂移（#41）。脚本和嵌入文档不做预热。可用 `conformance/reference/extract.stress.mjs` 在独立目录比较 L1 与图片。
 - 矩阵入口 `conformance/reference/batch.mjs` 默认串行提取，CI 采集参考时显式指定单并发；单独调用 `extract.mjs` 的默认并发度不变。
 - 字素簇在 ICU4X 切分后按 Unicode 17.0 GB9c 合并连写，高棉 coeng、缅文 virama 等与后一辅音同簇。高棉文在 normal / keep-all / anywhere 下仍有词典切词差异，泰文个别词界与 Chromium（ICU4C 词典）不同，见 `scripts/layout_probe.mjs`。
-- 文字与盒布局覆盖部分 CSS；多栏支持固定高度的横排等宽列，顺序填充时依据实际行高、孤行、寡行和避免断开规则分片。默认栏平衡、竖向分栏、含浮动的分片和逐页导出仍有缺口。
+- 文字与盒布局覆盖部分 CSS；多栏支持固定高度的横排等宽列，顺序填充时依据实际行高、孤行、寡行和避免断开规则分片。浮动是平行流：可拆分的浮动在内部断开续到下一栏；不可拆分的浮动放不下时在排版期就断在它之前、移到下一栏栏顶，原栏里它旁边的行按全宽排版（`src/floats.rs` 的 `place_float_in_flow`、`src/column_layout.rs`）。默认栏平衡、竖向分栏和逐页导出仍有缺口。
+- 浮动按 Blink `ExclusionSpace` 实现（`src/floats.rs`）：一个块格式化上下文共享一个排除区，浮动伸出父块后仍影响后续兄弟；行盒逐行求可用区间（含 `shape-outside` 的 circle / ellipse / inset / `rect()` / `xywh()` / polygon / `path()` / 盒关键字 / 图片与线性渐变的 alpha 阈值和 `shape-margin`，见 `src/shapes.rs`），`clear` 计算清除间隙，新格式化上下文逐机会避让。行内内容中间的浮动按 Blink 的 unpositioned float 处理：不拆开行内内容，放得下就放在当前行、否则放在下一行的顶边（`break_lines_around_floats`）。竖排书写模式的浮动用逻辑坐标登记在独立的排除区里，处理块级浮动、行内浮动、`clear` 与逐列可用高度（`src/vertical_floats.rs`）；竖排的 `shape-outside` 与新格式化上下文避让尚未实现。
 - 字体栅格化、复杂 SVG、动画和完整层叠上下文等仍需分别核验。L1 通过不能替代 L2 与 L3。
 
 ## 实现来源

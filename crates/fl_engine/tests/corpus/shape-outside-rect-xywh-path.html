@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>shape-outside 的 rect()、xywh() 计算为 inset()，path() 栅格化后按像素行取区间（CSS Shapes 1 §4、Blink CreateRasterShapeFromPath）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+p { margin: 0 0 10px; line-height: 18px; width: 300px; }
+.r { float: left; width: 100px; height: 90px; shape-outside: rect(10px 60% auto 0 round 12px); background: #cde; }
+.x { float: right; width: 110px; height: 80px; shape-outside: xywh(30% 8px 50px 60% round 10px / 20px); shape-margin: 5px; background: #edc; }
+.p { float: left; width: 100px; height: 90px; shape-outside: path("M0,0 L100,0 L20,45 L100,90 L0,90 Z"); background: #dce; }
+.e { float: left; width: 100px; height: 90px; shape-outside: path(evenodd, "M0 0 H90 V90 H0 Z M20 20 H70 V70 H20 Z"); shape-margin: 3px; }
+</style>
+</head>
+<body>
+<p><span class="r"></span>Painted shutters open onto a narrow lane where a baker stacks loaves on a cart before sunrise.</p>
+<p><span class="x"></span>The violin case rests by the door, its latches worn from years of rehearsals in cold church halls.</p>
+<p><span class="p"></span>Arrow-shaped signs point toward the ferry, the museum and the long beach beyond the dunes.</p>
+<p><span class="e"></span>A square frame with a hollow middle still pushes the words aside along its outer edge.</p>
+</body>
+</html>

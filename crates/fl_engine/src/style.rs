@@ -39,6 +39,8 @@ mod position_style;
 mod quirks;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
+#[path = "shape_style.rs"]
+pub(crate) mod shape_style;
 #[path = "svg_color.rs"]
 pub(crate) mod svg_color;
 pub use effects::{inset_radii, Overflow};
@@ -483,6 +485,8 @@ pub struct ComputedStyle {
     pub row_gap: f64,
     pub(crate) grid: grid_style::Grid,
     pub(crate) columns: columns::Columns,
+    /// CSS Shapes 1：浮动的 `shape-outside` / `shape-margin` / `shape-image-threshold`（不继承）。
+    pub(crate) shape: shape_style::ShapeStyle,
     pub(crate) orphans: u32,
     pub(crate) widows: u32,
     pub hyphens: Hyphens,
@@ -597,6 +601,7 @@ impl ComputedStyle {
             row_gap: 0.0,
             grid: grid_style::Grid::default(),
             columns: columns::Columns::default(),
+            shape: shape_style::ShapeStyle::default(),
             orphans: 2,
             widows: 2,
             hyphens: Hyphens::Manual,
@@ -713,6 +718,7 @@ impl ComputedStyle {
             row_gap: 0.0,
             grid: grid_style::Grid::default(),
             columns: columns::Columns::default(),
+            shape: shape_style::ShapeStyle::default(),
             orphans: parent.orphans,
             widows: parent.widows,
             hyphens: parent.hyphens,
@@ -1746,6 +1752,7 @@ fn apply_declaration(
         || apply_border_declaration(style, parent, key, val, ctx)
         || counters::apply(style, key, val)
         || columns::apply(style, parent, key, val, ctx)
+        || shape_style::apply(style, parent, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
         || svg_color::apply(style, parent, key, val)

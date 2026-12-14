@@ -67,6 +67,43 @@ fn direction(s: &str) -> Option<Direction> {
 }
 
 impl Gradient {
+    /// 作为 `<image>` 用在背景以外的属性（如 `shape-outside`）时的解析入口。
+    pub(crate) fn parse_image(raw: &str, ctx: LengthContext) -> Option<Self> {
+        Self::parse(raw, ctx)
+    }
+
+    /// 在 `width × height` 的 CSS px 图像上按像素中心求各像素的 alpha（0–255，行优先）。
+    /// 几何与绘制路径相同：渐变线过图像中心，长度为方向向量在图像上的投影。
+    /// 供 `shape-outside: <gradient>` 按 alpha 阈值取形状（Blink 先把生成图片绘制成位图再扫描）。
+    pub(crate) fn alpha_raster(&self, current: [u8; 4], width: u32, height: u32) -> Vec<u8> {
+        let (w, h) = (f64::from(width), f64::from(height));
+        let mut out = Vec::with_capacity(width as usize * height as usize);
+        if width == 0 || height == 0 {
+            return out;
+        }
+        let (dx, dy) = match self.direction {
+            Direction::Angle(degrees) => {
+                let (sin, cos) = libm::sincos(degrees.to_radians());
+                (sin, -cos)
+            }
+            Direction::Corner(a, b) => {
+                let n = libm::hypot(a * h, b * w);
+                (a * h / n, b * w / n)
+            }
+        };
+        let length = dx.abs() * w + dy.abs() * h;
+        let ramp = self.ramp(current, length);
+        for y in 0..height {
+            let v = f64::from(y) + 0.5;
+            for x in 0..width {
+                let u = f64::from(x) + 0.5;
+                let t = length * 0.5 + (u - w * 0.5) * dx + (v - h * 0.5) * dy;
+                out.push(sample(&ramp, t)[3].round().clamp(0., 255.) as u8);
+            }
+        }
+        out
+    }
+
     fn parse(raw: &str, ctx: LengthContext) -> Option<Self> {
         let (name, args) = raw.split_once('(')?;
         if !name.eq_ignore_ascii_case("linear-gradient") {
