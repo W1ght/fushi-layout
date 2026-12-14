@@ -247,6 +247,8 @@ pub(crate) fn fit_text_combine(
                 prev_char: None,
                 next_char: None,
                 extra_features: features,
+                // 这里没有元素样式；text-combine-upright 的宽度变体由调用方的特性列表给出。
+                font: crate::font_features::FontContext::normal(),
             },
         )
     };

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="line-edge-trim,text-autospace,text-align-justify">
+<title>Simplified Chinese CJK spacing smoke</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+p { margin: 0 0 8px; width: 10em; }
+.sf { text-spacing-trim: space-first; }
+.ts { text-spacing-trim: trim-start; }
+.as { text-autospace: normal; width: auto; }
+.j { text-align: justify; width: 12.5em; }
+.v { writing-mode: vertical-rl; height: 10em; }
+</style>
+</head>
+<body>
+<p class="ts">「段首的括号」从这里开始。</p>
+<p class="sf">清晨的阳光洒在窗台上「安静的一天」就这样开始了。</p>
+<p class="as">中文与English之间、版本2.0发布、全角ＡＢＣ不加间距。</p>
+<p class="j">两端对齐的测试段落，只用全角汉字组成足够长的句子，让每一行都对齐到行尾。第二行也按同样规则分配。</p>
+<div class="v sf"><p>清晨的阳光洒在窗台上「安静的一天」就这样开始了。</p></div>
+</body>
+</html>

@@ -8,6 +8,7 @@
 //! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
 
 mod burmese;
+pub(crate) mod cjk_spacing;
 mod dictbe;
 mod khmer;
 mod lao;
@@ -1545,6 +1546,7 @@ mod tests {
             prev_char: None,
             next_char: None,
             extra_features: &[],
+            font: crate::font_features::FontContext::normal(),
         };
         let run_400 = shape_run("space-all", font, base_opts);
         let has_fractional_400 = run_400
@@ -1607,6 +1609,7 @@ mod tests {
             prev_char: None,
             next_char: None,
             extra_features: &[],
+            font: crate::font_features::FontContext::normal(),
         };
         let advances = |text: &str, rtl: bool| -> Vec<f64> {
             shape_run(text, font, opts(rtl))
@@ -2033,6 +2036,9 @@ pub struct ShapedGlyph {
     pub y_advance: f64,
     pub x_offset: f64,
     pub y_offset: f64,
+    /// 合成小型大写的字形以缩小后的字号整形（Blink `SmallCapsFontData`），绘制时需用此字号；
+    /// `None` 表示沿用元素字号。
+    pub synthetic_size: Option<f64>,
 }
 
 impl ShapedGlyph {
@@ -2069,40 +2075,38 @@ pub struct ShapeOptions<'a> {
     pub prev_char: Option<char>,
     pub next_char: Option<char>,
     pub extra_features: &'a [Feature],
+    /// 元素的 OpenType 特性属性（font-variant-*、font-feature-settings 等）与书写模式上下文。
+    pub font: crate::font_features::FontContext<'a>,
 }
 
-/// 按 Blink `SetHanKerning` 与 `HanKerning::GetCharType` 判定字符的标点挤压类别。
+/// 按 Blink `HanKerning::GetCharType` 判定字符的标点挤压类别：原始类别见
+/// [`cjk_spacing::han_kerning_char_type`]，句读 / 冒号 / 分号 / 弯引号再按字体字形边界解析。
 fn classify_han_punct(ch: char, data: &HanKerningFontData) -> HanPunctClass {
-    match ch {
-        '‘' | '“' => {
+    use cjk_spacing::HanKerningCharType as Raw;
+    match cjk_spacing::han_kerning_char_type(ch) {
+        Raw::Other => HanPunctClass::Other,
+        Raw::Open => HanPunctClass::Open,
+        Raw::Close => HanPunctClass::Close,
+        Raw::Middle => HanPunctClass::Middle,
+        Raw::OpenNarrow => HanPunctClass::OpenNarrow,
+        Raw::CloseNarrow => HanPunctClass::CloseNarrow,
+        Raw::Dot => data.type_for_dot,
+        Raw::Colon => data.type_for_colon,
+        Raw::Semicolon => data.type_for_semicolon,
+        Raw::OpenQuote => {
             if data.is_quote_fullwidth {
                 HanPunctClass::Open
             } else {
                 HanPunctClass::OpenNarrow
             }
         }
-        '’' | '”' => {
+        Raw::CloseQuote => {
             if data.is_quote_fullwidth {
                 HanPunctClass::Close
             } else {
                 HanPunctClass::CloseNarrow
             }
         }
-        '、' | '。' | '，' | '．' => data.type_for_dot,
-        '：' => data.type_for_colon,
-        '；' => data.type_for_semicolon,
-        '\u{3000}' | '\u{00B7}' | '\u{2027}' | '\u{30FB}' => HanPunctClass::Middle,
-        '「' | '『' | '（' | '〔' | '［' | '｛' | '〈' | '《' | '【' | '〝' | '｟' => {
-            HanPunctClass::Open
-        }
-        '」' | '』' | '）' | '〕' | '］' | '｝' | '〉' | '》' | '】' | '〞' | '〟' | '｠' => {
-            HanPunctClass::Close
-        }
-        _ => match maps::general_category().get(ch) {
-            icu_properties::GeneralCategory::OpenPunctuation => HanPunctClass::OpenNarrow,
-            icu_properties::GeneralCategory::ClosePunctuation => HanPunctClass::CloseNarrow,
-            _ => HanPunctClass::Other,
-        },
     }
 }
 
@@ -2112,9 +2116,11 @@ pub(crate) fn allows_end_trim(ch: char, font: &LoadedFont, opts: ShapeOptions<'_
     // 即使字体提供 halt，也不因此额外增加一个能装下句读点的断行机会。
     // 字体没有 halt / vhal 时 Blink 不做 HanKerning，也就无从压缩。
     // 句读点、冒号、分号即使按字体归为 Close 类，也只参与相邻挤压，不作为行尾压缩对象。
+    // Blink `ShapingLineBreaker` 只对 `MaybeHanKerningClose`（闭括号与闭弯引号）尝试行末挤压，
+    // 句读、冒号、分号的原始类别不在其中。
     let data = font.han_kerning_data(opts.vertical, opts.lang);
     data.has_alternate_spacing
-        && !matches!(ch, '、' | '。' | '，' | '．' | '：' | '；')
+        && cjk_spacing::maybe_han_kerning_close(ch)
         && classify_han_punct(ch, &data) == HanPunctClass::Close
 }
 
@@ -2247,15 +2253,17 @@ fn compute_han_kerning_features(
         .next_char
         .map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
 
+    // 字体有 `chws` / `vchw`（Blink `has_contextual_spacing`）时段内交给字体特性，
+    // 这里只补字体特性管不到的段首（与前文）与段尾（与后文）两处边界。
+    let contextual = font_data.has_contextual_spacing;
+    let last = chars.len() - 1;
     let mut features: Vec<Feature> = Vec::new();
     for (i, &(bs, be, cur)) in chars.iter().enumerate() {
         let prev_t = if i > 0 { chars[i - 1].2 } else { prev_outer };
-        let next_t = if i + 1 < chars.len() {
-            chars[i + 1].2
-        } else {
-            next_outer
-        };
-        if should_kern_open(cur, prev_t) || should_kern_close(next_t, cur) {
+        let next_t = if i < last { chars[i + 1].2 } else { next_outer };
+        let kern_open = (!contextual || i == 0) && should_kern_open(cur, prev_t);
+        let kern_close = (!contextual || i == last) && should_kern_close(next_t, cur);
+        if kern_open || kern_close {
             features.push(Feature::new(tag, 1, bs..be));
         }
     }
@@ -2333,7 +2341,7 @@ pub(crate) fn shape_context_run_within(
         current = Some(sc);
     }
     if ranges.is_empty() {
-        return shape_script(text, font, opts, previous, before, after);
+        return shape_with_caps(text, font, opts, previous, before, after);
     }
     ranges.push(start..text.len());
     if opts.rtl && !opts.vertical {
@@ -2365,7 +2373,7 @@ pub(crate) fn shape_context_run_within(
         // 文字系统分段的前后文接上段外上下文，与整段文本里的位置一致。
         let pre_context = [before, &text[..range.start]].concat();
         let post_context = [&text[range.end..], after].concat();
-        let run = shape_script(
+        let run = shape_with_caps(
             &text[range.clone()],
             font,
             local,
@@ -2462,6 +2470,98 @@ fn mark_fraction(
     None
 }
 
+/// 按 Blink `HarfBuzzShaper::ShapeSegment` 处理 `font-variant-caps`：字体完整支持时直接叠加
+/// 大小写特性；否则按 `SmallCapsIterator` 切分大小写段，按需转换大小写并以 0.7 倍字号合成。
+fn shape_with_caps(
+    text: &str,
+    font: &LoadedFont,
+    opts: ShapeOptions<'_>,
+    previous: Option<char>,
+    before: &str,
+    after: &str,
+) -> ShapedRun {
+    use crate::font_features::{
+        case_map_with_clusters, small_caps_runs, synthetic_small_caps_size, to_mapped, to_original,
+        Caps, CapsSupport,
+    };
+    let variant = opts.font.variant;
+    if variant.caps == Caps::Normal || text.is_empty() {
+        return shape_script(text, font, opts, previous, before, after, Caps::Normal);
+    }
+    let script = {
+        let mut probe = UnicodeBuffer::new();
+        probe.push_str(text);
+        probe.guess_segment_properties();
+        probe.script()
+    };
+    let support = CapsSupport::new(font, variant.caps, variant.synthesis_small_caps, script);
+    if !support.needs_run_case_splitting() {
+        let caps = support.feature_to_use(crate::font_features::CaseRun::SameCase);
+        return shape_script(text, font, opts, previous, before, after, caps);
+    }
+    let mut pieces = small_caps_runs(text);
+    if opts.rtl && !opts.vertical {
+        pieces.reverse();
+    }
+    let mut result = ShapedRun {
+        font_family: font.family.clone(),
+        total_advance: 0.,
+        glyphs: Vec::new(),
+    };
+    for (range, run_case) in pieces {
+        let intend = support.case_change(run_case);
+        let synthetic = support.needs_synthetic_font(run_case);
+        let (mapped, table) = case_map_with_clusters(&text[range.clone()], intend, opts.lang);
+        let mut local = opts;
+        if synthetic {
+            local.font_size = synthetic_small_caps_size(opts.font_size);
+        }
+        if range.start > 0 {
+            local.prev_char = text[..range.start].chars().next_back();
+        }
+        if range.end < text.len() {
+            local.next_char = text[range.end..].chars().next();
+        }
+        let mut features = Vec::new();
+        // rustybuzz 的 `Feature::end` 含端点；区间先换到本段，再换到映射后的字节偏移。
+        for feat in opts.extra_features {
+            let (first, last) = (feat.start as usize, feat.end as usize);
+            if last < range.start || first >= range.end {
+                continue;
+            }
+            let mut f = *feat;
+            f.start = to_mapped(&table, first.saturating_sub(range.start), mapped.len()) as u32;
+            f.end = if last + 1 >= range.end {
+                u32::MAX
+            } else {
+                to_mapped(&table, last + 1 - range.start, mapped.len()).saturating_sub(1) as u32
+            };
+            features.push(f);
+        }
+        local.extra_features = &features;
+        let pre = format!("{before}{}", &text[..range.start]);
+        let post = format!("{}{after}", &text[range.end..]);
+        let run = shape_script(
+            &mapped,
+            font,
+            local,
+            previous.filter(|_| range.start == 0),
+            &pre,
+            &post,
+            support.feature_to_use(run_case),
+        );
+        result.total_advance += run.total_advance;
+        result.glyphs.extend(run.glyphs.into_iter().map(|mut g| {
+            g.cluster_byte = range.start + to_original(&table, g.cluster_byte);
+            if synthetic {
+                g.synthetic_size = Some(local.font_size);
+            }
+            g
+        }));
+    }
+    result
+}
+
 fn shape_script(
     text: &str,
     font: &LoadedFont,
@@ -2469,6 +2569,7 @@ fn shape_script(
     previous: Option<char>,
     before: &str,
     after: &str,
+    caps: crate::font_features::Caps,
 ) -> ShapedRun {
     let Some(face) = font.rustybuzz_face(opts.font_weight) else {
         return ShapedRun {
@@ -2527,6 +2628,11 @@ fn shape_script(
                 }
             }
         }
+        // font-language-override 只替换交给 HarfBuzz 的语言（Blink
+        // `GetLanguageFromFontDescription`）；默认脚本推断与 HanKerning 仍用内容语言。
+        if let Some(hb_lang) = opts.font.variant.override_language() {
+            buffer.set_language(hb_lang);
+        }
 
         if let Some(ch) = previous {
             // 只借用 script，不能把前文塞进待绘字串或改变 cluster 的字节偏移。
@@ -2539,13 +2645,13 @@ fn shape_script(
         buffer
     };
 
-    let mut features: Vec<Feature> = Vec::new();
-    // CSS Text 3 §8.2：非零 letter-spacing 禁用可选连字（liga / clig）。
-    if opts.letter_spacing.abs() > 1e-6 {
-        features.push(Feature::new(Tag::from_bytes(b"liga"), 0, ..));
-        features.push(Feature::new(Tag::from_bytes(b"clig"), 0, ..));
-    }
-    if opts.han_kerning {
+    // 顺序对齐 Blink：`ShapeRange` 前插的 alternates、`CapsFeatureSettingsScopedOverlay`
+    // 前插的大小写特性、`FromFontDescription`（含 letter-spacing 关闭可选连字、chws 默认值），
+    // 最后是 HanKerning 的 halt / vhal 区间。同标签的全局特性后者生效。
+    let (mut features, han_allowed) =
+        opts.font
+            .features(font, caps, opts.letter_spacing, opts.vertical);
+    if opts.han_kerning && han_allowed {
         features.extend(compute_han_kerning_features(text, font, opts));
     }
     features.extend_from_slice(opts.extra_features);
@@ -2614,8 +2720,7 @@ fn shape_script(
         && !opts.rtl
         && face.is_variable()
         && face.variation_coordinates().iter().any(|v| v.get() != 0)
-        && !opts
-            .extra_features
+        && !features
             .iter()
             .any(|f| f.tag == Tag::from_bytes(b"kern") && f.value == 0);
     for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
@@ -2718,6 +2823,7 @@ fn shape_script(
             y_advance: y_adv,
             x_offset: x_off,
             y_offset: y_off,
+            synthetic_size: None,
         });
     }
 

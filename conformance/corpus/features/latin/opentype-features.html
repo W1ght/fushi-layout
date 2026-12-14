@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/opentype-features">
+<title>Latin OpenType features: kerning, ligatures, numerals, caps and settings</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+@font-feature-values "FL Noto Serif" {
+  @styleset { quiet: 1; pair: 2 3; }
+  @character-variant { tail: 1 2; }
+  @stylistic { lean: 1; }
+}
+body { margin: 8px; font-family: var(--fl-font-latin); }
+p { margin: 0 0 4px; width: 26em; }
+.kern-none { font-kerning: none; }
+.kern-normal { font-kerning: normal; }
+.lig-none { font-variant-ligatures: none; }
+.lig-no-common { font-variant-ligatures: no-common-ligatures; }
+.lig-extra { font-variant-ligatures: discretionary-ligatures historical-ligatures; }
+.lig-no-calt { font-variant-ligatures: no-contextual; }
+.spaced { letter-spacing: 0.08em; font-variant-ligatures: discretionary-ligatures; }
+.speed { text-rendering: optimizeSpeed; }
+.speed-common { text-rendering: optimizeSpeed; font-variant-ligatures: common-ligatures; }
+.legible { text-rendering: optimizeLegibility; }
+.num-old { font-variant-numeric: oldstyle-nums proportional-nums; }
+.num-tab { font-variant-numeric: lining-nums tabular-nums slashed-zero; }
+.num-frac { font-variant-numeric: diagonal-fractions ordinal; }
+.num-stack { font-variant-numeric: stacked-fractions; }
+.pos-sub { font-variant-position: sub; }
+.pos-sup { font-variant-position: super; }
+.caps-small { font-variant-caps: small-caps; }
+.caps-all { font-variant-caps: all-small-caps; }
+.caps-petite { font-variant-caps: petite-caps; }
+.caps-all-petite { font-variant-caps: all-petite-caps; }
+.caps-unicase { font-variant-caps: unicase; }
+.caps-titling { font-variant-caps: titling-caps; }
+.legacy-small { font-variant: small-caps; }
+.shorthand { font-variant: no-common-ligatures oldstyle-nums small-caps; }
+.settings { font-feature-settings: "liga" 0, "onum", "smcp" on; }
+.settings-off { font-feature-settings: "kern" off, "calt" 0; }
+.settings-override { font-variant-numeric: oldstyle-nums; font-feature-settings: "onum" 0, "lnum"; }
+.alt-hist { font-variant-alternates: historical-forms; }
+.alt-named { font-variant-alternates: styleset(quiet, pair) character-variant(tail) stylistic(lean); }
+.lang-trk { font-language-override: "TRK"; }
+.lang-dflt { font-language-override: "dflt"; }
+</style>
+</head>
+<body>
+<p>Default: AVATAR Wave Toy, office affluent fjord 0123456789 1/2.</p>
+<p class="kern-none">Kerning off: AVATAR Wave Toy, LT VA Yo.</p>
+<p class="kern-normal">Kerning normal: AVATAR Wave Toy, LT VA Yo.</p>
+<p class="lig-none">No ligatures: office affluent shuffle fjord.</p>
+<p class="lig-no-common">No common ligatures: office affluent shuffle.</p>
+<p class="lig-extra">Extra ligatures: ct st spectacle fistful.</p>
+<p class="lig-no-calt">No contextual alternates: office affluent.</p>
+<p class="spaced">Spaced text drops optional ligatures: office spectacle.</p>
+<p class="speed">Speed rendering: office affluent waffle.</p>
+<p class="speed-common">Speed rendering, ligatures forced: office affluent.</p>
+<p class="legible">Legible rendering: office AVATAR waffle.</p>
+<p class="num-old">Oldstyle figures 1234567890 and 3.14159.</p>
+<p class="num-tab">Tabular figures 1111 / 8888 / 0000.</p>
+<p class="num-frac">Fractions 1/2 3/4 7/8 and 1st 2nd 3rd.</p>
+<p class="num-stack">Stacked fractions 1/2 5/8.</p>
+<p>Chemistry H<span class="pos-sub">2</span>O and x<span class="pos-sup">3</span> plus mc<span class="pos-sup">2</span>.</p>
+<p class="caps-small">Small caps: Quiet Morning Walk 2024.</p>
+<p class="caps-all">All small caps: Quiet Morning Walk.</p>
+<p class="caps-petite">Petite caps: Quiet Morning Walk.</p>
+<p class="caps-all-petite">All petite caps: Quiet Morning Walk.</p>
+<p class="caps-unicase">Unicase: Quiet Morning Walk.</p>
+<p class="caps-titling">Titling caps: QUIET MORNING WALK.</p>
+<p class="legacy-small">Legacy shorthand small caps: Garden Path.</p>
+<p class="shorthand">Shorthand mix: office 1984 Garden Path.</p>
+<p class="settings">Settings list: office 1984 Garden Path.</p>
+<p class="settings-off">Settings off: AVATAR Wave office.</p>
+<p class="settings-override">Settings after variants: 1234567890.</p>
+<p class="alt-hist">Historical forms: best wishes first.</p>
+<p class="alt-named">Named alternates: quiet garden agate gallery.</p>
+<p class="lang-trk">Language override: fit office iki.</p>
+<p class="lang-dflt" lang="tr">Default system override: fit office iki.</p>
+</body>
+</html>

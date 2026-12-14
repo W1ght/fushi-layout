@@ -46,6 +46,7 @@ impl LayoutContext<'_> {
                 prev_char: None,
                 next_char: None,
                 extra_features: &[],
+                font: crate::font_features::FontContext::new(style, self.fonts),
             },
         );
         if shaped.glyphs.is_empty() {

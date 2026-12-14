@@ -411,7 +411,25 @@ pub enum TextCombineUpright {
 pub enum TextSpacingTrim {
     Normal,
     SpaceAll,
+    /// Blink `kSpaceFirst`：段首不挤压，折行后的行首挤压开标点。
+    SpaceFirst,
     TrimStart,
+}
+
+/// CSS Text 4 `text-autospace`。Blink（CfT 158）只接受 `no-autospace`（初始值）与 `normal`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAutospace {
+    NoAutospace,
+    Normal,
+}
+
+/// CSS Text 4 `text-justify`（Blink `TextJustify`）；`distribute` 在解析时映射为 `inter-character`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextJustify {
+    Auto,
+    None,
+    InterWord,
+    InterCharacter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,6 +493,8 @@ pub struct ComputedStyle {
     /// 合成斜体在字形局部坐标系中的切变系数。单独继承，避免把合成开关当作样式。
     pub(crate) font_skew: f64,
     pub(crate) synthesize_style: bool,
+    /// OpenType 特性相关的继承属性（font-variant-*、font-feature-settings 等）。
+    pub(crate) font_variant: crate::font_features::FontVariantStyle,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     font_size_adjust: Option<f64>,
     weight_axis: Option<u16>,
@@ -491,6 +511,8 @@ pub struct ComputedStyle {
     pub ruby_overhang: RubyOverhang,
     pub text_combine_upright: TextCombineUpright,
     pub text_spacing_trim: TextSpacingTrim,
+    pub text_autospace: TextAutospace,
+    pub text_justify: TextJustify,
     pub text_emphasis: Option<String>,
     pub(crate) emphasis_color: Option<[u8; 4]>,
     pub(crate) emphasis_under: bool,
@@ -611,6 +633,7 @@ impl ComputedStyle {
             font_weight: 400,
             font_skew: 0.,
             synthesize_style: true,
+            font_variant: crate::font_features::FontVariantStyle::NORMAL,
             font_size_adjust: None,
             weight_axis: None,
             legacy_break_word: false,
@@ -626,6 +649,8 @@ impl ComputedStyle {
             ruby_overhang: RubyOverhang::Auto,
             text_combine_upright: TextCombineUpright::None,
             text_spacing_trim: TextSpacingTrim::Normal,
+            text_autospace: TextAutospace::NoAutospace,
+            text_justify: TextJustify::Auto,
             text_emphasis: None,
             emphasis_color: None,
             emphasis_under: false,
@@ -741,6 +766,7 @@ impl ComputedStyle {
             font_weight: parent.font_weight,
             font_skew: parent.font_skew,
             synthesize_style: parent.synthesize_style,
+            font_variant: parent.font_variant.clone(),
             font_size_adjust: parent.font_size_adjust,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
@@ -756,6 +782,8 @@ impl ComputedStyle {
             ruby_overhang: parent.ruby_overhang,
             text_combine_upright: parent.text_combine_upright,
             text_spacing_trim: parent.text_spacing_trim,
+            text_autospace: parent.text_autospace,
+            text_justify: parent.text_justify,
             text_emphasis: parent.text_emphasis.clone(),
             emphasis_color: parent.emphasis_color,
             emphasis_under: parent.emphasis_under,
@@ -1094,6 +1122,10 @@ impl StyleEngine {
                         self.counter_styles.push((Vec::new(), layer, rule));
                     }
                 }
+                continue;
+            }
+            if let Some(families) = strip_prefix_ci(header, "@font-feature-values") {
+                fonts.add_feature_values(families, body);
                 continue;
             }
             if let Some(layer_name) = strip_prefix_ci(header, "@layer") {
@@ -1904,6 +1936,7 @@ fn apply_declaration(
     let val = value.trim();
     table_style::apply(style, parent, key, val, ctx)
         || apply_display_declaration(style, parent, key, val)
+        || crate::font_features::apply(&mut style.font_variant, &parent.font_variant, key, val)
         || apply_writing_and_font_declaration(style, parent, key, val, ctx)
         || apply_text_declaration(style, parent, key, val, ctx)
         || gradient::apply(style, parent, key, val, ctx)
@@ -2129,8 +2162,6 @@ fn apply_writing_and_font_declaration(
                 style.unicode_bidi = v;
             }
         }
-        // 默认整形已经按字体表执行 kerning；不支持 none 时不可向 @supports 声称支持。
-        "font-kerning" if matches!(val.to_ascii_lowercase().as_str(), "normal" | "auto") => {}
         "font-family" => {
             if val.eq_ignore_ascii_case("inherit") {
                 style.font_family = parent.font_family.clone();
@@ -2161,20 +2192,26 @@ fn apply_writing_and_font_declaration(
         "font-synthesis" => {
             let lower = val.to_ascii_lowercase();
             let parts: Vec<_> = lower.split_ascii_whitespace().collect();
-            style.synthesize_style = match &parts[..] {
-                ["none"] => false,
-                ["inherit" | "unset"] => parent.synthesize_style,
-                ["initial"] => true,
+            // font-synthesis 简写同时设置 font-synthesis-small-caps。
+            let (synth_style, small_caps) = match &parts[..] {
+                ["none"] => (false, false),
+                ["inherit" | "unset"] => (
+                    parent.synthesize_style,
+                    parent.font_variant.synthesis_small_caps,
+                ),
+                ["initial"] => (true, true),
                 keys if !keys.is_empty()
                     && keys.iter().enumerate().all(|(i, k)| {
                         matches!(*k, "style" | "weight" | "small-caps" | "position")
                             && !keys[..i].contains(k)
                     }) =>
                 {
-                    keys.contains(&"style")
+                    (keys.contains(&"style"), keys.contains(&"small-caps"))
                 }
                 _ => return true,
             };
+            style.synthesize_style = synth_style;
+            style.font_variant.synthesis_small_caps = small_caps;
         }
         "font-weight" => {
             if val.eq_ignore_ascii_case("inherit") {
@@ -2411,8 +2448,25 @@ fn apply_text_declaration(
             style.text_spacing_trim = match val.to_ascii_lowercase().as_str() {
                 "normal" => TextSpacingTrim::Normal,
                 "space-all" => TextSpacingTrim::SpaceAll,
+                "space-first" => TextSpacingTrim::SpaceFirst,
                 "trim-start" => TextSpacingTrim::TrimStart,
                 _ => style.text_spacing_trim,
+            };
+        }
+        "text-autospace" => {
+            style.text_autospace = match val.to_ascii_lowercase().as_str() {
+                "normal" => TextAutospace::Normal,
+                "no-autospace" => TextAutospace::NoAutospace,
+                _ => style.text_autospace,
+            };
+        }
+        "text-justify" => {
+            style.text_justify = match val.to_ascii_lowercase().as_str() {
+                "auto" => TextJustify::Auto,
+                "none" => TextJustify::None,
+                "inter-word" => TextJustify::InterWord,
+                "inter-character" | "distribute" => TextJustify::InterCharacter,
+                _ => style.text_justify,
             };
         }
         "text-emphasis"
