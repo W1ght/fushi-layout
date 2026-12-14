@@ -22,7 +22,7 @@ use std::ops::Range;
 
 use super::{
     line_indent, trim_trailing_spaces, CollapsedMark, InlineItem, InlinePayload, LayoutContext,
-    LineInfo, NodeId,
+    LineInfo, NodeId, ParagraphContext,
 };
 use crate::style::{ComputedStyle, TextAlign, TextWrapStyle, WhiteSpace};
 use crate::text::{shape_run, ShapeOptions};
@@ -299,7 +299,11 @@ impl LayoutContext<'_> {
     ) -> i64 {
         let end = trim_trailing_spaces(items, line.range.start, line.range.end);
         let mut used = line_indent(style, width, first)
-            + self.measure_line_inline_size(&items[line.range.start..end], vertical);
+            + self.measure_line_inline_size(
+                &items[line.range.start..end],
+                vertical,
+                ParagraphContext::around(items, line.range.start, end),
+            );
         if let Some(owner) = line.hyphen_owner {
             used += self.hyphen_advance(owner);
         }
@@ -409,8 +413,13 @@ impl LayoutContext<'_> {
         };
 
         // `ComputeCandidates`：首尾哨兵之间是全部软断行机会。
-        let measure =
-            |end: usize| -> f32 { self.measure_line_inline_size(&items[s..end], vertical) as f32 };
+        let measure = |end: usize| -> f32 {
+            self.measure_line_inline_size(
+                &items[s..end],
+                vertical,
+                ParagraphContext::around(items, s, end),
+            ) as f32
+        };
         let candidate = |offset: usize, hyphen: Option<NodeId>| -> Candidate {
             let pos_no_break = measure(offset);
             let trimmed = trim_trailing_spaces(items, s, offset);
