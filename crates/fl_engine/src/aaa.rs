@@ -1255,6 +1255,53 @@ impl Path {
             last_move: 0,
         }
     }
+
+    /// 转成 tiny-skia 路径，供只有 tiny-skia 实现的几何运算（描边 `SkStroke`、虚线
+    /// `SkDashPath`）使用。tiny-skia 没有圆锥曲线：圆锥按 `SkAutoConicToQuads`（容差 0.25，
+    /// 与边构建时相同）拆成二次曲线。空路径返回 `None`。
+    pub(crate) fn to_tiny(&self) -> Option<tiny_skia::Path> {
+        let mut b = tiny_skia::PathBuilder::new();
+        let (mut pi, mut wi) = (0, 0);
+        for verb in &self.verbs {
+            let p = &self.pts;
+            match verb {
+                Verb::Move => {
+                    b.move_to(p[pi].x, p[pi].y);
+                    pi += 1;
+                }
+                Verb::Line => {
+                    b.line_to(p[pi].x, p[pi].y);
+                    pi += 1;
+                }
+                Verb::Quad => {
+                    b.quad_to(p[pi].x, p[pi].y, p[pi + 1].x, p[pi + 1].y);
+                    pi += 2;
+                }
+                Verb::Conic => {
+                    let w = self.weights.get(wi).copied().unwrap_or(1.);
+                    wi += 1;
+                    let quads = clip::conic_to_quads(&[p[pi - 1], p[pi], p[pi + 1]], w, CONIC_TOL);
+                    for q in quads.windows(3).step_by(2) {
+                        b.quad_to(q[1].x, q[1].y, q[2].x, q[2].y);
+                    }
+                    pi += 2;
+                }
+                Verb::Cubic => {
+                    b.cubic_to(
+                        p[pi].x,
+                        p[pi].y,
+                        p[pi + 1].x,
+                        p[pi + 1].y,
+                        p[pi + 2].x,
+                        p[pi + 2].y,
+                    );
+                    pi += 3;
+                }
+                Verb::Close => b.close(),
+            }
+        }
+        b.finish()
+    }
 }
 
 /// 设备坐标下的 `SkPathRaw`。
@@ -4022,10 +4069,10 @@ pub(crate) fn fill_rect(pixmap: &mut tiny_skia::Pixmap, rect: [f32; 4], color: [
     blit::anti_fill_rect(dev, &clip, &mut sink);
 }
 
-/// 裁剪路径的覆盖率：`SkAAClip::setPath`——`ibounds = roundOut(路径包围盒) ∩ 裁剪`，再以
-/// `SkAAClip::Builder::Blitter` 为真实 blitter 调 `SkScan::AntiFillPath(..., forceRLE = true)`。
-/// 非零环绕、坐标为设备坐标，返回 `width × height` 的覆盖率。
-pub(crate) fn clip_coverage(path: &Path, width: u32, height: u32) -> Vec<u8> {
+/// 裁剪路径的覆盖率：`SkAAClip::setPath`——反向填充时 `ibounds` 取整个裁剪，否则
+/// `ibounds = roundOut(路径包围盒) ∩ 裁剪`，再以 `SkAAClip::Builder::Blitter` 为真实 blitter 调
+/// `SkScan::AntiFillPath(..., forceRLE = true)`。坐标为设备坐标，返回 `width × height` 的覆盖率。
+pub(crate) fn clip_coverage(path: &Path, fill: FillType, width: u32, height: u32) -> Vec<u8> {
     let clip = IRect {
         l: 0,
         t: 0,
@@ -4033,8 +4080,13 @@ pub(crate) fn clip_coverage(path: &Path, width: u32, height: u32) -> Vec<u8> {
         b: i32::try_from(height).unwrap_or(i32::MAX),
     };
     let mut cov = blit::Coverage::new(clip);
-    if let Some(raw) = RawPath::new(path, Transform::identity(), FillType::WINDING) {
-        if let Some(ibounds) = round_out(raw.bounds).intersect(&clip) {
+    if let Some(raw) = RawPath::new(path, Transform::identity(), fill) {
+        let ibounds = if fill.inverse {
+            Some(clip).filter(|c| !c.is_empty())
+        } else {
+            round_out(raw.bounds).intersect(&clip)
+        };
+        if let Some(ibounds) = ibounds {
             cov.bounds = ibounds;
             anti_fill_path(&raw, ibounds, &mut cov, true);
         }
@@ -4214,7 +4266,7 @@ mod tests {
         p.conic_to(2., 14., 2., 8., w);
         p.conic_to(2., 2., 8., 2., w);
         p.close();
-        let cov = clip_coverage(&p, 16, 16);
+        let cov = clip_coverage(&p, FillType::WINDING, 16, 16);
         assert_eq!(cov[8 * 16 + 8], 255);
         assert_eq!(cov[0], 0);
         for y in 0..16 {

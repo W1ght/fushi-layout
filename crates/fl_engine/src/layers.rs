@@ -1,7 +1,7 @@
 //! CPU 端的圆角边框、溢出裁剪与图层合成。输入坐标、圆角和边框宽度均为 CSS px。
 use crate::aaa;
 use fl_engine::style::inset_radii;
-use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{FillRule, Mask, Pixmap, PixmapPaint, Transform};
 
 type Bounds = [f64; 4];
 type Radii = [[f64; 2]; 4];
@@ -218,12 +218,9 @@ pub(crate) fn composite(
         if !contour(&mut path, dpr, bounds, radii) {
             return;
         }
-        let Some(mut mask) = Mask::new(surface.width(), surface.height()) else {
+        let Some(mask) = clip_mask(surface, &path, aaa::FillType::WINDING) else {
             return;
         };
-        // `SkRasterClip::op(path)` → `SkAAClip::setPath`：裁剪路径的覆盖率经 AAA（forceRLE）生成。
-        let coverage = aaa::clip_coverage(&path, surface.width(), surface.height());
-        mask.data_mut().copy_from_slice(&coverage);
         Some(mask)
     } else {
         None
@@ -250,7 +247,15 @@ pub(crate) fn composite(
     );
 }
 
-/// fl-display/2 `push_path`：把视口 CSS px 中的路径映射到设备像素，用抗锯齿蒙版裁剪子图层。
+/// 覆盖率蒙版：`SkRasterClip::op(path)` → `SkAAClip::setPath`，抗锯齿时覆盖率经 AAA（forceRLE）生成。
+fn clip_mask(surface: &Pixmap, path: &aaa::Path, fill: aaa::FillType) -> Option<Mask> {
+    let mut mask = Mask::new(surface.width(), surface.height())?;
+    let coverage = aaa::clip_coverage(path, fill, surface.width(), surface.height());
+    mask.data_mut().copy_from_slice(&coverage);
+    Some(mask)
+}
+
+/// fl-display/2 `push_path`：把视口 CSS px 中的路径映射到设备像素，用蒙版裁剪子图层。
 /// 空路径或退化路径不可见，整层丢弃。
 pub(crate) fn composite_path(
     surface: &mut Pixmap,
@@ -262,37 +267,49 @@ pub(crate) fn composite_path(
 ) {
     use fl_engine::frame::{FillRule as Rule, PathVerb};
     let px = |[x, y]: [f64; 2]| ((x * dpr) as f32, (y * dpr) as f32);
-    let mut builder = PathBuilder::new();
+    let mut dev = aaa::Path::new();
     for verb in path {
         match *verb {
             PathVerb::Move { to } => {
                 let (x, y) = px(to);
-                builder.move_to(x, y);
+                dev.move_to(x, y);
             }
             PathVerb::Line { to } => {
                 let (x, y) = px(to);
-                builder.line_to(x, y);
+                dev.line_to(x, y);
             }
             PathVerb::Quad { ctrl, to } => {
                 let ((cx, cy), (x, y)) = (px(ctrl), px(to));
-                builder.quad_to(cx, cy, x, y);
+                dev.quad_to(cx, cy, x, y);
             }
             PathVerb::Cubic { ctrl: [a, b], to } => {
                 let ((ax, ay), (bx, by), (x, y)) = (px(a), px(b), px(to));
-                builder.cubic_to(ax, ay, bx, by, x, y);
+                dev.cubic_to(ax, ay, bx, by, x, y);
             }
-            PathVerb::Close => builder.close(),
+            PathVerb::Close => dev.close(),
         }
     }
-    let Some(path) = builder.finish() else { return };
-    let Some(mut mask) = Mask::new(surface.width(), surface.height()) else {
-        return;
-    };
     let fill = match rule {
-        Rule::Nonzero => FillRule::Winding,
-        Rule::Evenodd => FillRule::EvenOdd,
+        Rule::Nonzero => aaa::FillType::WINDING,
+        Rule::Evenodd => aaa::FillType::EVEN_ODD,
     };
-    mask.fill_path(&path, fill, antialias, Transform::identity());
+    let mask = if antialias {
+        clip_mask(surface, &dev, fill)
+    } else {
+        // 非抗锯齿裁剪走 `SkScan::FillPath`，AAA 没有对应移植（见 aaa.rs 头注释「未移植」）；
+        // tiny-skia 的非抗锯齿扫描即该函数的移植，这里沿用。
+        dev.to_tiny().and_then(|tiny| {
+            let mut mask = Mask::new(surface.width(), surface.height())?;
+            let rule = if fill.even_odd {
+                FillRule::EvenOdd
+            } else {
+                FillRule::Winding
+            };
+            mask.fill_path(&tiny, rule, false, Transform::identity());
+            Some(mask)
+        })
+    };
+    let Some(mask) = mask else { return };
     surface.draw_pixmap(
         0,
         0,
@@ -304,6 +321,8 @@ pub(crate) fn composite_path(
 }
 
 /// fl-display/2 `push_outside`：只保留圆角矩形之外的部分（Skia `ClipOp::kDifference`，抗锯齿）。
+/// `SkRasterClip::op(path, kDifference)` 先按非零环绕生成路径的 AA 裁剪，再与整幅裁剪做差
+/// （`SkAAClip` 的 difference：`a · (255 − b)`，整幅时 a = 255），即覆盖率取反。
 /// 圆角矩形为空时不裁剪。
 pub(crate) fn composite_outside(
     surface: &mut Pixmap,
@@ -312,13 +331,11 @@ pub(crate) fn composite_outside(
     bounds: Bounds,
     radii: Radii,
 ) {
-    let mut builder = PathBuilder::new();
-    let mask = if contour(&mut builder, dpr, bounds, radii) {
-        builder.finish().and_then(|path| {
-            let mut mask = Mask::new(surface.width(), surface.height())?;
-            mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+    let mut path = aaa::Path::new();
+    let mask = if contour(&mut path, dpr, bounds, radii) {
+        clip_mask(surface, &path, aaa::FillType::WINDING).map(|mut mask| {
             mask.invert();
-            Some(mask)
+            mask
         })
     } else {
         None
@@ -335,6 +352,11 @@ pub(crate) fn composite_outside(
 
 /// fl-display/2 `stroke`：沿圆角矩形轮廓描边。轮廓与 `contour` 相同，从左上角圆弧之后的
 /// 上沿起点顺时针一周（Skia `addRRect(rrect, kCW, 0)`），虚线从起点按相位 0 展开。
+///
+/// Skia 的描边是 `SkDashPath` → `SkStroke` 得到填充路径，再以非零环绕抗锯齿填充（`drawDevPath`
+/// → AAA）。AAA 没有描边实现：虚线与描边几何沿用 tiny-skia 对 `SkDashPath` / `SkStroke` 的移植
+/// （tiny-skia 无圆锥曲线，轮廓的圆锥先按 `SkAutoConicToQuads` 拆成二次曲线），得到的描边路径
+/// 交给 AAA 填充，与其他路径填充走同一光栅器。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stroke_round_rect(
     surface: &mut Pixmap,
@@ -349,11 +371,11 @@ pub(crate) fn stroke_round_rect(
     if color[3] == 0 || !width.is_finite() || width <= 0. {
         return;
     }
-    let mut builder = PathBuilder::new();
-    if !contour(&mut builder, dpr, bounds, radii) {
+    let mut outline = aaa::Path::new();
+    if !contour(&mut outline, dpr, bounds, radii) {
         return;
     }
-    let Some(mut path) = builder.finish() else {
+    let Some(mut path) = outline.to_tiny() else {
         return;
     };
     if let Some([on, off]) = dash {
@@ -375,10 +397,16 @@ pub(crate) fn stroke_round_rect(
         },
         ..Default::default()
     };
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
-    paint.anti_alias = true;
-    surface.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    let Some(filled) = path.stroke(&stroke, 1.) else {
+        return;
+    };
+    aaa::fill_path_rgba(
+        surface,
+        &aaa::Path::from_tiny(&filled),
+        aaa::FillType::WINDING,
+        Transform::identity(),
+        color,
+    );
 }
 
 #[cfg(test)]
