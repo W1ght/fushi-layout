@@ -257,6 +257,11 @@ fn script_config(
         host_driven: true,
         scripting,
         layout_provider,
+        // 对照快照必须只由输入决定：墙钟上限是唯一与机器快慢有关的约束，并行测试或慢机器上同一
+        // 词典页会因墙钟作废、快机器上却跑完（同步布局的整页重排是不经 QuickJS 轮询点的原生代码，
+        // 调试构建里尤其慢）。关掉墙钟后会话仍受确定性的执行步预算（`instruction_budget`）与
+        // 每个任务的同步布局次数上限（`max_sync_layouts`）约束，结果与机器负载无关。
+        enforce_call_time_limit: false,
         ..ScriptConfig::default()
     }
 }
