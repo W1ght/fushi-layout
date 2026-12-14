@@ -497,6 +497,9 @@ struct FlowResult {
     content_height: f64,
     margin_top: MarginStrut,
     margin_bottom: MarginStrut,
+    /// 末个非穿透子盒之后尚未落定的外边距（其下外边距与之后穿透的空块）。其后的空行按
+    /// CSS 2.1 §8.3.1「假设有下边框时上边框边所在的位置」落在这些外边距之后。
+    end_strut: MarginStrut,
     /// 没有任何不可穿透的内容（无行盒、子盒全部穿透）。
     content_collapsible: bool,
     /// 首末行盒基线的绝对 y。
@@ -1122,7 +1125,7 @@ impl<'a> LayoutContext<'a> {
             }
             if self.is_block_level(c) {
                 has_block = true;
-            } else {
+            } else if !self.is_empty_inline(c) {
                 has_inline = true;
             }
         }
@@ -1170,6 +1173,43 @@ impl<'a> LayoutContext<'a> {
                 self.box_rects.insert(id, rect);
             }
         }
+    }
+
+    /// Blink `InlineItem::IsEmptyItem`：行内盒的起止标签在没有行内方向起止边（外边距、边框、
+    /// 内边距）时是空项（`InlineItemsBuilder::AppendOpenTag` / `AppendCloseTag`），盒内也只有
+    /// 空项（可折叠空白、不生成盒的子节点、同样为空的行内盒）时整个盒不产生行内内容，
+    /// 所在行仍是空行（`LineInfo::IsEmptyLine`，没有行高）。块包在行内时，块前后只放着
+    /// 这类盒（如 `<picture>` 里的 `<source>`）的行与只放起止标签的行一样是零尺寸的空行。
+    fn is_empty_inline(&self, id: NodeId) -> bool {
+        if !matches!(self.dom.node(id).kind, NodeKind::Element { .. }) {
+            return false;
+        }
+        let tag = self.dom.tag_name(id);
+        let style = self.style(id);
+        if style.display != Display::Inline
+            || crate::images::is_replaced(tag)
+            || matches!(tag, Some("br" | "wbr"))
+        {
+            return false;
+        }
+        let inline_sides = if style.writing_mode == WritingMode::HorizontalTb {
+            [1, 3]
+        } else {
+            [0, 2]
+        };
+        if inline_sides.iter().any(|&s| {
+            style.margin[s] != 0.
+                || style.margin_auto[s]
+                || style.padding[s] != 0.
+                || style.border_width[s] > 0.
+        }) {
+            return false;
+        }
+        self.dom
+            .node(id)
+            .children
+            .iter()
+            .all(|&c| !self.participates_in_flow(c) || self.is_empty_inline(c))
     }
 
     fn participates_in_flow(&self, id: NodeId) -> bool {
@@ -1949,6 +1989,7 @@ impl<'a> LayoutContext<'a> {
                     content_height: r.height,
                     margin_top: MarginStrut::from_margin(mt),
                     margin_bottom: MarginStrut::from_margin(mb),
+                    end_strut: MarginStrut::default(),
                     content_collapsible: r.line_count == 0,
                     first_baseline: r.first_baseline,
                     last_baseline: r.last_baseline,
@@ -2033,9 +2074,9 @@ impl<'a> LayoutContext<'a> {
         // 流内布局仍按匿名块的完整高度推进，绘制和导出才改用实际片段并集。
         if style.display == Display::Inline
             && children.iter().any(|&c| self.is_block_level(c))
-            && children
-                .iter()
-                .any(|&c| self.participates_in_flow(c) && !self.is_block_level(c))
+            && children.iter().any(|&c| {
+                self.participates_in_flow(c) && !self.is_block_level(c) && !self.is_empty_inline(c)
+            })
         {
             self.split_inlines.insert(id);
         }
@@ -2050,7 +2091,7 @@ impl<'a> LayoutContext<'a> {
             let flow_children: Vec<NodeId> = children
                 .iter()
                 .copied()
-                .filter(|&c| self.participates_in_flow(c))
+                .filter(|&c| self.participates_in_flow(c) && !self.is_empty_inline(c))
                 .collect();
             if !flow_children.is_empty() && flow_children.iter().all(|&c| self.is_block_level(c)) {
                 let empty_line = |y: f64| Rect {
@@ -2059,10 +2100,17 @@ impl<'a> LayoutContext<'a> {
                     width: 0.,
                     height: 0.,
                 };
-                self.tracks.fragments.insert(
-                    id,
-                    vec![empty_line(rect.y), rect, empty_line(rect.y + rect.height)],
-                );
+                // 结束标签所在的空行跟在末个块的外边距之后（块的下外边距与空行穿透折叠，
+                // 空行位置取「假设有下边框」时的上边框边，CSS 2.1 §8.3.1）。
+                let end_y = flow_children
+                    .last()
+                    .and_then(|last| self.box_rects.get(last))
+                    .map_or(rect.y + rect.height, |last| {
+                        snap_layout_unit(last.y + last.height + flow.end_strut.value())
+                    });
+                self.tracks
+                    .fragments
+                    .insert(id, vec![empty_line(rect.y), rect, empty_line(end_y)]);
             }
         }
 
@@ -2348,6 +2396,11 @@ impl<'a> LayoutContext<'a> {
             content_height,
             margin_top: eff_mt,
             margin_bottom: eff_mb,
+            end_strut: if leading {
+                MarginStrut::default()
+            } else {
+                strut
+            },
             content_collapsible: leading,
             first_baseline: first_baseline_rel.map(|b| box_y + top_inset + b),
             last_baseline: last_baseline_rel.map(|b| box_y + top_inset + b),
@@ -2679,6 +2732,11 @@ impl<'a> LayoutContext<'a> {
             content_height,
             margin_top: eff_mt,
             margin_bottom: eff_mb,
+            end_strut: if leading {
+                MarginStrut::default()
+            } else {
+                strut
+            },
             content_collapsible: leading && content_height == 0.,
             first_baseline: first_baseline_rel.map(|b| box_y + top_inset + b),
             last_baseline: last_baseline_rel.map(|b| box_y + top_inset + b),
