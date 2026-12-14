@@ -64,7 +64,7 @@
 
 **锁定字体加载**：静态页面请求仓库的字体表时，先预热其直接引用的锁定字体文件。这个过程不向 DOM 或 document.fonts 注册新内容，作者样式表仍按原路径加载。包含脚本、iframe 或 object 的文档跳过预热。可用 conformance/reference/extract.stress.mjs 对比串行与并发的几何和截图。
 
-**确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。
+**确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。行盒的支柱（strut）与行内盒度量取自元素的**主字体**（`font-family` 的第一个族），与行里实际画了哪些字形无关：没有文字的行（只有行内块、图片）或主族是系统字体、字形却落到锁定后备族的行，行高都取决于平台的系统字体（例如 Windows 的 Times New Roman 16px 正常行高 18px），所以凡是含行内级内容的元素，其主族也必须是已加载的锁定族（`common.mjs` 的 `PRIMARY_FONT_ERRORS_JS`，两个参考端共用）。
 
 **参考答案以 CI 为准**：`reference` job 在 `ubuntu-latest` 上用锁定的 Linux x64 Chrome for Testing（`--headless=new`）生成参考答案。[工作流](../.github/workflows/ci.yml)记录版本与下载包的 SHA-256；校验通过后打印实际版本，两个浏览器测试和全部参考提取步骤使用同一个可执行文件。
 

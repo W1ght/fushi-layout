@@ -35,6 +35,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   EXTRACT_JS,
   FONT_ERRORS_JS,
+  PRIMARY_FONT_ERRORS_JS,
   assertNoBlockedRequests,
   buildDump,
   collectCases,
@@ -244,6 +245,9 @@ export async function assertLockedFonts(page, coverage, timeout) {
   );
   const fontErrors = /** @type {string[]} */ (await page.evaluate(FONT_ERRORS_JS));
   const problems = findFontProblems(report, coverage);
+  for (const p of /** @type {string[]} */ (await page.evaluate(PRIMARY_FONT_ERRORS_JS))) {
+    problems.push(`行盒主字体不是锁定字体 ${p}`);
+  }
   if (fontErrors.length || problems.length) {
     const shown = problems.slice(0, 10).join('；');
     const more = problems.length > 10 ? `……共 ${problems.length} 处` : '';

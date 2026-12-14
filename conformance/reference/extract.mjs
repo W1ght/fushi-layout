@@ -38,6 +38,7 @@ import {
   ALLOWED_LOCAL_SCHEMES,
   EXTRACT_JS,
   FONT_ERRORS_JS,
+  PRIMARY_FONT_ERRORS_JS,
   assertNoBlockedRequests,
   buildDump,
   caseIdFor,
@@ -468,9 +469,10 @@ async function assertLockedFonts(cdp, sid) {
   if (fontState.exceptionDetails) throw new Error(`字体状态查询异常：${fontState.exceptionDetails.text}`);
   const fontErrors = fontState.result?.value ?? [];
   const unlocked = await unlockedFonts(cdp, sid);
-  if (fontErrors.length || unlocked.length) {
+  const primary = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, PRIMARY_FONT_ERRORS_JS, '检查行盒主字体'));
+  if (fontErrors.length || unlocked.length || primary.length) {
     throw new Error(
-      `字体不确定：加载失败 [${fontErrors.join(', ')}]；回退到系统字体 [${unlocked.join(', ')}]。先跑 node conformance/fonts/fetch_fonts.mjs，并检查用例的 font-family。`,
+      `字体不确定：加载失败 [${fontErrors.join(', ')}]；回退到系统字体 [${unlocked.join(', ')}]；行盒主字体不是锁定字体 [${primary.join(', ')}]。先跑 node conformance/fonts/fetch_fonts.mjs，并检查用例的 font-family。`,
     );
   }
 }

@@ -229,6 +229,42 @@ export const EXTRACT_JS = String.raw`(() => {
 export const FONT_ERRORS_JS = `document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === 'error').map((f) => f.family))`;
 
 /**
+ * 行盒主字体守卫（页面里求值）：返回主字体不是锁定字体的元素描述。
+ *
+ * 行盒的支柱（strut）与行内盒的度量取自元素的**主字体**（font-family 里第一个可用的族），
+ * 与行里实际画了哪些字形无关。CSS.getPlatformFontsForNode 只报告字形用到的字体：没有文字的行
+ * （只有行内块、图片等原子盒）或主族是系统字体、字形却落到锁定后备族的行，行高都取决于平台的
+ * 系统字体（例如 Windows 的 Times New Roman 16px 正常行高 18px），引擎没有这些字体，参考答案就不
+ * 可移植。这里按静态规则判定：凡是含行内级内容（非空白文字或行内级子元素）的元素，其计算后的
+ * font-family 第一个族必须是已加载的 @font-face 锁定族（不认通用族与系统字体，宁可误红）。
+ */
+export const PRIMARY_FONT_ERRORS_JS = `(() => {
+  const locked = new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family.replace(/^["']|["']$/g, '')));
+  const skip = new Set(['HEAD', 'SCRIPT', 'STYLE', 'TITLE', 'TEMPLATE', 'NOSCRIPT', 'META', 'LINK']);
+  const firstFamily = (list) => {
+    const m = /^\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|'((?:[^'\\\\]|\\\\.)*)'|([^,]+))/.exec(list);
+    return m ? (m[1] ?? m[2] ?? m[3]).trim() : '';
+  };
+  const inlineLevel = (el) => /^inline/.test(getComputedStyle(el).display);
+  const hasInlineContent = (el) => [...el.childNodes].some((n) =>
+    (n.nodeType === 3 && /\\S/.test(n.data)) || (n.nodeType === 1 && !skip.has(n.tagName) && inlineLevel(n)));
+  const bad = new Set();
+  const visit = (el) => {
+    if (skip.has(el.tagName)) return;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none') return;
+    if (cs.display !== 'contents' && hasInlineContent(el)) {
+      const family = firstFamily(cs.fontFamily);
+      if (!locked.has(family)) bad.add(el.tagName.toLowerCase() + '（' + family + '）');
+    }
+    for (const c of el.children) visit(c);
+    if (el.shadowRoot) for (const c of el.shadowRoot.children) visit(c);
+  };
+  visit(document.documentElement);
+  return [...bad].sort();
+})()`;
+
+/**
  * 被拦截的外网请求非空即抛错。
  * @param {readonly string[]} blockedUrls
  * @param {string} stage 检查时机，写进错误信息
