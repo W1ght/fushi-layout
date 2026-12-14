@@ -1,5 +1,5 @@
 //! 仅供对照使用的 CPU 绘制端。使用布局时持有的字体实例，不查询系统字体或再次整形。
-use crate::{glyph_mask, layers};
+use crate::{aaa, glyph_mask, layers};
 use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
@@ -7,10 +7,11 @@ use fl_engine::{
     images::Image,
 };
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
+use tiny_skia::{Color, Pixmap, Transform};
 
+/// 字形轮廓直接构造成 AAA 光栅器的路径（`SkPathBuilder` 语义）。
 #[derive(Default)]
-struct Outline(PathBuilder);
+struct Outline(aaa::Path);
 impl OutlineBuilder for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
         self.0.move_to(x, y)
@@ -29,20 +30,10 @@ impl OutlineBuilder for Outline {
     }
 }
 
-fn paint([r, g, b, a]: [u8; 4]) -> Paint<'static> {
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(r, g, b, a);
-    paint
-}
-
+/// 纯色矩形：`SkCanvas::drawRect` → `skcpu::Draw::drawRect` → `SkScan::AntiFillRect`。
 fn rect(surface: &mut Pixmap, dpr: f64, [x, y, w, h]: [f64; 4], color: [u8; 4]) {
-    if layers::fractional_rect(surface, dpr, [x, y, w, h], None, color, None) {
-        return;
-    }
     let px = |v: f64| (v * dpr) as f32;
-    if let Some(r) = Rect::from_ltrb(px(x), px(y), px(x + w), px(y + h)) {
-        surface.fill_rect(r, &paint(color), Transform::identity(), None);
-    }
+    aaa::fill_rect(surface, [px(x), px(y), px(x + w), px(y + h)], color);
 }
 
 fn bounds(r: &Bounds) -> [f64; 4] {
@@ -257,7 +248,6 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     continue;
                 }
                 let scale = (*font_size * dpr / f64::from(face.units_per_em())) as f32;
-                let brush = paint(*color);
                 let [a, b, c, d] = linear.map(|k| k as f32 * scale);
                 for glyph in glyphs {
                     let gid = GlyphId(glyph.glyph_id);
@@ -266,17 +256,22 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     }
                     let mut outline = Outline::default();
                     face.outline_glyph(gid, &mut outline);
-                    if let Some(path) = outline.0.finish() {
-                        let transform = Transform::from_row(
-                            a,
-                            b,
-                            -c,
-                            -d,
-                            (glyph.x * dpr) as f32,
-                            (glyph.y * dpr) as f32,
-                        );
-                        surface.fill_path(&path, &brush, FillRule::Winding, transform, None);
-                    }
+                    let path = outline.0;
+                    let transform = Transform::from_row(
+                        a,
+                        b,
+                        -c,
+                        -d,
+                        (glyph.x * dpr) as f32,
+                        (glyph.y * dpr) as f32,
+                    );
+                    aaa::fill_path_rgba(
+                        &mut surface,
+                        &path,
+                        aaa::FillType::WINDING,
+                        transform,
+                        *color,
+                    );
                 }
             }
         }

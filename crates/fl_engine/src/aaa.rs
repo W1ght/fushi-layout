@@ -3,23 +3,35 @@
 //! 对照源码：Chrome 158 DEPS 钉的 Skia 提交 `3279352fdf1fbbd01a6dd024a52d3f178a6d5f07`，
 //! 其中 `SK_RASTERIZE_EVEN_ROUNDING` 与 `SK_LEGACY_ALPHA_RUNS` 均未定义（Chromium 的 skia 配置）。
 //!
-//! 覆盖的调用链（`SkScalerContext::GenerateImageFromPath` → `skcpu::Draw::drawPath`）：
-//! - `SkMatrix::mapPoints` / `mapRect`（缩放平移：先乘后加，不融合）、`SkPathData::MakeTransform`
-//!   的包围盒与凸性（`SkPathPriv::ComputeConvexity`）；
-//! - `SkScan::AntiFillPath` → `SkScan::AAAFillPath`：`try_blit_fat_anti_rect`（`SkPathRaw::isRect`
-//!   与 `SkBlitter::blitFatAntiRect`）、`MaskAdditiveBlitter` / `RunBasedAdditiveBlitter` /
-//!   `SafeRLEAdditiveBlitter` 的选择；
-//! - `SkAnalyticEdgeBuilder`（无裁剪分支）：直线、二次（按 y 极值切分）、三次（按 y 极值切分），
-//!   竖直边合并 `combineVertical`；
+//! 覆盖的调用链：
+//! - `skcpu::Draw::drawPath`（`SkPathData::MakeTransform`：`SkMatrix::mapPoints` 的仿射映射
+//!   `x·sx + y·kx + tx`、保持矩形的矩阵用 `mapRect` 求包围盒，否则取映射后点的 `TrimmedBounds`；
+//!   凸性 `SkPathPriv::ComputeConvexity`）→ `drawDevPath` → `SkScan::AntiFillPath`；
+//! - `SkScan::AntiFillPath`：`safeRoundOut`、反向填充的整块上下补齐（`sk_blit_above` /
+//!   `sk_blit_below` / `blitRegion`）、32767 裁剪上限、`SkScanClipper`（必要时包一层
+//!   `SkRectClipBlitter`）；
+//! - `SkScan::AAAFillPath`：`try_blit_fat_anti_rect`、`MaskAdditiveBlitter` / `RunBasedAdditiveBlitter` /
+//!   `SafeRLEAdditiveBlitter` 的选择（含 `forceRLE` 与反向填充）；
+//! - `SkAnalyticEdgeBuilder`：无裁剪时直线、二次 / 圆锥（`SkAutoConicToQuads`，容差 0.25）按 y 极值
+//!   切分、三次按 y 极值切分；路径越出裁剪矩形时走 `buildPoly` + `SkLineClipper::ClipLine`（纯直线）
+//!   或 `SkEdgeClipper::ClipPath`；竖直边合并 `combineVertical`；
 //! - `SkAnalyticEdge` / `SkAnalyticQuadraticEdge` / `SkAnalyticCubicEdge` 的定点前向差分；
-//! - `aaa_walk_convex_edges` 与 `aaa_walk_edges`（含 `insert_new_edges`、交点检查）；
-//! - `SkA8_Blitter`（SrcOver、颜色 alpha 255）的 `blitH` / `blitV` / `blitRect` / `blitAntiH` /
-//!   `blitMask` 与 `SkBlitter` 的默认 `blitAntiRect` / `blitAntiH2`。
+//! - `aaa_walk_convex_edges` 与 `aaa_walk_edges`（非零 / 奇偶环绕、反向填充、`forceRLE`）；
+//! - 真实 blitter：`SkA8_Blitter`（本文件）与 N32 纯色 `SkARGB32_*_Blitter`、`SkRectClipBlitter`、
+//!   矩形扫描器 `SkScan::AntiFillRect`（`aaa_blit.rs`）。
 //!
-//! 省略：`SkEdgeClipper` 几何裁剪（路径包围盒超出裁剪矩形时退化为「在并集上画再裁切」，
-//! 不保证逐位一致）、反向填充、偶奇填充、圆锥曲线、透视与斜切矩阵、超大坐标的非 AA 回退。
+//! 定点运算按 Skia 的语义写成显式的 `wrapping_*`（C++ 里溢出即按补码回绕）或饱和（`SkSafe32`）。
+//!
+//! 未移植：`SkScan::FillPath`（裁剪后的包围盒左移 2 位放不进 16 位时 Skia 改走非抗锯齿扫描，
+//! 这里不画）、透视矩阵。
 
-use tiny_skia::{Path, PathVerb, Transform};
+#[path = "aaa_blit.rs"]
+mod blit;
+#[path = "aaa_clip.rs"]
+mod clip;
+
+use blit::{MaskRef, Sink};
+use tiny_skia::Transform;
 
 const FIXED1: i32 = 1 << 16;
 const FIXED_HALF: i32 = 1 << 15;
@@ -306,10 +318,11 @@ impl IRect {
             r: self.r.min(o.r),
             b: self.b.min(o.b),
         };
-        if r.l < r.r && r.t < r.b {
-            Some(r)
-        } else {
+        // `SkIRect::intersect`：交集按 `isEmpty`（含宽高溢出）判空。
+        if r.is_empty() {
             None
+        } else {
+            Some(r)
         }
     }
     /// `SkIRect::contains(const SkIRect&)`。
@@ -323,13 +336,21 @@ impl IRect {
     }
 }
 
+/// `sk_float_saturate2int`：先钳到 `±SK_MaxS32FitsInFloat`（NaN 落到上限）再截断。
+fn saturate2int(x: f32) -> i32 {
+    const MAX_FITS: f32 = 2_147_483_520.0;
+    let x = if x < MAX_FITS { x } else { MAX_FITS };
+    let x = if x > -MAX_FITS { x } else { -MAX_FITS };
+    x as i32
+}
+
 /// `sk_float_floor2int` / `sk_float_ceil2int`：取整后饱和到 int。
 fn floor2int(x: f32) -> i32 {
-    libm::floorf(x) as i32
+    saturate2int(libm::floorf(x))
 }
 
 fn ceil2int(x: f32) -> i32 {
-    libm::ceilf(x) as i32
+    saturate2int(libm::ceilf(x))
 }
 
 fn round_out(r: [f32; 4]) -> IRect {
@@ -1079,73 +1100,245 @@ fn cubic_delta_from_line(a: i32, b: i32, c: i32, d: i32) -> i32 {
     abs32(one_third).max(abs32(two_third))
 }
 
-// ───────────────────────────── 设备坐标路径（SkPathRaw） ─────────────────────────────
+// ───────────────────────────── 路径（SkPath / SkPathRaw） ─────────────────────────────
 
+/// `SkPathVerb`。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Verb {
+    Move,
+    Line,
+    Quad,
+    Conic,
+    Cubic,
+    Close,
+}
+
+/// `SkPathFillType`：非零 / 奇偶环绕，是否反向。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct FillType {
+    pub(crate) even_odd: bool,
+    pub(crate) inverse: bool,
+}
+
+impl FillType {
+    pub(crate) const WINDING: FillType = FillType {
+        even_odd: false,
+        inverse: false,
+    };
+    pub(crate) const EVEN_ODD: FillType = FillType {
+        even_odd: true,
+        inverse: false,
+    };
+}
+
+/// 带圆锥曲线的路径，构造语义同 `SkPathBuilder`。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Path {
+    verbs: Vec<Verb>,
+    pts: Vec<Pt>,
+    weights: Vec<f32>,
+    /// `fLastMoveIndex`。
+    last_move: usize,
+}
+
+impl Path {
+    pub(crate) fn new() -> Path {
+        Path::default()
+    }
+
+    /// `SkPathBuilder::ensureMove`：空路径补 (0, 0)，紧跟 close 时补回到上一个起点的 move。
+    fn ensure_move(&mut self) {
+        match self.verbs.last() {
+            None => self.move_to(0., 0.),
+            Some(Verb::Close) => {
+                let p = self.pts[self.last_move];
+                self.move_to(p.x, p.y);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// `SkPathBuilder::moveTo`：连续的 move 只保留最后一个。
+    pub(crate) fn move_to(&mut self, x: f32, y: f32) {
+        if self.verbs.last() == Some(&Verb::Move) {
+            if let Some(p) = self.pts.last_mut() {
+                *p = Pt { x, y };
+            }
+        } else {
+            self.last_move = self.pts.len();
+            self.pts.push(Pt { x, y });
+            self.verbs.push(Verb::Move);
+        }
+    }
+
+    pub(crate) fn line_to(&mut self, x: f32, y: f32) {
+        self.ensure_move();
+        self.pts.push(Pt { x, y });
+        self.verbs.push(Verb::Line);
+    }
+
+    pub(crate) fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.ensure_move();
+        self.pts.extend([Pt { x: x1, y: y1 }, Pt { x, y }]);
+        self.verbs.push(Verb::Quad);
+    }
+
+    /// `SkPathBuilder::conicTo`：权重非正时退化为直线，为 1 时为二次曲线，非有限时为两段直线。
+    pub(crate) fn conic_to(&mut self, x1: f32, y1: f32, x: f32, y: f32, w: f32) {
+        self.ensure_move();
+        if w <= 0. {
+            self.line_to(x, y);
+            return;
+        }
+        self.pts.extend([Pt { x: x1, y: y1 }, Pt { x, y }]);
+        if w == 1. {
+            self.verbs.push(Verb::Quad);
+        } else if w.is_finite() {
+            self.verbs.push(Verb::Conic);
+            self.weights.push(w);
+        } else {
+            self.verbs.extend([Verb::Line, Verb::Line]);
+        }
+    }
+
+    pub(crate) fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.ensure_move();
+        self.pts
+            .extend([Pt { x: x1, y: y1 }, Pt { x: x2, y: y2 }, Pt { x, y }]);
+        self.verbs.push(Verb::Cubic);
+    }
+
+    /// `SkPathBuilder::close`：连续的 close 只保留一个。
+    pub(crate) fn close(&mut self) {
+        if let Some(&last) = self.verbs.last() {
+            if last != Verb::Close {
+                self.ensure_move();
+                self.verbs.push(Verb::Close);
+            }
+        }
+    }
+
+    /// 从 tiny-skia 路径逐动词拷贝（tiny-skia 没有圆锥曲线）。
+    pub(crate) fn from_tiny(path: &tiny_skia::Path) -> Path {
+        let verbs = path
+            .verbs()
+            .iter()
+            .map(|v| match v {
+                tiny_skia::PathVerb::Move => Verb::Move,
+                tiny_skia::PathVerb::Line => Verb::Line,
+                tiny_skia::PathVerb::Quad => Verb::Quad,
+                tiny_skia::PathVerb::Cubic => Verb::Cubic,
+                tiny_skia::PathVerb::Close => Verb::Close,
+            })
+            .collect();
+        let pts = path
+            .points()
+            .iter()
+            .map(|p| Pt { x: p.x, y: p.y })
+            .collect();
+        Path {
+            verbs,
+            pts,
+            weights: Vec::new(),
+            last_move: 0,
+        }
+    }
+}
+
+/// 设备坐标下的 `SkPathRaw`。
 struct RawPath {
     pts: Vec<Pt>,
-    verbs: Vec<PathVerb>,
+    verbs: Vec<Verb>,
+    weights: Vec<f32>,
     bounds: [f32; 4],
+    fill: FillType,
     convex: bool,
+    /// `segmentMasks() == kLine_SegmentMask`。
     lines_only: bool,
 }
 
+/// `SkMatrix::rectStaysRect`（无透视的仿射矩阵）。
+fn rect_stays_rect(ts: &Transform) -> bool {
+    if ts.kx == 0. && ts.ky == 0. {
+        ts.sx != 0. && ts.sy != 0.
+    } else {
+        ts.sx == 0. && ts.sy == 0. && ts.kx != 0. && ts.ky != 0.
+    }
+}
+
+/// `SkPathPriv::TrimmedBounds`：末尾单独的 move 不计入包围盒；含非有限值时失败。
+fn trimmed_bounds(pts: &[Pt], verbs: &[Verb]) -> Option<[f32; 4]> {
+    let mut n = pts.len();
+    if verbs.len() > 1 && verbs.last() == Some(&Verb::Move) {
+        n -= 1;
+    }
+    let mut b = [pts[0].x, pts[0].y, pts[0].x, pts[0].y];
+    for p in &pts[..n] {
+        b[0] = b[0].min(p.x);
+        b[1] = b[1].min(p.y);
+        b[2] = b[2].max(p.x);
+        b[3] = b[3].max(p.y);
+    }
+    if !pts[..n].iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    Some(b)
+}
+
 impl RawPath {
-    /// `skcpu::Draw::drawPath`：按矩阵映射点（`SkMatrix::mapPoints`），包围盒取原包围盒的
-    /// `mapRect`，凸性在映射后的点上计算（`SkResolveConvexity::kYes`）。
-    fn new(path: &Path, ts: Transform) -> Option<RawPath> {
-        let src = path.points();
-        let verbs = path.verbs().to_vec();
+    /// `skcpu::Draw::drawPath`：单位矩阵直接取原路径；否则 `SkPathData::MakeTransform`——
+    /// `SkMatrix::mapPoints`（`Affine_vpts`：`x·sx + y·kx + tx`、`y·sy + x·ky + ty`，加法交换律下
+    /// 与此处写法逐位相同；仅缩放平移时 `x·sx + tx`），保持矩形的矩阵取 `mapRect(原包围盒)`，
+    /// 否则取映射后点的 `TrimmedBounds`；凸性在映射后的点上计算（`SkResolveConvexity::kYes`）。
+    fn new(path: &Path, ts: Transform, fill: FillType) -> Option<RawPath> {
+        let src = &path.pts;
+        let verbs = path.verbs.clone();
         if verbs.is_empty() || src.is_empty() {
             return None;
         }
-        // 缩放平移：`p * scale + trans`（先乘后加）；仅平移时 `p * 1` 精确，结果相同。
-        let map = |x: f32, y: f32| -> Pt {
-            if ts.kx == 0. && ts.ky == 0. {
+        let scale_translate = ts.kx == 0. && ts.ky == 0.;
+        let map = |p: &Pt| -> Pt {
+            if scale_translate {
                 Pt {
-                    x: x * ts.sx + ts.tx,
-                    y: y * ts.sy + ts.ty,
+                    x: p.x * ts.sx + ts.tx,
+                    y: p.y * ts.sy + ts.ty,
                 }
             } else {
-                // 斜切矩阵不在本用途内，仅给出近似。
                 Pt {
-                    x: x * ts.sx + y * ts.kx + ts.tx,
-                    y: x * ts.ky + y * ts.sy + ts.ty,
+                    x: p.x * ts.sx + p.y * ts.kx + ts.tx,
+                    y: p.x * ts.ky + p.y * ts.sy + ts.ty,
                 }
             }
         };
-        let pts: Vec<Pt> = src.iter().map(|p| map(p.x, p.y)).collect();
-
-        // SkPathPriv::TrimmedBounds：末尾单独的 move 不计入包围盒。
-        let mut n = src.len();
-        if verbs.len() > 1 && verbs.last() == Some(&PathVerb::Move) {
-            n -= 1;
-        }
-        let mut b = [src[0].x, src[0].y, src[0].x, src[0].y];
-        for p in &src[..n] {
-            b[0] = b[0].min(p.x);
-            b[1] = b[1].min(p.y);
-            b[2] = b[2].max(p.x);
-            b[3] = b[3].max(p.y);
-        }
-        if !b.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let bounds = if ts.kx == 0. && ts.ky == 0. {
-            // mapRect（缩放平移）后 sort_as_rect。
-            let l = b[0] * ts.sx + ts.tx;
-            let t = b[1] * ts.sy + ts.ty;
-            let r = b[2] * ts.sx + ts.tx;
-            let bt = b[3] * ts.sy + ts.ty;
-            [l.min(r), t.min(bt), l.max(r), t.max(bt)]
-        } else {
-            let mut m = [pts[0].x, pts[0].y, pts[0].x, pts[0].y];
-            for p in &pts[..n] {
-                m[0] = m[0].min(p.x);
-                m[1] = m[1].min(p.y);
-                m[2] = m[2].max(p.x);
-                m[3] = m[3].max(p.y);
+        let pts: Vec<Pt> = src.iter().map(map).collect();
+        let bounds = if rect_stays_rect(&ts) {
+            let b = trimmed_bounds(src, &verbs)?;
+            if scale_translate {
+                // mapRectScaleTranslate 后 sort。
+                let l = b[0] * ts.sx + ts.tx;
+                let t = b[1] * ts.sy + ts.ty;
+                let r = b[2] * ts.sx + ts.tx;
+                let bt = b[3] * ts.sy + ts.ty;
+                [l.min(r), t.min(bt), l.max(r), t.max(bt)]
+            } else {
+                // 90° 旋转类：映射四角后取包围盒；每个输出分量只依赖一个输入分量，等于映射点的极值。
+                let corners = [
+                    map(&Pt { x: b[0], y: b[1] }),
+                    map(&Pt { x: b[2], y: b[1] }),
+                    map(&Pt { x: b[2], y: b[3] }),
+                    map(&Pt { x: b[0], y: b[3] }),
+                ];
+                let mut m = [corners[0].x, corners[0].y, corners[0].x, corners[0].y];
+                for c in &corners[1..] {
+                    m[0] = m[0].min(c.x);
+                    m[1] = m[1].min(c.y);
+                    m[2] = m[2].max(c.x);
+                    m[3] = m[3].max(c.y);
+                }
+                m
             }
-            m
+        } else {
+            trimmed_bounds(&pts, &verbs)?
         };
         if !bounds.iter().all(|v| v.is_finite()) {
             return None;
@@ -1153,12 +1346,14 @@ impl RawPath {
         let convex = compute_convexity(&pts, &verbs);
         let lines_only = verbs
             .iter()
-            .all(|v| matches!(v, PathVerb::Move | PathVerb::Line | PathVerb::Close))
-            && verbs.contains(&PathVerb::Line);
+            .all(|v| matches!(v, Verb::Move | Verb::Line | Verb::Close))
+            && verbs.contains(&Verb::Line);
         Some(RawPath {
             pts,
             verbs,
+            weights: path.weights.clone(),
             bounds,
+            fill,
             convex,
             lines_only,
         })
@@ -1170,13 +1365,13 @@ impl RawPath {
     }
 }
 
-fn pts_in_verb(v: PathVerb) -> usize {
+fn pts_in_verb(v: Verb) -> usize {
     match v {
-        PathVerb::Move => 1,
-        PathVerb::Line => 1,
-        PathVerb::Quad => 2,
-        PathVerb::Cubic => 3,
-        PathVerb::Close => 0,
+        Verb::Move => 1,
+        Verb::Line => 1,
+        Verb::Quad | Verb::Conic => 2,
+        Verb::Cubic => 3,
+        Verb::Close => 0,
     }
 }
 
@@ -1339,10 +1534,10 @@ fn is_concave_by_sign(points: &[Pt]) -> bool {
 }
 
 /// `SkPathPriv::ComputeConvexity` 是否得到凸（含退化）。
-fn compute_convexity(points: &[Pt], verbs: &[PathVerb]) -> bool {
+fn compute_convexity(points: &[Pt], verbs: &[Verb]) -> bool {
     // trim_trailing_moves
     let mut vn = verbs.len();
-    while vn > 0 && verbs[vn - 1] == PathVerb::Move {
+    while vn > 0 && verbs[vn - 1] == Verb::Move {
         vn -= 1;
     }
     let delta = verbs.len() - vn;
@@ -1368,14 +1563,14 @@ fn compute_convexity(points: &[Pt], verbs: &[PathVerb]) -> bool {
     let mut pi = 0_usize;
     for &verb in verbs {
         // SkPathIter：move 给出当前点，其余给出「上一点 + 新点」。
-        let seg_start = if verb == PathVerb::Move {
+        let seg_start = if verb == Verb::Move {
             pi
         } else {
             pi.wrapping_sub(1)
         };
         let n = pts_in_verb(verb);
         if contour_count == 0 {
-            if verb == PathVerb::Move {
+            if verb == Verb::Move {
                 state.set_move_pt(points[seg_start]);
             } else {
                 contour_count += 1;
@@ -1383,7 +1578,7 @@ fn compute_convexity(points: &[Pt], verbs: &[PathVerb]) -> bool {
             }
         }
         if contour_count == 1 {
-            if verb == PathVerb::Close || verb == PathVerb::Move {
+            if verb == Verb::Close || verb == Verb::Move {
                 if !state.close() {
                     return false;
                 }
@@ -1396,7 +1591,7 @@ fn compute_convexity(points: &[Pt], verbs: &[PathVerb]) -> bool {
                     }
                 }
             }
-        } else if verb != PathVerb::Move {
+        } else if verb != Verb::Move {
             return false;
         }
         pi += n;
@@ -1412,21 +1607,12 @@ fn rect_make_dir(dx: f32, dy: f32) -> i32 {
 }
 
 /// `SkPathPriv::IsRectContour(pts, verbs, mask, allowPartial = false)`，返回 LTRB。
-fn is_rect_contour(pts: &[Pt], verbs: &[PathVerb], lines_only: bool) -> Option<[f32; 4]> {
+fn is_rect_contour(pts: &[Pt], verbs: &[Verb], lines_only: bool) -> Option<[f32; 4]> {
     if !lines_only || pts.len() < 4 || verbs.len() < 4 {
         return None;
     }
     // trivial_rect
-    if pts.len() == 4
-        && verbs
-            == [
-                PathVerb::Move,
-                PathVerb::Line,
-                PathVerb::Line,
-                PathVerb::Line,
-                PathVerb::Close,
-            ]
-    {
+    if pts.len() == 4 && verbs == [Verb::Move, Verb::Line, Verb::Line, Verb::Line, Verb::Close] {
         let v0 = sub(pts[1], pts[0]);
         let v1 = sub(pts[2], pts[1]);
         let v2 = sub(pts[3], pts[2]);
@@ -1450,13 +1636,13 @@ fn is_rect_contour(pts: &[Pt], verbs: &[PathVerb], lines_only: bool) -> Option<[
     let mut auto_close = false;
     for &verb in verbs {
         match verb {
-            PathVerb::Close | PathVerb::Line => {
-                if verb == PathVerb::Close {
+            Verb::Close | Verb::Line => {
+                if verb == Verb::Close {
                     auto_close = true;
                 } else {
                     last_pt = Some(pi);
                 }
-                let line_end = if verb == PathVerb::Close {
+                let line_end = if verb == Verb::Close {
                     pts[first_pt?]
                 } else {
                     let p = pts[pi];
@@ -1489,7 +1675,7 @@ fn is_rect_contour(pts: &[Pt], verbs: &[PathVerb], lines_only: bool) -> Option<[
                 }
                 closed_or_moved = auto_close;
                 if directions[corners - 1] == next_direction {
-                    if corners == 3 && verb == PathVerb::Line {
+                    if corners == 3 && verb == Verb::Line {
                         third_corner = line_end;
                     }
                     line_start = line_end;
@@ -1517,8 +1703,8 @@ fn is_rect_contour(pts: &[Pt], verbs: &[PathVerb], lines_only: bool) -> Option<[
                 }
                 line_start = line_end;
             }
-            PathVerb::Quad | PathVerb::Cubic => return None,
-            PathVerb::Move => {
+            Verb::Quad | Verb::Conic | Verb::Cubic => return None,
+            Verb::Move => {
                 if corners == 0 {
                     first_pt = Some(pi);
                 } else {
@@ -1544,7 +1730,7 @@ fn is_rect_contour(pts: &[Pt], verbs: &[PathVerb], lines_only: bool) -> Option<[
     Some([a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)])
 }
 
-// ───────────────────────────── 建边（SkAnalyticEdgeBuilder，无裁剪） ─────────────────────────────
+// ───────────────────────────── 建边（SkAnalyticEdgeBuilder） ─────────────────────────────
 
 struct Builder {
     edges: Vec<Edge>,
@@ -1649,62 +1835,205 @@ impl Builder {
     }
 }
 
-/// `SkEdgeBuilder::buildEdges(raw, nullptr)`：按 `SkPathEdgeIter`（每条轮廓自动闭合）建边。
-fn build_edges(raw: &RawPath) -> Builder {
-    let mut b = Builder {
-        edges: Vec::new(),
-        list: Vec::new(),
-        can_cull_to_the_right: !raw.convex,
-    };
+/// `SkPathEdgeIter` 产出的一段（每条轮廓自动以直线闭合）。
+#[derive(Clone, Copy)]
+enum PathEdge {
+    Line([Pt; 2]),
+    Quad([Pt; 3]),
+    Conic([Pt; 3], f32),
+    Cubic([Pt; 4]),
+}
+
+/// `SkPathEdgeIter`：按动词顺序列出各段，未闭合的轮廓在下一个 move 或末尾补闭合线。
+fn path_edges(raw: &RawPath) -> Vec<PathEdge> {
     let pts = &raw.pts;
+    let mut out = Vec::new();
     let mut pi = 0_usize;
+    let mut wi = 0_usize;
     let mut move_i = 0_usize;
     let mut needs_close = false;
     for &verb in &raw.verbs {
         match verb {
-            PathVerb::Move => {
+            Verb::Move => {
                 if needs_close {
-                    b.add_line(pts[pi - 1], pts[move_i]);
+                    out.push(PathEdge::Line([pts[pi - 1], pts[move_i]]));
                     needs_close = false;
                 }
                 move_i = pi;
                 pi += 1;
             }
-            PathVerb::Close => {
+            Verb::Close => {
                 if needs_close {
-                    b.add_line(pts[pi - 1], pts[move_i]);
+                    out.push(PathEdge::Line([pts[pi - 1], pts[move_i]]));
                     needs_close = false;
                 }
             }
-            PathVerb::Line => {
+            Verb::Line => {
                 needs_close = true;
-                b.add_line(pts[pi - 1], pts[pi]);
+                out.push(PathEdge::Line([pts[pi - 1], pts[pi]]));
                 pi += 1;
             }
-            PathVerb::Quad => {
+            Verb::Quad => {
                 needs_close = true;
-                let src = [pts[pi - 1], pts[pi], pts[pi + 1]];
+                out.push(PathEdge::Quad([pts[pi - 1], pts[pi], pts[pi + 1]]));
                 pi += 2;
-                let mut mono = [Pt { x: 0., y: 0. }; 5];
-                let n = chop_quad_at_y_extrema(&src, &mut mono);
-                for i in 0..=n {
-                    b.add_quad(&mono[i * 2..i * 2 + 3]);
-                }
             }
-            PathVerb::Cubic => {
+            Verb::Conic => {
                 needs_close = true;
-                let src = [pts[pi - 1], pts[pi], pts[pi + 1], pts[pi + 2]];
+                let w = raw.weights.get(wi).copied().unwrap_or(1.);
+                wi += 1;
+                out.push(PathEdge::Conic([pts[pi - 1], pts[pi], pts[pi + 1]], w));
+                pi += 2;
+            }
+            Verb::Cubic => {
+                needs_close = true;
+                out.push(PathEdge::Cubic([
+                    pts[pi - 1],
+                    pts[pi],
+                    pts[pi + 1],
+                    pts[pi + 2],
+                ]));
                 pi += 3;
-                let mut mono = [Pt { x: 0., y: 0. }; 10];
-                let n = chop_cubic_at_y_extrema(&src, &mut mono);
-                for i in 0..=n {
-                    b.add_cubic(&mono[i * 3..i * 3 + 4]);
-                }
             }
         }
     }
     if needs_close {
-        b.add_line(pts[pi - 1], pts[move_i]);
+        out.push(PathEdge::Line([pts[pi - 1], pts[move_i]]));
+    }
+    out
+}
+
+/// `SkEdgeBuilder::buildEdges` 的圆锥曲线转二次容差 `kConicTol`。
+const CONIC_TOL: f32 = 0.25;
+
+/// `SkEdgeBuilder::recoverClip`：整数裁剪矩形转浮点。
+fn recover_clip(c: &IRect) -> clip::Clip {
+    [c.l as f32, c.t as f32, c.r as f32, c.b as f32]
+}
+
+impl Builder {
+    /// `handle_quad`：按 y 极值切分后逐段建边。
+    fn handle_quad(&mut self, src: &[Pt; 3]) {
+        let mut mono = [Pt { x: 0., y: 0. }; 5];
+        let n = chop_quad_at_y_extrema(src, &mut mono);
+        for i in 0..=n {
+            self.add_quad(&mono[i * 2..i * 2 + 3]);
+        }
+    }
+
+    /// `SkEdgeBuilder::buildPoly`：全是直线时的建边（有裁剪时逐条 `SkLineClipper::ClipLine`）。
+    fn build_poly(&mut self, raw: &RawPath, iclip: Option<&IRect>) {
+        let edges = path_edges(raw);
+        let clip = iclip.map(recover_clip);
+        for e in edges {
+            let PathEdge::Line(p) = e else {
+                continue;
+            };
+            match &clip {
+                Some(c) => {
+                    let mut lines = [Pt { x: 0., y: 0. }; clip::LINE_MAX_POINTS];
+                    let n = clip::clip_line(&p, c, &mut lines, self.can_cull_to_the_right);
+                    for i in 0..n {
+                        self.add_line(lines[i], lines[i + 1]);
+                    }
+                }
+                None => self.add_line(p[0], p[1]),
+            }
+        }
+    }
+
+    /// `SkEdgeBuilder::build`：有裁剪时经 `SkEdgeClipper::ClipPath`（任一输出点非有限则整条路径
+    /// 不建边），否则直接按段建边。
+    fn build(&mut self, raw: &RawPath, iclip: Option<&IRect>) {
+        let edges = path_edges(raw);
+        if let Some(c) = iclip {
+            let clip_rect = recover_clip(c);
+            let mut clipper = clip::EdgeClipper::new(self.can_cull_to_the_right);
+            let mut finite = true;
+            let mut consume = |b: &mut Builder, clipper: &clip::EdgeClipper| {
+                for seg in &clipper.segs {
+                    let pts: &[Pt] = match seg {
+                        clip::Seg::Line(p) => p,
+                        clip::Seg::Quad(p) => p,
+                        clip::Seg::Cubic(p) => p,
+                    };
+                    if !pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+                        finite = false;
+                        return;
+                    }
+                    match seg {
+                        clip::Seg::Line(p) => b.add_line(p[0], p[1]),
+                        clip::Seg::Quad(p) => b.add_quad(p),
+                        clip::Seg::Cubic(p) => b.add_cubic(p),
+                    }
+                }
+            };
+            for e in edges {
+                match e {
+                    PathEdge::Line(p) => {
+                        if clipper.clip_line(p[0], p[1], &clip_rect) {
+                            consume(self, &clipper);
+                        }
+                    }
+                    PathEdge::Quad(p) => {
+                        if clipper.clip_quad(&p, &clip_rect) {
+                            consume(self, &clipper);
+                        }
+                    }
+                    PathEdge::Conic(p, w) => {
+                        let quads = clip::conic_to_quads(&p, w, CONIC_TOL);
+                        for q in quads.windows(3).step_by(2) {
+                            if clipper.clip_quad(&[q[0], q[1], q[2]], &clip_rect) {
+                                consume(self, &clipper);
+                            }
+                        }
+                    }
+                    PathEdge::Cubic(p) => {
+                        if clipper.clip_cubic(&p, &clip_rect) {
+                            consume(self, &clipper);
+                        }
+                    }
+                }
+            }
+            if !finite {
+                self.edges.clear();
+                self.list.clear();
+            }
+            return;
+        }
+        for e in edges {
+            match e {
+                PathEdge::Line(p) => self.add_line(p[0], p[1]),
+                PathEdge::Quad(p) => self.handle_quad(&p),
+                PathEdge::Conic(p, w) => {
+                    let quads = clip::conic_to_quads(&p, w, CONIC_TOL);
+                    for q in quads.windows(3).step_by(2) {
+                        self.handle_quad(&[q[0], q[1], q[2]]);
+                    }
+                }
+                PathEdge::Cubic(p) => {
+                    let mut mono = [Pt { x: 0., y: 0. }; 10];
+                    let n = chop_cubic_at_y_extrema(&p, &mut mono);
+                    for i in 0..=n {
+                        self.add_cubic(&mono[i * 3..i * 3 + 4]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `SkEdgeBuilder::buildEdges(raw, shiftedClip)`：凸路径不能剔除右侧边；纯直线走 `buildPoly`。
+fn build_edges(raw: &RawPath, iclip: Option<&IRect>) -> Builder {
+    let mut b = Builder {
+        edges: Vec::new(),
+        list: Vec::new(),
+        can_cull_to_the_right: !raw.convex,
+    };
+    if raw.lines_only {
+        b.build_poly(raw, iclip);
+    } else {
+        b.build(raw, iclip);
     }
     b
 }
@@ -1853,7 +2182,7 @@ fn srcover(src: u8, dst: u8) -> u8 {
     src.wrapping_add(div255(u32::from(255 - src) * u32::from(dst)))
 }
 
-/// 目标 A8 位图；`ox`、`oy` 为左上角设备坐标（常规情形为 0）。
+/// 目标 A8 位图（`SkA8_Blitter`，SrcOver，画笔 alpha 255）；`ox`、`oy` 为左上角设备坐标。
 struct Device {
     px: Vec<u8>,
     ox: i32,
@@ -1875,11 +2204,11 @@ impl Device {
     }
 
     fn at(&mut self, x: i32, y: i32) -> Option<&mut u8> {
-        let (x, y) = (x - self.ox, y - self.oy);
+        let (x, y) = (x.wrapping_sub(self.ox), y.wrapping_sub(self.oy));
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return None;
         }
-        self.px.get_mut((y * self.w + x) as usize)
+        self.px.get_mut(y as usize * self.w as usize + x as usize)
     }
 
     /// `fBWProc` 单像素：`srcover_p(255, d)`。
@@ -1896,110 +2225,55 @@ impl Device {
             *d = srcover(s, *d);
         }
     }
+}
 
+impl Sink for Device {
     fn blit_h(&mut self, x: i32, y: i32, width: i32) {
-        for i in 0..width {
-            self.bw(x + i, y);
+        for i in 0..width.max(0) {
+            self.bw(x.wrapping_add(i), y);
         }
     }
 
     /// `blitAntiH(x, y, antialias[], runs[])`：逐游程按 0xFF / 0 / 其它分别处理，逐像素等价。
     fn blit_anti_h(&mut self, x: i32, y: i32, aa: &[u8]) {
         for (i, &a) in aa.iter().enumerate() {
+            let xi = x.wrapping_add(i as i32);
             if a == 0xFF {
-                self.bw(x + i as i32, y);
+                self.bw(xi, y);
             } else if a != 0 {
-                self.aa(x + i as i32, y, a);
+                self.aa(xi, y, a);
             }
         }
     }
 
     fn blit_v(&mut self, x: i32, y: i32, height: i32, aa: u8) {
         if aa == 0xFF {
-            for j in 0..height {
-                self.bw(x, y + j);
+            for j in 0..height.max(0) {
+                self.bw(x, y.wrapping_add(j));
             }
         } else if aa != 0 {
-            for j in 0..height {
-                self.aa(x, y + j, aa);
+            for j in 0..height.max(0) {
+                self.aa(x, y.wrapping_add(j), aa);
             }
         }
     }
 
     fn blit_rect(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        for j in 0..height {
-            self.blit_h(x, y + j, width);
+        for j in 0..height.max(0) {
+            self.blit_h(x, y.wrapping_add(j), width);
         }
     }
 
-    /// `SkBlitter::blitAntiRect` 默认实现。
-    fn blit_anti_rect(&mut self, mut x: i32, y: i32, width: i32, height: i32, la: u8, ra: u8) {
-        if la > 0 {
-            self.blit_v(x, y, height, la);
-        }
-        x += 1;
-        if width > 0 {
-            self.blit_rect(x, y, width, height);
-            x += width;
-        }
-        if ra > 0 {
-            self.blit_v(x, y, height, ra);
-        }
-    }
-
-    /// `SkBlitter::blitFatAntiRect`。
-    fn blit_fat_anti_rect(&mut self, rect: [f32; 4]) {
-        let bounds = round_out(rect);
-        if bounds.height() == 0 {
-            return;
-        }
-        let to_alpha = |a: f32| -> u8 {
-            let alpha = (a * 255.) as u8;
-            if alpha > 247 {
-                0xFF
-            } else if alpha < 8 {
-                0
-            } else {
-                alpha
+    /// `SkA8_Blitter::blitMask`（A8 掩码）：`d = div255((255 − m)·d + m·srcover(255, d))`。
+    fn blit_mask(&mut self, mask: &MaskRef, clip: &IRect) {
+        for y in clip.t..clip.b {
+            for x in clip.l..clip.r {
+                let m = mask.get(x, y);
+                if let Some(d) = self.at(x, y) {
+                    let one = srcover(255, *d);
+                    *d = div255(u32::from(255 - m) * u32::from(*d) + u32::from(m) * u32::from(one));
+                }
             }
-        };
-        let bw = bounds.width();
-        let partial_l = (bounds.l + 1) as f32 - rect[0];
-        let partial_r = rect[2] - (bounds.r - 1) as f32;
-        let mut partial_t = (bounds.t + 1) as f32 - rect[1];
-        let partial_b = rect[3] - (bounds.b - 1) as f32;
-        if bounds.height() == 1 {
-            partial_t = rect[3] - rect[1];
-        }
-        let row = |l: u8, m: u8, r: u8| -> Vec<u8> {
-            let mut v = vec![m; bw as usize];
-            v[0] = l;
-            v[bw as usize - 1] = r;
-            v
-        };
-        let top = row(
-            to_alpha(partial_l * partial_t),
-            to_alpha(partial_t),
-            to_alpha(partial_r * partial_t),
-        );
-        self.blit_anti_h(bounds.l, bounds.t, &top);
-        if bounds.height() > 2 {
-            self.blit_anti_rect(
-                bounds.l,
-                bounds.t + 1,
-                bw - 2,
-                bounds.height() - 2,
-                to_alpha(partial_l),
-                to_alpha(partial_r),
-            );
-        }
-        if bounds.height() > 1 {
-            let bot = row(
-                to_alpha(partial_l * partial_b),
-                to_alpha(partial_b),
-                to_alpha(partial_r * partial_b),
-            );
-            self.blit_anti_h(bounds.l, bounds.b - 1, &bot);
         }
     }
 }
@@ -2028,7 +2302,7 @@ impl MaskBlitter {
         if width > MASK_MAX_WIDTH {
             return false;
         }
-        let rb = i64::from((width + 3) & !3);
+        let rb = i64::from(width.wrapping_add(3) & !3);
         let storage = rb * i64::from(bounds.height());
         width <= MASK_MAX_WIDTH && storage <= MASK_MAX_STORAGE
     }
@@ -2062,7 +2336,7 @@ impl MaskBlitter {
         let mut row = self.row(y);
         for _ in 0..height {
             for i in 0..width {
-                if let Some(p) = self.at(row + (x + i) as isize) {
+                if let Some(p) = self.at(row + x.wrapping_add(i) as isize) {
                     *p = 0xFF;
                 }
             }
@@ -2072,25 +2346,19 @@ impl MaskBlitter {
 
     fn blit_anti_rect(&mut self, x: i32, y: i32, width: i32, height: i32, la: u8, ra: u8) {
         self.blit_v(x, y, height, la);
-        self.blit_v(x + 1 + width, y, height, ra);
-        self.blit_rect(x + 1, y, width, height);
+        self.blit_v(x.wrapping_add(1).wrapping_add(width), y, height, ra);
+        self.blit_rect(x.wrapping_add(1), y, width, height);
     }
 
-    /// 析构时的 `fRealBlitter->blitMask(fMask, fClipRect)`（`SkA8_Blitter::blitMask`）。
-    fn finish(&self, dev: &mut Device) {
-        let c = self.clip;
-        for y in c.t..c.b {
-            for x in c.l..c.r {
-                let idx = 1
-                    + (y - self.top) as isize * self.row_bytes as isize
-                    + (x - self.left) as isize;
-                let m = self.buf.get(idx as usize).copied().unwrap_or(0);
-                if let Some(d) = dev.at(x, y) {
-                    let one = srcover(255, *d);
-                    *d = div255(u32::from(255 - m) * u32::from(*d) + u32::from(m) * u32::from(one));
-                }
-            }
-        }
+    /// 析构时的 `fRealBlitter->blitMask(fMask, fClipRect)`。
+    fn finish(&self, dev: &mut dyn Sink) {
+        let mask = MaskRef {
+            buf: &self.buf,
+            left: self.left,
+            top: self.top,
+            row_bytes: self.row_bytes,
+        };
+        dev.blit_mask(&mask, &self.clip);
     }
 }
 
@@ -2105,30 +2373,37 @@ struct RleBlitter {
 }
 
 impl RleBlitter {
-    fn new(ir: &IRect, clip: &IRect, safe: bool) -> RleBlitter {
-        let sect = ir.intersect(clip).unwrap_or(IRect {
+    /// 反向填充时用裁剪矩形（可能画到 `ir` 之外），否则用 `ir ∩ clip`。
+    fn new(ir: &IRect, clip: &IRect, safe: bool, inverse: bool) -> RleBlitter {
+        let empty = IRect {
             l: 0,
             t: 0,
             r: 0,
             b: 0,
-        });
+        };
+        let sect = if inverse {
+            *clip
+        } else {
+            ir.intersect(clip).unwrap_or(empty)
+        };
+        let width = sect.width();
         RleBlitter {
             safe,
             left: sect.l,
-            width: sect.width(),
+            width,
             top: sect.t,
-            curr_y: sect.t - 1,
-            alpha: vec![0; sect.width().max(0) as usize + 1],
+            curr_y: sect.t.wrapping_sub(1),
+            alpha: vec![0; usize::try_from(width).unwrap_or(0) + 1],
         }
     }
 
     fn check(&self, x: i32, width: i32) -> bool {
-        x >= 0 && width >= 0 && x + width <= self.width
+        x >= 0 && width >= 0 && i64::from(x) + i64::from(width) <= i64::from(self.width)
     }
 
-    fn flush(&mut self, dev: &mut Device) {
+    fn flush(&mut self, dev: &mut dyn Sink) {
         if self.curr_y >= self.top {
-            let w = self.width.max(0) as usize;
+            let w = usize::try_from(self.width).unwrap_or(0);
             // snapAlpha
             for a in &mut self.alpha[..w] {
                 *a = if *a > 247 {
@@ -2145,11 +2420,11 @@ impl RleBlitter {
             for a in &mut self.alpha {
                 *a = 0;
             }
-            self.curr_y = self.top - 1;
+            self.curr_y = self.top.wrapping_sub(1);
         }
     }
 
-    fn check_y(&mut self, dev: &mut Device, y: i32) {
+    fn check_y(&mut self, dev: &mut dyn Sink, y: i32) {
         if y != self.curr_y {
             self.flush(dev);
             self.curr_y = y;
@@ -2165,17 +2440,17 @@ impl RleBlitter {
         }
     }
 
-    fn blit_anti_h_arr(&mut self, dev: &mut Device, x: i32, y: i32, aa: &[u8]) {
+    fn blit_anti_h_arr(&mut self, dev: &mut dyn Sink, x: i32, y: i32, aa: &[u8]) {
         self.check_y(dev, y);
-        let mut x = x - self.left;
+        let mut x = x.wrapping_sub(self.left);
         let mut len = aa.len() as i32;
         let mut off = 0_i32;
         if x < 0 {
-            len += x;
-            off = -x;
+            len = len.wrapping_add(x);
+            off = x.wrapping_neg();
             x = 0;
         }
-        len = len.min(self.width - x);
+        len = len.min(self.width.wrapping_sub(x));
         if len <= 0 {
             return;
         }
@@ -2184,23 +2459,23 @@ impl RleBlitter {
         }
     }
 
-    fn blit_anti_h1(&mut self, dev: &mut Device, x: i32, y: i32, alpha: u8) {
+    fn blit_anti_h1(&mut self, dev: &mut dyn Sink, x: i32, y: i32, alpha: u8) {
         self.check_y(dev, y);
-        let x = x - self.left;
+        let x = x.wrapping_sub(self.left);
         if self.check(x, 1) {
             self.add(x, alpha);
         }
     }
 
-    fn blit_anti_hw(&mut self, dev: &mut Device, x: i32, y: i32, width: i32, alpha: u8) {
+    fn blit_anti_hw(&mut self, dev: &mut dyn Sink, x: i32, y: i32, width: i32, alpha: u8) {
         self.check_y(dev, y);
-        let mut x = x - self.left;
+        let mut x = x.wrapping_sub(self.left);
         let mut width = width;
         if x < 0 {
-            width += x;
+            width = width.wrapping_add(x);
             x = 0;
         }
-        width = width.min(self.width - x);
+        width = width.min(self.width.wrapping_sub(x));
         if width <= 0 {
             return;
         }
@@ -2219,15 +2494,11 @@ enum Additive {
 
 /// `AdditiveBlitter` 及其「真实 blitter」（`getRealBlitter()`）。
 struct Blit<'a> {
-    dev: &'a mut Device,
+    dev: &'a mut dyn Sink,
     add: Additive,
 }
 
 impl Blit<'_> {
-    fn is_mask(&self) -> bool {
-        matches!(self.add, Additive::Mask(_))
-    }
-
     fn mask_row(&self, y: i32) -> Option<isize> {
         match &self.add {
             Additive::Mask(m) => Some(m.row(y)),
@@ -2261,7 +2532,7 @@ impl Blit<'_> {
             Additive::Mask(m) => {
                 let row = m.row(y);
                 for i in 0..width {
-                    if let Some(p) = m.at(row + (x + i) as isize) {
+                    if let Some(p) = m.at(row + x.wrapping_add(i) as isize) {
                         add_alpha(p, alpha);
                     }
                 }
@@ -2281,6 +2552,14 @@ impl Blit<'_> {
         match &mut self.add {
             Additive::Mask(m) => m.blit_v(x, y, height, alpha),
             Additive::Rle(_) => self.dev.blit_v(x, y, height, alpha),
+        }
+    }
+
+    /// `getRealBlitter()->blitRect`（掩码版返回自身）。
+    fn real_blit_rect(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        match &mut self.add {
+            Additive::Mask(m) => m.blit_rect(x, y, width, height),
+            Additive::Rle(_) => self.dev.blit_rect(x, y, width, height),
         }
     }
 
@@ -2306,7 +2585,7 @@ impl Blit<'_> {
 
     fn real_blit_anti_h2(&mut self, x: i32, y: i32, a0: u8, a1: u8) {
         if let Additive::Rle(_) = self.add {
-            self.dev.blit_anti_h(x, y, &[a0, a1]);
+            self.dev.blit_anti_h2(x, y, a0, a1);
         }
     }
 
@@ -2379,17 +2658,17 @@ fn compute_alpha_above_line(alphas: &mut [u8], base: isize, l: i32, r: i32, dy: 
         let v = (((rr << 17).wrapping_sub(l).wrapping_sub(r)) >> 9) as u8;
         set_alpha(alphas, base, partial_alpha(v, full));
     } else {
-        let first = FIXED1 - l;
-        let last = r - ((rr - 1) << 16);
+        let first = FIXED1.wrapping_sub(l);
+        let last = r.wrapping_sub(rr.wrapping_sub(1) << 16);
         let first_h = fixed_mul(first, dy);
         set_alpha(alphas, base, (fixed_mul(first, first_h) >> 9) as u8);
         let mut alpha16 = sat_add(first_h, dy >> 1);
-        for i in 1..rr - 1 {
+        for i in 1..rr.wrapping_sub(1) {
             set_alpha(alphas, base + i as isize, (alpha16 >> 8) as u8);
             alpha16 = sat_add(alpha16, dy);
         }
         let v = (i32::from(full) - i32::from(partial_triangle_to_alpha(last, dy))) as u8;
-        set_alpha(alphas, base + (rr - 1) as isize, v);
+        set_alpha(alphas, base + rr.wrapping_sub(1) as isize, v);
     }
 }
 
@@ -2400,20 +2679,20 @@ fn compute_alpha_below_line(alphas: &mut [u8], base: isize, l: i32, r: i32, dy: 
     } else if rr == 1 {
         set_alpha(alphas, base, partial_alpha(trapezoid_to_alpha(l, r), full));
     } else {
-        let first = FIXED1 - l;
-        let last = r - ((rr - 1) << 16);
+        let first = FIXED1.wrapping_sub(l);
+        let last = r.wrapping_sub(rr.wrapping_sub(1) << 16);
         let last_h = fixed_mul(last, dy);
         set_alpha(
             alphas,
-            base + (rr - 1) as isize,
+            base + rr.wrapping_sub(1) as isize,
             (fixed_mul(last, last_h) >> 9) as u8,
         );
         let mut alpha16 = sat_add(last_h, dy >> 1);
-        let mut i = rr - 2;
+        let mut i = rr.wrapping_sub(2);
         while i > 0 {
             set_alpha(alphas, base + i as isize, ((alpha16 >> 8) & 0xFF) as u8);
             alpha16 = sat_add(alpha16, dy);
-            i -= 1;
+            i = i.wrapping_sub(1);
         }
         let v = (i32::from(full) - i32::from(partial_triangle_to_alpha(first, dy))) as u8;
         set_alpha(alphas, base, v);
@@ -2466,7 +2745,7 @@ fn blit_two_alphas(
         b.real_blit_anti_h2(x, y, a1, a2);
     } else {
         b.anti_h1(x, y, a1);
-        b.anti_h1(x + 1, y, a2);
+        b.anti_h1(x.wrapping_add(1), y, a2);
     }
 }
 
@@ -2481,7 +2760,7 @@ fn blit_full_alpha(
 ) {
     if let Some(row) = mask_row {
         for i in 0..len {
-            if let Some(p) = b.mask_px(row + (x + i) as isize) {
+            if let Some(p) = b.mask_px(row + x.wrapping_add(i) as isize) {
                 safely_add_alpha(p, full);
             }
         }
@@ -2508,9 +2787,9 @@ fn blit_aaa_trapezoid_row(
 ) {
     let l = fixed_floor_to_int(ul);
     let r = fixed_ceil_to_int(lr);
-    let len = r - l;
+    let len = r.wrapping_sub(l);
     if len == 1 {
-        let alpha = trapezoid_to_alpha(ur - ul, lr - ll);
+        let alpha = trapezoid_to_alpha(ur.wrapping_sub(ul), lr.wrapping_sub(ll));
         blit_single_alpha(b, y, l, alpha, full, mask_row, no_real);
         return;
     }
@@ -2524,9 +2803,9 @@ fn blit_aaa_trapezoid_row(
 
     let u_l = fixed_floor_to_int(ul);
     let l_l = fixed_ceil_to_int(ll);
-    if u_l + 2 == l_l {
-        let first = int_to_fixed(u_l) + FIXED1 - ul;
-        let second = ll - ul - first;
+    if u_l.wrapping_add(2) == l_l {
+        let first = int_to_fixed(u_l).wrapping_add(FIXED1).wrapping_sub(ul);
+        let second = ll.wrapping_sub(ul).wrapping_sub(first);
         let a1 = full.wrapping_sub(partial_triangle_to_alpha(first, l_dy));
         let a2 = partial_triangle_to_alpha(second, l_dy);
         alphas[0] = if alphas[0] > a1 { alphas[0] - a1 } else { 0 };
@@ -2534,14 +2813,14 @@ fn blit_aaa_trapezoid_row(
     } else {
         compute_alpha_below_line(
             &mut temp,
-            (u_l - l) as isize,
-            ul - int_to_fixed(u_l),
-            ll - int_to_fixed(u_l),
+            u_l.wrapping_sub(l) as isize,
+            ul.wrapping_sub(int_to_fixed(u_l)),
+            ll.wrapping_sub(int_to_fixed(u_l)),
             l_dy,
             full,
         );
         for i in u_l..l_l {
-            let k = (i - l) as usize;
+            let k = i.wrapping_sub(l) as usize;
             if k >= n + 1 {
                 continue;
             }
@@ -2555,9 +2834,9 @@ fn blit_aaa_trapezoid_row(
 
     let u_r = fixed_floor_to_int(ur);
     let l_r = fixed_ceil_to_int(lr);
-    if u_r + 2 == l_r {
-        let first = int_to_fixed(u_r) + FIXED1 - ur;
-        let second = lr - ur - first;
+    if u_r.wrapping_add(2) == l_r {
+        let first = int_to_fixed(u_r).wrapping_add(FIXED1).wrapping_sub(ur);
+        let second = lr.wrapping_sub(ur).wrapping_sub(first);
         let a1 = partial_triangle_to_alpha(first, r_dy);
         let a2 = full.wrapping_sub(partial_triangle_to_alpha(second, r_dy));
         if n >= 2 {
@@ -2575,14 +2854,14 @@ fn blit_aaa_trapezoid_row(
     } else {
         compute_alpha_above_line(
             &mut temp,
-            (u_r - l) as isize,
-            ur - int_to_fixed(u_r),
-            lr - int_to_fixed(u_r),
+            u_r.wrapping_sub(l) as isize,
+            ur.wrapping_sub(int_to_fixed(u_r)),
+            lr.wrapping_sub(int_to_fixed(u_r)),
             r_dy,
             full,
         );
         for i in u_r..l_r {
-            let k = (i - l) as usize;
+            let k = i.wrapping_sub(l) as usize;
             if k >= n + 1 {
                 continue;
             }
@@ -2596,7 +2875,7 @@ fn blit_aaa_trapezoid_row(
 
     if let Some(row) = mask_row {
         for (i, &a) in alphas[..n].iter().enumerate() {
-            if let Some(p) = b.mask_px(row + (l + i as i32) as isize) {
+            if let Some(p) = b.mask_px(row + l.wrapping_add(i as i32) as isize) {
                 safely_add_alpha(p, a);
             }
         }
@@ -2641,13 +2920,14 @@ fn blit_trapezoid_row(
     let join_rite = fixed_floor_to_fixed(ur);
     if join_left <= join_rite {
         if ul < join_left {
-            let len = fixed_ceil_to_int(join_left - ul);
+            let len = fixed_ceil_to_int(join_left.wrapping_sub(ul));
             if len == 1 {
-                let alpha = trapezoid_to_alpha(join_left - ul, join_left - ll);
+                let alpha =
+                    trapezoid_to_alpha(join_left.wrapping_sub(ul), join_left.wrapping_sub(ll));
                 blit_single_alpha(b, y, ul >> 16, alpha, full, mask_row, no_real);
             } else if len == 2 {
-                let first = join_left - FIXED1 - ul;
-                let second = ll - ul - first;
+                let first = join_left.wrapping_sub(FIXED1).wrapping_sub(ul);
+                let second = ll.wrapping_sub(ul).wrapping_sub(first);
                 let a1 = partial_triangle_to_alpha(first, l_dy);
                 let a2 = full.wrapping_sub(partial_triangle_to_alpha(second, l_dy));
                 blit_two_alphas(b, y, ul >> 16, a1, a2, full, mask_row, no_real);
@@ -2662,20 +2942,21 @@ fn blit_trapezoid_row(
                 b,
                 y,
                 fixed_floor_to_int(join_left),
-                fixed_floor_to_int(join_rite - join_left),
+                fixed_floor_to_int(join_rite.wrapping_sub(join_left)),
                 full,
                 mask_row,
                 no_real,
             );
         }
         if lr > join_rite {
-            let len = fixed_ceil_to_int(lr - join_rite);
+            let len = fixed_ceil_to_int(lr.wrapping_sub(join_rite));
             if len == 1 {
-                let alpha = trapezoid_to_alpha(ur - join_rite, lr - join_rite);
+                let alpha =
+                    trapezoid_to_alpha(ur.wrapping_sub(join_rite), lr.wrapping_sub(join_rite));
                 blit_single_alpha(b, y, join_rite >> 16, alpha, full, mask_row, no_real);
             } else if len == 2 {
-                let first = join_rite + FIXED1 - ur;
-                let second = lr - ur - first;
+                let first = join_rite.wrapping_add(FIXED1).wrapping_sub(ur);
+                let second = lr.wrapping_sub(ur).wrapping_sub(first);
                 let a1 = full.wrapping_sub(partial_triangle_to_alpha(first, r_dy));
                 let a2 = partial_triangle_to_alpha(second, r_dy);
                 blit_two_alphas(b, y, join_rite >> 16, a1, a2, full, mask_row, no_real);
@@ -2834,7 +3115,7 @@ fn aaa_walk_convex_edges(
             let mut partial_top = int_to_fixed(full_top).wrapping_sub(y);
             let mut partial_bot = local_bot_fixed.wrapping_sub(int_to_fixed(full_bot));
             if full_top > full_bot {
-                partial_top -= FIXED1 - partial_bot;
+                partial_top = partial_top.wrapping_sub(FIXED1.wrapping_sub(partial_bot));
                 partial_bot = 0;
             }
 
@@ -2842,21 +3123,21 @@ fn aaa_walk_convex_edges(
                 if partial_top > 0 {
                     if partial_left > 0 {
                         b.anti_h1(
-                            full_left - 1,
-                            full_top - 1,
+                            full_left.wrapping_sub(1),
+                            full_top.wrapping_sub(1),
                             fixed_to_alpha(fixed_mul(partial_top, partial_left)),
                         );
                     }
                     b.anti_hw(
                         full_left,
-                        full_top - 1,
-                        full_rite - full_left,
+                        full_top.wrapping_sub(1),
+                        full_rite.wrapping_sub(full_left),
                         fixed_to_alpha(partial_top),
                     );
                     if partial_rite > 0 {
                         b.anti_h1(
                             full_rite,
-                            full_top - 1,
+                            full_top.wrapping_sub(1),
                             fixed_to_alpha(fixed_mul(partial_top, partial_rite)),
                         );
                     }
@@ -2869,10 +3150,10 @@ fn aaa_walk_convex_edges(
                         || fixed_to_alpha(partial_rite) > 0)
                 {
                     b.real_blit_anti_rect(
-                        full_left - 1,
+                        full_left.wrapping_sub(1),
                         full_top,
-                        full_rite - full_left,
-                        full_bot - full_top,
+                        full_rite.wrapping_sub(full_left),
+                        full_bot.wrapping_sub(full_top),
                         fixed_to_alpha(partial_left),
                         fixed_to_alpha(partial_rite),
                     );
@@ -2881,7 +3162,7 @@ fn aaa_walk_convex_edges(
                 if partial_bot > 0 {
                     if partial_left > 0 {
                         b.anti_h1(
-                            full_left - 1,
+                            full_left.wrapping_sub(1),
                             full_bot,
                             fixed_to_alpha(fixed_mul(partial_bot, partial_left)),
                         );
@@ -2889,7 +3170,7 @@ fn aaa_walk_convex_edges(
                     b.anti_hw(
                         full_left,
                         full_bot,
-                        full_rite - full_left,
+                        full_rite.wrapping_sub(full_left),
                         fixed_to_alpha(partial_bot),
                     );
                     if partial_rite > 0 {
@@ -2905,8 +3186,8 @@ fn aaa_walk_convex_edges(
                 if width > 0 {
                     if partial_top > 0 {
                         b.anti_hw(
-                            full_left - 1,
-                            full_top - 1,
+                            full_left.wrapping_sub(1),
+                            full_top.wrapping_sub(1),
                             1,
                             fixed_to_alpha(fixed_mul(partial_top, width)),
                         );
@@ -2914,15 +3195,15 @@ fn aaa_walk_convex_edges(
                     }
                     if full_bot > full_top {
                         b.real_blit_v(
-                            full_left - 1,
+                            full_left.wrapping_sub(1),
                             full_top,
-                            full_bot - full_top,
+                            full_bot.wrapping_sub(full_top),
                             fixed_to_alpha(width),
                         );
                     }
                     if partial_bot > 0 {
                         b.anti_hw(
-                            full_left - 1,
+                            full_left.wrapping_sub(1),
                             full_bot,
                             1,
                             fixed_to_alpha(fixed_mul(partial_bot, width)),
@@ -2941,12 +3222,12 @@ fn aaa_walk_convex_edges(
             let min_x = left_bound.wrapping_add(SNAP_HALF);
             let max_x = rite_bound.wrapping_add(SNAP_HALF);
 
-            let mut count = fixed_ceil_to_int(local_bot_fixed) - fixed_floor_to_int(y);
+            let mut count = fixed_ceil_to_int(local_bot_fixed).wrapping_sub(fixed_floor_to_int(y));
             let mut mask_row = if is_mask { b.mask_row(y >> 16) } else { None };
 
             if count > 1 {
                 if (y as u32 & 0xFFFF_0000) as i32 != y {
-                    count -= 1;
+                    count = count.wrapping_sub(1);
                     let next_y = fixed_ceil_to_fixed(y.wrapping_add(1));
                     let dy = next_y.wrapping_sub(y);
                     let next_left = clamp(sat_add(left, fixed_mul(d_left, dy)), min_x, max_x);
@@ -2971,7 +3252,7 @@ fn aaa_walk_convex_edges(
                 }
 
                 while count > 1 {
-                    count -= 1;
+                    count = count.wrapping_sub(1);
                     if is_mask {
                         mask_row = b.mask_row(y >> 16);
                     }
@@ -3042,14 +3323,14 @@ fn update_next_next_y(y: i32, next_y: i32, nny: &mut i32) {
 fn check_intersection(e: &[Edge], i: usize, next_y: i32, nny: &mut i32) {
     let p = e[i].prev;
     if e[p].prev != NIL && e[p].x.wrapping_add(e[p].dx) > e[i].x.wrapping_add(e[i].dx) {
-        *nny = next_y + (FIXED1 >> ACCURACY);
+        *nny = next_y.wrapping_add(FIXED1 >> ACCURACY);
     }
 }
 
 fn check_intersection_fwd(e: &[Edge], i: usize, next_y: i32, nny: &mut i32) {
     let n = e[i].next;
     if e[n].next != NIL && e[i].x.wrapping_add(e[i].dx) > e[n].x.wrapping_add(e[n].dx) {
-        *nny = next_y + (FIXED1 >> ACCURACY);
+        *nny = next_y.wrapping_add(FIXED1 >> ACCURACY);
     }
 }
 
@@ -3121,14 +3402,15 @@ fn aaa_walk_edges(
     left_clip: i32,
     right_clip: i32,
     is_mask: bool,
+    fill: FillType,
+    force_rle: bool,
     skip_intersect: bool,
 ) {
-    // 非零环绕、非反向、forceRLE = false。
-    let force_rle = false;
     e[head].x = left_clip;
     e[head].upper_x = left_clip;
     e[tail].x = right_clip;
     e[tail].upper_x = right_clip;
+    let mut start_y = start_y;
     let mut y = e[e[head].next].upper_y.max(int_to_fixed(start_y));
     let mut nny = MAX_S32;
     {
@@ -3140,8 +3422,32 @@ fn aaa_walk_edges(
         }
         update_next_next_y(e[edge].upper_y, y, &mut nny);
     }
-    let winding_mask = -1_i32;
-    let is_inverse = false;
+    let winding_mask = if fill.even_odd { 1_i32 } else { -1_i32 };
+    let is_inverse = fill.inverse;
+
+    // 反向填充：第一条边之上的整行直接交给真实 blitter，边所在的首个部分行按覆盖高度补齐。
+    if is_inverse && int_to_fixed(start_y) != y {
+        let width = fixed_floor_to_int(right_clip.wrapping_sub(left_clip));
+        if fixed_floor_to_int(y) != start_y {
+            b.dev.blit_rect(
+                fixed_floor_to_int(left_clip),
+                start_y,
+                width,
+                fixed_floor_to_int(y).wrapping_sub(start_y),
+            );
+            start_y = fixed_floor_to_int(y);
+        }
+        let mask_row = if is_mask { b.mask_row(start_y) } else { None };
+        blit_full_alpha(
+            b,
+            start_y,
+            fixed_floor_to_int(left_clip),
+            width,
+            fixed_to_alpha(y.wrapping_sub(int_to_fixed(start_y))),
+            mask_row,
+            false,
+        );
+    }
 
     loop {
         let mut w = 0_i32;
@@ -3159,7 +3465,7 @@ fn aaa_walk_edges(
         let mut y_shift = 0;
         if (next_y.wrapping_sub(y) & (FIXED1 >> 2)) != 0 {
             y_shift = 2;
-            next_y = y + (FIXED1 >> 2);
+            next_y = y.wrapping_add(FIXED1 >> 2);
         } else if (next_y.wrapping_sub(y) & (FIXED1 >> 1)) != 0 {
             y_shift = 1;
         }
@@ -3173,7 +3479,7 @@ fn aaa_walk_edges(
         let no_real = force_rle;
 
         while e[curr_e].upper_y <= y {
-            w += i32::from(e[curr_e].winding);
+            w = w.wrapping_add(i32::from(e[curr_e].winding));
             let prev_in = in_interval;
             in_interval = ((w & winding_mask) == 0) == is_inverse;
 
@@ -3266,6 +3572,10 @@ fn aaa_walk_edges(
             );
         }
 
+        if force_rle {
+            b.flush_if_y_changed(y, next_y);
+        }
+
         y = next_y;
         if y >= int_to_fixed(stop_y) {
             break;
@@ -3276,13 +3586,37 @@ fn aaa_walk_edges(
 
 // ───────────────────────────── 入口 ─────────────────────────────
 
-/// `aaa_fill_path`（containedInClip = true，非反向）。
-fn aaa_fill_path(raw: &RawPath, clip: IRect, b: &mut Blit, ir: IRect, is_mask: bool) {
-    let builder = build_edges(raw);
+/// `aaa_fill_path`（SkScan_AAAPath.cpp）。
+#[allow(clippy::too_many_arguments)]
+fn aaa_fill_path(
+    raw: &RawPath,
+    clip: IRect,
+    b: &mut Blit,
+    start_y: i32,
+    stop_y: i32,
+    contained: bool,
+    is_mask: bool,
+    force_rle: bool,
+) {
+    let builder = build_edges(raw, if contained { None } else { Some(&clip) });
     let mut edges = builder.edges;
     let mut list = builder.list;
     let count = list.len();
+    let inverse = raw.fill.inverse;
     if count == 0 {
+        if inverse {
+            // 反向填充：调用方已经画了 start_y 之上与 stop_y 之下，这里只补两者之间。
+            let mut rect = clip;
+            if rect.t < start_y {
+                rect.t = start_y;
+            }
+            if rect.b > stop_y {
+                rect.b = stop_y;
+            }
+            if !rect.is_empty() {
+                b.real_blit_rect(rect.l, rect.t, rect.width(), rect.height());
+            }
+        }
         return;
     }
     {
@@ -3332,17 +3666,25 @@ fn aaa_fill_path(raw: &RawPath, clip: IRect, b: &mut Blit, ir: IRect, is_mask: b
     edges[first].prev = head_i;
     edges[last].next = tail_i;
 
-    let start_y = ir.t;
-    let stop_y = ir.b;
+    let mut start_y = start_y;
+    let mut stop_y = stop_y;
+    if !contained && start_y < clip.t {
+        start_y = clip.t;
+    }
+    if !contained && stop_y > clip.b {
+        stop_y = clip.b;
+    }
+
     let mut left_bound = int_to_fixed(clip.l);
     let mut right_bound = int_to_fixed(clip.r);
     if is_mask {
+        // 掩码模式下边界还要收进路径包围盒，否则边的漂移会越出掩码。
         let pb = round_out(raw.bounds);
         left_bound = left_bound.max(int_to_fixed(pb.l));
         right_bound = right_bound.min(int_to_fixed(pb.r));
     }
 
-    if raw.convex && count >= 2 {
+    if !inverse && raw.convex && count >= 2 {
         aaa_walk_convex_edges(
             &mut edges,
             head_i,
@@ -3353,7 +3695,9 @@ fn aaa_fill_path(raw: &RawPath, clip: IRect, b: &mut Blit, ir: IRect, is_mask: b
             is_mask,
         );
     } else {
-        let skip_intersect = raw.pts.len() > ((stop_y - start_y) * 2).max(0) as usize;
+        // `points().size() > SkToSizeT((stop_y - start_y) * 2)`：负数转 size_t 后是极大值。
+        let span = stop_y.wrapping_sub(start_y).wrapping_mul(2);
+        let skip_intersect = (raw.pts.len() as u64) > (i64::from(span) as u64);
         aaa_walk_edges(
             &mut edges,
             head_i,
@@ -3364,21 +3708,34 @@ fn aaa_fill_path(raw: &RawPath, clip: IRect, b: &mut Blit, ir: IRect, is_mask: b
             left_bound,
             right_bound,
             is_mask,
+            raw.fill,
+            force_rle,
             skip_intersect,
         );
     }
 }
 
-/// `SkScan::AAAFillPath(path, blitter, ir, clipBounds, forceRLE = false)`，要求 `clip` 包含 `ir`。
-fn aaa_fill(raw: &RawPath, dev: &mut Device, ir: IRect, clip: IRect) {
-    if MaskBlitter::can_handle_rect(&ir) {
+/// `SkScan::AAAFillPath(path, blitter, ir, clipBounds, forceRLE)`：小区域且非反向、非 forceRLE 时
+/// 用掩码累加（先试 `try_blit_fat_anti_rect`）；凸且非反向用 `RunBasedAdditiveBlitter`；
+/// 其余用 `SafeRLEAdditiveBlitter`。
+fn aaa_fill(raw: &RawPath, dev: &mut dyn Sink, ir: IRect, clip: IRect, force_rle: bool) {
+    let contained = clip.contains(&ir);
+    let inverse = raw.fill.inverse;
+    let empty = IRect {
+        l: 0,
+        t: 0,
+        r: 0,
+        b: 0,
+    };
+    if MaskBlitter::can_handle_rect(&ir) && !inverse && !force_rle {
         // try_blit_fat_anti_rect
         if let Some(rect) = raw.is_rect() {
+            // SkRect::intersect
             let c = [clip.l as f32, clip.t as f32, clip.r as f32, clip.b as f32];
-            let l = rect[0].max(c[0]);
-            let t = rect[1].max(c[1]);
-            let r = rect[2].min(c[2]);
-            let bt = rect[3].min(c[3]);
+            let l = if rect[0] > c[0] { rect[0] } else { c[0] };
+            let t = if rect[1] > c[1] { rect[1] } else { c[1] };
+            let r = if rect[2] < c[2] { rect[2] } else { c[2] };
+            let bt = if rect[3] < c[3] { rect[3] } else { c[3] };
             if !(l < r && t < bt) {
                 return;
             }
@@ -3388,20 +3745,7 @@ fn aaa_fill(raw: &RawPath, dev: &mut Device, ir: IRect, clip: IRect) {
                 return;
             }
         }
-        let mut clip_rect = ir.intersect(&clip).unwrap_or(IRect {
-            l: 0,
-            t: 0,
-            r: 0,
-            b: 0,
-        });
-        if clip_rect.is_empty() {
-            clip_rect = IRect {
-                l: 0,
-                t: 0,
-                r: 0,
-                b: 0,
-            };
-        }
+        let clip_rect = ir.intersect(&clip).unwrap_or(empty);
         let mask = MaskBlitter {
             buf: vec![0; MASK_STORAGE_BYTES],
             left: ir.l,
@@ -3413,83 +3757,292 @@ fn aaa_fill(raw: &RawPath, dev: &mut Device, ir: IRect, clip: IRect) {
             dev,
             add: Additive::Mask(mask),
         };
-        aaa_fill_path(raw, clip, &mut b, ir, true);
+        aaa_fill_path(raw, clip, &mut b, ir.t, ir.b, contained, true, force_rle);
         b.finish();
     } else {
-        let rle = RleBlitter::new(&ir, &clip, !raw.convex);
+        let safe = inverse || !raw.convex;
+        let rle = RleBlitter::new(&ir, &clip, safe, inverse);
         let mut b = Blit {
             dev,
             add: Additive::Rle(rle),
         };
-        aaa_fill_path(raw, clip, &mut b, ir, false);
+        aaa_fill_path(raw, clip, &mut b, ir.t, ir.b, contained, false, force_rle);
         b.finish();
     }
 }
 
+/// `safeRoundOut`：`roundOut` 后与 `±(SK_MaxS32 >> SK_SUPERSAMPLE_SHIFT)` 求交（交集为空时保持
+/// `intersect` 失败前的原值）。
+fn safe_round_out(bounds: [f32; 4]) -> IRect {
+    let dst = round_out(bounds);
+    let limit = MAX_S32 >> 2;
+    let lim = IRect {
+        l: -limit,
+        t: -limit,
+        r: limit,
+        b: limit,
+    };
+    dst.intersect(&lim).unwrap_or(dst)
+}
+
+/// `overflows_short_shift(value, 2)`。
+fn overflows_short_shift(value: i32) -> bool {
+    const S: u32 = 16 + 2;
+    (left_shift(value, S as i32) >> S) != value
+}
+
+/// `kMaxClipCoord`：游程下标是 int16，裁剪矩形不超过 32767。
+const MAX_CLIP_COORD: i32 = 32767;
+
+/// `SkScan::AntiFillPath(path, origClip, blitter, forceRLE)`，裁剪区域为矩形。
+fn anti_fill_path(raw: &RawPath, orig_clip: IRect, sink: &mut dyn Sink, force_rle: bool) {
+    if orig_clip.is_empty() {
+        return;
+    }
+    let inverse = raw.fill.inverse;
+    let ir = safe_round_out(raw.bounds);
+    if ir.is_empty() {
+        if inverse {
+            // blitRegion(矩形) → blitRect
+            sink.blit_rect(
+                orig_clip.l,
+                orig_clip.t,
+                orig_clip.width(),
+                orig_clip.height(),
+            );
+        }
+        return;
+    }
+    let clipped_ir = if inverse {
+        orig_clip
+    } else {
+        match ir.intersect(&orig_clip) {
+            Some(r) => r,
+            None => return,
+        }
+    };
+    if overflows_short_shift(clipped_ir.l)
+        || overflows_short_shift(clipped_ir.r)
+        || overflows_short_shift(clipped_ir.t)
+        || overflows_short_shift(clipped_ir.b)
+    {
+        // Skia 此时改走非抗锯齿的 SkScan::FillPath；该扫描器未移植，这里不画。
+        return;
+    }
+    let mut clip = orig_clip;
+    if clip.r > MAX_CLIP_COORD || clip.b > MAX_CLIP_COORD {
+        let limit = IRect {
+            l: 0,
+            t: 0,
+            r: MAX_CLIP_COORD,
+            b: MAX_CLIP_COORD,
+        };
+        match clip.intersect(&limit) {
+            Some(c) => clip = c,
+            // 裁剪区域变空：SkScanClipper 判为完全裁掉，反向填充的 blitRegion(空) 也不画。
+            None => return,
+        }
+    }
+    // SkScanClipper(blitter, clipRgn, ir)
+    if clip.intersect(&ir).is_none() {
+        if inverse {
+            sink.blit_rect(clip.l, clip.t, clip.width(), clip.height());
+        }
+        return;
+    }
+    let wrap = !clip.contains(&ir) && (clip.l > ir.l || clip.r < ir.r);
+    let mut rect_clip;
+    let s: &mut dyn Sink = if wrap {
+        rect_clip = blit::RectClip { inner: sink, clip };
+        &mut rect_clip
+    } else {
+        sink
+    };
+    if inverse {
+        // sk_blit_above
+        let above = IRect {
+            l: clip.l,
+            t: clip.t,
+            r: clip.r,
+            b: ir.t,
+        };
+        if !above.is_empty() {
+            s.blit_rect(above.l, above.t, above.width(), above.height());
+        }
+    }
+    aaa_fill(raw, s, ir, clip, force_rle);
+    if inverse {
+        // sk_blit_below
+        let below = IRect {
+            l: clip.l,
+            t: ir.b,
+            r: clip.r,
+            b: clip.b,
+        };
+        if !below.is_empty() {
+            s.blit_rect(below.l, below.t, below.width(), below.height());
+        }
+    }
+}
+
+/// `SkPathPriv::TooBigForMath`：包围盒任一边超过 `SK_ScalarMax · 0.25`（或为 NaN）。
+fn too_big_for_math(b: [f32; 4]) -> bool {
+    let max = f32::MAX * 0.25;
+    !(b[0] >= -max && b[1] >= -max && b[2] <= max && b[3] <= max)
+}
+
+/// `skcpu::Draw::drawPath` 到 `drawDevPath` → `SkScan::AntiFillPath` 的公共段（矩形裁剪，抗锯齿）。
+fn draw_path(
+    path: &Path,
+    transform: Transform,
+    fill: FillType,
+    clip: IRect,
+    sink: &mut dyn Sink,
+    force_rle: bool,
+) {
+    let Some(raw) = RawPath::new(path, transform, fill) else {
+        return;
+    };
+    if !fill.inverse && too_big_for_math(raw.bounds) {
+        return;
+    }
+    anti_fill_path(&raw, clip, sink, force_rle);
+}
+
 /// 在清零的 `width × height` A8 位图上，以 SrcOver、抗锯齿、非零环绕填充 `path`（先经 `transform`
 /// 映射），返回行优先的覆盖率。语义对应 Skia `skcpu::Draw::drawPath` + `SkA8_Blitter`。
-pub(crate) fn fill_path(path: &Path, transform: Transform, width: u32, height: u32) -> Vec<u8> {
-    let (w, h) = (width as i32, height as i32);
-    let mut out = vec![0_u8; width as usize * height as usize];
-    if w <= 0 || h <= 0 {
-        return out;
-    }
-    let Some(raw) = RawPath::new(path, transform) else {
-        return out;
-    };
-    // SkPathPriv::TooBigForMath
-    let max = f32::MAX * 0.25;
-    let bd = raw.bounds;
-    if !(bd[0] >= -max && bd[1] >= -max && bd[2] <= max && bd[3] <= max) {
-        return out;
-    }
+pub(crate) fn fill_path(
+    path: &tiny_skia::Path,
+    transform: Transform,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
     let clip = IRect {
         l: 0,
         t: 0,
-        r: w,
-        b: h,
+        r: i32::try_from(width).unwrap_or(i32::MAX),
+        b: i32::try_from(height).unwrap_or(i32::MAX),
     };
-    let ir = round_out(raw.bounds);
-    if ir.is_empty() {
-        return out;
+    let mut dev = Device::new(clip);
+    draw_path(
+        &Path::from_tiny(path),
+        transform,
+        FillType::WINDING,
+        clip,
+        &mut dev,
+        false,
+    );
+    dev.px
+}
+
+/// 设备整幅的裁剪矩形。
+fn device_clip(pixmap: &tiny_skia::Pixmap) -> IRect {
+    IRect {
+        l: 0,
+        t: 0,
+        r: i32::try_from(pixmap.width()).unwrap_or(i32::MAX),
+        b: i32::try_from(pixmap.height()).unwrap_or(i32::MAX),
     }
-    let Some(clipped) = ir.intersect(&clip) else {
-        return out;
+}
+
+/// 以纯色 SrcOver 抗锯齿填充路径到 N32 位图：`SkCanvas::drawPath` → `skcpu::Draw::drawPath`，
+/// 真实 blitter 为 `SkARGB32_*_Blitter`。`color` 为非预乘 RGBA；alpha 为 0 时按
+/// `SkPaint::nothingToDraw` 不画。
+pub(crate) fn fill_path_rgba(
+    pixmap: &mut tiny_skia::Pixmap,
+    path: &Path,
+    fill: FillType,
+    transform: Transform,
+    color: [u8; 4],
+) {
+    if color[3] == 0 {
+        return;
+    }
+    let clip = device_clip(pixmap);
+    let (w, h) = (clip.r, clip.b);
+    let mut sink = blit::Argb::new(pixmap.data_mut(), w, h, color);
+    draw_path(path, transform, fill, clip, &mut sink, false);
+}
+
+/// `SkRectPriv::FitsInFixed`：四边都在 ±32767 内。
+fn fits_in_fixed(r: [f32; 4]) -> bool {
+    const MAX: f32 = 32767.;
+    r.iter().all(|&v| (-MAX..=MAX).contains(&v))
+}
+
+/// 以纯色 SrcOver 抗锯齿填充设备坐标矩形（LTRB）：`skcpu::Draw::drawRect` 的 `kFill` 分支——
+/// 排序、`TooBigForMath`、超出定点范围时改画 `SkPath::Rect`、`quickReject`，再
+/// `SkScan::AntiFillRect`。
+pub(crate) fn fill_rect(pixmap: &mut tiny_skia::Pixmap, rect: [f32; 4], color: [u8; 4]) {
+    if color[3] == 0 {
+        return;
+    }
+    let clip = device_clip(pixmap);
+    if clip.is_empty() {
+        return;
+    }
+    // devRect.sort()
+    let dev = [
+        rect[0].min(rect[2]),
+        rect[1].min(rect[3]),
+        rect[0].max(rect[2]),
+        rect[1].max(rect[3]),
+    ];
+    if too_big_for_math(dev) {
+        return;
+    }
+    let (w, h) = (clip.r, clip.b);
+    if !fits_in_fixed(dev) {
+        // draw_rect_as_path：SkPath::Rect(L,T → R,T → R,B → L,B)。
+        let mut path = Path::new();
+        path.move_to(rect[0], rect[1]);
+        path.line_to(rect[2], rect[1]);
+        path.line_to(rect[2], rect[3]);
+        path.line_to(rect[0], rect[3]);
+        path.close();
+        fill_path_rgba(
+            pixmap,
+            &path,
+            FillType::WINDING,
+            Transform::identity(),
+            color,
+        );
+        return;
+    }
+    // fRC->quickReject(roundOut(bbox))
+    let ir = round_out(dev);
+    if ir.is_empty() || clip.intersect(&ir).is_none() {
+        return;
+    }
+    let mut sink = blit::Argb::new(pixmap.data_mut(), w, h, color);
+    blit::anti_fill_rect(dev, &clip, &mut sink);
+}
+
+/// 裁剪路径的覆盖率：`SkAAClip::setPath`——`ibounds = roundOut(路径包围盒) ∩ 裁剪`，再以
+/// `SkAAClip::Builder::Blitter` 为真实 blitter 调 `SkScan::AntiFillPath(..., forceRLE = true)`。
+/// 非零环绕、坐标为设备坐标，返回 `width × height` 的覆盖率。
+pub(crate) fn clip_coverage(path: &Path, width: u32, height: u32) -> Vec<u8> {
+    let clip = IRect {
+        l: 0,
+        t: 0,
+        r: i32::try_from(width).unwrap_or(i32::MAX),
+        b: i32::try_from(height).unwrap_or(i32::MAX),
     };
-    // rect_overflows_short_shift(clippedIR, 2)：此时 Skia 改走非抗锯齿 FillPath，本移植不支持。
-    let overflows = |v: i32| ((v << 18) >> 18) != v;
-    if overflows(clipped.l) || overflows(clipped.r) || overflows(clipped.t) || overflows(clipped.b)
-    {
-        return out;
-    }
-    if clip.contains(&ir) {
-        let mut dev = Device::new(clip);
-        aaa_fill(&raw, &mut dev, ir, clip);
-        return dev.px;
-    }
-    // 路径超出裁剪矩形：Skia 会经 SkEdgeClipper 几何裁剪边，这里退化为在并集上填充后裁切（近似）。
-    let u = IRect {
-        l: ir.l.min(0),
-        t: ir.t.min(0),
-        r: ir.r.max(w),
-        b: ir.b.max(h),
-    };
-    let mut dev = Device::new(u);
-    aaa_fill(&raw, &mut dev, ir, u);
-    for y in 0..h {
-        for x in 0..w {
-            let src = ((y - u.t) * dev.w + (x - u.l)) as usize;
-            out[(y * w + x) as usize] = dev.px[src];
+    let mut cov = blit::Coverage::new(clip);
+    if let Some(raw) = RawPath::new(path, Transform::identity(), FillType::WINDING) {
+        if let Some(ibounds) = round_out(raw.bounds).intersect(&clip) {
+            cov.bounds = ibounds;
+            anti_fill_path(&raw, ibounds, &mut cov, true);
         }
     }
-    out
+    cov.px
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn poly(points: &[(f32, f32)]) -> Path {
+    fn poly(points: &[(f32, f32)]) -> tiny_skia::Path {
         let mut pb = tiny_skia::PathBuilder::new();
         pb.move_to(points[0].0, points[0].1);
         for p in &points[1..] {
@@ -3572,6 +4125,108 @@ mod tests {
         let p = poly(&[(0.25, 0.), (1.75, 0.), (1.75, 1.), (0.25, 1.)]);
         let m = fill_path(&p, Transform::from_row(4., 0., 0., 1., 0., 0.), 8, 1);
         assert_eq!(m, vec![0, 255, 255, 255, 255, 255, 255, 0]);
+    }
+
+    fn own_poly(points: &[(f32, f32)]) -> Path {
+        let mut p = Path::new();
+        p.move_to(points[0].0, points[0].1);
+        for q in &points[1..] {
+            p.line_to(q.0, q.1);
+        }
+        p.close();
+        p
+    }
+
+    fn rgba(w: u32, h: u32) -> tiny_skia::Pixmap {
+        tiny_skia::Pixmap::new(w, h).unwrap()
+    }
+
+    #[test]
+    fn aaa_clipped_path_covers_canvas() {
+        // 画布完全落在越界大三角形内部：边经 SkEdgeClipper 裁成画布边上的竖直边后，环绕数仍正确。
+        let p = poly(&[(-10., -10.), (30., 2.), (-10., 14.)]);
+        let m = fill_path(&p, Transform::identity(), 8, 4);
+        assert!(m.iter().all(|&a| a == 255));
+        // 只越过左边界的三角形：左边界处有覆盖，尖端右侧为 0。
+        let p = poly(&[(-10., 0.), (6., 2.), (-10., 4.)]);
+        let m = fill_path(&p, Transform::identity(), 8, 4);
+        assert!(m[8] > 0 && m[2 * 8] > 0);
+        assert_eq!(m[8 + 7], 0);
+    }
+
+    #[test]
+    fn aaa_even_odd_ring_has_hole() {
+        let mut path = own_poly(&[(0., 0.), (8., 0.), (8., 8.), (0., 8.)]);
+        path.move_to(2., 2.);
+        path.line_to(6., 2.);
+        path.line_to(6., 6.);
+        path.line_to(2., 6.);
+        path.close();
+        let mut pm = rgba(8, 8);
+        fill_path_rgba(
+            &mut pm,
+            &path,
+            FillType::EVEN_ODD,
+            Transform::identity(),
+            [0, 0, 0, 255],
+        );
+        let a = |x: usize, y: usize| pm.data()[(y * 8 + x) * 4 + 3];
+        assert_eq!(a(0, 0), 255);
+        assert_eq!(a(4, 4), 0);
+        let mut pm = rgba(8, 8);
+        fill_path_rgba(
+            &mut pm,
+            &path,
+            FillType::WINDING,
+            Transform::identity(),
+            [0, 0, 0, 255],
+        );
+        assert_eq!(pm.data()[(4 * 8 + 4) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn aaa_inverse_fill_covers_outside() {
+        let path = own_poly(&[(2., 2.), (6., 2.), (6., 6.), (2., 6.)]);
+        let mut pm = rgba(8, 8);
+        let fill = FillType {
+            even_odd: false,
+            inverse: true,
+        };
+        fill_path_rgba(&mut pm, &path, fill, Transform::identity(), [0, 0, 0, 255]);
+        let a = |x: usize, y: usize| pm.data()[(y * 8 + x) * 4 + 3];
+        assert_eq!(a(0, 0), 255);
+        assert_eq!(a(7, 7), 255);
+        assert_eq!(a(0, 4), 255);
+        assert_eq!(a(4, 4), 0);
+    }
+
+    #[test]
+    fn aaa_conic_circle_is_symmetric() {
+        let w = std::f32::consts::FRAC_1_SQRT_2;
+        let mut p = Path::new();
+        p.move_to(8., 2.);
+        p.conic_to(14., 2., 14., 8., w);
+        p.conic_to(14., 14., 8., 14., w);
+        p.conic_to(2., 14., 2., 8., w);
+        p.conic_to(2., 2., 8., 2., w);
+        p.close();
+        let cov = clip_coverage(&p, 16, 16);
+        assert_eq!(cov[8 * 16 + 8], 255);
+        assert_eq!(cov[0], 0);
+        for y in 0..16 {
+            for x in 0..16 {
+                assert_eq!(cov[y * 16 + x], cov[y * 16 + (15 - x)]);
+            }
+        }
+    }
+
+    #[test]
+    fn aaa_skew_transform_fills() {
+        let p = poly(&[(0., 0.), (4., 0.), (4., 4.), (0., 4.)]);
+        let m = fill_path(&p, Transform::from_row(1., 0., 0.5, 1., 0., 0.), 8, 4);
+        // 斜切后左下角整像素落在路径外，右下角落在路径内。
+        assert_eq!(m[3 * 8], 0);
+        assert_eq!(m[3 * 8 + 4], 255);
     }
 
     #[test]

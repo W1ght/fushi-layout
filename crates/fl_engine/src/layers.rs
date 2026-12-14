@@ -1,20 +1,21 @@
 //! CPU 端的圆角边框、溢出裁剪与图层合成。输入坐标、圆角和边框宽度均为 CSS px。
+use crate::aaa;
 use fl_engine::style::inset_radii;
-use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Mask, Pixmap, PixmapPaint, Transform};
 
 type Bounds = [f64; 4];
 type Radii = [[f64; 2]; 4];
 
 /// 边沿在生成帧时已对齐，映射到设备时保留抗锯齿所需的亚像素。
 /// 用同一条曲线构造背景、边框环和裁剪蒙版。
-fn contour(path: &mut PathBuilder, dpr: f64, [x, y, w, h]: Bounds, radii: Radii) -> bool {
+fn contour(path: &mut aaa::Path, dpr: f64, [x, y, w, h]: Bounds, radii: Radii) -> bool {
     let px = |v: f64| (v * dpr) as f32;
     let (l, t, r, b) = (px(x), px(y), px(x + w), px(y + h));
     if ![l, t, r, b].iter().all(|n| n.is_finite()) || l >= r || t >= b {
         return false;
     }
-    // 三次贝塞尔曲线近似四分之一椭圆。控制点在端点切线上，距离为 4/3*tan(π/8) 倍半径。
-    const K: f32 = 0.552_284_8;
+    // 四分之一椭圆用圆锥曲线精确表示（同 `SkPath::RRect`）：控制点在角点，权重 √2/2。
+    const W: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let [[lx, ly], [rx, ry], [bx, by], [ax, ay]] = radii.map(|[u, v]| {
         if u > 0. && v > 0. {
             [((u * dpr) as f32).min(r - l), ((v * dpr) as f32).min(b - t)]
@@ -25,19 +26,20 @@ fn contour(path: &mut PathBuilder, dpr: f64, [x, y, w, h]: Bounds, radii: Radii)
     path.move_to(l + lx, t);
     path.line_to(r - rx, t);
     if rx > 0. {
-        path.cubic_to(r - rx + K * rx, t, r, t + ry - K * ry, r, t + ry);
+        path.conic_to(r, t, r, t + ry, W);
     }
     path.line_to(r, b - by);
     if bx > 0. {
-        path.cubic_to(r, b - by + K * by, r - bx + K * bx, b, r - bx, b);
+        path.conic_to(r, b, r - bx, b, W);
     }
     path.line_to(l + ax, b);
     if ax > 0. {
-        path.cubic_to(l + ax - K * ax, b, l, b - ay + K * ay, l, b - ay);
+        path.conic_to(l, b, l, b - ay, W);
     }
-    path.line_to(l, t + ly);
+    // 左上角为直角时这条边由 close 补上，不重复起点。
     if lx > 0. {
-        path.cubic_to(l, t + ly - K * ly, l + lx - K * lx, t, l + lx, t);
+        path.line_to(l, t + ly);
+        path.conic_to(l, t, l + lx, t, W);
     }
     path.close();
     true
@@ -121,7 +123,8 @@ pub(crate) fn fractional_rect(
     true
 }
 
-/// 宽度顺序为上、右、下、左。用奇偶填充一次性画环，半透明角上不会叠色。
+/// 宽度顺序为上、右、下、左。无边框时按 `SkCanvas::drawRRect`（直角退化为 `drawRect`）；
+/// 有边框时按 `SkDevice::drawDRRect`：外、内两条轮廓用奇偶填充一次性画环，半透明角上不会叠色。
 pub(crate) fn round_rect(
     surface: &mut Pixmap,
     dpr: f64,
@@ -130,33 +133,40 @@ pub(crate) fn round_rect(
     widths: Option<[f64; 4]>,
     color: [u8; 4],
 ) {
-    if radii == [[0.; 2]; 4] && fractional_rect(surface, dpr, bounds, widths, color, None) {
+    if color[3] == 0 {
         return;
     }
-    let mut builder = PathBuilder::new();
-    if color[3] == 0 || !contour(&mut builder, dpr, bounds, radii) {
+    let corners = radii.map(|[u, v]| if u > 0. && v > 0. { [u, v] } else { [0.; 2] });
+    if widths.is_none() && corners == [[0.; 2]; 4] {
+        let [x, y, w, h] = bounds;
+        let px = |v: f64| (v * dpr) as f32;
+        let (l, t, r, b) = (px(x), px(y), px(x + w), px(y + h));
+        // SkRRect 为空（非有限或无面积）时 Skia 不画。
+        if [l, t, r, b].iter().all(|n| n.is_finite()) && l < r && t < b {
+            aaa::fill_rect(surface, [l, t, r, b], color);
+        }
+        return;
+    }
+    let mut path = aaa::Path::new();
+    if !contour(&mut path, dpr, bounds, radii) {
         return;
     }
     if let Some([t, r, b, l]) = widths {
         let [x, y, w, h] = bounds;
         contour(
-            &mut builder,
+            &mut path,
             dpr,
             [x + l, y + t, w - l - r, h - t - b],
             inset_radii(radii, [t, r, b, l]),
         );
     }
-    if let Some(path) = builder.finish() {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
-        surface.fill_path(
-            &path,
-            &paint,
-            FillRule::EvenOdd,
-            Transform::identity(),
-            None,
-        );
-    }
+    aaa::fill_path_rgba(
+        surface,
+        &path,
+        aaa::FillType::EVEN_ODD,
+        Transform::identity(),
+        color,
+    );
 }
 
 /// 对整幅同尺寸图层做预乘 RGBA 的 source-over。与 Chromium CPU 上的不透明跨度
@@ -204,15 +214,16 @@ pub(crate) fn composite(
         return;
     }
     let mask = if let Some((bounds, radii)) = clip {
-        let mut builder = PathBuilder::new();
-        if !contour(&mut builder, dpr, bounds, radii) {
+        let mut path = aaa::Path::new();
+        if !contour(&mut path, dpr, bounds, radii) {
             return;
         }
-        let Some(path) = builder.finish() else { return };
         let Some(mut mask) = Mask::new(surface.width(), surface.height()) else {
             return;
         };
-        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        // `SkRasterClip::op(path)` → `SkAAClip::setPath`：裁剪路径的覆盖率经 AAA（forceRLE）生成。
+        let coverage = aaa::clip_coverage(&path, surface.width(), surface.height());
+        mask.data_mut().copy_from_slice(&coverage);
         Some(mask)
     } else {
         None
