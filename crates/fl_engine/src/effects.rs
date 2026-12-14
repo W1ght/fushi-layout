@@ -136,7 +136,7 @@ fn corners(input: &str, ctx: LengthContext) -> Option<[LengthPercentage; 4]> {
     Some(order.map(|i| values[i].clone()))
 }
 
-fn parse_radii(input: &str, ctx: LengthContext) -> Option<[Radius; 4]> {
+pub(super) fn parse_radii(input: &str, ctx: LengthContext) -> Option<[Radius; 4]> {
     let axes = split_top_level(input, b'/');
     let x = corners(axes.first()?, ctx)?;
     let y = match axes.as_slice() {

@@ -45,6 +45,8 @@ capabilities = [
   "ruby",
   "pitch-accent",          # 音调图（SVG / 带 class 的下划线标注）
   "frequency-tags",        # 频度 / 标签徽章
+  "text-shadow",           # styles.css 给词头 / 标签加的文字投影（多重、偏移、模糊）
+  "clip-path",             # styles.css 用基本形状、参照盒与 path() 裁出的徽章和标注
 ]
 
 [formats.dsl]

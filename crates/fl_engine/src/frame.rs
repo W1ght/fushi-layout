@@ -1,4 +1,4 @@
-//! fl-display/1：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
+//! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -22,8 +22,13 @@ pub(crate) mod tiles;
 #[cfg(all(windows, feature = "windows-skia"))]
 #[path = "windows_marks.rs"]
 mod windows_marks;
+// push_shadow 图层的出栈合成。两个绘制端共用同一份整数实现，结果全平台逐字节一致。
+#[path = "drop_shadow.rs"]
+pub mod drop_shadow;
 
-pub const SCHEMA: &str = "fl-display/1";
+/// fl-display/2 新增 `push_shadow`（文字投影图层）与 `push_path`（路径裁剪图层），
+/// 迁移说明见 docs/display.md。
+pub const SCHEMA: &str = "fl-display/2";
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
@@ -61,6 +66,34 @@ pub struct Clip {
     pub radii: Radii,
 }
 
+/// 单个投影。偏移与模糊半径为 CSS px；绘制端按 Blink `BlurRadiusToStdDev`
+/// 取标准差 σ = blur / 2，再与偏移一起乘 DPR 映射到设备像素。颜色为直通 RGBA8。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct DropShadow {
+    pub offset: [f64; 2],
+    pub blur: f64,
+    pub color: [u8; 4],
+}
+
+/// 路径裁剪的填充规则（CSS `<fill-rule>`）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FillRule {
+    Nonzero,
+    Evenodd,
+}
+
+/// 路径动词。坐标是视口中的绝对 CSS px；圆弧已由引擎展开为三次曲线。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "verb", rename_all = "snake_case")]
+pub enum PathVerb {
+    Move { to: [f64; 2] },
+    Line { to: [f64; 2] },
+    Quad { ctrl: [f64; 2], to: [f64; 2] },
+    Cubic { ctrl: [[f64; 2]; 2], to: [f64; 2] },
+    Close,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Command {
@@ -69,6 +102,16 @@ pub enum Command {
         clip: Option<Clip>,
     },
     Pop,
+    /// 新透明图层（fl-display/2）。出栈时按 Blink 文字投影的合并滤镜合成：
+    /// 自列表末尾向前逐个画投影，最后覆盖图层本身，再整体覆盖到父层。
+    PushShadow {
+        shadows: Vec<DropShadow>,
+    },
+    /// 新透明图层（fl-display/2）。出栈时以抗锯齿路径蒙版裁剪，再覆盖到父层。
+    PushPath {
+        fill_rule: FillRule,
+        path: Vec<PathVerb>,
+    },
     Box {
         rect: Rect,
         radii: Radii,
@@ -488,6 +531,12 @@ impl Scene {
         self.commands.push(Command::Image { resource, rect });
     }
     pub fn text(&mut self, runs: &mut PaintRuns, id: NodeId) {
+        self.text_shadowed(runs, id, &[]);
+    }
+
+    /// 带 `text-shadow` 的文字。与 Blink 逐个文字片段开带投影滤镜的图层一致，
+    /// 每个字形段和装饰线各占一个 `push_shadow` 图层；没有产出命令的图层不保留。
+    pub fn text_shadowed(&mut self, runs: &mut PaintRuns, id: NodeId, shadows: &[DropShadow]) {
         let Some(indices) = runs.indices.remove(&id) else {
             return;
         };
@@ -497,113 +546,141 @@ impl Scene {
             let Some(item) = item.take() else {
                 continue;
             };
-            // 线性缩放或翻转时沿用已变换的矩形。普通平移则由 SVG 片段的锚点跟踪。
-            if let Some(vector) = runs.decoration_paths.remove(&index) {
-                if *linear == IDENTITY {
-                    if let Some(count) = vector.render(self, &item, self.dpr) {
-                        vector_end = index + count;
-                    }
+            let linear = *linear;
+            let layer = (!shadows.is_empty()).then(|| {
+                let start = (self.commands.len(), self.rasters.len());
+                self.commands.push(Command::PushShadow {
+                    shadows: shadows.to_vec(),
+                });
+                start
+            });
+            self.text_item(runs, index, linear, item, &mut vector_end);
+            if let Some((start, rasters)) = layer {
+                if self.commands.len() == start + 1 && self.rasters.len() == rasters {
+                    self.commands.pop();
+                } else {
+                    self.commands.push(Command::Pop);
                 }
             }
-            if index < vector_end {
-                self.legacy.push(item);
-                continue;
-            }
-            match &item {
-                DisplayItem::GlyphRun {
-                    font_family,
-                    font_size,
-                    font_weight,
-                    color,
-                    glyphs,
-                    ..
-                } => {
-                    let font = self
-                        .families
-                        .iter()
-                        .position(|f| f == font_family)
-                        .unwrap_or_else(|| {
-                            self.families.push(font_family.clone());
-                            self.families.len() - 1
-                        });
-                    let line = runs
-                        .visual_lines
-                        .partition_point(|range| range.end <= index);
-                    if runs
-                        .visual_lines
-                        .get(line)
-                        .is_some_and(|range| range.contains(&index))
-                    {
-                        runs.emitted.push(EmittedGlyphs {
-                            line,
-                            visual: index,
-                            command: self.commands.len(),
-                            legacy: self.legacy.len(),
-                            raster: self.rasters.len(),
-                        });
-                    }
-                    #[cfg(all(windows, feature = "windows-skia"))]
-                    if let Some(center) = runs.vertical_marks.remove(&index) {
-                        self.vertical_marks.push((self.commands.len(), center));
-                    }
-                    self.commands.push(Command::GlyphRun {
-                        font,
-                        font_size: *font_size,
-                        font_weight: *font_weight,
-                        color: *color,
-                        linear: *linear,
-                        glyphs: glyphs.clone(),
-                    });
-                }
-                DisplayItem::TextDecoration {
-                    x,
-                    y,
-                    width,
-                    thickness,
-                    color,
-                } => {
-                    let clip = runs.ink_clips.remove(&index);
-                    let edge = |x: f64, clip: bool| {
-                        if clip {
-                            (x * self.dpr + 0.5).floor() / self.dpr
-                        } else {
-                            x
-                        }
-                    };
-                    let (left, right) = match clip {
-                        Some(InkClip::Segment([a, b])) => (edge(*x, a), edge(*x + *width, b)),
-                        Some(InkClip::Leading(offset)) => (*x, edge(*x + offset * linear[0], true)),
-                        None => (*x, *x + *width),
-                    };
-                    if right > left {
-                        self.commands.push(Command::Box {
-                            rect: Rect {
-                                x: left,
-                                // 实线矩形的 y 对齐独立于文字基线。不能把上标或
-                                // vertical-align 产生的分数偏移继续带入装饰线。
-                                y: if *linear == IDENTITY {
-                                    (*y + 0.5).floor()
-                                } else {
-                                    *y
-                                },
-                                width: right - left,
-                                height: *thickness,
-                            },
-                            radii: [[0.; 2]; 4],
-                            widths: None,
-                            color: *color,
-                        });
-                    }
-                    if matches!(clip, Some(InkClip::Leading(_))) {
-                        // 裁剪前的零宽占位仅用于追踪变换和盒位移，不向兼容显示列表输出。
-                        continue;
-                    }
-                }
-                _ => unreachable!("仅文字和装饰线在排版时记录"),
-            }
-            self.legacy.push(item);
         }
     }
+
+    fn text_item(
+        &mut self,
+        runs: &mut PaintRuns,
+        index: usize,
+        linear: Linear,
+        item: DisplayItem,
+        vector_end: &mut usize,
+    ) {
+        let linear = &linear;
+        // 线性缩放或翻转时沿用已变换的矩形。普通平移则由 SVG 片段的锚点跟踪。
+        if let Some(vector) = runs.decoration_paths.remove(&index) {
+            if *linear == IDENTITY {
+                if let Some(count) = vector.render(self, &item, self.dpr) {
+                    *vector_end = index + count;
+                }
+            }
+        }
+        if index < *vector_end {
+            self.legacy.push(item);
+            return;
+        }
+        match &item {
+            DisplayItem::GlyphRun {
+                font_family,
+                font_size,
+                font_weight,
+                color,
+                glyphs,
+                ..
+            } => {
+                let font = self
+                    .families
+                    .iter()
+                    .position(|f| f == font_family)
+                    .unwrap_or_else(|| {
+                        self.families.push(font_family.clone());
+                        self.families.len() - 1
+                    });
+                let line = runs
+                    .visual_lines
+                    .partition_point(|range| range.end <= index);
+                if runs
+                    .visual_lines
+                    .get(line)
+                    .is_some_and(|range| range.contains(&index))
+                {
+                    runs.emitted.push(EmittedGlyphs {
+                        line,
+                        visual: index,
+                        command: self.commands.len(),
+                        legacy: self.legacy.len(),
+                        raster: self.rasters.len(),
+                    });
+                }
+                #[cfg(all(windows, feature = "windows-skia"))]
+                if let Some(center) = runs.vertical_marks.remove(&index) {
+                    self.vertical_marks.push((self.commands.len(), center));
+                }
+                self.commands.push(Command::GlyphRun {
+                    font,
+                    font_size: *font_size,
+                    font_weight: *font_weight,
+                    color: *color,
+                    linear: *linear,
+                    glyphs: glyphs.clone(),
+                });
+            }
+            DisplayItem::TextDecoration {
+                x,
+                y,
+                width,
+                thickness,
+                color,
+            } => {
+                let clip = runs.ink_clips.remove(&index);
+                let edge = |x: f64, clip: bool| {
+                    if clip {
+                        (x * self.dpr + 0.5).floor() / self.dpr
+                    } else {
+                        x
+                    }
+                };
+                let (left, right) = match clip {
+                    Some(InkClip::Segment([a, b])) => (edge(*x, a), edge(*x + *width, b)),
+                    Some(InkClip::Leading(offset)) => (*x, edge(*x + offset * linear[0], true)),
+                    None => (*x, *x + *width),
+                };
+                if right > left {
+                    self.commands.push(Command::Box {
+                        rect: Rect {
+                            x: left,
+                            // 实线矩形的 y 对齐独立于文字基线。不能把上标或
+                            // vertical-align 产生的分数偏移继续带入装饰线。
+                            y: if *linear == IDENTITY {
+                                (*y + 0.5).floor()
+                            } else {
+                                *y
+                            },
+                            width: right - left,
+                            height: *thickness,
+                        },
+                        radii: [[0.; 2]; 4],
+                        widths: None,
+                        color: *color,
+                    });
+                }
+                if matches!(clip, Some(InkClip::Leading(_))) {
+                    // 裁剪前的零宽占位仅用于追踪变换和盒位移，不向兼容显示列表输出。
+                    return;
+                }
+            }
+            _ => unreachable!("仅文字和装饰线在排版时记录"),
+        }
+        self.legacy.push(item);
+    }
+
     pub fn frame(
         mut self,
         viewport: [f64; 2],
