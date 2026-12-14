@@ -153,6 +153,15 @@ pub enum RubyAlign {
     SpaceAround,
 }
 
+/// `ruby-overhang`（CSS Ruby 1）。Blink 分支 8127 的 `GetOverhang` 只区分 `spaces`
+/// 与其余值，`none` 在探出计算里与 `auto` 相同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RubyOverhang {
+    Auto,
+    None,
+    Spaces,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RubyPosition {
     Over,
@@ -438,6 +447,7 @@ pub struct ComputedStyle {
     pub line_break: LineBreak,
     pub ruby_position: RubyPosition,
     pub ruby_align: RubyAlign,
+    pub ruby_overhang: RubyOverhang,
     pub text_combine_upright: TextCombineUpright,
     pub text_spacing_trim: TextSpacingTrim,
     pub text_emphasis: Option<String>,
@@ -554,6 +564,7 @@ impl ComputedStyle {
             line_break: LineBreak::Auto,
             ruby_position: RubyPosition::Over,
             ruby_align: RubyAlign::SpaceAround,
+            ruby_overhang: RubyOverhang::Auto,
             text_combine_upright: TextCombineUpright::None,
             text_spacing_trim: TextSpacingTrim::Normal,
             text_emphasis: None,
@@ -670,6 +681,7 @@ impl ComputedStyle {
             line_break: parent.line_break,
             ruby_position: parent.ruby_position,
             ruby_align: parent.ruby_align,
+            ruby_overhang: parent.ruby_overhang,
             text_combine_upright: parent.text_combine_upright,
             text_spacing_trim: parent.text_spacing_trim,
             text_emphasis: parent.text_emphasis.clone(),
@@ -2077,6 +2089,15 @@ fn apply_text_declaration(
                 "space-around" | "initial" => RubyAlign::SpaceAround,
                 "inherit" | "unset" => parent.ruby_align,
                 _ => style.ruby_align,
+            };
+        }
+        "ruby-overhang" => {
+            style.ruby_overhang = match val.trim().to_ascii_lowercase().as_str() {
+                "auto" | "initial" => RubyOverhang::Auto,
+                "none" => RubyOverhang::None,
+                "spaces" => RubyOverhang::Spaces,
+                "inherit" | "unset" => parent.ruby_overhang,
+                _ => style.ruby_overhang,
             };
         }
         "ruby-position" => {

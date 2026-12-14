@@ -34,9 +34,11 @@ use crate::fonts::{FontMetrics, FontRegistry, LoadedFont};
 use crate::frame::{Clip, Command, PaintRuns, Scene, IDENTITY, SIDEWAYS};
 use crate::hyphenation::HyphenationRegistry;
 use crate::ruby::{
-    compute_ruby_overhang, css_pixel_size, horizontal_rt_vertical_span, ruby_expansion_gap,
-    shape_combined_glyphs, vertical_rl_rt_horizontal_span,
+    horizontal_rt_vertical_span, ruby_expansion_gap, shape_combined_glyphs,
+    vertical_rl_rt_horizontal_span,
 };
+#[path = "annotation_overflow.rs"]
+mod annotation_overflow;
 #[path = "emphasis.rs"]
 mod emphasis;
 #[path = "floats.rs"]
@@ -45,6 +47,8 @@ mod floats;
 mod grid;
 #[path = "marker.rs"]
 mod marker;
+#[path = "ruby_overhang.rs"]
+mod ruby_overhang;
 #[path = "table_layout.rs"]
 mod table_layout;
 #[path = "table_paint.rs"]
@@ -397,6 +401,8 @@ impl VExtent {
 #[derive(Debug, Default, Clone, Copy)]
 struct LineAnnotations {
     gap_before: f64,
+    /// 同行上置注音共用的基线相对行基线的偏移（向下为正）。
+    over_offset: Option<f64>,
     under_offset: Option<f64>,
 }
 
@@ -406,6 +412,8 @@ struct LineGeom {
     top: f64,
     bottom: f64,
     baseline: f64,
+    /// 同行上置注音共用的基线（Blink 同一注音层的各列一起移动）。
+    over_rt_baseline: Option<f64>,
     under_rt_baseline: Option<f64>,
 }
 
@@ -4491,6 +4499,7 @@ impl<'a> LayoutContext<'a> {
                 top: y,
                 bottom: baseline + ext.descent,
                 baseline,
+                over_rt_baseline: annotations[idx].over_offset.map(|offset| baseline + offset),
                 under_rt_baseline: annotations[idx]
                     .under_offset
                     .map(|offset| baseline + offset),
@@ -6991,7 +7000,27 @@ impl<'a> LayoutContext<'a> {
             let mut has_under = false;
             let mut base_descent = 0.0_f64;
             let mut under_rt: Option<VExtent> = None;
-            for item in &items[line.range.clone()] {
+            // 横排按 Blink `ComputeAnnotationOverflow` 由行内各项的 em 盒与注音求上下留白。
+            let horizontal = extent.map(|line_box| {
+                self.horizontal_annotation_overflow(
+                    &items[line.range.clone()],
+                    container,
+                    line_box,
+                    style.font_size,
+                )
+            });
+            if let Some(overflow) = &horizontal {
+                start = overflow.start;
+                end = overflow.end;
+                has_over = overflow.has_over;
+                has_under = overflow.has_under;
+                rows[i].over_offset = overflow.over_offset;
+                rows[i].under_offset = overflow.under_offset;
+            }
+            for item in items[line.range.clone()]
+                .iter()
+                .filter(|_| horizontal.is_none())
+            {
                 // 着重号和同侧注音共用行间区域。着重号采用半个 em 的标记盒，按整像素
                 // 向外取整；同一行内多个标记取最大占用量，不累加、不扩大字素选择框。
                 if item.is_plain_text() {
@@ -7585,6 +7614,18 @@ impl<'a> LayoutContext<'a> {
         vertical: bool,
         following: &[InlineItem],
     ) -> MeasuredRuby {
+        self.measure_ruby_column_with(line_items, idx, vertical, following, true)
+    }
+
+    /// 同 [`Self::measure_ruby_column`]；`with_start` 为假时不求首端探出（见 `ruby_overhang`）。
+    fn measure_ruby_column_with(
+        &self,
+        line_items: &[InlineItem],
+        idx: usize,
+        vertical: bool,
+        following: &[InlineItem],
+        with_start: bool,
+    ) -> MeasuredRuby {
         let InlinePayload::RubyColumn {
             ruby_elem,
             is_first_in_ruby,
@@ -7666,50 +7707,23 @@ impl<'a> LayoutContext<'a> {
         let base_fs = self.style(*ruby_elem).font_size;
         let rt_fs = rt_elem.map_or(base_fs * 0.5, |id| self.style(id).font_size);
 
+        // Blink `GetOverhang` / `CanApplyStartOverhang` / `CommitPendingEndOverhang`，见 `ruby_overhang`。
         let (start_overhang, end_overhang) = if rt_nat > base_nat {
-            let (start, end) = compute_ruby_overhang(
+            self.ruby_column_overhang(&ruby_overhang::RubyOverhangQuery {
+                line_items,
+                idx,
+                vertical,
+                following,
+                ruby_elem: *ruby_elem,
+                is_first_in_ruby: *is_first_in_ruby,
+                is_last_in_ruby: *is_last_in_ruby,
+                base_items,
+                rt_items,
+                space: col_size - ceil_layout_unit(base_nat),
                 align,
-                col_size - ceil_layout_unit(base_nat),
-                base.inset,
-                rt_fs,
-            );
-            // Blink `CanApplyStartOverhang` / `CommitPendingEndOverhang`：相邻文本的整数像素字号
-            // 不得大于 ruby 自身的字号；探出量不超过相邻文本项宽度的一半。
-            let ruby_px = css_pixel_size(base_fs);
-            let fits = |it: &InlineItem| {
-                it.is_plain_text() && css_pixel_size(self.style(it.owner_elem).font_size) <= ruby_px
-            };
-            let start = if *is_first_in_ruby && idx > 0 && fits(&line_items[idx - 1]) {
-                let owner = line_items[idx - 1].owner_elem;
-                let first = line_items[..idx]
-                    .iter()
-                    .rposition(|it| !it.is_plain_text() || it.owner_elem != owner)
-                    .map_or(0, |k| k + 1);
-                let prev = self.shape_ruby_run(&line_items[first..idx], vertical);
-                let prev_size = ceil_layout_unit(prev.advances.iter().sum());
-                start.min(floor_layout_unit(prev_size / 2.0))
-            } else {
-                0.0
-            };
-            let after = line_items[idx + 1..].iter().chain(following);
-            let next: Vec<InlineItem> = match line_items[idx + 1..].first().or(following.first()) {
-                Some(first) if *is_last_in_ruby && fits(first) => after
-                    .take_while(|it| it.is_plain_text() && it.owner_elem == first.owner_elem)
-                    .cloned()
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let end = if next.is_empty() {
-                0.0
-            } else {
-                let next_size = self
-                    .shape_ruby_run(&next, vertical)
-                    .advances
-                    .iter()
-                    .sum::<f64>();
-                end.min(floor_layout_unit(floor_layout_unit(next_size) / 2.0))
-            };
-            (start, end)
+                rt_font_size: rt_fs,
+                with_start,
+            })
         } else {
             (0.0, 0.0)
         };
@@ -7730,6 +7744,7 @@ impl<'a> LayoutContext<'a> {
                 ceil_layout_unit(rt.advances.iter().sum()).min(col_size)
             },
             start_overhang,
+            end_overhang,
             advance: (base_width - start_overhang - end_overhang).max(0.0),
             base,
             rt,
@@ -8977,9 +8992,13 @@ impl<'a> LayoutContext<'a> {
             } else if !under {
                 // 上置注音的 em 下沿紧贴基文 em 上沿；两者都按实际排字片段的字号合并，
                 // 与行间避让（`line_annotations`）使用同一组 em 盒。
-                let base = self.ruby_run_extent(base_items, *ruby_elem);
-                let rt = self.ruby_run_extent(rt_items, *rt_id);
-                let baseline = geom.baseline - base.ascent - rt.descent;
+                // 同行上置注音共用一条基线（基文 em 盒与注音 em 盒分别取全行并集，见
+                // `annotation_overflow`）；没有行级结果时按本柱计算。
+                let baseline = geom.over_rt_baseline.unwrap_or_else(|| {
+                    let base = self.ruby_run_extent(base_items, *ruby_elem);
+                    let rt = self.ruby_run_extent(rt_items, *rt_id);
+                    geom.baseline - base.ascent - rt.descent
+                });
                 if rt_items.is_empty() {
                     (baseline, 0.0)
                 } else {
@@ -9826,6 +9845,8 @@ impl RubySubLine {
 struct MeasuredRuby {
     col_size: f64,
     start_overhang: f64,
+    /// 已提交的末端探出（`ruby-overhang: spaces` 的后一 ruby 首端据此避让）。
+    end_overhang: f64,
     advance: f64,
     base: RubyRun,
     rt: RubyRun,
@@ -9836,6 +9857,7 @@ impl MeasuredRuby {
         Self {
             col_size: 0.0,
             start_overhang: 0.0,
+            end_overhang: 0.0,
             advance: 0.0,
             base: RubyRun::default(),
             rt: RubyRun::default(),
