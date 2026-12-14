@@ -305,6 +305,58 @@ pub(crate) fn composite(
     );
 }
 
+/// fl-display/2 `push_path`：把视口 CSS px 中的路径映射到设备像素，用抗锯齿蒙版裁剪子图层。
+/// 空路径或退化路径不可见，整层丢弃。
+pub(crate) fn composite_path(
+    surface: &mut Pixmap,
+    child: &Pixmap,
+    dpr: f64,
+    rule: fl_engine::frame::FillRule,
+    path: &[fl_engine::frame::PathVerb],
+) {
+    use fl_engine::frame::{FillRule as Rule, PathVerb};
+    let px = |[x, y]: [f64; 2]| ((x * dpr) as f32, (y * dpr) as f32);
+    let mut builder = PathBuilder::new();
+    for verb in path {
+        match *verb {
+            PathVerb::Move { to } => {
+                let (x, y) = px(to);
+                builder.move_to(x, y);
+            }
+            PathVerb::Line { to } => {
+                let (x, y) = px(to);
+                builder.line_to(x, y);
+            }
+            PathVerb::Quad { ctrl, to } => {
+                let ((cx, cy), (x, y)) = (px(ctrl), px(to));
+                builder.quad_to(cx, cy, x, y);
+            }
+            PathVerb::Cubic { ctrl: [a, b], to } => {
+                let ((ax, ay), (bx, by), (x, y)) = (px(a), px(b), px(to));
+                builder.cubic_to(ax, ay, bx, by, x, y);
+            }
+            PathVerb::Close => builder.close(),
+        }
+    }
+    let Some(path) = builder.finish() else { return };
+    let Some(mut mask) = Mask::new(surface.width(), surface.height()) else {
+        return;
+    };
+    let fill = match rule {
+        Rule::Nonzero => FillRule::Winding,
+        Rule::Evenodd => FillRule::EvenOdd,
+    };
+    mask.fill_path(&path, fill, true, Transform::identity());
+    surface.draw_pixmap(
+        0,
+        0,
+        child.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        Some(&mask),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

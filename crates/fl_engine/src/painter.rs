@@ -3,7 +3,7 @@ use crate::layers;
 use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
-    frame::{Clip, Command, Frame, SCHEMA},
+    frame::{drop_shadow, Clip, Command, DropShadow, FillRule, Frame, PathVerb, SCHEMA},
     images::Image,
 };
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
@@ -114,6 +114,30 @@ fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
     }
 }
 
+/// 图层出栈时的合成方式。
+enum Layer<'a> {
+    /// 整体透明度与可选的圆角矩形裁剪。
+    Group(f64, Option<&'a Clip>),
+    /// 抗锯齿路径蒙版裁剪（fl-display/2 `push_path`）。
+    Path(FillRule, &'a [PathVerb]),
+    /// 文字投影（fl-display/2 `push_shadow`）。
+    Shadow(&'a [DropShadow]),
+}
+
+/// 投影合成交给两个绘制端共用的整数实现，结果按预乘 source-over 覆盖到父层。
+fn composite_shadow(parent: &mut Pixmap, child: &Pixmap, dpr: f64, shadows: &[DropShadow]) {
+    let (w, h) = (child.width() as usize, child.height() as usize);
+    let Some(out) = drop_shadow::compose(child.data(), w, h, dpr, shadows) else {
+        return;
+    };
+    let Some(size) = tiny_skia::IntSize::from_wh(out.width as u32, out.height as u32) else {
+        return;
+    };
+    if let Some(image) = Pixmap::from_vec(out.pixels, size) {
+        image_at(parent, &image, out.x as i32, out.y as i32);
+    }
+}
+
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
     if frame.schema != SCHEMA {
         return Err("未知绘制协议".into());
@@ -128,7 +152,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     let blank = || Pixmap::new(w, h).ok_or("创建画布失败");
     let mut surface = blank()?;
     surface.fill(Color::WHITE);
-    let mut stack: Vec<(Pixmap, f64, Option<&Clip>)> = Vec::new();
+    let mut stack: Vec<(Pixmap, Layer)> = Vec::new();
     let faces = frame
         .fonts
         .iter()
@@ -151,19 +175,42 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 }
                 stack.push((
                     std::mem::replace(&mut surface, blank()?),
-                    *opacity,
-                    clip.as_ref(),
+                    Layer::Group(*opacity, clip.as_ref()),
+                ));
+            }
+            Command::PushShadow { shadows } => {
+                if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                stack.push((
+                    std::mem::replace(&mut surface, blank()?),
+                    Layer::Shadow(shadows),
+                ));
+            }
+            Command::PushPath { fill_rule, path } => {
+                if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                stack.push((
+                    std::mem::replace(&mut surface, blank()?),
+                    Layer::Path(*fill_rule, path),
                 ));
             }
             Command::Pop => {
-                let (mut parent, opacity, clip) = stack.pop().ok_or("图层栈下溢")?;
-                layers::composite(
-                    &mut parent,
-                    &surface,
-                    dpr,
-                    opacity,
-                    clip.map(|c| (bounds(&c.rect), c.radii)),
-                );
+                let (mut parent, layer) = stack.pop().ok_or("图层栈下溢")?;
+                match layer {
+                    Layer::Group(opacity, clip) => layers::composite(
+                        &mut parent,
+                        &surface,
+                        dpr,
+                        opacity,
+                        clip.map(|c| (bounds(&c.rect), c.radii)),
+                    ),
+                    Layer::Path(rule, path) => {
+                        layers::composite_path(&mut parent, &surface, dpr, rule, path)
+                    }
+                    Layer::Shadow(shadows) => composite_shadow(&mut parent, &surface, dpr, shadows),
+                }
                 surface = parent;
             }
             Command::Box {

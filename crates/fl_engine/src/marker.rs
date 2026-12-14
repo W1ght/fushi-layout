@@ -246,7 +246,8 @@ fn paint_run(
             glyphs,
         },
     ));
-    scene.text(&mut runs, id);
+    // ::marker 继承列表项的 text-shadow。
+    scene.text_shadowed(&mut runs, id, &style.used_text_shadows());
 }
 
 /// 用受控内嵌矢量资源承载三角形，避免透明位图预合成使边缘再次量化。

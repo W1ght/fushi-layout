@@ -3752,6 +3752,7 @@ impl<'a> LayoutContext<'a> {
                 && !self.rotated.contains_key(&child)
                 && s.color_filters.is_empty()
                 && s.opacity == 1.
+                && !s.has_clip_path()
                 && s.table.role == crate::style::TableRole::Other
                 && s.button.is_none()
         })
@@ -3957,6 +3958,7 @@ impl<'a> LayoutContext<'a> {
         }
         (positioned
             || style.opacity < 1.
+            || style.has_clip_path()
             || !style.color_filters.is_empty()
             || (!matches!(style.display, Display::Inline)
                 && (!style.transforms.is_empty() || self.rotated.contains_key(&id))))
@@ -3969,6 +3971,7 @@ impl<'a> LayoutContext<'a> {
             || s.overflow_x.clips()
             || s.overflow_y.clips()
             || s.opacity < 1.
+            || s.has_clip_path()
             || !s.color_filters.is_empty()
             || matches!(
                 s.position,
@@ -4019,7 +4022,15 @@ impl<'a> LayoutContext<'a> {
         background_done: bool,
     ) {
         if matches!(self.dom.node(id).kind, NodeKind::Text(_)) {
-            scene.text(runs, id);
+            // text-shadow 是继承属性，文字节点用所在元素的计算值。
+            let shadows = self
+                .dom
+                .node(id)
+                .parent
+                .and_then(|p| self.styles.get(&p))
+                .map(ComputedStyle::used_text_shadows)
+                .unwrap_or_default();
+            scene.text_shadowed(runs, id, &shadows);
             return;
         }
         if self.dom.tag_name(id).is_none() {
@@ -4058,6 +4069,8 @@ impl<'a> LayoutContext<'a> {
                 clip: None,
             });
         }
+        // clip-path 在透明组之内、背景与盒阴影之前生效，裁剪整个子树。
+        let shaped = style.has_clip_path() && self.push_clip_path(id, style, scale, scene);
         let mut clipped = false;
         if let Some(&rect) = self
             .paint_boxes
@@ -4193,7 +4206,7 @@ impl<'a> LayoutContext<'a> {
                 false,
             );
         }
-        scene.text(runs, id);
+        scene.text_shadowed(runs, id, &style.used_text_shadows());
         let children = &self.dom.node(id).children;
         if self.dom.tag_name(id) == Some("details") && self.dom.attr(id, "open").is_none() {
             if let Some(&summary) = children
@@ -4255,10 +4268,99 @@ impl<'a> LayoutContext<'a> {
         if clipped {
             scene.commands.push(Command::Pop);
         }
+        if shaped {
+            scene.commands.push(Command::Pop);
+        }
         if translucent {
             scene.commands.push(Command::Pop);
         }
         crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
+    }
+
+    /// CSS Masking 1 §5：clip-path 裁剪元素自身与全部后代（含背景、盒阴影）。
+    /// 局部几何先按变换前的边框盒求值，再按两轴比例映射到视口。
+    /// 没有布局盒的元素暂不裁剪。返回是否压入了裁剪图层。
+    fn push_clip_path(
+        &self,
+        id: NodeId,
+        style: &ComputedStyle,
+        scale: BoxScale,
+        scene: &mut Scene,
+    ) -> bool {
+        use crate::{frame::PathVerb, style::clip_path::Resolved};
+        let Some(&rect) = self
+            .paint_boxes
+            .get(&id)
+            .or_else(|| self.box_rects.get(&id))
+        else {
+            return false;
+        };
+        let [sx, sy] = scale.factors();
+        let Some(shape) = style.resolved_clip_path(rect.width / sx.abs(), rect.height / sy.abs())
+        else {
+            return false;
+        };
+        // 比例为负时，局部原点落在映射后矩形的另一端。
+        let ox = if sx < 0. { rect.x + rect.width } else { rect.x };
+        let oy = if sy < 0. {
+            rect.y + rect.height
+        } else {
+            rect.y
+        };
+        let map = |[x, y]: [f64; 2]| [ox + x * sx, oy + y * sy];
+        match shape {
+            Resolved::RoundRect {
+                rect: [x, y, w, h],
+                radii,
+            } => {
+                let [x0, y0] = map([x, y]);
+                let [x1, y1] = map([x + w, y + h]);
+                let mut corners = radii.map(|[rx, ry]| [rx * sx.abs(), ry * sy.abs()]);
+                if sx < 0. {
+                    corners.swap(0, 1);
+                    corners.swap(2, 3);
+                }
+                if sy < 0. {
+                    corners.swap(0, 3);
+                    corners.swap(1, 2);
+                }
+                scene.commands.push(Command::Push {
+                    opacity: 1.,
+                    clip: Some(Clip {
+                        rect: Rect {
+                            x: x0.min(x1),
+                            y: y0.min(y1),
+                            width: (x1 - x0).abs(),
+                            height: (y1 - y0).abs(),
+                        },
+                        radii: corners,
+                    }),
+                });
+            }
+            Resolved::Path { rule, verbs } => {
+                let path = verbs
+                    .into_iter()
+                    .map(|verb| match verb {
+                        PathVerb::Move { to } => PathVerb::Move { to: map(to) },
+                        PathVerb::Line { to } => PathVerb::Line { to: map(to) },
+                        PathVerb::Quad { ctrl, to } => PathVerb::Quad {
+                            ctrl: map(ctrl),
+                            to: map(to),
+                        },
+                        PathVerb::Cubic { ctrl, to } => PathVerb::Cubic {
+                            ctrl: ctrl.map(map),
+                            to: map(to),
+                        },
+                        PathVerb::Close => PathVerb::Close,
+                    })
+                    .collect();
+                scene.commands.push(Command::PushPath {
+                    fill_rule: rule,
+                    path,
+                });
+            }
+        }
+        true
     }
 
     /// 水平平移可见子树（跳过 `display: none` 节点），用于竖排右对齐与水平外边距折叠对齐。

@@ -16,6 +16,8 @@ mod table_style;
 pub use table_style::{Role as TableRole, TableStyle};
 #[path = "button.rs"]
 mod button;
+#[path = "clip_path.rs"]
+pub(crate) mod clip_path;
 #[path = "columns.rs"]
 mod columns;
 #[path = "counters.rs"]
@@ -38,6 +40,8 @@ mod quirks;
 pub(crate) mod shadow;
 #[path = "svg_color.rs"]
 pub(crate) mod svg_color;
+#[path = "text_shadow.rs"]
+pub(crate) mod text_shadow;
 pub use effects::{inset_radii, Overflow};
 pub use position_style::Position;
 
@@ -497,6 +501,10 @@ pub struct ComputedStyle {
     pub order: i32,
     pub opacity: f64,
     pub(crate) shadows: Vec<shadow::Shadow>,
+    /// 继承属性 `text-shadow` 的计算值。
+    pub(crate) text_shadows: Vec<text_shadow::TextShadow>,
+    /// 非继承属性 `clip-path`；`None` 即 none。
+    pub(crate) clip_path: Option<clip_path::ClipPath>,
     pub(crate) color_filters: Vec<svg_color::Matrix>,
     pub border_radius: [[LengthPercentage; 2]; 4],
     pub overflow_x: Overflow,
@@ -612,6 +620,8 @@ impl ComputedStyle {
             order: 0,
             opacity: 1.0,
             shadows: Vec::new(),
+            text_shadows: Vec::new(),
+            clip_path: None,
             color_filters: Vec::new(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
@@ -729,6 +739,8 @@ impl ComputedStyle {
             order: 0,
             opacity: 1.0,
             shadows: Vec::new(),
+            text_shadows: parent.text_shadows.clone(),
+            clip_path: None,
             color_filters: Vec::new(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
@@ -1715,6 +1727,8 @@ fn apply_declaration(
         || effects::apply(style, parent, key, val, ctx)
         || svg_color::apply(style, parent, key, val)
         || shadow::apply(style, parent, key, val, ctx)
+        || text_shadow::apply(style, parent, key, val, ctx)
+        || clip_path::apply(style, parent, key, val, ctx)
         || apply_transform_declaration(style, key, val, ctx)
 }
 

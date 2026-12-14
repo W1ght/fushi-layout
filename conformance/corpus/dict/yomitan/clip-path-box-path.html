@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-yomitan/clip-path,dict-yomitan/styles-css,dict-yomitan/pitch-accent">
+<title>Yomitan clip-path geometry boxes and path()</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<!--
+  形态说明（内容原创）：clip-path 的 <geometry-box> 与 path()。覆盖：只写参照盒
+  （margin-box / border-box / padding-box / content-box，含圆角随参照盒内缩或外扩）、
+  形状与参照盒组合（参照盒写在前或后）、fill-box / stroke-box 在 HTML 元素上的换算、
+  path() 的绝对与相对命令、H / V、二次与三次曲线及其平滑简写、圆弧与 evenodd，
+  以及音调图常见的折线标注被 path() 裁剪的情形。
+-->
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 14px; line-height: 1.5; color: #222; }
+.row { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 12px; align-items: flex-start; }
+.box { width: 64px; height: 40px; margin: 6px; padding: 6px; border: 5px solid #2f7d5b; border-radius: 12px; background: #d8efe4; box-shadow: 0 0 0 4px #f0c040; }
+.margin-box { clip-path: margin-box; }
+.border-box { clip-path: border-box; }
+.padding-box { clip-path: padding-box; }
+.content-box { clip-path: content-box; }
+.circle-padding { clip-path: padding-box circle(50%); }
+.circle-content { clip-path: circle(50% at 0 0) content-box; }
+.fill-box { clip-path: fill-box inset(4px); }
+.stroke-box { clip-path: stroke-box inset(4px); }
+.shape { width: 96px; height: 64px; background: #7a4fb0; color: #fff; text-align: center; line-height: 64px; font-weight: bold; }
+.abs { clip-path: path("M 0 32 L 48 0 L 96 32 L 48 64 Z"); }
+.rel { clip-path: path('m4 4 h88 v56 h-88 z m20 12 h48 v32 h-48 z'); }
+.rel-even { clip-path: path(evenodd, 'm4 4 h88 v56 h-88 z m20 12 h48 v32 h-48 z'); }
+.curves { clip-path: path("M0 64 Q24 0 48 32 T96 16 L96 64 Z"); }
+.smooth { clip-path: path("M0 32 C16 0 32 0 48 32 S80 64 96 32 V64 H0 Z"); }
+.arcs { clip-path: path(nonzero, "M8 32 A40 28 0 1 1 88 32 A40 28 0 0 1 8 32 Z"); }
+.pitch { position: relative; display: inline-block; font-size: 1.6em; padding: 0 0.2em; }
+.pitch::after { content: ""; position: absolute; inset: 0; border-top: 2px solid #c03030; border-right: 2px solid #c03030; clip-path: path("M0 0 H40 V12 H0 Z"); }
+</style>
+</head>
+<body>
+<div class="row">
+<div class="box margin-box">外</div>
+<div class="box border-box">枠</div>
+<div class="box padding-box">内</div>
+<div class="box content-box">中</div>
+</div>
+<div class="row">
+<div class="box circle-padding">円</div>
+<div class="box circle-content">円</div>
+<div class="box fill-box">塗</div>
+<div class="box stroke-box">線</div>
+</div>
+<div class="row">
+<div class="shape abs">菱形</div>
+<div class="shape rel">窓</div>
+<div class="shape rel-even">窓</div>
+</div>
+<div class="row">
+<div class="shape curves">波</div>
+<div class="shape smooth">波</div>
+<div class="shape arcs">弧</div>
+</div>
+<p>は<span class="pitch">しら</span>（高低の線）</p>
+</body>
+</html>
