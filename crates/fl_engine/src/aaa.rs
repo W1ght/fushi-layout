@@ -29,8 +29,14 @@
 mod blit;
 #[path = "aaa_clip.rs"]
 mod clip;
+#[path = "aaa_draw.rs"]
+pub(crate) mod draw;
+#[path = "aaa_hair.rs"]
+mod hair;
 #[path = "aaa_scan.rs"]
 mod scan;
+#[path = "aaa_stroke.rs"]
+pub(crate) mod stroke;
 
 use blit::{MaskRef, Sink};
 use tiny_skia::Transform;
@@ -1997,6 +2003,19 @@ fn rect_make_dir(dx: f32, dy: f32) -> i32 {
 
 /// `SkPathPriv::IsRectContour(pts, verbs, mask, allowPartial = false)`，返回 LTRB。
 fn is_rect_contour(pts: &[Pt], verbs: &[Verb], lines_only: bool) -> Option<[f32; 4]> {
+    rect_contour(pts, verbs, lines_only).map(|rc| rc.rect)
+}
+
+/// `SkPathPriv::RectContour`：矩形、是否闭合（`autoClose`）、方向（顺时针为 true）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct RectContour {
+    rect: [f32; 4],
+    closed: bool,
+    cw: bool,
+}
+
+/// `SkPathPriv::IsRectContour` 的完整结果（`SkPath::isRect` 的矩形、闭合与方向）。
+fn rect_contour(pts: &[Pt], verbs: &[Verb], lines_only: bool) -> Option<RectContour> {
     if !lines_only || pts.len() < 4 || verbs.len() < 4 {
         return None;
     }
@@ -2009,7 +2028,11 @@ fn is_rect_contour(pts: &[Pt], verbs: &[Verb], lines_only: bool) -> Option<[f32;
         let aao = |a: Pt, b: Pt| ((a.x == 0.) ^ (b.x == 0.)) & ((a.y == 0.) ^ (b.y == 0.));
         if ((v0.x == 0.) ^ (v0.y == 0.)) & aao(v0, v1) & aao(v1, v2) & aao(v2, v3) {
             let (l, t, r, b) = (pts[0].x, pts[0].y, pts[2].x, pts[2].y);
-            return Some([l.min(r), t.min(b), l.max(r), t.max(b)]);
+            return Some(RectContour {
+                rect: [l.min(r), t.min(b), l.max(r), t.max(b)],
+                closed: true,
+                cw: cross(v0, v1) > 0.,
+            });
         }
         return None;
     }
@@ -2116,7 +2139,11 @@ fn is_rect_contour(pts: &[Pt], verbs: &[Verb], lines_only: bool) -> Option<[f32;
         return None;
     }
     let (a, b) = (first_corner, third_corner);
-    Some([a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)])
+    Some(RectContour {
+        rect: [a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)],
+        closed: auto_close,
+        cw: directions[0] == ((directions[1] + 1) & 3),
+    })
 }
 
 // ───────────────────────────── 建边（SkAnalyticEdgeBuilder） ─────────────────────────────
@@ -4431,8 +4458,10 @@ pub(crate) fn fill_rect(pixmap: &mut tiny_skia::Pixmap, rect: [f32; 4], color: [
 
 /// 以纯色 SrcOver 抗锯齿描边矩形：`skcpu::Draw::drawRect` 的 `kStroke` 分支（斜接、无路径效果、
 /// `transform` 为缩放平移）。`rect` 为本地坐标的描边中线矩形，`width` 为本地描边宽度。
-/// 返回 false 表示 Skia 在此改走 `draw_rect_as_path`（空矩形或越出定点范围，需要 `SkStroke`，
-/// 未移植），调用方不应把它当作已绘制。
+/// 返回 false 表示 Skia 在此改走 `draw_rect_as_path`（空矩形或越出定点范围），调用方不应把它
+/// 当作已绘制。带裁剪与 `SkStroke` 回落的完整分派见 `draw::draw_rect`，绘制端已改用它；
+/// 本函数保留给扫描器自身的单元测试。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn frame_rect(
     pixmap: &mut tiny_skia::Pixmap,
     rect: [f32; 4],

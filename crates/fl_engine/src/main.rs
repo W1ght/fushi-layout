@@ -29,6 +29,7 @@ use fl_engine::text::{
 };
 use fl_engine::RenderOptions;
 mod aaa;
+mod border_sides;
 mod colr;
 mod glyph_mask;
 mod layers;

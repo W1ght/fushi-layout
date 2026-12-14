@@ -5,6 +5,7 @@
 //! 几何先按 `gfx::RectF` → `SkRect` / `SkRRect` 在 CSS 像素里构造成 f32，再由 CTM（DPR 缩放）
 //! 交给 `aaa.rs` 的 Skia 扫描器映射到设备，每次绘制都走移植来的扫描器。
 use crate::aaa::{self, RRect, RRectType};
+use crate::border_sides;
 use fl_engine::style::inset_radii;
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
@@ -109,6 +110,66 @@ pub(crate) fn round_rect(
     border(surface, dpr, bounds, radii, widths, color);
 }
 
+/// `WebCoreFloatNearlyEqual`：`SkScalarNearlyEqual(ClampNonFiniteToZero(a), ClampNonFiniteToZero(b))`。
+fn nearly_equal(a: f32, b: f32) -> bool {
+    let fin = |v: f32| if v.is_finite() { v } else { 0. };
+    (fin(a) - fin(b)).abs() <= 1. / 4096.
+}
+
+/// Blink 的内框半径（`FloatRoundedRect::Radii::Outset(−边宽)`）：每个维度大于 0 才减，结果经
+/// `gfx::SizeF` 钳制（不大于 8ε 记 0）。与 `inset_radii`（任一维塌缩则整角归零）不同。
+fn blink_inner_radii(radii: [[f32; 2]; 4], [t, r, b, l]: [f32; 4]) -> [[f32; 2]; 4] {
+    let trivial = 8. * f32::EPSILON;
+    let mut out = radii;
+    for (c, d) in out.iter_mut().zip([[l, t], [r, t], [r, b], [l, b]]) {
+        for (v, w) in c.iter_mut().zip(d) {
+            if *v > 0. {
+                let n = *v + -w;
+                *v = if n > trivial { n } else { 0. };
+            }
+        }
+    }
+    out
+}
+
+/// `GraphicsContext::FillDRRect` 的 `IsSimpleDRRect`：四边等宽、每个角外内半径都各向同性且
+/// 外半径等于内半径加边宽（或内外都为零）时，可改画描边圆角矩形，返回描边宽度。
+/// `outer` / `inner` 为 `gfx::RectF` 的 (x, y, 宽, 高) 与 Blink 原始半径（未经 `SkRRect` 归一化）。
+fn simple_drrect_stroke(
+    outer: ([f32; 4], [[f32; 2]; 4]),
+    inner: ([f32; 4], [[f32; 2]; 4]),
+) -> Option<f32> {
+    let ([ox, oy, ow, oh], o_radii) = outer;
+    let ([ix, iy, iw, ih], i_radii) = inner;
+    let (sx, sy) = (ix - ox, iy - oy);
+    if !nearly_equal(sx / sy, 1.)
+        || !nearly_equal(sx, (ox + ow) - (ix + iw))
+        || !nearly_equal(sy, (oy + oh) - (iy + ih))
+    {
+        return None;
+    }
+    let simple = |o: [f32; 2], i: [f32; 2]| {
+        let zero = |c: [f32; 2]| c[0] == 0. && c[1] == 0.;
+        if zero(o) && zero(i) {
+            return true;
+        }
+        nearly_equal(o[0], o[1]) && nearly_equal(i[0], i[1]) && nearly_equal(o[0], i[0] + sx)
+    };
+    if (0..4).all(|k| simple(o_radii[k], i_radii[k])) {
+        Some(sx)
+    } else {
+        None
+    }
+}
+
+/// 描边画笔（`GraphicsContext` 的描边状态：平头、斜接、斜接上限 4、抗锯齿）。
+fn stroke_paint(width: f32, color: [u8; 4]) -> aaa::draw::Paint {
+    aaa::draw::Paint {
+        color,
+        stroke: Some(aaa::stroke::StrokeStyle::new(width)),
+    }
+}
+
 /// 同色实线边框（一条 `box` 命令即 `is_uniform_color_`）。
 fn border(
     surface: &mut Pixmap,
@@ -125,30 +186,66 @@ fn border(
     let inner = sk_rrect(inner_bounds, inset_radii(radii, widths));
     // outer_.IsRounded()
     let rounded = !matches!(outer.kind, RRectType::Rect | RRectType::Empty);
+    // PaintBorderFastPath 要求 inner_.IsRenderable()（Blink 半径语义）；否则走复杂路径。
+    if !border_sides::inner_is_renderable(dpr, bounds, radii, widths) {
+        border_sides::paint_complex(surface, dpr, bounds, radii, widths, color);
+        return;
+    }
+    let device = aaa::draw::RasterClip::device(surface.width(), surface.height());
     if widths.iter().all(|&v| v > 0.) {
         if !rounded && t == r && r == b && b == l {
             // 四边等宽的直角实线框 → DrawSolidBorderRect → StrokeRect：中线矩形内缩半个边宽、
-            // 描边宽度为边宽 → skcpu::Draw::drawRect 的 kStroke → SkScan::AntiFrameRect。
+            // 描边宽度为边宽。宽高都为正时 drawRect（kStroke → SkScan::AntiFrameRect；越出定点
+            // 范围时 draw_rect_as_path → SkStroke）；只有一维为正时画来回折返的闭合路径
+            // moveTo(l, t) → lineTo(r, b) → close 并描边；都不为正时不画。
             let half = (t as f32) / 2.;
             let [rx, ry, rw, rh] = [x as f32, y as f32, w as f32, h as f32];
             // gfx::RectF::Outset(−w/2)：宽高减去边宽，不小于 0。
             let (sw, sh) = ((rw - 2. * half).max(0.), (rh - 2. * half).max(0.));
             let (sx, sy) = (rx + half, ry + half);
-            if aaa::frame_rect(
-                surface,
-                [sx, sy, sx + sw, sy + sh],
-                t as f32,
-                ctm(dpr),
-                color,
-            ) {
-                return;
+            let sr = [sx, sy, sx + sw, sy + sh];
+            let (valid_w, valid_h) = (sr[2] - sr[0] > 0., sr[3] - sr[1] > 0.);
+            let paint = stroke_paint(t as f32, color);
+            if valid_w && valid_h {
+                aaa::draw::draw_rect(surface, &device, sr, &paint, ctm(dpr));
+            } else if valid_w || valid_h {
+                let mut path = aaa::Path::new();
+                path.move_to(sr[0], sr[1]);
+                path.line_to(sr[2], sr[3]);
+                path.close();
+                aaa::draw::draw_path(
+                    surface,
+                    &device,
+                    &path,
+                    aaa::FillType::WINDING,
+                    &paint,
+                    ctm(dpr),
+                );
             }
-            // 空中线矩形或越出定点范围：Skia 走 draw_rect_as_path + SkStroke（未移植）。
-            // 直角斜接描边的几何即外框减内框，按同一几何画环。
+            return;
         }
-        // 其余四边可见的实线边框 → DrawBleedAdjustedDRRect → FillDRRect → drawDRRect。
-        // 注：四边等宽、各角同心等距的「简单 DRRect」在 Blink 里改为描边圆角矩形（SkStroke，
-        // 未移植），这里仍按 drawDRRect 的几何填充。
+        // 其余四边可见的实线边框 → DrawBleedAdjustedDRRect → FillDRRect：`IsSimpleDRRect` 时
+        // 改画 `outer.inset(w/2, w/2)` 的描边圆角矩形（SkStroke），否则 drawDRRect。
+        let o_rect = [x as f32, y as f32, (w as f32).max(0.), (h as f32).max(0.)];
+        let i_rect = [
+            (x + l) as f32,
+            (y + t) as f32,
+            ((w - l - r) as f32).max(0.),
+            ((h - t - b) as f32).max(0.),
+        ];
+        let o_radii = radii.map(|[u, v]| [u as f32, v as f32]);
+        let i_radii = blink_inner_radii(o_radii, widths.map(|v| v as f32));
+        if let Some(sw) = simple_drrect_stroke((o_rect, o_radii), (i_rect, i_radii)) {
+            let stroke_rr = aaa::stroke::rrect_inset(&outer, sw / 2., sw / 2.);
+            aaa::draw::draw_rrect(
+                surface,
+                &device,
+                &stroke_rr,
+                &stroke_paint(sw, color),
+                ctm(dpr),
+            );
+            return;
+        }
         draw_drrect(surface, dpr, &outer, &inner, color);
         return;
     }
@@ -187,9 +284,9 @@ fn border(
         }
         return;
     }
-    // 圆角且缺边：Blink 按边裁出多边形后画曲线边（ClipBorderSidePolygon，未移植），
-    // 这里仍按外框减内框的几何一次画环。
-    draw_drrect(surface, dpr, &outer, &inner, color);
+    // 圆角且缺边：BoxBorderPainter 复杂路径——外框 AA 裁剪、裁掉内框，逐边
+    // ClipBorderSidePolygon 后 FillRect（border_sides.rs）。
+    border_sides::paint_complex(surface, dpr, bounds, radii, widths, color);
 }
 
 /// `nearly_integral`：在 1/4 像素的定义域内接近整数。
@@ -262,66 +359,191 @@ fn clip_mask(width: u32, height: u32, dpr: f64, bounds: Bounds, radii: Radii) ->
     }
 }
 
-/// x86 lowp 管线的 `div255`：`(v + 255) >> 8`。
-fn lowp_div255(v: u32) -> u32 {
-    (v + 255) >> 8
+/// `SkPaint::getAlpha()`：`sk_float_round2int(fA · 255)`。
+///
+/// 对照链路：Blink `EffectPaintPropertyNode::Opacity()`（float）→ `paint_chunks_to_cc_layer.cc`
+/// `ConversionContext::StartEffect` 的 `push<cc::SaveLayerAlphaOp>(effect.Opacity())`（float 原样存）
+/// → cc `SaveLayerAlphaOp::Raster` 的 `SkPaint::setAlphaf`（夹到 [0, 1]）→ 恢复图层时
+/// `SkSpriteBlitter::ChooseL32` / `SkBlitter::Choose` 取 `paint.getAlpha()`。乘法在 f32 里做，
+/// `sk_float_round` 再转 double 求 `floor(x + 0.5)`，所以 0.3 → 76.5f → 77（f64 直接舍入得 76）。
+fn opacity_to_alpha(opacity: f64) -> u32 {
+    let a = (opacity as f32).clamp(0., 1.);
+    let x = a * 255.0_f32;
+    (f64::from(x) + 0.5).floor() as u32
 }
 
-/// lowp 管线的 `from_float`：`f · 255 + 0.5` 截断。
-fn lowp_from_float(f: f32) -> u32 {
-    (f * 255. + 0.5) as u32
+/// `SkAlphaMulInv256`（`src/core/SkColorData.h`）：`prod = 0xFFFF - value·alpha256`，
+/// 返回 `(prod + (prod >> 8)) >> 8`，即 `256 - value·alpha256/255` 的定点近似。
+fn alpha_mul_inv256(value: u32, alpha256: u32) -> u32 {
+    let prod = 0xFFFF_u32.wrapping_sub(value.wrapping_mul(alpha256));
+    prod.wrapping_add(prod >> 8) >> 8
 }
 
-/// 图层像素按图层透明度做 source-over。与 Chromium CPU 上的不透明跨度一致，将 8 位透明度
-/// 换成 0..=256 的定点权重，只在混合之后舍弃小数位。
-fn layer_over(dst: &mut [u8], src: &[u8], a: u32) {
-    if src[3] == 255 && dst[3] == 255 {
-        let w = a + 1;
-        for c in 0..3 {
-            dst[c] = ((u32::from(src[c]) * w + u32::from(dst[c]) * (256 - w)) >> 8) as u8;
-        }
-    } else {
-        // 透明层的预乘颜色和 A 通道做同一计算，避免多次嵌套丢失覆盖率。
-        let inverse = 255 * 255 - u32::from(src[3]) * a;
-        for c in 0..4 {
-            let sum = u32::from(src[c]) * a * 255 + u32::from(dst[c]) * inverse;
-            dst[c] = ((sum + 32512) / 65025) as u8;
-        }
+/// `SkOpts::blit_row_s32a_opaque`（`src/opts/SkBlitRow_opts.h` 的 `SkPMSrcOver_SSE2` /
+/// `SkPMSrcOver_AVX2`，标量尾部 `SkPMSrcOver` 结果相同）：逐通道
+/// `d' = sat_u8(s + ((d · (256 - sa)) >> 8))`。`_mm_mullo_epi16` 的积不超过 255·256，不会回绕。
+fn src_over_s32a(dst: &mut [u8], src: [u8; 4]) {
+    let scale = 256 - u32::from(src[3]);
+    for c in 0..4 {
+        let scaled = ((u32::from(dst[c]) * scale) >> 8) as u8;
+        dst[c] = src[c].saturating_add(scaled);
     }
 }
 
-/// 对整幅同尺寸图层做预乘 RGBA 的 source-over。有裁剪蒙版时按 `SkAAClipBlitter` 的组合方式：
-/// 裁剪行的覆盖率为 0 的游程跳过、0xFF 的游程直接走 `blitH`（不带覆盖率的完整混合），其余经
-/// `blitAntiH` 交给图像着色器的光栅管线——先按图层透明度混合，再以裁剪覆盖率对混合结果与原像素
-/// 做 `lerp_1_float`（覆盖率不并入图层透明度）。
+/// `blit_row_s32a_blend`（`src/core/SkBlitRow_D32.cpp`，x86 走 `SkBlendARGB32_SSE2`，标量尾部
+/// `SkBlendARGB32` 同式）：`S = aa + 1`（`SkAlpha255To256`），`D = SkAlphaMulInv256(sa, S)`，
+/// 逐通道（含 A）`d' = ((s·S + d·D) mod 2^16) >> 8`——`_mm_mullo_epi16` / `_mm_add_epi16` 都是
+/// 16 位回绕，预乘输入时和不超过 0xFFFF。
+fn blend_argb32(dst: &mut [u8], src: [u8; 4], aa: u32) {
+    let src_scale = aa + 1;
+    let dst_scale = alpha_mul_inv256(u32::from(src[3]), src_scale);
+    for c in 0..4 {
+        let s = u16::from(src[c]).wrapping_mul(src_scale as u16);
+        let d = u16::from(dst[c]).wrapping_mul(dst_scale as u16);
+        dst[c] = (s.wrapping_add(d) >> 8) as u8;
+    }
+}
+
+/// 非 AA 裁剪（BW 区域或 AA 裁剪 `quickContains` 整个图层）下的图层回写：
+/// `SkCanvas::internalRestore` → `SkDevice::drawDevice` → `SkBitmapDevice::drawSpecial` →
+/// `skcpu::Draw::drawBitmap`（整数平移、`clipHandlesSprite` 成立）→ `SkBlitter::ChooseSprite` →
+/// `SkSpriteBlitter::ChooseL32` → `Sprite_D32_S32`。图层设备恒为 `kPremul`，`src.isOpaque()` 为假，
+/// 故按整张位图选 proc（不按像素分支）：`alpha < 255` 用 `kGlobalAlpha | kSrcPixelAlpha` →
+/// `blit_row_s32a_blend(dst, src, alpha)`；`alpha == 255` 只有 `kSrcPixelAlpha` →
+/// `SkOpts::blit_row_s32a_opaque`。
+fn layer_over(dst: &mut [u8], src: [u8; 4], a: u32) {
+    if a == 255 {
+        src_over_s32a(dst, src);
+    } else {
+        blend_argb32(dst, src, a);
+    }
+}
+
+/// `clipHandlesSprite`：`clip.isBW() || clip.quickContains(图层矩形)`。Blink 的
+/// `SaveLayerAlphaOp` 不带边界，图层边界取保存时的设备裁剪边界，也就是蒙版非零像素的外接矩形；
+/// 外接矩形内全为 0xFF 时（BW 矩形裁剪或 AA 裁剪完全包含图层）走精灵路径。
+fn clip_handles_sprite(mask: &[u8], width: usize) -> bool {
+    let (mut l, mut t, mut r, mut b) = (usize::MAX, usize::MAX, 0, 0);
+    for (i, &m) in mask.iter().enumerate() {
+        if m != 0 {
+            let (x, y) = (i % width, i / width);
+            l = l.min(x);
+            t = t.min(y);
+            r = r.max(x);
+            b = b.max(y);
+        }
+    }
+    if l == usize::MAX {
+        return true;
+    }
+    (t..=b).all(|y| {
+        mask[y * width + l..=y * width + r]
+            .iter()
+            .all(|&m| m == 255)
+    })
+}
+
+/// 把整幅同尺寸图层（预乘 RGBA）回写到父层，对照 Skia 3279352f 在 Chromium 下的 CPU 路径。
+///
+/// - 无 AA 裁剪：见 `layer_over`（`Sprite_D32_S32`）。蒙版为 0 的像素在 BW 区域外，不画。
+/// - AA 裁剪（`SkRasterClip` 非 BW）且不包含整个图层：`drawBitmap` 落到
+///   `drawRect(srcBounds, paintWithShader)`（钳制、最近邻图像着色器）→ `SkScan::FillRect` 经
+///   `SkAAClipBlitterWrapper` 包上 `SkAAClipBlitter`。Chromium 定义了
+///   `SK_ENABLE_LEGACY_SHADERCONTEXT`，N32 + srcover + 无抖动时 `SkBlitter::UseLegacyBlitter`
+///   成立，`SkImageShader::onMakeContext` 给出 `BitmapProcShaderContext`，blitter 是
+///   `SkARGB32_Shader_Blitter`（不是光栅管线，没有 lowp/highp、`lerp_1_float`、`scale_1_float`）：
+///   1. 着色：`S32_alpha_D32_nofilter_DX` 先把图层透明度并入源，`s' = (s·(alpha+1)) >> 8`
+///      （`SkAlphaMulQ`，`fAlphaScale = SkAlpha255To256(paintAlpha)`；alpha 为 255 时
+///      `Clamp_S32_opaque_D32_nofilter_DX_shaderproc` 原样取色）。
+///   2. 覆盖率：`SkAAClipBlitter::blitH` / `blitRect` 把裁剪行展开成游程交给
+///      `blitH` / `blitAntiH`：0 跳过；0xFF 用 `fProc32` = `blit_row_s32a_opaque`（srcover）；
+///      其余用 `fProc32Blend` = `blit_row_s32a_blend(dst, s', 覆盖率)`。
 fn blend_layer(surface: &mut Pixmap, child: &Pixmap, alpha: u32, mask: Option<&[u8]>) {
+    let width = surface.width() as usize;
+    let sprite = match mask {
+        None => true,
+        Some(m) => clip_handles_sprite(m, width),
+    };
+    let scale = alpha + 1;
     for (i, (dst, src)) in surface
         .data_mut()
         .chunks_exact_mut(4)
         .zip(child.data().chunks_exact(4))
         .enumerate()
     {
-        if src[3] == 0 {
+        let src = [src[0], src[1], src[2], src[3]];
+        // 全零源在两条路径上都不改目标：S·0 + d·SkAlphaMulInv256(0, S) = d·256，>> 8 得 d；
+        // srcover 为 0 + (d·256 >> 8) = d。跳过与 Skia 逐字节等价。
+        if src == [0; 4] {
             continue;
         }
         let coverage = mask.map_or(255, |m| m[i]);
         if coverage == 0 {
             continue;
         }
-        let before = [dst[0], dst[1], dst[2], dst[3]];
-        layer_over(dst, src, alpha);
-        if coverage != 255 {
-            // SkRasterPipelineBlitter::blitAntiH：fCurrentCoverage = aa · (1/255)。
-            let t = lowp_from_float(f32::from(coverage) * (1.0 / 255.0));
-            for c in 0..4 {
-                dst[c] =
-                    lowp_div255(u32::from(before[c]) * (255 - t) + u32::from(dst[c]) * t) as u8;
-            }
+        if sprite {
+            layer_over(dst, src, alpha);
+            continue;
+        }
+        let shaded = if alpha == 255 {
+            src
+        } else {
+            src.map(|c| ((u32::from(c) * scale) >> 8) as u8)
+        };
+        if coverage == 255 {
+            src_over_s32a(dst, shaded);
+        } else {
+            blend_argb32(dst, shaded, u32::from(coverage));
         }
     }
 }
 
+/// `GraphicsContext::BeginLayer(opacity)` / `EndLayer` 在任意光栅裁剪下的回写（边框的透明度组）。
+/// `clipHandlesSprite` 为 `clip.isBW() || quickContains`：BW 区域（无论形状）一律走精灵路径，
+/// 区域外不画；AA 裁剪交给 `blend_layer` 判断。`saveLayerAlphaf` 的 alpha 取整同 `composite`。
+pub(crate) fn restore_layer(
+    surface: &mut Pixmap,
+    child: &Pixmap,
+    opacity: f64,
+    clip: &aaa::draw::RasterClip,
+) {
+    if clip.is_empty() || !opacity.is_finite() {
+        return;
+    }
+    let alpha = opacity_to_alpha(opacity);
+    if alpha == 0 || surface.width() != child.width() || surface.height() != child.height() {
+        return;
+    }
+    let mask = clip.coverage();
+    if !clip.is_bw() {
+        blend_layer(surface, child, alpha, mask.as_deref());
+        return;
+    }
+    for (i, (dst, src)) in surface
+        .data_mut()
+        .chunks_exact_mut(4)
+        .zip(child.data().chunks_exact(4))
+        .enumerate()
+    {
+        if mask.as_ref().is_some_and(|m| m[i] == 0) {
+            continue;
+        }
+        let src = [src[0], src[1], src[2], src[3]];
+        if src == [0; 4] {
+            continue;
+        }
+        layer_over(dst, src, alpha);
+    }
+}
+
 /// 先合并同一图层内的所有子项，最后只对整个图层应用一次透明度。
+///
+/// 对照：普通元素的静态 `opacity`（无 will-change / 动画 / 3D）没有直接合成原因，
+/// `PaintArtifactCompositor::Layerizer::DecompositeEffect` 把它去合成化，cc 属性树里没有对应
+/// EffectNode、也不建 render surface；`PaintChunksToCcLayer` 把它转成 `SaveLayerAlphaOp`，由 cc
+/// 分块光栅在 Skia CPU 后端回放。透明度低于 `kMinimumVisibleOpacity`（0.0004f）时
+/// `PaintLayerPainter::PaintedOutputInvisible` 整棵子树不画；取整后 alpha 为 0 时
+/// `SkCanvas::saveLayer` 因 `nothingToDraw` 改成空裁剪，同样不画。
 pub(crate) fn composite(
     surface: &mut Pixmap,
     child: &Pixmap,
@@ -329,7 +551,7 @@ pub(crate) fn composite(
     opacity: f64,
     clip: Option<(Bounds, Radii)>,
 ) {
-    if !opacity.is_finite() || opacity <= 0. {
+    if !opacity.is_finite() || (opacity as f32) < 0.0004_f32 {
         return;
     }
     let mask = match clip {
@@ -340,7 +562,7 @@ pub(crate) fn composite(
         // 裁剪为空：什么也不画。
         return;
     }
-    let alpha = (opacity.min(1.) * 255.).round() as u32;
+    let alpha = opacity_to_alpha(opacity);
     if alpha == 0 {
         return;
     }
@@ -470,5 +692,88 @@ mod tests {
         assert!(surface.pixels().iter().all(|p| p.alpha() == 0));
         composite(&mut surface, &child, 1., 1., None);
         assert_eq!(surface.data(), child.data());
+    }
+
+    #[test]
+    fn opacity_rounds_like_sk_paint_get_alpha() {
+        // getAlpha = floor(double(f32(opacity) · 255f) + 0.5)：
+        // f32(0.3)·255 = 76.50000304 → 就近到 f32 的 76.5 → 77；f64 的 0.3·255 = 76.4999… 会得 76。
+        assert_eq!(opacity_to_alpha(0.3), 77);
+        // f32(0.7)·255 同样落到 178.5f → 179。
+        assert_eq!(opacity_to_alpha(0.7), 179);
+        // 0.5·255 = 127.5 → 128；0.15·255 = 38.25 → 38；越界夹到 [0, 255]。
+        assert_eq!(opacity_to_alpha(0.5), 128);
+        assert_eq!(opacity_to_alpha(0.15), 38);
+        assert_eq!(opacity_to_alpha(2.), 255);
+        assert_eq!(opacity_to_alpha(-1.), 0);
+    }
+
+    #[test]
+    fn sprite_restore_uses_blend_argb32_for_every_pixel() {
+        // Sprite_D32_S32，alpha = 128 → blit_row_s32a_blend：S = 129。
+        // 像素 0：s = [60,30,0,120]，d = [10,20,30,40]。
+        //   D = SkAlphaMulInv256(120, 129)：prod = 65535 - 15480 = 50055，
+        //   (50055 + 195) >> 8 = 50250 >> 8 = 196。
+        //   r = (60·129 + 10·196) >> 8 = (7740 + 1960) >> 8 = 9700 >> 8 = 37
+        //   g = (30·129 + 20·196) >> 8 = (3870 + 3920) >> 8 = 7790 >> 8 = 30
+        //   b = (0 + 30·196) >> 8 = 5880 >> 8 = 22
+        //   a = (120·129 + 40·196) >> 8 = (15480 + 7840) >> 8 = 23320 >> 8 = 91
+        //   （旧实现的精确除法得 [38,30,23,91]。）
+        // 像素 1：不透明源压半透明目标，s = [200,100,50,255]，d = [0,0,80,80]。
+        //   D = SkAlphaMulInv256(255, 129)：prod = 65535 - 32895 = 32640，
+        //   (32640 + 127) >> 8 = 127。
+        //   r = 25800 >> 8 = 100；g = 12900 >> 8 = 50；
+        //   b = (6450 + 80·127) >> 8 = 16610 >> 8 = 64；a = (32895 + 10160) >> 8 = 43055 >> 8 = 168。
+        //   （旧实现在目标不透明时才走 256 定点分支，这里走了精确除法得 b = 65。）
+        let mut surface = Pixmap::new(2, 1).unwrap();
+        let mut child = surface.clone();
+        surface
+            .data_mut()
+            .copy_from_slice(&[10, 20, 30, 40, 0, 0, 80, 80]);
+        child
+            .data_mut()
+            .copy_from_slice(&[60, 30, 0, 120, 200, 100, 50, 255]);
+        composite(&mut surface, &child, 1., 0.5, None);
+        assert_eq!(surface.data(), &[37, 30, 22, 91, 100, 50, 64, 168]);
+    }
+
+    #[test]
+    fn aa_clip_restore_scales_source_then_blends_by_coverage() {
+        // AA 裁剪不包含图层 → SkARGB32_Shader_Blitter。图层不透明蓝 s = [0,0,255,255]，
+        // alpha = 128，目标白色。
+        // 着色：s' = SkAlphaMulQ(s, 129) → 255·129 >> 8 = 32895 >> 8 = 128，s' = [0,0,128,128]。
+        // 覆盖率 255（blit_row_s32a_opaque）：scale = 256 - 128 = 128，
+        //   r = g = 0 + (255·128 >> 8) = 32640 >> 8 = 127；b = a = 128 + 127 = 255。
+        // 覆盖率 100（blit_row_s32a_blend）：S = 101，
+        //   D = SkAlphaMulInv256(128, 101)：prod = 65535 - 12928 = 52607，(52607 + 205) >> 8 = 206；
+        //   r = g = 255·206 >> 8 = 52530 >> 8 = 205；b = a = (128·101 + 52530) >> 8 = 65458 >> 8 = 255。
+        // 覆盖率 0：不变。
+        let mut surface = Pixmap::new(3, 1).unwrap();
+        surface.fill(tiny_skia::Color::WHITE);
+        let mut child = Pixmap::new(3, 1).unwrap();
+        child.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        blend_layer(&mut surface, &child, 128, Some(&[255, 100, 0][..]));
+        assert_eq!(
+            surface.data(),
+            &[127, 127, 255, 255, 205, 205, 255, 255, 255, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn fully_covered_mask_takes_the_sprite_path() {
+        // 蒙版外接矩形内全为 0xFF（BW 裁剪）→ clipHandlesSprite → Sprite_D32_S32：
+        // 与 aa_clip_restore_scales_source_then_blends_by_coverage 同样的源与目标，
+        // 但走 blit_row_s32a_blend(alpha = 128)：S = 129，D = SkAlphaMulInv256(255, 129) = 127，
+        //   r = g = 255·127 >> 8 = 32385 >> 8 = 126；b = a = (255·129 + 255·127) >> 8 = 65280 >> 8 = 255。
+        // 蒙版为 0 的像素在 BW 区域外，不变。
+        let mut surface = Pixmap::new(3, 1).unwrap();
+        surface.fill(tiny_skia::Color::WHITE);
+        let mut child = Pixmap::new(3, 1).unwrap();
+        child.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        blend_layer(&mut surface, &child, 128, Some(&[255, 255, 0][..]));
+        assert_eq!(
+            surface.data(),
+            &[126, 126, 255, 255, 126, 126, 255, 255, 255, 255, 255, 255]
+        );
     }
 }

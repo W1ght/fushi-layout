@@ -63,6 +63,12 @@ pub(super) trait Sink {
         self.blit_anti_h(x, y, &[a0, a1]);
     }
 
+    /// `SkBlitter::blitAntiV2` 默认实现：(x, y) 与 (x, y + 1) 各一个单像素游程。
+    fn blit_anti_v2(&mut self, x: i32, y: i32, a0: u8, a1: u8) {
+        self.blit_anti_h(x, y, &[a0]);
+        self.blit_anti_h(x, y.wrapping_add(1), &[a1]);
+    }
+
     /// `SkBlitter::blitFatAntiRect`（非虚函数，经由本对象的 `blitAntiH` / `blitAntiRect`）。
     fn blit_fat_anti_rect(&mut self, rect: [f32; 4]) {
         let bounds = IRect {
@@ -493,6 +499,20 @@ impl Sink for Argb<'_> {
         for (i, a) in [a0, a1].into_iter().enumerate() {
             let a = u32::from(a);
             self.apply(x.wrapping_add(i as i32), y, |d| match kind {
+                Kind::General => blend_argb32(pm, d, a),
+                Kind::Opaque => fast_four_byte_interp(pm, d, a),
+                Kind::Black => (a << 24).wrapping_add(alpha_mul_q(d, 256 - a)),
+            });
+        }
+    }
+
+    /// `SkARGB32_Blitter::blitAntiV2` / 不透明版本 / 黑色版本：与 `blitAntiH2` 同核，
+    /// 作用在 (x, y) 与 (x, y + 1)。
+    fn blit_anti_v2(&mut self, x: i32, y: i32, a0: u8, a1: u8) {
+        let (pm, kind) = (self.pm, self.kind);
+        for (j, a) in [a0, a1].into_iter().enumerate() {
+            let a = u32::from(a);
+            self.apply(x, y.wrapping_add(j as i32), |d| match kind {
                 Kind::General => blend_argb32(pm, d, a),
                 Kind::Opaque => fast_four_byte_interp(pm, d, a),
                 Kind::Black => (a << 24).wrapping_add(alpha_mul_q(d, 256 - a)),
