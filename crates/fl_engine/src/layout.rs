@@ -62,12 +62,9 @@ use crate::text::{
     pick_font_for_cluster, segment_graphemes, shape_run, snap_layout_unit, ShapeOptions,
 };
 
-/// 不参与正文排版的标签集合。
+/// 不参与正文排版的标签集合（`noscript` 另看文档是否启用脚本，见 `init_text_clusters`）。
 fn is_skip_text_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "head" | "script" | "style" | "title" | "template" | "noscript"
-    )
+    matches!(tag, "head" | "script" | "style" | "title" | "template")
 }
 
 /// 视口与矩阵参数。
@@ -664,6 +661,8 @@ impl<'a> LayoutContext<'a> {
                 ordinal: index,
                 srcdoc: self.dom.attr(id, "srcdoc"),
                 src: self.dom.attr(id, "src"),
+                sandbox: self.dom.attr(id, "sandbox"),
+                loading: self.dom.attr(id, "loading"),
                 viewport: [content.width, content.height],
             };
             if let Some(frame) = embed(request)? {
@@ -675,7 +674,14 @@ impl<'a> LayoutContext<'a> {
 
     fn init_text_clusters(&mut self, id: NodeId, skip_text: bool) {
         let tag = self.dom.tag_name(id).unwrap_or("");
-        let skip = skip_text || is_skip_text_tag(tag);
+        // 启用脚本的文档里 noscript 的内容是原始文本、不生成盒（层叠后计算值为 display: none）；
+        // 禁用脚本的文档（沙箱子框架）里它是普通元素，内容照常排版。
+        let hidden_noscript = tag == "noscript"
+            && self
+                .styles
+                .get(&id)
+                .is_none_or(|style| style.display == Display::None);
+        let skip = skip_text || is_skip_text_tag(tag) || hidden_noscript;
         let children = self.dom.node(id).children.clone();
         for c in children {
             match &self.dom.node(c).kind {
@@ -1079,6 +1085,17 @@ impl<'a> LayoutContext<'a> {
             (clamp_w(w), clamp_h(h))
         }
     }
+    /// CSS Transforms 1 §2：可变换元素是块级盒与原子行内级盒。非原子行内盒（非替换元素的
+    /// `display: inline`）与 `display: contents` 不受 transform 影响；行内的替换元素
+    /// （img / svg / canvas / iframe）是原子行内盒，照常变换。
+    fn transformable(&self, id: NodeId) -> bool {
+        match self.style(id).display {
+            Display::Contents => false,
+            Display::Inline => crate::images::is_replaced(self.dom.tag_name(id)),
+            _ => true,
+        }
+    }
+
     /// CSS Transforms 1（§4 transform、§5 transform-origin、§6 参照盒、§9.1 2D 变换函数）：布局结束后，
     /// 按后序遍历对可变换元素的可见子树应用 2D 仿射变换
     /// （百分比 `translate` 相对自身 border box、`scale()` 与 `transform-origin`）。
@@ -1093,8 +1110,7 @@ impl<'a> LayoutContext<'a> {
                 self.apply_visual_transforms(c);
             }
         }
-        // CSS Transforms 1 §2：非原子行内盒（`display: inline`）与 `display: contents` 不受 transform 影响。
-        if matches!(display, Display::Inline | Display::Contents) {
+        if !self.transformable(id) {
             return;
         }
         let style = self.style(id).clone();
@@ -3852,6 +3868,7 @@ impl<'a> LayoutContext<'a> {
                     clip: Some(Clip {
                         rect: clip,
                         radii: [[0.; 2]; 4],
+                        transform: None,
                     }),
                 });
                 if color[3] != 0 {
@@ -4008,7 +4025,8 @@ impl<'a> LayoutContext<'a> {
         (positioned
             || style.opacity < 1.
             || !style.color_filters.is_empty()
-            || (!matches!(style.display, Display::Inline)
+            || ((!matches!(style.display, Display::Inline)
+                || crate::images::is_replaced(self.dom.tag_name(id)))
                 && (!style.transforms.is_empty() || self.rotated.contains_key(&id))))
         .then_some(0)
     }
@@ -4025,7 +4043,7 @@ impl<'a> LayoutContext<'a> {
                 crate::style::Position::Fixed | crate::style::Position::Sticky
             )
             || (s.z_index.is_some() && self.paint_level(id).is_some())
-            || (!matches!(s.display, Display::Inline | Display::Contents)
+            || (self.transformable(id)
                 && (!s.transforms.is_empty() || self.rotated.contains_key(&id)))
     }
 
@@ -4083,9 +4101,11 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let filter_start = scene.commands.len();
-        let transformable = !matches!(style.display, Display::Inline | Display::Contents);
+        let transformable = self.transformable(id);
         if let Some(surface) = self.rotated.get(&id) {
-            surface.paint(scene, style);
+            // iframe 作为整体表面：子文档随同一仿射嵌入（见 rotated_surface）。
+            let frame = self.subframes.get(&id).map(|frame| (frame, self.fonts));
+            surface.paint(scene, style, frame);
             crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
             return;
         }
@@ -4172,6 +4192,7 @@ impl<'a> LayoutContext<'a> {
                     clip: Some(Clip {
                         rect: bounds,
                         radii,
+                        transform: None,
                     }),
                 });
                 clipped = true;
@@ -4190,7 +4211,27 @@ impl<'a> LayoutContext<'a> {
                     content = crate::frame::snapped(content, 1.);
                 }
                 let radii = crate::style::inset_radii(radii, [t + pt, r + pr, b + pb, l + pl]);
-                scene.embed(frame, content, radii, self.fonts);
+                // 负缩放（镜像）的祖先变换同样作用在子文档上：子帧绕内容盒中心翻转。内容盒与内圆角
+                // 已是视口里的物理方位，圆角翻回局部方位后交给仿射，裁剪映射时再翻到物理方位。
+                let [fx, fy] = scale.signs();
+                let outer = [
+                    fx,
+                    0.,
+                    0.,
+                    fy,
+                    if fx < 0. {
+                        2. * content.x + content.width
+                    } else {
+                        0.
+                    },
+                    if fy < 0. {
+                        2. * content.y + content.height
+                    } else {
+                        0.
+                    },
+                ];
+                let radii = crate::frame::mirror_corners(radii, [fx < 0., fy < 0.]);
+                scene.embed(frame, content, radii, self.fonts, outer);
             }
             let image = match self.dom.tag_name(id) {
                 Some("img") => self.dom.attr(id, "src").filter(|v| {

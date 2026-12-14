@@ -22,6 +22,10 @@ pub(crate) mod tiles;
 #[cfg(all(windows, feature = "windows-skia"))]
 #[path = "windows_marks.rs"]
 mod windows_marks;
+// 子文档帧按仿射嵌入父帧（平移、缩放、镜像、旋转、斜切），并把子文档的旧显示列表并入。
+#[path = "subframe_paint.rs"]
+mod subframe_paint;
+pub(crate) use subframe_paint::mirror_corners;
 
 pub const SCHEMA: &str = "fl-display/1";
 pub type Radii = [[f64; 2]; 4];
@@ -55,10 +59,18 @@ impl FontKey {
     }
 }
 
+/// 二维仿射 `[a, b, c, d, e, f]`，与 CSS `matrix()` 同序：`x' = a*x + c*y + e`，`y' = b*x + d*y + f`（CSS px）。
+pub type Affine = [f64; 6];
+pub(crate) const AFFINE_IDENTITY: Affine = [1., 0., 0., 1., 0., 0.];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Clip {
     pub rect: Rect,
     pub radii: Radii,
+    /// 裁剪圆角矩形所在的局部坐标到视口坐标的仿射（祖先带旋转、斜切等非轴对齐变换时）。
+    /// 缺省即 `rect` 已在视口坐标；序列化时省略，不带变换的帧与之前逐字节相同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<Affine>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -233,6 +245,7 @@ impl Scene {
                     clip: Some(Clip {
                         rect: band,
                         radii: [[0.; 2]; 4],
+                        transform: None,
                     }),
                 });
                 self.commands.push(Command::Box {
@@ -469,6 +482,7 @@ impl Scene {
                 clip: Some(Clip {
                     rect,
                     radii: [[0.; 2]; 4],
+                    transform: None,
                 }),
             });
         }
@@ -489,130 +503,6 @@ impl Scene {
             });
         self.commands.push(Command::Image { resource, rect });
     }
-    /// 把子文档（嵌套浏览上下文）已物化的帧画进替换元素的内容盒（Blink `LayoutEmbeddedContent`
-    /// 把子框架的根图层放在内容盒原点，并始终按内容盒裁剪溢出）。子帧坐标按内容盒原点平移；
-    /// 祖先有缩放变换时，再按内容盒与子视口之比缩放。子帧的不透明底色只来自它自己的画布背景，
-    /// 没有背景的部分透出父文档（子框架默认透明）。
-    ///
-    /// 字体按字节回查本文档注册表，同一个锁定字体文件沿用本文档的帧内键；本文档没有的字体
-    /// 以新键记入 `foreign_fonts`，排版结束后并入注册表，帧仍按「族键 + 摘要」寻址。
-    pub(crate) fn embed(
-        &mut self,
-        child: &crate::subframe::Subframe,
-        content: Rect,
-        radii: Radii,
-        registry: &FontRegistry,
-    ) {
-        let [vw, vh] = child.frame.viewport;
-        if !(vw > 0. && vh > 0.) {
-            return;
-        }
-        let (sx, sy) = (content.width / vw, content.height / vh);
-        let map = |r: &Rect| Rect {
-            x: content.x + r.x * sx,
-            y: content.y + r.y * sy,
-            width: r.width * sx,
-            height: r.height * sy,
-        };
-        let map_radii = |r: &Radii| r.map(|[x, y]| [x * sx, y * sy]);
-        let fonts: Vec<usize> = child
-            .fonts
-            .iter()
-            .map(|font| {
-                let key = match registry.key_of(font) {
-                    Some(key) => key.to_owned(),
-                    None => match self.foreign_fonts.iter().find(|(_, f)| {
-                        f.face_index == font.face_index
-                            && (std::sync::Arc::ptr_eq(&f.data, &font.data) || f.data == font.data)
-                    }) {
-                        Some((key, _)) => key.clone(),
-                        None => {
-                            let key = format!("\u{1}frame-font-{}", self.foreign_fonts.len());
-                            self.foreign_fonts.push((key.clone(), font.clone()));
-                            key
-                        }
-                    },
-                };
-                self.families
-                    .iter()
-                    .position(|f| *f == key)
-                    .unwrap_or_else(|| {
-                        self.families.push(key);
-                        self.families.len() - 1
-                    })
-            })
-            .collect();
-        self.commands.push(Command::Push {
-            opacity: 1.,
-            clip: Some(Clip {
-                rect: content,
-                radii,
-            }),
-        });
-        for command in &child.frame.commands {
-            let mapped = match command {
-                Command::Push { opacity, clip } => Command::Push {
-                    opacity: *opacity,
-                    clip: clip.as_ref().map(|c| Clip {
-                        rect: map(&c.rect),
-                        radii: map_radii(&c.radii),
-                    }),
-                },
-                Command::Pop => Command::Pop,
-                Command::Box {
-                    rect,
-                    radii,
-                    widths,
-                    color,
-                } => Command::Box {
-                    rect: map(rect),
-                    radii: map_radii(radii),
-                    widths: widths.map(|[t, r, b, l]| [t * sy, r * sx, b * sy, l * sx]),
-                    color: *color,
-                },
-                Command::Image { resource, rect } => {
-                    let Some(src) = child.frame.images.get(*resource) else {
-                        continue;
-                    };
-                    self.image(src, map(rect));
-                    continue;
-                }
-                Command::GlyphRun {
-                    font,
-                    font_size,
-                    font_weight,
-                    color,
-                    linear,
-                    glyphs,
-                } => {
-                    let Some(&font) = fonts.get(*font) else {
-                        continue;
-                    };
-                    let [a, b, c, d] = *linear;
-                    Command::GlyphRun {
-                        font,
-                        font_size: *font_size,
-                        font_weight: *font_weight,
-                        color: *color,
-                        linear: [a * sx, b * sy, c * sx, d * sy],
-                        glyphs: glyphs
-                            .iter()
-                            .map(|g| PositionedGlyph {
-                                glyph_id: g.glyph_id,
-                                x: content.x + g.x * sx,
-                                y: content.y + g.y * sy,
-                                x_advance: g.x_advance * sx,
-                                y_advance: g.y_advance * sy,
-                            })
-                            .collect(),
-                    }
-                }
-            };
-            self.commands.push(mapped);
-        }
-        self.commands.push(Command::Pop);
-    }
-
     pub fn text(&mut self, runs: &mut PaintRuns, id: NodeId) {
         let Some(indices) = runs.indices.remove(&id) else {
             return;

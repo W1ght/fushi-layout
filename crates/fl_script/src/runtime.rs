@@ -32,7 +32,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -206,6 +206,10 @@ pub struct ScriptConfig {
     /// 子框架加载完之后经 [`ScriptSession::fire_load`] 派发，定时器由 [`settle_frames`] 在共用时钟的
     /// 全部框架之间统一结算。
     pub host_driven: bool,
+    /// 文档是否启用脚本（HTML「scripting flag」）。不带 `allow-scripts` 的沙箱子框架为假：文档照常
+    /// 建 DOM 与垫片（同源的父框架仍可经 `contentDocument` 访问、在其上监听事件），但文档里的
+    /// `<script>` 不执行、内联事件处理器不编译，`<noscript>` 的内容按标记解析。
+    pub scripting: bool,
 }
 
 impl Default for ScriptConfig {
@@ -235,6 +239,7 @@ impl Default for ScriptConfig {
             random_seed: 0x5eed_f1a5,
             clock: None,
             host_driven: false,
+            scripting: true,
         }
     }
 }
@@ -309,6 +314,8 @@ pub struct FrameElement {
     pub srcdoc: Option<String>,
     pub src: Option<String>,
     pub sandbox: Option<String>,
+    /// `loading` 属性（延迟加载，见 `fl_engine::subframe::lazy_load_deferred`）。
+    pub loading: Option<String>,
 }
 
 /// [`ScriptSession::run_pending_external`] 的结果。
@@ -393,19 +400,33 @@ pub struct ScriptReport {
 /// 绑定单篇词典 HTML 文档的沙箱脚本执行会话（宿主侧句柄，可跨线程移动）。
 pub struct ScriptSession {
     requests: Option<mpsc::Sender<Envelope>>,
+    /// 只有主框架（[`Self::new`] 建立的会话）持有工作线程；子框架会话（[`Self::open_frame`]）
+    /// 与它共用同一个线程与 QuickJS `Runtime`。
     worker: Option<thread::JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     life: Arc<AtomicU8>,
     dead: Option<String>,
     call_time_limit: Duration,
+    /// 本会话在工作线程里的 realm 编号（主框架为 0）。
+    realm: usize,
 }
 
 impl Drop for ScriptSession {
     fn drop(&mut self) {
+        let Some(requests) = self.requests.take() else {
+            return;
+        };
+        if self.worker.is_none() {
+            // 子框架句柄：只放下自己的发送端，线程由主框架会话关闭。
+            return;
+        }
         self.cancel.store(true, Ordering::Relaxed);
-        // 关闭请求通道，空闲的工作线程会随之退出；已超时作废的线程不等待（detach）。
-        self.requests.take();
-        if self.dead.is_none() {
+        // 子框架会话可能还持有发送端，通道不会因主框架放手而断开：显式请求线程退出。
+        let (reply, _) = mpsc::channel();
+        let _ = requests.send((self.realm, Request::Shutdown, reply));
+        drop(requests);
+        // 已超时作废的线程不等待（detach）。
+        if self.dead.is_none() && self.life.load(Ordering::SeqCst) != WORKER_ABANDONED {
             if let Some(handle) = self.worker.take() {
                 let _ = handle.join();
             }
@@ -450,6 +471,7 @@ impl ScriptSession {
             life,
             dead: None,
             call_time_limit: config.call_time_limit,
+            realm: 0,
         };
         match init_rx.recv_timeout(config.call_time_limit + HOST_WAIT_GRACE) {
             Ok(Ok(())) => Ok(session),
@@ -466,6 +488,40 @@ impl ScriptSession {
                 Err("脚本工作线程异常退出".to_owned())
             }
         }
+    }
+
+    /// 在本会话的工作线程（同一个 QuickJS `Runtime`）里为 `owner` 元素（本文档里的 `<iframe>`，
+    /// 见 [`FrameElement::handle`]）建立嵌套浏览上下文：新的 realm 有自己的全局对象、DOM 与垫片，
+    /// 同源的框架之间经 `contentWindow` / `parent` 直接交换对象，跨源只能经跨源窗口代理与
+    /// `postMessage`（HTML「类源窗口代理集群」：同一页面的框架共用一个 JS 堆）。`config` 的执行
+    /// 预算与堆上限以主框架为准（共用同一个运行时）。
+    pub fn open_frame(
+        &mut self,
+        owner: u64,
+        html: &str,
+        config: ScriptConfig,
+        origin: OriginPolicy,
+    ) -> Result<ScriptSession, String> {
+        let call_time_limit = config.call_time_limit;
+        let request = Request::OpenRealm {
+            owner,
+            html: html.to_owned(),
+            config: Box::new(config),
+            origin,
+        };
+        let realm = match self.call(request)? {
+            Reply::Realm(result) => result?,
+            _ => return Err("脚本工作线程返回了意外结果".to_owned()),
+        };
+        Ok(ScriptSession {
+            requests: self.requests.clone(),
+            worker: None,
+            cancel: Arc::clone(&self.cancel),
+            life: Arc::clone(&self.life),
+            dead: None,
+            call_time_limit,
+            realm,
+        })
     }
 
     /// 按文档顺序执行所有 `<script>`（含本地沙箱 `<script src>`），随后派发
@@ -635,11 +691,16 @@ impl ScriptSession {
         if let Some(reason) = &self.dead {
             return Err(format!("脚本会话已作废：{reason}"));
         }
+        if self.life.load(Ordering::SeqCst) == WORKER_ABANDONED {
+            // 同一线程上的另一个框架会话已超时丢弃了线程。
+            self.dead = Some("同一页面的脚本工作线程已被丢弃".to_owned());
+            return Err("脚本会话已作废：同一页面的脚本工作线程已被丢弃".to_owned());
+        }
         let Some(requests) = &self.requests else {
             return Err("脚本会话已关闭".to_owned());
         };
         let (reply_tx, reply_rx) = mpsc::channel();
-        if requests.send((request, reply_tx)).is_err() {
+        if requests.send((self.realm, request, reply_tx)).is_err() {
             self.dead = Some("脚本工作线程已退出".to_owned());
             return Err("脚本工作线程已退出".to_owned());
         }
@@ -713,6 +774,15 @@ enum Request {
     NextTimer(u64),
     FireTimer(u64),
     PendingExternal(bool),
+    /// 在同一运行时里为子框架建立新的 realm（[`ScriptSession::open_frame`]）。
+    OpenRealm {
+        owner: u64,
+        html: String,
+        config: Box<ScriptConfig>,
+        origin: OriginPolicy,
+    },
+    /// 主框架会话析构：线程退出。
+    Shutdown,
     Serialize,
     Snapshot,
     HostActions {
@@ -737,16 +807,139 @@ enum Reply {
     Frames(Vec<FrameElement>),
     Timer(Option<(u64, u64)>),
     Pending(PendingScript),
+    /// 新 realm 的编号；内层 `Err` 是普通失败（如文档超出配额），不让线程作废。
+    Realm(Result<usize, String>),
 }
 
-/// 请求与其应答通道；应答 `Err` 表示会话级致命错误（工作线程随即退出）。
-type Envelope = (Request, mpsc::Sender<Result<Reply, String>>);
+/// 目标 realm、请求与其应答通道；应答 `Err` 表示会话级致命错误（工作线程随即退出）。
+type Envelope = (usize, Request, mpsc::Sender<Result<Reply, String>>);
 
 #[derive(Debug, Clone)]
 struct TimerEntry {
     fire_at_ms: u64,
     interval_ms: u64,
     repeat: bool,
+    /// `postMessage` 排进目标窗口事件循环的消息任务（不是定时器回调）：与定时器同一条队列，
+    /// 按（到期时刻, 全局注册序号）交错，到期时刻是发送那一刻的虚拟时间。
+    message: Option<MessageTask>,
+}
+
+/// 一条待投递的 `message` 事件（HTML `window.postMessage` 的「排队一个全局任务」）。
+#[derive(Debug, Clone)]
+struct MessageTask {
+    /// 结构化克隆的序列化结果（垫片的 `serializeMessage`，跨 realm 由目标垫片反序列化）。
+    data: String,
+    /// 来源窗口的源（序列化后：本地文件同源组为 `file://`，不透明源为 `null`）。
+    origin: String,
+    /// 来源窗口的 realm。
+    source: usize,
+}
+
+/// 子框架文档的源（[`ScriptSession::open_frame`]）。参考端 Chromium 带
+/// `--allow-file-access-from-files`，本地文件文档彼此同源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginPolicy {
+    /// 继承父文档的源（iframe srcdoc 文档与 `about:blank`）。
+    Inherit,
+    /// 本地文件（与主文档同源）。
+    File,
+    /// 新的不透明源（`data:` URL，或不带 `allow-same-origin` 的沙箱）。
+    Opaque,
+}
+
+/// realm 的源：`Tuple` 是本地文件同源组，`Opaque(n)` 是第 n 个不透明源（各不相同）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameOrigin {
+    Tuple,
+    Opaque(u32),
+}
+
+impl FrameOrigin {
+    /// HTML「源的序列化」：不透明源为 `null`；Chromium 的本地文件源序列化为 `file://`。
+    fn serialize(self) -> &'static str {
+        match self {
+            Self::Tuple => "file://",
+            Self::Opaque(_) => "null",
+        }
+    }
+}
+
+/// 同一页面（同一工作线程、同一 QuickJS `Runtime`）里全部浏览上下文的登记表。
+struct AgentState {
+    realms: RefCell<Vec<RealmLink>>,
+    /// 当前宿主请求所在的 realm：`postMessage` 的来源窗口（近似 HTML 的 incumbent settings object：
+    /// 宿主一次请求只驱动一个框架的任务，任务里的脚本调用谁的 `postMessage`，来源都是这个框架）。
+    current: Cell<usize>,
+    next_opaque: Cell<u32>,
+}
+
+/// 一个 realm 的登记项。
+struct RealmLink {
+    shared: Weak<Shared>,
+    /// realm 的全局对象（WindowProxy）；线程退出前清空（持久引用须先于运行时释放）。
+    global: Option<Persistent<Object<'static>>>,
+    /// 垫片的 `wrapNode`（把本 realm 的节点句柄包装成本 realm 的节点对象，供 `frameElement`）。
+    wrap_node: Option<Persistent<Function<'static>>>,
+    parent: Option<usize>,
+    /// 父文档里承载本框架的 `<iframe>` 元素。
+    owner: Option<NodeId>,
+    origin: FrameOrigin,
+}
+
+impl AgentState {
+    fn origin(&self, realm: usize) -> Option<FrameOrigin> {
+        self.realms.borrow().get(realm).map(|r| r.origin)
+    }
+
+    fn same_origin(&self, a: usize, b: usize) -> bool {
+        matches!((self.origin(a), self.origin(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    fn parent(&self, realm: usize) -> Option<usize> {
+        self.realms.borrow().get(realm).and_then(|r| r.parent)
+    }
+
+    fn top(&self, mut realm: usize) -> usize {
+        while let Some(p) = self.parent(realm) {
+            realm = p;
+        }
+        realm
+    }
+
+    fn shared(&self, realm: usize) -> Option<Rc<Shared>> {
+        self.realms.borrow().get(realm).and_then(|r| r.shared.upgrade())
+    }
+
+    /// `owner` 元素（`parent` 文档里）承载的子框架。
+    fn child_by_owner(&self, parent: usize, owner: NodeId) -> Option<usize> {
+        self.realms
+            .borrow()
+            .iter()
+            .position(|r| r.parent == Some(parent) && r.owner == Some(owner))
+    }
+
+    /// 子框架按承载元素的树序排列（HTML「文档树子可导航对象」，`window[i]` / `frames.length`）。
+    fn children_in_tree_order(&self, realm: usize) -> Vec<usize> {
+        let Some(shared) = self.shared(realm) else {
+            return Vec::new();
+        };
+        let Ok(inner) = shared.state.try_borrow() else {
+            return Vec::new();
+        };
+        let dom = &inner.dom;
+        dom.get_elements_by_tag_name(dom.document, "iframe")
+            .into_iter()
+            .filter_map(|id| self.child_by_owner(realm, id))
+            .collect()
+    }
+
+    /// 清空全部持久引用（运行时释放前）。
+    fn release(&self) {
+        for link in self.realms.borrow_mut().iter_mut() {
+            link.global = None;
+            link.wrap_node = None;
+        }
+    }
 }
 
 /// 工作线程内的宿主状态（只在该线程内访问）。
@@ -892,6 +1085,10 @@ struct Shared {
     /// 无效句柄时用它抛异常。`Worker` 析构时先清空：原生桥闭包持有 `Rc<Shared>`，不清空会与
     /// 这个 JS 函数成环，运行时释放时仍有存活对象。
     invalid_node_error: RefCell<Option<Persistent<Function<'static>>>>,
+    /// 同一页面全部 realm 的登记表（跨框架访问与 `postMessage` 路由）。
+    agent: Rc<AgentState>,
+    /// 本 realm 在登记表里的编号。
+    realm: usize,
 }
 
 /// 宿主入口（由垫片闭包返回、Rust 持有引用，不在任何全局对象上）。
@@ -904,6 +1101,8 @@ struct HostEntry {
     dispatch_value: Persistent<Function<'static>>,
     invoke_timer: Persistent<Function<'static>>,
     dispatch_script_event: Persistent<Function<'static>>,
+    /// 投递一条 `message` 事件（`postMessage` 排队的任务到期）。
+    deliver_message: Persistent<Function<'static>>,
 }
 
 /// 脚本执行失败的分类。
@@ -944,48 +1143,194 @@ fn worker_main(
     init_tx: mpsc::Sender<Result<(), String>>,
     requests: mpsc::Receiver<Envelope>,
 ) {
-    let mut worker = match Worker::new(&html, config, cancel) {
+    let agent = Rc::new(AgentState {
+        realms: RefCell::new(Vec::new()),
+        current: Cell::new(0),
+        next_opaque: Cell::new(0),
+    });
+    let root = match Worker::new(&html, config, cancel, &agent, None) {
         Ok(w) => w,
         Err(e) => {
+            agent.release();
             interrupt::install(None);
             let _ = init_tx.send(Err(e));
             return;
         }
     };
-    worker.shared.guard.deadline.set(None);
+    root.shared.guard.deadline.set(None);
+    let mut realms = Realms {
+        agent,
+        list: vec![Some(root)],
+    };
     if init_tx.send(Ok(())).is_err() {
         return;
     }
     drop(html);
 
-    while let Ok((request, reply)) = requests.recv() {
-        let limit = worker.shared.state.borrow().config.call_time_limit;
-        worker
-            .shared
-            .guard
-            .deadline
-            .set(Some(Instant::now() + limit));
-        let result = worker.handle(request);
-        worker.shared.guard.deadline.set(None);
+    while let Ok((realm, request, reply)) = requests.recv() {
+        if matches!(request, Request::Shutdown) {
+            break;
+        }
+        let Some(limit) = realms
+            .get(realm)
+            .map(|w| w.shared.state.borrow().config.call_time_limit)
+        else {
+            let _ = reply.send(Err("脚本会话的 realm 不存在".to_owned()));
+            continue;
+        };
+        let guard = Rc::clone(&realms.root().shared.guard);
+        guard.deadline.set(Some(Instant::now() + limit));
+        realms.agent.current.set(realm);
+        let result = realms.handle(realm, request);
+        guard.deadline.set(None);
         let fatal = result.is_err();
         if reply.send(result).is_err() || fatal {
             break;
         }
     }
+    drop(realms);
     interrupt::install(None);
 }
 
+/// 一个工作线程里的全部 realm（主框架为 0）。析构时先清空登记表里的持久引用，再由后往前释放 realm，
+/// 共用的 `Runtime` 随最后一个 realm 释放。
+struct Realms {
+    agent: Rc<AgentState>,
+    /// 下标与 [`AgentState::realms`] 一致；初始化失败的 realm 为 `None`。
+    list: Vec<Option<Worker>>,
+}
+
+impl Drop for Realms {
+    fn drop(&mut self) {
+        self.agent.release();
+        while let Some(worker) = self.list.pop() {
+            drop(worker);
+        }
+    }
+}
+
+impl Realms {
+    fn root(&self) -> &Worker {
+        self.list[0].as_ref().expect("主框架 realm 始终存在")
+    }
+
+    fn get(&self, realm: usize) -> Option<&Worker> {
+        self.list.get(realm).and_then(Option::as_ref)
+    }
+
+    fn handle(&mut self, realm: usize, request: Request) -> Result<Reply, String> {
+        match request {
+            Request::OpenRealm {
+                owner,
+                html,
+                config,
+                origin,
+            } => self.open_realm(realm, owner, &html, *config, origin),
+            other => match self.list.get_mut(realm).and_then(Option::as_mut) {
+                Some(worker) => worker.handle(other),
+                None => Err("脚本会话的 realm 不存在".to_owned()),
+            },
+        }
+    }
+
+    fn open_realm(
+        &mut self,
+        parent: usize,
+        owner: u64,
+        html: &str,
+        config: ScriptConfig,
+        origin: OriginPolicy,
+    ) -> Result<Reply, String> {
+        let Some(parent_worker) = self.get(parent) else {
+            return Ok(Reply::Realm(Err("父框架 realm 不存在".to_owned())));
+        };
+        let owner_id = {
+            let inner = parent_worker.shared.state.borrow();
+            match inner.dom.resolve(owner) {
+                Ok(id) => id,
+                Err(_) => return Ok(Reply::Realm(Err("子框架的承载元素已失效".to_owned()))),
+            }
+        };
+        let origin = match origin {
+            OriginPolicy::Inherit => self
+                .agent
+                .origin(parent)
+                .unwrap_or(FrameOrigin::Tuple),
+            OriginPolicy::File => FrameOrigin::Tuple,
+            OriginPolicy::Opaque => {
+                let n = self.agent.next_opaque.get();
+                self.agent.next_opaque.set(n + 1);
+                FrameOrigin::Opaque(n)
+            }
+        };
+        let base = {
+            let root = self.root();
+            RealmBase {
+                runtime: root.runtime.clone(),
+                guard: Rc::clone(&root.shared.guard),
+                parent,
+                owner: owner_id,
+                origin,
+            }
+        };
+        let cancel = Arc::clone(&self.root().shared.guard.cancel);
+        let result = Worker::new(html, config, cancel, &self.agent, Some(base));
+        // 已登记却初始化失败的 realm 占一个空位，保持下标与登记表一致。
+        match result {
+            Ok(worker) => {
+                let index = worker.shared.realm;
+                while self.list.len() < index {
+                    self.list.push(None);
+                }
+                self.list.push(Some(worker));
+                Ok(Reply::Realm(Ok(index)))
+            }
+            Err(e) => {
+                while self.list.len() < self.agent.realms.borrow().len() {
+                    self.list.push(None);
+                }
+                match self.root().fatal() {
+                    Some(msg) => Err(msg),
+                    None => Ok(Reply::Realm(Err(e))),
+                }
+            }
+        }
+    }
+}
+
+/// 子框架 realm 与主框架共用的部分。
+struct RealmBase {
+    runtime: Runtime,
+    guard: Rc<Guard>,
+    parent: usize,
+    owner: NodeId,
+    origin: FrameOrigin,
+}
+
 impl Worker {
-    fn new(html: &str, config: ScriptConfig, cancel: Arc<AtomicBool>) -> Result<Self, String> {
-        let guard = Rc::new(Guard {
-            deadline: Cell::new(Some(Instant::now() + config.call_time_limit)),
-            cancel,
-            steps_left: Cell::new(config.instruction_budget),
-            tripped: Cell::new(None),
-        });
-        // Rust 侧长操作（HTML 解析、选择器匹配、样式级联）经此询问墙钟截止 / 宿主取消。
-        let check_guard = Rc::clone(&guard);
-        interrupt::install(Some(Rc::new(move || check_guard.expired())));
+    /// `base` 为 `None` 时建立主框架（新的运行时与执行预算）；否则在主框架的运行时里建立子框架 realm。
+    fn new(
+        html: &str,
+        config: ScriptConfig,
+        cancel: Arc<AtomicBool>,
+        agent: &Rc<AgentState>,
+        base: Option<RealmBase>,
+    ) -> Result<Self, String> {
+        let guard = match &base {
+            Some(base) => Rc::clone(&base.guard),
+            None => {
+                let guard = Rc::new(Guard {
+                    deadline: Cell::new(Some(Instant::now() + config.call_time_limit)),
+                    cancel,
+                    steps_left: Cell::new(config.instruction_budget),
+                    tripped: Cell::new(None),
+                });
+                // Rust 侧长操作（HTML 解析、选择器匹配、样式级联）经此询问墙钟截止 / 宿主取消。
+                let check_guard = Rc::clone(&guard);
+                interrupt::install(Some(Rc::new(move || check_guard.expired())));
+                guard
+            }
+        };
 
         let limits = DomLimits {
             max_nodes: config.max_dom_nodes,
@@ -993,7 +1338,8 @@ impl Worker {
             max_string_bytes: config.max_dom_string_bytes,
             max_attributes: config.max_dom_attributes,
         };
-        let mut dom = ScriptDom::parse_document_limited(html, &limits).map_err(|e| match e {
+        let mut dom = ScriptDom::parse_document_limited_scripting(html, &limits, config.scripting)
+            .map_err(|e| match e {
             DomError::Interrupted => guard.tripped.get().unwrap_or(Trip::Deadline).message(),
             other => format!("文档超出会话配额：{other}"),
         })?;
@@ -1004,10 +1350,17 @@ impl Worker {
         let started_scripts: HashSet<NodeId> =
             dom.script_elements_in(dom.document).into_iter().collect();
 
-        let runtime = Runtime::new_with_alloc(RustAllocator)
-            .map_err(|e| format!("创建 JS 运行时失败：{e}"))?;
-        runtime.set_memory_limit(config.memory_limit);
-        runtime.set_max_stack_size(config.max_stack_size);
+        let runtime = match &base {
+            Some(base) => base.runtime.clone(),
+            None => {
+                let runtime = Runtime::new_with_alloc(RustAllocator)
+                    .map_err(|e| format!("创建 JS 运行时失败：{e}"))?;
+                runtime.set_memory_limit(config.memory_limit);
+                runtime.set_max_stack_size(config.max_stack_size);
+                runtime
+            }
+        };
+        let realm = agent.realms.borrow().len();
 
         let clock = config
             .clock
@@ -1019,6 +1372,8 @@ impl Worker {
         let shared = Rc::new(Shared {
             guard,
             invalid_node_error: RefCell::new(None),
+            agent: Rc::clone(agent),
+            realm,
             state: RefCell::new(HostInner {
                 dom,
                 config,
@@ -1033,10 +1388,13 @@ impl Worker {
                 activation: None,
             }),
         });
-        let handler_shared = Rc::clone(&shared);
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            handler_shared.guard.on_interrupt_poll()
-        })));
+        if base.is_none() {
+            // 中断回调属于整个运行时，子框架 realm 共用主框架的执行预算与墙钟守卫。
+            let handler_shared = Rc::clone(&shared);
+            runtime.set_interrupt_handler(Some(Box::new(move || {
+                handler_shared.guard.on_interrupt_poll()
+            })));
+        }
 
         // 不注册 `Performance`（`performance.now()` 读真实时钟，破坏确定性）；其余标准内建全开。
         let context = Context::custom::<(
@@ -1054,18 +1412,44 @@ impl Worker {
         )>(&runtime)
         .map_err(|e| format!("创建 JS 上下文失败：{e}"))?;
 
-        let entry = context
-            .with(
-                |ctx| match install_shim(&ctx, &shared, time_origin, max_error_bytes) {
-                    Ok(entry) => Ok(entry),
-                    Err(e) if e.is_exception() => {
-                        let exc = ctx.catch();
-                        Err(error_text(&ctx, exc))
-                    }
-                    Err(e) => Err(e.to_string()),
-                },
-            )
-            .map_err(|detail| format!("初始化 DOM 子集垫片失败：{detail}"))?;
+        // 先登记 realm（垫片初始化时就可能查询父框架），初始化失败再标记为不可用。
+        agent.realms.borrow_mut().push(RealmLink {
+            shared: Rc::downgrade(&shared),
+            global: None,
+            wrap_node: None,
+            parent: base.as_ref().map(|b| b.parent),
+            owner: base.as_ref().map(|b| b.owner),
+            origin: base.as_ref().map_or(FrameOrigin::Tuple, |b| b.origin),
+        });
+        let installed = context.with(|ctx| {
+            match install_shim(&ctx, &shared, time_origin, max_error_bytes) {
+                Ok((entry, wrap_node)) => {
+                    let global = Persistent::save(&ctx, ctx.globals());
+                    Ok((entry, wrap_node, global))
+                }
+                Err(e) if e.is_exception() => {
+                    let exc = ctx.catch();
+                    Err(error_text(&ctx, exc))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        });
+        let (entry, wrap_node, global) = match installed {
+            Ok(parts) => parts,
+            Err(detail) => {
+                // 登记项保留（编号不复用），但不再指向任何对象；它没有承载元素，不会被找到。
+                if let Some(link) = agent.realms.borrow_mut().get_mut(realm) {
+                    link.owner = None;
+                    link.parent = None;
+                }
+                shared.invalid_node_error.borrow_mut().take();
+                return Err(format!("初始化 DOM 子集垫片失败：{detail}"));
+            }
+        };
+        if let Some(link) = agent.realms.borrow_mut().get_mut(realm) {
+            link.global = Some(global);
+            link.wrap_node = Some(wrap_node);
+        }
         Ok(Self {
             entry,
             context,
@@ -1102,6 +1486,7 @@ impl Worker {
                         srcdoc: dom.attr(id, "srcdoc").map(str::to_owned),
                         src: dom.attr(id, "src").map(str::to_owned),
                         sandbox: dom.attr(id, "sandbox").map(str::to_owned),
+                        loading: dom.attr(id, "loading").map(str::to_owned),
                     })
                     .collect();
                 Ok(Reply::Frames(frames))
@@ -1138,13 +1523,15 @@ impl Worker {
                     if let Some(entry) = &entry {
                         inner.dequeue_timer(id, entry);
                     }
-                    entry.is_some()
+                    entry
                 };
-                if due {
-                    let func = self.entry.invoke_timer.clone();
-                    self.call_entry(&func, &[id as f64])?;
+                if let Some(entry) = due {
+                    self.run_task(id, entry.message)?;
                 }
                 Ok(Reply::Count(0))
+            }
+            Request::OpenRealm { .. } | Request::Shutdown => {
+                Err("脚本工作线程收到了错位的请求".to_owned())
             }
             Request::PendingExternal(allowed) => {
                 let pending = self.shared.state.borrow_mut().pending_external.pop_front();
@@ -1245,6 +1632,31 @@ impl Worker {
         args: &[f64],
         value: Option<&str>,
     ) -> Result<(), String> {
+        let strings: Vec<&str> = value.into_iter().collect();
+        self.call_entry_strings(func, args, &strings)
+    }
+
+    /// 定时器队列里到期的一项：定时器回调，或 `postMessage` 排队的消息任务。
+    fn run_task(&mut self, id: u64, message: Option<MessageTask>) -> Result<(), String> {
+        match message {
+            None => {
+                let func = self.entry.invoke_timer.clone();
+                self.call_entry(&func, &[id as f64])
+            }
+            Some(task) => {
+                let func = self.entry.deliver_message.clone();
+                self.call_entry_strings(&func, &[task.source as f64], &[&task.data, &task.origin])
+            }
+        }
+    }
+
+    /// 调用宿主入口：先传数值参数，再传字符串参数。
+    fn call_entry_strings(
+        &mut self,
+        func: &Persistent<Function<'static>>,
+        args: &[f64],
+        strings: &[&str],
+    ) -> Result<(), String> {
         let shared = Rc::clone(&self.shared);
         let outcome = self.context.with(|ctx| {
             let result = func.clone().restore(&ctx).and_then(|f| {
@@ -1252,7 +1664,7 @@ impl Worker {
                     .iter()
                     .map(|&n| Value::new_number(ctx.clone(), n))
                     .collect();
-                if let Some(value) = value {
+                for value in strings {
                     args.push(js_string(&ctx, value)?);
                 }
                 f.call::<_, ()>((Rest(args),))
@@ -1517,11 +1929,10 @@ impl Worker {
                 };
                 inner.clock.advance_to(entry.fire_at_ms);
                 inner.dequeue_timer(id, &entry);
-                id
+                (id, entry.message)
             };
 
-            let func = self.entry.invoke_timer.clone();
-            self.call_entry(&func, &[next as f64])?;
+            self.run_task(next.0, next.1)?;
             fired += 1;
         }
         Ok(fired)
@@ -1593,7 +2004,8 @@ enum ScriptSource {
 
 /// 取 `<script>` 元素要执行的源码（类型不可执行则跳过，外链按沙箱规则读本地文件）。
 fn script_source(inner: &HostInner, id: NodeId) -> ScriptSource {
-    if !is_executable_script_type(inner.dom.attr(id, "type")) {
+    // 禁用脚本的文档（沙箱）里，任何脚本都不执行（HTML「准备脚本元素」：scripting 禁用即返回）。
+    if !inner.config.scripting || !is_executable_script_type(inner.dom.attr(id, "type")) {
         return ScriptSource::Skip;
     }
     if let Some(src) = inner.dom.attr(id, "src") {
@@ -1961,7 +2373,7 @@ fn install_shim<'js>(
     shared: &Rc<Shared>,
     time_origin: u64,
     max_error_bytes: usize,
-) -> JsResult<HostEntry> {
+) -> JsResult<(HostEntry, Persistent<Function<'static>>)> {
     let bridge = build_native_bridge(ctx, shared)?;
     let init: Function = ctx.eval_with_options(DOM_SHIM_JS, script_eval_options())?;
     let options = Object::new(ctx.clone())?;
@@ -1973,6 +2385,7 @@ fn install_shim<'js>(
         inner.dom.handle_of(inner.dom.document)
     };
     options.set("documentHandle", document as f64)?;
+    options.set("scripting", shared.state.borrow().config.scripting)?;
     let entry: Object = init.call((ctx.globals(), bridge, options))?;
     let get_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = entry.get(name)?;
@@ -1987,10 +2400,12 @@ fn install_shim<'js>(
         dispatch_value: get_fn("dispatchValue")?,
         invoke_timer: get_fn("invokeTimer")?,
         dispatch_script_event: get_fn("dispatchScriptEvent")?,
+        deliver_message: get_fn("deliverMessage")?,
     };
+    let wrap_node = get_fn("wrapNode")?;
     // 最后一步才存进 Shared：之后 Worker 一定建成，由它的 Drop 负责清空。
     *shared.invalid_node_error.borrow_mut() = Some(get_fn("invalidNodeError")?);
-    Ok(host_entry)
+    Ok((host_entry, wrap_node))
 }
 
 type NativeFn = for<'js> fn(&Ctx<'js>, &Shared, &[Value<'js>]) -> JsResult<Value<'js>>;
@@ -2044,6 +2459,15 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("random", native_random),
         ("arrayLength", native_array_length),
         ("checkpoint", native_checkpoint),
+        ("frameRealm", native_frame_realm),
+        ("selfRealm", native_self_realm),
+        ("parentRealm", native_parent_realm),
+        ("topRealm", native_top_realm),
+        ("childRealmsJson", native_child_realms_json),
+        ("realmWindow", native_realm_window),
+        ("realmOrigin", native_realm_origin),
+        ("frameElement", native_frame_element),
+        ("postMessage", native_post_message),
     ];
     let bridge = Object::new(ctx.clone())?;
     for &(name, f) in functions {
@@ -2312,7 +2736,8 @@ fn finish_insertion<'js>(
             if !inner.dom.is_connected(script_id) {
                 return ScriptSource::Skip;
             }
-            if inner.dom.attr(script_id, "src").is_some()
+            if inner.config.scripting
+                && inner.dom.attr(script_id, "src").is_some()
                 && is_executable_script_type(inner.dom.attr(script_id, "type"))
             {
                 inner.pending_external.push_back(script_id);
@@ -2621,6 +3046,7 @@ fn native_schedule_timer<'js>(
                 fire_at_ms,
                 interval_ms: delay_ms.max(16),
                 repeat,
+                message: None,
             },
         );
         Some(id)
@@ -2659,6 +3085,267 @@ fn native_now<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Va
 fn native_random<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
     let value = with_inner(ctx, sh, |inner| inner.clock.next_random())?;
     Ok(Value::new_number(ctx.clone(), value))
+}
+
+// ---------- 嵌套浏览上下文（HTML §7.2 / §9.3） ----------
+//
+// 同一页面的全部框架是同一个 QuickJS 运行时里的不同 realm。原生桥按 realm 编号回答「谁是我的父框架 /
+// 顶层 / 第 i 个子框架」，同源时交出对方的全局对象（WindowProxy），跨源时垫片只拿到编号、自己造一个
+// 跨源窗口代理（HTML §7.2.3.3 CrossOriginProperties：只暴露 window / self / location / close / closed /
+// focus / blur / frames / length / top / opener / parent / postMessage 与按下标取子框架）。
+
+/// 墙钟 / 取消检查（不借用宿主状态的跨框架查询用）。
+fn check_live<'js>(ctx: &Ctx<'js>, sh: &Shared) -> JsResult<()> {
+    if sh.guard.expired() {
+        return Err(Exception::throw_internal(ctx, "脚本执行超过墙钟上限"));
+    }
+    Ok(())
+}
+
+/// realm 编号参数：必须是登记表里已有的编号。
+fn arg_realm<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>], idx: usize) -> JsResult<usize> {
+    check_live(ctx, sh)?;
+    let n = arg_num(ctx, args, idx)?;
+    let count = sh.agent.realms.borrow().len();
+    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < count as f64 {
+        Ok(n as usize)
+    } else {
+        Err(Exception::throw_range(ctx, "无效框架编号"))
+    }
+}
+
+fn realm_value<'js>(ctx: &Ctx<'js>, realm: Option<usize>) -> Value<'js> {
+    Value::new_number(ctx.clone(), realm.map_or(-1.0, |r| r as f64))
+}
+
+/// `iframe.contentWindow`：元素承载的子框架编号；还没有（或已不再有）子框架时为 -1。
+fn native_frame_realm<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let h = arg_node(ctx, args, 0)?;
+    let (id, connected) = read_node(ctx, sh, h, |dom, id| (id, dom.is_connected(id)))?;
+    // 从文档移除的 iframe 的子可导航对象随之销毁（HTML「iframe 元素被移除」）。
+    let realm = if connected {
+        sh.agent.child_by_owner(sh.realm, id)
+    } else {
+        None
+    };
+    Ok(realm_value(ctx, realm))
+}
+
+fn native_self_realm<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
+    Ok(Value::new_number(ctx.clone(), sh.realm as f64))
+}
+
+/// `window.parent`：顶层框架的父框架是它自己。
+fn native_parent_realm<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    Ok(realm_value(
+        ctx,
+        Some(sh.agent.parent(realm).unwrap_or(realm)),
+    ))
+}
+
+fn native_top_realm<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    Ok(realm_value(ctx, Some(sh.agent.top(realm))))
+}
+
+/// `window.length` / `window[i]`：子框架按承载元素的树序排列。
+fn native_child_realms_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    json_value(ctx, &sh.agent.children_in_tree_order(realm), "[]")
+}
+
+/// 同源时交出对方的全局对象，跨源返回 `null`（垫片据此建跨源窗口代理）。
+fn native_realm_window<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    if !sh.agent.same_origin(sh.realm, realm) {
+        return Ok(Value::new_null(ctx.clone()));
+    }
+    let global = sh
+        .agent
+        .realms
+        .borrow()
+        .get(realm)
+        .and_then(|link| link.global.clone());
+    match global {
+        Some(global) => Ok(global.restore(ctx)?.into_value()),
+        None => Ok(Value::new_null(ctx.clone())),
+    }
+}
+
+/// realm 的源的序列化（`MessageEvent.origin`）。
+fn native_realm_origin<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    let origin = sh.agent.origin(realm).map_or("null", FrameOrigin::serialize);
+    js_string(ctx, origin)
+}
+
+/// `window.frameElement`：承载元素所在文档与调用方同源时，返回父 realm 里的元素对象，否则 `null`。
+fn native_frame_element<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    let found = {
+        let realms = sh.agent.realms.borrow();
+        realms.get(realm).and_then(|link| {
+            let parent = link.parent?;
+            let owner = link.owner?;
+            let wrap = realms.get(parent)?.wrap_node.clone()?;
+            Some((parent, owner, wrap))
+        })
+    };
+    let Some((parent, owner, wrap)) = found else {
+        return Ok(Value::new_null(ctx.clone()));
+    };
+    if !sh.agent.same_origin(sh.realm, parent) {
+        return Ok(Value::new_null(ctx.clone()));
+    }
+    let Some(parent_shared) = sh.agent.shared(parent) else {
+        return Ok(Value::new_null(ctx.clone()));
+    };
+    let handle = {
+        let inner = parent_shared
+            .state
+            .try_borrow()
+            .map_err(|_| Exception::throw_message(ctx, "宿主状态重入"))?;
+        if !inner.dom.is_connected(owner) {
+            return Ok(Value::new_null(ctx.clone()));
+        }
+        inner.dom.handle_of(owner)
+    };
+    wrap.restore(ctx)?.call::<_, Value>((handle as f64,))
+}
+
+/// `postMessage` 的 targetOrigin 解析结果。
+enum TargetOrigin {
+    Any,
+    Is(FrameOrigin),
+    /// 合法 URL，但它的源不是页面里任何框架的源（消息被丢弃）。
+    Foreign,
+}
+
+/// HTML `window.postMessage` 第 4–5 步：`*` 匹配任何源，`/` 取来源窗口的源，否则按绝对 URL 解析并取其源，
+/// 解析失败抛 `SyntaxError`。页面里只有本地文件同源组与不透明源：`file:` URL 的源是本地文件组
+/// （参考端 `--allow-file-access-from-files`），其它协议的源不可能等于任何框架的源；不透明源无法写成 URL。
+fn parse_target_origin(text: &str, source: FrameOrigin) -> Result<TargetOrigin, ()> {
+    match text {
+        "*" => return Ok(TargetOrigin::Any),
+        "/" => return Ok(TargetOrigin::Is(source)),
+        _ => {}
+    }
+    let url = text.trim_matches(|c: char| c <= ' ');
+    let Some(colon) = url.find(':') else {
+        return Err(());
+    };
+    let scheme = &url[..colon];
+    let mut chars = scheme.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !valid {
+        return Err(());
+    }
+    if scheme.eq_ignore_ascii_case("file") {
+        Ok(TargetOrigin::Is(FrameOrigin::Tuple))
+    } else {
+        Ok(TargetOrigin::Foreign)
+    }
+}
+
+/// `window.postMessage(message, targetOrigin)`，参数为（目标 realm, 结构化克隆序列化串, targetOrigin）。
+/// 来源窗口：经跨源窗口代理调用时是代理所在的 realm；调用目标窗口自己的 `postMessage`（同源直接访问
+/// 或自己发给自己）时，是当前宿主任务所在的 realm。消息作为任务排进目标窗口的事件循环（与定时器同一条
+/// 虚拟时钟队列，到期时刻为发送时刻），见 `docs/interaction-steps.md`「脚本时间模型」。
+/// 返回 `undefined`，或 `"Name:message"` 由垫片抛 `DOMException`。
+fn native_post_message<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let target = arg_realm(ctx, sh, args, 0)?;
+    let data = arg_str(ctx, args, 1)?;
+    let target_origin = arg_str(ctx, args, 2)?;
+    let source = if target == sh.realm {
+        sh.agent.current.get()
+    } else {
+        sh.realm
+    };
+    let (Some(source_origin), Some(destination)) =
+        (sh.agent.origin(source), sh.agent.origin(target))
+    else {
+        return Ok(Value::new_undefined(ctx.clone()));
+    };
+    let deliver = match parse_target_origin(&target_origin, source_origin) {
+        Err(()) => {
+            return js_string(
+                ctx,
+                &format!("SyntaxError:Invalid target origin '{target_origin}' in a call to 'postMessage'."),
+            )
+        }
+        Ok(TargetOrigin::Any) => true,
+        Ok(TargetOrigin::Is(origin)) => origin == destination,
+        Ok(TargetOrigin::Foreign) => false,
+    };
+    if !deliver {
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
+    let Some(dst) = sh.agent.shared(target) else {
+        return Ok(Value::new_undefined(ctx.clone()));
+    };
+    let queued = {
+        let mut inner = dst
+            .state
+            .try_borrow_mut()
+            .map_err(|_| Exception::throw_message(ctx, "宿主状态重入"))?;
+        if inner.timers.len() >= inner.config.max_timers {
+            Err(inner.config.max_timers)
+        } else {
+            let id = inner.clock.take_timer_id();
+            let at = inner.clock.now_ms();
+            inner.timers.insert(
+                id,
+                TimerEntry {
+                    fire_at_ms: at,
+                    interval_ms: 0,
+                    repeat: false,
+                    message: Some(MessageTask {
+                        data,
+                        origin: source_origin.serialize().to_owned(),
+                        source,
+                    }),
+                },
+            );
+            Ok(())
+        }
+    };
+    match queued {
+        Ok(()) => Ok(Value::new_undefined(ctx.clone())),
+        Err(max) => js_string(
+            ctx,
+            &format!("QuotaExceededError:待触发定时器数超出上限 {max}"),
+        ),
+    }
 }
 
 /// 真正的 JS 数组（`Array.isArray` 为真且不是 Proxy）返回其 `length`，其他值返回 -1。

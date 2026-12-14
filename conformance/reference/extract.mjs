@@ -209,6 +209,13 @@ export async function launch(chrome, timeoutMs) {
       '--hide-scrollbars',
       '--font-render-hinting=none',
       '--allow-file-access-from-files',
+      // 子框架必须与主框架同进程渲染。Chromium 默认把沙箱（不透明源）子框架放进独立进程
+      // （IsolateSandboxedIframes，进程外 iframe / OOPIF）：页面会话上注册的新文档注入脚本（虚拟时钟、
+      // 矩阵注入）、Fetch 拦截与设备像素比模拟都只作用于本进程的框架，OOPIF 里的子文档于是按未注入的样式、
+      // 真实时钟排版，并以另一组合成参数画进截图（DPR 模拟下截图错位）。关掉站点隔离与沙箱框架隔离，
+      // 让全部子框架留在页面进程里；提取时另有守卫，一旦出现 OOPIF 即判失败（见 extractCase）。
+      '--disable-site-isolation-trials',
+      '--disable-features=IsolateSandboxedIframes,IsolateOrigins,site-per-process',
       // Windows 上以管理员身份运行时，完整版 Chrome 会经 Shell「降权」重新启动自己（RunDeElevated），
       // 新进程不继承 fd 3 / 4，--remote-debugging-pipe 管道断开、启动进程立即以 0 退出。
       // chrome-headless-shell 不降权；其它平台不认识这个开关，忽略。
@@ -655,6 +662,8 @@ export async function extractCase(cdp, file, caseId, ctx) {
   let offFetch = () => {};
   /** @type {() => void} */
   let offNavigation = () => {};
+  /** @type {() => void} */
+  let offAttach = () => {};
   try {
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     await Promise.all([
@@ -673,6 +682,20 @@ export async function extractCase(cdp, file, caseId, ctx) {
         sid,
       ),
     ]);
+    // 进程外子框架（OOPIF）守卫：页面会话自动附加到它的子目标，出现 iframe 类型的目标即说明有子框架
+    // 不在页面进程里（注入脚本、请求拦截、DPR 模拟都不覆盖它），该用例判失败。
+    /** @type {string[]} */
+    const outOfProcessFrames = [];
+    offAttach = cdp.on('Target.attachedToTarget', sid, (params) => {
+      if (params.targetInfo?.type === 'iframe') outOfProcessFrames.push(String(params.targetInfo.url ?? ''));
+    });
+    await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sid);
+    const assertInProcessFrames = (/** @type {string} */ when) => {
+      if (outOfProcessFrames.length > 0) {
+        throw new Error(`${when}出现进程外子框架（OOPIF），截图与注入不可信：[${outOfProcessFrames.join(', ')}]`);
+      }
+    };
+
     // 虚拟时钟必须先于矩阵注入与任何页面脚本安装（同一会话按注册顺序执行）。
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: SCRIPT_CLOCK_INJECT }, sid);
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: ctx.injectScript }, sid);
@@ -751,12 +774,14 @@ export async function extractCase(cdp, file, caseId, ctx) {
     }
     // load 之后（字体加载、脚本定时器等）发出的外网请求：提取结束、写出参考答案前再查一次。
     assertNoBlockedRequests(blockedUrls, 'load 后');
+    assertInProcessFrames('提取过程中');
     const outBases = shots.map(({ dump, png }) => writeReference(ctx.out, dump, png));
     const stepNote = steps.length > 0 ? `（初始态 + ${steps.length} 步交互）` : '';
     return `✓ ${caseId} → ${relative(process.cwd(), outBases[0])}.json${stepNote}`;
   } finally {
     offFetch();
     offNavigation();
+    offAttach();
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
   }
 }

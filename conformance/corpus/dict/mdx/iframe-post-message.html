@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/scripts,dict-mdx/script-clock">
+<!--
+  原创用例：同源框架之间的 postMessage。消息是目标窗口事件循环里的任务，与定时器共用虚拟时钟：
+  主框架 load 后先排 0 ms 定时器、再给子框架发消息、再排 0 ms 定时器，三个任务按排队顺序执行；
+  子框架收到后经 event.source 回信（回信又排在主框架第二个定时器之后）。数据按结构化克隆复制：
+  数组、嵌套对象、Date、Map 到对面是新对象，改动不影响发送方。点击步骤再发一轮，第二轮的 15 ms 定时器
+  排在回信之后。各任务把序号写进主框架与子框架的日志。
+-->
+<title>MDX entry with frame messages</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; font-size: 14px; }
+p { margin: 0 0 4px; }
+iframe { display: block; width: 300px; height: 56px; margin: 0 0 4px; }
+#send { display: block; width: 24px; height: 14px; padding: 0; border: 0; background: #2a6f62; }
+</style>
+</head>
+<body>
+<p id="order">waiting</p>
+<p id="reply"></p>
+<iframe id="pen" title="pen" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px}p{margin:0}</style><p id='got'>idle</p><script>var seen = [];window.addEventListener('message', function (e) {var d = e.data;seen.push(d.round + ':' + d.list.join(',') + ':' + d.when.getUTCFullYear() + ':' + d.map.get('ink') + ':' + (e.source === parent));d.list.push(99);document.getElementById('got').textContent = seen.join(' ');e.source.postMessage({ round: d.round, back: d.list.length, at: performance.now() >= 0 }, '*');});</script>"></iframe>
+<button id="send" type="button"></button>
+<script type="application/fl-steps">[{"click": "#send"}]</script>
+<script>
+var order = [];
+var round = 0;
+var shared = [3, 1, 4];
+function log(what) {
+  order.push(what);
+  document.getElementById('order').textContent = order.join(' ');
+}
+window.addEventListener('message', function (e) {
+  log('reply' + e.data.round);
+  document.getElementById('reply').textContent =
+    'back ' + e.data.back + ' kept ' + shared.length + ' from frame ' + (e.source === frames[0]) + ' ' + e.data.at;
+});
+function sendRound(delay) {
+  round += 1;
+  var r = round;
+  setTimeout(function () { log('a' + r); }, delay);
+  frames[0].postMessage({ round: r, list: shared, when: new Date(Date.UTC(2001, 0, 1)), map: new Map([['ink', 'sepia']]) }, '*');
+  setTimeout(function () { log('b' + r); }, delay);
+  log('sent' + r);
+}
+window.addEventListener('load', function () { sendRound(0); });
+document.getElementById('send').addEventListener('click', function () { sendRound(15); });
+</script>
+</body>
+</html>

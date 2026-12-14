@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/scripts">
+<!--
+  原创用例：内联事件处理器属性（HTML「事件处理器内容属性」）。iframe 的 onload、body 的 onload
+  （归 window）、按钮的 onclick 都按属性文本编译成函数：this 是元素，参数名是 event，作用域链依次是
+  元素、表单、文档（onclick 里直接写 form 控件名与 getElementById）。处理器先于之后 addEventListener
+  的监听器执行（解析器带来的属性在第一次派发时登记）；返回 false 取消可取消事件；setAttribute 改写
+  属性文本后下一次派发用新函数，IDL 赋值 onclick = null 移除。子框架里的 body onload 同样生效。
+-->
+<title>MDX entry with handler attributes</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; font-size: 14px; }
+p { margin: 0 0 4px; }
+iframe { display: block; width: 240px; height: 36px; margin: 0 0 4px; }
+button { display: inline-block; width: 24px; height: 14px; padding: 0; border: 0; margin-right: 6px; vertical-align: top; }
+#tap { background: #1d4e89; }
+#swap { background: #c1121f; }
+</style>
+<script>
+var trail = [];
+function put(what) {
+  trail.push(what);
+  var out = document.getElementById('trail');
+  if (out) out.textContent = trail.join(' ');
+}
+</script>
+</head>
+<body onload="put('body:' + (this === window) + ':' + event.type)">
+<p id="trail"></p>
+<p id="state"></p>
+<iframe id="leaf" title="leaf" onload="put('frame:' + this.id + ':' + (event.target === this))" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px}p{margin:0}</style><body onload=&quot;document.getElementById('x').textContent = 'inner ' + event.type;&quot;><p id='x'>inner</p></body>"></iframe>
+<form id="f" onsubmit="return false"><input name="word" value="ember" type="hidden"><button id="tap" type="button" onclick="put('tap:' + word.value + ':' + getElementById('f').id + ':' + this.id); return false"></button><button id="swap" type="button"></button></form>
+<script type="application/fl-steps">[{"click": "#tap"}, {"click": "#swap"}, {"click": "#tap"}]</script>
+<script>
+var tap = document.getElementById('tap');
+tap.addEventListener('click', function (e) { put('late:' + e.defaultPrevented); });
+var probe = document.createElement('div');
+var broken = [typeof probe.onblur];
+probe.setAttribute('onblur', 'put("blur")');
+broken.push(typeof probe.onblur, probe.onblur.name);
+document.getElementById('swap').onclick = function () {
+  tap.setAttribute('onclick', "put('tap2:' + event.type)");
+  document.getElementById('swap').onclick = null;
+  document.getElementById('state').textContent =
+    'swapped ' + tap.getAttribute('onclick').length + ' ' + (document.getElementById('swap').onclick === null) + ' ' + broken.join(',');
+};
+document.getElementById('state').textContent = 'ready ' + broken.join(',');
+</script>
+</body>
+</html>

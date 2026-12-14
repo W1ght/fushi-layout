@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/scripts">
+<!--
+  原创用例：sandbox 各标志的可观察效果。
+  - sandbox=""：不透明源、禁用脚本——子文档的脚本不执行，noscript 的内容按标记解析并显示；
+    主框架取 contentDocument 得 null。
+  - sandbox="allow-same-origin"：同源但禁用脚本——noscript 显示、脚本不执行，主框架仍可经
+    contentDocument 改写子文档；它里面不带 sandbox 的孙框架继承「禁用脚本」（标志随嵌套继承）。
+  - sandbox="allow-scripts"：不透明源、脚本照常执行，noscript 不显示；读 parent.document 得 SecurityError。
+  - sandbox="allow-scripts allow-same-origin allow-forms allow-unknown-token"：与不带 sandbox 的同源框架
+    一样执行脚本、可互访（未知标记忽略、标记大小写不敏感）。
+-->
+<title>MDX entry with sandboxed frames</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; font-size: 14px; }
+p { margin: 0 0 4px; }
+iframe { display: block; width: 260px; height: 40px; margin: 0 0 4px; }
+iframe.tall { height: 76px; }
+</style>
+</head>
+<body>
+<p id="sum"></p>
+<iframe id="none" title="none" sandbox="" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px}p{margin:0}</style><p id='a'>sealed</p><noscript><p style='color:#8a1c1c'>no scripts here</p></noscript><script>document.getElementById('a').textContent = 'ran';</script>"></iframe>
+<iframe id="same" class="tall" title="same" sandbox="allow-same-origin" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px}p{margin:0}iframe{width:200px;height:28px}</style><p id='a'>shared</p><noscript><p>quiet page</p></noscript><script>document.getElementById('a').textContent = 'ran';</script><iframe title='grand' srcdoc=&quot;<style>body{margin:2px}p{margin:0;color:#2a6f62}</style><noscript><p>grand quiet</p></noscript><script>document.body.innerHTML = 1;</script>&quot;></iframe>"></iframe>
+<iframe id="run" title="run" sandbox="allow-scripts" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px}p{margin:0}</style><p id='a'>idle</p><noscript><p>hidden</p></noscript><script>var r = [];try { parent.document; r.push('open'); } catch (e) { r.push(e.name); }document.getElementById('a').textContent = 'ran ' + r.join(' ');</script>"></iframe>
+<iframe id="full" title="full" sandbox=" ALLOW-SCRIPTS allow-same-origin allow-forms allow-unknown-token " srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px}p{margin:0}</style><p id='a'>idle</p><script>document.getElementById('a').textContent = 'ran ' + parent.document.title.length;</script>"></iframe>
+<script>
+window.addEventListener('load', function () {
+  var parts = [];
+  parts.push(document.getElementById('none').contentDocument === null);
+  var same = document.getElementById('same').contentDocument;
+  parts.push(same.getElementById('a').textContent);
+  same.body.style.background = '#e8dcc8';
+  same.getElementById('a').textContent = 'shared, edited by the entry';
+  parts.push(document.getElementById('run').contentDocument === null);
+  parts.push(document.getElementById('full').contentDocument.getElementById('a').textContent);
+  document.getElementById('sum').textContent = parts.join(' ');
+});
+</script>
+</body>
+</html>

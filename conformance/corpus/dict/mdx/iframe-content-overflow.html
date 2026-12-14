@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content">
+<!--
+  原创用例：子文档在两个方向上都越出视口。子文档的块、跨裁剪边的边框、被截断的文字行都按 iframe
+  内容盒裁剪（含内圆角）；平移、缩放的祖先下裁剪随映射一起移动。命令行的旧显示列表（--display-list-out）
+  按同一映射并入子文档条目并按内容盒矩形裁剪，跨平台逐字节比较覆盖这条路径。
+-->
+<title>MDX entry whose frames spill over</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 340px; }
+iframe { display: block; margin: 0 0 6px; }
+.round { width: 150px; height: 56px; border: 4px solid #2a6f62; padding: 3px; border-radius: 14px; }
+.shift { transform: translate(18px, 3px) scale(0.85); transform-origin: 0 0; }
+.shift iframe { width: 200px; height: 48px; border: 3px solid #c1121f; }
+</style>
+</head>
+<body>
+<iframe class="round" title="round" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{margin:5px;font-family:var(--fl-font-latin);font-size:15px;background:#f3e9d2}div{width:260px;height:20px;border:4px solid #1d4e89;margin-top:6px}</style><p style='margin:0'>A long gloss line that will not fit inside this narrow frame at all.</p><div></div><div></div><div></div>"></iframe>
+<div class="shift"><iframe title="shift" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{margin:0;font-family:var(--fl-font-latin);font-size:14px;background:#c9d6e4}.bar{width:240px;height:10px;margin:4px -20px;background:#7a4b1e}p{margin:2px 6px}</style><div class='bar'></div><p>tilt, lean, list, cant, heel, careen</p><div class='bar'></div><div class='bar'></div><div class='bar'></div>"></iframe></div>
+</body>
+</html>

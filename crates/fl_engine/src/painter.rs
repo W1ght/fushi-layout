@@ -163,6 +163,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     dpr,
                     opacity,
                     clip.map(|c| (bounds(&c.rect), c.radii)),
+                    clip.and_then(|c| c.transform),
                 );
                 surface = parent;
             }

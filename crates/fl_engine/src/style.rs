@@ -842,6 +842,9 @@ struct CascadeTree<'a> {
 /// 已解析的样式表集合（含收集到的 `@font-face` 与规则列表）。
 pub struct StyleEngine {
     pub(crate) quirks: bool,
+    /// 文档是否启用脚本：启用时 `<noscript>` 不生成盒（Blink `HTMLNoScriptElement::LayoutObjectIsNeeded`，
+    /// html.css 里没有 noscript 规则、由元素自己处理），禁用时与普通元素一样按层叠结果生成盒。
+    pub(crate) scripting: bool,
     rules: Vec<StyleRule>,
     fonts: FontRegistry,
     next_order: usize,
@@ -861,6 +864,7 @@ pub fn load_document_styles(
 ) -> Result<StyleEngine, String> {
     let mut engine = StyleEngine {
         quirks: false,
+        scripting: true,
         rules: Vec::new(),
         fonts: FontRegistry::new(),
         next_order: 0,
@@ -1080,6 +1084,16 @@ impl StyleEngine {
                 &mut styles,
                 None,
             );
+            if self.scripting {
+                // 启用脚本的文档里 noscript 不生成盒（内容是原始文本），等同于计算值 display: none。
+                for node in &dom.nodes {
+                    if dom.tag_name(node.id) == Some("noscript") {
+                        if let Some(style) = styles.get_mut(&node.id) {
+                            style.display = Display::None;
+                        }
+                    }
+                }
+            }
             generated::number_items(dom, &mut styles);
             if styles.values().any(|s| {
                 s.generated
@@ -1603,7 +1617,7 @@ const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 
 /// Chromium UA 默认样式表核心子集（对齐 HTML Living Standard §15.3 / §15.5 与 Chromium html.css）。
 const UA_STYLESHEET: &str = r#"
-head, title, meta, link, style, script, template, noscript, rp { display: none; }
+head, title, meta, link, style, script, template, rp { display: none; }
 html, body, div, p, ul, ol, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre, details, summary, hr, figure, figcaption, dl, dt, dd, nav, aside { display: block; }
 ul, ol { margin-block-start: 1em; margin-block-end: 1em; padding-inline-start: 40px; }
 ul { list-style-type: disc; }
@@ -2936,8 +2950,9 @@ fn apply_transform(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
         style.rotated_surface = None;
         return;
     }
+    use crate::rotated_surface::Planar;
     let mut ops: Vec<TransformOp> = Vec::new();
-    let mut rotations = Vec::new();
+    let mut planar: Vec<(usize, Planar)> = Vec::new();
     for tok in split_top_level_ws(trimmed) {
         let Some(open) = tok.find('(') else {
             return;
@@ -2952,7 +2967,42 @@ fn apply_transform(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
                 let Some(angle) = crate::rotated_surface::angle(inner) else {
                     return;
                 };
-                rotations.push((ops.len(), angle));
+                planar.push((ops.len(), Planar::Rotate(angle)));
+            }
+            // CSS Transforms 1 §9.1：skew(ax[, ay])、skewX(a)、skewY(a) 即 matrix(1, tan(ay), tan(ax), 1, 0, 0)。
+            "skew" | "skewx" | "skewy" => {
+                let Some(angles) = split_top_level(inner, b',')
+                    .into_iter()
+                    .map(crate::rotated_surface::angle)
+                    .collect::<Option<Vec<f64>>>()
+                else {
+                    return;
+                };
+                let (ax, ay) = match (name.as_str(), angles.as_slice()) {
+                    ("skew" | "skewx", [x]) => (*x, 0.),
+                    ("skew", [x, y]) => (*x, *y),
+                    ("skewy", [y]) => (0., *y),
+                    _ => return,
+                };
+                let (tx, ty) = (libm::tan(ax), libm::tan(ay));
+                if !(tx.is_finite() && ty.is_finite()) {
+                    return;
+                }
+                push_planar(&mut ops, &mut planar, [1., ty, tx, 1., 0., 0.]);
+            }
+            // matrix(a, b, c, d, e, f)：六个逗号分隔的 <number>，平移分量为 px。
+            "matrix" => {
+                let Some(values) = split_top_level(inner, b',')
+                    .into_iter()
+                    .map(|a| a.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
+                    .collect::<Option<Vec<f64>>>()
+                else {
+                    return;
+                };
+                let Ok(m) = <[f64; 6]>::try_from(values) else {
+                    return;
+                };
+                push_planar(&mut ops, &mut planar, m);
             }
             "translatex" => {
                 let Some(x) = parse_length_percentage(inner, ctx) else {
@@ -3019,15 +3069,33 @@ fn apply_transform(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
             _ => return,
         }
     }
-    if !rotations.is_empty() {
-        // 旋转只在支持的独立表面上接管完整变换序列。其余盒沿用整个声明无效
+    if !planar.is_empty() {
+        // 旋转、斜切等只在支持的独立表面上接管完整变换序列。其余盒沿用整个声明无效
         // 时的上一条合法声明，不能只应用列表中的平移和缩放。
         style.rotated_surface = Some(Box::new(crate::rotated_surface::Sequence::new(
-            ops, rotations,
+            ops, planar,
         )));
     } else if !ops.is_empty() {
         style.rotated_surface = None;
         style.transforms = ops;
+    }
+}
+
+/// `matrix()` / `skew()` 的结果：轴对齐（`b = c = 0`）的按 `translate(e, f) scale(a, d)` 交给平移与
+/// 缩放路径，整棵子树照常变换；其余交给独立表面（见 [`crate::rotated_surface`]）。
+fn push_planar(
+    ops: &mut Vec<TransformOp>,
+    planar: &mut Vec<(usize, crate::rotated_surface::Planar)>,
+    m: [f64; 6],
+) {
+    let [a, b, c, d, e, f] = m;
+    if b == 0. && c == 0. {
+        ops.push(TransformOp::Translate(LengthPercentage::Px(e), LengthPercentage::Px(f)));
+        if a != 1. || d != 1. {
+            ops.push(TransformOp::Scale(a, d));
+        }
+    } else {
+        planar.push((ops.len(), crate::rotated_surface::Planar::Matrix(m)));
     }
 }
 

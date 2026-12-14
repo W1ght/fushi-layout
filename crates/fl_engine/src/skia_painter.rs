@@ -440,7 +440,30 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 }
                 saves.push(canvas.save());
                 if let Some(c) = clip {
-                    canvas.clip_rrect(shape(c.rect, c.radii, dpr), None, true);
+                    match c.transform {
+                        None => {
+                            canvas.clip_rrect(shape(c.rect, c.radii, dpr), None, true);
+                        }
+                        // 带仿射的裁剪：圆角矩形在局部 CSS 坐标，按「设备像素比 × 仿射」映射。
+                        // 裁剪随保存栈保留，矩阵在裁剪后还原（与 skia_arcs::clip 相同）。
+                        Some([a, b, cc, d, e, f]) => {
+                            let px = |v: f64| (v * dpr) as f32;
+                            let matrix = canvas.local_to_device_as_3x3();
+                            canvas.concat(&Matrix::new_all(
+                                px(a),
+                                px(cc),
+                                px(e),
+                                px(b),
+                                px(d),
+                                px(f),
+                                0.,
+                                0.,
+                                1.,
+                            ));
+                            canvas.clip_rrect(shape(c.rect, c.radii, 1.), None, true);
+                            canvas.set_matrix(&skia_safe::M44::from(matrix));
+                        }
+                    }
                 }
                 if *opacity < 1. || clip.is_none() {
                     canvas.save_layer_alpha_f(None, opacity.clamp(0., 1.) as f32);
@@ -987,6 +1010,7 @@ mod tests {
                 height: 14.,
             },
             radii: [[6.; 2]; 4],
+            transform: None,
         };
         let mut frame = sample(vec![
             Command::Push {

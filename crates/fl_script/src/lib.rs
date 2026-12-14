@@ -20,6 +20,6 @@ pub mod selector;
 mod steps;
 
 pub use runtime::{
-    settle_frames, FrameElement, FrameSet, HostAction, PendingScript, ScriptConfig, ScriptReport,
-    ScriptSession, SharedClock,
+    settle_frames, FrameElement, FrameSet, HostAction, OriginPolicy, PendingScript, ScriptConfig,
+    ScriptReport, ScriptSession, SharedClock,
 };

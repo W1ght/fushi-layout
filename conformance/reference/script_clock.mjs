@@ -100,6 +100,10 @@ function installScriptClock(cfg) {
       inflight: 0,
       /** 等外链脚本落定的回调。 */
       scriptWaiters: [],
+      /** 同源发送方已预留（到期时刻, 序号）、还没到达目标窗口的 postMessage 数。 */
+      reserved: 0,
+      /** 等预留消息到达的回调。 */
+      messageWaiters: [],
     };
   };
 
@@ -283,6 +287,80 @@ function installScriptClock(cfg) {
       });
     }
 
+    // postMessage（HTML §9.3.3）：消息是目标窗口事件循环里的任务，纳入虚拟时钟——与引擎一样按（到期时刻, 序号）
+    // 与定时器交错，到期时刻是发送那一刻的虚拟时间，load 前不投递。
+    // - 发送方：同源窗口调用的是目标窗口自己的 postMessage（Window 的方法是实例上的属性），这里在调用那一刻
+    //   预留序号（targetOrigin 为 * 或 /、或 options 未给 targetOrigin 时，同源发送一定投递）；
+    // - 接收方：捕获阶段第一个监听器截下浏览器投递的 message（数据已按结构化克隆复制），停止传播，按预留的
+    //   （到期时刻, 序号）排进定时器队列；到期时向 window 重新派发一个同样字段的 MessageEvent。跨源发送方
+    //   （不透明源子框架）没有预留，按到达时刻排队；
+    // - 结算前等全部预留的消息到达，取样与真实投递延迟无关。
+    /** 本窗口收到、按发送顺序对应的预留。 */
+    const reservations = [];
+    let redispatching = false;
+    const nativePost = w.postMessage;
+    w.postMessage = new Proxy(nativePost, {
+      apply: (target, self, args) => {
+        const opt = args[1];
+        const origin = opt === undefined || opt === null || typeof opt === 'object' ? opt?.targetOrigin ?? '/' : String(opt);
+        const reserve = args.length > 0 && (origin === '*' || origin === '/');
+        const slot = reserve ? { due: core.elapsed, id: core.nextId++ } : null;
+        if (slot) {
+          reservations.push(slot);
+          core.reserved++;
+        }
+        try {
+          return reflectApply(target, self, args);
+        } catch (e) {
+          if (slot) {
+            reservations.splice(reservations.indexOf(slot), 1);
+            core.reserved--;
+          }
+          throw e;
+        }
+      },
+    });
+    const sameOriginSource = (source) => {
+      try {
+        return source !== null && Object.hasOwn(source, key);
+      } catch {
+        return false;
+      }
+    };
+    w.addEventListener(
+      'message',
+      (e) => {
+        if (redispatching || e.target !== w) return;
+        e.stopImmediatePropagation();
+        const slot = sameOriginSource(e.source) ? reservations.shift() : undefined;
+        if (slot) {
+          core.reserved--;
+          const waiters = core.messageWaiters;
+          core.messageWaiters = [];
+          for (const resolve of waiters) resolve();
+        }
+        const id = slot ? slot.id : core.nextId++;
+        const due = slot ? slot.due : core.elapsed;
+        const doc = w.document;
+        const init = { data: e.data, origin: e.origin, lastEventId: e.lastEventId, source: e.source, ports: [...e.ports] };
+        core.timers.set(id, {
+          due,
+          interval: 0,
+          repeat: false,
+          alive: () => !w.closed && w.document === doc,
+          run: () => {
+            redispatching = true;
+            try {
+              w.dispatchEvent(new w.MessageEvent('message', init));
+            } finally {
+              redispatching = false;
+            }
+          },
+        });
+      },
+      true,
+    );
+
     // 主框架里取 contentWindow / contentDocument 时，给还没装时钟的同源子框架（初始 about:blank）补装。
     const frameProto = w.HTMLIFrameElement.prototype;
     for (const prop of ['contentWindow', 'contentDocument']) {
@@ -442,6 +520,7 @@ function installScriptClock(cfg) {
     /** 还没落定的真实时间来源（请求、图片、外链脚本、字体、load 后插入还没加载完的同源子框架）。 */
     const unsettled = () =>
       core.inflight > 0 ||
+      core.reserved > 0 ||
       pendingScripts() > 0 ||
       live().some((d) => d.pendingImages() > 0 || d.doc.fonts.status === 'loading' || d.doc.readyState !== 'complete');
     return {
@@ -461,6 +540,10 @@ function installScriptClock(cfg) {
       async next(maxSteps) {
         while (pendingScripts() > 0 && core.scriptsRun <= cfg.maxScripts) {
           await new Promise((resolve) => core.scriptWaiters.push(resolve));
+        }
+        // 同源发送的消息已在发送时刻预留了序号，等它们排进队列再选下一个任务。
+        while (core.reserved > 0) {
+          await new Promise((resolve) => core.messageWaiters.push(resolve));
         }
         if (core.scriptCapped || core.scriptsRun > cfg.maxScripts) return 'script-cap';
         if (core.fired >= maxSteps) return 'cap';

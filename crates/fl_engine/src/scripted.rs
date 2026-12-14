@@ -4,8 +4,12 @@ use std::path::{Component, Path, PathBuf};
 use std::collections::BTreeMap;
 
 use fl_engine::dom::{DomTree, NodeKind, StyleSource};
-use fl_engine::subframe::{frame_source, FrameSource, Sandbox, SubframeDoc, MAX_FRAMES};
-use fl_script::{settle_frames, FrameElement, FrameSet, ScriptConfig, ScriptSession, SharedClock};
+use fl_engine::subframe::{
+    frame_source, lazy_load_deferred, FrameSource, Sandbox, SubframeDoc, MAX_FRAMES,
+};
+use fl_script::{
+    settle_frames, FrameElement, FrameSet, OriginPolicy, ScriptConfig, ScriptSession, SharedClock,
+};
 
 const JQUERY: &str =
     include_str!("../../../conformance/corpus/dict/mdx/vendor/jquery-3.7.1.min.js");
@@ -211,20 +215,22 @@ pub(crate) struct Snapshot {
     pub frames: Vec<Option<SubframeDoc>>,
 }
 
-fn script_config(clock: SharedClock) -> ScriptConfig {
+fn script_config(clock: SharedClock, scripting: bool) -> ScriptConfig {
     ScriptConfig {
         script_sources: Some([("vendor/jquery-3.7.1.min.js".to_owned(), JQUERY.to_owned())].into()),
         clock: Some(clock),
         host_driven: true,
+        scripting,
         ..ScriptConfig::default()
     }
 }
 
 /// 页面里的一个浏览上下文（主框架或子框架）。
 struct Context {
-    /// 脚本会话；沙箱禁止脚本的文档没有会话，内容就是源文档。
-    session: Option<ScriptSession>,
-    source: String,
+    /// 脚本会话。全部框架共用主框架的工作线程与 QuickJS 运行时（各是一个 realm），同源框架之间可以
+    /// 直接访问对象；沙箱禁用脚本的文档同样有会话（DOM 与垫片照常建立，`scripting` 为假：脚本不执行、
+    /// 内联事件处理器不编译），同源父框架仍可经 `contentDocument` 改写它。
+    session: ScriptSession,
     /// 资源检查用的文档路径（srcdoc / 空白 / data 文档取父文档的，基准 URL 继承自父文档）。
     path: PathBuf,
     base_dir: PathBuf,
@@ -235,7 +241,7 @@ struct Context {
     clock: SharedClock,
     /// 从本文档到顶层的各级本地文件文档路径（自引用判断）。
     ancestors: Vec<PathBuf>,
-    /// 已加载的子框架：iframe 元素句柄（无会话的文档用树序下标）→ 上下文下标。
+    /// 已加载的子框架：iframe 元素句柄 → 上下文下标。
     children: BTreeMap<u64, usize>,
 }
 
@@ -254,16 +260,15 @@ struct Page {
 impl Page {
     fn new(html: &str, path: &Path) -> Result<Self, String> {
         let clock = SharedClock::new(ScriptConfig::default().random_seed);
-        let session = ScriptSession::new(html, script_config(clock.clone()))?;
+        let session = ScriptSession::new(html, script_config(clock.clone(), true))?;
         let base_dir = path.parent().ok_or("缺少词典目录")?.to_path_buf();
         let mut page = Self {
             contexts: vec![Context {
-                session: Some(session),
-                source: html.to_owned(),
+                session,
                 path: path.to_path_buf(),
                 base_dir,
                 srcdoc: false,
-                sandbox: Sandbox::parse(None),
+                sandbox: Sandbox::NONE,
                 shared_clock: true,
                 clock: clock.clone(),
                 ancestors: vec![fl_engine::subframe::normalized(path)],
@@ -278,43 +283,32 @@ impl Page {
         Ok(page)
     }
 
-    fn session(&mut self, index: usize) -> Option<&mut ScriptSession> {
-        self.contexts[index].session.as_mut()
+    fn session(&mut self, index: usize) -> &mut ScriptSession {
+        &mut self.contexts[index].session
     }
 
     /// 执行文档脚本与 `DOMContentLoaded`，加载已插入的子框架，再派发 `load`。
     fn load_context(&mut self, index: usize) -> Result<(), String> {
-        if let Some(session) = self.session(index) {
-            session.run_document_scripts()?;
-        }
+        self.session(index).run_document_scripts()?;
         self.load_children(index)?;
-        if let Some(session) = self.session(index) {
-            session.fire_load()?;
-        }
+        self.session(index).fire_load()?;
         // load 监听器里插入的子框架同样要加载完。
         self.load_children(index)
     }
 
-    /// 文档里按树序的 iframe（无会话的文档从源文档解析，以树序下标代替句柄）。
+    /// 文档里按树序的 iframe。
     fn frame_elements(&mut self, index: usize) -> Result<Vec<FrameElement>, String> {
-        if let Some(session) = self.session(index) {
-            return session.frame_elements();
+        self.session(index).frame_elements()
+    }
+
+    /// 一个任务（脚本、定时器、消息、交互）可以经同源窗口改写任何框架的 DOM：逐个框架加载新插入的子框架。
+    fn load_all_children(&mut self) -> Result<(), String> {
+        let mut index = 0;
+        while index < self.contexts.len() {
+            self.load_children(index)?;
+            index += 1;
         }
-        let dom = DomTree::parse(&self.contexts[index].source);
-        let mut out = Vec::new();
-        let mut stack = vec![dom.document];
-        while let Some(id) = stack.pop() {
-            stack.extend(dom.node(id).children.iter().rev().copied());
-            if dom.tag_name(id) == Some("iframe") {
-                out.push(FrameElement {
-                    handle: out.len() as u64,
-                    srcdoc: dom.attr(id, "srcdoc").map(str::to_owned),
-                    src: dom.attr(id, "src").map(str::to_owned),
-                    sandbox: dom.attr(id, "sandbox").map(str::to_owned),
-                });
-            }
-        }
-        Ok(out)
+        Ok(())
     }
 
     /// 加载文档里还没有加载的子框架，加载完在 iframe 元素上派发 `load`。
@@ -331,9 +325,7 @@ impl Page {
             };
             self.contexts[index].children.insert(element.handle, child);
             self.load_context(child)?;
-            if let Some(session) = self.session(index) {
-                session.dispatch_load(element.handle)?;
-            }
+            self.session(index).dispatch_load(element.handle)?;
         }
         Ok(())
     }
@@ -345,12 +337,18 @@ impl Page {
         element: &FrameElement,
     ) -> Result<Option<usize>, String> {
         let p = &self.contexts[parent];
+        // 沙箱标志在导航时取（之后改 sandbox 属性不影响已加载的文档），并继承父框架已有的限制。
         let sandbox = Sandbox::parse(element.sandbox.as_deref()).within(p.sandbox);
-        let (source, path, base_dir, srcdoc, opaque, ancestors) = match frame_source(
+        let source = frame_source(
             element.srcdoc.as_deref(),
             element.src.as_deref(),
             &p.base_dir,
-        ) {
+        );
+        // 视口外延迟加载只作用于 http(s) 地址，能加载的来源都立即加载（与视口、滚动无关）。
+        if lazy_load_deferred(element.loading.as_deref(), &source) {
+            return Ok(None);
+        }
+        let (source, path, base_dir, srcdoc, opaque, ancestors, inherits_origin) = match source {
             FrameSource::Srcdoc(html) => (
                 html,
                 p.path.clone(),
@@ -358,6 +356,7 @@ impl Page {
                 true,
                 false,
                 p.ancestors.clone(),
+                true,
             ),
             FrameSource::Blank => (
                 String::new(),
@@ -366,6 +365,7 @@ impl Page {
                 false,
                 false,
                 p.ancestors.clone(),
+                true,
             ),
             FrameSource::Data(html) => (
                 html,
@@ -374,6 +374,7 @@ impl Page {
                 false,
                 true,
                 p.ancestors.clone(),
+                false,
             ),
             FrameSource::File(file) => {
                 validate_path(&file).map_err(|e| format!("子框架 {}：{e}", file.display()))?;
@@ -385,7 +386,7 @@ impl Page {
                 let mut chain = vec![normalized];
                 chain.extend(p.ancestors.iter().cloned());
                 let base = file.parent().ok_or("缺少子框架目录")?.to_path_buf();
-                (html, file, base, false, false, chain)
+                (html, file, base, false, false, chain, false)
             }
             FrameSource::Unavailable => return Ok(None),
         };
@@ -399,18 +400,27 @@ impl Page {
             // 不透明源框架里的同源后代仍取它的时钟。
             p.clock.clone()
         };
-        let session = if sandbox.scripts {
-            Some(ScriptSession::new(&source, script_config(clock.clone()))?)
+        // 文档的源（HTML「确定源」）：沙箱不带 allow-same-origin 即新的不透明源；data: URL 是新的不透明源；
+        // srcdoc 与 about:blank 继承父文档的源；本地文件与主文档同源。
+        let origin = if !sandbox.same_origin || opaque {
+            OriginPolicy::Opaque
+        } else if inherits_origin {
+            OriginPolicy::Inherit
         } else {
-            None
+            OriginPolicy::File
         };
+        let session = self.contexts[parent].session.open_frame(
+            element.handle,
+            &source,
+            script_config(clock.clone(), sandbox.scripts),
+            origin,
+        )?;
         let index = self.contexts.len();
-        if shared_clock && session.is_some() {
+        if shared_clock {
             self.shared.push(index);
         }
         self.contexts.push(Context {
             session,
-            source,
             path,
             base_dir,
             srcdoc,
@@ -432,9 +442,7 @@ impl Page {
     fn check_errors(&mut self, what: &str) -> Result<(), String> {
         let mut count = 0;
         for context in &mut self.contexts {
-            if let Some(session) = context.session.as_mut() {
-                count += session.take_script_errors()?.len();
-            }
+            count += context.session.take_script_errors()?.len();
         }
         if count > 0 {
             return Err(format!("{what}（{count} 条错误）"));
@@ -443,7 +451,7 @@ impl Page {
     }
 
     fn step_count(&mut self) -> Result<usize, String> {
-        self.session(0).ok_or("主框架没有脚本会话")?.step_count()
+        self.session(0).step_count()
     }
 
     /// 逐步执行主框架声明的交互，每步后加载新插入的子框架并统一结算。
@@ -453,10 +461,8 @@ impl Page {
             return Err(format!("请求第 {count} 步，只有 {total} 步"));
         }
         for step in 0..count {
-            self.session(0)
-                .ok_or("主框架没有脚本会话")?
-                .run_step(step)??;
-            self.load_children(0)?;
+            self.session(0).run_step(step)??;
+            self.load_all_children()?;
             self.settle()?;
             self.check_errors(&format!("第 {} 步脚本异常", step + 1))?;
         }
@@ -465,10 +471,7 @@ impl Page {
 
     /// 序列化各文档，按树序组装子文档；每个子文档都过一遍与主文档相同的资源检查。
     fn snapshot(&mut self, index: usize) -> Result<(String, Vec<Option<SubframeDoc>>), String> {
-        let html = match self.session(index) {
-            Some(session) => session.serialize_html()?,
-            None => self.contexts[index].source.clone(),
-        };
+        let html = self.session(index).serialize_html()?;
         let mut frames = Vec::new();
         for element in self.frame_elements(index)? {
             let Some(&child) = self.contexts[index].children.get(&element.handle) else {
@@ -482,6 +485,7 @@ impl Page {
                 html: child_html,
                 base_dir: context.base_dir.clone(),
                 srcdoc: context.srcdoc,
+                scripting: context.sandbox.scripts,
                 children,
             }));
         }
@@ -496,14 +500,11 @@ impl FrameSet for Page {
 
     fn session(&mut self, index: usize) -> &mut ScriptSession {
         let context = self.shared[index];
-        self.contexts[context]
-            .session
-            .as_mut()
-            .expect("共用时钟的框架都有会话")
+        &mut self.contexts[context].session
     }
 
-    fn after_task(&mut self, index: usize) -> Result<(), String> {
-        self.load_children(self.shared[index])
+    fn after_task(&mut self, _index: usize) -> Result<(), String> {
+        self.load_all_children()
     }
 }
 

@@ -193,26 +193,37 @@ fn blend_layer(surface: &mut Pixmap, child: &Pixmap, alpha: u32, mask: Option<&M
 }
 
 /// 先合并同一图层内的所有子项，最后只对整个图层应用一次透明度。
+/// `transform` 给出时裁剪的圆角矩形位于局部坐标，经仿射 `[a, b, c, d, e, f]`
+/// （CSS px，与 CSS `matrix()` 同序）映射到视口，再按设备像素比放大。
 pub(crate) fn composite(
     surface: &mut Pixmap,
     child: &Pixmap,
     dpr: f64,
     opacity: f64,
     clip: Option<(Bounds, Radii)>,
+    transform: Option<[f64; 6]>,
 ) {
     if !opacity.is_finite() || opacity <= 0. {
         return;
     }
     let mask = if let Some((bounds, radii)) = clip {
         let mut builder = PathBuilder::new();
-        if !contour(&mut builder, dpr, bounds, radii) {
+        // 轴对齐裁剪直接在设备坐标构造轮廓；带仿射的裁剪在局部 CSS 坐标构造，整体映射。
+        let (scale, device) = match transform {
+            None => (dpr, Transform::identity()),
+            Some([a, b, c, d, e, f]) => {
+                let px = |v: f64| (v * dpr) as f32;
+                (1., Transform::from_row(px(a), px(b), px(c), px(d), px(e), px(f)))
+            }
+        };
+        if !contour(&mut builder, scale, bounds, radii) {
             return;
         }
         let Some(path) = builder.finish() else { return };
         let Some(mut mask) = Mask::new(surface.width(), surface.height()) else {
             return;
         };
-        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        mask.fill_path(&path, FillRule::Winding, true, device);
         Some(mask)
     } else {
         None
@@ -285,6 +296,7 @@ mod tests {
             1.,
             0.5,
             Some(([2., 2., 28., 28.], [[10., 10.]; 4])),
+            None,
         );
         let pixel = |x, y| surface.pixel(x, y).unwrap();
         assert_eq!(pixel(1, 16).alpha(), 0);
@@ -308,7 +320,7 @@ mod tests {
         child
             .data_mut()
             .copy_from_slice(&[187, 61, 30, 255, 0, 0, 128, 128]);
-        composite(&mut surface, &child, 1., 0.5, None);
+        composite(&mut surface, &child, 1., 0.5, None, None);
         assert_eq!(surface.data(), &[136, 59, 77, 255, 0, 0, 64, 64]);
     }
 
@@ -354,10 +366,11 @@ mod tests {
             1.,
             1.,
             Some(([0., 0., 0., 4.], [[0.; 2]; 4])),
+            None,
         );
-        composite(&mut surface, &child, 1., 0., None);
+        composite(&mut surface, &child, 1., 0., None, None);
         assert!(surface.pixels().iter().all(|p| p.alpha() == 0));
-        composite(&mut surface, &child, 1., 1., None);
+        composite(&mut surface, &child, 1., 1., None, None);
         assert_eq!(surface.data(), child.data());
     }
 }

@@ -58,10 +58,10 @@ type FrameBuilder = fn(
 
 fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
     match name {
-        "tiny-skia" => Ok((pipeline::render_parsed_frame_with_frames, painter::draw)),
+        "tiny-skia" => Ok((pipeline::render_parsed_file_frame, painter::draw)),
         #[cfg(all(windows, feature = "windows-skia"))]
         "windows-skia" => Ok((
-            pipeline::render_parsed_frame_windows_with_frames,
+            pipeline::render_parsed_file_frame_windows,
             skia_painter::draw,
         )),
         #[cfg(not(all(windows, feature = "windows-skia")))]
@@ -289,7 +289,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         host_rows::restore(&mut dom.dom, paths)?;
     }
     let mut output = if png_path.is_some() || frame_path.is_some() {
-        let (output, fonts, frame) = build_frame(dom, base, &opts, &axes, frames)?;
+        // 主文档按文件路径渲染：子框架自引用判定把主文档计入祖先链。
+        let (output, fonts, frame) = build_frame(dom, path, &opts, &axes, frames)?;
         if let Some(path) = frame_path {
             if let Some(dir) = Path::new(path)
                 .parent()
@@ -313,7 +314,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             Some(frames) => {
                 pipeline::render_parsed_dom_with_frames(dom, base, &opts, &axes, frames)?.0
             }
-            None => pipeline::render_parsed_dom(dom, base, &opts, &axes)?.0,
+            None => pipeline::render_parsed_file(dom, path, &opts, &axes)?.0,
         }
     };
     if let Some(n) = step.filter(|&n| n > 0) {

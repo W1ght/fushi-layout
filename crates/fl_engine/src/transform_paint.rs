@@ -36,6 +36,14 @@ impl BoxScale {
         scale
     }
 
+    /// 两轴累计缩放的符号；负值表示该轴镜像。
+    pub fn signs(self) -> [f64; 2] {
+        [
+            if self.x < 0. { -1. } else { 1. },
+            if self.y < 0. { -1. } else { 1. },
+        ]
+    }
+
     pub fn invertible(self) -> bool {
         self.x != 0. && self.y != 0. && self.x.is_finite() && self.y.is_finite()
     }

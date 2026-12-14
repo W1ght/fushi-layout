@@ -69,10 +69,15 @@ pub fn render_html(
     pipeline::render(html, base_dir, opts, &pipeline::Axes::default()).map(|(output, _)| output)
 }
 
-/// 从本地 HTML 文件渲染。
+/// 从本地 HTML 文件渲染。主文档的文件 URL 计入子框架自引用判定的祖先链（见 [`pipeline::render_parsed_file`]）。
 pub fn render_file(html_path: &Path, opts: &RenderOptions) -> Result<LayoutOutput, String> {
     let html = fs::read_to_string(html_path)
         .map_err(|e| format!("读不到 HTML 文件 {}：{e}", html_path.display()))?;
-    let base_dir = html_path.parent().unwrap_or_else(|| Path::new("."));
-    render_html(&html, base_dir, opts)
+    pipeline::render_parsed_file(
+        dom::DomTree::parse_document(&html),
+        html_path,
+        opts,
+        &pipeline::Axes::default(),
+    )
+    .map(|(output, _)| output)
 }

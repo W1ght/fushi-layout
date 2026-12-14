@@ -81,6 +81,7 @@ impl Ring {
                 return None;
             };
             if *opacity != 1.
+                || clip.transform.is_some()
                 || clip.radii != [[0.; 2]; 4]
                 || clip.rect
                     != (Bounds {

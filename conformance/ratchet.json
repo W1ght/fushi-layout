@@ -113,8 +113,8 @@
       "total": 6
     },
     "dict-mdx/iframe-content": {
-      "pass": 18,
-      "total": 18
+      "pass": 42,
+      "total": 42
     },
     "dict-mdx/iframes": {
       "pass": 30,
@@ -145,16 +145,16 @@
       "total": 3
     },
     "dict-mdx/script-clock": {
-      "pass": 15,
-      "total": 15
+      "pass": 18,
+      "total": 18
     },
     "dict-mdx/script-src": {
       "pass": 3,
       "total": 3
     },
     "dict-mdx/scripts": {
-      "pass": 18,
-      "total": 18
+      "pass": 33,
+      "total": 33
     },
     "dict-mdx/selectors": {
       "pass": 6,

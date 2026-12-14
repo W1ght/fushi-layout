@@ -29,6 +29,7 @@ use std::rc::Rc;
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{
     namespace_url, ns, parse_document, parse_fragment, Attribute, LocalName, ParseOpts, QualName,
 };
@@ -254,6 +255,9 @@ pub struct ScriptDom {
     generations: Vec<u32>,
     /// 代际用完、永不复用的槽位个数。
     retired: usize,
+    /// 文档是否启用脚本（HTML「scripting flag」）：决定 `<noscript>` 的内容按原始文本还是按标记解析，
+    /// 序列化时也据此决定 `<noscript>` 的文本是否原样输出。禁用脚本的沙箱子框架为假。
+    scripting: bool,
 }
 
 impl ScriptDom {
@@ -266,10 +270,30 @@ impl ScriptDom {
     /// 解析完整 HTML5 文档，解析期间检查节点 / 字节 / 属性上限（初始文档不限深度）与中断。
     /// 成功时上限已设置为 `limits`。
     pub fn parse_document_limited(html: &str, limits: &DomLimits) -> Result<Self, DomError> {
-        Self::parse_with(html, limits, true)
+        Self::parse_document_limited_scripting(html, limits, true)
+    }
+
+    /// 同 [`Self::parse_document_limited`]，`scripting` 为假时按「脚本禁用」解析（`<noscript>` 的内容是标记）。
+    pub fn parse_document_limited_scripting(
+        html: &str,
+        limits: &DomLimits,
+        scripting: bool,
+    ) -> Result<Self, DomError> {
+        let mut dom = Self::parse_with_scripting(html, limits, true, scripting)?;
+        dom.scripting = scripting;
+        Ok(dom)
     }
 
     fn parse_with(html: &str, limits: &DomLimits, poll: bool) -> Result<Self, DomError> {
+        Self::parse_with_scripting(html, limits, poll, true)
+    }
+
+    fn parse_with_scripting(
+        html: &str,
+        limits: &DomLimits,
+        poll: bool,
+        scripting: bool,
+    ) -> Result<Self, DomError> {
         let status = Rc::new(SinkStatus::default());
         let sink = ArenaSink::new(
             NodeKind::Document,
@@ -282,7 +306,14 @@ impl ScriptDom {
             },
             Rc::clone(&status),
         );
-        let parser = parse_document(sink, ParseOpts::default());
+        let opts = ParseOpts {
+            tree_builder: TreeBuilderOpts {
+                scripting_enabled: scripting,
+                ..TreeBuilderOpts::default()
+            },
+            ..ParseOpts::default()
+        };
+        let parser = parse_document(sink, opts);
         let mut dom = feed_in_chunks(parser, html, &status, poll)?;
         dom.set_dom_limits(*limits);
         Ok(dom)
@@ -1192,7 +1223,9 @@ impl ScriptDom {
                     let raw_parent = node
                         .parent
                         .and_then(|p| self.tag_name(p))
-                        .is_some_and(is_raw_text_element);
+                        .is_some_and(|tag| {
+                            is_raw_text_element(tag) || (tag == "noscript" && self.scripting)
+                        });
                     if raw_parent {
                         out.push_str(s);
                     } else {
@@ -1640,8 +1673,12 @@ fn ua_default_display(tag: &str) -> &'static str {
     }
 }
 
+/// HTML 片段序列化算法：这些元素的文本子节点原样输出（`noscript` 另看文档是否启用脚本）。
 fn is_raw_text_element(tag: &str) -> bool {
-    matches!(tag, "script" | "style")
+    matches!(
+        tag,
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
+    )
 }
 
 fn is_void_element(tag: &str) -> bool {
@@ -1896,6 +1933,7 @@ impl TreeSink for ArenaSink {
             freed: Vec::new(),
             generations: Vec::new(),
             retired: 0,
+            scripting: true,
         };
         dom.recount();
         dom
