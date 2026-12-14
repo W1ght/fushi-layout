@@ -45,12 +45,18 @@ function htmlCases(dir, prefix) {
   return files;
 }
 
+/** 按 UTF-16 码元排序，不受运行环境的区域设置影响。 @param {string} a @param {string} b @returns {number} */
+function byCodeUnit(a, b) {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
 /** 必须出现在摘要里的初始态页面（不含交互步）。 @returns {string[]} */
 export function caseIds() {
   return [
     ...SUITES.flatMap((suite) => htmlCases(join(corpus, suite), suite + '/')),
     ...htmlCases(regressionRoot, 'regression/'),
-  ].sort();
+  ].sort(byCodeUnit);
 }
 
 /**
@@ -91,27 +97,31 @@ export function validate(report, expected = caseIds()) {
     throw new Error('对照矩阵不完整');
   }
   if (!Array.isArray(report.pages)) throw new Error('缺少页面列表');
+  if (!expected.length) throw new Error('没有对照用例');
   const remaining = new Set(expected);
   const seen = new Set();
-  if (!remaining.size) throw new Error('没有对照用例');
   for (const page of report.pages) {
-    const { id, results } = page ?? {};
-    if (typeof id !== 'string' || !PAGE.test(id) || seen.has(id)
-        || !Array.isArray(results) || results.length !== variants.length) {
-      throw new Error('页面重复、未知或缺少组合：' + String(id));
-    }
-    seen.add(id);
-    const base = id.replace(/#step\d+$/, '');
+    validatePage(page, variants.length, seen);
+    const base = page.id.replace(/#step\d+$/, '');
     // 初始态页面必须在本次检出的语料里；交互步必须挂在已知页面上。
-    if (base === id ? !remaining.delete(id) : !expected.includes(base)) throw new Error('未知页面：' + id);
-    for (const counts of results) {
-      if (!counts || typeof counts !== 'object' || Array.isArray(counts)) throw new Error('组合无结果：' + id);
-      for (const [kind, n] of Object.entries(counts)) {
-        if (!kinds.has(kind) || !Number.isSafeInteger(n) || n < 1) throw new Error('差异计数无效：' + id);
-      }
-    }
+    const known = base === page.id ? remaining.delete(page.id) : expected.includes(base);
+    if (!known) throw new Error('未知页面：' + page.id);
   }
   if (remaining.size) throw new Error('对照漏跑了页面：' + [...remaining].slice(0, 5).join('、'));
+}
+
+/** @param {Page} page @param {number} width @param {Set<string>} seen @returns {void} */
+function validatePage(page, width, seen) {
+  const { id, results } = page ?? {};
+  if (typeof id !== 'string' || !PAGE.test(id) || seen.has(id) || !Array.isArray(results) || results.length !== width) {
+    throw new Error('页面重复、未知或缺少组合：' + String(id));
+  }
+  seen.add(id);
+  for (const counts of results) {
+    if (!counts || typeof counts !== 'object' || Array.isArray(counts)) throw new Error('组合无结果：' + id);
+    const valid = Object.entries(counts).every(([kind, n]) => kinds.has(kind) && Number.isSafeInteger(n) && n >= 1);
+    if (!valid) throw new Error('差异计数无效：' + id);
+  }
 }
 
 /**
@@ -131,6 +141,33 @@ export function checkBatch(report, batch) {
 }
 
 /**
+ * 把一条 L1 记录计入对应页面的对应组合。
+ * @param {Map<string, {id: string, results: (Counts|null)[]}>} pages @param {object} row @param {string[]} variants @param {string} dir
+ * @returns {void}
+ */
+function addRow(pages, row, variants, dir) {
+  const [, base, step] = /^(.*?)(?:-step([1-9]\d*))?$/.exec(String(row.variant));
+  const column = variants.indexOf(base);
+  const regression = row.group === 'regression';
+  const interaction = row.group === 'interaction';
+  const grouped = regression || interaction || String(row.id).startsWith(row.group + '/');
+  if (column < 0 || typeof row.id !== 'string' || !row.id.endsWith('.html') || interaction !== Boolean(step) || !grouped) {
+    throw new Error('无法识别的 L1 记录：' + JSON.stringify(row));
+  }
+  const id = (regression ? 'regression/' : '') + row.id + (step ? '#step' + step : '');
+  const page = pages.get(id) ?? { id, results: variants.map(() => null) };
+  pages.set(id, page);
+  if (page.results[column]) throw new Error('重复的 L1 记录：' + id + ' ' + row.variant);
+  // 每个组合开跑前会删掉旧 .diff，比对通过时不写。通过却留有 .diff 说明产物混入了旧结果。
+  const report = join(dir, regression ? 'engine-regression' : 'engine', row.id.slice(0, -5), row.variant + '.diff');
+  if (row.pass !== true && row.pass !== false) throw new Error('L1 记录缺少结论：' + id);
+  if (existsSync(report) === row.pass) {
+    throw new Error((row.pass ? '通过的组合留有差异报告：' : '缺少差异报告：') + report);
+  }
+  page.results[column] = row.pass ? {} : diffCounts(readFileSync(report, 'utf8'));
+}
+
+/**
  * 从对照输出目录生成摘要。目录结构见 crates/fl_engine/README.md。
  * @param {string} dir @param {string[]} [expected] @returns {Report}
  */
@@ -145,35 +182,12 @@ export function buildReport(dir, expected = caseIds()) {
   if (!Array.isArray(variants)) throw new Error('engine-checks.json 缺少组合列表');
   const pages = new Map();
   for (const row of checks.results) {
-    if (row?.level !== 'L1') continue;
-    const [, base, step] = /^(.*?)(?:-step([1-9]\d*))?$/.exec(String(row.variant));
-    const column = variants.indexOf(base);
-    const regression = row.group === 'regression';
-    const interaction = row.group === 'interaction';
-    if (column < 0 || typeof row.id !== 'string' || !row.id.endsWith('.html') || interaction !== Boolean(step)
-        || (!regression && !interaction && !row.id.startsWith(row.group + '/'))) {
-      throw new Error('无法识别的 L1 记录：' + JSON.stringify(row));
-    }
-    const id = (regression ? 'regression/' : '') + row.id + (step ? '#step' + step : '');
-    const page = pages.get(id) ?? { id, results: variants.map(() => null) };
-    pages.set(id, page);
-    if (page.results[column]) throw new Error('重复的 L1 记录：' + id + ' ' + row.variant);
-    // 每个组合开跑前会删掉旧 .diff，比对通过时不写。通过却留有 .diff 说明产物混入了旧结果。
-    const report = join(dir, regression ? 'engine-regression' : 'engine', row.id.slice(0, -5), row.variant + '.diff');
-    if (row.pass === true) {
-      if (existsSync(report)) throw new Error('通过的组合留有差异报告：' + report);
-      page.results[column] = {};
-    } else if (row.pass === false) {
-      if (!existsSync(report)) throw new Error('缺少差异报告：' + report);
-      page.results[column] = diffCounts(readFileSync(report, 'utf8'));
-    } else {
-      throw new Error('L1 记录缺少结论：' + id);
-    }
+    if (row?.level === 'L1') addRow(pages, row, variants, dir);
   }
   for (const page of pages.values()) {
     if (page.results.some((r) => !r)) throw new Error('页面缺少组合：' + page.id);
   }
-  const report = { variants, pages: [...pages.values()].sort((a, b) => (a.id < b.id ? -1 : 1)) };
+  const report = { variants, pages: [...pages.values()].sort((a, b) => byCodeUnit(a.id, b.id)) };
   validate(report, expected);
   checkBatch(report, JSON.parse(readFileSync(join(dir, 'engine-batch-report.json'), 'utf8')));
   if (Buffer.byteLength(JSON.stringify(report)) > MAX_REPORT_BYTES) throw new Error('差异摘要过大，超出作业输出容量');

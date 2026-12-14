@@ -50,6 +50,24 @@ function row(page, kind) {
   return '| `' + page.id + '` | ' + cells.join(' | ') + ' |';
 }
 
+/** @param {string[]} variants @param {string[]} rows @returns {string} */
+function table(variants, rows) {
+  return [
+    '每列对应一个组合，数字为差异条数；交互步以 `#stepN` 标在用例后。缺测页面保留至完整复测。',
+    ...variants.map((v, i) => (i + 1) + '. `' + v + '`'),
+    '',
+    '| 用例 | ' + variants.map((_, i) => '组合 ' + (i + 1)).join(' | ') + ' |',
+    '| --- |' + ' ---: |'.repeat(variants.length),
+    ...rows,
+  ].join('\n');
+}
+
+/** @param {number} clean 连续无差异的轮数，0 表示不记录 @returns {string} */
+function passed(clean) {
+  if (!clean) return '本轮相关用例的所有组合均已通过。';
+  return '本轮相关用例的所有组合均已通过（连续 ' + clean + ' 轮，满 ' + CLOSE_AFTER + ' 轮自动关闭）。\n<!-- fl-l1-clean ' + clean + ' -->';
+}
+
 /**
  * @param {string} key @param {string[]} variants @param {string[]} rows @param {{sha: string, id: string}} run
  * @param {number} clean 连续无差异的轮数，0 表示不记录
@@ -57,16 +75,7 @@ function row(page, kind) {
  */
 function body(key, variants, rows, run, clean = 0) {
   const url = 'https://github.com/' + repo;
-  const summary = rows.length ? [
-    '每列对应一个组合，数字为差异条数；交互步以 `#stepN` 标在用例后。缺测页面保留至完整复测。',
-    ...variants.map((v, i) => (i + 1) + '. `' + v + '`'),
-    '',
-    '| 用例 | ' + variants.map((_, i) => '组合 ' + (i + 1)).join(' | ') + ' |',
-    '| --- |' + ' ---: |'.repeat(variants.length),
-    ...rows,
-  ].join('\n') : clean
-    ? '本轮相关用例的所有组合均已通过（连续 ' + clean + ' 轮，满 ' + CLOSE_AFTER + ' 轮自动关闭）。\n<!-- fl-l1-clean ' + clean + ' -->'
-    : '本轮相关用例的所有组合均已通过。';
+  const summary = rows.length ? table(variants, rows) : passed(clean);
   const result = [
     key, 'Linux Chromium 与 fl-engine 的 L1 对照', '', summary, '',
     '[复现说明](' + url + '/blob/' + run.sha + '/docs/conformance.md) · [最近一次状态变化](' + url + '/actions/runs/' + run.id + ')',
@@ -119,33 +128,46 @@ function affectedRows(previous, pages, kind, width) {
   return rows;
 }
 
+/**
+ * 单个差异类型的写操作；无需写入时返回 undefined。
+ * @param {object|undefined} previous @param {string} kind @param {string} label @param {string[]} rows
+ * @param {Report} report @param {object} run @returns {Action|undefined}
+ */
+function planGroup(previous, kind, label, rows, report, run) {
+  const key = marker('all', kind);
+  const title = '[L1] ' + label + '差异（' + kind + '）';
+  if (!previous) {
+    return { method: 'POST', path: '/issues', payload: { title, body: body(key, report.variants, rows, run), labels: ['conformance'] },
+      note: '新建「' + title + '」，' + rows.length + ' 行' };
+  }
+  // 有差异时清零；无差异时在上一轮的连续计数上加一，达到 CLOSE_AFTER 才关单。
+  const clean = rows.length ? 0 : Number(CLEAN.exec(block(previous))?.[1] ?? 0) + 1;
+  const content = updatedBody(previous, body(key, report.variants, rows, run, clean));
+  let state = previous.state;
+  if (rows.length) state = 'open';
+  else if (clean >= CLOSE_AFTER) state = 'closed';
+  if (!content && previous.state === state) return undefined;
+  const patch = content ? { body: content } : {};
+  let what = '更新正文';
+  if (previous.state !== state) {
+    patch.state = state;
+    patch.state_reason = rows.length ? 'reopened' : 'completed';
+    what = rows.length ? '重开' : '关闭';
+  }
+  const detail = rows.length ? rows.length + ' 行' : '连续无差异 ' + clean + ' 轮';
+  return { method: 'PATCH', path: '/issues/' + previous.number, payload: patch,
+    note: what + ' #' + previous.number + '「' + title + '」，' + detail };
+}
+
 /** @param {Action[]} plan @param {object[]} issues @param {Map<string, object>} pages @param {Report} report @param {object} run @returns {void} */
 function planGroups(plan, issues, pages, report, run) {
   for (const [kind, label] of kinds) {
-    const key = marker('all', kind);
-    const previous = owned(issues, key);
+    const previous = owned(issues, marker('all', kind));
     if (previous?.state_reason === 'not_planned' || previous?.locked) continue;
     const rows = affectedRows(previous, pages, kind, report.variants.length);
     if (!rows.length && (!previous || previous.state === 'closed')) continue;
-    const title = '[L1] ' + label + '差异（' + kind + '）';
-    if (!previous) {
-      plan.push({ method: 'POST', path: '/issues', payload: { title, body: body(key, report.variants, rows, run), labels: ['conformance'] },
-        note: '新建「' + title + '」，' + rows.length + ' 行' });
-      continue;
-    }
-    // 有差异时清零；无差异时在上一轮的连续计数上加一，达到 CLOSE_AFTER 才关单。
-    const clean = rows.length ? 0 : Number(CLEAN.exec(block(previous))?.[1] ?? 0) + 1;
-    const content = updatedBody(previous, body(key, report.variants, rows, run, clean));
-    const state = rows.length ? 'open' : clean >= CLOSE_AFTER ? 'closed' : previous.state;
-    if (!content && previous.state === state) continue;
-    const patch = content ? { body: content } : {};
-    if (previous.state !== state) {
-      patch.state = state;
-      patch.state_reason = rows.length ? 'reopened' : 'completed';
-    }
-    const what = previous.state === state ? '更新正文' : state === 'open' ? '重开' : '关闭';
-    plan.push({ method: 'PATCH', path: '/issues/' + previous.number, payload: patch,
-      note: what + ' #' + previous.number + '「' + title + '」，' + (rows.length ? rows.length + ' 行' : '连续无差异 ' + clean + ' 轮') });
+    const action = planGroup(previous, kind, label, rows, report, run);
+    if (action) plan.push(action);
   }
 }
 
@@ -160,6 +182,7 @@ export async function sync(api, report, run, { dryRun = false } = {}) {
   const pages = new Map(report.pages.map((p) => [p.id, p]));
   /** @type {Action[]} */
   const plan = [];
+  // 逐张顺序读取：人工单只有几张，且不并发请求 GitHub。
   for (const [id, number] of existing) {
     if (!pages.has(id)) continue;
     const issue = await api.get('/issues/' + number);
@@ -168,6 +191,7 @@ export async function sync(api, report, run, { dryRun = false } = {}) {
   }
   planGroups(plan, issues, pages, report, run);
   if (plan.length > MAX_WRITES) throw new Error('本轮计划写入 ' + plan.length + ' 次，超过上限 ' + MAX_WRITES + '，停止同步');
+  // 写入必须串行，write 内部按间隔限速并在每次写前确认主线提交。
   if (!dryRun) for (const a of plan) await api.write(a.method, a.path, a.payload);
   return plan;
 }
@@ -184,7 +208,7 @@ export function github(env, send = fetch, { dryRun = false, sleep = (ms) => new 
   }
   let last = 0;
   /** @param {string} path @param {string} method @param {object} [payload] @returns {Promise<any>} */
-  async function request(path, method = 'GET', payload) {
+  async function request(path, method, payload) {
     const headers = { Accept: 'application/vnd.github+json', 'Content-Type': 'application/json',
       'X-GitHub-Api-Version': '2022-11-28' };
     if (env.GITHUB_TOKEN) headers.Authorization = 'Bearer ' + env.GITHUB_TOKEN;
@@ -196,12 +220,12 @@ export function github(env, send = fetch, { dryRun = false, sleep = (ms) => new 
   }
   return {
     /** @param {string} path @returns {Promise<any>} */
-    get: (path) => request(path),
+    get: (path) => request(path, 'GET'),
     /** @param {string} path @returns {Promise<object[]>} */
     async list(path) {
       const result = [];
       for (let page = 1; ; page++) {
-        const items = await request(path + (path.includes('?') ? '&' : '?') + 'per_page=100&page=' + page);
+        const items = await request(path + (path.includes('?') ? '&' : '?') + 'per_page=100&page=' + page, 'GET');
         if (!Array.isArray(items)) throw new Error('GitHub 分页响应无效');
         result.push(...items);
         if (items.length < 100) return result;
@@ -212,7 +236,7 @@ export function github(env, send = fetch, { dryRun = false, sleep = (ms) => new 
       if (dryRun) throw new Error('演练模式不写入');
       const wait = last + WRITE_INTERVAL_MS - Date.now();
       if (wait > 0) await sleep(wait);
-      const head = await request('/git/ref/heads/main');
+      const head = await request('/git/ref/heads/main', 'GET');
       if (head.object.sha !== env.GITHUB_SHA) throw new Error('主线已更新，停止同步旧结果');
       const result = await request(path, method, payload);
       last = Date.now();
