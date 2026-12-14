@@ -757,7 +757,8 @@ fn compute_level(sx: f32, sy: f32) -> f32 {
     if scale >= 1. || scale <= 0. || !scale.is_finite() {
         return -1.;
     }
-    let level = (-libm::log2f(scale) - 0.5).max(0.);
+    // SkScalarLog2 是 C 库 log2f：用与参考端 glibc 2.43 逐位相同的移植。
+    let level = (-fl_blur::glibc_mathf::log2f(scale) - 0.5).max(0.);
     if level.is_finite() {
         level
     } else {

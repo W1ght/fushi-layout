@@ -106,8 +106,8 @@ pub(crate) mod decoration;
 pub(crate) mod emphasis_style;
 #[path = "generated.rs"]
 pub(crate) mod generated;
-#[path = "glibc_mathf.rs"]
-pub(crate) mod glibc_mathf;
+// 复现 Chrome / Skia 运算的 glibc 单精度函数，全仓共用 fl_blur 里的一份。
+pub(crate) use fl_blur::glibc_mathf;
 #[path = "hyphenate_style.rs"]
 pub(crate) mod hyphenate_style;
 #[path = "paint_color.rs"]

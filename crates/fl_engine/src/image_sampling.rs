@@ -152,7 +152,8 @@ fn skia_nearest_level(src: [u32; 2], dst: [u32; 2]) -> u32 {
     if !(scale.is_finite() && scale > 0. && scale < 1.) {
         return 0;
     }
-    let level = (-libm::log2f(scale) - 0.5).max(0.);
+    // SkScalarLog2 是 C 库 log2f：用与参考端 glibc 2.43 逐位相同的移植。
+    let level = (-fl_blur::glibc_mathf::log2f(scale) - 0.5).max(0.);
     if !(level.is_finite() && level > 0.) {
         return 0;
     }

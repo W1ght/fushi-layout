@@ -12,6 +12,9 @@ publish = false
 [dependencies]
 # 参数推导里的 floor / ceil / round / sqrt / exp 用纯 Rust 的 libm（no_std 可用，全平台同一份实现）。
 libm = "0.2.16"
+# glibc 2.43 用 CORE-MATH 正确舍入实现的单精度函数（atan2f / acosf / cbrtf），与之逐位相同；
+# 仓库根 [patch.crates-io] 指向内置副本。
+pxfm = "0.1.30"
 
 [lints]
 workspace = true

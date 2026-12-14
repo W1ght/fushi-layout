@@ -9,6 +9,7 @@
 //! https://github.com/google/skia/blob/main/src/shaders/gradients/SkGradientBaseShader.cpp
 //! https://github.com/google/skia/blob/main/src/opts/SkRasterPipeline_opts.h
 use super::color::{HueMethod, Space};
+use fl_blur::pipeline::{mad, nmad};
 
 /// Skia `SkGradient::Interpolation::ColorSpace`。Blink 把 xyz 系映射为 srgb-linear，
 /// 旧式 sRGB 映射为 Destination（直接在目标空间里按预乘插值）。
@@ -160,35 +161,36 @@ impl Tf {
         }
     }
 
-    /// 光栅管线的 `parametric` 级：保留符号，幂函数用近似 pow。
+    /// 光栅管线的 `parametric` 级（`strip_sign` / `apply_sign` 按位处理符号），幂函数用近似 pow。
     fn apply(&self, v: f32) -> f32 {
-        let sign = v.is_sign_negative();
-        let x = v.abs();
+        let sign = v.to_bits() & 0x8000_0000;
+        let x = f32::from_bits(v.to_bits() ^ sign);
         let r = if x <= self.d {
-            libm::fmaf(self.c, x, self.f)
+            mad(self.c, x, self.f)
         } else {
-            approx_powf(libm::fmaf(self.a, x, self.b), self.g) + self.e
+            approx_powf(mad(self.a, x, self.b), self.g) + self.e
         };
-        if sign {
-            -r
-        } else {
-            r
-        }
+        f32::from_bits(sign | r.to_bits())
     }
 }
 
+// 光栅流水线的近似 log2 / pow2（`SkRasterPipeline_opts.h`），`nmad` 按全仓统一的指令集档位。
+#[allow(clippy::excessive_precision)]
 fn approx_log2(x: f32) -> f32 {
     let bits = x.to_bits();
     let e = bits as f32 * (1.0 / (1u32 << 23) as f32);
     let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f00_0000);
-    e - 124.225_52 - 1.498_030_3 * m - 1.725_88 / (0.352_088_7 + m)
+    nmad(m, 1.498030302, e - 124.225514990) - 1.725879990 / (0.3520887068 + m)
 }
 
+#[allow(clippy::excessive_precision)]
 fn approx_pow2(x: f32) -> f32 {
+    const INFINITY_BITS: f32 = 0x7f80_0000 as f32;
     let f = x - libm::floorf(x);
-    let approx =
-        (x + 121.274_055 - 1.490_129_1 * f + 27.728_024 / (4.842_525_5 - f)) * (1u32 << 23) as f32;
-    let approx = approx.clamp(0., 0x7f80_0000 as f32);
+    let mut approx = nmad(f, 1.490129070, x + 121.274057500);
+    approx += 27.728023300 / (4.84252568 - f);
+    approx *= (1u32 << 23) as f32;
+    approx = approx.max(0.).min(INFINITY_BITS);
     f32::from_bits(approx.round_ties_even() as u32)
 }
 
@@ -290,10 +292,8 @@ impl Xform {
             v = v.map(|x| tf.apply(x));
         }
         if let Some(m) = &self.gamut {
-            // matrix_3x3 级：r*m00 + g*m01 + b*m02，逐项融合乘加。
-            v = std::array::from_fn(|i| {
-                libm::fmaf(m[i][2], v[2], libm::fmaf(m[i][1], v[1], m[i][0] * v[0]))
-            });
+            // matrix_3x3 级：`mad(r, m0, mad(g, m3, b * m6))`，最内层是 b 项。
+            v = std::array::from_fn(|i| mad(v[0], m[i][0], mad(v[1], m[i][1], v[2] * m[i][2])));
         }
         if let Some(tf) = &self.encode {
             v = v.map(|x| tf.apply(x));
@@ -346,7 +346,8 @@ fn xyzd50_to_lab(xyz: [f32; 3]) -> [f32; 3] {
     let f: [f32; 3] = std::array::from_fn(|i| {
         let v = xyz[i] / D50[i];
         if v > E {
-            libm::cbrtf(v)
+            // SkGradientBaseShader 在 CPU 上调 C 库的 cbrtf。
+            fl_blur::glibc_mathf::cbrtf(v)
         } else {
             (K * v + 16.) / 116.
         }
@@ -360,7 +361,8 @@ fn xyzd50_to_lab(xyz: [f32; 3]) -> [f32; 3] {
 
 /// 色相放在首位（HCL），与 Skia 的极坐标布局一致。
 fn lab_to_hcl(lab: [f32; 3], limit: f32, powerless: &mut bool) -> [f32; 3] {
-    let hue = libm::atan2f(lab[2], lab[1]).to_degrees();
+    // SkGradientBaseShader 在 CPU 上调 C 库的 atan2f，再乘 180/π（`sk_float_radians_to_degrees`）。
+    let hue = fl_blur::glibc_mathf::atan2f(lab[2], lab[1]) * (180. / std::f32::consts::PI);
     let chroma = libm::sqrtf(lab[1] * lab[1] + lab[2] * lab[2]);
     if chroma <= limit {
         *powerless = true;
@@ -369,9 +371,10 @@ fn lab_to_hcl(lab: [f32; 3], limit: f32, powerless: &mut bool) -> [f32; 3] {
 }
 
 fn lin_srgb_to_oklab([r, g, b]: [f32; 3]) -> [f32; 3] {
-    let l = libm::cbrtf(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b);
-    let m = libm::cbrtf(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b);
-    let s = libm::cbrtf(0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b);
+    let cbrtf = fl_blur::glibc_mathf::cbrtf;
+    let l = cbrtf(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b);
+    let m = cbrtf(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b);
+    let s = cbrtf(0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b);
     [
         0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
         1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
@@ -427,9 +430,34 @@ fn css_oklab_to_linear_srgb([l, a, b]: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// 光栅流水线的 `sin5q_`：sin(x·2π) 在 [-1/4, 1/4] 上的 5 次多项式。
+#[allow(clippy::excessive_precision)]
+fn sin5q(x: f32) -> f32 {
+    const A: f32 = 6.28230858;
+    const B: f32 = -41.1693687;
+    const C: f32 = 74.4388885;
+    let x2 = x * x;
+    x * mad(mad(x2, C, B), x2, A)
+}
+
+/// 光栅流水线的 `sin_`（不是 C 库 sinf）。
+fn rp_sin(x: f32) -> f32 {
+    let one_over_pi2 = 1. / (2. * std::f32::consts::PI);
+    let x = mad(x, -one_over_pi2, 0.25);
+    sin5q(0.25 - (x - libm::floorf(x + 0.5)).abs())
+}
+
+/// 光栅流水线的 `cos_`。
+fn rp_cos(x: f32) -> f32 {
+    let one_over_pi2 = 1. / (2. * std::f32::consts::PI);
+    let x = x * one_over_pi2;
+    sin5q(0.25 - (x - libm::floorf(x + 0.5)).abs())
+}
+
+/// `css_hcl_to_lab` 级：色相乘 π/180 后用流水线自带的近似 sin / cos。
 fn css_hcl_to_lab([h, c, l]: [f32; 3]) -> [f32; 3] {
     let rad = h * (std::f32::consts::PI / 180.);
-    [l, c * libm::cosf(rad), c * libm::sinf(rad)]
+    [l, c * rp_cos(rad), c * rp_sin(rad)]
 }
 
 fn css_hsl_to_srgb([h, s, l]: [f32; 3]) -> [f32; 3] {
@@ -716,14 +744,15 @@ impl Shader {
                 (table.factors[idx], table.biases[idx])
             }
         };
-        let c: [f32; 4] = std::array::from_fn(|i| libm::fmaf(t, f[i], b[i]));
+        let c: [f32; 4] = std::array::from_fn(|i| mad(t, f[i], b[i]));
         if self.space == SkSpace::Destination {
             return c;
         }
         // 去预乘（极坐标空间跳过色相）、换回 sRGB、再预乘。
         let polar = self.space.polar();
         let a = c[3];
-        let inv = if (1. / a).is_finite() { 1. / a } else { 0. };
+        // `unpremul` / `unpremul_polar`：`1/a < inf` 时取倒数，否则 0。
+        let inv = if 1. / a < f32::INFINITY { 1. / a } else { 0. };
         let un = [
             if polar { c[0] } else { c[0] * inv },
             c[1] * inv,
@@ -741,7 +770,7 @@ pub(crate) fn store(c: [f32; 4], noise: f32, coverage: f32) -> [u8; 4] {
     let rate = 1. / 255.;
     let mut out = [0u8; 4];
     for i in 0..3 {
-        let v = libm::fmaf(noise, rate, c[i]).max(0.).min(a);
+        let v = mad(noise, rate, c[i]).min(a).max(0.);
         out[i] = ((v * coverage).clamp(0., 1.) * 255.).round_ties_even() as u8;
     }
     out[3] = ((a * coverage).clamp(0., 1.) * 255.).round_ties_even() as u8;

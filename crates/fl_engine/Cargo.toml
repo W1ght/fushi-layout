@@ -36,8 +36,6 @@ fl_blur = { path = "../fl_blur" }
 fl_aaa = { path = "../fl_aaa" }
 # 超越函数用纯 Rust 实现，不走平台 libm（glibc / MSVC CRT / Apple libm 末位可能不同），保证跨平台逐字节一致。
 libm = "0.2.16"
-# 正确舍入的单精度 atan2f，与参考端 glibc 2.43（CORE-MATH）逐位相同；仓库根 [patch.crates-io] 指向内置副本。
-pxfm = "0.1.30"
 html5ever.workspace = true
 icu_properties.workspace = true
 icu_segmenter.workspace = true
