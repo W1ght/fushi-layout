@@ -350,7 +350,7 @@
     },
     "japanese/horizontal": {
       "pass": 12,
-      "total": 12
+      "total": 18
     },
     "japanese/kinsoku": {
       "pass": 12,
@@ -368,13 +368,21 @@
       "pass": 9,
       "total": 9
     },
+    "japanese/text-wrap-balance": {
+      "pass": 0,
+      "total": 6
+    },
+    "japanese/text-wrap-pretty": {
+      "pass": 0,
+      "total": 6
+    },
     "japanese/vertical": {
       "pass": 9,
-      "total": 9
+      "total": 18
     },
     "japanese/vertical-ruby": {
       "pass": 9,
-      "total": 9
+      "total": 12
     },
     "khmer/dictionary-line-break": {
       "pass": 6,
@@ -406,7 +414,7 @@
     },
     "latin/line-break": {
       "pass": 12,
-      "total": 12
+      "total": 18
     },
     "latin/text-align-justify": {
       "pass": 6,
@@ -418,6 +426,14 @@
     },
     "latin/text-transform": {
       "pass": 6,
+      "total": 6
+    },
+    "latin/text-wrap-balance": {
+      "pass": 0,
+      "total": 6
+    },
+    "latin/text-wrap-pretty": {
+      "pass": 0,
       "total": 6
     },
     "mongolian/joining": {

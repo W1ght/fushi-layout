@@ -53,6 +53,8 @@ mod ruby_overhang;
 mod table_layout;
 #[path = "table_paint.rs"]
 mod table_paint;
+#[path = "text_wrap.rs"]
+mod text_wrap;
 use crate::style::FloatSide;
 use crate::style::{
     AlignItems, BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens,
@@ -65,6 +67,7 @@ use crate::text::{
     floor_layout_unit, is_vertical_upright, line_break_opportunities_with_white_space,
     pick_font_for_cluster, segment_graphemes, shape_run, snap_layout_unit, ShapeOptions,
 };
+use text_wrap::BreakProbe;
 
 /// 不参与正文排版的标签集合。
 fn is_skip_text_tag(tag: &str) -> bool {
@@ -271,6 +274,10 @@ struct LayoutContext<'a> {
     /// 没有内边距与边框，此时首行只能借用前一兄弟留下的空白，父盒起始内边距与祖先外边距
     /// 都已被前一兄弟占据。
     anonymous_after_sibling: bool,
+    /// 即将排版的匿名块被前方浮动收窄时，收窄前的内容区宽度（块排版设置，行内排版开始时
+    /// 取走）。Blink 此时有不止一个布局机会：`text-wrap: balance` 不做二分平衡，打分断行的
+    /// 惩罚参数取未收窄的默认行宽（`LineWidths::Default()`）。
+    inline_float_band: Option<f64>,
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     display_items: PaintRuns,
     tracks: column_layout::Tracks,
@@ -525,6 +532,7 @@ pub(crate) fn layout_scene(
         vertical_annotation_space: 0.0,
         vertical_annotation_end: 0.0,
         anonymous_after_sibling: false,
+        inline_float_band: None,
         text_clusters: BTreeMap::new(),
         display_items: PaintRuns::default(),
         tracks: column_layout::Tracks {
@@ -1921,6 +1929,8 @@ impl<'a> LayoutContext<'a> {
                 FlowEntry::Anonymous(nodes) => {
                     let marker = pending_marker.take();
                     let (_, left, right) = floats.band(cursor + strut.value(), content_width, 0.);
+                    self.inline_float_band =
+                        (left > 0. || right < content_width).then_some(content_width);
                     let r = self.layout_anonymous_block_with_marker(
                         container_id,
                         &nodes,
@@ -1929,6 +1939,8 @@ impl<'a> LayoutContext<'a> {
                         (right - left).max(0.),
                         marker,
                     );
+                    // 没有走到行内排版（例如只剩折叠空白）时也不能留给后续的行内内容。
+                    self.inline_float_band = None;
                     (r, start_guess, nodes)
                 }
             };
@@ -4377,6 +4389,7 @@ impl<'a> LayoutContext<'a> {
     ) -> InlineResult {
         // 只属于这一层行内内容；须在原子行内盒等嵌套排版之前取走。
         let anonymous_after_sibling = std::mem::take(&mut self.anonymous_after_sibling);
+        let float_band = self.inline_float_band.take();
         let container_style = self.style(container_id).clone();
         let mut items: Vec<InlineItem> = Vec::new();
         let mut logical_buf = String::new();
@@ -4449,12 +4462,14 @@ impl<'a> LayoutContext<'a> {
         }
 
         self.measure_atomics(&items, max_width);
-        let lines = self.break_ruby_lines(
+        let lines = self.wrap_inline_lines(
             container_id,
             &mut items,
             &logical_buf,
             max_width,
+            false,
             &mut collapsed,
+            float_band,
         );
 
         // 1. 逐行求行盒高度与基线。
@@ -5464,14 +5479,16 @@ impl<'a> LayoutContext<'a> {
         let leading = line_height - font_box_width;
         let left_half_leading = leading - (leading / 2.0).floor();
 
-        let lines = self.compute_line_breaks(
+        // 竖排与横排共用同一套断行：贪心断行、Blink `HandleRuby` 的 ruby 柱跨行拆分与
+        // `text-wrap-style` 重排。竖排没有折叠空白标记。
+        let lines = self.wrap_inline_lines(
             container_id,
-            &items,
+            &mut items,
             &logical_buf,
-            &container_style,
             max_height,
             true,
-            false,
+            &mut [],
+            None,
         );
         let col_count = lines.len();
         let is_lr = writing_mode == WritingMode::VerticalLr;
@@ -5676,6 +5693,38 @@ impl<'a> LayoutContext<'a> {
         vertical: bool,
         for_min_content: bool,
     ) -> Vec<LineInfo> {
+        self.compute_line_breaks_ext(
+            container_id,
+            items,
+            logical_buf,
+            container_style,
+            max_inline_size,
+            max_inline_size,
+            vertical,
+            for_min_content,
+            None,
+        )
+    }
+
+    /// [`Self::compute_line_breaks`] 的完整形式。
+    ///
+    /// - `indent_base`：解析 `text-indent` 百分比的行内尺寸。`text-wrap: balance` 以缩窄后的
+    ///   可用宽度断行时（Blink `OverrideAvailableWidth`），缩进仍相对原可用宽度；
+    /// - `probe`：记下贪心断行经过的全部断行机会与溢出行，供打分断行与二分平衡使用
+    ///   （见 `text_wrap.rs`）。
+    #[allow(clippy::too_many_arguments)]
+    fn compute_line_breaks_ext(
+        &self,
+        container_id: NodeId,
+        items: &[InlineItem],
+        logical_buf: &str,
+        container_style: &ComputedStyle,
+        max_inline_size: f64,
+        indent_base: f64,
+        vertical: bool,
+        for_min_content: bool,
+        mut probe: Option<&mut BreakProbe>,
+    ) -> Vec<LineInfo> {
         let lang = self.dom.effective_lang(container_id);
         // CSS Text 的 word-break 适用于行内内容。保留整个段落的字符上下文，每种用到的取值
         // 各求一份整段断点底稿（逐元素过滤之前，容器取值排第一），再按各行内元素的样式
@@ -5732,6 +5781,19 @@ impl<'a> LayoutContext<'a> {
                 return None;
             }
             Some(point.owner)
+        };
+        // Blink `AppendCandidates` 对每个词列出全部断字点，不套用 `ShouldHyphenate` 的段末词规则。
+        let hyphen_candidate = |idx: usize| -> Option<NodeId> {
+            if idx + 1 >= items.len() {
+                return None;
+            }
+            if items[idx].is_soft_hyphen() {
+                let owner = items[idx].owner_elem;
+                return (self.style(owner).hyphens != Hyphens::None).then_some(owner);
+            }
+            hyphen_points
+                .get(&items[idx].buf_end)
+                .map(|point| point.owner)
         };
 
         let mut lines: Vec<LineInfo> = Vec::new();
@@ -5824,7 +5886,11 @@ impl<'a> LayoutContext<'a> {
                 }
             }
 
-            let indent = line_indent(container_style, max_inline_size, lines.is_empty());
+            // 本行起点之后记下的断行机会来自上一行越界后的试探，按本行的行首状态重新求。
+            if let Some(probe) = probe.as_deref_mut() {
+                probe.candidates.retain(|&offset, _| offset <= line_start);
+            }
+            let indent = line_indent(container_style, indent_base, lines.is_empty());
             let max_inline_size = (max_inline_size - indent).max(0.);
             let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
             let mut best: Option<(usize, Option<NodeId>)> = None;
@@ -5858,6 +5924,12 @@ impl<'a> LayoutContext<'a> {
                     || atomic_break(&items[idx], &items[next_idx])
                     || (!defer_to_hyphen && soft_break_after(idx))
                     || hyphen.is_some();
+                if let Some(probe) = probe.as_deref_mut() {
+                    let candidate_hyphen = hyphen.or_else(|| hyphen_candidate(idx));
+                    if !forced && (is_break_after || candidate_hyphen.is_some()) {
+                        probe.candidates.insert(next_idx, candidate_hyphen);
+                    }
+                }
                 if is_break_after {
                     let mut fit_end =
                         hang_trailing_white_space(items, logical_buf, line_start, next_idx);
@@ -5910,6 +5982,11 @@ impl<'a> LayoutContext<'a> {
             let (end, hyphen_owner) = match best {
                 Some(b) => b,
                 None => {
+                    // Blink `HandleOverflow` 让本行溢出或以词内断行重试，二者都关闭打分断行与
+                    // 二分平衡（`disable_score_line_break_` / `disable_bisect_line_break_`）。
+                    if let Some(probe) = probe.as_deref_mut() {
+                        probe.overflow_starts.insert(line_start);
+                    }
                     // 第一个合法断点就超宽：`overflow-wrap: break-word / anywhere` 时在词内
                     // 按字素簇截断，否则整个不可断词放进本行（溢出）。
                     let allow_midword = match container_style.overflow_wrap {
@@ -6833,18 +6910,34 @@ impl<'a> LayoutContext<'a> {
     /// 对齐 Blink `LineBreaker::HandleRuby` 与 `HandleOverflow` 对 ruby 柱的重试：先按完整列
     /// 试排，再逐行检查被推到下一行行首、或在行首仍放不下的 ruby 柱。非整块（见
     /// [`RubySubLine::is_monolithic`]）的列在基文与注音两条子行里分别截断：前半列排入当前行并
-    /// 结束该行，后半列成为下一行行首的新列，可以再次拆分。只在横排、基文与注音都是纯文本时拆分。
+    /// 结束该行，后半列成为下一行行首的新列，可以再次拆分。只在基文与注音都是纯文本时拆分。
+    ///
+    /// 横排与竖排共用：`vertical` 时按竖排前进量测量行内尺寸与基文、注音子行。`indent_base`
+    /// 是解析 `text-indent` 百分比的原可用宽度（`text-wrap: balance` 缩窄 `width` 时不变）。
+    #[allow(clippy::too_many_arguments)]
     fn break_ruby_lines(
         &self,
         container: NodeId,
         items: &mut Vec<InlineItem>,
         text: &str,
         width: f64,
+        indent_base: f64,
+        vertical: bool,
         collapsed: &mut [CollapsedMark],
     ) -> Vec<LineInfo> {
         let style = self.style(container);
         let layout = |items: &[InlineItem]| {
-            self.compute_line_breaks(container, items, text, style, width, false, false)
+            self.compute_line_breaks_ext(
+                container,
+                items,
+                text,
+                style,
+                width,
+                indent_base,
+                vertical,
+                false,
+                None,
+            )
         };
         let mut lines = layout(items);
         if !width.is_finite() {
@@ -6856,18 +6949,25 @@ impl<'a> LayoutContext<'a> {
             let line = lines[i].range.clone();
             // Blink `AvailableWidthToFit()`：可用宽度另加 1 个 LayoutUnit 的容差。
             let available =
-                (width - line_indent(style, width, line.start == 0)).max(0.0) + 1.0 / 64.0;
+                (width - line_indent(style, indent_base, line.start == 0)).max(0.0) + 1.0 / 64.0;
             let mut split: Option<(usize, InlineItem, InlineItem)> = None;
             // 行首 ruby 柱：自身比整行宽，或其后不可断开的内容使本行溢出。
             if is_ruby(&items[line.start]) {
                 let end = trim_trailing_spaces(items, line.start, line.end);
                 let used = self.measure_line_inline_size(
                     &items[line.start..end],
-                    false,
+                    vertical,
                     ParagraphContext::around(items, line.start, end),
                 );
                 split = self
-                    .split_ruby_column(&items[line.start], available, 0.0, used > available, true)
+                    .split_ruby_column(
+                        &items[line.start],
+                        available,
+                        0.0,
+                        used > available,
+                        true,
+                        vertical,
+                    )
                     .map(|(left, right)| (line.start, left, right));
             }
             // 行末：下一行以 ruby 柱开头，且本行不是因强制断行或在 ruby 柱内断开而结束。
@@ -6883,16 +6983,23 @@ impl<'a> LayoutContext<'a> {
                 let remaining = available
                     - self.measure_line_inline_size(
                         &items[line.clone()],
-                        false,
+                        vertical,
                         ParagraphContext::around(items, line.start, line.end),
                     );
                 if remaining > 0.0 {
                     let pair = [items[line.end - 1].clone(), items[line.end].clone()];
                     let start_overhang = self
-                        .measure_ruby_column(&pair, 1, false, &[])
+                        .measure_ruby_column(&pair, 1, vertical, &[])
                         .start_overhang;
                     split = self
-                        .split_ruby_column(&items[line.end], remaining, start_overhang, true, false)
+                        .split_ruby_column(
+                            &items[line.end],
+                            remaining,
+                            start_overhang,
+                            true,
+                            false,
+                            vertical,
+                        )
                         .map(|(left, right)| (line.end, left, right));
                 }
             }
@@ -6920,7 +7027,9 @@ impl<'a> LayoutContext<'a> {
     /// - `start_overhang`：该列可探入前方文字的量，整列放得下时才计入；
     /// - `pushed`：整列放得下时，其后不可断开的内容仍使本行溢出（Blink 回退到该列并以
     ///   `retry_size` 重试）；
-    /// - `first_on_line`：该列是行内首项，重试也缩不短时不能再向前回退，接受拆分结果。
+    /// - `first_on_line`：该列是行内首项，重试也缩不短时不能再向前回退，接受拆分结果；
+    /// - `vertical`：竖排时基文与注音子行按竖排前进量整形（Blink 断行器只看行内尺寸，与书写
+    ///   方向无关）。
     fn split_ruby_column(
         &self,
         item: &InlineItem,
@@ -6928,6 +7037,7 @@ impl<'a> LayoutContext<'a> {
         start_overhang: f64,
         pushed: bool,
         first_on_line: bool,
+        vertical: bool,
     ) -> Option<(InlineItem, InlineItem)> {
         let InlinePayload::RubyColumn {
             ruby_elem,
@@ -6953,10 +7063,10 @@ impl<'a> LayoutContext<'a> {
         if matches!(ruby_style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
             return None;
         }
-        let base = self.ruby_sub_line(base_items, *ruby_elem, 0);
+        let base = self.ruby_sub_line(base_items, *ruby_elem, 0, vertical);
         // 注音子行以 `WhitespaceState::kLeading` 开始：行首空格折叠，不占宽度、不作断点。
         let lead = rt_items.iter().take_while(|it| it.is_space()).count();
-        let ann = self.ruby_sub_line(rt_items, *rt_elem, lead);
+        let ann = self.ruby_sub_line(rt_items, *rt_elem, lead, vertical);
         if base.is_monolithic(&ann) {
             return None;
         }
@@ -7049,9 +7159,15 @@ impl<'a> LayoutContext<'a> {
 
     /// 以 max-content 方式整形 ruby 基文或注音子行（Blink `CreateSubLineInfo`），记录各项前进宽度、
     /// 字形数与按该元素样式求得的断行机会。`lead` 之前的项是已折叠的行首空格。
-    fn ruby_sub_line(&self, items: &[InlineItem], elem: NodeId, lead: usize) -> RubySubLine {
+    fn ruby_sub_line(
+        &self,
+        items: &[InlineItem],
+        elem: NodeId,
+        lead: usize,
+        vertical: bool,
+    ) -> RubySubLine {
         let style = self.style(elem);
-        let run = self.shape_ruby_run(&items[lead..], false);
+        let run = self.shape_ruby_run(&items[lead..], vertical);
         let mut text = String::new();
         let mut ends = Vec::with_capacity(items.len() - lead);
         for it in &items[lead..] {
@@ -9782,6 +9898,32 @@ impl<'a> LayoutContext<'a> {
             );
             let rt_x = snap_layout_unit(rt_x);
             let rt_w = snap_layout_unit(rt_w);
+            let rt_y0 = snap_layout_unit(col_start_y);
+            let rt_y1 = snap_layout_unit(col_start_y + m.col_size);
+            // 与横排相同：在 ruby 柱内断开时，注音断点处的空格在前列列尾与后列列首各有一个
+            // 零高光标矩形。
+            for (boundary, y) in [(rt_items.first(), rt_y0), (rt_items.last(), rt_y1)] {
+                if let Some(InlineItem {
+                    payload:
+                        InlinePayload::Text {
+                            text_node_id,
+                            cluster_idx,
+                            is_space: true,
+                            ..
+                        },
+                    ..
+                }) = boundary
+                {
+                    if let Some(tc) = self.text_clusters.get_mut(text_node_id) {
+                        tc.rects[*cluster_idx].push(Rect {
+                            x: rt_x,
+                            y,
+                            width: rt_w,
+                            height: 0.0,
+                        });
+                    }
+                }
+            }
             self.place_ruby_run(
                 visible_ruby_text(rt_items),
                 &m.rt,
@@ -9790,11 +9932,13 @@ impl<'a> LayoutContext<'a> {
                 true,
                 inline_elem_bounds,
             );
-            self.box_rects.insert(
+            // 拆成多列的 `<rt>` 跨列合并包围盒（`getBoundingClientRect`），未拆分时即本列矩形。
+            record_inline_bound(
+                inline_elem_bounds,
                 *rt_id,
                 Rect {
                     x: rt_x,
-                    y: snap_layout_unit(col_start_y),
+                    y: rt_y0,
                     width: rt_w,
                     height: snap_layout_unit(m.col_size),
                 },

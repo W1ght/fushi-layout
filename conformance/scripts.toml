@@ -40,6 +40,8 @@ features = [
   "text-decoration",     # 下划线 / 删除线 / text-underline-position
   "letter-word-spacing",
   "text-align-justify",
+  "text-wrap-balance",   # text-wrap: balance（Blink 打分断行 / 二分平衡宽度）
+  "text-wrap-pretty",    # text-wrap: pretty（段末至多 4 行的打分断行）
 ]
 owners = []
 
@@ -85,6 +87,8 @@ features = [
   "tate-chu-yoko",       # 纵中横 text-combine-upright
   "emphasis-marks",      # 着重号 text-emphasis
   "font-fallback",
+  "text-wrap-balance",   # text-wrap: balance（含 ruby 时走二分平衡宽度）
+  "text-wrap-pretty",    # text-wrap: pretty
 ]
 owners = []
 

@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="text-wrap-balance,text-wrap-pretty">
+<title>Latin text-wrap smoke</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+p { width: 17em; }
+.b { text-wrap: balance; }
+.p { text-wrap: pretty; }
+</style>
+</head>
+<body>
+<p class="b">A heading that wraps onto two lines should share its words evenly between them.</p>
+<p class="p">Pretty wrapping moves a word down so that the final line of this paragraph is not lonely.</p>
+<p>Greedy wrapping keeps filling every line until the next word no longer fits in it.</p>
+</body>
+</html>
