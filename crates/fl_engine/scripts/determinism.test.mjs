@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compareDirs, firstDifference, renderRequest } from './determinism.mjs';
+import { compareDirs, compareManifests, firstDifference, manifestOf, renderRequest } from './determinism.mjs';
 
 test('首处差异给出偏移、行号和两边的行', () => {
   assert.equal(firstDifference(Buffer.from('a\nb\n'), Buffer.from('a\nb\n')), null);
@@ -60,4 +60,28 @@ test('相对仓库根的路径一律用 / 拼接，绝对路径保持原样', ()
     backend: null, outDir: '/o' });
   assert.equal(abs.argv[0], 'C:\\r\\x.html');
   assert.equal(abs.argv[abs.argv.indexOf('--out') + 1], '/o/default/w360/corpus/x.l1.json');
+});
+
+test('摘要：按文件给出 SHA-256，比较时列出缺失、多余与哈希不同', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'fl-det-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'a', 'v'), { recursive: true });
+  writeFileSync(join(root, 'a', 'v', 'x.json'), 'abc');
+  const a = manifestOf(join(root, 'a'));
+  assert.deepEqual(a, { 'v/x.json': 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' });
+  mkdirSync(join(root, 'empty'));
+  assert.throws(() => manifestOf(join(root, 'empty')), /没有任何文件/);
+  const same = compareManifests([{ name: 'a', files: a }, { name: 'b', files: { ...a } }]);
+  assert.deepEqual(same, { files: 1, problems: [], differing: [] });
+  const r = compareManifests([
+    { name: 'a', files: { 'p.json': '1', 'q.json': '2' } },
+    { name: 'b', files: { 'p.json': '1', 'q.json': '3' } },
+    { name: 'c', files: { 'p.json': '1', 'r.json': '4' } },
+  ]);
+  assert.equal(r.files, 2);
+  assert.deepEqual(r.differing, ['q.json', 'r.json']);
+  assert.ok(r.problems.includes('q.json 哈希不同（a 对 b）'));
+  assert.ok(r.problems.includes('c 缺少 q.json'));
+  assert.ok(r.problems.includes('c 多出 r.json'));
+  assert.throws(() => compareManifests([{ name: 'a', files: {} }]), /至少需要两份/);
 });

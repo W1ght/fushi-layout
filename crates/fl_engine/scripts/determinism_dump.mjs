@@ -3,6 +3,8 @@
 //
 //   node crates/fl_engine/scripts/determinism_dump.mjs dump [--out <目录>] [--engine <fl-engine>] [--differ <fl-conformance>] [--jobs N]
 //   node crates/fl_engine/scripts/determinism_dump.mjs compare <目录A> <目录B> [...]
+//   node crates/fl_engine/scripts/determinism_dump.mjs manifest <目录> <摘要.json>
+//   node crates/fl_engine/scripts/determinism_dump.mjs compare-manifests <摘要A.json> <摘要B.json> [...]
 //
 // dump：对 conformance/corpus 与 crates/fl_engine/tests/corpus 的全部用例（词典用例含每个交互步）×
 // matrix.toml 的核心组合，分别用默认字形度量后端（不传参数）与 directwrite 输出 L1 转储、显示列表、
@@ -10,13 +12,14 @@
 // 引擎需事先以 release 构建。请求里的用例与产物路径都相对仓库根、用 `/` 分隔（引擎以仓库根为工作目录），
 // 所以 --engine 也可以是把同一批请求转发到 Android 设备上的包装程序（android_engine.mjs）。
 // compare：以第一份目录为基准逐字节比较，列出缺失、多余与首处差异。
+// manifest / compare-manifests：CI 先只交换各平台的 SHA-256 摘要；摘要不一致时才取回全量产物逐字节比较。
 // 退出码 0 一致（或全部渲染成功），1 不一致或有用例渲染失败，2 工具错误。
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareDirs, joinPath, listHtml, renderRequest } from './determinism.mjs';
+import { compareDirs, compareManifests, joinPath, listHtml, manifestOf, renderRequest } from './determinism.mjs';
 import { parseBatch } from './ordered_jobs.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -178,11 +181,40 @@ function compare(dirs) {
   return problems.length ? 1 : 0;
 }
 
+/**
+ * manifest <输出目录> <摘要文件>：写出每个文件的 SHA-256。
+ * @param {string[]} args
+ */
+function manifest(args) {
+  if (args.length !== 2) fail('用法：determinism_dump.mjs manifest <输出目录> <摘要文件>');
+  const files = manifestOf(resolve(args[0]));
+  mkdirSync(dirname(resolve(args[1])), { recursive: true });
+  writeFileSync(args[1], JSON.stringify(files, null, 1) + '\n');
+  console.log(`${Object.keys(files).length} 个文件的摘要写入 ${args[1]}`);
+  return 0;
+}
+
+/**
+ * compare-manifests <摘要A> <摘要B> [...]：先只比哈希；不一致时列出文件，并把清单写进 FL_DIFFERING（若设置）。
+ * @param {string[]} paths
+ */
+function compareHashes(paths) {
+  const { files, problems, differing } = compareManifests(paths.map((p) => ({
+    name: basename(p, '.json'), files: JSON.parse(readFileSync(p, 'utf8')),
+  })));
+  for (const p of problems) console.log(p);
+  if (process.env.FL_DIFFERING) writeFileSync(process.env.FL_DIFFERING, differing.join('\n') + (differing.length ? '\n' : ''));
+  console.log(problems.length ? `${differing.length} 个文件不一致（基准 ${files} 个文件）` : `${paths.length} 份摘要一致，共 ${files} 个文件`);
+  return problems.length ? 1 : 0;
+}
+
 try {
   const [cmd, ...rest] = process.argv.slice(2);
   if (cmd === 'dump') process.exitCode = await dump(rest);
   else if (cmd === 'compare') process.exitCode = compare(rest);
-  else fail('用法：determinism_dump.mjs dump [选项] | compare <目录A> <目录B> [...]');
+  else if (cmd === 'manifest') process.exitCode = manifest(rest);
+  else if (cmd === 'compare-manifests') process.exitCode = compareHashes(rest);
+  else fail('用法：determinism_dump.mjs dump [选项] | compare <目录A> <目录B> [...] | manifest <目录> <摘要> | compare-manifests <摘要A> <摘要B> [...]');
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 2;

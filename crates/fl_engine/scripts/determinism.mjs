@@ -1,5 +1,6 @@
 // 跨平台确定性检查的纯函数部分：枚举语料、生成引擎批量请求、比较多份输出目录。
 // 命令行入口见 determinism_dump.mjs，背景见 docs/conformance.md「跨平台确定性」。
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
@@ -157,4 +158,53 @@ export function compareDirs(dirs) {
     for (const f of files) problems.push(`${other} 多出 ${f}`);
   }
   return { files: baseFiles.length, problems };
+}
+
+/**
+ * 一份输出目录的摘要：相对路径 → SHA-256。各平台先只交换摘要，一致就不必传全量产物。
+ * @param {string} dir
+ * @returns {Record<string, string>}
+ */
+export function manifestOf(dir) {
+  const files = listFiles(dir);
+  if (!files.length) throw new Error(`${dir} 没有任何文件`);
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const f of files) out[f] = createHash('sha256').update(readFileSync(join(dir, f))).digest('hex');
+  return out;
+}
+
+/**
+ * 以第一份摘要为基准比较多份摘要，列出缺失、多余与哈希不同的文件。
+ * @param {{ name: string, files: Record<string, string> }[]} manifests
+ * @returns {{ files: number, problems: string[], differing: string[] }}
+ */
+export function compareManifests(manifests) {
+  if (manifests.length < 2) throw new Error('至少需要两份摘要');
+  const [base, ...others] = manifests;
+  const baseFiles = Object.keys(base.files).sort(byCodeUnit);
+  if (!baseFiles.length) throw new Error(`${base.name} 没有任何文件`);
+  /** @type {string[]} */
+  const problems = [];
+  /** @type {Set<string>} */
+  const differing = new Set();
+  for (const other of others) {
+    for (const f of baseFiles) {
+      const h = other.files[f];
+      if (h === undefined) {
+        problems.push(`${other.name} 缺少 ${f}`);
+        differing.add(f);
+      } else if (h !== base.files[f]) {
+        problems.push(`${f} 哈希不同（${base.name} 对 ${other.name}）`);
+        differing.add(f);
+      }
+    }
+    for (const f of Object.keys(other.files).sort(byCodeUnit)) {
+      if (!(f in base.files)) {
+        problems.push(`${other.name} 多出 ${f}`);
+        differing.add(f);
+      }
+    }
+  }
+  return { files: baseFiles.length, problems, differing: [...differing].sort(byCodeUnit) };
 }

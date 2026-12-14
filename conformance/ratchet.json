@@ -85,20 +85,20 @@
       "total": 6
     },
     "dict-mdx/block-inline": {
-      "pass": 12,
-      "total": 12
+      "pass": 15,
+      "total": 15
     },
     "dict-mdx/box-decoration": {
-      "pass": 9,
-      "total": 9
+      "pass": 12,
+      "total": 12
     },
     "dict-mdx/css-cascade": {
       "pass": 6,
       "total": 6
     },
     "dict-mdx/custom-properties": {
-      "pass": 15,
-      "total": 15
+      "pass": 18,
+      "total": 18
     },
     "dict-mdx/entry-links": {
       "pass": 15,
@@ -141,8 +141,8 @@
       "total": 3
     },
     "dict-mdx/scripts": {
-      "pass": 9,
-      "total": 9
+      "pass": 12,
+      "total": 12
     },
     "dict-mdx/selectors": {
       "pass": 6,
