@@ -9,21 +9,27 @@
 // 版本固定为 Unicode 17.0.0（Chromium 160 内置 ICU 的数据版本），sha256 不符直接失败，
 // 防止换了数据却没改版本说明。
 
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
 const EXPECTED_VERSION = '17.0.0';
 const EXPECTED_SHA256 = 'dcef09c3fb24d356b042569c328ec341efc5b53447700d799f2fb4834c3cd3cd';
 
-const path = process.argv[2];
-if (!path) {
-  console.error('用法：gen_vertical_orientation.mjs <VerticalOrientation.txt>');
+// 下载步骤固定文件名。其他位置的输入通过标准输入提供，命令行不解释为任意路径。
+const input = 'VerticalOrientation.txt';
+const mode = process.argv[2];
+if (process.argv.length !== 3 || (mode !== input && mode !== '-')) {
+  console.error('用法：gen_vertical_orientation.mjs VerticalOrientation.txt 或 -（标准输入）');
   process.exit(2);
 }
-const raw = readFileSync(path);
+if (mode === input && !lstatSync(input, { throwIfNoEntry: false })?.isFile()) {
+  console.error('当前目录需要普通文件 VerticalOrientation.txt');
+  process.exit(1);
+}
+const raw = readFileSync(mode === '-' ? 0 : input);
 const sha = createHash('sha256').update(raw).digest('hex');
 if (sha !== EXPECTED_SHA256) {
-  console.error(`sha256 不符：${sha}（期望 Unicode ${EXPECTED_VERSION} 的 ${EXPECTED_SHA256}）`);
+  console.error(`sha256 不符（期望 Unicode ${EXPECTED_VERSION} 的 ${EXPECTED_SHA256}）`);
   process.exit(1);
 }
 const text = raw.toString('utf8');

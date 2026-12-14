@@ -18,9 +18,11 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+
+import { resolveExecutable } from '../conformance/reference/proc.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const manifest = JSON.parse(readFileSync(join(here, 'vendor.json'), 'utf8'));
@@ -478,7 +480,7 @@ function writeTree(dir, files) {
 
 /** @param {string[]} args @param {string} cwd */
 function git(args, cwd) {
-  const r = spawnSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-c', 'core.quotePath=false',
+  const r = spawnSync(resolveExecutable('git'), ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-c', 'core.quotePath=false',
     '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.renames=false', ...args],
   { cwd, encoding: 'buffer', maxBuffer: 1 << 30 });
   if (r.error) fail(`git ${args[0]} 无法运行：${r.error.message}`);
@@ -811,22 +813,9 @@ async function rescanDeps(audit) {
   return problems;
 }
 
-/**
- * cargo 的绝对路径：优先 `CARGO`（经 cargo 调用时由它设置），否则 `$CARGO_HOME/bin`（默认 ~/.cargo/bin）。
- * 不按 PATH 查找，避免执行到 PATH 里可写目录中的同名程序。
- * @returns {string}
- */
-export function cargoPath(env = process.env, exists = existsSync, home = homedir(), platform = process.platform) {
-  const exe = platform === 'win32' ? 'cargo.exe' : 'cargo';
-  const candidates = [env.CARGO, join(env.CARGO_HOME || join(home, '.cargo'), 'bin', exe)];
-  const found = candidates.find((p) => p && isAbsolute(p) && exists(p));
-  if (!found) fail(`找不到 cargo（试过：${candidates.filter(Boolean).join('、')}），请设置 CARGO 或 CARGO_HOME`);
-  return /** @type {string} */ (found);
-}
-
 /** @returns {any} */
 function cargoMetadata() {
-  const r = spawnSync(cargoPath(), ['metadata', '--format-version', '1', '--locked'], { cwd: dirname(here), encoding: 'utf8', maxBuffer: 1 << 30 });
+  const r = spawnSync(resolveExecutable('cargo'), ['metadata', '--format-version', '1', '--locked'], { cwd: dirname(here), encoding: 'utf8', maxBuffer: 1 << 30 });
   if (r.error) fail(`cargo metadata 无法运行：${r.error.message}`);
   if (r.status !== 0) fail(`cargo metadata 失败：\n${r.stderr}`);
   return JSON.parse(r.stdout);
