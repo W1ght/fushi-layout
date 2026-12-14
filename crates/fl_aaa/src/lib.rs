@@ -18,34 +18,31 @@
 //! - `SkAnalyticEdge` / `SkAnalyticQuadraticEdge` / `SkAnalyticCubicEdge` 的定点前向差分；
 //! - `aaa_walk_convex_edges` 与 `aaa_walk_edges`（非零 / 奇偶环绕、反向填充、`forceRLE`）；
 //! - 真实 blitter：`SkA8_Blitter`（本文件）与 N32 纯色 `SkARGB32_*_Blitter`、`SkRectClipBlitter`、
-//!   矩形扫描器 `SkScan::AntiFillRect`（`aaa_blit.rs`）。
+//!   矩形扫描器 `SkScan::AntiFillRect`（`blit.rs`）。
+//!
+//! 独立成 crate 是为了让内置的 tiny-skia（`third_party/tiny-skia/PATCHES.md` P3）也能调用同一个
+//! 扫描器：本 crate 只依赖 `tiny-skia-path`（路径与矩阵类型）与 `libm`，不依赖 tiny-skia 本体；
+//! 位图一律以预乘 RGBA8 字节切片（行优先、无行填充）传入。
 //!
 //! 定点运算按 Skia 的语义写成显式的 `wrapping_*`（C++ 里溢出即按补码回绕）或饱和（`SkSafe32`）。
 //!
 //! 裁剪后的包围盒左移 2 位放不进 16 位时 Skia 改走非抗锯齿的 `SkScan::FillPath`，移植在
-//! `aaa_scan.rs`。未移植：透视矩阵。
+//! `scan.rs`。未移植：透视矩阵。
 
-#[path = "aaa_blit.rs"]
 mod blit;
-#[path = "aaa_clip.rs"]
 mod clip;
-#[path = "aaa_dash.rs"]
-pub(crate) mod dash;
-#[path = "aaa_draw.rs"]
-pub(crate) mod draw;
-#[path = "aaa_geom.rs"]
+pub mod dash;
+pub mod draw;
 mod geom;
-#[path = "aaa_hair.rs"]
 mod hair;
-#[path = "aaa_measure.rs"]
 mod measure;
-#[path = "aaa_scan.rs"]
 mod scan;
-#[path = "aaa_stroke.rs"]
-pub(crate) mod stroke;
+pub mod stroke;
+#[cfg(test)]
+mod test_pixmap;
 
-use blit::{MaskRef, Sink};
-use tiny_skia::Transform;
+pub use blit::{MaskRef, Sink};
+use tiny_skia_path::Transform;
 
 const FIXED1: i32 = 1 << 16;
 const FIXED_HALF: i32 = 1 << 15;
@@ -300,17 +297,18 @@ fn quick_div(a: i32, b: i32) -> i32 {
 // ───────────────────────────── 几何 ─────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Pt {
+pub struct Pt {
     x: f32,
     y: f32,
 }
 
+/// `SkIRect`：设备像素的整数矩形，左闭右开。
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct IRect {
-    l: i32,
-    t: i32,
-    r: i32,
-    b: i32,
+pub struct IRect {
+    pub l: i32,
+    pub t: i32,
+    pub r: i32,
+    pub b: i32,
 }
 
 impl IRect {
@@ -1118,7 +1116,7 @@ fn cubic_delta_from_line(a: i32, b: i32, c: i32, d: i32) -> i32 {
 
 /// `SkPathVerb`。
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Verb {
+pub enum Verb {
     Move,
     Line,
     Quad,
@@ -1129,17 +1127,17 @@ pub(crate) enum Verb {
 
 /// `SkPathFillType`：非零 / 奇偶环绕，是否反向。
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct FillType {
-    pub(crate) even_odd: bool,
-    pub(crate) inverse: bool,
+pub struct FillType {
+    pub even_odd: bool,
+    pub inverse: bool,
 }
 
 impl FillType {
-    pub(crate) const WINDING: FillType = FillType {
+    pub const WINDING: FillType = FillType {
         even_odd: false,
         inverse: false,
     };
-    pub(crate) const EVEN_ODD: FillType = FillType {
+    pub const EVEN_ODD: FillType = FillType {
         even_odd: true,
         inverse: false,
     };
@@ -1147,7 +1145,7 @@ impl FillType {
 
 /// 带圆锥曲线的路径，构造语义同 `SkPathBuilder`。
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Path {
+pub struct Path {
     verbs: Vec<Verb>,
     pts: Vec<Pt>,
     weights: Vec<f32>,
@@ -1159,7 +1157,7 @@ pub(crate) struct Path {
 }
 
 impl Path {
-    pub(crate) fn new() -> Path {
+    pub fn new() -> Path {
         Path::default()
     }
 
@@ -1181,7 +1179,7 @@ impl Path {
     }
 
     /// `SkPathBuilder::moveTo`：连续的 move 只保留最后一个。
-    pub(crate) fn move_to(&mut self, x: f32, y: f32) {
+    pub fn move_to(&mut self, x: f32, y: f32) {
         if self.verbs.last() == Some(&Verb::Move) {
             if let Some(p) = self.pts.last_mut() {
                 *p = Pt { x, y };
@@ -1195,20 +1193,20 @@ impl Path {
         }
     }
 
-    pub(crate) fn line_to(&mut self, x: f32, y: f32) {
+    pub fn line_to(&mut self, x: f32, y: f32) {
         self.ensure_move();
         self.pts.push(Pt { x, y });
         self.verbs.push(Verb::Line);
     }
 
-    pub(crate) fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+    pub fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
         self.ensure_move();
         self.pts.extend([Pt { x: x1, y: y1 }, Pt { x, y }]);
         self.verbs.push(Verb::Quad);
     }
 
     /// `SkPathBuilder::conicTo`：权重非正时退化为直线，为 1 时为二次曲线，非有限时为两段直线。
-    pub(crate) fn conic_to(&mut self, x1: f32, y1: f32, x: f32, y: f32, w: f32) {
+    pub fn conic_to(&mut self, x1: f32, y1: f32, x: f32, y: f32, w: f32) {
         self.ensure_move();
         if w <= 0. {
             self.line_to(x, y);
@@ -1225,7 +1223,7 @@ impl Path {
         }
     }
 
-    pub(crate) fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+    pub fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
         self.ensure_move();
         self.pts
             .extend([Pt { x: x1, y: y1 }, Pt { x: x2, y: y2 }, Pt { x, y }]);
@@ -1233,7 +1231,7 @@ impl Path {
     }
 
     /// `SkPathBuilder::close`：连续的 close 只保留一个。
-    pub(crate) fn close(&mut self) {
+    pub fn close(&mut self) {
         if let Some(&last) = self.verbs.last() {
             if last != Verb::Close {
                 self.ensure_move();
@@ -1245,31 +1243,31 @@ impl Path {
     /// 从 tiny-skia 路径逐动词拷贝（tiny-skia 没有圆锥曲线）。tiny-skia 只公开 `PathVerb` 于
     /// `tiny_skia_path`，这里经其公开的逐段迭代器读取：未开启 auto-close 时它与动词一一对应，
     /// 不插入也不合并任何段，点序与 `points()` 相同。
-    pub(crate) fn from_tiny(path: &tiny_skia::Path) -> Path {
+    pub fn from_tiny(path: &tiny_skia_path::Path) -> Path {
         let mut verbs = Vec::with_capacity(path.len());
         let mut pts = Vec::with_capacity(path.points().len());
         let mut last_move = 0;
-        let pt = |p: tiny_skia::Point| Pt { x: p.x, y: p.y };
+        let pt = |p: tiny_skia_path::Point| Pt { x: p.x, y: p.y };
         for seg in path.segments() {
             match seg {
-                tiny_skia::PathSegment::MoveTo(p) => {
+                tiny_skia_path::PathSegment::MoveTo(p) => {
                     last_move = pts.len();
                     verbs.push(Verb::Move);
                     pts.push(pt(p));
                 }
-                tiny_skia::PathSegment::LineTo(p) => {
+                tiny_skia_path::PathSegment::LineTo(p) => {
                     verbs.push(Verb::Line);
                     pts.push(pt(p));
                 }
-                tiny_skia::PathSegment::QuadTo(a, b) => {
+                tiny_skia_path::PathSegment::QuadTo(a, b) => {
                     verbs.push(Verb::Quad);
                     pts.extend([pt(a), pt(b)]);
                 }
-                tiny_skia::PathSegment::CubicTo(a, b, c) => {
+                tiny_skia_path::PathSegment::CubicTo(a, b, c) => {
                     verbs.push(Verb::Cubic);
                     pts.extend([pt(a), pt(b), pt(c)]);
                 }
-                tiny_skia::PathSegment::Close => verbs.push(Verb::Close),
+                tiny_skia_path::PathSegment::Close => verbs.push(Verb::Close),
             }
         }
         Path {
@@ -1283,7 +1281,7 @@ impl Path {
 
     /// `SkPathBuilder::addRect(rect, kCW, index)` → `SkPathRawShapes::Rect`：四角依次为
     /// 左上、右上、右下、左下，从 `index` 起顺时针。
-    pub(crate) fn add_rect(&mut self, r: [f32; 4], index: usize) {
+    pub fn add_rect(&mut self, r: [f32; 4], index: usize) {
         let was_empty = self.is_empty_or_moves();
         let p = rect_corners(r);
         let i = index % 4;
@@ -1300,7 +1298,7 @@ impl Path {
 
     /// `SkPathBuilder::addOval(oval, kCW, index)` → `set_as_oval`：四个端点为上、右、下、左的
     /// 边中点，控制点取矩形角，权重 √2/2。
-    pub(crate) fn add_oval(&mut self, r: [f32; 4], index: usize) {
+    pub fn add_oval(&mut self, r: [f32; 4], index: usize) {
         let was_empty = self.is_empty_or_moves();
         self.push_oval(r, index);
         if was_empty {
@@ -1324,7 +1322,7 @@ impl Path {
 
     /// `SkPathBuilder::addRRect(rrect, kCW, index)`：先按 `SimplifyRRect` 退化为矩形 / 椭圆，
     /// 否则 `set_as_rrect`（四个角无论半径是否为零都写成圆锥曲线）。
-    pub(crate) fn add_rrect(&mut self, rr: &RRect, index: usize) {
+    pub fn add_rrect(&mut self, rr: &RRect, index: usize) {
         let index = index % 8;
         match rr.kind {
             RRectType::Empty | RRectType::Rect => return self.add_rect(rr.rect, index.div_ceil(2)),
@@ -1374,7 +1372,7 @@ impl Path {
     }
 
     /// `SkPath::Rect(r)`（默认 kCW、起点 0）。`SkPathData::Rect` 不记凸性，用时再算。
-    pub(crate) fn rect(r: [f32; 4]) -> Path {
+    pub fn rect(r: [f32; 4]) -> Path {
         let mut path = Path::new();
         path.add_rect(r, 0);
         path.known_convex = false;
@@ -1382,7 +1380,7 @@ impl Path {
     }
 
     /// `SkPath::Oval(r)`（默认 kCW、起点 1）；`setupIsA` 记为凸。
-    pub(crate) fn oval(r: [f32; 4]) -> Path {
+    pub fn oval(r: [f32; 4]) -> Path {
         let mut path = Path::new();
         path.add_oval(r, 1);
         path
@@ -1390,7 +1388,7 @@ impl Path {
 
     /// `SkPath::RRect(rr)`（默认 kCW、起点 6）：`SimplifyRRect` 退化时分别为 `SkPath::Rect`
     /// （起点 3）与 `SkPath::Oval`（起点 3）。
-    pub(crate) fn rrect(rr: &RRect) -> Path {
+    pub fn rrect(rr: &RRect) -> Path {
         let mut path = Path::new();
         path.add_rrect(rr, 6);
         if matches!(rr.kind, RRectType::Empty | RRectType::Rect) {
@@ -1450,7 +1448,7 @@ fn rrect_points(rr: &RRect) -> [Pt; 8] {
 
 /// `SkRRect::Type`。
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum RRectType {
+pub enum RRectType {
     Empty,
     Rect,
     Oval,
@@ -1461,10 +1459,10 @@ pub(crate) enum RRectType {
 
 /// `SkRRect`：LTRB 与左上、右上、右下、左下四角的 (x, y) 半径。
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct RRect {
-    pub(crate) rect: [f32; 4],
-    pub(crate) radii: [[f32; 2]; 4],
-    pub(crate) kind: RRectType,
+pub struct RRect {
+    pub rect: [f32; 4],
+    pub radii: [[f32; 2]; 4],
+    pub kind: RRectType,
 }
 
 /// `clamp_to_zero`：任一分量非正的角整体归零；返回是否四角皆直角。
@@ -1536,7 +1534,7 @@ fn adjust_radii(limit: f64, scale: f64, a: &mut f32, b: &mut f32) {
 impl RRect {
     /// `SkRRect::setRectRadii(rect, radii)`。CSS 半径恒有限，`isValid` 在 `scaleRadii` 之后恒真，
     /// 不再重复检查。
-    pub(crate) fn new(rect: [f32; 4], radii: [[f32; 2]; 4]) -> RRect {
+    pub fn new(rect: [f32; 4], radii: [[f32; 2]; 4]) -> RRect {
         // initializeRect：先查有限再排序。
         if !rect.iter().all(|v| v.is_finite()) {
             return RRect {
@@ -1643,7 +1641,7 @@ impl RRect {
         };
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.kind == RRectType::Empty
     }
 }
@@ -2237,7 +2235,7 @@ impl Builder {
 }
 
 /// `SkEdgeBuilder` 的虚函数部分：解析式边（`SkAnalyticEdgeBuilder`，本文件）与基本边
-/// （`SkBasicEdgeBuilder`，`aaa_scan.rs`）共用 `build` / `buildPoly` 的路径遍历与几何裁剪。
+/// （`SkBasicEdgeBuilder`，`scan.rs`）共用 `build` / `buildPoly` 的路径遍历与几何裁剪。
 trait EdgeSink {
     /// `fCanCullToTheRight`（凸路径为 false）。
     fn can_cull_to_the_right(&self) -> bool;
@@ -4363,10 +4361,32 @@ fn draw_path(
     anti_fill_path(&raw, clip, sink, force_rle);
 }
 
+/// 以调用方提供的真实 blitter 抗锯齿填充 `path`：`skcpu::Draw::drawPath`（`transform` 经
+/// `SkPathData::MakeTransform` 映射到设备坐标）→ `drawDevPath` → `SkScan::AntiFillPath`，裁剪为
+/// 设备矩形 `clip`（`SkRasterClip` 的 BW 矩形，不强制 RLE）。覆盖率按 Skia 的调用序列送进 `sink`
+/// 的 `blitH` / `blitAntiH` / `blitV` / `blitRect` / `blitMask` 等接口，着色与混合由 `sink` 负责
+/// （`SkRasterPipelineBlitter` 一类）。`even_odd` 为奇偶环绕，否则非零环绕。
+///
+/// 内置 tiny-skia 的抗锯齿路径填充经补丁改走这里（`third_party/tiny-skia/PATCHES.md`），
+/// 使 resvg 绘制的 SVG 与 tiny-skia 的蒙版、裁剪路径与 Chromium 的 AAA 覆盖率一致。
+pub fn fill_path_with_sink(
+    path: &tiny_skia_path::Path,
+    transform: Transform,
+    even_odd: bool,
+    clip: IRect,
+    sink: &mut dyn Sink,
+) {
+    let fill = FillType {
+        even_odd,
+        inverse: false,
+    };
+    draw_path(&Path::from_tiny(path), transform, fill, clip, sink, false);
+}
+
 /// 在清零的 `width × height` A8 位图上，以 SrcOver、抗锯齿、非零环绕填充 `path`（先经 `transform`
 /// 映射），返回行优先的覆盖率。语义对应 Skia `skcpu::Draw::drawPath` + `SkA8_Blitter`。
-pub(crate) fn fill_path(
-    path: &tiny_skia::Path,
+pub fn fill_path(
+    path: &tiny_skia_path::Path,
     transform: Transform,
     width: u32,
     height: u32,
@@ -4390,20 +4410,22 @@ pub(crate) fn fill_path(
 }
 
 /// 设备整幅的裁剪矩形。
-fn device_clip(pixmap: &tiny_skia::Pixmap) -> IRect {
+fn device_clip(width: u32, height: u32) -> IRect {
     IRect {
         l: 0,
         t: 0,
-        r: i32::try_from(pixmap.width()).unwrap_or(i32::MAX),
-        b: i32::try_from(pixmap.height()).unwrap_or(i32::MAX),
+        r: i32::try_from(width).unwrap_or(i32::MAX),
+        b: i32::try_from(height).unwrap_or(i32::MAX),
     }
 }
 
 /// 以纯色 SrcOver 抗锯齿填充路径到 N32 位图：`SkCanvas::drawPath` → `skcpu::Draw::drawPath`，
 /// 真实 blitter 为 `SkARGB32_*_Blitter`。`color` 为非预乘 RGBA；alpha 为 0 时按
 /// `SkPaint::nothingToDraw` 不画。
-pub(crate) fn fill_path_rgba(
-    pixmap: &mut tiny_skia::Pixmap,
+pub fn fill_path_rgba(
+    pixmap: &mut [u8],
+    pixmap_width: u32,
+    pixmap_height: u32,
     path: &Path,
     fill: FillType,
     transform: Transform,
@@ -4412,9 +4434,9 @@ pub(crate) fn fill_path_rgba(
     if color[3] == 0 {
         return;
     }
-    let clip = device_clip(pixmap);
+    let clip = device_clip(pixmap_width, pixmap_height);
     let (w, h) = (clip.r, clip.b);
-    let mut sink = blit::Argb::new(pixmap.data_mut(), w, h, color);
+    let mut sink = blit::Argb::new(pixmap, w, h, color);
     draw_path(path, transform, fill, clip, &mut sink, false);
 }
 
@@ -4430,8 +4452,10 @@ fn fits_in_fixed(r: [f32; 4]) -> bool {
 /// 当作已绘制。带裁剪与 `SkStroke` 回落的完整分派见 `draw::draw_rect`，绘制端已改用它；
 /// 本函数保留给扫描器自身的单元测试。
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn frame_rect(
-    pixmap: &mut tiny_skia::Pixmap,
+pub fn frame_rect(
+    pixmap: &mut [u8],
+    pixmap_width: u32,
+    pixmap_height: u32,
     rect: [f32; 4],
     width: f32,
     transform: Transform,
@@ -4444,7 +4468,7 @@ pub(crate) fn frame_rect(
     if color[3] == 0 {
         return true;
     }
-    let clip = device_clip(pixmap);
+    let clip = device_clip(pixmap_width, pixmap_height);
     if clip.is_empty() {
         return true;
     }
@@ -4483,7 +4507,7 @@ pub(crate) fn frame_rect(
         return true;
     }
     let (w, h) = (clip.r, clip.b);
-    let mut sink = blit::Argb::new(pixmap.data_mut(), w, h, color);
+    let mut sink = blit::Argb::new(pixmap, w, h, color);
     blit::anti_frame_rect(dev, stroke, &clip, &mut sink);
     true
 }
@@ -4492,7 +4516,7 @@ pub(crate) fn frame_rect(
 /// `ibounds = roundOut(路径包围盒) ∩ 裁剪`，再以 `SkAAClip::Builder::Blitter` 为真实 blitter 调
 /// `SkScan::AntiFillPath(..., forceRLE = true)`。`transform` 为裁剪时的当前矩阵
 /// （`SkPathData::MakeTransform` 映射到设备坐标），返回 `width × height` 的覆盖率。
-pub(crate) fn clip_coverage(
+pub fn clip_coverage(
     path: &Path,
     transform: Transform,
     fill: FillType,
@@ -4524,8 +4548,8 @@ pub(crate) fn clip_coverage(
 mod tests {
     use super::*;
 
-    fn poly(points: &[(f32, f32)]) -> tiny_skia::Path {
-        let mut pb = tiny_skia::PathBuilder::new();
+    fn poly(points: &[(f32, f32)]) -> tiny_skia_path::Path {
+        let mut pb = tiny_skia_path::PathBuilder::new();
         pb.move_to(points[0].0, points[0].1);
         for p in &points[1..] {
             pb.line_to(p.0, p.1);
@@ -4580,7 +4604,7 @@ mod tests {
     #[test]
     fn aaa_two_contours_safe_rle() {
         // 两条轮廓（非凸）走 aaa_walk_edges + SafeRLEAdditiveBlitter；左缘半像素经真实 blitV。
-        let mut pb = tiny_skia::PathBuilder::new();
+        let mut pb = tiny_skia_path::PathBuilder::new();
         for (l, r) in [(0.5_f32, 10.), (20., 30.)] {
             pb.move_to(l, 0.);
             pb.line_to(r, 0.);
@@ -4619,8 +4643,8 @@ mod tests {
         p
     }
 
-    fn rgba(w: u32, h: u32) -> tiny_skia::Pixmap {
-        tiny_skia::Pixmap::new(w, h).unwrap()
+    fn rgba(w: u32, h: u32) -> crate::test_pixmap::Pixmap {
+        crate::test_pixmap::Pixmap::new(w, h).unwrap()
     }
 
     #[test]
@@ -4645,8 +4669,11 @@ mod tests {
         path.line_to(2., 6.);
         path.close();
         let mut pm = rgba(8, 8);
+        let (pw, ph) = (8, 8);
         fill_path_rgba(
-            &mut pm,
+            pm.data_mut(),
+            pw,
+            ph,
             &path,
             FillType::EVEN_ODD,
             Transform::identity(),
@@ -4656,8 +4683,11 @@ mod tests {
         assert_eq!(a(0, 0), 255);
         assert_eq!(a(4, 4), 0);
         let mut pm = rgba(8, 8);
+        let (pw, ph) = (8, 8);
         fill_path_rgba(
-            &mut pm,
+            pm.data_mut(),
+            pw,
+            ph,
             &path,
             FillType::WINDING,
             Transform::identity(),
@@ -4670,11 +4700,20 @@ mod tests {
     fn aaa_inverse_fill_covers_outside() {
         let path = own_poly(&[(2., 2.), (6., 2.), (6., 6.), (2., 6.)]);
         let mut pm = rgba(8, 8);
+        let (pw, ph) = (8, 8);
         let fill = FillType {
             even_odd: false,
             inverse: true,
         };
-        fill_path_rgba(&mut pm, &path, fill, Transform::identity(), [0, 0, 0, 255]);
+        fill_path_rgba(
+            pm.data_mut(),
+            pw,
+            ph,
+            &path,
+            fill,
+            Transform::identity(),
+            [0, 0, 0, 255],
+        );
         let a = |x: usize, y: usize| pm.data()[(y * 8 + x) * 4 + 3];
         assert_eq!(a(0, 0), 255);
         assert_eq!(a(7, 7), 255);
@@ -4758,7 +4797,7 @@ mod tests {
         let p = own_poly(&[(0.25, 0.5), (8300.5, 0.5), (8300.5, 3.25), (0.25, 3.25)]);
         let m = fill_path(
             &{
-                let mut pb = tiny_skia::PathBuilder::new();
+                let mut pb = tiny_skia_path::PathBuilder::new();
                 pb.move_to(0.25, 0.5);
                 pb.line_to(8300.5, 0.5);
                 pb.line_to(8300.5, 3.25);
@@ -4778,8 +4817,11 @@ mod tests {
         assert_eq!(m[2 * 8400 + 8301], 0);
         assert_eq!(m[3 * 8400 + 10], 0);
         let mut pm = rgba(8400, 4);
+        let (pw, ph) = (8400, 4);
         fill_path_rgba(
-            &mut pm,
+            pm.data_mut(),
+            pw,
+            ph,
             &p,
             FillType::WINDING,
             Transform::identity(),
@@ -4788,11 +4830,20 @@ mod tests {
         assert_eq!(pm.data()[(8400 + 10) * 4 + 3], 255);
         // 反向填充：路径外整块补齐。
         let mut pm = rgba(8400, 4);
+        let (pw, ph) = (8400, 4);
         let inverse = FillType {
             even_odd: false,
             inverse: true,
         };
-        fill_path_rgba(&mut pm, &p, inverse, Transform::identity(), [0, 0, 0, 255]);
+        fill_path_rgba(
+            pm.data_mut(),
+            pw,
+            ph,
+            &p,
+            inverse,
+            Transform::identity(),
+            [0, 0, 0, 255],
+        );
         assert_eq!(pm.data()[(8400 + 10) * 4 + 3], 0);
         assert_eq!(pm.data()[(3 * 8400 + 10) * 4 + 3], 255);
     }
@@ -4863,8 +4914,11 @@ mod tests {
     fn frame_rect_strokes_outer_and_inner_edges() {
         // 中线 (2.5, 2.5)–(9.5, 9.5)、宽 1：外沿 2..10、内沿 3..9 都落在整数上。
         let mut pm = rgba(12, 12);
+        let (pw, ph) = (12, 12);
         assert!(frame_rect(
-            &mut pm,
+            pm.data_mut(),
+            pw,
+            ph,
             [2.5, 2.5, 9.5, 9.5],
             1.,
             Transform::identity(),
@@ -4880,7 +4934,9 @@ mod tests {
         assert_eq!(a(10, 5), 0);
         // 空中线矩形交回调用方（Skia 走 SkStroke）。
         assert!(!frame_rect(
-            &mut pm,
+            pm.data_mut(),
+            pw,
+            ph,
             [2., 2., 2., 9.],
             1.,
             Transform::identity(),

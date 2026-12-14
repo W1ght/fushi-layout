@@ -78,11 +78,6 @@ impl ScreenIntRect {
         self.height.get()
     }
 
-    /// Returns rect's width.
-    pub fn width_safe(&self) -> LengthU32 {
-        self.width
-    }
-
     /// Returns rect's left edge.
     pub fn left(&self) -> u32 {
         self.x

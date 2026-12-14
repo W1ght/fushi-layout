@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 生成仓库根目录的 THIRD_PARTY_NOTICES：汇总引擎二进制（fl_engine 及其 normal 依赖）中
 // 全部第三方 crate 的名字、版本、SPDX 许可、版权行与许可证全文，外加内置与移植代码里的额外声明
-// （QuickJS-ng、V8、Sun fdlibm、Skia 模糊核与颜色转换移植）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
+// （QuickJS-ng、V8、Sun fdlibm、Skia 模糊核与颜色转换移植、Skia 路径光栅化移植）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
 //
 // 用法（在仓库根目录或任意位置）：
 //   node tools/third_party_notices.mjs            # 重写 THIRD_PARTY_NOTICES
@@ -422,6 +422,24 @@ const extras = [
     note: "全文取自 crates/fl_blur/LICENSE-SKIA（Skia 上游 LICENSE 原文）",
     id: addText(readText(join(ROOT, "crates", "fl_blur", "LICENSE-SKIA")), "BSD-3-Clause", "Skia（fl_blur 与 resvg 补丁 P4 的移植代码）"),
   },
+  {
+    name: "Skia 路径光栅化移植（Chrome 158 DEPS 钉的 Skia 提交 3279352fdf1fbbd01a6dd024a52d3f178a6d5f07：crates/fl_aaa 移植 src/core/SkScan_AAAPath.cpp、SkScan_AntiPath.cpp、SkScan_Path.cpp、SkScan_Antihair.cpp、SkScan_Hairline.cpp、SkAnalyticEdge.cpp、SkEdgeBuilder.cpp、SkEdgeClipper.cpp、SkLineClipper.cpp、SkBlitter.cpp、SkBlitter_ARGB32.cpp、SkRasterClip.cpp、SkAAClip.cpp、SkDraw.cpp、SkStroke.cpp、SkGeometry.cpp、SkRRect.cpp、SkContourMeasure.cpp 与 src/utils/SkDashPath.cpp；内置 tiny-skia 经补丁 P3、P4 调用）",
+    spdx: "BSD-3-Clause",
+    copyrights: [
+      "Copyright 2006 The Android Open Source Project",
+      "Copyright 2008 The Android Open Source Project",
+      "Copyright 2009 The Android Open Source Project",
+      "Copyright 2010 Google Inc.",
+      "Copyright 2011 Google Inc.",
+      "Copyright 2011 The Android Open Source Project",
+      "Copyright 2012 Google Inc.",
+      "Copyright 2014 Google Inc.",
+      "Copyright 2016 The Android Open Source Project",
+      "Copyright 2018 Google Inc.",
+    ],
+    note: "全文取自 crates/fl_aaa/LICENSE-SKIA（Skia 上游 LICENSE 原文）",
+    id: addText(readText(join(ROOT, "crates", "fl_aaa", "LICENSE-SKIA")), "BSD-3-Clause", "Skia（fl_aaa 的移植代码）"),
+  },
 ];
 
 const skiaNote = addText(
@@ -510,7 +528,7 @@ for (const s of sections) {
 }
 
 L.push(rule);
-L.push("4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、third_party/resvg）");
+L.push("4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、crates/fl_aaa、third_party/resvg）");
 L.push(rule);
 L.push("");
 for (const e of extras) {

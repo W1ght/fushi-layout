@@ -1,7 +1,7 @@
 //! 仅供对照使用的 CPU 绘制端。使用布局时持有的字体实例，不查询系统字体或再次整形。
 use crate::bleed::Bleed;
 use crate::{
-    aaa, glyph_mask, layers,
+    glyph_mask, layers,
     transform_raster::{self, Mode, Space},
 };
 use fl_engine::{
@@ -21,7 +21,7 @@ use tiny_skia::{Color, FilterQuality, Paint, Pattern, Pixmap, Rect, SpreadMode, 
 
 /// 字形轮廓直接构造成 AAA 光栅器的路径（`SkPathBuilder` 语义）。
 #[derive(Default)]
-struct Outline(aaa::Path);
+struct Outline(fl_aaa::Path);
 impl OutlineBuilder for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
         self.0.move_to(x, y)
@@ -929,10 +929,13 @@ pub(crate) fn render(
                         let transform = Transform::from_row(
                             full.sx, full.ky, full.kx, full.sy, x as f32, y as f32,
                         );
-                        aaa::fill_path_rgba(
-                            &mut surface,
+                        let (sw, sh) = (surface.width(), surface.height());
+                        fl_aaa::fill_path_rgba(
+                            surface.data_mut(),
+                            sw,
+                            sh,
                             &outline.0,
-                            aaa::FillType::WINDING,
+                            fl_aaa::FillType::WINDING,
                             transform,
                             *color,
                         );
@@ -968,10 +971,13 @@ pub(crate) fn render(
                     let path = outline.0;
                     let (x, y) = rounding.apply(glyph.x * dpr, glyph.y * dpr);
                     let transform = Transform::from_row(a, b, -c, -d, x, y);
-                    aaa::fill_path_rgba(
-                        &mut surface,
+                    let (sw, sh) = (surface.width(), surface.height());
+                    fl_aaa::fill_path_rgba(
+                        surface.data_mut(),
+                        sw,
+                        sh,
                         &path,
-                        aaa::FillType::WINDING,
+                        fl_aaa::FillType::WINDING,
                         transform,
                         *color,
                     );

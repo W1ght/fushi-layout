@@ -2,7 +2,7 @@
 //! `SkAutoConicToQuads` 的圆锥曲线转二次、`SkChopMonoCubicAtY/X`（含 `SkCubics` / `SkQuads` 求根
 //! 与 `SkBezierCubic` 细分）的逐位移植。
 //!
-//! 对照源码同 `aaa.rs`（Chrome 158 钉的 Skia `3279352f`）：
+//! 对照源码同 `lib.rs`（Chrome 158 钉的 Skia `3279352f`）：
 //! - `src/core/SkLineClipper.cpp`、`src/core/SkEdgeClipper.cpp`；
 //! - `src/core/SkGeometry.cpp`（`SkChopQuadAtXExtrema`、`SkChopCubicAtXExtrema`、`SkConic::chop`、
 //!   `computeQuadPOW2`、`chopIntoQuadsPOW2`、`SkChopMonoCubicAtY/X`）与 `SkGeometry.h`

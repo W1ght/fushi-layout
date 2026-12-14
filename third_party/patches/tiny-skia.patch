@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 9da1698d96519b29b2ec951c82f6123b7310b1db..94d14a9b9419fcb83d6cde1ad3215687a44445b2 100644
+index 9da1698d96519b29b2ec951c82f6123b7310b1db..0ee28d4ab98ba1fa6a7e67574118f5e0149c21d9 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -26,6 +26,10 @@ categories = ["rendering"]
@@ -13,13 +13,240 @@ index 9da1698d96519b29b2ec951c82f6123b7310b1db..94d14a9b9419fcb83d6cde1ad3215687
  [dependencies.arrayref]
  version = "0.3.6"
  
-@@ -62,5 +66,6 @@ png-format = [
+@@ -51,6 +55,10 @@ optional = true
+ version = "0.11.4"
+ default-features = false
+ 
++# fushi-layout 补丁 P3（PATCHES.md）：抗锯齿路径填充的覆盖率用 fl_aaa（Skia AAA 扫描器移植）。
++[dependencies.fl_aaa]
++path = "../../crates/fl_aaa"
++
+ [features]
+ default = [
+     "std",
+@@ -62,5 +70,6 @@ png-format = [
      "std",
      "png",
  ]
 +# fushi-layout 补丁（PATCHES.md）：SIMD 分支已删除，各架构统一走标量实现；保留特性名只为兼容依赖方的特性列表。
  simd = []
  std = ["tiny-skia-path/std"]
+diff --git a/src/alpha_runs.rs b/src/alpha_runs.rs
+index d55a404f0068bd0131d40d39dd8328efa7dc5578..1432a4d880856375e0450ba7ba804c8b6b73bbed 100644
+--- a/src/alpha_runs.rs
++++ b/src/alpha_runs.rs
+@@ -4,208 +4,18 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-use alloc::vec;
+-use alloc::vec::Vec;
+-use core::convert::TryFrom;
+ use core::num::NonZeroU16;
+ 
+ use crate::color::AlphaU8;
+-use crate::LengthU32;
+ 
+ pub type AlphaRun = Option<NonZeroU16>;
+ 
+-/// Sparse array of run-length-encoded alpha (supersampling coverage) values.
++/// Run-length-encoded alpha helpers.
+ ///
+-/// Sparseness allows us to independently compose several paths into the
+-/// same AlphaRuns buffer.
+-pub struct AlphaRuns {
+-    pub runs: Vec<AlphaRun>,
+-    pub alpha: Vec<u8>,
+-}
++/// fushi-layout 补丁 P3（PATCHES.md）：超采样扫描器删去后只剩 hairline 用到的 `break_at`。
++pub struct AlphaRuns;
+ 
+ impl AlphaRuns {
+-    pub fn new(width: LengthU32) -> Self {
+-        let mut runs = AlphaRuns {
+-            runs: vec![None; (width.get() + 1) as usize],
+-            alpha: vec![0; (width.get() + 1) as usize],
+-        };
+-        runs.reset(width);
+-        runs
+-    }
+-
+-    /// Returns 0-255 given 0-256.
+-    pub fn catch_overflow(alpha: u16) -> AlphaU8 {
+-        debug_assert!(alpha <= 256);
+-        (alpha - (alpha >> 8)) as u8
+-    }
+-
+-    /// Returns true if the scanline contains only a single run, of alpha value 0.
+-    pub fn is_empty(&self) -> bool {
+-        debug_assert!(self.runs[0].is_some());
+-        match self.runs[0] {
+-            Some(run) => self.alpha[0] == 0 && self.runs[usize::from(run.get())].is_none(),
+-            None => true,
+-        }
+-    }
+-
+-    /// Reinitialize for a new scanline.
+-    pub fn reset(&mut self, width: LengthU32) {
+-        let run = u16::try_from(width.get()).unwrap();
+-        self.runs[0] = NonZeroU16::new(run);
+-        self.runs[width.get() as usize] = None;
+-        self.alpha[0] = 0;
+-    }
+-
+-    /// Insert into the buffer a run starting at (x-offset_x).
+-    ///
+-    /// if start_alpha > 0
+-    ///     one pixel with value += start_alpha,
+-    ///         max 255
+-    /// if middle_count > 0
+-    ///     middle_count pixels with value += max_value
+-    /// if stop_alpha > 0
+-    ///     one pixel with value += stop_alpha
+-    ///
+-    /// Returns the offset_x value that should be passed on the next call,
+-    /// assuming we're on the same scanline. If the caller is switching
+-    /// scanlines, then offset_x should be 0 when this is called.
+-    pub fn add(
+-        &mut self,
+-        x: u32,
+-        start_alpha: AlphaU8,
+-        mut middle_count: usize,
+-        stop_alpha: AlphaU8,
+-        max_value: u8,
+-        offset_x: usize,
+-    ) -> usize {
+-        let mut x = x as usize;
+-
+-        let mut runs_offset = offset_x;
+-        let mut alpha_offset = offset_x;
+-        let mut last_alpha_offset = offset_x;
+-        x -= offset_x;
+-
+-        if start_alpha != 0 {
+-            Self::break_run(
+-                &mut self.runs[runs_offset..],
+-                &mut self.alpha[alpha_offset..],
+-                x,
+-                1,
+-            );
+-            // I should be able to just add alpha[x] + start_alpha.
+-            // However, if the trailing edge of the previous span and the leading
+-            // edge of the current span round to the same super-sampled x value,
+-            // I might overflow to 256 with this add, hence the funny subtract (crud).
+-            let tmp = u16::from(self.alpha[alpha_offset + x]) + u16::from(start_alpha);
+-            debug_assert!(tmp <= 256);
+-            // was (tmp >> 7), but that seems wrong if we're trying to catch 256
+-            self.alpha[alpha_offset + x] = (tmp - (tmp >> 8)) as u8;
+-
+-            runs_offset += x + 1;
+-            alpha_offset += x + 1;
+-            x = 0;
+-        }
+-
+-        if middle_count != 0 {
+-            Self::break_run(
+-                &mut self.runs[runs_offset..],
+-                &mut self.alpha[alpha_offset..],
+-                x,
+-                middle_count,
+-            );
+-            alpha_offset += x;
+-            runs_offset += x;
+-            x = 0;
+-            loop {
+-                let a = Self::catch_overflow(
+-                    u16::from(self.alpha[alpha_offset]) + u16::from(max_value),
+-                );
+-                self.alpha[alpha_offset] = a;
+-
+-                let n = usize::from(self.runs[runs_offset].unwrap().get());
+-                debug_assert!(n <= middle_count);
+-                alpha_offset += n;
+-                runs_offset += n;
+-                middle_count -= n;
+-
+-                if middle_count == 0 {
+-                    break;
+-                }
+-            }
+-
+-            last_alpha_offset = alpha_offset;
+-        }
+-
+-        if stop_alpha != 0 {
+-            Self::break_run(
+-                &mut self.runs[runs_offset..],
+-                &mut self.alpha[alpha_offset..],
+-                x,
+-                1,
+-            );
+-            alpha_offset += x;
+-            self.alpha[alpha_offset] += stop_alpha;
+-            last_alpha_offset = alpha_offset;
+-        }
+-
+-        // new offset_x
+-        last_alpha_offset
+-    }
+-
+-    /// Break the runs in the buffer at offsets x and x+count, properly
+-    /// updating the runs to the right and left.
+-    ///
+-    /// i.e. from the state AAAABBBB, run-length encoded as A4B4,
+-    /// break_run(..., 2, 5) would produce AAAABBBB rle as A2A2B3B1.
+-    /// Allows add() to sum another run to some of the new sub-runs.
+-    /// i.e. adding ..CCCCC. would produce AADDEEEB, rle as A2D2E3B1.
+-    fn break_run(runs: &mut [AlphaRun], alpha: &mut [u8], mut x: usize, count: usize) {
+-        debug_assert!(count > 0);
+-
+-        let orig_x = x;
+-        let mut runs_offset = 0;
+-        let mut alpha_offset = 0;
+-
+-        while x > 0 {
+-            let n = usize::from(runs[runs_offset].unwrap().get());
+-            debug_assert!(n > 0);
+-
+-            if x < n {
+-                alpha[alpha_offset + x] = alpha[alpha_offset];
+-                runs[runs_offset + 0] = NonZeroU16::new(x as u16);
+-                runs[runs_offset + x] = NonZeroU16::new((n - x) as u16);
+-                break;
+-            }
+-            runs_offset += n;
+-            alpha_offset += n;
+-            x -= n;
+-        }
+-
+-        runs_offset = orig_x;
+-        alpha_offset = orig_x;
+-        x = count;
+-
+-        loop {
+-            let n = usize::from(runs[runs_offset].unwrap().get());
+-            debug_assert!(n > 0);
+-
+-            if x < n {
+-                alpha[alpha_offset + x] = alpha[alpha_offset];
+-                runs[runs_offset + 0] = NonZeroU16::new(x as u16);
+-                runs[runs_offset + x] = NonZeroU16::new((n - x) as u16);
+-                break;
+-            }
+-
+-            x -= n;
+-            if x == 0 {
+-                break;
+-            }
+-
+-            runs_offset += n;
+-            alpha_offset += n;
+-        }
+-    }
+-
+     /// Cut (at offset x in the buffer) a run into two shorter runs with
+     /// matching alpha values.
+     ///
 diff --git b/src/det_math.rs b/src/det_math.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..b5dabb1f55c260784fb97f76a070df6dfeebc984
@@ -213,6 +440,22 @@ index 0000000000000000000000000000000000000000..b5dabb1f55c260784fb97f76a070df6d
 +    f32, sinf, cosf, tanf, asinf, acosf, atanf, atan2f, sinhf, coshf, tanhf, asinhf, acoshf,
 +    atanhf, expf, exp2f, expm1f, logf, log1pf, log2f, log10f, powf, cbrtf, hypotf, fmaf
 +);
+diff --git a/src/geom.rs b/src/geom.rs
+index 98de38f2f482b910a5a98a5c382394481a8c8f57..d24a5496aa2568f839115b7c4b0c9006062c0629 100644
+--- a/src/geom.rs
++++ b/src/geom.rs
+@@ -78,11 +78,6 @@ impl ScreenIntRect {
+         self.height.get()
+     }
+ 
+-    /// Returns rect's width.
+-    pub fn width_safe(&self) -> LengthU32 {
+-        self.width
+-    }
+-
+     /// Returns rect's left edge.
+     pub fn left(&self) -> u32 {
+         self.x
 diff --git a/src/lib.rs b/src/lib.rs
 index 38de1cb234239f15e6eeba3367ac72783185fada..941a33f5e8cd2706eb68f881ad8905d2ea80042a 100644
 --- a/src/lib.rs
@@ -226,6 +469,117 @@ index 38de1cb234239f15e6eeba3367ac72783185fada..941a33f5e8cd2706eb68f881ad8905d2
  mod alpha_runs;
  mod blend_mode;
  mod blitter;
+diff --git a/src/painter.rs b/src/painter.rs
+index a0ff12304b564c0fb111ff5945205c3954af0182..22aca67ee1b481554b1b1b706216d0c2d5eca69c 100644
+--- a/src/painter.rs
++++ b/src/painter.rs
+@@ -219,6 +219,27 @@ impl PixmapMut<'_> {
+         transform: Transform,
+         mask: Option<&Mask>,
+     ) {
++        // fushi-layout 补丁 P4（PATCHES.md）：纯色、SrcOver、抗锯齿、无遮罩时 Skia 的
++        // `SkBlitter::Choose` 选传统 N32 blitter（`SkARGB32_Blitter` / `_Opaque_` / `_Black_`），
++        // 不走光栅流水线；覆盖率与混合整体交给 fl_aaa 里移植的同一套 blitter。
++        if let Some(rgba) = legacy_solid_color(paint, mask) {
++            let (w, h) = (self.width(), self.height());
++            let fill = fl_aaa::FillType {
++                even_odd: fill_rule == FillRule::EvenOdd,
++                inverse: false,
++            };
++            fl_aaa::fill_path_rgba(
++                self.data_mut(),
++                w,
++                h,
++                &fl_aaa::Path::from_tiny(path),
++                fill,
++                transform,
++                rgba,
++            );
++            return;
++        }
++
+         if transform.is_identity() {
+             // This is sort of similar to SkDraw::drawPath
+ 
+@@ -337,6 +358,50 @@ impl PixmapMut<'_> {
+             return;
+         }
+ 
++        // fushi-layout 补丁 P4（PATCHES.md）：纯色、SrcOver、抗锯齿、无遮罩时按 Skia 的
++        // `skcpu::Draw::drawPath` 描边——`SkDashPathEffect` → `SkStroke`（或细线改走 hairline）→
++        // AAA 填充，落到传统 N32 blitter；全部用 fl_aaa 的移植。`miter-clip` 不是 Skia 的连接方式，
++        // 仍走下面 tiny-skia 自己的描边器。
++        if let Some(rgba) = legacy_solid_color(paint, mask) {
++            let join = match stroke.line_join {
++                LineJoin::Miter => Some(fl_aaa::stroke::Join::Miter),
++                LineJoin::Round => Some(fl_aaa::stroke::Join::Round),
++                LineJoin::Bevel => Some(fl_aaa::stroke::Join::Bevel),
++                LineJoin::MiterClip => None,
++            };
++            if let Some(join) = join {
++                let cap = match stroke.line_cap {
++                    LineCap::Butt => fl_aaa::stroke::Cap::Butt,
++                    LineCap::Round => fl_aaa::stroke::Cap::Round,
++                    LineCap::Square => fl_aaa::stroke::Cap::Square,
++                };
++                let mut style = fl_aaa::stroke::StrokeStyle::new(stroke.width);
++                style.miter = stroke.miter_limit;
++                style.cap = cap;
++                style.join = join;
++                // `SkDashPathEffect::Make` 对无效间隔返回空效果：照实线描边。
++                let path_effect = stroke
++                    .dash
++                    .as_ref()
++                    .and_then(|d| fl_aaa::dash::Dash::new(d.intervals(), d.offset()));
++                let paint = fl_aaa::draw::Paint {
++                    color: rgba,
++                    stroke: Some(style),
++                    path_effect,
++                };
++                let clip = fl_aaa::draw::RasterClip::device(self.width(), self.height());
++                fl_aaa::draw::draw_path(
++                    self.data_mut(),
++                    &clip,
++                    &fl_aaa::Path::from_tiny(path),
++                    fl_aaa::FillType::WINDING,
++                    &paint,
++                    transform,
++                );
++                return;
++            }
++        }
++
+         let res_scale = PathStroker::compute_resolution_scale(&transform);
+ 
+         let dash_path;
+@@ -585,6 +650,27 @@ fn treat_as_hairline(paint: &Paint, stroke: &Stroke, mut ts: Transform) -> Optio
+ /// small constants (e.g. 2,3,4). To try to preflight issues where these optionations could turn
+ /// finite path values into infinities (or NaNs), we allow the upper drawing code to reject
+ /// the path if its bounds (in device coordinates) is too close to max float.
++
++/// fushi-layout 补丁 P4（PATCHES.md）：Skia `SkBlitter::Choose` 对 N32 目标选传统 blitter 的条件——
++/// 抗锯齿、无着色器（纯色）、SrcOver、无遮罩。满足时返回非预乘 RGBA8 颜色
++/// （`SkColor4f::toSkColor` 的四舍五入）。
++fn legacy_solid_color(paint: &Paint, mask: Option<&Mask>) -> Option<[u8; 4]> {
++    if !paint.anti_alias
++        || mask.is_some()
++        || paint.blend_mode != BlendMode::SourceOver
++        || paint.force_hq_pipeline
++    {
++        return None;
++    }
++    match &paint.shader {
++        Shader::SolidColor(color) => {
++            let c = color.to_color_u8();
++            Some([c.red(), c.green(), c.blue(), c.alpha()])
++        }
++        _ => None,
++    }
++}
++
+ pub(crate) fn is_too_big_for_math(path: &Path) -> bool {
+     // This value is just a guess. smaller is safer, but we don't want to reject largish paths
+     // that we don't have to.
 diff --git a/src/path64/cubic64.rs b/src/path64/cubic64.rs
 index ccedcfc6a2fd206812d02f152740cd7eaf844448..1398fa4b8aa59ffad1ae042505d8ee87afc8a6d4 100644
 --- a/src/path64/cubic64.rs
@@ -263,6 +617,375 @@ index ccedcfc6a2fd206812d02f152740cd7eaf844448..1398fa4b8aa59ffad1ae042505d8ee87
          if !s[0].almost_dequal_ulps(rr) && (offset == 1 || !s[1].almost_dequal_ulps(rr)) {
              s[offset] = rr;
              offset += 1;
+diff --git a/src/scan/path_aa.rs b/src/scan/path_aa.rs
+index 174522f50b307c84c99bfbe0d23aed749d5c23ae..ad70dc6af3cf5184af9c183a38f2e1f14652a2f4 100644
+--- a/src/scan/path_aa.rs
++++ b/src/scan/path_aa.rs
+@@ -4,25 +4,20 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++// fushi-layout 补丁 P3（PATCHES.md）：抗锯齿路径填充不再用 4×4 超采样扫描器（旧 Skia 的
++// `SkScan_AntiPath.cpp` 的 `SuperBlitter`），改由工作区 crate `fl_aaa` 逐位移植的 Chromium 158 Skia
++// 解析式抗锯齿扫描器（`SkScan::AntiFillPath` → `SkScan::AAAFillPath`）求覆盖率，覆盖率经下面的
++// 适配器按 Skia 的调用序列送进 tiny-skia 的真实 blitter（`RasterPipelineBlitter`，着色与混合不变）。
++
+ use core::convert::TryFrom;
++use core::num::NonZeroU16;
+ 
+-use crate::{FillRule, IntRect, LengthU32, Path, Rect};
++use crate::{FillRule, LengthU32, Path, Transform};
+ 
+-use crate::alpha_runs::AlphaRuns;
++use crate::alpha_runs::AlphaRun;
+ use crate::blitter::Blitter;
+ use crate::color::AlphaU8;
+-use crate::geom::{IntRectExt, ScreenIntRect};
+-use crate::math::left_shift;
+-
+-#[cfg(all(not(feature = "std"), feature = "no-std-float"))]
+-use tiny_skia_path::NoStdFloat;
+-
+-/// controls how much we super-sample (when we use that scan conversion)
+-const SUPERSAMPLE_SHIFT: u32 = 2;
+-
+-const SHIFT: u32 = SUPERSAMPLE_SHIFT;
+-const SCALE: u32 = 1 << SHIFT;
+-const MASK: u32 = SCALE - 1;
++use crate::geom::ScreenIntRect;
+ 
+ pub fn fill_path(
+     path: &Path,
+@@ -30,258 +25,101 @@ pub fn fill_path(
+     clip: &ScreenIntRect,
+     blitter: &mut dyn Blitter,
+ ) {
+-    // Unlike `path.bounds.to_rect()?.round_out()`,
+-    // this method rounds out first and then converts into a Rect.
+-    let ir = Rect::from_ltrb(
+-        path.bounds().left().floor(),
+-        path.bounds().top().floor(),
+-        path.bounds().right().ceil(),
+-        path.bounds().bottom().ceil(),
+-    )
+-    .and_then(|r| r.round_out());
+-    let ir = match ir {
+-        Some(v) => v,
+-        None => return,
+-    };
+-
+-    // TODO: remove
+-    // If the intersection of the path bounds and the clip bounds
+-    // will overflow 32767 when << by SHIFT, we can't supersample,
+-    // so draw without antialiasing.
+-    let clipped_ir = match ir.intersect(&clip.to_int_rect()) {
+-        Some(v) => v,
+-        None => return,
+-    };
+-    if rect_overflows_short_shift(&clipped_ir, SHIFT as i32) != 0 {
+-        super::path::fill_path(path, fill_rule, clip, blitter);
++    // `path` 已在设备坐标里（调用方先做了变换与分块平移），这里按单位矩阵交给 `skcpu::Draw::drawPath`；
++    // 设备包围盒、凸性与 32767 的裁剪上限由扫描器按 Skia 处理。
++    let (Ok(r), Ok(b)) = (i32::try_from(clip.right()), i32::try_from(clip.bottom())) else {
+         return;
+-    }
+-
+-    // TODO: remove
+-    // Our antialiasing can't handle a clip larger than 32767.
+-    // TODO: skia actually limits the clip to 32767
+-    {
+-        const MAX_CLIP_COORD: u32 = 32767;
+-        if clip.right() > MAX_CLIP_COORD || clip.bottom() > MAX_CLIP_COORD {
+-            return;
+-        }
+-    }
+-
+-    // TODO: SkScanClipper
+-    // TODO: AAA
+-
+-    fill_path_impl(path, fill_rule, &ir, clip, blitter)
+-}
+-
+-// Would any of the coordinates of this rectangle not fit in a short,
+-// when left-shifted by shift?
+-fn rect_overflows_short_shift(rect: &IntRect, shift: i32) -> i32 {
+-    debug_assert!(overflows_short_shift(8191, shift) == 0);
+-    debug_assert!(overflows_short_shift(8192, shift) != 0);
+-    debug_assert!(overflows_short_shift(32767, 0) == 0);
+-    debug_assert!(overflows_short_shift(32768, 0) != 0);
+-
+-    // Since we expect these to succeed, we bit-or together
+-    // for a tiny extra bit of speed.
+-    overflows_short_shift(rect.left(), shift)
+-        | overflows_short_shift(rect.top(), shift)
+-        | overflows_short_shift(rect.right(), shift)
+-        | overflows_short_shift(rect.bottom(), shift)
+-}
+-
+-fn overflows_short_shift(value: i32, shift: i32) -> i32 {
+-    let s = 16 + shift;
+-    (left_shift(value, s) >> s) - value
+-}
+-
+-fn fill_path_impl(
+-    path: &Path,
+-    fill_rule: FillRule,
+-    bounds: &IntRect,
+-    clip: &ScreenIntRect,
+-    blitter: &mut dyn Blitter,
+-) {
+-    // TODO: MaskSuperBlitter
+-
+-    // TODO: 15% slower than skia, find out why
+-    let mut blitter = match SuperBlitter::new(bounds, clip, blitter) {
+-        Some(v) => v,
+-        None => return, // clipped out, nothing else to do
+     };
+-
+-    let path_contained_in_clip = if let Some(bounds) = bounds.to_screen_int_rect() {
+-        clip.contains(&bounds)
+-    } else {
+-        // If bounds cannot be converted into ScreenIntRect,
+-        // the path is out of clip.
+-        false
++    let (Ok(l), Ok(t)) = (i32::try_from(clip.left()), i32::try_from(clip.top())) else {
++        return;
+     };
+-
+-    super::path::fill_path_impl(
++    let clip = fl_aaa::IRect { l, t, r, b };
++    let mut sink = SinkAdapter { blitter };
++    fl_aaa::fill_path_with_sink(
+         path,
+-        fill_rule,
++        Transform::identity(),
++        fill_rule == FillRule::EvenOdd,
+         clip,
+-        bounds.top(),
+-        bounds.bottom(),
+-        SHIFT as i32,
+-        path_contained_in_clip,
+-        &mut blitter,
++        &mut sink,
+     );
+ }
+ 
+-struct BaseSuperBlitter<'a> {
+-    real_blitter: &'a mut dyn Blitter,
+-
+-    /// Current y coordinate, in destination coordinates.
+-    curr_iy: i32,
+-    /// Widest row of region to be blitted, in destination coordinates.
+-    width: LengthU32,
+-    /// Leftmost x coordinate in any row, in destination coordinates.
+-    left: u32,
+-    /// Leftmost x coordinate in any row, in supersampled coordinates.
+-    super_left: u32,
+-
+-    /// Current y coordinate in supersampled coordinates.
+-    curr_y: i32,
+-    /// Initial y coordinate (top of bounds).
+-    top: i32,
++/// 把 `fl_aaa` 扫描器的 `SkBlitter` 调用转给 tiny-skia 的 blitter。只覆写真实
++/// `SkRasterPipelineBlitter` 覆写的接口；`blitAntiH2` / `blitAntiV2` / `blitAntiRect` 用 `fl_aaa::Sink`
++/// 的默认实现（与 `SkBlitter` 的默认实现相同，落到下面的 `blit_anti_h` / `blit_v` / `blit_rect`）。
++struct SinkAdapter<'a> {
++    blitter: &'a mut dyn Blitter,
+ }
+ 
+-impl<'a> BaseSuperBlitter<'a> {
+-    fn new(
+-        bounds: &IntRect,
+-        clip_rect: &ScreenIntRect,
+-        blitter: &'a mut dyn Blitter,
+-    ) -> Option<Self> {
+-        let sect = bounds
+-            .intersect(&clip_rect.to_int_rect())?
+-            .to_screen_int_rect()?;
+-        Some(BaseSuperBlitter {
+-            real_blitter: blitter,
+-            curr_iy: sect.top() as i32 - 1,
+-            width: sect.width_safe(),
+-            left: sect.left(),
+-            super_left: sect.left() << SHIFT,
+-            curr_y: (sect.top() << SHIFT) as i32 - 1,
+-            top: sect.top() as i32,
+-        })
++impl SinkAdapter<'_> {
++    fn length(n: i32) -> Option<LengthU32> {
++        u32::try_from(n).ok().and_then(LengthU32::new)
+     }
+ }
+ 
+-struct SuperBlitter<'a> {
+-    base: BaseSuperBlitter<'a>,
+-    runs: AlphaRuns,
+-    offset_x: usize,
+-}
+-
+-impl<'a> SuperBlitter<'a> {
+-    fn new(
+-        bounds: &IntRect,
+-        clip_rect: &ScreenIntRect,
+-        blitter: &'a mut dyn Blitter,
+-    ) -> Option<Self> {
+-        let base = BaseSuperBlitter::new(bounds, clip_rect, blitter)?;
+-        let runs_width = base.width;
+-        Some(SuperBlitter {
+-            base,
+-            runs: AlphaRuns::new(runs_width),
+-            offset_x: 0,
+-        })
+-    }
+-
+-    /// Once `runs` contains a complete supersampled row, flush() blits
+-    /// it out through the wrapped blitter.
+-    fn flush(&mut self) {
+-        if self.base.curr_iy >= self.base.top {
+-            if !self.runs.is_empty() {
+-                self.base.real_blitter.blit_anti_h(
+-                    self.base.left,
+-                    u32::try_from(self.base.curr_iy).unwrap(),
+-                    &mut self.runs.alpha,
+-                    &mut self.runs.runs,
+-                );
+-                self.runs.reset(self.base.width);
+-                self.offset_x = 0;
+-            }
+-
+-            self.base.curr_iy = self.base.top - 1;
++impl fl_aaa::Sink for SinkAdapter<'_> {
++    fn blit_h(&mut self, x: i32, y: i32, width: i32) {
++        if let (Ok(x), Ok(y), Some(w)) = (u32::try_from(x), u32::try_from(y), Self::length(width)) {
++            self.blitter.blit_h(x, y, w);
+         }
+     }
+-}
+-
+-impl Drop for SuperBlitter<'_> {
+-    fn drop(&mut self) {
+-        self.flush();
+-    }
+-}
+-
+-impl Blitter for SuperBlitter<'_> {
+-    /// Blits a row of pixels, with location and width specified
+-    /// in supersampled coordinates.
+-    fn blit_h(&mut self, mut x: u32, y: u32, mut width: LengthU32) {
+-        let iy = (y >> SHIFT) as i32;
+-        debug_assert!(iy >= self.base.curr_iy);
+ 
+-        // hack, until I figure out why my cubics (I think) go beyond the bounds
+-        match x.checked_sub(self.base.super_left) {
+-            Some(n) => x = n,
+-            None => {
+-                width = LengthU32::new(x + width.get()).unwrap();
+-                x = 0;
++    /// `SkRasterPipelineBlitter::blitAntiH`：相邻同值像素并成一个游程（逐像素结果与游程划分无关）。
++    fn blit_anti_h(&mut self, x: i32, y: i32, aa: &[u8]) {
++        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
++            return;
++        };
++        if aa.is_empty() {
++            return;
++        }
++        let mut alphas: alloc::vec::Vec<AlphaU8> = alloc::vec![0; aa.len() + 1];
++        let mut runs: alloc::vec::Vec<AlphaRun> = alloc::vec![None; aa.len() + 1];
++        let mut i = 0;
++        while i < aa.len() {
++            let a = aa[i];
++            let mut n = 1;
++            while i + n < aa.len() && aa[i + n] == a && n < usize::from(u16::MAX) {
++                n += 1;
+             }
++            alphas[i] = a;
++            runs[i] = u16::try_from(n).ok().and_then(NonZeroU16::new);
++            i += n;
+         }
++        self.blitter.blit_anti_h(x, y, &mut alphas, &mut runs);
++    }
+ 
+-        debug_assert!(y as i32 >= self.base.curr_y);
+-        if self.base.curr_y != y as i32 {
+-            self.offset_x = 0;
+-            self.base.curr_y = y as i32;
++    fn blit_v(&mut self, x: i32, y: i32, height: i32, alpha: u8) {
++        if let (Ok(x), Ok(y), Some(h)) = (u32::try_from(x), u32::try_from(y), Self::length(height))
++        {
++            self.blitter.blit_v(x, y, h, alpha);
+         }
++    }
+ 
+-        if iy != self.base.curr_iy {
+-            // new scanline
+-            self.flush();
+-            self.base.curr_iy = iy;
++    fn blit_rect(&mut self, x: i32, y: i32, width: i32, height: i32) {
++        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
++            u32::try_from(x),
++            u32::try_from(y),
++            u32::try_from(width),
++            u32::try_from(height),
++        ) else {
++            return;
++        };
++        if let Some(r) = ScreenIntRect::from_xywh(x, y, w, h) {
++            self.blitter.blit_rect(&r);
+         }
++    }
+ 
+-        let start = x;
+-        let stop = x + width.get();
+-
+-        debug_assert!(stop > start);
+-        // integer-pixel-aligned ends of blit, rounded out
+-        let mut fb = start & MASK;
+-        let mut fe = stop & MASK;
+-        let mut n: i32 = (stop as i32 >> SHIFT) - (start as i32 >> SHIFT) - 1;
+-
+-        if n < 0 {
+-            fb = fe - fb;
+-            n = 0;
+-            fe = 0;
+-        } else {
+-            if fb == 0 {
+-                n += 1;
+-            } else {
+-                fb = SCALE - fb;
++    /// `SkRasterPipelineBlitter::blitMask`（A8 掩码）：每个像素按掩码值做 `lerp_u8` / `scale_u8`。
++    /// tiny-skia 的掩码 blitter 只接受两像素的内联掩码，这里逐像素以高 1 的竖条（同一条
++    /// `lerp_u8` 管线）写出；覆盖率为 0 的像素不变，跳过。
++    fn blit_mask(&mut self, mask: &fl_aaa::MaskRef, clip: &fl_aaa::IRect) {
++        for y in clip.t..clip.b {
++            for x in clip.l..clip.r {
++                let a = mask.get(x, y);
++                if a != 0 {
++                    self.blit_v(x, y, 1, a);
++                }
+             }
+         }
+-
+-        let max_value = u8::try_from((1 << (8 - SHIFT)) - (((y & MASK) + 1) >> SHIFT)).unwrap();
+-        self.offset_x = self.runs.add(
+-            x >> SHIFT,
+-            coverage_to_partial_alpha(fb),
+-            n as usize,
+-            coverage_to_partial_alpha(fe),
+-            max_value,
+-            self.offset_x,
+-        );
+     }
+ }
+-
+-// coverage_to_partial_alpha() is being used by AlphaRuns, which
+-// *accumulates* SCALE pixels worth of "alpha" in [0,(256/SCALE)]
+-// to produce a final value in [0, 255] and handles clamping 256->255
+-// itself, with the same (alpha - (alpha >> 8)) correction as
+-// coverage_to_exact_alpha().
+-fn coverage_to_partial_alpha(mut aa: u32) -> AlphaU8 {
+-    aa <<= 8 - 2 * SHIFT;
+-    aa as AlphaU8
+-}
 diff --git a/src/wide/f32x4_t.rs b/src/wide/f32x4_t.rs
 index 21d5140f03cd970c302bbfc7d63180522150336a..ca57234a1fac97bc6b433f91d85edd286cb7c986 100644
 --- a/src/wide/f32x4_t.rs

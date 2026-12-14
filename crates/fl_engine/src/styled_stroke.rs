@@ -1,7 +1,7 @@
 //! Blink 的点线 / 虚线描边：`StyledStrokeData`（`SetupPaint` / `SetupPaintDashPathEffect` /
 //! `DashEffectFromStrokeStyle`）与 `box_border_painter.cc` 的直边画法（`DrawLineWithStyle`、
-//! `EnforceDotsAtEndpoints`、`DrawDashedOrDottedBoxSide`），落到 `aaa_dash.rs` 的
-//! `SkDashPathEffect` 与 `aaa_draw.rs` 的 `drawLine` / `drawPath`。
+//! `EnforceDotsAtEndpoints`、`DrawDashedOrDottedBoxSide`），落到 `fl_aaa::dash` 的
+//! `SkDashPathEffect` 与 `fl_aaa::draw` 的 `drawLine` / `drawPath`。
 //!
 //! 对照源码（Chromium `refs/branch-heads/8127`）：
 //! - `third_party/blink/renderer/platform/graphics/styled_stroke_data.cc`：`SelectBestDashGap`、
@@ -19,7 +19,7 @@
 //! border_line 展开成填充命令；`draw_dashed_or_dotted_box_side` 等直边入口目前只在测试里调用。
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::aaa::{
+use fl_aaa::{
     self,
     dash::Dash,
     draw::{Paint, RasterClip},
@@ -196,7 +196,13 @@ pub(crate) fn setup_paint(
 /// `GraphicsContext::DrawRect(SkRect, fill_flags)`：首尾点（整数矩形，抗锯齿与否结果相同）。
 fn draw_dot(surface: &mut Pixmap, clip: &RasterClip, rect: [f32; 4], color: [u8; 4]) {
     let paint = Paint::solid(color, None);
-    aaa::draw::draw_rect(surface, clip, rect, &paint, Transform::identity());
+    fl_aaa::draw::draw_rect(
+        surface.data_mut(),
+        clip,
+        rect,
+        &paint,
+        Transform::identity(),
+    );
 }
 
 /// `EnforceDotsAtEndpoints`：细点线（宽度不超过 3）的长度不是宽度的奇数倍时，显式画首、尾点，
@@ -351,7 +357,14 @@ pub(crate) fn draw_line_with_style(
             p2.1 += 0.5;
         }
     }
-    aaa::draw::draw_line(surface, clip, p1, p2, &paint, Transform::identity());
+    fl_aaa::draw::draw_line(
+        surface.data_mut(),
+        clip,
+        p1,
+        p2,
+        &paint,
+        Transform::identity(),
+    );
 }
 
 /// 边框的哪一侧（`BoxSide`）。直边入口目前只有测试调用（只用到上边），其余变体保留给
@@ -434,7 +447,7 @@ pub(crate) fn stroke_rrect(
     let [x, y, w, h] = rect;
     let ltrb = [s(x), s(y), s(x + w), s(y + h)];
     let rr = RRect::new(ltrb, radii.map(|[a, b]| [s(a), s(b)]));
-    let mut path = aaa::Path::new();
+    let mut path = fl_aaa::Path::new();
     path.add_rrect(&rr, 0);
     let mut stroke = Stroke::new(s(width));
     if round_cap {
@@ -445,7 +458,14 @@ pub(crate) fn stroke_rrect(
         stroke: Some(stroke),
         path_effect: dash.and_then(|[on, off]| Dash::new(&[s(on), s(off)], 0.)),
     };
-    aaa::draw::draw_path(surface, clip, &path, aaa::FillType::WINDING, &paint, xf);
+    fl_aaa::draw::draw_path(
+        surface.data_mut(),
+        clip,
+        &path,
+        fl_aaa::FillType::WINDING,
+        &paint,
+        xf,
+    );
 }
 
 #[cfg(test)]

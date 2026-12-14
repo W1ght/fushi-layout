@@ -16,3 +16,11 @@
 `no-std-float` 特性原来打开可选依赖 `libm`，现在 `libm` 是必选依赖，该特性改为空列表；`src/scalar.rs` 里 no_std 时用的 `NoStdFloat`（本来就转发到 `libm`）未改。
 
 涉及文件：`Cargo.toml`、`src/lib.rs`、`src/det_math.rs`、`src/path_geometry.rs`、`src/transform.rs`。
+
+## P2 `StrokeDash` 公开虚线间隔与相位
+
+`src/dash.rs`：给 `StrokeDash` 加两个只读访问器 `intervals()`（构造时给的间隔数组）与 `offset()`（规范到 `[0, 间隔和)` 的相位），不改任何算法。
+
+原因：内置 tiny-skia 的补丁 P4 把纯色描边交给 fl_aaa 移植的 `SkDashPathEffect`，需要取回原始间隔与相位重新按 Skia 的规则构造虚线效果；`SkDashPathEffect` 对相位同样取模，传入规范后的相位结果不变。
+
+涉及文件：`src/dash.rs`。
