@@ -89,16 +89,16 @@
       "total": 15
     },
     "dict-mdx/box-decoration": {
-      "pass": 9,
-      "total": 9
+      "pass": 15,
+      "total": 15
     },
     "dict-mdx/css-cascade": {
       "pass": 9,
       "total": 9
     },
     "dict-mdx/custom-properties": {
-      "pass": 12,
-      "total": 12
+      "pass": 18,
+      "total": 18
     },
     "dict-mdx/entry-links": {
       "pass": 15,
@@ -149,8 +149,8 @@
       "total": 3
     },
     "dict-mdx/scripts": {
-      "pass": 6,
-      "total": 6
+      "pass": 12,
+      "total": 12
     },
     "dict-mdx/selectors": {
       "pass": 6,
@@ -221,15 +221,15 @@
       "total": 6
     },
     "emoji/font-fallback": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "emoji/variation-selectors": {
-      "pass": 0,
+      "pass": 6,
       "total": 6
     },
     "emoji/zwj-sequences": {
-      "pass": 0,
+      "pass": 6,
       "total": 6
     },
     "ethiopic/line-break": {
@@ -385,11 +385,11 @@
       "total": 6
     },
     "lao/dictionary-line-break": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "lao/marks": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "latin/combining-marks": {
@@ -421,11 +421,11 @@
       "total": 6
     },
     "mongolian/joining": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "mongolian/vertical": {
-      "pass": 0,
+      "pass": 6,
       "total": 6
     },
     "myanmar/dictionary-line-break": {

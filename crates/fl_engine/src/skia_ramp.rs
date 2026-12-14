@@ -20,7 +20,7 @@ struct Ramp {
 impl Ramp {
     fn row(&self, t: f32, y: usize) -> Row {
         let color: Rgb =
-            std::array::from_fn(|i| self.delta[i].mul_add(t.clamp(0., 1.), self.start[i]));
+            std::array::from_fn(|i| libm::fmaf(self.delta[i], t.clamp(0., 1.), self.start[i]));
         std::array::from_fn(|x| {
             let d = (noise::dither(x as u32, y as u32) / 255.) as f32;
             color.map(|v| (v + d).clamp(0., 1.))
@@ -101,7 +101,7 @@ impl Sampler {
                 let texel = row[(ix.floor() as i32).rem_euclid(self.width) as usize % 8];
                 alpha += wx * wy;
                 for i in 0..3 {
-                    color[i] = (wx * wy).mul_add(texel[i], color[i]);
+                    color[i] = libm::fmaf(wx * wy, texel[i], color[i]);
                 }
             }
         }
@@ -121,12 +121,12 @@ impl Sampler {
         let tx = (x as f32 - self.origin[0]) * sx;
         let ty = (y as f32 - self.origin[1]) * sy;
         for j in 0..h {
-            let v = (j as f32 + 0.5).mul_add(sy, ty);
+            let v = libm::fmaf(j as f32 + 0.5, sy, ty);
             let direct = self.rows.is_empty().then(|| self.ramp.row(v, j as usize));
             for i in 0..w {
                 let (rgb, alpha) = match &direct {
                     Some(row) => (row[i as usize % 8], 1.),
-                    None => self.sample((i as f32 + 0.5).mul_add(sx, tx), v),
+                    None => self.sample(libm::fmaf(i as f32 + 0.5, sx, tx), v),
                 };
                 for v in [rgb[0], rgb[1], rgb[2], alpha] {
                     pixels.extend_from_slice(&v.to_ne_bytes());

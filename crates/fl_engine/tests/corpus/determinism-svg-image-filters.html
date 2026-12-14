@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>跨平台确定性：SVG 图片里的 feColorMatrix、feComponentTransfer、光照滤镜与 color-dodge / color-burn 混合（滤镜与光栅化进入绘制）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+img { display: block; margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<img alt="" width="120" height="80" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'> <defs><filter id='f' x='0' y='0' width='1' height='1' color-interpolation-filters='sRGB'> <feColorMatrix type='hueRotate' values='41.7'/><feColorMatrix type='saturate' values='0.63'/></filter> <linearGradient id='g' x1='0' x2='1'><stop offset='0' stop-color='%23d23f31'/><stop offset='1' stop-color='%232f6fd1'/></linearGradient></defs> <rect width='120' height='80' fill='url(%23g)' filter='url(%23f)'/> </svg>">
+<img alt="" width="120" height="80" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'> <defs><filter id='f' x='0' y='0' width='1' height='1' color-interpolation-filters='sRGB'> <feComponentTransfer><feFuncR type='gamma' amplitude='1.1' exponent='0.63' offset='0.02'/> <feFuncG type='gamma' amplitude='0.9' exponent='1.73' offset='0'/><feFuncB type='gamma' amplitude='1' exponent='2.31' offset='0.05'/></feComponentTransfer></filter> <linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23f4e1b0'/><stop offset='1' stop-color='%233b5d7a'/></linearGradient></defs> <rect width='120' height='80' fill='url(%23g)' filter='url(%23f)'/> </svg>">
+<img alt="" width="120" height="80" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'> <defs> <filter id='d' x='0' y='0' width='1' height='1' color-interpolation-filters='sRGB'> <feGaussianBlur in='SourceAlpha' stdDeviation='3.3' result='b'/> <feDiffuseLighting in='b' surfaceScale='4.2' diffuseConstant='0.9' lighting-color='%23f5d08a'><feDistantLight azimuth='37.5' elevation='29.3'/></feDiffuseLighting></filter> <filter id='s' x='0' y='0' width='1' height='1' color-interpolation-filters='sRGB'> <feGaussianBlur in='SourceAlpha' stdDeviation='2.1' result='b'/> <feSpecularLighting in='b' surfaceScale='3.1' specularConstant='1.2' specularExponent='13.7' lighting-color='%23ffffff' result='l'> <feSpotLight x='22' y='14' z='48' pointsAtX='40' pointsAtY='40' pointsAtZ='0' specularExponent='3.3' limitingConeAngle='31.4'/></feSpecularLighting> <feComposite in='l' in2='SourceGraphic' operator='arithmetic' k1='0' k2='1' k3='1' k4='0'/></filter> </defs> <circle cx='30' cy='40' r='23' fill='%237a4b9c' filter='url(%23d)'/> <circle cx='90' cy='40' r='23' fill='%232a7f62' filter='url(%23s)'/> </svg>">
+<img alt="" width="120" height="80" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'> <g style='isolation:isolate'> <rect x='4' y='6' width='112' height='68' rx='9' fill='%233a6ea5'/> <circle cx='40' cy='40' r='27' fill='%23d98c3f' fill-opacity='0.83' style='mix-blend-mode:color-dodge'/> <circle cx='80' cy='40' r='27' fill='%238fd16a' fill-opacity='0.77' style='mix-blend-mode:color-burn'/> <path d='M 8 70 C 35 10 85 95 112 18' fill='none' stroke='%23f2f2f2' stroke-width='5.5' stroke-linecap='round' style='mix-blend-mode:color-dodge'/> </g> </svg>">
+</body>
+</html>

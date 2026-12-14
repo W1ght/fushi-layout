@@ -406,11 +406,11 @@ pub(crate) fn enqueue(
         let mut image = Pixmap::new(iw, ih).ok_or("渐变图片分配失败")?;
         let (dx, dy) = match g.direction {
             Direction::Angle(degrees) => {
-                let (sin, cos) = degrees.to_radians().sin_cos();
+                let (sin, cos) = libm::sincos(degrees.to_radians());
                 (sin, -cos)
             }
             Direction::Corner(a, b) => {
-                let n = (a * h).hypot(b * w);
+                let n = libm::hypot(a * h, b * w);
                 (a * h / n, b * w / n)
             }
         };
@@ -489,7 +489,7 @@ pub(crate) fn enqueue(
                     };
                     let [rx, ry] = radii[corner];
                     if rx > 0. && ry > 0. && cx < rx && cy < ry {
-                        let distance = ((1. - cx / rx).hypot(1. - cy / ry) - 1.) * rx.min(ry);
+                        let distance = (libm::hypot(1. - cx / rx, 1. - cy / ry) - 1.) * rx.min(ry);
                         coverage = (0.5 - distance * dpr).clamp(0., 1.);
                     }
                 }

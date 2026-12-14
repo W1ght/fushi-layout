@@ -1851,7 +1851,7 @@ fn parse_font_skew(value: &str, inherited: f64) -> Option<f64> {
             if !(-90.0..=90.0).contains(&degrees) {
                 return None;
             }
-            degrees.clamp(-89., 89.).to_radians().tan()
+            libm::tan(degrees.clamp(-89., 89.).to_radians())
         }
         _ => return None,
     };

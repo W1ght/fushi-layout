@@ -549,6 +549,15 @@ writeFileSync(out, JSON.stringify({
 }
 
 fn run_pipeline_cli(tmp: &Path, engine_role: &str) -> std::process::Output {
+    run_pipeline_cli_with(tmp, engine_role, Some("freetype"))
+}
+
+/// `glyph_metrics` 为 `None` 时清掉 `FL_GLYPH_METRICS`，检验 `--ref-cmd` 下不按本机平台猜后端。
+fn run_pipeline_cli_with(
+    tmp: &Path,
+    engine_role: &str,
+    glyph_metrics: Option<&str>,
+) -> std::process::Output {
     let bin = env!("CARGO_BIN_EXE_fl-conformance");
     let conf = tmp.join("conformance");
     fs::create_dir_all(conf.join("fonts")).unwrap();
@@ -562,7 +571,12 @@ fn run_pipeline_cli(tmp: &Path, engine_role: &str) -> std::process::Output {
         "node \"{}\" {engine_role} {{html}} {{out}} {{case_id}} {{variant}}",
         sides.display()
     );
-    Command::new(bin)
+    let mut command = Command::new(bin);
+    match glyph_metrics {
+        Some(name) => command.env("FL_GLYPH_METRICS", name),
+        None => command.env_remove("FL_GLYPH_METRICS"),
+    };
+    command
         .args([
             "fuzz",
             "run",
@@ -658,6 +672,26 @@ fn cli_fuzz_run_all_pass_and_tool_error() {
         out.status.code(),
         Some(2),
         "被测端退出码不在约定内必须按工具错误中止"
+    );
+    assert!(!tmp.join("conformance/corpus").exists());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_fuzz_run_with_ref_cmd_requires_glyph_metrics() {
+    // 自定义参考命令可能在别处生成参考答案，未设置 FL_GLYPH_METRICS 时必须报错，不按本机平台猜。
+    let tmp = temp_dir("pipeline-no-backend");
+    let out = run_pipeline_cli_with(&tmp, "engine-ok", None);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("FL_GLYPH_METRICS"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(!tmp.join("conformance/corpus").exists());
     let _ = fs::remove_dir_all(&tmp);

@@ -65,11 +65,19 @@ Pick a script or a feature, claim the issue, and fix things one class at a time.
 
 ## License
 
-MPL-2.0. See [LICENSE](LICENSE). The test fonts are under OFL-1.1; they are downloaded by script and not stored in the repo.
+fushi-layout's own code is MPL-2.0. See [LICENSE](LICENSE).
+
+Third-party code and data keep their original licenses:
+
+- The crates vendored under `third_party/*` keep their upstream licenses; the `LICENSE*` files and `Cargo.toml` in each directory are authoritative. kurbo, resvg, svgtypes and usvg are MIT OR Apache-2.0; pxfm is BSD-3-Clause OR Apache-2.0; tiny-skia and tiny-skia-path are BSD-3-Clause; rquickjs-sys is MIT.
+- rquickjs-sys bundles QuickJS-ng (MIT, `third_party/rquickjs-sys/quickjs/LICENSE`). Its `src/det_math.rs` ports math code from V8's `src/base/ieee754.cc` (V8 BSD-3-Clause, plus the Sun fdlibm notice that file carries). Its `src/glibc_tanh.rs` ports fdlibm `s_tanh.c` / `s_expm1.c` as shipped in glibc 2.43, under the Sun fdlibm notice, including Naohiko Shimizu's 1997 modification.
+- Dictionary data embedded in the engine, such as `crates/fl_engine/data/lao` and `crates/fl_engine/data/khmer`, is covered by the `LICENSE` file in each directory (Unicode-3.0 / ICU).
+
+[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) lists every crate linked into the engine binary, including the extra crates of the optional `windows-skia` feature, with its version, SPDX license, copyright lines and full license text. Regenerate it with `node tools/third_party_notices.mjs` after dependency changes. The test fonts are under OFL-1.1. They are downloaded by script, are not stored in the repo, and are not part of the binary.
 
 ## 中文简介
 
-用 Rust 写的原生 HTML/CSS 排版引擎，目标是覆盖所有主要文字，包括竖排、注音和词典条目，并且全自动地与真实浏览器对照验证。引擎已接入七维布局、绘制和 WPT 对照，宿主切换仍需通过所有验收项。欢迎认领文字或特性，中英文 issue / PR 都可以。
+用 Rust 写的原生 HTML/CSS 排版引擎，目标是覆盖所有主要文字，包括竖排、注音和词典条目，并且全自动地与真实浏览器对照验证。引擎已接入七维布局、绘制和 WPT 对照，宿主切换仍需通过所有验收项。欢迎认领文字或特性，中英文 issue / PR 都可以。本项目代码以 MPL-2.0 发布；`third_party/*` 下内置的 crate（含 QuickJS-ng 及移植自 V8 / fdlibm 的数学代码）与 `crates/fl_engine/data/*` 下的词典数据各自保留原许可，汇总见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
 
 ---
 

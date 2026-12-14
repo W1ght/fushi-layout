@@ -15,6 +15,7 @@ concurrency:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -24,6 +25,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # 内置第三方 crate：与 crates.io 原包的差异只能是登记的补丁，编译源码里不得出现平台 libm 与架构相关调用
+      # （third_party/vendor.json、各目录 PATCHES.md；docs/conformance.md「跨平台确定性」）；Cargo.lock 里的
+      # 外部 crate 必须在 third_party/dependency_audit.json 审计登记，平台条件只允许 platform_allow.json 里的条目。
+      - name: 内置第三方 crate 守卫
+        run: |
+          cargo fetch --locked
+          node --test third_party/check_vendor.test.mjs
+          node third_party/check_vendor.mjs
+      # 引擎二进制的第三方许可汇总（THIRD_PARTY_NOTICES）须与 Cargo.lock 和各包的许可证文件一致。
+      - name: 第三方许可声明与依赖一致
+        run: node tools/third_party_notices.mjs --check
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
       - run: cargo test
       - name: 覆盖守卫 CLI 自检
@@ -33,12 +45,16 @@ jobs:
 
   windows-painter:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Windows 原生绘制端 clippy
+        run: cargo clippy --locked --all-targets --features fl_engine/windows-skia -- -D warnings
       - name: Windows 原生绘制与字体轴测试
         run: |
           node conformance/fonts/fetch_fonts.mjs
@@ -57,7 +73,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: conformance/fonts/files
-          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
+          key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
       - name: 编译 WKWebView 宿主
         run: swiftc -O conformance/reference/wkwebview_host.swift -o "$RUNNER_TEMP/wkhost"
@@ -67,8 +83,305 @@ jobs:
           dpr="$(echo 'import AppKit; print(Int(NSScreen.main?.backingScaleFactor ?? 1))' | swift -)"
           FL_WK_DPR="$dpr" FL_WK_HOST="$RUNNER_TEMP/wkhost" node --test conformance/reference/script_clock.browser.test.mjs
 
+  # 跨平台确定性：同一输入、同一选项在各平台、各架构、32 / 64 位构建上的 L1 转储、显示列表、fl-display/1 帧与
+  # CPU 绘制的 PNG 必须逐字节相同（docs/conformance.md「跨平台确定性」）。每一路都是必需检查（见 PR 说明）。
+  # macos-latest 与 ubuntu-24.04-arm 是 arm64（FMA 硬件、Apple libm / aarch64 glibc）；i686 覆盖 32 位
+  # usize 与 32 位 x86 的 C 编译；windows-skia 一路检验 Windows 原生绘制特性不改变可移植输出。
+  determinism:
+    name: determinism (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: '', features: '' }
+          - { name: linux-i686, os: ubuntu-latest, target: i686-unknown-linux-gnu, features: '' }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: '', features: '' }
+          - { name: windows-x86_64, os: windows-latest, target: '', features: '' }
+          - { name: windows-i686, os: windows-latest, target: i686-pc-windows-msvc, features: '' }
+          - { name: windows-x86_64-skia, os: windows-latest, target: '', features: fl_engine/windows-skia }
+          - { name: macos-arm64, os: macos-latest, target: '', features: '' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET_ARGS: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+      FEATURE_ARGS: ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+      BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
+      - name: 32 位 Linux 的 C 工具链
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+      - name: QuickJS 确定性数学（本平台实测；必须真的执行了这一个测试）
+        run: |
+          set -euo pipefail
+          cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests math_functions_use_deterministic_libm \
+            -- --exact 2>&1 | tee "$RUNNER_TEMP/math.log"
+          grep -Eq 'test result: ok\. 1 passed' "$RUNNER_TEMP/math.log"
+      - run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
+      - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
+        run: >-
+          node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
+          --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance"
+      # 先只上传摘要；全量产物暂存进本次运行专用的缓存，只有摘要不一致时 determinism-compare 才取回。
+      - name: 输出摘要与全量暂存
+        run: |
+          set -euo pipefail
+          node crates/fl_engine/scripts/determinism_dump.mjs manifest determinism-out "determinism-hash/${{ matrix.name }}.json"
+          mkdir -p determinism-full
+          mv determinism-out "determinism-full/${{ matrix.name }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: determinism-hash-${{ matrix.name }}
+          path: determinism-hash
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: determinism-full/${{ matrix.name }}
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+          enableCrossOsArchive: true
+
+  # Android（bionic）：NDK 交叉编译 aarch64 与 x86_64，x86_64 在模拟器里实测（GitHub 托管的 arm64 runner
+  # 不支持嵌套虚拟化，arm64 实测由上面的 linux-aarch64 / macos-arm64 覆盖）。
+  determinism-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      ANDROID_API: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android, x86_64-linux-android, i686-linux-android, armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: android
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+      - name: NDK 工具链
+        run: |
+          set -euo pipefail
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/clang"
+          for t in aarch64 x86_64; do
+            up=$(echo "$t" | tr a-z A-Z)
+            {
+              echo "CC_${t}_linux_android=$bin/${t}-linux-android${ANDROID_API}-clang"
+              echo "AR_${t}_linux_android=$bin/llvm-ar"
+              echo "CARGO_TARGET_${up}_LINUX_ANDROID_LINKER=$bin/${t}-linux-android${ANDROID_API}-clang"
+            } >> "$GITHUB_ENV"
+          done
+          # 32 位：i686 与 armv7（工具链前缀 armv7a-…-androideabi）。
+          {
+            echo "CC_i686_linux_android=$bin/i686-linux-android${ANDROID_API}-clang"
+            echo "AR_i686_linux_android=$bin/llvm-ar"
+            echo "CARGO_TARGET_I686_LINUX_ANDROID_LINKER=$bin/i686-linux-android${ANDROID_API}-clang"
+            echo "CC_armv7_linux_androideabi=$bin/armv7a-linux-androideabi${ANDROID_API}-clang"
+            echo "AR_armv7_linux_androideabi=$bin/llvm-ar"
+            echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$bin/armv7a-linux-androideabi${ANDROID_API}-clang"
+          } >> "$GITHUB_ENV"
+      # 词典脚本用例只认编译期仓库根（CARGO_MANIFEST_DIR）下的语料，所以在主机上与设备镜像相同的绝对路径
+      # /data/local/tmp/fl 构建，产物仍放在工作区的 target/（沿用缓存）。
+      - name: 在与设备镜像相同的绝对路径放一份仓库
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /data/local/tmp/fl
+          sudo chown -R "$(id -u):$(id -g)" /data
+          rsync -a --exclude target --exclude .git ./ /data/local/tmp/fl/
+          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      # aarch64、i686、armv7 只交叉编译（链接通过、使用各自的预生成绑定），x86_64 另在模拟器里实测。
+      - name: 交叉编译 Android 引擎（aarch64 / x86_64 / i686 / armv7）、主机 fl-conformance、Android 测试程序
+        working-directory: /data/local/tmp/fl
+        run: |
+          set -euo pipefail
+          for t in aarch64-linux-android x86_64-linux-android i686-linux-android armv7-linux-androideabi; do
+            cargo build --locked --release --target "$t" -p fl_engine
+            file "$CARGO_TARGET_DIR/$t/release/fl-engine"
+          done
+          cargo build --locked --release -p fl_conformance
+          exe=$(cargo test --locked --release --target x86_64-linux-android -p fl_script --test script_tests --no-run \
+            --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)
+          test -n "$exe"
+          echo "SCRIPT_TESTS=$exe" >> "$GITHUB_ENV"
+      - name: 启用 KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: 模拟器里实测（x86_64 Android 14）
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disk-size: 6G
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          working-directory: /data/local/tmp/fl
+          script: bash crates/fl_engine/scripts/android_determinism.sh "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine" "$SCRIPT_TESTS" "$CARGO_TARGET_DIR/release/fl-conformance" determinism-out
+      - name: 输出摘要与全量暂存
+        run: |
+          set -euo pipefail
+          node crates/fl_engine/scripts/determinism_dump.mjs manifest /data/local/tmp/fl/determinism-out determinism-hash/android-x86_64.json
+          mkdir -p determinism-full
+          mv /data/local/tmp/fl/determinism-out determinism-full/android-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: determinism-hash-android-x86_64
+          path: determinism-hash
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: determinism-full/android-x86_64
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-android-x86_64
+          enableCrossOsArchive: true
+
+  # 上游任何一路没成功也要运行并显式判红，不能因为被跳过而不出结论。
+  determinism-compare:
+    needs: [determinism, determinism-android]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write # 结束时删除本次运行暂存的全量产物缓存
+    steps:
+      - name: 上游各平台输出都已生成
+        env:
+          DESKTOP: ${{ needs.determinism.result }}
+          ANDROID: ${{ needs.determinism-android.result }}
+        run: |
+          if [ "$DESKTOP" != success ] || [ "$ANDROID" != success ]; then
+            echo "上游平台没有全部成功（determinism: $DESKTOP，determinism-android: $ANDROID），无法确认跨平台一致" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: determinism-hash-*
+          path: determinism-hash
+          merge-multiple: true
+      - name: 先比各平台输出摘要
+        id: hash
+        run: >-
+          FL_DIFFERING=differing.txt node crates/fl_engine/scripts/determinism_dump.mjs compare-manifests
+          determinism-hash/linux-x86_64.json determinism-hash/linux-i686.json determinism-hash/linux-aarch64.json determinism-hash/windows-x86_64.json determinism-hash/windows-i686.json determinism-hash/windows-x86_64-skia.json determinism-hash/macos-arm64.json determinism-hash/android-x86_64.json
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() && steps.hash.outcome == 'failure'
+        with:
+          path: determinism-full/linux-x86_64
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-linux-x86_64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() && steps.hash.outcome == 'failure'
+        with:
+          path: determinism-full/linux-i686
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-linux-i686
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() && steps.hash.outcome == 'failure'
+        with:
+          path: determinism-full/linux-aarch64
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-linux-aarch64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() && steps.hash.outcome == 'failure'
+        with:
+          path: determinism-full/windows-x86_64
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-windows-x86_64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() && steps.hash.outcome == 'failure'
+        with:
+          path: determinism-full/windows-i686
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-windows-i686
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() && steps.hash.outcome == 'failure'
+        with:
+          path: determinism-full/windows-x86_64-skia
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-windows-x86_64-skia
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() && steps.hash.outcome == 'failure'
+        with:
+          path: determinism-full/macos-arm64
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-macos-arm64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() && steps.hash.outcome == 'failure'
+        with:
+          path: determinism-full/android-x86_64
+          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-android-x86_64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: 摘要不一致：取回全量逐字节比较，列出首处差异
+        if: failure() && steps.hash.outcome == 'failure'
+        run: |
+          set -uo pipefail
+          node crates/fl_engine/scripts/determinism_dump.mjs compare determinism-full/linux-x86_64 determinism-full/linux-i686 determinism-full/linux-aarch64 determinism-full/windows-x86_64 determinism-full/windows-i686 determinism-full/windows-x86_64-skia determinism-full/macos-arm64 determinism-full/android-x86_64
+          mkdir -p determinism-diff
+          for d in determinism-full/*; do
+            while IFS= read -r f; do
+              if [ -f "$d/$f" ]; then mkdir -p "determinism-diff/$(basename "$d")/$(dirname "$f")"; cp "$d/$f" "determinism-diff/$(basename "$d")/$f"; fi
+            done < differing.txt
+          done
+          exit 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && steps.hash.outcome == 'failure'
+        with:
+          name: determinism-differing
+          path: determinism-diff
+          retention-days: 7
+      - name: 删除本次运行暂存的全量产物缓存
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in linux-x86_64 linux-i686 linux-aarch64 windows-x86_64 windows-i686 windows-x86_64-skia macos-arm64 android-x86_64; do
+            gh cache delete "determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-$n" -R "$GITHUB_REPOSITORY" || true
+          done
+
   reference:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -98,6 +411,25 @@ jobs:
           node --test conformance/hosts/fushi/classify.test.mjs
           for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/reader/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/reference/extract.stress.test.mjs
+      # Math.tanh 与参考端一致性哨兵（third_party/rquickjs-sys/PATCHES.md P10）：Chrome 158 的 Math.tanh 是本机
+      # glibc 的 tanh。在这台与生成参考答案同种的 runner 上，用 C 程序调用 glibc tanh 输出约 4.9 万个输入
+      # （含 expm1 归约 k 的取整边界）的位模式，与引擎 QuickJS 的移植实现逐位比较；runner 的 glibc 一变就判红。
+      - name: Math.tanh 与参考机器 glibc 逐位比较
+        run: |
+          set -euo pipefail
+          libm="$(gcc -print-file-name=libm.so.6)"
+          [ -e "$libm" ] || libm="$(ldconfig -p | awk '/libm\.so\.6 .*x86-64/ {print $NF; exit}')"
+          dpkg-query -W libc6
+          sha256sum "$libm"
+          for sym in tanh expm1; do
+            read -r addr size < <(nm -D --defined-only -S "$libm" | awk -v s="$sym" '{n = $4; sub(/@.*/, "", n)} n == s && ($3 == "T" || $3 == "W" || $3 == "i") {print $1, $2; exit}')
+            echo "== $sym @0x$addr size 0x$size"
+            objdump -d --no-show-raw-insn --start-address="0x$addr" --stop-address="$(printf '0x%x' $((0x$addr + 0x$size)))" "$libm"
+          done
+          gcc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
+          "$RUNNER_TEMP/tanh_ref" > "$RUNNER_TEMP/tanh_pairs.txt"
+          FL_TANH_PAIRS="$RUNNER_TEMP/tanh_pairs.txt" cargo test --locked --release -p fl_script --test script_tests \
+            tanh_matches_reference_glibc -- --ignored --exact --nocapture
       - name: 安装锁定版本的 Chrome for Testing
         env:
           CHROME_VERSION: '158.0.8127.88'

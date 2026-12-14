@@ -6,6 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { orderedJobs, parseBatch } from '../../../crates/fl_engine/scripts/ordered_jobs.mjs';
+import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
 import { painterFeatures } from '../../../crates/fl_engine/scripts/painter.mjs';
 import { formatVariantId } from '../../reference/matrix_inject.mjs';
 import { matrixArgs, selectCases, validateLayout } from './collect_evidence.mjs';
@@ -21,7 +22,7 @@ function check(ok, message) {
 }
 
 function parseArgs(argv) {
-  const flags = new Set(['--painter', '--out', '--bin-dir', '--engine-sha256', '--differ-sha256', '--jobs', '--hyphen-data']);
+  const flags = new Set(['--painter', '--out', '--bin-dir', '--engine-sha256', '--differ-sha256', '--jobs', '--hyphen-data', '--glyph-metrics']);
   const args = new Map();
   for (let i = 0; i < argv.length; i += 2) {
     const k = argv[i], v = argv[i + 1];
@@ -34,12 +35,29 @@ function parseArgs(argv) {
   const jobs = Number(args.get('--jobs') ?? 1);
   check(Number.isSafeInteger(jobs) && jobs >= 1, '--jobs 必须是正整数');
   const hyphens = args.get('--hyphen-data');
+  const { glyphMetrics, glyphMetricsSource } = isolateGlyphMetrics(args.get('--glyph-metrics'), process.env.FL_GLYPH_METRICS);
   return {
-    painter, jobs, out: resolve(args.get('--out')),
+    painter, jobs, glyphMetrics, glyphMetricsSource, out: resolve(args.get('--out')),
     bin: resolve(args.get('--bin-dir') ?? resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release')),
     hyphens: hyphens && resolve(hyphens),
     pinned: { engine: args.get('--engine-sha256'), differ: args.get('--differ-sha256') },
   };
+}
+
+/**
+ * 本工具不和参考端比：WPT 的测试页与参考页都由同一个引擎、同一组参数渲染，再在引擎内部做 `pixel-diff --exact`，
+ * 不调用 Chrome、不读官方参考画面，所以没有「参考端平台」需要对齐，也就不像其他工具那样在未指定时报错。
+ * 两侧必须用同一个字形度量后端（否则比的是两种字宽），因此后端只解析一次，原样传给每一页的渲染请求：
+ * 显式参数 > `FL_GLYPH_METRICS` > 引擎的默认后端 `freetype`（`GlyphMetricsBackend::DEFAULT`）。
+ * 用的是哪个、来自哪里都写进 inputs.json / report.json 并打印出来，不同后端的成绩不能混在一起比较。
+ * @param {string | undefined} flag `--glyph-metrics` 的值
+ * @param {string | undefined} env `FL_GLYPH_METRICS`
+ * @returns {{ glyphMetrics: string, glyphMetricsSource: string }}
+ */
+export function isolateGlyphMetrics(flag, env) {
+  if (flag != null) return { glyphMetrics: resolveGlyphMetrics({ explicit: flag }), glyphMetricsSource: '--glyph-metrics' };
+  if (env != null && env !== '') return { glyphMetrics: resolveGlyphMetrics({ env }), glyphMetricsSource: 'FL_GLYPH_METRICS' };
+  return { glyphMetrics: resolveGlyphMetrics({ explicit: 'freetype' }), glyphMetricsSource: 'engine-default' };
 }
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -109,7 +127,7 @@ export function validateImage(bytes, v) {
     '输出不是预期组合的 PNG ' + v.id);
 }
 
-async function checkOne(plan, { engine, differ, out, painter, hyphens, cases, pages }) {
+async function checkOne(plan, { engine, differ, out, painter, glyphMetrics, hyphens, cases, pages }) {
   const { original, effective } = plan;
   const flags = matrixArgs(effective);
   const paths = new Map();
@@ -118,7 +136,7 @@ async function checkOne(plan, { engine, differ, out, painter, hyphens, cases, pa
     mkdirSync(dir, { recursive: true });
     const stem = join(dir, effective.id);
     paths.set(page, stem);
-    const args = [join(wptDir, page), '--case-id', 'wpt/' + page, ...flags, '--matrix-injection', 'layer',
+    const args = [join(wptDir, page), '--case-id', 'wpt/' + page, ...flags, '--matrix-injection', 'layer', '--glyph-metrics', glyphMetrics,
       '--painter', painter, '--out', stem + '.json', '--png-out', stem + '.png'];
     if (hyphens) args.push('--hyphen-data', hyphens);
     return args;
@@ -188,7 +206,8 @@ function reportText(painter, summary, groups) {
 
 async function main(argv) {
   const opt = parseArgs(argv);
-  const { out, painter, hyphens } = opt;
+  const { out, painter, glyphMetrics, glyphMetricsSource, hyphens } = opt;
+  console.log('字形度量后端', glyphMetrics, '（来源', glyphMetricsSource + '），测试页与参考页同用');
   check(!hyphens || existsSync(hyphens), '缺少断字目录');
   // 必须创建全新目录。程序快照与帧只在该目录内使用，不复用官方对照缓存。
   mkdirSync(dirname(out), { recursive: true });
@@ -203,14 +222,14 @@ async function main(argv) {
   const { cases, pages } = planCases(loadCases());
   const pageHashes = pages.map(p => sha(join(wptDir, p)));
   const inputs = {
-    diagnosticOnly: true, controls, painter, platform: process.platform, node: process.version, plans,
+    diagnosticOnly: true, controls, painter, glyphMetrics, glyphMetricsSource, platform: process.platform, node: process.version, plans,
     cases: cases.map(c => ({ id: c.id, test: pages.indexOf(c.test), reference: pages.indexOf(c.reference) })),
     pages: pages.map((path, i) => ({ path, sha256: pageHashes[i] })),
     sha256: { engine: engine.digest, differ: differ.digest, matrix: matrixHash, manifest: manifestHash },
   };
   write(join(out, 'inputs.json'), inputs);
   const groups = [];
-  const ctx = { engine, differ, painter, out, hyphens, cases, pages };
+  const ctx = { engine, differ, painter, glyphMetrics, out, hyphens, cases, pages };
   await orderedJobs(plans, opt.jobs, p => checkOne(p, ctx), group => {
     groups.push(group);
     console.log(painter, groups.length + '/' + plans.length, group.originalId, '→', group.effectiveId,
@@ -234,7 +253,7 @@ async function main(argv) {
   const table = reportText(painter, summary, groups);
   writeFileSync(join(out, 'report.md'), table, { flag: 'wx' });
   write(join(out, 'report.json'), {
-    diagnosticOnly: true, complete: true, painter, controls, sha256: inputs.sha256, summary, groups,
+    diagnosticOnly: true, complete: true, painter, glyphMetrics, glyphMetricsSource, controls, sha256: inputs.sha256, summary, groups,
   });
   console.log(table);
   return summary.scheduled.pass === summary.scheduled.total ? 0 : 1;

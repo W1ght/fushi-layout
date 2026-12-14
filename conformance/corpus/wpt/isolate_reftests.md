@@ -31,6 +31,9 @@ foreach ($painter in "windows-skia", "tiny-skia") {
 - `--bin-dir` 默认使用 `CARGO_TARGET_DIR/release`，未设置时为仓库的 `target/release`。
   两项预期哈希可省略。程序仍会计算源文件哈希，复制后和整轮结束时分别复核快照。
   跨轮比较建议明确传入预期哈希。工具不会自动重编译或切换绘制端。
+- 字形度量后端：`--glyph-metrics directwrite|freetype`，未给时取 `FL_GLYPH_METRICS`，都没有时用引擎默认的 `freetype`。
+  本工具只在引擎内部比较测试页与参考页，不和参考端比，所以不需要推断参考端平台；测试页与参考页总是用同一个后端渲染。
+  实际使用的后端及其来源写进 `inputs.json` 与 `report.json`，不同后端的成绩不能混在一起比较。
 - `--jobs` 控制同时执行的矩阵组合数，默认 1。非 Windows 平台仅能运行 `tiny-skia`。
 - 读取 `matrix --json` 的全部组合和 [WPT 清单](wpt.toml) 的全部页面对。
   旧清单缺失 `match_type` 时沿用 `match`。不支持的关系、重复用例编号、缺失来源或非法路径都会报错。

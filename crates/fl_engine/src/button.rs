@@ -204,7 +204,7 @@ pub(super) fn shade(color: [u8; 4], shadow: bool) -> [u8; 4] {
         if c <= 0.04045 {
             c / 12.92
         } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+            libm::powf((c + 0.055) / 1.055, 2.4)
         }
     };
     let y = 0.2126 * linear(color[0]) + 0.7152 * linear(color[1]) + 0.0722 * linear(color[2]);
