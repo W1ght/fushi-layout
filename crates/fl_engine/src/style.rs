@@ -34,6 +34,8 @@ pub(crate) mod css_position;
 mod effects;
 #[path = "flex_style.rs"]
 pub(crate) mod flex_style;
+#[path = "forms.rs"]
+pub(crate) mod forms;
 #[path = "fx_style.rs"]
 pub(crate) mod fx_style;
 #[path = "gradient.rs"]
@@ -647,6 +649,8 @@ pub struct ComputedStyle {
     pub color: [u8; 4],
     dark_scheme: bool,
     pub(crate) button: Option<button::Button>,
+    /// 表单控件的种类与状态（`forms.rs`）。
+    pub(crate) control: Option<forms::Control>,
     pub background_color: [u8; 4],
     /// 多层背景（渐变层与 url 图片层，及各背景属性的列表值，见 background_layers.rs）；全为初始值时为 None。
     pub(crate) backgrounds: Option<Box<gradient::Backgrounds>>,
@@ -816,6 +820,7 @@ impl ComputedStyle {
             color: [0, 0, 0, 255],
             dark_scheme: false,
             button: None,
+            control: None,
             background_color: [0, 0, 0, 0],
             backgrounds: None,
             image: image_style::ImageStyle::default(),
@@ -969,6 +974,7 @@ impl ComputedStyle {
             color: parent.color,
             dark_scheme: parent.dark_scheme,
             button: None,
+            control: None,
             background_color: [0, 0, 0, 0],
             backgrounds: None,
             image: image_style::ImageStyle::inherit(&parent.image),
@@ -1126,6 +1132,8 @@ enum PseudoClass {
     Empty,
     Disabled,
     Enabled,
+    /// `:checked`：勾选的复选框 / 单选框与被选中的 option。
+    Checked,
     Lang(String),
     Where(Vec<Selector>),
     Is(Vec<Selector>),
@@ -1724,7 +1732,51 @@ impl StyleEngine {
                 [0, 0, 238, 255]
             };
         }
-        if pseudo.is_none() && dom.tag_name(id) == Some("button") {
+        // 表单控件：按类型与状态注入 UA 声明（html.css / linux.css 中带属性选择器的规则），
+        // 排在 UA 标签规则之后、作者声明之前，再记录外观是否被作者样式接手。
+        let control = if pseudo.is_none() {
+            forms::Kind::of(dom, id)
+        } else {
+            None
+        };
+        if let Some(kind) = control {
+            let disabled = button::disabled(dom, id);
+            for (i, (important, key, value)) in
+                forms::ua_declarations(kind, style.dark_scheme, disabled)
+                    .into_iter()
+                    .enumerate()
+            {
+                let band = if important { 5u8 } else { 0u8 };
+                decl_stream.push(((band, UNLAYERED, (0, 1, 1), usize::MAX - 1, i), key, value));
+            }
+            decl_stream.sort_by_key(|&(key, _, _)| key);
+            forms::init(
+                &mut style,
+                dom,
+                id,
+                kind,
+                decl_stream.iter().filter_map(|&((band, ..), key, val)| {
+                    matches!(band, 1..=4).then_some((key, val))
+                }),
+            );
+        }
+        // 列表框里的 option / optgroup / hr：按配色、禁用与选中状态注入 UA 声明
+        // （html.css `select:-internal-list-box ...` 一组规则）。
+        if pseudo.is_none() && matches!(dom.tag_name(id), Some("option" | "optgroup" | "hr")) {
+            let items = forms::listbox_item_declarations(dom, id, style.dark_scheme);
+            if !items.is_empty() {
+                for (i, (important, key, value)) in items.into_iter().enumerate() {
+                    let band = if important { 5u8 } else { 0u8 };
+                    decl_stream.push(((band, UNLAYERED, (0, 2, 2), usize::MAX - 1, i), key, value));
+                }
+                decl_stream.sort_by_key(|&(key, _, _)| key);
+            }
+        }
+        if pseudo.is_none()
+            && (dom.tag_name(id) == Some("button")
+                || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)))
+        {
+            // color 输入是 kSquareButton 外观：与按钮共用 NativeThemeBase::PaintButton 与 ButtonFace 配色。
             button::Button::init(
                 &mut style,
                 dom,
@@ -1884,6 +1936,8 @@ impl StyleEngine {
             };
             style.border_width[i] = quantize(w);
         }
+        // LayoutTheme::AdjustStyle：控件的显示类型、内边距 / 边框重置与行高锁定。
+        forms::adjust(&mut style);
         let first = style.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
         style.border_color = style.used(style.border_paint[first]);
         style.background_color = style.used(style.background_paint);
@@ -2157,7 +2211,17 @@ details > summary:first-of-type { display: list-item; list-style-type: disclosur
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* HTML §15.3.10 Form controls 与 Chromium html.css：表单控件把 letter-spacing / word-spacing /
    text-transform / text-indent 重置为初始值，不从祖先继承。 */
+input, select, textarea { display: inline-block; margin: 0; font-size: 13.333333px; font-weight: 400; font-style: normal; line-height: normal; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-align: start; }
 button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; font-size: 13.333333px; font-weight: 400; line-height: normal; }
+/* Chromium html.css 的 option / optgroup 通用规则（appearance: auto 取 -internal-auto-base 的第一个值）：
+   只在列表框里实际呈现；optgroup 内的选项缩进 20px，嵌套 optgroup 不显示。 */
+/* Chromium html.css 的 fieldset / legend；ThreeDFace 在浅色配色下为 #efefef（LayoutTheme::DefaultSystemColor）。 */
+fieldset { display: block; margin-inline-start: 2px; margin-inline-end: 2px; border: 2px groove #efefef; padding-block-start: 0.35em; padding-block-end: 0.625em; padding-inline-start: 0.75em; padding-inline-end: 0.75em; min-inline-size: min-content; }
+legend { display: block; padding-inline-start: 2px; padding-inline-end: 2px; }
+optgroup { font-weight: bolder; display: block; }
+option { font-weight: normal; display: block; padding-inline: 2px; padding-block-start: 0; padding-block-end: 1px; white-space: nowrap; min-block-size: 1.2em; }
+select optgroup option { padding-inline-start: 20px; font-weight: normal; }
+select optgroup optgroup { display: none; }
 body { margin: 8px; }
 p { margin-block-start: 1em; margin-block-end: 1em; }
 h1 { font-size: 2em; font-weight: 700; margin-block-start: 0.67em; margin-block-end: 0.67em; }
@@ -4689,6 +4753,7 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
                         "empty" => s.pseudos.push(PseudoClass::Empty),
                         "disabled" => s.pseudos.push(PseudoClass::Disabled),
                         "enabled" => s.pseudos.push(PseudoClass::Enabled),
+                        "checked" => s.pseudos.push(PseudoClass::Checked),
                         "focus" | "focus-visible" => s.pseudos.push(PseudoClass::Focus),
                         "hover" | "active" | "focus-within" | "visited" | "target" => {
                             s.pseudos.push(PseudoClass::Never)
@@ -5018,6 +5083,7 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
             }
             PseudoClass::Not(alts) => !alts.iter().any(|alt| matches_selector(dom, id, alt)),
             PseudoClass::Has(alts) => alts.iter().any(|sel| matches_relative(dom, id, sel)),
+            PseudoClass::Checked => forms::matches_checked(dom, id),
             PseudoClass::Never => false,
         };
         if !ok {

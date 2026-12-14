@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>appearance: none 与作者背景 / 边框让表单控件按普通盒绘制（LayoutTheme::IsControlStyled）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+input, select, textarea, progress, meter {
+  font-family: var(--fl-font-latin);
+}
+.plain {
+  appearance: none;
+}
+.styled {
+  border: 2px solid #3a7;
+  background: #eef8f2;
+  border-radius: 4px;
+}
+/* appearance: none 的复选框没有 13px 默认尺寸，靠作者给定尺寸与边框画出方块。 */
+.box {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border: 1px solid #555;
+  margin: 0 4px;
+}
+.box:checked {
+  background: #357;
+}
+</style>
+</head>
+<body>
+<p><input class="plain" value="no theme"> <input class="styled" value="author border"></p>
+<p><select class="plain"><option>Plain select</option></select> <select class="styled"><option>Styled select</option></select></p>
+<p><textarea class="styled" rows="1">styled area</textarea></p>
+<p><input type="checkbox" class="box" checked> custom box <input type="checkbox" class="box"> empty</p>
+<p><input type="range" class="plain"> <progress class="plain" value="0.5"></progress> <meter class="plain" value="0.5"></meter></p>
+</body>
+</html>

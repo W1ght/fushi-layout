@@ -45,6 +45,10 @@ mod transform_paint;
 use line_height_quirk::StrutSource;
 use transform_paint::BoxScale;
 
+#[path = "fieldset_layout.rs"]
+mod fieldset_layout;
+#[path = "form_layout.rs"]
+mod form_layout;
 #[path = "overflow_layout.rs"]
 mod overflow_layout;
 #[path = "vertical_line_box.rs"]
@@ -335,6 +339,8 @@ struct LayoutContext<'a> {
     hyphenation: &'a HyphenationRegistry,
     viewport_width: f64,
     viewport_height: f64,
+    /// 设备像素比。Blink 以 zoom-for-DSF 排版，少数按设备像素取整的量（如日期 / 时间编辑区宽度）需要它。
+    dpr: f64,
     /// 当前最近的 `container-type: inline-size` 容器内联宽度（供 `cqw` 单位解析）。
     container_inline_width: f64,
     box_rects: BTreeMap<NodeId, Rect>,
@@ -1069,6 +1075,7 @@ impl<'a> LayoutContext<'a> {
             hyphenation: env.hyphenation,
             viewport_width: viewport[0],
             viewport_height: viewport[1],
+            dpr: env.dpr,
             container_inline_width: viewport[0],
             box_rects: BTreeMap::new(),
             paint_boxes: BTreeMap::new(),
@@ -1222,8 +1229,12 @@ impl<'a> LayoutContext<'a> {
             || style.flow_root
             || style.overflow_scroll_or_clip
             || style.writing_mode != parent_wm
+            // LayoutFieldset 与其匿名内容盒都建立独立格式化上下文。
+            || self.is_fieldset_container(id)
             || crate::images::is_replaced(self.dom.tag_name(id))
             || self.dom.tag_name(id) == Some("button")
+            // 表单控件按部件排版（Blink `IsLaidOutAsWidget`），始终自成格式化上下文。
+            || style.control.is_some()
     }
 
     /// 元素是否为块级盒（参与块格式化，而不是并入匿名块盒做行内格式化）。
@@ -1533,7 +1544,8 @@ impl<'a> LayoutContext<'a> {
         } else {
             (style.max_width, style.min_width)
         };
-        if !keyword_max(max_s) && !keyword_min(min_s) {
+        // 块容器里 `width: auto` 的表单控件按 fit-content 取宽，同样需要内容的固有宽度。
+        if !keyword_max(max_s) && !keyword_min(min_s) && !self.control_fits_content(id) {
             return;
         }
         let sizes = if vertical {
@@ -1643,11 +1655,19 @@ impl<'a> LayoutContext<'a> {
         } else {
             style.margin[1]
         };
+        let intrinsic = self.size_intrinsic.get(&id).copied();
         let raw_w = match self.resolve_length_raw(style.width, Some(containing)) {
             Some(v) => Self::to_content_size(v, hp, style.box_sizing),
-            None => (containing - ml - mr - hp).max(0.0),
+            None => {
+                let stretch = (containing - ml - mr - hp).max(0.0);
+                // Blink `ShouldBlockContainerChildStretchAutoInlineSize`：表单控件不拉伸，
+                // 取 fit-content = min(max-content, max(min-content, 可用宽度))。
+                match intrinsic.filter(|_| self.control_fits_content(id)) {
+                    Some((min, max)) => max.min(min.max(stretch)),
+                    None => stretch,
+                }
+            }
         };
-        let intrinsic = self.size_intrinsic.get(&id).copied();
         let content_w = self.clamp_content_width_with(raw_w, style, containing, hp, intrinsic);
         let border_w = content_w + hp;
 
@@ -1996,7 +2016,9 @@ impl<'a> LayoutContext<'a> {
         let scrollbar = self.scrollbar_strut(id, &style);
         let content_width = (content_width - scrollbar[1] - scrollbar[3]).max(0.);
 
-        // RTL 容器下显式宽度的块盒靠右对齐（对齐 Chromium dir="rtl"）。
+        // RTL 容器里没有 auto 外边距的块盒过度约束时忽略行内结束侧（左）外边距，盒子贴行内起始
+        // 侧（右）摆放（CSS 2.1 §10.3.3；Blink `ResolveInlineMargins`）。这对显式宽度与
+        // fit-content（表单控件不拉伸、max-width 收缩）都成立；拉伸的 auto 宽度结果与靠左相同。
         let parent_dir = self
             .dom
             .node(id)
@@ -2005,7 +2027,6 @@ impl<'a> LayoutContext<'a> {
             .map_or(style.direction, |s| s.direction);
         let box_x = if !is_bfc_root
             && parent_dir == Direction::Rtl
-            && !matches!(style.width, LengthOrAuto::Auto)
             && !style.margin_auto[1]
             && !style.margin_auto[3]
         {
@@ -2024,7 +2045,9 @@ impl<'a> LayoutContext<'a> {
             None if is_table_cell => None,
             None => self
                 .resolve_length_raw(style.height, self.containing_block_definite_height(id))
-                .map(|v| Self::to_content_size(v, vp, style.box_sizing)),
+                .map(|v| Self::to_content_size(v, vp, style.box_sizing))
+                // 表单控件 height: auto 时取控件的默认内容高度。
+                .or_else(|| self.control_block_size(id, &style)),
         };
         // CSS 2.1 §8.3.1：只有解析为正值的 min-height 才使盒子不能穿透、末子外边距不与本盒折叠；
         // `min-height: 0` 与不确定百分比都等同 auto。
@@ -2095,11 +2118,26 @@ impl<'a> LayoutContext<'a> {
         };
 
         let is_details = self.dom.tag_name(id) == Some("details");
-        let is_button = self.dom.tag_name(id) == Some("button");
+        let is_fieldset = self.is_fieldset_container(id);
+        let mut legend_size = 0.;
+        let is_button =
+            self.dom.tag_name(id) == Some("button") || crate::style::forms::centers_content(&style);
         let raw_children = self.dom.node(id).children.clone();
         let children = self.flatten_display_contents(&raw_children);
 
-        let flow = if is_details {
+        let flow = if is_fieldset {
+            let frame = fieldset_layout::FieldsetFrame {
+                box_x,
+                border_width,
+                content_x,
+                content_width,
+                avail_y,
+                is_bfc_root,
+            };
+            let (flow, legend) = self.layout_fieldset_children(id, &style, &children, &frame);
+            legend_size = legend;
+            flow
+        } else if is_details {
             self.layout_details_children(
                 id,
                 &raw_children,
@@ -2181,6 +2219,22 @@ impl<'a> LayoutContext<'a> {
         };
 
         self.container_inline_width = saved_container_w;
+
+        // 文本框的内部编辑区可编辑，Blink 对它 `SetHasLineIfEmpty`：没有内容时仍按一行空行排版，
+        // 高度取行高、基线取该空行的基线（`InlineNode` 为空时的 `LineHeight` 与字体基线）。
+        // 弹性容器（number 的装饰容器）从这里取首项目基线，而不是按项目边框盒底合成。
+        let mut flow = flow;
+        if flow.last_baseline.is_none() && flow.content_height == 0.0 && self.has_line_if_empty(id)
+        {
+            let lh = self.resolve_line_height(&style);
+            let metrics = self.resolve_font_metrics(&style);
+            let half_leading = floor_layout_unit((lh - metrics.ascent - metrics.descent) / 2.);
+            let baseline = flow.box_y + bt + pt + half_leading + metrics.ascent;
+            flow.content_height = lh;
+            flow.content_collapsible = false;
+            flow.first_baseline = Some(baseline);
+            flow.last_baseline = Some(baseline);
+        }
         self.intrinsic_content_heights
             .insert(id, flow.content_height);
 
@@ -2226,6 +2280,7 @@ impl<'a> LayoutContext<'a> {
         // 经 `ResolveMinBlockLength` / `ResolveMaxBlockLength` 取 `PercentageResolutionBlockSize`），
         // 不确定时按 auto / none。单元格自身排版不读块尺寸属性（Blink
         // `ComputeMinimumRowBlockSize`：指定值只参与行高）。
+        // FieldsetLayoutAlgorithm：legend 占去的块起始空间不受显式高度压缩，边框盒至少容下它。
         let resolved_content_h = if is_table_cell {
             raw_content_h
         } else {
@@ -2235,7 +2290,8 @@ impl<'a> LayoutContext<'a> {
                 self.containing_block_definite_height(id),
                 vp,
             )
-        };
+        }
+        .max(legend_size);
 
         // 本盒块轴结束侧：边框隔断；显式或受限高度在流内内容之后留下的内容区余量、
         // 以及结束侧内边距，都并入留给后继兄弟的注解空白。内容溢出内容区时余量为负，
@@ -2333,6 +2389,7 @@ impl<'a> LayoutContext<'a> {
             && !scroll_container
             && !is_button
             && !is_details
+            && !is_fieldset
             && no_top_edge
             && no_bottom_edge
             && explicit_height.is_none_or(|h| h == 0.0)
@@ -3555,15 +3612,36 @@ impl<'a> LayoutContext<'a> {
         if let Some(&h) = self.height_override.get(&parent) {
             return Some(h);
         }
-        match self.style(parent).height {
+        // 百分比相对包含块的内容盒；父盒 `box-sizing: border-box` 时指定值含内边距与边框，要扣掉。
+        let ps = self.style(parent);
+        let [pt, _, pb, _] = ps.padding;
+        let [bt, _, bb, _] = ps.border_width;
+        let specified = match ps.height {
             LengthOrAuto::Px(h) => Some(h),
             LengthOrAuto::Percent(p) => self
                 .containing_block_definite_height(parent)
                 .map(|ph| ph * p / 100.0),
             // quirks：填满视口的 html / body 与百分比高度穿透（quirky_sizing.rs）。
-            LengthOrAuto::Auto => self.quirky_auto_height_percentage_base(parent),
+            LengthOrAuto::Auto => return self.quirky_auto_height_percentage_base(parent),
             length => self.resolve_length_raw(length, None),
+        };
+        specified.map(|h| Self::to_content_size(h, pt + pb + bt + bb, ps.box_sizing))
+    }
+
+    /// 单行文本框（text / number / password）影子里的内部编辑区（`TextControlInnerEditorElement`，
+    /// 可编辑，`HasLineIfEmpty` 为真）。
+    fn has_line_if_empty(&self, id: NodeId) -> bool {
+        if self.dom.tag_name(id) != Some("::-internal-inner") {
+            return false;
         }
+        let mut cur = self.dom.node(id).parent;
+        while let Some(p) = cur {
+            if let Some(control) = self.styles.get(&p).and_then(|s| s.control) {
+                return control.kind.text_like();
+            }
+            cur = self.dom.node(p).parent;
+        }
+        false
     }
 
     /// 查询包含块是否具有确定内容宽度（CSS Writing Modes 3 §7.3.1）。
@@ -4997,7 +5075,9 @@ impl<'a> LayoutContext<'a> {
         let scaled_widths = scale.widths(style.border_width);
         crate::style::shadow::enqueue(scene, style, rect, false);
         let radii = scale.radii(style, rect);
-        let native_button = style.button.is_some_and(|b| b.native());
+        // 原生主题接手背景与边框的按钮和表单控件不再绘制 CSS 背景与边框。
+        let native_button =
+            style.button.is_some_and(|b| b.native()) || style.control.is_some_and(|c| c.themed());
         // 单个背景盒的下标：渗色规避写在这条命令上（表格行组与分片的内联盒不做）。
         let mut background = None;
         if !native_button && id != canvas && style.background_color[3] > 0 {
@@ -5111,6 +5191,9 @@ impl<'a> LayoutContext<'a> {
         }
         if let Some(button) = style.button {
             button.paint(scene, rect);
+        }
+        if let Some(control) = style.control {
+            control.paint(scene, rect, style);
         }
         if transformed {
             scene.mark_transformed(start);
@@ -6876,14 +6959,26 @@ impl<'a> LayoutContext<'a> {
             // CSS Inline 3 `baseline-source: auto`：inline-block 取末基线，其余原子行内盒
             // （inline-flex / inline-grid）取首基线（Blink
             // `PhysicalBoxFragment::UseLastBaselineForInlineBaseline` 只对块容器为真）。
+            // 表单控件先按控件的基线规则（边框盒底、外边距盒底或合成的空行）。
+            // 其余块流行内块：块向可滚动的滚动容器（overflow hidden / scroll / auto）按 Blink
+            // `PhysicalBoxFragment::ForceInlineBaselineSynthesis` 合成到外边距盒底；clip 与
+            // visible 不是滚动容器，取最后一行的基线。
             let flex_or_grid =
                 style.grid.active || matches!(style.display, Display::InlineFlex | Display::Flex);
-            let inline_baseline = if flex_or_grid {
-                res.first_baseline
-            } else {
-                res.last_baseline
-            };
-            inline_baseline.map_or(margin_height, |b| mt + b) + style.baseline_shift
+            let force_synthesis = style.display == Display::InlineBlock
+                && !style.grid.active
+                && crate::style::forms::scrolls_block(&style);
+            self.control_baseline(&style, rect, mt, res.last_baseline)
+                .unwrap_or_else(|| {
+                    let inline_baseline = if flex_or_grid {
+                        res.first_baseline
+                    } else if force_synthesis {
+                        None
+                    } else {
+                        res.last_baseline
+                    };
+                    inline_baseline.map_or(margin_height, |b| mt + b) + style.baseline_shift
+                })
         };
         self.atomic_boxes.insert(
             elem,
@@ -6902,6 +6997,10 @@ impl<'a> LayoutContext<'a> {
             return self.table_intrinsic(id);
         }
         let style = self.style(id).clone();
+        // 表单控件的默认内容宽度（文本框按字宽、下拉框按最宽选项等）。
+        if let Some(w) = self.control_inline_size(id) {
+            return (w, w);
+        }
         if crate::images::is_replaced(self.dom.tag_name(id)) {
             let w = self
                 .replaced_content_size(id, &style, self.viewport_width)

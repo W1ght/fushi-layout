@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>不确定态 progress：虚拟时钟 0 时刻的第一帧（值块为轨道的五分之一，停在起始端）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+progress {
+  margin: 4px 8px 4px 0;
+}
+.wide {
+  width: 240px;
+}
+.tiny {
+  width: 6px;
+}
+.dark {
+  color-scheme: dark;
+}
+</style>
+</head>
+<body>
+<p><progress></progress> <progress class="wide"></progress> <progress class="tiny"></progress></p>
+<p dir="rtl"><progress></progress> <progress class="wide"></progress></p>
+<p><progress class="dark"></progress> <progress max="5"></progress></p>
+</body>
+</html>

@@ -151,6 +151,13 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 - 表格布局（`table_*.rs`，按 Blink LayoutNG `TableLayoutAlgorithm`）：列宽按 `table_layout_utils.cc` 以 LayoutUnit 与 float 百分比复现（自动 / 固定布局、跨列、可合并列）；行高按 `DistributeExcessBlockSizeToRows` 与 `DistributeTableBlockSizeToSections` 分配；`<col>` / `<colgroup>` 导出 Chrome 合成的矩形；竖排表格按 central 基线做 `vertical-align: baseline`。行、行组、列的 `visibility: collapse` 见 `table_collapse.rs`；`width: max-content` 的表格不用列百分比推算宽度。
 - 文档模式（`document_mode.rs`）：html5ever 按 HTML DOCTYPE 规则判定 quirks / limited-quirks / no-quirks。完整 quirks 模式下追加 Blink `quirks.css` 的 UA 规则（`quirks_sheet.rs`：表格重置字号等继承属性、孤立 `li` 标记在内、`form` 下外边距等），并启用表格的 quirk：带 `nowrap` 属性的单元格最小宽度不小于指定宽度、单元格指定高度按 border-box、没有行组的空表格忽略指定高度。`visibility: hidden / collapse` 的盒不绘制自身（`visibility_paint.rs`）。
 - 字体栅格化、复杂 SVG、动画和完整层叠上下文等仍需分别核验。L1 通过不能替代 L2 与 L3。
+- 表单控件（[src/forms.rs](src/forms.rs)、[src/form_layout.rs](src/form_layout.rs)）按 Chromium Linux 的 html.css / linux.css、`LayoutTheme` 与 `NativeThemeBase` 实现 input（文本类、password、checkbox、radio、range、button / submit / reset、hidden）、单选下拉 select、textarea、progress 与 meter 的默认尺寸、基线和原生外观，`appearance: none` 与作者背景 / 边框退回普通盒绘制。勾选、禁用与取值只读 DOM 属性，脚本交互（[web_shim.js](../fl_script/src/web_shim.js) 的激活行为与控件取值）把状态写回属性。控件的 UA 字族（Arial / monospace）不在锁定字体里，语料须显式指定 `font-family`。
+  - 列表框 select（[src/forms_listbox.rs](src/forms_listbox.rs)）：`size × 选项行高` 的块向尺寸（参考端隐藏滚动条，不留滚动条槽）、选项只显示 `DisplayLabel`、optgroup 标签与 20px 缩进、未聚焦选中项与禁用配色。
+  - date / time / datetime-local / month / week（[src/forms_temporal.rs](src/forms_temporal.rs)）：`DateTimeEditElement` 的影子字段、按字段最大宽度定宽、日历 / 时钟图标；只内置 en 区域格式。
+  - color / file / number（[src/forms_widgets.rs](src/forms_widgets.rs)）：色块、上传按钮与「No file chosen」、number 的装饰宽度与上下调节按钮（仅自动聚焦时可见）；`appearance: none` 的 meter 渐变。文件选择等平台对话框不建模。
+  - 块容器里 `display: block` 的控件按 fit-content 取宽（`ShouldBlockContainerChildStretchAutoInlineSize`）；块向滚动容器的行内块基线合成到外边距盒底（`ForceInlineBaselineSynthesis`）；不确定 progress 画虚拟时钟 0 时刻的帧。
+  - fieldset / legend（[src/fieldset_layout.rs](src/fieldset_layout.rs)）：按 `FieldsetLayoutAlgorithm` 把渲染的 legend 排进块起始边框（fit-content 宽、比边框矮时居中、auto 外边距或 text-align 对齐），其余内容作为独立格式化上下文从边框与 legend 的较大者之下开始。边框在 legend 处的断口（`FieldsetPainter` 的 clip-out）尚未绘制；弹性 / 网格与竖排 fieldset 走通用路径。
+  - 焦点 / 悬停态与 `accent-color` 尚未建模。
 
 ## 实现来源
 

@@ -3757,7 +3757,7 @@ function installDom(global, native, options) {
     },
     dispatchValue(id, value) {
       const target = wrapNode(id);
-      native.setAttr(id, 'value', value);
+      webHooks.setControlValue(target, intrinsicString(value));
       emit(target, 'input', true);
       emit(target, 'change', true);
     },
