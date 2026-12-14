@@ -81,10 +81,8 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
         }
     }
     // `var()` / `env()` 在简化级联里无法代入：放弃展开，长属性保持此前的值。
-    if lower.contains("var(") || lower.contains("env(") {
-        if longhands_of(name).is_some() {
-            return;
-        }
+    if (lower.contains("var(") || lower.contains("env(")) && longhands_of(name).is_some() {
+        return;
     }
     let expanded = match name {
         "margin" | "padding" => expand_quad(value, |i| format!("{name}-{}", SIDES[i]), length),

@@ -168,7 +168,12 @@ document.getElementById('blocked').addEventListener('click', function (ev) {
             vec![
                 ("data-k".to_owned(), "b".to_owned()),
                 ("data-done".to_owned(), "yes".to_owned()),
-                ("style".to_owned(), "background-color: #eef".to_owned()),
+                // Chrome 158 实测：style 属性写回为 `background-color: rgb(238, 238, 255);`
+                // （声明以分号结尾，颜色按 CSSOM 序列化成 rgb()）。
+                (
+                    "style".to_owned(),
+                    "background-color: rgb(238, 238, 255);".to_owned()
+                ),
             ]
         );
         let all_lis = dom.query_selector_all(dom.document, "#box li").unwrap();

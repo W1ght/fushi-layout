@@ -98,7 +98,7 @@ impl FontStyleKeyword {
         match self {
             Self::Normal => "normal".to_owned(),
             Self::Italic => "italic".to_owned(),
-            Self::Oblique(deg) if deg == 0.0 => "normal".to_owned(),
+            Self::Oblique(0.0) => "normal".to_owned(),
             Self::Oblique(deg) if deg == DEFAULT_OBLIQUE_DEG => "oblique".to_owned(),
             Self::Oblique(deg) => format!("oblique {}deg", number(deg)),
         }

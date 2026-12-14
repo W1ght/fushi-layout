@@ -199,7 +199,7 @@ impl LayoutContext<'_> {
             if offset != [0.0, 0.0] {
                 let positioned = establishes_containing_block(self.style(id));
                 let seeds = self.child_seeds(id, positioned);
-                self.shift_nodes(seeds, -offset[0], -offset[1]);
+                self.shift_scrolled_nodes(seeds, -offset[0], -offset[1]);
             }
             out.offsets.insert(id, offset);
         }
@@ -251,7 +251,7 @@ impl LayoutContext<'_> {
         };
         let offset = clamp_into(requested, range);
         if offset != [0.0, 0.0] {
-            self.shift_nodes(vec![(root, true)], -offset[0], -offset[1]);
+            self.shift_scrolled_nodes(vec![(root, true)], -offset[0], -offset[1]);
         }
         out.viewport_offset = offset;
     }
@@ -431,7 +431,7 @@ impl LayoutContext<'_> {
 
     /// 把起点节点及其随之滚动的后代平移 `(dx, dy)`。元素滚动容器以子节点为起点（容器自身的
     /// 盒、背景与边框不动）；视口以根元素为起点（根元素的盒一起移动）。
-    fn shift_nodes(&mut self, seeds: Vec<(NodeId, bool)>, dx: f64, dy: f64) {
+    fn shift_scrolled_nodes(&mut self, seeds: Vec<(NodeId, bool)>, dx: f64, dy: f64) {
         let dom = self.dom;
         let styles = self.styles;
         let mut stack: Vec<(NodeId, bool)> = seeds.into_iter().rev().collect();

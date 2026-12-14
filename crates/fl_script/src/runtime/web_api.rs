@@ -60,7 +60,7 @@ pub(super) fn extend_bridge<'js>(
 fn arg_epoch<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<u64> {
     let n = arg_num(ctx, args, idx)?;
     Ok(
-        if n.is_finite() && n >= 0.0 && n <= super::MAX_SAFE_INTEGER {
+        if n.is_finite() && (0.0..=super::MAX_SAFE_INTEGER).contains(&n) {
             n as u64
         } else {
             0

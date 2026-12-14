@@ -184,9 +184,10 @@ fn geometry_comes_from_layout_provider() {
     );
     // offsetLeft / offsetTop 相对 offsetParent（#pos）的 padding 边：30 - (18 + 1)、52 - (40 + 1)；
     // 行内元素 clientWidth 为 0；body 未定位时偏移相对文档。
+    // clientWidth = SnapSizeToPixel(116.5, 8 + 2) = round(126.5) − 10 = 117（Chrome 158 实测同一盒子为 117）。
     assert_eq!(
         out,
-        "8,120.5,128.5,121,20,116,2,8,pos,11,11,0,320,320,116.5px,0,"
+        "8,120.5,128.5,121,20,117,2,8,pos,11,11,0,320,320,116.5px,0,"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1, "DOM 没变只排一次版");
     // 改树后下一次几何查询同步重排。
@@ -465,9 +466,11 @@ fn dom_parser_template_and_insert_adjacent() {
          doc.getElementById('x').ownerDocument === doc].join('|')
         "#,
     );
+    // textContent 含后代 <script> 的文本（DOMParser 不执行脚本，但脚本元素仍在 p#x 里），Chrome 158 实测为
+    // `hiwindow.ran = 1`。
     assert_eq!(
         out,
-        "T|hi|undefined|HTML|2|<b>0</b><li class=\"row\">a</li><li>b</li>!<hr>|true|true"
+        "T|hiwindow.ran = 1|undefined|HTML|2|<b>0</b><li class=\"row\">a</li><li>b</li>!<hr>|true|true"
     );
 }
 
@@ -519,11 +522,13 @@ fn intl_subset_formats_deterministically() {
          new Intl.DateTimeFormat('fr-FR').resolvedOptions().locale].join('|')
         "#,
     );
+    // Chrome 158 实测：minimumFractionDigits 2 时 maximumFractionDigits 默认取 max(2, 3) = 3，-0.005 不舍入；
+    // 英语序数 22 → "two"（22nd）；Collator('en') 一级比较 a = á < b，二级重音、三级大小写 → a á b B。
     assert_eq!(
         out,
-        "1,234,567.891|1.234,5|26%|-0.01|$1,234.50|￥1,235|12K|0.00123|12/14/2026|Dec 14, 2026, 3:04 PM|\
-         2026年12月14日月曜日|2026年12月14日|Monday, December 14|few|yesterday|in 3 hours|a, b, and c|\
-         abáB|x9x10|en-US"
+        "1,234,567.891|1.234,5|26%|-0.005|$1,234.50|￥1,235|12K|0.00123|12/14/2026|Dec 14, 2026, 3:04 PM|\
+         2026年12月14日月曜日|2026年12月14日|Monday, December 14|two|yesterday|in 3 hours|a, b, and c|\
+         aábB|x9x10|en-US"
     );
 }
 

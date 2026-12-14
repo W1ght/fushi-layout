@@ -112,8 +112,9 @@ fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
             .is_some_and(|rest| rest.trim_start().starts_with('{'))
         {
             has_font = true;
-        } else if !rule.starts_with("media ") {
-            return Err("对照快照的内联样式只允许 @media 与锁定的 @font-face".into());
+        } else if !rule.starts_with("media ") && !rule.starts_with("layer ") {
+            // `@layer` 只声明 / 包裹级联层，不引入外部资源；层内的 @font-face 仍按上面逐条检查。
+            return Err("对照快照的内联样式只允许 @media、@layer 与锁定的 @font-face".into());
         }
     }
     if !has_font {
@@ -252,6 +253,21 @@ pub(crate) fn snapshot_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fl_engine::style::MatrixInjection;
+
+    /// 测试用渲染参数：与命令行默认值（360x640、dpr 2、16px、normal、层注入）一致。
+    fn opts() -> RenderOptions {
+        RenderOptions {
+            case_id: "scripted-test".into(),
+            viewport_width: 360.0,
+            viewport_height: 640.0,
+            device_pixel_ratio: 2.0,
+            font_size_px: 16.0,
+            line_height: "normal".into(),
+            matrix_injection: MatrixInjection::Layer,
+            hyphen_data_dir: None,
+        }
+    }
 
     #[test]
     fn scripts_require_corpus_and_matching_input() {
@@ -259,7 +275,7 @@ mod tests {
             validate_path(&repo().join("conformance/corpus/smoke/japanese/vertical.html")).is_err()
         );
         let file = repo().join("conformance/corpus/dict/mdx/styled-entry.html");
-        assert!(snapshot("<script></script>", &file).is_err());
+        assert!(snapshot("<script></script>", &file, &opts()).is_err());
         assert!(check_resources("<style>@font-face { src:url(x) }</style>", &file).is_err());
         assert!(check_resources("<link rel='stylesheet' href='other.css'>", &file).is_err());
         assert!(check_resources("<img src='other.png'>", &file).is_err());
@@ -299,7 +315,7 @@ mod tests {
                 if file.extension().is_some_and(|s| s == "html") {
                     validate_path(&file).unwrap();
                     let original = std::fs::read_to_string(&file).unwrap();
-                    snapshot(&original, &file)
+                    snapshot(&original, &file, &opts())
                         .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
                     count += 1;
                 }
@@ -316,7 +332,7 @@ mod tests {
         ] {
             let file = repo().join("conformance/corpus/dict/mdx").join(file);
             let original = std::fs::read_to_string(&file).unwrap();
-            let snapshot = snapshot(&original, &file).unwrap();
+            let snapshot = snapshot(&original, &file, &opts()).unwrap();
             let dom = DomTree::parse(&snapshot);
             assert!(dom.nodes.iter().any(|n| matches!(&n.kind, NodeKind::Element{attrs,..} if
                 attrs.get("class").is_some_and(|s| s.split_ascii_whitespace().any(|c| c==expected)))));
@@ -327,9 +343,9 @@ mod tests {
     fn jquery_step_snapshots() {
         let path = repo().join("conformance/corpus/dict/mdx/jquery-entry.html");
         let html = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(step_count(&html, &path).unwrap(), 3);
+        assert_eq!(step_count(&html, &path, &opts()).unwrap(), 3);
         for (step, expected) in [(1, None), (2, Some("expanded")), (3, Some("collapsed"))] {
-            let result = snapshot_step(&html, &path, step).unwrap();
+            let result = snapshot_step(&html, &path, step, &opts()).unwrap();
             let dom = DomTree::parse(&result);
             let by_id = |id: &str| {
                 dom.nodes
@@ -355,6 +371,6 @@ mod tests {
                 "步骤 {step}"
             );
         }
-        assert!(snapshot_step(&html, &path, 4).is_err());
+        assert!(snapshot_step(&html, &path, 4, &opts()).is_err());
     }
 }
