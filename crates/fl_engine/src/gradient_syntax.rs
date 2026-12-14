@@ -78,6 +78,14 @@ impl Position {
             y: Edge::center(),
         }
     }
+
+    /// 左上角（`background-position` 的初值 `0% 0%`）。
+    pub(crate) fn origin() -> Self {
+        Self {
+            x: Edge::start(),
+            y: Edge::start(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

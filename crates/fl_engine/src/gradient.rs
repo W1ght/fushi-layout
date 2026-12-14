@@ -1,6 +1,7 @@
 //! CSS 渐变背景：语法（gradient_syntax.rs）、Blink 色标求值（gradient_resolve.rs）、
 //! Skia 着色器取色与抖动（gradient_ramp.rs）、色标颜色交给着色器前的准备（gradient_color.rs；
-//! 颜色模型与运算用 color_space / color_parse）、多层背景几何（background_layers.rs）。
+//! 颜色模型与运算用 color_space / color_parse）、多层背景的值、简写与几何（background_layers.rs，
+//! 渐变层与 url 图片层共用）。
 //!
 //! 每个渐变层在最终定位后按设备像素栅格化，沿用 fl-display 的内嵌图片资源，
 //! 不改变显示列表协议。通用绘制端在这里逐像素着色；Windows 原生端
@@ -28,16 +29,16 @@ pub(crate) mod resolve;
 pub(crate) mod syntax;
 
 pub(crate) use layers::Backgrounds;
-use layers::{BoxArea, BoxInput, LayerGeometry, Mode};
+use layers::{BoxArea, BoxInput, LayerGeometry, LayerImage, Mode, Natural};
 use resolve::{Geometry, Resolved};
 
 #[path = "gradient_noise.rs"]
 mod noise;
 use noise::dither;
 
-/// 是否有需要绘制的渐变层。
+/// 是否有需要绘制的背景图片层（渐变或 url）。
 pub(crate) fn has_image(style: &ComputedStyle) -> bool {
-    style.gradient.as_ref().is_some_and(|b| b.paints())
+    style.backgrounds.as_ref().is_some_and(|b| b.paints())
 }
 
 pub(super) fn apply(
@@ -69,11 +70,11 @@ pub(super) fn apply(
     if key == "background" {
         match keyword.as_str() {
             "inherit" => {
-                style.gradient = parent.gradient.clone();
+                style.backgrounds = parent.backgrounds.clone();
                 style.background_paint = parent.background_paint;
             }
             "initial" | "unset" | "none" | "revert" => {
-                style.gradient = None;
+                style.backgrounds = None;
                 style.background_paint = super::CascadedColor::Absolute([0; 4]);
             }
             _ => {
@@ -81,14 +82,14 @@ pub(super) fn apply(
                 let Some((bg, color)) = layers::parse_shorthand(val, ctx) else {
                     return false;
                 };
-                style.gradient = Some(Box::new(bg));
+                style.backgrounds = Some(Box::new(bg));
                 style.background_paint = color;
             }
         }
         return true;
     }
     let mut bg = style
-        .gradient
+        .backgrounds
         .take()
         .map_or_else(Backgrounds::default, |b| *b);
     let defaults = Backgrounds::default();
@@ -104,11 +105,12 @@ pub(super) fn apply(
         "background-repeat" => bg.repeats = from.repeats.clone(),
         "background-origin" | "-webkit-background-origin" => bg.origins = from.origins.clone(),
         "background-clip" | "-webkit-background-clip" => bg.clips = from.clips.clone(),
+        "background-attachment" => bg.attachments = from.attachments.clone(),
         _ => {}
     };
     match keyword.as_str() {
         "inherit" => {
-            let from = parent.gradient.as_deref().cloned().unwrap_or_default();
+            let from = parent.backgrounds.as_deref().cloned().unwrap_or_default();
             reset(&mut bg, &from);
         }
         "initial" | "unset" | "revert" => reset(&mut bg, &defaults),
@@ -116,11 +118,17 @@ pub(super) fn apply(
             layers::apply_longhand(&mut bg, key, val, ctx);
         }
     }
-    style.gradient = (bg != defaults).then(|| Box::new(bg));
+    style.backgrounds = (bg != defaults).then(|| Box::new(bg));
     true
 }
 
-fn box_input(style: &ComputedStyle, rect: Rect, radii: Radii, transformed: bool) -> BoxInput {
+fn box_input(
+    style: &ComputedStyle,
+    rect: Rect,
+    radii: Radii,
+    transformed: bool,
+    viewport: [f64; 2],
+) -> BoxInput {
     // 由不透明边框遮盖的圆角在中线处结束，外缘不重复合成半透明像素。
     let trim = if style.border_width.iter().all(|v| *v > 0.)
         && style.border_colors().iter().all(|c| c[3] == 255)
@@ -136,6 +144,13 @@ fn box_input(style: &ComputedStyle, rect: Rect, radii: Radii, transformed: bool)
         radii,
         trim,
         transformed,
+        viewport: Rect {
+            x: 0.,
+            y: 0.,
+            width: viewport[0],
+            height: viewport[1],
+        },
+        canvas: None,
     }
 }
 
@@ -147,12 +162,12 @@ pub(crate) fn color_area(
     radii: Radii,
     transformed: bool,
 ) -> Option<(Rect, Radii)> {
-    let bg = style.gradient.as_ref()?;
+    let bg = style.backgrounds.as_ref()?;
     let area = bg.color_clip();
     if matches!(area, BoxArea::Border | BoxArea::Text) {
         return None;
     }
-    let mut input = box_input(style, rect, radii, transformed);
+    let mut input = box_input(style, rect, radii, transformed, [0.; 2]);
     input.trim = [0.; 4];
     Some(layers::color_box(&input, area))
 }
@@ -312,32 +327,67 @@ fn vector_gradient(
     ))
 }
 
+/// 绘制盒的全部背景图片层（底层先画）：渐变层按层栅格化，url 层输出图片命令
+/// （`layers::paint_image`）。`viewport` 为视口尺寸（`background-attachment: fixed` 的定位区）。
 pub(crate) fn enqueue(
     scene: &mut Scene,
     style: &ComputedStyle,
     rect: Rect,
     radii: Radii,
     transformed: bool,
+    viewport: [f64; 2],
 ) {
-    let Some(bg) = style.gradient.as_deref() else {
+    let input = box_input(style, rect, radii, transformed, viewport);
+    enqueue_layers(scene, style, &input);
+}
+
+/// 画布背景（CSS Backgrounds 3 §2.11.2）：`style` 为传播到画布的根元素或 body 的样式，
+/// `root_box` 为根元素的边框盒、`root` 为根元素样式（图片按根元素的盒定位），
+/// 绘制区为整个画布 `canvas`。
+pub(crate) fn enqueue_canvas(
+    scene: &mut Scene,
+    style: &ComputedStyle,
+    root: &ComputedStyle,
+    root_box: Rect,
+    canvas: Rect,
+) {
+    let mut input = box_input(
+        root,
+        root_box,
+        [[0.; 2]; 4],
+        false,
+        [canvas.width, canvas.height],
+    );
+    input.trim = [0.; 4];
+    input.canvas = Some(canvas);
+    enqueue_layers(scene, style, &input);
+}
+
+fn enqueue_layers(scene: &mut Scene, style: &ComputedStyle, input: &BoxInput) {
+    let Some(bg) = style.backgrounds.as_deref() else {
         return;
     };
     if !bg.paints() {
         return;
     }
-    let input = box_input(style, rect, radii, transformed);
     let current = style.current_color();
     let count = bg.images.len();
     // 第一层在最上面：从列表末项开始绘制。
     for i in (0..count).rev() {
-        let Some(gradient) = bg.images[i].as_ref() else {
-            continue;
+        let gradient = match bg.images[i].as_ref() {
+            None => continue,
+            Some(LayerImage::Url(value)) => {
+                layers::paint_image(scene, bg, i, input, value, style.image.rendering);
+                continue;
+            }
+            Some(LayerImage::Gradient(g)) => g,
         };
-        let Some(geo) = layers::layer(bg, i, &input) else {
+        let Some(geo) = layers::layer(bg, i, input, Natural::default()) else {
             continue;
         };
         let resolved = gradient.resolve([geo.tile.width, geo.tile.height], current);
-        if count == 1 && try_vector(scene, style, &input, &geo, &resolved) {
+        if count == 1 && input.canvas.is_none() && try_vector(scene, style, input, &geo, &resolved)
+        {
             continue;
         }
         enqueue_layer(scene, geo, resolved);
@@ -362,11 +412,12 @@ fn try_vector(
     if !vector || style.border_width != [top; 4] || input.trim != [top / 2.; 4] {
         return false;
     }
-    let bg = style.gradient.as_deref();
+    let bg = style.backgrounds.as_deref();
     let default_layer = bg.is_some_and(|b| {
         b.origins[0] == BoxArea::Padding
             && b.clips[0] == BoxArea::Border
-            && b.repeats[0] == [layers::Repeat::Repeat; 2]
+            && b.repeats[0] == [layers::RepeatStyle::Repeat; 2]
+            && b.attachments[0] != layers::Attachment::Fixed
             && matches!(
                 b.sizes[0],
                 layers::BgSize::Explicit(layers::SizeAxis::Auto, layers::SizeAxis::Auto)

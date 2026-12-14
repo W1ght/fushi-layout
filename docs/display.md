@@ -51,7 +51,7 @@ Chrome 把 CSS 颜色以单精度直通色（`SkColor4f`，扩展 sRGB）交给 
 | `glyph_run` | 使用给定 `font`、`font_size`、`font_weight` 和字形编号。每个字形原点是绝对坐标。将字体轮廓换算为 y 向下的 CSS 坐标，再按 `linear=[a,b,c,d]` 计算相对原点的 `(a*x+c*y,b*x+d*y)`。前进量仅供检查，不能二次累加。 |
 | `image` | 将 `resource` 对应图像绘制在内容矩形，按内嵌格式解析固有比例。 |
 | `glyph_stroke` | `-webkit-text-stroke`。字段与 `glyph_run` 相同，另有 `width`（CSS px 笔宽）。沿字形轮廓描边，轮廓两侧各占一半笔宽；尖角连接、斜接上限 4、平头端点；笔画与轮廓一起按 `linear` 变换。紧跟在同一组字形的 `glyph_run` 之后，先填充后描边。 |
-| `image_rect` | 第 2 版。把图像的 `source` 部分（图像自然坐标；缺省为整幅）画到 `rect`，按 `interpolation` 采样。不做抗锯齿，像素中心落在 `rect` 内才绘制，对应 Skia 的 `drawImageRect` 快速源矩形约束。 |
+| `image_rect` | 第 2 版。把图像的 `source` 部分（图像自然坐标；缺省为整幅）画到 `rect`，按 `interpolation` 采样。不做抗锯齿，填充范围按 Skia `SkRect::round` 取整，对应 Skia 的 `drawImageRect` 快速源矩形约束。`url()` / `image-set()` 背景层与渐变层共用同一套层几何（`BackgroundImageGeometry`）：整幅一块（no-repeat 且图块盖住绘制区）时输出 `image_rect`，否则输出 `image_pattern`。 |
 | `image_pattern` | 第 2 版。以 `tile` 为一块（其位置决定平铺相位）向两个方向重复，块之间留 `gap`（缺省为 0），结果裁剪到 `area`。给出 `source` 时先截出该部分的整数像素子图，再整块平铺，块边缘只在子图内回绕。 |
 
 ## 绘制判断字段
@@ -125,7 +125,7 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 
 - 内嵌位图按文件签名识别：PNG、GIF（第一帧）、基线 / 扩展顺序 / 渐进式 JPEG 与 WebP（有损 VP8、无损 VP8L、alpha、动画取第一帧），与 MIME 无关；SVG 按 `image/svg+xml` 识别。JPEG 的整数 IDCT、2:1 三角形上采样、YCbCr 定点转换与渐进式的块平滑（`do_block_smoothing`）逐位对应 libjpeg-turbo 默认路径；WebP 对应 Chromium 所用 libwebp 的默认解码（fancy upsampling）。图像的自然坐标：位图为像素，SVG 为根元素的 `width` / `height`（缺失时依次取 `viewBox` 与 300×150）。
 - `interpolation` 取 `default`（缺省，对应 `image-rendering: auto`）、`low`（`-webkit-optimize-contrast`）或 `none`（`pixelated` 与 `crisp-edges`）。两个绘制端用同一规则换算实际采样（`images::sampling::plan`），对应 Chromium 软件光栅的 cc `SoftwareImageDecodeCache`：`none` 用原图最近邻；自然尺寸绘制（整数平移）退化为最近邻；其余（含放大与 `low`）一律双线性——缩小时先按 `MipMapUtil::GetLevelForSize` 选层（目标尺寸四舍五入、层尺寸向上取整），把整数源子图以 kMedium（双线性 + 最近 Skia mip 层）`scalePixels` 到该层尺寸，再双线性绘制。
-- Windows Skia 端用真实 Skia `scalePixels` 生成同一预缩放图并交给 Skia 采样，采样选项与 Chromium 软件光栅相同；可移植端用纯整数与 IEEE 基本运算实现同样的滤镜，跨平台逐字节一致，但不保证与 Skia 光栅管线逐位相同。SVG 先按目标倍率栅格化，再以接近 1:1 的比例采样。
+- 预缩放两端共用一份实现（`images::sampling::scale_pixels`）：按 Chromium 的 Skia 配置（定义 `SK_ENABLE_LEGACY_SHADERCONTEXT`）逐位移植 `scalePixels`——最近 mip 层（`SkMipmapHQDownSampler`）加 `SkBitmapProcState` 定点双线性，与位图字形缩放共用 `images::skia_bitmap`。Windows Skia 端把预缩放图交给 Skia 采样，采样选项与 Chromium 软件光栅相同。可移植端无平铺的双线性绘制同样逐位移植 `SkBitmapDevice::drawImageRect`（精灵 / drawBitmap / 子图着色器三条路径与旧式 source-over）；平铺与最近邻按像素中心映射取样，是确定性近似。skia-safe 预编译包未定义上述宏、位图着色走光栅管线 lowp，单测（windows-skia）以同一份代码的光栅管线档位与它逐位对比。SVG 先按目标倍率栅格化，再以接近 1:1 的比例采样。
 
 ## 字形与生成资源
 
