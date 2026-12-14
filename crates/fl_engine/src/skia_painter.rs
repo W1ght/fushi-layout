@@ -21,6 +21,32 @@ use skia_safe::{
 use std::collections::BTreeMap;
 use tiny_skia::Pixmap;
 
+/// 仅跳过完全透明的图元，不跨越变换、裁剪或分组边界。（由 CPU 绘制端迁来，只有本绘制端使用。）
+fn next_cover(commands: &[Command], rect: &Bounds) -> Option<(usize, Option<[f64; 4]>, [u8; 4])> {
+    let (index, cmd) = commands.iter().enumerate().find(|(_, cmd)| {
+        !matches!(
+            cmd,
+            Command::GlyphRun {
+                color: [_, _, _, 0],
+                ..
+            } | Command::Box {
+                color: [_, _, _, 0],
+                ..
+            }
+        )
+    })?;
+    let Command::Box {
+        rect: cover,
+        widths,
+        color,
+        radii,
+    } = cmd
+    else {
+        return None;
+    };
+    (rect == cover && color[3] == 255 && *radii == [[0.; 2]; 4]).then_some((index, *widths, *color))
+}
+
 fn ink([r, g, b, a]: [u8; 4]) -> Paint {
     let mut p = Paint::default();
     p.set_color(Color::from_argb(a, r, g, b));
@@ -1164,9 +1190,7 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 // 同一外框不透明填充后紧接另一不透明填充或边框，不能在两次
                 // source-over 之间透出被完全覆盖的颜色。边框环和内沿各自保持独立的几何。
                 if widths.is_none() && *radii == [[0.; 2]; 4] {
-                    if let Some((offset, stroke, ink)) =
-                        crate::painter::next_cover(&commands[index + 1..], rect)
-                    {
+                    if let Some((offset, stroke, ink)) = next_cover(&commands[index + 1..], rect) {
                         let Some([t, r, b, l]) = stroke else {
                             continue;
                         };

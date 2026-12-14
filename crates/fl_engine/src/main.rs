@@ -32,15 +32,19 @@ use fl_engine::RenderOptions;
 mod aaa;
 mod bitmap_glyph;
 mod bitmap_scale;
+mod bleed;
+mod border_sides;
 mod colr;
 mod glyph_mask;
 mod layers;
 #[path = "text/line_start.rs"]
 mod line_start;
 mod painter;
+mod pixel_snap;
 mod scripted;
 #[cfg(all(windows, feature = "windows-skia"))]
 mod skia_painter;
+mod styled_stroke;
 mod transform_raster;
 
 type Painter = fn(
