@@ -40,6 +40,8 @@ mod quirks;
 pub(crate) mod shadow;
 #[path = "svg_color.rs"]
 pub(crate) mod svg_color;
+#[path = "svg_style.rs"]
+pub(crate) mod svg_style;
 #[path = "text_shadow.rs"]
 pub(crate) mod text_shadow;
 pub use effects::{inset_radii, Overflow};
@@ -503,6 +505,8 @@ pub struct ComputedStyle {
     /// 非继承属性 `clip-path`；`None` 即 none。
     pub(crate) clip_path: Option<clip_path::ClipPath>,
     pub(crate) color_filters: Vec<svg_color::Matrix>,
+    /// SVG 绘制属性（fill / stroke / marker 等）的计算值，见 svg_style.rs。
+    pub(crate) svg: svg_style::SvgStyle,
     pub border_radius: [[LengthPercentage; 2]; 4],
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
@@ -619,6 +623,7 @@ impl ComputedStyle {
             text_shadows: Vec::new(),
             clip_path: None,
             color_filters: Vec::new(),
+            svg: svg_style::SvgStyle::default(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
@@ -737,6 +742,7 @@ impl ComputedStyle {
             text_shadows: parent.text_shadows.clone(),
             clip_path: None,
             color_filters: Vec::new(),
+            svg: svg_style::SvgStyle::inherit_from(&parent.svg),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
@@ -1136,9 +1142,10 @@ impl StyleEngine {
             }
         }
 
-        // HTML §15.4.3：img / svg / iframe 的 width、height 属性映射为 CSS 尺寸提示；
-        // canvas 的同名属性是位图固有尺寸，在 images.rs 里读取。
-        if matches!(dom.tag_name(id), Some("img" | "svg" | "iframe")) {
+        // HTML §15.4.3：img / iframe 的 width、height 属性映射为 CSS 尺寸提示；
+        // canvas 的同名属性是位图固有尺寸，在 images.rs 里读取。最外层 svg 的同名属性是
+        // SVG 呈现属性（可带单位与 em），随下面的呈现属性声明进入层叠，见 svg_style.rs。
+        if matches!(dom.tag_name(id), Some("img" | "iframe")) {
             for (name, dimension) in [("width", &mut style.width), ("height", &mut style.height)] {
                 if let Some(value) = dom.attr(id, name).and_then(crate::images::hint) {
                     *dimension = value;
@@ -1158,7 +1165,17 @@ impl StyleEngine {
         // CSS Cascade 5 §6：每条声明独立按 (priority_band, layer_rank, specificity, order, decl_idx) 排序。
         // priority_band：0=UA普通, 1=作者普通, 2=行内普通, 3=作者!important, 4=行内!important, 5=UA!important。
         type DeclKey = (u8, u32, (u32, u32, u32), usize, usize);
+        // SVG 呈现属性：作者层、最低层级、特异性 0，排在所有作者规则之前（CSS Cascade 5 §6.4.1）。
+        // 先于样式表规则入流，稳定排序保证与同键规则相等时仍在前面。
+        let svg_hints = if pseudo.is_none() {
+            svg_style::presentation(dom, id)
+        } else {
+            Vec::new()
+        };
         let mut decl_stream: Vec<(DeclKey, &str, &str)> = Vec::new();
+        for (di, (key, value)) in svg_hints.iter().enumerate() {
+            decl_stream.push(((1, 0, (0, 0, 0), 0, di), key, value.as_str()));
+        }
         for rule in &self.rules {
             if rule.pseudo == pseudo
                 && rule
@@ -1721,6 +1738,7 @@ fn apply_declaration(
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
         || svg_color::apply(style, parent, key, val)
+        || svg_style::apply(style, parent, key, val, ctx)
         || shadow::apply(style, parent, key, val, ctx)
         || text_shadow::apply(style, parent, key, val, ctx)
         || clip_path::apply(style, parent, key, val, ctx)

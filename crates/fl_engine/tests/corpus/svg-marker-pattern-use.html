@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>内联 SVG 引用：marker（orient auto / markerUnits）、pattern（两种单位、patternTransform）、use + symbol（viewBox）、跨 svg 的隐藏 sprite</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+svg { vertical-align: top; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+<symbol id="leaf" viewBox="0 0 20 20"><path d="M10 1 C 18 6 18 14 10 19 C 2 14 2 6 10 1 Z"/><line x1="10" y1="3" x2="10" y2="18" stroke="#fff" stroke-width="1"/></symbol>
+</svg>
+<svg width="280" height="90">
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#b22"/></marker>
+<marker id="dot" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse"><circle cx="5" cy="5" r="4" fill="#26b"/></marker>
+</defs>
+<path d="M 10 70 L 60 20 L 110 60 L 160 15" fill="none" stroke="#333" stroke-width="2" marker-start="url(#dot)" marker-mid="url(#dot)" marker-end="url(#arrow)"/>
+<polyline points="180,80 220,30 270,70" fill="none" stroke="#666" stroke-width="3" marker-end="url(#arrow)"/>
+</svg>
+<svg width="280" height="90">
+<defs>
+<pattern id="checks" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="5" height="5" fill="#c33"/><rect x="5" y="5" width="5" height="5" fill="#c33"/></pattern>
+<pattern id="stripes" width=".25" height="1" patternContentUnits="objectBoundingBox" patternTransform="rotate(20)"><rect width=".1" height="1" fill="#36c"/></pattern>
+</defs>
+<rect x="10" y="10" width="120" height="70" fill="url(#checks)" stroke="#333"/>
+<circle cx="200" cy="45" r="38" fill="url(#stripes) #ccc" stroke="#333"/>
+</svg>
+<svg width="280" height="70">
+<defs><g id="pair"><rect width="16" height="16" fill="#a5a"/><rect x="18" width="16" height="16"/></g></defs>
+<use href="#pair" x="10" y="10" fill="#3a3"/>
+<use href="#pair" x="10" y="40" fill="#33a"/>
+<use href="#leaf" x="70" y="5" width="60" height="60" fill="#2a7"/>
+<use href="#leaf" x="140" y="20" width="30" height="30" fill="#a72"/>
+<use href="#leaf" x="190" y="5" width="80" height="40" fill="#27a"/>
+</svg>
+<p>Markers, patterns and reused symbols above.</p>
+</body>
+</html>

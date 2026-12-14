@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>内联 SVG 的 CSS：样式表与呈现属性的优先级、从 HTML 祖先继承 fill / stroke、currentColor、em 长度、marker 简写、CSS 几何属性</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+svg { vertical-align: top; }
+.tint { fill: #1a7f5a; stroke: #0d3d2b; color: #c0392b; font-size: 4px; }
+.tint .thick { stroke-width: 1em; }
+.override { fill: #e67e22; }
+rect.cur { fill: currentColor; }
+g.dashed { stroke-dasharray: 3px 2px; stroke-linecap: round; }
+.geo circle { r: 14px; cx: 30px; }
+.geo path { d: path("M 70 40 L 90 10 L 110 40 Z"); }
+#m-tip path { fill: #8e44ad; }
+.marked { marker: url(#m-tip); }
+.hidden-stroke { stroke: initial; }
+.inherit-fill { fill: inherit; }
+</style>
+</head>
+<body>
+<div class="tint">
+<svg width="260" height="60">
+<rect x="5" y="5" width="40" height="40" stroke-width="2"/>
+<rect x="55" y="5" width="40" height="40" fill="#2980b9" stroke-width="2"/>
+<rect class="override" x="105" y="5" width="40" height="40" fill="#2980b9" stroke-width="2"/>
+<rect class="cur" x="155" y="5" width="40" height="40"/>
+<rect class="thick" x="205" y="5" width="40" height="40"/>
+</svg>
+</div>
+<svg width="260" height="60" style="stroke:#444; fill:none">
+<g class="dashed" stroke-width="2">
+<circle cx="30" cy="30" r="20"/>
+<circle cx="80" cy="30" r="20" style="stroke-dasharray:none"/>
+<circle class="hidden-stroke" cx="130" cy="30" r="20" fill="#bbb"/>
+</g>
+<g fill="#16a085"><rect class="inherit-fill" x="170" y="10" width="40" height="40" style="fill:#c0c0c0"/><rect x="215" y="10" width="40" height="40"/></g>
+</svg>
+<svg class="geo" width="260" height="60">
+<circle cx="200" cy="30" r="5" fill="#34495e"/>
+<path d="M 0 0 H 10 V 10 Z" fill="#d35400"/>
+</svg>
+<svg width="260" height="60">
+<defs><marker id="m-tip" viewBox="0 0 6 6" refX="3" refY="3" markerWidth="4" markerHeight="4"><path d="M0 0 L6 3 L0 6 Z" fill="#000"/></marker></defs>
+<polyline class="marked" points="10,50 60,10 110,50 160,10 210,50" fill="none" stroke="#555" stroke-width="2"/>
+</svg>
+<p>Styled vectors above.</p>
+</body>
+</html>
