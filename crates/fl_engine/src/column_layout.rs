@@ -30,7 +30,7 @@ use super::{
     NodeId, NodeKind, Rect, WritingMode,
 };
 use crate::paged::{first_page_left, is_left_page, Page, PageKey, PageModel, PageSetup, PageSide};
-use crate::style::{BoxDecorationBreak, BreakBetween, FragmentationKind};
+use crate::style::{BoxDecorationBreak, BreakBetween, ColumnStride, FragmentationKind};
 use crate::text::ceil_layout_unit;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,6 +222,26 @@ impl PageFrame {
             y: self.setup.margin[0],
             width: w,
             height: h,
+        }
+    }
+}
+
+/// 分栏中各栏相对第 0 栏的物理位移（[`ColumnStride::offset`] 的逻辑偏移，`direction: rtl` 时
+/// 向反方向排开）。分页不用它。
+#[derive(Clone, Copy, Debug, Default)]
+struct Stride {
+    columns: ColumnStride,
+    sign: f64,
+    vertical: bool,
+}
+
+impl Stride {
+    fn at(self, index: usize) -> (f64, f64) {
+        let d = self.sign * self.columns.offset(index);
+        if self.vertical {
+            (0., d)
+        } else {
+            (d, 0.)
         }
     }
 }
@@ -455,8 +475,8 @@ struct Columns<'p> {
     height: f64,
     /// `box-decoration-break: clone` 在每段两端让出的块向尺寸之和。
     shrink: f64,
-    /// 相邻碎片容器之间的物理位移（只用于分栏；分页由 `pages` 逐页给出）。
-    stride: (f64, f64),
+    /// 各栏的物理位移（只用于分栏；分页由 `pages` 逐页给出）。
+    stride: Stride,
     /// 碎片化上下文种类，决定哪些 `break-*` 取值构成强制断点或避免断开。
     kind: FragmentationKind,
     flow: Flow,
@@ -488,10 +508,7 @@ impl Columns<'_> {
     fn origin(self, index: usize) -> (f64, f64) {
         match self.pages {
             Some(p) => p.delta(index),
-            None => {
-                let n = index as f64;
-                (n * self.stride.0, n * self.stride.1)
-            }
+            None => self.stride.at(index),
         }
     }
 
@@ -808,21 +825,19 @@ impl LayoutContext<'_> {
         top: f64,
         height: f64,
     ) -> Columns<'static> {
-        let width = style.columns.inline_size(available, style.font_size);
-        let step = (width + style.columns.gap_size(available, style.font_size))
-            * if style.direction == Direction::Rtl {
-                -1.
-            } else {
-                1.
-            };
         let flow = Flow::of(wm);
         Columns {
             top,
             height,
             shrink: 0.,
-            stride: match flow {
-                Flow::Down => (step, 0.),
-                Flow::Left | Flow::Right => (0., step),
+            stride: Stride {
+                columns: style.columns.stride(available, style.font_size),
+                sign: if style.direction == Direction::Rtl {
+                    -1.
+                } else {
+                    1.
+                },
+                vertical: !matches!(flow, Flow::Down),
             },
             kind: FragmentationKind::Column,
             flow,
@@ -863,6 +878,13 @@ impl LayoutContext<'_> {
             runs.resize(last + 1, 0.);
         }
         runs[last] = libm::fmax(runs[last], content_end + initial.end.dy - top);
+        // column-fill: auto 而块向尺寸不确定：不平衡，栏高取最高的内容段并受 max-height 约束，
+        // 也不再按缺口加高（Blink `ResolveColumnAutoBlockSizeInternal` 只在 `balance_columns`
+        // 时 `DistributeImplicitBreaks`，`LayoutLine` 只在平衡时 `StretchColumnBlockSize`）。
+        if style.columns.sequential() {
+            let tallest = runs.iter().copied().fold(0., libm::fmax);
+            return libm::fmax(libm::fmin(ceil_layout_unit(tallest), cap), 0.);
+        }
         // 2. 隐式断点分给最高的内容段；栏高至少容下最高的不可分片段。
         let guess = libm::fmax(
             distribute_implicit_breaks(&runs, count),
@@ -948,7 +970,7 @@ impl LayoutContext<'_> {
             top: flow.start(area),
             height: flow.size(area),
             shrink: 0.,
-            stride: (0., 0.),
+            stride: Stride::default(),
             kind: FragmentationKind::Page,
             flow,
             wm,

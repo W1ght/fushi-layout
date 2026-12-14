@@ -188,11 +188,28 @@ impl Columns {
         self.gap.as_ref()
     }
 
-    /// 是否需要列平衡（CSS Multi-column Layout 1 §7.1）：`column-fill: balance`，
-    /// 或块向尺寸不受限（没有确定的 height）时即使 `column-fill: auto` 也要平衡，
-    /// 与 Blink `ColumnLayoutAlgorithm` 对无约束块向尺寸的处理一致。
+    /// 栏高是否由内容决定（Blink `ColumnLayoutAlgorithm::LayoutLine` 的
+    /// `has_content_based_block_size`）：`column-fill: balance`，或块向尺寸不确定（auto）。
+    /// 后者在 `column-fill: auto` 时不平衡：不分配隐式断点，栏高取最高的内容段（整条内容只在
+    /// 强制断点处换栏），再受 max-height 约束（`ResolveColumnAutoBlockSizeInternal`、
+    /// `ConstrainColumnBlockSize`）。是否平衡见 [`Self::sequential`]。
     pub(crate) fn balances(&self, block_size_auto: bool) -> bool {
         self.active() && (!self.fill_auto || block_size_auto)
+    }
+
+    /// 第 `index` 栏（从 0 起，溢出栏接着数）起点相对第 0 栏的逻辑行内偏移。Blink
+    /// `ColumnLayoutAlgorithm`：`inline_stride_ = combined_column_inline_size_ +
+    /// column_gap_size_until_overflow`（栏宽之和加 N 个栏距），每行 N 栏由 `LayoutUnitDiffuser`
+    /// 把这一跨度按 Bresenham 分到各栏，余数不丢；第 N 栏起重新分配。各栏偏移因此是跨度的
+    /// 等分点舍入到 1/64 px，而不是取整后的栏宽加栏距的整数倍。
+    pub(crate) fn stride(&self, available: f64, em: f64) -> ColumnStride {
+        let gap = self.gap_size(available, em);
+        let n = self.count_for(available, gap).max(1.);
+        let combined = floor_layout_unit((available - (n - 1.) * gap).max(0.));
+        ColumnStride {
+            total: ((combined + n * gap) * 64.).round() as i64,
+            count: n as i64,
+        }
     }
 
     /// 使用的列数（§3.4 伪算法），与 `inline_size` 的计算共用。
@@ -224,6 +241,27 @@ impl Columns {
         let gap = self.gap_size(available, em);
         let n = self.count_for(available, gap);
         floor_layout_unit(((available + gap) / n - gap).max(0.))
+    }
+}
+
+/// 一行 N 栏的总跨度（1/64 px 整数）与栏数，见 [`Columns::stride`]。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColumnStride {
+    total: i64,
+    count: i64,
+}
+
+impl ColumnStride {
+    /// 第 `index` 栏（从 0 起，溢出栏接着数）相对第 0 栏的逻辑行内偏移。
+    pub(crate) fn offset(self, index: usize) -> f64 {
+        if self.count == 0 {
+            return 0.;
+        }
+        let n = self.count;
+        let (row, k) = (index as i64 / n, index as i64 % n);
+        // Bresenham 的第 k 个累计值：k·total/n 舍入到最近的 1/64（恰在中点时向下）。
+        let within = (2 * k * self.total + n).div_euclid(2 * n);
+        (row * self.total + within) as f64 / 64.
     }
 }
 

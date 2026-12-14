@@ -25,7 +25,7 @@ pub(crate) mod clip_path;
 mod columns;
 #[path = "page_style.rs"]
 mod page_style;
-pub(crate) use columns::{BoxDecorationBreak, BreakBetween, FragmentationKind};
+pub(crate) use columns::{BoxDecorationBreak, BreakBetween, ColumnStride, FragmentationKind};
 #[path = "counters.rs"]
 mod counters;
 #[path = "css_position.rs"]
