@@ -86,11 +86,13 @@ fn parse_text(
         if let Some(rest) = super::strip_prefix_ci(value, "counter(") {
             let (args, tail) = rest.split_once(')')?;
             let (key, kind) = args.split_once(',').unwrap_or((args, "decimal"));
-            if key.trim().is_empty() || !kind.trim().eq_ignore_ascii_case("decimal") {
+            // counter(name, <counter-style>)：与列表标记共用预定义计数器样式，表示不带 suffix。
+            let style = crate::counter_style::CounterStyle::parse(kind)?;
+            if key.trim().is_empty() {
                 return None;
             }
             boundaries.push(out.len());
-            out.push_str(&read(key.trim()).to_string());
+            out.push_str(&style.representation(read(key.trim())));
             boundaries.push(out.len());
             value = tail.trim_start();
             continue;

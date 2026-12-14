@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>vertical-align: text-top：行内盒与原子盒的上缘对齐父字体上缘</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; }
+div { width: 300px; margin-bottom: 6px; }
+.big { font-size: 28px; }
+.small { font-size: 10px; }
+.tt { vertical-align: text-top; }
+.tb { vertical-align: text-bottom; }
+.lh { line-height: 3; }
+.ib { display: inline-block; width: 24px; height: 40px; background: #c93b2b; }
+.ib-text { display: inline-block; padding: 2px 4px; border: 1px solid #555; }
+</style>
+</head>
+<body>
+<div>前<span class="small tt">小字上揃え</span>後<span class="big tt">大</span>終</div>
+<div class="lh">行高<span class="small tt">上</span>と<span class="small tb">下</span>の比較</div>
+<div>原子<span class="ib tt"></span>盒<span class="ib tb"></span>末</div>
+<div>枠<span class="ib-text tt">上端</span>と<span class="tt">外<span class="ib"></span>側</span>文</div>
+<div style="font-family: var(--fl-font-latin)">Latin <span class="small tt">top</span> mix <span class="big tt">Ag</span> end</div>
+</body>
+</html>

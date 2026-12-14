@@ -96,7 +96,8 @@ pub enum ListStyleType {
     DisclosureOpen,
     Circle,
     Square,
-    Decimal,
+    /// 文字型计数器标记（decimal、lower-alpha、cjk-decimal 等预定义计数器样式）。
+    Counter(crate::counter_style::CounterStyle),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +439,8 @@ pub struct ComputedStyle {
     pub(crate) align_top: bool,
     pub(crate) align_bottom: bool,
     pub(crate) align_text_bottom: bool,
+    /// `vertical-align: text-top`：盒顶对齐父元素主字体的上缘（Blink `kTextTop`）。
+    pub(crate) align_text_top: bool,
     pub(crate) vertical_padding: [Option<LengthPercentage>; 2],
     generated: Vec<(Pseudo, generated::Text, ComputedStyle)>,
     counters: counters::Counters,
@@ -564,6 +567,7 @@ impl ComputedStyle {
             align_top: false,
             align_bottom: false,
             align_text_bottom: false,
+            align_text_top: false,
             vertical_padding: [None, None],
             generated: Vec::new(),
             counters: Default::default(),
@@ -685,6 +689,7 @@ impl ComputedStyle {
             align_top: false,
             align_bottom: false,
             align_text_bottom: false,
+            align_text_top: false,
             vertical_padding: [None, None],
             generated: Vec::new(),
             counters: Default::default(),
@@ -2063,11 +2068,12 @@ fn apply_text_declaration(
                 || val.eq_ignore_ascii_case("inherit") && parent.align_text_bottom;
             style.align_middle = val.eq_ignore_ascii_case("middle")
                 || val.eq_ignore_ascii_case("inherit") && parent.align_middle;
+            style.align_text_top = val.eq_ignore_ascii_case("text-top")
+                || val.eq_ignore_ascii_case("inherit") && parent.align_text_top;
             // 上下标随父字号缩放，正偏移表示基线上移。行盒会容纳偏移后的上下边。
             let shift = match val.to_ascii_lowercase().as_str() {
-                "top" | "bottom" | "text-bottom" | "middle" | "baseline" | "initial" | "unset" => {
-                    0.
-                }
+                "top" | "bottom" | "text-top" | "text-bottom" | "middle" | "baseline"
+                | "initial" | "unset" => 0.,
                 "super" => parent.font_size / 3. + 1.,
                 "sub" => -parent.font_size / 5. - 1.,
                 "inherit" => parent.baseline_shift,
@@ -3322,10 +3328,9 @@ fn parse_list_style_type(val: &str) -> Option<ListStyleType> {
         "disc" => Some(ListStyleType::Disc),
         "circle" => Some(ListStyleType::Circle),
         "square" => Some(ListStyleType::Square),
-        "decimal" => Some(ListStyleType::Decimal),
         "disclosure-closed" => Some(ListStyleType::DisclosureClosed),
         "disclosure-open" => Some(ListStyleType::DisclosureOpen),
-        _ => None,
+        other => crate::counter_style::CounterStyle::parse(other).map(ListStyleType::Counter),
     }
 }
 

@@ -5204,6 +5204,16 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 descent - self.resolve_font_metrics(self.style(parent)).descent
+            } else if style.align_text_top {
+                // Blink `kTextTop`：盒的 ascent（含半行距，行内后代的原子盒可撑高）
+                // 对齐父元素主字体的上缘，与 text-bottom 对称。
+                let mut ascent = self.box_extent(style).ascent;
+                for child in &self.dom.node(owner).children {
+                    if let Some(atom) = self.atomic_boxes.get(child) {
+                        ascent = ascent.max(atom.baseline);
+                    }
+                }
+                self.resolve_font_metrics(self.style(parent)).ascent - ascent
             } else {
                 style.baseline_shift
             };
@@ -5433,6 +5443,14 @@ impl<'a> LayoutContext<'a> {
                 .parent
                 .map_or(&style, |id| self.style(id));
             margin_height - self.resolve_font_metrics(parent).descent
+        } else if style.align_text_top {
+            // text-top 对齐到父元素字体的上缘，原子盒使用外边距盒的上缘。
+            let parent = self
+                .dom
+                .node(elem)
+                .parent
+                .map_or(&style, |id| self.style(id));
+            self.resolve_font_metrics(parent).ascent
         } else if style.align_middle {
             // CSS 2.1 §10.8.1：行内盒的中心对齐到父基线以上半个 x-height。
             let parent = self

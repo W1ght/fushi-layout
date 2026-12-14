@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-yomitan/structured-content,dict-yomitan/styles-css,dict-yomitan/ruby,dict-yomitan/images">
+<title>Yomitan structured-content style subset</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<!--
+  形态说明：内容全部原创。补齐 structured-content-popup.html 未覆盖的 structured-content
+  style 子集（Yomitan 词典 JSON 的 style 对象允许的全部键）：
+    fontStyle / fontWeight / fontSize、textDecorationLine / Style / Color、textShadow、clipPath、
+    verticalAlign（baseline / sub / super / text-top / text-bottom / middle / top / bottom）、
+    textAlign（start / end / left / right / center / justify）、whiteSpace（pre / pre-wrap / pre-line / nowrap）、
+    wordBreak（break-all / keep-all）、borderStyle / borderWidth / borderRadius / borderColor、
+    margin* / padding*、background / backgroundColor、cursor、listStyleType（关键字与字符串）。
+  以及 structured-content 允许、上一用例未用到的元素：rp、tfoot（DOM 中写在 tbody 之前）、
+  未展开的 details、折叠状态的图片链接（data-collapsed=true）、外部链接（data-external=true）。
+  style 对象按 structured-content-generator 的方式写成内联 style（数值按 em 写出）。
+-->
+<style>
+/* 宿主样式（简化原创版） */
+body {
+  margin: 8px;
+  font-family: var(--fl-font-japanese);
+  font-size: 14px;
+  line-height: 1.5;
+  color: #1f2328;
+}
+.entry { padding: 0.4em 0.6em; border: 1px solid #cfd4da; }
+.headword-term { font-size: 1.6em; }
+.gloss-list { margin: 0.3em 0 0; padding: 0 0 0 1.3em; list-style-type: disc; }
+.gloss-sc-table-container { display: block; }
+.gloss-sc-table { table-layout: auto; border-collapse: collapse; }
+.gloss-sc-th, .gloss-sc-td { border: 1px solid #9aa1a9; padding: 0.2em 0.3em; vertical-align: top; }
+.gloss-sc-thead, .gloss-sc-tfoot { background-color: #eef0f3; }
+.gloss-sc-ol, .gloss-sc-ul { padding-left: 1.6em; }
+.gloss-sc-details { padding-left: 1.4em; }
+.gloss-image-link { display: inline-block; position: relative; line-height: 1; max-width: 100%; color: #3b63a8; }
+.gloss-image-container { display: inline-block; position: relative; max-width: 100%; vertical-align: top; line-height: 0; overflow: hidden; }
+.gloss-image-link[data-has-aspect-ratio=true] .gloss-image-sizer { display: inline-block; width: 0; vertical-align: top; font-size: 0; }
+.gloss-image-link[data-has-aspect-ratio=true] .gloss-image { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+.gloss-image { display: inline-block; vertical-align: top; object-fit: contain; border: none; }
+.gloss-image-link[data-image-rendering=pixelated] .gloss-image { image-rendering: pixelated; }
+.gloss-image-link-text { display: none; }
+.gloss-image-link[data-collapsed=true] .gloss-image-container { display: none; }
+.gloss-image-link[data-collapsed=true] .gloss-image-link-text { display: inline; }
+.gloss-link { color: #3b63a8; }
+.gloss-link[data-external=true] .gloss-link-external-icon { display: inline-block; width: 0.8em; height: 0.8em; margin-left: 0.2em; background-color: currentColor; vertical-align: middle; }
+</style>
+<style>
+/* 词典 styles.css（原创，作用于 data-sc-* 属性） */
+.structured-content [data-sc-content="register"] { font-style: italic; color: #6b4f2a; }
+.structured-content [data-sc-content="note"] { margin-top: 0.3em; padding: 0.2em 0.4em; background: #f6f4ee; border-radius: 0.2em; }
+.structured-content [data-sc-content="variants"] .gloss-sc-li { margin-bottom: 0.1em; }
+.structured-content [data-sc-class="kana"] { letter-spacing: 0.05em; }
+</style>
+</head>
+<body>
+<div class="entry" data-type="term">
+  <div class="headword"><span class="headword-term"><ruby>雨<rp>(</rp><rt>あま</rt><rp>)</rp></ruby><ruby>宿<rp>(</rp><rt>やど</rt><rp>)</rp></ruby>り</span></div>
+  <ul class="gloss-list" data-count="1">
+    <li class="gloss-item"><span class="gloss-content"><span class="structured-content"><div class="gloss-sc-div" data-sc-content="senses"><ol class="gloss-sc-ol" style="list-style-type: lower-alpha;"><li class="gloss-sc-li"><span class="gloss-sc-span" data-sc-content="register">文語的</span>　軒下などで<span class="gloss-sc-span" style="font-weight: bold; text-decoration-line: underline; text-decoration-style: wavy; text-decoration-color: rgb(201, 59, 43);">雨</span>の止むのを待つこと。<span class="gloss-sc-span" style="font-size: 0.75em; vertical-align: super;">注1</span></li><li class="gloss-sc-li">比喩的に、<span class="gloss-sc-span" style="text-decoration-line: underline overline; text-decoration-style: double;">一時の身の置き所</span>。<span class="gloss-sc-span" style="text-decoration-line: line-through; text-decoration-color: rgb(107, 114, 128);">旧義</span><span class="gloss-sc-span" style="font-size: 0.7em; vertical-align: sub;">2</span></li><li class="gloss-sc-li" lang="en" style="font-style: italic; text-shadow: rgb(180, 180, 180) 1px 1px 0px;">sheltering from the rain under eaves</li></ol><ol class="gloss-sc-ol" data-sc-content="variants" style="list-style-type: upper-roman;"><li class="gloss-sc-li">雨宿り</li><li class="gloss-sc-li">雨やどり</li><li class="gloss-sc-li">あまやどり</li></ol><ol class="gloss-sc-ol" style="list-style-type: cjk-decimal;"><li class="gloss-sc-li">にわか雨</li><li class="gloss-sc-li">通り雨</li></ol><ul class="gloss-sc-ul" style="list-style-type: square;"><li class="gloss-sc-li">雨宿りの軒</li></ul><ul class="gloss-sc-ul" style="list-style-type: none; padding-left: 0;"><li class="gloss-sc-li">―する</li></ul></div><div class="gloss-sc-div" data-sc-content="align"><div class="gloss-sc-div" style="text-align: start;">始端揃え</div><div class="gloss-sc-div" style="text-align: end;">終端揃え</div><div class="gloss-sc-div" style="text-align: right;">右揃え</div><div class="gloss-sc-div" style="text-align: center;">中央揃え</div><div class="gloss-sc-div" style="text-align: justify; width: 12em;">両端揃えの段落は行末まで文字を均等に配り、最終行だけは始端に寄せる。Rain shelter text.</div></div><div class="gloss-sc-div" data-sc-content="valign" style="font-size: 1.1em;">基<span class="gloss-sc-span" style="font-size: 0.6em; vertical-align: baseline;">基線</span>準<span class="gloss-sc-span" style="font-size: 0.6em; vertical-align: text-top;">上端</span>準<span class="gloss-sc-span" style="font-size: 0.6em; vertical-align: text-bottom;">下端</span>準<span class="gloss-sc-span" style="font-size: 0.6em; vertical-align: middle;">中央</span>準<span class="gloss-sc-span" style="font-size: 0.6em; vertical-align: top;">行頂</span>準<span class="gloss-sc-span" style="font-size: 0.6em; vertical-align: bottom;">行底</span>終</div><div class="gloss-sc-div" data-sc-content="spaces"><div class="gloss-sc-div" style="white-space: pre;">あま   やど  り</div><div class="gloss-sc-div" style="white-space: pre-wrap; width: 10em;">行頭の  空白と
+改行を保持し、長い行は折り返す。</div><div class="gloss-sc-div" style="white-space: pre-line;">空白は   畳み
+改行は残す</div><div class="gloss-sc-div" style="white-space: nowrap; width: 6em;">折り返さない長い行の例文</div><div class="gloss-sc-div" lang="en" style="word-break: break-all; width: 9em;">shelterfromtherainundertheeaves</div><div class="gloss-sc-div" lang="ko" style="word-break: keep-all; width: 7em; font-family: var(--fl-font-hangul);">비를 피하다 처마 밑에서</div></div><div class="gloss-sc-div" data-sc-content="boxes"><span class="gloss-sc-span" style="border-style: dashed; border-width: 0.1em; border-color: rgb(59, 99, 168); padding-left: 0.3em; padding-right: 0.3em; margin-right: 0.4em;">点線枠</span><span class="gloss-sc-span" style="border-style: dotted; border-width: 0.15em; border-radius: 0.5em; padding-top: 0.1em; padding-bottom: 0.1em;">丸点枠</span><span class="gloss-sc-span" style="border-style: double; border-width: 0.25em; margin-left: 0.4em; background: rgb(255, 247, 214);">二重枠</span><span class="gloss-sc-span" style="clip-path: circle(40%); background-color: rgb(201, 59, 43); color: white; margin-left: 0.4em; cursor: pointer;">切</span><div class="gloss-sc-div" data-sc-content="note" style="margin-left: 1em; margin-right: 2em; margin-bottom: 0.25em;">注1　<span class="gloss-sc-span" data-sc-class="kana">あまやどり</span>は「雨宿」とも書く。</div></div><details class="gloss-sc-details"><summary class="gloss-sc-summary">用例（閉じた状態）</summary><div class="gloss-sc-div">閉じている間は表示されない本文。</div></details><div class="gloss-sc-table-container"><table class="gloss-sc-table" data-sc-content="forms"><thead class="gloss-sc-thead"><tr class="gloss-sc-tr"><th class="gloss-sc-th">表記</th><th class="gloss-sc-th">読み</th></tr></thead><tfoot class="gloss-sc-tfoot"><tr class="gloss-sc-tr"><td class="gloss-sc-td" colspan="2" style="text-align: right; font-size: 0.8em;">作例・原創</td></tr></tfoot><tbody class="gloss-sc-tbody"><tr class="gloss-sc-tr"><td class="gloss-sc-td">雨宿り</td><td class="gloss-sc-td">あまやどり</td></tr><tr class="gloss-sc-tr"><td class="gloss-sc-td">雨やどり</td><td class="gloss-sc-td" style="vertical-align: bottom; padding-top: 1em;">あまやどり</td></tr></tbody></table></div><div class="gloss-sc-div" data-sc-content="media">図：<a class="gloss-image-link" target="_blank" rel="noreferrer noopener" data-path="img/eaves.svg" data-image-load-state="loaded" data-has-aspect-ratio="true" data-image-rendering="pixelated" data-collapsed="false" data-collapsible="true" data-size-units="em"><span class="gloss-image-container" style="width: 3em;" title="軒"><span class="gloss-image-sizer" style="padding-top: 60%;"></span><img class="gloss-image" width="42" height="25" alt="" src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2050%2030%27%3E%3Cpath%20d%3D%27M2%2014L25%202L48%2014Z%27%20fill%3D%27%233b63a8%27%2F%3E%3Crect%20x%3D%2710%27%20y%3D%2714%27%20width%3D%2730%27%20height%3D%2714%27%20fill%3D%27%23c9b28a%27%2F%3E%3C%2Fsvg%3E"></span><span class="gloss-image-link-text">Image</span></a>　折りたたみ：<a class="gloss-image-link" target="_blank" rel="noreferrer noopener" data-path="img/rain.svg" data-has-aspect-ratio="true" data-collapsed="true" data-collapsible="true" data-size-units="em"><span class="gloss-image-container" style="width: 3em;"><span class="gloss-image-sizer" style="padding-top: 60%;"></span><img class="gloss-image" width="42" height="25" alt="" src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2050%2030%27%2F%3E"></span><span class="gloss-image-link-text">Image</span></a>　外部：<a class="gloss-link" data-external="true" href="https://example.invalid/amayadori" target="_blank" rel="noreferrer noopener"><span class="gloss-link-text">参考</span><span class="gloss-link-external-icon"></span></a></div></span></span></li>
+  </ul>
+</div>
+</body>
+</html>
