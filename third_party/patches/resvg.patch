@@ -1,0 +1,344 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index db5e8aaca1299496bd025884c4fe58a1400055f8..b6130eb6fb62596d69be464b99a5a28413567739 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -72,6 +72,10 @@ path = "examples/draw_bboxes.rs"
+ name = "minimal"
+ path = "examples/minimal.rs"
+ 
++# fushi-layout 补丁（PATCHES.md）：确定性浮点函数用纯 Rust 的 libm。
++[dependencies.libm]
++version = "0.2.16"
++
+ [dependencies.gif]
+ version = "0.13"
+ optional = true
+diff --git b/src/det_math.rs b/src/det_math.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5dabb1f55c260784fb97f76a070df6dfeebc984
+--- /dev/null
++++ b/src/det_math.rs
+@@ -0,0 +1,187 @@
++// fushi-layout 补丁（见本 crate 的 PATCHES.md）：本文件随所在 crate 的许可证发布。
++//
++//! 确定性浮点函数：超越函数、整数次幂与乘加一律走纯 Rust 的 `libm` crate，不调用平台 C 库
++//! （glibc / MSVC CRT / Apple libm / bionic 的末位结果可能不同），保证同一输入在各平台上逐位相同。
++//! 原来的 `x.sin()` 写作 `x.det_sin()`，其余同理。
++
++#![allow(dead_code)]
++
++/// 与标准库同名方法语义相同，只是实现固定为 `libm`。
++pub(crate) trait DetMath: Sized + Copy {
++    fn det_sin(self) -> Self;
++    fn det_cos(self) -> Self;
++    fn det_tan(self) -> Self;
++    fn det_asin(self) -> Self;
++    fn det_acos(self) -> Self;
++    fn det_atan(self) -> Self;
++    fn det_atan2(self, other: Self) -> Self;
++    fn det_sin_cos(self) -> (Self, Self);
++    fn det_sinh(self) -> Self;
++    fn det_cosh(self) -> Self;
++    fn det_tanh(self) -> Self;
++    fn det_asinh(self) -> Self;
++    fn det_acosh(self) -> Self;
++    fn det_atanh(self) -> Self;
++    fn det_exp(self) -> Self;
++    fn det_exp2(self) -> Self;
++    fn det_exp_m1(self) -> Self;
++    fn det_ln(self) -> Self;
++    fn det_ln_1p(self) -> Self;
++    fn det_log(self, base: Self) -> Self;
++    fn det_log2(self) -> Self;
++    fn det_log10(self) -> Self;
++    fn det_powf(self, n: Self) -> Self;
++    fn det_powi(self, n: i32) -> Self;
++    fn det_cbrt(self) -> Self;
++    fn det_hypot(self, other: Self) -> Self;
++    fn det_mul_add(self, a: Self, b: Self) -> Self;
++}
++
++macro_rules! impl_det_math {
++    ($t:ty, $sin:ident, $cos:ident, $tan:ident, $asin:ident, $acos:ident, $atan:ident, $atan2:ident,
++     $sinh:ident, $cosh:ident, $tanh:ident, $asinh:ident, $acosh:ident, $atanh:ident, $exp:ident,
++     $exp2:ident, $expm1:ident, $log:ident, $log1p:ident, $log2:ident, $log10:ident, $pow:ident,
++     $cbrt:ident, $hypot:ident, $fma:ident) => {
++        impl DetMath for $t {
++            #[inline]
++            fn det_sin(self) -> Self {
++                libm::$sin(self)
++            }
++            #[inline]
++            fn det_cos(self) -> Self {
++                libm::$cos(self)
++            }
++            #[inline]
++            fn det_tan(self) -> Self {
++                libm::$tan(self)
++            }
++            #[inline]
++            fn det_asin(self) -> Self {
++                libm::$asin(self)
++            }
++            #[inline]
++            fn det_acos(self) -> Self {
++                libm::$acos(self)
++            }
++            #[inline]
++            fn det_atan(self) -> Self {
++                libm::$atan(self)
++            }
++            #[inline]
++            fn det_atan2(self, other: Self) -> Self {
++                libm::$atan2(self, other)
++            }
++            #[inline]
++            fn det_sin_cos(self) -> (Self, Self) {
++                (libm::$sin(self), libm::$cos(self))
++            }
++            #[inline]
++            fn det_sinh(self) -> Self {
++                libm::$sinh(self)
++            }
++            #[inline]
++            fn det_cosh(self) -> Self {
++                libm::$cosh(self)
++            }
++            #[inline]
++            fn det_tanh(self) -> Self {
++                libm::$tanh(self)
++            }
++            #[inline]
++            fn det_asinh(self) -> Self {
++                libm::$asinh(self)
++            }
++            #[inline]
++            fn det_acosh(self) -> Self {
++                libm::$acosh(self)
++            }
++            #[inline]
++            fn det_atanh(self) -> Self {
++                libm::$atanh(self)
++            }
++            #[inline]
++            fn det_exp(self) -> Self {
++                libm::$exp(self)
++            }
++            #[inline]
++            fn det_exp2(self) -> Self {
++                libm::$exp2(self)
++            }
++            #[inline]
++            fn det_exp_m1(self) -> Self {
++                libm::$expm1(self)
++            }
++            #[inline]
++            fn det_ln(self) -> Self {
++                libm::$log(self)
++            }
++            #[inline]
++            fn det_ln_1p(self) -> Self {
++                libm::$log1p(self)
++            }
++            #[inline]
++            fn det_log(self, base: Self) -> Self {
++                // 与标准库 `log` 相同：ln(self) / ln(base)。
++                libm::$log(self) / libm::$log(base)
++            }
++            #[inline]
++            fn det_log2(self) -> Self {
++                libm::$log2(self)
++            }
++            #[inline]
++            fn det_log10(self) -> Self {
++                libm::$log10(self)
++            }
++            #[inline]
++            fn det_powf(self, n: Self) -> Self {
++                libm::$pow(self, n)
++            }
++            #[inline]
++            fn det_powi(self, n: i32) -> Self {
++                // 与 compiler-rt `__powidf2` / `__powisf2` 相同的二进制幂算法：只用乘法与一次倒数，
++                // 每一步都是正确舍入的四则运算。
++                let recip = n < 0;
++                let mut n = n;
++                let mut base = self;
++                let mut r: Self = 1.0;
++                loop {
++                    if n & 1 != 0 {
++                        r *= base;
++                    }
++                    n /= 2;
++                    if n == 0 {
++                        break;
++                    }
++                    base *= base;
++                }
++                if recip {
++                    1.0 / r
++                } else {
++                    r
++                }
++            }
++            #[inline]
++            fn det_cbrt(self) -> Self {
++                libm::$cbrt(self)
++            }
++            #[inline]
++            fn det_hypot(self, other: Self) -> Self {
++                libm::$hypot(self, other)
++            }
++            #[inline]
++            fn det_mul_add(self, a: Self, b: Self) -> Self {
++                // 没有 FMA 指令的目标上，标准库的 `mul_add` 会调用平台 C 库的 `fma`。
++                libm::$fma(self, a, b)
++            }
++        }
++    };
++}
++
++impl_det_math!(
++    f64, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, exp, exp2,
++    expm1, log, log1p, log2, log10, pow, cbrt, hypot, fma
++);
++impl_det_math!(
++    f32, sinf, cosf, tanf, asinf, acosf, atanf, atan2f, sinhf, coshf, tanhf, asinhf, acoshf,
++    atanhf, expf, exp2f, expm1f, logf, log1pf, log2f, log10f, powf, cbrtf, hypotf, fmaf
++);
+diff --git a/src/filter/color_matrix.rs b/src/filter/color_matrix.rs
+index 7d6ff12d2f109c4127487f0bc23beed70df0ce4e..dadaa7b17082505f7e5c19549675e0d5be081402 100644
+--- a/src/filter/color_matrix.rs
++++ b/src/filter/color_matrix.rs
+@@ -1,6 +1,7 @@
+ // Copyright 2020 the Resvg Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
++use crate::det_math::DetMath;
+ use super::{f32_bound, ImageRefMut};
+ use rgb::RGBA8;
+ use usvg::filter::ColorMatrixKind as ColorMatrix;
+@@ -53,8 +54,8 @@ pub fn apply(matrix: &ColorMatrix, src: ImageRefMut) {
+         }
+         ColorMatrix::HueRotate(angle) => {
+             let angle = angle.to_radians();
+-            let a1 = angle.cos();
+-            let a2 = angle.sin();
++            let a1 = angle.det_cos();
++            let a2 = angle.det_sin();
+             let m = [
+                 0.213 + 0.787 * a1 - 0.213 * a2,
+                 0.715 - 0.715 * a1 - 0.715 * a2,
+diff --git a/src/filter/component_transfer.rs b/src/filter/component_transfer.rs
+index f9136ca58d4c6d88715fadea8456b21aede11354..2bc78a8e65b375bb02751530adc86e4c80e9117c 100644
+--- a/src/filter/component_transfer.rs
++++ b/src/filter/component_transfer.rs
+@@ -1,6 +1,7 @@
+ // Copyright 2020 the Resvg Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
++use crate::det_math::DetMath;
+ use super::{f32_bound, ImageRefMut};
+ use usvg::filter::{ComponentTransfer, TransferFunction};
+ 
+@@ -65,7 +66,7 @@ fn transfer(func: &TransferFunction, c: u8) -> u8 {
+             amplitude,
+             exponent,
+             offset,
+-        } => amplitude * c.powf(*exponent) + offset,
++        } => amplitude * c.det_powf(*exponent) + offset,
+     };
+ 
+     (f32_bound(0.0, c, 1.0) * 255.0) as u8
+diff --git a/src/filter/iir_blur.rs b/src/filter/iir_blur.rs
+index 5af7009b8efcd707b7929bdaf4071696fd506200..15d733acae1b18a0577f89d177ed88dc71f07cde 100644
+--- a/src/filter/iir_blur.rs
++++ b/src/filter/iir_blur.rs
+@@ -25,6 +25,7 @@
+ 
+ // TODO: Blurs right and bottom sides twice for some reason.
+ 
++use crate::det_math::DetMath;
+ use super::ImageRefMut;
+ use rgb::ComponentSlice;
+ 
+@@ -136,7 +137,7 @@ fn gaussianiir2d(d: &BlurData, buf: &mut [f64]) {
+     };
+ 
+     let post_scale =
+-        ((dnu_x * dnu_y).sqrt() / (lambda_x * lambda_y).sqrt()).powi(2 * d.steps as i32);
++        ((dnu_x * dnu_y).sqrt() / (lambda_x * lambda_y).sqrt()).det_powi(2 * d.steps as i32);
+     buf.iter_mut().for_each(|v| *v *= post_scale);
+ }
+ 
+diff --git a/src/filter/lighting.rs b/src/filter/lighting.rs
+index 55106744cc15ccfb9dc0785af320293876cc14ae..9084affb95eaa4729ea9a7ec681b51e5a9850cff 100644
+--- a/src/filter/lighting.rs
++++ b/src/filter/lighting.rs
+@@ -1,6 +1,7 @@
+ // Copyright 2020 the Resvg Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
++use crate::det_math::DetMath;
+ use super::{f32_bound, ImageRef, ImageRefMut};
+ use rgb::RGBA8;
+ use usvg::filter::{DiffuseLighting, LightSource, SpecularLighting};
+@@ -197,7 +198,7 @@ pub fn specular_lighting(
+             if fe.specular_exponent().approx_eq_ulps(&1.0, 4) {
+                 n_dot_h
+             } else {
+-                n_dot_h.powf(fe.specular_exponent())
++                n_dot_h.det_powf(fe.specular_exponent())
+             }
+         } else {
+             let mut n = normal.normal * (fe.surface_scale() / 255.0);
+@@ -210,7 +211,7 @@ pub fn specular_lighting(
+             if fe.specular_exponent().approx_eq_ulps(&1.0, 4) {
+                 n_dot_h
+             } else {
+-                n_dot_h.powf(fe.specular_exponent())
++                n_dot_h.det_powf(fe.specular_exponent())
+             }
+         };
+ 
+@@ -250,9 +251,9 @@ fn apply(
+             let azimuth = light.azimuth.to_radians();
+             let elevation = light.elevation.to_radians();
+             Vector3::new(
+-                azimuth.cos() * elevation.cos(),
+-                azimuth.sin() * elevation.cos(),
+-                elevation.sin(),
++                azimuth.det_cos() * elevation.det_cos(),
++                azimuth.det_sin() * elevation.det_cos(),
++                elevation.det_sin(),
+             )
+         }
+         _ => Vector3::new(1.0, 1.0, 1.0),
+@@ -324,12 +325,12 @@ fn light_color(light: &LightSource, lighting_color: Color, light_vector: Vector3
+             }
+ 
+             if let Some(limiting_cone_angle) = light.limiting_cone_angle {
+-                if minus_l_dot_s < limiting_cone_angle.to_radians().cos() {
++                if minus_l_dot_s < limiting_cone_angle.to_radians().det_cos() {
+                     return Color::black();
+                 }
+             }
+ 
+-            let factor = minus_l_dot_s.powf(light.specular_exponent.get());
++            let factor = minus_l_dot_s.det_powf(light.specular_exponent.get());
+             let compute = |x| (f32_bound(0.0, x as f32 * factor, 255.0) + 0.5) as u8;
+ 
+             Color::new_rgb(
+diff --git a/src/lib.rs b/src/lib.rs
+index 45a4d9d6c5f1c9b4464d34521da94bfd71bbc367..2cf1e0a9d7ae6fb66c89fd6126099379a71dc685 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -17,6 +17,8 @@
+ pub use tiny_skia;
+ pub use usvg;
+ 
++// fushi-layout 补丁：确定性浮点函数（PATCHES.md）。
++mod det_math;
+ mod clip;
+ mod filter;
+ mod geom;

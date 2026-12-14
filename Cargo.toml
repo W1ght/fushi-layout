@@ -2,7 +2,15 @@
 resolver = "2"
 members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crates/fl_script"]
 # 内置的第三方 crate 只经下方 [patch] 使用，不作为工作区成员（不跑本仓的 fmt / clippy / lints）。
-exclude = ["third_party/rquickjs-sys"]
+exclude = [
+    "third_party/kurbo",
+    "third_party/resvg",
+    "third_party/rquickjs-sys",
+    "third_party/svgtypes",
+    "third_party/tiny-skia",
+    "third_party/tiny-skia-path",
+    "third_party/usvg",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -34,7 +42,16 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
-# rquickjs-sys 0.11.0 的内置副本：给 QuickJS-ng 打了「BigInt 运算按代价扣中断计数、BigInt 上限 64K 位」补丁，
-# 修改逐条见 third_party/rquickjs-sys/PATCHES.md。升级 rquickjs 时须同步重做补丁。
+# 内置的第三方 crate（third_party/<crate>/），修改逐条见各目录的 PATCHES.md，与 crates.io 原包的差异
+# 由 third_party/vendor.json 登记、third_party/check_vendor.mjs 校验。升级这些依赖时须同步重做补丁。
+# - rquickjs-sys 0.11.0：QuickJS-ng 的中断计费、BigInt 上限、确定性数学与浮点收缩等补丁；
+# - kurbo / svgtypes / usvg / resvg / tiny-skia / tiny-skia-path：超越函数改走纯 Rust 的 libm、
+#   tiny-skia 只保留标量实现（跨平台确定性，见 docs/conformance.md「跨平台确定性」）。
 [patch.crates-io]
+kurbo = { path = "third_party/kurbo" }
+resvg = { path = "third_party/resvg" }
 rquickjs-sys = { path = "third_party/rquickjs-sys" }
+svgtypes = { path = "third_party/svgtypes" }
+tiny-skia = { path = "third_party/tiny-skia" }
+tiny-skia-path = { path = "third_party/tiny-skia-path" }
+usvg = { path = "third_party/usvg" }

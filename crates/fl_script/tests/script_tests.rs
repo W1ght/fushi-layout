@@ -2506,4 +2506,178 @@ fn math_functions_use_deterministic_libm() {
             .unwrap(),
         "NaNNaN"
     );
+
+    // ECMAScript 与 C99 语义不同（或容易被实现搞错）的边界：期望值按 ECMAScript
+    // Number::exponentiate / Math.* 的规范条款写，不取自任何 C 库。
+    for (code, want) in [
+        // C 的 pow(1, NaN) 为 1，pow(-1, ±Inf) 为 1；ECMAScript 都是 NaN。
+        ("Math.pow(1, NaN)", "nan"),
+        ("1 ** NaN", "nan"),
+        ("Math.pow(-1, Infinity)", "nan"),
+        ("(-1) ** Infinity", "nan"),
+        ("(-1) ** -Infinity", "nan"),
+        ("Math.pow(-1, NaN)", "nan"),
+        // 指数为 ±0 时底数是 NaN 也得 1。
+        ("Math.pow(NaN, 0)", "3ff00000:0"),
+        ("NaN ** -0", "3ff00000:0"),
+        ("Math.pow(NaN, 1)", "nan"),
+        // 负零底数与奇数负指数保留符号。
+        ("Math.pow(-0, -3)", "fff00000:0"),
+        ("Math.pow(-0, -2)", "7ff00000:0"),
+        ("Math.pow(-0, 3)", "80000000:0"),
+        ("Math.pow(-Infinity, 3)", "fff00000:0"),
+        ("Math.pow(-Infinity, -3)", "80000000:0"),
+        ("Math.pow(-8, 1 / 3)", "nan"),
+        ("Math.pow(0.5, -Infinity)", "7ff00000:0"),
+        ("Math.pow(2, Infinity)", "7ff00000:0"),
+        // hypot：任一参数为 ±Infinity 时结果为 Infinity，即使另有 NaN。
+        ("Math.hypot(NaN, Infinity)", "7ff00000:0"),
+        ("Math.hypot(Infinity, NaN)", "7ff00000:0"),
+        ("Math.hypot(NaN, 1, -Infinity)", "7ff00000:0"),
+        ("Math.hypot(NaN, 1)", "nan"),
+        ("Math.hypot(-0, -0)", "0:0"),
+        ("Math.hypot()", "0:0"),
+        // atan2 的符号零象限。
+        ("Math.atan2(-0, -0)", "c00921fb:54442d18"),
+        ("Math.atan2(0, -0)", "400921fb:54442d18"),
+        ("Math.atan2(-0, 0)", "80000000:0"),
+        // 奇函数保留负零，定义域外为 NaN。
+        ("Math.expm1(-0)", "80000000:0"),
+        ("Math.sin(-0)", "80000000:0"),
+        ("Math.cbrt(-0)", "80000000:0"),
+        ("Math.log(-0)", "fff00000:0"),
+        ("Math.log(-1)", "nan"),
+        ("Math.atanh(1)", "7ff00000:0"),
+        ("Math.acosh(0.5)", "nan"),
+    ] {
+        assert_eq!(
+            sess.eval_script(&format!("fl_bits({code})")).unwrap(),
+            want,
+            "{code}"
+        );
+    }
+
+    // Windows CRT（UCRT）与 musl 系 libm 末位不同的已知输入：位模式由 Rust `libm`
+    // crate 0.2.16（`libm::expm1(0.7)` / `libm::atan2(-2.3, 0.7)` / `libm::pow(10.25, -3.0)`）
+    // 算出后写死。同一机器上 Rust std 的 `exp_m1` / `atan2` / `powf`（Windows 上转调 UCRT）
+    // 分别得到 0x3ff03854c24d130e / 0xbff467db286d36c3 / 0x3f4e6da80ced1523，各差一个 ulp；
+    // 补丁前 QuickJS 走 CRT，在 Windows 上会得到后者。
+    for (code, want) in [
+        ("Math.expm1(0.7)", "3ff03854:c24d130d"),
+        ("Math.atan2(-2.3, 0.7)", "bff467db:286d36c4"),
+        ("Math.pow(10.25, -3)", "3f4e6da8:ced1524"),
+        ("10.25 ** -3", "3f4e6da8:ced1524"),
+    ] {
+        assert_eq!(
+            sess.eval_script(&format!("fl_bits({code})")).unwrap(),
+            want,
+            "{code}"
+        );
+    }
+}
+
+/// `JSON.parse` 的数字走 QuickJS 自带的 `js_atod`，不走 C 库 `strtod`
+/// （third_party/rquickjs-sys/PATCHES.md P11）：结果与区域设置、平台 libc 无关，
+/// 与同一串字符作为 JS 数字字面量 / `Number()` 的结果逐位相同。
+#[test]
+fn json_parse_numbers_are_platform_independent() {
+    let mut sess = body_session();
+    sess.eval_script(
+        "var fl_dv = new DataView(new ArrayBuffer(8)); \
+         function fl_bits(v) { if (v !== v) return 'nan'; fl_dv.setFloat64(0, v); \
+           return fl_dv.getUint32(0).toString(16) + ':' + fl_dv.getUint32(4).toString(16); } ''",
+    )
+    .unwrap();
+    // 9007199254740993 = 2^53 + 1，恰在 2^53 与 2^53 + 2 正中间。
+    let tie_then_tail = format!("9007199254740993.{}1", "0".repeat(45));
+    let long_zero_tail = format!("1.{}1", "0".repeat(800));
+    let huge_digits = format!("1{}", "0".repeat(400));
+    let tiny_digits = format!("0.{}1", "0".repeat(400));
+    let cases: Vec<(String, &str)> = vec![
+        // 0.1 + 0.2 式的舍入边界：两者是相邻的两个 double。
+        ("0.3".into(), "3fd33333:33333333"),
+        ("0.30000000000000004".into(), "3fd33333:33333334"),
+        ("0.1".into(), "3fb99999:9999999a"),
+        // 0.1 的 double 的精确十进制展开（55 位有效数字）。
+        (
+            "0.1000000000000000055511151231257827021181583404541015625".into(),
+            "3fb99999:9999999a",
+        ),
+        // 舍入到偶数：2^53 + 1 → 2^53，2^53 + 3 → 2^53 + 4。
+        ("9007199254740993".into(), "43400000:0"),
+        ("9007199254740995".into(), "43400000:2"),
+        // 超过 38 位有效数字的尾数：js_atod 只取前 38 位有效数字、其余截断，
+        // 即 ECMAScript RoundMVResult 允许的「第 20 位之后补零」一侧（option1），
+        // 于是仍是正中间、舍入到偶数得 2^53。正确舍入的 strtod（glibc / UCRT）
+        // 会得 2^53 + 2（43400000:1）——这一条也确认了 JSON.parse 不再走 strtod。
+        (tie_then_tail.clone(), "43400000:0"),
+        (long_zero_tail.clone(), "3ff00000:0"),
+        // 溢出与下溢。
+        ("1e400".into(), "7ff00000:0"),
+        ("-1e400".into(), "fff00000:0"),
+        (huge_digits.clone(), "7ff00000:0"),
+        ("1e-400".into(), "0:0"),
+        ("-1e-400".into(), "80000000:0"),
+        (tiny_digits.clone(), "0:0"),
+        ("1.7976931348623157e308".into(), "7fefffff:ffffffff"),
+        ("1.7976931348623158e308".into(), "7fefffff:ffffffff"),
+        ("1.7976931348623159e308".into(), "7ff00000:0"),
+        // 负零。
+        ("-0".into(), "80000000:0"),
+        ("-0.0e5".into(), "80000000:0"),
+        ("0".into(), "0:0"),
+        // 次正规数与正规数边界。
+        ("5e-324".into(), "0:1"),
+        ("4.9406564584124654e-324".into(), "0:1"),
+        // 最小次正规数的一半是 2.4703282292062327208...e-324：略大于它进位，略小于它归零。
+        ("2.4703282292062328e-324".into(), "0:1"),
+        ("2.4703282292062327e-324".into(), "0:0"),
+        ("2.2250738585072011e-308".into(), "fffff:ffffffff"),
+        ("2.2250738585072012e-308".into(), "100000:0"),
+        ("2.2250738585072014e-308".into(), "100000:0"),
+        ("4.4501477170144023e-308".into(), "1fffff:ffffffff"),
+        ("1E2".into(), "40590000:0"),
+        ("1e+2".into(), "40590000:0"),
+        ("-12.5e-1".into(), "bff40000:0"),
+    ];
+    for (num, want) in &cases {
+        let got = sess
+            .eval_script(&format!("fl_bits(JSON.parse('{num}'))"))
+            .unwrap();
+        assert_eq!(&got, want, "JSON.parse({num})");
+        // 嵌在数组 / 对象里（数字后紧跟 `,` / `]` / `}`）结果相同。
+        let got = sess
+            .eval_script(&format!(
+                "var fl_j = JSON.parse('[{num},{{\"k\":{num}}}]'); \
+                 fl_bits(fl_j[0]) + '|' + fl_bits(fl_j[1].k)"
+            ))
+            .unwrap();
+        assert_eq!(got, format!("{want}|{want}"), "JSON.parse([{num}])");
+        // 与 Number() / 数字字面量一致（三者都走 js_atod）。
+        let got = sess
+            .eval_script(&format!("fl_bits(Number('{num}')) + '|' + fl_bits({num})"))
+            .unwrap();
+        assert_eq!(got, format!("{want}|{want}"), "Number / literal {num}");
+    }
+    // Object.is 区分 ±0；字符串化（Number#toString 走 js_dtoa）也与平台无关。
+    assert_eq!(
+        sess.eval_script(
+            "[Object.is(JSON.parse('-0'), -0), Object.is(JSON.parse('0'), 0), \
+              JSON.parse('0.30000000000000004'), JSON.parse('5e-324'), \
+              JSON.parse('1e400'), JSON.stringify(JSON.parse('[-0, 1e21, 1e-7]'))].join()"
+        )
+        .unwrap(),
+        "true,true,0.30000000000000004,5e-324,Infinity,[0,1e+21,1e-7]"
+    );
+    // JSON 语法仍然严格：js_atod 能接受、JSON 不能接受的写法照旧报错。
+    for bad in [
+        "0x10", "1_000", "+1", ".5", "1.", "01", "Infinity", "1e", "-",
+    ] {
+        let got = sess
+            .eval_script(&format!(
+                "try {{ JSON.parse('{bad}'); 'ok' }} catch (e) {{ e.name }}"
+            ))
+            .unwrap();
+        assert_eq!(got, "SyntaxError", "JSON.parse({bad})");
+    }
 }

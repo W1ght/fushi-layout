@@ -49,6 +49,18 @@
 #include "libregexp.h"
 #include "dtoa.h"
 
+/* fushi-layout patch (PATCHES.md P9): 32-bit x86 must do double arithmetic in
+   SSE2. x87 keeps intermediates in 80-bit registers (wider exponent range), which
+   double-rounds near subnormals, so a 32-bit build would differ from a 64-bit one.
+   build.rs passes -msse2 -mfpmath=sse (GCC/Clang) or /arch:SSE2 (MSVC); this
+   catches external CFLAGS that override it. */
+#if defined(_M_IX86) && (!defined(_M_IX86_FP) || _M_IX86_FP < 2)
+#error "fushi-layout: 32-bit x86 MSVC build needs /arch:SSE2 (PATCHES.md P9)"
+#endif
+#if defined(__i386__) && !defined(_MSC_VER) && !defined(__SSE2_MATH__)
+#error "fushi-layout: 32-bit x86 build needs -msse2 -mfpmath=sse (PATCHES.md P9)"
+#endif
+
 #if defined(EMSCRIPTEN) || defined(_MSC_VER)
 #define DIRECT_DISPATCH  0
 #else
@@ -21898,7 +21910,18 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
             p++;
     }
     s->token.val = TOK_NUMBER;
-    s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
+    /* fushi-layout patch (PATCHES.md P11): was strtod(). The C library strtod
+       depends on LC_NUMERIC (a locale whose decimal point is not '.' stops at
+       the '.') and its rounding differs between libc implementations. Use
+       QuickJS's own js_atod(), the same conversion as numeric literals and
+       Number(). [p_start, p) has been validated against the JSON grammar
+       above; radix 10 (no 0x prefix) and flags 0 (no separators, no
+       Infinity) make js_atod consume exactly the same characters. */
+    {
+        JSATODTempMem atod_mem;
+        s->token.u.num.val = js_float64(js_atod((const char *)p_start, NULL, 10,
+                                                0, &atod_mem));
+    }
     *pp = p;
     return 0;
 }
