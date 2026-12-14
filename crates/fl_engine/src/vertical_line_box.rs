@@ -15,7 +15,12 @@
 
 use std::collections::BTreeSet;
 
-use super::{pick_font_for_cluster, InlineItem, InlinePayload, LayoutContext, LineHeight, NodeId};
+use std::collections::BTreeMap;
+
+use super::{
+    pick_font_for_cluster, record_inline_bound, InlineItem, InlinePayload, LayoutContext,
+    LineHeight, NodeId, Rect,
+};
 use crate::style::ComputedStyle;
 use crate::text::snap_layout_unit;
 use crate::writing_modes::{font_baseline, sideways_over_is_right, FontBaseline};
@@ -57,7 +62,61 @@ fn with_leading((ascent, descent): (f64, f64), line_height: f64) -> (f64, f64) {
     (ascent + over, descent + (leading - over))
 }
 
+/// 竖排列自上而下排版时，在排版顺序中先后遇到的行内盒物理边 `[前, 后]`（上 0、下 2）。
+/// `sideways-lr` 先自上而下排再沿 y 镜像，排版时的「前」是物理下边。
+pub(super) fn vertical_pass_sides(style: &ComputedStyle) -> [usize; 2] {
+    if crate::writing_modes::is_inline_reversed(style) {
+        [2, 0]
+    } else {
+        [0, 2]
+    }
+}
+
 impl LayoutContext<'_> {
+    /// 在排版位置 `y` 依次放下 `item` 上挂在物理边 `side` 的行内盒边缘（`leading` 为 1 时是
+    /// 排版顺序中的前边）（CSS Inline §2：外边距
+    /// 只占行内空间，边框与内边距计入盒片段），返回之后的位置。前边从外层盒到内层盒，
+    /// 后边从内层到外层（收集时内层盒的边缘先挂上）。
+    pub(super) fn vertical_inline_edges(
+        &self,
+        item: &InlineItem,
+        [side, leading]: [usize; 2],
+        mut y: f64,
+        (x, width): (f64, f64),
+        bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> f64 {
+        let edges = item.edges.iter().filter(|e| e.side == side);
+        let leading = leading == 1;
+        let ordered: Vec<_> = if leading {
+            edges.rev().collect()
+        } else {
+            edges.collect()
+        };
+        for edge in ordered {
+            let style = self.style(edge.elem);
+            let margin = style.margin[side];
+            let inner = edge.advance - margin;
+            if leading {
+                y += margin;
+            }
+            record_inline_bound(
+                bounds,
+                edge.elem,
+                Rect {
+                    x,
+                    y,
+                    width,
+                    height: inner,
+                },
+            );
+            y += inner;
+            if !leading {
+                y += margin;
+            }
+        }
+        y
+    }
+
     /// 行内盒文字在列主基线 `baseline` 下的升部 / 降部（不含行距）：文字片段矩形的块轴范围。
     pub(super) fn vertical_text_height(
         &self,

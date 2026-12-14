@@ -37,6 +37,7 @@ use transform_paint::BoxScale;
 mod overflow_layout;
 #[path = "vertical_line_box.rs"]
 mod vertical_line_box;
+use vertical_line_box::vertical_pass_sides;
 #[path = "position_layout.rs"]
 mod position_layout;
 #[path = "stacking.rs"]
@@ -7223,6 +7224,25 @@ impl<'a> LayoutContext<'a> {
                     } else {
                         let before = items.len();
                         self.collect_inline_items(child, vertical, items, buf, prev_was_space);
+                        if vertical && cstyle.display == Display::Inline && items.len() > before {
+                            // 竖排行内盒的行内轴边缘（物理上下边）：竖排列不做 bidi 重排，按
+                            // 自上而下的排版顺序挂在首末项上；`sideways-lr` 先自上而下排再镜像，
+                            // 排版时的上边是物理下边。
+                            let end = items.len() - 1;
+                            let [pass_top, pass_bottom] = vertical_pass_sides(&cstyle);
+                            for (side, at) in [(pass_top, before), (pass_bottom, end)] {
+                                let advance = cstyle.margin[side]
+                                    + cstyle.padding[side]
+                                    + cstyle.border_width[side];
+                                if advance != 0.0 {
+                                    items[at].edges.push(InlineEdge {
+                                        elem: child,
+                                        side,
+                                        advance,
+                                    });
+                                }
+                            }
+                        }
                         if !vertical && cstyle.display == Display::Inline && items.len() > before {
                             // CSS Inline §2：外边距参与行进，边框与内边距另计入 getBoundingClientRect。
                             // 这里按逻辑方向分配，后续 bidi 重排时盒边与对应字素一起排列。
@@ -10379,7 +10399,18 @@ impl<'a> LayoutContext<'a> {
         let saved_baseline =
             std::mem::replace(&mut self.vertical_alphabetic_baseline, alphabetic_baseline);
 
+        let pass_sides = vertical_pass_sides(container_style);
         while i < col_items.len() {
+            let single = (!col_items[i].is_plain_text()).then_some(i);
+            if let Some(si) = single {
+                cursor_y = self.vertical_inline_edges(
+                    &col_items[si],
+                    [pass_sides[0], 1],
+                    cursor_y,
+                    (text_x, box_w),
+                    inline_elem_bounds,
+                );
+            }
             match &col_items[i].payload {
                 InlinePayload::Text { .. } => {
                     let start = i;
@@ -10473,6 +10504,15 @@ impl<'a> LayoutContext<'a> {
                 }
                 InlinePayload::ListMarker { .. } => i += 1,
             }
+            if let Some(si) = single {
+                cursor_y = self.vertical_inline_edges(
+                    &col_items[si],
+                    [pass_sides[1], 0],
+                    cursor_y,
+                    (text_x, box_w),
+                    inline_elem_bounds,
+                );
+            }
         }
         self.vertical_alphabetic_baseline = saved_baseline;
         // 列内容在行内轴（y）上的结束位置，供 text-overflow 判断溢出。
@@ -10533,6 +10573,7 @@ impl<'a> LayoutContext<'a> {
         let subruns = self.split_indexed_style_font_runs(col_items, &indices, true);
         let mut local_y = start_y;
         let mut prev_owner: Option<NodeId> = None;
+        let pass_sides = vertical_pass_sides(root_style);
 
         for sub in subruns {
             let style = self.style(sub.owner_elem).clone();
@@ -10596,10 +10637,11 @@ impl<'a> LayoutContext<'a> {
             }
             // 两端对齐时每个字素簇按（前置，后置）扩展重设笔位置；没有扩展时沿用连续累进。
             // 逐簇原点与下面的簇矩形循环同一累进：跨元素边界先按 LayoutUnit 向上取整，再加前置扩展。
+            // 行内盒的行内轴边缘（外边距、边框、内边距）同样打断连续累进。
             let justified = sub
                 .item_indices
                 .iter()
-                .any(|&li| justify_at(li) != (0.0, 0.0));
+                .any(|&li| justify_at(li) != (0.0, 0.0) || !col_items[li].edges.is_empty());
             let origins: Option<Vec<f64>> = justified.then(|| {
                 let mut origins = vec![0.0; col_items.len()];
                 let mut y = local_y;
@@ -10611,8 +10653,9 @@ impl<'a> LayoutContext<'a> {
                     }
                     owner = Some(elem);
                     let (before, after) = justify_at(li);
+                    y += col_items[li].edge_width(pass_sides[0]);
                     origins[li] = y + before;
-                    y += before + adv + after;
+                    y += before + adv + after + col_items[li].edge_width(pass_sides[1]);
                 }
                 origins
             });
@@ -10638,6 +10681,13 @@ impl<'a> LayoutContext<'a> {
                     ..
                 } = it.payload
                 {
+                    local_y = self.vertical_inline_edges(
+                        it,
+                        [pass_sides[0], 1],
+                        local_y,
+                        (text_x, box_w),
+                        inline_elem_bounds,
+                    );
                     let y0 = floor_layout_unit(local_y);
                     let y1 = ceil_layout_unit(local_y + adv);
                     let rect = Rect {
@@ -10654,6 +10704,13 @@ impl<'a> LayoutContext<'a> {
                         .insert((text_node_id, cluster_idx), local_y + adv);
                     record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
                     local_y += adv;
+                    local_y = self.vertical_inline_edges(
+                        it,
+                        [pass_sides[1], 0],
+                        local_y,
+                        (text_x, box_w),
+                        inline_elem_bounds,
+                    );
                 }
             }
         }
