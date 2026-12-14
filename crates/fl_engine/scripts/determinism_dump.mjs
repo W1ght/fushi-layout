@@ -76,8 +76,11 @@ function normalizeError(text) {
   return text.split(repo).join('<repo>').replaceAll('\\', '/');
 }
 
-/** @param {string[]} argv */
-async function dump(argv) {
+/**
+ * @param {string[]} argv
+ * @returns {{ out: string, engine: string, differ: string, jobs: number }}
+ */
+function parseDumpArgs(argv) {
   const opt = { out: join(repo, 'conformance', 'out', 'determinism'), engine: join(release, 'fl-engine' + exe),
     differ: join(release, 'fl-conformance' + exe), jobs: availableParallelism() };
   for (let i = 0; i < argv.length; i++) {
@@ -86,13 +89,20 @@ async function dump(argv) {
     if (a === '--out') opt.out = resolve(next());
     else if (a === '--engine') opt.engine = resolve(next());
     else if (a === '--differ') opt.differ = resolve(next());
-    else if (a === '--jobs') {
-      opt.jobs = Number(next());
-      if (!Number.isSafeInteger(opt.jobs) || opt.jobs < 1) fail('--jobs 必须是正整数');
-    } else fail(`未知参数 ${a}`);
+    else if (a === '--jobs') opt.jobs = Number(next());
+    else fail(`未知参数 ${a}`);
   }
-  if (process.env.FL_GLYPH_METRICS) fail('FL_GLYPH_METRICS 会改变默认后端组的含义，运行前请清除');
-  const matrix = spawnSync(opt.differ, ['matrix', 'conformance/matrix.toml', '--json', '--core-only'], { cwd: repo, encoding: 'utf8' });
+  if (!Number.isSafeInteger(opt.jobs) || opt.jobs < 1) fail('--jobs 必须是正整数');
+  return opt;
+}
+
+/**
+ * 核心矩阵组合及其引擎参数。
+ * @param {string} differ
+ * @returns {{ id: string, args: string[] }[]}
+ */
+function coreVariants(differ) {
+  const matrix = spawnSync(differ, ['matrix', 'conformance/matrix.toml', '--json', '--core-only'], { cwd: repo, encoding: 'utf8' });
   if (matrix.status !== 0) fail('读取矩阵失败 ' + (matrix.error?.message ?? matrix.stderr));
   const variants = JSON.parse(matrix.stdout).map((/** @type {any} */ v) => ({
     id: v.id,
@@ -100,45 +110,51 @@ async function dump(argv) {
       '--line-height', v.line_height, '--writing-mode', v.writing_mode, '--theme', v.theme, '--ui-scale', String(v.ui_scale)],
   }));
   if (!variants.length) fail('矩阵为空');
+  return variants;
+}
 
+/**
+ * 词典用例的交互步数：由脚本加载后的 DOM 决定，与组合和后端无关。
+ * @param {{ engine: string, jobs: number }} opt
+ * @param {{ root: string, id: string }[]} scripted
+ * @returns {Promise<Map<string, number>>}
+ */
+async function stepCounts(opt, scripted) {
+  const counts = await parallelBatch(opt.engine, scripted.map((c) => [join(c.root, c.id), '--scripts', '--step-count']), opt.jobs);
+  return new Map(scripted.map((c, i) => {
+    const { status, count, error } = counts[i];
+    if (status !== 0 || !Number.isSafeInteger(count) || /** @type {number} */ (count) < 0) fail(`${c.id} 交互步数读取失败 ${error ?? ''}`);
+    return [c.id, /** @type {number} */ (count)];
+  }));
+}
+
+/** @param {string[]} argv */
+async function dump(argv) {
+  const opt = parseDumpArgs(argv);
+  if (process.env.FL_GLYPH_METRICS) fail('FL_GLYPH_METRICS 会改变默认后端组的含义，运行前请清除');
+  const variants = coreVariants(opt.differ);
   const cases = SUITES.flatMap(({ suite, root }) => listHtml(root).map((id) => ({
     suite, root, id, scripts: suite === 'corpus' && id.startsWith('dict/'),
   })));
   if (!cases.length) fail('没有用例');
-  // 交互步数由脚本加载后的 DOM 决定，与组合和后端无关。
-  const scripted = cases.filter((c) => c.scripts);
-  const counts = await parallelBatch(opt.engine, scripted.map((c) => [join(c.root, c.id), '--scripts', '--step-count']), opt.jobs);
-  const steps = new Map(scripted.map((c, i) => {
-    const row = counts[i];
-    if (row.status !== 0 || !Number.isSafeInteger(row.count) || /** @type {number} */ (row.count) < 0) fail(`${c.id} 交互步数读取失败 ${row.error ?? ''}`);
-    return [c.id, /** @type {number} */ (row.count)];
-  }));
+  const steps = await stepCounts(opt, cases.filter((c) => c.scripts));
 
   rmSync(opt.out, { recursive: true, force: true });
-  const requests = [];
-  for (const backend of BACKENDS) {
-    for (const variant of variants) {
-      for (const c of cases) {
-        for (let step = 0; step <= (steps.get(c.id) ?? 0); step++) {
-          requests.push(renderRequest({ ...c, step, variant, backend, outDir: opt.out }));
-        }
-      }
-    }
-  }
+  const requests = BACKENDS.flatMap((backend) => variants.flatMap((variant) => cases.flatMap((c) =>
+    Array.from({ length: (steps.get(c.id) ?? 0) + 1 }, (_, step) =>
+      renderRequest({ ...c, step, variant, backend, outDir: opt.out })))));
   for (const r of requests) mkdirSync(dirname(join(opt.out, r.stem)), { recursive: true });
   const started = Date.now();
   const rows = await parallelBatch(opt.engine, requests.map((r) => r.argv), opt.jobs);
-  let failed = 0;
-  rows.forEach((row, i) => {
-    if (row.status === 0) return;
-    failed++;
+  const failed = rows.flatMap((row, i) => (row.status === 0 ? [] : [[requests[i], row]]));
+  for (const [request, row] of failed) {
     // 失败也是输出的一部分：各平台应以同样的错误失败。
-    writeFileSync(join(opt.out, requests[i].stem + '.error.txt'), normalizeError(String(row.error)) + '\n');
-    console.log('渲染失败', requests[i].stem);
-  });
+    writeFileSync(join(opt.out, request.stem + '.error.txt'), normalizeError(String(row.error)) + '\n');
+    console.log('渲染失败', request.stem);
+  }
   console.log(`${requests.length} 次渲染（${cases.length} 个用例 × ${variants.length} 组合 × ${BACKENDS.length} 组后端，含交互步），` +
-    `失败 ${failed}，用时 ${((Date.now() - started) / 1000).toFixed(1)} s，输出 ${opt.out}`);
-  return failed ? 1 : 0;
+    `失败 ${failed.length}，用时 ${((Date.now() - started) / 1000).toFixed(1)} s，输出 ${opt.out}`);
+  return failed.length ? 1 : 0;
 }
 
 /** @param {string[]} dirs */

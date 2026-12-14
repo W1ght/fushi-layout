@@ -11,6 +11,16 @@ export const ARTIFACTS = Object.freeze([
 ]);
 
 /**
+ * 按 UTF-16 码元排序（与 locale 无关，各平台顺序相同）。
+ * @param {string} a
+ * @param {string} b
+ */
+export function byCodeUnit(a, b) {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
+}
+
+/**
  * 列出 root 下全部 .html，返回相对 root 的 POSIX 路径，按字典序。
  * @param {string} root
  * @returns {string[]}
@@ -20,7 +30,7 @@ export function listHtml(root) {
   const out = [];
   /** @param {string} dir */
   const walk = (dir) => {
-    for (const name of readdirSync(dir).sort()) {
+    for (const name of readdirSync(dir).sort(byCodeUnit)) {
       const p = join(dir, name);
       if (statSync(p).isDirectory()) walk(p);
       else if (name.endsWith('.html')) out.push(relative(root, p).split(sep).join('/'));
@@ -63,14 +73,14 @@ export function listFiles(dir) {
   const out = [];
   /** @param {string} d */
   const walk = (d) => {
-    for (const name of readdirSync(d).sort()) {
+    for (const name of readdirSync(d).sort(byCodeUnit)) {
       const p = join(d, name);
       if (statSync(p).isDirectory()) walk(p);
       else out.push(relative(dir, p).split(sep).join('/'));
     }
   };
   walk(dir);
-  return out.sort();
+  return out.sort(byCodeUnit);
 }
 
 /**
