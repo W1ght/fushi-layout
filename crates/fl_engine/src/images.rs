@@ -8,6 +8,8 @@ mod decode;
 mod jpeg_progressive;
 #[path = "image_sampling.rs"]
 pub mod sampling;
+#[path = "skia_bitmap.rs"]
+pub mod skia_bitmap;
 #[path = "srcset.rs"]
 pub(crate) mod srcset;
 #[path = "image_webp.rs"]

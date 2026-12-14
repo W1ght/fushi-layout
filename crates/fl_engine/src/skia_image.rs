@@ -1,6 +1,7 @@
 //! fl-display/2 的 `image_rect` 与 `image_pattern`：预处理（SVG 栅格化、子图、mip 层）与
-//! 可移植端共用 `images::sampling::prepare`，最终采样交给 Skia，采样选项按 cc
-//! `PaintFlags::FilterQualityToSkSamplingOptions` 设置，与 Chromium 软件光栅同一条路径。
+//! 可移植端共用 `images::sampling::prepare`——解码缓存的预缩放是 `SkPixmap::scalePixels` 的逐位移植
+//! （`images::sampling::scale_pixels`，windows-skia 单测与真实 Skia 逐位对比），两端用同一份；
+//! 最终采样交给 Skia，采样选项按 cc `PaintFlags::FilterQualityToSkSamplingOptions` 设置。
 use fl_engine::{
     fragments::Rect as Bounds,
     frame::Interpolation,
@@ -13,33 +14,6 @@ use skia_safe::{
     canvas::SrcRectConstraint, images, AlphaType, Canvas, ColorType, CubicResampler, Data,
     FilterMode, ImageInfo, Matrix, MipmapMode, Paint, Rect, SamplingOptions, TileMode,
 };
-
-/// cc 解码缓存的预缩放，用真实 Skia：`SkPixmap::scalePixels(target, kMedium)`，
-/// kMedium 即 `SkSamplingOptions(kLinear, kNearest)`（cc `FilterQualityToSkSamplingOptions`）。
-/// 像素按 RGBA8888 预乘直接交给 Skia，逐通道运算与通道顺序无关。
-fn skia_scale_pixels(base: &tiny_skia::Pixmap, target: [u32; 2]) -> Option<tiny_skia::Pixmap> {
-    let info = |w: u32, h: u32| {
-        ImageInfo::new(
-            (w as i32, h as i32),
-            ColorType::RGBA8888,
-            AlphaType::Premul,
-            None,
-        )
-    };
-    let src_info = info(base.width(), base.height());
-    let mut src_bytes = base.data().to_vec();
-    let src = skia_safe::Pixmap::new(&src_info, &mut src_bytes, src_info.min_row_bytes())?;
-    let mut out = tiny_skia::Pixmap::new(target[0], target[1])?;
-    let dst_info = info(target[0], target[1]);
-    let row_bytes = dst_info.min_row_bytes();
-    let mut dst = skia_safe::Pixmap::new(&dst_info, out.data_mut(), row_bytes)?;
-    let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
-    if !src.scale_pixels(&mut dst, sampling) {
-        return None;
-    }
-    drop(dst);
-    Some(out)
-}
 
 fn sampling_options(filter: Filter) -> SamplingOptions {
     match filter {
@@ -77,16 +51,7 @@ pub(super) fn draw_rect(
     quality: Interpolation,
 ) -> Result<(), String> {
     let image = Image::from_data_url(src)?;
-    let Some(p) = sampling::prepare_with(
-        &image,
-        dpr,
-        target,
-        source,
-        None,
-        quality,
-        &skia_scale_pixels,
-    )?
-    else {
+    let Some(p) = sampling::prepare(&image, dpr, target, source, None, quality)? else {
         return Ok(());
     };
     let picture = skia_image(&p)?;

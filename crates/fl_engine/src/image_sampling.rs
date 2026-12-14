@@ -20,9 +20,12 @@
 //! - 自然尺寸、整数设备坐标时变换只是整数平移，Skia 图像着色器把双线性降为最近邻
 //!   （Blink `ImagePainter` 已把目标矩形对齐到设备像素）。
 //!
-//! Skia 端用真实 Skia `scalePixels` 生成解码缓存图（见 [`prepare_with`]）；可移植端的
-//! [`scale_pixels`] 与 [`draw`] 是确定性的纯整数 / IEEE 基本运算实现（对数用 `libm`），
-//! 跨平台逐字节一致；它们不保证与 Skia 光栅管线逐位相同。
+//! 两个绘制端共用同一份预缩放 [`scale_pixels`]：它是 `SkPixmap::scalePixels(kLinear, kNearest)`
+//! 在 Chrome 的 Skia 配置下的逐位移植（N32 源、kSrc、旧式着色器 `SkBitmapProcState`，见
+//! [`super::skia_bitmap`]），windows-skia 下的单测用真实 Skia 逐位对比。可移植端的 [`draw`] 对
+//! 无平铺的双线性绘制同样按 `SkBitmapDevice::drawImageRect`（drawBitmap / 着色器两条路径）与旧式
+//! SrcOver 混合逐位移植；平铺与最近邻仍是确定性的近似实现（见各函数说明）。双线性的浮点公式
+//! [`bilinear`] 全仓只此一份（合成层的重采样也用它）。
 //!
 //! 参考：
 //! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/cc/tiles/software_image_decode_cache_utils.cc
@@ -32,6 +35,7 @@
 //! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/cc/paint/paint_op.cc
 //! https://github.com/google/skia/blob/main/src/core/SkMipmap.cpp
 
+use super::skia_bitmap::{self, Blit, Mat, Raster, Shading};
 use crate::fragments::Rect;
 use crate::frame::Interpolation;
 use std::borrow::Cow;
@@ -133,43 +137,18 @@ pub fn size_for_level(src: [u32; 2], level: u32) -> [u32; 2] {
     src.map(|v| scale_axis_to_mip_level(v, level))
 }
 
-/// Skia `SkMipmap::ComputeLevelCount`：不含基础层的 mip 层数，即 floor(log2(最长边))。
-fn skia_level_count(w: u32, h: u32) -> u32 {
-    let largest = w.max(h);
-    if largest < 2 {
-        0
-    } else {
-        31 - largest.leading_zeros()
-    }
-}
-
-/// Skia `SkMipmapAccessor` 在 `SkMipmapMode::kNearest` 下选用的层（0 为原图）：
-/// `SkMipmap::ComputeLevel` 取两轴较小的缩放 s，L = max(−log2(s) − 0.5, 0)，四舍五入取层。
-fn skia_nearest_level(src: [u32; 2], dst: [u32; 2]) -> u32 {
-    // 逆矩阵的缩放（目标 → 源），再按 ComputeLevel({1/sx, 1/sy}) 取倒数。
-    let inv = [src[0] as f32 / dst[0] as f32, src[1] as f32 / dst[1] as f32];
-    let scale = (1. / inv[0]).min(1. / inv[1]);
-    if !(scale.is_finite() && scale > 0. && scale < 1.) {
-        return 0;
-    }
-    // SkScalarLog2 是 C 库 log2f：用与参考端 glibc 2.43 逐位相同的移植。
-    let level = (-fl_blur::glibc_mathf::log2f(scale) - 0.5).max(0.);
-    if !(level.is_finite() && level > 0.) {
-        return 0;
-    }
-    let n = (level + 0.5).floor() as u32;
-    // 层不存在时 Skia 回退到原图。
-    if n > skia_level_count(src[0], src[1]) {
-        0
-    } else {
-        n
-    }
-}
-
-/// cc 解码缓存的预缩放：`SkPixmap::scalePixels(target, kMedium)`，即对整幅图（夹边）
-/// 先按 [`skia_nearest_level`] 取 Skia mip 层，再双线性重采样到 `target`，混合模式 kSrc。
-/// 这是可移植端的确定性实现；Skia 端改用真实 Skia（见 [`prepare_with`]）。
+/// cc 解码缓存的预缩放：`SkPixmap::scalePixels(target, SkSamplingOptions(kLinear, kNearest))`。
+/// Skia 把它画成 `drawPaint`：`SkImageShader`（两轴夹边、本地矩阵为
+/// `SkMatrix::RectToRect(源边界, 目标边界)`）、混合模式 kSrc。Chrome 定义了
+/// `SK_ENABLE_LEGACY_SHADERCONTEXT`，N32 目标走旧式着色器：`SkMipmapAccessor` 按逆矩阵选最近的
+/// mip 层（`SkMipmapHQDownSampler` 逐级生成），再以 `SkBitmapProcState` 的 4 位权重双线性采样。
+/// 尺寸不变时 Skia 直接拷贝像素。
 pub fn scale_pixels(base: &Pixmap, target: [u32; 2]) -> Option<Pixmap> {
+    scale_pixels_as(base, target, Shading::Chrome)
+}
+
+/// [`scale_pixels`] 的实现；`shading` 选旧式着色器（Chrome）或光栅管线（skia-safe 预编译包）。
+fn scale_pixels_as(base: &Pixmap, target: [u32; 2], shading: Shading) -> Option<Pixmap> {
     let (bw, bh) = (base.width(), base.height());
     if target == [bw, bh] {
         return Some(base.clone());
@@ -177,76 +156,31 @@ pub fn scale_pixels(base: &Pixmap, target: [u32; 2]) -> Option<Pixmap> {
     if target.contains(&0) {
         return None;
     }
-    let level = skia_nearest_level([bw, bh], target);
-    let chosen = if level > 0 {
-        Cow::Owned(mip_level(base, level)?)
-    } else {
-        Cow::Borrowed(base)
-    };
-    let (mw, mh) = (f64::from(chosen.width()), f64::from(chosen.height()));
-    let sampler = Sampler::new(&chosen, [0., 0., mw, mh], Filter::Linear, false);
-    let mut out = Pixmap::new(target[0], target[1])?;
-    let (tw, th) = (f64::from(target[0]), f64::from(target[1]));
-    let width = target[0] as usize;
-    let data = out.data_mut();
-    for y in 0..target[1] as usize {
-        let v = (y as f64 + 0.5) * mh / th;
-        for x in 0..width {
-            let u = (x as f64 + 0.5) * mw / tw;
-            let o = (y * width + x) * 4;
-            data[o..o + 4].copy_from_slice(&sampler.sample(u, v));
-        }
+    // RectToRect（kFill）：sx = 目标宽 / 源宽（单精度），平移 0 − 0·sx = 0。
+    let m = Mat::scale(target[0] as f32 / bw as f32, target[1] as f32 / bh as f32);
+    let inv = m.invert()?;
+    let src = raster(base);
+    let (level, upper) = skia_bitmap::mip_level(&src, &inv);
+    let level = level.as_ref().unwrap_or(&src);
+    let (tw, th) = (target[0] as usize, target[1] as usize);
+    let mut out = vec![0_u8; tw * th * 4];
+    let fill = [0, 0, target[0] as i32, target[1] as i32];
+    let inv = Mat::concat(&upper, &inv);
+    // RectToRect 的逆矩阵只有缩放，定点范围由目标尺寸（≤ MAX_PIXELS）保证。
+    match shading {
+        Shading::Chrome => skia_bitmap::legacy_bitmap_proc(level, &inv, fill, &mut out, tw),
+        Shading::Pipeline => skia_bitmap::lowp_bilerp_8888(level, &inv, fill, &mut out, tw),
     }
-    Some(out)
+    Pixmap::from_vec(out, tiny_skia::IntSize::from_wh(target[0], target[1])?)
 }
 
-/// Skia `SkMipmap` 的 8888 下采样：各轴源尺寸为 1 时单抽头，偶数时 (1, 1)，
-/// 大于 1 的奇数时 (1, 2, 1)；按通道整数求和后截断右移。输入输出均为预乘 RGBA。
-pub fn mip_level(image: &Pixmap, level: u32) -> Option<Pixmap> {
-    let mut current = image.clone();
-    for _ in 0..level {
-        let (sw, sh) = (current.width(), current.height());
-        if sw == 1 && sh == 1 {
-            break;
-        }
-        let (dw, dh) = ((sw >> 1).max(1), (sh >> 1).max(1));
-        let taps = |n: u32| -> &'static [u32] {
-            if n == 1 {
-                &[1]
-            } else if n % 2 == 0 {
-                &[1, 1]
-            } else {
-                &[1, 2, 1]
-            }
-        };
-        let (tx, ty) = (taps(sw), taps(sh));
-        let shift = (tx.iter().sum::<u32>() * ty.iter().sum::<u32>()).trailing_zeros();
-        let mut next = Pixmap::new(dw, dh)?;
-        let src = current.data();
-        let stride = sw as usize * 4;
-        let out = next.data_mut();
-        for y in 0..dh as usize {
-            for x in 0..dw as usize {
-                let mut sum = [0u32; 4];
-                for (j, wy) in ty.iter().enumerate() {
-                    let row = (2 * y + j).min(sh as usize - 1);
-                    for (i, wx) in tx.iter().enumerate() {
-                        let col = (2 * x + i).min(sw as usize - 1);
-                        let p = &src[row * stride + col * 4..row * stride + col * 4 + 4];
-                        for c in 0..4 {
-                            sum[c] += u32::from(p[c]) * wx * wy;
-                        }
-                    }
-                }
-                let o = (y * dw as usize + x) * 4;
-                for c in 0..4 {
-                    out[o + c] = (sum[c] >> shift) as u8;
-                }
-            }
-        }
-        current = next;
+fn raster(image: &Pixmap) -> Raster {
+    Raster {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        bpp: 4,
+        pixels: image.data().to_vec(),
     }
-    Some(current)
 }
 
 /// 截取整数像素子图。越界部分按图片边界裁掉。
@@ -292,7 +226,9 @@ pub struct Tiling {
 
 /// 可移植端的确定性绘制。`image` 为预乘 RGBA；`src` 为源矩形（图片像素），
 /// `dst` 为目标矩形（设备像素）。平铺时 `dst` 是铺满区域，源矩形映射到每个图块。
-/// 只绘制像素中心落在目标内的像素，相当于关闭抗锯齿的 drawImageRect / drawRect。
+/// 不做抗锯齿，填充范围按 Skia `SkRect::round` 取整（与 drawImageRect / drawRect 相同）。
+/// 无平铺的双线性绘制逐位移植 Skia（[`draw_image_rect`]）；平铺与最近邻按像素中心映射后用
+/// [`bilinear`] / 最近邻取样，再按 div255 舍入做 source-over。
 pub fn draw(
     target: &mut Pixmap,
     image: &Pixmap,
@@ -306,8 +242,12 @@ pub fn draw(
     if !(dw > 0. && dh > 0. && src[2] > 0. && src[3] > 0.) {
         return;
     }
-    // 像素中心 i + 0.5 落在 [dx, dx + dw) 内。
-    let first = |v: f64| (v - 0.5).ceil();
+    if filter == Filter::Linear && tiling.is_none() {
+        draw_image_rect(target, image, src, dst, Shading::Chrome);
+        return;
+    }
+    // `SkRect::round`：像素 i 被填充当且仅当 round(左) ≤ i < round(右)。
+    let first = |v: f64| (v + 0.5).floor();
     let x0 = first(dx).max(0.) as i64;
     let y0 = first(dy).max(0.) as i64;
     let x1 = (first(dx + dw).max(0.) as i64).min(tw);
@@ -366,6 +306,120 @@ pub fn draw(
             }
         }
     }
+}
+
+/// `SkCanvas::drawImageRect(image, src, dst, SkSamplingOptions(kLinear), paint, kFast)` 在单位画布矩阵、
+/// N32 设备上的逐位移植（`SkBitmapDevice::drawImageRect`）。矩形先按调用方（`skia_image.rs`）的
+/// `SkRect::MakeXYWH` 换成单精度；矩阵为 `SkMatrix::RectToRectOrIdentity(src, dst)`。源矩形超出图片时
+/// 先与图片求交，并用矩阵映射出新的目标矩形。源矩形是图片的子集时走着色器路径（夹边的整图着色器，
+/// `drawRect(dst)`），否则走 `drawBitmap`（精灵拷贝或按映射后的图片矩形填充）。着色后按旧式
+/// `S32A_Opaque_BlitRow32` 做 source-over：`d' = s + (d·(256 − sa)) >> 8`（落到光栅管线时按 lowp `div255`）。
+fn draw_image_rect(
+    target: &mut Pixmap,
+    image: &Pixmap,
+    src: [f64; 4],
+    dst: [f64; 4],
+    shading: Shading,
+) {
+    let ltrb = |r: [f64; 4]| {
+        let (x, y) = (r[0] as f32, r[1] as f32);
+        [x, y, x + r[2] as f32, y + r[3] as f32]
+    };
+    let full = [0., 0., image.width() as f32, image.height() as f32];
+    let s = ltrb(src);
+    let mut d = ltrb(dst);
+    let (sw, sh) = (s[2] - s[0], s[3] - s[1]);
+    let m = if sw > 0. && sh > 0. {
+        let sx = (d[2] - d[0]) / sw;
+        let sy = (d[3] - d[1]) / sh;
+        Mat {
+            sx,
+            tx: d[0] - s[0] * sx,
+            sy,
+            ty: d[1] - s[1] * sy,
+            ..Mat::IDENTITY
+        }
+    } else {
+        Mat::IDENTITY
+    };
+    let contains = |a: [f32; 4], b: [f32; 4]| {
+        a[0] < a[2] && a[1] < a[3] && a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3]
+    };
+    let mut clipped = s;
+    if !contains(full, s) {
+        clipped = [
+            s[0].max(0.),
+            s[1].max(0.),
+            s[2].min(full[2]),
+            s[3].min(full[3]),
+        ];
+        if !(clipped[0] < clipped[2] && clipped[1] < clipped[3]) {
+            return;
+        }
+        d = m.map_rect(clipped);
+        if !d.iter().all(|v| v.is_finite()) {
+            return;
+        }
+    }
+    let (width, height) = (target.width() as usize, target.height() as usize);
+    let mut shaded = vec![0_u8; width * height * 4];
+    let bitmap = raster(image);
+    let blit = if !contains(clipped, full) {
+        skia_bitmap::shade_rect(&bitmap, &m, d, &mut shaded, width, height, shading)
+    } else {
+        skia_bitmap::shade_image(&bitmap, &m, &mut shaded, width, height, false, shading)
+    };
+    for (dp, sp) in target
+        .data_mut()
+        .chunks_exact_mut(4)
+        .zip(shaded.chunks_exact(4))
+    {
+        for c in 0..4 {
+            dp[c] = match blit {
+                Blit::Legacy => {
+                    let scale = 256 - u32::from(sp[3]);
+                    (u32::from(sp[c]) + ((u32::from(dp[c]) * scale) >> 8)) as u8
+                }
+                // lowp `srcover`：`s + div255(d·(255 − sa))`，x86 的 `div255(v) = (v + 255) / 256`。
+                Blit::Pipeline => {
+                    let v = u32::from(dp[c]) * (255 - u32::from(sp[3]));
+                    (u32::from(sp[c]) + v.div_ceil(256)) as u8
+                }
+            };
+        }
+    }
+}
+
+/// 双线性插值（Skia `kLinear` 的浮点公式，像素中心在 .5）：`texel(x, y)` 给出整数格点的预乘值，
+/// 夹边或回绕由调用方决定；返回未舍入的结果。图片平铺与合成层的重采样共用这一份。
+pub fn bilinear(texel: impl Fn(i64, i64) -> [f64; 4], u: f64, v: f64) -> [f64; 4] {
+    let (u, v) = (u - 0.5, v - 0.5);
+    let (x0, y0) = (u.floor(), v.floor());
+    let (fx, fy) = (u - x0, v - y0);
+    let (x0, y0) = (x0 as i64, y0 as i64);
+    let (a, b, c, d) = (
+        texel(x0, y0),
+        texel(x0 + 1, y0),
+        texel(x0, y0 + 1),
+        texel(x0 + 1, y0 + 1),
+    );
+    [0, 1, 2, 3]
+        .map(|k| (a[k] * (1. - fx) + b[k] * fx) * (1. - fy) + (c[k] * (1. - fx) + d[k] * fx) * fy)
+}
+
+/// 夹边取样的 [`bilinear`]。
+pub fn bilinear_clamp(src: &Pixmap, u: f64, v: f64) -> [f64; 4] {
+    let (w, h) = (i64::from(src.width()), i64::from(src.height()));
+    let data = src.data();
+    bilinear(
+        |x, y| {
+            let (x, y) = (x.clamp(0, w - 1), y.clamp(0, h - 1));
+            let i = ((y * w + x) * 4) as usize;
+            [0, 1, 2, 3].map(|c| f64::from(data[i + c]))
+        },
+        u,
+        v,
+    )
 }
 
 fn tiling_has_no_gap(tiling: Option<Tiling>) -> bool {
@@ -436,24 +490,7 @@ impl<'a> Sampler<'a> {
         let acc = match self.filter {
             Filter::Nearest => self.texel(u.floor() as i64, v.floor() as i64),
             Filter::Linear => {
-                let (fx, fy) = (u - 0.5, v - 0.5);
-                let (ix, iy) = (fx.floor(), fy.floor());
-                let (tx, ty) = ((fx - ix) as f32, (fy - iy) as f32);
-                let (ix, iy) = (ix as i64, iy as i64);
-                let mut out = [0f32; 4];
-                let weights = [
-                    (0, 0, (1. - tx) * (1. - ty)),
-                    (1, 0, tx * (1. - ty)),
-                    (0, 1, (1. - tx) * ty),
-                    (1, 1, tx * ty),
-                ];
-                for (ox, oy, w) in weights {
-                    let t = self.texel(ix + ox, iy + oy);
-                    for c in 0..4 {
-                        out[c] += t[c] * w;
-                    }
-                }
-                out
+                bilinear(|x, y| self.texel(x, y).map(f64::from), u, v).map(|c| c as f32)
             }
             Filter::CatmullRom => {
                 let (fx, fy) = (u - 0.5, v - 0.5);
@@ -509,9 +546,9 @@ pub struct Prepared<'a> {
     pub tiling: Option<Tiling>,
 }
 
-/// 两个绘制端共用的预处理：SVG 按目标倍率栅格化、平铺子图截取、按 cc 规则选 mip 层并下采样。
+/// 两个绘制端共用的预处理：SVG 按目标倍率栅格化、平铺子图截取、按 cc 规则选 mip 层，
+/// 并用 [`scale_pixels`]（`SkPixmap::scalePixels` 的逐位移植）做 kSubrectAndScale 预缩放。
 /// `rect` 为绘制区域（平铺时为铺满区域），`tiling` 为 (单块矩形, 间隙)，均为 CSS px。
-/// 预缩放用可移植的 [`scale_pixels`]。
 pub fn prepare<'a>(
     image: &'a super::Image,
     dpr: f64,
@@ -519,19 +556,6 @@ pub fn prepare<'a>(
     source: Option<Rect>,
     tiling: Option<(Rect, [f64; 2])>,
     quality: Interpolation,
-) -> Result<Option<Prepared<'a>>, String> {
-    prepare_with(image, dpr, rect, source, tiling, quality, &scale_pixels)
-}
-
-/// 同 [`prepare`]，`scaler` 负责 cc kSubrectAndScale 的预缩放（源子图 → 目标层尺寸）。
-pub fn prepare_with<'a>(
-    image: &'a super::Image,
-    dpr: f64,
-    rect: Rect,
-    source: Option<Rect>,
-    tiling: Option<(Rect, [f64; 2])>,
-    quality: Interpolation,
-    scaler: &dyn Fn(&Pixmap, [u32; 2]) -> Option<Pixmap>,
 ) -> Result<Option<Prepared<'a>>, String> {
     let natural = image.natural_size();
     let src = source.map_or([0., 0., natural[0], natural[1]], |s| {
@@ -593,7 +617,7 @@ pub fn prepare_with<'a>(
             Cow::Owned(crop(&bitmap, sub).ok_or("图片子图截取失败")?)
         };
         let size = size_for_level([base.width(), base.height()], plan.mip_level);
-        let level = scaler(&base, size).ok_or("生成 mip 层失败")?;
+        let level = scale_pixels(&base, size).ok_or("生成 mip 层失败")?;
         let fx = f64::from(level.width()) / f64::from(base.width());
         let fy = f64::from(level.height()) / f64::from(base.height());
         src_px = [
@@ -651,33 +675,53 @@ mod tests {
         assert_eq!(size_for_level([5, 3], 1), [3, 2]);
         assert_eq!(size_for_level([101, 1], 1), [51, 1]);
         assert_eq!(level_for_size([101, 101], [51, 51]), 1);
-        // Skia kNearest 选层：恰好一半时 L = 0.5，四舍五入到第 1 层；101 → 51 时 L < 0.5，用原图。
-        assert_eq!(skia_nearest_level([100, 100], [50, 50]), 1);
-        assert_eq!(skia_nearest_level([101, 101], [51, 51]), 0);
-        assert_eq!(skia_nearest_level([100, 100], [25, 25]), 2);
     }
 
     #[test]
-    fn scale_pixels_exact_half_equals_skia_mip() {
+    fn scale_pixels_exact_half_takes_the_skia_mip_level() {
+        // 4×2 → 2×1：逆矩阵缩放 2，-log2(1/2) - 0.5 = 0.5 四舍五入到第 1 层（2×1，横向 (1, 1)、
+        // 纵向 (1, 1) 盒式），层尺寸等于目标，4 位权重双线性在像素中心上退化为拷贝。
         let mut image = Pixmap::new(4, 2).unwrap();
         for (i, p) in image.data_mut().chunks_exact_mut(4).enumerate() {
             p.copy_from_slice(&[(i * 30) as u8, 0, 0, 255]);
         }
         let scaled = scale_pixels(&image, [2, 1]).unwrap();
-        let mip = mip_level(&image, 1).unwrap();
-        assert_eq!(scaled.data(), mip.data());
+        // (0 + 30 + 120 + 150) >> 2 = 75，(60 + 90 + 180 + 210) >> 2 = 135。
+        let red: Vec<u8> = scaled.data().chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(red, [75, 135]);
     }
 
     #[test]
-    fn skia_box_filter_mip() {
-        let mut image = Pixmap::new(3, 2).unwrap();
-        for (i, p) in image.data_mut().chunks_exact_mut(4).enumerate() {
-            p.copy_from_slice(&[(i * 40) as u8, 0, 0, 255]);
-        }
-        // 宽 3 为 (1, 2, 1)，高 2 为 (1, 1)，总权重 8：(0 + 80 + 80 + 120 + 320 + 200) >> 3 = 100。
-        let level = mip_level(&image, 1).unwrap();
-        assert_eq!((level.width(), level.height()), (1, 1));
-        assert_eq!(level.data()[0], 100);
+    fn linear_draw_uses_legacy_weights_and_src_over() {
+        // 黑白两像素横向放大 2 倍：4 位权重 12/16 与 4/16，(255·64) >> 8 = 63（同 Skia 旧式着色器）。
+        let mut image = Pixmap::new(2, 1).unwrap();
+        image.data_mut()[..4].copy_from_slice(&[0, 0, 0, 255]);
+        image.data_mut()[4..].copy_from_slice(&[255, 255, 255, 255]);
+        let mut target = Pixmap::new(4, 1).unwrap();
+        draw(
+            &mut target,
+            &image,
+            [0., 0., 2., 1.],
+            [0., 0., 4., 1.],
+            Filter::Linear,
+            None,
+        );
+        let red: Vec<u8> = target.data().chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(red, [0, 63, 191, 255]);
+        // 半透明源在不透明底上：d' = s + (d·(256 − sa)) >> 8。
+        let mut half = Pixmap::new(1, 1).unwrap();
+        half.data_mut().copy_from_slice(&[64, 0, 0, 128]);
+        let mut target = Pixmap::new(1, 1).unwrap();
+        target.data_mut().copy_from_slice(&[0, 200, 0, 255]);
+        draw(
+            &mut target,
+            &half,
+            [0., 0., 1., 1.],
+            [0., 0., 1., 1.],
+            Filter::Linear,
+            None,
+        );
+        assert_eq!(target.data(), [64, 100, 0, 255]);
     }
 
     #[test]
@@ -701,5 +745,138 @@ mod tests {
         let alphas: Vec<u8> = target.data().chunks_exact(4).map(|p| p[3]).collect();
         assert_eq!(alphas, [0, 255, 255, 0, 255, 255, 0]);
         assert_eq!(reds, [0, 255, 0, 0, 255, 0, 0]);
+    }
+
+    /// 用真实 Skia（skia-safe，与 windows-skia 绘制端同一份预编译库）对同一位图做同样的
+    /// 缩放与采样，逐字节对比。N32 像素按字节原样交给 Skia：所有运算逐通道独立，与通道顺序无关。
+    ///
+    /// skia-safe 的预编译包没有定义 `SK_ENABLE_LEGACY_SHADERCONTEXT`（`skia.lib` 里没有
+    /// `SkImageShader::onMakeContext`），位图着色一律走光栅管线 lowp；Chrome 走旧式
+    /// `SkBitmapProcState`。因此这里对照的是 [`Shading::Pipeline`] 档位：矩阵、mip 选层与
+    /// HQ 下采样、填充取整、子图 / 越界源矩形的处理、精灵判定与两种混合都与 Chrome 档位共用同一份代码，
+    /// 只有最内层的双线性核不同（旧式核由 `skia_bitmap` 的单测与位图字形像素对照覆盖）。
+    #[cfg(all(windows, feature = "windows-skia"))]
+    mod skia_exact {
+        use super::*;
+        use skia_safe::{
+            canvas::SrcRectConstraint, images, surfaces, AlphaType, Data, FilterMode, ImageInfo,
+            MipmapMode, Paint, Rect as SkRect, SamplingOptions,
+        };
+
+        /// 确定性的预乘像素：每 7 个像素有一个透明、每 3 个有一个不透明，其余半透明。
+        fn pattern(w: u32, h: u32, seed: u32) -> Pixmap {
+            let mut image = Pixmap::new(w, h).unwrap();
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(12_345);
+            for (i, p) in image.data_mut().chunks_exact_mut(4).enumerate() {
+                let mut next = || {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    (state >> 16) as u8
+                };
+                let a = match i % 7 {
+                    0 => 0,
+                    _ if i % 3 == 0 => 255,
+                    _ => next() | 1,
+                };
+                for c in &mut p[..3] {
+                    *c = (u32::from(next()) * u32::from(a) / 255) as u8;
+                }
+                p[3] = a;
+            }
+            image
+        }
+
+        fn info(w: u32, h: u32) -> ImageInfo {
+            ImageInfo::new_n32((w as i32, h as i32), AlphaType::Premul, None)
+        }
+
+        fn skia_scale_pixels(base: &Pixmap, target: [u32; 2]) -> Vec<u8> {
+            let src_info = info(base.width(), base.height());
+            let mut src_bytes = base.data().to_vec();
+            let src = skia_safe::Pixmap::new(&src_info, &mut src_bytes, src_info.min_row_bytes())
+                .unwrap();
+            let dst_info = info(target[0], target[1]);
+            let mut out = vec![0_u8; (target[0] * target[1] * 4) as usize];
+            let row_bytes = dst_info.min_row_bytes();
+            let mut dst = skia_safe::Pixmap::new(&dst_info, &mut out, row_bytes).unwrap();
+            let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
+            assert!(src.scale_pixels(&mut dst, sampling));
+            drop(dst);
+            out
+        }
+
+        #[test]
+        fn scale_pixels_matches_skia_bit_for_bit() {
+            let cases: [([u32; 2], [u32; 2]); 9] = [
+                ([37, 23], [10, 7]),
+                ([64, 64], [13, 13]),
+                ([64, 64], [32, 32]),
+                ([100, 1], [33, 1]),
+                ([40, 40], [39, 21]),
+                ([5, 3], [17, 11]),
+                ([129, 77], [16, 9]),
+                ([3, 300], [2, 41]),
+                ([255, 256], [51, 64]),
+            ];
+            for (i, (size, target)) in cases.into_iter().enumerate() {
+                let base = pattern(size[0], size[1], i as u32);
+                let ours = scale_pixels_as(&base, target, Shading::Pipeline).unwrap();
+                assert_eq!(
+                    ours.data(),
+                    skia_scale_pixels(&base, target).as_slice(),
+                    "{size:?} → {target:?}"
+                );
+            }
+        }
+
+        fn skia_draw(background: &Pixmap, image: &Pixmap, src: [f64; 4], dst: [f64; 4]) -> Vec<u8> {
+            let mut bytes = background.data().to_vec();
+            let surface_info = info(background.width(), background.height());
+            let mut surface = surfaces::wrap_pixels(&surface_info, &mut bytes, None, None).unwrap();
+            let image_info = info(image.width(), image.height());
+            let picture = images::raster_from_data(
+                &image_info,
+                Data::new_copy(image.data()),
+                image_info.min_row_bytes(),
+            )
+            .unwrap();
+            let rect =
+                |r: [f64; 4]| SkRect::from_xywh(r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32);
+            surface.canvas().draw_image_rect_with_sampling_options(
+                &picture,
+                Some((&rect(src), SrcRectConstraint::Fast)),
+                rect(dst),
+                SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+                &Paint::default(),
+            );
+            drop(surface);
+            bytes
+        }
+
+        #[test]
+        fn linear_draw_image_rect_matches_skia_bit_for_bit() {
+            let image = pattern(13, 9, 7);
+            let cases: [([f64; 4], [f64; 4]); 7] = [
+                // 整图：放大、缩小、分数偏移、恰好半像素的边。
+                ([0., 0., 13., 9.], [3.25, 2.5, 41.7, 30.1]),
+                ([0., 0., 13., 9.], [10.5, 0.5, 7.3, 5.]),
+                ([0., 0., 13., 9.], [4., 6., 13., 9.]),
+                ([0., 0., 13., 9.], [4.4, 6.6, 13., 9.]),
+                // 子图（快速约束 + 过滤 → 夹边的整图着色器）。
+                ([2.5, 1., 6., 5.5], [1., 2., 30.5, 21.]),
+                ([3., 2., 4., 4.], [0.75, 40.25, 9., 9.]),
+                // 源矩形越出图片：先求交，再映射出新的目标矩形。
+                ([-2., 4., 20., 8.], [5., 5., 40., 16.]),
+            ];
+            for (i, (src, dst)) in cases.into_iter().enumerate() {
+                let background = pattern(64, 64, 100 + i as u32);
+                let mut ours = background.clone();
+                draw_image_rect(&mut ours, &image, src, dst, Shading::Pipeline);
+                assert_eq!(
+                    ours.data(),
+                    skia_draw(&background, &image, src, dst).as_slice(),
+                    "{src:?} → {dst:?}"
+                );
+            }
+        }
     }
 }
