@@ -14,7 +14,7 @@
 use fl_engine::{
     fonts::LoadedFont,
     fragments::Rect as Bounds,
-    frame::{Affine, Clip, Command, DropShadow, FilterOp, PathVerb},
+    frame::{Affine, BoxBleed, Clip, Command, DropShadow, FilterOp, PathVerb},
     transform3d::{projective_inverse, projective_mul, Projective, PROJECTIVE_IDENTITY},
 };
 use tiny_skia::{Pixmap, Transform};
@@ -407,11 +407,25 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             radii: k,
             widths,
             color,
+            bleed,
+            transformed,
         } => Command::Box {
             rect: rect(r),
             radii: radii(k),
             widths: widths.map(|[t, r, b, l]| [t * sy, r * sx, b * sy, l * sx]),
             color: *color,
+            // 渗色规避的内缩宽度与边框宽度一样按轴缩放；`transformed` 原样保留。
+            bleed: bleed.map(|b| match b {
+                BoxBleed::ShrinkBackground {
+                    widths: [t, r, b, l],
+                    fraction,
+                } => BoxBleed::ShrinkBackground {
+                    widths: [t * sy, r * sx, b * sy, l * sx],
+                    fraction,
+                },
+                other => other,
+            }),
+            transformed: *transformed,
         },
         Command::Image { resource, rect: r } => Command::Image {
             resource: *resource,
@@ -471,9 +485,16 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
                 })
                 .collect(),
         },
-        Command::Push { opacity, clip } => Command::Push {
+        Command::Push {
+            opacity,
+            clip,
+            fold,
+            transformed,
+        } => Command::Push {
             opacity: *opacity,
             clip: clip.as_ref().map(|c| clip_axis(c, [sx, sy, tx, ty])),
+            fold: *fold,
+            transformed: *transformed,
         },
         Command::PushShadow { shadows } => Command::PushShadow {
             shadows: Space([sx, 0., tx, 0., sy, ty, 0., 0., 1.]).map_shadows(shadows),
@@ -795,6 +816,8 @@ mod tests {
             radii: [[0.; 2]; 4],
             widths: None,
             color: [0, 0, 0, 255],
+            bleed: None,
+            transformed: false,
         }
     }
 
@@ -904,6 +927,8 @@ mod tests {
                 radii: [[1., 2.]; 4],
                 widths: Some([1., 2., 3., 4.]),
                 color: [0; 4],
+                bleed: None,
+                transformed: false,
             },
             [2., 3., 5., 7.],
         );

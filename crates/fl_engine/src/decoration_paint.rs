@@ -184,6 +184,8 @@ impl Vector {
                     radii: [[0.; 2]; 4],
                     transform: None,
                 }),
+                fold: false,
+                transformed: false,
             });
             scene.image(uri, rect);
             scene.commands.push(Command::Pop);

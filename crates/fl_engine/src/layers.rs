@@ -6,7 +6,8 @@
 //! 交给 `aaa.rs` 的 Skia 扫描器映射到设备，每次绘制都走移植来的扫描器。
 use crate::aaa::{self, draw::RasterClip, RRect, RRectType};
 use crate::bleed::{self, Bleed};
-use crate::{border_sides, pixel_snap};
+use crate::border_sides;
+use fl_engine::paint_hints;
 use fl_engine::style::inset_radii;
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
@@ -144,6 +145,8 @@ pub(crate) struct BoxPaint {
     pub(crate) bleed: Bleed,
     /// 变换分组的「局部 CSS px × DPR → 设备像素」矩阵（缺省为单位矩阵）。
     pub(crate) xf: Transform,
+    /// fl-display/2 `box.transformed`：几何经过了 frame 端的变换映射，不做像素吸附。
+    pub(crate) transformed: bool,
 }
 
 /// `ScopedRasterFlags`：`flags.setAlphaf(flags.getAlphaf() · alpha)`（f32），之后 blitter 取
@@ -163,17 +166,16 @@ pub(crate) fn fold_color(color: [u8; 4], alpha: Option<f32>) -> [u8; 4] {
     [color[0], color[1], color[2], a8]
 }
 
-/// 盒命令换算到设备像素（`pixel_snap::device_box`）：成功时 CTM 变为单位阵（返回的 dpr 为 1）。
+/// 盒命令换算到设备像素（`paint_hints::device_geometry`：未经变换且在 CSS 整数网格上的盒按
+/// `pixel_snap::device_box` 吸附）：吸附时 CTM 变为单位阵（返回的 dpr 为 1）。
 fn device_geometry(
     dpr: f64,
     bounds: Bounds,
     radii: Radii,
     widths: Option<[f64; 4]>,
+    transformed: bool,
 ) -> (f64, Bounds, Radii, Option<[f64; 4]>) {
-    match pixel_snap::device_box(dpr, bounds, radii, widths) {
-        Some(d) => (1., d.bounds, d.radii, d.widths),
-        None => (dpr, bounds, radii, widths),
-    }
+    paint_hints::device_geometry(dpr, bounds, radii, widths, transformed)
 }
 
 /// 宽度顺序为上、右、下、左。`widths` 为空时是背景（`BoxPainterBase` → `FillRect` /
@@ -181,6 +183,7 @@ fn device_geometry(
 /// `BoxBorderPainter::PaintBorderFastPath` 与复杂路径的分支绘制。背景与边框各是一次独立绘制，
 /// 外沿的抗锯齿覆盖率分别与下层做 source-over（无圆角时 Blink 不做 bleed avoidance）。
 /// 几何先按 Blink 约定吸附到设备像素（`pixel_snap`）。
+#[cfg(test)]
 pub(crate) fn round_rect(
     surface: &mut Pixmap,
     dpr: f64,
@@ -214,7 +217,8 @@ pub(crate) fn round_rect_with(
     }
     let paint_color = fold_color(color, opts.fold_alpha);
     let device = RasterClip::device(surface.width(), surface.height());
-    let (dpr, bounds, radii, widths) = device_geometry(dpr, bounds, radii, widths);
+    let (dpr, bounds, radii, widths) =
+        device_geometry(dpr, bounds, radii, widths, opts.transformed);
     let Some(widths) = widths else {
         // ShrinkBackground 的背景要用到边框宽度，由 `shrunk_background` 处理。
         fill_background(surface, &device, dpr, opts.xf, bounds, radii, paint_color);
@@ -236,8 +240,9 @@ pub(crate) fn round_rect_with(
     );
 }
 
-/// `kBackgroundBleedShrinkBackground` 的背景：外框吸附后按边框的设备宽度内缩一半，再
-/// `FillRoundedRect`（不可渲染或无圆角时 `FillRect`）。`border_widths` 为同一盒边框的 CSS 宽度。
+/// `kBackgroundBleedShrinkBackground` 的背景：外框吸附后按边框的设备宽度（`UsedWidth`）乘
+/// `fraction`（1/2，有双线边时 1/6）内缩，再 `FillRoundedRect`（不可渲染或无圆角时 `FillRect`）。
+/// `border_widths` 为 fl-display/2 `bleed.shrink_background.widths`（同一盒边框的 CSS 宽度）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shrunk_background(
     surface: &mut Pixmap,
@@ -245,20 +250,38 @@ pub(crate) fn shrunk_background(
     bounds: Bounds,
     radii: Radii,
     border_widths: [f64; 4],
+    fraction: f64,
     color: [u8; 4],
-    fold_alpha: Option<f32>,
-    xf: Transform,
+    opts: BoxPaint,
 ) {
     if color[3] == 0 {
         return;
     }
-    let paint_color = fold_color(color, fold_alpha);
+    let paint_color = fold_color(color, opts.fold_alpha);
     let device = RasterClip::device(surface.width(), surface.height());
-    let (dpr, bounds, radii, widths) = device_geometry(dpr, bounds, radii, Some(border_widths));
+    let (dpr, bounds, radii, widths) =
+        device_geometry(dpr, bounds, radii, Some(border_widths), opts.transformed);
     let widths = widths.unwrap_or(border_widths);
     // CSS 几何（已变换的盒）时宽度仍为 CSS px，内缩量同样在 CSS px 里。
-    let (b, r) = bleed::shrink_background(bounds, radii, widths);
-    fill_background(surface, &device, dpr, xf, b, r, paint_color);
+    let (b, r) = bleed::shrink_background(bounds, radii, widths, fraction);
+    let rounded = r.iter().any(|c| c[0] != 0. || c[1] != 0.);
+    if rounded && !renderable(b, r) {
+        // PaintFastBottomLayer：内缩后的圆角矩形不可渲染时 `RoundedInnerRectClipper` 逐角
+        // AA 裁剪（矩形伸到盒的外框），再按直角矩形 `FillRect`。
+        let ts = ctm(dpr, opts.xf);
+        let mut clip = device;
+        for (cb, cr) in bleed::rounded_inner_rect_clips(bounds, b, r) {
+            let rr = sk_rrect(cb, cr);
+            if rr.kind == RRectType::Rect || rr.kind == RRectType::Empty {
+                clip.clip_rect(rr.rect, ts, aaa::draw::ClipOp::Intersect, true);
+            } else {
+                clip.clip_rrect(&rr, ts, aaa::draw::ClipOp::Intersect, true);
+            }
+        }
+        draw_rect(surface, &clip, dpr, opts.xf, sk_rect(b), paint_color);
+        return;
+    }
+    fill_background(surface, &device, dpr, opts.xf, b, r, paint_color);
 }
 
 /// 背景色：`FillRoundedRect`——无圆角或不可渲染时 `FillRect(rect)`，否则 `drawRRect`。
@@ -282,7 +305,7 @@ fn fill_background(
 }
 
 /// `FloatRoundedRect::IsRenderable`（容差 1.0001）。
-fn renderable([_, _, w, h]: Bounds, radii: Radii) -> bool {
+pub(crate) fn renderable([_, _, w, h]: Bounds, radii: Radii) -> bool {
     let r = radii.map(|[a, b]| [a as f32, b as f32]);
     let (w, h) = (w as f32 * 1.0001, h as f32 * 1.0001);
     r[0][0] + r[1][0] <= w
@@ -302,10 +325,11 @@ pub(crate) fn box_decoration_clip_layer(
     radii: Radii,
     bg_color: [u8; 4],
     borders: &[BorderDraw],
-    xf: Transform,
+    opts: BoxPaint,
 ) {
+    let (xf, transformed) = (opts.xf, opts.transformed);
     let (w, h) = (surface.width(), surface.height());
-    let (cdpr, cbounds, cradii, _) = device_geometry(dpr, bounds, radii, None);
+    let (cdpr, cbounds, cradii, _) = device_geometry(dpr, bounds, radii, None, transformed);
     let mut clip = RasterClip::device(w, h);
     let outer = sk_rrect(cbounds, cradii);
     if outer.kind == RRectType::Rect || outer.kind == RRectType::Empty {
@@ -328,7 +352,7 @@ pub(crate) fn box_decoration_clip_layer(
         if color[3] == 0 {
             continue;
         }
-        let (bdpr, bb, br, bw) = device_geometry(dpr, bounds, radii, Some(widths));
+        let (bdpr, bb, br, bw) = device_geometry(dpr, bounds, radii, Some(widths), transformed);
         let bw = bw.unwrap_or(widths);
         let part = BorderBox {
             bounds: bb,
@@ -369,6 +393,7 @@ pub(crate) fn box_decoration_clip_layer(
                     Some((band_bounds, band_radii)),
                     None,
                     xf,
+                    transformed,
                 );
             }
         }
@@ -382,35 +407,6 @@ struct BorderBox {
     bounds: Bounds,
     radii: Radii,
     widths: [f64; 4],
-}
-
-/// cc `GetNestedSingleDrawingOp`：这条盒命令在 Blink 的显示项里是否恰好录成一个绘制 op
-/// （背景色的 `FillRect` / `FillRoundedRect`；边框快速路径的 `StrokeRect` / `FillDRRect` /
-/// 一条路径 / 只有一条可见边的 `FillRect`）。复杂路径有 save / clip / 多次绘制，不止一个。
-pub(crate) fn is_single_draw_op(
-    dpr: f64,
-    bounds: Bounds,
-    radii: Radii,
-    widths: Option<[f64; 4]>,
-    color: [u8; 4],
-) -> bool {
-    let (dpr, bounds, radii, widths) = device_geometry(dpr, bounds, radii, widths);
-    let Some(widths) = widths else {
-        return true;
-    };
-    if !border_sides::inner_is_renderable(dpr, bounds, radii, widths) {
-        return false;
-    }
-    let outer = sk_rrect(bounds, radii);
-    let rounded = !matches!(outer.kind, RRectType::Rect | RRectType::Empty);
-    if widths.iter().all(|&v| v > 0.) {
-        return true;
-    }
-    if rounded {
-        return false;
-    }
-    // 直角缺边：半透明是一条路径；不透明逐边 FillRect，只有一条可见边时才是一个 op。
-    color[3] != 255 || widths.iter().filter(|&&v| v > 0.).count() == 1
 }
 
 /// `WebCoreFloatNearlyEqual`：`SkScalarNearlyEqual(ClampNonFiniteToZero(a), ClampNonFiniteToZero(b))`。
@@ -738,7 +734,8 @@ fn clip_space(dpr: f64, transform: Option<[f64; 6]>) -> (f64, Transform) {
     }
 }
 
-/// 一条圆角矩形裁剪的设备矩阵与（吸附后的）几何：轴对齐裁剪先按 Blink 吸附到设备像素
+/// 一条圆角矩形裁剪的设备矩阵与（吸附后的）几何：轴对齐、未经 frame 端变换映射（`push.transformed`
+/// 为假）的裁剪先按 Blink 吸附到设备像素
 /// （`ToSnappedClipRect` / `PixelSnappedContouredBorder`），带仿射的裁剪在局部 CSS 坐标里，
 /// 由矩阵映射。设备矩阵为 `xf·A_dpr·S(scale)`，`xf` 只乘一次。
 fn clip_geometry(
@@ -747,11 +744,12 @@ fn clip_geometry(
     radii: Radii,
     transform: Option<[f64; 6]>,
     xf: Transform,
+    transformed: bool,
 ) -> (Transform, Bounds, Radii) {
     let (scale, clip_device) = clip_space(dpr, transform);
     let device = xf.pre_concat(clip_device);
     let (scale, bounds, radii) = if transform.is_none() {
-        let (d, b, r, _) = device_geometry(scale, bounds, radii, None);
+        let (d, b, r, _) = device_geometry(scale, bounds, radii, None, transformed);
         (d, b, r)
     } else {
         (scale, bounds, radii)
@@ -949,6 +947,7 @@ pub(crate) fn restore_layer(
 /// 裁剪的圆角矩形位于裁剪自身的局部坐标，经仿射 `[a, b, c, d, e, f]`（CSS px，与 CSS `matrix()`
 /// 同序）映射到当前坐标系；`xf` 再把「当前坐标系 CSS px × DPR」映射到设备像素（变换分组的矩阵，
 /// 没有分组时为单位矩阵），设备矩阵为 `xf·S(dpr)·A`。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn composite(
     surface: &mut Pixmap,
     child: &Pixmap,
@@ -957,13 +956,14 @@ pub(crate) fn composite(
     clip: Option<(Bounds, Radii)>,
     transform: Option<[f64; 6]>,
     xf: Transform,
+    transformed: bool,
 ) {
     if !opacity.is_finite() || (opacity as f32) < 0.0004_f32 {
         return;
     }
     let mask = match clip {
         Some((bounds, radii)) => {
-            let (ts, b, r) = clip_geometry(dpr, bounds, radii, transform, xf);
+            let (ts, b, r) = clip_geometry(dpr, bounds, radii, transform, xf, transformed);
             clip_mask(surface.width(), surface.height(), ts, b, r)
         }
         None => None,
@@ -1050,7 +1050,7 @@ pub(crate) fn composite_outside(
     transform: Option<[f64; 6]>,
     xf: Transform,
 ) {
-    let (ts, b, r) = clip_geometry(dpr, bounds, radii, transform, xf);
+    let (ts, b, r) = clip_geometry(dpr, bounds, radii, transform, xf, false);
     let rr = sk_rrect(b, r);
     let mut clip = RasterClip::device(surface.width(), surface.height());
     if !rr.is_empty() {
@@ -1133,6 +1133,7 @@ mod tests {
             Some(([2., 2., 28., 28.], [[10., 10.]; 4])),
             None,
             Transform::identity(),
+            false,
         );
         let pixel = |x, y| surface.pixel(x, y).unwrap();
         assert_eq!(pixel(1, 16).alpha(), 0);
@@ -1164,6 +1165,7 @@ mod tests {
             None,
             None,
             Transform::identity(),
+            false,
         );
         assert_eq!(surface.data(), &[136, 59, 77, 255, 0, 0, 64, 64]);
     }
@@ -1281,51 +1283,26 @@ mod tests {
         assert_eq!(fold_color([1, 2, 3, 77], Some(1.)), [1, 2, 3, 77]);
     }
 
+    /// frame 端（`paint_hints`）判断单次绘制 op 用的内框可渲染性，与边框绘制
+    /// （`border_sides::Painter`）构造的内框一致。单次绘制 op 本身的用例随判断移到了
+    /// `paint_hints::tests::single_draw_op_matches_the_border_fast_path`。
     #[test]
-    fn single_draw_op_matches_the_border_fast_path() {
-        let r = [0., 0., 20., 20.];
-        let sq = [[0.; 2]; 4];
-        let round = [[4.; 2]; 4];
-        // 背景、四边实线（直角 StrokeRect、圆角 FillDRRect）都是一个 op。
-        assert!(is_single_draw_op(1., r, sq, None, [0, 0, 0, 255]));
-        assert!(is_single_draw_op(1., r, sq, Some([2.; 4]), [0, 0, 0, 255]));
-        assert!(is_single_draw_op(
-            1.,
-            r,
-            round,
-            Some([2.; 4]),
-            [0, 0, 0, 255]
-        ));
-        // 直角缺边：半透明是一条路径；不透明时逐边 FillRect，只有一条边才是一个 op。
-        assert!(is_single_draw_op(
-            1.,
-            r,
-            sq,
-            Some([2., 0., 2., 0.]),
-            [0, 0, 0, 128]
-        ));
-        assert!(!is_single_draw_op(
-            1.,
-            r,
-            sq,
-            Some([2., 0., 2., 0.]),
-            [0, 0, 0, 255]
-        ));
-        assert!(is_single_draw_op(
-            1.,
-            r,
-            sq,
-            Some([2., 0., 0., 0.]),
-            [0, 0, 0, 255]
-        ));
-        // 圆角缺边走复杂路径（save / clip / 多次绘制）。
-        assert!(!is_single_draw_op(
-            1.,
-            r,
-            round,
-            Some([2., 0., 0., 0.]),
-            [0, 0, 0, 255]
-        ));
+    fn frame_side_inner_renderability_matches_the_border_painter() {
+        for dpr in [1., 1.25, 1.5, 2.] {
+            for w in [3., 8., 10.5, 20.] {
+                for rad in [0., 1., 4., 6., 9.] {
+                    for width in [[0.5; 4], [2.; 4], [1., 3., 0., 2.], [4., 0., 4., 0.]] {
+                        let bounds = [0., 0., w, 12.];
+                        let radii = [[rad, rad], [rad, 0.], [rad * 2., rad], [0., rad]];
+                        assert_eq!(
+                            paint_hints::inner_is_renderable(dpr, bounds, radii, width),
+                            border_sides::inner_is_renderable(dpr, bounds, radii, width),
+                            "{dpr} {bounds:?} {radii:?} {width:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1350,9 +1327,9 @@ mod tests {
             rect,
             radii,
             [4.; 4],
+            0.5,
             [255, 0, 0, 255],
-            None,
-            Transform::identity(),
+            BoxPaint::default(),
         );
         // 外框左上角弧外附近：内缩后的背景不再覆盖。
         assert!(plain.pixel(3, 6).unwrap().alpha() > 0);
@@ -1375,7 +1352,7 @@ mod tests {
             radii,
             [0, 0, 255, 255],
             &[(None, [3.; 4], [255, 0, 0, 128])],
-            Transform::identity(),
+            BoxPaint::default(),
         );
         let px = |x, y| s.pixel(x, y).unwrap();
         // 外框之外（左上角弧外）保持白色。
@@ -1403,6 +1380,7 @@ mod tests {
             Some(([0., 0., 0., 4.], [[0.; 2]; 4])),
             None,
             Transform::identity(),
+            false,
         );
         composite(
             &mut surface,
@@ -1412,6 +1390,7 @@ mod tests {
             None,
             None,
             Transform::identity(),
+            false,
         );
         assert!(surface.pixels().iter().all(|p| p.alpha() == 0));
         composite(
@@ -1422,6 +1401,7 @@ mod tests {
             None,
             None,
             Transform::identity(),
+            false,
         );
         assert_eq!(surface.data(), child.data());
     }
@@ -1473,6 +1453,7 @@ mod tests {
             None,
             None,
             Transform::identity(),
+            false,
         );
         assert_eq!(surface.data(), &[37, 30, 22, 91, 100, 50, 64, 168]);
     }

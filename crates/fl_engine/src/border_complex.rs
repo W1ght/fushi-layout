@@ -202,6 +202,8 @@ impl ComplexBorder {
             scene.commands.push(Command::Push {
                 opacity: 1.,
                 clip: Some(self.clip((outer, self.radii))),
+                fold: false,
+                transformed: false,
             });
             layers += 1;
             let [il, it, ir, ib] = self.inner();
@@ -271,6 +273,8 @@ impl ComplexBorder {
             scene.commands.push(Command::Push {
                 opacity: f64::from(group_opacity / effective_opacity),
                 clip: None,
+                fold: false,
+                transformed: false,
             });
             effective_opacity = group_opacity;
             // 组透明度由图层施加，组内用不透明画笔。
@@ -840,6 +844,8 @@ impl ComplexBorder {
         scene.commands.push(Command::Push {
             opacity: 1.,
             clip: Some(self.clip(self.inset_round_rect(stripe(2.)))),
+            fold: false,
+            transformed: false,
         });
         self.draw_side_from_path(
             scene,
@@ -885,6 +891,8 @@ impl ComplexBorder {
         scene.commands.push(Command::Push {
             opacity: 1.,
             clip: Some(self.clip(center)),
+            fold: false,
+            transformed: false,
         });
         self.draw_side_from_path(scene, side, thickness, stroke_thickness, color, s2);
         scene.pop_layer();

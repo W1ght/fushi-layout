@@ -20,7 +20,7 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 | 操作 | 语义 |
 |---|---|
-| `push` | 新透明图层，可带裁剪矩形、圆角与整体透明度。嵌套图层按后进先出合并。裁剪可带可选的 `transform=[a,b,c,d,e,f]`（与 CSS `matrix()` 同序，CSS px）：此时裁剪圆角矩形位于局部坐标，经 `(a*x+c*y+e,b*x+d*y+f)` 映射到当前坐标系（旋转、斜切祖先下的子框架内容盒）。缺省即当前坐标系，不带该字段的帧与旧版逐字节相同。 |
+| `push` | 新透明图层，可带裁剪矩形、圆角与整体透明度。嵌套图层按后进先出合并。裁剪可带可选的 `transform=[a,b,c,d,e,f]`（与 CSS `matrix()` 同序，CSS px）：此时裁剪圆角矩形位于局部坐标，经 `(a*x+c*y+e,b*x+d*y+f)` 映射到当前坐标系（旋转、斜切祖先下的子框架内容盒）。缺省即当前坐标系，不带该字段的帧与旧版逐字节相同。可选布尔字段 `fold` 与 `transformed`（缺省 `false`、为 `false` 时不写出），见「绘制判断字段」。 |
 | `pop` | 结束最近一次 `push` / `push_shadow` / `push_path` / `push_outside` / `push_effect` 打开的图层，按该图层的方式合成，再覆盖到父层。`push` 层应用裁剪与透明度。结束 `push_transform` 分组时恢复进入分组前的坐标系。 |
 | `push_transform` | 变换分组，`matrix` 为 3×3 射影矩阵（行主序，作用于 CSS px 列向量 `(x, y, 1)`，结果点为 `(X/W, Y/W)`）。分组内全部命令（含 `push` / `push_outside` / `push_effect` 的裁剪矩形、`push_path` 的路径、`stroke` 的轮廓）使用分组的局部坐标；嵌套分组的矩阵依次相乘。末行为 `(0, 0, 1)` 时是 2D 仿射，与裁剪的仿射 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`；3D 变换已按 Blink 的展平规则投影到 z = 0 平面，带透视时末行非零。分组本身不建立透明图层，用 `pop` 结束。可选布尔字段 `layer`（缺省 `false`、为 `false` 时不写出）表示 Blink 为该元素建立了独立合成层，见「变换」。 |
 | `push_shadow` | 新透明图层，带 `shadows` 投影列表。每个投影有 `offset=[dx,dy]`、`blur` 与直通 RGBA8 `color`，偏移与模糊半径为 CSS px。出栈时按 Blink 文字投影滤镜合成，详见下文。 |
@@ -28,10 +28,20 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 | `push_outside` | 新透明图层，带 `clip`（`rect` 与 `radii`，同 `push`）。出栈时只保留圆角矩形之外的部分（抗锯齿），即 Skia 的 `ClipOp::kDifference`。圆角矩形为空时不裁剪。 |
 | `push_effect` | 新透明图层，带 `opacity`、混合模式 `blend`、滤镜链 `filter`、背景滤镜链 `backdrop` 与可选的圆角矩形 `clip`（同 `push` 的裁剪，可带 `transform`）。入栈时若 `backdrop` 非空，读取父层当前像素，对 `clip` 的整数外包区域运行背景滤镜，再按 `clip` 裁剪画入本层底部。出栈时对整层运行 `filter`，乘 `opacity`，按 `blend` 合成到父层。详见「效果图层」。 |
 | `stroke` | 沿圆角矩形 `rect` / `radii` 的轮廓描边，线宽 `width`，颜色 `color`。可选 `dash=[实段, 空段]` 与 `round_cap`，详见下文。 |
-| `box` | 绘制背景、装饰线或四边边框。`widths` 为空时填充，非空时依次表示上、右、下、左。半径按左上、右上、右下、左下排列，每角为水平、垂直半径。 |
+| `box` | 绘制背景、装饰线或四边边框。`widths` 为空时填充，非空时依次表示上、右、下、左。半径按左上、右上、右下、左下排列，每角为水平、垂直半径。背景可带可选字段 `bleed`，盒可带可选布尔字段 `transformed`（缺省时不写出），见「绘制判断字段」。 |
 | `glyph_run` | 使用给定 `font`、`font_size`、`font_weight` 和字形编号。每个字形原点是绝对坐标。将字体轮廓换算为 y 向下的 CSS 坐标，再按 `linear=[a,b,c,d]` 计算相对原点的 `(a*x+c*y,b*x+d*y)`。前进量仅供检查，不能二次累加。 |
 | `image` | 将 `resource` 对应图像绘制在内容矩形，按内嵌格式解析固有比例。 |
 | `glyph_stroke` | `-webkit-text-stroke`。字段与 `glyph_run` 相同，另有 `width`（CSS px 笔宽）。沿字形轮廓描边，轮廓两侧各占一半笔宽；尖角连接、斜接上限 4、平头端点；笔画与轮廓一起按 `linear` 变换。紧跟在同一组字形的 `glyph_run` 之后，先填充后描边。 |
+
+## 绘制判断字段
+
+Blink 在录制显示项时就做出的几项绘制选择由 frame 端按 Blink 规则求出、写进命令，两个绘制端只读字段，不从命令序列反推。字段都是加法字段：取缺省值时不写出，不含这些情形的帧与之前逐字节相同。
+
+- `box.bleed`（只出现在 `widths` 为空的背景盒上）：`BoxDecorationData::ComputeBleedAvoidance` 的结果。frame 端用到的依据是绘制端看不到的样式：各边 `border-style`（`hidden`、点线、虚线不遮住背景边缘；设备宽度不足 3 的双线、不超过 1 的 groove / ridge 按实线）、宽度为 0 的边的颜色、是否文档根元素、边框是否由盒自己画（合并边框不算）。取值：
+  - `{"shrink_background":{"widths":[上,右,下,左],"fraction":f}}`：四边都遮住背景边缘时，背景圆角矩形按边框各边 `UsedWidth`（`widths` 为同一盒边框命令的 CSS 宽度，绘制端按 `ClampLineWidth` 换算）乘 `fraction` 内缩后再画；`fraction` 为 f32 的 1/2，有（按有效线型）双线边时为 1/6（`BackgroundContouredRectAdjustedForBleedAvoidance`）。内缩后的圆角矩形不可渲染时按 `RoundedInnerRectClipper` 逐角裁剪后填充直角矩形。
+  - `{"clip_layer":{"commands":n}}`：有边不遮住背景边缘时，按背景外框（圆角、抗锯齿）裁剪并开透明图层，背景改画直角矩形，紧随其后的 `n` 条命令（背景图、内阴影与边框）画在图层里，之后按同一裁剪以透明度 1 回写。同色实线边框的快速路径改画内框的反向填充，复杂路径不再裁外框。绘制端目前只在这 `n` 条命令全是同一外框的边框（`box` 或分色条带 `push` / `box` / `pop`）时建这个图层；含背景图、内阴影时按不做渗色规避绘制（已知差异）。Windows Skia 端只对四边齐全的同色边框改画反向填充，缺边与分色边框照常绘制。
+- `push.fold`：cc `PlaybackFoldingIterator` 的单次绘制折叠。无裁剪的 `push` 后恰好一条在 Blink 里录成单个绘制 op 的 `box`（背景色、边框快速路径的 `StrokeRect` / `FillDRRect` / 单条路径 / 只有一条可见边的 `FillRect`），随即 `pop`。绘制端不建图层，把 `opacity` 并进这条盒的颜色（`setAlphaf(getAlphaf()·opacity)`，再按 `SkColor4f::toSkColor` 取整）；透明度低于 0.0004 时整组不画。frame 端在最终命令表（子帧嵌入、栅格资源插入之后）上标注。
+- `box.transformed` / `push.transformed`：盒或裁剪矩形经过了 frame 端的变换映射（局部缩放平移直接改写坐标，或子帧的非平移仿射），不在 Blink 的局部像素网格上。通用 CPU 端据此不做 `ToPixelSnappedRect` 吸附；未标注的盒仍只在四边落在 CSS 整数网格上时吸附。Windows Skia 端不做吸附，不读这个字段。
 
 ## 投影图层与路径裁剪
 
@@ -82,7 +92,8 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 - `schema` 从 `fl-display/1` 改为 `fl-display/2`，旧版绘制端看到新版本号就应报错，不能忽略未知命令。
 - 新增 `push_shadow`、`push_path`、`push_outside` 和 `push_effect` 四种入栈命令。它们和 `push` 共用同一个图层栈，都由 `pop` 结束。绘制端需要记录每层的种类，才能在出栈时选择合成方式。
 - `push_path` 有可选字段 `antialias`。缺省为 `true`，序列化时省略。边框的硬斜接会写 `false`，绘制端必须据此关闭蒙版抗锯齿。
-- 新增绘制命令 `stroke`。绘制端要按上文的起点、方向和相位构造路径，再套虚线效果描边。tiny-skia 端用 `StrokeDash`，Windows Skia 端用 `SkDashPathEffect`。
+- 新增绘制命令 `stroke`。绘制端要按上文的起点、方向和相位构造路径，再套虚线效果描边。通用 CPU 端用移植的 Skia `SkStroke` / `SkDashPathEffect`（`styled_stroke::stroke_rrect`），Windows Skia 端用 `SkDashPathEffect`。
+- `box` 新增可选字段 `bleed`、`transformed`，`push` 新增可选字段 `fold`、`transformed`（见「绘制判断字段」）。取缺省值时不写出，旧帧按缺省值读入。
 - 新增绘制命令 `glyph_stroke`（`-webkit-text-stroke`），紧跟同一组字形的 `glyph_run`。笔宽在字形线性变换之前给出，与轮廓一起按 `linear` 及所在变换分组的矩阵变换。tiny-skia 端用 `Stroke`，Windows Skia 端用描边画笔绘制字形。
 - 新增变换分组 `push_transform`，同样由 `pop` 结束，但不建立透明图层，只改变分组内命令的坐标系，详见「变换」。
 - 原有命令的字段与语义没有变化。不含投影、路径裁剪、效果属性、变换、文字描边和非实线边框的页面，除版本号外与 fl-display/1 帧逐字节相同。实线边框的命令不变。含点线、虚线、双线、groove、ridge 边框的页面会改用上述命令。

@@ -30,7 +30,8 @@
 //! 子帧里的图片在镜像或非轴对齐仿射下无法表达：图片命令只有轴对齐矩形，矢量表面里的嵌套
 //! `<image>` 又不解析（`images.rs` 关闭了 usvg 的 href 解析），这类图片不绘制。
 use super::{
-    Affine, Clip, Command, DropShadow, FilterOp, Linear, PathVerb, Radii, Scene, AFFINE_IDENTITY,
+    Affine, BoxBleed, Clip, Command, DropShadow, FilterOp, Linear, PathVerb, Radii, Scene,
+    AFFINE_IDENTITY,
 };
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
@@ -481,17 +482,45 @@ impl Scene {
         self.commands.push(Command::Push {
             opacity: 1.,
             clip: Some(clip),
+            fold: false,
+            transformed: false,
         });
         let axis = axis_aligned(&m);
+        // 非平移的仿射（缩放、镜像）：子帧的盒与裁剪不再在 Blink 的局部像素网格上，
+        // 绘制端不做像素吸附（fl-display/2 的 `transformed`）。
+        let scaled = !(m[0] == 1. && m[1] == 0. && m[2] == 0. && m[3] == 1.);
         let [ma, mb, mc, md, ..] = m;
         let mut run = VectorRun::default();
-        for command in &child.frame.commands {
+        // 子帧命令 o 处理完后本帧命令表的长度，用来重算 ClipLayer 的命令数（镜像时丢弃的图片等
+        // 会让子帧与本帧的命令不再一一对应）。
+        let mut ends = Vec::with_capacity(child.frame.commands.len());
+        let mut clip_layers = Vec::new();
+        for (o, command) in child.frame.commands.iter().enumerate() {
+            ends.push(self.commands.len());
+            if let (
+                true,
+                Command::Box {
+                    bleed: Some(BoxBleed::ClipLayer { commands }),
+                    ..
+                },
+            ) = (axis, command)
+            {
+                clip_layers.push((self.commands.len(), o, *commands));
+            }
             match command {
-                Command::Push { opacity, clip } => {
+                Command::Push {
+                    opacity,
+                    clip,
+                    fold,
+                    transformed,
+                } => {
                     run.flush(self, &m);
+                    // `fold` 原样带过（父帧在 `Scene::frame` 里按最终命令表重新标注）。
                     self.commands.push(Command::Push {
                         opacity: *opacity,
                         clip: clip.as_ref().map(|c| map_clip(&m, c)),
+                        fold: *fold,
+                        transformed: *transformed || (scaled && clip.is_some()),
                     });
                 }
                 Command::Pop => {
@@ -604,13 +633,28 @@ impl Scene {
                     radii,
                     widths,
                     color,
+                    bleed,
+                    transformed,
                 } => {
                     if axis {
+                        // 渗色规避原样带过，内缩宽度同边框宽度一样映射；ClipLayer 的命令数不变
+                        // （轴对齐时其后的命令一一对应地映射）。
+                        let bleed = bleed.map(|b| match b {
+                            BoxBleed::ShrinkBackground { widths, fraction } => {
+                                BoxBleed::ShrinkBackground {
+                                    widths: axis_widths(&m, widths),
+                                    fraction,
+                                }
+                            }
+                            other => other,
+                        });
                         self.commands.push(Command::Box {
                             rect: axis_rect(&m, rect),
                             radii: axis_radii(&m, radii),
                             widths: widths.map(|w| axis_widths(&m, w)),
                             color: *color,
+                            bleed,
+                            transformed: *transformed || scaled,
                         });
                     } else {
                         run.add_box(&m, rect, radii, *widths, *color);
@@ -672,6 +716,20 @@ impl Scene {
                         glyphs,
                     });
                 }
+            }
+        }
+        ends.push(self.commands.len());
+        ends.remove(0);
+        for (p, o, n) in clip_layers {
+            if let (
+                Some(&end),
+                Some(Command::Box {
+                    bleed: Some(BoxBleed::ClipLayer { commands }),
+                    ..
+                }),
+            ) = (ends.get(o + n), self.commands.get_mut(p))
+            {
+                *commands = end.saturating_sub(p + 1);
             }
         }
         run.flush(self, &m);

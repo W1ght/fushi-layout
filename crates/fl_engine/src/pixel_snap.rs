@@ -20,7 +20,8 @@
 //!
 //! 显示列表的盒坐标是 CSS px。未变换的盒由 frame 对齐到 CSS 整数网格，乘上 DPR 即 Blink 的
 //! 设备 `LayoutUnit`；变换后的盒坐标是映射后的值，Blink 在变换前的局部坐标里吸附，绘制端
-//! 无从还原，所以只有四边都在 CSS 整数网格上的盒才吸附（协议没有「已变换」标志，见提交说明）。
+//! 无从还原。frame 端给经过变换映射的盒与裁剪标上 fl-display/2 的 `transformed`
+//! （`paint_hints::device_geometry` 据此不吸附），未标注的盒仍只在四边都落在 CSS 整数网格上时吸附。
 
 type Bounds = [f64; 4];
 type Radii = [[f64; 2]; 4];
@@ -74,7 +75,7 @@ fn snap_size_to_pixel(size: i32, location: i32) -> i32 {
 }
 
 /// `ToPixelSnappedRect(PhysicalRect)`：返回设备像素 (x, y, 宽, 高)。
-pub(crate) fn to_pixel_snapped_rect(device: Bounds) -> [i32; 4] {
+pub fn to_pixel_snapped_rect(device: Bounds) -> [i32; 4] {
     let [x, y, w, h] = device.map(layout_unit);
     [
         round(x),
@@ -86,7 +87,7 @@ pub(crate) fn to_pixel_snapped_rect(device: Bounds) -> [i32; 4] {
 
 /// `FloatRoundedRect::ConstrainRadii`：任一方向上相邻半径之和超过边长时按同一比例缩小。
 /// 半径顺序为左上、右上、右下、左下，每角 (水平, 竖直)。
-pub(crate) fn constrain_radii(width: f32, height: f32, radii: [[f32; 2]; 4]) -> [[f32; 2]; 4] {
+pub fn constrain_radii(width: f32, height: f32, radii: [[f32; 2]; 4]) -> [[f32; 2]; 4] {
     let [tl, tr, br, bl] = radii;
     let mut factor = 1.0_f32;
     let horizontal = (tl[0] + tr[0]).max(bl[0] + br[0]);
@@ -112,7 +113,7 @@ pub(crate) fn constrain_radii(width: f32, height: f32, radii: [[f32; 2]; 4]) -> 
 }
 
 /// `StyleBuilderConverter::ClampLineWidth(ComputeLength<float>)`：(0, 1) 取 1，其余向下取整。
-pub(crate) fn device_border_width(css: f64, dpr: f64) -> i32 {
+pub fn device_border_width(css: f64, dpr: f64) -> i32 {
     let w = f64::from((css * dpr) as f32);
     if w > 0. && w < 1. {
         return 1;
@@ -131,15 +132,15 @@ fn on_css_grid([x, y, w, h]: Bounds) -> bool {
 
 /// 换算到设备像素后的盒：吸附矩形、约束后的半径与整数边宽（都以 f64 表示，CTM 为单位阵）。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DeviceBox {
-    pub(crate) bounds: Bounds,
-    pub(crate) radii: Radii,
-    pub(crate) widths: Option<[f64; 4]>,
+pub struct DeviceBox {
+    pub bounds: Bounds,
+    pub radii: Radii,
+    pub widths: Option<[f64; 4]>,
 }
 
 /// 按 Blink 约定把一条盒命令换算到设备像素；盒不在 CSS 整数网格上（已变换）时返回 `None`，
 /// 调用方沿用 CSS px 几何与 DPR 缩放的 CTM。
-pub(crate) fn device_box(
+pub fn device_box(
     dpr: f64,
     bounds: Bounds,
     radii: Radii,

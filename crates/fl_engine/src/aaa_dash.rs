@@ -564,10 +564,16 @@ impl Dash {
         } else if nearly_equal(1., tangent.y) || nearly_equal(-1., tangent.y) {
             size = pt(rec.width / 2., iv[0] / 2.);
             is_x_axis = false;
-        } else {
-            // 斜线没有轴对齐的盒子（平头已在上面要求）。
+        } else if rec.cap != Cap::Round {
+            // 斜线没有轴对齐的盒子。
             return None;
+        } else {
+            // Skia 在这里不设 `fSize`（圆点不看盒子尺寸）；平头的要求已在上面排除了这条分支。
+            size = pt(0., 0.);
         }
+        // `kCircles_PointFlag`：圆头。与 Skia 3279352f 一样，上面要求平头，所以恒为 false；
+        // 按源码保留，Skia 放开圆头时圆点由 `draw_line` 的圆点分支绘制。
+        let circles = rec.cap == Cap::Round;
         let clamped_initial = if self.initial_dash_length < length {
             self.initial_dash_length
         } else {
@@ -615,7 +621,7 @@ impl Dash {
             points: Vec::with_capacity(num_points),
             first: None,
             last: None,
-            circles: false,
+            circles,
         };
         let half_w = rec.width / 2.;
         let block = |x: f32, y: f32, along: f32| -> [f32; 4] {

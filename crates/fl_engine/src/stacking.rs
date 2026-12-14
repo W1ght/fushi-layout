@@ -211,6 +211,8 @@ impl LayoutContext<'_> {
                 scene.commands.push(Command::Push {
                     opacity: 1.,
                     clip: Some(clip),
+                    fold: false,
+                    transformed: false,
                 });
                 pushed += 1;
             }
@@ -278,6 +280,8 @@ impl LayoutContext<'_> {
                 scene.commands.push(Command::Push {
                     opacity: 1.,
                     clip: Some(clip),
+                    fold: false,
+                    transformed: false,
                 });
             }
             self.paint_block_backgrounds(child, canvas, scene, scale);
@@ -323,6 +327,8 @@ impl LayoutContext<'_> {
                 scene.commands.push(Command::Push {
                     opacity: 1.,
                     clip: Some(clip),
+                    fold: false,
+                    transformed: false,
                 });
             }
             self.paint_floats(child, canvas, runs, scene, scale);

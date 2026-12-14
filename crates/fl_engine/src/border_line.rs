@@ -27,7 +27,7 @@ pub enum BorderLine {
 impl BorderLine {
     /// Blink `BorderEdge::EffectiveStyle`：设备宽度不足 3 的 double 画不出两条线、不足 2 的
     /// groove / ridge 分不出两半，都按实线画。
-    pub(super) fn effective(self, device_width: i64) -> Self {
+    pub(crate) fn effective(self, device_width: i64) -> Self {
         match self {
             Self::Double if device_width < 3 => Self::Solid,
             Self::Groove | Self::Ridge if device_width < 2 => Self::Solid,

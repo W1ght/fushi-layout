@@ -1265,6 +1265,53 @@ mod tests {
         assert_eq!(px(&p, 4, 2)[3], 255);
     }
 
+    /// 与真实 Skia 对照：圆头的点线（Blink 点线边框的 `drawLine`）。`onAsPoints` 要求平头，圆头时
+    /// 不论水平、竖直还是斜线都回退为 `drawPath(Line)` + 虚线 + 描边，圆点的 `kCircles` 分支不会用到。
+    #[cfg(all(windows, feature = "windows-skia"))]
+    #[test]
+    fn round_dotted_line_matches_skia() {
+        use skia_safe::{
+            paint::Cap as SkCap, surfaces, AlphaType, ColorType, ImageInfo, Paint as SkPaint,
+            PathEffect,
+        };
+        for (p0, p1) in [
+            ((3., 4.5), (37., 4.5)),
+            ((4.5, 3.), (4.5, 27.)),
+            ((3., 3.), (30., 24.)),
+        ] {
+            let (w, h) = (40, 30);
+            let mut p = tiny_skia::Pixmap::new(w, h).unwrap();
+            let c = RasterClip::device(w, h);
+            let mut stroke = StrokeStyle::new(5.);
+            stroke.cap = Cap::Round;
+            let paint = Paint {
+                color: [0, 0, 0, 255],
+                stroke: Some(stroke),
+                path_effect: Dash::new(&[0., 10.], 0.),
+            };
+            draw_line(&mut p, &c, p0, p1, &paint, Transform::identity());
+
+            let info = ImageInfo::new(
+                (w as i32, h as i32),
+                ColorType::RGBA8888,
+                AlphaType::Premul,
+                None,
+            );
+            let mut surface = surfaces::raster(&info, None, None).unwrap();
+            let canvas = surface.canvas();
+            let mut sk = SkPaint::default();
+            sk.set_anti_alias(true)
+                .set_style(skia_safe::paint::Style::Stroke)
+                .set_stroke_width(5.)
+                .set_stroke_cap(SkCap::Round)
+                .set_path_effect(PathEffect::dash(&[0., 10.], 0.));
+            canvas.draw_line(p0, p1, &sk);
+            let mut skia = vec![0_u8; (w * h * 4) as usize];
+            assert!(canvas.read_pixels(&info, &mut skia, w as usize * 4, (0, 0)));
+            assert_eq!(p.data(), skia.as_slice(), "{p0:?} → {p1:?}");
+        }
+    }
+
     #[test]
     fn local_clip_bounds_invert_the_ctm() {
         let c = RasterClip::device(20, 10);
