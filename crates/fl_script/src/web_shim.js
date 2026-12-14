@@ -27,6 +27,7 @@ function installWebApis(api) {
     DOMTokenList, documentNode, windowEvents, reportError, scheduleCallback, setOpen, nowMs,
     // ErrorEvent 只有 dom_shim.js 一份：window.onerror 的五参数调用按它做 instanceof 判定。
     ErrorEvent,
+    devicePixelRatio,
   } = api;
 
   // ---------- 捕获内建 ----------
@@ -1015,7 +1016,8 @@ function installWebApis(api) {
   for (const name of ['screenX', 'screenY', 'screenLeft', 'screenTop']) {
     defineAccessor(global, name, () => 0, undefined);
   }
-  defineGlobal('devicePixelRatio', 1);
+  // 设备像素比取宿主给出的渲染设备像素比（Chromium：deviceScaleFactor × 页面缩放，参考端不缩放）。
+  defineGlobal('devicePixelRatio', devicePixelRatio);
   function windowScrollTo(x, y) {
     const a = scrollArgs(x, y, arguments.length);
     if (a.left === undefined && a.top === undefined) return;

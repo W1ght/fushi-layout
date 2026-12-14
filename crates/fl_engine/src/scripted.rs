@@ -250,12 +250,17 @@ pub(crate) struct Snapshot {
 /// 只有本模块（`fl-engine --scripts`，`validate_path` 把输入限定在仓库的词典语料里）走这里，
 /// 产品宿主（词典弹窗、阅读器）自己按 `ScriptConfig::default()` 构造会话，墙钟上限保持开启，
 /// 防止恶意脚本占住宿主；`fl_engine` 库本身不建脚本会话。
+///
+/// `device_pixel_ratio` 取渲染矩阵的设备像素比（参考端 `Emulation.setDeviceMetricsOverride` 的
+/// `deviceScaleFactor`），主框架与子框架相同（Chromium 的设备像素比属于整页）。
 fn snapshot_script_config(
     clock: SharedClock,
     scripting: bool,
     layout_provider: Option<Arc<dyn LayoutProvider>>,
+    device_pixel_ratio: f64,
 ) -> ScriptConfig {
     ScriptConfig {
+        device_pixel_ratio,
         script_sources: Some([("vendor/jquery-3.7.1.min.js".to_owned(), JQUERY.to_owned())].into()),
         clock: Some(clock),
         host_driven: true,
@@ -300,6 +305,8 @@ struct Page {
     /// 与主框架共用时钟、有会话的上下文（结算顺序按加入先后）。
     shared: Vec<usize>,
     clock: SharedClock,
+    /// 渲染矩阵的设备像素比（各框架的 `window.devicePixelRatio`）。
+    device_pixel_ratio: f64,
 }
 
 impl Page {
@@ -311,7 +318,7 @@ impl Page {
             Arc::new(EngineLayout::new(base_dir.clone(), opts.clone()));
         let session = ScriptSession::new(
             html,
-            snapshot_script_config(clock.clone(), true, Some(provider)),
+            snapshot_script_config(clock.clone(), true, Some(provider), opts.device_pixel_ratio),
         )?;
         let mut page = Self {
             contexts: vec![Context {
@@ -327,6 +334,7 @@ impl Page {
             }],
             shared: vec![0],
             clock,
+            device_pixel_ratio: opts.device_pixel_ratio,
         };
         page.load_context(0)?;
         page.settle()?;
@@ -463,7 +471,12 @@ impl Page {
         let session = self.contexts[parent].session.open_frame(
             element.handle,
             &source,
-            snapshot_script_config(clock.clone(), sandbox.scripts, None),
+            snapshot_script_config(
+                clock.clone(),
+                sandbox.scripts,
+                None,
+                self.device_pixel_ratio,
+            ),
             origin,
         )?;
         let index = self.contexts.len();
@@ -673,7 +686,7 @@ mod tests {
                 Some(Arc::new(EngineLayout::new(repo(), opts())) as Arc<dyn LayoutProvider>),
             ),
         ] {
-            let snap = snapshot_script_config(clock.clone(), scripting, provider);
+            let snap = snapshot_script_config(clock.clone(), scripting, provider, 2.0);
             assert!(!snap.enforce_call_time_limit);
             assert_eq!(snap.instruction_budget, product.instruction_budget);
             assert_eq!(snap.max_sync_layouts, product.max_sync_layouts);

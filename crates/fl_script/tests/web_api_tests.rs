@@ -797,3 +797,35 @@ fn template_inner_html_records_target_the_content_fragment() {
         "content:childList:true:false:2/1"
     );
 }
+
+#[test]
+fn device_pixel_ratio_comes_from_the_host() {
+    // 参考端用 `Emulation.setDeviceMetricsOverride { deviceScaleFactor: dpr }` 模拟矩阵的设备像素比，
+    // 提取前还守卫 `devicePixelRatio === dpr`（conformance/reference/extract.mjs 的 waitEmulatedMetrics），
+    // 所以 Chromium 里脚本读到的就是矩阵的 dpr（1 / 1.5 / 2 / 3）。
+    let read = |dpr: f64| {
+        let mut sess = ScriptSession::new(
+            "<html><body></body></html>",
+            ScriptConfig {
+                device_pixel_ratio: dpr,
+                ..ScriptConfig::default()
+            },
+        )
+        .unwrap();
+        eval(
+            &mut sess,
+            "String(window.devicePixelRatio) + ',' + typeof devicePixelRatio",
+        )
+    };
+    assert_eq!(
+        eval(&mut session("<html></html>"), "String(devicePixelRatio)"),
+        "1"
+    );
+    for (dpr, text) in [(1.0, "1"), (1.5, "1.5"), (2.0, "2"), (3.0, "3")] {
+        assert_eq!(read(dpr), format!("{text},number"));
+    }
+    // 宿主给出非法值时按 1。
+    for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(read(bad), "1,number");
+    }
+}

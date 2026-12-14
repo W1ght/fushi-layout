@@ -151,6 +151,8 @@ function installDom(global, native, options) {
   // 虚拟时钟起点（Date.now() 的初值）。performance.now()、event.timeStamp 与 requestAnimationFrame
   // 的时间戳按浏览器语义取「文档创建以来」的毫秒数，即虚拟时钟减去起点。
   const virtualEpoch = intrinsicNumber(options.virtualEpoch) || 0;
+  // 设备像素比（window.devicePixelRatio）：宿主按当前渲染的设备像素比给出，Rust 侧已保证是正的有限数。
+  const devicePixelRatio = intrinsicNumber(options.devicePixelRatio) || 1;
   function perfNow() {
     return native.now() - virtualEpoch;
   }
@@ -2566,6 +2568,7 @@ function installDom(global, native, options) {
     EventTarget, Node, Element, HTMLElement, Document, DocumentFragment, Text, Comment,
     DOMTokenList, documentNode, windowEvents, reportError, scheduleCallback, setOpen,
     nowMs: () => native.now(),
+    devicePixelRatio,
   });
 
   // ---------- 调用栈不暴露垫片函数 ----------

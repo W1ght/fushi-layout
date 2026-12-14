@@ -245,6 +245,10 @@ pub struct ScriptConfig {
     /// 原生代码，「改一次读一次」的循环每次都要整页重排；到上限后几何读取沿用最近一次布局并记一条
     /// 错误，结果仍然确定（与墙钟无关），墙钟预算也不会耗在反复重排上。
     pub max_sync_layouts: usize,
+    /// 设备像素比（`window.devicePixelRatio`），由宿主按当前渲染的设备像素比传入（对照里是矩阵的
+    /// `device_pixel_ratio`，即参考端 Chromium `Emulation.setDeviceMetricsOverride` 的
+    /// `deviceScaleFactor`）。非有限值或不是正数时按 1。
+    pub device_pixel_ratio: f64,
 }
 
 impl Default for ScriptConfig {
@@ -278,6 +282,7 @@ impl Default for ScriptConfig {
             scripting: true,
             layout_provider: None,
             max_sync_layouts: 64,
+            device_pixel_ratio: 1.0,
         }
     }
 }
@@ -2721,6 +2726,15 @@ fn install_shim<'js>(
     };
     options.set("documentHandle", document as f64)?;
     options.set("scripting", shared.state.borrow().config.scripting)?;
+    let dpr = shared.state.borrow().config.device_pixel_ratio;
+    options.set(
+        "devicePixelRatio",
+        if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        },
+    )?;
     let entry: Object = init.call((ctx.globals(), bridge, options))?;
     let get_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = entry.get(name)?;
