@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-traditional/text-align-justify">
+<title>Traditional Chinese (HK) text-justify and CJK inter-character justification</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-traditional); }
+p { margin: 0 0 8px; }
+.j { text-align: justify; width: 12.5em; }
+.ic { text-justify: inter-character; }
+.iw { text-justify: inter-word; }
+.none { text-justify: none; }
+.dist { text-justify: distribute; }
+.last { text-align-last: justify; }
+.as { text-autospace: normal; }
+.v { writing-mode: vertical-rl; height: 12.5em; text-align: justify; margin-bottom: 8px; }
+.tcy { text-combine-upright: all; }
+</style>
+</head>
+<body>
+<p class="j ">左右對齊的測試段落，只用全形漢字組成足夠長的句子，讓每一行都對齊到行尾。第二行也按同樣規則分配。</p>
+<p class="j ">中文裏夾雜 English words 時，空格與漢字之間都會分到額外的空間，這是 Mixed text 的例子。</p>
+<p class="j ic">左右對齊的測試段落，只用全形漢字組成足夠長的句子，讓每一行都對齊到行尾。第二行也按同樣規則分配。</p>
+<p class="j ic">中文裏夾雜 English words 時，空格與漢字之間都會分到額外的空間，這是 Mixed text 的例子。</p>
+<p class="j iw">左右對齊的測試段落，只用全形漢字組成足夠長的句子，讓每一行都對齊到行尾。第二行也按同樣規則分配。</p>
+<p class="j iw">中文裏夾雜 English words 時，空格與漢字之間都會分到額外的空間，這是 Mixed text 的例子。</p>
+<p class="j none">左右對齊的測試段落，只用全形漢字組成足夠長的句子，讓每一行都對齊到行尾。第二行也按同樣規則分配。</p>
+<p class="j none">中文裏夾雜 English words 時，空格與漢字之間都會分到額外的空間，這是 Mixed text 的例子。</p>
+<p class="j dist">左右對齊的測試段落，只用全形漢字組成足夠長的句子，讓每一行都對齊到行尾。第二行也按同樣規則分配。</p>
+<p class="j dist">中文裏夾雜 English words 時，空格與漢字之間都會分到額外的空間，這是 Mixed text 的例子。</p>
+<p class="j">漢字、標點與「引號」混排的行，同樣平均拉開字距使兩端整齊。</p>
+<p class="j last">漢字、標點與「引號」混排的行，同樣平均拉開字距使兩端整齊。</p>
+<p class="j as">中文裏夾雜 English words 時，空格與漢字之間都會分到額外的空間，這是 Mixed text 的例子。</p>
+<p class="j ic"><span class="iw">左右對齊的測試段落，只用</span>全形漢字組成足夠長的句子，讓每一行都對齊到行尾。第二行也按同樣規則分配。</p>
+<div class="v"><p>直排左右對齊時，把剩餘空間分配到字距中，使每列下端整齊。下一列同樣處理。</p></div>
+<div class="v ic"><p>中文裏夾雜 English words 時，空格與漢字之間都會分到額外的空間，這是 Mixed text 的例子。</p></div>
+<div class="v"><p>公元<span class="tcy">20</span>年的紀錄，第<span class="tcy">34</span>次會議用直排對齊。</p></div>
+</body>
+</html>

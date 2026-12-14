@@ -83,6 +83,16 @@ fn term(group: &str, depth: usize) -> Option<bool> {
         "writing-mode" => matches!(value, "horizontal-tb" | "vertical-rl"),
         "box-sizing" => matches!(value, "content-box" | "border-box"),
         "direction" => matches!(value, "rtl" | "ltr"),
+        // Chrome 158 已发布的 CJK 间距属性。`hanging-punctuation` 与 `text-spacing` 简写
+        // 在 Blink 仍是 test 状态的运行时开关，Chrome 不认，这里同样不认。
+        "text-spacing-trim" => {
+            matches!(value, "normal" | "space-all" | "space-first" | "trim-start")
+        }
+        "text-autospace" => matches!(value, "normal" | "no-autospace"),
+        "text-justify" => matches!(
+            value,
+            "auto" | "none" | "inter-word" | "inter-character" | "distribute"
+        ),
         _ => false,
     })
 }

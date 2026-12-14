@@ -85,13 +85,26 @@ features = [
   "tate-chu-yoko",       # 纵中横 text-combine-upright
   "emphasis-marks",      # 着重号 text-emphasis
   "font-fallback",
+  "line-edge-trim",      # text-spacing-trim 段首 / 折行行首 / 行末挤压（trim-start、space-first）
+  "text-autospace",      # 表意文字与西文字母、数字之间的自动间距
+  "text-align-justify",  # 两端对齐的字间扩展（text-justify）
 ]
 owners = []
 
 [scripts.han-simplified]
 name = "Han (Simplified Chinese)"
 tier = 0
-features = ["horizontal", "vertical", "ruby", "kinsoku", "punctuation-trim", "font-fallback"]
+features = [
+  "horizontal",
+  "vertical",
+  "ruby",
+  "kinsoku",
+  "punctuation-trim",
+  "font-fallback",
+  "line-edge-trim",
+  "text-autospace",
+  "text-align-justify",
+]
 owners = []
 
 [scripts.han-traditional]
@@ -104,6 +117,9 @@ features = [
   "ruby",
   "kinsoku",
   "font-fallback",
+  "line-edge-trim",
+  "text-autospace",
+  "text-align-justify",
 ]
 owners = []
 
