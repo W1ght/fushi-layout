@@ -4476,7 +4476,7 @@ impl<'a> LayoutContext<'a> {
         }
         // 图层不在本元素的裁剪图层内绘制，各自按包含块链重放裁剪。
         if clipped {
-            scene.commands.push(Command::Pop);
+            stacking::pop_clip(scene);
         }
         self.paint_layers(&layers[first_normal..], id, canvas, runs, scene, scale);
         if filter_layer.is_some() {
