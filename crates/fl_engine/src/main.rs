@@ -33,6 +33,7 @@ mod layers;
 mod line_start;
 mod painter;
 mod scripted;
+mod transform_raster;
 #[cfg(all(windows, feature = "windows-skia"))]
 mod skia_painter;
 

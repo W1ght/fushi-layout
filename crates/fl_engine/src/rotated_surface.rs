@@ -184,6 +184,20 @@ impl Affine {
 }
 
 impl Surface {
+    /// 命中区域：局部矩形 `(0, 0, w, h)` 与它到页面坐标的仿射（射影矩阵形式）。
+    pub(crate) fn hit_shape(&self) -> (Rect, crate::transform3d::Projective) {
+        let m = self.m;
+        (
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: self.w,
+                height: self.h,
+            },
+            [m.a, m.c, m.x, m.b, m.d, m.y, 0., 0., 1.],
+        )
+    }
+
     pub(crate) fn transform(&mut self, sx: f64, sy: f64, tx: f64, ty: f64) {
         let m = &mut self.m;
         m.a *= sx;
@@ -313,20 +327,44 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_surface_keeps_entire_previous_transform() {
+    fn boxes_with_content_rotate_through_the_general_matrix() {
+        use crate::transform3d::Matrix4;
         let initial = "transform:translate(3px, 5px)";
-        for tail in [
-            "rotate(10deg) translateX(31px)",
-            "scale(3) rotate(44deg)",
-            "rotate(12px) scale(2)",
+        let local = Rect {
+            x: 0.,
+            y: 0.,
+            width: 40.,
+            height: 20.,
+        };
+        for (tail, matrix) in [
+            (
+                "rotate(10deg) translateX(31px)",
+                Matrix4::rotation([0., 0., 1.], 10.).mul(&Matrix4::translation(31., 0., 0.)),
+            ),
+            (
+                "scale(3) rotate(44deg)",
+                Matrix4::scaling(3., 3., 1.).mul(&Matrix4::rotation([0., 0., 1.], 44.)),
+            ),
         ] {
             let css = format!("{initial};transform:{tail}");
             let rect = bounds(&css, "<span></span>");
-            assert_eq!(
-                (rect.x, rect.y, rect.width, rect.height),
-                (3., 5., 40., 20.)
-            );
+            let want = matrix.map_rect_bounds(local).unwrap();
+            // L1 转储按 LayoutUnit 记录，允许 1/64 px 的量化。
+            for (got, want) in [
+                (rect.x, want.x),
+                (rect.y, want.y),
+                (rect.width, want.width),
+                (rect.height, want.height),
+            ] {
+                assert!((got - want).abs() <= 1. / 64., "{tail}: {got} vs {want}");
+            }
         }
+        // 非法的旋转角使整条声明无效，沿用上一条合法声明。
+        let rect = bounds(&format!("{initial};transform:rotate(12px) scale(2)"), "<span></span>");
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (3., 5., 40., 20.)
+        );
         let rect = bounds("transform:rotate(25deg);transform:none", "");
         assert_eq!(
             (rect.x, rect.y, rect.width, rect.height),

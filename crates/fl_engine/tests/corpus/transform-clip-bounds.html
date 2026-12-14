@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>变换后的裁剪：overflow 裁剪在局部坐标随变换旋转，祖先裁剪作用于变换后的内容</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 30px; font-family: var(--fl-font-latin); font-size: 14px; }
+.row { height: 110px; }
+/* 1. 旋转的裁剪容器：裁剪区域是旋转后的内边距盒，溢出的子元素被沿斜边裁掉。 */
+.spin { width: 100px; height: 60px; overflow: hidden; border: 4px solid #555; transform: rotate(20deg); }
+.wide { width: 160px; height: 90px; background: #8ac; border-left: 12px solid #fff; }
+/* 2. 圆角裁剪随变换旋转。 */
+.round { width: 90px; height: 60px; border-radius: 18px; overflow: hidden; transform: skewX(-15deg); background: #fd8; }
+/* 3. 祖先的轴对齐裁剪作用在子元素变换之后。 */
+.window { width: 120px; height: 60px; overflow: hidden; border: 1px solid #333; }
+.swing { width: 100px; height: 40px; margin: 10px; background: #a5d; transform: rotate(35deg); }
+/* 4. 不可逆变换（scale(0)）不绘制，但仍保留几何记录。 */
+.zero { width: 60px; height: 30px; background: #000; transform: scale(0, 1) rotate(10deg); }
+/* 5. 透视裁剪：父元素裁剪，子元素向观察者倾斜。 */
+.view { width: 160px; height: 70px; overflow: hidden; perspective: 120px; }
+.lean { width: 140px; height: 50px; margin: 10px; background: #6c9; transform: rotateX(50deg); }
+</style>
+</head>
+<body>
+<div class="row"><div class="spin"><div class="wide">clipped stripes</div></div></div>
+<div class="row"><div class="round">rounded clip</div></div>
+<div class="row"><div class="window"><div class="swing">swinging</div></div></div>
+<div class="row"><div class="zero">gone</div></div>
+<div class="row"><div class="view"><div class="lean">leaning plane</div></div></div>
+</body>
+</html>

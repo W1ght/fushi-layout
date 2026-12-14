@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod column_layout;
 #[path = "transform_paint.rs"]
 mod transform_paint;
+#[path = "transform_layout.rs"]
+mod transform_layout;
 use transform_paint::BoxScale;
 
 #[path = "position_layout.rs"]
@@ -238,6 +240,8 @@ struct LayoutContext<'a> {
     marker_edges: BTreeMap<NodeId, (f64, f64)>,
     vector_images: BTreeMap<NodeId, String>,
     rotated: BTreeMap<NodeId, crate::rotated_surface::Surface>,
+    /// 一般变换（旋转、斜切、矩阵、3D、透视）元素的矩阵与绘制分组。
+    general: BTreeMap<NodeId, transform_layout::General>,
     split_inlines: BTreeSet<NodeId>,
     /// `inline-block` 原子盒的外边距盒尺寸（行内排版前测得）。
     atomic_boxes: BTreeMap<NodeId, AtomicBox>,
@@ -505,6 +509,7 @@ pub(crate) fn layout_scene(
         marker_edges: BTreeMap::new(),
         vector_images: BTreeMap::new(),
         rotated: BTreeMap::new(),
+        general: BTreeMap::new(),
         split_inlines: BTreeSet::new(),
         atomic_boxes: BTreeMap::new(),
         width_override: BTreeMap::new(),
@@ -580,6 +585,7 @@ pub(crate) fn layout_scene(
     ctx.vector_images = crate::inline_svg::layout(dom, styles, &mut ctx.box_rects);
     ctx.display_items.snap_line_origins();
     ctx.apply_visual_transforms(root_id);
+    ctx.prepare_general_paint(root_id);
     if root_wm == WritingMode::VerticalRl && doc_width > cfg.viewport_width {
         // 右侧为初始滚动位置。合成时，先求整数 CSS 滚动原点，再把滚动量
         // 对齐到设备像素。保留 L1 的视口坐标，只平移用于绘制的文字与装饰。
@@ -592,6 +598,8 @@ pub(crate) fn layout_scene(
     }
 
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, cfg.device_pixel_ratio, mode);
+    // 一般变换的 L1 几何在绘制之后才映射：绘制始终使用变换前的局部坐标。
+    let hit_map = ctx.map_general_geometry(root_id, &std::mem::take(&mut scene.paint_order));
     let display_list = DisplayList {
         width: doc_width,
         height: doc_height,
@@ -611,6 +619,7 @@ pub(crate) fn layout_scene(
         LayoutOutput {
             display_list,
             layout_dump,
+            hit_map,
         },
         scene,
     ))
@@ -1046,18 +1055,26 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let style = self.style(id).clone();
-        if style.transforms.is_empty() && style.rotated_surface.is_none() {
+        if style.transforms.is_empty()
+            && style.rotated_surface.is_none()
+            && !style.has_general_transform()
+        {
             return;
         }
         let Some(border_rect) = self.box_rects.get(&id).copied() else {
             return;
         };
-        if let Some(sequence) = style.rotated_surface.as_deref() {
+        // 旧的旋转矢量表面只描述 transform 列表与边框参照盒；独立属性等交给一般变换。
+        let surface_ok = !matches!(style.transform3d(), Some(t) if !t.surface_compatible());
+        if let Some(sequence) = style.rotated_surface.as_deref().filter(|_| surface_ok) {
             if let Some((bounds, surface)) = sequence.resolve(self.dom, id, &style, border_rect) {
                 self.box_rects.insert(id, bounds);
                 self.rotated.insert(id, surface);
                 return;
             }
+        }
+        if self.record_general_transform(id, &style, border_rect) {
+            return;
         }
         let mut sx: f64 = 1.0;
         let mut sy: f64 = 1.0;
@@ -1111,6 +1128,10 @@ impl<'a> LayoutContext<'a> {
         ty: f64,
         paint_delta: [f64; 2],
     ) {
+        // 一般变换子树保持局部坐标，外层仿射并进它的矩阵。
+        if self.fold_into_general(root, (sx, sy, tx, ty), paint_delta) {
+            return;
+        }
         self.display_items
             .transform(root, sx, sy, tx + paint_delta[0], ty + paint_delta[1]);
         let display = self.style(root).display;
@@ -3748,8 +3769,7 @@ impl<'a> LayoutContext<'a> {
                 Display::Block | Display::Flex | Display::ListItem
             ) && s.position == crate::style::Position::Static
                 && s.float == FloatSide::None
-                && s.transforms.is_empty()
-                && !self.rotated.contains_key(&child)
+                && !self.has_transform_group(child, s)
                 && s.color_filters.is_empty()
                 && s.opacity == 1.
                 && s.table.role == crate::style::TableRole::Other
@@ -3956,8 +3976,7 @@ impl<'a> LayoutContext<'a> {
         (positioned
             || style.opacity < 1.
             || !style.color_filters.is_empty()
-            || (!matches!(style.display, Display::Inline)
-                && (!style.transforms.is_empty() || self.rotated.contains_key(&id))))
+            || (!matches!(style.display, Display::Inline) && self.has_transform_group(id, style)))
         .then_some(0)
     }
 
@@ -3974,7 +3993,7 @@ impl<'a> LayoutContext<'a> {
             )
             || (s.z_index.is_some() && self.paint_level(id).is_some())
             || (!matches!(s.display, Display::Inline | Display::Contents)
-                && (!s.transforms.is_empty() || self.rotated.contains_key(&id)))
+                && self.has_transform_group(id, s))
     }
 
     fn collect_paint_layers(&self, root: NodeId, out: &mut Vec<(i32, NodeId)>) {
@@ -4033,6 +4052,8 @@ impl<'a> LayoutContext<'a> {
         let filter_start = scene.commands.len();
         let transformable = !matches!(style.display, Display::Inline | Display::Contents);
         if let Some(surface) = self.rotated.get(&id) {
+            // 命中区域由 map_general_geometry 取表面自身的旋转矩形。
+            scene.paint_order.push(id);
             surface.paint(scene, style);
             crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
             return;
@@ -4048,6 +4069,11 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let transformed = scale.active;
+        // 一般变换：整棵子树在局部坐标绘制，外面包一层 push_transform。
+        let group = match self.begin_general_group(id, scene) {
+            transform_layout::GroupState::Skip => return,
+            state => state,
+        };
         let scaled_widths = scale.widths(style.border_width);
         let translucent = style.opacity < 1.;
         if translucent {
@@ -4062,6 +4088,7 @@ impl<'a> LayoutContext<'a> {
             .get(&id)
             .or_else(|| self.box_rects.get(&id))
         {
+            scene.paint_order.push(id);
             if !background_done {
                 self.paint_box_surface(id, canvas, scene, scale, rect);
             }
@@ -4254,6 +4281,9 @@ impl<'a> LayoutContext<'a> {
             scene.commands.push(Command::Pop);
         }
         if translucent {
+            scene.commands.push(Command::Pop);
+        }
+        if matches!(group, transform_layout::GroupState::Pushed) {
             scene.commands.push(Command::Pop);
         }
         crate::style::svg_color::finish(scene, filter_start, &style.color_filters);

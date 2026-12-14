@@ -1,5 +1,5 @@
 //! 仅供对照使用的 CPU 绘制端。使用布局时持有的字体实例，不查询系统字体或再次整形。
-use crate::layers;
+use crate::{layers, transform_raster};
 use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
@@ -118,17 +118,6 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     if frame.schema != SCHEMA {
         return Err("未知绘制协议".into());
     }
-    let dpr = frame.dpr;
-    let w = (frame.viewport[0] * dpr).round() as u32;
-    let h = (frame.viewport[1] * dpr).round() as u32;
-    let pixels = u64::from(w) * u64::from(h);
-    if w == 0 || h == 0 || pixels > 64 * 1024 * 1024 {
-        return Err(format!("不可分配的画布尺寸 {w}×{h}"));
-    }
-    let blank = || Pixmap::new(w, h).ok_or("创建画布失败");
-    let mut surface = blank()?;
-    surface.fill(Color::WHITE);
-    let mut stack: Vec<(Pixmap, f64, Option<&Clip>)> = Vec::new();
     let faces = frame
         .fonts
         .iter()
@@ -139,12 +128,53 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 .ok_or_else(|| format!("字体摘要或索引不符 {}", key.family))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let target = transform_raster::Target {
+        images: &frame.images,
+        faces: &faces,
+        viewport: frame.viewport,
+        dpr: frame.dpr,
+    };
+    render(&frame.commands, &target, Some(Color::WHITE))
+}
+
+/// 在一张画布上执行一段命令。顶层帧用白底；`push_transform` 分组在透明画布上按局部坐标绘制。
+pub(crate) fn render(
+    commands: &[Command],
+    target: &transform_raster::Target<'_>,
+    background: Option<Color>,
+) -> Result<Pixmap, String> {
+    let dpr = target.dpr;
+    let w = (target.viewport[0] * dpr).round() as u32;
+    let h = (target.viewport[1] * dpr).round() as u32;
+    let pixels = u64::from(w) * u64::from(h);
+    if w == 0 || h == 0 || pixels > 64 * 1024 * 1024 {
+        return Err(format!("不可分配的画布尺寸 {w}×{h}"));
+    }
+    let blank = || Pixmap::new(w, h).ok_or("创建画布失败");
+    let mut surface = blank()?;
+    if let Some(color) = background {
+        surface.fill(color);
+    }
+    let mut stack: Vec<(Pixmap, f64, Option<&Clip>)> = Vec::new();
+    let faces = target.faces;
     let mut consumed = None;
-    for (index, item) in frame.commands.iter().enumerate() {
-        if consumed == Some(index) {
+    let mut skip_to = 0;
+    for (index, item) in commands.iter().enumerate() {
+        if consumed == Some(index) || index < skip_to {
             continue;
         }
         match item {
+            Command::PushTransform { matrix } => {
+                // 整组在局部坐标单独栅格化，再按射影矩阵重采样到当前画布。
+                let end = transform_raster::group_end(commands, index)?;
+                transform_raster::composite_group(
+                    &mut surface,
+                    &commands[index + 1..end],
+                    matrix,
+                    target,
+                )?;
+                skip_to = end + 1;
+            }
             Command::Push { opacity, clip } => {
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
@@ -178,7 +208,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 if widths.is_none() && *radii == [[0.; 2]; 4] {
                     // 相邻不透明矩形完全覆盖时，底色不应从半像素边缘透出。
                     // 同盒的底色和不透明边框只算一次像素面积，防止外沿二次混色。
-                    if let Some((next, stroke, ink)) = next_cover(&frame.commands[index + 1..], r) {
+                    if let Some((next, stroke, ink)) = next_cover(&commands[index + 1..], r) {
                         if stroke.is_none() {
                             continue;
                         }
@@ -208,7 +238,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     ((r.y + r.height) * dpr - f64::from(y)).round() as u32,
                 );
                 if iw > 0 && ih > 0 {
-                    let src = frame.images.get(*resource).ok_or("图片索引越界")?;
+                    let src = target.images.get(*resource).ok_or("图片索引越界")?;
                     let image = Image::from_data_url(src)?;
                     if let Some(bitmap) = image.native_png(iw, ih) {
                         image_at(&mut surface, bitmap, x, y);

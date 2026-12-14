@@ -446,6 +446,24 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     canvas.save_layer_alpha_f(None, opacity.clamp(0., 1.) as f32);
                 }
             }
+            Command::PushTransform { matrix: m } => {
+                // 命令坐标是 CSS px、绘制时乘 DPR，所以设备矩阵为 S(dpr)·M·S(1/dpr)。
+                // Skia 原生支持射影矩阵，透视分组直接在变换下绘制。
+                saves.push(canvas.save());
+                let d = dpr as f32;
+                let k = |v: f64| v as f32;
+                canvas.concat(&Matrix::new_all(
+                    k(m[0]),
+                    k(m[1]),
+                    k(m[2]) * d,
+                    k(m[3]),
+                    k(m[4]),
+                    k(m[5]) * d,
+                    k(m[6]) / d,
+                    k(m[7]) / d,
+                    k(m[8]),
+                ));
+            }
             Command::Pop => {
                 canvas.restore_to_count(saves.pop().ok_or("图层栈下溢")?);
             }
