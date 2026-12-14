@@ -11,9 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "table_hints.rs"]
+mod table_hints;
 #[path = "table_style.rs"]
 mod table_style;
-pub use table_style::{Role as TableRole, TableStyle};
+pub(crate) use table_style::anonymous_box as anonymous_table_box;
+pub use table_style::{BorderKind, CellAlign, Role as TableRole, TableStyle};
 #[path = "button.rs"]
 mod button;
 #[path = "clip_path.rs"]
@@ -24,10 +27,13 @@ mod columns;
 mod counters;
 #[path = "effects.rs"]
 mod effects;
+#[path = "flex_style.rs"]
+pub(crate) mod flex_style;
 #[path = "fx_style.rs"]
 pub(crate) mod fx_style;
 #[path = "gradient.rs"]
 pub(crate) mod gradient;
+pub use flex_style::AlignContent;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
 #[path = "list_ordinal.rs"]
@@ -42,8 +48,13 @@ pub(crate) mod overflow_style;
 mod position_style;
 #[path = "quirks.rs"]
 mod quirks;
+#[path = "quirks_sheet.rs"]
+mod quirks_sheet;
 #[path = "quotes.rs"]
 pub(crate) mod quotes;
+#[path = "visibility.rs"]
+mod visibility;
+pub use visibility::Visibility;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
 #[path = "stacking_style.rs"]
@@ -246,22 +257,31 @@ pub enum FlexDirection {
     ColumnReverse,
 }
 
-/// CSS Flexbox `justify-content`（基础子集）。
+/// CSS Flexbox `justify-content`。`normal` / `stretch` 解析为 `FlexStart`；
+/// `Start / End / Left / Right` 按容器书写方向解析，不随 `*-reverse` 翻转。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JustifyContent {
     FlexStart,
     FlexEnd,
+    Start,
+    End,
+    Left,
+    Right,
     Center,
     SpaceBetween,
     SpaceAround,
     SpaceEvenly,
 }
 
-/// CSS Flexbox `align-items` / `align-self`（基础子集；`Auto` 只用于 `align-self`）。
+/// CSS Flexbox `align-items` / `align-self`（`Auto` 只用于 `align-self`）。
+/// `FlexStart / FlexEnd` 随 `wrap-reverse` 互换，`Start / End` 不随之互换。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlignItems {
     Auto,
     Baseline,
+    LastBaseline,
+    Start,
+    End,
     Stretch,
     FlexStart,
     FlexEnd,
@@ -460,6 +480,8 @@ pub struct ComputedStyle {
     /// 物理上、右、下、左，None 表示 auto。
     pub inset: [Option<LengthPercentage>; 4],
     pub table: TableStyle,
+    /// `visibility`（继承），见 visibility.rs。
+    pub visibility: Visibility,
     pub box_sizing: BoxSizing,
     pub(crate) object_fit_contain: bool,
     pub list_style_type: ListStyleType,
@@ -579,6 +601,8 @@ pub struct ComputedStyle {
     pub flex_shrink: f64,
     pub flex_basis: LengthOrAuto,
     pub order: i32,
+    /// 弹性布局扩展计算值（wrap-reverse、align-content、last baseline、flex-basis: content 等）。
+    pub(crate) flex_ext: flex_style::FlexExt,
     pub opacity: f64,
     pub(crate) shadows: Vec<shadow::Shadow>,
     /// 继承属性 `text-shadow` 的计算值。
@@ -619,6 +643,7 @@ impl ComputedStyle {
             z_index: None,
             inset: [const { None }; 4],
             table: TableStyle::default(),
+            visibility: Visibility::Visible,
             box_sizing: BoxSizing::ContentBox,
             object_fit_contain: false,
             list_style_type: ListStyleType::Disc,
@@ -722,6 +747,7 @@ impl ComputedStyle {
             flex_shrink: 1.0,
             flex_basis: LengthOrAuto::Auto,
             order: 0,
+            flex_ext: flex_style::FlexExt::default(),
             opacity: 1.0,
             shadows: Vec::new(),
             text_shadows: Vec::new(),
@@ -762,6 +788,7 @@ impl ComputedStyle {
             z_index: None,
             inset: [const { None }; 4],
             table: parent.table.inherited(),
+            visibility: parent.visibility,
             box_sizing: BoxSizing::ContentBox,
             object_fit_contain: false,
             list_style_type: parent.list_style_type.clone(),
@@ -865,6 +892,7 @@ impl ComputedStyle {
             flex_shrink: 1.0,
             flex_basis: LengthOrAuto::Auto,
             order: 0,
+            flex_ext: flex_style::FlexExt::default(),
             opacity: 1.0,
             shadows: Vec::new(),
             text_shadows: parent.text_shadows.clone(),
@@ -1421,6 +1449,15 @@ impl StyleEngine {
                 d.value.as_str(),
             ));
         }
+        // HTML §15.3.8 表格呈现提示：作者来源、特异性零、排在所有作者声明之前。
+        let table_hints = if pseudo.is_none() {
+            table_hints::hints(dom, id)
+        } else {
+            Vec::new()
+        };
+        for (di, (key, value)) in table_hints.iter().enumerate() {
+            decl_stream.push(((1, 0, (0, 0, 0), 0, di), *key, value.as_str()));
+        }
         if self.quirks && pseudo.is_none() {
             let (start, end) = quirks::margins(dom, id);
             // 排在 UA 普通声明末尾，优先级低于所有作者层，包括同值的显式 1em。
@@ -1430,6 +1467,12 @@ impl StyleEngine {
             }
             if end {
                 decl_stream.push((key, "margin-block-end", "0"));
+            }
+            // quirks.css 追加在 html.css 之后：UA 普通声明，顺序在全部 html.css 规则之后。
+            for (di, (specificity, rule, k, v)) in
+                quirks_sheet::declarations(dom, id).into_iter().enumerate()
+            {
+                decl_stream.push(((0, UNLAYERED, specificity, usize::MAX / 2 + rule, di), k, v));
             }
         }
         decl_stream.sort_by_key(|&(key, _, _)| key);
@@ -1867,13 +1910,15 @@ ol { list-style-type: decimal; }
 li { display: list-item; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }
-table { display: table; border-spacing: 2px; box-sizing: border-box; }
+table { display: table; border-spacing: 2px; box-sizing: border-box; border-color: gray; }
 caption { display: table-caption; text-align: center; }
-thead { display: table-header-group; }
-tbody { display: table-row-group; }
-tfoot { display: table-footer-group; }
-tr { display: table-row; }
-td, th { display: table-cell; padding: 1px; }
+thead { display: table-header-group; vertical-align: middle; border-color: inherit; }
+tbody { display: table-row-group; vertical-align: middle; border-color: inherit; }
+tfoot { display: table-footer-group; vertical-align: middle; border-color: inherit; }
+tr { display: table-row; vertical-align: inherit; border-color: inherit; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px; }
 th { font-weight: 700; text-align: center; }
 details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
@@ -1981,6 +2026,7 @@ fn apply_declaration(
 ) -> bool {
     let val = value.trim();
     table_style::apply(style, parent, key, val, ctx)
+        || visibility::apply(style, parent, key, val)
         || apply_display_declaration(style, parent, key, val)
         || crate::font_features::apply(&mut style.font_variant, &parent.font_variant, key, val)
         || apply_writing_and_font_declaration(style, parent, key, val, ctx)
@@ -1997,6 +2043,7 @@ fn apply_declaration(
         || quotes::apply(style, parent, key, val)
         || columns::apply(style, parent, key, val, ctx)
         || hyphenate_style::apply(style, parent, key, val)
+        || flex_style::apply(style, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
         || svg_style::apply(style, parent, key, val, ctx)
@@ -3152,8 +3199,9 @@ fn apply_flex_declaration(
             }
         }
         "row-gap" => {
-            if let Some(px) = eval_length_px(val, ctx) {
-                style.row_gap = px.max(0.0);
+            if let Some(g) = flex_style::parse_row_gap(val, ctx) {
+                style.row_gap = g.as_ref().map_or(0., |g| g.resolve(None).max(0.));
+                style.flex_ext.row_gap = g;
             }
         }
         "flex-direction" => {
@@ -3164,47 +3212,6 @@ fn apply_flex_declaration(
                 "column-reverse" => FlexDirection::ColumnReverse,
                 _ => style.flex_direction,
             };
-        }
-        "flex-wrap" => match val.to_ascii_lowercase().as_str() {
-            "nowrap" => style.flex_wrap = false,
-            "wrap" => style.flex_wrap = true,
-            _ => {}
-        },
-        "flex-flow" => {
-            for tok in split_top_level_ws(val) {
-                match tok.to_ascii_lowercase().as_str() {
-                    "row" => style.flex_direction = FlexDirection::Row,
-                    "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
-                    "column" => style.flex_direction = FlexDirection::Column,
-                    "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
-                    "nowrap" => style.flex_wrap = false,
-                    "wrap" => style.flex_wrap = true,
-                    _ => {}
-                }
-            }
-        }
-        "justify-content" => {
-            style.justify_content = match val.to_ascii_lowercase().as_str() {
-                "flex-start" | "start" | "normal" | "left" => JustifyContent::FlexStart,
-                "flex-end" | "end" | "right" => JustifyContent::FlexEnd,
-                "center" => JustifyContent::Center,
-                "space-between" => JustifyContent::SpaceBetween,
-                "space-around" => JustifyContent::SpaceAround,
-                "space-evenly" => JustifyContent::SpaceEvenly,
-                _ => style.justify_content,
-            };
-        }
-        "align-items" => {
-            if let Some(a) = parse_align(val) {
-                if a != AlignItems::Auto {
-                    style.align_items = a;
-                }
-            }
-        }
-        "align-self" => {
-            if let Some(a) = parse_align(val) {
-                style.align_self = a;
-            }
         }
         "flex-grow" => {
             if let Ok(n) = val.parse::<f64>() {
@@ -3217,52 +3224,6 @@ fn apply_flex_declaration(
             if let Ok(n) = val.parse::<f64>() {
                 if n.is_finite() && n >= 0.0 {
                     style.flex_shrink = n;
-                }
-            }
-        }
-        "flex-basis" => {
-            if let Some(l) = parse_length_or_auto(val, ctx) {
-                style.flex_basis = l;
-            }
-        }
-        "flex" => {
-            // CSS Flexbox §7.1.1：`none` = 0 0 auto，`auto` = 1 1 auto，
-            // 单个数字 = <n> 1 0%，其余按 <grow> <shrink>? <basis>? 解析。
-            let lower = val.to_ascii_lowercase();
-            match lower.as_str() {
-                "none" => {
-                    style.flex_grow = 0.0;
-                    style.flex_shrink = 0.0;
-                    style.flex_basis = LengthOrAuto::Auto;
-                }
-                "auto" => {
-                    style.flex_grow = 1.0;
-                    style.flex_shrink = 1.0;
-                    style.flex_basis = LengthOrAuto::Auto;
-                }
-                "initial" => {
-                    style.flex_grow = 0.0;
-                    style.flex_shrink = 1.0;
-                    style.flex_basis = LengthOrAuto::Auto;
-                }
-                _ => {
-                    let mut nums: Vec<f64> = Vec::new();
-                    let mut basis: Option<LengthOrAuto> = None;
-                    for tok in split_top_level_ws(&lower) {
-                        match tok.parse::<f64>() {
-                            Ok(n) if nums.len() < 2 && basis.is_none() => nums.push(n),
-                            _ => basis = parse_length_or_auto(tok, ctx),
-                        }
-                    }
-                    if let Some(&g) = nums.first() {
-                        style.flex_grow = g;
-                        style.flex_shrink = nums.get(1).copied().unwrap_or(1.0);
-                        style.flex_basis = basis.unwrap_or(LengthOrAuto::Percent(0.0));
-                    } else if let Some(b) = basis {
-                        style.flex_grow = 1.0;
-                        style.flex_shrink = 1.0;
-                        style.flex_basis = b;
-                    }
                 }
             }
         }
@@ -3669,18 +3630,6 @@ fn parse_list_style_position(val: &str) -> Option<ListStylePosition> {
     }
 }
 
-fn parse_align(val: &str) -> Option<AlignItems> {
-    match val.to_ascii_lowercase().as_str() {
-        "auto" => Some(AlignItems::Auto),
-        "stretch" | "normal" => Some(AlignItems::Stretch),
-        "flex-start" | "start" | "self-start" => Some(AlignItems::FlexStart),
-        "flex-end" | "end" | "self-end" => Some(AlignItems::FlexEnd),
-        "center" => Some(AlignItems::Center),
-        "baseline" | "first baseline" => Some(AlignItems::Baseline),
-        _ => None,
-    }
-}
-
 /// 解析 `text-wrap-style` 关键字（Blink `css_properties.json5`：auto / balance / pretty / stable）。
 fn parse_text_wrap_style(val: &str) -> Option<TextWrapStyle> {
     match val {
@@ -3746,6 +3695,12 @@ fn legacy_font_size(raw: &str) -> Option<f64> {
 
 fn parse_font_size(raw: &str, parent_fs: f64, ctx: LengthContext) -> Option<f64> {
     let val = raw.trim();
+    // 绝对尺寸关键字 `medium` 即默认字号（Blink `FontSizeFunctions::FontSizeForKeyword`，
+    // 默认设置 16px）。quirks.css 的 `table { font-size: medium }` 依赖它。
+    // 注意：Blink 对通用族恰为 monospace 的字体取 13px，本引擎尚未区分。
+    if val.eq_ignore_ascii_case("medium") {
+        return Some(16.0);
+    }
     if val.eq_ignore_ascii_case("smaller") {
         return Some(parent_fs / 1.2);
     }

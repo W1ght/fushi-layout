@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>flex-flow: column wrap 的分行、拉伸、align-content 与内在宽度（CSS Flexbox 1 §9.3 / §9.4 / §9.9）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.box { display: flex; flex-flow: column wrap; height: 100px; width: 260px; border: 1px solid; margin-bottom: 6px; column-gap: 8px; row-gap: 3px; }
+.box > div { border: 1px solid; height: 26px; }
+.box > .w { width: 90px; }
+.ac-start { align-content: flex-start; } .ac-center { align-content: center; } .ac-sb { align-content: space-between; } .ac-end { align-content: flex-end; }
+.ai-center { align-items: center; } .ai-end { align-items: flex-end; }
+.maxh { height: auto; max-height: 70px; }
+.grow > div { flex-grow: 1; }
+.wr { flex-wrap: wrap-reverse; }
+.rev { flex-direction: column-reverse; }
+.rtl { direction: rtl; }
+.shrink { display: inline-block; vertical-align: top; border: 1px dashed; margin-bottom: 6px; }
+.shrink .box { width: auto; }
+.minh { height: auto; min-height: 90px; }
+</style>
+</head>
+<body>
+<div class="box"><div>alpha</div><div class="w">beta</div><div>gamma</div><div>delta</div><div>epsilon</div></div>
+<div class="box ac-start"><div>alpha</div><div class="w">beta</div><div>gamma</div><div>delta</div><div>epsilon</div></div>
+<div class="box ac-center ai-center"><div>alpha</div><div class="w">beta</div><div>gamma</div><div>delta</div><div>epsilon</div></div>
+<div class="box ac-sb ai-end"><div>alpha</div><div class="w">beta</div><div>gamma</div><div>delta</div><div>epsilon</div></div>
+<div class="box maxh ac-start"><div>alpha</div><div class="w">beta</div><div>gamma</div><div>delta</div></div>
+<div class="box grow ac-start"><div>alpha</div><div>beta</div><div>gamma</div><div>delta</div><div>epsilon</div></div>
+<div class="box wr ac-start"><div>alpha</div><div class="w">beta</div><div>gamma</div><div>delta</div></div>
+<div class="box rev ac-end"><div>alpha</div><div class="w">beta</div><div>gamma</div><div>delta</div></div>
+<div class="box rtl ac-start"><div>alpha</div><div class="w">beta</div><div>gamma</div><div>delta</div></div>
+<div class="box minh"><div>alpha</div><div>beta</div></div>
+<div class="shrink"><div class="box ac-start"><div>alpha</div><div class="w">beta</div><div>gamma</div><div>delta</div><div>epsilon</div></div></div>
+</body>
+</html>

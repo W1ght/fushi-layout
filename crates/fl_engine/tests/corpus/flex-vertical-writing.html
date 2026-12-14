@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>竖排书写模式中的弹性容器：row 主轴沿行内（纵向）、column 主轴沿块轴（CSS Flexbox 1 §2 / CSS Writing Modes 4）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; }
+.v { writing-mode: vertical-rl; height: 220px; border: 1px solid; margin-bottom: 8px; display: flex; }
+.v > div { border: 1px solid; }
+.lr { writing-mode: vertical-lr; }
+.g1 { flex-grow: 1; }
+.col { flex-direction: column; }
+.wrap { flex-wrap: wrap; } .wrap > div { height: 90px; }
+.jc { justify-content: center; } .jsb { justify-content: space-between; }
+.ac { align-items: center; } .ae { align-items: flex-end; }
+.gap { gap: 6px 10px; }
+.rev { flex-direction: row-reverse; }
+.fixed-w { width: 120px; }
+.ml { margin-top: auto; }
+</style>
+</head>
+<body>
+<div class="v"><div>春の雨</div><div class="g1">伸びる項目</div><div>終わり</div></div>
+<div class="v jc ac"><div>中央</div><div>揃え<br>二行目</div></div>
+<div class="v rev"><div>一番</div><div>二番</div><div>三番</div></div>
+<div class="v wrap gap"><div>山の上</div><div>川の流れ</div><div>海の色</div><div>空の青さ</div></div>
+<div class="v col fixed-w"><div>列方向</div><div class="g1">伸長</div></div>
+<div class="v col ae"><div>右から</div><div>終点寄せ</div></div>
+<div class="v lr jsb"><div>左から右</div><div>両端揃え</div></div>
+<div class="v"><div>先頭</div><div class="ml">自動余白</div></div>
+<div class="v">匿名の文字列<div>要素</div></div>
+</body>
+</html>

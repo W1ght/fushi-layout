@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>行高分配：跨行单元格与表格多余高度（Blink DistributeExcessBlockSizeToRows / DistributeTableBlockSizeToSections）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 10px; border-spacing: 2px; }
+td { border: 1px solid #333; padding: 0 2px; vertical-align: top; }
+.tall { height: 90px; }
+</style>
+</head>
+<body>
+<!-- 跨行单元格优先分给区间内另起跨行单元格的行。 -->
+<table>
+  <tr><td rowspan="3" style="height: 120px">long</td><td>one</td><td rowspan="1">p</td></tr>
+  <tr><td>two</td><td rowspan="2">q</td></tr>
+  <tr><td>three</td></tr>
+</table>
+<!-- 全为空行的跨行：多余量全给最后一个空行。 -->
+<table>
+  <tr><td rowspan="2" style="height: 60px">tall</td></tr>
+  <tr></tr>
+</table>
+<!-- 受约束行与不受约束行：只有不受约束的非空行增长。 -->
+<table>
+  <tr style="height: 24px"><td rowspan="2" style="height: 100px">x</td><td>fixed row</td></tr>
+  <tr><td>free row</td></tr>
+</table>
+<!-- 被包含的跨行单元格先分配。 -->
+<table>
+  <tr><td rowspan="3" style="height: 150px">outer</td><td rowspan="2" style="height: 80px">inner</td><td>a</td></tr>
+  <tr><td>b</td></tr>
+  <tr><td>c</td><td>d</td></tr>
+</table>
+<!-- 表格高度优先分给 tbody，不分给 thead / tfoot。 -->
+<table class="tall">
+  <thead><tr><td>head</td></tr></thead>
+  <tbody><tr><td>body one</td></tr><tr><td>body two two</td></tr></tbody>
+  <tfoot><tr><td>foot</td></tr></tfoot>
+</table>
+<!-- 百分比行先长到百分比尺寸，其余给不受约束的行。 -->
+<table class="tall">
+  <tr style="height: 50%"><td>half</td></tr>
+  <tr><td>rest</td></tr>
+</table>
+<!-- 行组固定高度分给组内行。 -->
+<table>
+  <tbody style="height: 70px"><tr><td>g1</td></tr><tr><td>g2</td></tr></tbody>
+  <tbody><tr><td>plain</td></tr></tbody>
+</table>
+<!-- 只有表头时，表格高度分给表头所在的行组。 -->
+<table class="tall">
+  <thead><tr><td>only head</td></tr></thead>
+</table>
+</body>
+</html>

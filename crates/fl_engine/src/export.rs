@@ -166,6 +166,7 @@ mod tests {
             viewport_height: 640.0,
             device_pixel_ratio: 2.0,
             scrollbar_theme: Default::default(),
+            mode: crate::document_mode::DocumentMode::NoQuirks,
         };
         let exported = dump(&cfg, tree);
         let parsed = LayoutDump::from_json(&exported.to_json()).unwrap();
@@ -231,6 +232,7 @@ mod tests {
             viewport_height: 640.0,
             device_pixel_ratio: 2.0,
             scrollbar_theme: Default::default(),
+            mode: crate::document_mode::DocumentMode::NoQuirks,
         };
         let exported = dump(&cfg, tree);
         let json = exported.to_json();

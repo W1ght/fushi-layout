@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>table-layout: fixed：首行与 col 决定列宽，内容不参与（CSS Tables 3 §3.9.4）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { table-layout: fixed; margin-bottom: 10px; border-spacing: 3px; }
+td { border: 1px solid #333; padding: 1px; overflow: hidden; }
+.t1 { width: 300px; }
+.t2 { width: 50%; }
+.t3 { width: 100px; }
+</style>
+</head>
+<body>
+<table class="t1">
+  <col style="width: 40px"><col><col style="width: 25%">
+  <tr><td>id</td><td>gloss expands</td><td>tag</td></tr>
+  <tr><td>a very long word that does not affect widths</td><td>b</td><td>c</td></tr>
+</table>
+<table class="t2">
+  <tr><td style="width: 80px">first row</td><td>auto</td><td>auto</td></tr>
+  <tr><td style="width: 10px">ignored</td><td>x</td><td>y</td></tr>
+</table>
+<table class="t3">
+  <tr><td style="width: 70px">wider</td><td style="width: 70px">than the table</td></tr>
+</table>
+<table class="t1">
+  <tr><td colspan="2" style="width: 120px">span</td><td>rest</td></tr>
+  <tr><td>a</td><td>b</td><td>c</td></tr>
+</table>
+</body>
+</html>

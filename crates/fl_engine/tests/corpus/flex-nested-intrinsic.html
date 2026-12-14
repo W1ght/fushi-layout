@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>嵌套弹性容器的内在尺寸（Blink ComputeMinMaxSizeOfRowContainer：固定基准且不能伸缩的项目贡献假设主尺寸）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.shrink { display: inline-block; vertical-align: top; border: 1px dashed; margin: 0 6px 6px 0; }
+.float { float: left; border: 1px dashed; margin: 0 6px 6px 0; }
+.clear { clear: both; }
+.row { display: flex; } .row > * { border: 1px solid; }
+.none { flex: none; width: 50px; } .basis { flex: 0 0 60px; } .grow-basis { flex: 1 0 30px; } .shrink-basis { flex: 0 1 120px; }
+.wrap { flex-wrap: wrap; gap: 4px; }
+.inner { display: flex; gap: 3px; } .inner > span { border: 1px solid; }
+.col { display: flex; flex-direction: column; }
+</style>
+</head>
+<body>
+<div class="shrink"><div class="row"><div class="none">fixed width text</div><div>free</div></div></div>
+<div class="shrink"><div class="row"><div class="basis">longer than basis</div><div>x</div></div></div>
+<div class="shrink"><div class="row"><div class="grow-basis">tiny</div><div class="shrink-basis">a few words here</div></div></div>
+<div class="shrink"><div class="row wrap"><div>wrapping</div><div>items</div><div>stay</div></div></div>
+<div class="float"><div class="row"><div class="inner"><span>nested</span><span>flex</span></div><div>sibling</div></div></div>
+<div class="float"><div class="col"><div class="inner"><span>column</span><span>parent</span></div><div>below</div></div></div>
+<div class="clear"></div>
+<table border="1"><tr><td><div class="row"><div class="basis">cell basis</div><div class="inner"><span>a</span><span>b</span></div></div></td><td>next</td></tr></table>
+</body>
+</html>

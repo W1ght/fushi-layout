@@ -1,0 +1,23 @@
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>替换元素 min / max-height 的百分比 quirk：按可用块尺寸解析（quirks）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+img { display: block; }
+.tall { height: 50%; }
+.cap { max-height: 10%; }
+.floor { min-height: 20%; }
+.wrap { width: 300px; }
+</style>
+</head>
+<body>
+<!-- body 的直接子图片：可用块尺寸是 body 的默认高度，max-height 生效。 -->
+<img class="tall cap" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>">
+<!-- auto 高度块里的图片：height 百分比经 quirk 穿透，min / max 百分比不穿透。 -->
+<div class="wrap"><img class="tall cap" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23369'/></svg>"></div>
+<div class="wrap"><img class="floor" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23593'/></svg>"></div>
+<img class="floor" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23963'/></svg>">
+</body>
+</html>

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>first / last baseline 对齐与弹性容器的首末基线（CSS Flexbox 1 §8.3 / §8.5、CSS Box Alignment 3 §9）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 1.2; }
+.row { display: flex; width: 300px; border: 1px solid; margin-bottom: 6px; }
+.row > div { border: 1px solid; }
+.big { font-size: 26px; } .pad { padding-top: 7px; } .mb { margin-bottom: 9px; }
+.fb { align-items: baseline; } .lb { align-items: last baseline; }
+.mix > :nth-child(odd) { align-self: last baseline; } .mix > :nth-child(even) { align-self: first baseline; }
+.wrap { flex-wrap: wrap; width: 160px; } .wrap > div { width: 70px; }
+.wr { flex-wrap: wrap-reverse; width: 160px; } .wr > div { width: 70px; }
+.col { display: flex; flex-direction: column; width: 200px; align-items: baseline; border: 1px solid; margin-bottom: 6px; }
+.col > div { border: 1px solid; }
+.col.rtl { direction: rtl; }
+.ib { display: inline-flex; flex-direction: column; border: 1px solid; vertical-align: baseline; }
+.ib.r { flex-direction: column-reverse; }
+.empty { display: inline-flex; width: 30px; height: 20px; border: 1px solid; }
+</style>
+</head>
+<body>
+<div class="row fb"><div>small</div><div class="big">Large</div><div class="pad">padded</div><div class="mb">two<br>lines</div></div>
+<div class="row lb"><div>small</div><div class="big">Large</div><div class="pad">padded</div><div class="mb">two<br>lines</div></div>
+<div class="row mix"><div>one<br>two</div><div class="big">Big</div><div class="pad">three<br>four</div><div>five</div></div>
+<div class="row fb wrap"><div>north</div><div class="big">East</div><div class="pad">south</div><div>west<br>wind</div></div>
+<div class="row lb wrap"><div>north</div><div class="big">East</div><div class="pad">south</div><div>west<br>wind</div></div>
+<div class="row fb wr"><div>north</div><div class="big">East</div><div class="pad">south</div><div>west<br>wind</div></div>
+<div class="row lb wr"><div>north</div><div class="big">East</div><div class="pad">south</div><div>west<br>wind</div></div>
+<div class="col"><div>narrow</div><div style="margin-left:12px">indented</div></div>
+<div class="col rtl"><div>narrow</div><div style="margin-right:12px">wider item</div></div>
+<p>Text <span class="ib"><span>top</span><span class="big">mid</span><span>end</span></span> after.</p>
+<p>Text <span class="ib r"><span>top</span><span class="big">mid</span><span>end</span></span> after.</p>
+<p>Text <span class="empty"></span> after.</p>
+</body>
+</html>

@@ -33,11 +33,27 @@ L2（CPU 绘制对照）与两两覆盖全矩阵尚未达标，不在本里程�
 ## 流水线
 
 ```
-HTML 解析 → 样式（级联 / 计算值）→ 盒树 → 布局（块 / 行内 / 弹性 / 表格子集）
+HTML 解析 → 样式（级联 / 计算值）→ 盒树 → 布局（块 / 行内 / 弹性 / 表格）
                                           ↘ 文本：切分（ICU4X：字素 / 词 / 断行 / bidi）
                                                   → 整形（HarfBuzz 系）→ 断行 → 行内排版
 → 显示列表 + L1 布局树
 ```
+
+## 表格
+
+表格按 Blink LayoutNG 的结构实现，代码在 `crates/fl_engine/src/table_*.rs`：
+
+| 文件 | 职责 |
+|---|---|
+| `table_style.rs` | 表格角色（含 `inline-table`、`table-column(-group)`）、`border-collapse`、`border-spacing`、`caption-side`、`empty-cells`、`table-layout`、单元格 `vertical-align`、合并边框用的线型 |
+| `table_hints.rs` | HTML 呈现属性：`border`、`cellpadding`、`cellspacing`、`width`、`height`、`bgcolor`、`align`、`valign`、`nowrap`、`span` |
+| `table_anon.rs` | 匿名表格、行、单元格（CSS 2.2 §17.2.1），只进排版树，不出现在 `fl-tree/1` |
+| `table_grid.rs` | 行组次序（首个 thead / tfoot）、`colspan` / `rowspan`、列与列组、可合并列 |
+| `table_algo.rs` | LayoutUnit 整数运算的列宽分配（auto 五档猜测、fixed）、跨列分配、网格 min / max、行高多余量分配 |
+| `table_borders.rs` | 合并边框冲突解决：hidden、宽度、线型、来源（单元格 > 行 > 行组 > 列 > 列组 > 表格） |
+| `table_layout.rs` | 横排布局：表格行内尺寸、列偏移、单元格排版、基线与 `vertical-align`、标题 |
+| `table_vertical.rs` | 竖排表格：复用列与行算法，做逻辑到物理的坐标映射 |
+| `table_paint.rs` | 合并边框网格、列组与列背景、行组与行背景、`empty-cells: hide` |
 
 ## 文本是成败关键
 

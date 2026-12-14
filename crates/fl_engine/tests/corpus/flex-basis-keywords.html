@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>flex-basis 的 auto / content / 百分比与 box-sizing（CSS Flexbox 1 §7.2）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.row { display: flex; width: 300px; border: 1px solid; margin-bottom: 6px; }
+.row > div { border: 2px solid; padding: 0 4px; flex-grow: 1; }
+.auto-w { flex-basis: auto; width: 80px; } .content-w { flex-basis: content; width: 80px; }
+.pct { flex-basis: 30%; } .pct-bb { flex-basis: 30%; box-sizing: border-box; }
+.short { flex: content; } .zero { flex: 2; } .px { flex: 1 1 50px; }
+.col { display: flex; flex-direction: column; width: 140px; height: 160px; border: 1px solid; margin-bottom: 6px; }
+.col > div { border: 1px solid; }
+.col .pct { flex-basis: 25%; } .col .content-h { flex-basis: content; height: 70px; }
+.col-auto { display: flex; flex-direction: column; width: 140px; border: 1px solid; }
+.col-auto > div { border: 1px solid; flex-basis: 50%; }
+</style>
+</head>
+<body>
+<div class="row"><div class="auto-w">auto</div><div class="content-w">content</div></div>
+<div class="row"><div class="pct">pct</div><div class="pct-bb">pct bb</div><div>rest</div></div>
+<div class="row"><div class="short">keyword shorthand</div><div class="zero">two</div><div class="px">px</div></div>
+<div class="col"><div class="pct">quarter</div><div class="content-h">content basis</div><div>rest</div></div>
+<div class="col-auto"><div>indefinite percent</div><div>falls back</div></div>
+</body>
+</html>

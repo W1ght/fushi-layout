@@ -1,0 +1,35 @@
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>行高 quirk：根行盒与空行内盒不预放支柱（Blink LineHeightMode::kQuirk）（quirks）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+div.box { width: 160px; margin-bottom: 6px; background: #eee; }
+.big { font-size: 40px; }
+.pad { padding-left: 2px; }
+.gap { margin-left: 6px; }
+li { margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<!-- 只有图片的行：quirk 下行高等于图片高度，图片下方没有基线以下的空隙。 -->
+<div class="box"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"></div>
+<!-- 两张相邻图片同理。 -->
+<div class="box"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='18'><rect width='24' height='18' fill='%23369'/></svg>"></div>
+<!-- 图片之间的空格是根盒文字，计入根盒支柱。 -->
+<div class="box"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"> <img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='18'><rect width='24' height='18' fill='%23369'/></svg>"></div>
+<!-- 空行内盒（只有外边距）里的图片：大字号 span 的支柱不计入。 -->
+<div class="box"><span class="big gap"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"></span></div>
+<!-- 行内方向有内边距的 span 是非空项，计入它自己的支柱。 -->
+<div class="box"><span class="big pad"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"></span></div>
+<!-- span 里有文字时计入 span 的支柱，根盒仍不计入。 -->
+<div class="box" style="font-size: 8px"><span class="big"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12'><rect width='12' height='12' fill='%23593'/></svg>"> lamp</span></div>
+<!-- 图片后的换行：所在盒已有度量，不再补支柱；下一行的 br 单独成行时计入。 -->
+<div class="box"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"><br><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12'><rect width='12' height='12' fill='%23593'/></svg>"><br><br><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12'><rect width='12' height='12' fill='%23593'/></svg>"></div>
+<!-- 列表项每一行都计入根盒支柱。 -->
+<ul style="margin: 0; padding-left: 30px"><li><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12'><rect width='12' height='12' fill='%23593'/></svg>"></li><li><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"></li></ul>
+<!-- 单元格里只有图片。 -->
+<table style="border-spacing: 0"><tr><td style="padding: 0; background: #ddd"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"></td><td style="padding: 0"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='18'><rect width='24' height='18' fill='%23369'/></svg>"></td></tr></table>
+</body>
+</html>

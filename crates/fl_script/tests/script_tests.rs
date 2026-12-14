@@ -3521,3 +3521,58 @@ fn frames_sharing_a_clock_interleave_timers_and_random_numbers() {
         PendingScript::None
     );
 }
+
+/// 文档模式贯穿快照：DOCTYPE 按原样写回（没有就不写），`document.compatMode` 反映真实模式。
+/// 排版端重新解析快照必须得到与 Chrome 加载原始页面相同的模式。
+#[test]
+fn doctype_and_compat_mode_survive_snapshot() {
+    let mut quirks = session("<p>無</p>");
+    assert_eq!(
+        quirks.eval_script("document.compatMode").unwrap(),
+        "BackCompat"
+    );
+    let html = quirks.serialize_html().unwrap();
+    assert!(!html.to_ascii_lowercase().contains("<!doctype"), "{html}");
+
+    let mut standards = session("<!DOCTYPE html><p>有</p>");
+    assert_eq!(
+        standards.eval_script("document.compatMode").unwrap(),
+        "CSS1Compat"
+    );
+    assert!(standards
+        .serialize_html()
+        .unwrap()
+        .starts_with("<!DOCTYPE html>"));
+
+    // HTML 4.01 Transitional 没有系统标识符：quirks；序列化后仍是同一 DOCTYPE。
+    let legacy = r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><p>旧</p>"#;
+    let mut old = session(legacy);
+    assert_eq!(
+        old.eval_script("document.compatMode").unwrap(),
+        "BackCompat"
+    );
+    assert!(old
+        .serialize_html()
+        .unwrap()
+        .starts_with(r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">"#));
+
+    // 有系统标识符：limited-quirks，compatMode 仍为 CSS1Compat，两个标识符都写回。
+    let limited = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><p>限</p>"#;
+    let mut lim = session(limited);
+    assert_eq!(
+        lim.eval_script("document.compatMode").unwrap(),
+        "CSS1Compat"
+    );
+    assert!(lim
+        .serialize_html()
+        .unwrap()
+        .starts_with(limited.split("<p>").next().unwrap()));
+
+    // createHTMLDocument 建的子文档总是标准模式。
+    assert_eq!(
+        quirks
+            .eval_script("document.implementation.createHTMLDocument().compatMode")
+            .unwrap(),
+        "CSS1Compat"
+    );
+}

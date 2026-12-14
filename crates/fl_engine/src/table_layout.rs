@@ -1,268 +1,847 @@
-//! CSS Tables 的水平自动布局：列约束、跨列分配、标题与行组。
-use super::{
-    ceil_layout_unit, floor_layout_unit, snap_layout_unit, BlockResult, Direction, Display,
-    LayoutContext, MarginStrut, NodeId, Rect,
+//! CSS 表格布局（CSS 2.2 §17、CSS Tables 3，对照 Blink LayoutNG `TableLayoutAlgorithm`）。
+//!
+//! 流程与 Blink 相同：
+//! 1. [`LayoutContext::table_grid`] 整理网格；合并边框时先解决冲突（table_borders.rs）。
+//! 2. [`LayoutContext::table_plan`] 求单元格与 `<col>` 的列约束，按跨列数从小到大分配
+//!    跨列单元格，得到网格的 min / max 行内尺寸（auto 与 fixed 两种算法）。
+//! 3. 确定表格行内尺寸，把可分配宽度分给各列。
+//! 4. 按列宽排单元格，求行高（基线对齐、跨行分配、表格高度多余量分配），最后按
+//!    `vertical-align` 放置单元格内容。
+//!
+//! 列宽算法见 table_algo.rs，行高分配见 table_rows.rs，`<col>` / `<colgroup>` 的合成矩形见
+//! table_columns.rs。本文件是横排实现；竖排表格复用第 1–3 步与行高算法，见 table_vertical.rs。
+
+use super::table_algo::{
+    clamp_percentages, distribute_auto, distribute_colspan_auto, distribute_colspan_fixed,
+    grid_min_max, lu, lu_ceil, px, synchronize_fixed, Constraint, Lu, TABLE_MAX,
 };
-use crate::style::TableRole as Role;
+use super::table_borders::{
+    physical_side, Collapsed, BLOCK_END, BLOCK_START, INLINE_END, INLINE_START,
+};
+use super::table_collapse::{cell_block as collapse_cell_block, row_offsets};
+use super::table_grid::{GridCell, GridColumn, TableGrid};
+use super::table_rows::{
+    distribute_excess, distribute_sections, sort_rowspans, RowSize, RowspanCell, SectionSize,
+};
+use super::{snap_layout_unit, BlockResult, Direction, LayoutContext, MarginStrut, NodeId, Rect};
+use crate::style::{
+    BoxSizing, CellAlign, ComputedStyle, LengthOrAuto, MaxSize, MinSize, TableRole as Role,
+    WritingMode,
+};
 
-#[derive(Clone, Copy)]
-struct Cell {
-    id: NodeId,
-    column: usize,
-    span: usize,
-    rows: usize,
-}
-struct Row {
-    id: NodeId,
-    group: Option<NodeId>,
-    cells: Vec<Cell>,
-}
-struct Table {
-    rows: Vec<Row>,
-    captions: Vec<NodeId>,
-    min: Vec<f64>,
-    max: Vec<f64>,
-    edges: [f64; 4],
-    gap: [f64; 2],
-    min_outer: f64,
-    max_outer: f64,
+/// 表格的列方案：网格、边框、列约束与 min / max 行内尺寸。横排、竖排共用。
+pub(super) struct Plan {
+    /// 网格。`grid.columns` / `grid.mergeable` 已按 Blink 裁掉末尾的可合并列。
+    pub grid: TableGrid,
+    /// 裁剪前的列（含超出网格的 `<col>`），用于导出列元素的矩形。
+    pub all_columns: Vec<GridColumn>,
+    pub borders: Option<Collapsed>,
+    pub columns: Vec<Constraint>,
+    /// 各列是否 `visibility: collapse`（与 `grid.columns` 等长），见 table_collapse.rs。
+    pub collapsed_columns: Vec<bool>,
+    /// 表格自身的逻辑边（块起点、行内终点、块终点、行内起点）：分离模型为边框加内边距，
+    /// 合并模型为外缘半宽（内边距不生效）。
+    pub edges: [f64; 4],
+    /// 逻辑方向的间距：行内、块轴。合并模型为 0。
+    pub spacing: [f64; 2],
+    pub fixed: bool,
+    /// 含表格边与间距的网格 min / max 行内尺寸（border-box）。
+    pub min: f64,
+    pub max: f64,
+    pub writing_mode: WritingMode,
+    pub direction: Direction,
 }
 
-// 均分或按可增长量加权，LayoutUnit 截断后的余量给最后一个可增长的列。
-fn grow(values: &mut [f64], target: f64, weights: &[f64]) {
-    let extra = target - values.iter().sum::<f64>();
-    if extra <= 0. || values.is_empty() {
-        return;
+impl Plan {
+    /// 参与分配的（不可合并的）列数。
+    pub fn live_columns(&self) -> usize {
+        self.grid.mergeable.iter().filter(|m| !**m).count()
     }
-    let total = weights.iter().sum::<f64>();
-    let count = values.len() as f64;
-    let last = weights
-        .iter()
-        .rposition(|&w| w > 0.)
-        .unwrap_or(values.len() - 1);
-    let mut left = extra;
-    for (i, v) in values.iter_mut().enumerate().take(last + 1) {
-        let w = if total > 0. {
-            weights[i] / total
-        } else {
-            1. / count
-        };
-        let delta = if i == last {
-            left
-        } else {
-            floor_layout_unit(w * extra)
-        };
-        *v += delta;
-        left -= delta;
-    }
-}
-fn horizontal(a: [f64; 4]) -> f64 {
-    a[1] + a[3]
-}
-fn vertical(a: [f64; 4]) -> f64 {
-    a[0] + a[2]
-}
 
-impl LayoutContext<'_> {
-    pub(super) fn table_children(&self, id: NodeId) -> Vec<(NodeId, Role)> {
-        self.dom
-            .node(id)
-            .children
+    /// 列间距总量（含首尾两侧），没有列时为 0。
+    pub fn inline_gutters(&self) -> f64 {
+        let live = self.live_columns();
+        if live == 0 {
+            0.
+        } else {
+            self.spacing[0] * (live + 1) as f64
+        }
+    }
+
+    /// 单元格的逻辑边框宽度：合并模型取解决冲突后的半宽，分离模型取自身边框。
+    pub fn cell_border(&self, cell: &GridCell, style: &ComputedStyle) -> [f64; 4] {
+        match &self.borders {
+            Some(b) => b.cell_half(cell.row, cell.column, cell.rows, cell.span),
+            None => std::array::from_fn(|l| {
+                style.border_width[physical_side(self.writing_mode, self.direction, l)]
+            }),
+        }
+    }
+
+    /// 某个逻辑边对应的物理边。
+    pub fn side(&self, logical: usize) -> usize {
+        physical_side(self.writing_mode, self.direction, logical)
+    }
+
+    /// 把逻辑四边换成物理四边（上、右、下、左）。
+    pub fn to_physical(&self, logical: [f64; 4]) -> [f64; 4] {
+        let mut out = [0.; 4];
+        for (l, v) in logical.into_iter().enumerate() {
+            out[self.side(l)] = v;
+        }
+        out
+    }
+
+    /// 列宽分配后各列的行内起止偏移（相对表格边框盒的行内起点）。
+    /// 可合并列宽度为 0，也不占间距。
+    pub fn column_offsets(&self, widths: &[f64]) -> Vec<(f64, f64)> {
+        let mut cursor = self.edges[INLINE_START] + self.spacing[0];
+        let mut last_end = cursor;
+        widths
             .iter()
-            .filter_map(|&c| {
-                let style = self.styles.get(&c)?;
-                (style.display != Display::None && !style.position.out_of_flow())
-                    .then_some((c, style.table.role))
+            .zip(&self.grid.mergeable)
+            .map(|(&w, &skip)| {
+                if skip {
+                    (last_end, last_end)
+                } else {
+                    let span = (cursor, cursor + w);
+                    last_end = span.1;
+                    cursor += w + self.spacing[0];
+                    span
+                }
             })
             .collect()
     }
 
-    fn table_data(&mut self, id: NodeId) -> Table {
-        let style = self.style(id).clone();
-        let collapsed = style.table.collapse;
-        let gap = if collapsed {
-            [0.; 2]
+    /// 单元格的行内起点与尺寸。
+    pub fn cell_extent(&self, offsets: &[(f64, f64)], cell: &GridCell) -> (f64, f64) {
+        let start = offsets[cell.column].0;
+        let end = offsets[cell.column..cell.column + cell.span]
+            .iter()
+            .map(|o| o.1)
+            .fold(start, f64::max);
+        (start, end - start)
+    }
+
+    /// 可分配给列的行内尺寸，按 auto / fixed 算法分给各列。
+    pub fn column_widths(&self, inline_size: f64) -> Vec<f64> {
+        let assignable = lu(inline_size
+            - self.edges[INLINE_START]
+            - self.edges[INLINE_END]
+            - self.inline_gutters())
+        .max(0);
+        // `SynchronizeAssignableTableInlineSizeAndColumns`：表格本身的目标总视为受约束。
+        let sizes = if self.fixed {
+            synchronize_fixed(assignable, &self.columns)
         } else {
-            style.table.spacing
+            distribute_auto(assignable, &self.columns, &self.grid.mergeable, true)
         };
-        let mut captions = Vec::new();
-        let mut raw_rows = Vec::new();
-        let mut children = self.table_children(id);
-        children.sort_by_key(|(_, r)| match r {
-            Role::Header => 0,
-            Role::Footer => 2,
-            _ => 1,
-        });
-        for (child, role) in children {
-            match role {
-                Role::Caption => captions.push(child),
-                Role::Row => raw_rows.push((child, None)),
-                Role::Header | Role::Group | Role::Footer => {
-                    for (row, _) in self
-                        .table_children(child)
-                        .into_iter()
-                        .filter(|(_, r)| *r == Role::Row)
-                    {
-                        raw_rows.push((row, Some(child)));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut n = 0;
-        // HTML 的 rowspan=0 延伸至当前行组末尾，不能穿透下一行组。
-        let mut ends = vec![0; raw_rows.len()];
-        for i in (0..raw_rows.len()).rev() {
-            ends[i] = if i + 1 < raw_rows.len() && raw_rows[i].1 == raw_rows[i + 1].1 {
-                ends[i + 1]
-            } else {
-                i + 1
-            };
-        }
-        let mut occupied = Vec::<usize>::new();
-        let rows: Vec<Row> = raw_rows
-            .into_iter()
-            .enumerate()
-            .map(|(index, (row, group))| {
-                let mut cells = vec![];
-                let mut column = 0;
-                for (cell, _) in self
-                    .table_children(row)
-                    .into_iter()
-                    .filter(|(_, r)| *r == Role::Cell)
-                {
-                    let span = self
-                        .dom
-                        .attr(cell, "colspan")
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                        .unwrap_or(1)
-                        .clamp(1, 1000);
-                    while occupied.get(column).is_some_and(|end| *end > index) {
-                        column += 1;
-                    }
-                    let requested = self
-                        .dom
-                        .attr(cell, "rowspan")
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                        .unwrap_or(1);
-                    let rows = if requested == 0 {
-                        ends[index] - index
-                    } else {
-                        requested.min(65534).min(ends[index] - index)
-                    };
-                    if rows > 1 {
-                        if occupied.len() < column + span {
-                            occupied.resize(column + span, 0);
-                        }
-                        occupied[column..column + span].fill(index + rows);
-                    }
-                    cells.push(Cell {
-                        rows,
-                        id: cell,
-                        column,
-                        span,
-                    });
-                    column += span;
-                }
-                n = n.max(column);
-                Row {
-                    id: row,
-                    group,
-                    cells,
-                }
-            })
-            .collect();
-        let mut min = vec![0.0f64; n];
-        let mut max = min.clone();
-        let mut edges = style.border_width;
-        if collapsed {
-            edges = edges.map(|v| v * 0.5);
+        sizes.into_iter().map(px).collect()
+    }
+
+    /// 含表格边与间距的网格 min / max（`ComputeGridInlineMinMax` 加不可分配空间）。
+    pub fn min_max(&self, allow_percent: bool) -> (f64, f64) {
+        let (min, max) = grid_min_max(&self.columns, self.fixed, allow_percent);
+        let outside = self.edges[INLINE_START] + self.edges[INLINE_END] + self.inline_gutters();
+        (px(min) + outside, px(max) + outside)
+    }
+}
+
+/// 单元格测量结果（逻辑方向），用于求行高与内容对齐。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MeasuredCell {
+    pub cell: GridCell,
+    pub inline_start: f64,
+    pub inline_size: f64,
+    /// 按解决后的边框换算的单元格自然块尺寸。
+    pub block_size: f64,
+    /// 首行基线，相对单元格边框盒块起点；无内容的单元格不参与基线对齐。
+    pub baseline: Option<f64>,
+    pub align: CellAlign,
+    /// 指定了确定的块尺寸（`CellBlockConstraint::is_constrained`，只看固定长度）。
+    pub constrained: bool,
+    /// 指定块尺寸换算成的边框盒块尺寸（含解决后的边框与内边距）。
+    pub css_block: Option<Lu>,
+    /// 百分比块尺寸。
+    pub percent: Option<f32>,
+}
+
+/// 行高求解结果。
+pub(super) struct RowPlan {
+    pub sizes: Vec<f64>,
+    pub baselines: Vec<Option<f64>>,
+    /// LayoutUnit 行约束，供表格多余高度再分配。
+    pub rows: Vec<RowSize>,
+    /// 行组（含匿名行组与空行组），顺序同网格。
+    pub sections: Vec<SectionSize>,
+    /// 各行是否折叠（`visibility: collapse`），见 table_collapse.rs。
+    pub collapsed: Vec<bool>,
+}
+
+impl RowPlan {
+    /// 各行块起点（相对第一行块起点），末项为最后一行终点加一份间距。
+    pub fn offsets(&self, plan: &Plan, spacing: f64) -> Vec<f64> {
+        row_offsets(plan, &self.sizes, &self.collapsed, spacing)
+    }
+
+    /// 单元格跨越的块尺寸（跳过折叠行）。
+    pub fn cell_block(&self, cell: &GridCell, spacing: f64) -> f64 {
+        collapse_cell_block(&self.sizes, &self.collapsed, cell, spacing)
+    }
+
+    /// 行组（或行区间 `[start, end)`）的块尺寸：末行终点减首行起点；空区间为 0。
+    pub fn span_size(&self, offsets: &[f64], start: usize, end: usize) -> f64 {
+        if end <= start {
+            0.
         } else {
-            for (e, p) in edges.iter_mut().zip(style.padding) {
-                *e += p;
-            }
-        }
-        let mut constraints = vec![];
-        for (i, row) in rows.iter().enumerate() {
-            for cell in &row.cells {
-                let cs = self.style(cell.id).clone();
-                let border = cs.border_width.map(|b| if collapsed { b * 0.5 } else { b });
-                if collapsed {
-                    for (j, outer) in [
-                        i == 0,
-                        cell.column + cell.span == n,
-                        i + cell.rows == rows.len(),
-                        cell.column == 0,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if outer {
-                            edges[j] = edges[j].max(border[j]);
-                        }
-                    }
-                }
-                let padding = horizontal(cs.padding) + horizontal(border);
-                let (mi, ma) = self.intrinsic_widths(cell.id);
-                let preferred = self
-                    .resolve_length_raw(cs.width, None)
-                    .map_or(0., |w| Self::to_content_size(w, padding, cs.box_sizing));
-                let lower = ceil_layout_unit(mi.max(preferred)) + padding;
-                let upper = ceil_layout_unit(ma.max(preferred)) + padding;
-                if cell.span == 1 {
-                    min[cell.column] = min[cell.column].max(lower);
-                    max[cell.column] = max[cell.column].max(upper);
-                } else {
-                    constraints.push((*cell, lower, upper));
-                }
-            }
-        }
-        constraints.sort_by_key(|(c, _, _)| c.span);
-        for (cell, lo, hi) in constraints {
-            let range = cell.column..cell.column + cell.span;
-            let cols = &mut min[range.clone()];
-            let pref = &mut max[range];
-            let gaps = gap[0] * (cell.span - 1) as f64;
-            grow(cols, lo - gaps, pref);
-            for (p, m) in pref.iter_mut().zip(cols.iter()) {
-                *p = p.max(*m);
-            }
-            // 已达最大约束时不分配临时向量。超出时按列既有的最大宽度成比例增长。
-            if hi - gaps > pref.iter().sum::<f64>() {
-                let weights = Vec::from(&*pref);
-                grow(pref, hi - gaps, &weights);
-            }
-        }
-        // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间，
-        // 与边框、内边距一起从表格网格的可用空间中扣除（表格只可能是 overflow: hidden）。
-        let scrollbar = self.scrollbar_strut(id, &style);
-        for (e, s) in edges.iter_mut().zip(scrollbar) {
-            *e += s;
-        }
-        let gutters = horizontal(edges) + if n > 0 { gap[0] * (n + 1) as f64 } else { 0. };
-        let mut min_outer = min.iter().sum::<f64>() + gutters;
-        for &caption in &captions {
-            min_outer = min_outer.max(self.outer_intrinsic_contribution(caption).0);
-        }
-        let max_outer = (max.iter().sum::<f64>() + gutters).max(min_outer);
-        Table {
-            rows,
-            captions,
-            min,
-            max,
-            edges,
-            gap,
-            min_outer,
-            max_outer,
+            offsets[end - 1] + self.sizes[end - 1] - offsets[start]
         }
     }
 
+    /// 单元格内容在块轴的偏移（CSS 2.2 §17.5.3）。
+    pub fn align_shift(&self, m: &MeasuredCell, cell_block: f64) -> f64 {
+        let free = (cell_block - m.block_size).max(0.);
+        match m.align {
+            CellAlign::Top => 0.,
+            // Blink：可用空间的一半，LayoutUnit 整除。
+            CellAlign::Middle => px(lu(free) / 2),
+            CellAlign::Bottom => free,
+            CellAlign::Baseline => match (self.baselines[m.cell.row], m.baseline) {
+                (Some(row), Some(own)) => (row - own).clamp(0., free),
+                _ => 0.,
+            },
+        }
+    }
+}
+
+/// 是否有可见内容：空单元格不参与基线对齐，`empty-cells: hide` 时也不绘制背景与边框。
+pub(super) fn has_content(ctx: &LayoutContext<'_>, id: NodeId) -> bool {
+    use crate::dom::NodeKind;
+    ctx.dom
+        .node(id)
+        .children
+        .iter()
+        .any(|&c| match &ctx.dom.node(c).kind {
+            NodeKind::Text(t) => !t
+                .chars()
+                .all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{c}')),
+            NodeKind::Element { .. } => ctx
+                .styles
+                .get(&c)
+                .is_some_and(|s| s.display != super::Display::None),
+            _ => false,
+        })
+}
+
+impl LayoutContext<'_> {
+    /// 单元格（或 `<col>`）在行内方向的指定尺寸：(长度, 最小, 最大)，竖排取物理高度。
+    fn inline_sizes(style: &ComputedStyle, vertical: bool) -> (LengthOrAuto, MinSize, MaxSize) {
+        if vertical {
+            (style.height, style.min_height, style.max_height)
+        } else {
+            (style.width, style.min_width, style.max_width)
+        }
+    }
+
+    /// 单元格的行内约束（`TableTypes::CreateCellInlineConstraint`）。尺寸含内边距与边框。
+    ///
+    /// - 指定长度先 `LayoutUnit(px)` 截断再加边框内边距（border-box 时不小于边框内边距）。
+    /// - 最小宽度只取内容最小宽度与 `min-width`，固定 `width` **不**抬高最小宽度
+    ///   （仅完整 quirks 模式下带 `nowrap` 属性时才抬高）；固定布局最小宽度为 0。
+    /// - 最大宽度取指定宽度，否则取内容最大宽度（固定布局也一样）；`max-width` 同时
+    ///   压低最大与最小宽度。
+    /// - 百分比由 `max-width` 的百分比封顶；固定布局 content-box 的百分比单元格记下边框内边距。
+    fn cell_constraint(&mut self, plan: &Plan, cell: &GridCell, vertical: bool) -> Constraint {
+        let cs = self.style(cell.id).clone();
+        let border = plan.cell_border(cell, &cs);
+        let bp = lu(cs.padding[plan.side(INLINE_START)])
+            + lu(cs.padding[plan.side(INLINE_END)])
+            + lu(border[INLINE_START])
+            + lu(border[INLINE_END]);
+        let outer = |v: f64| -> Lu {
+            let v = lu(v);
+            match cs.box_sizing {
+                BoxSizing::ContentBox => v + bp,
+                BoxSizing::BorderBox => v.max(bp),
+            }
+        };
+        let (length, min_len, max_len) = Self::inline_sizes(&cs, vertical);
+        let mut percent = None;
+        let css = match length {
+            LengthOrAuto::Percent(p) => {
+                percent = Some(p as f32);
+                None
+            }
+            other => self.resolve_length_raw(other, None).map(outer),
+        };
+        let css_min = match min_len {
+            MinSize::Px(v) => Some(outer(v)),
+            _ => None,
+        };
+        let mut css_max = match max_len {
+            MaxSize::Px(v) => Some(outer(v)),
+            _ => None,
+        };
+        if let (Some(lo), Some(hi)) = (css_min, css_max) {
+            css_max = Some(hi.max(lo));
+        }
+        if let (Some(p), MaxSize::Percent(limit)) = (percent, max_len) {
+            percent = Some(p.min(limit as f32));
+        }
+        // 只有用得到时才测内容（Blink 的惰性 MinMaxSizesFunc）。
+        let (content_min, content_max) = if !plan.fixed || css.is_none() {
+            let (mi, ma) = if vertical {
+                self.vertical_intrinsic_heights(cell.id)
+            } else {
+                self.intrinsic_widths(cell.id)
+            };
+            (lu_ceil(mi) + bp, lu_ceil(ma) + bp)
+        } else {
+            (0, 0)
+        };
+        let mut min = if plan.fixed {
+            0
+        } else {
+            let mut min = content_min.max(css_min.unwrap_or(0));
+            // 表格单元格 nowrap 最小宽度 quirk（quirks.spec.whatwg.org
+            // #the-table-cell-nowrap-minimum-width-calculation-quirk）：完整 quirks 模式下带
+            // `nowrap` 属性且指定了宽度的单元格，最小宽度不小于指定宽度。
+            if let Some(css) = css {
+                if self.mode.in_quirks() && self.dom.attr(cell.id, "nowrap").is_some() {
+                    min = min.max(css);
+                }
+            }
+            min
+        };
+        let mut max = css.unwrap_or(content_max);
+        if let Some(limit) = css_max {
+            max = max.min(limit);
+            min = min.min(limit);
+        }
+        let percent_bp =
+            if plan.fixed && percent.is_some() && cs.box_sizing == BoxSizing::ContentBox {
+                bp
+            } else {
+                0
+            };
+        Constraint::cell(min, min.max(max), percent, percent_bp, css.is_some())
+    }
+
+    /// `<col>` / `<colgroup>` 的列约束（`TableTypes::CreateColumn`）：返回约束与是否可合并。
+    /// 宽度先取自身，否则取 `default`（列组的宽度，仅自动布局）；有 `min-width` 时宽度不小于它。
+    /// 自动布局中宽度为 0 / auto 且无百分比的列元素列可合并；固定布局没有可合并列。
+    fn create_column(
+        &self,
+        id: NodeId,
+        default: Option<Lu>,
+        fixed: bool,
+        vertical: bool,
+    ) -> (Constraint, bool) {
+        let style = self.style(id);
+        let (length, min_len, _) = Self::inline_sizes(style, vertical);
+        let mut percent = None;
+        let mut inline = match length {
+            LengthOrAuto::Percent(p) => {
+                percent = Some(p as f32);
+                None
+            }
+            other => self.resolve_length_raw(other, None).map(lu),
+        };
+        let min = match min_len {
+            MinSize::Px(v) => Some(lu(v)),
+            _ => None,
+        };
+        if inline.is_none() {
+            inline = default;
+        }
+        if let (Some(lo), Some(w)) = (min, inline) {
+            inline = Some(w.max(lo));
+        }
+        if percent == Some(0.) {
+            percent = None;
+        }
+        let mergeable = !fixed && inline.unwrap_or(0) == 0 && percent.unwrap_or(0.) == 0.;
+        let column = Constraint {
+            min: min.unwrap_or(0),
+            max: inline.unwrap_or(0),
+            percent,
+            percent_bp: 0,
+            constrained: inline.is_some(),
+            has_min: true,
+            has_max: inline.is_some(),
+        };
+        (column, mergeable)
+    }
+
+    /// 表格行内尺寸是否为 `max-content`（Blink `Length::HasMaxContent`）。引擎只为横排的
+    /// `width` 记录这个关键字（`width_max_content`），竖排的 `height: max-content` 尚未表达。
+    fn width_is_max_content(style: &ComputedStyle, vertical: bool) -> bool {
+        !vertical && style.width_max_content
+    }
+
+    /// `TableNode::AllowColumnPercentages`（求内在尺寸时）：表格行内尺寸为 `max-content` 时列百分比
+    /// 一律不参与推算最大宽度（排版与求内在尺寸都如此）；表格位于单元格、弹性或网格容器中时，
+    /// 求内在尺寸也不用列百分比。
+    pub(super) fn allow_column_percentages(&self, id: NodeId) -> bool {
+        let style = self.style(id);
+        if Self::width_is_max_content(style, style.writing_mode.is_vertical()) {
+            return false;
+        }
+        let mut node = self.dom.node(id).parent;
+        while let Some(p) = node {
+            if let Some(s) = self.styles.get(&p) {
+                if s.table.role == Role::Cell
+                    || s.grid.active
+                    || matches!(s.display, super::Display::Flex | super::Display::InlineFlex)
+                {
+                    return false;
+                }
+            }
+            node = self.dom.node(p).parent;
+        }
+        true
+    }
+
+    /// 表格的列方案（`ComputeColumnConstraints`）。`vertical` 为真时行内方向是物理竖直方向。
+    pub(super) fn table_plan(&mut self, id: NodeId) -> Plan {
+        let style = self.style(id).clone();
+        let vertical = style.writing_mode.is_vertical();
+        let grid = self.table_grid(id);
+        let collapsed = style.table.collapse;
+        let borders = collapsed.then(|| self.collapse_borders(id, &grid));
+        let (wm, dir) = (style.writing_mode, style.direction);
+        let physical = |l: usize| physical_side(wm, dir, l);
+        // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间，
+        // 与边框（分离或折叠后的半边框）、内边距一起从表格网格的可用空间中扣除
+        // （表格只可能是 overflow: hidden，见 effects.rs 的 AdjustOverflow）。
+        let scrollbar = self.scrollbar_strut(id, &style);
+        let edges: [f64; 4] = match &borders {
+            Some(b) => {
+                let half = b.table_half();
+                std::array::from_fn(|l| half[l] + scrollbar[physical(l)])
+            }
+            None => std::array::from_fn(|l| {
+                style.border_width[physical(l)]
+                    + style.padding[physical(l)]
+                    + scrollbar[physical(l)]
+            }),
+        };
+        let [sx, sy] = style.table.spacing;
+        let spacing = if collapsed {
+            [0.; 2]
+        } else if vertical {
+            [sy, sx]
+        } else {
+            [sx, sy]
+        };
+        let (table_length, _, _) = Self::inline_sizes(&style, vertical);
+        let fixed = style.table.fixed && table_length != LengthOrAuto::Auto;
+        let all_columns = grid.columns.clone();
+
+        // 1. 列元素的约束（`ComputeColumnElementConstraints`）；没有列元素的列取默认列。
+        let mut columns = Vec::with_capacity(all_columns.len());
+        let mut mergeable = Vec::with_capacity(all_columns.len());
+        for source in &all_columns {
+            let (column, merge) = match (source.col, source.group) {
+                (None, None) => (Constraint::default(), !fixed),
+                (None, Some(group)) => self.create_column(group, None, fixed, vertical),
+                (Some(col), group) => {
+                    let default = if fixed {
+                        None
+                    } else {
+                        group.and_then(|g| {
+                            let (c, _) = self.create_column(g, None, fixed, vertical);
+                            c.has_max.then_some(c.max)
+                        })
+                    };
+                    self.create_column(col, default, fixed, vertical)
+                }
+            };
+            columns.push(column);
+            mergeable.push(merge);
+        }
+
+        // 2. 单元格约束：只跨一列的单元格先在列内合并，跨列单元格另存（固定布局只看第一行）。
+        let extent = grid
+            .cells
+            .iter()
+            .map(|c| c.column + c.span)
+            .max()
+            .unwrap_or(0);
+        let mut plan = Plan {
+            grid,
+            all_columns,
+            borders,
+            columns: Vec::new(),
+            collapsed_columns: Vec::new(),
+            edges,
+            spacing,
+            fixed,
+            min: 0.,
+            max: 0.,
+            writing_mode: wm,
+            direction: dir,
+        };
+        // 列元素的 `visibility: collapse`（`CreateColumn` 的 is_collapsed）。
+        let mut collapsed_columns = self.collapsed_columns(&plan);
+        let cells: Vec<GridCell> = plan
+            .grid
+            .cells
+            .iter()
+            .copied()
+            .filter(|c| !fixed || c.row == 0)
+            .collect();
+        let mut per_column: Vec<Option<Constraint>> = vec![None; extent];
+        let mut spanning = Vec::new();
+        for cell in &cells {
+            let constraint = self.cell_constraint(&plan, cell, vertical);
+            if cell.span == 1 {
+                match &mut per_column[cell.column] {
+                    Some(existing) => existing.encompass(constraint),
+                    slot => *slot = Some(constraint),
+                }
+            } else {
+                spanning.push((*cell, constraint));
+            }
+        }
+
+        // 3. `ApplyCellConstraintsToColumnConstraints`：列数与单元格对齐——不足补默认列，
+        //    多出的末尾可合并列裁掉。
+        if columns.len() < extent {
+            columns.resize(extent, Constraint::default());
+            mergeable.resize(extent, !fixed);
+            collapsed_columns.resize(extent, false);
+        } else {
+            let mut keep = columns.len();
+            while keep > extent && mergeable[keep - 1] {
+                keep -= 1;
+            }
+            columns.truncate(keep);
+            mergeable.truncate(keep);
+            collapsed_columns.truncate(keep);
+        }
+        let n = columns.len();
+        // 每个跨列单元格至少有一列可分配（`EnsureDistributableColumnExists`）：取区间内第一个
+        // 未折叠的列，全部折叠时取首列。
+        for (cell, _) in &spanning {
+            if cell.column < n {
+                let end = (cell.column + cell.span).min(n);
+                let keep = (cell.column..end)
+                    .find(|&c| !collapsed_columns[c])
+                    .unwrap_or(cell.column);
+                mergeable[keep] = false;
+            }
+        }
+        for (i, cell) in per_column.iter().enumerate() {
+            if let Some(cell) = cell {
+                if columns[i].absorb_cell(cell, fixed) {
+                    mergeable[i] = false;
+                }
+            }
+        }
+        // 跨列单元格按跨度从小到大、再按起始列分配（稳定排序）。
+        spanning.sort_by_key(|(c, _)| (c.span, c.column));
+        let spacing_lu = lu(spacing[0]);
+        for (cell, constraint) in spanning {
+            let range = cell.column..(cell.column + cell.span).min(n);
+            if range.is_empty() {
+                continue;
+            }
+            let skip = mergeable[range.clone()].to_vec();
+            if fixed {
+                distribute_colspan_fixed(&mut columns[range], &skip, constraint, spacing_lu);
+            } else {
+                distribute_colspan_auto(&mut columns[range], &skip, constraint, spacing_lu);
+            }
+        }
+        clamp_percentages(&mut columns, fixed);
+
+        plan.grid.columns.truncate(n);
+        plan.grid.columns.resize(n, GridColumn::default());
+        plan.grid.mergeable = mergeable;
+        plan.columns = columns;
+        plan.collapsed_columns = collapsed_columns;
+        // 排版时百分比可用，除非表格宽度是 max-content（`AllowColumnPercentages(true)`）。
+        let (min, max) = plan.min_max(!Self::width_is_max_content(&style, vertical));
+        plan.min = min;
+        plan.max = max;
+        plan
+    }
+
+    /// 标题对表格最小行内尺寸的贡献。
+    pub(super) fn caption_min(&mut self, plan: &Plan) -> f64 {
+        let vertical = plan.writing_mode.is_vertical();
+        let mut min: f64 = 0.;
+        for &caption in &plan.grid.captions.clone() {
+            let contribution = if vertical {
+                self.vertical_outer_intrinsic_contribution(caption).0
+            } else {
+                self.outer_intrinsic_contribution(caption).0
+            };
+            min = min.max(contribution);
+        }
+        min
+    }
+
+    /// 表格的行内尺寸（`ComputeTableInlineSize`）：指定尺寸不小于网格最小尺寸；
+    /// auto 时在 min 与 max 之间取可用空间。`overridden` 是父级指定的内容尺寸。
+    pub(super) fn table_inline_size(
+        &self,
+        plan: &Plan,
+        style: &ComputedStyle,
+        available: f64,
+        overridden: Option<f64>,
+        caption_min: f64,
+    ) -> f64 {
+        let vertical = plan.writing_mode.is_vertical();
+        let (length, _, _) = Self::inline_sizes(style, vertical);
+        let edges = plan.edges[INLINE_START] + plan.edges[INLINE_END];
+        let margins = if vertical {
+            style.margin[0] + style.margin[2]
+        } else {
+            style.margin[1] + style.margin[3]
+        };
+        let min = plan.min.max(caption_min);
+        // `width: max-content`：取网格最大尺寸（此时 plan.max 已不含列百分比的推算）。
+        let max_content = (overridden.is_none() && Self::width_is_max_content(style, vertical))
+            .then_some(plan.max);
+        let specified = overridden.map(|w| w + edges).or(max_content).or_else(|| {
+            self.resolve_length_raw(length, Some(available))
+                .map(|v| match style.box_sizing {
+                    BoxSizing::BorderBox => v,
+                    BoxSizing::ContentBox => v + edges,
+                })
+        });
+        match specified {
+            Some(v) => v.max(min),
+            None => (available - margins).min(plan.max).max(min),
+        }
+    }
+
+    /// 行高：行的指定高度、单行单元格、基线对齐，再按跨度从小到大分配跨行单元格
+    /// （`ComputeSectionMinimumRowBlockSizes`、`DistributeRowspanCellToRows`）。
+    pub(super) fn table_rows(
+        &self,
+        plan: &Plan,
+        measured: &[MeasuredCell],
+        vertical: bool,
+    ) -> RowPlan {
+        let n = plan.grid.rows.len();
+        let mut rows = vec![RowSize::default(); n];
+        // 单元格与行指定尺寸中的最大者（`max_cell_block_size`）。
+        let mut max_cell: Vec<Lu> = vec![0; n];
+        let mut ascent: Vec<Option<Lu>> = vec![None; n];
+        let mut descent: Vec<Option<Lu>> = vec![None; n];
+        let mut rowspans = Vec::new();
+        for m in measured {
+            let r = m.cell.row;
+            let size = lu(m.block_size);
+            let spanned = m.cell.rows > 1;
+            // `RowBaselineTabulator::ProcessCell`：跨行单元格只贡献上部，下部记 0。
+            if let (CellAlign::Baseline, Some(b)) = (m.align, m.baseline) {
+                let b = lu(b);
+                ascent[r] = Some(ascent[r].map_or(b, |a| a.max(b)));
+                descent[r] = Some(if spanned {
+                    descent[r].unwrap_or(0)
+                } else {
+                    descent[r].map_or(size - b, |d| d.max(size - b))
+                });
+            }
+            if spanned {
+                rows[r].rowspan_start = true;
+                rowspans.push(RowspanCell {
+                    start: r,
+                    rows: m.cell.rows,
+                    min: size.max(m.css_block.unwrap_or(0)),
+                });
+                continue;
+            }
+            if m.constrained || m.css_block.is_some() || m.percent.is_some() {
+                rows[r].constrained = true;
+            }
+            if let Some(p) = m.percent {
+                rows[r].percent = Some(rows[r].percent.unwrap_or(0.).max(p));
+            }
+            max_cell[r] = max_cell[r].max(size).max(m.css_block.unwrap_or(0));
+        }
+        for (r, row) in plan.grid.rows.iter().enumerate() {
+            let s = self.style(row.id);
+            match if vertical { s.width } else { s.height } {
+                LengthOrAuto::Percent(p) => {
+                    rows[r].constrained = true;
+                    rows[r].percent = Some(rows[r].percent.unwrap_or(0.).max(p as f32));
+                }
+                LengthOrAuto::Px(v) => {
+                    rows[r].constrained = true;
+                    max_cell[r] = max_cell[r].max(lu(v));
+                }
+                _ => {}
+            }
+            rows[r].size = match (ascent[r], descent[r]) {
+                (Some(a), Some(d)) => max_cell[r].max(a + d),
+                _ => max_cell[r],
+            };
+        }
+
+        // 逐个行组（`ComputeSectionMinimumRowBlockSizes`）。
+        let spacing = lu(plan.spacing[1]);
+        let mut sections = Vec::new();
+        for (start, count, group, tbody) in table_sections(plan) {
+            // 行组内百分比总和不超过 100%。
+            let mut total_percent: f32 = 0.;
+            for row in &mut rows[start..start + count] {
+                if let Some(p) = row.percent {
+                    let p = p.min(100. - total_percent);
+                    row.percent = Some(p);
+                    total_percent += p;
+                }
+            }
+            // 注意：Blink 的行组尺寸在跨行分配之前累加，跨行分配不更新它。
+            let mut size: Lu = rows[start..start + count]
+                .iter()
+                .map(|r| r.size)
+                .sum::<Lu>()
+                + spacing * (count as Lu - 1).max(0);
+            let mut cells: Vec<RowspanCell> = rowspans
+                .iter()
+                .copied()
+                .filter(|c| c.start >= start && c.start < start + count)
+                .collect();
+            sort_rowspans(&mut cells);
+            for c in cells {
+                let end = (c.start + c.rows).min(start + count);
+                distribute_excess(&mut rows[c.start..end], c.min, true, spacing, None);
+            }
+            let mut percent = None;
+            let mut constrained = false;
+            if let Some(g) = group {
+                let s = self.style(g);
+                match if vertical { s.width } else { s.height } {
+                    LengthOrAuto::Px(v) => {
+                        constrained = true;
+                        let fixed = lu(v);
+                        if fixed > size {
+                            distribute_excess(
+                                &mut rows[start..start + count],
+                                fixed,
+                                false,
+                                spacing,
+                                Some(fixed),
+                            );
+                            size = fixed;
+                        }
+                    }
+                    LengthOrAuto::Percent(p) => {
+                        constrained = true;
+                        percent = Some(p as f32);
+                    }
+                    _ => {}
+                }
+            }
+            sections.push(SectionSize {
+                start,
+                count,
+                size,
+                percent,
+                constrained,
+                tbody,
+                redistribute: false,
+            });
+        }
+        RowPlan {
+            sizes: rows.iter().map(|r| px(r.size)).collect(),
+            baselines: ascent.into_iter().map(|a| a.map(px)).collect(),
+            rows,
+            sections,
+            collapsed: self.collapsed_rows(plan),
+        }
+    }
+
+    /// 表格指定块尺寸（不含表格边框、内边距）大于各行组最小尺寸之和时，先分给行组再分给行
+    /// （`DistributeTableBlockSizeToSections`）。
+    pub(super) fn distribute_table_block(&self, plan: &Plan, rows: &mut RowPlan, content: f64) {
+        let total: Lu = rows.sections.iter().map(|s| s.size).sum();
+        let distributable = lu(content).max(0);
+        if distributable <= total {
+            return;
+        }
+        distribute_sections(
+            lu(plan.spacing[1]),
+            distributable,
+            &mut rows.sections,
+            &mut rows.rows,
+        );
+        rows.sizes = rows.rows.iter().map(|r| px(r.size)).collect();
+    }
+
+    /// 表格的内在行内尺寸（`TableLayoutAlgorithm::ComputeMinMaxSizes`）：网格 min / max 与标题
+    /// 最小尺寸取大；求内在尺寸时列百分比是否参与由 [`Self::allow_column_percentages`] 决定；
+    /// 固定布局且宽度为百分比时最大尺寸为 `kTableMaxInlineSize`。
     pub(super) fn table_intrinsic(&mut self, id: NodeId) -> (f64, f64) {
-        let t = self.table_data(id);
-        (
-            t.min_outer - horizontal(t.edges),
-            t.max_outer - horizontal(t.edges),
-        )
+        let plan = self.table_plan(id);
+        let caption = self.caption_min(&plan);
+        let edges = plan.edges[INLINE_START] + plan.edges[INLINE_END];
+        let (grid_min, grid_max) = plan.min_max(self.allow_column_percentages(id));
+        let min = grid_min.max(caption);
+        let mut max = grid_max.max(caption);
+        let vertical = plan.writing_mode.is_vertical();
+        let (length, _, _) = Self::inline_sizes(self.style(id), vertical);
+        if plan.fixed && matches!(length, LengthOrAuto::Percent(_)) {
+            max = px(TABLE_MAX);
+        }
+        (min - edges, max.max(min) - edges)
+    }
+
+    /// 横排单元格按物理左缘 `left`、行内尺寸 `w` 排版，块轴先放在第一行 `first_row`
+    /// （之后整体平移到所在行）。返回（按解决后边框换算的块尺寸, 首行基线, 绘制项区间）。
+    fn layout_table_cell(
+        &mut self,
+        cell: &GridCell,
+        cs: &ComputedStyle,
+        res: [f64; 4],
+        left: f64,
+        w: f64,
+        first_row: f64,
+    ) -> (f64, Option<f64>, std::ops::Range<usize>) {
+        let paint_start = self.display_items.len();
+        let content = (w - cs.padding[1] - cs.padding[3] - res[1] - res[3]).max(0.);
+        self.width_override.insert(cell.id, content);
+        // layout_block 按单元格自身的边框放内容；平移盒的起点，使内容落在解决后的边框之内。
+        let box_x = left + res[3] - cs.border_width[3] - cs.margin[3];
+        let lift = res[0] - cs.border_width[0];
+        // 完整 quirks 模式下 content-box 单元格的指定高度按 border-box 处理（Blink
+        // table_layout_utils.cc 的 table-cell-height-box-sizing-quirk）。单元格自身排版也要用
+        // 同一尺寸，否则按 content-box 撑出的高度会盖过 cell_block_size 算出的行高。
+        let quirk_height = match cs.height {
+            LengthOrAuto::Px(v)
+                if self.mode.in_quirks() && cs.box_sizing != BoxSizing::BorderBox =>
+            {
+                let vp = cs.padding[0] + cs.padding[2] + cs.border_width[0] + cs.border_width[2];
+                Some((v - vp).max(0.))
+            }
+            _ => None,
+        };
+        let saved_height = quirk_height.and_then(|h| self.height_override.insert(cell.id, h));
+        let result = self.layout_block(cell.id, box_x, first_row + lift, w, true);
+        if quirk_height.is_some() {
+            match saved_height {
+                Some(h) => self.height_override.insert(cell.id, h),
+                None => self.height_override.remove(&cell.id),
+            };
+        }
+        self.width_override.remove(&cell.id);
+        let block_size =
+            result.border_height - cs.border_width[0] - cs.border_width[2] + res[0] + res[2];
+        let baseline = if has_content(self, cell.id) {
+            Some(
+                result
+                    .first_baseline
+                    .map_or(block_size - res[2] - cs.padding[2], |b| b + lift),
+            )
+        } else {
+            None
+        };
+        (block_size, baseline, paint_start..self.display_items.len())
     }
 
     pub(super) fn layout_table(
@@ -274,22 +853,26 @@ impl LayoutContext<'_> {
         bfc: bool,
     ) -> BlockResult {
         let style = self.style(id).clone();
-        let t = self.table_data(id);
-        let width = self
-            .width_override
-            .get(&id)
-            .map(|&w| w + horizontal(t.edges))
-            .or_else(|| self.resolve_length_raw(style.width, Some(available)))
-            .unwrap_or_else(|| (available - horizontal(style.margin)).min(t.max_outer))
-            .max(t.min_outer);
-        let n = t.min.len();
-        let [gx, gy] = if n == 0 { [0.; 2] } else { t.gap };
-        let inside = width - horizontal(t.edges) - gx * (n + 1) as f64;
-        let mut cols = t.min;
-        let weights: Vec<f64> = t.max.iter().zip(&cols).map(|(a, b)| a - b).collect();
-        grow(&mut cols, inside.min(t.max.iter().sum()), &weights);
-        grow(&mut cols, inside, &t.max);
-        let extra = (available - width - horizontal(style.margin)).max(0.);
+        let plan = self.table_plan(id);
+        let caption_min = self.caption_min(&plan);
+        let overridden = self.width_override.get(&id).copied();
+        let assigned = self.table_inline_size(&plan, &style, available, overridden, caption_min);
+        let widths = plan.column_widths(assigned);
+        // 求行高用折叠前的列位置；有折叠列时单元格最终按折叠后的列位置排版（table_collapse.rs）。
+        let measure_offsets = plan.column_offsets(&widths);
+        let columns_collapsed = plan.has_collapsed_columns();
+        let offsets = if columns_collapsed {
+            plan.collapsed_column_offsets(&widths)
+        } else {
+            measure_offsets.clone()
+        };
+        let width = if columns_collapsed && overridden.is_none() {
+            plan.collapsed_inline_size(&offsets, caption_min)
+        } else {
+            assigned
+        };
+        let rtl = style.direction == Direction::Rtl;
+        let extra = (available - width - style.margin[1] - style.margin[3]).max(0.);
         let x = snap_layout_unit(
             ax + style.margin[3]
                 + if style.margin_auto[3] {
@@ -302,154 +885,171 @@ impl LayoutContext<'_> {
                     0.
                 },
         );
+        // 逻辑行内偏移换成物理横坐标。
+        let physical_x = |offset: f64, size: f64| {
+            if rtl {
+                x + width - offset - size
+            } else {
+                x + offset
+            }
+        };
         let top = snap_layout_unit(ay + if bfc { 0. } else { style.margin[0] });
         let mut y = top;
-        for &c in &t.captions {
+        for &c in &plan.grid.captions {
             if !self.style(c).table.caption_bottom {
                 y += self.layout_block(c, x, y, width, true).border_height;
             }
         }
-        let left = x + t.edges[3] + gx;
-        y += t.edges[0] + gy;
-        let track = inside + gx * n.saturating_sub(1) as f64;
-        let mut offsets = vec![0.];
-        for w in cols {
-            offsets.push(offsets.last().unwrap() + w + gx);
+        let grid_top = y;
+        let [gx, gy] = plan.spacing;
+        let first_row =
+            grid_top + plan.edges[BLOCK_START] + if plan.grid.rows.is_empty() { 0. } else { gy };
+
+        // 第一遍：按列宽排每个单元格，全部放在第一行的位置，之后整体平移。
+        let mut measured = Vec::with_capacity(plan.grid.cells.len());
+        let mut paint_ranges = Vec::with_capacity(plan.grid.cells.len());
+        for cell in plan.grid.cells.clone() {
+            let cs = self.style(cell.id).clone();
+            let (start, w) = plan.cell_extent(&measure_offsets, &cell);
+            let res = plan.to_physical(plan.cell_border(&cell, &cs));
+            let (block_size, baseline, painted) =
+                self.layout_table_cell(&cell, &cs, res, physical_x(start, w), w, first_row);
+            paint_ranges.push(painted);
+            let block_bp = res[0] + res[2] + cs.padding[0] + cs.padding[2];
+            let (css_block, percent) =
+                cell_block_size(cs.height, block_bp, cs.box_sizing, self.mode.in_quirks());
+            measured.push(MeasuredCell {
+                cell,
+                inline_start: start,
+                inline_size: w,
+                block_size,
+                baseline,
+                align: cs.table.align,
+                constrained: matches!(cs.height, LengthOrAuto::Px(_)),
+                css_block,
+                percent,
+            });
         }
-        let mut first = None;
-        let mut last = None;
-        let mut section: Option<(NodeId, f64)> = None;
-        let mut measured = Vec::new();
-        let mut heights = vec![0f64; t.rows.len()];
-        let mut spans = Vec::new();
-        for (i, row) in t.rows.iter().enumerate() {
-            heights[i] = self
-                .resolve_length_raw(self.style(row.id).height, None)
-                .unwrap_or_default();
-            let mut rendered = vec![];
-            for c in &row.cells {
-                let cs = self.style(c.id).clone();
-                let w = offsets[c.column + c.span] - offsets[c.column] - gx;
-                let offset = if style.direction == Direction::Rtl {
-                    track - offsets[c.column] - w
-                } else {
-                    offsets[c.column]
-                };
-                // 单元格布局仍沿用普通块的内容算法。合并边框时，外边界落在边框中线。
-                let trim = if style.table.collapse {
-                    cs.border_width.map(|b| b * 0.5)
-                } else {
-                    [0.; 4]
-                };
-                let content = (w - horizontal(cs.padding) - horizontal(cs.border_width)
-                    + horizontal(trim))
-                .max(0.);
-                self.width_override.insert(c.id, content);
-                let result = self.layout_block(
-                    c.id,
-                    left + offset - trim[3] - cs.margin[3],
-                    y - trim[0],
-                    w,
-                    true,
-                );
-                self.width_override.remove(&c.id);
-                let h = result.border_height - vertical(trim);
-                if c.rows == 1 {
-                    heights[i] = heights[i].max(h);
-                } else {
-                    spans.push((i, c.rows, h));
-                }
-                rendered.push((c.id, left + offset, w, h, result, trim[0], c.rows));
-            }
-            measured.push(rendered);
-        }
-        spans.sort_by_key(|(_, count, _)| *count);
-        for (i, count, h) in spans {
-            let rows = &mut heights[i..i + count];
-            let weights = Vec::from(&*rows);
-            grow(rows, h - gy * (count - 1) as f64, &weights);
-        }
+        let mut rows = self.table_rows(&plan, &measured, false);
+
         // CSS Tables：使用高度不能低于网格自然高度。定位时的百分比已在
         // 包含块坐标系里解析到内容区；非定位表格按其包含块的确定高度解析。
-        let edges = vertical(t.edges);
-        let target = self.height_override.get(&id).copied().or_else(|| {
+        let block_edges = plan.edges[BLOCK_START] + plan.edges[BLOCK_END];
+        let mut target = self.height_override.get(&id).copied().or_else(|| {
             self.resolve_length_raw(style.height, self.containing_block_definite_height(id))
-                .map(|h| Self::to_content_size(h, edges, style.box_sizing))
+                .map(|h| Self::to_content_size(h, block_edges, style.box_sizing))
         });
+        // 完整 quirks 模式下没有行组的空表格忽略指定的块尺寸
+        // （`TableLayoutAlgorithm::ComputeRows` 的 is_empty_quirks_mode_table）。
+        if self.mode.in_quirks() && table_sections(&plan).is_empty() {
+            target = None;
+        }
         if let Some(height) = target {
-            if heights.is_empty() {
-                y += height;
-            } else {
-                let weights = heights.clone();
-                let cells = (height - gy * (heights.len() + 1) as f64).max(0.);
-                grow(&mut heights, cells, &weights);
+            self.distribute_table_block(&plan, &mut rows, height);
+        }
+        rows.collapse_rows(&mut target, block_edges, gy);
+        self.hide_collapsed(&plan, &rows, columns_collapsed);
+        let row_offsets = rows.offsets(&plan, gy);
+
+        // 有折叠列时按折叠后的列位置重排单元格；行高沿用折叠前测得的值（Blink 先 ComputeRows，
+        // 再以 shrink_collapsed 重算列位置并排版单元格）。
+        if columns_collapsed {
+            for (m, painted) in measured.iter_mut().zip(&paint_ranges) {
+                let (start, w) = plan.cell_extent(&offsets, &m.cell);
+                let cs = self.style(m.cell.id).clone();
+                let res = plan.to_physical(plan.cell_border(&m.cell, &cs));
+                // 撤回测量时的绘制项，按新列宽重排。
+                self.display_items.discard(painted.clone());
+                let (block_size, baseline, _) =
+                    self.layout_table_cell(&m.cell, &cs, res, physical_x(start, w), w, first_row);
+                m.inline_start = start;
+                m.inline_size = w;
+                m.block_size = block_size;
+                m.baseline = baseline;
             }
         }
-        let mut positions = vec![y];
-        for &h in &heights {
-            positions.push(positions.last().unwrap() + h + gy);
-        }
-        let grid_y = y;
-        for (i, (row, rendered)) in t.rows.into_iter().zip(measured).enumerate() {
-            let rh = heights[i];
-            for (cell, cx, w, h, result, trim, count) in rendered {
-                let cell_height = positions[i + count] - positions[i] - gy;
-                let cs = self.style(cell);
-                let shift = if cs.align_top {
-                    0.
-                } else if cs.table.align_bottom {
-                    cell_height - h
-                } else {
-                    floor_layout_unit((cell_height - h) * 0.5)
-                };
-                let dy = y - grid_y + shift;
-                if dy > 0. {
-                    self.shift_subtree_y(cell, dy);
-                }
-                self.box_rects.insert(
-                    cell,
-                    Rect {
-                        x: cx,
-                        y,
-                        width: w,
-                        height: cell_height,
-                    },
-                );
-                if let Some(base) = result.first_baseline {
-                    first.get_or_insert(y - top + base - trim + shift);
-                }
-                if let Some(base) = result.last_baseline {
-                    last = Some(y - top + base - trim + shift);
-                }
+
+        // 第二遍：平移到所在行并按 vertical-align 放置内容。
+        let mut first_cell_baseline = None;
+        for m in &measured {
+            let cell_block = rows.cell_block(&m.cell, gy);
+            let shift = rows.align_shift(m, cell_block);
+            let dy = row_offsets[m.cell.row] + shift;
+            if dy != 0. {
+                self.shift_subtree_y(m.cell.id, dy);
             }
+            let cell_y = first_row + row_offsets[m.cell.row];
+            self.box_rects.insert(
+                m.cell.id,
+                Rect {
+                    x: physical_x(m.inline_start, m.inline_size),
+                    y: cell_y,
+                    width: m.inline_size,
+                    height: cell_block,
+                },
+            );
+            if m.cell.row == 0 && first_cell_baseline.is_none() {
+                first_cell_baseline = m.baseline.map(|b| cell_y - top + b + shift);
+            }
+        }
+        let track_start = plan.edges[INLINE_START] + gx;
+        let track = (width - plan.edges[INLINE_START] - plan.edges[INLINE_END] - 2. * gx).max(0.);
+        let row_x = physical_x(track_start, track);
+        let mut first = None;
+        let mut last = None;
+        for (i, row) in plan.grid.rows.iter().enumerate() {
+            let row_y = first_row + row_offsets[i];
             self.box_rects.insert(
                 row.id,
                 Rect {
-                    x: left,
-                    y,
+                    x: row_x,
+                    y: row_y,
                     width: track,
-                    height: rh,
+                    height: rows.sizes[i],
                 },
             );
-            if let Some(g) = row.group {
-                let start = section
-                    .filter(|(id, _)| *id == g)
-                    .map_or(y, |(_, start)| start);
-                section = Some((g, start));
-                self.box_rects.insert(
-                    g,
-                    Rect {
-                        x: left,
-                        y: start,
-                        width: track,
-                        height: y + rh - start,
-                    },
-                );
+            if let Some(b) = rows.baselines[i] {
+                first.get_or_insert(row_y - top + b);
+                last = Some(row_y - top + b);
             }
-            y += rh + gy;
         }
-        y += t.edges[2];
-        for c in t.captions {
+        for group in &plan.grid.groups {
+            if group.start == group.end {
+                continue;
+            }
+            let start = first_row + row_offsets[group.start];
+            self.box_rects.insert(
+                group.id,
+                Rect {
+                    x: row_x,
+                    y: start,
+                    width: track,
+                    height: rows.span_size(&row_offsets, group.start, group.end),
+                },
+            );
+        }
+        let first = first.or(first_cell_baseline);
+        let last = last.or(first);
+        // 网格块尺寸不小于表格指定的块尺寸（`EndTableBoxLayout` 的 minimal_table_grid_block_size）。
+        let grid_block = if plan.grid.rows.is_empty() {
+            target.unwrap_or(0.)
+        } else {
+            (row_offsets[rows.sizes.len()] + gy).max(target.unwrap_or(0.))
+        };
+        // 列与列组的矩形：行内取列位置，块轴取全部行组的并集。
+        let (sections_start, sections_size) = if plan.grid.rows.is_empty() {
+            (top, 0.)
+        } else {
+            (first_row, row_offsets[rows.sizes.len()] - gy)
+        };
+        self.place_table_columns(&plan, &offsets, (x, top), &|start, size| Rect {
+            x: physical_x(start, size),
+            y: sections_start,
+            width: size,
+            height: sections_size,
+        });
+        y = grid_top + plan.edges[BLOCK_START] + grid_block + plan.edges[BLOCK_END];
+        for &c in &plan.grid.captions {
             if self.style(c).table.caption_bottom {
                 y += self.layout_block(c, x, y, width, true).border_height;
             }
@@ -469,7 +1069,59 @@ impl LayoutContext<'_> {
             margin_bottom: MarginStrut::from_margin(style.margin[2]),
             collapsed_through: false,
             first_baseline: first,
-            last_baseline: last,
+            // 行内表格的基线是首行基线（CSS 2.2 §17.5.3）。
+            last_baseline: if style.table.inline { first } else { last },
         }
+    }
+}
+
+/// 行组划分（Blink `TableGroupedChildren` 的遍历顺序）：每个行组（含空行组）一段，
+/// 直接位于表格下的连续行视为一个匿名 tbody。返回（起始行、行数、行组元素、是否按 tbody 对待）；
+/// 第一个 thead（排在最前）与第一个 tfoot（排在最后）不按 tbody 对待。
+pub(super) fn table_sections(plan: &Plan) -> Vec<(usize, usize, Option<NodeId>, bool)> {
+    let grid = &plan.grid;
+    let mut out = Vec::new();
+    let mut pos = 0;
+    let last = grid.groups.len().saturating_sub(1);
+    for (k, g) in grid.groups.iter().enumerate() {
+        if g.start > pos {
+            out.push((pos, g.start - pos, None, true));
+        }
+        let head = k == 0 && g.role == Role::Header;
+        let foot = k == last && g.role == Role::Footer;
+        out.push((g.start, g.end - g.start, Some(g.id), !head && !foot));
+        pos = pos.max(g.end);
+    }
+    if pos < grid.rows.len() {
+        out.push((pos, grid.rows.len() - pos, None, true));
+    }
+    out
+}
+
+/// 单元格指定块尺寸（`ComputeMinimumRowBlockSize`）：固定长度换成含边框内边距的边框盒尺寸
+/// （border-box 时不小于边框内边距；不看 min / max），百分比原样返回。
+///
+/// 表格单元格高度 box-sizing quirk（quirks.spec.whatwg.org
+/// #the-table-cell-height-box-sizing-quirk）：完整 quirks 模式下 content-box 的单元格也按
+/// border-box 处理，即指定高度含边框与内边距。
+pub(super) fn cell_block_size(
+    length: LengthOrAuto,
+    block_bp: f64,
+    sizing: BoxSizing,
+    quirks: bool,
+) -> (Option<Lu>, Option<f32>) {
+    let bp = lu(block_bp);
+    match length {
+        LengthOrAuto::Px(v) => {
+            let v = lu(v);
+            let size = if quirks || sizing == BoxSizing::BorderBox {
+                v.max(bp)
+            } else {
+                v + bp
+            };
+            (Some(size), None)
+        }
+        LengthOrAuto::Percent(p) => (None, Some(p as f32)),
+        _ => (None, None),
     }
 }

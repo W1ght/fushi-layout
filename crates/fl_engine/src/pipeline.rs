@@ -448,6 +448,7 @@ impl FrameEnv<'_> {
             viewport_height: opts.viewport_height,
             device_pixel_ratio: opts.device_pixel_ratio,
             scrollbar_theme: Default::default(),
+            mode: mode.into(),
         };
         let (output, mut scene) = {
             let registry = &font_registry;

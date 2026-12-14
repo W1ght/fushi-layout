@@ -105,7 +105,10 @@ impl LayoutContext<'_> {
             self.dom.tag_name(id) == Some("details") && self.dom.attr(id, "open").is_none();
         let mut out = Vec::new();
         for &child in &self.dom.node(id).children {
-            if !matches!(self.dom.node(child).kind, NodeKind::Element { .. }) {
+            // 因排版而隐藏的盒（`visibility: collapse` 的行等，见 table_collapse.rs）整棵子树不绘制。
+            if !matches!(self.dom.node(child).kind, NodeKind::Element { .. })
+                || self.hidden_by_layout.contains(&child)
+            {
                 continue;
             }
             if closed {

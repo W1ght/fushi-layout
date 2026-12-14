@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>怪异模式的单元格规则：nowrap 最小宽度、单元格高度按 border-box、空表格忽略高度</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 10px; border-spacing: 2px; }
+td { border: 1px solid #333; padding: 4px; }
+.narrow { width: 60px; }
+</style>
+</head>
+<body>
+<!-- nowrap 属性加指定宽度：怪异模式下最小宽度不小于指定宽度，窄表格被撑开。 -->
+<table class="narrow">
+  <tr><td nowrap style="width: 140px">ok</td><td>pine cone</td></tr>
+</table>
+<!-- 只有 white-space: nowrap 样式、没有属性时不抬高。 -->
+<table class="narrow">
+  <tr><td style="width: 140px; white-space: nowrap">ok</td><td>pine cone</td></tr>
+</table>
+<!-- 单元格指定高度：怪异模式下包含内边距与边框。 -->
+<table>
+  <tr><td style="height: 40px; padding: 10px">harbor</td><td>tide</td></tr>
+</table>
+<table>
+  <tr><td height="40" style="padding: 10px">harbor</td><td>tide</td></tr>
+</table>
+<!-- 没有行组的空表格：怪异模式下忽略指定高度；有空 tbody 时照常。 -->
+<div style="border: 1px solid #999"><table style="height: 50px; border: 2px solid #c00"></table></div>
+<div style="border: 1px solid #999"><table style="height: 50px; border: 2px solid #c00"><tbody></tbody></table></div>
+</body>
+</html>

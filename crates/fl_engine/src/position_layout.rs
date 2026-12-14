@@ -191,6 +191,10 @@ impl LayoutContext<'_> {
         let style = self.style(id);
         let ps = self.style(parent);
         let content = self.content_box(parent);
+        // CSS Flexbox 1 §4.1：弹性容器的脱流子盒按「唯一弹性项目」求静态位置。
+        if matches!(ps.display, Display::Flex | Display::InlineFlex) && !ps.grid.active {
+            return self.flex_static_origin(id, parent, rect, content);
+        }
         let (right, bottom) = axis_start(ps.writing_mode, ps.direction);
         let [mt, mr, mb, ml] = style.margin;
         let mut x = if right {

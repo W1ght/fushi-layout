@@ -1099,7 +1099,7 @@ function installDom(global, native, options) {
   class Document extends Node {
     constructor(id) {
       super(id, 9, '#document');
-      defineData(this, 'compatMode', 'CSS1Compat');
+      defineData(this, 'compatMode', native.getCompatMode(id));
       defineData(this, 'defaultView', global);
       defineData(this, 'location', global.location);
       defineData(this, 'implementation', {

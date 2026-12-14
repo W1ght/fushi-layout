@@ -258,9 +258,46 @@ pub struct ScriptDom {
     /// 文档是否启用脚本（HTML「scripting flag」）：决定 `<noscript>` 的内容按原始文本还是按标记解析，
     /// 序列化时也据此决定 `<noscript>` 的文本是否原样输出。禁用脚本的沙箱子框架为假。
     scripting: bool,
+    /// 解析时遇到的 DOCTYPE（名, 公共标识符, 系统标识符）；没有 DOCTYPE 时为 None。
+    doctype: Option<(String, String, String)>,
+    /// 解析器按 HTML §13.2.6.4.1 判定的文档模式。
+    quirks_mode: QuirksMode,
+}
+
+/// 按原样写回 DOCTYPE（含公共 / 系统标识符），使重新解析得到同一文档模式。
+/// HTML 片段序列化算法只写 `<!DOCTYPE name>`，会把 `HTML 4.01 Transitional` 等怪异 / 有限怪异
+/// DOCTYPE 变成标准模式，所以快照不能用它。
+fn doctype_markup(name: &str, public_id: &str, system_id: &str) -> String {
+    let quote = |id: &str| {
+        if id.contains('"') {
+            format!("'{id}'")
+        } else {
+            format!("\"{id}\"")
+        }
+    };
+    let mut out = format!("<!DOCTYPE {name}");
+    if !public_id.is_empty() {
+        out.push_str(" PUBLIC ");
+        out.push_str(&quote(public_id));
+        if !system_id.is_empty() {
+            out.push(' ');
+            out.push_str(&quote(system_id));
+        }
+    } else if !system_id.is_empty() {
+        out.push_str(" SYSTEM ");
+        out.push_str(&quote(system_id));
+    }
+    out.push('>');
+    out
 }
 
 impl ScriptDom {
+    /// 主文档是否处于完整 quirks 模式（`document.compatMode` 为 `BackCompat`）。
+    /// limited-quirks 的 compatMode 仍是 `CSS1Compat`（DOM §4.5）。
+    pub fn in_quirks_mode(&self) -> bool {
+        self.quirks_mode == QuirksMode::Quirks
+    }
+
     /// 解析完整 HTML5 文档（不设任何上限，见 [`ScriptDom::set_dom_limits`]）。
     pub fn parse_document(html: &str) -> Self {
         Self::parse_with(html, &DomLimits::UNLIMITED, false)
@@ -1179,9 +1216,13 @@ impl ScriptDom {
         out
     }
 
-    /// 序列化完整文档 HTML（带 `<!DOCTYPE html>`）。
+    /// 序列化完整文档 HTML。DOCTYPE 按解析时的原样写回（没有 DOCTYPE 就不写），
+    /// 使排版端重新解析快照时得到与原文档相同的文档模式。
     pub fn serialize_document(&self) -> String {
-        let mut out = String::from("<!DOCTYPE html>");
+        let mut out = match &self.doctype {
+            Some((name, public_id, system_id)) => doctype_markup(name, public_id, system_id),
+            None => String::new(),
+        };
         for &c in &self.nodes[self.document].children {
             self.serialize_node(c, &mut out);
         }
@@ -1799,6 +1840,8 @@ struct ArenaSink {
     depths: RefCell<Vec<usize>>,
     limits: SinkLimits,
     status: Rc<SinkStatus>,
+    doctype: RefCell<Option<(String, String, String)>>,
+    quirks_mode: Cell<QuirksMode>,
 }
 
 impl ArenaSink {
@@ -1815,6 +1858,8 @@ impl ArenaSink {
             depths: RefCell::new(vec![0]),
             limits,
             status,
+            doctype: RefCell::new(None),
+            quirks_mode: Cell::new(QuirksMode::NoQuirks),
         }
     }
 
@@ -1935,6 +1980,8 @@ impl TreeSink for ArenaSink {
             generations: Vec::new(),
             retired: 0,
             scripting: true,
+            doctype: self.doctype.into_inner(),
+            quirks_mode: self.quirks_mode.get(),
         };
         dom.recount();
         dom
@@ -2034,10 +2081,16 @@ impl TreeSink for ArenaSink {
 
     fn append_doctype_to_document(
         &self,
-        _name: StrTendril,
-        _public_id: StrTendril,
-        _system_id: StrTendril,
+        name: StrTendril,
+        public_id: StrTendril,
+        system_id: StrTendril,
     ) {
+        // 树构造器只在 initial 插入模式接受 DOCTYPE，因此至多一个。
+        *self.doctype.borrow_mut() = Some((
+            name.to_string(),
+            public_id.to_string(),
+            system_id.to_string(),
+        ));
     }
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
@@ -2048,7 +2101,9 @@ impl TreeSink for ArenaSink {
         x == y
     }
 
-    fn set_quirks_mode(&self, _mode: QuirksMode) {}
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.quirks_mode.set(mode);
+    }
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
         if self.status.tripped() {

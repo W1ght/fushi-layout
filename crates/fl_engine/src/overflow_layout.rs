@@ -389,6 +389,12 @@ impl LayoutContext<'_> {
         let style = self.style(id);
         let clamp_lines = style.overflow_ext.line_clamp;
         let vertical = style.writing_mode != WritingMode::HorizontalTb;
+        // 入口分派：竖排表格走表格算法（列沿物理竖直方向排列，行沿块轴推进，见
+        // table_vertical.rs），其余走块流。表格是独立格式化上下文，仍在下面的截断作用域内。
+        let table = !is_root_html
+            && style.display != crate::style::Display::None
+            && vertical
+            && style.table.role == crate::style::TableRole::Table;
         let independent = is_bfc_root || style.flow_root || self.establishes_independent_fc(id);
         let saved_clamp = if clamp_lines > 0 && vertical {
             Some(self.overflow.clamp.replace(Clamp {
@@ -404,16 +410,27 @@ impl LayoutContext<'_> {
             None
         };
         let clamped_before = self.overflow.clamp.is_some_and(|c| c.bottom.is_some());
-        let mut result = self.layout_vertical_block_flow(
-            id,
-            origin_x,
-            avail_y,
-            containing_height,
-            is_bfc_root,
-            is_root_html,
-            content_height_override,
-            parent_wm,
-        );
+        let mut result = if table {
+            self.layout_vertical_table(
+                id,
+                origin_x,
+                avail_y,
+                containing_height,
+                is_bfc_root,
+                content_height_override,
+            )
+        } else {
+            self.layout_vertical_block_flow(
+                id,
+                origin_x,
+                avail_y,
+                containing_height,
+                is_bfc_root,
+                is_root_html,
+                content_height_override,
+                parent_wm,
+            )
+        };
         if !clamped_before && vertical {
             self.apply_vertical_clamp_size(id, &mut result);
         }

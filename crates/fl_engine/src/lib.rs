@@ -8,6 +8,7 @@ pub mod counter_style;
 pub mod css_math;
 pub mod data_url;
 pub mod display_list;
+pub mod document_mode;
 pub mod dom;
 mod export;
 pub mod font_features;
