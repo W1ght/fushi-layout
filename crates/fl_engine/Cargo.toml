@@ -1,6 +1,6 @@
 [package]
 name = "fl_engine"
-description = "fushi-layout 排版核心起步原型：HTML5 解析、CSS 级联、ICU4X 切分、HarfBuzz 系整形、块/行内布局、显示列表与 fl-tree/1 转储。"
+description = "fushi-layout 排版核心：HTML5 解析、CSS 级联、ICU4X 切分、HarfBuzz 系整形、块/行内布局、显示列表与 fl-tree/1 转储。"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,16 +12,33 @@ publish = false
 name = "fl-engine"
 path = "src/main.rs"
 
+[features]
+windows-skia = ["dep:skia-safe"]
+
+# 独立可选的 Windows 对照后端。禁止找不到预编译库时隐式编译整个 Skia。
+[target.'cfg(windows)'.dependencies]
+skia-safe = { version = "=0.158.0", features = ["no-compile"], optional = true }
+
 [dependencies]
+base64 = "0.22"
+sha2 = "0.10"
+fl_script = { path = "../fl_script" }
+tiny-skia = "0.11"
+resvg = { version = "0.45", default-features = false }
+brotli-decompressor.workspace = true
 fl_tree = { path = "../fl_tree" }
 html5ever.workspace = true
 icu_properties.workspace = true
 icu_segmenter.workspace = true
+icu_collections = "1.5"
+icu_provider = "1.5"
+miniz_oxide.workspace = true
 rustybuzz.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unicode-bidi.workspace = true
 unicode-ccc.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 fl_conformance = { path = "../fl_conformance" }

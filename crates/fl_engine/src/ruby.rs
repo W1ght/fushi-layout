@@ -11,6 +11,14 @@ use rustybuzz::Feature;
 use crate::fonts::{FontMetrics, LoadedFont};
 use crate::text::{is_cjk_expansion_char, shape_run, ShapeOptions, ShapedGlyph, ShapedRun};
 
+/// 词间空格之后或中日韩文字的两侧可以分配额外间距。
+pub(crate) fn ruby_expansion_gap(left: &str, right: &str) -> bool {
+    left.chars()
+        .next_back()
+        .is_some_and(|ch| ch == ' ' || is_cjk_expansion_char(ch))
+        || right.chars().next().is_some_and(is_cjk_expansion_char)
+}
+
 /// 对一条 Ruby 基文或注音的字素簇前进宽度按 `ruby-align: space-around` 展开到 `target_size`。
 ///
 /// 返回 `(每个字素簇调整后的占位宽度, 首字符前的左/上内缩 inset)`。
@@ -29,19 +37,11 @@ pub fn distribute_ruby_space_around(
         return (natural_advances.to_vec(), 0.0);
     }
 
-    // 统计相邻字素簇之间的内部扩展机会（任意一侧为 CJK 字符或空白）。
+    // 统计相邻字素簇之间的内部扩展机会（任意一侧为 CJK 字符，或位于词间空格之后）。
     let mut gap_after = vec![false; n];
     let mut num_gaps: usize = 0;
     for i in 0..n.saturating_sub(1) {
-        let left_cjk = cluster_texts[i]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c == ' ' || is_cjk_expansion_char(c));
-        let right_cjk = cluster_texts[i + 1]
-            .chars()
-            .next()
-            .is_some_and(|c| c == ' ' || is_cjk_expansion_char(c));
-        if left_cjk || right_cjk {
+        if ruby_expansion_gap(cluster_texts[i], cluster_texts[i + 1]) {
             gap_after[i] = true;
             num_gaps += 1;
         }
@@ -86,15 +86,24 @@ pub fn horizontal_rt_vertical_span(
     under: bool,
 ) -> (f64, f64) {
     if under {
-        let base_em_bottom = base_text_top_y + base_metrics.ascent + base_metrics.typo_descent;
+        // 末像素下标加一得到字面边界。两者之间的距离由 typo 度量确定，
+        // 不把 rt 字体自带的额外行距计入基线距离。
+        let base_em_bottom = base_text_top_y
+            + base_metrics.ascent
+            + (base_metrics.typo_descent + 1.0).min(base_metrics.descent)
+            + (rt_metrics.typo_ascent + 1.0).min(rt_metrics.ascent)
+            - rt_metrics.ascent;
         if rt_is_empty {
             (base_em_bottom + rt_metrics.ascent, 0.0)
         } else {
             (base_em_bottom, rt_metrics.line_height_normal)
         }
     } else {
-        let base_em_top = base_text_top_y + (base_metrics.ascent - base_metrics.typo_ascent);
-        let rt_top = base_em_top - rt_metrics.line_height_normal;
+        let base_em_top = base_text_top_y + base_metrics.ascent
+            - (base_metrics.typo_ascent + 1.0).min(base_metrics.ascent);
+        let rt_top = base_em_top
+            - (rt_metrics.typo_descent + 1.0).min(rt_metrics.descent)
+            - rt_metrics.ascent;
         if rt_is_empty {
             (rt_top + rt_metrics.ascent, 0.0)
         } else {
@@ -139,7 +148,7 @@ pub struct CombinedRun {
     pub glyphs: Vec<ShapedGlyph>,
 }
 
-/// 对没有装饰线的 `text-combine-upright: all` 片段执行水平整形。
+/// 对没有装饰线的 `text-combine-upright: all` 片段执行水平整形；横向两端可各探出 0.05em（CSS Writing Modes §10.1.1）。
 pub fn shape_text_combine(
     text: &str,
     cluster_ranges: &[(usize, usize)],
@@ -148,7 +157,7 @@ pub fn shape_text_combine(
     font_weight: u16,
     lang: Option<&str>,
 ) -> CombinedRun {
-    let (mut run, scale) = fit_text_combine(
+    shape_combined_glyphs(
         text,
         cluster_ranges,
         font,
@@ -156,8 +165,34 @@ pub fn shape_text_combine(
         font_weight,
         lang,
         font_size * 1.1,
+    )
+    .0
+}
+
+/// 同 [`fit_text_combine`]，但字形坐标、前进量与簇宽已按横向缩放率压缩；同时返回该比例，
+/// 栅格化时仍需按它缩放轮廓。`limit` 是组合盒可用宽度（有上、下划线时 Blink 只给 1em）。
+pub(crate) fn shape_combined_glyphs(
+    text: &str,
+    cluster_ranges: &[(usize, usize)],
+    font: &LoadedFont,
+    font_size: f64,
+    font_weight: u16,
+    lang: Option<&str>,
+    limit: f64,
+) -> (CombinedRun, f64) {
+    let (mut run, scale) = fit_text_combine(
+        text,
+        cluster_ranges,
+        font,
+        font_size,
+        font_weight,
+        lang,
+        limit,
     );
-    run.total_width *= scale;
+    if scale < 1.0 {
+        // 压缩后总宽恰为上限，避免乘法舍入误差影响居中。
+        run.total_width = limit;
+    }
     for w in &mut run.cluster_widths {
         *w *= scale;
     }
@@ -165,7 +200,7 @@ pub fn shape_text_combine(
         glyph.x_advance *= scale;
         glyph.x_offset *= scale;
     }
-    run
+    (run, scale)
 }
 
 /// 返回局部坐标中的整形结果和横向缩放率。布局端须先求每个簇的局部矩形，再变换到行内。

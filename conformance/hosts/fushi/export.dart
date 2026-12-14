@@ -1,5 +1,5 @@
 // Fushi 宿主对照 · 导出端：走 Fushi 真实查词管线（fushi_dictionary 的 FushiDicts FFI 引擎 +
-// buildPopupJsonFromLookup，与 app / 无头服务端 `ServerDictionaryHost.search` 同一条链），
+// runLocalLookup + LookupDocument.toPopupJson，与 app / 无头服务端 `ServerDictionaryHost.lookup` 同一条链），
 // 从本机已导入的词典里确定性抽样，产出弹窗页面要的 `lookupEntries`（popupJson）、词典 CSS、
 // 条目引用的媒体与脚本资源。
 //
@@ -10,10 +10,12 @@
 //
 // 用法：dart run --packages=<pkgcfg> export.dart <config.json>
 
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:fushi_dictionary/engine_testing.dart' show EngineUnderTest;
 import 'package:fushi_dictionary/fushi_dictionary_core.dart';
 
 /// run.mjs 传进来的单部词典元数据（来自 fushi.db 的 dictionary_metadata）。
@@ -114,41 +116,77 @@ class RecordHead {
   final String reading;
 }
 
-/// 旧式索引 `hash.table`（[u32 capacity][(u64 hash, u64 offset) × capacity]）+ `blobs.bin`
-/// 的只读枚举。格式见 Fushi native/fushidicts/fushidicts_src/hash/dict_index.hpp。
-class LegacyDictIndex {
-  LegacyDictIndex._(this._table, this._blobs, this._blobsLength);
+/// 与 Fushi hash/dict_index.hpp、key_index.hpp 同口径，只读枚举，不触发升级。
+typedef IndexSlot = ({int offset, bool single});
 
-  static LegacyDictIndex? open(String dir) {
-    if (File('$dir/key.index').existsSync()) {
-      throw StateError('词典使用 key.index 新索引，本导出器尚未支持');
+class DictIndex {
+  DictIndex._(this._table, this._blobs, this._blobsLength, this._bucketed);
+
+  static DictIndex? open(String dir) {
+    final keys = File('$dir/key.index');
+    if (keys.existsSync()) {
+      final bytes = keys.readAsBytesSync();
+      if (bytes.length >= 64 &&
+          String.fromCharCodes(bytes, 0, 8) == 'FDKEYIX1') {
+        final header = ByteData.sublistView(bytes);
+        final buckets = header.getUint64(16, Endian.little);
+        final count = header.getUint64(24, Endian.little);
+        final file = header.getUint32(32, Endian.little);
+        final blobs = File(file == 0 ? '$dir/blobs.bin' : '$dir/blobs3.bin');
+        if (header.getUint32(8, Endian.little) == 1 &&
+            header.getUint32(12, Endian.little) == 8 &&
+            buckets > 0 &&
+            buckets < 0xffffffff &&
+            bytes.length == 64 + 64 * buckets &&
+            count >= 0 &&
+            count <= 8 * buckets &&
+            file <= 1 &&
+            blobs.existsSync()) {
+          final raf = blobs.openSync();
+          return DictIndex._(bytes, raf, raf.lengthSync(), true);
+        }
+      }
     }
-    final File table = File('$dir/hash.table');
-    final File blobs = File('$dir/blobs.bin');
-    if (!table.existsSync() || !blobs.existsSync()) return null;
-    final RandomAccessFile raf = blobs.openSync();
-    return LegacyDictIndex._(table.readAsBytesSync(), raf, raf.lengthSync());
+    final table = File('$dir/hash.table');
+    final blobs = File('$dir/blobs.bin');
+    if (!table.existsSync() || !blobs.existsSync()) {
+      if (keys.existsSync()) throw const FormatException('词典键索引或记录文件无效');
+      return null;
+    }
+    final bytes = table.readAsBytesSync();
+    final raf = blobs.openSync();
+    return DictIndex._(bytes, raf, raf.lengthSync(), false);
   }
 
   final Uint8List _table;
   final RandomAccessFile _blobs;
   final int _blobsLength;
+  final bool _bucketed;
 
-  /// 非空槽里的偏移表位置（每个键一个）。
-  List<int> slotOffsets() {
-    final ByteData bd = ByteData.sublistView(_table);
-    if (_table.length < 4) return const <int>[];
-    int capacity = bd.getUint32(0, Endian.little);
-    final int maxSlots = (_table.length - 4) ~/ 16;
-    if (capacity > maxSlots) capacity = maxSlots;
-    final List<int> out = <int>[];
-    for (int i = 0; i < capacity; i++) {
-      final int at = 4 + i * 16;
-      final int h = bd.getUint64(at, Endian.little);
-      if (h == 0) continue;
-      out.add(bd.getUint64(at + 8, Endian.little));
+  Iterable<IndexSlot> slots() sync* {
+    final bd = ByteData.sublistView(_table);
+    if (_bucketed) {
+      // 桶的前 32 字节为八个标记字，后 32 字节为对应的偏移。单记录槽直接指向记录。
+      for (int bucket = 64; bucket < _table.length; bucket += 64) {
+        for (int at = bucket; at < bucket + 32; at += 4) {
+          final word = bd.getUint32(at, Endian.little);
+          if (word & 0x40000000 == 0) continue;
+          yield (
+            offset: bd.getUint32(at + 32, Endian.little),
+            single: word & 0x80000000 != 0,
+          );
+        }
+      }
+      return;
     }
-    return out;
+    if (_table.length < 4) return;
+    final capacity = bd.getUint32(0, Endian.little);
+    for (int i = 0; i < capacity && 4 + (i + 1) * 16 <= _table.length; i++) {
+      final at = 4 + i * 16;
+      if (bd.getUint64(at, Endian.little) != 0) {
+        yield (offset: bd.getUint64(at + 8, Endian.little), single: false);
+      }
+    }
   }
 
   Uint8List _read(int offset, int len) {
@@ -157,14 +195,15 @@ class LegacyDictIndex {
     return _blobs.readSync(len);
   }
 
-  /// 偏移表 [u32 count][u64 × count] 的第一条记录的记录头。
-  RecordHead? firstRecord(int listOffset) {
-    final Uint8List head = _read(listOffset, 12);
-    if (head.length < 12) return null;
-    final ByteData bd = ByteData.sublistView(head);
-    final int count = bd.getUint32(0, Endian.little);
-    if (count == 0) return null;
-    final int rec = bd.getUint64(4, Endian.little);
+  RecordHead? firstRecord(IndexSlot slot) {
+    int rec = slot.offset;
+    if (!slot.single) {
+      final head = _read(rec, 12);
+      if (head.length < 12) return null;
+      final bd = ByteData.sublistView(head);
+      if (bd.getUint32(0, Endian.little) == 0) return null;
+      rec = bd.getUint64(4, Endian.little);
+    }
     final Uint8List r = _read(rec, 3 + 0xFFFF + 2 + 0xFFFF);
     if (r.length < 3) return null;
     final ByteData rd = ByteData.sublistView(r);
@@ -193,20 +232,29 @@ class LegacyDictIndex {
 
 /// 按 seed 确定性打乱后依次取记录头，返回最多 [want] 个不同的 term 表记。
 List<String> sampleHeadwords(String dir, int want, int seed) {
-  final LegacyDictIndex? idx = LegacyDictIndex.open(dir);
+  if (want <= 0) return const <String>[];
+  final idx = DictIndex.open(dir);
   if (idx == null) return const <String>[];
   try {
-    final List<int> slots = idx.slotOffsets();
-    final List<(int, int)> keyed = <(int, int)>[
-      for (int i = 0; i < slots.length; i++) (splitmix64(seed ^ i), slots[i]),
-    ]..sort(((int, int) a, (int, int) b) => a.$1.compareTo(b.$1));
+    // 只保留最多会探测到的前缀，避免为数百万个键分配列表再全量排序。
+    // splitmix64 是 64 位排列，顺序号不同则优先级不同；按有符号整数升序与旧抽样一致。
+    final candidates = SplayTreeMap<int, IndexSlot>();
+    final limit = 50 * want + 1;
+    int sequence = 0;
+    for (final slot in idx.slots()) {
+      final priority = splitmix64(seed ^ sequence++);
+      if (candidates.length == limit) {
+        final last = candidates.lastKey()!;
+        if (priority >= last) continue;
+        candidates.remove(last);
+      }
+      candidates[priority] = slot;
+    }
     final List<String> out = <String>[];
     final Set<String> seen = <String>{};
-    int tries = 0;
-    for (final (int, int) k in keyed) {
-      if (out.length >= want || tries > want * 50) break;
-      tries++;
-      final RecordHead? r = idx.firstRecord(k.$2);
+    for (final slot in candidates.values) {
+      if (out.length >= want) break;
+      final RecordHead? r = idx.firstRecord(slot);
       if (r == null || r.type != 0) continue;
       final String e = r.expression.trim();
       if (e.isEmpty || e.length > 32 || !seen.add(e)) continue;
@@ -355,58 +403,65 @@ class Exporter {
       ),
   ];
 
-  /// 与 ServerDictionaryHost.refresh 同一装载：按 order 排序 → 分桶 → initializeTyped。
-  void load(List<DictMeta> dicts) {
+  /// 与 ServerDictionaryHost.refresh 同一装载：按 order 排序、分桶、交给引擎 isolate。
+  Future<void> load(List<DictMeta> dicts, {bool sampleQueries = false}) async {
     final List<DictMeta> sorted = <DictMeta>[...dicts]
       ..sort((DictMeta a, DictMeta b) => a.order.compareTo(b.order));
     final List<DictPathEntry> entries = entriesFor(sorted);
     final b = bucketDictPaths(entries);
-    FushiDicts.initializeTyped(
+    final spec = EngineLoadSpec(
       termPaths: b.term,
       freqPaths: b.freq,
       pitchPaths: b.pitch,
       kanjiPaths: b.kanji,
       termLanguages: termDictLanguagesOf(entries),
     );
+    await FushiDicts.schedule(spec);
+    await FushiDicts.loadPendingAsync();
+    // 仅选查询词时需要原始引擎结果的词性规则；最终查词、弹窗和媒体走正式异步接口。
+    if (sampleQueries) {
+      EngineUnderTest.load(
+        termPaths: spec.termPaths,
+        freqPaths: spec.freqPaths,
+        pitchPaths: spec.pitchPaths,
+        kanjiPaths: spec.kanjiPaths,
+        termLanguages: spec.termLanguages,
+      );
+    }
   }
 
-  /// 与 ServerDictionaryHost.search 同一条链：lookup（上限 = 词头预算）→ buildPopupJsonFromLookup。
-  ({
-    String popupJson,
-    List<FushiLookupResult> results,
-    List<FushiKanjiResult> kanji,
-  })?
-  search(String term, List<String> order, Set<String> hidden) {
-    final String t = term.trim();
-    if (t.isEmpty) return null;
-    final List<FushiLookupResult> results = FushiDicts.instance.lookup(
-      t,
-      maxResults: cfg.maxTerms,
-      excludedDictionaries: hidden,
-    );
-    if (results.isEmpty) return null;
-    final List<FushiKanjiResult> kanji = t.runes.length == 1
-        ? FushiDicts.instance.queryKanji(t)
-        : const <FushiKanjiResult>[];
-    return (
-      popupJson: buildPopupJsonFromLookup(
-        results: results,
-        maximumTerms: cfg.maxTerms,
-        hiddenDictionaries: hidden,
-        dictionaryOrder: order,
+  Future<({String popupJson, List<FushiKanjiResult> kanji})?> search(
+    String term,
+    List<String> order,
+    Set<String> hidden,
+  ) async {
+    final text = prepareLookupText(term);
+    if (text.isBlank) return null;
+    final outcome = await runLocalLookup(
+      text: text,
+      maxTerms: cfg.maxTerms,
+      selection: DictionarySelection(
+        hiddenDictionaryNames: hidden,
+        termDictionaryOrder: order,
+        hiddenKanjiDictionaryNames: hidden,
       ),
-      results: results,
-      kanji: kanji,
     );
+    if (outcome == null || outcome.superseded)
+      throw StateError('查词引擎未就绪或请求被替代');
+    final doc = outcome.result?.document;
+    if (doc == null || doc.headwords.isEmpty) return null;
+    return (popupJson: doc.toPopupJson(), kanji: doc.kanji);
   }
 
   /// 收集 popupJson 里每条 glossary 引用的媒体与脚本，取字节（data: URL / 脚本文本）。
-  ({
-    Map<String, String> media,
-    Map<String, String> assets,
-    List<String> missing,
-  })
-  resources(String popupJson) {
+  Future<
+    ({
+      Map<String, String> media,
+      Map<String, String> assets,
+      List<String> missing,
+    })
+  >
+  resources(String popupJson) async {
     final Map<String, String> media = <String, String>{};
     final Map<String, String> assets = <String, String>{};
     final List<String> missing = <String>[];
@@ -421,7 +476,7 @@ class Exporter {
         for (final String p in refs.media) {
           final String key = '$dict\n$p';
           if (media.containsKey(key)) continue;
-          final Uint8List? bytes = FushiDicts.instance.getMediaFile(dict, p);
+          final Uint8List? bytes = await FushiDicts.mediaFile(dict, p);
           if (bytes == null || bytes.isEmpty || bytes.length > 16 << 20) {
             missing.add(key);
             continue;
@@ -431,7 +486,7 @@ class Exporter {
         for (final String p in refs.scripts) {
           final String key = '$dict\n$p';
           if (assets.containsKey(key)) continue;
-          final Uint8List? bytes = FushiDicts.instance.getMediaFile(dict, p);
+          final Uint8List? bytes = await FushiDicts.mediaFile(dict, p);
           if (bytes == null || bytes.isEmpty) {
             missing.add(key);
             continue;
@@ -463,10 +518,13 @@ class Exporter {
     }
   }
 
+  final List<String> caseIds = <String>[];
+
   void writeCase(String id, Map<String, Object?> payload) {
     final File f = File('${cfg.outDir}/cases/$id.json');
     f.parent.createSync(recursive: true);
     f.writeAsStringSync(jsonEncode(payload));
+    caseIds.add(id);
   }
 }
 
@@ -534,7 +592,7 @@ Future<void> main(List<String> args) async {
   }
 
   // 词典 CSS：全集装载一次，取 FushiDicts.dictionaryStyles（与 app 注入 window.dictionaryStyles 同源）。
-  ex.load(all.where((DictMeta d) => !d.hidden).toList());
+  await ex.load(all.where((DictMeta d) => !d.hidden).toList());
   final Map<String, String> styles = FushiDicts.dictionaryStyles;
   Directory(cfg.outDir).createSync(recursive: true);
   File('${cfg.outDir}/styles.json').writeAsStringSync(jsonEncode(styles));
@@ -554,16 +612,16 @@ Future<void> main(List<String> args) async {
       heads = const <String>[];
       error = '$e';
     }
-    ex.load(<DictMeta>[d]);
+    await ex.load(<DictMeta>[d]);
     final Map<String, int> shapes = <String, int>{};
     final List<bool> emptyReadings = <bool>[];
     int written = 0;
     int missingMedia = 0;
     for (int i = 0; i < heads.length; i++) {
-      final r = ex.search(heads[i], <String>[d.name], const <String>{});
+      final r = await ex.search(heads[i], <String>[d.name], const <String>{});
       if (r == null) continue;
       Exporter.countShapes(r.popupJson, d.name, shapes, emptyReadings);
-      final res = ex.resources(r.popupJson);
+      final res = await ex.resources(r.popupJson);
       missingMedia += res.missing.length;
       final String id = '$anon-e${(i + 1).toString().padLeft(3, '0')}';
       ex.writeCase(id, <String, Object?>{
@@ -604,7 +662,12 @@ Future<void> main(List<String> args) async {
   }
 
   // 二、正常查词：全集（所有启用词典，按 order）+ 真实管线。查询词从 Yomitan 词典词头里抽。
-  ex.load(all.where((DictMeta d) => !d.hidden).toList());
+  if (cfg.queries > 0) {
+    await ex.load(
+      all.where((DictMeta d) => !d.hidden).toList(),
+      sampleQueries: true,
+    );
+  }
   final List<String> order = <String>[for (final DictMeta d in terms) d.name];
   final Set<String> hidden = <String>{
     for (final DictMeta d in all)
@@ -614,12 +677,19 @@ Future<void> main(List<String> args) async {
     for (final Map<String, Object?> r in dictReport)
       r['name']! as String: r['format']! as String,
   };
-  final (DictMeta?, DictMeta?) qd = pickQueryDicts(ex, terms, cfg, formatOf);
-  final List<String> queries = pickQueries(ex, qd.$1, qd.$2, cfg);
+  final List<String> queries = <String>[];
+  if (cfg.queries > 0) {
+    try {
+      final qd = pickQueryDicts(ex, terms, cfg, formatOf);
+      queries.addAll(pickQueries(ex, qd.$1, qd.$2, cfg));
+    } finally {
+      EngineUnderTest.dispose();
+    }
+  }
   for (int i = 0; i < queries.length; i++) {
-    final r = ex.search(queries[i], order, hidden);
+    final r = await ex.search(queries[i], order, hidden);
     if (r == null) continue;
-    final res = ex.resources(r.popupJson);
+    final res = await ex.resources(r.popupJson);
     final Set<String> used = <String>{};
     for (final Object? g in jsonDecode(r.popupJson) as List<Object?>) {
       for (final Object? gl
@@ -645,10 +715,11 @@ Future<void> main(List<String> args) async {
   File('${cfg.outDir}/dictionaries.local.json').writeAsStringSync(
     const JsonEncoder.withIndent('  ').convert(<String, Object?>{
       'dictionaries': dictReport,
+      'caseIds': ex.caseIds,
       'queries': queries.length,
     }),
   );
-  exit(0);
+  await FushiDicts.shutdown();
 }
 
 /// 频度排名不超过它的词视为常用词。
@@ -656,7 +727,7 @@ const int kCommonRank = 20000;
 
 /// 词条在已装载的频度词典里的最佳（最小）排名；查不中或没有频度时返回 null。
 int? commonRank(String c) {
-  final List<FushiLookupResult> rs = FushiDicts.instance.lookup(
+  final List<FushiLookupResult> rs = EngineUnderTest.instance.lookup(
     c,
     maxResults: 4,
   );
@@ -766,7 +837,7 @@ List<String> pickQueries(
       final int? rank = commonRank(c);
       if (rank == null || rank > kCommonRank) continue;
       if (common.length < total) common.add(c);
-      final List<FushiLookupResult> rs = FushiDicts.instance.lookup(
+      final List<FushiLookupResult> rs = EngineUnderTest.instance.lookup(
         c,
         maxResults: 4,
       );
@@ -782,7 +853,7 @@ List<String> pickQueries(
       if (k >= nConj) break;
       final String? form = conjugate(c.$1, c.$2, k);
       if (form == null || !seen.add(form)) continue;
-      final List<FushiLookupResult> rs = FushiDicts.instance.lookup(
+      final List<FushiLookupResult> rs = EngineUnderTest.instance.lookup(
         form,
         maxResults: 4,
       );
@@ -803,7 +874,7 @@ List<String> pickQueries(
       if (!RegExp(r'^[a-z]{3,}$').hasMatch(h)) continue;
       // 一半用变形（复数 / 过去式），检验英文去变形链路；查不中就退回原形。
       final String q = k.isOdd ? '${h}s' : h;
-      final List<FushiLookupResult> rs = FushiDicts.instance.lookup(
+      final List<FushiLookupResult> rs = EngineUnderTest.instance.lookup(
         q,
         maxResults: 4,
       );

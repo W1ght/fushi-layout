@@ -55,7 +55,10 @@ typedef enum {
 #define STACK_SIZE_MAX 255
 /* must be large enough to have a negligible runtime cost and small
    enough to call the interrupt callback often. */
-#define INTERRUPT_COUNTER_INIT 10000
+/* fushi-layout patch (PATCHES.md P8): same interval as
+   JS_INTERRUPT_COUNTER_INIT in quickjs.c (one interrupt callback = the
+   same number of execution steps for regexps and for ordinary code) */
+#define INTERRUPT_COUNTER_INIT 1000
 
 /* unicode code points */
 #define CP_LS   0x2028
@@ -777,6 +780,16 @@ static int get_class_atom(REParseState *s, CharRange *cr,
     return c;
 }
 
+/* fushi-layout patch (PATCHES.md P8): char class operations are linear in
+   the size of the set (and unions of many atoms quadratic overall), with no
+   poll point; charge the points processed and stop when interrupted */
+static int re_charge(REParseState *s, int64_t points)
+{
+    if (points >= 16 && lre_compile_charge(s->opaque, points))
+        return re_parse_error(s, "interrupted");
+    return 0;
+}
+
 static int re_emit_range(REParseState *s, const CharRange *cr)
 {
     int len, i;
@@ -785,6 +798,9 @@ static int re_emit_range(REParseState *s, const CharRange *cr)
     len = (unsigned)cr->len / 2;
     if (len >= 65535)
         return re_parse_error(s, "too many ranges");
+    /* fushi-layout patch (PATCHES.md P8): also covers \p{...} atoms */
+    if (re_charge(s, cr->len))
+        return -1;
     if (len == 0) {
         /* not sure it can really happen. Emit a match that is always
            false */
@@ -894,6 +910,9 @@ static int re_parse_char_class(REParseState *s, const uint8_t **pp)
             }
             if (cr_union_interval(cr, c1, c2))
                 goto memory_error;
+            /* fushi-layout patch (PATCHES.md P8) */
+            if (re_charge(s, cr->len))
+                goto fail;
         } else {
         class_atom:
             if (c1 >= CLASS_RANGE_BASE) {
@@ -906,11 +925,18 @@ static int re_parse_char_class(REParseState *s, const uint8_t **pp)
                 if (cr_union_interval(cr, c1, c1))
                     goto memory_error;
             }
+            /* fushi-layout patch (PATCHES.md P8) */
+            if (re_charge(s, cr->len))
+                goto fail;
         }
     }
     if (s->ignore_case) {
         if (cr_regexp_canonicalize(cr, s->is_unicode))
             goto memory_error;
+        /* fushi-layout patch (PATCHES.md P8): case folding walks the set
+           point by point through the case tables */
+        if (re_charge(s, (int64_t)cr->len * 16))
+            goto fail;
     }
     if (invert) {
         if (cr_invert(cr))
@@ -2522,6 +2548,10 @@ int lre_exec(uint8_t **capture,
     ret = lre_exec_backtrack(s, capture, stack_buf, 0, bc_buf + RE_HEADER_LEN,
                              cbuf + (cindex << cbuf_type), false);
     lre_realloc(s->opaque, s->state_stack, 0);
+    /* fushi-layout patch (PATCHES.md P7): report the steps executed since
+       the last lre_check_timeout() call; otherwise every call restarts at
+       INTERRUPT_COUNTER_INIT and short matches never reach a check */
+    lre_charge_steps(s->opaque, INTERRUPT_COUNTER_INIT - s->interrupt_counter);
     return ret;
 }
 
@@ -2625,6 +2655,15 @@ void lre_byte_swap(uint8_t *buf, size_t len, bool is_byte_swapped)
 bool lre_check_stack_overflow(void *opaque, size_t alloca_size)
 {
     return false;
+}
+
+void lre_charge_steps(void *opaque, int steps)
+{
+}
+
+int lre_compile_charge(void *opaque, int64_t points)
+{
+    return 0;
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)

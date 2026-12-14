@@ -2,7 +2,7 @@
 //!
 //! 引擎不依赖任何 GPU 或窗口系统；布局结束后产出粗粒度显示列表，跨 FFI 一次交付给绘制层。
 
-use fl_tree::Rect;
+use crate::export::LegacyRect as Rect;
 use serde::{Deserialize, Serialize};
 
 /// 单个整形后的字形定位（相对 run 原点或视口坐标，单位 CSS px）。

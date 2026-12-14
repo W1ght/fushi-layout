@@ -3,17 +3,18 @@
 //
 // 不手抄任何 CSS / JS：
 // - EPUB 解包与章节表：`EpubParser.parseSyncFromPath`（阅读器打开书时用的同一个解析器）；
-// - 章节 HTML：`ReaderResourceSanitizer.buildChapterHtmlBytes`（原生 sanitize 链），
+// - 章节 HTML：`ReaderResourceSanitizer.buildChapterHtml`（原生 sanitize 链），
 //   headStart = FOUC cloak、headEnd = viewport meta + `<style id="fushi-reader-style">`，
 //   与 `webview.part.dart` 的 `_buildSanitizedChapterHtmlBytes` 同参；
 // - 正文 CSS：`ReaderContentStyles.css`，参数按 `reader_fushi_page.dart` `_currentReaderCss`；
 // - 样式表：`ReaderResourceSanitizer.sanitizeCssBytes`；书自带字体：竖排基线标志修正；
-// - 引擎：`readerFushiEngineSourceUncompacted` 经 `ReaderScriptCompactor.compact`（即注入物），
-//   boot = `readerFushiEngineBoot(ReaderEngineConfig)`，config 按 `_buildReaderEngineConfig`。
+// - 引擎：`ReaderEngineBundle.source`（从阅读器清单加载），
+//   boot = `ReaderEngineBundle.boot(ReaderEngineConfig)`，config 按 `_buildReaderEngineConfig`。
 //
-// 本文件由 host.mjs 临时复制进 codehibiki/fushi/test/ 运行（需要 fushi 包的依赖与原生库），
-// 运行完即删除。下面 import 的 `package:fushi/src/...` 是 Fushi 的内部 API，本仓库 CI 编译不到：
-// codehibiki 改名或改签名后这里会在 prepare 时编译失败，按报错同步即可（manifest 记有 codehibiki 提交号）。任务描述从环境变量 FL_READER_JOB（JSON 文件路径）读入。
+// 本文件由 host.mjs 在 Fushi 包下按绝对路径运行（依赖其包配置与原生库）。
+// 下面 import 的 `package:fushi/src/...` 是 Fushi 的内部 API，本仓库 CI 编译不到：codehibiki 改名或
+// 改签名后这里会在 prepare 时编译失败，按报错同步即可（manifest 记有 codehibiki 提交号）。
+// 任务描述从环境变量 FL_READER_JOB（JSON 文件路径）读入。
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -22,15 +23,16 @@ import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show Size;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:fushi/src/pages/implementations/reader_fushi_page.dart';
+import 'package:fushi/src/reader/reader_engine_bundle.dart';
 import 'package:fushi/src/reader/font_vertical_baseline_flag.dart';
 import 'package:fushi/src/reader/reader_content_styles.dart';
 import 'package:fushi/src/reader/reader_engine_config.dart';
 import 'package:fushi/src/reader/reader_page_spread.dart';
 import 'package:fushi/src/reader/reader_pagination_scripts.dart';
 import 'package:fushi/src/reader/reader_resource_sanitizer.dart';
-import 'package:fushi/src/reader/reader_script_compactor.dart';
+import 'package:fushi/src/reader/reader_view_mode.dart';
 import 'package:fushi/src/reader/reader_settings.dart';
+import 'package:fushi/src/webview/webview_event_bridge.dart';
 import 'package:fushi_core/fushi_core.dart';
 import 'package:fushi_engine/epub/epub_book.dart';
 import 'package:fushi_engine/epub/epub_parser.dart';
@@ -89,9 +91,11 @@ List<int> _sampleIndices(int count, int samples) {
   return out.toList()..sort();
 }
 
-Future<ReaderSettings> _settingsFor(_Profile prof, EpubBook book) async {
-  final FushiDatabase db = FushiDatabase.forTesting(NativeDatabase.memory());
-  addTearDown(db.close);
+Future<ReaderSettings> _settingsFor(
+  _Profile prof,
+  EpubBook book,
+  FushiDatabase db,
+) async {
   final ReaderSettings s = ReaderSettings(db);
   await s.refreshFromDb();
   if (prof.followBookLayout != null) {
@@ -99,7 +103,8 @@ Future<ReaderSettings> _settingsFor(_Profile prof, EpubBook book) async {
   }
   if (prof.writingMode != null) await s.setWritingMode(prof.writingMode!);
   if (prof.theme != null) await s.setTheme(prof.theme!);
-  if (prof.viewMode != null) await s.setViewMode(prof.viewMode!);
+  if (prof.viewMode != null)
+    await s.setViewMode(ReaderViewMode.fromStored(prof.viewMode!));
   s.enterBookLayout(book, book.originalLayout);
   return s;
 }
@@ -109,8 +114,7 @@ String _engineConfigBoot(ReaderSettings s, _Profile prof) {
       ReaderSettings.swipePageTurnDistThresholds(s.swipePageTurnSensitivity);
   final ReaderEngineConfig config = ReaderEngineConfig(
     navigationGeneration: 1,
-    continuousMode: s.isContinuousMode,
-    vnMode: s.isVnMode,
+    viewMode: s.viewMode,
     vnClickAdvance: false,
     scanNonJapaneseText: false,
     hoverAutoLookup: false,
@@ -154,7 +158,7 @@ String _engineConfigBoot(ReaderSettings s, _Profile prof) {
     vnMergeCrossScreenSentenceAudioCues:
         s.visualNovelMergeCrossScreenSentenceAudioCues,
   );
-  return readerFushiEngineBoot(config);
+  return ReaderEngineBundle.boot(config);
 }
 
 /// 按阅读器的资源拦截改写书内资源：样式表走原生 CSS 净化，字体做竖排基线标志修正。
@@ -187,6 +191,15 @@ Future<void> _rewriteResources(String extractDir) async {
 
 void main() {
   test('fushi-layout reader host dump', () async {
+    final String manifestJson = File(ReaderEngineAssets.manifestPath)
+        .readAsStringSync();
+    ReaderEngineAssets.install(manifestJson, <String, String>{
+      for (final String name in ReaderEngineManifest.parse(
+        manifestJson,
+      ).allFiles)
+        name: File('${ReaderEngineAssets.directory}/$name.js')
+            .readAsStringSync(),
+    });
     final String? jobPath = Platform.environment['FL_READER_JOB'];
     if (jobPath == null) {
       fail('缺环境变量 FL_READER_JOB');
@@ -207,12 +220,13 @@ void main() {
       final String bookId = jb['id']! as String;
       final String extractDir = jb['extractDir']! as String;
       final Directory ed = Directory(extractDir);
-      if (ed.existsSync()) ed.deleteSync(recursive: true);
+      if (ed.existsSync()) fail('解包目录已存在');
       final EpubBook book = EpubParser.parseSyncFromPath(
         jb['epub']! as String,
         extractDir,
       );
       await _rewriteResources(extractDir);
+      if (book.chapters.isEmpty) fail('未提取到任何章节');
       final List<int> picks = _sampleIndices(book.chapters.length, samples);
       final List<Map<String, Object?>> chaptersOut = <Map<String, Object?>>[];
       for (final int index in picks) {
@@ -220,12 +234,16 @@ void main() {
         final String chapterPath = p.normalize(
           p.join(extractDir, normalizeHref(ch.href)),
         );
+        if (!p.isWithin(extractDir, chapterPath)) fail('章节路径超出解包目录');
         final Uint8List raw = File(chapterPath).readAsBytesSync();
         final Map<String, Object?> served = <String, Object?>{};
         for (final _Profile prof in profiles) {
+          final FushiDatabase db = FushiDatabase.forTesting(
+            NativeDatabase.memory(),
+          );
           debugDefaultTargetPlatformOverride = prof.targetPlatform;
           try {
-            final ReaderSettings s = await _settingsFor(prof, book);
+            final ReaderSettings s = await _settingsFor(prof, book, db);
             final ReaderSpreadLayout spread = resolveReaderSpreadLayout(
               preference: s.pageSpread,
               viewMode: s.viewMode,
@@ -239,30 +257,28 @@ void main() {
               contentLanguage: book.language,
               spreadLayout: spread,
             );
-            final Uint8List html =
-                ReaderResourceSanitizer.buildChapterHtmlBytes(
-                  raw,
-                  // 插图并入正文（merge-image）需要 spread map；本阶段不还原，记录在报告里。
-                  mergedImagesHtml: '',
-                  headStart: prof.staticPage ? '' : _kCloak,
-                  headEnd:
-                      '${ReaderPaginationScripts.readerViewportMetaTag}\n'
-                      '<style id="fushi-reader-style">\n$css\n</style>',
-                );
+            final Uint8List html = ReaderResourceSanitizer.buildChapterHtml(
+              raw,
+              // 插图并入正文（merge-image）需要 spread map；本阶段不还原，记录在报告里。
+              mergedImagesHtml: '',
+              headStart: prof.staticPage ? '' : _kCloak,
+              headEnd:
+                  '${ReaderPaginationScripts.readerViewportMetaTag}\n'
+                  '<style id="fushi-reader-style">\n$css\n</style>',
+            ).bytes;
             final String servedPath = p.join(
               p.dirname(chapterPath),
-              '${p.basenameWithoutExtension(chapterPath)}.fl-${prof.id}.html',
+              '${p.basenameWithoutExtension(chapterPath)}.fl-$index-${prof.id}.html',
             );
             File(servedPath).writeAsBytesSync(html);
             final String engineKey =
                 '${prof.platform}-${s.isContinuousMode ? 'continuous' : (s.isVnMode ? 'vn' : 'paged')}';
             if (!engineFiles.containsKey(engineKey)) {
-              final String src = ReaderScriptCompactor.compact(
-                readerFushiEngineSourceUncompacted(
-                  vnMode: s.isVnMode,
-                  continuousMode: s.isContinuousMode,
-                ),
-              );
+              // 安装真实宿主事件桥，仅最后一跳 callHandler 由本机工具记录。
+              final String src =
+                  webViewEventBridgeScript(envelope: (doc: 1, gen: 1)) +
+                  '\n' +
+                  ReaderEngineBundle.source(s.viewMode);
               final String f = p.join(outDir, 'engine-$engineKey.js');
               File(f).writeAsStringSync(src);
               engineFiles[engineKey] = f;
@@ -272,16 +288,18 @@ void main() {
               'engine': engineFiles[engineKey],
               'boot': _engineConfigBoot(s, prof),
               'writingMode': s.writingMode,
-              'viewMode': s.viewMode,
+              'viewMode': s.viewMode.storedName,
               'spreadColumns': spread.columns,
               'verticalSpread': spread.verticalSpread,
             };
           } finally {
             debugDefaultTargetPlatformOverride = null;
+            await db.close();
           }
         }
         chaptersOut.add(<String, Object?>{
           'index': index,
+          'linear': ch.linear,
           'path': chapterPath,
           'served': served,
         });
@@ -291,6 +309,7 @@ void main() {
         'language': book.language,
         'chapterCount': book.chapters.length,
         'originalWritingMode': book.originalLayout.writingMode,
+        'pageProgressionDirection': book.pageProgressionDirection,
         'chapters': chaptersOut,
       });
     }

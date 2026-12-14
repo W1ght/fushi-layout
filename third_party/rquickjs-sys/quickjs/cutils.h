@@ -546,6 +546,14 @@ static inline uint8_t to_upper_ascii(uint8_t c) {
 void rqsort(void *base, size_t nmemb, size_t size,
             int (*cmp)(const void *, const void *, void *),
             void *arg);
+/* fushi-layout patch (PATCHES.md P7): like rqsort(), but calls
+   progress(arg, n) with an upper bound n of the comparisons done since the
+   last call (in batches of at least 65536, between segments) and during the
+   heapsort fallback, and once more at the end with the rest; a non zero
+   return stops the sort, leaving the array partially sorted. */
+void rqsort_progress(void *base, size_t nmemb, size_t size,
+                     int (*cmp)(const void *, const void *, void *),
+                     void *arg, int (*progress)(void *, size_t));
 
 static inline uint64_t float64_as_uint64(double d)
 {

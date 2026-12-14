@@ -148,14 +148,14 @@ export function writeReport(opt) {
   push();
   push('## 环境');
   push();
-  push(`- Fushi 弹窗资源（查词弹窗）：develop @ \`${String(prov.fushiCommit ?? '?').slice(0, 12)}\`（popup.html / popup.css / popup.js / dict-media.js / selection.js）`);
-  push(`- 翻阅整条阅读：mdx-browse 工作树 @ \`${String(prov.articleCommit ?? '?').slice(0, 12)}\`（PR #5140，\`__fushiSetArticle\`）`);
-  push('- 查词管线：Fushi 工作区的 `fushi_dictionary`（FushiDicts FFI + `buildPopupJsonFromLookup`，与 app / 无头服务端同一条链），fushidicts_ffi 由同一提交构建');
+  push(`- Fushi 弹窗资源（查词弹窗）：develop @ \`${String(prov.fushiCommit || '?').slice(0, 12)}\`（popup.html / popup.css / popup.js / dict-media.js / selection.js）`);
+  if (results.some((r) => r.host.startsWith("article-"))) push(`- 翻阅整条阅读：mdx-browse 工作树 @ \`${String(prov.articleCommit || '?').slice(0, 12)}\`（PR #5140，\`__fushiSetArticle\`）`);
+  push('- 查词管线：Fushi 工作区的 `fushi_dictionary`（FushiDicts FFI + `runLocalLookup + LookupDocument.toPopupJson`，与 app / 无头服务端同一条链），请使用与工作区匹配的 fushidicts_ffi');
   const engProv = existsSync(join(opt.work, 'engine-provenance.local.json'))
     ? JSON.parse(readFileSync(join(opt.work, 'engine-provenance.local.json'), 'utf8'))
     : {};
   push(`- 参考端：${safeToken(String(engProv.browser ?? '?'))}（实际使用的 \`--chrome\`，经 CDP Browser.getVersion 取得），\`conformance/reference/extract.mjs\`（\`--remote-debugging-pipe\`），DPR 1、16px、line-height normal`);
-  push(`- 引擎：fl_engine @ \`${String(engProv.engineCommit ?? '?').slice(0, 12)}\`，\`--matrix-injection layer\`，断字数据取参考端 Chromium 的 hyphen-data`);
+  push(`- 引擎：fl_engine @ \`${String(engProv.engineCommit || '?').slice(0, 12)}\`，\`--matrix-injection layer\`，断字数据取参考端 Chromium 的 hyphen-data`);
   push();
 
   push('## 导出规模');
@@ -172,7 +172,7 @@ export function writeReport(opt) {
   const missingMedia = entryDicts.reduce((a, d) => a + d.missingMedia, 0);
   push(`来源格式判定：Fushi 不落库来源（index.json 只有 format=3 的 Yomitan 包版本号，fushi.db 的 format_key 全是 \`yomichan\`），`);
   push('按条目形态判：glossary 为 JSON（structured-content）→ Yomitan；整段 HTML 且读音恒空 → MDX（importer.cpp 的 MDX 导入不写读音）。');
-  push(`条目引用但 Fushi 取不到的媒体（\`getMediaFile\` 返回空，Fushi 里同样是坏图 / 空样式表）：${missingMedia} 处。`);
+  push(`条目引用但 Fushi 取不到的媒体（\`FushiDicts.mediaFile\` 返回空，Fushi 里同样是坏图 / 空样式表）：${missingMedia} 处。`);
   push();
 
   // ---- 快照保真 ----
@@ -201,7 +201,7 @@ export function writeReport(opt) {
     const nested = bad.filter((/** @type {any} */ r) => r.nestedAnchors > 0).length;
     push(`失真用例的差异类型：${Object.entries(badKinds).map(([k, n]) => `${k} ${n}`).join('，')}。`);
     const split = bad.filter((/** @type {any} */ r) => r.nestedAnchors > 0 && r.nestedAnchorSplit === true).length;
-    push(`其中 ${nested}/${bad.length} 个含嵌套 \`<a>\`，${split} 个观察到内层链接变为外层链接的相邻兄弟，另 ${nested - split} 个未确认此结构变化（含旧结果未检测的用例）。该结构变化不一定是唯一原因，仍按失真排除。`);
+    push(`其中 ${nested}/${bad.length} 个含嵌套 \`<a>\`，${split} 个观察到内层链接变为外层链接的相邻兄弟，另 ${nested - split} 个未确认此结构变化（含旧结果未检测的用例）。快照用占位标签在两端恢复链接，保真仍以原始宿主 DOM 对照为准；该结构变化不一定是唯一原因，仍按失真排除。`);
     push();
   }
   /** @type {Record<string, number>} */
@@ -209,7 +209,7 @@ export function writeReport(opt) {
   for (const r of results.filter((/** @type {any} */ r) => r.snapshot && !r.reference)) bump(refErr, safeToken(r.referenceError ?? 'missing'));
   if (Object.keys(refErr).length) {
     push(`参考端不可判（不计入引擎基线）：${Object.entries(refErr).map(([k, n]) => `${k} ${n}`).join('，')}。`);
-    push('`font-fallback` = 条目里有宿主锁定字体栈未覆盖的字符，Chromium 落到系统字体。');
+    push('`font-fallback` = 条目里有锁定字体栈（含表情、数学、符号与扩展 B–F/I 后备）未能覆盖的文字，Chromium 落到系统字体。');
     /** @type {Record<string, number>} */
     const fb = {};
     for (const r of results) for (const f of r.referenceFallbackFonts ?? []) bump(fb, safeToken(f));
@@ -221,7 +221,7 @@ export function writeReport(opt) {
   }
   const timeouts = results.filter((/** @type {any} */ r) => r.timedOut).length;
   const fixed = results.filter((/** @type {any} */ r) => r.parserFixCount > 0).length;
-  push(`渲染 20 秒内未稳定（照常定格）：${timeouts} 个；含脚本生成的无 tbody 表格（快照写成显式 tbody）：${fixed} 个。`);
+  push(`旧快照中渲染 20 秒内未稳定：${timeouts} 个；含脚本生成的无 tbody 表格（离线快照在排版前恢复原始行关系）：${fixed} 个。`);
   push();
   const withFrames = results.filter((/** @type {any} */ r) => r.snapshot && r.frames > 0);
   push(
@@ -253,6 +253,28 @@ export function writeReport(opt) {
     push(`| ${FORMAT_LABELS[fm]} | ${cells.join(' | ')} |`);
   }
   push();
+
+  const measured = results.filter((/** @type {any} */ r) => r.pixels);
+  if (measured.length) {
+    const painters = new Set(measured.map((row) => row.pixels.painter ?? 'tiny-skia'));
+    if (painters.size !== 1) throw new Error('同一轮 L2 报告中混入了多个绘制端');
+    const painter = painters.has('windows-skia') ? 'windows-skia' : painters.has('tiny-skia') ? 'tiny-skia' : '未知';
+    push('## 引擎 CPU 绘制 L2（' + painter + '）');
+    push();
+    push('只比较原宿主与快照 L1 完全一致的页面。参考图来自 Chromium 快照，CPU 绘制结果不能替代 Flutter 实机验收。');
+    push();
+    push('| 宿主 | 通过 / 总数 | 未能出图 | 失败像素数合计 |');
+    push('|---|---:|---:|---:|');
+    for (const h of hosts) {
+      const rows = measured.filter((r) => r.host === h);
+      if (!rows.length) continue;
+      const passed = rows.filter((r) => r.pixels.pass).length;
+      const missing = rows.filter((r) => r.pixels.failedPixels === null).length;
+      const failed = rows.reduce((count, r) => count + (r.pixels.failedPixels ?? 0), 0);
+      push('| ' + HOST_LABELS[h] + ' | ' + passed + '/' + rows.length + ' | ' + missing + ' | ' + failed + ' |');
+    }
+    push();
+  }
 
   // ---- 机制分布 ----
   const failing = results.filter((/** @type {any} */ r) => r.judged && !r.pass);
@@ -409,7 +431,8 @@ export function writeReport(opt) {
   push('- `__fushiDictionaryLanguages` 留空（Fushi 按 index.json 的语言字段填）：lang 标注退回 popup.js 的字符检测。');
   push('- 查词弹窗与阅读器内查词是同一个 DictionaryPopupWebView、同一默认尺寸（480×480），未单列宿主。');
   push('- 沙箱 iframe（带脚本的 MDX）：原页面里 iframe 内部受沙箱 CSP 限制用不了锁定字体（只影响 iframe 自报的高度）；快照把 iframe 内部定格进 srcdoc 并换成锁定字体，外层 iframe 盒的尺寸保持原页面的值。');
-  push('- 脚本直接挂在 `<table>` 下的 `<tr>`：HTML 语法表达不了，快照写成显式 `<tbody>`，Blink 在折叠边框下行 / 单元格几何差半个到一个边框。只有差异全是 `box_rect` / `cluster_rect`、全落在补出 tbody 的那一层（表格的行及其后代，不含表格自身与表格外），且每个坐标 / 尺寸差不超过 1px 时，才单列为「仅无 tbody 表格行组差异」，引擎对照以快照为准；超出的一律算失真。');
+  push('- 离线宿主的直接行会在隔离副本上记录解析器补出的行组。两端先校验数字路径、父表格和行组内容，再在样式计算前还原为直接行，按原始页面完整比对。');
+  push('- 非离线旧模式中，脚本直接挂在 `<table>` 下的 `<tr>`：HTML 语法表达不了，快照写成显式 `<tbody>`，Blink 在折叠边框下行 / 单元格几何差半个到一个边框。只有差异全是 `box_rect` / `cluster_rect`、全落在补出 tbody 的那一层（表格的行及其后代，不含表格自身与表格外），且每个坐标 / 尺寸差不超过 1px 时，才单列为「仅无 tbody 表格行组差异」，引擎对照以快照为准；超出的一律算失真。');
   push();
 
   // ---- WebKit 计划 ----

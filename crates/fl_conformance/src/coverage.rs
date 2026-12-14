@@ -51,6 +51,8 @@ pub struct FontEntry {
     pub path: String,
     pub file: String,
     pub sha256: String,
+    #[serde(default)]
+    pub stylesheet: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,7 +150,21 @@ pub fn check_scripts_dir(conformance_dir: &Path) -> Result<Vec<String>, String> 
 
     let mut errors =
         check_with_registered_cells(&scripts, &ui_locales, &ratchet, has_smoke, &dict_cells);
-    errors.extend(check_fonts(&fonts_manifest, &fonts_css, &scripts));
+    let supplemental = if fonts_manifest
+        .files
+        .iter()
+        .any(|f| f.stylesheet.as_deref() == Some("supplemental.css"))
+    {
+        read("fonts/supplemental.css")?
+    } else {
+        String::new()
+    };
+    errors.extend(check_font_stylesheets(
+        &fonts_manifest,
+        &fonts_css,
+        &supplemental,
+        &scripts,
+    ));
     errors.extend(check_matrix(&matrix));
     errors.extend(check_divergences(&divergences));
     Ok(errors)
@@ -289,6 +305,16 @@ pub fn check_fonts(
     fonts_css: &str,
     scripts: &ScriptsFile,
 ) -> Vec<String> {
+    check_font_stylesheets(manifest, fonts_css, "", scripts)
+}
+
+/// 每份样式表只认分配给它的文件，不能用宿主专用声明补齐普通语料必须具备的字体。
+fn check_font_stylesheets(
+    manifest: &FontsManifest,
+    fonts_css: &str,
+    supplemental: &str,
+    scripts: &ScriptsFile,
+) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
     if manifest.source.trim().is_empty() {
         errors.push("fonts.json 缺 source".to_owned());
@@ -320,28 +346,37 @@ pub fn check_fonts(
     }
 
     let cleaned_css = strip_css_comments(fonts_css);
-    let css_urls = extract_css_urls(&cleaned_css);
-    let mut css_files: BTreeSet<String> = BTreeSet::new();
-    for url in css_urls {
-        match url.strip_prefix("files/") {
-            Some(file) if !file.is_empty() && !file.contains('/') => {
-                if !manifest_files.contains(file) {
-                    errors.push(format!(
-                        "fonts.css 引用了未在 fonts.json 登记的字体：{file}"
-                    ));
+    let mut declared = BTreeSet::new();
+    for (sheet, css) in [
+        ("fonts.css", &cleaned_css),
+        ("supplemental.css", &strip_css_comments(supplemental)),
+    ] {
+        for url in extract_css_urls(css) {
+            match url.strip_prefix("files/") {
+                Some(file) if !file.is_empty() && !file.contains('/') => {
+                    if !manifest_files.contains(file) {
+                        errors.push(format!("{sheet} 引用了未在 fonts.json 登记的字体：{file}"));
+                    }
+                    declared.insert((sheet, file.to_owned()));
                 }
-                css_files.insert(file.to_owned());
+                _ => errors.push(format!(
+                    "{sheet} 中的字体路径必须位于 files/ 下（实际为 {url}）"
+                )),
             }
-            _ => errors.push(format!(
-                "fonts.css 中的字体路径必须位于 files/ 下（实际为 {url}）"
-            )),
         }
     }
-    for file in &manifest_files {
-        if !css_files.contains(*file) {
+    for entry in &manifest.files {
+        let sheet = entry.stylesheet.as_deref().unwrap_or("fonts.css");
+        if !declared.remove(&(sheet, entry.file.clone())) {
             errors.push(format!(
-                "fonts.json 登记的字体 {file} 未在 fonts.css 中声明"
+                "fonts.json 登记的字体 {} 未在 {sheet} 中声明",
+                entry.file
             ));
+        }
+    }
+    for (sheet, file) in declared {
+        if manifest_files.contains(file.as_str()) {
+            errors.push(format!("{sheet} 声明了应在其他样式表加载的字体：{file}"));
         }
     }
 
@@ -614,4 +649,25 @@ fn has_css_custom_property(css: &str, prop: &str) -> bool {
         offset = idx + prop.len();
     }
     false
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn supplementary_faces_must_be_in_the_registered_stylesheet() {
+        let scripts: ScriptsFile = toml::from_str("[locales]\n[scripts]").unwrap();
+        let manifest: FontsManifest = serde_json::from_str(r#"{
+            "source":"https://example.invalid/",
+            "files":[{"family":"Extra","file":"Extra.ttf","path":"Extra.ttf","stylesheet":"supplemental.css",
+                      "sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]
+        }"#).unwrap();
+        let css = r#"@font-face {font-family:"Extra";src:url("files/Extra.ttf")}"#;
+        assert!(check_font_stylesheets(&manifest, "", css, &scripts).is_empty());
+        for (main, extra) in [(css, ""), (css, css), ("", "")] {
+            let errors = check_font_stylesheets(&manifest, main, extra, &scripts);
+            assert!(errors.iter().any(|e| e.contains("Extra.ttf")));
+        }
+    }
 }

@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS Transforms 1 百分比 translate（相对 border box）与 scale() 包围盒回归用例</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 40px;
+  font-family: var(--fl-font-latin);
+}
+.row {
+  margin-bottom: 36px;
+}
+/* 1. 百分比 translate 相对 border box（含 padding 与 border，不等于 content box）。 */
+.pct-border-box {
+  width: 80px;
+  height: 20px;
+  padding: 5px 10px;
+  border: 5px solid;
+  /* border box = 110 x 40；translate(50%, -25%) = (+55px, -10px) */
+  transform: translate(50%, -25%);
+}
+/* 2. translateX / translateY 含百分比与 calc()。 */
+.pct-calc {
+  width: 100px;
+  height: 30px;
+  border: 2px solid;
+  transform: translateX(calc(25% + 4px)) translateY(-50%);
+}
+/* 3. scale() 默认围绕中心 transform-origin: 50% 50% 缩放自身、子块与文本字素簇包围盒。 */
+.scale-uniform {
+  width: 100px;
+  height: 40px;
+  padding: 4px;
+  border: 2px solid;
+  transform: scale(1.5);
+}
+.scale-child {
+  width: 60px;
+  height: 20px;
+}
+/* 4. 非等比 scale(sx, sy)、scaleX/scaleY 与自定义 transform-origin: 0 0。 */
+.scale-nonuniform {
+  width: 80px;
+  height: 20px;
+  transform-origin: 0 0;
+  transform: scale(0.5, 2);
+}
+/* 5. 链式变换顺序：translate 后 scale vs scale 后 translate 产生不同位移。 */
+.chain-t-s {
+  width: 60px;
+  height: 20px;
+  transform-origin: left top;
+  transform: translate(20px, 0) scale(2);
+}
+.chain-s-t {
+  width: 60px;
+  height: 20px;
+  transform-origin: left top;
+  transform: scale(2) translate(20px, 0);
+}
+/* 6. 嵌套变换：父级 scale(1.5) 内嵌子级百分比 translate(50%, 0)。 */
+.nested-outer {
+  width: 120px;
+  height: 30px;
+  transform-origin: top left;
+  transform: scale(1.5);
+}
+.nested-inner {
+  width: 40px;
+  height: 20px;
+  transform: translate(50%, 0);
+}
+/* 7. 非原子行内元素忽略 transform，inline-block 正常应用 scale。 */
+.inline-ignored {
+  transform: scale(2);
+}
+.inline-block-scaled {
+  display: inline-block;
+  width: 50px;
+  height: 20px;
+  transform: scaleX(2) scaleY(0.5);
+}
+</style>
+</head>
+<body>
+<div class="row"><div class="pct-border-box">Border box %</div></div>
+<div class="row"><div class="pct-calc">Calc %</div></div>
+<div class="row"><div class="scale-uniform"><div class="scale-child">Scaled text</div></div></div>
+<div class="row"><div class="scale-nonuniform">Anisotropic</div></div>
+<div class="row"><div class="chain-t-s">T then S</div></div>
+<div class="row"><div class="chain-s-t">S then T</div></div>
+<div class="row"><div class="nested-outer"><div class="nested-inner">Nested</div></div></div>
+<div class="row"><span class="inline-ignored">Inline</span> <span class="inline-block-scaled">IB</span></div>
+</body>
+</html>

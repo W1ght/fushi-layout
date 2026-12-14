@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { PassThrough } from 'node:stream';
+import { lockedFontHints } from './preload_fonts.mjs';
 
 import {
   PipeTransport,
@@ -230,4 +231,25 @@ test('createPageTarget：每个用例单独开窗口（newWindow），避免并�
   };
   assert.equal(await createPageTarget(cdp), 't1');
   assert.deepEqual(calls, [{ method: 'Target.createTarget', params: { url: 'about:blank', newWindow: true } }]);
+});
+
+test('字体预热覆盖栈中后备族、合并重复引用，仅从锁定清单构造本地 URL', () => {
+  const hints = lockedFontHints(`
+    <style>
+      body { font-family: var( --fl-font-hangul, "Other") }
+      span { font-family: var(--fl-font-japanese) }
+      i { font-family: "FL Noto Sans Thai" }
+      @font-face { font-family: "Other"; src: url("https://invalid.test/font.ttf"); }
+    </style>`);
+  const urls = ['NotoSansKR.ttf', 'NotoSansJP.ttf', 'NotoSerif.ttf', 'NotoSansThai.ttf']
+    .map((file) => new URL('../fonts/files/' + file, import.meta.url).href);
+  assert.deepEqual(hints.sort(), urls.sort());
+  assert.deepEqual(lockedFontHints('var(--fl-font-unknown)'), []);
+  assert.deepEqual(lockedFontHints('font-family: "FL Plangothic P1"'), []);
+});
+
+test('脚本与嵌入文档不提前请求字体', () => {
+  for (const tag of ['SCRIPT', 'iframe', 'object']) {
+    assert.deepEqual(lockedFontHints('<style>p{font:var(--fl-font-latin)}</style><' + tag + '>'), []);
+  }
 });

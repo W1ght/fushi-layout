@@ -19,11 +19,12 @@
 //! - QuickJS C 内建里按 `length` 做纯 C 循环的数组 / 字符串方法由垫片包装（见 `dom_shim.js`
 //!   「C 内建长循环防护」）。
 //!
-//! QuickJS 每扣满 1 万个轮询点调用一次中断回调。BigInt 运算的耗时随操作数长度超线性增长，
+//! QuickJS 每扣满 1000 个轮询点调用一次中断回调（内置补丁把上游的 1 万降到 1000）。BigInt 运算的耗时随操作数长度超线性增长，
 //! 内置的 `rquickjs-sys`（`third_party/rquickjs-sys`，见其 `PATCHES.md`）按代价折算轮询点
 //! （64 次 limb 运算 = 1 点，大运算内部按块扣减），并把 BigInt 上限降到 64K 位，任意 BigInt
 //! 运算从中断请求到返回的延迟有上界；与输入长度成正比的字符串 / 数字解析 / 正则编译 / 类型化
-//! 数组复制等原生操作同样按处理量扣减，词法单元也是轮询点（`docs/script-engine.md` §4）。
+//! 数组复制等原生操作同样按处理量扣减，词法单元也是轮询点；URI 编解码、`String.raw`、展开等
+//! 没有轮询点的 C 循环按块即时询问（`docs/script-engine.md` §4）。
 //! 宿主侧仍保留「限时等待 + 丢弃工作线程」兜底：被丢弃的线程在下一个检查点因取消标志退出，
 //! 同时存在的被丢弃线程数有上限（[`MAX_ABANDONED_WORKERS`]），名额经原子预占，达到时拒绝新建会话。
 
@@ -48,15 +49,18 @@ use serde::Serialize;
 
 use crate::dom::{DomError, DomLimits, NodeHandle, NodeId, ScriptDom};
 use crate::interrupt;
+use crate::steps::Step;
 
 // 以函数表达式求值，初始化函数的名字不会写入词典脚本的全局作用域。
 const DOM_SHIM_JS: &str = concat!("(", include_str!("dom_shim.js"), "\n)");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
-/// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`），执行步预算按此粒度扣减。
-/// 内置补丁把 BigInt 运算按代价折算成轮询点（每 64 次 limb 运算 1 点），计数器扣到 0 时同样
-/// 回调一次，所以「一次回调 = 1 万执行步」的口径不变，BigInt 计算也消耗执行步预算。
-const STEPS_PER_INTERRUPT_POLL: u64 = 10_000;
+/// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`，内置补丁 P8 从上游的 1 万
+/// 降到 1000，必须与这两个 C 常量一致），执行步预算按此粒度扣减。内置补丁把 BigInt 运算等原生
+/// 工作按代价折算成轮询点，计数器扣到 0 时同样回调一次，所以「一次回调 = 1000 执行步」的口径
+/// 不变；单次计费超过一个间隔的只按一个间隔扣预算。回调本身只做几次 `Cell` 读写和一次读时钟，
+/// 间隔降到 1000 后普通代码的开销仍在噪声内（`docs/script-engine.md` §4）。
+const STEPS_PER_INTERRUPT_POLL: u64 = 1_000;
 /// 宿主等待工作线程时在墙钟上限之外多给的宽限（让工作线程先在引擎内自行中断并报超时）。
 const HOST_WAIT_GRACE: Duration = Duration::from_millis(200);
 
@@ -143,13 +147,15 @@ pub enum HostAction {
 pub struct ScriptConfig {
     /// 文档所在目录，用于解析相对路径的 `<script src="...">`。
     pub base_dir: Option<PathBuf>,
+    /// 设置后只按原始 src 精确匹配预加载脚本，不访问文件系统，也不回退到 base_dir。
+    pub script_sources: Option<BTreeMap<String, String>>,
     /// 允许读取本地脚本的根目录上界（默认同 `base_dir`，防路径穿越）。
     pub allowed_script_root: Option<PathBuf>,
     /// 每次宿主调用（执行脚本、点击、结算定时器等）的墙钟上限；由 QuickJS 中断回调在引擎内执行，
     /// 超时后会话作废。
     pub call_time_limit: Duration,
     /// 整个会话生命周期内可执行的 QuickJS 执行步总数：引擎轮询中断的计数点（函数调用、循环回跳、
-    /// 正则回溯步），同步 / 异步、回调内外都计数，按 1 万步粒度扣减；耗尽后会话作废。
+    /// 正则回溯步），同步 / 异步、回调内外都计数，按 1000 步粒度扣减；耗尽后会话作废。
     pub instruction_budget: u64,
     /// JS 堆上限（字节，`JS_SetMemoryLimit`）；超限抛 `InternalError: out of memory`。
     pub memory_limit: usize,
@@ -194,6 +200,7 @@ impl Default for ScriptConfig {
     fn default() -> Self {
         Self {
             base_dir: None,
+            script_sources: None,
             allowed_script_root: None,
             call_time_limit: Duration::from_secs(2),
             instruction_budget: 200_000_000,
@@ -333,6 +340,22 @@ impl ScriptSession {
         }
     }
 
+    /// 读取并验证加载后 DOM 里的交互声明。使用同一解析器计算预期步数和回放动作。
+    pub fn step_count(&mut self) -> Result<usize, String> {
+        match self.call(Request::StepCount)? {
+            Reply::StepCount(result) => result,
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 回放语料中声明的前 count 步。共享一次调用的预算，声明点击不能触发宿主协议。
+    pub fn run_steps(&mut self, count: usize) -> Result<(), String> {
+        match self.call(Request::Steps(count))? {
+            Reply::Bool(result) => result.map(|_| ()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
     /// 推进虚拟时钟以确定性结算待执行的 `setTimeout` / `requestAnimationFrame` / 动画。
     pub fn settle_timers(&mut self) -> Result<usize, String> {
         match self.call(Request::Settle)? {
@@ -463,6 +486,8 @@ enum Request {
     Eval(String),
     RunDocumentScripts,
     Click(String),
+    Steps(usize),
+    StepCount,
     Settle,
     Serialize,
     Snapshot,
@@ -480,6 +505,7 @@ enum Reply {
     Report(ScriptReport),
     Bool(Result<bool, String>),
     Count(usize),
+    StepCount(Result<usize, String>),
     Html(String),
     Dom(Box<ScriptDom>),
     Actions(Vec<HostAction>),
@@ -635,6 +661,9 @@ struct HostEntry {
     fire_dom_content_loaded: Persistent<Function<'static>>,
     fire_load: Persistent<Function<'static>>,
     dispatch_click: Persistent<Function<'static>>,
+    dispatch_focus: Persistent<Function<'static>>,
+    dispatch_details: Persistent<Function<'static>>,
+    dispatch_value: Persistent<Function<'static>>,
     invoke_timer: Persistent<Function<'static>>,
 }
 
@@ -810,7 +839,13 @@ impl Worker {
                 Err(ExecError::Fatal(msg)) => Err(msg),
             },
             Request::RunDocumentScripts => self.run_document_scripts().map(Reply::Report),
-            Request::Click(selector) => self.click(&selector).map(Reply::Bool),
+            Request::Click(selector) => self
+                .interact(&Step::Click { click: selector }, true)
+                .map(Reply::Bool),
+            Request::Steps(count) => self.run_steps(count).map(Reply::Bool),
+            Request::StepCount => Ok(Reply::StepCount(
+                crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
+            )),
             Request::Settle => self.settle_timers().map(Reply::Count),
             Request::Serialize => Ok(Reply::Html(
                 self.shared.state.borrow().dom.serialize_document(),
@@ -883,13 +918,25 @@ impl Worker {
         func: &Persistent<Function<'static>>,
         args: &[f64],
     ) -> Result<(), String> {
+        self.call_entry_with_value(func, args, None)
+    }
+
+    fn call_entry_with_value(
+        &mut self,
+        func: &Persistent<Function<'static>>,
+        args: &[f64],
+        value: Option<&str>,
+    ) -> Result<(), String> {
         let shared = Rc::clone(&self.shared);
         let outcome = self.context.with(|ctx| {
             let result = func.clone().restore(&ctx).and_then(|f| {
-                let args: Vec<Value> = args
+                let mut args: Vec<Value> = args
                     .iter()
                     .map(|&n| Value::new_number(ctx.clone(), n))
                     .collect();
+                if let Some(value) = value {
+                    args.push(js_string(&ctx, value)?);
+                }
                 f.call::<_, ()>((Rest(args),))
             });
             result.map_err(|e| classify(&ctx, &shared, e))
@@ -969,23 +1016,67 @@ impl Worker {
         }
     }
 
-    fn click(&mut self, selector: &str) -> Result<Result<bool, String>, String> {
-        let target = {
-            let inner = self.shared.state.borrow();
-            inner.dom.query_selector(inner.dom.document, selector)
+    fn run_steps(&mut self, count: usize) -> Result<Result<bool, String>, String> {
+        let steps = match crate::steps::read(&self.shared.state.borrow().dom) {
+            Ok(steps) => steps,
+            Err(e) => return Ok(Err(e)),
         };
-        let id = match target {
-            Ok(Some(id)) => id,
-            Ok(None) => return Ok(Ok(false)),
-            Err(e) => return Ok(Err(format!("选择器无效：{e}"))),
+        if count > steps.len() {
+            return Ok(Err(format!("请求第 {count} 步，只有 {} 步", steps.len())));
+        }
+        for (i, step) in steps.iter().take(count).enumerate() {
+            let before = {
+                let inner = self.shared.state.borrow();
+                (inner.errors.len(), inner.errors_dropped)
+            };
+            match self.interact(step, false)? {
+                Ok(true) => {}
+                Ok(false) => return Ok(Err(format!("第 {} 步未匹配元素", i + 1))),
+                Err(e) => return Ok(Err(format!("第 {} 步失败：{e}", i + 1))),
+            }
+            let inner = self.shared.state.borrow();
+            if before != (inner.errors.len(), inner.errors_dropped) {
+                return Ok(Err(format!("第 {} 步脚本异常", i + 1)));
+            }
+        }
+        Ok(Ok(true))
+    }
+
+    fn interact(&mut self, step: &Step, user_click: bool) -> Result<Result<bool, String>, String> {
+        // 选择器和元素类型由宿主持有的 DOM 判断，脚本无法通过改写全局查询方法绕过校验。
+        let (id, func, value) = {
+            let inner = self.shared.state.borrow();
+            let id = match inner
+                .dom
+                .query_selector(inner.dom.document, step.selector())
+            {
+                Ok(Some(id)) => id,
+                Ok(None) => return Ok(Ok(false)),
+                Err(e) => return Ok(Err(format!("选择器无效：{e}"))),
+            };
+            let tag = inner.dom.tag_name(id);
+            match step {
+                Step::Click { .. } => (id, self.entry.dispatch_click.clone(), None),
+                Step::Focus { .. } => (id, self.entry.dispatch_focus.clone(), None),
+                Step::Details { .. } if tag == Some("details") => {
+                    (id, self.entry.dispatch_details.clone(), None)
+                }
+                Step::SetValue { value, .. }
+                    if matches!(tag, Some("input" | "textarea" | "select")) =>
+                {
+                    (id, self.entry.dispatch_value.clone(), Some(value.as_str()))
+                }
+                _ => return Ok(Err("交互元素类型不符".into())),
+            }
         };
         let handle = {
             let mut inner = self.shared.state.borrow_mut();
-            inner.activation = Some(1);
+            if user_click {
+                inner.activation = Some(1);
+            }
             inner.dom.handle_of(id)
         };
-        let func = self.entry.dispatch_click.clone();
-        let outcome = self.call_entry(&func, &[handle as f64]);
+        let outcome = self.call_entry_with_value(&func, &[handle as f64], value);
         self.shared.state.borrow_mut().activation = None;
         outcome?;
         self.settle_timers()?;
@@ -1154,9 +1245,15 @@ fn is_windows_device_name(segment: &str) -> bool {
     matches!(
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.len() == 4
-        && stem.as_bytes()[3].is_ascii_digit())
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
 }
 
 /// 把 `<script src>` 解析为本地文件路径：先做纯字符串层面的校验与规范化（不触碰文件系统），
@@ -1231,6 +1328,13 @@ fn resolve_local_script(config: &ScriptConfig, src: &str) -> Result<PathBuf, Str
 }
 
 fn load_local_script(config: &ScriptConfig, src: &str) -> Result<String, String> {
+    if let Some(sources) = &config.script_sources {
+        let code = sources.get(src).ok_or("脚本未登记在离线资源表中")?;
+        if code.len() as u64 > config.max_script_bytes {
+            return Err("离线脚本超过大小上限".into());
+        }
+        return Ok(code.clone());
+    }
     let path = resolve_local_script(config, src)?;
     let meta =
         fs::metadata(&path).map_err(|e| format!("读取本地脚本 {} 失败：{e}", path.display()))?;
@@ -1244,7 +1348,19 @@ fn load_local_script(config: &ScriptConfig, src: &str) -> Result<String, String>
             config.max_script_bytes
         ));
     }
-    fs::read_to_string(&path).map_err(|e| format!("读取本地脚本 {} 失败：{e}", path.display()))
+    // 文件可能在 metadata 与读取之间增长，实际读取也要受限。
+    use std::io::Read;
+    let mut code = String::new();
+    fs::File::open(&path)
+        .and_then(|file| {
+            file.take(config.max_script_bytes.saturating_add(1))
+                .read_to_string(&mut code)
+        })
+        .map_err(|e| format!("读取本地脚本 {} 失败：{e}", path.display()))?;
+    if code.len() as u64 > config.max_script_bytes {
+        return Err("本地脚本超过大小上限".into());
+    }
+    Ok(code)
 }
 
 /// 解析 `entry://` / `sound://` 链接：去掉首尾 C0 控制字符与空格、删除内部制表 / 换行
@@ -1478,6 +1594,9 @@ fn install_shim<'js>(
         fire_dom_content_loaded: get_fn("fireDomContentLoaded")?,
         fire_load: get_fn("fireLoad")?,
         dispatch_click: get_fn("dispatchClick")?,
+        dispatch_focus: get_fn("dispatchFocus")?,
+        dispatch_details: get_fn("dispatchDetails")?,
+        dispatch_value: get_fn("dispatchValue")?,
         invoke_timer: get_fn("invokeTimer")?,
     };
     // 最后一步才存进 Shared：之后 Worker 一定建成，由它的 Drop 负责清空。

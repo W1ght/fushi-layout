@@ -20,17 +20,18 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { MATRIX_DEFAULTS, formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
 const exe = process.platform === 'win32' ? '.exe' : '';
 
-const VARIANTS = [
-  { viewport: '360x640', dpr: '2', fontSize: '16', lineHeight: 'normal' },
-  { viewport: '390x844', dpr: '3', fontSize: '20', lineHeight: '1.5' },
-  { viewport: '1920x1080', dpr: '1', fontSize: '14', lineHeight: '2.0' },
-];
+function matrixArgs(v) {
+  return [
+    '--viewport', v.viewport, '--dpr', String(v.device_pixel_ratio),
+    '--font-size', String(v.font_size_px), '--line-height', v.line_height,
+    '--writing-mode', v.writing_mode, '--theme', v.theme, '--ui-scale', String(v.ui_scale),
+  ];
+}
 
 /** L1 用例：只用锁定字体。 */
 const L1_CASES = [
@@ -193,41 +194,28 @@ ${body}
 `;
 }
 
-function variantId(v) {
-  const [vw, vh] = v.viewport.split('x').map(Number);
-  return formatVariantId({
-    ...MATRIX_DEFAULTS,
-    vw,
-    vh,
-    dpr: Number(v.dpr),
-    fontSize: Number(v.fontSize),
-    lineHeight: v.lineHeight,
-  });
-}
-
 function engineArgs(html, v, out) {
   return [
-    html, '--case-id', html.split(/[\\/]/).pop(), '--viewport', v.viewport, '--dpr', v.dpr,
-    '--font-size', v.fontSize, '--line-height', v.lineHeight, '--matrix-injection', 'layer', '--out', out,
+    html, '--case-id', html.split(/[\\/]/).pop(), ...matrixArgs(v),
+    '--matrix-injection', 'layer', '--out', out,
   ];
 }
 
 /** L1：参考端提取 + 引擎渲染 + fl-conformance diff。 */
-function runL1(opt, work, engine, differ) {
+function runL1(opt, work, engine, differ,variants) {
   const caseRoot = join(work, 'l1');
   mkdirSync(caseRoot, { recursive: true });
   for (const c of L1_CASES) writeFileSync(join(caseRoot, `${c.id}.html`), page(caseRoot, c.lang, c.css, c.body));
   const ref = join(work, 'l1-ref');
   const results = [];
-  for (const v of VARIANTS) {
+  for (const v of variants) {
     const r = run(process.execPath, [
       join(repo, 'conformance', 'reference', 'extract.mjs'), '--chrome', opt.chrome, '--out', ref,
-      '--case-root', caseRoot, '--concurrency', '1', '--viewport', v.viewport, '--dpr', v.dpr,
-      '--font-size', v.fontSize, '--line-height', v.lineHeight, caseRoot,
+      '--case-root', caseRoot, '--concurrency', '1', ...matrixArgs(v), caseRoot,
     ]);
-    if (r.status !== 0) fail(`参考端提取失败（${variantId(v)}）：\n${r.stdout}\n${r.stderr}`);
+    if (r.status !== 0) fail(`参考端提取失败（${v.id}）：\n${r.stdout}\n${r.stderr}`);
     for (const c of L1_CASES) {
-      const vid = variantId(v);
+      const vid = v.id;
       const act = join(work, 'l1-engine', c.id, `${vid}.json`);
       mkdirSync(dirname(act), { recursive: true });
       const e = run(engine, engineArgs(join(caseRoot, `${c.id}.html`), v, act));
@@ -247,7 +235,7 @@ function runL1(opt, work, engine, differ) {
 }
 
 /** 行结构：两端都取每个字素簇的全部矩形。标量断点另由 line_break_probe 检查。 */
-function runLines(opt, work, engine) {
+function runLines(opt, work, engine,first) {
   const dir = join(work, 'lines');
   mkdirSync(dir, { recursive: true });
   const cases = [];
@@ -295,7 +283,7 @@ document.getElementById('out').textContent=res.join('\\n');});
 
   // 引擎：用 UTF-16 起点和簇内矩形序号标记换行，行数独立取盒高 / 行高。
   const out = join(dir, 'engine.json');
-  const e = run(engine, engineArgs(html, VARIANTS[0], out));
+  const e = run(engine, engineArgs(html, first, out));
   if (e.status !== 0) fail(`引擎渲染行结构用例失败：${e.stderr}`);
   const tree = JSON.parse(readFileSync(out, 'utf8'));
   const bodyNode = tree.root.children.find((n) => n.tag === 'body');
@@ -332,18 +320,22 @@ function main() {
   if (!existsSync(engine) || !existsSync(differ)) {
     fail(`缺少 ${release} 下的引擎或比对程序，请先 cargo build --release -p fl_engine -p fl_conformance`);
   }
+  const matrix = run(differ, ['matrix', 'conformance/matrix.toml', '--core-only', '--json']);
+  if (matrix.status !== 0) fail(matrix.stderr);
+  const variants = JSON.parse(matrix.stdout);
+  if (!variants.length) fail('未定义核心组合');
   const root = join(repo, 'conformance', 'out', 'layout-probe');
   mkdirSync(root, { recursive: true });
   const work = mkdtempSync(join(root, 'run-'));
   console.log(`本轮输出：${relative(repo, work)}`);
   {
-    const l1 = runL1(opt, work, engine, differ);
+    const l1 = runL1(opt, work, engine, differ,variants);
     console.log('=== L1（锁定字体，三个 core 变体）===');
     for (const r of l1) {
       console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.id} ${r.vid}`);
       if (!r.pass && opt.verbose) console.log(r.detail.split('\n').slice(0, 12).map((l) => `    ${l}`).join('\n'));
     }
-    const lines = runLines(opt, work, engine);
+    const lines = runLines(opt, work, engine,variants[0]);
     console.log('\n=== 行结构（width:0，Chromium 系统字体 vs 引擎）===');
     for (const r of lines) {
       console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.id.padEnd(26)} chrome=${fmt(r.text, r.chrome)}  engine=${fmt(r.text, r.engine)}`);

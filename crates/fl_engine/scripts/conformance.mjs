@@ -1,55 +1,34 @@
 #!/usr/bin/env node
-// fl_engine 对照脚本：参考端提取 → 引擎渲染 → L1 比对 → 按格子汇总成 ratchet 结果。
-//
-// 用法（仓库根目录执行）：
-//   node crates/fl_engine/scripts/conformance.mjs --chrome <chrome-headless-shell>
-//        [--extractor conformance/reference/extract.mjs] [--reference conformance/out/reference]
-//        [--matrix-injection layer|style-element|none] [--hyphen-data <dir>]
-//        [--concurrency 1] [--skip-extract] [--output-dir conformance/out] [--results <文件>]
-//
-// 用例分两组：
-//   语料      conformance/corpus 下的 smoke/ 与 features/：按用例的 <meta name="fl-features"> 计入 ratchet 格子，
-//             格子汇总交给 `fl-conformance batch`（与批量对照同一套映射规则，不另设映射表）；
-//   回归语料  crates/fl_engine/tests/corpus：引擎机制的最小回归用例，不对应任何格子、不计入 ratchet，
-//             参考端用 extract.mjs 的 --case-root 指向该目录提取，答案写在 <reference>/fl_engine-regression/。
-//
-// 矩阵注入方式必须与生成参考答案的提取器一致（见 crates/fl_engine/README.md）：
-//   layer          main 的 extract.mjs（#22 合入后）：adoptedStyleSheets 里的 `@layer __fl_matrix_base { :where(html) {…} }`
-//   style-element  在 <head> 最前插入普通 <style>html{…}</style>（#22 之前 main 提取器的本意）
-//   none           参考端没有注入（#22 之前 main 提取器在 Chromium 160 上 DOMContentLoaded 监听不触发时的实际情况）
-// --hyphen-data 缺省取 <chrome 所在目录>/hyphen-data（Chromium 自带的 hyph-*.hyb）；不存在则不做自动断字。
-// --concurrency 传给提取器，默认 1：提取器多路并发时参考答案偶发不稳定（见 README「已知问题」），对照先串行提取。
-//
-// 退出码：0 全部通过；1 有用例不一致（或引擎对该用例报错）；2 用法 / 前置条件错误。
-
+// L1 逐例几何、L2 CPU 画面、L3 引擎自绘 WPT。核心矩阵默认全跑，--full 增加两两覆盖。--jobs N 并发运行 N 个组合的引擎比对（默认 1）。
+// --output-dir 把参考、转储、格子结果和报告放进同一目录，多轮对照互不覆盖；未给 --reference / --results 时取该目录下的默认位置。
+// 退出码 0 全过，1 对照失败，2 前置条件或工具错误。用法见 ../README.md。
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { painterFeatures } from './painter.mjs';
+import { markdown } from './report.mjs';
+import { orderedJobs, parseBatch } from './ordered_jobs.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
+import { stepVariantId } from '../../../conformance/reference/steps.mjs';
+import { loadCases } from '../../../conformance/corpus/wpt/wpt_manifest.mjs';
+import { outputPaths } from './conformance_output.mjs';
 
-import { MATRIX_DEFAULTS, formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
-import { compareCase, outputPaths } from './conformance_output.mjs';
-
-const here = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(here, '..', '..', '..');
-const corpus = join(repo, 'conformance', 'corpus');
-const regressionRoot = join(repo, 'crates', 'fl_engine', 'tests', 'corpus');
-/** 计入 ratchet 格子的语料子目录。 */
-const SUITES = ['smoke', 'features'];
-const VARIANTS = [
-  { viewport: '360x640', dpr: '2', fontSize: '16', lineHeight: 'normal' },
-  { viewport: '390x844', dpr: '3', fontSize: '20', lineHeight: '1.5' },
-  { viewport: '1920x1080', dpr: '1', fontSize: '14', lineHeight: '2.0' },
-];
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const corpus = join(repo, 'conformance/corpus');
+const regressionRoot = join(repo, 'crates/fl_engine/tests/corpus');
+const SUITES = ['smoke', 'features', 'dict'];
 
 /** @param {string} msg @returns {never} */
 function fail(msg) {
-  console.error(msg);
-  process.exit(2);
+  throw new Error(msg);
 }
 
 function parseArgs(argv) {
   const opt = {
+    jobs: 1,
+    painter: 'tiny-skia',
     chrome: null,
     extractor: join(repo, 'conformance', 'reference', 'extract.mjs'),
     reference: null,
@@ -69,12 +48,20 @@ function parseArgs(argv) {
     else if (a === '--matrix-injection') opt.injection = next();
     else if (a === '--hyphen-data') opt.hyphenData = resolve(next());
     else if (a === '--concurrency') opt.concurrency = next();
+    else if (a === '--jobs') {
+      const value = next();
+      if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) fail('--jobs 必须是正整数：' + value);
+      opt.jobs = Number(value);
+    }
+    else if (a === '--painter') opt.painter = next();
+    else if (a === '--full') opt.full = true;
+    else if (a === '--geometry-only') opt.geometryOnly = true;
     else if (a === '--skip-extract') opt.skipExtract = true;
     else if (a === '--output-dir') opt.outputDir = resolve(next());
     else if (a === '--results') opt.results = resolve(next());
     else fail(`未知参数 ${a}`);
   }
-  if (!['layer', 'style-element', 'none'].includes(opt.injection)) fail(`--matrix-injection 取值无效：${opt.injection}`);
+  if (opt.injection !== 'layer') fail('七维对照必须使用 layer，旧版注入只适用于单页重放');
   if (!/^[1-9]\d*$/.test(opt.concurrency)) fail(`--concurrency 必须是正整数：${opt.concurrency}`);
   if (!opt.skipExtract && !opt.chrome) fail('需要 --chrome（或 --skip-extract 复用已有参考答案）');
   if (!opt.hyphenData && opt.chrome) {
@@ -98,115 +85,248 @@ function listCases(root, dirs) {
   return out;
 }
 
-function variantId(v) {
-  const [vw, vh] = v.viewport.split('x').map(Number);
-  return formatVariantId({
-    ...MATRIX_DEFAULTS,
-    vw,
-    vh,
-    dpr: Number(v.dpr),
-    fontSize: Number(v.fontSize),
-    lineHeight: v.lineHeight,
-  });
-}
-
 function run(cmd, args, quiet = false) {
-  const r = spawnSync(cmd, args, { cwd: repo, encoding: 'utf8', stdio: quiet ? 'pipe' : 'inherit' });
+  const r = spawnSync(cmd, args, { cwd: repo, encoding: 'utf8', maxBuffer: 32*1024*1024, stdio: quiet ? 'pipe' : 'inherit' });
   if (r.error) fail(`${cmd} 启动失败：${r.error.message}`);
   return r;
 }
 
-const opt = parseArgs(process.argv.slice(2));
-const exe = process.platform === 'win32' ? '.exe' : '';
-if (run('cargo', ['build', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance']).status !== 0) fail('cargo build 失败');
-const engine = join(repo, 'target', 'release', `fl-engine${exe}`);
-const differ = join(repo, 'target', 'release', `fl-conformance${exe}`);
-if (!existsSync(join(repo, 'conformance', 'fonts', 'files'))) fail('缺锁定字体：先跑 node conformance/fonts/fetch_fonts.mjs');
-
-const groups = [
-  {
-    name: '语料（smoke + features）',
-    root: corpus,
-    inputs: SUITES.map((s) => join(corpus, s)),
-    caseRootArgs: [],
-    reference: opt.reference,
-    out: opt.engineDir,
-  },
-  {
-    name: '引擎回归语料',
-    root: regressionRoot,
-    inputs: [regressionRoot],
-    caseRootArgs: ['--case-root', regressionRoot],
-    reference: join(opt.reference, 'fl_engine-regression'),
-    out: opt.regressionDir,
-  },
-];
-for (const g of groups) {
-  g.cases = listCases(g.root, g.inputs);
-  if (g.cases.length === 0) fail(`${g.name} 没有用例`);
+function compare(differ, args) {
+  const result = run(differ,args,true);
+  if (![0,1].includes(result.status)) fail(args.join(' ') + '\n' + result.stderr);
+  return result;
 }
 
-const results = [];
-for (const v of VARIANTS) {
-  const vid = variantId(v);
+/** 每个组合仅启动步骤读取、渲染、对照三个进程。完整性按行数、索引和退出码三重核对。 */
+function bulk(cmd, requests, engine = false) {
+  if (!requests.length) return [];
+  const input = requests.map(args => JSON.stringify(args)).join('\n') + '\n';
+  const r = spawnSync(cmd,['--batch-jsonl'],{cwd:repo,encoding:'utf8',input,maxBuffer:32*1024*1024});
+  if (r.error) fail(cmd + ' 启动失败：' + r.error.message);
+  if (![0,engine ? 2 : 1].includes(r.status)) fail(cmd + ' 批处理失败 ' + r.stderr);
+  const rows = parseBatch(r.stdout,requests.length,r.status,engine);
+  return rows;
+}
+
+function checkVariant({v, opt, groups, engine, differ, root, wpt}) {
+  const failures = [];
+  const vid = v.id;
+  const common = matrixArgs(v);
+  const frames = [];
+  const checks = [];
+  const dicts = groups.filter(g => g.root === corpus).flatMap(g => g.cases.filter(id => id.startsWith('dict/')));
+  const counts = bulk(engine,dicts.map(id => [join(corpus,id),'--scripts','--step-count']),true);
+  const steps = new Map(dicts.map((id,i) => {
+    if (counts[i].status || !Number.isSafeInteger(counts[i].count) || counts[i].count < 0) {
+      fail(id + ' 交互步骤读取失败 ' + (counts[i].error ?? '步数非法'));
+    }
+    return [id,counts[i].count];
+  }));
+
+  function plan(g,id,step = 0) {
+    const variant = stepVariantId(vid,step);
+    const stem = join(g.out,id.slice(0,-5),variant);
+    mkdirSync(dirname(stem),{recursive:true});
+    for (const ext of ['.json','.png','.diff','.pixel.json']) rmSync(stem+ext,{force:true});
+    const args = [join(g.root,id),'--case-id',id,...common,'--matrix-injection',opt.injection,'--out',stem+'.json'];
+    if (id.startsWith('dict/') && g.root === corpus) args.push('--scripts');
+    if (step) args.push('--step',String(step));
+    if (!opt.geometryOnly) args.push('--painter',opt.painter,'--png-out',stem+'.png');
+    if (opt.hyphenData) args.push('--hyphen-data',opt.hyphenData);
+    const frame = {stem,id,variant,args};
+    frames.push(frame);
+    return frame;
+  }
+
   for (const g of groups) {
-    if (!opt.skipExtract) {
-      const r = run('node', [
-        opt.extractor, '--chrome', opt.chrome, '--out', g.reference, ...g.caseRootArgs,
-        '--concurrency', opt.concurrency,
-        '--viewport', v.viewport, '--dpr', v.dpr, '--font-size', v.fontSize, '--line-height', v.lineHeight,
-        ...g.inputs,
-      ]);
-      if (r.status !== 0) fail(`参考端提取失败（${g.name}，${vid}，退出码 ${r.status}）`);
-    }
     for (const id of g.cases) {
-      const base = id.replace(/\.html$/, '');
-      const ref = join(g.reference, base, `${vid}.json`);
-      if (!existsSync(ref)) fail(`缺参考答案 ${relative(repo, ref)}`);
-      const act = join(g.out, base, `${vid}.json`);
-      mkdirSync(dirname(act), { recursive: true });
-      const args = [
-        join(g.root, id), '--case-id', id, '--viewport', v.viewport, '--dpr', v.dpr,
-        '--font-size', v.fontSize, '--line-height', v.lineHeight, '--matrix-injection', opt.injection,
-        '--out', act,
-      ];
-      if (opt.hyphenData) args.push('--hyphen-data', opt.hyphenData);
-      let pass;
-      try {
-        pass = compareCase(
-          ref, act,
-          () => run(engine, args, true),
-          () => run(differ, ['diff', ref, act], true),
-        );
-      } catch (error) {
-        fail(`对照文件处理失败：${error.message}`);
+      // 步数取自脚本加载后的 DOM，缺失最后一步时也报错。
+      const count = g.root === corpus ? (steps.get(id) ?? 0) : 0;
+      for (let step=0; step<=count; step++) {
+        const variant = stepVariantId(vid,step);
+        const ref = join(g.reference,id.slice(0,-5),variant);
+        if (!existsSync(ref+'.json') || (!opt.geometryOnly && !existsSync(ref+'.png'))) fail('缺参考答案 ' + ref);
+        // plan 会先删掉本组合的旧产物；被测输出与参考答案是同一个文件时直接报错，不能删掉参考答案。
+        const act = join(g.out,id.slice(0,-5),variant)+'.json';
+        if (existsSync(act) && realpathSync(act) === realpathSync(ref+'.json')) fail('被测输出与参考答案指向同一个文件 ' + ref);
+        const frame = plan(g,id,step);
+        const group = step ? 'interaction' : g.root === corpus ? id.split('/')[0] : g.name;
+        const stem = frame.stem;
+        checks.push({level:'L1', group,id,variant, frames:[frame],
+          args:['diff',ref+'.json',stem+'.json','--report',stem+'.diff']});
+        if (!opt.geometryOnly) checks.push({level:'L2',group,id,variant,frames:[frame],
+          args:['pixel-diff',ref+'.png',stem+'.png','--layout',ref+'.json','--report',stem+'.pixel.json']});
       }
-      results.push({ group: g.name, case: base, variant: vid, pass });
-      console.log(`${pass ? 'PASS' : 'FAIL'} ${g === groups[1] ? 'regression/' : ''}${base} ${vid}`);
     }
   }
+  if (!opt.geometryOnly) {
+    const g = {root:corpus,out:join(root,'engine')};
+    const pages = new Map();
+    for (const c of wpt) {
+      if (c.match_type !== 'match') fail('未知 WPT 关系 ' + c.id);
+      const [test,ref] = [c.test,c.reference].map(path => {
+        const id = 'wpt/'+path;
+        if (!pages.has(id)) pages.set(id,plan(g,id));
+        return pages.get(id);
+      });
+      // 浏览器自身的已知失败不豁免引擎。
+      checks.push({level:'L3',group:'wpt',id:c.id,variant:vid,frames:[test,ref],
+        args:['pixel-diff',ref.stem+'.png',test.stem+'.png','--exact']});
+    }
+  }
+
+  const rendered = bulk(engine,frames.map(f => f.args),true);
+  frames.forEach((frame,i) => {
+    const {id,variant,stem} = frame;
+    const {status,error} = rendered[i];
+    frame.ok = status === 0;
+    if (!frame.ok) {
+      failures.push({id,variant,status});
+      writeFileSync(stem+'.diff',error + '\n');
+    } else if (!existsSync(stem+'.json') || (!opt.geometryOnly && !existsSync(stem+'.png'))) {
+      fail('渲染器未写出完整结果 ' + stem);
+    }
+  });
+  const ready = checks.filter(c => c.frames.every(frame => frame.ok));
+  const compared = bulk(differ, ready.map(c => c.args));
+  ready.forEach((check,i) => {check.row = compared[i];});
+  const results = checks.map(({level,group,id,variant,row}) => {
+    const record = {level,group,id,variant,pass:row?.status===0};
+    if (level !== 'L1') {
+      if (row && (!Number.isSafeInteger(row.failedPixels) || row.failedPixels<0 ||
+            (row.failedPixels===0) !== record.pass)) fail('像素报告与退出码不符 ' + id);
+      record.failedPixels = row?.failedPixels ?? null;
+    }
+    return record;
+  });
+  return {results,failures};
 }
 
-// 汇总：每组 × 每个变体的通过数。
-for (const g of groups) {
-  for (const v of VARIANTS) {
-    const vid = variantId(v);
-    const rs = results.filter((r) => r.group === g.name && r.variant === vid);
-    console.log(`${g.name} ${vid}: ${rs.filter((r) => r.pass).length}/${rs.length}`);
+async function checkAll(opt,engine,differ) {
+  const matrix = run(differ, ['matrix', 'conformance/matrix.toml', '--json', ...(opt.full ? [] : ['--core-only'])], true);
+  if (matrix.status !== 0) fail(matrix.stderr);
+  const variants = JSON.parse(matrix.stdout);
+  if (!variants.length) fail('矩阵为空');
+  // 与 outputPaths 一致：给了 --output-dir 时产物都在该目录，只给 --results 时沿用其父目录。
+  const root = opt.outputDir ?? dirname(opt.results);
+  mkdirSync(root,{recursive:true});
+  mkdirSync(dirname(opt.results),{recursive:true});
+  const report = join(root,'engine-checks.json');
+  const scope = { painter:opt.geometryOnly ? null : opt.painter, matrix: opt.full ? 'pairwise' : 'core', geometryOnly: Boolean(opt.geometryOnly), variants: variants.map(v => v.id) };
+  // 先使本轮报告处于未完成状态。中断时不能把旧的通过结果当成本次结果。
+  const progress = (complete, summary = {}, failures = [], results = []) => {
+    writeFileSync(report, JSON.stringify({scope,complete,summary,failures,results},null,2)+'\n');
+  };
+  progress(false);
+  const groups = [
+    { name: 'corpus', root: corpus, inputs: SUITES.map(s => join(corpus,s)), reference: opt.reference, out: join(root,'engine') },
+    { name: 'regression', root: regressionRoot, inputs: [regressionRoot], reference: join(opt.reference,'fl_engine-regression'), out: join(root,'engine-regression') },
+  ];
+  for (const g of groups) {
+    g.cases = listCases(g.root,g.inputs);
+    if (!g.cases.length) fail(g.name + ' 没有用例');
+  }
+
+  const wpt = loadCases();
+  if (!wpt.length) fail('没有 WPT 用例');
+  const ids = new Set();
+  for (const v of variants) {
+    if (ids.has(v.id)) fail('重复的组合编号 ' + v.id);
+    ids.add(v.id);
+    if (v.id !== formatVariantId({ vw:v.viewport_width, vh:v.viewport_height, dpr:v.device_pixel_ratio,
+        fontSize:v.font_size_px, lineHeight:v.line_height, writingMode:v.writing_mode, theme:v.theme, uiScale:v.ui_scale })) {
+      fail('参考端与矩阵的组合编号不一致 ' + v.id);
+    }
+  }
+  // 浏览器端仍逐组合提取。--jobs 仅并发引擎侧，不放大 --concurrency。
+  if (!opt.skipExtract) {
+    for (const v of variants) {
+      for (const g of groups) {
+        const caseRoot = g.root === regressionRoot ? ['--case-root',g.root] : [];
+        const r = run(process.execPath,[opt.extractor,'--chrome',opt.chrome,'--out',g.reference,...caseRoot,
+          '--concurrency',opt.concurrency,...matrixArgs(v),...g.inputs]);
+        if (r.status !== 0) fail('提取失败 ' + v.id + ' ' + g.name);
+      }
+    }
+  }
+
+  const summary = {};
+  const failures = [];
+  const results = [];
+  await orderedJobs(variants, opt.jobs, v => dispatch({v, opt, groups, engine, differ, root, wpt}), (part, v) => {
+    failures.push(...part.failures);
+    for (const row of part.results) {
+      results.push(row);
+      const count = summary[row.level + '/' + row.group] ??= { pass: 0, total: 0 };
+      count.total++;
+      if (row.pass) count.pass++;
+      else console.log('FAIL', row.level, row.group, row.id, row.variant);
+    }
+    console.log(v.id, JSON.stringify(summary));
+    progress(false,summary,failures,results);
+  });
+
+  const batchArgs = ['batch',corpus,opt.reference,groups[0].out];
+  for (const v of variants) batchArgs.push('--variant',v.id);
+  for (const s of SUITES) batchArgs.push('--scope',join(corpus,s));
+  batchArgs.push('--baseline',join(repo,'conformance/ratchet.json'),'--ratchet-out',opt.results,
+    '--report-out',opt.report);
+  const batch = compare(differ, batchArgs);
+  console.table(summary);
+  if (failures.length) fail('引擎运行错误 ' + failures.length + ' 项，详见 engine-checks.json');
+  writeFileSync(join(root,'engine-summary.md'), markdown(variants,results,scope.painter));
+  progress(true,summary,failures,results);
+  return batch.status === 0 && results.every(r => r.pass) ? 0 : 1;
+}
+
+/** @param {object} data 本轮只读配置与单个组合 */
+function dispatch(data) {
+  return new Promise((accept, reject) => {
+    const worker = new Worker(new URL(import.meta.url), { workerData: data });
+    let response, error;
+    worker.once('message', message => { response = message; });
+    worker.once('error', cause => { error = cause; });
+    worker.once('exit', code => {
+      if (error || code !== 0 || !response) {
+        reject(error ?? new Error(data.v.id + ' 工作线程异常退出 ' + code));
+      } else accept(response);
+    });
+  });
+}
+
+function matrixArgs(v) {
+  return ['--viewport',v.viewport,'--dpr',String(v.device_pixel_ratio),'--font-size',String(v.font_size_px),
+    '--line-height',v.line_height,'--writing-mode',v.writing_mode,'--theme',v.theme,'--ui-scale',String(v.ui_scale)];
+}
+
+async function main() {
+  const opt = parseArgs(process.argv.slice(2));
+  if (!existsSync(join(repo, 'conformance', 'fonts', 'files'))) fail('缺锁定字体：先跑 node conformance/fonts/fetch_fonts.mjs');
+  if (opt.geometryOnly && opt.painter !== 'tiny-skia') fail('--geometry-only 不执行绘制，不能指定其它绘制端');
+  if (run('cargo', ['build', '--locked', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance', ...painterFeatures(opt.painter)]).status !== 0) fail('cargo build 失败');
+  // Windows 进程会锁定正在使用的二进制。每轮只复制一次，避免期间重新编译改变比对结果。
+  const release = resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release');
+  const temp = mkdtempSync(join(release, 'fl-run-'));
+  const binary = name => {
+    const file = name + (process.platform === 'win32' ? '.exe' : '');
+    const path = join(temp, file);
+    copyFileSync(join(release, file), path);
+    return path;
+  };
+  try {
+    return await checkAll(opt, binary('fl-engine'), binary('fl-conformance'));
+  } finally {
+    rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 
-// ratchet 结果：语料组交给 fl-conformance batch 按 fl-features 汇总（回归语料不计入格子）。
-mkdirSync(dirname(opt.results), { recursive: true });
-const batchArgs = ['batch', corpus, opt.reference, groups[0].out];
-for (const v of VARIANTS) batchArgs.push('--variant', variantId(v));
-for (const s of SUITES) batchArgs.push('--scope', join(corpus, s));
-// 带上基线：结果里列出基线全部格子（未覆盖的为 0/0），可直接 ratchet check / bump。
-batchArgs.push('--baseline', join(repo, 'conformance', 'ratchet.json'));
-batchArgs.push('--ratchet-out', opt.results, '--report-out', opt.report);
-const b = run(differ, batchArgs, true);
-if (b.status !== 0 && b.status !== 1) fail(`fl-conformance batch 失败（退出码 ${b.status}）：${b.stderr}`);
-
-const passed = results.filter((r) => r.pass).length;
-console.log(`总计 ${passed}/${results.length}；ratchet 结果写入 ${relative(repo, opt.results)}`);
-process.exit(passed === results.length ? 0 : 1);
+if (isMainThread) {
+  try {
+    process.exitCode = await main();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 2;
+  }
+} else {
+  parentPort.postMessage(checkVariant(workerData));
+}
