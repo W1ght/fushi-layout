@@ -13,6 +13,12 @@ input {
   font-family: var(--fl-font-latin);
   margin-right: 8px;
 }
+/* 上传按钮是 UA 影子里的 input（FileInputType::CreateShadowSubtree），html.css 的
+   `input { font: -webkit-small-control }` 把它的字体族重置成系统字体，宿主的 font-family
+   不会继承进去（::-webkit-file-upload-button 一组只继承 font-size）。显式指定锁定字体。 */
+input::file-selector-button {
+  font-family: var(--fl-font-latin);
+}
 .dark {
   color-scheme: dark;
 }

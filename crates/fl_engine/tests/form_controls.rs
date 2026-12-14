@@ -152,8 +152,9 @@ fn temporal_inputs_size_from_field_maximum_widths() {
     // date：mm(22) / (10) dd(22) / (10) yyyy|275760(62) = 126；图标 10 + 内边距 4；
     // 宿主 padding-inline-start 1px 与左右边框 2px。
     assert_eq!(r[0].width, 126. + 14. + 1. + 4.);
-    // time：--(22) :(10) --(22) 空格(10) AM|PM|--(22) = 86；图标 10.5 + 6 + 起始外边距 8。
-    assert_eq!(r[1].width, 86. + 24.5 + 1. + 4.);
+    // time：--(22) :(10) --(22) U+202F(5) AM|PM|--(22) = 81；图标 10.5 + 6 + 起始外边距 8。
+    // ICU en 的 `h:mm\u{202F}a` 在上下午标记前用窄不换行空格，Ahem 里它宽 0.5em。
+    assert_eq!(r[1].width, 81. + 24.5 + 1. + 4.);
     // month：September(92) 空格(10) 275760(62) = 164。
     assert_eq!(r[2].width, 164. + 14. + 1. + 4.);
     // week：「Week 」(50) --|53(22) 「, 」(20) 275760(62) = 154。

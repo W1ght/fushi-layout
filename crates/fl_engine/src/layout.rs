@@ -233,6 +233,8 @@ struct LayoutContext<'a> {
     hyphenation: &'a HyphenationRegistry,
     viewport_width: f64,
     viewport_height: f64,
+    /// 设备像素比。Blink 以 zoom-for-DSF 排版，少数按设备像素取整的量（如日期 / 时间编辑区宽度）需要它。
+    device_pixel_ratio: f64,
     /// 当前最近的 `container-type: inline-size` 容器内联宽度（供 `cqw` 单位解析）。
     container_inline_width: f64,
     box_rects: BTreeMap<NodeId, Rect>,
@@ -503,6 +505,7 @@ pub(crate) fn layout_scene(
         hyphenation,
         viewport_width: cfg.viewport_width,
         viewport_height: cfg.viewport_height,
+        device_pixel_ratio: cfg.device_pixel_ratio,
         container_inline_width: cfg.viewport_width,
         box_rects: BTreeMap::new(),
         paint_boxes: BTreeMap::new(),
@@ -1314,7 +1317,9 @@ impl<'a> LayoutContext<'a> {
             self.resolve_block_width_and_margins(id, &style, containing_width);
         let border_width = content_width + bl + br + pl + pr;
 
-        // RTL 容器下显式宽度的块盒靠右对齐（对齐 Chromium dir="rtl"）。
+        // RTL 容器里没有 auto 外边距的块盒过度约束时忽略行内结束侧（左）外边距，盒子贴行内起始
+        // 侧（右）摆放（CSS 2.1 §10.3.3；Blink `ResolveInlineMargins`）。这对显式宽度与
+        // fit-content（表单控件不拉伸、max-width 收缩）都成立；拉伸的 auto 宽度结果与靠左相同。
         let parent_dir = self
             .dom
             .node(id)
@@ -1323,7 +1328,6 @@ impl<'a> LayoutContext<'a> {
             .map_or(style.direction, |s| s.direction);
         let box_x = if !is_bfc_root
             && parent_dir == Direction::Rtl
-            && !matches!(style.width, LengthOrAuto::Auto)
             && !style.margin_auto[1]
             && !style.margin_auto[3]
         {
@@ -1463,6 +1467,22 @@ impl<'a> LayoutContext<'a> {
         };
 
         self.container_inline_width = saved_container_w;
+
+        // 文本框的内部编辑区可编辑，Blink 对它 `SetHasLineIfEmpty`：没有内容时仍按一行空行排版，
+        // 高度取行高、基线取该空行的基线（`InlineNode` 为空时的 `LineHeight` 与字体基线）。
+        // 弹性容器（number 的装饰容器）从这里取首项目基线，而不是按项目边框盒底合成。
+        let mut flow = flow;
+        if flow.last_baseline.is_none() && flow.content_height == 0.0 && self.has_line_if_empty(id)
+        {
+            let lh = self.resolve_line_height(&style);
+            let metrics = self.resolve_font_metrics(&style);
+            let half_leading = floor_layout_unit((lh - metrics.ascent - metrics.descent) / 2.);
+            let baseline = flow.box_y + bt + pt + half_leading + metrics.ascent;
+            flow.content_height = lh;
+            flow.content_collapsible = false;
+            flow.first_baseline = Some(baseline);
+            flow.last_baseline = Some(baseline);
+        }
 
         let raw_content_h = explicit_height.unwrap_or(flow.content_height);
         // FieldsetLayoutAlgorithm：legend 占去的块起始空间不受显式高度压缩，边框盒至少容下它。
@@ -2235,16 +2255,19 @@ impl<'a> LayoutContext<'a> {
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_x = box_x + bl + pl;
         let content_y = box_y + bt + pt;
+        // 百分比高度相对包含块的确定高度解析（CSS 2.1 §10.5，与块容器相同）；包含块高度不确定时
+        // 按 auto 处理。
+        let cb_h = self.containing_block_definite_height(id);
         let explicit_height = match self.height_override.get(&id).copied() {
             Some(ov) => Some(ov),
             None => self
-                .resolve_length_raw(style.height, None)
+                .resolve_length_raw(style.height, cb_h)
                 .map(|v| Self::to_content_size(v, vp, style.box_sizing)),
         };
         let min_content_h =
-            self.resolve_min_size_content(style.min_height, None, vp, style.box_sizing, None);
+            self.resolve_min_size_content(style.min_height, cb_h, vp, style.box_sizing, None);
         let max_content_h =
-            self.resolve_max_size_content(style.max_height, None, vp, style.box_sizing, None);
+            self.resolve_max_size_content(style.max_height, cb_h, vp, style.box_sizing, None);
 
         let saved_container_w = self.container_inline_width;
         if style.container_inline_size {
@@ -3025,13 +3048,34 @@ impl<'a> LayoutContext<'a> {
         if let Some(&h) = self.height_override.get(&parent) {
             return Some(h);
         }
-        match self.style(parent).height {
+        // 百分比相对包含块的内容盒；父盒 `box-sizing: border-box` 时指定值含内边距与边框，要扣掉。
+        let ps = self.style(parent);
+        let [pt, _, pb, _] = ps.padding;
+        let [bt, _, bb, _] = ps.border_width;
+        let specified = match ps.height {
             LengthOrAuto::Px(h) => Some(h),
             LengthOrAuto::Percent(p) => self
                 .containing_block_definite_height(parent)
                 .map(|ph| ph * p / 100.0),
             length => self.resolve_length_raw(length, None),
+        };
+        specified.map(|h| Self::to_content_size(h, pt + pb + bt + bb, ps.box_sizing))
+    }
+
+    /// 单行文本框（text / number / password）影子里的内部编辑区（`TextControlInnerEditorElement`，
+    /// 可编辑，`HasLineIfEmpty` 为真）。
+    fn has_line_if_empty(&self, id: NodeId) -> bool {
+        if self.dom.tag_name(id) != Some("::-internal-inner") {
+            return false;
         }
+        let mut cur = self.dom.node(id).parent;
+        while let Some(p) = cur {
+            if let Some(control) = self.styles.get(&p).and_then(|s| s.control) {
+                return control.kind.text_like();
+            }
+            cur = self.dom.node(p).parent;
+        }
+        false
     }
 
     /// 查询包含块是否具有确定内容宽度（CSS Writing Modes 3 §7.3.1）。

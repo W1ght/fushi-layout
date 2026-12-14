@@ -7,7 +7,7 @@ impl LayoutContext<'_> {
     pub(super) fn control_inline_size(&self, id: NodeId) -> Option<f64> {
         let style = self.styles.get(&id)?;
         style.control?;
-        forms::intrinsic_inline(self.dom, id, style, self.fonts)
+        forms::intrinsic_inline(self.dom, id, style, self.fonts, self.device_pixel_ratio)
     }
 
     /// 控件 `height: auto` 时的内容高度。

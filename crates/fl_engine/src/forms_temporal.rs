@@ -12,7 +12,8 @@
 //!   └ ::-webkit-calendar-picker-indicator     日历 / 时钟图标（`SupportsCalendarPicker` 对五种类型都为真）
 //! ```
 //! 字段顺序与字面文字来自区域格式。参考端以 en-US 运行，这里内置 ICU en 的模式：
-//! 短日期 `M/d/yy`、短时间 `h:mm a`、中时间 `h:mm:ss a`、短日期时间 `M/d/yy, h:mm a`、
+//! 短日期 `M/d/yy`、短时间 `h:mm a`、中时间 `h:mm:ss a`、短日期时间 `M/d/yy, h:mm a`（CLDR 42 起
+//! 时间与 `a` 之间是 U+202F 窄不换行空格）、
 //! 月份骨架 `yyyyMMMM` → `MMMM y`，以及 `IDS_FORM_INPUT_WEEK_TEMPLATE` 的 `Week $2, $1`。
 //! 其他语言的模式尚未内置，同样按 en 呈现。
 //! 选择器弹窗属于平台对话框，不在范围内，只画静态外观。
@@ -292,7 +293,8 @@ fn time_tokens(out: &mut Vec<Token>, v: Value, seconds: bool, millis: bool) {
             ));
         }
     }
-    out.push(literal(" "));
+    // ICU en 的 `h:mm\u{202F}a`：上下午标记前是窄不换行空格（参考端字面文字码位为 U+202F）。
+    out.push(literal("\u{202F}"));
     out.push(symbolic(
         "-webkit-datetime-edit-ampm-field",
         v.hour.map(|h| usize::from(h >= 12)),
@@ -474,7 +476,9 @@ pub(super) fn build(
     // 日历 / 时钟图标：禁用或只读时 `visibility: hidden`（仍占位，不绘制）。
     let indicator = push_element(tree, container, "::-webkit-calendar-picker-indicator");
     let mut s = part(host, Display::Block);
-    let em = |v: f64| crate::text::floor_layout_unit(host.font_size * v);
+    // Blink 把计算后的长度存成 float（`Length::Fixed`），再截断到 LayoutUnit：
+    // 13.333333px × 1.05 = 13.9999997 存成 float 恰为 14，而不是截断成 13.984375。
+    let em = |v: f64| crate::text::floor_layout_unit(f64::from((host.font_size * v) as f32));
     if ty == Type::Time {
         let side = em(1.05);
         s.width = LengthOrAuto::Px(side);
@@ -499,13 +503,21 @@ pub(super) fn build(
 }
 
 /// `DateTimeEditElement::CustomStyleForLayoutObject`：字段取 `MaximumWidth`（候选文字最宽者加
-/// 左右内边距 2px），字面文字取自身宽度，合计后向上取整。测量都用编辑区自身的样式。
+/// 左右内边距），字面文字取自身宽度，合计后向上取整。测量都用编辑区自身的样式。
+///
+/// `DateTimeFieldElement::MaximumWidth` 的内边距写成 `2 * GetDocument().DevicePixelRatio()`，
+/// 与文字宽度（CSS 像素）直接相加：设备像素比为 2 时每个字段加 4px，而不是 html.css 里的
+/// 实际内边距 2px。参考端（CfT 158，dpr 2）的编辑区宽度与此一致。
 pub(super) fn edit_width(
     dom: &DomTree,
     id: NodeId,
     style: &ComputedStyle,
     fonts: &FontRegistry,
+    device_pixel_ratio: f64,
 ) -> f64 {
+    // input_multiple_fields.css 字段左右各 1px 内边距之和。
+    const PADDING_LEFT_AND_RIGHT_CSS_PIXELS: f32 = 2.;
+    let field_padding = PADDING_LEFT_AND_RIGHT_CSS_PIXELS * device_pixel_ratio as f32;
     // Blink 以 float 累加。
     let mut width = 0_f32;
     for &wrapper in &dom.node(id).children {
@@ -518,8 +530,7 @@ pub(super) fn edit_width(
                     .split('\n')
                     .map(|t| text_width(fonts, style, t))
                     .fold(0., f64::max);
-                // DateTimeFieldElement::MaximumWidth：左右各 1px 内边距（DPR 1 时共 2px）。
-                width += widest as f32 + 2.;
+                width += widest as f32 + field_padding;
             } else {
                 let mut text = String::new();
                 super::text_content(dom, child, &mut text);
@@ -547,10 +558,10 @@ mod tests {
     #[test]
     fn empty_values_show_locale_placeholders() {
         assert_eq!(texts(&tokens(Type::Date, None, None)), "mm/dd/yyyy");
-        assert_eq!(texts(&tokens(Type::Time, None, None)), "--:-- --");
+        assert_eq!(texts(&tokens(Type::Time, None, None)), "--:--\u{202F}--");
         assert_eq!(
             texts(&tokens(Type::DateTimeLocal, None, None)),
-            "mm/dd/yyyy, --:-- --"
+            "mm/dd/yyyy, --:--\u{202F}--"
         );
         assert_eq!(texts(&tokens(Type::Month, None, None)), "--------- ----");
         assert_eq!(texts(&tokens(Type::Week, None, None)), "Week --, ----");
@@ -562,10 +573,13 @@ mod tests {
             texts(&tokens(Type::Date, Some("2031-04-09"), None)),
             "04/09/2031"
         );
-        assert_eq!(texts(&tokens(Type::Time, Some("00:05"), None)), "12:05 AM");
+        assert_eq!(
+            texts(&tokens(Type::Time, Some("00:05"), None)),
+            "12:05\u{202F}AM"
+        );
         assert_eq!(
             texts(&tokens(Type::Time, Some("13:45:30"), None)),
-            "01:45:30 PM"
+            "01:45:30\u{202F}PM"
         );
         assert_eq!(
             texts(&tokens(Type::Month, Some("2030-11"), None)),
@@ -577,7 +591,7 @@ mod tests {
         );
         assert_eq!(
             texts(&tokens(Type::DateTimeLocal, Some("2029-02-28T18:00"), None)),
-            "02/28/2029, 06:00 PM"
+            "02/28/2029, 06:00\u{202F}PM"
         );
     }
 
@@ -589,15 +603,15 @@ mod tests {
         );
         assert_eq!(
             texts(&tokens(Type::Time, Some("09:00"), Some("1"))),
-            "09:00:00 AM"
+            "09:00:00\u{202F}AM"
         );
         assert_eq!(
             texts(&tokens(Type::Time, Some("09:00"), Some("0.5"))),
-            "09:00:00.000 AM"
+            "09:00:00.000\u{202F}AM"
         );
         assert_eq!(
             texts(&tokens(Type::Time, Some("09:00"), Some("any"))),
-            "09:00 AM"
+            "09:00\u{202F}AM"
         );
     }
 

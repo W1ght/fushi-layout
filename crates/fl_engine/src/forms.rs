@@ -1033,6 +1033,7 @@ pub(crate) fn intrinsic_inline(
     id: NodeId,
     style: &ComputedStyle,
     fonts: &FontRegistry,
+    device_pixel_ratio: f64,
 ) -> Option<f64> {
     let control = style.control?;
     match control.kind {
@@ -1062,7 +1063,13 @@ pub(crate) fn intrinsic_inline(
             Some(f64::from(width.ceil()) + spin)
         }
         Kind::File => Some(widgets::file_width(dom, id, style, fonts)),
-        Kind::DateTimeEdit => Some(temporal::edit_width(dom, id, style, fonts)),
+        Kind::DateTimeEdit => Some(temporal::edit_width(
+            dom,
+            id,
+            style,
+            fonts,
+            device_pixel_ratio,
+        )),
         Kind::TextArea => {
             let cols = dom
                 .attr(id, "cols")
