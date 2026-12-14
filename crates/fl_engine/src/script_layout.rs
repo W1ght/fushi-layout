@@ -21,7 +21,8 @@ use fl_tree::BoxNode;
 
 use crate::dom::{DomTree, NodeId, NodeKind};
 use crate::export::ScriptGeometry;
-use crate::pipeline::layout_for_script;
+use crate::glyph_metrics::{self, GlyphMetricsBackend};
+use crate::pipeline::{layout_for_script, Axes};
 use crate::style::{
     BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens, LengthOrAuto,
     LengthPercentage, LineBreak, LineHeight, ListStylePosition, ListStyleType, MaxSize, MinSize,
@@ -36,26 +37,51 @@ const MATRIX_LAYER_MARKER: &str = "data-fl-matrix-layer-order";
 /// 前面步骤的中间状态会反复出现）。
 const MEMO_ENTRIES: usize = 32;
 
-/// 以给定矩阵参数排版的布局提供者（默认横排、浅色、原始缩放，与脚本对照用例一致）。
+/// 以给定矩阵参数排版的布局提供者（矩阵轴与渲染相同，见 [`EngineLayout::with_axes`]）。
 #[derive(Debug, Clone)]
 pub struct EngineLayout {
     base_dir: PathBuf,
     opts: RenderOptions,
+    /// 矩阵轴：书写模式、主题、界面缩放（`pipeline::Axes` 的自有副本）。
+    writing_mode: String,
+    theme: String,
+    scale: f64,
+    /// 构造线程的字形度量后端。后端是线程局部的（`glyph_metrics::set_backend`），而排版在脚本
+    /// 会话的工作线程里同步调用，那里只有初始后端；不带过去，脚本读到的几何会按另一种前进宽度
+    /// 断行，与渲染不一致（`--glyph-metrics freetype` 时实测断行不同）。
+    glyph_metrics: GlyphMetricsBackend,
     memo: Arc<Mutex<Vec<(String, LayoutSnapshot)>>>,
 }
 
 impl EngineLayout {
+    /// 默认矩阵轴（横排、浅色、原始缩放）。
     pub fn new(base_dir: PathBuf, opts: RenderOptions) -> Self {
+        Self::with_axes(base_dir, opts, &Axes::default())
+    }
+
+    /// 按给定矩阵轴排版：与渲染同一组轴，脚本读到的几何、颜色与参考端注入矩阵后的一致。
+    pub fn with_axes(base_dir: PathBuf, opts: RenderOptions, axes: &Axes<'_>) -> Self {
         Self {
             base_dir,
             opts,
+            writing_mode: axes.writing_mode.to_owned(),
+            theme: axes.theme.to_owned(),
+            scale: axes.scale,
+            glyph_metrics: glyph_metrics::backend(),
             memo: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     fn compute(&self, html: &str) -> Result<LayoutSnapshot, String> {
         let document = DomTree::parse_document(html);
-        let (output, styled_dom, styles) = layout_for_script(document, &self.base_dir, &self.opts)?;
+        let axes = Axes {
+            writing_mode: &self.writing_mode,
+            theme: &self.theme,
+            scale: self.scale,
+        };
+        let (output, styled_dom, styles) = glyph_metrics::with_backend(self.glyph_metrics, || {
+            layout_for_script(document, &self.base_dir, &self.opts, &axes)
+        })?;
         let paths = element_paths(&styled_dom);
         let mut elements = HashMap::new();
         collect(

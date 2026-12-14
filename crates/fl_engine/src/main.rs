@@ -280,14 +280,14 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let html = fs::read_to_string(path)
         .map_err(|e| format!("读不到 HTML 文件 {}：{e}", path.display()))?;
     if count_steps {
-        return scripted::step_count(&html, path, &opts).map(Some);
+        return scripted::step_count(&html, path, &opts, &axes).map(Some);
     }
     // 带脚本时子框架文档来自脚本协调器（脚本执行后的快照）；否则由流水线按 iframe 属性读取。
     let (html, frames) = if let Some(n) = step {
-        let snap = scripted::snapshot_step(&html, path, n, &opts)?;
+        let snap = scripted::snapshot_step(&html, path, n, &opts, &axes)?;
         (snap.html, Some(snap.frames))
     } else if scripts {
-        let snap = scripted::snapshot(&html, path, &opts)?;
+        let snap = scripted::snapshot(&html, path, &opts, &axes)?;
         (snap.html, Some(snap.frames))
     } else {
         (html, None)

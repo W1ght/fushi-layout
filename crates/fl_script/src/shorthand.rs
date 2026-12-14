@@ -126,6 +126,11 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
     };
     if let Some(pairs) = expanded {
         for (k, v) in pairs {
+            let v = if k == "background-image" {
+                gradient_colors(&v)
+            } else {
+                v
+            };
             map.insert(k, v);
         }
     }
@@ -155,15 +160,8 @@ pub fn add_initial_longhands(map: &mut BTreeMap<String, String>) {
             map.insert(format!("border-{side}-width"), "0px".to_owned());
         }
     }
-    // CSS UI 4：outline-style 为 none 时 outline-width 的计算值为 0。
-    if map
-        .get("outline-style")
-        .map(String::as_str)
-        .unwrap_or("none")
-        == "none"
-    {
-        map.insert("outline-width".to_owned(), "0px".to_owned());
-    }
+    // outline-width 不随 outline-style: none 归零：CfT 158 实测 `outline: thick solid red;
+    // outline-style: none` 读回 `outline-width: 5px`，未设 outline 的元素读回 `3px`（medium）。
 }
 
 /// 把长属性里的 `currentcolor` 换成 `color` 的计算值（缺省为黑色）。
@@ -1444,7 +1442,62 @@ fn normalize_longhand(name: &str, value: &str) -> String {
     if name.starts_with("margin-") || name.starts_with("padding-") || name.ends_with("-radius") {
         return length(value);
     }
+    if name == "background-image" || name == "list-style-image" || name == "border-image-source" {
+        return gradient_colors(value);
+    }
     value.to_owned()
+}
+
+/// 渐变色标的计算值：Blink `CSSGradientValue` 计算时把色标解析成 `Color`，序列化写成
+/// `rgb()` / `rgba()`（CfT 158 实测 `linear-gradient(#fff, #eee)` 读回
+/// `linear-gradient(rgb(255, 255, 255), rgb(238, 238, 238))`）。只改写 `*gradient(` 函数参数里的
+/// `#hex` 与颜色名，`url()` 与其余记号原样保留。
+fn gradient_colors(value: &str) -> String {
+    if !value.to_ascii_lowercase().contains("gradient(") {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len());
+    // 每层括号是否属于渐变函数（url( 等其他函数里不改写）。
+    let mut stack: Vec<bool> = Vec::new();
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String, stack: &[bool]| {
+        if word.is_empty() {
+            return;
+        }
+        if stack.last() == Some(&true) {
+            out.push_str(&color(word));
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    for c in value.chars() {
+        match c {
+            '(' => {
+                let gradient = word.to_ascii_lowercase().ends_with("gradient");
+                out.push_str(&word);
+                word.clear();
+                out.push(c);
+                stack.push(gradient);
+            }
+            ')' => {
+                flush(&mut word, &mut out, &stack);
+                out.push(c);
+                stack.pop();
+            }
+            ',' | '/' => {
+                flush(&mut word, &mut out, &stack);
+                out.push(c);
+            }
+            c if c.is_whitespace() => {
+                flush(&mut word, &mut out, &stack);
+                out.push(c);
+            }
+            _ => word.push(c),
+        }
+    }
+    flush(&mut word, &mut out, &stack);
+    out
 }
 
 fn is_number(s: &str) -> bool {
@@ -1774,7 +1827,8 @@ mod tests {
             m["background"],
             "rgba(0, 0, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box"
         );
-        assert_eq!(m["outline"], "rgb(0, 0, 0) none 0px");
+        // CfT 158 实测：outline-width 不随 outline-style: none 归零（初始值 medium = 3px）。
+        assert_eq!(m["outline"], "rgb(0, 0, 0) none 3px");
         let m = cascade(&[(
             "background",
             "#f00 url(a.png) no-repeat center / 10px content-box",
@@ -1796,7 +1850,15 @@ mod tests {
         let m = cascade(&[("color", "#123"), ("outline", "dashed 2px")]);
         assert_eq!(m["outline"], "rgb(17, 34, 51) dashed 2px");
         let m = cascade(&[("outline", "thick solid red"), ("outline-style", "none")]);
-        assert_eq!(m["outline-width"], "0px");
+        assert_eq!(m["outline-width"], "5px");
+        let m = cascade(&[(
+            "background",
+            "linear-gradient(#fff, #eee) repeat-x, url(a.png)",
+        )]);
+        assert_eq!(
+            m["background-image"],
+            "linear-gradient(rgb(255, 255, 255), rgb(238, 238, 238)), url(a.png)"
+        );
         assert!(is_shorthand("background-position") && !is_shorthand("background-position-x"));
     }
 }

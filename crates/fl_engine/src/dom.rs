@@ -225,6 +225,9 @@ struct ArenaSink {
     mode: Cell<QuirksMode>,
     nodes: RefCell<Vec<DomNode>>,
     qual_names: RefCell<Vec<Option<QualName>>>,
+    /// `<template>` → 它的模板内容片段（HTML §4.12.3：解析器把模板里的标记放进一个游离的
+    /// DocumentFragment，不作为模板元素的子节点；Blink `HTMLTemplateElement::content`）。
+    template_contents: RefCell<BTreeMap<NodeId, NodeId>>,
 }
 
 impl ArenaSink {
@@ -239,6 +242,7 @@ impl ArenaSink {
             mode: Cell::new(QuirksMode::NoQuirks),
             nodes: RefCell::new(vec![doc]),
             qual_names: RefCell::new(vec![None]),
+            template_contents: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -367,7 +371,14 @@ impl TreeSink for ArenaSink {
     }
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
-        *target
+        if let Some(&content) = self.template_contents.borrow().get(target) {
+            return content;
+        }
+        // 模板内容是不连入文档树的片段（没有父节点，也不在任何节点的 children 里）：
+        // 排版、样式与 fl-tree 转储都从文档根往下走，自然看不到它，与 Chromium 的 DOM 一致。
+        let content = self.alloc(NodeKind::Document, None);
+        self.template_contents.borrow_mut().insert(*target, content);
+        content
     }
 
     fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
@@ -450,5 +461,29 @@ impl TreeSink for ArenaSink {
             nodes[c].parent = Some(*new_parent);
             nodes[*new_parent].children.push(c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_contents_stay_out_of_the_tree() {
+        // HTML §4.12.3：模板里的标记进游离的内容片段，模板元素本身没有子节点（Chromium 的 DOM 同样）。
+        let dom = DomTree::parse(
+            "<body><template id=t><div class=s><b>1</b></div></template><p>x</p></body>",
+        );
+        let template = (0..dom.nodes.len())
+            .find(|&i| dom.tag_name(i) == Some("template"))
+            .unwrap();
+        assert!(dom.node(template).children.is_empty());
+        let div = (0..dom.nodes.len())
+            .find(|&i| dom.tag_name(i) == Some("div"))
+            .unwrap();
+        let content = dom.node(div).parent.unwrap();
+        assert!(matches!(dom.node(content).kind, NodeKind::Document));
+        assert_eq!(dom.node(content).parent, None);
+        assert_ne!(content, dom.document);
     }
 }

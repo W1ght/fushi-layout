@@ -376,37 +376,54 @@ function installScriptClock(cfg) {
 
     // postMessage（HTML §9.3.3）：消息是目标窗口事件循环里的任务，纳入虚拟时钟——与引擎一样按（到期时刻, 序号）
     // 与定时器交错，到期时刻是发送那一刻的虚拟时间，load 前不投递。
-    // - 发送方：同源窗口调用的是目标窗口自己的 postMessage（Window 的方法是实例上的属性），这里在调用那一刻
-    //   预留序号（targetOrigin 为 * 或 /、或 options 未给 targetOrigin 时，同源发送一定投递）；
-    // - 接收方：捕获阶段第一个监听器截下浏览器投递的 message（数据已按结构化克隆复制），停止传播，按预留的
-    //   （到期时刻, 序号）排进定时器队列；到期时向 window 重新派发一个同样字段的 MessageEvent。跨源发送方
-    //   （不透明源子框架）没有预留，按到达时刻排队；
-    // - 结算前等全部预留的消息到达，取样与真实投递延迟无关。
-    /** 本窗口收到、按发送顺序对应的预留。 */
-    const reservations = [];
+    // - 来源窗口：浏览器按调用那一刻的 incumbent realm（HTML「incumbent settings object」，V8 取栈顶 JS 帧的
+    //   realm）定 event.source。包装层的 JS 函数一旦留在调用栈上，来源就成了包装层所在的目标窗口（实测
+    //   CfT 158：子框架里回信 e.source.postMessage 发回了自己）。所以 postMessage 是无陷阱函数的 Proxy：
+    //   handler 的 apply 是访问器，getter 在 [[Call]] 取陷阱时运行（实参已求值、原生调用之前），只做预留，
+    //   返回原生 Reflect.apply，原生 postMessage 运行时栈顶仍是调用方的帧。
+    // - 预留：同源窗口调用的是目标窗口自己的 postMessage（Window 的方法是实例上的属性），getter 在调用那一刻
+    //   预留（到期时刻, 序号），并在原生调用前、调用后（微任务）各给目标窗口发一个标记消息。同一事件循环的
+    //   posted message 任务按入队顺序送达，「前标记 → 本条消息（若投递）→ 后标记」的先后确定：前标记到达后
+    //   第一条同源消息就是这次调用发出的；后标记到达时还没等到它，说明这次没有投递（targetOrigin 不匹配、
+    //   序列化抛错），撤销预留。getter 看不到实参，不靠解析 targetOrigin 判断是否投递。
+    // - 接收方：捕获阶段第一个监听器截下浏览器投递的 message（数据已按结构化克隆复制），停止传播；标记消息只
+    //   用来对上预留，其余按预留的（到期时刻, 序号）排进定时器队列，到期时向 window 重新派发一个同样字段的
+    //   MessageEvent。跨源发送方（不透明源子框架）经跨源窗口代理取到的是原生方法，没有预留，按到达时刻排队；
+    // - 结算前等全部预留落定（消息到达或撤销），取样与真实投递延迟无关。
+    const marker = `${cfg.key}:post-message`;
+    /** 本窗口已预留、还没落定的发送，按序号索引。 */
+    const slots = new Map();
+    /** 前标记已到达、正在等本条消息的预留。 */
+    let pending = null;
     let redispatching = false;
     const nativePost = w.postMessage;
-    w.postMessage = new Proxy(nativePost, {
-      apply: (target, self, args) => {
-        const opt = args[1];
-        const origin = opt === undefined || opt === null || typeof opt === 'object' ? opt?.targetOrigin ?? '/' : String(opt);
-        const reserve = args.length > 0 && (origin === '*' || origin === '/');
-        const slot = reserve ? { due: core.elapsed, id: core.nextId++ } : null;
-        if (slot) {
-          reservations.push(slot);
-          core.reserved++;
-        }
-        try {
-          return reflectApply(target, self, args);
-        } catch (e) {
-          if (slot) {
-            reservations.splice(reservations.indexOf(slot), 1);
-            core.reserved--;
-          }
-          throw e;
-        }
+    const settleSlot = (slot) => {
+      if (!slot || !slots.delete(slot.id)) return;
+      core.reserved--;
+      const waiters = core.messageWaiters;
+      core.messageWaiters = [];
+      for (const resolve of waiters) resolve();
+    };
+    const sendMarker = (phase, id) => {
+      try {
+        reflectApply(nativePost, w, [{ [marker]: phase, id }, '*']);
+      } catch {
+        // 窗口已关闭等：标记送不到，本条消息也送不到，就地撤销。
+        settleSlot(slots.get(id));
+      }
+    };
+    const handler = {};
+    Object.defineProperty(handler, 'apply', {
+      get: () => {
+        const slot = { due: core.elapsed, id: core.nextId++ };
+        slots.set(slot.id, slot);
+        core.reserved++;
+        sendMarker('before', slot.id);
+        w.queueMicrotask(() => sendMarker('after', slot.id));
+        return reflectApply;
       },
     });
+    w.postMessage = new Proxy(nativePost, handler);
     const sameOriginSource = (source) => {
       try {
         return source !== null && Object.hasOwn(source, key);
@@ -414,17 +431,33 @@ function installScriptClock(cfg) {
         return false;
       }
     };
+    const markerOf = (data) => {
+      try {
+        return data !== null && typeof data === 'object' && Object.hasOwn(data, marker) ? data : null;
+      } catch {
+        return null;
+      }
+    };
     w.addEventListener(
       'message',
       (e) => {
         if (redispatching || e.target !== w) return;
         e.stopImmediatePropagation();
-        const slot = sameOriginSource(e.source) ? reservations.shift() : undefined;
+        const mark = markerOf(e.data);
+        if (mark) {
+          if (mark[marker] === 'before') {
+            settleSlot(pending);
+            pending = slots.get(mark.id) ?? null;
+          } else if (pending?.id === mark.id) {
+            settleSlot(pending);
+            pending = null;
+          }
+          return;
+        }
+        const slot = pending && sameOriginSource(e.source) ? pending : null;
         if (slot) {
-          core.reserved--;
-          const waiters = core.messageWaiters;
-          core.messageWaiters = [];
-          for (const resolve of waiters) resolve();
+          pending = null;
+          settleSlot(slot);
         }
         const id = slot ? slot.id : core.nextId++;
         const due = slot ? slot.due : core.elapsed;
@@ -569,7 +602,8 @@ function installScriptClock(cfg) {
           core.timers.delete(id);
           continue;
         }
-        if (t.due <= core.deadline && (best === null || t.due < best.due)) {
+        // 按（到期时刻, 序号）取最早的：预留了序号的 postMessage 在到达时才进表，插入顺序不等于序号顺序。
+        if (t.due <= core.deadline && (best === null || t.due < best.due || (t.due === best.due && id < bestId))) {
           bestId = id;
           best = t;
         }

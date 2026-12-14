@@ -358,7 +358,8 @@ struct Styled {
     mode: QuirksMode,
 }
 
-/// 脚本同步布局（`script_layout.rs`）的入口：按默认矩阵轴排版，并交回排版所用的 DOM 与
+/// 脚本同步布局（`script_layout.rs`）的入口：按渲染同一组矩阵轴（书写模式、主题、缩放）排版——
+/// 参考端的矩阵注入先于页面脚本，脚本读到的几何与计算样式都在注入之后——并交回排版所用的 DOM 与
 /// 计算样式，供 `getComputedStyle` 等查询直接取用，不必再单独层叠一遍。
 ///
 /// 交回的是字体匹配（`bind_styles`）之前的计算样式：匹配把族栈改写成引擎内部的实例键，
@@ -368,10 +369,10 @@ pub(crate) fn layout_for_script(
     document: ParsedDocument,
     base_dir: &Path,
     opts: &RenderOptions,
+    axes: &Axes<'_>,
 ) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
-    let axes = Axes::default();
-    check_matrix(opts, &axes)?;
-    let env = FrameEnv::new(&axes, RasterMode::Portable, opts)?;
+    check_matrix(opts, axes)?;
+    let env = FrameEnv::new(axes, RasterMode::Portable, opts)?;
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new())?;
     let computed = styled.styles.clone();
     let (output, _scene) = env.layout_styled(&mut styled, base_dir, opts, &Frames::Given(&[]))?;
