@@ -5685,7 +5685,12 @@ impl<'a> LayoutContext<'a> {
                         self.inline_intrinsic_with_marker(id, &nodes, first_marker.take());
                     // 并入行内内容的浮动（Blink `InlineNode::ComputeMinMaxSizes`）：max-content 下
                     // 与行内容排在同一行、宽度相加，min-content 取各自的 min-content。
-                    for &f in nodes.iter().filter(|&&n| self.is_float_box(n)) {
+                    let floats: Vec<NodeId> = nodes
+                        .iter()
+                        .copied()
+                        .filter(|&n| self.is_float_box(n))
+                        .collect();
+                    for f in floats {
                         let (fmn, fmx) = self.outer_intrinsic_contribution(f);
                         mn = mn.max(fmn);
                         mx += fmx.max(0.);

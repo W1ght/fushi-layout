@@ -272,7 +272,7 @@ impl RasterIntervals {
             return self.clone();
         }
         let len = self.rows.len() as i32;
-        let mut rows = vec![None; (len + 2 * m) as usize];
+        let mut rows: Vec<Option<(i32, i32)>> = vec![None; (len + 2 * m) as usize];
         let intercepts: Vec<i32> = (0..=m)
             .map(|d| libm::sqrt(f64::from(m * m - d * d)) as i32)
             .collect();
@@ -822,12 +822,14 @@ mod tests {
                 insets: [const {
                     crate::style::shape_style::InsetLength::Plain(LengthPercentage::Px(10.))
                 }; 4],
-                radii: [const {
-                    [
-                        LengthPercentage::Percent(10.),
-                        LengthPercentage::Percent(10.),
-                    ]
-                }; 4],
+                radii: Box::new(
+                    [const {
+                        [
+                            LengthPercentage::Percent(10.),
+                            LengthPercentage::Percent(10.),
+                        ]
+                    }; 4],
+                ),
             },
             200.,
             100.,

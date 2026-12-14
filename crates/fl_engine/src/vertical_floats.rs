@@ -31,6 +31,9 @@ pub(super) struct SavedVerticalSpace(Option<(ExclusionSpace, f64)>);
 /// 边框盒块向尺寸），由调用方在总宽确定后换算成物理 x。
 pub(super) type PlacedVerticalFloats = Vec<(NodeId, f64, f64)>;
 
+/// 由已排的列求各列（列前注解间隙, 列宽）。
+type ColumnWidthsFn<'a, T> = &'a dyn Fn(&T, &[LineInfo]) -> Vec<(f64, f64)>;
+
 impl LayoutContext<'_> {
     /// 建立独立格式化上下文的竖排盒子使用自己的排除区，块向基准归零；返回外层状态。
     pub(super) fn enter_vertical_bfc(&mut self, owns_space: bool) -> SavedVerticalSpace {
@@ -153,7 +156,7 @@ impl LayoutContext<'_> {
         default_width: f64,
         writing_mode: WritingMode,
         anchors: &[(NodeId, usize)],
-        column_width: &dyn Fn(&Self, &[LineInfo]) -> Vec<(f64, f64)>,
+        column_width: ColumnWidthsFn<'_, Self>,
     ) -> (Vec<LineInfo>, Vec<LineSlot>, PlacedVerticalFloats) {
         let base = self.vertical_flow_base;
         let start = self.flow_checkpoint();

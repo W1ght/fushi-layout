@@ -88,9 +88,10 @@ pub(crate) enum BasicShape {
     },
     /// 上、右、下、左四个内缩量，以及左上、右上、右下、左下角的（水平, 垂直）半径。
     /// `rect()` 与 `xywh()` 在解析时就化成这一形式（Blink `BasicShapeInset`）。
+    /// 圆角放在堆上：`LengthPercentage` 含 calc 表达式，八个半径内联会让整个枚举过大。
     Inset {
         insets: [InsetLength; 4],
-        radii: [[LengthPercentage; 2]; 4],
+        radii: Box<[[LengthPercentage; 2]; 4]>,
     },
     /// 顶点列表。排除区间只取边的投影，填充规则不影响结果。
     Polygon { points: Vec<[LengthPercentage; 2]> },
@@ -102,7 +103,7 @@ pub(crate) enum BasicShape {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ShapeOutside {
     Basic {
-        shape: BasicShape,
+        shape: Box<BasicShape>,
         reference: ShapeBox,
     },
     Box(ShapeBox),
@@ -255,7 +256,7 @@ fn parse_shape_outside(val: &str, ctx: LengthContext) -> Option<ShapeOutside> {
     }
     Some(match shape {
         Some(shape) => ShapeOutside::Basic {
-            shape,
+            shape: Box::new(shape),
             reference: reference.unwrap_or_default(),
         },
         None => ShapeOutside::Box(reference?),
@@ -502,10 +503,7 @@ fn split_slash(tokens: &[&str]) -> Vec<String> {
 }
 
 /// 拆开 `<值…> [round <border-radius>]?`，返回值记号与四角半径。
-fn split_round<'a>(
-    args: &'a str,
-    ctx: LengthContext,
-) -> Option<(Vec<&'a str>, [[LengthPercentage; 2]; 4])> {
+fn split_round(args: &str, ctx: LengthContext) -> Option<(Vec<&str>, [[LengthPercentage; 2]; 4])> {
     let tokens = split_top_level_ws(args);
     let round = tokens.iter().position(|t| t.eq_ignore_ascii_case("round"));
     let (value_tokens, radius_tokens) = match round {
@@ -524,7 +522,10 @@ fn parse_inset(args: &str, ctx: LengthContext) -> Option<BasicShape> {
         .map(|t| parse_length_percentage(t, ctx).map(InsetLength::Plain))
         .collect::<Option<_>>()?;
     let insets = expand_four(&insets)?;
-    Some(BasicShape::Inset { insets, radii })
+    Some(BasicShape::Inset {
+        insets,
+        radii: Box::new(radii),
+    })
 }
 
 /// `rect( [<length-percentage> | auto]{4} [round <border-radius>]? )`，计算为
@@ -551,7 +552,7 @@ fn parse_rect(args: &str, ctx: LengthContext) -> Option<BasicShape> {
             edge(b, true)?,
             edge(l, false)?,
         ],
-        radii,
+        radii: Box::new(radii),
     })
 }
 
@@ -571,7 +572,7 @@ fn parse_xywh(args: &str, ctx: LengthContext) -> Option<BasicShape> {
             InsetLength::Complement(vec![y, h]),
             InsetLength::Plain(x),
         ],
-        radii,
+        radii: Box::new(radii),
     })
 }
 
@@ -651,7 +652,7 @@ mod tests {
             panic!("应为基本形状")
         };
         assert_eq!(reference, ShapeBox::Content);
-        let BasicShape::Circle { radius, center } = shape else {
+        let BasicShape::Circle { radius, center } = *shape else {
             panic!("应为 circle")
         };
         assert_eq!(radius, ShapeRadius::Length(LengthPercentage::Percent(50.)));
