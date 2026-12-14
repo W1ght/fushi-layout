@@ -425,18 +425,43 @@ pub(crate) enum Dash {
     Dots { period: f64 },
 }
 
-/// Blink `SelectBestDashGap`（开放路径）。
+/// Skia `SkDashPath::InternalFilter` 对直线（`SpecialLineRec`）的展开：间隔是 `SkScalar`
+/// （f32），沿路径的距离以 double 累加，每段端点 `SkDoubleToScalar` 后截到路径长度，再按
+/// `fPts[0] + d` 以 f32 求坐标。返回各实段在 `start..end` 上的 `(起, 止)`。
+pub(crate) fn dash_segments(start: f64, end: f64, dash: f64, gap: f64) -> Vec<(f64, f64)> {
+    let (x0, length) = (start as f32, (end - start) as f32);
+    let (on, off) = (f64::from(dash as f32), f64::from(gap as f32));
+    let mut out = Vec::new();
+    if on + off <= 0. {
+        return out;
+    }
+    let at = |d: f32| f64::from(x0 + d.min(length));
+    let mut distance = 0f64;
+    // 与绘制端的上限一致，防止极短间隔展开过多段。
+    while distance < f64::from(length) && out.len() < 8192 {
+        out.push((at(distance as f32), at((distance + on) as f32)));
+        distance += on;
+        distance += off;
+    }
+    out
+}
+
+/// Blink `SelectBestDashGap`（开放路径）。Blink 的参数与运算都是 `float`，这里同样按 f32
+/// 求段数与间隔（与边框虚线的 `border_line::best_dash_gap` 一致），结果再交给 f64 排布。
 fn best_gap(length: f64, dash: f64, gap: f64) -> f64 {
+    let (length, dash, gap) = (length as f32, dash as f32, gap as f32);
     let available = length + gap;
     let min_dashes = (available / (dash + gap)).floor();
     let max_dashes = min_dashes + 1.;
     let min_gap = (length - min_dashes * dash) / (min_dashes - 1.);
     let max_gap = (length - max_dashes * dash) / (max_dashes - 1.);
-    if max_gap <= 0. || (min_gap - gap).abs() < (max_gap - gap).abs() {
-        min_gap
-    } else {
-        max_gap
-    }
+    f64::from(
+        if max_gap <= 0. || (min_gap - gap).abs() < (max_gap - gap).abs() {
+            min_gap
+        } else {
+            max_gap
+        },
+    )
 }
 
 /// `pen` 为四舍五入后的整数笔宽（`dash_thickness`），`length` 为吸附后的路径长度。

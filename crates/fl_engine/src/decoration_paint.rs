@@ -102,22 +102,17 @@ fn dash_path(
             .ok()?;
         }
         Dash::Intervals { dash, gap } => {
-            let step = dash + gap;
-            if step <= 0. {
+            if dash + gap <= 0. {
                 return None;
             }
-            // 从吸附后的起点开始重复，末段在终点截断（Skia 虚线路径效果）。
-            let first = ((left - points.start) / step).floor().max(0.);
-            let mut x = points.start + step * first;
-            for _ in 0..8192 {
-                if x >= points.end.min(right) {
+            // 从吸附后的起点开始重复，末段在终点截断（Skia 虚线路径效果，见 dash_segments）。
+            for (x, end) in geometry::dash_segments(points.start, points.end, dash, gap) {
+                if x >= right {
                     break;
                 }
-                let end = (x + dash).min(points.end);
                 if end > left {
                     write!(path, "M{} {half}H{}", x - left, end - left).ok()?;
                 }
-                x += step;
             }
         }
         Dash::Dots { period } => {
@@ -563,16 +558,12 @@ impl Stroke {
                 match geometry::dash(self.pattern, points.pen, points.length) {
                     Dash::Solid => emit(points.start, points.end, y, pen),
                     Dash::Intervals { dash, gap } => {
-                        let step = dash + gap;
-                        if step > 0. {
-                            let first = ((left - points.start) / step).floor().max(0.) as usize;
-                            for i in first..first + 4096 {
-                                let x = points.start + step * i as f64;
-                                if x >= right || x >= points.end {
-                                    break;
-                                }
-                                emit(x, (x + dash).min(points.end), y, pen);
+                        for (x, end) in geometry::dash_segments(points.start, points.end, dash, gap)
+                        {
+                            if x >= right {
+                                break;
                             }
+                            emit(x, end, y, pen);
                         }
                     }
                     Dash::Dots { period } => {

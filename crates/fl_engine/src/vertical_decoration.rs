@@ -140,16 +140,8 @@ fn rule(
             match geometry::dash(line.pattern, points.pen, points.length) {
                 Dash::Solid => marks.push((points.start, points.end, false)),
                 Dash::Intervals { dash, gap } => {
-                    let step = dash + gap;
-                    if step > 0. {
-                        let mut y = points.start;
-                        for _ in 0..8192 {
-                            if y >= points.end {
-                                break;
-                            }
-                            marks.push((y, (y + dash).min(points.end), false));
-                            y += step;
-                        }
+                    for (a, b) in geometry::dash_segments(points.start, points.end, dash, gap) {
+                        marks.push((a, b, false));
                     }
                 }
                 Dash::Dots { period } => {
