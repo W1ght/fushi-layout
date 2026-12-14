@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>浮动首字母（float: left 的 ::first-letter）：块化、盒模型属性、外边距；后续行只在与浮动重叠时让开，越过浮动底边恢复全宽</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face { font-family: "Ahem"; src: url("assets/ahem.woff") format("woff"); }
+body { margin: 0; font: 10px/12px "Ahem"; }
+p { margin: 0 0 6px; width: 200px; }
+.drop::first-letter {
+  float: left; font-size: 30px; line-height: 30px;
+  margin: 2px 4px 0 1px; padding: 1px 2px; border: 1px solid #333;
+  background: #fd0; color: #036;
+  /* 以下属性不适用于 ::first-letter，必须被丢弃。 */
+  display: block; position: absolute; width: 90px;
+}
+.right::first-letter { float: right; font-size: 25px; line-height: 25px; }
+</style>
+</head>
+<body>
+<p class="drop">Drop cap text that wraps around the floated letter for a couple of lines and then returns to full width below it.</p>
+<p class="right">Right floated letter with enough words to need several lines of wrapping text.</p>
+<p class="drop" style="text-indent:15px">Indented paragraph whose first letter floats; following lines are short.</p>
+</body>
+</html>

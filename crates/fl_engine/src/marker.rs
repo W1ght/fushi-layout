@@ -4,7 +4,7 @@
 use super::{
     ceil_layout_unit, floor_layout_unit, pick_font_for_cluster, shape_run, ComputedStyle,
     Direction, Display, DisplayItem, LayoutContext, ListStylePosition, ListStyleType, NodeId,
-    PaintRuns, PositionedGlyph, Rect, Scene, ShapeOptions, WritingMode,
+    PaintRuns, PositionedGlyph, Rect, Scene, ShapeOptions, WritingMode, IDENTITY,
 };
 use crate::text::ShapedRun;
 
@@ -17,8 +17,28 @@ fn bullet_size(ascent: f64) -> f64 {
 
 impl LayoutContext<'_> {
     fn marker_shape(&self, id: NodeId, style: &ComputedStyle, text: &str) -> Option<ShapedRun> {
-        let font = pick_font_for_cluster(self.fonts, &style.font_family, text)?;
         let lang = self.dom.effective_lang(id);
+        // ::marker 可用 text-transform（UA marker.css 设为 none，作者规则可覆盖）。
+        let transformed;
+        let text = if style.text_transform == crate::style::TextTransform::None {
+            text
+        } else {
+            transformed = crate::case_map::transform_text_node(
+                &crate::text::segment_graphemes(text),
+                style.text_transform,
+                lang.as_deref(),
+            )
+            .concat();
+            transformed.as_str()
+        };
+        let font = pick_font_for_cluster(self.fonts, &style.font_family, text)?;
+        // Blink marker.css：`::marker { font-variant-numeric: tabular-nums }`。本引擎尚不解析
+        // font-variant-numeric，标记一律按 UA 默认的等宽数字整形。
+        let tabular = [rustybuzz::Feature::new(
+            rustybuzz::ttf_parser::Tag::from_bytes(b"tnum"),
+            1,
+            ..,
+        )];
         Some(shape_run(
             text,
             font,
@@ -33,7 +53,7 @@ impl LayoutContext<'_> {
                 han_kerning: false,
                 prev_char: None,
                 next_char: None,
-                extra_features: &[],
+                extra_features: &tabular,
             },
         ))
     }
@@ -129,7 +149,8 @@ impl LayoutContext<'_> {
         if !implicit && (text.is_some() || ty == ListStyleType::Decimal) {
             if let Some(run) = self.marker_run(id, style) {
                 let x = start(ceil_layout_unit(run.total_advance));
-                paint_run(id, marker, run, x, baseline, scene);
+                let linear = self.glyph_transform(marker, &run.font_family, IDENTITY);
+                paint_run(id, marker, run, x, baseline, linear, scene);
             }
             return;
         }
@@ -164,7 +185,8 @@ impl LayoutContext<'_> {
                         let gap = size + floor_layout_unit(marker.font_size * 0.4);
                         let x = start(ceil_layout_unit(run.total_advance))
                             + if rtl { -gap } else { gap };
-                        paint_run(id, marker, run, x, baseline, scene);
+                        let linear = self.glyph_transform(marker, &run.font_family, IDENTITY);
+                        paint_run(id, marker, run, x, baseline, linear, scene);
                     }
                 }
             }
@@ -211,6 +233,8 @@ fn paint_run(
     run: ShapedRun,
     mut x: f64,
     baseline: f64,
+    // 合成斜体（::marker 的 font-style）与正文相同，走字形变换。
+    linear: crate::frame::Linear,
     scene: &mut Scene,
 ) {
     if run.glyphs.is_empty() {
@@ -235,8 +259,9 @@ fn paint_run(
         })
         .collect();
     let mut runs = PaintRuns::default();
-    runs.push((
+    runs.push_linear(
         id,
+        linear,
         DisplayItem::GlyphRun {
             font_family: run.font_family,
             font_size: style.font_size,
@@ -245,7 +270,7 @@ fn paint_run(
             baseline_y: baseline,
             glyphs,
         },
-    ));
+    );
     scene.text(&mut runs, id);
 }
 

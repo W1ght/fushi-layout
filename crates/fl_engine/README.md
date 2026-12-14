@@ -125,6 +125,7 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 - 矩阵入口 `conformance/reference/batch.mjs` 默认串行提取，CI 采集参考时显式指定单并发；单独调用 `extract.mjs` 的默认并发度不变。
 - 字素簇在 ICU4X 切分后按 Unicode 17.0 GB9c 合并连写，高棉 coeng、缅文 virama 等与后一辅音同簇。高棉文在 normal / keep-all / anywhere 下仍有词典切词差异，泰文个别词界与 Chromium（ICU4C 词典）不同，见 `scripts/layout_probe.mjs`。
 - 文字与盒布局覆盖部分 CSS；多栏支持固定高度的横排等宽列，顺序填充时依据实际行高、孤行、寡行和避免断开规则分片。默认栏平衡、竖向分栏、含浮动的分片和逐页导出仍有缺口。
+- 伪元素按 Blink 对齐：`::first-letter` 取字范围同 `FirstLetterPseudoElement::FirstLetterLength`，属性按 css_properties.json5 的 `valid_for_first_letter` 过滤，`float` 首字与 `initial-letter`（initial_letter_utils.cc 的字号、块向偏移与首行下移）作为排除区逐行让开；`::first-line` 只作用于首个格式化行，首行以首行样式断行，行内后代与 `::before`/`::after` 以首行为父重新级联，背景按行盒宽度、首行字体高度绘制；`::marker` 按 `valid_for_marker` 过滤并带 UA `marker.css` 的 `text-transform: none` 与等宽数字；`::placeholder` 带 Chrome `html.css` 的 UA 规则，只在控件有盒且值为空时显示；`::selection` 规则被接受但静态渲染没有选区。尚未覆盖：竖排与固有尺寸计算中的首行样式、首字下沉盒伸出段落时由后续块越过（目前由段落高度包住）、`::first-line` 背景只在首行属于容器自身时绘制。
 - 字体栅格化、复杂 SVG、动画和完整层叠上下文等仍需分别核验。L1 通过不能替代 L2 与 L3。
 
 ## 实现来源

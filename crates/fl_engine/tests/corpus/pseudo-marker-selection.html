@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>::marker 只接受 Blink 的可用属性子集（颜色、字体、content、text-transform 等；盒模型与背景被丢弃），::selection 规则合法但静态渲染没有选区、不改变排版</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face { font-family: "Ahem"; src: url("assets/ahem.woff") format("woff"); }
+body { margin: 0; font: 10px/14px "Ahem"; }
+ol, ul { margin: 0 0 4px; padding-left: 40px; }
+.size li::marker { font-size: 20px; color: #a00; }
+.boxed li::marker { margin-left: 30px; padding: 10px; background: #f00; border: 2px solid; display: block; }
+.content li::marker { content: "ab "; text-transform: uppercase; }
+.upper { text-transform: uppercase; }
+::selection { background: #08f; color: #fff; font-size: 40px; }
+p::selection { margin: 20px; }
+p { margin: 0; width: 200px; }
+</style>
+</head>
+<body>
+<ol class="size"><li>one</li><li>two</li></ol>
+<ul class="boxed"><li>boxed marker ignored</li></ul>
+<ul class="content"><li>content</li></ul>
+<ol class="upper"><li>upper item, marker untouched</li></ol>
+<p>Selection rules change nothing here.</p>
+</body>
+</html>

@@ -599,7 +599,16 @@ impl Scene {
                         continue;
                     }
                 }
-                _ => unreachable!("仅文字和装饰线在排版时记录"),
+                // ::first-line 的首行盒背景（Blink `LineBoxFragmentPainter`）随行内容记录。
+                DisplayItem::FillRect { rect, color } => {
+                    self.commands.push(Command::Box {
+                        rect: *rect,
+                        radii: [[0.; 2]; 4],
+                        widths: None,
+                        color: *color,
+                    });
+                }
+                _ => unreachable!("仅文字、装饰线与首行盒背景在排版时记录"),
             }
             self.legacy.push(item);
         }
@@ -882,6 +891,10 @@ impl PaintRuns {
                     *x += dx;
                     *y += dy;
                 }
+                Some(DisplayItem::FillRect { rect, .. }) => {
+                    rect.x += dx;
+                    rect.y += dy;
+                }
                 _ => {}
             }
         }
@@ -921,7 +934,15 @@ impl PaintRuns {
                     *width *= sx;
                     *thickness *= sy.abs();
                 }
-                _ => unreachable!("仅文字和装饰线在排版时记录"),
+                DisplayItem::FillRect { rect, .. } => {
+                    let (x0, x1) = (rect.x * sx + tx, (rect.x + rect.width) * sx + tx);
+                    let (y0, y1) = (rect.y * sy + ty, (rect.y + rect.height) * sy + ty);
+                    rect.x = x0.min(x1);
+                    rect.y = y0.min(y1);
+                    rect.width = (x1 - x0).abs();
+                    rect.height = (y1 - y0).abs();
+                }
+                _ => unreachable!("仅文字、装饰线与首行盒背景在排版时记录"),
             }
         }
     }

@@ -4,16 +4,66 @@
 use super::{LayoutContext, NodeId};
 use crate::style::FloatSide;
 
+#[derive(Clone)]
 struct Exclusion {
     side: FloatSide,
     edge: f64,
     top: f64,
     bottom: f64,
+    /// 首字下沉盒（Blink `ExclusionArea::CreateForInitialLetterBox`）：后续块总要越过它。
+    initial_letter: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Floats(Vec<Exclusion>);
 impl Floats {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// 所有排除区的最低底边；没有时为负无穷。
+    pub(super) fn lowest(&self) -> f64 {
+        self.0.iter().map(|a| a.bottom).fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// 首字下沉盒的底边（Blink `InitialLetterClearanceOffset`）。
+    pub(super) fn initial_letter_bottom(&self) -> Option<f64> {
+        self.0
+            .iter()
+            .filter(|a| a.initial_letter)
+            .map(|a| a.bottom)
+            .reduce(f64::max)
+    }
+
+    /// 行盒占据块方向 [top, bottom) 时的行内可用区间：与之重叠的左浮动取最右边缘，
+    /// 右浮动取最左边缘（Blink 行布局机会按整行高度检查排除区）。
+    pub(super) fn line_band(&self, top: f64, bottom: f64, width: f64) -> (f64, f64) {
+        let (mut left, mut right) = (0_f64, width);
+        for area in self
+            .0
+            .iter()
+            .filter(|a| a.top < bottom.max(top + 1. / 64.) && top < a.bottom)
+        {
+            if area.side == FloatSide::Left {
+                left = left.max(area.edge)
+            } else {
+                right = right.min(area.edge)
+            }
+        }
+        (left, right.max(left))
+    }
+
+    /// 登记首字下沉盒的外边距盒。
+    pub(super) fn push_initial_letter(&mut self, side: FloatSide, edge: f64, top: f64, bottom: f64) {
+        self.0.push(Exclusion {
+            side,
+            edge,
+            top,
+            bottom,
+            initial_letter: true,
+        });
+    }
+
     pub(super) fn clearance(&self, side: FloatSide) -> Option<f64> {
         self.0
             .iter()
@@ -92,6 +142,7 @@ impl LayoutContext<'_> {
             },
             top,
             bottom: top + mt + res.border_height + mb,
+            initial_letter: false,
         });
     }
 }
@@ -107,12 +158,14 @@ mod tests {
                 edge: 30.,
                 top: 0.,
                 bottom: 20.,
+                initial_letter: false,
             },
             Exclusion {
                 side: FloatSide::Right,
                 edge: 90.,
                 top: 0.,
                 bottom: 40.,
+                initial_letter: false,
             },
         ]);
         assert_eq!(floats.band(0., 100., 45.), (0., 30., 90.));
@@ -120,5 +173,11 @@ mod tests {
         assert_eq!(floats.band(0., 100., 115.), (40., 0., 100.));
         assert_eq!(floats.clearance(FloatSide::Left), Some(20.));
         assert_eq!(floats.clearance(FloatSide::Both), Some(40.));
+        // 行盒与浮动重叠才让开；越过底边恢复全宽。
+        assert_eq!(floats.line_band(0., 18., 100.), (30., 90.));
+        assert_eq!(floats.line_band(18., 36., 100.), (30., 90.));
+        assert_eq!(floats.line_band(20., 38., 100.), (0., 90.));
+        assert_eq!(floats.line_band(40., 58., 100.), (0., 100.));
+        assert_eq!(floats.lowest(), 40.);
     }
 }

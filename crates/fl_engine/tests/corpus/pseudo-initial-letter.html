@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>initial-letter 首字下沉：字号按行高与大写字母高度推算，size≥sink 时周围文字下移、size&lt;sink 时盒占满 sink 行，排除区逐行让开（CSS Inline 3 §7 / Blink initial_letter_utils.cc）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face { font-family: "Ahem"; src: url("assets/ahem.woff") format("woff"); }
+body { margin: 0; font: 10px/15px "Ahem"; }
+p { margin: 0 0 8px; width: 220px; }
+.drop3::first-letter { initial-letter: 3; color: #900; }
+.raise::first-letter { initial-letter: 3 1; }
+.sunk::first-letter { initial-letter: 2 3; }
+.half::first-letter { initial-letter: 2.5; padding-right: 3px; }
+.indent { text-indent: 12px; }
+.boxed::first-letter { initial-letter: 2; margin-right: 5px; border: 2px solid #048; background: #def; }
+</style>
+</head>
+<body>
+<p class="drop3">Three line drop with plenty of words so that several lines wrap next to the large initial letter and continue below.</p>
+<p class="raise">Raised initial letter spans three lines but sinks only one so the text moves down.</p>
+<p class="sunk">Small two line letter sunk into three lines of surrounding text for this case.</p>
+<p class="half">Fractional size two and a half with padding after the letter and more words.</p>
+<p class="drop3 indent">Indented paragraph with an initial letter; the indent sits before the letter box.</p>
+<p class="boxed">Boxed initial letter with border, background and margin, followed by text.</p>
+<p class="drop3">Short.</p>
+<p>Next paragraph after a short one clears the initial letter.</p>
+</body>
+</html>

@@ -8,6 +8,17 @@ pub(super) enum Pseudo {
     Before,
     After,
     Marker,
+    /// `::first-line`：块容器首个格式化行的样式（见 pseudo_style.rs）。
+    FirstLine,
+    /// `::first-letter`：块容器首个排版字母（见 first_letter.rs）。
+    FirstLetter,
+    /// `::placeholder` / `::-webkit-input-placeholder`：空表单文本控件的占位文字。
+    Placeholder,
+    /// `::selection`：静态渲染没有选区。规则合法、参与级联，但从不生成样式或绘制。
+    Selection,
+    /// 不是选择器能写出的伪元素，对应 Blink `kPseudoIdFirstLineInherited`：
+    /// 祖先有 `::first-line` 时，元素在首行上以首行样式为继承来源重新级联的结果。
+    FirstLineInherited,
 }
 
 impl Pseudo {
@@ -18,8 +29,17 @@ impl Pseudo {
             E::Before => Some(Self::Before),
             E::After => Some(Self::After),
             E::Marker => Some(Self::Marker),
+            E::FirstLine => Some(Self::FirstLine),
+            E::FirstLetter => Some(Self::FirstLetter),
+            E::Placeholder => Some(Self::Placeholder),
+            E::Selection => Some(Self::Selection),
             _ => None,
         }
+    }
+
+    /// 是否在排版树里生成独立的盒（`expand` 插入元素节点）。
+    fn generates_box(self) -> bool {
+        matches!(self, Self::Before | Self::After)
     }
 }
 
@@ -32,6 +52,11 @@ pub(super) struct Text {
 }
 
 impl Text {
+    /// 拼接后的完整文字。
+    pub(super) fn value(&self) -> &str {
+        &self.value
+    }
+
     fn fragments(&self) -> impl Iterator<Item = &str> {
         let mut start = 0;
         self.boundaries
@@ -139,17 +164,23 @@ fn parse_text(
 }
 
 pub(crate) fn is_generated(dom: &DomTree, id: NodeId) -> bool {
-    matches!(dom.tag_name(id), Some("::before" | "::after" | "::marker"))
+    matches!(
+        dom.tag_name(id),
+        Some("::before" | "::after" | "::marker" | "::first-letter" | "::placeholder")
+    )
 }
 
 type Styles = BTreeMap<NodeId, ComputedStyle>;
 
+/// 排版树：生成内容与首字母拆分后的 DOM、样式，以及需要并回源文本节点的拆分记录。
+pub(crate) type Expanded = (DomTree, Styles, Vec<super::first_letter::Split>);
+
 /// 只在命中生成内容时分配副本，避免改变源 DOM、:empty 和子节点索引。
-pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)> {
+pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<Expanded> {
     if !styles.values().any(|s| {
-        s.generated
-            .iter()
-            .any(|(kind, _, _)| *kind != Pseudo::Marker)
+        s.generated.iter().any(|(kind, _, _)| {
+            kind.generates_box() || matches!(kind, Pseudo::FirstLetter | Pseudo::Placeholder)
+        })
     }) {
         return None;
     }
@@ -157,7 +188,7 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
     let mut computed = styles.clone();
     for (&id, style) in styles {
         for (pseudo, text, child_style) in &style.generated {
-            if *pseudo == Pseudo::Marker || child_style.display == Display::None {
+            if !pseudo.generates_box() || child_style.display == Display::None {
                 continue;
             }
             let elem = tree.nodes.len();
@@ -166,21 +197,35 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
                 parent: Some(id),
                 children: Vec::new(),
                 kind: NodeKind::Element {
-                    tag: match pseudo {
-                        Pseudo::Marker => "::marker",
-                        Pseudo::Before => "::before",
-                        Pseudo::After => "::after",
+                    tag: if *pseudo == Pseudo::Before {
+                        "::before"
+                    } else {
+                        "::after"
                     }
                     .into(),
                     attrs: BTreeMap::new(),
                 },
             });
             let children = &mut tree.nodes[id].children;
-            match pseudo {
-                Pseudo::Before | Pseudo::Marker => children.insert(0, elem),
-                Pseudo::After => children.push(elem),
+            if *pseudo == Pseudo::Before {
+                children.insert(0, elem);
+            } else {
+                children.push(elem);
             }
-            computed.insert(elem, child_style.clone());
+            let mut elem_style = child_style.clone();
+            // 宿主在首行上的派生样式里同样算过这个伪元素：首行上的生成内容以它为准。
+            if let Some(variant) = style
+                .first_line_inherited()
+                .or_else(|| style.first_line_style())
+                .and_then(|v| v.generated.iter().find(|(k, _, _)| k == pseudo))
+            {
+                elem_style.generated.push((
+                    Pseudo::FirstLineInherited,
+                    Text::default(),
+                    variant.2.clone(),
+                ));
+            }
+            computed.insert(elem, elem_style);
             for fragment in text.fragments() {
                 let child = tree.nodes.len();
                 tree.nodes[elem].children.push(child);
@@ -192,8 +237,54 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
                 });
             }
         }
+        // Blink `HTMLInputElement::UpdatePlaceholderText`：占位元素是影子树里的块级子元素，
+        // 位于编辑区之前；只在控件值为空时显示（样式阶段已判定，见 pseudo_style.rs）。
+        if let Some((_, _, placeholder)) = style
+            .generated
+            .iter()
+            .find(|(k, _, s)| *k == Pseudo::Placeholder && s.display != Display::None)
+        {
+            let raw = dom.attr(id, "placeholder").unwrap_or("");
+            let value: String = if dom.tag_name(id) == Some("input") {
+                // 单行控件去掉换行符（Blink `GetPlaceholderValue` 的 `RemoveCharacters(IsHTMLLineBreak)`）。
+                raw.chars().filter(|c| !matches!(c, '\n' | '\r')).collect()
+            } else {
+                raw.replace("\r\n", "\n").replace('\r', "\n")
+            };
+            let elem = tree.nodes.len();
+            tree.nodes.push(DomNode {
+                id: elem,
+                parent: Some(id),
+                children: Vec::new(),
+                kind: NodeKind::Element {
+                    tag: "::placeholder".into(),
+                    attrs: BTreeMap::new(),
+                },
+            });
+            tree.nodes[id].children.insert(0, elem);
+            computed.insert(elem, placeholder.clone());
+            if !value.is_empty() {
+                let child = tree.nodes.len();
+                tree.nodes[elem].children.push(child);
+                tree.nodes.push(DomNode {
+                    id: child,
+                    parent: Some(elem),
+                    children: Vec::new(),
+                    kind: NodeKind::Text(value),
+                });
+            }
+        }
     }
-    Some((tree, computed))
+    // ::first-letter 必须在 ::before / ::after 插入之后定位：生成内容的首字母同样参与。
+    let mut splits = Vec::new();
+    for (&id, style) in styles {
+        if let Some(letter) = style.first_letter_style() {
+            if let Some(split) = super::first_letter::split(&mut tree, &mut computed, id, letter) {
+                splits.push(split);
+            }
+        }
+    }
+    Some((tree, computed, splits))
 }
 
 impl ComputedStyle {
