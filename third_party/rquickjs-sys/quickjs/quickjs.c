@@ -1608,10 +1608,27 @@ static size_t js_malloc_usable_size_unknown(const void *ptr)
    targets, see the JS_CANON_* constants and their checks at the end of
    this file; the memory layout is unchanged, only the tail is unused), so
    with an allocator whose usable size is a function of the requested size
-   (fl_script uses rquickjs' RustAllocator: rounded up to 8) the charged
-   total is the same on every target. js_canon_size(u) >= u + 8, so the
-   real heap stays below the limit. */
+   the charged total is the same on every target. js_canon_size(u) >= u + 8,
+   so the real heap stays below the limit.
+   The allocator's own rounding must not leak into the usable size either:
+   rquickjs' RustAllocator rounds requests up to align_of::<u64>(), which
+   is 8 on most targets but 4 on i386 System V (i686 Linux / Android), so a
+   41 byte request had a usable size of 44 there and 48 elsewhere; this
+   changed the charge, the slack js_realloc2() reports (string buffer and
+   array capacities) and the in-place concatenation test of
+   JS_ConcatStrings(). Requests are therefore rounded up to JS_ALLOC_GRANULE
+   before they reach the allocator; any allocator that rounds to a divisor
+   of 8 then returns the same usable size on every target. */
 #define JS_CANON_MIN_ALLOC 128
+#define JS_ALLOC_GRANULE   8
+
+/* request size passed to the allocator; 0 on overflow */
+static inline size_t js_alloc_round(size_t size)
+{
+    if (unlikely(size > SIZE_MAX - (JS_ALLOC_GRANULE - 1)))
+        return 0;
+    return (size + JS_ALLOC_GRANULE - 1) & ~(size_t)(JS_ALLOC_GRANULE - 1);
+}
 
 static inline size_t js_canon_size(size_t usable)
 {
@@ -1623,7 +1640,7 @@ static inline size_t js_canon_size(size_t usable)
 /* charge of a request of 'size' bytes, before it is allocated */
 static inline size_t js_canon_request(size_t size)
 {
-    return js_canon_size((size + 7) & ~(size_t)7);
+    return js_canon_size(js_alloc_round(size));
 }
 
 void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
@@ -1644,7 +1661,11 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
     if (unlikely(s->malloc_size + js_canon_request(count * size) > s->malloc_limit - 1))
         return NULL;
 
-    ptr = rt->mf.js_calloc(s->opaque, count, size);
+    /* fushi-layout patch (PATCHES.md P14): request a multiple of
+       JS_ALLOC_GRANULE */
+    if (unlikely(js_alloc_round(count * size) == 0))
+        return NULL;
+    ptr = rt->mf.js_calloc(s->opaque, 1, js_alloc_round(count * size));
     if (!ptr)
         return NULL;
 
@@ -1667,7 +1688,11 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
     if (unlikely(s->malloc_size + js_canon_request(size) > s->malloc_limit - 1))
         return NULL;
 
-    ptr = rt->mf.js_malloc(s->opaque, size);
+    /* fushi-layout patch (PATCHES.md P14): request a multiple of
+       JS_ALLOC_GRANULE */
+    if (unlikely(js_alloc_round(size) == 0))
+        return NULL;
+    ptr = rt->mf.js_malloc(s->opaque, js_alloc_round(size));
     if (!ptr)
         return NULL;
 
@@ -1712,7 +1737,11 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
         s->malloc_limit - 1)
         return NULL;
 
-    ptr = rt->mf.js_realloc(s->opaque, ptr, size);
+    /* fushi-layout patch (PATCHES.md P14): request a multiple of
+       JS_ALLOC_GRANULE */
+    if (unlikely(js_alloc_round(size) == 0))
+        return NULL;
+    ptr = rt->mf.js_realloc(s->opaque, ptr, js_alloc_round(size));
     if (!ptr)
         return NULL;
 
