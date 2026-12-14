@@ -2168,15 +2168,43 @@ fn shape_script(
         crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::FreeType;
     // FreeType 后端的标称前进与 HarfBuzz 按字号缩放的锚点不在同一尺度。连笔附着
     // 改写的前进只含锚点，不能再拆出 FreeType 标称前进；用探测字体找出这些字形。
-    let probe = (freetype && !opts.vertical)
-        .then(|| font.advance_probe_face(opts.font_weight))
-        .flatten()
-        .map(|probe| rustybuzz::shape(&probe, &features, make_buffer()));
-    let rewritten = |idx: usize| {
-        probe.as_ref().is_some_and(|probe| {
-            probe.glyph_positions().len() == positions.len()
-                && probe.glyph_positions()[idx].x_advance == positions[idx].x_advance
+    // 探测结果按整形输入缓存在字体上（同一字节的字体在进程内共用），命中时不再解析探测字体、
+    // 不再整形第二遍。
+    let rewrites = (freetype && !opts.vertical)
+        .then(|| {
+            let key = crate::fonts::AdvanceProbeKey {
+                weight: opts.font_weight,
+                text: text.to_owned(),
+                before: before.to_owned(),
+                after: after.to_owned(),
+                previous,
+                rtl: opts.rtl,
+                vertical: opts.vertical,
+                lang: opts.lang.map(str::to_owned),
+                features: features
+                    .iter()
+                    .map(|f| (f.tag.0, f.value, f.start, f.end))
+                    .collect(),
+            };
+            font.advance_rewrites(key, |probe_face| {
+                let probe = rustybuzz::shape(&probe_face, &features, make_buffer());
+                let probe = probe.glyph_positions();
+                if probe.len() == positions.len() {
+                    probe
+                        .iter()
+                        .zip(positions)
+                        .map(|(p, q)| p.x_advance == q.x_advance)
+                        .collect()
+                } else {
+                    vec![false; positions.len()]
+                }
+            })
         })
+        .flatten();
+    let rewritten = |idx: usize| {
+        rewrites
+            .as_ref()
+            .is_some_and(|flags| flags.get(idx).copied().unwrap_or(false))
     };
     let var_residuals = variable_font_advance_residuals(
         &face,
@@ -2858,7 +2886,8 @@ pub fn bidi_visual_runs(line_text: &str, base_direction: Direction) -> Vec<Visua
 }
 
 /// 按字符在 `font-family` 回退栈中挑出第一个包含字形的锁定字体；
-/// 簇内带 VS15 / VS16 时只取字形彩色与否符合该呈现方式的字体（见 [`EmojiPresentation`]）。
+/// 簇内有 emoji 变体序列（VS15 / VS16）时，只取接受这些序列的字体（见
+/// [`LoadedFont::accepts_emoji_sequence`]）。
 pub fn pick_font_for_cluster<'a>(
     fonts: &'a FontRegistry,
     stack: &[String],
@@ -2868,17 +2897,22 @@ pub fn pick_font_for_cluster<'a>(
         .chars()
         .find(|&c| !c.is_control())
         .or_else(|| cluster_text.chars().next())?;
-    // VS15 / VS16 显式要求的呈现方式：跳过字形彩色与否不符的字体（Blink
-    // `kEmojiTextWithVS` / `kEmojiEmojiWithVS`）；栈中没有相符字体时退回第一个可绘制的字体。
-    let presentation = EmojiPresentation::of_cluster(cluster_text);
+    // Blink 第一轮按栈序逐个字体整形，簇内每个 emoji 变体序列都要被字体接受（cmap 14 收录，
+    // 或有基字且整字体有无彩色表与所求呈现一致），否则视为未解析、继续下一个字体；
+    // 整个栈都不接受时，第二轮忽略变体选择符，取第一个可绘制的字体（下方 `first_drawable`）。
+    let sequences = EmojiPresentation::sequences_of_cluster(cluster_text);
     let fits = |font: &LoadedFont| {
-        presentation
-            .is_none_or(|p| font.has_color_glyph(base_ch) == (p == EmojiPresentation::Emoji))
+        sequences
+            .iter()
+            .all(|&(ch, presentation)| font.accepts_emoji_sequence(ch, presentation))
     };
-    if let Some(font) = fonts
-        .variation_face(stack, cluster_text)
-        .filter(|f| fits(f))
-    {
+    // 其他变体序列（标准化变体、表意文字变体）先找 cmap 14 收录该序列的字体。
+    let variation = if sequences.is_empty() {
+        fonts.variation_face(stack, cluster_text)
+    } else {
+        None
+    };
+    if let Some(font) = variation {
         return Some(font);
     }
     let mut first = None;

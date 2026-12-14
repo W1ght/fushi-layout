@@ -104,3 +104,53 @@ fn emoji_variation_selector_prefers_explicit_cmap14_mapping() {
     assert_eq!(family("❤️"), "FL Noto Color Emoji");
     assert_eq!(family("👩🏽‍💻"), "FL Noto Emoji");
 }
+
+#[test]
+#[ignore = "需要 node conformance/fonts/fetch_fonts.mjs 下载锁定字体"]
+fn host_supplemental_stack_routes_symbols_like_blink_fallback_priority() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let dom = DomTree::parse(
+        r#"<link rel="stylesheet" href="fonts.css"><link rel="stylesheet" href="supplemental.css">"#,
+    );
+    let mut fonts = FontRegistry::new();
+    load_document_styles(&dom, &root, None, &mut fonts).unwrap();
+    // 宿主栈：正文字体之后接 --fl-font-supplemental（次序见 supplemental.css）。
+    let stack: Vec<String> = [
+        "FL Noto Serif",
+        "FL Noto Sans Math",
+        "FL Noto Sans Symbols 2",
+        "FL Noto Sans Symbols",
+        "FL Noto Emoji",
+        "FL Noto Color Emoji",
+        "FL Plangothic P1",
+    ]
+    .map(String::from)
+    .into();
+    let family = |text: &str| {
+        fl_engine::text::pick_font_for_cluster(&fonts, &stack, text)
+            .unwrap()
+            .family
+            .clone()
+    };
+    // 数学运算符与箭头：数学字体。↔ 是默认文本呈现的 emoji，也走文字字体（Blink kText）。
+    for text in ["∑", "⟶", "↔", "⧉"] {
+        assert_eq!(family(text), "FL Noto Sans Math", "{text}");
+    }
+    // 杂项符号：默认文本呈现，越过 emoji 字体。
+    assert_eq!(family("✔"), "FL Noto Sans Symbols 2");
+    for text in ["☺", "♃", "☊", "🜀"] {
+        assert_eq!(family(text), "FL Noto Sans Symbols", "{text}");
+    }
+    // 默认 emoji 呈现（Emoji_Presentation=Yes）：符号字体的 unicode-range 已去掉，落到单色 emoji。
+    for text in ["⌚", "⭐", "♈", "😀"] {
+        assert_eq!(family(text), "FL Noto Emoji", "{text}");
+    }
+    // VS15：第一个没有彩色表、有基字的字体；VS16：第一个 cmap 14 收录或带彩色表的字体。
+    assert_eq!(family("✔\u{FE0E}"), "FL Noto Sans Symbols 2");
+    assert_eq!(family("⌚\u{FE0E}"), "FL Noto Emoji");
+    for text in ["✔\u{FE0F}", "↔\u{FE0F}", "⌚\u{FE0F}", "#\u{FE0F}\u{20E3}"] {
+        assert_eq!(family(text), "FL Noto Color Emoji", "{text}");
+    }
+    // 非 emoji 字符后的 VS16 不约束字体选择（Blink `IsEmojiVariationSequence`）。
+    assert_eq!(family("∑\u{FE0F}"), "FL Noto Sans Math");
+}

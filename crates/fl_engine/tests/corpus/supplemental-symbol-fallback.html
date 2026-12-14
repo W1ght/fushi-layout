@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>宿主附加字体栈的符号回退：数学运算符、箭头、杂项符号、带 / 不带变体选择符的 emoji、CJK 夹杂符号</title>
+<!-- 栈的次序与 unicode-range 见 conformance/fonts/supplemental.css：默认文本呈现的符号落到数学 / 符号字体，
+     默认 emoji 呈现的字符越过符号字体落到单色 emoji，VS16 序列取彩色 emoji。 -->
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<link rel="stylesheet" href="../../../../conformance/fonts/supplemental.css">
+<style>
+body { margin: 8px; }
+p { width: 16em; }
+.serif { font-family: "FL Noto Serif", var(--fl-font-supplemental); }
+.cjk { font-family: "FL Noto Sans JP", "FL Noto Serif", var(--fl-font-supplemental); }
+</style>
+</head>
+<body>
+<p class="serif">Let ∑ x ≤ ∫ f, so ∀ε ∃δ: a ⊕ b ≠ c ⟶ d ⇒ e ⧉ f.</p>
+<p class="serif">Turn ← here, go ↔ there, then ↕ up ⤴ and ➡ on.</p>
+<p class="serif">Marks ✔ ✂ ☺ ♃ ☊ ⚢ ✞ ⌘ ⏏ 🜀 sit in plain text.</p>
+<p class="serif">Clock ⌚ star ⭐ ball ⚽ cup ☕ ram ♈ grin 😀 wave 👋🏽.</p>
+<p class="serif">Text ✔︎ ⌚︎ ☺︎ ↔︎ vs emoji ✔️ ⌚️ ☺️ ↔️ #️⃣ and ∑️ A️.</p>
+<p class="cjk">明日は☀のち☂、気温↗で★３つ。※要確認⚠︎。</p>
+<p class="cjk">集合Ａ⊂Ｂ、∴結論⟶♪。記号⧉と♃、絵文字⌚と❤️。</p>
+</body>
+</html>
