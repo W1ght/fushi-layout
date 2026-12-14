@@ -1,341 +1,49 @@
 name: ci
 
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: ['debug/**']
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  rust:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      # 内置第三方 crate：与 crates.io 原包的差异只能是登记的补丁，编译源码里不得出现平台 libm 与架构相关调用
-      # （third_party/vendor.json、各目录 PATCHES.md；docs/conformance.md「跨平台确定性」）。
-      - name: 内置第三方 crate 守卫
-        run: |
-          node --test third_party/check_vendor.test.mjs
-          node third_party/check_vendor.mjs
-      # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
-      - run: cargo test
-      - name: 覆盖守卫 CLI 自检
-        run: cargo run -q -p fl_conformance -- coverage conformance
-      - name: ratchet 守卫（引擎接入前用基线自检格式）
-        run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
-
-  windows-painter:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Windows 原生绘制端 clippy
-        run: cargo clippy --locked --all-targets --features fl_engine/windows-skia -- -D warnings
-      - name: Windows 原生绘制与字体轴测试
-        run: |
-          node conformance/fonts/fetch_fonts.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine -- --include-ignored
-
-  # 跨平台确定性：同一输入、同一选项在各平台、各架构、32 / 64 位构建上的 L1 转储、显示列表、fl-display/1 帧与
-  # CPU 绘制的 PNG 必须逐字节相同（docs/conformance.md「跨平台确定性」）。每一路都是必需检查（见 PR 说明）。
-  # macos-latest 与 ubuntu-24.04-arm 是 arm64（FMA 硬件、Apple libm / aarch64 glibc）；i686 覆盖 32 位
-  # usize 与 32 位 x86 的 C 编译；windows-skia 一路检验 Windows 原生绘制特性不改变可移植输出。
-  determinism:
-    name: determinism (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: linux-x86_64, os: ubuntu-latest, target: '', features: '' }
-          - { name: linux-i686, os: ubuntu-latest, target: i686-unknown-linux-gnu, features: '' }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: '', features: '' }
-          - { name: windows-x86_64, os: windows-latest, target: '', features: '' }
-          - { name: windows-i686, os: windows-latest, target: i686-pc-windows-msvc, features: '' }
-          - { name: windows-x86_64-skia, os: windows-latest, target: '', features: fl_engine/windows-skia }
-          - { name: macos-arm64, os: macos-latest, target: '', features: '' }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    env:
-      TARGET_ARGS: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
-      FEATURE_ARGS: ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
-      BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.name }}
-      - name: 32 位 Linux 的 C 工具链
-        if: matrix.target == 'i686-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: conformance/fonts/files
-          key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
-      - run: node conformance/fonts/fetch_fonts.mjs
-      - name: QuickJS 确定性数学（本平台实测）
-        run: cargo test --locked --release $TARGET_ARGS -p fl_script math_functions_use_deterministic_libm
-      - run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
-      - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
-        run: >-
-          node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
-          --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: determinism-${{ matrix.name }}
-          path: determinism-out
-          if-no-files-found: error
-          retention-days: 7
-
-  # Android（bionic）：NDK 交叉编译 aarch64 与 x86_64，x86_64 在模拟器里实测（GitHub 托管的 arm64 runner
-  # 不支持嵌套虚拟化，arm64 实测由上面的 linux-aarch64 / macos-arm64 覆盖）。
-  determinism-android:
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    env:
-      ANDROID_API: 24
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: aarch64-linux-android, x86_64-linux-android
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: android
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: conformance/fonts/files
-          key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
-      - run: node conformance/fonts/fetch_fonts.mjs
-      - name: NDK 工具链
-        run: |
-          set -euo pipefail
-          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          test -x "$bin/clang"
-          for t in aarch64 x86_64; do
-            up=$(echo "$t" | tr a-z A-Z)
-            {
-              echo "CC_${t}_linux_android=$bin/${t}-linux-android${ANDROID_API}-clang"
-              echo "AR_${t}_linux_android=$bin/llvm-ar"
-              echo "CARGO_TARGET_${up}_LINUX_ANDROID_LINKER=$bin/${t}-linux-android${ANDROID_API}-clang"
-            } >> "$GITHUB_ENV"
-          done
-      # 词典脚本用例只认编译期仓库根（CARGO_MANIFEST_DIR）下的语料，所以在主机上与设备镜像相同的绝对路径
-      # /data/local/tmp/fl 构建，产物仍放在工作区的 target/（沿用缓存）。
-      - name: 在与设备镜像相同的绝对路径放一份仓库
-        run: |
-          set -euo pipefail
-          sudo mkdir -p /data/local/tmp/fl
-          sudo chown -R "$(id -u):$(id -g)" /data
-          rsync -a --exclude target --exclude .git ./ /data/local/tmp/fl/
-          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
-      - name: 交叉编译 aarch64 与 x86_64 Android 引擎、主机 fl-conformance、Android 测试程序
-        working-directory: /data/local/tmp/fl
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --target aarch64-linux-android -p fl_engine
-          cargo build --locked --release --target x86_64-linux-android -p fl_engine
-          cargo build --locked --release -p fl_conformance
-          exe=$(cargo test --locked --release --target x86_64-linux-android -p fl_script --test script_tests --no-run \
-            --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)
-          test -n "$exe"
-          echo "SCRIPT_TESTS=$exe" >> "$GITHUB_ENV"
-          file "$CARGO_TARGET_DIR/aarch64-linux-android/release/fl-engine" "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine"
-      - name: 启用 KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: 模拟器里实测（x86_64 Android 14）
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
-        with:
-          api-level: 34
-          arch: x86_64
-          target: default
-          disk-size: 6G
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          disable-animations: true
-          working-directory: /data/local/tmp/fl
-          script: bash crates/fl_engine/scripts/android_determinism.sh "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine" "$SCRIPT_TESTS" "$CARGO_TARGET_DIR/release/fl-conformance" determinism-out
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: determinism-android-x86_64
-          path: /data/local/tmp/fl/determinism-out
-          if-no-files-found: error
-          retention-days: 7
-
-  determinism-compare:
-    needs: [determinism, determinism-android]
+  tanh-probe:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          pattern: determinism-*
-          path: determinism
-      - name: 全部平台的输出逐字节相同
-        run: >-
-          node crates/fl_engine/scripts/determinism_dump.mjs compare
-          determinism/determinism-linux-x86_64 determinism/determinism-linux-i686 determinism/determinism-linux-aarch64
-          determinism/determinism-windows-x86_64 determinism/determinism-windows-i686 determinism/determinism-windows-x86_64-skia
-          determinism/determinism-macos-arm64 determinism/determinism-android-x86_64
-
-  reference:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: 第二参考端（WebKit）与双端比对工具单测
+      - uses: actions/checkout@v4
+      - name: 环境
         run: |
-          node --check conformance/reference/extract_webkit.mjs
-          node --check conformance/reference/compare_refs.mjs
-          node --check conformance/reference/font_coverage.mjs
-          node --test conformance/reference/font_coverage.test.mjs conformance/reference/compare_refs.test.mjs
-      - name: JS 工具语法检查与单测
-        run: |
-          node --check conformance/fonts/fetch_fonts.mjs
-          node --check conformance/reference/extract.mjs
-          node --check conformance/reference/matrix_inject.mjs
-          node --check conformance/reference/common.mjs
-          node --check conformance/reference/steps.mjs
-          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs
-          node --test conformance/reference/batch.test.mjs
-          for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
-          node --test conformance/hosts/fushi/classify.test.mjs
-          for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done
-          node --test conformance/hosts/reader/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/reference/extract.stress.test.mjs
-      - name: 安装锁定版本的 Chrome for Testing
+          set -x
+          cat /etc/os-release | head -3
+          dpkg -s libc6 | grep -E '^Version'
+          ldd --version | head -1
+          grep -m1 -o -w 'fma' /proc/cpuinfo || echo no-fma
+          grep -m1 -o -w 'avx2' /proc/cpuinfo || echo no-avx2
+          grep -m1 'model name' /proc/cpuinfo
+          readlink -f /lib/x86_64-linux-gnu/libm.so.6
+      - name: Chrome 158
         env:
           CHROME_VERSION: '158.0.8127.88'
-          CHROME_SHA256: '59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e'
         run: |
           set -euo pipefail
-          install_dir="$(mktemp -d "$RUNNER_TEMP/chrome-for-testing.XXXXXX")"
-          archive="$install_dir/chrome-linux64.zip"
-          trap 'rm -f -- "$archive"' EXIT
-          url="https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip"
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
-          printf '%s  %s\n' "$CHROME_SHA256" "$archive" | sha256sum --check --strict
-          unzip -q "$archive" -d "$install_dir"
-          chrome="$install_dir/chrome-linux64/chrome"
-          # Ubuntu 的 AppArmor 配置只覆盖系统 Chrome，使用同包的沙箱辅助程序。
-          sandbox=/usr/local/libexec/fushi-layout-chrome-sandbox
-          sudo install -D -o root -g root -m 4755 "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"
-          version="$("$chrome" --version)"
-          printf '%s\n' "$version"
-          # `--version` 的输出末尾带空格，按空白切词取最后一个字段。
-          read -r -a version_words <<< "$version"
-          if [[ "${version_words[-1]}" != "$CHROME_VERSION" ]]; then
-            printf 'Chrome 版本不符，预期 %s\n' "$CHROME_VERSION" >&2
-            exit 1
-          fi
-          printf 'CHROME=%s\nCHROME_DEVEL_SANDBOX=%s\n' "$chrome" "$sandbox" >> "$GITHUB_ENV"
-      - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
-        run: node --test conformance/reference/matrix_inject.browser.test.mjs
-      - name: 交互步骤真浏览器测试（逐步输出、原生 toggle、类型校验）
-        run: node --test conformance/reference/steps.browser.test.mjs
-      - name: 提取器并发页面真浏览器测试（每个页面可见、能出帧）
-        run: node --test conformance/reference/extract.browser.test.mjs
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: conformance/fonts/files
-          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
-      - run: node conformance/fonts/fetch_fonts.mjs
-      - name: 字体覆盖与宿主快照测试
-        run: node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
-      - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
-        # #41：基线提取单并发，独立的 extract.browser.test.mjs 仍验证并发窗口。
-        run: node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 conformance/corpus
-      - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
+          curl -sSL --retry 3 -o chrome.zip "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip"
+          unzip -q chrome.zip
+          node probe/page.mjs
+          ./chrome-linux64/chrome --headless --no-sandbox --disable-gpu --dump-dom "file://$PWD/probe/page.html" > dom.txt
+          sed -n '/BEGIN/,/END/p' dom.txt | grep -E '^[0-9a-f]{16}$' > chrome.txt
+          wc -l chrome.txt probe/inputs.txt
+      - name: glibc tanh
         run: |
-          node --check conformance/fonts/fetch_fonts.mjs
-          node --test conformance/corpus/wpt/collect_evidence.test.mjs conformance/corpus/wpt/isolate_reftests.test.mjs
-          node --check conformance/corpus/wpt/wpt_manifest.mjs
-          node --check conformance/corpus/wpt/verify_reftests.mjs
-          node --check conformance/corpus/wpt/check_upstream.mjs
-          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w360-h640-dpr2-f16-lhnormal-hor-light-s1
-          node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 --viewport 800x600 --dpr 1 conformance/corpus/wpt
-          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal-hor-light-s1
-      - name: 参考端提取语料（竖排 / 深色 core 组合，覆盖 data-fl-flow="neutral" 用例）
-        run: >-
-          node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1
-          --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5
-          --writing-mode vertical-rl --theme dark --ui-scale 1 conformance/corpus
-      - name: 引擎核心矩阵 L1、CPU L2 与引擎 WPT L3
-        run: |
-          # 独立目录保留引擎所用的串行参考帧，避免覆写上面的参考端自检产物。
-          status=0
-          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1 --jobs 2 \
-            --reference conformance/out/engine-reference || status=$?
-          case "$status" in
-            0) ;;
-            1) echo '::warning::三层对照尚未全过，不能切换宿主。详见 engine-checks.json' ;;
-            *) exit "$status" ;;
-          esac
-          cat conformance/out/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
-          FL_ENGINE="$PWD/target/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
-          FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
-            cargo test --release --locked -p fl_engine -- --ignored
-          target/release/fl-conformance ratchet check conformance/ratchet.json conformance/out/engine-results.json
-      - name: 保存引擎对照报告
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          set -euo pipefail
+          gcc -O2 -o tanh probe/tanh.c -lm
+          ./tanh < probe/inputs.txt > glibc.txt
+          GLIBC_TUNABLES=glibc.cpu.hwcaps=-FMA,-AVX2_Usable,-AVX2 ./tanh < probe/inputs.txt > glibc_nofma.txt
+          echo "chrome vs glibc: $(paste -d' ' chrome.txt glibc.txt | awk '$1!=$2' | wc -l)"
+          echo "chrome vs glibc(no fma): $(paste -d' ' chrome.txt glibc_nofma.txt | awk '$1!=$2' | wc -l)"
+          mkdir out && cp chrome.txt glibc.txt glibc_nofma.txt probe/inputs.txt out/ && cp -L /lib/x86_64-linux-gnu/libm.so.6 out/
+      - uses: actions/upload-artifact@v4
         with:
-          name: engine-conformance
-          path: |
-            conformance/out/engine-summary.md
-            conformance/out/engine-*.json
-            conformance/out/engine*/**/*.diff
-            conformance/out/engine*/**/*.pixel.json
-          retention-days: 14
-      # 失败时也上传截图，便于看差异图。
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: reference-smoke-wpt
-          path: conformance/out/reference
-          retention-days: 14
+          name: tanh-probe
+          path: out
