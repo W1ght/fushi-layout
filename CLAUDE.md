@@ -11,4 +11,4 @@ AI 代理（Claude / Codex 等）进入本仓库的硬规则。`AGENTS.md` 指�
 - 语言支持只在 `conformance/scripts.toml` 登记一次；新文字 / 特性必须同时有冒烟用例与 `ratchet.json` 格子，否则覆盖守卫红。
 - 函数要有明确类型签名；Rust 禁 `unsafe`（workspace lint `unsafe_code = "deny"`），确需时开 issue 讨论边界。
 - 提交前 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`；只 stage 相关文件，不 `git add -A`。
-- 不合并自己的 PR。
+- 合并由任一 Maintainer（@hajisensai 或 @W1ght）决定，可以合并自己的 PR，不需要第二个人审批；代理只在其中一人明确指示后才合并。
