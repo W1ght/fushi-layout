@@ -29,6 +29,9 @@ use fl_engine::text::{
     resegment_dictionary_at_line_start,
 };
 use fl_engine::RenderOptions;
+mod aaa;
+mod colr;
+mod glyph_mask;
 mod layers;
 #[path = "text/line_start.rs"]
 mod line_start;

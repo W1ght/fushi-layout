@@ -39,6 +39,7 @@ serde_json.workspace = true
 unicode-bidi.workspace = true
 unicode-ccc.workspace = true
 unicode-segmentation.workspace = true
+skrifa = { version = "=0.48.0", default-features = false, features = ["libm"] }
 
 [dev-dependencies]
 fl_conformance = { path = "../fl_conformance" }
