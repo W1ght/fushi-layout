@@ -38,3 +38,11 @@
 原因：Blink 对滤镜输入做 `color-interpolation-filters` 转换时用 `SkColorFilters::SRGBToLinearGamma()` / `LinearToSRGBGamma()`（`interpolation_space.cc` → `cc::ColorFilter`），即 `SkColorSpaceXformColorFilter`：在 f32 里去预乘，按 skcms 的 sRGB 参数化传递函数（sRGB → 线性用 `{2.4, 1/1.055, 0.055/1.055, 1/12.92, 0.04045, 0, 0}`；线性 → sRGB 用 `skcms_TransferFunction_invert` 在运行时求出的逆函数）经 `approx_powf`（`approx_log2` / `approx_pow2` 多项式近似）计算，再预乘、按向最近偶数取整写回 8 位。去预乘、传递函数、预乘全在浮点里完成，半透明像素的结果与「整数去预乘 + 查表」不同，查表也无法表达对 alpha 的依赖，所以按 Skia 的公式逐像素生成。流水线的 `mad` / `nmad` 按 x86-64 运行时分派的 HSW 阶段（以及 ARM64 NEON）取融合乘加，用 `libm::fmaf`；`round` 用 `libm::rintf`；skcms 本体按基线指令集编译，逆函数推导不合并乘加。全部走纯 Rust 的 libm，跨平台逐字节一致。
 
 涉及文件：`src/filter/mod.rs`、`src/filter/skia_color.rs`。
+
+## P5 圆与椭圆在设备坐标里按 Skia `addOval` 填充
+
+`src/path.rs` 的 `fill_path`：`usvg::Path::oval()`（usvg P2）有值且变换没有旋转 / 斜切（`kx == ky == 0`）时，把椭圆的外接矩形映射到设备坐标，用 `PathBuilder::from_oval`（与 Skia `SkPath::addOval` 同构：四段权重 √2/2 的圆锥曲线，按 `SkAutoConicToQuads` 容差 0.25 拆成二次曲线）重建轮廓，着色器先带上原变换（`Shader::transform`，与 tiny-skia `fill_path` 内部对非单位变换的处理相同），再以单位变换填充。其余情况仍填充 usvg 给出的用户坐标路径。
+
+原因与依据：Skia 先把路径映射到设备坐标再拆圆锥曲线，容差以设备像素计；对轴对齐的仿射变换，映射后的圆锥曲线正是设备坐标里同一椭圆的 `addOval`。CfT 158 实测：64×64 SVG 里半径 30 的圆作 shape-outside（阈值 0.2），Chrome 第 17 行最右像素为第 57 列，三次曲线近似取到第 58 列（回归用例 `shape-outside-gradient-image.html`）。描边不变。
+
+涉及文件：`src/path.rs`。

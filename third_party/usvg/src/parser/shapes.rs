@@ -259,6 +259,21 @@ fn convert_ellipse(node: SvgNode, state: &converter::State) -> Option<Arc<Path>>
     ellipse_to_path(cx, cy, rx, ry)
 }
 
+/// fushi-layout P2：`<circle>` / `<ellipse>` 的 `(cx, cy, rx, ry)`；其他元素或尺寸无效时为 `None`。
+pub(crate) fn oval(node: SvgNode, state: &converter::State) -> Option<[f32; 4]> {
+    let cx = node.convert_user_length(AId::Cx, state, Length::zero());
+    let cy = node.convert_user_length(AId::Cy, state, Length::zero());
+    let (rx, ry) = match node.tag_name()? {
+        EId::Circle => {
+            let r = node.convert_user_length(AId::R, state, Length::zero());
+            (r, r)
+        }
+        EId::Ellipse => resolve_rx_ry(node, state),
+        _ => return None,
+    };
+    (rx.is_valid_length() && ry.is_valid_length()).then_some([cx, cy, rx, ry])
+}
+
 fn ellipse_to_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Arc<Path>> {
     let mut builder = tiny_skia_path::PathBuilder::new();
     builder.move_to(cx + rx, cy);

@@ -14,3 +14,11 @@
 影响面：`src/parser/marker.rs` 的 `orient="auto"` 方向角（`atan2`）、`src/parser/units.rs` 的百分比长度对角线归一（`powi`）与 `font-size` 关键字缩放（`powi`）。`src/text/` 只在 `text` 特性下编译（本仓库不开），其中 `d.atan2()` 是 kurbo `Vec2` 的无参方法，不是浮点超越函数，未改。
 
 涉及文件：`Cargo.toml`、`src/lib.rs`、`src/det_math.rs`、`src/parser/marker.rs`、`src/parser/units.rs`。
+
+## P2 记下圆与椭圆的几何（供绘制端按 Skia `addOval` 填充）
+
+`src/tree/mod.rs` 的 `Path` 新增 `oval: Option<[f32; 4]>` 字段与公开方法 `oval()`：路径来自 `<circle>` / `<ellipse>` 时为用户坐标的 `(cx, cy, rx, ry)`，其余为 `None`。`src/parser/shapes.rs` 新增 `oval(node, state)` 按与 `convert_circle` / `convert_ellipse` 相同的规则求出这四个值，`src/parser/converter.rs` 的 `convert_path` 在建好 `Path` 后写入。路径数据本身（上游 `arc_to` 生成的三次曲线）不变，描边、包围盒、裁剪等其余用途照旧。
+
+原因与依据：Blink 的 SVG 圆 / 椭圆经 `Path::AddEllipse` → Skia `SkPath::addOval`（四段权重 √2/2 的圆锥曲线），Skia 在设备坐标里按 `SkAutoConicToQuads`（容差 0.25）把圆锥曲线拆成二次曲线再做 AAA 填充；三次曲线近似的轮廓与之不同。绘制端的使用见 `third_party/resvg/PATCHES.md` P5。回归用例 `shape-outside-gradient-image.html`。
+
+涉及文件：`src/tree/mod.rs`、`src/parser/shapes.rs`、`src/parser/converter.rs`。
