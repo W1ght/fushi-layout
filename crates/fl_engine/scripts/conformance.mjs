@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // L1 逐例几何、L2 CPU 画面、L3 引擎自绘 WPT。核心矩阵默认全跑，--full 增加两两覆盖。--jobs N 并发运行 N 个组合的引擎比对（默认 1）。
 // --output-dir 把参考、转储、格子结果和报告放进同一目录，多轮对照互不覆盖；未给 --reference / --results 时取该目录下的默认位置。
+// --glyph-metrics 指定参考答案来自哪个平台的字形度量后端；不给时取 FL_GLYPH_METRICS，再不给时本轮提取的参考答案
+// 按本机平台推断，--skip-extract 复用的参考答案必须显式指定（见 glyph_metrics.mjs）。
 // 退出码 0 全过，1 对照失败，2 前置条件或工具错误。用法见 ../README.md。
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { painterFeatures } from './painter.mjs';
@@ -14,6 +16,7 @@ import { formatVariantId } from '../../../conformance/reference/matrix_inject.mj
 import { stepVariantId } from '../../../conformance/reference/steps.mjs';
 import { loadCases } from '../../../conformance/corpus/wpt/wpt_manifest.mjs';
 import { outputPaths } from './conformance_output.mjs';
+import { resolveGlyphMetrics } from './glyph_metrics.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const corpus = join(repo, 'conformance/corpus');
@@ -38,6 +41,7 @@ function parseArgs(argv) {
     concurrency: '1',
     skipExtract: false,
     results: null,
+    glyphMetrics: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -59,11 +63,15 @@ function parseArgs(argv) {
     else if (a === '--skip-extract') opt.skipExtract = true;
     else if (a === '--output-dir') opt.outputDir = resolve(next());
     else if (a === '--results') opt.results = resolve(next());
+    else if (a === '--glyph-metrics') opt.glyphMetrics = next();
     else fail(`未知参数 ${a}`);
   }
   if (opt.injection !== 'layer') fail('七维对照必须使用 layer，旧版注入只适用于单页重放');
   if (!/^[1-9]\d*$/.test(opt.concurrency)) fail(`--concurrency 必须是正整数：${opt.concurrency}`);
   if (!opt.skipExtract && !opt.chrome) fail('需要 --chrome（或 --skip-extract 复用已有参考答案）');
+  // 本轮提取的参考答案由本机 Chrome 生成，参考端平台即本机平台。
+  opt.glyphMetrics = resolveGlyphMetrics({ explicit: opt.glyphMetrics, env: process.env.FL_GLYPH_METRICS,
+    referencePlatform: opt.skipExtract ? null : process.platform });
   if (!opt.hyphenData && opt.chrome) {
     const d = join(dirname(opt.chrome), 'hyphen-data');
     if (existsSync(d)) opt.hyphenData = d;
@@ -128,7 +136,8 @@ function checkVariant({v, opt, groups, engine, differ, root, wpt}) {
     const stem = join(g.out,id.slice(0,-5),variant);
     mkdirSync(dirname(stem),{recursive:true});
     for (const ext of ['.json','.png','.diff','.pixel.json']) rmSync(stem+ext,{force:true});
-    const args = [join(g.root,id),'--case-id',id,...common,'--matrix-injection',opt.injection,'--out',stem+'.json'];
+    const args = [join(g.root,id),'--case-id',id,...common,'--matrix-injection',opt.injection,
+      '--glyph-metrics',opt.glyphMetrics,'--out',stem+'.json'];
     if (id.startsWith('dict/') && g.root === corpus) args.push('--scripts');
     if (step) args.push('--step',String(step));
     if (!opt.geometryOnly) args.push('--painter',opt.painter,'--png-out',stem+'.png');
@@ -212,7 +221,7 @@ async function checkAll(opt,engine,differ) {
   mkdirSync(root,{recursive:true});
   mkdirSync(dirname(opt.results),{recursive:true});
   const report = join(root,'engine-checks.json');
-  const scope = { painter:opt.geometryOnly ? null : opt.painter, matrix: opt.full ? 'pairwise' : 'core', geometryOnly: Boolean(opt.geometryOnly), variants: variants.map(v => v.id) };
+  const scope = { painter:opt.geometryOnly ? null : opt.painter, matrix: opt.full ? 'pairwise' : 'core', geometryOnly: Boolean(opt.geometryOnly), glyphMetrics: opt.glyphMetrics, variants: variants.map(v => v.id) };
   // 先使本轮报告处于未完成状态。中断时不能把旧的通过结果当成本次结果。
   const progress = (complete, summary = {}, failures = [], results = []) => {
     writeFileSync(report, JSON.stringify({scope,complete,summary,failures,results},null,2)+'\n');

@@ -8,7 +8,10 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { MATRIX_DEFAULTS, formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
+import { resolveGlyphMetrics } from './glyph_metrics.mjs';
 
+// 参考答案由本机 Chrome 生成，引擎按本机平台对应的字形度量后端对齐，并显式传 --glyph-metrics。
+const glyphMetrics = resolveGlyphMetrics({ env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
 const chrome = process.env.CHROME ?? '';
 const engine = process.env.FL_ENGINE ?? '';
 const differ = join(dirname(engine), 'fl-conformance.exe');
@@ -237,7 +240,7 @@ test('原生矢量、文字填色与行框基线对照', {
         const id = name + '.html';
         const out = join(work,'actual',name,variant);
         const expected = join(ref,name,variant);
-        run(engine,[join(input,id),'--case-id',id,'--painter','windows-skia','--dpr',String(dpr),'--out',out+'.json','--png-out',out+'.png']);
+        run(engine,[join(input,id),'--case-id',id,'--painter','windows-skia','--glyph-metrics',glyphMetrics,'--dpr',String(dpr),'--out',out+'.json','--png-out',out+'.png']);
         run(differ,['diff',expected+'.json',out+'.json']);
         run(differ,['pixel-diff',expected+'.png',out+'.png','--layout',expected+'.json']);
       });

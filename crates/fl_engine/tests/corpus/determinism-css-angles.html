@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>跨平台确定性：角度渐变、波浪下划线、oblique 角度、hue-rotate 与 rotate 变换（超越函数进入显示列表与帧）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.grad { width: 150px; height: 46px; background: linear-gradient(37deg, #c3362b, #f2c14e 41%, #2b6cb0); }
+.grad2 { width: 98px; height: 70px; margin-top: 6px; background: linear-gradient(-61.3deg, #1d4e89, #f6f1e7 37%, #1d4e89 63%, #f6f1e7); }
+.wavy { margin: 10px 0; font-size: 19px; text-decoration: underline wavy #b0302a; text-decoration-thickness: 1.7px; }
+.oblique { font-size: 21px; font-style: oblique 14deg; }
+.hue { display: block; margin-top: 8px; filter: hue-rotate(73deg); }
+.rot { width: 110px; height: 34px; margin: 22px 0 0 30px; background: #2f7d6d; transform: rotate(17deg); }
+.rot2 { width: 60px; height: 60px; margin: 18px 0 0 40px; background: #f0e6d2; border: 3px solid #6b3fa0; transform: translateX(6px) rotate(-0.37rad) scale(1.1); }
+</style>
+</head>
+<body>
+<div class="grad"></div>
+<div class="grad2"></div>
+<p class="wavy">Wavy lines follow a sine.</p>
+<p class="oblique">Slanted by fourteen degrees</p>
+<img class="hue" alt="" width="120" height="30" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='30' viewBox='0 0 120 30'> <rect width='60' height='30' fill='%23dd3333'/><rect x='60' width='60' height='30' fill='%2333aa33'/> </svg>">
+<div class="rot"></div>
+<div class="rot2"></div>
+</body>
+</html>

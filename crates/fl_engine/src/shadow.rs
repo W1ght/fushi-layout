@@ -99,7 +99,9 @@ impl Shape {
             pair.map(|v| {
                 // CSS Backgrounds §4.2：当圆角比扩张量小时，按三次曲线过渡至直角。
                 let delta = if v < spread {
-                    spread * (1. - (1. - v / spread).powi(3))
+                    // 立方写成乘法，不经 `powi`（其精度标准库不作保证）。
+                    let t = 1. - v / spread;
+                    spread * (1. - t * t * t)
                 } else {
                     spread
                 };
@@ -124,7 +126,8 @@ impl Shape {
             if d >= ry || ry == 0. {
                 0.
             } else {
-                rx * (1. - (1. - (1. - d / ry).powi(2)).max(0.).sqrt())
+                let k = 1. - d / ry;
+                rx * (1. - (1. - k * k).max(0.).sqrt())
             }
         };
         let [tl, tr, br, bl] = self.radii;
