@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -211,7 +211,14 @@ impl EmojiPresentation {
 pub struct FontRegistry {
     /// 同一族可以按 Unicode 分片，重叠的范围按样式表逆序匹配。
     faces: BTreeMap<String, Vec<RegisteredFace>>,
+    /// 已解码的字体文件，按路径共享。嵌套浏览上下文的每个子文档各有注册表，
+    /// 引用同一份锁定字体时复用同一块内存，不重复读盘与解码。
+    files: FontFiles,
 }
+
+/// 同一次渲染（主文档与全部子文档）共用的字体文件缓存。
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FontFiles(Arc<Mutex<BTreeMap<PathBuf, Arc<Vec<u8>>>>>);
 
 #[derive(Debug, Clone)]
 struct RegisteredFace {
@@ -255,6 +262,43 @@ impl FontRegistry {
         Self::default()
     }
 
+    /// 子文档的注册表：字体族各自独立（CSS 作用域按文档），字体文件缓存与本注册表共用。
+    pub(crate) fn sharing_files(&self) -> Self {
+        Self {
+            faces: BTreeMap::new(),
+            files: self.files.clone(),
+        }
+    }
+
+    /// 找一个与 `font` 字节和字体索引都相同、已注册的分片，返回其帧内键。
+    pub(crate) fn key_of(&self, font: &LoadedFont) -> Option<&str> {
+        self.faces
+            .values()
+            .flatten()
+            .map(|face| &face.font)
+            .find(|f| {
+                f.face_index == font.face_index
+                    && (Arc::ptr_eq(&f.data, &font.data) || f.data == font.data)
+            })
+            .map(|f| f.family.as_str())
+    }
+
+    /// 登记子文档帧里引用、本文档没有的字体。`key` 只作帧内键，不含 NUL，
+    /// 以控制字符开头，不会与作者样式里的任何族名相同，因而不参与本文档的字体匹配。
+    pub(crate) fn adopt(&mut self, key: &str, font: &LoadedFont) {
+        debug_assert!(!key.contains('\0'));
+        let mut font = font.clone();
+        font.family = key.to_owned();
+        self.faces
+            .entry(normalize_family(key))
+            .or_default()
+            .push(RegisteredFace {
+                font,
+                ranges: Vec::new(),
+                decompositions: Default::default(),
+            });
+    }
+
     /// 注册一个 @font-face 字体文件（TrueType / OpenType / WOFF / WOFF2）。
     pub fn load_file(&mut self, family: &str, path: &Path) -> Result<(), String> {
         // 注册表 API 的再次加载替换旧族；样式表内部仍通过带范围的入口追加字体分片。
@@ -270,10 +314,32 @@ impl FontRegistry {
         path: &Path,
         ranges: &[(u32, u32)],
     ) -> Result<(), String> {
-        let bytes =
-            fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
-        self.load_bytes_with_ranges(family, bytes, ranges)
-            .map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))
+        let cached = self.files.0.lock().ok().and_then(|m| m.get(path).cloned());
+        let data = match cached {
+            Some(data) => data,
+            None => {
+                let bytes = fs::read(path)
+                    .map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+                let data = Arc::new(
+                    Self::decode(bytes)
+                        .map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))?,
+                );
+                if let Ok(mut files) = self.files.0.lock() {
+                    files.insert(path.to_path_buf(), Arc::clone(&data));
+                }
+                data
+            }
+        };
+        self.push_face(family, data, ranges);
+        Ok(())
+    }
+
+    /// 解开 WOFF / WOFF2 容器并确认是合法的 TrueType / OpenType。
+    fn decode(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+        let bytes = crate::woff::decode_font_container(bytes)?;
+        Face::from_slice(&bytes, 0)
+            .ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+        Ok(bytes)
     }
 
     /// 从原始字节注册一个 @font-face 字体（供本地文件与 data: URL 共用）。
@@ -287,9 +353,12 @@ impl FontRegistry {
         bytes: Vec<u8>,
         ranges: &[(u32, u32)],
     ) -> Result<(), String> {
-        let bytes = crate::woff::decode_font_container(bytes)?;
-        Face::from_slice(&bytes, 0)
-            .ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+        let bytes = Self::decode(bytes)?;
+        self.push_face(family, Arc::new(bytes), ranges);
+        Ok(())
+    }
+
+    fn push_face(&mut self, family: &str, data: Arc<Vec<u8>>, ranges: &[(u32, u32)]) {
         let faces = self.faces.entry(normalize_family(family)).or_default();
         // 字形 ID 只在对应字体内有意义。多分片时为每个分片保留独立的帧内键，
         // 使整形、度量和显示列表回查到同一个文件。CSS 输入的 NUL 不是合法族名字符。
@@ -304,7 +373,7 @@ impl FontRegistry {
         faces.push(RegisteredFace {
             font: LoadedFont {
                 family: name,
-                data: Arc::new(bytes),
+                data,
                 face_index: 0,
                 han_kerning_cache: Arc::new(Mutex::default()),
                 advance_probe: Arc::default(),
@@ -312,7 +381,6 @@ impl FontRegistry {
             ranges: ranges.to_vec(),
             decompositions: Default::default(),
         });
-        Ok(())
     }
 
     /// 按字体族或分片键查找已加载字体。

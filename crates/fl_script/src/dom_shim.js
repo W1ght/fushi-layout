@@ -146,6 +146,8 @@ function installDom(global, native, options) {
 
   const maxErrorChars = mathMax(0, intrinsicNumber(options.maxErrorChars) || 0);
   const documentHandle = intrinsicNumber(options.documentHandle) || 0;
+  // 文档是否启用脚本：禁用时（不带 allow-scripts 的沙箱）内联事件处理器不编译。
+  const scriptingEnabled = options.scripting !== false;
   // 虚拟时钟起点（Date.now() 的初值）。performance.now()、event.timeStamp 与 requestAnimationFrame
   // 的时间戳按浏览器语义取「文档创建以来」的毫秒数，即虚拟时钟减去起点。
   const virtualEpoch = intrinsicNumber(options.virtualEpoch) || 0;
@@ -161,6 +163,12 @@ function installDom(global, native, options) {
   const listenerMap = new NativeMap();
   const timerCallbacks = new NativeMap();
   let readyStateValue = 'loading';
+  // 事件处理器：target → (处理器名 → 记录)，见「事件处理器」一节。
+  const handlerRecords = new NativeMap();
+  // 编译内联事件处理器与跨 realm 反序列化用到的内建（脚本改写全局 Function / Object.keys 不影响垫片）。
+  const intrinsicFunction = (function () {}).constructor;
+  const objectKeys = intrinsicObject.keys;
+  const objectGetOwnPropertyDescriptor = intrinsicObject.getOwnPropertyDescriptor;
 
   // `fontSize` → `font-size`（逐字符处理，不经过可改写的正则 / `replace`）。
   function camelToKebab(prop) {
@@ -210,7 +218,7 @@ function installDom(global, native, options) {
 
   // 可能撞上 Rust 侧配额（属性 / 文本字节、属性条数、定时器个数）的原生调用：失败时同样抛
   // DOMException（QuotaExceededError），脚本可以捕获。
-  for (const name of ['setAttr', 'setText', 'scheduleTimer']) {
+  for (const name of ['setAttr', 'setText', 'scheduleTimer', 'postMessage']) {
     const raw = native[name];
     native[name] = function (...args) {
       return domResult(reflectApply(raw, native, args));
@@ -552,13 +560,17 @@ function installDom(global, native, options) {
   }
 
   function invokeTargetListeners(target, event, capturePhase) {
+    // 内联事件处理器（content attribute）在第一次派发到这个目标时登记进监听器表。
+    prepareEventHandler(target, event.type);
     const map = mapGet(listenerMap, target);
     if (!map) return;
     const type = event.type;
     const entries = mapGet(map, type);
     if (!entries || entries.length === 0) return;
 
-    event.currentTarget = target;
+    // window 的监听器登记在内部的 windowEvents 上，脚本看到的 currentTarget / this 是 window。
+    const current = target === windowEvents ? global : target;
+    event.currentTarget = current;
     // 先复制：监听器里增删监听器不影响本轮派发。
     const snapshot = newList();
     for (let i = 0; i < entries.length; i++) listPush(snapshot, entries[i]);
@@ -572,7 +584,7 @@ function installDom(global, native, options) {
       // 监听器抛错只上报、不打断后续监听器与事件传播（与浏览器一致）。
       try {
         if (typeof entry.fn === 'function') {
-          reflectApply(entry.fn, target, [event]);
+          reflectApply(entry.fn, current, [event]);
         } else if (entry.fn && typeof entry.fn.handleEvent === 'function') {
           entry.fn.handleEvent(event);
         }
@@ -590,7 +602,8 @@ function installDom(global, native, options) {
     while (cur) {
       listPush(path, cur);
       if (cur === documentNode) {
-        listPush(path, global);
+        // 主文档之后是 window（监听器登记在 windowEvents 上）。
+        listPush(path, windowEvents);
         break;
       }
       const id = weakMapGet(wrapperIds, cur);
@@ -636,7 +649,7 @@ function installDom(global, native, options) {
     }
 
     dispatchEvent(event) {
-      event.target = this;
+      event.target = this === windowEvents ? global : this;
       const path = buildEventPath(this);
       // 1. 捕获阶段（从 window/document 向下至目标父节点）
       event.eventPhase = 1;
@@ -876,6 +889,13 @@ function installDom(global, native, options) {
     set src(val) {
       native.setAttr(thisId(this), 'src', intrinsicString(val));
     }
+    // iframe 的 srcdoc 反射 content attribute（设置即替换子文档，由宿主按属性加载）。
+    get srcdoc() {
+      return native.getAttr(thisId(this), 'srcdoc') || '';
+    }
+    set srcdoc(val) {
+      native.setAttr(thisId(this), 'srcdoc', intrinsicString(val));
+    }
     get type() {
       return native.getAttr(thisId(this), 'type') || '';
     }
@@ -949,10 +969,36 @@ function installDom(global, native, options) {
       return native.getAttr(thisId(this), intrinsicString(name));
     }
     setAttribute(name, value) {
-      native.setAttr(thisId(this), intrinsicString(name), intrinsicString(value));
+      const id = thisId(this);
+      const key = intrinsicString(name);
+      const text = intrinsicString(value);
+      // 事件处理器 content attribute：先登记处理器（此前已有的属性占住原来的监听器位置），再改属性。
+      const rec = handlerRecordForAttribute(this, id, stringToLowerCase(key));
+      native.setAttr(id, key, text);
+      if (rec !== null) setRawHandler(rec, text, id);
     }
     removeAttribute(name) {
-      native.removeAttr(thisId(this), intrinsicString(name));
+      const id = thisId(this);
+      const key = intrinsicString(name);
+      const rec = handlerRecordForAttribute(this, id, stringToLowerCase(key));
+      native.removeAttr(id, key);
+      if (rec !== null) clearHandler(rec);
+    }
+    // HTML §4.8.5：iframe 的 contentWindow / contentDocument。子框架由宿主在当前任务结束后加载，
+    // 加载前为 null（非 iframe 元素为 undefined）；跨源时 contentWindow 是跨源窗口代理、
+    // contentDocument 为 null。
+    get contentWindow() {
+      const id = thisId(this);
+      if (!isIframe(id)) return undefined;
+      return windowFor(native.frameRealm(id));
+    }
+    get contentDocument() {
+      const id = thisId(this);
+      if (!isIframe(id)) return undefined;
+      const realm = native.frameRealm(id);
+      if (realm < 0) return null;
+      const win = native.realmWindow(realm);
+      return win === null ? null : reflectGet(win, 'document');
     }
     hasAttribute(name) {
       return native.hasAttr(thisId(this), intrinsicString(name));
@@ -1112,6 +1158,780 @@ function installDom(global, native, options) {
     }
   }
 
+
+  // ---------- 嵌套浏览上下文：窗口之间的访问（HTML §7.2） ----------
+  //
+  // 同一页面的框架是同一 QuickJS 运行时里的不同 realm。同源时直接拿到对方的全局对象；跨源时只拿到
+  // realm 编号，在本 realm 里造一个跨源窗口代理（HTML §7.2.3.3 CrossOriginProperties），读写其它属性
+  // 抛 SecurityError。
+
+  const selfRealm = native.selfRealm();
+  // 按下标取子框架（`window[i]`）的访问器个数。
+  const MAX_INDEXED_FRAMES = 64;
+  const crossOriginWindows = new NativeMap();
+
+  function securityError(what) {
+    let detail = '.';
+    if (typeof what === 'string') detail = " (property '" + what + "').";
+    return new DOMException(
+      'Blocked a frame with origin "' + native.realmOrigin(selfRealm) + '" from accessing a cross-origin frame' + detail,
+      'SecurityError',
+    );
+  }
+
+  function isIframe(id) {
+    return jsonParse(native.getNodeInfoJson(id)).tag === 'iframe';
+  }
+
+  function isArrayIndexKey(key) {
+    if (typeof key !== 'string' || key.length === 0 || key.length > 9) return false;
+    for (let i = 0; i < key.length; i++) {
+      const c = stringCharCodeAt(key, i);
+      if (c < 48 || c > 57) return false;
+    }
+    return key === '0' || stringCharCodeAt(key, 0) !== 48;
+  }
+
+  function childRealms(realm) {
+    return jsonParse(native.childRealmsJson(realm));
+  }
+
+  // realm 编号 → 本 realm 看到的 WindowProxy（-1 为 null）。
+  function windowFor(realm) {
+    if (realm < 0) return null;
+    if (realm === selfRealm) return global;
+    const same = native.realmWindow(realm);
+    return same !== null ? same : crossOriginWindow(realm);
+  }
+
+  function crossOriginWindow(realm) {
+    const cached = mapGet(crossOriginWindows, realm);
+    if (cached !== undefined) return cached;
+    let proxy = null;
+    const noop = function () {};
+    const post = function postMessage(message, targetOrigin, transfer) {
+      if (arguments.length === 0) {
+        throw new intrinsicTypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+      }
+      sendMessage(realm, message, targetOrigin, transfer);
+    };
+    // 跨源可读的属性（HTML CrossOriginProperties(Window)）。
+    const allowed = {
+      __proto__: null,
+      window: () => proxy,
+      self: () => proxy,
+      frames: () => proxy,
+      parent: () => windowFor(native.parentRealm(realm)),
+      top: () => windowFor(native.topRealm(realm)),
+      opener: () => null,
+      closed: () => false,
+      length: () => childRealms(realm).length,
+      postMessage: () => post,
+      close: () => noop,
+      focus: () => noop,
+      blur: () => noop,
+    };
+    const lookup = (key) => {
+      if (typeof key === 'string') {
+        const getter = allowed[key];
+        if (getter !== undefined) return { __proto__: null, found: true, value: getter() };
+        if (isArrayIndexKey(key)) {
+          const kids = childRealms(realm);
+          const i = intrinsicNumber(key);
+          if (i < kids.length) return { __proto__: null, found: true, value: windowFor(kids[i]) };
+        }
+        // CrossOriginPropertyFallback：then 与几个知名 Symbol 读成 undefined。
+        if (key === 'then') return { __proto__: null, found: true, value: undefined, fallback: true };
+      } else if (
+        key === intrinsicSymbol.toStringTag ||
+        key === intrinsicSymbol.hasInstance ||
+        key === intrinsicSymbol.isConcatSpreadable
+      ) {
+        return { __proto__: null, found: true, value: undefined, fallback: true };
+      }
+      return { __proto__: null, found: false };
+    };
+    proxy = new NativeProxy({ __proto__: null }, {
+      __proto__: null,
+      get(_target, key) {
+        const r = lookup(key);
+        if (!r.found) throw securityError(key);
+        return r.value;
+      },
+      set(_target, key) {
+        // 跨源只能写 location（导航），引擎不导航子框架：静默忽略。
+        if (key === 'location') return true;
+        throw securityError(key);
+      },
+      has(_target, key) {
+        const r = lookup(key);
+        if (!r.found) throw securityError(key);
+        return true;
+      },
+      getOwnPropertyDescriptor(_target, key) {
+        const r = lookup(key);
+        if (!r.found || r.fallback) throw securityError(key);
+        return { __proto__: null, value: r.value, writable: false, enumerable: false, configurable: true };
+      },
+      defineProperty(_target, key) {
+        throw securityError(key);
+      },
+      deleteProperty(_target, key) {
+        throw securityError(key);
+      },
+      ownKeys() {
+        const keys = [];
+        const kids = childRealms(realm);
+        for (let i = 0; i < kids.length; i++) keys[keys.length] = intrinsicString(i);
+        const names = objectKeys(allowed);
+        for (let i = 0; i < names.length; i++) keys[keys.length] = names[i];
+        return keys;
+      },
+      getPrototypeOf() {
+        return null;
+      },
+      setPrototypeOf(_target, proto) {
+        return proto === null;
+      },
+      preventExtensions() {
+        return false;
+      },
+    });
+    mapSet(crossOriginWindows, realm, proxy);
+    return proxy;
+  }
+
+  // window.parent / top / frames / length / frameElement / opener / closed / name 与 window[i]。
+  function installFrameTree() {
+    const accessor = (name, get, replaceable) => {
+      objectDefineProperty(global, name, {
+        __proto__: null,
+        get,
+        // [Replaceable]：赋值把访问器换成普通数据属性。
+        set: replaceable
+          ? function (v) {
+              defineData(global, name, v);
+            }
+          : undefined,
+        enumerable: true,
+        configurable: true,
+      });
+    };
+    accessor('parent', () => windowFor(native.parentRealm(selfRealm)), true);
+    accessor('top', () => windowFor(native.topRealm(selfRealm)), false);
+    accessor('frames', () => global, true);
+    accessor('length', () => childRealms(selfRealm).length, true);
+    accessor('frameElement', () => native.frameElement(selfRealm), false);
+    accessor('opener', () => null, true);
+    defineData(global, 'closed', false);
+    defineData(global, 'name', '');
+    for (let i = 0; i < MAX_INDEXED_FRAMES; i++) {
+      objectDefineProperty(global, intrinsicString(i), {
+        __proto__: null,
+        get() {
+          const kids = childRealms(selfRealm);
+          return i < kids.length ? windowFor(kids[i]) : undefined;
+        },
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    global.postMessage = function postMessage(message, targetOrigin, transfer) {
+      if (arguments.length === 0) {
+        throw new intrinsicTypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+      }
+      sendMessage(selfRealm, message, targetOrigin, transfer);
+    };
+  }
+
+  // ---------- postMessage 与结构化克隆（HTML §2.7、§9.3.3） ----------
+  //
+  // 消息先在发送方 realm 里按结构化序列化写成带标签的 JSON，由 Rust 排进目标窗口的事件循环（与定时器
+  // 同一条虚拟时钟队列），到期时在目标 realm 里反序列化成目标 realm 的对象。编码：有限数（-0 除外）、
+  // 字符串、布尔、null 原样；其它值是以标签开头的数组，对象按先序编号，再次出现时记为 ['r', 编号]
+  // （保留共享与环）。
+
+  function dataCloneError(value) {
+    let text;
+    try {
+      text = typeof value === 'symbol' ? 'Symbol()' : intrinsicString(value);
+    } catch (_) {
+      text = '#<Object>';
+    }
+    return new DOMException(
+      "Failed to execute 'postMessage' on 'Window': " + text + ' could not be cloned.',
+      'DataCloneError',
+    );
+  }
+
+  function encodeNumber(n) {
+    if (n !== n) return ['n', 'NaN'];
+    if (n === 1 / 0) return ['n', 'Infinity'];
+    if (n === -1 / 0) return ['n', '-Infinity'];
+    if (n === 0 && 1 / n < 0) return ['n', '-0'];
+    return n;
+  }
+
+  function decodeNumber(v) {
+    if (typeof v === 'number') return v;
+    const t = v[1];
+    if (t === 'NaN') return 0 / 0;
+    if (t === 'Infinity') return 1 / 0;
+    if (t === '-Infinity') return -1 / 0;
+    return -0;
+  }
+
+  // 品牌检查：调用只认对应内部槽的内建，不信任可伪造的 Symbol.toStringTag / constructor。
+  function hasBrand(getterOrMethod, value) {
+    try {
+      reflectApply(getterOrMethod, value, []);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  const NativeSet = global.Set;
+  const NativeDataView = global.DataView;
+  const NativeBigInt = global.BigInt;
+  const brandDate = intrinsicDate.prototype.getTime;
+  const brandRegExpSource = objectGetOwnPropertyDescriptor(intrinsicRegExp.prototype, 'source').get;
+  const brandRegExpFlags = objectGetOwnPropertyDescriptor(intrinsicRegExp.prototype, 'flags').get;
+  const brandMap = objectGetOwnPropertyDescriptor(intrinsicMap.prototype, 'size').get;
+  const brandSet = objectGetOwnPropertyDescriptor(NativeSet.prototype, 'size').get;
+  const setForEach = uncurry(NativeSet.prototype.forEach);
+  const setAdd = uncurry(NativeSet.prototype.add);
+  const brandArrayBuffer = objectGetOwnPropertyDescriptor(intrinsicArrayBuffer.prototype, 'byteLength').get;
+  const cloneTypedArrayProto = intrinsicObject.getPrototypeOf(intrinsicUint8Array.prototype);
+  const cloneTypedArrayTag = objectGetOwnPropertyDescriptor(cloneTypedArrayProto, intrinsicSymbol.toStringTag).get;
+  const cloneTypedArrayBuffer = objectGetOwnPropertyDescriptor(cloneTypedArrayProto, 'buffer').get;
+  const cloneTypedArrayOffset = objectGetOwnPropertyDescriptor(cloneTypedArrayProto, 'byteOffset').get;
+  const cloneTypedArrayLength = objectGetOwnPropertyDescriptor(cloneTypedArrayProto, 'length').get;
+  const brandDataView = objectGetOwnPropertyDescriptor(NativeDataView.prototype, 'byteLength').get;
+  const dataViewBuffer = objectGetOwnPropertyDescriptor(NativeDataView.prototype, 'buffer').get;
+  const dataViewOffset = objectGetOwnPropertyDescriptor(NativeDataView.prototype, 'byteOffset').get;
+  const cloneTypedArrayCtors = { __proto__: null };
+  for (const name of [
+    'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array',
+    'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+  ]) {
+    if (typeof global[name] === 'function') cloneTypedArrayCtors[name] = global[name];
+  }
+  const booleanValueOf = intrinsicBoolean.prototype.valueOf;
+  const numberValueOf = intrinsicNumber.prototype.valueOf;
+  const stringValueOf = intrinsicString.prototype.valueOf;
+  const bigintValueOf = NativeBigInt.prototype.valueOf;
+  const errorCtors = {
+    __proto__: null,
+    Error: global.Error,
+    EvalError: global.EvalError,
+    RangeError: global.RangeError,
+    ReferenceError: global.ReferenceError,
+    SyntaxError: global.SyntaxError,
+    TypeError: global.TypeError,
+    URIError: global.URIError,
+  };
+
+  // 平台对象（节点、窗口）不可克隆。其它 realm 的节点包装同样带不可写、不可枚举、不可配置的数值 `_id`；
+  // 其它 realm 的全局对象满足 `window === 自身`。
+  function isPlatformObject(value) {
+    if (value === global || weakMapGet(wrapperIds, value) !== undefined) return true;
+    let isProxyWindow = false;
+    mapForEach(crossOriginWindows, (w) => {
+      if (w === value) isProxyWindow = true;
+    });
+    if (isProxyWindow) return true;
+    const id = objectGetOwnPropertyDescriptor(value, '_id');
+    if (id !== undefined && typeof id.value === 'number' && !id.writable && !id.enumerable && !id.configurable) {
+      return true;
+    }
+    const win = objectGetOwnPropertyDescriptor(value, 'window');
+    return win !== undefined && win.value === value;
+  }
+
+  function serializeMessage(root) {
+    const memory = new NativeMap();
+    let next = 0;
+    const encode = (value) => {
+      const t = typeof value;
+      if (value === null || t === 'boolean' || t === 'string') return value;
+      if (t === 'undefined') return ['u'];
+      if (t === 'number') return encodeNumber(value);
+      if (t === 'bigint') return ['b', intrinsicString(value)];
+      if (t === 'symbol' || t === 'function') throw dataCloneError(value);
+      const seen = mapGet(memory, value);
+      if (seen !== undefined) return ['r', seen];
+      if (isPlatformObject(value)) throw dataCloneError(value);
+      mapSet(memory, value, next++);
+      if (hasBrand(booleanValueOf, value)) return ['B', reflectApply(booleanValueOf, value, [])];
+      if (hasBrand(numberValueOf, value)) return ['N', encodeNumber(reflectApply(numberValueOf, value, []))];
+      if (hasBrand(bigintValueOf, value)) return ['Bi', intrinsicString(reflectApply(bigintValueOf, value, []))];
+      if (hasBrand(stringValueOf, value)) return ['S', reflectApply(stringValueOf, value, [])];
+      if (hasBrand(brandDate, value)) return ['D', encodeNumber(reflectApply(brandDate, value, []))];
+      if (hasBrand(brandRegExpSource, value)) {
+        return ['R', reflectApply(brandRegExpSource, value, []), reflectApply(brandRegExpFlags, value, [])];
+      }
+      if (hasBrand(brandArrayBuffer, value)) {
+        const bytes = new intrinsicUint8Array(value);
+        const out = new intrinsicArray(bytes.length);
+        for (let i = 0; i < bytes.length; i++) out[i] = bytes[i];
+        return ['AB', out];
+      }
+      const tag = reflectApply(cloneTypedArrayTag, value, []);
+      if (tag !== undefined) {
+        return [
+          'T',
+          tag,
+          encode(reflectApply(cloneTypedArrayBuffer, value, [])),
+          reflectApply(cloneTypedArrayOffset, value, []),
+          reflectApply(cloneTypedArrayLength, value, []),
+        ];
+      }
+      if (hasBrand(brandDataView, value)) {
+        return [
+          'DV',
+          encode(reflectApply(dataViewBuffer, value, [])),
+          reflectApply(dataViewOffset, value, []),
+          reflectApply(brandDataView, value, []),
+        ];
+      }
+      if (hasBrand(brandMap, value)) {
+        const pairs = newList();
+        mapForEach(value, (v, k) => listPush(pairs, [k, v]));
+        const out = new intrinsicArray(pairs.length);
+        for (let i = 0; i < pairs.length; i++) out[i] = [encode(pairs[i][0]), encode(pairs[i][1])];
+        return ['M', out];
+      }
+      if (hasBrand(brandSet, value)) {
+        const items = newList();
+        setForEach(value, (v) => listPush(items, v));
+        const out = new intrinsicArray(items.length);
+        for (let i = 0; i < items.length; i++) out[i] = encode(items[i]);
+        return ['St', out];
+      }
+      if (value instanceof intrinsicError) {
+        const nameProp = value.name;
+        const name = typeof nameProp === 'string' && errorCtors[nameProp] !== undefined ? nameProp : 'Error';
+        const msg = objectGetOwnPropertyDescriptor(value, 'message');
+        return ['E', name, msg !== undefined ? intrinsicString(value.message) : ['u']];
+      }
+      const props = (keys) => {
+        const out = new intrinsicArray(keys.length);
+        for (let i = 0; i < keys.length; i++) out[i] = [keys[i], encode(value[keys[i]])];
+        return out;
+      };
+      if (arrayIsArray(value)) return ['A', value.length, props(objectKeys(value))];
+      return ['O', props(objectKeys(value))];
+    };
+    return intrinsicJSON.stringify(encode(root));
+  }
+
+  function deserializeMessage(text) {
+    const memory = newList();
+    const decode = (v) => {
+      if (v === null || typeof v !== 'object') return v;
+      const tag = v[0];
+      if (tag === 'u') return undefined;
+      if (tag === 'n') return decodeNumber(v);
+      if (tag === 'b') return NativeBigInt(v[1]);
+      if (tag === 'r') return memory[v[1]];
+      // 先占编号（与序列化时的先序一致），再解码子项：环与共享引用都指回同一个对象。
+      const index = memory.length;
+      listPush(memory, undefined);
+      let obj;
+      switch (tag) {
+        case 'B': obj = new intrinsicBoolean(v[1]); break;
+        case 'N': obj = new intrinsicNumber(decodeNumber(v[1])); break;
+        case 'Bi': obj = intrinsicObject(NativeBigInt(v[1])); break;
+        case 'S': obj = new intrinsicString(v[1]); break;
+        case 'D': obj = new intrinsicDate(decodeNumber(v[1])); break;
+        case 'R': obj = new intrinsicRegExp(v[1], v[2]); break;
+        case 'AB': {
+          obj = new intrinsicArrayBuffer(v[1].length);
+          const bytes = new intrinsicUint8Array(obj);
+          for (let i = 0; i < v[1].length; i++) bytes[i] = v[1][i];
+          break;
+        }
+        case 'T': {
+          const buffer = decode(v[2]);
+          obj = new cloneTypedArrayCtors[v[1]](buffer, v[3], v[4]);
+          break;
+        }
+        case 'DV': {
+          const buffer = decode(v[1]);
+          obj = new NativeDataView(buffer, v[2], v[3]);
+          break;
+        }
+        case 'E': {
+          const message = v[2];
+          obj = typeof message === 'string' ? new errorCtors[v[1]](message) : new errorCtors[v[1]]();
+          break;
+        }
+        case 'M': {
+          obj = new NativeMap();
+          memory[index] = obj;
+          for (let i = 0; i < v[1].length; i++) mapSet(obj, decode(v[1][i][0]), decode(v[1][i][1]));
+          return obj;
+        }
+        case 'St': {
+          obj = new NativeSet();
+          memory[index] = obj;
+          for (let i = 0; i < v[1].length; i++) setAdd(obj, decode(v[1][i]));
+          return obj;
+        }
+        case 'A': {
+          obj = new intrinsicArray(v[1]);
+          memory[index] = obj;
+          for (let i = 0; i < v[2].length; i++) defineData(obj, v[2][i][0], decode(v[2][i][1]));
+          return obj;
+        }
+        case 'O': {
+          obj = {};
+          memory[index] = obj;
+          for (let i = 0; i < v[1].length; i++) defineData(obj, v[1][i][0], decode(v[1][i][1]));
+          return obj;
+        }
+        default:
+          throw new DOMException('无法反序列化的消息', 'DataCloneError');
+      }
+      memory[index] = obj;
+      return obj;
+    };
+    return decode(jsonParse(text));
+  }
+
+  function sendMessage(realm, message, targetOrigin, transfer) {
+    let origin = targetOrigin;
+    let list = transfer;
+    // postMessage(message, options)：options.targetOrigin 缺省为 "/"。
+    if (origin === undefined || origin === null || typeof origin === 'object') {
+      const opts = origin;
+      origin = opts !== undefined && opts !== null && opts.targetOrigin !== undefined ? opts.targetOrigin : '/';
+      list = opts !== undefined && opts !== null ? opts.transfer : undefined;
+    }
+    origin = intrinsicString(origin);
+    if (list !== undefined && list !== null && list.length > 0) {
+      // 引擎没有 MessagePort / 可转移对象。
+      throw new DOMException("Failed to execute 'postMessage' on 'Window': 引擎不支持转移列表。", 'DataCloneError');
+    }
+    native.postMessage(realm, serializeMessage(message), origin);
+  }
+
+  class MessageEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const o = init || {};
+      this.data = o.data === undefined ? null : o.data;
+      this.origin = o.origin === undefined ? '' : intrinsicString(o.origin);
+      this.lastEventId = o.lastEventId === undefined ? '' : intrinsicString(o.lastEventId);
+      this.source = o.source === undefined ? null : o.source;
+      this.ports = [];
+    }
+  }
+
+  class ErrorEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const o = init || {};
+      this.message = o.message === undefined ? '' : intrinsicString(o.message);
+      this.filename = o.filename === undefined ? '' : intrinsicString(o.filename);
+      this.lineno = o.lineno === undefined ? 0 : o.lineno >>> 0;
+      this.colno = o.colno === undefined ? 0 : o.colno >>> 0;
+      this.error = o.error;
+    }
+  }
+
+  // ---------- 事件处理器（HTML §8.1.8） ----------
+  //
+  // 每个（目标, 处理器名）一条记录：`raw` 是未编译的 content attribute（属性值与所在元素），`value` 是
+  // IDL 属性设置的值或编译结果。处理器第一次变为非 null 时在监听器表里登记一个监听器，之后位置不变；
+  // 解析器（以及 innerHTML / cloneNode）带来的属性在元素创建时就已存在，第一次派发到该目标时补登记，
+  // 排在该类型全部监听器之前。编译按「内部原始未编译处理器」：函数体先单独按 FunctionBody 校验，作用域链
+  // 从内到外依次是元素、表单所有者、文档、全局；编译失败上报错误并把处理器置为 null。返回值处理：window
+  // 的 onerror 收到 ErrorEvent 且返回 true 时取消，其余处理器返回 false 时取消。
+
+  const GLOBAL_HANDLERS = [
+    'onabort', 'onanimationcancel', 'onanimationend', 'onanimationiteration', 'onanimationstart',
+    'onauxclick', 'onbeforeinput', 'onbeforematch', 'onbeforetoggle', 'onblur', 'oncancel', 'oncanplay',
+    'oncanplaythrough', 'onchange', 'onclick', 'onclose', 'oncommand', 'oncontextlost', 'oncontextmenu',
+    'oncontextrestored', 'oncopy', 'oncuechange', 'oncut', 'ondblclick', 'ondrag', 'ondragend',
+    'ondragenter', 'ondragleave', 'ondragover', 'ondragstart', 'ondrop', 'ondurationchange', 'onemptied',
+    'onended', 'onerror', 'onfocus', 'onformdata', 'ongotpointercapture', 'oninput', 'oninvalid',
+    'onkeydown', 'onkeypress', 'onkeyup', 'onload', 'onloadeddata', 'onloadedmetadata', 'onloadstart',
+    'onlostpointercapture', 'onmousedown', 'onmouseenter', 'onmouseleave', 'onmousemove', 'onmouseout',
+    'onmouseover', 'onmouseup', 'onpaste', 'onpause', 'onplay', 'onplaying', 'onpointercancel',
+    'onpointerdown', 'onpointerenter', 'onpointerleave', 'onpointermove', 'onpointerout', 'onpointerover',
+    'onpointerrawupdate', 'onpointerup', 'onprogress', 'onratechange', 'onreset', 'onresize', 'onscroll',
+    'onscrollend', 'onsecuritypolicyviolation', 'onseeked', 'onseeking', 'onselect', 'onselectionchange',
+    'onselectstart', 'onslotchange', 'onstalled', 'onsubmit', 'onsuspend', 'ontimeupdate', 'ontoggle',
+    'ontransitioncancel', 'ontransitionend', 'ontransitionrun', 'ontransitionstart', 'onvolumechange',
+    'onwaiting', 'onwebkitanimationend', 'onwebkitanimationiteration', 'onwebkitanimationstart',
+    'onwebkittransitionend', 'onwheel',
+  ];
+  const WINDOW_HANDLERS = [
+    'onafterprint', 'onbeforeprint', 'onbeforeunload', 'onhashchange', 'onlanguagechange', 'onmessage',
+    'onmessageerror', 'onoffline', 'ononline', 'onpagehide', 'onpagereveal', 'onpageshow', 'onpageswap',
+    'onpopstate', 'onrejectionhandled', 'onstorage', 'onunhandledrejection', 'onunload',
+  ];
+  // body 元素上这些处理器属于 window（「Window-reflecting body element event handler set」）。
+  const WINDOW_REFLECTING_BODY = ['onblur', 'onerror', 'onfocus', 'onload', 'onresize', 'onscroll'];
+  const DOCUMENT_HANDLERS = ['onreadystatechange', 'onvisibilitychange'];
+
+  // 名称 → 位标记：1 元素，2 window，4 body 元素上转给 window，8 文档。
+  const HANDLER_ELEMENT = 1;
+  const HANDLER_WINDOW = 2;
+  const HANDLER_BODY_WINDOW = 4;
+  const HANDLER_DOCUMENT = 8;
+  const handlerKinds = new NativeMap();
+  function markHandlers(list, bits) {
+    for (let i = 0; i < list.length; i++) {
+      mapSet(handlerKinds, list[i], (mapGet(handlerKinds, list[i]) || 0) | bits);
+    }
+  }
+  markHandlers(GLOBAL_HANDLERS, HANDLER_ELEMENT | HANDLER_WINDOW | HANDLER_DOCUMENT);
+  markHandlers(WINDOW_HANDLERS, HANDLER_WINDOW | HANDLER_BODY_WINDOW);
+  markHandlers(WINDOW_REFLECTING_BODY, HANDLER_BODY_WINDOW);
+  markHandlers(DOCUMENT_HANDLERS, HANDLER_DOCUMENT);
+
+  function handlerKind(name) {
+    return mapGet(handlerKinds, name) || 0;
+  }
+
+  function bodyHandle() {
+    return native.getSpecialNode(documentHandle, 'body');
+  }
+
+  // 元素上的处理器名实际属于哪个目标：body 上转给 window 的属于 window，其余属于元素自身；
+  // 不是元素的处理器名时为 null。
+  function elementHandlerTarget(element, id, name) {
+    const kind = handlerKind(name);
+    if ((kind & HANDLER_BODY_WINDOW) !== 0 && id === bodyHandle()) return windowEvents;
+    return (kind & HANDLER_ELEMENT) !== 0 ? element : null;
+  }
+
+  function targetAccepts(target, name) {
+    const kind = handlerKind(name);
+    if (target === windowEvents) return (kind & HANDLER_WINDOW) !== 0;
+    if (target === documentNode) return (kind & HANDLER_DOCUMENT) !== 0;
+    return (kind & HANDLER_ELEMENT) !== 0;
+  }
+
+  // 目标上处理器名对应的 content attribute：window 读 body 元素，元素读自身，文档没有。
+  function contentAttribute(target, name) {
+    // HTML「获取事件处理器的当前值」：文档禁用脚本时，content attribute 不产生处理器。
+    if (!scriptingEnabled) return null;
+    let element;
+    if (target === windowEvents) {
+      if ((handlerKind(name) & HANDLER_BODY_WINDOW) === 0) return null;
+      element = bodyHandle();
+      if (element < 0) return null;
+    } else {
+      if (target === documentNode) return null;
+      element = weakMapGet(wrapperIds, target);
+      if (element === undefined) return null;
+      if (jsonParse(native.getNodeInfoJson(element)).nodeType !== 1) return null;
+      if (elementHandlerTarget(target, element, name) !== target) return null;
+    }
+    const body = native.getAttr(element, name);
+    return body === null ? null : { __proto__: null, body, element };
+  }
+
+  function handlerRecord(target, name) {
+    let map = mapGet(handlerRecords, target);
+    if (!map) {
+      map = new NativeMap();
+      mapSet(handlerRecords, target, map);
+    }
+    let rec = mapGet(map, name);
+    if (rec === undefined) {
+      rec = { __proto__: null, target, name, raw: null, value: null, attached: false };
+      mapSet(map, name, rec);
+      const raw = contentAttribute(target, name);
+      if (raw !== null) {
+        rec.raw = raw;
+        attachHandler(rec, true);
+      }
+    }
+    return rec;
+  }
+
+  // 把处理器的监听器登记进目标的监听器表（front：属性在元素创建时就已存在，排在最前）。
+  function attachHandler(rec, front) {
+    rec.attached = true;
+    const target = rec.target;
+    const type = stringSlice(rec.name, 2);
+    const entry = {
+      __proto__: null,
+      fn: function (event) {
+        runHandler(rec, event);
+      },
+      capture: false,
+      once: false,
+    };
+    let map = mapGet(listenerMap, target);
+    if (!map) {
+      map = new NativeMap();
+      mapSet(listenerMap, target, map);
+    }
+    const list = mapGet(map, type);
+    if (!list) {
+      const created = newList();
+      listPush(created, entry);
+      mapSet(map, type, created);
+      return;
+    }
+    if (!front) {
+      listPush(list, entry);
+      return;
+    }
+    const merged = newList();
+    listPush(merged, entry);
+    for (let i = 0; i < list.length; i++) listPush(merged, list[i]);
+    mapSet(map, type, merged);
+  }
+
+  function prepareEventHandler(target, type) {
+    if (typeof type !== 'string') return;
+    const name = 'on' + type;
+    if (handlerKind(name) === 0 || !targetAccepts(target, name)) return;
+    if (target !== windowEvents && target !== documentNode && weakMapGet(wrapperIds, target) === undefined) return;
+    handlerRecord(target, name);
+  }
+
+  // setAttribute / removeAttribute 改的是处理器属性时返回它的记录（先登记，再改属性）。
+  function handlerRecordForAttribute(element, id, name) {
+    if (handlerKind(name) === 0) return null;
+    if (jsonParse(native.getNodeInfoJson(id)).nodeType !== 1) return null;
+    const target = elementHandlerTarget(element, id, name);
+    return target === null ? null : handlerRecord(target, name);
+  }
+
+  function setRawHandler(rec, body, element) {
+    if (!scriptingEnabled) {
+      clearHandler(rec);
+      return;
+    }
+    rec.raw = { __proto__: null, body, element };
+    rec.value = null;
+    if (!rec.attached) attachHandler(rec, false);
+  }
+
+  function clearHandler(rec) {
+    rec.raw = null;
+    rec.value = null;
+  }
+
+  function formOwner(id) {
+    let cur = native.getParent(id);
+    while (cur >= 0) {
+      if (native.matches(cur, 'form')) return wrapNode(cur);
+      cur = native.getParent(cur);
+    }
+    return null;
+  }
+
+  // 编译未编译的处理器（HTML「获取事件处理器的当前值」）；失败上报并置为 null。
+  function compileHandler(rec) {
+    const raw = rec.raw;
+    rec.raw = null;
+    const params =
+      rec.name === 'onerror' && rec.target === windowEvents ? 'event, source, lineno, colno, error' : 'event';
+    try {
+      // 属性值必须单独构成合法的 FunctionBody（防止拼进外层包装后越界）。
+      new intrinsicFunction(params, raw.body);
+      const element = wrapNode(raw.element);
+      const form = formOwner(raw.element);
+      const factory = new intrinsicFunction(
+        'with (arguments[0]) with (arguments[1]) with (arguments[2]) return function ' +
+          rec.name + '(' + params + ') {\n' + raw.body + '\n};',
+      );
+      rec.value = factory(documentNode, form === null ? { __proto__: null } : form, element);
+    } catch (err) {
+      rec.value = null;
+      reportError(err);
+    }
+    return rec.value;
+  }
+
+  function currentHandler(rec) {
+    return rec.raw !== null ? compileHandler(rec) : rec.value;
+  }
+
+  function runHandler(rec, event) {
+    const fn = currentHandler(rec);
+    if (fn === null) return;
+    const self = rec.target === windowEvents ? global : rec.target;
+    if (typeof fn !== 'function') {
+      throw new intrinsicTypeError('The provided event handler is not callable.');
+    }
+    if (rec.name === 'onerror' && rec.target === windowEvents && event instanceof ErrorEvent) {
+      const ret = reflectApply(fn, self, [event.message, event.filename, event.lineno, event.colno, event.error]);
+      if (ret === true) event.preventDefault();
+      return;
+    }
+    const ret = reflectApply(fn, self, [event]);
+    if (ret === false) event.preventDefault();
+  }
+
+  // IDL 属性：读取时编译 content attribute；赋值时函数 / 对象原样保存，其它值视为 null。
+  function handlerAccessor(resolveTarget, name) {
+    return {
+      __proto__: null,
+      get() {
+        const target = resolveTarget(this);
+        if (target === null) return null;
+        return currentHandler(handlerRecord(target, name));
+      },
+      set(v) {
+        const target = resolveTarget(this);
+        if (target === null) return;
+        const rec = handlerRecord(target, name);
+        rec.raw = null;
+        rec.value = v !== null && (typeof v === 'object' || typeof v === 'function') ? v : null;
+        if (rec.value !== null && !rec.attached) attachHandler(rec, false);
+      },
+      enumerable: true,
+      configurable: true,
+    };
+  }
+
+  function installEventHandlerAttributes() {
+    const elementProto = HTMLElement.prototype;
+    const documentProto = Document.prototype;
+    const names = newList();
+    mapForEach(handlerKinds, (_kind, name) => listPush(names, name));
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const kind = handlerKind(name);
+      if ((kind & (HANDLER_ELEMENT | HANDLER_BODY_WINDOW)) !== 0) {
+        objectDefineProperty(
+          elementProto,
+          name,
+          handlerAccessor((self) => {
+            const id = thisId(self);
+            if ((kind & HANDLER_BODY_WINDOW) !== 0 && id === bodyHandle()) return windowEvents;
+            return (kind & HANDLER_ELEMENT) !== 0 ? self : null;
+          }, name),
+        );
+      }
+      if ((kind & HANDLER_DOCUMENT) !== 0) {
+        objectDefineProperty(
+          documentProto,
+          name,
+          handlerAccessor((self) => {
+            thisId(self);
+            return documentNode;
+          }, name),
+        );
+      }
+      if ((kind & HANDLER_WINDOW) !== 0) {
+        objectDefineProperty(global, name, handlerAccessor(() => windowEvents, name));
+      }
+    }
+    global.MessageEvent = MessageEvent;
+    global.ErrorEvent = ErrorEvent;
+  }
+
   // 节点交给脚本的唯一入口。句柄只来自原生桥的返回值（不经过任何脚本可改写的内建）；
   // getNodeInfoJson 同时校验句柄（已回收 / 代际不符抛 InvalidStateError）并把节点标为已暴露。
   function wrapNode(id) {
@@ -1143,8 +1963,7 @@ function installDom(global, native, options) {
 
   global.window = global;
   global.self = global;
-  global.top = global;
-  global.parent = global;
+  installFrameTree();
   global.innerWidth = 360;
   global.innerHeight = 640;
   global.pageXOffset = 0;
@@ -1182,6 +2001,7 @@ function installDom(global, native, options) {
 
   const documentNode = wrapNode(documentHandle);
   global.document = documentNode;
+  installEventHandlerAttributes();
 
   global.getComputedStyle = function (el) {
     const raw = jsonParse(native.getComputedStyleJson(idOf(el, 'elt')));
@@ -1680,14 +2500,11 @@ function installDom(global, native, options) {
   defineHidden(nativeDateProto, 'toLocaleTimeString', formatter(localeTime));
   global.Date = FlDate;
 
-  // Math.random 使用固定种子的 mulberry32（种子来自 ScriptConfig::random_seed）。
-  let randomState = intrinsicNumber(options.randomSeed) >>> 0;
+  // Math.random 是虚拟时钟里固定种子的 mulberry32（种子来自 ScriptConfig::random_seed）。序列放在 Rust 侧
+  // 的时钟里，同一页面里共用时钟的同源框架取同一个序列（与参考端 script_clock.mjs 一致）。
+  const nativeRandom = native.random;
   intrinsicMath.random = function random() {
-    randomState = (randomState + 0x6d2b79f5) >>> 0;
-    let t = randomState;
-    t = mathImul(t ^ (t >>> 15), t | 1);
-    t ^= t + mathImul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    return nativeRandom();
   };
 
   // frame 为真时（requestAnimationFrame）回调参数是触发时的 performance.now()；其余按注册时的附加参数调用。
@@ -2451,6 +3268,24 @@ function installDom(global, native, options) {
       }
     },
     reportError,
+    // postMessage 排队的消息到期：在本 realm 里反序列化，向 window 派发 message（失败派发 messageerror）。
+    deliverMessage(sourceRealm, data, origin) {
+      const source = windowFor(sourceRealm);
+      let value;
+      try {
+        value = deserializeMessage(data);
+      } catch (_) {
+        const err = new MessageEvent('messageerror', { origin, source });
+        reflectApply(originalDispatch, windowEvents, [err]);
+        return;
+      }
+      const ev = new MessageEvent('message', { data: value, origin, lastEventId: '', source });
+      reflectApply(originalDispatch, windowEvents, [ev]);
+    },
+    // 宿主取本 realm 的节点对象（其它 realm 的 frameElement）。
+    wrapNode(id) {
+      return wrapNode(id);
+    },
     // 原生桥遇到无效节点句柄（伪造、越界、已回收或代际不符）时经它抛 DOMException。
     invalidNodeError(message) {
       return new DOMException(message, 'InvalidStateError');

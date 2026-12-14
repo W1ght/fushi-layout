@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content">
+<!--
+  原创用例：带变换的子框架。变换作用在整个嵌入内容上，内容盒裁剪随之变换：iframe 自身的旋转、斜切、
+  一般 matrix()、默认 inset 边框（分色）下的旋转；行内（原子行内盒）iframe 的旋转；镜像（scaleX(-1)）
+  与非等比缩放的祖先。子文档里有贴边、越界的色条，用来看裁剪边与镜像方向。
+-->
+<title>MDX entry with turned frames</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 340px; }
+.row { height: 92px; }
+iframe { display: block; width: 120px; height: 50px; margin: 14px 0 0 20px; border: 2px solid #1d4e89; }
+.spin { transform: rotate(8deg); }
+.lean { transform: skewX(-14deg); border-color: #7a4b1e; }
+.mat { transform: matrix(0.94, 0.2, -0.2, 0.94, 10, 0); transform-origin: 0 0; }
+.plain { border: 2px inset; transform: rotate(-5deg); }
+.line iframe { display: inline; width: 70px; height: 30px; margin: 0 6px; transform: rotate(12deg); }
+.flip { transform: scaleX(-1); }
+.wide { transform: scale(1.3, 0.75); transform-origin: 0 0; }
+</style>
+</head>
+<body>
+<div class="row"><iframe class="spin" title="spin" srcdoc="<style>body{margin:0;background:#f3e9d2}.a{height:12px;background:#c1121f}.b{width:60px;height:10px;margin:4px 0 0 30px;background:#2a6f62}.c{width:200px;height:8px;margin-top:4px;background:#1d4e89}</style><div class='a'></div><div class='b'></div><div class='c'></div>"></iframe></div>
+<div class="row"><iframe class="lean" title="lean" srcdoc="<style>body{margin:6px;background:#c9d6e4}div{height:9px;margin-bottom:5px;background:#5a6470}div+div{width:50%;background:#c1121f}</style><div></div><div></div><div></div>"></iframe></div>
+<div class="row"><iframe class="mat" title="mat" srcdoc="<style>body{margin:0;background:#2a6f62}div{width:40px;height:40px;margin:5px;background:#f4ecd8;border-radius:6px}</style><div></div>"></iframe></div>
+<div class="row"><iframe class="plain" title="plain" srcdoc="<style>body{margin:3px;background:#f4ecd8}div{height:14px;background:#7a4b1e}</style><div></div>"></iframe></div>
+<p class="line">Ink<iframe title="inline" srcdoc="<style>body{margin:0;background:#1d4e89}div{width:30px;height:30px;background:#f3e9d2}</style><div></div>"></iframe>well</p>
+<div class="flip"><iframe title="flip" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{margin:0;font-family:var(--fl-font-latin);font-size:14px;background:#f3e9d2}.a{width:30px;height:12px;background:#c1121f}p{margin:2px 4px}</style><div class='a'></div><p>left</p>"></iframe></div>
+<div class="wide"><iframe title="wide" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{margin:4px;font-family:var(--fl-font-latin);font-size:13px;background:#c9d6e4}div{width:160px;height:8px;background:#5a6470}p{margin:2px 0}</style><p>stretched leaf</p><div></div>"></iframe></div>
+</body>
+</html>

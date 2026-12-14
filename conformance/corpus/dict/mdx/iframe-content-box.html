@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/iframes,dict-mdx/box-decoration">
+<!--
+  原创用例：子文档的初始包含块等于 iframe 内容盒。每个子文档用 html / body 高 100% 的描边盒铺满视口，
+  外框的边框宽度、内边距、box-sizing、百分比宽度与行内基线各不相同；子框架的视口随之变化。
+-->
+<title>MDX entry where frame boxes size their documents</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 340px; }
+div.row { margin-bottom: 4px; }
+iframe { vertical-align: top; }
+.a { width: 100px; height: 40px; border-width: 6px; }
+.b { width: 100px; height: 40px; border: 1px solid #1d4e89; padding: 5px 9px; }
+.c { box-sizing: border-box; width: 100px; height: 40px; border: 5px solid #7a4b1e; padding: 3px; }
+.d { width: 45%; height: 30px; border: 0; }
+.e { width: 64px; height: 24px; margin: 0 4px; }
+</style>
+</head>
+<body>
+<div class="row"><iframe class="a" title="a" srcdoc="<style>html,body{margin:0;height:100%}body{box-sizing:border-box;border:3px solid #c1121f;background:#f3e9d2}</style>"></iframe> <iframe class="b" title="b" srcdoc="<style>html,body{margin:0;height:100%}body{box-sizing:border-box;border:3px solid #2a6f62;background:#c9d6e4}</style>"></iframe></div>
+<div class="row"><iframe class="c" title="c" srcdoc="<style>html,body{margin:0;height:100%}body{box-sizing:border-box;border:2px solid #1d4e89}</style>"></iframe> <iframe class="d" title="d" srcdoc="<style>html,body{margin:0;height:100%}body{box-sizing:border-box;border:4px solid #5a6470;background:#f4ecd8}</style>"></iframe></div>
+<p>Pin <iframe class="e" title="e" srcdoc="<style>body{margin:2px;background:#2a6f62}</style>"></iframe> marks the spot.</p>
+</body>
+</html>

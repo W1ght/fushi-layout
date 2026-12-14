@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content">
+<!--
+  原创用例：词条页用 src 嵌入它自己（同一文件；另一个 src 带片段 #note，页内没有这个锚点，不发生片段滚动）。Chromium 只允许一层自引用
+  （同一 URL 忽略片段后，在从父框架到主框架的祖先链里至多出现一次，主文档计入）：主文档里的两个子框架
+  照常加载这一页；子框架里再嵌的同一 URL 在祖先链里已出现两次（子框架自己与主文档），导航被拦下，
+  内容盒保持空白（透出子框架的画布）。
+-->
+<title>MDX entry that quotes itself</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 6px; font-family: var(--fl-font-latin); }
+.hw { margin: 0 0 2px; font-weight: bold; }
+.gloss { margin: 0 0 4px; }
+.mark { width: 48px; height: 6px; margin-bottom: 4px; background: #c1121f; }
+iframe { display: block; width: 300px; height: 110px; margin: 0 0 4px; border: 2px solid #1d4e89; }
+.tail { width: 180px; height: 60px; border-color: #7a4b1e; }
+</style>
+</head>
+<body>
+<p class="hw">loop</p>
+<p class="gloss">A road that bends back to the gate it left by.</p>
+<div class="mark"></div>
+<iframe title="self" src="iframe-content-self.html"></iframe>
+<iframe class="tail" title="tail" src="iframe-content-self.html#note"></iframe>
+</body>
+</html>

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{parse_document, Attribute, ParseOpts, QualName};
 
 /// DOM 节点在 Arena 中的索引。
@@ -57,6 +58,10 @@ pub struct DomTree {
 pub struct ParsedDocument {
     pub dom: DomTree,
     pub(crate) mode: QuirksMode,
+    /// 文档是否启用脚本（HTML「scripting flag」）。禁用时（不带 `allow-scripts` 的沙箱子框架）
+    /// `<noscript>` 的内容按标记解析，`<noscript>` 照常生成盒（Blink `HTMLNoScriptElement::LayoutObjectIsNeeded`）；
+    /// 启用时它的内容是原始文本、不生成盒。
+    pub(crate) scripting: bool,
 }
 
 impl From<DomTree> for ParsedDocument {
@@ -64,6 +69,7 @@ impl From<DomTree> for ParsedDocument {
         Self {
             dom,
             mode: QuirksMode::NoQuirks,
+            scripting: true,
         }
     }
 }
@@ -76,9 +82,22 @@ impl DomTree {
 
     /// 使用 HTML5 树构建器判定的模式，避免从 doctype 字符串再次猜测。
     pub fn parse_document(html: &str) -> ParsedDocument {
+        Self::parse_document_scripting(html, true)
+    }
+
+    /// 同 [`Self::parse_document`]，`scripting` 为假时按「脚本禁用」解析（`<noscript>` 的内容是标记）。
+    pub fn parse_document_scripting(html: &str, scripting: bool) -> ParsedDocument {
         let sink = ArenaSink::new();
-        let parser = parse_document(sink, ParseOpts::default());
-        parser.one(html)
+        let opts = ParseOpts {
+            tree_builder: TreeBuilderOpts {
+                scripting_enabled: scripting,
+                ..TreeBuilderOpts::default()
+            },
+            ..ParseOpts::default()
+        };
+        let mut parsed = parse_document(sink, opts).one(html);
+        parsed.scripting = scripting;
+        parsed
     }
 
     pub fn node(&self, id: NodeId) -> &DomNode {
@@ -259,6 +278,7 @@ impl TreeSink for ArenaSink {
                 document: 0,
             },
             mode: self.mode.get(),
+            scripting: true,
         }
     }
 

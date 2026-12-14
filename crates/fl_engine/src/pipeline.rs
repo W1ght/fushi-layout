@@ -1,8 +1,10 @@
 //! 库与命令行共用渲染入口。绘制时保留这一帧整形用的字体，避免按文件名重新猜测。
 use crate::dom::ParsedDocument;
+use crate::subframe::{frame_source, FrameRequest, FrameSource, Subframe, SubframeDoc};
 use crate::{
+    display_list::DisplayItem,
     dom::DomTree,
-    fonts::FontRegistry,
+    fonts::{FontRegistry, LoadedFont},
     frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
     layout::{layout_scene, LayoutConfig, LayoutOutput},
@@ -10,7 +12,8 @@ use crate::{
     RenderOptions,
 };
 use html5ever::interface::QuirksMode;
-use std::path::Path;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq)]
 pub struct Axes<'a> {
@@ -99,13 +102,69 @@ pub fn render_dom(
 }
 
 /// 从带文档模式的 DOM 渲染，保留 HTML 解析器判定的兼容性规则。
+/// 子框架按 iframe 属性直接读取（不执行脚本）。
 pub fn render_parsed_dom(
     document: ParsedDocument,
     base_dir: &Path,
     opts: &RenderOptions,
     axes: &Axes<'_>,
 ) -> Result<(LayoutOutput, FontRegistry), String> {
-    layout(document, base_dir, opts, axes, RasterMode::Portable).map(|(out, fonts, _)| (out, fonts))
+    layout(
+        document,
+        base_dir,
+        opts,
+        axes,
+        RasterMode::Portable,
+        None,
+        None,
+    )
+    .map(|(out, fonts, _)| (out, fonts))
+}
+
+/// 主文档所在目录（与命令行一致：裸文件名的父目录是空路径，按当前目录解析）。
+fn document_dir(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new("."))
+}
+
+/// 同 [`render_parsed_dom`]，主文档来自本地文件 `path`（基准目录取其所在目录）。子框架按 iframe 属性
+/// 直接读取，自引用判定把主文档的 URL 计入祖先链（Blink `NavigationRequest::IsSelfReferentialURL`：
+/// 从父框架到主框架，忽略片段后同一 URL 至多出现一次），与参考端打开同一文件时一致。
+pub fn render_parsed_file(
+    document: ParsedDocument,
+    path: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+) -> Result<(LayoutOutput, FontRegistry), String> {
+    layout(
+        document,
+        document_dir(path),
+        opts,
+        axes,
+        RasterMode::Portable,
+        None,
+        Some(path),
+    )
+    .map(|(out, fonts, _)| (out, fonts))
+}
+
+/// 同 [`render_parsed_dom`]，子框架文档由调用方给出（按本文档 `<iframe>` 的树序，见 [`SubframeDoc`]）。
+pub fn render_parsed_dom_with_frames(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    frames: &[Option<SubframeDoc>],
+) -> Result<(LayoutOutput, FontRegistry), String> {
+    layout(
+        document,
+        base_dir,
+        opts,
+        axes,
+        RasterMode::Portable,
+        Some(frames),
+        None,
+    )
+    .map(|(out, fonts, _)| (out, fonts))
 }
 
 /// 在同一份 DOM、字体注册表与排版结果上构造可跨端验证的帧。
@@ -125,7 +184,54 @@ pub fn render_parsed_frame(
     opts: &RenderOptions,
     axes: &Axes<'_>,
 ) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
-    render_with_mode(document, base_dir, opts, axes, RasterMode::Portable)
+    render_with_mode(
+        document,
+        base_dir,
+        opts,
+        axes,
+        RasterMode::Portable,
+        None,
+        None,
+    )
+}
+
+/// 同 [`render_parsed_frame`]，子框架文档由调用方给出。
+pub fn render_parsed_frame_with_frames(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    frames: Option<&[Option<SubframeDoc>]>,
+) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
+    render_with_mode(
+        document,
+        base_dir,
+        opts,
+        axes,
+        RasterMode::Portable,
+        frames,
+        None,
+    )
+}
+
+/// 同 [`render_parsed_frame_with_frames`]，主文档来自本地文件 `path`（见 [`render_parsed_file`]）。
+/// `frames` 为 `None` 时子框架按 iframe 属性读取，自引用判定计入主文档。
+pub fn render_parsed_file_frame(
+    document: ParsedDocument,
+    path: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    frames: Option<&[Option<SubframeDoc>]>,
+) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
+    render_with_mode(
+        document,
+        document_dir(path),
+        opts,
+        axes,
+        RasterMode::Portable,
+        frames,
+        Some(path),
+    )
 }
 
 /// Windows 原生对照专用入口。即使编译时启用 Windows Skia，普通帧仍固定用跨端实现。
@@ -136,7 +242,55 @@ pub fn render_parsed_frame_windows(
     opts: &RenderOptions,
     axes: &Axes<'_>,
 ) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
-    render_with_mode(document, base_dir, opts, axes, RasterMode::Windows)
+    render_with_mode(
+        document,
+        base_dir,
+        opts,
+        axes,
+        RasterMode::Windows,
+        None,
+        None,
+    )
+}
+
+/// 同 [`render_parsed_frame_windows`]，子框架文档由调用方给出。
+#[cfg(all(windows, feature = "windows-skia"))]
+pub fn render_parsed_frame_windows_with_frames(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    frames: Option<&[Option<SubframeDoc>]>,
+) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
+    render_with_mode(
+        document,
+        base_dir,
+        opts,
+        axes,
+        RasterMode::Windows,
+        frames,
+        None,
+    )
+}
+
+/// 同 [`render_parsed_file_frame`]，Windows 原生对照专用。
+#[cfg(all(windows, feature = "windows-skia"))]
+pub fn render_parsed_file_frame_windows(
+    document: ParsedDocument,
+    path: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    frames: Option<&[Option<SubframeDoc>]>,
+) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
+    render_with_mode(
+        document,
+        document_dir(path),
+        opts,
+        axes,
+        RasterMode::Windows,
+        frames,
+        Some(path),
+    )
 }
 
 fn render_with_mode(
@@ -145,8 +299,10 @@ fn render_with_mode(
     opts: &RenderOptions,
     axes: &Axes<'_>,
     mode: RasterMode,
+    frames: Option<&[Option<SubframeDoc>]>,
+    document_path: Option<&Path>,
 ) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
-    let (out, fonts, scene) = layout(document, base_dir, opts, axes, mode)?;
+    let (out, fonts, scene) = layout(document, base_dir, opts, axes, mode, frames, document_path)?;
     let frame = scene.frame(
         [opts.viewport_width, opts.viewport_height],
         opts.device_pixel_ratio,
@@ -170,12 +326,37 @@ fn valid_line_height(value: &str) -> bool {
         && n.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.)
 }
 
+/// 本文档里各 `<iframe>` 的子文档从哪里来。
+enum Frames<'a> {
+    /// 按 iframe 属性读取。`ancestors` 是从本文档到顶层、各级本地文件文档的规范化路径
+    /// （srcdoc / 空白 / data 文档的 URL 不可能等于文件 URL，不计入；主文档只在调用方给出文件路径时计入），
+    /// 用于判断自引用。
+    /// `sandbox` 是本文档已生效的沙箱标志（子框架在此基础上取交集继承）。
+    Static {
+        ancestors: Vec<PathBuf>,
+        sandbox: crate::subframe::Sandbox,
+    },
+    /// 脚本协调器给出的子文档（按本文档 `<iframe>` 的树序）。
+    Given(&'a [Option<SubframeDoc>]),
+}
+
+/// 主文档与全部子文档共用的渲染环境。
+struct FrameEnv<'a> {
+    axes: &'a Axes<'a>,
+    raster: RasterMode,
+    hyphenation: HyphenationRegistry,
+    /// 还能加载的子框架数（[`crate::subframe::MAX_FRAMES`]）。
+    frames_left: Cell<usize>,
+}
+
 fn layout(
     document: ParsedDocument,
     base_dir: &Path,
     opts: &RenderOptions,
     axes: &Axes<'_>,
     raster: RasterMode,
+    frames: Option<&[Option<SubframeDoc>]>,
+    document_path: Option<&Path>,
 ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
     if !valid_line_height(&opts.line_height)
         || axes.short_mode().is_none()
@@ -196,34 +377,237 @@ fn layout(
     if opts.matrix_injection != MatrixInjection::Layer && *axes != Axes::default() {
         return Err("非默认书写模式、主题或缩放需要 layer 注入".into());
     }
-    let ParsedDocument { mut dom, mode } = document;
-    let injection = opts.matrix_injection;
-    if let Some(css) = injection.head_style_element(opts.font_size_px, &opts.line_height) {
-        // #22 之前 main 版提取器：`document.head.prepend(<style>)`，DOM 与层叠都按真实元素处理。
-        dom.prepend_style_to_head(&css)
-            .ok_or_else(|| "文档没有 <head>，无法按 style-element 方式注入矩阵样式".to_owned())?;
-    }
-    let adopted = (injection == MatrixInjection::Layer).then(|| AdoptedSheet {
-        css: axes.css(opts.font_size_px, &opts.line_height),
-        predeclared_layer: Some(MatrixInjection::LAYER_NAME),
-    });
-    let mut font_registry = FontRegistry::new();
-    let mut style_engine =
-        load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
-    style_engine.quirks = mode == QuirksMode::Quirks;
-    let styles =
-        style_engine.compute_tree_with_viewport(&dom, opts.viewport_width, opts.viewport_height);
     let hyphenation = match &opts.hyphen_data_dir {
         Some(dir) => HyphenationRegistry::from_dir(dir)?,
         None => HyphenationRegistry::empty(),
     };
-    let cfg = LayoutConfig {
-        case_id: opts.case_id.clone(),
-        variant: axes.id(opts),
-        viewport_width: opts.viewport_width,
-        viewport_height: opts.viewport_height,
-        device_pixel_ratio: opts.device_pixel_ratio,
+    let env = FrameEnv {
+        axes,
+        raster,
+        hyphenation,
+        frames_left: Cell::new(crate::subframe::MAX_FRAMES),
     };
-    let (output, scene) = layout_scene(&dom, &styles, &font_registry, &hyphenation, &cfg, raster)?;
-    Ok((output, font_registry, scene))
+    let frames = match frames {
+        Some(list) => Frames::Given(list),
+        // 主文档来自本地文件时，它的 URL 是祖先链的最后一环（Blink 从父框架一直查到主框架）。
+        None => Frames::Static {
+            ancestors: document_path
+                .map(crate::subframe::normalized)
+                .into_iter()
+                .collect(),
+            sandbox: crate::subframe::Sandbox::NONE,
+        },
+    };
+    env.layout_document(document, base_dir, opts, &frames, FontRegistry::new())
+}
+
+impl FrameEnv<'_> {
+    /// 排版一个文档（主文档或子文档）。子文档在排版到对应 iframe 时递归进入本函数。
+    fn layout_document(
+        &self,
+        document: ParsedDocument,
+        base_dir: &Path,
+        opts: &RenderOptions,
+        frames: &Frames<'_>,
+        mut font_registry: FontRegistry,
+    ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+        let axes = self.axes;
+        let ParsedDocument {
+            mut dom,
+            mode,
+            scripting,
+        } = document;
+        let injection = opts.matrix_injection;
+        if let Some(css) = injection.head_style_element(opts.font_size_px, &opts.line_height) {
+            // #22 之前 main 版提取器：`document.head.prepend(<style>)`，DOM 与层叠都按真实元素处理。
+            dom.prepend_style_to_head(&css).ok_or_else(|| {
+                "文档没有 <head>，无法按 style-element 方式注入矩阵样式".to_owned()
+            })?;
+        }
+        // 参考端的矩阵注入脚本在每个框架的每个新文档里执行，子文档同样带注入层。
+        let adopted = (injection == MatrixInjection::Layer).then(|| AdoptedSheet {
+            css: axes.css(opts.font_size_px, &opts.line_height),
+            predeclared_layer: Some(MatrixInjection::LAYER_NAME),
+        });
+        let mut style_engine =
+            load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
+        style_engine.quirks = mode == QuirksMode::Quirks;
+        style_engine.scripting = scripting;
+        let styles = style_engine.compute_tree_with_viewport(
+            &dom,
+            opts.viewport_width,
+            opts.viewport_height,
+        );
+        let cfg = LayoutConfig {
+            case_id: opts.case_id.clone(),
+            variant: axes.id(opts),
+            viewport_width: opts.viewport_width,
+            viewport_height: opts.viewport_height,
+            device_pixel_ratio: opts.device_pixel_ratio,
+        };
+        let (output, mut scene) = {
+            let registry = &font_registry;
+            let mut embed = |request: FrameRequest<'_>| {
+                self.subframe(request, base_dir, opts, frames, registry)
+            };
+            layout_scene(
+                &dom,
+                &styles,
+                registry,
+                &self.hyphenation,
+                &cfg,
+                self.raster,
+                &mut embed,
+            )?
+        };
+        for (key, font) in std::mem::take(&mut scene.foreign_fonts) {
+            font_registry.adopt(&key, &font);
+        }
+        Ok((output, font_registry, scene))
+    }
+
+    /// 解析并绘制一个 iframe 的子文档；没有可渲染的文档时返回 `None`（内容盒保持透明）。
+    fn subframe(
+        &self,
+        request: FrameRequest<'_>,
+        base_dir: &Path,
+        opts: &RenderOptions,
+        frames: &Frames<'_>,
+        registry: &FontRegistry,
+    ) -> Result<Option<Subframe>, String> {
+        let left = self.frames_left.get();
+        if left == 0 {
+            return Ok(None);
+        }
+        let (html, child_base, srcdoc, scripting, child_frames) = match frames {
+            Frames::Given(list) => {
+                let Some(Some(doc)) = list.get(request.ordinal) else {
+                    return Ok(None);
+                };
+                (
+                    doc.html.clone(),
+                    doc.base_dir.clone(),
+                    doc.srcdoc,
+                    doc.scripting,
+                    Frames::Given(&doc.children),
+                )
+            }
+            Frames::Static { ancestors, sandbox } => {
+                // 沙箱标志随嵌套继承；缺 allow-scripts 的文档按「脚本禁用」解析（noscript 生效）。
+                let sandbox = crate::subframe::Sandbox::parse(request.sandbox).within(*sandbox);
+                let source = frame_source(request.srcdoc, request.src, base_dir);
+                if crate::subframe::lazy_load_deferred(request.loading, &source) {
+                    return Ok(None);
+                }
+                let scripting = sandbox.scripts;
+                match source {
+                    FrameSource::Srcdoc(html) => (
+                        html,
+                        base_dir.to_path_buf(),
+                        true,
+                        scripting,
+                        Frames::Static {
+                            ancestors: ancestors.clone(),
+                            sandbox,
+                        },
+                    ),
+                    FrameSource::Blank => (
+                        String::new(),
+                        base_dir.to_path_buf(),
+                        false,
+                        scripting,
+                        Frames::Static {
+                            ancestors: ancestors.clone(),
+                            sandbox,
+                        },
+                    ),
+                    FrameSource::Data(html) => (
+                        html,
+                        base_dir.to_path_buf(),
+                        false,
+                        scripting,
+                        Frames::Static {
+                            ancestors: ancestors.clone(),
+                            sandbox,
+                        },
+                    ),
+                    FrameSource::File(path) => {
+                        let normalized = crate::subframe::normalized(&path);
+                        if !crate::subframe::recursion_allowed(&normalized, ancestors) {
+                            return Ok(None);
+                        }
+                        let Ok(bytes) = std::fs::read(&path) else {
+                            return Ok(None);
+                        };
+                        let html = String::from_utf8_lossy(
+                            bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes),
+                        )
+                        .into_owned();
+                        let mut chain = Vec::with_capacity(ancestors.len() + 1);
+                        chain.push(normalized);
+                        chain.extend(ancestors.iter().cloned());
+                        (
+                            html,
+                            path.parent().unwrap_or(base_dir).to_path_buf(),
+                            false,
+                            scripting,
+                            Frames::Static {
+                                ancestors: chain,
+                                sandbox,
+                            },
+                        )
+                    }
+                    FrameSource::Unavailable => return Ok(None),
+                }
+            }
+        };
+        self.frames_left.set(left - 1);
+        let mut document = DomTree::parse_document_scripting(&html, scripting);
+        if srcdoc {
+            // HTML 解析算法：iframe srcdoc 文档始终是无怪异模式。
+            document.mode = QuirksMode::NoQuirks;
+        }
+        let [width, height] = request.viewport;
+        let child_opts = RenderOptions {
+            viewport_width: width,
+            viewport_height: height,
+            ..opts.clone()
+        };
+        let (out, fonts, scene) = self.layout_document(
+            document,
+            &child_base,
+            &child_opts,
+            &child_frames,
+            registry.sharing_files(),
+        )?;
+        let frame = scene.frame(request.viewport, opts.device_pixel_ratio, &fonts)?;
+        let faces = frame
+            .fonts
+            .iter()
+            .map(|key| {
+                fonts
+                    .get(&key.family)
+                    .cloned()
+                    .ok_or_else(|| format!("子框架字体未注册 {}", key.family))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // 旧显示列表按族键引用字体，嵌入时同样要换成父文档的键。
+        let legacy = out.display_list.items;
+        let mut legacy_fonts: Vec<(String, LoadedFont)> = Vec::new();
+        for item in &legacy {
+            if let DisplayItem::GlyphRun { font_family, .. } = item {
+                if legacy_fonts.iter().all(|(family, _)| family != font_family) {
+                    if let Some(font) = fonts.get(font_family) {
+                        legacy_fonts.push((font_family.clone(), font.clone()));
+                    }
+                }
+            }
+        }
+        Ok(Some(Subframe {
+            frame,
+            fonts: faces,
+            legacy,
+            legacy_fonts,
+        }))
+    }
 }

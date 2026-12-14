@@ -25,6 +25,10 @@ mod windows_marks;
 // push_shadow 图层的出栈合成。两个绘制端共用同一份整数实现，结果全平台逐字节一致。
 #[path = "drop_shadow.rs"]
 pub mod drop_shadow;
+// 子文档帧按仿射嵌入父帧（平移、缩放、镜像、旋转、斜切），并把子文档的旧显示列表并入。
+#[path = "subframe_paint.rs"]
+mod subframe_paint;
+pub(crate) use subframe_paint::mirror_corners;
 
 // 非实线边框按 Blink BoxBorderPainter 展开：直边的点线、虚线、双线、groove / ridge 落成填充，
 // 圆角与斜接用 fl-display/2 的多边形裁剪、圆角外裁剪和描边命令。
@@ -70,10 +74,18 @@ impl FontKey {
     }
 }
 
+/// 二维仿射 `[a, b, c, d, e, f]`，与 CSS `matrix()` 同序：`x' = a*x + c*y + e`，`y' = b*x + d*y + f`（CSS px）。
+pub type Affine = [f64; 6];
+pub(crate) const AFFINE_IDENTITY: Affine = [1., 0., 0., 1., 0., 0.];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Clip {
     pub rect: Rect,
     pub radii: Radii,
+    /// 裁剪圆角矩形所在的局部坐标到视口坐标的仿射（祖先带旋转、斜切等非轴对齐变换时）。
+    /// 缺省即 `rect` 已在视口坐标；序列化时省略，不带变换的帧与之前逐字节相同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<Affine>,
 }
 
 /// 单个投影。偏移与模糊半径为 CSS px；绘制端按 Blink `BlurRadiusToStdDev`
@@ -199,6 +211,8 @@ pub(crate) struct Scene {
     dpr: f64,
     families: Vec<String>,
     rasters: Vec<(usize, RasterTask)>,
+    /// 子文档帧引用、本文档注册表里没有的字体（帧内键, 字体）。排版结束后由流水线并入注册表。
+    pub(crate) foreign_fonts: Vec<(String, LoadedFont)>,
 }
 /// 分别对齐四条边，避免相邻盒出现缝隙。CSS 盒先对齐到 CSS 像素，
 /// 已经变换的盒保留映射后的精度，装饰线保留独立笔划坐标。
@@ -320,6 +334,7 @@ impl Scene {
                     clip: Some(Clip {
                         rect: band,
                         radii: [[0.; 2]; 4],
+                        transform: None,
                     }),
                 });
                 self.commands.push(Command::Box {
@@ -556,6 +571,7 @@ impl Scene {
                 clip: Some(Clip {
                     rect,
                     radii: [[0.; 2]; 4],
+                    transform: None,
                 }),
             });
         }

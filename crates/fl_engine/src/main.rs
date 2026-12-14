@@ -51,6 +51,7 @@ type FrameBuilder = fn(
     &Path,
     &RenderOptions,
     &pipeline::Axes<'_>,
+    Option<&[Option<fl_engine::subframe::SubframeDoc>]>,
 ) -> Result<
     (
         fl_engine::layout::LayoutOutput,
@@ -62,9 +63,12 @@ type FrameBuilder = fn(
 
 fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
     match name {
-        "tiny-skia" => Ok((pipeline::render_parsed_frame, painter::draw)),
+        "tiny-skia" => Ok((pipeline::render_parsed_file_frame, painter::draw)),
         #[cfg(all(windows, feature = "windows-skia"))]
-        "windows-skia" => Ok((pipeline::render_parsed_frame_windows, skia_painter::draw)),
+        "windows-skia" => Ok((
+            pipeline::render_parsed_file_frame_windows,
+            skia_painter::draw,
+        )),
         #[cfg(not(all(windows, feature = "windows-skia")))]
         "windows-skia" => Err("windows-skia 需要 Windows 和 --features windows-skia 构建".into()),
         _ => Err(format!(
@@ -269,13 +273,17 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     if count_steps {
         return scripted::step_count(&html, path).map(Some);
     }
-    let html = if let Some(n) = step {
-        scripted::snapshot_step(&html, path, n)?
+    // 带脚本时子框架文档来自脚本协调器（脚本执行后的快照）；否则由流水线按 iframe 属性读取。
+    let (html, frames) = if let Some(n) = step {
+        let snap = scripted::snapshot_step(&html, path, n)?;
+        (snap.html, Some(snap.frames))
     } else if scripts {
-        scripted::snapshot(&html, path)?
+        let snap = scripted::snapshot(&html, path)?;
+        (snap.html, Some(snap.frames))
     } else {
-        html
+        (html, None)
     };
+    let frames = frames.as_deref();
     let base = path.parent().unwrap_or(Path::new("."));
     let mut dom = if let Some(count) = restore_anchors {
         parse_host_snapshot(&html, count)?
@@ -286,7 +294,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         host_rows::restore(&mut dom.dom, paths)?;
     }
     let mut output = if png_path.is_some() || frame_path.is_some() {
-        let (output, fonts, frame) = build_frame(dom, base, &opts, &axes)?;
+        // 主文档按文件路径渲染：子框架自引用判定把主文档计入祖先链。
+        let (output, fonts, frame) = build_frame(dom, path, &opts, &axes, frames)?;
         if let Some(path) = frame_path {
             if let Some(dir) = Path::new(path)
                 .parent()
@@ -306,7 +315,12 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         }
         output
     } else {
-        pipeline::render_parsed_dom(dom, base, &opts, &axes)?.0
+        match frames {
+            Some(frames) => {
+                pipeline::render_parsed_dom_with_frames(dom, base, &opts, &axes, frames)?.0
+            }
+            None => pipeline::render_parsed_file(dom, path, &opts, &axes)?.0,
+        }
     };
     if let Some(n) = step.filter(|&n| n > 0) {
         output

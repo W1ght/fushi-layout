@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content">
+<!--
+  原创用例：被 iframe-content-src.html 以 src 嵌入的同目录词条，单独打开也是完整的页面。百分比宽度与
+  弹性换行随视口变化；页内再嵌一个 srcdoc 子框架（嵌套浏览上下文）。
+-->
+<title>MDX sibling entry embedded by src</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 6px; font-family: var(--fl-font-latin); }
+.hw { margin: 0 0 4px; font-weight: bold; }
+.tags { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
+.tags span { width: 46px; height: 10px; background: #1d4e89; }
+.bar { width: 60%; height: 6px; background: #c1121f; margin-bottom: 4px; }
+iframe { width: 90px; height: 24px; border: 1px solid #5a6470; }
+</style>
+</head>
+<body>
+<p class="hw">ember</p>
+<div class="tags"><span></span><span></span><span></span><span></span><span></span></div>
+<div class="bar"></div>
+<iframe title="inner" srcdoc="<style>body{margin:3px;background:#f3e9d2}div{height:8px;background:#2a6f62}</style><div></div>"></iframe>
+</body>
+</html>

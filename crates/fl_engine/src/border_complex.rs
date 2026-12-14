@@ -151,6 +151,7 @@ impl ComplexBorder {
         Clip {
             rect: self.css_rect(rect),
             radii: self.css_radii(radii),
+            transform: None,
         }
     }
 

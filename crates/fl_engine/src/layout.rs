@@ -69,12 +69,9 @@ use crate::text::{
 };
 use text_wrap::BreakProbe;
 
-/// 不参与正文排版的标签集合。
+/// 不参与正文排版的标签集合（`noscript` 另看文档是否启用脚本，见 `init_text_clusters`）。
 fn is_skip_text_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "head" | "script" | "style" | "title" | "template" | "noscript"
-    )
+    matches!(tag, "head" | "script" | "style" | "title" | "template")
 }
 
 /// 视口与矩阵参数。
@@ -244,6 +241,8 @@ struct LayoutContext<'a> {
     // 标记相对内容盒行进起点的偏移与首行基线。外边距折叠或 flex 平移后仍相对同一盒。
     marker_edges: BTreeMap<NodeId, (f64, f64)>,
     vector_images: BTreeMap<NodeId, String>,
+    /// 已排版、绘制好的子框架文档（键为 `<iframe>` 元素）。
+    subframes: BTreeMap<NodeId, crate::subframe::Subframe>,
     rotated: BTreeMap<NodeId, crate::rotated_surface::Surface>,
     split_inlines: BTreeSet<NodeId>,
     /// `inline-block` 原子盒的外边距盒尺寸（行内排版前测得）。
@@ -485,6 +484,7 @@ pub fn layout_document(
         hyphenation,
         cfg,
         crate::frame::RasterMode::Portable,
+        &mut |_| Ok(None),
     )
     .map(|(out, _)| out)
 }
@@ -496,6 +496,9 @@ pub(crate) fn layout_scene(
     hyphenation: &HyphenationRegistry,
     cfg: &LayoutConfig,
     mode: crate::frame::RasterMode,
+    embed: &mut dyn FnMut(
+        crate::subframe::FrameRequest<'_>,
+    ) -> Result<Option<crate::subframe::Subframe>, String>,
 ) -> Result<(LayoutOutput, Scene), String> {
     let root_id = source_dom
         .document_element()
@@ -519,6 +522,7 @@ pub(crate) fn layout_scene(
         paint_boxes: BTreeMap::new(),
         marker_edges: BTreeMap::new(),
         vector_images: BTreeMap::new(),
+        subframes: BTreeMap::new(),
         rotated: BTreeMap::new(),
         split_inlines: BTreeSet::new(),
         atomic_boxes: BTreeMap::new(),
@@ -595,6 +599,8 @@ pub(crate) fn layout_scene(
     // 替换元素的实际内容盒已确定，先把图形放回 CSS 坐标系，再让外层变换作用于整棵子树。
     ctx.vector_images = crate::inline_svg::layout(dom, styles, &mut ctx.box_rects);
     ctx.display_items.snap_line_origins();
+    // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
+    ctx.subframes = ctx.layout_subframes(embed)?;
     ctx.apply_visual_transforms(root_id);
     if root_wm == WritingMode::VerticalRl && doc_width > cfg.viewport_width {
         // 右侧为初始滚动位置。合成时，先求整数 CSS 滚动原点，再把滚动量
@@ -637,9 +643,61 @@ impl<'a> LayoutContext<'a> {
         &self.styles[&id]
     }
 
+    /// 按树序逐个处理 `<iframe>`：Blink `LayoutEmbeddedContent::UpdateGeometry` 把子框架的
+    /// 视口设为内容盒对齐像素后的尺寸（`ToPixelSnappedRect`）。参考端以 CSS 像素排版、再按
+    /// 设备像素比整体放大，像素对齐发生在 CSS 像素网格上（与其它替换元素的内容区相同）。没有盒或内容盒为空的 iframe
+    /// 不绘制子文档，但仍占用树序下标，使下标与脚本侧按 DOM 树序登记的子文档一一对应。
+    fn layout_subframes(
+        &self,
+        embed: &mut dyn FnMut(
+            crate::subframe::FrameRequest<'_>,
+        ) -> Result<Option<crate::subframe::Subframe>, String>,
+    ) -> Result<BTreeMap<NodeId, crate::subframe::Subframe>, String> {
+        let mut out = BTreeMap::new();
+        let mut ordinal = 0;
+        let mut stack = vec![self.dom.document];
+        while let Some(id) = stack.pop() {
+            stack.extend(self.dom.node(id).children.iter().rev().copied());
+            if self.dom.tag_name(id) != Some("iframe") {
+                continue;
+            }
+            let index = ordinal;
+            ordinal += 1;
+            let (Some(style), Some(&rect)) = (self.styles.get(&id), self.box_rects.get(&id)) else {
+                continue;
+            };
+            if style.display == Display::None {
+                continue;
+            }
+            let content = crate::frame::snapped(crate::inline_svg::content_box(rect, style), 1.);
+            if !(content.width > 0. && content.height > 0.) {
+                continue;
+            }
+            let request = crate::subframe::FrameRequest {
+                ordinal: index,
+                srcdoc: self.dom.attr(id, "srcdoc"),
+                src: self.dom.attr(id, "src"),
+                sandbox: self.dom.attr(id, "sandbox"),
+                loading: self.dom.attr(id, "loading"),
+                viewport: [content.width, content.height],
+            };
+            if let Some(frame) = embed(request)? {
+                out.insert(id, frame);
+            }
+        }
+        Ok(out)
+    }
+
     fn init_text_clusters(&mut self, id: NodeId, skip_text: bool) {
         let tag = self.dom.tag_name(id).unwrap_or("");
-        let skip = skip_text || is_skip_text_tag(tag);
+        // 启用脚本的文档里 noscript 的内容是原始文本、不生成盒（层叠后计算值为 display: none）；
+        // 禁用脚本的文档（沙箱子框架）里它是普通元素，内容照常排版。
+        let hidden_noscript = tag == "noscript"
+            && self
+                .styles
+                .get(&id)
+                .is_none_or(|style| style.display == Display::None);
+        let skip = skip_text || is_skip_text_tag(tag) || hidden_noscript;
         let children = self.dom.node(id).children.clone();
         for c in children {
             match &self.dom.node(c).kind {
@@ -1043,6 +1101,17 @@ impl<'a> LayoutContext<'a> {
             (clamp_w(w), clamp_h(h))
         }
     }
+    /// CSS Transforms 1 §2：可变换元素是块级盒与原子行内级盒。非原子行内盒（非替换元素的
+    /// `display: inline`）与 `display: contents` 不受 transform 影响；行内的替换元素
+    /// （img / svg / canvas / iframe）是原子行内盒，照常变换。
+    fn transformable(&self, id: NodeId) -> bool {
+        match self.style(id).display {
+            Display::Contents => false,
+            Display::Inline => crate::images::is_replaced(self.dom.tag_name(id)),
+            _ => true,
+        }
+    }
+
     /// CSS Transforms 1（§4 transform、§5 transform-origin、§6 参照盒、§9.1 2D 变换函数）：布局结束后，
     /// 按后序遍历对可变换元素的可见子树应用 2D 仿射变换
     /// （百分比 `translate` 相对自身 border box、`scale()` 与 `transform-origin`）。
@@ -1057,8 +1126,7 @@ impl<'a> LayoutContext<'a> {
                 self.apply_visual_transforms(c);
             }
         }
-        // CSS Transforms 1 §2：非原子行内盒（`display: inline`）与 `display: contents` 不受 transform 影响。
-        if matches!(display, Display::Inline | Display::Contents) {
+        if !self.transformable(id) {
             return;
         }
         let style = self.style(id).clone();
@@ -3825,6 +3893,7 @@ impl<'a> LayoutContext<'a> {
                     clip: Some(Clip {
                         rect: clip,
                         radii: [[0.; 2]; 4],
+                        transform: None,
                     }),
                 });
                 if color[3] != 0 {
@@ -3975,7 +4044,8 @@ impl<'a> LayoutContext<'a> {
             || style.opacity < 1.
             || style.has_clip_path()
             || !style.color_filters.is_empty()
-            || (!matches!(style.display, Display::Inline)
+            || ((!matches!(style.display, Display::Inline)
+                || crate::images::is_replaced(self.dom.tag_name(id)))
                 && (!style.transforms.is_empty() || self.rotated.contains_key(&id))))
         .then_some(0)
     }
@@ -3993,7 +4063,7 @@ impl<'a> LayoutContext<'a> {
                 crate::style::Position::Fixed | crate::style::Position::Sticky
             )
             || (s.z_index.is_some() && self.paint_level(id).is_some())
-            || (!matches!(s.display, Display::Inline | Display::Contents)
+            || (self.transformable(id)
                 && (!s.transforms.is_empty() || self.rotated.contains_key(&id)))
     }
 
@@ -4059,9 +4129,11 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let filter_start = scene.commands.len();
-        let transformable = !matches!(style.display, Display::Inline | Display::Contents);
+        let transformable = self.transformable(id);
         if let Some(surface) = self.rotated.get(&id) {
-            surface.paint(scene, style);
+            // iframe 作为整体表面：子文档随同一仿射嵌入（见 rotated_surface）。
+            let frame = self.subframes.get(&id).map(|frame| (frame, self.fonts));
+            surface.paint(scene, style, frame);
             crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
             return;
         }
@@ -4150,11 +4222,47 @@ impl<'a> LayoutContext<'a> {
                     clip: Some(Clip {
                         rect: bounds,
                         radii,
+                        transform: None,
                     }),
                 });
                 clipped = true;
             }
             self.paint_marker(id, rect, scene);
+            if let Some(frame) = self.subframes.get(&id) {
+                // 内容盒：边框与内边距都按当前缩放换算；未变换时与排版时一样对齐到 CSS 像素网格。
+                let [pt, pr, pb, pl] = scale.widths(style.padding);
+                let mut content = Rect {
+                    x: inner.x + pl,
+                    y: inner.y + pt,
+                    width: (inner.width - pl - pr).max(0.),
+                    height: (inner.height - pt - pb).max(0.),
+                };
+                if !transformed {
+                    content = crate::frame::snapped(content, 1.);
+                }
+                let radii = crate::style::inset_radii(radii, [t + pt, r + pr, b + pb, l + pl]);
+                // 负缩放（镜像）的祖先变换同样作用在子文档上：子帧绕内容盒中心翻转。内容盒与内圆角
+                // 已是视口里的物理方位，圆角翻回局部方位后交给仿射，裁剪映射时再翻到物理方位。
+                let [fx, fy] = scale.signs();
+                let outer = [
+                    fx,
+                    0.,
+                    0.,
+                    fy,
+                    if fx < 0. {
+                        2. * content.x + content.width
+                    } else {
+                        0.
+                    },
+                    if fy < 0. {
+                        2. * content.y + content.height
+                    } else {
+                        0.
+                    },
+                ];
+                let radii = crate::frame::mirror_corners(radii, [fx < 0., fy < 0.]);
+                scene.embed(frame, content, radii, self.fonts, outer);
+            }
             let image = match self.dom.tag_name(id) {
                 Some("img") => self.dom.attr(id, "src").filter(|v| {
                     v.get(..11)
@@ -4349,6 +4457,7 @@ impl<'a> LayoutContext<'a> {
                             height: (y1 - y0).abs(),
                         },
                         radii: corners,
+                        transform: None,
                     }),
                 });
             }

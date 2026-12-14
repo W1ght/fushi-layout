@@ -4020,8 +4020,9 @@ pub(crate) fn fill_rect(pixmap: &mut tiny_skia::Pixmap, rect: [f32; 4], color: [
 
 /// 裁剪路径的覆盖率：`SkAAClip::setPath`——`ibounds = roundOut(路径包围盒) ∩ 裁剪`，再以
 /// `SkAAClip::Builder::Blitter` 为真实 blitter 调 `SkScan::AntiFillPath(..., forceRLE = true)`。
-/// 非零环绕、坐标为设备坐标，返回 `width × height` 的覆盖率。
-pub(crate) fn clip_coverage(path: &Path, width: u32, height: u32) -> Vec<u8> {
+/// 非零环绕；`transform` 为裁剪时的当前矩阵（`SkPathData::MakeTransform` 映射到设备坐标），
+/// 返回 `width × height` 的覆盖率。
+pub(crate) fn clip_coverage(path: &Path, transform: Transform, width: u32, height: u32) -> Vec<u8> {
     let clip = IRect {
         l: 0,
         t: 0,
@@ -4029,7 +4030,7 @@ pub(crate) fn clip_coverage(path: &Path, width: u32, height: u32) -> Vec<u8> {
         b: i32::try_from(height).unwrap_or(i32::MAX),
     };
     let mut cov = blit::Coverage::new(clip);
-    if let Some(raw) = RawPath::new(path, Transform::identity(), FillType::WINDING) {
+    if let Some(raw) = RawPath::new(path, transform, FillType::WINDING) {
         if let Some(ibounds) = round_out(raw.bounds).intersect(&clip) {
             cov.bounds = ibounds;
             anti_fill_path(&raw, ibounds, &mut cov, true);
@@ -4210,7 +4211,7 @@ mod tests {
         p.conic_to(2., 14., 2., 8., w);
         p.conic_to(2., 2., 8., 2., w);
         p.close();
-        let cov = clip_coverage(&p, 16, 16);
+        let cov = clip_coverage(&p, Transform::identity(), 16, 16);
         assert_eq!(cov[8 * 16 + 8], 255);
         assert_eq!(cov[0], 0);
         for y in 0..16 {

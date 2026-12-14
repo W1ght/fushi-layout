@@ -229,6 +229,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                         dpr,
                         opacity,
                         clip.map(|c| (bounds(&c.rect), c.radii)),
+                        clip.and_then(|c| c.transform),
                     ),
                     Layer::Path(rule, path, antialias) => {
                         layers::composite_path(&mut parent, &surface, dpr, rule, path, antialias)

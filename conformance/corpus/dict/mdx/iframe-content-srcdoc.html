@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/iframes">
+<!--
+  原创用例：srcdoc 子文档在 iframe 内容盒里独立排版与绘制。子文档自己引用锁定字体表（srcdoc 的基准 URL
+  继承父文档），矩阵注入同样作用于子文档（字号、行高、主题背景）。覆盖：带文字的子文档、溢出被内容盒裁剪、
+  子文档透明时透出 iframe 自己的背景与内边距、根背景传播到子画布、vw / vh 以子视口为准；
+  子文档根带 data-fl-flow="neutral" 时随矩阵书写模式竖排（竖排组合里初始滚动位置在右侧）。
+-->
+<title>MDX entry with srcdoc note frames</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 340px; }
+iframe { display: block; margin: 0 0 6px; }
+.note { width: 220px; height: 64px; }
+.spill { width: 180px; height: 50px; border: 4px solid #2a6f62; padding: 6px; background: #f3e9d2; }
+.roots { width: 160px; height: 60px; border: 0; }
+.units { width: 200px; height: 40px; }
+.flow { width: 120px; height: 90px; }
+</style>
+</head>
+<body>
+<p>Usage note in a frame:</p>
+<iframe class="note" title="note" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);margin:6px;color:#2b2b2b}b{color:#8a1c1c}</style><p style='margin:0'><b>lantern</b> (n.) a lamp with a transparent case.</p>"></iframe>
+<iframe class="spill" title="spill" srcdoc="<style>html,body{background:transparent}body{margin:4px}div{width:260px;height:90px;background:#7a4b1e;border-right:10px solid #1d4e89}</style><div></div>"></iframe>
+<iframe class="roots" title="roots" srcdoc="<style>html{background:#c9d6e4}body{margin:10px;height:20px;background:#5a6470}</style>"></iframe>
+<iframe class="units" title="units" srcdoc="<style>body{margin:0;background:#eee}div{width:50vw;height:50vh;background:#c1121f}</style><div></div>"></iframe>
+<iframe class="flow" title="flow" srcdoc="<html data-fl-flow='neutral'><link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);margin:4px}p{margin:0}</style><p>Wick and oil.</p></html>"></iframe>
+</body>
+</html>

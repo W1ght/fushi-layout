@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/scripts">
+<!--
+  原创用例：被 iframe-content-script.html 以 src 嵌入的本地文件子框架（参考端开了文件互访，与主框架同源、
+  共用虚拟时钟）。脚本写出文档创建时的 performance.now() 与虚拟时刻，25 ms 定时器到期后换背景。单独打开也是完整页面。
+-->
+<title>MDX scripted sibling entry</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 4px; font-family: var(--fl-font-latin); font-size: 14px; }
+body.done { background: #c9d6e4; }
+p { margin: 0; }
+</style>
+</head>
+<body>
+<p id="v"></p>
+<script>
+document.getElementById('v').textContent = 'child ' + performance.now() + ' at ' + (Date.now() - 1700000000000);
+setTimeout(function () { document.body.className = 'done'; }, 25);
+</script>
+</body>
+</html>

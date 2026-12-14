@@ -118,6 +118,7 @@ impl Vector {
                 clip: Some(Clip {
                     rect: bounds,
                     radii: [[0.; 2]; 4],
+                    transform: None,
                 }),
             });
             scene.image(uri, rect);
