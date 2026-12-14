@@ -122,7 +122,9 @@ fn each_trigger_confines_descendant_z_index() {
             "<div style='{trigger}'><div style='position:relative;z-index:5;background:#f00;{BOX}'></div></div>\
              <div style='position:relative;z-index:1;background:#00f;{BOX}'></div>"
         ));
-        assert_eq!(order(&frame), [BLUE, RED], "{trigger} 应当建立层叠上下文");
+        // 触发元素自身 z-index 为 auto / 0，作为 0 层（附录 E 第 8 步）整体绘制，z=5 的子项
+        // 被限制在它之内；兄弟 z=1 属于正层级（第 9 步），画在整个上下文之后。
+        assert_eq!(order(&frame), [RED, BLUE], "{trigger} 应当建立层叠上下文");
     }
 }
 
