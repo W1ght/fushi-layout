@@ -31,7 +31,7 @@ use crate::case_map::transform_text_node;
 use crate::display_list::{DisplayItem, DisplayList, PositionedGlyph};
 use crate::dom::{DomTree, NodeId, NodeKind};
 use crate::fonts::{FontMetrics, FontRegistry, LoadedFont};
-use crate::frame::{Clip, Command, PaintRuns, Scene, IDENTITY, SIDEWAYS};
+use crate::frame::{Clip, Command, PaintRuns, Scene, IDENTITY};
 use crate::hyphenation::HyphenationRegistry;
 use crate::ruby::{
     compute_ruby_overhang, horizontal_rt_vertical_span, ruby_expansion_gap, shape_combined_glyphs,
@@ -58,8 +58,8 @@ use crate::style::{
 };
 use crate::text::{
     bidi_visual_runs, capitalize_boundaries, capitalize_cluster, ceil_layout_unit,
-    floor_layout_unit, is_vertical_upright, line_break_opportunities_with_white_space,
-    pick_font_for_cluster, segment_graphemes, shape_run, snap_layout_unit, ShapeOptions,
+    floor_layout_unit, line_break_opportunities_with_white_space, pick_font_for_cluster,
+    segment_graphemes, shape_run, snap_layout_unit, ShapeOptions,
 };
 
 /// 不参与正文排版的标签集合。
@@ -131,6 +131,27 @@ struct InlineItem {
     buf_start: usize,
     buf_end: usize,
     payload: InlinePayload,
+}
+
+/// 收集行内项（含 ruby 基文 / 注音与纵中横内部）引用的文本节点。
+fn collect_item_text_nodes(items: &[InlineItem], out: &mut BTreeSet<NodeId>) {
+    for it in items {
+        match &it.payload {
+            InlinePayload::Text { text_node_id, .. } => {
+                out.insert(*text_node_id);
+            }
+            InlinePayload::RubyColumn {
+                base_items,
+                rt_items,
+                ..
+            } => {
+                collect_item_text_nodes(base_items, out);
+                collect_item_text_nodes(rt_items, out);
+            }
+            InlinePayload::TextCombine { children, .. } => collect_item_text_nodes(children, out),
+            _ => {}
+        }
+    }
 }
 
 /// 断点选定后，同一行内属于相同 DOM 字素簇的片段必须先合并再整形、分配字宽。
@@ -263,6 +284,9 @@ struct LayoutContext<'a> {
     vertical_annotation_space: f64,
     /// 竖排中与 [`Self::horizontal_annotation_end`] 对应的块轴结束侧注解空白。
     vertical_annotation_end: f64,
+    /// 正在排布的竖排列以 alphabetic 为主基线时（`text-orientation: sideways` 或 `sideways-*`），
+    /// 该列 strut 基线的物理 x；侧转文字共用它。central 主基线时为 `None`，各段按自身字体居中。
+    vertical_alphabetic_baseline: Option<f64>,
     /// 即将排版的匿名块之前已有流内兄弟（块排版设置，行内排版开始时取走）。匿名块自身
     /// 没有内边距与边框，此时首行只能借用前一兄弟留下的空白，父盒起始内边距与祖先外边距
     /// 都已被前一兄弟占据。
@@ -516,6 +540,7 @@ pub(crate) fn layout_scene(
         horizontal_annotation_end: 0.0,
         vertical_annotation_space: 0.0,
         vertical_annotation_end: 0.0,
+        vertical_alphabetic_baseline: None,
         anonymous_after_sibling: false,
         text_clusters: BTreeMap::new(),
         display_items: PaintRuns::default(),
@@ -4518,9 +4543,22 @@ impl<'a> LayoutContext<'a> {
                 line_edges.push((origin_x, origin_x));
                 continue;
             }
+            // `unicode-bidi: plaintext`：每段按首个强字符决定本行的基础方向，
+            // text-align 的 start / end 与缩进随之翻转（Blink `LineInfo::BaseDirection`）。
+            let line_style_owned;
+            let container_style =
+                match self.plaintext_line_direction(&items, line.range.start, &container_style) {
+                    Some(dir) if dir != container_style.direction => {
+                        let mut flipped = container_style.clone();
+                        flipped.direction = dir;
+                        line_style_owned = flipped;
+                        &line_style_owned
+                    }
+                    _ => &container_style,
+                };
             let content_left = origin_x;
             let content_right = origin_x + max_width;
-            let indent = line_indent(&container_style, max_width, line_idx == 0);
+            let indent = line_indent(container_style, max_width, line_idx == 0);
             let origin_x = if container_style.direction == Direction::Ltr {
                 origin_x + indent
             } else {
@@ -5460,20 +5498,61 @@ impl<'a> LayoutContext<'a> {
             self.line_annotations(container_id, &lines, &items, true, is_lr, false);
         self.vertical_annotation_end = annot_end;
         let mut extra = 0.0;
-        let column_widths: Vec<f64> = lines
+        // 行盒主基线（Blink `GetFontBaseline`）：central 时原子盒以中线对齐、列宽取最大者；
+        // alphabetic 时原子盒（合成基线）的 under 外边距边坐落在基线上，列宽 = over 伸展 + under 伸展。
+        let alphabetic = crate::writing_modes::font_baseline(&container_style)
+            == crate::writing_modes::FontBaseline::Alphabetic;
+        let strut = (font_metrics.ascent, font_metrics.descent);
+        let column_extents: Vec<(f64, f64)> = lines
             .iter()
             .map(|line| {
-                items[line.range.clone()]
+                let atomics = items[line.range.clone()]
                     .iter()
                     .filter_map(|it| match it.payload {
                         InlinePayload::Atomic { elem_id } => {
                             Some(self.atomic_boxes[&elem_id].margin_width)
                         }
                         _ => None,
-                    })
-                    .fold(line_height, f64::max)
+                    });
+                if alphabetic {
+                    crate::writing_modes::alphabetic_column_extent(
+                        line_height,
+                        strut.0,
+                        strut.1,
+                        atomics,
+                    )
+                } else {
+                    let w = atomics.fold(line_height, f64::max);
+                    (w / 2.0, w / 2.0)
+                }
             })
             .collect();
+        let column_widths: Vec<f64> = column_extents.iter().map(|&(o, u)| o + u).collect();
+        let strut_over = crate::writing_modes::alphabetic_column_extent(
+            line_height,
+            strut.0,
+            strut.1,
+            std::iter::empty::<f64>(),
+        )
+        .0;
+        // `sideways-lr` 的行内方向自下而上：先按自上而下排，最后整体沿 y 轴镜像。
+        let reversed = crate::writing_modes::is_inline_reversed(&container_style);
+        let mirror_sum = 2.0 * content_y + max_height;
+        let mirror_start = self.display_items.len();
+        let mirror_snapshot = if reversed {
+            let mut nodes = BTreeSet::new();
+            collect_item_text_nodes(&items, &mut nodes);
+            nodes
+                .into_iter()
+                .filter_map(|n| {
+                    self.text_clusters
+                        .get(&n)
+                        .map(|tc| (n, tc.rects.iter().map(Vec::len).collect::<Vec<usize>>()))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let natural_w = column_widths.iter().sum::<f64>()
             + annotations.iter().map(|a| a.gap_before).sum::<f64>();
         let total_w = explicit_width.unwrap_or(natural_w);
@@ -5489,7 +5568,15 @@ impl<'a> LayoutContext<'a> {
             } else {
                 total_w - extra
             };
-            let col_x = content_x + col_offset + (width - line_height) * 0.5;
+            let col_x = if !alphabetic {
+                content_x + col_offset + (width - line_height) * 0.5
+            } else if crate::writing_modes::sideways_over_is_right(&container_style) {
+                // over 侧在右：基线 = 列左边 + strut under 伸展，行高盒贴列左边。
+                content_x + col_offset
+            } else {
+                // over 侧在左（sideways-lr）：基线 = 列左边 + 本列 over 伸展。
+                content_x + col_offset + column_extents[col_idx].0 - strut_over
+            };
             let trim_end = trim_trailing_spaces(&items, range.start, range.end);
             let merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
             let col_items = merged.as_ref();
@@ -5536,17 +5623,31 @@ impl<'a> LayoutContext<'a> {
                 left_half_leading,
                 &mut inline_elem_bounds,
             );
-            self.display_items
-                .record_vertical_column(paint_start, col_y);
+            // 自下而上的列在镜像后起点在底边，不按列顶吸附基线。
+            if !reversed {
+                self.display_items
+                    .record_vertical_column(paint_start, col_y);
+            }
         }
 
         for (elem_id, rect) in inline_elem_bounds {
             if elem_id != container_id {
+                let rect = if reversed {
+                    Rect {
+                        y: snap_layout_unit(mirror_sum - (rect.y + rect.height)),
+                        ..rect
+                    }
+                } else {
+                    rect
+                };
                 self.box_rects.insert(elem_id, rect);
             }
         }
 
         self.emit_vertical_space_rects(&items);
+        if reversed {
+            self.mirror_inline_axis(mirror_start, mirror_sum, &mirror_snapshot, &items);
+        }
         natural_w
     }
 
@@ -6434,7 +6535,11 @@ impl<'a> LayoutContext<'a> {
                         *prev_was_space = false;
                     } else if cstyle.display == Display::Ruby {
                         self.collect_ruby_columns(child, vertical, items, buf, prev_was_space);
-                    } else if vertical && cstyle.text_combine_upright == TextCombineUpright::All {
+                    } else if vertical
+                        && cstyle.text_combine_upright == TextCombineUpright::All
+                        && !crate::writing_modes::is_horizontal_typographic(&cstyle)
+                    {
+                        // Blink `LayoutTextCombine::IsSupportedMode`：sideways-* 是横排排版模式，不做纵中横。
                         self.collect_text_combine(child, items, buf, prev_was_space);
                     } else {
                         let before = items.len();
@@ -7679,6 +7784,87 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 按 Blink `InlineItemsBuilder::EnterBlock` / `EnterInline` 把块容器与行内祖先的
+    /// `direction` / `unicode-bidi` 注入为双向控制符后运行 UAX #9。没有任何上下文时与直接对
+    /// 行文本运行等价，走原来的快速路径。
+    fn line_bidi_runs(
+        &self,
+        line_items: &[InlineItem],
+        item_byte_ranges: &[(usize, usize)],
+        line_str: &str,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
+    ) -> Vec<crate::text::VisualBidiRun> {
+        use crate::writing_modes::{block_contexts, inline_contexts, BidiContext};
+        let block = block_contexts(container_id, container_style);
+        let mut any = !block.is_empty();
+        let mut chains: Vec<Vec<BidiContext>> = Vec::with_capacity(line_items.len());
+        for it in line_items {
+            let mut ancestors: Vec<NodeId> = Vec::new();
+            let mut cur = Some(it.owner_elem);
+            while let Some(id) = cur {
+                if id == container_id {
+                    break;
+                }
+                // 只有行内盒（Blink `LayoutInline`）注入控制符；原子盒与块盒不参与。
+                if self
+                    .styles
+                    .get(&id)
+                    .is_some_and(|s| s.display == Display::Inline)
+                {
+                    ancestors.push(id);
+                }
+                cur = self.dom.node(id).parent;
+            }
+            let mut chain = block.clone();
+            for &id in ancestors.iter().rev() {
+                inline_contexts(id, &self.styles[&id], &mut chain);
+            }
+            any |= chain.len() > block.len();
+            chains.push(chain);
+        }
+        if !any {
+            return bidi_visual_runs(line_str, container_style.direction);
+        }
+        let pieces: Vec<((usize, usize), &[BidiContext])> = item_byte_ranges
+            .iter()
+            .copied()
+            .zip(chains.iter().map(Vec::as_slice))
+            .collect();
+        crate::writing_modes::bidi_runs_with_contexts(line_str, &pieces, container_style.direction)
+    }
+
+    /// `unicode-bidi: plaintext` 块容器中一行的基础方向（Blink `LineBreaker::ComputeBaseDirection`）：
+    /// 段落以强制断行（`<br>`、保留的换行）分隔，取段首到段尾首个强字符，没有时为 LTR；
+    /// 首段按 UAX #9 P2 跳过隔离内容。非 plaintext 容器返回 `None`。
+    fn plaintext_line_direction(
+        &self,
+        items: &[InlineItem],
+        line_start: usize,
+        container_style: &ComputedStyle,
+    ) -> Option<Direction> {
+        if container_style.unicode_bidi != crate::writing_modes::UnicodeBidi::Plaintext {
+            return None;
+        }
+        let is_break = |it: &InlineItem| it.is_forced_break() || it.shaped_text.contains('\n');
+        let start = items[..line_start.min(items.len())]
+            .iter()
+            .rposition(is_break)
+            .map_or(0, |i| i + 1);
+        let end = items[start..]
+            .iter()
+            .position(is_break)
+            .map_or(items.len(), |i| start + i);
+        let text: String = items[start..end]
+            .iter()
+            .map(|it| it.shaped_text.as_str())
+            .collect();
+        Some(
+            crate::writing_modes::first_strong_direction(&text, start == 0)
+                .unwrap_or(Direction::Ltr),
+        )
+    }
+
     /// 排布一行（不含注音列）：UAX #9 视觉重排、逐段整形、对齐与两端对齐、原子盒与 `<br>`、
     /// 行尾连字符；每个字素簇的矩形取其所属行内盒主字体的 ascent / descent（Blink 文本片段高度）。
     #[allow(clippy::too_many_arguments)]
@@ -7706,7 +7892,13 @@ impl<'a> LayoutContext<'a> {
         }
 
         // 2. UAX #9 双向视觉重排（只有零长度项，如单独的 `<br>`，时按基础方向成一段）。
-        let mut bidi_runs = bidi_visual_runs(&line_str, container_style.direction);
+        let mut bidi_runs = self.line_bidi_runs(
+            line_items,
+            &item_byte_ranges,
+            &line_str,
+            container_id,
+            container_style,
+        );
         let has_rtl = bidi_runs.iter().any(|run| run.rtl);
         if bidi_runs.is_empty() {
             bidi_runs.push(crate::text::VisualBidiRun {
@@ -8944,6 +9136,22 @@ impl<'a> LayoutContext<'a> {
         let box_w = snap_layout_unit(font_box_width);
         let mut cursor_y = origin_y;
         let mut i: usize = 0;
+        let line_height = self.resolve_line_height(container_style);
+        let over_is_right = crate::writing_modes::sideways_over_is_right(container_style);
+        let alphabetic_baseline = (crate::writing_modes::font_baseline(container_style)
+            == crate::writing_modes::FontBaseline::Alphabetic)
+            .then(|| {
+                let m = self.resolve_font_metrics(container_style);
+                crate::writing_modes::alphabetic_baseline_x(
+                    col_x,
+                    line_height,
+                    m.ascent,
+                    m.descent,
+                    over_is_right,
+                )
+            });
+        let saved_baseline =
+            std::mem::replace(&mut self.vertical_alphabetic_baseline, alphabetic_baseline);
 
         while i < col_items.len() {
             match &col_items[i].payload {
@@ -9007,15 +9215,54 @@ impl<'a> LayoutContext<'a> {
                     let a = self.atomic_boxes[elem_id];
                     let r = self.box_rects[elem_id];
                     let margin = self.style(*elem_id).margin;
-                    // 原子盒在竖排以中央基线对齐，背景覆盖整个行盒而非单一字体盒。
-                    let center = col_x + self.resolve_line_height(container_style) * 0.5;
-                    let desired_x = center - a.margin_width * 0.5 + margin[3];
+                    // central 主基线：原子盒以合成的中央基线（外边距盒中线）对齐，背景覆盖整个行盒。
+                    // alphabetic 主基线：合成基线是外边距盒的 under 边（CSS Inline 3 §4.1），
+                    // 侧转文字的 under 侧在 over 的对侧。
+                    let desired_x = match alphabetic_baseline {
+                        None => col_x + line_height * 0.5 - a.margin_width * 0.5 + margin[3],
+                        Some(baseline) if over_is_right => baseline + margin[3],
+                        Some(baseline) => baseline - a.margin_width + margin[3],
+                    };
                     self.shift_subtree_x(*elem_id, desired_x - r.x);
                     self.shift_subtree_y(*elem_id, cursor_y + margin[0] - r.y);
                     cursor_y += a.margin_height;
                     i += 1;
                 }
                 InlinePayload::ListMarker { .. } => i += 1,
+            }
+        }
+        self.vertical_alphabetic_baseline = saved_baseline;
+    }
+
+    /// `sideways-lr`：行内轴自下而上。整个行内格式化上下文按自上而下排完后，把本次产生的
+    /// 文字与装饰线、字素矩形和原子盒沿 y 轴镜像（`y' = sum − y`），等价于从底边起排；
+    /// 字形的侧转方向随之变为逆时针（见 [`crate::writing_modes::sideways_linear`]）。
+    fn mirror_inline_axis(
+        &mut self,
+        paint_start: usize,
+        sum: f64,
+        before: &[(NodeId, Vec<usize>)],
+        items: &[InlineItem],
+    ) {
+        self.display_items.mirror_y_from(paint_start, sum);
+        for (node, lens) in before {
+            if let Some(tc) = self.text_clusters.get_mut(node) {
+                for (rects, &keep) in tc.rects.iter_mut().zip(lens.iter()) {
+                    for r in rects.iter_mut().skip(keep) {
+                        r.y = snap_layout_unit(sum - (r.y + r.height));
+                    }
+                }
+            }
+        }
+        for it in items {
+            if let InlinePayload::Atomic { elem_id } = it.payload {
+                let Some(r) = self.box_rects.get(&elem_id).copied() else {
+                    continue;
+                };
+                let [mt, _, mb, _] = self.style(elem_id).margin;
+                // 镜像外边距盒所占的槽位，物理外边距保持原侧。
+                let new_y = sum - (r.y - mt) - r.height - mb;
+                self.shift_subtree_y(elem_id, new_y - r.y);
             }
         }
     }
@@ -9127,11 +9374,22 @@ impl<'a> LayoutContext<'a> {
         let mut abs_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(shaped.glyphs.len());
         let mut gy = start;
         let mut previous = None;
+        // 侧转字形上方朝右（顺时针）或朝左（sideways-lr 逆时针）。
+        let over_is_right = crate::writing_modes::sideways_over_is_right(&style);
         let baseline_x = if shape_vert {
             snap_layout_unit(center_x)
+        } else if let Some(x) = self.vertical_alphabetic_baseline {
+            // 列的主基线为 alphabetic：所有侧转文字坐落在 strut 的 alphabetic 基线上。
+            snap_layout_unit(x)
         } else {
+            // central 主基线：侧转文字按自身字体的升降部居中。
             let m = self.resolve_font_metrics(&style);
-            snap_layout_unit(center_x + (m.descent - m.ascent) / 2.0)
+            let half = (m.descent - m.ascent) / 2.0;
+            snap_layout_unit(if over_is_right {
+                center_x + half
+            } else {
+                center_x - half
+            })
         };
         // TrueType 无 VORG 时，竖排原点由墨迹顶端和 vmtx 顶边距合成。
         // rustybuzz 使用默认字重的 glyf 边界，绘制时换成实例化字形的像素上界。
@@ -9171,7 +9429,14 @@ impl<'a> LayoutContext<'a> {
                 glyph_id: g.glyph_id,
                 // 直立字形的横向偏移为半个水平 advance，可能紧邻设备像素相位边界。
                 // 和纵向偏移一样保留整形精度，避免先按盒坐标取整。
-                x: baseline_x + if shape_vert { g.x_offset } else { g.y_offset },
+                x: baseline_x
+                    + if shape_vert {
+                        g.x_offset
+                    } else if over_is_right {
+                        g.y_offset
+                    } else {
+                        -g.y_offset
+                    },
                 // 原点直到乘以 DPR 后才由绘制器落到像素；提前吸附到 1/64px
                 // 会把接近半个物理像素的 vmtx 边距推过舍入边界。
                 y: if shape_vert {
@@ -9190,7 +9455,11 @@ impl<'a> LayoutContext<'a> {
                 self.glyph_transform(
                     &style,
                     &shaped.font_family,
-                    if shape_vert { IDENTITY } else { SIDEWAYS },
+                    if shape_vert {
+                        IDENTITY
+                    } else {
+                        crate::writing_modes::sideways_linear(&style)
+                    },
                 ),
                 DisplayItem::GlyphRun {
                     font_family: shaped.font_family.clone(),
@@ -9508,10 +9777,11 @@ impl<'a> LayoutContext<'a> {
                     .unwrap_or_default()
             };
             let upright = if vertical {
+                // text-orientation 与 sideways-* 决定直立还是侧转（Blink `ComputeFontOrientation`）。
                 it.shaped_text
                     .chars()
                     .find(|c| !c.is_control())
-                    .is_some_and(is_vertical_upright)
+                    .is_some_and(|c| crate::writing_modes::is_upright_in_vertical(style, c))
             } else {
                 false
             };

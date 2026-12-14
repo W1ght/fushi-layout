@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/text-orientation">
+<title>Japanese vertical text with mixed, upright and sideways orientation and their line baselines</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); writing-mode: vertical-rl; height: 18em; }
+p { margin: 0 4px; }
+.up { text-orientation: upright; }
+.side { text-orientation: sideways; }
+</style>
+</head>
+<body>
+<p>雑誌の見出し「Tokyo 2026」は混在のまま縦に流れる。</p>
+<p class="up">型番XR-7とNASAを一字ずつ直立させる。</p>
+<p class="side">英文 The river bends twice の列は横倒しで基線を揃える。</p>
+<p>本文の中で<span class="up">CPU</span>だけを直立させ、<span class="side">GPU</span>は寝かせる。</p>
+</body>
+</html>

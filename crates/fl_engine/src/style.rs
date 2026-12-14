@@ -419,6 +419,13 @@ pub struct ComputedStyle {
     counter_content: Option<String>,
     pub direction: Direction,
     pub writing_mode: WritingMode,
+    /// `writing-mode: sideways-rl / sideways-lr`：块流方向记在 `writing_mode`，此标志表示横排排版模式
+    /// （字形全部侧转、alphabetic 基线；`sideways-lr` 的行内方向自下而上）。
+    pub sideways: bool,
+    /// CSS Writing Modes 4 `text-orientation`（继承）。
+    pub text_orientation: crate::writing_modes::TextOrientation,
+    /// CSS Writing Modes 4 `unicode-bidi`（不继承）。
+    pub unicode_bidi: crate::writing_modes::UnicodeBidi,
     pub font_family: Vec<String>,
     pub font_size: f64,
     pub font_weight: u16,
@@ -537,6 +544,9 @@ impl ComputedStyle {
             counter_content: None,
             direction: Direction::Ltr,
             writing_mode: WritingMode::HorizontalTb,
+            sideways: false,
+            text_orientation: crate::writing_modes::TextOrientation::Mixed,
+            unicode_bidi: crate::writing_modes::UnicodeBidi::Normal,
             font_family: Vec::new(),
             font_size: base_font_size,
             font_weight: 400,
@@ -653,6 +663,9 @@ impl ComputedStyle {
             counter_content: None,
             direction: parent.direction,
             writing_mode: parent.writing_mode,
+            sideways: parent.sideways,
+            text_orientation: parent.text_orientation,
+            unicode_bidi: crate::writing_modes::UnicodeBidi::Normal,
             font_family: parent.font_family.clone(),
             font_size: parent.font_size,
             font_weight: parent.font_weight,
@@ -1142,6 +1155,11 @@ impl StyleEngine {
                 style.direction = Direction::Ltr;
             }
         }
+        // `dir=auto` 与不带 dir 的 `<bdi>` 按 HTML「方向性」算法取内容首个强字符，
+        // 再按 Chromium html.css 设置 `unicode-bidi` 的 UA 初值（会被作者样式覆盖）。
+        if pseudo.is_none() {
+            crate::writing_modes::apply_html_bidi_defaults(dom, id, &mut style);
+        }
 
         // CSS Cascade 5 §6：每条声明独立按 (priority_band, layer_rank, specificity, order, decl_idx) 排序。
         // priority_band：0=UA普通, 1=作者普通, 2=行内普通, 3=作者!important, 4=行内!important, 5=UA!important。
@@ -1287,13 +1305,15 @@ impl StyleEngine {
                 }
                 "writing-mode" => {
                     let resolved = resolve_vars(raw_v, &style.custom_props);
-                    style.writing_mode = match resolved.trim().to_ascii_lowercase().as_str() {
-                        "horizontal-tb" => WritingMode::HorizontalTb,
-                        "vertical-rl" => WritingMode::VerticalRl,
-                        "vertical-lr" => WritingMode::VerticalLr,
-                        "inherit" => parent_style.writing_mode,
-                        _ => style.writing_mode,
-                    };
+                    if let Some((wm, sideways)) =
+                        crate::writing_modes::parse_writing_mode(&resolved)
+                    {
+                        style.writing_mode = wm;
+                        style.sideways = sideways;
+                    } else if resolved.trim().eq_ignore_ascii_case("inherit") {
+                        style.writing_mode = parent_style.writing_mode;
+                        style.sideways = parent_style.sideways;
+                    }
                 }
                 "direction" => {
                     let resolved = resolve_vars(raw_v, &style.custom_props);
@@ -1667,7 +1687,14 @@ fn inline_start_idx(wm: WritingMode, dir: Direction) -> usize {
                 3
             }
         }
-        WritingMode::VerticalRl | WritingMode::VerticalLr => 0,
+        // 竖排行内轴自上而下：rtl 的起点在底边（`sideways-lr` 已由调用方折算成反向）。
+        WritingMode::VerticalRl | WritingMode::VerticalLr => {
+            if dir == Direction::Rtl {
+                2
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -1680,8 +1707,30 @@ fn inline_end_idx(wm: WritingMode, dir: Direction) -> usize {
                 1
             }
         }
-        WritingMode::VerticalRl | WritingMode::VerticalLr => 2,
+        WritingMode::VerticalRl | WritingMode::VerticalLr => {
+            if dir == Direction::Rtl {
+                0
+            } else {
+                2
+            }
+        }
     }
+}
+
+/// 元素自身的行内起点物理边（`sideways-lr` 的行内轴自下而上，见 [`crate::writing_modes::inline_axis_direction`]）。
+fn inline_start_of(style: &ComputedStyle) -> usize {
+    inline_start_idx(
+        style.writing_mode,
+        crate::writing_modes::inline_axis_direction(style),
+    )
+}
+
+/// 元素自身的行内终点物理边。
+fn inline_end_of(style: &ComputedStyle) -> usize {
+    inline_end_idx(
+        style.writing_mode,
+        crate::writing_modes::inline_axis_direction(style),
+    )
 }
 
 /// 把一条已解析 `var()` 的声明应用到计算样式上：按属性类别分派给下面的 `apply_*_declaration`，
@@ -1874,12 +1923,22 @@ fn apply_writing_and_font_declaration(
             }
         }
         "writing-mode" => {
-            style.writing_mode = match val.to_ascii_lowercase().as_str() {
-                "horizontal-tb" => WritingMode::HorizontalTb,
-                "vertical-rl" => WritingMode::VerticalRl,
-                "vertical-lr" => WritingMode::VerticalLr,
-                _ => style.writing_mode,
-            };
+            if let Some((wm, sideways)) = crate::writing_modes::parse_writing_mode(val) {
+                style.writing_mode = wm;
+                style.sideways = sideways;
+            }
+        }
+        "text-orientation" => {
+            if let Some(v) =
+                crate::writing_modes::parse_text_orientation(val, parent.text_orientation)
+            {
+                style.text_orientation = v;
+            }
+        }
+        "unicode-bidi" => {
+            if let Some(v) = crate::writing_modes::parse_unicode_bidi(val, parent.unicode_bidi) {
+                style.unicode_bidi = v;
+            }
         }
         // 默认整形已经按字体表执行 kerning；不支持 none 时不可向 @supports 声称支持。
         "font-kerning" if matches!(val.to_ascii_lowercase().as_str(), "normal" | "auto") => {}
@@ -2416,8 +2475,8 @@ fn apply_margin_padding_declaration(
             let toks = split_top_level_ws(val);
             if let Some(&first) = toks.first() {
                 let second = toks.get(1).copied().unwrap_or(first);
-                let s = inline_start_idx(style.writing_mode, style.direction);
-                let e = inline_end_idx(style.writing_mode, style.direction);
+                let s = inline_start_of(style);
+                let e = inline_end_of(style);
                 apply_margin_side(style, s, first, ctx);
                 apply_margin_side(style, e, second, ctx);
             }
@@ -2431,11 +2490,11 @@ fn apply_margin_padding_declaration(
             apply_margin_side(style, idx, val, ctx);
         }
         "margin-inline-start" => {
-            let idx = inline_start_idx(style.writing_mode, style.direction);
+            let idx = inline_start_of(style);
             apply_margin_side(style, idx, val, ctx);
         }
         "margin-inline-end" => {
-            let idx = inline_end_idx(style.writing_mode, style.direction);
+            let idx = inline_end_of(style);
             apply_margin_side(style, idx, val, ctx);
         }
         "padding" => {
@@ -2486,9 +2545,9 @@ fn apply_margin_padding_declaration(
                     .get(1)
                     .and_then(|t| eval_length_px(t, ctx))
                     .unwrap_or(s_px);
-                style.padding[inline_start_idx(style.writing_mode, style.direction)] =
-                    s_px.max(0.0);
-                style.padding[inline_end_idx(style.writing_mode, style.direction)] = e_px.max(0.0);
+                let (s, e) = (inline_start_of(style), inline_end_of(style));
+                style.padding[s] = s_px.max(0.0);
+                style.padding[e] = e_px.max(0.0);
             }
         }
         "padding-block-start" => {
@@ -2503,12 +2562,14 @@ fn apply_margin_padding_declaration(
         }
         "padding-inline-start" => {
             if let Some(px) = eval_length_px(val, ctx) {
-                style.padding[inline_start_idx(style.writing_mode, style.direction)] = px.max(0.0);
+                let idx = inline_start_of(style);
+                style.padding[idx] = px.max(0.0);
             }
         }
         "padding-inline-end" => {
             if let Some(px) = eval_length_px(val, ctx) {
-                style.padding[inline_end_idx(style.writing_mode, style.direction)] = px.max(0.0);
+                let idx = inline_end_of(style);
+                style.padding[idx] = px.max(0.0);
             }
         }
         _ => return false,
@@ -2526,7 +2587,7 @@ fn border_sides(name: &str, style: &ComputedStyle) -> Option<([usize; 4], usize)
             inline_start_idx(wm, style.direction),
             inline_end_idx(wm, style.direction),
         ),
-        _ if style.direction == Direction::Rtl => (2, 0),
+        _ if crate::writing_modes::inline_axis_direction(style) == Direction::Rtl => (2, 0),
         _ => (0, 2),
     };
     let side = match name {

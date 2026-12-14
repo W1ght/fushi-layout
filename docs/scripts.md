@@ -8,9 +8,9 @@
 |---|---|---|
 | `latin` | en de es fr id it nl pt-BR tr vi | 断行、连字符、越南语叠加声调、土耳其语大小写、两端对齐 |
 | `cyrillic` | ru | 断行、连字符、组合符 |
-| `arabic` | ar | bidi、连写整形、元音符号、两端对齐、阿拉伯-印度数字 |
+| `arabic` | ar | bidi、unicode-bidi 各取值、连写整形、元音符号、两端对齐、阿拉伯-印度数字 |
 | `thai` | th | 字典断词、上下元音与声调叠放 |
-| `japanese` | ja | 横排、竖排、ruby、竖排 ruby、禁则、标点挤压、纵中横、着重号 |
+| `japanese` | ja | 横排、竖排、text-orientation、sideways-rl / sideways-lr、ruby、竖排 ruby、禁则、标点挤压、纵中横、着重号 |
 | `han-simplified` | zh-CN | 横排、竖排、ruby（拼音）、禁则、标点挤压 |
 | `han-traditional` | zh-HK | 横排、竖排、标点居中、ruby（粤拼）、禁则 |
 | `hangul` | ko | 横排、竖排、keep-all、断行 |

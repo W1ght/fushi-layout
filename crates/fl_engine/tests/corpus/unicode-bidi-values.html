@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>direction and every unicode-bidi value on inline boxes, plus bdi, bdo and dir=auto</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-hebrew); width: 24em; }
+p { margin: 4px 0; }
+.embed { direction: rtl; unicode-bidi: embed; }
+.iso { direction: rtl; unicode-bidi: isolate; }
+.ovr { direction: rtl; unicode-bidi: bidi-override; }
+.isoovr { direction: rtl; unicode-bidi: isolate-override; }
+.plain { unicode-bidi: plaintext; }
+.ltriso { direction: ltr; unicode-bidi: isolate; }
+.blockovr { direction: rtl; unicode-bidi: bidi-override; }
+</style>
+</head>
+<body>
+<p>normal: <span dir="ltr" style="unicode-bidi: normal">abc</span> with עברית ומספר 12.</p>
+<p>embed: <span class="embed">abc, def!</span> 34 end.</p>
+<p>isolate: <span class="iso">abc 123</span> 456 end.</p>
+<p>override: <span class="ovr">reversed words</span> end.</p>
+<p>isolate-override: <span class="isoovr">mirror text 12</span> 34 end.</p>
+<p>bdo: <bdo dir="rtl">order flipped</bdo>, then plain.</p>
+<p>plaintext span: <span class="plain">שלום world!</span> tail.</p>
+<p>bdi: user <bdi>אבג</bdi>: 3 posts.</p>
+<p>auto: <span dir="auto">שלום, abc</span> 99.</p>
+<p dir="rtl">כיוון <span class="ltriso">a-b-c 1.2</span> סוף.</p>
+<p class="blockovr">Block override reverses this line.</p>
+</body>
+</html>
