@@ -946,12 +946,15 @@ impl LayoutContext<'_> {
         });
         let vertical = matches!(line.axis, LineAxis::Vertical { .. });
         let rtl = !vertical && style.direction == Direction::Rtl;
-        // 竖排的省略号与正文一样按 UAX #50 决定直立或侧转。
+        // 竖排省略号由 `HarfBuzzShaper::Shape(font, direction)` 整形：全是 Latin-1 的 8 位字符串
+        // 不做分段，方向取 `kKeep`（沿用竖排字体的直立方向，如 `"..."` 与 `'~'`）；
+        // 其余字符串经 `RunSegmenter` 按 UAX #50 决定直立或侧转。
         let upright = vertical
-            && text
-                .chars()
-                .find(|c| !c.is_control())
-                .is_some_and(is_vertical_upright);
+            && (text.chars().all(|c| u32::from(c) <= 0xFF)
+                || text
+                    .chars()
+                    .find(|c| !c.is_control())
+                    .is_some_and(is_vertical_upright));
         let lang = self.dom.effective_lang(line.container_id);
         let run = shape_run(
             &text,
@@ -1297,7 +1300,11 @@ impl LayoutContext<'_> {
             let group = &infos[i..j];
             let any_kept = group.iter().flatten().any(|x| x.3);
             let all_kept = group.iter().flatten().all(|x| x.3);
-            if any_kept && !all_kept {
+            // 强制保留首个字素簇的子项总有截断副本（`TruncateChild` 对首个子项即使保留的
+            // 就是全部文字也照样生成副本）。
+            let has_forced = forced_rect
+                .is_some_and(|(n, c, _)| n == node && group.iter().flatten().any(|x| x.1 == c));
+            if any_kept && (!all_kept || has_forced) {
                 self.overflow
                     .truncated_copy_starts
                     .insert((node, first_cluster));

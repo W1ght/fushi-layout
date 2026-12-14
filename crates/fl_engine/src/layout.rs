@@ -10425,10 +10425,17 @@ impl<'a> LayoutContext<'a> {
                     let r = self.box_rects[elem_id];
                     let margin = self.style(*elem_id).margin;
                     // central 主基线：原子盒以合成的中央基线（外边距盒中线）对齐，背景覆盖整个行盒。
+                    // 行的 central 基线距 over 侧（右）为 over 半行距 + 整数字体高的 central 升部
+                    // （`FontMetrics::IntAscentInternal`：`Height() - Height() / 2`），换算到左侧即
+                    // under 半行距 + `Height() / 2`（整数除法）。
                     // alphabetic 主基线：合成基线是外边距盒的 under 边（CSS Inline 3 §4.1），
                     // 侧转文字的 under 侧在 over 的对侧。
                     let desired_x = match alphabetic_baseline {
-                        None => col_x + line_height * 0.5 - a.margin_width * 0.5 + margin[3],
+                        None => {
+                            col_x + half_leading + (font_box_width / 2.0).floor()
+                                - a.margin_width * 0.5
+                                + margin[3]
+                        }
                         Some(baseline) if over_is_right => baseline + margin[3],
                         Some(baseline) => baseline - a.margin_width + margin[3],
                     };
