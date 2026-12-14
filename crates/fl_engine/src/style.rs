@@ -187,6 +187,16 @@ pub enum WhiteSpace {
     BreakSpaces,
 }
 
+/// CSS Text 4 `text-wrap-style`（继承属性）。`stable` 与 `auto` 一样按贪心断行
+/// （Blink `ShouldWrapLineGreedy`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextWrapStyle {
+    Auto,
+    Balance,
+    Pretty,
+    Stable,
+}
+
 /// CSS Text 3 `hyphens`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hyphens {
@@ -408,6 +418,7 @@ pub struct ComputedStyle {
     pub(crate) marker_ordinal: i32,
     marker_override: bool,
     pub white_space: WhiteSpace,
+    pub text_wrap_style: TextWrapStyle,
     pub(crate) baseline_shift: f64,
     pub(crate) align_middle: bool,
     pub(crate) align_top: bool,
@@ -526,6 +537,7 @@ impl ComputedStyle {
             marker_ordinal: 1,
             marker_override: false,
             white_space: WhiteSpace::Normal,
+            text_wrap_style: TextWrapStyle::Auto,
             baseline_shift: 0.,
             align_middle: false,
             align_top: false,
@@ -642,6 +654,7 @@ impl ComputedStyle {
             marker_ordinal: 1,
             marker_override: false,
             white_space: parent.white_space,
+            text_wrap_style: parent.text_wrap_style,
             baseline_shift: 0.,
             align_middle: false,
             align_top: false,
@@ -2024,6 +2037,51 @@ fn apply_text_declaration(
                 style.white_space = WhiteSpace::Normal;
             }
         }
+        "text-wrap-style" => {
+            let lower = val.to_ascii_lowercase();
+            style.text_wrap_style = match lower.as_str() {
+                "inherit" | "unset" => parent.text_wrap_style,
+                "initial" => TextWrapStyle::Auto,
+                s => parse_text_wrap_style(s).unwrap_or(style.text_wrap_style),
+            };
+        }
+        // CSS Text 4 简写 `text-wrap = <'text-wrap-mode'> || <'text-wrap-style'>`：省略的
+        // 分量取初始值（`wrap` / `auto`）。非法值整条声明作废。
+        "text-wrap" => {
+            let lower = val.to_ascii_lowercase();
+            match lower.as_str() {
+                "inherit" | "unset" => {
+                    style.white_space = parent.white_space;
+                    style.text_wrap_style = parent.text_wrap_style;
+                }
+                "initial" => {
+                    style.white_space = WhiteSpace::Normal;
+                    style.text_wrap_style = TextWrapStyle::Auto;
+                }
+                s => {
+                    let mut mode: Option<bool> = None;
+                    let mut wrap_style: Option<TextWrapStyle> = None;
+                    let mut valid = true;
+                    for token in s.split_ascii_whitespace() {
+                        match (token, parse_text_wrap_style(token)) {
+                            ("wrap", _) if mode.is_none() => mode = Some(true),
+                            ("nowrap", _) if mode.is_none() => mode = Some(false),
+                            (_, Some(v)) if wrap_style.is_none() => wrap_style = Some(v),
+                            _ => valid = false,
+                        }
+                    }
+                    if valid && (mode.is_some() || wrap_style.is_some()) {
+                        // 与 `text-wrap-mode` 同一映射：nowrap 禁止软换行，wrap 恢复默认。
+                        style.white_space = if mode == Some(false) {
+                            WhiteSpace::Nowrap
+                        } else {
+                            WhiteSpace::Normal
+                        };
+                        style.text_wrap_style = wrap_style.unwrap_or(TextWrapStyle::Auto);
+                    }
+                }
+            }
+        }
         "text-align" => {
             if val.eq_ignore_ascii_case("inherit") {
                 style.text_align = parent.text_align;
@@ -3127,6 +3185,17 @@ fn parse_align(val: &str) -> Option<AlignItems> {
         "flex-end" | "end" | "self-end" => Some(AlignItems::FlexEnd),
         "center" => Some(AlignItems::Center),
         "baseline" | "first baseline" => Some(AlignItems::Baseline),
+        _ => None,
+    }
+}
+
+/// 解析 `text-wrap-style` 关键字（Blink `css_properties.json5`：auto / balance / pretty / stable）。
+fn parse_text_wrap_style(val: &str) -> Option<TextWrapStyle> {
+    match val {
+        "auto" => Some(TextWrapStyle::Auto),
+        "balance" => Some(TextWrapStyle::Balance),
+        "pretty" => Some(TextWrapStyle::Pretty),
+        "stable" => Some(TextWrapStyle::Stable),
         _ => None,
     }
 }

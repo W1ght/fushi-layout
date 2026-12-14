@@ -862,6 +862,8 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "text-decoration",
             "letter-word-spacing",
             "text-align-justify",
+            "text-wrap-balance",
+            "text-wrap-pretty",
         ],
     ),
     (
@@ -900,6 +902,8 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "tate-chu-yoko",
             "emphasis-marks",
             "font-fallback",
+            "text-wrap-balance",
+            "text-wrap-pretty",
         ],
     ),
     (
@@ -1017,6 +1021,12 @@ pub fn classify_html(html: &str) -> (String, Vec<String>) {
     }
     if css_has(&css, "text-align", "justify") {
         features.insert("text-align-justify");
+    }
+    if css_has(&css, "text-wrap", "balance") || css_has(&css, "text-wrap-style", "balance") {
+        features.insert("text-wrap-balance");
+    }
+    if css_has(&css, "text-wrap", "pretty") || css_has(&css, "text-wrap-style", "pretty") {
+        features.insert("text-wrap-pretty");
     }
     if has(is_arabic_letter) {
         features.insert("joining");

@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/text-wrap-pretty,japanese/horizontal,japanese/vertical">
+<title>Japanese text-wrap: pretty (short last line, ruby disables scoring, vertical, mixed Latin)</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.p { text-wrap: pretty; }
+.w9 { width: 9em; } .w12 { width: 12em; } .w16 { width: 16em; }
+.just { text-align: justify; }
+.vrl { writing-mode: vertical-rl; }
+.v { height: 10em; margin: 0 0.5em; }
+</style>
+</head>
+<body>
+<p class="p w12">吾輩の家の猫は、朝になると縁側で日向ぼっこをする。</p>
+<p class="p w16">この段落は少し長めで、最後の四行だけが打点の対象になります。前のほうの行は貪欲法のまま残り、最後の行に一語だけが取り残されないように調整される。</p>
+<p class="p w9">短い幅では、動かせる字があまりない。</p>
+<p class="p w12 just">両端揃えの段落でも、最終行に一文字だけ残る形を避けたい。</p>
+<p class="p w12">英字のmixed textと漢字かなが交じる段落の最後の行。</p>
+<p class="p w12">ルビ付きの<ruby>段落<rt>だんらく</rt></ruby>では打点方式は無効になる。</p>
+<p class="p w9">一つ目の段落はここまでだ。<br>二つ目の段落も個別に整えられる。</p>
+<div class="vrl">
+<p class="p v">縦書きの段落でも、最後の列に一字だけ残らないようにする。</p>
+</div>
+</body>
+</html>
