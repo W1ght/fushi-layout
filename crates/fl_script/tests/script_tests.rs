@@ -3612,3 +3612,167 @@ fn form_named_properties_and_handler_scope_chain() {
         .unwrap();
     assert_eq!(scoped, "ember|ext|FORM|b");
 }
+
+/// 表单命名属性有多个候选时返回活的 RadioNodeList（HTML §4.10.3 named getter、§2.7.4
+/// RadioNodeList：继承 NodeList，`value` 读首个选中的单选按钮的值、写入选中值匹配的第一个单选按钮）。
+/// 期望值全部取自 CfT 158（Linux，headless）对同一段脚本的实测输出。
+#[test]
+fn form_named_properties_return_a_live_radio_node_list() {
+    let mut sess = session(
+        "<html><body><form id=\"f\">\
+         <input type=\"radio\" name=\"r\" value=\"a\"><input type=\"radio\" name=\"r\" value=\"b\">\
+         <input type=\"radio\" id=\"r\">\
+         <input type=\"text\" name=\"t\" value=\"t1\"><input type=\"text\" name=\"t\" value=\"t2\">\
+         <img name=\"p\"><img name=\"p\">\
+         <input type=\"checkbox\" name=\"c\" value=\"x\"><input type=\"radio\" name=\"c\" value=\"y\">\
+         </form><input type=\"radio\" name=\"r\" value=\"z\" form=\"f\"></body></html>",
+    );
+    let got = sess
+        .eval_script(
+            r#"const L = [];
+            const log = (k, v) => L.push(k + '=' + (typeof v === 'string' ? JSON.stringify(v) : String(v)));
+            const f = document.getElementById('f');
+            const r = f.r;
+            log('ctor', r.constructor.name); log('tag', Object.prototype.toString.call(r));
+            log('isRNL', r instanceof RadioNodeList); log('isNL', r instanceof NodeList);
+            log('protoChain', Object.getPrototypeOf(RadioNodeList.prototype) === NodeList.prototype);
+            log('same', f.r === f.r);
+            log('len', r.length); log('val0', r.value);
+            log('items', Array.from(r, e => e.value || e.id).join());
+            log('idx0', r[0] === r.item(0)); log('item9', r.item(9)); log('idx9', r[9]);
+            log('keys', Object.keys(r).join()); log('ownNames', Object.getOwnPropertyNames(r).join());
+            log('has1', '1' in r); log('has9', '9' in r);
+            r[1].checked = true; log('val1', r.value);
+            f.querySelector('#r').checked = true; log('valOn', r.value);
+            r.value = 'a'; log('afterSetA', [...r].map(e => e.checked).join());
+            r.value = 'nomatch'; log('afterSetNo', [...r].map(e => e.checked).join());
+            r.value = 'on'; log('afterSetOn', [...r].map(e => e.checked).join());
+            r.value = 'z'; log('afterSetZ', [...r].map(e => e.checked).join());
+            const n = document.createElement('input'); n.type = 'radio'; n.name = 'r'; n.value = 'new'; f.appendChild(n);
+            log('liveAdd', r.length);
+            f.querySelectorAll('[name=r]').forEach((e, i) => { if (i < 3) e.remove(); });
+            document.querySelector('input[value=z]').remove();
+            log('liveRemove', r.length); log('nowGetter', (f.r instanceof RadioNodeList) + '/' + f.r.tagName); log('nowId', f.r && f.r.id);
+            f.querySelector('#r').remove(); log('afterAll', r.length + '/' + Object.prototype.toString.call(f.r));
+            const t = f.t; log('tval', t.value); t.value = 't1'; log('tchk', t[0].value);
+            log('pImg', Object.prototype.toString.call(f.p) + '/' + (f.p && f.p.length));
+            const c = f.c; log('cval', c.value); c.value = 'x'; log('cx', c[0].checked); c[1].checked = true; log('cy', c.value);
+            log('forEach', typeof r.forEach); log('entries', typeof r.entries); log('iter', typeof r[Symbol.iterator]);
+            log('valDesc', Object.getOwnPropertyDescriptor(RadioNodeList.prototype, 'value') ? 'proto' : 'none');
+            try { new RadioNodeList(); log('ctorCall', 'ok'); } catch (e) { log('ctorCall', e.constructor.name); }
+            L.join('\n')"#,
+        )
+        .unwrap();
+    let want = [
+        r#"ctor="RadioNodeList""#,
+        r#"tag="[object RadioNodeList]""#,
+        "isRNL=true",
+        "isNL=true",
+        "protoChain=true",
+        "same=true",
+        "len=4",
+        r#"val0="""#,
+        r#"items="a,b,on,z""#,
+        "idx0=true",
+        "item9=null",
+        "idx9=undefined",
+        r#"keys="0,1,2,3""#,
+        r#"ownNames="0,1,2,3""#,
+        "has1=true",
+        "has9=false",
+        r#"val1="b""#,
+        r#"valOn="b""#,
+        r#"afterSetA="true,false,true,false""#,
+        r#"afterSetNo="true,false,true,false""#,
+        r#"afterSetOn="true,false,true,false""#,
+        r#"afterSetZ="false,false,true,true""#,
+        "liveAdd=5",
+        "liveRemove=1",
+        r#"nowGetter="false/INPUT""#,
+        r#"nowId="r""#,
+        r#"afterAll="0/[object Undefined]""#,
+        r#"tval="""#,
+        r#"tchk="t1""#,
+        r#"pImg="[object RadioNodeList]/2""#,
+        r#"cval="""#,
+        "cx=false",
+        r#"cy="y""#,
+        r#"forEach="function""#,
+        r#"entries="function""#,
+        r#"iter="function""#,
+        r#"valDesc="proto""#,
+        r#"ctorCall="TypeError""#,
+    ];
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
+}
+
+/// HTMLFormElement 的「过去名称映射」（HTML §4.10.3 named getter 第 4 步与「改变表单所有者」）：
+/// 只有一个候选时记下 名字 → 元素，之后找不到候选时返回它；元素的表单所有者一旦改变（含移出再插回
+/// 原表单）就删项。期望值全部取自 CfT 158 实测。
+#[test]
+fn form_past_names_map_follows_form_owner_changes() {
+    let mut sess = session(
+        "<html><body><form id=\"f\"><div id=\"d\"></div><input name=\"single\" value=\"s\">\
+         <input name=\"a\"><input name=\"b\"><input name=\"c\"><input name=\"e\" form=\"f\">\
+         <input name=\"g\"><input name=\"h\"><input name=\"k\" id=\"kk\"></form>\
+         <form id=\"f2\"></form></body></html>",
+    );
+    let got = sess
+        .eval_script(
+            r#"const L = [];
+            const log = (k, v) => L.push(k + '=' + String(v));
+            const f = document.getElementById('f');
+            const s = f.single; s.name = 'renamed';
+            log('pastOld', f.single === s); log('pastIn', 'single' in f); log('renamed', f.renamed === s);
+            s.name = 'again'; log('pastOld2', f.single === s);
+            document.body.appendChild(s); log('afterMove', f.single); log('afterMoveIn', 'single' in f);
+            f.appendChild(s); log('afterBack', f.single);
+            const u = document.createElement('input'); u.name = 'uu'; f.appendChild(u); u.name = 'vv'; log('neverAccessed', f.uu);
+            const a = f.a; a.name = 'a2'; f.appendChild(a); log('moveWithin', f.a === a);
+            const b = f.b; b.name = 'b2'; document.getElementById('d').appendChild(b); log('moveIntoDiv', f.b === b);
+            const c = f.c; c.name = 'c2'; c.setAttribute('form', 'f'); log('formAttrSame', f.c === c);
+            const e = f.e; e.name = 'e2'; e.removeAttribute('form'); log('formAttrRemovedStillInside', f.e === e);
+            const g = f.g; g.name = 'g2'; f.remove(); log('formDetached', f.g === g); document.body.prepend(f); log('formBack', f.g === g);
+            const h = f.h; h.name = 'h2'; h.setAttribute('form', 'f2'); log('toF2', f.h); h.removeAttribute('form'); log('backFromF2', f.h);
+            const k = f.k; k.name = 'k2'; log('byId', f.kk === k); log('pastK', f.k === k);
+            const n = document.createElement('input'); n.name = 'k'; f.appendChild(n); log('newCandidateWins', f.k === n);
+            n.remove(); log('pastAfterCandidateGone', f.k === k);
+            const x1 = document.createElement('input'); x1.name = 'x'; const x2 = document.createElement('input'); x2.name = 'x';
+            f.append(x1, x2);
+            const lst = f.x; x2.remove(); log('singleAfterList', f.x === x1); x1.name = 'y'; log('pastX', f.x === x1);
+            const w = document.createElement('input'); w.name = 'w'; f.appendChild(w); f.w; w.name = 'w2';
+            document.getElementById('d').innerHTML = '<i></i>'; log('innerHTMLElsewhere', f.w === w);
+            const im = document.createElement('input'); im.name = 'im'; f.appendChild(im); f.im; im.type = 'image'; log('typeImage', f.im === im);
+            log('ownNamesHasK', Object.getOwnPropertyNames(f).includes('k'));
+            L.join('\n')"#,
+        )
+        .unwrap();
+    let want = [
+        "pastOld=true",
+        "pastIn=true",
+        "renamed=true",
+        "pastOld2=true",
+        "afterMove=undefined",
+        "afterMoveIn=false",
+        "afterBack=undefined",
+        "neverAccessed=undefined",
+        "moveWithin=false",
+        "moveIntoDiv=false",
+        "formAttrSame=true",
+        "formAttrRemovedStillInside=true",
+        "formDetached=true",
+        "formBack=true",
+        "toF2=undefined",
+        "backFromF2=undefined",
+        "byId=true",
+        "pastK=true",
+        "newCandidateWins=true",
+        "pastAfterCandidateGone=false",
+        "singleAfterList=true",
+        "pastX=true",
+        "innerHTMLElsewhere=true",
+        "typeImage=true",
+        "ownNamesHasK=false",
+    ];
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
+}

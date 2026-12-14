@@ -27,6 +27,9 @@ function installWebApis(api) {
     DOMTokenList, documentNode, windowEvents, reportError, scheduleCallback, setOpen, nowMs,
     // ErrorEvent 只有 dom_shim.js 一份：window.onerror 的五参数调用按它做 instanceof 判定。
     ErrorEvent,
+    devicePixelRatio,
+    // 表单过去名称映射的维护（dom_shim.js）：摘下节点之前、树或属性变更之后各调一次。
+    pastNamesDetaching, pastNamesDetachingChildren, pastNamesRecheck,
   } = api;
 
   // ---------- 捕获内建 ----------
@@ -430,6 +433,8 @@ function installWebApis(api) {
     } catch (err) {
       if (made !== null) retract(made);
       throw err;
+    } finally {
+      pastNamesRecheck();
     }
   };
 
@@ -439,7 +444,11 @@ function installWebApis(api) {
     if (old !== null && registrationCount > 0 && anyInterest(id, 'attributes', name)) {
       queueRecord('attributes', id, name, old, null, null, null, null);
     }
-    return reflectApply(raw.removeAttr, native, [id, name]);
+    try {
+      return reflectApply(raw.removeAttr, native, [id, name]);
+    } finally {
+      pastNamesRecheck();
+    }
   };
 
   // 替换全部子节点（textContent / innerHTML 写入）：一条 childList 记录。被替换的旧子节点先包装
@@ -447,6 +456,7 @@ function installWebApis(api) {
   // 节点：通常就是 id；对 <template> 写 innerHTML 时是它的模板内容（见 setInnerHtml）。
   function replaceAll(rawFn, id, value, target) {
     touch(target);
+    pastNamesDetachingChildren(target);
     let removed = null;
     if (registrationCount > 0 && anyInterest(target, 'childList')) {
       removed = wrapHandles(childHandles(target));
@@ -458,6 +468,7 @@ function installWebApis(api) {
         queueRecord('childList', target, null, null, added, removed, null, null);
       }
     }
+    pastNamesRecheck();
     return r;
   }
 
@@ -497,6 +508,8 @@ function installWebApis(api) {
     // 插入到文档里，或把节点从文档里移走（移动到游离子树）都会改变排版。
     touch(parentId);
     touch(childId);
+    // 插入已有父节点的节点先把它从原处摘下（文档片段只交出子节点，片段自身不在任何表单里）。
+    pastNamesDetaching(childId);
     const prep = prepareInsertion(childId);
     let made = list();
     if (prep.added !== null && prep.added.length > 0 && anyInterest(parentId, 'childList')) {
@@ -511,6 +524,7 @@ function installWebApis(api) {
     }
     if (failed(r)) retract(concatMade(prep.removals, made));
     else if (prep.added !== null) fillSiblings(made, parentId, prep.added);
+    pastNamesRecheck();
     return r;
   }
 
@@ -524,15 +538,19 @@ function installWebApis(api) {
 
   native.removeChild = function removeChild(parentId, childId) {
     touch(parentId);
+    pastNamesDetaching(childId);
     const made = registrationCount > 0 ? queueRemoval(parentId, childId) : list();
     const r = reflectApply(raw.removeChild, native, [parentId, childId]);
     if (failed(r)) retract(made);
+    pastNamesRecheck();
     return r;
   };
 
   native.replaceChild = function replaceChild(parentId, newId, oldId) {
     touch(parentId);
     touch(newId);
+    pastNamesDetaching(oldId);
+    pastNamesDetaching(newId);
     let made = list();
     let prep = { __proto__: null, added: null, removals: list() };
     if (registrationCount > 0) {
@@ -552,6 +570,7 @@ function installWebApis(api) {
     }
     const r = reflectApply(raw.replaceChild, native, [parentId, newId, oldId]);
     if (failed(r)) retract(concatMade(prep.removals, made));
+    pastNamesRecheck();
     return r;
   };
 
@@ -1015,7 +1034,8 @@ function installWebApis(api) {
   for (const name of ['screenX', 'screenY', 'screenLeft', 'screenTop']) {
     defineAccessor(global, name, () => 0, undefined);
   }
-  defineGlobal('devicePixelRatio', 1);
+  // 设备像素比取宿主给出的渲染设备像素比（Chromium：deviceScaleFactor × 页面缩放，参考端不缩放）。
+  defineGlobal('devicePixelRatio', devicePixelRatio);
   function windowScrollTo(x, y) {
     const a = scrollArgs(x, y, arguments.length);
     if (a.left === undefined && a.top === undefined) return;
@@ -2828,6 +2848,13 @@ function installWebApis(api) {
     if (flag) native.setAttr(id, 'checked', '');
     else if (native.hasAttr(id, 'checked')) native.removeAttr(id, 'checked');
   }
+  // 把单选按钮的 checkedness 设为真（HTML §4.10.5.1.18「单选按钮」状态：同组其它单选按钮随之取消）。
+  // RadioNodeList 的 value 写入经这里（dom_shim.js）。
+  function checkRadio(el) {
+    const group = radioGroup(el);
+    for (let i = 0; i < group.length; i++) if (group[i] !== el) setChecked(group[i], false);
+    setChecked(el, true);
+  }
 
   function isActivationEvent(event) {
     return event.type === 'click' && event instanceof MouseEvent;
@@ -4422,5 +4449,6 @@ function installWebApis(api) {
     onAbort,
     epoch: currentEpoch,
     runScrollSteps,
+    checkRadio,
   };
 }

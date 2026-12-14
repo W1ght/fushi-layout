@@ -252,38 +252,29 @@ impl LayoutContext<'_> {
     /// Blink `LayoutBox::ComputeScrollbarsInternal`（含稳定槽），物理上、右、下、左。
     pub(super) fn scrollbar_strut(&self, id: NodeId, style: &ComputedStyle) -> [f64; 4] {
         let mut strut = [0.; 4];
-        // 非原子行内盒不遵从 overflow（`RespectsCSSOverflow`）。
-        if matches!(
-            style.display,
-            crate::style::Display::Inline | crate::style::Display::Contents
-        ) {
+        if !self.respects_scrollbars(id, style) {
             return strut;
         }
-        // 视口定义元素的 overflow 与 scrollbar-gutter 传播给视口，本身不预留。
-        if self.is_viewport_defining(id) {
-            return strut;
-        }
-        let theme = self.overflow.theme;
-        let thickness = theme.thickness(style.overflow_ext.scrollbar_width);
+        let thickness = self
+            .overflow
+            .theme
+            .thickness(style.overflow_ext.scrollbar_width);
         let scrollable =
             |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
         let horizontal = style.writing_mode == WritingMode::HorizontalTb;
         let x = &style.overflow_ext;
-        let gutter = x.scrollbar_gutter_stable && theme != ScrollbarTheme::Overlay;
+        let gutter = x.scrollbar_gutter_stable && self.overflow.theme != ScrollbarTheme::Overlay;
         let left = horizontal && style.direction == Direction::Rtl;
+        let [vertical_bar, horizontal_bar] = self.scrollbar_bars(id, style);
         // 竖向滚动条（右侧，RTL 横排在左侧）。
-        let vertical_bar = if gutter && horizontal && scrollable(style.overflow_y) {
+        let vertical = if gutter && horizontal && scrollable(style.overflow_y) {
             Some(x.scrollbar_gutter_both)
-        } else if theme == ScrollbarTheme::Classic
-            && (style.overflow_y == Overflow::Scroll
-                || (style.overflow_y == Overflow::Auto
-                    && self.overflow.auto_scrollbar.contains(&id)))
-        {
+        } else if vertical_bar > 0. {
             Some(false)
         } else {
             None
         };
-        if let Some(both) = vertical_bar {
+        if let Some(both) = vertical {
             if left || both {
                 strut[3] = thickness;
             }
@@ -297,10 +288,40 @@ impl LayoutContext<'_> {
             if x.scrollbar_gutter_both {
                 strut[0] = thickness;
             }
-        } else if theme == ScrollbarTheme::Classic && style.overflow_x == Overflow::Scroll {
-            strut[2] = thickness;
+        } else if horizontal_bar > 0. {
+            strut[2] = horizontal_bar;
         }
         strut
+    }
+
+    /// 真实存在的滚动条：竖向滚动条宽度与横向滚动条高度（Blink
+    /// `PaintLayerScrollableArea::VerticalScrollbarWidth` / `HorizontalScrollbarHeight`）。
+    /// 只有经典主题才有占位的滚动条；参考端的 `--hide-scrollbars` 与覆盖式主题都为 0，稳定槽
+    /// （`scrollbar-gutter`）不算滚动条。
+    pub(super) fn scrollbar_bars(&self, id: NodeId, style: &ComputedStyle) -> [f64; 2] {
+        if self.overflow.theme != ScrollbarTheme::Classic || !self.respects_scrollbars(id, style) {
+            return [0.; 2];
+        }
+        let thickness = self
+            .overflow
+            .theme
+            .thickness(style.overflow_ext.scrollbar_width);
+        let vertical = style.overflow_y == Overflow::Scroll
+            || (style.overflow_y == Overflow::Auto && self.overflow.auto_scrollbar.contains(&id));
+        let horizontal = style.overflow_x == Overflow::Scroll;
+        [
+            if vertical { thickness } else { 0. },
+            if horizontal { thickness } else { 0. },
+        ]
+    }
+
+    /// 盒子自身能否显示滚动条：非原子行内盒不遵从 overflow（`RespectsCSSOverflow`）；视口定义元素的
+    /// overflow 与 scrollbar-gutter 传播给视口，本身不预留。
+    fn respects_scrollbars(&self, id: NodeId, style: &ComputedStyle) -> bool {
+        !matches!(
+            style.display,
+            crate::style::Display::Inline | crate::style::Display::Contents
+        ) && !self.is_viewport_defining(id)
     }
 
     /// Blink `Document::ViewportDefiningElement`：根元素；根为 visible 时其 body。

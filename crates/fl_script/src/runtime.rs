@@ -245,6 +245,10 @@ pub struct ScriptConfig {
     /// 原生代码，「改一次读一次」的循环每次都要整页重排；到上限后几何读取沿用最近一次布局并记一条
     /// 错误，结果仍然确定（与墙钟无关），墙钟预算也不会耗在反复重排上。
     pub max_sync_layouts: usize,
+    /// 设备像素比（`window.devicePixelRatio`），由宿主按当前渲染的设备像素比传入（对照里是矩阵的
+    /// `device_pixel_ratio`，即参考端 Chromium `Emulation.setDeviceMetricsOverride` 的
+    /// `deviceScaleFactor`）。非有限值或不是正数时按 1。
+    pub device_pixel_ratio: f64,
 }
 
 impl Default for ScriptConfig {
@@ -278,6 +282,7 @@ impl Default for ScriptConfig {
             scripting: true,
             layout_provider: None,
             max_sync_layouts: 64,
+            device_pixel_ratio: 1.0,
         }
     }
 }
@@ -2721,6 +2726,15 @@ fn install_shim<'js>(
     };
     options.set("documentHandle", document as f64)?;
     options.set("scripting", shared.state.borrow().config.scripting)?;
+    let dpr = shared.state.borrow().config.device_pixel_ratio;
+    options.set(
+        "devicePixelRatio",
+        if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        },
+    )?;
     let entry: Object = init.call((ctx.globals(), bridge, options))?;
     let get_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = entry.get(name)?;
@@ -3743,6 +3757,18 @@ mod tests {
             call_time_limit: Duration::from_millis(100),
             ..ScriptConfig::default()
         }
+    }
+
+    /// 产品宿主（词典弹窗、阅读器）按默认值构造会话：墙钟上限必须开着，恶意脚本才占不住宿主。
+    /// 只有对照快照（`fl-engine --scripts`）为了结果只由输入决定而显式关掉它。
+    #[test]
+    fn default_config_enforces_the_wall_clock() {
+        let config = ScriptConfig::default();
+        assert!(config.enforce_call_time_limit);
+        assert_eq!(config.call_time_limit, Duration::from_secs(2));
+        assert!(call_deadline(&config).is_some());
+        let session = ScriptSession::new(EMPTY_DOC, ScriptConfig::default()).unwrap();
+        assert_eq!(session.call_time_limit, Some(Duration::from_secs(2)));
     }
 
     /// 让工作线程按 `how` 卡住；宿主在 100 + 200 ms 后放弃并丢弃它（工作线程不应答，

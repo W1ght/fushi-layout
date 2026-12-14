@@ -212,19 +212,19 @@ fn collect(
         .and_then(|id| inp.geometry.scroll_offsets.get(&id))
         .copied()
         .unwrap_or([0.0, 0.0]);
-    // 滚动容器的取值区间由引擎按滚动原点算好（scroll_offset.rs）：可滚动溢出 = 滚动视口 + 区间
-    // 跨度，与夹取同一口径（含末端内边距、RTL / 竖排向负方向的溢出）。
+    // 滚动容器的取值区间与可滚动溢出尺寸由引擎按滚动原点算好（scroll_offset.rs）：与夹取同一口径
+    // （含末端内边距、RTL / 竖排向负方向的溢出、滚动条与稳定槽）。
     let scroll_range = id
         .and_then(|id| inp.geometry.scroll_ranges.get(&id))
         .copied()
         .filter(|_| has_box);
-    let scroll_size = match scroll_range {
-        Some([rx, ry]) => [padding_w + (rx[1] - rx[0]), padding_h + (ry[1] - ry[0])],
-        None if has_box => [
+    let scroll_size = match id.and_then(|id| inp.geometry.scroll_sizes.get(&id)) {
+        Some(&size) if scroll_range.is_some() => size,
+        _ if has_box && scroll_range.is_none() => [
             padding_w.max(cr - origin_x + scroll_offset[0]),
             padding_h.max(cb - origin_y + scroll_offset[1]),
         ],
-        None => [0.0, 0.0],
+        _ => [0.0, 0.0],
     };
     let fragments = match id.and_then(|id| inp.geometry.fragments.get(&id)) {
         Some(parts) if has_box && parts.len() > 1 => parts

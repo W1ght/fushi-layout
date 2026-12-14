@@ -295,6 +295,45 @@ fn stable_scrollbar_gutter_on_tables_follows_the_hidden_only_rule() {
     assert_eq!(table, [0., 0., 100., 200.]);
     assert_eq!(td, [0., 15., 100., 200.]);
     assert_eq!(tbody, [0., 15., 100., 170.]);
+    // RTL：槽在左侧（行内终点一侧），网格从右边起排、单元格（列宽仍按 200）伸出到左侧槽外 0..200，
+    // 行组 [15, 200]。Blink `UpdateScrollOrigin` 把左侧的槽计入滚动原点，可见尺寸不扣槽，所以
+    // scrollLeft 的取值区间是 [−15, −15]（both-edges 为 [−30, −30]），初始偏移 0 被夹成 −15 / −30，
+    // 内容整体右移：CfT 158 实测 stable 下 td = [15, 0, 200, 10]、tbody = [30, 0, 185, 10]、
+    // scrollLeft = −15；both-edges 下 td = [15, 0, 200, 10]、tbody = [45, 0, 170, 10]、scrollLeft = −30。
+    let rtl = "border-spacing:0;overflow:hidden;width:200px;direction:rtl";
+    let (table, td, tbody) = table_parts(&format!("{rtl};scrollbar-gutter:stable"), block);
+    assert_eq!(table, [0., 0., 200., 10.]);
+    assert_eq!(td, [15., 0., 200., 10.]);
+    assert_eq!(tbody, [30., 0., 185., 10.]);
+    let (table, td, tbody) =
+        table_parts(&format!("{rtl};scrollbar-gutter:stable both-edges"), block);
+    assert_eq!(table, [0., 0., 200., 10.]);
+    assert_eq!(td, [15., 0., 200., 10.]);
+    assert_eq!(tbody, [45., 0., 170., 10.]);
+}
+
+#[test]
+fn rtl_stable_gutter_moves_the_initial_scroll_position() {
+    // CfT 158（--hide-scrollbars）实测的子元素相对容器边框盒的位置：dir=rtl、overflow:hidden、
+    // width:200px、border:5px。stable：内容 190 宽时 scrollLeft = −5，子元素在 x = 20；内容 150 宽
+    // 时没有溢出，scrollLeft = 0，子元素在 55；内容 250 宽时 scrollLeft = −15，子元素在 −30。
+    // both-edges：内容 190 宽时 scrollLeft = −20，子元素在 20。LTR both-edges 不动（20）。
+    let b = body(concat!(
+        "<div dir=rtl style='overflow:hidden;scrollbar-gutter:stable;width:200px;border:5px solid'><div style='width:190px;height:10px'></div></div>",
+        "<div dir=rtl style='overflow:hidden;scrollbar-gutter:stable;width:200px;border:5px solid'><div style='width:150px;height:10px'></div></div>",
+        "<div dir=rtl style='overflow:hidden;scrollbar-gutter:stable;width:200px;border:5px solid'><div style='width:250px;height:10px'></div></div>",
+        "<div dir=rtl style='overflow:hidden;scrollbar-gutter:stable both-edges;width:200px;border:5px solid'><div style='width:190px;height:10px'></div></div>",
+        "<div dir=ltr style='overflow:hidden;scrollbar-gutter:stable both-edges;width:200px;border:5px solid'><div style='width:250px;height:10px'></div></div>",
+    ));
+    for (i, x) in [20., 55., -30., 20., 20.].into_iter().enumerate() {
+        let c = &b.children[i];
+        let k = &c.children[0];
+        assert_eq!(
+            [k.rect.x - c.rect.x, k.rect.y - c.rect.y],
+            [x, 5.],
+            "第 {i} 个容器"
+        );
+    }
 }
 
 #[test]
