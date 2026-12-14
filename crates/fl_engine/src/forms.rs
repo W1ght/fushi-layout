@@ -13,26 +13,51 @@
 //! 真实子节点移入不显示的容器：导出仍按源 DOM 输出它们（矩形为空，与 Chromium 的
 //! 影子树一致），绘制则只看到影子内容。
 use super::{
-    button, ComputedStyle, Direction, Display, DomTree, LengthOrAuto, LineHeight, NodeId,
-    NodeKind, OverflowWrap, WhiteSpace,
+    button, ComputedStyle, Direction, Display, DomTree, LengthOrAuto, LineHeight, NodeId, NodeKind,
+    OverflowWrap, WhiteSpace,
 };
 use crate::dom::DomNode;
-use rustybuzz::ttf_parser;
 use crate::fonts::{FontMetrics, FontRegistry};
 use crate::fragments::Rect;
 use crate::frame::{Clip, Command, Scene};
+use rustybuzz::ttf_parser;
 use std::collections::BTreeMap;
 
-/// 控件种类。列表框（`multiple` 或 `size > 1` 的 select）、日期 / 颜色 / 文件 / 图片输入
-/// 的影子结构与这里不同，尚未建模，按普通元素处理。
+#[path = "forms_listbox.rs"]
+mod listbox;
+#[path = "forms_temporal.rs"]
+pub(crate) mod temporal;
+#[path = "forms_widgets.rs"]
+mod widgets;
+
+pub(super) use listbox::item_declarations as listbox_item_declarations;
+
+/// 控件种类。图片输入（`type=image`）按替换元素另行处理，不在这里建模。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// 单行文本框（text / search / email / url / tel / number 及未知类型）。
+    /// 单行文本框（text / search / email / url / tel 及未知类型）。
     Text,
+    /// `type=number`：文本框外加装饰容器与上下调节按钮（`TextFieldInputType::CreateShadowSubtree`）。
+    Number,
     Password,
     TextArea,
     /// 下拉菜单式 select（`HTMLSelectElement::UsesMenuList`）。
     Select,
+    /// 列表框式 select（`multiple` 或 `size > 1`，`ListBoxSelectType`），见 `forms_listbox.rs`。
+    ListBox,
+    /// 多字段日期 / 时间输入（`MultipleFieldsTemporalInputTypeView`），见 `forms_temporal.rs`。
+    Temporal(temporal::Type),
+    /// `type=color`：方形按钮外观加色块（`ColorInputType`），见 `forms_widgets.rs`。
+    Color,
+    /// `type=file`：上传按钮加状态文字（`FileInputType`），见 `forms_widgets.rs`。
+    File,
+    /// 影子元素 `::-webkit-calendar-picker-indicator`（只出现在排版副本里）。
+    PickerIndicator(temporal::Type),
+    /// 影子元素 `::-webkit-inner-spin-button`；`true` 表示宿主处于可见状态（聚焦且可编辑）。
+    SpinButton(bool),
+    /// 影子元素 `::-webkit-datetime-edit`：宽度由各字段的最大宽度合成
+    /// （`DateTimeEditElement::CustomStyleForLayoutObject`）。
+    DateTimeEdit,
     /// `input type=button | submit | reset`，外观与 `<button>` 共用 `button::Button`。
     InputButton,
     Checkbox,
@@ -51,7 +76,11 @@ impl Kind {
             "meter" => Some(Self::Meter),
             "select" => {
                 let size = dom.attr(id, "size").and_then(non_negative).unwrap_or(0);
-                (dom.attr(id, "multiple").is_none() && size <= 1).then_some(Self::Select)
+                Some(if dom.attr(id, "multiple").is_none() && size <= 1 {
+                    Self::Select
+                } else {
+                    Self::ListBox
+                })
             }
             "input" => {
                 let ty = dom
@@ -65,9 +94,14 @@ impl Kind {
                     "hidden" => Self::Hidden,
                     "password" => Self::Password,
                     "button" | "submit" | "reset" => Self::InputButton,
-                    "date" | "datetime-local" | "month" | "week" | "time" | "color" | "file"
-                    | "image" => return None,
-                    _ => Self::Text,
+                    "number" => Self::Number,
+                    "color" => Self::Color,
+                    "file" => Self::File,
+                    "image" => return None,
+                    other => match temporal::Type::parse(other) {
+                        Some(t) => Self::Temporal(t),
+                        None => Self::Text,
+                    },
                 })
             }
             _ => None,
@@ -77,15 +111,31 @@ impl Kind {
     /// 内容由 UA 影子树提供，真实子节点（progress / meter 的后备内容、textarea 的
     /// 默认值文本、select 的 option）不参与排版。
     fn has_shadow(self) -> bool {
-        !matches!(self, Self::Checkbox | Self::Radio | Self::Range | Self::Hidden)
+        !matches!(
+            self,
+            Self::Checkbox
+                | Self::Radio
+                | Self::Range
+                | Self::Hidden
+                | Self::PickerIndicator(_)
+                | Self::SpinButton(_)
+                | Self::DateTimeEdit
+        )
+    }
+
+    /// 单行文本框一族（共用内部编辑区、行高锁定与文本框外观）。
+    pub(crate) fn text_like(self) -> bool {
+        matches!(self, Self::Text | Self::Number | Self::Password)
     }
 
     /// 带内部文字行（`-internal-align-content-block: center` 或 select 的 flex 居中）。
     fn centers_content(self) -> bool {
-        matches!(
-            self,
-            Self::Text | Self::Password | Self::Select | Self::InputButton | Self::Range
-        )
+        // html.css：除 file / image / checkbox / radio 外的 input 都带 `-internal-align-content-block: center`。
+        self.text_like()
+            || matches!(
+                self,
+                Self::Select | Self::InputButton | Self::Range | Self::Temporal(_) | Self::Color
+            )
     }
 }
 
@@ -157,6 +207,9 @@ pub(crate) struct Control {
     dark: bool,
     disabled: bool,
     checked: bool,
+    /// 宿主同时匹配 `:focus` 与 `:read-write`（自动聚焦、未禁用、非只读）。
+    /// 决定 number 调节按钮的 `opacity`（html.css `input:enabled:read-write:-webkit-any(:focus,:hover)`）。
+    active: bool,
     /// range 的值位置、progress 的进度（负数为不确定态）、meter 的比例，均在 0..=1。
     position: f64,
     region: Region,
@@ -165,6 +218,20 @@ pub(crate) struct Control {
 impl Control {
     pub(crate) fn themed(self) -> bool {
         self.themed
+    }
+
+    /// 影子树里的部件（日期编辑区、日历图标、调节按钮）：沿用宿主的配色与禁用状态，
+    /// 外观由各自的绘制规则负责，不走 CSS 背景与边框的主题接手。
+    fn shadow(self, kind: Kind) -> Self {
+        Self {
+            kind,
+            appearance: true,
+            themed: false,
+            checked: false,
+            position: 0.,
+            region: Region::Optimum,
+            ..self
+        }
     }
 }
 
@@ -181,7 +248,12 @@ fn styled<'a>(kind: Kind, author: impl Iterator<Item = (&'a str, &'a str)>) -> (
             "box-shadow"
                 if matches!(
                     kind,
-                    Kind::Text | Kind::Password | Kind::TextArea | Kind::Select
+                    Kind::Text
+                        | Kind::Number
+                        | Kind::Password
+                        | Kind::TextArea
+                        | Kind::Select
+                        | Kind::Temporal(_)
                 ) =>
             {
                 styled = true
@@ -211,7 +283,7 @@ pub(super) fn ua_declarations(
     let mut out: Vec<(bool, &'static str, &'static str)> = Vec::new();
     let mut push = |key: &'static str, value: &'static str| out.push((false, key, value));
     match kind {
-        Kind::Text | Kind::Password => {
+        Kind::Text | Kind::Number | Kind::Password | Kind::Temporal(_) => {
             push("padding", "1px 2px");
             push(
                 "border",
@@ -223,6 +295,42 @@ pub(super) fn ua_declarations(
             );
             push("background-color", field);
             push("color", field_text);
+            if matches!(kind, Kind::Temporal(_)) {
+                // input_multiple_fields.css：多字段日期 / 时间输入的内边距与等宽字族。
+                push("padding", "0");
+                push("padding-inline-start", "1px");
+                push("font-family", "monospace");
+            }
+        }
+        Kind::ListBox => listbox::host_declarations(dark, disabled, &mut push),
+        Kind::Color => {
+            // html.css `input[type="color" i]`：方形按钮外观的固定尺寸、边框与内边距。
+            // 前景与背景（ButtonText / ButtonFace，含禁用态）由 `Button::init` 给出，原生底板由
+            // `Button::paint`（NativeThemeBase::PaintButton）绘制。边框分项声明，不触发
+            // `Button::border` 的立体边框配色。
+            push("box-sizing", "border-box");
+            push("width", "50px");
+            push("height", "27px");
+            push("border-width", "1px");
+            push("border-style", "solid");
+            push(
+                "border-color",
+                match (dark, disabled) {
+                    (false, false) => "#767676",
+                    (true, false) => "#6b6b6b",
+                    (false, true) => "rgba(118, 118, 118, 0.3)",
+                    (true, true) => "rgba(195, 195, 195, 0.3)",
+                },
+            );
+            push("padding", "1px 2px");
+        }
+        Kind::File => {
+            // html.css `input[type="file" i]`：外观为 none，内边距、背景与边框回到初始值，颜色继承。
+            push("padding", "0");
+            push("border", "none");
+            push("background-color", "transparent");
+            push("color", "inherit");
+            push("white-space", "pre");
         }
         Kind::TextArea => {
             push(
@@ -293,12 +401,19 @@ pub(super) fn ua_declarations(
             push("box-sizing", "border-box");
             push("display", "inline-block");
             push("height", "1em");
-            push("width", if kind == Kind::Progress { "10em" } else { "5em" });
+            push(
+                "width",
+                if kind == Kind::Progress {
+                    "10em"
+                } else {
+                    "5em"
+                },
+            );
             push("vertical-align", "-0.2em");
         }
-        Kind::Hidden => {}
+        Kind::Hidden | Kind::PickerIndicator(_) | Kind::SpinButton(_) | Kind::DateTimeEdit => {}
     }
-    if disabled && matches!(kind, Kind::Text | Kind::Password | Kind::TextArea) {
+    if disabled && (kind.text_like() || matches!(kind, Kind::TextArea | Kind::Temporal(_))) {
         push(
             "background-color",
             if dark {
@@ -311,8 +426,16 @@ pub(super) fn ua_declarations(
         push("border-color", "rgba(118, 118, 118, 0.3)");
     }
     // html.css：除复选框、单选框、滑块外的 input 一律 `overflow: clip !important`。
-    if matches!(kind, Kind::Text | Kind::Password | Kind::InputButton) {
+    if kind.text_like()
+        || matches!(
+            kind,
+            Kind::InputButton | Kind::Temporal(_) | Kind::Color | Kind::File
+        )
+    {
         out.push((true, "overflow", "clip"));
+    }
+    if kind == Kind::File {
+        out.push((true, "text-align", "start"));
     }
     if kind == Kind::Select {
         out.push((true, "overflow", "clip"));
@@ -340,9 +463,19 @@ pub(super) fn init<'a>(
         Kind::Meter => meter_state(dom, id),
         _ => (0., Region::Optimum),
     };
+    // 列表框由 CSS 绘制背景与边框（ThemePainter 对 kListbox 返回 true）；file 的 UA 外观为 none。
     let themed = appearance
         && !styled
-        && !matches!(kind, Kind::Meter | Kind::InputButton | Kind::Hidden);
+        && !matches!(
+            kind,
+            Kind::Meter
+                | Kind::InputButton
+                | Kind::Hidden
+                | Kind::ListBox
+                | Kind::File
+                | Kind::Color
+        );
+    let active = button::autofocus(dom, id) && !disabled && dom.attr(id, "readonly").is_none();
     style.control = Some(Control {
         kind,
         appearance,
@@ -350,6 +483,7 @@ pub(super) fn init<'a>(
         dark: style.dark_scheme,
         disabled,
         checked,
+        active,
         position,
         region,
     });
@@ -388,7 +522,11 @@ fn range_position(dom: &DomTree, id: NodeId) -> f64 {
         .clamp(min, max);
     let step = match dom.attr(id, "step") {
         Some(s) if s.trim().eq_ignore_ascii_case("any") => None,
-        _ => Some(float_attr(dom, id, "step").filter(|s| *s > 0.).unwrap_or(1.)),
+        _ => Some(
+            float_attr(dom, id, "step")
+                .filter(|s| *s > 0.)
+                .unwrap_or(1.),
+        ),
     };
     if let Some(step) = step {
         value = min + ((value - min) / step).round() * step;
@@ -476,10 +614,9 @@ fn options(dom: &DomTree, select: NodeId) -> Vec<NodeId> {
 
 fn option_disabled(dom: &DomTree, option: NodeId) -> bool {
     dom.attr(option, "disabled").is_some()
-        || dom
-            .node(option)
-            .parent
-            .is_some_and(|p| dom.tag_name(p) == Some("optgroup") && dom.attr(p, "disabled").is_some())
+        || dom.node(option).parent.is_some_and(|p| {
+            dom.tag_name(p) == Some("optgroup") && dom.attr(p, "disabled").is_some()
+        })
 }
 
 /// 单选下拉框当前选中的 option：最后一个带 `selected` 的选项；都没有时取第一个未禁用的选项
@@ -501,16 +638,15 @@ pub(super) fn matches_checked(dom: &DomTree, id: NodeId) -> bool {
                 && dom.attr(id, "checked").is_some()
         }
         Some("option") => {
-            if dom.attr(id, "selected").is_some() {
-                return true;
-            }
             let mut select = dom.node(id).parent;
             if select.is_some_and(|p| dom.tag_name(p) == Some("optgroup")) {
                 select = select.and_then(|p| dom.node(p).parent);
             }
-            select.is_some_and(|s| {
-                Kind::of(dom, s) == Some(Kind::Select) && selected_option(dom, s) == Some(id)
-            })
+            match select.and_then(|s| Kind::of(dom, s).map(|k| (s, k))) {
+                Some((s, Kind::Select)) => selected_option(dom, s) == Some(id),
+                Some((s, Kind::ListBox)) => listbox::option_checked(dom, s, id),
+                _ => dom.attr(id, "selected").is_some(),
+            }
         }
         _ => false,
     }
@@ -542,7 +678,11 @@ fn option_label(dom: &DomTree, option: NodeId) -> String {
 
 /// 影子内容的文字，以及它是否为占位符。
 fn shadow_text(dom: &DomTree, id: NodeId, kind: Kind) -> Option<(String, bool)> {
-    let strip_newlines = |s: &str| s.chars().filter(|c| !matches!(c, '\r' | '\n')).collect::<String>();
+    let strip_newlines = |s: &str| {
+        s.chars()
+            .filter(|c| !matches!(c, '\r' | '\n'))
+            .collect::<String>()
+    };
     let placeholder = |normalize: &dyn Fn(&str) -> String| {
         dom.attr(id, "placeholder")
             .map(normalize)
@@ -550,7 +690,7 @@ fn shadow_text(dom: &DomTree, id: NodeId, kind: Kind) -> Option<(String, bool)> 
             .map_or((String::new(), false), |p| (p, true))
     };
     match kind {
-        Kind::Text | Kind::Password => {
+        Kind::Text | Kind::Number | Kind::Password => {
             let value = strip_newlines(dom.attr(id, "value").unwrap_or(""));
             if value.is_empty() {
                 return Some(placeholder(&strip_newlines));
@@ -628,7 +768,7 @@ fn inner_style(host: &ComputedStyle, control: Control, placeholder: bool) -> Com
     let mut s = ComputedStyle::inherit_from(host);
     s.display = Display::Block;
     match control.kind {
-        Kind::Text | Kind::Password => {
+        Kind::Text | Kind::Number | Kind::Password => {
             s.white_space = WhiteSpace::Pre;
             s.overflow_wrap = OverflowWrap::Normal;
             s.line_height = inner_line_height(host);
@@ -659,9 +799,9 @@ fn inner_style(host: &ComputedStyle, control: Control, placeholder: bool) -> Com
 type Styles = BTreeMap<NodeId, ComputedStyle>;
 
 pub(super) fn needs_shadow(styles: &Styles) -> bool {
-    styles.values().any(|s| {
-        s.display != Display::None && s.control.is_some_and(|c| c.kind.has_shadow())
-    })
+    styles
+        .values()
+        .any(|s| s.display != Display::None && s.control.is_some_and(|c| c.kind.has_shadow()))
 }
 
 fn push_element(tree: &mut DomTree, parent: NodeId, tag: &str) -> NodeId {
@@ -679,6 +819,43 @@ fn push_element(tree: &mut DomTree, parent: NodeId, tag: &str) -> NodeId {
     id
 }
 
+/// 在 `parent` 末尾追加文字节点（空串不建节点）。
+fn push_text(tree: &mut DomTree, parent: NodeId, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    let child = tree.nodes.len();
+    tree.nodes.push(DomNode {
+        id: child,
+        parent: Some(parent),
+        children: Vec::new(),
+        kind: NodeKind::Text(text),
+    });
+    tree.nodes[parent].children.push(child);
+}
+
+/// 把 `children` 移进 `parent` 下一个不显示的容器：真实子节点不参与排版与绘制，
+/// 导出仍按源 DOM 输出它们。
+fn hide_children(
+    tree: &mut DomTree,
+    computed: &mut Styles,
+    parent: NodeId,
+    parent_style: &ComputedStyle,
+    children: Vec<NodeId>,
+) {
+    if children.is_empty() {
+        return;
+    }
+    let holder = push_element(tree, parent, "::-internal-hidden");
+    for &c in &children {
+        tree.nodes[c].parent = Some(holder);
+    }
+    tree.nodes[holder].children = children;
+    let mut hidden = ComputedStyle::inherit_from(parent_style);
+    hidden.display = Display::None;
+    computed.insert(holder, hidden);
+}
+
 /// 在排版副本里建立控件的 UA 影子内容。`source` 是级联结果（只含源 DOM 节点）。
 pub(super) fn expand(tree: &mut DomTree, computed: &mut Styles, source: &Styles) {
     for (&id, style) in source {
@@ -688,33 +865,33 @@ pub(super) fn expand(tree: &mut DomTree, computed: &mut Styles, source: &Styles)
         if !control.kind.has_shadow() || style.display == Display::None {
             continue;
         }
+        // 列表框的 option / optgroup 仍是真实子节点（经插槽进入扁平树），单独处理。
+        if control.kind == Kind::ListBox {
+            listbox::expand(tree, computed, source, id, style);
+            continue;
+        }
         // 先从完整子树读出影子文字，再搬走真实子节点。
         let text = shadow_text(tree, id, control.kind);
         let children = std::mem::take(&mut tree.nodes[id].children);
-        if let Some((text, placeholder)) = text {
-            let inner = push_element(tree, id, "::-internal-inner");
-            computed.insert(inner, inner_style(style, control, placeholder));
-            if !text.is_empty() {
-                let child = tree.nodes.len();
-                tree.nodes.push(DomNode {
-                    id: child,
-                    parent: Some(inner),
-                    children: Vec::new(),
-                    kind: NodeKind::Text(text),
-                });
-                tree.nodes[inner].children.push(child);
+        match control.kind {
+            Kind::Temporal(t) => temporal::build(tree, computed, id, style, control, t),
+            Kind::Color => widgets::color(tree, computed, id, style),
+            Kind::File => widgets::file(tree, computed, id, style, control),
+            _ => {
+                if let Some((text, placeholder)) = text {
+                    // number 的内部编辑区位于装饰容器的视口里，调节按钮排在其后。
+                    let parent = if control.kind == Kind::Number {
+                        widgets::spin_container(tree, computed, id, style, control)
+                    } else {
+                        id
+                    };
+                    let inner = push_element(tree, parent, "::-internal-inner");
+                    computed.insert(inner, inner_style(style, control, placeholder));
+                    push_text(tree, inner, text);
+                }
             }
         }
-        if !children.is_empty() {
-            let holder = push_element(tree, id, "::-internal-hidden");
-            for &c in &children {
-                tree.nodes[c].parent = Some(holder);
-            }
-            tree.nodes[holder].children = children;
-            let mut hidden = ComputedStyle::inherit_from(style);
-            hidden.display = Display::None;
-            computed.insert(holder, hidden);
-        }
+        hide_children(tree, computed, id, style, children);
     }
 }
 
@@ -811,6 +988,32 @@ fn char_widths(fonts: &FontRegistry, style: &ComputedStyle) -> (f64, Option<f64>
     (f64::from(avg), Some(f64::from(max)))
 }
 
+/// `ComputeTextWidth`：以 `style` 的主字体排出 `text` 的前进宽度（应用 text-transform 与字距）。
+fn text_width(fonts: &FontRegistry, style: &ComputedStyle, text: &str) -> f64 {
+    let Some(font) = fonts.primary_font(&style.font_family) else {
+        return 0.;
+    };
+    let text = crate::text::apply_text_transform(text, style.text_transform, None);
+    crate::text::shape_run(
+        &text,
+        font,
+        crate::text::ShapeOptions {
+            font_size: style.font_size,
+            font_weight: style.font_weight,
+            rtl: false,
+            vertical: false,
+            lang: None,
+            letter_spacing: style.letter_spacing,
+            word_spacing: style.word_spacing,
+            han_kerning: false,
+            prev_char: None,
+            next_char: None,
+            extra_features: &[],
+        },
+    )
+    .total_advance
+}
+
 /// 内容区的默认行向尺寸（`LayoutBox::DefaultIntrinsicContentInlineSize`）。
 pub(crate) fn intrinsic_inline(
     dom: &DomTree,
@@ -820,19 +1023,33 @@ pub(crate) fn intrinsic_inline(
 ) -> Option<f64> {
     let control = style.control?;
     match control.kind {
-        Kind::Text | Kind::Password => {
-            let factor = dom
-                .attr(id, "size")
-                .and_then(non_negative)
-                .filter(|v| *v > 0)
-                .unwrap_or(20);
+        Kind::Text | Kind::Number | Kind::Password => {
+            // NumberInputType::GetSizeWithDecoration：min、max 与 step 都有限时按三者的位数
+            // 决定字数，并加上调节按钮的宽度（AdjustInnerSpinButtonStyle 的 15px）。
+            let decorated = if control.kind == Kind::Number {
+                widgets::number_size_with_decoration(dom, id)
+            } else {
+                None
+            };
+            let factor = match decorated {
+                Some(size) => size,
+                None => dom.attr(id, "size").and_then(non_negative).unwrap_or(20),
+            };
+            let factor = if factor == 0 { 20 } else { factor };
             let (avg, max) = char_widths(fonts, style);
             let mut width = avg as f32 * factor as f32;
             if let Some(max) = max.filter(|m| *m > avg) {
                 width += (max - avg) as f32;
             }
-            Some(f64::from(width.ceil()))
+            let spin = if decorated.is_some() {
+                widgets::SPIN_BUTTON_WIDTH
+            } else {
+                0.
+            };
+            Some(f64::from(width.ceil()) + spin)
         }
+        Kind::File => Some(widgets::file_width(dom, id, style, fonts)),
+        Kind::DateTimeEdit => Some(temporal::edit_width(dom, id, style, fonts)),
         Kind::TextArea => {
             let cols = dom
                 .attr(id, "cols")
@@ -903,7 +1120,9 @@ pub(crate) fn intrinsic_block(
 ) -> Option<f64> {
     let control = style.control?;
     match control.kind {
-        Kind::Text | Kind::Password => Some(line_height(inner_line_height(style))),
+        Kind::Text | Kind::Number | Kind::Password => Some(line_height(inner_line_height(style))),
+        // ListBoxItemBlockSize × ListBoxSize（参考环境隐藏滚动条，不扣滚动条厚度）。
+        Kind::ListBox => Some(listbox::block_size(dom, id, style, metrics, &line_height)),
         Kind::TextArea => {
             let rows = dom
                 .attr(id, "rows")
@@ -923,10 +1142,15 @@ pub(crate) fn intrinsic_block(
     }
 }
 
-/// 基线规则。返回值是基线到外边距盒顶的距离；`None` 表示沿用普通行内块的规则。
-/// - 复选框、单选框（`InlineBlockBaselineEdge::kBorderBox`）与滑块（弹性容器按边框盒合成基线）：边框盒底。
-/// - textarea 是滚动容器：外边距盒底。
-/// - 文本框、下拉框、按钮型 input 内部没有文字时按一行合成（`SetHasLineIfEmpty`）。
+/// 基线规则。返回值是基线到外边距盒顶的距离；`None` 表示沿用普通行内块的规则
+/// （其中块向可滚动的滚动容器按 `ForceInlineBaselineSynthesis` 取外边距盒底，见 layout.rs）。
+/// - 复选框、单选框：`AdjustCheckboxStyle` 把 `InlineBlockBaselineEdge` 设为 kBorderBox 并忽略
+///   overflow，基线取边框盒底。
+/// - 滑块：`FlexLayoutAlgorithm` 对 `IsSlider()` 清除基线，按默认的 kMarginBox 合成，取外边距盒底。
+/// - textarea：默认 `overflow: auto` 是滚动容器，交给通用规则取外边距盒底；作者改为
+///   `overflow: clip` 时不是滚动容器，基线取最后一行，空内容时按内部编辑区的空行合成。
+/// - 文本框、下拉框、按钮型 input 是 `overflow: clip`（不是滚动容器），基线来自内部文字；
+///   内部没有文字时按一行合成（`SetHasLineIfEmpty`）。
 pub(crate) fn baseline(
     style: &ComputedStyle,
     border_box: Rect,
@@ -940,15 +1164,23 @@ pub(crate) fn baseline(
         Kind::Checkbox | Kind::Radio if control.appearance => {
             Some(margin_top + border_box.height + style.baseline_shift)
         }
-        Kind::Range => Some(margin_top + border_box.height + style.baseline_shift),
-        Kind::TextArea => {
+        Kind::Range => {
             Some(margin_top + border_box.height + style.margin[2] + style.baseline_shift)
         }
-        Kind::Text | Kind::Password | Kind::Select | Kind::InputButton
+        Kind::TextArea if !scrolls_block(style) && flow_baseline.is_none() => {
+            // 空 textarea：内部编辑区可编辑，按首行位置合成一条空行。
+            let lh = line_height(style.line_height);
+            let [bt, _, _, _] = style.border_width;
+            let [pt, _, _, _] = style.padding;
+            let half_leading =
+                crate::text::floor_layout_unit((lh - metrics.ascent - metrics.descent) / 2.);
+            Some(margin_top + bt + pt + half_leading + metrics.ascent + style.baseline_shift)
+        }
+        Kind::Text | Kind::Number | Kind::Password | Kind::Select | Kind::InputButton
             if flow_baseline.is_none() =>
         {
             let lh = match control.kind {
-                Kind::Text | Kind::Password => line_height(inner_line_height(style)),
+                Kind::Text | Kind::Number | Kind::Password => line_height(inner_line_height(style)),
                 _ => line_height(style.line_height),
             };
             let [bt, _, bb, _] = style.border_width;
@@ -964,12 +1196,32 @@ pub(crate) fn baseline(
             let half_leading =
                 crate::text::floor_layout_unit((lh - metrics.ascent - metrics.descent) / 2.);
             Some(
-                margin_top + bt + pt + dy + inner_pad + half_leading + metrics.ascent
+                margin_top
+                    + bt
+                    + pt
+                    + dy
+                    + inner_pad
+                    + half_leading
+                    + metrics.ascent
                     + style.baseline_shift,
             )
         }
         _ => None,
     }
+}
+
+/// 块向溢出值可滚动（`ComputedStyle::IsOverflowValueScrollableBlock`：hidden / scroll / auto），
+/// 即该盒是块向滚动容器；`clip` 与 `visible` 不是。
+pub(crate) fn scrolls_block(style: &ComputedStyle) -> bool {
+    let block = if style.writing_mode.is_vertical() {
+        style.overflow_x
+    } else {
+        style.overflow_y
+    };
+    matches!(
+        block,
+        super::Overflow::Hidden | super::Overflow::Scroll | super::Overflow::Auto
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,8 +1334,8 @@ fn polyline(
         if x1 <= x0 || y1 <= y0 || pts.len() < 2 {
             return Ok(None);
         }
-        let mut pixmap = tiny_skia::Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32)
-            .ok_or("控件图形分配失败")?;
+        let mut pixmap =
+            tiny_skia::Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32).ok_or("控件图形分配失败")?;
         let mut pb = tiny_skia::PathBuilder::new();
         pb.move_to((pts[0][0] - x0) as f32, (pts[0][1] - y0) as f32);
         for p in &pts[1..] {
@@ -1136,9 +1388,15 @@ impl Control {
             return;
         }
         match self.kind {
-            Kind::Text | Kind::Password | Kind::TextArea if self.themed => {
+            Kind::Text | Kind::Number | Kind::Password | Kind::TextArea | Kind::Temporal(_)
+                if self.themed =>
+            {
                 self.text_field(scene, rect, style.background_color[3] > 0, true);
             }
+            Kind::PickerIndicator(t) => {
+                widgets::paint_picker(scene, content_box(rect, style), t, self.dark, self.disabled)
+            }
+            Kind::SpinButton(true) => widgets::paint_spin(scene, rect, self.dark),
             Kind::Select if self.appearance => {
                 if self.themed {
                     let border = style.border_width.iter().any(|w| *w > 0.);
@@ -1152,6 +1410,13 @@ impl Control {
             Kind::Progress if self.themed => self.progress(scene, rect, style),
             Kind::Progress => self.plain_progress(scene, content_box(rect, style), style),
             Kind::Meter if self.appearance => self.meter(scene, content_box(rect, style), style),
+            Kind::Meter => widgets::plain_meter(
+                scene,
+                content_box(rect, style),
+                style,
+                self.position,
+                self.region,
+            ),
             _ => {}
         }
     }
@@ -1203,7 +1468,12 @@ impl Control {
         if self.disabled {
             fill(scene, background, bg_radius, self.c(Part::Lighten));
         }
-        fill(scene, background, bg_radius, self.c(Part::CheckboxBackground));
+        fill(
+            scene,
+            background,
+            bg_radius,
+            self.c(Part::CheckboxBackground),
+        );
         if !checkbox || !self.checked {
             stroke(scene, sq, radius, border);
         }
@@ -1283,7 +1553,9 @@ impl Control {
             }
         };
         let slider = self.c(Part::Slider);
-        clipped(scene, value_clip, 0., |scene| fill(scene, track, radius, slider));
+        clipped(scene, value_clip, 0., |scene| {
+            fill(scene, track, radius, slider)
+        });
         stroke(scene, track, 40., self.c(Part::SliderBorder));
         let thumb = Rect {
             x: rect.x + thumb_x,
@@ -1325,8 +1597,16 @@ impl Control {
             };
             clipped(scene, track, radius, |scene| fill(scene, value, 0., accent));
         } else {
-            // 不确定态的动画取起点帧（第 0 帧：靠起始端、宽度五分之一）。
-            let width = (r.width / 5.).trunc();
+            // IndeterminateProgressValueRectFor：值块宽为轨道的 1/5（kProgressActivityBlocks，整数除法），
+            // 在 `movable = 宽 - 值块宽` 内往返。参考端在虚拟时钟 0 时刻截帧，
+            // LayoutProgress::AnimationProgress 为 0，值块停在起始端；可移动距离不为正时不画值块。
+            // NativeThemeBase::PaintProgressBar 再把非零值块的长度至少放到 2px。
+            let mut width = (r.width / 5.).trunc();
+            if r.width - width <= 0. {
+                width = 0.;
+            } else if width > 0. {
+                width = width.max(2.);
+            }
             let x = if rtl { r.x + r.width - width } else { r.x };
             let value = Rect {
                 x,
@@ -1387,11 +1667,7 @@ impl Control {
         } else {
             inner.x
         };
-        let value = Rect {
-            x,
-            width,
-            ..inner
-        };
+        let value = Rect { x, width, ..inner };
         let gauge = match (self.region, self.dark) {
             (Region::Optimum, false) => [0x10, 0x7c, 0x10, 255],
             (Region::Optimum, true) => [0x74, 0xb3, 0x74, 255],
@@ -1460,11 +1736,7 @@ impl Control {
                     ax = arrow_x + ((arrow_w - aw) / 2.).trunc();
                     ay = middle - (ah / 2.).trunc();
                 }
-                let pts = vec![
-                    [ax, ay],
-                    [ax + (aw / 2.).trunc(), ay + ah],
-                    [ax + aw, ay],
-                ];
+                let pts = vec![[ax, ay], [ax + (aw / 2.).trunc(), ay + ah], [ax + aw, ay]];
                 (pts, 2.)
             },
             color,
@@ -1492,9 +1764,48 @@ mod tests {
     fn kinds_follow_type_attribute_case_insensitively() {
         let d = dom("<input type=CheckBox><select multiple></select>");
         assert_eq!(Kind::of(&d, find(&d, "input")), Some(Kind::Checkbox));
-        assert_eq!(Kind::of(&d, find(&d, "select")), None);
+        assert_eq!(Kind::of(&d, find(&d, "select")), Some(Kind::ListBox));
         let d = dom("<input type=bogus>");
         assert_eq!(Kind::of(&d, find(&d, "input")), Some(Kind::Text));
+    }
+
+    #[test]
+    fn new_input_types_have_their_own_kinds() {
+        for (ty, kind) in [
+            ("number", Kind::Number),
+            ("color", Kind::Color),
+            ("FILE", Kind::File),
+            ("date", Kind::Temporal(temporal::Type::Date)),
+            (
+                "datetime-local",
+                Kind::Temporal(temporal::Type::DateTimeLocal),
+            ),
+            ("Week", Kind::Temporal(temporal::Type::Week)),
+        ] {
+            let d = dom(&format!("<input type={ty}>"));
+            assert_eq!(Kind::of(&d, find(&d, "input")), Some(kind), "{ty}");
+        }
+        let d = dom("<input type=image>");
+        assert_eq!(Kind::of(&d, find(&d, "input")), None);
+        let d = dom("<select size=2></select>");
+        assert_eq!(Kind::of(&d, find(&d, "select")), Some(Kind::ListBox));
+        let d = dom("<select size=1></select>");
+        assert_eq!(Kind::of(&d, find(&d, "select")), Some(Kind::Select));
+    }
+
+    #[test]
+    fn only_block_scrollable_overflow_values_make_scroll_containers() {
+        let mut s = ComputedStyle::root_default(16., LineHeight::Normal);
+        for (value, scrolls) in [
+            (super::super::Overflow::Visible, false),
+            (super::super::Overflow::Clip, false),
+            (super::super::Overflow::Hidden, true),
+            (super::super::Overflow::Scroll, true),
+            (super::super::Overflow::Auto, true),
+        ] {
+            s.overflow_y = value;
+            assert_eq!(scrolls_block(&s), scrolls);
+        }
     }
 
     #[test]

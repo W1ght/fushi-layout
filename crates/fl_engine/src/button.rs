@@ -143,6 +143,17 @@ impl Button {
         // 立体边框没有指定颜色时用常规浅灰基色；UA 颜色和显式值仍取各自的色值。
         std::array::from_fn(|i| shade(style.border_paint[i].resolve(gray(238)), i == 1 || i == 2))
     }
+    /// UA 影子树里的按钮（file 的 `::-webkit-file-upload-button`）与 color 输入的方形按钮外观：
+    /// 作者样式无法接手，原生主题照常绘制。
+    pub(super) fn ua(dark: bool, disabled: bool) -> Self {
+        Self {
+            dark,
+            disabled,
+            native: true,
+            outset: true,
+            focus: false,
+        }
+    }
     pub(crate) fn native(self) -> bool {
         self.native
     }

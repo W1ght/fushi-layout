@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>控件基线：range 外边距盒底、textarea 按 overflow 区分、overflow:clip 与滚动容器的行内块</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+input, textarea {
+  font-family: var(--fl-font-latin);
+}
+.mb {
+  margin-bottom: 9px;
+}
+.box {
+  display: inline-block;
+  width: 60px;
+  height: 40px;
+  border: 1px solid #579;
+  margin-bottom: 5px;
+}
+p {
+  border-bottom: 1px dotted #aaa;
+}
+</style>
+</head>
+<body>
+<p>Slider <input type="range"> <input type="range" class="mb"> end</p>
+<p>Area <textarea rows="2">auto</textarea> <textarea rows="2" style="overflow: clip">clip one
+clip two</textarea> <textarea rows="2" style="overflow: clip"></textarea> end</p>
+<p>Field <input value="clip" class="mb"> <input type="checkbox" class="mb"> end</p>
+<p>Blocks <span class="box" style="overflow: hidden">hidden</span> <span class="box" style="overflow: clip">clip</span> <span class="box" style="overflow: auto">auto</span> <span class="box">visible</span> end</p>
+</body>
+</html>

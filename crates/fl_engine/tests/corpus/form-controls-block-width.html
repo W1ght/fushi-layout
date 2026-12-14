@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>display:block 的表单控件保持固有宽度（ShouldBlockContainerChildStretchAutoInlineSize）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+input, select, textarea, button {
+  font-family: var(--fl-font-latin);
+  display: block;
+  margin-bottom: 6px;
+}
+.frame {
+  width: 360px;
+  border: 1px dashed #889;
+  padding: 4px;
+}
+.centered {
+  margin-left: auto;
+  margin-right: auto;
+}
+.narrow {
+  width: 90px;
+}
+.flexbox {
+  display: flex;
+  flex-direction: column;
+}
+</style>
+</head>
+<body>
+<div class="frame">
+<input value="block text field">
+<select><option>Block select</option></select>
+<textarea rows="2">block area</textarea>
+<button>Block button</button>
+<input type="checkbox">
+<input type="range">
+<input class="centered" value="centered">
+</div>
+<div class="frame narrow">
+<input value="wider than its container">
+</div>
+<div class="frame" dir="rtl">
+<input value="right aligned">
+</div>
+<div class="frame flexbox">
+<input value="stretched flex item">
+</div>
+</body>
+</html>

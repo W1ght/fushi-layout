@@ -126,7 +126,12 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 - 字素簇在 ICU4X 切分后按 Unicode 17.0 GB9c 合并连写，高棉 coeng、缅文 virama 等与后一辅音同簇。高棉文在 normal / keep-all / anywhere 下仍有词典切词差异，泰文个别词界与 Chromium（ICU4C 词典）不同，见 `scripts/layout_probe.mjs`。
 - 文字与盒布局覆盖部分 CSS；多栏支持固定高度的横排等宽列，顺序填充时依据实际行高、孤行、寡行和避免断开规则分片。默认栏平衡、竖向分栏、含浮动的分片和逐页导出仍有缺口。
 - 字体栅格化、复杂 SVG、动画和完整层叠上下文等仍需分别核验。L1 通过不能替代 L2 与 L3。
-- 表单控件（[src/forms.rs](src/forms.rs)、[src/form_layout.rs](src/form_layout.rs)）按 Chromium Linux 的 html.css / linux.css、`LayoutTheme` 与 `NativeThemeBase` 实现 input（文本类、password、checkbox、radio、range、button / submit / reset、hidden）、单选下拉 select、textarea、progress 与 meter 的默认尺寸、基线和原生外观，`appearance: none` 与作者背景 / 边框退回普通盒绘制。勾选、禁用与取值只读 DOM 属性，脚本交互（[dom_shim.js](../fl_script/src/dom_shim.js) 的激活行为）把状态写回属性。控件的 UA 字族（Arial / monospace）不在锁定字体里，语料须显式指定 `font-family`。列表框 select、日期 / 颜色 / 文件输入、number 的微调按钮、焦点 / 悬停态、`accent-color` 与不确定进度条的动画尚未建模。
+- 表单控件（[src/forms.rs](src/forms.rs)、[src/form_layout.rs](src/form_layout.rs)）按 Chromium Linux 的 html.css / linux.css、`LayoutTheme` 与 `NativeThemeBase` 实现 input（文本类、password、checkbox、radio、range、button / submit / reset、hidden）、单选下拉 select、textarea、progress 与 meter 的默认尺寸、基线和原生外观，`appearance: none` 与作者背景 / 边框退回普通盒绘制。勾选、禁用与取值只读 DOM 属性，脚本交互（[dom_shim.js](../fl_script/src/dom_shim.js) 的激活行为）把状态写回属性。控件的 UA 字族（Arial / monospace）不在锁定字体里，语料须显式指定 `font-family`。
+  - 列表框 select（[src/forms_listbox.rs](src/forms_listbox.rs)）：`size × 选项行高` 的块向尺寸（参考端隐藏滚动条，不留滚动条槽）、选项只显示 `DisplayLabel`、optgroup 标签与 20px 缩进、未聚焦选中项与禁用配色。
+  - date / time / datetime-local / month / week（[src/forms_temporal.rs](src/forms_temporal.rs)）：`DateTimeEditElement` 的影子字段、按字段最大宽度定宽、日历 / 时钟图标；只内置 en 区域格式。
+  - color / file / number（[src/forms_widgets.rs](src/forms_widgets.rs)）：色块、上传按钮与「No file chosen」、number 的装饰宽度与上下调节按钮（仅自动聚焦时可见）；`appearance: none` 的 meter 渐变。文件选择等平台对话框不建模。
+  - 块容器里 `display: block` 的控件按 fit-content 取宽（`ShouldBlockContainerChildStretchAutoInlineSize`）；块向滚动容器的行内块基线合成到外边距盒底（`ForceInlineBaselineSynthesis`）；不确定 progress 画虚拟时钟 0 时刻的帧。
+  - 焦点 / 悬停态与 `accent-color` 尚未建模。
 
 ## 实现来源
 

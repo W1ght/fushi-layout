@@ -20,10 +20,10 @@ mod column_layout;
 mod transform_paint;
 use transform_paint::BoxScale;
 
-#[path = "position_layout.rs"]
-mod position_layout;
 #[path = "form_layout.rs"]
 mod form_layout;
+#[path = "position_layout.rs"]
+mod position_layout;
 
 use crate::export;
 pub use crate::export::LayoutOutput;
@@ -864,7 +864,8 @@ impl<'a> LayoutContext<'a> {
         } else {
             (style.max_width, style.min_width)
         };
-        if !keyword_max(max_s) && !keyword_min(min_s) {
+        // 块容器里 `width: auto` 的表单控件按 fit-content 取宽，同样需要内容的固有宽度。
+        if !keyword_max(max_s) && !keyword_min(min_s) && !self.control_fits_content(id) {
             return;
         }
         let sizes = if vertical {
@@ -974,11 +975,19 @@ impl<'a> LayoutContext<'a> {
         } else {
             style.margin[1]
         };
+        let intrinsic = self.size_intrinsic.get(&id).copied();
         let raw_w = match self.resolve_length_raw(style.width, Some(containing)) {
             Some(v) => Self::to_content_size(v, hp, style.box_sizing),
-            None => (containing - ml - mr - hp).max(0.0),
+            None => {
+                let stretch = (containing - ml - mr - hp).max(0.0);
+                // Blink `ShouldBlockContainerChildStretchAutoInlineSize`：表单控件不拉伸，
+                // 取 fit-content = min(max-content, max(min-content, 可用宽度))。
+                match intrinsic.filter(|_| self.control_fits_content(id)) {
+                    Some((min, max)) => max.min(min.max(stretch)),
+                    None => stretch,
+                }
+            }
         };
-        let intrinsic = self.size_intrinsic.get(&id).copied();
         let content_w = self.clamp_content_width_with(raw_w, style, containing, hp, intrinsic);
         let border_w = content_w + hp;
 
@@ -1376,8 +1385,8 @@ impl<'a> LayoutContext<'a> {
         };
 
         let is_details = self.dom.tag_name(id) == Some("details");
-        let is_button = self.dom.tag_name(id) == Some("button")
-            || crate::style::forms::centers_content(&style);
+        let is_button =
+            self.dom.tag_name(id) == Some("button") || crate::style::forms::centers_content(&style);
         let raw_children = self.dom.node(id).children.clone();
         let children = self.flatten_display_contents(&raw_children);
 
@@ -3878,8 +3887,8 @@ impl<'a> LayoutContext<'a> {
         crate::style::shadow::enqueue(scene, style, rect, false);
         let radii = scale.radii(style, rect);
         // 原生主题接手背景与边框的按钮和表单控件不再绘制 CSS 背景与边框。
-        let native_button = style.button.is_some_and(|b| b.native())
-            || style.control.is_some_and(|c| c.themed());
+        let native_button =
+            style.button.is_some_and(|b| b.native()) || style.control.is_some_and(|c| c.themed());
         if !native_button && id != canvas && style.background_color[3] > 0 {
             if matches!(
                 style.table.role,
@@ -5142,9 +5151,20 @@ impl<'a> LayoutContext<'a> {
             floor_layout_unit((margin_height + x_height) * 0.5)
         } else {
             // 表单控件的基线规则（边框盒底、外边距盒底或合成的空行）。
+            // 其余块流行内块：块向可滚动的滚动容器（overflow hidden / scroll / auto）按 Blink
+            // `PhysicalBoxFragment::ForceInlineBaselineSynthesis` 合成到外边距盒底；clip 与
+            // visible 不是滚动容器，取最后一行的基线。
+            let force_synthesis = style.display == Display::InlineBlock
+                && !style.grid.active
+                && crate::style::forms::scrolls_block(&style);
             self.control_baseline(&style, rect, mt, res.last_baseline)
                 .unwrap_or_else(|| {
-                    res.last_baseline.map_or(margin_height, |b| mt + b) + style.baseline_shift
+                    let last = if force_synthesis {
+                        None
+                    } else {
+                        res.last_baseline
+                    };
+                    last.map_or(margin_height, |b| mt + b) + style.baseline_shift
                 })
         };
         self.atomic_boxes.insert(

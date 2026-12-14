@@ -16,14 +16,14 @@ mod table_style;
 pub use table_style::{Role as TableRole, TableStyle};
 #[path = "button.rs"]
 mod button;
-#[path = "forms.rs"]
-pub(crate) mod forms;
 #[path = "columns.rs"]
 mod columns;
 #[path = "counters.rs"]
 mod counters;
 #[path = "effects.rs"]
 mod effects;
+#[path = "forms.rs"]
+pub(crate) mod forms;
 #[path = "gradient.rs"]
 pub(crate) mod gradient;
 #[path = "grid_style.rs"]
@@ -1277,9 +1277,23 @@ impl StyleEngine {
                 }),
             );
         }
+        // 列表框里的 option / optgroup / hr：按配色、禁用与选中状态注入 UA 声明
+        // （html.css `select:-internal-list-box ...` 一组规则）。
+        if pseudo.is_none() && matches!(dom.tag_name(id), Some("option" | "optgroup" | "hr")) {
+            let items = forms::listbox_item_declarations(dom, id, style.dark_scheme);
+            if !items.is_empty() {
+                for (i, (important, key, value)) in items.into_iter().enumerate() {
+                    let band = if important { 5u8 } else { 0u8 };
+                    decl_stream.push(((band, UNLAYERED, (0, 2, 2), usize::MAX - 1, i), key, value));
+                }
+                decl_stream.sort_by_key(|&(key, _, _)| key);
+            }
+        }
         if pseudo.is_none()
-            && (dom.tag_name(id) == Some("button") || control == Some(forms::Kind::InputButton))
+            && (dom.tag_name(id) == Some("button")
+                || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)))
         {
+            // color 输入是 kSquareButton 外观：与按钮共用 NativeThemeBase::PaintButton 与 ButtonFace 配色。
             button::Button::init(
                 &mut style,
                 dom,
@@ -1664,6 +1678,12 @@ details[open] > summary:first-of-type { list-style-type: disclosure-open; }
    text-transform / text-indent 重置为初始值，不从祖先继承。 */
 input, select, textarea { display: inline-block; margin: 0; font-size: 13.333333px; font-weight: 400; font-style: normal; line-height: normal; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-align: start; }
 button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; font-size: 13.333333px; font-weight: 400; line-height: normal; }
+/* Chromium html.css 的 option / optgroup 通用规则（appearance: auto 取 -internal-auto-base 的第一个值）：
+   只在列表框里实际呈现；optgroup 内的选项缩进 20px，嵌套 optgroup 不显示。 */
+optgroup { font-weight: bolder; display: block; }
+option { font-weight: normal; display: block; padding-inline: 2px; padding-block-start: 0; padding-block-end: 1px; white-space: nowrap; min-block-size: 1.2em; }
+select optgroup option { padding-inline-start: 20px; font-weight: normal; }
+select optgroup optgroup { display: none; }
 body { margin: 8px; }
 p { margin-block-start: 1em; margin-block-end: 1em; }
 h1 { font-size: 2em; font-weight: 700; margin-block-start: 0.67em; margin-block-end: 0.67em; }
