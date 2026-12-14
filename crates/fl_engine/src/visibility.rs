@@ -27,6 +27,15 @@ impl Visibility {
         })
     }
 
+    /// 计算值的关键字（CSSOM 序列化，`getComputedStyle`）。
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Visible => "visible",
+            Self::Hidden => "hidden",
+            Self::Collapse => "collapse",
+        }
+    }
+
     /// 自身内容是否绘制。
     pub fn paints(self) -> bool {
         self == Self::Visible

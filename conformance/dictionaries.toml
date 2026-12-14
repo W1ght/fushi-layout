@@ -33,6 +33,7 @@ capabilities = [
   "script-src",            # <script src>，源码从 MDD 取
   "script-clock",          # 定时器 / requestAnimationFrame / Date / performance / Math.random 等脚本时间模型（虚拟时钟）
   "jquery",                # 抽样里最常见的脚本依赖
+  "dom-api",               # 同步布局几何、getComputedStyle、style/classList/dataset、激活行为与事件委托、localStorage、MutationObserver、DOMParser/template、TextEncoder、Intl
   "ruby",
   "vertical",
   "iframes",               # 内嵌 <iframe>（视频 / 地图等）：替换元素盒与 UA inset 边框

@@ -7,6 +7,7 @@
 // - requestAnimationFrame 就是 16 ms 后到期的一次性定时器，回调参数是触发时的 performance.now()；
 //   setInterval 周期不小于 16 ms；requestIdleCallback 是 0 ms 定时器（timeRemaining() 恒 50，didTimeout 恒 false）；
 //   rAF / rIC 的回调不是函数时抛 TypeError；待触发定时器超过 max_timers 个时抛 QuotaExceededError；
+// - scroll 事件：脚本改变滚动位置后排进「下一帧」（最早触发的 rAF 之前，或 16 ms 帧任务），原生异步派发的 scroll 截下不给页面；
 // - performance.now() / event.timeStamp 取「文档创建以来」的虚拟毫秒数，performance.timeOrigin 为虚拟起点；
 // - Math.random 是固定种子（ScriptConfig::random_seed）的 mulberry32；
 // - 动态外链脚本在推进虚拟时钟前执行完，不计入 settle_max_steps；单次结算执行超过 settle_max_scripts 个即判失败。
@@ -180,9 +181,95 @@ function installScriptClock(cfg) {
     );
     w.clearTimeout = wrap(w.clearTimeout, cancel);
     w.clearInterval = wrap(w.clearInterval, cancel);
+    // scroll 事件（HTML「更新渲染」的 run the scroll steps）纳入虚拟时钟，与引擎（web_shim.js 的
+    // queueScrollEvent / runScrollSteps）同语义：脚本经 scrollTop / scrollLeft / scrollTo / scroll / scrollBy
+    // 让滚动位置真正改变时，把目标（元素，或视口滚动时的 Document）记进待派发列表（同一目标只记一次）；
+    // 「下一帧」是最早触发的 requestAnimationFrame 回调（触发前先派发），没有待触发的 rAF 时由 16 ms 后的
+    // 一次帧任务派发。元素上的 scroll 不冒泡，Document 上的冒泡到 window。浏览器按真实帧异步派发的原生
+    // scroll 事件在 window 的捕获阶段截下（本监听器先于页面脚本安装），页面只看到虚拟时钟里派发的事件。
+    const pendingScroll = [];
+    let scrollFrame = 0;
+    const runScrollSteps = () => {
+      if (scrollFrame !== 0) {
+        cancel(scrollFrame);
+        scrollFrame = 0;
+      }
+      const targets = pendingScroll.splice(0);
+      for (const target of targets) {
+        target.dispatchEvent(new w.Event('scroll', { bubbles: target === w.document }));
+      }
+    };
+    const queueScroll = (target) => {
+      if (pendingScroll.includes(target)) return;
+      pendingScroll.push(target);
+      if (scrollFrame === 0) {
+        scrollFrame = schedule(
+          () => {
+            scrollFrame = 0;
+            runScrollSteps();
+          },
+          cfg.frameMs,
+          false,
+        );
+      }
+    };
+    w.addEventListener(
+      'scroll',
+      (e) => {
+        if (e.isTrusted) e.stopImmediatePropagation();
+      },
+      true,
+    );
+    const elementProto = w.Element.prototype;
+    const getter = (name) => Object.getOwnPropertyDescriptor(elementProto, name).get;
+    const nativeScrollLeft = getter('scrollLeft');
+    const nativeScrollTop = getter('scrollTop');
+    const scrollingElement = Object.getOwnPropertyDescriptor(w.Document.prototype, 'scrollingElement').get;
+    /** 滚动位置的观察对象：文档的滚动元素即视口（目标为 Document），其余是元素自身。 */
+    const scrollTarget = (el) => (el === reflectApply(scrollingElement, w.document, []) ? w.document : el);
+    const positionOf = (target) =>
+      target === w.document
+        ? [w.scrollX, w.scrollY]
+        : [reflectApply(nativeScrollLeft, target, []), reflectApply(nativeScrollTop, target, [])];
+    /** 执行一次原生滚动调用；位置真正改变时记下目标。 */
+    const tracked = (target, call) => {
+      const before = positionOf(target);
+      const result = call();
+      const after = positionOf(target);
+      if (before[0] !== after[0] || before[1] !== after[1]) queueScroll(target);
+      return result;
+    };
+    for (const name of ['scrollLeft', 'scrollTop']) {
+      const desc = Object.getOwnPropertyDescriptor(elementProto, name);
+      Object.defineProperty(elementProto, name, {
+        ...desc,
+        set: new Proxy(desc.set, {
+          apply: (target, self, args) =>
+            self instanceof w.Element ? tracked(scrollTarget(self), () => reflectApply(target, self, args)) : reflectApply(target, self, args),
+        }),
+      });
+    }
+    for (const name of ['scrollTo', 'scroll', 'scrollBy']) {
+      elementProto[name] = new Proxy(elementProto[name], {
+        apply: (target, self, args) =>
+          self instanceof w.Element ? tracked(scrollTarget(self), () => reflectApply(target, self, args)) : reflectApply(target, self, args),
+      });
+      w[name] = new Proxy(w[name], {
+        apply: (target, self, args) => tracked(w.document, () => reflectApply(target, self, args)),
+      });
+    }
     w.requestAnimationFrame = wrap(nativeRaf, (fn) => {
       requireFunction(fn, 'requestAnimationFrame');
-      return schedule(() => reflectApply(fn, w, [perfNow()]), cfg.frameMs, false);
+      // 与引擎一致：帧回调触发前先跑本帧的滚动步骤。
+      return schedule(
+        () => {
+          const now = perfNow();
+          runScrollSteps();
+          reflectApply(fn, w, [now]);
+        },
+        cfg.frameMs,
+        false,
+      );
     });
     w.cancelAnimationFrame = wrap(w.cancelAnimationFrame, cancel);
     // 空闲回调：0 ms 定时器；没有原生实现（WebKit）时补上同名函数。

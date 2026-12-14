@@ -43,9 +43,11 @@ mod stacking;
 #[path = "client_rects.rs"]
 mod client_rects;
 pub use overflow_layout::ScrollbarTheme;
+#[path = "scroll_offset.rs"]
+pub(crate) mod scroll_offset;
 
 use crate::export;
-pub use crate::export::LayoutOutput;
+pub use crate::export::{LayoutOutput, ScriptGeometry};
 use crate::fragments::{FragmentTree, Rect, TextNodeClusters};
 
 use crate::case_map::transform_text_node;
@@ -390,6 +392,9 @@ struct LayoutContext<'a> {
     /// 因排版而隐藏、不绘制的盒（Blink `IsHiddenDueToLayout`）：`visibility: collapse` 的行
     /// 与行组，以及所跨列全部折叠的单元格。见 table_collapse.rs。
     hidden_by_layout: BTreeSet<NodeId>,
+    /// 定位阶段按滚动位置 0 施加的粘性偏移（按施加顺序，即祖先先于后代）。脚本写入滚动偏移后，
+    /// `scroll_offset.rs` 按实际滚动位置重算并补上差值。
+    sticky_applied: Vec<(NodeId, [f64; 2])>,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -769,6 +774,7 @@ fn layout_scene_pass(
         ),
         mode: cfg.mode,
         hidden_by_layout: BTreeSet::new(),
+        sticky_applied: Vec::new(),
     };
 
     // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
@@ -822,6 +828,10 @@ fn layout_scene_pass(
     ctx.fragment_columns();
     ctx.resolve_split_inlines();
     ctx.position_descendants(root_id);
+    // CSSOM View：脚本写入的元素滚动偏移（scroll_offset.rs）。在视觉变换之前平移被滚动的内容，
+    // 与 Blink 的 ScrollTranslation 位于容器 transform 之内、后代 paint offset 之上一致。
+    let scroll =
+        ctx.apply_scroll_offsets(root_id, root_wm, [cfg.viewport_width, cfg.viewport_height]);
     // 替换元素的实际内容盒已确定，先把图形放回 CSS 坐标系，再让外层变换作用于整棵子树。
     ctx.vector_images = crate::inline_svg::layout(dom, styles, &mut ctx.box_rects);
     ctx.display_items.snap_line_origins();
@@ -848,6 +858,30 @@ fn layout_scene_pass(
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, cfg.device_pixel_ratio, mode);
     // 一般变换的 L1 几何在绘制之后才映射：绘制始终使用变换前的局部坐标。
     let hit_map = ctx.map_general_geometry(root_id, &std::mem::take(&mut scene.paint_order));
+    // 生成内容节点接在源 DOM 之后编号，脚本几何只保留源 DOM 的节点。逐片段矩形与 fl-tree/2 的
+    // `fragments` 是同一份（client_rects.rs，已经过一般变换映射），这里只复制一份给脚本按节点查。
+    let source_len = source_dom.nodes.len();
+    let script_geometry = export::ScriptGeometry {
+        fragments: ctx
+            .tracks
+            .fragments
+            .iter()
+            .filter(|(id, _)| **id < source_len)
+            .map(|(id, parts)| (*id, parts.clone()))
+            .collect(),
+        scroll_offsets: scroll
+            .offsets
+            .into_iter()
+            .filter(|(id, _)| *id < source_len)
+            .collect(),
+        scroll_ranges: scroll
+            .ranges
+            .into_iter()
+            .filter(|(id, _)| *id < source_len)
+            .collect(),
+        viewport_scroll: scroll.viewport_offset,
+        viewport_scroll_range: scroll.viewport_range,
+    };
     let display_list = DisplayList {
         width: doc_width,
         height: doc_height,
@@ -870,6 +904,7 @@ fn layout_scene_pass(
                 display_list,
                 layout_dump,
                 hit_map,
+                script_geometry,
             },
             scene,
         ),

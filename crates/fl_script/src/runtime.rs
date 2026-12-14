@@ -57,8 +57,18 @@ use crate::dom::{DomError, DomLimits, NodeHandle, NodeId, ScriptDom};
 use crate::interrupt;
 use crate::steps::Step;
 
-// 以函数表达式求值，初始化函数的名字不会写入词典脚本的全局作用域。
-const DOM_SHIM_JS: &str = concat!("(", include_str!("dom_shim.js"), "\n)");
+// 与排版引擎联动的几何 / 计算样式与 DOMParser（原生桥扩展，见 web_api.rs 与 web_shim.js）。
+mod web_api;
+
+// 以函数表达式求值，初始化函数的名字不会写入词典脚本的全局作用域。`web_shim.js` 定义的
+// `installWebApis` 与垫片初始化函数处在同一个外层闭包里，只有垫片能调用它。
+const DOM_SHIM_JS: &str = concat!(
+    "(function () {\n",
+    include_str!("web_shim.js"),
+    "\nreturn (",
+    include_str!("dom_shim.js"),
+    "\n);\n})()"
+);
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
 /// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`，内置补丁 P8 从上游的 1 万
@@ -227,6 +237,14 @@ pub struct ScriptConfig {
     /// 建 DOM 与垫片（同源的父框架仍可经 `contentDocument` 访问、在其上监听事件），但文档里的
     /// `<script>` 不执行、内联事件处理器不编译，`<noscript>` 的内容按标记解析。
     pub scripting: bool,
+    /// 同步布局提供者（排版引擎）：设置后 `getBoundingClientRect` / `offset*` / `client*` /
+    /// `scroll*` / `getComputedStyle` 读引擎的真实排版结果（DOM 变过才重排），见
+    /// [`crate::layout_bridge`]；`None` 时退回近似几何与简化级联。
+    pub layout_provider: Option<Arc<dyn crate::layout_bridge::LayoutProvider>>,
+    /// 同一次宿主调用（一个脚本任务）里同步布局真正排版的次数上限。排版是不经 QuickJS 轮询点的
+    /// 原生代码，「改一次读一次」的循环每次都要整页重排；到上限后几何读取沿用最近一次布局并记一条
+    /// 错误，结果仍然确定（与墙钟无关），墙钟预算也不会耗在反复重排上。
+    pub max_sync_layouts: usize,
 }
 
 impl Default for ScriptConfig {
@@ -258,6 +276,8 @@ impl Default for ScriptConfig {
             clock: None,
             host_driven: false,
             scripting: true,
+            layout_provider: None,
+            max_sync_layouts: 64,
         }
     }
 }
@@ -1549,6 +1569,12 @@ impl Worker {
             owner: base.as_ref().map(|b| b.owner),
             origin: base.as_ref().map_or(FrameOrigin::Tuple, |b| b.origin),
         });
+        // 垫片（dom_shim.js + web_shim.js，约 270 KB 源码）的编译与安装是与输入无关的固定开销，
+        // 不计入本次宿主调用的墙钟：期间暂停墙钟截止，装完把截止时刻顺延所用时间。墙钟只约束
+        // 文档解析与页面脚本；垫片仍受确定性的执行步预算与宿主取消约束。否则垫片编译在机器高负载
+        // 时就能单独吃满一次调用的墙钟上限（会话初始化与 open_frame 都经过这里）。
+        let shim_started = Instant::now();
+        let paused_deadline = shared.guard.deadline.take();
         let installed =
             context.with(
                 |ctx| match install_shim(&ctx, &shared, time_origin, max_error_bytes) {
@@ -1563,6 +1589,12 @@ impl Worker {
                     Err(e) => Err(e.to_string()),
                 },
             );
+        if let Some(deadline) = paused_deadline {
+            shared
+                .guard
+                .deadline
+                .set(Some(deadline + shim_started.elapsed()));
+        }
         let (entry, wrap_node, global) = match installed {
             Ok(parts) => parts,
             Err(detail) => {
@@ -2782,6 +2814,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         .with_name(name)?;
         bridge.set(name, func)?;
     }
+    web_api::extend_bridge(ctx, shared, &bridge)?;
     Ok(bridge)
 }
 
@@ -3823,21 +3856,25 @@ mod tests {
         assert!(ScriptSession::new(EMPTY_DOC, quick()).is_ok());
     }
 
-    /// Sonar S905（issue #70）：垫片文件本身必须是唯一一个顶层函数声明，而不是表达式语句
-    /// （裸的函数表达式被 Sonar 判为「无副作用的语句」）；求值成函数表达式的括号只在 Rust 侧
-    /// 加（[`DOM_SHIM_JS`]）。顶层只允许注释与这一个声明，新增顶层代码会让本测试失败。
+    /// Sonar S905（issue #70）：两个垫片文件本身都必须是唯一一个顶层函数声明，而不是表达式语句
+    /// （裸的函数表达式被 Sonar 判为「无副作用的语句」）；外层闭包与求值成函数表达式的括号只在
+    /// Rust 侧加（[`DOM_SHIM_JS`]）。顶层只允许注释与这一个声明，新增顶层代码会让本测试失败。
     #[test]
     fn dom_shim_file_is_a_single_function_declaration() {
-        let src = include_str!("dom_shim.js");
-        let top_level: Vec<&str> = src
-            .lines()
-            .filter(|l| !l.is_empty() && !l.starts_with(' ') && !l.starts_with("//"))
-            .collect();
+        let top_level = |src: &'static str| -> Vec<&'static str> {
+            src.lines()
+                .filter(|l| !l.is_empty() && !l.starts_with(' ') && !l.starts_with("//"))
+                .collect()
+        };
         assert_eq!(
-            top_level,
+            top_level(include_str!("dom_shim.js")),
             ["function installDom(global, native, options) {", "}"]
         );
-        assert!(DOM_SHIM_JS.starts_with('(') && DOM_SHIM_JS.ends_with("\n)"));
+        assert_eq!(
+            top_level(include_str!("web_shim.js")),
+            ["function installWebApis(api) {", "}"]
+        );
+        assert!(DOM_SHIM_JS.starts_with("(function () {\n") && DOM_SHIM_JS.ends_with("\n);\n})()"));
     }
 
     /// 关闭墙钟的会话：宿主不限时等待，执行步预算（含 Rust 侧长操作）是唯一的执行约束，

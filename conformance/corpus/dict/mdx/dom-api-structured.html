@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：结构化内容交互（仿 structured-content 的 data-sc 标记）。<details>/<summary> 折叠义项，
+  toggle 事件里按 open 状态改 data-sc-state；带 onclick 内容属性的「全部展开」按钮切换全部 details；
+  window 上的冒泡监听器统计点击（检验事件路径经过 window）。
+-->
+<title>MDX entry: structured content</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px }
+[data-sc-content="sense"] { margin: 2px 0 }
+[data-sc-content="sense"][data-sc-state="open"] summary { color: #1d4e89 }
+summary { display: block; height: 18px }
+#all { display: block; width: 60px; height: 20px; padding: 0; border: 0; background: #c9d6e4 }
+#count { height: 4px; background: #5a6470 }
+</style>
+</head>
+<body>
+<button id="all" type="button" onclick="toggleAll(this)"></button>
+<details data-sc-content="sense" id="s1"><summary id="h1">1. a source of light</summary><p>The lamp lit the room.</p></details>
+<details data-sc-content="sense" id="s2"><summary id="h2">2. a device for heat</summary><p>A heat lamp.</p></details>
+<div id="count"></div>
+<script>
+var clicks = 0;
+window.addEventListener('click', function () {
+  clicks++;
+  document.getElementById('count').style.width = clicks * 20 + 'px';
+});
+document.querySelectorAll('[data-sc-content="sense"]').forEach(function (d) {
+  d.addEventListener('toggle', function () { d.dataset.scState = d.open ? 'open' : 'closed'; });
+});
+function toggleAll(btn) {
+  var all = document.querySelectorAll('details');
+  var open = btn.dataset.open !== '1';
+  btn.dataset.open = open ? '1' : '0';
+  for (var i = 0; i < all.length; i++) all[i].open = open;
+}
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#h1" },
+  { "click": "#all" },
+  { "click": "#h2" }
+]
+</script>
+</body>
+</html>

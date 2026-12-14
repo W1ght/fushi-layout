@@ -169,6 +169,8 @@ function installDom(global, native, options) {
   const intrinsicFunction = (function () {}).constructor;
   const objectKeys = intrinsicObject.keys;
   const objectGetOwnPropertyDescriptor = intrinsicObject.getOwnPropertyDescriptor;
+  // web_shim.js 交回的钩子（on* 处理器、click 激活行为、AbortSignal），初始化末尾赋值。
+  let webHooks = null;
 
   // `fontSize` → `font-size`（逐字符处理，不经过可改写的正则 / `replace`）。
   function camelToKebab(prop) {
@@ -178,24 +180,6 @@ function installDom(global, native, options) {
     for (let i = 0; i < prop.length; i++) {
       const c = stringCharCodeAt(prop, i);
       out += c >= 65 && c <= 90 ? '-' + stringFromCharCode(c + 32) : stringFromCharCode(c);
-    }
-    return out;
-  }
-
-  // `font-size` → `fontSize`（只把 `-` 后的小写 ASCII 字母转大写，与原 `/-([a-z])/g` 一致）。
-  function kebabToCamel(prop) {
-    if (prop === 'float') return 'cssFloat';
-    if (startsWithAt(prop, '--', 0)) return prop;
-    let out = '';
-    for (let i = 0; i < prop.length; i++) {
-      const c = stringCharCodeAt(prop, i);
-      const next = i + 1 < prop.length ? stringCharCodeAt(prop, i + 1) : -1;
-      if (c === 45 && next >= 97 && next <= 122) {
-        out += stringFromCharCode(next - 32);
-        i++;
-      } else {
-        out += stringFromCharCode(c);
-      }
     }
     return out;
   }
@@ -243,107 +227,6 @@ function installDom(global, native, options) {
     throw new intrinsicTypeError('Illegal invocation');
   }
 
-  function parseInlineStyleMap(raw) {
-    const map = new NativeMap();
-    if (!raw) return map;
-    const s = intrinsicString(raw);
-    let start = 0;
-    for (let end = 0; end <= s.length; end++) {
-      if (end < s.length && stringCharCodeAt(s, end) !== 59) continue; // ';'
-      const part = stringSlice(s, start, end);
-      start = end + 1;
-      const idx = stringIndexOf(part, ':');
-      if (idx <= 0) continue;
-      const key = stringToLowerCase(stringTrim(stringSlice(part, 0, idx)));
-      let val = stringTrim(stringSlice(part, idx + 1));
-      if (val.length >= 10 && stringToLowerCase(stringSlice(val, -10)) === '!important') {
-        val = stringTrim(stringSlice(val, 0, -10));
-      }
-      if (key && val) mapSet(map, key, val);
-    }
-    return map;
-  }
-
-  function serializeInlineStyleMap(map) {
-    const parts = newList();
-    mapForEach(map, (v, k) => {
-      listPush(parts, k + ': ' + v);
-    });
-    return arrayJoin(parts, '; ');
-  }
-
-  function createStyleProxy(nodeId) {
-    const target = {
-      get cssText() {
-        return native.getAttr(nodeId, 'style') || '';
-      },
-      set cssText(val) {
-        const s = val == null ? '' : stringTrim(intrinsicString(val));
-        if (s) {
-          native.setAttr(nodeId, 'style', s);
-        } else {
-          native.removeAttr(nodeId, 'style');
-        }
-      },
-      getPropertyValue(name) {
-        const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        return mapGet(map, stringToLowerCase(stringTrim(intrinsicString(name)))) || '';
-      },
-      setProperty(name, value) {
-        const key = stringToLowerCase(stringTrim(intrinsicString(name)));
-        const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        const s = value == null ? '' : stringTrim(intrinsicString(value));
-        if (!s) {
-          mapDelete(map, key);
-        } else {
-          mapSet(map, key, s);
-        }
-        const serialized = serializeInlineStyleMap(map);
-        if (serialized) {
-          native.setAttr(nodeId, 'style', serialized);
-        } else {
-          native.removeAttr(nodeId, 'style');
-        }
-      },
-      removeProperty(name) {
-        const key = stringToLowerCase(stringTrim(intrinsicString(name)));
-        const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        const prev = mapGet(map, key) || '';
-        mapDelete(map, key);
-        const serialized = serializeInlineStyleMap(map);
-        if (serialized) {
-          native.setAttr(nodeId, 'style', serialized);
-        } else {
-          native.removeAttr(nodeId, 'style');
-        }
-        return prev;
-      },
-    };
-    const getPropertyValue = target.getPropertyValue;
-    const setProperty = target.setProperty;
-
-    return new NativeProxy(target, {
-      __proto__: null,
-      get(obj, prop, receiver) {
-        if (typeof prop === 'symbol' || prop in obj) {
-          return reflectGet(obj, prop, receiver);
-        }
-        return reflectApply(getPropertyValue, obj, [camelToKebab(intrinsicString(prop))]);
-      },
-      set(obj, prop, value, receiver) {
-        if (typeof prop === 'symbol' || prop in obj) {
-          return reflectSet(obj, prop, value, receiver);
-        }
-        reflectApply(setProperty, obj, [camelToKebab(intrinsicString(prop)), value]);
-        return true;
-      },
-      has(obj, prop) {
-        if (typeof prop === 'symbol' || prop in obj) return true;
-        return typeof prop === 'string';
-      },
-    });
-  }
-
   function createComputedStyleProxy(styleObj) {
     function getPropertyValue(name) {
       const key = stringToLowerCase(stringTrim(intrinsicString(name)));
@@ -359,49 +242,6 @@ function installDom(global, native, options) {
         return getPropertyValue(camelToKebab(intrinsicString(prop)));
       },
     });
-  }
-
-  function createDatasetProxy(nodeId) {
-    return new NativeProxy(
-      {},
-      {
-        __proto__: null,
-        get(_, prop) {
-          if (typeof prop === 'symbol') return undefined;
-          const attr = 'data-' + camelToKebab(intrinsicString(prop));
-          const val = native.getAttr(nodeId, attr);
-          return val === null ? undefined : val;
-        },
-        set(_, prop, value) {
-          if (typeof prop === 'symbol') return false;
-          const attr = 'data-' + camelToKebab(intrinsicString(prop));
-          native.setAttr(nodeId, attr, intrinsicString(value));
-          return true;
-        },
-        deleteProperty(_, prop) {
-          if (typeof prop === 'symbol') return false;
-          const attr = 'data-' + camelToKebab(intrinsicString(prop));
-          native.removeAttr(nodeId, attr);
-          return true;
-        },
-        ownKeys() {
-          const pairs = jsonParse(native.getAttrsJson(nodeId));
-          const keys = newList();
-          for (let i = 0; i < pairs.length; i++) {
-            const k = pairs[i][0];
-            if (startsWithAt(k, 'data-', 0)) listPush(keys, kebabToCamel(stringSlice(k, 5)));
-          }
-          // 引擎按类数组复制这个列表，脚本拿不到它本身。
-          return keys;
-        },
-        getOwnPropertyDescriptor(_, prop) {
-          const attr = 'data-' + camelToKebab(intrinsicString(prop));
-          const val = native.getAttr(nodeId, attr);
-          if (val === null) return undefined;
-          return { __proto__: null, enumerable: true, configurable: true, value: val };
-        },
-      }
-    );
   }
 
   // classList：所属元素句柄存在垫片私有的 WeakMap 里，脚本改不了它指向哪个节点。
@@ -500,11 +340,17 @@ function installDom(global, native, options) {
       this.eventPhase = 0;
       // 与浏览器一致取 DOMHighResTimeStamp（文档创建以来的虚拟毫秒数，与 performance.now() 同一时间轴）。
       this.timeStamp = perfNow();
+      // 脚本创建 / 派发的事件都不是可信事件（宿主步骤与参考端一样经 click() 等合成）。
+      this.isTrusted = false;
       this._stopped = false;
       this._immediateStopped = false;
+      this._inPassive = false;
+      this._dispatching = false;
+      this._path = null;
     }
     preventDefault() {
-      if (this.cancelable) this.defaultPrevented = true;
+      // passive 监听器里调用无效（DOM §2.9「set the canceled flag」）。
+      if (this.cancelable && !this._inPassive) this.defaultPrevented = true;
     }
     stopPropagation() {
       this._stopped = true;
@@ -529,7 +375,7 @@ function installDom(global, native, options) {
   }
 
   // 监听器表：target → (type → 内部列表 [{fn, capture, once}])。列表与记录都不带原型。
-  function addListener(target, type, fn, capture, once) {
+  function addListener(target, type, fn, capture, once, passive) {
     let map = mapGet(listenerMap, target);
     if (!map) {
       map = new NativeMap();
@@ -541,9 +387,10 @@ function installDom(global, native, options) {
       mapSet(map, type, list);
     }
     for (let i = 0; i < list.length; i++) {
-      if (list[i].fn === fn && list[i].capture === capture) return;
+      if (list[i].fn === fn && list[i].capture === capture && !list[i].removed) return false;
     }
-    listPush(list, { __proto__: null, fn, capture, once });
+    listPush(list, { __proto__: null, fn, capture, once, passive: passive === true, removed: false });
+    return true;
   }
 
   function removeListener(target, type, fn, capture) {
@@ -554,7 +401,9 @@ function installDom(global, native, options) {
     const kept = newList();
     for (let i = 0; i < list.length; i++) {
       const e = list[i];
+      // 正在派发的快照里还留着它：打上 removed 标记，派发时跳过（DOM §2.10 的 removed 标志）。
       if (e.fn !== fn || e.capture !== capture) listPush(kept, e);
+      else e.removed = true;
     }
     mapSet(map, type, kept);
   }
@@ -577,11 +426,13 @@ function installDom(global, native, options) {
     for (let i = 0; i < snapshot.length; i++) {
       const entry = snapshot[i];
       if (event._immediateStopped) break;
+      if (entry.removed) continue;
       if (entry.capture !== capturePhase) continue;
       if (entry.once) {
         removeListener(target, type, entry.fn, entry.capture);
       }
       // 监听器抛错只上报、不打断后续监听器与事件传播（与浏览器一致）。
+      event._inPassive = entry.passive === true;
       try {
         if (typeof entry.fn === 'function') {
           reflectApply(entry.fn, current, [event]);
@@ -591,6 +442,7 @@ function installDom(global, native, options) {
       } catch (err) {
         reportError(err);
       }
+      event._inPassive = false;
     }
   }
 
@@ -628,29 +480,46 @@ function installDom(global, native, options) {
     native.reportError(text);
   }
 
-  // `<a href>` 的默认动作：由 Rust 沿祖先找 `<a>` 并判断协议（大小写不敏感、去首尾空白），
-  // 且只在宿主驱动的用户点击期间生效；脚本自行 dispatch 的点击不会产生宿主动作。
-  function maybeDispatchAnchorProtocol(target, event) {
-    if (event.type !== 'click' || event.defaultPrevented) return;
-    const id = weakMapGet(wrapperIds, target);
-    if (id !== undefined) native.activateAnchor(id);
-  }
-
   class EventTarget {
     addEventListener(type, fn, options) {
       if (!fn) return;
       const capture = normalizeCapture(options);
-      const once = intrinsicBoolean(options && typeof options === 'object' && options.once);
-      addListener(this, type, fn, capture, once);
+      const isObj = options !== null && typeof options === 'object';
+      const once = intrinsicBoolean(isObj && options.once);
+      const passive = intrinsicBoolean(isObj && options.passive);
+      const signal = isObj ? options.signal : undefined;
+      const target = this;
+      const key = intrinsicString(type);
+      // signal 选项：已中止则不添加；否则中止时移除（DOM §2.7 add an event listener）。
+      if (signal !== undefined && webHooks !== null) {
+        if (!webHooks.onAbort(signal, () => removeListener(target, key, fn, capture))) return;
+      }
+      addListener(this, key, fn, capture, once, passive);
     }
 
     removeEventListener(type, fn, options) {
-      removeListener(this, type, fn, normalizeCapture(options));
+      removeListener(this, intrinsicString(type), fn, normalizeCapture(options));
     }
 
     dispatchEvent(event) {
+      if (event === null || typeof event !== 'object' || !(event instanceof Event)) {
+        throw new intrinsicTypeError(
+          "Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
+      }
+      if (event._dispatching || event._initialized === false) {
+        throw new DOMException(
+          "Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.",
+          'InvalidStateError');
+      }
+      event._dispatching = true;
       event.target = this === windowEvents ? global : this;
       const path = buildEventPath(this);
+      event._path = newList();
+      for (let i = 0; i < path.length; i++) {
+        listPush(event._path, path[i] === windowEvents ? global : path[i]);
+      }
+      // click 的激活行为（复选框切换、<summary>、<label>）：派发前 legacy-pre-activation。
+      const activation = webHooks !== null ? webHooks.preActivation(this, event) : null;
       // 1. 捕获阶段（从 window/document 向下至目标父节点）
       event.eventPhase = 1;
       for (let i = path.length - 1; i > 0; i--) {
@@ -675,7 +544,9 @@ function installDom(global, native, options) {
       }
       event.currentTarget = null;
       event.eventPhase = 0;
-      maybeDispatchAnchorProtocol(this, event);
+      event._dispatching = false;
+      event._path = null;
+      if (webHooks !== null) webHooks.postActivation(activation, event);
       return !event.defaultPrevented;
     }
   }
@@ -849,21 +720,12 @@ function installDom(global, native, options) {
       const upper = stringToUpperCase(tagLower);
       super(id, 1, upper);
       defineData(this, 'tagName', upper);
-      defineData(this, '_style', createStyleProxy(id));
       defineData(this, '_classList', new DOMTokenList(id));
-      defineData(this, '_dataset', createDatasetProxy(id));
     }
-    get style() {
-      thisId(this);
-      return this._style;
-    }
+    // style / dataset 由 web_shim.js 按元素惰性创建（CSSStyleDeclaration 与 DOMStringMap）。
     get classList() {
       thisId(this);
       return this._classList;
-    }
-    get dataset() {
-      thisId(this);
-      return this._dataset;
     }
     get id() {
       return native.getAttr(thisId(this), 'id') || '';
@@ -1031,8 +893,8 @@ function installDom(global, native, options) {
     }
     click() {
       thisId(this);
-      const ev = new Event('click', { bubbles: true, cancelable: true });
-      this.dispatchEvent(ev);
+      // 合成 PointerEvent 并执行激活行为（web_shim.js clickElement）。
+      webHooks.clickElement(this);
     }
     getBoundingClientRect() {
       return jsonParse(native.getRectJson(thisId(this)));
@@ -1974,6 +1836,87 @@ function installDom(global, native, options) {
 
   // 节点交给脚本的唯一入口。句柄只来自原生桥的返回值（不经过任何脚本可改写的内建）；
   // getNodeInfoJson 同时校验句柄（已回收 / 代际不符抛 InvalidStateError）并把节点标为已暴露。
+  // ---------- <form> 的命名属性（HTML §4.10.3 HTMLFormElement） ----------
+  //
+  // 支持的属性名：表单所有者是这个 form 的列出元素（button / fieldset / input / object / output /
+  // select / textarea，不含 type=image 的 input）的 id 与 name，其次是表单所有者是它的 img 的
+  // id 与 name。接口带 [LegacyOverrideBuiltIns]：命名属性先于原型上的同名成员；带
+  // [LegacyUnenumerableNamedProperties]：不出现在属性枚举里。事件处理器内容属性的作用域链
+  // （document → 表单所有者 → 元素，HTML §8.1.8.1）靠它解析控件名。form 的包装对象因此是一个
+  // Proxy；陷阱里只用原生桥，不经可改写的包装属性，避免递归与脚本篡改。
+  // 未建模：「过去名称映射」（控件改名 / 移走后旧名仍指向它），多个同名控件时返回按树序的数组
+  // 而不是活的 RadioNodeList。
+  const LISTED_SELECTOR = 'button, fieldset, input, object, output, select, textarea';
+  const reflectHasOwn = intrinsicReflect.has;
+
+  function nearestFormAncestor(id) {
+    let cur = native.getParent(id);
+    while (cur >= 0) {
+      if (native.matches(cur, 'form')) return cur;
+      cur = native.getParent(cur);
+    }
+    return -1;
+  }
+
+  // 列出元素的表单所有者（HTML §4.10.17.3「重置表单所有者」）：有 form 内容属性时取同树中
+  // 第一个该 id 的元素（必须是 form），否则取最近的 form 祖先。
+  function listedFormOwner(id) {
+    const ref = native.getAttr(id, 'form');
+    if (ref === null) return nearestFormAncestor(id);
+    if (ref === '') return -1;
+    const forms = jsonParse(native.queryAllJson(documentHandle, 'form, [id]'));
+    for (let i = 0; i < forms.length; i++) {
+      if (native.getAttr(forms[i], 'id') === ref) return native.matches(forms[i], 'form') ? forms[i] : -1;
+    }
+    return -1;
+  }
+
+  function formNamedItem(formId, name) {
+    if (name === '') return undefined;
+    const hits = newList();
+    const named = (id) => native.getAttr(id, 'id') === name || native.getAttr(id, 'name') === name;
+    const listed = jsonParse(native.queryAllJson(documentHandle, LISTED_SELECTOR));
+    for (let i = 0; i < listed.length; i++) {
+      const id = listed[i];
+      if (native.matches(id, 'input') && stringToLowerCase(native.getAttr(id, 'type') || '') === 'image') continue;
+      if (named(id) && listedFormOwner(id) === formId) listPush(hits, id);
+    }
+    if (hits.length === 0) {
+      const imgs = jsonParse(native.queryAllJson(formId, 'img'));
+      for (let i = 0; i < imgs.length; i++) {
+        if (named(imgs[i]) && nearestFormAncestor(imgs[i]) === formId) listPush(hits, imgs[i]);
+      }
+    }
+    if (hits.length === 0) return undefined;
+    if (hits.length === 1) return wrapNode(hits[0]);
+    const out = new intrinsicArray(hits.length);
+    for (let i = 0; i < hits.length; i++) out[i] = wrapNode(hits[i]);
+    return out;
+  }
+
+  function formWrapper(id, inst) {
+    const lookup = (key) => (typeof key === 'string' ? formNamedItem(id, key) : undefined);
+    return new NativeProxy(inst, {
+      __proto__: null,
+      get(target, key, receiver) {
+        // 包装对象自身的内部数据属性（不可配置）保持原值，满足 Proxy 不变式。
+        if (objectHasOwn(target, key)) return reflectGet(target, key, receiver);
+        const v = lookup(key);
+        return v !== undefined ? v : reflectGet(target, key, receiver);
+      },
+      has(target, key) {
+        return lookup(key) !== undefined || reflectHasOwn(target, key);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        const own = intrinsicReflect.getOwnPropertyDescriptor(target, key);
+        if (own !== undefined) return own;
+        const v = lookup(key);
+        if (v === undefined) return undefined;
+        return { __proto__: null, value: v, writable: false, enumerable: false, configurable: true };
+      },
+    });
+  }
+
   function wrapNode(id) {
     const cached = mapGet(nodeCache, id);
     if (cached !== undefined) return cached;
@@ -1983,6 +1926,10 @@ function installDom(global, native, options) {
       inst = new Document(id);
     } else if (info.nodeType === 1) {
       inst = new HTMLElement(id, info.tag);
+      if (info.tag === 'form') {
+        weakMapSet(wrapperIds, inst, id);
+        inst = formWrapper(id, inst);
+      }
     } else if (info.nodeType === 3) {
       inst = new Text(id);
     } else if (info.nodeType === 8) {
@@ -2608,6 +2555,18 @@ function installDom(global, native, options) {
     },
     timeOrigin: virtualEpoch,
   };
+
+  // ---------- Web API 补全（web_shim.js）----------
+  // 在任何词典脚本运行前安装：包装会改树的原生调用（布局代、MutationObserver）、覆盖几何 /
+  // 计算样式 / style / dataset / classList，补事件子类、存储、DOMParser、TextEncoder、Intl 等。
+  webHooks = installWebApis({
+    __proto__: null,
+    global, native, wrapNode, wrapNullable, wrapIdList, idOf, thisId, tokenListId, domResult,
+    listenerMap, removeListener, newList, listPush, splitTokens, DOMException, Event, CustomEvent, ErrorEvent,
+    EventTarget, Node, Element, HTMLElement, Document, DocumentFragment, Text, Comment,
+    DOMTokenList, documentNode, windowEvents, reportError, scheduleCallback, setOpen,
+    nowMs: () => native.now(),
+  });
 
   // ---------- 调用栈不暴露垫片函数 ----------
   // QuickJS-ng 支持 V8 风格的 `Error.prepareStackTrace`：设置后，构造错误时会把每一帧做成 CallSite
@@ -3279,9 +3238,8 @@ function installDom(global, native, options) {
       reflectApply(originalDispatch, wrapNode(id), [ev]);
     },
     dispatchClick(id) {
-      const target = wrapNode(id);
-      const ev = new Event('click', { bubbles: true, cancelable: true });
-      reflectApply(originalDispatch, target, [ev]);
+      // 与参考端一样经 click()：禁用控件不派发，复选框 / <summary> / <label> 执行激活行为。
+      webHooks.clickElement(wrapNode(id));
     },
     dispatchFocus(id) {
       focusElement(wrapNode(id));
@@ -3301,6 +3259,8 @@ function installDom(global, native, options) {
       if (!entry.repeat) mapDelete(timerCallbacks, id);
       // 与浏览器一致：setTimeout / setInterval 只收注册时的附加参数，requestAnimationFrame 收时间戳。
       const args = entry.frame ? [perfNow()] : entry.args;
+      // HTML「更新渲染」：本帧的 scroll 事件先于 requestAnimationFrame 回调派发（web_shim.js）。
+      if (entry.frame && webHooks !== null) webHooks.runScrollSteps();
       try {
         reflectApply(entry.fn, global, args);
       } catch (err) {

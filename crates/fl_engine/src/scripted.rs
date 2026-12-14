@@ -1,12 +1,16 @@
 //! 只用于仓库的离线词典对照。JS 外链按内存资源表解析，宿主动作不会在此执行。
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use std::collections::BTreeMap;
 
 use fl_engine::dom::{DomTree, NodeKind, StyleSource};
+use fl_engine::script_layout::EngineLayout;
 use fl_engine::subframe::{
     frame_source, lazy_load_deferred, FrameSource, Sandbox, SubframeDoc, MAX_FRAMES,
 };
+use fl_engine::RenderOptions;
+use fl_script::LayoutProvider;
 use fl_script::{
     settle_frames, FrameElement, FrameSet, OriginPolicy, ScriptConfig, ScriptSession, SharedClock,
 };
@@ -104,6 +108,20 @@ pub(crate) fn validate_path(path: &Path) -> Result<(), String> {
 #[path = "css_comments.rs"]
 mod css_comments;
 
+/// 快照内联样式允许的 at-rule（`@font-face` 另按锁定字体逐条校验）。这些规则只组织或条件化
+/// 样式（媒体 / 容器 / 特性查询、级联层与作用域、动画关键帧、自定义属性注册、计数器样式），
+/// 本身不引入外部资源；只放宽规则种类，规则内的 `url()` 仍按下面的锁定字体清单校验。
+const SNAPSHOT_AT_RULES: [&str; 8] = [
+    "media",
+    "keyframes",
+    "container",
+    "scope",
+    "layer",
+    "property",
+    "supports",
+    "counter-style",
+];
+
 /// 快照允许为锁定字体注册别名和码位分段。先与样式解析器按同一规则移除注释，
 /// 再检查所有候选，不能只验证第一个 src，也不接受脚本给出的任意相对路径。
 fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
@@ -116,8 +134,18 @@ fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
             .is_some_and(|rest| rest.trim_start().starts_with('{'))
         {
             has_font = true;
-        } else if !rule.starts_with("media ") {
-            return Err("对照快照的内联样式只允许 @media 与锁定的 @font-face".into());
+        } else {
+            // 规则名：`@` 之后的标识符（`@supports(` / `@media(` 这类紧跟括号的写法同样取到名字）。
+            let name: String = rule
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            if !SNAPSHOT_AT_RULES.contains(&name.as_str()) {
+                return Err(format!(
+                    "对照快照的内联样式只允许 {} 与锁定的 @font-face",
+                    SNAPSHOT_AT_RULES.map(|r| format!("@{r}")).join("、")
+                ));
+            }
         }
     }
     if !has_font {
@@ -215,12 +243,25 @@ pub(crate) struct Snapshot {
     pub frames: Vec<Option<SubframeDoc>>,
 }
 
-fn script_config(clock: SharedClock, scripting: bool) -> ScriptConfig {
+/// 框架的脚本配置。`layout_provider` 只给主框架：同步布局按渲染同一套矩阵参数排主文档
+/// （见 `script_layout.rs`）；子框架的视口是 iframe 的内容盒，引擎还没有按子框架视口单独排版的
+/// 提供者，子框架的几何读取退回 `fl_script` 的近似几何（与合并前一致）。
+fn script_config(
+    clock: SharedClock,
+    scripting: bool,
+    layout_provider: Option<Arc<dyn LayoutProvider>>,
+) -> ScriptConfig {
     ScriptConfig {
         script_sources: Some([("vendor/jquery-3.7.1.min.js".to_owned(), JQUERY.to_owned())].into()),
         clock: Some(clock),
         host_driven: true,
         scripting,
+        layout_provider,
+        // 对照快照必须只由输入决定：墙钟上限是唯一与机器快慢有关的约束，并行测试或慢机器上同一
+        // 词典页会因墙钟作废、快机器上却跑完（同步布局的整页重排是不经 QuickJS 轮询点的原生代码，
+        // 调试构建里尤其慢）。关掉墙钟后会话仍受确定性的执行步预算（`instruction_budget`）与
+        // 每个任务的同步布局次数上限（`max_sync_layouts`）约束，结果与机器负载无关。
+        enforce_call_time_limit: false,
         ..ScriptConfig::default()
     }
 }
@@ -258,10 +299,13 @@ struct Page {
 }
 
 impl Page {
-    fn new(html: &str, path: &Path) -> Result<Self, String> {
+    fn new(html: &str, path: &Path, opts: &RenderOptions) -> Result<Self, String> {
         let clock = SharedClock::new(ScriptConfig::default().random_seed);
-        let session = ScriptSession::new(html, script_config(clock.clone(), true))?;
         let base_dir = path.parent().ok_or("缺少词典目录")?.to_path_buf();
+        // 脚本读几何 / 计算样式时按渲染同一套矩阵参数同步排版（见 script_layout.rs）。
+        let provider: Arc<dyn LayoutProvider> =
+            Arc::new(EngineLayout::new(base_dir.clone(), opts.clone()));
+        let session = ScriptSession::new(html, script_config(clock.clone(), true, Some(provider)))?;
         let mut page = Self {
             contexts: vec![Context {
                 session,
@@ -412,7 +456,7 @@ impl Page {
         let session = self.contexts[parent].session.open_frame(
             element.handle,
             &source,
-            script_config(clock.clone(), sandbox.scripts),
+            script_config(clock.clone(), sandbox.scripts, None),
             origin,
         )?;
         let index = self.contexts.len();
@@ -508,24 +552,29 @@ impl FrameSet for Page {
     }
 }
 
-fn load(html: &str, path: &Path) -> Result<Page, String> {
+fn load(html: &str, path: &Path, opts: &RenderOptions) -> Result<Page, String> {
     validate_path(path)?;
     if std::fs::read_to_string(path).map_err(|e| e.to_string())? != html {
         return Err("输入与词典语料内容不一致".into());
     }
-    Page::new(html, path)
+    Page::new(html, path, opts)
 }
 
-pub(crate) fn step_count(html: &str, path: &Path) -> Result<usize, String> {
-    load(html, path)?.step_count()
+pub(crate) fn step_count(html: &str, path: &Path, opts: &RenderOptions) -> Result<usize, String> {
+    load(html, path, opts)?.step_count()
 }
 
-pub(crate) fn snapshot(html: &str, path: &Path) -> Result<Snapshot, String> {
-    snapshot_step(html, path, 0)
+pub(crate) fn snapshot(html: &str, path: &Path, opts: &RenderOptions) -> Result<Snapshot, String> {
+    snapshot_step(html, path, 0, opts)
 }
 
-pub(crate) fn snapshot_step(html: &str, path: &Path, step: usize) -> Result<Snapshot, String> {
-    let mut page = load(html, path)?;
+pub(crate) fn snapshot_step(
+    html: &str,
+    path: &Path,
+    step: usize,
+    opts: &RenderOptions,
+) -> Result<Snapshot, String> {
+    let mut page = load(html, path, opts)?;
     page.run_steps(step)?;
     let (out, frames) = page.snapshot(0)?;
     check_resources(&out, path)?;
@@ -535,6 +584,21 @@ pub(crate) fn snapshot_step(html: &str, path: &Path, step: usize) -> Result<Snap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fl_engine::style::MatrixInjection;
+
+    /// 测试用渲染参数：与命令行默认值（360x640、dpr 2、16px、normal、层注入）一致。
+    fn opts() -> RenderOptions {
+        RenderOptions {
+            case_id: "scripted-test".into(),
+            viewport_width: 360.0,
+            viewport_height: 640.0,
+            device_pixel_ratio: 2.0,
+            font_size_px: 16.0,
+            line_height: "normal".into(),
+            matrix_injection: MatrixInjection::Layer,
+            hyphen_data_dir: None,
+        }
+    }
 
     #[test]
     fn scripted_frames_share_the_page_clock_and_load_before_their_parent() {
@@ -562,7 +626,7 @@ mod tests {
             }
             out
         };
-        let page = snapshot(&html, &path).unwrap();
+        let page = snapshot(&html, &path, &opts()).unwrap();
         assert_eq!(text(&page.html, "r"), "main 775");
         // 主框架先取第一个随机数；子框架脚本运行在 0 ms，30 ms 定时器与主框架的 40 ms 定时器交错触发。
         let frames: Vec<&SubframeDoc> = page.frames.iter().map(|f| f.as_ref().unwrap()).collect();
@@ -577,7 +641,7 @@ mod tests {
             let dom = DomTree::parse(&page.html);
             assert_eq!(dom.attr(find(&dom, mark), "class"), Some("on"), "{mark}");
         }
-        let stepped = snapshot_step(&html, &path, 1).unwrap();
+        let stepped = snapshot_step(&html, &path, 1, &opts()).unwrap();
         assert_eq!(stepped.frames.len(), 4);
         assert!(stepped.frames[3]
             .as_ref()
@@ -592,7 +656,7 @@ mod tests {
             validate_path(&repo().join("conformance/corpus/smoke/japanese/vertical.html")).is_err()
         );
         let file = repo().join("conformance/corpus/dict/mdx/styled-entry.html");
-        assert!(snapshot("<script></script>", &file).is_err());
+        assert!(snapshot("<script></script>", &file, &opts()).is_err());
         assert!(check_resources("<style>@font-face { src:url(x) }</style>", &file).is_err());
         assert!(check_resources("<link rel='stylesheet' href='other.css'>", &file).is_err());
         assert!(check_resources("<img src='other.png'>", &file).is_err());
@@ -632,7 +696,7 @@ mod tests {
                 if file.extension().is_some_and(|s| s == "html") {
                     validate_path(&file).unwrap();
                     let original = std::fs::read_to_string(&file).unwrap();
-                    snapshot(&original, &file)
+                    snapshot(&original, &file, &opts())
                         .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
                     count += 1;
                 }
@@ -649,7 +713,7 @@ mod tests {
         ] {
             let file = repo().join("conformance/corpus/dict/mdx").join(file);
             let original = std::fs::read_to_string(&file).unwrap();
-            let snapshot = snapshot(&original, &file).unwrap();
+            let snapshot = snapshot(&original, &file, &opts()).unwrap();
             let dom = DomTree::parse(&snapshot.html);
             assert!(dom.nodes.iter().any(|n| matches!(&n.kind, NodeKind::Element{attrs,..} if
                 attrs.get("class").is_some_and(|s| s.split_ascii_whitespace().any(|c| c==expected)))));
@@ -660,9 +724,9 @@ mod tests {
     fn jquery_step_snapshots() {
         let path = repo().join("conformance/corpus/dict/mdx/jquery-entry.html");
         let html = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(step_count(&html, &path).unwrap(), 3);
+        assert_eq!(step_count(&html, &path, &opts()).unwrap(), 3);
         for (step, expected) in [(1, None), (2, Some("expanded")), (3, Some("collapsed"))] {
-            let result = snapshot_step(&html, &path, step).unwrap();
+            let result = snapshot_step(&html, &path, step, &opts()).unwrap();
             let dom = DomTree::parse(&result.html);
             let by_id = |id: &str| {
                 dom.nodes
@@ -688,6 +752,6 @@ mod tests {
                 "步骤 {step}"
             );
         }
-        assert!(snapshot_step(&html, &path, 4).is_err());
+        assert!(snapshot_step(&html, &path, 4, &opts()).is_err());
     }
 }

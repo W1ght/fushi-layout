@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：模板热替换的变更日志。词条用 <template> 存义项行的样板，两个 MutationObserver 分别观察
+  模板内容（template.content）与模板元素本身（带 subtree）。点击「换样板」时脚本写模板的 innerHTML：
+  替换发生在模板内容上，所以记录的 target 是模板内容片段，addedNodes / removedNodes 是内容的新旧
+  子节点；观察模板元素的那个收不到任何记录（模板内容不是模板的后代）。日志与按新样板渲染的义项
+  一起写进页面。
+-->
+<title>MDX entry: template mutation records</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px }
+.row { padding: 2px 6px; margin: 2px 0; background: #f3f6fa; border-left: 3px solid #3a6ea5 }
+.row.alt { border-left-color: #b45309 }
+#log { margin-top: 6px; color: #5a6470; font-size: 12px }
+#swap { display: block; margin-top: 6px; width: 60px; height: 20px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<template id="tpl"><div class="row"><b class="n"></b> <span class="t"></span></div></template>
+<div id="list"></div>
+<div id="log">no records</div>
+<button id="swap" type="button"></button>
+<script>
+(function () {
+  var tpl = document.getElementById('tpl');
+  var list = document.getElementById('list');
+  var log = document.getElementById('log');
+  var lines = [];
+  function observer(name) {
+    return new MutationObserver(function (records) {
+      for (var i = 0; i < records.length; i++) {
+        var r = records[i];
+        lines.push(name + ': ' + r.type + ' target=' +
+          (r.target === tpl.content ? 'content' : r.target === tpl ? 'template' : r.target.nodeName) +
+          ' +' + r.addedNodes.length + ' -' + r.removedNodes.length +
+          ' first=' + (r.addedNodes[0] ? r.addedNodes[0].className : '-'));
+      }
+      log.textContent = lines.join(' | ');
+    });
+  }
+  observer('content').observe(tpl.content, { childList: true });
+  observer('element').observe(tpl, { childList: true, subtree: true, attributes: true });
+  var defs = ['a dash of salt', 'a short race'];
+  function render() {
+    list.textContent = '';
+    for (var i = 0; i < defs.length; i++) {
+      var frag = tpl.content.cloneNode(true);
+      frag.querySelector('.n').textContent = (i + 1) + '.';
+      frag.querySelector('.t').textContent = defs[i];
+      list.appendChild(frag);
+    }
+  }
+  render();
+  document.getElementById('swap').addEventListener('click', function () {
+    tpl.innerHTML = '<div class="row alt"><i class="n"></i> <span class="t"></span></div>';
+    render();
+  });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#swap" }
+]
+</script>
+</body>
+</html>

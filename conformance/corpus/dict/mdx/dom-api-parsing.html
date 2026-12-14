@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：词条片段解析。DOMParser 解析一段例句 HTML（其中的脚本不执行），<template> 克隆出列表项，
+  TextEncoder 统计 UTF-8 字节数、Intl.NumberFormat / DateTimeFormat 格式化频次与日期（UTC，确定），
+  MutationObserver 在微任务里收到插入记录后把条数画成色块宽度。
+-->
+<title>MDX entry: parsing helpers</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px }
+#ex li { height: 18px }
+.meta { height: 18px }
+#mo { height: 4px; background: #1d4e89 }
+#bytes { height: 4px; margin-top: 2px; background: #5a6470 }
+</style>
+</head>
+<body>
+<template id="row"><li><span class="n"></span> <span class="s"></span></li></template>
+<ol id="ex"></ol>
+<div class="meta" id="count"></div>
+<div class="meta" id="date"></div>
+<div id="mo"></div>
+<div id="bytes"></div>
+<script>
+(function () {
+  var list = document.getElementById('ex');
+  var seen = 0;
+  new MutationObserver(function (records) {
+    records.forEach(function (r) { seen += r.addedNodes.length; });
+    document.getElementById('mo').style.width = (seen * 30) + 'px';
+  }).observe(list, { childList: true });
+  var src = '<p>The <b>lamp</b> flickered.<script>document.title = "x"<\/script></p><p>Light the lamp.</p>';
+  var doc = new DOMParser().parseFromString(src, 'text/html');
+  var paras = doc.querySelectorAll('p');
+  var tpl = document.getElementById('row');
+  var bytes = 0;
+  for (var i = 0; i < paras.length; i++) {
+    var li = tpl.content.cloneNode(true);
+    li.querySelector('.n').textContent = String(i + 1) + '.';
+    li.querySelector('.s').textContent = paras[i].textContent;
+    list.appendChild(li);
+    bytes += new TextEncoder().encode(paras[i].textContent).length;
+  }
+  document.getElementById('bytes').style.width = bytes * 4 + 'px';
+  document.getElementById('count').textContent =
+    new Intl.NumberFormat('en-US').format(1234567) + ' hits · ' +
+    new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 }).format(0.0425);
+  document.getElementById('date').textContent =
+    new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(Date.UTC(2024, 1, 29)));
+})();
+</script>
+</body>
+</html>

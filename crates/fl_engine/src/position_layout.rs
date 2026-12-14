@@ -103,7 +103,7 @@ impl LayoutContext<'_> {
         inset_rect(self.padding_box(id), self.style(id).padding)
     }
 
-    fn move_positioned(&mut self, id: NodeId, dx: f64, dy: f64) {
+    pub(super) fn move_positioned(&mut self, id: NodeId, dx: f64, dy: f64) {
         if dx != 0. {
             self.shift_subtree_x(id, dx);
         }
@@ -174,9 +174,12 @@ impl LayoutContext<'_> {
                 s.position == Position::Sticky
                     && !matches!(s.display, Display::None | Display::Contents)
             }) {
-                // 粘性定位按快照的初始滚动位置（0）求偏移，祖先的粘性偏移已随子树平移。
-                let (dx, dy) = self.sticky_offset(c);
+                // 粘性定位先按滚动位置 0 求偏移，祖先的粘性偏移已随子树平移；脚本写入的滚动
+                // 偏移由 scroll_offset.rs 在平移被滚动内容之前按实际滚动位置补算。
+                let rect = self.box_rects.get(&c).copied();
+                let (dx, dy) = rect.map_or((0., 0.), |r| self.sticky_offset(c, r, [0., 0.]));
                 self.move_positioned(c, dx, dy);
+                self.sticky_applied.push((c, [dx, dy]));
             }
         }
         // 先放置直属子盒及相对偏移，再布局后代；固定定位不继承相对定位祖先的位移。
@@ -422,7 +425,7 @@ impl LayoutContext<'_> {
     }
 
     /// 最近的滚动容器祖先（overflow 为 hidden / scroll / auto；clip 不算）。
-    fn sticky_scroller(&self, id: NodeId) -> Option<NodeId> {
+    pub(super) fn sticky_scroller(&self, id: NodeId) -> Option<NodeId> {
         let mut node = self.dom.node(id).parent?;
         loop {
             let style = self.styles.get(&node)?;
@@ -457,12 +460,11 @@ impl LayoutContext<'_> {
         }
     }
 
-    /// Blink `ComputeStickyPositionConstraints` + `ComputeStickyOffset`（滚动位置 0）。
-    fn sticky_offset(&self, id: NodeId) -> (f64, f64) {
+    /// Blink `ComputeStickyPositionConstraints` + `ComputeStickyOffset(scroll_position)`。
+    /// `sticky` 是未加粘性偏移的边框盒；`scroll` 是粘性滚动容器（没有时为视口）的滚动位置。
+    /// 约束矩形在滚动内容坐标里随滚动位置平移（Blink `constraining_rect` 加上滚动偏移）。
+    pub(super) fn sticky_offset(&self, id: NodeId, sticky: Rect, scroll: [f64; 2]) -> (f64, f64) {
         let style = self.style(id);
-        let Some(sticky) = self.box_rects.get(&id).copied() else {
-            return (0., 0.);
-        };
         let Some(container) = self.sticky_container(id) else {
             return (0., 0.);
         };
@@ -476,6 +478,11 @@ impl LayoutContext<'_> {
                 width: self.viewport_width,
                 height: self.viewport_height,
             },
+        };
+        let constraining = Rect {
+            x: constraining.x + scroll[0],
+            y: constraining.y + scroll[1],
+            ..constraining
         };
         // 粘性容器矩形：容器的内容盒（容器即滚动容器时取可滚动溢出区域去掉内边距），
         // 再按粘性元素自身外边距内缩（LayoutIgnoreMarginsForSticky 未启用）。

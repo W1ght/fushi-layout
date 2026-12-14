@@ -1,0 +1,144 @@
+//! 脚本同步布局（`script_layout.rs`）的滚动原点、视口滚动与引擎计算样式回归。
+//! 只用无文字的盒子，不依赖本机字体。期望值按 Chromium（Blink scroll origin 语义、
+//! `ComputedStyleUtils` 序列化）手写。
+use std::path::PathBuf;
+
+use fl_engine::script_layout::EngineLayout;
+use fl_engine::{style::MatrixInjection, RenderOptions};
+use fl_script::{LayoutProvider, LayoutSnapshot};
+
+fn layout(html: &str) -> LayoutSnapshot {
+    let options = RenderOptions {
+        case_id: "script-scroll".into(),
+        viewport_width: 400.,
+        viewport_height: 300.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    EngineLayout::new(PathBuf::from("."), options)
+        .layout(html)
+        .unwrap()
+}
+
+#[test]
+fn rtl_container_scrolls_with_negative_scroll_left() {
+    let s = layout(
+        "<!doctype html><html><head></head><body style='margin:0'>\
+         <div style='direction:rtl;overflow:hidden;width:100px;height:50px' data-fl-scroll-offset='-40 0'>\
+         <div style='width:300px;height:10px'></div></div></body></html>",
+    );
+    let c = &s.elements["1/0"];
+    // 内容向左溢出 200：scrollLeft 取 [−200, 0]；写入 −40 后内容右移 40。
+    assert_eq!(c.scroll_range, [[-200.0, 0.0], [0.0, 0.0]]);
+    assert_eq!(c.scroll_offset, [-40.0, 0.0]);
+    assert_eq!(c.scroll_size, [300.0, 50.0]);
+    assert_eq!(s.elements["1/0/0"].border_box.x, -160.0);
+}
+
+#[test]
+fn rtl_offsets_are_clamped_into_the_origin_side() {
+    let s = layout(
+        "<!doctype html><html><head></head><body style='margin:0'>\
+         <div style='direction:rtl;overflow:hidden;width:100px;height:50px' data-fl-scroll-offset='30 0'>\
+         <div style='width:300px;height:10px'></div></div></body></html>",
+    );
+    // 正值超出 [−200, 0]，夹取为 0：内容不动。
+    assert_eq!(s.elements["1/0"].scroll_offset, [0.0, 0.0]);
+    assert_eq!(s.elements["1/0/0"].border_box.x, -200.0);
+}
+
+#[test]
+fn vertical_rl_container_maps_block_overflow_to_negative_scroll_left() {
+    let s = layout(
+        "<!doctype html><html><head></head><body style='margin:0'>\
+         <div style='writing-mode:vertical-rl;overflow:hidden;width:100px;height:50px' data-fl-scroll-offset='-30 0'>\
+         <div style='width:250px;height:10px'></div></div></body></html>",
+    );
+    // vertical-rl 的块流自右向左，溢出在左侧：scrollLeft 取 [−150, 0]。
+    let c = &s.elements["1/0"];
+    assert_eq!(c.scroll_range, [[-150.0, 0.0], [0.0, 0.0]]);
+    assert_eq!(c.scroll_offset, [-30.0, 0.0]);
+    assert_eq!(s.elements["1/0/0"].border_box.x, -120.0);
+}
+
+#[test]
+fn viewport_scroll_moves_everything_but_fixed_boxes() {
+    let s = layout(
+        "<!doctype html><html data-fl-viewport-scroll='0 100'><head></head><body style='margin:0'>\
+         <div style='height:1000px'></div>\
+         <div style='position:fixed;top:0;left:0;width:5px;height:5px'></div>\
+         <div style='position:absolute;top:20px;left:0;width:5px;height:5px'></div></body></html>",
+    );
+    assert_eq!(s.viewport_scroll_range, [[0.0, 0.0], [0.0, 700.0]]);
+    assert_eq!(s.viewport_scroll, [0.0, 100.0]);
+    assert_eq!(s.elements[""].border_box.y, -100.0);
+    assert_eq!(s.elements["1/0"].border_box.y, -100.0);
+    assert_eq!(s.elements["1/1"].border_box.y, 0.0, "fixed 不随视口滚动");
+    assert_eq!(
+        s.elements["1/2"].border_box.y, -80.0,
+        "初始包含块随文档滚动"
+    );
+    // 超出范围的请求夹取到 700。
+    let s = layout(
+        "<!doctype html><html data-fl-viewport-scroll='0 5000'><head></head><body style='margin:0'>\
+         <div style='height:1000px'></div></body></html>",
+    );
+    assert_eq!(s.viewport_scroll, [0.0, 700.0]);
+}
+
+#[test]
+fn border_styles_and_font_style_come_from_the_engine_cascade() {
+    let s = layout(
+        "<!doctype html><html><head><style>.k { border-left-style: inset !important }</style></head>\
+         <body style='margin:0'>\
+         <p class=k style='border-top:2px dashed red;border-left-style:solid;font-style:oblique 20deg'></p>\
+         <em></em>\
+         <div style='font:italic bold 12px/20px serif'><i style='font-style:inherit'></i></div>\
+         <div style='font-style:oblique'></div></body></html>",
+    );
+    let p = &s.elements["1/0"].style;
+    assert_eq!(p["border-top-style"], "dashed");
+    assert_eq!(p["border-top-width"], "2px");
+    assert_eq!(p["border-left-style"], "inset", "!important 层叠来自引擎");
+    assert_eq!(p["border-right-style"], "none");
+    assert_eq!(p["font-style"], "oblique 20deg");
+    // UA 样式表的 em { font-style: italic }。
+    assert_eq!(s.elements["1/1"].style["font-style"], "italic");
+    // font 简写在引擎里展开成长属性。
+    let d = &s.elements["1/2"].style;
+    assert_eq!(d["font-style"], "italic");
+    assert_eq!(d["font-weight"], "700");
+    assert_eq!(d["font-size"], "12px");
+    assert_eq!(d["line-height"], "20px");
+    assert_eq!(s.elements["1/2/0"].style["font-style"], "italic", "继承");
+    assert_eq!(s.elements["1/3"].style["font-style"], "oblique");
+}
+
+/// 粘性定位在脚本滚动之后按实际滚动位置求偏移（Blink StickyTranslation 挂在滚动容器的
+/// ScrollTranslation 之下，`ComputeStickyOffset(scroll_position)`）。期望值为 Chrome（CfT 158，
+/// --hide-scrollbars）实测的 `粘性元素.getBoundingClientRect().y − 容器.getBoundingClientRect().y`：
+/// a（scrollTop 50）0、b（scrollTop 70，受 section 末端限制）−10、c（scrollTop 5，未粘住）25。
+#[test]
+fn sticky_boxes_follow_the_script_scroll_position() {
+    let s = layout(
+        "<!doctype html><html><head></head><body style='margin:0'>\
+         <div style='overflow:hidden;width:100px;height:100px' data-fl-scroll-offset='0 50'>\
+         <div style='position:sticky;top:0;height:20px'></div><div style='height:300px'></div></div>\
+         <div style='overflow:hidden;width:100px;height:100px' data-fl-scroll-offset='0 70'>\
+         <section style='height:80px'><div style='position:sticky;top:0;height:20px'></div></section>\
+         <div style='height:300px'></div></div>\
+         <div style='overflow:hidden;width:100px;height:100px' data-fl-scroll-offset='0 5'>\
+         <div style='height:30px'></div><div style='position:sticky;top:10px;height:20px'></div>\
+         <div style='height:300px'></div></div></body></html>",
+    );
+    let rel = |container: &str, sticky: &str| {
+        s.elements[sticky].border_box.y - s.elements[container].border_box.y
+    };
+    assert_eq!(s.elements["1/0"].scroll_offset, [0.0, 50.0]);
+    assert_eq!(rel("1/0", "1/0/0"), 0.0);
+    assert_eq!(rel("1/1", "1/1/0/0"), -10.0);
+    assert_eq!(rel("1/2", "1/2/1"), 25.0);
+}
