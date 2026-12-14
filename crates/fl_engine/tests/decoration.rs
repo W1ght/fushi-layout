@@ -191,7 +191,7 @@ fn patterned_text_uses_inert_vectors_without_changing_legacy_commands() {
         &Axes::default(),
     )
     .unwrap();
-    assert_eq!(frame.schema, "fl-display/1");
+    assert_eq!(frame.schema, "fl-display/2");
     let paths: Vec<_> = frame
         .images
         .iter()

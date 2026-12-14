@@ -1,7 +1,7 @@
 //! CPU 端的圆角边框、溢出裁剪与图层合成。输入坐标、圆角和边框宽度均为 CSS px。
 use crate::aaa;
 use fl_engine::style::inset_radii;
-use tiny_skia::{Mask, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
 
 type Bounds = [f64; 4];
 type Radii = [[f64; 2]; 4];
@@ -248,6 +248,137 @@ pub(crate) fn composite(
         Transform::identity(),
         mask.as_ref(),
     );
+}
+
+/// fl-display/2 `push_path`：把视口 CSS px 中的路径映射到设备像素，用抗锯齿蒙版裁剪子图层。
+/// 空路径或退化路径不可见，整层丢弃。
+pub(crate) fn composite_path(
+    surface: &mut Pixmap,
+    child: &Pixmap,
+    dpr: f64,
+    rule: fl_engine::frame::FillRule,
+    path: &[fl_engine::frame::PathVerb],
+    antialias: bool,
+) {
+    use fl_engine::frame::{FillRule as Rule, PathVerb};
+    let px = |[x, y]: [f64; 2]| ((x * dpr) as f32, (y * dpr) as f32);
+    let mut builder = PathBuilder::new();
+    for verb in path {
+        match *verb {
+            PathVerb::Move { to } => {
+                let (x, y) = px(to);
+                builder.move_to(x, y);
+            }
+            PathVerb::Line { to } => {
+                let (x, y) = px(to);
+                builder.line_to(x, y);
+            }
+            PathVerb::Quad { ctrl, to } => {
+                let ((cx, cy), (x, y)) = (px(ctrl), px(to));
+                builder.quad_to(cx, cy, x, y);
+            }
+            PathVerb::Cubic { ctrl: [a, b], to } => {
+                let ((ax, ay), (bx, by), (x, y)) = (px(a), px(b), px(to));
+                builder.cubic_to(ax, ay, bx, by, x, y);
+            }
+            PathVerb::Close => builder.close(),
+        }
+    }
+    let Some(path) = builder.finish() else { return };
+    let Some(mut mask) = Mask::new(surface.width(), surface.height()) else {
+        return;
+    };
+    let fill = match rule {
+        Rule::Nonzero => FillRule::Winding,
+        Rule::Evenodd => FillRule::EvenOdd,
+    };
+    mask.fill_path(&path, fill, antialias, Transform::identity());
+    surface.draw_pixmap(
+        0,
+        0,
+        child.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        Some(&mask),
+    );
+}
+
+/// fl-display/2 `push_outside`：只保留圆角矩形之外的部分（Skia `ClipOp::kDifference`，抗锯齿）。
+/// 圆角矩形为空时不裁剪。
+pub(crate) fn composite_outside(
+    surface: &mut Pixmap,
+    child: &Pixmap,
+    dpr: f64,
+    bounds: Bounds,
+    radii: Radii,
+) {
+    let mut builder = PathBuilder::new();
+    let mask = if contour(&mut builder, dpr, bounds, radii) {
+        builder.finish().and_then(|path| {
+            let mut mask = Mask::new(surface.width(), surface.height())?;
+            mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+            mask.invert();
+            Some(mask)
+        })
+    } else {
+        None
+    };
+    surface.draw_pixmap(
+        0,
+        0,
+        child.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        mask.as_ref(),
+    );
+}
+
+/// fl-display/2 `stroke`：沿圆角矩形轮廓描边。轮廓与 `contour` 相同，从左上角圆弧之后的
+/// 上沿起点顺时针一周（Skia `addRRect(rrect, kCW, 0)`），虚线从起点按相位 0 展开。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stroke_round_rect(
+    surface: &mut Pixmap,
+    dpr: f64,
+    bounds: Bounds,
+    radii: Radii,
+    width: f64,
+    color: [u8; 4],
+    dash: Option<[f64; 2]>,
+    round_cap: bool,
+) {
+    if color[3] == 0 || !width.is_finite() || width <= 0. {
+        return;
+    }
+    let mut builder = PathBuilder::new();
+    if !contour(&mut builder, dpr, bounds, radii) {
+        return;
+    }
+    let Some(mut path) = builder.finish() else {
+        return;
+    };
+    if let Some([on, off]) = dash {
+        let intervals = vec![(on * dpr) as f32, (off * dpr) as f32];
+        let Some(effect) = tiny_skia::StrokeDash::new(intervals, 0.) else {
+            return;
+        };
+        let Some(dashed) = path.dash(&effect, 1.) else {
+            return;
+        };
+        path = dashed;
+    }
+    let stroke = tiny_skia::Stroke {
+        width: (width * dpr) as f32,
+        line_cap: if round_cap {
+            tiny_skia::LineCap::Round
+        } else {
+            tiny_skia::LineCap::Butt
+        },
+        ..Default::default()
+    };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+    paint.anti_alias = true;
+    surface.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
 #[cfg(test)]

@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>圆角点线与虚线边框：沿中线圆角矩形描边、闭合路径的段长与间隔、边多边形与圆角环裁剪</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.grid { display: flex; flex-wrap: wrap; gap: 7px; }
+.grid > div { box-sizing: border-box; color: #6a3d9a; }
+.r1 { border: 1px dashed; border-radius: 9px; width: 64px; height: 30px; }
+.r2 { border: 2px dashed; border-radius: 12px; width: 71px; height: 33px; }
+.r4 { border: 4px dashed; border-radius: 16px; width: 80px; height: 41px; }
+.r7 { border: 7px dashed; border-radius: 22px; width: 96px; height: 52px; }
+.o2 { border: 2px dotted; border-radius: 10px; width: 58px; height: 29px; }
+.o3 { border: 3px dotted; border-radius: 13px; width: 67px; height: 35px; }
+.o5 { border: 5px dotted; border-radius: 18px; width: 83px; height: 44px; }
+.o8 { border: 8px dotted; border-radius: 50%; width: 76px; height: 76px; }
+.pill { border: 3px dashed; border-radius: 999px; width: 110px; height: 26px; }
+.oneCorner { border: 4px dotted; border-top-left-radius: 20px; width: 70px; height: 40px; }
+.uneven { border-style: dashed; border-width: 2px 6px 4px 8px; border-radius: 18px 6px 24px 12px; width: 88px; height: 48px; }
+.smallRadius { border: 6px dashed; border-radius: 4px; width: 70px; height: 36px; }
+.fade { border: 4px dashed rgba(30, 110, 60, 0.45); border-radius: 15px; width: 78px; height: 38px; }
+.mixedColor { border: 5px dotted; border-color: #9a3d3d #3d6a9a #3d9a5a #9a7d3d; border-radius: 17px; width: 84px; height: 42px; }
+</style>
+</head>
+<body>
+<div class="grid">
+<div class="r1"></div><div class="r2"></div><div class="r4"></div><div class="r7"></div>
+<div class="o2"></div><div class="o3"></div><div class="o5"></div><div class="o8"></div>
+<div class="pill"></div><div class="oneCorner"></div><div class="uneven"></div><div class="smallRadius"></div>
+<div class="fade"></div><div class="mixedColor"></div>
+</div>
+</body>
+</html>

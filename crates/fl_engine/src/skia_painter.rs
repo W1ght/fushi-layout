@@ -5,7 +5,7 @@ use fl_engine::{
     display_list::PositionedGlyph,
     fonts::FontRegistry,
     fragments::Rect as Bounds,
-    frame::{Command, Frame, Linear, Radii, SCHEMA},
+    frame::{drop_shadow, Command, DropShadow, FillRule, Frame, Linear, PathVerb, Radii, SCHEMA},
     images::Image,
     style::inset_radii,
 };
@@ -421,6 +421,116 @@ fn draw_glyphs(
     Ok(())
 }
 
+/// 图层栈条目。`Save` 记录当前画布上的保存点；`Shadow` 表示随后的命令画进独立的
+/// 透明表面，出栈时再按投影合成到下一层画布。
+enum Saved<'a> {
+    Save(usize),
+    Shadow(&'a [DropShadow]),
+}
+
+/// fl-display/2 `push_path`：视口 CSS px 路径映射到设备像素。
+fn clip_path(rule: FillRule, verbs: &[PathVerb], dpr: f64) -> skia_safe::Path {
+    let px = |[x, y]: [f64; 2]| Point::new((x * dpr) as f32, (y * dpr) as f32);
+    let mut path = skia_safe::PathBuilder::new();
+    path.set_fill_type(match rule {
+        FillRule::Nonzero => skia_safe::PathFillType::Winding,
+        FillRule::Evenodd => skia_safe::PathFillType::EvenOdd,
+    });
+    for verb in verbs {
+        match *verb {
+            PathVerb::Move { to } => {
+                path.move_to(px(to));
+            }
+            PathVerb::Line { to } => {
+                path.line_to(px(to));
+            }
+            PathVerb::Quad { ctrl, to } => {
+                path.quad_to(px(ctrl), px(to));
+            }
+            PathVerb::Cubic { ctrl: [a, b], to } => {
+                path.cubic_to(px(a), px(b), px(to));
+            }
+            PathVerb::Close => {
+                path.close();
+            }
+        }
+    }
+    path.detach()
+}
+
+/// fl-display/2 `stroke`：路径与 Blink `Path::AddRoundedRect` 相同，即
+/// `addRRect(rrect, kCW, 0)`，虚线效果从起点按相位 0 展开。
+#[allow(clippy::too_many_arguments)]
+fn stroke_round_rect(
+    canvas: &Canvas,
+    dpr: f64,
+    rect: Bounds,
+    radii: Radii,
+    width: f64,
+    color: [u8; 4],
+    dash: Option<[f64; 2]>,
+    round_cap: bool,
+) {
+    let outline = shape(rect, radii, dpr);
+    if color[3] == 0 || outline.is_empty() || !width.is_finite() || width <= 0. {
+        return;
+    }
+    let mut builder = skia_safe::PathBuilder::new();
+    builder.add_rrect(outline, skia_safe::PathDirection::CW, 0);
+    let path = builder.detach();
+    let mut paint = ink(color);
+    paint
+        .set_anti_alias(true)
+        .set_style(skia_safe::paint::Style::Stroke)
+        .set_stroke_width((width * dpr) as f32)
+        .set_stroke_cap(if round_cap {
+            skia_safe::paint::Cap::Round
+        } else {
+            skia_safe::paint::Cap::Butt
+        });
+    if let Some([on, off]) = dash {
+        let intervals = [(on * dpr) as f32, (off * dpr) as f32];
+        let Some(effect) = skia_safe::PathEffect::dash(&intervals, 0.) else {
+            return;
+        };
+        paint.set_path_effect(effect);
+    }
+    canvas.draw_path(&path, &paint);
+}
+
+/// 读回投影图层，用两端共用的整数实现合成后画到父画布。
+/// 图层表面没有 LCD 像素排列，与 Chromium 透明滤镜层里的文字一样走灰阶抗锯齿。
+fn composite_shadow(
+    parent: &Canvas,
+    layer: &mut skia_safe::Surface,
+    dims: (i32, i32),
+    dpr: f64,
+    shadows: &[DropShadow],
+) -> Result<(), String> {
+    let (w, h) = (dims.0 as usize, dims.1 as usize);
+    let rgba = ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None);
+    let mut pixels = vec![0u8; w * h * 4];
+    if !layer
+        .canvas()
+        .read_pixels(&rgba, &mut pixels, rgba.min_row_bytes(), (0, 0))
+    {
+        return Err("无法读回投影图层".into());
+    }
+    let Some(out) = drop_shadow::compose(&pixels, w, h, dpr, shadows) else {
+        return Ok(());
+    };
+    let info = ImageInfo::new(
+        (out.width as i32, out.height as i32),
+        ColorType::RGBA8888,
+        AlphaType::Premul,
+        None,
+    );
+    let image = images::raster_from_data(&info, Data::new_copy(&out.pixels), info.min_row_bytes())
+        .ok_or("Skia 无法创建投影图像")?;
+    parent.draw_image(image, (out.x as f32, out.y as f32), None);
+    Ok(())
+}
+
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
     if frame.schema != SCHEMA {
         return Err("未知绘制协议".into());
@@ -437,8 +547,9 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     let geometry = PixelGeometry::RGBH;
     let props = SurfaceProps::new_with_text_properties(Default::default(), geometry, 1., 0.);
     let mut surface = surfaces::raster(&info, None, Some(&props)).ok_or("Skia 无法创建画布")?;
-    let canvas = surface.canvas();
-    canvas.clear(Color::WHITE);
+    surface.canvas().clear(Color::WHITE);
+    // 投影图层各自的透明表面，按入栈顺序排列。
+    let mut layers: Vec<skia_safe::Surface> = Vec::new();
     let manager = FontMgr::new();
     let faces = frame
         .fonts
@@ -467,8 +578,8 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     let mut text = crate::glyph_mask::Cache::new(crate::glyph_mask::Platform::Windows);
     let mut patterns = skia_svg::PatternCache::default();
     let mut instances = BTreeMap::new();
-    let mut saves = Vec::new();
-    // 与 `saves` 平行：该层是否开了透明图层。Skia 在透明图层里不出 LCD 文字。
+    let mut saves: Vec<Saved> = Vec::new();
+    // 与 `saves` 平行：该层是否开了透明图层（含投影图层的独立表面）。Skia 在透明图层里不出 LCD 文字。
     let mut layered: Vec<bool> = Vec::new();
     let mut consumed = None;
     let mut next_index = 0;
@@ -476,6 +587,10 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
         if index < next_index || consumed == Some(index) {
             continue;
         }
+        let canvas = match layers.last_mut() {
+            Some(layer) => layer.canvas(),
+            None => surface.canvas(),
+        };
         match command {
             Command::Push { opacity, clip } => {
                 if skia_border::draw(canvas, dpr, &commands[index..])? {
@@ -485,7 +600,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
                 }
-                saves.push(canvas.save());
+                saves.push(Saved::Save(canvas.save()));
                 if let Some(c) = clip {
                     canvas.clip_rrect(shape(c.rect, c.radii, dpr), None, true);
                 }
@@ -495,10 +610,64 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 }
                 layered.push(layer);
             }
-            Command::Pop => {
-                canvas.restore_to_count(saves.pop().ok_or("图层栈下溢")?);
-                layered.pop();
+            Command::PushShadow { shadows } => {
+                if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                let transparent = ImageInfo::new_n32(dims, AlphaType::Premul, None);
+                let layer =
+                    surfaces::raster(&transparent, None, None).ok_or("Skia 无法创建投影图层")?;
+                saves.push(Saved::Shadow(shadows));
+                layered.push(true);
+                layers.push(layer);
             }
+            Command::PushPath {
+                fill_rule,
+                path,
+                antialias,
+            } => {
+                if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                saves.push(Saved::Save(canvas.save()));
+                layered.push(false);
+                canvas.clip_path(&clip_path(*fill_rule, path, dpr), None, *antialias);
+            }
+            Command::PushOutside { clip } => {
+                if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                saves.push(Saved::Save(canvas.save()));
+                layered.push(false);
+                let hole = shape(clip.rect, clip.radii, dpr);
+                if !hole.is_empty() {
+                    canvas.clip_rrect(hole, skia_safe::ClipOp::Difference, true);
+                }
+            }
+            Command::Stroke {
+                rect,
+                radii,
+                width,
+                color,
+                dash,
+                round_cap,
+            } => stroke_round_rect(
+                canvas, dpr, *rect, *radii, *width, *color, *dash, *round_cap,
+            ),
+            Command::Pop => match {
+                layered.pop();
+                saves.pop().ok_or("图层栈下溢")?
+            } {
+                Saved::Save(count) => canvas.restore_to_count(count),
+                Saved::Shadow(shadows) => {
+                    let mut layer = layers.pop().ok_or("图层栈下溢")?;
+                    let parent = match layers.last_mut() {
+                        Some(layer) => layer.canvas(),
+                        None => surface.canvas(),
+                    };
+                    composite_shadow(parent, &mut layer, dims, dpr, shadows)?;
+                }
+            },
             Command::Box {
                 rect,
                 radii,
@@ -680,7 +849,10 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     }
     let mut output = Pixmap::new(w, h).ok_or("无法分配绘制帧")?;
     let rgba = ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None);
-    if !canvas.read_pixels(&rgba, output.data_mut(), rgba.min_row_bytes(), (0, 0)) {
+    if !surface
+        .canvas()
+        .read_pixels(&rgba, output.data_mut(), rgba.min_row_bytes(), (0, 0))
+    {
         return Err("无法读回 Skia 像素".into());
     }
     Ok(output)

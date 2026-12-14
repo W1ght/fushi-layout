@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>点线与虚线边框：Blink 段长、最佳间隔、细点线端点修正与透明图层</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.grid > div { box-sizing: border-box; color: #2a5d8f; }
+.d1 { border: 1px dashed; width: 61px; height: 22px; }
+.d2 { border: 2px dashed; width: 64px; height: 25px; }
+.d3 { border: 3px dashed; width: 59px; height: 28px; }
+.d5 { border: 5px dashed; width: 90px; height: 33px; }
+.p1 { border: 1px dotted; width: 60px; height: 21px; }
+.p2 { border: 2px dotted; width: 63px; height: 24px; }
+.p3 { border: 3px dotted; width: 66px; height: 27px; }
+.p3b { border: 3px dotted; width: 67px; height: 29px; }
+.p4 { border: 4px dotted; width: 70px; height: 30px; }
+.p6 { border: 6px dotted; width: 95px; height: 40px; }
+.short { border: 3px dashed; width: 11px; height: 11px; }
+.tiny { border: 6px dotted; width: 14px; height: 14px; }
+.tb { border-style: dashed none; border-width: 2px; width: 80px; height: 20px; }
+.lr { border-style: none dotted; border-width: 3px; width: 50px; height: 31px; }
+.alpha { border: 2px dashed rgba(200, 40, 40, 0.5); width: 70px; height: 26px; }
+.mixed { border: 2px dashed; border-color: #b03030 #2a5d8f #2a8f4d #8f6a2a; width: 72px; height: 28px; }
+.withsolid { border: 3px solid; border-top-style: dotted; border-bottom-style: dashed; width: 72px; height: 28px; }
+</style>
+</head>
+<body>
+<div class="grid">
+<div class="d1"></div><div class="d2"></div><div class="d3"></div><div class="d5"></div>
+<div class="p1"></div><div class="p2"></div><div class="p3"></div><div class="p3b"></div>
+<div class="p4"></div><div class="p6"></div><div class="short"></div><div class="tiny"></div>
+<div class="tb"></div><div class="lr"></div><div class="alpha"></div><div class="mixed"></div>
+<div class="withsolid"></div>
+</div>
+</body>
+</html>

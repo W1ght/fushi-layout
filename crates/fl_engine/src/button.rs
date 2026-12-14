@@ -143,6 +143,13 @@ impl Button {
         // 立体边框没有指定颜色时用常规浅灰基色；UA 颜色和显式值仍取各自的色值。
         std::array::from_fn(|i| shade(style.border_paint[i].resolve(gray(238)), i == 1 || i == 2))
     }
+    /// 交给帧的四条边。立体按钮边框已按 UA 基色改色，按实线交给帧；其余沿用元素样式。
+    pub(crate) fn edges(self, style: &ComputedStyle) -> [crate::frame::BorderEdge; 4] {
+        if !self.outset {
+            return style.border_edges();
+        }
+        self.edge_colors(style).map(crate::frame::BorderEdge::solid)
+    }
     pub(crate) fn native(self) -> bool {
         self.native
     }

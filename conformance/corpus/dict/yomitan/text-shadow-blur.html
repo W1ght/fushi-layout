@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-yomitan/text-shadow,dict-yomitan/styles-css,dict-yomitan/structured-content">
+<title>Yomitan text-shadow blur</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<!--
+  形态说明（内容原创）：带模糊半径的 text-shadow。覆盖：小半径（σ 换算后窗口为 1、2 的边界）、
+  中等半径、大半径光晕、偏移与模糊同时存在、多个模糊投影的叠放、em 单位的模糊半径，
+  以及深色底上的发光字。
+-->
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; line-height: 1.7; color: #202020; }
+.tiny { text-shadow: 0 0 1px #3355aa; }
+.small { text-shadow: 1px 1px 2px #555555; }
+.medium { font-size: 1.5em; text-shadow: 2px 3px 5px rgba(0, 0, 0, 0.45); }
+.glow { font-size: 1.5em; color: #fffbe8; text-shadow: 0 0 6px #ffb000, 0 0 14px #ff5000; }
+.night { display: inline-block; padding: 0.2em 0.6em; background: #14182a; }
+.em { text-shadow: 0.15em 0.15em 0.4em #7a3db8; }
+.layered { font-size: 1.3em; text-shadow: 0 0 3px #ffffff, 2px 2px 4px #e03030, -2px -2px 8px #3060e0; }
+</style>
+</head>
+<body>
+<div class="entry">
+<p class="tiny">ほのか【仄か】</p>
+<p class="small">かすかに見えるさま。</p>
+<p class="medium">月影</p>
+<p><span class="night"><span class="glow">蛍火</span></span></p>
+<p class="em">ぼかしの幅は字の大きさに従う。</p>
+<p class="layered">三重の影</p>
+</div>
+</body>
+</html>

@@ -36,6 +36,11 @@ impl BoxScale {
         scale
     }
 
+    /// 两轴的累计比例（可为负）。clip-path 等局部几何据此映射到视口。
+    pub fn factors(self) -> [f64; 2] {
+        [self.x, self.y]
+    }
+
     pub fn invertible(self) -> bool {
         self.x != 0. && self.y != 0. && self.x.is_finite() && self.y.is_finite()
     }

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>groove / ridge / inset / outset 边框：内外两半的明暗、currentColor 基色、窄边退化与圆角</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.grid { display: flex; flex-wrap: wrap; gap: 7px; }
+.grid > div { box-sizing: border-box; width: 72px; height: 40px; }
+.g6 { border: 6px groove #b8742a; }
+.r6 { border: 6px ridge #b8742a; }
+.g7 { border: 7px groove #3f6fa8; }
+.r9 { border: 9px ridge #5aa05a; }
+.g1 { border: 1px groove #8a2be2; }
+.r2 { border: 2px ridge #8a2be2; }
+.gCurrent { border: 8px groove; color: #c03030; }
+.rBlack { border: 6px ridge #000; }
+.gWhite { border: 6px groove #fff; background: #555; }
+.gAlpha { border: 8px groove rgba(40, 90, 160, 0.5); }
+.mixed3d { border-style: groove ridge inset outset; border-width: 8px; border-color: #7a5a2a; }
+.uneven { border-style: ridge; border-width: 4px 10px 6px 12px; border-color: #2a7a6a; }
+.gRound { border: 8px groove #a05a2a; border-radius: 14px; }
+.rRound { border: 10px ridge #2a5aa0; border-radius: 24px 6px; }
+.insetRound { border: 7px inset #6a8a2a; border-radius: 12px; }
+.grooveSolid { border: 8px solid #6a2a8a; border-top-style: groove; border-bottom-style: ridge; }
+</style>
+</head>
+<body>
+<div class="grid">
+<div class="g6"></div><div class="r6"></div><div class="g7"></div><div class="r9"></div>
+<div class="g1"></div><div class="r2"></div><div class="gCurrent"></div><div class="rBlack"></div>
+<div class="gWhite"></div><div class="gAlpha"></div><div class="mixed3d"></div><div class="uneven"></div>
+<div class="gRound"></div><div class="rRound"></div><div class="insetRound"></div><div class="grooveSolid"></div>
+</div>
+</body>
+</html>

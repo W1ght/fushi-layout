@@ -16,6 +16,8 @@ mod table_style;
 pub use table_style::{Role as TableRole, TableStyle};
 #[path = "button.rs"]
 mod button;
+#[path = "clip_path.rs"]
+pub(crate) mod clip_path;
 #[path = "columns.rs"]
 mod columns;
 #[path = "counters.rs"]
@@ -38,6 +40,8 @@ mod quirks;
 pub(crate) mod shadow;
 #[path = "svg_color.rs"]
 pub(crate) mod svg_color;
+#[path = "text_shadow.rs"]
+pub(crate) mod text_shadow;
 pub use effects::{inset_radii, Overflow};
 pub use position_style::Position;
 
@@ -47,6 +51,7 @@ use crate::data_url::{
 };
 use crate::dom::{DomTree, NodeId, NodeKind, StyleSource};
 use crate::fonts::FontRegistry;
+use crate::frame::{BorderEdge, BorderLine};
 #[path = "font_units.rs"]
 mod font_units;
 use font_units::FontUnits;
@@ -492,6 +497,8 @@ pub struct ComputedStyle {
     border_style_visible: [bool; 4],
     /// 各边 inset / outset 的明暗方向，绘制时由 border_colors() 改色。
     border_bevel: [Bevel; 4],
+    /// 各边的线型（含 groove / ridge / inset / outset），由帧按 Blink BoxBorderPainter 展开。
+    border_line: [BorderLine; 4],
     /// 兼容旧调用方，取首条可见边的颜色。绘制多色边框请用 border_colors()。
     pub border_color: [u8; 4],
     border_paint: [CascadedColor; 4],
@@ -515,6 +522,10 @@ pub struct ComputedStyle {
     pub order: i32,
     pub opacity: f64,
     pub(crate) shadows: Vec<shadow::Shadow>,
+    /// 继承属性 `text-shadow` 的计算值。
+    pub(crate) text_shadows: Vec<text_shadow::TextShadow>,
+    /// 非继承属性 `clip-path`；`None` 即 none。
+    pub(crate) clip_path: Option<clip_path::ClipPath>,
     pub(crate) color_filters: Vec<svg_color::Matrix>,
     pub border_radius: [[LengthPercentage; 2]; 4],
     pub overflow_x: Overflow,
@@ -612,6 +623,7 @@ impl ComputedStyle {
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
             border_bevel: [Bevel::Flat; 4],
+            border_line: [BorderLine::Solid; 4],
             border_color: [0, 0, 0, 255],
             gap: 0.0,
             row_gap: 0.0,
@@ -631,6 +643,8 @@ impl ComputedStyle {
             order: 0,
             opacity: 1.0,
             shadows: Vec::new(),
+            text_shadows: Vec::new(),
+            clip_path: None,
             color_filters: Vec::new(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
@@ -730,6 +744,7 @@ impl ComputedStyle {
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
             border_bevel: [Bevel::Flat; 4],
+            border_line: [BorderLine::Solid; 4],
             border_color: parent.color,
             gap: 0.0,
             row_gap: 0.0,
@@ -749,6 +764,8 @@ impl ComputedStyle {
             order: 0,
             opacity: 1.0,
             shadows: Vec::new(),
+            text_shadows: parent.text_shadows.clone(),
+            clip_path: None,
             color_filters: Vec::new(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
@@ -1735,6 +1752,8 @@ fn apply_declaration(
         || effects::apply(style, parent, key, val, ctx)
         || svg_color::apply(style, parent, key, val)
         || shadow::apply(style, parent, key, val, ctx)
+        || text_shadow::apply(style, parent, key, val, ctx)
+        || clip_path::apply(style, parent, key, val, ctx)
         || apply_transform_declaration(style, key, val, ctx)
 }
 
@@ -2294,8 +2313,29 @@ impl ComputedStyle {
         })
     }
 
+    /// 每条边交给帧的绘制参数，依次为上、右、下、左：未计明暗的颜色、线型，以及该边在局部
+    /// 坐标里是否为上边或左边。明暗由帧按 Blink `CalculateBorderStyleColor` 逐段计算，因为
+    /// groove / ridge 的一条边内外两半分别取暗色和亮色。立体线型（inset / outset / groove /
+    /// ridge）的颜色是 currentColor 时，Blink `ComputedStyleUtils::BorderSideColor` 以
+    /// rgb(238, 238, 238) 为基色。
+    pub fn border_edges(&self) -> [BorderEdge; 4] {
+        std::array::from_fn(|i| {
+            let line = self.border_line[i];
+            let base = if line.three_d() {
+                BEVEL_CURRENT_COLOR
+            } else {
+                self.color
+            };
+            BorderEdge {
+                color: self.border_paint[i].resolve(base),
+                line,
+                top_left: i == 0 || i == 3,
+            }
+        })
+    }
+
     /// 不计 inset / outset 明暗的边框颜色。合并边框模型里 inset / outset 按 ridge / groove
-    /// 绘制（CSS 2.2 §17.6.2.1），引擎尚未实现这两种线型，仍按指定颜色画实线。
+    /// 绘制（CSS 2.2 §17.6.2.1），合并边框尚未接入这两种线型，仍按指定颜色画实线。
     pub(crate) fn border_flat_colors(&self) -> [[u8; 4]; 4] {
         self.border_paint.map(|color| color.resolve(self.color))
     }
@@ -2628,7 +2668,7 @@ fn border_sides(name: &str, style: &ComputedStyle) -> Option<([usize; 4], usize)
 #[derive(Clone, Copy, Default)]
 struct Border {
     width: Option<f64>,
-    visible: Option<(bool, Bevel)>,
+    visible: Option<(bool, Bevel, BorderLine)>,
     color: Option<CascadedColor>,
 }
 
@@ -2652,7 +2692,8 @@ impl Border {
         }
         // 简写必须把未出现的子属性重置为初始值。
         edge.width.get_or_insert(3.);
-        edge.visible.get_or_insert((false, Bevel::Flat));
+        edge.visible
+            .get_or_insert((false, Bevel::Flat, BorderLine::Solid));
         edge.color.get_or_insert(CascadedColor::Current);
         Some(edge)
     }
@@ -2696,6 +2737,11 @@ fn apply_border_declaration(
                     parent.border_bevel[side]
                 } else {
                     Bevel::Flat
+                };
+                style.border_line[side] = if inherit {
+                    parent.border_line[side]
+                } else {
+                    BorderLine::Solid
                 };
             }
             if kind == "color" || kind == "all" {
@@ -2755,9 +2801,10 @@ fn apply_border_declaration(
         if let Some(w) = edge.width {
             style.border_raw_width[i] = w;
         }
-        if let Some((v, bevel)) = edge.visible {
+        if let Some((v, bevel, line)) = edge.visible {
             style.border_style_visible[i] = v;
             style.border_bevel[i] = bevel;
+            style.border_line[i] = line;
         }
         if let Some(c) = edge.color {
             style.border_paint[i] = c;
@@ -2960,19 +3007,31 @@ fn parse_border_width_token(tok: &str, ctx: LengthContext) -> Option<f64> {
     }
 }
 
-/// 线型记号：是否绘制，以及 inset / outset 的明暗方向。其余可见线型仍按实线绘制。
-fn parse_border_style(tok: &str) -> Option<(bool, Bevel)> {
+/// 线型记号：是否绘制、inset / outset 的明暗方向（供 border_colors 的其他调用方），以及线型。
+fn parse_border_style(tok: &str) -> Option<(bool, Bevel, BorderLine)> {
+    let flat = |line| Some((true, Bevel::Flat, line));
     match tok.to_ascii_lowercase().as_str() {
-        "none" | "hidden" => Some((false, Bevel::Flat)),
-        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" => Some((true, Bevel::Flat)),
-        "inset" => Some((true, Bevel::Inset)),
-        "outset" => Some((true, Bevel::Outset)),
+        "none" | "hidden" => Some((false, Bevel::Flat, BorderLine::Solid)),
+        "solid" => flat(BorderLine::Solid),
+        "groove" => flat(BorderLine::Groove),
+        "ridge" => flat(BorderLine::Ridge),
+        "dotted" => flat(BorderLine::Dotted),
+        "dashed" => flat(BorderLine::Dashed),
+        "double" => flat(BorderLine::Double),
+        "inset" => Some((true, Bevel::Inset, BorderLine::Inset)),
+        "outset" => Some((true, Bevel::Outset, BorderLine::Outset)),
         _ => None,
     }
 }
 
-/// inset / outset 边框颜色为 currentColor 时的基色（Blink `BorderSideColor`）。
+/// 立体边框颜色为 currentColor 时的基色（Blink `BorderSideColor`）。
 const BEVEL_CURRENT_COLOR: [u8; 4] = [238, 238, 238, 255];
+
+/// Blink `CalculateBorderStyleColor` 的取色：`dark` 为暗面（inset 的上、左边，outset 的右、下边），
+/// 否则为亮面。供帧在绘制 inset / outset / groove / ridge 的每一段时调用。
+pub(crate) fn border_shade(color: [u8; 4], dark: bool) -> [u8; 4] {
+    button::shade(color, dark)
+}
 
 /// CSS Backgrounds 3 §4.2 的 inset / outset：一侧取暗色、另一侧取亮色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

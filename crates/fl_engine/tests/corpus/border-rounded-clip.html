@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>带边框的圆角盒裁剪内容：内沿曲线的抗锯齿覆盖率</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.box { width: 90px; height: 60px; overflow: hidden; background: #f3efe6; }
+.box > div { height: 100%; background: linear-gradient(#000, #000) 0 0 / 100% 50% no-repeat #1e4b7a; }
+.a { border: 2px solid #222; border-radius: 10px; }
+.b { border: 5px solid #8a1c1c; border-radius: 16px; }
+.c { border: 1px solid #555; border-radius: 7px 22px; }
+.d { border: 3px solid #0c0c0c; border-radius: 30px / 14px; }
+.e { border: 4px solid #333; border-radius: 3px; }
+.f { border: 2px solid #ddd; border-radius: 50%; background: #111; }
+.f > div { background: #f0c040; }
+</style>
+</head>
+<body>
+<div class="grid">
+<div class="box a"><div></div></div><div class="box b"><div></div></div>
+<div class="box c"><div></div></div><div class="box d"><div></div></div>
+<div class="box e"><div></div></div><div class="box f"><div></div></div>
+</div>
+</body>
+</html>
