@@ -153,12 +153,38 @@ pub enum PathVerb {
     Close,
 }
 
+/// fl-display/2 背景 `box` 的可选字段 `bleed`：Blink `BoxDecorationData::ComputeBleedAvoidance`
+/// 在 frame 端求出的渗色规避方式（`kBackgroundBleedNone` 时省略该字段）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxBleed {
+    /// `kBackgroundBleedShrinkBackground`：背景按边框各边 `UsedWidth`（`widths`，上、右、下、左，
+    /// CSS px，与同一盒边框命令的宽度相同）乘 `fraction` 内缩后再画（实线等为 1/2，有双线边为
+    /// 1/6，`BackgroundContouredRectAdjustedForBleedAvoidance`）。
+    ShrinkBackground { widths: [f64; 4], fraction: f64 },
+    /// `kBackgroundBleedClipLayer`：按背景圆角矩形（吸附后的外框）抗锯齿裁剪并开透明图层，
+    /// 背景改画直角矩形；紧随其后的 `commands` 条命令（背景图、内阴影与边框）画在同一图层里，
+    /// 其中同色实线边框的快速路径改画内框的反向填充、复杂路径不再裁外框；图层在这些命令之后以
+    /// 透明度 1 按同一裁剪回写。
+    ClipLayer { commands: usize },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Command {
     Push {
         opacity: f64,
         clip: Option<Clip>,
+        /// cc `PaintOpBuffer::PlaybackFoldingIterator` 的单次绘制折叠（fl-display/2 加法字段，缺省
+        /// `false`、为 `false` 时不写出）：本层没有裁剪，层内恰好是一条在 Blink 里录成单个绘制
+        /// op 的 `box`，随即 `pop`。绘制端不建图层，把 `opacity` 并进这条盒的颜色
+        /// （`ScopedRasterFlags`：`setAlphaf(getAlphaf() · opacity)`）。
+        #[serde(default, skip_serializing_if = "is_false")]
+        fold: bool,
+        /// 裁剪矩形经过了 frame 端的变换映射（缩放平移直接改写坐标，或子帧的非平移仿射），
+        /// 不在 Blink 的局部像素网格上，绘制端不做像素吸附（缺省 `false`、为 `false` 时不写出）。
+        #[serde(default, skip_serializing_if = "is_false")]
+        transformed: bool,
     },
     Pop,
     /// 新透明图层（fl-display/2）。出栈时按 Blink 文字投影的合并滤镜合成：
@@ -210,6 +236,14 @@ pub enum Command {
         radii: Radii,
         widths: Option<[f64; 4]>,
         color: [u8; 4],
+        /// 背景的渗色规避（见 [`BoxBleed`]），只出现在 `widths` 为空的背景盒上；缺省为
+        /// `kBackgroundBleedNone`，省略时不写出。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bleed: Option<BoxBleed>,
+        /// 盒的几何经过了 frame 端的变换映射，绘制端不按 Blink `ToPixelSnappedRect` 吸附
+        /// （缺省 `false`、为 `false` 时不写出）。
+        #[serde(default, skip_serializing_if = "is_false")]
+        transformed: bool,
     },
     Image {
         resource: usize,
@@ -301,6 +335,27 @@ pub(crate) struct Scene {
     /// 实际绘制了盒的元素，按绘制顺序（供命中测试确定上下层）。不进入帧。
     pub(crate) paint_order: Vec<NodeId>,
 }
+/// 边框外框与各边宽度按 CSS 像素吸附：外沿与内沿各自对齐，宽度取两者之差。
+/// 变换已作用在局部 CSS 像素网格上，不能将映射后的半像素边缘再次取整。
+fn snapped_border(rect: Rect, widths: [f64; 4], transformed: bool) -> (Rect, [f64; 4]) {
+    let snap = |r| if transformed { r } else { snapped(r, 1.) };
+    let [t, r, b, l] = widths;
+    let inner = snap(Rect {
+        x: rect.x + l,
+        y: rect.y + t,
+        width: rect.width - l - r,
+        height: rect.height - t - b,
+    });
+    let rect = snap(rect);
+    let widths = [
+        inner.y - rect.y,
+        rect.x + rect.width - inner.x - inner.width,
+        rect.y + rect.height - inner.y - inner.height,
+        inner.x - rect.x,
+    ];
+    (rect, widths)
+}
+
 /// 分别对齐四条边，避免相邻盒出现缝隙。CSS 盒先对齐到 CSS 像素，
 /// 已经变换的盒保留映射后的精度，装饰线保留独立笔划坐标。
 pub(crate) fn snapped(rect: Rect, scale: f64) -> Rect {
@@ -344,6 +399,64 @@ impl Scene {
         }
     }
 
+    /// 命令表当前长度（记下背景盒的下标，供 [`Scene::set_background_bleed`] 回填）。
+    pub fn command_count(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// 给 `index` 处的背景盒写入 `BoxDecorationData::ComputeBleedAvoidance` 的结果。
+    /// `rect` / `widths` 与随后的 [`Scene::border_item`] 相同（内缩按边框命令的吸附宽度）；
+    /// ClipLayer 包住背景之后到当前为止的全部命令（背景图、内阴影与边框），延迟栅格资源插入后
+    /// 在 `materialize` 里重算命令数。
+    pub fn set_background_bleed(
+        &mut self,
+        index: usize,
+        avoidance: crate::paint_hints::BleedAvoidance,
+        rect: Rect,
+        widths: [f64; 4],
+        transformed: bool,
+    ) {
+        use crate::paint_hints::BleedAvoidance;
+        let value = match avoidance {
+            BleedAvoidance::None => return,
+            BleedAvoidance::ShrinkBackground { fraction } => BoxBleed::ShrinkBackground {
+                widths: snapped_border(rect, widths, transformed).1,
+                fraction,
+            },
+            BleedAvoidance::ClipLayer => {
+                let commands = self.commands.len().saturating_sub(index + 1);
+                if commands == 0 {
+                    return;
+                }
+                BoxBleed::ClipLayer { commands }
+            }
+        };
+        if let Some(Command::Box {
+            widths: None,
+            bleed,
+            ..
+        }) = self.commands.get_mut(index)
+        {
+            *bleed = Some(value);
+        }
+    }
+
+    /// 把 `start` 之后录下的盒与裁剪标成「已经过 frame 端的变换映射」（fl-display/2 的
+    /// `transformed`）：绘制端不再按 Blink 的局部像素网格吸附。
+    pub fn mark_transformed(&mut self, start: usize) {
+        for command in self.commands.iter_mut().skip(start) {
+            match command {
+                Command::Box { transformed, .. } => *transformed = true,
+                Command::Push {
+                    transformed,
+                    clip: Some(_),
+                    ..
+                } => *transformed = true,
+                _ => {}
+            }
+        }
+    }
+
     pub fn background_item(&mut self, rect: Rect, radii: Radii, color: [u8; 4], transformed: bool) {
         let rect = if transformed { rect } else { snapped(rect, 1.) };
         self.box_item(rect, radii, None, color);
@@ -360,22 +473,7 @@ impl Scene {
         edges: [BorderEdge; 4],
         transformed: bool,
     ) {
-        // 变换已作用在局部 CSS 像素网格上，不能将映射后的半像素边缘再次取整。
-        let snap = |r| if transformed { r } else { snapped(r, 1.) };
-        let [t, r, b, l] = widths;
-        let inner = snap(Rect {
-            x: rect.x + l,
-            y: rect.y + t,
-            width: rect.width - l - r,
-            height: rect.height - t - b,
-        });
-        let rect = snap(rect);
-        let widths = [
-            inner.y - rect.y,
-            rect.x + rect.width - inner.x - inner.width,
-            rect.y + rect.height - inner.y - inner.height,
-            inner.x - rect.x,
-        ];
+        let (rect, widths) = snapped_border(rect, widths, transformed);
         let Some(first) = widths.iter().position(|w| *w > 0.) else {
             return;
         };
@@ -423,12 +521,16 @@ impl Scene {
                         radii: [[0.; 2]; 4],
                         transform: None,
                     }),
+                    fold: false,
+                    transformed: false,
                 });
                 self.commands.push(Command::Box {
                     rect,
                     radii,
                     widths: Some(widths),
                     color: colors[i],
+                    bleed: None,
+                    transformed: false,
                 });
                 self.commands.push(Command::Pop);
                 self.legacy.push(DisplayItem::FillRect {
@@ -542,6 +644,8 @@ impl Scene {
             radii,
             widths,
             color,
+            bleed: None,
+            transformed: false,
         });
         self.legacy.push(match widths {
             None => DisplayItem::FillRect { rect, color },
@@ -574,9 +678,12 @@ impl Scene {
             .into_iter()
             .enumerate()
             .peekable();
+        // 原命令下标 → 插入栅格资源后的下标。
+        let mut remap = Vec::with_capacity(pending.len());
         self.commands.reserve(pending.len() + self.rasters.len());
         for (index, task) in std::mem::take(&mut self.rasters) {
             while pending.peek().is_some_and(|(i, _)| *i < index) {
+                remap.push(self.commands.len());
                 self.commands.push(pending.next().unwrap().1);
             }
             let Some((rect, pixmap)) = task(dpr, viewport, mode)? else {
@@ -589,7 +696,30 @@ impl Scene {
             budget -= area;
             self.raster_tiles(rect, &pixmap)?;
         }
-        self.commands.extend(pending.map(|(_, cmd)| cmd));
+        for (_, cmd) in pending {
+            remap.push(self.commands.len());
+            self.commands.push(cmd);
+        }
+        // ClipLayer 包住的命令（背景盒之后到最后一条边框命令）里插进了背景图等栅格资源。
+        for (o, &p) in remap.iter().enumerate() {
+            let n = match self.commands.get(p) {
+                Some(Command::Box {
+                    bleed: Some(BoxBleed::ClipLayer { commands }),
+                    ..
+                }) => *commands,
+                _ => continue,
+            };
+            let Some(&end) = remap.get(o + n) else {
+                continue;
+            };
+            if let Some(Command::Box {
+                bleed: Some(BoxBleed::ClipLayer { commands }),
+                ..
+            }) = self.commands.get_mut(p)
+            {
+                *commands = end - p;
+            }
+        }
         Ok(())
     }
 
@@ -657,6 +787,8 @@ impl Scene {
                     radii: [[0.; 2]; 4],
                     transform: None,
                 }),
+                fold: false,
+                transformed: false,
             });
         }
         self.image(src, rect);
@@ -821,6 +953,8 @@ impl Scene {
                         radii: [[0.; 2]; 4],
                         widths: None,
                         color: *color,
+                        bleed: None,
+                        transformed: false,
                     });
                     self.legacy.push(item);
                     return;
@@ -855,6 +989,8 @@ impl Scene {
                         radii: [[0.; 2]; 4],
                         widths: None,
                         color: *color,
+                        bleed: None,
+                        transformed: false,
                     });
                 }
                 if matches!(clip, Some(InkClip::Leading(_))) {
@@ -888,6 +1024,7 @@ impl Scene {
             // 半像素边框与文字的覆盖率都需要经历这一轮预乘颜色舍入。
             let backdrop = matches!(self.commands.first(),Some(Command::Box {
                 rect,color:[_,_,_,255],widths:None,radii,
+                ..
             }) if rect.x==0. && rect.y==0. && rect.width>=viewport[0]
                 && rect.height>=viewport[1] && *radii==[[0.;2];4]);
             self.commands.insert(
@@ -895,10 +1032,14 @@ impl Scene {
                 Command::Push {
                     opacity: 1.,
                     clip: None,
+                    fold: false,
+                    transformed: false,
                 },
             );
             self.commands.push(Command::Pop);
         }
+        // cc 的单次绘制 alpha 折叠在最终命令表上标注（子帧嵌入、栅格资源插入之后）。
+        crate::paint_hints::annotate_folds(&mut self.commands);
         let fonts = self
             .families
             .into_iter()
@@ -1337,7 +1478,8 @@ mod ink_tests {
                 frame.commands[usize::from(outside)],
                 Command::Push {
                     opacity: 1.,
-                    clip: None
+                    clip: None,
+                    ..
                 }
             ));
             assert!(matches!(frame.commands.last(), Some(Command::Pop)));

@@ -382,7 +382,7 @@ mod tests {
             .commands
             .iter()
             .position(|c| {
-                matches!(c, Command::Push { opacity, clip: Some(Clip { rect, radii, .. }) }
+                matches!(c, Command::Push { opacity, clip: Some(Clip { rect, radii, .. }), .. }
                     if *opacity == 1. && *rect == content && radii[0] == [4.; 2])
             })
             .expect("内容盒裁剪");

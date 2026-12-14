@@ -243,7 +243,7 @@ fn isolated_scrolling_is_specific_to_the_native_frame() {
         let isolated = |f: &Frame| {
             f.commands
                 .iter()
-                .any(|op| matches!(op,Command::Push{opacity,clip:None} if *opacity==1.))
+                .any(|op| matches!(op,Command::Push{opacity,clip:None, .. } if *opacity==1.))
         };
         assert!(!isolated(&portable));
         isolated(&native)
@@ -311,4 +311,80 @@ fn z_index_orders_nested_positioned_items_and_keeps_normal_content() {
         })
         .collect();
     assert_eq!(fills, [1, 2, 3, 4, 5]);
+}
+
+/// frame 端按 Blink `ComputeBleedAvoidance` 给背景盒写 `bleed`，按 cc 单次绘制折叠给 `push` 写 `fold`。
+#[test]
+fn bleed_avoidance_and_alpha_fold_are_decided_by_the_frame() {
+    use fl_engine::frame::BoxBleed;
+    let bleed_of = |css: &str| -> Option<BoxBleed> {
+        let html = format!(
+            "<style>body{{margin:0}}div{{width:20px;height:14px;border-radius:9px;background:red;{css}}}</style><div></div>"
+        );
+        let (_, _, frame) = render_frame(
+            DomTree::parse(&html),
+            Path::new("."),
+            &options(),
+            &Axes::default(),
+        )
+        .unwrap();
+        frame.commands.iter().find_map(|c| match c {
+            Command::Box {
+                widths: None,
+                color: [255, 0, 0, 255],
+                bleed,
+                ..
+            } => Some(*bleed),
+            _ => None,
+        })?
+    };
+    assert_eq!(
+        bleed_of("border:3px solid #000"),
+        Some(BoxBleed::ShrinkBackground {
+            widths: [3.; 4],
+            fraction: 0.5,
+        })
+    );
+    // 设备宽度不小于 3 的双线：内缩 1/6。
+    assert_eq!(
+        bleed_of("border:3px double #000"),
+        Some(BoxBleed::ShrinkBackground {
+            widths: [3.; 4],
+            fraction: f64::from(1.0_f32 / 6.),
+        })
+    );
+    // 半透明、hidden、点线的边不遮住背景边缘：图层裁剪，包住其后的边框命令。
+    for css in [
+        "border:3px solid rgba(0,0,255,.5)",
+        "border:3px solid #000;border-right-style:hidden",
+        "border:3px dotted #000",
+    ] {
+        assert!(
+            matches!(bleed_of(css), Some(BoxBleed::ClipLayer { commands }) if commands > 0),
+            "{css}"
+        );
+    }
+    // 没有边框或没有圆角时不做渗色规避。
+    assert_eq!(bleed_of(""), None);
+    assert_eq!(bleed_of("border:3px solid #000;border-radius:0"), None);
+
+    let html = "<style>body{margin:0}div{width:20px;height:14px;background:blue;opacity:.3}</style><div></div>";
+    let (_, _, frame) = render_frame(
+        DomTree::parse(html),
+        Path::new("."),
+        &options(),
+        &Axes::default(),
+    )
+    .unwrap();
+    assert!(frame.commands.iter().any(|c| matches!(
+        c,
+        Command::Push {
+            opacity,
+            fold: true,
+            ..
+        } if (*opacity - 0.3).abs() < 1e-6
+    )));
+    // 加法字段取缺省值时不写出。
+    let json = serde_json::to_string(&frame).unwrap();
+    assert!(!json.contains("\"bleed\"") && !json.contains("\"transformed\""));
 }

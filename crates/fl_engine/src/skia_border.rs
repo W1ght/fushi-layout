@@ -71,11 +71,13 @@ impl Ring {
             let [Command::Push {
                 opacity,
                 clip: Some(clip),
+                ..
             }, Command::Box {
                 rect: bounds,
                 radii: corners,
                 widths: Some(sides),
                 color,
+                ..
             }, Command::Pop] = commands.get(i * 3..i * 3 + 3)?
             else {
                 return None;

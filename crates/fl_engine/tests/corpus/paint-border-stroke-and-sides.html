@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>边框描边与逐边裁剪：简单 DRRect 改画描边圆角矩形（含 1px hairline）、直角描边的空中线与单维退化、圆角缺边的 ClipBorderSidePolygon（软 / 硬斜接、半透明图层）、内框不可渲染时的复杂路径</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 6px; font-family: var(--fl-font-latin); background: #f3efe6; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; align-items: flex-start; }
+.row > div { width: 44px; height: 30px; }
+/* 四边等宽、各角同心等距：IsSimpleDRRect 成立，FillDRRect 改为 drawRRect 描边（SkStroke） */
+.ring { border: 4px solid #2b5d7c; border-radius: 10px; }
+.ring-thin { border: 1px solid #8a2d52; border-radius: 6px; }
+.ring-alpha { border: 3px solid rgba(20, 90, 40, 0.6); border-radius: 15px; }
+/* 各向异性的角：不是简单 DRRect，仍是 drawDRRect */
+.ring-ellipse { border: 3px solid #5e3b1d; border-radius: 14px / 6px; }
+/* 直角等宽描边，中线矩形为空：宽高都不足两倍边宽 */
+.empty-mid { width: 4px !important; height: 4px !important; border: 5px solid #3d2f6b; }
+/* 只有一个维度有效：中线退化成线段，画来回折返的闭合路径并描边 */
+.thin-mid { width: 0 !important; height: 26px !important; border: 4px solid #7b1f1f; }
+/* 圆角且缺边：外框 AA 裁剪、裁掉内框，再逐边 ClipBorderSidePolygon（缺失的相邻边为软斜接） */
+.top-only { border-top: 5px solid #1d4e89; border-radius: 12px; }
+.three { border: 4px solid #6a1b4d; border-bottom: 0; border-radius: 13px 13px 6px 6px; }
+.corner-pair { border-style: solid; border-color: #20656a; border-width: 6px 0 0 6px; border-radius: 16px 4px; }
+/* 半透明且含相邻边：同一个透明度组在一个图层里以不透明色画，再按裁剪回写 */
+.alpha-pair { border-style: solid; border-color: rgba(150, 40, 10, 0.55); border-width: 5px 5px 0 0; border-radius: 10px; }
+/* 半透明但只有一条边：不建图层 */
+.alpha-one { border-left: 6px solid rgba(30, 30, 140, 0.45); border-radius: 9px 0 0 9px; }
+/* 边宽大于半径空间：内框圆角互相重叠（!IsRenderable），快速路径不适用 */
+.overlap { width: 20px !important; height: 12px !important; border-style: solid; border-color: #445522; border-width: 2px 12px 9px 3px; border-radius: 22px 3px 18px 8px; }
+</style>
+</head>
+<body>
+<div class="row"><div class="ring"></div><div class="ring-thin"></div><div class="ring-alpha"></div><div class="ring-ellipse"></div></div>
+<div class="row"><div class="empty-mid"></div><div class="thin-mid"></div><div class="top-only"></div><div class="three"></div></div>
+<div class="row"><div class="corner-pair"></div><div class="alpha-pair"></div><div class="alpha-one"></div><div class="overlap"></div></div>
+</body>
+</html>

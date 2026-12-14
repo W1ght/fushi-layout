@@ -22,13 +22,27 @@
 //!
 //! 定点运算按 Skia 的语义写成显式的 `wrapping_*`（C++ 里溢出即按补码回绕）或饱和（`SkSafe32`）。
 //!
-//! 未移植：`SkScan::FillPath`（裁剪后的包围盒左移 2 位放不进 16 位时 Skia 改走非抗锯齿扫描，
-//! 这里不画）、透视矩阵。
+//! 裁剪后的包围盒左移 2 位放不进 16 位时 Skia 改走非抗锯齿的 `SkScan::FillPath`，移植在
+//! `aaa_scan.rs`。未移植：透视矩阵。
 
 #[path = "aaa_blit.rs"]
 mod blit;
 #[path = "aaa_clip.rs"]
 mod clip;
+#[path = "aaa_dash.rs"]
+pub(crate) mod dash;
+#[path = "aaa_draw.rs"]
+pub(crate) mod draw;
+#[path = "aaa_geom.rs"]
+mod geom;
+#[path = "aaa_hair.rs"]
+mod hair;
+#[path = "aaa_measure.rs"]
+mod measure;
+#[path = "aaa_scan.rs"]
+mod scan;
+#[path = "aaa_stroke.rs"]
+pub(crate) mod stroke;
 
 use blit::{MaskRef, Sink};
 use tiny_skia::Transform;
@@ -286,7 +300,7 @@ fn quick_div(a: i32, b: i32) -> i32 {
 // ───────────────────────────── 几何 ─────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Pt {
+pub(crate) struct Pt {
     x: f32,
     y: f32,
 }
@@ -1139,11 +1153,19 @@ pub(crate) struct Path {
     weights: Vec<f32>,
     /// `fLastMoveIndex`。
     last_move: usize,
+    /// 已知为凸（`fConvexity` 为某个凸方向）：只有空路径上 `addRect` / `addOval` / `addRRect`、
+    /// 以及 `SkPath::Oval` / `SkPath::RRect`（`setupIsA`）会记下；之后再起新轮廓即回到未知。
+    known_convex: bool,
 }
 
 impl Path {
     pub(crate) fn new() -> Path {
         Path::default()
+    }
+
+    /// `is_empty_or_moves`：没有动词，或只有一个 move。
+    fn is_empty_or_moves(&self) -> bool {
+        self.verbs.is_empty() || (self.verbs.len() == 1 && self.verbs[0] == Verb::Move)
     }
 
     /// `SkPathBuilder::ensureMove`：空路径补 (0, 0)，紧跟 close 时补回到上一个起点的 move。
@@ -1168,6 +1190,8 @@ impl Path {
             self.last_move = self.pts.len();
             self.pts.push(Pt { x, y });
             self.verbs.push(Verb::Move);
+            // 新轮廓：fConvexity = kUnknown（kOval / kRRect 的 IsA 也随之失效）。
+            self.known_convex = false;
         }
     }
 
@@ -1253,54 +1277,374 @@ impl Path {
             pts,
             weights: Vec::new(),
             last_move,
+            known_convex: false,
         }
     }
 
-    /// 转成 tiny-skia 路径，供只有 tiny-skia 实现的几何运算（描边 `SkStroke`、虚线
-    /// `SkDashPath`）使用。tiny-skia 没有圆锥曲线：圆锥按 `SkAutoConicToQuads`（容差 0.25，
-    /// 与边构建时相同）拆成二次曲线。空路径返回 `None`。
-    pub(crate) fn to_tiny(&self) -> Option<tiny_skia::Path> {
-        let mut b = tiny_skia::PathBuilder::new();
-        let (mut pi, mut wi) = (0, 0);
-        for verb in &self.verbs {
-            let p = &self.pts;
-            match verb {
-                Verb::Move => {
-                    b.move_to(p[pi].x, p[pi].y);
-                    pi += 1;
-                }
-                Verb::Line => {
-                    b.line_to(p[pi].x, p[pi].y);
-                    pi += 1;
-                }
-                Verb::Quad => {
-                    b.quad_to(p[pi].x, p[pi].y, p[pi + 1].x, p[pi + 1].y);
-                    pi += 2;
-                }
-                Verb::Conic => {
-                    let w = self.weights.get(wi).copied().unwrap_or(1.);
-                    wi += 1;
-                    let quads = clip::conic_to_quads(&[p[pi - 1], p[pi], p[pi + 1]], w, CONIC_TOL);
-                    for q in quads.windows(3).step_by(2) {
-                        b.quad_to(q[1].x, q[1].y, q[2].x, q[2].y);
-                    }
-                    pi += 2;
-                }
-                Verb::Cubic => {
-                    b.cubic_to(
-                        p[pi].x,
-                        p[pi].y,
-                        p[pi + 1].x,
-                        p[pi + 1].y,
-                        p[pi + 2].x,
-                        p[pi + 2].y,
-                    );
-                    pi += 3;
-                }
-                Verb::Close => b.close(),
+    /// `SkPathBuilder::addRect(rect, kCW, index)` → `SkPathRawShapes::Rect`：四角依次为
+    /// 左上、右上、右下、左下，从 `index` 起顺时针。
+    pub(crate) fn add_rect(&mut self, r: [f32; 4], index: usize) {
+        let was_empty = self.is_empty_or_moves();
+        let p = rect_corners(r);
+        let i = index % 4;
+        self.move_to(p[i].x, p[i].y);
+        for k in 1..4 {
+            let q = p[(i + k) % 4];
+            self.line_to(q.x, q.y);
+        }
+        self.close();
+        if was_empty {
+            self.known_convex = true;
+        }
+    }
+
+    /// `SkPathBuilder::addOval(oval, kCW, index)` → `set_as_oval`：四个端点为上、右、下、左的
+    /// 边中点，控制点取矩形角，权重 √2/2。
+    pub(crate) fn add_oval(&mut self, r: [f32; 4], index: usize) {
+        let was_empty = self.is_empty_or_moves();
+        self.push_oval(r, index);
+        if was_empty {
+            self.known_convex = true;
+        }
+    }
+
+    fn push_oval(&mut self, r: [f32; 4], index: usize) {
+        let o = oval_points(r);
+        let c = rect_corners(r);
+        let i = index % 4;
+        self.move_to(o[i].x, o[i].y);
+        for k in 0..4 {
+            // SkPath_RectPointIterator(r, kCW, index).next()
+            let ctrl = c[(index + k + 1) % 4];
+            let end = o[(i + k + 1) % 4];
+            self.conic_to(ctrl.x, ctrl.y, end.x, end.y, ROOT2_OVER2);
+        }
+        self.close();
+    }
+
+    /// `SkPathBuilder::addRRect(rrect, kCW, index)`：先按 `SimplifyRRect` 退化为矩形 / 椭圆，
+    /// 否则 `set_as_rrect`（四个角无论半径是否为零都写成圆锥曲线）。
+    pub(crate) fn add_rrect(&mut self, rr: &RRect, index: usize) {
+        let index = index % 8;
+        match rr.kind {
+            RRectType::Empty | RRectType::Rect => return self.add_rect(rr.rect, index.div_ceil(2)),
+            RRectType::Oval => return self.add_oval(rr.rect, index / 2),
+            _ => {}
+        }
+        let was_empty = self.is_empty_or_moves();
+        let p = rrect_points(rr);
+        let c = rect_corners(rr.rect);
+        // 顺时针时奇数起点先画圆锥曲线；以圆锥曲线开头时最后一条直线由 close 补上。
+        let starts_with_conic = index & 1 == 1;
+        let mut rr_i = index;
+        let mut rect_i = index / 2;
+        let mut next_rr = || {
+            rr_i = (rr_i + 1) % 8;
+            p[rr_i]
+        };
+        let mut next_rect = || {
+            rect_i = (rect_i + 1) % 4;
+            c[rect_i]
+        };
+        self.move_to(p[index].x, p[index].y);
+        if starts_with_conic {
+            for _ in 0..3 {
+                let ctrl = next_rect();
+                let end = next_rr();
+                self.conic_to(ctrl.x, ctrl.y, end.x, end.y, ROOT2_OVER2);
+                let line = next_rr();
+                self.line_to(line.x, line.y);
+            }
+            let ctrl = next_rect();
+            let end = next_rr();
+            self.conic_to(ctrl.x, ctrl.y, end.x, end.y, ROOT2_OVER2);
+        } else {
+            for _ in 0..4 {
+                let line = next_rr();
+                self.line_to(line.x, line.y);
+                let ctrl = next_rect();
+                let end = next_rr();
+                self.conic_to(ctrl.x, ctrl.y, end.x, end.y, ROOT2_OVER2);
             }
         }
-        b.finish()
+        self.close();
+        if was_empty {
+            self.known_convex = true;
+        }
+    }
+
+    /// `SkPath::Rect(r)`（默认 kCW、起点 0）。`SkPathData::Rect` 不记凸性，用时再算。
+    pub(crate) fn rect(r: [f32; 4]) -> Path {
+        let mut path = Path::new();
+        path.add_rect(r, 0);
+        path.known_convex = false;
+        path
+    }
+
+    /// `SkPath::Oval(r)`（默认 kCW、起点 1）；`setupIsA` 记为凸。
+    pub(crate) fn oval(r: [f32; 4]) -> Path {
+        let mut path = Path::new();
+        path.add_oval(r, 1);
+        path
+    }
+
+    /// `SkPath::RRect(rr)`（默认 kCW、起点 6）：`SimplifyRRect` 退化时分别为 `SkPath::Rect`
+    /// （起点 3）与 `SkPath::Oval`（起点 3）。
+    pub(crate) fn rrect(rr: &RRect) -> Path {
+        let mut path = Path::new();
+        path.add_rrect(rr, 6);
+        if matches!(rr.kind, RRectType::Empty | RRectType::Rect) {
+            path.known_convex = false;
+        }
+        path
+    }
+}
+
+/// `SK_ScalarRoot2Over2`（0.707106781f，与 `FRAC_1_SQRT_2` 是同一个 f32）。
+const ROOT2_OVER2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// `SkPath_RectPointIterator` 的四个点。
+fn rect_corners(r: [f32; 4]) -> [Pt; 4] {
+    [
+        Pt { x: r[0], y: r[1] },
+        Pt { x: r[2], y: r[1] },
+        Pt { x: r[2], y: r[3] },
+        Pt { x: r[0], y: r[3] },
+    ]
+}
+
+/// `SkRect::centerX/centerY`：`sk_float_midpoint`（先转 double 求和再乘 0.5）。
+fn midpoint(a: f32, b: f32) -> f32 {
+    ((f64::from(a) + f64::from(b)) * 0.5) as f32
+}
+
+/// `SkPath_OvalPointIterator` 的四个点。
+fn oval_points(r: [f32; 4]) -> [Pt; 4] {
+    let cx = midpoint(r[0], r[2]);
+    let cy = midpoint(r[1], r[3]);
+    [
+        Pt { x: cx, y: r[1] },
+        Pt { x: r[2], y: cy },
+        Pt { x: cx, y: r[3] },
+        Pt { x: r[0], y: cy },
+    ]
+}
+
+/// `SkPath_RRectPointIterator` 的八个点。
+fn rrect_points(rr: &RRect) -> [Pt; 8] {
+    let [l, t, r, b] = rr.rect;
+    let [ul, ur, lr, ll] = rr.radii;
+    [
+        Pt { x: l + ul[0], y: t },
+        Pt { x: r - ur[0], y: t },
+        Pt { x: r, y: t + ur[1] },
+        Pt { x: r, y: b - lr[1] },
+        Pt { x: r - lr[0], y: b },
+        Pt { x: l + ll[0], y: b },
+        Pt { x: l, y: b - ll[1] },
+        Pt { x: l, y: t + ul[1] },
+    ]
+}
+
+// ───────────────────────────── 圆角矩形（SkRRect） ─────────────────────────────
+
+/// `SkRRect::Type`。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum RRectType {
+    Empty,
+    Rect,
+    Oval,
+    Simple,
+    NinePatch,
+    Complex,
+}
+
+/// `SkRRect`：LTRB 与左上、右上、右下、左下四角的 (x, y) 半径。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct RRect {
+    pub(crate) rect: [f32; 4],
+    pub(crate) radii: [[f32; 2]; 4],
+    pub(crate) kind: RRectType,
+}
+
+/// `clamp_to_zero`：任一分量非正的角整体归零；返回是否四角皆直角。
+fn clamp_to_zero(radii: &mut [[f32; 2]; 4]) -> bool {
+    let mut all_square = true;
+    for r in radii.iter_mut() {
+        if r[0] <= 0. || r[1] <= 0. {
+            *r = [0., 0.];
+        } else {
+            all_square = false;
+        }
+    }
+    all_square
+}
+
+/// `radii_are_nine_patch`。
+fn radii_are_nine_patch(r: &[[f32; 2]; 4]) -> bool {
+    r[0][0] == r[3][0] && r[0][1] == r[1][1] && r[1][0] == r[2][0] && r[3][1] == r[2][1]
+}
+
+/// `compute_min_scale`（double）。
+fn compute_min_scale(rad1: f32, rad2: f32, limit: f64, cur_min: f64) -> f64 {
+    let sum = f64::from(rad1) + f64::from(rad2);
+    if sum > limit {
+        cur_min.min(limit / sum)
+    } else {
+        cur_min
+    }
+}
+
+/// `flush_to_zero`：相对另一个半径小到加不上去时清零。
+fn flush_to_zero(a: &mut f32, b: &mut f32) {
+    if *a + *b == *a {
+        *b = 0.;
+    } else if *a + *b == *b {
+        *a = 0.;
+    }
+}
+
+/// `nextafterf(x, 0.0f)`。
+fn next_toward_zero(x: f32) -> f32 {
+    if x == 0. || x.is_nan() {
+        x
+    } else {
+        f32::from_bits(x.to_bits() - 1)
+    }
+}
+
+/// `SkScaleToSides::AdjustRadii`。
+fn adjust_radii(limit: f64, scale: f64, a: &mut f32, b: &mut f32) {
+    *a = (f64::from(*a) * scale) as f32;
+    *b = (f64::from(*b) * scale) as f32;
+    if f64::from(*a + *b) > limit {
+        // 较小的一个保持不变，较大的一个取 limit − 较小者，再逐 ulp 收到放得下。
+        let a_is_min = (*a).partial_cmp(&*b).is_none_or(|o| o.is_le());
+        let new_min = if a_is_min { *a } else { *b };
+        let mut new_max = (limit - f64::from(new_min)) as f32;
+        while f64::from(new_max + new_min) > limit {
+            new_max = next_toward_zero(new_max);
+        }
+        if a_is_min {
+            *b = new_max;
+        } else {
+            *a = new_max;
+        }
+    }
+}
+
+impl RRect {
+    /// `SkRRect::setRectRadii(rect, radii)`。CSS 半径恒有限，`isValid` 在 `scaleRadii` 之后恒真，
+    /// 不再重复检查。
+    pub(crate) fn new(rect: [f32; 4], radii: [[f32; 2]; 4]) -> RRect {
+        // initializeRect：先查有限再排序。
+        if !rect.iter().all(|v| v.is_finite()) {
+            return RRect {
+                rect: [0.; 4],
+                radii: [[0.; 2]; 4],
+                kind: RRectType::Empty,
+            };
+        }
+        let sorted = [
+            if rect[2] < rect[0] { rect[2] } else { rect[0] },
+            if rect[3] < rect[1] { rect[3] } else { rect[1] },
+            if rect[0] < rect[2] { rect[2] } else { rect[0] },
+            if rect[1] < rect[3] { rect[3] } else { rect[1] },
+        ];
+        let square = RRect {
+            rect: sorted,
+            radii: [[0.; 2]; 4],
+            kind: RRectType::Rect,
+        };
+        if !(sorted[0] < sorted[2] && sorted[1] < sorted[3]) {
+            return RRect {
+                kind: RRectType::Empty,
+                ..square
+            };
+        }
+        if !radii.iter().flatten().all(|v| v.is_finite()) {
+            return square;
+        }
+        let mut rr = RRect { radii, ..square };
+        if clamp_to_zero(&mut rr.radii) {
+            return square;
+        }
+        rr.scale_radii();
+        rr
+    }
+
+    /// `SkRRect::scaleRadii`：W3C「重叠曲线」规则，所有半径按同一比例缩小。
+    fn scale_radii(&mut self) {
+        let [l, t, r, b] = self.rect;
+        let width = f64::from(r) - f64::from(l);
+        let height = f64::from(b) - f64::from(t);
+        let rd = &mut self.radii;
+        let mut scale = 1.0_f64;
+        scale = compute_min_scale(rd[0][0], rd[1][0], width, scale);
+        scale = compute_min_scale(rd[1][1], rd[2][1], height, scale);
+        scale = compute_min_scale(rd[2][0], rd[3][0], width, scale);
+        scale = compute_min_scale(rd[3][1], rd[0][1], height, scale);
+
+        let [mut r0, mut r1, mut r2, mut r3] = *rd;
+        flush_to_zero(&mut r0[0], &mut r1[0]);
+        flush_to_zero(&mut r1[1], &mut r2[1]);
+        flush_to_zero(&mut r2[0], &mut r3[0]);
+        flush_to_zero(&mut r3[1], &mut r0[1]);
+        if scale < 1.0 {
+            adjust_radii(width, scale, &mut r0[0], &mut r1[0]);
+            adjust_radii(height, scale, &mut r1[1], &mut r2[1]);
+            adjust_radii(width, scale, &mut r2[0], &mut r3[0]);
+            adjust_radii(height, scale, &mut r3[1], &mut r0[1]);
+        }
+        *rd = [r0, r1, r2, r3];
+        clamp_to_zero(rd);
+        self.compute_type();
+    }
+
+    /// `SkRRect::computeType`。
+    fn compute_type(&mut self) {
+        let [l, t, r, b] = self.rect;
+        if !(l < r && t < b) {
+            self.kind = RRectType::Empty;
+            return;
+        }
+        let rd = &mut self.radii;
+        let mut all_equal = true;
+        let mut all_square = rd[0][0] == 0. || rd[0][1] == 0.;
+        for i in 1..4 {
+            if rd[i][0] != 0. && rd[i][1] != 0. {
+                all_square = false;
+            }
+            if rd[i][0] != rd[i - 1][0] || rd[i][1] != rd[i - 1][1] {
+                all_equal = false;
+            }
+        }
+        if all_square {
+            self.kind = RRectType::Rect;
+            return;
+        }
+        if all_equal {
+            // fRect.width() / 2.f：先做 float 减法再除。
+            if rd[0][0] >= (r - l) / 2. && rd[0][1] >= (b - t) / 2. {
+                self.kind = RRectType::Oval;
+                // SkRectPriv::HalfWidth / HalfHeight：sk_float_midpoint(-l, r)。
+                let hw = midpoint(-l, r);
+                let hh = midpoint(-t, b);
+                *rd = [[hw, hh]; 4];
+            } else {
+                self.kind = RRectType::Simple;
+            }
+            return;
+        }
+        self.kind = if radii_are_nine_patch(rd) {
+            RRectType::NinePatch
+        } else {
+            RRectType::Complex
+        };
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.kind == RRectType::Empty
     }
 }
 
@@ -1348,7 +1692,7 @@ impl RawPath {
     /// `skcpu::Draw::drawPath`：单位矩阵直接取原路径；否则 `SkPathData::MakeTransform`——
     /// `SkMatrix::mapPoints`（`Affine_vpts`：`x·sx + y·kx + tx`、`y·sy + x·ky + ty`，加法交换律下
     /// 与此处写法逐位相同；仅缩放平移时 `x·sx + tx`），保持矩形的矩阵取 `mapRect(原包围盒)`，
-    /// 否则取映射后点的 `TrimmedBounds`；凸性在映射后的点上计算（`SkResolveConvexity::kYes`）。
+    /// 否则取映射后点的 `TrimmedBounds`；凸性按 `TransformConvexity` 沿用或在映射后的点上计算。
     fn new(path: &Path, ts: Transform, fill: FillType) -> Option<RawPath> {
         let src = &path.pts;
         let verbs = path.verbs.clone();
@@ -1402,7 +1746,12 @@ impl RawPath {
         if !bounds.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let convex = compute_convexity(&pts, &verbs);
+        // SkPathData::MakeTransform → SkPathPriv::TransformConvexity，再 raw(kYes) 时补算：
+        // 单位矩阵沿用源路径记下的凸性；否则只有「缩放平移 + 源点轴对齐」才保留，
+        // 其余回到未知，在映射后的点上重新计算。
+        let identity = ts.is_identity();
+        let keep = path.known_convex && (identity || (scale_translate && is_axis_aligned(src)));
+        let convex = keep || compute_convexity(&pts, &verbs);
         let lines_only = verbs
             .iter()
             .all(|v| matches!(v, Verb::Move | Verb::Line | Verb::Close))
@@ -1422,6 +1771,11 @@ impl RawPath {
     fn is_rect(&self) -> Option<[f32; 4]> {
         is_rect_contour(&self.pts, &self.verbs, self.lines_only)
     }
+}
+
+/// `SkPathPriv::IsAxisAligned`：相邻原始点两两共享 x 或 y（不区分轮廓）。
+fn is_axis_aligned(pts: &[Pt]) -> bool {
+    pts.windows(2).all(|w| w[0].x == w[1].x || w[0].y == w[1].y)
 }
 
 fn pts_in_verb(v: Verb) -> usize {
@@ -1667,6 +2021,19 @@ fn rect_make_dir(dx: f32, dy: f32) -> i32 {
 
 /// `SkPathPriv::IsRectContour(pts, verbs, mask, allowPartial = false)`，返回 LTRB。
 fn is_rect_contour(pts: &[Pt], verbs: &[Verb], lines_only: bool) -> Option<[f32; 4]> {
+    rect_contour(pts, verbs, lines_only).map(|rc| rc.rect)
+}
+
+/// `SkPathPriv::RectContour`：矩形、是否闭合（`autoClose`）、方向（顺时针为 true）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct RectContour {
+    rect: [f32; 4],
+    closed: bool,
+    cw: bool,
+}
+
+/// `SkPathPriv::IsRectContour` 的完整结果（`SkPath::isRect` 的矩形、闭合与方向）。
+fn rect_contour(pts: &[Pt], verbs: &[Verb], lines_only: bool) -> Option<RectContour> {
     if !lines_only || pts.len() < 4 || verbs.len() < 4 {
         return None;
     }
@@ -1679,7 +2046,11 @@ fn is_rect_contour(pts: &[Pt], verbs: &[Verb], lines_only: bool) -> Option<[f32;
         let aao = |a: Pt, b: Pt| ((a.x == 0.) ^ (b.x == 0.)) & ((a.y == 0.) ^ (b.y == 0.));
         if ((v0.x == 0.) ^ (v0.y == 0.)) & aao(v0, v1) & aao(v1, v2) & aao(v2, v3) {
             let (l, t, r, b) = (pts[0].x, pts[0].y, pts[2].x, pts[2].y);
-            return Some([l.min(r), t.min(b), l.max(r), t.max(b)]);
+            return Some(RectContour {
+                rect: [l.min(r), t.min(b), l.max(r), t.max(b)],
+                closed: true,
+                cw: cross(v0, v1) > 0.,
+            });
         }
         return None;
     }
@@ -1786,7 +2157,11 @@ fn is_rect_contour(pts: &[Pt], verbs: &[Verb], lines_only: bool) -> Option<[f32;
         return None;
     }
     let (a, b) = (first_corner, third_corner);
-    Some([a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)])
+    Some(RectContour {
+        rect: [a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)],
+        closed: auto_close,
+        cw: directions[0] == ((directions[1] + 1) & 3),
+    })
 }
 
 // ───────────────────────────── 建边（SkAnalyticEdgeBuilder） ─────────────────────────────
@@ -1859,6 +2234,24 @@ impl Builder {
         self.edges.push(e);
         self.list.push(self.edges.len() - 1);
     }
+}
+
+/// `SkEdgeBuilder` 的虚函数部分：解析式边（`SkAnalyticEdgeBuilder`，本文件）与基本边
+/// （`SkBasicEdgeBuilder`，`aaa_scan.rs`）共用 `build` / `buildPoly` 的路径遍历与几何裁剪。
+trait EdgeSink {
+    /// `fCanCullToTheRight`（凸路径为 false）。
+    fn can_cull_to_the_right(&self) -> bool;
+    fn add_line(&mut self, p0: Pt, p1: Pt);
+    fn add_quad(&mut self, pts: &[Pt]);
+    fn add_cubic(&mut self, pts: &[Pt]);
+    /// 裁剪输出含非有限点时整批作废（`return rec.fIsFinite ? fList.size() : 0`）。
+    fn clear(&mut self);
+}
+
+impl EdgeSink for Builder {
+    fn can_cull_to_the_right(&self) -> bool {
+        self.can_cull_to_the_right
+    }
 
     fn add_line(&mut self, p0: Pt, p1: Pt) {
         let mut edge = Edge::new();
@@ -1891,6 +2284,11 @@ impl Builder {
         if edge.set_cubic(pts) {
             self.push(edge);
         }
+    }
+
+    fn clear(&mut self) {
+        self.edges.clear();
+        self.list.clear();
     }
 }
 
@@ -1970,130 +2368,133 @@ fn recover_clip(c: &IRect) -> clip::Clip {
     [c.l as f32, c.t as f32, c.r as f32, c.b as f32]
 }
 
-impl Builder {
-    /// `handle_quad`：按 y 极值切分后逐段建边。
-    fn handle_quad(&mut self, src: &[Pt; 3]) {
-        let mut mono = [Pt { x: 0., y: 0. }; 5];
-        let n = chop_quad_at_y_extrema(src, &mut mono);
-        for i in 0..=n {
-            self.add_quad(&mono[i * 2..i * 2 + 3]);
+/// `handle_quad`：按 y 极值切分后逐段建边。
+fn handle_quad<B: EdgeSink>(b: &mut B, src: &[Pt; 3]) {
+    let mut mono = [Pt { x: 0., y: 0. }; 5];
+    let n = chop_quad_at_y_extrema(src, &mut mono);
+    for i in 0..=n {
+        b.add_quad(&mono[i * 2..i * 2 + 3]);
+    }
+}
+
+/// `SkEdgeBuilder::buildPoly`：全是直线时的建边（有裁剪时逐条 `SkLineClipper::ClipLine`）。
+fn build_poly<B: EdgeSink>(b: &mut B, raw: &RawPath, iclip: Option<&IRect>) {
+    let edges = path_edges(raw);
+    let clip = iclip.map(recover_clip);
+    for e in edges {
+        let PathEdge::Line(p) = e else {
+            continue;
+        };
+        match &clip {
+            Some(c) => {
+                let mut lines = [Pt { x: 0., y: 0. }; clip::LINE_MAX_POINTS];
+                let n = clip::clip_line(&p, c, &mut lines, b.can_cull_to_the_right());
+                for i in 0..n {
+                    b.add_line(lines[i], lines[i + 1]);
+                }
+            }
+            None => b.add_line(p[0], p[1]),
         }
     }
+}
 
-    /// `SkEdgeBuilder::buildPoly`：全是直线时的建边（有裁剪时逐条 `SkLineClipper::ClipLine`）。
-    fn build_poly(&mut self, raw: &RawPath, iclip: Option<&IRect>) {
-        let edges = path_edges(raw);
-        let clip = iclip.map(recover_clip);
-        for e in edges {
-            let PathEdge::Line(p) = e else {
-                continue;
-            };
-            match &clip {
-                Some(c) => {
-                    let mut lines = [Pt { x: 0., y: 0. }; clip::LINE_MAX_POINTS];
-                    let n = clip::clip_line(&p, c, &mut lines, self.can_cull_to_the_right);
-                    for i in 0..n {
-                        self.add_line(lines[i], lines[i + 1]);
-                    }
+/// `SkEdgeBuilder::build`：有裁剪时经 `SkEdgeClipper::ClipPath`（任一输出点非有限则整条路径
+/// 不建边），否则直接按段建边。
+fn build<B: EdgeSink>(b: &mut B, raw: &RawPath, iclip: Option<&IRect>) {
+    let edges = path_edges(raw);
+    if let Some(c) = iclip {
+        let clip_rect = recover_clip(c);
+        let mut clipper = clip::EdgeClipper::new(b.can_cull_to_the_right());
+        let mut finite = true;
+        let mut consume = |b: &mut B, clipper: &clip::EdgeClipper| {
+            for seg in &clipper.segs {
+                let pts: &[Pt] = match seg {
+                    clip::Seg::Line(p) => p,
+                    clip::Seg::Quad(p) => p,
+                    clip::Seg::Cubic(p) => p,
+                };
+                if !pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+                    finite = false;
+                    return;
                 }
-                None => self.add_line(p[0], p[1]),
-            }
-        }
-    }
-
-    /// `SkEdgeBuilder::build`：有裁剪时经 `SkEdgeClipper::ClipPath`（任一输出点非有限则整条路径
-    /// 不建边），否则直接按段建边。
-    fn build(&mut self, raw: &RawPath, iclip: Option<&IRect>) {
-        let edges = path_edges(raw);
-        if let Some(c) = iclip {
-            let clip_rect = recover_clip(c);
-            let mut clipper = clip::EdgeClipper::new(self.can_cull_to_the_right);
-            let mut finite = true;
-            let mut consume = |b: &mut Builder, clipper: &clip::EdgeClipper| {
-                for seg in &clipper.segs {
-                    let pts: &[Pt] = match seg {
-                        clip::Seg::Line(p) => p,
-                        clip::Seg::Quad(p) => p,
-                        clip::Seg::Cubic(p) => p,
-                    };
-                    if !pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-                        finite = false;
-                        return;
-                    }
-                    match seg {
-                        clip::Seg::Line(p) => b.add_line(p[0], p[1]),
-                        clip::Seg::Quad(p) => b.add_quad(p),
-                        clip::Seg::Cubic(p) => b.add_cubic(p),
-                    }
-                }
-            };
-            for e in edges {
-                match e {
-                    PathEdge::Line(p) => {
-                        if clipper.clip_line(p[0], p[1], &clip_rect) {
-                            consume(self, &clipper);
-                        }
-                    }
-                    PathEdge::Quad(p) => {
-                        if clipper.clip_quad(&p, &clip_rect) {
-                            consume(self, &clipper);
-                        }
-                    }
-                    PathEdge::Conic(p, w) => {
-                        let quads = clip::conic_to_quads(&p, w, CONIC_TOL);
-                        for q in quads.windows(3).step_by(2) {
-                            if clipper.clip_quad(&[q[0], q[1], q[2]], &clip_rect) {
-                                consume(self, &clipper);
-                            }
-                        }
-                    }
-                    PathEdge::Cubic(p) => {
-                        if clipper.clip_cubic(&p, &clip_rect) {
-                            consume(self, &clipper);
-                        }
-                    }
+                match seg {
+                    clip::Seg::Line(p) => b.add_line(p[0], p[1]),
+                    clip::Seg::Quad(p) => b.add_quad(p),
+                    clip::Seg::Cubic(p) => b.add_cubic(p),
                 }
             }
-            if !finite {
-                self.edges.clear();
-                self.list.clear();
-            }
-            return;
-        }
+        };
         for e in edges {
             match e {
-                PathEdge::Line(p) => self.add_line(p[0], p[1]),
-                PathEdge::Quad(p) => self.handle_quad(&p),
+                PathEdge::Line(p) => {
+                    if clipper.clip_line(p[0], p[1], &clip_rect) {
+                        consume(b, &clipper);
+                    }
+                }
+                PathEdge::Quad(p) => {
+                    if clipper.clip_quad(&p, &clip_rect) {
+                        consume(b, &clipper);
+                    }
+                }
                 PathEdge::Conic(p, w) => {
                     let quads = clip::conic_to_quads(&p, w, CONIC_TOL);
                     for q in quads.windows(3).step_by(2) {
-                        self.handle_quad(&[q[0], q[1], q[2]]);
+                        if clipper.clip_quad(&[q[0], q[1], q[2]], &clip_rect) {
+                            consume(b, &clipper);
+                        }
                     }
                 }
                 PathEdge::Cubic(p) => {
-                    let mut mono = [Pt { x: 0., y: 0. }; 10];
-                    let n = chop_cubic_at_y_extrema(&p, &mut mono);
-                    for i in 0..=n {
-                        self.add_cubic(&mono[i * 3..i * 3 + 4]);
+                    if clipper.clip_cubic(&p, &clip_rect) {
+                        consume(b, &clipper);
                     }
+                }
+            }
+        }
+        if !finite {
+            b.clear();
+        }
+        return;
+    }
+    for e in edges {
+        match e {
+            PathEdge::Line(p) => b.add_line(p[0], p[1]),
+            PathEdge::Quad(p) => handle_quad(b, &p),
+            PathEdge::Conic(p, w) => {
+                let quads = clip::conic_to_quads(&p, w, CONIC_TOL);
+                for q in quads.windows(3).step_by(2) {
+                    handle_quad(b, &[q[0], q[1], q[2]]);
+                }
+            }
+            PathEdge::Cubic(p) => {
+                let mut mono = [Pt { x: 0., y: 0. }; 10];
+                let n = chop_cubic_at_y_extrema(&p, &mut mono);
+                for i in 0..=n {
+                    b.add_cubic(&mono[i * 3..i * 3 + 4]);
                 }
             }
         }
     }
 }
 
-/// `SkEdgeBuilder::buildEdges(raw, shiftedClip)`：凸路径不能剔除右侧边；纯直线走 `buildPoly`。
+/// `SkEdgeBuilder::buildEdges(raw, shiftedClip)`：纯直线走 `buildPoly`，否则 `build`。
+/// 调用方按 `!isKnownToBeConvex` 设好 `fCanCullToTheRight`（凸路径不能剔除右侧边）。
+fn build_edges_with<B: EdgeSink>(b: &mut B, raw: &RawPath, iclip: Option<&IRect>) {
+    if raw.lines_only {
+        build_poly(b, raw, iclip);
+    } else {
+        build(b, raw, iclip);
+    }
+}
+
+/// 解析式边的 `buildEdges`。
 fn build_edges(raw: &RawPath, iclip: Option<&IRect>) -> Builder {
     let mut b = Builder {
         edges: Vec::new(),
         list: Vec::new(),
         can_cull_to_the_right: !raw.convex,
     };
-    if raw.lines_only {
-        b.build_poly(raw, iclip);
-    } else {
-        b.build(raw, iclip);
-    }
+    build_edges_with(&mut b, raw, iclip);
     b
 }
 
@@ -3877,7 +4278,9 @@ fn anti_fill_path(raw: &RawPath, orig_clip: IRect, sink: &mut dyn Sink, force_rl
         || overflows_short_shift(clipped_ir.t)
         || overflows_short_shift(clipped_ir.b)
     {
-        // Skia 此时改走非抗锯齿的 SkScan::FillPath；该扫描器未移植，这里不画。
+        // 放不进 16 位定点的超采样坐标：Skia 改走非抗锯齿的 SkScan::FillPath（同一 blitter、
+        // 原始裁剪）。
+        scan::fill_path(raw, orig_clip, sink);
         return;
     }
     let mut clip = orig_clip;
@@ -4021,52 +4424,68 @@ fn fits_in_fixed(r: [f32; 4]) -> bool {
     r.iter().all(|&v| (-MAX..=MAX).contains(&v))
 }
 
-/// 以纯色 SrcOver 抗锯齿填充设备坐标矩形（LTRB）：`skcpu::Draw::drawRect` 的 `kFill` 分支——
-/// 排序、`TooBigForMath`、超出定点范围时改画 `SkPath::Rect`、`quickReject`，再
-/// `SkScan::AntiFillRect`。
-pub(crate) fn fill_rect(pixmap: &mut tiny_skia::Pixmap, rect: [f32; 4], color: [u8; 4]) {
+/// 以纯色 SrcOver 抗锯齿描边矩形：`skcpu::Draw::drawRect` 的 `kStroke` 分支（斜接、无路径效果、
+/// `transform` 为缩放平移）。`rect` 为本地坐标的描边中线矩形，`width` 为本地描边宽度。
+/// 返回 false 表示 Skia 在此改走 `draw_rect_as_path`（空矩形或越出定点范围），调用方不应把它
+/// 当作已绘制。带裁剪与 `SkStroke` 回落的完整分派见 `draw::draw_rect`，绘制端已改用它；
+/// 本函数保留给扫描器自身的单元测试。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn frame_rect(
+    pixmap: &mut tiny_skia::Pixmap,
+    rect: [f32; 4],
+    width: f32,
+    transform: Transform,
+    color: [u8; 4],
+) -> bool {
+    // ComputeRectType → easy_rect_join：空矩形走路径。
+    if !(rect[0] < rect[2] && rect[1] < rect[3]) || width <= 0. {
+        return false;
+    }
     if color[3] == 0 {
-        return;
+        return true;
     }
     let clip = device_clip(pixmap);
     if clip.is_empty() {
-        return;
+        return true;
     }
-    // devRect.sort()
-    let dev = [
-        rect[0].min(rect[2]),
-        rect[1].min(rect[3]),
-        rect[0].max(rect[2]),
-        rect[1].max(rect[3]),
+    let ts = transform;
+    // compute_stroke_size：mapVector(w, w) 取绝对值。
+    let stroke = [
+        (width * ts.sx + width * ts.kx).abs(),
+        (width * ts.ky + width * ts.sy).abs(),
     ];
-    if too_big_for_math(dev) {
-        return;
+    // fCTM->mapPoints(rect_points(devRect)) 后 sort。
+    let map = |x: f32, y: f32| -> (f32, f32) {
+        if ts.kx == 0. && ts.ky == 0. {
+            (x * ts.sx + ts.tx, y * ts.sy + ts.ty)
+        } else {
+            (x * ts.sx + y * ts.kx + ts.tx, x * ts.ky + y * ts.sy + ts.ty)
+        }
+    };
+    let (x0, y0) = map(rect[0], rect[1]);
+    let (x1, y1) = map(rect[2], rect[3]);
+    let dev = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+    // 描边外扩后的包围盒做快速剔除。
+    let bbox = [
+        dev[0] - stroke[0] / 2.,
+        dev[1] - stroke[1] / 2.,
+        dev[2] + stroke[0] / 2.,
+        dev[3] + stroke[1] / 2.,
+    ];
+    if too_big_for_math(bbox) {
+        return true;
+    }
+    if !fits_in_fixed(bbox) {
+        return false;
+    }
+    let ir = round_out(bbox);
+    if ir.is_empty() || clip.intersect(&ir).is_none() {
+        return true;
     }
     let (w, h) = (clip.r, clip.b);
-    if !fits_in_fixed(dev) {
-        // draw_rect_as_path：SkPath::Rect(L,T → R,T → R,B → L,B)。
-        let mut path = Path::new();
-        path.move_to(rect[0], rect[1]);
-        path.line_to(rect[2], rect[1]);
-        path.line_to(rect[2], rect[3]);
-        path.line_to(rect[0], rect[3]);
-        path.close();
-        fill_path_rgba(
-            pixmap,
-            &path,
-            FillType::WINDING,
-            Transform::identity(),
-            color,
-        );
-        return;
-    }
-    // fRC->quickReject(roundOut(bbox))
-    let ir = round_out(dev);
-    if ir.is_empty() || clip.intersect(&ir).is_none() {
-        return;
-    }
     let mut sink = blit::Argb::new(pixmap.data_mut(), w, h, color);
-    blit::anti_fill_rect(dev, &clip, &mut sink);
+    blit::anti_frame_rect(dev, stroke, &clip, &mut sink);
+    true
 }
 
 /// 裁剪路径的覆盖率：`SkAAClip::setPath`——反向填充时 `ibounds` 取整个裁剪，否则
@@ -4330,5 +4749,142 @@ mod tests {
         assert_eq!(INVERSE_TABLE[1024], 0);
         assert_eq!(quick_inverse(256), 16384);
         assert_eq!(quick_div(-256, 256), -65536);
+    }
+
+    #[test]
+    fn non_aa_fallback_draws_hard_edges_past_16_bit_supersampling() {
+        // 裁剪后的包围盒超过 8191：SkScan::AntiFillPath 改走非抗锯齿的 SkScan::FillPath，
+        // 不能什么都不画；只看像素中心，覆盖率非 0 即 255。
+        let p = own_poly(&[(0.25, 0.5), (8300.5, 0.5), (8300.5, 3.25), (0.25, 3.25)]);
+        let m = fill_path(
+            &{
+                let mut pb = tiny_skia::PathBuilder::new();
+                pb.move_to(0.25, 0.5);
+                pb.line_to(8300.5, 0.5);
+                pb.line_to(8300.5, 3.25);
+                pb.line_to(0.25, 3.25);
+                pb.close();
+                pb.finish().unwrap()
+            },
+            Transform::identity(),
+            8400,
+            4,
+        );
+        assert!(m.iter().all(|&a| a == 0 || a == 255));
+        // 行 0 的中心 0.5 在上沿上（round(0.5) = 1 起），行 1、2 全覆盖，行 3 的中心 3.5 在外。
+        assert_eq!(m[0], 0);
+        assert_eq!(m[8400 + 10], 255);
+        assert_eq!(m[2 * 8400 + 8299], 255);
+        assert_eq!(m[2 * 8400 + 8301], 0);
+        assert_eq!(m[3 * 8400 + 10], 0);
+        let mut pm = rgba(8400, 4);
+        fill_path_rgba(
+            &mut pm,
+            &p,
+            FillType::WINDING,
+            Transform::identity(),
+            [0, 0, 0, 255],
+        );
+        assert_eq!(pm.data()[(8400 + 10) * 4 + 3], 255);
+        // 反向填充：路径外整块补齐。
+        let mut pm = rgba(8400, 4);
+        let inverse = FillType {
+            even_odd: false,
+            inverse: true,
+        };
+        fill_path_rgba(&mut pm, &p, inverse, Transform::identity(), [0, 0, 0, 255]);
+        assert_eq!(pm.data()[(8400 + 10) * 4 + 3], 0);
+        assert_eq!(pm.data()[(3 * 8400 + 10) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn rrect_types_follow_set_rect_radii() {
+        let r = [0., 0., 20., 10.];
+        assert_eq!(RRect::new(r, [[0., 3.]; 4]).kind, RRectType::Rect);
+        assert_eq!(RRect::new(r, [[3., 3.]; 4]).kind, RRectType::Simple);
+        assert_eq!(RRect::new(r, [[10., 5.]; 4]).kind, RRectType::Oval);
+        // 超出边长时等比缩小：上边 15 + 9 > 20，所有半径乘 20/24。
+        let big = RRect::new(r, [[15., 2.], [9., 2.], [9., 2.], [15., 2.]]);
+        assert_eq!(big.kind, RRectType::NinePatch);
+        assert!(big.radii[0][0] + big.radii[1][0] <= 20.);
+        assert_eq!(
+            RRect::new(r, [[4., 2.], [1., 2.], [3., 2.], [3., 1.]]).kind,
+            RRectType::Complex
+        );
+        assert_eq!(
+            RRect::new([5., 0., 5., 10.], [[1.; 2]; 4]).kind,
+            RRectType::Empty
+        );
+    }
+
+    #[test]
+    fn rrect_path_start_and_direction_match_sk_path() {
+        // SkPath::RRect(rr)：顺时针、起点 6 = (L, B − 左下 y 半径)，先直线后圆锥曲线。
+        let rr = RRect::new([0., 0., 20., 10.], [[2., 3.]; 4]);
+        let p = Path::rrect(&rr);
+        assert_eq!(p.pts[0], Pt { x: 0., y: 7. });
+        assert_eq!(p.pts[1], Pt { x: 0., y: 3. });
+        assert_eq!(p.pts[2], Pt { x: 0., y: 0. });
+        assert_eq!(p.pts[3], Pt { x: 2., y: 0. });
+        assert_eq!(p.verbs[1], Verb::Line);
+        assert_eq!(p.verbs[2], Verb::Conic);
+        assert!(p.known_convex);
+        // 直角退化为 SkPath::Rect 起点 3 = 左下角，凸性不预先记下。
+        let p = Path::rrect(&RRect::new([0., 0., 20., 10.], [[0.; 2]; 4]));
+        assert_eq!(p.pts[0], Pt { x: 0., y: 10. });
+        assert_eq!(p.pts[1], Pt { x: 0., y: 0. });
+        assert!(!p.known_convex);
+        // 椭圆：drawRRect 走 drawOval → SkPath::Oval 起点 1 = 右边中点。
+        let p = Path::oval([0., 0., 20., 10.]);
+        assert_eq!(p.pts[0], Pt { x: 20., y: 5. });
+        assert_eq!(p.pts[1], Pt { x: 20., y: 10. });
+        // 第二条轮廓让凸性回到未知。
+        let mut p = Path::new();
+        p.add_rrect(&rr, 6);
+        assert!(p.known_convex);
+        p.add_rrect(&RRect::new([4., 2., 16., 8.], [[1.; 2]; 4]), 6);
+        assert!(!p.known_convex);
+    }
+
+    #[test]
+    fn transform_convexity_keeps_axis_aligned_scale_only() {
+        let rr = RRect::new([0., 0., 20., 10.], [[2., 3.]; 4]);
+        let p = Path::rrect(&rr);
+        let scaled = RawPath::new(&p, Transform::from_scale(1.5, 1.5), FillType::WINDING).unwrap();
+        assert!(scaled.convex);
+        let mut ring = Path::new();
+        ring.add_rrect(&rr, 6);
+        ring.add_rrect(&RRect::new([4., 2., 16., 8.], [[1.; 2]; 4]), 6);
+        let raw = RawPath::new(&ring, Transform::from_scale(1.5, 1.5), FillType::EVEN_ODD).unwrap();
+        assert!(!raw.convex);
+    }
+
+    #[test]
+    fn frame_rect_strokes_outer_and_inner_edges() {
+        // 中线 (2.5, 2.5)–(9.5, 9.5)、宽 1：外沿 2..10、内沿 3..9 都落在整数上。
+        let mut pm = rgba(12, 12);
+        assert!(frame_rect(
+            &mut pm,
+            [2.5, 2.5, 9.5, 9.5],
+            1.,
+            Transform::identity(),
+            [0, 0, 0, 255]
+        ));
+        let a = |x: usize, y: usize| pm.data()[(y * 12 + x) * 4 + 3];
+        assert_eq!(a(2, 5), 255);
+        assert_eq!(a(9, 5), 255);
+        assert_eq!(a(5, 2), 255);
+        assert_eq!(a(5, 9), 255);
+        assert_eq!(a(5, 5), 0);
+        assert_eq!(a(1, 5), 0);
+        assert_eq!(a(10, 5), 0);
+        // 空中线矩形交回调用方（Skia 走 SkStroke）。
+        assert!(!frame_rect(
+            &mut pm,
+            [2., 2., 2., 9.],
+            1.,
+            Transform::identity(),
+            [0, 0, 0, 255]
+        ));
     }
 }

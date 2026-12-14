@@ -3727,6 +3727,8 @@ impl<'a> LayoutContext<'a> {
                         radii: [[0.; 2]; 4],
                         transform: None,
                     }),
+                    fold: false,
+                    transformed: false,
                 });
                 if color[3] != 0 {
                     scene.commands.push(Command::Box {
@@ -3734,6 +3736,8 @@ impl<'a> LayoutContext<'a> {
                         radii,
                         widths: None,
                         color,
+                        bleed: None,
+                        transformed: false,
                     });
                     // 旧协议没有裁剪指令，只导出本片段的填充矩形。
                     scene
@@ -3797,10 +3801,13 @@ impl<'a> LayoutContext<'a> {
             }
         }
         let transformed = scale.active;
+        let start = scene.command_count();
         let scaled_widths = scale.widths(style.border_width);
         crate::style::shadow::enqueue(scene, style, rect, false);
         let radii = scale.radii(style, rect);
         let native_button = style.button.is_some_and(|b| b.native());
+        // 单个背景盒的下标：渗色规避写在这条命令上（表格行组与分片的内联盒不做）。
+        let mut background = None;
         if !native_button && id != canvas && style.background_color[3] > 0 {
             if matches!(
                 style.table.role,
@@ -3815,7 +3822,11 @@ impl<'a> LayoutContext<'a> {
                     scene.background_item(part, radii, style.background_color, transformed);
                 }
             } else {
+                let index = scene.command_count();
                 scene.background_item(rect, radii, style.background_color, transformed);
+                if scene.command_count() > index {
+                    background = Some(index);
+                }
             }
         }
         if let Some(parts) = self.tracks.fragments.get(&id) {
@@ -3831,10 +3842,11 @@ impl<'a> LayoutContext<'a> {
         }
         crate::style::shadow::enqueue(scene, style, rect, true);
         let [t, r, b, l] = scaled_widths;
-        if !native_button
+        let paints_border = !native_button
             && style.border_width.iter().any(|&w| w > 0.)
-            && (transformed || !self.cell_uses_table_grid(id))
-        {
+            && (transformed || !self.cell_uses_table_grid(id));
+        let mut border_outer = rect;
+        if paints_border {
             // 折叠边框以单元格盒的边沿为中线，绘制端的环形边框从外沿向内填充。
             let outer = if style.table.collapse && style.table.role == crate::style::TableRole::Cell
             {
@@ -3851,9 +3863,32 @@ impl<'a> LayoutContext<'a> {
                 .button
                 .map_or_else(|| style.border_edges(), |button| button.edges(style));
             scene.border_item(outer, radii, scaled_widths, scale.edges(edges), transformed);
+            border_outer = outer;
+        }
+        if let Some(index) = background {
+            // BoxDecorationData::ComputeBleedAvoidance：边的线型、零宽边的颜色、是否文档根元素
+            // 都在这里取得；合并边框（单元格边框不由盒自己画）不算 should_paint_border。
+            let edges = scale.edges(style.border_edges());
+            let styles = scale.edges(style.bleed_edge_styles());
+            let input = crate::paint_hints::BleedInput {
+                paint_background: true,
+                document_element: self.dom.document_element() == Some(id),
+                paint_border: paints_border && !style.table.collapse,
+                radii,
+                edges: std::array::from_fn(|i| crate::paint_hints::BleedEdge {
+                    width: scaled_widths[i],
+                    color: edges[i].color,
+                    style: styles[i],
+                }),
+            };
+            let avoidance = crate::paint_hints::bleed_avoidance(&input);
+            scene.set_background_bleed(index, avoidance, border_outer, scaled_widths, transformed);
         }
         if let Some(button) = style.button {
             button.paint(scene, rect);
+        }
+        if transformed {
+            scene.mark_transformed(start);
         }
     }
 
@@ -3991,6 +4026,8 @@ impl<'a> LayoutContext<'a> {
             scene.commands.push(Command::Push {
                 opacity: style.opacity,
                 clip: None,
+                fold: false,
+                transformed: false,
             });
         }
         // clip-path 在透明组之内、背景与盒阴影之前生效，裁剪整个层叠上下文（含层级子项）。
@@ -4069,6 +4106,8 @@ impl<'a> LayoutContext<'a> {
                 scene.commands.push(Command::Push {
                     opacity: 1.,
                     clip: Some(clip),
+                    fold: false,
+                    transformed: false,
                 });
                 clipped = true;
             }
@@ -4307,6 +4346,8 @@ impl<'a> LayoutContext<'a> {
                         radii: corners,
                         transform: None,
                     }),
+                    fold: false,
+                    transformed: false,
                 });
             }
             Resolved::Path { rule, verbs } => {

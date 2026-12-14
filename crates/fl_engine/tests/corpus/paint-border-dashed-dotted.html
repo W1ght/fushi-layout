@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>点线与虚线边框：Blink StyledStrokeData 的间隔选择（SelectBestDashGap）、细点线按方形虚线、粗点线为零长实段加圆头、首尾点补齐（EnforceDotsAtEndpoints）、圆角边框沿路径的 SkDashPathEffect</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 6px; font-family: var(--fl-font-latin); background: #eef1f4; }
+.row { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 9px; align-items: flex-start; }
+.row > div { width: 46px; height: 28px; }
+/* 1px 点线：长度为偶数时首点加宽一像素 */
+.dot1 { border: 1px dotted #23395b; }
+.dot1-odd { width: 45px !important; height: 27px !important; border: 1px dotted #23395b; }
+/* 2px、3px 点线：按 path_length % 4 / % 6 补首尾点，仍是平头虚线 */
+.dot2 { border: 2px dotted #7a2e1f; }
+.dot3 { border: 3px dotted #1f6b47; width: 41px !important; }
+/* 粗点线：零长实段、圆头，端点内收半个线宽 */
+.dot6 { border: 6px dotted #5b2a86; }
+/* 虚线：细线实段 3w、间隔 2w，粗线实段 2w、间隔 w，间隔按长度均分 */
+.dash1 { border: 1px dashed #8a5a00; }
+.dash4 { border: 4px dashed #00607a; }
+/* 两段放得下但三段放不下：按比例缩放 */
+.dash-short { width: 14px !important; height: 14px !important; border: 3px dashed #9b1d3a; }
+/* 圆角点线 / 虚线：整条轮廓 addRRect(kCW, 0) 后走 SkDashPath::InternalFilter */
+.round-dot { border: 5px dotted #2e5e2e; border-radius: 12px; }
+.round-dash { border: 3px dashed #44336e; border-radius: 9px; }
+/* 半透明虚线 */
+.alpha-dash { border: 3px dashed rgba(160, 30, 30, 0.5); }
+/* 各边样式不同：点线与实线相邻 */
+.mixed { border-style: dotted solid dashed double; border-width: 4px; border-color: #334455; }
+</style>
+</head>
+<body>
+<div class="row"><div class="dot1"></div><div class="dot1-odd"></div><div class="dot2"></div><div class="dot3"></div><div class="dot6"></div></div>
+<div class="row"><div class="dash1"></div><div class="dash4"></div><div class="dash-short"></div><div class="alpha-dash"></div></div>
+<div class="row"><div class="round-dot"></div><div class="round-dash"></div><div class="mixed"></div></div>
+</body>
+</html>

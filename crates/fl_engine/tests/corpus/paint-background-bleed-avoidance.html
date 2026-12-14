@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>背景渗色规避：圆角盒的背景与边框按 ComputeBleedAvoidance 选 ShrinkBackground（不透明边框遮住背景外沿，背景内缩半个边宽）或 ClipLayer（半透明 / 缺边，外框裁剪图层内画背景与边框），直角与无背景时不规避</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 6px; font-family: var(--fl-font-latin); background: #ffffff; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; align-items: flex-start; }
+.row > div { width: 40px; height: 30px; background: #c9302c; }
+/* 不透明同色边框遮住背景外沿：ShrinkBackground */
+.shrink { border: 4px solid #1b1b1b; border-radius: 12px; }
+.shrink-thin { border: 1px solid #1b1b1b; border-radius: 8px; }
+.shrink-ellipse { border: 3px solid #0f3d6b; border-radius: 18px / 8px; }
+/* 半透明边框：ClipLayer，背景只在外框里画一次 */
+.layer-alpha { border: 5px solid rgba(0, 0, 0, 0.35); border-radius: 14px; }
+/* 缺边：没有边遮住那一侧的外沿，ClipLayer */
+.layer-missing { border: 4px solid #22446a; border-bottom: 0; border-radius: 10px; }
+/* 分色但都不透明：每边都遮住外沿，ShrinkBackground */
+.shrink-colors { border-style: solid; border-width: 4px; border-color: #224466 #446622 #662244 #226644; border-radius: 11px; }
+/* 分色且有一边半透明：ClipLayer */
+.layer-colors { border-style: solid; border-width: 4px; border-color: #224466 rgba(70, 100, 30, 0.4) #662244 #226644; border-radius: 11px; }
+/* 直角：不规避 */
+.square { border: 4px solid rgba(0, 0, 0, 0.35); }
+/* 背景半透明：Shrink 仍然成立 */
+.bg-alpha { background: rgba(40, 120, 200, 0.5) !important; border: 3px solid #102030; border-radius: 9px; }
+/* 无边框圆角背景：只裁背景 */
+.no-border { border-radius: 13px; }
+/* 分数边宽 */
+.fraction { border: 2.5px solid #3a3a7a; border-radius: 10.5px; }
+</style>
+</head>
+<body>
+<div class="row"><div class="shrink"></div><div class="shrink-thin"></div><div class="shrink-ellipse"></div><div class="square"></div></div>
+<div class="row"><div class="layer-alpha"></div><div class="layer-missing"></div><div class="shrink-colors"></div><div class="layer-colors"></div></div>
+<div class="row"><div class="bg-alpha"></div><div class="no-border"></div><div class="fraction"></div></div>
+</body>
+</html>

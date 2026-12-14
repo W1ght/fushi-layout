@@ -137,12 +137,16 @@ mod tests {
                     radii: [[r; 2]; 4],
                     widths: None,
                     color: [239, 239, 239, 255],
+                    bleed: None,
+                    transformed: false,
                 },
                 Command::Box {
                     rect: outer,
                     radii: [[2.5; 2]; 4],
                     widths: Some(w),
                     color: [118, 118, 118, 255],
+                    bleed: None,
+                    transformed: false,
                 },
             ]
         };

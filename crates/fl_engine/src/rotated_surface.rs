@@ -300,6 +300,8 @@ impl Surface {
             scene.commands.push(Command::Push {
                 opacity: style.opacity,
                 clip: None,
+                fold: false,
+                transformed: false,
             });
         }
         if visible {

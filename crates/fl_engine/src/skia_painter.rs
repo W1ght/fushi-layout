@@ -8,8 +8,8 @@ use fl_engine::{
     frame::{
         drop_shadow,
         effect::{self, Edge},
-        BlendMode, Clip, Command, DropShadow, FillRule, FilterOp, Frame, Linear, PathVerb, Radii,
-        SCHEMA,
+        BlendMode, BoxBleed, Clip, Command, DropShadow, FillRule, FilterOp, Frame, Linear,
+        PathVerb, Radii, SCHEMA,
     },
     images::Image,
     style::inset_radii,
@@ -20,6 +20,78 @@ use skia_safe::{
 };
 use std::collections::BTreeMap;
 use tiny_skia::Pixmap;
+
+/// 仅跳过完全透明的图元，不跨越变换、裁剪或分组边界。（由 CPU 绘制端迁来，只有本绘制端使用。）
+fn next_cover(commands: &[Command], rect: &Bounds) -> Option<(usize, Option<[f64; 4]>, [u8; 4])> {
+    let (index, cmd) = commands.iter().enumerate().find(|(_, cmd)| {
+        !matches!(
+            cmd,
+            Command::GlyphRun {
+                color: [_, _, _, 0],
+                ..
+            } | Command::Box {
+                color: [_, _, _, 0],
+                ..
+            }
+        )
+    })?;
+    let Command::Box {
+        rect: cover,
+        widths,
+        color,
+        radii,
+        ..
+    } = cmd
+    else {
+        return None;
+    };
+    (rect == cover && color[3] == 255 && *radii == [[0.; 2]; 4]).then_some((index, *widths, *color))
+}
+
+/// fl-display/2 `push.fold`：cc `PlaybackFoldingIterator` 不建图层，把图层 alpha 折进这条盒的绘制
+/// （`ScopedRasterFlags`：`setAlphaf(getAlphaf() · opacity)`，取整同 `layers::fold_color`）。
+/// 透明度低于 `kMinimumVisibleOpacity` 时整组不画（`PaintLayerPainter::PaintedOutputInvisible`）。
+/// 结构不符的 `fold`（手写的帧）按普通图层处理。
+fn fold_commands(commands: &[Command]) -> Vec<Command> {
+    let mut out = Vec::with_capacity(commands.len());
+    let mut i = 0;
+    while i < commands.len() {
+        if let (
+            Command::Push {
+                opacity,
+                clip: None,
+                fold: true,
+                ..
+            },
+            Some(Command::Box {
+                rect,
+                radii,
+                widths,
+                color,
+                transformed,
+                ..
+            }),
+            Some(Command::Pop),
+        ) = (&commands[i], commands.get(i + 1), commands.get(i + 2))
+        {
+            if opacity.is_finite() && (*opacity as f32) >= 0.0004_f32 {
+                out.push(Command::Box {
+                    rect: *rect,
+                    radii: *radii,
+                    widths: *widths,
+                    color: crate::layers::fold_color(*color, Some(*opacity as f32)),
+                    bleed: None,
+                    transformed: *transformed,
+                });
+            }
+            i += 3;
+            continue;
+        }
+        out.push(commands[i].clone());
+        i += 1;
+    }
+    out
+}
 
 fn ink([r, g, b, a]: [u8; 4]) -> Paint {
     let mut p = Paint::default();
@@ -87,11 +159,13 @@ fn draw_centered_stroke(canvas: &Canvas, dpr: f64, pair: &[Command]) -> Result<b
         radii: corners,
         widths: None,
         color: fill,
+        ..
     }, Command::Box {
         rect: outer,
         radii,
         widths: Some(widths),
         color: edge,
+        ..
     }, ..] = pair
     else {
         return Ok(false);
@@ -894,7 +968,17 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
         AlphaType::Premul
     };
     let info = ImageInfo::new_n32(dims, alpha, None);
-    let commands = frame.commands.as_slice();
+    let folded;
+    let commands = if frame
+        .commands
+        .iter()
+        .any(|c| matches!(c, Command::Push { fold: true, .. }))
+    {
+        folded = fold_commands(&frame.commands);
+        folded.as_slice()
+    } else {
+        frame.commands.as_slice()
+    };
     let geometry = if opaque {
         PixelGeometry::RGBH
     } else {
@@ -942,7 +1026,19 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
     let mut layered: Vec<bool> = Vec::new();
     let mut consumed = None;
     let mut next_index = 0;
+    // `bleed.clip_layer` 打开的图层：(结束下标, 保存计数, 外框, 半径)。
+    let mut clip_layer: Option<(usize, usize, Bounds, Radii)> = None;
     for (index, command) in commands.iter().enumerate() {
+        if let Some((end, count, ..)) = clip_layer {
+            if index >= end {
+                match layers.last_mut() {
+                    Some(layer) => layer.canvas(),
+                    None => surface.canvas(),
+                }
+                .restore_to_count(count);
+                clip_layer = None;
+            }
+        }
         if index < next_index || consumed == Some(index) {
             continue;
         }
@@ -951,7 +1047,7 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
             None => surface.canvas(),
         };
         match command {
-            Command::Push { opacity, clip } => {
+            Command::Push { opacity, clip, .. } => {
                 if skia_border::draw(canvas, dpr, &commands[index..])? {
                     next_index = index + 12;
                     continue;
@@ -1106,67 +1202,133 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 radii,
                 widths,
                 color,
+                bleed,
+                ..
             } => {
-                // 不透明实线边框逐边内缩半个边宽，缺边的宽度为零，不阻止其余边收缩。
-                // 先填满圆角再描边会在外弧叠加两次抗锯齿覆盖，漏出错误的背景色。
-                // https://chromium.googlesource.com/chromium/src/+/158.0.8127.88/third_party/blink/renderer/core/paint/box_painter_base.cc
-                if widths.is_none() && *radii != [[0.; 2]; 4] {
-                    if let Some(Command::Box {
-                        rect: outer,
-                        radii: corners,
-                        widths: Some(stroke),
-                        color: edge,
-                    }) = commands.get(index + 1)
-                    {
-                        if outer == rect
-                            && corners == radii
-                            && edge[3] == 255
-                            && stroke.iter().all(|v| *v >= 0.)
-                            && stroke.iter().any(|v| *v > 0.)
-                        {
-                            // 缺边的圆角需要独立裁剪侧边斜接，交给后续边框命令绘制。
-                            let complete = !stroke.contains(&0.);
-                            let middle = stroke.map(|v| v * 0.5);
-                            let [t, r, b, l] = middle;
-                            let inside = Bounds {
+                // `bleed.clip_layer` 图层里的同色实线边框（快速路径）：外框已按 AA 裁剪，
+                // `DrawBleedAdjustedDRRect` 改画内框的反向填充，外沿只经图层裁剪抗锯齿一次。
+                // 其余边框（缺边的复杂路径、分色条带）照常绘制，外框裁剪再作用一次（已知差异）。
+                if let (Some((_, _, outer, corners)), Some(w)) = (clip_layer, widths) {
+                    if outer == *rect && corners == *radii && w.iter().all(|v| *v > 0.) {
+                        if color[3] != 0 {
+                            let [t, r, b, l] = *w;
+                            let inner = Bounds {
                                 x: rect.x + l,
                                 y: rect.y + t,
                                 width: rect.width - l - r,
                                 height: rect.height - t - b,
                             };
-                            let limits = Rect::new(
-                                (rect.x * dpr) as f32,
-                                (rect.y * dpr) as f32,
-                                ((rect.x + rect.width) * dpr) as f32,
-                                ((rect.y + rect.height) * dpr) as f32,
+                            let mut path = skia_safe::Path::rrect(
+                                shape(inner, inset_radii(*radii, *w), dpr),
+                                None,
                             );
-                            skia_controls::paint(canvas, limits, |target| {
-                                let save = target.save();
-                                target.scale((dpr as f32, dpr as f32));
-                                skia_border::fill(
-                                    target,
-                                    inside,
-                                    inset_radii(*radii, middle),
-                                    *color,
-                                );
-                                if complete {
-                                    draw_box(target, 1., *outer, *corners, Some(*stroke), *edge);
-                                }
-                                target.restore_to_count(save);
-                            })?;
-                            if complete {
-                                consumed = Some(index + 1);
-                            }
-                            continue;
+                            path.set_fill_type(skia_safe::PathFillType::InverseWinding);
+                            let mut paint = ink(*color);
+                            paint.set_anti_alias(true);
+                            canvas.draw_path(&path, &paint);
                         }
+                        continue;
                     }
+                }
+                // `kBackgroundBleedClipLayer`（frame 端按 ComputeBleedAvoidance 给出）：外框 AA 裁剪后
+                // 开透明图层，背景按直角矩形填充（`is_rounded_fill` 为假），其后 `commands` 条命令
+                // 画在图层里，到结束下标时按同一裁剪回写。
+                if let (None, Some(BoxBleed::ClipLayer { commands: n }), None) =
+                    (widths, bleed, clip_layer)
+                {
+                    let count = canvas.save();
+                    canvas.clip_rrect(
+                        shape(*rect, *radii, dpr),
+                        skia_safe::ClipOp::Intersect,
+                        true,
+                    );
+                    canvas.save_layer(&skia_safe::canvas::SaveLayerRec::default());
+                    draw_box(canvas, dpr, *rect, [[0.; 2]; 4], None, *color);
+                    clip_layer = Some((index + 1 + n, count, *rect, *radii));
+                    continue;
+                }
+                // `kBackgroundBleedShrinkBackground`（frame 端给出内缩宽度与比例）：背景按
+                // `UsedWidth · fraction` 内缩，先填满圆角再描边会在外弧叠加两次抗锯齿覆盖，漏出
+                // 错误的背景色。紧随其后的同一外框、四边齐全的边框在同一分块里画。
+                // https://chromium.googlesource.com/chromium/src/+/158.0.8127.88/third_party/blink/renderer/core/paint/box_painter_base.cc
+                if let (
+                    None,
+                    Some(BoxBleed::ShrinkBackground {
+                        widths: used,
+                        fraction,
+                    }),
+                ) = (widths, bleed)
+                {
+                    // 内缩后的圆角矩形不可渲染：`RoundedInnerRectClipper` 逐角 AA 裁剪后按直角矩形
+                    // 填充（同 `layers::shrunk_background`），边框由其后的命令照常绘制。
+                    let outer = [rect.x, rect.y, rect.width, rect.height];
+                    let (sb, sr) = crate::bleed::shrink_background(outer, *radii, *used, *fraction);
+                    if sr.iter().any(|c| c[0] != 0. || c[1] != 0.)
+                        && !crate::layers::renderable(sb, sr)
+                    {
+                        let as_bounds = |[x, y, width, height]: [f64; 4]| Bounds {
+                            x,
+                            y,
+                            width,
+                            height,
+                        };
+                        let save = canvas.save();
+                        for (cb, cr) in crate::bleed::rounded_inner_rect_clips(outer, sb, sr) {
+                            canvas.clip_rrect(
+                                shape(as_bounds(cb), cr, dpr),
+                                skia_safe::ClipOp::Intersect,
+                                true,
+                            );
+                        }
+                        draw_box(canvas, dpr, as_bounds(sb), [[0.; 2]; 4], None, *color);
+                        canvas.restore_to_count(save);
+                        continue;
+                    }
+                    let stroke = match commands.get(index + 1) {
+                        Some(Command::Box {
+                            rect: outer,
+                            radii: corners,
+                            widths: Some(stroke),
+                            color: edge,
+                            ..
+                        }) if outer == rect && corners == radii => Some((*stroke, *edge)),
+                        _ => None,
+                    };
+                    // 缺边的圆角需要独立裁剪侧边斜接，交给后续边框命令绘制。
+                    let complete = stroke.filter(|(w, _)| w.iter().all(|v| *v > 0.));
+                    let fraction = *fraction as f32;
+                    let middle = used.map(|v| f64::from(v as f32 * fraction));
+                    let [t, r, b, l] = middle;
+                    let inside = Bounds {
+                        x: rect.x + l,
+                        y: rect.y + t,
+                        width: rect.width - l - r,
+                        height: rect.height - t - b,
+                    };
+                    let limits = Rect::new(
+                        (rect.x * dpr) as f32,
+                        (rect.y * dpr) as f32,
+                        ((rect.x + rect.width) * dpr) as f32,
+                        ((rect.y + rect.height) * dpr) as f32,
+                    );
+                    skia_controls::paint(canvas, limits, |target| {
+                        let save = target.save();
+                        target.scale((dpr as f32, dpr as f32));
+                        skia_border::fill(target, inside, inset_radii(*radii, middle), *color);
+                        if let Some((stroke, edge)) = complete {
+                            draw_box(target, 1., *rect, *radii, Some(stroke), edge);
+                        }
+                        target.restore_to_count(save);
+                    })?;
+                    if complete.is_some() {
+                        consumed = Some(index + 1);
+                    }
+                    continue;
                 }
                 // 同一外框不透明填充后紧接另一不透明填充或边框，不能在两次
                 // source-over 之间透出被完全覆盖的颜色。边框环和内沿各自保持独立的几何。
                 if widths.is_none() && *radii == [[0.; 2]; 4] {
-                    if let Some((offset, stroke, ink)) =
-                        crate::painter::next_cover(&commands[index + 1..], rect)
-                    {
+                    if let Some((offset, stroke, ink)) = next_cover(&commands[index + 1..], rect) {
                         let Some([t, r, b, l]) = stroke else {
                             continue;
                         };
@@ -1295,6 +1457,13 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
             }
         }
     }
+    if let Some((_, count, ..)) = clip_layer {
+        match layers.last_mut() {
+            Some(layer) => layer.canvas(),
+            None => surface.canvas(),
+        }
+        .restore_to_count(count);
+    }
     if !saves.is_empty() {
         return Err("图层栈不平衡".into());
     }
@@ -1332,6 +1501,8 @@ mod tests {
             radii: [[0.; 2]; 4],
             widths,
             color,
+            bleed: None,
+            transformed: false,
         }
     }
 
@@ -1351,6 +1522,8 @@ mod tests {
             radii,
             widths: None,
             color,
+            bleed: None,
+            transformed: false,
         }]);
         frame.viewport = [100., 150.];
         frame.dpr = 2.;
@@ -1417,6 +1590,8 @@ mod tests {
             radii: [[0., 0.], [4., 4.], [4., 4.], [0., 0.]],
             widths: Some([2., 2., 2., 0.]),
             color: [0, 0, 0, 255],
+            bleed: None,
+            transformed: false,
         }]);
         for dpr in [1., 1.5, 2., 3.] {
             frame.dpr = dpr;
@@ -1449,6 +1624,8 @@ mod tests {
             Command::Push {
                 opacity: 1.,
                 clip: None,
+                fold: false,
+                transformed: false,
             },
             fill(part, [107, 107, 107, 255], None),
             fill(part, [255; 4], Some([2.; 4])),
@@ -1715,6 +1892,8 @@ mod tests {
             Command::Push {
                 opacity: 0.5,
                 clip: Some(clip),
+                fold: false,
+                transformed: false,
             },
             fill(rect, [0, 0, 255, 255], None),
             Command::Image { resource: 0, rect },
