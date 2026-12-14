@@ -26,10 +26,16 @@
 //! 数组复制等原生操作同样按处理量扣减，词法单元也是轮询点；URI 编解码、`String.raw`、展开等
 //! 没有轮询点的 C 循环按块即时询问（`docs/script-engine.md` §4）。
 //! 宿主侧仍保留「限时等待 + 丢弃工作线程」兜底：被丢弃的线程在下一个检查点因取消标志退出，
-//! 同时存在的被丢弃线程数有上限（[`MAX_ABANDONED_WORKERS`]），名额经原子预占，达到时拒绝新建会话。
+//! 同时存在的被丢弃线程数有上限（[`MAX_ABANDONED_WORKERS`]），名额经原子预占，达到时拒绝新建会话
+//! （[`SessionError::Saturated`]，宿主按无脚本渲染降级，见 [`ScriptSession::try_new`]）。
+//!
+//! 墙钟上限可以关闭（[`ScriptConfig::enforce_call_time_limit`]）：此时会话只受确定性的执行步
+//! 预算与宿主取消约束（Rust 侧长操作同样计入预算，见 [`crate::interrupt`]），同一输入在任何
+//! 机器上得到同样的结果，供需要逐字节可复现的场景（对照、测试）使用。
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -152,10 +158,16 @@ pub struct ScriptConfig {
     /// 允许读取本地脚本的根目录上界（默认同 `base_dir`，防路径穿越）。
     pub allowed_script_root: Option<PathBuf>,
     /// 每次宿主调用（执行脚本、点击、结算定时器等）的墙钟上限；由 QuickJS 中断回调在引擎内执行，
-    /// 超时后会话作废。
+    /// 超时后会话作废。只在 [`Self::enforce_call_time_limit`] 为 `true` 时生效。
     pub call_time_limit: Duration,
+    /// 是否执行墙钟上限（默认 `true`）。墙钟是唯一与机器快慢有关的约束：同一脚本在慢机器 / 高负载
+    /// 下可能超时作废，在快机器上跑完，结果因机器而异。设为 `false` 时会话只受确定性的
+    /// [`Self::instruction_budget`]（JS 轮询点与 Rust 侧长循环共用）与宿主取消约束，宿主不限时
+    /// 等待应答、也不会丢弃工作线程；结果只取决于输入。
+    pub enforce_call_time_limit: bool,
     /// 整个会话生命周期内可执行的 QuickJS 执行步总数：引擎轮询中断的计数点（函数调用、循环回跳、
-    /// 正则回溯步），同步 / 异步、回调内外都计数，按 1000 步粒度扣减；耗尽后会话作废。
+    /// 正则回溯步），同步 / 异步、回调内外都计数，按 1000 步粒度扣减；Rust 侧长操作（HTML 解析按
+    /// 字节、选择器匹配与树遍历按迭代）按 1024 步粒度计入同一预算。耗尽后会话作废。
     pub instruction_budget: u64,
     /// JS 堆上限（字节，`JS_SetMemoryLimit`）；超限抛 `InternalError: out of memory`。
     pub memory_limit: usize,
@@ -206,6 +218,7 @@ impl Default for ScriptConfig {
             script_sources: None,
             allowed_script_root: None,
             call_time_limit: Duration::from_secs(2),
+            enforce_call_time_limit: true,
             instruction_budget: 200_000_000,
             memory_limit: 64 * 1024 * 1024,
             max_stack_size: 1024 * 1024,
@@ -235,6 +248,58 @@ pub struct ScriptReport {
     pub errors: Vec<String>,
 }
 
+/// 新建会话失败的原因。宿主据此降级（`docs/script-engine.md` §4「降级策略」）：
+/// 两种失败都按**无脚本**渲染原始 HTML（等同浏览器禁用 JavaScript），并把这次渲染标记为降级；
+/// 区别只在于 [`Self::Saturated`] 是进程级的暂时状态，名额归还后新建会话自动恢复，不需要重启进程。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionError {
+    /// 进程内被丢弃且仍在运行的工作线程达到 [`MAX_ABANDONED_WORKERS`]：本进程暂不运行新脚本。
+    /// 被丢弃的线程退出时（下一个检查点看到取消标志）名额归还，[`scripts_available`] 随之恢复。
+    Saturated {
+        /// 拒绝时被丢弃且仍在运行的线程数。
+        abandoned: usize,
+    },
+    /// 会话级失败：文档超出配额、初始化超时或耗尽预算、工作线程无法启动等。
+    Failed(String),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Saturated { abandoned } => write!(
+                f,
+                "已有 {abandoned} 个被丢弃的脚本工作线程仍在运行（上限 {MAX_ABANDONED_WORKERS}），拒绝新建会话"
+            ),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+impl From<SessionError> for String {
+    fn from(e: SessionError) -> Self {
+        e.to_string()
+    }
+}
+
+/// 当前进程能否新建脚本会话（被丢弃线程未达上限）。宿主可在排版前先查，名额已满时直接走无脚本渲染。
+pub fn scripts_available() -> bool {
+    abandoned_worker_count() < MAX_ABANDONED_WORKERS
+}
+
+/// 宿主等待工作线程应答：执行墙钟时按上限加宽限限时等待；不执行墙钟时一直等到应答或线程退出
+/// （工作线程此时只受确定性的执行步预算约束，必然返回）。
+fn wait_reply<T>(
+    rx: &mpsc::Receiver<T>,
+    limit: Option<Duration>,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    match limit {
+        Some(limit) => rx.recv_timeout(limit + HOST_WAIT_GRACE),
+        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    }
+}
+
 /// 绑定单篇词典 HTML 文档的沙箱脚本执行会话（宿主侧句柄，可跨线程移动）。
 pub struct ScriptSession {
     requests: Option<mpsc::Sender<Envelope>>,
@@ -242,7 +307,8 @@ pub struct ScriptSession {
     cancel: Arc<AtomicBool>,
     life: Arc<AtomicU8>,
     dead: Option<String>,
-    call_time_limit: Duration,
+    /// 执行墙钟时的每次调用上限；`None` 表示不执行墙钟（不限时等待）。
+    call_time_limit: Option<Duration>,
 }
 
 impl Drop for ScriptSession {
@@ -262,14 +328,19 @@ impl ScriptSession {
     /// 解析 HTML5 文档并在专属工作线程中初始化沙箱 QuickJS 运行时与 DOM 子集。
     ///
     /// 已被丢弃且仍在运行的工作线程达到 [`MAX_ABANDONED_WORKERS`] 时拒绝新建会话。
-    /// （这里只是准入检查；名额在真正丢弃线程时原子预占，见 [`Self::abandon`]，所以并发新建、
-    /// 并发超时都不会让计数越过上限。）
+    /// 错误文本同 [`Self::try_new`]；需要区分降级原因的宿主用 `try_new`。
     pub fn new(html: &str, config: ScriptConfig) -> Result<Self, String> {
+        Self::try_new(html, config).map_err(String::from)
+    }
+
+    /// 同 [`Self::new`]，失败时给出可供宿主选择降级方式的 [`SessionError`]。
+    ///
+    /// 名额已满返回 [`SessionError::Saturated`]（这里只是准入检查；名额在真正丢弃线程时原子预占，
+    /// 见 [`Self::abandon`]，所以并发新建、并发超时都不会让计数越过上限）。
+    pub fn try_new(html: &str, config: ScriptConfig) -> Result<Self, SessionError> {
         let abandoned = abandoned_worker_count();
         if abandoned >= MAX_ABANDONED_WORKERS {
-            return Err(format!(
-                "已有 {abandoned} 个被丢弃的脚本工作线程仍在运行（上限 {MAX_ABANDONED_WORKERS}），拒绝新建会话"
-            ));
+            return Err(SessionError::Saturated { abandoned });
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let life = Arc::new(AtomicU8::new(WORKER_RUNNING));
@@ -286,7 +357,7 @@ impl ScriptSession {
                 let _exit = WorkerExitGuard(worker_life);
                 worker_main(html_owned, worker_config, worker_cancel, init_tx, req_rx);
             })
-            .map_err(|e| format!("无法启动脚本工作线程：{e}"))?;
+            .map_err(|e| SessionError::Failed(format!("无法启动脚本工作线程：{e}")))?;
 
         let mut session = Self {
             requests: Some(req_tx),
@@ -294,21 +365,23 @@ impl ScriptSession {
             cancel,
             life,
             dead: None,
-            call_time_limit: config.call_time_limit,
+            call_time_limit: config
+                .enforce_call_time_limit
+                .then_some(config.call_time_limit),
         };
-        match init_rx.recv_timeout(config.call_time_limit + HOST_WAIT_GRACE) {
+        match wait_reply(&init_rx, session.call_time_limit) {
             Ok(Ok(())) => Ok(session),
             Ok(Err(e)) => {
                 session.dead = Some(e.clone());
-                Err(e)
+                Err(SessionError::Failed(e))
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let msg = session.abandon("初始化");
-                Err(msg)
+                Err(SessionError::Failed(msg))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 session.dead = Some("脚本工作线程异常退出".to_owned());
-                Err("脚本工作线程异常退出".to_owned())
+                Err(SessionError::Failed("脚本工作线程异常退出".to_owned()))
             }
         }
     }
@@ -418,6 +491,16 @@ impl ScriptSession {
         WorkerMonitor(Arc::clone(&self.life))
     }
 
+    /// 会话至今已消耗的执行步（[`ScriptConfig::instruction_budget`] 减去剩余）。只取决于输入，
+    /// 与机器快慢无关：宿主可据此观察脚本的开销，测试用它代替墙钟断言「工作量有界」。
+    /// JS 侧按中断回调粒度（1000 步）结算，Rust 侧按 1024 步粒度结算。
+    pub fn steps_used(&mut self) -> Result<u64, String> {
+        match self.call(Request::StepsUsed)? {
+            Reply::Steps(n) => Ok(n),
+            _ => Err("脚本会话协议错误".to_owned()),
+        }
+    }
+
     fn call(&mut self, request: Request) -> Result<Reply, String> {
         if let Some(reason) = &self.dead {
             return Err(format!("脚本会话已作废：{reason}"));
@@ -430,7 +513,7 @@ impl ScriptSession {
             self.dead = Some("脚本工作线程已退出".to_owned());
             return Err("脚本工作线程已退出".to_owned());
         }
-        match reply_rx.recv_timeout(self.call_time_limit + HOST_WAIT_GRACE) {
+        match wait_reply(&reply_rx, self.call_time_limit) {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(fatal)) => {
                 self.dead = Some(fatal.clone());
@@ -479,7 +562,7 @@ impl ScriptSession {
         }
         let msg = format!(
             "脚本{what}超过墙钟上限 {} ms，会话已作废",
-            self.call_time_limit.as_millis()
+            self.call_time_limit.map_or(0, |d| d.as_millis())
         );
         self.dead = Some(msg.clone());
         msg
@@ -499,9 +582,20 @@ enum Request {
         take: bool,
     },
     TakeErrors,
-    /// 测试用：工作线程不检查取消地睡眠，模拟卡在不经过检查点的原生路径里。
+    StepsUsed,
+    /// 测试用：工作线程按 [`Stall`] 卡住，模拟卡在原生路径里。
     #[cfg(test)]
-    Stall(Duration),
+    Stall(Stall),
+}
+
+/// 测试用的卡住方式。两种都只由事件（放行 / 取消标志）结束，不依赖睡眠时长，
+/// 测试结果与机器快慢无关。
+#[cfg(test)]
+enum Stall {
+    /// 不检查取消，直到测试经通道放行（或丢弃发送端）：模拟卡在不经过检查点的原生路径里。
+    UntilReleased(mpsc::Receiver<()>),
+    /// 只等宿主的取消标志：模拟在下一个检查点因取消而退出的线程。
+    UntilCancelled,
 }
 
 enum Reply {
@@ -514,6 +608,7 @@ enum Reply {
     Dom(Box<ScriptDom>),
     Actions(Vec<HostAction>),
     Errors(Vec<String>),
+    Steps(u64),
 }
 
 /// 请求与其应答通道；应答 `Err` 表示会话级致命错误（工作线程随即退出）。
@@ -633,6 +728,22 @@ impl Guard {
         self.expired()
     }
 
+    /// Rust 侧长操作的工作计入执行步预算（与 JS 轮询点共用同一预算，确定性）；预算不足时
+    /// 记录原因并返回 `true`。
+    fn charge_native(&self, steps: u64) -> bool {
+        if self.tripped.get().is_some() {
+            return true;
+        }
+        let left = self.steps_left.get();
+        if left < steps {
+            self.steps_left.set(0);
+            self.tripped.set(Some(Trip::Budget));
+            return true;
+        }
+        self.steps_left.set(left - steps);
+        false
+    }
+
     /// 检查墙钟截止与宿主取消（不扣预算）；超限时记录原因。
     fn expired(&self) -> bool {
         if self.tripped.get().is_some() {
@@ -725,12 +836,11 @@ fn worker_main(
     drop(html);
 
     while let Ok((request, reply)) = requests.recv() {
-        let limit = worker.shared.state.borrow().config.call_time_limit;
-        worker
-            .shared
-            .guard
-            .deadline
-            .set(Some(Instant::now() + limit));
+        let deadline = {
+            let state = worker.shared.state.borrow();
+            call_deadline(&state.config)
+        };
+        worker.shared.guard.deadline.set(deadline);
         let result = worker.handle(request);
         worker.shared.guard.deadline.set(None);
         let fatal = result.is_err();
@@ -741,17 +851,27 @@ fn worker_main(
     interrupt::install(None);
 }
 
+/// 本次宿主调用的墙钟截止；不执行墙钟时为 `None`。
+fn call_deadline(config: &ScriptConfig) -> Option<Instant> {
+    config
+        .enforce_call_time_limit
+        .then(|| Instant::now() + config.call_time_limit)
+}
+
 impl Worker {
     fn new(html: &str, config: ScriptConfig, cancel: Arc<AtomicBool>) -> Result<Self, String> {
         let guard = Rc::new(Guard {
-            deadline: Cell::new(Some(Instant::now() + config.call_time_limit)),
+            deadline: Cell::new(call_deadline(&config)),
             cancel,
             steps_left: Cell::new(config.instruction_budget),
             tripped: Cell::new(None),
         });
-        // Rust 侧长操作（HTML 解析、选择器匹配、样式级联）经此询问墙钟截止 / 宿主取消。
+        // Rust 侧长操作（HTML 解析、选择器匹配、样式级联）经此把工作量计入执行步预算，
+        // 并询问墙钟截止 / 宿主取消。
         let check_guard = Rc::clone(&guard);
-        interrupt::install(Some(Rc::new(move || check_guard.expired())));
+        interrupt::install(Some(Rc::new(move |steps| {
+            check_guard.charge_native(steps) || check_guard.expired()
+        })));
 
         let limits = DomLimits {
             max_nodes: config.max_dom_nodes,
@@ -865,9 +985,24 @@ impl Worker {
                 }))
             }
             Request::TakeErrors => Ok(Reply::Errors(self.shared.state.borrow_mut().take_errors())),
+            Request::StepsUsed => {
+                let budget = self.shared.state.borrow().config.instruction_budget;
+                Ok(Reply::Steps(
+                    budget.saturating_sub(self.shared.guard.steps_left.get()),
+                ))
+            }
             #[cfg(test)]
-            Request::Stall(d) => {
-                thread::sleep(d);
+            Request::Stall(how) => {
+                match how {
+                    Stall::UntilReleased(release) => {
+                        let _ = release.recv();
+                    }
+                    Stall::UntilCancelled => {
+                        while !self.shared.guard.cancel.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
                 Ok(Reply::Count(0))
             }
         }
@@ -1317,9 +1452,25 @@ fn is_windows_device_name(segment: &str) -> bool {
         })
 }
 
-/// 把 `<script src>` 解析为本地文件路径：先做纯字符串层面的校验与规范化（不触碰文件系统），
-/// 拒绝任何协议、盘符、绝对路径、UNC、设备名与越出根目录的 `..`，之后才 canonicalize。
-fn resolve_local_script(config: &ScriptConfig, src: &str) -> Result<PathBuf, String> {
+/// 本地脚本的位置：规范化后的根目录，加上根目录以下逐段的路径（最后一段是脚本文件）。
+#[derive(Debug)]
+struct ConfinedPath {
+    root: PathBuf,
+    components: Vec<std::ffi::OsString>,
+}
+
+impl ConfinedPath {
+    fn full(&self) -> PathBuf {
+        let mut p = self.root.clone();
+        p.extend(&self.components);
+        p
+    }
+}
+
+/// 把 `<script src>` 解析为根目录内的逐段路径：先做纯字符串层面的校验与规范化（不触碰文件系统），
+/// 拒绝任何协议、盘符、绝对路径、UNC、设备名与越出根目录的 `..`，之后才规范化宿主给的根目录与
+/// 脚本目录。文件本身不在这里检查：先打开、再校验打开的句柄（[`open_confined`]）。
+fn resolve_local_script(config: &ScriptConfig, src: &str) -> Result<ConfinedPath, String> {
     let trimmed = src.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("//")
@@ -1373,19 +1524,161 @@ fn resolve_local_script(config: &ScriptConfig, src: &str) -> Result<PathBuf, Str
             root.display()
         ));
     }
-    let canon = fs::canonicalize(&joined)
-        .map_err(|e| format!("找不到本地脚本 {}：{e}", joined.display()))?;
+    // 根目录与脚本目录由宿主给出（不受词典内容控制），规范化后得到脚本目录在根目录下的相对位置；
+    // 词典给出的各段（segments）不经 canonicalize，逐段由 open_confined 校验。
     let canon_root =
         fs::canonicalize(root).map_err(|e| format!("脚本根目录无效 {}：{e}", root.display()))?;
-    // 解析符号链接后再查一次。
-    if !canon.starts_with(&canon_root) {
+    let canon_base = fs::canonicalize(base_dir)
+        .map_err(|e| format!("脚本目录无效 {}：{e}", base_dir.display()))?;
+    let Ok(base_rel) = canon_base.strip_prefix(&canon_root) else {
+        return Err(format!(
+            "沙箱拒绝越界路径脚本：{} 不在 {} 内",
+            canon_base.display(),
+            canon_root.display()
+        ));
+    };
+    let mut components: Vec<std::ffi::OsString> = Vec::new();
+    for c in base_rel.components() {
+        match c {
+            std::path::Component::Normal(name) => components.push(name.to_owned()),
+            _ => return Err(format!("脚本目录无效：{}", canon_base.display())),
+        }
+    }
+    components.extend(segments.iter().map(std::ffi::OsString::from));
+    Ok(ConfinedPath {
+        root: canon_root,
+        components,
+    })
+}
+
+/// 先打开、再校验打开的句柄（issue #70 TOCTOU）：校验的对象就是之后读取的那个文件，
+/// 「校验路径」与「读取文件」之间不存在可以把路径换成指向根目录外的窗口。
+///
+/// 两个平台的行为相同：根目录以下的任何一段是符号链接 / 重解析点（Windows 的目录联接等）都拒绝，
+/// 同一份词典在各平台加载到同一组脚本。机制不同：
+/// - Windows：从根目录起逐段打开并持有句柄（不共享删除权限，这些目录在持有期间不能被改名、删除
+///   或替换），每段以「不跟随重解析点」打开并检查属性，最后同样方式打开文件本身。整条路径在打开
+///   文件时被钉住，打开到的必然是根目录内的那个文件；
+/// - Unix：逐段拒绝符号链接后打开文件，再把打开的句柄与「此刻根目录内该路径」上的文件比对
+///   （设备号 + inode）：两次之间路径被换过就对不上，拒绝。
+#[cfg(windows)]
+fn open_confined(path: &ConfinedPath) -> Result<fs::File, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    // 不共享删除权限：持有期间别人不能改名 / 删除 / 替换这一段。目录要带 BACKUP_SEMANTICS 才能打开。
+    let open = |p: &Path, dir: bool| -> std::io::Result<fs::File> {
+        let mut options = fs::OpenOptions::new();
+        if dir {
+            options
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        } else {
+            options
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(p)
+    };
+    let full = path.full();
+    let fail = |e: std::io::Error| format!("找不到本地脚本 {}：{e}", full.display());
+    let Some((file_name, dirs)) = path.components.split_last() else {
+        return Err(format!("脚本路径为空：{}", full.display()));
+    };
+    // 不跟随重解析点打开后，这一段本身是链接 / 联接时属性里带 REPARSE_POINT。
+    let reject_reparse = |handle: &fs::File, at: &Path| -> Result<fs::Metadata, String> {
+        let meta = handle.metadata().map_err(fail)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "沙箱拒绝经符号链接 / 重解析点的脚本路径：{}",
+                at.display()
+            ));
+        }
+        Ok(meta)
+    };
+    let mut prefix = path.root.clone();
+    let mut pinned = vec![open(&prefix, true).map_err(fail)?];
+    for name in dirs {
+        prefix.push(name);
+        let handle = open(&prefix, true).map_err(fail)?;
+        if !reject_reparse(&handle, &prefix)?.is_dir() {
+            return Err(format!("本地脚本路径不是目录：{}", prefix.display()));
+        }
+        pinned.push(handle);
+    }
+    prefix.push(file_name);
+    let file = open(&prefix, false).map_err(fail)?;
+    reject_reparse(&file, &prefix)?;
+    // 已拿到文件句柄，之后只从句柄读取；路径上的钉子到此放开。
+    drop(pinned);
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn open_confined(path: &ConfinedPath) -> Result<fs::File, String> {
+    let full = path.full();
+    let fail = |e: std::io::Error| format!("找不到本地脚本 {}：{e}", full.display());
+    let mut prefix = path.root.clone();
+    for name in &path.components {
+        prefix.push(name);
+        if fs::symlink_metadata(&prefix)
+            .map_err(fail)?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(format!(
+                "沙箱拒绝经符号链接 / 重解析点的脚本路径：{}",
+                prefix.display()
+            ));
+        }
+    }
+    let file = fs::File::open(&full).map_err(fail)?;
+    verify_opened(&file, path, &full)?;
+    Ok(file)
+}
+
+/// 打开之后的校验：句柄指向的文件必须就是此刻根目录内该路径上的文件。
+#[cfg(unix)]
+fn verify_opened(file: &fs::File, path: &ConfinedPath, full: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let replaced = || format!("沙箱拒绝在校验期间被替换的脚本路径：{}", full.display());
+    let canon = fs::canonicalize(full).map_err(|_| replaced())?;
+    if !canon.starts_with(&path.root) {
         return Err(format!(
             "沙箱拒绝越界路径脚本：{} 不在 {} 内",
             canon.display(),
-            canon_root.display()
+            path.root.display()
         ));
     }
-    Ok(canon)
+    let opened = file.metadata().map_err(|_| replaced())?;
+    let at_path = fs::metadata(&canon).map_err(|_| replaced())?;
+    if opened.dev() != at_path.dev() || opened.ino() != at_path.ino() {
+        return Err(replaced());
+    }
+    Ok(())
+}
+
+/// 既非 Unix 也非 Windows 的目标（本仓库不构建）：标准库给不出文件身份，只能先校验路径后读取，
+/// 保留 TOCTOU 窗口。
+#[cfg(not(any(unix, windows)))]
+fn verify_opened(_: &fs::File, path: &ConfinedPath, full: &Path) -> Result<(), String> {
+    let canon =
+        fs::canonicalize(full).map_err(|e| format!("找不到本地脚本 {}：{e}", full.display()))?;
+    if !canon.starts_with(&path.root) {
+        return Err(format!(
+            "沙箱拒绝越界路径脚本：{} 不在 {} 内",
+            canon.display(),
+            path.root.display()
+        ));
+    }
+    Ok(())
 }
 
 fn load_local_script(config: &ScriptConfig, src: &str) -> Result<String, String> {
@@ -1396,9 +1689,13 @@ fn load_local_script(config: &ScriptConfig, src: &str) -> Result<String, String>
         }
         return Ok(code.clone());
     }
-    let path = resolve_local_script(config, src)?;
-    let meta =
-        fs::metadata(&path).map_err(|e| format!("读取本地脚本 {} 失败：{e}", path.display()))?;
+    let confined = resolve_local_script(config, src)?;
+    let path = confined.full();
+    // 先打开、再校验句柄；类型与大小也从同一个句柄读，不再经路径二次查询。
+    let file = open_confined(&confined)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取本地脚本 {} 失败：{e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("本地脚本不是普通文件：{}", path.display()));
     }
@@ -1412,11 +1709,8 @@ fn load_local_script(config: &ScriptConfig, src: &str) -> Result<String, String>
     // 文件可能在 metadata 与读取之间增长，实际读取也要受限。
     use std::io::Read;
     let mut code = String::new();
-    fs::File::open(&path)
-        .and_then(|file| {
-            file.take(config.max_script_bytes.saturating_add(1))
-                .read_to_string(&mut code)
-        })
+    file.take(config.max_script_bytes.saturating_add(1))
+        .read_to_string(&mut code)
         .map_err(|e| format!("读取本地脚本 {} 失败：{e}", path.display()))?;
     if code.len() as u64 > config.max_script_bytes {
         return Err("本地脚本超过大小上限".into());
@@ -2370,11 +2664,20 @@ mod tests {
         }
     }
 
-    /// 让工作线程不检查取消地卡住 `d`；宿主在 100 + 200 ms 后放弃并丢弃它。
-    fn stall(sess: &mut ScriptSession, d: Duration) -> String {
-        sess.call(Request::Stall(d))
+    /// 让工作线程按 `how` 卡住；宿主在 100 + 200 ms 后放弃并丢弃它（工作线程不应答，
+    /// 与机器快慢无关）。
+    fn stall(sess: &mut ScriptSession, how: Stall) -> String {
+        sess.call(Request::Stall(how))
             .err()
             .expect("卡住的工作线程应被宿主丢弃")
+    }
+
+    /// 卡住直到测试放行：返回放行用的发送端（发送或丢弃即放行）。
+    fn stall_until_released(sess: &mut ScriptSession) -> mpsc::Sender<()> {
+        let (release, wait) = mpsc::channel();
+        let err = stall(sess, Stall::UntilReleased(wait));
+        assert!(err.contains("墙钟上限"), "{err}");
+        release
     }
 
     fn wait_until(what: &str, within: Duration, cond: impl Fn() -> bool) {
@@ -2387,7 +2690,10 @@ mod tests {
 
     /// 被丢弃线程的名额：达到上限后拒绝新建会话；名额已满时再有会话超时，宿主先等它退出，
     /// 退出了就不占名额；线程全部退出后计数回落到 0。
-    /// 本测试二进制里只有这一个测试创建会话（集成测试在另一个进程），计数不受并行测试干扰；
+    ///
+    /// 卡住的工作线程只由事件结束（测试放行 / 宿主取消标志），不靠「运算足够慢」或睡眠时长
+    /// 维持「仍在运行」，所以计数断言在任何机器上都确定（issue #70）。
+    /// 本测试二进制里只有这一个测试会丢弃线程（集成测试在另一个进程），计数不受并行测试干扰；
     /// 因此并发场景也放在同一个测试里顺序执行。
     #[test]
     fn abandoned_workers_are_capped_atomically() {
@@ -2407,8 +2713,8 @@ mod tests {
             .map(|_| {
                 thread::spawn(|| {
                     let mut sess = ScriptSession::new(EMPTY_DOC, quick()).unwrap();
-                    // 卡 800 ms：宿主 300 ms 时放弃，名额满时最多再等 1 s，足够等到它退出。
-                    let err = stall(&mut sess, Duration::from_millis(800));
+                    // 线程一直卡到宿主置取消标志：名额满时宿主等它退出，退出即不占名额。
+                    let err = stall(&mut sess, Stall::UntilCancelled);
                     assert!(err.contains("墙钟上限"), "{err}");
                     sess.worker_monitor()
                 })
@@ -2428,28 +2734,35 @@ mod tests {
         let peak = peak.load(Ordering::SeqCst);
         assert!(peak <= MAX_ABANDONED_WORKERS, "并发超时后计数峰值 {peak}");
 
-        // 2. 占满名额后拒绝新建会话。
+        // 2. 占满名额后拒绝新建会话：卡住的线程在放行前一定仍在运行。
         let mut live = ScriptSession::new(EMPTY_DOC, quick()).unwrap();
         let mut monitors = Vec::new();
+        let mut releases = Vec::new();
         for _ in 0..MAX_ABANDONED_WORKERS {
             let mut sess = ScriptSession::new(EMPTY_DOC, quick()).unwrap();
-            stall(&mut sess, Duration::from_secs(3));
+            releases.push(stall_until_released(&mut sess));
             monitors.push(sess.worker_monitor());
         }
         assert_eq!(abandoned_worker_count(), MAX_ABANDONED_WORKERS);
+        assert!(!scripts_available());
+        match ScriptSession::try_new(EMPTY_DOC, quick()) {
+            Err(SessionError::Saturated { abandoned }) => {
+                assert_eq!(abandoned, MAX_ABANDONED_WORKERS)
+            }
+            other => panic!("达到上限时应拒绝新建会话：{:?}", other.err()),
+        }
         let err = ScriptSession::new(EMPTY_DOC, quick())
             .err()
             .expect("达到上限时应拒绝新建会话");
         assert!(err.contains("被丢弃"), "{err}");
 
-        // 3. 名额已满时已有会话超时：线程在等待期内退出，不占名额。
-        let start = Instant::now();
-        stall(&mut live, Duration::from_millis(600));
+        // 3. 名额已满时已有会话超时：它的线程看到取消标志就退出，宿主等到了，不占名额。
+        stall(&mut live, Stall::UntilCancelled);
         assert!(live.worker_monitor().is_finished());
-        assert!(start.elapsed() < Duration::from_millis(1500));
         assert_eq!(abandoned_worker_count(), MAX_ABANDONED_WORKERS);
 
-        // 4. 卡住的线程退出后名额归还，计数回落到 0，可以再新建会话。
+        // 4. 放行卡住的线程后名额归还，计数回落到 0，可以再新建会话。
+        drop(releases);
         wait_until(
             "卡住的线程全部退出",
             Duration::from_secs(5),
@@ -2458,6 +2771,64 @@ mod tests {
         wait_until("计数回落到 0", Duration::from_secs(1), || {
             abandoned_worker_count() == 0
         });
+        assert!(scripts_available());
         assert!(ScriptSession::new(EMPTY_DOC, quick()).is_ok());
+    }
+
+    /// Sonar S905（issue #70）：垫片文件本身必须是唯一一个顶层函数声明，而不是表达式语句
+    /// （裸的函数表达式被 Sonar 判为「无副作用的语句」）；求值成函数表达式的括号只在 Rust 侧
+    /// 加（[`DOM_SHIM_JS`]）。顶层只允许注释与这一个声明，新增顶层代码会让本测试失败。
+    #[test]
+    fn dom_shim_file_is_a_single_function_declaration() {
+        let src = include_str!("dom_shim.js");
+        let top_level: Vec<&str> = src
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with(' ') && !l.starts_with("//"))
+            .collect();
+        assert_eq!(
+            top_level,
+            ["function installDom(global, native, options) {", "}"]
+        );
+        assert!(DOM_SHIM_JS.starts_with('(') && DOM_SHIM_JS.ends_with("\n)"));
+    }
+
+    /// 关闭墙钟的会话：宿主不限时等待，执行步预算（含 Rust 侧长操作）是唯一的执行约束，
+    /// 同一输入消耗的执行步在任何机器上都相同。
+    #[test]
+    fn untimed_sessions_are_bounded_by_deterministic_budget() {
+        let config = ScriptConfig {
+            enforce_call_time_limit: false,
+            instruction_budget: 5_000_000,
+            ..ScriptConfig::default()
+        };
+        let run = |code: &str| {
+            let mut sess = ScriptSession::new(EMPTY_DOC, config.clone()).unwrap();
+            let before = sess.steps_used().unwrap();
+            let result = sess.eval_script(code);
+            (result, before, sess)
+        };
+        // 死循环只能由预算终止，报预算耗尽而不是超时。
+        let (r, _, sess) = run("for (;;) {}");
+        assert!(r.unwrap_err().contains("预算"));
+        assert!(sess.is_dead());
+        // Rust 侧长操作同样计入预算：2000 次赋值的 JS 开销远小于预算，但每次解析 7000 字节
+        // （按字节计步）合计 1400 万步，超过 500 万的预算。
+        let (r, _, _) = run(
+            "var s = '<i></i>'.repeat(1000); var d = document.createElement('div');\
+             for (var i = 0; i < 2000; i++) d.innerHTML = s; 'done'",
+        );
+        assert!(r.unwrap_err().contains("预算"));
+        // 同一脚本两次运行消耗的执行步完全相同。
+        let used = || {
+            let (r, before, mut sess) = run(
+                "var d = document.createElement('div'); d.innerHTML = '<p>x</p>'.repeat(5000);\
+                 document.querySelectorAll('p').length",
+            );
+            assert_eq!(r.unwrap(), "0");
+            sess.steps_used().unwrap() - before
+        };
+        let first = used();
+        assert!(first > 0);
+        assert_eq!(first, used());
     }
 }

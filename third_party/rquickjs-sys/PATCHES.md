@@ -13,7 +13,7 @@
 - 构建：与上游相同，用 `cc` 编译 C 源码、使用 `src/bindings/` 下的预生成绑定，不需要 bindgen / libclang。补丁不改 `quickjs.h`、不改任何结构体布局，预生成绑定继续有效。P9 另加了编译选项（禁止浮点收缩、32 位 x86 用 SSE2）。
 - 补丁里的 C 注释用英文，并以 `fushi-layout patch (PATCHES.md Pn)` 开头，便于 `grep` 定位和整理成上游（quickjs-ng）补丁。C 源码保持 ASCII 注释还有一个原因：MSVC 在中文系统代码页（936）下按 GBK 读无 BOM 的源文件（警告 C4819），非 ASCII 注释有被误解码的风险。`build.rs` 与 `src/*.rs` 的补丁注释用中文。
 
-升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8，`math_functions_use_deterministic_libm` 覆盖 P10，`json_parse_numbers_are_platform_independent` 覆盖 P11，`nan_payload_survives_float64array_roundtrip`（在 `--target i686-pc-windows-msvc` 下跑才有区分力）覆盖 P12；P9 与 B1 没有运行时可观察的单独用例，靠 `--target i686-pc-windows-msvc` 跑同一套测试与跨平台确定性检查覆盖；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
+升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8，`math_functions_use_deterministic_libm` 覆盖 P10，`json_parse_numbers_are_platform_independent` 覆盖 P11，`json_parse_is_interrupted_in_engine` / `p13_json_parse_results_unchanged` 覆盖 P13，`nan_payload_survives_float64array_roundtrip`（在 `--target i686-pc-windows-msvc` 下跑才有区分力）覆盖 P12；P9 与 B1 没有运行时可观察的单独用例，靠 `--target i686-pc-windows-msvc` 跑同一套测试与跨平台确定性检查覆盖；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
 
 ## 与原包差异的校验
 
@@ -26,7 +26,7 @@
 | `build.rs` | P0、P9 |
 | `quickjs/cutils.c`、`quickjs/cutils.h` | P7、P8 |
 | `quickjs/libregexp.c`、`quickjs/libregexp.h` | P7、P8 |
-| `quickjs/quickjs.c` | P1–P12 |
+| `quickjs/quickjs.c` | P1–P13 |
 | `quickjs/quickjs.h` | P12 |
 | `src/bindings/aarch64-linux-android.rs`、`src/bindings/x86_64-linux-android.rs`、`src/bindings/i686-linux-android.rs`、`src/bindings/armv7-linux-androideabi.rs` | B1（新增） |
 | `src/bindings/i686-pc-windows-msvc.rs`、`src/bindings/i686-unknown-linux-gnu.rs` | B1（新增 / P12 重新生成） |
@@ -393,6 +393,23 @@
 - 32 位：`i686-pc-windows-msvc`、`i686-linux-android`、`armv7-linux-androideabi` 用修改后的头文件重新生成，`JSValue` 从 `u64` 变为结构体（i686 Linux / Android 16 字节、对齐 4；MSVC 与 armv7 对齐 8）。`i686-unknown-linux-gnu.rs` 在 Windows 上无法直接生成（缺 32 位 glibc 头文件），由新的 `i686-linux-android.rs` 把顶层匿名枚举编号整体加 2 得到：同一变换作用于补丁前的 `i686-linux-android.rs`，结果与上游发布包的 `i686-unknown-linux-gnu.rs` 逐字节相同（两者只差 glibc 头文件在 `quickjs.h` 之前多出的两个匿名枚举）。CI 的 linux-i686 一路编译并运行全部 `fl_script` 数学测试与确定性转储，布局断言（`size_of` / `offset_of!`）在编译期核对。
 - 64 位：重新生成 `x86_64-pc-windows-msvc`、`x86_64-linux-android`，与旧文件相比只多出一行 `pub const JS_NAN_BOXING: u32 = 0;`（头文件现在无条件定义这个宏）；其余 64 位目标的文件按同样结果补上这一行。
 - `wasm32-wasip1` / `wasm32-wasip2`：上游文件是 NaN-boxing 版（`JS_NAN_BOXING = 1`），与修改后的头文件不再一致；本仓库不构建 wasm，删除这两个文件，在 wasm 上构建会在 `include!` 处直接报错，而不是带着不一致的布局编译通过。需要时用 wasi-sdk 按 B1 的方法重新生成。
+
+## P13 `quickjs/quickjs.c`：`JSON.parse` 的词法单元成为轮询点，长字符串字面量与空白按块即时计费
+
+**问题**（与 P5 / P6 同类，issue #70「线程被丢弃后的降级策略」）：P5 让 JS 源码的每个词法单元成为轮询点，但 `JSON.parse` 走的是另一套词法分析器 `json_next_token()`，整次解析只在 `JSON.parse` 的调用入口算一个轮询点（垫片的调用前检查点也只在入口询问一次）。单次解析的耗时与输入长度成正比，默认 64 MiB 堆下可以喂进几千万个词法单元：`for (;;) JSON.parse(大输入)` 每轮要做完整次解析才有下一个轮询点，墙钟到期后中断延迟就是一整次解析，超出宿主的等待宽限时工作线程被丢弃。被丢弃线程累计到 `MAX_ABANDONED_WORKERS` 后进程拒绝新建会话，所以每消灭一条「单次很长、中途不询问」的路径，丢弃上限被触发的机会就少一条。
+
+**修改**（均在 `quickjs.c`）：
+
+| 位置 | 计费 | 方式 |
+|---|---|---|
+| `json_next_token()` 入口（`free_token` 之后） | 每个 JSON 词法单元调用一次 `js_poll_interrupts()`；被中断时与函数原有的 `fail:` 出口一样把 `s->token.val` 置为 `TOK_ERROR`，否则 `JS_ParseJSON()` / `json_parse_value()` 的失败出口会把已释放的词法单元再释放一次（与 P5 的 `next_token()` 同一处理） | 轮询点 |
+| `json_next_token()` 的 `redo:`（词法单元之前的空白） | 自 `s->last_ptr` 起每 4096 字节按权重 1 计费一次（`js_charge_chunk`） | 即时（被中断走 `fail:`） |
+| `json_parse_string()` 的逐字符解码循环 | 每 4096 个输入字节按 `JS_CHARGE_W_CHAR` 计费一次（与 P6 的转码循环相同） | 即时（被中断走原有 `fail:`，释放 `StringBuffer`） |
+| `json_parse_number()` | 消耗的字符数 × `JS_CHARGE_W_ATOF`（与 P5 的 `js_atof()` 相同） | 延后（下一个词法单元即轮询点） |
+
+**结果**：`JSON.parse` 两次询问之间的工作量不超过「一个词法单元」加一个计费块；最长的单个词法单元是超长数字（`js_atod` 本身不可分，与 P5 的 `+s` 同一上界，受堆上限约束）。中断异常沿原有的解析错误路径传播：`JSON.parse` 返回异常，`Guard::tripped` 保持触发，脚本无法 `catch` 后继续（中断异常本身不可捕获）。
+
+**行为不变**：计费只改变中断计数器与执行步预算的消耗速度；未被中断时的解析结果、错误消息与位置都与补丁前相同（`p13_json_parse_results_unchanged`）。普通小输入每个词法单元多一次计数器自减，与 P5 的 `next_token()` 同量级。
 
 ## B1 `src/bindings/`：新增 Android 与 32 位 Windows 的预生成绑定
 

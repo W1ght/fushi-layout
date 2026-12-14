@@ -21807,15 +21807,23 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     int i;
     uint32_t c;
     StringBuffer b_s, *b = &b_s;
+    /* fushi-layout patch (PATCHES.md P13): a long string literal is decoded
+       character by character without a poll point; charge it in chunks
+       like the transcoding loops of P6 (the loop has a failure exit). */
+    const uint8_t *p_start;
+    int64_t next = JS_CHARGE_CHUNK;
 
     if (string_buffer_init(s->ctx, b, 32))
         goto fail;
 
-    p = *pp;
+    p = p_start = *pp;
     for(;;) {
         if (p >= s->buf_end) {
             goto end_of_input;
         }
+        if (unlikely(p - p_start >= next) &&
+            (next = js_charge_chunk(s->ctx, p - p_start, JS_CHARGE_W_CHAR)) < 0)
+            goto fail;
         c = *p++;
         if (c == '"')
             break;
@@ -21922,6 +21930,9 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
         s->token.u.num.val = js_float64(js_atod((const char *)p_start, NULL, 10,
                                                 0, &atod_mem));
     }
+    /* fushi-layout patch (PATCHES.md P13): same deferred charge as js_atof()
+       (P5); the next json_next_token() is a poll point. */
+    js_charge_deferred(s->ctx, (int64_t)(p - p_start) * JS_CHARGE_W_ATOF);
     *pp = p;
     return 0;
 }
@@ -21966,6 +21977,7 @@ static __exception int json_next_token(JSParseState *s)
     const uint8_t *p, *p_next;
     int c;
     JSAtom atom;
+    int64_t ws_next; /* fushi-layout patch (PATCHES.md P13) */
 
     if (js_check_stack_overflow(s->ctx->rt, 1000)) {
         JS_ThrowStackOverflow(s->ctx);
@@ -21974,10 +21986,26 @@ static __exception int json_next_token(JSParseState *s)
 
     free_token(s, &s->token);
 
+    /* fushi-layout patch (PATCHES.md P13): every JSON token is a poll point
+       (as P5 does for next_token), so JSON.parse of a huge input asks the
+       interrupt handler regularly instead of once per call. The previous
+       token was freed above: mark it TOK_ERROR like the 'fail' path does,
+       otherwise JS_ParseJSON / json_parse_value free its value again. */
+    if (js_poll_interrupts(s->ctx)) {
+        s->token.val = TOK_ERROR;
+        return -1;
+    }
+
     p = s->last_ptr = s->buf_ptr;
     s->last_line_num = s->token.line_num;
     s->last_col_num = s->token.col_num;
+    ws_next = JS_CHARGE_CHUNK;
  redo:
+    /* fushi-layout patch (PATCHES.md P13): a run of whitespace before one
+       token is a C loop without a poll point; charge it in chunks. */
+    if (unlikely(p - s->last_ptr >= ws_next) &&
+        (ws_next = js_charge_chunk(s->ctx, p - s->last_ptr, 1)) < 0)
+        goto fail;
     s->token.line_num = s->line_num;
     s->token.col_num = s->col_num;
     s->token.ptr = p;

@@ -260,6 +260,54 @@ fn security_sandbox_blocks_network_traversal_and_infinite_loops() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// 建一个目录链接（Unix 符号链接；Windows 目录联接，不需要创建符号链接的特权）。
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J 失败");
+    }
+}
+
+/// 根目录以下的路径段是符号链接 / 目录联接时一律拒绝，即使它指回根目录之内：脚本先打开、
+/// 再校验打开的句柄（issue #70 TOCTOU），两个平台对同一份词典给出相同的加载结果。
+#[test]
+fn local_script_links_below_root_are_rejected() {
+    let tmp = std::env::temp_dir().join(format!("fl_script_link_{}", std::process::id()));
+    let sub = tmp.join("sub");
+    let real = sub.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(
+        real.join("ok.js"),
+        "document.body.setAttribute('data-loaded', '1');",
+    )
+    .unwrap();
+    link_dir(&real, &sub.join("alias"));
+    let config = ScriptConfig {
+        base_dir: Some(sub.clone()),
+        allowed_script_root: Some(sub.clone()),
+        ..ScriptConfig::default()
+    };
+    let html = r#"<!DOCTYPE html><html><body><script src="real/ok.js"></script><script src="alias/ok.js"></script></body></html>"#;
+    let mut sess = ScriptSession::new(html, config).unwrap();
+    let report = sess.run_document_scripts().unwrap();
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.errors[0].contains("符号链接"), "{:?}", report.errors);
+    sess.with_dom(|dom| assert_eq!(dom.attr(dom.body().unwrap(), "data-loaded"), Some("1")))
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 // ---------- S1：插入成环 ----------
 
 #[test]
@@ -1204,6 +1252,23 @@ fn quick_config(ms: u64) -> ScriptConfig {
     }
 }
 
+/// 不执行墙钟、只受确定性执行步预算约束的配置（issue #70）。测的是配额、结果或工作量而不是
+/// 耗时的用例用它：墙钟是唯一与机器快慢有关的约束，debug 构建、并行负载下它会让这些用例
+/// 「超时作废」而误报；关掉墙钟后结果只取决于输入，失控仍由预算（JS 与 Rust 侧长操作共用）截停。
+fn untimed_config() -> ScriptConfig {
+    ScriptConfig {
+        enforce_call_time_limit: false,
+        ..ScriptConfig::default()
+    }
+}
+
+/// 在关闭墙钟的会话里执行 `code`，返回结果与这次调用消耗的执行步（确定性，与机器无关）。
+fn eval_counting_steps(sess: &mut ScriptSession, code: &str) -> (String, u64) {
+    let before = sess.steps_used().unwrap();
+    let r = sess.eval_script(code).unwrap();
+    (r, sess.steps_used().unwrap() - before)
+}
+
 /// 宿主丢弃 / 作废会话并 drop 之后，工作线程必须在 `within` 内退出（不再空转）。
 fn assert_worker_exits(sess: ScriptSession, within: Duration) {
     let monitor = sess.worker_monitor();
@@ -1221,10 +1286,10 @@ fn assert_worker_exits(sess: ScriptSession, within: Duration) {
 #[test]
 fn quota_set_attribute_bytes_is_catchable() {
     // 原探针：40 × 16 MiB 属性值，修复前 Rust 侧持有 640 MiB。
-    // 造 16 MiB 字符串在 debug 构建、并行负载下可能超过默认 2 s 墙钟：放宽墙钟（本测试不测时间）。
+    // 测配额而不是耗时：不执行墙钟，结果与机器快慢无关。
     let mut sess = ScriptSession::new(
         "<!DOCTYPE html><html><body><div id=a></div></body></html>",
-        quick_config(60_000),
+        untimed_config(),
     )
     .unwrap();
     let r = sess
@@ -1251,8 +1316,8 @@ fn quota_set_attribute_bytes_is_catchable() {
 
 #[test]
 fn quota_attribute_count_is_catchable() {
-    // 20 万次原生调用：debug 构建较慢，放宽墙钟（本测试不测时间）。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(60_000)).unwrap();
+    // 20 万次原生调用：测配额而不是耗时，不执行墙钟。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
     let r = sess
         .eval_script(
             "var r = 'ok'; try { for (var i = 0; i < 3000; i++) {\
@@ -1299,7 +1364,7 @@ fn listener_errors_are_bounded_in_rust() {
         for (var i = 0; i < 64; i++) b.addEventListener('click', function () { throw 'x'.repeat(16 << 20); });\
         b.addEventListener('click', function () { document.body.setAttribute('data-last', 'ran'); });\
         </script></body></html>";
-    let mut sess = ScriptSession::new(html, quick_config(20_000)).unwrap();
+    let mut sess = ScriptSession::new(html, untimed_config()).unwrap();
     sess.run_document_scripts().unwrap();
     assert!(sess.click("#b").unwrap());
     let errors = sess.take_script_errors().unwrap();
@@ -1327,10 +1392,10 @@ fn listener_errors_are_bounded_in_rust() {
 
 #[test]
 fn quota_pending_timers_is_catchable() {
-    // 2 万次原生调用：debug 构建、并行负载下可能超过默认 2 s 墙钟，放宽墙钟（本测试不测时间）。
+    // 2 万次原生调用：测配额而不是耗时，不执行墙钟。
     let mut sess = ScriptSession::new(
         "<!DOCTYPE html><html><body><div id=a></div></body></html>",
-        quick_config(60_000),
+        untimed_config(),
     )
     .unwrap();
     let r = sess
@@ -1350,7 +1415,7 @@ fn replaced_text_nodes_are_reclaimed() {
     // 原探针：反复写 textContent，修复前每次新建文本节点不回收，20 万次后撞节点配额。
     let mut sess = ScriptSession::new(
         "<html><body><div id=c></div></body></html>",
-        quick_config(60_000),
+        untimed_config(),
     )
     .unwrap();
     let before = sess.with_dom(|d| d.nodes.len()).unwrap();
@@ -1419,53 +1484,46 @@ fn backtracking_selector_is_polynomial() {
         "<div>".repeat(200),
         "</div>".repeat(200)
     );
-    // 只测「多项式」：无记忆回溯要试 C(200, 25) 级的组合，任何秒级上限都区分得开。墙钟给宽，
-    // 免得 CI 负载高时 debug 构建在 300 ms 的调用上限内跑不完而误报。
-    let mut sess = ScriptSession::new(&html, quick_config(10_000)).unwrap();
-    let start = Instant::now();
-    let r = sess
-        .eval_script(
-            "[document.querySelectorAll('q ' + 'div '.repeat(25) + 'p').length,\
-              document.querySelectorAll('div '.repeat(25) + 'p').length,\
-              document.querySelectorAll('div ~ '.repeat(10) + 'p').length,\
-              document.querySelector('body > ' + 'div > '.repeat(200) + 'p').tagName].join()",
-        )
-        .unwrap();
-    assert_eq!(r, "0,1,0,P");
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        start.elapsed()
+    // 只测「多项式」：按执行步（选择器匹配每次尝试计 1 步，确定性）而不是墙钟衡量。记忆化后
+    // 每个（选择器部分, 节点）状态至多沿 200 层祖先链走一遍，四个查询合计百万步量级；无记忆回溯
+    // 要试 C(200, 25) ≈ 10^31 级的组合，会先耗尽 2 亿步的默认预算（调用报错），5000 万步的
+    // 上界把两者分得很开。
+    let mut sess = ScriptSession::new(&html, untimed_config()).unwrap();
+    let (r, steps) = eval_counting_steps(
+        &mut sess,
+        "[document.querySelectorAll('q ' + 'div '.repeat(25) + 'p').length,\
+          document.querySelectorAll('div '.repeat(25) + 'p').length,\
+          document.querySelectorAll('div ~ '.repeat(10) + 'p').length,\
+          document.querySelector('body > ' + 'div > '.repeat(200) + 'p').tagName].join()",
     );
+    assert_eq!(r, "0,1,0,P");
+    assert!(steps < 50_000_000, "选择器匹配用了 {steps} 步");
     assert_worker_exits(sess, Duration::from_secs(2));
 }
 
 #[test]
 fn inner_html_limits_apply_while_parsing() {
     // 原探针：10 万层未闭合标签，修复前 html5ever 先整棵建完才检查深度。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(300)).unwrap();
-    let start = Instant::now();
-    let r = sess
-        .eval_script(
-            "try { document.body.innerHTML = '<div>'.repeat(100000); 'ok' }\
-             catch (e) { e.name + ':' + document.body.childNodes.length }",
-        )
-        .unwrap();
-    assert_eq!(r, "QuotaExceededError:0");
-    assert!(
-        start.elapsed() < Duration::from_millis(300),
-        "{:?}",
-        start.elapsed()
+    // 「解析途中截停」按执行步（HTML 解析每字节计 1 步，确定性）衡量而不是墙钟：
+    // 50 万字节的输入在第 3 个 1 KiB 块就超过 512 层，整篇解析至少要 50 万步。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
+    let (r, steps) = eval_counting_steps(
+        &mut sess,
+        "try { document.body.innerHTML = '<div>'.repeat(100000); 'ok' }\
+         catch (e) { e.name + ':' + document.body.childNodes.length }",
     );
-    // 节点数超限同样在解析途中截停，不先建出整棵树。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(5000)).unwrap();
-    let r = sess
-        .eval_script(
-            "try { document.body.innerHTML = '<i></i>'.repeat(1000000); 'ok' }\
-             catch (e) { e.name + ':' + document.body.childNodes.length }",
-        )
-        .unwrap();
     assert_eq!(r, "QuotaExceededError:0");
+    assert!(steps < 100_000, "深度超限后仍解析了 {steps} 步");
+    // 节点数超限同样在解析途中截停，不先建出整棵树：700 万字节的输入在约 20 万个节点（约
+    // 140 万字节）处超限，整篇解析至少要 700 万步。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
+    let (r, steps) = eval_counting_steps(
+        &mut sess,
+        "try { document.body.innerHTML = '<i></i>'.repeat(1000000); 'ok' }\
+         catch (e) { e.name + ':' + document.body.childNodes.length }",
+    );
+    assert_eq!(r, "QuotaExceededError:0");
+    assert!(steps < 3_500_000, "节点数超限后仍解析了 {steps} 步");
     // 深度上限按插入点的实际深度计：body 之下可用的层数相应减少。
     let max = ScriptConfig::default().max_dom_depth;
     let r = sess
@@ -1484,7 +1542,8 @@ fn inner_html_limits_apply_while_parsing() {
 
 #[test]
 fn guarded_builtins_keep_semantics() {
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(30_000)).unwrap();
+    // 只比结果，不执行墙钟。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
     let checks: Vec<(&str, &str)> = vec![
         // 类数组对象走转发 Proxy，结果与原生一致。
         (
@@ -2203,9 +2262,8 @@ fn string_raw_out_of_memory_throws() {
     let mut sess = ScriptSession::new(
         "<html><body></body></html>",
         ScriptConfig {
-            call_time_limit: Duration::from_secs(20),
             memory_limit: 16 << 20,
-            ..ScriptConfig::default()
+            ..untimed_config()
         },
     )
     .unwrap();
@@ -2509,8 +2567,8 @@ fn p7_charged_paths_results_unchanged() {
 /// 小数组走快排，按实际比较次数计费，不会把预算耗在空桶上。
 #[test]
 fn many_small_typed_array_sorts_do_not_exhaust_budget() {
-    // 只测预算是否被误耗尽，墙钟放宽到 60 s（不测时间）。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(60_000)).unwrap();
+    // 只测预算是否被误耗尽，不执行墙钟（预算是确定性的，墙钟不是）。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
     let checks = [
         (
             "var n = 0; for (var k = 0; k < 4000; k++) { var s = new Int16Array(64); \
@@ -2607,8 +2665,8 @@ fn error_stack_construction_is_interrupted_in_engine() {
 /// 计费不改变结果：长计数排序、原生构造器、长循环 / 生成器、原型链、正则编译、错误栈。
 #[test]
 fn p8_charged_paths_results_unchanged() {
-    // 只比结果，墙钟放宽到 60 s（debug 构建下这些循环较慢）。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(60_000)).unwrap();
+    // 只比结果，不执行墙钟（debug 构建下这些循环较慢）。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
     let checks = [
         (
             "var t = new Int16Array(40000); for (var i = 0; i < t.length; i++) t[i] = Math.imul(i, 2654435761) >> 16; \
@@ -3095,4 +3153,87 @@ fn nan_payload_survives_float64array_roundtrip() {
         )
         .unwrap();
     assert_eq!(got, "1,0,0,0,0,0,248,127");
+}
+
+// ---- PATCHES.md P13 ----
+
+/// `JSON.parse` 整次解析原先只在调用入口算一个轮询点，单次调用内部不询问中断。P13 让每个 JSON
+/// 词法单元成为轮询点、长字符串字面量与空白按块即时计费：一次调用内部就会耗尽预算。
+/// 用确定性的执行步预算（不执行墙钟）检验，结果与机器快慢无关；补丁前这三种输入都在一次
+/// 调用内解析完（预算只在调用入口扣一次），不会报预算耗尽。
+#[test]
+fn json_parse_is_interrupted_in_engine() {
+    let cases = [
+        // 60 万个词法单元，每个 1 步。
+        (
+            "var s = '[' + '0,'.repeat(3e5) + '0]';",
+            "JSON.parse(s).length",
+        ),
+        // 800 万字符的字符串字面量，每字符 1/4 步，约 200 万步。
+        (
+            "var s = '\"' + 'a'.repeat(8e6) + '\"';",
+            "JSON.parse(s).length",
+        ),
+        // 3200 万字节空白，每 64 字节 1 步，约 50 万步。
+        ("var s = ' '.repeat(3.2e7) + '0';", "JSON.parse(s)"),
+    ];
+    for (setup, op) in cases {
+        let mut sess = ScriptSession::new(
+            "<html><body></body></html>",
+            ScriptConfig {
+                instruction_budget: 200_000,
+                memory_limit: 256 << 20,
+                ..untimed_config()
+            },
+        )
+        .unwrap();
+        sess.eval_script(setup)
+            .unwrap_or_else(|e| panic!("{setup}：{e}"));
+        let err = sess.eval_script(op).unwrap_err();
+        assert_eq!(err, "脚本耗尽会话指令预算，会话已作废", "{setup} {op}");
+        assert_worker_exits(sess, Duration::from_secs(1));
+    }
+}
+
+/// P13 只改变计费：跨越计费块（4096 字节）的字符串、转义、空白、数字与语法错误的解析结果不变。
+#[test]
+fn p13_json_parse_results_unchanged() {
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
+    let checks = [
+        (
+            "var t = 'ab\\u00e9\\u4e2d'.repeat(3000); JSON.parse(JSON.stringify(t)) === t",
+            "true",
+        ),
+        (
+            "JSON.parse('\"' + '\\\\n\\\\t\\\\u0041\\\\\"'.repeat(2000) + '\"') === '\\n\\tA\"'.repeat(2000)",
+            "true",
+        ),
+        (
+            "JSON.parse(' '.repeat(10000) + '[1,' + '\\r\\n\\t '.repeat(5000) + '2]').join()",
+            "1,2",
+        ),
+        (
+            "JSON.parse('[' + '1.5e3,'.repeat(3000) + '-0.25]').reduce(function (a, b) { return a + b; })",
+            "4499999.75",
+        ),
+        (
+            "JSON.stringify(JSON.parse(' {\"k\" : [true, false, null, {\"x\": \"' + 'y'.repeat(9000) + '\"}]} ')).length",
+            "9032",
+        ),
+        (
+            "try { JSON.parse(' '.repeat(5000) + '{'); 'ok' } catch (e) { e.name }",
+            "SyntaxError",
+        ),
+        (
+            "try { JSON.parse('\"' + 'a'.repeat(9000)); 'ok' } catch (e) { e.name }",
+            "SyntaxError",
+        ),
+        (
+            "try { JSON.parse('\"' + 'a'.repeat(9000) + '\\u0001\"'); 'ok' } catch (e) { e.name }",
+            "SyntaxError",
+        ),
+    ];
+    for (code, want) in checks {
+        assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
+    }
 }

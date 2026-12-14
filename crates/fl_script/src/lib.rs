@@ -19,4 +19,6 @@ pub mod runtime;
 pub mod selector;
 mod steps;
 
-pub use runtime::{HostAction, ScriptConfig, ScriptReport, ScriptSession};
+pub use runtime::{
+    scripts_available, HostAction, ScriptConfig, ScriptReport, ScriptSession, SessionError,
+};

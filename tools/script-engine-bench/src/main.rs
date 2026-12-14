@@ -6,6 +6,12 @@
 //!
 //! 内存用计数型全局分配器统计（`fl_script` 让 QuickJS 经 `RustAllocator` 走 Rust 分配器，两边口径一致）。
 //!
+//! **一次性选型基准**（issue #70）：引擎已裁定为 QuickJS，这里只为复现 `docs/script-engine.md` §2
+//! 的数字而保留，不随 fl_script 演进补测新功能，计时结果也不作为任何门槛。CI 的
+//! `script-engine-bench` job 只保证它仍能编译（fmt / clippy）并跑通一次两引擎的 jQuery 冒烟，
+//! 防止 fl_script 改桥 / 垫片后漂移到无法复现；Boa 与 `peak_alloc` 依赖只用于这里，
+//! 锁文件不随主工作区升级。
+//!
 //! 用法：
 //! - `cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- <jquery.js> [轮数]`
 //! - `cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- --probe`
@@ -646,34 +652,25 @@ fn report(name: &str, samples: &[Sample]) {
     );
 }
 
-/// 二分出 jQuery 加载 + ready + 点击所需的最小 QuickJS 执行步预算（校准 `instruction_budget` 默认值）。
+/// jQuery 加载 + ready + 点击消耗的 QuickJS 执行步（校准 `instruction_budget` 默认值）。
+/// 不执行墙钟，执行步只取决于输入（`ScriptSession::steps_used`），一次运行即得确定的结果，
+/// 不再按预算二分；JS 侧按 1000 步、Rust 侧按 1024 步的粒度结算。
 fn qjs_step_need(jq: &str) -> u64 {
-    let run = |budget: u64| -> bool {
-        let config = ScriptConfig {
-            instruction_budget: budget,
-            ..bench_config()
-        };
-        let Ok(mut sess) = ScriptSession::new(HTML, config) else {
-            return false;
-        };
-        sess.eval_script(jq).is_ok()
-            && sess.eval_script(READY_JS).is_ok()
-            && sess.run_document_scripts().is_ok()
-            && sess.click("#btn").unwrap_or(false)
+    let config = ScriptConfig {
+        enforce_call_time_limit: false,
+        ..ScriptConfig::default()
     };
-    let (mut lo, mut hi) = (10_000u64, ScriptConfig::default().instruction_budget);
-    if !run(hi) {
+    let Ok(mut sess) = ScriptSession::new(HTML, config) else {
+        return u64::MAX;
+    };
+    let ok = sess.eval_script(jq).is_ok()
+        && sess.eval_script(READY_JS).is_ok()
+        && sess.run_document_scripts().is_ok()
+        && sess.click("#btn").unwrap_or(false);
+    if !ok {
         return u64::MAX;
     }
-    while hi - lo > 10_000 {
-        let mid = lo + (hi - lo) / 2;
-        if run(mid) {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    hi
+    sess.steps_used().unwrap_or(u64::MAX)
 }
 
 /// 沙箱能力探针：每个探针在独立子进程里跑，栈溢出等进程级崩溃也能被记录。
@@ -824,7 +821,7 @@ fn main() {
     report("Boa 0.20（最小原生桥）", &boa);
     report("QuickJS（fl_script 会话）", &qjs);
     println!(
-        "QuickJS 跑完 jQuery 加载 + ready + 点击所需最小执行步预算 ≈ {}",
+        "QuickJS 跑完 jQuery 加载 + ready + 点击消耗执行步 {}",
         qjs_step_need(&jq)
     );
 
