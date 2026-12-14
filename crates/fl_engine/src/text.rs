@@ -1921,6 +1921,25 @@ pub(crate) fn shape_context_run(
     opts: ShapeOptions<'_>,
     previous: Option<char>,
 ) -> ShapedRun {
+    shape_context_run_within(text, font, opts, previous, "", "")
+}
+
+/// 同 [`shape_context_run`]，另把段外相邻文本交给 HarfBuzz 作前后文（`hb_buffer_add_utf16`
+/// 的 item 偏移语义）。
+///
+/// 对齐 Blink `HarfBuzzShaper`：整形器持有整个行内格式化上下文的文本，每段只整形
+/// `[start, end)`，段外字符仍作为 HarfBuzz 的 pre/post context。阿拉伯 / 蒙古等连写文字
+/// 因此在样式不同、不能合并整形的行内元素边界两侧仍按连写取形（蒙古文 FVS 这类透明字符
+/// 也能越过边界找到相邻的连接字符）。
+/// `before` / `after` 只当上下文，不进入输出字形与 cluster 偏移。
+pub(crate) fn shape_context_run_within(
+    text: &str,
+    font: &LoadedFont,
+    opts: ShapeOptions<'_>,
+    previous: Option<char>,
+    before: &str,
+    after: &str,
+) -> ShapedRun {
     use icu_properties::Script as UnicodeScript;
 
     // 同一字体可能同时覆盖几种文字。HarfBuzz 每个缓冲区只能应用一种脚本的
@@ -1945,7 +1964,7 @@ pub(crate) fn shape_context_run(
         current = Some(sc);
     }
     if ranges.is_empty() {
-        return shape_script(text, font, opts, previous, "", "");
+        return shape_script(text, font, opts, previous, before, after);
     }
     ranges.push(start..text.len());
     if opts.rtl && !opts.vertical {
@@ -1974,13 +1993,16 @@ pub(crate) fn shape_context_run(
             }
         }
         local.extra_features = &features;
+        // 文字系统分段的前后文接上段外上下文，与整段文本里的位置一致。
+        let pre_context = [before, &text[..range.start]].concat();
+        let post_context = [&text[range.end..], after].concat();
         let run = shape_script(
             &text[range.clone()],
             font,
             local,
             previous.filter(|_| range.start == 0),
-            &text[..range.start],
-            &text[range.end..],
+            &pre_context,
+            &post_context,
         );
         result.total_advance += run.total_advance;
         result.glyphs.extend(run.glyphs.into_iter().map(|mut g| {

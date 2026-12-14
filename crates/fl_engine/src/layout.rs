@@ -7308,12 +7308,14 @@ impl<'a> LayoutContext<'a> {
                         // 的直接邻字，不能把整段首尾的上下文套到每一个子段。
                         let first = sub.item_indices[0];
                         let end = sub.item_indices.last().expect("子段非空") + 1;
+                        let (before, after) = line_shape_context(line_items, first, end);
                         let shaped = self.measure_subrun(
                             &sub,
                             vertical,
                             prev_line_char(line_items, first),
                             next_line_char(line_items, end),
                             &line_items[sub.item_indices[0]],
+                            (before.as_str(), after.as_str()),
                         );
                         if vertical {
                             owner = Some(sub.owner_elem);
@@ -7473,6 +7475,7 @@ impl<'a> LayoutContext<'a> {
         prev_char: Option<char>,
         next_char: Option<char>,
         first: &InlineItem,
+        context: (&str, &str),
     ) -> crate::text::ShapedRun {
         let style = self.style(sub.owner_elem);
         let Some(font) = self.fonts.get(&sub.font_family) else {
@@ -7484,7 +7487,7 @@ impl<'a> LayoutContext<'a> {
         };
         let lang = self.dom.effective_lang(sub.owner_elem);
         let shape_vert = vertical && sub.upright;
-        crate::text::shape_context_run(
+        crate::text::shape_context_run_within(
             &sub.text,
             font,
             ShapeOptions {
@@ -7506,6 +7509,8 @@ impl<'a> LayoutContext<'a> {
             } else {
                 self.script_context(first)
             },
+            context.0,
+            context.1,
         )
     }
 
@@ -7790,7 +7795,8 @@ impl<'a> LayoutContext<'a> {
                         } else {
                             None
                         };
-                        let shaped = crate::text::shape_context_run(
+                        let (before, after) = line_shape_context(line_items, first_li, last_li + 1);
+                        let shaped = crate::text::shape_context_run_within(
                             &sub.text,
                             font,
                             ShapeOptions {
@@ -7807,6 +7813,8 @@ impl<'a> LayoutContext<'a> {
                                 extra_features: feature.as_slice(),
                             },
                             ctx.script_context(&line_items[first_li]),
+                            &before,
+                            &after,
                         );
                         let item_advs = distribute_glyph_advances(
                             &shaped.glyphs,
@@ -9051,7 +9059,9 @@ impl<'a> LayoutContext<'a> {
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
             let shape_vert = sub.upright;
-            let shaped = shape_run(
+            // 竖排不跨元素合并整形，连写靠段外前后文维持（与测量路径一致）。
+            let (before, after) = line_shape_context(col_items, first_li, last_li + 1);
+            let shaped = crate::text::shape_context_run_within(
                 &sub.text,
                 font,
                 ShapeOptions {
@@ -9067,6 +9077,9 @@ impl<'a> LayoutContext<'a> {
                     next_char: next_line_char(col_items, last_li + 1),
                     extra_features: &[],
                 },
+                None,
+                &before,
+                &after,
             );
             let advs =
                 distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, false, shape_vert);
@@ -9861,6 +9874,55 @@ fn prev_line_char(items: &[InlineItem], idx: usize) -> Option<char> {
 
 fn next_line_char(items: &[InlineItem], next_idx: usize) -> Option<char> {
     items.get(next_idx)?.shaped_text.chars().next()
+}
+
+/// HarfBuzz 缓冲区前后文各最多保留 5 个字符（`hb_buffer_t::CONTEXT_LENGTH`）。
+const SHAPE_CONTEXT_CHARS: usize = 5;
+
+/// 非文本项在 Blink 文本内容里的占位字符：`<br>` 为换行，其余原子项为 U+FFFC。
+fn context_placeholder(item: &InlineItem) -> char {
+    match item.payload {
+        InlinePayload::ForcedBreak { .. } => '\n',
+        _ => '\u{FFFC}',
+    }
+}
+
+/// 子段 `items[first..end]` 两侧同行相邻项的文本，作 HarfBuzz 整形前后文。
+///
+/// 对齐 Blink：`HarfBuzzShaper` 持有整个行内格式化上下文的文本内容，分段整形时段外字符
+/// 仍是 pre/post context，所以连写文字在不能合并整形的元素边界两侧照常取连接形。
+/// 遇到非文本项时只放入它在文本内容里的占位字符并停止（占位字符不参与连写）。
+fn line_shape_context(items: &[InlineItem], first: usize, end: usize) -> (String, String) {
+    let mut before: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
+    'before: for item in items[..first.min(items.len())].iter().rev() {
+        if !item.is_plain_text() {
+            before.push(context_placeholder(item));
+            break;
+        }
+        for ch in item.shaped_text.chars().rev() {
+            if before.len() >= SHAPE_CONTEXT_CHARS {
+                break 'before;
+            }
+            before.push(ch);
+        }
+    }
+    before.truncate(SHAPE_CONTEXT_CHARS);
+    before.reverse();
+    let mut after: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
+    'after: for item in items.get(end..).unwrap_or(&[]) {
+        if !item.is_plain_text() {
+            after.push(context_placeholder(item));
+            break;
+        }
+        for ch in item.shaped_text.chars() {
+            if after.len() >= SHAPE_CONTEXT_CHARS {
+                break 'after;
+            }
+            after.push(ch);
+        }
+    }
+    after.truncate(SHAPE_CONTEXT_CHARS);
+    (before.into_iter().collect(), after.into_iter().collect())
 }
 
 /// 将 HarfBuzz 整形字形的前进宽度按 cluster 映射到子段内的每个字素簇；

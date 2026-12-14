@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="mn-Mong">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="mongolian/vertical,mongolian/joining">
+<title>Mongolian vertical joining across inline element boundaries, FVS and MVS</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-mongolian); }
+.v { writing-mode: vertical-lr; height: 11em; margin-right: 1.5em; display: inline-block; vertical-align: top; }
+.short { height: 6em; }
+.c { color: #a03028; }
+.u { text-decoration: underline; }
+.big { font-size: 1.3em; }
+</style>
+</head>
+<body>
+<div class="v">ᠮᠣ<span class="c">ᠷᠢ</span> ᠨᠣ<span class="c">ᠮ</span> ᠰᠤᠷ<span class="u">ᠭᠠᠭᠤ</span>ᠯᠢ ᠠᠭᠤ<span class="c">ᠯᠠ</span> ᠬᠦᠮᠦᠨ</div>
+<div class="v">ᠨᠠ<span class="big">ᠷᠠ</span> ᠰᠠ<span class="big">ᠷ</span>ᠠ ᠬᠦ<span class="big">ᠮᠦ</span>ᠨ ᠭᠡ<span class="big">ᠷ</span></div>
+<div class="v">ᠭ᠋<span class="c">ᠠ</span> ᠨ<span class="c">᠋ᠠ</span> ᠳ᠋ᠠ<span class="c">ᠷ</span> ᠲᠠᠯ<span class="c">᠎ᠠ</span> ᠭᠡᠷ<span class="c"> ᠲᠦ</span> ᠨᠣᠮ <span class="c">ᠢ</span></div>
+<div class="v short">ᠪᠢ ᠡᠳᠦᠷ ᠪᠦᠷᠢ ᠨᠣᠮ ᠢ ᠤᠩᠰᠢᠨ᠎ᠠ᠃ ᠮᠣᠷᠢ ᠶᠢᠨ ᠬᠠᠳ᠎ᠠ ᠠᠭᠤᠯᠠ ᠳᠤ ᠪᠠᠢᠨ᠎ᠠ᠃</div>
+</body>
+</html>
