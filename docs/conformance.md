@@ -165,22 +165,26 @@ node conformance/hosts/reader/host.mjs summary
 
 ## L1 差异自动跟踪
 
-PR 和主线 CI 使用锁定的 Linux Chrome 对照 `smoke/`、`features/` 和引擎回归页的三个视口。
-在 Actions 的 `l1-differences` 中查看逐页 `.diff`、格子统计和 `l1-issues.json`。
-只有本仓库推送到 `main` 且两个只读作业均成功后，独立作业才有权写入 Issue。
-完整对照中已知的不一致会进入跟踪。渲染错误、环境错配、漏跑和解析失败会阻止同步。
-这与格子基线检查独立。当前范围不含 L2、WPT L3、真实词典或本地书籍。
+CI 的「引擎核心矩阵 L1、CPU L2 与引擎 WPT L3」一步在锁定的 Linux Chrome 下跑完核心矩阵后，
+`conformance_report.mjs` 从同一轮的 `engine-checks.json`、`engine-batch-report.json` 和逐项 `.diff`
+生成 L1 差异摘要 `engine-l1-issues.json`（只含用例路径、组合与各差异类型的条数），不另跑对照。
+范围是 `smoke/`、`features/`、`dict/`（含交互步，记作 `用例#stepN`）与引擎回归页；不含 L2、WPT L3 和本地书籍。
+附件 `engine-conformance` 里有摘要和逐项 `.diff`。
 
-- 按 fl-conformance 的差异类型（如 `cluster_rect`、`box_rect`）去重。每类用一个 Issue 汇总全部受影响的页面和视口，计数不变时不重复通知。
-- 完整复测中，所有页面的三个视口都不再出现该类差异，才关闭该类机器人工单。再次出现时重开原单。手工锁定或标记为不计划处理的工单不自动重开。删除或改名的页面留给维护者确认。
+- 摘要生成即校验：对照未完整结束、有引擎错误、漏跑页面、通过的组合留有旧 `.diff`、出现 `meta`（环境错配）或未知差异类型、与批量报告计数不符，都令 `reference` job 失败，本轮不建单。
+- 只有本仓库推送到 `main` 且 `rust`、`reference` 均成功后，`sync-l1-issues` 才带 `issues: write` 运行；写前确认 `main` 仍指向本次提交，同步串行执行。PR 上由 `l1-issues-dry-run` 用同一份摘要只读演练，在作业摘要里列出将要执行的操作。
+- 按 fl-conformance 的差异类型（如 `cluster_rect`、`box_rect`）去重：每类一个 Issue，表格按页面和组合列出条数，计数不变时不重复写入。
+- 连续 2 轮完整复测都不再出现该类差异，才关闭该类机器人工单，避免偶发不稳定的用例反复开关；再次出现时重开原单。手工锁定或标记为不计划处理的工单不再改动。删除或改名的页面标为「未复测」，留给维护者确认后从表格删去。
+- 单轮写入至多每类一次、每张人工单一次（共 11 次），写请求之间间隔 1 秒。
 - 已有工单在 `crates/fl_engine/scripts/conformance_issues.mjs` 的 `existing` 中按用例路径登记。机器人只更新自己的单条评论，不改人工工单正文或状态。首次登记前请核对工单范围。
 - 机器人管理的正文区块以 `<!-- /fl-l1 -->` 结束，人工补充请写在其后。运行链接指向最近一次差异计数变化，附件保留 14 天。
 
-本机复现时使用同版浏览器和锁定字体。以下命令只生成本地文件，退出码 1 表示有差异，报告须在本次运行中完整生成。
+本机复现（只读现有工单，不写入）：
 
 ```sh
-node conformance/fonts/fetch_fonts.mjs
-node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --output-dir conformance/out/l1-local --issue-report
+node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --output-dir conformance/out/l1-local
+node crates/fl_engine/scripts/conformance_report.mjs conformance/out/l1-local conformance/out/l1-local/engine-l1-issues.json
+GITHUB_REPOSITORY=hajisensai/fushi-layout node crates/fl_engine/scripts/conformance_issues.mjs --dry-run --report conformance/out/l1-local/engine-l1-issues.json
 ```
 
 ## 守卫
