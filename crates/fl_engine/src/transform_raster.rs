@@ -1,13 +1,23 @@
-//! CPU 绘制端的 `push_transform` 分组：先在分组的局部坐标里把整组栅格化到透明画布，
-//! 再按 3×3 射影矩阵逐像素逆映射、双线性采样预乘颜色，source-over 合成到当前画布。
-//! 仿射与透视走同一条路径；超越函数不参与，结果全平台一致。
+//! CPU 绘制端的 `push_transform` 分组，按 Blink / cc 决定怎样绘制：
+//!
+//! - 没有合成层的仿射分组（2D 旋转、斜切、独立属性……）：Blink 把变换记进属性树，
+//!   cc 栅格化时在同一张 `SkCanvas` 上 `concat` 矩阵，路径、字形与图片按变换后的几何直接
+//!   光栅化（`cc::DisplayItemList::Raster` → `PaintOpBuffer` 的 `ConcatOp`）。这里的
+//!   [`Space`] 把矩阵带进绘制端，轴对齐的正缩放与平移直接改写命令坐标，与无变换时走同一条
+//!   精确面积路径；含旋转、斜切或翻转时把矩阵交给 tiny-skia 的 `fill_path` / `fill_rect`。
+//! - 有合成层（`Command::PushTransform::layer`）或射影矩阵：cc 先按层的理想栅格比例
+//!   （`PictureLayerImpl::UpdateIdealScales`）在局部坐标栅格化，再由合成器把瓦片四边形按
+//!   屏幕矩阵画出：纹理双线性采样、边缘夹取，四边形边缘做解析抗锯齿（Skia `kLinear`、
+//!   `SkCanvas::experimental_DrawEdgeAAQuad`）。见 [`composite_group`]。
+//!
+//! 超越函数不参与，结果全平台一致。
 use fl_engine::{
     fonts::LoadedFont,
     fragments::Rect as Bounds,
-    frame::{Clip, Command, PathVerb},
-    transform3d::{projective_inverse, projective_mul, Projective},
+    frame::{Clip, Command, DropShadow, PathVerb},
+    transform3d::{projective_inverse, projective_mul, Projective, PROJECTIVE_IDENTITY},
 };
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, Transform};
 
 /// 一次绘制共享的资源与画布参数。
 pub(crate) struct Target<'a> {
@@ -40,6 +50,124 @@ pub(crate) fn group_end(commands: &[Command], index: usize) -> Result<usize, Str
     }
     Err("图层栈不平衡".into())
 }
+
+/// 末行为 `(0, 0, w)`、`w ≠ 0` 的矩阵归一化成仿射；射影矩阵返回 `None`。
+pub(crate) fn affine(m: &Projective) -> Option<Projective> {
+    if m[6] != 0. || m[7] != 0. || m[8] == 0. || !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let w = m[8];
+    Some([
+        m[0] / w,
+        m[1] / w,
+        m[2] / w,
+        m[3] / w,
+        m[4] / w,
+        m[5] / w,
+        0.,
+        0.,
+        1.,
+    ])
+}
+
+/// 分组是否在所属画布上矢量绘制：Blink 没有给它合成层，且矩阵是仿射。
+pub(crate) fn draws_in_place(matrix: &Projective, layer: bool) -> bool {
+    !layer && affine(matrix).is_some()
+}
+
+/// 当前绘制空间：局部 CSS px 到画布 CSS px 的累积仿射（f64）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Space(pub Projective);
+
+/// 绘制命令在当前空间下的走法。
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Mode {
+    /// 单位矩阵：原有路径。
+    Identity,
+    /// 正缩放加平移 `(sx, sy, tx, ty)`：改写命令坐标后走原有路径。
+    AxisAligned([f64; 4]),
+    /// 含旋转、斜切或翻转：把「局部 CSS px × DPR → 设备像素」的矩阵交给光栅器。
+    General(Transform),
+}
+
+impl Space {
+    pub(crate) const IDENTITY: Self = Self(PROJECTIVE_IDENTITY);
+
+    pub(crate) fn then(&self, matrix: &Projective) -> Option<Self> {
+        affine(&projective_mul(&self.0, matrix)).map(Self)
+    }
+
+    /// 不可逆的矩阵不产生可见内容（CSS Transforms 1 §6）。
+    pub(crate) fn invertible(&self) -> bool {
+        let m = &self.0;
+        let det = m[0] * m[4] - m[1] * m[3];
+        det != 0. && det.is_finite()
+    }
+
+    pub(crate) fn mode(&self, dpr: f64) -> Mode {
+        let m = &self.0;
+        if *m == PROJECTIVE_IDENTITY {
+            Mode::Identity
+        } else if m[1] == 0. && m[3] == 0. && m[0] > 0. && m[4] > 0. {
+            Mode::AxisAligned([m[0], m[4], m[2], m[5]])
+        } else {
+            Mode::General(self.device(dpr))
+        }
+    }
+
+    /// `S(dpr)·M·S(1/dpr)`：命令坐标乘 DPR 之后再施加的设备矩阵。
+    pub(crate) fn device(&self, dpr: f64) -> Transform {
+        let m = &self.0;
+        let k = |v: f64| v as f32;
+        Transform::from_row(
+            k(m[0]),
+            k(m[3]),
+            k(m[1]),
+            k(m[4]),
+            k(m[2] * dpr),
+            k(m[5] * dpr),
+        )
+    }
+
+    /// 投影映射到画布 CSS px：偏移是向量，经线性部分映射；模糊半径是标量，按线性部分
+    /// 行列式绝对值的平方根缩放（与 `subframe_paint` 相同：平移、等比缩放、旋转下精确，
+    /// 非等比缩放与斜切下按面积等效的各向同性半径表达）。
+    pub(crate) fn map_shadows(&self, shadows: &[DropShadow]) -> Vec<DropShadow> {
+        let m = &self.0;
+        let k = (m[0] * m[4] - m[1] * m[3]).abs().sqrt();
+        shadows
+            .iter()
+            .map(|s| {
+                let [dx, dy] = s.offset;
+                DropShadow {
+                    offset: [m[0] * dx + m[1] * dy, m[3] * dx + m[4] * dy],
+                    blur: s.blur * k,
+                    color: s.color,
+                }
+            })
+            .collect()
+    }
+
+    /// 局部 CSS px 的点映射到设备像素（f64，用于字形原点的相位量化）。
+    pub(crate) fn device_point(&self, dpr: f64, x: f64, y: f64) -> [f64; 2] {
+        let m = &self.0;
+        [
+            (m[0] * x + m[1] * y + m[2]) * dpr,
+            (m[3] * x + m[4] * y + m[5]) * dpr,
+        ]
+    }
+}
+
+/// Skia `SkGlyphPositionRoundingSpec`：字形缓存按设备原点的四分之一像素相位取样。
+/// 带旋转、斜切的矩阵 `computeAxisAlignmentForHText` 得到 `kNone`，两个轴都取
+/// `floor(p + 1/8)` 的整数部分与四分之一相位，即 `floor(4p + 1/2) / 4`。
+/// 字形在设备中任一方向超过 256 px 时 `SkStrikeSpec::ShouldDrawAsPath` 改画路径，不量化。
+pub(crate) fn glyph_phase(p: f64) -> f64 {
+    (4. * p + 0.5).floor() / 4.
+}
+
+/// Skia 字形缓存的上限：`SkStrikeSpec::ShouldDrawAsPath` 的 `memoryLimit`。
+pub(crate) const GLYPH_PATH_THRESHOLD: f64 = 256.;
 
 /// 单分组局部画布的像素上限。超过时降低栅格比例，不报错。
 const MAX_GROUP_PIXELS: f64 = 16. * 1024. * 1024.;
@@ -88,7 +216,7 @@ fn content_bounds(commands: &[Command]) -> Option<[f64; 4]> {
                     union(&mut acc, [g.x - pad, g.y - pad, g.x + pad, g.y + pad]);
                 }
             }
-            Command::PushTransform { matrix } => {
+            Command::PushTransform { matrix, .. } => {
                 // 嵌套分组的范围经它自己的矩阵映射回本层。
                 let end = group_end(commands, i).unwrap_or(commands.len() - 1);
                 if let Some([x0, y0, x1, y1]) = content_bounds(&commands[i + 1..end]) {
@@ -142,147 +270,171 @@ fn translation(dx: f64, dy: f64) -> Projective {
     [1., 0., dx, 0., 1., dy, 0., 0., 1.]
 }
 
-fn scaling(k: f64) -> Projective {
-    [k, 0., 0., 0., k, 0., 0., 0., 1.]
+fn scaling(kx: f64, ky: f64) -> Projective {
+    [kx, 0., 0., 0., ky, 0., 0., 0., 1.]
 }
 
-/// 裁剪平移：带仿射的裁剪把平移并进仿射的常数项，局部圆角矩形不动。
-fn shift_clip(c: &Clip, dx: f64, dy: f64) -> Clip {
-    match c.transform {
-        Some([a, b, cc, d, e, f]) => Clip {
-            rect: c.rect,
-            radii: c.radii,
-            transform: Some([a, b, cc, d, e + dx, f + dy]),
-        },
-        None => Clip {
-            rect: Bounds {
-                x: c.rect.x + dx,
-                y: c.rect.y + dy,
-                ..c.rect
-            },
-            radii: c.radii,
-            transform: None,
-        },
-    }
-}
-
-fn shift_verb(v: &PathVerb, dx: f64, dy: f64) -> PathVerb {
-    let p = |[x, y]: [f64; 2]| [x + dx, y + dy];
-    match *v {
-        PathVerb::Move { to } => PathVerb::Move { to: p(to) },
-        PathVerb::Line { to } => PathVerb::Line { to: p(to) },
-        PathVerb::Quad { ctrl, to } => PathVerb::Quad {
-            ctrl: p(ctrl),
-            to: p(to),
-        },
-        PathVerb::Cubic { ctrl, to } => PathVerb::Cubic {
-            ctrl: ctrl.map(p),
-            to: p(to),
-        },
-        PathVerb::Close => PathVerb::Close,
-    }
-}
-
-/// 把一条命令平移到以 `(dx, dy)` 为偏移的坐标系。
-fn offset(cmd: &Command, dx: f64, dy: f64) -> Command {
-    let shift = |r: &Bounds| Bounds {
-        x: r.x + dx,
-        y: r.y + dy,
-        ..*r
+/// 把一条命令映射到 `x' = sx·x + tx`、`y' = sy·y + ty`（`sx, sy > 0`）的坐标系：
+/// 矩形、圆角、边框宽度、裁剪、路径、字形原点与字形线性部分按轴缩放。
+/// 轴对齐变换在 Blink 里同样只是把几何映射到设备，不改变光栅化方式。
+/// 带仿射的裁剪把轴变换并进仿射；投影偏移按轴缩放、模糊按 √(sx·sy)（见 [`Space::map_shadows`]）；
+/// 描边的线宽与虚线段长按 √(sx·sy) 缩放，只在等比时精确（绘制端在非等比空间里改用矩阵描边）。
+pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
+    let rect = |r: &Bounds| Bounds {
+        x: r.x * sx + tx,
+        y: r.y * sy + ty,
+        width: r.width * sx,
+        height: r.height * sy,
     };
+    let radii = |r: &[[f64; 2]; 4]| r.map(|[h, v]| [h * sx, v * sy]);
     match cmd {
         Command::Box {
-            rect,
-            radii,
+            rect: r,
+            radii: k,
             widths,
             color,
         } => Command::Box {
-            rect: shift(rect),
-            radii: *radii,
-            widths: *widths,
+            rect: rect(r),
+            radii: radii(k),
+            widths: widths.map(|[t, r, b, l]| [t * sy, r * sx, b * sy, l * sx]),
             color: *color,
         },
-        Command::Image { resource, rect } => Command::Image {
+        Command::Image { resource, rect: r } => Command::Image {
             resource: *resource,
-            rect: shift(rect),
+            rect: rect(r),
         },
         Command::GlyphRun {
             font,
             font_size,
             font_weight,
             color,
-            linear,
+            linear: [a, b, c, d],
             glyphs,
         } => Command::GlyphRun {
             font: *font,
             font_size: *font_size,
             font_weight: *font_weight,
             color: *color,
-            linear: *linear,
+            // 字形偏移 (a·x + c·y, b·x + d·y) 的两个分量分别按 sx、sy 缩放。
+            linear: [a * sx, b * sy, c * sx, d * sy],
             glyphs: glyphs
                 .iter()
                 .map(|g| {
                     let mut g = g.clone();
-                    g.x += dx;
-                    g.y += dy;
+                    g.x = g.x * sx + tx;
+                    g.y = g.y * sy + ty;
+                    g.x_advance *= sx;
+                    g.y_advance *= sy;
                     g
                 })
                 .collect(),
         },
         Command::Push { opacity, clip } => Command::Push {
             opacity: *opacity,
-            clip: clip.as_ref().map(|c| shift_clip(c, dx, dy)),
+            clip: clip.as_ref().map(|c| clip_axis(c, [sx, sy, tx, ty])),
         },
         Command::PushShadow { shadows } => Command::PushShadow {
-            shadows: shadows.clone(),
+            shadows: Space([sx, 0., tx, 0., sy, ty, 0., 0., 1.]).map_shadows(shadows),
         },
         Command::PushPath {
             fill_rule,
             path,
             antialias,
-        } => Command::PushPath {
-            fill_rule: *fill_rule,
-            path: path.iter().map(|v| shift_verb(v, dx, dy)).collect(),
-            antialias: *antialias,
-        },
+        } => {
+            let p = |[x, y]: [f64; 2]| [x * sx + tx, y * sy + ty];
+            Command::PushPath {
+                fill_rule: *fill_rule,
+                path: path
+                    .iter()
+                    .map(|verb| match *verb {
+                        PathVerb::Move { to } => PathVerb::Move { to: p(to) },
+                        PathVerb::Line { to } => PathVerb::Line { to: p(to) },
+                        PathVerb::Quad { ctrl, to } => PathVerb::Quad {
+                            ctrl: p(ctrl),
+                            to: p(to),
+                        },
+                        PathVerb::Cubic { ctrl, to } => PathVerb::Cubic {
+                            ctrl: ctrl.map(p),
+                            to: p(to),
+                        },
+                        PathVerb::Close => PathVerb::Close,
+                    })
+                    .collect(),
+                antialias: *antialias,
+            }
+        }
         Command::PushOutside { clip } => Command::PushOutside {
-            clip: shift_clip(clip, dx, dy),
+            clip: clip_axis(clip, [sx, sy, tx, ty]),
         },
         Command::Stroke {
-            rect,
-            radii,
+            rect: r,
+            radii: k,
             width,
             color,
             dash,
             round_cap,
-        } => Command::Stroke {
-            rect: shift(rect),
-            radii: *radii,
-            width: *width,
-            color: *color,
-            dash: *dash,
-            round_cap: *round_cap,
-        },
-        // 嵌套分组的矩阵作用在外层局部坐标上：T(d)·M·T(-d)。
-        Command::PushTransform { matrix } => Command::PushTransform {
+        } => {
+            let scale = (sx * sy).sqrt();
+            Command::Stroke {
+                rect: rect(r),
+                radii: radii(k),
+                width: width * scale,
+                color: *color,
+                dash: dash.map(|d| d.map(|v| v * scale)),
+                round_cap: *round_cap,
+            }
+        }
+        // 嵌套分组的矩阵作用在外层局部坐标上：A·M·A⁻¹。
+        Command::PushTransform { matrix, layer } => Command::PushTransform {
             matrix: projective_mul(
-                &projective_mul(&translation(dx, dy), matrix),
-                &translation(-dx, -dy),
+                &projective_mul(&[sx, 0., tx, 0., sy, ty, 0., 0., 1.], matrix),
+                &[1. / sx, 0., -tx / sx, 0., 1. / sy, -ty / sy, 0., 0., 1.],
             ),
+            layer: *layer,
         },
         Command::Pop => Command::Pop,
     }
 }
 
-/// 线性部分的最大列长，用作局部栅格的放大倍数，避免放大后的内容发糊。
-fn linear_scale(m: &Projective) -> f64 {
-    let w = m[8].abs().max(1e-12);
-    let col0 = (m[0] * m[0] + m[3] * m[3]).sqrt() / w;
-    let col1 = (m[1] * m[1] + m[4] * m[4]).sqrt() / w;
-    col0.max(col1).clamp(1., 4.)
+/// 裁剪按轴变换映射：不带仿射时直接映射矩形与圆角；带仿射时把轴变换并进仿射，局部圆角矩形不动。
+fn clip_axis(c: &Clip, [sx, sy, tx, ty]: [f64; 4]) -> Clip {
+    match c.transform {
+        Some([a, b, cc, d, e, f]) => Clip {
+            rect: c.rect,
+            radii: c.radii,
+            transform: Some([sx * a, sy * b, sx * cc, sy * d, sx * e + tx, sy * f + ty]),
+        },
+        None => Clip {
+            rect: Bounds {
+                x: c.rect.x * sx + tx,
+                y: c.rect.y * sy + ty,
+                width: c.rect.width * sx,
+                height: c.rect.height * sy,
+            },
+            radii: c.radii.map(|[h, v]| [h * sx, v * sy]),
+            transform: None,
+        },
+    }
 }
 
-/// 预乘 RGBA8 的双线性采样；画布外为透明。
+/// cc `PictureLayerImpl::UpdateIdealScales`：理想栅格比例取屏幕矩阵 2D 部分两列长度的较大者
+/// （`gfx::ComputeTransform2dScaleComponents`）；带透视时退回设备缩放（DPR）。
+fn raster_scale(device: &Projective, dpr: f64) -> f64 {
+    if device[6] != 0. || device[7] != 0. || device[8] == 0. {
+        return dpr;
+    }
+    let w = device[8].abs();
+    let col0 = (device[0] * device[0] + device[3] * device[3]).sqrt() / w;
+    let col1 = (device[1] * device[1] + device[4] * device[4]).sqrt() / w;
+    let k = col0.max(col1);
+    if k.is_finite() && k > 0. {
+        k
+    } else {
+        dpr
+    }
+}
+
+/// Skia `SkFilterMode::kLinear` 的双线性采样，纹理坐标夹取到边缘（瓦片纹理 clamp）。
 fn sample(src: &Pixmap, u: f64, v: f64) -> [f64; 4] {
     let (w, h) = (i64::from(src.width()), i64::from(src.height()));
     let (u, v) = (u - 0.5, v - 0.5);
@@ -291,9 +443,7 @@ fn sample(src: &Pixmap, u: f64, v: f64) -> [f64; 4] {
     let (x0, y0) = (x0 as i64, y0 as i64);
     let data = src.data();
     let texel = |x: i64, y: i64| -> [f64; 4] {
-        if x < 0 || y < 0 || x >= w || y >= h {
-            return [0.; 4];
-        }
+        let (x, y) = (x.clamp(0, w - 1), y.clamp(0, h - 1));
         let i = ((y * w + x) * 4) as usize;
         [0, 1, 2, 3].map(|c| f64::from(data[i + c]))
     };
@@ -307,23 +457,71 @@ fn sample(src: &Pixmap, u: f64, v: f64) -> [f64; 4] {
         .map(|k| (a[k] * (1. - fx) + b[k] * fx) * (1. - fy) + (c[k] * (1. - fx) + d[k] * fx) * fy)
 }
 
+/// 四边形边缘的解析抗锯齿：像素中心到每条边的有符号距离 `d`，覆盖率取
+/// `∏ clamp(d + 1/2, 0, 1)`（Skia `GrQuadPerEdgeAA` 外扩、内缩半像素后线性插值的覆盖率）。
+struct EdgeAa {
+    /// 每条边：单位法向 `(nx, ny)` 与偏移 `c`，内侧 `nx·x + ny·y + c > 0`。
+    edges: [[f64; 3]; 4],
+}
+
+impl EdgeAa {
+    fn new(quad: [[f64; 2]; 4]) -> Option<Self> {
+        // 顶点顺序的有向面积决定内侧方向。
+        let mut area = 0.;
+        for i in 0..4 {
+            let [x0, y0] = quad[i];
+            let [x1, y1] = quad[(i + 1) % 4];
+            area += x0 * y1 - x1 * y0;
+        }
+        if area == 0. || !area.is_finite() {
+            return None;
+        }
+        let sign = area.signum();
+        let mut edges = [[0.; 3]; 4];
+        for (i, edge) in edges.iter_mut().enumerate() {
+            let [x0, y0] = quad[i];
+            let [x1, y1] = quad[(i + 1) % 4];
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let len = (dx * dx + dy * dy).sqrt();
+            if len == 0. {
+                // 退化的边不约束覆盖率。
+                *edge = [0., 0., 1.];
+                continue;
+            }
+            let (nx, ny) = (-dy * sign / len, dx * sign / len);
+            *edge = [nx, ny, -(nx * x0 + ny * y0)];
+        }
+        Some(Self { edges })
+    }
+
+    fn coverage(&self, x: f64, y: f64) -> f64 {
+        self.edges
+            .iter()
+            .map(|[nx, ny, c]| (nx * x + ny * y + c + 0.5).clamp(0., 1.))
+            .product()
+    }
+}
+
+/// 合成层：`device` 把分组的局部 CSS px 映射到设备像素（含 DPR 与外层的矢量变换）。
+/// `render(局部命令, 局部视口 CSS px, 栅格比例)` 在透明画布上栅格化层内容。
 pub(crate) fn composite_group(
     surface: &mut Pixmap,
     commands: &[Command],
-    matrix: &Projective,
-    target: &Target<'_>,
+    device: &Projective,
+    dpr: f64,
+    render: &mut dyn FnMut(&[Command], [f64; 2], f64) -> Result<Pixmap, String>,
 ) -> Result<(), String> {
     let Some([x0, y0, x1, y1]) = content_bounds(commands) else {
         return Ok(());
     };
     // 不可逆的矩阵不产生可见内容（CSS Transforms 1 §6）。
-    let Some(inverse) = projective_inverse(matrix) else {
+    let Some(inverse) = projective_inverse(device) else {
         return Ok(());
     };
-    // 局部画布从内容范围外扩一个 CSS px，让双线性采样在边缘有透明过渡。
-    let (ox, oy) = ((x0 - 1.).floor(), (y0 - 1.).floor());
-    let (lw, lh) = ((x1 + 1.).ceil() - ox, (y1 + 1.).ceil() - oy);
-    let mut k = target.dpr * linear_scale(matrix);
+    // cc 的层边界是局部坐标里的整数矩形；内容按理想比例栅格化。
+    let (ox, oy) = (x0.floor(), y0.floor());
+    let (lw, lh) = (x1.ceil() - ox, y1.ceil() - oy);
+    let mut k = raster_scale(device, dpr);
     let area = lw * lh * k * k;
     if area > MAX_GROUP_PIXELS {
         k *= (MAX_GROUP_PIXELS / area).sqrt();
@@ -331,55 +529,68 @@ pub(crate) fn composite_group(
     if lw <= 0. || lh <= 0. || (lw * k).round() < 1. || (lh * k).round() < 1. {
         return Ok(());
     }
-    let local: Vec<Command> = commands.iter().map(|c| offset(c, -ox, -oy)).collect();
-    let layer = crate::painter::render(
-        &local,
-        &Target {
-            images: target.images,
-            faces: target.faces,
-            viewport: [lw, lh],
-            dpr: k,
-        },
-        None,
-    )?;
-    // 画布像素 → CSS px → 局部 CSS px → 局部画布像素。
-    let to_layer = projective_mul(
-        &projective_mul(&scaling(k), &translation(-ox, -oy)),
-        &projective_mul(&inverse, &scaling(1. / target.dpr)),
-    );
-    // 目标范围：局部画布四角正向映射的包围盒；有角落在投影中心后方时扫描整张画布。
-    let dpr = target.dpr;
-    let corners = [[ox, oy], [ox + lw, oy], [ox + lw, oy + lh], [ox, oy + lh]];
-    let (sw, sh) = (f64::from(surface.width()), f64::from(surface.height()));
-    let mut range = [0., 0., sw, sh];
-    if let Some(points) = corners
+    let local: Vec<Command> = commands
         .iter()
-        .map(|&[x, y]| map(matrix, x, y))
-        .collect::<Option<Vec<_>>>()
-    {
-        let xs = points.iter().map(|p| p[0] * dpr);
-        let ys = points.iter().map(|p| p[1] * dpr);
-        range = [
-            xs.clone().fold(f64::INFINITY, f64::min).floor().max(0.),
-            ys.clone().fold(f64::INFINITY, f64::min).floor().max(0.),
-            xs.fold(f64::NEG_INFINITY, f64::max).ceil().min(sw),
-            ys.fold(f64::NEG_INFINITY, f64::max).ceil().min(sh),
-        ];
-    }
+        .map(|c| map_axis(c, [1., 1., -ox, -oy]))
+        .collect();
+    let layer = render(&local, [lw, lh], k)?;
+    let (tw, th) = (f64::from(layer.width()), f64::from(layer.height()));
+    // 纹素 → 局部 CSS px → 设备像素，以及它的逆。
+    let to_device = projective_mul(
+        device,
+        &projective_mul(&translation(ox, oy), &scaling(1. / k, 1. / k)),
+    );
+    let to_layer = projective_mul(
+        &projective_mul(&scaling(k, k), &translation(-ox, -oy)),
+        &inverse,
+    );
+    let quad = [[0., 0.], [tw, 0.], [tw, th], [0., th]].map(|[x, y]| map(&to_device, x, y));
+    let (sw, sh) = (f64::from(surface.width()), f64::from(surface.height()));
+    // 四角都在投影中心前方时用四边形的包围盒与边缘抗锯齿；否则扫描整张画布，按纹理范围取舍。
+    let (range, aa) = match quad {
+        [Some(a), Some(b), Some(c), Some(d)] => {
+            let pts = [a, b, c, d];
+            let xs = pts.iter().map(|p| p[0]);
+            let ys = pts.iter().map(|p| p[1]);
+            (
+                [
+                    (xs.clone().fold(f64::INFINITY, f64::min) - 1.)
+                        .floor()
+                        .max(0.),
+                    (ys.clone().fold(f64::INFINITY, f64::min) - 1.)
+                        .floor()
+                        .max(0.),
+                    (xs.fold(f64::NEG_INFINITY, f64::max) + 1.).ceil().min(sw),
+                    (ys.fold(f64::NEG_INFINITY, f64::max) + 1.).ceil().min(sh),
+                ],
+                EdgeAa::new(pts),
+            )
+        }
+        _ => ([0., 0., sw, sh], None),
+    };
     let width = surface.width() as usize;
     let data = surface.data_mut();
     let (px0, py0, px1, py1) = (
-        range[0] as usize,
-        range[1] as usize,
+        range[0].max(0.) as usize,
+        range[1].max(0.) as usize,
         range[2].max(0.) as usize,
         range[3].max(0.) as usize,
     );
     for py in py0..py1 {
         for px in px0..px1 {
-            let Some([u, v]) = map(&to_layer, px as f64 + 0.5, py as f64 + 0.5) else {
+            let (cx, cy) = (px as f64 + 0.5, py as f64 + 0.5);
+            let Some([u, v]) = map(&to_layer, cx, cy) else {
                 continue;
             };
-            let s = sample(&layer, u, v);
+            let coverage = match &aa {
+                Some(aa) => aa.coverage(cx, cy),
+                None if (0. ..=tw).contains(&u) && (0. ..=th).contains(&v) => 1.,
+                None => 0.,
+            };
+            if coverage <= 0. {
+                continue;
+            }
+            let s = sample(&layer, u, v).map(|c| c * coverage);
             let alpha = s[3];
             if alpha <= 0. {
                 continue;
@@ -433,6 +644,7 @@ mod tests {
             &frame(vec![
                 Command::PushTransform {
                     matrix: [1., 0., 4., 0., 1., 2., 0., 0., 1.],
+                    layer: false,
                 },
                 square(2., 2., 8.),
                 Command::Pop,
@@ -451,6 +663,7 @@ mod tests {
             &frame(vec![
                 Command::PushTransform {
                     matrix: [0., 0., 0., 0., 1., 0., 0., 0., 1.],
+                    layer: false,
                 },
                 square(2., 2., 8.),
                 Command::Pop,
@@ -462,9 +675,90 @@ mod tests {
         assert!(crate::painter::draw(
             &frame(vec![Command::PushTransform {
                 matrix: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+                layer: false,
             }]),
             &fonts,
         )
         .is_err());
+    }
+
+    #[test]
+    fn quarter_turn_draws_in_place_like_the_rotated_geometry() {
+        // 绕 (10, 8) 转 90°：8×8 方块正好落回同一组整像素，矢量绘制不经重采样，逐字节相同。
+        let fonts = fl_engine::fonts::FontRegistry::new();
+        let direct = crate::painter::draw(&frame(vec![square(6., 4., 8.)]), &fonts).unwrap();
+        let rotated = crate::painter::draw(
+            &frame(vec![
+                Command::PushTransform {
+                    matrix: [0., -1., 18., 1., 0., -2., 0., 0., 1.],
+                    layer: false,
+                },
+                square(6., 4., 8.),
+                Command::Pop,
+            ]),
+            &fonts,
+        )
+        .unwrap();
+        assert_eq!(direct.data(), rotated.data());
+    }
+
+    #[test]
+    fn composited_translation_samples_texel_centers_exactly() {
+        // 合成层：理想比例 1，纹素中心与像素中心重合，层边缘的解析抗锯齿在像素中心处为 0 或 1。
+        let fonts = fl_engine::fonts::FontRegistry::new();
+        let direct = crate::painter::draw(&frame(vec![square(6., 4., 8.)]), &fonts).unwrap();
+        let layered = crate::painter::draw(
+            &frame(vec![
+                Command::PushTransform {
+                    matrix: [1., 0., 4., 0., 1., 2., 0., 0., 1.],
+                    layer: true,
+                },
+                square(2., 2., 8.),
+                Command::Pop,
+            ]),
+            &fonts,
+        )
+        .unwrap();
+        assert_eq!(direct.data(), layered.data());
+    }
+
+    #[test]
+    fn glyph_phase_rounds_to_the_nearest_quarter_pixel() {
+        assert_eq!(glyph_phase(1.12), 1.);
+        assert_eq!(glyph_phase(1.13), 1.25);
+        assert_eq!(glyph_phase(-0.13), -0.25);
+    }
+
+    #[test]
+    fn axis_mapping_scales_geometry_per_axis() {
+        let mapped = map_axis(
+            &Command::Box {
+                rect: Bounds {
+                    x: 1.,
+                    y: 2.,
+                    width: 3.,
+                    height: 4.,
+                },
+                radii: [[1., 2.]; 4],
+                widths: Some([1., 2., 3., 4.]),
+                color: [0; 4],
+            },
+            [2., 3., 5., 7.],
+        );
+        let Command::Box {
+            rect,
+            radii,
+            widths,
+            ..
+        } = mapped
+        else {
+            unreachable!();
+        };
+        assert_eq!(
+            [rect.x, rect.y, rect.width, rect.height],
+            [7., 13., 6., 12.]
+        );
+        assert_eq!(radii, [[2., 6.]; 4]);
+        assert_eq!(widths, Some([3., 4., 9., 8.]));
     }
 }

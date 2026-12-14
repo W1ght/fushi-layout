@@ -48,6 +48,11 @@ pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
 pub(crate) const SIDEWAYS: Linear = [0., 1., -1., 0.];
 
+/// serde 用：缺省值 `false` 不写入帧，保持旧帧逐字节不变。
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Frame {
     pub schema: String,
@@ -147,8 +152,16 @@ pub enum Command {
     /// 3D 变换已按 Blink 的展平规则投影到 z = 0 平面，透视时末行非零。
     /// 分组内所有命令（含裁剪矩形）的坐标都在分组的局部坐标系中；与 `push` 共用 `pop` 出栈，
     /// 本身不建立透明图层。
+    ///
+    /// `layer`（fl-display/2 加法字段，缺省 `false`，为 `false` 时不序列化）：Blink 给这个元素
+    /// 建立了独立合成层（3D 变换函数、3D 场景叶子、带 3D 后代的 `perspective` / `preserve-3d`
+    /// 容器）。合成层先在局部坐标按 cc 的栅格比例栅格化，再由合成器按矩阵双线性采样合成；
+    /// 其余分组把矩阵直接作用在路径、字形和图片上做矢量绘制。射影矩阵（末行非
+    /// `(0, 0, 1)`）总按合成层处理。
     PushTransform {
         matrix: [f64; 9],
+        #[serde(default, skip_serializing_if = "is_false")]
+        layer: bool,
     },
     Box {
         rect: Rect,

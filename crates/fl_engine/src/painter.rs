@@ -1,13 +1,19 @@
 //! 仅供对照使用的 CPU 绘制端。使用布局时持有的字体实例，不查询系统字体或再次整形。
-use crate::{aaa, glyph_mask, layers, transform_raster};
+use crate::{
+    aaa, glyph_mask, layers,
+    transform_raster::{self, Mode, Space},
+};
 use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
-    frame::{drop_shadow, Clip, Command, DropShadow, FillRule, Frame, Linear, PathVerb, SCHEMA},
+    frame::{
+        drop_shadow, Affine, Clip, Command, DropShadow, FillRule, Frame, Linear, PathVerb, SCHEMA,
+    },
     images::Image,
+    transform3d::projective_mul,
 };
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
-use tiny_skia::{Color, Pixmap, Transform};
+use tiny_skia::{Color, FilterQuality, Paint, Pattern, Pixmap, Rect, SpreadMode, Transform};
 
 /// 字形轮廓直接构造成 AAA 光栅器的路径（`SkPathBuilder` 语义）。
 #[derive(Default)]
@@ -31,9 +37,102 @@ impl OutlineBuilder for Outline {
 }
 
 /// 纯色矩形：`SkCanvas::drawRect` → `skcpu::Draw::drawRect` → `SkScan::AntiFillRect`。
-fn rect(surface: &mut Pixmap, dpr: f64, [x, y, w, h]: [f64; 4], color: [u8; 4]) {
+/// 变换分组里矩阵不保持矩形时改按路径填充（见 [`layers::fill_rect_xf`]）。
+fn rect(surface: &mut Pixmap, dpr: f64, [x, y, w, h]: [f64; 4], color: [u8; 4], xf: Transform) {
     let px = |v: f64| (v * dpr) as f32;
-    aaa::fill_rect(surface, [px(x), px(y), px(x + w), px(y + h)], color);
+    let device = [px(x), px(y), px(x + w), px(y + h)];
+    if xf.is_identity() {
+        aaa::fill_rect(surface, device, color);
+    } else {
+        layers::fill_rect_xf(surface, device, color, xf);
+    }
+}
+
+/// 线性部分两列长度的较大者。只用平方根，保持逐字节一致。
+fn column_scale(xf: Transform) -> f64 {
+    let (a, b, c, d) = (
+        f64::from(xf.sx),
+        f64::from(xf.ky),
+        f64::from(xf.kx),
+        f64::from(xf.sy),
+    );
+    (a * a + b * b).sqrt().max((c * c + d * d).sqrt())
+}
+
+/// 变换分组里的图片：Blink `GraphicsContext::DrawImage` 在带矩阵的画布上 `drawImageRect`，
+/// 填充抗锯齿开启。采样由局部（变换前）尺寸决定（`ComputeInterpolationQuality`）：
+/// 原尺寸绘制得到 `kInterpolationNone`，随后被提升为 `kInterpolationLow`，即双线性。
+/// 缩放的图片先按设备上的缩放栅格化到局部尺寸，再双线性映射，与无变换时的缩放路径一致。
+fn transformed_image(
+    surface: &mut Pixmap,
+    dpr: f64,
+    r: &Bounds,
+    image: &Image,
+    xf: Transform,
+) -> Result<(), String> {
+    let (w, h) = (r.width * dpr, r.height * dpr);
+    if w.is_nan() || h.is_nan() || w <= 0. || h <= 0. {
+        return Ok(());
+    }
+    let scale = column_scale(xf).max(f64::EPSILON);
+    // CSS 尺寸恰为 PNG 固有尺寸时直接采样原图（Blink 判定用 float epsilon）。
+    let integral = |v: f64| (v - v.round()).abs() < f64::from(f32::EPSILON);
+    let natural = (integral(r.width) && integral(r.height))
+        .then(|| image.native_png(r.width.round() as u32, r.height.round() as u32))
+        .flatten();
+    let owned;
+    let bitmap = match natural {
+        Some(bitmap) => bitmap,
+        None => {
+            let iw = ((w * scale).round() as u32).max(1);
+            let ih = ((h * scale).round() as u32).max(1);
+            owned = match image.native_png(iw, ih) {
+                Some(bitmap) => bitmap.clone(),
+                None => image.rasterize(iw, ih)?,
+            };
+            &owned
+        }
+    };
+    let (x, y) = ((r.x * dpr) as f32, (r.y * dpr) as f32);
+    let pattern = Transform::from_row(
+        (w / f64::from(bitmap.width())) as f32,
+        0.,
+        0.,
+        (h / f64::from(bitmap.height())) as f32,
+        x,
+        y,
+    );
+    let brush = Paint {
+        shader: Pattern::new(
+            bitmap.as_ref(),
+            SpreadMode::Pad,
+            FilterQuality::Bilinear,
+            1.,
+            pattern,
+        ),
+        anti_alias: true,
+        ..Default::default()
+    };
+    if let Some(dest) = Rect::from_xywh(x, y, w as f32, h as f32) {
+        surface.fill_rect(dest, &brush, xf, None);
+    }
+    Ok(())
+}
+
+/// 裁剪自带的仿射（子框架内容盒，CSS px）并进设备矩阵：轮廓按 DPR 放大后构造，
+/// 所以仿射的平移部分乘 DPR，线性部分不变。
+fn with_clip_affine(device: Transform, affine: Option<Affine>, dpr: f64) -> Transform {
+    match affine {
+        None => device,
+        Some([a, b, c, d, e, f]) => device.pre_concat(Transform::from_row(
+            a as f32,
+            b as f32,
+            c as f32,
+            d as f32,
+            (e * dpr) as f32,
+            (f * dpr) as f32,
+        )),
+    }
 }
 
 fn bounds(r: &Bounds) -> [f64; 4] {
@@ -105,6 +204,12 @@ fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
     }
 }
 
+/// 栈上的一层：设备空间图层（`push` 系列），或矢量绘制的 `push_transform` 进入前的空间。
+enum Entry<'a> {
+    Layer(Pixmap, Layer<'a>),
+    Transform(Space),
+}
+
 /// 图层出栈时的合成方式。
 enum Layer<'a> {
     /// 整体透明度与可选的圆角矩形裁剪。
@@ -113,8 +218,8 @@ enum Layer<'a> {
     Path(FillRule, &'a [PathVerb], bool),
     /// 圆角矩形之外的裁剪（fl-display/2 `push_outside`）。
     Outside(&'a Clip),
-    /// 文字投影（fl-display/2 `push_shadow`）。
-    Shadow(&'a [DropShadow]),
+    /// 文字投影（fl-display/2 `push_shadow`），偏移与模糊已按进入时的绘制空间映射。
+    Shadow(Vec<DropShadow>),
 }
 
 /// 投影合成交给两个绘制端共用的整数实现，结果按预乘 source-over 覆盖到父层。
@@ -154,7 +259,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     render(&frame.commands, &target, Some(Color::WHITE))
 }
 
-/// 在一张画布上执行一段命令。顶层帧用白底；`push_transform` 分组在透明画布上按局部坐标绘制。
+/// 在一张画布上执行一段命令。顶层帧用白底；合成层分组在透明画布上按局部坐标绘制。
 pub(crate) fn render(
     commands: &[Command],
     target: &transform_raster::Target<'_>,
@@ -172,109 +277,233 @@ pub(crate) fn render(
     if let Some(color) = background {
         surface.fill(color);
     }
-    let mut stack: Vec<(Pixmap, Layer)> = Vec::new();
+    let mut stack: Vec<Entry> = Vec::new();
+    let mut space = Space::IDENTITY;
+    // Skia 只在不透明、未进入透明图层的画布上出 LCD 文字；合成层的透明画布不算。
+    let opaque_canvas = background.is_some_and(|c| c.is_opaque());
     let faces = target.faces;
     let mut consumed = None;
     let mut skip_to = 0;
     let mut text = glyph_mask::Cache::new(glyph_mask::Platform::Linux);
-    for (index, item) in commands.iter().enumerate() {
+    for (index, raw) in commands.iter().enumerate() {
         if consumed == Some(index) || index < skip_to {
             continue;
         }
+        // 轴对齐的正缩放与平移直接改写命令坐标；旋转、斜切把矩阵交给光栅器。
+        let mode = space.mode(dpr);
+        let mapped;
+        let (item, xf) = match mode {
+            Mode::Identity => (raw, Transform::identity()),
+            Mode::AxisAligned(axis) => {
+                mapped = transform_raster::map_axis(raw, axis);
+                (&mapped, Transform::identity())
+            }
+            Mode::General(xf) => (raw, xf),
+        };
         match item {
-            Command::PushTransform { matrix } => {
-                // 整组在局部坐标单独栅格化，再按射影矩阵重采样到当前画布。
+            Command::PushTransform { .. } => {
+                // 矩阵取未改写的原始命令，它作用在当前空间的局部坐标上。
+                let Command::PushTransform { matrix, layer } = raw else {
+                    unreachable!("映射保持命令种类");
+                };
+                // 没有合成层的仿射分组：矩阵并入当前空间，组内命令按变换后的几何直接绘制。
+                if transform_raster::draws_in_place(matrix, *layer) {
+                    if let Some(next) = space.then(matrix) {
+                        if !next.invertible() {
+                            skip_to = transform_raster::group_end(commands, index)? + 1;
+                            continue;
+                        }
+                        stack.push(Entry::Transform(space));
+                        space = next;
+                        continue;
+                    }
+                }
+                // 合成层或射影矩阵：局部栅格化后按屏幕矩阵采样合成。
+                // 当前空间乘分组矩阵得到局部 CSS px 到设备像素的映射。
                 let end = transform_raster::group_end(commands, index)?;
+                let device = projective_mul(
+                    &[dpr, 0., 0., 0., dpr, 0., 0., 0., 1.],
+                    &projective_mul(&space.0, matrix),
+                );
                 transform_raster::composite_group(
                     &mut surface,
                     &commands[index + 1..end],
-                    matrix,
-                    target,
+                    &device,
+                    dpr,
+                    &mut |local, viewport, scale| {
+                        render(
+                            local,
+                            &transform_raster::Target {
+                                images: target.images,
+                                faces,
+                                viewport,
+                                dpr: scale,
+                            },
+                            None,
+                        )
+                    },
                 )?;
                 skip_to = end + 1;
             }
-            Command::Push { opacity, clip } => {
+            // 图层种类记录原始命令：`pop` 时绘制空间已回到同一层，在那里统一映射。
+            Command::Push { .. } => {
+                let Command::Push { opacity, clip } = raw else {
+                    unreachable!("映射保持命令种类");
+                };
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
                 }
-                stack.push((
+                stack.push(Entry::Layer(
                     std::mem::replace(&mut surface, blank()?),
                     Layer::Group(*opacity, clip.as_ref()),
                 ));
             }
-            Command::PushShadow { shadows } => {
+            Command::PushShadow { .. } => {
+                let Command::PushShadow { shadows } = raw else {
+                    unreachable!("映射保持命令种类");
+                };
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
                 }
-                stack.push((
+                stack.push(Entry::Layer(
                     std::mem::replace(&mut surface, blank()?),
-                    Layer::Shadow(shadows),
+                    Layer::Shadow(space.map_shadows(shadows)),
                 ));
             }
-            Command::PushPath {
-                fill_rule,
-                path,
-                antialias,
-            } => {
+            Command::PushPath { .. } => {
+                let Command::PushPath {
+                    fill_rule,
+                    path,
+                    antialias,
+                } = raw
+                else {
+                    unreachable!("映射保持命令种类");
+                };
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
                 }
-                stack.push((
+                stack.push(Entry::Layer(
                     std::mem::replace(&mut surface, blank()?),
                     Layer::Path(*fill_rule, path, *antialias),
                 ));
             }
-            Command::PushOutside { clip } => {
+            Command::PushOutside { .. } => {
+                let Command::PushOutside { clip } = raw else {
+                    unreachable!("映射保持命令种类");
+                };
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
                 }
-                stack.push((
+                stack.push(Entry::Layer(
                     std::mem::replace(&mut surface, blank()?),
                     Layer::Outside(clip),
                 ));
             }
-            Command::Stroke {
-                rect: r,
-                radii,
-                width,
-                color,
-                dash,
-                round_cap,
-            } => layers::stroke_round_rect(
-                &mut surface,
-                dpr,
-                bounds(r),
-                *radii,
-                *width,
-                *color,
-                *dash,
-                *round_cap,
-            ),
-            Command::Pop => {
-                let (mut parent, layer) = stack.pop().ok_or("图层栈下溢")?;
-                match layer {
-                    Layer::Group(opacity, clip) => layers::composite(
-                        &mut parent,
-                        &surface,
-                        dpr,
-                        opacity,
-                        clip.map(|c| (bounds(&c.rect), c.radii)),
-                        clip.and_then(|c| c.transform),
-                    ),
-                    Layer::Path(rule, path, antialias) => {
-                        layers::composite_path(&mut parent, &surface, dpr, rule, path, antialias)
-                    }
-                    Layer::Outside(clip) => layers::composite_outside(
-                        &mut parent,
-                        &surface,
-                        dpr,
-                        bounds(&clip.rect),
-                        clip.radii,
-                    ),
-                    Layer::Shadow(shadows) => composite_shadow(&mut parent, &surface, dpr, shadows),
-                }
-                surface = parent;
+            // 线宽与虚线段长是标量，非等比缩放下不能改写坐标，所以描边总在原始命令上带矩阵绘制。
+            Command::Stroke { .. } => {
+                let Command::Stroke {
+                    rect: r,
+                    radii,
+                    width,
+                    color,
+                    dash,
+                    round_cap,
+                } = raw
+                else {
+                    unreachable!("映射保持命令种类");
+                };
+                layers::stroke_round_rect(
+                    &mut surface,
+                    dpr,
+                    bounds(r),
+                    *radii,
+                    *width,
+                    *color,
+                    *dash,
+                    *round_cap,
+                    space.device(dpr),
+                )
             }
+            Command::Pop => match stack.pop().ok_or("图层栈下溢")? {
+                Entry::Transform(previous) => space = previous,
+                Entry::Layer(mut parent, layer) => {
+                    let device = space.device(dpr);
+                    match layer {
+                        Layer::Group(opacity, clip) => {
+                            // 裁剪在 `push` 时的局部坐标里；`pop` 时空间已回到同一层。
+                            // 带仿射的裁剪（子框架）在轴对齐空间里把空间并进仿射。
+                            let (clip, affine, clip_xf) = match (clip, space.mode(dpr)) {
+                                (None, _) => (None, None, Transform::identity()),
+                                (Some(c), Mode::Identity) => (
+                                    Some((bounds(&c.rect), c.radii)),
+                                    c.transform,
+                                    Transform::identity(),
+                                ),
+                                (Some(c), Mode::AxisAligned([sx, sy, tx, ty])) => {
+                                    match c.transform {
+                                        None => {
+                                            let [x, y, w, h] = bounds(&c.rect);
+                                            (
+                                                Some((
+                                                    [x * sx + tx, y * sy + ty, w * sx, h * sy],
+                                                    c.radii.map(|[u, v]| [u * sx, v * sy]),
+                                                )),
+                                                None,
+                                                Transform::identity(),
+                                            )
+                                        }
+                                        Some([a, b, cc, d, e, f]) => (
+                                            Some((bounds(&c.rect), c.radii)),
+                                            Some([
+                                                sx * a,
+                                                sy * b,
+                                                sx * cc,
+                                                sy * d,
+                                                sx * e + tx,
+                                                sy * f + ty,
+                                            ]),
+                                            Transform::identity(),
+                                        ),
+                                    }
+                                }
+                                (Some(c), Mode::General(xf)) => {
+                                    (Some((bounds(&c.rect), c.radii)), c.transform, xf)
+                                }
+                            };
+                            layers::composite(
+                                &mut parent,
+                                &surface,
+                                dpr,
+                                opacity,
+                                clip,
+                                affine,
+                                clip_xf,
+                            )
+                        }
+                        Layer::Path(rule, path, antialias) => layers::composite_path(
+                            &mut parent,
+                            &surface,
+                            dpr,
+                            rule,
+                            path,
+                            antialias,
+                            device,
+                        ),
+                        Layer::Outside(clip) => layers::composite_outside(
+                            &mut parent,
+                            &surface,
+                            dpr,
+                            bounds(&clip.rect),
+                            clip.radii,
+                            with_clip_affine(device, clip.transform, dpr),
+                        ),
+                        Layer::Shadow(shadows) => {
+                            composite_shadow(&mut parent, &surface, dpr, &shadows)
+                        }
+                    }
+                    surface = parent;
+                }
+            },
             Command::Box {
                 rect: r,
                 radii,
@@ -287,11 +516,23 @@ pub(crate) fn render(
                 if widths.is_none() && *radii == [[0.; 2]; 4] {
                     // 相邻不透明矩形完全覆盖时，底色不应从半像素边缘透出。
                     // 同盒的底色和不透明边框只算一次像素面积，防止外沿二次混色。
-                    if let Some((next, stroke, ink)) = next_cover(&commands[index + 1..], r) {
+                    // 映射不改变「同一矩形」的判定，所以在原始命令上查找。
+                    let Command::Box { rect: raw_rect, .. } = raw else {
+                        unreachable!("映射保持命令种类");
+                    };
+                    if let Some((next, stroke, ink)) = next_cover(&commands[index + 1..], raw_rect)
+                    {
                         if stroke.is_none() {
                             continue;
                         }
+                        let stroke = match mode {
+                            Mode::AxisAligned([sx, sy, _, _]) => {
+                                stroke.map(|[t, r, b, l]| [t * sy, r * sx, b * sy, l * sx])
+                            }
+                            _ => stroke,
+                        };
                         if color[3] == 255
+                            && xf.is_identity()
                             && layers::fractional_rect(
                                 &mut surface,
                                 dpr,
@@ -305,12 +546,17 @@ pub(crate) fn render(
                             continue;
                         }
                     }
-                    rect(&mut surface, dpr, bounds(r), *color)
+                    rect(&mut surface, dpr, bounds(r), *color, xf)
                 } else {
-                    layers::round_rect(&mut surface, dpr, bounds(r), *radii, *widths, *color)
+                    layers::round_rect(&mut surface, dpr, bounds(r), *radii, *widths, *color, xf)
                 }
             }
             Command::Image { rect: r, resource } => {
+                if !xf.is_identity() {
+                    let src = target.images.get(*resource).ok_or("图片索引越界")?;
+                    transformed_image(&mut surface, dpr, r, &Image::from_data_url(src)?, xf)?;
+                    continue;
+                }
                 let (x, y) = ((r.x * dpr).round() as i32, (r.y * dpr).round() as i32);
                 let (iw, ih) = (
                     ((r.x + r.width) * dpr - f64::from(x)).round() as u32,
@@ -349,6 +595,49 @@ pub(crate) fn render(
                 if color[3] == 0 {
                     continue;
                 }
+                let upem = f64::from(face.units_per_em());
+                let scale = (*font_size * dpr / upem) as f32;
+                let [a, b, c, d] = linear.map(|k| k as f32 * scale);
+                if let Mode::General(xf) = mode {
+                    // 带旋转、斜切的矩阵下，字形按 Skia 的规则栅格化：不做 hinting
+                    // （`SkScalerContext_FreeType` 对非轴对齐矩阵关闭 hinting；轮廓本来就未 hinting），
+                    // 设备原点两个轴都量化到四分之一像素相位；字形过大改画路径时不量化。
+                    let full = xf.pre_concat(Transform::from_row(a, b, -c, -d, 0., 0.));
+                    let em = |p: f32, q: f32| {
+                        let (p, q) = (f64::from(p), f64::from(q));
+                        (p * p + q * q).sqrt() * upem
+                    };
+                    let as_path = em(full.sx, full.ky) > transform_raster::GLYPH_PATH_THRESHOLD
+                        || em(full.kx, full.sy) > transform_raster::GLYPH_PATH_THRESHOLD;
+                    for glyph in glyphs {
+                        let gid = GlyphId(glyph.glyph_id);
+                        if gid.0 >= face.number_of_glyphs() {
+                            return Err("字形编号越界".into());
+                        }
+                        let mut outline = Outline::default();
+                        face.outline_glyph(gid, &mut outline);
+                        let [x, y] = space.device_point(dpr, glyph.x, glyph.y);
+                        let [x, y] = if as_path {
+                            [x, y]
+                        } else {
+                            [
+                                transform_raster::glyph_phase(x),
+                                transform_raster::glyph_phase(y),
+                            ]
+                        };
+                        let transform = Transform::from_row(
+                            full.sx, full.ky, full.kx, full.sy, x as f32, y as f32,
+                        );
+                        aaa::fill_path_rgba(
+                            &mut surface,
+                            &outline.0,
+                            aaa::FillType::WINDING,
+                            transform,
+                            *color,
+                        );
+                    }
+                    continue;
+                }
                 // 参考端 Chrome Linux 经 Skia 的 Fontations 后端出字形蒙版；能覆盖的字体与变换都按同一管线绘制。
                 let run = glyph_mask::Run {
                     font: faces[*font],
@@ -359,13 +648,12 @@ pub(crate) fn render(
                     linear: *linear,
                     glyphs,
                     color: *color,
-                    opaque_target: stack.is_empty(),
+                    opaque_target: opaque_canvas
+                        && !stack.iter().any(|e| matches!(e, Entry::Layer(..))),
                 };
                 if glyph_mask::draw(&mut surface, &mut text, &run)? {
                     continue;
                 }
-                let scale = (*font_size * dpr / f64::from(face.units_per_em())) as f32;
-                let [a, b, c, d] = linear.map(|k| k as f32 * scale);
                 let rounding = glyph_position_rounding(*linear, *font_size * dpr);
                 for glyph in glyphs {
                     let gid = GlyphId(glyph.glyph_id);

@@ -347,8 +347,9 @@ impl<'a> FaceState<'a> {
     }
 }
 
-/// 一次文字绘制的参数。
-pub(crate) struct Run<'a> {
+/// 一次文字绘制的参数。字体与缓存同寿命（`'a`）；字形列表只在本次绘制里借用（`'g`），
+/// 变换分组按轴改写坐标时传入的是临时映射的字形。
+pub(crate) struct Run<'a, 'g> {
     pub(crate) font: &'a fl_engine::fonts::LoadedFont,
     /// 帧内字体下标，用作缓存键。
     pub(crate) font_index: usize,
@@ -356,7 +357,7 @@ pub(crate) struct Run<'a> {
     pub(crate) font_size: f64,
     pub(crate) dpr: f64,
     pub(crate) linear: Linear,
-    pub(crate) glyphs: &'a [PositionedGlyph],
+    pub(crate) glyphs: &'g [PositionedGlyph],
     pub(crate) color: [u8; 4],
     /// 画布不透明且未进入透明度分组时，Skia 才保留 LCD 文字。
     pub(crate) opaque_target: bool,
@@ -607,7 +608,7 @@ impl MaskSink for Pixmap {
 pub(crate) fn draw<'a>(
     surface: &mut Pixmap,
     cache: &mut Cache<'a>,
-    run: &Run<'a>,
+    run: &Run<'a, '_>,
 ) -> Result<bool, String> {
     draw_into(surface, cache, run)
 }
@@ -616,7 +617,7 @@ pub(crate) fn draw<'a>(
 pub(crate) fn draw_into<'a, S: MaskSink>(
     sink: &mut S,
     cache: &mut Cache<'a>,
-    run: &Run<'a>,
+    run: &Run<'a, '_>,
 ) -> Result<bool, String> {
     let platform = cache.platform;
     let [a, b, c, d] = run.linear;

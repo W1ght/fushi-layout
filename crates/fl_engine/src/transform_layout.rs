@@ -31,6 +31,8 @@ pub(super) struct General {
     /// 由 `prepare_general_paint` 求得：相对上一层变换分组的射影矩阵；`None` 表示不绘制
     /// （不可逆或背面隐藏）。
     group: Option<Projective>,
+    /// 由 `prepare_general_paint` 求得：Blink 为这个元素建立独立合成层（见 `composited`）。
+    layer: bool,
 }
 
 fn affine(sx: f64, sy: f64, tx: f64, ty: f64) -> Matrix4 {
@@ -45,6 +47,30 @@ pub(super) enum GroupState {
     Pushed,
     /// 不绘制整棵子树（不可逆或背面隐藏）。
     Skip,
+}
+
+/// Blink `CompositingReasonFinder::DirectReasonsForPaintProperties` 中与变换有关的直接合成原因。
+/// 有合成层的元素由 cc 单独栅格化再交给合成器采样；没有的在所属图层里按变换矢量绘制。
+///
+/// - `k3DTransform` / `k3DTranslate` / `k3DRotate` / `k3DScale`：自身带 3D 变换函数或独立属性。
+/// - `kTransform3DSceneLeaf`：父元素 `preserve-3d`（用值）而自身不是。
+/// - `kPerspectiveWith3DDescendants` / `kPreserve3DWith3DDescendants`：`perspective`
+///   （属性或 `perspective()` 函数）或 `preserve-3d` 容器的后代里有 3D 变换。
+///
+/// 只有 2D 旋转、斜切与 `opacity` 都不是直接原因：它们在所属图层里按变换绘制，
+/// `opacity` 用设备空间的 `saveLayerAlpha`。`will-change` 与动画引擎尚不支持，不在此列。
+fn composited(
+    style: &ComputedStyle,
+    parent_preserves: bool,
+    preserves: bool,
+    descendants_3d: bool,
+) -> bool {
+    let Some(t) = style.transform3d() else {
+        return false;
+    };
+    t.has_3d_operation()
+        || (parent_preserves && !preserves)
+        || (descendants_3d && (t.has_perspective() || preserves))
 }
 
 impl LayoutContext<'_> {
@@ -99,6 +125,7 @@ impl LayoutContext<'_> {
                 geometry,
                 paint,
                 group: None,
+                layer: false,
             },
         );
         true
@@ -137,33 +164,35 @@ impl LayoutContext<'_> {
             return;
         }
         let mut out = BTreeMap::new();
-        self.walk_paint(
+        let _ = self.walk_paint(
             root,
             Matrix4::IDENTITY,
             false,
             crate::transform3d::PROJECTIVE_IDENTITY,
             &mut out,
         );
-        for (id, group) in out {
+        for (id, (group, layer)) in out {
             if let Some(g) = self.general.get_mut(&id) {
                 g.group = group;
+                g.layer = layer;
             }
         }
     }
 
+    /// 返回子树（含自身）里是否有带 3D 变换的元素，对应 Blink `PaintLayer::Has3DTransformedDescendant`。
     fn walk_paint(
         &self,
         id: NodeId,
         parent: Matrix4,
         parent_preserves: bool,
         group_screen: Projective,
-        out: &mut BTreeMap<NodeId, Option<Projective>>,
-    ) {
+        out: &mut BTreeMap<NodeId, (Option<Projective>, bool)>,
+    ) -> bool {
         let Some(style) = self.styles.get(&id) else {
-            return;
+            return false;
         };
         if style.display == Display::None {
-            return;
+            return false;
         }
         let inherited = if parent_preserves {
             parent
@@ -172,6 +201,7 @@ impl LayoutContext<'_> {
         };
         let mut acc = inherited;
         let mut screen = group_screen;
+        let mut visible = None;
         if let Some(g) = self.general.get(&id) {
             acc = inherited.mul(&g.paint);
             screen = acc.projective();
@@ -179,18 +209,29 @@ impl LayoutContext<'_> {
                 projective_inverse(&group_screen).map(|inv| projective_mul(&inv, &screen));
             // CSS Transforms 2 §7：背面朝向观察者且 backface-visibility: hidden 时不绘制。
             let hidden = style.backface_hidden() && acc.is_back_face_visible();
-            let visible = relative.filter(|r| !hidden && projective_inverse(r).is_some());
-            out.insert(id, visible);
+            visible = relative.filter(|r| !hidden && projective_inverse(r).is_some());
         }
         let preserves = style.used_preserve_3d()
             && !matches!(style.display, Display::Inline | Display::Contents);
         // display: contents 不生成盒，3D 上下文穿过它延续到子元素。
         let preserves = preserves || (style.display == Display::Contents && parent_preserves);
+        let mut descendants_3d = false;
         for &c in &self.dom.node(id).children {
             if matches!(self.dom.node(c).kind, NodeKind::Element { .. }) {
-                self.walk_paint(c, acc, preserves, screen, out);
+                descendants_3d |= self.walk_paint(c, acc, preserves, screen, out);
             }
         }
+        if self.general.contains_key(&id) {
+            let layer = composited(style, parent_preserves, preserves, descendants_3d);
+            out.insert(id, (visible, layer));
+        }
+        // Blink `PaintLayer::Has3DTransform` 只看元素自己的变换（不含容器的 perspective），
+        // 后代的 3D 标记只穿过 preserve-3d 的子元素向上传递。
+        let own_3d = self.general.contains_key(&id)
+            && style
+                .transform3d()
+                .is_some_and(|t| t.has_3d_operation() || t.has_perspective_function());
+        own_3d || (preserves && descendants_3d)
     }
 
     /// `paint_node` 在绘制元素之前调用。
@@ -201,7 +242,10 @@ impl LayoutContext<'_> {
         let Some(matrix) = g.group else {
             return GroupState::Skip;
         };
-        scene.commands.push(Command::PushTransform { matrix });
+        scene.commands.push(Command::PushTransform {
+            matrix,
+            layer: g.layer,
+        });
         GroupState::Pushed
     }
 

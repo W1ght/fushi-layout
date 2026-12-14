@@ -21,7 +21,7 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 |---|---|
 | `push` | 新透明图层，可带裁剪矩形、圆角与整体透明度。嵌套图层按后进先出合并。裁剪可带可选的 `transform=[a,b,c,d,e,f]`（与 CSS `matrix()` 同序，CSS px）：此时裁剪圆角矩形位于局部坐标，经 `(a*x+c*y+e,b*x+d*y+f)` 映射到当前坐标系（旋转、斜切祖先下的子框架内容盒）。缺省即当前坐标系，不带该字段的帧与旧版逐字节相同。 |
 | `pop` | 结束最近一次 `push` / `push_shadow` / `push_path` / `push_outside` 打开的图层，按该图层的方式合成，再覆盖到父层。`push` 层应用裁剪与透明度。结束 `push_transform` 分组时恢复进入分组前的坐标系。 |
-| `push_transform` | 变换分组，`matrix` 为 3×3 射影矩阵（行主序，作用于 CSS px 列向量 `(x, y, 1)`，结果点为 `(X/W, Y/W)`）。分组内全部命令（含 `push` / `push_outside` 的裁剪矩形、`push_path` 的路径、`stroke` 的轮廓）使用分组的局部坐标；嵌套分组的矩阵依次相乘。末行为 `(0, 0, 1)` 时是 2D 仿射，与裁剪的仿射 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`；3D 变换已按 Blink 的展平规则投影到 z = 0 平面，带透视时末行非零。分组本身不建立透明图层，用 `pop` 结束。 |
+| `push_transform` | 变换分组，`matrix` 为 3×3 射影矩阵（行主序，作用于 CSS px 列向量 `(x, y, 1)`，结果点为 `(X/W, Y/W)`）。分组内全部命令（含 `push` / `push_outside` 的裁剪矩形、`push_path` 的路径、`stroke` 的轮廓）使用分组的局部坐标；嵌套分组的矩阵依次相乘。末行为 `(0, 0, 1)` 时是 2D 仿射，与裁剪的仿射 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`；3D 变换已按 Blink 的展平规则投影到 z = 0 平面，带透视时末行非零。分组本身不建立透明图层，用 `pop` 结束。可选布尔字段 `layer`（缺省 `false`、为 `false` 时不写出）表示 Blink 为该元素建立了独立合成层，见「变换」。 |
 | `push_shadow` | 新透明图层，带 `shadows` 投影列表。每个投影有 `offset=[dx,dy]`、`blur` 与直通 RGBA8 `color`，偏移与模糊半径为 CSS px。出栈时按 Blink 文字投影滤镜合成，详见下文。 |
 | `push_path` | 新透明图层，带 `fill_rule`（`nonzero` / `evenodd`）与 `path` 路径。出栈时用路径蒙版裁剪图层，再覆盖到父层。可选 `antialias`，缺省为 `true`（抗锯齿蒙版）；为 `false` 时蒙版按像素中心取舍。 |
 | `push_outside` | 新透明图层，带 `clip`（`rect` 与 `radii`，同 `push`）。出栈时只保留圆角矩形之外的部分（抗锯齿），即 Skia 的 `ClipOp::kDifference`。圆角矩形为空时不裁剪。 |
@@ -81,7 +81,15 @@ CSS Transforms 1/2 的全部变换函数（含 `skew`、`matrix`、`matrix3d`、
 
 L1（getBoundingClientRect）记录变换后四边形的包围盒；跨过投影中心的平面先在齐次空间裁到 w > 0 一侧再求包围盒。命中测试使用 `LayoutOutput::hit_map`，按绘制顺序取最上层、并按变换后的实际形状与各级祖先裁剪判断，而不是 L1 的轴对齐包围盒。
 
-通用 CPU 绘制端把分组在局部坐标单独栅格化，再按射影矩阵逐像素逆映射、双线性采样后合成；Windows Skia 端直接把矩阵并入画布矩阵绘制。滚动合成层可独立使用灰阶抗锯齿。
+绘制方式按 Blink / cc 的分层决定，两个绘制端一致：
+
+- 没有合成层的仿射分组（2D 旋转、斜切、`matrix()`、独立属性，以及外面套 `opacity`、裁剪的情形）与 Blink 一样把矩阵并入所属图层的画布，路径、边框、字形轮廓与图片按变换后的几何直接光栅化，不经重采样。通用 CPU 端在只含正缩放与平移时改写命令坐标，沿用无变换时的精确面积路径；含旋转、斜切、翻转时把矩阵交给 AAA 光栅器（矩形不再保持矩形时 `drawRect` 改走路径，与 Skia 相同），图片交给 tiny-skia 的图案填充。分组内的 `push` / `push_shadow` / `push_path` / `push_outside` 仍是设备空间图层：裁剪圆角矩形、路径蒙版与外裁剪轮廓随矩阵变换，`stroke` 在局部坐标描边后整体变换；投影偏移经矩阵线性部分映射，模糊半径按线性部分行列式绝对值的平方根缩放（非等比缩放与斜切下按面积等效的各向同性半径近似）。Windows Skia 端的 Fontations 字形蒙版按设备整数平移贴图，分组矩阵非单位时改由 Skia 在画布矩阵下绘制字形。
+- 字形在旋转、斜切矩阵下按 Skia 的规则栅格化：不做 hinting（`SkScalerContext_FreeType` 对非轴对齐矩阵关闭 hinting），设备原点在两个轴上都量化到四分之一像素相位（`computeAxisAlignmentForHText` 为 `kNone`）；字形在设备上任一方向超过 256 px 时 Skia 改画路径，不量化相位。
+- 图片在变换下用双线性采样、开启边缘抗锯齿：原尺寸绘制时 Blink 的 `ComputeInterpolationQuality` 给出 `kInterpolationNone`，随后提升为 `kInterpolationLow`。缩放的图片先按设备缩放栅格化到目标尺寸再映射。
+- `layer` 为真（Blink 的直接合成原因：`k3DTransform`、`k3DTranslate`、`k3DRotate`、`k3DScale`、`kTransform3DSceneLeaf`、`kPerspectiveWith3DDescendants`、`kPreserve3DWith3DDescendants`）或矩阵带透视时，内容先在局部坐标按 cc 的理想栅格比例（屏幕矩阵 2D 部分两列长度的较大者，带透视时取 DPR）栅格化到透明层，再按屏幕矩阵逆映射：纹理双线性采样并夹取到边缘，层四边形的边缘按像素中心到各边的距离做解析抗锯齿。Windows Skia 端的层内容由 Skia 栅格化（像素排列未知，文字退回灰阶），采样与合成共用同一实现。
+- 2D 变换、`opacity` 都不是直接合成原因。`will-change` 与动画、`translateZ(0)` 这类「平凡 3D」函数（计算值与 2D 写法无法区分）尚未建模。
+
+滚动合成层可独立使用灰阶抗锯齿。
 
 ## 与对照格式解耦（Issue #58）
 
@@ -104,4 +112,4 @@ Issue #58 的三个开放问题按最小且完整的方案定下，理由如下�
 
 命令行默认使用 tiny-skia 和整形时的字形轮廓。可选的 Windows Skia 端通过本机字体栅格器绘制相同字形，两者均独立于浏览器。与 Chromium 的图片对照按 [L2](conformance.md) 执行。L3 始终用同一绘制端对 WPT 的两页作直接比较。CPU 结果不能代替 Flutter / Impeller 的最终截图。
 
-`clip-path` 的 `url()` 引用与行内框的 clip-path 尚未覆盖。也尚未覆盖完整的层叠上下文、3D 上下文内的深度排序、彩色字体图层、复杂 SVG、所有渐变语法和完整的字体样式匹配。Windows Skia 端在 `push_transform` 分组内的投影偏移仍按设备坐标施加，不随变换旋转。旧版 `--display-list-out` 仍输出简化命令，不描述新图层与资源；子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
+`clip-path` 的 `url()` 引用与行内框的 clip-path 尚未覆盖。也尚未覆盖完整的层叠上下文、3D 上下文内的深度排序、彩色字体图层、复杂 SVG、所有渐变语法和完整的字体样式匹配。变换分组内投影的各向异性模糊只按面积等效半径近似。旧版 `--display-list-out` 仍输出简化命令，不描述新图层与资源；子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
