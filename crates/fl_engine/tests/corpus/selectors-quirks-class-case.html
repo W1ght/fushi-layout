@@ -1,0 +1,17 @@
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>怪异模式下 class 与 id 选择器按 ASCII 大小写不敏感匹配，属性选择器仍敏感</title>
+<style>
+body { margin: 0; }
+div { height: 8px; width: 10px; background: #888; margin-bottom: 2px; }
+.Foo { width: 40px; }
+#BAR { width: 80px; }
+[class="foo"] { height: 14px; }
+</style>
+</head>
+<body>
+<div class="foo"></div>
+<div id="bar"></div>
+</body>
+</html>

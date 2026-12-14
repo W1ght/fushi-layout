@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>:is() / :not() 取参数里最高特异性，:where() 特异性为零，:is() 宽容列表丢弃非法项</title>
+<style>
+body { margin: 0; }
+div { height: 10px; width: 10px; background: #888; margin-bottom: 2px; }
+/* :is(#x, p) 的特异性是 (1,0,0)，压过后面的 .a.b.c */
+:is(#is-id, p).box { width: 120px; }
+.box.a.b { width: 40px; }
+/* :where() 特异性为零：后面的单个类选择器覆盖它 */
+:where(#where-id.box) { width: 200px; }
+.w { width: 60px; }
+/* :not() 列表取最高特异性 (1,0,1) */
+div:not(.zz, #nope) { background: #36c; }
+div.n1 { background: #c33; }
+/* 宽容列表：非法项 ..bad 被丢弃，其余仍生效 */
+:is(..bad, .forgive) { width: 90px; }
+/* :not() 不宽容：含非法项时整条规则失效 */
+:not(..bad, .zz) { width: 300px; }
+</style>
+</head>
+<body>
+<div id="is-id" class="box a b"></div>
+<div id="where-id" class="box w"></div>
+<div class="n1"></div>
+<div class="forgive"></div>
+</body>
+</html>

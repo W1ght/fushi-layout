@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>:nth-child(An+B of S)、:nth-last-of-type、:only-of-type 与 An+B 空白规则</title>
+<style>
+body { margin: 0; }
+li { list-style: none; height: 8px; width: 10px; background: #888; margin-bottom: 2px; }
+li:nth-child(2n + 1 of .k) { width: 50px; }
+li:nth-last-of-type(-n+2) { height: 12px; }
+p { height: 8px; width: 10px; margin: 0 0 2px; background: #888; }
+p:only-of-type { width: 70px; }
+/* `2 n` 在 n 前有空白，非法：整条规则丢弃 */
+li:nth-child(2 n) { background: #c33; }
+</style>
+</head>
+<body>
+<ul>
+<li class="k"></li>
+<li></li>
+<li class="k"></li>
+<li class="k"></li>
+<li></li>
+<li class="k"></li>
+</ul>
+<div><p></p><span></span></div>
+<div><p></p><p></p></div>
+</body>
+</html>
