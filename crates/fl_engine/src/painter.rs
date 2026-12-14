@@ -1239,7 +1239,7 @@ mod tests {
             rounded(None, [0, 0, 255, 255]),
             Command::Pop,
         ];
-        fl_engine::paint_hints::annotate_folds(&mut commands, 1.5);
+        fl_engine::paint_hints::annotate_folds(&mut commands);
         assert!(matches!(commands[0], Command::Push { fold: true, .. }));
         let layer = sample(commands);
         let direct = sample(vec![rounded(None, [0, 0, 255, 128])]);

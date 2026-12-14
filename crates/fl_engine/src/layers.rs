@@ -166,16 +166,21 @@ pub(crate) fn fold_color(color: [u8; 4], alpha: Option<f32>) -> [u8; 4] {
     [color[0], color[1], color[2], a8]
 }
 
-/// 盒命令换算到设备像素（`paint_hints::device_geometry`：未经变换且在 CSS 整数网格上的盒按
-/// `pixel_snap::device_box` 吸附）：吸附时 CTM 变为单位阵（返回的 dpr 为 1）。
+/// 盒命令的 Blink 几何（`paint_hints::snapped_geometry`）与 CTM。参考端的设备像素比来自设备
+/// 模拟：Blink 在 zoom 1 的 CSS px 里排版、吸附（`ToPixelSnappedRect`、`ConstrainRadii`、
+/// `ClampLineWidth` 都在 CSS px 里），设备像素比只是光栅化时 `GraphicsContext` 的 CTM 缩放。
+/// 所以几何留在 CSS px，DPR 并进矩阵：返回 (1, `xf·S(dpr)`, 几何)，之后的绘制与边框分解
+/// （`border_sides::Painter` 的边宽取整）都在 CSS px 里进行，与 Blink 一致。
 fn device_geometry(
     dpr: f64,
+    xf: Transform,
     bounds: Bounds,
     radii: Radii,
     widths: Option<[f64; 4]>,
     transformed: bool,
-) -> (f64, Bounds, Radii, Option<[f64; 4]>) {
-    paint_hints::device_geometry(dpr, bounds, radii, widths, transformed)
+) -> (f64, Transform, Bounds, Radii, Option<[f64; 4]>) {
+    let (bounds, radii, widths) = paint_hints::snapped_geometry(bounds, radii, widths, transformed);
+    (1., ctm(dpr, xf), bounds, radii, widths)
 }
 
 /// 宽度顺序为上、右、下、左。`widths` 为空时是背景（`BoxPainterBase` → `FillRect` /
@@ -217,18 +222,18 @@ pub(crate) fn round_rect_with(
     }
     let paint_color = fold_color(color, opts.fold_alpha);
     let device = RasterClip::device(surface.width(), surface.height());
-    let (dpr, bounds, radii, widths) =
-        device_geometry(dpr, bounds, radii, widths, opts.transformed);
+    let (dpr, xf, bounds, radii, widths) =
+        device_geometry(dpr, opts.xf, bounds, radii, widths, opts.transformed);
     let Some(widths) = widths else {
         // ShrinkBackground 的背景要用到边框宽度，由 `shrunk_background` 处理。
-        fill_background(surface, &device, dpr, opts.xf, bounds, radii, paint_color);
+        fill_background(surface, &device, dpr, xf, bounds, radii, paint_color);
         return;
     };
     border(
         surface,
         &device,
         dpr,
-        opts.xf,
+        xf,
         BorderBox {
             bounds,
             radii,
@@ -259,16 +264,22 @@ pub(crate) fn shrunk_background(
     }
     let paint_color = fold_color(color, opts.fold_alpha);
     let device = RasterClip::device(surface.width(), surface.height());
-    let (dpr, bounds, radii, widths) =
-        device_geometry(dpr, bounds, radii, Some(border_widths), opts.transformed);
+    let (dpr, xf, bounds, radii, widths) = device_geometry(
+        dpr,
+        opts.xf,
+        bounds,
+        radii,
+        Some(border_widths),
+        opts.transformed,
+    );
     let widths = widths.unwrap_or(border_widths);
-    // CSS 几何（已变换的盒）时宽度仍为 CSS px，内缩量同样在 CSS px 里。
+    // 内缩量与 `UsedWidth` 同在 CSS px 里。
     let (b, r) = bleed::shrink_background(bounds, radii, widths, fraction);
     let rounded = r.iter().any(|c| c[0] != 0. || c[1] != 0.);
     if rounded && !renderable(b, r) {
         // PaintFastBottomLayer：内缩后的圆角矩形不可渲染时 `RoundedInnerRectClipper` 逐角
         // AA 裁剪（矩形伸到盒的外框），再按直角矩形 `FillRect`。
-        let ts = ctm(dpr, opts.xf);
+        let ts = ctm(dpr, xf);
         let mut clip = device;
         for (cb, cr) in bleed::rounded_inner_rect_clips(bounds, b, r) {
             let rr = sk_rrect(cb, cr);
@@ -278,10 +289,10 @@ pub(crate) fn shrunk_background(
                 clip.clip_rrect(&rr, ts, aaa::draw::ClipOp::Intersect, true);
             }
         }
-        draw_rect(surface, &clip, dpr, opts.xf, sk_rect(b), paint_color);
+        draw_rect(surface, &clip, dpr, xf, sk_rect(b), paint_color);
         return;
     }
-    fill_background(surface, &device, dpr, opts.xf, b, r, paint_color);
+    fill_background(surface, &device, dpr, xf, b, r, paint_color);
 }
 
 /// 背景色：`FillRoundedRect`——无圆角或不可渲染时 `FillRect(rect)`，否则 `drawRRect`。
@@ -329,30 +340,35 @@ pub(crate) fn box_decoration_clip_layer(
 ) {
     let (xf, transformed) = (opts.xf, opts.transformed);
     let (w, h) = (surface.width(), surface.height());
-    let (cdpr, cbounds, cradii, _) = device_geometry(dpr, bounds, radii, None, transformed);
+    let (cdpr, cxf, cbounds, cradii, _) =
+        device_geometry(dpr, xf, bounds, radii, None, transformed);
     let mut clip = RasterClip::device(w, h);
     let outer = sk_rrect(cbounds, cradii);
     if outer.kind == RRectType::Rect || outer.kind == RRectType::Empty {
         clip.clip_rect(
             outer.rect,
-            ctm(cdpr, xf),
+            ctm(cdpr, cxf),
             aaa::draw::ClipOp::Intersect,
             true,
         );
     } else {
-        clip.clip_rrect(&outer, ctm(cdpr, xf), aaa::draw::ClipOp::Intersect, true);
+        clip.clip_rrect(&outer, ctm(cdpr, cxf), aaa::draw::ClipOp::Intersect, true);
     }
     let Some(mut layer) = Pixmap::new(w, h) else {
         return;
     };
+    // Skia `saveLayer` 的新图层设备有自己的裁剪栈，初始全开：层内绘制不受外框裁剪，
+    // 只在 `restore` 时按外框裁剪回写一次（Chrome 158 / 真实 Skia 实测外沿只有一次 AA 覆盖）。
+    let open = RasterClip::device(w, h);
     if bg_color[3] != 0 {
-        draw_rect(&mut layer, &clip, cdpr, xf, sk_rect(cbounds), bg_color);
+        draw_rect(&mut layer, &open, cdpr, cxf, sk_rect(cbounds), bg_color);
     }
     for &(band, widths, color) in borders {
         if color[3] == 0 {
             continue;
         }
-        let (bdpr, bb, br, bw) = device_geometry(dpr, bounds, radii, Some(widths), transformed);
+        let (bdpr, bxf, bb, br, bw) =
+            device_geometry(dpr, xf, bounds, radii, Some(widths), transformed);
         let bw = bw.unwrap_or(widths);
         let part = BorderBox {
             bounds: bb,
@@ -362,9 +378,9 @@ pub(crate) fn box_decoration_clip_layer(
         match band {
             None => border(
                 &mut layer,
-                &clip,
+                &open,
                 bdpr,
-                xf,
+                bxf,
                 part,
                 color,
                 color,
@@ -377,9 +393,9 @@ pub(crate) fn box_decoration_clip_layer(
                 };
                 border(
                     &mut sub,
-                    &clip,
+                    &open,
                     bdpr,
-                    xf,
+                    bxf,
                     part,
                     color,
                     color,
@@ -735,7 +751,7 @@ fn clip_space(dpr: f64, transform: Option<[f64; 6]>) -> (f64, Transform) {
 }
 
 /// 一条圆角矩形裁剪的设备矩阵与（吸附后的）几何：轴对齐、未经 frame 端变换映射（`push.transformed`
-/// 为假）的裁剪先按 Blink 吸附到设备像素
+/// 为假）的裁剪先按 Blink 在 CSS px 里吸附
 /// （`ToSnappedClipRect` / `PixelSnappedContouredBorder`），带仿射的裁剪在局部 CSS 坐标里，
 /// 由矩阵映射。设备矩阵为 `xf·A_dpr·S(scale)`，`xf` 只乘一次。
 fn clip_geometry(
@@ -748,11 +764,11 @@ fn clip_geometry(
 ) -> (Transform, Bounds, Radii) {
     let (scale, clip_device) = clip_space(dpr, transform);
     let device = xf.pre_concat(clip_device);
-    let (scale, bounds, radii) = if transform.is_none() {
-        let (d, b, r, _) = device_geometry(scale, bounds, radii, None, transformed);
-        (d, b, r)
+    let (bounds, radii) = if transform.is_none() {
+        let (b, r, _) = paint_hints::snapped_geometry(bounds, radii, None, transformed);
+        (b, r)
     } else {
-        (scale, bounds, radii)
+        (bounds, radii)
     };
     (ctm(scale, device), bounds, radii)
 }
@@ -1170,10 +1186,12 @@ mod tests {
         assert_eq!(surface.data(), &[136, 59, 77, 255, 0, 0, 64, 64]);
     }
 
+    /// 参考端（Chrome 158，设备模拟 DPR 1.5，`<div>` 7×8、`border: 1px solid #111`）：Blink 在
+    /// zoom 1 的 CSS px 里吸附与取整边宽，DPR 只是 CTM 缩放，所以外框 (0, 0, 10.5, 12)、边宽
+    /// 1.5 设备像素，右、下外沿与内沿都落在半像素上（`StrokeRect` 中线描边）。期望值是 Chrome 截图
+    /// 第 4 行 / 第 4 列的红色通道。
     #[test]
-    fn fractional_dpr_snaps_box_edges_to_device_pixels() {
-        // Blink：PhysicalRect (0, 0, 10.5, 12) → ToPixelSnappedRect (0, 0, 11, 12)，边宽
-        // ClampLineWidth(1.5) = 1。外框与内框都落在整像素上，没有半像素的抗锯齿边。
+    fn fractional_dpr_scales_css_snapped_box_edges() {
         let mut canvas = Pixmap::new(12, 12).unwrap();
         canvas.fill(tiny_skia::Color::WHITE);
         round_rect(
@@ -1185,21 +1203,22 @@ mod tests {
             [17, 17, 17, 255],
             Transform::identity(),
         );
-        let channel = |x, y| canvas.pixel(x, y).unwrap().red();
-        assert_eq!(channel(0, 4), 17);
-        assert_eq!(channel(1, 4), 255);
-        assert_eq!(channel(10, 4), 17);
-        assert_eq!(channel(11, 4), 255);
-        assert_eq!(channel(4, 0), 17);
-        assert_eq!(channel(4, 1), 255);
-        assert_eq!(channel(4, 11), 17);
-        assert_eq!(channel(4, 10), 255);
+        let row: Vec<u8> = (0..12).map(|x| canvas.pixel(x, 4).unwrap().red()).collect();
+        let column: Vec<u8> = (0..12).map(|y| canvas.pixel(4, y).unwrap().red()).collect();
+        assert_eq!(
+            row,
+            [17, 135, 255, 255, 255, 255, 255, 255, 255, 17, 135, 255]
+        );
+        assert_eq!(
+            column,
+            [17, 135, 255, 255, 255, 255, 255, 255, 255, 255, 136, 17]
+        );
     }
 
     /// `draw_drrect`（`SkCanvas::drawDRRect` 的移植：奇偶环、抗锯齿）与真实 Skia 逐像素对照。
-    /// 几何取半像素的分数 DPR 环（外框 (0, 0, 10.5, 12)、内框 (1.5, 1.5, 9, 10.5)）。盒命令经
-    /// `round_rect` 时先按 Blink 吸附到设备像素并改走 `StrokeRect`（见
-    /// `fractional_dpr_snaps_box_edges_to_device_pixels`），所以这里直接对照 drawDRRect 本身。
+    /// 几何取半像素的分数 DPR 环（外框 (0, 0, 10.5, 12)、内框 (1.5, 1.5, 9, 10.5)）。等宽直角的
+    /// 盒命令经 `round_rect` 走 `StrokeRect`（见 `fractional_dpr_scales_css_snapped_box_edges`），
+    /// 所以这里直接对照 drawDRRect 本身。
     #[cfg(all(windows, feature = "windows-skia"))]
     #[test]
     fn fractional_dpr_ring_matches_skia() {

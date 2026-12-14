@@ -399,11 +399,6 @@ impl Scene {
         }
     }
 
-    /// 帧的设备像素比。
-    pub fn dpr(&self) -> f64 {
-        self.dpr
-    }
-
     /// 命令表当前长度（记下背景盒的下标，供 [`Scene::set_background_bleed`] 回填）。
     pub fn command_count(&self) -> usize {
         self.commands.len()
@@ -1044,7 +1039,7 @@ impl Scene {
             self.commands.push(Command::Pop);
         }
         // cc 的单次绘制 alpha 折叠在最终命令表上标注（子帧嵌入、栅格资源插入之后）。
-        crate::paint_hints::annotate_folds(&mut self.commands, dpr);
+        crate::paint_hints::annotate_folds(&mut self.commands);
         let fonts = self
             .families
             .into_iter()

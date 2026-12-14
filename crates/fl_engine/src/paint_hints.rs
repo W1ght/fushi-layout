@@ -70,9 +70,10 @@ fn effective_style(style: EdgeStyle, width: i32) -> EdgeStyle {
     }
 }
 
-/// `BorderEdge::ObscuresBackgroundEdge`（所有边都 `is_present`）。
-fn obscures_background_edge(edge: &BleedEdge, dpr: f64) -> bool {
-    let style = effective_style(edge.style, pixel_snap::device_border_width(edge.width, dpr));
+/// `BorderEdge::ObscuresBackgroundEdge`（所有边都 `is_present`）。宽度为 zoom 1 的
+/// `ClampLineWidth`（CSS px，见 [`snapped_geometry`]）。
+fn obscures_background_edge(edge: &BleedEdge) -> bool {
+    let style = effective_style(edge.style, pixel_snap::device_border_width(edge.width, 1.));
     if edge.color[3] != 255 || style == EdgeStyle::Hidden {
         return false;
     }
@@ -84,7 +85,7 @@ fn obscures_background_edge(edge: &BleedEdge, dpr: f64) -> bool {
 
 /// `BoxDecorationData::ComputeBleedAvoidance`。背景图片（渐变）的 `kBackgroundBleedClipLayer`
 /// 分支（无边框、有圆角、背景图不遮住下层时）需要背景色盒之外的图层，不在这里给出。
-pub fn bleed_avoidance(input: &BleedInput, dpr: f64) -> BleedAvoidance {
+pub fn bleed_avoidance(input: &BleedInput) -> BleedAvoidance {
     if !input.paint_background || input.document_element {
         return BleedAvoidance::None;
     }
@@ -92,10 +93,10 @@ pub fn bleed_avoidance(input: &BleedInput, dpr: f64) -> BleedAvoidance {
     if !input.paint_border || !has_radius {
         return BleedAvoidance::None;
     }
-    if input.edges.iter().all(|e| obscures_background_edge(e, dpr)) {
+    if input.edges.iter().all(obscures_background_edge) {
         // BackgroundContouredRectAdjustedForBleedAvoidance：有双线边（按有效线型）时内缩 1/6。
         let double = input.edges.iter().any(|e| {
-            effective_style(e.style, pixel_snap::device_border_width(e.width, dpr))
+            effective_style(e.style, pixel_snap::device_border_width(e.width, 1.))
                 == EdgeStyle::Line(BorderLine::Double)
         });
         let fraction = if double {
@@ -117,21 +118,23 @@ fn clamp_size(v: f32) -> f32 {
     }
 }
 
-/// 盒命令换算到设备像素：未经变换且在 CSS 整数网格上的盒按 Blink 吸附（`pixel_snap::device_box`），
-/// 否则保留 CSS 几何。返回 (CTM 缩放, 外框, 半径, 边宽)。
-pub fn device_geometry(
-    dpr: f64,
+/// 盒命令的 Blink 几何（CSS px）：未经变换且在 CSS 整数网格上的盒按 Blink 在 zoom 1 的 CSS px
+/// 里吸附（`pixel_snap::device_box` 取比例 1：`ToPixelSnappedRect`、`ConstrainRadii`、
+/// `ClampLineWidth`），否则原样返回。参考端的设备像素比来自设备模拟，Blink 不在设备像素里
+/// 吸附，设备像素比只是光栅化的 CTM 缩放（Chrome 158 实测：DPR 1.5 下 1px 边框为 1.5 设备像素，
+/// 1.5px 边框取整为 1 CSS px）。
+pub fn snapped_geometry(
     bounds: Bounds,
     radii: Radii,
     widths: Option<[f64; 4]>,
     transformed: bool,
-) -> (f64, Bounds, Radii, Option<[f64; 4]>) {
+) -> (Bounds, Radii, Option<[f64; 4]>) {
     if transformed {
-        return (dpr, bounds, radii, widths);
+        return (bounds, radii, widths);
     }
-    match pixel_snap::device_box(dpr, bounds, radii, widths) {
-        Some(d) => (1., d.bounds, d.radii, d.widths),
-        None => (dpr, bounds, radii, widths),
+    match pixel_snap::device_box(1., bounds, radii, widths) {
+        Some(d) => (d.bounds, d.radii, d.widths),
+        None => (bounds, radii, widths),
     }
 }
 
@@ -178,22 +181,20 @@ fn sk_rounded([_, _, w, h]: Bounds, radii: Radii) -> bool {
 /// （背景色的 `FillRect` / `FillRoundedRect`；边框快速路径的 `StrokeRect` / `FillDRRect` /
 /// 一条路径 / 只有一条可见边的 `FillRect`）。复杂路径有 save / clip / 多次绘制，不止一个。
 pub fn is_single_draw_op(
-    dpr: f64,
     bounds: Bounds,
     radii: Radii,
     widths: Option<[f64; 4]>,
     color: [u8; 4],
     transformed: bool,
 ) -> bool {
-    let (dpr, bounds, radii, widths) = device_geometry(dpr, bounds, radii, widths, transformed);
+    let (bounds, radii, widths) = snapped_geometry(bounds, radii, widths, transformed);
     let Some(widths) = widths else {
         return true;
     };
-    if !inner_is_renderable(dpr, bounds, radii, widths) {
+    if !inner_is_renderable(1., bounds, radii, widths) {
         return false;
     }
-    let scaled = bounds.map(|v| v * dpr);
-    let rounded = sk_rounded(scaled, radii.map(|[a, b]| [a * dpr, b * dpr]));
+    let rounded = sk_rounded(bounds, radii);
     if widths.iter().all(|&v| v > 0.) {
         return true;
     }
@@ -206,7 +207,7 @@ pub fn is_single_draw_op(
 
 /// 给整份命令表标出 cc 的单次绘制折叠：无裁剪的 `push` 后恰好一条单 op 的 `box` 再 `pop`
 /// （`SupportsFoldingAlpha`：纯色 SrcOver 绘制；文字 `DrawTextBlob` 与图片不在此列）。
-pub fn annotate_folds(commands: &mut [Command], dpr: f64) {
+pub fn annotate_folds(commands: &mut [Command]) {
     for i in 0..commands.len().saturating_sub(2) {
         let single = match (&commands[i + 1], &commands[i + 2]) {
             (
@@ -220,7 +221,6 @@ pub fn annotate_folds(commands: &mut [Command], dpr: f64) {
                 },
                 Command::Pop,
             ) => is_single_draw_op(
-                dpr,
                 [rect.x, rect.y, rect.width, rect.height],
                 *radii,
                 *widths,
@@ -268,13 +268,13 @@ mod tests {
     fn opaque_solid_rounded_border_shrinks_the_background() {
         let e = edge(2., [0, 0, 0, 255], SOLID);
         assert_eq!(
-            bleed_avoidance(&input([e; 4]), 1.),
+            bleed_avoidance(&input([e; 4])),
             BleedAvoidance::ShrinkBackground { fraction: 0.5 }
         );
         // border-style: none 的零宽边看颜色：不透明 currentColor 仍算遮住。
         let none = edge(0., [0, 0, 0, 255], EdgeStyle::None);
         assert_eq!(
-            bleed_avoidance(&input([e, none, e, none]), 1.),
+            bleed_avoidance(&input([e, none, e, none])),
             BleedAvoidance::ShrinkBackground { fraction: 0.5 }
         );
     }
@@ -290,7 +290,7 @@ mod tests {
             edge(0., [0, 0, 0, 0], EdgeStyle::None),
         ] {
             assert_eq!(
-                bleed_avoidance(&input([e, other, e, e]), 1.),
+                bleed_avoidance(&input([e, other, e, e])),
                 BleedAvoidance::ClipLayer
             );
         }
@@ -301,15 +301,15 @@ mod tests {
         let double = edge(3., [0, 0, 0, 255], EdgeStyle::Line(BorderLine::Double));
         let solid = edge(3., [0, 0, 0, 255], SOLID);
         let BleedAvoidance::ShrinkBackground { fraction } =
-            bleed_avoidance(&input([double, solid, solid, solid]), 1.)
+            bleed_avoidance(&input([double, solid, solid, solid]))
         else {
             panic!("应为 ShrinkBackground");
         };
         assert_eq!(fraction, f64::from(1.0_f32 / 6.));
-        // 设备宽度不足 3 的双线按实线：内缩 1/2。
-        let thin = edge(1., [0, 0, 0, 255], EdgeStyle::Line(BorderLine::Double));
+        // 宽度（zoom 1 的 CSS px）不足 3 的双线按实线：内缩 1/2。
+        let thin = edge(2., [0, 0, 0, 255], EdgeStyle::Line(BorderLine::Double));
         assert_eq!(
-            bleed_avoidance(&input([thin, solid, solid, solid]), 2.),
+            bleed_avoidance(&input([thin, solid, solid, solid])),
             BleedAvoidance::ShrinkBackground { fraction: 0.5 }
         );
     }
@@ -319,16 +319,16 @@ mod tests {
         let e = edge(2., [0, 0, 0, 128], SOLID);
         let mut i = input([e; 4]);
         i.radii = [[0.; 2]; 4];
-        assert_eq!(bleed_avoidance(&i, 1.), BleedAvoidance::None);
+        assert_eq!(bleed_avoidance(&i), BleedAvoidance::None);
         let mut i = input([e; 4]);
         i.document_element = true;
-        assert_eq!(bleed_avoidance(&i, 1.), BleedAvoidance::None);
+        assert_eq!(bleed_avoidance(&i), BleedAvoidance::None);
         let mut i = input([e; 4]);
         i.paint_border = false;
-        assert_eq!(bleed_avoidance(&i, 1.), BleedAvoidance::None);
+        assert_eq!(bleed_avoidance(&i), BleedAvoidance::None);
         let mut i = input([e; 4]);
         i.paint_background = false;
-        assert_eq!(bleed_avoidance(&i, 1.), BleedAvoidance::None);
+        assert_eq!(bleed_avoidance(&i), BleedAvoidance::None);
     }
 
     #[test]
@@ -336,7 +336,7 @@ mod tests {
         let r = [0., 0., 20., 20.];
         let sq = [[0.; 2]; 4];
         let round = [[4.; 2]; 4];
-        let op = |radii, widths, color| is_single_draw_op(1., r, radii, widths, color, false);
+        let op = |radii, widths, color| is_single_draw_op(r, radii, widths, color, false);
         // 背景、四边实线（直角 StrokeRect、圆角 FillDRRect）都是一个 op。
         assert!(op(sq, None, [0, 0, 0, 255]));
         assert!(op(sq, Some([2.; 4]), [0, 0, 0, 255]));

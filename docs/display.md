@@ -41,7 +41,7 @@ Blink 在录制显示项时就做出的几项绘制选择由 frame 端按 Blink 
   - `{"shrink_background":{"widths":[上,右,下,左],"fraction":f}}`：四边都遮住背景边缘时，背景圆角矩形按边框各边 `UsedWidth`（`widths` 为同一盒边框命令的 CSS 宽度，绘制端按 `ClampLineWidth` 换算）乘 `fraction` 内缩后再画；`fraction` 为 f32 的 1/2，有（按有效线型）双线边时为 1/6（`BackgroundContouredRectAdjustedForBleedAvoidance`）。内缩后的圆角矩形不可渲染时按 `RoundedInnerRectClipper` 逐角裁剪后填充直角矩形。
   - `{"clip_layer":{"commands":n}}`：有边不遮住背景边缘时，按背景外框（圆角、抗锯齿）裁剪并开透明图层，背景改画直角矩形，紧随其后的 `n` 条命令（背景图、内阴影与边框）画在图层里，之后按同一裁剪以透明度 1 回写。同色实线边框的快速路径改画内框的反向填充，复杂路径不再裁外框。绘制端目前只在这 `n` 条命令全是同一外框的边框（`box` 或分色条带 `push` / `box` / `pop`）时建这个图层；含背景图、内阴影时按不做渗色规避绘制（已知差异）。Windows Skia 端只对四边齐全的同色边框改画反向填充，缺边与分色边框照常绘制。
 - `push.fold`：cc `PlaybackFoldingIterator` 的单次绘制折叠。无裁剪的 `push` 后恰好一条在 Blink 里录成单个绘制 op 的 `box`（背景色、边框快速路径的 `StrokeRect` / `FillDRRect` / 单条路径 / 只有一条可见边的 `FillRect`），随即 `pop`。绘制端不建图层，把 `opacity` 并进这条盒的颜色（`setAlphaf(getAlphaf()·opacity)`，再按 `SkColor4f::toSkColor` 取整）；透明度低于 0.0004 时整组不画。frame 端在最终命令表（子帧嵌入、栅格资源插入之后）上标注。
-- `box.transformed` / `push.transformed`：盒或裁剪矩形经过了 frame 端的变换映射（局部缩放平移直接改写坐标，或子帧的非平移仿射），不在 Blink 的局部像素网格上。通用 CPU 端据此不做 `ToPixelSnappedRect` 吸附；未标注的盒仍只在四边落在 CSS 整数网格上时吸附。Windows Skia 端不做吸附，不读这个字段。
+- `box.transformed` / `push.transformed`：盒或裁剪矩形经过了 frame 端的变换映射（局部缩放平移直接改写坐标，或子帧的非平移仿射），不在 Blink 的局部像素网格上。通用 CPU 端据此不做 `ToPixelSnappedRect` 吸附；未标注的盒仍只在四边落在 CSS 整数网格上时吸附。吸附、半径约束与边宽取整（`ClampLineWidth`）都在 zoom 1 的 CSS px 里进行，`dpr` 只作为光栅化时的 CTM 缩放：参考端的设备像素比来自设备模拟，Chrome 158 实测 DPR 1.5 下 1px 边框占 1.5 设备像素、1.5px 边框取整为 1 CSS px。Windows Skia 端不做吸附，不读这个字段。
 
 ## 投影图层与路径裁剪
 

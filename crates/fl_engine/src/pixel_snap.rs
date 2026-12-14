@@ -1,10 +1,12 @@
-//! Blink 的盒几何像素对齐：`PhysicalRect`（设备像素 `LayoutUnit`）先 `ToPixelSnappedRect`，
+//! Blink 的盒几何像素对齐：`PhysicalRect`（`LayoutUnit`）先 `ToPixelSnappedRect`，
 //! 半径按 `ContouredBorderGeometry::PixelSnappedContouredBorder` 在吸附后的矩形上
-//! `ConstrainRadii`，边宽按 `StyleBuilderConverter::ConvertBorderWidth` 取整到设备像素，
-//! 之后才交给 `GraphicsContext`（CTM 为单位阵，zoom-for-DSF）。
+//! `ConstrainRadii`，边宽按 `StyleBuilderConverter::ConvertBorderWidth` 取整，之后才交给
+//! `GraphicsContext`。
 //!
-//! 背景、边框（快速路径与复杂路径）和溢出裁剪都经这里换算，几何统一构造在设备像素上，
-//! 不再一部分在 CSS px 里构造、再按 DPR 缩放。
+//! 参考端的设备像素比来自设备模拟（`Emulation.setDeviceMetricsOverride`）：Blink 在 zoom 1 的
+//! CSS px 里排版与吸附，设备像素比只是光栅化时的 CTM 缩放（Chrome 158 实测：DPR 1.5 下 1px 边框
+//! 占 1.5 设备像素，1.5px 边框取整为 1 CSS px）。所以绘制端以比例 1 调用 [`device_box`]
+//! （`paint_hints::snapped_geometry`），几何留在 CSS px，DPR 并进 CTM。
 //!
 //! 对照源码（Chromium `refs/branch-heads/8127`）：
 //! - `third_party/blink/renderer/platform/geometry/layout_unit.h`：`FixedPoint`（6 位小数，

@@ -4142,7 +4142,7 @@ impl<'a> LayoutContext<'a> {
                     style: styles[i],
                 }),
             };
-            let avoidance = crate::paint_hints::bleed_avoidance(&input, scene.dpr());
+            let avoidance = crate::paint_hints::bleed_avoidance(&input);
             scene.set_background_bleed(index, avoidance, border_outer, scaled_widths, transformed);
         }
         if let Some(button) = style.button {
