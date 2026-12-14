@@ -248,6 +248,10 @@
       "pass": 0,
       "total": 0
     },
+    "emoji/bitmap-glyphs": {
+      "pass": 0,
+      "total": 6
+    },
     "emoji/font-fallback": {
       "pass": 6,
       "total": 6

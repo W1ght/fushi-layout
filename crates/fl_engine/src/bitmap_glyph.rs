@@ -2,8 +2,8 @@
 //! （`src/ports/fontations/src/bitmap.rs` 与 `SkTypeface_fontations.cpp` 的 `generateMetrics`）。
 //!
 //! 本模块只做与平台无关的数据部分：挑选字号最合适的 strike、取出 PNG 或解码后的 A8 蒙版，
-//! 以及「轮廓与位图都有时用哪个」的判定。把位图缩放进字形图要用 Skia 的 `drawImage`
-//! （线性过滤、最近 mipmap），目前只有 windows-skia 端实现（`skia_glyphs.rs`）。
+//! 以及「轮廓与位图都有时用哪个」的判定。把位图缩放进字形图（Skia `drawImage` 的线性过滤、
+//! 最近 mipmap）见 `bitmap_scale.rs`，tiny-skia 与 windows-skia 两端共用。
 
 use skrifa::bitmap::MaskData;
 use skrifa::instance::{LocationRef, Size};
@@ -13,8 +13,6 @@ use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId};
 
 /// 位图像素：PNG 原始数据，或按位深解码成 0–255 的 A8 蒙版。
-/// 像素与度量只由能缩放位图的绘制端（windows-skia）读取，tiny-skia 端只用于选取判定。
-#[allow(dead_code)]
 pub(crate) enum Pixels<'a> {
     Png(&'a [u8]),
     Alpha {
@@ -25,7 +23,6 @@ pub(crate) enum Pixels<'a> {
 }
 
 /// `fontations_ffi::BitmapMetrics`。
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Metrics {
     /// 外层偏移（字体单位）；sbix 取 glyf 左边距与 yMin，CBDT 为 0。
@@ -39,7 +36,6 @@ pub(crate) struct Metrics {
     pub(crate) origin_bottom_left: bool,
 }
 
-#[allow(dead_code)]
 pub(crate) struct BitmapGlyph<'a> {
     pub(crate) pixels: Pixels<'a>,
     pub(crate) metrics: Metrics,

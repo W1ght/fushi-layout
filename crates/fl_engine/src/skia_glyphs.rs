@@ -11,13 +11,14 @@
 //! 走 Skia 自己的蒙版 / 精灵 blitter（与文字绘制同一组 blitter，裁剪和图层由 Skia 负责）；
 //! LCD16 没有公开的 Skia 入口，只在不透明的底层画布上出现，读回目标像素后按 `blend_lcd16`
 //! 逐通道混合，再整块贴回。
-use crate::bitmap_glyph::{BitmapGlyph, Pixels};
+//!
+//! 位图字形（CBDT / sbix）不调用 skia-safe 预编译包的 `drawImage`：Chrome 的 Skia 带
+//! `SK_ENABLE_LEGACY_SHADERCONTEXT`，PNG 缩放走 `SkBitmapProcState` 定点采样，预编译包的配置
+//! 未必相同。字形图由 `bitmap_scale` 按 Chrome 的实现逐位生成（与 Linux 端共用），
+//! 再经下面的 `argb` / `a8` 以精灵贴入。
 use crate::colr::ColorImage;
-use crate::glyph_mask::{blend_lcd, BitmapPlace, MaskSink};
-use skia_safe::{
-    images, surfaces, AlphaType, Canvas, Color, ColorType, Data, FilterMode, Image, ImageInfo,
-    Matrix, MipmapMode, Paint, Rect, SamplingOptions,
-};
+use crate::glyph_mask::{blend_lcd, MaskSink};
+use skia_safe::{images, AlphaType, Canvas, Color, ColorType, Data, Image, ImageInfo, Paint};
 use skrifa::raw::types::Tag;
 use skrifa::raw::{FileRef, TableProvider};
 
@@ -61,61 +62,6 @@ impl SkiaSink<'_> {
         self.canvas
             .draw_image(image, (left as f32, top as f32), paint);
         self.canvas.restore_to_count(save);
-    }
-}
-
-/// 位图字形缩放进字形图时的矩阵（`generateMetrics`：剩余矩阵 · 外层偏移 · 缩放 · 图内偏移 ·
-/// sbix 左下角原点，最后后乘次像素平移）。
-fn bitmap_bounds(
-    glyph: &BitmapGlyph<'_>,
-    image: (i32, i32),
-    ppem: f32,
-    upem: u16,
-    remaining: [f32; 4],
-    offset: [f32; 2],
-) -> Option<[i32; 4]> {
-    if upem == 0 || glyph.metrics.ppem_y <= 0. {
-        return None;
-    }
-    let m = &glyph.metrics;
-    let [m0, m1, m2, m3] = remaining;
-    let image_to_size = ppem / m.ppem_y;
-    let units_to_size = ppem / f32::from(upem);
-    let height_adjustment = if m.origin_bottom_left {
-        image.1 as f32
-    } else {
-        0.
-    };
-    let mut matrix = Matrix::new_all(m0, m2, 0., m1, m3, 0., 0., 0., 1.);
-    matrix
-        .pre_translate((m.bearing_x * units_to_size, -m.bearing_y * units_to_size))
-        .pre_scale((image_to_size, image_to_size), None)
-        .pre_translate((m.inner_bearing_x, -m.inner_bearing_y))
-        .pre_translate((0., -height_adjustment))
-        .post_translate((offset[0], offset[1]));
-    let (r, _) = matrix.map_rect(Rect::from_wh(image.0 as f32, image.1 as f32));
-    // `SkRect::roundOut`。
-    let b = [
-        r.left.floor() as i32,
-        r.top.floor() as i32,
-        r.right.ceil() as i32,
-        r.bottom.ceil() as i32,
-    ];
-    (b[0] < b[2] && b[1] < b[3]).then_some(b)
-}
-
-/// 位图字形的源图：PNG 经 Skia 解码，A8 蒙版直接作为 Alpha8 图。
-fn source_image(glyph: &BitmapGlyph<'_>) -> Option<Image> {
-    match &glyph.pixels {
-        Pixels::Png(data) => Image::from_encoded(Data::new_copy(data)),
-        Pixels::Alpha {
-            data,
-            width,
-            height,
-        } => {
-            let info = ImageInfo::new_a8((*width as i32, *height as i32));
-            images::raster_from_data(&info, Data::new_copy(data), *width as usize)
-        }
     }
 }
 
@@ -212,87 +158,6 @@ impl MaskSink for SkiaSink<'_> {
         paint.set_alpha(paint_alpha);
         self.sprite(&sprite, image.left, image.top, Some(&paint));
         Ok(())
-    }
-
-    fn supports_bitmaps(&self) -> bool {
-        true
-    }
-
-    /// `generateBitmapImage`：清零的字形图上平移 `(-left, -top)`、乘剩余矩阵与次像素平移，
-    /// 再按外层偏移、缩放、图内偏移以线性过滤（最近 mipmap）画源图。PNG 出 ARGB，单色 strike 出 A8。
-    fn bitmap(&mut self, glyph: &BitmapGlyph<'_>, place: &BitmapPlace) -> Result<(), String> {
-        let Some(source) = source_image(glyph) else {
-            return Ok(());
-        };
-        let Some([left, top, right, bottom]) = bitmap_bounds(
-            glyph,
-            (source.width(), source.height()),
-            place.ppem,
-            place.upem,
-            place.remaining,
-            place.offset,
-        ) else {
-            return Ok(());
-        };
-        let argb = matches!(glyph.pixels, Pixels::Png(_));
-        let dims = (right - left, bottom - top);
-        let info = if argb {
-            ImageInfo::new_n32_premul(dims, None)
-        } else {
-            ImageInfo::new_a8(dims)
-        };
-        let mut surface = surfaces::raster(&info, None, None).ok_or("无法分配位图字形图")?;
-        {
-            let target = surface.canvas();
-            target.translate((-left as f32, -top as f32));
-            target.clear(Color::TRANSPARENT);
-            let [m0, m1, m2, m3] = place.remaining;
-            target.concat(&Matrix::new_all(m0, m2, 0., m1, m3, 0., 0., 0., 1.));
-            target.translate((place.offset[0], place.offset[1]));
-            let m = &glyph.metrics;
-            let image_to_size = place.ppem / m.ppem_y;
-            let units_to_size = place.ppem / f32::from(place.upem);
-            target.translate((m.bearing_x * units_to_size, -m.bearing_y * units_to_size));
-            target.scale((image_to_size, image_to_size));
-            target.translate((m.inner_bearing_x, -m.inner_bearing_y));
-            let height_adjustment = if m.origin_bottom_left {
-                source.height() as f32
-            } else {
-                0.
-            };
-            target.translate((0., -height_adjustment));
-            target.draw_image_with_sampling_options(
-                &source,
-                (0., 0.),
-                SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest),
-                None,
-            );
-        }
-        let image = surface.image_snapshot();
-        let x = place.origin[0] + i64::from(left);
-        let y = place.origin[1] + i64::from(top);
-        if argb {
-            let mut paint = Paint::default();
-            paint.set_alpha(place.color[3]);
-            self.sprite(&image, x, y, Some(&paint));
-        } else {
-            // 位图 A8 不经预混表（`SkScalerContext` 只对路径蒙版做 gamma 预混）。
-            self.sprite(&image, x, y, Some(&mask_paint(place.color)));
-        }
-        Ok(())
-    }
-
-    fn bitmap_top(&mut self, glyph: &BitmapGlyph<'_>, ppem: f32, upem: u16) -> Option<f32> {
-        let source = source_image(glyph)?;
-        let [_, top, _, _] = bitmap_bounds(
-            glyph,
-            (source.width(), source.height()),
-            ppem,
-            upem,
-            [1., 0., 0., 1.],
-            [0., 0.],
-        )?;
-        Some(top as f32)
     }
 }
 

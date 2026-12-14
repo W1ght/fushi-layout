@@ -511,26 +511,45 @@ pub(crate) trait MaskSink {
         coverage: &[u8],
         color: [u8; 4],
     ) -> Result<(), String>;
-    /// 预乘 RGBA 字形图（COLR），整张以 paint alpha 调制后 SrcOver。
+    /// 预乘 RGBA 字形图（COLR、PNG 位图），整张以 paint alpha 调制后 SrcOver。
     fn argb(&mut self, image: &crate::colr::ColorImage, paint_alpha: u8) -> Result<(), String>;
-    /// 能否按 Skia 的 `generateBitmapImage` 把位图字形缩放进字形图。不能时带 CBDT / sbix 的字体
-    /// 整段交还通用路径。
-    fn supports_bitmaps(&self) -> bool {
-        false
-    }
-    /// 画一枚位图字形。
-    fn bitmap(&mut self, _glyph: &BitmapGlyph<'_>, _place: &BitmapPlace) -> Result<(), String> {
-        Ok(())
+    /// 画一枚位图字形：按 Skia 的 `generateBitmapImage` 缩放进字形图（`bitmap_scale`，两端共用），
+    /// PNG 出 ARGB 字形图，单色 strike 出 A8 蒙版。位图 A8 不经预混表（`SkScalerContext` 只对
+    /// 路径蒙版做 gamma 预混）。
+    fn bitmap(&mut self, glyph: &BitmapGlyph<'_>, place: &BitmapPlace) -> Result<(), String> {
+        let Some(image) = crate::bitmap_scale::render(
+            glyph,
+            place.ppem,
+            place.upem,
+            place.remaining,
+            place.offset,
+        ) else {
+            return Ok(());
+        };
+        let left = place.origin[0] + i64::from(image.left);
+        let top = place.origin[1] + i64::from(image.top);
+        if image.argb {
+            self.argb(
+                &crate::colr::ColorImage {
+                    left,
+                    top,
+                    width: image.width,
+                    pixels: image.pixels,
+                },
+                place.color[3],
+            )
+        } else {
+            self.a8(left, top, image.width, &image.pixels, place.color)
+        }
     }
     /// 位图字形在字号 `ppem`、恒等剩余矩阵、无次像素偏移时的整数顶边（竖排原点用）。
-    fn bitmap_top(&mut self, _glyph: &BitmapGlyph<'_>, _ppem: f32, _upem: u16) -> Option<f32> {
-        None
+    fn bitmap_top(&mut self, glyph: &BitmapGlyph<'_>, ppem: f32, upem: u16) -> Option<f32> {
+        crate::bitmap_scale::top(glyph, ppem, upem)
     }
 }
 
 /// 一枚位图字形的设备空间参数（`SkFontationsScalerContext` 的 `fScale.y()`、`fRemainingMatrix`
-/// 与字形缓存的整数原点、次像素相位）。只由能缩放位图的绘制端（windows-skia）读取。
-#[allow(dead_code)]
+/// 与字形缓存的整数原点、次像素相位）。
 pub(crate) struct BitmapPlace {
     pub(crate) ppem: f32,
     pub(crate) upem: u16,
@@ -658,17 +677,8 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     };
     let font =
         FontRef::from_index(&run.font.data, run.font.face_index).map_err(|e| e.to_string())?;
-    // 位图字形（CBDT / sbix）只有能按 Skia 缩放位图的绘制端才接手；COLR 字形逐个走 colr 模块。
-    let color_bitmaps = font
-        .table_data(skrifa::raw::types::Tag::new(b"CBDT"))
-        .is_some()
-        || font
-            .table_data(skrifa::raw::types::Tag::new(b"sbix"))
-            .is_some();
-    if color_bitmaps && !sink.supports_bitmaps() {
-        return Ok(false);
-    }
-    let bitmaps = sink.supports_bitmaps() && crate::bitmap_glyph::has_bitmap_tables(&font);
+    // 位图字形（CBDT / sbix / EBDT）按 Fontations 的取舍逐个走 `bitmap_scale`；COLR 字形逐个走 colr 模块。
+    let bitmaps = crate::bitmap_glyph::has_bitmap_tables(&font);
     let has_outlines = state.outlines.format().is_some();
     let upem = font.head().map(|h| h.units_per_em()).unwrap_or(0);
     let has_colr = font
