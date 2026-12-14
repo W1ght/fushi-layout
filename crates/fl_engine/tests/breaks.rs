@@ -1,0 +1,242 @@
+use fl_engine::style::{LineBreak, WordBreak};
+use fl_engine::text::line_break_opportunities_for_lang;
+
+/// 返回包括行尾在内的可断片段，保留原文用于检查 UTF-8 偏移。
+fn fragments(text: &str, word: WordBreak) -> Vec<&str> {
+    let mut start = 0;
+    line_break_opportunities_for_lang(text, LineBreak::Auto, word, None)
+        .into_iter()
+        .map(|end| {
+            let part = &text[start..end];
+            start = end;
+            part
+        })
+        .collect()
+}
+
+#[test]
+fn dictionary_uses_lookahead_and_preserves_surrounding_text() {
+    for mode in [WordBreak::Normal, WordBreak::KeepAll] {
+        assert_eq!(fragments("น้ำใจดีมาก", mode), ["น้ำใจ", "ดี", "มาก"]);
+        assert_eq!(
+            fragments("น้ำใจดีมาก กำลังเรียนหนังสือ", mode),
+            ["น้ำใจ", "ดี", "มาก ", "กำลัง", "เรียน", "หนังสือ"]
+        );
+    }
+}
+
+#[test]
+fn break_all_protects_conjuncts_and_handles_sa_clusters() {
+    assert_eq!(
+        fragments("น้ำใจดี", WordBreak::BreakAll),
+        ["น้", "ำ", "ใ", "จ", "ด", "ี"]
+    );
+    assert_eq!(fragments("नमस्ते", WordBreak::BreakAll), ["न", "म", "स्ते"]);
+    assert_eq!(fragments("👨‍👩‍👧中文", WordBreak::BreakAll), ["👨‍👩‍👧", "中", "文"]);
+}
+
+#[test]
+fn ascii_punctuation_is_contextual() {
+    for mode in [WordBreak::Normal, WordBreak::KeepAll] {
+        assert_eq!(fragments("item-23", mode), ["item-", "23"]);
+        assert_eq!(fragments("path/to/file!ok", mode), ["path/to/file!ok"]);
+    }
+    assert_eq!(fragments("a-b", WordBreak::BreakAll), ["a", "-", "b"]);
+    assert_eq!(fragments("👍🏽a", WordBreak::KeepAll), ["👍🏽", "a"]);
+    assert_eq!(fragments("ﾀﾞｲｽ", WordBreak::KeepAll), ["ﾀﾞｲｽ"]);
+}
+
+#[test]
+#[ignore = "需要锁定字体，见 crates/fl_engine/README.md"]
+fn fragments_of_a_thai_cluster_share_one_dom_offset() {
+    use fl_engine::{render_html, style::MatrixInjection, RenderOptions};
+    use std::path::Path;
+    let opts = RenderOptions {
+        case_id: "thai-wrap.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 2.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let html = r#"<!doctype html><html lang="th"><link rel="stylesheet" href="fonts.css">
+        <style>div{font-family:var(--fl-font-thai);word-break:break-all}</style>
+        <div style="width:0">น้ำ</div><div>น้ำ</div>"#;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let output = render_html(html, &dir, &opts).unwrap();
+    let body = &output.layout_dump.root.children[1];
+    for (node, expected) in body.children.iter().zip([2, 1]) {
+        let clusters = &node.texts[0].clusters;
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].rects.len(), expected);
+        assert_eq!(clusters[0].text, "น้ำ");
+    }
+    assert_eq!(body.children.len(), 2);
+}
+
+/// 以连续三行检验舍入在行内完成，不把小数残差积到下一行。
+#[test]
+#[ignore = "需要锁定字体，见 crates/fl_engine/README.md"]
+fn unitless_line_height_rounds_font_before_multiplication() {
+    use fl_engine::{render_html, style::MatrixInjection, RenderOptions};
+    use std::path::Path;
+    let opts = RenderOptions {
+        case_id: "unitless-line-height.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 2.,
+        font_size_px: 25.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let html = r#"<!doctype html><html><link rel="stylesheet" href="fonts.css">
+        <style>div{font-family:var(--fl-font-latin);line-height:1.75}</style>
+        <div style="font-size:16.1px">a<br>b<br>c</div>
+        <div style="font-size:18.4px">a<br>b<br>c</div>
+        <div style="font-size:1.15em;width:17em">a<br>b<br>c</div>"#;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let output = render_html(html, &dir, &opts).unwrap();
+    let boxes = &output.layout_dump.root.children[1].children;
+    assert_eq!(boxes[0].rect.height, 3. * 28.15625);
+    assert_eq!(boxes[1].rect.height, 3. * 32.203125);
+    assert_eq!(boxes[2].rect.height, 3. * 50.3125);
+    assert_eq!(boxes[2].rect.width, 488.75);
+}
+
+/// 叠写辅音按 GB9c 合并，纵使有 Emoji 前缀也要使用 DOM 的 UTF-16 起点。
+#[test]
+fn complex_conjunct_offsets_and_anywhere_agree() {
+    use fl_engine::text::segment_graphemes;
+    let text = "😀ក្កខ្មែរ";
+    let slices = segment_graphemes(text);
+    let offsets: Vec<_> = slices
+        .iter()
+        .map(|s| (s.utf16_offset, s.text.as_str()))
+        .collect();
+    assert_eq!(offsets, [(0, "😀"), (2, "ក្ក"), (5, "ខ្មែ"), (9, "រ")]);
+    let anywhere: Vec<_> =
+        line_break_opportunities_for_lang(text, LineBreak::Anywhere, WordBreak::Normal, None)
+            .into_iter()
+            .collect();
+    assert_eq!(
+        anywhere,
+        slices
+            .iter()
+            .map(|s| s.byte_start + s.text.len())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        segment_graphemes("အင်္ဂလိပ်")
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        ["အ", "င်္ဂ", "လိ", "ပ်"]
+    );
+}
+
+/// 两种拼写在 Chromium 的精简词典中覆盖不同。不能靠字素数推断词边界。
+#[test]
+fn khmer_dictionary_resynchronizes_at_independent_letters() {
+    for mode in [WordBreak::Normal, WordBreak::KeepAll] {
+        assert_eq!(fragments("សួស្តីខ្មែរ", mode), ["សួ", "ស្តី", "ខ្មែរ"]);
+        assert_eq!(fragments("សួស្ដី", mode), ["សួស្ដី"]);
+        assert_eq!(fragments("ក្កខ្មែរ", mode), ["ក្ក", "ខ្មែរ"]);
+        assert_eq!(fragments("ការងារ", mode), ["ការងារ"]);
+    }
+}
+
+#[test]
+fn consecutive_complex_marks_across_graphemes_allow_only_a_final_split() {
+    assert_eq!(fragments("တေ", WordBreak::BreakAll), ["တ", "ေ"]);
+    assert_eq!(fragments("တော", WordBreak::BreakAll), ["တေ", "ာ"]);
+    assert_eq!(fragments("တော်", WordBreak::BreakAll), ["တော", "်"]);
+    assert_eq!(
+        fragments("ကျွန်တော်", WordBreak::BreakAll),
+        ["ကျ", "ွ", "န", "်", "တော", "်"]
+    );
+}
+
+#[test]
+fn cli_zero_width_applies_line_start_rule_without_rewriting_candidates() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let run = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fl-engine"))
+            .arg("line-breaks")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let data="he\tstrict\tbreak-all\tאב-גד\nen\tloose\tbreak-all\tre‐enter\nen\tloose\tbreak-all\tre-enter\nhe\tanywhere\tbreak-all\tאב-גד\n";
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(data.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    assert_eq!(run(&[]), "1,2,3,4\n1,2,3,4,5,6,7\n1,2,3,4,5,6,7\n1,2,3,4\n");
+    assert_eq!(
+        run(&["--zero-width"]),
+        "1,2,4\n1,2,4,5,6,7\n1,2,3,4,5,6,7\n1,2,3,4\n"
+    );
+}
+
+#[test]
+#[ignore = "需要锁定字体，见 crates/fl_engine/README.md"]
+fn hyphen_can_end_a_fitting_line_but_cannot_stand_alone_at_its_start() {
+    use fl_engine::{render_html, style::MatrixInjection, RenderOptions};
+    use std::path::Path;
+    let opts = RenderOptions {
+        case_id: "hyphen-context.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 2.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let positions = |width: f64| {
+        let html = format!(
+            r#"<!doctype html><html lang="en"><link rel="stylesheet" href="fonts.css">
+            <style>div{{width:{width}px;font-family:var(--fl-font-latin);line-break:loose;word-break:break-all}}</style>
+            <div>re‐enter</div>"#
+        );
+        let out = render_html(&html, &dir, &opts).unwrap();
+        out.layout_dump.root.children[1].children[0].texts[0]
+            .clusters
+            .iter()
+            .map(|c| c.rects[0])
+            .collect::<Vec<_>>()
+    };
+    let inline = positions(300.);
+    let prefix = inline[2].x + inline[2].width - inline[0].x;
+    let fit = positions(prefix + 0.5);
+    assert_eq!(fit[0].y, fit[2].y);
+    assert!(fit[3].y > fit[2].y);
+    let zero = positions(0.);
+    assert!(zero[2].y > zero[1].y);
+    assert_eq!(zero[2].y, zero[3].y);
+    assert!(zero[4].y > zero[3].y);
+}
+
+/// 每个词典引擎只处理本文字的 SA 字符，两种 SA 文字相接处是词典段边缘，按规则
+/// （LB1 把 SA 归为 AL）不可断；Chromium `Intl.v8BreakIterator` 与 `width: 0` 排版一致。
+#[test]
+fn adjacent_sa_scripts_do_not_break_at_the_script_change() {
+    assert_eq!(
+        fragments("ภาษาไทยພາສາລາວ", WordBreak::Normal),
+        ["ภาษา", "ไทยພາສາ", "ລາວ"]
+    );
+}

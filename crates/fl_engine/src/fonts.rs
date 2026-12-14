@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rustybuzz::ttf_parser;
 use rustybuzz::{Direction as HbDirection, Face, Language, UnicodeBuffer};
@@ -49,6 +49,8 @@ pub struct LoadedFont {
     pub data: Arc<Vec<u8>>,
     pub face_index: u32,
     han_kerning_cache: Arc<Mutex<BTreeMap<(bool, String), HanKerningFontData>>>,
+    /// 见 [`LoadedFont::advance_probe_face`]：`None` 表示字体没有 GPOS 连笔附着。
+    advance_probe: Arc<OnceLock<Option<Vec<u8>>>>,
 }
 
 /// 从字体表按指定字号算出的垂直度量（CSS px）。
@@ -59,9 +61,9 @@ pub struct FontMetrics {
     pub line_gap: f64,
     /// `line-height: normal` 对应的整数 CSS px 行高（对齐 Blink `LineSpacing`）。
     pub line_height_normal: f64,
-    /// OS/2 `sTypoAscender` 对应像素值（用于 Ruby 文本上沿定位）。
+    /// OS/2 `sTypoAscender` 归一化后升部的末像素下标（空时为 -1）。
     pub typo_ascent: f64,
-    /// OS/2 `-sTypoDescender` 对应像素值（用于 Ruby 文本下沿定位）。
+    /// OS/2 `-sTypoDescender` 归一化后降部的末像素下标（空时为 -1）。
     pub typo_descent: f64,
 }
 
@@ -92,18 +94,19 @@ impl EmojiPresentation {
 /// 文档级字体注册表（只加载 `@font-face` 声明的锁定字体，不做系统字体回退）。
 #[derive(Debug, Default, Clone)]
 pub struct FontRegistry {
-    /// 小写族名 → 字体数据。
-    faces: BTreeMap<String, Arc<RegisteredFont>>,
+    /// 同一族可以按 Unicode 分片，重叠的范围按样式表逆序匹配。
+    faces: BTreeMap<String, Vec<RegisteredFace>>,
 }
 
-#[derive(Debug)]
-struct RegisteredFont {
+#[derive(Debug, Clone)]
+struct RegisteredFace {
     font: LoadedFont,
-    /// 同一字在测量、断行和最终排版中会多次查询。仅缓存 cmap 未命中后的分解探测。
-    decompositions: Mutex<BTreeMap<char, bool>>,
+    decompositions: Arc<Mutex<BTreeMap<char, bool>>>,
+    /// 空表示未声明范围，即 U+0-10FFFF。
+    ranges: Vec<(u32, u32)>,
 }
 
-impl RegisteredFont {
+impl RegisteredFace {
     fn supports(&self, ch: char) -> bool {
         let Ok(face) = ttf_parser::Face::parse(&self.font.data, self.font.face_index) else {
             return false;
@@ -122,6 +125,14 @@ impl RegisteredFont {
             .entry(ch)
             .or_insert_with(|| can_shape_decomposition(face, ch))
     }
+
+    fn allows(&self, ch: char) -> bool {
+        self.ranges.is_empty()
+            || self
+                .ranges
+                .iter()
+                .any(|&(lo, hi)| (lo..=hi).contains(&(ch as u32)))
+    }
 }
 
 impl FontRegistry {
@@ -129,37 +140,128 @@ impl FontRegistry {
         Self::default()
     }
 
-    /// 注册一个 `@font-face` 字体文件。
+    /// 注册一个 @font-face 字体文件（TrueType / OpenType / WOFF / WOFF2）。
     pub fn load_file(&mut self, family: &str, path: &Path) -> Result<(), String> {
-        let bytes =
-            fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
-        // 预先验证字体头合法。
-        Face::from_slice(&bytes, 0)
-            .ok_or_else(|| format!("字体文件 {} 不是合法 TrueType/OpenType", path.display()))?;
-        let key = normalize_family(family);
-        self.faces.insert(
-            key,
-            Arc::new(RegisteredFont {
-                font: LoadedFont {
-                    family: family.to_owned(),
-                    data: Arc::new(bytes),
-                    face_index: 0,
-                    han_kerning_cache: Arc::new(Mutex::default()),
-                },
-                decompositions: Mutex::default(),
-            }),
-        );
+        // 注册表 API 的再次加载替换旧族；样式表内部仍通过带范围的入口追加字体分片。
+        let mut replacement = Self::new();
+        replacement.load_file_with_ranges(family, path, &[])?;
+        self.faces.extend(replacement.faces);
         Ok(())
     }
 
-    /// 按族名查找已加载字体。
-    pub fn get(&self, family: &str) -> Option<&LoadedFont> {
-        self.faces
-            .get(&normalize_family(family))
-            .map(|entry| &entry.font)
+    pub(crate) fn load_file_with_ranges(
+        &mut self,
+        family: &str,
+        path: &Path,
+        ranges: &[(u32, u32)],
+    ) -> Result<(), String> {
+        let bytes =
+            fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+        self.load_bytes_with_ranges(family, bytes, ranges)
+            .map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))
     }
 
-    /// 沿 `font-family` 回退栈查找第一个包含字符 `ch`（或其非控制基字符）的锁定字体。
+    /// 从原始字节注册一个 @font-face 字体（供本地文件与 data: URL 共用）。
+    pub fn load_bytes(&mut self, family: &str, bytes: Vec<u8>) -> Result<(), String> {
+        self.load_bytes_with_ranges(family, bytes, &[])
+    }
+
+    pub(crate) fn load_bytes_with_ranges(
+        &mut self,
+        family: &str,
+        bytes: Vec<u8>,
+        ranges: &[(u32, u32)],
+    ) -> Result<(), String> {
+        let bytes = crate::woff::decode_font_container(bytes)?;
+        Face::from_slice(&bytes, 0)
+            .ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+        let faces = self.faces.entry(normalize_family(family)).or_default();
+        // 字形 ID 只在对应字体内有意义。多分片时为每个分片保留独立的帧内键，
+        // 使整形、度量和显示列表回查到同一个文件。CSS 输入的 NUL 不是合法族名字符。
+        if let [first] = faces.as_mut_slice() {
+            first.font.family.push_str("\u{0}0");
+        }
+        let name = if faces.is_empty() {
+            family.to_owned()
+        } else {
+            format!("{family}\0{}", faces.len())
+        };
+        faces.push(RegisteredFace {
+            font: LoadedFont {
+                family: name,
+                data: Arc::new(bytes),
+                face_index: 0,
+                han_kerning_cache: Arc::new(Mutex::default()),
+                advance_probe: Arc::default(),
+            },
+            ranges: ranges.to_vec(),
+            decompositions: Default::default(),
+        });
+        Ok(())
+    }
+
+    /// 按字体族或分片键查找已加载字体。
+    pub fn get(&self, family: &str) -> Option<&LoadedFont> {
+        let face = if let Some((family, index)) = family.rsplit_once('\0') {
+            self.faces
+                .get(&normalize_family(family))?
+                .get(index.parse::<usize>().ok()?)?
+        } else {
+            self.faces.get(&normalize_family(family))?.last()?
+        };
+        Some(&face.font)
+    }
+
+    /// CSS Fonts 4 §4.5.1：先按族顺序、再按声明逆序尝试允许该字符的分片。
+    fn registered_for_char<'a, 'b>(
+        &'a self,
+        stack: &'b [String],
+        ch: char,
+    ) -> impl Iterator<Item = &'a RegisteredFace> + 'b
+    where
+        'a: 'b,
+    {
+        stack.iter().flat_map(move |family| {
+            self.faces
+                .get(&normalize_family(family))
+                .into_iter()
+                .flatten()
+                .rev()
+                .filter(move |face| face.allows(ch))
+        })
+    }
+
+    pub(crate) fn candidates_for_char<'a, 'b>(
+        &'a self,
+        stack: &'b [String],
+        ch: char,
+    ) -> impl Iterator<Item = &'a LoadedFont> + 'b
+    where
+        'a: 'b,
+    {
+        self.registered_for_char(stack, ch).map(|face| &face.font)
+    }
+
+    /// 基字符和变体选择符组成的单个序列，先尝试支持该变体的 cmap format 14。
+    /// 未找到时仍沿原有字形回退链尝试默认形式。多字符连写交给整簇整形判断。
+    pub(crate) fn variation_face(&self, stack: &[String], cluster: &str) -> Option<&LoadedFont> {
+        let mut chars = cluster.chars();
+        let base = chars.next()?;
+        let variant = chars.next()?;
+        if !matches!(variant,'\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+            || chars.next().is_some()
+        {
+            return None;
+        }
+        self.candidates_for_char(stack, base).find(|font| {
+            ttf_parser::Face::parse(&font.data, font.face_index).is_ok_and(|face| {
+                face.glyph_variation_index(base, variant)
+                    .is_some_and(|id| id.0 != 0)
+            })
+        })
+    }
+
+    /// 沿 font-family 回退栈寻找包含字符的锁定字体。全都缺字时只允许范围内的字体显示缺字框。
     pub fn resolve_for_char(&self, stack: &[String], ch: char) -> Option<&LoadedFont> {
         self.resolve_for_presentation(stack, ch, None)
     }
@@ -174,42 +276,53 @@ impl FontRegistry {
     ) -> Option<&LoadedFont> {
         let mut first_loaded: Option<&LoadedFont> = None;
         let mut first_supporting: Option<&LoadedFont> = None;
-        for fam in stack {
-            let Some(entry) = self.faces.get(&normalize_family(fam)) else {
-                continue;
-            };
-            first_loaded.get_or_insert(&entry.font);
-            if !entry.supports(ch) {
+        for face in self.registered_for_char(stack, ch) {
+            first_loaded.get_or_insert(&face.font);
+            if !face.supports(ch) {
                 continue;
             }
             let Some(presentation) = presentation else {
-                return Some(&entry.font);
+                return Some(&face.font);
             };
             let wants_color = presentation == EmojiPresentation::Emoji;
-            if entry.font.has_color_glyph(ch) == wants_color {
-                return Some(&entry.font);
+            if face.font.has_color_glyph(ch) == wants_color {
+                return Some(&face.font);
             }
-            first_supporting.get_or_insert(&entry.font);
+            first_supporting.get_or_insert(&face.font);
         }
         first_supporting.or(first_loaded)
     }
 
-    /// 按 `font-family` 栈取主字体（第一个可用锁定字体），用于计算默认行高。
+    /// 行高的默认度量按空格所匹配的字体计算，不能让仅覆盖标点的分片替代正文。
     pub fn primary_font(&self, stack: &[String]) -> Option<&LoadedFont> {
-        stack.iter().find_map(|fam| self.get(fam))
+        self.candidates_for_char(stack, ' ')
+            .next()
+            .or_else(|| stack.iter().find_map(|fam| self.get(fam)))
     }
-}
-
-/// 字体缓存以百分之一 CSS px 为单位。先按单精度做乘法再截断，
-/// 否则 16.8px 等边界值会错用相邻档位。CSS 盒尺寸仍按原字号计算。
-pub(crate) fn cached_font_size(px: f64) -> f64 {
-    f64::from((px as f32 * 100.0).floor()) / 100.0
 }
 
 impl LoadedFont {
     /// 构建指定字重（可变字体 `wght` 轴）的 `rustybuzz::Face`。
     pub fn rustybuzz_face(&self, weight: u16) -> Option<Face<'_>> {
         let mut face = Face::from_slice(&self.data, self.face_index)?;
+        if face.is_variable() {
+            let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+        }
+        Some(face)
+    }
+
+    /// 把每个 `hmtx` 标称前进加 1 设计单位的探测字体，只在字体含 GPOS 连笔附着
+    /// （LookupType 3）时构建。
+    ///
+    /// HarfBuzz 的连笔附着会用锚点坐标整体改写一部分字形的前进量（RTL 时改写
+    /// 后一个字形），这些前进量不再含字体后端给的标称前进。对同一缓冲区用探测字体
+    /// 再整形一次，前进量没有随之加 1 的字形就是被改写的字形。
+    pub fn advance_probe_face(&self, weight: u16) -> Option<Face<'_>> {
+        let data = self
+            .advance_probe
+            .get_or_init(|| advance_probe_data(&self.data, self.face_index))
+            .as_ref()?;
+        let mut face = Face::from_slice(data, self.face_index)?;
         if face.is_variable() {
             let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
         }
@@ -255,14 +368,30 @@ impl LoadedFont {
         let line_gap = (raw_gap * scale).round();
         let line_height_normal = (ascent + descent + line_gap).max(1.0);
 
-        let (typo_ascent, typo_descent) = match face.tables().os2 {
-            Some(os2) => (
-                // Blink `SimpleFontData::PlatformInit` 对 OS/2 typo 度量向零取整（截断为整数像素）。
-                (f64::from(os2.typographic_ascender()) * scale).floor(),
-                (f64::from(-os2.typographic_descender()) * scale).floor(),
-            ),
-            None => (ascent, descent),
+        // 字体缓存先按 1/100 px 截断字号。Blink 的 SimpleFontData 把两段 typo
+        // 度量按比例归一化到 1 em，再对总高和升部分别取最近的 LayoutUnit。
+        // 两段的和不一定是 units_per_em（例如 Noto Serif），降部不能独立取整。
+        let (a, d) = face
+            .tables()
+            .os2
+            .map(|os2| {
+                (
+                    f64::from(os2.typographic_ascender()),
+                    -f64::from(os2.typographic_descender()),
+                )
+            })
+            .filter(|&(a, d)| a > 0.0 && d >= 0.0)
+            .unwrap_or((raw_asc, raw_desc));
+        let size = f64::from((font_size as f32 * 100.0).floor()) / 100.0;
+        let em = crate::text::snap_layout_unit(size);
+        let em_ascent = if a + d > 0.0 {
+            crate::text::snap_layout_unit(a * size / (a + d))
+        } else {
+            ascent
         };
+        // 记录两侧字面内最后一个像素的下标。整数边界本身已在字面外（半开区间）。
+        let typo_ascent = em_ascent.ceil() - 1.0;
+        let typo_descent = (em - em_ascent).ceil() - 1.0;
 
         FontMetrics {
             ascent,
@@ -272,15 +401,6 @@ impl LoadedFont {
             typo_ascent,
             typo_descent,
         }
-    }
-
-    /// OS/2 的上下度量之和未必是 1em。保留其比例供注音布局按实际字号归一化。
-    pub(crate) fn typo_ascent_ratio(&self) -> Option<f64> {
-        let face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
-        let os2 = face.tables().os2?;
-        let ascent = f64::from(os2.typographic_ascender());
-        let descent = -f64::from(os2.typographic_descender());
-        (ascent > 0.0 && descent >= 0.0).then(|| ascent / (ascent + descent))
     }
 
     /// 字体 cmap 是否含字符 `ch`。
@@ -451,6 +571,59 @@ fn compute_han_kerning_font_data(
     }
 }
 
+fn normalize_family(family: &str) -> String {
+    family
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Blink 字体缓存把有效字号截断到百分之一 CSS px。行盒度量和整形须命中同一个尺寸。
+/// 输入与返回值均为 CSS px；在乘以设备像素比以前只换算一次。
+pub fn cached_font_size(px: f64) -> f64 {
+    f64::from((px as f32 * 100.0).floor()) / 100.0
+}
+
+/// 构建 [`LoadedFont::advance_probe_face`] 的字体数据；没有 GPOS 连笔附着时返回 `None`。
+fn advance_probe_data(data: &[u8], face_index: u32) -> Option<Vec<u8>> {
+    use ttf_parser::gpos::PositioningSubtable;
+    let face = ttf_parser::Face::parse(data, face_index).ok()?;
+    let gpos = face.tables().gpos?;
+    let cursive = gpos.lookups.into_iter().any(|lookup| {
+        lookup
+            .subtables
+            .into_iter::<PositioningSubtable>()
+            .any(|sub| matches!(sub, PositioningSubtable::Cursive(_)))
+    });
+    if !cursive {
+        return None;
+    }
+    let raw = ttf_parser::RawFace::parse(data, face_index).ok()?;
+    let record = |tag: &[u8; 4]| {
+        let tag = ttf_parser::Tag::from_bytes(tag);
+        raw.table_records.into_iter().find(|r| r.tag == tag)
+    };
+    let hhea = record(b"hhea")?;
+    let hmtx = record(b"hmtx")?;
+    let count_at = usize::try_from(hhea.offset).ok()? + 34;
+    let count = usize::from(u16::from_be_bytes(
+        data.get(count_at..count_at + 2)?.try_into().ok()?,
+    ));
+    let start = usize::try_from(hmtx.offset).ok()?;
+    if count * 4 > usize::try_from(hmtx.length).ok()? {
+        return None;
+    }
+    let mut probe = data.to_vec();
+    for i in 0..count {
+        let at = start + i * 4;
+        let advance = u16::from_be_bytes(probe.get(at..at + 2)?.try_into().ok()?);
+        probe[at..at + 2].copy_from_slice(&advance.saturating_add(1).to_be_bytes());
+    }
+    Some(probe)
+}
+
 /// 预组字符可能没有自己的 cmap 条目，但可由同一字体的基字和附加符号组成。
 /// 仅在查表失败且字符可能发生规范分解时试整形，缺少任何一个字形都继续回退。
 fn can_shape_decomposition(face: ttf_parser::Face<'_>, ch: char) -> bool {
@@ -459,15 +632,6 @@ fn can_shape_decomposition(face: ttf_parser::Face<'_>, ch: char) -> bool {
     let shaped = rustybuzz::shape(&Face::from_face(face), &[], buf);
     let glyphs = shaped.glyph_infos();
     !glyphs.is_empty() && glyphs.iter().all(|g| g.glyph_id != 0)
-}
-
-fn normalize_family(family: &str) -> String {
-    family
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim()
-        .to_ascii_lowercase()
 }
 
 #[cfg(test)]

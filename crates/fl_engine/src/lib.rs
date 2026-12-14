@@ -1,30 +1,40 @@
-//! fushi-layout 排版核心起步原型。
+//! fushi-layout 排版核心，提供几何转储、兼容显示列表和版本化绘制帧。
 //!
 //! 流水线对齐 `docs/architecture.md`：
 //! `HTML5 解析 (html5ever) → 样式级联与自定义属性 → 锁定字体加载与度量 → ICU4X 切分 / Bidi / HarfBuzz 整形 → 块与行内排版 → 显示列表 + L1 布局树 (fl-tree/1)`。
 
 pub mod case_map;
+pub mod css_math;
+pub mod data_url;
 pub mod display_list;
 pub mod dom;
+mod export;
 pub mod fonts;
+pub mod fragments;
+pub mod frame;
+pub mod glyph_metrics;
 mod grapheme;
 mod greek_upper_data;
 pub mod hyphenation;
+pub mod images;
 mod incb_data;
+mod inline_svg;
 pub mod layout;
+pub mod pipeline;
+mod rotated_surface;
 pub mod ruby;
 pub mod style;
 pub mod text;
 pub mod vertical_orientation;
+#[cfg(all(windows, feature = "windows-skia"))]
+mod windows_face;
+pub mod woff;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::dom::DomTree;
-use crate::fonts::FontRegistry;
-use crate::hyphenation::HyphenationRegistry;
-use crate::layout::{layout_document, LayoutConfig, LayoutOutput};
-use crate::style::{load_document_styles, MatrixInjection};
+use layout::LayoutOutput;
+use style::MatrixInjection;
 
 /// 单次渲染的矩阵视口参数。
 #[derive(Debug, Clone)]
@@ -43,18 +53,9 @@ pub struct RenderOptions {
 }
 
 impl RenderOptions {
-    /// 完整 7 维矩阵组合 id（`fl_tree::DumpMeta::variant` 的约定）。引擎尚未接入横竖排、主题、
-    /// UI 缩放三个维度（Issue #2），这三维固定取默认值 `hor` / `light` / `s1`，与参考端不传这三个
-    /// 参数时的输出一致。
+    /// 保留默认横排、浅色、原始缩放的调用方式。
     pub fn variant_id(&self) -> String {
-        format!(
-            "w{}-h{}-dpr{}-f{}-lh{}-hor-light-s1",
-            self.viewport_width as u32,
-            self.viewport_height as u32,
-            self.device_pixel_ratio,
-            self.font_size_px,
-            self.line_height
-        )
+        pipeline::Axes::default().id(self)
     }
 }
 
@@ -64,36 +65,7 @@ pub fn render_html(
     base_dir: &Path,
     opts: &RenderOptions,
 ) -> Result<LayoutOutput, String> {
-    let mut dom = DomTree::parse(html);
-    let injected_css = opts
-        .matrix_injection
-        .css(opts.font_size_px, &opts.line_height);
-    let adopted_css = match (opts.matrix_injection, injected_css) {
-        (MatrixInjection::StyleElement, Some(css)) => {
-            // main 版提取器：`document.head.prepend(<style>)`，DOM 与层叠都按真实元素处理。
-            dom.prepend_style_to_head(&css).ok_or_else(|| {
-                "文档没有 <head>，无法按 style-element 方式注入矩阵样式".to_owned()
-            })?;
-            None
-        }
-        (_, css) => css,
-    };
-    let mut font_registry = FontRegistry::new();
-    let style_engine =
-        load_document_styles(&dom, base_dir, adopted_css.as_deref(), &mut font_registry)?;
-    let styles = style_engine.compute_tree(&dom);
-    let hyphenation = match &opts.hyphen_data_dir {
-        Some(dir) => HyphenationRegistry::from_dir(dir)?,
-        None => HyphenationRegistry::empty(),
-    };
-    let cfg = LayoutConfig {
-        case_id: opts.case_id.clone(),
-        variant: opts.variant_id(),
-        viewport_width: opts.viewport_width,
-        viewport_height: opts.viewport_height,
-        device_pixel_ratio: opts.device_pixel_ratio,
-    };
-    layout_document(&dom, &styles, &font_registry, &hyphenation, &cfg)
+    pipeline::render(html, base_dir, opts, &pipeline::Axes::default()).map(|(output, _)| output)
 }
 
 /// 从本地 HTML 文件渲染。

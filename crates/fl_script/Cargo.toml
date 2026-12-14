@@ -3,6 +3,7 @@ name = "fl_script"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 repository.workspace = true
 rust-version.workspace = true
 description = "Sandboxed JavaScript engine (QuickJS via rquickjs) and dictionary DOM subset for fushi-layout"
@@ -14,7 +15,7 @@ description = "Sandboxed JavaScript engine (QuickJS via rquickjs) and dictionary
 # 只用安全 API：内存 / 栈上限与中断回调都是 rquickjs::Runtime 的安全方法，本 crate 零 unsafe。
 # `allocator`：QuickJS 的堆分配经 RustAllocator 走 Rust 全局分配器（与宿主统一记账、便于基准测内存）。
 rquickjs = { version = "0.11", default-features = false, features = ["std", "allocator"] }
-html5ever = "0.29"
+html5ever.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

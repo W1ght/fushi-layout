@@ -1,0 +1,300 @@
+//! 顺序填充的等宽列。先得到实际行盒和块流，再按合法断点规划各段，最后按段移动。
+//! 列高由外层给定，行内尺寸不随列号变化，跨栏无需重做整形。
+use super::{
+    union_rect, Direction, Display, FloatSide, LayoutContext, NodeId, NodeKind, Rect, WritingMode,
+};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(super) struct Tracks {
+    pub enabled: bool,
+    pub lines: BTreeMap<NodeId, Vec<(f64, usize)>>,
+    pub fragments: BTreeMap<NodeId, Vec<Rect>>,
+}
+
+impl Tracks {
+    /// 隐藏的 details 内容和正交子树试排会撤销临时绘制命令。
+    /// 同时撤销对应的行号索引，防止将后续复用这些槽位的字形误当成试排内容。
+    pub(super) fn rollback(&mut self, retained: usize) {
+        if self.enabled {
+            self.lines
+                .retain(|_, lines| lines.last().is_some_and(|&(_, end)| end <= retained));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Columns {
+    top: f64,
+    height: f64,
+    step: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Offset {
+    column: usize,
+    dy: f64,
+}
+
+impl Offset {
+    fn advance(&mut self, source_y: f64, cols: Columns) {
+        self.column += 1;
+        self.dy = cols.top - source_y;
+    }
+    fn dx(self, cols: Columns) -> f64 {
+        self.column as f64 * cols.step
+    }
+}
+
+impl LayoutContext<'_> {
+    pub(super) fn fragment_columns(&mut self) {
+        if !self.tracks.enabled {
+            return;
+        }
+        for (&id, style) in self.styles {
+            if !style.columns.sequential()
+                || style.writing_mode != WritingMode::HorizontalTb
+                || !matches!(
+                    style.display,
+                    Display::Block | Display::ListItem | Display::InlineBlock
+                )
+                || matches!(style.height, super::LengthOrAuto::Auto)
+            {
+                continue;
+            }
+            let Some(&r) = self.box_rects.get(&id) else {
+                continue;
+            };
+            let [pt, pr, pb, pl] = style.padding;
+            let [bt, br, bb, bl] = style.border_width;
+            let available = r.width - pl - pr - bl - br;
+            let height = r.height - pt - pb - bt - bb;
+            if available <= 0. || height <= 0. {
+                continue;
+            }
+            let width = style.columns.inline_size(available, style.font_size);
+            let step = (width + style.columns.gap_size(available, style.font_size))
+                * if style.direction == Direction::Rtl {
+                    -1.
+                } else {
+                    1.
+                };
+            let cols = Columns {
+                top: r.y + pt + bt,
+                height,
+                step,
+            };
+            let mut offset = Offset::default();
+            if let Some(blocks) = self.column_blocks(id) {
+                if blocks.is_empty() {
+                    self.fragment_lines(id, cols.top, cols, &mut offset);
+                } else {
+                    for child in blocks {
+                        self.fragment_block(child, cols, &mut offset);
+                    }
+                }
+            }
+        }
+    }
+
+    // 混合匿名块、浮动及独立格式化上下文不拆开，避免以 DOM 顺序替代实际阅读顺序。
+    fn column_blocks(&self, id: NodeId) -> Option<Vec<NodeId>> {
+        let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
+        let mut blocks = Vec::new();
+        let mut inline = false;
+        for child in children {
+            match &self.dom.node(child).kind {
+                NodeKind::Element { .. } if self.style(child).display == Display::None => {}
+                NodeKind::Element { .. } if self.style(child).float != FloatSide::None => {
+                    return None
+                }
+                NodeKind::Element { .. } if self.is_block_level(child) => blocks.push(child),
+                NodeKind::Element { .. } => inline = true,
+                NodeKind::Text(t) if !t.trim().is_empty() => inline = true,
+                _ => {}
+            }
+        }
+        if inline && !blocks.is_empty() {
+            None
+        } else {
+            Some(blocks)
+        }
+    }
+
+    fn fragment_block(&mut self, id: NodeId, cols: Columns, pos: &mut Offset) {
+        let Some(&r) = self.box_rects.get(&id) else {
+            return;
+        };
+        let style = self.style(id);
+        let atom = style.columns.active()
+            || style.writing_mode != WritingMode::HorizontalTb
+            || !matches!(style.display, Display::Block | Display::ListItem)
+            || style.grid.active
+            || matches!(
+                self.dom.tag_name(id),
+                Some("img" | "svg" | "canvas" | "table")
+            );
+        let mut y = r.y + pos.dy;
+        let end = cols.top + cols.height;
+        // avoid 优先移到下一列；若独占一列仍放不下，允许在内部断开。
+        if y > cols.top && (y >= end || ((style.columns.avoid || atom) && y + r.height > end)) {
+            pos.advance(r.y, cols);
+            y = cols.top;
+        }
+        if atom || y + r.height <= end {
+            self.move_column_box(id, *pos, cols);
+            return;
+        }
+        let Some(children) = self.column_blocks(id) else {
+            self.move_column_box(id, *pos, cols);
+            return;
+        };
+        let mut first = *pos;
+        if children.is_empty() {
+            let text_top = r.y + style.border_width[0] + style.padding[0];
+            if !self.tracks.lines.contains_key(&id) {
+                if y > cols.top {
+                    pos.advance(r.y, cols);
+                }
+                self.move_column_box(id, *pos, cols);
+                return;
+            }
+            first = self.fragment_lines(id, text_top, cols, pos);
+        } else {
+            for child in children {
+                self.fragment_block(child, cols, pos);
+            }
+        }
+        let mut fragments = Vec::new();
+        for index in first.column..=pos.column {
+            let top = if index == first.column {
+                r.y + first.dy
+            } else {
+                cols.top
+            };
+            let bottom = if index == pos.column {
+                r.y + r.height + pos.dy
+            } else {
+                end
+            };
+            fragments.push(Rect {
+                x: r.x + cols.step * index as f64,
+                y: top,
+                width: r.width,
+                height: (bottom - top).max(0.),
+            });
+        }
+        self.box_rects
+            .insert(id, fragments.iter().copied().reduce(union_rect).unwrap());
+        if fragments.len() > 1 {
+            self.tracks.fragments.insert(id, fragments);
+        }
+    }
+
+    fn move_column_box(&mut self, id: NodeId, pos: Offset, cols: Columns) {
+        if pos.column == 0 {
+            return;
+        }
+        self.shift_subtree_x(id, pos.dx(cols));
+        self.shift_subtree_y(id, pos.dy);
+    }
+
+    fn fragment_lines(&mut self, id: NodeId, top: f64, cols: Columns, pos: &mut Offset) -> Offset {
+        let Some(lines) = self.tracks.lines.remove(&id) else {
+            return *pos;
+        };
+        let count = lines.len() - 1;
+        let mut start = 0;
+        let mut shifts = Vec::with_capacity(count);
+        let orphan = self.style(id).orphans as usize;
+        let widow = self.style(id).widows as usize;
+        while start < count {
+            let mut stop = start;
+            while stop < count && top + lines[stop + 1].0 + pos.dy <= cols.top + cols.height {
+                stop += 1;
+            }
+            if stop < count {
+                if count - stop < widow
+                    && count.saturating_sub(widow) >= start.saturating_add(orphan)
+                {
+                    stop = count - widow;
+                }
+                if (stop - start < orphan || count - stop < widow)
+                    && top + lines[start].0 + pos.dy > cols.top
+                {
+                    pos.advance(top + lines[start].0, cols);
+                    continue;
+                }
+                stop = stop.max(start + 1);
+            }
+            self.display_items
+                .translate_lines(lines[start].1..lines[stop].1, pos.dx(cols), pos.dy);
+            shifts.resize(stop, *pos);
+            start = stop;
+            if start < count {
+                pos.advance(top + lines[start].0, cols);
+            }
+        }
+        if shifts.is_empty() {
+            return *pos;
+        }
+        let shift_at = |y: f64| {
+            let i = lines
+                .partition_point(|(v, _)| top + v <= y)
+                .saturating_sub(1)
+                .min(count - 1);
+            shifts[i]
+        };
+        self.move_inline_fragments(id, cols, &shift_at);
+        shifts[0]
+    }
+
+    fn move_inline_fragments(&mut self, id: NodeId, cols: Columns, shift: &impl Fn(f64) -> Offset) {
+        for child in self.dom.node(id).children.clone() {
+            if self.is_out_of_flow(child) {
+                continue;
+            }
+            match self.dom.node(child).kind {
+                NodeKind::Text(_) => {
+                    if let Some(tc) = self.text_clusters.get_mut(&child) {
+                        for rect in tc.rects.iter_mut().flatten() {
+                            let pos = shift(rect.y + rect.height / 2.);
+                            rect.x += pos.dx(cols);
+                            rect.y += pos.dy;
+                        }
+                    }
+                }
+                NodeKind::Element { .. } => {
+                    if let Some(r) = self.box_rects.get(&child).copied() {
+                        let pos = shift(r.y + r.height / 2.);
+                        if matches!(
+                            self.style(child).display,
+                            Display::InlineBlock | Display::InlineFlex
+                        ) {
+                            self.move_column_box(child, pos, cols);
+                            continue;
+                        }
+                        // 跨行的行内盒可以落在不同的栏，不能整盒跟随中线所在的栏。
+                        if let Some(parts) = self.tracks.fragments.get_mut(&child) {
+                            for part in parts {
+                                let offset = shift(part.y + part.height / 2.);
+                                part.x += offset.dx(cols);
+                                part.y += offset.dy;
+                            }
+                        }
+                        self.box_rects.insert(
+                            child,
+                            Rect {
+                                x: r.x + pos.dx(cols),
+                                y: r.y + pos.dy,
+                                ..r
+                            },
+                        );
+                    }
+                    self.move_inline_fragments(child, cols, shift);
+                }
+                _ => {}
+            }
+        }
+    }
+}

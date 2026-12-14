@@ -13,14 +13,18 @@
 //   node conformance/hosts/fushi/run.mjs <export|snapshot|engine|report|all> [选项]
 // 选项：
 //   --fushi-repo <dir>      Fushi 主仓库（develop）；或环境变量 FUSHI_REPO
+//   --packages <file>      可选的 Dart package_config.json（默认取 Fushi 仓库 .dart_tool 下的配置）
 //   --article-repo <dir>    带「词典翻阅整条阅读」的 Fushi 工作树（mdx-browse）；或 FUSHI_ARTICLE_REPO
-//   --data <dir>            Fushi 用户数据根（含 app-documents/ 与 app-support/fushi.db）；或 FUSHI_DATA
+//   --data <dir>            Fushi 用户数据根（正式版 documents/ + support/，测试版 app-documents/ + app-support/）；或 FUSHI_DATA
 //   --fushidicts-lib <dll>  与 --fushi-repo 同版本构建的 fushidicts_ffi 动态库；或 FUSHIDICTS_LIB
 //   --chrome <exe>          chrome-headless-shell 可执行文件；或 CHROME
 //   --work <dir>            工作目录，默认 conformance/local-dict/fushi（已 gitignore，导出物只落这里）
 //   --per-dict <N>          每部词典抽样条目数，默认 20
 //   --queries <M>           正常查词的查询数，默认 50
 //   --seed <n>              抽样种子，默认 20261211
+//   --offline               仅执行受信宿主脚本，禁止词典脚本、联网和 iframe
+//   --painter <name>        tiny-skia（默认）或 windows-skia，同时启用 --pixels
+//   --pixels                engine / all 同时验证 CPU 绘制的 L2（只统计完全保真的页面）
 //   --concurrency <n>       并发页数，默认 4
 //   --only <id,...>         只处理这些 case（调试用）
 //   --report-out <file>     report 的 Markdown 输出路径（默认 <work>/report.local.md）
@@ -32,7 +36,7 @@
 // 退出码：0 成功；1 有步骤失败（导出、快照、参考端或引擎出错，或找不到参考答案）；2 用法错误。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -46,7 +50,7 @@ const repo = resolve(here, '..', '..', '..');
 
 /**
  * @typedef {{
- *   cmd: string, fushiRepo: string, articleRepo: string, data: string, lib: string, chrome: string,
+ *   cmd: string, offline: boolean, pixels: boolean, painter: string, packages: string, fushiRepo: string, articleRepo: string, data: string, lib: string, chrome: string,
  *   work: string, perDict: number, queries: number, seed: number, concurrency: number,
  *   only: string[], reportOut: string, maxTerms: number,
  *   onlyDicts: string[], queryJaDict: string, queryEnDict: string
@@ -66,6 +70,10 @@ export function parseArgs(argv) {
   /** @type {Options} */
   const opt = {
     cmd,
+    offline: false,
+    pixels: false,
+    painter: 'tiny-skia',
+    packages: '',
     fushiRepo: process.env.FUSHI_REPO ?? '',
     articleRepo: process.env.FUSHI_ARTICLE_REPO ?? '',
     data: process.env.FUSHI_DATA ?? '',
@@ -88,6 +96,10 @@ export function parseArgs(argv) {
     const next = () => rest[++i] ?? usage(`${a} 缺参数`);
     if (a === '--fushi-repo') opt.fushiRepo = resolve(next());
     else if (a === '--article-repo') opt.articleRepo = resolve(next());
+    else if (a === '--offline') opt.offline = true;
+    else if (a === '--painter') { opt.painter = next(); opt.pixels = true; }
+    else if (a === '--pixels') opt.pixels = true;
+    else if (a === '--packages') opt.packages = resolve(next());
     else if (a === '--data') opt.data = resolve(next());
     else if (a === '--fushidicts-lib') opt.lib = resolve(next());
     else if (a === '--chrome') opt.chrome = resolve(next());
@@ -103,6 +115,11 @@ export function parseArgs(argv) {
     else if (a === '--query-en-dict') opt.queryEnDict = next();
     else usage(`未知参数 ${a}`);
   }
+  for (const [flag, value, min] of /** @type {const} */ ([
+    ['--concurrency', opt.concurrency, 1], ['--per-dict', opt.perDict, 0], ['--queries', opt.queries, 0],
+  ])) {
+    if (!Number.isSafeInteger(value) || value < min) usage(`${flag} 必须是 ≥ ${min} 的整数`);
+  }
   if (!opt.reportOut) opt.reportOut = join(opt.work, 'report.local.md');
   for (const [flag, p] of /** @type {const} */ ([['--work', opt.work], ['--report-out', opt.reportOut]])) {
     const why = trackedLocation(p);
@@ -111,7 +128,7 @@ export function parseArgs(argv) {
   const needs = (/** @type {string[]} */ steps) => cmd === 'all' || steps.includes(cmd);
   if (needs(['export', 'snapshot']) && !opt.fushiRepo) usage('缺 --fushi-repo');
   if (needs(['export']) && (!opt.data || !opt.lib)) usage('export 需要 --data 与 --fushidicts-lib');
-  if (needs(['snapshot']) && !opt.articleRepo) usage('缺 --article-repo');
+  // 只有实际需要整条阅读时才要求翻阅资源，runSnapshots 会验证对应接口。
   if (needs(['snapshot', 'engine']) && !opt.chrome) usage('缺 --chrome');
   return opt;
 }
@@ -158,18 +175,33 @@ async function readDictionaryMetadata(dbPath) {
   }
 }
 
+/**
+ * 正式版 data_root 和测试目录分别使用成对的文档、支持目录。禁止跨配置混搭。
+ * @param {string} data
+ * @returns {{ database: string, resourceRoot: string }}
+ */
+export function dictionaryPaths(data) {
+  const roots = ['', 'app-'].map((prefix) => ({
+    database: join(data, prefix + 'support', 'fushi.db'),
+    resourceRoot: join(data, prefix + 'documents', 'dictionaryResources'),
+  })).filter((r) => existsSync(r.database) && existsSync(r.resourceRoot));
+  if (roots.length !== 1) throw new Error('--data 必须恰好包含一套 Fushi 数据库及对应的词典资源目录');
+  return roots[0];
+}
+
 /** @param {Options} opt @returns {Promise<void>} */
 async function runExport(opt) {
   if (!opt.lib || !existsSync(opt.lib)) usage('export 需要 --fushidicts-lib（与 --fushi-repo 同版本构建的 fushidicts_ffi）');
-  const pkgcfg = join(opt.fushiRepo, '.dart_tool', 'package_config.json');
+  const pkgcfg = opt.packages || join(opt.fushiRepo, '.dart_tool', 'package_config.json');
   if (!existsSync(pkgcfg)) usage(`缺 ${pkgcfg}：先在 Fushi 仓库跑 flutter pub get`);
-  const dictionaries = await readDictionaryMetadata(join(opt.data, 'app-support', 'fushi.db'));
+  const { database, resourceRoot } = dictionaryPaths(opt.data);
+  const dictionaries = await readDictionaryMetadata(database);
   const exportDir = join(opt.work, 'export');
   mkdirSync(exportDir, { recursive: true });
   const config = {
     lib: opt.lib,
     transformsDir: join(opt.fushiRepo, 'fushi', 'assets', 'transforms'),
-    resourceRoot: join(opt.data, 'app-documents', 'dictionaryResources'),
+    resourceRoot,
     outDir: exportDir,
     perDict: opt.perDict,
     queries: opt.queries,
@@ -191,7 +223,12 @@ async function runExport(opt) {
     process.exit(1);
   }
   const git = resolveExecutable('git');
-  const head = (/** @type {string} */ dir) => spawnSync(git, ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+  const head = (/** @type {string} */ dir) => {
+    if (!dir) return '';
+    const args = (/** @type {string} */ flag) => spawnSync(git, ['-C', dir, 'rev-parse', flag], { encoding: 'utf8' }).stdout.trim();
+    const root = args('--show-toplevel');
+    return root && relative(realpathSync(dir), realpathSync(root)) === '' ? args('HEAD') : '';
+  };
   writeFileSync(
     join(opt.work, 'provenance.local.json'),
     JSON.stringify({ fushiRepo: opt.fushiRepo, fushiCommit: head(opt.fushiRepo), articleRepo: opt.articleRepo, articleCommit: head(opt.articleRepo), lib: opt.lib }, null, 2),
@@ -210,7 +247,7 @@ async function runExport(opt) {
 export function trackedLocation(p, root = repo) {
   // Windows 上 path.relative 按不区分大小写比较，大小写变体也会被认作仓库内。
   const rel = relative(root, resolve(p));
-  if (rel.startsWith('..') || isAbsolute(rel)) return null;
+  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return null;
   if (rel === '') return '仓库根目录';
   const posix = rel.split(sep).join('/');
   const r = spawnSync(resolveExecutable('git'), ['-C', root, 'check-ignore', '-q', '--', posix], { encoding: 'utf8' });
@@ -224,8 +261,9 @@ async function main() {
   let failures = 0;
   if (opt.cmd === 'export' || opt.cmd === 'all') await runExport(opt);
   if (opt.cmd === 'snapshot' || opt.cmd === 'all') failures += await runSnapshots(opt);
-  if (opt.cmd === 'engine' || opt.cmd === 'all') failures += await runEngine(opt);
-  if (opt.cmd === 'report' || opt.cmd === 'all') writeReport(opt);
+  // 本轮快照不完整时，不得拿上轮同名文件填补缺口。
+  if (failures === 0 && (opt.cmd === 'engine' || opt.cmd === 'all')) failures += await runEngine(opt);
+  if (failures === 0 && (opt.cmd === 'report' || opt.cmd === 'all')) writeReport(opt);
   if (failures > 0) {
     console.error(`有 ${failures} 处失败（见上方日志与报告）`);
     process.exit(1);

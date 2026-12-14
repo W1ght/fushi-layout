@@ -11,16 +11,28 @@
 // 锁定字体的 @font-face 追加在 Fushi 注入的 <style id="fushi-reader-style"> 末尾，不新增元素，
 // 元素路径与真实阅读器逐一相同。这是唯一偏离真实阅读器的地方，报告里单列。
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-/** 锁定字体文件（conformance/fonts/files 下）与族名。 */
-const LOCKED = [
-  { family: 'FL Noto Serif', file: 'NotoSerif.ttf', weight: '100 900' },
-  { family: 'FL Noto Sans JP', file: 'NotoSansJP.ttf', weight: '100 900' },
-  { family: 'FL Noto Sans SC', file: 'NotoSansSC.ttf', weight: '100 900' },
-  { family: 'FL Noto Sans HK', file: 'NotoSansHK.ttf', weight: '100 900' },
-  { family: 'FL Noto Sans KR', file: 'NotoSansKR.ttf', weight: '100 900' },
-];
+// 字体与字重只登记在公共字体清单及其样式表。Ahem 仅用于 WPT。
+const registry = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
+/** @type {Record<string, string>} */
+const sheets = Object.fromEntries(
+  ['fonts.css', 'supplemental.css'].map((file) => [file, readFileSync(new URL('../../fonts/' + file, import.meta.url), 'utf8')]),
+);
+/**
+ * 宿主附加字体栈：以 supplemental.css 的 `--fl-font-supplemental` 为准（含 @font-face 写在 fonts.css 里的 emoji 族），
+ * 不按 fonts.json 的 stylesheet 字段筛，次序即回退次序。
+ * @type {string[]}
+ */
+export const supplementalFamilies = (() => {
+  const m = sheets['supplemental.css'].match(/--fl-font-supplemental\s*:\s*([^;}]+)/);
+  if (!m) throw new Error('supplemental.css 缺 --fl-font-supplemental');
+  return [...m[1].matchAll(/"([^"]+)"|'([^']+)'/g)].map((q) => q[1] ?? q[2]);
+})();
+// 两份样式表的 @font-face 都要读到：emoji 族在 fonts.css，数学 / 符号 / 遍黑体在 supplemental.css。
+const rules = Object.values(sheets).flatMap((css) =>
+  [...css.matchAll(/@font-face\s*\{[^}]+\}/gi)].map((m) => m[0]).filter((rule) => !rule.includes('FL Ahem')),
+);
 
 /** 锁定字体在解包目录里的子目录名。 */
 export const LOCK_DIR = '__fl_fonts';
@@ -32,6 +44,8 @@ export const LOCK_DIR = '__fl_fonts';
  */
 export function lockStack(language) {
   const tag = (language ?? '').toLowerCase();
+  if (tag.startsWith('ar')) return ['FL Noto Naskh Arabic', 'FL Noto Serif'];
+  if (tag.startsWith('th')) return ['FL Noto Sans Thai', 'FL Noto Serif'];
   if (tag.startsWith('ja')) return ['FL Noto Sans JP', 'FL Noto Serif'];
   if (tag.startsWith('ko')) return ['FL Noto Sans KR', 'FL Noto Sans JP', 'FL Noto Serif'];
   if (/^zh(-(hant|tw|hk|mo))/.test(tag)) return ['FL Noto Sans HK', 'FL Noto Serif'];
@@ -49,12 +63,12 @@ export function lockStack(language) {
 export function lockedFontFaces(fontsDir, extractDir, fromDir) {
   const dest = join(extractDir, LOCK_DIR);
   mkdirSync(dest, { recursive: true });
-  return LOCKED.map((f) => {
-    const target = join(dest, f.file);
-    if (!existsSync(target)) copyFileSync(join(fontsDir, f.file), target);
-    const url = relative(fromDir, target).split(sep).join('/');
-    return `@font-face { font-family: "${f.family}"; src: url("${url}"); font-weight: ${f.weight}; }`;
-  }).join('\n');
+  return rules.join('\n').replace(/url\("files\/([^"]+)"\)/g, (_, file) => {
+    if (!registry.some((f) => f.file === file)) throw new Error('锁定字体登记不完整');
+    const target = join(dest, file);
+    if (!existsSync(target)) copyFileSync(join(fontsDir, file), target);
+    return 'url("' + relative(fromDir, target).split(sep).join('/') + '")';
+  });
 }
 
 /**
@@ -233,25 +247,39 @@ export function dirOf(p) {
 }
 
 /**
- * fl-engine 能否加载这条 @font-face：与引擎同口径——只看 src 里第一个 url()，按样式表所在目录拼路径
- * （不做百分号解码），文件存在且是 TrueType / OpenType（含 TTC）才算能加载。
- * @param {string} block 整个 @font-face {…} 文本
+ * 诊断用预检。只在全部候选都明确不可用时去掉声明。
+ * 这里不解码字体，实际成败仍看引擎与参考端的原样渲染。
+ * @param {string} block
  * @param {string} cssDir
- * @returns {null | 'remote' | 'missing' | 'format'} null = 能加载（或引擎会跳过：src 里没有 url()，如只有 local()）
+ * @param {string} [bookRoot]
+ * @returns {null | 'remote' | 'missing' | 'format'}
  */
-export function engineFontFaceProblem(block, cssDir) {
-  const src = block.match(/src\s*:\s*([^;}]+)/i);
-  if (!src) return null;
-  const m = src[1].match(/url\(\s*(['"]?)([^'")]+)\1\s*\)/i);
-  if (!m) return null;
-  const href = m[2].trim();
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(href) && !/^file:\/\/\//i.test(href)) return 'remote';
-  if (/^data:/i.test(href)) return 'format';
-  const file = /^file:\/\/\//i.test(href) ? href.slice(8) : join(cssDir, href);
-  if (!existsSync(file)) return 'missing';
-  // sfnt 版本号：00010000（TrueType）、'OTTO'（CFF）、'true'（旧 Mac TrueType）、'ttcf'（字体集）。
-  const head = readFileSync(file).subarray(0, 4).toString('hex');
-  return ['00010000', '4f54544f', '74727565', '74746366'].includes(head) ? null : 'format';
+export function engineFontFaceProblem(block, cssDir, bookRoot = cssDir) {
+  let error = null;
+  for (const m of block.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)) {
+    const href = m[2].trim();
+    if (/^data:/i.test(href)) return null;
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) {
+      error = 'remote';
+      continue;
+    }
+    let file;
+    try {
+      file = resolve(cssDir, decodeURIComponent(href.split(/[?#]/)[0]));
+    } catch {
+      error = 'format';
+      continue;
+    }
+    const rel = relative(bookRoot, file);
+    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep) || !existsSync(file)) {
+      error = 'missing';
+      continue;
+    }
+    const head = readFileSync(file).subarray(0, 4).toString('hex');
+    if (['00010000', '4f54544f', '74727565', '74746366', '774f4646', '774f4632'].includes(head)) return null;
+    error = 'format';
+  }
+  return error;
 }
 
 /**
@@ -261,11 +289,11 @@ export function engineFontFaceProblem(block, cssDir) {
  * @param {string} cssDir
  * @returns {{ css: string, problems: Record<string, number> }}
  */
-export function stripEngineUnloadableFontFaces(css, cssDir) {
+export function stripEngineUnloadableFontFaces(css, cssDir, bookRoot = cssDir) {
   /** @type {Record<string, number>} */
   const problems = {};
   const out = css.replace(/@font-face\s*{[^}]*}/gi, (block) => {
-    const p = engineFontFaceProblem(block, cssDir);
+    const p = engineFontFaceProblem(block, cssDir, bookRoot);
     if (!p) return block;
     problems[p] = (problems[p] ?? 0) + 1;
     return '';
