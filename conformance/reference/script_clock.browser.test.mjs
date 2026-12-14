@@ -238,6 +238,23 @@ addEventListener('load', function () {
 var late = [];
 </script></body></html>`;
 
+// postMessage 的来源与预留：浏览器按调用时的 incumbent realm 定 event.source，包装层不能把来源改成目标窗口
+// 自己（子框架回信 e.source.postMessage 须回到主框架）。没有投递的发送（targetOrigin 不匹配被丢弃、序列化
+// 抛 DataCloneError）撤销预留，不拖住结算、不错位后面消息的序号：主框架的两个 0 ms 定时器夹着这些发送，
+// 投递的那条排在 t1、t2 之间，子框架的回信在回信那一刻取序号、排在 t2 之后。
+const MESSAGE_CASE = `<!DOCTYPE html><html><body><script>var log = [];
+addEventListener('message', function (e) { log.push('main:' + e.data + ':' + (e.source === frames[0])); });</script>
+<iframe srcdoc="<script>addEventListener('message', function (e) { parent.log.push('child:' + e.data + ':' + (e.source === parent)); e.source.postMessage('re-' + e.data, '*'); })</script>"></iframe>
+<script>
+addEventListener('load', function () {
+  setTimeout(function () { log.push('t1'); }, 0);
+  frames[0].postMessage('drop', 'https://example.invalid');
+  try { frames[0].postMessage(function () {}, '*'); } catch (e) { log.push('throw:' + e.name); }
+  frames[0].postMessage('m', '*');
+  setTimeout(function () { log.push('t2'); }, 0);
+});
+</script></body></html>`;
+
 for (const b of backends) {
   // 每个参考端各用一个目录，同一台机器上两个都跑时互不覆盖。
   const bdir = join(dir, b.name);
@@ -310,6 +327,13 @@ for (const b of backends) {
     const file = join(sub, 'frames.html');
     writeFileSync(file, FRAMES_CASE);
     const expected = 'b-src:0:true|load:a,b|b-timer:10|main-timer:20|dynamic-timer:25|b-late:30#late-src,late-load';
+    for (let i = 0; i < 3; i++) assert.equal(await b.runPage(file), expected, `第 ${i + 1} 次`);
+  });
+
+  test(`${b.name}：postMessage 的来源是调用方窗口，没有投递的发送撤销预留`, { skip: b.skip }, async () => {
+    const file = join(bdir, 'messages.html');
+    writeFileSync(file, MESSAGE_CASE);
+    const expected = 'throw:DataCloneError|t1|child:m:true|t2|main:re-m:true';
     for (let i = 0; i < 3; i++) assert.equal(await b.runPage(file), expected, `第 ${i + 1} 次`);
   });
 
