@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/opentype-features">
+<title>Synthesized small caps for a font without smcp</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-ahem); font-size: 20px; line-height: 1.5; }
+p { margin: 0 0 6px; }
+.serif { font-family: var(--fl-font-latin); font-size: 17px; }
+.small { font-variant-caps: small-caps; }
+.all { font-variant-caps: all-small-caps; }
+.petite { font-variant-caps: petite-caps; }
+.unicase { font-variant-caps: unicase; }
+.titling { font-variant-caps: titling-caps; }
+.no-synth { font-variant-caps: small-caps; font-synthesis-small-caps: none; }
+.synth-none { font-variant-caps: small-caps; font-synthesis: none; }
+.upper { text-transform: uppercase; }
+.spaced { letter-spacing: 3px; }
+</style>
+</head>
+<body>
+<p class="small">abCD efGH</p>
+<p class="all">abCD efGH</p>
+<p class="petite">abCD efGH</p>
+<p class="unicase">abCD efGH</p>
+<p class="titling">abCD efGH</p>
+<p class="no-synth">abCD efGH</p>
+<p class="synth-none">abCD efGH</p>
+<p class="small upper">abCD efGH</p>
+<p class="small spaced">abCD efGH</p>
+<p class="small">mix<span class="all">ed</span>Run<span class="unicase">Ab</span></p>
+<p class="small serif">Synthesized and native: Quiet ß straße éclair Ǆ.</p>
+<p class="small serif" style="width: 9em">Wrapping small caps keep their reduced advances across lines.</p>
+</body>
+</html>

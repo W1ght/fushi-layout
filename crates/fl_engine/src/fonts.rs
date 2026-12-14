@@ -217,6 +217,8 @@ pub struct FontRegistry {
     /// 已解码的字体文件，按路径共享。嵌套浏览上下文的每个子文档各有注册表，
     /// 引用同一份锁定字体时复用同一块内存，不重复读盘与解码。
     files: FontFiles,
+    /// `@font-feature-values` 按小写字族名登记的命名值。
+    feature_values: crate::font_features::FeatureValuesMap,
 }
 
 /// 同一次渲染（主文档与全部子文档）共用的字体文件缓存。
@@ -270,6 +272,8 @@ impl FontRegistry {
         Self {
             faces: BTreeMap::new(),
             files: self.files.clone(),
+            // `@font-feature-values` 与字体族一样按文档作用域，子文档从空表开始。
+            feature_values: Default::default(),
         }
     }
 
@@ -300,6 +304,16 @@ impl FontRegistry {
                 ranges: Vec::new(),
                 decompositions: Default::default(),
             });
+    }
+
+    /// 合并一条 `@font-feature-values` 规则。
+    pub(crate) fn add_feature_values(&mut self, prelude: &str, body: &str) {
+        crate::font_features::parse_feature_values_rule(prelude, body, &mut self.feature_values);
+    }
+
+    /// 当前登记的全部 `@font-feature-values`。
+    pub(crate) fn feature_values(&self) -> &crate::font_features::FeatureValuesMap {
+        &self.feature_values
     }
 
     /// 注册一个 @font-face 字体文件（TrueType / OpenType / WOFF / WOFF2）。

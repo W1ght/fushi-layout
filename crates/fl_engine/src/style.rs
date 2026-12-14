@@ -493,6 +493,8 @@ pub struct ComputedStyle {
     /// 合成斜体在字形局部坐标系中的切变系数。单独继承，避免把合成开关当作样式。
     pub(crate) font_skew: f64,
     pub(crate) synthesize_style: bool,
+    /// OpenType 特性相关的继承属性（font-variant-*、font-feature-settings 等）。
+    pub(crate) font_variant: crate::font_features::FontVariantStyle,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     font_size_adjust: Option<f64>,
     weight_axis: Option<u16>,
@@ -631,6 +633,7 @@ impl ComputedStyle {
             font_weight: 400,
             font_skew: 0.,
             synthesize_style: true,
+            font_variant: crate::font_features::FontVariantStyle::NORMAL,
             font_size_adjust: None,
             weight_axis: None,
             legacy_break_word: false,
@@ -763,6 +766,7 @@ impl ComputedStyle {
             font_weight: parent.font_weight,
             font_skew: parent.font_skew,
             synthesize_style: parent.synthesize_style,
+            font_variant: parent.font_variant.clone(),
             font_size_adjust: parent.font_size_adjust,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
@@ -1118,6 +1122,10 @@ impl StyleEngine {
                         self.counter_styles.push((Vec::new(), layer, rule));
                     }
                 }
+                continue;
+            }
+            if let Some(families) = strip_prefix_ci(header, "@font-feature-values") {
+                fonts.add_feature_values(families, body);
                 continue;
             }
             if let Some(layer_name) = strip_prefix_ci(header, "@layer") {
@@ -1928,6 +1936,7 @@ fn apply_declaration(
     let val = value.trim();
     table_style::apply(style, parent, key, val, ctx)
         || apply_display_declaration(style, parent, key, val)
+        || crate::font_features::apply(&mut style.font_variant, &parent.font_variant, key, val)
         || apply_writing_and_font_declaration(style, parent, key, val, ctx)
         || apply_text_declaration(style, parent, key, val, ctx)
         || gradient::apply(style, parent, key, val, ctx)
@@ -2153,8 +2162,6 @@ fn apply_writing_and_font_declaration(
                 style.unicode_bidi = v;
             }
         }
-        // 默认整形已经按字体表执行 kerning；不支持 none 时不可向 @supports 声称支持。
-        "font-kerning" if matches!(val.to_ascii_lowercase().as_str(), "normal" | "auto") => {}
         "font-family" => {
             if val.eq_ignore_ascii_case("inherit") {
                 style.font_family = parent.font_family.clone();
@@ -2185,20 +2192,26 @@ fn apply_writing_and_font_declaration(
         "font-synthesis" => {
             let lower = val.to_ascii_lowercase();
             let parts: Vec<_> = lower.split_ascii_whitespace().collect();
-            style.synthesize_style = match &parts[..] {
-                ["none"] => false,
-                ["inherit" | "unset"] => parent.synthesize_style,
-                ["initial"] => true,
+            // font-synthesis 简写同时设置 font-synthesis-small-caps。
+            let (synth_style, small_caps) = match &parts[..] {
+                ["none"] => (false, false),
+                ["inherit" | "unset"] => (
+                    parent.synthesize_style,
+                    parent.font_variant.synthesis_small_caps,
+                ),
+                ["initial"] => (true, true),
                 keys if !keys.is_empty()
                     && keys.iter().enumerate().all(|(i, k)| {
                         matches!(*k, "style" | "weight" | "small-caps" | "position")
                             && !keys[..i].contains(k)
                     }) =>
                 {
-                    keys.contains(&"style")
+                    (keys.contains(&"style"), keys.contains(&"small-caps"))
                 }
                 _ => return true,
             };
+            style.synthesize_style = synth_style;
+            style.font_variant.synthesis_small_caps = small_caps;
         }
         "font-weight" => {
             if val.eq_ignore_ascii_case("inherit") {

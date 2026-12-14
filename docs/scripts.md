@@ -6,11 +6,11 @@
 
 | 文字 id | 界面语言 | 关键特性 |
 |---|---|---|
-| `latin` | en de es fr id it nl pt-BR tr vi | 断行、连字符、越南语叠加声调、土耳其语大小写、两端对齐 |
+| `latin` | en de es fr id it nl pt-BR tr vi | 断行、连字符、越南语叠加声调、土耳其语大小写、两端对齐、OpenType 特性（连字 / 小型大写 / 数字样式） |
 | `cyrillic` | ru | 断行、连字符、组合符 |
 | `arabic` | ar | bidi、unicode-bidi 各取值、连写整形、元音符号、两端对齐、阿拉伯-印度数字 |
 | `thai` | th | 字典断词、上下元音与声调叠放 |
-| `japanese` | ja | 横排、竖排、text-orientation、sideways-rl / sideways-lr、ruby、竖排 ruby、禁则、标点挤压（含行首 / 行末）、纵中横、着重号、中西文自动间距、两端对齐字间扩展 |
+| `japanese` | ja | 横排、竖排、text-orientation、sideways-rl / sideways-lr、ruby、竖排 ruby、禁则、标点挤压（含行首 / 行末）、纵中横、着重号、东亚字形变体（font-variant-east-asian）、中西文自动间距、两端对齐字间扩展 |
 | `han-simplified` | zh-CN | 横排、竖排、ruby（拼音）、禁则、标点挤压（含行首 / 行末）、中西文自动间距、两端对齐字间扩展 |
 | `han-traditional` | zh-HK | 横排、竖排、标点居中、ruby（粤拼）、禁则、行首 / 行末挤压、中西文自动间距、两端对齐字间扩展 |
 | `hangul` | ko | 横排、竖排、keep-all、断行 |

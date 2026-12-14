@@ -43,6 +43,7 @@ features = [
   "text-wrap-balance",   # text-wrap: balance（Blink 打分断行 / 二分平衡宽度）
   "text-wrap-pretty",    # text-wrap: pretty（段末至多 4 行的打分断行）
   "max-inline-size",     # flex 项（主轴冻结 / 交叉轴）与 inline-block 的行内轴上限及内在尺寸贡献
+  "opentype-features",   # font-kerning / font-variant-* / font-feature-settings / 合成小型大写
 ]
 owners = []
 
@@ -98,6 +99,7 @@ features = [
   "line-edge-trim",      # text-spacing-trim 段首 / 折行行首 / 行末挤压（trim-start、space-first）
   "text-autospace",      # 表意文字与西文字母、数字之间的自动间距
   "text-align-justify",  # 两端对齐的字间扩展（text-justify）
+  "opentype-features",   # font-variant-east-asian、palt/vpal、竖排 vkrn / vert
 ]
 owners = []
 

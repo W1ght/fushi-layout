@@ -331,6 +331,8 @@ impl LayoutContext<'_> {
                 prev_char: None,
                 next_char: None,
                 extra_features: &[],
+                // 字体度量探测（Blink `SimpleFontData`）不带元素的字体特性。
+                font: crate::font_features::FontContext::normal(),
             },
         );
         run.total_advance as f32

@@ -416,6 +416,10 @@
       "pass": 0,
       "total": 6
     },
+    "japanese/opentype-features": {
+      "pass": 0,
+      "total": 6
+    },
     "japanese/orthogonal-max-inline-size": {
       "pass": 0,
       "total": 0
@@ -499,6 +503,10 @@
     "latin/max-inline-size": {
       "pass": 0,
       "total": 0
+    },
+    "latin/opentype-features": {
+      "pass": 0,
+      "total": 6
     },
     "latin/text-align-justify": {
       "pass": 6,
