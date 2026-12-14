@@ -123,6 +123,52 @@ fn stable_scrollbar_gutter_shrinks_the_content_box() {
     check(&b.children[4].children[0], [15., 200., 185., 10.]);
 }
 
+/// 竖排的行内轴是物理竖直方向，稳定槽在上下两侧（Blink `ComputeScrollbarsInternal` 的横向
+/// 滚动条一侧，`BorderScrollbarPadding` 从内容盒扣除）。期望值为 CfT 158（--hide-scrollbars）
+/// 实测：子元素相对容器边框盒的 [x, y, 宽, 高] 与容器边框盒的宽高。
+#[test]
+fn stable_scrollbar_gutter_in_vertical_writing_modes_takes_the_inline_ends() {
+    let b = body(concat!(
+        // vertical-lr RTL：行内起点在下，子元素贴住下侧槽之上。
+        "<div style='writing-mode:vertical-lr;direction:rtl;overflow:hidden;scrollbar-gutter:stable both-edges;height:120px'><div style='width:10px;height:50px'></div></div>",
+        // vertical-rl、指定内边距：槽在内边距与边框之间。
+        "<div style='writing-mode:vertical-rl;overflow:hidden;scrollbar-gutter:stable;height:200px;width:100px;border:5px solid;padding:3px 7px'><div style='width:10px;height:150px'></div></div>",
+        // 百分比高度以扣掉两侧槽的内容盒为基准。
+        "<div style='writing-mode:vertical-rl;overflow:hidden;scrollbar-gutter:stable both-edges;height:100px;width:50px'><div style='width:10px;height:50px'></div><div style='height:100%;width:10px'></div></div>",
+        // 正交流里 auto 高度的适应内容尺寸含槽。
+        "<div style='writing-mode:vertical-lr;overflow:hidden;scrollbar-gutter:stable both-edges;width:50px;border:2px solid'><div style='width:10px;height:50px'></div></div>",
+        // 弹性与网格容器同样扣槽。
+        "<div style='writing-mode:vertical-lr;display:flex;overflow:hidden;scrollbar-gutter:stable both-edges;width:50px;height:100px'><div style='width:10px;flex:1'></div></div>",
+        "<div style='writing-mode:vertical-lr;display:grid;overflow:hidden;scrollbar-gutter:stable;width:50px;height:100px'><div style='width:10px'></div></div>",
+        // min-height 约束含槽的尺寸，再扣槽。
+        "<div style='writing-mode:vertical-lr;overflow:hidden;scrollbar-gutter:stable;width:50px;height:100px;box-sizing:border-box;padding:5px;min-height:150px'><div style='width:10px;height:100%'></div></div>",
+    ));
+    let want: [([f64; 4], [f64; 2]); 7] = [
+        ([0., 55., 10., 50.], [10., 120.]),
+        ([102., 8., 10., 150.], [124., 216.]),
+        ([30., 15., 10., 70.], [50., 100.]),
+        ([2., 17., 10., 50.], [54., 84.]),
+        ([0., 15., 10., 70.], [50., 100.]),
+        ([0., 0., 10., 85.], [50., 100.]),
+        ([5., 5., 10., 125.], [50., 150.]),
+    ];
+    for (i, (child, size)) in want.into_iter().enumerate() {
+        let c = &b.children[i];
+        let k = c.children.last().unwrap();
+        assert_eq!(
+            [
+                k.rect.x - c.rect.x,
+                k.rect.y - c.rect.y,
+                k.rect.width,
+                k.rect.height
+            ],
+            child,
+            "第 {i} 个容器的子元素"
+        );
+        assert_eq!([c.rect.width, c.rect.height], size, "第 {i} 个容器");
+    }
+}
+
 #[test]
 fn absolute_containing_block_excludes_the_gutter() {
     let b = body("<div style='position:relative;overflow:auto;scrollbar-gutter:stable;width:200px;height:50px'><div style='position:absolute;right:0;top:0;width:20px;height:10px'></div></div>");

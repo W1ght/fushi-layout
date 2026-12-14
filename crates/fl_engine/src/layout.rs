@@ -3306,6 +3306,10 @@ impl<'a> LayoutContext<'a> {
 
     /// 竖排（`vertical-rl`）元素内容区的 `(min-content, max-content)` 行内尺寸（物理高度），
     /// 对应 CSS Sizing 3 §5 与 CSS Writing Modes 3 §7.3.1。
+    ///
+    /// 含自身行内轴两端（上下）的滚动条与稳定槽：Blink `ComputeMinMaxSizes` 的结果加上
+    /// `BorderScrollbarPadding`，调用方只再加边框与内边距；排版时
+    /// `layout_vertical_block_flow` 从给定尺寸里扣回。表格不计槽（见 table_layout.rs）。
     fn vertical_intrinsic_heights(&mut self, id: NodeId) -> (f64, f64) {
         let style = self.style(id).clone();
         if style.display == Display::None {
@@ -3314,12 +3318,28 @@ impl<'a> LayoutContext<'a> {
         if style.table.role == crate::style::TableRole::Table && style.writing_mode.is_vertical() {
             return self.table_vertical_intrinsic(id);
         }
+        let (min_c, max_c) = self.vertical_intrinsic_content_heights(id, &style);
+        let scrollbar = if style.writing_mode.is_vertical() {
+            let strut = self.scrollbar_strut(id, &style);
+            strut[0] + strut[2]
+        } else {
+            0.0
+        };
+        (min_c + scrollbar, max_c + scrollbar)
+    }
+
+    /// [`Self::vertical_intrinsic_heights`] 的内容部分（不含滚动条与槽）。
+    fn vertical_intrinsic_content_heights(
+        &mut self,
+        id: NodeId,
+        style: &ComputedStyle,
+    ) -> (f64, f64) {
         if style.grid.active {
-            return self.vertical_intrinsic_grid(id, &style);
+            return self.vertical_intrinsic_grid(id, style);
         }
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         if matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active {
-            return self.vertical_flex_intrinsic_heights(id, &style, &children);
+            return self.vertical_flex_intrinsic_heights(id, style, &children);
         }
         let has_block_child = children.iter().any(|&c| {
             matches!(self.dom.node(c).kind, NodeKind::Element { .. })
@@ -3606,10 +3626,19 @@ impl<'a> LayoutContext<'a> {
             .unwrap_or(containing_height - mt - mb - vp);
         self.prepare_size_keywords(id);
         let intrinsic_h = self.size_intrinsic.get(&id).copied();
+        // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间（物理
+        // 上、右、下、左）。竖排的行内轴是物理竖直方向，稳定槽落在上下两侧
+        // （`ComputeScrollbarsInternal` 的横向滚动条一侧），指定 / 拉伸 / 适应内容得到的尺寸
+        // 都含槽，经 min / max 约束后再扣掉，余下的才是排内容的行内尺寸；左右只有真实滚动条。
+        let scrollbar = self.scrollbar_strut(id, &style);
+        let scrollbar_inline = scrollbar[0] + scrollbar[2];
+        let scrollbar_block = scrollbar[1] + scrollbar[3];
         let avail_content_h =
-            self.clamp_content_height_with(preferred_h, &style, height_base, vp, intrinsic_h);
+            (self.clamp_content_height_with(preferred_h, &style, height_base, vp, intrinsic_h)
+                - scrollbar_inline)
+                .max(0.0);
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
-        let content_y = box_y + bt + pt;
+        let content_y = box_y + bt + pt + scrollbar[0];
 
         let has_right_barrier = is_bfc_root || pr > 0.0 || br > 0.0;
         let has_left_barrier = is_bfc_root || pl > 0.0 || bl > 0.0;
@@ -3654,7 +3683,9 @@ impl<'a> LayoutContext<'a> {
                 .unwrap_or(f64::INFINITY),
             )
         };
-        let constrain = |w: f64| w.min(max_w).max(min_w);
+        // 块尺寸的上下限按含滚动条的尺寸约束，内容宽度再扣掉左右的滚动条。
+        let constrain =
+            |w: f64| ((w + scrollbar_block).min(max_w).max(min_w) - scrollbar_block).max(0.0);
         let explicit_w = self
             .width_override
             .get(&id)
@@ -3670,7 +3701,7 @@ impl<'a> LayoutContext<'a> {
         // 供后代解析百分比：使用已扣除边框和内边距的确定尺寸，不把 auto 块轴当作确定值。
         let saved_width = explicit_w.and_then(|w| self.width_override.insert(id, w));
         let saved_height = self.height_override.insert(id, avail_content_h);
-        let content_x = origin_x + bl + pl;
+        let content_x = origin_x + bl + pl + scrollbar[3];
 
         // 本盒自身的竖排基线由行内排版或竖排弹性布局写入；块级子盒分支在查询时递归求取。
         self.vertical_baselines.remove(&id);
@@ -3770,8 +3801,9 @@ impl<'a> LayoutContext<'a> {
         if constrained_w != resolved_content_w && effective_wm != WritingMode::VerticalLr {
             self.shift_subtree_x(id, constrained_w - resolved_content_w);
         }
-        let border_height = snap_layout_unit(avail_content_h + bt + bb + pt + pb);
-        let border_width = snap_layout_unit(constrained_w + hp);
+        let border_height =
+            snap_layout_unit(avail_content_h + scrollbar_inline + bt + bb + pt + pb);
+        let border_width = snap_layout_unit(constrained_w + scrollbar_block + hp);
         let rect = Rect {
             x: snap_layout_unit(origin_x),
             y: snap_layout_unit(box_y),
@@ -3782,9 +3814,9 @@ impl<'a> LayoutContext<'a> {
         // 基线从内容块起点换算到边框盒块起点；块级子盒分支里匿名行写入的值不代表本盒。
         if is_vertical_flex || !has_block_child {
             let start_bp = if effective_wm == WritingMode::VerticalLr {
-                bl + pl
+                bl + pl + scrollbar[3]
             } else {
-                br + pr
+                br + pr + scrollbar[1]
             };
             if let Some(b) = self.vertical_baselines.get_mut(&id) {
                 b.0 += start_bp;

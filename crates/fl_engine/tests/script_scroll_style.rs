@@ -68,8 +68,7 @@ fn vertical_rl_container_maps_block_overflow_to_negative_scroll_left() {
 /// `OriginAdjustmentForScrollbars`），可见尺寸不扣槽（`ComputeScrollableSize`）。期望值为
 /// CfT 158（--hide-scrollbars）实测：没写过偏移时的 scrollLeft / scrollTop、写入 ±1e5 夹得的
 /// 最小 / 最大值、scrollWidth / scrollHeight。容器都是 overflow:hidden、border:5px。
-/// 竖排的稳定槽（上下两侧）不在这里：引擎排竖排内容时还没有扣掉上下的槽（CfT 158 里
-/// vertical-lr RTL、both-edges 的 50 高子元素在 y = 40，引擎在 55），区间会随之偏 15。
+/// 竖排的稳定槽（上下两侧）见 `vertical_stable_gutters_enter_the_scroll_origin`。
 #[test]
 fn stable_gutters_enter_the_scroll_origin() {
     let s = layout(
@@ -102,6 +101,42 @@ fn stable_gutters_enter_the_scroll_origin() {
             size,
             "第 {i} 个容器的 scrollWidth / scrollHeight"
         );
+    }
+}
+
+/// 竖排的稳定槽在上下两侧（行内轴两端），同样计入滚动原点：竖排 RTL 的 scrollTop 原点在下侧。
+/// 期望值为 CfT 158（--hide-scrollbars）实测，口径同上；另记子元素相对容器边框盒的 y。
+#[test]
+fn vertical_stable_gutters_enter_the_scroll_origin() {
+    let s = layout(
+        "<!doctype html><html><head></head><body style='margin:0'>\
+         <div style='writing-mode:vertical-lr;direction:rtl;overflow:hidden;scrollbar-gutter:stable;height:200px;border:5px solid'><div style='width:10px;height:190px'></div></div>\
+         <div style='writing-mode:vertical-lr;direction:rtl;overflow:hidden;scrollbar-gutter:stable;height:200px;border:5px solid'><div style='width:10px;height:250px'></div></div>\
+         <div style='writing-mode:vertical-lr;direction:rtl;overflow:hidden;scrollbar-gutter:stable both-edges;height:200px;border:5px solid'><div style='width:10px;height:250px'></div></div>\
+         <div style='writing-mode:vertical-lr;direction:ltr;overflow:hidden;scrollbar-gutter:stable both-edges;height:200px;border:5px solid'><div style='width:10px;height:250px'></div></div>\
+         <div style='writing-mode:vertical-rl;overflow:hidden;scrollbar-gutter:stable;height:200px;width:100px;border:5px solid;padding:3px 7px'><div style='width:10px;height:250px'></div></div>\
+         </body></html>",
+    );
+    let c = |i: usize| &s.elements[&format!("1/{i}")];
+    // (初始偏移, 区间, 可滚动溢出尺寸, 子元素相对容器的 y)
+    type Expect = ([f64; 2], [[f64; 2]; 2], [f64; 2], f64);
+    let want: [Expect; 5] = [
+        ([0., -5.], [[0., 0.], [-5., -5.]], [10., 190.], 5.),
+        ([0., -15.], [[0., 0.], [-65., -15.]], [10., 250.], -45.),
+        ([0., -30.], [[0., 0.], [-80., -30.]], [10., 250.], -30.),
+        ([0., 0.], [[0., 0.], [0., 50.]], [10., 250.], 20.),
+        ([0., 0.], [[0., 0.], [0., 50.]], [114., 256.], 8.),
+    ];
+    for (i, (offset, range, size, y)) in want.into_iter().enumerate() {
+        assert_eq!(c(i).scroll_offset, offset, "第 {i} 个容器的偏移");
+        assert_eq!(c(i).scroll_range, range, "第 {i} 个容器的区间");
+        assert_eq!(
+            c(i).scroll_size,
+            size,
+            "第 {i} 个容器的 scrollWidth / scrollHeight"
+        );
+        let child = &s.elements[&format!("1/{i}/0")];
+        assert_eq!(child.border_box.y - c(i).border_box.y, y, "第 {i} 个子元素");
     }
 }
 
