@@ -1,0 +1,258 @@
+# rquickjs-sys 内置副本的补丁说明
+
+本目录是 crates.io 上 `rquickjs-sys 0.11.0` 的内置副本，经仓库根 `Cargo.toml` 的 `[patch.crates-io]` 替换上游包。
+
+- 来源：`rquickjs-sys-0.11.0.crate`（sha256 `27344601ef27460e82d6a4e1ecb9e7e99f518122095f3c51296da8e9be2b9d83`，即原 `Cargo.lock` 记录的 checksum），对应上游仓库 <https://github.com/DelSkayn/rquickjs> commit `c99675e50201d74554d0f667094f800e1287001b` 的 `sys/` 目录；内置的 QuickJS-ng 为 0.11.0。
+- 与发布包的差异：删去 QuickJS-ng 的网站文档 `quickjs/docs/`（不参与构建）；删去 cargo 解包标记 `.cargo-ok`；补上 rquickjs 仓库的 `LICENSE`（MIT，Mees Delzenne，发布包里没有）；Windows 目标的预生成绑定入库时换行按仓库 `.gitattributes` 归一为 LF（内容不变）；以及下面列出的源码补丁。
+- 许可证：rquickjs-sys 为 MIT（`LICENSE`）；QuickJS-ng 为 MIT（`quickjs/LICENSE`，版权归 Fabrice Bellard、Charlie Gordon、Ben Noordhuis、Saúl Ibarra Corretgé 等，各源文件头部的版权声明原样保留）。
+- 构建：与上游相同，用 `cc` 编译 C 源码、使用 `src/bindings/` 下的预生成绑定，不需要 bindgen / libclang。补丁不改 `quickjs.h`、不改任何结构体布局，预生成绑定继续有效。
+- 补丁里的 C 注释用英文，并以 `fushi-layout patch (PATCHES.md Pn)` 开头，便于 `grep` 定位和整理成上游（quickjs-ng）补丁。
+
+升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
+
+## P0 `build.rs`：源文件变化时重新构建
+
+上游 `build.rs` 输出了一批 `cargo:rerun-if-env-changed`；一旦有任何 `rerun-if-*` 指令，cargo 就不再「包内任意文件变化即重跑构建脚本」，于是改了 `quickjs/*.c` 也不会重新编译（已有构建缓存的机器上补丁会悄悄不生效）。补丁在复制源文件的循环里为每个参与构建的 `quickjs/` 源文件和头文件、`quickjs.bind.h`、`build.rs` 输出 `cargo:rerun-if-changed`。不涉及任何平台分支。
+
+## P1 `quickjs/quickjs.c`：BigInt 运算按代价扣中断计数
+
+**问题**：QuickJS 的 `js_poll_interrupts()` 只在函数调用、循环回跳处把 `ctx->interrupt_counter` 减 1，减到 0（`JS_INTERRUPT_COUNTER_INIT` = 10000）才调用中断回调。BigInt 运算全是教科书算法：乘、除 / 取模、十进制（以及任何非 2 的幂进制）`toString` 与十进制字符串转 BigInt 都是 O(n²)，幂是若干次乘法。原上限 1M 位下，单次乘法约 0.1～0.2 s、`toString` 约 0.6 s，`for(;;) y = x*x` 这种每轮只做一次大运算的循环要 1 万轮（数十分钟）才询问一次中断：宿主墙钟到期后只能丢弃工作线程，线程在后台继续占满一个 CPU 核。
+
+**修改**（均在 `quickjs.c`）：
+
+1. 在 `js_poll_interrupts()` 之后新增：
+   - `JS_BIGINT_OPS_PER_TICK`（64）：64 次 limb（32 位字）运算折算为一个轮询点。按本机实测，一个 limb 运算约 0.7～4.5 ns（乘加约 0.7 ns，`toString` 里的硬件除法约 4.5 ns），一个轮询点对应的普通 JS 工作大致同量级。
+   - `js_bigint_charge_slow()`：把运算次数折算成轮询点从 `ctx->interrupt_counter` 扣掉；扣到 ≤ 0 时调用 `__js_poll_interrupts()`（与普通轮询点完全相同：计数器复位为 1 万、调用中断回调，回调返回真则抛出既有的不可捕获 `InternalError: interrupted`）。
+   - `js_bigint_charge()`：一次性计费（不足 64 次的忽略）。
+   - `JSBigIntMeter` / `js_bigint_meter()`：长循环内累计，每满 `JS_BIGINT_CHARGE_CHUNK`（4096）次 limb 运算结算一次。
+2. 计费点：
+   - `js_bigint_new()`：按结果长度计 O(len)。加减、位运算、移位、取反、取负、`asUintN` 等线性运算都要分配结果，因此都被覆盖。
+   - `js_mp_mul_basecase()`：增加 `ctx` 参数并返回 `int`；外层按行分块，每块约 4096 次 limb 运算计费一次（内层循环保持原样，实测与原版同速；最初逐行调用 `js_bigint_meter` 的写法在 MSVC 下慢约 30%）。调用方 `js_bigint_mul()` 被中断时释放结果并返回 `NULL`。
+   - `js_mp_divnorm()`：增加 `ctx` 参数并返回 `int`；每求一个商位计 `nb` 次。调用方 `js_bigint_divrem()` 被中断时释放 `q`、`r`、`tabb` 并返回 `NULL`。
+   - `js_bigint_from_string()` 十进制分支：每吸收 9 位数字计当前长度次；被中断时释放结果并返回 `NULL`。
+   - `js_bigint_to_string1()` 非 2 的幂进制分支：每次 `js_mp_div1` 计当前长度次；被中断时释放临时 BigInt 与缓冲区并返回 `JS_EXCEPTION`。
+   - `js_bigint_pow()`：由内部的乘法计费；同时修正原有的内存泄漏——中间乘法失败时没有释放 `r`（以前只在内存耗尽时出现，加入中断后会经常走到）。
+3. 结果：任意两次调用中断回调之间的 BigInt 工作量不超过约 `10000 × 64` = 64 万次 limb 运算再加一个计费块（≤ 4096 + 一行 / 一次 div1，单行不超过 `JS_BIGINT_MAX_SIZE` = 2048 个 limb），与操作数大小无关。本机 release 实测：墙钟到期后 ≤ 2 ms 内由引擎内中断返回（理论上界按最慢的除法路径约 3 ms）。
+4. 与执行步预算的关系：计数器扣满 1 万点仍然恰好调用一次中断回调，所以宿主「一次回调 = 1 万执行步」的口径不变，BigInt 计算同样消耗执行步预算（1 执行步 ≈ 64 次 limb 运算）。
+
+被中断的路径都返回 QuickJS 现有的错误值（`NULL` / `JS_EXCEPTION`），调用方原本就要处理这些返回（内存耗尽、`RangeError`），没有新增错误类型。
+
+## P2 `quickjs/quickjs.c`：BigInt 上限 1M 位 → 64K 位
+
+`JS_BIGINT_MAX_SIZE` 由 `(1024 * 1024) / JS_LIMB_BITS` 改为 `(64 * 1024) / JS_LIMB_BITS`（2048 个 limb）。超出时沿用 QuickJS 现有的 `RangeError`（`BigInt is too large to allocate` / `BigInt is too large`），可被脚本捕获。
+
+本机（Windows x64，MSVC /O2，release）实测该上限下单次运算耗时（每项 50 次取平均）：
+
+| 运算 | 操作数 | 单次耗时 |
+|---|---|---:|
+| 十进制 `toString()` | 65000 位 | 9.7 ms（最慢） |
+| `toString(7)` | 65000 位 | 9.3 ms |
+| 十进制字符串转 BigInt | 19400 位数字 | 1.6 ms |
+| 乘法 | 32767 位 × 32767 位 | 0.73 ms |
+| 除法 / 取模 | 65000 位 ÷ 32500 位 | 0.75 ms |
+| `3n ** 41000n` | 结果约 65000 位 | 1.2 ms |
+| 加法 / 移位 | 65000 位 | < 0.01 ms |
+
+说明：
+
+- 上限检查发生在 `js_bigint_new()`，内部临时缓冲也受它约束，所以各运算的实际可用范围略有差异：除法的被除数最多约 2046 个 limb（临时缓冲为 `na + 2`）；十进制字符串转 BigInt 先按 `位数 × 27 / 8` 高估位数，最多约 19400 位数字（真实值虽不超过 64K 位，更长的串也会报 `RangeError`）；`js_bigint_extend()` 用 `realloc` 扩一个 limb，不经过检查，结果最多比上限多 1 个 limb。这些都是上游已有的行为，只是上限变小后更容易碰到。
+- 乘法的积也受上限约束：两个 33K 位以上的数相乘会抛 `RangeError`。
+
+## P3 `quickjs/quickjs.c`：比较运算里字符串转 BigInt 的异常不再被吞掉
+
+`js_relational_slow()`（`<` `<=` `>` `>=`）和 `js_eq_slow()`（`==` `!=`）比较 BigInt 与字符串时调用 `JS_StringToBigInt()`。上游把它的任何非 BigInt 返回值都当作「不是合法的 BigInt 字符串」并返回 `false`，包括 `JS_EXCEPTION`：异常被留在上下文里（悬空），运算却返回成功。加入 P1 后这会让 `for (;;) s < 1n`（`s` 是长数字串）无法中断：每次中断都被吞掉，循环继续，下一次中断又被吞掉。补丁在 4 处调用后先检查 `JS_IsException()`，释放另一个操作数并走函数原有的 `exception` 出口。
+
+行为变化：超长数字串与 BigInt 比较（如 `'9'.repeat(20000) < 1n`）由「返回 `false` 并留下悬空异常」改为抛出 `RangeError`。
+
+## P4 `quickjs/quickjs.c`：`JS_ExecutePendingJob` 出错时返回自有的上下文引用（补偿 rquickjs-core 0.11）
+
+**问题**：`JS_ExecutePendingJob(rt, &pctx)` 在任何返回值下都把执行任务的上下文写进 `*pctx`，**不加引用**（借出）。rquickjs-core 0.11.0 的 `Runtime::execute_pending_job()`（`src/runtime/base.rs:181-191`）在任务出错时用 `Context::from_raw` 把它包成拥有引用的 `Context` 放进 `JobException`，`JobException` 被 drop 时 `JS_FreeContext`，于是每个失败的任务都多释放一次上下文引用。fl_script 的 `run_jobs` 每次都会 drop 这个 `JobException`：一次任务被中断（Promise 回调里死循环）或几次 `queueMicrotask` 回调抛错之后，上下文引用计数被减到 0 以下，进程以 `Assertion failed: p->ref_count > 0`（`quickjs.c` 的 `JS_FreeContext`）中止，或者在发布构建里释放后继续使用。这是 rquickjs-core 0.11 的所有权缺陷，0.14.0 已在 Rust 侧修复（`base.rs:219-224` 先 `JS_DupContext` 再 `from_raw`）。本仓锁定 0.11（MSRV）且禁用 `unsafe`，只能在 C 侧补偿。
+
+**修改**：只在出错返回（`ret < 0`）时 `*pctx = JS_DupContext(ctx)`，成功与队列为空的路径不变。已核对 rquickjs-core 0.11.0 对 `JS_ExecutePendingJob` 的全部调用：`RawRuntime::execute_pending_job()`（`src/runtime/raw.rs:209-221`）只在出错时把指针交给上面的 `from_raw`，成功时不使用；`Ctx::execute_pending_job()`（`src/context/ctx.rs:395-399`）完全不读 `*pctx`——它在出错时会因此泄漏一个上下文引用，fl_script 不调用它；`futures` 特性下的异步运行时（`src/runtime/async.rs`、`src/context/async/future.rs`）同样走 `from_raw`，fl_script 未启用该特性。
+
+**升级注意**：升级到 rquickjs-core ≥ 0.14 后必须删除本补丁，否则每个失败任务泄漏一个上下文引用（运行时释放时可能触发上下文链表非空的断言）。
+
+## P5 `quickjs/quickjs.c`：与输入长度成正比的原生操作按代价扣中断计数
+
+**问题**（与 P1 同类）：下列原生操作的耗时与输入长度成正比，却各只算一个轮询点（或一个都不算），每轮只做一次的循环要 1 万轮才询问一次中断。对抗复审在本机 release 下的实测（单次耗时 / 最坏中断间隔 = 单次 × 1 万）：`+s`、`parseFloat(s)`（3000 万位）约 130～200 ms / 20～33 分钟；`s < 1n`、`BigInt(s)`（3000 万位，`RangeError` 之前的 `JS_ToCStringLen` 与解析）约 70～108 ms / 12～18 分钟；`new RegExp('a'.repeat(1e6))` 20～28 ms / 3～5 分钟；`a + 'x'`（1500 万）3.5～9 ms / 35～92 s；`new Uint8Array(16 MiB)` 复制 4～10 ms / 40～100 s；`o[s + 'z']`（2000 万字符的新属性键）约 22～30 ms / 4～5 分钟；`a === b` / `a < b`（1500 万）1.6～2.6 ms / 16～26 s；`eval` / `Function` 编译 400 万字节源码约 0.7 s / 近 2 小时；`Reflect.ownKeys`（100 万个键）约 75 ms / 12 分钟；BigInt 2 的幂进制 `toString` 0.16 ms / 1.6 s。
+
+**机制**：大多数这类函数不能失败，或者调用方不期望在那里收到中断（例如 `js_string_compare` 返回 `int`、`js_strict_eq2` 返回 `bool`，被排序、`Map` 查找等大量路径调用；`JS_ToCStringLen2` 是公共 API，rquickjs 在 Rust 侧遇到 `NULL` 只报 `Error::Unknown`）。所以 P5 以**延后计费**为主：`js_charge_deferred(ctx, bytes)` 只把代价从 `ctx->interrupt_counter` 扣掉（下限钳在 `-2^30`，不会回绕），不调用中断回调、不引入新的失败点；计数器已 ≤ 0 时，下一个普通轮询点（函数调用、循环回跳、P5 新增的词法单元）立即调用中断回调。于是两次询问之间的间隔不超过「一次这样的操作」加约 1 万个轮询点的普通工作。单位是「memcpy 级工作的字节数」，`JS_CHARGE_BYTES_PER_TICK`（64）字节折算 1 个轮询点；更慢的逐字符工作乘权重（`JS_CHARGE_W_*`）。只有本身可失败、且循环里没有轮询点的地方用**即时计费** `js_charge_eager()`（与 P1 的 `js_bigint_charge_slow()` 相同：扣到 ≤ 0 就调用 `__js_poll_interrupts()`，被中断时走函数原有的失败出口）。
+
+**计费点**：
+
+| 位置 | 计费 | 方式 |
+|---|---|---|
+| `JS_ToCStringLen2()` | 字符串字节数（扫描非 ASCII / UTF-8 转换） | 延后 |
+| `JS_ConcatString1()`、`JS_ConcatString()` 原地追加分支 | 复制的字节数（模板字符串、`+` 拼接、`String#concat` 都走这里） | 延后 |
+| `js_relational_slow()` 的字符串分支、`js_strict_eq2()` 的字符串分支（`==` 也经它） | 较短一方的字节数（两个指针相同、或 `===` 长度不同时不计） | 延后 |
+| 数组默认排序比较 `js_array_cmp_generic` 的字符串比较 | 较短一方的长度 | 延后 |
+| `JS_NewAtomStr()` | 不是现成 atom 的字符串：长度 × 8（哈希与比较）；已是 atom 的字符串不计，避免重复访问同一个长键时虚耗执行步 | 延后 |
+| `js_atof()`（`+s`、`Number()`、`parseFloat` / `parseInt`、字符串转 BigInt、词法分析里的数字字面量） | 消耗的字符数 × 32 | 延后 |
+| `js_compile_regexp()` | 正则源码字节数 × 256（`lre_compile` 没有轮询钩子，编译完成后计费） | 延后 |
+| `js_bigint_to_string1()` 的 2 的幂进制分支 | 输出位数 × 4 | 延后 |
+| `JS_GetOwnPropertyNamesInternal()`（`Object.keys`、`Reflect.ownKeys`、`for…in` 等） | 属性数 × 64 | 延后 |
+| `js_typed_array_constructor_ta()` 同类型 `memcpy` | 字节数 | 延后 |
+| `js_typed_array_constructor_ta()` 异类型逐元素复制、`js_typed_array_constructor_obj()` 类数组逐元素复制 | 每 4096 个元素计 4096 × 64 | 即时（失败走原有 `goto fail`） |
+| `next_token()` | 每个词法单元调用一次 `js_poll_interrupts()`，即词法单元成为普通轮询点；`eval` / `Function` / `<script>` 编译巨大源码时也会定期询问。解析器原本就把 `next_token()` 返回 -1 当作异常传播 | 轮询点 |
+
+字符串转 BigInt 在 `JS_ToCStringLen` / `strlen` 之前的部分由前两项覆盖（`JS_ToCStringLen2` 计转换，`js_atof` 计数字串复制），超长数字串比较（`'9'.repeat(30000) < 1n`）的 `RangeError` 路径同样被计费。
+
+**取舍**：
+
+- 延后计费不缩短单次操作本身：一次操作内部没有询问点，中断延迟的下限就是这一次操作的耗时。默认 64 MiB JS 堆下最慢的单次操作是约 3000 万位数字串的 `+s` / `parseFloat`（约 130～170 ms）；需要更长的字符串时同时受堆上限约束。
+- 没有在 `js_string_memcmp()` / `js_string_eq()` / `js_string_compare()` 本身计费（它们没有 `ctx`，调用点很多），只在上面列出的、有 `ctx` 的调用方计费；`Array#indexOf`、`Map` 查找等内部循环里的字符串比较不计费，那些 C 循环由 fl_script 垫片在调用前检查（`dom_shim.js`「C 内建长循环防护」）。
+- `JSON.parse`（`json_next_token`）没有改成轮询点；它由垫片在调用前检查，单次耗时受堆上限约束。
+- 计费也消耗 fl_script 的执行步预算：1 执行步约等于 64 字节的复制 / 比较工作。默认 2 亿步约合 12.8 GB 的字符串工作，正常脚本远远用不到。
+- 开销：计费点只是一次长度比较（短于 64 字节的输入直接跳过）；词法单元轮询是一次计数器自减。release 微基准（短字符串拼接 / 比较 / 属性键 / `parseFloat` / `+x` / 小段 `eval` / `new RegExp` / `indexOf`，三轮交错取中位数）前后差在 ±5.5% 以内、正负都有，属于测量噪声。
+
+本机 release 实测（`for (;;) { try { 操作 } catch (e) {} }`，墙钟 1.5 s，每项 3 次取最大值）：全部由引擎内中断返回（修复前除模板字符串与已有 atom 的 `o[s]` 外全部由宿主丢弃线程兜底），墙钟到期后的超时量最大为 `+s`（3000 万位）167 ms、`s < 1n` 74 ms、`BigInt(s)` 87 ms、`new Uint8Array(…)` 60 ms、`parseFloat` 49 ms、`Reflect.ownKeys` 48 ms、`new RegExp` 21 ms、`eval` 18 ms、`o[s + 'z']` 11 ms，其余 ≤ 6 ms；工作线程在应答后约 1～55 ms 内退出。
+
+**词法单元轮询点的失败出口**：`next_token` 在 `free_token(s, &s->token)` 之后询问中断；被中断时必须像函数原有的 `fail:` 出口一样把 `s->token.val` 置为 `TOK_ERROR` 再返回，否则上层（`__JS_EvalInternal` 的 `fail:`、`js_parse_seek_token`）会把已释放的字符串 / 正则 / 模板 / 标识符词法单元再释放一次。回归用例在 `linear_native_operations_are_interrupted_in_engine` 里（eval 含这些词法单元的源码直到超时）。
+
+## P6 `quickjs/quickjs.c`：没有轮询点的原生循环按块即时计费，补齐绕过 P5 的复制路径
+
+**问题**（与 P1 / P5 同类，17d0b9c 上就有）：下列原生操作在 C 循环里逐字符 / 逐元素工作，循环内没有轮询点，整个调用只算一个轮询点（`JS_CallInternal` 入口），每轮只做一次的循环要 1 万轮才询问一次中断。对抗复审实测（release、64 MiB 堆、墙钟 1 s、`for (;;) { try { 操作 } catch (e) {} }`；单次 / 最坏间隔 = 单次 × 1 万；修复前全部要宿主丢弃线程，drop 后线程 8 s 仍未退出或退出很慢）：
+
+| 操作 | 单次 | × 1 万 | 原因 |
+|---|---|---|---|
+| `encodeURIComponent` / `encodeURI`（1000 万字符） | 44～126 ms | 7～21 分钟 | `js_global_encodeURI` 逐字符循环 |
+| `decodeURIComponent` / `decodeURI`（1000 万字符） | 49～184 ms | 8～31 分钟 | `js_global_decodeURI` 逐字符循环 |
+| `escape` / `unescape`（1000 万字符） | 49～526 ms | 8～88 分钟 | `js_global_escape` / `js_global_unescape` |
+| `RegExp.escape`（1000 万字符） | 66～72 ms | 11～12 分钟 | `js_regexp_escape` |
+| `re.source`（400 万个 `/`） | 34～181 ms | 6～30 分钟 | `js_regexp_get_source` 的转义循环 |
+| `s.replace(/x/g, '')` / `replaceAll(/x/g, '')`（400 万） | 0.49～1.16 s | 单次即超过墙钟 | `JS_RegExpDelete` 快路径每个匹配调一次 `lre_exec`，`lre_exec` 每次调用都把自己的中断计数复位为 1 万，短匹配永远数不到 0；外层循环没有轮询点 |
+| `String.raw({raw: {length: 2 ** 40}})` | 永不返回 | — | 拼接循环没有轮询点；`string_buffer_concat_value_free` 的返回值没检查，缓冲区内存耗尽后继续空转到 2^40（上游缺陷） |
+| `String.raw({raw: {length: 1e8}})` / `{raw: new Uint8Array(8e6)}` | 1.1～8.6 s | — | 同上（逐元素取值 + 转字符串 + 拼接） |
+| `[...a]`（2^20 元素快数组） | 48～58 ms | 8～10 分钟 | `js_append_enumerate` 快数组分支 |
+| `Symbol(1000 万字符)` | 2.3～5.6 ms | 23～56 s | `JS_NewSymbolInternal` 直接调 `__JS_NewAtom`：描述串已是 atom 时整串复制一份，绕过了 P5 在 `JS_NewAtomStr` 的计费 |
+| `Math.max.apply(null, 65535 个参数)` | 0.4～3.1 ms | 4～31 s | `build_arg_list` 复制参数表，被调用的 C 函数再遍历一遍参数 |
+| `f.toString()`（1 MB 源码） | 0.17～0.3 ms | 1.7～3 s | `JS_NewStringLen` 扫描 UTF-8 并复制源码 |
+| `t.set({length: 3e7})` | 1.3～2.4 s | — | `js_typed_array_set_internal` 逐元素循环；垫片在调用前检查，但单次就超过墙钟 |
+
+**机制**：沿用 P5 的两种计费，按函数能否失败选择：
+
+- 循环所在的函数本来就有失败出口（返回 `JS_EXCEPTION` / -1）的，用**即时计费**：每 `JS_CHARGE_CHUNK`（4096）次迭代调用一次 `js_charge_eager(ctx, 4096 × weight)`，扣到 ≤ 0 就调用中断回调，被中断时走函数原有的失败出口（释放 `StringBuffer` / 临时值后返回异常）。于是这些循环内部也有询问点，单次调用再长，中断延迟也只有「一块」的工作量（4096 次迭代，微秒级），与输入长度无关。`escape` / `unescape` / `RegExp.escape` / `re.source` 原本没有失败出口，补上了与原有清理一致的出口（`JS_FreeValue` 输入串、`string_buffer_free`、返回 `JS_EXCEPTION`）。
+  - 逐字符转写的紧循环（每字符几纳秒）**拆成按块的两层循环**：外层每块结算一次，内层是原来的循环体（只把上界换成块尾 `chunk_end`，缩进加一层），内层不增加任何指令。最初在循环体里加「计数 + 比较」的写法在 MSVC release 下让 `encodeURIComponent` / `decodeURIComponent` / `escape` 的长输入吞吐慢了 11～27%（代码布局变化，不是比较本身的代价），改成两层循环后回到噪声范围。
+  - 逐元素的循环（每次迭代本来就有属性读写，几十纳秒）用 `js_charge_chunk()`：循环里只比较一次「位置 ≥ 本地阈值」，到阈值时调用不内联的 `js_charge_chunk()` 结算并返回下一个阈值（被中断返回 -1）。
+- 不能失败、或调用方不期望失败的地方用**延后计费** `js_charge_deferred()`（不引入新的失败点，下一个普通轮询点询问）。
+
+新增权重 `JS_CHARGE_W_CHAR`（16，逐字符转写，介于 P5 的哈希 8 与数字解析 32 之间）与块长 `JS_CHARGE_CHUNK`（4096）。
+
+**计费点**：
+
+| 位置 | 计费 | 方式 |
+|---|---|---|
+| `js_global_encodeURI()`、`js_global_decodeURI()`、`js_global_escape()`、`js_global_unescape()`、`js_regexp_escape()`、`js_regexp_get_source()` | 每 4096 个输入字符计 4096 × 16（两层循环，外层结算） | 即时（`goto fail` / 新增的同等清理出口） |
+| `JS_RegExpDelete()` | 每个匹配计「本次 `lre_exec` 扫过的字节数 + 64」（回溯步数由 P7 计入） | 即时（`goto fail`） |
+| `js_string_raw()` | 每 4096 个元素计 4096 × 64；**并检查 `string_buffer_concat_value_free()` 的返回值**，失败（内存耗尽 / 转字符串异常）走 `goto exception` | 即时 |
+| `js_append_enumerate()` 快数组分支（`[...a]`、`f(...a)`、`new C(...a)`） | 每 4096 个元素计 4096 × 64 | 即时（`goto exception`，与原有失败一样关闭迭代器） |
+| `js_typed_array_set_internal()` 逐元素分支 | 每 4096 个元素计 4096 × 64 | 即时（`goto fail`） |
+| `JS_NewSymbolInternal()`（`Symbol()`、`Symbol.for()`、私有符号） | 描述串字节数 | 延后 |
+| ~~`build_arg_list()`~~ | P6 最初在这里按参数个数 × 64 计费；P7 改为在 `JS_CallInternal()` 入口对所有调用按 `argc` 计费（覆盖 `apply`、字面量多参数调用、绑定函数），这里的计费删去 | — |
+| `JS_NewStringLen()`（`Function#toString`、宿主传入的字符串等） | UTF-8 字节数 × 2（扫描 + 复制 / 解码） | 延后 |
+| `js_array_cmp_generic()`（P5 已有） | 改为按**字节**计：较短一方长度左移「任一方为宽字符」位（P5 按字符计，宽字符串少算一半） | 延后 |
+
+**取舍**：
+
+- 短输入（≤ 4096 次迭代）从不进入计费分支：两层循环的外层只走一次且第一块不结算；逐元素循环的阈值比较始终为假。`JS_RegExpDelete` 每个匹配一次 `js_charge_eager()`（一次除法 + 比较），相对一次 `lre_exec` 可忽略。
+- 被中断时这些函数的部分结果直接丢弃（与内存耗尽时一样），不会留下半成品：`JS_RegExpDelete` 被中断时 `lastIndex` 可能停在中间某个匹配之前的值——与原有 `goto fail`（例如 `JS_SetProperty` 失败）一致，中断不可捕获，会话随即作废，这个值不可观察。
+- `JS_NewStringLen` 是公共 API，rquickjs 把 Rust 字符串传进 JS 时也经过它；延后计费不改变返回值、不引入失败，只让宿主大量传入长字符串时更早询问一次中断、多消耗执行步（1 步 ≈ 32 字节 UTF-8）。
+- 参数个数的计费见 P7（`JS_CallInternal()` 入口）。
+
+**修复后实测**见下（本机 release，64 MiB 堆，墙钟 1.5 s 的 `for (;;)` 循环，每项 3 次取最大）：
+
+全部由引擎内中断返回，墙钟到期后的超时量：`[...a]`（2^20）≤ 5.5 ms、`String.raw`（三种）≤ 2.5 ms、`encodeURIComponent`（200 万个 `\u4e00`）≤ 2.2 ms、`Symbol(s)` ≤ 1.5 ms、`decodeURI` ≤ 1.3 ms，其余（URI 编解码、`escape` / `unescape`、`RegExp.escape`、`re.source`、`replace` / `replaceAll`、`apply`、`f.toString()`、`t.set({length: 3e7})`）≤ 1 ms；drop 后工作线程 0.5～4.4 ms 内退出。复审端到端（墙钟 1 s、默认配置）18 项修复前除 `replaceAll`（垫片检查，1119 ms 才中断）外全部要宿主丢弃线程（1.2 s），其中 13 项 drop 后 8 s 仍未退出；修复后全部在 1000～1005 ms 由引擎内中断、5 ms 内退出。
+
+微基准（各路径的短输入，前后交错 3 轮取中位数）：18 项（URI 编解码、`escape`、`RegExp.escape`、`re.source`、`replace(/x/g, '')`、`String.raw` 模板、`[...a]`、`apply`、`f.toString()`、`Symbol()`、`t.set(数组)`、展开调用，以及 P5 的短字符串拼接 / 比较 / 属性键 / `parseFloat` / `eval`）前后差在 −6.3%～+4.9%，正负都有，属于噪声。长输入吞吐（100 万字符 / 2^18～2^20 元素）：逐字符转写在 ±20% 之间摆动且方向不稳定（不同构建 / 机器上 `encodeURIComponent` 从慢 25% 到快 23% 都测到过，`decodeURIComponent` 慢 0～15%），属于 MSVC 代码布局噪声——内层循环体没变；逐元素循环 ±3%。
+
+## P7 `quickjs/libregexp.{c,h}`、`quickjs/cutils.{c,h}`、`quickjs/quickjs.c`：正则步数跨调用累计、直线代码与参数个数计费、复制方法 / 类型化数组排序 / JSON 分块询问
+
+**问题**（P6 复审，17d0b9c 上就有；release、64 MiB 堆、墙钟 1 s、`for (;;) { try { 操作 } catch (e) {} }`）：
+
+| 操作 | 修复前 | 原因 |
+|---|---|---|
+| `t.replace(/(?:(a\|a)+c)?a*b/g, '')` / `replace(re, 'x')` / `t.match(re)`（`t` 为 2 万段 `'a'×10 + 'b'`） | 单次 1.5 s，宿主丢弃 | `lre_exec()` 每次调用都把自己的中断计数复位为 1 万（`libregexp.c` 的 `lre_exec`），每个匹配回溯不到 1 万步就永不询问；一次全局替换 / 匹配里有上万次匹配。`split(re)`、JS 循环里的 `re.exec` / `re.test` 也因此晚 40～113 ms 才中断 |
+| `a.toReversed()` / `a.with(0, 2)` / `a.toSpliced(0, 1)`（2^20 元素） | 单次 4.5 ms，宿主丢弃，drop 后 8 s 仍空转 | 复制循环没有轮询点；垫片的注释以为「每次分配先撞堆上限」，但循环调用时旧数组被回收，撞不上 |
+| `Object.getOwnPropertyDescriptors(3e5 元素数组)` | 单次 169 ms，宿主丢弃 | 逐属性建描述符对象的循环没有轮询点；P5 在 `JS_GetOwnPropertyNamesInternal()` 只按形状属性数计费，没算快数组元素 |
+| 函数体 1e5 条 `x = x + 1;` | 单次 1.8 ms，宿主丢弃，drop 后 8 s 仍空转 | 直线代码没有回跳，整个调用只在入口算一个轮询点 |
+| 3 万个属性的对象字面量 | 单次 1.4 ms，宿主丢弃，drop 后 5.3 s 才退出 | 同上 |
+| `Math.max(1, 1, …)`（3 万 / 6 万个字面量参数） | 单次 0.2～0.4 ms，宿主丢弃 | 同上，且被调用的 C 函数再遍历一遍参数；P6 只给 `apply` 的 `build_arg_list` 计了费 |
+| `Uint8Array(4e7).sort()` | 单次 1.03 s | `rqsort()` 没有轮询点、也无法中途停止；垫片只在调用前检查 |
+| `Float64Array(4e6).sort()` / `JSON.stringify(3e6 个 1.5)` | 单次 174 / 563 ms | 同上；`js_json_to_str()` 的数组 / 对象循环没有轮询点 |
+| `[...a]` 快路径被中断 | 不可捕获的中断之后仍调用用户挂在 `%ArrayIteratorPrototype%.return` 上的代码 | P6 的即时计费走 `goto exception`，那里无条件 `JS_IteratorClose()`；解释器自己遇到不可捕获错误时跳过 close |
+
+**改动**：
+
+| 位置 | 计费 / 改动 | 方式 |
+|---|---|---|
+| `lre_exec()`（`libregexp.c`）+ 新回调 `lre_charge_steps()`（`libregexp.h` 声明，`quickjs.c` 实现） | 返回前把「上次 `lre_check_timeout()` 之后执行的步数」报给宿主，1 步 = 1 个轮询点，从 `ctx->interrupt_counter` 扣减。已经调用过 `lre_check_timeout()` 的部分不重复计（那部分已经询问过、扣过执行步）。一次覆盖 `exec` / `test` / `match` / `matchAll` / `replace` / `split` / `search` 与 P6 的 `JS_RegExpDelete()` 快路径（后者每个匹配本来就即时结算，现在包含回溯步数） | 延后（`JS_RegExpDelete` 里即时） |
+| `JS_CallInternal()` 入口 | `argc ≥ 64` 时按 `argc × 16` 计费（参数复制，以及 `Math.max` 等原生被调用者遍历参数）：覆盖字面量多参数调用、`apply` / `Reflect.apply`、展开调用、绑定函数；P6 在 `build_arg_list()` 的计费随之删去。~~`Reflect.construct`~~：原生构造器不经过这里，P8 在构造入口补上 | 延后 |
+| `JS_CallInternal()`，字节码函数 | 字节码长度 ≥ 4096 字节的函数在入口按字节码长度计费（1 字节 = memcpy 1 字节的工作，64 字节 1 个轮询点）。这是「不经过回跳能执行的字节码」的上界，覆盖巨大的函数体、对象 / 数组字面量、字面量参数；`eval` / `<script>` 的顶层代码同样经过这里。小于 4096 字节的函数（几乎所有普通函数）不受影响 | 延后 |
+| `js_array_toReversed()`、`js_array_with()`、`js_array_toSpliced()` | 长度 × 64 | 延后 |
+| `JS_GetOwnPropertyNamesInternal()`（P5 的计费点） | 改为「形状属性数 + 返回的键数」× 64，键数包含快数组元素与字符串对象的下标 | 延后 |
+| `js_object_getOwnPropertyDescriptors()` | 每 4096 个属性计 4096 × 64（`js_charge_chunk()`） | 即时（`goto exception`） |
+| `js_json_to_str()` | `JSONStringifyContext` 新增计数，所有层级合计每 4096 个值计 4096 × 64 | 即时（`goto exception`） |
+| `js_typed_array_sort()` 无比较器分支 | 8 / 16 位整数数组改用计数排序（结果相同：相等的整数不可区分），按 4096 个元素分块即时结算（P8 修正：写回阶段原先按非空桶计费、且不论长度都分配并扫描 65536 个桶，见 P8）；其余类型改调 `cutils.c` 新增的 `rqsort_progress()`：每弹出一个待排区间就把「约 2 × 区间长度」次比较累计起来，满 65536 才回调一次（`js_TA_sort_progress()` 按权重 16 即时结算），回调返回非零就停止排序（数组停在部分有序状态），随后返回异常；堆排序兜底路径每步回调。`rqsort()` 本身改为调用 `rqsort_progress(…, NULL)`，其他调用者行为不变 | 即时 |
+| `js_append_enumerate()` 的 `exception:` 出口 | 当前异常是不可捕获错误时不调用 `JS_IteratorClose()`，与解释器一致 | — |
+
+**取舍**：
+
+- 正则步数按 1 步 = 1 个轮询点折算，与 `lre_check_timeout()` 本来的节奏（每 1 万步询问一次）一致；执行步预算的消耗也与此一致。
+- 字节码长度计费是上界：有分支跳过的代码也算进去，只多消耗执行步。阈值 4096 字节让普通函数不付任何代价（只多一次比较）；4096 字节以上的函数每次调用至少计 64 个轮询点。
+- 参数个数计费的阈值 64：普通调用只多一次比较。
+- 类型化数组排序被中断时数组处于部分排序状态；中断不可捕获、会话随即作废，不可观察。
+- `[...a]` 跳过 close 的改动没有回归测试：不可捕获的中断之后会话作废，JS 堆里的副作用不可观察，原生桥在墙钟到期后也拒绝调用；它只缩短中断后多跑的那一小段用户代码（至多约 1 万个轮询点）。
+
+**修复后实测**：本机 release（64 MiB 堆、墙钟 1.5 s 的 `for (;;)` 循环、每项 3 次）全部由引擎内中断返回，墙钟到期后的超时量：`Object.getOwnPropertyDescriptors(3e5)` ≤ 42 ms、`re.exec`（`'a'×12 + 'b'`）一次 41 ms（其余两次 ≤ 0.4 ms）、`toReversed` / `with` / `toSpliced`（2^20）≤ 17 ms、`JSON.stringify(3e6)` ≤ 7 ms、直线代码三种 / 绑定函数 3 万参数 ≤ 6 ms、`Uint8Array(4e7).sort()` / `Float64Array(4e6).sort()` ≤ 8 ms、`replace` / `match` / `split` ≤ 3.3 ms；drop 后线程 ≤ 41 ms 退出（JSON 释放大字符串最慢）。复审端到端（墙钟 1 s、默认配置）44 项全部在 1171 ms 内由引擎内中断或执行步预算耗尽返回，0 项需要宿主丢弃（修复前 11 项宿主丢弃，其中 5 项 drop 后 8 s 仍在空转）；超过 1050 ms 的只剩垫片调用前检查的字符串方法（`split` / `repeat` / `toLowerCase` 等单次 0.1～0.27 s，未列入本次范围）。
+
+**开销**（release，相对 P6，前后交错 3 轮取中位数）：普通调用（`f(i++, 1)`、方法调用、`fib(20)`、`Math.max(5 个参数)`）、短正则 `exec` / `replace` / `match`、小对象 `JSON.stringify`、64 元素 `toReversed`、`getOwnPropertyDescriptors`、64 元素类型化数组排序、1e4 条语句的长函数、`[...[1, 2, 3, i]]` 前后差在 −10%～+4%，属于噪声；`Math.max.apply(null, 100 个参数)` 一轮 +14%、重测 5 轮 +1.4%。`Uint8Array` / `Int16Array`（1e6）排序改为计数排序后快 96%～98%。32 / 64 位类型化数组排序（1e6）：本机 CPU 频率在两档之间跳，7 轮配对中位数 `Int32Array`（已排序）+5%、`Float64Array`（随机）+10%，单轮在 −24%～+27% 之间摆动，没有测出稳定的开销（`rqsort_progress` 只在出栈时做一次加法与比较，内层分区循环与原版相同）。
+
+## P8 `quickjs/quickjs.c`、`quickjs/libregexp.{c,h}`、`quickjs/cutils.{c,h}`：中断间隔 1 万 → 1000，构造器参数、长循环体 / 生成器恢复、原型链、正则编译、错误栈计费，修正 P7 的计数排序
+
+**问题**（P7 复审；release、64 MiB 堆、墙钟 1 s、`for (;;) { try { 操作 } catch (e) {} }`，修复前均为 P7 状态）：
+
+| 操作 | 修复前 | 原因 |
+|---|---|---|
+| `for (k < 4000) { new Int16Array(64) 倒序; sort() }`、`for (k < 1e5) Uint8Array(16).sort()` | 170 ms / 38 ms 耗尽默认 2 亿步预算（P6 30 ms 正常完成）；`Int16Array(64)` 排序慢约 30 倍 | P7 的计数排序写回阶段按「非空桶」即时计费（每桶 4096 × 16 字节 ≈ 1024 个轮询点），且不论长度都分配并扫描 256 KiB / 65536 个桶 |
+| `Uint8Array(4e7).sort()` 循环 | 691 ms 耗尽预算（计费偏重） | 同上，计数阶段按比较权重 16 计 |
+| `Reflect.construct(Array, {length: 65535})`、`Reflect.construct(Boolean, …)`、`new Boolean(...a)` | 单次 4.8 ms，宿主丢弃，drop 后 8 s 仍在跑（P6 1001 ms 引擎内中断） | P7 删掉 `build_arg_list()` 的计费后，原生构造器走 `JS_CallConstructorInternal()` → `call_func`，不经过 `JS_CallInternal()` 入口的参数计费 |
+| `eval('for(;;){' + 'x=x+1;'×1e5 + '}')`、函数内 `for (;;) { 1e5 条 }`、async 函数体 1e5 条、生成器两次 `yield` 之间 1e5 条、`g().next()` 一次跑 1e5 条 | 每次回跳 / 恢复间约 1.8 ms，宿主丢弃，部分 drop 后 8 s 不退出（P6 同样） | P7 只在函数入口按字节码长度计一次；循环回跳只算 1 个轮询点；生成器 / async 函数的恢复走 `JS_CallInternal()` 的 `JS_CALL_FLAG_GENERATOR` 分支，绕过入口计费 |
+| 1e5 层原型链上取不存在的属性（`o.zz`）、`'zz' in o`、`o instanceof Date` | 单次 3.4 ms，宿主丢弃，drop 后 8 s 仍在跑 | `JS_GetPropertyInternal()` / `JS_HasProperty()` / `JS_OrdinaryIsInstanceOf()` 沿原型链逐层查找，没有轮询点 |
+| 逐个 `Object.setPrototypeOf(n, o)` / `{__proto__: o}` 建 1e5 层链 | 建链本身平方级，P6 超过 20 s 宿主丢弃 | `JS_SetPrototypeInternal()` 的环检查每次走完整条链 |
+| `new RegExp('[' + 2 万个不相邻字符 + ']')`、`new RegExp('[\\p{L}]'.repeat(2e4), 'iu')` | 单次 777 ms / 1.39 s，编译期不可中断，宿主丢弃 | 字符类逐个并入区间（`libregexp.c` `re_parse_char_class()` 里的 `cr_union_interval()`，每次 O(集合大小)）是平方级；`\p{L}` 加 `i` 的大小写折叠单个字符类就要几十微秒。P5 只在编译后按模式长度计一次 |
+| `Error.stackTraceLimit = 64` 时 64 层大函数里每次 `null.x` | 单次 12.5 ms，宿主丢弃 | `build_backtrace()` 对每个栈帧调用 `find_line_num()`，线性扫描该函数的行号表（`pc2line`），不计费 |
+
+**按类缓解：中断间隔 1 万 → 1000**。上游每 `JS_INTERRUPT_COUNTER_INIT` = 10000 个轮询点才调用一次中断回调，所有「每个轮询点做 O(n) 工作而没有单独计费」的路径都被放大 1 万倍——P5～P8 逐条补的都是这一类。fl_script 的回调（`Guard::on_interrupt_poll`）只做几次 `Cell` 读写和一次读时钟，把 `JS_INTERRUPT_COUNTER_INIT` 与 libregexp 的 `INTERRUPT_COUNTER_INIT` 一起降到 1000（fl_script 的 `STEPS_PER_INTERRUPT_POLL` 同步改为 1000，「一次回调 = 间隔个执行步」的口径不变），残留路径的最坏间隔整体缩小 10 倍，与按路径计费并存。实测（P7 + 只改间隔，墙钟 1 s 的 `for (;;)`）：函数内 `for (;;) { 1e5 条 }` 从宿主丢弃、drop 后 4.7 s 才退出变为引擎内中断、超时 81 ms（间隔 100 时 11 ms）；1e5 层原型链 `o.zz` 仍要宿主丢弃（间隔 1000 时 drop 后 1.6 s 退出，100 时 0.18 s）；正则编译是单次操作，间隔改不了。间隔 100 时普通代码开销同样在噪声内，但正则回溯每 100 步回调一次会明显变慢，而两边的间隔必须一致才能让执行步预算对正则与普通代码口径相同，所以取 1000。
+
+**改动**：
+
+| 位置 | 计费 / 改动 | 方式 |
+|---|---|---|
+| `JS_INTERRUPT_COUNTER_INIT`（`quickjs.c`）、`INTERRUPT_COUNTER_INIT`（`libregexp.c`） | 10000 → 1000（见上） | — |
+| `js_TA_counting_sort()`、`js_typed_array_sort()` | 计数排序只用于长度 ≥ 256（8 位）/ ≥ 16384（16 位，桶数的 1/4）的数组，更短的走 `rqsort_progress()`；8 位的 256 个计数器放在栈上。计数阶段每元素 4 字节（`JS_CHARGE_W_COUNT`）、写回阶段按**写出的元素数**每元素 1 字节（`JS_CHARGE_W_FILL`），都每 4096 个元素即时结算；桶扫描只计一次（桶数字节） | 即时 |
+| `rqsort_progress()`（`cutils.c`） | 排序结束时把不足 65536 的余数也回调一次，许多小排序同样计费（每个区间按约 2 × 长度次比较计，权重 16） | 即时 |
+| `JS_CallConstructorInternal()` | 非字节码构造器在调用 `call_func` 前按 `argc ≥ 64` 时 `argc × 16` 计费（字节码构造器在 `JS_CallInternal()` 入口计，不重复）。阈值改用单独的常量 `JS_CHARGE_BIG_ARGC`（原先复用 `JS_CHARGE_BYTES_PER_TICK`，两处都改） | 延后 |
+| 解释器 `OP_goto` / `OP_goto16` / `OP_if_true` / `OP_if_false` | 被执行的跳转偏移 ≤ −4096 字节（`JS_CHARGE_BIG_FUNCTION`）时按偏移字节数计费：循环体的长度是两次回跳之间直线执行的上界。`OP_goto8` / `if_*8` 的偏移不可能这么大；普通循环只多一次比较 | 延后 |
+| `JS_CallInternal()` 的 `JS_CALL_FLAG_GENERATOR` 分支 | 生成器 / async 函数每次恢复时，字节码 ≥ 4096 字节的按长度计费（与入口相同） | 延后 |
+| `JS_GetPropertyInternal()`、`JS_HasProperty()`、`JS_SetPropertyInternal2()`、`JS_OrdinaryIsInstanceOf()`、`JS_SetPrototypeInternal()` 的环检查 | 一次查找里超过 32 层（`JS_CHARGE_PROTO_FREE`）之后每层计 1 个轮询点（宏 `js_charge_proto_hop()`：一个局部计数器自增 + 比较；计数器已到下限 `-2^30` 时不再减）。普通对象的原型链远短于 32 层，不付代价 | 延后 |
+| `find_line_num()` | 按行号表长度 × 4 字节计费（上界：实际在找到 pc 处停止） | 延后 |
+| `re_parse_char_class()`、`re_emit_range()`（`libregexp.c`）+ 新回调 `lre_compile_charge()`（`libregexp.h` 声明，`quickjs.c` 实现） | 每并入一个字符类原子 / 区间，按当前集合的端点数计费；大小写折叠后按端点数 × 16；输出每个字符类（含类外的 `\p{…}`）按端点数。回调即时结算（每点 4 字节，`JS_CHARGE_W_RANGE`），被中断时编译以 "interrupted" 失败，`js_compile_regexp()` 看到已有挂起的（不可捕获）异常就直接返回，不再改抛 `SyntaxError` | 即时 |
+
+**取舍**：
+
+- 间隔降到 1000 后，单次计费超过一个间隔的只按一个间隔（1000 步）扣预算，原先是 1 万步；执行步预算对重型原生操作的折算因此更宽松，墙钟仍是主约束。以前各节里「1 万个轮询点」的说法指上游间隔，现在都是 1000。
+- 回跳计费按偏移字节数，循环体里有分支跳过的代码也算进去，只多消耗执行步。
+- 原型链前 32 层不计费：1e5 层链上的一次查找仍有约 0.03 ms 的部分不计，可忽略。
+- `find_line_num()` 计整张表是上界；错误栈只在抛错时构建，普通代码不受影响。
+- 正则编译被中断时，`new RegExp` 抛的是不可捕获的中断（会话随即作废），不是 `SyntaxError`。
+- 回归测试里排序、调用计费、构造器、长循环与原型链几类（含 P7 的 `typed_array_sort_and_json_are_interrupted_in_engine`、`straight_line_code_is_interrupted_in_engine`）只接受墙钟超时：若计费折算偏重，默认预算会先于 1 s 墙钟耗尽，测试据此失败，不再被「墙钟或预算都算通过」掩盖。
+
+**修复后实测**：本机 release（64 MiB 堆、墙钟 1.5 s 的 `for (;;)` 循环、每项 3 次，执行步预算不限）全部由引擎内中断返回，墙钟到期后的超时量：`errT64`（64 层大函数里循环抛错）27～45 ms、1e5 层原型链 `o.zz` / `in` / `instanceof` ≤ 9 ms（drop 后释放整条链 31～47 ms 才退出）、`eval` 顶层长循环 ≤ 5.5 ms、`Reflect.construct(Array, …)` ≤ 4.6 ms、`new RegExp('[\\p{L}]'×2e4, 'iu')` ≤ 3 ms、函数内长循环 / async / 生成器两种 ≤ 2 ms、`Reflect.construct(Boolean, …)` / `new Boolean(...a)` / 字符类 2 万字符 / `Uint8Array(4e7).sort()` ≤ 0.7 ms（`Float64Array(4e6).sort()` 一次 0.2 ms）；其余 drop 后 ≤ 3.4 ms 退出。复审端到端（墙钟 1 s、默认配置）`cases.txt` / `ctor.txt` / `more.txt` / `proto.txt` 39 项（不含复审自身 setup 报错的 `protoChain` / `protoIn`）全部由墙钟在引擎内中断（1000～1075 ms，修复前 16 项宿主丢弃，其中 3 项 drop 后 8 s 仍在跑），`taSortU8` 不再先耗尽预算；`protoSet1e5` / `protoLit1e5` 的建链脚本本身是平方级，现在在 setup 阶段就被墙钟中断（P6 超过 20 s 宿主丢弃）。复审的 `once.txt`（默认预算、20 s 墙钟）7 项结果与耗时和 P6 相同（`i16small4000` 31.5 ms、`u8small1e5` 259 ms，P7 分别 170 / 38 ms 耗尽预算）。
+
+**开销**（release，相对 P7，交错 7 轮取中位数）：`f(i++, 1)`、方法调用、`fib(25)`、`for` / `while` 1e6 次空循环、DOM 建节点 + `querySelectorAll`、`getElementById` + 类选择器、`map` / `filter`、全局正则 `match`、64 元素 `Int32Array` 排序、8 层原型链取属性、`instanceof`、短正则编译、抛错取 `stack`、生成器 `next()` 前后差在 −5%～+2.9%，属于噪声；`Int16Array(64)` 排序快 98%（P7 的 65536 个桶）、`Uint8Array(16)` 快 15%。单看间隔（P7 上只把间隔改成 1000 / 100，交错 9 轮）：同一组普通代码 −3.1%～+4.6% / −2.4%～+2.6%，同样在噪声内。
+
+## 未处理（上游已有，与本补丁无关）
+
+- `BigInt.asUintN(bits, x)` 对负数 `x` 返回错误结果（例如 `BigInt.asUintN(64, -1n)` 得 `-1n`，应为 `18446744073709551615n`）：短 BigInt 的快速路径和长 BigInt 的 `bits >= len * 32` 分支都直接返回原值。补丁前后行为一致。
+- `js_parse_skip_parens_token()`（向前扫描括号以区分箭头函数 / 解构赋值）在 `next_token()` 失败时直接 `break`，不传播异常（上游 `XXX: should clear the exception` 注释）。P5 让 `next_token()` 成为轮询点后，这里被中断时中断异常会暂时留在 `current_exception`，随后的解析错误可能用一个可捕获的 `SyntaxError` 覆盖它。对 fl_script 不构成泄漏：中断回调一旦触发就保持触发（`Guard::tripped`），下一次询问（至多约 1 万个轮询点之后，P5 / P6 的计费会更早）再次抛出不可捕获的中断。没有改动，以免改变上游的解析回退语义。
+- P5 的 `js_strict_eq2()` / `js_relational_slow()` 字符串分支按较短一方的全长计费，是上界（实际在第一个不同字符处就停止）；只影响执行步预算的消耗速度，不影响正确性与中断延迟。

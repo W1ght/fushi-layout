@@ -17,5 +17,6 @@ pub mod dom;
 mod interrupt;
 pub mod runtime;
 pub mod selector;
+mod steps;
 
 pub use runtime::{HostAction, ScriptConfig, ScriptReport, ScriptSession};

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>兄弟块之间注解空白的借用边界</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-japanese); }
+div { margin: 0; }
+rt { font-size: 100%; }
+/* 上边框隔断祖先外边距，每组只测前一兄弟留下的空白。 */
+.w { border-top: 1px solid; border-right: 1px solid; margin-bottom: 4px; }
+.v { writing-mode: vertical-rl; height: 220px; }
+.fr { display: flow-root; }
+</style>
+</head>
+<body>
+<!-- 竖排：独立格式化上下文不借用前一兄弟列侧的空白。 -->
+<div class="w v"><div>火をともす道具。</div><div class="fr">庭の<ruby>灯籠<rt>とう</rt></ruby></div></div>
+<!-- 显式高度在行盒之后留下的内容区余量可借用；内容溢出时余量抵扣末行空白。 -->
+<div class="w"><div style="height:40px">火をともす道具。</div><div>庭の<ruby>灯籠<rt>とう</rt></ruby></div></div>
+<div class="w"><div style="height:10px">火をともす道具。</div><div>庭の<ruby>灯籠<rt>とう</rt></ruby></div></div>
+<div class="w"><div style="min-height:36px;padding-bottom:4px">火をともす道具。</div><div>庭の<ruby>灯籠<rt>とう</rt></ruby></div></div>
+<!-- 竖排显式宽度同理。 -->
+<div class="w v"><div style="width:40px">火をともす道具。</div><div>庭の<ruby>灯籠<rt>とう</rt></ruby></div></div>
+<!-- 前面已有兄弟的匿名块没有自己的内边距：父盒起始内边距不再借给它。 -->
+<div class="w" style="padding-top:20px"><div>火をともす道具。</div>庭の<ruby>灯籠<rt>とう</rt></ruby></div>
+</body>
+</html>

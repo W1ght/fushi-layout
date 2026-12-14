@@ -2,7 +2,7 @@
 
 **A native HTML/CSS layout engine in Rust, built for text in every script, and checked against real browsers automatically.**
 
-It takes HTML and CSS and lays them out: line breaking, shaping, bidi, vertical writing, ruby. It does not paint. The output is a display list of positioned glyph runs and rectangles, and the host app draws it with its own renderer, so it can show rich text without embedding a WebView. This repository ships no painter.
+It takes HTML and CSS and lays them out: line breaking, shaping, bidi, vertical writing, ruby. Hosts can draw the positioned glyphs and rectangles in the display list with their own renderer. The command-line tool also includes CPU renderers for pixel comparisons.
 
 ## Why
 
@@ -19,11 +19,11 @@ This engine is for content you control: reader pages, dictionary entries, lyrics
 
 - **Every major script.** The first tier is Latin, Cyrillic, Arabic, Thai, Japanese, Simplified Chinese, Traditional Chinese and Korean. Eighteen more follow, including Hebrew, Devanagari, Bengali, Tamil, Khmer, Myanmar, Mongolian and Tibetan.
 - **East Asian typography done properly.** This covers `writing-mode: vertical-rl`, ruby, line-breaking rules (kinsoku), punctuation compression and tate-chū-yoko.
-- **Real-world dictionary content.** Entries from MDX/MDD, Yomitan, DSL and StarDict dictionaries must render correctly, including their CSS. Scripts that MDX entries ship with, jQuery among them, run on an embedded JS engine with a DOM subset.
+- **Real-world dictionary content.** Entries from MDX/MDD, Yomitan, DSL and StarDict dictionaries must render correctly, including their CSS. The offline harness runs trusted MDX test scripts, including jQuery, with an embedded JS engine and a DOM subset. Keep scripting disabled for imported content.
 
 ## How correctness is measured
 
-Correctness is not judged by eye. Every test page is rendered by reference browsers (headless Chromium, with WebKit as a second opinion) and by this engine, and the results are compared automatically. Each page runs across a matrix of viewport size, pixel density, font size, line height, writing mode and theme.
+Correctness is not judged by eye. Every test page is rendered by reference browsers (headless Chromium, with WebKit as a second opinion) and by this engine, and the results are compared automatically. Each page runs across a matrix of viewport size, pixel density, font size, line height, writing mode, theme and UI scale.
 
 | Layer | What is compared | Pass condition |
 |---|---|---|
@@ -35,7 +35,7 @@ Fonts are pinned and hash-checked. A test that falls back to a system font fails
 
 ## Status
 
-**Early prototype.** The pipeline runs end to end: HTML5 parsing (html5ever), style cascade with custom properties, ICU4X segmentation, bidi, HarfBuzz-style shaping (rustybuzz), block and inline layout, ruby, vertical text orientation and hyphenation. It currently passes 216 of the 282 checks tracked in [conformance/ratchet.json](conformance/ratchet.json). The display list only covers rects, borders, glyph runs and text decorations so far, and the layout code still builds the conformance dump (`fl_tree`) itself instead of producing it as a separate export. The script engine for dictionary JS is still in progress. The open issues list what comes next.
+HTML parsing, style, shaping, layout and CPU painting run end to end. The [versioned display frame](docs/display.md) and the `fl-tree/1` conformance export share a layout pass. The offline dictionary harness can run scripts in [fl_script](crates/fl_script/README.md). See [engine verification](crates/fl_engine/README.md) for the full matrix, optional Windows renderer and remaining limitations. [WPT diagnostic runs](conformance/corpus/wpt/isolate_reftests.md) are reported separately.
 
 ## Quick start
 
@@ -69,8 +69,8 @@ MPL-2.0. See [LICENSE](LICENSE). The test fonts are under OFL-1.1; they are down
 
 ## 中文简介
 
-用 Rust 写的原生 HTML/CSS 排版引擎，目标是覆盖所有主要文字，包括竖排、注音和词典条目，并且全自动地与真实浏览器对照验证。引擎原型已能端到端跑通，对照通过 216 / 282 项检查。欢迎认领文字或特性，中英文 issue / PR 都可以。
+用 Rust 写的原生 HTML/CSS 排版引擎，目标是覆盖所有主要文字，包括竖排、注音和词典条目，并且全自动地与真实浏览器对照验证。引擎已接入七维布局、绘制和 WPT 对照，宿主切换仍需通过所有验收项。欢迎认领文字或特性，中英文 issue / PR 都可以。
 
 ---
 
-Built first for [Fushi](https://github.com/hajisensai/Fushi), an immersion language-learning suite, where it replaces the WebViews used for reading and dictionary lookup.
+Built first for [Fushi](https://github.com/hajisensai/Fushi), an immersion language-learning suite, with the goal of replacing the WebViews used for reading and dictionary lookup once conformance is verified.

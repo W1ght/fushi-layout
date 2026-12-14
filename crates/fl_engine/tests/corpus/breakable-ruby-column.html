@@ -2,16 +2,34 @@
 <html lang="zh-HK">
 <head>
 <meta charset="utf-8">
-<title>多字 Ruby 柱同步断行、单空格均分与上置注音行间溢出</title>
+<title>多字 Ruby 柱按 Blink HandleRuby 在基文与注音内同步断行、整块判定与单空格均分</title>
 <link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
 <style>
 body { margin: 8px; font-family: var(--fl-font-han-traditional); }
 .p1 { width: 15em; }
 .p2 { width: 12em; }
+.narrow { width: 6em; }
+.nowrap { width: 8em; }
+.nowrap span { white-space: nowrap; }
 </style>
 </head>
 <body>
+<!-- 行末放不下：基文与注音按剩余宽度占整列的比例分别截断，前半列排入本行后结束本行。 -->
 <p class="p1">常見詞彙：<ruby>唔該<rt>m4 goi1</rt></ruby>、測試<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>。</p>
 <p class="p2">港島夜景：<ruby>唔該<rt>m4 goi1</rt></ruby>。</p>
+<!-- 整块（基文不超过 4 个字形且注音不超过 8 个字形）不拆，整列移到下一行；超过则可拆。 -->
+<p class="narrow">港島夜景之：<ruby>唔該<rt>m4 goi1</rt></ruby>。</p>
+<p class="narrow">港島：<ruby>維多利亞<rt>wai4 do1 lei6 aa3</rt></ruby>好</p>
+<p class="narrow">港島：<ruby>維多利亞<rt>wai4 do1 lei6</rt></ruby>好</p>
+<!-- 整列放得下、其后不可断开的内容溢出时，回退到 ruby 柱并以基文宽减 1px 重试。 -->
+<p style="width: 6em">測試：<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>。</p>
+<p style="width: 6em">測試：<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>好</p>
+<p style="width: 7em">測試：<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>。</p>
+<p style="width: 7em">測試：<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>好</p>
+<p style="width: 8em">測試：<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>。</p>
+<p style="width: 8em">測試：<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>好</p>
+<p style="width: 9em">測試：<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>。</p>
+<!-- 不自动换行的 ruby 柱整块不拆。 -->
+<p class="nowrap">測試：<span><ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby></span>。</p>
 </body>
 </html>

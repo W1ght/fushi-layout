@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>@font-face 加载 WOFF 1.0 / WOFF 2.0 并跳过不支持的 format()（CSS Fonts 4 §4.3.1 / §4.3.2）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+/* assets/ahem.woff(2) 是锁定字体 Ahem.ttf（公有领域 / CC0 1.0）分别封装成的 WOFF 1.0 与 WOFF 2.0
+ * （fontTools 4.69.1 生成；WOFF2 对 glyf / loca / hmtx 做了 §5 变换，解码端须逆变换）。
+ * Ahem 的方块字形与 Noto Serif 宽度差别很大：容器解不开就会回退到 Noto Serif，L1 对照随即失败。 */
+@font-face {
+  font-family: "AhemWoff1";
+  src: url("assets/ahem.woff") format("woff");
+}
+@font-face {
+  font-family: "AhemWoff2";
+  src: url("assets/ahem.woff2") format("woff2");
+}
+@font-face {
+  font-family: "AhemSkipUnsupportedThenWoff2";
+  src: url("../../../../conformance/fonts/files/NotoSerif.ttf") format("svg"),
+       url("assets/ahem.woff2") format("woff2");
+}
+@font-face {
+  font-family: "AhemCorruptWoff2ThenWoff1";
+  src: url("data:font/woff2;base64,d09GMgABAAAAAA==") format("woff2"),
+       url("assets/ahem.woff") format("woff");
+}
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+p {
+  margin: 0 0 8px;
+  width: 240px;
+}
+.w1 { font-family: "AhemWoff1", var(--fl-font-latin); }
+.w2 { font-family: "AhemWoff2", var(--fl-font-latin); }
+.skip { font-family: "AhemSkipUnsupportedThenWoff2", var(--fl-font-latin); }
+.fb { font-family: "AhemCorruptWoff2ThenWoff1", var(--fl-font-latin); }
+</style>
+</head>
+<body>
+<p class="w1">WOFF1 square metrics check</p>
+<p class="w2">WOFF2 square metrics check</p>
+<p class="skip">Unsupported format skipped to WOFF2</p>
+<p class="fb">Corrupt WOFF2 falls back to WOFF1</p>
+</body>
+</html>

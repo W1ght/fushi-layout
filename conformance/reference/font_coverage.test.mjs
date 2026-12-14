@@ -1,8 +1,12 @@
 // font_coverage.mjs 的单测（node --test，不需要浏览器与字体文件：用合成的最小 sfnt）。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
-import { findFontProblems, parseCmap, parseLockedFaces, parseUnicodeRange, splitFontFamilies } from './font_coverage.mjs';
+import { findFontProblems, loadLockedCoverage, parseCmap, parseLockedFaces, parseUnicodeRange, splitFontFamilies } from './font_coverage.mjs';
 
 /**
  * 只含 cmap 表的最小 sfnt。
@@ -138,4 +142,38 @@ test('findFontProblems：系统回退、非锁定族在前、簇内字符不全�
   assert.match(all, /d："a\u0301" 的 U\+0301 不在「FL CJK」里/u);
   assert.match(all, /锁定字体「fl cjk」没有以 @font-face 加载/);
   assert.match(all, /无法判定的生成内容：li::marker/);
+});
+
+
+test('附加字体守卫拒绝非法范围、未登记字族、样式表错位或文件哈希不匹配', (t) => {
+  for (const invalid of ['U+1234567', 'U+110000', 'U+2?????', 'U+00-?F', 'U+20-10', 'U+1?2', 'U+41,']) {
+    assert.throws(() => parseUnicodeRange(invalid), /非法 unicode-range/);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'fl-font-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const css = join(dir, 'fonts.css');
+  const extra = join(dir, 'supplemental.css');
+  const file = 'extra.ttf';
+  const font = sfnt(3, 10, format12([[0xe001, 0xe001, 5], [0x20000, 0x20000, 6]]));
+  const title = 'FL Extra';
+  const entry = { file, family: title, sha256: createHash('sha256').update(font).digest('hex'), stylesheet: 'supplemental.css' };
+  const rule = '@font-face { font-family: "FL Extra"; src: url("files/extra.ttf"); unicode-range: U+20000-2A6DF; }';
+  mkdirSync(join(dir, 'files'));
+  writeFileSync(join(dir, 'files', file), font);
+  writeFileSync(join(dir, 'fonts.json'), JSON.stringify({ files: [entry] }));
+  writeFileSync(css, rule);
+  writeFileSync(extra, '');
+  assert.throws(() => loadLockedCoverage(css), /字体声明与 fonts.json 不符/);
+  writeFileSync(css, '');
+  assert.throws(() => loadLockedCoverage(css), /缺少锁定字体声明/);
+  writeFileSync(extra, rule.replace(title, 'Other'));
+  assert.throws(() => loadLockedCoverage(css), /字体声明与 fonts.json 不符/);
+  writeFileSync(extra, rule);
+  const coverage = loadLockedCoverage(css);
+  const report = { usages: [{ families: title, text: '𠀀', where: 'p' }], faces: [{ family: title, status: 'loaded' }], unknown: [] };
+  assert.deepEqual(findFontProblems(report, coverage), []);
+  report.usages[0].text = String.fromCodePoint(0xe001);
+  assert.match(findFontProblems(report, coverage).join(), /不在任何锁定字体里/);
+  writeFileSync(join(dir, 'files', file), new Uint8Array(2));
+  assert.throws(() => loadLockedCoverage(css), /哈希不符/);
 });

@@ -5,16 +5,18 @@
 //    Chromium 自带的 hyphen-data），fl-conformance diff 比对参考 L1。
 // 结果写 <work>/results.local.json（本机文件，含 case 编号；对外报告由 report.mjs 脱敏汇总）。
 
+import { painterFeatures } from '../../../crates/fl_engine/scripts/painter.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { Cdp, launch, resolveCaseId } from '../../reference/extract.mjs';
 import { contentDiff, contentRoots, findCause } from './classify.mjs';
 import { resolveExecutable } from './proc.mjs';
-import { HOSTS, MATRIX, loadJobs, variantOf } from './snapshot.mjs';
+import { validateGroups } from './offline.mjs';
+import { HOSTS, MATRIX, isOfflineSnapshot, loadJobs, variantOf } from './snapshot.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
@@ -27,6 +29,7 @@ const repo = resolve(here, '..', '..', '..');
  *   fidelity: 'exact' | 'table-rowgroup' | 'mismatch' | null, fidelityKinds: Record<string, number>,
  *   nestedAnchorSplit?: boolean,
  *   engineExit: number | null, engineError?: string,
+ *   pixels?: { painter: string, pass: boolean, failedPixels: number | null },
  *   pass: boolean | null, mismatchCount: number, mismatches: SlimMismatch[],
  *   cause?: import('./classify.mjs').Cause | null, content?: import('./classify.mjs').ContentDiff
  * }} CaseResult
@@ -181,19 +184,20 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 
 /**
  * engine 步骤：用本仓库的 fl_engine / fl_conformance。
- * @param {{ work: string, only: string[], chrome: string, concurrency: number }} opt
+ * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean }} opt
  * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
  */
 export async function runEngine(opt) {
   if (!opt.chrome || !existsSync(opt.chrome)) throw new Error('engine 需要 --chrome（参考端）');
   const exe = process.platform === 'win32' ? '.exe' : '';
-  const b = spawnSync(resolveExecutable('cargo'), ['build', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance'], {
+  const b = spawnSync(resolveExecutable('cargo'), ['build', '--locked', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance', ...painterFeatures(opt.painter)], {
     cwd: repo,
     stdio: 'inherit',
   });
   if (b.status !== 0) throw new Error('cargo build 失败');
-  const engine = join(repo, 'target', 'release', `fl-engine${exe}`);
-  const differ = join(repo, 'target', 'release', `fl-conformance${exe}`);
+  const target = resolve(repo, process.env.CARGO_TARGET_DIR || 'target');
+  const engine = join(target, 'release', `fl-engine${exe}`);
+  const differ = join(target, 'release', `fl-conformance${exe}`);
   const hyphenData = join(dirname(opt.chrome), 'hyphen-data');
   const { jobs } = loadJobs(opt);
   /** @type {CaseResult[]} */
@@ -208,6 +212,9 @@ export async function runEngine(opt) {
     const snapDir = join(opt.work, 'snapshots', hostKey);
     const refDir = join(opt.work, 'ref', hostKey);
     const files = hostJobs.map((j) => join(snapDir, `${j.id}.html`)).filter((f) => existsSync(f));
+    if (opt.offline && files.some((file) => !isOfflineSnapshot(readFileSync(file, 'utf8')))) {
+      throw new Error('离线对照拒绝不含严格离线策略的快照，请用 --offline 重新执行 snapshot');
+    }
     // 每轮清空参考答案目录：快照内容变了 case_id（内容哈希）也变，旧答案留着只会混淆。
     rmSync(refDir, { recursive: true, force: true });
     // 参考端：分批调 extract.mjs（命令行长度有限）。失败的用例照常落盘其余结果，逐条记失败原因。
@@ -215,8 +222,27 @@ export async function runEngine(opt) {
     const refErrors = {};
     /** @type {Record<string, string[]>} */
     const refFallback = {};
-    for (let i = 0; i < files.length; i += 100) {
-      const batch = files.slice(i, i + 100);
+    // 结构清单逐页校验，不能把一页的路径应用于其它页面。
+    const replay = new Map();
+    if (opt.offline) {
+      for (const j of hostJobs) {
+        const info = JSON.parse(readFileSync(join(opt.work, 'features', hostKey, j.id + '.json'), 'utf8'));
+        const paths = info.stable?.parserFixes;
+        if (!paths?.length) continue;
+        if (!info.stable.offline || !Array.isArray(paths) || paths.some((p) => typeof p !== 'string' || p.includes(','))) {
+          throw new Error('宿主行组清单格式无效');
+        }
+        const groups = validateGroups(paths.join(',')).join(',');
+        replay.set(join(snapDir, j.id + '.html'), groups);
+      }
+    }
+    for (let i = 0; i < files.length;) {
+      const groups = replay.get(files[i]);
+      const batch = [files[i++]];
+      // 带行组的快照单独提取；其余快照每批最多 100 个。
+      if (!groups) {
+        while (batch.length < 100 && i < files.length && !replay.has(files[i])) batch.push(files[i++]);
+      }
       const r = spawnSync(
         process.execPath,
         [
@@ -225,6 +251,7 @@ export async function runEngine(opt) {
           '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
           '--writing-mode', MATRIX.writingMode, '--theme', MATRIX.theme, '--ui-scale', String(MATRIX.uiScale),
           '--concurrency', String(opt.concurrency), '--timeout', '60000',
+          ...(groups ? ['--host-row-groups', groups] : []),
           ...batch,
         ],
         { encoding: 'utf8', maxBuffer: 64 << 20 },
@@ -241,7 +268,7 @@ export async function runEngine(opt) {
           refFallback[m[1]] = fallbackFontsOf(m[2]);
         }
       }
-      console.log(`[engine] ${hostKey} 参考端 ${Math.min(i + 100, files.length)}/${files.length}`);
+      console.log(`[engine] ${hostKey} 参考端 ${i}/${files.length}`);
     }
 
     await pool(hostJobs, Math.max(1, availableParallelism() - 1), async (j) => {
@@ -252,7 +279,7 @@ export async function runEngine(opt) {
       };
       results.push(res);
       const snap = join(snapDir, `${j.id}.html`);
-      if (!existsSync(snap)) return;
+      if (!existsSync(snap)) throw new Error('缺少对应快照，请先完成 snapshot');
       res.snapshot = true;
       const ref = findReference(refDir, snap, variant);
       if (!ref) {
@@ -264,35 +291,36 @@ export async function runEngine(opt) {
       // 快照保真：参考端（快照）vs 原宿主页面。
       const live = join(opt.work, 'live', hostKey, `${j.id}.json`);
       const featuresFile = join(opt.work, 'features', hostKey, `${j.id}.json`);
-      if (existsSync(live)) {
-        // 快照里解析器补出的 <tbody> 在 Fushi 真实 DOM 里没有，摘掉（子节点上提）后再比。
-        const stable = existsSync(featuresFile) ? JSON.parse(readFileSync(featuresFile, 'utf8')).stable : null;
-        const fixes = stable?.parserFixes ?? [];
-        let refForFidelity = ref;
-        /** @type {string[]} */
-        const hoisted = [];
-        if (fixes.length > 0) {
-          const dump = JSON.parse(readFileSync(ref, 'utf8'));
-          dump.root = unwrapPaths(dump.root, new Set(fixes), hoisted);
-          refForFidelity = join(opt.work, 'ref-unwrapped', hostKey, `${j.id}.json`);
-          mkdirSync(dirname(refForFidelity), { recursive: true });
-          writeFileSync(refForFidelity, JSON.stringify(dump));
-        }
-        const f = await run(differ, ['diff', refForFidelity, live], 120000);
-        res.fidelity = f.code === 0 ? 'exact' : 'mismatch';
-        if (f.code === 1) {
-          const ms = JSON.parse(f.stdout);
-          for (const m of ms) res.fidelityKinds[m.kind] = (res.fidelityKinds[m.kind] ?? 0) + 1;
-          // 脚本直接挂在 <table> 下的 <tr>（匿名行组）HTML 语法表达不了，快照只能写成显式 <tbody>；
-          // Blink 在折叠边框下给两者的行 / 单元格几何差半个到一个边框。只有差异全是这种边框级
-          // 几何差（见 isRowGroupOnly）时才单列为「已知不可还原」，其余算失真。
-          if (isRowGroupOnly(ms, hoisted)) res.fidelity = 'table-rowgroup';
-          else if (stable?.nestedAnchors > 0) {
-            res.nestedAnchorSplit = hasNestedAnchorSplit(
-              JSON.parse(readFileSync(live, 'utf8')).root,
-              JSON.parse(readFileSync(refForFidelity, 'utf8')).root,
-            );
-          }
+      const stable = existsSync(featuresFile) ? JSON.parse(readFileSync(featuresFile, 'utf8')).stable : null;
+      if (!existsSync(live) || !stable) throw new Error('缺少活页对照或快照特征，请重跑 snapshot');
+      // 快照里解析器补出的 <tbody> 在 Fushi 真实 DOM 里没有，摘掉（子节点上提）后再比。
+      const rowGroups = replay.get(snap);
+      const fixes = rowGroups ? [] : stable.parserFixes ?? [];
+      let refForFidelity = ref;
+      /** @type {string[]} */
+      const hoisted = [];
+      if (fixes.length > 0) {
+        const dump = JSON.parse(readFileSync(ref, 'utf8'));
+        dump.root = unwrapPaths(dump.root, new Set(fixes), hoisted);
+        refForFidelity = join(opt.work, 'ref-unwrapped', hostKey, `${j.id}.json`);
+        mkdirSync(dirname(refForFidelity), { recursive: true });
+        writeFileSync(refForFidelity, JSON.stringify(dump));
+      }
+      const f = await run(differ, ['diff', refForFidelity, live], 120000);
+      if (f.code !== 0 && f.code !== 1) throw new Error('无法验证宿主快照保真');
+      res.fidelity = f.code === 0 ? 'exact' : 'mismatch';
+      if (f.code === 1) {
+        const ms = JSON.parse(f.stdout);
+        for (const m of ms) res.fidelityKinds[m.kind] = (res.fidelityKinds[m.kind] ?? 0) + 1;
+        // 脚本直接挂在 <table> 下的 <tr>（匿名行组）HTML 语法表达不了，快照只能写成显式 <tbody>；
+        // Blink 在折叠边框下给两者的行 / 单元格几何差半个到一个边框。只有差异全是这种边框级
+        // 几何差（见 isRowGroupOnly）时才单列为「已知不可还原」，其余算失真。
+        if (isRowGroupOnly(ms, hoisted)) res.fidelity = 'table-rowgroup';
+        else if (stable.nestedAnchors > 0) {
+          res.nestedAnchorSplit = hasNestedAnchorSplit(
+            JSON.parse(readFileSync(live, 'utf8')).root,
+            JSON.parse(readFileSync(refForFidelity, 'utf8')).root,
+          );
         }
       }
       const caseId = JSON.parse(readFileSync(ref, 'utf8')).meta.case_id;
@@ -303,13 +331,28 @@ export async function runEngine(opt) {
         '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
         '--matrix-injection', 'layer', '--out', act,
       ];
+      if (rowGroups) args.push('--host-row-groups', rowGroups);
+      if (stable.restoredAnchors) args.push('--restore-nested-anchors', String(stable.restoredAnchors));
       if (existsSync(hyphenData)) args.push('--hyphen-data', hyphenData);
+      // 像素守卫按目录和文件名校验用例 + 变体；使用同一参考文件的相对路径。
+      const frame = join(opt.work, 'frames', hostKey, relative(refDir, ref).replace(/\.json$/, '.png'));
+      if (opt.pixels && res.fidelity === 'exact') res.pixels = { painter: opt.painter ?? 'tiny-skia', pass: false, failedPixels: null };
       const e = await run(engine, args, 180000);
       res.engineExit = e.timedOut ? -1 : e.code;
       if (e.code !== 0) {
         res.engineError = e.timedOut ? 'timeout' : e.code === 2 ? classifyEngineError(e.stderr) : e.code === 101 ? 'panic' : 'crash';
         res.pass = false;
         return;
+      }
+      if (res.pixels) {
+        // 绘制失败不能抹掉可用的 L1 结果。独立渲染到同一份 L1 输入旁的副本。
+        const paint = await run(engine, [...args.map((arg) => arg === act ? frame + '.json' : arg), '--painter', opt.painter ?? 'tiny-skia', '--png-out', frame], 180000);
+        if (paint.code === 0) {
+          const check = await run(differ, ['pixel-diff', ref.replace(/\.json$/, '.png'), frame, '--layout', ref], 180000);
+          if (check.code !== 0 && check.code !== 1) throw new Error('宿主 L2 比对工具出错');
+          const pixels = JSON.parse(check.stdout);
+          res.pixels = { painter: opt.painter ?? 'tiny-skia', pass: check.code === 0, failedPixels: pixels.failed_pixels };
+        }
       }
       const d = await run(differ, ['diff', ref, act], 180000);
       if (d.code !== 0 && d.code !== 1) {
@@ -334,8 +377,12 @@ export async function runEngine(opt) {
   writeFileSync(join(opt.work, 'results.local.json'), JSON.stringify(results));
   const engineCommit = spawnSync(resolveExecutable('git'), ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
   writeFileSync(join(opt.work, 'engine-provenance.local.json'), JSON.stringify({ engineCommit, browser: await browserVersion(opt.chrome) }));
-  const judged = results.filter((r) => r.pass !== null);
+  const judged = results.filter((r) => (r.fidelity === 'exact' || r.fidelity === 'table-rowgroup') && r.pass !== null);
   console.log(`[engine] 引擎 L1 通过 ${judged.filter((r) => r.pass).length}/${judged.length}`);
+  if (opt.pixels) {
+    const measured = results.filter((r) => r.pixels);
+    console.log('[engine] CPU L2 通过 ' + measured.filter((r) => r.pixels?.pass).length + '/' + measured.length);
+  }
   assertReferencesFound(results);
   const toolFailures = results.filter((r) => r.engineError === 'diff-failed').length + refCrashes;
   return toolFailures;

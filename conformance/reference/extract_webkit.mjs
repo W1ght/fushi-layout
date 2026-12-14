@@ -42,12 +42,21 @@ import {
 } from './common.mjs';
 import { PAGE_FONT_REPORT_JS, findFontProblems, loadLockedCoverage } from './font_coverage.mjs';
 import { buildMatrixInjectScript } from './matrix_inject.mjs';
+import { SETTLE_JS } from './steps.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FONTS_CSS = resolve(here, '..', 'fonts', 'fonts.css');
 
-/** 等字体就绪后再等两帧，让布局稳定。 */
-const SETTLE_JS = `document.fonts.ready.then(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))`;
+// WebKit 可能在首批字体就绪后才发现缺字并加载下一层字体。字素和伪元素的读取本身也会触发布局。
+// 在同一次求值中检查整个回退链已稳定并返回报告，避免检查与取样之间又开始加载。
+// waitForFunction 使用 context.setDefaultTimeout 设置的用例超时，失败或未声明的字体仍由守卫报错。
+const STABLE_FONT_REPORT_JS = `(() => {
+  const before = [...document.fonts].map((face) => face.status);
+  const report = ${PAGE_FONT_REPORT_JS};
+  if (document.fonts.status !== 'loaded' || report.faces.length !== before.length ||
+      report.faces.some((f, i) => f.status === 'loading' || f.status !== before[i])) return false;
+  return report;
+})()`;
 
 /**
  * @typedef {import('./common.mjs').MatrixCliOptions & { timeout: number }} WebKitOptions
@@ -97,9 +106,12 @@ async function loadPlaywrightWebKit() {
  * @param {import('./font_coverage.mjs').Coverage} coverage
  * @returns {Promise<void>}
  */
-async function assertLockedFonts(page, coverage) {
+export async function assertLockedFonts(page, coverage) {
+  await page.evaluate(SETTLE_JS);
+  const handle = await page.waitForFunction(STABLE_FONT_REPORT_JS);
+  const report = /** @type {import('./font_coverage.mjs').PageFontReport} */ (await handle.jsonValue());
+  await handle.dispose();
   const fontErrors = /** @type {string[]} */ (await page.evaluate(FONT_ERRORS_JS));
-  const report = /** @type {import('./font_coverage.mjs').PageFontReport} */ (await page.evaluate(PAGE_FONT_REPORT_JS));
   const problems = findFontProblems(report, coverage);
   if (fontErrors.length || problems.length) {
     const shown = problems.slice(0, 10).join('；');
@@ -140,7 +152,6 @@ async function extractCase(browser, file, ctx, coverage) {
     await page.goto(pathToFileURL(file).href, { waitUntil: 'load' });
     assertNoBlockedRequests(blockedUrls, 'load 前');
 
-    await page.evaluate(SETTLE_JS);
     await assertLockedFonts(page, coverage);
     const root = JSON.parse(/** @type {string} */ (await page.evaluate(EXTRACT_JS)));
     const dump = buildDump({ ...ctx, caseId }, root);

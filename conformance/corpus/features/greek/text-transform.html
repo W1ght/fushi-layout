@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="greek/text-transform">
+<title>Greek locale-aware text-transform</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-greek); }
+.up { text-transform: uppercase; }
+.lo { text-transform: lowercase; }
+.cap { text-transform: capitalize; }
+</style>
+</head>
+<body>
+<p class="up" lang="el">άνθρωπος, ελληνικά, Μαΐου, ρολόι, αύριο — κεφαλαία χωρίς τόνους.</p>
+<p class="up" lang="en">άνθρωπος, ελληνικά, Μαΐου — the same words without a Greek language tag.</p>
+<p class="lo" lang="el">ΟΔΟΣ ΠΑΝΕΠΙΣΤΗΜΙΟΥ, ΣΟΦΟΣ ΚΑΙ ΠΙΣΤΟΣ — τελικό σίγμα.</p>
+<p class="cap" lang="el">ένας μικρός οδηγός για την ελληνική γραφή.</p>
+</body>
+</html>

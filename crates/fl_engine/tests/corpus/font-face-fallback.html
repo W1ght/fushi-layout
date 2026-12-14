@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>@font-face 多源回退与缺失/不支持格式容错（CSS Fonts 4 §4.3 / §4.5）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face {
+  font-family: "FallbackChain";
+  src: url("missing-first.ttf"),
+       url("data:font/woff2;base64,AAAA") format("woff2"),
+       url("../../../../conformance/fonts/files/NotoSerif.ttf");
+}
+@font-face {
+  font-family: "UnusedMissing";
+  src: url("does-not-exist.ttf");
+}
+@font-face {
+  font-family: "UnusedDataWoff";
+  src: url("data:font/woff;base64,AAAA") format("woff");
+}
+body {
+  margin: 8px;
+  font-family: "FallbackChain", "UnusedMissing", var(--fl-font-latin);
+}
+p { width: 220px; }
+</style>
+</head>
+<body>
+<p>Font fallback chain skips missing and unsupported sources cleanly.</p>
+<p>Second paragraph verifies rules after data URL font-face still parse.</p>
+</body>
+</html>

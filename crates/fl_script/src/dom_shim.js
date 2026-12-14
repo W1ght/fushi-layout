@@ -7,37 +7,197 @@
 (function (global, native, options) {
   'use strict';
 
-  const reflectApply = Reflect.apply;
-  const maxErrorChars = Math.max(0, Number(options.maxErrorChars) || 0);
-  const nodeCache = new Map();
-  const listenerMap = new Map();
-  const timerCallbacks = new Map();
+  // ---------- 初始化时捕获的内建 ----------
+  // 词典脚本可以改写全局绑定（`JSON = …`）与内建对象 / 原型上的方法（`JSON.parse`、
+  // `Array.prototype.map`、`Map.prototype.get`、`Array.prototype[Symbol.iterator]`、
+  // `Object.prototype` 上的访问器……）。垫片若在运行时再去查找这些方法，脚本就能截获垫片
+  // 传入的内部数据与闭包：改写 `JSON.parse` 可让 `wrapNode` 包装任意句柄，改写数组 `map`
+  // 能拿到 `wrapNode` 回调，改写 `Map.prototype.get` 能让 `idOf` 接受伪造对象。
+  //
+  // 因此这里在任何词典脚本运行之前一次性捕获所需的全局构造函数与方法，之后垫片的运行时路径
+  // 只经这些引用调用（`mapGet(nodeCache, k)` 而不是 `nodeCache.get(k)`）；内部数组 / Map
+  // 不用 `for…of`、展开、数组解构（它们走可改写的迭代器协议），属性描述符、Proxy handler 与
+  // 内部记录对象都不带原型（`__proto__: null`），缺失的键不会落到可改写的 `Object.prototype`。
+  // 初始化阶段（脚本运行前）的代码不受此限制。
+  const {
+    Object: intrinsicObject,
+    Array: intrinsicArray,
+    String: intrinsicString,
+    Number: intrinsicNumber,
+    Boolean: intrinsicBoolean,
+    Map: intrinsicMap,
+    WeakMap: intrinsicWeakMap,
+    Proxy: intrinsicProxy,
+    Reflect: intrinsicReflect,
+    JSON: intrinsicJSON,
+    Math: intrinsicMath,
+    Symbol: intrinsicSymbol,
+    Error: intrinsicError,
+    TypeError: intrinsicTypeError,
+    Date: intrinsicDate,
+    Int32Array: intrinsicInt32Array,
+    Uint8Array: intrinsicUint8Array,
+    RegExp: intrinsicRegExp,
+    ArrayBuffer: intrinsicArrayBuffer,
+  } = global;
+  const reflectApply = intrinsicReflect.apply;
+  const functionCall = Function.prototype.call;
+  const functionBind = Function.prototype.bind;
+  // `uncurry(Map.prototype.get)(m, k)` 等价于原始的 `m.get(k)`：绑定函数直接调用捕获的
+  // `Function.prototype.call`，不再查找任何可改写的属性。
+  const uncurry = (fn) => reflectApply(functionBind, functionCall, [fn]);
+
+  const objectDefineProperty = intrinsicObject.defineProperty;
+  const objectSetPrototypeOf = intrinsicObject.setPrototypeOf;
+  const objectHasOwn = intrinsicObject.hasOwn;
+  const jsonParse = intrinsicJSON.parse;
+  const mathMax = intrinsicMath.max;
+  const mathImul = intrinsicMath.imul;
+  const reflectGet = intrinsicReflect.get;
+  const reflectSet = intrinsicReflect.set;
+  const NativeMap = intrinsicMap;
+  const NativeWeakMap = intrinsicWeakMap;
+  const NativeProxy = intrinsicProxy;
+  const mapGet = uncurry(intrinsicMap.prototype.get);
+  const mapSet = uncurry(intrinsicMap.prototype.set);
+  const mapDelete = uncurry(intrinsicMap.prototype.delete);
+  const mapForEach = uncurry(intrinsicMap.prototype.forEach);
+  const weakMapGet = uncurry(intrinsicWeakMap.prototype.get);
+  const weakMapSet = uncurry(intrinsicWeakMap.prototype.set);
+  const arrayJoin = uncurry(intrinsicArray.prototype.join);
+  const stringSlice = uncurry(intrinsicString.prototype.slice);
+  const stringIndexOf = uncurry(intrinsicString.prototype.indexOf);
+  const stringCharCodeAt = uncurry(intrinsicString.prototype.charCodeAt);
+  const stringToLowerCase = uncurry(intrinsicString.prototype.toLowerCase);
+  const stringToUpperCase = uncurry(intrinsicString.prototype.toUpperCase);
+  const stringTrim = uncurry(intrinsicString.prototype.trim);
+  const stringPadStart = uncurry(intrinsicString.prototype.padStart);
+  const stringFromCharCode = intrinsicString.fromCharCode;
+
+  // 原生桥不带原型：读一个它没有的键不会走到脚本在 `Object.prototype` 上装的访问器（那会把
+  // `native` 作为 `this` 交出去）。
+  objectSetPrototypeOf(native, null);
+
+  // 内部列表：无原型数组，按下标读写不会触发 `Array.prototype` 上脚本装的访问器。
+  function newList() {
+    const list = [];
+    objectSetPrototypeOf(list, null);
+    return list;
+  }
+
+  function listPush(list, value) {
+    list[list.length] = value;
+  }
+
+  // 为新对象定义普通数据属性（等价于赋值，但不会触发原型链上脚本装的 setter）。
+  function defineData(obj, name, value) {
+    objectDefineProperty(obj, name, {
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  function startsWithAt(s, prefix, at) {
+    if (s.length - at < prefix.length) return false;
+    for (let i = 0; i < prefix.length; i++) {
+      if (stringCharCodeAt(s, at + i) !== stringCharCodeAt(prefix, i)) return false;
+    }
+    return true;
+  }
+
+  // ASCII 空白（HTML 的 class / token 分隔符）。
+  function isAsciiSpace(c) {
+    return c === 32 || c === 9 || c === 10 || c === 12 || c === 13;
+  }
+
+  // 按 ASCII 空白切分（不经过正则与可改写的 `split`）。
+  function splitTokens(raw) {
+    const out = newList();
+    const s = intrinsicString(raw);
+    let start = -1;
+    for (let i = 0; i <= s.length; i++) {
+      const space = i === s.length || isAsciiSpace(stringCharCodeAt(s, i));
+      if (space) {
+        if (start >= 0) listPush(out, stringSlice(s, start, i));
+        start = -1;
+      } else if (start < 0) {
+        start = i;
+      }
+    }
+    return out;
+  }
+
+  function listIndexOf(list, value) {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] === value) return i;
+    }
+    return -1;
+  }
+
+  // 把内部列表复制成交给脚本的普通数组。
+  function toScriptArray(list) {
+    const out = new intrinsicArray(list.length);
+    for (let i = 0; i < list.length; i++) out[i] = list[i];
+    return out;
+  }
+
+  const maxErrorChars = mathMax(0, intrinsicNumber(options.maxErrorChars) || 0);
+  const documentHandle = intrinsicNumber(options.documentHandle) || 0;
+  // 句柄 → 包装对象（同一节点始终是同一个包装）。
+  const nodeCache = new NativeMap();
+  // 包装对象 → 句柄：`idOf` 只认这里登记过的对象（不读脚本可伪造的 `_id`）。
+  const wrapperIds = new NativeWeakMap();
+  // DOMTokenList → 所属元素句柄（不放在脚本可改写的属性上）。
+  const tokenListIds = new NativeWeakMap();
+  const listenerMap = new NativeMap();
+  const timerCallbacks = new NativeMap();
   let readyStateValue = 'loading';
 
+  // `fontSize` → `font-size`（逐字符处理，不经过可改写的正则 / `replace`）。
   function camelToKebab(prop) {
     if (prop === 'cssFloat' || prop === 'styleFloat') return 'float';
-    if (prop.startsWith('--')) return prop;
-    return prop.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
+    if (startsWithAt(prop, '--', 0)) return prop;
+    let out = '';
+    for (let i = 0; i < prop.length; i++) {
+      const c = stringCharCodeAt(prop, i);
+      out += c >= 65 && c <= 90 ? '-' + stringFromCharCode(c + 32) : stringFromCharCode(c);
+    }
+    return out;
   }
 
+  // `font-size` → `fontSize`（只把 `-` 后的小写 ASCII 字母转大写，与原 `/-([a-z])/g` 一致）。
   function kebabToCamel(prop) {
     if (prop === 'float') return 'cssFloat';
-    if (prop.startsWith('--')) return prop;
-    return prop.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+    if (startsWithAt(prop, '--', 0)) return prop;
+    let out = '';
+    for (let i = 0; i < prop.length; i++) {
+      const c = stringCharCodeAt(prop, i);
+      const next = i + 1 < prop.length ? stringCharCodeAt(prop, i + 1) : -1;
+      if (c === 45 && next >= 97 && next <= 122) {
+        out += stringFromCharCode(next - 32);
+        i++;
+      } else {
+        out += stringFromCharCode(c);
+      }
+    }
+    return out;
   }
 
-  class DOMException extends Error {
+  class DOMException extends intrinsicError {
     constructor(message, name) {
-      super(message === undefined ? '' : String(message));
-      this.name = name === undefined ? 'Error' : String(name);
+      super(message === undefined ? '' : intrinsicString(message));
+      this.name = name === undefined ? 'Error' : intrinsicString(name);
     }
   }
 
   // 原生桥的变更类调用失败时返回 "Name:message" 字符串，这里转成 DOMException。
   function domResult(r) {
     if (typeof r === 'string') {
-      const i = r.indexOf(':');
-      throw new DOMException(r.slice(i + 1), r.slice(0, i));
+      const i = stringIndexOf(r, ':');
+      throw new DOMException(stringSlice(r, i + 1), stringSlice(r, 0, i));
     }
     return r;
   }
@@ -51,37 +211,51 @@
     };
   }
 
-  // 只接受本垫片创建的节点包装对象，拒绝 `{ _id: 123 }` 之类的伪造对象。
+  // 只接受本垫片创建的节点包装对象，拒绝 `{ _id: 123 }`、Proxy 等伪造对象。
   function idOf(node, what) {
     if (node !== null && typeof node === 'object') {
-      const id = node._id;
-      if (typeof id === 'number' && nodeCache.get(id) === node) return id;
+      const id = weakMapGet(wrapperIds, node);
+      if (id !== undefined) return id;
     }
-    throw new TypeError((what || 'parameter') + " is not of type 'Node'.");
+    throw new intrinsicTypeError((what || 'parameter') + " is not of type 'Node'.");
+  }
+
+  // 原型方法 / 访问器的接收者校验（`Node.prototype.appendChild.call({ _id: 1 }, …)` 抛 TypeError）。
+  function thisId(self) {
+    if (self !== null && typeof self === 'object') {
+      const id = weakMapGet(wrapperIds, self);
+      if (id !== undefined) return id;
+    }
+    throw new intrinsicTypeError('Illegal invocation');
   }
 
   function parseInlineStyleMap(raw) {
-    const map = new Map();
+    const map = new NativeMap();
     if (!raw) return map;
-    for (const part of String(raw).split(';')) {
-      const idx = part.indexOf(':');
+    const s = intrinsicString(raw);
+    let start = 0;
+    for (let end = 0; end <= s.length; end++) {
+      if (end < s.length && stringCharCodeAt(s, end) !== 59) continue; // ';'
+      const part = stringSlice(s, start, end);
+      start = end + 1;
+      const idx = stringIndexOf(part, ':');
       if (idx <= 0) continue;
-      const key = part.slice(0, idx).trim().toLowerCase();
-      let val = part.slice(idx + 1).trim();
-      if (val.toLowerCase().endsWith('!important')) {
-        val = val.slice(0, -10).trim();
+      const key = stringToLowerCase(stringTrim(stringSlice(part, 0, idx)));
+      let val = stringTrim(stringSlice(part, idx + 1));
+      if (val.length >= 10 && stringToLowerCase(stringSlice(val, -10)) === '!important') {
+        val = stringTrim(stringSlice(val, 0, -10));
       }
-      if (key && val) map.set(key, val);
+      if (key && val) mapSet(map, key, val);
     }
     return map;
   }
 
   function serializeInlineStyleMap(map) {
-    const parts = [];
-    for (const [k, v] of map.entries()) {
-      parts.push(k + ': ' + v);
-    }
-    return parts.join('; ');
+    const parts = newList();
+    mapForEach(map, (v, k) => {
+      listPush(parts, k + ': ' + v);
+    });
+    return arrayJoin(parts, '; ');
   }
 
   function createStyleProxy(nodeId) {
@@ -90,7 +264,7 @@
         return native.getAttr(nodeId, 'style') || '';
       },
       set cssText(val) {
-        const s = val == null ? '' : String(val).trim();
+        const s = val == null ? '' : stringTrim(intrinsicString(val));
         if (s) {
           native.setAttr(nodeId, 'style', s);
         } else {
@@ -99,16 +273,16 @@
       },
       getPropertyValue(name) {
         const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        return map.get(String(name).trim().toLowerCase()) || '';
+        return mapGet(map, stringToLowerCase(stringTrim(intrinsicString(name)))) || '';
       },
       setProperty(name, value) {
-        const key = String(name).trim().toLowerCase();
+        const key = stringToLowerCase(stringTrim(intrinsicString(name)));
         const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        const s = value == null ? '' : String(value).trim();
+        const s = value == null ? '' : stringTrim(intrinsicString(value));
         if (!s) {
-          map.delete(key);
+          mapDelete(map, key);
         } else {
-          map.set(key, s);
+          mapSet(map, key, s);
         }
         const serialized = serializeInlineStyleMap(map);
         if (serialized) {
@@ -118,10 +292,10 @@
         }
       },
       removeProperty(name) {
-        const key = String(name).trim().toLowerCase();
+        const key = stringToLowerCase(stringTrim(intrinsicString(name)));
         const map = parseInlineStyleMap(native.getAttr(nodeId, 'style') || '');
-        const prev = map.get(key) || '';
-        map.delete(key);
+        const prev = mapGet(map, key) || '';
+        mapDelete(map, key);
         const serialized = serializeInlineStyleMap(map);
         if (serialized) {
           native.setAttr(nodeId, 'style', serialized);
@@ -131,19 +305,22 @@
         return prev;
       },
     };
+    const getPropertyValue = target.getPropertyValue;
+    const setProperty = target.setProperty;
 
-    return new Proxy(target, {
+    return new NativeProxy(target, {
+      __proto__: null,
       get(obj, prop, receiver) {
         if (typeof prop === 'symbol' || prop in obj) {
-          return Reflect.get(obj, prop, receiver);
+          return reflectGet(obj, prop, receiver);
         }
-        return obj.getPropertyValue(camelToKebab(String(prop)));
+        return reflectApply(getPropertyValue, obj, [camelToKebab(intrinsicString(prop))]);
       },
       set(obj, prop, value, receiver) {
         if (typeof prop === 'symbol' || prop in obj) {
-          return Reflect.set(obj, prop, value, receiver);
+          return reflectSet(obj, prop, value, receiver);
         }
-        obj.setProperty(camelToKebab(String(prop)), value);
+        reflectApply(setProperty, obj, [camelToKebab(intrinsicString(prop)), value]);
         return true;
       },
       has(obj, prop) {
@@ -154,97 +331,118 @@
   }
 
   function createComputedStyleProxy(styleObj) {
-    const target = {
-      getPropertyValue(name) {
-        const key = String(name).trim().toLowerCase();
-        return Object.hasOwn(styleObj, key) ? styleObj[key] : '';
-      },
-    };
-    return new Proxy(target, {
+    function getPropertyValue(name) {
+      const key = stringToLowerCase(stringTrim(intrinsicString(name)));
+      return objectHasOwn(styleObj, key) ? styleObj[key] : '';
+    }
+    const target = { getPropertyValue };
+    return new NativeProxy(target, {
+      __proto__: null,
       get(obj, prop, receiver) {
         if (typeof prop === 'symbol' || prop in obj) {
-          return Reflect.get(obj, prop, receiver);
+          return reflectGet(obj, prop, receiver);
         }
-        return obj.getPropertyValue(camelToKebab(String(prop)));
+        return getPropertyValue(camelToKebab(intrinsicString(prop)));
       },
     });
   }
 
   function createDatasetProxy(nodeId) {
-    return new Proxy(
+    return new NativeProxy(
       {},
       {
+        __proto__: null,
         get(_, prop) {
           if (typeof prop === 'symbol') return undefined;
-          const attr = 'data-' + camelToKebab(String(prop));
+          const attr = 'data-' + camelToKebab(intrinsicString(prop));
           const val = native.getAttr(nodeId, attr);
           return val === null ? undefined : val;
         },
         set(_, prop, value) {
           if (typeof prop === 'symbol') return false;
-          const attr = 'data-' + camelToKebab(String(prop));
-          native.setAttr(nodeId, attr, String(value));
+          const attr = 'data-' + camelToKebab(intrinsicString(prop));
+          native.setAttr(nodeId, attr, intrinsicString(value));
           return true;
         },
         deleteProperty(_, prop) {
           if (typeof prop === 'symbol') return false;
-          const attr = 'data-' + camelToKebab(String(prop));
+          const attr = 'data-' + camelToKebab(intrinsicString(prop));
           native.removeAttr(nodeId, attr);
           return true;
         },
         ownKeys() {
-          const pairs = JSON.parse(native.getAttrsJson(nodeId));
-          const keys = [];
-          for (const [k] of pairs) {
-            if (k.startsWith('data-')) keys.push(kebabToCamel(k.slice(5)));
+          const pairs = jsonParse(native.getAttrsJson(nodeId));
+          const keys = newList();
+          for (let i = 0; i < pairs.length; i++) {
+            const k = pairs[i][0];
+            if (startsWithAt(k, 'data-', 0)) listPush(keys, kebabToCamel(stringSlice(k, 5)));
           }
+          // 引擎按类数组复制这个列表，脚本拿不到它本身。
           return keys;
         },
         getOwnPropertyDescriptor(_, prop) {
-          const attr = 'data-' + camelToKebab(String(prop));
+          const attr = 'data-' + camelToKebab(intrinsicString(prop));
           const val = native.getAttr(nodeId, attr);
           if (val === null) return undefined;
-          return { enumerable: true, configurable: true, value: val };
+          return { __proto__: null, enumerable: true, configurable: true, value: val };
         },
       }
     );
   }
 
+  // classList：所属元素句柄存在垫片私有的 WeakMap 里，脚本改不了它指向哪个节点。
+  function tokenListId(self) {
+    if (self !== null && typeof self === 'object') {
+      const id = weakMapGet(tokenListIds, self);
+      if (id !== undefined) return id;
+    }
+    throw new intrinsicTypeError('Illegal invocation');
+  }
+
+  function readTokens(id) {
+    return splitTokens(native.getAttr(id, 'class') || '');
+  }
+
+  function saveTokens(id, list) {
+    native.setAttr(id, 'class', arrayJoin(list, ' '));
+  }
+
   class DOMTokenList {
     constructor(nodeId) {
-      this._id = nodeId;
-    }
-    _tokens() {
-      const raw = native.getAttr(this._id, 'class') || '';
-      return raw.trim() ? raw.trim().split(/\s+/) : [];
-    }
-    _save(tokens) {
-      native.setAttr(this._id, 'class', tokens.join(' '));
+      weakMapSet(tokenListIds, this, nodeId);
     }
     get length() {
-      return this._tokens().length;
+      return readTokens(tokenListId(this)).length;
     }
     item(index) {
-      const list = this._tokens();
+      const list = readTokens(tokenListId(this));
       return index >= 0 && index < list.length ? list[index] : null;
     }
     contains(token) {
-      return this._tokens().includes(String(token));
+      return listIndexOf(readTokens(tokenListId(this)), intrinsicString(token)) >= 0;
     }
     add(...tokens) {
-      const list = this._tokens();
-      for (const t of tokens) {
-        const s = String(t).trim();
-        if (s && !list.includes(s)) list.push(s);
+      const id = tokenListId(this);
+      const list = readTokens(id);
+      for (let i = 0; i < tokens.length; i++) {
+        const s = stringTrim(intrinsicString(tokens[i]));
+        if (s && listIndexOf(list, s) < 0) listPush(list, s);
       }
-      this._save(list);
+      saveTokens(id, list);
     }
     remove(...tokens) {
-      const rm = new Set(tokens.map((t) => String(t).trim()));
-      this._save(this._tokens().filter((t) => !rm.has(t)));
+      const id = tokenListId(this);
+      const rm = newList();
+      for (let i = 0; i < tokens.length; i++) listPush(rm, stringTrim(intrinsicString(tokens[i])));
+      const old = readTokens(id);
+      const kept = newList();
+      for (let i = 0; i < old.length; i++) {
+        if (listIndexOf(rm, old[i]) < 0) listPush(kept, old[i]);
+      }
+      saveTokens(id, kept);
     }
     toggle(token, force) {
-      const s = String(token).trim();
+      const s = stringTrim(intrinsicString(token));
       const has = this.contains(s);
       if (force === true) {
         this.add(s);
@@ -262,30 +460,32 @@
       return true;
     }
     replace(oldTok, newTok) {
-      const list = this._tokens();
-      const idx = list.indexOf(String(oldTok));
+      const id = tokenListId(this);
+      const list = readTokens(id);
+      const idx = listIndexOf(list, intrinsicString(oldTok));
       if (idx < 0) return false;
-      list[idx] = String(newTok);
-      this._save(list);
+      list[idx] = intrinsicString(newTok);
+      saveTokens(id, list);
       return true;
     }
     toString() {
-      return native.getAttr(this._id, 'class') || '';
+      return native.getAttr(tokenListId(this), 'class') || '';
     }
   }
 
   class Event {
     constructor(type, init) {
       const opts = init || {};
-      this.type = String(type);
-      this.bubbles = Boolean(opts.bubbles);
-      this.cancelable = Boolean(opts.cancelable);
-      this.composed = Boolean(opts.composed);
+      this.type = intrinsicString(type);
+      this.bubbles = intrinsicBoolean(opts.bubbles);
+      this.cancelable = intrinsicBoolean(opts.cancelable);
+      this.composed = intrinsicBoolean(opts.composed);
       this.defaultPrevented = false;
       this.target = null;
       this.currentTarget = null;
       this.eventPhase = 0;
-      this.timeStamp = Date.now();
+      // 虚拟时钟（与全局 Date.now 一致；局部 `Date` 是原始构造函数，读的是宿主真实时钟）。
+      this.timeStamp = native.now();
       this._stopped = false;
       this._immediateStopped = false;
     }
@@ -310,22 +510,58 @@
 
   function normalizeCapture(options) {
     if (typeof options === 'boolean') return options;
-    if (options && typeof options === 'object') return Boolean(options.capture);
+    if (options && typeof options === 'object') return intrinsicBoolean(options.capture);
     return false;
   }
 
-  function invokeTargetListeners(target, event, capturePhase) {
-    const map = listenerMap.get(target);
+  // 监听器表：target → (type → 内部列表 [{fn, capture, once}])。列表与记录都不带原型。
+  function addListener(target, type, fn, capture, once) {
+    let map = mapGet(listenerMap, target);
+    if (!map) {
+      map = new NativeMap();
+      mapSet(listenerMap, target, map);
+    }
+    let list = mapGet(map, type);
+    if (!list) {
+      list = newList();
+      mapSet(map, type, list);
+    }
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].fn === fn && list[i].capture === capture) return;
+    }
+    listPush(list, { __proto__: null, fn, capture, once });
+  }
+
+  function removeListener(target, type, fn, capture) {
+    const map = mapGet(listenerMap, target);
     if (!map) return;
-    const entries = map.get(event.type);
+    const list = mapGet(map, type);
+    if (!list) return;
+    const kept = newList();
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      if (e.fn !== fn || e.capture !== capture) listPush(kept, e);
+    }
+    mapSet(map, type, kept);
+  }
+
+  function invokeTargetListeners(target, event, capturePhase) {
+    const map = mapGet(listenerMap, target);
+    if (!map) return;
+    const type = event.type;
+    const entries = mapGet(map, type);
     if (!entries || entries.length === 0) return;
 
     event.currentTarget = target;
-    for (const entry of entries.slice()) {
+    // 先复制：监听器里增删监听器不影响本轮派发。
+    const snapshot = newList();
+    for (let i = 0; i < entries.length; i++) listPush(snapshot, entries[i]);
+    for (let i = 0; i < snapshot.length; i++) {
+      const entry = snapshot[i];
       if (event._immediateStopped) break;
       if (entry.capture !== capturePhase) continue;
       if (entry.once) {
-        target.removeEventListener(event.type, entry.fn, entry.capture);
+        removeListener(target, type, entry.fn, entry.capture);
       }
       // 监听器抛错只上报、不打断后续监听器与事件传播（与浏览器一致）。
       try {
@@ -340,16 +576,20 @@
     }
   }
 
+  // 事件路径：沿 Rust 侧的真实父链向上（不调用脚本可改写的 `parentNode` 访问器），
+  // 主文档之后接 window。
   function buildEventPath(target) {
-    const path = [];
+    const path = newList();
     let cur = target;
     while (cur) {
-      path.push(cur);
-      if (cur === global.document) {
-        path.push(global);
+      listPush(path, cur);
+      if (cur === documentNode) {
+        listPush(path, global);
         break;
       }
-      cur = cur.parentNode || null;
+      const id = weakMapGet(wrapperIds, cur);
+      if (id === undefined) break;
+      cur = wrapNullable(native.getParent(id));
     }
     return path;
   }
@@ -358,14 +598,14 @@
     let text;
     try {
       // QuickJS 的 `stack` 只有调用帧、不含 "Name: message"，两者拼起来上报。
-      text = String(err);
+      text = intrinsicString(err);
       const stack = err !== null && typeof err === 'object' ? err.stack : undefined;
       if (typeof stack === 'string' && stack !== '') text += '\n' + stack;
     } catch (_) {
       text = '<无法转成字符串的异常>';
     }
     // Rust 侧错误列表有字节配额；超长文本先在这里截断，不把整份复制过去。
-    if (text.length > maxErrorChars) text = text.slice(0, maxErrorChars);
+    if (text.length > maxErrorChars) text = stringSlice(text, 0, maxErrorChars);
     native.reportError(text);
   }
 
@@ -373,38 +613,20 @@
   // 且只在宿主驱动的用户点击期间生效；脚本自行 dispatch 的点击不会产生宿主动作。
   function maybeDispatchAnchorProtocol(target, event) {
     if (event.type !== 'click' || event.defaultPrevented) return;
-    if (typeof target._id === 'number') native.activateAnchor(target._id);
+    const id = weakMapGet(wrapperIds, target);
+    if (id !== undefined) native.activateAnchor(id);
   }
 
   class EventTarget {
     addEventListener(type, fn, options) {
       if (!fn) return;
       const capture = normalizeCapture(options);
-      const once = Boolean(options && typeof options === 'object' && options.once);
-      let map = listenerMap.get(this);
-      if (!map) {
-        map = new Map();
-        listenerMap.set(this, map);
-      }
-      let list = map.get(type);
-      if (!list) {
-        list = [];
-        map.set(type, list);
-      }
-      const exists = list.some((e) => e.fn === fn && e.capture === capture);
-      if (!exists) list.push({ fn, capture, once });
+      const once = intrinsicBoolean(options && typeof options === 'object' && options.once);
+      addListener(this, type, fn, capture, once);
     }
 
     removeEventListener(type, fn, options) {
-      const map = listenerMap.get(this);
-      if (!map) return;
-      const list = map.get(type);
-      if (!list) return;
-      const capture = normalizeCapture(options);
-      map.set(
-        type,
-        list.filter((e) => e.fn !== fn || e.capture !== capture)
-      );
+      removeListener(this, type, fn, normalizeCapture(options));
     }
 
     dispatchEvent(event) {
@@ -439,8 +661,13 @@
     }
   }
 
-  function wrapIdList(ids) {
-    return ids.map((id) => wrapNode(id));
+  // 原生桥返回的句柄列表（JSON 串）→ 包装对象数组。解析与遍历都只用捕获的内建；结果数组
+  // 本来就交给脚本，按下标赋值即可。
+  function wrapIdList(json) {
+    const ids = jsonParse(json);
+    const out = new intrinsicArray(ids.length);
+    for (let i = 0; i < ids.length; i++) out[i] = wrapNode(ids[i]);
+    return out;
   }
 
   function wrapNullable(id) {
@@ -450,93 +677,103 @@
   class Node extends EventTarget {
     constructor(id, nodeType, nodeName) {
       super();
-      Object.defineProperty(this, '_id', {
+      // `_id` 只作信息展示；垫片识别包装对象只看私有的 wrapperIds。
+      objectDefineProperty(this, '_id', {
+        __proto__: null,
         value: id,
         writable: false,
         enumerable: false,
         configurable: false,
       });
-      this.nodeType = nodeType;
-      this.nodeName = nodeName;
-      this.namespaceURI = null;
+      defineData(this, 'nodeType', nodeType);
+      defineData(this, 'nodeName', nodeName);
+      defineData(this, 'namespaceURI', null);
     }
     get ownerDocument() {
-      return this.nodeType === 9 ? null : global.document;
+      thisId(this);
+      return this.nodeType === 9 ? null : documentNode;
     }
     get parentNode() {
-      return wrapNullable(native.getParent(this._id));
+      return wrapNullable(native.getParent(thisId(this)));
     }
     get parentElement() {
-      const p = this.parentNode;
+      const p = wrapNullable(native.getParent(thisId(this)));
       return p && p.nodeType === 1 ? p : null;
     }
     get childNodes() {
-      return wrapIdList(JSON.parse(native.getChildNodesJson(this._id)));
+      return wrapIdList(native.getChildNodesJson(thisId(this)));
     }
     get firstChild() {
-      const list = this.childNodes;
+      const list = wrapIdList(native.getChildNodesJson(thisId(this)));
       return list.length > 0 ? list[0] : null;
     }
     get lastChild() {
-      const list = this.childNodes;
+      const list = wrapIdList(native.getChildNodesJson(thisId(this)));
       return list.length > 0 ? list[list.length - 1] : null;
     }
     get previousSibling() {
-      return wrapNullable(native.getSibling(this._id, -1, false));
+      return wrapNullable(native.getSibling(thisId(this), -1, false));
     }
     get nextSibling() {
-      return wrapNullable(native.getSibling(this._id, 1, false));
+      return wrapNullable(native.getSibling(thisId(this), 1, false));
     }
     get textContent() {
-      return native.getText(this._id);
+      return native.getText(thisId(this));
     }
     set textContent(val) {
-      domResult(native.setText(this._id, val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : intrinsicString(val)));
     }
     get nodeValue() {
-      if (this.nodeType === 3 || this.nodeType === 8) return native.getText(this._id);
+      const id = thisId(this);
+      if (this.nodeType === 3 || this.nodeType === 8) return native.getText(id);
       return null;
     }
     set nodeValue(val) {
+      const id = thisId(this);
       if (this.nodeType === 3 || this.nodeType === 8) {
-        domResult(native.setText(this._id, val == null ? '' : String(val)));
+        domResult(native.setText(id, val == null ? '' : intrinsicString(val)));
       }
     }
     get isConnected() {
-      return native.isConnected(this._id);
+      return native.isConnected(thisId(this));
     }
     appendChild(child) {
-      domResult(native.appendChild(this._id, idOf(child, 'node')));
+      domResult(native.appendChild(thisId(this), idOf(child, 'node')));
       return child;
     }
     insertBefore(newChild, refChild) {
+      const id = thisId(this);
       const refId = refChild == null ? -1 : idOf(refChild, 'child');
-      domResult(native.insertBefore(this._id, idOf(newChild, 'node'), refId));
+      domResult(native.insertBefore(id, idOf(newChild, 'node'), refId));
       return newChild;
     }
     removeChild(child) {
-      domResult(native.removeChild(this._id, idOf(child, 'child')));
+      domResult(native.removeChild(thisId(this), idOf(child, 'child')));
       return child;
     }
     replaceChild(newChild, oldChild) {
-      domResult(native.replaceChild(this._id, idOf(newChild, 'node'), idOf(oldChild, 'child')));
+      const id = thisId(this);
+      domResult(native.replaceChild(id, idOf(newChild, 'node'), idOf(oldChild, 'child')));
       return oldChild;
     }
     cloneNode(deep) {
-      return wrapNode(domResult(native.cloneNode(this._id, Boolean(deep))));
+      return wrapNode(domResult(native.cloneNode(thisId(this), intrinsicBoolean(deep))));
     }
     contains(other) {
+      const id = thisId(this);
       if (other == null) return false;
-      return native.contains(this._id, idOf(other, 'other'));
+      return native.contains(id, idOf(other, 'other'));
     }
     compareDocumentPosition(other) {
-      return native.comparePos(this._id, idOf(other, 'other'));
+      return native.comparePos(thisId(this), idOf(other, 'other'));
     }
     hasChildNodes() {
-      return this.childNodes.length > 0;
+      return jsonParse(native.getChildNodesJson(thisId(this))).length > 0;
     }
     remove() {
-      if (this.parentNode) this.parentNode.removeChild(this);
+      const id = thisId(this);
+      const parent = native.getParent(id);
+      if (parent >= 0) domResult(native.removeChild(parent, id));
     }
   }
 
@@ -551,13 +788,13 @@
       super(id, 3, '#text');
     }
     get data() {
-      return native.getText(this._id);
+      return native.getText(thisId(this));
     }
     set data(val) {
-      domResult(native.setText(this._id, val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : intrinsicString(val)));
     }
     get length() {
-      return this.data.length;
+      return native.getText(thisId(this)).length;
     }
   }
 
@@ -566,10 +803,10 @@
       super(id, 8, '#comment');
     }
     get data() {
-      return native.getText(this._id);
+      return native.getText(thisId(this));
     }
     set data(val) {
-      domResult(native.setText(this._id, val == null ? '' : String(val)));
+      domResult(native.setText(thisId(this), val == null ? '' : intrinsicString(val)));
     }
   }
 
@@ -578,146 +815,156 @@
       super(id, 11, '#document-fragment');
     }
     get children() {
-      return wrapIdList(JSON.parse(native.getChildrenJson(this._id)));
+      return wrapIdList(native.getChildrenJson(thisId(this)));
     }
     querySelector(sel) {
-      return wrapNullable(native.queryOne(this._id, String(sel)));
+      return wrapNullable(native.queryOne(thisId(this), intrinsicString(sel)));
     }
     querySelectorAll(sel) {
-      return wrapIdList(JSON.parse(native.queryAllJson(this._id, String(sel))));
+      return wrapIdList(native.queryAllJson(thisId(this), intrinsicString(sel)));
     }
   }
 
   class Element extends Node {
     constructor(id, tagLower) {
-      super(id, 1, tagLower.toUpperCase());
-      this.tagName = tagLower.toUpperCase();
-      this._style = createStyleProxy(id);
-      this._classList = new DOMTokenList(id);
-      this._dataset = createDatasetProxy(id);
+      const upper = stringToUpperCase(tagLower);
+      super(id, 1, upper);
+      defineData(this, 'tagName', upper);
+      defineData(this, '_style', createStyleProxy(id));
+      defineData(this, '_classList', new DOMTokenList(id));
+      defineData(this, '_dataset', createDatasetProxy(id));
     }
     get style() {
+      thisId(this);
       return this._style;
     }
     get classList() {
+      thisId(this);
       return this._classList;
     }
     get dataset() {
+      thisId(this);
       return this._dataset;
     }
     get id() {
-      return native.getAttr(this._id, 'id') || '';
+      return native.getAttr(thisId(this), 'id') || '';
     }
     set id(val) {
-      native.setAttr(this._id, 'id', String(val));
+      native.setAttr(thisId(this), 'id', intrinsicString(val));
     }
     get className() {
-      return native.getAttr(this._id, 'class') || '';
+      return native.getAttr(thisId(this), 'class') || '';
     }
     set className(val) {
-      native.setAttr(this._id, 'class', String(val));
+      native.setAttr(thisId(this), 'class', intrinsicString(val));
     }
     get href() {
-      return native.getAttr(this._id, 'href') || '';
+      return native.getAttr(thisId(this), 'href') || '';
     }
     set href(val) {
-      native.setAttr(this._id, 'href', String(val));
+      native.setAttr(thisId(this), 'href', intrinsicString(val));
     }
     get src() {
-      return native.getAttr(this._id, 'src') || '';
+      return native.getAttr(thisId(this), 'src') || '';
     }
     set src(val) {
-      native.setAttr(this._id, 'src', String(val));
+      native.setAttr(thisId(this), 'src', intrinsicString(val));
     }
     get type() {
-      return native.getAttr(this._id, 'type') || '';
+      return native.getAttr(thisId(this), 'type') || '';
     }
     set type(val) {
-      native.setAttr(this._id, 'type', String(val));
+      native.setAttr(thisId(this), 'type', intrinsicString(val));
     }
     get value() {
-      const v = native.getAttr(this._id, 'value');
+      const v = native.getAttr(thisId(this), 'value');
       return v === null ? '' : v;
     }
     set value(val) {
-      native.setAttr(this._id, 'value', String(val));
+      native.setAttr(thisId(this), 'value', intrinsicString(val));
     }
     get checked() {
-      return native.hasAttr(this._id, 'checked');
+      return native.hasAttr(thisId(this), 'checked');
     }
     set checked(val) {
-      if (val) native.setAttr(this._id, 'checked', '');
-      else native.removeAttr(this._id, 'checked');
+      const id = thisId(this);
+      if (val) native.setAttr(id, 'checked', '');
+      else native.removeAttr(id, 'checked');
     }
     get disabled() {
-      return native.hasAttr(this._id, 'disabled');
+      return native.hasAttr(thisId(this), 'disabled');
     }
     set disabled(val) {
-      if (val) native.setAttr(this._id, 'disabled', '');
-      else native.removeAttr(this._id, 'disabled');
+      const id = thisId(this);
+      if (val) native.setAttr(id, 'disabled', '');
+      else native.removeAttr(id, 'disabled');
     }
     get innerHTML() {
-      return native.getInnerHtml(this._id);
+      return native.getInnerHtml(thisId(this));
     }
     set innerHTML(val) {
-      domResult(native.setInnerHtml(this._id, val == null ? '' : String(val)));
+      domResult(native.setInnerHtml(thisId(this), val == null ? '' : intrinsicString(val)));
     }
     get outerHTML() {
-      return native.getOuterHtml(this._id);
+      return native.getOuterHtml(thisId(this));
     }
     get text() {
-      return this.textContent;
+      return native.getText(thisId(this));
     }
     set text(val) {
-      this.textContent = val;
+      domResult(native.setText(thisId(this), val == null ? '' : intrinsicString(val)));
     }
     get children() {
-      return wrapIdList(JSON.parse(native.getChildrenJson(this._id)));
+      return wrapIdList(native.getChildrenJson(thisId(this)));
     }
     get firstElementChild() {
-      const c = this.children;
+      const c = wrapIdList(native.getChildrenJson(thisId(this)));
       return c.length > 0 ? c[0] : null;
     }
     get lastElementChild() {
-      const c = this.children;
+      const c = wrapIdList(native.getChildrenJson(thisId(this)));
       return c.length > 0 ? c[c.length - 1] : null;
     }
     get previousElementSibling() {
-      return wrapNullable(native.getSibling(this._id, -1, true));
+      return wrapNullable(native.getSibling(thisId(this), -1, true));
     }
     get nextElementSibling() {
-      return wrapNullable(native.getSibling(this._id, 1, true));
+      return wrapNullable(native.getSibling(thisId(this), 1, true));
     }
     get attributes() {
-      const pairs = JSON.parse(native.getAttrsJson(this._id));
-      return pairs.map(([name, value]) => ({ name, value, specified: true }));
+      const pairs = jsonParse(native.getAttrsJson(thisId(this)));
+      const list = newList();
+      for (let i = 0; i < pairs.length; i++) {
+        listPush(list, { name: pairs[i][0], value: pairs[i][1], specified: true });
+      }
+      return toScriptArray(list);
     }
     getAttribute(name) {
-      return native.getAttr(this._id, String(name));
+      return native.getAttr(thisId(this), intrinsicString(name));
     }
     setAttribute(name, value) {
-      native.setAttr(this._id, String(name), String(value));
+      native.setAttr(thisId(this), intrinsicString(name), intrinsicString(value));
     }
     removeAttribute(name) {
-      native.removeAttr(this._id, String(name));
+      native.removeAttr(thisId(this), intrinsicString(name));
     }
     hasAttribute(name) {
-      return native.hasAttr(this._id, String(name));
+      return native.hasAttr(thisId(this), intrinsicString(name));
     }
     querySelector(sel) {
-      return wrapNullable(native.queryOne(this._id, String(sel)));
+      return wrapNullable(native.queryOne(thisId(this), intrinsicString(sel)));
     }
     querySelectorAll(sel) {
-      return wrapIdList(JSON.parse(native.queryAllJson(this._id, String(sel))));
+      return wrapIdList(native.queryAllJson(thisId(this), intrinsicString(sel)));
     }
     getElementsByTagName(tag) {
-      return wrapIdList(JSON.parse(native.getByTagJson(this._id, String(tag))));
+      return wrapIdList(native.getByTagJson(thisId(this), intrinsicString(tag)));
     }
     getElementsByClassName(cls) {
-      return wrapIdList(JSON.parse(native.getByClassJson(this._id, String(cls))));
+      return wrapIdList(native.getByClassJson(thisId(this), intrinsicString(cls)));
     }
     matches(sel) {
-      return native.matches(this._id, String(sel));
+      return native.matches(thisId(this), intrinsicString(sel));
     }
     webkitMatchesSelector(sel) {
       return this.matches(sel);
@@ -731,21 +978,22 @@
       return null;
     }
     click() {
+      thisId(this);
       const ev = new Event('click', { bubbles: true, cancelable: true });
       this.dispatchEvent(ev);
     }
     getBoundingClientRect() {
-      return JSON.parse(native.getRectJson(this._id));
+      return jsonParse(native.getRectJson(thisId(this)));
     }
     getClientRects() {
-      const r = this.getBoundingClientRect();
+      const r = jsonParse(native.getRectJson(thisId(this)));
       return r.width > 0 || r.height > 0 ? [r] : [];
     }
     get offsetWidth() {
-      return this.getBoundingClientRect().width;
+      return jsonParse(native.getRectJson(thisId(this))).width;
     }
     get offsetHeight() {
-      return this.getBoundingClientRect().height;
+      return jsonParse(native.getRectJson(thisId(this))).height;
     }
     get clientWidth() {
       return this.offsetWidth;
@@ -764,68 +1012,106 @@
     }
   }
 
-  class HTMLElement extends Element {}
+  let activeElement = null;
+  function emit(target, type, bubbles) {
+    reflectApply(originalDispatch, target, [new Event(type, { bubbles })]);
+  }
+  function focusElement(target) {
+    if (target === activeElement || (target && target.disabled)) return;
+    const previous = activeElement;
+    activeElement = null;
+    if (previous) {
+      emit(previous, 'blur', false);
+      emit(previous, 'focusout', true);
+    }
+    if (target) {
+      activeElement = target;
+      emit(target, 'focus', false);
+      emit(target, 'focusin', true);
+    }
+  }
+  function setOpen(id, flag) {
+    if (native.hasAttr(id, 'open') === flag) return;
+    if (flag) native.setAttr(id, 'open', '');
+    else native.removeAttr(id, 'open');
+    scheduleCallback(() => emit(wrapNode(id), 'toggle', false), 0, false, []);
+  }
+
+  class HTMLElement extends Element {
+    focus() { focusElement(this); }
+    blur() { if (activeElement === this) focusElement(null); }
+    get open() { return native.hasAttr(this._id, 'open'); }
+    set open(flag) { setOpen(this._id, Boolean(flag)); }
+  }
 
   class Document extends Node {
     constructor(id) {
       super(id, 9, '#document');
-      this.compatMode = 'CSS1Compat';
-      this.defaultView = global;
-      this.location = global.location;
-      this.implementation = {
+      defineData(this, 'compatMode', 'CSS1Compat');
+      defineData(this, 'defaultView', global);
+      defineData(this, 'location', global.location);
+      defineData(this, 'implementation', {
         createHTMLDocument() {
           return wrapNode(domResult(native.createSubDocument()));
         },
-      };
+      });
     }
+    get activeElement() { return activeElement || this.body; }
     get readyState() {
+      thisId(this);
       return readyStateValue;
     }
     get documentElement() {
-      return wrapNullable(native.getSpecialNode(this._id, 'html'));
+      return wrapNullable(native.getSpecialNode(thisId(this), 'html'));
     }
     get head() {
-      return wrapNullable(native.getSpecialNode(this._id, 'head'));
+      return wrapNullable(native.getSpecialNode(thisId(this), 'head'));
     }
     get body() {
-      return wrapNullable(native.getSpecialNode(this._id, 'body'));
+      return wrapNullable(native.getSpecialNode(thisId(this), 'body'));
     }
     createElement(tag) {
-      return wrapNode(domResult(native.createElem(String(tag))));
+      thisId(this);
+      return wrapNode(domResult(native.createElem(intrinsicString(tag))));
     }
     createElementNS(_, tag) {
       return this.createElement(tag);
     }
     createTextNode(text) {
-      return wrapNode(domResult(native.createText(String(text))));
+      thisId(this);
+      return wrapNode(domResult(native.createText(intrinsicString(text))));
     }
     createComment(text) {
-      return wrapNode(domResult(native.createComment(String(text))));
+      thisId(this);
+      return wrapNode(domResult(native.createComment(intrinsicString(text))));
     }
     createDocumentFragment() {
+      thisId(this);
       return wrapNode(domResult(native.createFragment()));
     }
     getElementById(id) {
-      return wrapNullable(native.getById(this._id, String(id)));
+      return wrapNullable(native.getById(thisId(this), intrinsicString(id)));
     }
     getElementsByTagName(tag) {
-      return wrapIdList(JSON.parse(native.getByTagJson(this._id, String(tag))));
+      return wrapIdList(native.getByTagJson(thisId(this), intrinsicString(tag)));
     }
     getElementsByClassName(cls) {
-      return wrapIdList(JSON.parse(native.getByClassJson(this._id, String(cls))));
+      return wrapIdList(native.getByClassJson(thisId(this), intrinsicString(cls)));
     }
     querySelector(sel) {
-      return wrapNullable(native.queryOne(this._id, String(sel)));
+      return wrapNullable(native.queryOne(thisId(this), intrinsicString(sel)));
     }
     querySelectorAll(sel) {
-      return wrapIdList(JSON.parse(native.queryAllJson(this._id, String(sel))));
+      return wrapIdList(native.queryAllJson(thisId(this), intrinsicString(sel)));
     }
   }
 
+  // 节点交给脚本的唯一入口。句柄只来自原生桥的返回值（不经过任何脚本可改写的内建）；
+  // getNodeInfoJson 同时校验句柄（已回收 / 代际不符抛 InvalidStateError）并把节点标为已暴露。
   function wrapNode(id) {
-    const cached = nodeCache.get(id);
-    if (cached) return cached;
-    const info = JSON.parse(native.getNodeInfoJson(id));
+    const cached = mapGet(nodeCache, id);
+    if (cached !== undefined) return cached;
+    const info = jsonParse(native.getNodeInfoJson(id));
     let inst;
     if (info.nodeType === 9) {
       inst = new Document(id);
@@ -838,7 +1124,8 @@
     } else {
       inst = new DocumentFragment(id);
     }
-    nodeCache.set(id, inst);
+    mapSet(nodeCache, id, inst);
+    weakMapSet(wrapperIds, inst, id);
     return inst;
   }
 
@@ -865,7 +1152,7 @@
     },
     set href(val) {
       // 仅在宿主驱动的用户点击期间生效（Rust 侧判定协议与用户激活），否则静默忽略。
-      native.navigate(String(val));
+      native.navigate(intrinsicString(val));
     },
     protocol: 'about:',
     hostname: '',
@@ -887,25 +1174,26 @@
   global.Event = Event;
   global.CustomEvent = CustomEvent;
 
-  global.document = wrapNode(0);
+  const documentNode = wrapNode(documentHandle);
+  global.document = documentNode;
 
   global.getComputedStyle = function (el) {
-    const raw = JSON.parse(native.getComputedStyleJson(idOf(el, 'elt')));
+    const raw = jsonParse(native.getComputedStyleJson(idOf(el, 'elt')));
     return createComputedStyleProxy(raw);
   };
 
   // 确定性 Date：QuickJS 没有宿主时钟 / 时区钩子，这里把全局 Date 包成「虚拟时钟 + 固定 UTC」：
   // 当前时间取 Rust 侧虚拟时钟（native.now），按本地时间解释的构造 / 解析 / 读写 / 格式化
   // 一律改走 UTC，结果与宿主机时区无关（不调用任何读宿主时区的原生实现）。
-  const NativeDate = Date;
+  const NativeDate = intrinsicDate;
   const nativeDateProto = NativeDate.prototype;
   const nativeUTC = NativeDate.UTC;
   const nativeGetTime = nativeDateProto.getTime;
   const nativeSetTime = nativeDateProto.setTime;
   const nativeSetUTCFullYear = nativeDateProto.setUTCFullYear;
   const nativeSetUTCHours = nativeDateProto.setUTCHours;
-  const reflectConstruct = Reflect.construct;
-  const mathFloor = Math.floor;
+  const reflectConstruct = intrinsicReflect.construct;
+  const mathFloor = intrinsicMath.floor;
   const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -1043,8 +1331,9 @@
   }
 
   function dpTzAbbr(sp, st) {
-    for (const [name, offset] of tzAbbreviations) {
-      if (dpMatch(sp, st, name)) return offset;
+    for (let i = 0; i < tzAbbreviations.length; i++) {
+      const entry = tzAbbreviations[i];
+      if (dpMatch(sp, st, entry[0])) return entry[1];
     }
     return null;
   }
@@ -1251,9 +1540,9 @@
   }
 
   function parseAsUtc(value) {
-    const str = String(value);
+    const str = intrinsicString(value);
     const n = str.length < 127 ? str.length : 127;
-    const sp = new Array(n + 1);
+    const sp = new intrinsicArray(n + 1);
     for (let i = 0; i < n; i++) {
       let c = str.charCodeAt(i);
       if (c > 255) c = c === 0x2212 ? 45 : 120;
@@ -1273,7 +1562,7 @@
   }
 
   function pad(n, width) {
-    return String(n).padStart(width, '0');
+    return stringPadStart(intrinsicString(n), width, '0');
   }
 
   function timeValue(d) {
@@ -1320,7 +1609,7 @@
     } else if (args.length === 1) {
       const v = args[0];
       if (v instanceof NativeDate) t = timeValue(v);
-      else t = typeof v === 'string' ? parseAsUtc(v) : Number(v);
+      else t = typeof v === 'string' ? parseAsUtc(v) : intrinsicNumber(v);
     } else {
       t = reflectApply(nativeUTC, NativeDate, args);
     }
@@ -1328,11 +1617,17 @@
   }
 
   function defineHidden(obj, name, value) {
-    Object.defineProperty(obj, name, { value, writable: true, configurable: true, enumerable: false });
+    objectDefineProperty(obj, name, {
+      __proto__: null,
+      value,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
   }
 
-  Object.defineProperty(FlDate, 'length', { value: 7, configurable: true });
-  Object.defineProperty(FlDate, 'prototype', { value: nativeDateProto, writable: false });
+  intrinsicObject.defineProperty(FlDate, 'length', { value: 7, configurable: true });
+  intrinsicObject.defineProperty(FlDate, 'prototype', { value: nativeDateProto, writable: false });
   defineHidden(nativeDateProto, 'constructor', FlDate);
   defineHidden(FlDate, 'UTC', nativeUTC);
   defineHidden(FlDate, 'parse', function parse(s) {
@@ -1380,20 +1675,20 @@
   global.Date = FlDate;
 
   // Math.random 使用固定种子的 mulberry32（种子来自 ScriptConfig::random_seed）。
-  let randomState = Number(options.randomSeed) >>> 0;
-  Math.random = function random() {
+  let randomState = intrinsicNumber(options.randomSeed) >>> 0;
+  intrinsicMath.random = function random() {
     randomState = (randomState + 0x6d2b79f5) >>> 0;
     let t = randomState;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    t = mathImul(t ^ (t >>> 15), t | 1);
+    t ^= t + mathImul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 
   function scheduleCallback(fn, delayMs, repeat, extraArgs) {
     if (typeof fn !== 'function') return 0;
-    const delay = Math.max(0, Number(delayMs) || 0);
-    const id = native.scheduleTimer(delay, Boolean(repeat));
-    timerCallbacks.set(id, { fn, repeat: Boolean(repeat), args: extraArgs });
+    const delay = mathMax(0, intrinsicNumber(delayMs) || 0);
+    const id = native.scheduleTimer(delay, intrinsicBoolean(repeat));
+    mapSet(timerCallbacks, id, { __proto__: null, fn, repeat: intrinsicBoolean(repeat), args: extraArgs });
     return id;
   }
 
@@ -1401,23 +1696,23 @@
     return scheduleCallback(fn, delayMs, false, args);
   };
   global.clearTimeout = function (id) {
-    timerCallbacks.delete(Number(id));
-    native.cancelTimer(Number(id));
+    mapDelete(timerCallbacks, intrinsicNumber(id));
+    native.cancelTimer(intrinsicNumber(id));
   };
   global.setInterval = function (fn, delayMs, ...args) {
-    const interval = Math.max(16, Number(delayMs) || 16);
+    const interval = mathMax(16, intrinsicNumber(delayMs) || 16);
     return scheduleCallback(fn, interval, true, args);
   };
   global.clearInterval = function (id) {
-    timerCallbacks.delete(Number(id));
-    native.cancelTimer(Number(id));
+    mapDelete(timerCallbacks, intrinsicNumber(id));
+    native.cancelTimer(intrinsicNumber(id));
   };
   global.requestAnimationFrame = function (fn) {
     return scheduleCallback(fn, 16, false, []);
   };
   global.cancelAnimationFrame = function (id) {
-    timerCallbacks.delete(Number(id));
-    native.cancelTimer(Number(id));
+    mapDelete(timerCallbacks, intrinsicNumber(id));
+    native.cancelTimer(intrinsicNumber(id));
   };
 
   // ---------- 调用栈不暴露垫片函数 ----------
@@ -1427,7 +1722,7 @@
   // CallSite 回调的唯一途径（引擎读的是上下文内部字段，不是属性），在任何词典脚本运行前删掉它；
   // 之后给 `Error.prepareStackTrace` 赋值只会建一个普通属性，引擎不再理会。
   // `Error.captureStackTrace` 保留：没有 prepareStackTrace 时它只写入字符串形式的 `stack`。
-  delete Error.prepareStackTrace;
+  delete intrinsicError.prepareStackTrace;
 
   // ---------- C 内建长循环防护 ----------
   // QuickJS 的中断回调只在 JS 轮询点被调用。下面这些 C 内建的循环不经过轮询点，而循环次数由脚本
@@ -1441,8 +1736,9 @@
   // - 字符串 indexOf / lastIndexOf / includes / split / replace / replaceAll 用朴素子串搜索，
   //   最坏 O(n·m)（几十 MB 的串上等于不返回）。
   // find / findIndex / findLast / findLastIndex 每个下标都调用回调（回调经过轮询点）；at / push /
-  // pop / with / toReversed / toSpliced / Array.from 的循环要么 O(1)、要么每步分配内存而先撞上
-  // JS 堆上限，不需要处理。
+  // pop 是 O(1)；with / toReversed / toSpliced 每次调用分配与长度成正比的新数组（单次受 JS 堆上限
+  // 约束，但循环调用时旧数组被回收，并不会撞上上限），其复制循环由内置 QuickJS 补丁按长度计费
+  // （third_party/rquickjs-sys/PATCHES.md P7），这里不处理；Array.from 调用前过检查点（见下）。
   //
   // 处理方式：
   // - 真数组（native.arrayLength 判定：Array.isArray 且不是 Proxy）且长度不超过 ARRAY_NATIVE_LIMIT
@@ -1454,28 +1750,24 @@
   //   JS 比较器；
   // - 字符串搜索的最坏代价（剩余长度 × 模式长度）超过 STRING_SEARCH_NATIVE_COST 时改用线性的 KMP；
   // - 其他单次耗时与数据量成正比、但数据量受 JS 堆上限约束的内建（字符串转换、类型化数组、JSON
-  //   等）在调用前过一次检查点（native.checkpoint），超时后不必再等 QuickJS 的 1 万个轮询点。
-  const NativeObject = Object;
-  const NativeArray = Array;
-  const NativeProxy = Proxy;
-  const NativeInt32Array = Int32Array;
-  const NativeString = String;
-  const ArrayProto = Array.prototype;
+  //   等）在调用前过一次检查点（native.checkpoint），超时后不必再等 QuickJS 的一个中断间隔（1000 个轮询点）。
+  const NativeObject = intrinsicObject;
+  const NativeArray = intrinsicArray;
+  const NativeInt32Array = intrinsicInt32Array;
+  const NativeString = intrinsicString;
+  const ArrayProto = intrinsicArray.prototype;
   const nativeArrayJoin = ArrayProto.join;
-  const arrayIsArray = Array.isArray;
-  const objectDefineProperty = Object.defineProperty;
-  const objectGetPrototypeOf = Object.getPrototypeOf;
-  const reflectGet = Reflect.get;
-  const reflectSet = Reflect.set;
-  const reflectHas = Reflect.has;
-  const reflectDeleteProperty = Reflect.deleteProperty;
-  const reflectDefineProperty = Reflect.defineProperty;
-  const reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
-  const symbolSpecies = Symbol.species;
-  const symbolSpreadable = Symbol.isConcatSpreadable;
-  const symbolSplit = Symbol.split;
-  const symbolReplace = Symbol.replace;
-  const symbolMatch = Symbol.match;
+  const arrayIsArray = intrinsicArray.isArray;
+  const objectGetPrototypeOf = intrinsicObject.getPrototypeOf;
+  const reflectHas = intrinsicReflect.has;
+  const reflectDeleteProperty = intrinsicReflect.deleteProperty;
+  const reflectDefineProperty = intrinsicReflect.defineProperty;
+  const reflectGetOwnPropertyDescriptor = intrinsicReflect.getOwnPropertyDescriptor;
+  const symbolSpecies = intrinsicSymbol.species;
+  const symbolSpreadable = intrinsicSymbol.isConcatSpreadable;
+  const symbolSplit = intrinsicSymbol.split;
+  const symbolReplace = intrinsicSymbol.replace;
+  const symbolMatch = intrinsicSymbol.match;
   const ARRAY_NATIVE_LIMIT = 1 << 20;
   const SORT_NATIVE_COST = 1 << 27;
   const STRING_SEARCH_NATIVE_COST = 1 << 24;
@@ -1530,14 +1822,14 @@
 
   function requireObjectCoercible(value, method) {
     if (value === null || value === undefined) {
-      throw new TypeError(method + ' called on null or undefined');
+      throw new intrinsicTypeError(method + ' called on null or undefined');
     }
   }
 
   function createDataPropertyOrThrow(target, key, value) {
     const desc = { __proto__: null, value, writable: true, enumerable: true, configurable: true };
     if (!reflectDefineProperty(target, key, desc)) {
-      throw new TypeError('Cannot define property ' + NativeString(key));
+      throw new intrinsicTypeError('Cannot define property ' + NativeString(key));
     }
   }
 
@@ -1549,7 +1841,7 @@
       if (C === null) C = undefined;
     }
     if (C === undefined) return new NativeArray(length);
-    if (typeof C !== 'function') throw new TypeError('species is not a constructor');
+    if (typeof C !== 'function') throw new intrinsicTypeError('species is not a constructor');
     return reflectConstruct(C, [length]);
   }
 
@@ -1616,7 +1908,7 @@
   function isConcatSpreadable(value) {
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
     const spreadable = value[symbolSpreadable];
-    if (spreadable !== undefined) return Boolean(spreadable);
+    if (spreadable !== undefined) return intrinsicBoolean(spreadable);
     return arrayIsArray(value);
   }
 
@@ -1641,17 +1933,17 @@
           const E = i < 0 ? O : items[i];
           if (isConcatSpreadable(E)) {
             const len = toLength(E.length);
-            if (n + len > MAX_SAFE_LENGTH) throw new TypeError('Array too long');
+            if (n + len > MAX_SAFE_LENGTH) throw new intrinsicTypeError('Array too long');
             for (let k = 0; k < len; k++, n++) {
               if (reflectHas(E, k)) createDataPropertyOrThrow(A, n, E[k]);
             }
           } else {
-            if (n >= MAX_SAFE_LENGTH) throw new TypeError('Array too long');
+            if (n >= MAX_SAFE_LENGTH) throw new intrinsicTypeError('Array too long');
             createDataPropertyOrThrow(A, n, E);
             n++;
           }
         }
-        if (!reflectSet(A, 'length', n)) throw new TypeError('Cannot set length');
+        if (!reflectSet(A, 'length', n)) throw new intrinsicTypeError('Cannot set length');
         return A;
       },
     }.concat;
@@ -1670,7 +1962,7 @@
           target, element, toLength(element.length), targetIndex, depth - 1, undefined, undefined
         );
       } else {
-        if (targetIndex >= MAX_SAFE_LENGTH) throw new TypeError('Array too long');
+        if (targetIndex >= MAX_SAFE_LENGTH) throw new intrinsicTypeError('Array too long');
         createDataPropertyOrThrow(target, targetIndex, element);
         targetIndex++;
       }
@@ -1705,7 +1997,7 @@
         requireObjectCoercible(this, 'Array.prototype.flatMap');
         const O = NativeObject(this);
         const sourceLen = toLength(O.length);
-        if (typeof mapper !== 'function') throw new TypeError('flatMap mapper is not a function');
+        if (typeof mapper !== 'function') throw new intrinsicTypeError('flatMap mapper is not a function');
         const A = arraySpeciesCreate(O, 0);
         flattenIntoArray(A, O, sourceLen, 0, 1, mapper, thisArg);
         return A;
@@ -1716,7 +2008,7 @@
 
   // 类型化数组：长度受 JS 堆上限约束（sort / toSorted 等在下面统一过检查点：单次调用的 C 循环
   // 不超过 O(n log n)，n 受堆上限约束）；join 每个元素都要转字符串，长数组改成 JS 循环。
-  const TypedArrayProto = objectGetPrototypeOf(Uint8Array.prototype);
+  const TypedArrayProto = objectGetPrototypeOf(intrinsicUint8Array.prototype);
   const typedArrayLength = reflectGetOwnPropertyDescriptor(TypedArrayProto, 'length').get;
 
   {
@@ -1739,9 +2031,9 @@
   }
 
   // ---- 字符串搜索 ----
-  const stringProto = String.prototype;
-  const regExpSourceGetter = reflectGetOwnPropertyDescriptor(RegExp.prototype, 'source').get;
-  const RegExpProto = RegExp.prototype;
+  const stringProto = intrinsicString.prototype;
+  const regExpSourceGetter = reflectGetOwnPropertyDescriptor(intrinsicRegExp.prototype, 'source').get;
+  const RegExpProto = intrinsicRegExp.prototype;
 
   function kmpTable(pat, reversed) {
     const m = pat.length;
@@ -1809,7 +2101,7 @@
   function isRegExpValue(value) {
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
     const matcher = value[symbolMatch];
-    if (matcher !== undefined) return Boolean(matcher);
+    if (matcher !== undefined) return intrinsicBoolean(matcher);
     if (value === RegExpProto) return false;
     try {
       reflectApply(regExpSourceGetter, value, []);
@@ -1843,7 +2135,7 @@
         requireObjectCoercible(this, 'String.prototype.includes');
         const S = `${this}`;
         if (isRegExpValue(searchString)) {
-          throw new TypeError('First argument to String.prototype.includes must not be a regular expression');
+          throw new intrinsicTypeError('First argument to String.prototype.includes must not be a regular expression');
         }
         const search = `${searchString}`;
         const start = clampPosition(position, S.length);
@@ -1965,7 +2257,7 @@
             const flags = searchValue.flags;
             requireObjectCoercible(flags, 'String.prototype.replaceAll');
             if (!reflectApply(nativeStringIncludes, `${flags}`, ['g'])) {
-              throw new TypeError('replaceAll must be called with a global RegExp');
+              throw new intrinsicTypeError('replaceAll must be called with a global RegExp');
             }
           }
           const replacer = searchValue[symbolReplace];
@@ -2064,19 +2356,18 @@
   ]) {
     checkpointed(TypedArrayProto, name);
   }
-  checkpointed(JSON, 'parse');
-  checkpointed(JSON, 'stringify');
-  checkpointed(Array, 'from');
+  checkpointed(intrinsicJSON, 'parse');
+  checkpointed(intrinsicJSON, 'stringify');
+  checkpointed(intrinsicArray, 'from');
   for (const name of ['keys', 'values', 'entries', 'assign', 'getOwnPropertyNames', 'fromEntries']) {
     checkpointed(NativeObject, name);
   }
-  if (typeof ArrayBuffer.prototype.slice === 'function') checkpointed(ArrayBuffer.prototype, 'slice');
+  if (typeof intrinsicArrayBuffer.prototype.slice === 'function') checkpointed(intrinsicArrayBuffer.prototype, 'slice');
 
   // 宿主入口：作为返回值交给 Rust 持有，不挂到全局。函数体只用初始化时捕获的原始实现，
   // 词典脚本改写 EventTarget.prototype 等只会影响它自己的监听器，不影响宿主点击的匹配结果
   // （选择器匹配在 Rust 侧完成）。
   const originalDispatch = EventTarget.prototype.dispatchEvent;
-  const documentNode = global.document;
   return {
     fireDomContentLoaded() {
       readyStateValue = 'interactive';
@@ -2093,10 +2384,22 @@
       const ev = new Event('click', { bubbles: true, cancelable: true });
       reflectApply(originalDispatch, target, [ev]);
     },
+    dispatchFocus(id) {
+      focusElement(wrapNode(id));
+    },
+    dispatchDetails(id) {
+      setOpen(id, !native.hasAttr(id, 'open'));
+    },
+    dispatchValue(id, value) {
+      const target = wrapNode(id);
+      native.setAttr(id, 'value', value);
+      emit(target, 'input', true);
+      emit(target, 'change', true);
+    },
     invokeTimer(id, nowMs) {
-      const entry = timerCallbacks.get(id);
+      const entry = mapGet(timerCallbacks, id);
       if (!entry) return;
-      if (!entry.repeat) timerCallbacks.delete(id);
+      if (!entry.repeat) mapDelete(timerCallbacks, id);
       const args = entry.args.length > 0 ? entry.args : [nowMs];
       try {
         reflectApply(entry.fn, global, args);
@@ -2105,5 +2408,9 @@
       }
     },
     reportError,
+    // 原生桥遇到无效节点句柄（伪造、越界、已回收或代际不符）时经它抛 DOMException。
+    invalidNodeError(message) {
+      return new DOMException(message, 'InvalidStateError');
+    },
   };
 });

@@ -2,7 +2,7 @@
 //!
 //! 对齐 Blink `ruby_utils.cc` / `JustificationUtils` 与 CSS Ruby / Writing Modes 规范：
 //! - `ruby-align: space-around`：在 CJK 扩展机会之间均分间距，并在首尾各留半个间距（拉丁整词无内部机会时首尾各半居中）；
-//! - `ruby-overhang: auto`：当 `<rt>` 宽于基文时，允许首尾探出相邻普通文本最多 `min(base_inset, rt_font_size / 2)`；
+//! - `ruby-overhang: auto`：当 `<rt>` 宽于基文时，允许首尾探出相邻普通文本最多 `min(base_inset, 注音整数像素字号 / 2)`；
 //! - 纵中横：保留能放下的自然字宽，否则按顺序尝试窄字形，最后才等比压缩原始字形的横向尺寸。
 
 use rustybuzz::ttf_parser::Tag;
@@ -10,6 +10,14 @@ use rustybuzz::Feature;
 
 use crate::fonts::{FontMetrics, LoadedFont};
 use crate::text::{is_cjk_expansion_char, shape_run, ShapeOptions, ShapedGlyph, ShapedRun};
+
+/// 词间空格之后或中日韩文字的两侧可以分配额外间距。
+pub(crate) fn ruby_expansion_gap(left: &str, right: &str) -> bool {
+    left.chars()
+        .next_back()
+        .is_some_and(|ch| ch == ' ' || is_cjk_expansion_char(ch))
+        || right.chars().next().is_some_and(is_cjk_expansion_char)
+}
 
 /// 对一条 Ruby 基文或注音的字素簇前进宽度按 `ruby-align: space-around` 展开到 `target_size`。
 ///
@@ -29,17 +37,11 @@ pub fn distribute_ruby_space_around(
         return (natural_advances.to_vec(), 0.0);
     }
 
-    // 统计相邻字素簇之间的内部扩展机会（对齐 Blink `JustificationUtils`：
-    // 空格只在自身计 1 次扩展机会，不再同时在前一字素簇后重复计入；CJK 字符在两侧计扩展机会）。
+    // 统计相邻字素簇之间的内部扩展机会（任意一侧为 CJK 字符，或位于词间空格之后）。
     let mut gap_after = vec![false; n];
     let mut num_gaps: usize = 0;
     for i in 0..n.saturating_sub(1) {
-        let left_ch = cluster_texts[i].chars().next_back();
-        let right_ch = cluster_texts[i + 1].chars().next();
-        let is_space = left_ch == Some(' ');
-        let is_cjk = left_ch.is_some_and(is_cjk_expansion_char)
-            || right_ch.is_some_and(is_cjk_expansion_char);
-        if is_space || (is_cjk && right_ch != Some(' ')) {
+        if ruby_expansion_gap(cluster_texts[i], cluster_texts[i + 1]) {
             gap_after[i] = true;
             num_gaps += 1;
         }
@@ -62,16 +64,19 @@ pub fn distribute_ruby_space_around(
     (out, inset)
 }
 
-/// 计算 Ruby 首尾允许探出（overhang）量，对齐 Blink `ComputeRubyOverhang` / `GetOverhang`：
-/// 上限为 `min(base_inset, floor(rt_font_size) / 2)`（Blink `ComputedPixelSize() / 2` 整数除法）。
+/// 计算 Ruby 首尾允许探出（overhang）量，对齐 Blink `GetOverhang`：上限
+/// `half_width_of_annotation_font = LayoutUnit(annotation.FontSize() / 2)`，其中
+/// `ComputedStyle::FontSize()` 是 `ComputedPixelSize()`（四舍五入到整数像素的 `int`），
+/// 再做整数除法；例如 8.75px 的注音取 `9 / 2 = 4`，不是 4.375。
 pub fn compute_ruby_overhang(
     base_inset: f64,
     rt_font_size: f64,
     can_overhang_start: bool,
     can_overhang_end: bool,
 ) -> (f64, f64) {
-    let half_rt = (rt_font_size.floor() / 2.0).floor().max(0.0);
-    let limit = (base_inset.max(0.0).min(half_rt) * 64.0).trunc() / 64.0;
+    let pixel_size = (rt_font_size.max(0.0) + 0.5).floor();
+    let half_width = (pixel_size / 2.0).floor();
+    let limit = (base_inset.max(0.0).min(half_width) * 64.0).trunc() / 64.0;
     let start = if can_overhang_start { limit } else { 0.0 };
     let end = if can_overhang_end { limit } else { 0.0 };
     (start, end)
@@ -86,15 +91,24 @@ pub fn horizontal_rt_vertical_span(
     under: bool,
 ) -> (f64, f64) {
     if under {
-        let base_em_bottom = base_text_top_y + base_metrics.ascent + base_metrics.typo_descent;
+        // 末像素下标加一得到字面边界。两者之间的距离由 typo 度量确定，
+        // 不把 rt 字体自带的额外行距计入基线距离。
+        let base_em_bottom = base_text_top_y
+            + base_metrics.ascent
+            + (base_metrics.typo_descent + 1.0).min(base_metrics.descent)
+            + (rt_metrics.typo_ascent + 1.0).min(rt_metrics.ascent)
+            - rt_metrics.ascent;
         if rt_is_empty {
             (base_em_bottom + rt_metrics.ascent, 0.0)
         } else {
             (base_em_bottom, rt_metrics.line_height_normal)
         }
     } else {
-        let base_em_top = base_text_top_y + (base_metrics.ascent - base_metrics.typo_ascent);
-        let rt_top = base_em_top - rt_metrics.line_height_normal;
+        let base_em_top = base_text_top_y + base_metrics.ascent
+            - (base_metrics.typo_ascent + 1.0).min(base_metrics.ascent);
+        let rt_top = base_em_top
+            - (rt_metrics.typo_descent + 1.0).min(rt_metrics.descent)
+            - rt_metrics.ascent;
         if rt_is_empty {
             (rt_top + rt_metrics.ascent, 0.0)
         } else {
@@ -139,7 +153,7 @@ pub struct CombinedRun {
     pub glyphs: Vec<ShapedGlyph>,
 }
 
-/// 对没有装饰线的 `text-combine-upright: all` 片段执行水平整形。
+/// 对没有装饰线的 `text-combine-upright: all` 片段执行水平整形；横向两端可各探出 0.05em（CSS Writing Modes §10.1.1）。
 pub fn shape_text_combine(
     text: &str,
     cluster_ranges: &[(usize, usize)],
@@ -148,7 +162,7 @@ pub fn shape_text_combine(
     font_weight: u16,
     lang: Option<&str>,
 ) -> CombinedRun {
-    let (mut run, scale) = fit_text_combine(
+    shape_combined_glyphs(
         text,
         cluster_ranges,
         font,
@@ -156,8 +170,34 @@ pub fn shape_text_combine(
         font_weight,
         lang,
         font_size * 1.1,
+    )
+    .0
+}
+
+/// 同 [`fit_text_combine`]，但字形坐标、前进量与簇宽已按横向缩放率压缩；同时返回该比例，
+/// 栅格化时仍需按它缩放轮廓。`limit` 是组合盒可用宽度（有上、下划线时 Blink 只给 1em）。
+pub(crate) fn shape_combined_glyphs(
+    text: &str,
+    cluster_ranges: &[(usize, usize)],
+    font: &LoadedFont,
+    font_size: f64,
+    font_weight: u16,
+    lang: Option<&str>,
+    limit: f64,
+) -> (CombinedRun, f64) {
+    let (mut run, scale) = fit_text_combine(
+        text,
+        cluster_ranges,
+        font,
+        font_size,
+        font_weight,
+        lang,
+        limit,
     );
-    run.total_width *= scale;
+    if scale < 1.0 {
+        // 压缩后总宽恰为上限，避免乘法舍入误差影响居中。
+        run.total_width = limit;
+    }
     for w in &mut run.cluster_widths {
         *w *= scale;
     }
@@ -165,7 +205,7 @@ pub fn shape_text_combine(
         glyph.x_advance *= scale;
         glyph.x_offset *= scale;
     }
-    run
+    (run, scale)
 }
 
 /// 返回局部坐标中的整形结果和横向缩放率。布局端须先求每个簇的局部矩形，再变换到行内。
@@ -287,11 +327,24 @@ mod tests {
         assert_eq!(even_inset, 206.0 / 64.0);
         assert_eq!(even_advs, vec![even_col]);
 
-        // 探出量上限亦向零截断至 1/64 px 网格，且按 Blink ComputedPixelSize() / 2 取整封顶。
-        let (s, e) = compute_ruby_overhang(17.0 / 64.0 + 0.005, 8.0, true, false);
+        // 探出量上限亦向零截断至 1/64 px 网格。
+        let (s, e) = compute_ruby_overhang(17.0 / 64.0, 8.0, true, false);
         assert_eq!((s, e), (17.0 / 64.0, 0.0));
+        // 上限按整数像素字号整除：7px → 3，8.75px → round(8.75) = 9 → 4，9.5px → 10 → 5。
         let (s2, e2) = compute_ruby_overhang(5.0, 7.0, true, true);
         assert_eq!((s2, e2), (3.0, 3.0));
+        assert_eq!(compute_ruby_overhang(8.75, 8.75, true, false), (4.0, 0.0));
+        assert_eq!(compute_ruby_overhang(8.75, 9.5, false, true), (0.0, 5.0));
+    }
+
+    #[test]
+    fn space_around_expands_once_after_word_space() {
+        // "m4 goi1" 只有空格之后一处扩展机会：'4' 保持自然宽，' ' 得到完整间距，首尾各得半份。
+        let texts = ["m", "4", " ", "g", "o", "i", "1"];
+        let nat = [6.5, 4.0, 1.5, 4.0, 4.0, 2.0, 4.0];
+        let (advs, inset) = distribute_ruby_space_around(&texts, &nat, 28.0);
+        assert_eq!(inset, 0.5);
+        assert_eq!(advs, vec![7.0, 4.0, 2.5, 4.0, 4.0, 2.0, 4.5]);
     }
 
     fn stub_metrics(line_height_normal: f64) -> FontMetrics {
@@ -337,25 +390,5 @@ mod tests {
                 "under base_fs={base_fs}"
             );
         }
-    }
-
-    #[test]
-    fn space_around_counts_single_opportunity_on_space_and_integer_overhang_cap() {
-        // "m4 goi1" 只有一个空格扩展机会：'4' 保持自然宽，仅 ' ' 获得完整 gap，首尾 'm'/'1' 各得半份 inset。
-        let texts = ["m", "4", " ", "g", "o", "i", "1"];
-        let nat = [6.5, 4.0, 1.5, 4.0, 4.0, 2.0, 4.0]; // sum = 26.0, target = 28.0 -> extra = 2.0
-        let (advs, inset) = distribute_ruby_space_around(&texts, &nat, 28.0);
-        // num_gaps = 1 -> total_units = 2 -> gap = 1.0, inset = 0.5
-        assert!((inset - 0.5).abs() < 1e-6);
-        assert!((advs[0] - 7.0).abs() < 1e-6, "m 得半份 inset");
-        assert!((advs[1] - 4.0).abs() < 1e-6, "'4' 不应被空格前重复扩展");
-        assert!((advs[2] - 2.5).abs() < 1e-6, "' ' 得完整 1 份 gap");
-        assert!((advs[6] - 4.5).abs() < 1e-6, "'1' 得半份 inset");
-
-        // Blink ComputedPixelSize() / 2 整数除法：7px 注音字号探出上限为 3px 而非 3.5px。
-        let (s, e) = compute_ruby_overhang(3.2, 7.0, true, true);
-        assert_eq!((s, e), (3.0, 3.0));
-        let (s2, e2) = compute_ruby_overhang(3.5, 8.0, false, true);
-        assert_eq!((s2, e2), (0.0, 3.5));
     }
 }
