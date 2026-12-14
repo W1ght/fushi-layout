@@ -4,8 +4,9 @@
 //! Skia（`SkCanvas::drawRect` / `drawRRect` / `drawDRRect` / `drawPath`、`SkRasterClip::op`）。
 //! 几何先按 `gfx::RectF` → `SkRect` / `SkRRect` 在 CSS 像素里构造成 f32，再由 CTM（DPR 缩放）
 //! 交给 `aaa.rs` 的 Skia 扫描器映射到设备，每次绘制都走移植来的扫描器。
-use crate::aaa::{self, RRect, RRectType};
-use crate::border_sides;
+use crate::aaa::{self, draw::RasterClip, RRect, RRectType};
+use crate::bleed::{self, Bleed};
+use crate::{border_sides, pixel_snap};
 use fl_engine::style::inset_radii;
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
@@ -36,44 +37,38 @@ fn map_rect(r: [f32; 4], s: f32) -> [f32; 4] {
     [l.min(rr), t.min(b), l.max(rr), t.max(b)]
 }
 
-/// `SkCanvas::drawRect`（填充）：`fCTM->mapPoints` 后交给 `SkScan::AntiFillRect`。
-fn draw_rect(surface: &mut Pixmap, dpr: f64, r: [f32; 4], color: [u8; 4]) {
-    let s = dpr as f32;
-    aaa::fill_rect(surface, [r[0] * s, r[1] * s, r[2] * s, r[3] * s], color);
+/// `SkCanvas::drawRect`（填充）：`fCTM->mapPoints` 后交给 `SkScan::AntiFillRect`（经裁剪）。
+fn draw_rect(surface: &mut Pixmap, clip: &RasterClip, dpr: f64, r: [f32; 4], color: [u8; 4]) {
+    let paint = aaa::draw::Paint::solid(color, None);
+    aaa::draw::draw_rect(surface, clip, r, &paint, ctm(dpr));
 }
 
 /// `SkCanvas::drawRRect`：`onDrawRRect` 把矩形交给 `drawRect`、椭圆交给 `drawOval`
 /// （`SkPath::Oval`，起点 1），其余 `SkPath::RRect`（起点 6）。
-fn draw_rrect(surface: &mut Pixmap, dpr: f64, rr: &RRect, color: [u8; 4]) {
-    match rr.kind {
-        RRectType::Empty => {}
-        RRectType::Rect => draw_rect(surface, dpr, rr.rect, color),
-        RRectType::Oval => aaa::fill_path_rgba(
-            surface,
-            &aaa::Path::oval(rr.rect),
-            aaa::FillType::WINDING,
-            ctm(dpr),
-            color,
-        ),
-        _ => aaa::fill_path_rgba(
-            surface,
-            &aaa::Path::rrect(rr),
-            aaa::FillType::WINDING,
-            ctm(dpr),
-            color,
-        ),
+fn draw_rrect(surface: &mut Pixmap, clip: &RasterClip, dpr: f64, rr: &RRect, color: [u8; 4]) {
+    if rr.kind == RRectType::Empty {
+        return;
     }
+    let paint = aaa::draw::Paint::solid(color, None);
+    aaa::draw::draw_rrect(surface, clip, rr, &paint, ctm(dpr));
 }
 
 /// `SkCanvas::drawDRRect`：外框为空不画；内框为空退化为 `drawRRect(outer)`；外框包围盒不含
 /// 内框包围盒时不画；否则 `SkDevice::drawDRRect`——`addRRect(outer)`、`addRRect(inner)`，
 /// 奇偶填充一次画环。
-fn draw_drrect(surface: &mut Pixmap, dpr: f64, outer: &RRect, inner: &RRect, color: [u8; 4]) {
+fn draw_drrect(
+    surface: &mut Pixmap,
+    clip: &RasterClip,
+    dpr: f64,
+    outer: &RRect,
+    inner: &RRect,
+    color: [u8; 4],
+) {
     if outer.is_empty() {
         return;
     }
     if inner.is_empty() {
-        draw_rrect(surface, dpr, outer, color);
+        draw_rrect(surface, clip, dpr, outer, color);
         return;
     }
     let (o, i) = (outer.rect, inner.rect);
@@ -84,13 +79,69 @@ fn draw_drrect(surface: &mut Pixmap, dpr: f64, outer: &RRect, inner: &RRect, col
     let mut path = aaa::Path::new();
     path.add_rrect(outer, 6);
     path.add_rrect(inner, 6);
-    aaa::fill_path_rgba(surface, &path, aaa::FillType::EVEN_ODD, ctm(dpr), color);
+    let paint = aaa::draw::Paint::solid(color, None);
+    aaa::draw::draw_path(surface, clip, &path, aaa::FillType::EVEN_ODD, &paint, ctm(dpr));
+}
+
+/// `DrawBleedAdjustedDRRect` 的 `kBackgroundBleedClipLayer` 分支：外框已经裁在整个图层上，
+/// 改为反向非零填充内框圆角矩形（`SkPathBuilder(kInverseWinding).addRRect(SkRRect(inner))`），
+/// 一直画到图层（裁剪）边界。
+fn draw_inverse_inner(surface: &mut Pixmap, clip: &RasterClip, dpr: f64, inner: &RRect, color: [u8; 4]) {
+    let mut path = aaa::Path::new();
+    // SkPathBuilder::addRRect(rrect) 默认 kCW、起点 6（矩形、椭圆按 SimplifyRRect 退化）。
+    path.add_rrect(inner, 6);
+    let fill = aaa::FillType {
+        even_odd: false,
+        inverse: true,
+    };
+    let paint = aaa::draw::Paint::solid(color, None);
+    aaa::draw::draw_path(surface, clip, &path, fill, &paint, ctm(dpr));
+}
+
+/// 盒命令的绘制选项：cc 折叠进来的图层透明度与渗色规避方式。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BoxPaint {
+    /// `PlaybackFoldingIterator` 把 `SaveLayerAlpha` 折进这次绘制时的 alpha（`None` 为不折叠）。
+    pub(crate) fold_alpha: Option<f32>,
+    /// `BackgroundBleedAvoidance`。
+    pub(crate) bleed: Bleed,
+}
+
+/// `ScopedRasterFlags`：`flags.setAlphaf(flags.getAlphaf() · alpha)`（f32），之后 blitter 取
+/// `SkPaint::getColor()`——`SkColor4f::toSkColor`：`(uint8_t)(pin(a, 0, 1) · 255 + 0.5)`。
+/// 颜色的 alpha 来自 8 位颜色（`Sk4f_fromL32`：`a · (1/255)`）。
+pub(crate) fn fold_color(color: [u8; 4], alpha: Option<f32>) -> [u8; 4] {
+    let Some(alpha) = alpha else {
+        return color;
+    };
+    if alpha == 1. {
+        return color;
+    }
+    let a = f32::from(color[3]) * (1.0_f32 / 255.0);
+    // SkPaint::setColor(SkColor4f) 把 alpha 钳到 [0, 1]。
+    let folded = (a * alpha).clamp(0., 1.);
+    let a8 = (folded * 255.0_f32 + 0.5) as u8;
+    [color[0], color[1], color[2], a8]
+}
+
+/// 盒命令换算到设备像素（`pixel_snap::device_box`）：成功时 CTM 变为单位阵（返回的 dpr 为 1）。
+fn device_geometry(
+    dpr: f64,
+    bounds: Bounds,
+    radii: Radii,
+    widths: Option<[f64; 4]>,
+) -> (f64, Bounds, Radii, Option<[f64; 4]>) {
+    match pixel_snap::device_box(dpr, bounds, radii, widths) {
+        Some(d) => (1., d.bounds, d.radii, d.widths),
+        None => (dpr, bounds, radii, widths),
+    }
 }
 
 /// 宽度顺序为上、右、下、左。`widths` 为空时是背景（`BoxPainterBase` → `FillRect` /
 /// `FillRoundedRect` → `drawRect` / `drawRRect`），否则是同色实线边框，按
 /// `BoxBorderPainter::PaintBorderFastPath` 与复杂路径的分支绘制。背景与边框各是一次独立绘制，
 /// 外沿的抗锯齿覆盖率分别与下层做 source-over（无圆角时 Blink 不做 bleed avoidance）。
+/// 几何先按 Blink 约定吸附到设备像素（`pixel_snap`）。
 pub(crate) fn round_rect(
     surface: &mut Pixmap,
     dpr: f64,
@@ -99,15 +150,171 @@ pub(crate) fn round_rect(
     widths: Option<[f64; 4]>,
     color: [u8; 4],
 ) {
+    round_rect_with(surface, dpr, bounds, radii, widths, color, BoxPaint::default());
+}
+
+/// `round_rect` 带上 alpha 折叠与渗色规避（`kBackgroundBleedShrinkBackground` 时背景按半边宽
+/// 内缩；`kBackgroundBleedClipLayer` 由 `box_decoration_clip_layer` 处理）。
+pub(crate) fn round_rect_with(
+    surface: &mut Pixmap,
+    dpr: f64,
+    bounds: Bounds,
+    radii: Radii,
+    widths: Option<[f64; 4]>,
+    color: [u8; 4],
+    opts: BoxPaint,
+) {
     // SkPaint::nothingToDraw
     if color[3] == 0 {
         return;
     }
+    let paint_color = fold_color(color, opts.fold_alpha);
+    let device = RasterClip::device(surface.width(), surface.height());
+    let (dpr, bounds, radii, widths) = device_geometry(dpr, bounds, radii, widths);
     let Some(widths) = widths else {
-        draw_rrect(surface, dpr, &sk_rrect(bounds, radii), color);
+        // ShrinkBackground 的背景要用到边框宽度，由 `shrunk_background` 处理。
+        fill_background(surface, &device, dpr, bounds, radii, paint_color);
         return;
     };
-    border(surface, dpr, bounds, radii, widths, color);
+    border(
+        surface,
+        &device,
+        dpr,
+        BorderBox {
+            bounds,
+            radii,
+            widths,
+        },
+        color,
+        paint_color,
+        opts.bleed,
+    );
+}
+
+/// `kBackgroundBleedShrinkBackground` 的背景：外框吸附后按边框的设备宽度内缩一半，再
+/// `FillRoundedRect`（不可渲染或无圆角时 `FillRect`）。`border_widths` 为同一盒边框的 CSS 宽度。
+pub(crate) fn shrunk_background(
+    surface: &mut Pixmap,
+    dpr: f64,
+    bounds: Bounds,
+    radii: Radii,
+    border_widths: [f64; 4],
+    color: [u8; 4],
+    fold_alpha: Option<f32>,
+) {
+    if color[3] == 0 {
+        return;
+    }
+    let paint_color = fold_color(color, fold_alpha);
+    let device = RasterClip::device(surface.width(), surface.height());
+    let (dpr, bounds, radii, widths) = device_geometry(dpr, bounds, radii, Some(border_widths));
+    let widths = widths.unwrap_or(border_widths);
+    // CSS 几何（已变换的盒）时宽度仍为 CSS px，内缩量同样在 CSS px 里。
+    let (b, r) = bleed::shrink_background(bounds, radii, widths);
+    fill_background(surface, &device, dpr, b, r, paint_color);
+}
+
+/// 背景色：`FillRoundedRect`——无圆角或不可渲染时 `FillRect(rect)`，否则 `drawRRect`。
+fn fill_background(surface: &mut Pixmap, clip: &RasterClip, dpr: f64, bounds: Bounds, radii: Radii, color: [u8; 4]) {
+    let rr = sk_rrect(bounds, radii);
+    let rounded = radii.iter().any(|c| c[0] != 0. || c[1] != 0.);
+    if rounded && !renderable(bounds, radii) {
+        // FloatRoundedRect::IsRenderable 不成立：FillRect(rrect.Rect())。
+        draw_rect(surface, clip, dpr, sk_rect(bounds), color);
+        return;
+    }
+    draw_rrect(surface, clip, dpr, &rr, color);
+}
+
+/// `FloatRoundedRect::IsRenderable`（容差 1.0001）。
+fn renderable([_, _, w, h]: Bounds, radii: Radii) -> bool {
+    let r = radii.map(|[a, b]| [a as f32, b as f32]);
+    let (w, h) = (w as f32 * 1.0001, h as f32 * 1.0001);
+    r[0][0] + r[1][0] <= w && r[3][0] + r[2][0] <= w && r[0][1] + r[3][1] <= h && r[1][1] + r[2][1] <= h
+}
+
+/// `kBackgroundBleedClipLayer`：`ClipContouredRect(PixelSnappedContouredBorder, AA)` 后
+/// `BeginLayer()`，背景按直角吸附矩形 `FillRect`（`is_rounded_fill` 为假），各边框部分改画
+/// 内框的反向填充（快速路径）或跳过外框裁剪（复杂路径），`EndLayer()` 按同一裁剪以 alpha 1
+/// 回写。`borders` 为同一外框的边框命令，分色边框带着条带裁剪（CSS px）。
+pub(crate) fn box_decoration_clip_layer(
+    surface: &mut Pixmap,
+    dpr: f64,
+    bounds: Bounds,
+    radii: Radii,
+    bg_color: [u8; 4],
+    borders: &[(Option<(Bounds, Radii)>, [f64; 4], [u8; 4])],
+) {
+    let (w, h) = (surface.width(), surface.height());
+    let (cdpr, cbounds, cradii, _) = device_geometry(dpr, bounds, radii, None);
+    let mut clip = RasterClip::device(w, h);
+    let outer = sk_rrect(cbounds, cradii);
+    if outer.kind == RRectType::Rect || outer.kind == RRectType::Empty {
+        clip.clip_rect(outer.rect, ctm(cdpr), aaa::draw::ClipOp::Intersect, true);
+    } else {
+        clip.clip_rrect(&outer, ctm(cdpr), aaa::draw::ClipOp::Intersect, true);
+    }
+    let Some(mut layer) = Pixmap::new(w, h) else {
+        return;
+    };
+    if bg_color[3] != 0 {
+        draw_rect(&mut layer, &clip, cdpr, sk_rect(cbounds), bg_color);
+    }
+    for &(band, widths, color) in borders {
+        if color[3] == 0 {
+            continue;
+        }
+        let (bdpr, bb, br, bw) = device_geometry(dpr, bounds, radii, Some(widths));
+        let bw = bw.unwrap_or(widths);
+        let part = BorderBox {
+            bounds: bb,
+            radii: br,
+            widths: bw,
+        };
+        match band {
+            None => border(&mut layer, &clip, bdpr, part, color, color, Bleed::ClipLayer),
+            Some((band_bounds, band_radii)) => {
+                // 分色边框的条带：先画进子图层，再按条带裁剪合成（同 `push` / `pop`）。
+                let Some(mut sub) = Pixmap::new(w, h) else {
+                    continue;
+                };
+                border(&mut sub, &clip, bdpr, part, color, color, Bleed::ClipLayer);
+                composite(&mut layer, &sub, dpr, 1., Some((band_bounds, band_radii)));
+            }
+        }
+    }
+    restore_layer(surface, &layer, 1., &clip);
+}
+
+/// 设备（或 CSS）坐标下的一条边框：外框、半径（左上、右上、右下、左下）与上、右、下、左边宽。
+#[derive(Clone, Copy, Debug)]
+struct BorderBox {
+    bounds: Bounds,
+    radii: Radii,
+    widths: [f64; 4],
+}
+
+/// cc `GetNestedSingleDrawingOp`：这条盒命令在 Blink 的显示项里是否恰好录成一个绘制 op
+/// （背景色的 `FillRect` / `FillRoundedRect`；边框快速路径的 `StrokeRect` / `FillDRRect` /
+/// 一条路径 / 只有一条可见边的 `FillRect`）。复杂路径有 save / clip / 多次绘制，不止一个。
+pub(crate) fn is_single_draw_op(dpr: f64, bounds: Bounds, radii: Radii, widths: Option<[f64; 4]>, color: [u8; 4]) -> bool {
+    let (dpr, bounds, radii, widths) = device_geometry(dpr, bounds, radii, widths);
+    let Some(widths) = widths else {
+        return true;
+    };
+    if !border_sides::inner_is_renderable(dpr, bounds, radii, widths) {
+        return false;
+    }
+    let outer = sk_rrect(bounds, radii);
+    let rounded = !matches!(outer.kind, RRectType::Rect | RRectType::Empty);
+    if widths.iter().all(|&v| v > 0.) {
+        return true;
+    }
+    if rounded {
+        return false;
+    }
+    // 直角缺边：半透明是一条路径；不透明逐边 FillRect，只有一条可见边时才是一个 op。
+    color[3] != 255 || widths.iter().filter(|&&v| v > 0.).count() == 1
 }
 
 /// `WebCoreFloatNearlyEqual`：`SkScalarNearlyEqual(ClampNonFiniteToZero(a), ClampNonFiniteToZero(b))`。
@@ -164,21 +371,26 @@ fn simple_drrect_stroke(
 
 /// 描边画笔（`GraphicsContext` 的描边状态：平头、斜接、斜接上限 4、抗锯齿）。
 fn stroke_paint(width: f32, color: [u8; 4]) -> aaa::draw::Paint {
-    aaa::draw::Paint {
-        color,
-        stroke: Some(aaa::stroke::StrokeStyle::new(width)),
-    }
+    aaa::draw::Paint::solid(color, Some(aaa::stroke::StrokeStyle::new(width)))
 }
 
-/// 同色实线边框（一条 `box` 命令即 `is_uniform_color_`）。
+/// 同色实线边框（一条 `box` 命令即 `is_uniform_color_`）。`color` 用于 Blink 录制时的分支判断，
+/// `paint_color` 是实际绘制的颜色（cc 折叠图层透明度后的 alpha）；`clip` 为当前光栅裁剪，
+/// `bleed` 为 `BackgroundBleedAvoidance`。
 fn border(
     surface: &mut Pixmap,
+    clip: &RasterClip,
     dpr: f64,
-    bounds: Bounds,
-    radii: Radii,
-    widths: [f64; 4],
+    bb: BorderBox,
     color: [u8; 4],
+    paint_color: [u8; 4],
+    bleed: Bleed,
 ) {
+    let BorderBox {
+        bounds,
+        radii,
+        widths,
+    } = bb;
     let [t, r, b, l] = widths;
     let [x, y, w, h] = bounds;
     let outer = sk_rrect(bounds, radii);
@@ -188,10 +400,9 @@ fn border(
     let rounded = !matches!(outer.kind, RRectType::Rect | RRectType::Empty);
     // PaintBorderFastPath 要求 inner_.IsRenderable()（Blink 半径语义）；否则走复杂路径。
     if !border_sides::inner_is_renderable(dpr, bounds, radii, widths) {
-        border_sides::paint_complex(surface, dpr, bounds, radii, widths, color);
+        border_sides::paint_complex(surface, clip, dpr, bounds, radii, widths, color, bleed.is_clipping());
         return;
     }
-    let device = aaa::draw::RasterClip::device(surface.width(), surface.height());
     if widths.iter().all(|&v| v > 0.) {
         if !rounded && t == r && r == b && b == l {
             // 四边等宽的直角实线框 → DrawSolidBorderRect → StrokeRect：中线矩形内缩半个边宽、
@@ -205,9 +416,9 @@ fn border(
             let (sx, sy) = (rx + half, ry + half);
             let sr = [sx, sy, sx + sw, sy + sh];
             let (valid_w, valid_h) = (sr[2] - sr[0] > 0., sr[3] - sr[1] > 0.);
-            let paint = stroke_paint(t as f32, color);
+            let paint = stroke_paint(t as f32, paint_color);
             if valid_w && valid_h {
-                aaa::draw::draw_rect(surface, &device, sr, &paint, ctm(dpr));
+                aaa::draw::draw_rect(surface, clip, sr, &paint, ctm(dpr));
             } else if valid_w || valid_h {
                 let mut path = aaa::Path::new();
                 path.move_to(sr[0], sr[1]);
@@ -215,7 +426,7 @@ fn border(
                 path.close();
                 aaa::draw::draw_path(
                     surface,
-                    &device,
+                    clip,
                     &path,
                     aaa::FillType::WINDING,
                     &paint,
@@ -235,18 +446,25 @@ fn border(
         ];
         let o_radii = radii.map(|[u, v]| [u as f32, v as f32]);
         let i_radii = blink_inner_radii(o_radii, widths.map(|v| v as f32));
+        if bleed == Bleed::ClipLayer {
+            // DrawBleedAdjustedDRRect(kBackgroundBleedClipLayer)：外框已裁在图层上。
+            let i = i_rect;
+            let inner_blink = RRect::new([i[0], i[1], i[0] + i[2], i[1] + i[3]], i_radii);
+            draw_inverse_inner(surface, clip, dpr, &inner_blink, paint_color);
+            return;
+        }
         if let Some(sw) = simple_drrect_stroke((o_rect, o_radii), (i_rect, i_radii)) {
             let stroke_rr = aaa::stroke::rrect_inset(&outer, sw / 2., sw / 2.);
             aaa::draw::draw_rrect(
                 surface,
-                &device,
+                clip,
                 &stroke_rr,
-                &stroke_paint(sw, color),
+                &stroke_paint(sw, paint_color),
                 ctm(dpr),
             );
             return;
         }
-        draw_drrect(surface, dpr, &outer, &inner, color);
+        draw_drrect(surface, clip, dpr, &outer, &inner, paint_color);
         return;
     }
     if !rounded {
@@ -265,7 +483,8 @@ fn border(
                     path.add_rect(side, 0);
                 }
             }
-            aaa::fill_path_rgba(surface, &path, aaa::FillType::WINDING, ctm(dpr), color);
+            let paint = aaa::draw::Paint::solid(paint_color, None);
+            aaa::draw::draw_path(surface, clip, &path, aaa::FillType::WINDING, &paint, ctm(dpr));
         } else {
             // 缺边且不透明：复杂路径逐边 PaintSide。同色无样式限制时不做斜接，每条边是一个
             // 完整的 FillRect（drawRect），绘制顺序按 kSidePriority：上、下、右、左。
@@ -278,7 +497,7 @@ fn border(
             ];
             for (width, side) in sides {
                 if width > 0. {
-                    draw_rect(surface, dpr, side, color);
+                    draw_rect(surface, clip, dpr, side, paint_color);
                 }
             }
         }
@@ -286,7 +505,7 @@ fn border(
     }
     // 圆角且缺边：BoxBorderPainter 复杂路径——外框 AA 裁剪、裁掉内框，逐边
     // ClipBorderSidePolygon 后 FillRect（border_sides.rs）。
-    border_sides::paint_complex(surface, dpr, bounds, radii, widths, color);
+    border_sides::paint_complex(surface, clip, dpr, bounds, radii, widths, color, bleed.is_clipping());
 }
 
 /// `nearly_integral`：在 1/4 像素的定义域内接近整数。
@@ -555,7 +774,11 @@ pub(crate) fn composite(
         return;
     }
     let mask = match clip {
-        Some((bounds, radii)) => clip_mask(surface.width(), surface.height(), dpr, bounds, radii),
+        Some((bounds, radii)) => {
+            // 裁剪矩形同样先吸附到设备像素（`ToSnappedClipRect` / `PixelSnappedContouredBorder`）。
+            let (d, b, r, _) = device_geometry(dpr, bounds, radii, None);
+            clip_mask(surface.width(), surface.height(), d, b, r)
+        }
         None => None,
     };
     if mask.as_ref().is_some_and(|m| m.is_empty()) {
@@ -655,7 +878,9 @@ mod tests {
     }
 
     #[test]
-    fn fractional_dpr_preserves_antialiased_inner_and_outer_edges() {
+    fn fractional_dpr_snaps_box_edges_to_device_pixels() {
+        // Blink：PhysicalRect (0, 0, 10.5, 12) → ToPixelSnappedRect (0, 0, 11, 12)，边宽
+        // ClampLineWidth(1.5) = 1。外框与内框都落在整像素上，没有半像素的抗锯齿边。
         let mut canvas = Pixmap::new(12, 12).unwrap();
         canvas.fill(tiny_skia::Color::WHITE);
         round_rect(
@@ -668,12 +893,93 @@ mod tests {
         );
         let channel = |x, y| canvas.pixel(x, y).unwrap().red();
         assert_eq!(channel(0, 4), 17);
-        assert_eq!(channel(1, 4), 135);
-        assert_eq!(channel(2, 4), 255);
-        assert_eq!(channel(10, 4), 135);
+        assert_eq!(channel(1, 4), 255);
+        assert_eq!(channel(10, 4), 17);
         assert_eq!(channel(11, 4), 255);
-        assert_eq!(channel(4, 1), 135);
-        assert_eq!(channel(4, 10), 136);
+        assert_eq!(channel(4, 0), 17);
+        assert_eq!(channel(4, 1), 255);
+        assert_eq!(channel(4, 11), 17);
+        assert_eq!(channel(4, 10), 255);
+    }
+
+    #[test]
+    fn background_and_complex_border_share_the_snapped_outer_rect() {
+        // 同一外框的背景（快速路径）与圆角缺边边框（复杂路径）在 DPR 1.5 下的外沿一致：
+        // 两者都从 ToPixelSnappedRect 出发，背景右缘像素与边框右缘像素同列。
+        let mut bg = Pixmap::new(20, 20).unwrap();
+        let mut border = Pixmap::new(20, 20).unwrap();
+        let rect = [1., 1., 9., 9.];
+        let radii = [[2.; 2]; 4];
+        round_rect(&mut bg, 1.5, rect, radii, None, [0, 0, 0, 255]);
+        round_rect(&mut border, 1.5, rect, radii, Some([0., 2., 0., 0.]), [0, 0, 0, 255]);
+        let last_col = |p: &Pixmap| (0..20).rev().find(|&x| p.pixel(x, 8).unwrap().alpha() > 0);
+        assert_eq!(last_col(&bg), last_col(&border));
+        // 吸附后右缘为整像素：最右一列完全覆盖。
+        let x = last_col(&bg).unwrap();
+        assert_eq!(bg.pixel(x, 8).unwrap().alpha(), 255);
+    }
+
+    #[test]
+    fn folded_alpha_follows_sk_color4f_rounding() {
+        // a = 255/255 · 0.5 = 0.5 → 0.5 · 255 + 0.5 = 128；a = 128/255 · 0.3 → 38.4 + 0.5 → 38。
+        assert_eq!(fold_color([1, 2, 3, 255], Some(0.5)), [1, 2, 3, 128]);
+        assert_eq!(fold_color([1, 2, 3, 128], Some(0.3)), [1, 2, 3, 38]);
+        assert_eq!(fold_color([1, 2, 3, 77], None), [1, 2, 3, 77]);
+        assert_eq!(fold_color([1, 2, 3, 77], Some(1.)), [1, 2, 3, 77]);
+    }
+
+    #[test]
+    fn single_draw_op_matches_the_border_fast_path() {
+        let r = [0., 0., 20., 20.];
+        let sq = [[0.; 2]; 4];
+        let round = [[4.; 2]; 4];
+        // 背景、四边实线（直角 StrokeRect、圆角 FillDRRect）都是一个 op。
+        assert!(is_single_draw_op(1., r, sq, None, [0, 0, 0, 255]));
+        assert!(is_single_draw_op(1., r, sq, Some([2.; 4]), [0, 0, 0, 255]));
+        assert!(is_single_draw_op(1., r, round, Some([2.; 4]), [0, 0, 0, 255]));
+        // 直角缺边：半透明是一条路径；不透明时逐边 FillRect，只有一条边才是一个 op。
+        assert!(is_single_draw_op(1., r, sq, Some([2., 0., 2., 0.]), [0, 0, 0, 128]));
+        assert!(!is_single_draw_op(1., r, sq, Some([2., 0., 2., 0.]), [0, 0, 0, 255]));
+        assert!(is_single_draw_op(1., r, sq, Some([2., 0., 0., 0.]), [0, 0, 0, 255]));
+        // 圆角缺边走复杂路径（save / clip / 多次绘制）。
+        assert!(!is_single_draw_op(1., r, round, Some([2., 0., 0., 0.]), [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn shrink_background_stays_inside_the_border() {
+        // ShrinkBackground：背景内缩半个边宽，外沿的抗锯齿只来自边框。
+        let mut plain = Pixmap::new(24, 24).unwrap();
+        let mut shrunk = Pixmap::new(24, 24).unwrap();
+        let rect = [2., 2., 20., 20.];
+        let radii = [[6.; 2]; 4];
+        round_rect(&mut plain, 1., rect, radii, None, [255, 0, 0, 255]);
+        shrunk_background(&mut shrunk, 1., rect, radii, [4.; 4], [255, 0, 0, 255], None);
+        // 外框左上角弧外附近：内缩后的背景不再覆盖。
+        assert!(plain.pixel(3, 6).unwrap().alpha() > 0);
+        assert_eq!(shrunk.pixel(3, 6).unwrap().alpha(), 0);
+        // 内部仍然铺满。
+        assert_eq!(shrunk.pixel(12, 12).unwrap().alpha(), 255);
+    }
+
+    #[test]
+    fn clip_layer_paints_background_and_border_under_one_outer_clip() {
+        // 半透明圆角边框：外框 AA 裁剪 + 图层，背景按直角矩形填充、边框画内框的反向填充。
+        let mut s = Pixmap::new(30, 30).unwrap();
+        s.fill(tiny_skia::Color::WHITE);
+        let rect = [2., 2., 24., 24.];
+        let radii = [[8.; 2]; 4];
+        box_decoration_clip_layer(&mut s, 1., rect, radii, [0, 0, 255, 255], &[(None, [3.; 4], [255, 0, 0, 128])]);
+        let px = |x, y| s.pixel(x, y).unwrap();
+        // 外框之外（左上角弧外）保持白色。
+        assert_eq!(px(2, 2).red(), 255);
+        assert_eq!(px(2, 2).blue(), 255);
+        assert_eq!(px(2, 2).green(), 255);
+        // 内部只有背景。
+        assert_eq!(px(14, 14).blue(), 255);
+        assert_eq!(px(14, 14).red(), 0);
+        // 边框带：半透明红压在蓝色背景上（背景没有从边框外沿渗出）。
+        let band = px(14, 3);
+        assert!(band.red() > 0 && band.blue() > 0 && band.green() == 0);
     }
 
     #[test]

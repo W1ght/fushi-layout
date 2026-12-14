@@ -29,10 +29,16 @@
 mod blit;
 #[path = "aaa_clip.rs"]
 mod clip;
+#[path = "aaa_dash.rs"]
+pub(crate) mod dash;
 #[path = "aaa_draw.rs"]
 pub(crate) mod draw;
+#[path = "aaa_geom.rs"]
+mod geom;
 #[path = "aaa_hair.rs"]
 mod hair;
+#[path = "aaa_measure.rs"]
+mod measure;
 #[path = "aaa_scan.rs"]
 mod scan;
 #[path = "aaa_stroke.rs"]
@@ -4412,48 +4418,6 @@ pub(crate) fn fill_path_rgba(
 fn fits_in_fixed(r: [f32; 4]) -> bool {
     const MAX: f32 = 32767.;
     r.iter().all(|&v| (-MAX..=MAX).contains(&v))
-}
-
-/// 以纯色 SrcOver 抗锯齿填充设备坐标矩形（LTRB）：`skcpu::Draw::drawRect` 的 `kFill` 分支——
-/// 排序、`TooBigForMath`、超出定点范围时改画 `SkPath::Rect`、`quickReject`，再
-/// `SkScan::AntiFillRect`。
-pub(crate) fn fill_rect(pixmap: &mut tiny_skia::Pixmap, rect: [f32; 4], color: [u8; 4]) {
-    if color[3] == 0 {
-        return;
-    }
-    let clip = device_clip(pixmap);
-    if clip.is_empty() {
-        return;
-    }
-    // devRect.sort()
-    let dev = [
-        rect[0].min(rect[2]),
-        rect[1].min(rect[3]),
-        rect[0].max(rect[2]),
-        rect[1].max(rect[3]),
-    ];
-    if too_big_for_math(dev) {
-        return;
-    }
-    let (w, h) = (clip.r, clip.b);
-    if !fits_in_fixed(dev) {
-        // draw_rect_as_path：SkPath::Rect(L,T → R,T → R,B → L,B)。
-        fill_path_rgba(
-            pixmap,
-            &Path::rect(rect),
-            FillType::WINDING,
-            Transform::identity(),
-            color,
-        );
-        return;
-    }
-    // fRC->quickReject(roundOut(bbox))
-    let ir = round_out(dev);
-    if ir.is_empty() || clip.intersect(&ir).is_none() {
-        return;
-    }
-    let mut sink = blit::Argb::new(pixmap.data_mut(), w, h, color);
-    blit::anti_fill_rect(dev, &clip, &mut sink);
 }
 
 /// 以纯色 SrcOver 抗锯齿描边矩形：`skcpu::Draw::drawRect` 的 `kStroke` 分支（斜接、无路径效果、

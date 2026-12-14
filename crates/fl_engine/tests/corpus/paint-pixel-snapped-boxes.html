@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>盒绘制的像素吸附：PhysicalRect 经 ToPixelSnappedRect 落到设备整像素，边宽经 ClampLineWidth，圆角在吸附矩形上 ConstrainRadii；背景、等宽边框（快速路径）与缺边圆角（复杂路径）用同一外框，非整数 DPR 下也一致</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 5px; font-family: var(--fl-font-latin); background: #f7f4ec; }
+.row { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 7px; align-items: flex-start; }
+.row > div { width: 33px; height: 21px; }
+/* 背景与边框同框：分数 DPR 下外沿共线 */
+.bg { background: #2f6d5a; }
+.bg-ring { background: #2f6d5a; border: 1px solid #13231d; }
+.bg-ring-round { background: #2f6d5a; border: 2px solid #13231d; border-radius: 7px; }
+/* 缺边圆角走复杂路径（设备像素几何），与快速路径的外框相同 */
+.side-round { border-right: 3px solid #6d2f45; border-radius: 6px; background: #e6c9d3; }
+/* 奇数 CSS 尺寸：乘 DPR 后不是整数 */
+.odd { width: 7px !important; height: 9px !important; background: #4b4b9b; border: 1px solid #111144; }
+/* 半像素以下的边宽：ClampLineWidth 到 1 设备像素 */
+.hair { border: 0.4px solid #000000; }
+/* 不同半径的圆角 */
+.radii { background: #b57f1c; border-radius: 3px 9px 1px 12px; }
+/* 嵌套盒：内外两层都吸附 */
+.outer { width: 39px !important; height: 25px !important; padding: 3px; background: #d0d8e8; border: 1px solid #405070; }
+.outer > div { height: 100%; background: #5a6f99; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="row"><div class="bg"></div><div class="bg-ring"></div><div class="bg-ring-round"></div><div class="side-round"></div></div>
+<div class="row"><div class="odd"></div><div class="hair"></div><div class="radii"></div><div class="outer"><div></div></div></div>
+</body>
+</html>

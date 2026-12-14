@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>透明度的单次绘制折叠：opacity 层里只有一次绘制（背景，或单独一组同色边框）时 cc 回放把 alpha 折进这次绘制、不建图层；背景加边框、文字、多个子元素仍走图层</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 6px; font-family: var(--fl-font-latin); font-size: 12px; background: #fdfbf3; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; align-items: flex-start; }
+.row > div { width: 38px; height: 26px; }
+/* 只有背景：折叠 */
+.bg { background: #1e5aa8; opacity: 0.5; }
+.bg-round { background: #1e5aa8; border-radius: 9px; opacity: 0.3; }
+.bg-alpha { background: rgba(30, 90, 168, 0.6); opacity: 0.7; }
+/* 只有同色等宽边框：一个绘制，折叠 */
+.ring { border: 3px solid #8b1e3f; opacity: 0.45; }
+.ring-round { border: 4px solid #8b1e3f; border-radius: 10px; opacity: 0.6; }
+/* 背景与边框：两次绘制，不折叠 */
+.both { background: #e0c060; border: 2px solid #503000; opacity: 0.5; }
+/* 圆角缺边：复杂路径多次绘制，不折叠 */
+.side { border-top: 4px solid #205030; border-radius: 8px; opacity: 0.5; }
+/* 文字：DrawTextBlob 不折叠 */
+.text { opacity: 0.5; color: #222; }
+/* 两个子元素：不折叠 */
+.kids { opacity: 0.5; }
+.kids > span { display: block; height: 10px; background: #446688; margin-bottom: 2px; }
+/* 接近透明的阈值：低于 0.0004 整个不画 */
+.faint { background: #000; opacity: 0.0003; }
+.faint2 { background: #000; opacity: 0.0005; }
+</style>
+</head>
+<body>
+<div class="row"><div class="bg"></div><div class="bg-round"></div><div class="bg-alpha"></div><div class="ring"></div><div class="ring-round"></div></div>
+<div class="row"><div class="both"></div><div class="side"></div><div class="text">Ab</div><div class="kids"><span></span><span></span></div></div>
+<div class="row"><div class="faint"></div><div class="faint2"></div></div>
+</body>
+</html>

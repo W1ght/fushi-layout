@@ -8,8 +8,8 @@
 //! - `src/core/SkScan_Antihair.cpp`：`SkScan::AntiHairLineRgn`、`do_anti_hairline`（超长线递归二分、
 //!   `HLine_` / `Horish_` / `VLine_` / `Vertish_SkAntiHairBlitter`、矩形裁剪）；
 //! - `src/core/SkLineClipper.cpp`：`SkLineClipper::IntersectLine`；
-//! - `src/core/SkGeometry.cpp`：`SkChopCubicAtMaxCurvature`（`SkFindCubicMaxCurvature`、
-//!   `solve_cubic_poly`、多 t 的 `SkChopCubicAt`）。
+//! - `src/core/SkGeometry.cpp`：`SkChopCubicAtMaxCurvature` 与 `solve_cubic_poly` 等与描边共用，
+//!   只在 `aaa_geom.rs` 保留一份。
 //!
 //! 语义对应 `skcpu::Draw::drawDevPath` 中 `doFill == false`、paint 抗锯齿的分支，
 //! `SkRasterClip` 为矩形 BW 裁剪。定点运算按 C++ 语义写成 `wrapping_*`（Skia 显式饱和处照抄饱和），
@@ -17,10 +17,8 @@
 
 use super::blit::{RectClip, Sink};
 use super::clip::conic_to_quads;
-use super::{
-    ceil2int, chop_cubic_at, chop_cubic_at2, find_unit_quad_roots, round_out, too_big_for_math,
-    IRect, Pt, RawPath, Verb, FIXED_HALF,
-};
+use super::geom::chop_cubic_at_max_curvature;
+use super::{ceil2int, midpoint, round_out, too_big_for_math, IRect, Pt, RawPath, Verb, FIXED_HALF};
 
 /// `SkPaint::Cap`（hairline 只区分这三种）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,11 +108,6 @@ fn std_max(a: f32, b: f32) -> f32 {
     } else {
         a
     }
-}
-
-/// `SkTPin(x, lo, hi)` = `std::max(lo, std::min(x, hi))`（NaN 落到 `lo`）。
-fn tpin(x: f32, lo: f32, hi: f32) -> f32 {
-    std_max(lo, std_min(x, hi))
 }
 
 /// `compute_nocheck_quad_bounds` / `compute_nocheck_cubic_bounds`（`skvx::min/max` 逐分量）。
@@ -575,157 +568,7 @@ fn haircubic(pts: &[Pt; 4], d: &Params, sink: &mut dyn Sink) {
     }
 }
 
-// ───────────────────────────── SkChopCubicAtMaxCurvature（SkGeometry.cpp） ─────────────────────────────
-
-/// `bubble_sort`。
-fn bubble_sort(array: &mut [f32]) {
-    let count = array.len();
-    for i in (1..count).rev() {
-        for j in (1..=i).rev() {
-            if array[j] < array[j - 1] {
-                array.swap(j, j - 1);
-            }
-        }
-    }
-}
-
-/// `collaps_duplicates`：去掉相邻重复值，保持顺序，返回新个数。
-fn collaps_duplicates(array: &mut [f32], count: usize) -> usize {
-    let mut count = count;
-    let mut base = 0_usize;
-    let mut n = count;
-    while n > 1 {
-        if array[base] == array[base + 1] {
-            array.copy_within(base + 1..base + n, base);
-            count -= 1;
-        } else {
-            base += 1;
-        }
-        n -= 1;
-    }
-    count
-}
-
-/// `solve_cubic_poly`：求 `coeff[0]t³ + coeff[1]t² + coeff[2]t + coeff[3] = 0` 的根，钳到 [0, 1]，
-/// 排序去重。首项近零时退化为 `SkFindUnitQuadRoots`。
-fn solve_cubic_poly(coeff: &[f32; 4], t_values: &mut [f32; 3]) -> usize {
-    if coeff[0].abs() <= SCALAR_NEARLY_ZERO {
-        let mut r = [0_f32; 2];
-        let n = find_unit_quad_roots(coeff[1], coeff[2], coeff[3], &mut r);
-        t_values[..2].copy_from_slice(&r);
-        return n;
-    }
-    // SkScalarInvert
-    let inva = 1. / coeff[0];
-    let a = coeff[1] * inva;
-    let b = coeff[2] * inva;
-    let c = coeff[3] * inva;
-    let q = (a * a - b * 3.) / 9.;
-    let r = (2. * a * a * a - 9. * a * b + 27. * c) / 54.;
-    let q3 = q * q * q;
-    let r2_minus_q3 = r * r - q3;
-    let adiv3 = a / 3.;
-
-    if r2_minus_q3 < 0. {
-        // 三个实根
-        let theta = libm::acosf(tpin(r / q3.sqrt(), -1., 1.));
-        let neg2_root_q = -2. * q.sqrt();
-        t_values[0] = tpin(neg2_root_q * libm::cosf(theta / 3.) - adiv3, 0., 1.);
-        t_values[1] = tpin(
-            neg2_root_q * libm::cosf((theta + 2. * SCALAR_PI) / 3.) - adiv3,
-            0.,
-            1.,
-        );
-        t_values[2] = tpin(
-            neg2_root_q * libm::cosf((theta - 2. * SCALAR_PI) / 3.) - adiv3,
-            0.,
-            1.,
-        );
-        bubble_sort(&mut t_values[..]);
-        collaps_duplicates(&mut t_values[..], 3)
-    } else {
-        // 一个实根
-        let mut aa = r.abs() + r2_minus_q3.sqrt();
-        // SkScalarCubeRoot：SkScalarPow(x, 0.3333333f)
-        aa = libm::powf(aa, 0.333_333_3);
-        if r > 0. {
-            aa = -aa;
-        }
-        if aa != 0. {
-            aa += q / aa;
-        }
-        t_values[0] = tpin(aa - adiv3, 0., 1.);
-        1
-    }
-}
-
-/// `formulate_F1DotF2`：F'·F'' 的三次系数（单个坐标分量）。
-fn formulate_f1_dot_f2(src: [f32; 4]) -> [f32; 4] {
-    let a = src[1] - src[0];
-    let b = src[2] - 2. * src[1] + src[0];
-    let c = src[3] + 3. * (src[1] - src[2]) - src[0];
-    [c * c, 3. * b * c, 2. * b * b + c * a, a * b]
-}
-
-/// `SkFindCubicMaxCurvature`。
-fn find_cubic_max_curvature(src: &[Pt; 4], t_values: &mut [f32; 3]) -> usize {
-    let cx = formulate_f1_dot_f2([src[0].x, src[1].x, src[2].x, src[3].x]);
-    let cy = formulate_f1_dot_f2([src[0].y, src[1].y, src[2].y, src[3].y]);
-    let coeff = [cx[0] + cy[0], cx[1] + cy[1], cx[2] + cy[2], cx[3] + cy[3]];
-    solve_cubic_poly(&coeff, t_values)
-}
-
-/// 多 t 的 `SkChopCubicAt(src, dst, tValues, tCount)`（tCount ≤ 3）：先成对切（四通道版本），
-/// 剩下一个 t 时按 `(t − lastT) / (1 − lastT)` 重映射到剩余段上再切。
-fn chop_cubic_at_ts(src: &[Pt; 4], dst: &mut [Pt; 13], t_values: &[f32]) {
-    let count = t_values.len();
-    if count == 0 {
-        dst[..4].copy_from_slice(src);
-        return;
-    }
-    let mut cur = *src;
-    let mut off = 0_usize;
-    let mut i = 0_usize;
-    while i + 1 < count {
-        // tCount ≤ 3 时只会在 i == 0 进入，C++ 的 i != 0 重映射分支不可达。
-        chop_cubic_at2(&cur, &mut dst[off..], t_values[i], t_values[i + 1]);
-        off += 6;
-        cur = [dst[off], dst[off + 1], dst[off + 2], dst[off + 3]];
-        i += 2;
-    }
-    if i < count {
-        let mut t = t_values[i];
-        if i != 0 {
-            let last_t = t_values[i - 1];
-            // SkTPin(sk_ieee_float_divide(t - lastT, 1 - lastT), 0, 1)
-            t = tpin((t - last_t) / (1. - last_t), 0., 1.);
-        }
-        chop_cubic_at(&cur, &mut dst[off..], t);
-    }
-}
-
-/// `SkChopCubicAtMaxCurvature`：只保留 (0, 1) 内的根，返回切出的三次曲线段数。
-fn chop_cubic_at_max_curvature(src: &[Pt; 4], dst: &mut [Pt; 13]) -> usize {
-    let mut roots = [0_f32; 3];
-    let root_count = find_cubic_max_curvature(src, &mut roots);
-    let mut t_values = [0_f32; 3];
-    let mut count = 0_usize;
-    for &r in roots.iter().take(root_count) {
-        if 0. < r && r < 1. {
-            t_values[count] = r;
-            count += 1;
-        }
-    }
-    chop_cubic_at_ts(src, dst, &t_values[..count]);
-    count + 1
-}
-
 // ───────────────────────────── SkLineClipper::IntersectLine ─────────────────────────────
-
-/// `sk_float_midpoint`：在 double 里求中点。
-fn midpoint(a: f32, b: f32) -> f32 {
-    (0.5 * (f64::from(a) + f64::from(b))) as f32
-}
 
 /// `pin_unsorted<double>`。
 fn pin_unsorted(value: f64, mut l0: f64, mut l1: f64) -> f64 {
@@ -855,9 +698,16 @@ fn fixed_ceil_to_int(x: i32) -> i32 {
     x.wrapping_add(0xFFFF) >> 16
 }
 
+/// `SkScan::AntiHairRect` 的点列：左上、右上、右下、左下，再回到左上的闭合折线，
+/// 交给 `SkScan::AntiHairLine`（裁剪分派在 `aaa_draw.rs` 的 `anti_hair_lines`）。
+pub(super) fn rect_polyline(r: [f32; 4]) -> [Pt; 5] {
+    let p0 = pt(r[0], r[1]);
+    [p0, pt(r[2], r[1]), pt(r[2], r[3]), pt(r[0], r[3]), p0]
+}
+
 /// `SkScan::AntiHairLineRgn(src, clip, blitter)`：逐段先裁进定点可表示范围 ±32767，
 /// 有裁剪时再裁进外扩 1 像素的裁剪框，转 26.6 定点后按区域矩形调用 `do_anti_hairline`。
-fn anti_hair_line_rgn(src: &[Pt], clip: Option<IRect>, sink: &mut dyn Sink) {
+pub(super) fn anti_hair_line_rgn(src: &[Pt], clip: Option<IRect>, sink: &mut dyn Sink) {
     if src.is_empty() || clip.is_some_and(|c| c.is_empty()) {
         return;
     }

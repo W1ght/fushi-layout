@@ -271,10 +271,7 @@ impl Ctx<'_> {
 
     /// `GraphicsContext::FillRect(gfx::Rect, color)`。
     fn fill_rect(&mut self, r: IRect, color: [u8; 4]) {
-        let paint = Paint {
-            color,
-            stroke: None,
-        };
+        let paint = Paint::solid(color, None);
         draw::draw_rect(
             self.target,
             &self.clip,
@@ -291,10 +288,7 @@ impl Ctx<'_> {
         for v in &q[1..] {
             path.line_to(v.x, v.y);
         }
-        let paint = Paint {
-            color,
-            stroke: None,
-        };
+        let paint = Paint::solid(color, None);
         draw::draw_path(
             self.target,
             &self.clip,
@@ -426,17 +420,21 @@ impl Painter {
         Miter::No
     }
 
-    /// `BoxBorderPainter::Paint` 的复杂路径部分（调用方已确认快速路径不适用）。
-    fn paint(&self, surface: &mut Pixmap) {
+    /// `BoxBorderPainter::Paint` 的复杂路径部分（调用方已确认快速路径不适用）。`base` 为当前
+    /// 光栅裁剪；`bleed_clipping` 为 `BleedAvoidanceIsClipping`——外框裁剪已由
+    /// `kBackgroundBleedClipLayer` 施加在整个图层上，这里不再裁外框。
+    fn paint(&self, surface: &mut Pixmap, base: &RasterClip, bleed_clipping: bool) {
         if self.visible == 0 || self.outer.rect.is_empty() {
             return;
         }
         let mut ctx = Ctx {
-            clip: RasterClip::device(surface.width(), surface.height()),
+            clip: base.clone(),
             target: surface,
         };
         if self.is_rounded {
-            ctx.clip_contoured(&self.outer, ClipOp::Intersect);
+            if !bleed_clipping {
+                ctx.clip_contoured(&self.outer, ClipOp::Intersect);
+            }
             if self.inner.is_renderable() && !self.inner.rect.is_empty() {
                 ctx.clip_contoured(&self.inner, ClipOp::Difference);
             }
@@ -983,19 +981,24 @@ pub(crate) fn inner_is_renderable(
         .is_renderable()
 }
 
-/// 走 `BoxBorderPainter` 复杂路径画一组同色实线边框。输入为 CSS px，宽度顺序上、右、下、左。
+/// 走 `BoxBorderPainter` 复杂路径画一组同色实线边框。输入为 CSS px（或已吸附的设备像素，
+/// 此时 `dpr` 为 1），宽度顺序上、右、下、左。`clip` 为当前光栅裁剪，`bleed_clipping` 见
+/// `Painter::paint`。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_complex(
     surface: &mut Pixmap,
+    clip: &RasterClip,
     dpr: f64,
     bounds: Bounds,
     radii: Radii,
     widths: [f64; 4],
     color: [u8; 4],
+    bleed_clipping: bool,
 ) {
     if color[3] == 0 {
         return;
     }
-    Painter::new(dpr, bounds, radii, widths, color).paint(surface);
+    Painter::new(dpr, bounds, radii, widths, color).paint(surface, clip, bleed_clipping);
 }
 
 #[cfg(test)]
@@ -1036,11 +1039,13 @@ mod tests {
         let mut s = Pixmap::new(40, 40).unwrap();
         paint_complex(
             &mut s,
+            &RasterClip::device(40, 40),
             1.,
             [4., 4., 32., 32.],
             [[8., 8.]; 4],
             [4., 0., 0., 0.],
             [0, 0, 255, 255],
+            false,
         );
         // 上沿中段整像素在边框内。
         assert_eq!(alpha(&s, 20, 5), 255);
@@ -1056,11 +1061,13 @@ mod tests {
         let mut s = Pixmap::new(40, 40).unwrap();
         paint_complex(
             &mut s,
+            &RasterClip::device(40, 40),
             1.,
             [4., 4., 32., 32.],
             [[10., 10.]; 4],
             [3., 3., 0., 3.],
             [255, 0, 0, 255],
+            false,
         );
         assert_eq!(alpha(&s, 20, 5), 255);
         assert_eq!(alpha(&s, 5, 20), 255);
@@ -1075,15 +1082,32 @@ mod tests {
         let mut s = Pixmap::new(40, 40).unwrap();
         paint_complex(
             &mut s,
+            &RasterClip::device(40, 40),
             1.,
             [4., 4., 32., 32.],
             [[8., 8.]; 4],
             [4., 0., 0., 4.],
             [0, 0, 0, 128],
+            false,
         );
         let corner = alpha(&s, 7, 7);
         let edge = alpha(&s, 20, 5);
         assert!(corner <= edge);
         assert_eq!(edge, 128);
+    }
+
+    #[test]
+    fn clip_layer_bleed_skips_the_outer_clip() {
+        // kBackgroundBleedClipLayer：外框裁剪已在图层上，复杂路径不再裁外框。只有上边、
+        // 半径 8：不裁外框时左上角外侧（圆弧之外）的像素也会被上边的条带画到。
+        let mut clipped = Pixmap::new(40, 40).unwrap();
+        let mut unclipped = Pixmap::new(40, 40).unwrap();
+        let device = RasterClip::device(40, 40);
+        let args = ([4., 4., 32., 32.], [[8., 8.]; 4], [4., 0., 0., 0.], [0, 0, 255, 255]);
+        paint_complex(&mut clipped, &device, 1., args.0, args.1, args.2, args.3, false);
+        paint_complex(&mut unclipped, &device, 1., args.0, args.1, args.2, args.3, true);
+        assert_eq!(alpha(&clipped, 4, 4), 0);
+        assert!(alpha(&unclipped, 5, 5) > alpha(&clipped, 5, 5));
+        assert_eq!(alpha(&unclipped, 20, 5), alpha(&clipped, 20, 5));
     }
 }

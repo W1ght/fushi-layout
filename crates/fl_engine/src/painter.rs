@@ -1,4 +1,5 @@
 //! 仅供对照使用的 CPU 绘制端。使用布局时持有的字体实例，不查询系统字体或再次整形。
+use crate::bleed::{self, Bleed, BorderPart};
 use crate::{aaa, glyph_mask, layers};
 use fl_engine::{
     fonts::FontRegistry,
@@ -70,6 +71,94 @@ fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
     }
 }
 
+/// cc `PaintOpBuffer::PlaybackFoldingIterator::FindNextOp`：`SaveLayerAlphaOp` 之后紧跟恰好一个
+/// 绘制 op（`DrawRecordOp` 递归展开后只含一个 op）再接 `RestoreOp`，且该 op
+/// `SupportsFoldingAlpha`（SrcOver、无颜色 / 图像滤镜、无 looper，不是 `DrawTextBlob`）时，
+/// 不建图层，把图层 alpha 折进这次绘制（`ScopedRasterFlags`）。
+///
+/// 显示列表里：无裁剪的 `push`（Blink 的 effect 节点 → `SaveLayerAlphaOp`）后只有一条
+/// `box`、随即 `pop`，且这条 `box` 在 Blink 里录成一个绘制 op（`layers::is_single_draw_op`）。
+/// 文字（`glyph_run` → `DrawTextBlob`）不折叠；图片（`DrawImageRectOp`）折叠与否在整数位置的
+/// 精灵路径上结果相同，沿用图层。返回 (图层透明度, 盒命令)。
+fn foldable_box(commands: &[Command], i: usize, dpr: f64) -> Option<(f64, &Command)> {
+    let Command::Push {
+        opacity,
+        clip: None,
+    } = commands.get(i)?
+    else {
+        return None;
+    };
+    let item = commands.get(i + 1)?;
+    let Command::Box {
+        rect,
+        radii,
+        widths,
+        color,
+    } = item
+    else {
+        return None;
+    };
+    if !matches!(commands.get(i + 2)?, Command::Pop) {
+        return None;
+    }
+    layers::is_single_draw_op(dpr, bounds(rect), *radii, *widths, *color).then_some((*opacity, item))
+}
+
+/// 背景 `box` 之后同一外框的边框命令：同色边框是一条 `box`；分色边框是若干组
+/// `push`（条带裁剪、透明度 1）/ `box` / `pop`。返回边框各部分与这组命令的结束下标。
+type BorderGroup = (Vec<BorderPart>, Vec<(Option<([f64; 4], [[f64; 2]; 4])>, [f64; 4], [u8; 4])>, usize);
+
+fn border_group(commands: &[Command], i: usize, rect: &Bounds, radii: &[[f64; 2]; 4]) -> Option<BorderGroup> {
+    let same = |r: &Bounds, rr: &[[f64; 2]; 4]| r == rect && rr == radii;
+    if let Some(Command::Box {
+        rect: r,
+        radii: rr,
+        widths: Some(w),
+        color,
+    }) = commands.get(i)
+    {
+        if same(r, rr) {
+            let part = BorderPart {
+                widths: *w,
+                color: *color,
+                side: None,
+            };
+            return Some((vec![part], vec![(None, *w, *color)], i + 1));
+        }
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut draws = Vec::new();
+    let mut j = i;
+    while let (
+        Some(Command::Push {
+            opacity,
+            clip: Some(band),
+        }),
+        Some(Command::Box {
+            rect: r,
+            radii: rr,
+            widths: Some(w),
+            color,
+        }),
+        Some(Command::Pop),
+    ) = (commands.get(j), commands.get(j + 1), commands.get(j + 2))
+    {
+        if *opacity != 1. || !same(r, rr) {
+            break;
+        }
+        let side = bleed::band_side(bounds(rect), *w, bounds(&band.rect))?;
+        parts.push(BorderPart {
+            widths: *w,
+            color: *color,
+            side: Some(side),
+        });
+        draws.push((Some((bounds(&band.rect), band.radii)), *w, *color));
+        j += 3;
+    }
+    (!parts.is_empty()).then_some((parts, draws, j))
+}
+
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
     if frame.schema != SCHEMA {
         return Err("未知绘制协议".into());
@@ -96,7 +185,32 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut text = glyph_mask::Cache::default();
-    for item in &frame.commands {
+    let commands = &frame.commands;
+    let mut index = 0;
+    while index < commands.len() {
+        let item = &commands[index];
+        index += 1;
+        if let Some((opacity, folded)) = foldable_box(commands, index - 1, dpr) {
+            index += 2;
+            // PaintLayerPainter::PaintedOutputInvisible：透明度低于 0.0004 时整棵子树不画。
+            if !opacity.is_finite() || (opacity as f32) < 0.0004_f32 {
+                continue;
+            }
+            if let Command::Box {
+                rect: r,
+                radii,
+                widths,
+                color,
+            } = folded
+            {
+                let opts = layers::BoxPaint {
+                    fold_alpha: Some(opacity as f32),
+                    bleed: Bleed::None,
+                };
+                layers::round_rect_with(&mut surface, dpr, bounds(r), *radii, *widths, *color, opts);
+            }
+            continue;
+        }
         match item {
             Command::Push { opacity, clip } => {
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
@@ -127,6 +241,42 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
             } => {
                 // Blink 的背景（BoxPainterBase）与边框（BoxBorderPainter）是两次独立绘制，
                 // 各自经 Skia 扫描器与下层做 source-over，不合并成一次覆盖。
+                // 圆角背景紧跟同一外框的边框时，按 ComputeBleedAvoidance 选渗色规避方式。
+                let group = match widths {
+                    None if radii.iter().any(|c| c[0] != 0. || c[1] != 0.) => {
+                        border_group(commands, index, r, radii)
+                    }
+                    _ => None,
+                };
+                if let Some((parts, draws, end)) = group {
+                    match bleed::compute(*color, *radii, &parts) {
+                        Bleed::ShrinkBackground => {
+                            layers::shrunk_background(
+                                &mut surface,
+                                dpr,
+                                bounds(r),
+                                *radii,
+                                parts[0].widths,
+                                *color,
+                                None,
+                            );
+                            continue;
+                        }
+                        Bleed::ClipLayer => {
+                            layers::box_decoration_clip_layer(
+                                &mut surface,
+                                dpr,
+                                bounds(r),
+                                *radii,
+                                *color,
+                                &draws,
+                            );
+                            index = end;
+                            continue;
+                        }
+                        Bleed::None => {}
+                    }
+                }
                 layers::round_rect(&mut surface, dpr, bounds(r), *radii, *widths, *color);
             }
             Command::Image { rect: r, resource } => {
@@ -270,8 +420,10 @@ mod tests {
     #[test]
     fn covered_background_still_composites_its_own_edge() {
         // 与 Chrome 一致：下层不透明矩形的半像素边沿先混入画布，上层再与之 source-over。
-        let base = shape(1., 7., [255, 0, 0, 255], None);
-        let front = shape(1., 7., [0, 128, 0, 255], None);
+        // 位置取 1.25 CSS px：不在 CSS 整数网格上（frame 没吸附，等同变换后的盒），绘制端不吸附，
+        // 乘 DPR 1.5 后边沿落在像素中间。
+        let base = shape(1.25, 7., [255, 0, 0, 255], None);
+        let front = shape(1.25, 7., [0, 128, 0, 255], None);
         let both = vec![base.clone(), shape(0., 3., [0; 4], None), front.clone()];
         assert_eq!(
             sample(both).data(),
@@ -302,6 +454,69 @@ mod tests {
             sample(vec![canvas.clone(), border.clone()]).data(),
             sequential(&[canvas, border]).data()
         );
+    }
+
+    fn rounded(widths: Option<[f64; 4]>, color: [u8; 4]) -> Command {
+        Command::Box {
+            rect: Bounds {
+                x: 1.,
+                y: 1.,
+                width: 10.,
+                height: 10.,
+            },
+            radii: [[4.; 2]; 4],
+            widths,
+            color,
+        }
+    }
+
+    #[test]
+    fn single_box_in_an_opacity_layer_is_folded() {
+        // SaveLayerAlpha / 一次绘制 / Restore：折叠后等同于直接用 alpha 乘过的颜色画。
+        let layer = sample(vec![
+            Command::Push {
+                opacity: 0.5,
+                clip: None,
+            },
+            rounded(None, [0, 0, 255, 255]),
+            Command::Pop,
+        ]);
+        let direct = sample(vec![rounded(None, [0, 0, 255, 128])]);
+        assert_eq!(layer.data(), direct.data());
+        // 空图层（Push 紧跟 Pop）什么也不画。
+        let empty = sample(vec![
+            Command::Push {
+                opacity: 0.5,
+                clip: None,
+            },
+            Command::Pop,
+        ]);
+        assert!(empty.pixels().iter().all(|p| p.alpha() == 0));
+    }
+
+    #[test]
+    fn opaque_rounded_border_shrinks_the_background() {
+        // 背景 + 不透明同色圆角边框 → ShrinkBackground：外沿抗锯齿像素里不再混入背景色。
+        let bg = rounded(None, [255, 0, 0, 255]);
+        let border = rounded(Some([2.; 4]), [0, 0, 0, 255]);
+        let out = sample(vec![bg.clone(), border.clone()]);
+        let plain = sequential(&[bg, border]);
+        assert_ne!(out.data(), plain.data());
+        // 外框圆角弧上的抗锯齿像素只有黑色边框（红色分量为 0）。
+        assert!(out.pixels().iter().all(|p| p.alpha() == 255 || p.red() == 0));
+    }
+
+    #[test]
+    fn translucent_rounded_border_uses_a_clip_layer() {
+        // 半透明边框 → ClipLayer：外框之外不留背景；边框带里背景与边框都有。
+        let bg = rounded(None, [255, 0, 0, 255]);
+        let border = rounded(Some([2.; 4]), [0, 0, 255, 128]);
+        let out = sample(vec![bg, border]);
+        // 外框左上角（1.5, 1.5 设备像素）外侧没有颜色。
+        assert_eq!(out.pixel(1, 1).unwrap().alpha(), 0);
+        // 边框带（设备 y ≈ 2）中段：红背景 + 半透明蓝。
+        let band = out.pixel(9, 2).unwrap();
+        assert!(band.red() > 0 && band.blue() > 0);
     }
 
     #[test]

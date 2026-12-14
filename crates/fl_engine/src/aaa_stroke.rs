@@ -15,8 +15,9 @@
 //! - `src/core/SkDraw.cpp` 与 `src/core/SkDrawProcs.h`：`DrawTreatAsHairline` /
 //!   `DrawTreatAAStrokeAsHairline`（`fast_len`）、`modifyPaintForHairlines`、`ComputeRectType`；
 //! - `src/core/SkGeometry.cpp`：`SkEvalQuadAt` / `SkEvalQuadTangentAt`、`SkFindQuadMaxCurvature`、
-//!   `SkEvalCubicAt`、`SkFindCubicInflections`、`SkFindCubicMaxCurvature`（`solve_cubic_poly`）、
-//!   `SkFindCubicCusp`、`SkConic::evalAt` / `evalTangentAt`、`SkConic::BuildUnitArc`；
+//!   `SkEvalCubicAt`、`SkFindCubicInflections`、`SkFindCubicCusp`、`SkConic::BuildUnitArc`
+//!   （`solve_cubic_poly`、`SkFindCubicMaxCurvature`、`SkConic` 求值与 `SkTPin` 等与 hairline 共用，
+//!   只在 `aaa_geom.rs` 保留一份）；
 //! - `src/core/SkPoint.cpp`（`set_point_length`：先转 double 求模）、`src/core/SkPathBuilder.cpp`
 //!   （`privateReversePathTo`、`privateReverseAddPath`、`addPath`、`setLastPoint`）、
 //!   `src/core/SkPathRawShapes.cpp`（带方向的 `addRect` / `addOval` / `addRRect`）、
@@ -26,6 +27,8 @@
 //! 浮点按 C++ 的求值顺序逐步写出，不做乘加融合（Chrome 的 x86-64 基线没有 FMA 收缩）；
 //! `skvx::float2` 的运算逐通道等价于标量运算。超越函数用 `libm`。
 
+use super::dash::{Dash, StrokeRec};
+use super::geom::{find_cubic_max_curvature, length, tpin as pin, Conic};
 use super::{
     chop_cubic_at, compute_convexity, cross, dot, find_unit_quad_roots, midpoint, oval_points,
     pts_in_verb, rect_contour, rect_corners, rrect_points, sub, trimmed_bounds, Path, Pt, RRect,
@@ -40,8 +43,6 @@ pub(crate) const DEFAULT_MITER_LIMIT: f32 = 4.0;
 const SQRT2: f32 = std::f32::consts::SQRT_2;
 /// `kOneOverSqrt2`（0.707106781f）。
 const ONE_OVER_SQRT2: f32 = 0.707_106_781;
-/// `SK_ScalarPI`。
-const SCALAR_PI: f32 = std::f32::consts::PI;
 
 // ───────────────────────────── 画笔参数 ─────────────────────────────
 
@@ -182,17 +183,6 @@ fn set_length(x: f32, y: f32, length: f32) -> (Pt, bool) {
     (pt(nx, ny), true)
 }
 
-/// `SkPoint::Length`：float 平方和有限时取 float 开方，否则改用 double。
-fn length(dx: f32, dy: f32) -> f32 {
-    let mag2 = dx * dx + dy * dy;
-    if mag2.is_finite() {
-        mag2.sqrt()
-    } else {
-        let (xx, yy) = (f64::from(dx), f64::from(dy));
-        (xx * xx + yy * yy).sqrt() as f32
-    }
-}
-
 /// `SkPointPriv::RotateCCW`：(x, y) → (y, −x)。
 fn rotate_ccw(a: Pt) -> Pt {
     pt(a.y, -a.x)
@@ -201,16 +191,6 @@ fn rotate_ccw(a: Pt) -> Pt {
 /// `SkPointPriv::RotateCW`：(x, y) → (−y, x)。
 fn rotate_cw(a: Pt) -> Pt {
     pt(-a.y, a.x)
-}
-
-/// `SkTPin(x, lo, hi)` = `std::max(lo, std::min(x, hi))`（NaN 落到 `lo`）。
-fn pin(x: f32, lo: f32, hi: f32) -> f32 {
-    let m = if hi < x { hi } else { x };
-    if lo < m {
-        m
-    } else {
-        lo
-    }
 }
 
 // ───────────────────────────── SkGeometry ─────────────────────────────
@@ -258,7 +238,7 @@ fn find_quad_max_curvature(src: &[Pt; 3]) -> f32 {
 }
 
 /// `SkCubicCoeff(src).eval(t)`。
-fn eval_cubic_pos(src: &[Pt; 4], t: f32) -> Pt {
+pub(super) fn eval_cubic_pos(src: &[Pt; 4], t: f32) -> Pt {
     let (p0, p1, p2, p3) = (src[0], src[1], src[2], src[3]);
     let a = sub(add(p3, scale(sub(p1, p2), 3.)), p0);
     let b = scale(add(sub(p2, add(p1, p1)), p0), 3.);
@@ -309,99 +289,6 @@ fn find_cubic_inflections(src: &[Pt; 4], t: &mut [f32; 2]) -> usize {
     find_unit_quad_roots(bx * cy - by * cx, ax * cy - ay * cx, ax * by - ay * bx, t)
 }
 
-/// `bubble_sort`。
-fn bubble_sort(a: &mut [f32]) {
-    let n = a.len();
-    for i in (1..n).rev() {
-        for j in (1..=i).rev() {
-            if a[j] < a[j - 1] {
-                a.swap(j, j - 1);
-            }
-        }
-    }
-}
-
-/// `collaps_duplicates`：去掉相邻重复，返回新个数。
-fn collaps_duplicates(a: &mut [f32]) -> usize {
-    let mut count = a.len();
-    let mut base = 0;
-    let mut n = a.len();
-    while n > 1 {
-        if a[base] == a[base + 1] {
-            a.copy_within(base + 1..base + n, base);
-            count -= 1;
-        } else {
-            base += 1;
-        }
-        n -= 1;
-    }
-    count
-}
-
-/// `solve_cubic_poly`：`coeff[0]t³ + coeff[1]t² + coeff[2]t + coeff[3]` 在 [0, 1] 内的根。
-fn solve_cubic_poly(coeff: &[f32; 4], t: &mut [f32; 3]) -> usize {
-    if nearly_zero(coeff[0]) {
-        let mut two = [0.; 2];
-        let n = find_unit_quad_roots(coeff[1], coeff[2], coeff[3], &mut two);
-        t[..2].copy_from_slice(&two);
-        return n;
-    }
-    let inva = 1. / coeff[0];
-    let a = coeff[1] * inva;
-    let b = coeff[2] * inva;
-    let c = coeff[3] * inva;
-    let q = (a * a - b * 3.) / 9.;
-    let r = (2. * a * a * a - 9. * a * b + 27. * c) / 54.;
-    let q3 = q * q * q;
-    let r2_minus_q3 = r * r - q3;
-    let adiv3 = a / 3.;
-    if r2_minus_q3 < 0. {
-        let theta = libm::acosf(pin(r / q3.sqrt(), -1., 1.));
-        let neg2_root_q = -2. * q.sqrt();
-        t[0] = pin(neg2_root_q * libm::cosf(theta / 3.) - adiv3, 0., 1.);
-        t[1] = pin(
-            neg2_root_q * libm::cosf((theta + 2. * SCALAR_PI) / 3.) - adiv3,
-            0.,
-            1.,
-        );
-        t[2] = pin(
-            neg2_root_q * libm::cosf((theta - 2. * SCALAR_PI) / 3.) - adiv3,
-            0.,
-            1.,
-        );
-        bubble_sort(&mut t[..]);
-        collaps_duplicates(&mut t[..])
-    } else {
-        let mut big_a = r.abs() + r2_minus_q3.sqrt();
-        // SkScalarCubeRoot：SkScalarPow(x, 0.3333333f)。
-        big_a = libm::powf(big_a, 0.333_333_3);
-        if r > 0. {
-            big_a = -big_a;
-        }
-        if big_a != 0. {
-            big_a += q / big_a;
-        }
-        t[0] = pin(big_a - adiv3, 0., 1.);
-        1
-    }
-}
-
-/// `formulate_F1DotF2`（单个坐标分量）。
-fn f1_dot_f2(s0: f32, s1: f32, s2: f32, s3: f32) -> [f32; 4] {
-    let a = s1 - s0;
-    let b = s2 - 2. * s1 + s0;
-    let c = s3 + 3. * (s1 - s2) - s0;
-    [c * c, 3. * b * c, 2. * b * b + c * a, a * b]
-}
-
-/// `SkFindCubicMaxCurvature`。
-fn find_cubic_max_curvature(src: &[Pt; 4], t: &mut [f32; 3]) -> usize {
-    let cx = f1_dot_f2(src[0].x, src[1].x, src[2].x, src[3].x);
-    let cy = f1_dot_f2(src[0].y, src[1].y, src[2].y, src[3].y);
-    let coeff = [cx[0] + cy[0], cx[1] + cy[1], cx[2] + cy[2], cx[3] + cy[3]];
-    solve_cubic_poly(&coeff, t)
-}
-
 /// `calc_cubic_precision`。
 fn calc_cubic_precision(src: &[Pt; 4]) -> f32 {
     (distance_to_sqd(src[1], src[0])
@@ -439,46 +326,6 @@ fn find_cubic_cusp(src: &[Pt; 4]) -> f32 {
         }
     }
     -1.
-}
-
-/// `SkConic`。
-#[derive(Clone, Copy, Debug)]
-struct Conic {
-    pts: [Pt; 3],
-    w: f32,
-}
-
-impl Conic {
-    /// `SkConicCoeff(*this).eval(t)`。
-    fn eval_at(&self, t: f32) -> Pt {
-        let [p0, p1, p2] = self.pts;
-        let ww = self.w;
-        let p1w = scale(p1, ww);
-        let nc = p0;
-        let na = add(sub(p2, add(p1w, p1w)), p0);
-        let nb = add(sub(p1w, p0), sub(p1w, p0));
-        let dc = 1.0_f32;
-        let db = (ww - dc) + (ww - dc);
-        let da = 0. - db;
-        let numer = pt((na.x * t + nb.x) * t + nc.x, (na.y * t + nb.y) * t + nc.y);
-        let denom = (da * t + db) * t + dc;
-        pt(numer.x / denom, numer.y / denom)
-    }
-
-    /// `SkConic::evalTangentAt`。
-    fn eval_tangent_at(&self, t: f32) -> Pt {
-        let [p0, p1, p2] = self.pts;
-        if (t == 0. && p0 == p1) || (t == 1. && p1 == p2) {
-            return sub(p2, p0);
-        }
-        let ww = self.w;
-        let p20 = sub(p2, p0);
-        let p10 = sub(p1, p0);
-        let c = scale(p10, ww);
-        let a = sub(scale(p20, ww), p20);
-        let b = sub(sub(p20, c), c);
-        pt((a.x * t + b.x) * t + c.x, (a.y * t + b.y) * t + c.y)
-    }
 }
 
 /// `SkConic::BuildUnitArc` 后乘 `userMatrix`（`setScale(r, r)` + `postTranslate(pivot)`）。
@@ -2715,31 +2562,52 @@ pub(crate) fn res_scale_for_stroking(sx: f32, ky: f32, kx: f32, sy: f32) -> f32 
     1.
 }
 
-/// `skpathutils::FillPathWithPaint`（无路径效果）：返回 (结果路径, 是否按填充绘制)。
+/// `skpathutils::FillPathWithPaint`：返回 (结果路径, 是否按填充绘制, 结果是否为新建路径)。
 /// 结果为 `None` 表示 Skia 把路径清空（源或结果含非有限值）。
+///
+/// `effect` 为画笔上的虚线路径效果，`cull` 为 `computeConservativeLocalClipBounds` 的本地裁剪
+/// 包围盒：效果先在 `SkStrokeRec` 上过滤路径（可能把描边改成填充，见 `SpecialLineRec`），
+/// 再由 `rec.applyToPath` 描边。第三个返回值为真时结果路径来自路径效果或描边器（非零环绕），
+/// 否则是源路径的拷贝（沿用源路径的填充规则）。
 pub(crate) fn fill_path_with_paint(
     src: &Path,
     style: Option<&StrokeStyle>,
     res_scale: f32,
-) -> (Option<Path>, bool) {
-    let rs = rec_style(style);
-    let is_fill = rs != RecStyle::Hairline;
+    effect: Option<&Dash>,
+    cull: Option<[f32; 4]>,
+) -> (Option<Path>, bool, bool) {
     if !src.all_finite() {
         // 源路径非有限：清空并返回 false。
-        return (None, false);
+        return (None, false, true);
     }
-    let out = match (rs, style) {
-        (RecStyle::Stroke | RecStyle::StrokeAndFill, Some(s)) => {
-            let mut s = *s;
-            s.and_fill = rs == RecStyle::StrokeAndFill;
-            stroke_path(src, &s, res_scale)
+    // SkStrokeRec(paint, resScale)：填充宽度记为 −1。
+    let rs = rec_style(style);
+    let base = style.copied().unwrap_or(StrokeStyle::new(-1.));
+    let mut rec = StrokeRec {
+        style: rs,
+        width: if rs == RecStyle::Fill { -1. } else { base.width },
+        cap: base.cap,
+        join: base.join,
+        miter: base.miter,
+        res_scale,
+    };
+    let filtered = effect.and_then(|pe| pe.filter_path(src, &mut rec, cull));
+    let fresh = filtered.is_some();
+    let src_ref = filtered.as_ref().unwrap_or(src);
+    let is_fill = rec.style != RecStyle::Hairline;
+    let (out, fresh) = match rec.style {
+        RecStyle::Stroke | RecStyle::StrokeAndFill => {
+            let mut s = base;
+            s.width = rec.width;
+            s.and_fill = rec.style == RecStyle::StrokeAndFill;
+            (stroke_path(src_ref, &s, res_scale), true)
         }
-        _ => src.clone(),
+        _ => (src_ref.clone(), fresh),
     };
     if !out.all_finite() {
-        return (None, is_fill);
+        return (None, is_fill, fresh);
     }
-    (Some(out), is_fill)
+    (Some(out), is_fill, fresh)
 }
 
 /// `fast_len`。

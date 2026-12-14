@@ -27,12 +27,13 @@
 use super::{
     anti_fill_path, blit,
     blit::{MaskRef, Sink},
+    dash::{Dash, StrokeRec},
     fits_in_fixed, hair, rect_contour, round_out, scan,
     stroke::{
         fill_path_with_paint, hairline_alpha, res_scale_for_stroking, treat_as_hairline, Cap, Join,
-        StrokeStyle,
+        RecStyle, StrokeStyle,
     },
-    too_big_for_math, FillType, IRect, Path, RRect, RRectType, RawPath,
+    too_big_for_math, FillType, IRect, Path, Pt, RRect, RRectType, RawPath,
 };
 use tiny_skia::Transform;
 
@@ -73,7 +74,7 @@ fn is_scale_translate(ts: &Transform) -> bool {
 }
 
 /// `SkMatrix::rectStaysRect`。
-fn rect_stays_rect(ts: &Transform) -> bool {
+pub(super) fn rect_stays_rect(ts: &Transform) -> bool {
     if ts.kx == 0. && ts.ky == 0. {
         ts.sx != 0. && ts.sy != 0.
     } else {
@@ -88,6 +89,70 @@ fn map_rect_st(r: [f32; 4], ts: &Transform) -> [f32; 4] {
     let rr = r[2] * ts.sx + ts.tx;
     let b = r[3] * ts.sy + ts.ty;
     [l.min(rr), t.min(b), l.max(rr), t.max(b)]
+}
+
+/// `SkMatrix::invert`（无透视）：单位阵原样返回；只有平移时取反；缩放平移按 float 倒数；
+/// 其余仿射按 double 行列式（`sk_inv_determinant`，行列式近零即不可逆）与 `ComputeInv`。
+pub(super) fn invert_matrix(ts: &Transform) -> Option<Transform> {
+    let translate = ts.tx != 0. || ts.ty != 0.;
+    let scale = ts.sx != 1. || ts.sy != 1.;
+    if is_scale_translate(ts) {
+        if !translate && !scale {
+            return Some(*ts);
+        }
+        if scale {
+            let inv_sx = 1.0_f32 / ts.sx;
+            let inv_sy = 1.0_f32 / ts.sy;
+            if !(inv_sx.is_finite() && inv_sy.is_finite()) {
+                return None;
+            }
+            let inv_tx = -ts.tx * inv_sx;
+            let inv_ty = -ts.ty * inv_sy;
+            if !(inv_tx.is_finite() && inv_ty.is_finite()) {
+                return None;
+            }
+            return Some(Transform::from_row(inv_sx, 0., 0., inv_sy, inv_tx, inv_ty));
+        }
+        if !(ts.tx.is_finite() && ts.ty.is_finite()) {
+            return None;
+        }
+        return Some(Transform::from_translate(-ts.tx, -ts.ty));
+    }
+    // dcross(a, b, c, d) = (double)a·b − (double)c·d。
+    let dcross = |a: f32, b: f32, c: f32, d: f32| f64::from(a) * f64::from(b) - f64::from(c) * f64::from(d);
+    let det = dcross(ts.sx, ts.sy, ts.kx, ts.ky);
+    let tol = (1.0_f32 / 4096.) * (1.0 / 4096.) * (1.0 / 4096.);
+    if (det as f32).abs() <= tol {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let sx = (f64::from(ts.sy) * inv_det) as f32;
+    let kx = (f64::from(-ts.kx) * inv_det) as f32;
+    let tx = (dcross(ts.kx, ts.ty, ts.sy, ts.tx) * inv_det) as f32;
+    let ky = (f64::from(-ts.ky) * inv_det) as f32;
+    let sy = (f64::from(ts.sx) * inv_det) as f32;
+    let ty = (dcross(ts.ky, ts.tx, ts.sx, ts.ty) * inv_det) as f32;
+    if ![sx, kx, tx, ky, sy, ty].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(Transform::from_row(sx, ky, kx, sy, tx, ty))
+}
+
+/// `SkMatrix::mapRect`（无透视）：缩放平移映射两角后排序，其余映射四角取包围盒。
+pub(super) fn map_rect(ts: &Transform, r: [f32; 4]) -> [f32; 4] {
+    if is_scale_translate(ts) {
+        return map_rect_st(r, ts);
+    }
+    let map = |x: f32, y: f32| (x * ts.sx + y * ts.kx + ts.tx, x * ts.ky + y * ts.sy + ts.ty);
+    let q = [map(r[0], r[1]), map(r[2], r[1]), map(r[2], r[3]), map(r[0], r[3])];
+    let mut b = [q[0].0, q[0].1, q[0].0, q[0].1];
+    for p in &q[1..] {
+        b[0] = b[0].min(p.0);
+        b[1] = b[1].min(p.1);
+        b[2] = b[2].max(p.0);
+        b[3] = b[3].max(p.1);
+    }
+    b
 }
 
 /// 设备上的光栅裁剪（`SkRasterClip`）。`mask` 为整幅 `w × h` 的覆盖率，`None` 表示裁剪恰为
@@ -138,6 +203,32 @@ impl RasterClip {
             return Some(vec![0; self.w.max(0) as usize * self.h.max(0) as usize]);
         }
         Some(self.expanded())
+    }
+
+    /// `SkRasterClip::quickContains(SkIRect)`：矩形非空、在裁剪包围盒内且处处 0xFF。
+    fn quick_contains(&self, r: IRect) -> bool {
+        let c = &self.bounds;
+        if !(r.l < r.r && r.t < r.b) || r.l < c.l || r.t < c.t || r.r > c.r || r.b > c.b {
+            return false;
+        }
+        (r.t..r.b).all(|y| (r.l..r.r).all(|x| self.at(x, y) == 0xFF))
+    }
+
+    /// `skcpu::Draw::computeConservativeLocalClipBounds`：裁剪包围盒外扩 1 像素（给抗锯齿与
+    /// hairline 留余量），再经 CTM 的逆映射回本地坐标；不可逆时没有。
+    fn local_bounds(&self, ts: &Transform) -> Option<[f32; 4]> {
+        if self.is_empty() {
+            return None;
+        }
+        let inv = invert_matrix(ts)?;
+        let b = self.bounds;
+        let dev = [
+            b.l.wrapping_sub(1) as f32,
+            b.t.wrapping_sub(1) as f32,
+            b.r.wrapping_add(1) as f32,
+            b.b.wrapping_add(1) as f32,
+        ];
+        Some(map_rect(&inv, dev))
     }
 
     /// `SkRasterClip::isRect`。
@@ -492,14 +583,27 @@ fn with_clip(clip: &RasterClip, sink: &mut dyn Sink, f: impl FnOnce(&IRect, &mut
     f(&bounds, &mut wrapped, force_rle);
 }
 
-/// 画笔：纯色 SrcOver、抗锯齿；`stroke` 为 `None` 时是填充。
-#[derive(Clone, Copy, Debug)]
+/// 画笔：纯色 SrcOver、抗锯齿；`stroke` 为 `None` 时是填充；`path_effect` 为
+/// `SkDashPathEffect`（Blink 的虚线 / 点线描边）。
+#[derive(Clone, Debug)]
 pub(crate) struct Paint {
     pub(crate) color: [u8; 4],
     pub(crate) stroke: Option<StrokeStyle>,
+    pub(crate) path_effect: Option<Dash>,
 }
 
-/// `skcpu::Draw::drawPath`（无路径效果、无遮罩滤镜、抗锯齿）。
+impl Paint {
+    /// 无路径效果的纯色画笔。
+    pub(crate) fn solid(color: [u8; 4], stroke: Option<StrokeStyle>) -> Paint {
+        Paint {
+            color,
+            stroke,
+            path_effect: None,
+        }
+    }
+}
+
+/// `skcpu::Draw::drawPath`（无遮罩滤镜、抗锯齿）。
 pub(crate) fn draw_path(
     pixmap: &mut tiny_skia::Pixmap,
     clip: &RasterClip,
@@ -507,6 +611,20 @@ pub(crate) fn draw_path(
     fill: FillType,
     paint: &Paint,
     ts: Transform,
+) {
+    draw_path_pre(pixmap, clip, path, fill, paint, ts, None);
+}
+
+/// `skcpu::Draw::drawPath(path, paint, prePathMatrix)`：`pre` 为平移的 `prePathMatrix`
+/// （`drawDevicePoints` 画圆点时使用），在路径效果与描边之前作用到路径上。
+fn draw_path_pre(
+    pixmap: &mut tiny_skia::Pixmap,
+    clip: &RasterClip,
+    path: &Path,
+    fill: FillType,
+    paint: &Paint,
+    ts: Transform,
+    pre: Option<(f32, f32)>,
 ) {
     if clip.is_empty() || paint.color[3] == 0 {
         return;
@@ -526,22 +644,35 @@ pub(crate) fn draw_path(
             s.width = 0.;
         }
     }
-    let (raw, do_fill) = match &stroke {
-        Some(s) => {
-            let res_scale = res_scale_for_stroking(ts.sx, ts.ky, ts.kx, ts.sy);
-            let (out, do_fill) = fill_path_with_paint(path, Some(s), res_scale);
-            let Some(out) = out else {
-                return;
-            };
-            // 描边结果按非零环绕填充；hairline 沿用源路径的填充规则。
-            let ft = if do_fill && s.width > 0. {
-                FillType::WINDING
-            } else {
-                fill
-            };
-            (RawPath::new(&out, ts, ft), do_fill)
+    let translated;
+    let path = match pre {
+        Some((dx, dy)) => {
+            // SkPath::tryMakeTransform(SkMatrix::Translate(dx, dy))：x + dx、y + dy。
+            let mut p = path.clone();
+            for q in &mut p.pts {
+                q.x += dx;
+                q.y += dy;
+            }
+            translated = p;
+            &translated
         }
-        None => (RawPath::new(path, ts, fill), true),
+        None => path,
+    };
+    // needsFillPath = 有路径效果或不是填充。
+    let needs_fill_path = paint.path_effect.is_some() || stroke.is_some();
+    let (raw, do_fill) = if needs_fill_path {
+        let cull = clip.local_bounds(&ts);
+        let res_scale = res_scale_for_stroking(ts.sx, ts.ky, ts.kx, ts.sy);
+        let (out, do_fill, fresh) =
+            fill_path_with_paint(path, stroke.as_ref(), res_scale, paint.path_effect.as_ref(), cull);
+        let Some(out) = out else {
+            return;
+        };
+        // 路径效果与描边器的结果按非零环绕填充；否则沿用源路径的填充规则。
+        let ft = if fresh { FillType::WINDING } else { fill };
+        (RawPath::new(&out, ts, ft), do_fill)
+    } else {
+        (RawPath::new(path, ts, fill), true)
     };
     let Some(raw) = raw else {
         return;
@@ -603,7 +734,10 @@ pub(crate) fn draw_rect(
             style = None;
         }
     }
-    let rtype = if !rect_stays_rect(&ts) || style.is_some_and(|s| s.and_fill) {
+    let rtype = if paint.path_effect.is_some()
+        || !rect_stays_rect(&ts)
+        || style.is_some_and(|s| s.and_fill)
+    {
         RectType::Path
     } else {
         match style {
@@ -631,8 +765,7 @@ pub(crate) fn draw_rect(
             ts,
         );
     };
-    if matches!(rtype, RectType::Path | RectType::Hair) {
-        // kHair（零宽描边矩形）的 `SkScan::AntiHairRect` 未单独移植，按路径 hairline 画。
+    if matches!(rtype, RectType::Path) {
         as_path(pixmap);
         return;
     }
@@ -648,18 +781,24 @@ pub(crate) fn draw_rect(
     let (x1, y1) = map(rect[2], rect[3]);
     let dev = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
     let mut bbox = dev;
-    if let RectType::Stroke(ss) = rtype {
-        bbox = [
-            dev[0] - ss[0] / 2.,
-            dev[1] - ss[1] / 2.,
-            dev[2] + ss[0] / 2.,
-            dev[3] + ss[1] / 2.,
-        ];
+    match rtype {
+        RectType::Stroke(ss) => {
+            bbox = [
+                dev[0] - ss[0] / 2.,
+                dev[1] - ss[1] / 2.,
+                dev[2] + ss[0] / 2.,
+                dev[3] + ss[1] / 2.,
+            ];
+        }
+        // hairline 额外留 1 像素。
+        RectType::Hair => bbox = [dev[0] - 1., dev[1] - 1., dev[2] + 1., dev[3] + 1.],
+        RectType::Fill | RectType::Path => {}
     }
     if too_big_for_math(bbox) {
         return;
     }
-    if !fits_in_fixed(bbox) {
+    // hairline 矩形不受 FitsInFixed 限制（AntiHairLine 自己会按定点范围裁线）。
+    if !fits_in_fixed(bbox) && !matches!(rtype, RectType::Hair) {
         as_path(pixmap);
         return;
     }
@@ -676,8 +815,160 @@ pub(crate) fn draw_rect(
                 blit::anti_frame_rect(dev, ss, c, s)
             });
         }
-        RectType::Hair | RectType::Path => {}
+        RectType::Hair => anti_hair_lines(clip, &mut argb, &hair::rect_polyline(dev)),
+        RectType::Path => {}
     }
+}
+
+/// `SkScan::AntiHairLine(pts, SkRasterClip, blitter)`：BW 裁剪直接交给 `AntiHairLineRgn`；
+/// AA 裁剪若不能 `quickContains(roundOut(点的包围盒).outset(1, 1))`，就以
+/// `SkAAClipBlitterWrapper` 包装并以裁剪包围盒为区域，否则不裁剪。
+fn anti_hair_lines(clip: &RasterClip, sink: &mut dyn Sink, pts: &[Pt]) {
+    if clip.is_empty() {
+        return;
+    }
+    if clip.bw {
+        with_clip(clip, sink, |c, s, _| hair::anti_hair_line_rgn(pts, Some(*c), s));
+        return;
+    }
+    // SkRect::BoundsOrEmpty
+    let mut b = [pts[0].x, pts[0].y, pts[0].x, pts[0].y];
+    for p in &pts[1..] {
+        b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+    }
+    if !b.iter().all(|v| v.is_finite()) {
+        b = [0.; 4];
+    }
+    let r = round_out(b);
+    let outset = IRect {
+        l: r.l.wrapping_sub(1),
+        t: r.t.wrapping_sub(1),
+        r: r.r.wrapping_add(1),
+        b: r.b.wrapping_add(1),
+    };
+    if clip.quick_contains(outset) {
+        hair::anti_hair_line_rgn(pts, None, sink);
+    } else {
+        with_clip(clip, sink, |c, s, _| hair::anti_hair_line_rgn(pts, Some(*c), s));
+    }
+}
+
+/// `SkCanvas::drawLine` → `drawPoints(kLines, 2)` → `skcpu::Draw::drawPoints`（抗锯齿）。
+///
+/// - 无路径效果、宽度为 0（`PtProcRec` 半径 0.5）：映射到设备后 `aa_line_hair_proc` →
+///   `SkScan::AntiHairLine`；AA 裁剪时 `chooseProc` 已先包了一层 `SkAAClipBlitterWrapper`，
+///   `AntiHairLine` 不能 quickContains 时会再包一层（Skia 原样如此）。
+/// - 其余情形走 `drawDevicePoints`：有路径效果时先试 `asPoints`（首尾不完整段画成填充矩形
+///   路径，中间的点在 `fSize` 为正方形时按 `kPoints` 画成填充矩形，否则逐个画矩形）；
+///   不行就回退为 `drawPath(SkPath::Line, 描边画笔)`。
+pub(crate) fn draw_line(
+    pixmap: &mut tiny_skia::Pixmap,
+    clip: &RasterClip,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    paint: &Paint,
+    ts: Transform,
+) {
+    if clip.is_empty() || paint.color[3] == 0 {
+        return;
+    }
+    let width = paint.stroke.map_or(0., |s| s.width);
+    if paint.path_effect.is_none() && width == 0. {
+        // PtProcRec::init：裁剪包围盒必须放得进 SkFixed。
+        let cb = clip.bounds;
+        let cbf = [cb.l as f32, cb.t as f32, cb.r as f32, cb.b as f32];
+        if fits_in_fixed(cbf) {
+            let map = |x: f32, y: f32| {
+                if is_scale_translate(&ts) {
+                    Pt {
+                        x: x * ts.sx + ts.tx,
+                        y: y * ts.sy + ts.ty,
+                    }
+                } else {
+                    Pt {
+                        x: x * ts.sx + y * ts.kx + ts.tx,
+                        y: x * ts.ky + y * ts.sy + ts.ty,
+                    }
+                }
+            };
+            let dev = [map(p0.0, p0.1), map(p1.0, p1.1)];
+            if !dev.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+                return;
+            }
+            let (w, h) = (clip.w, clip.h);
+            let mut argb = blit::Argb::new(pixmap.data_mut(), w, h, paint.color);
+            if clip.bw {
+                anti_hair_lines(clip, &mut argb, &dev);
+            } else {
+                let mut wrapped = ClipSink {
+                    inner: &mut argb,
+                    clip,
+                };
+                anti_hair_lines(clip, &mut wrapped, &dev);
+            }
+            return;
+        }
+    }
+    // drawDevicePoints(kLines)
+    if ![p0.0, p0.1, p1.0, p1.1].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let src = [Pt { x: p0.0, y: p0.1 }, Pt { x: p1.0, y: p1.1 }];
+    if let (Some(pe), Some(s)) = (&paint.path_effect, paint.stroke) {
+        // SkStrokeRec(paint)：resScale 为 1。
+        let style = super::stroke::rec_style(Some(&s));
+        let rec = StrokeRec {
+            style,
+            width: if style == RecStyle::Fill { -1. } else { s.width },
+            cap: s.cap,
+            join: s.join,
+            miter: s.miter,
+            res_scale: 1.,
+        };
+        let cb = clip.bounds;
+        let cull = [cb.l as f32, cb.t as f32, cb.r as f32, cb.b as f32];
+        if let Some(pd) = pe.as_points(src, &rec, &ts, cull) {
+            let fill = Paint::solid(paint.color, None);
+            for r in [pd.first, pd.last].into_iter().flatten() {
+                draw_path(pixmap, clip, &Path::rect(r), FillType::WINDING, &fill, ts);
+            }
+            if pd.size.x == pd.size.y {
+                // 余下的实段画成点：drawDevicePoints(kPoints)，平头按正方形填充矩形。
+                let radius = s.width / 2.;
+                for p in &pd.points {
+                    if pd.circles {
+                        let mut circle = Path::new();
+                        circle.add_oval([-radius, -radius, radius, radius], 1);
+                        draw_path_pre(pixmap, clip, &circle, FillType::WINDING, &fill, ts, Some((p.x, p.y)));
+                    } else {
+                        let l = p.x - radius;
+                        let t = p.y - radius;
+                        draw_rect(pixmap, clip, [l, t, l + s.width, t + s.width], &fill, ts);
+                    }
+                }
+            } else {
+                for p in &pd.points {
+                    let r = [
+                        p.x - pd.size.x,
+                        p.y - pd.size.y,
+                        p.x + pd.size.x,
+                        p.y + pd.size.y,
+                    ];
+                    draw_rect(pixmap, clip, r, &fill, ts);
+                }
+            }
+            return;
+        }
+    }
+    // 走不了快路径：SkPath::Line 按描边画笔画。
+    let mut line = Path::new();
+    line.move_to(p0.0, p0.1);
+    line.line_to(p1.0, p1.1);
+    let mut stroked = paint.clone();
+    if stroked.stroke.is_none() {
+        stroked.stroke = Some(StrokeStyle::new(0.));
+    }
+    draw_path(pixmap, clip, &line, FillType::WINDING, &stroked, ts);
 }
 
 /// `SkCanvas::drawOval` → `skcpu::Draw::drawOval` → `drawPath(SkPath::Oval)`。
@@ -791,10 +1082,7 @@ mod tests {
             ClipOp::Intersect,
             false,
         );
-        let paint = Paint {
-            color: [0, 0, 0, 255],
-            stroke: None,
-        };
+        let paint = Paint::solid([0, 0, 0, 255], None);
         draw_rect(&mut p, &c, [2., 2., 8., 8.], &paint, Transform::identity());
         assert_eq!(px(&p, 4, 4), [0, 0, 0, 255]);
         assert_eq!(px(&p, 5, 4), [0, 0, 0, 0]);
@@ -805,10 +1093,7 @@ mod tests {
         // 宽 2 的描边：中线 (2, 2)–(8, 8)，外框 1..9，内框 3..7 不画。
         let mut p = tiny_skia::Pixmap::new(10, 10).unwrap();
         let c = RasterClip::device(10, 10);
-        let paint = Paint {
-            color: [0, 0, 0, 255],
-            stroke: Some(StrokeStyle::new(2.)),
-        };
+        let paint = Paint::solid([0, 0, 0, 255], Some(StrokeStyle::new(2.)));
         draw_rect(&mut p, &c, [2., 2., 8., 8.], &paint, Transform::identity());
         assert_eq!(px(&p, 1, 1), [0, 0, 0, 255]);
         assert_eq!(px(&p, 4, 4), [0, 0, 0, 0]);
@@ -821,13 +1106,83 @@ mod tests {
         let mut p = tiny_skia::Pixmap::new(24, 24).unwrap();
         let c = RasterClip::device(24, 24);
         let rr = RRect::new([2., 2., 22., 22.], [[6., 6.]; 4]);
-        let paint = Paint {
-            color: [0, 0, 0, 255],
-            stroke: Some(StrokeStyle::new(2.)),
-        };
+        let paint = Paint::solid([0, 0, 0, 255], Some(StrokeStyle::new(2.)));
         draw_rrect(&mut p, &c, &rr, &paint, Transform::identity());
         assert_eq!(px(&p, 12, 2), [0, 0, 0, 255]);
         assert_eq!(px(&p, 12, 12), [0, 0, 0, 0]);
         assert_eq!(px(&p, 2, 12)[3], 255);
+    }
+
+    #[test]
+    fn zero_width_stroke_rect_is_an_anti_hair_rect() {
+        // kHair：SkScan::AntiHairRect 的五点闭合折线。中线在像素中心时四条边各落在一整列 / 行上。
+        let mut p = tiny_skia::Pixmap::new(12, 12).unwrap();
+        let c = RasterClip::device(12, 12);
+        let paint = Paint::solid([0, 0, 0, 255], Some(StrokeStyle::new(0.)));
+        draw_rect(&mut p, &c, [2.5, 2.5, 8.5, 6.5], &paint, Transform::identity());
+        assert_eq!(px(&p, 5, 2)[3], 255);
+        assert_eq!(px(&p, 2, 4)[3], 255);
+        assert_eq!(px(&p, 8, 4)[3], 255);
+        assert_eq!(px(&p, 5, 6)[3], 255);
+        assert_eq!(px(&p, 5, 4)[3], 0);
+        assert_eq!(px(&p, 5, 1)[3], 0);
+    }
+
+    #[test]
+    fn hair_rect_under_an_aa_clip_is_wrapped() {
+        // AA 裁剪不包含 roundOut(bounds).outset(1)：经 SkAAClipBlitterWrapper，半覆盖的裁剪列减半。
+        let mut p = tiny_skia::Pixmap::new(12, 12).unwrap();
+        let mut c = RasterClip::device(12, 12);
+        c.clip_rect([0., 0., 5.5, 12.], Transform::identity(), ClipOp::Intersect, true);
+        let paint = Paint::solid([0, 0, 0, 255], Some(StrokeStyle::new(0.)));
+        draw_rect(&mut p, &c, [2.5, 2.5, 8.5, 6.5], &paint, Transform::identity());
+        assert_eq!(px(&p, 4, 2)[3], 255);
+        assert!((120..=135).contains(&px(&p, 5, 2)[3]));
+        assert_eq!(px(&p, 6, 2)[3], 0);
+    }
+
+    #[test]
+    fn dotted_line_takes_the_as_points_fast_path() {
+        // 间隔 (2, 2)、宽 2、平头：asPoints 成立，点画成 2×2 的填充矩形。
+        let mut p = tiny_skia::Pixmap::new(16, 4).unwrap();
+        let c = RasterClip::device(16, 4);
+        let paint = Paint {
+            color: [0, 0, 0, 255],
+            stroke: Some(StrokeStyle::new(2.)),
+            path_effect: Dash::new(&[2., 2.], 0.),
+        };
+        draw_line(&mut p, &c, (0., 2.), (12., 2.), &paint, Transform::identity());
+        assert_eq!(px(&p, 0, 1)[3], 255);
+        assert_eq!(px(&p, 1, 2)[3], 255);
+        assert_eq!(px(&p, 2, 2)[3], 0);
+        assert_eq!(px(&p, 4, 2)[3], 255);
+        assert_eq!(px(&p, 0, 0)[3], 0);
+    }
+
+    #[test]
+    fn uneven_dash_falls_back_to_a_stroked_path() {
+        // 间隔 (3, 1)：asPoints 不成立，走 drawPath(Line) + 虚线效果（平头直线改画四边形）。
+        let mut p = tiny_skia::Pixmap::new(16, 4).unwrap();
+        let c = RasterClip::device(16, 4);
+        let paint = Paint {
+            color: [0, 0, 0, 255],
+            stroke: Some(StrokeStyle::new(2.)),
+            path_effect: Dash::new(&[3., 1.], 0.),
+        };
+        draw_line(&mut p, &c, (0., 2.), (12., 2.), &paint, Transform::identity());
+        assert_eq!(px(&p, 2, 2)[3], 255);
+        assert_eq!(px(&p, 3, 2)[3], 0);
+        assert_eq!(px(&p, 4, 2)[3], 255);
+    }
+
+    #[test]
+    fn local_clip_bounds_invert_the_ctm() {
+        let c = RasterClip::device(20, 10);
+        let b = c.local_bounds(&Transform::from_row(2., 0., 0., 2., 4., 0.)).unwrap();
+        // 设备 (−1, −1, 21, 11) → 本地 ((−1 − 4)/2, −0.5, (21 − 4)/2, 5.5)。
+        assert_eq!(b, [-2.5, -0.5, 8.5, 5.5]);
+        // 90° 旋转：一般仿射的 double 行列式求逆。
+        let inv = invert_matrix(&Transform::from_row(0., 1., -1., 0., 0., 0.)).unwrap();
+        assert_eq!((inv.sx, inv.ky, inv.kx, inv.sy), (0., -1., 1., 0.));
     }
 }
