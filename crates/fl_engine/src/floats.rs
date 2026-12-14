@@ -28,13 +28,24 @@ pub(super) struct LineBands {
     pub(super) floats: Floats,
     pub(super) width: f64,
     pub(super) line_height: f64,
+    /// 试断行求得的各行 `(块轴起点, 行高)`；没有时按支柱行高估计。
+    pub(super) line_tops: Vec<(f64, f64)>,
 }
 
 impl LineBands {
-    /// 第 `index` 行（断行阶段，按支柱行高估计位置）的 `(左, 右)`。
+    /// 第 `index` 行（断行阶段，位置取试断行结果或按支柱行高估计）的 `(左, 右)`。
     pub(super) fn estimate(&self, index: usize) -> (f64, f64) {
-        let top = index as f64 * self.line_height;
-        self.floats.line_band(top, self.line_height, self.width)
+        let (top, height) = self.line_tops.get(index).copied().unwrap_or_else(|| {
+            let (last_top, last_h) = self.line_tops.last().copied().unwrap_or((0., 0.));
+            let k = index - self.line_tops.len().min(index);
+            let base = if self.line_tops.is_empty() {
+                0.
+            } else {
+                last_top + last_h
+            };
+            (base + k as f64 * self.line_height, self.line_height)
+        });
+        self.floats.line_band(top, height, self.width)
     }
 }
 impl Floats {
