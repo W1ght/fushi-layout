@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en" data-fl-theme="fixed">
+<head>
+<meta charset="utf-8">
+<title>currentColor 在 color-mix() 与相对颜色里取元素 color 的全精度值（oklch / lab / 混合结果），而不是量化后的 8 位值；color 本身里的 currentColor 取父元素的全精度值</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 10px; font-family: var(--fl-font-latin); font-size: 14px; }
+.row { height: 14px; margin: 3px 0; }
+.p1 { color: oklch(61.3% 0.137 213.4); }
+.p1 .row { background: color-mix(in oklab, currentColor 37%, white); }
+.p2 { color: lab(47.7 31.9 -52.6); }
+.p2 .row { background: oklch(from currentColor calc(l + 0.071) c calc(h + 23.5)); }
+.p3 { color: color-mix(in lch, #3f7d5a 41%, #c2563a); }
+.p3 .row { background: color-mix(in srgb-linear, currentColor 63%, #f0e6d2); border-bottom: 2px solid rgb(from currentColor r g b / 0.55); }
+.p4 { color: hwb(203.7 18.3% 21.9%); }
+.p4 .child { color: color-mix(in oklch, currentColor 71%, #8a1f6d); }
+.p4 .row { background: currentColor; }
+</style>
+</head>
+<body>
+<div class="p1">Tide line<div class="row"></div></div>
+<div class="p2">Reed bed<div class="row"></div></div>
+<div class="p3">Clay path<div class="row"></div></div>
+<div class="p4"><div class="child">Dusk heather<div class="row"></div></div></div>
+</body>
+</html>

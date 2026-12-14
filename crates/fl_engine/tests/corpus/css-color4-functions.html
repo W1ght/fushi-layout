@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS Color 4 颜色函数：oklch / oklab / lab / lch / color() / hsl / hwb 与越界分量（转到 sRGB 后与 Chrome 逐位一致）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.row { display: flex; gap: 4px; margin-bottom: 4px; }
+.row div { width: 40px; height: 24px; }
+.ok1 { background: oklch(72% 0.14 155); }
+.ok2 { background: oklch(0.45 0.09 284.5deg / 0.8); }
+.ok3 { background: oklab(0.61 -0.07 0.12); }
+.ok4 { background: oklab(38% 0.05 -0.1); }
+.ok5 { background: oklch(55% 35% 0.6turn); }
+.lb1 { background: lab(64 -22 41); }
+.lb2 { background: lab(27.5% 18 -39 / 60%); }
+.lc1 { background: lch(48 61 12); }
+.lc2 { background: lch(83 25 98.25 / 0.35); }
+.cs1 { background: color(srgb 0.18 0.62 0.43); }
+.cs2 { background: color(srgb-linear 0.04 0.21 0.6); }
+.cs3 { background: color(display-p3 0.31 0.52 0.78); }
+.cs4 { background: color(a98-rgb 0.66 0.29 0.17); }
+.cs5 { background: color(prophoto-rgb 0.42 0.38 0.21); }
+.cs6 { background: color(rec2020 0.28 0.47 0.35); }
+.cs7 { background: color(xyz-d50 0.21 0.18 0.09); }
+.cs8 { background: color(xyz 0.33 0.29 0.52 / 0.5); }
+.hs1 { background: hsl(212deg 64% 41%); }
+.hs2 { background: hsl(18 80 55 / 70%); }
+.hs3 { background: hsla(330, 45%, 72%, .9); }
+.hw1 { background: hwb(46 12% 9%); }
+.hw2 { background: hwb(3.1rad 30% 40% / 0.75); }
+.gm1 { background: oklch(70% 0.38 25); }
+.gm2 { background: lab(55 120 -110); }
+.gm3 { background: color(display-p3 0 1 0); }
+.gm4 { background: color(rec2020 1 0.1 0); }
+.nn1 { background: oklch(60% none 140); }
+.nn2 { background: lch(none 40 260); }
+.nn3 { background: rgb(none 128 200); }
+.cl1 { background: oklch(calc(50% + 0.12) calc(0.05 * 2) calc(100deg + 0.25turn)); }
+p { margin: 6px 0 0; }
+.t1 { color: oklch(38% 0.11 30); border-bottom: 3px solid lch(70 40 230); }
+.t2 { color: color(display-p3 0.12 0.36 0.2); text-decoration: underline 2px oklab(0.6 0.15 0.05); }
+</style>
+</head>
+<body>
+<div class="row"><div class="ok1"></div><div class="ok2"></div><div class="ok3"></div><div class="ok4"></div><div class="ok5"></div></div>
+<div class="row"><div class="lb1"></div><div class="lb2"></div><div class="lc1"></div><div class="lc2"></div></div>
+<div class="row"><div class="cs1"></div><div class="cs2"></div><div class="cs3"></div><div class="cs4"></div><div class="cs5"></div><div class="cs6"></div><div class="cs7"></div><div class="cs8"></div></div>
+<div class="row"><div class="hs1"></div><div class="hs2"></div><div class="hs3"></div><div class="hw1"></div><div class="hw2"></div></div>
+<div class="row"><div class="gm1"></div><div class="gm2"></div><div class="gm3"></div><div class="gm4"></div></div>
+<div class="row"><div class="nn1"></div><div class="nn2"></div><div class="nn3"></div><div class="cl1"></div></div>
+<p class="t1">Ripe persimmons dried on the porch rail.</p>
+<p class="t2">A kettle hummed somewhere behind the wall.</p>
+</body>
+</html>

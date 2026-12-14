@@ -218,6 +218,8 @@ pub fn annotate_folds(commands: &mut [Command]) {
                     color,
                     bleed: None,
                     transformed,
+                    // 带光栅流水线源色的盒按图层合成（两个绘制端的折叠路径只认 8 位颜色）。
+                    source: None,
                 },
                 Command::Pop,
             ) => is_single_draw_op(

@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en" data-fl-theme="fixed" style="color-scheme: dark">
+<head>
+<meta charset="utf-8">
+<title>根元素 color-scheme: dark：画布底色取 Canvas 深色 #121212，color 初值为白色，系统颜色与 light-dark() 取深色值</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 10px; font-family: var(--fl-font-latin); font-size: 15px; }
+.box { margin-top: 8px; padding: 6px; border: 3px solid ButtonBorder; background: light-dark(#fff8e7, #1f2a1d); }
+.muted { color: GrayText; }
+.link { color: LinkText; text-decoration: underline; }
+.translucent { margin-top: 8px; width: 120px; height: 20px; background: rgb(255 255 255 / 0.15); }
+</style>
+</head>
+<body>
+<p>Night falls over the orchard.</p>
+<div class="box"><span class="muted">Frost on the gate,</span> <span class="link">footprints</span> by the well.</div>
+<div class="translucent"></div>
+</body>
+</html>

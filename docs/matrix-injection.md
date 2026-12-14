@@ -34,6 +34,8 @@
 | `dark` | `dark` | `#121212` | `#eaeaea` | `#a0a0a0` | `#3a3a3a` | `#7cb7ff` |
 | `sepia` | `light` | `#f4ecd8` | `#3b2f1e` | `#6e5c45` | `#d2c2a3` | `#7a4b1e` |
 
+主题经根元素的 `color-scheme` 进入级联：后代继承使用配色，CSS 系统颜色（`Canvas`、`CanvasText`、`LinkText` 等）与 `light-dark()` 按它取浅色或深色值，根元素 `color` 的初值和画布底色（深色为 `#121212`）也随之变化。`sepia` 的配色是 `light`。参考端不模拟用户偏好，`prefers-color-scheme` 始终为 `light`，`forced-colors` 始终为 `none`。系统颜色的具体值随参考端平台变化：Linux 取 Chrome 的默认表，Windows 浅色模式取系统原生颜色，引擎按字形度量后端（`--glyph-metrics`）选择。
+
 ## Variant ID 格式
 
 variant id **始终包含全部 7 个维度**，未指定的维度取默认值（`horizontal-tb` / `light` / `1`），同一次渲染只有一个 id：

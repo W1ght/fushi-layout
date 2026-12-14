@@ -409,6 +409,7 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             color,
             bleed,
             transformed,
+            source,
         } => Command::Box {
             rect: rect(r),
             radii: radii(k),
@@ -426,6 +427,7 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
                 other => other,
             }),
             transformed: *transformed,
+            source: *source,
         },
         Command::Image { resource, rect: r } => Command::Image {
             resource: *resource,
@@ -466,7 +468,9 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             color,
             linear: [a, b, c, d],
             glyphs,
+            source,
         } => Command::GlyphRun {
+            source: *source,
             font: *font,
             font_size: *font_size,
             font_weight: *font_weight,
@@ -818,6 +822,7 @@ mod tests {
             color: [0, 0, 0, 255],
             bleed: None,
             transformed: false,
+            source: None,
         }
     }
 
@@ -929,6 +934,7 @@ mod tests {
                 color: [0; 4],
                 bleed: None,
                 transformed: false,
+                source: None,
             },
             [2., 3., 5., 7.],
         );

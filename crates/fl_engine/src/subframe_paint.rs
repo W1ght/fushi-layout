@@ -635,6 +635,7 @@ impl Scene {
                     color,
                     bleed,
                     transformed,
+                    source,
                 } => {
                     if axis {
                         // 渗色规避原样带过，内缩宽度同边框宽度一样映射；ClipLayer 的命令数不变
@@ -655,6 +656,7 @@ impl Scene {
                             color: *color,
                             bleed,
                             transformed: *transformed || scaled,
+                            source: *source,
                         });
                     } else {
                         run.add_box(&m, rect, radii, *widths, *color);
@@ -676,6 +678,7 @@ impl Scene {
                     color,
                     linear,
                     glyphs,
+                    source,
                 } => {
                     run.flush(self, &m);
                     let Some(&font) = fonts.get(*font) else {
@@ -689,6 +692,7 @@ impl Scene {
                         color: *color,
                         linear,
                         glyphs,
+                        source: *source,
                     });
                 }
                 // 笔宽在字形线性变换之前给出，随复合后的 linear 一起变换，原样保留。
@@ -803,6 +807,7 @@ impl Scene {
                     color,
                     baseline_y,
                     glyphs,
+                    source,
                 } => {
                     let Some((_, font)) = child.legacy_fonts.iter().find(|(f, _)| f == font_family)
                     else {
@@ -830,6 +835,7 @@ impl Scene {
                         color: *color,
                         baseline_y: m[5] + baseline_y * m[3],
                         glyphs,
+                        source: *source,
                     });
                 }
                 DisplayItem::TextDecoration {

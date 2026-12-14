@@ -18,11 +18,12 @@ pub(crate) enum FxFn {
     Matrix(svg_color::Matrix),
     /// 标准差。
     Blur(f64),
-    /// 偏移、模糊半径与颜色；颜色为 `None` 时取 currentcolor（使用值阶段解析）。
+    /// 偏移、模糊半径与颜色；颜色为 `None` 时取 currentcolor。含 currentColor 的颜色函数
+    /// （`Deferred`）与全精度颜色（`Exact`）同样在使用值阶段按 currentcolor 求值。
     DropShadow {
         offset: [f64; 2],
         blur: f64,
-        color: Option<[u8; 4]>,
+        color: Option<CascadedColor>,
     },
     /// 同文档 `<filter>` 的 id（不含 `#`）。外部文档引用记为空串，绘制时整条链按无效处理。
     Url(String),
@@ -105,10 +106,7 @@ fn drop_shadow(args: &str, ctx: LengthContext) -> Option<FxFn> {
     Some(FxFn::DropShadow {
         offset: [lengths[0], lengths[1]],
         blur: lengths.get(2).copied().unwrap_or(0.),
-        color: match color {
-            None | Some(CascadedColor::Current) => None,
-            Some(CascadedColor::Absolute(c)) => Some(c),
-        },
+        color: color.filter(|c| *c != CascadedColor::Current),
     })
 }
 
@@ -336,7 +334,7 @@ pub(crate) fn frame_ops(
                 blur,
                 color,
             } => {
-                let color = color.unwrap_or(current);
+                let color = color.map_or(current, |c| c.resolve(current));
                 // 全透明投影与原图合并后不改变像素。
                 if color[3] != 0 {
                     ops.push(FilterOp::DropShadow {
@@ -398,7 +396,7 @@ mod tests {
             FxFn::DropShadow {
                 offset: [1., 2.],
                 blur: 3.,
-                color: Some([10, 20, 30, 255]),
+                color: Some(CascadedColor::Absolute([10, 20, 30, 255])),
             }
         );
         assert!(matches!(list[2], FxFn::Matrix(_)));

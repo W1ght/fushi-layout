@@ -91,7 +91,7 @@ Chromium 的字体后端随平台而变（Linux FreeType / Windows DirectWrite /
 
 ### 跨平台确定性
 
-同一输入、同一选项，引擎在 Linux / Windows / macOS / Android、x86_64 / i686 / aarch64 构建上必须产出逐字节相同的 L1 转储、显示列表（`--display-list-out`）、`fl-display/2` 帧（`--frame-out`）与可移植 CPU 绘制端（tiny-skia）画出的 PNG（`--png-out`）。帧里的 SVG 图片按矢量原样转交，SVG 滤镜与光栅化只在 CPU 绘制里发生，所以 PNG 也纳入比较。
+同一输入、同一选项，引擎在 Linux / Windows / macOS / Android、x86_64 / i686 / aarch64 构建上必须产出逐字节相同的 L1 转储、`fl-display/2` 帧（`--frame-out`）与可移植 CPU 绘制端（tiny-skia）画出的 PNG（`--png-out`）。帧里的 SVG 图片按矢量原样转交，SVG 滤镜与光栅化只在 CPU 绘制里发生，所以 PNG 也纳入比较。
 
 CI 实测（`.github/workflows/ci.yml`）：
 
@@ -121,6 +121,7 @@ CI 实测（`.github/workflows/ci.yml`）：
   - 数值差别：highp 的 `mad` 在基线档是先乘后加（Chromium 全局 `-ffp-contract=off`），在 ML3 / ML4 都是一次舍入的融合乘加（`_mm256_fmadd_ps` / `_mm512_fmadd_ps`），两者相同；`rcp_fast` / `rsqrt` 的近似指令 ML3（`rcpps`，Intel 与 AMD 的表不同）与 ML4（`rcp14`）不同，用到它们的阶段无法确定性对齐，移植时须避开或单独登记。lowp 阶段的 `mad` 是 `a + f*m`、其余是 16 位整数运算，x86 各档逐位相同。skcms 源码没有显式 FMA，Linux 的 HSW 档只加 `-mavx2 -mf16c`，又禁止浮点收缩，各档数值相同，按普通四则运算移植即可。
   - 参考机器：CI 的 reference job 跑在 GitHub hosted `ubuntu-latest`（x86_64 Azure 虚拟机），常见 AMD EPYC 7763（无 AVX-512 → SkOpts ML3、skcms HSW），也可能是 Intel Xeon（Ice Lake 8370C → ML4 / SKX；Cascade Lake 8272CL → SkOpts ML3、skcms SKX）。这些组合在已移植的阶段上结果一致，reference job 的「记录参考机器 CPU 指令集」一步把型号与 `avx2` / `fma` / `avx512*` 标志打进日志备查；若将来看到不带 FMA 的参考机器，改 `RASTER_PIPELINE_TIER` 一处并重跑对照。
   - 确定性：`mad` 用纯软件的 `libm::fmaf`，与本机有没有 FMA 指令无关，引擎输出不随运行它的 CPU 变化。
+- 颜色路径（CSS Color 4 / 5 的颜色空间转换、`color-mix()`、`contrast-color()`）已按这一条换掉：Blink 在这里调 C 库的 `powf` / `cosf` / `sinf` / `atan2f`，参考机器是 glibc 2.43。`powf` / `sinf` / `cosf` 在 glibc 2.43 仍是 Arm optimized-routines 的实现（不是正确舍入），逐行移植到 `crates/fl_engine/src/glibc_mathf.rs`（FMA 合成位置按 GCC `-ffp-contract=fast` 的规则用 `libm::fma`）；`atan2f` 自 glibc 2.41 是 CORE-MATH 的正确舍入实现，转给内置的 `pxfm`。改之前的实测（各 100 万 / 30 万个随机输入，与移植版比较）：`libm` crate 的 `powf` 有约 9.5% 的输入末位与 glibc 不同（glibc 版只有约 0.06% 不是正确舍入），`sinf` / `cosf` 约 2.5%，`atan2f` 约 16%；落到 8 位颜色上，`lch()` / `oklch()` / `lab()` / `oklab()` 约 1～2 / 100 万、`color-mix()` 在 lab / oklab / lch / oklch 里约 2～5 / 10 万的颜色差 1。差异没有集中在某个输入区间：只要转换结果离量化边界 (k + 0.5) / 255 足够近（约一个单精度末位）就会发生，所以只能整函数对齐，不能靠特判区间。`contrast-color()` 的判定对全部 2^24 个 8 位颜色逐个核对过，两种 `powf` 结论相同（灰阶分界在 117 / 118 之间，离阈值远）；它仍走移植版，以免以后改参数时重新分析。
 - 输入换行由 `.gitattributes`（`* text=auto eol=lf`）在各平台统一为 LF，锁定字体按 SHA-256 校验；
 - `windows-skia` 只改变 Windows 原生绘制端（`--painter windows-skia`）的像素与帧，不改变 L1 转储、显示列表、默认（tiny-skia）帧与 PNG：CI 的 windows-x86_64-skia 一路以同一批输出参与比较。
 - 链接结果守卫（`crates/fl_engine/scripts/check_imports.mjs`）：每一路构建后解析引擎二进制的导入表（ELF / PE / Mach-O），不得从平台 C 库导入超越函数与 `fma`；Android 四个目标同样检查。windows-skia 构建链接的 Skia（skia-bindings 预编译的 C++ 静态库）自身调用 CRT 的数学函数，这些调用只在 `--painter windows-skia`（`RasterMode::Windows`，只由 `pipeline::render_parsed_frame_windows` 设置）下执行：引擎里所有 `skia_safe` 调用都在这一模式的分支或原生绘制端模块里，`determinism_dump.mjs` 不选这个绘制端。因此这一路给守卫加 `--native-lib <Skia 静态库>`：导入表里的禁用函数只有被这些静态库的目标文件作为未定义外部符号引用时才归属原生绘制端、单独列出；归属不到的照样判红。Rust 代码（含 `windows-skia` 特性下的代码）调用这些函数由 windows-painter job 带特性跑的 clippy `disallowed-methods` 挡住；这一路产物与其他七路逐字节相同，是原生路径不影响比较产物的实测依据。

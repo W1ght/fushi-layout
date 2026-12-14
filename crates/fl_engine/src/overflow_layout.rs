@@ -1101,6 +1101,7 @@ impl LayoutContext<'_> {
                 color: style.glyph_color(),
                 baseline_y,
                 glyphs,
+                source: style.glyph_paint().source,
             },
         );
         self.display_items

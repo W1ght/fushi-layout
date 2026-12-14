@@ -1,5 +1,6 @@
 //! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址，
-//! 字体匹配得到的可变轴坐标与合成粗体随字体条目给出。
+//! 字体匹配得到的可变轴坐标与合成粗体随字体条目给出；`box` 与 `glyph_run` 可带可选的
+//! 光栅流水线源色 `source`（缺省时不写出，旧帧逐字节兼容）。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -244,6 +245,10 @@ pub enum Command {
         /// （缺省 `false`、为 `false` 时不写出）。
         #[serde(default, skip_serializing_if = "is_false")]
         transformed: bool,
+        /// Chrome 在这里走 Skia 光栅流水线（颜色越出 [0, 1]）时交给 Skia 的直通浮点色，
+        /// 绘制端按它先预乘再量化；走旧式绘制器时省略，按 `color` 绘制。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
     Image {
         resource: usize,
@@ -273,6 +278,9 @@ pub enum Command {
         color: [u8; 4],
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
+        /// 同 `Box::source`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
     /// 字形轮廓描边（`-webkit-text-stroke`），紧跟在同一组字形的 `glyph_run` 之后绘制。
     /// 字段与 `glyph_run` 相同；`width` 为 CSS px 笔宽，轮廓两侧各占一半，
@@ -458,8 +466,25 @@ impl Scene {
     }
 
     pub fn background_item(&mut self, rect: Rect, radii: Radii, color: [u8; 4], transformed: bool) {
+        self.background_item_source(rect, radii, color, None, transformed);
+    }
+
+    /// 同 [`Scene::background_item`]，并附上光栅流水线源色（`source`，见 docs/display.md）。
+    pub(crate) fn background_item_source(
+        &mut self,
+        rect: Rect,
+        radii: Radii,
+        color: [u8; 4],
+        source: Option<[f32; 4]>,
+        transformed: bool,
+    ) {
         let rect = if transformed { rect } else { snapped(rect, 1.) };
         self.box_item(rect, radii, None, color);
+        if let (Some(source), Some(Command::Box { source: slot, .. })) =
+            (source, self.commands.last_mut())
+        {
+            *slot = Some(source);
+        }
     }
 
     /// 同色边框保持一条命令。分色时只细分相邻边交界处，避免半透明角被画两遍。
@@ -531,6 +556,7 @@ impl Scene {
                     color: colors[i],
                     bleed: None,
                     transformed: false,
+                    source: None,
                 });
                 self.commands.push(Command::Pop);
                 self.legacy.push(DisplayItem::FillRect {
@@ -646,6 +672,7 @@ impl Scene {
             color,
             bleed: None,
             transformed: false,
+            source: None,
         });
         self.legacy.push(match widths {
             None => DisplayItem::FillRect { rect, color },
@@ -879,6 +906,7 @@ impl Scene {
                 font_weight,
                 color,
                 glyphs,
+                source,
                 ..
             } => {
                 let font = self
@@ -916,6 +944,7 @@ impl Scene {
                     color: *color,
                     linear: *linear,
                     glyphs: glyphs.clone(),
+                    source: *source,
                 });
                 // Blink 先填充后描边（`kFillStroke`）。
                 if let Some(&(width, stroke)) = runs.glyph_strokes.get(&index) {
@@ -955,6 +984,7 @@ impl Scene {
                         color: *color,
                         bleed: None,
                         transformed: false,
+                        source: None,
                     });
                     self.legacy.push(item);
                     return;
@@ -991,6 +1021,7 @@ impl Scene {
                         color: *color,
                         bleed: None,
                         transformed: false,
+                        source: None,
                     });
                 }
                 if matches!(clip, Some(InkClip::Leading(_))) {
@@ -1024,6 +1055,7 @@ impl Scene {
             // 半像素边框与文字的覆盖率都需要经历这一轮预乘颜色舍入。
             let backdrop = matches!(self.commands.first(),Some(Command::Box {
                 rect,color:[_,_,_,255],widths:None,radii,
+                source: None,
                 ..
             }) if rect.x==0. && rect.y==0. && rect.width>=viewport[0]
                 && rect.height>=viewport[1] && *radii==[[0.;2];4]);

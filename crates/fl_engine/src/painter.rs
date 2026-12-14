@@ -14,6 +14,7 @@ use fl_engine::{
         PathVerb, SCHEMA,
     },
     images::Image,
+    style::paint_color::Source,
     transform3d::projective_mul,
 };
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
@@ -434,7 +435,63 @@ fn clip_layer_borders(
     (!draws.is_empty()).then_some(draws)
 }
 
+/// fl-display/2 `source`：Chrome 走 Skia 光栅流水线的颜色。tiny-skia 只接受 [0, 1] 的颜色，
+/// 低精度混合又用近似的 `div255`，都与 Chrome 不同，所以先把同一图元用不透明白色画到透明
+/// 画布上取得覆盖率（alpha 即覆盖率，与颜色无关），再按 `paint_color::Source::blend`
+/// 逐像素做 Chrome 的预乘、量化与混合。覆盖率在当前绘制空间里取：非单位空间时把原始命令
+/// 包进同一矩阵的就地变换分组，几何与正常绘制走同一条路径。
+fn draw_raster_pipeline(
+    surface: &mut Pixmap,
+    target: &transform_raster::Target<'_>,
+    space: &Space,
+    raw: &Command,
+    source: [f32; 4],
+) -> Result<(), String> {
+    let mut white = raw.clone();
+    match &mut white {
+        Command::Box { color, source, .. } | Command::GlyphRun { color, source, .. } => {
+            *color = [255; 4];
+            *source = None;
+        }
+        _ => return Ok(()),
+    }
+    let commands = if *space == Space::IDENTITY {
+        vec![white]
+    } else {
+        vec![
+            Command::PushTransform {
+                matrix: space.0,
+                layer: false,
+            },
+            white,
+            Command::Pop,
+        ]
+    };
+    let coverage = render(&commands, target, None)?;
+    let source = Source::from_skia_input(source);
+    for (dst, cov) in surface
+        .data_mut()
+        .chunks_exact_mut(4)
+        .zip(coverage.data().chunks_exact(4))
+    {
+        if cov[3] != 0 {
+            let out = source.blend([dst[0], dst[1], dst[2], dst[3]], cov[3]);
+            dst.copy_from_slice(&out);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
+    draw_on(frame, fonts, Some(Color::WHITE))
+}
+
+/// `background` 为 `None` 时从透明画布开始（取覆盖率用）。
+fn draw_on(
+    frame: &Frame,
+    fonts: &FontRegistry,
+    background: Option<Color>,
+) -> Result<Pixmap, String> {
     if frame.schema != SCHEMA {
         return Err("未知绘制协议".into());
     }
@@ -455,7 +512,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
         viewport: frame.viewport,
         dpr: frame.dpr,
     };
-    render(&frame.commands, &target, Some(Color::WHITE))
+    render(&frame.commands, &target, background)
 }
 
 /// 在一张画布上执行一段命令。顶层帧用白底；合成层分组在透明画布上按局部坐标绘制。
@@ -531,6 +588,15 @@ pub(crate) fn render(
             _ => raw,
         };
         match item {
+            // 极小的 alpha 量化为 0 时，高精度源仍可能可见，所以不按 `color` 的 alpha 跳过。
+            Command::Box {
+                source: Some(source),
+                ..
+            }
+            | Command::GlyphRun {
+                source: Some(source),
+                ..
+            } => draw_raster_pipeline(&mut surface, target, &space, raw, *source)?,
             Command::PushTransform { .. } => {
                 // 矩阵取未改写的原始命令，它作用在当前空间的局部坐标上。
                 let Command::PushTransform { matrix, layer } = raw else {
@@ -743,6 +809,7 @@ pub(crate) fn render(
                 color,
                 bleed,
                 transformed,
+                source: None,
             } => {
                 // Blink 的背景（BoxPainterBase）与边框（BoxBorderPainter）是两次独立绘制，
                 // 各自经 Skia 扫描器与下层做 source-over，不合并成一次覆盖。
@@ -861,6 +928,7 @@ pub(crate) fn render(
                 color,
                 glyphs,
                 linear,
+                source: None,
             } => {
                 let face = faces
                     .get(*font)
@@ -1143,6 +1211,7 @@ mod tests {
             color,
             bleed: None,
             transformed: false,
+            source: None,
         }
     }
 
@@ -1228,6 +1297,7 @@ mod tests {
             color,
             bleed: None,
             transformed: false,
+            source: None,
         }
     }
 

@@ -3747,7 +3747,19 @@ impl<'a> LayoutContext<'a> {
         } else {
             root
         };
+        let viewport = Rect {
+            x: 0.,
+            y: 0.,
+            width,
+            height,
+        };
         let color = self.style(canvas).background_color;
+        // CSS Color Adjust §2.1：根元素使用深色配色时，画布底色改为 Canvas 深色
+        // （Blink `StyleEngine::UpdateColorSchemeBackground`，#121212），根背景再叠在其上。
+        // 根背景不透明时底色被完全覆盖，不另画。
+        if self.style(root).dark_color_scheme() && color[3] != 255 {
+            scene.box_item(viewport, [[0.; 2]; 4], None, [18, 18, 18, 255]);
+        }
         if color[3] != 0 {
             scene.box_item(
                 Rect {
@@ -3845,6 +3857,8 @@ impl<'a> LayoutContext<'a> {
                         color,
                         bleed: None,
                         transformed: false,
+                        // 走 Skia 光栅流水线的背景色附带浮点源色（paint_color）。
+                        source: style.background_paint_color().source,
                     });
                     // 旧协议没有裁剪指令，只导出本片段的填充矩形。
                     scene
@@ -3854,7 +3868,8 @@ impl<'a> LayoutContext<'a> {
                 crate::style::gradient::enqueue(scene, style, ribbon, radii, scale.active);
                 scene.commands.push(Command::Pop);
             } else if color[3] != 0 {
-                scene.background_item(part, radii, color, scale.active);
+                let source = style.background_paint_color().source;
+                scene.background_item_source(part, radii, color, source, scale.active);
             }
             crate::style::shadow::enqueue(scene, style, part, true);
             let first = i == 0;
@@ -3924,13 +3939,17 @@ impl<'a> LayoutContext<'a> {
                     | crate::style::TableRole::Row
             ) {
                 self.paint_table_background(id, scene, transformed);
-            } else if let Some(parts) = self.tracks.fragments.get(&id) {
-                for &part in parts {
-                    scene.background_item(part, radii, style.background_color, transformed);
-                }
             } else {
                 let index = scene.command_count();
-                scene.background_item(rect, radii, style.background_color, transformed);
+                // 走 Skia 光栅流水线的背景色附带浮点源色（paint_color）。
+                let source = style.background_paint_color().source;
+                scene.background_item_source(
+                    rect,
+                    radii,
+                    style.background_color,
+                    source,
+                    transformed,
+                );
                 if scene.command_count() > index {
                     background = Some(index);
                 }
@@ -9648,6 +9667,10 @@ impl<'a> LayoutContext<'a> {
                         color,
                         baseline_y,
                         glyphs: run_glyphs,
+                        // 片段颜色取自 owner 的样式；两者一致时附上光栅流水线源色。
+                        source: Some(self.style(owner))
+                            .filter(|st| st.glyph_color() == color)
+                            .and_then(|st| st.glyph_paint().source),
                     },
                 );
             }
@@ -9699,6 +9722,7 @@ impl<'a> LayoutContext<'a> {
                         color: style.glyph_color(),
                         baseline_y,
                         glyphs,
+                        source: style.glyph_paint().source,
                     },
                 );
             }
@@ -10196,6 +10220,7 @@ impl<'a> LayoutContext<'a> {
                 color: style.glyph_color(),
                 baseline_y: baseline,
                 glyphs,
+                source: style.glyph_paint().source,
             },
         );
         self.display_items.record_horizontal(paint_start, 0.);
@@ -10927,6 +10952,7 @@ impl<'a> LayoutContext<'a> {
                             color: style.glyph_color(),
                             baseline_y: baseline_x,
                             glyphs: run_glyphs,
+                            source: style.glyph_paint().source,
                         },
                     )
                 })
@@ -11072,6 +11098,7 @@ impl<'a> LayoutContext<'a> {
                     color: style.glyph_color(),
                     baseline_y,
                     glyphs: abs_glyphs,
+                    source: style.glyph_paint().source,
                 },
             )
         });

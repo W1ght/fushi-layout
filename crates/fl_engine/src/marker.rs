@@ -381,6 +381,9 @@ fn paint_runs(
                 color: style.color,
                 baseline_y: baseline,
                 glyphs,
+                // 标记用 `color`，光栅流水线源色同样按全精度 currentColor 求出。
+                source: crate::style::paint_color::PaintColor::from_color(style.current_color())
+                    .source,
             },
         ));
         any = true;

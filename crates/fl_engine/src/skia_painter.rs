@@ -40,6 +40,7 @@ fn next_cover(commands: &[Command], rect: &Bounds) -> Option<(usize, Option<[f64
         widths,
         color,
         radii,
+        source: None,
         ..
     } = cmd
     else {
@@ -82,6 +83,7 @@ fn fold_commands(commands: &[Command]) -> Vec<Command> {
                     color: crate::layers::fold_color(*color, Some(*opacity as f32)),
                     bleed: None,
                     transformed: *transformed,
+                    source: None,
                 });
             }
             i += 3;
@@ -93,9 +95,22 @@ fn fold_commands(commands: &[Command]) -> Vec<Command> {
     out
 }
 
+thread_local! {
+    /// 当前命令的光栅流水线源色（fl-display/2 `source`），由 [`RasterPipelineSource`] 设置。
+    static RP_SOURCE: std::cell::Cell<Option<[f32; 4]>> = const { std::cell::Cell::new(None) };
+}
+
 fn ink([r, g, b, a]: [u8; 4]) -> Paint {
     let mut p = Paint::default();
-    p.set_color(Color::from_argb(a, r, g, b));
+    match RP_SOURCE.with(std::cell::Cell::get) {
+        // 交给 Skia 浮点色，由 Skia 自己 premul() 并选低 / 高精度流水线，与 Chrome 相同。
+        Some([sr, sg, sb, sa]) => {
+            p.set_color4f(skia_safe::Color4f::new(sr, sg, sb, sa), None);
+        }
+        None => {
+            p.set_color(Color::from_argb(a, r, g, b));
+        }
+    }
     p
 }
 
@@ -134,6 +149,46 @@ fn clip_round_rect(canvas: &Canvas, c: &Clip, dpr: f64, op: skia_safe::ClipOp) {
     }
 }
 
+/// 带 `source` 的命令按 Chrome 走 Skia 光栅流水线绘制。本端画布没有色彩空间，
+/// `SkBlitter::UseLegacyBlitter` 不会因颜色越界而放弃旧式绘制器，所以压入一个不透明白色的
+/// 着色器裁剪：`SkBlitter::Choose` 见到裁剪着色器一律用光栅流水线。白色裁剪的覆盖率为
+/// 255 / 1.0，低精度 `div255(x*255)` 与高精度 `x*1.0` 都原样返回，不改变结果；源色已由引擎
+/// 预先 `clamp_01`（`paint_color::skia_source`），抵消了裁剪着色器让常量折叠失效的影响。
+struct RasterPipelineSource<'a> {
+    canvas: &'a Canvas,
+    count: usize,
+}
+
+impl<'a> RasterPipelineSource<'a> {
+    fn enter(canvas: &'a Canvas, command: &Command) -> Option<Self> {
+        let (Command::Box {
+            source: Some(source),
+            ..
+        }
+        | Command::GlyphRun {
+            source: Some(source),
+            ..
+        }) = command
+        else {
+            return None;
+        };
+        let count = canvas.save();
+        canvas.clip_shader(
+            skia_safe::shaders::color(Color::WHITE),
+            skia_safe::ClipOp::Intersect,
+        );
+        RP_SOURCE.with(|cell| cell.set(Some(*source)));
+        Some(Self { canvas, count })
+    }
+}
+
+impl Drop for RasterPipelineSource<'_> {
+    fn drop(&mut self) {
+        RP_SOURCE.with(|cell| cell.set(None));
+        self.canvas.restore_to_count(self.count);
+    }
+}
+
 fn shape(r: Bounds, radii: Radii, dpr: f64) -> RRect {
     let px = |n: f64| (n * dpr) as f32;
     let mut result = RRect::default();
@@ -159,12 +214,14 @@ fn draw_centered_stroke(canvas: &Canvas, dpr: f64, pair: &[Command]) -> Result<b
         radii: corners,
         widths: None,
         color: fill,
+        source: None,
         ..
     }, Command::Box {
         rect: outer,
         radii,
         widths: Some(widths),
         color: edge,
+        source: None,
         ..
     }, ..] = pair
     else {
@@ -1203,8 +1260,11 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 widths,
                 color,
                 bleed,
+                source,
                 ..
             } => {
+                // 带 source 的盒在本分支内走光栅流水线（离开作用域时恢复画布状态）。
+                let raster_pipeline = RasterPipelineSource::enter(canvas, command);
                 // `bleed.clip_layer` 图层里的同色实线边框（快速路径）：外框已按 AA 裁剪，
                 // `DrawBleedAdjustedDRRect` 改画内框的反向填充，外沿只经图层裁剪抗锯齿一次。
                 // 其余边框（缺边的复杂路径、分色条带）照常绘制，外框裁剪再作用一次（已知差异）。
@@ -1236,6 +1296,8 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 if let (None, Some(BoxBleed::ClipLayer { commands: n }), None) =
                     (widths, bleed, clip_layer)
                 {
+                    // 图层跨越其后的命令，先退出光栅流水线状态再开图层，图层里的背景重新进入。
+                    drop(raster_pipeline);
                     let count = canvas.save();
                     canvas.clip_rrect(
                         shape(*rect, *radii, dpr),
@@ -1243,6 +1305,7 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                         true,
                     );
                     canvas.save_layer(&skia_safe::canvas::SaveLayerRec::default());
+                    let _raster_pipeline = RasterPipelineSource::enter(canvas, command);
                     draw_box(canvas, dpr, *rect, [[0.; 2]; 4], None, *color);
                     clip_layer = Some((index + 1 + n, count, *rect, *radii));
                     continue;
@@ -1290,8 +1353,11 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                             radii: corners,
                             widths: Some(stroke),
                             color: edge,
+                            source: None,
                             ..
-                        }) if outer == rect && corners == radii => Some((*stroke, *edge)),
+                        }) if outer == rect && corners == radii && source.is_none() => {
+                            Some((*stroke, *edge))
+                        }
                         _ => None,
                     };
                     // 缺边的圆角需要独立裁剪侧边斜接，交给后续边框命令绘制。
@@ -1398,12 +1464,17 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 color,
                 glyphs,
                 linear,
+                source: rp_source,
             } => {
+                // 带 source 的字形在本分支内走光栅流水线（离开作用域时恢复画布状态）。
+                let _raster_pipeline = RasterPipelineSource::enter(canvas, command);
                 let key = frame.fonts.get(*font).ok_or("字体索引越界")?;
                 let source = fonts.get(&frame.fonts[*font].family).ok_or("字体缺失")?;
                 // glyph_mask 以设备像素整数平移贴蒙版，不经画布矩阵；变换分组里交给 Skia 绘制字形。
                 // 字形蒙版管线不做合成粗体（setEmbolden），加粗的字形交给 Skia。
+                // 字形蒙版管线按 8 位颜色贴图，带光栅流水线源色的字形交给 Skia。
                 if fontations.get(*font).copied().unwrap_or(false)
+                    && rp_source.is_none()
                     && color[3] != 0
                     && !key.synthetic_bold
                     && canvas.local_to_device_as_3x3().is_identity()
@@ -1503,6 +1574,7 @@ mod tests {
             color,
             bleed: None,
             transformed: false,
+            source: None,
         }
     }
 
@@ -1524,6 +1596,7 @@ mod tests {
             color,
             bleed: None,
             transformed: false,
+            source: None,
         }]);
         frame.viewport = [100., 150.];
         frame.dpr = 2.;
@@ -1592,6 +1665,7 @@ mod tests {
             color: [0, 0, 0, 255],
             bleed: None,
             transformed: false,
+            source: None,
         }]);
         for dpr in [1., 1.5, 2., 3.] {
             frame.dpr = dpr;
