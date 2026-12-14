@@ -491,6 +491,8 @@ ahem = false
 features = []
 wpt_topics = ["css-fonts/font-face-descriptors"]
 adaptation = "为 html/body 设置锁定字体 var(--fl-font-latin)；@font-face base 的 src 由 support/fonts/LigatureSymbolsWithSpaces.woff 换成锁定 NotoSerif.ttf，swoosh 由 support/fonts/Rochester.otf 换成锁定 NotoSansJP.ttf（两者 & 字形不同，unicode-range 语义不变），参考页收归至 reference/。"
+reference_known_failure = ["w390-h844-dpr3-f20-lh1.5-vrl-dark-s1", "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25"]
+reference_known_failure_reason = "矩阵注入的行高不是 normal 时，两页在 Chrome 中本就不等价。参考页的 swoosh 不带 unicode-range，span 的首选字体是 Noto Sans JP；它作为行内盒，按自身的上伸部、下伸部和半行距参与行盒计算（CSS 2 §10.8.1），把行盒撑高。测试页的 & 只是同一文本节点内的 unicode-range 字体回退，首选字体是 Noto Serif；Blink 只在 line-height: normal 时把回退字体的度量计入行高。CfT 158.0.8127.88 linux 实测（conformance/reference/extract.mjs）：w390-dpr3-lh1.5-vrl 的 div 内联尺寸，测试页 300px、参考页 304px，span 300×136 对 145，截图差 149980 像素；w1920-dpr1-lh2.0-s1.25 的 div 高度，测试页 175px、参考页 180px，span 高 120 对 127，截图差 17933 像素。同一轮实测 w360-dpr2-lhnormal 两页像素全等。Chrome 的行为符合规范，不是改编错误：上游测试与参考页同样依赖默认行高。wpt.fyi 上游结果未核对（上游在默认 line-height: normal 下运行）。登记依据：维护者授权（经集成协调代理转达），依据 CfT 158 实测。"
 
 [[cases]]
 id = "wpt/css-fonts/font-face-weight-auto-variable"
