@@ -27,7 +27,9 @@ const BANNED = new RegExp(`^(?:${MATH.join('|')})(?:f|l)?$`);
  * @returns {boolean}
  */
 export function isBannedImport(raw, format) {
-  let name = raw.replace(/@.*$/, '');
+  // ELF 的版本后缀（`tanh@GLIBC_2.2.5`）不参与比较；用 indexOf 截断，不用回溯正则。
+  const at = raw.indexOf('@');
+  let name = at >= 0 ? raw.slice(0, at) : raw;
   if (format === 'macho') name = name.replace(/^_/, '');
   if (BANNED.test(name)) return true;
   const inner = name.replace(/^_+/, '').replace(/_finite$/, '').replace(/_stret$/, '');
@@ -82,30 +84,51 @@ function peImports(buf) {
   const is64 = buf.readUInt16LE(opt) === 0x20b;
   const dirBase = opt + (is64 ? 112 : 96);
   const importRva = buf.readUInt32LE(dirBase + 8);
-  const secs = Array.from({ length: nsec }, (_, i) => {
-    const o = opt + optSize + i * 40;
-    return { va: buf.readUInt32LE(o + 12), vsize: buf.readUInt32LE(o + 8), raw: buf.readUInt32LE(o + 20), rsize: buf.readUInt32LE(o + 16) };
-  });
-  const off = (/** @type {number} */ rva) => {
-    const s = secs.find((x) => rva >= x.va && rva < x.va + Math.max(x.vsize, x.rsize));
-    if (!s) throw new Error(`RVA 0x${rva.toString(16)} 不在任何节里`);
-    return rva - s.va + s.raw;
-  };
   if (!importRva) return [];
+  const off = peRvaToOffset(buf, opt + optSize, nsec);
   const out = [];
   for (let d = off(importRva); ; d += 20) {
     const lookup = buf.readUInt32LE(d) || buf.readUInt32LE(d + 16);
     const nameRva = buf.readUInt32LE(d + 12);
     if (!lookup && !nameRva) break;
     const dll = cstr(buf, off(nameRva)).toLowerCase();
-    for (let t = off(lookup); ; t += is64 ? 8 : 4) {
-      const v = is64 ? buf.readBigUInt64LE(t) : BigInt(buf.readUInt32LE(t));
-      if (v === 0n) break;
-      const ordinal = is64 ? (v >> 63n) === 1n : (v >> 31n) === 1n;
-      if (!ordinal) out.push(`${dll}!${cstr(buf, off(Number(v & 0x7fffffffn)) + 2)}`);
-    }
+    for (const name of peThunkNames(buf, off, off(lookup), is64)) out.push(`${dll}!${name}`);
   }
   return out;
+}
+
+/**
+ * PE 节表：把 RVA 换成文件偏移的函数。
+ * @param {Buffer} buf @param {number} table 节表起点 @param {number} nsec 节数
+ * @returns {(rva: number) => number}
+ */
+function peRvaToOffset(buf, table, nsec) {
+  const secs = Array.from({ length: nsec }, (_, i) => {
+    const o = table + i * 40;
+    return { va: buf.readUInt32LE(o + 12), vsize: buf.readUInt32LE(o + 8), raw: buf.readUInt32LE(o + 20), rsize: buf.readUInt32LE(o + 16) };
+  });
+  return (rva) => {
+    const s = secs.find((x) => rva >= x.va && rva < x.va + Math.max(x.vsize, x.rsize));
+    if (!s) throw new Error(`RVA 0x${rva.toString(16)} 不在任何节里`);
+    return rva - s.va + s.raw;
+  };
+}
+
+/**
+ * 一个 DLL 的导入名表（thunk 数组）里按名字导入的函数名；按序号导入的跳过。
+ * @param {Buffer} buf @param {(rva: number) => number} off @param {number} start thunk 数组的文件偏移
+ * @param {boolean} is64 @returns {string[]}
+ */
+function peThunkNames(buf, off, start, is64) {
+  const width = is64 ? 8 : 4;
+  const ordinalBit = is64 ? 63n : 31n;
+  const names = [];
+  for (let t = start; ; t += width) {
+    const v = is64 ? buf.readBigUInt64LE(t) : BigInt(buf.readUInt32LE(t));
+    if (v === 0n) break;
+    if ((v >> ordinalBit) !== 1n) names.push(cstr(buf, off(Number(v & 0x7fffffffn)) + 2));
+  }
+  return names;
 }
 
 /** Mach-O（64 位）：LC_SYMTAB 中未定义的外部符号。 @param {Buffer} buf @returns {string[]} */

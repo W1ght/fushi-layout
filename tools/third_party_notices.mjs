@@ -292,7 +292,8 @@ function compiledHeaderCopyrights(dir, keep = () => true) {
   };
   for (const rel of entry.compiled) walk(rel);
   const out = [];
-  for (const rel of files.sort()) {
+  // 按 UTF-16 码元序排序（与区域设置无关，输出在各机器上一致）。
+  for (const rel of files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
     const head = readText(join(base, rel)).split("\n").slice(0, 80).join("\n");
     out.push(...copyrightLines(head));
   }
@@ -336,7 +337,7 @@ function collect(t) {
       + (multi ? `（多选一许可，此处选 ${chosen.join(" AND ")}）` : "");
   }
   // 内置 crate：许可证文件之外，再并入编译源码文件头的版权行（例如 QuickJS 各源文件的作者）。
-  if (isVendored) copyrights.push(...compiledHeaderCopyrights(relative(join(ROOT, "third_party"), dir).replace(/\\/g, "/")));
+  if (isVendored) copyrights.push(...compiledHeaderCopyrights(relative(join(ROOT, "third_party"), dir).replaceAll("\\", "/")));
   let copyrightNote = null;
   let uniq = [...new Set(copyrights)];
   // 只有年份、没有持有人的版权行（如「Copyright (c) 2016--2023」）不算数。

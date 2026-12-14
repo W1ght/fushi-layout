@@ -7,7 +7,7 @@
  * @returns {string[][]} 析取范式：每项是一组须同时遵守的许可证标识（含 `X WITH Y`）
  */
 export function spdxAlternatives(expr) {
-  const tokens = expr.replace(/\//g, " OR ").match(/\(|\)|[^\s()]+/g) ?? [];
+  const tokens = expr.replaceAll("/", " OR ").match(/\(|\)|[^\s()]+/g) ?? [];
   let i = 0;
   const peek = () => tokens[i];
   const next = () => tokens[i++];
