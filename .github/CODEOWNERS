@@ -1,8 +1,8 @@
-# 默认由以下任一人审批。各文字 owner 认领后在下面追加 conformance/corpus/**/<文字>/ 行。
+# 审查请求的自动指派（不是合并门槛，见 GOVERNANCE.md）。各文字 owner 认领后在下面追加 conformance/corpus/**/<文字>/ 行。
 * @hajisensai @W1ght
 
-# 公共契约与治理只由 Maintainer 批准
-/crates/fl_tree/ @hajisensai
-/GOVERNANCE.md @hajisensai
-/conformance/divergences.toml @hajisensai
-/conformance/matrix.toml @hajisensai
+# 公共契约与治理由任一 Maintainer 决定
+/crates/fl_tree/ @hajisensai @W1ght
+/GOVERNANCE.md @hajisensai @W1ght
+/conformance/divergences.toml @hajisensai @W1ght
+/conformance/matrix.toml @hajisensai @W1ght
