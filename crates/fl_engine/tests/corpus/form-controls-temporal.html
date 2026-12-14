@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>日期与时间输入：字段占位、按最大宽度定宽、日历 / 时钟图标（MultipleFieldsTemporalInputTypeView）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+input {
+  font-family: var(--fl-font-latin);
+  margin: 2px 6px 2px 0;
+}
+.dark {
+  color-scheme: dark;
+}
+</style>
+</head>
+<body>
+<p><input type="date"> <input type="date" value="2031-04-09"> <input type="date" value="2030-02-30"></p>
+<p><input type="time"> <input type="time" value="07:05"> <input type="time" value="19:45:30"> <input type="time" value="11:20" step="0.5"></p>
+<p><input type="datetime-local"> <input type="datetime-local" value="2029-12-31T23:59"></p>
+<p><input type="month"> <input type="month" value="2030-09"> <input type="week"> <input type="week" value="2026-W07"></p>
+<p><input type="date" disabled value="2027-06-15"> <input type="time" readonly value="13:00"> <input type="date" class="dark"></p>
+<p>Before <input type="date" value="2028-03-03"> after.</p>
+</body>
+</html>

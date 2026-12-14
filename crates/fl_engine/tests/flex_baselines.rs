@@ -231,3 +231,29 @@ fn in_flow_backgrounds_precede_overflowing_ink_but_opacity_stays_grouped() {
         assert_eq!(background < ink, background_first);
     }
 }
+
+/// 行内块的基线按 kInlineBlock 算法求：块流从子盒取的「末基线」是子盒的行内基线——弹性容器取
+/// 首基线（首行的共享基线或首个项目），不是末行 / 末个项目（Blink
+/// `PropagateBaselineFromBlockChild` 与 `UseLastBaselineForInlineBaseline`）。CfT 158 实测基线距
+/// 行内块顶：[文字, 30px 空块] 居中 18；[空块, 文字] 30；flex-start 8；换行后文字在首行 8；
+/// 块子盒后接 [空块, 文字] 的弹性容器 40；inline-flex [空块, 文字] 30。
+#[test]
+fn inline_block_takes_the_first_baseline_of_a_flex_child() {
+    let out = render(
+        ".ib{display:inline-block}.fx{display:flex;align-items:center}.e{width:5px;height:30px}",
+        r#"<div>x<span class="ib"><span class="fx"><span>T</span><span class="e"></span></span></span></div>
+           <div>x<span class="ib"><span class="fx"><span class="e"></span><span>T</span></span></span></div>
+           <div>x<span class="ib"><span class="fx" style="align-items:flex-start"><span>T</span><span class="e"></span></span></span></div>
+           <div>x<span class="ib"><span class="fx" style="flex-wrap:wrap;width:12px"><span>T</span><span class="e"></span></span></span></div>
+           <div>x<span class="ib"><div>T</div><span class="fx"><span class="e"></span><span>U</span></span></span></div>
+           <div>x<span style="display:inline-flex"><span class="e"></span><span>T</span></span></div>"#,
+    );
+    let body = &out.layout_dump.root.children[1];
+    let expected = [18.0, 30.0, 8.0, 8.0, 40.0, 30.0];
+    for (div, want) in body.children.iter().zip(expected) {
+        let ib = &div.children[0];
+        // 「x」的基线在其字素框顶下 8px（Ahem 上伸 0.8em）。
+        let x_top = div.texts[0].clusters[0].rects[0].y;
+        assert_eq!(x_top + 8.0 - ib.rect.y, want, "{}", div.path);
+    }
+}

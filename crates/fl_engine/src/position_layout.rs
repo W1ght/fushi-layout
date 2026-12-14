@@ -504,8 +504,7 @@ impl LayoutContext<'_> {
         let mut node = self.dom.node(id).parent?;
         loop {
             let style = self.styles.get(&node)?;
-            let scrolls =
-                |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+            let scrolls = Overflow::scrollable;
             if !self.is_viewport_defining(node)
                 && !matches!(style.display, Display::Inline | Display::Contents)
                 && (scrolls(style.overflow_x) || scrolls(style.overflow_y))

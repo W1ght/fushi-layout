@@ -1889,13 +1889,27 @@ function installWebApis(api) {
     }
     return out;
   }
+  // 选项是否被禁用：自身 disabled，或父 optgroup disabled（HTML §4.10.10 option「disabled」）。
+  function optionDisabled(opt) {
+    const id = thisId(opt);
+    if (native.hasAttr(id, 'disabled')) return true;
+    const parent = parentElementOf(opt);
+    return parent !== null && tagOf(parent) === 'optgroup' && native.hasAttr(thisId(parent), 'disabled');
+  }
+  // HTML §4.10.7「selectedness setting algorithm」：单选且显示尺寸为 1 时，多个选中取最后一个，
+  // 没有选中则取第一个未禁用的选项；multiple 取第一个选中项。
   function selectedIndexOf(select) {
     const opts = optionsOf(select);
-    for (let i = 0; i < opts.length; i++) if (native.hasAttr(thisId(opts[i]), 'selected')) return i;
-    if (native.hasAttr(thisId(select), 'multiple')) return -1;
+    const multiple = native.hasAttr(thisId(select), 'multiple');
+    if (multiple) {
+      for (let i = 0; i < opts.length; i++) if (native.hasAttr(thisId(opts[i]), 'selected')) return i;
+      return -1;
+    }
+    for (let i = opts.length - 1; i >= 0; i--) if (native.hasAttr(thisId(opts[i]), 'selected')) return i;
     const size = parseHtmlInteger(native.getAttr(thisId(select), 'size'));
     if (size !== null && size > 1) return -1;
-    return opts.length > 0 ? 0 : -1;
+    for (let i = 0; i < opts.length; i++) if (!optionDisabled(opts[i])) return i;
+    return -1;
   }
   function selectIndex(select, index) {
     const opts = optionsOf(select);
@@ -1958,8 +1972,26 @@ function installWebApis(api) {
   }, function (v) {
     native.setAttr(thisId(this), 'label', str(v));
   });
-  // value：select 取选中项的值；option 缺省取文本；textarea 缺省取文本；checkbox / radio 缺省 "on"。
+  // value：select 取选中项的值；option 缺省取文本；textarea 取文本；checkbox / radio 缺省 "on"。
+  // 快照模型「属性 / 文本即状态」：textarea 的值写成元素文本，排版引擎据此画出当前内容。
   const elementValue = objectGetOwnPropertyDescriptor(elementProto, 'value');
+  // 写控件值的唯一入口：IDL value 写入与宿主驱动的输入（dom_shim.js dispatchValue）都经这里。
+  function setControlValue(el, v) {
+    const t = tagOf(el);
+    if (t === 'select') {
+      const want = str(v);
+      const opts = optionsOf(el);
+      let hit = -1;
+      for (let i = 0; i < opts.length; i++) if (hit < 0 && optionValue(opts[i]) === want) hit = i;
+      selectIndex(el, hit);
+      return;
+    }
+    if (t === 'textarea') {
+      domResult(native.setText(thisId(el), str(v)));
+      return;
+    }
+    reflectApply(elementValue.set, el, [v]);
+  }
   defineAccessor(htmlProto, 'value', function () {
     const id = thisId(this);
     const t = tagOf(this);
@@ -1968,23 +2000,14 @@ function installWebApis(api) {
       return i < 0 ? '' : optionValue(optionsOf(this)[i]);
     }
     if (t === 'option') return optionValue(this);
-    if (t === 'textarea' && !native.hasAttr(id, 'value')) return native.getText(id);
+    if (t === 'textarea') return native.getText(id);
     if (t === 'input' && !native.hasAttr(id, 'value')) {
       const type = asciiLower(this.type);
       if (type === 'checkbox' || type === 'radio') return 'on';
     }
     return reflectApply(elementValue.get, this, []);
   }, function (v) {
-    const t = tagOf(this);
-    if (t === 'select') {
-      const want = str(v);
-      const opts = optionsOf(this);
-      let hit = -1;
-      for (let i = 0; i < opts.length; i++) if (hit < 0 && optionValue(opts[i]) === want) hit = i;
-      selectIndex(this, hit);
-      return;
-    }
-    reflectApply(elementValue.set, this, [v]);
+    setControlValue(this, v);
   });
   defineAccessor(htmlProto, 'text', function () {
     return native.getText(thisId(this));
@@ -4484,5 +4507,6 @@ function installWebApis(api) {
     epoch: currentEpoch,
     runScrollSteps,
     setCheckedness,
+    setControlValue,
   };
 }

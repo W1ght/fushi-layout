@@ -44,17 +44,10 @@ pub enum ScrollbarTheme {
     Overlay,
 }
 
-/// Blink `ScrollbarThemeAura` 读取的原生轨道宽度（`NativeThemeBase::scrollbar_width_`）。
-const CLASSIC_THICKNESS: f64 = 15.;
-
 impl ScrollbarTheme {
     /// `ScrollbarThemeAura::ScrollbarThickness`：轨道宽度乘比例后截断为整数。
     fn thickness(self, width: ScrollbarWidth) -> f64 {
-        match width {
-            ScrollbarWidth::None => 0.,
-            ScrollbarWidth::Thin => (CLASSIC_THICKNESS * 2. / 3.).trunc(),
-            ScrollbarWidth::Auto => CLASSIC_THICKNESS,
-        }
+        width.classic_thickness()
     }
 }
 
@@ -259,8 +252,7 @@ impl LayoutContext<'_> {
             .overflow
             .theme
             .thickness(style.overflow_ext.scrollbar_width);
-        let scrollable =
-            |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+        let scrollable = Overflow::scrollable;
         let horizontal = style.writing_mode == WritingMode::HorizontalTb;
         let x = &style.overflow_ext;
         let gutter = x.scrollbar_gutter_stable && self.overflow.theme != ScrollbarTheme::Overlay;
@@ -1449,7 +1441,7 @@ impl LayoutContext<'_> {
         let (reference, margin) = style.overflow_ext.clip_margin?;
         let scroll_container = [style.overflow_x, style.overflow_y]
             .iter()
-            .any(|o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto));
+            .any(|o| o.scrollable());
         let clip_both = style.overflow_x == Overflow::Clip && style.overflow_y == Overflow::Clip;
         if scroll_container || !(clip_both || style.contains_paint()) {
             return None;

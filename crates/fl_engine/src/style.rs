@@ -34,6 +34,8 @@ pub(crate) mod css_position;
 mod effects;
 #[path = "flex_style.rs"]
 pub(crate) mod flex_style;
+#[path = "forms.rs"]
+pub(crate) mod forms;
 #[path = "fx_style.rs"]
 pub(crate) mod fx_style;
 #[path = "gradient.rs"]
@@ -647,6 +649,8 @@ pub struct ComputedStyle {
     pub color: [u8; 4],
     dark_scheme: bool,
     pub(crate) button: Option<button::Button>,
+    /// 表单控件的种类与状态（`forms.rs`）。
+    pub(crate) control: Option<forms::Control>,
     pub background_color: [u8; 4],
     /// 多层背景（渐变层与 url 图片层，及各背景属性的列表值，见 background_layers.rs）；全为初始值时为 None。
     pub(crate) backgrounds: Option<Box<gradient::Backgrounds>>,
@@ -816,6 +820,7 @@ impl ComputedStyle {
             color: [0, 0, 0, 255],
             dark_scheme: false,
             button: None,
+            control: None,
             background_color: [0, 0, 0, 0],
             backgrounds: None,
             image: image_style::ImageStyle::default(),
@@ -969,6 +974,7 @@ impl ComputedStyle {
             color: parent.color,
             dark_scheme: parent.dark_scheme,
             button: None,
+            control: None,
             background_color: [0, 0, 0, 0],
             backgrounds: None,
             image: image_style::ImageStyle::inherit(&parent.image),
@@ -1126,6 +1132,8 @@ enum PseudoClass {
     Empty,
     Disabled,
     Enabled,
+    /// `:checked`：勾选的复选框 / 单选框与被选中的 option。
+    Checked,
     Lang(String),
     Where(Vec<Selector>),
     Is(Vec<Selector>),
@@ -1724,7 +1732,67 @@ impl StyleEngine {
                 [0, 0, 238, 255]
             };
         }
-        if pseudo.is_none() && dom.tag_name(id) == Some("button") {
+        // 表单控件：按类型与状态注入 UA 声明（html.css / linux.css 中带属性选择器的规则），
+        // 排在 UA 标签规则之后、作者声明之前，再记录外观是否被作者样式接手。
+        let control = if pseudo.is_none() {
+            forms::Kind::of(dom, id)
+        } else {
+            None
+        };
+        if let Some(kind) = control {
+            let disabled = button::disabled(dom, id);
+            for (i, (important, key, value)) in
+                forms::ua_declarations(kind, style.dark_scheme, disabled)
+                    .into_iter()
+                    .enumerate()
+            {
+                let band = if important { 5u8 } else { 0u8 };
+                decl_stream.push(((band, UNLAYERED, (0, 1, 1), usize::MAX - 1, i), key, value));
+            }
+            decl_stream.sort_by_key(|&(key, _, _)| key);
+            forms::init(
+                &mut style,
+                dom,
+                id,
+                kind,
+                decl_stream.iter().filter_map(|&((band, ..), key, val)| {
+                    matches!(band, 1..=4).then_some((key, val))
+                }),
+            );
+        }
+        // 列表框里的 option / optgroup / hr：按配色、禁用与选中状态注入 UA 声明
+        // （html.css `select:-internal-list-box ...` 一组规则）。
+        if pseudo.is_none() && matches!(dom.tag_name(id), Some("option" | "optgroup" | "hr")) {
+            let items = forms::listbox_item_declarations(dom, id, style.dark_scheme);
+            if !items.is_empty() {
+                for (i, (important, key, value)) in items.into_iter().enumerate() {
+                    let band = if important { 5u8 } else { 0u8 };
+                    decl_stream.push(((band, UNLAYERED, (0, 2, 2), usize::MAX - 1, i), key, value));
+                }
+                decl_stream.sort_by_key(|&(key, _, _)| key);
+            }
+        }
+        // file 输入的上传按钮是 UA 影子里的 `<input type=button>`：先注入它的 UA 声明
+        // （html.css 的 input[type=button] 一组与 `::-webkit-file-upload-button`），再和按钮一样
+        // 按作者声明决定原生主题是否让位。作者规则经 `::file-selector-button` /
+        // `::-webkit-file-upload-button` 命中（rule.pseudo 与本次级联的 pseudo 相同）。
+        let file_button = pseudo == Some(Pseudo::FileSelectorButton);
+        if file_button {
+            let disabled = button::disabled(dom, id);
+            for (i, (key, value)) in forms::file_button_declarations(style.dark_scheme, disabled)
+                .into_iter()
+                .enumerate()
+            {
+                decl_stream.push(((0, UNLAYERED, (0, 1, 1), usize::MAX - 1, i), key, value));
+            }
+            decl_stream.sort_by_key(|&(key, _, _)| key);
+        }
+        if file_button
+            || pseudo.is_none()
+                && (dom.tag_name(id) == Some("button")
+                    || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)))
+        {
+            // color 输入是 kSquareButton 外观：与按钮共用 NativeThemeBase::PaintButton 与 ButtonFace 配色。
             button::Button::init(
                 &mut style,
                 dom,
@@ -1864,29 +1932,10 @@ impl StyleEngine {
             }
         }
 
-        style.compute_overflow();
-        style.finish_overflow_extras(parent_style);
-
-        // CSS Backgrounds 3 §3.3：border-style 为 none/hidden 时 border-width 计算值为 0；
-        // 对齐 Blink `LayoutUnit(float)`：盒模型确定长度按 1/64 CSS px 截断量化。
-        let quantize = |v: f64| (v * 64.0).trunc() / 64.0;
-        for edge in &mut style.margin {
-            *edge = quantize(*edge);
-        }
-        for edge in &mut style.padding {
-            *edge = quantize(*edge);
-        }
-        for i in 0..4 {
-            let w = if style.border_style_visible[i] {
-                clamp_line_width(style.border_raw_width[i])
-            } else {
-                0.0
-            };
-            style.border_width[i] = quantize(w);
-        }
-        let first = style.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
-        style.border_color = style.used(style.border_paint[first]);
-        style.background_color = style.used(style.background_paint);
+        style.finish_box_values(parent_style);
+        // LayoutTheme::AdjustStyle：控件的显示类型、内边距 / 边框重置与行高锁定。
+        forms::adjust(&mut style);
+        style.resolve_box_colors();
         // CSS Display §2.7：绝对/固定定位会把行内外部显示类型块化。这里在级联
         // 结束后统一处理，伪元素和普通元素的 transform 判定才与实际定位盒一致。
         style.original_display_inline = matches!(
@@ -1955,6 +2004,21 @@ impl StyleEngine {
                     }
                 }
             }
+            if style.display != Display::None && forms::Kind::of(dom, id) == Some(forms::Kind::File)
+            {
+                if let Some((text, computed)) = self.compute_node(
+                    tree,
+                    id,
+                    &style,
+                    cur_root_fs,
+                    out,
+                    Some(Pseudo::FileSelectorButton),
+                ) {
+                    style
+                        .generated
+                        .push((Pseudo::FileSelectorButton, text, computed));
+                }
+            }
         }
         // 实际字号与计算值分离，不能把校正后的尺寸再应用给后代或 em。
         if style.font_size_adjust.is_some() {
@@ -1967,6 +2031,10 @@ impl StyleEngine {
         }
         if style.legacy_break_word {
             style.overflow_wrap = OverflowWrap::Anywhere;
+        }
+        if pseudo == Some(Pseudo::FileSelectorButton) {
+            // 影子按钮没有生成内容，文字由 forms 影子展开写入。
+            return Some((generated::Text::default(), style));
         }
         if pseudo.is_some() {
             let value = decl_stream
@@ -2157,7 +2225,17 @@ details > summary:first-of-type { display: list-item; list-style-type: disclosur
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* HTML §15.3.10 Form controls 与 Chromium html.css：表单控件把 letter-spacing / word-spacing /
    text-transform / text-indent 重置为初始值，不从祖先继承。 */
+input, select, textarea { display: inline-block; margin: 0; font-size: 13.333333px; font-weight: 400; font-style: normal; line-height: normal; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-align: start; }
 button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; font-size: 13.333333px; font-weight: 400; line-height: normal; }
+/* Chromium html.css 的 option / optgroup 通用规则（appearance: auto 取 -internal-auto-base 的第一个值）：
+   只在列表框里实际呈现；optgroup 内的选项缩进 20px，嵌套 optgroup 不显示。 */
+/* Chromium html.css 的 fieldset / legend；ThreeDFace 在浅色配色下为 #efefef（LayoutTheme::DefaultSystemColor）。 */
+fieldset { display: block; margin-inline-start: 2px; margin-inline-end: 2px; border: 2px groove #efefef; padding-block-start: 0.35em; padding-block-end: 0.625em; padding-inline-start: 0.75em; padding-inline-end: 0.75em; min-inline-size: min-content; }
+legend { display: block; padding-inline-start: 2px; padding-inline-end: 2px; }
+optgroup { font-weight: bolder; display: block; }
+option { font-weight: normal; display: block; padding-inline: 2px; padding-block-start: 0; padding-block-end: 1px; white-space: nowrap; min-block-size: 1.2em; }
+select optgroup option { padding-inline-start: 20px; font-weight: normal; }
+select optgroup optgroup { display: none; }
 body { margin: 8px; }
 p { margin-block-start: 1em; margin-block-end: 1em; }
 h1 { font-size: 2em; font-weight: 700; margin-block-start: 0.67em; margin-block-end: 0.67em; }
@@ -2980,6 +3058,36 @@ impl ComputedStyle {
     }
 
     /// 以全精度 currentColor 求一个颜色属性的使用值，量化为直通 RGBA8。
+    /// 级联末尾的盒值收尾：溢出计算值，以及外边距 / 内边距 / 边框宽度的计算值。
+    /// CSS Backgrounds 3 §3.3：border-style 为 none/hidden 时 border-width 计算值为 0；
+    /// 对齐 Blink `LayoutUnit(float)`：盒模型确定长度按 1/64 CSS px 截断量化。
+    /// 元素级联与表单控件 UA 影子元素的合成样式（forms_widgets.rs）共用这一处。
+    pub(crate) fn finish_box_values(&mut self, parent: &ComputedStyle) {
+        self.compute_overflow();
+        self.finish_overflow_extras(parent);
+        for edge in &mut self.margin {
+            *edge = quantize(*edge);
+        }
+        for edge in &mut self.padding {
+            *edge = quantize(*edge);
+        }
+        for i in 0..4 {
+            let w = if self.border_style_visible[i] {
+                clamp_line_width(self.border_raw_width[i])
+            } else {
+                0.0
+            };
+            self.border_width[i] = quantize(w);
+        }
+    }
+
+    /// 边框色（首条非零宽边框的颜色）与背景色的使用值。
+    pub(crate) fn resolve_box_colors(&mut self) {
+        let first = self.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
+        self.border_color = self.used(self.border_paint[first]);
+        self.background_color = self.used(self.background_paint);
+    }
+
     fn used(&self, c: CascadedColor) -> [u8; 4] {
         match c {
             CascadedColor::Absolute(rgba) => rgba,
@@ -3724,6 +3832,11 @@ fn apply_margin_side(style: &mut ComputedStyle, side: usize, raw: &str, ctx: Len
 /// 边框线宽的计算值，对齐 Blink `StyleBuilderConverter::ClampLineWidth`：
 /// 大于 0 且小于 1px 的取 1px，其余向下取整到整数 CSS px。`ch` 等字体相对单位
 /// 解析出的小数宽度（如 Linux 上 Ahem 20px 的 `1ch` = 19.984375px）同样取整。
+/// 对齐 Blink `LayoutUnit(float)`：确定长度按 1/64 CSS px 向零截断量化。
+fn quantize(v: f64) -> f64 {
+    (v * 64.0).trunc() / 64.0
+}
+
 fn clamp_line_width(width: f64) -> f64 {
     if width > 0.0 && width < 1.0 {
         1.0
@@ -4689,6 +4802,7 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
                         "empty" => s.pseudos.push(PseudoClass::Empty),
                         "disabled" => s.pseudos.push(PseudoClass::Disabled),
                         "enabled" => s.pseudos.push(PseudoClass::Enabled),
+                        "checked" => s.pseudos.push(PseudoClass::Checked),
                         "focus" | "focus-visible" => s.pseudos.push(PseudoClass::Focus),
                         "hover" | "active" | "focus-within" | "visited" | "target" => {
                             s.pseudos.push(PseudoClass::Never)
@@ -5018,6 +5132,7 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
             }
             PseudoClass::Not(alts) => !alts.iter().any(|alt| matches_selector(dom, id, alt)),
             PseudoClass::Has(alts) => alts.iter().any(|sel| matches_relative(dom, id, sel)),
+            PseudoClass::Checked => forms::matches_checked(dom, id),
             PseudoClass::Never => false,
         };
         if !ok {

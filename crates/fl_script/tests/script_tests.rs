@@ -3921,3 +3921,58 @@ return L.join('\n'); })()"#,
     ];
     assert_eq!(got.lines().collect::<Vec<_>>(), want);
 }
+
+// ---------- 表单控件：激活行为把状态写回属性，供排版引擎绘制 ----------
+
+#[test]
+fn form_activation_writes_checked_selected_and_value_state() {
+    let html = r#"<!DOCTYPE html><html><body>
+<label id="l1"><input type="checkbox" id="c"> dark</label>
+<input type="radio" name="g" id="r1" checked><input type="radio" name="g" id="r2">
+<input type="checkbox" id="d" disabled>
+<input type="checkbox" id="p">
+<select id="s"><option value="a">A</option><option value="b">B</option></select>
+<textarea id="t">old</textarea>
+<script>
+var log = [];
+document.getElementById('c').addEventListener('input', function () { log.push('input'); });
+document.getElementById('c').addEventListener('change', function () { log.push('change'); });
+document.getElementById('d').addEventListener('click', function () { log.push('disabled-click'); });
+document.getElementById('p').addEventListener('click', function (e) { e.preventDefault(); });
+</script></body></html>"#;
+    let mut sess = session(html);
+    sess.run_document_scripts().unwrap();
+    // 点击 label 转交给其中的复选框。
+    assert!(sess.click("#l1").unwrap());
+    assert!(sess.click("#r2").unwrap());
+    assert!(sess.click("#d").unwrap());
+    assert!(sess.click("#p").unwrap());
+    sess.eval_script(
+        "document.getElementById('s').value = 'b'; document.getElementById('t').value = 'new';",
+    )
+    .unwrap();
+    assert_eq!(sess.eval_script("log.join(',')").unwrap(), "input,change");
+    assert_eq!(
+        sess.eval_script(
+            "document.getElementById('s').selectedIndex + ':' + document.getElementById('t').value"
+        )
+        .unwrap(),
+        "1:new"
+    );
+    sess.with_dom(|dom| {
+        let has = |sel: &str, attr: &str| {
+            let id = dom.query_selector(dom.document, sel).unwrap().unwrap();
+            dom.has_attr(id, attr)
+        };
+        assert!(has("#c", "checked"));
+        assert!(!has("#r1", "checked"));
+        assert!(has("#r2", "checked"));
+        assert!(!has("#d", "checked"));
+        assert!(!has("#p", "checked"));
+        assert!(has("option[value=b]", "selected"));
+        assert!(!has("option[value=a]", "selected"));
+        let t = dom.query_selector(dom.document, "#t").unwrap().unwrap();
+        assert_eq!(dom.text_content(t), "new");
+    })
+    .unwrap();
+}

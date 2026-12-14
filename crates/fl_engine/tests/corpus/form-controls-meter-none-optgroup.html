@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>appearance:none 的 meter 渐变条与三种区段值，列表框里 optgroup 与 option 的缩进</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+meter, select {
+  font-family: var(--fl-font-latin);
+  margin-right: 10px;
+}
+meter.flat {
+  appearance: none;
+  width: 120px;
+  height: 20px;
+}
+</style>
+</head>
+<body>
+<p><meter class="flat" value="0.8"></meter> <meter class="flat" low="0.3" high="0.7" optimum="0.9" value="0.5"></meter> <meter class="flat" low="0.3" high="0.7" optimum="0.9" value="0.1"></meter> <meter class="flat" value="0"></meter></p>
+<p dir="rtl"><meter class="flat" value="0.35"></meter></p>
+<p>
+<select size="7">
+<option>Loose option</option>
+<optgroup label="Woodwinds"><option>Oboe</option><option>Bassoon</option></optgroup>
+<optgroup label="Brass"><option>Tuba</option><optgroup label="Nested"><option>Hidden</option></optgroup></optgroup>
+</select>
+<select size="4" dir="rtl"><optgroup label="Left side"><option>Indented</option></optgroup></select>
+</p>
+</body>
+</html>

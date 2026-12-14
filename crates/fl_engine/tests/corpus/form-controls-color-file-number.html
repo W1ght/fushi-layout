@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>color 色块、file 上传按钮与状态文字、number 的装饰宽度与调节按钮</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+input {
+  font-family: var(--fl-font-latin);
+  margin-right: 8px;
+}
+/* 上传按钮是 UA 影子里的 input（FileInputType::CreateShadowSubtree），html.css 的
+   `input { font: -webkit-small-control }` 把它的字体族重置成系统字体，宿主的 font-family
+   不会继承进去（::-webkit-file-upload-button 一组只继承 font-size）。显式指定锁定字体。 */
+input::file-selector-button {
+  font-family: var(--fl-font-latin);
+}
+.dark {
+  color-scheme: dark;
+}
+.tall {
+  height: 40px;
+  width: 80px;
+}
+</style>
+</head>
+<body>
+<p><input type="color"> <input type="color" value="#2E8B57"> <input type="color" value="teal"> <input type="color" disabled value="#cc5500"> <input type="color" class="tall" value="#6a5acd"> <input type="color" class="dark" value="#ffd700"></p>
+<p><input type="file"> <input type="file" multiple></p>
+<p><input type="file" disabled> <input type="file" class="dark"></p>
+<p><input type="number"> <input type="number" min="0" max="250"> <input type="number" min="-40" max="40" step="0.5"> <input type="number" min="1" max="9" step="any"></p>
+<p><input type="number" value="42" autofocus min="0" max="99"> <input type="number" value="7" disabled></p>
+<p>Line <input type="file"> and <input type="color"> baseline.</p>
+</body>
+</html>
