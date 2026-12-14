@@ -132,6 +132,8 @@ const OBSERVED: &[&str] = &[
     "scale",
     "perspective",
     "transform-style",
+    // `will-change` 另由 overflow_style 记录 position / contain 等包含块提示。
+    "will-change",
 ];
 
 /// 返回 `key` 是否已被本模块消费。[`OBSERVED`] 里的属性只旁路观察，交还原解析器。

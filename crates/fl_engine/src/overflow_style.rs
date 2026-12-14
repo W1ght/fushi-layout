@@ -399,20 +399,23 @@ pub(super) fn apply(
             };
             return false;
         }
+        // 以下属性只旁路观察「为定位后代建立包含块」这一效果（返回 `false`），
+        // 取值仍交给 fx_style / transform_style 等原解析器（与 stacking_style 的旁路观察相同）。
         "backdrop-filter" | "-webkit-backdrop-filter" => {
             x.backdrop_filter = if inherit {
                 p.backdrop_filter
             } else {
                 !reset && lower != "none"
             };
+            return false;
         }
         "translate" | "rotate" | "scale" | "perspective" | "offset-path" => {
-            // 只记录「为定位后代建立包含块」这一效果；视觉变换仍由 transform 负责。
             x.transform_related = if inherit {
                 p.transform_related
             } else {
                 !reset && lower != "none"
             };
+            return false;
         }
         "transform-style" => {
             x.preserve_3d = if inherit {
@@ -420,6 +423,7 @@ pub(super) fn apply(
             } else {
                 lower == "preserve-3d"
             };
+            return false;
         }
         "will-change" => {
             let props: Vec<&str> = lower.split(',').map(str::trim).collect();
