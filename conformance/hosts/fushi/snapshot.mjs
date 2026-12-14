@@ -28,6 +28,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   Cdp,
   EXTRACT_JS,
+  assertNativeMetrics,
   createPageTarget,
   evaluateString,
   launch,
@@ -673,15 +674,21 @@ function collectScCss(yomitanDicts, dictAnon, counterStyles) {
 async function renderOne(cdp, job) {
   const host = HOSTS[job.hostKey];
   const [vw, vh] = host.viewport.split('x').map(Number);
-  const targetId = await createPageTarget(cdp);
+  // #41：窗口按宿主视口创建、浏览器以矩阵 DPR 启动（见 main），原生度量从第一帧起就是矩阵取值。
+  const targetId = await createPageTarget(cdp, { width: vw, height: vh });
   let offFetch = () => {};
   try {
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    // #41：设备模拟对导航后的新文档异步补发；原生度量与矩阵不同则首次布局之后才落地、引出样式重算。
+    // 先确认原生度量已等于矩阵取值，下面的设备模拟才是空操作。
+    await assertNativeMetrics(cdp, sid, { vw, vh, dpr: MATRIX.dpr });
     await Promise.all([
       cdp.send('Page.enable', {}, sid),
       cdp.send('DOM.enable', {}, sid),
       cdp.send('Runtime.enable', {}, sid),
       cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*://*' }] }, sid),
+      // #41：并发时别的页面开关窗口会改变本窗口的激活 / 焦点状态；焦点模拟让每个页面始终聚焦且激活。
+      cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sid),
       cdp.send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: MATRIX.dpr, mobile: false }, sid),
       cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: buildMatrixInjectScript(MATRIX) }, sid),
     ]);
@@ -856,7 +863,8 @@ export async function runSnapshots(opt) {
     writeFileSync(articleHost, buildHostHtml(join(opt.articleRepo, 'fushi', 'assets', 'popup'), opt.offline));
   }
   const timeout = 60000;
-  const { proc, transport, profile } = await launch(opt.chrome, timeout);
+  // #41：以矩阵 DPR 固定浏览器原生设备像素比，设备模拟不再改变缩放。
+  const { proc, transport, profile } = await launch(opt.chrome, timeout, { deviceScaleFactor: MATRIX.dpr });
   let failures = 0;
   let done = 0;
   try {

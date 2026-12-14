@@ -11,6 +11,7 @@ import { lockedFontHints } from './preload_fonts.mjs';
 
 import {
   PipeTransport,
+  assertNativeMetrics,
   assertNoBlockedRequests,
   caseIdFor,
   createPageTarget,
@@ -231,6 +232,31 @@ test('createPageTarget：每个用例单独开窗口（newWindow），避免并�
   };
   assert.equal(await createPageTarget(cdp), 't1');
   assert.deepEqual(calls, [{ method: 'Target.createTarget', params: { url: 'about:blank', newWindow: true } }]);
+});
+
+test('createPageTarget：给出视口时按矩阵视口建窗口（#41）', async () => {
+  /** @type {Array<{ method: string, params: any }>} */
+  const calls = [];
+  const cdp = {
+    send: async (/** @type {string} */ method, /** @type {any} */ params) => {
+      calls.push({ method, params });
+      return { targetId: 't1' };
+    },
+  };
+  await createPageTarget(cdp, { width: 390, height: 844 });
+  assert.deepEqual(calls[0].params, { url: 'about:blank', newWindow: true, width: 390, height: 844 });
+});
+
+test('assertNativeMetrics：原生度量与矩阵不一致时判失败，一致时放行（#41）', async () => {
+  const cdpWith = (/** @type {number[]} */ value) => ({ send: async () => ({ result: { value } }) });
+  const want = { vw: 390, vh: 844, dpr: 3 };
+  await assertNativeMetrics(cdpWith([3, 390, 844]), 's', want);
+  await assert.rejects(assertNativeMetrics(cdpWith([1, 390, 844]), 's', want), /原生度量与矩阵不一致/);
+  await assert.rejects(assertNativeMetrics(cdpWith([3, 800, 600]), 's', want), /原生度量与矩阵不一致/);
+});
+
+test('launch：deviceScaleFactor 非法时直接报错', async () => {
+  await assert.rejects(launch(process.execPath, 1000, { deviceScaleFactor: 0 }), /deviceScaleFactor/);
 });
 
 test('字体预热覆盖栈中后备族、合并重复引用，仅从锁定清单构造本地 URL', () => {
