@@ -8,7 +8,7 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 ## 资源与坐标
 
-- `schema` 必须为 `fl-display/1`。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。
+- `schema` 必须为 `fl-display/1`。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。CSS Color 4 / 5 的颜色（`oklch()`、`lab()`、`color()`、`color-mix()`、相对颜色等）在引擎内按 Blink 与 skcms 的单精度运算转到 sRGB，不做色域映射，再按 Skia `Sk4f_toL32` 截到 [0, 255]，绘制端不需要再做颜色空间转换。
 - `fonts` 的数组下标是帧内编号。`sha256` 对加载到整形器的字体字节计算，WOFF 容器已解码。`face_index` 是文件内的字体索引，`family` 用于在本次注册表内查找。外部绘制端应以摘要与索引校验实际字体，按字重设置变体轴。帧只携带字体标识，跨进程时宿主仍需提供相同的文件。
 - `images` 是内嵌图像资源表。相同内容复用同一编号。绘制端仅解码支持的内嵌格式，不能因资源引用而主动访问外网或文件系统。
 - 帧与引擎的字素矩形来自同一次布局。最终位置已包含匿名块平移、边距折叠、元素定位和变换。无需再根据 DOM 重新排版。
@@ -37,4 +37,12 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 命令行默认使用 tiny-skia 和整形时的字形轮廓。可选的 Windows Skia 端通过本机字体栅格器绘制相同字形，两者均独立于浏览器。与 Chromium 的图片对照按 [L2](conformance.md) 执行。L3 始终用同一绘制端对 WPT 的两页作直接比较。CPU 结果不能代替 Flutter / Impeller 的最终截图。
 
-尚未覆盖完整的层叠上下文、所有变换、彩色字体图层、复杂 SVG、所有渐变语法和完整的字体样式匹配。旧版 `--display-list-out` 仍输出简化命令，不描述新图层与资源。
+尚未覆盖完整的层叠上下文、所有变换、彩色字体图层、复杂 SVG、所有渐变语法和完整的字体样式匹配。
+
+## 旧版显示列表的废弃
+
+旧版 `--display-list-out`（`LayoutOutput::display_list` 的 JSON）只有矩形、边框、字形和图片引用，没有图层栈、裁剪、透明度和资源表，也不带版本号。它和帧描述同一份绘制结果，补齐图层与资源就等于重做一遍 fl-display，所以不再扩展，按下面的流程废弃。宿主绘制一律使用 fl-display 帧（`--frame-out` / `pipeline::render_frame`），协议版本以集成后的 fl-display 为准。
+
+1. **标记**（本阶段）：命令行用法不再列出该参数，使用时向标准错误输出一次警告，输出内容不变；本文、[引擎说明](../crates/fl_engine/README.md)与[确定性检查](conformance.md#跨平台确定性)同步改写。
+2. **迁移**：仓库内调用方改用帧。跨平台确定性检查（`determinism.mjs`）已不再生成和比较 `.dl.json`，只比较 L1 转储、帧与 PNG。仓库外调用方在下一次 fl-display 协议升版前完成迁移。
+3. **移除**：下一次 fl-display 协议升版时删除命令行参数与 JSON 输出。`LayoutOutput::display_list` 仍作为引擎内部的测试数据保留，不属于对外协议。

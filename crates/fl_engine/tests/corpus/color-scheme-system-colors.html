@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>color-scheme、light-dark() 与 CSS 系统颜色：随元素使用配色切换，矩阵主题经根元素 color-scheme 传入；accent-color、forced-colors 与 prefers-color-scheme 媒体查询</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+section { padding: 4px; margin-bottom: 6px; background: Canvas; color: CanvasText; accent-color: color-mix(in oklch, AccentColor, white); }
+.light { color-scheme: light; }
+.dark { color-scheme: dark; }
+.both { color-scheme: light dark; }
+.only-dark { color-scheme: only dark; }
+.row { display: flex; gap: 3px; margin: 3px 0; }
+.row div { width: 22px; height: 16px; border: 2px solid ButtonBorder; }
+.s1 { background: ButtonFace; } .s2 { background: Field; } .s3 { background: GrayText; }
+.s4 { background: Highlight; } .s5 { background: Mark; } .s6 { background: LinkText; }
+.s7 { background: VisitedText; } .s8 { background: ActiveText; } .s9 { background: SelectedItem; }
+.s10 { background: AccentColor; } .s11 { background: ThreeDFace; } .s12 { background: Window; }
+.ld { background: light-dark(#f3e2c7, #2d3a4f); color: light-dark(#5b2a0c, #d7e6ff); }
+.ld-nested { border-left: 5px solid light-dark(color-mix(in srgb, #c33 50%, white), color-mix(in srgb, #c33 50%, black)); padding-left: 4px; }
+.mq { width: 60px; height: 10px; background: #888; }
+@media (prefers-color-scheme: light) { .mq.pref { background: #2b8a3e; } }
+@media (prefers-color-scheme: dark) { .mq.pref { background: #c92a2a; } }
+@media (forced-colors: none) { .mq.forced { background: #1864ab; } }
+@media (forced-colors: active) { .mq.forced { background: #e67700; } }
+@supports (accent-color: auto) and (color-scheme: light dark) { .mq.sup { background: #5f3dc4; } }
+.fca { forced-color-adjust: none; color: FieldText; background: Field; }
+</style>
+</head>
+<body>
+<section class="light"><span class="ld">Morning tide</span>
+<div class="row"><div class="s1"></div><div class="s2"></div><div class="s3"></div><div class="s4"></div><div class="s5"></div><div class="s6"></div><div class="s7"></div><div class="s8"></div><div class="s9"></div><div class="s10"></div><div class="s11"></div><div class="s12"></div></div>
+<div class="ld-nested">Gulls over the jetty.</div></section>
+<section class="dark"><span class="ld">Evening tide</span>
+<div class="row"><div class="s1"></div><div class="s2"></div><div class="s3"></div><div class="s4"></div><div class="s5"></div><div class="s6"></div><div class="s7"></div><div class="s8"></div><div class="s9"></div><div class="s10"></div><div class="s11"></div><div class="s12"></div></div>
+<div class="ld-nested">Lamps across the harbour.</div></section>
+<section class="both"><span class="ld">Either tide</span></section>
+<section class="only-dark"><span class="ld">Only the night</span><span class="fca"> field </span></section>
+<div class="mq pref"></div>
+<div class="mq forced"></div>
+<div class="mq sup"></div>
+</body>
+</html>

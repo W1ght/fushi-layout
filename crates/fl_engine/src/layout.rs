@@ -3717,7 +3717,19 @@ impl<'a> LayoutContext<'a> {
         } else {
             root
         };
+        let viewport = Rect {
+            x: 0.,
+            y: 0.,
+            width,
+            height,
+        };
         let color = self.style(canvas).background_color;
+        // CSS Color Adjust §2.1：根元素使用深色配色时，画布底色改为 Canvas 深色
+        // （Blink `StyleEngine::UpdateColorSchemeBackground`，#121212），根背景再叠在其上。
+        // 根背景不透明时底色被完全覆盖，不另画。
+        if self.style(root).dark_color_scheme() && color[3] != 255 {
+            scene.box_item(viewport, [[0.; 2]; 4], None, [18, 18, 18, 255]);
+        }
         if color[3] != 0 {
             scene.box_item(
                 Rect {

@@ -53,6 +53,10 @@ use font_units::FontUnits;
 #[path = "css_colors.rs"]
 mod css_colors;
 use css_colors::parse_color;
+#[path = "color_parse.rs"]
+mod color_parse;
+#[path = "color_space.rs"]
+pub(crate) mod color_space;
 #[path = "decoration.rs"]
 pub(crate) mod decoration;
 #[path = "emphasis_style.rs"]
@@ -476,6 +480,8 @@ pub struct ComputedStyle {
     border_paint: [CascadedColor; 4],
     background_paint: CascadedColor,
     text_fill: CascadedColor,
+    /// `accent-color`（CSS UI 4，继承）：`None` 为 `auto`。
+    accent_color: Option<CascadedColor>,
     pub gap: f64,
     pub row_gap: f64,
     pub(crate) grid: grid_style::Grid,
@@ -570,6 +576,7 @@ impl ComputedStyle {
             gradient: None,
             background_paint: CascadedColor::Absolute([0; 4]),
             text_fill: CascadedColor::Current,
+            accent_color: None,
             border_paint: [CascadedColor::Current; 4],
             decoration: decoration::Decoration::default(),
             text_underline: false,
@@ -686,6 +693,7 @@ impl ComputedStyle {
             gradient: None,
             background_paint: CascadedColor::Absolute([0; 4]),
             text_fill: parent.text_fill,
+            accent_color: parent.accent_color,
             border_paint: [CascadedColor::Current; 4],
             decoration: parent.decoration.inherited(),
             text_underline: false,
@@ -1232,6 +1240,13 @@ impl StyleEngine {
                     style.dark_scheme = dark;
                 }
             }
+        }
+        // light-dark() 与系统颜色按本元素的使用配色解析（Blink `UsedColorScheme()`）。
+        color_parse::set_dark_scheme(style.dark_scheme);
+        // 根元素的 color 初值随配色变化（Blink `DocumentElementUserAgentDeclarations` 的
+        // `CSSInitialColorValue`，`InitialColorForColorScheme`），优先级低于一切样式表。
+        if is_root {
+            style.color = initial_color(style.dark_scheme);
         }
         // HTML 链接默认颜色跟随元素的 color-scheme，作者显式颜色仍按后续正常级联覆盖。
         if pseudo.is_none() && is_hyperlink(dom, id) {
@@ -2173,21 +2188,39 @@ fn apply_text_declaration(
 enum CascadedColor {
     Current,
     Absolute([u8; 4]),
+    /// 含 currentColor 的颜色函数（`color-mix()`、相对颜色等），使用值阶段按 color 求值。
+    Deferred(color_parse::DeferredId),
 }
 
 impl CascadedColor {
     fn parse(token: &str) -> Option<Self> {
         if token.eq_ignore_ascii_case("currentcolor") {
             Some(Self::Current)
+        } else if let Some(c) = parse_color(token) {
+            Some(Self::Absolute(c))
         } else {
-            parse_color(token).map(Self::Absolute)
+            match color_parse::parse(token)? {
+                color_parse::Parsed::Color(c) => Some(Self::Absolute(c.to_rgba8())),
+                color_parse::Parsed::Current => Some(Self::Current),
+                color_parse::Parsed::Deferred(id) => Some(Self::Deferred(id)),
+            }
         }
     }
     fn resolve(self, current: [u8; 4]) -> [u8; 4] {
         match self {
             Self::Current => current,
             Self::Absolute(c) => c,
+            Self::Deferred(id) => color_parse::resolve_deferred(id, current),
         }
+    }
+}
+
+/// `color` 的初值：深色配色为白色，否则黑色（Blink `InitialColorForColorScheme`）。
+fn initial_color(dark: bool) -> [u8; 4] {
+    if dark {
+        [255, 255, 255, 255]
+    } else {
+        [0, 0, 0, 255]
     }
 }
 
@@ -2195,6 +2228,18 @@ impl ComputedStyle {
     /// 文字填色独立于 color；透明字形仍参与排版，后代和伪元素的 currentColor 也不变。
     pub(crate) fn glyph_color(&self) -> [u8; 4] {
         self.text_fill.resolve(self.color)
+    }
+
+    /// 元素的使用配色是否为深色（`color-scheme`）。
+    pub(crate) fn dark_color_scheme(&self) -> bool {
+        self.dark_scheme
+    }
+
+    /// `accent-color` 的使用值；`auto` 返回 `None`，由控件绘制取平台默认强调色。
+    /// 引擎尚未绘制表单控件，目前只有样式层使用它。
+    #[allow(dead_code)]
+    pub(crate) fn used_accent_color(&self) -> Option<[u8; 4]> {
+        self.accent_color.map(|c| c.resolve(self.color))
     }
 
     /// 每条边最终用于绘制的颜色，依次为上、右、下、左。inset / outset 按 Blink
@@ -2236,16 +2281,25 @@ fn apply_color_declaration(
                 "inherit" | "currentcolor" | "unset"
             ) {
                 style.color = parent.color;
-            } else if val.eq_ignore_ascii_case("LinkText") {
-                style.color = if style.dark_scheme {
-                    [158, 158, 255, 255]
-                } else {
-                    [0, 102, 204, 255]
-                };
-            } else if let Some(c) = parse_color(val) {
-                style.color = c;
+            } else if val.eq_ignore_ascii_case("initial") {
+                style.color = initial_color(style.dark_scheme);
+            } else if let Some(c) = CascadedColor::parse(val) {
+                // color 里的 currentColor（含颜色函数内的）指父元素的 color，计算值阶段即可求出。
+                // 系统颜色（如 LinkText）与 light-dark() 已在解析时按本元素配色代入。
+                style.color = c.resolve(parent.color);
             }
         }
+        "accent-color" => match val.to_ascii_lowercase().as_str() {
+            "auto" | "initial" => style.accent_color = None,
+            "inherit" | "unset" => style.accent_color = parent.accent_color,
+            _ => {
+                if let Some(c) = CascadedColor::parse(val) {
+                    style.accent_color = Some(c);
+                }
+            }
+        },
+        // 参考端不在强制颜色模式下，forced-color-adjust 没有可见效果。
+        "forced-color-adjust" => {}
         "-webkit-text-fill-color" => {
             let value = match val.to_ascii_lowercase().as_str() {
                 "initial" => Some(CascadedColor::Current),

@@ -7,8 +7,8 @@
 //   node crates/fl_engine/scripts/determinism_dump.mjs compare-manifests <摘要A.json> <摘要B.json> [...]
 //
 // dump：对 conformance/corpus 与 crates/fl_engine/tests/corpus 的全部用例（词典用例含每个交互步）×
-// matrix.toml 的核心组合，分别用默认字形度量后端（不传参数）与 directwrite 输出 L1 转储、显示列表、
-// fl-display/1 帧与 CPU 绘制的 PNG，写入 <目录>/<后端>/<组合>/<语料>/<用例>.{l1.json,dl.json,frame.json,png}。
+// matrix.toml 的核心组合，分别用默认字形度量后端（不传参数）与 directwrite 输出 L1 转储、
+// fl-display/1 帧与 CPU 绘制的 PNG，写入 <目录>/<后端>/<组合>/<语料>/<用例>.{l1.json,frame.json,png}。
 // 引擎需事先以 release 构建。请求里的用例与产物路径都相对仓库根、用 `/` 分隔（引擎以仓库根为工作目录），
 // 所以 --engine 也可以是把同一批请求转发到 Android 设备上的包装程序（android_engine.mjs）。
 // compare：以第一份目录为基准逐字节比较，列出缺失、多余与首处差异。

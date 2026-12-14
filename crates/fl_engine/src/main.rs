@@ -1,8 +1,8 @@
-//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/1`）与可选显示列表 JSON，
+//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/1`）与可选 fl-display 帧 / PNG，
 //! 或运行 `line-breaks` 子命令批量导出断行点供探针与 Chromium 比对。
 //!
 //! ```text
-//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
 //!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype]
 //! fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
@@ -69,10 +69,11 @@ fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
 }
 
 const USAGE: &str = "用法：
-  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
             [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
+  已废弃：--display-list-out <dl.json> 输出旧版简化显示列表，请改用 --frame-out。
   fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
   默认导出整段候选断点；--zero-width 依次取最早可断位置，并像实际排版一样重判行首连字符。
   此选项只模拟行首上下文，不度量字形；完整行结构由 layout_probe.mjs 验证。";
@@ -172,7 +173,10 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             "--frame-out" => frame_path = Some(next(&mut i)?),
             "--painter" => painter_name = Some(next(&mut i)?),
             "--png-out" => png_path = Some(next(&mut i)?),
-            "--display-list-out" => dl_out_path = Some(next(&mut i)?),
+            "--display-list-out" => {
+                warn_display_list_deprecated();
+                dl_out_path = Some(next(&mut i)?);
+            }
             "--host-row-groups" => row_groups = Some(next(&mut i)?),
             "--restore-nested-anchors" => {
                 restore_anchors = Some(
@@ -337,6 +341,17 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     }
 
     Ok(None)
+}
+
+/// `--display-list-out` 已废弃（docs/display.md「旧版显示列表的废弃」）：每个进程只提示一次，
+/// 输出内容保持不变，直到按废弃流程移除。
+fn warn_display_list_deprecated() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "警告：--display-list-out 已废弃，只输出简化命令，不描述图层与资源；请改用 --frame-out（fl-display 帧）。"
+        );
+    }
 }
 
 /// 零宽探针假设每个不可断片段都会溢出。保留最早的合法边界，再从新行起点
