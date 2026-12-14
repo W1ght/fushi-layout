@@ -1,27 +1,50 @@
 name: ci
 
+# 主仓库只在 main 上因 push 触发；维护者 fork 上 `pr-<编号>` 分支是 PR head 的镜像（tools/ci_offload.mjs push），
+# push 时跑全矩阵。不放开全部分支：主仓库同仓库分支的 push 会与它的 PR 运行重复、在同一 SHA 上留下同名检查。
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'pr-*']
 
 permissions:
   contents: read
 
-# 同一个 PR 的新提交取消旧运行（PR 的 ref 是 refs/pull/<n>/merge）；main 上的 push 不取消，每个合并提交都跑完。
+# 同一个 PR 的新提交取消旧运行（PR 的 ref 是 refs/pull/<n>/merge）；主仓库 main 上的 push 不取消，每个合并提交都跑完。
+# fork 上同一个镜像分支的新 push 取消旧运行。
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.repository != 'hajisensai/fushi-layout' }}
 
 jobs:
   # 是否需要跑跨平台确定性矩阵：只看本 PR 改了哪些路径（crates/fl_engine/scripts/determinism_paths.mjs）。
   # main 上的 push 始终跑；拿不到差异也按「要跑」处理。
+  # 主仓库的 PR 不跑跨平台矩阵与 webkit-host（Actions 并发名额按仓库所有者计，主仓库排队是瓶颈）：
+  # 维护者把 PR head 推到 fork 的 pr-<编号> 分支，在 fork 的名额里跑（tools/ci_offload.mjs、docs/conformance.md）。
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      engine: ${{ steps.paths.outputs.engine }}
+      engine: ${{ steps.paths.outputs.engine == 'true' && steps.route.outputs.full == 'true' }}
+      full: ${{ steps.route.outputs.full }}
+      reason: ${{ steps.route.outputs.reason }}
     steps:
+      - name: 本次运行是否跑跨平台检查
+        id: route
+        env:
+          UPSTREAM: ${{ github.repository == 'hajisensai/fushi-layout' }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$UPSTREAM" = true ] && [ "$EVENT" = pull_request ]; then
+            echo "full=false" >> "$GITHUB_OUTPUT"
+            echo "reason=主仓库的 PR 不跑跨平台检查：由维护者推到 fork 的 pr-<编号> 分支运行（node tools/ci_offload.mjs push / status），合并前须 fork 上同一 SHA 的 determinism-compare 与 webkit-host 通过" >> "$GITHUB_OUTPUT"
+          elif [ "$UPSTREAM" = true ] && [ "$REF" != refs/heads/main ]; then
+            echo "full=false" >> "$GITHUB_OUTPUT"
+            echo "reason=主仓库只在 main 上跑跨平台检查" >> "$GITHUB_OUTPUT"
+          else
+            echo "full=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -60,12 +83,35 @@ jobs:
       # 引擎二进制的第三方许可汇总（THIRD_PARTY_NOTICES）须与 Cargo.lock 和各包的许可证文件一致。
       - name: 第三方许可声明与依赖一致
         run: node tools/third_party_notices.mjs --check
+      - name: CI 分流脚本单测
+        run: node --test tools/ci_offload.test.mjs
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
       - run: cargo test
       - name: 覆盖守卫 CLI 自检
         run: cargo run -q -p fl_conformance -- coverage conformance
       - name: ratchet 守卫（引擎接入前用基线自检格式）
         run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
+
+  # 脚本引擎选型基准是独立 workspace（自带 Cargo.lock），根目录的 fmt / clippy / test 覆盖不到。
+  # 它直接读入 fl_script 的垫片并为 Boa 自建原生桥，fl_script 改桥或垫片后容易漂移，
+  # 所以这里跑格式、lint 和一次两引擎的 jQuery 端到端冒烟（debug，不跑耗时的计时轮）。
+  script-engine-bench:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/script-engine-bench
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/script-engine-bench -> target
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
 
   windows-painter:
     runs-on: windows-latest
@@ -88,6 +134,8 @@ jobs:
   # WebKit 参考端：编译 WKWebView 宿主，跑虚拟时钟真浏览器测试的 WebKit 部分。
   # runner 的系统 WebKit 与维护者的 Mac 版本不同，结论以真机为准；这里守住宿主能编译、守卫与时钟在 WebKit 上成立。
   webkit-host:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,20 +166,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # local：维护者 fork 上 push 时可改用本机自托管 runner 的系统标签（Windows / Linux），见下面的 runs-on。
         include:
-          - { name: linux-x86_64, os: ubuntu-latest, target: '', features: '' }
-          - { name: linux-i686, os: ubuntu-latest, target: i686-unknown-linux-gnu, features: '' }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: '', features: '' }
-          - { name: windows-x86_64, os: windows-latest, target: '', features: '' }
-          - { name: windows-i686, os: windows-latest, target: i686-pc-windows-msvc, features: '' }
-          - { name: windows-x86_64-skia, os: windows-latest, target: '', features: fl_engine/windows-skia }
-          - { name: macos-arm64, os: macos-latest, target: '', features: '' }
-    runs-on: ${{ matrix.os }}
+          - { name: linux-x86_64, os: ubuntu-latest, local: Linux, target: '', features: '' }
+          - { name: linux-i686, os: ubuntu-latest, local: Linux, target: i686-unknown-linux-gnu, features: '' }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, local: '', target: '', features: '' }
+          - { name: windows-x86_64, os: windows-latest, local: Windows, target: '', features: '' }
+          - { name: windows-i686, os: windows-latest, local: Windows, target: i686-pc-windows-msvc, features: '' }
+          - { name: windows-x86_64-skia, os: windows-latest, local: Windows, target: '', features: fl_engine/windows-skia }
+          - { name: macos-arm64, os: macos-latest, local: '', target: '', features: '' }
+    # 只在 W1ght fork 的 push、且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管 runner（标签 fl-local）；
+    # runner 不在线、job 一直排队时把变量改掉即回到 GitHub 托管 runner。pull_request 事件一律不用自托管。
+    runs-on: ${{ (matrix.local != '' && github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') && fromJSON(format('["self-hosted","{0}","X64","fl-local"]', matrix.local)) || matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
+      FL_LOCAL: ${{ matrix.local != '' && github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true' }}
       TARGET_ARGS: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
       FEATURE_ARGS: ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
       BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
@@ -140,16 +192,31 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      # 自托管：checkout 每次清掉工作区里未跟踪的文件，target 放到工作区之外按矩阵名持久保留，不用 rust-cache。
+      - name: 自托管 runner 的持久 target 目录
+        if: env.FL_LOCAL == 'true'
+        env:
+          NAME: ${{ matrix.name }}
+          TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          dir=$(node -e 'console.log(require("node:path").resolve(process.argv[1], "..", "fl-target", process.argv[2]))' "$RUNNER_WORKSPACE" "$NAME")
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+          echo "BIN_DIR=$dir/${TRIPLE:+$TRIPLE/}release" >> "$GITHUB_ENV"
+          echo "target 目录：$dir"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: env.FL_LOCAL != 'true'
         with:
           key: ${{ matrix.name }}
       - name: 32 位 Linux 的 C 工具链
         if: matrix.target == 'i686-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+        run: |
+          # 自托管机器上通常已预装，避免每次都要 sudo。
+          if dpkg -s gcc-multilib >/dev/null 2>&1; then echo "gcc-multilib 已安装"; else sudo apt-get update && sudo apt-get install -y gcc-multilib; fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: conformance/fonts/files
@@ -307,12 +374,19 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           ENGINE: ${{ needs.changes.outputs.engine }}
+          FULL: ${{ needs.changes.outputs.full }}
+          REASON: ${{ needs.changes.outputs.reason }}
           DESKTOP: ${{ needs.determinism.result }}
           ANDROID: ${{ needs.determinism-android.result }}
         run: |
           if [ "$CHANGES" != success ]; then
             echo "changes job 没有成功（$CHANGES），无法判断是否需要比较" >&2
             exit 1
+          fi
+          if [ "$FULL" != true ]; then
+            echo "::notice::跨平台确定性矩阵未在本次运行中执行：$REASON"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if [ "$ENGINE" != true ]; then
             echo "::notice::本 PR 没有改动引擎相关路径，跨平台确定性矩阵已跳过"
@@ -453,8 +527,9 @@ jobs:
           node --check conformance/reference/matrix_inject.mjs
           node --check conformance/reference/common.mjs
           node --check conformance/reference/steps.mjs
+          node --check conformance/reference/proc.mjs
           node --check conformance/reference/script_clock.mjs
-          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/script_clock.test.mjs
+          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/proc.test.mjs conformance/reference/script_clock.test.mjs
           node --test conformance/reference/batch.test.mjs
           for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/fushi/classify.test.mjs
