@@ -24,6 +24,8 @@ mod counters;
 mod effects;
 #[path = "gradient.rs"]
 pub(crate) mod gradient;
+#[path = "image_style.rs"]
+pub(crate) mod image_style;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
 #[path = "media.rs"]
@@ -401,7 +403,6 @@ pub struct ComputedStyle {
     pub inset: [Option<LengthPercentage>; 4],
     pub table: TableStyle,
     pub box_sizing: BoxSizing,
-    pub(crate) object_fit_contain: bool,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
     pub(crate) marker_string: Option<String>,
@@ -452,6 +453,8 @@ pub struct ComputedStyle {
     pub(crate) button: Option<button::Button>,
     pub background_color: [u8; 4],
     pub(crate) gradient: Option<gradient::Gradient>,
+    /// object-fit / object-position / image-rendering / aspect-ratio、url 背景层与 border-image。
+    pub(crate) image: image_style::ImageStyle,
     pub(crate) decoration: decoration::Decoration,
     pub text_underline: bool,
     pub text_overline: bool,
@@ -519,7 +522,6 @@ impl ComputedStyle {
             inset: [const { None }; 4],
             table: TableStyle::default(),
             box_sizing: BoxSizing::ContentBox,
-            object_fit_contain: false,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
             marker_string: None,
@@ -568,6 +570,7 @@ impl ComputedStyle {
             button: None,
             background_color: [0, 0, 0, 0],
             gradient: None,
+            image: image_style::ImageStyle::default(),
             background_paint: CascadedColor::Absolute([0; 4]),
             text_fill: CascadedColor::Current,
             border_paint: [CascadedColor::Current; 4],
@@ -635,7 +638,6 @@ impl ComputedStyle {
             inset: [const { None }; 4],
             table: parent.table.inherited(),
             box_sizing: BoxSizing::ContentBox,
-            object_fit_contain: false,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
             marker_string: parent.marker_string.clone(),
@@ -684,6 +686,7 @@ impl ComputedStyle {
             button: None,
             background_color: [0, 0, 0, 0],
             gradient: None,
+            image: image_style::ImageStyle::inherit(&parent.image),
             background_paint: CascadedColor::Absolute([0; 4]),
             text_fill: parent.text_fill,
             border_paint: [CascadedColor::Current; 4],
@@ -1126,7 +1129,7 @@ impl StyleEngine {
 
         // HTML §15.4.3：img / svg / iframe 的 width、height 属性映射为 CSS 尺寸提示；
         // canvas 的同名属性是位图固有尺寸，在 images.rs 里读取。
-        if matches!(dom.tag_name(id), Some("img" | "svg" | "iframe")) {
+        if matches!(dom.tag_name(id), Some("img" | "svg" | "iframe" | "video")) {
             for (name, dimension) in [("width", &mut style.width), ("height", &mut style.height)] {
                 if let Some(value) = dom.attr(id, name).and_then(crate::images::hint) {
                     *dimension = value;
@@ -1640,6 +1643,7 @@ ruby, table { text-indent: 0; }
 ruby { display: ruby; }
 ruby > rt { display: ruby-text; font-size: 50%; }
 iframe { border: 2px inset; }
+video { object-fit: contain; }
 "#;
 
 fn block_start_idx(wm: WritingMode) -> usize {
@@ -1694,7 +1698,9 @@ fn apply_declaration(
     ctx: LengthContext,
 ) -> bool {
     let val = value.trim();
-    table_style::apply(style, parent, key, val, ctx)
+    // 图片属性先于 display 类：object-fit 的完整取值在这里解析。
+    image_style::apply(style, parent, key, val, ctx)
+        || table_style::apply(style, parent, key, val, ctx)
         || apply_display_declaration(style, parent, key, val)
         || apply_writing_and_font_declaration(style, parent, key, val, ctx)
         || apply_text_declaration(style, parent, key, val, ctx)
@@ -1772,14 +1778,6 @@ fn apply_display_declaration(
                 val.to_ascii_lowercase().as_str(),
                 "grid" | "inline-grid" | "block grid" | "inline grid"
             );
-        }
-        "object-fit" => {
-            style.object_fit_contain = match val.to_ascii_lowercase().as_str() {
-                "contain" => true,
-                "inherit" => parent.object_fit_contain,
-                "fill" | "initial" | "unset" => false,
-                _ => style.object_fit_contain,
-            };
         }
         "box-sizing" => {
             style.box_sizing = match val.to_ascii_lowercase().as_str() {

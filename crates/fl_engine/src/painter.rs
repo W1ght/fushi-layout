@@ -3,8 +3,8 @@ use crate::layers;
 use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
-    frame::{Clip, Command, Frame, SCHEMA},
-    images::Image,
+    frame::{Clip, Command, Frame, ACCEPTED_SCHEMAS},
+    images::{sampling, Image},
 };
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
@@ -115,7 +115,7 @@ fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
 }
 
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
-    if frame.schema != SCHEMA {
+    if !ACCEPTED_SCHEMAS.contains(&frame.schema.as_str()) {
         return Err("未知绘制协议".into());
     }
     let dpr = frame.dpr;
@@ -225,6 +225,41 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     );
                 }
             }
+            Command::ImageRect {
+                resource,
+                rect: r,
+                source,
+                interpolation,
+            } => {
+                let src = frame.images.get(*resource).ok_or("图片索引越界")?;
+                let image = Image::from_data_url(src)?;
+                let prepared = sampling::prepare(&image, dpr, *r, *source, None, *interpolation)?;
+                if let Some(p) = prepared {
+                    sampling::draw(&mut surface, &p.bitmap, p.source, p.dst, p.filter, None);
+                }
+            }
+            Command::ImagePattern {
+                resource,
+                area,
+                tile,
+                gap,
+                source,
+                interpolation,
+            } => {
+                let src = frame.images.get(*resource).ok_or("图片索引越界")?;
+                let image = Image::from_data_url(src)?;
+                let prepared = sampling::prepare(
+                    &image,
+                    dpr,
+                    *area,
+                    *source,
+                    Some((*tile, *gap)),
+                    *interpolation,
+                )?;
+                if let Some(p) = prepared {
+                    sampling::draw(&mut surface, &p.bitmap, p.source, p.dst, p.filter, p.tiling);
+                }
+            }
             Command::GlyphRun {
                 font,
                 font_size,
@@ -271,6 +306,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fl_engine::frame::SCHEMA;
 
     fn sample(commands: Vec<Command>) -> Pixmap {
         let frame = Frame {

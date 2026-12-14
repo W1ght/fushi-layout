@@ -11,6 +11,8 @@
 
 #[path = "decoration_paint.rs"]
 pub(crate) mod decoration_paint;
+#[path = "replaced_paint.rs"]
+mod replaced_paint;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -237,6 +239,8 @@ struct LayoutContext<'a> {
     // 标记相对内容盒行进起点的偏移与首行基线。外边距折叠或 flex 平移后仍相对同一盒。
     marker_edges: BTreeMap<NodeId, (f64, f64)>,
     vector_images: BTreeMap<NodeId, String>,
+    /// `img` 按 srcset / picture 选中的来源与 `video` 的 poster（按矩阵 DPR 选图）。
+    image_sources: BTreeMap<NodeId, crate::images::srcset::Selected>,
     rotated: BTreeMap<NodeId, crate::rotated_surface::Surface>,
     split_inlines: BTreeSet<NodeId>,
     /// `inline-block` 原子盒的外边距盒尺寸（行内排版前测得）。
@@ -504,6 +508,13 @@ pub(crate) fn layout_scene(
         paint_boxes: BTreeMap::new(),
         marker_edges: BTreeMap::new(),
         vector_images: BTreeMap::new(),
+        image_sources: crate::images::srcset::select_all(
+            dom,
+            crate::images::srcset::Env {
+                dpr: cfg.device_pixel_ratio,
+                viewport: [cfg.viewport_width, cfg.viewport_height],
+            },
+        ),
         rotated: BTreeMap::new(),
         split_inlines: BTreeSet::new(),
         atomic_boxes: BTreeMap::new(),
@@ -1013,7 +1024,10 @@ impl<'a> LayoutContext<'a> {
             self.resolve_length_raw(style.height, cb_h)
                 .map(|h| Self::to_content_size(h, vp, style.box_sizing))
         });
-        let natural = crate::images::Intrinsic::of(self.dom, id);
+        // aspect-ratio 先作用于自然比例（CSS Sizing 4 §5.1），再进入默认尺寸算法。
+        let natural =
+            crate::images::Intrinsic::of_selected(self.dom, id, self.image_sources.get(&id))
+                .with_aspect_ratio(style.image.aspect.ratio, style.image.aspect.auto);
         let available = (containing - hp - style.margin[1] - style.margin[3]).max(0.);
         let (w, h) = natural.resolve(width, height, available);
         let clamp_w = |v| self.clamp_content_width(v, style, containing, hp);
@@ -1430,7 +1444,29 @@ impl<'a> LayoutContext<'a> {
 
         self.container_inline_width = saved_container_w;
 
-        let raw_content_h = explicit_height.unwrap_or(flow.content_height);
+        // aspect-ratio（CSS Sizing 4 §5）：高度为 auto 时由宽度换算；min-height: auto 的
+        // 自动最小尺寸让可见溢出的内容继续撑高盒子。
+        let ratio_height = style.image.aspect.ratio.map(|r| {
+            let hp = bl + br + pl + pr;
+            let border_box = style.box_sizing == BoxSizing::BorderBox;
+            let w = if border_box { content_width + hp } else { content_width };
+            let h = w / r;
+            if border_box {
+                (h - vp).max(0.)
+            } else {
+                h
+            }
+        });
+        let ratio_height = ratio_height.map(|h| {
+            if scroll_container || has_min_h {
+                h
+            } else {
+                h.max(flow.content_height)
+            }
+        });
+        let raw_content_h = explicit_height
+            .or(ratio_height)
+            .unwrap_or(flow.content_height);
         let resolved_content_h = self.clamp_content_height(raw_content_h, &style, None, vp);
 
         // 本盒块轴结束侧：边框隔断；显式或受限高度在流内内容之后留下的内容区余量、
@@ -3894,10 +3930,24 @@ impl<'a> LayoutContext<'a> {
             }
         } else {
             crate::style::gradient::enqueue(scene, style, rect, radii, transformed);
+            // url / image-set 背景层画在底色与渐变之上、边框之下。
+            replaced_paint::paint_backgrounds(
+                scene,
+                style,
+                rect,
+                radii,
+                transformed,
+                [self.viewport_width, self.viewport_height],
+            );
         }
         crate::style::shadow::enqueue(scene, style, rect, true);
         let [t, r, b, l] = scaled_widths;
+        // border-image 加载成功时取代普通边框（CSS Backgrounds 3 §6）。
+        let border_image = !native_button
+            && style.image.border_image.source.is_some()
+            && replaced_paint::paint_border_image(scene, style, rect, transformed);
         if !native_button
+            && !border_image
             && style.border_width.iter().any(|&w| w > 0.)
             && (transformed || !self.cell_uses_table_grid(id))
         {
@@ -4125,53 +4175,35 @@ impl<'a> LayoutContext<'a> {
                 clipped = true;
             }
             self.paint_marker(id, rect, scene);
-            let image = match self.dom.tag_name(id) {
-                Some("img") => self.dom.attr(id, "src").filter(|v| {
-                    v.get(..11)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("data:image/"))
-                }),
+            let tag = self.dom.tag_name(id);
+            if matches!(tag, Some("img" | "video")) {
+                // 替换元素的图片内容：object-fit / object-position 与 Blink 的源矩形收缩。
+                if let Some(sel) = self.image_sources.get(&id) {
+                    let content = crate::inline_svg::content_box(rect, style);
+                    let natural =
+                        crate::images::Intrinsic::of_selected(self.dom, id, Some(sel));
+                    replaced_paint::paint_replaced_image(
+                        scene,
+                        &sel.url,
+                        content,
+                        &natural,
+                        &style.image,
+                        transformed,
+                    );
+                }
+            }
+            let image = match tag {
                 Some("svg") => self.vector_images.get(&id).map(String::as_str),
                 _ => None,
             };
             if let Some(src) = image {
                 let mut dst = crate::inline_svg::content_box(rect, style);
-                // CSS Images 3：contain 只约束图像内容，保留 img 元素的布局盒。
-                // 默认 object-position 为 50% 50%，居中后再对齐像素边界。
-                if style.object_fit_contain && self.dom.tag_name(id) == Some("img") {
-                    if let Some(ratio) = crate::images::Intrinsic::of(self.dom, id).ratio {
-                        let width = dst.width.min(dst.height * ratio);
-                        let height = dst.height.min(dst.width / ratio);
-                        dst.x += (dst.width - width) / 2.;
-                        dst.y += (dst.height - height) / 2.;
-                        dst.width = width;
-                        dst.height = height;
-                    }
-                }
-                let mut adapted = None;
                 if !transformed {
-                    if self.dom.tag_name(id) == Some("svg") {
-                        // 内联矢量容器仅对齐原点，保留 viewBox 的浮点比例。
-                        dst.x = (dst.x + 0.5).floor();
-                        dst.y = (dst.y + 0.5).floor();
-                    } else {
-                        // 替换元素先在 CSS 像素网格上对齐内容区两条边，再处理 DPR。
-                        // 生成标记和装饰线的矢量资源不经过替换元素的布局。
-                        let logical = [dst.width, dst.height];
-                        dst = crate::frame::snapped(dst, 1.);
-                        adapted =
-                            crate::images::replaced_svg(src, logical, [dst.width, dst.height]);
-                    }
+                    // 内联矢量容器仅对齐原点，保留 viewBox 的浮点比例。
+                    dst.x = (dst.x + 0.5).floor();
+                    dst.y = (dst.y + 0.5).floor();
                 }
-                let image = adapted.as_deref().unwrap_or(src);
-                if self.dom.tag_name(id) == Some("img")
-                    && image
-                        .get(..18)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("data:image/svg+xml"))
-                {
-                    scene.replaced_svg(image, dst);
-                } else {
-                    scene.image(image, dst);
-                }
+                scene.image(src, dst);
             }
         }
         let mut layers = Vec::new();

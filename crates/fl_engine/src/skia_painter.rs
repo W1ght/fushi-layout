@@ -5,7 +5,7 @@ use fl_engine::{
     display_list::PositionedGlyph,
     fonts::FontRegistry,
     fragments::Rect as Bounds,
-    frame::{Command, Frame, Linear, Radii, SCHEMA},
+    frame::{Command, Frame, Linear, Radii, ACCEPTED_SCHEMAS},
     images::Image,
     style::inset_radii,
 };
@@ -207,6 +207,8 @@ fn draw_box(
 
 #[path = "skia_svg.rs"]
 mod skia_svg;
+#[path = "skia_image.rs"]
+mod skia_image;
 
 fn draw_image(
     canvas: &Canvas,
@@ -388,7 +390,7 @@ fn draw_glyphs(
 }
 
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
-    if frame.schema != SCHEMA {
+    if !ACCEPTED_SCHEMAS.contains(&frame.schema.as_str()) {
         return Err("未知绘制协议".into());
     }
     let dpr = frame.dpr;
@@ -577,6 +579,36 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 frame.images.get(*resource).ok_or("图片索引越界")?,
                 &mut patterns,
             )?,
+            Command::ImageRect {
+                resource,
+                rect,
+                source,
+                interpolation,
+            } => skia_image::draw_rect(
+                canvas,
+                dpr,
+                frame.images.get(*resource).ok_or("图片索引越界")?,
+                *rect,
+                *source,
+                *interpolation,
+            )?,
+            Command::ImagePattern {
+                resource,
+                area,
+                tile,
+                gap,
+                source,
+                interpolation,
+            } => skia_image::draw_pattern(
+                canvas,
+                dpr,
+                frame.images.get(*resource).ok_or("图片索引越界")?,
+                *area,
+                *tile,
+                *gap,
+                *source,
+                *interpolation,
+            )?,
             Command::GlyphRun {
                 font,
                 font_size,
@@ -622,7 +654,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fl_engine::frame::Clip;
+    use fl_engine::frame::{Clip, SCHEMA};
     use fl_engine::{dom::DomTree, pipeline, style::MatrixInjection, RenderOptions};
     use std::path::Path;
 

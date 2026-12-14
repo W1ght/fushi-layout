@@ -1,4 +1,6 @@
-//! fl-display/1：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
+//! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
+//! 第 2 版只做加法：新增按源矩形与插值质量绘制的 `image_rect` 和平铺的 `image_pattern`，
+//! 第 1 版的帧仍可原样绘制（见 [`ACCEPTED_SCHEMAS`]）。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -23,7 +25,28 @@ pub(crate) mod tiles;
 #[path = "windows_marks.rs"]
 mod windows_marks;
 
-pub const SCHEMA: &str = "fl-display/1";
+pub const SCHEMA: &str = "fl-display/2";
+/// 绘制端接受的协议版本。第 2 版只新增命令，第 1 版的帧语义不变。
+pub const ACCEPTED_SCHEMAS: [&str; 2] = ["fl-display/1", SCHEMA];
+
+/// 图片插值质量，对应 `image-rendering` 的计算值与 Blink `InterpolationQuality`：
+/// `auto` 在桌面平台为 kInterpolationHigh（Android 为 Low），`-webkit-optimize-contrast`
+/// 为 Low，`pixelated` 为 None。绘制端再按 cc 的解码缓存规则换算为实际采样方式，
+/// 见 `images::sampling::plan`。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Interpolation {
+    #[default]
+    Default,
+    Low,
+    None,
+}
+
+impl Interpolation {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
@@ -79,6 +102,29 @@ pub enum Command {
         resource: usize,
         rect: Rect,
     },
+    /// fl-display/2：把图片的 `source` 部分（图片自然坐标，缺省为整幅）绘制到 `rect`。
+    /// 对应 Skia `drawImageRect` 的快速源矩形约束：不做抗锯齿，像素中心落在 `rect` 内才绘制。
+    ImageRect {
+        resource: usize,
+        rect: Rect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Interpolation::is_default")]
+        interpolation: Interpolation,
+    },
+    /// fl-display/2：以 `tile` 为一个图块（位置决定平铺相位）在两个方向重复，图块之间
+    /// 留出 `gap`，结果裁剪到 `area`。`source` 先从图片中截出子图，再整块平铺。
+    ImagePattern {
+        resource: usize,
+        area: Rect,
+        tile: Rect,
+        #[serde(default, skip_serializing_if = "is_zero_gap")]
+        gap: [f64; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Interpolation::is_default")]
+        interpolation: Interpolation,
+    },
     // 每个字形的原点已在视口坐标系中；线性变换只作用于相对原点的字形轮廓。
     GlyphRun {
         font: usize,
@@ -88,6 +134,10 @@ pub enum Command {
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
     },
+}
+
+fn is_zero_gap(gap: &[f64; 2]) -> bool {
+    *gap == [0.; 2]
 }
 
 type RasterResult = Result<Option<(Rect, tiny_skia::Pixmap)>, String>;
@@ -149,6 +199,11 @@ impl Scene {
     #[cfg(all(windows, feature = "windows-skia"))]
     pub fn can_composite_scroll(&self, opaque: bool) -> bool {
         opaque || self.dpr >= 1.5
+    }
+
+    /// 本帧的设备像素比，供按 DPR 选图与设备像素对齐使用。
+    pub(crate) fn dpr(&self) -> f64 {
+        self.dpr
     }
 
     pub fn new(dpr: f64, mode: RasterMode) -> Self {
@@ -477,15 +532,65 @@ impl Scene {
     }
 
     pub fn image(&mut self, src: &str, rect: Rect) {
-        let resource = self
-            .images
+        let resource = self.resource(src);
+        self.commands.push(Command::Image { resource, rect });
+    }
+
+    /// 相同内容复用同一资源编号。
+    pub(crate) fn resource(&mut self, src: &str) -> usize {
+        self.images
             .iter()
             .position(|s| s == src)
             .unwrap_or_else(|| {
                 self.images.push(src.to_owned());
                 self.images.len() - 1
-            });
-        self.commands.push(Command::Image { resource, rect });
+            })
+    }
+
+    /// drawImageRect：按源矩形和插值质量绘制，见 [`Command::ImageRect`]。
+    pub(crate) fn image_rect(
+        &mut self,
+        src: &str,
+        rect: Rect,
+        source: Option<Rect>,
+        interpolation: Interpolation,
+    ) {
+        if !(rect.width > 0. && rect.height > 0.) {
+            return;
+        }
+        let resource = self.resource(src);
+        self.commands.push(Command::ImageRect {
+            resource,
+            rect,
+            source,
+            interpolation,
+        });
+    }
+
+    /// 平铺图片，见 [`Command::ImagePattern`]。
+    pub(crate) fn image_pattern(
+        &mut self,
+        src: &str,
+        area: Rect,
+        tile: Rect,
+        gap: [f64; 2],
+        source: Option<Rect>,
+        interpolation: Interpolation,
+    ) {
+        if !(area.width > 0. && area.height > 0. && tile.width > 0. && tile.height > 0.)
+            || gap.iter().any(|g| !g.is_finite() || *g < 0.)
+        {
+            return;
+        }
+        let resource = self.resource(src);
+        self.commands.push(Command::ImagePattern {
+            resource,
+            area,
+            tile,
+            gap,
+            source,
+            interpolation,
+        });
     }
     pub fn text(&mut self, runs: &mut PaintRuns, id: NodeId) {
         let Some(indices) = runs.indices.remove(&id) else {

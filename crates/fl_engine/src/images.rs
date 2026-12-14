@@ -1,4 +1,13 @@
 //! 从内嵌图片计算固有尺寸和绘制。不提供网络或本地文件解析器。
+//! 位图按文件签名识别（PNG / GIF / JPEG），解码见 [`decode`]；缩放采样见 [`sampling`]；
+//! `srcset` / `sizes` / `<picture>` 的选图见 [`srcset`]。
+
+#[path = "image_decode.rs"]
+mod decode;
+#[path = "image_sampling.rs"]
+pub mod sampling;
+#[path = "srcset.rs"]
+pub(crate) mod srcset;
 
 use crate::data_url::{parse_data_url, DataUrl};
 use crate::dom::{DomTree, NodeId};
@@ -35,6 +44,74 @@ fn png_size(bytes: &[u8]) -> Result<(u32, u32), String> {
     let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
     check_size(w, h)?;
     Ok((w, h))
+}
+
+/// 位图像素尺寸。按签名识别格式，与 MIME 无关（Chromium 同样嗅探内容）。
+fn bitmap_size(bytes: &[u8]) -> Result<Option<(u32, u32)>, String> {
+    let Some(kind) = decode::sniff(bytes) else {
+        return Ok(None);
+    };
+    let (w, h) = if kind == decode::Kind::Png {
+        png_size(bytes)?
+    } else {
+        decode::size(kind, bytes)?
+    };
+    check_size(w, h)?;
+    Ok(Some((w, h)))
+}
+
+/// 媒体类型是否可能是 SVG（只有 SVG 按 MIME 判断，位图按签名）。
+fn is_svg_type(media_type: &str) -> bool {
+    media_type == "image/svg+xml"
+}
+
+/// `<source type>` 与 `image-set(type())` 可接受的类型：只列出本解码器支持的格式。
+pub(crate) fn supported_type(media_type: &str) -> bool {
+    matches!(
+        media_type.trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/apng" | "image/gif" | "image/jpeg" | "image/jpg" | "image/pjpeg"
+            | "image/svg+xml"
+    )
+}
+
+/// 背景、边框图片等需要确定尺寸的 SVG：把根元素的 width / height 改写为具体对象尺寸
+/// （CSS Images 3 §5.2 concrete object size），绘制端据此得到自然尺寸。位图原样返回。
+pub(crate) fn sized_svg(src: &str, size: [f64; 2]) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let url = data(src).ok()?;
+    if !is_svg_type(&url.media_type) {
+        return Some(src.to_owned());
+    }
+    if size.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return None;
+    }
+    let text = url.decode_text();
+    let doc = svg_document(&text).ok()?;
+    let root = doc.root_element();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut insert = String::new();
+    for (name, value) in [("width", size[0]), ("height", size[1])] {
+        match root.attributes().find(|a| a.namespace().is_none() && a.name() == name) {
+            Some(a) => edits.push((a.range_value(), value.to_string())),
+            None => insert.push_str(&format!(" {name}=\"{value}\"")),
+        }
+    }
+    // 根标签名之后插入缺少的属性。
+    let open = root.range().start + 1;
+    let tag_end = open
+        + text[open..].find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')?;
+    if !insert.is_empty() {
+        edits.push((tag_end..tag_end, insert));
+    }
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    let mut out = text.clone();
+    for (range, value) in edits {
+        out.replace_range(range, &value);
+    }
+    if out.len() > MAX_BYTES {
+        return None;
+    }
+    Some(format!("data:image/svg+xml;base64,{}", STANDARD.encode(out)))
 }
 
 fn svg_document(text: &str) -> Result<roxmltree::Document<'_>, String> {
@@ -173,6 +250,7 @@ pub struct Image(Source);
 
 enum Source {
     Svg(String),
+    /// 已解码的位图（PNG / GIF 首帧 / JPEG），预乘 RGBA。
     Png(Pixmap),
 }
 
@@ -217,19 +295,64 @@ fn identify_primitives(text: &str, doc: &roxmltree::Document<'_>) -> Option<Stri
 impl Image {
     pub fn from_data_url(src: &str) -> Result<Self, String> {
         let url = data(src)?;
-        let source = match url.media_type.as_str() {
-            "image/png" => {
-                png_size(&url.bytes)?;
-                Source::Png(Pixmap::decode_png(&url.bytes).map_err(|e| e.to_string())?)
-            }
-            "image/svg+xml" => {
-                let text = url.decode_text();
-                svg_document(&text)?;
-                Source::Svg(text)
-            }
-            _ => return Err("仅支持内嵌 PNG 与 SVG 图片".into()),
+        let source = if let Some(kind) = decode::sniff(&url.bytes) {
+            bitmap_size(&url.bytes)?;
+            Source::Png(decode::decode(kind, &url.bytes)?)
+        } else if is_svg_type(&url.media_type) {
+            let text = url.decode_text();
+            svg_document(&text)?;
+            Source::Svg(text)
+        } else {
+            return Err("仅支持内嵌 PNG、GIF、JPEG 与 SVG 图片".into());
         };
         Ok(Self(source))
+    }
+
+    /// 已解码的位图；SVG 返回 None。
+    pub fn bitmap(&self) -> Option<&Pixmap> {
+        match &self.0 {
+            Source::Png(bitmap) => Some(bitmap),
+            Source::Svg(_) => None,
+        }
+    }
+
+    /// 自然尺寸：位图为像素数；SVG 取根元素的 width / height，缺失时依次用 viewBox
+    /// 与默认对象尺寸 300×150。引擎会在需要时先用 [`sized_svg`] 写入具体尺寸。
+    pub fn natural_size(&self) -> [f64; 2] {
+        match &self.0 {
+            Source::Png(bitmap) => [f64::from(bitmap.width()), f64::from(bitmap.height())],
+            Source::Svg(text) => {
+                let Ok(doc) = svg_document(text) else {
+                    return [300., 150.];
+                };
+                let root = doc.root_element();
+                let w = root.attribute("width").and_then(dimension).filter(|v| *v > 0.);
+                let h = root.attribute("height").and_then(dimension).filter(|v| *v > 0.);
+                let vb = root.attribute("viewBox").and_then(view_box);
+                match (w, h, vb) {
+                    (Some(w), Some(h), _) => [w, h],
+                    (Some(w), None, Some([_, _, vw, vh])) => [w, w * vh / vw],
+                    (None, Some(h), Some([_, _, vw, vh])) => [h * vw / vh, h],
+                    (None, None, Some([_, _, vw, vh])) => [vw, vh],
+                    (w, h, None) => [w.unwrap_or(300.), h.unwrap_or(150.)],
+                }
+            }
+        }
+    }
+
+    /// 采样用的位图与它相对自然尺寸的倍率。位图原样返回（倍率 1）；SVG 按 `scale`
+    /// 倍自然尺寸栅格化，使后续采样接近 1:1。
+    pub fn pixels(&self, scale: f64) -> Result<(std::borrow::Cow<'_, Pixmap>, [f64; 2]), String> {
+        match &self.0 {
+            Source::Png(bitmap) => Ok((std::borrow::Cow::Borrowed(bitmap), [1., 1.])),
+            Source::Svg(_) => {
+                let [w, h] = self.natural_size();
+                let pw = (w * scale).round().max(1.);
+                let ph = (h * scale).round().max(1.);
+                let raster = self.rasterize(pw as u32, ph as u32)?;
+                Ok((std::borrow::Cow::Owned(raster), [pw / w, ph / h]))
+            }
+        }
     }
 
     /// 原尺寸 PNG 保留已解码的预乘通道；SVG 与缩放图片仍走栅格化。
@@ -352,8 +475,9 @@ impl Image {
 /// 按替换元素排版的 HTML 元素（HTML §15.4 Replaced elements）：内容不参与 CSS 流排版，
 /// 尺寸来自固有尺寸，或 CSS Images 3 §4.3 的默认对象尺寸 300×150。
 /// `<iframe>` 是嵌入内容（HTML §4.8.5），Chromium 的 LayoutIFrame 同样是 LayoutReplaced。
+/// `<video>` 同样是替换元素（HTML §4.8.9），没有视频帧时显示 poster，否则为默认对象尺寸。
 pub(crate) fn is_replaced(tag: Option<&str>) -> bool {
-    matches!(tag, Some("svg" | "img" | "canvas" | "iframe"))
+    matches!(tag, Some("svg" | "img" | "canvas" | "iframe" | "video"))
 }
 
 /// HTML 按非负整数算法读取前导数字，忽略数字之后的单位等字符。
@@ -504,11 +628,10 @@ impl Intrinsic {
 
     fn from_data(src: &str) -> Result<Self, String> {
         let url = data(src)?;
+        if let Some((w, h)) = bitmap_size(&url.bytes)? {
+            return Ok(Self::new(Some(f64::from(w)), Some(f64::from(h)), None));
+        }
         match url.media_type.as_str() {
-            "image/png" => {
-                let (w, h) = png_size(&url.bytes)?;
-                Ok(Self::new(Some(f64::from(w)), Some(f64::from(h)), None))
-            }
             "image/svg+xml" => {
                 let text = url.decode_text();
                 let doc = svg_document(&text)?;
@@ -523,12 +646,65 @@ impl Intrinsic {
         }
     }
 
+    /// 背景与边框图片的自然尺寸。无法解析时返回 None（按未加载的图片处理）。
+    pub(crate) fn of_url(src: &str) -> Option<Self> {
+        Self::from_data(src).ok()
+    }
+
+    /// 自然宽高（CSS px），缺失为 None。
+    pub(crate) fn size(&self) -> [Option<f64>; 2] {
+        [self.width, self.height]
+    }
+
+    /// `aspect-ratio`（CSS Sizing 4 §5.1）：`auto && <ratio>` 只在没有自然比例时使用给定比例，
+    /// 单独的 `<ratio>` 总是取代自然比例；自然宽高仍用于双 auto 的默认尺寸。
+    pub(crate) fn with_aspect_ratio(mut self, ratio: Option<f64>, auto: bool) -> Self {
+        if let Some(r) = ratio.filter(|r| r.is_finite() && *r > 0.) {
+            if !auto || self.ratio.is_none() {
+                self.ratio = Some(r);
+            }
+        }
+        self
+    }
+
+    /// 选图结果的密度换算：自然尺寸 = 像素尺寸 ÷ 密度（HTML §4.8.4.3.5 current pixel density）。
+    fn scaled(mut self, density: f64) -> Self {
+        if density.is_finite() && density > 0. {
+            self.width = self.width.map(|w| w / density);
+            self.height = self.height.map(|h| h / density);
+        }
+        self
+    }
+
+    /// 带选图结果的固有尺寸：`img` 用 srcset / picture 选中的来源，`video` 用 poster。
+    pub(crate) fn of_selected(
+        dom: &DomTree,
+        id: NodeId,
+        selected: Option<&srcset::Selected>,
+    ) -> Self {
+        match (dom.tag_name(id), selected) {
+            (Some("img"), Some(sel)) => Self::from_data(&sel.url)
+                .map(|i| i.scaled(sel.density))
+                .unwrap_or_else(|_| Self::new(Some(0.), Some(0.), None)),
+            (Some("video"), Some(sel)) => Self::from_data(&sel.url)
+                .map(|i| i.scaled(sel.density))
+                .unwrap_or_else(|_| Self::new(Some(300.), Some(150.), None)),
+            _ => Self::of(dom, id),
+        }
+    }
+
     pub fn of(dom: &DomTree, id: NodeId) -> Self {
         match dom.tag_name(id) {
             Some("img") => dom
                 .attr(id, "src")
                 .and_then(|src| Self::from_data(src).ok())
                 .unwrap_or_else(|| Self::new(Some(0.), Some(0.), None)),
+            // LayoutVideo::CalculateIntrinsicSize：没有视频帧时用已加载的 poster 尺寸，
+            // 否则为默认 300×150（带 2:1 比例）。
+            Some("video") => dom
+                .attr(id, "poster")
+                .and_then(|src| Self::from_data(src).ok())
+                .unwrap_or_else(|| Self::new(Some(300.), Some(150.), None)),
             Some("canvas") => {
                 let attr = |name, default| {
                     Some(
