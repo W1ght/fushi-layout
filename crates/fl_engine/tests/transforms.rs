@@ -105,3 +105,102 @@ fn hit_testing_follows_the_rotated_shape() {
     // 包围盒的左上角在菱形之外，落到下面的 body / html。
     assert_ne!(map.hit_test(1., 1.), Some(square));
 }
+
+/// 帧里各 `push_transform` 分组的 `layer` 标记，按命令顺序。
+fn group_layers(css: &str, body: &str) -> Vec<bool> {
+    use fl_engine::{
+        dom::DomTree,
+        frame::Command,
+        pipeline::{render_frame, Axes},
+    };
+    let html = format!(
+        r#"<!DOCTYPE html><html lang="en"><style>
+        body {{margin:0}} div {{width:100px; height:40px; background:#2a6}}
+        {css}</style><body>{body}</body>"#
+    );
+    let opts = RenderOptions {
+        case_id: "transform-layers".into(),
+        viewport_width: 360.0,
+        viewport_height: 640.0,
+        device_pixel_ratio: 1.0,
+        font_size_px: 16.0,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let (_, _, frame) = render_frame(
+        DomTree::parse(&html),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &opts,
+        &Axes::default(),
+    )
+    .unwrap();
+    frame
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            Command::PushTransform { layer, .. } => Some(*layer),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn two_dimensional_transforms_paint_in_place_without_a_layer() {
+    // 2D 旋转、斜切、独立属性与 opacity 都不是 Blink 的直接合成原因。
+    for css in [
+        ".t{transform:rotate(17deg)}",
+        ".t{transform:skewX(20deg) matrix(1, .2, 0, 1, 3, 4)}",
+        ".t{rotate:30deg; scale:1.5}",
+        ".t{transform:rotate(10deg); opacity:.5}",
+        ".t{transform:perspective(200px) rotate(10deg)}",
+    ] {
+        assert_eq!(
+            group_layers(css, r#"<div class="t"></div>"#),
+            [false],
+            "{css}"
+        );
+    }
+}
+
+#[test]
+fn three_dimensional_functions_and_scenes_get_composited_layers() {
+    // k3DTransform / k3DRotate / k3DTranslate。
+    for css in [
+        ".t{transform:rotateX(40deg)}",
+        ".t{transform:translateZ(5px) rotate(10deg)}",
+        ".t{rotate:1 0 0 30deg}",
+        ".t{translate:0 0 4px; rotate:10deg}",
+    ] {
+        assert_eq!(
+            group_layers(css, r#"<div class="t"></div>"#),
+            [true],
+            "{css}"
+        );
+    }
+    // kTransform3DSceneLeaf：父元素 preserve-3d，自身不是。2D 旋转的父元素本身没有 3D 后代以外的原因，
+    // 但它有 3D 后代且 preserve-3d（kPreserve3DWith3DDescendants）。
+    assert_eq!(
+        group_layers(
+            ".p{transform:rotate(5deg); transform-style:preserve-3d} .c{transform:rotateY(30deg)}",
+            r#"<div class="p"><div class="c"></div></div>"#,
+        ),
+        [true, true]
+    );
+    // 父元素 flat：子元素的 3D 不向上传递，父元素仍按矢量绘制。
+    assert_eq!(
+        group_layers(
+            ".p{transform:rotate(5deg)} .c{transform:rotateY(30deg)}",
+            r#"<div class="p"><div class="c"></div></div>"#,
+        ),
+        [false, true]
+    );
+    // kPerspectiveWith3DDescendants：带 perspective 的旋转容器。
+    assert_eq!(
+        group_layers(
+            ".p{transform:rotate(5deg); perspective:300px} .c{transform:rotateX(20deg)}",
+            r#"<div class="p"><div class="c"></div></div>"#,
+        ),
+        [true, true]
+    );
+}

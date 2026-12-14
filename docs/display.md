@@ -21,7 +21,7 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 |---|---|
 | `push` | 新透明图层，可带裁剪矩形、圆角与整体透明度。嵌套图层按后进先出合并。 |
 | `pop` | 对当前层的整体结果应用裁剪与透明度，再覆盖到父层；结束 `push_transform` 分组时恢复进入分组前的坐标系。 |
-| `push_transform` | fl-display/2 新增。变换分组，`matrix` 为 3×3 射影矩阵（行主序，作用于 CSS px 列向量 `(x, y, 1)`，结果点为 `(X/W, Y/W)`）。分组内全部命令（含 `push` 的裁剪矩形）使用分组的局部坐标；嵌套分组的矩阵依次相乘。末行为 `(0, 0, 1)` 时是 2D 仿射，与裁剪的仿射 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`；3D 变换已按 Blink 的展平规则投影到 z = 0 平面，带透视时末行非零。分组本身不建立透明图层，用 `pop` 结束。 |
+| `push_transform` | fl-display/2 新增。变换分组，`matrix` 为 3×3 射影矩阵（行主序，作用于 CSS px 列向量 `(x, y, 1)`，结果点为 `(X/W, Y/W)`）。分组内全部命令（含 `push` 的裁剪矩形）使用分组的局部坐标；嵌套分组的矩阵依次相乘。末行为 `(0, 0, 1)` 时是 2D 仿射，与裁剪的仿射 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`；3D 变换已按 Blink 的展平规则投影到 z = 0 平面，带透视时末行非零。分组本身不建立透明图层，用 `pop` 结束。可选布尔字段 `layer`（fl-display/2 加法，缺省 `false`、为 `false` 时不写出）表示 Blink 为该元素建立了独立合成层。 |
 | `box` | 绘制背景、装饰线或四边边框。`widths` 为空时填充，非空时依次表示上、右、下、左。半径按左上、右上、右下、左下排列，每角为水平、垂直半径。 |
 | `glyph_run` | 使用给定 `font`、`font_size`、`font_weight` 和字形编号。每个字形原点是绝对坐标。将字体轮廓换算为 y 向下的 CSS 坐标，再按 `linear=[a,b,c,d]` 计算相对原点的 `(a*x+c*y,b*x+d*y)`。前进量仅供检查，不能二次累加。 |
 | `image` | 将 `resource` 对应图像绘制在内容矩形，按内嵌格式解析固有比例。 |
@@ -42,7 +42,15 @@ CSS Transforms 1/2 的全部变换函数（含 `skew`、`matrix`、`matrix3d`、
 
 L1（getBoundingClientRect）记录变换后四边形的包围盒；跨过投影中心的平面先在齐次空间裁到 w > 0 一侧再求包围盒。命中测试使用 `LayoutOutput::hit_map`，按绘制顺序取最上层、并按变换后的实际形状与各级祖先裁剪判断，而不是 L1 的轴对齐包围盒。
 
-通用 CPU 绘制端把分组在局部坐标单独栅格化，再按射影矩阵逐像素逆映射、双线性采样后合成；Windows Skia 端直接把矩阵并入画布矩阵绘制。滚动合成层可独立使用灰阶抗锯齿。
+绘制方式按 Blink / cc 的分层决定，两个绘制端一致：
+
+- 没有合成层的仿射分组（2D 旋转、斜切、`matrix()`、独立属性，以及外面套 `opacity`、裁剪的情形）与 Blink 一样把矩阵并入所属图层的画布，路径、边框、字形轮廓与图片按变换后的几何直接光栅化，不经重采样。通用 CPU 端在只含正缩放与平移时改写命令坐标，沿用无变换时的精确面积路径；含旋转、斜切、翻转时把矩阵交给 tiny-skia 的 `fill_path` / `fill_rect`。分组内的 `push` 仍是设备空间图层，裁剪轮廓随矩阵变换。
+- 字形在旋转、斜切矩阵下按 Skia 的规则栅格化：不做 hinting（`SkScalerContext_FreeType` 对非轴对齐矩阵关闭 hinting），设备原点在两个轴上都量化到四分之一像素相位（`computeAxisAlignmentForHText` 为 `kNone`）；字形在设备上任一方向超过 256 px 时 Skia 改画路径，不量化相位。
+- 图片在变换下用双线性采样、开启边缘抗锯齿：原尺寸绘制时 Blink 的 `ComputeInterpolationQuality` 给出 `kInterpolationNone`，随后提升为 `kInterpolationLow`。缩放的图片先按设备缩放栅格化到目标尺寸再映射。
+- `layer` 为真（Blink 的直接合成原因：`k3DTransform`、`k3DTranslate`、`k3DRotate`、`k3DScale`、`kTransform3DSceneLeaf`、`kPerspectiveWith3DDescendants`、`kPreserve3DWith3DDescendants`）或矩阵带透视时，内容先在局部坐标按 cc 的理想栅格比例（屏幕矩阵 2D 部分两列长度的较大者，带透视时取 DPR）栅格化到透明层，再按屏幕矩阵逆映射：纹理双线性采样并夹取到边缘，层四边形的边缘按像素中心到各边的距离做解析抗锯齿。Windows Skia 端的层内容由 Skia 栅格化（像素排列未知，文字退回灰阶），采样与合成共用同一实现。
+- 2D 变换、`opacity` 都不是直接合成原因。`will-change` 与动画、`translateZ(0)` 这类「平凡 3D」函数（计算值与 2D 写法无法区分）尚未建模。
+
+滚动合成层可独立使用灰阶抗锯齿。
 
 ## 验证边界
 

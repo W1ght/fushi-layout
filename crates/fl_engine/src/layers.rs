@@ -122,6 +122,8 @@ pub(crate) fn fractional_rect(
 }
 
 /// 宽度顺序为上、右、下、左。用奇偶填充一次性画环，半透明角上不会叠色。
+/// `xf` 把「局部 CSS px × DPR」映射到设备像素：没有变换分组时为单位矩阵；
+/// 在旋转、斜切分组里，轮廓按 Skia 的做法带着矩阵直接光栅化，不走轴对齐的精确面积路径。
 pub(crate) fn round_rect(
     surface: &mut Pixmap,
     dpr: f64,
@@ -129,8 +131,12 @@ pub(crate) fn round_rect(
     radii: Radii,
     widths: Option<[f64; 4]>,
     color: [u8; 4],
+    xf: Transform,
 ) {
-    if radii == [[0.; 2]; 4] && fractional_rect(surface, dpr, bounds, widths, color, None) {
+    if xf.is_identity()
+        && radii == [[0.; 2]; 4]
+        && fractional_rect(surface, dpr, bounds, widths, color, None)
+    {
         return;
     }
     let mut builder = PathBuilder::new();
@@ -149,13 +155,7 @@ pub(crate) fn round_rect(
     if let Some(path) = builder.finish() {
         let mut paint = Paint::default();
         paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
-        surface.fill_path(
-            &path,
-            &paint,
-            FillRule::EvenOdd,
-            Transform::identity(),
-            None,
-        );
+        surface.fill_path(&path, &paint, FillRule::EvenOdd, xf, None);
     }
 }
 
@@ -193,12 +193,14 @@ fn blend_layer(surface: &mut Pixmap, child: &Pixmap, alpha: u32, mask: Option<&M
 }
 
 /// 先合并同一图层内的所有子项，最后只对整个图层应用一次透明度。
+/// 图层始终在设备空间（Skia `saveLayer`）；裁剪轮廓在 `push` 时的局部坐标里，按 `xf` 映射。
 pub(crate) fn composite(
     surface: &mut Pixmap,
     child: &Pixmap,
     dpr: f64,
     opacity: f64,
     clip: Option<(Bounds, Radii)>,
+    xf: Transform,
 ) {
     if !opacity.is_finite() || opacity <= 0. {
         return;
@@ -212,7 +214,7 @@ pub(crate) fn composite(
         let Some(mut mask) = Mask::new(surface.width(), surface.height()) else {
             return;
         };
-        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        mask.fill_path(&path, FillRule::Winding, true, xf);
         Some(mask)
     } else {
         None
@@ -253,6 +255,7 @@ mod tests {
             [[6., 4.]; 4],
             Some([1., 2., 3., 4.]),
             [255, 0, 0, 128],
+            Transform::identity(),
         );
         let alpha = |x, y| surface.pixel(x, y).unwrap().alpha();
         assert_eq!(alpha(4, 4), 0);
@@ -278,6 +281,7 @@ mod tests {
             [[0.; 2]; 4],
             None,
             [255, 0, 0, 255],
+            Transform::identity(),
         );
         composite(
             &mut surface,
@@ -285,6 +289,7 @@ mod tests {
             1.,
             0.5,
             Some(([2., 2., 28., 28.], [[10., 10.]; 4])),
+            Transform::identity(),
         );
         let pixel = |x, y| surface.pixel(x, y).unwrap();
         assert_eq!(pixel(1, 16).alpha(), 0);
@@ -308,7 +313,7 @@ mod tests {
         child
             .data_mut()
             .copy_from_slice(&[187, 61, 30, 255, 0, 0, 128, 128]);
-        composite(&mut surface, &child, 1., 0.5, None);
+        composite(&mut surface, &child, 1., 0.5, None, Transform::identity());
         assert_eq!(surface.data(), &[136, 59, 77, 255, 0, 0, 64, 64]);
     }
 
@@ -332,6 +337,7 @@ mod tests {
             [[0.; 2]; 4],
             Some([1.; 4]),
             [17, 17, 17, 255],
+            Transform::identity(),
         );
         let channel = |x, y| canvas.pixel(x, y).unwrap().red();
         assert_eq!(channel(0, 4), 17);
@@ -354,10 +360,11 @@ mod tests {
             1.,
             1.,
             Some(([0., 0., 0., 4.], [[0.; 2]; 4])),
+            Transform::identity(),
         );
-        composite(&mut surface, &child, 1., 0., None);
+        composite(&mut surface, &child, 1., 0., None, Transform::identity());
         assert!(surface.pixels().iter().all(|p| p.alpha() == 0));
-        composite(&mut surface, &child, 1., 1., None);
+        composite(&mut surface, &child, 1., 1., None, Transform::identity());
         assert_eq!(surface.data(), child.data());
     }
 }

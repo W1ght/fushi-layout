@@ -108,6 +108,40 @@ impl Transform3d {
         self.has_transform() && !self.axis_aligned_only()
     }
 
+    /// Blink `CompositingReasonFinder::PotentialCompositingReasonsFor3DTransform`：
+    /// `transform` 列表含 `perspective()` 以外的 3D 函数，或独立属性带 z 平移、
+    /// 绕非 z 轴旋转、z 缩放。这样的元素直接获得合成层（`k3DTransform` / `kTrivial3DTransform`、
+    /// `k3DTranslate`、`k3DRotate`、`k3DScale`）。
+    /// 计算值不保留函数名，所以 `translateZ(0)`、`scale3d(x, y, 1)`、`rotate3d(0, 0, 1, a)` 与
+    /// 内容是 2D 的 `matrix3d()` 这类「平凡 3D」函数与 2D 写法无法区分，按 2D 处理。
+    pub fn has_3d_operation(&self) -> bool {
+        let rotate_3d = |axis: &[f64; 3]| axis[0] != 0. || axis[1] != 0.;
+        self.functions.iter().any(|f| match f {
+            TransformFn::Matrix(m) => !m.is_flat_affine(),
+            TransformFn::Translate(_, _, z) => *z != 0.,
+            TransformFn::Scale(_, _, z) => *z != 1.,
+            TransformFn::Rotate(axis, _) => rotate_3d(axis),
+            TransformFn::Skew(..) | TransformFn::Perspective(_) => false,
+        }) || self.translate.as_ref().is_some_and(|(_, _, z)| *z != 0.)
+            || self
+                .rotate
+                .as_ref()
+                .is_some_and(|(axis, _)| rotate_3d(axis))
+            || self.scale.is_some_and(|[_, _, z]| z != 1.)
+    }
+
+    /// `transform` 列表里有 `perspective()`（Blink `TransformOperations::HasPerspective`）。
+    pub fn has_perspective_function(&self) -> bool {
+        self.functions
+            .iter()
+            .any(|f| matches!(f, TransformFn::Perspective(_)))
+    }
+
+    /// 容器自己的 `perspective` 属性或 `transform` 列表里的 `perspective()`。
+    pub fn has_perspective(&self) -> bool {
+        self.perspective.is_some() || self.has_perspective_function()
+    }
+
     /// 旧的旋转矢量表面只认识 `transform` 列表与边框参照盒。
     pub fn surface_compatible(&self) -> bool {
         self.translate.is_none()
@@ -261,7 +295,9 @@ fn parse_function(token: &str, ctx: LengthContext) -> Option<TransformFn> {
         }
         "translatex" if arity(&[1]) => TransformFn::Translate(lp(0)?, zero, 0.),
         "translatey" if arity(&[1]) => TransformFn::Translate(zero, lp(0)?, 0.),
-        "translatez" if arity(&[1]) => TransformFn::Translate(zero.clone(), zero, length(args[0], ctx)?),
+        "translatez" if arity(&[1]) => {
+            TransformFn::Translate(zero.clone(), zero, length(args[0], ctx)?)
+        }
         "translate3d" if arity(&[3]) => {
             TransformFn::Translate(lp(0)?, lp(1)?, length(args[2], ctx)?)
         }
@@ -364,7 +400,10 @@ pub(crate) fn apply_origin_z(style: &mut ComputedStyle, val: &str, ctx: LengthCo
     }
 }
 
-fn parse_translate(val: &str, ctx: LengthContext) -> Option<(LengthPercentage, LengthPercentage, f64)> {
+fn parse_translate(
+    val: &str,
+    ctx: LengthContext,
+) -> Option<(LengthPercentage, LengthPercentage, f64)> {
     let toks = split_top_level_ws(val);
     if toks.is_empty() || toks.len() > 3 {
         return None;
@@ -428,7 +467,10 @@ fn parse_rotate(val: &str) -> Option<([f64; 3], f64)> {
 
 fn parse_scale(val: &str) -> Option<[f64; 3]> {
     let toks = split_top_level_ws(val);
-    let v: Vec<f64> = toks.iter().map(|t| parse_scale_factor(t)).collect::<Option<_>>()?;
+    let v: Vec<f64> = toks
+        .iter()
+        .map(|t| parse_scale_factor(t))
+        .collect::<Option<_>>()?;
     Some(match v.as_slice() {
         [s] => [*s, *s, 1.],
         [x, y] => [*x, *y, 1.],
@@ -649,7 +691,10 @@ mod tests {
             transform_box: TransformBox::ContentBox,
             ..Default::default()
         };
-        let origin = [LengthPercentage::Percent(50.), LengthPercentage::Percent(50.)];
+        let origin = [
+            LengthPercentage::Percent(50.),
+            LengthPercentage::Percent(50.),
+        ];
         let m = t.matrix(&origin, rect(0., 0., 40., 40.), rect(10., 10., 10., 10.));
         let p = m.map_homogeneous(15., 15.);
         assert_eq!([p[0], p[1]], [15., 15.]);
