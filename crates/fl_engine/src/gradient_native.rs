@@ -2,10 +2,10 @@
 //! （线性、径向 / 同心双圆、扫描），插值色彩空间与色相方法原样传入，开启抖动。
 //! 平铺方式与通用端一致：单图块直接着色；对齐的平铺逐图块裁剪后直接着色
 //! （抖动保持设备坐标）；其余平铺先录制一张图块图片，由 Skia 的图片着色器重复取样。
+use super::color::HueMethod;
 use super::layers::{LayerGeometry, Mode};
 use super::ramp::SkSpace;
 use super::resolve::{Geometry, Resolved};
-use super::color::HueMethod;
 use crate::frame::skia_contour;
 use crate::frame::tiles;
 use skia_safe::{
@@ -109,7 +109,10 @@ fn gradient_paint(resolved: &Resolved) -> Paint {
         }
         None => {
             let c = resolved.stops.colors.first().copied().unwrap_or([0.; 4]);
-            paint.set_color4f(Color4f::new(c[0], c[1], c[2], c[3]), None::<&skia_safe::ColorSpace>);
+            paint.set_color4f(
+                Color4f::new(c[0], c[1], c[2], c[3]),
+                None::<&skia_safe::ColorSpace>,
+            );
         }
     }
     paint
@@ -181,8 +184,8 @@ pub(super) fn paint(
             let canvas = surf.canvas();
             canvas.translate((-tx as f32, -ty as f32));
             canvas.scale((dpr as f32, dpr as f32));
-            let clip = skia_contour::contour(canvas, geo.clip, geo.radii, true)
-                .ok_or("渐变轮廓无效")?;
+            let clip =
+                skia_contour::contour(canvas, geo.clip, geo.radii, true).ok_or("渐变轮廓无效")?;
             canvas.reset_matrix();
             canvas.clip_path(&clip, None, true);
             canvas.translate((-tx as f32, -ty as f32));

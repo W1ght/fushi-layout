@@ -186,8 +186,8 @@ fn approx_log2(x: f32) -> f32 {
 
 fn approx_pow2(x: f32) -> f32 {
     let f = x - libm::floorf(x);
-    let approx = (x + 121.274_055 - 1.490_129_1 * f + 27.728_024 / (4.842_525_5 - f))
-        * (1u32 << 23) as f32;
+    let approx =
+        (x + 121.274_055 - 1.490_129_1 * f + 27.728_024 / (4.842_525_5 - f)) * (1u32 << 23) as f32;
     let approx = approx.clamp(0., 0x7f80_0000 as f32);
     f32::from_bits(approx.round_ties_even() as u32)
 }
@@ -351,7 +351,11 @@ fn xyzd50_to_lab(xyz: [f32; 3]) -> [f32; 3] {
             (K * v + 16.) / 116.
         }
     });
-    [116. * f[1] - 16., 500. * (f[0] - f[1]), 200. * (f[1] - f[2])]
+    [
+        116. * f[1] - 16.,
+        500. * (f[0] - f[1]),
+        200. * (f[1] - f[2]),
+    ]
 }
 
 /// 色相放在首位（HCL），与 Skia 的极坐标布局一致。
@@ -542,7 +546,11 @@ impl Shader {
         let step = stops.pos[start.min(n - 1)] - prev;
         let mut uniform = true;
         for i in start..count {
-            let curr = if i == n { 1. } else { stops.pos[i].clamp(prev, 1.) };
+            let curr = if i == n {
+                1.
+            } else {
+                stops.pos[i].clamp(prev, 1.)
+            };
             uniform &= (step - (curr - prev)).abs() <= 1. / 4096.;
             pos.push(curr);
             prev = curr;
@@ -771,7 +779,12 @@ mod tests {
     fn hard_stops_switch_at_the_stop() {
         let s = Shader::new(&stops(
             &[0., 0.5, 0.5, 1.],
-            &[[1., 0., 0., 1.], [1., 0., 0., 1.], [0., 0., 1., 1.], [0., 0., 1., 1.]],
+            &[
+                [1., 0., 0., 1.],
+                [1., 0., 0., 1.],
+                [0., 0., 1., 1.],
+                [0., 0., 1., 1.],
+            ],
             SkSpace::Destination,
         ))
         .unwrap();

@@ -123,7 +123,13 @@ fn radii(circle: bool, size: &RadialSize, c: [f32; 2], w: f32, h: f32) -> [f32; 
         ],
         RadialSize::Extent(e) => {
             let closest = matches!(e, Extent::ClosestSide | Extent::ClosestCorner);
-            let side = |v: [f32; 2]| if closest { v[0].min(v[1]) } else { v[0].max(v[1]) };
+            let side = |v: [f32; 2]| {
+                if closest {
+                    v[0].min(v[1])
+                } else {
+                    v[0].max(v[1])
+                }
+            };
             let sides = [side(dx), side(dy)];
             match e {
                 Extent::ClosestSide | Extent::FarthestSide if circle => {
@@ -320,7 +326,11 @@ impl Gradient {
         }
 
         // 色标定位。
-        let color_count = self.items.iter().filter(|i| matches!(i, Item::Stop(..))).count();
+        let color_count = self
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Stop(..)))
+            .count();
         let mut entries: Vec<Entry> = Vec::with_capacity(self.items.len());
         let mut specified: Vec<bool> = Vec::with_capacity(self.items.len());
         let mut seen_colors = 0;
@@ -479,7 +489,16 @@ impl Gradient {
                 .iter()
                 .map(|e| (e.offset, e.color.map_or([0.; 4], |c| c.to_srgb_f32())))
                 .collect();
-            if let (Geometry::Conic { end, center, rotation, .. }, false) = (&geometry, repeat) {
+            if let (
+                Geometry::Conic {
+                    end,
+                    center,
+                    rotation,
+                    ..
+                },
+                false,
+            ) = (&geometry, repeat)
+            {
                 // 起止角重合且为正：0 到该角取首色，之后硬切换为末色。
                 if *end > 1. / 4096. {
                     let s = (*end / 360.).clamp(0., 1.);
@@ -516,9 +535,8 @@ fn unit_angle(x: f32, y: f32) -> f32 {
     let (xa, ya) = (x.abs(), y.abs());
     let slope = xa.min(ya) / xa.max(ya);
     let s = slope * slope;
-    let mut phi = slope
-        * (0.159_121_17
-            + s * (-5.185_397e-2 + s * (2.476_102e-2 + s * (-7.054_738_2e-3))));
+    let mut phi =
+        slope * (0.159_121_17 + s * (-5.185_397e-2 + s * (2.476_102e-2 + s * (-7.054_738_2e-3))));
     if xa < ya {
         phi = 0.25 - phi;
     }
@@ -625,7 +643,9 @@ mod tests {
     fn repeating_linear_normalizes_the_gradient_line() {
         let r = g("repeating-linear-gradient(red 10px, blue 30px)").resolve([10., 100.], [0; 4]);
         assert_eq!(r.stops.pos, vec![0., 1.]);
-        let Geometry::Linear { p0, p1 } = r.geometry else { panic!() };
+        let Geometry::Linear { p0, p1 } = r.geometry else {
+            panic!()
+        };
         assert!((p0[1] - 10.).abs() < 1e-4 && (p1[1] - 30.).abs() < 1e-4);
         assert!((r.geometry.t(0., 40.) - 1.5).abs() < 1e-4);
     }

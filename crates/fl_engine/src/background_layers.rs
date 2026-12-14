@@ -93,7 +93,13 @@ fn image(token: &str, ctx: LengthContext) -> Option<Option<Gradient>> {
         return Some(Some(g));
     }
     // 位图与其他图片函数暂不绘制，但仍是合法的层。
-    for prefix in ["url(", "image-set(", "-webkit-image-set(", "cross-fade(", "image("] {
+    for prefix in [
+        "url(",
+        "image-set(",
+        "-webkit-image-set(",
+        "cross-fade(",
+        "image(",
+    ] {
         if lower.starts_with(prefix) && lower.ends_with(')') {
             return Some(None);
         }
@@ -278,7 +284,10 @@ fn shorthand_layer(layer: &str, last: bool, ctx: LengthContext) -> Option<Shorth
 }
 
 /// 返回 `None` 表示声明无效。成功时同时给出底色。
-pub(super) fn parse_shorthand(val: &str, ctx: LengthContext) -> Option<(Backgrounds, CascadedColor)> {
+pub(super) fn parse_shorthand(
+    val: &str,
+    ctx: LengthContext,
+) -> Option<(Backgrounds, CascadedColor)> {
     let layers = split_top_level(val, b',');
     let mut bg = Backgrounds {
         images: Vec::new(),
@@ -300,8 +309,10 @@ pub(super) fn parse_shorthand(val: &str, ctx: LengthContext) -> Option<(Backgrou
         let (x, y) = l.position.unwrap_or((Edge::start(), Edge::start()));
         bg.x.push(x);
         bg.y.push(y);
-        bg.sizes
-            .push(l.size.unwrap_or(BgSize::Explicit(SizeAxis::Auto, SizeAxis::Auto)));
+        bg.sizes.push(
+            l.size
+                .unwrap_or(BgSize::Explicit(SizeAxis::Auto, SizeAxis::Auto)),
+        );
         bg.repeats.push(l.repeat.unwrap_or([Repeat::Repeat; 2]));
         let origin = l.origin.unwrap_or(BoxArea::Padding);
         bg.origins.push(origin);
@@ -321,7 +332,12 @@ pub(super) fn parse_shorthand(val: &str, ctx: LengthContext) -> Option<(Backgrou
 }
 
 /// 单项属性（逗号列表）。返回 `false` 表示声明无效而被忽略。
-pub(crate) fn apply_longhand(bg: &mut Backgrounds, key: &str, val: &str, ctx: LengthContext) -> bool {
+pub(crate) fn apply_longhand(
+    bg: &mut Backgrounds,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
     let items = split_top_level(val, b',');
     if items.iter().any(|s| s.trim().is_empty()) {
         return false;
@@ -387,7 +403,9 @@ pub(crate) fn apply_longhand(bg: &mut Backgrounds, key: &str, val: &str, ctx: Le
                 .filter_map(|s| repeat_style(&split_top_level_ws(s)))
                 .collect();
         }
-        "background-origin" | "-webkit-background-origin" | "background-clip"
+        "background-origin"
+        | "-webkit-background-origin"
+        | "background-clip"
         | "-webkit-background-clip" => {
             let clip = key.ends_with("clip");
             let mut out = Vec::new();
@@ -528,13 +546,25 @@ fn clip_box(input: &BoxInput, area: BoxArea, snap: &dyn Fn(f64) -> f64) -> (Rect
 
 /// 裁剪盒（背景色也用它），供 layout 绘制底色。
 pub(crate) fn color_box(input: &BoxInput, area: BoxArea) -> (Rect, Radii) {
-    let snap = |p: f64| if input.transformed { p } else { (p + 0.5).floor() };
+    let snap = |p: f64| {
+        if input.transformed {
+            p
+        } else {
+            (p + 0.5).floor()
+        }
+    };
     clip_box(input, area, &snap)
 }
 
 /// 第 `i` 层的几何；零尺寸或完全被裁掉时返回 `None`。
 pub(crate) fn layer(bg: &Backgrounds, i: usize, input: &BoxInput) -> Option<LayerGeometry> {
-    let snap = |p: f64| if input.transformed { p } else { (p + 0.5).floor() };
+    let snap = |p: f64| {
+        if input.transformed {
+            p
+        } else {
+            (p + 0.5).floor()
+        }
+    };
     let clip_area = *nth(&bg.clips, i);
     if clip_area == BoxArea::Text {
         return None;
@@ -642,8 +672,7 @@ pub(crate) fn layer(bg: &Backgrounds, i: usize, input: &BoxInput) -> Option<Laye
     };
     let single = intersect(tile_rect, dest) == Some(dest);
     // 定位区未对齐的尺寸大于对齐后的尺寸时，Chromium 以独立图块平铺。
-    let unsnapped_larger =
-        origin_box.width > aw + 1e-9 || origin_box.height > ah + 1e-9;
+    let unsnapped_larger = origin_box.width > aw + 1e-9 || origin_box.height > ah + 1e-9;
     let aligned = tile.iter().all(|v| snap(*v) == *v)
         && origin.iter().all(|v| snap(*v) == *v)
         && space == [0.; 2]
@@ -726,9 +755,24 @@ mod tests {
     #[test]
     fn space_and_round_adjust_tiles() {
         let mut bg = Backgrounds::default();
-        assert!(apply_longhand(&mut bg, "background-image", "linear-gradient(red, blue)", ctx()));
-        assert!(apply_longhand(&mut bg, "background-size", "30px 10px", ctx()));
-        assert!(apply_longhand(&mut bg, "background-repeat", "space round", ctx()));
+        assert!(apply_longhand(
+            &mut bg,
+            "background-image",
+            "linear-gradient(red, blue)",
+            ctx()
+        ));
+        assert!(apply_longhand(
+            &mut bg,
+            "background-size",
+            "30px 10px",
+            ctx()
+        ));
+        assert!(apply_longhand(
+            &mut bg,
+            "background-repeat",
+            "space round",
+            ctx()
+        ));
         let g = layer(&bg, 0, &input(100., 25., 0.)).unwrap();
         assert_eq!(g.space[0], 5.);
         assert!((g.tile.height - 25. / 3.).abs() < 1e-9);
@@ -738,7 +782,12 @@ mod tests {
     #[test]
     fn no_repeat_limits_the_destination() {
         let mut bg = Backgrounds::default();
-        apply_longhand(&mut bg, "background-image", "linear-gradient(red, blue)", ctx());
+        apply_longhand(
+            &mut bg,
+            "background-image",
+            "linear-gradient(red, blue)",
+            ctx(),
+        );
         apply_longhand(&mut bg, "background-size", "10px 10px", ctx());
         apply_longhand(&mut bg, "background-repeat", "no-repeat", ctx());
         apply_longhand(&mut bg, "background-position", "center", ctx());

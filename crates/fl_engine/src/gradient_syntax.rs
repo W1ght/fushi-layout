@@ -3,8 +3,10 @@
 //! 另含 Blink 仍支持的 `-webkit-linear-gradient()` 旧语法（起始边与数学角度）。
 //! https://www.w3.org/TR/css-images-4/#gradients
 //! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/third_party/blink/renderer/core/css/properties/css_parsing_utils.cc
+use super::super::{
+    parse_length_percentage, split_top_level, split_top_level_ws, LengthContext, LengthPercentage,
+};
 use super::color::{HueMethod, Space, StopColor};
-use super::super::{parse_length_percentage, split_top_level, split_top_level_ws, LengthContext, LengthPercentage};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum LinearDir {
@@ -127,7 +129,11 @@ impl Gradient {
                 Item::Stop(c, _) => c.legacy(),
                 Item::Hint(_) => true,
             });
-            let space = if legacy { Space::SrgbLegacy } else { Space::Oklab };
+            let space = if legacy {
+                Space::SrgbLegacy
+            } else {
+                Space::Oklab
+            };
             (space, HueMethod::Shorter)
         })
     }
@@ -241,7 +247,11 @@ fn take_interpolation(tokens: Vec<&str>) -> Option<(Vec<&str>, Option<(Space, Hu
     Some((rest, Some((space, hue))))
 }
 
-fn preamble(base: &str, part: &str, ctx: LengthContext) -> Option<(Kind, Option<(Space, HueMethod)>)> {
+fn preamble(
+    base: &str,
+    part: &str,
+    ctx: LengthContext,
+) -> Option<(Kind, Option<(Space, HueMethod)>)> {
     let (rest, interp) = take_interpolation(split_top_level_ws(part))?;
     let kind = match base {
         "linear-gradient" => linear(&rest),
@@ -333,10 +343,18 @@ fn radial(tokens: &[&str], ctx: LengthContext) -> Option<Kind> {
         match t.to_ascii_lowercase().as_str() {
             "circle" if shape.is_none() => shape = Some(true),
             "ellipse" if shape.is_none() => shape = Some(false),
-            "closest-side" if extent.is_none() && lengths.is_empty() => extent = Some(Extent::ClosestSide),
-            "farthest-side" if extent.is_none() && lengths.is_empty() => extent = Some(Extent::FarthestSide),
-            "closest-corner" if extent.is_none() && lengths.is_empty() => extent = Some(Extent::ClosestCorner),
-            "farthest-corner" if extent.is_none() && lengths.is_empty() => extent = Some(Extent::FarthestCorner),
+            "closest-side" if extent.is_none() && lengths.is_empty() => {
+                extent = Some(Extent::ClosestSide)
+            }
+            "farthest-side" if extent.is_none() && lengths.is_empty() => {
+                extent = Some(Extent::FarthestSide)
+            }
+            "closest-corner" if extent.is_none() && lengths.is_empty() => {
+                extent = Some(Extent::ClosestCorner)
+            }
+            "farthest-corner" if extent.is_none() && lengths.is_empty() => {
+                extent = Some(Extent::FarthestCorner)
+            }
             _ if extent.is_none() => {
                 let v = parse_length_percentage(t, ctx)?;
                 if matches!(v, LengthPercentage::Px(n) | LengthPercentage::Percent(n) if n < 0.) {
@@ -439,40 +457,42 @@ pub(crate) fn position(tokens: &[&str], ctx: LengthContext) -> Option<Position> 
                 y: Edge::center(),
             })
         }
-        [a, b] => {
-            match (keyword(a), keyword(b)) {
-                (Some((ax, sa)), Some((bx, sb))) => {
-                    let swap = ax == Axis::Y || bx == Axis::X;
-                    let (xa, xs, ya, ys) = if swap { (bx, sb, ax, sa) } else { (ax, sa, bx, sb) };
-                    if xa == Axis::Y || ya == Axis::X {
-                        return None;
-                    }
-                    Some(Position {
-                        x: edge(xs, None),
-                        y: edge(ys, None),
-                    })
+        [a, b] => match (keyword(a), keyword(b)) {
+            (Some((ax, sa)), Some((bx, sb))) => {
+                let swap = ax == Axis::Y || bx == Axis::X;
+                let (xa, xs, ya, ys) = if swap {
+                    (bx, sb, ax, sa)
+                } else {
+                    (ax, sa, bx, sb)
+                };
+                if xa == Axis::Y || ya == Axis::X {
+                    return None;
                 }
-                (ka, kb) => {
-                    let x = match ka {
-                        Some((Axis::Y, _)) => return None,
-                        Some((_, s)) => edge(s, None),
-                        None => Edge {
-                            from_end: false,
-                            offset: lp(a)?,
-                        },
-                    };
-                    let y = match kb {
-                        Some((Axis::X, _)) => return None,
-                        Some((_, s)) => edge(s, None),
-                        None => Edge {
-                            from_end: false,
-                            offset: lp(b)?,
-                        },
-                    };
-                    Some(Position { x, y })
-                }
+                Some(Position {
+                    x: edge(xs, None),
+                    y: edge(ys, None),
+                })
             }
-        }
+            (ka, kb) => {
+                let x = match ka {
+                    Some((Axis::Y, _)) => return None,
+                    Some((_, s)) => edge(s, None),
+                    None => Edge {
+                        from_end: false,
+                        offset: lp(a)?,
+                    },
+                };
+                let y = match kb {
+                    Some((Axis::X, _)) => return None,
+                    Some((_, s)) => edge(s, None),
+                    None => Edge {
+                        from_end: false,
+                        offset: lp(b)?,
+                    },
+                };
+                Some(Position { x, y })
+            }
+        },
         [_, _, _] | [_, _, _, _] => {
             // 关键字后可跟偏移量：[关键字 偏移?] [关键字 偏移?]，center 不带偏移。
             let mut groups: Vec<(Axis, Option<bool>, Option<LengthPercentage>)> = Vec::new();
@@ -611,9 +631,18 @@ mod tests {
 
     #[test]
     fn default_interpolation_depends_on_stop_colors() {
-        assert_eq!(parse("linear-gradient(red, blue)").unwrap().interpolation().0, Space::SrgbLegacy);
         assert_eq!(
-            parse("linear-gradient(red, oklch(0.5 0.1 20))").unwrap().interpolation().0,
+            parse("linear-gradient(red, blue)")
+                .unwrap()
+                .interpolation()
+                .0,
+            Space::SrgbLegacy
+        );
+        assert_eq!(
+            parse("linear-gradient(red, oklch(0.5 0.1 20))")
+                .unwrap()
+                .interpolation()
+                .0,
             Space::Oklab
         );
     }
