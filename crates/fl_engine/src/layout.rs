@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "column_layout.rs"]
 mod column_layout;
+#[path = "transform_layout.rs"]
+mod transform_layout;
 #[path = "transform_paint.rs"]
 mod transform_paint;
 use transform_paint::BoxScale;
@@ -268,6 +270,8 @@ struct LayoutContext<'a> {
     /// 已排版、绘制好的子框架文档（键为 `<iframe>` 元素）。
     subframes: BTreeMap<NodeId, crate::subframe::Subframe>,
     rotated: BTreeMap<NodeId, crate::rotated_surface::Surface>,
+    /// 一般变换（旋转、斜切、矩阵、3D、透视）元素的矩阵与绘制分组。
+    general: BTreeMap<NodeId, transform_layout::General>,
     split_inlines: BTreeSet<NodeId>,
     /// `inline-block` 原子盒的外边距盒尺寸（行内排版前测得）。
     atomic_boxes: BTreeMap<NodeId, AtomicBox>,
@@ -556,6 +560,7 @@ pub(crate) fn layout_scene(
         vector_images: BTreeMap::new(),
         subframes: BTreeMap::new(),
         rotated: BTreeMap::new(),
+        general: BTreeMap::new(),
         split_inlines: BTreeSet::new(),
         atomic_boxes: BTreeMap::new(),
         width_override: BTreeMap::new(),
@@ -639,6 +644,7 @@ pub(crate) fn layout_scene(
     ctx.apply_visual_transforms(root_id);
     // 被剔除的行内盒改用后代片段项，须在所有几何调整之后取最终矩形。
     ctx.resolve_culled_inline_fragments();
+    ctx.prepare_general_paint(root_id);
     if root_wm == WritingMode::VerticalRl && doc_width > cfg.viewport_width {
         // 右侧为初始滚动位置。合成时，先求整数 CSS 滚动原点，再把滚动量
         // 对齐到设备像素。保留 L1 的视口坐标，只平移用于绘制的文字与装饰。
@@ -651,6 +657,8 @@ pub(crate) fn layout_scene(
     }
 
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, cfg.device_pixel_ratio, mode);
+    // 一般变换的 L1 几何在绘制之后才映射：绘制始终使用变换前的局部坐标。
+    let hit_map = ctx.map_general_geometry(root_id, &std::mem::take(&mut scene.paint_order));
     let display_list = DisplayList {
         width: doc_width,
         height: doc_height,
@@ -671,6 +679,7 @@ pub(crate) fn layout_scene(
         LayoutOutput {
             display_list,
             layout_dump,
+            hit_map,
         },
         scene,
     ))
@@ -1183,23 +1192,35 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let style = self.style(id).clone();
-        if style.transforms.is_empty() && style.rotated_surface.is_none() {
+        if style.transforms.is_empty()
+            && style.rotated_surface.is_none()
+            && !style.has_general_transform()
+        {
             return;
         }
         let Some(border_rect) = self.box_rects.get(&id).copied() else {
             return;
         };
-        if let Some(sequence) = style.rotated_surface.as_deref() {
+        // 旧的旋转矢量表面只描述 transform 列表与边框参照盒；独立属性等交给一般变换。
+        let surface_ok = !matches!(style.transform3d(), Some(t) if !t.surface_compatible());
+        if let Some(sequence) = style.rotated_surface.as_deref().filter(|_| surface_ok) {
             if let Some((bounds, surface)) = sequence.resolve(self.dom, id, &style, border_rect) {
                 self.box_rects.insert(id, bounds);
                 self.rotated.insert(id, surface);
                 return;
             }
-            // 不能独立绘制的盒（有内容、圆角、渐变等）：CSSOM View `getClientRects()` 把
-            // 每段边框盒、每个字素簇矩形分别映射成 quad 再取包围盒，子树几何逐段映射。
-            // 跨行行内盒与跨栏块的每一段各自映射，不先合并。绘制暂不旋转。
+            // 不能独立绘制的盒（有内容、圆角、渐变等）交给一般变换：整组 `push_transform`
+            // 绘制，L1 几何（含逐段矩形）在绘制后由 `map_general_geometry` 逐段映射。
+            if self.record_general_transform(id, &style, border_rect) {
+                return;
+            }
+            // 一般变换无法表示时只映射几何：CSSOM View `getClientRects()` 把每段边框盒、
+            // 每个字素簇矩形分别映射成 quad 再取包围盒，跨行行内盒与跨栏块的每一段各自映射。
             let map = |r: Rect| sequence.map_rect(&style, border_rect, r);
             self.map_subtree_geometry(id, &map);
+            return;
+        }
+        if self.record_general_transform(id, &style, border_rect) {
             return;
         }
         let mut sx: f64 = 1.0;
@@ -1254,6 +1275,10 @@ impl<'a> LayoutContext<'a> {
         ty: f64,
         paint_delta: [f64; 2],
     ) {
+        // 一般变换子树保持局部坐标，外层仿射并进它的矩阵。
+        if self.fold_into_general(root, (sx, sy, tx, ty), paint_delta) {
+            return;
+        }
         self.display_items
             .transform(root, sx, sy, tx + paint_delta[0], ty + paint_delta[1]);
         let display = self.style(root).display;
@@ -3903,8 +3928,7 @@ impl<'a> LayoutContext<'a> {
                 Display::Block | Display::Flex | Display::ListItem
             ) && s.position == crate::style::Position::Static
                 && s.float == FloatSide::None
-                && s.transforms.is_empty()
-                && !self.rotated.contains_key(&child)
+                && !self.has_transform_group(child, s)
                 && s.color_filters.is_empty()
                 && s.opacity == 1.
                 && !s.has_clip_path()
@@ -4108,7 +4132,7 @@ impl<'a> LayoutContext<'a> {
             || !style.color_filters.is_empty()
             || ((!matches!(style.display, Display::Inline)
                 || crate::images::is_replaced(self.dom.tag_name(id)))
-                && (!style.transforms.is_empty() || self.rotated.contains_key(&id))))
+                && self.has_transform_group(id, style)))
         .then_some(0)
     }
 
@@ -4125,8 +4149,7 @@ impl<'a> LayoutContext<'a> {
                 crate::style::Position::Fixed | crate::style::Position::Sticky
             )
             || (s.z_index.is_some() && self.paint_level(id).is_some())
-            || (self.transformable(id)
-                && (!s.transforms.is_empty() || self.rotated.contains_key(&id)))
+            || (self.transformable(id) && self.has_transform_group(id, s))
     }
 
     fn collect_paint_layers(&self, root: NodeId, out: &mut Vec<(i32, NodeId)>) {
@@ -4194,6 +4217,8 @@ impl<'a> LayoutContext<'a> {
         let transformable = self.transformable(id);
         if let Some(surface) = self.rotated.get(&id) {
             // iframe 作为整体表面：子文档随同一仿射嵌入（见 rotated_surface）。
+            // 命中区域由 map_general_geometry 取表面自身的旋转矩形。
+            scene.paint_order.push(id);
             let frame = self.subframes.get(&id).map(|frame| (frame, self.fonts));
             surface.paint(scene, style, frame);
             crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
@@ -4210,6 +4235,11 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let transformed = scale.active;
+        // 一般变换：整棵子树在局部坐标绘制，外面包一层 push_transform。
+        let group = match self.begin_general_group(id, scene) {
+            transform_layout::GroupState::Skip => return,
+            state => state,
+        };
         let scaled_widths = scale.widths(style.border_width);
         let translucent = style.opacity < 1.;
         if translucent {
@@ -4226,6 +4256,7 @@ impl<'a> LayoutContext<'a> {
             .get(&id)
             .or_else(|| self.box_rects.get(&id))
         {
+            scene.paint_order.push(id);
             if !background_done {
                 self.paint_box_surface(id, canvas, scene, scale, rect);
             }
@@ -4457,6 +4488,9 @@ impl<'a> LayoutContext<'a> {
             scene.commands.push(Command::Pop);
         }
         if translucent {
+            scene.commands.push(Command::Pop);
+        }
+        if matches!(group, transform_layout::GroupState::Pushed) {
             scene.commands.push(Command::Pop);
         }
         crate::style::svg_color::finish(scene, filter_start, &style.color_filters);

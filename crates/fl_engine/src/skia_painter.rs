@@ -527,7 +527,11 @@ fn composite_shadow(
     );
     let image = images::raster_from_data(&info, Data::new_copy(&out.pixels), info.min_row_bytes())
         .ok_or("Skia 无法创建投影图像")?;
+    // 合成结果已在设备像素：暂时撤掉父层的分组矩阵，父层裁剪仍然生效。
+    parent.save();
+    parent.reset_matrix();
     parent.draw_image(image, (out.x as f32, out.y as f32), None);
+    parent.restore();
     Ok(())
 }
 
@@ -638,11 +642,32 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     return Err("图层内存预算不足".into());
                 }
                 let transparent = ImageInfo::new_n32(dims, AlphaType::Premul, None);
-                let layer =
+                let mut layer =
                     surfaces::raster(&transparent, None, None).ok_or("Skia 无法创建投影图层")?;
+                // `push_transform` 分组内的投影层沿用当前画布矩阵，层内内容与分组外一样变换。
+                layer.canvas().set_matrix(&canvas.local_to_device());
                 saves.push(Saved::Shadow(shadows));
                 layered.push(true);
                 layers.push(layer);
+            }
+            Command::PushTransform { matrix: m } => {
+                // 命令坐标是 CSS px、绘制时乘 DPR，所以设备矩阵为 S(dpr)·M·S(1/dpr)。
+                // Skia 原生支持射影矩阵，透视分组直接在变换下绘制。
+                saves.push(Saved::Save(canvas.save()));
+                layered.push(false);
+                let d = dpr as f32;
+                let k = |v: f64| v as f32;
+                canvas.concat(&Matrix::new_all(
+                    k(m[0]),
+                    k(m[1]),
+                    k(m[2]) * d,
+                    k(m[3]),
+                    k(m[4]),
+                    k(m[5]) * d,
+                    k(m[6]) / d,
+                    k(m[7]) / d,
+                    k(m[8]),
+                ));
             }
             Command::PushPath {
                 fill_rule,

@@ -141,6 +141,15 @@ pub enum Command {
         )]
         antialias: bool,
     },
+    /// 变换分组（fl-display/2）：`matrix` 是 3×3 射影矩阵，行主序，作用于 CSS px 坐标的列向量
+    /// `(x, y, 1)`，结果点为 `(X/W, Y/W)`。末行为 `(0, 0, 1)` 时就是 2D 仿射，
+    /// 与 `Clip::transform` 的 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`。
+    /// 3D 变换已按 Blink 的展平规则投影到 z = 0 平面，透视时末行非零。
+    /// 分组内所有命令（含裁剪矩形）的坐标都在分组的局部坐标系中；与 `push` 共用 `pop` 出栈，
+    /// 本身不建立透明图层。
+    PushTransform {
+        matrix: [f64; 9],
+    },
     Box {
         rect: Rect,
         radii: Radii,
@@ -213,6 +222,8 @@ pub(crate) struct Scene {
     rasters: Vec<(usize, RasterTask)>,
     /// 子文档帧引用、本文档注册表里没有的字体（帧内键, 字体）。排版结束后由流水线并入注册表。
     pub(crate) foreign_fonts: Vec<(String, LoadedFont)>,
+    /// 实际绘制了盒的元素，按绘制顺序（供命中测试确定上下层）。不进入帧。
+    pub(crate) paint_order: Vec<NodeId>,
 }
 /// 分别对齐四条边，避免相邻盒出现缝隙。CSS 盒先对齐到 CSS 像素，
 /// 已经变换的盒保留映射后的精度，装饰线保留独立笔划坐标。

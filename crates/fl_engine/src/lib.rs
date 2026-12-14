@@ -27,6 +27,7 @@ pub mod ruby;
 pub mod style;
 pub mod subframe;
 pub mod text;
+pub mod transform3d;
 pub mod vertical_orientation;
 #[cfg(all(windows, feature = "windows-skia"))]
 mod windows_face;

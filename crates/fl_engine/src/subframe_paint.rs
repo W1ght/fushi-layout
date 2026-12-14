@@ -16,6 +16,9 @@
 //! 各向异性的，帧格式只有标量半径，按面积等效的各向同性半径表达；路径裁剪（`push_path`）逐控制点
 //! 映射，任意仿射下精确；`push_outside` 的圆角矩形与 `push` 的裁剪同样映射（非轴对齐时带
 //! [`Clip::transform`]）；描边（`stroke`）的线宽是标量，只在两轴等比的轴对齐仿射下输出。
+//! 变换分组（`push_transform`）的矩阵 `M` 作用在子帧坐标上，分组内的命令照常经复合仿射 `m`
+//! 映射，所以分组矩阵换成共轭 `m·M·m⁻¹`（射影矩阵也精确）；`m` 不可逆时子帧内容退化，
+//! 分组矩阵取零矩阵，按 CSS Transforms 1 §6 不绘制，但仍与 `pop` 配对保持图层栈平衡。
 //!
 //! 子帧里的图片在镜像或非轴对齐仿射下无法表达：图片命令只有轴对齐矩形，矢量表面里的嵌套
 //! `<image>` 又不解析（`images.rs` 关闭了 usvg 的 href 解析），这类图片不绘制。
@@ -25,9 +28,20 @@ use crate::{
     fonts::{FontRegistry, LoadedFont},
     fragments::Rect,
     subframe::Subframe,
+    transform3d::{projective_inverse, projective_mul, Projective},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::fmt::Write;
+
+/// 子帧变换分组的矩阵换到本帧坐标：`m·M·m⁻¹`（见模块说明）。`m` 不可逆时为零矩阵。
+fn conjugate(m: &Affine, matrix: &Projective) -> Projective {
+    let [a, b, c, d, e, f] = *m;
+    let outer: Projective = [a, c, e, b, d, f, 0., 0., 1.];
+    match projective_inverse(&outer) {
+        Some(inverse) => projective_mul(&projective_mul(&outer, matrix), &inverse),
+        None => [0.; 9],
+    }
+}
 
 /// 先作用 `inner` 再作用 `outer`。
 pub(crate) fn compose(outer: Affine, inner: Affine) -> Affine {
@@ -376,6 +390,12 @@ impl Scene {
                 Command::Pop => {
                     run.flush(self, &m);
                     self.commands.push(Command::Pop);
+                }
+                Command::PushTransform { matrix } => {
+                    run.flush(self, &m);
+                    self.commands.push(Command::PushTransform {
+                        matrix: conjugate(&m, matrix),
+                    });
                 }
                 Command::PushShadow { shadows } => {
                     run.flush(self, &m);

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS Transforms 2 独立属性 translate / rotate / scale 与 transform-origin、transform-box</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 30px; font-family: var(--fl-font-latin); font-size: 14px; }
+.row { height: 80px; }
+.tile { width: 80px; height: 30px; padding: 6px 10px; border: 3px solid #2a4; background: #e4f4e8; }
+/* 1. 三个独立属性单独使用。 */
+.t { translate: 20px 25%; }
+.r { rotate: 20deg; }
+.s { scale: 1.3 0.7; }
+/* 2. 固定顺序：translate → rotate → scale → transform，与书写顺序无关。 */
+.all { scale: 0.9; transform: translateX(10px); rotate: -10deg; translate: 15px 0; }
+/* 3. rotate 的轴语法：绕 z 的轴向写法与默认等价。 */
+.axis { rotate: z 15deg; }
+/* 4. transform-origin 关键字与长度、百分比混用。 */
+.origin-kw { transform: rotate(25deg); transform-origin: right bottom; }
+.origin-len { transform: rotate(25deg); transform-origin: 10px 75%; }
+/* 5. transform-box: content-box 以内容盒为参照（百分比与原点都相对内容盒）。 */
+.box-content { transform-box: content-box; transform: rotate(40deg) translateX(50%); transform-origin: 0 0; }
+.box-border { transform-box: border-box; transform: rotate(40deg) translateX(50%); transform-origin: 0 0; }
+/* 6. none 与 initial 撤销。 */
+.none { rotate: 30deg; rotate: none; translate: 5px; translate: initial; }
+</style>
+</head>
+<body>
+<div class="row"><div class="tile t">translate</div></div>
+<div class="row"><div class="tile r">rotate</div></div>
+<div class="row"><div class="tile s">scale</div></div>
+<div class="row"><div class="tile all">combined</div></div>
+<div class="row"><div class="tile axis">axis z</div></div>
+<div class="row"><div class="tile origin-kw">corner</div></div>
+<div class="row"><div class="tile origin-len">offset</div></div>
+<div class="row"><div class="tile box-content">content box</div></div>
+<div class="row"><div class="tile box-border">border box</div></div>
+<div class="row"><div class="tile none">reset</div></div>
+</body>
+</html>

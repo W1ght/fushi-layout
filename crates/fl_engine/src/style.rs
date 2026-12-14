@@ -48,6 +48,8 @@ pub(crate) mod svg_color;
 pub(crate) mod svg_style;
 #[path = "text_shadow.rs"]
 pub(crate) mod text_shadow;
+#[path = "transform_style.rs"]
+pub(crate) mod transform_style;
 pub use effects::{inset_radii, Overflow};
 pub use position_style::Position;
 
@@ -565,6 +567,8 @@ pub struct ComputedStyle {
     pub transform_origin: [LengthPercentage; 2],
     pub transforms: Vec<TransformOp>,
     pub(crate) rotated_surface: Option<Box<crate::rotated_surface::Sequence>>,
+    /// CSS Transforms 1/2 的完整计算值（一般矩阵、独立属性与 3D 属性）。全部不继承。
+    pub(crate) transform3d: Option<Box<transform_style::Transform3d>>,
     pub custom_props: BTreeMap<String, String>,
 }
 
@@ -695,6 +699,7 @@ impl ComputedStyle {
             ],
             transforms: Vec::new(),
             rotated_surface: None,
+            transform3d: None,
             custom_props: BTreeMap::new(),
         }
     }
@@ -825,6 +830,7 @@ impl ComputedStyle {
             ],
             transforms: Vec::new(),
             rotated_surface: None,
+            transform3d: None,
             custom_props: parent.custom_props.clone(),
         }
     }
@@ -1923,6 +1929,7 @@ fn apply_declaration(
         || shadow::apply(style, parent, key, val, ctx)
         || text_shadow::apply(style, parent, key, val, ctx)
         || clip_path::apply(style, parent, key, val, ctx)
+        || transform_style::apply(style, parent, key, val, ctx)
         || apply_transform_declaration(style, key, val, ctx)
 }
 
@@ -3172,9 +3179,11 @@ fn apply_transform_declaration(
         }
         "transform" => {
             apply_transform(style, val, ctx);
+            transform_style::apply_transform_list(style, val, ctx);
         }
         "transform-origin" => {
             apply_transform_origin(style, val, ctx);
+            transform_style::apply_origin_z(style, val, ctx);
         }
         _ => return false,
     }

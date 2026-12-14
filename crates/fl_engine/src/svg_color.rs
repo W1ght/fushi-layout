@@ -134,7 +134,7 @@ pub(crate) fn finish(scene: &mut Scene, start: usize, filters: &[Matrix]) {
             Command::Image { resource, .. } if image.is_none() => {
                 image = Some((start + i, *resource))
             }
-            Command::Push { .. } | Command::Pop => {}
+            Command::Push { .. } | Command::PushTransform { .. } | Command::Pop => {}
             Command::Box { color, .. } | Command::GlyphRun { color, .. } if color[3] == 0 => {}
             _ => return,
         }

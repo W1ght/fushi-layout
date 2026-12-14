@@ -19,8 +19,9 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 | 操作 | 语义 |
 |---|---|
-| `push` | 新透明图层，可带裁剪矩形、圆角与整体透明度。嵌套图层按后进先出合并。裁剪可带可选的 `transform=[a,b,c,d,e,f]`（与 CSS `matrix()` 同序，CSS px）：此时裁剪圆角矩形位于局部坐标，经 `(a*x+c*y+e,b*x+d*y+f)` 映射到视口（旋转、斜切祖先下的子框架内容盒）。缺省即视口坐标，不带该字段的帧与旧版逐字节相同。 |
-| `pop` | 结束最近一次 `push` / `push_shadow` / `push_path` / `push_outside` 打开的图层，按该图层的方式合成，再覆盖到父层。`push` 层应用裁剪与透明度。 |
+| `push` | 新透明图层，可带裁剪矩形、圆角与整体透明度。嵌套图层按后进先出合并。裁剪可带可选的 `transform=[a,b,c,d,e,f]`（与 CSS `matrix()` 同序，CSS px）：此时裁剪圆角矩形位于局部坐标，经 `(a*x+c*y+e,b*x+d*y+f)` 映射到当前坐标系（旋转、斜切祖先下的子框架内容盒）。缺省即当前坐标系，不带该字段的帧与旧版逐字节相同。 |
+| `pop` | 结束最近一次 `push` / `push_shadow` / `push_path` / `push_outside` 打开的图层，按该图层的方式合成，再覆盖到父层。`push` 层应用裁剪与透明度。结束 `push_transform` 分组时恢复进入分组前的坐标系。 |
+| `push_transform` | 变换分组，`matrix` 为 3×3 射影矩阵（行主序，作用于 CSS px 列向量 `(x, y, 1)`，结果点为 `(X/W, Y/W)`）。分组内全部命令（含 `push` / `push_outside` 的裁剪矩形、`push_path` 的路径、`stroke` 的轮廓）使用分组的局部坐标；嵌套分组的矩阵依次相乘。末行为 `(0, 0, 1)` 时是 2D 仿射，与裁剪的仿射 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`；3D 变换已按 Blink 的展平规则投影到 z = 0 平面，带透视时末行非零。分组本身不建立透明图层，用 `pop` 结束。 |
 | `push_shadow` | 新透明图层，带 `shadows` 投影列表。每个投影有 `offset=[dx,dy]`、`blur` 与直通 RGBA8 `color`，偏移与模糊半径为 CSS px。出栈时按 Blink 文字投影滤镜合成，详见下文。 |
 | `push_path` | 新透明图层，带 `fill_rule`（`nonzero` / `evenodd`）与 `path` 路径。出栈时用路径蒙版裁剪图层，再覆盖到父层。可选 `antialias`，缺省为 `true`（抗锯齿蒙版）；为 `false` 时蒙版按像素中心取舍。 |
 | `push_outside` | 新透明图层，带 `clip`（`rect` 与 `radii`，同 `push`）。出栈时只保留圆角矩形之外的部分（抗锯齿），即 Skia 的 `ClipOp::kDifference`。圆角矩形为空时不裁剪。 |
@@ -60,8 +61,9 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 - 新增 `push_shadow`、`push_path` 和 `push_outside` 三种入栈命令。它们和 `push` 共用同一个图层栈，都由 `pop` 结束。绘制端需要记录每层的种类，才能在出栈时选择合成方式。
 - `push_path` 有可选字段 `antialias`。缺省为 `true`，序列化时省略。边框的硬斜接会写 `false`，绘制端必须据此关闭蒙版抗锯齿。
 - 新增绘制命令 `stroke`。绘制端要按上文的起点、方向和相位构造路径，再套虚线效果描边。tiny-skia 端用 `StrokeDash`，Windows Skia 端用 `SkDashPathEffect`。
+- 新增变换分组 `push_transform`，同样由 `pop` 结束，但不建立透明图层，只改变分组内命令的坐标系，详见「变换」。
 - 原有命令的字段与语义没有变化。不含投影、路径裁剪和非实线边框的页面，除版本号外与 fl-display/1 帧逐字节相同。实线边框的命令不变。含点线、虚线、双线、groove、ridge 边框的页面会改用上述命令。
-- 旧版 `--display-list-out` 不输出投影、路径裁剪、圆角外裁剪和描边。
+- 旧版 `--display-list-out` 不输出投影、路径裁剪、圆角外裁剪、描边和变换分组。
 
 ## 字形与生成资源
 
@@ -69,7 +71,17 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 
 阴影和渐变复用图片资源表。Windows 原生端可直接处理受限的圆角线性渐变和装饰线图案，避免透明边缘经过两次预乘和舍入。其他渐变与模糊阴影在需要帧时才栅格化。先在设备坐标中计算位置与覆盖，再沿整数设备像素切片，以免接缝重置颜色停止点、抖动相位或阴影模糊。单资源和整帧预算仍单独检查。横排装饰以字形轮廓和装饰带的交点判断避让。Windows 原生端在一帧内复用波浪线蒙版，通用绘制端保留独立的静态图元。
 
-横排文字在行内保留整形精度，按实际行框与基线分量完成定位。双向文字以视觉段确定起点和绘制顺序，注释和脱流元素不会打断连续文字的笔尖。普通定位盒、负层级、透明组和变换盒依层叠顺序绘制，裁剪边界内的定位后代保留局部裁剪。滚动合成层可独立使用灰阶抗锯齿。
+横排文字在行内保留整形精度，按实际行框与基线分量完成定位。双向文字以视觉段确定起点和绘制顺序，注释和脱流元素不会打断连续文字的笔尖。普通定位盒、负层级、透明组和变换盒依层叠顺序绘制，裁剪边界内的定位后代保留局部裁剪。
+
+## 变换
+
+CSS Transforms 1/2 的全部变换函数（含 `skew`、`matrix`、`matrix3d`、3D 旋转与 `perspective()`）、独立属性 `translate` / `rotate` / `scale`、`transform-origin`（含 z）、`transform-box`、`perspective`、`perspective-origin`、`transform-style` 与 `backface-visibility` 都由引擎求出 4×4 矩阵。只含 2D 平移与缩放的变换直接改写命令坐标；其余变换把元素的整棵子树放进 `push_transform` 分组，子树在变换前的局部坐标中绘制，溢出裁剪随分组一起变换，祖先裁剪作用在变换后的内容上。
+
+累积矩阵遵循 Blink 的展平规则：父元素的 `transform-style` 用值不是 `preserve-3d`（含被 `overflow`、`opacity`、滤镜强制为 `flat` 的情形）时，继承的矩阵在进入子元素前展平到 z = 0 平面；容器的 `perspective` 围绕 `perspective-origin` 作用于子元素。`backface-visibility: hidden` 按 3D 上下文中的累积矩阵判断背面，背面朝向观察者或矩阵不可逆时整组不绘制。同一 3D 上下文中的平面按树序绘制，不做 cc 的深度排序与平面切分。
+
+L1（getBoundingClientRect）记录变换后四边形的包围盒；跨过投影中心的平面先在齐次空间裁到 w > 0 一侧再求包围盒。命中测试使用 `LayoutOutput::hit_map`，按绘制顺序取最上层、并按变换后的实际形状与各级祖先裁剪判断，而不是 L1 的轴对齐包围盒。
+
+通用 CPU 绘制端把分组在局部坐标单独栅格化，再按射影矩阵逐像素逆映射、双线性采样后合成；Windows Skia 端直接把矩阵并入画布矩阵绘制。滚动合成层可独立使用灰阶抗锯齿。
 
 ## 与对照格式解耦（Issue #58）
 
@@ -86,10 +98,10 @@ Issue #58 的三个开放问题按最小且完整的方案定下，理由如下�
 | 扁平列表 push/pop 还是图层树 | 扁平 `commands`，`push` / `pop` 成对 | 宿主（Impeller、tiny-skia、Skia）的保存 / 恢复图层 API 都是栈式的，扁平列表可以流式绘制、按下标定位差异；栈不平衡判为错误 |
 | 图片跨 FFI 怎么引用 | 帧内资源表 `images`（内嵌 data URL），命令按下标引用，同内容复用同一编号 | 帧自包含，绘制端不需要再访问文件系统或网络；宿主若要零拷贝，可在 FFI 层把资源表换成句柄表，命令格式不变 |
 
-变换不单设命令：引擎把轴对齐的缩放与平移直接作用到所有坐标（盒、字形原点、装饰线），字形自身的倾斜 / 竖排旋转进入 `glyph_run.linear`；目前支持的非轴对齐情形（无子内容的纯色盒旋转，`rotated_surface.rs`）在引擎内转成矢量图片资源。这样绘制端只需实现矩形、字形和图片三类图元，不需要变换栈，也就不会出现两端矩阵乘法顺序或舍入不同的问题。带内容的任意变换尚未覆盖（见下「验证边界」），真正需要时再以新版本 `fl-display/2` 增加变换命令，不在 `/1` 里预留未实现的语义。参考绘制端是 `fl-engine` 命令行里的 `painter.rs`（tiny-skia，标量实现、超越函数走 libm），只按帧绘制、不再排版，CI 的引擎核心矩阵用它出 L2 帧。
+变换在 fl-display/1 不单设命令：引擎把轴对齐的缩放与平移直接作用到所有坐标（盒、字形原点、装饰线），字形自身的倾斜 / 竖排旋转进入 `glyph_run.linear`，无子内容的纯色盒旋转（`rotated_surface.rs`）在引擎内转成矢量图片资源。带内容的任意变换在 fl-display/2 用 `push_transform` 分组表示（见上「变换」），轴对齐的缩放与平移仍直接改写坐标。参考绘制端是 `fl-engine` 命令行里的 `painter.rs`（tiny-skia，标量实现、超越函数走 libm），只按帧绘制、不再排版，CI 的引擎核心矩阵用它出 L2 帧。
 
 ## 验证边界
 
 命令行默认使用 tiny-skia 和整形时的字形轮廓。可选的 Windows Skia 端通过本机字体栅格器绘制相同字形，两者均独立于浏览器。与 Chromium 的图片对照按 [L2](conformance.md) 执行。L3 始终用同一绘制端对 WPT 的两页作直接比较。CPU 结果不能代替 Flutter / Impeller 的最终截图。
 
-`clip-path` 的 `url()` 引用、变换文字的投影偏移随变换旋转，以及行内框的 clip-path 尚未覆盖。也尚未覆盖完整的层叠上下文、所有变换、彩色字体图层、复杂 SVG、所有渐变语法和完整的字体样式匹配。旧版 `--display-list-out` 仍输出简化命令，不描述新图层与资源；子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
+`clip-path` 的 `url()` 引用与行内框的 clip-path 尚未覆盖。也尚未覆盖完整的层叠上下文、3D 上下文内的深度排序、彩色字体图层、复杂 SVG、所有渐变语法和完整的字体样式匹配。Windows Skia 端在 `push_transform` 分组内的投影偏移仍按设备坐标施加，不随变换旋转。旧版 `--display-list-out` 仍输出简化命令，不描述新图层与资源；子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。

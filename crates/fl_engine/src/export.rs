@@ -14,6 +14,9 @@ use fl_tree::{BoxNode, Cluster, DumpMeta, LayoutDump, Size, TextRun, SCHEMA};
 pub struct LayoutOutput {
     pub display_list: DisplayList,
     pub layout_dump: LayoutDump,
+    /// 按绘制顺序排列的命中区域。带旋转、斜切或透视的元素按变换后的实际形状命中，
+    /// 而不是 `layout_dump` 里的轴对齐包围盒（CSS Transforms 1 §6）。
+    pub hit_map: crate::transform3d::HitMap,
 }
 
 impl From<Rect> for fl_tree::Rect {
