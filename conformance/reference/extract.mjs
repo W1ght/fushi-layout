@@ -619,7 +619,7 @@ export async function extractCase(cdp, file, caseId, ctx) {
             if (expression) return evaluateOrThrow(cdp, sid, expression, '预热锁定字体');
           }).catch((error) => { preloadError = error; }).finally(resume);
         } else {
-          resume();
+          void resume();
         }
         return;
       }
