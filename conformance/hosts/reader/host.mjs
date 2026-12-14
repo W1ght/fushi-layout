@@ -52,7 +52,7 @@ import {
   parseCli,
   usage,
 } from '../../reference/common.mjs';
-import { Cdp, createPageTarget, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
+import { assertNativeMetrics, Cdp, createPageTarget, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
 import {
   collectEmbedded,
   supplementalFamilies,
@@ -577,17 +577,23 @@ export function referenceProblems(s) {
  * @returns {Promise<{ root: object, features: Record<string, string[]> | null, frozen: { html: string, notes: string[], compatMode: string } | null, problems: string[], restored: boolean, compatMode: string, errors: string[] }>}
  */
 async function renderPage(cdp, job) {
-  const targetId = await createPageTarget(cdp);
+  const p = job.profile;
+  // #41：窗口按档位视口创建、浏览器以档位 DPR 启动（见 render），原生度量从第一帧起就是档位取值。
+  const targetId = await createPageTarget(cdp, { width: p.width, height: p.height });
   /** @type {() => void} */
   let offFetch = () => {};
   try {
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    const p = job.profile;
+    // #41：设备模拟对导航后的新文档异步补发；原生度量与档位不同则首次布局之后才落地、引出样式重算。
+    // 先确认原生度量已等于档位取值，下面的设备模拟才不改变设备像素比与视口。
+    await assertNativeMetrics(cdp, sid, { vw: p.width, vh: p.height, dpr: p.dpr });
     await Promise.all([
       cdp.send('Page.enable', {}, sid),
       cdp.send('DOM.enable', {}, sid),
       cdp.send('CSS.enable', {}, sid),
       cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*://*' }] }, sid),
+      // #41：并发时别的页面开关窗口会改变本窗口的激活 / 焦点状态；焦点模拟让每个页面始终聚焦且激活。
+      cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sid),
       cdp.send(
         'Emulation.setDeviceMetricsOverride',
         { width: p.width, height: p.height, deviceScaleFactor: p.dpr, mobile: p.mobile },
@@ -767,111 +773,123 @@ async function render(argv) {
     }
   }
   if (jobs.length === 0) usage('没有匹配的用例');
-  // 参考端走 --remote-debugging-pipe：单条 CDP 消息没有上限，大章节的 L1 一次取回。
-  const { proc, transport, profile: userDir } = await launch(o.chrome, o.timeout);
-  const off = onInterrupt(() => {
-    proc.kill();
-    rmSync(userDir, { recursive: true, force: true });
-  });
+  // #41：设备模拟对导航后的新文档异步补发，原生设备像素比与档位不同时，首次布局之后才落地、引出样式重算。
+  // 设备像素比是整个浏览器的启动参数（--force-device-scale-factor），所以按档位 DPR 分组，每组单独启动浏览器。
+  /** @type {Map<number, typeof jobs>} */
+  const byDpr = new Map();
+  for (const j of jobs) {
+    const dpr = /** @type {import('./profiles.mjs').Profile} */ (profiles.get(j.profile)).dpr;
+    const group = byDpr.get(dpr);
+    if (group) group.push(j);
+    else byDpr.set(dpr, [j]);
+  }
   let failures = 0;
-  try {
-    const cdp = await Cdp.connect(transport, o.timeout);
-    const { product } = await cdp.send('Browser.getVersion');
-    const engine = `chromium/${product.split('/')[1] ?? product}`;
-    manifest.chromium = engine;
-    let next = 0;
-    let done = 0;
-    const worker = async () => {
-      while (next < jobs.length) {
-        const j = jobs[next++];
-        const p = /** @type {import('./profiles.mjs').Profile} */ (profiles.get(j.profile));
-        const caseId = `${j.book}/${chapterDir(j.index)}/${j.profile}`;
-        const dir = caseDir(join(out, manifest.run), j.book, j.index, j.profile);
-        // 渲染未完成时不能继续消费旧的通过记录。
-        writeJson(join(dir, 'render.json'), { ok: false, caseId });
-        /** @type {Record<string, unknown>} */
-        const info = { caseId, version: crypto.randomUUID(), book: j.book, chapter: j.index, profile: j.profile, group: p.group };
-        try {
-          /** @type {Awaited<ReturnType<typeof renderPage>> | null} */
-          let live = null;
-          let pageFile = j.served.file;
-          if (!p.staticPage) {
-            // 分页参考组：按阅读器装配顺序注入脚本，再定格成无脚本静态页。
-            live = await renderPage(cdp, {
-              url: pathToFileURL(j.served.file).href,
-              profile: p,
-              inject: { engine: j.served.engine, boot: j.served.boot },
-              timeout: o.timeout,
-              freeze: true,
-              features: false,
-            });
-            writeDump(join(dir, 'live.json'), engine, caseId, p, live.root);
-            pageFile = j.served.file.replace(/\.html$/, '.frozen.html');
-            writeFileSync(pageFile, live.frozen?.html ?? '');
-          }
-          // 主对照组直接渲染静态页；参考组渲染定格页。
-          const ref = await renderPage(cdp, {
-            url: pathToFileURL(pageFile).href,
-            profile: p,
-            inject: null,
-            timeout: o.timeout,
-            freeze: false,
-            features: true,
-          });
-          writeDump(join(dir, 'frozen.json'), engine, caseId, p, ref.root);
-          writeJson(join(dir, 'features.json'), ref.features);
-          const problems = [...new Set([...(live?.problems ?? []), ...ref.problems])];
-          // 诊断变体：去掉引擎加载不了的 @font-face 后同样交给 Chromium 渲染一遍（参考端同输入）。
-          if (p.staticPage && ref.compatMode !== 'CSS1Compat') problems.push('non-standard-mode');
-          if (live && !live.restored) problems.push('restore-incomplete');
-          if (live?.errors.length || ref.errors.length) problems.push('page-error');
-          const diag = buildDiag(pageFile, j.profile, join(out, manifest.run, 'books', j.book));
-          if (diag) {
-            const d = await renderPage(cdp, {
-              url: pathToFileURL(diag.file).href,
+  let done = 0;
+  for (const [dpr, group] of byDpr) {
+    // 参考端走 --remote-debugging-pipe：单条 CDP 消息没有上限，大章节的 L1 一次取回。
+    const { proc, transport, profile: userDir } = await launch(o.chrome, o.timeout, { deviceScaleFactor: dpr });
+    const off = onInterrupt(() => {
+      proc.kill();
+      rmSync(userDir, { recursive: true, force: true });
+    });
+    try {
+      const cdp = await Cdp.connect(transport, o.timeout);
+      const { product } = await cdp.send('Browser.getVersion');
+      const engine = `chromium/${product.split('/')[1] ?? product}`;
+      manifest.chromium = engine;
+      let next = 0;
+      const worker = async () => {
+        while (next < group.length) {
+          const j = group[next++];
+          const p = /** @type {import('./profiles.mjs').Profile} */ (profiles.get(j.profile));
+          const caseId = `${j.book}/${chapterDir(j.index)}/${j.profile}`;
+          const dir = caseDir(join(out, manifest.run), j.book, j.index, j.profile);
+          // 渲染未完成时不能继续消费旧的通过记录。
+          writeJson(join(dir, 'render.json'), { ok: false, caseId });
+          /** @type {Record<string, unknown>} */
+          const info = { caseId, version: crypto.randomUUID(), book: j.book, chapter: j.index, profile: j.profile, group: p.group };
+          try {
+            /** @type {Awaited<ReturnType<typeof renderPage>> | null} */
+            let live = null;
+            let pageFile = j.served.file;
+            if (!p.staticPage) {
+              // 分页参考组：按阅读器装配顺序注入脚本，再定格成无脚本静态页。
+              live = await renderPage(cdp, {
+                url: pathToFileURL(j.served.file).href,
+                profile: p,
+                inject: { engine: j.served.engine, boot: j.served.boot },
+                timeout: o.timeout,
+                freeze: true,
+                features: false,
+              });
+              writeDump(join(dir, 'live.json'), engine, caseId, p, live.root);
+              pageFile = j.served.file.replace(/\.html$/, '.frozen.html');
+              writeFileSync(pageFile, live.frozen?.html ?? '');
+            }
+            // 主对照组直接渲染静态页；参考组渲染定格页。
+            const ref = await renderPage(cdp, {
+              url: pathToFileURL(pageFile).href,
               profile: p,
               inject: null,
               timeout: o.timeout,
               freeze: false,
               features: true,
             });
-            writeDump(join(dir, 'diag.json'), engine, caseId, p, d.root);
-            writeJson(join(dir, 'diag.features.json'), d.features);
-            info.diagFile = diag.file;
-            info.diagProblems = diag.problems;
-            info.diagReferenceProblems = d.problems;
+            writeDump(join(dir, 'frozen.json'), engine, caseId, p, ref.root);
+            writeJson(join(dir, 'features.json'), ref.features);
+            const problems = [...new Set([...(live?.problems ?? []), ...ref.problems])];
+            // 诊断变体：去掉引擎加载不了的 @font-face 后同样交给 Chromium 渲染一遍（参考端同输入）。
+            if (p.staticPage && ref.compatMode !== 'CSS1Compat') problems.push('non-standard-mode');
+            if (live && !live.restored) problems.push('restore-incomplete');
+            if (live?.errors.length || ref.errors.length) problems.push('page-error');
+            const diag = buildDiag(pageFile, j.profile, join(out, manifest.run, 'books', j.book));
+            if (diag) {
+              const d = await renderPage(cdp, {
+                url: pathToFileURL(diag.file).href,
+                profile: p,
+                inject: null,
+                timeout: o.timeout,
+                freeze: false,
+                features: true,
+              });
+              writeDump(join(dir, 'diag.json'), engine, caseId, p, d.root);
+              writeJson(join(dir, 'diag.features.json'), d.features);
+              info.diagFile = diag.file;
+              info.diagProblems = diag.problems;
+              info.diagReferenceProblems = d.problems;
+            }
+            Object.assign(info, {
+              ok: true,
+              pageFile,
+              reference: problems.length ? 'undetermined' : 'ok',
+              referenceProblems: problems,
+              restored: live?.restored,
+              jsErrors: live?.errors.length,
+              freezeNotes: live?.frozen?.notes,
+              liveCompatMode: live?.compatMode,
+              compatMode: ref.compatMode,
+            });
+          } catch (e) {
+            failures++;
+            // error 原文只留在本机 render.json；summary.json 只用 errorKind（不含路径 / 文件名）。
+            Object.assign(info, { ok: false, error: e instanceof Error ? e.message : String(e), errorKind: errorKind(e) });
           }
-          Object.assign(info, {
-            ok: true,
-            pageFile,
-            reference: problems.length ? 'undetermined' : 'ok',
-            referenceProblems: problems,
-            restored: live?.restored,
-            jsErrors: live?.errors.length,
-            freezeNotes: live?.frozen?.notes,
-            liveCompatMode: live?.compatMode,
-            compatMode: ref.compatMode,
-          });
-        } catch (e) {
-          failures++;
-          // error 原文只留在本机 render.json；summary.json 只用 errorKind（不含路径 / 文件名）。
-          Object.assign(info, { ok: false, error: e instanceof Error ? e.message : String(e), errorKind: errorKind(e) });
+          writeJson(join(dir, 'render.json'), info);
+          done++;
+          if (done % 10 === 0 || done === jobs.length) console.log(`render ${done}/${jobs.length}`);
         }
-        writeJson(join(dir, 'render.json'), info);
-        done++;
-        if (done % 10 === 0 || done === jobs.length) console.log(`render ${done}/${jobs.length}`);
+      };
+      await Promise.all(Array.from({ length: Math.max(1, Math.min(o.concurrency, group.length)) }, worker));
+      cdp.ws.close();
+    } finally {
+      off();
+      proc.kill();
+      await new Promise((ok) => (proc.exitCode !== null ? ok(undefined) : proc.once('exit', ok)));
+      try {
+        rmSync(userDir, { recursive: true, force: true });
+      } catch {
+        // Windows 上 Chromium 子进程偶尔晚释放文件锁，临时目录留给系统清理。
       }
-    };
-    await Promise.all(Array.from({ length: Math.max(1, Math.min(o.concurrency, jobs.length)) }, worker));
-    cdp.ws.close();
-  } finally {
-    off();
-    proc.kill();
-    await new Promise((ok) => (proc.exitCode !== null ? ok(undefined) : proc.once('exit', ok)));
-    try {
-      rmSync(userDir, { recursive: true, force: true });
-    } catch {
-      // Windows 上 Chromium 子进程偶尔晚释放文件锁，临时目录留给系统清理。
     }
   }
   writeJson(join(out, 'manifest.json'), manifest);
