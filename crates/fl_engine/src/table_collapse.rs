@@ -18,7 +18,7 @@
 //! - 单元格块尺寸只累计未折叠的行，起始行折叠的单元格块尺寸为 0（`ComputeCellBlockSize`）；
 //! - 折叠的行整棵子树不绘制（`SetIsHiddenDueToLayout`）。
 
-use super::table_borders::INLINE_END;
+use super::table_borders::{INLINE_END, INLINE_START};
 use super::table_grid::GridCell;
 use super::table_layout::{table_sections, Plan, RowPlan};
 use super::{LayoutContext, NodeId};
@@ -33,7 +33,7 @@ impl Plan {
     /// 折叠后的列位置（`ComputeLocationsFromColumns(shrink_collapsed = true)`）：可合并列与折叠列
     /// 宽 0、不占间距，位于前一列的终点。
     pub fn collapsed_column_offsets(&self, widths: &[f64]) -> Vec<(f64, f64)> {
-        let mut cursor = self.edges[super::table_borders::INLINE_START] + self.spacing[0];
+        let mut cursor = self.content_edge(INLINE_START) + self.spacing[0];
         let mut last_end = cursor;
         widths
             .iter()
@@ -60,10 +60,14 @@ impl Plan {
     }
 
     /// 折叠列后表格的行内尺寸（`ComputeTableSizeFromColumns`）：最后一列的终点加行内终点的
-    /// 边与一份间距，不小于标题最小尺寸。
+    /// 边与一份间距，不小于标题最小尺寸。Blink 这里用 `BorderPadding`（不含滚动条），
+    /// 所以去掉列位置里行内起点一侧的滚动条。
     pub fn collapsed_inline_size(&self, offsets: &[(f64, f64)], caption_min: f64) -> f64 {
         match offsets.last() {
-            Some(&(_, end)) => (end + self.edges[INLINE_END] + self.spacing[0]).max(caption_min),
+            Some(&(_, end)) => {
+                (end - self.scrollbar[INLINE_START] + self.edges[INLINE_END] + self.spacing[0])
+                    .max(caption_min)
+            }
             None => caption_min,
         }
     }

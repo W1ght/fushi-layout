@@ -224,18 +224,77 @@ fn stable_scrollbar_gutter_shrinks_flex_and_grid_containers() {
     check(&b.children[0], [0., 0., 200., 50.]);
 }
 
+/// 表格与第一个单元格（及第一个行组）相对表格边框盒的矩形。
+fn table_parts(table_style: &str, cell: &str) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    let b = body(&format!(
+        "<table style='{table_style}'><tbody><tr><td style='padding:0'>{cell}</td></tr></tbody></table>"
+    ));
+    let t = find(&b, "table").unwrap().rect;
+    let rel = |r: Rect| [r.x - t.x, r.y - t.y, r.width, r.height];
+    (
+        [0., 0., t.width, t.height],
+        rel(find(&b, "td").unwrap().rect),
+        rel(find(&b, "tbody").unwrap().rect),
+    )
+}
+
 #[test]
 fn stable_scrollbar_gutter_on_tables_follows_the_hidden_only_rule() {
-    let table = |overflow: &str| {
-        let b = body(&format!(
-            "<table style='overflow:{overflow};scrollbar-gutter:stable;width:200px;border-spacing:0'><tr><td style='padding:0;height:10px'></td></tr></table>"
-        ));
-        find(&b, "td").unwrap().rect.width
-    };
-    // 表格只保留 overflow: hidden（滚动容器，预留稳定槽）；auto / scroll 计算为 visible。
-    assert_eq!(table("hidden"), 185.);
-    assert_eq!(table("auto"), 200.);
-    assert_eq!(table("scroll"), 200.);
+    // 期望值均为 CfT 158（Linux，--hide-scrollbars，即参考端启动参数）的 getBoundingClientRect 实测。
+    // Blink `TableLayoutAlgorithm::Layout` 用不含滚动条的 `BorderPadding()` 求列宽与表格尺寸，
+    // `GenerateFragment` 才用 `BorderScrollbarPadding()` 放置行组：槽不让列变窄，只把网格往行内终点推，
+    // 行组的宽度扣掉槽。表格只保留 overflow: hidden（滚动容器）；auto / scroll 计算为 visible。
+    let block = "<div style='height:10px'></div>";
+    let base = "border-spacing:0;width:200px;scrollbar-gutter:stable";
+    for (overflow, section) in [("hidden", 185.), ("auto", 200.), ("scroll", 200.)] {
+        let (table, td, tbody) = table_parts(&format!("{base};overflow:{overflow}"), block);
+        assert_eq!(table, [0., 0., 200., 10.], "overflow:{overflow}");
+        assert_eq!(td, [0., 0., 200., 10.], "overflow:{overflow}");
+        assert_eq!(tbody, [0., 0., section, 10.], "overflow:{overflow}");
+    }
+    // both-edges：行内起点一侧的槽把单元格右移 15，宽度不变（溢出表格）；行组宽 200 - 30。
+    let gutter = "border-spacing:0;overflow:hidden;scrollbar-gutter:stable both-edges";
+    let (table, td, tbody) = table_parts(&format!("{gutter};width:200px"), block);
+    assert_eq!(table, [0., 0., 200., 10.]);
+    assert_eq!(td, [15., 0., 200., 10.]);
+    assert_eq!(tbody, [15., 0., 170., 10.]);
+    // 边框 5、内边距 3：border-box 与 content-box 都不为槽多留宽度。
+    let edges = "border:5px solid;padding:3px";
+    let (table, td, tbody) = table_parts(
+        &format!("{gutter};width:200px;box-sizing:border-box;{edges}"),
+        block,
+    );
+    assert_eq!(table, [0., 0., 200., 26.]);
+    assert_eq!(td, [23., 8., 184., 10.]);
+    assert_eq!(tbody, [23., 8., 154., 10.]);
+    let (table, td, tbody) = table_parts(
+        &format!("{gutter};width:200px;box-sizing:content-box;{edges}"),
+        block,
+    );
+    assert_eq!(table, [0., 0., 216., 26.]);
+    assert_eq!(td, [23., 8., 200., 10.]);
+    assert_eq!(tbody, [23., 8., 170., 10.]);
+    // 合并边框：外缘半宽 2.5，内边距不生效。
+    let (table, td, _) = table_parts(
+        &format!("{gutter};width:200px;border-collapse:collapse;border:5px solid"),
+        block,
+    );
+    assert_eq!(table, [0., 0., 200., 20.]);
+    assert_eq!(td, [17.5, 2.5, 195., 15.]);
+    // 间距 4、内边距 2、auto 宽度：槽不计入内在尺寸。
+    let wide = "<div style='width:100px;height:10px'></div>";
+    let (table, td, _) = table_parts(&format!("{gutter};border-spacing:4px;padding:2px"), wide);
+    assert_eq!(table, [0., 0., 112., 22.]);
+    assert_eq!(td, [21., 6., 100., 10.]);
+    // 竖排：行内轴为竖直方向，槽在上下两侧，单元格下移 15，高度不变。
+    let square = "<div style='width:100px;height:100px'></div>";
+    let (table, td, tbody) = table_parts(
+        &format!("{gutter};writing-mode:vertical-rl;height:200px"),
+        square,
+    );
+    assert_eq!(table, [0., 0., 100., 200.]);
+    assert_eq!(td, [0., 15., 100., 200.]);
+    assert_eq!(tbody, [0., 15., 100., 170.]);
 }
 
 #[test]

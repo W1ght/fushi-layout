@@ -105,8 +105,9 @@ impl LayoutContext<'_> {
             block += size;
         }
         let [_, gb] = plan.spacing;
-        let first_row =
-            block + plan.edges[BLOCK_START] + if plan.grid.rows.is_empty() { 0. } else { gb };
+        let first_row = block
+            + plan.content_edge(BLOCK_START)
+            + if plan.grid.rows.is_empty() { 0. } else { gb };
 
         let side_bs = plan.side(BLOCK_START);
         let side_be = plan.side(BLOCK_END);
@@ -172,7 +173,8 @@ impl LayoutContext<'_> {
         } else {
             (row_offsets[rows.sizes.len()] + gb).max(target.unwrap_or(0.))
         };
-        let after_grid = block + plan.edges[BLOCK_START] + grid_block + plan.edges[BLOCK_END];
+        let after_grid =
+            block + plan.content_edge(BLOCK_START) + grid_block + plan.content_edge(BLOCK_END);
         let mut total = after_grid;
         let mut bottom_placed = Vec::new();
         for c in bottom_captions {
@@ -212,8 +214,11 @@ impl LayoutContext<'_> {
             );
         }
         let [gi, _] = plan.spacing;
-        let track_start = plan.edges[INLINE_START] + gi;
-        let track = (height - plan.edges[INLINE_START] - plan.edges[INLINE_END] - 2. * gi).max(0.);
+        // 同横排：行组与行按 `BorderScrollbarPadding` 放置。
+        let track_start = plan.content_edge(INLINE_START) + gi;
+        let track =
+            (height - plan.content_edge(INLINE_START) - plan.content_edge(INLINE_END) - 2. * gi)
+                .max(0.);
         let row_y = physical_y(track_start, track);
         for (i, row) in plan.grid.rows.iter().enumerate() {
             let start = first_row + row_offsets[i];

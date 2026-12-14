@@ -40,8 +40,12 @@ pub(super) struct Plan {
     /// 各列是否 `visibility: collapse`（与 `grid.columns` 等长），见 table_collapse.rs。
     pub collapsed_columns: Vec<bool>,
     /// 表格自身的逻辑边（块起点、行内终点、块终点、行内起点）：分离模型为边框加内边距，
-    /// 合并模型为外缘半宽（内边距不生效）。
+    /// 合并模型为外缘半宽（内边距不生效）。即 Blink 的 `BorderPadding`，不含滚动条：
+    /// 列约束、表格行内尺寸与内在尺寸都只用它（`TableLayoutAlgorithm::Layout`）。
     pub edges: [f64; 4],
+    /// 滚动条与 `scrollbar-gutter` 的逻辑四边（同 `edges` 的顺序）。只在放置行组、行、单元格与列时
+    /// 叠加到 `edges` 上（`GenerateFragment` 用 `BorderScrollbarPadding`），见 [`Plan::content_edge`]。
+    pub scrollbar: [f64; 4],
     /// 逻辑方向的间距：行内、块轴。合并模型为 0。
     pub spacing: [f64; 2],
     pub fixed: bool,
@@ -78,6 +82,11 @@ impl Plan {
         }
     }
 
+    /// 放置网格内容所用的逻辑边：`edges` 加滚动条（Blink `BorderScrollbarPadding`）。
+    pub fn content_edge(&self, logical: usize) -> f64 {
+        self.edges[logical] + self.scrollbar[logical]
+    }
+
     /// 某个逻辑边对应的物理边。
     pub fn side(&self, logical: usize) -> usize {
         physical_side(self.writing_mode, self.direction, logical)
@@ -92,10 +101,10 @@ impl Plan {
         out
     }
 
-    /// 列宽分配后各列的行内起止偏移（相对表格边框盒的行内起点）。
+    /// 列宽分配后各列的行内起止偏移（相对表格边框盒的行内起点，含行内起点一侧的滚动条）。
     /// 可合并列宽度为 0，也不占间距。
     pub fn column_offsets(&self, widths: &[f64]) -> Vec<(f64, f64)> {
-        let mut cursor = self.edges[INLINE_START] + self.spacing[0];
+        let mut cursor = self.content_edge(INLINE_START) + self.spacing[0];
         let mut last_end = cursor;
         widths
             .iter()
@@ -411,19 +420,17 @@ impl LayoutContext<'_> {
         let borders = collapsed.then(|| self.collapse_borders(id, &grid));
         let (wm, dir) = (style.writing_mode, style.direction);
         let physical = |l: usize| physical_side(wm, dir, l);
-        // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间，
-        // 与边框（分离或折叠后的半边框）、内边距一起从表格网格的可用空间中扣除
+        // Blink `TableLayoutAlgorithm::Layout` 用 `BorderPadding()`（边框——分离或折叠后的半边框——
+        // 加内边距，不含滚动条）求列约束、分配列宽与表格行内尺寸；`GenerateFragment` 才改用
+        // `BorderScrollbarPadding()` 放置行组：行组从滚动条内侧起排、宽度扣掉滚动条，但单元格仍取
+        // 按 `BorderPadding` 分好的列宽。所以 `scrollbar-gutter` 不让列变窄，只把网格朝行内终点推开
         // （表格只可能是 overflow: hidden，见 effects.rs 的 AdjustOverflow）。
-        let scrollbar = self.scrollbar_strut(id, &style);
+        let strut = self.scrollbar_strut(id, &style);
+        let scrollbar: [f64; 4] = std::array::from_fn(|l| strut[physical(l)]);
         let edges: [f64; 4] = match &borders {
-            Some(b) => {
-                let half = b.table_half();
-                std::array::from_fn(|l| half[l] + scrollbar[physical(l)])
-            }
+            Some(b) => b.table_half(),
             None => std::array::from_fn(|l| {
-                style.border_width[physical(l)]
-                    + style.padding[physical(l)]
-                    + scrollbar[physical(l)]
+                style.border_width[physical(l)] + style.padding[physical(l)]
             }),
         };
         let [sx, sy] = style.table.spacing;
@@ -475,6 +482,7 @@ impl LayoutContext<'_> {
             columns: Vec::new(),
             collapsed_columns: Vec::new(),
             edges,
+            scrollbar,
             spacing,
             fixed,
             min: 0.,
@@ -902,8 +910,9 @@ impl LayoutContext<'_> {
         }
         let grid_top = y;
         let [gx, gy] = plan.spacing;
-        let first_row =
-            grid_top + plan.edges[BLOCK_START] + if plan.grid.rows.is_empty() { 0. } else { gy };
+        let first_row = grid_top
+            + plan.content_edge(BLOCK_START)
+            + if plan.grid.rows.is_empty() { 0. } else { gy };
 
         // 第一遍：按列宽排每个单元格，全部放在第一行的位置，之后整体平移。
         let mut measured = Vec::with_capacity(plan.grid.cells.len());
@@ -992,8 +1001,12 @@ impl LayoutContext<'_> {
                 first_cell_baseline = m.baseline.map(|b| cell_y - top + b + shift);
             }
         }
-        let track_start = plan.edges[INLINE_START] + gx;
-        let track = (width - plan.edges[INLINE_START] - plan.edges[INLINE_END] - 2. * gx).max(0.);
+        // `GenerateFragment` 的 section_inline_offset / section_available_inline_size：
+        // 按 `BorderScrollbarPadding` 扣除，行组与行可比单元格窄（列宽不扣滚动条）。
+        let track_start = plan.content_edge(INLINE_START) + gx;
+        let track =
+            (width - plan.content_edge(INLINE_START) - plan.content_edge(INLINE_END) - 2. * gx)
+                .max(0.);
         let row_x = physical_x(track_start, track);
         let mut first = None;
         let mut last = None;
@@ -1048,7 +1061,7 @@ impl LayoutContext<'_> {
             width: size,
             height: sections_size,
         });
-        y = grid_top + plan.edges[BLOCK_START] + grid_block + plan.edges[BLOCK_END];
+        y = grid_top + plan.content_edge(BLOCK_START) + grid_block + plan.content_edge(BLOCK_END);
         for &c in &plan.grid.captions {
             if self.style(c).table.caption_bottom {
                 y += self.layout_block(c, x, y, width, true).border_height;
