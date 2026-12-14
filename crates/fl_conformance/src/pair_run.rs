@@ -28,6 +28,8 @@ use std::process::{Command, Output};
 
 use fl_tree::LayoutDump;
 
+use crate::tool_path;
+
 use crate::diff::{self, Mismatch};
 
 /// 工具错误：外部命令崩溃、用法错误、契约被违反。`summary` 不含任何用例路径或内容，
@@ -141,6 +143,9 @@ impl PairRunner {
             } => {
                 let out_dir = self.work_dir.join("reference-out");
                 reset_dir(&out_dir)?;
+                // node 先解析成绝对路径（`--node` 可给绝对路径；裸名字按 tool_path 规则查找）。
+                let node = tool_path::resolve_executable(node)
+                    .map_err(|e| ToolError::new("参考端找不到 node", e))?;
                 let output = Command::new(node)
                     .arg(script)
                     .args(extra_args)
@@ -205,7 +210,8 @@ impl PairRunner {
                 ("variant", variant),
             ],
         );
-        let mut command = shell_command(&line);
+        let mut command = shell_command(&line)
+            .map_err(|e| ToolError::new("被测端命令启动失败", e.to_string()))?;
         if std::env::var_os(GLYPH_METRICS_ENV).is_none() {
             match &self.reference {
                 // 参考答案由本机 Chrome（extract.mjs）在本轮生成，参考端平台就是本机。
@@ -291,28 +297,28 @@ pub fn fill_template(template: &str, vars: &[(&str, &str)]) -> String {
 
 /// 用平台 shell 执行一行命令，捕获输出（不直接打到终端，避免泄漏用例路径）。
 pub fn run_shell(command_line: &str) -> std::io::Result<Output> {
-    shell_command(command_line).output()
+    shell_command(command_line)?.output()
 }
 
 /// 用平台 shell 执行一行命令的 [`Command`]，调用方可再追加环境变量。
 #[cfg(windows)]
-fn shell_command(command_line: &str) -> Command {
+fn shell_command(command_line: &str) -> std::io::Result<Command> {
     use std::os::windows::process::CommandExt;
-    let mut command = Command::new("cmd");
+    let mut command = Command::new(tool_path::shell().map_err(std::io::Error::other)?);
     command
         .arg("/D")
         .arg("/S")
         .arg("/C")
         .raw_arg(format!("\"{command_line}\""));
-    command
+    Ok(command)
 }
 
 /// 用平台 shell 执行一行命令的 [`Command`]，调用方可再追加环境变量。
 #[cfg(not(windows))]
-fn shell_command(command_line: &str) -> Command {
-    let mut command = Command::new("sh");
+fn shell_command(command_line: &str) -> std::io::Result<Command> {
+    let mut command = Command::new(tool_path::shell().map_err(std::io::Error::other)?);
     command.args(["-c", command_line]);
-    command
+    Ok(command)
 }
 
 /// 子进程的 stdout + stderr，用于工具错误的诊断细节。

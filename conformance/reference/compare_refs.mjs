@@ -24,6 +24,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { isEntryPoint } from './common.mjs';
+import { resolveExecutable } from './proc.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const conformanceDir = resolve(here, '..');
@@ -99,7 +100,7 @@ function keyOf(rel) {
  */
 export function resolveFlBin(flBin) {
   if (flBin) return flBin;
-  const build = spawnSync('cargo', ['build', '-q', '-p', 'fl_conformance'], { cwd: repoRoot, encoding: 'utf8' });
+  const build = spawnSync(resolveExecutable('cargo'), ['build', '-q', '-p', 'fl_conformance'], { cwd: repoRoot, encoding: 'utf8' });
   if (build.status !== 0) {
     throw new Error(`构建 fl-conformance 失败（退出码 ${build.status}）：${build.stderr ?? build.error?.message ?? ''}`);
   }
@@ -146,7 +147,7 @@ export function compareReferenceDirs(cfg) {
   const rulings = loadRulings(bin, cfg.divergencesPath);
   const chromium = new Set(collectJsonRelPaths(cfg.chromiumDir));
   const webkit = new Set(collectJsonRelPaths(cfg.webkitDir));
-  const all = [...new Set([...chromium, ...webkit])].sort();
+  const all = [...new Set([...chromium, ...webkit])].sort((a, b) => a.localeCompare(b, 'en'));
 
   /** @type {DumpKey[]} */
   const identical = [];
