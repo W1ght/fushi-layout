@@ -3932,6 +3932,7 @@ impl<'a> LayoutContext<'a> {
                 && s.float == FloatSide::None
                 && !self.has_transform_group(child, s)
                 && s.color_filters.is_empty()
+                && !s.has_effect_layer()
                 && s.opacity == 1.
                 && !s.has_clip_path()
                 && s.table.role == crate::style::TableRole::Other
@@ -4197,8 +4198,39 @@ impl<'a> LayoutContext<'a> {
             transform_layout::GroupState::Skip => return,
             state => state,
         };
-        let translucent = style.opacity < 1.;
-        if translucent {
+        // Filter Effects 1 §1 / Compositing 1 §3：滤镜 → clip-path → 透明度 → 混合模式。
+        // 透明度、混合模式与背景滤镜合在外层 push_effect，滤镜在 clip-path 之内单独一层。
+        let effect_box = self
+            .paint_boxes
+            .get(&id)
+            .or_else(|| self.box_rects.get(&id))
+            .copied();
+        let outer = style.has_outer_effect();
+        let translucent = style.opacity < 1. && !outer;
+        if outer {
+            let backdrop = effect_box
+                .map(|rect| {
+                    crate::style::fx_style::frame_ops(
+                        &style.fx.backdrop,
+                        style.color,
+                        self.dom,
+                        rect,
+                        scene,
+                    )
+                })
+                .unwrap_or_default();
+            scene.commands.push(Command::PushEffect {
+                opacity: style.opacity,
+                blend: style.fx.blend,
+                filter: Vec::new(),
+                backdrop,
+                clip: effect_box.map(|rect| Clip {
+                    rect,
+                    radii: scale.radii(style, rect),
+                    transform: None,
+                }),
+            });
+        } else if translucent {
             scene.commands.push(Command::Push {
                 opacity: style.opacity,
                 clip: None,
@@ -4206,6 +4238,27 @@ impl<'a> LayoutContext<'a> {
         }
         // clip-path 在透明组之内、背景与盒阴影之前生效，裁剪整个层叠上下文（含层级子项）。
         let shaped = style.has_clip_path() && self.push_clip_path(id, style, scale, scene);
+        let filter_layer = (!style.fx.filter.is_empty()).then(|| {
+            let filter = effect_box
+                .map(|rect| {
+                    crate::style::fx_style::frame_ops(
+                        &style.fx.filter,
+                        style.color,
+                        self.dom,
+                        rect,
+                        scene,
+                    )
+                })
+                .unwrap_or_default();
+            scene.commands.push(Command::PushEffect {
+                opacity: 1.,
+                blend: crate::frame::BlendMode::Normal,
+                filter,
+                backdrop: Vec::new(),
+                clip: None,
+            });
+            scene.commands.len() - 1
+        });
         // 附录 E：负层级在根背景之后、块背景之前；0 层与正层级在全部流内内容之后。
         let mut layers = Vec::new();
         if self.forms_paint_group(id) {
@@ -4411,16 +4464,26 @@ impl<'a> LayoutContext<'a> {
             scene.commands.push(Command::Pop);
         }
         self.paint_layers(&layers[first_normal..], id, canvas, runs, scene, scale);
+        if filter_layer.is_some() {
+            scene.commands.push(Command::Pop);
+        }
         if shaped {
             scene.commands.push(Command::Pop);
         }
-        if translucent {
+        if translucent || outer {
             scene.commands.push(Command::Pop);
         }
         if matches!(group, transform_layout::GroupState::Pushed) {
             scene.commands.push(Command::Pop);
         }
-        crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
+        // 颜色矩阵已烘焙进单幅 SVG 图片时，滤镜层不再重复运行它们。
+        if crate::style::svg_color::finish(scene, filter_start, &style.color_filters) {
+            if let Some(Command::PushEffect { filter, .. }) =
+                filter_layer.and_then(|i| scene.commands.get_mut(i))
+            {
+                filter.retain(|op| !matches!(op, crate::frame::FilterOp::Matrix { .. }));
+            }
+        }
     }
 
     /// CSS Masking 1 §5：clip-path 裁剪元素自身与全部后代（含背景、盒阴影）。

@@ -40,8 +40,15 @@ mod border_complex;
 #[path = "border_measure.rs"]
 mod border_measure;
 
+// push_effect 图层：filter / backdrop-filter / mix-blend-mode，两个绘制端共用滤镜运算。
+#[path = "effect.rs"]
+pub mod effect;
+pub use effect::{BlendMode, FilterOp};
+
 /// fl-display/2 新增 `push_shadow`（文字投影图层）、`push_path`（路径裁剪图层，可选非抗锯齿）、
-/// `push_outside`（圆角矩形外裁剪图层）与 `stroke`（圆角矩形描边），迁移说明见 docs/display.md。
+/// `push_outside`（圆角矩形外裁剪图层）、`stroke`（圆角矩形描边）、`push_transform`（变换分组，
+/// 可选合成层标记）与 `push_effect`（滤镜、背景滤镜与混合模式图层），以及 `push` 裁剪的
+/// 可选仿射，迁移说明见 docs/display.md。
 pub const SCHEMA: &str = "fl-display/2";
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
@@ -162,6 +169,16 @@ pub enum Command {
         matrix: [f64; 9],
         #[serde(default, skip_serializing_if = "is_false")]
         layer: bool,
+    },
+    /// 新透明图层（fl-display/2）。入栈时若 `backdrop` 非空，先读取父层当前像素中
+    /// `clip` 外包的区域，按镜像延拓运行背景滤镜，再以 `clip` 的圆角矩形裁剪画入本层底部。
+    /// 出栈时对整层依次运行 `filter`，乘 `opacity`，再按 `blend` 合成到父层。
+    PushEffect {
+        opacity: f64,
+        blend: BlendMode,
+        filter: Vec<FilterOp>,
+        backdrop: Vec<FilterOp>,
+        clip: Option<Clip>,
     },
     Box {
         rect: Rect,

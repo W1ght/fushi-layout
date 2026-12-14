@@ -14,7 +14,7 @@
 use fl_engine::{
     fonts::LoadedFont,
     fragments::Rect as Bounds,
-    frame::{Clip, Command, DropShadow, PathVerb},
+    frame::{Affine, Clip, Command, DropShadow, FilterOp, PathVerb},
     transform3d::{projective_inverse, projective_mul, Projective, PROJECTIVE_IDENTITY},
 };
 use tiny_skia::{Pixmap, Transform};
@@ -38,6 +38,7 @@ pub(crate) fn group_end(commands: &[Command], index: usize) -> Result<usize, Str
             | Command::PushShadow { .. }
             | Command::PushPath { .. }
             | Command::PushOutside { .. }
+            | Command::PushEffect { .. }
             | Command::PushTransform { .. } => depth += 1,
             Command::Pop => {
                 depth -= 1;
@@ -148,6 +149,68 @@ impl Space {
             .collect()
     }
 
+    /// 滤镜函数映射到画布 CSS px（`push_effect` 的滤镜与背景滤镜在局部坐标里）：
+    /// 颜色矩阵不变；`blur()` 的两轴标准差在轴对齐空间按两轴缩放，否则按
+    /// [`Space::map_shadows`] 的面积等效半径；`drop-shadow()` 同投影；SVG 滤镜的用户空间原点
+    /// 按完整仿射映射（滤镜图本身仍按 DPR 栅格化，不随旋转、斜切变形）。
+    pub(crate) fn map_filters(&self, ops: &[FilterOp]) -> Vec<FilterOp> {
+        let m = &self.0;
+        let axis = m[1] == 0. && m[3] == 0.;
+        let k = (m[0] * m[4] - m[1] * m[3]).abs().sqrt();
+        ops.iter()
+            .map(|op| match op {
+                FilterOp::Matrix { values } => FilterOp::Matrix {
+                    values: values.clone(),
+                },
+                FilterOp::Blur { std_dev: [a, b] } => FilterOp::Blur {
+                    std_dev: if axis {
+                        [a * m[0].abs(), b * m[4].abs()]
+                    } else {
+                        [a * k, b * k]
+                    },
+                },
+                FilterOp::DropShadow { shadow } => FilterOp::DropShadow {
+                    shadow: self.map_shadows(std::slice::from_ref(shadow))[0],
+                },
+                FilterOp::Svg {
+                    resource,
+                    origin: [x, y],
+                } => FilterOp::Svg {
+                    resource: *resource,
+                    origin: [m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]],
+                },
+            })
+            .collect()
+    }
+
+    /// 局部矩形（可带裁剪自身的仿射）映射到画布 CSS px 后的轴对齐包围盒。
+    pub(crate) fn map_bounds(&self, r: &Bounds, affine: Option<Affine>) -> Bounds {
+        let [a, b, c, d, e, f] = affine.unwrap_or([1., 0., 0., 1., 0., 0.]);
+        let m = &self.0;
+        let corners = [
+            [r.x, r.y],
+            [r.x + r.width, r.y],
+            [r.x + r.width, r.y + r.height],
+            [r.x, r.y + r.height],
+        ]
+        .map(|[x, y]| {
+            let (x, y) = (a * x + c * y + e, b * x + d * y + f);
+            [m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]]
+        });
+        let xs = corners.map(|p| p[0]);
+        let ys = corners.map(|p| p[1]);
+        let x0 = xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let y0 = ys.iter().copied().fold(f64::INFINITY, f64::min);
+        let x1 = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let y1 = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        Bounds {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        }
+    }
+
     /// 局部 CSS px 的点映射到设备像素（f64，用于字形原点的相位量化）。
     pub(crate) fn device_point(&self, dpr: f64, x: f64, y: f64) -> [f64; 2] {
         let m = &self.0;
@@ -251,6 +314,44 @@ fn content_bounds(commands: &[Command]) -> Option<[f64; 4]> {
                                 y0 + dy - spread,
                                 x1 + dx + spread,
                                 y1 + dy + spread,
+                            ],
+                        );
+                    }
+                }
+                skip_to = end + 1;
+            }
+            Command::PushEffect {
+                filter,
+                backdrop,
+                clip,
+                ..
+            } => {
+                // 滤镜按模糊与投影外扩；背景滤镜至少覆盖它的裁剪盒。
+                let end = group_end(commands, i).unwrap_or(commands.len() - 1);
+                let inner = content_bounds(&commands[i + 1..end]);
+                if let Some(c) = clip.as_ref().filter(|_| !backdrop.is_empty()) {
+                    let r = Space::IDENTITY.map_bounds(&c.rect, c.transform);
+                    union(&mut acc, rect_box(&r));
+                }
+                if let Some([x0, y0, x1, y1]) = inner {
+                    union(&mut acc, [x0, y0, x1, y1]);
+                    for op in filter {
+                        let (spread, [dx, dy]) = match op {
+                            FilterOp::Blur { std_dev: [a, b] } => {
+                                (a.abs().max(b.abs()) * 3., [0.; 2])
+                            }
+                            FilterOp::DropShadow { shadow } => {
+                                (shadow.blur.abs() * 1.5, shadow.offset)
+                            }
+                            FilterOp::Matrix { .. } | FilterOp::Svg { .. } => (0., [0.; 2]),
+                        };
+                        union(
+                            &mut acc,
+                            [
+                                x0 + dx.min(0.) - spread,
+                                y0 + dy.min(0.) - spread,
+                                x1 + dx.max(0.) + spread,
+                                y1 + dy.max(0.) + spread,
                             ],
                         );
                     }
@@ -366,6 +467,22 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
         Command::PushOutside { clip } => Command::PushOutside {
             clip: clip_axis(clip, [sx, sy, tx, ty]),
         },
+        Command::PushEffect {
+            opacity,
+            blend,
+            filter,
+            backdrop,
+            clip,
+        } => {
+            let space = Space([sx, 0., tx, 0., sy, ty, 0., 0., 1.]);
+            Command::PushEffect {
+                opacity: *opacity,
+                blend: *blend,
+                filter: space.map_filters(filter),
+                backdrop: space.map_filters(backdrop),
+                clip: clip.as_ref().map(|c| clip_axis(c, [sx, sy, tx, ty])),
+            }
+        }
         Command::Stroke {
             rect: r,
             radii: k,

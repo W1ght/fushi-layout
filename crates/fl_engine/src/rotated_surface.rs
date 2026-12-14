@@ -176,6 +176,8 @@ impl Sequence {
             )
         ) || style.gradient.is_some()
             || !style.shadows.is_empty()
+            // 滤镜、背景滤镜与混合模式要作用在整组像素上，矢量表面无法携带 push_effect。
+            || style.has_effect_layer()
             || style.button.is_some()
             || style.display == crate::style::Display::ListItem
             || style.resolved_border_radii(r.width, r.height) != [[0.; 2]; 4]

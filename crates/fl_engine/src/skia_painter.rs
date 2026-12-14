@@ -5,7 +5,12 @@ use fl_engine::{
     display_list::PositionedGlyph,
     fonts::FontRegistry,
     fragments::Rect as Bounds,
-    frame::{drop_shadow, Command, DropShadow, FillRule, Frame, Linear, PathVerb, Radii, SCHEMA},
+    frame::{
+        drop_shadow,
+        effect::{self, Edge},
+        BlendMode, Clip, Command, DropShadow, FillRule, FilterOp, Frame, Linear, PathVerb, Radii,
+        SCHEMA,
+    },
     images::Image,
     style::inset_radii,
 };
@@ -430,6 +435,153 @@ fn draw_glyphs(
 enum Saved {
     Save(usize),
     Shadow(Vec<DropShadow>),
+    /// fl-display/2 `push_effect`：独立透明表面，出栈时滤镜后按透明度与混合模式合成。
+    /// 滤镜同投影，已按进入时的画布矩阵映射。
+    Effect(f64, BlendMode, Vec<FilterOp>),
+}
+
+/// 直接使用 Skia 的混合模式，与 Chromium 合成效果层时相同。
+fn sk_blend(mode: BlendMode) -> skia_safe::BlendMode {
+    use skia_safe::BlendMode as B;
+    match mode {
+        BlendMode::Normal => B::SrcOver,
+        BlendMode::Multiply => B::Multiply,
+        BlendMode::Screen => B::Screen,
+        BlendMode::Overlay => B::Overlay,
+        BlendMode::Darken => B::Darken,
+        BlendMode::Lighten => B::Lighten,
+        BlendMode::ColorDodge => B::ColorDodge,
+        BlendMode::ColorBurn => B::ColorBurn,
+        BlendMode::HardLight => B::HardLight,
+        BlendMode::SoftLight => B::SoftLight,
+        BlendMode::Difference => B::Difference,
+        BlendMode::Exclusion => B::Exclusion,
+        BlendMode::Hue => B::Hue,
+        BlendMode::Saturation => B::Saturation,
+        BlendMode::Color => B::Color,
+        BlendMode::Luminosity => B::Luminosity,
+        BlendMode::PlusLighter => B::Plus,
+    }
+}
+
+/// 画布矩阵（「CSS px × DPR → 设备像素」）换成 CSS px 之间的绘制空间。
+fn canvas_space(canvas: &Canvas, dpr: f64) -> crate::transform_raster::Space {
+    let m = canvas.local_to_device_as_3x3();
+    let k = |i: usize| f64::from(m[i]);
+    crate::transform_raster::Space([k(0), k(1), k(2) / dpr, k(3), k(4), k(5) / dpr, 0., 0., 1.])
+}
+
+/// 把画布读回为预乘 RGBA8，供两端共用的滤镜运算使用。
+fn read_rgba(canvas: &Canvas, dims: (i32, i32)) -> Result<Vec<u8>, String> {
+    let rgba = ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None);
+    let mut pixels = vec![0u8; dims.0 as usize * dims.1 as usize * 4];
+    if !canvas.read_pixels(&rgba, &mut pixels, rgba.min_row_bytes(), (0, 0)) {
+        return Err("无法读回效果图层".into());
+    }
+    Ok(pixels)
+}
+
+fn rgba_image(pixels: &[u8], dims: (i32, i32)) -> Result<skia_safe::Image, String> {
+    let info = ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None);
+    images::raster_from_data(&info, Data::new_copy(pixels), info.min_row_bytes())
+        .ok_or_else(|| "Skia 无法创建效果图像".to_owned())
+}
+
+/// `push_effect` 入栈：读取父层像素，运行背景滤镜，按边框盒圆角裁剪画入新表面底部。
+fn backdrop_layer(
+    parent: &Canvas,
+    layer: &mut skia_safe::Surface,
+    dims: (i32, i32),
+    frame: &Frame,
+    backdrop: &[FilterOp],
+    clip: Option<&Clip>,
+) -> Result<(), String> {
+    let Some(clip) = clip.filter(|_| !backdrop.is_empty()) else {
+        return Ok(());
+    };
+    let (w, h) = (dims.0 as usize, dims.1 as usize);
+    let mut pixels = read_rgba(parent, dims)?;
+    // 裁剪在局部坐标里：作用范围取经画布矩阵映射后的外包矩形，滤镜参数同样映射。
+    let space = canvas_space(parent, frame.dpr);
+    let region = effect::device_region(
+        &space.map_bounds(&clip.rect, clip.transform),
+        frame.dpr,
+        w,
+        h,
+    );
+    effect::apply(
+        &mut pixels,
+        w,
+        h,
+        frame.dpr,
+        &space.map_filters(backdrop),
+        &frame.images,
+        region,
+        Edge::Mirror,
+    );
+    let image = rgba_image(&pixels, dims)?;
+    let canvas = layer.canvas();
+    let save = canvas.save();
+    // 图层表面沿用父画布矩阵：圆角裁剪按局部坐标施加，像素按设备坐标贴回。
+    match clip.transform {
+        None => {
+            canvas.clip_rrect(shape(clip.rect, clip.radii, frame.dpr), None, true);
+        }
+        Some([a, b, cc, d, e, f]) => {
+            let px = |v: f64| (v * frame.dpr) as f32;
+            canvas.concat(&Matrix::new_all(
+                px(a),
+                px(cc),
+                px(e),
+                px(b),
+                px(d),
+                px(f),
+                0.,
+                0.,
+                1.,
+            ));
+            canvas.clip_rrect(shape(clip.rect, clip.radii, 1.), None, true);
+        }
+    }
+    canvas.reset_matrix();
+    canvas.draw_image(image, (0., 0.), None);
+    canvas.restore_to_count(save);
+    Ok(())
+}
+
+/// `push_effect` 出栈：读回图层运行滤镜链，再以 Skia 原生的透明度与混合模式画到父层。
+fn composite_effect(
+    parent: &Canvas,
+    layer: &mut skia_safe::Surface,
+    dims: (i32, i32),
+    frame: &Frame,
+    (opacity, blend, filter): (f64, BlendMode, &[FilterOp]),
+) -> Result<(), String> {
+    if !opacity.is_finite() || opacity <= 0. {
+        return Ok(());
+    }
+    let (w, h) = (dims.0 as usize, dims.1 as usize);
+    let mut pixels = read_rgba(layer.canvas(), dims)?;
+    effect::apply(
+        &mut pixels,
+        w,
+        h,
+        frame.dpr,
+        filter,
+        &frame.images,
+        [0, 0, w, h],
+        Edge::Decal,
+    );
+    let image = rgba_image(&pixels, dims)?;
+    let mut paint = Paint::default();
+    paint.set_alpha_f(opacity.clamp(0., 1.) as f32);
+    paint.set_blend_mode(sk_blend(blend));
+    // 图层像素已在设备坐标：暂时撤掉父层的分组矩阵，父层裁剪仍然生效。
+    let save = parent.save();
+    parent.reset_matrix();
+    parent.draw_image(image, (0., 0.), Some(&paint));
+    parent.restore_to_count(save);
+    Ok(())
 }
 
 /// fl-display/2 `push_path`：视口 CSS px 路径映射到设备像素。
@@ -759,6 +911,27 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                     k(m[8]),
                 ));
             }
+            Command::PushEffect {
+                opacity,
+                blend,
+                filter,
+                backdrop,
+                clip,
+            } => {
+                if pixels * (saves.len() as u64 + 3) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                let transparent = ImageInfo::new_n32(dims, AlphaType::Premul, None);
+                let mut layer =
+                    surfaces::raster(&transparent, None, None).ok_or("Skia 无法创建效果图层")?;
+                // `push_transform` 分组内的效果层沿用当前画布矩阵（同投影图层）。
+                layer.canvas().set_matrix(&canvas.local_to_device());
+                backdrop_layer(canvas, &mut layer, dims, frame, backdrop, clip.as_ref())?;
+                let filter = canvas_space(canvas, dpr).map_filters(filter);
+                saves.push(Saved::Effect(*opacity, *blend, filter));
+                layered.push(true);
+                layers.push(layer);
+            }
             Command::PushPath {
                 fill_rule,
                 path,
@@ -829,6 +1002,14 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                         None => surface.canvas(),
                     };
                     composite_shadow(parent, &mut layer, dims, dpr, &shadows)?;
+                }
+                Saved::Effect(opacity, blend, filter) => {
+                    let mut layer = layers.pop().ok_or("图层栈下溢")?;
+                    let parent = match layers.last_mut() {
+                        Some(layer) => layer.canvas(),
+                        None => surface.canvas(),
+                    };
+                    composite_effect(parent, &mut layer, dims, frame, (opacity, blend, &filter))?;
                 }
             },
             Command::Box {

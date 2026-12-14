@@ -24,6 +24,8 @@ mod columns;
 mod counters;
 #[path = "effects.rs"]
 mod effects;
+#[path = "fx_style.rs"]
+pub(crate) mod fx_style;
 #[path = "gradient.rs"]
 pub(crate) mod gradient;
 #[path = "grid_style.rs"]
@@ -558,6 +560,8 @@ pub struct ComputedStyle {
     /// 非继承属性 `clip-path`；`None` 即 none。
     pub(crate) clip_path: Option<clip_path::ClipPath>,
     pub(crate) color_filters: Vec<svg_color::Matrix>,
+    /// 非继承属性 `filter` / `backdrop-filter` / `mix-blend-mode` / `isolation`。
+    pub(crate) fx: fx_style::Effects,
     /// SVG 绘制属性（fill / stroke / marker 等）的计算值，见 svg_style.rs。
     pub(crate) svg: svg_style::SvgStyle,
     pub border_radius: [[LengthPercentage; 2]; 4],
@@ -691,6 +695,7 @@ impl ComputedStyle {
             text_shadows: Vec::new(),
             clip_path: None,
             color_filters: Vec::new(),
+            fx: fx_style::Effects::default(),
             svg: svg_style::SvgStyle::default(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
@@ -823,6 +828,7 @@ impl ComputedStyle {
             text_shadows: parent.text_shadows.clone(),
             clip_path: None,
             color_filters: Vec::new(),
+            fx: fx_style::Effects::default(),
             svg: svg_style::SvgStyle::inherit_from(&parent.svg),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
@@ -1931,8 +1937,8 @@ fn apply_declaration(
         || hyphenate_style::apply(style, parent, key, val)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
-        || svg_color::apply(style, parent, key, val)
         || svg_style::apply(style, parent, key, val, ctx)
+        || fx_style::apply(style, parent, key, val, ctx)
         || shadow::apply(style, parent, key, val, ctx)
         || text_shadow::apply(style, parent, key, val, ctx)
         || clip_path::apply(style, parent, key, val, ctx)

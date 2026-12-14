@@ -7,7 +7,10 @@ use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
     frame::{
-        drop_shadow, Affine, Clip, Command, DropShadow, FillRule, Frame, Linear, PathVerb, SCHEMA,
+        drop_shadow,
+        effect::{self, Edge},
+        Affine, BlendMode, Clip, Command, DropShadow, FillRule, FilterOp, Frame, Linear, PathVerb,
+        SCHEMA,
     },
     images::Image,
     transform3d::projective_mul,
@@ -220,6 +223,156 @@ enum Layer<'a> {
     Outside(&'a Clip),
     /// 文字投影（fl-display/2 `push_shadow`），偏移与模糊已按进入时的绘制空间映射。
     Shadow(Vec<DropShadow>),
+    /// 滤镜、透明度与混合模式（fl-display/2 `push_effect`），滤镜已按进入时的绘制空间映射。
+    Effect(f64, BlendMode, Vec<FilterOp>),
+}
+
+/// tiny-skia 是 Skia 光栅流水线的移植，混合公式与 SkBlendMode 一一对应。
+fn blend_mode(mode: BlendMode) -> tiny_skia::BlendMode {
+    use tiny_skia::BlendMode as B;
+    match mode {
+        BlendMode::Normal => B::SourceOver,
+        BlendMode::Multiply => B::Multiply,
+        BlendMode::Screen => B::Screen,
+        BlendMode::Overlay => B::Overlay,
+        BlendMode::Darken => B::Darken,
+        BlendMode::Lighten => B::Lighten,
+        BlendMode::ColorDodge => B::ColorDodge,
+        BlendMode::ColorBurn => B::ColorBurn,
+        BlendMode::HardLight => B::HardLight,
+        BlendMode::SoftLight => B::SoftLight,
+        BlendMode::Difference => B::Difference,
+        BlendMode::Exclusion => B::Exclusion,
+        BlendMode::Hue => B::Hue,
+        BlendMode::Saturation => B::Saturation,
+        BlendMode::Color => B::Color,
+        BlendMode::Luminosity => B::Luminosity,
+        // Compositing 2 的 plus-lighter 即 Skia kPlus（逐分量相加并钳制）。
+        BlendMode::PlusLighter => B::Plus,
+    }
+}
+
+/// 局部坐标里的裁剪（可带自身仿射）在当前绘制空间下的合成参数：
+/// `(圆角矩形, 裁剪仿射, 设备矩阵)`，交给 [`layers::composite`]。
+/// 轴对齐空间直接改写矩形或把空间并进仿射，保持无变换时的精确路径。
+type ClipGeometry = (([f64; 4], [[f64; 2]; 4]), Option<Affine>, Transform);
+
+fn clip_in_space(c: &Clip, mode: Mode) -> ClipGeometry {
+    match mode {
+        Mode::Identity => (
+            (bounds(&c.rect), c.radii),
+            c.transform,
+            Transform::identity(),
+        ),
+        Mode::AxisAligned([sx, sy, tx, ty]) => match c.transform {
+            None => {
+                let [x, y, w, h] = bounds(&c.rect);
+                (
+                    (
+                        [x * sx + tx, y * sy + ty, w * sx, h * sy],
+                        c.radii.map(|[u, v]| [u * sx, v * sy]),
+                    ),
+                    None,
+                    Transform::identity(),
+                )
+            }
+            Some([a, b, cc, d, e, f]) => (
+                (bounds(&c.rect), c.radii),
+                Some([sx * a, sy * b, sx * cc, sy * d, sx * e + tx, sy * f + ty]),
+                Transform::identity(),
+            ),
+        },
+        Mode::General(xf) => ((bounds(&c.rect), c.radii), c.transform, xf),
+    }
+}
+
+/// `push_effect` 入栈：新图层底部先画经背景滤镜处理、按边框盒圆角裁剪的父层像素。
+/// 裁剪在局部坐标里，按当前绘制空间映射；滤镜作用范围取映射后的设备外包矩形。
+fn backdrop_layer(
+    parent: &Pixmap,
+    mut layer: Pixmap,
+    target: &transform_raster::Target<'_>,
+    space: &Space,
+    backdrop: &[FilterOp],
+    clip: Option<&Clip>,
+) -> Pixmap {
+    let Some(clip) = clip.filter(|_| !backdrop.is_empty()) else {
+        return layer;
+    };
+    let dpr = target.dpr;
+    let (w, h) = (parent.width() as usize, parent.height() as usize);
+    let region = effect::device_region(&space.map_bounds(&clip.rect, clip.transform), dpr, w, h);
+    let mut pixels = parent.data().to_vec();
+    effect::apply(
+        &mut pixels,
+        w,
+        h,
+        dpr,
+        &space.map_filters(backdrop),
+        target.images,
+        region,
+        Edge::Mirror,
+    );
+    let Some(size) = tiny_skia::IntSize::from_wh(w as u32, h as u32) else {
+        return layer;
+    };
+    if let Some(filtered) = Pixmap::from_vec(pixels, size) {
+        let (rect, affine, xf) = clip_in_space(clip, space.mode(dpr));
+        layers::composite(&mut layer, &filtered, dpr, 1., Some(rect), affine, xf);
+    }
+    layer
+}
+
+/// `push_effect` 出栈：整层运行滤镜链，乘透明度后按混合模式合成到父层。
+fn composite_effect(
+    parent: &mut Pixmap,
+    child: Pixmap,
+    target: &transform_raster::Target<'_>,
+    opacity: f64,
+    blend: BlendMode,
+    filter: &[FilterOp],
+) {
+    let (w, h) = (child.width() as usize, child.height() as usize);
+    let Some(size) = tiny_skia::IntSize::from_wh(child.width(), child.height()) else {
+        return;
+    };
+    let child = if filter.is_empty() {
+        child
+    } else {
+        let mut pixels = child.take();
+        effect::apply(
+            &mut pixels,
+            w,
+            h,
+            target.dpr,
+            filter,
+            target.images,
+            [0, 0, w, h],
+            Edge::Decal,
+        );
+        match Pixmap::from_vec(pixels, size) {
+            Some(p) => p,
+            None => return,
+        }
+    };
+    if blend == BlendMode::Normal {
+        layers::composite(
+            parent,
+            &child,
+            target.dpr,
+            opacity,
+            None,
+            None,
+            Transform::identity(),
+        );
+    } else if opacity.is_finite() && opacity > 0. {
+        let paint = tiny_skia::PixmapPaint {
+            opacity: opacity.clamp(0., 1.) as f32,
+            blend_mode: blend_mode(blend),
+            quality: tiny_skia::FilterQuality::Nearest,
+        };
+        parent.draw_pixmap(0, 0, child.as_ref(), &paint, Transform::identity(), None);
+    }
 }
 
 /// 投影合成交给两个绘制端共用的整数实现，结果按预乘 source-over 覆盖到父层。
@@ -370,6 +523,27 @@ pub(crate) fn render(
                     Layer::Shadow(space.map_shadows(shadows)),
                 ));
             }
+            Command::PushEffect { .. } => {
+                let Command::PushEffect {
+                    opacity,
+                    blend,
+                    filter,
+                    backdrop,
+                    clip,
+                } = raw
+                else {
+                    unreachable!("映射保持命令种类");
+                };
+                if pixels * (stack.len() as u64 + 3) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                let layer =
+                    backdrop_layer(&surface, blank()?, target, &space, backdrop, clip.as_ref());
+                stack.push(Entry::Layer(
+                    std::mem::replace(&mut surface, layer),
+                    Layer::Effect(*opacity, *blend, space.map_filters(filter)),
+                ));
+            }
             Command::PushPath { .. } => {
                 let Command::PushPath {
                     fill_rule,
@@ -431,43 +605,11 @@ pub(crate) fn render(
                     match layer {
                         Layer::Group(opacity, clip) => {
                             // 裁剪在 `push` 时的局部坐标里；`pop` 时空间已回到同一层。
-                            // 带仿射的裁剪（子框架）在轴对齐空间里把空间并进仿射。
-                            let (clip, affine, clip_xf) = match (clip, space.mode(dpr)) {
-                                (None, _) => (None, None, Transform::identity()),
-                                (Some(c), Mode::Identity) => (
-                                    Some((bounds(&c.rect), c.radii)),
-                                    c.transform,
-                                    Transform::identity(),
-                                ),
-                                (Some(c), Mode::AxisAligned([sx, sy, tx, ty])) => {
-                                    match c.transform {
-                                        None => {
-                                            let [x, y, w, h] = bounds(&c.rect);
-                                            (
-                                                Some((
-                                                    [x * sx + tx, y * sy + ty, w * sx, h * sy],
-                                                    c.radii.map(|[u, v]| [u * sx, v * sy]),
-                                                )),
-                                                None,
-                                                Transform::identity(),
-                                            )
-                                        }
-                                        Some([a, b, cc, d, e, f]) => (
-                                            Some((bounds(&c.rect), c.radii)),
-                                            Some([
-                                                sx * a,
-                                                sy * b,
-                                                sx * cc,
-                                                sy * d,
-                                                sx * e + tx,
-                                                sy * f + ty,
-                                            ]),
-                                            Transform::identity(),
-                                        ),
-                                    }
-                                }
-                                (Some(c), Mode::General(xf)) => {
-                                    (Some((bounds(&c.rect), c.radii)), c.transform, xf)
+                            let (clip, affine, clip_xf) = match clip {
+                                None => (None, None, Transform::identity()),
+                                Some(c) => {
+                                    let (rect, affine, xf) = clip_in_space(c, space.mode(dpr));
+                                    (Some(rect), affine, xf)
                                 }
                             };
                             layers::composite(
@@ -499,6 +641,10 @@ pub(crate) fn render(
                         ),
                         Layer::Shadow(shadows) => {
                             composite_shadow(&mut parent, &surface, dpr, &shadows)
+                        }
+                        Layer::Effect(opacity, blend, filter) => {
+                            let child = std::mem::replace(&mut surface, blank()?);
+                            composite_effect(&mut parent, child, target, opacity, blend, &filter);
                         }
                     }
                     surface = parent;

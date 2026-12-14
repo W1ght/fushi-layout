@@ -132,8 +132,15 @@ fn will_change_hints(val: &str) -> (bool, bool) {
 }
 
 /// 由其他样式模块解析取值的属性：本模块只记录是否建立层叠上下文，不消费声明。
+/// `filter` / `backdrop-filter` / `mix-blend-mode` / `isolation` 由 fx_style 绘制，
+/// SVG 的 `mask` 由 svg_style 记录。
 const OBSERVED: &[&str] = &[
     "filter",
+    "backdrop-filter",
+    "-webkit-backdrop-filter",
+    "mix-blend-mode",
+    "isolation",
+    "mask",
     "transform",
     "clip-path",
     "translate",

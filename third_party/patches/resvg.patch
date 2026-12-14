@@ -330,7 +330,7 @@ index 55106744cc15ccfb9dc0785af320293876cc14ae..9084affb95eaa4729ea9a7ec681b51e5
  
              Color::new_rgb(
 diff --git a/src/lib.rs b/src/lib.rs
-index 45a4d9d6c5f1c9b4464d34521da94bfd71bbc367..2cf1e0a9d7ae6fb66c89fd6126099379a71dc685 100644
+index 45a4d9d6c5f1c9b4464d34521da94bfd71bbc367..b3dbeeb8a33df4358e2180b8c24633733cb01891 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -17,6 +17,8 @@
@@ -342,3 +342,14 @@ index 45a4d9d6c5f1c9b4464d34521da94bfd71bbc367..2cf1e0a9d7ae6fb66c89fd6126099379
  mod clip;
  mod filter;
  mod geom;
+@@ -25,6 +27,10 @@ mod mask;
+ mod path;
+ mod render;
+ 
++/// fushi-layout 补丁 P2（PATCHES.md）：对已栅格化的预乘 RGBA 图层运行一个 SVG 滤镜，
++/// 供 CSS `filter: url(#id)` 引用文档里的 `<filter>`。与渲染 SVG 时是同一套滤镜图。
++pub use filter::apply as apply_filter;
++
+ /// Renders a tree onto the pixmap.
+ ///
+ /// `transform` will be used as a root transform.

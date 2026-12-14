@@ -20,10 +20,16 @@
 //! 映射，所以分组矩阵换成共轭 `m·M·m⁻¹`（射影矩阵也精确），合成层标记 `layer` 原样保留；
 //! `m` 不可逆时子帧内容退化，分组矩阵取线性部分为零的仿射，按 CSS Transforms 1 §6 不绘制，
 //! 但仍与 `pop` 配对保持图层栈平衡。
+//! 效果图层（`push_effect`）的透明度与混合模式不随坐标变化；裁剪与 `push` 的裁剪同样映射；
+//! 滤镜函数中颜色矩阵不变，`blur()` 的两轴标准差在轴对齐仿射下按两轴缩放、否则同投影按面积
+//! 等效半径，`drop-shadow()` 同投影；`url(#id)` 的 SVG 滤镜换到本帧的图片表，用户空间原点经
+//! 仿射映射——滤镜图本身按 DPR 栅格化，不随子帧缩放、旋转变形，只在平移下精确。
 //!
 //! 子帧里的图片在镜像或非轴对齐仿射下无法表达：图片命令只有轴对齐矩形，矢量表面里的嵌套
 //! `<image>` 又不解析（`images.rs` 关闭了 usvg 的 href 解析），这类图片不绘制。
-use super::{Affine, Clip, Command, DropShadow, Linear, PathVerb, Radii, Scene, AFFINE_IDENTITY};
+use super::{
+    Affine, Clip, Command, DropShadow, FilterOp, Linear, PathVerb, Radii, Scene, AFFINE_IDENTITY,
+};
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     fonts::{FontRegistry, LoadedFont},
@@ -326,6 +332,56 @@ impl Scene {
     ///
     /// 复合仿射轴对齐时，子文档的旧显示列表按同一映射并入本文档（见 [`Self::embed_legacy`]）；
     /// 旧显示列表不能表达旋转与斜切（与旋转盒一样不输出）。
+    /// 子帧的滤镜函数换到本帧坐标与图片表（见模块说明）。
+    fn map_filters(&mut self, images: &[String], m: &Affine, ops: &[FilterOp]) -> Vec<FilterOp> {
+        let [ma, mb, mc, md, ..] = *m;
+        let scale = (ma * md - mb * mc).abs().sqrt();
+        let axis = axis_aligned(m);
+        ops.iter()
+            .filter_map(|op| {
+                Some(match op {
+                    FilterOp::Matrix { values } => FilterOp::Matrix {
+                        values: values.clone(),
+                    },
+                    FilterOp::Blur { std_dev: [x, y] } => FilterOp::Blur {
+                        std_dev: if axis {
+                            [x * ma.abs(), y * md.abs()]
+                        } else {
+                            [x * scale, y * scale]
+                        },
+                    },
+                    FilterOp::DropShadow { shadow } => {
+                        let [dx, dy] = shadow.offset;
+                        FilterOp::DropShadow {
+                            shadow: DropShadow {
+                                offset: [ma * dx + mc * dy, mb * dx + md * dy],
+                                blur: shadow.blur * scale,
+                                color: shadow.color,
+                            },
+                        }
+                    }
+                    FilterOp::Svg {
+                        resource,
+                        origin: [x, y],
+                    } => {
+                        let src = images.get(*resource)?;
+                        let resource = match self.images.iter().position(|s| s == src) {
+                            Some(i) => i,
+                            None => {
+                                self.images.push(src.clone());
+                                self.images.len() - 1
+                            }
+                        };
+                        FilterOp::Svg {
+                            resource,
+                            origin: point(m, *x, *y),
+                        }
+                    }
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn embed(
         &mut self,
         child: &Subframe,
@@ -397,6 +453,24 @@ impl Scene {
                     self.commands.push(Command::PushTransform {
                         matrix: conjugate(&m, matrix),
                         layer: *layer,
+                    });
+                }
+                Command::PushEffect {
+                    opacity,
+                    blend,
+                    filter,
+                    backdrop,
+                    clip,
+                } => {
+                    run.flush(self, &m);
+                    let filter = self.map_filters(&child.frame.images, &m, filter);
+                    let backdrop = self.map_filters(&child.frame.images, &m, backdrop);
+                    self.commands.push(Command::PushEffect {
+                        opacity: *opacity,
+                        blend: *blend,
+                        filter,
+                        backdrop,
+                        clip: clip.as_ref().map(|c| map_clip(&m, c)),
                     });
                 }
                 Command::PushShadow { shadows } => {

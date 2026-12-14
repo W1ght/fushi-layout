@@ -39,6 +39,8 @@ enum Kind {
     Keyword(&'static [&'static str]),
     /// normal | [fill || stroke || markers]。
     PaintOrder,
+    /// none | `<url>` | CSS 滤镜函数列表（usvg 自行解析函数）。
+    Filter,
 }
 
 struct Prop {
@@ -126,6 +128,40 @@ const PROPS: &[Prop] = &[
     ),
     p("stop-color", Kind::Color, false, "rgba(0,0,0,1)", true),
     p("stop-opacity", Kind::Alpha, false, "1", true),
+    // 资源引用与滤镜相关的绘制属性（Filter Effects 1 §16、CSS Masking 1 §6 / §7）。
+    p("filter", Kind::Filter, false, "none", true),
+    p("mask", Kind::Marker, false, "none", true),
+    p("clip-path", Kind::Marker, false, "none", true),
+    p(
+        "clip-rule",
+        Kind::Keyword(&["nonzero", "evenodd"]),
+        true,
+        "nonzero",
+        true,
+    ),
+    p(
+        "mask-type",
+        Kind::Keyword(&["luminance", "alpha"]),
+        false,
+        "luminance",
+        true,
+    ),
+    p("flood-color", Kind::Color, false, "rgba(0,0,0,1)", true),
+    p("flood-opacity", Kind::Alpha, false, "1", true),
+    p(
+        "lighting-color",
+        Kind::Color,
+        false,
+        "rgba(255,255,255,1)",
+        true,
+    ),
+    p(
+        "color-interpolation-filters",
+        Kind::Keyword(&["auto", "sRGB", "linearRGB"]),
+        true,
+        "linearRGB",
+        true,
+    ),
     // SVG 2 几何属性（Blink 只对 CSS 声明生效，呈现属性形式由 usvg 读原始属性）。
     p("cx", Kind::Length, false, "0", false),
     p("cy", Kind::Length, false, "0", false),
@@ -136,6 +172,10 @@ const PROPS: &[Prop] = &[
     p("y", Kind::Length, false, "0", false),
     p("d", Kind::PathData, false, "none", false),
 ];
+
+/// 与 HTML 盒共用的属性：本模块记录 SVG 计算值后仍交给后续处理器
+/// （fx_style 的 `filter`、clip_path 的 `clip-path`），不截断级联链。
+pub(crate) const SHARED: &[&str] = &["filter", "mask", "clip-path"];
 
 /// 几何属性名：序列化时写成 XML 属性，其余写进 `style`。
 pub(crate) const GEOMETRY: &[&str] = &["cx", "cy", "r", "rx", "ry", "x", "y", "d"];
@@ -205,7 +245,7 @@ pub(super) fn apply(
         return false;
     };
     assign(style, parent, p, value, ctx);
-    true
+    !SHARED.contains(&p.name)
 }
 
 fn assign(
@@ -269,6 +309,18 @@ fn normalize(kind: Kind, raw: &str, ctx: LengthContext) -> Option<String> {
             .find(|k| k.eq_ignore_ascii_case(raw.trim()))
             .map(|k| (*k).to_owned()),
         Kind::PaintOrder => paint_order(&lower),
+        Kind::Filter => {
+            if lower.trim() == "none" {
+                Some("none".into())
+            } else if let Some(id) = url(raw) {
+                Some(format!("url(#{id})"))
+            } else if raw.contains('(') && !raw.contains(['<', '>', '"', ';']) {
+                // 滤镜函数原样交给 usvg（svgtypes 解析 blur() / drop-shadow() 等）。
+                Some(raw.trim().to_owned())
+            } else {
+                None
+            }
+        }
     }
 }
 
