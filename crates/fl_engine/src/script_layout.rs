@@ -448,6 +448,8 @@ fn resolved_style(
     };
     let display = display_keyword(s);
     put("display", display.clone());
+    // visibility 的计算值由引擎唯一的一份实现（visibility.rs，含表格的 collapse）求出。
+    put("visibility", s.visibility.keyword().to_owned());
     put(
         "position",
         match s.position {
