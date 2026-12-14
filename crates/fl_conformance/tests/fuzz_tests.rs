@@ -178,6 +178,42 @@ fn classify_infers_later_registered_features_from_css() {
         assert!(!has(&plain, feat), "{feat}");
     }
 
+    // 定位与溢出分支登记的特性：latin 全部推断；japanese 只登记竖排截断两项。
+    let latin = page(
+        "latin",
+        ".a { position: sticky; overflow: clip; scrollbar-gutter: stable; text-overflow: ellipsis; \
+         -webkit-line-clamp: 2; contain: paint; }",
+        "<p class=a>word</p>",
+    );
+    let layout_feats = [
+        "positioning",
+        "overflow-clip",
+        "scrollbar-gutter",
+        "text-overflow",
+        "line-clamp",
+        "containment",
+    ];
+    for feat in layout_feats {
+        assert!(has(&latin, feat), "{feat}");
+        assert!(!has(&plain, feat), "{feat}");
+    }
+    let unpositioned = page(
+        "latin",
+        ".a { position: static; contain: none; overflow: visible; }",
+        "<p class=a>word</p>",
+    );
+    for feat in ["positioning", "containment", "overflow-clip"] {
+        assert!(!has(&unpositioned, feat), "{feat}");
+    }
+    let ja = page(
+        "japanese",
+        ".v { writing-mode: vertical-rl; text-overflow: ellipsis; -webkit-line-clamp: 2; position: relative; }",
+        "<p class=v>かな</p>",
+    );
+    assert!(has(&ja, "text-overflow"));
+    assert!(has(&ja, "line-clamp"));
+    assert!(!has(&ja, "positioning"));
+
     let arabic = page("arabic", "", "<p>نص <bdi>abc</bdi></p>");
     assert!(has(&arabic, "unicode-bidi"));
     assert!(has(

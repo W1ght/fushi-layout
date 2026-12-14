@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="line-break,positioning,overflow-clip,scrollbar-gutter,text-overflow,line-clamp,containment">
+<title>Latin positioning and overflow smoke</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.cb { position: relative; height: 60px; border: 1px solid #999; filter: opacity(1); }
+.abs { position: absolute; right: 6px; bottom: 4px; width: 80px; background: #cde; }
+.sticky { position: sticky; top: 0; background: #fec; }
+.clip { overflow: clip; overflow-clip-margin: 6px; height: 30px; width: 160px; }
+.gutter { overflow: hidden; scrollbar-gutter: stable; width: 180px; height: 40px; border: 1px solid #ccc; }
+.ell { width: 150px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; width: 170px; }
+.size { contain: size; contain-intrinsic-size: 120px 30px; border: 1px dashed #888; }
+.cv { content-visibility: auto; contain-intrinsic-size: auto 40px; }
+</style>
+</head>
+<body>
+<div class="sticky">A heading that sticks to the top edge.</div>
+<div class="cb">Relative box with a filter.<div class="abs">Pinned corner</div></div>
+<div class="clip">Clipped text that runs past the box edge and keeps going for a while.</div>
+<div class="gutter">Stable gutter reserves room for a scrollbar beside these words.</div>
+<div class="ell">A single line that is far too long to fit inside the narrow box.</div>
+<div class="clamp">Three short lines of plain prose are clamped down to two here, so the last one is cut with an ellipsis mark.</div>
+<div class="size">Size containment ignores this text when sizing.</div>
+<div class="cv">Content far below may be skipped until it nears the viewport.</div>
+</body>
+</html>

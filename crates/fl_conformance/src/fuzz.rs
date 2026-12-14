@@ -869,6 +869,12 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "max-inline-size",
             "opentype-features",
             "font-matching",
+            "positioning",
+            "overflow-clip",
+            "scrollbar-gutter",
+            "text-overflow",
+            "line-clamp",
+            "containment",
         ],
     ),
     (
@@ -920,6 +926,8 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "text-autospace",
             "text-align-justify",
             "opentype-features",
+            "text-overflow",
+            "line-clamp",
         ],
     ),
     (
@@ -1142,6 +1150,39 @@ pub fn classify_html(html: &str) -> (String, Vec<String>) {
     }
     if css_has(&css, "text-wrap", "pretty") || css_has(&css, "text-wrap-style", "pretty") {
         features.insert("text-wrap-pretty");
+    }
+    // 定位与溢出（positioning 分支登记的特性）：按 CSS 声明推断。
+    if ["relative", "absolute", "fixed", "sticky"]
+        .iter()
+        .any(|v| css_has(&css, "position", v))
+    {
+        features.insert("positioning");
+    }
+    if ["overflow", "overflow-x", "overflow-y"]
+        .iter()
+        .any(|p| css_has(&css, p, "clip") || css_has(&css, p, "hidden"))
+        || css_has(&css, "overflow-clip-margin", "")
+    {
+        features.insert("overflow-clip");
+    }
+    if css_has(&css, "scrollbar-gutter", "stable") || css_has(&css, "scrollbar-width", "") {
+        features.insert("scrollbar-gutter");
+    }
+    if css_has(&css, "text-overflow", "ellipsis")
+        || css_has(&css, "text-overflow", "\"")
+        || css_has(&css, "text-overflow", "'")
+    {
+        features.insert("text-overflow");
+    }
+    if css_has(&css, "-webkit-line-clamp", "") {
+        features.insert("line-clamp");
+    }
+    if css_has(&css, "contain", "")
+        || css_has(&css, "content-visibility", "auto")
+        || css_has(&css, "content-visibility", "hidden")
+        || css_has(&css, "contain-intrinsic-size", "")
+    {
+        features.insert("containment");
     }
     if has(is_arabic_letter) {
         features.insert("joining");

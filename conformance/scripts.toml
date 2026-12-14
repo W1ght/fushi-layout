@@ -47,6 +47,12 @@ features = [
   "max-inline-size",     # flex 项（主轴冻结 / 交叉轴）与 inline-block 的行内轴上限及内在尺寸贡献
   "opentype-features",   # font-kerning / font-variant-* / font-feature-settings / 合成小型大写
   "font-matching",       # @font-face 描述符匹配、合成粗斜体、可变轴与光学尺寸
+  "positioning",         # 定位：包含块（ComputeIsFixedContainer 等）、静态位置、sticky、过约束 inset
+  "overflow-clip",       # overflow: clip / hidden 裁剪、overflow-clip-margin、paint 包含裁剪
+  "scrollbar-gutter",    # scrollbar-gutter / scrollbar-width 占位（块、弹性、网格、表格）
+  "text-overflow",       # text-overflow 省略号 / 字符串（LineTruncator，按簇截断）
+  "line-clamp",          # -webkit-line-clamp 旧式截断与 display: -webkit-box
+  "containment",         # contain size / inline-size / layout / paint、content-visibility
 ]
 owners = []
 
@@ -105,6 +111,8 @@ features = [
   "text-autospace",      # 表意文字与西文字母、数字之间的自动间距
   "text-align-justify",  # 两端对齐的字间扩展（text-justify）
   "opentype-features",   # font-variant-east-asian、palt/vpal、竖排 vkrn / vert
+  "text-overflow",       # 竖排 text-overflow（行内轴为 y）
+  "line-clamp",          # 竖排 -webkit-line-clamp（截断列的块轴结束边定自动宽度）
 ]
 owners = []
 

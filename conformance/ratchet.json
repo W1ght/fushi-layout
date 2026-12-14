@@ -432,6 +432,10 @@
       "pass": 12,
       "total": 12
     },
+    "japanese/line-clamp": {
+      "pass": 0,
+      "total": 0
+    },
     "japanese/line-edge-trim": {
       "pass": 0,
       "total": 6
@@ -471,6 +475,10 @@
     "japanese/text-orientation": {
       "pass": 0,
       "total": 3
+    },
+    "japanese/text-overflow": {
+      "pass": 0,
+      "total": 0
     },
     "japanese/text-wrap-balance": {
       "pass": 0,
@@ -512,6 +520,10 @@
       "pass": 6,
       "total": 6
     },
+    "latin/containment": {
+      "pass": 0,
+      "total": 0
+    },
     "latin/font-matching": {
       "pass": 0,
       "total": 6
@@ -528,6 +540,10 @@
       "pass": 12,
       "total": 18
     },
+    "latin/line-clamp": {
+      "pass": 0,
+      "total": 0
+    },
     "latin/max-inline-size": {
       "pass": 0,
       "total": 0
@@ -535,6 +551,18 @@
     "latin/opentype-features": {
       "pass": 0,
       "total": 6
+    },
+    "latin/overflow-clip": {
+      "pass": 0,
+      "total": 0
+    },
+    "latin/positioning": {
+      "pass": 0,
+      "total": 0
+    },
+    "latin/scrollbar-gutter": {
+      "pass": 0,
+      "total": 0
     },
     "latin/text-align-justify": {
       "pass": 6,
@@ -547,6 +575,10 @@
     "latin/text-decoration-geometry": {
       "pass": 0,
       "total": 6
+    },
+    "latin/text-overflow": {
+      "pass": 0,
+      "total": 0
     },
     "latin/text-stroke": {
       "pass": 0,
