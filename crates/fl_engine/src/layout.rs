@@ -5093,6 +5093,10 @@ impl<'a> LayoutContext<'a> {
                 return;
             }
         }
+        // 有渲染 legend 的 fieldset：背景、阴影与边框画在块起始侧内收后的盒上，边框在 legend 处
+        // 断开（Blink `FieldsetPainter::PaintBoxDecorationBackground`）。
+        let fieldset = self.fieldset_paint(id, rect, scale);
+        let rect = fieldset.as_ref().map_or(rect, |f| f.decoration);
         let transformed = scale.active;
         let start = scene.command_count();
         let scaled_widths = scale.widths(style.border_width);
@@ -5161,6 +5165,35 @@ impl<'a> LayoutContext<'a> {
         }
         crate::style::shadow::enqueue(scene, style, rect, true);
         let [t, r, b, l] = scaled_widths;
+        // FieldsetPainter：`ClipOut(ToPixelSnappedRect(legend_cutout_rect))` 之后才画边框
+        // （含 border-image），legend 处的边框被挖掉。变换后的盒不在局部像素网格上，不吸附。
+        let cutout = fieldset.filter(|_| {
+            !native_button
+                && (style.border_width.iter().any(|&w| w > 0.)
+                    || style.image.border_image.source.is_some())
+        });
+        if let Some(f) = &cutout {
+            let clip = if transformed {
+                f.cutout
+            } else {
+                let c = f.cutout;
+                let [x, y, w, h] =
+                    crate::pixel_snap::to_pixel_snapped_rect([c.x, c.y, c.width, c.height]);
+                Rect {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    width: f64::from(w),
+                    height: f64::from(h),
+                }
+            };
+            scene.commands.push(Command::PushOutside {
+                clip: crate::frame::Clip {
+                    rect: clip,
+                    radii: [[0.; 2]; 4],
+                    transform: None,
+                },
+            });
+        }
         // border-image 加载成功时取代普通边框（CSS Backgrounds 3 §6）。
         let border_image = !native_button
             && style.image.border_image.source.is_some()
@@ -5192,6 +5225,9 @@ impl<'a> LayoutContext<'a> {
                 scene.fill_paint_sources(start, &style.border_source_table());
             }
             border_outer = outer;
+        }
+        if cutout.is_some() {
+            scene.commands.push(Command::Pop);
         }
         if let Some(index) = background {
             // BoxDecorationData::ComputeBleedAvoidance：边的线型、零宽边的颜色、是否文档根元素

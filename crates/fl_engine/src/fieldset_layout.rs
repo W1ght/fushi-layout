@@ -6,9 +6,38 @@
 //! 匿名盒上，它建立独立格式化上下文，紧贴在边框与 legend 的较大者之下。这里不在 DOM 里新建
 //! 匿名节点，而是在 fieldset 自己的内容区按同样的几何排版：legend 排进边框区，其余子节点从
 //! `max(块起始边框, legend 外边距盒底) + 块起始内边距` 开始作为独立格式化上下文排版。
-use super::{FlowResult, LayoutContext, MarginStrut, NodeId};
+use super::{BoxScale, FlowResult, LayoutContext, MarginStrut, NodeId, Rect};
 use crate::style::{ComputedStyle, Direction, Display, FloatSide, TextAlign, WritingMode};
 use crate::text::{floor_layout_unit, snap_layout_unit};
+
+/// fieldset 盒装饰的绘制几何（Blink `FieldsetPaintInfo`，横排），已映射到绘制坐标。
+pub(super) struct FieldsetPaint {
+    /// 背景、阴影与边框所用的盒：块起始侧内收 `border_outsets`，legend 比块起始边框高时
+    /// 边框线穿过 legend 的竖向中点（`(legend 高 − 边框宽) / 2`）。
+    pub(super) decoration: Rect,
+    /// 边框在 legend 处断开的裁剪区（`legend_cutout_rect`）：legend 边框盒的行向范围，
+    /// 块向从 fieldset 边框盒顶起、高为 legend 高与块起始边框宽的较大者。
+    pub(super) cutout: Rect,
+}
+
+/// 把 fieldset 边框盒局部坐标里的矩形映射到绘制坐标（`BoxScale` 只有平移与逐轴缩放，可为负）。
+fn map_rect(local: Rect, paint: Rect, factors: [f64; 2], r: Rect) -> Rect {
+    let axis = |l0: f64, p0: f64, pw: f64, s: f64, v: f64, w: f64| {
+        if s >= 0. {
+            (p0 + (v - l0) * s, w * s)
+        } else {
+            (p0 + pw - (v + w - l0) * -s, w * -s)
+        }
+    };
+    let (x, width) = axis(local.x, paint.x, paint.width, factors[0], r.x, r.width);
+    let (y, height) = axis(local.y, paint.y, paint.height, factors[1], r.y, r.height);
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
 
 /// fieldset 内容排版的几何输入（`layout_block_box` 已解出的边框盒位置与内容区）。
 pub(super) struct FieldsetFrame {
@@ -56,6 +85,46 @@ fn legend_alignment(legend: &ComputedStyle, fieldset: &ComputedStyle) -> LegendA
 }
 
 impl LayoutContext<'_> {
+    /// 有渲染 legend 的 fieldset 的装饰绘制几何（Blink `FieldsetPainter::PaintBoxDecorationBackground`
+    /// 与 `FieldsetPaintInfo`，refs/branch-heads/8127）。没有 legend 时按普通盒绘制，返回 `None`。
+    pub(super) fn fieldset_paint(
+        &self,
+        id: NodeId,
+        paint: Rect,
+        scale: BoxScale,
+    ) -> Option<FieldsetPaint> {
+        if !self.is_fieldset_container(id) {
+            return None;
+        }
+        let legend = self.rendered_legend(id)?;
+        let local = *self.box_rects.get(&id)?;
+        let legend_box = *self.box_rects.get(&legend)?;
+        let border_top = self.style(id).border_width[0];
+        // `legend_excess_size / 2`：LayoutUnit 除以整数按 1/64 截断。
+        let excess = legend_box.height - border_top;
+        let outset = if excess > 0. {
+            floor_layout_unit(excess / 2.)
+        } else {
+            0.
+        };
+        let factors = scale.factors();
+        let decoration = Rect {
+            y: local.y + outset,
+            height: (local.height - outset).max(0.),
+            ..local
+        };
+        let cutout = Rect {
+            x: legend_box.x,
+            y: local.y,
+            width: legend_box.width,
+            height: legend_box.height.max(border_top),
+        };
+        Some(FieldsetPaint {
+            decoration: map_rect(local, paint, factors, decoration),
+            cutout: map_rect(local, paint, factors, cutout),
+        })
+    }
+
     /// 按 fieldset 排版的盒：块流 display 的横排 `<fieldset>`（`LayoutFieldset`）。
     /// 弹性 / 网格 display 与竖排 fieldset 仍走各自的通用路径。
     pub(super) fn is_fieldset_container(&self, id: NodeId) -> bool {

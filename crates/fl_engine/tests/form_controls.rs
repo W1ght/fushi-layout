@@ -336,3 +336,59 @@ fn fieldset_places_legend_in_block_start_border() {
     assert_eq!(legends[1].y, sets[1].y + 5.);
     assert_eq!(sets[1].height, 20. + 10. + 6. + 20.);
 }
+
+/// Blink `FieldsetPainter::PaintBoxDecorationBackground`：legend（高 10）比块起始边框（4）高时，
+/// 背景与边框画在顶边内收 (10 − 4) / 2 = 3 的盒上，边框线穿过 legend 中线；画边框前
+/// `ClipOut(legend_cutout_rect)` 把 legend 边框盒的行向范围（块向从 fieldset 顶起、高
+/// max(10, 4)）挖掉，背景不受裁剪。
+#[test]
+fn fieldset_border_breaks_at_the_legend() {
+    let (root, frame) = render(
+        "fieldset{margin:0;border:4px solid #0000ff;padding:0 5px 6px;background:#00ff00}legend{padding:0}",
+        r#"<fieldset><legend>AB</legend>X</fieldset>"#,
+    );
+    let set = rects(&root, "fieldset")[0];
+    let legend = rects(&root, "legend")[0];
+    assert_eq!((set.y, set.height), (0., 30.));
+    let boxes: Vec<(usize, &Command)> = frame
+        .commands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, Command::Box { color, .. } if *color == [0, 255, 0, 255] || *color == [0, 0, 255, 255]))
+        .collect();
+    let background = boxes
+        .iter()
+        .find_map(|(_, c)| match c {
+            Command::Box {
+                widths: None, rect, ..
+            } => Some(*rect),
+            _ => None,
+        })
+        .expect("背景盒");
+    assert_eq!((background.y, background.height), (3., 27.));
+    let (border_at, border) = boxes
+        .iter()
+        .find_map(|(i, c)| match c {
+            Command::Box {
+                widths: Some(_),
+                rect,
+                ..
+            } => Some((*i, *rect)),
+            _ => None,
+        })
+        .expect("边框盒");
+    assert_eq!((border.y, border.height), (3., 27.));
+    let cutout = frame.commands[..border_at]
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Command::PushOutside { clip } => Some(clip.rect),
+            _ => None,
+        })
+        .expect("legend 处的裁剪");
+    assert_eq!(
+        (cutout.x, cutout.y, cutout.width, cutout.height),
+        (legend.x, 0., legend.width, 10.)
+    );
+    assert!(matches!(frame.commands[border_at + 1], Command::Pop));
+}
