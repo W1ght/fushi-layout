@@ -3,10 +3,10 @@
 //! 绘制分解对照 Blink（`BoxPainterBase` 画背景、`BoxBorderPainter` 画边框，两次独立绘制）与
 //! Skia（`SkCanvas::drawRect` / `drawRRect` / `drawDRRect` / `drawPath`、`SkRasterClip::op`）。
 //! 几何先按 `gfx::RectF` → `SkRect` / `SkRRect` 在 CSS 像素里构造成 f32，再由 CTM（DPR 缩放）
-//! 交给 `aaa.rs` 的 Skia 扫描器映射到设备，每次绘制都走移植来的扫描器。
-use crate::aaa::{self, draw::RasterClip, RRect, RRectType};
+//! 交给 `fl_aaa` 的 Skia 扫描器映射到设备，每次绘制都走移植来的扫描器。
 use crate::bleed::{self, Bleed};
 use crate::border_sides;
+use fl_aaa::{draw::RasterClip, RRect, RRectType};
 use fl_engine::paint_hints;
 use fl_engine::style::inset_radii;
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
@@ -55,8 +55,8 @@ fn draw_rect(
     r: [f32; 4],
     color: [u8; 4],
 ) {
-    let paint = aaa::draw::Paint::solid(color, None);
-    aaa::draw::draw_rect(surface, clip, r, &paint, ctm(dpr, xf));
+    let paint = fl_aaa::draw::Paint::solid(color, None);
+    fl_aaa::draw::draw_rect(surface.data_mut(), clip, r, &paint, ctm(dpr, xf));
 }
 
 /// `SkCanvas::drawRRect`：`onDrawRRect` 把矩形交给 `drawRect`、椭圆交给 `drawOval`
@@ -72,8 +72,8 @@ fn draw_rrect(
     if rr.kind == RRectType::Empty {
         return;
     }
-    let paint = aaa::draw::Paint::solid(color, None);
-    aaa::draw::draw_rrect(surface, clip, rr, &paint, ctm(dpr, xf));
+    let paint = fl_aaa::draw::Paint::solid(color, None);
+    fl_aaa::draw::draw_rrect(surface.data_mut(), clip, rr, &paint, ctm(dpr, xf));
 }
 
 /// `SkCanvas::drawDRRect`：外框为空不画；内框为空退化为 `drawRRect(outer)`；外框包围盒不含
@@ -100,15 +100,15 @@ fn draw_drrect(
     if !(o[0] <= i[0] && o[1] <= i[1] && o[2] >= i[2] && o[3] >= i[3]) {
         return;
     }
-    let mut path = aaa::Path::new();
+    let mut path = fl_aaa::Path::new();
     path.add_rrect(outer, 6);
     path.add_rrect(inner, 6);
-    let paint = aaa::draw::Paint::solid(color, None);
-    aaa::draw::draw_path(
-        surface,
+    let paint = fl_aaa::draw::Paint::solid(color, None);
+    fl_aaa::draw::draw_path(
+        surface.data_mut(),
         clip,
         &path,
-        aaa::FillType::EVEN_ODD,
+        fl_aaa::FillType::EVEN_ODD,
         &paint,
         ctm(dpr, xf),
     );
@@ -125,15 +125,15 @@ fn draw_inverse_inner(
     inner: &RRect,
     color: [u8; 4],
 ) {
-    let mut path = aaa::Path::new();
+    let mut path = fl_aaa::Path::new();
     // SkPathBuilder::addRRect(rrect) 默认 kCW、起点 6（矩形、椭圆按 SimplifyRRect 退化）。
     path.add_rrect(inner, 6);
-    let fill = aaa::FillType {
+    let fill = fl_aaa::FillType {
         even_odd: false,
         inverse: true,
     };
-    let paint = aaa::draw::Paint::solid(color, None);
-    aaa::draw::draw_path(surface, clip, &path, fill, &paint, ctm(dpr, xf));
+    let paint = fl_aaa::draw::Paint::solid(color, None);
+    fl_aaa::draw::draw_path(surface.data_mut(), clip, &path, fill, &paint, ctm(dpr, xf));
 }
 
 /// 盒命令的绘制选项：cc 折叠进来的图层透明度与渗色规避方式。
@@ -284,9 +284,9 @@ pub(crate) fn shrunk_background(
         for (cb, cr) in bleed::rounded_inner_rect_clips(bounds, b, r) {
             let rr = sk_rrect(cb, cr);
             if rr.kind == RRectType::Rect || rr.kind == RRectType::Empty {
-                clip.clip_rect(rr.rect, ts, aaa::draw::ClipOp::Intersect, true);
+                clip.clip_rect(rr.rect, ts, fl_aaa::draw::ClipOp::Intersect, true);
             } else {
-                clip.clip_rrect(&rr, ts, aaa::draw::ClipOp::Intersect, true);
+                clip.clip_rrect(&rr, ts, fl_aaa::draw::ClipOp::Intersect, true);
             }
         }
         draw_rect(surface, &clip, dpr, xf, sk_rect(b), paint_color);
@@ -348,11 +348,16 @@ pub(crate) fn box_decoration_clip_layer(
         clip.clip_rect(
             outer.rect,
             ctm(cdpr, cxf),
-            aaa::draw::ClipOp::Intersect,
+            fl_aaa::draw::ClipOp::Intersect,
             true,
         );
     } else {
-        clip.clip_rrect(&outer, ctm(cdpr, cxf), aaa::draw::ClipOp::Intersect, true);
+        clip.clip_rrect(
+            &outer,
+            ctm(cdpr, cxf),
+            fl_aaa::draw::ClipOp::Intersect,
+            true,
+        );
     }
     let Some(mut layer) = Pixmap::new(w, h) else {
         return;
@@ -478,8 +483,8 @@ fn simple_drrect_stroke(
 }
 
 /// 描边画笔（`GraphicsContext` 的描边状态：平头、斜接、斜接上限 4、抗锯齿）。
-fn stroke_paint(width: f32, color: [u8; 4]) -> aaa::draw::Paint {
-    aaa::draw::Paint::solid(color, Some(aaa::stroke::StrokeStyle::new(width)))
+fn stroke_paint(width: f32, color: [u8; 4]) -> fl_aaa::draw::Paint {
+    fl_aaa::draw::Paint::solid(color, Some(fl_aaa::stroke::StrokeStyle::new(width)))
 }
 
 /// 同色实线边框（一条 `box` 命令即 `is_uniform_color_`）。`color` 用于 Blink 录制时的分支判断，
@@ -538,17 +543,17 @@ fn border(
             let (valid_w, valid_h) = (sr[2] - sr[0] > 0., sr[3] - sr[1] > 0.);
             let paint = stroke_paint(t as f32, paint_color);
             if valid_w && valid_h {
-                aaa::draw::draw_rect(surface, clip, sr, &paint, ctm(dpr, xf));
+                fl_aaa::draw::draw_rect(surface.data_mut(), clip, sr, &paint, ctm(dpr, xf));
             } else if valid_w || valid_h {
-                let mut path = aaa::Path::new();
+                let mut path = fl_aaa::Path::new();
                 path.move_to(sr[0], sr[1]);
                 path.line_to(sr[2], sr[3]);
                 path.close();
-                aaa::draw::draw_path(
-                    surface,
+                fl_aaa::draw::draw_path(
+                    surface.data_mut(),
                     clip,
                     &path,
-                    aaa::FillType::WINDING,
+                    fl_aaa::FillType::WINDING,
                     &paint,
                     ctm(dpr, xf),
                 );
@@ -574,9 +579,9 @@ fn border(
             return;
         }
         if let Some(sw) = simple_drrect_stroke((o_rect, o_radii), (i_rect, i_radii)) {
-            let stroke_rr = aaa::stroke::rrect_inset(&outer, sw / 2., sw / 2.);
-            aaa::draw::draw_rrect(
-                surface,
+            let stroke_rr = fl_aaa::stroke::rrect_inset(&outer, sw / 2., sw / 2.);
+            fl_aaa::draw::draw_rrect(
+                surface.data_mut(),
                 clip,
                 &stroke_rr,
                 &stroke_paint(sw, paint_color),
@@ -597,18 +602,18 @@ fn border(
                 (b, [ox, ob - b as f32, or, ob]),
                 (l, [ox, oy, ox + l as f32, ob]),
             ];
-            let mut path = aaa::Path::new();
+            let mut path = fl_aaa::Path::new();
             for (width, side) in sides {
                 if width > 0. {
                     path.add_rect(side, 0);
                 }
             }
-            let paint = aaa::draw::Paint::solid(paint_color, None);
-            aaa::draw::draw_path(
-                surface,
+            let paint = fl_aaa::draw::Paint::solid(paint_color, None);
+            fl_aaa::draw::draw_path(
+                surface.data_mut(),
                 clip,
                 &path,
-                aaa::FillType::WINDING,
+                fl_aaa::FillType::WINDING,
                 &paint,
                 ctm(dpr, xf),
             );
@@ -709,26 +714,26 @@ fn clip_mask(
             {
                 return None;
             }
-            let cov = aaa::clip_coverage(
-                &aaa::Path::rect(dev),
+            let cov = fl_aaa::clip_coverage(
+                &fl_aaa::Path::rect(dev),
                 Transform::identity(),
-                aaa::FillType::WINDING,
+                fl_aaa::FillType::WINDING,
                 width,
                 height,
             );
             Some(cov)
         }
-        RRectType::Rect => Some(aaa::clip_coverage(
-            &aaa::Path::rect(rr.rect),
+        RRectType::Rect => Some(fl_aaa::clip_coverage(
+            &fl_aaa::Path::rect(rr.rect),
             ts,
-            aaa::FillType::WINDING,
+            fl_aaa::FillType::WINDING,
             width,
             height,
         )),
-        _ => Some(aaa::clip_coverage(
-            &aaa::Path::rrect(&rr),
+        _ => Some(fl_aaa::clip_coverage(
+            &fl_aaa::Path::rrect(&rr),
             ts,
-            aaa::FillType::WINDING,
+            fl_aaa::FillType::WINDING,
             width,
             height,
         )),
@@ -919,7 +924,7 @@ pub(crate) fn restore_layer(
     surface: &mut Pixmap,
     child: &Pixmap,
     opacity: f64,
-    clip: &aaa::draw::RasterClip,
+    clip: &fl_aaa::draw::RasterClip,
 ) {
     if clip.is_empty() || !opacity.is_finite() {
         return;
@@ -1023,7 +1028,7 @@ pub(crate) fn composite_path(
 ) {
     use fl_engine::frame::{FillRule as Rule, PathVerb};
     let px = |[x, y]: [f64; 2]| ((x * dpr) as f32, (y * dpr) as f32);
-    let mut dev = aaa::Path::new();
+    let mut dev = fl_aaa::Path::new();
     for verb in path {
         match *verb {
             PathVerb::Move { to } => {
@@ -1046,11 +1051,11 @@ pub(crate) fn composite_path(
         }
     }
     let fill = match rule {
-        Rule::Nonzero => aaa::FillType::WINDING,
-        Rule::Evenodd => aaa::FillType::EVEN_ODD,
+        Rule::Nonzero => fl_aaa::FillType::WINDING,
+        Rule::Evenodd => fl_aaa::FillType::EVEN_ODD,
     };
     let mut clip = RasterClip::device(surface.width(), surface.height());
-    clip.clip_path_fill(&dev, fill, xf, aaa::draw::ClipOp::Intersect, antialias);
+    clip.clip_path_fill(&dev, fill, xf, fl_aaa::draw::ClipOp::Intersect, antialias);
     restore_layer(surface, child, 1., &clip);
 }
 
@@ -1070,7 +1075,7 @@ pub(crate) fn composite_outside(
     let rr = sk_rrect(b, r);
     let mut clip = RasterClip::device(surface.width(), surface.height());
     if !rr.is_empty() {
-        clip.clip_rrect(&rr, ts, aaa::draw::ClipOp::Difference, true);
+        clip.clip_rrect(&rr, ts, fl_aaa::draw::ClipOp::Difference, true);
     }
     restore_layer(surface, child, 1., &clip);
 }

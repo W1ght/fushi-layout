@@ -2,7 +2,7 @@
 //! （`skcpu::Draw::drawPath` 的描边分支、`drawRect` 的 kStroke / kPath、`drawRRect` / `drawOval`）
 //! 的逐位移植。
 //!
-//! 对照源码同 `aaa.rs`（Chrome 158 钉的 Skia `3279352f`）：
+//! 对照源码同 `lib.rs`（Chrome 158 钉的 Skia `3279352f`）：
 //! - `src/core/SkStroke.cpp`：`SkPathStroker`（`preJoinTo` / `postJoinTo` / `finishContour`、直线、
 //!   二次、圆锥、三次曲线的「平行二次曲线」逼近：`quadStroke` / `conicStroke` / `cubicStroke`、
 //!   `intersectRay`、`strokeCloseEnough`、`tangentsMeet`、`CheckCubicLinear` 等退化判定、尖点圆）、
@@ -17,7 +17,7 @@
 //! - `src/core/SkGeometry.cpp`：`SkEvalQuadAt` / `SkEvalQuadTangentAt`、`SkFindQuadMaxCurvature`、
 //!   `SkEvalCubicAt`、`SkFindCubicInflections`、`SkFindCubicCusp`、`SkConic::BuildUnitArc`
 //!   （`solve_cubic_poly`、`SkFindCubicMaxCurvature`、`SkConic` 求值与 `SkTPin` 等与 hairline 共用，
-//!   只在 `aaa_geom.rs` 保留一份）；
+//!   只在 `geom.rs` 保留一份）；
 //! - `src/core/SkPoint.cpp`（`set_point_length`：先转 double 求模）、`src/core/SkPathBuilder.cpp`
 //!   （`privateReversePathTo`、`privateReverseAddPath`、`addPath`、`setLastPoint`）、
 //!   `src/core/SkPathRawShapes.cpp`（带方向的 `addRect` / `addOval` / `addRRect`）、
@@ -38,7 +38,7 @@ use super::{
 /// `SK_ScalarNearlyZero`。
 const NEARLY_ZERO: f32 = 1.0 / 4096.0;
 /// `SkPaintDefaults_MiterLimit`。
-pub(crate) const DEFAULT_MITER_LIMIT: f32 = 4.0;
+pub const DEFAULT_MITER_LIMIT: f32 = 4.0;
 /// `SK_ScalarSqrt2`。
 const SQRT2: f32 = std::f32::consts::SQRT_2;
 /// `kOneOverSqrt2`（0.707106781f）。
@@ -49,7 +49,7 @@ const ONE_OVER_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// `SkPaint::Cap`。边框的实线描边只用平头；圆头 / 方头留给点线、虚线描边（`stroke` 命令）集成。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum Cap {
+pub enum Cap {
     Butt,
     Round,
     Square,
@@ -57,7 +57,7 @@ pub(crate) enum Cap {
 
 /// `SkPaint::Join`。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Join {
+pub enum Join {
     Miter,
     Round,
     Bevel,
@@ -66,17 +66,17 @@ pub(crate) enum Join {
 /// 描边画笔（`SkPaint` 里与描边有关的字段）。`and_fill` 为 `kStrokeAndFill_Style`。
 /// Blink 的 `GraphicsContext` 描边画笔默认平头、斜接、斜接上限 4。
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct StrokeStyle {
-    pub(crate) width: f32,
-    pub(crate) miter: f32,
-    pub(crate) cap: Cap,
-    pub(crate) join: Join,
-    pub(crate) and_fill: bool,
+pub struct StrokeStyle {
+    pub width: f32,
+    pub miter: f32,
+    pub cap: Cap,
+    pub join: Join,
+    pub and_fill: bool,
 }
 
 impl StrokeStyle {
     /// `cc::PaintFlags` 默认值上的 `kStroke_Style` + `setStrokeWidth(width)`。
-    pub(crate) fn new(width: f32) -> StrokeStyle {
+    pub fn new(width: f32) -> StrokeStyle {
         StrokeStyle {
             width,
             miter: DEFAULT_MITER_LIMIT,
@@ -89,7 +89,7 @@ impl StrokeStyle {
 
 /// `SkPathDirection`。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Dir {
+pub enum Dir {
     Cw,
     Ccw,
 }
@@ -196,7 +196,7 @@ fn rotate_cw(a: Pt) -> Pt {
 // ───────────────────────────── SkGeometry ─────────────────────────────
 
 /// `SkQuadCoeff(src).eval(t)`：`(A·t + B)·t + C`，`A = P2 − 2·P1 + P0`、`B = 2·(P1 − P0)`。
-pub(crate) fn eval_quad_at(src: &[Pt; 3], t: f32) -> Pt {
+pub fn eval_quad_at(src: &[Pt; 3], t: f32) -> Pt {
     let c = src[0];
     let p1 = src[1];
     let p2 = src[2];
@@ -476,7 +476,7 @@ impl Path {
     }
 
     /// `SkPathBuilder::addRect(rect, dir, index)` → `set_as_rect`。
-    pub(crate) fn add_rect_dir(&mut self, r: [f32; 4], dir: Dir, index: usize) {
+    pub fn add_rect_dir(&mut self, r: [f32; 4], dir: Dir, index: usize) {
         let was_empty = self.is_empty_or_moves();
         let p = rect_corners(r);
         let mut cur = index % 4;
@@ -492,7 +492,7 @@ impl Path {
     }
 
     /// `SkPathBuilder::addOval(oval, dir, index)` → `set_as_oval`。
-    pub(crate) fn add_oval_dir(&mut self, r: [f32; 4], dir: Dir, index: usize) {
+    pub fn add_oval_dir(&mut self, r: [f32; 4], dir: Dir, index: usize) {
         let was_empty = self.is_empty_or_moves();
         let o = oval_points(r);
         let c = rect_corners(r);
@@ -511,7 +511,7 @@ impl Path {
     }
 
     /// `SkPathBuilder::addRRect(rrect, dir, index)`：`SimplifyRRect` 后 `set_as_rrect`。
-    pub(crate) fn add_rrect_dir(&mut self, rr: &RRect, dir: Dir, index: usize) {
+    pub fn add_rrect_dir(&mut self, rr: &RRect, dir: Dir, index: usize) {
         match rr.kind {
             RRectType::Empty | RRectType::Rect => {
                 return self.add_rect_dir(rr.rect, dir, index.div_ceil(2))
@@ -572,7 +572,7 @@ impl Path {
     }
 
     /// `SkPathBuilder::addPath(src)`（kAppend、单位矩阵）。
-    pub(crate) fn add_path(&mut self, src: &Path) {
+    pub fn add_path(&mut self, src: &Path) {
         if src.verbs.is_empty() {
             return;
         }
@@ -2179,7 +2179,7 @@ fn add_bevel(path: &mut Path, r: [f32; 4], outer: [f32; 4], dir: Dir) {
 }
 
 /// `SkRRect::setRectXY`。
-pub(crate) fn rrect_xy(rect: [f32; 4], mut x_rad: f32, mut y_rad: f32) -> RRect {
+pub fn rrect_xy(rect: [f32; 4], mut x_rad: f32, mut y_rad: f32) -> RRect {
     if !rect.iter().all(|v| v.is_finite()) {
         return RRect {
             rect: [0.; 4],
@@ -2235,7 +2235,7 @@ pub(crate) fn rrect_xy(rect: [f32; 4], mut x_rad: f32, mut y_rad: f32) -> RRect 
 
 /// `SkRRect::inset(dx, dy)`：内缩后宽或高不为正时退化为中点处的空圆角矩形；非零半径各减去
 /// 内缩量后经 `setRectRadii` 重算类型。
-pub(crate) fn rrect_inset(rr: &RRect, dx: f32, dy: f32) -> RRect {
+pub fn rrect_inset(rr: &RRect, dx: f32, dy: f32) -> RRect {
     let mut r = [
         rr.rect[0] + dx,
         rr.rect[1] + dy,
@@ -2438,7 +2438,7 @@ fn compute_first_direction(path: &Path) -> Option<bool> {
 }
 
 /// `SkStroke::strokePath`：返回描边轮廓（填充类型同源路径）。
-pub(crate) fn stroke_path(src: &Path, style: &StrokeStyle, res_scale: f32) -> Path {
+pub fn stroke_path(src: &Path, style: &StrokeStyle, res_scale: f32) -> Path {
     let radius = style.width / 2.;
     if radius <= 0. || src.verbs.is_empty() || !src.all_finite() {
         return Path::new();
@@ -2517,7 +2517,7 @@ pub(crate) fn stroke_path(src: &Path, style: &StrokeStyle, res_scale: f32) -> Pa
 
 /// `SkStrokeRec::Style`。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum RecStyle {
+pub enum RecStyle {
     Fill,
     Hairline,
     Stroke,
@@ -2526,7 +2526,7 @@ pub(crate) enum RecStyle {
 
 /// `SkStrokeRec(paint)` 的样式判定：填充宽度记为 −1；描边宽度为 0 是 hairline；
 /// 描边并填充且宽度为 0 等同填充。
-pub(crate) fn rec_style(style: Option<&StrokeStyle>) -> RecStyle {
+pub fn rec_style(style: Option<&StrokeStyle>) -> RecStyle {
     match style {
         None => RecStyle::Fill,
         Some(s) if s.and_fill => {
@@ -2549,7 +2549,7 @@ pub(crate) fn rec_style(style: Option<&StrokeStyle>) -> RecStyle {
 }
 
 /// `SkMatrixPriv::ComputeResScaleForStroking`（无透视）。
-pub(crate) fn res_scale_for_stroking(sx: f32, ky: f32, kx: f32, sy: f32) -> f32 {
+pub fn res_scale_for_stroking(sx: f32, ky: f32, kx: f32, sy: f32) -> f32 {
     let a = length(sx, ky);
     let b = length(kx, sy);
     if a.is_finite() && b.is_finite() {
@@ -2568,7 +2568,7 @@ pub(crate) fn res_scale_for_stroking(sx: f32, ky: f32, kx: f32, sy: f32) -> f32 
 /// 包围盒：效果先在 `SkStrokeRec` 上过滤路径（可能把描边改成填充，见 `SpecialLineRec`），
 /// 再由 `rec.applyToPath` 描边。第三个返回值为真时结果路径来自路径效果或描边器（非零环绕），
 /// 否则是源路径的拷贝（沿用源路径的填充规则）。
-pub(crate) fn fill_path_with_paint(
+pub fn fill_path_with_paint(
     src: &Path,
     style: Option<&StrokeStyle>,
     res_scale: f32,
@@ -2625,7 +2625,7 @@ fn fast_len(v: Pt) -> f32 {
 
 /// `DrawTreatAsHairline`（抗锯齿画笔，无透视）：描边宽度为 0 时覆盖率 1；映射后两个方向的
 /// `fast_len` 都不超过 1 像素时视为 hairline，覆盖率取两者的中点（double 求和）。
-pub(crate) fn treat_as_hairline(style: &StrokeStyle, ts: &tiny_skia::Transform) -> Option<f32> {
+pub fn treat_as_hairline(style: &StrokeStyle, ts: &tiny_skia_path::Transform) -> Option<f32> {
     if style.and_fill {
         return None;
     }
@@ -2646,7 +2646,7 @@ pub(crate) fn treat_as_hairline(style: &StrokeStyle, ts: &tiny_skia::Transform) 
 
 /// `modifyPaintForHairlines` 的透明度调制：`scale = (int)(coverage · 256)`、
 /// `alpha · scale >> 8`（SrcOver 支持把覆盖率当透明度）。
-pub(crate) fn hairline_alpha(alpha: u8, coverage: f32) -> u8 {
+pub fn hairline_alpha(alpha: u8, coverage: f32) -> u8 {
     let s = (coverage * 256.) as i32;
     ((i32::from(alpha).wrapping_mul(s)) >> 8) as u8
 }
@@ -2774,17 +2774,17 @@ mod tests {
         let style = StrokeStyle::new(1.);
         // DPR 1：fast_len = 1 → hairline，覆盖率 1。
         assert_eq!(
-            treat_as_hairline(&style, &tiny_skia::Transform::identity()),
+            treat_as_hairline(&style, &tiny_skia_path::Transform::identity()),
             Some(1.)
         );
         // DPR 2：映射后 2 像素，正常描边。
         assert_eq!(
-            treat_as_hairline(&style, &tiny_skia::Transform::from_scale(2., 2.)),
+            treat_as_hairline(&style, &tiny_skia_path::Transform::from_scale(2., 2.)),
             None
         );
         // 0.5 px：覆盖率 0.5，alpha 200 → 200·128 >> 8 = 100。
         let half = StrokeStyle::new(0.5);
-        let cov = treat_as_hairline(&half, &tiny_skia::Transform::identity()).unwrap();
+        let cov = treat_as_hairline(&half, &tiny_skia_path::Transform::identity()).unwrap();
         assert_eq!(cov, 0.5);
         assert_eq!(hairline_alpha(200, cov), 100);
     }

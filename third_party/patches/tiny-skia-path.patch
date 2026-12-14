@@ -22,6 +22,28 @@ index 518b63f942023fbf55a774b105ef81a8edaab0bb..bf0a0194a100c59bc0e4653e429da986
 +# fushi-layout 补丁（PATCHES.md）：libm 已是必选依赖。
 +no-std-float = []
  std = []
+diff --git a/src/dash.rs b/src/dash.rs
+index e648ad902ae433bf0c0cbded841c395d669e3fcd..5b54dc7e63ce37b2c46c44f58a1b7e85ad472fce 100644
+--- a/src/dash.rs
++++ b/src/dash.rs
+@@ -75,6 +75,17 @@ impl StrokeDash {
+             first_index,
+         })
+     }
++    /// The dash intervals, as given to [`StrokeDash::new`].
++    ///
++    /// fushi-layout 补丁 P2（PATCHES.md）：供 tiny-skia 把虚线交给 fl_aaa 的 `SkDashPathEffect` 移植。
++    pub fn intervals(&self) -> &[f32] {
++        &self.array
++    }
++
++    /// The dash offset, normalized into `[0, sum of intervals)`.
++    pub fn offset(&self) -> f32 {
++        self.offset
++    }
+ }
+ 
+ #[cfg(test)]
 diff --git b/src/det_math.rs b/src/det_math.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..b5dabb1f55c260784fb97f76a070df6dfeebc984

@@ -303,6 +303,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "fl_aaa"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "skia-safe",
+ "tiny-skia-path",
+]
+
+[[package]]
 name = "fl_blur"
 version = "0.1.0"
 dependencies = [
@@ -328,6 +337,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "brotli-decompressor",
+ "fl_aaa",
  "fl_blur",
  "fl_conformance",
  "fl_script",
@@ -1339,6 +1349,7 @@ dependencies = [
  "arrayvec",
  "bytemuck",
  "cfg-if",
+ "fl_aaa",
  "libm",
  "log",
  "png",

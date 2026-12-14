@@ -1,8 +1,8 @@
 //! Skia `src/core/SkGeometry.cpp` 与 `SkPoint.cpp` 中被多个移植模块共用的部分，只保留这一份：
-//! 描边（`aaa_stroke.rs`）、hairline（`aaa_hair.rs`）、路径测量（`aaa_measure.rs`）与虚线
-//! （`aaa_dash.rs`）都从这里取。
+//! 描边（`stroke.rs`）、hairline（`hair.rs`）、路径测量（`measure.rs`）与虚线
+//! （`dash.rs`）都从这里取。
 //!
-//! 对照源码同 `aaa.rs`（Chrome 158 钉的 Skia `3279352f`）：
+//! 对照源码同 `lib.rs`（Chrome 158 钉的 Skia `3279352f`）：
 //! - `SkTPin`、`SkPoint::Length`、`SkScalarInterp`；
 //! - `solve_cubic_poly`（`bubble_sort`、`collaps_duplicates`）、`formulate_F1DotF2`、
 //!   `SkFindCubicMaxCurvature`、多 t 的 `SkChopCubicAt`、`SkChopCubicAtMaxCurvature`；
