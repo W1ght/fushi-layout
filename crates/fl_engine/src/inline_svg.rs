@@ -51,6 +51,7 @@ pub(crate) fn layout(
         };
         let viewport = content_box(rect, style);
         if viewport.width <= 0. || viewport.height <= 0. {
+            empty_viewport_geometry(dom, styles, &ids, id, viewport, rects);
             continue;
         }
         let mut first = Serializer::new(dom, styles, &ids, id, BTreeMap::new());
@@ -84,6 +85,41 @@ pub(crate) fn layout(
         sources.insert(id, url);
     }
     sources
+}
+
+/// 视口为空的最外层 svg 不绘制，但子元素仍有几何。Blink `SVGFitToViewBox::ViewBoxToViewTransform`
+/// 在视口为空时返回单位矩阵，用户坐标直接落在视口原点上；百分比长度按 viewBox 尺寸解析。
+/// usvg 不接受空视口，这里以 viewBox 尺寸作视口（变换只剩 viewBox 原点的平移），
+/// 再把该平移加回包围盒。没有 viewBox 时百分比基准为零，无法这样还原，保持不输出几何。
+fn empty_viewport_geometry(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    ids: &BTreeMap<String, NodeId>,
+    root: NodeId,
+    viewport: Rect,
+    rects: &mut BTreeMap<NodeId, Rect>,
+) {
+    let Some([vx, vy, vw, vh]) = dom.attr(root, "viewbox").and_then(crate::images::view_box) else {
+        return;
+    };
+    let mut doc = Serializer::new(dom, styles, ids, root, BTreeMap::new());
+    let Some(xml) = doc.document(Rect {
+        width: vw,
+        height: vh,
+        ..viewport
+    }) else {
+        return;
+    };
+    let Ok(tree) = svg_tree(&xml) else {
+        return;
+    };
+    let origin = Rect {
+        x: viewport.x + vx,
+        y: viewport.y + vy,
+        width: vw,
+        height: vh,
+    };
+    collect(tree.root(), origin, &doc, false, rects);
 }
 
 /// SVG 内容里的 id → 节点。重复 id 取文档顺序第一个（与 getElementById 一致）。

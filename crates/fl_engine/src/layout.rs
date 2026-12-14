@@ -1861,6 +1861,31 @@ impl<'a> LayoutContext<'a> {
             self.split_inlines.insert(id);
         }
         self.box_rects.insert(id, rect);
+        // 只包着块的行内盒（块包在行内）：Blink 在块前后各有一行放起始 / 结束标签，
+        // 两行都是空行（没有行高），`getClientRects()` 为「块起点的零尺寸段、块、块终点的零尺寸段」。
+        if style.display == Display::Inline
+            && style.writing_mode == crate::style::WritingMode::HorizontalTb
+            && !crate::images::is_replaced(self.dom.tag_name(id))
+            && !self.split_inlines.contains(&id)
+        {
+            let flow_children: Vec<NodeId> = children
+                .iter()
+                .copied()
+                .filter(|&c| self.participates_in_flow(c))
+                .collect();
+            if !flow_children.is_empty() && flow_children.iter().all(|&c| self.is_block_level(c)) {
+                let empty_line = |y: f64| Rect {
+                    x: rect.x,
+                    y,
+                    width: 0.,
+                    height: 0.,
+                };
+                self.tracks.fragments.insert(
+                    id,
+                    vec![empty_line(rect.y), rect, empty_line(rect.y + rect.height)],
+                );
+            }
+        }
 
         if style.display == Display::ListItem
             && style.list_style_position == ListStylePosition::Outside
@@ -4817,7 +4842,11 @@ impl<'a> LayoutContext<'a> {
                 .expect("行内片段非空");
             self.box_rects.insert(id, bounds);
             // 被剔除的行内盒在全部排版结束后改由后代片段项决定（见 `client_rects`）。
-            if self.style(id).display == Display::Inline {
+            // ruby / `<rt>` 跨行时同样每行一个片段。
+            if matches!(
+                self.style(id).display,
+                Display::Inline | Display::Ruby | Display::RubyText
+            ) {
                 if parts.len() > 1 {
                     self.tracks.fragments.insert(id, parts);
                 } else {
@@ -5101,6 +5130,15 @@ impl<'a> LayoutContext<'a> {
                     |g| g.bottom - g.baseline,
                 );
                 return shift + self.box_extent(style).descent - descent;
+            }
+            // top 与 bottom 对称（Blink `InlineBoxState` 的 kTop：行高确定后把盒的 ascent
+            // 顶到行框顶部）：盒顶与行框顶对齐，不随祖先基线移动。
+            if style.align_top {
+                let ascent = line.map_or_else(
+                    || self.box_extent(self.style(container)).ascent,
+                    |g| g.baseline - g.top,
+                );
+                return shift + ascent - self.box_extent(style).ascent;
             }
             shift += if style.align_middle {
                 // CSS 2.1 §10.8.1：普通行内元素按行高盒中点与父基线上半个 x-height 对齐。
@@ -5990,7 +6028,10 @@ impl<'a> LayoutContext<'a> {
                 .reduce(union_rect)
                 .expect("竖排行内片段非空");
             self.box_rects.insert(elem_id, bounds);
-            if self.style(elem_id).display == Display::Inline {
+            if matches!(
+                self.style(elem_id).display,
+                Display::Inline | Display::Ruby | Display::RubyText
+            ) {
                 if parts.len() > 1 {
                     self.tracks.fragments.insert(elem_id, parts);
                 } else {

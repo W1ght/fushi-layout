@@ -202,7 +202,19 @@ pub(super) fn resolve(
             }
         }
         stack.pop();
-        styles.get_mut(&id).unwrap().generated = generated;
+        let style = styles.get_mut(&id).unwrap();
+        style.generated = generated;
+        // Blink `CountersAttachmentContext::LeaveObject` → `RemoveCounterIfAncestorExists`
+        // （CSSListCounterAccounting 未开启时的祖先优先继承）：离开 reset 的元素时，若外层
+        // 作用域已有同名计数器（由祖先或祖先的前置同胞建立），后续同胞继承外层那个，
+        // 本元素建立的计数器只对自身与后代可见。
+        if let Some((top, outer)) = stack.split_last_mut() {
+            for (name, _) in &style.counters.reset {
+                if outer.iter().any(|scope| scope.contains_key(name)) {
+                    top.remove(name);
+                }
+            }
+        }
     }
     let mut walk = Walk {
         dom,

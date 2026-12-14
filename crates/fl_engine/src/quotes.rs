@@ -93,7 +93,6 @@ const CLDR: &[(&str, [&str; 4])] = &[
     ("cs", ["„", "“", "‚", "‘"]),
     ("da", ["“", "”", "‘", "’"]),
     ("de", ["„", "“", "‚", "‘"]),
-    ("de_ch", ["«", "»", "‹", "›"]),
     ("el", ["«", "»", "“", "”"]),
     ("en", ["“", "”", "‘", "’"]),
     ("es", ["«", "»", "“", "”"]),
@@ -209,7 +208,8 @@ mod tests {
         assert_eq!(for_lang(Some("zh-Hant-TW"))[0], "「");
         // ICU 不收录 zh_TW 这个别名，逐段截断落到 zh。
         assert_eq!(for_lang(Some("zh-TW"))[0], "“");
-        assert_eq!(for_lang(Some("de-CH"))[2], "‹");
+        // CfT 158 所带 ICU 的 de_CH 引号与 de 相同（实测 de-CH 与 de 的各级引号宽度一致），截断落到 de。
+        assert_eq!(for_lang(Some("de-CH"))[2], "‚");
         assert_eq!(for_lang(Some("xx")), BASIC);
         assert_eq!(for_lang(None), BASIC);
     }
