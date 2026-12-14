@@ -77,6 +77,13 @@ const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 /// 不变；单次计费超过一个间隔的只按一个间隔扣预算。回调本身只做几次 `Cell` 读写和一次读时钟，
 /// 间隔降到 1000 后普通代码的开销仍在噪声内（`docs/script-engine.md` §4）。
 const STEPS_PER_INTERRUPT_POLL: u64 = 1_000;
+/// 垫片（dom_shim.js + web_shim.js）编译与安装的固定执行步上限。垫片是与输入无关的宿主自身
+/// 代码，不计入页面的 [`ScriptConfig::instruction_budget`]（安装期间换用这个独立额度，装完恢复
+/// 页面预算原值），但安装本身仍有界：超出即中断、会话作废，另受宿主取消约束。实测一次安装消耗
+/// 201 000 执行步（JS 轮询点与 Rust 侧计费合计，与平台、构建配置无关；dec63d0 上空文档的会话
+/// 初始化由 201 026 步降到 26 步），上限取约 10 倍，给垫片后续增长留余量，又远小于默认页面
+/// 预算（2 亿步）。
+const SHIM_INSTALL_STEP_LIMIT: u64 = 2_000_000;
 /// 宿主等待工作线程时在墙钟上限之外多给的宽限（让工作线程先在引擎内自行中断并报超时）。
 const HOST_WAIT_GRACE: Duration = Duration::from_millis(200);
 
@@ -178,6 +185,7 @@ pub struct ScriptConfig {
     /// 整个会话生命周期内可执行的 QuickJS 执行步总数：引擎轮询中断的计数点（函数调用、循环回跳、
     /// 正则回溯步），同步 / 异步、回调内外都计数，按 1000 步粒度扣减；Rust 侧长操作（HTML 解析按
     /// 字节、选择器匹配与树遍历按迭代）按 1024 步粒度计入同一预算。耗尽后会话作废。
+    /// DOM 子集垫片的编译与安装不计入（另受固定上限 `SHIM_INSTALL_STEP_LIMIT` 约束）。
     pub instruction_budget: u64,
     /// JS 堆上限（字节，`JS_SetMemoryLimit`）；超限抛 `InternalError: out of memory`。
     pub memory_limit: usize,
@@ -905,6 +913,9 @@ enum Request {
     },
     TakeErrors,
     StepsUsed,
+    /// 测试用：本 realm 垫片安装消耗的执行步。
+    #[cfg(test)]
+    ShimSteps,
     /// 测试用：工作线程按 [`Stall`] 卡住，模拟卡在原生路径里。
     #[cfg(test)]
     Stall(Stall),
@@ -1153,6 +1164,8 @@ impl HostInner {
 enum Trip {
     Deadline,
     Budget,
+    /// 垫片安装超出 [`SHIM_INSTALL_STEP_LIMIT`]。
+    ShimLimit,
     Cancelled,
 }
 
@@ -1161,6 +1174,7 @@ impl Trip {
         match self {
             Trip::Deadline => "脚本执行超过墙钟上限，会话已作废".to_owned(),
             Trip::Budget => "脚本耗尽会话指令预算，会话已作废".to_owned(),
+            Trip::ShimLimit => "DOM 子集垫片安装超出固定执行步上限，会话已作废".to_owned(),
             Trip::Cancelled => "脚本会话已被宿主取消".to_owned(),
         }
     }
@@ -1235,6 +1249,8 @@ struct Shared {
     agent: Rc<AgentState>,
     /// 本 realm 在登记表里的编号。
     realm: usize,
+    /// 本 realm 垫片安装消耗的执行步（从 [`SHIM_INSTALL_STEP_LIMIT`] 里扣的部分，不计入页面预算）。
+    shim_steps: Cell<u64>,
 }
 
 /// 宿主入口（由垫片闭包返回、Rust 持有引用，不在任何全局对象上）。
@@ -1527,6 +1543,7 @@ impl Worker {
             invalid_node_error: RefCell::new(None),
             agent: Rc::clone(agent),
             realm,
+            shim_steps: Cell::new(0),
             state: RefCell::new(HostInner {
                 dom,
                 config,
@@ -1578,8 +1595,13 @@ impl Worker {
         // 不计入本次宿主调用的墙钟：期间暂停墙钟截止，装完把截止时刻顺延所用时间。墙钟只约束
         // 文档解析与页面脚本；垫片仍受确定性的执行步预算与宿主取消约束。否则垫片编译在机器高负载
         // 时就能单独吃满一次调用的墙钟上限（会话初始化与 open_frame 都经过这里）。
+        // 执行步预算按同一原则处理：安装期间换用独立的固定额度 SHIM_INSTALL_STEP_LIMIT（JS 轮询点与
+        // Rust 侧计费都从它扣），装完恢复页面预算原值，所以 instruction_budget / steps_used 只反映
+        // 文档解析与页面脚本；超出固定额度时中断并作废会话（Trip::ShimLimit）。
         let shim_started = Instant::now();
         let paused_deadline = shared.guard.deadline.take();
+        let page_steps = shared.guard.steps_left.replace(SHIM_INSTALL_STEP_LIMIT);
+        let tripped_before = shared.guard.tripped.get();
         let installed =
             context.with(
                 |ctx| match install_shim(&ctx, &shared, time_origin, max_error_bytes) {
@@ -1599,6 +1621,13 @@ impl Worker {
                 .guard
                 .deadline
                 .set(Some(deadline + shim_started.elapsed()));
+        }
+        shared
+            .shim_steps
+            .set(SHIM_INSTALL_STEP_LIMIT - shared.guard.steps_left.get());
+        shared.guard.steps_left.set(page_steps);
+        if tripped_before.is_none() && shared.guard.tripped.get() == Some(Trip::Budget) {
+            shared.guard.tripped.set(Some(Trip::ShimLimit));
         }
         let (entry, wrap_node, global) = match installed {
             Ok(parts) => parts,
@@ -1737,6 +1766,8 @@ impl Worker {
                     budget.saturating_sub(self.shared.guard.steps_left.get()),
                 ))
             }
+            #[cfg(test)]
+            Request::ShimSteps => Ok(Reply::Steps(self.shared.shim_steps.get())),
             #[cfg(test)]
             Request::Stall(how) => {
                 match how {
@@ -3901,6 +3932,35 @@ mod tests {
             ["function installWebApis(api) {", "}"]
         );
         assert!(DOM_SHIM_JS.starts_with("(function () {\n") && DOM_SHIM_JS.ends_with("\n);\n})()"));
+    }
+
+    /// 垫片安装不计入页面的执行步预算（与墙钟同一原则：宿主自身的固定开销），但受独立的固定上限
+    /// SHIM_INSTALL_STEP_LIMIT 约束；页面脚本仍从页面预算扣。
+    #[test]
+    fn shim_install_is_outside_the_page_budget_but_bounded() {
+        let config = ScriptConfig {
+            enforce_call_time_limit: false,
+            instruction_budget: 5_000,
+            ..ScriptConfig::default()
+        };
+        // 页面预算远小于一次垫片安装的开销，会话照样建立；steps_used 只含文档解析。
+        let mut sess = ScriptSession::new(EMPTY_DOC, config).unwrap();
+        assert!(sess.steps_used().unwrap() < 5_000);
+        let Ok(Reply::Steps(shim)) = sess.call(Request::ShimSteps) else {
+            panic!("ShimSteps 应答类型不符");
+        };
+        assert!(shim > 5_000, "垫片安装消耗 {shim} 步");
+        // 固定上限给垫片增长留余量：实测开销不超过上限的 1/4。
+        assert!(
+            shim * 4 <= SHIM_INSTALL_STEP_LIMIT,
+            "垫片安装消耗 {shim} 步，上限 {SHIM_INSTALL_STEP_LIMIT}"
+        );
+        // 页面脚本照常受页面预算约束。
+        assert!(sess
+            .eval_script("for (;;) {}")
+            .unwrap_err()
+            .contains("预算"));
+        assert!(sess.is_dead());
     }
 
     /// 关闭墙钟的会话：宿主不限时等待，执行步预算（含 Rust 侧长操作）是唯一的执行约束，
