@@ -162,9 +162,13 @@ enum InlinePayload {
         /// 该列是在 ruby 柱内断开后的前半列：Blink 在柱内断行后结束当前行（`LineBreakState::kDone`）。
         ends_line: bool,
     },
-    /// 竖排纵中横（`text-combine-upright: all`）原子单元。
+    /// 竖排纵中横（`text-combine-upright: all`）原子单元：同一父元素下相邻文本节点的一段
+    /// （Blink 为每个这样的 `LayoutText` 段包一个 `LayoutTextCombine`）。
     TextCombine {
+        /// 文本段的父元素（取字号与装饰）。
         elem_id: NodeId,
+        /// 声明纵中横的最外层元素；`elem_id` 到它之间的行内盒都包含这个组合盒。
+        root: NodeId,
         children: Vec<InlineItem>,
     },
     /// `<br>` 强制断行。
@@ -5276,9 +5280,13 @@ impl<'a> LayoutContext<'a> {
                             bottom_height = bottom_height.max(a.margin_height);
                             continue;
                         }
+                        // 原子盒随所在行内盒的基线偏移（Blink 在父盒 `ApplyBaselineShift` 时
+                        // 把子片段一并移动），按偏移后的位置计入行盒。
+                        let owner = self.dom.node(*elem_id).parent.unwrap_or(container_id);
+                        let shift = self.inline_shift(owner, container_id, None);
                         ext.unite(VExtent {
-                            ascent: a.baseline,
-                            descent: a.margin_height - a.baseline,
+                            ascent: a.baseline + shift,
+                            descent: a.margin_height - a.baseline - shift,
                         });
                     }
                 }
@@ -8140,21 +8148,51 @@ impl<'a> LayoutContext<'a> {
         while children.last().is_some_and(InlineItem::is_space) {
             children.pop();
         }
-        let buf_start = buf.len();
-        buf.push('\u{FFFC}');
-        let buf_end = buf.len();
         *prev_was_space = false;
-        items.push(InlineItem {
-            edges: Vec::new(),
-            owner_elem: tcy_id,
-            shaped_text: tcy_buf,
-            buf_start,
-            buf_end,
-            payload: InlinePayload::TextCombine {
-                elem_id: tcy_id,
-                children,
-            },
-        });
+        if children.is_empty() {
+            let buf_start = buf.len();
+            buf.push('\u{FFFC}');
+            items.push(InlineItem {
+                edges: Vec::new(),
+                owner_elem: tcy_id,
+                shaped_text: String::new(),
+                buf_start,
+                buf_end: buf.len(),
+                payload: InlinePayload::TextCombine {
+                    elem_id: tcy_id,
+                    root: tcy_id,
+                    children,
+                },
+            });
+            return;
+        }
+        // Blink 给每段相邻的 `LayoutText`（同一父元素下）各包一个 `LayoutTextCombine`：
+        // 被内层行内元素隔开的文字各自组合成一个 1em 的组合盒。
+        let mut start = 0;
+        while start < children.len() {
+            let owner = children[start].owner_elem;
+            let mut end = start + 1;
+            while end < children.len() && children[end].owner_elem == owner {
+                end += 1;
+            }
+            let run: Vec<InlineItem> = children[start..end].to_vec();
+            let shaped_text: String = run.iter().map(|c| c.shaped_text.as_str()).collect();
+            let buf_start = buf.len();
+            buf.push('\u{FFFC}');
+            items.push(InlineItem {
+                edges: Vec::new(),
+                owner_elem: owner,
+                shaped_text,
+                buf_start,
+                buf_end: buf.len(),
+                payload: InlinePayload::TextCombine {
+                    elem_id: owner,
+                    root: tcy_id,
+                    children: run,
+                },
+            });
+            start = end;
+        }
     }
 
     fn resolve_line_height(&self, style: &ComputedStyle) -> f64 {
@@ -9248,7 +9286,11 @@ impl<'a> LayoutContext<'a> {
                         } else if self.style(elem_id).align_bottom {
                             geom.bottom - a.margin_height
                         } else {
-                            geom.baseline - a.baseline
+                            // 随所在行内盒的基线偏移一起移动。
+                            let owner = self.dom.node(elem_id).parent.unwrap_or(container_id);
+                            geom.baseline
+                                - self.inline_shift(owner, container_id, Some(geom))
+                                - a.baseline
                         };
                         self.shift_subtree_y(elem_id, y);
                         let owner = self.dom.node(elem_id).parent.unwrap_or(container_id);
@@ -10911,7 +10953,12 @@ impl<'a> LayoutContext<'a> {
         cur_y: f64,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> f64 {
-        let InlinePayload::TextCombine { elem_id, children } = &item.payload else {
+        let InlinePayload::TextCombine {
+            elem_id,
+            root,
+            children,
+        } = &item.payload
+        else {
             return 0.0;
         };
         let style = self.style(*elem_id).clone();
@@ -10923,7 +10970,18 @@ impl<'a> LayoutContext<'a> {
             width: box_w,
             height: snap_layout_unit(em),
         };
-        record_inline_bound(inline_elem_bounds, *elem_id, tcy_rect);
+        // 从文本段的父元素到声明纵中横的元素，每层行内盒都包含这个组合盒。
+        let mut owner = *elem_id;
+        loop {
+            record_inline_bound(inline_elem_bounds, owner, tcy_rect);
+            if owner == *root {
+                break;
+            }
+            match self.dom.node(owner).parent {
+                Some(parent) => owner = parent,
+                None => break,
+            }
+        }
 
         if children.is_empty() {
             return em;
@@ -10931,15 +10989,6 @@ impl<'a> LayoutContext<'a> {
         let mut combined_text = String::new();
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(children.len());
         for ch in children {
-            // 继承纵中横的内嵌行内元素也生成同一个组合盒，不能只记录最外层。
-            let mut owner = ch.owner_elem;
-            while owner != *elem_id {
-                record_inline_bound(inline_elem_bounds, owner, tcy_rect);
-                let Some(parent) = self.dom.node(owner).parent else {
-                    break;
-                };
-                owner = parent;
-            }
             let s = combined_text.len();
             combined_text.push_str(&ch.shaped_text);
             let e = combined_text.len();
