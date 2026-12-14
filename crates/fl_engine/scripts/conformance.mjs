@@ -16,6 +16,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
 import { stepVariantId } from '../../../conformance/reference/steps.mjs';
+import { resolveExecutable } from '../../../conformance/reference/proc.mjs';
 import { loadCases } from '../../../conformance/corpus/wpt/wpt_manifest.mjs';
 import { outputPaths } from './conformance_output.mjs';
 import { resolveGlyphMetrics } from './glyph_metrics.mjs';
@@ -354,7 +355,7 @@ async function main() {
   if (opt.geometryOnly && opt.painter !== 'tiny-skia') fail('--geometry-only 不执行绘制，不能指定其它绘制端');
   // 只提取时引擎用不到，只构建展开矩阵用的 fl-conformance。
   const packages = opt.extractOnly ? ['-p', 'fl_conformance'] : ['-p', 'fl_engine', '-p', 'fl_conformance', ...painterFeatures(opt.painter)];
-  if (run('cargo', ['build', '--locked', '--release', '-q', ...packages]).status !== 0) fail('cargo build 失败');
+  if (run(resolveExecutable('cargo'), ['build', '--locked', '--release', '-q', ...packages]).status !== 0) fail('cargo build 失败');
   // Windows 进程会锁定正在使用的二进制。每轮只复制一次，避免期间重新编译改变比对结果。
   const release = resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release');
   const temp = mkdtempSync(join(release, 'fl-run-'));
