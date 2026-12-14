@@ -1032,6 +1032,167 @@ fn q1_deep_nesting_reports_error_instead_of_crashing() {
     assert_eq!(sess.eval_script("1 + 1").unwrap(), "2");
 }
 
+// ---------- 递归深度按确定性预算计（PATCHES.md P13） ----------
+
+/// 在全新会话的顶层用二分法找出 `build`（以 `m` 为层数）不抛 RangeError 的最大层数。
+/// 正则嵌套过深报的是 `SyntaxError: stack overflow`，同样视为触顶。
+fn max_recursion_depth(build: &str, hi: u32) -> u32 {
+    let mut sess = ScriptSession::new(
+        "<html><body></body></html>",
+        ScriptConfig {
+            call_time_limit: Duration::from_secs(60),
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let src = format!(
+        "var lo = 1, hi = {hi}; \
+         while (lo < hi) {{ \
+           var m = (lo + hi + 1) >> 1; \
+           try {{ {build} lo = m; }} \
+           catch (e) {{ \
+             if (!(e instanceof RangeError) && String(e).indexOf('stack overflow') < 0) throw e; \
+             hi = m - 1; \
+           }} \
+         }} lo"
+    );
+    sess.eval_script(&src).unwrap().parse().unwrap()
+}
+
+/// 递归到第几层抛 RangeError 只取决于脚本，与指针宽度、编译器、优化级别无关：每层递归按固定的
+/// 规范字节数计费（JS 帧另按 16 字节 / 槽位），预算 = `max_stack_size / 8`。修改前同一批脚本在
+/// x64 / i686 release 上分别是 305 / 357（JS 递归）、4027 / 11241（JSON.parse）、879 / 1749
+/// （数组字面量）、9291 / 28962（`!` 链），x64 debug 下 JS 递归只有 79 层。
+#[test]
+fn p13_recursion_depth_is_deterministic() {
+    let cases: [(&str, &str, u32, u32); 12] = [
+        ("JS 调用", "var d = 0; function f() { d++; if (d < m) f(); } f();", 1015, 4000),
+        ("JSON.parse", "JSON.parse('['.repeat(m) + ']'.repeat(m));", 8159, 20000),
+        ("数组字面量", "eval('['.repeat(m) + ']'.repeat(m));", 2727, 20000),
+        ("一元运算链", "eval('!'.repeat(m) + '0');", 8179, 20000),
+        ("块语句", "eval('{'.repeat(m) + '}'.repeat(m));", 8183, 20000),
+        ("JSON.stringify", "var a = []; for (var i = 0; i < m; i++) a = [a]; JSON.stringify(a);", 4078, 20000),
+        ("嵌套数组转字符串", "var a = []; for (var i = 0; i < m; i++) a = [a]; String(a);", 251, 4000),
+        ("正则分组", "new RegExp('(?:'.repeat(m) + ')'.repeat(m));", 8180, 20000),
+        ("Proxy 链", "var p = {x: 1}; for (var i = 0; i < m; i++) p = new Proxy(p, {}); p.x;", 4091, 20000),
+        ("Array.prototype.flat", "var a = [1]; for (var i = 0; i < m; i++) a = [a]; a.flat(Infinity);", 976, 4000),
+        ("JSON reviver", "JSON.parse('['.repeat(m) + ']'.repeat(m), function (k, v) { return v; });", 4075, 20000),
+        ("事件派发", "var el = document.createElement('div'); var n = 0; \
+                      el.addEventListener('x', function () { if (++n < m) el.dispatchEvent(new Event('x')); }); \
+                      el.dispatchEvent(new Event('x')); if (n < m) throw new RangeError('x');", 249, 4000),
+    ];
+    let got: Vec<(&str, u32)> = cases
+        .iter()
+        .map(|(name, build, _, hi)| (*name, max_recursion_depth(build, *hi)))
+        .collect();
+    let want: Vec<(&str, u32)> = cases.iter().map(|(name, _, d, _)| (*name, *d)).collect();
+    assert_eq!(got, want);
+}
+
+/// 上游没有任何栈检查的递归（`instanceof` 沿绑定函数链、原型为 null 时不经 JS 调用）现在受同一预算
+/// 约束：每层 1024 规范字节，4 MiB 预算在第 4096 层前抛 RangeError，而不是耗尽原生栈
+/// （原型换成没有 `Symbol.hasInstance` 的对象，`instanceof` 才走这条递归；`name` 清空，免得
+/// 「bound bound …」随层数平方增长先耗尽堆）。
+#[test]
+fn p13_unchecked_native_recursion_is_bounded() {
+    let mut sess = session("<html><body></body></html>");
+    let out = sess
+        .eval_script(
+            "var np = Object.create(null); \
+             function chain(n) { var B = Function.prototype.bind, f = function () {}; \
+               for (var i = 0; i < n; i++) { f = B.call(f, null); \
+                 Object.defineProperty(f, 'name', {value: ''}); Object.setPrototypeOf(f, np); } \
+               return f; } \
+             function probe(n) { var f = chain(n); \
+               try { return String(({}) instanceof f); } catch (e) { return e.name; } } \
+             probe(1000) + ',' + probe(6000)",
+        )
+        .unwrap();
+    assert_eq!(out, "false,RangeError");
+    assert!(!sess.is_dead());
+}
+
+// ---------- 内存计费按规范大小（PATCHES.md P14） ----------
+
+/// GC 时机只取决于脚本：内存计费按规范大小累计（小于 128 字节的分配一律按 128 计，可能更大的
+/// 分配按所有目标中最大的结构体大小申请），自动 GC 的触发点因此在所有目标上相同，经 WeakRef /
+/// FinalizationRegistry 观察到的回收时刻也相同。修改前同一脚本在 x64 / i686 上分别在第 1402 /
+/// 1785 次保留分配后看到 WeakRef 被清空。
+#[test]
+fn p14_gc_timing_is_deterministic() {
+    let mut sess = session("<html><body></body></html>");
+    let out = sess
+        .eval_script(
+            "function cleared(make) { \
+               var wr; (function () { var o = {}; o.self = o; wr = new WeakRef(o); })(); \
+               var keep = [], i = 0; \
+               while (wr.deref() !== undefined && i < 100000) { keep.push(make(i)); i++; } \
+               keep = null; return i; } \
+             [cleared(function (i) { return {}; }), \
+              cleared(function (i) { return {s: 'k' + i}; }), \
+              cleared(function (i) { return [i, i + 1, i + 2]; }), \
+              cleared(function (i) { var m = new Map(); m.set(i, i); return m; }), \
+              cleared(function (i) { return function () { return i; }; })].join(',')",
+        )
+        .unwrap();
+    assert_eq!(out, "497,1397,2970,3268,6738");
+    // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
+    let out = sess
+        .eval_script(
+            "var fired = []; var fr = new FinalizationRegistry(function (h) { fired.push(h); }); \
+             var wr2; (function () { var o = {}; o.self = o; fr.register(o, 'a'); wr2 = new WeakRef(o); })(); \
+             var keep2 = [], n = 0; \
+             while (wr2.deref() !== undefined && n < 100000) { keep2.push({}); n++; } \
+             keep2 = null; n + ':' + fired.length",
+        )
+        .unwrap();
+    assert_eq!(out, "20700:0");
+    assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
+}
+
+/// 触及内存上限的那一次分配只取决于脚本：上限按规范大小比较。修改前 64 MiB 下 `push({})`
+/// 在 x64 / i686 上分别到 462450 / 578465 个才抛 out of memory。
+#[test]
+fn p14_memory_limit_trip_point_is_deterministic() {
+    let count = |make: &str| -> String {
+        let mut sess = ScriptSession::new(
+            "<html><body></body></html>",
+            ScriptConfig {
+                memory_limit: 16 * 1024 * 1024,
+                call_time_limit: Duration::from_secs(20),
+                ..ScriptConfig::default()
+            },
+        )
+        .unwrap();
+        sess.eval_script(&format!(
+            "var a = []; try {{ for (var i = 0; ; i++) a.push({make}); }} \
+             catch (e) {{ var n = a.length; a = null; n + ':' + (e === null ? 'null' : e.message); }}"
+        ))
+        .unwrap()
+    };
+    let got = [
+        count("{x: i}"),
+        count("'s' + i"),
+        count("new Array(64).fill(i)"),
+        count("new Map([[i, i]])"),
+        count("function () { return i; }"),
+        count("new Uint8Array(1000)"),
+    ];
+    // 前五种每步分配都很小，触顶时连 InternalError 对象也分配不出来，QuickJS 抛出 null（上游行为）；
+    // 最后一种每步分配约 1 KiB，触顶时还能分配出错误对象。
+    assert_eq!(
+        got,
+        [
+            "55316:null",
+            "101597:null",
+            "8875:null",
+            "22928:null",
+            "55315:null",
+            "8681:"
+        ]
+    );
+}
+
 #[test]
 fn q2_large_allocations_hit_memory_limit() {
     // Boa 0.20 没有堆上限，'x'.repeat(2**28) 会真的分配约 512 MiB；QuickJS 受 `memory_limit` 约束。
@@ -3060,7 +3221,9 @@ fn tanh_matches_reference_glibc() {
         let got = sess
             .eval_script(&format!("[{list}].map(fl_tanh_hex).join(' ')"))
             .unwrap();
-        for ((x, want), got) in chunk.iter().zip(got.split(' ')) {
+        let got: Vec<&str> = got.split(' ').collect();
+        assert_eq!(got.len(), chunk.len(), "QuickJS 返回的结果条数与输入不符");
+        for ((x, want), got) in chunk.iter().zip(got) {
             let want_nan = u64::from_str_radix(want, 16).is_ok_and(|b| f64::from_bits(b).is_nan());
             let ok = if want_nan { got == "nan" } else { got == *want };
             if !ok {

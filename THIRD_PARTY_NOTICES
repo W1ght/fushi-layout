@@ -303,6 +303,14 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：内置于 third_party/kurbo/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright (c) 2018 Raph Levien
+      Copyright 2018 the Kurbo Authors
+      Copyright 2019 the Kurbo Authors
+      Copyright 2020 the Kurbo Authors
+      Copyright 2022 the Kurbo Authors
+      Copyright 2025 the Kurbo Authors
+      Copyright 2021 the Kurbo Authors
+      Copyright 2023 the Kurbo Authors
+      Copyright 2024 the Kurbo Authors
     许可证全文：[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- libc 0.2.191
@@ -454,6 +462,11 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright 2024 Radzivon Bartoshyk
       Copyright (c) Radzivon Bartoshyk. All rights reserved.
+      Copyright (c) Radzivon Bartoshyk 6/2025. All rights reserved.
+      Copyright (c) Radzivon Bartoshyk 8/2025. All rights reserved.
+      Copyright (c) Radzivon Bartoshyk 9/2025. All rights reserved.
+      Copyright (c) Radzivon Bartoshyk 7/2025. All rights reserved.
+      Copyright (c) Radzivon Bartoshyk 4/2025. All rights reserved.
     许可证全文：[T19] Apache-2.0（LICENSE-APACHE.md）；[T20] BSD-3-Clause（LICENSE.md）
 
 --- redox_syscall 0.5.18
@@ -468,6 +481,10 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：内置于 third_party/resvg/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright 2017 the Resvg Authors
+      Copyright 2019 the Resvg Authors
+      Copyright 2020 the Resvg Authors
+      Copyright 2018 the Resvg Authors
+      Copyright 2023 the Resvg Authors
     许可证全文：[T6] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- rgb 0.8.53
@@ -497,6 +514,21 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：内置于 third_party/rquickjs-sys/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright (c) 2020 Mees Delzenne
+      Copyright (c) 2017 Fabrice Bellard
+      Copyright (c) 2018 Charlie Gordon
+      Copyright (c) 2024 Fabrice Bellard
+      Copyright (c) 2017-2018 Fabrice Bellard
+      Copyright (c) 2016-2017 Fabrice Bellard
+      Copyright (c) 2023 Marcin Kolny
+      Copyright (c) 2017-2025 Fabrice Bellard
+      Copyright (c) 2017-2025 Charlie Gordon
+      Copyright (c) 2023-2025 Ben Noordhuis
+      Copyright (c) 2023-2025 Saúl Ibarra Corretgé
+      Copyright (c) 2017-2024 Fabrice Bellard
+      Copyright (c) 2017-2024 Charlie Gordon
+      Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+      Copyright 2016 the V8 project authors. All rights reserved.
+      Copyright 2014, the V8 project authors. All rights reserved.
     许可证全文：[T12] MIT（LICENSE）
 
 --- rquickjs 0.11.0
@@ -606,6 +638,11 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：内置于 third_party/svgtypes/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright (c) 2018 Yevhenii Reizner
+      Copyright 2018 the SVG Types Authors
+      Copyright 2021 the SVG Types Authors
+      Copyright 2023 the SVG Types Authors
+      Copyright 2024 the SVG Types Authors
+      Copyright 2022 the SVG Types Authors
     许可证全文：[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- tendril 0.4.3
@@ -621,6 +658,10 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright (c) 2011 Google Inc. All rights reserved.
       Copyright (c) 2020 Yevhenii Reizner All rights reserved.
+      Copyright 2014 Google Inc.
+      Copyright 2020 Yevhenii Reizner
+      Copyright 2006 The Android Open Source Project
+      Copyright 2008 The Android Open Source Project
     许可证全文：[T22] BSD-3-Clause（LICENSE）
 
 --- tiny-skia 0.11.4
@@ -629,6 +670,14 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright (c) 2011 Google Inc. All rights reserved.
       Copyright (c) 2020 Yevhenii Reizner All rights reserved.
+      Copyright 2006 The Android Open Source Project
+      Copyright 2020 Yevhenii Reizner
+      Copyright 2011 Google Inc.
+      Copyright 2009 The Android Open Source Project
+      Copyright 2012 Google Inc.
+      Copyright 2016 Google Inc.
+      Copyright 2018 Google Inc.
+      Copyright 2011 The Android Open Source Project
     许可证全文：[T22] BSD-3-Clause（LICENSE）
 
 --- tinystr 0.7.6
@@ -703,6 +752,12 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：内置于 third_party/usvg/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright 2017 the Resvg Authors
+      Copyright 2018 the Resvg Authors
+      Copyright 2022 the Resvg Authors
+      Copyright 2021 the Resvg Authors
+      Copyright 2019 the Resvg Authors
+      Copyright 2024 the Resvg Authors
+      Copyright 2023 the Resvg Authors
     许可证全文：[T6] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- utf_types 1.0.0
@@ -929,7 +984,15 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (c) 2017-2024 Charlie Gordon
       Copyright (c) 2023-2025 Ben Noordhuis
       Copyright (c) 2023-2025 Saúl Ibarra Corretgé
-    许可证全文：[T9]（全文取自 third_party/rquickjs-sys/quickjs/LICENSE）
+      Copyright (c) 2017 Fabrice Bellard
+      Copyright (c) 2018 Charlie Gordon
+      Copyright (c) 2024 Fabrice Bellard
+      Copyright (c) 2017-2018 Fabrice Bellard
+      Copyright (c) 2016-2017 Fabrice Bellard
+      Copyright (c) 2023 Marcin Kolny
+      Copyright (c) 2017-2025 Fabrice Bellard
+      Copyright (c) 2017-2025 Charlie Gordon
+    许可证全文：[T9]（全文取自 third_party/rquickjs-sys/quickjs/LICENSE；版权行另并入 vendor.json 所列编译源文件的文件头）
 
 --- V8 数学函数移植（V8 提交 b601a2347f005e8bfadd32f285df97ffba5cf1bd：third_party/rquickjs-sys/src/det_math.rs 的 acosh / asinh / atanh / cosh / sinh 移植自 src/base/ieee754.cc；quickjs/quickjs.c 的 js_math_hypot 移植自 src/builtins/math.tq）
     许可：BSD-3-Clause

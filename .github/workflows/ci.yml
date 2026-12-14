@@ -82,7 +82,9 @@ jobs:
           node third_party/check_vendor.mjs
       # 引擎二进制的第三方许可汇总（THIRD_PARTY_NOTICES）须与 Cargo.lock 和各包的许可证文件一致。
       - name: 第三方许可声明与依赖一致
-        run: node tools/third_party_notices.mjs --check
+        run: |
+          node --test tools/spdx.test.mjs
+          node tools/third_party_notices.mjs --check
       - name: CI 分流脚本单测
         run: node --test tools/ci_offload.test.mjs
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
@@ -222,24 +224,54 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      - name: QuickJS 确定性数学（本平台实测；必须真的执行了这一个测试）
+      # 32 位两路跑 fl_script 的全部脚本测试（含 P12 的 NaN 载荷、确定性数学），其余平台只跑数学测试；
+      # 两种情况都核对实际执行数，过滤后 0 个也不会显示绿。
+      - name: QuickJS 脚本测试（32 位全量，其余平台确定性数学；核对执行数）
         run: |
           set -euo pipefail
-          cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests math_functions_use_deterministic_libm \
-            -- --exact 2>&1 | tee "$RUNNER_TEMP/math.log"
-          grep -Eq 'test result: ok\. 1 passed' "$RUNNER_TEMP/math.log"
+          if [[ "${{ matrix.target }}" == i686-* ]]; then
+            cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests 2>&1 | tee "$RUNNER_TEMP/script.log"
+            grep -q 'test nan_payload_survives_float64array_roundtrip ... ok' "$RUNNER_TEMP/script.log"
+            grep -q 'test math_functions_use_deterministic_libm ... ok' "$RUNNER_TEMP/script.log"
+            grep -Eq 'test result: ok\. [1-9][0-9]+ passed; 0 failed' "$RUNNER_TEMP/script.log"
+          else
+            cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests math_functions_use_deterministic_libm \
+              -- --exact 2>&1 | tee "$RUNNER_TEMP/script.log"
+            grep -Eq 'test result: ok\. 1 passed' "$RUNNER_TEMP/script.log"
+          fi
       - run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
+      # 链接结果层面的守卫：引擎二进制不得从平台 C 库导入超越函数与 fma（scripts/check_imports.mjs）。
+      # windows-skia 构建另给出 Skia 静态库：Skia 自身对 CRT 数学函数的引用归属原生绘制端（只在
+      # --painter windows-skia 下执行，比较的产物不经过它），其余禁用导入照样判红（check_imports.mjs 头注释）。
+      - name: 引擎导入表不含平台数学函数
+        env:
+          SKIA: ${{ contains(matrix.features, 'windows-skia') }}
+        run: |
+          set -euo pipefail
+          engine="$BIN_DIR/fl-engine"
+          [ -f "$engine.exe" ] && engine="$engine.exe"
+          native=()
+          if [ "$SKIA" = true ]; then
+            shopt -s nullglob
+            for lib in "$BIN_DIR"/build/skia-bindings-*/out/skia/*.lib; do native+=(--native-lib "$lib"); done
+            [ ${#native[@]} -gt 0 ] || { echo "找不到 skia-bindings 的静态库" >&2; exit 2; }
+          fi
+          node crates/fl_engine/scripts/check_imports.mjs "$engine" "${native[@]}"
       - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
         run: >-
           node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
           --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance"
       # 先只上传摘要；全量产物暂存进本次运行专用的缓存，只有摘要不一致时 determinism-compare 才取回。
+      # 缓存键带上摘要的哈希（不用 run_attempt）：只重跑某一路时，内容不变就是同一个键，内容变了就是新键；
+      # determinism-compare 由摘要算出同样的键取回。
       - name: 输出摘要与全量暂存
+        id: stash
         run: |
           set -euo pipefail
           node crates/fl_engine/scripts/determinism_dump.mjs manifest determinism-out "determinism-hash/${{ matrix.name }}.json"
           mkdir -p determinism-full
           mv determinism-out "determinism-full/${{ matrix.name }}"
+          echo "digest=$(node crates/fl_engine/scripts/determinism_dump.mjs digest "determinism-hash/${{ matrix.name }}.json")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: determinism-hash-${{ matrix.name }}
@@ -249,7 +281,7 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: determinism-full/${{ matrix.name }}
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+          key: determinism-full-${{ github.run_id }}-${{ matrix.name }}-${{ steps.stash.outputs.digest }}
           enableCrossOsArchive: true
 
   # Android（bionic）：NDK 交叉编译 aarch64 与 x86_64，x86_64 在模拟器里实测（GitHub 托管的 arm64 runner
@@ -317,6 +349,7 @@ jobs:
           for t in aarch64-linux-android x86_64-linux-android i686-linux-android armv7-linux-androideabi; do
             cargo build --locked --release --target "$t" -p fl_engine
             file "$CARGO_TARGET_DIR/$t/release/fl-engine"
+            node crates/fl_engine/scripts/check_imports.mjs "$CARGO_TARGET_DIR/$t/release/fl-engine"
           done
           cargo build --locked --release -p fl_conformance
           exe=$(cargo test --locked --release --target x86_64-linux-android -p fl_script --test script_tests --no-run \
@@ -340,11 +373,13 @@ jobs:
           working-directory: /data/local/tmp/fl
           script: bash crates/fl_engine/scripts/android_determinism.sh "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine" "$SCRIPT_TESTS" "$CARGO_TARGET_DIR/release/fl-conformance" determinism-out
       - name: 输出摘要与全量暂存
+        id: stash
         run: |
           set -euo pipefail
           node crates/fl_engine/scripts/determinism_dump.mjs manifest /data/local/tmp/fl/determinism-out determinism-hash/android-x86_64.json
           mkdir -p determinism-full
           mv /data/local/tmp/fl/determinism-out determinism-full/android-x86_64
+          echo "digest=$(node crates/fl_engine/scripts/determinism_dump.mjs digest determinism-hash/android-x86_64.json)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: determinism-hash-android-x86_64
@@ -354,7 +389,7 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: determinism-full/android-x86_64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-android-x86_64
+          key: determinism-full-${{ github.run_id }}-android-x86_64-${{ steps.stash.outputs.digest }}
           enableCrossOsArchive: true
 
   # 上游任何一路没成功也要运行并显式判红，不能因为被跳过而不出结论；整个运行被取消时不运行。
@@ -410,6 +445,14 @@ jobs:
           pattern: determinism-hash-*
           path: determinism-hash
           merge-multiple: true
+      - name: 各平台全量缓存的键（由摘要算出）
+        id: keys
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          for n in linux-x86_64 linux-i686 linux-aarch64 windows-x86_64 windows-i686 windows-x86_64-skia macos-arm64 android-x86_64; do
+            echo "$n=determinism-full-${{ github.run_id }}-$n-$(node crates/fl_engine/scripts/determinism_dump.mjs digest "determinism-hash/$n.json")" >> "$GITHUB_OUTPUT"
+          done
       - name: 先比各平台输出摘要
         id: hash
         if: steps.gate.outputs.run == 'true'
@@ -420,56 +463,56 @@ jobs:
         if: failure() && steps.hash.outcome == 'failure'
         with:
           path: determinism-full/linux-x86_64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-linux-x86_64
+          key: ${{ steps.keys.outputs.linux-x86_64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: failure() && steps.hash.outcome == 'failure'
         with:
           path: determinism-full/linux-i686
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-linux-i686
+          key: ${{ steps.keys.outputs.linux-i686 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: failure() && steps.hash.outcome == 'failure'
         with:
           path: determinism-full/linux-aarch64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-linux-aarch64
+          key: ${{ steps.keys.outputs.linux-aarch64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: failure() && steps.hash.outcome == 'failure'
         with:
           path: determinism-full/windows-x86_64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-windows-x86_64
+          key: ${{ steps.keys.outputs.windows-x86_64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: failure() && steps.hash.outcome == 'failure'
         with:
           path: determinism-full/windows-i686
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-windows-i686
+          key: ${{ steps.keys.outputs.windows-i686 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: failure() && steps.hash.outcome == 'failure'
         with:
           path: determinism-full/windows-x86_64-skia
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-windows-x86_64-skia
+          key: ${{ steps.keys.outputs.windows-x86_64-skia }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: failure() && steps.hash.outcome == 'failure'
         with:
           path: determinism-full/macos-arm64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-macos-arm64
+          key: ${{ steps.keys.outputs.macos-arm64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: failure() && steps.hash.outcome == 'failure'
         with:
           path: determinism-full/android-x86_64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-android-x86_64
+          key: ${{ steps.keys.outputs.android-x86_64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - name: 摘要不一致：取回全量逐字节比较，列出首处差异
@@ -490,14 +533,26 @@ jobs:
           name: determinism-differing
           path: determinism-diff
           retention-days: 7
+      # 来自 fork 的 PR 拿到的令牌没有 actions: write，删不了缓存：明确跳过（缓存按 LRU 自然淘汰）。
+      # 同仓库时删除失败记为警告，不影响比较结论。
       - name: 删除本次运行暂存的全量产物缓存
-        if: always() && steps.gate.outputs.run == 'true'
-        continue-on-error: true
+        if: ${{ !cancelled() && steps.keys.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          FROM_FORK: ${{ github.event.pull_request.head.repo.fork || false }}
         run: |
+          if [ "$FROM_FORK" = true ]; then
+            echo "::notice::来自 fork 的 PR 没有删除缓存的权限，跳过清理"
+            exit 0
+          fi
           for n in linux-x86_64 linux-i686 linux-aarch64 windows-x86_64 windows-i686 windows-x86_64-skia macos-arm64 android-x86_64; do
-            gh cache delete "determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-$n" -R "$GITHUB_REPOSITORY" || true
+            key="determinism-full-${{ github.run_id }}-$n-$(node crates/fl_engine/scripts/determinism_dump.mjs digest "determinism-hash/$n.json")"
+            if ! out=$(gh cache delete "$key" -R "$GITHUB_REPOSITORY" 2>&1); then
+              case "$out" in
+                *"not found"*|*"Could not find"*|*"No caches"*) ;;
+                *) echo "::warning::删除缓存 $key 失败：$out" ;;
+              esac
+            fi
           done
 
   reference:
@@ -550,7 +605,9 @@ jobs:
             echo "== $sym @0x$addr size 0x$size"
             objdump -d --no-show-raw-insn --start-address="0x$addr" --stop-address="$(printf '0x%x' $((0x$addr + 0x$size)))" "$libm"
           done
-          gcc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
+          # -fno-builtin：不让 GCC 在编译期常量折叠或内联 tanh，结果必须来自运行时动态链接的 glibc。
+          gcc -O2 -fno-builtin -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
+          nm -D "$RUNNER_TEMP/tanh_ref" | grep -E '^ +U tanh(@|$)' || { echo "tanh_ref 没有动态导入 glibc 的 tanh" >&2; exit 1; }
           "$RUNNER_TEMP/tanh_ref" > "$RUNNER_TEMP/tanh_pairs.txt"
           FL_TANH_PAIRS="$RUNNER_TEMP/tanh_pairs.txt" cargo test --locked --release -p fl_script --test script_tests \
             tanh_matches_reference_glibc -- --ignored --exact --nocapture
