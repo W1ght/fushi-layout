@@ -2,7 +2,7 @@
 // 推送前本地预检：一条命令按 CI 的口径跑一遍本地能跑的检查，失败即停，最后打印汇总。
 //
 //   node tools/preverify.mjs [--determinism auto|always|never] [--base <ref>] [--strict-baseline]
-//                            [--wsl auto|always|never] [--wsl-distro <名字>]
+//                            [--wsl auto|always|never] [--wsl-distro <名字>（或环境变量 FL_PREVERIFY_WSL_DISTRO）]
 //                            [--pixel] [--chrome <chrome 可执行文件>] [--reference <参考答案目录>] [--jobs N]
 //
 // 三条并行的道（同一道内按顺序，任何一步失败立刻终止所有道）：
@@ -57,7 +57,7 @@ function usageError(msg) {
 /** @param {string[]} argv @returns {Options} */
 function parseArgs(argv) {
   /** @type {Options} */
-  const opt = { determinism: 'auto', base: 'origin/main', strictBaseline: false, wsl: 'auto', wslDistro: null,
+  const opt = { determinism: 'auto', base: 'origin/main', strictBaseline: false, wsl: 'auto', wslDistro: process.env.FL_PREVERIFY_WSL_DISTRO || null,
     pixel: false, chrome: process.env.CHROME || null, reference: null, jobs: availableParallelism() };
   const modes = ['auto', 'always', 'never'];
   for (let i = 0; i < argv.length; i++) {
