@@ -1836,6 +1836,87 @@ function installDom(global, native, options) {
 
   // 节点交给脚本的唯一入口。句柄只来自原生桥的返回值（不经过任何脚本可改写的内建）；
   // getNodeInfoJson 同时校验句柄（已回收 / 代际不符抛 InvalidStateError）并把节点标为已暴露。
+  // ---------- <form> 的命名属性（HTML §4.10.3 HTMLFormElement） ----------
+  //
+  // 支持的属性名：表单所有者是这个 form 的列出元素（button / fieldset / input / object / output /
+  // select / textarea，不含 type=image 的 input）的 id 与 name，其次是表单所有者是它的 img 的
+  // id 与 name。接口带 [LegacyOverrideBuiltIns]：命名属性先于原型上的同名成员；带
+  // [LegacyUnenumerableNamedProperties]：不出现在属性枚举里。事件处理器内容属性的作用域链
+  // （document → 表单所有者 → 元素，HTML §8.1.8.1）靠它解析控件名。form 的包装对象因此是一个
+  // Proxy；陷阱里只用原生桥，不经可改写的包装属性，避免递归与脚本篡改。
+  // 未建模：「过去名称映射」（控件改名 / 移走后旧名仍指向它），多个同名控件时返回按树序的数组
+  // 而不是活的 RadioNodeList。
+  const LISTED_SELECTOR = 'button, fieldset, input, object, output, select, textarea';
+  const reflectHasOwn = intrinsicReflect.has;
+
+  function nearestFormAncestor(id) {
+    let cur = native.getParent(id);
+    while (cur >= 0) {
+      if (native.matches(cur, 'form')) return cur;
+      cur = native.getParent(cur);
+    }
+    return -1;
+  }
+
+  // 列出元素的表单所有者（HTML §4.10.17.3「重置表单所有者」）：有 form 内容属性时取同树中
+  // 第一个该 id 的元素（必须是 form），否则取最近的 form 祖先。
+  function listedFormOwner(id) {
+    const ref = native.getAttr(id, 'form');
+    if (ref === null) return nearestFormAncestor(id);
+    if (ref === '') return -1;
+    const forms = jsonParse(native.queryAllJson(documentHandle, 'form, [id]'));
+    for (let i = 0; i < forms.length; i++) {
+      if (native.getAttr(forms[i], 'id') === ref) return native.matches(forms[i], 'form') ? forms[i] : -1;
+    }
+    return -1;
+  }
+
+  function formNamedItem(formId, name) {
+    if (name === '') return undefined;
+    const hits = newList();
+    const named = (id) => native.getAttr(id, 'id') === name || native.getAttr(id, 'name') === name;
+    const listed = jsonParse(native.queryAllJson(documentHandle, LISTED_SELECTOR));
+    for (let i = 0; i < listed.length; i++) {
+      const id = listed[i];
+      if (native.matches(id, 'input') && stringToLowerCase(native.getAttr(id, 'type') || '') === 'image') continue;
+      if (named(id) && listedFormOwner(id) === formId) listPush(hits, id);
+    }
+    if (hits.length === 0) {
+      const imgs = jsonParse(native.queryAllJson(formId, 'img'));
+      for (let i = 0; i < imgs.length; i++) {
+        if (named(imgs[i]) && nearestFormAncestor(imgs[i]) === formId) listPush(hits, imgs[i]);
+      }
+    }
+    if (hits.length === 0) return undefined;
+    if (hits.length === 1) return wrapNode(hits[0]);
+    const out = new intrinsicArray(hits.length);
+    for (let i = 0; i < hits.length; i++) out[i] = wrapNode(hits[i]);
+    return out;
+  }
+
+  function formWrapper(id, inst) {
+    const lookup = (key) => (typeof key === 'string' ? formNamedItem(id, key) : undefined);
+    return new NativeProxy(inst, {
+      __proto__: null,
+      get(target, key, receiver) {
+        // 包装对象自身的内部数据属性（不可配置）保持原值，满足 Proxy 不变式。
+        if (objectHasOwn(target, key)) return reflectGet(target, key, receiver);
+        const v = lookup(key);
+        return v !== undefined ? v : reflectGet(target, key, receiver);
+      },
+      has(target, key) {
+        return lookup(key) !== undefined || reflectHasOwn(target, key);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        const own = intrinsicReflect.getOwnPropertyDescriptor(target, key);
+        if (own !== undefined) return own;
+        const v = lookup(key);
+        if (v === undefined) return undefined;
+        return { __proto__: null, value: v, writable: false, enumerable: false, configurable: true };
+      },
+    });
+  }
+
   function wrapNode(id) {
     const cached = mapGet(nodeCache, id);
     if (cached !== undefined) return cached;
@@ -1845,6 +1926,10 @@ function installDom(global, native, options) {
       inst = new Document(id);
     } else if (info.nodeType === 1) {
       inst = new HTMLElement(id, info.tag);
+      if (info.tag === 'form') {
+        weakMapSet(wrapperIds, inst, id);
+        inst = formWrapper(id, inst);
+      }
     } else if (info.nodeType === 3) {
       inst = new Text(id);
     } else if (info.nodeType === 8) {

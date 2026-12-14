@@ -3582,3 +3582,33 @@ fn doctype_and_compat_mode_survive_snapshot() {
         "CSS1Compat"
     );
 }
+
+/// HTMLFormElement 的命名属性（HTML §4.10.3）与事件处理器内容属性的作用域链（§8.1.8.1：
+/// document → 表单所有者 → 元素）。期望值为 Chrome（CfT 158）实测：同一段脚本输出
+/// `object,ember,q,ext,IMG,undefined,2,true,-1,shadow,true` 与 `ember|ext|FORM|b`。
+#[test]
+fn form_named_properties_and_handler_scope_chain() {
+    let mut sess = session(
+        "<html><body><form id=\"f\"><input name=\"word\" value=\"ember\"><input id=\"q\">\
+         <img name=\"pic\"><input type=\"image\" name=\"imgbtn\"><input type=\"radio\" name=\"r\">\
+         <input type=\"radio\" name=\"r\"><input name=\"id\" value=\"shadow\">\
+         <button id=\"b\" type=\"button\" onclick=\"window.scoped = [word.value, ext.name, \
+         getElementById('f').tagName, this.id].join('|')\"></button></form>\
+         <input form=\"f\" name=\"ext\"></body></html>",
+    );
+    let got = sess
+        .eval_script(
+            "var f = document.getElementById('f');\
+             [typeof f.word, f.word.value, f.q.id, f.ext.name, f.pic.tagName, String(f.imgbtn), \
+              f.r.length, 'word' in f, Object.keys(f).indexOf('word'), f.id.value, f.nope === undefined].join(',')",
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        "object,ember,q,ext,IMG,undefined,2,true,-1,shadow,true"
+    );
+    let scoped = sess
+        .eval_script("document.getElementById('b').click(); window.scoped")
+        .unwrap();
+    assert_eq!(scoped, "ember|ext|FORM|b");
+}
