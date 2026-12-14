@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>原生分页：首页与插图页的页面区域宽度不同，内容从断点处按各页的宽度重新排版</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@page { size: 360px 240px; margin: 20px 24px; }
+@page :first { margin-left: 120px; }
+@page spread { size: 520px 240px; margin: 16px; }
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px; }
+h1 { font-size: 18px; line-height: 24px; margin: 0 0 8px; }
+p { margin: 0 0 8px; text-align: justify; }
+.note { border: 2px solid #567; padding: 6px 10px; background: #f3f6f9; }
+.spread { page: spread; border-top: 3px double #865; padding-top: 6px; }
+</style>
+</head>
+<body>
+<h1>Notes from the Clockmaker's Attic</h1>
+<p>The first clock in the attic ran backwards on Sundays. Nobody had wound it in years, yet every Sunday morning the hands drifted counter-clockwise until lunch, then stopped as if embarrassed and waited for Monday.</p>
+<p>The second clock kept perfect time but refused to chime. Its owner had tried oiling the hammer, polishing the bells and once, in desperation, singing to it; the clock listened carefully and remained silent.</p>
+<div class="note">On the narrow first page these lines wrap early; whatever spills onto the wider pages that follow is laid out again at their width instead of keeping the narrow measure.</div>
+<p>The third clock was made entirely of wood, including the spring, which was more of a suggestion than a spring. It struck thirteen at irregular intervals and seemed pleased with itself each time.</p>
+<p>A fourth clock lay in pieces in a biscuit tin, labelled in pencil: almost finished. The label was older than the tin.</p>
+<div class="spread">
+<p>The spread pages are wider still. A drawing of the attic would go here: beams, cobwebs, a window that faced the wrong way, and a long table covered in springs that had escaped from their clocks.</p>
+<p>Every spring had a small paper tag tied to it with thread, and every tag said the same thing in the same careful hand: do not lose this one.</p>
+</div>
+<p>Back on the ordinary pages, the clockmaker's notebook ends mid-sentence, as if the writer had been called away by a bell that only one of the clocks could hear.</p>
+</body>
+</html>

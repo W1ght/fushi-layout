@@ -16,8 +16,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "column_layout.rs"]
 mod column_layout;
+#[path = "inline_clone.rs"]
+mod inline_clone;
 #[path = "page_margin_layout.rs"]
 mod page_margin_layout;
+#[path = "page_reflow.rs"]
+mod page_reflow;
+use page_reflow::line_start_offset;
 #[path = "transform_paint.rs"]
 mod transform_paint;
 use transform_paint::BoxScale;
@@ -515,16 +520,92 @@ pub(crate) fn layout_scene_paged(
     let (dom, styles) = generated
         .as_ref()
         .map_or((source_dom, source_styles), |(d, s)| (d, s));
-    // 分栏（顺序填充或平衡）与原生分页都要记录行盒，供碎片化按行断开。
-    let mut ctx = LayoutContext::new(
+    let env = RunEnv {
         dom,
         styles,
         fonts,
         hyphenation,
-        [cfg.viewport_width, cfg.viewport_height],
+        dpr: cfg.device_pixel_ratio,
         mode,
-        page.is_some() || styles.values().any(|s| s.columns.active()),
+        root: root_id,
+    };
+    if let Some(model) = page {
+        // 各页行内尺寸不同时逐段重排后拼接（Blink 每页按自己的页面区域排版）。
+        return page_reflow::layout_pages(&env, source_dom, cfg, model);
+    }
+    let run = layout_run(&env, [cfg.viewport_width, cfg.viewport_height], None)
+        .expect("不分页的排版没有接续起点");
+    let mut scene = run.scene;
+    let display_list = DisplayList {
+        width: run.doc_size.0,
+        height: run.doc_size.1,
+        items: std::mem::take(&mut scene.legacy),
+    };
+    let layout_dump = export::dump(
+        cfg,
+        FragmentTree {
+            dom: source_dom,
+            root: root_id,
+            box_rects: run.box_rects,
+            text_clusters: run.text_clusters,
+        },
     );
+    Ok((
+        LayoutOutput {
+            display_list,
+            layout_dump,
+        },
+        scene,
+        Vec::new(),
+    ))
+}
+
+/// 一次排版的共同输入。
+pub(super) struct RunEnv<'e> {
+    dom: &'e DomTree,
+    styles: &'e BTreeMap<NodeId, ComputedStyle>,
+    fonts: &'e FontRegistry,
+    hyphenation: &'e HyphenationRegistry,
+    dpr: f64,
+    mode: crate::frame::RasterMode,
+    root: NodeId,
+}
+
+/// 一次排版（分页时可能是从某一页起的接续排版）的产物。
+pub(super) struct RunOutput {
+    scene: Scene,
+    box_rects: BTreeMap<NodeId, Rect>,
+    /// 碎片化后跨段盒的逐段矩形（块盒跨页、行内盒跨行）。
+    fragments: BTreeMap<NodeId, Vec<Rect>>,
+    text_clusters: BTreeMap<NodeId, TextNodeClusters>,
+    doc_size: (f64, f64),
+    paged: Option<column_layout::PagedFragments>,
+}
+
+/// 按视口 `viewport` 排版整份文档。分页时（`env` 之外另给 `model`）碎片化到页，`resume` 给出时
+/// 从第 k 页起接续（见 `column_layout::Resume`）；接续的起点在本次排版里找不到时返回 `None`。
+fn layout_run(
+    env: &RunEnv<'_>,
+    viewport: [f64; 2],
+    paged: Option<(&crate::paged::PageModel, Option<&column_layout::Resume>)>,
+) -> Option<RunOutput> {
+    let (dom, styles, root_id) = (env.dom, env.styles, env.root);
+    // 分栏（顺序填充或平衡）与原生分页都要记录行盒，供碎片化按行断开。
+    let mut ctx = LayoutContext::new(
+        dom,
+        styles,
+        env.fonts,
+        env.hyphenation,
+        viewport,
+        env.mode,
+        paged.is_some() || styles.values().any(|s| s.columns.active()),
+    );
+    // 接续排版在上一段排版断开的行首处强制断行（Blink 从 InlineBreakToken 的文本偏移续排）。
+    if let Some((_, Some(resume))) = paged {
+        if let column_layout::ResumeAt::Line(id, offset) = resume.at {
+            ctx.tracks.forced_line_starts.insert(id, offset);
+        }
+    }
 
     // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
     // fl-tree/1 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
@@ -535,46 +616,32 @@ pub(crate) fn layout_scene_paged(
     let root_wm = column_layout::principal_writing_mode(dom, styles, root_id).0;
 
     let (doc_width, doc_height) = if root_wm.is_vertical() {
-        let res = ctx.layout_vertical_block(
-            root_id,
-            0.0,
-            0.0,
-            cfg.viewport_height,
-            true,
-            true,
-            None,
-            root_wm,
-        );
+        let res =
+            ctx.layout_vertical_block(root_id, 0.0, 0.0, viewport[1], true, true, None, root_wm);
         if root_wm == WritingMode::VerticalRl {
-            let dx = cfg.viewport_width - res.border_width;
+            let dx = viewport[0] - res.border_width;
             if dx.abs() > 1e-6 {
                 ctx.shift_subtree_x(root_id, dx);
             }
         }
-        (
-            res.border_width.max(cfg.viewport_width),
-            cfg.viewport_height,
-        )
+        (res.border_width.max(viewport[0]), viewport[1])
     } else {
-        let root_res = ctx.layout_block(root_id, 0.0, 0.0, cfg.viewport_width, true);
-        (
-            cfg.viewport_width,
-            root_res.border_height.max(cfg.viewport_height),
-        )
+        let root_res = ctx.layout_block(root_id, 0.0, 0.0, viewport[0], true);
+        (viewport[0], root_res.border_height.max(viewport[1]))
     };
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
     ctx.fragment_columns();
-    let (pages, origin) = match page {
-        Some(model) => ctx.fragment_pages(root_id, model),
-        None => (Vec::new(), (0., 0.)),
+    let fragments = match paged {
+        Some((model, resume)) => Some(ctx.fragment_pages(root_id, model, resume)?),
+        None => None,
     };
     ctx.resolve_split_inlines();
     ctx.position_descendants(root_id);
-    if page.is_some() {
-        // 页面区域在页盒内按页边距偏移（css-page-3 §3.2）。碎片化与定位都在首页页面区域的坐标里
-        // 完成（后面各页相对首页的平移已在碎片化时施加），最后整体平移一次。
-        let (left, top) = origin;
+    if let Some(f) = &fragments {
+        // 页面区域在页盒内按页边距偏移（css-page-3 §3.2）。碎片化与定位都在参照页的坐标里
+        // 完成（其余各页相对参照页的平移已在碎片化时施加），最后整体平移一次。
+        let (left, top) = f.origin;
         if left != 0. {
             ctx.shift_subtree_x(root_id, left);
         }
@@ -586,53 +653,26 @@ pub(crate) fn layout_scene_paged(
     ctx.vector_images = crate::inline_svg::layout(dom, styles, &mut ctx.box_rects);
     ctx.display_items.snap_line_origins();
     ctx.apply_visual_transforms(root_id);
-    if root_wm == WritingMode::VerticalRl && doc_width > cfg.viewport_width {
+    if root_wm == WritingMode::VerticalRl && doc_width > viewport[0] {
         // 右侧为初始滚动位置。合成时，先求整数 CSS 滚动原点，再把滚动量
         // 对齐到设备像素。保留 L1 的视口坐标，只平移用于绘制的文字与装饰。
-        let dpr = cfg.device_pixel_ratio;
-        let scroll = (doc_width - cfg.viewport_width).floor() * dpr;
+        let dpr = env.dpr;
+        let scroll = (doc_width - viewport[0]).floor() * dpr;
         let delta = (scroll - scroll.round()) / dpr;
         if delta.is_finite() && delta != 0.0 {
             ctx.adjust_vertical_scroll_origin(root_id, delta);
         }
     }
 
-    let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, cfg.device_pixel_ratio, mode);
-    if let Some(model) = page {
-        // 页边距盒在页面内容之后绘制（Blink 的页容器先排页盒边框盒，再排页边距盒）。
-        page_margin_layout::paint_margin_boxes(
-            model,
-            &pages,
-            &styles[&root_id],
-            fonts,
-            hyphenation,
-            mode,
-            &mut scene,
-        );
-    }
-    let display_list = DisplayList {
-        width: doc_width,
-        height: doc_height,
-        items: std::mem::take(&mut scene.legacy),
-    };
-
-    let layout_dump = export::dump(
-        cfg,
-        FragmentTree {
-            dom: source_dom,
-            root: root_id,
-            box_rects: ctx.box_rects,
-            text_clusters: ctx.text_clusters,
-        },
-    );
-    Ok((
-        LayoutOutput {
-            display_list,
-            layout_dump,
-        },
+    let scene = ctx.finish_paint(root_id, doc_width, doc_height, env.dpr, env.mode);
+    Some(RunOutput {
         scene,
-        pages,
-    ))
+        box_rects: ctx.box_rects,
+        fragments: ctx.tracks.fragments,
+        text_clusters: ctx.text_clusters,
+        doc_size: (doc_width, doc_height),
+        paged: fragments,
+    })
 }
 
 impl<'a> LayoutContext<'a> {
@@ -3978,12 +4018,17 @@ impl<'a> LayoutContext<'a> {
 
     /// CSS Fragmentation 的默认 slice 语义。行内起止边的 padding 已在
     /// record_inline_ancestors 计入；断行的切口不再额外绘制边框和圆角。
+    /// `clone` 时每个片段各是完整的盒（`paint_cloned_parts`）。
     fn paint_inline_surface(
         style: &ComputedStyle,
         scene: &mut Scene,
         scale: BoxScale,
         parts: &[Rect],
     ) {
+        if style.columns.decoration == crate::style::BoxDecorationBreak::Clone {
+            Self::paint_cloned_parts(style, scene, scale, parts);
+            return;
+        }
         // 单段时两种书写模式的绘制相同，只有跨列的竖排片段需要沿 y 接回。
         if style.writing_mode.is_vertical() && parts.len() > 1 {
             Self::paint_vertical_inline_surface(style, scene, scale, parts);
@@ -4829,15 +4874,20 @@ impl<'a> LayoutContext<'a> {
         let mut fragments: BTreeMap<NodeId, Vec<Rect>> = BTreeMap::new();
         let line_count = lines.len();
         let mut track = Vec::new();
+        let mut track_starts = Vec::new();
         let mut line_edges: Vec<(f64, f64)> = Vec::with_capacity(line_count);
         for (line_idx, line) in lines.iter().enumerate() {
             if self.tracks.enabled {
                 track.push((geoms[line_idx].top - origin_y, self.display_items.len()));
+                track_starts.push(line_start_offset(&items, line.range.start));
             }
             let is_last_line = line_idx + 1 == line_count;
             let trim_end = trim_trailing_spaces(&items, line.range.start, line.range.end);
             let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
-            let line_items = merged.as_ref();
+            // `box-decoration-break: clone` 的行内盒在本行断开的一侧也有完整的盒边。
+            let cloned =
+                self.clone_line_edges(container_id, &items, line.range.clone(), merged.as_ref());
+            let line_items = cloned.as_deref().unwrap_or(merged.as_ref());
             if line_items.is_empty() {
                 line_edges.push((origin_x, origin_x));
                 continue;
@@ -4900,6 +4950,7 @@ impl<'a> LayoutContext<'a> {
         if !track.is_empty() {
             track.push((y - origin_y, self.display_items.len()));
             self.tracks.lines.insert(container_id, track);
+            self.tracks.line_starts.insert(container_id, track_starts);
         }
         self.emit_wrapped_space_rects(
             &items,
@@ -5809,12 +5860,14 @@ impl<'a> LayoutContext<'a> {
         // 与横排相同，记录每个行盒的逻辑块起点（相对块起始侧的内容边）和首个绘制项，
         // 供竖排分栏按行盒断开。
         let mut track = Vec::new();
+        let mut track_starts = Vec::new();
         for (col_idx, line) in lines.iter().enumerate() {
             let range = &line.range;
             let width = column_widths[col_idx];
             extra += annotations[col_idx].gap_before + width;
             if self.tracks.enabled {
                 track.push((extra - width, self.display_items.len()));
+                track_starts.push(line_start_offset(&items, range.start));
             }
             // rl 从右侧累计列宽；lr 从左侧累计。
             let col_offset = if is_lr {
@@ -5880,6 +5933,7 @@ impl<'a> LayoutContext<'a> {
         if !track.is_empty() {
             track.push((natural_w, self.display_items.len()));
             self.tracks.lines.insert(container_id, track);
+            self.tracks.line_starts.insert(container_id, track_starts);
         }
 
         for (elem_id, rect) in inline_elem_bounds {
@@ -6157,13 +6211,25 @@ impl<'a> LayoutContext<'a> {
 
             let indent = line_indent(container_style, max_inline_size, lines.is_empty());
             let max_inline_size = (max_inline_size - indent).max(0.);
+            // `box-decoration-break: clone`：续行开头先放下仍开着的行内盒的起始边
+            // （Blink `RecalcClonedBoxDecorations` 把它计入 position_）。
+            let max_inline_size = if vertical || lines.is_empty() {
+                max_inline_size
+            } else {
+                (max_inline_size - self.cloned_start_size(container_id, items, line_start)).max(0.)
+            };
             let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
             let mut best: Option<(usize, Option<NodeId>)> = None;
             let mut first_overflow: Option<(usize, Option<NodeId>)> = None;
             let mut idx = line_start;
             while idx < items.len() {
                 let next_idx = idx + 1;
-                let forced = items[idx].is_forced_break() || items[idx].ends_line_in_ruby();
+                let forced = items[idx].is_forced_break()
+                    || items[idx].ends_line_in_ruby()
+                    // 接续排版在上一段排版的行首处断行（固有尺寸的测量不受影响）。
+                    || (max_inline_size.is_finite()
+                        && !for_min_content
+                        && self.resumes_line_at(container_id, items, next_idx));
                 let hyphen = hyphen_after(line_start, idx);
                 // anywhere 可在 SHY 前断行，但已有更早合法断点时，应先把连字符的
                 // 宽度计入当前候选。放不下就退回前一断点，不把零宽 SHY 推到行首。

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>行内盒的 box-decoration-break：clone 在每行重复两侧的边框、内边距与圆角，续行起始边占用行宽</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 15px; line-height: 26px; }
+p { width: 260px; margin: 0 0 14px; }
+.tag { padding: 2px 9px; border: 2px solid #2a6; border-radius: 8px; background: #e6f6ec; }
+.clone { -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.wide { margin: 0 6px; border-left-width: 6px; }
+.glow { box-shadow: 0 1px 3px #0005; background: linear-gradient(90deg, #fee, #eef); }
+.inner { padding: 0 4px; border: 1px dashed #a52; }
+.center { text-align: center; }
+</style>
+</head>
+<body>
+<!-- slice：断开处没有边框与圆角，第二行从内容盒左缘开始。 -->
+<p><span class="tag">The night ferry carried three passengers, a crate of lemons and a piano that nobody admitted to owning.</span></p>
+<!-- clone：每行都是完整的圆角盒，续行开头先让出左侧的内边距与边框。 -->
+<p><span class="tag clone">The night ferry carried three passengers, a crate of lemons and a piano that nobody admitted to owning.</span></p>
+<!-- 外边距与较宽的左边框同样在每行重复；渐变与阴影逐段各画一次。 -->
+<p><span class="tag clone wide glow">Halfway across, the piano played a single low note, and the lemons rolled politely to the other side of the deck.</span></p>
+<!-- 嵌套：外层 clone、内层 slice；居中对齐时行宽计入断开处的结束边。 -->
+<p class="center"><span class="tag clone">The captain wrote <span class="inner">nothing whatsoever about it in the log</span> and went to bed early.</span></p>
+<!-- 从右向左：起始边在右侧。 -->
+<p dir="rtl"><span class="tag clone">The harbour master counted the gulls twice and got two different answers both times.</span></p>
+</body>
+</html>

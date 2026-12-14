@@ -1,5 +1,6 @@
 //! 原生分页入口（新增 API，需 Maintainer 评审）：`@page` 的 size / margin、页面区域的碎片化、
-//! 左右页空白页。第 i 页的内容与页面区域等大的分栏容器第 i 栏只差同一个平移。
+//! 左右页空白页、行内尺寸不同的页逐页重排。第 i 页的内容与页面区域等大的分栏容器第 i 栏只差
+//! 同一个平移。
 use fl_engine::paged::{PageOptions, PageSide};
 use fl_engine::{render_html_paged, style::MatrixInjection, RenderOptions};
 use std::path::Path;
@@ -44,13 +45,7 @@ fn page_rule_size_and_margin_define_the_page_area() {
     // 跨页盒的矩形是各段的并集：第三个盒从第 0 页 y=70 到第 1 页 y=20，并集顶边取第 1 页的 10。
     assert_eq!(
         p,
-        vec![
-            (20., 10.),
-            (20., 40.),
-            (20., 10.),
-            (220., 20.),
-            (220., 50.)
-        ]
+        vec![(20., 10.), (20., 40.), (20., 10.), (220., 20.), (220., 50.)]
     );
 }
 
@@ -150,7 +145,14 @@ fn page_selectors_give_each_page_its_own_area() {
     let areas: Vec<_> = out
         .pages
         .iter()
-        .map(|p| (p.page_area.x, p.page_area.y, p.page_area.width, p.page_area.height))
+        .map(|p| {
+            (
+                p.page_area.x,
+                p.page_area.y,
+                p.page_area.width,
+                p.page_area.height,
+            )
+        })
         .collect();
     assert_eq!(
         areas,
@@ -202,17 +204,134 @@ fn page_rules_cascade_by_specificity_before_source_order() {
 }
 
 #[test]
-fn blank_pages_match_the_blank_pseudo_class() {
-    let out = paged(
+fn unsupported_page_selectors_drop_the_rule_like_blink() {
+    // Blink `ParsePageSelector` 只接受「页名? 加至多一个 :first / :left / :right」，`:blank`、
+    // 选择器列表、叠加伪类都让整条规则无效。插入的空白页按普通页的规则求页盒。
+    let blank = "<div style='height:10px'></div><div style='height:10px;break-before:right'></div>";
+    for head in [
         "@page :blank { margin-top: 20px }",
-        "<div style='height:10px'></div><div style='height:10px;break-before:right'></div>",
+        "@page :first, :blank { margin-top: 20px }",
+        "@page :left, :right { margin-top: 20px }",
+        "@page :first:right { margin-top: 20px }",
+    ] {
+        let out = paged(head, blank, &PageOptions::default());
+        assert_eq!(out.pages.len(), 3, "{head}");
+        assert!(out.pages[1].blank);
+        assert!(out.pages.iter().all(|p| p.page_area.y == 0.), "{head}");
+    }
+    // 单个伪类照常生效：空白页（第 1 页）是左页，匹配 :left。
+    let out = paged(
+        "@page :left { margin-top: 20px }",
+        blank,
+        &PageOptions::default(),
+    );
+    assert!(out.pages[1].blank);
+    assert_eq!(out.pages[1].page_area.y, 20.);
+    assert_eq!(out.pages[2].page_area.y, 0.);
+}
+
+#[test]
+fn page_sides_follow_the_root_direction_not_the_writing_mode() {
+    // Blink `PageRuleCollector::IsLeftPage` 只看根元素的 direction：vertical-rl 的文档首页仍是右页，
+    // 根元素 direction: rtl 时首页是左页。胶片带仍沿块流方向（vertical-rl 向左）排开。
+    let out = paged(
+        "@page { size: 100px 100px } @page :right { margin-top: 7px }
+         html { writing-mode: vertical-rl } div { width: 30px }",
+        "<div></div><div style='break-before:right'></div>",
+        &PageOptions::default(),
+    );
+    // 第 0 页是右页；right 要求右页，下一页（第 1 页）是左页，空出它。
+    assert_eq!(out.pages.len(), 3);
+    assert_eq!(out.pages[0].side, PageSide::Right);
+    assert_eq!(out.pages[0].page_area.y, 7.);
+    assert!(out.pages[1].blank);
+    assert_eq!(out.pages[1].side, PageSide::Left);
+    assert_eq!(out.pages[2].side, PageSide::Right);
+    assert_eq!(out.pages[2].page_box.x, -200.);
+
+    let out = paged(
+        "@page { size: 100px 100px } @page :left { margin-top: 7px }
+         html { direction: rtl }",
+        "<div style='height:10px'></div><div style='height:10px;break-before:page'></div>",
+        &PageOptions::default(),
+    );
+    assert_eq!(out.pages[0].side, PageSide::Left);
+    assert_eq!(out.pages[0].page_area.y, 7.);
+    assert_eq!(out.pages[1].side, PageSide::Right);
+    assert_eq!(out.pages[1].page_area.y, 0.);
+}
+
+#[test]
+fn pages_with_a_different_inline_size_lay_out_blocks_again() {
+    // 首页左边距 100px，页面区域宽 100；其后各页宽 200。Blink 逐页按页面区域排版：
+    // 移到第 1 页的块按 200 的可用宽度求宽，而不是沿用首页的 100。
+    let out = paged(
+        "@page { size: 200px 100px } @page :first { margin-left: 100px }
+         div { height: 60px; break-inside: avoid }",
+        &"<div></div>".repeat(3),
         &PageOptions::default(),
     );
     assert_eq!(out.pages.len(), 3);
-    assert!(out.pages[1].blank);
-    assert_eq!(out.pages[1].page_area.y, 20.);
-    assert_eq!(out.pages[0].page_area.y, 0.);
-    assert_eq!(out.pages[2].page_area.y, 0.);
+    assert_eq!(out.pages[0].page_area.width, 100.);
+    assert_eq!(out.pages[1].page_area.width, 200.);
+    let body = &out.output.layout_dump.root.children[1];
+    let rects: Vec<_> = body
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y, c.rect.width))
+        .collect();
+    assert_eq!(
+        rects,
+        vec![(100., 0., 100.), (200., 0., 200.), (400., 0., 200.)]
+    );
+}
+
+#[test]
+fn paragraphs_resume_at_the_break_offset_with_the_new_width() {
+    use fl_engine::display_list::DisplayItem;
+    // Ahem 10px：每个字与空格都是 10px。首页宽 100，每行两个词；后面的页宽 200，每行四个词。
+    // 首页 10 行放下前 20 个词，第 21 个词起在第 1 页按 200 重新断行：4、4、2 三行。
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let words = vec!["XXXX"; 30].join(" ");
+    let html = format!(
+        r#"<!doctype html><style>
+      @font-face{{font-family:Test;src:url(assets/ahem.woff)}}
+      @page {{ size: 200px 100px }} @page :first {{ margin-left: 100px }}
+      body {{ margin: 0; font: 10px/10px Test }}
+    </style><div>{words}</div>"#
+    );
+    let out = render_html_paged(&html, &base, &options(), &PageOptions::default()).unwrap();
+    assert_eq!(out.pages.len(), 2);
+    let mut second = Vec::new();
+    let mut first = Vec::new();
+    for item in &out.output.display_list.items {
+        if let DisplayItem::GlyphRun {
+            glyphs, baseline_y, ..
+        } = item
+        {
+            for g in glyphs {
+                if g.x >= 200. {
+                    second.push((g.x, *baseline_y));
+                } else {
+                    first.push((g.x, *baseline_y));
+                }
+            }
+        }
+    }
+    let lines = |glyphs: &[(f64, f64)]| {
+        let mut ys: Vec<f64> = glyphs.iter().map(|g| g.1).collect();
+        ys.sort_by(f64::total_cmp);
+        ys.dedup();
+        ys.len()
+    };
+    assert_eq!(lines(&first), 10);
+    assert_eq!(lines(&second), 3);
+    // 第 1 页的行宽到 190（四个词），首页的行宽不超过 90。
+    assert!(second.iter().any(|g| g.0 >= 200. + 150.));
+    assert!(first.iter().all(|g| g.0 < 100. + 90.));
+    // 每个字只画一次：30 个词共 120 个字形（空格不出字形或出零个可见字形）。
+    let letters = first.len() + second.len();
+    assert!(letters >= 120);
 }
 
 #[test]
@@ -230,8 +349,14 @@ fn named_pages_force_breaks_and_select_their_rules() {
     assert_eq!(out.pages[1].page_box.width, 300.);
     assert_eq!(out.pages[2].page_box.x, 500.);
     let body = &out.output.layout_dump.root.children[1];
-    assert_eq!((body.children[1].rect.x, body.children[1].rect.y), (200., 0.));
-    assert_eq!((body.children[2].rect.x, body.children[2].rect.y), (500., 0.));
+    assert_eq!(
+        (body.children[1].rect.x, body.children[1].rect.y),
+        (200., 0.)
+    );
+    assert_eq!(
+        (body.children[2].rect.x, body.children[2].rect.y),
+        (500., 0.)
+    );
 }
 
 #[test]
@@ -245,7 +370,8 @@ fn root_with_vertical_body_paginates_as_a_whole() {
         &PageOptions::default(),
     );
     assert_eq!(out.pages.len(), 2);
-    assert_eq!(out.pages[0].side, PageSide::Left);
+    // 左右页只看根元素的 direction（ltr），与 body 传播来的书写模式无关：首页是右页。
+    assert_eq!(out.pages[0].side, PageSide::Right);
     assert_eq!(out.pages[1].page_box.x, -100.);
     let html = &out.output.layout_dump.root;
     // 根元素跨两页，并集伸进第 1 页（x < 0）。
@@ -282,4 +408,41 @@ fn margin_boxes_are_laid_out_per_page_with_page_counters() {
     assert_eq!(xs, vec![80., 90., 100., 110., 280., 290., 300., 310.]);
     // 基线在上边距盒内（0..20）。
     assert!(glyphs.iter().all(|g| g.1 > 0. && g.1 < 20.));
+}
+
+#[test]
+fn corpus_page_reflow_document_lays_out_each_page_at_its_width() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let html = std::fs::read_to_string(base.join("fragmentation-page-reflow.html")).unwrap();
+    let mut opts = options();
+    opts.viewport_width = 360.;
+    opts.viewport_height = 240.;
+    let out = render_html_paged(&html, &base, &opts, &PageOptions::default()).unwrap();
+    // 首页左边距 120：页面区域宽 216；普通页宽 312；spread 页 520 − 32 = 488。
+    assert_eq!(out.pages[0].page_area.width, 216.);
+    let widths: Vec<f64> = out.pages.iter().map(|p| p.page_area.width).collect();
+    assert!(widths.contains(&312.));
+    assert!(widths.contains(&488.));
+    let body = &out.output.layout_dump.root.children[1];
+    // 标题在首页，按首页宽度排版；spread 区块与最后一段各按自己那一页的宽度排版。
+    assert_eq!(body.children[0].rect.width, 216.);
+    assert_eq!(body.children[6].rect.width, 488.);
+    assert_eq!(body.children[7].rect.width, 312.);
+}
+
+#[test]
+fn corpus_page_sides_document_starts_on_a_right_page() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let html = std::fs::read_to_string(base.join("fragmentation-page-sides.html")).unwrap();
+    let mut opts = options();
+    opts.viewport_width = 260.;
+    opts.viewport_height = 300.;
+    let out = render_html_paged(&html, &base, &opts, &PageOptions::default()).unwrap();
+    // 根元素 vertical-rl、direction: ltr：首页是右页（右边距 36）；第二个标题要求右页，
+    // 下一页是左页，空出它。
+    assert_eq!(out.pages[0].side, PageSide::Right);
+    assert_eq!(out.pages[0].page_area.width, 260. - 20. - 36.);
+    assert_eq!(out.pages.len(), 3);
+    assert!(out.pages[1].blank);
+    assert_eq!(out.pages[2].side, PageSide::Right);
 }

@@ -31,7 +31,6 @@ fn page_key(page: &Page) -> PageKey {
         name: page.name.clone(),
         first: page.index == 0,
         left: page.side == PageSide::Left,
-        blank: page.blank,
     }
 }
 
@@ -144,7 +143,8 @@ pub(super) fn paint_margin_boxes(
                 Some((edge, crate::page_margins::Place::Start)) => {
                     let rect = edge_rect(edge, size, margins);
                     let boxes = edge.slots().map(&find);
-                    let preferred = boxes.map(|b| b.map(|p| ctx.preferred_size(p.node, edge, rect)));
+                    let preferred =
+                        boxes.map(|b| b.map(|p| ctx.preferred_size(p.node, edge, rect)));
                     let main = if edge.horizontal() {
                         rect.width
                     } else {
@@ -214,7 +214,8 @@ impl LayoutContext<'_> {
         let content = libm::fmax(width - Self::horizontal_bp(&style), 0.);
         self.width_override.insert(id, content);
         self.init_text_clusters(id, false);
-        self.layout_block(id, 0., 0., containing, true).border_height
+        self.layout_block(id, 0., 0., containing, true)
+            .border_height
     }
 
     /// Blink `EdgeMarginNodePreferredSize`：主轴为行内轴时取 min / max-content（显式宽度时取它），

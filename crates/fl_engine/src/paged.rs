@@ -9,11 +9,11 @@
 //! 所以第 i 页的内容与「页面区域等大的分栏容器」第 i 栏的内容相差同一个平移。
 
 use crate::css_math::{eval_length_px, LengthContext};
+use crate::dom::{DomTree, NodeId};
 use crate::fragments::Rect;
 use crate::layout::LayoutOutput;
 use crate::page_margins::MarginSlot;
-use crate::dom::{DomTree, NodeId};
-use crate::style::{ComputedStyle, Direction, Display, WritingMode};
+use crate::style::{ComputedStyle, Direction, Display};
 use std::collections::BTreeMap;
 
 /// 原生分页的调用选项。
@@ -38,7 +38,8 @@ pub enum PageSide {
 pub struct Page {
     /// 页序号，从 0 起。
     pub index: usize,
-    /// 左页或右页：页面推进方向为 ltr 时首页是右页，为 rtl 时首页是左页。
+    /// 左页或右页。照 Blink `PageRuleCollector::IsLeftPage` 只看根元素的 `direction`：
+    /// ltr 时首页是右页，rtl 时首页是左页（与书写模式无关）。
     pub side: PageSide,
     /// 为满足 `break-*: left | right | recto | verso` 插入的空白页。
     pub blank: bool,
@@ -56,7 +57,8 @@ pub struct PagedOutput {
     pub pages: Vec<Page>,
 }
 
-/// 页面选择器匹配所需的页面上下文（Blink `PageRuleCollector` 的输入，另加规范的 `:blank`）。
+/// 页面选择器匹配所需的页面上下文（Blink `PageRuleCollector` 的输入）。Blink 不认 `:blank`，
+/// 插入的空白页与普通页按同样的键匹配。
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PageKey {
     /// 页名；`None` 为无名页，只匹配不带页名的选择器。
@@ -65,8 +67,6 @@ pub(crate) struct PageKey {
     pub first: bool,
     /// 左页（`:left`），否则为右页（`:right`）。
     pub left: bool,
-    /// 为满足左右页插入的空白页（`:blank`）。
-    pub blank: bool,
 }
 
 /// 一个页边距盒：位置、层叠后的样式与 `content` 原文（排版时按页码求值）。
@@ -86,12 +86,12 @@ pub(crate) struct PageEntry {
     pub margins: Vec<MarginBoxSpec>,
 }
 
-/// 文档里可能出现的全部页面上下文（各页名 × `:first` × 左右 × `:blank`）预先层叠的结果。
+/// 文档里可能出现的全部页面上下文（各页名 × `:first` × 左右）预先层叠的结果。
 /// 碎片化逐页确定页名与左右后查表，排版阶段不再需要样式引擎。
 #[derive(Debug, Clone)]
 pub(crate) struct PageModel {
     pub(crate) entries: BTreeMap<PageKey, PageEntry>,
-    /// 查不到时使用的页盒（无名、非首页、右页、非空白页）。
+    /// 查不到时使用的页盒（无名、非首页、右页）。
     pub(crate) fallback: PageSetup,
 }
 
@@ -110,43 +110,37 @@ impl PageModel {
     }
 }
 
+/// 首页是否为左页（Blink `PageRuleCollector::IsLeftPage`）：只看根元素计算样式的 `direction`，
+/// rtl 时首页是左页。body 传播到视口的方向与书写模式（含 `vertical-rl`）都不参与。
+pub(crate) fn first_page_left(root_style: &ComputedStyle) -> bool {
+    root_style.direction == Direction::Rtl
+}
+
+/// 第 `index` 页（从 0 起，空白页也计数）是否为左页：`(index + 首页为左页) % 2`。
+pub(crate) fn is_left_page(index: usize, first_left: bool) -> bool {
+    (index + usize::from(first_left)) % 2 == 1
+}
+
 /// 排版前估计首页的页面上下文，用来确定排版视口（首页页面区域）。页名取根元素的起始页名
-/// （首个流内块子盒链上的 `page` 使用值），左右按主书写模式的页面推进方向。碎片化时首页的页名
+/// （首个流内块子盒链上的 `page` 使用值），左右按根元素的 `direction`。碎片化时首页的页名
 /// 由实际放进首页的内容确定（`column_layout.rs::PageChain`），一般与这里相同。
 pub(crate) fn first_page_key(
     dom: &DomTree,
     styles: &BTreeMap<NodeId, ComputedStyle>,
     root: NodeId,
 ) -> PageKey {
-    let root_style = &styles[&root];
-    let body = dom.node(root).children.iter().copied().find_map(|c| {
-        if dom.tag_name(c) == Some("body") {
-            styles.get(&c)
-        } else {
-            None
-        }
-    });
-    let (wm, direction) = match (root_style.writing_mode, body) {
-        (WritingMode::HorizontalTb, Some(b)) if b.writing_mode != WritingMode::HorizontalTb => {
-            (b.writing_mode, b.direction)
-        }
-        (wm, _) => (wm, root_style.direction),
-    };
-    let rtl = match wm {
-        WritingMode::HorizontalTb => direction == Direction::Rtl,
-        WritingMode::VerticalRl => true,
-        WritingMode::VerticalLr => false,
-    };
     PageKey {
         name: start_page(dom, styles, root),
         first: true,
-        // 推进方向为 rtl 时首页是左页。
-        left: rtl,
-        blank: false,
+        left: is_left_page(0, first_page_left(&styles[&root])),
     }
 }
 
-fn used_page(dom: &DomTree, styles: &BTreeMap<NodeId, ComputedStyle>, id: NodeId) -> Option<String> {
+fn used_page(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    id: NodeId,
+) -> Option<String> {
     let mut current = Some(id);
     while let Some(n) = current {
         if let Some(name) = styles.get(&n).and_then(|s| s.columns.page.clone()) {
@@ -157,11 +151,17 @@ fn used_page(dom: &DomTree, styles: &BTreeMap<NodeId, ComputedStyle>, id: NodeId
     None
 }
 
-fn start_page(dom: &DomTree, styles: &BTreeMap<NodeId, ComputedStyle>, id: NodeId) -> Option<String> {
+fn start_page(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    id: NodeId,
+) -> Option<String> {
     let first = dom.node(id).children.iter().copied().find(|c| {
         styles.get(c).is_some_and(|s| {
-            matches!(s.display, Display::Block | Display::ListItem | Display::Flex)
-                && s.float == crate::style::FloatSide::None
+            matches!(
+                s.display,
+                Display::Block | Display::ListItem | Display::Flex
+            ) && s.float == crate::style::FloatSide::None
                 && !s.position.out_of_flow()
         })
     });

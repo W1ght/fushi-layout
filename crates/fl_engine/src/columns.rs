@@ -143,13 +143,14 @@ impl BreakBetween {
     }
 
     /// 分页里的强制断点要求下一页落在哪一侧：`Some(true)` 为右页，`Some(false)` 为左页。
-    /// recto / verso 按页面推进方向换算（css-page-3 §3.3）：推进方向为 rtl 时 recto 是左页。
-    pub(crate) fn page_side(self, rtl_progression: bool) -> Option<bool> {
+    /// recto / verso 按首页的一侧换算：首页是 recto，所以首页为左页（根元素 `direction: rtl`，
+    /// 见 `paged::first_page_left`）时 recto 是左页。
+    pub(crate) fn page_side(self, first_left: bool) -> Option<bool> {
         match self {
             Self::Left => Some(false),
             Self::Right => Some(true),
-            Self::Recto => Some(!rtl_progression),
-            Self::Verso => Some(rtl_progression),
+            Self::Recto => Some(!first_left),
+            Self::Verso => Some(first_left),
             _ => None,
         }
     }

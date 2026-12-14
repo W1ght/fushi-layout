@@ -1,6 +1,7 @@
 //! 分栏与原生分页的碎片化（CSS Fragmentation 3、CSS Multi-column Layout 1、CSS Paged Media 3）。
 //! 先得到实际行盒和块流，再按合法断点规划各段，最后按段移动。
-//! 碎片容器的行内尺寸不随序号变化，跨栏、跨页都无需重做整形。
+//! 分栏的碎片容器行内尺寸相同，跨栏无需重做整形；分页时行内尺寸不同的页由 `page_reflow`
+//! 按该页的行内尺寸重排后接续（Blink 每页按自己的页面区域排版）。
 //!
 //! 机制（规范见 docs/pagination.md）：
 //! - **断点吸引力与提前断点**：对齐 Blink 的 `BreakAppeal` / `EarlyBreak`。每层碎片化盒记录
@@ -11,8 +12,11 @@
 //! - **书写模式**：块轴与碎片容器的推进方向由 `Flow` 抽象；竖排分栏沿物理 x 轴断开，
 //!   各栏沿行内方向（物理 y 轴）排开。根元素按主书写模式（body 传播来的值）参与分页。
 //! - **`box-decoration-break: clone`**：每段重复块轴两端的边框与内边距，占用碎片容器空间。
-//! - **逐页的页面区域**（`PageChain`）：`@page :first` / `:left` / `:right` / `:blank` 与具名页
+//! - **逐页的页面区域**（`PageChain`）：`@page :first` / `:left` / `:right` 与具名页
 //!   让各页的页盒与页边距不同。某页的页名由第一个放进该页的盒决定，该页的块向尺寸与位置随之确定。
+//! - **接续排版**（`Resume`）：从第 k 页起按新的行内尺寸重排时，第 k 页起点之前的内容全部放进
+//!   一个块向尺寸无限、位于胶片带之外的前导区（碎片容器 0），在第 k 页的起点（Blink 的断点记号）
+//!   断开，其后照常碎片化。前导区里不发生任何断开。
 //! - **按块向尺寸拆开**：只有高度、没有内容的块，以及显式块向尺寸超出内容的块，剩余的块向
 //!   尺寸继续占用后面的碎片容器（Blink 的 consumed block size），而不是整块挪走。
 //! - **浮动**：浮动不参与块流断点，按块起点所在的碎片容器放置（`fragment_float`，
@@ -23,7 +27,7 @@ use super::{
     union_rect, ComputedStyle, Direction, Display, DomTree, FloatSide, LayoutContext, LengthOrAuto,
     NodeId, NodeKind, Rect, WritingMode,
 };
-use crate::paged::{Page, PageKey, PageModel, PageSetup, PageSide};
+use crate::paged::{first_page_left, is_left_page, Page, PageKey, PageModel, PageSetup, PageSide};
 use crate::style::{BoxDecorationBreak, BreakBetween, FragmentationKind};
 use crate::text::ceil_layout_unit;
 use std::cell::RefCell;
@@ -45,6 +49,12 @@ pub(super) struct Tracks {
     pub fragments: BTreeMap<NodeId, Vec<Rect>>,
     /// 平衡后的栏高（碎片容器的块向尺寸）。排版阶段写入，碎片化阶段按它切栏。
     pub balanced: BTreeMap<NodeId, f64>,
+    /// 与 `lines` 一一对应：每个行盒首个行内项在逻辑行缓冲区里的字节位置（不含末尾那一项）。
+    /// 宽度不同的重排里同一段落的逻辑缓冲区不变，接续排版按它找回断开处的行首
+    /// （Blink `InlineBreakToken` 的文本偏移）。
+    pub line_starts: BTreeMap<NodeId, Vec<usize>>,
+    /// 接续排版：段落里必须在该逻辑缓冲区字节位置之前断行（`page_reflow`）。
+    pub forced_line_starts: BTreeMap<NodeId, usize>,
 }
 
 impl Tracks {
@@ -54,6 +64,8 @@ impl Tracks {
         if self.enabled {
             self.lines
                 .retain(|_, lines| lines.last().is_some_and(|&(_, end)| end <= retained));
+            let lines = &self.lines;
+            self.line_starts.retain(|id, _| lines.contains_key(id));
         }
     }
 }
@@ -189,8 +201,8 @@ impl Flow {
 }
 
 /// 原生分页的一页（碎片化过程中逐页确定）。
-#[derive(Clone)]
-struct PageFrame {
+#[derive(Clone, Debug)]
+pub(super) struct PageFrame {
     name: Option<String>,
     blank: bool,
     setup: PageSetup,
@@ -211,36 +223,97 @@ impl PageFrame {
     }
 }
 
+/// 前导区离胶片带的距离（2^23 px）。前导区沿块轴延伸的长度远小于它，不会与任何页重叠；
+/// 取 2 的幂，平移不引入舍入。
+const PREAMBLE_OFFSET: f64 = 8_388_608.;
+
+/// 接续排版：从真实页序号 `first`（k ≥ 1）起，按第 k 页的行内尺寸重排后碎片化。
+pub(super) struct Resume {
+    pub first: usize,
+    /// 之前的排版已经确定的页（真实序号 0..k），接续胶片带位置与页名。
+    pub frames: Vec<PageFrame>,
+    /// 第 k 页的起点。
+    pub at: ResumeAt,
+}
+
+/// 碎片容器起点的断点记号（Blink `BlockBreakToken` / `InlineBreakToken` 的子集），
+/// 与行内尺寸无关，因此可以带到按另一行内尺寸重排的排版里。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResumeAt {
+    /// 在块级盒之前断开。
+    Before(NodeId),
+    /// 在段落里逻辑缓冲区字节位置为该值的行内项处断开（该行内项是新行的行首）。
+    Line(NodeId, usize),
+}
+
+/// 原生分页的碎片化结果。
+pub(super) struct PagedFragments {
+    /// 真实页序号 0..=最后一页（接续排版时前 k 页是沿用的页框，内容不在本次排版里）。
+    pub pages: Vec<Page>,
+    /// 参照碎片容器的平移，由调用方在定位完成后整体施加（见 `PageChain::delta`）。
+    pub origin: (f64, f64),
+    /// 各页的页框（真实序号），供接续排版沿用。
+    pub frames: Vec<PageFrame>,
+    /// 每页起点的断点记号（真实序号）。`None` 为不能表示的断点（只有高度的块被拆开等）。
+    pub starts: BTreeMap<usize, Option<ResumeAt>>,
+    /// 内容按它排版的行内尺寸（排版视口沿行内轴的尺寸）。
+    pub inline_size: f64,
+    /// 行内轴是物理 y 轴（竖排）：页的行内尺寸取页面区域的高度。
+    pub vertical: bool,
+    /// 胶片带向左排（横排 RTL、`vertical-rl`）。
+    pub leftward: bool,
+}
+
 /// 原生分页的页序列（css-page-3 §3、§4）。每页按页面选择器（Blink `PageRuleCollector`：
-/// `:first`、`:left` / `:right`、具名页，另有规范的 `:blank`）求得页盒与页边距，所以各页的
+/// `:first`、`:left` / `:right`、具名页）求得页盒与页边距，所以各页的
 /// 碎片容器块向尺寸与位置可以不同。某页在碎片化第一次往里放内容时确定，页名取该内容的起始页名
 /// （Blink 同样按页内第一个内容的页名为整页求样式）。
 ///
-/// 内容只按首页页面区域的行内尺寸排版一次；后面的页行内尺寸不同时内容不重排，按行内起始边对齐
-/// （Blink 逐页按各自的页面区域排版，见 docs/pagination.md「已知简化」）。
+/// 内容按排版视口（本次排版第一页的页面区域）的行内尺寸排版；行内尺寸不同的后续页由
+/// `page_reflow` 从该页起接续重排（Blink 逐页按各自的页面区域排版）。
+///
+/// 碎片容器序号 `c` 对应真实页序号 `base + c`。接续排版时 `base = k - 1`，碎片容器 0 是前导区。
 pub(super) struct PageChain<'m> {
     model: &'m PageModel,
     flow: Flow,
-    /// 页面推进方向为 rtl（横排 RTL、`vertical-rl`）。
+    /// 胶片带向左排（横排 RTL、`vertical-rl`）。只决定页盒的物理位置。
     rtl: bool,
+    /// 首页为左页（Blink `IsLeftPage`：根元素的 `direction` 为 rtl）。决定 `:left` / `:right`
+    /// 与左右页强制断点。
+    first_left: bool,
     /// 主方向为 rtl：横排的行内起始边在右，竖排在下。
     inline_rtl: bool,
-    /// 排版视口（首页页面区域）尺寸，内容按它排版。
+    /// 排版视口尺寸，内容按它排版。
     layout_area: [f64; 2],
+    base: usize,
+    /// 碎片容器 0 是接续排版的前导区。
+    preamble: bool,
+    /// 沿用的页框数（真实序号 0..seed），重排时保留。
+    seed: usize,
+    /// 按真实页序号排列的页框。
     frames: RefCell<Vec<PageFrame>>,
 }
 
 impl PageChain<'_> {
-    fn reset(&self) {
-        self.frames.borrow_mut().clear();
+    fn real(&self, column: usize) -> usize {
+        self.base + column
     }
 
-    fn make(&self, index: usize, name: Option<String>, blank: bool, prev: Option<&PageFrame>) -> PageFrame {
+    fn reset(&self) {
+        self.frames.borrow_mut().truncate(self.seed);
+    }
+
+    fn make(
+        &self,
+        real: usize,
+        name: Option<String>,
+        blank: bool,
+        prev: Option<&PageFrame>,
+    ) -> PageFrame {
         let key = PageKey {
             name,
-            first: index == 0,
-            left: !page_is_right(index, self.rtl),
-            blank,
+            first: real == 0,
+            left: is_left_page(real, self.first_left),
         };
         let setup = self.model.setup(&key);
         let box_x = match prev {
@@ -256,12 +329,13 @@ impl PageChain<'_> {
         }
     }
 
-    /// 确定第 `index` 页。之前还没确定的页沿用前一页的页名。已确定的页不变。
-    fn open(&self, index: usize, name: Option<&str>, blank: bool) {
+    /// 确定碎片容器 `column` 所在的页。之前还没确定的页沿用前一页的页名。已确定的页不变。
+    fn open(&self, column: usize, name: Option<&str>, blank: bool) {
+        let target = self.real(column);
         let mut frames = self.frames.borrow_mut();
-        while frames.len() <= index {
+        while frames.len() <= target {
             let i = frames.len();
-            let (n, b) = if i == index {
+            let (n, b) = if i == target {
                 (name.map(str::to_owned), blank)
             } else {
                 (
@@ -276,34 +350,48 @@ impl PageChain<'_> {
         }
     }
 
-    fn frame(&self, index: usize) -> PageFrame {
-        if self.frames.borrow().len() <= index {
-            let last = self.frames.borrow().last().and_then(|f| f.name.clone());
-            self.open(index, last.as_deref(), false);
-        }
-        self.frames.borrow()[index].clone()
+    fn is_preamble(&self, column: usize) -> bool {
+        self.preamble && column == 0
     }
 
-    /// 碎片容器 `index` 的块向尺寸。
-    fn block_size(&self, index: usize) -> f64 {
-        let area = self.frame(index).area();
+    fn frame(&self, column: usize) -> PageFrame {
+        let real = self.real(column);
+        if self.frames.borrow().len() <= real {
+            let last = self.frames.borrow().last().and_then(|f| f.name.clone());
+            self.open(column, last.as_deref(), false);
+        }
+        self.frames.borrow()[real].clone()
+    }
+
+    /// 碎片容器 `column` 的块向尺寸。前导区不断开，块向尺寸无限。
+    fn block_size(&self, column: usize) -> f64 {
+        if self.is_preamble(column) {
+            return f64::INFINITY;
+        }
+        let area = self.frame(column).area();
         match self.flow {
             Flow::Down => area.height,
             Flow::Left | Flow::Right => area.width,
         }
     }
 
-    /// 把排版坐标（首页页面区域、原点在左上）映射到第 `index` 页的平移：块起始边对齐页面区域的
-    /// 块起始边，行内起始边对齐页面区域的行内起始边。
-    fn translate(&self, index: usize) -> (f64, f64) {
-        let a = self.frame(index).area();
+    /// 第 `column` 个碎片容器是否为左页。
+    fn is_left(&self, column: usize) -> bool {
+        is_left_page(self.real(column), self.first_left)
+    }
+
+    /// 把排版坐标（排版视口、原点在左上）映射到碎片容器 `column` 所在页的平移：块起始边对齐页面
+    /// 区域的块起始边，行内起始边对齐页面区域的行内起始边。前导区在它那一页的基础上沿胶片带
+    /// 反方向移到带外。
+    fn translate(&self, column: usize) -> (f64, f64) {
+        let a = self.frame(column).area();
         let [w0, h0] = self.layout_area;
         let inline_y = if self.inline_rtl {
             a.y + a.height - h0
         } else {
             a.y
         };
-        match self.flow {
+        let (x, y) = match self.flow {
             Flow::Down => (
                 if self.inline_rtl {
                     a.x + a.width - w0
@@ -314,26 +402,48 @@ impl PageChain<'_> {
             ),
             Flow::Left => (a.x + a.width - w0, inline_y),
             Flow::Right => (a.x, inline_y),
+        };
+        if self.is_preamble(column) {
+            let away = if self.rtl {
+                PREAMBLE_OFFSET
+            } else {
+                -PREAMBLE_OFFSET
+            };
+            (x + away, y)
+        } else {
+            (x, y)
         }
     }
 
-    /// 第 `index` 页相对首页的平移。首页的平移在定位完成后整体施加（`layout_scene_paged`）。
-    fn delta(&self, index: usize) -> (f64, f64) {
-        let (x0, y0) = self.translate(0);
-        let (x, y) = self.translate(index);
+    /// 参照碎片容器：首次排版是 0，接续排版是第 k 页（碎片容器 1）。
+    fn reference(&self) -> usize {
+        usize::from(self.preamble)
+    }
+
+    /// 碎片容器 `column` 相对参照碎片容器的平移。参照碎片容器的平移在定位完成后整体施加
+    /// （`layout_scene_paged`），所以页内内容的坐标与只差整页平移的首次排版用同样的算术求得。
+    fn delta(&self, column: usize) -> (f64, f64) {
+        let (x0, y0) = self.translate(self.reference());
+        let (x, y) = self.translate(column);
         (x - x0, y - y0)
     }
 
+    /// 真实页序号 0..=`real(last)` 的页。
     fn pages(&self, last: usize) -> Vec<Page> {
-        (0..=last)
+        let last_real = self.real(last);
+        if self.frames.borrow().len() <= last_real {
+            self.frame(last);
+        }
+        let frames = self.frames.borrow();
+        (0..=last_real)
             .map(|index| {
-                let frame = self.frame(index);
+                let frame = &frames[index];
                 Page {
                     index,
-                    side: if page_is_right(index, self.rtl) {
-                        PageSide::Right
-                    } else {
+                    side: if is_left_page(index, self.first_left) {
                         PageSide::Left
+                    } else {
+                        PageSide::Right
                     },
                     blank: frame.blank,
                     page_box: Rect {
@@ -384,7 +494,7 @@ impl Columns<'_> {
         }
     }
 
-    /// 碎片容器 `index` 相对第 0 个碎片容器的物理位移。
+    /// 碎片容器 `index` 相对参照碎片容器（分栏为第 0 栏）的物理位移。
     fn origin(self, index: usize) -> (f64, f64) {
         match self.pages {
             Some(p) => p.delta(index),
@@ -395,15 +505,25 @@ impl Columns<'_> {
         }
     }
 
-    /// 页面推进方向是否为 rtl（决定左右页）。
-    fn rtl_progression(self) -> bool {
-        self.pages.map_or(self.stride.0 < 0., |p| p.rtl)
+    /// 首页是否为左页（只用于分页；Blink `IsLeftPage` 只看根元素的 `direction`）。
+    fn first_left(self) -> bool {
+        self.pages.is_some_and(|p| p.first_left)
+    }
+
+    /// 碎片容器 `index` 是否为左页（只用于分页）。
+    fn is_left(self, index: usize) -> bool {
+        self.pages.is_some_and(|p| p.is_left(index))
+    }
+
+    /// 是否为接续排版的前导区：其中只在接续的起点断开，强制断点不生效。
+    fn in_preamble(self, index: usize) -> bool {
+        self.pages.is_some_and(|p| p.is_preamble(index))
     }
 
     /// 内容放进碎片容器 `index`：分页时若该页尚未确定，按内容的页名确定它。
     fn claim(self, index: usize, name: Option<&str>) {
         if let Some(p) = self.pages {
-            if p.frames.borrow().len() <= index {
+            if p.frames.borrow().len() <= p.real(index) {
                 p.open(index, name, false);
             }
         }
@@ -484,6 +604,8 @@ pub(super) struct Pass {
     end: Offset,
     /// 每次换到下一个碎片容器时的（源位置，位置），按源位置递增。浮动按它查块起点所在的碎片容器。
     segments: Vec<(f64, Offset)>,
+    /// 各碎片容器起点的断点记号（碎片容器序号 → 记号），供分页的接续排版使用。
+    starts: BTreeMap<usize, Option<ResumeAt>>,
 }
 
 impl Pass {
@@ -501,7 +623,13 @@ impl Pass {
             origin,
             end: Offset::default(),
             segments: Vec::new(),
+            starts: BTreeMap::new(),
         }
+    }
+
+    /// 记下碎片容器 `column` 起点的断点记号。
+    fn mark_start(&mut self, column: usize, at: Option<ResumeAt>) {
+        self.starts.insert(column, at);
     }
 
     fn aborted(&self) -> bool {
@@ -637,11 +765,6 @@ fn distribute_implicit_breaks(runs: &[f64], count: usize) -> f64 {
     (0..runs.len())
         .map(|i| column(i, &breaks[..]))
         .fold(0., libm::fmax)
-}
-
-/// 第 `index` 页（从 0 起）是否为右页。推进方向为 ltr 时首页是右页，rtl 时首页是左页。
-pub(crate) fn page_is_right(index: usize, rtl_progression: bool) -> bool {
-    (index % 2 == 0) != rtl_progression
 }
 
 impl LayoutContext<'_> {
@@ -785,14 +908,17 @@ impl LayoutContext<'_> {
 
     /// 原生分页：根元素是 `FragmentationKind::Page` 的碎片化根，页面区域就是碎片容器。
     /// 各页的页盒与页边距由 `model` 按页面选择器给出；页面沿页面推进方向排成一条胶片带
-    /// （横排按 `direction`，竖排按块流方向）。内容按首页页面区域（排版视口）排版，碎片化把
-    /// 第 i 页的内容平移到第 i 页的页面区域；首页的页边距由调用方在定位完成后整体平移。
-    /// 返回各页，以及首页的平移（排版坐标原点在首页页面区域里的位置，由调用方整体施加）。
+    /// （横排按 `direction`，竖排按块流方向）。内容按排版视口排版，碎片化把各碎片容器的内容平移到
+    /// 所在页的页面区域；参照碎片容器的平移（`PagedFragments::origin`）由调用方在定位完成后整体施加。
+    ///
+    /// `resume` 给出时是接续排版（见 `Resume`）：第 k 页起点之前的内容进入前导区。起点在本次排版里
+    /// 找不到（段落的行首对不上）时返回 `None`。
     pub(super) fn fragment_pages(
         &mut self,
         root: NodeId,
         model: &PageModel,
-    ) -> (Vec<Page>, (f64, f64)) {
+        resume: Option<&Resume>,
+    ) -> Option<PagedFragments> {
         let (wm, direction) = principal_writing_mode(self.dom, self.styles, root);
         let flow = Flow::of(wm);
         let area = Rect {
@@ -806,13 +932,34 @@ impl LayoutContext<'_> {
             Flow::Left => true,
             Flow::Right => false,
         };
+        let early: BTreeSet<BreakAt> = match resume.map(|r| r.at) {
+            None => BTreeSet::new(),
+            Some(ResumeAt::Before(id)) => BTreeSet::from([BreakAt::Before(id)]),
+            Some(ResumeAt::Line(id, offset)) => {
+                // 行首必须是本次排版里某一行（不是首行）的开头：排版时已在该处强制断行。
+                let line = self
+                    .tracks
+                    .line_starts
+                    .get(&id)?
+                    .iter()
+                    .position(|&o| o == offset)
+                    .filter(|&n| n > 0)?;
+                BTreeSet::from([BreakAt::Line(id, line)])
+            }
+        };
+        let frames = resume.map_or_else(Vec::new, |r| r.frames.clone());
+        let seed = frames.len();
         let chain = PageChain {
             model,
             flow,
             rtl,
+            first_left: first_page_left(&self.styles[&root]),
             inline_rtl: direction == Direction::Rtl,
             layout_area: [area.width, area.height],
-            frames: RefCell::new(Vec::new()),
+            base: resume.map_or(0, |r| r.first - 1),
+            preamble: resume.is_some(),
+            seed,
+            frames: RefCell::new(frames),
         };
         let cols = Columns {
             top: flow.start(area),
@@ -826,14 +973,35 @@ impl LayoutContext<'_> {
         };
         // 根元素按主书写模式参与碎片化（`used_writing_mode`），与 body 竖排时同样整体分页。
         let target = Root::Block(root);
-        let settled = self.settle(target, cols);
+        let settled = self.settle_from(target, cols, early);
         let pass = self.run_pass(target, cols, false, false, settled.early);
-        (chain.pages(pass.end.column), chain.translate(0))
+        let starts = pass
+            .starts
+            .iter()
+            .map(|(&column, &at)| (chain.real(column), at))
+            .collect();
+        Some(PagedFragments {
+            pages: chain.pages(pass.end.column),
+            origin: chain.translate(chain.reference()),
+            frames: chain.frames.borrow().clone(),
+            starts,
+            inline_size: match flow {
+                Flow::Down => area.width,
+                Flow::Left | Flow::Right => area.height,
+            },
+            vertical: flow != Flow::Down,
+            leftward: rtl,
+        })
     }
 
     /// 反复试排，直到不再需要回退到更早的断点。返回最后一次完整试排（含提前断点集合与统计）。
     fn settle(&mut self, root: Root, cols: Columns<'_>) -> Pass {
-        let mut early = BTreeSet::new();
+        self.settle_from(root, cols, BTreeSet::new())
+    }
+
+    /// 同 `settle`，从给定的提前断点集合开始（接续排版的起点总在其中）。
+    fn settle_from(&mut self, root: Root, cols: Columns<'_>, initial: BTreeSet<BreakAt>) -> Pass {
+        let mut early = initial;
         let mut shortage: Option<f64> = None;
         for _ in 0..MAX_REWINDS {
             let pass = self.run_pass(root, cols, true, true, early.clone());
@@ -1196,14 +1364,7 @@ impl LayoutContext<'_> {
 
     /// 整块放下的盒内部也有可选断点（Blink 排完子盒后上报其 EarlyBreak）。按出现顺序登记，
     /// 供后面的自然断点回退；不在碎片容器顶部的断点才可用。
-    fn offer_inside(
-        &self,
-        id: NodeId,
-        dy: f64,
-        cols: Columns<'_>,
-        column: usize,
-        pass: &mut Pass,
-    ) {
+    fn offer_inside(&self, id: NodeId, dy: f64, cols: Columns<'_>, column: usize, pass: &mut Pass) {
         if self.is_monolithic(id, cols.wm) {
             return;
         }
@@ -1275,7 +1436,10 @@ impl LayoutContext<'_> {
             let Some(&r) = self.box_rects.get(&child) else {
                 continue;
             };
-            let forced = index > 0 && (junction.forces(cols.kind) || renamed);
+            // 接续排版的前导区里强制断点不生效，只在接续的起点断开。
+            let forced = index > 0
+                && (junction.forces(cols.kind) || renamed)
+                && (!cols.in_preamble(pos.column) || pass.early.contains(&BreakAt::Before(child)));
             let appeal = if index == 0 {
                 entry
             } else if junction.avoids(cols.kind) {
@@ -1296,19 +1460,18 @@ impl LayoutContext<'_> {
     }
 
     /// 左右页（css-page-3 §3.3）：强制断点要求的那一侧与下一页不符时，先空出一页。
-    /// 空白页取其后内容的页名，并匹配 `:blank`（css-page-3 §4.4）。
+    /// 空白页取其后内容的页名；左右按 Blink `IsLeftPage`（根元素的 `direction`）判断。
     fn skip_to_page_side(
         junction: BreakBetween,
         cols: Columns<'_>,
         pos: &mut Offset,
         name: Option<&str>,
     ) {
-        let rtl = cols.rtl_progression();
-        let Some(right) = junction.page_side(rtl) else {
+        let Some(right) = junction.page_side(cols.first_left()) else {
             return;
         };
         let next = pos.column + 1;
-        if page_is_right(next, rtl) != right {
+        if cols.is_left(next) == right {
             if let Some(p) = cols.pages {
                 p.open(next, name, true);
             }
@@ -1341,14 +1504,13 @@ impl LayoutContext<'_> {
         if forced {
             // §5.2：强制断点之前的外边距截断，之后的外边距保留。
             Self::step(pos, start - style.margin[flow.start_side()], cols, pass);
+            pass.mark_start(pos.column, Some(ResumeAt::Before(id)));
             cols.claim(pos.column, name.as_deref());
             y = start + pos.dy;
         } else if y > cols.top {
             let early = pass.early.contains(&BreakAt::Before(id));
             let fits = y + size <= cols.end_at(pos.column);
-            if early
-                || (!fits && (avoid || atom || self.starts_in_next(id, y, cols, pos.column)))
-            {
+            if early || (!fits && (avoid || atom || self.starts_in_next(id, y, cols, pos.column))) {
                 if !early {
                     // 首段放不下：这是在本盒之前的自然断点。
                     let shortage = self.first_overflow(id, y, cols, pos.column);
@@ -1358,6 +1520,7 @@ impl LayoutContext<'_> {
                 }
                 // 移到下一个碎片容器；avoid 盒若独占一个碎片容器仍放不下，允许在内部断开。
                 Self::step(pos, start, cols, pass);
+                pass.mark_start(pos.column, Some(ResumeAt::Before(id)));
                 cols.claim(pos.column, name.as_deref());
                 y = cols.top;
             }
@@ -1418,6 +1581,8 @@ impl LayoutContext<'_> {
                     return;
                 }
                 Self::step(pos, end - pos.dy, cols, pass);
+                // 断在盒自身的块向尺寸里（Blink 的 consumed block size），没有可带走的记号。
+                pass.mark_start(pos.column, None);
                 cols.claim(pos.column, used.as_deref());
                 bottom = start + size + pos.dy;
             }
@@ -1548,6 +1713,8 @@ impl LayoutContext<'_> {
                             return *pos;
                         }
                         Self::step(pos, top + lines[start].0, cols, pass);
+                        let at = self.line_resume(id, start);
+                        pass.mark_start(pos.column, at);
                         cols.claim(pos.column, used.as_deref());
                         continue;
                     }
@@ -1571,6 +1738,8 @@ impl LayoutContext<'_> {
             start = stop;
             if start < count {
                 Self::step(pos, top + lines[start].0, cols, pass);
+                let at = self.line_resume(id, start);
+                pass.mark_start(pos.column, at);
                 cols.claim(pos.column, used.as_deref());
             }
         }
@@ -1588,6 +1757,16 @@ impl LayoutContext<'_> {
             self.move_inline_fragments(id, cols, &shift_at);
         }
         shifts[0]
+    }
+
+    /// 段落 `id` 第 `line` 个行盒之前的断点记号。首行之前的断点等于在段落之前断开，
+    /// 但行盒之间的源位置不同于盒的块起点，不作为接续的起点。
+    fn line_resume(&self, id: NodeId, line: usize) -> Option<ResumeAt> {
+        if line == 0 {
+            return None;
+        }
+        let offset = *self.tracks.line_starts.get(&id)?.get(line)?;
+        Some(ResumeAt::Line(id, offset))
     }
 
     /// 行内内容按所在行盒移动。跨行的行内盒逐行登记了片段（横排与竖排都在行内排版时记录），

@@ -1,11 +1,11 @@
 //! 页面上下文的层叠（css-page-3 §2–§5），对齐 Blink `PageRuleCollector` 与
 //! `StyleResolver::StyleForPage` / `StyleForPageMargins`。
 //!
-//! - 页面选择器：可选的页名加任意个 `:first` / `:left` / `:right` / `:blank`，可用逗号列出多个；
-//!   任一部分非法时整条 `@page` 规则无效。
-//! - 特指度与 Blink `CSSSelector::SpecificityForPage` 相同：页名 4、`:first` 2、`:left` / `:right` 1；
-//!   `:blank` 按规范与 `:first` 同级（2）。Blink 不识别 `:blank`，会丢弃整条规则（分歧见
-//!   docs/pagination.md）。
+//! - 页面选择器照 Blink `CSSParserImpl::ParsePageSelector`：可选的一个页名，后接可选的**一个**
+//!   `:first` / `:left` / `:right`，此外不能再有别的记号（`ConsumeEndOfPreludeForAtRuleWithBlock`
+//!   要求紧接着就是 `{`）。所以逗号分隔的选择器列表、叠加多个伪类、`:blank`
+//!   （`UpdatePseudoPage` 只认前三个伪类）都让整条 `@page` 规则无效。
+//! - 特指度与 Blink `CSSSelector::SpecificityForPage` 相同：页名 4、`:first` 2、`:left` / `:right` 1。
 //! - 排序：来源与 `!important` 分带，带内按层、特指度、出现顺序（Blink 在每个规则集内按层与特指度
 //!   稳定排序，再按来源层叠）。
 //! - 页面上下文继承根元素的计算样式；页边距盒继承页面上下文，UA 样式表给出各盒的
@@ -18,93 +18,97 @@ use crate::page_margins::{content_alignment, MarginSlot};
 use crate::paged::{MarginBoxSpec, PageEntry, PageKey, PageModel, PageOptions, PageSetup};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 页面伪类。
+/// 页面伪类（Blink `kPseudoFirstPage` / `kPseudoLeftPage` / `kPseudoRightPage`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PagePseudo {
     First,
     Left,
     Right,
-    Blank,
 }
 
-/// 一个页面选择器：`[ <ident> ]? [ :first | :left | :right | :blank ]*`。
+/// 一个页面选择器：`[ <ident> ]? [ ':' ( first | left | right ) ]?`（Blink 支持的子集）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct PageSelector {
     name: Option<String>,
-    pseudos: Vec<PagePseudo>,
+    pseudo: Option<PagePseudo>,
 }
 
 impl PageSelector {
-    /// Blink `SpecificityForPage`：页名 4，`:first` 2，`:left` / `:right` 1（`:blank` 按规范同 `:first`）。
+    /// Blink `SpecificityForPage`：页名 4，`:first` 2，`:left` / `:right` 1。
     fn specificity(&self) -> u32 {
         let name = if self.name.is_some() { 4 } else { 0 };
-        name + self
-            .pseudos
-            .iter()
-            .map(|p| match p {
-                PagePseudo::First | PagePseudo::Blank => 2,
-                PagePseudo::Left | PagePseudo::Right => 1,
-            })
-            .sum::<u32>()
+        name + match self.pseudo {
+            Some(PagePseudo::First) => 2,
+            Some(PagePseudo::Left | PagePseudo::Right) => 1,
+            None => 0,
+        }
     }
 
-    /// Blink `CheckPageSelectorComponents`，另加 `:blank`。
+    /// Blink `CheckPageSelectorComponents`：页名区分大小写地比较，伪类按页序号与左右页判断。
     fn matches(&self, key: &PageKey) -> bool {
         if self.name.is_some() && self.name != key.name {
             return false;
         }
-        self.pseudos.iter().all(|p| match p {
-            PagePseudo::First => key.first,
-            PagePseudo::Left => key.left,
-            PagePseudo::Right => !key.left,
-            PagePseudo::Blank => key.blank,
-        })
+        match self.pseudo {
+            Some(PagePseudo::First) => key.first,
+            Some(PagePseudo::Left) => key.left,
+            Some(PagePseudo::Right) => !key.left,
+            None => true,
+        }
     }
 }
 
-/// 解析 `@page` 之后的选择器列表。空串是一个匹配所有页的空选择器；非法时返回 `None`。
+/// 解析 `@page` 与 `{` 之间的前导（Blink `ParsePageSelector`）。空串是匹配所有页的空选择器；
+/// 非法时返回 `None`，整条规则丢弃。Blink 的 `@page` 规则只有一个选择器，这里返回单元素列表。
 pub(super) fn parse_page_selectors(prelude: &str) -> Option<Vec<PageSelector>> {
-    let prelude = prelude.trim();
-    if prelude.is_empty() {
-        return Some(vec![PageSelector::default()]);
+    parse_page_selector(prelude.trim()).map(|s| vec![s])
+}
+
+/// CSS 标识符记号的开头：字母、下划线、非 ASCII，或 `-` 后接这些字符或第二个 `-`。
+fn ident_len(text: &str) -> usize {
+    let name_char = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || !c.is_ascii();
+    let start_char = |c: char| c.is_alphabetic() || c == '_' || !c.is_ascii();
+    let mut chars = text.chars();
+    let valid = match chars.next() {
+        Some('-') => chars.next().is_some_and(|c| c == '-' || start_char(c)),
+        Some(c) => start_char(c),
+        None => false,
+    };
+    if !valid {
+        return 0;
     }
-    prelude.split(',').map(parse_page_selector).collect()
+    text.char_indices()
+        .find(|&(_, c)| !name_char(c))
+        .map_or(text.len(), |(i, _)| i)
 }
 
 fn parse_page_selector(text: &str) -> Option<PageSelector> {
-    let text = text.trim();
-    if text.is_empty() || text.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let mut parts = text.split(':');
-    let head = parts.next()?;
-    let name = if head.is_empty() {
-        None
-    } else {
-        let valid = head
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '-' || !c.is_ascii())
-            && head
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || !c.is_ascii());
-        // 页名区分大小写（自定义标识符），但 CSS 关键字不能做页名。
-        if !valid || head.eq_ignore_ascii_case("auto") {
+    let mut rest = text;
+    // 可选的类型选择器（页名）。与 Blink 相同，`auto` 也按页名接受；`page: auto` 的页没有页名，
+    // 所以它永远不匹配。
+    let name_len = ident_len(rest);
+    let name = (name_len > 0).then(|| rest[..name_len].to_owned());
+    rest = &rest[name_len..];
+    // 可选的一个页面伪类：冒号后必须紧跟标识符（`: first` 非法），只认 first / left / right。
+    let mut pseudo = None;
+    if let Some(after) = rest.strip_prefix(':') {
+        let len = ident_len(after);
+        if len == 0 {
             return None;
         }
-        Some(head.to_owned())
-    };
-    let mut pseudos = Vec::new();
-    for part in parts {
-        pseudos.push(match part.to_ascii_lowercase().as_str() {
+        pseudo = Some(match after[..len].to_ascii_lowercase().as_str() {
             "first" => PagePseudo::First,
             "left" => PagePseudo::Left,
             "right" => PagePseudo::Right,
-            "blank" => PagePseudo::Blank,
             _ => return None,
         });
+        rest = &after[len..];
     }
-    Some(PageSelector { name, pseudos })
+    // 其后只允许空白（调用方已去掉首尾空白）；逗号、第二个伪类、页名与伪类之间的空白都非法。
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    Some(PageSelector { name, pseudo })
 }
 
 /// 把 `@page` 的声明块拆成顶层声明与嵌套的页边距规则（`@top-center { ... }` 等）。
@@ -248,7 +252,7 @@ impl StyleEngine {
     }
 
     /// 为文档里可能出现的全部页面上下文层叠出页盒与页边距盒（Blink 每页调用 `StyleForPage` 与
-    /// `StyleForPageMargins`；这里按页名 × `:first` × 左右 × `:blank` 预先求出，供碎片化查表）。
+    /// `StyleForPageMargins`；这里按页名 × `:first` × 左右预先求出，供碎片化查表）。
     /// `root` 是根元素的计算样式，`names` 是文档里 `page` 属性用到的页名。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn page_model(
@@ -264,12 +268,11 @@ impl StyleEngine {
         let mut entries = BTreeMap::new();
         let all_names = std::iter::once(None).chain(names.iter().cloned().map(Some));
         for name in all_names {
-            for bits in 0u8..8 {
+            for bits in 0u8..4 {
                 let key = PageKey {
                     name: name.clone(),
                     first: bits & 1 != 0,
                     left: bits & 2 != 0,
-                    blank: bits & 4 != 0,
                 };
                 let decls = self.page_declarations(&key, viewport_w, viewport_h);
                 let setup = PageSetup::resolve(&decls, default_size, font_size, options);
@@ -428,33 +431,46 @@ fn margin_box(
 mod tests {
     use super::*;
 
-    fn key(name: Option<&str>, first: bool, left: bool, blank: bool) -> PageKey {
+    fn key(name: Option<&str>, first: bool, left: bool) -> PageKey {
         PageKey {
             name: name.map(str::to_owned),
             first,
             left,
-            blank,
         }
     }
 
     #[test]
     fn selectors_parse_match_and_rank_like_blink() {
-        let list = parse_page_selectors("chapter:first, :left").unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].specificity(), 6);
-        assert_eq!(list[1].specificity(), 1);
-        assert!(list[0].matches(&key(Some("chapter"), true, false, false)));
-        assert!(!list[0].matches(&key(Some("chapter"), false, false, false)));
-        assert!(!list[0].matches(&key(None, true, false, false)));
-        assert!(list[1].matches(&key(Some("chapter"), false, true, false)));
-        let blank = parse_page_selectors(":blank").unwrap();
-        assert!(blank[0].matches(&key(None, false, false, true)));
-        assert!(!blank[0].matches(&key(None, false, false, false)));
-        assert_eq!(blank[0].specificity(), 2);
-        assert!(parse_page_selectors(":nth(2)").is_none());
-        assert!(parse_page_selectors("a b").is_none());
-        assert!(parse_page_selectors("auto").is_none());
+        let named = parse_page_selectors("chapter:first").unwrap();
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].specificity(), 6);
+        assert!(named[0].matches(&key(Some("chapter"), true, false)));
+        assert!(!named[0].matches(&key(Some("chapter"), false, false)));
+        assert!(!named[0].matches(&key(None, true, false)));
+        let left = parse_page_selectors(" :LEFT ").unwrap();
+        assert_eq!(left[0].specificity(), 1);
+        assert!(left[0].matches(&key(Some("chapter"), false, true)));
+        assert!(!left[0].matches(&key(None, false, false)));
         assert_eq!(parse_page_selectors("").unwrap()[0].specificity(), 0);
+        assert_eq!(parse_page_selectors("-x").unwrap()[0].specificity(), 4);
+        // Blink 不支持的写法都让整条规则无效（ParsePageSelector / UpdatePseudoPage）。
+        for invalid in [
+            ":blank",
+            "chapter:first:left",
+            ":first:left",
+            "chapter, :left",
+            ":left, :right",
+            "chapter :first",
+            ": first",
+            ":nth(2)",
+            "a b",
+            "1x",
+        ] {
+            assert!(parse_page_selectors(invalid).is_none(), "{invalid}");
+        }
+        // `auto` 按页名接受，但没有页名为 auto 的页。
+        let auto = parse_page_selectors("auto").unwrap();
+        assert!(!auto[0].matches(&key(None, true, false)));
     }
 
     #[test]
