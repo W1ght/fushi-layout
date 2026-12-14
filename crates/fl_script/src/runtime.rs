@@ -3745,6 +3745,18 @@ mod tests {
         }
     }
 
+    /// 产品宿主（词典弹窗、阅读器）按默认值构造会话：墙钟上限必须开着，恶意脚本才占不住宿主。
+    /// 只有对照快照（`fl-engine --scripts`）为了结果只由输入决定而显式关掉它。
+    #[test]
+    fn default_config_enforces_the_wall_clock() {
+        let config = ScriptConfig::default();
+        assert!(config.enforce_call_time_limit);
+        assert_eq!(config.call_time_limit, Duration::from_secs(2));
+        assert!(call_deadline(&config).is_some());
+        let session = ScriptSession::new(EMPTY_DOC, ScriptConfig::default()).unwrap();
+        assert_eq!(session.call_time_limit, Some(Duration::from_secs(2)));
+    }
+
     /// 让工作线程按 `how` 卡住；宿主在 100 + 200 ms 后放弃并丢弃它（工作线程不应答，
     /// 与机器快慢无关）。
     fn stall(sess: &mut ScriptSession, how: Stall) -> String {
