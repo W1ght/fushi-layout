@@ -654,20 +654,22 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
             } => stroke_round_rect(
                 canvas, dpr, *rect, *radii, *width, *color, *dash, *round_cap,
             ),
-            Command::Pop => match {
+            Command::Pop => {
                 layered.pop();
-                saves.pop().ok_or("图层栈下溢")?
-            } {
-                Saved::Save(count) => canvas.restore_to_count(count),
-                Saved::Shadow(shadows) => {
-                    let mut layer = layers.pop().ok_or("图层栈下溢")?;
-                    let parent = match layers.last_mut() {
-                        Some(layer) => layer.canvas(),
-                        None => surface.canvas(),
-                    };
-                    composite_shadow(parent, &mut layer, dims, dpr, shadows)?;
+                match saves.pop().ok_or("图层栈下溢")? {
+                    Saved::Save(count) => {
+                        canvas.restore_to_count(count);
+                    }
+                    Saved::Shadow(shadows) => {
+                        let mut layer = layers.pop().ok_or("图层栈下溢")?;
+                        let parent = match layers.last_mut() {
+                            Some(layer) => layer.canvas(),
+                            None => surface.canvas(),
+                        };
+                        composite_shadow(parent, &mut layer, dims, dpr, shadows)?;
+                    }
                 }
-            },
+            }
             Command::Box {
                 rect,
                 radii,
