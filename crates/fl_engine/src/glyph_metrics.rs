@@ -21,8 +21,8 @@
 //! GPOS 字距、锚点偏移由 HarfBuzz 按自身的 16.16 字号缩放，也与字体后端无关。
 //!
 //! 后端是线程内的环境设置。初值取环境变量 `FL_GLYPH_METRICS`（`directwrite` / `freetype`），
-//! 未设置时按编译目标选择（Linux 为 FreeType，其余为 DirectWrite；macOS 的 CoreText 未建模，
-//! 按 DirectWrite 近似，见 [`GlyphMetricsBackend::platform_default`]）；命令行 `--glyph-metrics`
+//! 未设置时按编译目标选择（Linux 与 Android 为 FreeType，其余为 DirectWrite；macOS / iOS 的 CoreText
+//! 未建模，按 DirectWrite 近似，见 [`GlyphMetricsBackend::platform_default`]）；命令行 `--glyph-metrics`
 //! 与 [`with_backend`] 可以再覆盖。排版本身单线程，测试线程之间互不影响。
 
 use std::cell::Cell;
@@ -40,10 +40,12 @@ pub enum GlyphMetricsBackend {
 impl GlyphMetricsBackend {
     /// 当前编译目标上 Chromium 使用的后端。
     ///
-    /// macOS 上的 Chromium 经 CoreText 取字形前进（`SkScalerContext_Mac`），本模块没有建模；
-    /// 这里归入 DirectWrite 的单精度线性缩放只是近似，与 macOS 参考端可能有亚像素差异。
+    /// Android 上的 Chromium / WebView 与 Linux 一样经 Skia 的 FreeType 后端取字形前进。
+    /// macOS / iOS 经 CoreText（`SkScalerContext_Mac`），本模块没有建模；这里归入 DirectWrite 的
+    /// 单精度线性缩放只是近似，与这两个平台的参考端可能有亚像素差异。
+    /// 嵌入方要对齐某个特定宿主时，应显式设置后端，不依赖编译目标。
     pub const fn platform_default() -> Self {
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "android")) {
             Self::FreeType
         } else {
             Self::DirectWrite
