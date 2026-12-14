@@ -821,7 +821,7 @@ export function loadJobs(opt) {
   }
   const cases = manifest
     .filter((id) => opt.only.length === 0 || opt.only.includes(id))
-    .sort();
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   /** @type {Array<{ id: string, hostKey: keyof typeof HOSTS, format: string }>} */
   const jobs = [];
   for (const id of cases) {

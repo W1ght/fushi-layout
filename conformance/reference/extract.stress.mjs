@@ -65,7 +65,7 @@ class StressCdp extends Cdp {
 export function differentFiles(baseline, current) {
   const oldNames = new Set(readdirSync(baseline));
   const newNames = new Set(readdirSync(current));
-  return [...new Set([...oldNames, ...newNames])].sort().filter((f) =>
+  return [...new Set([...oldNames, ...newNames])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).filter((f) =>
     !oldNames.has(f) || !newNames.has(f) ||
     !readFileSync(join(baseline, f)).equals(readFileSync(join(current, f))),
   );

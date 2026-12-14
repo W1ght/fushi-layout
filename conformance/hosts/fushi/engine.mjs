@@ -239,7 +239,10 @@ export async function runEngine(opt) {
     for (let i = 0; i < files.length;) {
       const groups = replay.get(files[i]);
       const batch = [files[i++]];
-      while (!groups && batch.length < 100 && i < files.length && !replay.has(files[i])) batch.push(files[i++]);
+      // 带行组的快照单独提取；其余快照每批最多 100 个。
+      if (!groups) {
+        while (batch.length < 100 && i < files.length && !replay.has(files[i])) batch.push(files[i++]);
+      }
       const r = spawnSync(
         process.execPath,
         [
