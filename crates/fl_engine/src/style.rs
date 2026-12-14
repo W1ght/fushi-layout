@@ -506,6 +506,9 @@ pub(crate) enum FloatSide {
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
     pub display: Display,
+    /// Blink `ComputedStyle::IsOriginalDisplayInlineType`：块化（绝对 / 固定定位）之前的
+    /// 外部显示类型为行内级。脱流盒的静态位置据此取行内位置还是下一行起点。
+    pub(crate) original_display_inline: bool,
     pub(crate) float: FloatSide,
     pub(crate) clear: FloatSide,
     pub(crate) flow_root: bool,
@@ -679,6 +682,7 @@ impl ComputedStyle {
     fn root_default(base_font_size: f64, base_line_height: LineHeight) -> Self {
         Self {
             display: Display::Block,
+            original_display_inline: false,
             float: FloatSide::None,
             clear: FloatSide::None,
             flow_root: false,
@@ -828,6 +832,7 @@ impl ComputedStyle {
     fn inherit_from(parent: &ComputedStyle) -> Self {
         Self {
             display: Display::Inline,
+            original_display_inline: true,
             float: FloatSide::None,
             clear: FloatSide::None,
             flow_root: false,
@@ -1761,6 +1766,10 @@ impl StyleEngine {
         style.background_color = style.background_paint.resolve(style.color);
         // CSS Display §2.7：绝对/固定定位会把行内外部显示类型块化。这里在级联
         // 结束后统一处理，伪元素和普通元素的 transform 判定才与实际定位盒一致。
+        style.original_display_inline = matches!(
+            style.display,
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::Ruby
+        );
         if style.position.out_of_flow() {
             style.display = match style.display {
                 Display::Inline | Display::InlineBlock => Display::Block,

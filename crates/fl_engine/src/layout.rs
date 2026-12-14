@@ -346,6 +346,13 @@ struct LayoutContext<'a> {
     size_intrinsic: BTreeMap<NodeId, (f64, f64)>,
     /// 当前水平行内格式化上下文收集时记下的折叠空白与空行内元素（见 [`CollapsedMark`]）。
     collapse_log: Option<Vec<CollapsedMark>>,
+    /// 行内格式化上下文里原为行内级的脱流盒的静态位置（Blink `PlaceOutOfFlowObjects`）：
+    /// 以行内某个项为锚点保存，之后的各种平移都作用在锚点上，由定位阶段读取。
+    oof_static: BTreeMap<NodeId, OofStatic>,
+    /// 当前块格式化上下文中已放置的浮动及其放置时的 `float_shift`（见 floats.rs）。
+    bfc_floats: Vec<(NodeId, f64)>,
+    /// 当前排版坐标系相对其所在块格式化上下文、尚待外边距折叠施加的竖直平移（预估）。
+    float_shift: f64,
     /// 正在收集横排 ruby 基文（`<rb>` 等）的嵌套层数。基文里的流内块（block-in-inline）按 Blink
     /// 的行为像原子行内盒一样参与基文行（下外边距边落在基线上、按宽度参与列宽与对齐）。
     ruby_base_depth: usize,
@@ -377,6 +384,8 @@ struct LayoutContext<'a> {
     /// 取走）。Blink 此时有不止一个布局机会：`text-wrap: balance` 不做二分平衡，打分断行的
     /// 惩罚参数取未收窄的默认行宽（`LineWidths::Default()`）。
     inline_float_band: Option<f64>,
+    /// 正在断行的行内格式化上下文被浮动逐行收窄的情况（断行期间设置）。
+    line_bands: Option<floats::LineBands>,
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     /// Blink 文本片段项：每个文本节点按片段顺序记录组成各项的字素簇矩形下标 `(簇, 第几个矩形)`。
     /// 只存下标，取用时再求并集，平移、分栏与变换对字素簇矩形的修改自动生效。
@@ -538,6 +547,26 @@ struct LineGeom {
     under_rt_baseline: Option<f64>,
 }
 
+/// 行内格式化上下文里脱流盒的静态位置锚点。
+#[derive(Debug, Clone, Copy)]
+enum OofAnchor {
+    /// 没有行内项可锚定（整个行内内容被折叠）：`dx` / `dy` 为绝对坐标，随祖先子树平移。
+    Abs,
+    /// 文本节点第 `cluster` 个字素簇的第 `rect` 个矩形。
+    Cluster(NodeId, usize, usize),
+    /// 原子行内盒的边框盒。
+    Box(NodeId),
+}
+
+/// 原为行内级的脱流盒的静态位置：锚点左上角加 `(dx, dy)`；`rtl` 时为盒的右缘。
+#[derive(Debug, Clone, Copy)]
+struct OofStatic {
+    anchor: OofAnchor,
+    dx: f64,
+    dy: f64,
+    rtl: bool,
+}
+
 /// 行内收集时没有生成行内项、但 Blink `getClientRects()` 仍给出零宽矩形的对象：
 /// 被折叠的空白字素簇（所在文本节点另有可见字符时）与不含可见内容的行内元素。
 /// 二者都落在其逻辑位置的光标处（前一个可见项的行内末端；没有时取下一个可见项的起点）。
@@ -550,6 +579,16 @@ enum CollapsedMark {
         after_item: Option<usize>,
     },
     EmptyInline {
+        elem: NodeId,
+        after_item: Option<usize>,
+    },
+    /// 原为行内级的脱流盒在行内项序列中的位置（Blink 的 `kOutOfFlowPositioned` 不透明项）。
+    OutOfFlow {
+        elem: NodeId,
+        after_item: Option<usize>,
+    },
+    /// 行内内容中的浮动（Blink 的 `kFloating` 不透明项），在它所在的行放置。
+    Float {
         elem: NodeId,
         after_item: Option<usize>,
     },
@@ -750,6 +789,9 @@ fn layout_scene_pass(
         grid_area_heights: BTreeMap::new(),
         grid_oof_areas: BTreeMap::new(),
         collapse_log: None,
+        oof_static: BTreeMap::new(),
+        bfc_floats: Vec::new(),
+        float_shift: 0.0,
         ruby_base_depth: 0,
         cluster_caret_end: BTreeMap::new(),
         horizontal_annotation_space: 0.0,
@@ -760,6 +802,7 @@ fn layout_scene_pass(
         vertical_baselines: BTreeMap::new(),
         anonymous_after_sibling: false,
         inline_float_band: None,
+        line_bands: None,
         text_clusters: BTreeMap::new(),
         text_items: BTreeMap::new(),
         split_lines: BTreeMap::new(),
@@ -1122,6 +1165,51 @@ impl<'a> LayoutContext<'a> {
             } else {
                 out.push(c);
             }
+        }
+        out
+    }
+
+    /// 把与行内内容相邻的脱流兄弟放回到行内序列中（Blink `GetInlineRun`：紧挨行内内容的
+    /// 浮动与定位对象归入同一匿名块），供行内收集记下它们的静态位置。
+    fn with_adjacent_oof(&self, children: &[NodeId]) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::with_capacity(children.len());
+        let siblings_oof = |id: NodeId, forward: bool| -> Vec<NodeId> {
+            let Some(parent) = self.dom.node(id).parent else {
+                return Vec::new();
+            };
+            let sibs = &self.dom.node(parent).children;
+            let Some(at) = sibs.iter().position(|&c| c == id) else {
+                return Vec::new();
+            };
+            let mut found: Vec<NodeId> = Vec::new();
+            if forward {
+                for &c in &sibs[at + 1..] {
+                    if !self.is_out_of_flow(c) {
+                        break;
+                    }
+                    found.push(c);
+                }
+            } else {
+                for &c in sibs[..at].iter().rev() {
+                    if !self.is_out_of_flow(c) {
+                        break;
+                    }
+                    found.push(c);
+                }
+                found.reverse();
+            }
+            found
+        };
+        for &c in children {
+            for o in siblings_oof(c, false) {
+                if !out.contains(&o) {
+                    out.push(o);
+                }
+            }
+            out.push(c);
+        }
+        if let Some(&last) = children.last() {
+            out.extend(siblings_oof(last, true));
         }
         out
     }
@@ -1583,8 +1671,26 @@ impl<'a> LayoutContext<'a> {
         is_bfc_root: bool,
     ) -> BlockResult {
         if !is_bfc_root {
-            return self.layout_block_box(id, avail_x, avail_y, containing_width, false);
+            // 建立独立格式化上下文的流内块（flow-root、滚动容器等）不受外部浮动影响，
+            // 内部浮动也不外泄。
+            let independent = self.style(id).flow_root || self.establishes_independent_fc(id);
+            let saved = independent.then(|| {
+                (
+                    std::mem::take(&mut self.bfc_floats),
+                    std::mem::take(&mut self.float_shift),
+                )
+            });
+            let result = self.layout_block_box(id, avail_x, avail_y, containing_width, false);
+            if let Some((floats, shift)) = saved {
+                self.bfc_floats = floats;
+                self.float_shift = shift;
+            }
+            return result;
         }
+        let saved_floats = (
+            std::mem::take(&mut self.bfc_floats),
+            std::mem::take(&mut self.float_shift),
+        );
         // 独立格式化上下文（浮动、弹性项目、原子行内盒等）内部的注解空白自成一体，
         // 排完后恢复外层兄弟之间正在传递的值。
         let saved_annot = (
@@ -1596,6 +1702,7 @@ impl<'a> LayoutContext<'a> {
             self.horizontal_annotation_space,
             self.horizontal_annotation_end,
         ) = saved_annot;
+        (self.bfc_floats, self.float_shift) = saved_floats;
         result
     }
 
@@ -1746,11 +1853,16 @@ impl<'a> LayoutContext<'a> {
             use crate::style::Overflow;
             matches!(v, Overflow::Auto | Overflow::Hidden | Overflow::Scroll)
         });
-        let has_top_barrier = is_bfc_root || multicol || scroll_container || !no_top_edge;
+        // 建立独立块格式化上下文（`display: flow-root`、layout / paint 包含等，见
+        // `finish_overflow_extras`）的盒与子盒之间不折叠外边距（Blink `IsNewFormattingContext`）。
+        let flow_root = style.flow_root;
+        let has_top_barrier =
+            is_bfc_root || multicol || scroll_container || flow_root || !no_top_edge;
         // 末子元素下外边距只在本盒 `height: auto`（且无 min-height 撑高）时与本盒下外边距折叠。
         let has_bottom_barrier = is_bfc_root
             || multicol
             || scroll_container
+            || flow_root
             || !no_bottom_edge
             || explicit_height.is_some()
             || has_min_h;
@@ -1823,6 +1935,11 @@ impl<'a> LayoutContext<'a> {
                 let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
                 let content_y = box_y + bt + pt;
                 let marker_w = self.inside_marker_width(id);
+                // 父盒预估的平移以本盒上外边距之前的位置为准，这里的行已含上外边距。
+                let saved_shift = self.float_shift;
+                if !is_bfc_root {
+                    self.float_shift -= mt;
+                }
                 let r = self.layout_inline_children_with_marker(
                     id,
                     &children,
@@ -1831,6 +1948,7 @@ impl<'a> LayoutContext<'a> {
                     content_width,
                     marker_w,
                 );
+                self.float_shift = saved_shift;
                 FlowResult {
                     box_y,
                     content_height: r.height,
@@ -2238,6 +2356,48 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 把子节点切分成流内条目：块级子元素各占一条，其余相邻内容合成匿名块盒。
+    /// 横排浮动元素（可并入相邻行内内容的匿名块）。
+    fn is_inline_float(&self, id: NodeId) -> bool {
+        matches!(self.dom.node(id).kind, NodeKind::Element { .. }) && {
+            let s = self.style(id);
+            s.float != FloatSide::None
+                && !matches!(s.display, Display::None | Display::Contents)
+                && s.writing_mode == WritingMode::HorizontalTb
+        }
+    }
+
+    /// 排版用的流内条目：在 [`Self::flow_entries`] 的基础上，与真正的行内内容相邻的浮动
+    /// 并入同一匿名块（Blink `GetInlineRun`：连续的行内、浮动与定位对象只要含有行内对象
+    /// 就整体包进匿名块），在行内格式化上下文中按所在行放置。
+    fn flow_entries_with_inline_floats(&self, children: &[NodeId]) -> Vec<FlowEntry> {
+        let mut entries: Vec<FlowEntry> = Vec::new();
+        let mut segment: Vec<NodeId> = Vec::new();
+        let flush = |segment: &mut Vec<NodeId>, entries: &mut Vec<FlowEntry>| {
+            if segment.is_empty() {
+                return;
+            }
+            let has_inline = segment
+                .iter()
+                .any(|&n| !self.is_inline_float(n) && self.participates_in_flow(n));
+            if has_inline {
+                entries.push(FlowEntry::Anonymous(std::mem::take(segment)));
+            } else {
+                entries.extend(self.flow_entries(segment));
+                segment.clear();
+            }
+        };
+        for &c in children {
+            if self.is_inline_float(c) || !self.is_block_level(c) {
+                segment.push(c);
+            } else {
+                flush(&mut segment, &mut entries);
+                entries.push(FlowEntry::Block(c));
+            }
+        }
+        flush(&mut segment, &mut entries);
+        entries
+    }
+
     fn flow_entries(&self, children: &[NodeId]) -> Vec<FlowEntry> {
         let mut entries: Vec<FlowEntry> = Vec::new();
         let mut run: Vec<NodeId> = Vec::new();
@@ -2284,14 +2444,18 @@ impl<'a> LayoutContext<'a> {
         let mut last_baseline_rel: Option<f64> = None;
         let mut placed_nodes: Vec<NodeId> = Vec::new();
 
-        let mut floats = floats::Floats::default();
-        let mut entries = self.flow_entries(children);
+        let float_origin = (content_x, temp_origin_y);
+        let mut floats: floats::Floats;
+        let mut entries = self.flow_entries_with_inline_floats(children);
         let mut pending_marker = self.inside_marker_width(container_id);
         if pending_marker.is_some() && !matches!(entries.first(), Some(FlowEntry::Anonymous(_))) {
             entries.insert(0, FlowEntry::Anonymous(Vec::new()));
         }
 
         for entry in entries {
+            // 子盒（及其后代）可能放置了浮动：按实时几何重新取得排除区域。
+            floats = self.bfc_exclusions(float_origin);
+            let floats_before = self.bfc_floats.len();
             let (mut child_x, mut child_width) = (content_x, content_width);
             if let FlowEntry::Block(child) = entry {
                 let style = self.style(child);
@@ -2382,6 +2546,14 @@ impl<'a> LayoutContext<'a> {
             let anonymous = matches!(entry, FlowEntry::Anonymous(_));
             self.anonymous_after_sibling = anonymous && !leading;
             let start_guess = temp_origin_y + cursor;
+            // 子盒在 `start_guess` 处排版，之后按折叠后的外边距平移：预估这段平移，供子盒内
+            // 与浮动比较位置（Blink 先求 BFC 块偏移再排版）。
+            let saved_shift = self.float_shift;
+            self.float_shift += if leading && !has_top_barrier {
+                0.
+            } else {
+                strut.joined(MarginStrut::from_margin(child_mt)).value()
+            };
             let (res, actual_top, nodes) = match entry {
                 FlowEntry::Block(child) => {
                     let r = self.layout_block(child, child_x, start_guess, child_width, false);
@@ -2390,22 +2562,19 @@ impl<'a> LayoutContext<'a> {
                 }
                 FlowEntry::Anonymous(nodes) => {
                     let marker = pending_marker.take();
-                    let (_, left, right) = floats.band(cursor + strut.value(), content_width, 0.);
-                    self.inline_float_band =
-                        (left > 0. || right < content_width).then_some(content_width);
+                    // 浮动对各行的收窄由行内排版逐行处理。
                     let r = self.layout_anonymous_block_with_marker(
                         container_id,
                         &nodes,
-                        content_x + left,
+                        content_x,
                         start_guess,
-                        (right - left).max(0.),
+                        content_width,
                         marker,
                     );
-                    // 没有走到行内排版（例如只剩折叠空白）时也不能留给后续的行内内容。
-                    self.inline_float_band = None;
                     (r, start_guess, nodes)
                 }
             };
+            self.float_shift = saved_shift;
 
             // 独立格式化上下文内部的行不向外留下注解空白。空块同样隔断；只含可折叠空白、
             // 不产生行盒的匿名块并不存在，前一兄弟的空白越过它继续传递。
@@ -2446,8 +2615,14 @@ impl<'a> LayoutContext<'a> {
             if dy.abs() > 1e-9 {
                 self.shift_nodes_y(&nodes, dy);
             }
+            // 子盒内放置的浮动随子盒平移到位，此后与本容器处于同一坐标系。
+            let shift = self.float_shift;
+            for f in &mut self.bfc_floats[floats_before..] {
+                f.1 = shift;
+            }
             placed_nodes.extend(nodes);
         }
+        floats = self.bfc_exclusions(float_origin);
 
         // 末子的下外边距被本盒结束侧内边距挡在盒内时，同样是后继可借用的空白。
         if has_bottom_barrier && !leading {
@@ -2827,8 +3002,13 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// CSS Flexbox §9.7：解析可伸缩长度（冻结迭代 + 最小 / 最大尺寸违例修正）。返回各项目内容区主尺寸。
+    /// 按 Blink `LineFlexer`：每轮重算未冻结项目的伸缩系数和与剩余空间（不做减法累计），
+    /// 各项目记下「自身系数 / 截至自身的系数和」；分配时从最后一个项目倒序，每个项目取
+    /// 当前剩余空间乘该比例（取整到 LayoutUnit）后从剩余空间扣除，首个项目拿走余数，
+    /// 舍入误差不会累积到行尾。
     fn resolve_flexible_lengths(items: &mut [FlexItem], inner_main: f64, gaps: f64) {
         let outer = |it: &FlexItem, size: f64| size + it.main_mbp;
+        let round_lu = |v: f64| (v * 64.).round() / 64.;
         let used: f64 = items
             .iter()
             .map(|it| outer(it, it.hypothetical))
@@ -2836,100 +3016,93 @@ impl<'a> LayoutContext<'a> {
             + gaps;
         let growing = used < inner_main;
         for it in items.iter_mut() {
-            it.frozen = false;
             it.target = it.hypothetical;
+            it.violation = 0.0;
             let factor = if growing { it.grow } else { it.shrink };
-            if factor == 0.0
+            it.frozen = factor == 0.0
                 || (growing && it.base > it.hypothetical)
-                || (!growing && it.base < it.hypothetical)
-            {
-                it.frozen = true;
-            }
+                || (!growing && it.base < it.hypothetical);
         }
-        let initial_free: f64 = inner_main
-            - gaps
-            - items
-                .iter()
-                .map(|it| {
-                    if it.frozen {
-                        outer(it, it.target)
-                    } else {
-                        outer(it, it.base)
-                    }
-                })
-                .sum::<f64>();
+        // `FreezeItems`：返回 (剩余空间, 系数和)，并写入各未冻结项目的分配比例。
+        let recompute = |items: &mut [FlexItem], fractions: &mut Vec<f64>| -> (f64, f64) {
+            let mut total_factor = 0.0_f64;
+            let mut total_weighted = 0.0_f64;
+            let mut free = inner_main - gaps;
+            fractions.clear();
+            for it in items.iter_mut() {
+                if it.frozen {
+                    free -= outer(it, it.target);
+                    fractions.push(0.0);
+                    continue;
+                }
+                it.target = it.hypothetical;
+                let factor = if growing { it.grow } else { it.shrink };
+                total_factor += factor;
+                let fraction = if growing {
+                    factor / total_factor
+                } else {
+                    let weighted = factor * it.base;
+                    total_weighted += weighted;
+                    weighted / total_weighted
+                };
+                fractions.push(fraction);
+                free -= outer(it, it.base);
+            }
+            (free, total_factor)
+        };
+        let mut fractions: Vec<f64> = Vec::with_capacity(items.len());
+        let (initial_free, _) = recompute(items, &mut fractions);
         for _ in 0..(items.len() + 1) {
-            if items.iter().all(|it| it.frozen) {
+            let (mut free, total_factor) = recompute(items, &mut fractions);
+            if total_factor > 0.0 && total_factor < 1.0 {
+                // LayoutUnit(double) 向零截断。
+                let fractional = (initial_free * total_factor * 64.).trunc() / 64.;
+                if fractional.abs() < free.abs() {
+                    free = fractional;
+                }
+            }
+            if (growing && free <= 0.0) || (!growing && free >= 0.0) {
                 break;
             }
-            let mut remaining: f64 = inner_main
-                - gaps
-                - items
-                    .iter()
-                    .map(|it| {
-                        if it.frozen {
-                            outer(it, it.target)
-                        } else {
-                            outer(it, it.base)
-                        }
-                    })
-                    .sum::<f64>();
-            let sum_factors: f64 = items
-                .iter()
-                .filter(|it| !it.frozen)
-                .map(|it| if growing { it.grow } else { it.shrink })
-                .sum();
-            if sum_factors < 1.0 {
-                let scaled = initial_free * sum_factors;
-                if scaled.abs() < remaining.abs() {
-                    remaining = scaled;
+            let mut total_violation = 0.0_f64;
+            for (it, &fraction) in items.iter_mut().zip(fractions.iter()).rev() {
+                if it.frozen {
+                    continue;
                 }
-            }
-            if growing {
-                for it in items.iter_mut().filter(|it| !it.frozen) {
-                    it.target = if sum_factors > 0.0 {
-                        it.base + remaining * it.grow / sum_factors
+                let extra = if fraction == 1.0 {
+                    free
+                } else {
+                    let e = free * fraction;
+                    if e.is_finite() {
+                        round_lu(e)
                     } else {
-                        it.base
-                    };
-                }
-            } else {
-                let sum_scaled: f64 = items
-                    .iter()
-                    .filter(|it| !it.frozen)
-                    .map(|it| it.shrink * it.base)
-                    .sum();
-                for it in items.iter_mut().filter(|it| !it.frozen) {
-                    it.target = if sum_scaled > 0.0 {
-                        it.base - remaining.abs() * (it.shrink * it.base) / sum_scaled
-                    } else {
-                        it.base
-                    };
-                }
-            }
-            // 最小 / 最大尺寸违例：钳到 [min_main, max_main]，按总违例方向冻结。
-            let mut total_violation: f64 = 0.0;
-            for it in items.iter_mut().filter(|it| !it.frozen) {
+                        0.0
+                    }
+                };
+                free -= extra;
+                let size = it.base + extra;
                 let upper = it.max_main.max(it.min_main);
-                // 弹性长度在冻结前就转成 LayoutUnit。否则盒矩形取整而后代仍按
-                // 未取整的主轴偏移平移，缩放后会落入相邻的字形缓存相位。
-                it.target = snap_layout_unit(it.target);
-                let clamped = it.target.clamp(it.min_main, upper).max(0.0);
-                it.violation = clamped - it.target;
-                total_violation += it.violation;
+                let clamped = size.clamp(it.min_main, upper).max(0.0);
                 it.target = clamped;
+                it.violation = clamped - size;
+                total_violation += it.violation;
             }
             if total_violation.abs() < 1e-9 {
-                items.iter_mut().for_each(|it| it.frozen = true);
-            } else {
-                for it in items.iter_mut().filter(|it| !it.frozen) {
-                    if (total_violation > 0.0 && it.violation > 0.0)
-                        || (total_violation < 0.0 && it.violation < 0.0)
-                    {
-                        it.frozen = true;
-                    }
+                break;
+            }
+            for it in items.iter_mut().filter(|it| !it.frozen) {
+                if (total_violation > 0.0 && it.violation > 0.0)
+                    || (total_violation < 0.0 && it.violation < 0.0)
+                {
+                    it.frozen = true;
                 }
             }
+        }
+        for it in items.iter_mut() {
+            // 弹性长度在冻结前就转成 LayoutUnit。否则盒矩形取整而后代仍按
+            // 未取整的主轴偏移平移，缩放后会落入相邻的字形缓存相位。
+            it.target = snap_layout_unit(it.target);
+            it.frozen = true;
         }
     }
 
@@ -4535,6 +4708,11 @@ impl<'a> LayoutContext<'a> {
             if let Some(rect) = self.box_rects.get_mut(&root) {
                 rect.x = snap_layout_unit(rect.x + dx);
             }
+            if let Some(p) = self.oof_static.get_mut(&root) {
+                if matches!(p.anchor, OofAnchor::Abs) {
+                    p.dx += dx;
+                }
+            }
         }
         let children = self.dom.node(root).children.clone();
         for c in children {
@@ -4570,6 +4748,11 @@ impl<'a> LayoutContext<'a> {
             }
             if let Some(rect) = self.box_rects.get_mut(&root) {
                 rect.y = snap_layout_unit(rect.y + dy);
+            }
+            if let Some(p) = self.oof_static.get_mut(&root) {
+                if matches!(p.anchor, OofAnchor::Abs) {
+                    p.dy += dy;
+                }
             }
         }
         let children = self.dom.node(root).children.clone();
@@ -4645,9 +4828,10 @@ impl<'a> LayoutContext<'a> {
         }
 
         let saved_log = self.collapse_log.replace(Vec::new());
+        let children_with_oof = self.with_adjacent_oof(children);
         self.collect_inline_children(
             container_id,
-            children,
+            &children_with_oof,
             false,
             &mut items,
             &mut logical_buf,
@@ -4675,18 +4859,45 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
+        let float_line_tops = self
+            .place_inline_floats(
+                container_id,
+                &items,
+                &logical_buf,
+                &collapsed,
+                (origin_x, origin_y),
+                max_width,
+            )
+            .unwrap_or_default();
         if items.is_empty() {
             // 空白折叠使匿名行完全消失，空行内片段仍保留其流内位置。
+            let rtl = container_style.direction == Direction::Rtl;
             for mark in &collapsed {
-                if let CollapsedMark::EmptyInline { elem, .. } = mark {
-                    self.box_rects.insert(
-                        *elem,
-                        Rect {
-                            x: origin_x,
-                            y: origin_y,
-                            ..zero_rect()
-                        },
-                    );
+                match *mark {
+                    CollapsedMark::EmptyInline { elem, .. } => {
+                        self.box_rects.insert(
+                            elem,
+                            Rect {
+                                x: origin_x,
+                                y: origin_y,
+                                ..zero_rect()
+                            },
+                        );
+                    }
+                    // 没有行盒时静态位置在内容区的行首。
+                    CollapsedMark::OutOfFlow { elem, .. } => {
+                        let x = if rtl { origin_x + max_width } else { origin_x };
+                        self.oof_static.insert(
+                            elem,
+                            OofStatic {
+                                anchor: OofAnchor::Abs,
+                                dx: x,
+                                dy: origin_y,
+                                rtl,
+                            },
+                        );
+                    }
+                    CollapsedMark::Space { .. } | CollapsedMark::Float { .. } => {}
                 }
             }
             return InlineResult {
@@ -4698,6 +4909,18 @@ impl<'a> LayoutContext<'a> {
         }
 
         self.measure_atomics(&items, max_width);
+        // 同一块格式化上下文中的浮动逐行收窄行盒。
+        let bands = {
+            let floats = self.bfc_exclusions((origin_x, origin_y));
+            floats.reaches_below(0.).then(|| floats::LineBands {
+                floats,
+                width: max_width,
+                line_height: self.resolve_line_height(&container_style),
+                line_tops: float_line_tops,
+            })
+        };
+        let float_band = float_band.or(bands.as_ref().map(|b| b.width));
+        let saved_bands = std::mem::replace(&mut self.line_bands, bands.clone());
         let lines = self.wrap_inline_lines(
             container_id,
             &mut items,
@@ -4707,6 +4930,7 @@ impl<'a> LayoutContext<'a> {
             &mut collapsed,
             float_band,
         );
+        self.line_bands = saved_bands;
 
         // 1. 逐行求行盒高度与基线。
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
@@ -4797,6 +5021,17 @@ impl<'a> LayoutContext<'a> {
                     }
                     _ => &container_style,
                 };
+            // 浮动按行盒的实际块轴范围收窄本行。
+            let (origin_x, max_width) = match &bands {
+                Some(b) => {
+                    let g = &geoms[line_idx];
+                    let (l, r) = b
+                        .floats
+                        .line_band(g.top - origin_y, g.bottom - g.top, b.width);
+                    (origin_x + l, (r - l).max(0.))
+                }
+                None => (origin_x, max_width),
+            };
             let content_left = origin_x;
             let content_right = origin_x + max_width;
             let indent = line_indent(container_style, max_width, line_idx == 0);
@@ -4950,6 +5185,7 @@ impl<'a> LayoutContext<'a> {
             }
         }
         self.emit_collapsed_marks(&items, &collapsed, &lines, container_style.direction);
+        self.place_inline_oof_marks(&items, &collapsed, &lines, &geoms, &container_style);
 
         InlineResult {
             height: y - origin_y,
@@ -5062,6 +5298,287 @@ impl<'a> LayoutContext<'a> {
         })
     }
 
+    /// Blink `InlineLayoutAlgorithm::PlaceOutOfFlowObjects`：原为行内级的脱流盒以它在行内的
+    /// 位置为静态位置——行内轴取它在重排后的行中的落点，块轴取所在行盒的顶边。行内项里的
+    /// 不透明项没有文字，双向级别取其后字符所在的段（行尾时取前一字符）；所在段为 RTL 时
+    /// 静态位置是盒的右缘（`LogicalStaticPosition` 的行内起始边随该段方向）。
+    /// Blink `LineBreaker::HandleFloat`：行内内容中的浮动在遇到它的那一行处理——放得下
+    /// （本行已用宽度加浮动外边距盒宽度不超过该行的可用宽度）就放在该行的块轴起点，
+    /// 否则放到该行之后。先不计这些浮动试断行，求出各行的块轴范围与浮动所在行（浮动前
+    /// 一个行内项所在的行）；之后的正式断行与逐行收窄把放好的浮动计入。
+    fn place_inline_floats(
+        &mut self,
+        container_id: NodeId,
+        items: &[InlineItem],
+        logical_buf: &str,
+        collapsed: &[CollapsedMark],
+        origin: (f64, f64),
+        max_width: f64,
+    ) -> Option<Vec<(f64, f64)>> {
+        let marks: Vec<(NodeId, Option<usize>)> = collapsed
+            .iter()
+            .filter_map(|m| match *m {
+                CollapsedMark::Float { elem, after_item } => Some((elem, after_item)),
+                _ => None,
+            })
+            .collect();
+        if marks.is_empty() {
+            return None;
+        }
+        let style = self.style(container_id).clone();
+        let line_height = self.resolve_line_height(&style);
+        let mut lines = Vec::new();
+        let mut extents: Vec<(f64, f64)> = Vec::new();
+        if !items.is_empty() {
+            // 试排的原子盒会写入显示项；正式排版会再排一次，这里写入的须撤回。
+            let saved_dl_len = self.display_items.len();
+            self.measure_atomics(items, max_width);
+            let floats = self.bfc_exclusions(origin);
+            let bands = floats.reaches_below(0.).then(|| floats::LineBands {
+                floats,
+                width: max_width,
+                line_height,
+                line_tops: Vec::new(),
+            });
+            let saved = std::mem::replace(&mut self.line_bands, bands);
+            let mut trial = items.to_vec();
+            let mut trial_marks = collapsed.to_vec();
+            lines = self.wrap_inline_lines(
+                container_id,
+                &mut trial,
+                logical_buf,
+                max_width,
+                false,
+                &mut trial_marks,
+                None,
+            );
+            self.line_bands = saved;
+            let mut y = 0.;
+            for line in &lines {
+                let end = trim_trailing_spaces(&trial, line.range.start, line.range.end);
+                let merged = rejoin_cluster_fragments(&trial[line.range.start..end]);
+                let ext =
+                    self.line_extent(merged.as_ref(), container_id, &style, line.hyphen_owner);
+                let h = ext.ascent + ext.descent;
+                extents.push((y, h));
+                y += h;
+            }
+            self.tracks.rollback(saved_dl_len);
+            self.display_items.truncate(saved_dl_len);
+            // 试断行可能拆分 ruby 柱，行范围改回原行内项的下标不再可靠；这时只按行序估计。
+            if trial.len() != items.len() {
+                lines.clear();
+            }
+        }
+        for (elem, after_item) in marks {
+            let prev = after_item.map(|a| a.min(items.len().saturating_sub(1)));
+            let line_idx = prev
+                .and_then(|p| lines.iter().position(|l: &LineInfo| p < l.range.end))
+                .unwrap_or(0);
+            let (top, height) = extents.get(line_idx).copied().unwrap_or((0., 0.));
+            let s = self.style(elem).clone();
+            let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
+            let outer_min = s.margin[1]
+                + s.margin[3]
+                + match self.resolve_length_raw(s.width, Some(max_width)) {
+                    Some(v) => Self::to_content_size(v, hp, s.box_sizing) + hp,
+                    None => {
+                        let (min, max) = self.intrinsic_widths(elem);
+                        (max_width - s.margin[1] - s.margin[3] - hp)
+                            .max(min)
+                            .min(max)
+                            + hp
+                    }
+                };
+            // 本行在浮动之前已放置的内容宽度（不计行尾可折叠空白）。
+            let used = match (prev, lines.get(line_idx)) {
+                (Some(p), Some(line)) if p >= line.range.start => {
+                    let end = trim_trailing_spaces(items, line.range.start, p + 1);
+                    self.measure_line_inline_size_at(
+                        &items[line.range.start..end],
+                        false,
+                        ParagraphContext::around(items, line.range.start, end),
+                        line.trim_start,
+                    )
+                }
+                _ => 0.,
+            };
+            let mut floats = self.bfc_exclusions(origin);
+            let (l, r) = floats.line_band(top, height, max_width);
+            let fits = used + outer_min <= (r - l) + 1. / 64.;
+            let at = if fits || lines.is_empty() {
+                top
+            } else {
+                top + height
+            };
+            self.place_float(elem, &mut floats, origin, max_width, at);
+        }
+        Some(extents)
+    }
+
+    /// 行内项 `idx` 在所在行中按 UAX #9 解析出的双向段方向（找不到所在行时取段落方向）。
+    fn item_run_rtl(items: &[InlineItem], lines: &[LineInfo], idx: usize, base: Direction) -> bool {
+        let Some(line) = lines.iter().find(|l| l.range.contains(&idx)) else {
+            return base == Direction::Rtl;
+        };
+        let mut text = String::new();
+        let mut pos = 0;
+        for (i, it) in items[line.range.clone()].iter().enumerate() {
+            if line.range.start + i == idx {
+                pos = text.len();
+            }
+            text.push_str(&it.shaped_text);
+        }
+        bidi_visual_runs(&text, base)
+            .iter()
+            .find(|r| r.byte_start <= pos && pos < r.byte_end)
+            .map_or(base == Direction::Rtl, |r| r.rtl)
+    }
+
+    fn place_inline_oof_marks(
+        &mut self,
+        items: &[InlineItem],
+        marks: &[CollapsedMark],
+        lines: &[LineInfo],
+        geoms: &[LineGeom],
+        container_style: &ComputedStyle,
+    ) {
+        for mark in marks {
+            let CollapsedMark::OutOfFlow { elem, after_item } = *mark else {
+                continue;
+            };
+            let after_item = after_item.map(|i| i.min(items.len().saturating_sub(1)));
+            // 所在行：前一项所在的行；没有前一项时为首行。
+            let line_idx = after_item
+                .and_then(|i| lines.iter().position(|l| l.range.contains(&i)))
+                .unwrap_or(0);
+            let (Some(line), Some(geom)) = (lines.get(line_idx), geoms.get(line_idx)) else {
+                continue;
+            };
+            // 不透明项取其后字符的级别；位于行尾时取前一字符。
+            let next = after_item.map_or(line.range.start, |a| a + 1);
+            let probe = if line.range.contains(&next) {
+                next
+            } else {
+                after_item.unwrap_or(line.range.start)
+            };
+            let rtl = Self::item_run_rtl(items, lines, probe, container_style.direction);
+            let prev = after_item.filter(|&a| line.range.contains(&a));
+            let Some(x) = self.oof_inline_position(items, line, prev, rtl) else {
+                continue;
+            };
+            // 锚定在本行第一个有几何的项上。
+            let anchor = items[line.range.clone()]
+                .iter()
+                .find_map(|it| match it.payload {
+                    InlinePayload::Text {
+                        text_node_id,
+                        cluster_idx,
+                        ..
+                    } => {
+                        let rects = self
+                            .text_clusters
+                            .get(&text_node_id)?
+                            .rects
+                            .get(cluster_idx)?;
+                        let r = *rects.last()?;
+                        Some((
+                            OofAnchor::Cluster(text_node_id, cluster_idx, rects.len() - 1),
+                            r,
+                        ))
+                    }
+                    InlinePayload::Atomic { elem_id } => {
+                        Some((OofAnchor::Box(elem_id), *self.box_rects.get(&elem_id)?))
+                    }
+                    _ => None,
+                });
+            let (anchor, at) = anchor.unwrap_or((OofAnchor::Abs, zero_rect()));
+            self.oof_static.insert(
+                elem,
+                OofStatic {
+                    anchor,
+                    dx: x - at.x,
+                    dy: geom.top - at.y,
+                    rtl,
+                },
+            );
+        }
+    }
+
+    /// 定位阶段读取脱流盒的静态位置 `(x, y, rtl)`（见 [`OofStatic`]）。
+    pub(super) fn oof_static_point(&self, id: NodeId) -> Option<(f64, f64, bool)> {
+        let p = self.oof_static.get(&id)?;
+        let (ax, ay) = match p.anchor {
+            OofAnchor::Abs => (0., 0.),
+            OofAnchor::Cluster(node, c, i) => {
+                let r = self.text_clusters.get(&node)?.rects.get(c)?.get(i)?;
+                (r.x, r.y)
+            }
+            OofAnchor::Box(elem) => {
+                let r = self.box_rects.get(&elem)?;
+                (r.x, r.y)
+            }
+        };
+        Some((ax + p.dx, ay + p.dy, p.rtl))
+    }
+
+    /// 脱流盒在行内的落点：紧接前一项的行内末端（`rtl` 段为前一项的左缘），
+    /// 没有前一项时取本行首项的行内起点。原子行内盒计入外边距。
+    fn oof_inline_position(
+        &self,
+        items: &[InlineItem],
+        line: &LineInfo,
+        prev: Option<usize>,
+        rtl: bool,
+    ) -> Option<f64> {
+        let geometry = |it: &InlineItem| -> Option<(Rect, f64, f64, Option<f64>)> {
+            match it.payload {
+                InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } => {
+                    let r = *self
+                        .text_clusters
+                        .get(&text_node_id)?
+                        .rects
+                        .get(cluster_idx)?
+                        .last()?;
+                    let end = self
+                        .cluster_caret_end
+                        .get(&(text_node_id, cluster_idx))
+                        .copied();
+                    Some((r, 0., 0., end))
+                }
+                InlinePayload::Atomic { elem_id } => {
+                    let r = *self.box_rects.get(&elem_id)?;
+                    let [_, mr, _, ml] = self.style(elem_id).margin;
+                    Some((r, ml, mr, None))
+                }
+                _ => None,
+            }
+        };
+        if let Some(p) = prev {
+            for it in items[line.range.start..=p].iter().rev() {
+                if let Some((r, ml, mr, end)) = geometry(it) {
+                    return Some(if rtl {
+                        r.x - ml
+                    } else {
+                        // 光标落在未取整的字前进末端（LayoutUnit 向下截断）。
+                        end.map_or(r.x + r.width + mr, floor_layout_unit)
+                    });
+                }
+            }
+        }
+        let from = prev.map_or(line.range.start, |p| p + 1);
+        items[from.min(line.range.end)..line.range.end]
+            .iter()
+            .find_map(|it| {
+                let (r, ml, mr, _) = geometry(it)?;
+                Some(if rtl { r.x + r.width + mr } else { r.x - ml })
+            })
+    }
+
     /// 为 [`CollapsedMark`] 产出零宽矩形（Blink：折叠空白映射到相邻光标位置；整个文本节点都被折叠时没有矩形）。
     fn emit_collapsed_marks(
         &mut self,
@@ -5116,11 +5633,13 @@ impl<'a> LayoutContext<'a> {
                     // 不可使用前一个整形段未经舍入的末端，尤其是不同字号的行内兄弟。
                     let leading = after_item.filter(|&i| {
                         matches!(items.get(i).map(|item| &item.payload),Some(InlinePayload::Text{text_node_id,..}) if *text_node_id!=text_node)
-                    }).and_then(|i|items.get(i+1)).and_then(|it|{
+                    }).and_then(|i|Some((i+1,items.get(i+1)?))).and_then(|(next,it)|{
                         let InlinePayload::Text{text_node_id,cluster_idx:first,..}=it.payload else{return None};
                         if text_node_id!=text_node || first<=cluster_idx{return None;}
                         let r=self.text_clusters.get(&text_node)?.rects.get(first)?.first()?;
-                        Some((if direction==Direction::Rtl {r.x+r.width}else{r.x},r.y))
+                        // 光标的行内起点随该簇所在双向段的方向（RTL 段在右缘）。
+                        let rtl = Self::item_run_rtl(items, lines, next, direction);
+                        Some((if rtl {r.x+r.width}else{r.x},r.y))
                     });
                     let Some((x, y)) = leading
                         .or_else(|| self.caret_after_item(items, after_item, direction, None))
@@ -5143,6 +5662,7 @@ impl<'a> LayoutContext<'a> {
                         }
                     }
                 }
+                CollapsedMark::OutOfFlow { .. } | CollapsedMark::Float { .. } => {}
                 CollapsedMark::EmptyInline { elem, after_item } => {
                     if self.box_rects.contains_key(&elem) {
                         continue;
@@ -6444,7 +6964,19 @@ impl<'a> LayoutContext<'a> {
                 probe.candidates.retain(|&offset, _| offset <= line_start);
             }
             let indent = line_indent(container_style, indent_base, lines.is_empty());
-            let max_inline_size = (max_inline_size - indent).max(0.);
+            // 浮动收窄本行（只用于横排的真实排版，见 `layout_inline_children_with_marker`）。
+            let narrowed = match self
+                .line_bands
+                .as_ref()
+                .filter(|_| !vertical && !for_min_content)
+            {
+                Some(b) => {
+                    let (l, r) = b.estimate(lines.len());
+                    (b.width - (r - l)).max(0.)
+                }
+                None => 0.,
+            };
+            let max_inline_size = (max_inline_size - narrowed - indent).max(0.);
             let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
             // 行首开标点挤压会改变整行宽度，候选测量与最终排布使用同一判定。
             let trim_start = self.line_start_trim(items, line_start);
@@ -7207,7 +7739,24 @@ impl<'a> LayoutContext<'a> {
         let lang = self.dom.effective_lang(elem_id);
         for &child in children {
             if self.is_out_of_flow(child) {
+                if !vertical && self.style(child).original_display_inline {
+                    if let Some(log) = self.collapse_log.as_mut() {
+                        log.push(CollapsedMark::OutOfFlow {
+                            elem: child,
+                            after_item: items.len().checked_sub(1),
+                        });
+                    }
+                }
                 continue;
+            }
+            if !vertical && self.is_inline_float(child) {
+                if let Some(log) = self.collapse_log.as_mut() {
+                    log.push(CollapsedMark::Float {
+                        elem: child,
+                        after_item: items.len().checked_sub(1),
+                    });
+                    continue;
+                }
             }
             match &self.dom.node(child).kind {
                 NodeKind::Element { tag, .. } => {
@@ -7249,7 +7798,9 @@ impl<'a> LayoutContext<'a> {
                                 let before = items.len().checked_sub(1);
                                 for mark in log.iter_mut().rev() {
                                     let (CollapsedMark::Space { after_item, .. }
-                                    | CollapsedMark::EmptyInline { after_item, .. }) = mark;
+                                    | CollapsedMark::EmptyInline { after_item, .. }
+                                    | CollapsedMark::OutOfFlow { after_item, .. }
+                                    | CollapsedMark::Float { after_item, .. }) = mark;
                                     if *after_item != Some(items.len()) {
                                         break;
                                     }
@@ -7610,7 +8161,9 @@ impl<'a> LayoutContext<'a> {
                 items.splice(index..=index, [left, right]);
                 for mark in &mut *collapsed {
                     let (CollapsedMark::Space { after_item, .. }
-                    | CollapsedMark::EmptyInline { after_item, .. }) = mark;
+                    | CollapsedMark::EmptyInline { after_item, .. }
+                    | CollapsedMark::OutOfFlow { after_item, .. }
+                    | CollapsedMark::Float { after_item, .. }) = mark;
                     if let Some(after) = after_item {
                         if *after >= index {
                             *after += 1;
