@@ -73,6 +73,9 @@ fn composited(
         || (descendants_3d && (t.has_perspective() || preserves))
 }
 
+/// 每个节点的 L1 矩形、累积矩阵与祖先裁剪链（命中测试用）。
+type GeometryRegions = BTreeMap<NodeId, (Rect, Projective, Vec<(Projective, Rect)>)>;
+
 impl LayoutContext<'_> {
     /// 最近的非 `display: contents` 祖先元素。容器 `perspective` 由它提供。
     fn transform_container(&self, id: NodeId) -> Option<NodeId> {
@@ -251,8 +254,7 @@ impl LayoutContext<'_> {
 
     /// 绘制结束后把 L1 几何映射为变换后的包围盒，并生成命中区域。
     pub(super) fn map_general_geometry(&mut self, root: NodeId, paint_order: &[NodeId]) -> HitMap {
-        let mut regions: BTreeMap<NodeId, (Rect, Projective, Vec<(Projective, Rect)>)> =
-            BTreeMap::new();
+        let mut regions: GeometryRegions = BTreeMap::new();
         let mut clips = Vec::new();
         self.walk_geometry(root, Matrix4::IDENTITY, false, &mut clips, &mut regions);
         let mut map = HitMap::default();
@@ -270,7 +272,7 @@ impl LayoutContext<'_> {
         parent: Matrix4,
         parent_preserves: bool,
         clips: &mut Vec<(Projective, Rect)>,
-        regions: &mut BTreeMap<NodeId, (Rect, Projective, Vec<(Projective, Rect)>)>,
+        regions: &mut GeometryRegions,
     ) {
         // 样式表与 DOM 是外部借用，取出引用后可以同时改写本上下文的几何表。
         let (styles, dom) = (self.styles, self.dom);

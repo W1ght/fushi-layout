@@ -77,6 +77,9 @@ pub(crate) struct AdvanceProbeKey {
     pub features: Vec<(u32, u32, u32, u32)>,
 }
 
+/// 探测位图缓存键：实例轴坐标（f32 按位）与整形输入。
+type ProbeMemoKey = (Vec<([u8; 4], u32)>, AdvanceProbeKey);
+
 /// 单个探测缓存最多保留的整形结果数，超过时整体清空（只影响速度，不影响结果）。
 const ADVANCE_PROBE_MEMO_LIMIT: usize = 1 << 15;
 /// 进程内最多保留的探测字体数，超过时整体清空。
@@ -94,7 +97,7 @@ pub(crate) struct AdvanceProbe {
     /// 每个 `hmtx` 标称前进加 1 设计单位的字体字节。
     data: Vec<u8>,
     /// 键含实例的轴坐标（按位比较）：同一字节的不同匹配实例共用探测字体，但整形结果不同。
-    rewritten: Mutex<BTreeMap<(Vec<([u8; 4], u32)>, AdvanceProbeKey), Arc<[bool]>>>,
+    rewritten: Mutex<BTreeMap<ProbeMemoKey, Arc<[bool]>>>,
 }
 
 impl AdvanceProbe {

@@ -26,7 +26,8 @@ pub(crate) enum TransformFn {
     Perspective(Option<f64>),
 }
 
-/// CSS Transforms 1 §6.1 `transform-box`。
+/// CSS Transforms 1 §6.1 `transform-box`。变体名与 CSS 关键字一一对应。
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TransformBox {
     ContentBox,

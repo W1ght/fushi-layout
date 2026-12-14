@@ -571,7 +571,7 @@ pub fn parse_variation_settings(value: &str) -> Option<Vec<([u8; 4], f32)>> {
         let quote = part.chars().next().filter(|c| *c == '"' || *c == '\'')?;
         let rest = &part[1..];
         let end = rest.find(quote)?;
-        let tag = rest[..end].as_bytes();
+        let tag = &rest.as_bytes()[..end];
         let number = rest[end + 1..].trim();
         if tag.len() != 4 || !tag.iter().all(|c| (0x20..=0x7e).contains(c)) || number.is_empty() {
             return None;
