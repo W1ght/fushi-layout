@@ -34,7 +34,7 @@ use html5ever::{
 };
 
 use crate::interrupt::{self, Poller};
-use crate::selector::{MatchContext, SelectorList, Specificity};
+use crate::selector::{MatchContext, SelectorList, Specificity, INLINE_SPECIFICITY};
 
 /// Arena 中的 DOM 节点标识（槽位下标）。
 pub type NodeId = usize;
@@ -1300,7 +1300,8 @@ impl ScriptDom {
     /// 被中断时返回错误。
     pub fn query_selector(&self, root: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
         let compiled = SelectorList::parse(selector)?;
-        let mut cx = MatchContext::new();
+        // `:scope` 是调用查询的节点（元素、文档或片段）。
+        let mut cx = MatchContext::with_scope(root);
         let mut found = None;
         let walked = self.walk_polled(root, false, &mut |nid| {
             if self.is_element(nid) && compiled.matches_in(self, nid, &mut cx) {
@@ -1318,7 +1319,8 @@ impl ScriptDom {
     /// 全部匹配的后代元素（树序）。整次查询共用一个匹配上下文（记忆化 + 中断轮询）。
     pub fn query_selector_all(&self, root: NodeId, selector: &str) -> Result<Vec<NodeId>, String> {
         let compiled = SelectorList::parse(selector)?;
-        let mut cx = MatchContext::new();
+        // `:scope` 是调用查询的节点（元素、文档或片段）。
+        let mut cx = MatchContext::with_scope(root);
         let mut out = Vec::new();
         let walked = self.walk_polled(root, false, &mut |nid| {
             if self.is_element(nid) && compiled.matches_in(self, nid, &mut cx) {
@@ -1415,15 +1417,26 @@ impl ScriptDom {
     /// 节点是否「被渲染」：已连入文档，且自身与祖先元素都不是 `display: none`
     /// （供 `getBoundingClientRect` 等几何查询；样式表只解析一次，整条祖先链共用匹配上下文）。
     pub fn is_rendered(&self, id: NodeId) -> bool {
+        let rules = self.compiled_stylesheet_rules();
+        let mut cx = MatchContext::new();
+        self.is_rendered_with(id, &rules, &mut cx)
+    }
+
+    /// 同 [`ScriptDom::is_rendered`]，用调用方预先编译的样式表与匹配上下文（Sizzle `:visible`
+    /// 对整个候选集反复判定时共用一份）。`cx` 应是样式表语义（无作用域）的上下文。
+    pub(crate) fn is_rendered_with(
+        &self,
+        id: NodeId,
+        rules: &[CompiledRule],
+        cx: &mut MatchContext,
+    ) -> bool {
         if !self.is_connected(id) {
             return false;
         }
-        let rules = self.compiled_stylesheet_rules();
-        let mut cx = MatchContext::new();
         let mut cur = Some(id);
         while let Some(nid) = cur {
             if self.tag_name(nid).is_some() {
-                let cs = self.computed_style_with(nid, &rules, &mut cx);
+                let cs = self.computed_style_with(nid, rules, cx);
                 if cs.get("display").map(String::as_str) == Some("none") {
                     return false;
                 }
@@ -1473,7 +1486,13 @@ impl ScriptDom {
         }
         if let Some(inline) = self.attr(id, "style") {
             for (k, v, important) in parse_declarations(inline) {
-                cascade.push((if important { 3 } else { 1 }, Specificity::MAX, order, k, v));
+                cascade.push((
+                    if important { 3 } else { 1 },
+                    INLINE_SPECIFICITY,
+                    order,
+                    k,
+                    v,
+                ));
                 order += 1;
             }
         }
@@ -1495,8 +1514,9 @@ impl ScriptDom {
         rules
     }
 
-    /// 文档样式表规则，选择器预先编译（非法选择器记为 `None`，整条规则丢弃）。
-    fn compiled_stylesheet_rules(&self) -> Vec<CompiledRule> {
+    /// 文档样式表规则，选择器按标准 CSS（`fl_selectors` 的 `Dialect::Css`，与样式侧同一解析器）
+    /// 预先编译（非法选择器记为 `None`，整条规则丢弃）。
+    pub(crate) fn compiled_stylesheet_rules(&self) -> Vec<CompiledRule> {
         let mut poll = Poller::new();
         let mut out = Vec::new();
         for rule in self.collect_inline_css_rules() {
@@ -1513,9 +1533,50 @@ impl ScriptDom {
 }
 
 /// 选择器已编译的样式规则。
-struct CompiledRule {
+#[derive(Debug)]
+pub(crate) struct CompiledRule {
     selector: Option<SelectorList>,
     decls: Vec<Declaration>,
+}
+
+/// 供共用选择器层（`fl_selectors`）的元素谓词读取的只读树接口。
+///
+/// - 文档与 DocumentFragment 不是元素（`local_name` 为 `None`），但作为父节点参与结构伪类；
+/// - 本 DOM 在解析与 `createElement` 时把标签名、属性名一律转成小写（含 SVG 的 `foreignObject`、
+///   `viewBox`），所以把所有元素都报告为 HTML 命名空间：类型 / 属性选择器按小写名比较，
+///   否则外来元素的原样书写名字（`foreignObject`）永远对不上已小写化的存储。
+impl fl_selectors::tree::Tree for ScriptDom {
+    type Id = NodeId;
+
+    fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.parent)
+    }
+
+    fn children(&self, id: NodeId) -> &[NodeId] {
+        match self.nodes.get(id) {
+            Some(n) => &n.children,
+            None => &[],
+        }
+    }
+
+    fn local_name(&self, id: NodeId) -> Option<&str> {
+        self.tag_name(id)
+    }
+
+    fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
+        ScriptDom::attr(self, id, name)
+    }
+
+    fn text(&self, id: NodeId) -> Option<&str> {
+        match &self.nodes.get(id)?.kind {
+            NodeKind::Text(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn is_html_element(&self, _id: NodeId) -> bool {
+        true
+    }
 }
 
 /// 解析声明块为有序 `(property, value, important)` 列表（同名后者覆盖前者）。

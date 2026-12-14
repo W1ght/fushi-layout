@@ -1707,6 +1707,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("queryOne", native_query_one),
         ("queryAllJson", native_query_all_json),
         ("matches", native_matches),
+        ("sizzleSelectJson", native_sizzle_select_json),
         ("getComputedStyleJson", native_get_computed_style_json),
         ("getRectJson", native_get_rect_json),
         ("activateAnchor", native_activate_anchor),
@@ -2198,6 +2199,26 @@ fn native_matches<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsRe
         crate::selector::matches_selector_list(dom, id, &sel)
     })? {
         Ok(m) => Ok(Value::new_bool(ctx.clone(), m)),
+        Err(e) => Err(Exception::throw_syntax(ctx, &e)),
+    }
+}
+
+/// `sizzleSelectJson(context, selector)`：按 jQuery Sizzle 语义（含 `:visible`、`:eq()` 等扩展）在
+/// `context` 的后代里查询，返回句柄数组 JSON；语法错误抛 `SyntaxError`。用途与求值规则见
+/// [`crate::selector`] 模块文档——垫片目前不调用它（jQuery 仍按 Chrome 的路径先走 qSA、失败再用
+/// 自带的 JS 版 Sizzle），是否接管 `jQuery.find` 留给集成时决定。
+fn native_sizzle_select_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let h = arg_node(ctx, args, 0)?;
+    let sel = arg_str(ctx, args, 1)?;
+    match read_node(ctx, sh, h, |dom, root| {
+        dom.sizzle_select(root, &sel)
+            .map(|ids| handles_of(dom, &ids))
+    })? {
+        Ok(ids) => json_value(ctx, &ids, "[]"),
         Err(e) => Err(Exception::throw_syntax(ctx, &e)),
     }
 }
