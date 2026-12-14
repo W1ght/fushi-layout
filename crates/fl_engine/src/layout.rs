@@ -3979,6 +3979,21 @@ impl<'a> LayoutContext<'a> {
                     | crate::style::TableRole::Row
             ) {
                 self.paint_table_background(id, scene, transformed);
+            } else if let Some(parts) = self.tracks.fragments.get(&id) {
+                // 跨栏的块按栏分段画底色（与 fl-tree/2 的逐段矩形一致）。
+                let source = style.background_paint_color().source;
+                for &part in parts {
+                    let (area, inner) =
+                        crate::style::gradient::color_area(style, part, radii, transformed)
+                            .unwrap_or((part, radii));
+                    scene.background_item_source(
+                        area,
+                        inner,
+                        style.background_color,
+                        source,
+                        transformed,
+                    );
+                }
             } else {
                 let index = scene.command_count();
                 // 走 Skia 光栅流水线的背景色附带浮点源色（paint_color）。
