@@ -59,10 +59,35 @@ fn italic_uses_local_coordinates_and_respects_synthesis() {
 }
 #[test]
 fn oblique_angle_precedes_element_scale() {
+    // Blink 8127 `FontPlatformData::CreateSkFont`：合成斜体一律 `setSkewX(-1/4)`，
+    // 与 `oblique` 的角度无关；切变先于元素缩放作用在字形局部坐标中。
     let f = render(r#"<div style="font-style:oblique 45deg;transform:scale(2,3)">A</div>"#);
     let m = runs(&f)[0].0;
     assert_eq!([m[0], m[1], m[3]], [2., 0., 3.]);
-    assert!((m[2] + 2.).abs() < 1e-8);
+    assert!((m[2] + 0.5).abs() < 1e-8);
+}
+#[test]
+fn oblique_below_the_italic_threshold_is_not_synthesized() {
+    // `CSSSegmentedFontFace::GetFontData`：请求倾斜角不足 14 度时不合成斜体。
+    let f = render(
+        r#"<div style="font-style:oblique 10deg">A</div><div style="font-style:oblique -20deg">A</div>"#,
+    );
+    for (m, _) in runs(&f) {
+        assert_eq!(m, [1., 0., 0., 1.]);
+    }
+}
+#[test]
+fn bold_request_on_a_regular_face_marks_synthetic_bold_in_the_frame() {
+    let f = render(r#"<b>A</b><span style="font-weight:600;font-synthesis:style">B</span>"#);
+    let bold: Vec<bool> = f
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::GlyphRun { font, .. } => Some(f.fonts[*font].synthetic_bold),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bold, [true, false]);
 }
 #[test]
 fn combine_compresses_outlines_in_addition_to_advances() {

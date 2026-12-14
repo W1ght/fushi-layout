@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/font-matching">
+<title>Latin font matching across @font-face weight, stretch and style descriptors</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+/* 同一个可变字体文件按不同描述符登记成多个面：匹配到哪一面决定 wght / wdth 坐标，
+ * 前进量随之改变，L1 几何即可区分匹配结果。 */
+@font-face { font-family: "FM Steps"; src: url("../../../fonts/files/NotoSerif.ttf"); font-weight: 300; }
+@font-face { font-family: "FM Steps"; src: url("../../../fonts/files/NotoSerif.ttf"); font-weight: 500; }
+@font-face { font-family: "FM Steps"; src: url("../../../fonts/files/NotoSerif.ttf"); font-weight: 800; }
+@font-face { font-family: "FM Widths"; src: url("../../../fonts/files/NotoSerif.ttf"); font-stretch: 62.5%; }
+@font-face { font-family: "FM Widths"; src: url("../../../fonts/files/NotoSerif.ttf"); font-stretch: 100%; font-weight: 900; }
+@font-face { font-family: "FM Widths"; src: url("../../../fonts/files/NotoSerif.ttf"); font-stretch: 87.5% 112.5%; font-weight: 200; }
+@font-face { font-family: "FM Slopes"; src: url("../../../fonts/files/NotoSerif.ttf"); font-style: normal; font-weight: 700; }
+@font-face { font-family: "FM Slopes"; src: url("../../../fonts/files/NotoSerif.ttf"); font-style: italic; font-weight: 300; }
+@font-face { font-family: "FM Slopes"; src: url("../../../fonts/files/NotoSerif.ttf"); font-style: oblique 30deg 50deg; font-weight: 900; }
+@font-face { font-family: "FM Auto"; src: url("../../../fonts/files/NotoSerif.ttf"); }
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.steps { font-family: "FM Steps"; }
+.widths { font-family: "FM Widths"; }
+.slopes { font-family: "FM Slopes"; }
+.auto { font-family: "FM Auto"; }
+</style>
+</head>
+<body>
+<p class="steps">
+  <span style="font-weight:100">thin asks light</span>
+  <span style="font-weight:400">regular settles lower</span>
+  <span style="font-weight:450">between steps</span>
+  <span style="font-weight:600">semibold climbs</span>
+  <span style="font-weight:1000">heaviest clamps</span>
+</p>
+<p class="widths">
+  <span style="font-stretch:condensed">condensed narrow page</span>
+  <span style="font-stretch:normal">normal width wins weight</span>
+  <span style="font-stretch:150%">expanded range clamp</span>
+  <span style="font-stretch:semi-condensed">semi condensed edge</span>
+</p>
+<p class="slopes">
+  <span>upright heading</span>
+  <i>italic face stays upright</i>
+  <span style="font-style:oblique 40deg">steep oblique face</span>
+  <span style="font-style:oblique 10deg">gentle oblique</span>
+  <span style="font-style:oblique -30deg">backslant request</span>
+</p>
+<p class="auto">
+  <span style="font-weight:950">auto weight range</span>
+  <span style="font-stretch:75%">auto width range</span>
+  <b style="font-stretch:ultra-condensed">bold and tight</b>
+  <span style="font-weight:bolder">bolder</span> <span style="font-weight:lighter">lighter</span>
+</p>
+</body>
+</html>

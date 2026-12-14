@@ -6802,6 +6802,20 @@ impl<'a> LayoutContext<'a> {
         family: &str,
         mut linear: crate::frame::Linear,
     ) -> crate::frame::Linear {
+        // 已完成字体匹配的样式：是否合成斜体由所选实例决定（Blink
+        // `CSSSegmentedFontFace` + `FontCustomPlatformData`），切变量固定为 Skia 的 1/4。
+        if style.font_match.bound {
+            if self
+                .fonts
+                .get(family)
+                .is_some_and(|font| font.synthetic_italic())
+            {
+                let skew = crate::fonts::font_match::SYNTHETIC_ITALIC_SKEW;
+                linear[2] -= linear[0] * skew;
+                linear[3] -= linear[1] * skew;
+            }
+            return linear;
+        }
         if style.synthesize_style && style.font_skew != 0. {
             let slanted = self
                 .fonts

@@ -433,11 +433,14 @@ impl FrameEnv<'_> {
             load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
         style_engine.quirks = mode == QuirksMode::Quirks;
         style_engine.scripting = scripting;
-        let styles = style_engine.compute_tree_with_viewport(
+        let mut styles = style_engine.compute_tree_with_viewport(
             &dom,
             opts.viewport_width,
             opts.viewport_height,
         );
+        // CSS Fonts 4 §5.2：按描述符选面并登记可变轴 / 合成实例，族栈改写为实例族。
+        // 子文档有自己的注册表，在各自的样式上绑定。
+        crate::fonts::font_match::bind_styles(&mut styles, &mut font_registry);
         let cfg = LayoutConfig {
             case_id: opts.case_id.clone(),
             variant: axes.id(opts),

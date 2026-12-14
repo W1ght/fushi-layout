@@ -427,6 +427,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     let target = transform_raster::Target {
         images: &frame.images,
         faces: &faces,
+        keys: &frame.fonts,
         viewport: frame.viewport,
         dpr: frame.dpr,
     };
@@ -510,6 +511,7 @@ pub(crate) fn render(
                             &transform_raster::Target {
                                 images: target.images,
                                 faces,
+                                keys: target.keys,
                                 viewport,
                                 dpr: scale,
                             },
@@ -764,6 +766,33 @@ pub(crate) fn render(
                 }
                 let upem = f64::from(face.units_per_em());
                 let scale = (*font_size * dpr / upem) as f32;
+                // 合成粗体：Skia 在只含字号的字形空间里描边并填充（`kStrokeAndFill_Style`），
+                // 描边宽度 = 字号 × fake_bold_scale(字号)；换算到字体单位即 upem × 比例。
+                // 之后再施加切变、压缩与 DPR，所以描边放在轮廓的局部坐标中，与填充同一变换。
+                let embolden = target.keys.get(*font).is_some_and(|key| key.synthetic_bold);
+                let bold = embolden.then(|| {
+                    let mut brush = Paint::default();
+                    brush.set_color_rgba8(color[0], color[1], color[2], color[3]);
+                    brush.anti_alias = true;
+                    let stroke = tiny_skia::Stroke {
+                        width: face.units_per_em() as f32
+                            * fl_engine::fonts::font_match::fake_bold_scale(
+                                fl_engine::fonts::cached_font_size(*font_size) as f32,
+                            ),
+                        ..tiny_skia::Stroke::default()
+                    };
+                    (brush, stroke)
+                });
+                // 加粗描边画在填充之上（同一颜色、同一变换）。
+                let embolden_glyph = |surface: &mut Pixmap, gid: GlyphId, transform: Transform| {
+                    if let Some((brush, stroke)) = &bold {
+                        let mut outline = StrokeOutline::default();
+                        face.outline_glyph(gid, &mut outline);
+                        if let Some(path) = outline.0.finish() {
+                            surface.stroke_path(&path, brush, stroke, transform, None);
+                        }
+                    }
+                };
                 let [a, b, c, d] = linear.map(|k| k as f32 * scale);
                 if let Mode::General(xf) = mode {
                     // 带旋转、斜切的矩阵下，字形按 Skia 的规则栅格化：不做 hinting
@@ -802,6 +831,7 @@ pub(crate) fn render(
                             transform,
                             *color,
                         );
+                        embolden_glyph(&mut surface, gid, transform);
                     }
                     continue;
                 }
@@ -818,7 +848,8 @@ pub(crate) fn render(
                     opaque_target: opaque_canvas
                         && !stack.iter().any(|e| matches!(e, Entry::Layer(..))),
                 };
-                if glyph_mask::draw(&mut surface, &mut text, &run)? {
+                // 字形蒙版管线不做合成粗体，加粗的字形改走轮廓。
+                if !embolden && glyph_mask::draw(&mut surface, &mut text, &run)? {
                     continue;
                 }
                 let rounding = glyph_position_rounding(*linear, *font_size * dpr);
@@ -839,6 +870,7 @@ pub(crate) fn render(
                         transform,
                         *color,
                     );
+                    embolden_glyph(&mut surface, gid, transform);
                 }
             }
             // 笔宽是标量，非等比缩放下不能改写坐标，与 `stroke` 一样总在原始命令上带矩阵绘制。

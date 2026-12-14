@@ -45,6 +45,7 @@ features = [
   "text-wrap-balance",   # text-wrap: balance（Blink 打分断行 / 二分平衡宽度）
   "text-wrap-pretty",    # text-wrap: pretty（段末至多 4 行的打分断行）
   "max-inline-size",     # flex 项（主轴冻结 / 交叉轴）与 inline-block 的行内轴上限及内在尺寸贡献
+  "font-matching",       # @font-face 描述符匹配、合成粗斜体、可变轴与光学尺寸
 ]
 owners = []
 

@@ -89,7 +89,8 @@ fn term(group: &str, depth: usize) -> Option<bool> {
         }
         "box-sizing" => matches!(value, "content-box" | "border-box"),
         "direction" => matches!(value, "rtl" | "ltr"),
-        _ => false,
+        // 字体匹配负责的属性（font-weight / font-stretch / font-style / 可变轴 / 光学尺寸）。
+        other => crate::fonts::font_match::supports(other, value).unwrap_or(false),
     })
 }
 

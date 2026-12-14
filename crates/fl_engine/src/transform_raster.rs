@@ -23,6 +23,8 @@ use tiny_skia::{Pixmap, Transform};
 pub(crate) struct Target<'a> {
     pub images: &'a [String],
     pub faces: &'a [&'a LoadedFont],
+    /// 帧里的字体条目（与 `faces` 同下标），带合成粗体等协议字段。
+    pub keys: &'a [fl_engine::frame::FontKey],
     /// CSS px 的画布尺寸。
     pub viewport: [f64; 2],
     /// 每 CSS px 的画布像素数。

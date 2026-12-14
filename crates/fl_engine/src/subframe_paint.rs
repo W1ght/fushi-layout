@@ -357,6 +357,7 @@ impl Scene {
         if let Some((key, _)) = self.foreign_fonts.iter().find(|(_, f)| {
             f.face_index == font.face_index
                 && (std::sync::Arc::ptr_eq(&f.data, &font.data) || f.data == font.data)
+                && f.instance == font.instance
         }) {
             return key.clone();
         }

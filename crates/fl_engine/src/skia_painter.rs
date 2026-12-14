@@ -262,7 +262,7 @@ fn draw_image(
 
 #[path = "windows_face.rs"]
 mod windows_face;
-use windows_face::weighted;
+use windows_face::{instanced, weighted};
 
 #[path = "skia_glyphs.rs"]
 mod skia_glyphs;
@@ -340,6 +340,7 @@ fn draw_glyphs(
     color: [u8; 4],
     source: &fl_engine::fonts::LoadedFont,
     weight: u16,
+    embolden: bool,
 ) -> Result<(), String> {
     if glyphs.is_empty() || color[3] == 0 || size == 0. {
         return Ok(());
@@ -402,7 +403,19 @@ fn draw_glyphs(
         );
     }
     let save = canvas.save();
-    if b == 0. && c == 0. && d == 1. && a > 0. && a < 1. {
+    let compressed = b == 0. && c == 0. && d == 1. && a > 0. && a < 1.;
+    // 合成粗体：Blink 的 SkFont 字号是 CSS px，DPR 由画布矩阵施加，Skia 按 SkFont 字号
+    // 插值伪粗体的描边宽度。字号里已乘 DPR 时描边会按设备字号插值，因此改在 CSS 坐标里画。
+    font.set_embolden(embolden);
+    if embolden && !compressed {
+        font.set_size(size as f32);
+        for p in &mut positions {
+            p.x /= dpr as f32;
+            p.y /= dpr as f32;
+        }
+        canvas.scale((dpr as f32, dpr as f32));
+    }
+    if compressed {
         // 横向压缩在 CSS 坐标中进行，再整体映射到设备像素。把 DPR 提前
         // 乘进字号会改变 DirectWrite 对纵中横缩放字形的栅格化。
         font.set_size(size as f32);
@@ -745,6 +758,34 @@ fn draw_glyph_stroke(
     canvas.draw_glyphs_at(&ids, positions.as_slice(), (0., 0.), &font, &brush);
     canvas.restore_to_count(save);
     Ok(())
+}
+
+/// 帧字体条目对应的 Skia 字体实例，按 (字体, 字重) 缓存。fl-display/2：条目带实例坐标时
+/// 按坐标实例化（忽略字重），否则按字重设 wght。
+fn instance_face<'m>(
+    instances: &'m mut BTreeMap<(usize, u16), Typeface>,
+    faces: &[Typeface],
+    key: &fl_engine::frame::FontKey,
+    font: usize,
+    weight: u16,
+) -> Result<&'m Typeface, String> {
+    use std::collections::btree_map::Entry;
+    Ok(match instances.entry((font, weight)) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => {
+            let base = faces.get(font).ok_or("字体索引越界")?;
+            e.insert(if key.variations.is_empty() {
+                weighted(base, key.face_index, weight)?
+            } else {
+                let coords: Vec<([u8; 4], f32)> = key
+                    .variations
+                    .iter()
+                    .filter_map(|v| Some((v.tag_bytes()?, v.value)))
+                    .collect();
+                instanced(base, key.face_index, &coords)?
+            })
+        }
+    })
 }
 
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
@@ -1204,11 +1245,13 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 glyphs,
                 linear,
             } => {
-                use std::collections::btree_map::Entry;
+                let key = frame.fonts.get(*font).ok_or("字体索引越界")?;
                 let source = fonts.get(&frame.fonts[*font].family).ok_or("字体缺失")?;
                 // glyph_mask 以设备像素整数平移贴蒙版，不经画布矩阵；变换分组里交给 Skia 绘制字形。
+                // 字形蒙版管线不做合成粗体（setEmbolden），加粗的字形交给 Skia。
                 if fontations.get(*font).copied().unwrap_or(false)
                     && color[3] != 0
+                    && !key.synthetic_bold
                     && canvas.local_to_device_as_3x3().is_identity()
                 {
                     let run = crate::glyph_mask::Run {
@@ -1227,13 +1270,8 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                         continue;
                     }
                 }
-                let face = match instances.entry((*font, *font_weight)) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => {
-                        let base = faces.get(*font).ok_or("字体索引越界")?;
-                        e.insert(weighted(base, frame.fonts[*font].face_index, *font_weight)?)
-                    }
-                };
+                let face = instance_face(&mut instances, &faces, key, *font, *font_weight)?;
+                let embolden = key.synthetic_bold;
                 draw_glyphs(
                     canvas,
                     dpr,
@@ -1244,6 +1282,7 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                     *color,
                     source,
                     *font_weight,
+                    embolden,
                 )?;
             }
             Command::GlyphStroke {
@@ -1255,14 +1294,9 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 glyphs,
                 linear,
             } => {
-                use std::collections::btree_map::Entry;
-                let face = match instances.entry((*font, *font_weight)) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => {
-                        let base = faces.get(*font).ok_or("字体索引越界")?;
-                        e.insert(weighted(base, frame.fonts[*font].face_index, *font_weight)?)
-                    }
-                };
+                // 与 glyph_run 共用实例缓存：同一 (字体, 字重) 必须得到同一实例。
+                let key = frame.fonts.get(*font).ok_or("字体索引越界")?;
+                let face = instance_face(&mut instances, &faces, key, *font, *font_weight)?;
                 draw_glyph_stroke(
                     canvas, dpr, face, *font_size, *linear, glyphs, *color, *width,
                 )?;
