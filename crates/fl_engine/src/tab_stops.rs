@@ -59,6 +59,7 @@ impl LayoutContext<'_> {
                         prev_char: None,
                         next_char: None,
                         extra_features: &[],
+                        font: crate::font_features::FontContext::new(root, self.fonts),
                     },
                 )
                 .total_advance
