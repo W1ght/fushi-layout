@@ -18,6 +18,7 @@ pub use table_style::{Role as TableRole, TableStyle};
 mod button;
 #[path = "columns.rs"]
 mod columns;
+pub(crate) use columns::{BreakBetween, FragmentationKind};
 #[path = "counters.rs"]
 mod counters;
 #[path = "effects.rs"]

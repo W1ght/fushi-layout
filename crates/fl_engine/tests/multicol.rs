@@ -137,3 +137,117 @@ fn tall_avoid_paragraph_splits_at_real_lines_with_paint_and_following_box() {
     assert_eq!(glyphs[8].x, 50.);
     assert_eq!(glyphs[8].y, glyphs[0].y);
 }
+
+/// 取前两个子盒的 (x, y)。容器宽 320px、高 140px，两栏、栏距 20px，故第二栏起点 x = 170。
+fn positions(container: &str, children: &str) -> Vec<(f64, f64)> {
+    layout(container, children)
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect()
+}
+
+#[test]
+fn forced_column_breaks_use_every_spelling_and_ignore_page_values() {
+    let two = "columns:2;column-gap:20px";
+    for (first, second, expected) in [
+        ("", "break-before:column", (170., 0.)),
+        ("break-after:column", "", (170., 0.)),
+        ("-webkit-column-break-after:always", "", (170., 0.)),
+        ("", "-webkit-column-break-before:always", (170., 0.)),
+        // 分栏上下文里页级取值不构成强制断点（Blink IsForcedBreakValue）。
+        ("", "break-before:page", (0., 20.)),
+        ("page-break-after:always", "", (0., 20.)),
+        ("", "break-before:left", (0., 20.)),
+        // 更高优先级的避免值不会抹掉另一侧的强制断点。
+        ("break-after:avoid", "break-before:column", (170., 0.)),
+    ] {
+        let html = format!(
+            "<div style='height:20px;{first}'></div><div style='height:20px;{second}'></div>"
+        );
+        assert_eq!(positions(two, &html)[1], expected, "{first} | {second}");
+    }
+}
+
+#[test]
+fn forced_break_propagates_from_first_and_last_children() {
+    let two = "columns:2;column-gap:20px";
+    let section = layout(
+        two,
+        "<div style='height:20px'></div><div><div style='height:10px;break-before:column'></div></div>",
+    );
+    assert_eq!(
+        (section.children[1].rect.x, section.children[1].rect.y),
+        (170., 0.)
+    );
+    assert_eq!(section.children[1].children[0].rect.x, 170.);
+    let section = layout(
+        two,
+        "<div><div style='height:10px;break-after:column'></div></div><div style='height:20px'></div>",
+    );
+    assert_eq!(
+        (section.children[1].rect.x, section.children[1].rect.y),
+        (170., 0.)
+    );
+    // 传播到多栏容器本身的 break-before 不在碎片化根上生效。
+    assert_eq!(
+        positions(two, "<div style='height:10px;break-before:column'></div>")[0],
+        (0., 0.)
+    );
+}
+
+#[test]
+fn forced_break_inside_a_fitting_container_still_fragments_it() {
+    let section = layout(
+        "columns:2;column-gap:20px",
+        "<div><div style='height:10px'></div><div style='height:10px;break-before:column'></div></div>",
+    );
+    let outer = &section.children[0];
+    assert_eq!(
+        (outer.children[1].rect.x, outer.children[1].rect.y),
+        (170., 0.)
+    );
+    // 外层盒跨两栏，并集从第一栏顶到第二栏片段底。
+    assert_eq!((outer.rect.x, outer.rect.width), (0., 320.));
+}
+
+#[test]
+fn margin_after_a_forced_break_is_kept() {
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:20px'></div><div style='height:20px;margin-top:15px;break-before:column'></div>",
+    );
+    assert_eq!(p[1], (170., 15.));
+}
+
+#[test]
+fn avoid_after_heading_moves_it_with_the_following_box() {
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div style='height:20px;break-after:avoid'></div><div style='height:30px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[1], (170., 0.));
+    assert_eq!(p[2], (170., 20.));
+    // 两个连续的 avoid 一起回退到最近的可断点。
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:90px'></div><div style='height:10px;break-after:avoid'></div><div style='height:20px;break-after:avoid'></div><div style='height:30px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[1], (170., 0.));
+    assert_eq!(p[2], (170., 10.));
+    assert_eq!(p[3], (170., 30.));
+    // 回退到栏顶也找不到可断点时放宽 avoid，原地断开。
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:120px;break-after:avoid'></div><div style='height:30px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[0], (0., 0.));
+    assert_eq!(p[1], (170., 0.));
+    // avoid-page 在分栏上下文里不要求避免断开。
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div style='height:20px;break-after:avoid-page'></div><div style='height:30px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[1], (0., 100.));
+    assert_eq!(p[2], (170., 0.));
+}

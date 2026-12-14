@@ -154,6 +154,7 @@ WKWebView 拿不到「实际用了哪些平台字体」，字体回退守卫改�
 |---|---|
 | `corpus/smoke/<文字>/` | 每个 T0 文字的冒烟用例（覆盖守卫要求至少一个） |
 | `corpus/wpt/` | 从 WPT 固定提交引入的 css-writing-modes / css-ruby / css-text / css-text-decor / css-fonts 子集（见 [wpt.toml](../conformance/corpus/wpt/wpt.toml)，含锁定 `Ahem.ttf` 与 L3 像素校验脚本 `verify_reftests.mjs`） |
+| `corpus/epub/` | W3C EPUB 3 测试集的锁定子集（[epub-tests.json](../conformance/corpus/epub/epub-tests.json)）：只存上游路径与 sha256，`fetch_epub_tests.mjs` 拉取并打包到 `conformance/out/epub-tests/`。按排版、分页、阅读顺序分组，分页规范见 [pagination.md](pagination.md) |
 | `corpus/dict/<格式>/` | 词典条目冒烟用例（MDX / Yomitan / DSL / StarDict，原创内容，含带脚本的 MDX 条目）；真实词典只在本机对照，见 [dictionaries.md](dictionaries.md) |
 | `corpus/fuzz/` | 按 CSS 子集随机生成的用例，失败的自动 delta 缩减后收进来：`fl-conformance fuzz run <工作目录> --engine-cmd <模板>` 串起「生成 → 参考端 `extract.mjs` 与被测端成对提取比对 → 失败自动缩减 → 按内容重推 `fl-features` 归档到 `corpus/fuzz/<文字>/`」；退出码约定见 `crates/fl_conformance/src/fuzz_run.rs` 与 `pair_run.rs` |
 

@@ -1,5 +1,7 @@
 //! CSS Multi-column Layout 1 §3。列数和列宽在得到容器的内容尺寸后才能确定。
 //! 顺序分栏见 column_layout.rs；尚未进行列平衡。
+//! 断点属性按 CSS Fragmentation 3 §3 解析，取值与旧别名映射对齐 Blink
+//! （`MapFromPageBreakBetween` / `MapFromColumnBreakBetween`）。规范见 docs/pagination.md。
 use super::{
     eval_length_px, parse_length_percentage, split_top_level_ws, ComputedStyle, LengthContext,
     LengthPercentage,
@@ -10,10 +12,153 @@ use crate::text::floor_layout_unit;
 pub(crate) struct Columns {
     count: Option<u32>,
     fill_auto: bool,
-    pub(crate) avoid: bool,
+    /// `break-inside`（含 `page-break-inside`、`-webkit-column-break-inside`）。不继承。
+    pub(crate) inside: BreakInside,
+    /// `break-before`（含两种旧别名）。不继承。
+    pub(crate) before: BreakBetween,
+    /// `break-after`（含两种旧别名）。不继承。
+    pub(crate) after: BreakBetween,
     width: Option<f64>,
     // normal 在多栏中为 1em，在 flex 中为 0。
     gap: Option<LengthPercentage>,
+}
+
+/// 碎片化上下文的种类（CSS Fragmentation 3 §1.1）。分栏只响应 `column`，
+/// 分页只响应页级取值；与 Blink `IsForcedBreakValue` 的判断一致。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FragmentationKind {
+    Column,
+    Page,
+}
+
+/// 兄弟之间（A 类断点）的断点取值，CSS Fragmentation 3 §3.1。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BreakBetween {
+    #[default]
+    Auto,
+    Avoid,
+    AvoidPage,
+    AvoidColumn,
+    Column,
+    Page,
+    Left,
+    Right,
+    Recto,
+    Verso,
+}
+
+impl BreakBetween {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "auto" => Self::Auto,
+            "avoid" => Self::Avoid,
+            "avoid-page" => Self::AvoidPage,
+            "avoid-column" => Self::AvoidColumn,
+            "column" => Self::Column,
+            // css-break-4 的 always 在分页上下文里等同 page；Blink 对旧别名也映射到 page。
+            "page" | "always" => Self::Page,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "recto" => Self::Recto,
+            "verso" => Self::Verso,
+            _ => return None,
+        })
+    }
+
+    /// 旧属性 `page-break-before/after`：always → page，其余只接受 auto / avoid / left / right。
+    fn parse_page_alias(value: &str) -> Option<Self> {
+        match value {
+            "always" => Some(Self::Page),
+            "auto" | "avoid" | "left" | "right" => Self::parse(value),
+            _ => None,
+        }
+    }
+
+    /// 旧属性 `-webkit-column-break-before/after`：always → column，avoid 保持 avoid。
+    fn parse_column_alias(value: &str) -> Option<Self> {
+        match value {
+            "always" => Some(Self::Column),
+            "auto" | "avoid" => Self::parse(value),
+            _ => None,
+        }
+    }
+
+    /// 同一断点上多个取值的优先级（Blink `FragmentainerBreakPrecedence`）：
+    /// auto < avoid-column < avoid-page < avoid < column < page < left/right/recto/verso。
+    fn precedence(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::AvoidColumn => 1,
+            Self::AvoidPage => 2,
+            Self::Avoid => 3,
+            Self::Column => 4,
+            Self::Page => 5,
+            Self::Left | Self::Right | Self::Recto | Self::Verso => 6,
+        }
+    }
+
+    /// 合并同一断点上先后出现的两个取值：优先级高者胜，相同时取流中较后者
+    /// （CSS Fragmentation 3 §4.1 对方向冲突的规定，亦即 Blink `JoinFragmentainerBreakValues`）。
+    pub(crate) fn join(self, later: Self) -> Self {
+        if later.precedence() >= self.precedence() {
+            later
+        } else {
+            self
+        }
+    }
+
+    /// 在给定种类的碎片化上下文里是否构成强制断点。
+    pub(crate) fn forces(self, kind: FragmentationKind) -> bool {
+        match self {
+            Self::Column => kind == FragmentationKind::Column,
+            Self::Page | Self::Left | Self::Right | Self::Recto | Self::Verso => {
+                kind == FragmentationKind::Page
+            }
+            _ => false,
+        }
+    }
+
+    /// 在给定种类的碎片化上下文里是否要求避免断开。
+    pub(crate) fn avoids(self, kind: FragmentationKind) -> bool {
+        match self {
+            Self::Avoid => true,
+            Self::AvoidColumn => kind == FragmentationKind::Column,
+            Self::AvoidPage => kind == FragmentationKind::Page,
+            _ => false,
+        }
+    }
+}
+
+/// 盒内（C 类以外的断点）的 `break-inside` 取值，CSS Fragmentation 3 §3.2。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BreakInside {
+    #[default]
+    Auto,
+    Avoid,
+    AvoidPage,
+    AvoidColumn,
+}
+
+impl BreakInside {
+    fn parse(value: &str, legacy: bool) -> Option<Self> {
+        Some(match value {
+            "auto" => Self::Auto,
+            "avoid" => Self::Avoid,
+            // 旧别名只接受 auto / avoid（Blink 的 page-break-inside 与 -webkit-column-break-inside）。
+            "avoid-page" if !legacy => Self::AvoidPage,
+            "avoid-column" if !legacy => Self::AvoidColumn,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn avoids(self, kind: FragmentationKind) -> bool {
+        match self {
+            Self::Avoid => true,
+            Self::AvoidColumn => kind == FragmentationKind::Column,
+            Self::AvoidPage => kind == FragmentationKind::Page,
+            Self::Auto => false,
+        }
+    }
 }
 
 impl Columns {
@@ -109,12 +254,45 @@ pub(super) fn apply(
             "inherit" => cols.fill_auto = parent.columns.fill_auto,
             _ => {}
         },
-        "column-break-inside" | "break-inside" => match value.to_ascii_lowercase().as_str() {
-            "avoid" | "avoid-column" => cols.avoid = true,
-            "auto" | "avoid-page" | "initial" | "unset" => cols.avoid = false,
-            "inherit" => cols.avoid = parent.columns.avoid,
-            _ => {}
-        },
+        k @ ("column-break-inside" | "page-break-inside" | "break-inside") => {
+            let v = value.to_ascii_lowercase();
+            match v.as_str() {
+                "initial" | "unset" => cols.inside = BreakInside::Auto,
+                "inherit" => cols.inside = parent.columns.inside,
+                v => {
+                    if let Some(b) = BreakInside::parse(v, k != "break-inside") {
+                        cols.inside = b;
+                    }
+                }
+            }
+        }
+        k @ ("break-before"
+        | "break-after"
+        | "page-break-before"
+        | "page-break-after"
+        | "column-break-before"
+        | "column-break-after") => {
+            let before = k.ends_with("before");
+            let v = value.to_ascii_lowercase();
+            let parsed = match v.as_str() {
+                "initial" | "unset" => Some(BreakBetween::Auto),
+                "inherit" => Some(if before {
+                    parent.columns.before
+                } else {
+                    parent.columns.after
+                }),
+                v if k.starts_with("page-") => BreakBetween::parse_page_alias(v),
+                v if k.starts_with("column-") => BreakBetween::parse_column_alias(v),
+                v => BreakBetween::parse(v),
+            };
+            if let Some(b) = parsed {
+                if before {
+                    cols.before = b;
+                } else {
+                    cols.after = b;
+                }
+            }
+        }
         "orphans" | "widows" => {
             let old = if key == "orphans" {
                 parent.orphans
