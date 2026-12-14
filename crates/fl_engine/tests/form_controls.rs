@@ -228,8 +228,9 @@ fn range_and_textarea_baselines() {
     let inputs = rects(&root, "input");
     let areas = rects(&root, "textarea");
     let spans = rects(&root, "span");
-    // range：弹性布局清除基线，按外边距盒底合成。
-    assert_eq!(bottom(&spans[0]), bottom(&inputs[0]) + 6.);
+    // range：弹性布局清除基线，RangeInputType::AdjustStyle 把合成边设为边框盒，
+    // 基线取边框盒底，下外边距不计入（CfT 158：form-controls-baselines 首段）。
+    assert_eq!(bottom(&spans[0]), bottom(&inputs[0]));
     // overflow: clip 的 textarea 取文字基线。
     assert_eq!(bottom(&spans[1]), areas[0].y + 8.);
     // 默认 overflow: auto 的 textarea 取外边距盒底。
@@ -270,4 +271,35 @@ fn plain_meter_uses_gradient_bar() {
         .commands
         .iter()
         .any(|c| matches!(c, Command::Box { color, .. } if *color == [0x10, 0x7c, 0x10, 255])));
+}
+
+#[test]
+fn select_width_follows_widest_option() {
+    let (root, _) = render(
+        "",
+        r#"<select><option>AB</select><select><option>A<option>ABCD</select>"#,
+    );
+    let r = rects(&root, "select");
+    // 影子展开把选项搬进不显示的容器后，仍按全部选项里最宽的标签定宽（Ahem 每字 10px）。
+    assert_eq!(r[1].width - r[0].width, 20.);
+}
+
+#[test]
+fn fieldset_places_legend_in_block_start_border() {
+    let (root, _) = render(
+        "fieldset{margin:0;border:4px solid;padding:0 5px 6px}legend{padding:0}.thick{border-width:20px}",
+        r#"<fieldset><legend>AB</legend>X</fieldset><fieldset class="thick"><legend>AB</legend>X</fieldset>"#,
+    );
+    let sets = rects(&root, "fieldset");
+    let legends = rects(&root, "legend");
+    // legend 比边框高：边框盒顶贴 fieldset 顶，行向从边框与起始内边距之后开始，宽度按内容收缩。
+    assert_eq!(
+        (legends[0].x, legends[0].y, legends[0].width),
+        (9., sets[0].y, 20.)
+    );
+    // 内容从 legend 底（10px）开始：10 + 一行 10 + 下内边距 6 + 下边框 4。
+    assert_eq!(sets[0].height, 30.);
+    // 边框比 legend 高：legend 在 20px 边框里居中，内容从边框底开始。
+    assert_eq!(legends[1].y, sets[1].y + 5.);
+    assert_eq!(sets[1].height, 20. + 10. + 6. + 20.);
 }

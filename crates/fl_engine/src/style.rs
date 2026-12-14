@@ -1680,6 +1680,9 @@ input, select, textarea { display: inline-block; margin: 0; font-size: 13.333333
 button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; font-size: 13.333333px; font-weight: 400; line-height: normal; }
 /* Chromium html.css 的 option / optgroup 通用规则（appearance: auto 取 -internal-auto-base 的第一个值）：
    只在列表框里实际呈现；optgroup 内的选项缩进 20px，嵌套 optgroup 不显示。 */
+/* Chromium html.css 的 fieldset / legend；ThreeDFace 在浅色配色下为 #efefef（LayoutTheme::DefaultSystemColor）。 */
+fieldset { display: block; margin-inline-start: 2px; margin-inline-end: 2px; border: 2px groove #efefef; padding-block-start: 0.35em; padding-block-end: 0.625em; padding-inline-start: 0.75em; padding-inline-end: 0.75em; min-inline-size: min-content; }
+legend { display: block; padding-inline-start: 2px; padding-inline-end: 2px; }
 optgroup { font-weight: bolder; display: block; }
 option { font-weight: normal; display: block; padding-inline: 2px; padding-block-start: 0; padding-block-end: 1px; white-space: nowrap; min-block-size: 1.2em; }
 select optgroup option { padding-inline-start: 20px; font-weight: normal; }

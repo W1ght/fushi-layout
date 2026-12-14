@@ -20,6 +20,8 @@ mod column_layout;
 mod transform_paint;
 use transform_paint::BoxScale;
 
+#[path = "fieldset_layout.rs"]
+mod fieldset_layout;
 #[path = "form_layout.rs"]
 mod form_layout;
 #[path = "position_layout.rs"]
@@ -658,6 +660,8 @@ impl<'a> LayoutContext<'a> {
             || style.flow_root
             || style.overflow_scroll_or_clip
             || style.writing_mode != parent_wm
+            // LayoutFieldset 与其匿名内容盒都建立独立格式化上下文。
+            || self.is_fieldset_container(id)
             || crate::images::is_replaced(self.dom.tag_name(id))
             || self.dom.tag_name(id) == Some("button")
             // 表单控件按部件排版（Blink `IsLaidOutAsWidget`），始终自成格式化上下文。
@@ -1385,12 +1389,26 @@ impl<'a> LayoutContext<'a> {
         };
 
         let is_details = self.dom.tag_name(id) == Some("details");
+        let is_fieldset = self.is_fieldset_container(id);
+        let mut legend_size = 0.;
         let is_button =
             self.dom.tag_name(id) == Some("button") || crate::style::forms::centers_content(&style);
         let raw_children = self.dom.node(id).children.clone();
         let children = self.flatten_display_contents(&raw_children);
 
-        let flow = if is_details {
+        let flow = if is_fieldset {
+            let frame = fieldset_layout::FieldsetFrame {
+                box_x,
+                border_width,
+                content_x,
+                content_width,
+                avail_y,
+                is_bfc_root,
+            };
+            let (flow, legend) = self.layout_fieldset_children(id, &style, &children, &frame);
+            legend_size = legend;
+            flow
+        } else if is_details {
             self.layout_details_children(
                 id,
                 &raw_children,
@@ -1447,7 +1465,10 @@ impl<'a> LayoutContext<'a> {
         self.container_inline_width = saved_container_w;
 
         let raw_content_h = explicit_height.unwrap_or(flow.content_height);
-        let resolved_content_h = self.clamp_content_height(raw_content_h, &style, None, vp);
+        // FieldsetLayoutAlgorithm：legend 占去的块起始空间不受显式高度压缩，边框盒至少容下它。
+        let resolved_content_h = self
+            .clamp_content_height(raw_content_h, &style, None, vp)
+            .max(legend_size);
 
         // 本盒块轴结束侧：边框隔断；显式或受限高度在流内内容之后留下的内容区余量、
         // 以及结束侧内边距，都并入留给后继兄弟的注解空白。内容溢出内容区时余量为负，
@@ -1502,6 +1523,7 @@ impl<'a> LayoutContext<'a> {
             && !scroll_container
             && !is_button
             && !is_details
+            && !is_fieldset
             && no_top_edge
             && no_bottom_edge
             && explicit_height.is_none_or(|h| h == 0.0)
@@ -1865,6 +1887,7 @@ impl<'a> LayoutContext<'a> {
                     || style.flow_root
                     || style.overflow_scroll_or_clip
                     || style.columns.active()
+                    || self.is_fieldset_container(child)
                 {
                     let [mt, mr, _, ml] = style.margin;
                     let y = if leading && !has_top_barrier {
@@ -2019,6 +2042,7 @@ impl<'a> LayoutContext<'a> {
             || container.columns.active()
             || container.flow_root
             || container.overflow_scroll_or_clip
+            || self.is_fieldset_container(container_id)
         {
             content_height.max(floats.clearance(FloatSide::Both).unwrap_or(0.))
         } else {

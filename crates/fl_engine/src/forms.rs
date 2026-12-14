@@ -594,10 +594,18 @@ fn meter_state(dom: &DomTree, id: NodeId) -> (f64, Region) {
 // select 的选项
 
 /// select 的选项列表：子 option 与子 optgroup 下的 option（HTML「list of options」）。
+/// 排版副本里下拉框的真实子节点已被 `hide_children` 搬进不显示的容器，这里穿过该容器读取，
+/// 让源 DOM 与排版副本得到同一份列表（`MenuListIntrinsicInlineSize` 按全部选项取最宽）。
 fn options(dom: &DomTree, select: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
-    for &c in &dom.node(select).children {
+    collect_options(dom, select, &mut out);
+    out
+}
+
+fn collect_options(dom: &DomTree, parent: NodeId, out: &mut Vec<NodeId>) {
+    for &c in &dom.node(parent).children {
         match dom.tag_name(c) {
+            Some(HIDDEN_HOLDER) => collect_options(dom, c, out),
             Some("option") => out.push(c),
             Some("optgroup") => out.extend(
                 dom.node(c)
@@ -609,7 +617,6 @@ fn options(dom: &DomTree, select: NodeId) -> Vec<NodeId> {
             _ => {}
         }
     }
-    out
 }
 
 fn option_disabled(dom: &DomTree, option: NodeId) -> bool {
@@ -834,6 +841,9 @@ fn push_text(tree: &mut DomTree, parent: NodeId, text: String) {
     tree.nodes[parent].children.push(child);
 }
 
+/// 排版副本里收纳控件真实子节点的不显示容器的标签名。
+const HIDDEN_HOLDER: &str = "::-internal-hidden";
+
 /// 把 `children` 移进 `parent` 下一个不显示的容器：真实子节点不参与排版与绘制，
 /// 导出仍按源 DOM 输出它们。
 fn hide_children(
@@ -846,7 +856,7 @@ fn hide_children(
     if children.is_empty() {
         return;
     }
-    let holder = push_element(tree, parent, "::-internal-hidden");
+    let holder = push_element(tree, parent, HIDDEN_HOLDER);
     for &c in &children {
         tree.nodes[c].parent = Some(holder);
     }
@@ -1149,7 +1159,8 @@ pub(crate) fn intrinsic_block(
 /// （其中块向可滚动的滚动容器按 `ForceInlineBaselineSynthesis` 取外边距盒底，见 layout.rs）。
 /// - 复选框、单选框：`AdjustCheckboxStyle` 把 `InlineBlockBaselineEdge` 设为 kBorderBox 并忽略
 ///   overflow，基线取边框盒底。
-/// - 滑块：`FlexLayoutAlgorithm` 对 `IsSlider()` 清除基线，按默认的 kMarginBox 合成，取外边距盒底。
+/// - 滑块：`FlexLayoutAlgorithm` 对 `IsSlider()` 清除基线；`RangeInputType::AdjustStyle` 把
+///   InlineBlockBaselineEdge 设为 kBorderBox，合成基线取边框盒底（下外边距不计入）。
 /// - textarea：默认 `overflow: auto` 是滚动容器，交给通用规则取外边距盒底；作者改为
 ///   `overflow: clip` 时不是滚动容器，基线取最后一行，空内容时按内部编辑区的空行合成。
 /// - 文本框、下拉框、按钮型 input 是 `overflow: clip`（不是滚动容器），基线来自内部文字；
@@ -1164,12 +1175,12 @@ pub(crate) fn baseline(
 ) -> Option<f64> {
     let control = style.control?;
     match control.kind {
+        // 滑块：`RangeInputType::AdjustStyle` 同样把 InlineBlockBaselineEdge 设为 kBorderBox
+        // （不论 appearance），弹性容器清除的基线按边框盒底合成，下外边距不影响基线。
         Kind::Checkbox | Kind::Radio if control.appearance => {
             Some(margin_top + border_box.height + style.baseline_shift)
         }
-        Kind::Range => {
-            Some(margin_top + border_box.height + style.margin[2] + style.baseline_shift)
-        }
+        Kind::Range => Some(margin_top + border_box.height + style.baseline_shift),
         Kind::TextArea if !scrolls_block(style) && flow_baseline.is_none() => {
             // 空 textarea：内部编辑区可编辑，按首行位置合成一条空行。
             let lh = line_height(style.line_height);

@@ -131,6 +131,7 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
   - date / time / datetime-local / month / week（[src/forms_temporal.rs](src/forms_temporal.rs)）：`DateTimeEditElement` 的影子字段、按字段最大宽度定宽、日历 / 时钟图标；只内置 en 区域格式。
   - color / file / number（[src/forms_widgets.rs](src/forms_widgets.rs)）：色块、上传按钮与「No file chosen」、number 的装饰宽度与上下调节按钮（仅自动聚焦时可见）；`appearance: none` 的 meter 渐变。文件选择等平台对话框不建模。
   - 块容器里 `display: block` 的控件按 fit-content 取宽（`ShouldBlockContainerChildStretchAutoInlineSize`）；块向滚动容器的行内块基线合成到外边距盒底（`ForceInlineBaselineSynthesis`）；不确定 progress 画虚拟时钟 0 时刻的帧。
+  - fieldset / legend（[src/fieldset_layout.rs](src/fieldset_layout.rs)）：按 `FieldsetLayoutAlgorithm` 把渲染的 legend 排进块起始边框（fit-content 宽、比边框矮时居中、auto 外边距或 text-align 对齐），其余内容作为独立格式化上下文从边框与 legend 的较大者之下开始。边框在 legend 处的断口（`FieldsetPainter` 的 clip-out）尚未绘制；弹性 / 网格与竖排 fieldset 走通用路径。
   - 焦点 / 悬停态与 `accent-color` 尚未建模。
 
 ## 实现来源
