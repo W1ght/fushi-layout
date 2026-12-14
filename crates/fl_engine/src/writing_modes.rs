@@ -254,7 +254,7 @@ pub(crate) fn sideways_linear(style: &ComputedStyle) -> Linear {
     if is_inline_reversed(style) {
         [0., 1., 1., 0.]
     } else {
-        [0., 1., -1., 0.]
+        crate::frame::SIDEWAYS
     }
 }
 

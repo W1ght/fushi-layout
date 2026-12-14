@@ -1038,7 +1038,7 @@ impl CounterStyleMap {
     }
 
     /// 预定义样式加上作者 `@counter-style` 规则（按出现顺序，后者覆盖同名前者）。
-    pub fn with_rules(author: impl IntoIterator<Item = &CounterStyleRule>) -> Self {
+    pub fn with_rules<'a>(author: impl IntoIterator<Item = &'a CounterStyleRule>) -> Self {
         let mut rules: BTreeMap<String, CounterStyleRule> = predefined_rules()
             .into_iter()
             .map(|r| (r.name.clone(), r))
@@ -1115,7 +1115,7 @@ impl CounterStyleMap {
             }
         }
         // 回退链再次遇到同一样式时改用 decimal（Blink `is_in_fallback_`）。
-        if visited.iter().any(|n| *n == style.name) {
+        if visited.contains(&style.name) {
             let decimal = &self.styles["decimal"];
             return self.generate(decimal, value, &mut vec![decimal.name.clone()]);
         }
@@ -1320,7 +1320,7 @@ fn symbolic_algorithm(value: u32, n: usize) -> Option<Vec<usize>> {
         return None;
     }
     let index = ((value - 1) % n32) as usize;
-    let reps = (u64::from(value) + u64::from(n32) - 1) / u64::from(n32);
+    let reps = u64::from(value).div_ceil(u64::from(n32));
     if reps > LENGTH_LIMIT as u64 {
         return None;
     }
@@ -1523,14 +1523,12 @@ fn cjk_ideographic(mut number: u32, table: &CjkTable, style: Cjk) -> String {
         if a == NO {
             continue;
         }
-        if a != DIGIT0 || (chinese && last != DIGIT0) {
-            if table.chars[a] != 0 {
-                out.push(ch(a));
-                if table.lang == CjkLang::Korean
-                    && matches!(a, SECOND_GROUP | THIRD_GROUP | FOURTH_GROUP)
-                {
-                    out.push(' ');
-                }
+        if (a != DIGIT0 || (chinese && last != DIGIT0)) && table.chars[a] != 0 {
+            out.push(ch(a));
+            if table.lang == CjkLang::Korean
+                && matches!(a, SECOND_GROUP | THIRD_GROUP | FOURTH_GROUP)
+            {
+                out.push(' ');
             }
         }
         last = a;

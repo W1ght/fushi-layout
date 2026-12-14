@@ -4847,7 +4847,7 @@ impl<'a> LayoutContext<'a> {
                 let edges = self.place_single_line_with_ruby(
                     line_items,
                     ParagraphContext::around(&items, line.range.start, trim_end),
-                    &container_style,
+                    container_style,
                     origin_x,
                     geoms[line_idx],
                     max_width,
@@ -4861,7 +4861,7 @@ impl<'a> LayoutContext<'a> {
                     ParagraphContext::around(&items, line.range.start, trim_end),
                     items.get(line.range.end),
                     container_id,
-                    &container_style,
+                    container_style,
                     origin_x,
                     geoms[line_idx],
                     max_width,
@@ -4906,7 +4906,7 @@ impl<'a> LayoutContext<'a> {
             }
             // 块包在行内：容器本身是行内盒，匿名块里的每行也是它的一个片段。
             if container_style.display == Display::Inline {
-                let m = self.resolve_font_metrics(&container_style);
+                let m = self.resolve_font_metrics(container_style);
                 let top = container_style.padding[0] + container_style.border_width[0];
                 let bottom = container_style.padding[2] + container_style.border_width[2];
                 let rect = Rect {
