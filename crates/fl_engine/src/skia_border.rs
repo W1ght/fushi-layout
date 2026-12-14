@@ -76,6 +76,7 @@ impl Ring {
                 radii: corners,
                 widths: Some(sides),
                 color,
+                source: None,
             }, Command::Pop] = commands.get(i * 3..i * 3 + 3)?
             else {
                 return None;

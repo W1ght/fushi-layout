@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" data-fl-theme="fixed">
+<head>
+<meta charset="utf-8">
+<title>contrast-color()：按 WCAG 相对亮度在白、黑中取对比度更高者，相等取白；参数的 alpha 不参与；灰阶分界在 sRGB 117 与 118 之间；currentColor 参数推迟到使用值阶段</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 10px; font-family: var(--fl-font-latin); font-size: 14px; }
+.chip { display: inline-block; width: 70px; padding: 4px; margin: 2px; }
+.a { background: #ffd23f; color: contrast-color(#ffd23f); }
+.b { background: #1b3a6b; color: contrast-color(#1b3a6b); }
+.c { background: rgb(117 117 117); color: contrast-color(rgb(117 117 117)); }
+.d { background: rgb(118 118 118); color: contrast-color(rgb(118 118 118)); }
+.e { background: oklch(70% 0.15 150); color: contrast-color(oklch(70% 0.15 150)); }
+.f { background: rgb(20 20 20 / 0.1); color: contrast-color(rgb(20 20 20 / 0.1)); }
+.g { color: #2a6e3f; }
+.g span { display: inline-block; padding: 4px; background: currentColor; }
+.g span b { color: contrast-color(currentColor); }
+.h { background: contrast-color(color-mix(in oklab, #6a4c93, white 60%)); width: 60px; height: 12px; }
+</style>
+</head>
+<body>
+<span class="chip a">honey</span><span class="chip b">harbour</span><span class="chip c">slate 117</span><span class="chip d">slate 118</span>
+<span class="chip e">fern</span><span class="chip f">mist</span>
+<p class="g"><span><b>moss on stone</b></span></p>
+<div class="h"></div>
+</body>
+</html>

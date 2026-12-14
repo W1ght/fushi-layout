@@ -244,6 +244,7 @@ fn paint_run(
             color: style.color,
             baseline_y: baseline,
             glyphs,
+            source: None,
         },
     ));
     scene.text(&mut runs, id);

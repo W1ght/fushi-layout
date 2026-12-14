@@ -7,7 +7,8 @@
 //!   传递函数及其近似 `powf_`）
 //!
 //! 运算一律按 C++ 原式的单 / 双精度提升顺序书写（`float * double` 先升双精度再截回单精度），
-//! Rust 不做浮点收缩，与 Chrome x86-64 基线（无 FMA）一致。超越函数走 `libm`，各平台逐位相同。
+//! Rust 不做浮点收缩，与 Chrome x86-64 基线（无 FMA）一致。Blink 调 C 库的 `powf` / `cosf` / `sinf` /
+//! `atan2f` 走 [`super::glibc_mathf`]（参考端 glibc 2.43 的算法逐位移植），其余超越函数走 `libm`，各平台逐位相同。
 //!
 //! 色域映射：Blink 的 `kBakedGamutMapping` 在锁定版本默认关闭，`toSkColor4f()` 不做 CSS Color 4
 //! 色域映射，越界分量留到绘制时由 Skia `Sk4f_toL32` 截断。这里照此实现（[`Color::to_rgba8`]）；
@@ -346,14 +347,14 @@ fn tf_eval_ext(t: &Tf, x: f32) -> f32 {
     if t.g == 1.0 {
         return sign * (base + t.e);
     }
-    sign * (libm::powf(base, t.g) + t.e)
+    sign * (super::glibc_mathf::powf(base, t.g) + t.e)
 }
 
 /// `skia/ext/skcms_ext.cc` 的 `TransferFunction_invert`。
 fn tf_invert_ext(src: &Tf) -> Option<Tf> {
     let mut inv = tf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     let d_l = src.c * src.d + src.f;
-    let d_r = libm::powf(src.a * src.d + src.b, src.g) + src.e;
+    let d_r = super::glibc_mathf::powf(src.a * src.d + src.b, src.g) + src.e;
     if (d_l - d_r).abs() > 1.0 / 512.0 {
         return None;
     }
@@ -362,7 +363,7 @@ fn tf_invert_ext(src: &Tf) -> Option<Tf> {
         inv.c = 1.0 / src.c;
         inv.f = -src.f / src.c;
     }
-    let k = libm::powf(src.a, -src.g);
+    let k = super::glibc_mathf::powf(src.a, -src.g);
     inv.g = 1.0 / src.g;
     inv.a = k;
     inv.b = -k * src.e;
@@ -382,7 +383,7 @@ fn tf_invert_ext(src: &Tf) -> Option<Tf> {
     if s < inv.d {
         inv.f = 1.0 - sign * inv.c * s;
     } else {
-        inv.e = 1.0 - sign * libm::powf(inv.a * s + inv.b, inv.g);
+        inv.e = 1.0 - sign * super::glibc_mathf::powf(inv.a * s + inv.b, inv.g);
     }
     Some(inv)
 }
@@ -568,9 +569,9 @@ const OKLAB_TO_LMS: M3 = [
 
 fn pow_ext(x: f32, p: f32) -> f32 {
     if x < 0.0 {
-        -libm::powf(-x, p)
+        -super::glibc_mathf::powf(-x, p)
     } else {
-        libm::powf(x, p)
+        super::glibc_mathf::powf(x, p)
     }
 }
 
@@ -605,7 +606,7 @@ pub(crate) fn xyzd50_to_lab(x: f32, y: f32, z: f32) -> V3 {
         if t <= delta_limit {
             (841.0f32 / 108.0) * t + (16.0f32 / 116.0)
         } else {
-            libm::powf(t, 1.0f32 / 3.0)
+            super::glibc_mathf::powf(t, 1.0f32 / 3.0)
         }
     };
     let x = f(x / D50_X);
@@ -721,13 +722,17 @@ pub(crate) fn xyzd50_to_oklab(x: f32, y: f32, z: f32) -> V3 {
 pub(crate) fn lch_to_lab(l: f32, c: f32, h: f32) -> V3 {
     [
         l,
-        c * libm::cosf(deg_to_rad(h)),
-        c * libm::sinf(deg_to_rad(h)),
+        c * super::glibc_mathf::cosf(deg_to_rad(h)),
+        c * super::glibc_mathf::sinf(deg_to_rad(h)),
     ]
 }
 
 pub(crate) fn lab_to_lch(l: f32, a: f32, b: f32) -> V3 {
-    [l, (a * a + b * b).sqrt(), rad_to_deg(libm::atan2f(b, a))]
+    [
+        l,
+        (a * a + b * b).sqrt(),
+        rad_to_deg(super::glibc_mathf::atan2f(b, a)),
+    ]
 }
 
 /// `r / 255.0`：双精度除法后截回单精度。
@@ -899,7 +904,7 @@ impl Color {
             alpha_none: alpha.is_none(),
         };
         if space.lightness_first() && !c.p[0].is_nan() {
-            let top = if matches!(space, Space::Lab | Space::Lch) {
+            let top: f32 = if matches!(space, Space::Lab | Space::Lch) {
                 100.0
             } else {
                 1.0

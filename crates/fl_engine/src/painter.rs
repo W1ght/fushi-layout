@@ -5,6 +5,7 @@ use fl_engine::{
     fragments::Rect as Bounds,
     frame::{Clip, Command, Frame, SCHEMA},
     images::Image,
+    style::paint_color::Source,
 };
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
@@ -71,6 +72,7 @@ pub(crate) fn next_cover(
         widths,
         color,
         radii,
+        source: None,
     } = cmd
     else {
         return None;
@@ -114,7 +116,58 @@ fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
     }
 }
 
+/// fl-display/2 `source`：Chrome 走 Skia 光栅流水线的颜色。tiny-skia 只接受 [0, 1] 的颜色，
+/// 低精度混合又用近似的 `div255`，都与 Chrome 不同，所以先把同一图元用不透明白色画到透明
+/// 画布上取得覆盖率（alpha 即覆盖率，与颜色无关），再按 `paint_color::Source::blend`
+/// 逐像素做 Chrome 的预乘、量化与混合。
+fn draw_raster_pipeline(
+    surface: &mut Pixmap,
+    frame: &Frame,
+    fonts: &FontRegistry,
+    command: &Command,
+    source: [f32; 4],
+) -> Result<(), String> {
+    let mut white = command.clone();
+    match &mut white {
+        Command::Box { color, source, .. } | Command::GlyphRun { color, source, .. } => {
+            *color = [255; 4];
+            *source = None;
+        }
+        _ => return Ok(()),
+    }
+    let single = Frame {
+        schema: frame.schema.clone(),
+        viewport: frame.viewport,
+        dpr: frame.dpr,
+        fonts: frame.fonts.clone(),
+        images: frame.images.clone(),
+        commands: vec![white],
+    };
+    let coverage = draw_on(&single, fonts, None)?;
+    let source = Source::from_skia_input(source);
+    for (dst, cov) in surface
+        .data_mut()
+        .chunks_exact_mut(4)
+        .zip(coverage.data().chunks_exact(4))
+    {
+        if cov[3] != 0 {
+            let out = source.blend([dst[0], dst[1], dst[2], dst[3]], cov[3]);
+            dst.copy_from_slice(&out);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
+    draw_on(frame, fonts, Some(Color::WHITE))
+}
+
+/// `background` 为 `None` 时从透明画布开始（取覆盖率用）。
+fn draw_on(
+    frame: &Frame,
+    fonts: &FontRegistry,
+    background: Option<Color>,
+) -> Result<Pixmap, String> {
     if frame.schema != SCHEMA {
         return Err("未知绘制协议".into());
     }
@@ -127,7 +180,9 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     }
     let blank = || Pixmap::new(w, h).ok_or("创建画布失败");
     let mut surface = blank()?;
-    surface.fill(Color::WHITE);
+    if let Some(background) = background {
+        surface.fill(background);
+    }
     let mut stack: Vec<(Pixmap, f64, Option<&Clip>)> = Vec::new();
     let faces = frame
         .fonts
@@ -145,6 +200,15 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
             continue;
         }
         match item {
+            // 极小的 alpha 量化为 0 时，高精度源仍可能可见，所以不按 `color` 的 alpha 跳过。
+            Command::Box {
+                source: Some(source),
+                ..
+            }
+            | Command::GlyphRun {
+                source: Some(source),
+                ..
+            } => draw_raster_pipeline(&mut surface, frame, fonts, item, *source)?,
             Command::Push { opacity, clip } => {
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
@@ -171,6 +235,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 radii,
                 widths,
                 color,
+                source: None,
             } => {
                 if color[3] == 0 {
                     continue;
@@ -232,6 +297,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 color,
                 glyphs,
                 linear,
+                source: None,
             } => {
                 let face = faces
                     .get(*font)
@@ -295,6 +361,7 @@ mod tests {
             radii: [[0.; 2]; 4],
             widths,
             color,
+            source: None,
         }
     }
 

@@ -1,4 +1,4 @@
-//! 线性渐变在最终定位后按设备像素采样，沿用 fl-display/1 的内嵌图片资源。
+//! 线性渐变在最终定位后按设备像素采样，沿用 fl-display/2 的内嵌图片资源。
 //! 颜色停止点规则见 CSS Images 3 §3.4，透明通道按预乘 sRGB 插值。
 use super::{
     parse_length_percentage, split_top_level, split_top_level_ws, CascadedColor, ComputedStyle,

@@ -16,10 +16,63 @@ use skia_safe::{
 use std::collections::BTreeMap;
 use tiny_skia::Pixmap;
 
+thread_local! {
+    /// 当前命令的光栅流水线源色（fl-display/2 `source`），由 [`RasterPipelineSource`] 设置。
+    static RP_SOURCE: std::cell::Cell<Option<[f32; 4]>> = const { std::cell::Cell::new(None) };
+}
+
 fn ink([r, g, b, a]: [u8; 4]) -> Paint {
     let mut p = Paint::default();
-    p.set_color(Color::from_argb(a, r, g, b));
+    match RP_SOURCE.with(std::cell::Cell::get) {
+        // 交给 Skia 浮点色，由 Skia 自己 premul() 并选低 / 高精度流水线，与 Chrome 相同。
+        Some([sr, sg, sb, sa]) => {
+            p.set_color4f(skia_safe::Color4f::new(sr, sg, sb, sa), None);
+        }
+        None => {
+            p.set_color(Color::from_argb(a, r, g, b));
+        }
+    }
     p
+}
+
+/// 带 `source` 的命令按 Chrome 走 Skia 光栅流水线绘制。本端画布没有色彩空间，
+/// `SkBlitter::UseLegacyBlitter` 不会因颜色越界而放弃旧式绘制器，所以压入一个不透明白色的
+/// 着色器裁剪：`SkBlitter::Choose` 见到裁剪着色器一律用光栅流水线。白色裁剪的覆盖率为
+/// 255 / 1.0，低精度 `div255(x*255)` 与高精度 `x*1.0` 都原样返回，不改变结果；源色已由引擎
+/// 预先 `clamp_01`（`paint_color::skia_source`），抵消了裁剪着色器让常量折叠失效的影响。
+struct RasterPipelineSource<'a> {
+    canvas: &'a Canvas,
+    count: usize,
+}
+
+impl<'a> RasterPipelineSource<'a> {
+    fn enter(canvas: &'a Canvas, command: &Command) -> Option<Self> {
+        let (Command::Box {
+            source: Some(source),
+            ..
+        }
+        | Command::GlyphRun {
+            source: Some(source),
+            ..
+        }) = command
+        else {
+            return None;
+        };
+        let count = canvas.save();
+        canvas.clip_shader(
+            skia_safe::shaders::color(Color::WHITE),
+            skia_safe::ClipOp::Intersect,
+        );
+        RP_SOURCE.with(|cell| cell.set(Some(*source)));
+        Some(Self { canvas, count })
+    }
+}
+
+impl Drop for RasterPipelineSource<'_> {
+    fn drop(&mut self) {
+        RP_SOURCE.with(|cell| cell.set(None));
+        self.canvas.restore_to_count(self.count);
+    }
 }
 
 fn shape(r: Bounds, radii: Radii, dpr: f64) -> RRect {
@@ -47,11 +100,13 @@ fn draw_centered_stroke(canvas: &Canvas, dpr: f64, pair: &[Command]) -> Result<b
         radii: corners,
         widths: None,
         color: fill,
+        source: None,
     }, Command::Box {
         rect: outer,
         radii,
         widths: Some(widths),
         color: edge,
+        source: None,
     }, ..] = pair
     else {
         return Ok(false);
@@ -429,6 +484,8 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
         if index < next_index || consumed == Some(index) {
             continue;
         }
+        // 带 source 的命令在本次迭代内走光栅流水线（离开作用域时恢复画布状态）。
+        let _raster_pipeline = RasterPipelineSource::enter(canvas, command);
         match command {
             Command::Push { opacity, clip } => {
                 if skia_border::draw(canvas, dpr, &commands[index..])? {
@@ -454,16 +511,18 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 radii,
                 widths,
                 color,
+                source,
             } => {
                 // 不透明实线边框逐边内缩半个边宽，缺边的宽度为零，不阻止其余边收缩。
                 // 先填满圆角再描边会在外弧叠加两次抗锯齿覆盖，漏出错误的背景色。
                 // https://chromium.googlesource.com/chromium/src/+/158.0.8127.88/third_party/blink/renderer/core/paint/box_painter_base.cc
-                if widths.is_none() && *radii != [[0.; 2]; 4] {
+                if widths.is_none() && *radii != [[0.; 2]; 4] && source.is_none() {
                     if let Some(Command::Box {
                         rect: outer,
                         radii: corners,
                         widths: Some(stroke),
                         color: edge,
+                        source: None,
                     }) = commands.get(index + 1)
                     {
                         if outer == rect
@@ -584,6 +643,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 color,
                 glyphs,
                 linear,
+                ..
             } => {
                 use std::collections::btree_map::Entry;
                 let face = match instances.entry((*font, *font_weight)) {
@@ -643,6 +703,7 @@ mod tests {
             radii: [[0.; 2]; 4],
             widths,
             color,
+            source: None,
         }
     }
 
@@ -662,6 +723,7 @@ mod tests {
             radii,
             widths: None,
             color,
+            source: None,
         }]);
         frame.viewport = [100., 150.];
         frame.dpr = 2.;
@@ -728,6 +790,7 @@ mod tests {
             radii: [[0., 0.], [4., 4.], [4., 4.], [0., 0.]],
             widths: Some([2., 2., 2., 0.]),
             color: [0, 0, 0, 255],
+            source: None,
         }]);
         for dpr in [1., 1.5, 2., 3.] {
             frame.dpr = dpr;

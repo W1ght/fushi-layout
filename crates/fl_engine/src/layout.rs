@@ -3820,6 +3820,7 @@ impl<'a> LayoutContext<'a> {
                         radii,
                         widths: None,
                         color,
+                        source: None,
                     });
                     // 旧协议没有裁剪指令，只导出本片段的填充矩形。
                     scene.legacy.push(DisplayItem::FillRect {
@@ -3892,12 +3893,28 @@ impl<'a> LayoutContext<'a> {
                     | crate::style::TableRole::Row
             ) {
                 self.paint_table_background(id, scene, transformed);
-            } else if let Some(parts) = self.tracks.fragments.get(&id) {
-                for &part in parts {
-                    scene.background_item(part, radii, style.background_color, transformed);
-                }
             } else {
-                scene.background_item(rect, radii, style.background_color, transformed);
+                // 走 Skia 光栅流水线的背景色附带浮点源色（paint_color）。
+                let source = style.background_paint_color().source;
+                if let Some(parts) = self.tracks.fragments.get(&id) {
+                    for &part in parts {
+                        scene.background_item_source(
+                            part,
+                            radii,
+                            style.background_color,
+                            source,
+                            transformed,
+                        );
+                    }
+                } else {
+                    scene.background_item_source(
+                        rect,
+                        radii,
+                        style.background_color,
+                        source,
+                        transformed,
+                    );
+                }
             }
         }
         if let Some(parts) = self.tracks.fragments.get(&id) {
@@ -8336,6 +8353,10 @@ impl<'a> LayoutContext<'a> {
                         color,
                         baseline_y,
                         glyphs: abs_glyphs,
+                        // 片段颜色取自 owner 的样式；两者一致时附上光栅流水线源色。
+                        source: Some(self.style(owner))
+                            .filter(|st| st.glyph_color() == color)
+                            .and_then(|st| st.glyph_paint().source),
                     },
                 );
             }
@@ -8382,6 +8403,7 @@ impl<'a> LayoutContext<'a> {
                     color: style.glyph_color(),
                     baseline_y,
                     glyphs,
+                    source: style.glyph_paint().source,
                 },
             );
             let offset = self.horizontal_paint_offset(owner, container_id, geom, baseline_y);
@@ -8768,6 +8790,7 @@ impl<'a> LayoutContext<'a> {
                 color: style.glyph_color(),
                 baseline_y: baseline,
                 glyphs,
+                source: style.glyph_paint().source,
             },
         );
         self.display_items.record_horizontal(paint_start, 0.);
@@ -9211,6 +9234,7 @@ impl<'a> LayoutContext<'a> {
                     color: style.glyph_color(),
                     baseline_y: baseline_x,
                     glyphs: abs_glyphs,
+                    source: style.glyph_paint().source,
                 },
             );
         }
@@ -9328,6 +9352,7 @@ impl<'a> LayoutContext<'a> {
                     color: style.glyph_color(),
                     baseline_y,
                     glyphs: abs_glyphs,
+                    source: style.glyph_paint().source,
                 },
             );
         }

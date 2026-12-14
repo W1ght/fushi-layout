@@ -76,7 +76,7 @@ fn term(group: &str, depth: usize) -> Option<bool> {
         ),
         "color" | "background-color" | "border-color" => super::css_colors::is_color(value),
         "accent-color" => value == "auto" || super::css_colors::is_color(value),
-        "color-scheme" => super::button::scheme(value, false).is_some(),
+        "color-scheme" => super::color_scheme::parse(value).is_some(),
         "forced-color-adjust" => matches!(value, "auto" | "none" | "preserve-parent-color"),
         "text-align" => parse_text_align(value).is_some(),
         "word-break" => matches!(value, "normal" | "keep-all" | "break-all" | "break-word"),

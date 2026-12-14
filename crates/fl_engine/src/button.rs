@@ -2,22 +2,6 @@
 use super::{CascadedColor, ComputedStyle, DomTree, NodeId};
 use crate::{fragments::Rect, frame::Scene};
 
-pub(super) fn scheme(value: &str, parent: bool) -> Option<bool> {
-    let mut light = false;
-    let mut dark = false;
-    for token in value.split_ascii_whitespace() {
-        match token.to_ascii_lowercase().as_str() {
-            "light" | "normal" | "initial" => light = true,
-            "dark" => dark = true,
-            "inherit" | "unset" => return Some(parent),
-            "only" => {}
-            _ => return None,
-        }
-    }
-    // 参考环境以浅色为首选，只有仅支持深色的控件才采用深色主题。
-    (light || dark).then_some(dark && !light)
-}
-
 pub(super) fn disabled(dom: &DomTree, id: NodeId) -> bool {
     if dom.attr(id, "disabled").is_some() {
         return true;

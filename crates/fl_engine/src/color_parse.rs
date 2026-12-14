@@ -1,6 +1,6 @@
 //! CSS Color 4 / 5 的颜色值语法与求值：`rgb()` / `hsl()` / `hwb()` / `lab()` / `lch()` /
 //! `oklab()` / `oklch()` / `color()`、相对颜色语法（`from`）、`color-mix()`、`light-dark()`、
-//! `alpha()` 与系统颜色。
+//! `alpha()`、`contrast-color()` 与系统颜色。
 //!
 //! 解析规则移植 Blink `ColorFunctionParser`（css_color_function_parser.cc）、
 //! `ConsumeColorMixFunction` / `ConsumeColorInterpolationSpace`（css_parsing_utils.cc）、
@@ -14,7 +14,9 @@
 //!   `CompleteDefaultCssSystemColorDefinition` 的默认值，Windows 浅色模式改用系统原生颜色
 //!   （`MapNativeColorsToCssSystemColors`）。平台跟随字形度量后端（参考端平台的同一开关）。
 //! - 含 `currentColor` 的函数要到使用值阶段才能求值，解析结果是 [`Parsed::Deferred`]，
-//!   由 [`resolve_deferred`] 按元素的 `color` 求值。
+//!   由 [`resolve_deferred`] 按元素 `color` 的全精度值（[`Color`]，不是量化后的 8 位值）求值，
+//!   与 Blink 把 `ComputedStyle::Color()` 的 `blink::Color` 直接交给
+//!   `StyleColor::UnresolvedColorFunction::Resolve` 一致。
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -70,15 +72,13 @@ pub(super) fn parse(raw: &str) -> Option<Parsed> {
     })
 }
 
-/// 以 `current`（元素的 `color`）求值一个待求值颜色函数，量化为直通 RGBA8。
-pub(super) fn resolve_deferred(id: DeferredId, current: [u8; 4]) -> [u8; 4] {
+/// 以 `current`（元素 `color` 的全精度值）求值一个待求值颜色函数。
+pub(super) fn resolve_deferred(id: DeferredId, current: Color) -> Color {
     let node = registry()
         .lock()
         .ok()
         .and_then(|reg| reg.nodes.get(id.0 as usize).cloned());
-    node.map_or(current, |n| {
-        n.resolve(Color::from_rgba8(current)).to_rgba8()
-    })
+    node.map_or(current, |n| n.resolve(current))
 }
 
 #[derive(Default)]
@@ -403,6 +403,8 @@ enum Node {
         origin: Box<Node>,
         alpha: Chan,
     },
+    /// `contrast-color(<color>)`。
+    Contrast(Box<Node>),
 }
 
 impl Node {
@@ -441,6 +443,9 @@ impl Node {
                     a.map(|v| v as f32),
                 )
             }
+            Node::Contrast(param) => Color::from_rgba8(super::contrast_color::resolve(
+                param.resolve(current).to_rgba8(),
+            )),
         }
     }
 
@@ -450,6 +455,7 @@ impl Node {
             Node::Current => true,
             Node::Mix { a, b, .. } => a.has_current() || b.has_current(),
             Node::Relative { origin, .. } | Node::AlphaFn { origin, .. } => origin.has_current(),
+            Node::Contrast(param) => param.has_current(),
         }
     }
 
@@ -625,6 +631,7 @@ impl Parser<'_> {
                 "color-mix" => self.color_mix(),
                 "light-dark" => self.light_dark(),
                 "alpha" => self.alpha_function(),
+                "contrast-color" => self.contrast_color(),
                 _ => None,
             },
             _ => None,
@@ -676,6 +683,15 @@ impl Parser<'_> {
             }
             .fold(),
         )
+    }
+
+    /// `contrast-color(<color>)`：恰好一个颜色参数（`ConsumeContrastColorFunction`）。
+    fn contrast_color(&mut self) -> Option<Node> {
+        let param = self.color()?;
+        if !self.eat(&Tok::Close) {
+            return None;
+        }
+        Some(Node::Contrast(Box::new(param)).fold())
     }
 
     /// `color-mix([in <space> [<hue> hue]] ,? <color> <pct>?, <color> <pct>?)`。
@@ -1227,8 +1243,63 @@ mod tests {
         let Some(Parsed::Deferred(id)) = parse("color-mix(in srgb, currentColor, white)") else {
             panic!("应当推迟求值");
         };
-        assert_eq!(resolve_deferred(id, [0, 0, 0, 255]), [128, 128, 128, 255]);
+        assert_eq!(
+            resolve_deferred(id, Color::from_rgba8([0, 0, 0, 255])).to_rgba8(),
+            [128, 128, 128, 255]
+        );
         assert_eq!(parse("currentcolor"), Some(Parsed::Current));
+    }
+
+    #[test]
+    fn current_color_keeps_full_precision() {
+        // oklch(60% 0.1 200) 的 sRGB 分量不是 1/255 的整数倍；按 8 位还原后再混合，
+        // 结果与按全精度混合可能差 1。这里检查混合确实用的是全精度值。
+        let Some(Parsed::Color(exact)) = parse("oklch(60% 0.1 200)") else {
+            panic!();
+        };
+        let Some(Parsed::Deferred(id)) = parse("color-mix(in oklab, currentColor 37%, white)")
+        else {
+            panic!();
+        };
+        let Some(Parsed::Color(direct)) =
+            parse("color-mix(in oklab, oklch(60% 0.1 200) 37%, white)")
+        else {
+            panic!();
+        };
+        assert_eq!(resolve_deferred(id, exact), direct);
+        let Some(Parsed::Deferred(rel)) = parse("oklch(from currentColor l c calc(h + 30))") else {
+            panic!();
+        };
+        let Some(Parsed::Color(rel_direct)) =
+            parse("oklch(from oklch(60% 0.1 200) l c calc(h + 30))")
+        else {
+            panic!();
+        };
+        assert_eq!(resolve_deferred(rel, exact), rel_direct);
+    }
+
+    #[test]
+    fn contrast_color_parses_and_resolves() {
+        assert_eq!(rgba("contrast-color(white)"), Some([0, 0, 0, 255]));
+        assert_eq!(rgba("contrast-color(navy)"), Some([255, 255, 255, 255]));
+        assert_eq!(
+            rgba("contrast-color(rgb(255 255 0 / 0.2))"),
+            Some([0, 0, 0, 255])
+        );
+        assert_eq!(
+            rgba("contrast-color(color-mix(in srgb, black, white 80%))"),
+            Some([0, 0, 0, 255])
+        );
+        assert!(parse("contrast-color()").is_none());
+        assert!(parse("contrast-color(red, blue)").is_none());
+        assert!(parse("contrast-color(red max)").is_none());
+        let Some(Parsed::Deferred(id)) = parse("contrast-color(currentColor)") else {
+            panic!("应当推迟求值");
+        };
+        assert_eq!(
+            resolve_deferred(id, Color::from_rgba8([20, 20, 20, 255])).to_rgba8(),
+            [255, 255, 255, 255]
+        );
     }
 
     #[test]

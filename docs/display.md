@@ -1,4 +1,4 @@
-# 绘制帧 fl-display/1
+# 绘制帧 fl-display/2
 
 `fl_engine::pipeline::render_frame` 一次返回旧版布局输出、这一帧使用的字体注册表和版本化的 `Frame`。调用方传入解析后的 DOM、基准目录、原有 `RenderOptions` 和书写方向、主题、缩放参数 `Axes`。无须绘制资源时可以用 `pipeline::render` 或旧版 `render_html` / `render_file`。对照用的 `fl-tree/1` 没有变更。
 
@@ -8,10 +8,28 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 ## 资源与坐标
 
-- `schema` 必须为 `fl-display/1`。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。CSS Color 4 / 5 的颜色（`oklch()`、`lab()`、`color()`、`color-mix()`、相对颜色等）在引擎内按 Blink 与 skcms 的单精度运算转到 sRGB，不做色域映射，再按 Skia `Sk4f_toL32` 截到 [0, 255]，绘制端不需要再做颜色空间转换。
+- `schema` 必须为 `fl-display/2`。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。CSS Color 4 / 5 的颜色（`oklch()`、`lab()`、`color()`、`color-mix()`、相对颜色、`contrast-color()` 等）在引擎内按 Blink 与 skcms 的单精度运算转到 sRGB，不做色域映射，再按 Skia `Sk4f_toL32` 截到 [0, 255]，绘制端不需要再做颜色空间转换。颜色路径里 Blink 调 C 库的 `powf` / `cosf` / `sinf` / `atan2f` 按参考端 glibc 2.43 的实现逐位移植（`crates/fl_engine/src/glibc_mathf.rs`）。
+- 纯色的预乘见下节「半透明颜色的预乘」：`box` 与 `glyph_run` 可带可选的 `source`。
 - `fonts` 的数组下标是帧内编号。`sha256` 对加载到整形器的字体字节计算，WOFF 容器已解码。`face_index` 是文件内的字体索引，`family` 用于在本次注册表内查找。外部绘制端应以摘要与索引校验实际字体，按字重设置变体轴。帧只携带字体标识，跨进程时宿主仍需提供相同的文件。
 - `images` 是内嵌图像资源表。相同内容复用同一编号。绘制端仅解码支持的内嵌格式，不能因资源引用而主动访问外网或文件系统。
 - 帧与引擎的字素矩形来自同一次布局。最终位置已包含匿名块平移、边距折叠、元素定位和变换。无需再根据 DOM 重新排版。
+
+## 半透明颜色的预乘（`source`）
+
+Chrome 把 CSS 颜色以单精度直通色（`SkColor4f`，扩展 sRGB）交给 Skia，CPU 栅格化按 `SkBlitter::Choose` 走两条路（Skia `70d936b6`，见 `crates/fl_engine/src/paint_color.rs`）：
+
+| 条件 | 绘制器 | 源色 | src-over 与覆盖率 |
+|---|---|---|---|
+| 四个分量都在 [0, 1]（`fitsInBytes`），src-over、不抖动 | 旧式 `SkARGB32_Blitter` | 先 `Sk4f_toL32` 量化直通色，再 `SkPreMultiplyColor` 预乘 | 旧式整数混合 |
+| 某分量越出 [0, 1] | `SkRasterPipelineBlitter` | 先单精度预乘 `c*a`，常量折叠只 `clamp_01`；三个分量都在 [0, a] 时进低精度（`(p*255+0.5)` 截断），否则进高精度保持浮点 | 低精度：`s + div255_accurate(d*(255-sa))`，覆盖率 `div255(d*(255-c) + v*c)`，`div255 = (v+255)>>8`；高精度：`fma(d, 1-sa, s)`、`fma(v-d, c, d)`，目标按 `u8*(1/255.0f)` 读入，写回 `cvtps` 就近舍入到偶数；不透明时 src-over 降为 src |
+
+色域内的颜色只用 `color`，与 /1 相同。越界的颜色（`lab()` / `oklch()` / `color(display-p3 …)` / `color-mix()` 常见）在 `box` 与 `glyph_run` 上额外带 `source: [r, g, b, a]`：交给 Skia 的直通浮点色，引擎已预先做掉 `clamp_01`（负分量取 0；`c*a > 1` 的分量取一个使 `s*a` 舍入为 1 的值；不透明时截到 1），所以 Skia 自己的 `premul()` 恰好得到 Chrome 折叠后的预乘值。`color` 仍是 `Sk4f_toL32` 的直通值，不认识 `source` 的读取方按 /1 绘制，只差预乘的舍入。
+
+- Windows 原生端把 `source` 交给 `SkPaint::setColor4f`，并压入不透明白色的着色器裁剪强制走光栅流水线（本端画布没有色彩空间，否则 Skia 会因 `cs == nullptr` 跳过越界检查而用旧式绘制器）；白色裁剪的覆盖率在低精度 `div255(x*255)` 与高精度 `x*1.0` 下都原样返回。
+- tiny-skia 端只接受 [0, 1] 的颜色、低精度混合用近似 `div255`，因此先用不透明白色把同一图元画到透明画布取覆盖率，再按上表逐像素混合（`paint_color::Source::blend`）。
+- 目前背景色（`background-color`）与文字填色带 `source`；边框、装饰线、阴影等仍只有 `color`。
+
+/2 只在 /1 上做了加法：去掉 `source` 字段、把 `schema` 改回 `fl-display/1` 即得到等价的 /1 帧。
 
 ## 顺序与嵌套
 

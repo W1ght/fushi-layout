@@ -317,6 +317,7 @@ dependencies = [
  "icu_segmenter",
  "libm",
  "miniz_oxide 0.8.9",
+ "pxfm",
  "resvg",
  "rustybuzz",
  "serde",

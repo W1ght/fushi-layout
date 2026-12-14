@@ -1,4 +1,4 @@
-//! fl-display/1：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
+//! fl-display/2：与对照树独立的绘制协议（/2 在 /1 上只做加法：`box` 与 `glyph_run` 可带 `source`）。字体按文件摘要和 face index 寻址。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -23,7 +23,7 @@ pub(crate) mod tiles;
 #[path = "windows_marks.rs"]
 mod windows_marks;
 
-pub const SCHEMA: &str = "fl-display/1";
+pub const SCHEMA: &str = "fl-display/2";
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
@@ -74,6 +74,10 @@ pub enum Command {
         radii: Radii,
         widths: Option<[f64; 4]>,
         color: [u8; 4],
+        /// fl-display/2：Chrome 在这里走 Skia 光栅流水线（颜色越出 [0, 1]）时交给 Skia 的
+        /// 直通浮点色，绘制端按它先预乘再量化；走旧式绘制器时省略，按 `color` 绘制。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
     Image {
         resource: usize,
@@ -87,6 +91,9 @@ pub enum Command {
         color: [u8; 4],
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
+        /// 同 `Box::source`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
 }
 
@@ -160,8 +167,25 @@ impl Scene {
     }
 
     pub fn background_item(&mut self, rect: Rect, radii: Radii, color: [u8; 4], transformed: bool) {
+        self.background_item_source(rect, radii, color, None, transformed);
+    }
+
+    /// 同 [`Scene::background_item`]，并附上光栅流水线源色（`source`，见 docs/display.md）。
+    pub(crate) fn background_item_source(
+        &mut self,
+        rect: Rect,
+        radii: Radii,
+        color: [u8; 4],
+        source: Option<[f32; 4]>,
+        transformed: bool,
+    ) {
         let rect = if transformed { rect } else { snapped(rect, 1.) };
         self.box_item(rect, radii, None, color);
+        if let (Some(source), Some(Command::Box { source: slot, .. })) =
+            (source, self.commands.last_mut())
+        {
+            *slot = Some(source);
+        }
     }
 
     /// 同色边框保持一条命令。分色时只细分相邻边交界处，避免半透明角被画两遍。
@@ -238,6 +262,7 @@ impl Scene {
                     radii,
                     widths: Some(widths),
                     color: colors[i],
+                    source: None,
                 });
                 self.commands.push(Command::Pop);
                 self.legacy.push(DisplayItem::FillRect {
@@ -351,6 +376,7 @@ impl Scene {
             radii,
             widths,
             color,
+            source: None,
         });
         self.legacy.push(match widths {
             None => DisplayItem::FillRect {
@@ -516,6 +542,7 @@ impl Scene {
                     font_weight,
                     color,
                     glyphs,
+                    source,
                     ..
                 } => {
                     let font = self
@@ -553,6 +580,7 @@ impl Scene {
                         color: *color,
                         linear: *linear,
                         glyphs: glyphs.clone(),
+                        source: *source,
                     });
                 }
                 DisplayItem::TextDecoration {
@@ -592,6 +620,7 @@ impl Scene {
                             radii: [[0.; 2]; 4],
                             widths: None,
                             color: *color,
+                            source: None,
                         });
                     }
                     if matches!(clip, Some(InkClip::Leading(_))) {
@@ -625,6 +654,7 @@ impl Scene {
             // 半像素边框与文字的覆盖率都需要经历这一轮预乘颜色舍入。
             let backdrop = matches!(self.commands.first(),Some(Command::Box {
                 rect,color:[_,_,_,255],widths:None,radii,
+                source: None,
             }) if rect.x==0. && rect.y==0. && rect.width>=viewport[0]
                 && rect.height>=viewport[1] && *radii==[[0.;2];4]);
             self.commands.insert(
