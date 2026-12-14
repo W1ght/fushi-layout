@@ -41,7 +41,12 @@ fn reset_peak() -> usize {
     GLOBAL.current_usage()
 }
 
-const DOM_SHIM_JS: &str = include_str!("../../../crates/fl_script/src/dom_shim.js");
+// 与 fl_script 运行时一致：垫片文件是函数声明，包成函数表达式求值才得到初始化函数，且不写入全局作用域。
+const DOM_SHIM_JS: &str = concat!(
+    "(",
+    include_str!("../../../crates/fl_script/src/dom_shim.js"),
+    "\n)"
+);
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 
 const HTML: &str = r#"<!DOCTYPE html>

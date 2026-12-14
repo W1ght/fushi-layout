@@ -11,9 +11,9 @@ import {
   findRuling,
   formatDivergenceTemplate,
   loadRulings,
-  resolveCargo,
   resolveFlBin,
 } from './compare_refs.mjs';
+import { resolveCargo } from './common.mjs';
 
 test('构建工具拒绝相对路径，优先使用明确指定的绝对路径', () => {
   assert.throws(() => resolveCargo({ CARGO: 'cargo' }), /绝对路径/);
