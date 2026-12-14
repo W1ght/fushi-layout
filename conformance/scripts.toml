@@ -95,6 +95,9 @@ features = [
   "text-wrap-pretty",    # text-wrap: pretty
   "orthogonal-max-inline-size",  # 正交流里 max-inline-size 百分比按子盒行内轴方向的包含块尺寸解析
   "counter-styles",      # 漢数字・かな計数器様式（CSS Counter Styles 3 §7.1.2）与鉤括弧引号
+  "line-edge-trim",      # text-spacing-trim 段首 / 折行行首 / 行末挤压（trim-start、space-first）
+  "text-autospace",      # 表意文字与西文字母、数字之间的自动间距
+  "text-align-justify",  # 两端对齐的字间扩展（text-justify）
 ]
 owners = []
 
@@ -109,6 +112,9 @@ features = [
   "punctuation-trim",
   "font-fallback",
   "counter-styles",      # simp-chinese-* 计数器样式（CSS Counter Styles 3 §7.1.3）与引号
+  "line-edge-trim",
+  "text-autospace",
+  "text-align-justify",
 ]
 owners = []
 
@@ -123,6 +129,9 @@ features = [
   "kinsoku",
   "font-fallback",
   "counter-styles",      # cjk-ideographic / trad-chinese-* / 地支天干计数器样式与引号
+  "line-edge-trim",
+  "text-autospace",
+  "text-align-justify",
 ]
 owners = []
 

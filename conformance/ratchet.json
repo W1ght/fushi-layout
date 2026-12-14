@@ -292,12 +292,24 @@
       "pass": 15,
       "total": 15
     },
+    "han-simplified/line-edge-trim": {
+      "pass": 0,
+      "total": 6
+    },
     "han-simplified/punctuation-trim": {
       "pass": 6,
       "total": 6
     },
     "han-simplified/ruby": {
       "pass": 6,
+      "total": 6
+    },
+    "han-simplified/text-align-justify": {
+      "pass": 0,
+      "total": 6
+    },
+    "han-simplified/text-autospace": {
+      "pass": 0,
       "total": 6
     },
     "han-simplified/vertical": {
@@ -320,12 +332,24 @@
       "pass": 6,
       "total": 6
     },
+    "han-traditional/line-edge-trim": {
+      "pass": 0,
+      "total": 6
+    },
     "han-traditional/punctuation-centered": {
       "pass": 6,
       "total": 6
     },
     "han-traditional/ruby": {
       "pass": 6,
+      "total": 6
+    },
+    "han-traditional/text-align-justify": {
+      "pass": 0,
+      "total": 6
+    },
+    "han-traditional/text-autospace": {
+      "pass": 0,
       "total": 6
     },
     "han-traditional/vertical": {
@@ -388,6 +412,10 @@
       "pass": 12,
       "total": 12
     },
+    "japanese/line-edge-trim": {
+      "pass": 0,
+      "total": 6
+    },
     "japanese/orthogonal-max-inline-size": {
       "pass": 0,
       "total": 0
@@ -407,6 +435,14 @@
     "japanese/tate-chu-yoko": {
       "pass": 9,
       "total": 9
+    },
+    "japanese/text-align-justify": {
+      "pass": 0,
+      "total": 6
+    },
+    "japanese/text-autospace": {
+      "pass": 0,
+      "total": 6
     },
     "japanese/text-orientation": {
       "pass": 0,

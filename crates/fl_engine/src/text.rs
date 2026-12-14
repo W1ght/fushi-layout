@@ -8,6 +8,7 @@
 //! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
 
 mod burmese;
+pub(crate) mod cjk_spacing;
 mod dictbe;
 mod khmer;
 mod lao;
@@ -2071,38 +2072,34 @@ pub struct ShapeOptions<'a> {
     pub extra_features: &'a [Feature],
 }
 
-/// 按 Blink `SetHanKerning` 与 `HanKerning::GetCharType` 判定字符的标点挤压类别。
+/// 按 Blink `HanKerning::GetCharType` 判定字符的标点挤压类别：原始类别见
+/// [`cjk_spacing::han_kerning_char_type`]，句读 / 冒号 / 分号 / 弯引号再按字体字形边界解析。
 fn classify_han_punct(ch: char, data: &HanKerningFontData) -> HanPunctClass {
-    match ch {
-        '‘' | '“' => {
+    use cjk_spacing::HanKerningCharType as Raw;
+    match cjk_spacing::han_kerning_char_type(ch) {
+        Raw::Other => HanPunctClass::Other,
+        Raw::Open => HanPunctClass::Open,
+        Raw::Close => HanPunctClass::Close,
+        Raw::Middle => HanPunctClass::Middle,
+        Raw::OpenNarrow => HanPunctClass::OpenNarrow,
+        Raw::CloseNarrow => HanPunctClass::CloseNarrow,
+        Raw::Dot => data.type_for_dot,
+        Raw::Colon => data.type_for_colon,
+        Raw::Semicolon => data.type_for_semicolon,
+        Raw::OpenQuote => {
             if data.is_quote_fullwidth {
                 HanPunctClass::Open
             } else {
                 HanPunctClass::OpenNarrow
             }
         }
-        '’' | '”' => {
+        Raw::CloseQuote => {
             if data.is_quote_fullwidth {
                 HanPunctClass::Close
             } else {
                 HanPunctClass::CloseNarrow
             }
         }
-        '、' | '。' | '，' | '．' => data.type_for_dot,
-        '：' => data.type_for_colon,
-        '；' => data.type_for_semicolon,
-        '\u{3000}' | '\u{00B7}' | '\u{2027}' | '\u{30FB}' => HanPunctClass::Middle,
-        '「' | '『' | '（' | '〔' | '［' | '｛' | '〈' | '《' | '【' | '〝' | '｟' => {
-            HanPunctClass::Open
-        }
-        '」' | '』' | '）' | '〕' | '］' | '｝' | '〉' | '》' | '】' | '〞' | '〟' | '｠' => {
-            HanPunctClass::Close
-        }
-        _ => match maps::general_category().get(ch) {
-            icu_properties::GeneralCategory::OpenPunctuation => HanPunctClass::OpenNarrow,
-            icu_properties::GeneralCategory::ClosePunctuation => HanPunctClass::CloseNarrow,
-            _ => HanPunctClass::Other,
-        },
     }
 }
 
@@ -2112,9 +2109,11 @@ pub(crate) fn allows_end_trim(ch: char, font: &LoadedFont, opts: ShapeOptions<'_
     // 即使字体提供 halt，也不因此额外增加一个能装下句读点的断行机会。
     // 字体没有 halt / vhal 时 Blink 不做 HanKerning，也就无从压缩。
     // 句读点、冒号、分号即使按字体归为 Close 类，也只参与相邻挤压，不作为行尾压缩对象。
+    // Blink `ShapingLineBreaker` 只对 `MaybeHanKerningClose`（闭括号与闭弯引号）尝试行末挤压，
+    // 句读、冒号、分号的原始类别不在其中。
     let data = font.han_kerning_data(opts.vertical, opts.lang);
     data.has_alternate_spacing
-        && !matches!(ch, '、' | '。' | '，' | '．' | '：' | '；')
+        && cjk_spacing::maybe_han_kerning_close(ch)
         && classify_han_punct(ch, &data) == HanPunctClass::Close
 }
 
@@ -2247,19 +2246,33 @@ fn compute_han_kerning_features(
         .next_char
         .map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
 
+    // 字体有 `chws` / `vchw`（Blink `has_contextual_spacing`）时段内交给字体特性，
+    // 这里只补字体特性管不到的段首（与前文）与段尾（与后文）两处边界。
+    let contextual = font_data.has_contextual_spacing;
+    let last = chars.len() - 1;
     let mut features: Vec<Feature> = Vec::new();
     for (i, &(bs, be, cur)) in chars.iter().enumerate() {
         let prev_t = if i > 0 { chars[i - 1].2 } else { prev_outer };
-        let next_t = if i + 1 < chars.len() {
-            chars[i + 1].2
-        } else {
-            next_outer
-        };
-        if should_kern_open(cur, prev_t) || should_kern_close(next_t, cur) {
+        let next_t = if i < last { chars[i + 1].2 } else { next_outer };
+        let kern_open = (!contextual || i == 0) && should_kern_open(cur, prev_t);
+        let kern_close = (!contextual || i == last) && should_kern_close(next_t, cur);
+        if kern_open || kern_close {
             features.push(Feature::new(tag, 1, bs..be));
         }
     }
     features
+}
+
+/// Blink `font_features.cc`：`text-spacing-trim` 要求挤压相邻标点时默认开启 `chws`
+/// （竖排直立字形为 `vchw`）。引擎不支持 `font-feature-settings`，不存在需要让位的显式
+/// `halt` / `palt` 设置。
+fn contextual_spacing_feature(vertical: bool) -> Feature {
+    let tag = if vertical {
+        Tag::from_bytes(b"vchw")
+    } else {
+        Tag::from_bytes(b"chws")
+    };
+    Feature::new(tag, 1, ..)
 }
 
 /// CSS Text 3 §8.1 词分隔符（`word-spacing` 作用对象）：U+0020、U+00A0、U+1361、
@@ -2546,6 +2559,7 @@ fn shape_script(
         features.push(Feature::new(Tag::from_bytes(b"clig"), 0, ..));
     }
     if opts.han_kerning {
+        features.push(contextual_spacing_feature(opts.vertical));
         features.extend(compute_han_kerning_features(text, font, opts));
     }
     features.extend_from_slice(opts.extra_features);

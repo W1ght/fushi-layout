@@ -411,7 +411,25 @@ pub enum TextCombineUpright {
 pub enum TextSpacingTrim {
     Normal,
     SpaceAll,
+    /// Blink `kSpaceFirst`：段首不挤压，折行后的行首挤压开标点。
+    SpaceFirst,
     TrimStart,
+}
+
+/// CSS Text 4 `text-autospace`。Blink（CfT 158）只接受 `no-autospace`（初始值）与 `normal`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAutospace {
+    NoAutospace,
+    Normal,
+}
+
+/// CSS Text 4 `text-justify`（Blink `TextJustify`）；`distribute` 在解析时映射为 `inter-character`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextJustify {
+    Auto,
+    None,
+    InterWord,
+    InterCharacter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +509,8 @@ pub struct ComputedStyle {
     pub ruby_overhang: RubyOverhang,
     pub text_combine_upright: TextCombineUpright,
     pub text_spacing_trim: TextSpacingTrim,
+    pub text_autospace: TextAutospace,
+    pub text_justify: TextJustify,
     pub text_emphasis: Option<String>,
     pub(crate) emphasis_color: Option<[u8; 4]>,
     pub(crate) emphasis_under: bool,
@@ -626,6 +646,8 @@ impl ComputedStyle {
             ruby_overhang: RubyOverhang::Auto,
             text_combine_upright: TextCombineUpright::None,
             text_spacing_trim: TextSpacingTrim::Normal,
+            text_autospace: TextAutospace::NoAutospace,
+            text_justify: TextJustify::Auto,
             text_emphasis: None,
             emphasis_color: None,
             emphasis_under: false,
@@ -756,6 +778,8 @@ impl ComputedStyle {
             ruby_overhang: parent.ruby_overhang,
             text_combine_upright: parent.text_combine_upright,
             text_spacing_trim: parent.text_spacing_trim,
+            text_autospace: parent.text_autospace,
+            text_justify: parent.text_justify,
             text_emphasis: parent.text_emphasis.clone(),
             emphasis_color: parent.emphasis_color,
             emphasis_under: parent.emphasis_under,
@@ -2411,8 +2435,25 @@ fn apply_text_declaration(
             style.text_spacing_trim = match val.to_ascii_lowercase().as_str() {
                 "normal" => TextSpacingTrim::Normal,
                 "space-all" => TextSpacingTrim::SpaceAll,
+                "space-first" => TextSpacingTrim::SpaceFirst,
                 "trim-start" => TextSpacingTrim::TrimStart,
                 _ => style.text_spacing_trim,
+            };
+        }
+        "text-autospace" => {
+            style.text_autospace = match val.to_ascii_lowercase().as_str() {
+                "normal" => TextAutospace::Normal,
+                "no-autospace" => TextAutospace::NoAutospace,
+                _ => style.text_autospace,
+            };
+        }
+        "text-justify" => {
+            style.text_justify = match val.to_ascii_lowercase().as_str() {
+                "auto" => TextJustify::Auto,
+                "none" => TextJustify::None,
+                "inter-word" => TextJustify::InterWord,
+                "inter-character" | "distribute" => TextJustify::InterCharacter,
+                _ => style.text_justify,
             };
         }
         "text-emphasis"

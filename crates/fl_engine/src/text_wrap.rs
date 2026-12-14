@@ -299,10 +299,11 @@ impl LayoutContext<'_> {
     ) -> i64 {
         let end = trim_trailing_spaces(items, line.range.start, line.range.end);
         let mut used = line_indent(style, width, first)
-            + self.measure_line_inline_size(
+            + self.measure_line_inline_size_at(
                 &items[line.range.start..end],
                 vertical,
                 ParagraphContext::around(items, line.range.start, end),
+                line.trim_start,
             );
         if let Some(owner) = line.hyphen_owner {
             used += self.hyphen_advance(owner);
@@ -569,6 +570,7 @@ impl LayoutContext<'_> {
             }
             out.push(LineInfo {
                 range: start..c.offset,
+                trim_start: self.line_start_trim(items, start),
                 hyphen_owner: c.hyphen,
             });
             start = c.offset;

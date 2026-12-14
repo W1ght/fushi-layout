@@ -24,6 +24,8 @@ pub(crate) enum HanPunctClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HanKerningFontData {
     pub has_alternate_spacing: bool,
+    /// 字体有 `chws`（竖排 `vchw`）：段内相邻标点交给字体特性（Blink `has_contextual_spacing`）。
+    pub has_contextual_spacing: bool,
     pub is_quote_fullwidth: bool,
     pub type_for_dot: HanPunctClass,
     pub type_for_colon: HanPunctClass,
@@ -34,6 +36,7 @@ impl Default for HanKerningFontData {
     fn default() -> Self {
         Self {
             has_alternate_spacing: false,
+            has_contextual_spacing: false,
             is_quote_fullwidth: false,
             type_for_dot: HanPunctClass::Other,
             type_for_colon: HanPunctClass::Other,
@@ -743,6 +746,15 @@ fn compute_han_kerning_font_data(
     if !has_alternate_spacing {
         return HanKerningFontData::default();
     }
+    let chws_tag = if vertical {
+        ttf_parser::Tag::from_bytes(b"vchw")
+    } else {
+        ttf_parser::Tag::from_bytes(b"chws")
+    };
+    let has_contextual_spacing = face
+        .tables()
+        .gpos
+        .is_some_and(|gpos| gpos.features.index(chws_tag).is_some());
 
     // 与 Blink `HanKerning::FontData` 相同的 10 个探测字符：
     // 0..4 句读（、。，．）、4 冒号（：）、5 分号（；）、6..8 开弯引号（“‘）、8..10 闭弯引号（”’）。
@@ -804,6 +816,7 @@ fn compute_han_kerning_font_data(
 
     HanKerningFontData {
         has_alternate_spacing: true,
+        has_contextual_spacing,
         is_quote_fullwidth,
         type_for_dot,
         type_for_colon,
