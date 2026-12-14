@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="arabic/joining,arabic/line-break">
+<title>Arabic joining across line starts and merged shaping across inline boxes in vertical text</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-arabic); }
+.narrow { width: 4.5em; word-break: break-all; border-right: 2px solid #888; padding-right: 4px; }
+.any { width: 3.8em; overflow-wrap: anywhere; }
+.v { writing-mode: vertical-rl; direction: ltr; height: 9em; display: inline-block; vertical-align: top; margin-left: 1.2em; }
+.vtight { height: 3.5em; word-break: break-all; }
+.c { color: #a03028; }
+.u { text-decoration: underline; }
+.pad { padding-top: 0.3em; background: #e8eef6; }
+</style>
+</head>
+<body>
+<!-- 词内断行：行首字母仍取与上一行末尾相连的形式 -->
+<p class="narrow">والمتسابقون بالمستكشفين فتستضيئون</p>
+<p class="narrow">سي<span class="c">نتظرو</span>نها والمس<span class="u">تقبلي</span>ات</p>
+<p class="any">كالمستنيرين يتساءلون</p>
+<!-- 竖排侧转：只改颜色 / 装饰的边界按整段合并整形，带 padding 的边界靠段外前后文 -->
+<div class="v">نس<span class="c">يم</span> البح<span class="u">ر</span>ي<span class="c">ة</span> لل<span class="pad">ـمـ</span>ساء</div>
+<div class="v vtight">فسيكتبونهاللمتعلمين</div>
+</body>
+</html>
