@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>内联 SVG 描边：stroke-dasharray（奇数项、偏移、百分比）、linejoin、miterlimit、linecap、vector-effect: non-scaling-stroke</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+svg { display: block; margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<svg width="300" height="70">
+<line x1="10" y1="10" x2="290" y2="10" stroke="#333" stroke-width="4" stroke-dasharray="12 6"/>
+<line x1="10" y1="24" x2="290" y2="24" stroke="#333" stroke-width="4" stroke-dasharray="12 6 3"/>
+<line x1="10" y1="38" x2="290" y2="38" stroke="#333" stroke-width="4" stroke-dasharray="12 6" stroke-dashoffset="9"/>
+<line x1="10" y1="52" x2="290" y2="52" stroke="#a33" stroke-width="5" stroke-dasharray="0 10" stroke-linecap="round"/>
+<rect x="10" y="60" width="280" height="6" fill="none" stroke="#36a" stroke-dasharray="2%" stroke-width="1"/>
+</svg>
+<svg width="300" height="80">
+<polyline points="10,70 30,15 50,70" fill="none" stroke="#2a6" stroke-width="10" stroke-linejoin="miter"/>
+<polyline points="70,70 90,15 110,70" fill="none" stroke="#2a6" stroke-width="10" stroke-linejoin="round"/>
+<polyline points="130,70 150,15 170,70" fill="none" stroke="#2a6" stroke-width="10" stroke-linejoin="bevel"/>
+<polyline points="190,70 200,15 210,70" fill="none" stroke="#a62" stroke-width="8" stroke-linejoin="miter" stroke-miterlimit="2"/>
+<polyline points="230,70 240,15 250,70" fill="none" stroke="#a62" stroke-width="8" stroke-linejoin="miter" stroke-miterlimit="12"/>
+<polyline points="268,70 278,15 288,70" fill="none" stroke="#666" stroke-width="8" stroke-linejoin="miter-clip"/>
+</svg>
+<svg width="300" height="50">
+<line x1="20" y1="12" x2="280" y2="12" stroke="#55a" stroke-width="10" stroke-linecap="butt"/>
+<line x1="20" y1="26" x2="280" y2="26" stroke="#55a" stroke-width="10" stroke-linecap="round"/>
+<line x1="20" y1="40" x2="280" y2="40" stroke="#55a" stroke-width="10" stroke-linecap="square"/>
+</svg>
+<svg width="300" height="90" viewBox="0 0 30 9">
+<g transform="scale(1 0.5)">
+<rect x="1" y="2" width="12" height="12" fill="#ddeeff" stroke="#c22" stroke-width="1"/>
+<rect x="16" y="2" width="12" height="12" fill="#ddeeff" stroke="#c22" stroke-width="1" vector-effect="non-scaling-stroke"/>
+</g>
+</svg>
+<svg width="300" height="60">
+<g transform="translate(10 5) scale(4 1)">
+<path d="M 2 10 L 20 40 L 38 10" fill="none" stroke="#183" stroke-width="2" stroke-dasharray="6 3" vector-effect="non-scaling-stroke"/>
+<circle cx="55" cy="25" r="10" fill="#fd8" stroke="#183" stroke-width="2" vector-effect="non-scaling-stroke" paint-order="stroke"/>
+</g>
+</svg>
+<p>Stroke geometry above.</p>
+</body>
+</html>

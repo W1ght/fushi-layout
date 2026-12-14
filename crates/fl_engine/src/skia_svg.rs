@@ -29,7 +29,6 @@ fn supported_at(group: &usvg::Group, depth: usize) -> bool {
                     .is_none_or(|f| matches!(f.paint(), usvg::Paint::Color(_)))
                     && p.stroke().is_none_or(|s| {
                         matches!(s.paint(), usvg::Paint::Color(_))
-                            && s.dasharray().is_none()
                             && s.linejoin() != usvg::LineJoin::MiterClip
                     })
             }
@@ -118,6 +117,13 @@ fn draw_path(canvas: &Canvas, path: &usvg::Path, img: &VectorImage) {
                     usvg::LineJoin::Bevel => paint::Join::Bevel,
                     _ => paint::Join::Miter,
                 });
+            // Blink `StrokeData::SetLineDash`：奇数个间隔重复一遍，交给 SkDashPathEffect；
+            // usvg 已按 SVG 规则把负值与全零的数组归为实线并补成偶数个。
+            if let Some(dashes) = s.dasharray() {
+                if let Some(effect) = skia_safe::PathEffect::dash(dashes, s.dashoffset()) {
+                    paint.set_path_effect(effect);
+                }
+            }
             canvas.draw_path(&geometry, &paint);
         }
     };
