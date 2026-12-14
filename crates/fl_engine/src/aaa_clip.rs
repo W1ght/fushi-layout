@@ -814,8 +814,8 @@ fn quad_discriminant(a: f64, b: f64, c: f64) -> f64 {
     if 3. * rough.abs() >= b2 + ac {
         return rough;
     }
-    let b2_err = b.mul_add(b, -b2);
-    let ac_err = a.mul_add(c, -ac);
+    let b2_err = libm::fma(b, b, -b2);
+    let ac_err = libm::fma(a, c, -ac);
     (b2 - ac) + (b2_err - ac_err)
 }
 
@@ -886,7 +886,7 @@ fn quad_roots_real(a: f64, b: f64, c: f64, solution: &mut [f64]) -> usize {
 
 /// `SkCubics::EvalAt`：`fma(t, fma(t, fma(t, A, B), C), D)`。
 fn cubic_eval_at(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
-    t.mul_add(t.mul_add(t.mul_add(a, b), c), d)
+    libm::fma(t, libm::fma(t, libm::fma(t, a, b), c), d)
 }
 
 /// `SkCubics::RootsReal`。
@@ -902,10 +902,8 @@ fn cubic_roots_real(a: f64, b: f64, c: f64, d: f64, solution: &mut [f64; 3]) -> 
     }
     if double_nearly_zero(d) {
         let mut num = quad_roots_real(a, b, c, solution);
-        for i in 0..num {
-            if double_nearly_zero(solution[i]) {
-                return num;
-            }
+        if solution[..num].iter().any(|&s| double_nearly_zero(s)) {
+            return num;
         }
         solution[num] = 0.;
         num += 1;
@@ -913,10 +911,11 @@ fn cubic_roots_real(a: f64, b: f64, c: f64, d: f64, solution: &mut [f64; 3]) -> 
     }
     if double_nearly_zero(a + b + c + d) {
         let mut num = quad_roots_real(a, a + b, -d, solution);
-        for i in 0..num {
-            if doubles_nearly_equal_ulps(solution[i], 1.) {
-                return num;
-            }
+        if solution[..num]
+            .iter()
+            .any(|&s| doubles_nearly_equal_ulps(s, 1.))
+        {
+            return num;
         }
         solution[num] = 1.;
         num += 1;
@@ -1155,12 +1154,10 @@ fn first_axis_intersection(curve: &[f64; 8], y_direction: bool, intercept: f64) 
     }
     // 常规求根精度不够时退回二分。
     let count = cubic_binary_search_roots_valid_t(a, b, c, d, &mut roots);
-    for &r in &roots[..count] {
-        if close_enough_to_zero(cubic_eval_at(a, b, c, d, r)) {
-            return Some(r);
-        }
-    }
-    None
+    roots[..count]
+        .iter()
+        .copied()
+        .find(|&r| close_enough_to_zero(cubic_eval_at(a, b, c, d, r)))
 }
 
 /// `SkChopMonoCubicAtY` / `SkChopMonoCubicAtX`。

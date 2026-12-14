@@ -240,6 +240,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                         dpr,
                         bounds(&clip.rect),
                         clip.radii,
+                        clip.transform,
                     ),
                     Layer::Shadow(shadows) => composite_shadow(&mut parent, &surface, dpr, shadows),
                 }

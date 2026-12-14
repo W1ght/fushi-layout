@@ -76,7 +76,7 @@ impl Luminance {
         }
     }
 
-    fn from_luma(self, v: f32) -> f32 {
+    fn luma_inverse(self, v: f32) -> f32 {
         match self {
             Luminance::Power(g) => libm::powf(v, 1. / g),
             Luminance::Srgb => {
@@ -110,7 +110,7 @@ fn mask_gamma(platform: Platform) -> &'static [[u8; 256]; 8] {
 
 fn build_mask_gamma(space: Luminance, contrast: f32) -> [[u8; 256]; 8] {
     let to_luma = |v: f32| space.to_luma(v);
-    let from_luma = |v: f32| space.from_luma(v);
+    let from_luma = |v: f32| space.luma_inverse(v);
     let round = |v: f32| libm::floorf(v + 0.5) as i32;
     let mut tables = [[0_u8; 256]; 8];
     for (i, table) in tables.iter_mut().enumerate() {
@@ -160,8 +160,6 @@ struct Placement {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Axis {
-    /// 不启用次像素定位：两轴都取整。
-    None,
     /// 横排：x 取 1/4 像素相位。
     X,
     /// 侧转：y 取 1/4 像素相位。
@@ -179,10 +177,6 @@ fn place(x: f64, y: f64, axis: Axis) -> Placement {
         )
     };
     match axis {
-        Axis::None => Placement {
-            origin: [round(x), round(y)],
-            offset: [0., 0.],
-        },
         Axis::X => {
             let (ix, sub) = phase(x);
             Placement {
@@ -458,11 +452,7 @@ pub(crate) fn shift_in_viewport(linear: Linear, shift: f64) -> [f64; 2] {
 
 /// `pack4xHToMask`：四倍横向采样经三组 FIR 得到每像素 R、G、B 覆盖率；输出宽度为采样宽 / 4 + 2。
 fn pack_4x(samples: &[u8], sample_width: usize) -> Vec<[u8; 3]> {
-    let rows = if sample_width == 0 {
-        0
-    } else {
-        samples.len() / sample_width
-    };
+    let rows = samples.len().checked_div(sample_width).unwrap_or(0);
     let out_width = sample_width / 4 + 2;
     let mut out = Vec::with_capacity(out_width * rows);
     for row in samples.chunks_exact(sample_width.max(1)).take(rows) {
@@ -857,7 +847,7 @@ pub(crate) fn blend_lcd(dst: &mut [u8], color: [u8; 4], mask: [u32; 3]) {
         m[0].max(m[1]).max(m[2])
     } else {
         let src_a = u32::from(alpha) + 1;
-        m = m.map(|v| v * src_a >> 8);
+        m = m.map(|v| (v * src_a) >> 8);
         if u32::from(alpha) < u32::from(dst[3]) {
             m[0].min(m[1]).min(m[2])
         } else {
@@ -940,11 +930,14 @@ mod tests {
 
     #[test]
     fn lcd_fir_spreads_a_full_sample_block() {
-        // 一个像素宽的满覆盖（4 个采样）经三组 FIR 后，中间像素三通道都饱和，两侧只剩边缘。
+        // 一个像素宽的满覆盖（4 个采样）经三组 FIR 后向两侧扩散。12 抽头的核横跨三个像素，
+        // 中间像素只取到第 4–7 抽头：R、B 为 0x40+0x39+0x24+0x10 = 173，G 为 0x2b+0x3d+0x3d+0x2b
+        // = 208，各乘 255 再除以 256 得 172、207，不会饱和（每组系数合计 256，要相邻像素也满覆盖才饱和）。
         let samples = [255_u8; 4];
         let out = pack_4x(&samples, 4);
         assert_eq!(out.len(), 3);
-        assert_eq!(out[1], [255, 255, 255]);
+        assert_eq!(out[1], [172, 207, 172]);
+        assert_eq!(pack_4x(&[255_u8; 12], 12)[2], [255, 255, 255]);
         assert!(out[0][2] > out[0][0] && out[2][0] > out[2][2]);
     }
 }

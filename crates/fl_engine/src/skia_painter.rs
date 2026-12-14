@@ -5,7 +5,9 @@ use fl_engine::{
     display_list::PositionedGlyph,
     fonts::FontRegistry,
     fragments::Rect as Bounds,
-    frame::{drop_shadow, Command, DropShadow, FillRule, Frame, Linear, PathVerb, Radii, SCHEMA},
+    frame::{
+        drop_shadow, Clip, Command, DropShadow, FillRule, Frame, Linear, PathVerb, Radii, SCHEMA,
+    },
     images::Image,
     style::inset_radii,
 };
@@ -20,6 +22,41 @@ fn ink([r, g, b, a]: [u8; 4]) -> Paint {
     let mut p = Paint::default();
     p.set_color(Color::from_argb(a, r, g, b));
     p
+}
+
+/// 按圆角矩形裁剪（`push` 取交、`push_outside` 取差）。不带仿射时圆角矩形按设备像素比直接映射；
+/// 带仿射时圆角矩形在局部 CSS 坐标，按「设备像素比 × 仿射」映射。裁剪随保存栈保留，矩阵在裁剪后
+/// 还原（与 skia_arcs::clip 相同）。差集裁剪的空洞为空时不裁剪。
+fn clip_round_rect(canvas: &Canvas, c: &Clip, dpr: f64, op: skia_safe::ClipOp) {
+    match c.transform {
+        None => {
+            let hole = shape(c.rect, c.radii, dpr);
+            if op == skia_safe::ClipOp::Intersect || !hole.is_empty() {
+                canvas.clip_rrect(hole, op, true);
+            }
+        }
+        Some([a, b, cc, d, e, f]) => {
+            let px = |v: f64| (v * dpr) as f32;
+            let rrect = shape(c.rect, c.radii, 1.);
+            if op == skia_safe::ClipOp::Difference && rrect.is_empty() {
+                return;
+            }
+            let matrix = canvas.local_to_device_as_3x3();
+            canvas.concat(&Matrix::new_all(
+                px(a),
+                px(cc),
+                px(e),
+                px(b),
+                px(d),
+                px(f),
+                0.,
+                0.,
+                1.,
+            ));
+            canvas.clip_rrect(rrect, op, true);
+            canvas.set_matrix(&skia_safe::M44::from(matrix));
+        }
+    }
 }
 
 fn shape(r: Bounds, radii: Radii, dpr: f64) -> RRect {
@@ -602,30 +639,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 }
                 saves.push(Saved::Save(canvas.save()));
                 if let Some(c) = clip {
-                    match c.transform {
-                        None => {
-                            canvas.clip_rrect(shape(c.rect, c.radii, dpr), None, true);
-                        }
-                        // 带仿射的裁剪：圆角矩形在局部 CSS 坐标，按「设备像素比 × 仿射」映射。
-                        // 裁剪随保存栈保留，矩阵在裁剪后还原（与 skia_arcs::clip 相同）。
-                        Some([a, b, cc, d, e, f]) => {
-                            let px = |v: f64| (v * dpr) as f32;
-                            let matrix = canvas.local_to_device_as_3x3();
-                            canvas.concat(&Matrix::new_all(
-                                px(a),
-                                px(cc),
-                                px(e),
-                                px(b),
-                                px(d),
-                                px(f),
-                                0.,
-                                0.,
-                                1.,
-                            ));
-                            canvas.clip_rrect(shape(c.rect, c.radii, 1.), None, true);
-                            canvas.set_matrix(&skia_safe::M44::from(matrix));
-                        }
-                    }
+                    clip_round_rect(canvas, c, dpr, skia_safe::ClipOp::Intersect);
                 }
                 let layer = *opacity < 1. || clip.is_none();
                 if layer {
@@ -662,10 +676,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 }
                 saves.push(Saved::Save(canvas.save()));
                 layered.push(false);
-                let hole = shape(clip.rect, clip.radii, dpr);
-                if !hole.is_empty() {
-                    canvas.clip_rrect(hole, skia_safe::ClipOp::Difference, true);
-                }
+                clip_round_rect(canvas, clip, dpr, skia_safe::ClipOp::Difference);
             }
             Command::Stroke {
                 rect,
@@ -677,20 +688,22 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
             } => stroke_round_rect(
                 canvas, dpr, *rect, *radii, *width, *color, *dash, *round_cap,
             ),
-            Command::Pop => match {
+            Command::Pop => {
                 layered.pop();
-                saves.pop().ok_or("图层栈下溢")?
-            } {
-                Saved::Save(count) => canvas.restore_to_count(count),
-                Saved::Shadow(shadows) => {
-                    let mut layer = layers.pop().ok_or("图层栈下溢")?;
-                    let parent = match layers.last_mut() {
-                        Some(layer) => layer.canvas(),
-                        None => surface.canvas(),
-                    };
-                    composite_shadow(parent, &mut layer, dims, dpr, shadows)?;
+                match saves.pop().ok_or("图层栈下溢")? {
+                    Saved::Save(count) => {
+                        canvas.restore_to_count(count);
+                    }
+                    Saved::Shadow(shadows) => {
+                        let mut layer = layers.pop().ok_or("图层栈下溢")?;
+                        let parent = match layers.last_mut() {
+                            Some(layer) => layer.canvas(),
+                            None => surface.canvas(),
+                        };
+                        composite_shadow(parent, &mut layer, dims, dpr, shadows)?;
+                    }
                 }
-            },
+            }
             Command::Box {
                 rect,
                 radii,
@@ -884,7 +897,6 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fl_engine::frame::Clip;
     use fl_engine::{dom::DomTree, pipeline, style::MatrixInjection, RenderOptions};
     use std::path::Path;
 

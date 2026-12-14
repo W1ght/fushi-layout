@@ -277,7 +277,7 @@ fn quick_div(a: i32, b: i32) -> i32 {
     const MAX_ABS_A: i32 = 1 << (MAX_BITS - (22 - MIN_BITS));
     let abs_a = abs32(a);
     let abs_b = abs32(b);
-    if abs_b >= (1 << MIN_BITS) && abs_b < INVERSE_TABLE_SIZE && abs_a < MAX_ABS_A {
+    if ((1 << MIN_BITS)..INVERSE_TABLE_SIZE).contains(&abs_b) && abs_a < MAX_ABS_A {
         return a.wrapping_mul(quick_inverse(b)) >> 6;
     }
     fdot6_div(a, b)
@@ -886,7 +886,7 @@ impl Edge {
             }
             oldx = newx;
             oldy = newy;
-            if !(count > 0 && !success) {
+            if count <= 0 || success {
                 break;
             }
         }
@@ -1041,7 +1041,7 @@ impl Edge {
             oldx = newx;
             oldy = newy;
             self.c_snapped_y = new_snapped_y;
-            if !(count < 0 && !success) {
+            if count >= 0 || success {
                 break;
             }
         }
@@ -1218,30 +1218,89 @@ impl Path {
         }
     }
 
-    /// 从 tiny-skia 路径逐动词拷贝（tiny-skia 没有圆锥曲线）。
+    /// 从 tiny-skia 路径逐动词拷贝（tiny-skia 没有圆锥曲线）。tiny-skia 只公开 `PathVerb` 于
+    /// `tiny_skia_path`，这里经其公开的逐段迭代器读取：未开启 auto-close 时它与动词一一对应，
+    /// 不插入也不合并任何段，点序与 `points()` 相同。
     pub(crate) fn from_tiny(path: &tiny_skia::Path) -> Path {
-        let verbs = path
-            .verbs()
-            .iter()
-            .map(|v| match v {
-                tiny_skia::PathVerb::Move => Verb::Move,
-                tiny_skia::PathVerb::Line => Verb::Line,
-                tiny_skia::PathVerb::Quad => Verb::Quad,
-                tiny_skia::PathVerb::Cubic => Verb::Cubic,
-                tiny_skia::PathVerb::Close => Verb::Close,
-            })
-            .collect();
-        let pts = path
-            .points()
-            .iter()
-            .map(|p| Pt { x: p.x, y: p.y })
-            .collect();
+        let mut verbs = Vec::with_capacity(path.len());
+        let mut pts = Vec::with_capacity(path.points().len());
+        let mut last_move = 0;
+        let pt = |p: tiny_skia::Point| Pt { x: p.x, y: p.y };
+        for seg in path.segments() {
+            match seg {
+                tiny_skia::PathSegment::MoveTo(p) => {
+                    last_move = pts.len();
+                    verbs.push(Verb::Move);
+                    pts.push(pt(p));
+                }
+                tiny_skia::PathSegment::LineTo(p) => {
+                    verbs.push(Verb::Line);
+                    pts.push(pt(p));
+                }
+                tiny_skia::PathSegment::QuadTo(a, b) => {
+                    verbs.push(Verb::Quad);
+                    pts.extend([pt(a), pt(b)]);
+                }
+                tiny_skia::PathSegment::CubicTo(a, b, c) => {
+                    verbs.push(Verb::Cubic);
+                    pts.extend([pt(a), pt(b), pt(c)]);
+                }
+                tiny_skia::PathSegment::Close => verbs.push(Verb::Close),
+            }
+        }
         Path {
             verbs,
             pts,
             weights: Vec::new(),
-            last_move: 0,
+            last_move,
         }
+    }
+
+    /// 转成 tiny-skia 路径，供只有 tiny-skia 实现的几何运算（描边 `SkStroke`、虚线
+    /// `SkDashPath`）使用。tiny-skia 没有圆锥曲线：圆锥按 `SkAutoConicToQuads`（容差 0.25，
+    /// 与边构建时相同）拆成二次曲线。空路径返回 `None`。
+    pub(crate) fn to_tiny(&self) -> Option<tiny_skia::Path> {
+        let mut b = tiny_skia::PathBuilder::new();
+        let (mut pi, mut wi) = (0, 0);
+        for verb in &self.verbs {
+            let p = &self.pts;
+            match verb {
+                Verb::Move => {
+                    b.move_to(p[pi].x, p[pi].y);
+                    pi += 1;
+                }
+                Verb::Line => {
+                    b.line_to(p[pi].x, p[pi].y);
+                    pi += 1;
+                }
+                Verb::Quad => {
+                    b.quad_to(p[pi].x, p[pi].y, p[pi + 1].x, p[pi + 1].y);
+                    pi += 2;
+                }
+                Verb::Conic => {
+                    let w = self.weights.get(wi).copied().unwrap_or(1.);
+                    wi += 1;
+                    let quads = clip::conic_to_quads(&[p[pi - 1], p[pi], p[pi + 1]], w, CONIC_TOL);
+                    for q in quads.windows(3).step_by(2) {
+                        b.quad_to(q[1].x, q[1].y, q[2].x, q[2].y);
+                    }
+                    pi += 2;
+                }
+                Verb::Cubic => {
+                    b.cubic_to(
+                        p[pi].x,
+                        p[pi].y,
+                        p[pi + 1].x,
+                        p[pi + 1].y,
+                        p[pi + 2].x,
+                        p[pi + 2].y,
+                    );
+                    pi += 3;
+                }
+                Verb::Close => b.close(),
+            }
+        }
+        b.finish()
     }
 }
 
@@ -2808,8 +2867,8 @@ fn blit_aaa_trapezoid_row(
         let second = ll.wrapping_sub(ul).wrapping_sub(first);
         let a1 = full.wrapping_sub(partial_triangle_to_alpha(first, l_dy));
         let a2 = partial_triangle_to_alpha(second, l_dy);
-        alphas[0] = if alphas[0] > a1 { alphas[0] - a1 } else { 0 };
-        alphas[1] = if alphas[1] > a2 { alphas[1] - a2 } else { 0 };
+        alphas[0] = alphas[0].saturating_sub(a1);
+        alphas[1] = alphas[1].saturating_sub(a2);
     } else {
         compute_alpha_below_line(
             &mut temp,
@@ -2821,7 +2880,7 @@ fn blit_aaa_trapezoid_row(
         );
         for i in u_l..l_l {
             let k = i.wrapping_sub(l) as usize;
-            if k >= n + 1 {
+            if k > n {
                 continue;
             }
             if alphas[k] > temp[k] {
@@ -2840,16 +2899,8 @@ fn blit_aaa_trapezoid_row(
         let a1 = partial_triangle_to_alpha(first, r_dy);
         let a2 = full.wrapping_sub(partial_triangle_to_alpha(second, r_dy));
         if n >= 2 {
-            alphas[n - 2] = if alphas[n - 2] > a1 {
-                alphas[n - 2] - a1
-            } else {
-                0
-            };
-            alphas[n - 1] = if alphas[n - 1] > a2 {
-                alphas[n - 1] - a2
-            } else {
-                0
-            };
+            alphas[n - 2] = alphas[n - 2].saturating_sub(a1);
+            alphas[n - 1] = alphas[n - 1].saturating_sub(a2);
         }
     } else {
         compute_alpha_above_line(
@@ -2862,7 +2913,7 @@ fn blit_aaa_trapezoid_row(
         );
         for i in u_r..l_r {
             let k = i.wrapping_sub(l) as usize;
-            if k >= n + 1 {
+            if k > n {
                 continue;
             }
             if alphas[k] > temp[k] {
@@ -4018,11 +4069,17 @@ pub(crate) fn fill_rect(pixmap: &mut tiny_skia::Pixmap, rect: [f32; 4], color: [
     blit::anti_fill_rect(dev, &clip, &mut sink);
 }
 
-/// 裁剪路径的覆盖率：`SkAAClip::setPath`——`ibounds = roundOut(路径包围盒) ∩ 裁剪`，再以
-/// `SkAAClip::Builder::Blitter` 为真实 blitter 调 `SkScan::AntiFillPath(..., forceRLE = true)`。
-/// 非零环绕；`transform` 为裁剪时的当前矩阵（`SkPathData::MakeTransform` 映射到设备坐标），
-/// 返回 `width × height` 的覆盖率。
-pub(crate) fn clip_coverage(path: &Path, transform: Transform, width: u32, height: u32) -> Vec<u8> {
+/// 裁剪路径的覆盖率：`SkAAClip::setPath`——反向填充时 `ibounds` 取整个裁剪，否则
+/// `ibounds = roundOut(路径包围盒) ∩ 裁剪`，再以 `SkAAClip::Builder::Blitter` 为真实 blitter 调
+/// `SkScan::AntiFillPath(..., forceRLE = true)`。`transform` 为裁剪时的当前矩阵
+/// （`SkPathData::MakeTransform` 映射到设备坐标），返回 `width × height` 的覆盖率。
+pub(crate) fn clip_coverage(
+    path: &Path,
+    transform: Transform,
+    fill: FillType,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
     let clip = IRect {
         l: 0,
         t: 0,
@@ -4030,8 +4087,13 @@ pub(crate) fn clip_coverage(path: &Path, transform: Transform, width: u32, heigh
         b: i32::try_from(height).unwrap_or(i32::MAX),
     };
     let mut cov = blit::Coverage::new(clip);
-    if let Some(raw) = RawPath::new(path, transform, FillType::WINDING) {
-        if let Some(ibounds) = round_out(raw.bounds).intersect(&clip) {
+    if let Some(raw) = RawPath::new(path, transform, fill) {
+        let ibounds = if fill.inverse {
+            Some(clip).filter(|c| !c.is_empty())
+        } else {
+            round_out(raw.bounds).intersect(&clip)
+        };
+        if let Some(ibounds) = ibounds {
             cov.bounds = ibounds;
             anti_fill_path(&raw, ibounds, &mut cov, true);
         }
@@ -4201,8 +4263,10 @@ mod tests {
         assert_eq!(a(4, 4), 0);
     }
 
+    /// 圆锥圆的中心全覆盖、角落为零。Skia 的 AAA 不保证左右镜像逐位对称（圆锥按 y 极值拆分、
+    /// 定点前向差分的舍入与方向有关），逐像素结果见 `aaa_conic_clip_matches_skia` 对真实 Skia 的对照。
     #[test]
-    fn aaa_conic_circle_is_symmetric() {
+    fn aaa_conic_circle_covers_center_only() {
         let w = std::f32::consts::FRAC_1_SQRT_2;
         let mut p = Path::new();
         p.move_to(8., 2.);
@@ -4211,14 +4275,44 @@ mod tests {
         p.conic_to(2., 14., 2., 8., w);
         p.conic_to(2., 2., 8., 2., w);
         p.close();
-        let cov = clip_coverage(&p, Transform::identity(), 16, 16);
+        let cov = clip_coverage(&p, Transform::identity(), FillType::WINDING, 16, 16);
         assert_eq!(cov[8 * 16 + 8], 255);
         assert_eq!(cov[0], 0);
-        for y in 0..16 {
-            for x in 0..16 {
-                assert_eq!(cov[y * 16 + x], cov[y * 16 + (15 - x)]);
-            }
+        assert_eq!(cov[15], 0);
+        assert_eq!(cov[15 * 16], 0);
+        assert_eq!(cov[15 * 16 + 15], 0);
+    }
+
+    /// 与真实 Skia 对照：`clipPath(AA)` 后 `drawPaint` 到 A8 画布，像素即 `SkAAClip` 的覆盖率。
+    #[cfg(all(windows, feature = "windows-skia"))]
+    #[test]
+    fn aaa_conic_clip_matches_skia() {
+        use skia_safe::{surfaces, AlphaType, ColorType, ImageInfo, Paint, PathBuilder, Point};
+        let w = std::f32::consts::FRAC_1_SQRT_2;
+        let mut p = Path::new();
+        let mut sk = PathBuilder::new();
+        p.move_to(8., 2.);
+        sk.move_to((8., 2.));
+        for [x1, y1, x, y] in [
+            [14., 2., 14., 8.],
+            [14., 14., 8., 14.],
+            [2., 14., 2., 8.],
+            [2., 2., 8., 2.],
+        ] {
+            p.conic_to(x1, y1, x, y, w);
+            sk.conic_to(Point::new(x1, y1), Point::new(x, y), w);
         }
+        p.close();
+        sk.close();
+        let ours = clip_coverage(&p, Transform::identity(), FillType::WINDING, 16, 16);
+        let info = ImageInfo::new((16, 16), ColorType::Alpha8, AlphaType::Premul, None);
+        let mut surface = surfaces::raster(&info, None, None).unwrap();
+        let canvas = surface.canvas();
+        canvas.clip_path(&sk.detach(), None, true);
+        canvas.draw_paint(&Paint::default());
+        let mut skia = vec![0_u8; 256];
+        assert!(canvas.read_pixels(&info, &mut skia, 16, (0, 0)));
+        assert_eq!(ours, skia);
     }
 
     #[test]

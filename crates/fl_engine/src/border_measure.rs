@@ -128,7 +128,38 @@ mod tests {
     fn circle_is_close_to_its_circumference() {
         let length = round_rect_length([0., 0., 40., 40.], [[20.; 2]; 4]);
         let exact = std::f32::consts::PI * 40.;
-        // 弦长逼近略短于真实周长，误差受 0.5 像素容差约束。
-        assert!(length < exact && exact - length < 0.5, "{length}");
+        // 弦长逼近略短于真实周长。0.5 像素容差约束的是每段弦中点与曲线的偏离，不是总长误差：
+        // 半径 20 时每个四分之一圆二分到四段弦才满足容差，16 段弦合计比周长短约 0.8 像素。
+        // 期望值是真实 Skia `SkContourMeasure` 的结果（见 `matches_skia_contour_measure`）。
+        assert!(length < exact, "{length}");
+        assert_eq!(length, 124.85394);
+    }
+
+    /// 与真实 Skia 的 `SkContourMeasure`（resScale = 1）逐位对照。
+    #[cfg(all(windows, feature = "windows-skia"))]
+    #[test]
+    fn matches_skia_contour_measure() {
+        use skia_safe::{ContourMeasureIter, PathDirection, RRect, Rect, Vector};
+        let cases: [([f32; 4], [[f32; 2]; 4]); 5] = [
+            ([0., 0., 40., 40.], [[20.; 2]; 4]),
+            ([0., 0., 30., 20.], [[0.; 2]; 4]),
+            (
+                [1.5, 2.25, 101.75, 41.],
+                [[10., 5.], [0., 0.], [30., 12.], [3., 3.]],
+            ),
+            ([0., 0., 200., 80.], [[40.; 2]; 4]),
+            ([0., 0., 7., 9.], [[2., 3.], [1., 1.], [3., 2.], [0.5, 4.]]),
+        ];
+        for (rect, radii) in cases {
+            let rr = RRect::new_rect_radii(
+                Rect::new(rect[0], rect[1], rect[2], rect[3]),
+                &radii.map(|[x, y]| Vector::new(x, y)),
+            );
+            let path = skia_safe::Path::rrect_with_start_index(rr, PathDirection::CW, 0);
+            let skia: f32 = ContourMeasureIter::new(&path, false, 1.)
+                .map(|m| m.length())
+                .sum();
+            assert_eq!(round_rect_length(rect, radii), skia, "{rect:?} {radii:?}");
+        }
     }
 }

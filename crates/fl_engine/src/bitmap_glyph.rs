@@ -230,11 +230,13 @@ pub(crate) fn select<'a>(
     let bitmap = bitmap_glyph(font, glyph, ppem)?;
     let alpha = matches!(bitmap.pixels, Pixels::Alpha { .. });
     let png = matches!(bitmap.pixels, Pixels::Png(data) if !data.is_empty());
-    if has_outlines
-        && ((alpha && !embedded_bitmaps)
-            || (!alpha && !png)
-            || (alpha && !strike_close_enough(bitmap.metrics.ppem_y, ppem)))
-    {
+    // 有轮廓时位图只在可用时接手：灰度位图要求启用内嵌位图且档位足够接近，彩色位图要求 PNG 非空。
+    let usable = if alpha {
+        embedded_bitmaps && strike_close_enough(bitmap.metrics.ppem_y, ppem)
+    } else {
+        png
+    };
+    if has_outlines && !usable {
         return None;
     }
     Some(bitmap)
