@@ -380,6 +380,8 @@ jobs:
           done
 
   reference:
+    outputs:
+      l1_report: ${{ steps.l1.outputs.report }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -513,6 +515,13 @@ jobs:
           FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
             cargo test --release --locked -p fl_engine -- --ignored
           target/release/fl-conformance ratchet check conformance/ratchet.json conformance/out/engine-results.json
+      - name: L1 差异摘要（供主线建单，PR 上演练）
+        id: l1
+        run: |
+          set -euo pipefail
+          # 只读取上一步同一轮的产物；不完整、有工具错误或与批量报告不符时退出码 2，本 job 变红、不会建单。
+          node crates/fl_engine/scripts/conformance_report.mjs conformance/out conformance/out/engine-l1-issues.json
+          { printf 'report='; cat conformance/out/engine-l1-issues.json; } >> "$GITHUB_OUTPUT"
       - name: 保存引擎对照报告
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -531,3 +540,51 @@ jobs:
           name: reference-smoke-wpt
           path: conformance/out/reference
           retention-days: 14
+
+  # PR 上用同一份摘要演练建单逻辑：只读现有工单，打印将要执行的操作，不写入。
+  l1-issues-dry-run:
+    needs: [reference]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: 演练对照差异工单
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          L1_REPORT: ${{ needs.reference.outputs.l1_report }}
+        run: node crates/fl_engine/scripts/conformance_issues.mjs --dry-run
+
+  # 唯一有写权限的 job：只在本仓库 main 的推送上、两个只读 job 都成功后运行；fork 与 PR 不运行。
+  sync-l1-issues:
+    needs: [rust, reference]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'hajisensai/fushi-layout'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 多次主线推送的同步串行执行，不中途取消；排队中的旧结果由脚本写前的主线提交检查拦下。
+    concurrency:
+      group: sync-l1-issues
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: 更新对照差异工单
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          L1_REPORT: ${{ needs.reference.outputs.l1_report }}
+        run: node crates/fl_engine/scripts/conformance_issues.mjs
