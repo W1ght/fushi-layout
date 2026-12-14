@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
 import {
   applyPlatformAllow, backtickSpans, bannedCalls, checkLock, classifyPackages, depSourceLang, mentionsToken, parseCargoLock,
-  patchedPaths, stripCode, stripIfZero, summarizeHits, untar, checkFeatures,
+  patchedPaths, stripCode, stripIfZero, summarizeHits, untar, checkFeatures, cargoPath,
 } from './check_vendor.mjs';
 
 test('Rust：按参数个数区分标准库超越函数与自定义无参方法', () => {
@@ -374,4 +374,15 @@ test('特性守卫：登记 forbidFeatures 的包启用了禁止的特性、或�
   assert.ok(p.some((x) => x.startsWith('ttf-parser 0.25.1 启用了禁止的特性 `std`')));
   assert.ok(p.some((x) => x.includes('gone 1.0.0') && x.includes('不在解析图里')));
   assert.deepEqual(checkFeatures(meta, [{ name: 'ttf-parser', version: '0.25.1', checksum: '', scope: 'engine' }]), []);
+});
+
+test('cargo 按绝对路径调用：优先 CARGO，其次 CARGO_HOME/bin，再次 ~/.cargo/bin；不查 PATH', () => {
+  const has = (/** @type {string[]} */ list) => (/** @type {string} */ p) => list.includes(p);
+  const abs = process.platform === 'win32' ? 'C:\\t' : '/t';
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  assert.equal(cargoPath({ CARGO: `${abs}${sep}cargo` }, has([`${abs}${sep}cargo`]), abs, 'linux'), `${abs}${sep}cargo`);
+  assert.equal(cargoPath({ CARGO_HOME: `${abs}${sep}ch` }, has([`${abs}${sep}ch${sep}bin${sep}cargo`]), abs, 'linux'), `${abs}${sep}ch${sep}bin${sep}cargo`);
+  assert.equal(cargoPath({}, has([`${abs}${sep}.cargo${sep}bin${sep}cargo.exe`]), abs, 'win32'), `${abs}${sep}.cargo${sep}bin${sep}cargo.exe`);
+  // 相对路径的 CARGO 不采用。
+  assert.equal(cargoPath({ CARGO: 'cargo' }, has(['cargo', `${abs}${sep}.cargo${sep}bin${sep}cargo`]), abs, 'linux'), `${abs}${sep}.cargo${sep}bin${sep}cargo`);
 });

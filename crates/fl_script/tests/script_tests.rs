@@ -3060,7 +3060,9 @@ fn tanh_matches_reference_glibc() {
         let got = sess
             .eval_script(&format!("[{list}].map(fl_tanh_hex).join(' ')"))
             .unwrap();
-        for ((x, want), got) in chunk.iter().zip(got.split(' ')) {
+        let got: Vec<&str> = got.split(' ').collect();
+        assert_eq!(got.len(), chunk.len(), "QuickJS 返回的结果条数与输入不符");
+        for ((x, want), got) in chunk.iter().zip(got) {
             let want_nan = u64::from_str_radix(want, 16).is_ok_and(|b| f64::from_bits(b).is_nan());
             let ok = if want_nan { got == "nan" } else { got == *want };
             if !ok {

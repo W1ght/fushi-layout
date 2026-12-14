@@ -25,6 +25,7 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { chooseSpdx, spdxAlternatives } from "./spdx.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = join(ROOT, "THIRD_PARTY_NOTICES");
@@ -126,6 +127,9 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.`;
+
+/** 内嵌的 SPDX 标准文本（crate 包内没有许可证文件时使用）。 @type {Record<string, string>} */
+const EMBEDDED_SPDX = { MIT: SPDX_MIT, "BSD-3-Clause": SPDX_BSD3 };
 
 // V8 的 LICENSE（BSD-3-Clause 变体，条款 3 点名 Google Inc.），按上游原文。
 const V8_LICENSE = `Copyright 2014, the V8 project authors. All rights reserved.
@@ -321,13 +325,15 @@ function collect(t) {
   let fileNote = null;
   if (files.length === 0) {
     const spdx = pkg.license ?? t.spdx;
-    let chosen;
-    if (/\bMIT\b/.test(spdx)) chosen = ["MIT", SPDX_MIT];
-    else if (/BSD-3-Clause/.test(spdx)) chosen = ["BSD-3-Clause", SPDX_BSD3];
-    else throw new Error(`${key} 缺许可证文件且许可 ${spdx} 没有内嵌标准文本`);
-    files.push({ file: `SPDX ${chosen[0]} 标准文本`, id: addText(chosen[1], chosen[0], label), kind: chosen[0] });
-    fileNote = `crate 包内没有许可证文件，按 Cargo.toml 的 license = "${spdx}" 采用 SPDX ${chosen[0]} 标准文本`
-      + (/ OR |\//.test(spdx) ? `（多选一许可，此处选 ${chosen[0]}）` : "");
+    // 按 SPDX 表达式解析（AND 的每一项都要附全文，OR 里选一个都有内嵌文本的方案）。
+    const chosen = chooseSpdx(spdx, (id) => id in EMBEDDED_SPDX);
+    if (!chosen) throw new Error(`${key} 缺许可证文件，许可 ${spdx} 没有一个方案的每个许可证都有内嵌标准文本`);
+    for (const id of chosen) {
+      files.push({ file: `SPDX ${id} 标准文本`, id: addText(EMBEDDED_SPDX[id], id, label), kind: id });
+    }
+    const multi = spdxAlternatives(spdx).length > 1;
+    fileNote = `crate 包内没有许可证文件，按 Cargo.toml 的 license = "${spdx}" 采用 SPDX ${chosen.join(" 与 ")} 标准文本`
+      + (multi ? `（多选一许可，此处选 ${chosen.join(" AND ")}）` : "");
   }
   // 内置 crate：许可证文件之外，再并入编译源码文件头的版权行（例如 QuickJS 各源文件的作者）。
   if (isVendored) copyrights.push(...compiledHeaderCopyrights(relative(join(ROOT, "third_party"), dir).replace(/\\/g, "/")));

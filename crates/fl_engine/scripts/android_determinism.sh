@@ -34,10 +34,10 @@ adb push conformance/fonts "$dev/conformance/" >/dev/null
 adb push crates/fl_engine/tests/corpus "$dev/crates/fl_engine/tests/" >/dev/null
 adb shell "getprop ro.product.cpu.abi; getprop ro.build.version.release"
 
-# 确定性数学测试：过滤后必须真的执行了至少一个测试。
+# 确定性数学测试：过滤后必须恰好执行了这一个测试（多于 1 个说明过滤条件误匹配了别的测试）。
 log=$(mktemp)
 adb shell "cd $dev && ./script_tests math_functions_use_deterministic_libm --test-threads 1" | tee "$log"
-if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"; then
+if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' "$log"; then
   echo "设备上没有执行到 math_functions_use_deterministic_libm" >&2
   exit 1
 fi
