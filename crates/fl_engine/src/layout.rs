@@ -5895,6 +5895,8 @@ impl<'a> LayoutContext<'a> {
             let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
             let mut best: Option<(usize, Option<NodeId>)> = None;
             let mut first_overflow: Option<(usize, Option<NodeId>)> = None;
+            // 是否因后一个断行机会放不下而结束本行（区别于到段尾或强制换行）。
+            let mut overflowed = false;
             // 行内项 `idx` 之后是否为（未被连字符推迟的）断行机会。
             let soft_break_after = |idx: usize| {
                 break_bytes.contains(&items[idx].buf_end)
@@ -5973,6 +5975,7 @@ impl<'a> LayoutContext<'a> {
                         if best.is_none() {
                             first_overflow = Some((next_idx, hyphen));
                         }
+                        overflowed = true;
                         break;
                     }
                 }
@@ -5980,6 +5983,10 @@ impl<'a> LayoutContext<'a> {
             }
 
             let (end, hyphen_owner) = match best {
+                Some((end, None)) if overflowed => (
+                    break_at_non_hangable_run_end(items, logical_buf, line_start, end),
+                    None,
+                ),
                 Some(b) => b,
                 None => {
                     // Blink `HandleOverflow` 让本行溢出或以词内断行重试，二者都关闭打分断行与
@@ -10561,6 +10568,46 @@ fn hang_trailing_white_space(items: &[InlineItem], buf: &str, start: usize, end:
         end = trim_trailing_spaces(items, start, end - 1);
     }
     end
+}
+
+/// 因溢出而软折行时，Blink 实际的行尾：断行机会前若是一串空白，行先断在这串空白开头，
+/// 再由行尾空白处理决定吞掉多少。
+///
+/// Blink `ShapingLineBreaker::PreviousBreakOpportunity` 取到断行机会后，若其前一字符是
+/// `IsBreakableSpace`（空格、制表符、换行或 `IsOtherSpaceSeparator` 即 U+3000），用
+/// `FindNonHangableEnd` 向前跳过整串这类字符，`ShapeLine` 把断点改到这串的开头
+/// （`max(start + 1, non_hangable_run_end)`）。随后 `LineBreaker::HandleTrailingSpaces`
+/// 从这里接着处理：
+/// - 开头是可折叠空格（`ShouldCollapseWhiteSpaces` 且不是 U+3000）：只跳过这一个空格
+///   （折叠后只剩一个），其后的 U+3000 留到下一行行首；
+/// - 开头是 U+3000 或保留的空白：整串空白与 U+3000 悬挂在本行。
+///
+/// 所以 `山␠\u{3000}川` 在「山␠\u{3000}」放得下、「川」放不下时断成 `山␠|\u{3000}川`，
+/// 而 `空\u{3000}␠\u{3000}青` 整串悬挂、断在「青」前。
+fn break_at_non_hangable_run_end(
+    items: &[InlineItem],
+    buf: &str,
+    line_start: usize,
+    end: usize,
+) -> usize {
+    let breakable_space = |item: &InlineItem| {
+        item.is_space()
+            || (item.is_plain_text()
+                && matches!(
+                    buf.get(item.buf_start..item.buf_end),
+                    Some(" " | "\t" | "\u{3000}")
+                ))
+    };
+    let mut run_start = end;
+    while run_start > 0 && breakable_space(&items[run_start - 1]) {
+        run_start -= 1;
+    }
+    let run_start = run_start.max(line_start + 1);
+    if run_start < end && items[run_start].is_space() {
+        run_start + 1
+    } else {
+        end
+    }
 }
 
 fn order_vertical_sides<T>(is_lr: bool, right: T, left: T) -> (T, T) {
