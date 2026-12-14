@@ -24,10 +24,10 @@ mod counters;
 mod effects;
 #[path = "gradient.rs"]
 pub(crate) mod gradient;
-#[path = "image_style.rs"]
-pub(crate) mod image_style;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
+#[path = "image_style.rs"]
+pub(crate) mod image_style;
 #[path = "media.rs"]
 mod media;
 #[path = "nth.rs"]

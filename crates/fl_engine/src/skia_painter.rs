@@ -205,10 +205,10 @@ fn draw_box(
     canvas.draw_rrect(outer, &paint);
 }
 
-#[path = "skia_svg.rs"]
-mod skia_svg;
 #[path = "skia_image.rs"]
 mod skia_image;
+#[path = "skia_svg.rs"]
+mod skia_svg;
 
 fn draw_image(
     canvas: &Canvas,

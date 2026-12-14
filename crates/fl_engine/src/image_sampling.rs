@@ -183,7 +183,7 @@ pub fn scale_pixels(base: &Pixmap, target: [u32; 2]) -> Option<Pixmap> {
         Cow::Borrowed(base)
     };
     let (mw, mh) = (f64::from(chosen.width()), f64::from(chosen.height()));
-    let sampler = Sampler::new(&*chosen, [0., 0., mw, mh], Filter::Linear, false);
+    let sampler = Sampler::new(&chosen, [0., 0., mw, mh], Filter::Linear, false);
     let mut out = Pixmap::new(target[0], target[1])?;
     let (tw, th) = (f64::from(target[0]), f64::from(target[1]));
     let width = target[0] as usize;
@@ -279,7 +279,7 @@ pub fn pixel_source(source: [f64; 4], size: [u32; 2]) -> Option<[u32; 4]> {
     let y1 = (source[1] + source[3])
         .round()
         .clamp(0., f64::from(size[1]));
-    (x1 > x0 && y1 > y0).then(|| [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+    (x1 > x0 && y1 > y0).then_some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
 }
 
 /// 平铺参数（设备像素）。`tile` 为一个图块的左上与尺寸，图块步长为尺寸加 `gap`。
@@ -383,7 +383,7 @@ fn map_axis(
     match tile {
         None => Some(src_start + (c - start) * src_len / len),
         Some((origin, size, gap)) => {
-            if !(size > 0.) {
+            if size.is_nan() || size <= 0. {
                 return None;
             }
             let step = size + gap;
@@ -592,7 +592,7 @@ pub fn prepare_with<'a>(
             Cow::Owned(crop(&bitmap, sub).ok_or("图片子图截取失败")?)
         };
         let size = size_for_level([base.width(), base.height()], plan.mip_level);
-        let level = scaler(&*base, size).ok_or("生成 mip 层失败")?;
+        let level = scaler(&base, size).ok_or("生成 mip 层失败")?;
         let fx = f64::from(level.width()) / f64::from(base.width());
         let fy = f64::from(level.height()) / f64::from(base.height());
         src_px = [

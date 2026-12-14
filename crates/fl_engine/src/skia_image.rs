@@ -148,7 +148,10 @@ pub(super) fn draw_pattern(
         let (step_x, step_y) = (tw + gx, th + gy);
         let first = |origin: f64, start: f64, step: f64| ((start - origin) / step).floor();
         let (i0, j0) = (first(tx, ax, step_x), first(ty, ay, step_y));
-        let (i1, j1) = (((ax + aw - tx) / step_x).ceil(), ((ay + ah - ty) / step_y).ceil());
+        let (i1, j1) = (
+            ((ax + aw - tx) / step_x).ceil(),
+            ((ay + ah - ty) / step_y).ceil(),
+        );
         if (i1 - i0) * (j1 - j0) > 65536. {
             canvas.restore_to_count(save);
             return Err("平铺块数超出上限".into());

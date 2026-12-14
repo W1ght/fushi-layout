@@ -13,7 +13,7 @@ use crate::frame::{Clip, Command, Radii, Scene};
 use crate::images::Intrinsic;
 use crate::style::image_style::{
     Attachment, BgSize, BorderImageOutset, BorderImageWidth, BoxArea, ImageStyle, ObjectFit,
-    Offset, Repeat, SizeComponent, SliceValue,
+    Offset, RepeatMode, SizeComponent, SliceValue,
 };
 use crate::style::ComputedStyle;
 
@@ -134,7 +134,7 @@ pub(crate) fn paint_replaced_image(
     style: &ImageStyle,
     transformed: bool,
 ) -> bool {
-    if !is_data_image(src) || !(content.width > 0. && content.height > 0.) {
+    if !(is_data_image(src) && content.width > 0. && content.height > 0.) {
         return false;
     }
     let object = object_rect(content, natural, style);
@@ -203,10 +203,7 @@ fn area_of(style: &ComputedStyle, border_box: Rect, area: BoxArea) -> Rect {
     match area {
         BoxArea::Border => border_box,
         BoxArea::Padding => inset(border_box, style.border_width),
-        BoxArea::Content => inset(
-            inset(border_box, style.border_width),
-            style.padding,
-        ),
+        BoxArea::Content => inset(inset(border_box, style.border_width), style.padding),
     }
 }
 
@@ -216,10 +213,9 @@ fn radii_of(style: &ComputedStyle, radii: Radii, area: BoxArea) -> Radii {
     match area {
         BoxArea::Border => radii,
         BoxArea::Padding => crate::style::inset_radii(radii, b),
-        BoxArea::Content => crate::style::inset_radii(
-            radii,
-            [b[0] + p[0], b[1] + p[1], b[2] + p[2], b[3] + p[3]],
-        ),
+        BoxArea::Content => {
+            crate::style::inset_radii(radii, [b[0] + p[0], b[1] + p[1], b[2] + p[2], b[3] + p[3]])
+        }
     }
 }
 
@@ -291,14 +287,14 @@ fn background_size(size: &BgSize, area: Rect, image: &Picked) -> Option<(f64, f6
 
 /// 某轴的平铺：返回 (首块起点, 块尺寸, 间隙, 是否重复)。
 fn axis_tiling(
-    repeat: Repeat,
+    repeat: RepeatMode,
     start: f64,
     extent: f64,
     size: f64,
     offset: &Offset,
 ) -> (f64, f64, f64, bool) {
     match repeat {
-        Repeat::Space => {
+        RepeatMode::Space => {
             let n = (extent / size).floor();
             if n >= 2. {
                 (start, size, (extent - n * size) / (n - 1.), true)
@@ -306,8 +302,10 @@ fn axis_tiling(
                 (start + offset.resolve(extent - size), size, 0., false)
             }
         }
-        Repeat::Repeat | Repeat::Round => (start + offset.resolve(extent - size), size, 0., true),
-        Repeat::NoRepeat | Repeat::Stretch => {
+        RepeatMode::Repeat | RepeatMode::Round => {
+            (start + offset.resolve(extent - size), size, 0., true)
+        }
+        RepeatMode::NoRepeat | RepeatMode::Stretch => {
             (start + offset.resolve(extent - size), size, 0., false)
         }
     }
@@ -356,18 +354,18 @@ pub(crate) fn paint_backgrounds(
             ],
             _ => [false, false],
         };
-        if rx == Repeat::Round {
+        if rx == RepeatMode::Round {
             let n = (positioning.width / w).round().max(1.);
             let nw = positioning.width / n;
-            if ry != Repeat::Round && auto_axis[1] {
+            if ry != RepeatMode::Round && auto_axis[1] {
                 h *= nw / w;
             }
             w = nw;
         }
-        if ry == Repeat::Round {
+        if ry == RepeatMode::Round {
             let n = (positioning.height / h).round().max(1.);
             let nh = positioning.height / n;
-            if rx != Repeat::Round && auto_axis[0] {
+            if rx != RepeatMode::Round && auto_axis[0] {
                 w *= nh / h;
             }
             h = nh;
@@ -417,16 +415,26 @@ pub(crate) fn paint_backgrounds(
             // 不重复的轴把铺满区域限制在单块范围内。
             let mut area = painting;
             if !repeat_x {
-                area = intersect(area, Rect { x: tx, width: tw, ..area }).unwrap_or(Rect {
-                    width: 0.,
-                    ..area
-                });
+                area = intersect(
+                    area,
+                    Rect {
+                        x: tx,
+                        width: tw,
+                        ..area
+                    },
+                )
+                .unwrap_or(Rect { width: 0., ..area });
             }
             if !repeat_y {
-                area = intersect(area, Rect { y: ty, height: th, ..area }).unwrap_or(Rect {
-                    height: 0.,
-                    ..area
-                });
+                area = intersect(
+                    area,
+                    Rect {
+                        y: ty,
+                        height: th,
+                        ..area
+                    },
+                )
+                .unwrap_or(Rect { height: 0., ..area });
             }
             scene.image_pattern(&url, area, tile, [gx, gy], None, style.image.rendering);
         }
@@ -472,18 +480,18 @@ fn layout_unit_round(v: f32) -> f32 {
 
 /// Blink `NinePieceImagePainter::ComputeTileParameters` 的单轴结果：
 /// (块尺寸, 首块相对目标起点的偏移, 间隙)。None 表示该块不绘制（space 放不下一块）。
-fn tile_parameters(rule: Repeat, dst: f64, tile: f64) -> Option<(f64, f64, f64)> {
-    if !(tile > 0.) {
+fn tile_parameters(rule: RepeatMode, dst: f64, tile: f64) -> Option<(f64, f64, f64)> {
+    if tile.is_nan() || tile <= 0. {
         return None;
     }
     match rule {
-        Repeat::Stretch => Some((dst, 0., 0.)),
-        Repeat::Repeat => Some((tile, (dst - tile) / 2., 0.)),
-        Repeat::Round => {
+        RepeatMode::Stretch => Some((dst, 0., 0.)),
+        RepeatMode::Repeat => Some((tile, (dst - tile) / 2., 0.)),
+        RepeatMode::Round => {
             let n = (dst / tile).round().max(1.);
             Some((dst / n, 0., 0.))
         }
-        Repeat::Space | Repeat::NoRepeat => {
+        RepeatMode::Space | RepeatMode::NoRepeat => {
             let n = (dst / tile).floor();
             if n < 1. {
                 return None;
@@ -617,8 +625,18 @@ pub(crate) fn paint_border_image(
     // 九宫格边界：源（本地图片单位）与目标（缩放后单位）。
     let sx = [0., sl, iw - sr, iw];
     let sy = [0., st, ih - sb, ih];
-    let dx = [area.x, area.x + wl, area.x + area.width - wr, area.x + area.width];
-    let dy = [area.y, area.y + wt, area.y + area.height - wb, area.y + area.height];
+    let dx = [
+        area.x,
+        area.x + wl,
+        area.x + area.width - wr,
+        area.x + area.width,
+    ];
+    let dy = [
+        area.y,
+        area.y + wt,
+        area.y + area.height - wb,
+        area.y + area.height,
+    ];
     // 中间块的缩放：水平取上边（缺失时取下边）的比例，垂直取左边（缺失时取右边）的比例；
     // 都没有时 Blink 用 zoom（每个图片局部单位放大 zoom 倍），换算到本地单位再乘 local。
     let factor = |dst: f64, src: f64| (dst > 0. && src > 0.).then(|| dst / src);
@@ -654,16 +672,16 @@ pub(crate) fn paint_border_image(
                 }
                 (0 | 2, 1) => {
                     let k = dst.height / src.height;
-                    (bi.repeat[0], Repeat::Stretch, k, k)
+                    (bi.repeat[0], RepeatMode::Stretch, k, k)
                 }
                 (1, 0 | 2) => {
                     let k = dst.width / src.width;
-                    (Repeat::Stretch, bi.repeat[1], k, k)
+                    (RepeatMode::Stretch, bi.repeat[1], k, k)
                 }
-                _ => (Repeat::Stretch, Repeat::Stretch, 1., 1.),
+                _ => (RepeatMode::Stretch, RepeatMode::Stretch, 1., 1.),
             };
             let source = Some(src);
-            if rule_x == Repeat::Stretch && rule_y == Repeat::Stretch {
+            if rule_x == RepeatMode::Stretch && rule_y == RepeatMode::Stretch {
                 scene.image_rect(&url, to_css(dst), source, rendering);
                 continue;
             }
@@ -711,11 +729,23 @@ mod tests {
 
     #[test]
     fn border_image_tile_rules() {
-        assert_eq!(tile_parameters(Repeat::Stretch, 30., 10.), Some((30., 0., 0.)));
-        assert_eq!(tile_parameters(Repeat::Repeat, 30., 8.), Some((8., 11., 0.)));
-        assert_eq!(tile_parameters(Repeat::Round, 30., 8.), Some((7.5, 0., 0.)));
-        assert_eq!(tile_parameters(Repeat::Space, 30., 8.), Some((8., 1.5, 1.5)));
-        assert_eq!(tile_parameters(Repeat::Space, 7., 8.), None);
+        assert_eq!(
+            tile_parameters(RepeatMode::Stretch, 30., 10.),
+            Some((30., 0., 0.))
+        );
+        assert_eq!(
+            tile_parameters(RepeatMode::Repeat, 30., 8.),
+            Some((8., 11., 0.))
+        );
+        assert_eq!(
+            tile_parameters(RepeatMode::Round, 30., 8.),
+            Some((7.5, 0., 0.))
+        );
+        assert_eq!(
+            tile_parameters(RepeatMode::Space, 30., 8.),
+            Some((8., 1.5, 1.5))
+        );
+        assert_eq!(tile_parameters(RepeatMode::Space, 7., 8.), None);
     }
 
     #[test]
@@ -725,8 +755,14 @@ mod tests {
             value: crate::style::LengthPercentage::Percent(50.),
         };
         // 100px 放 3 块 30px：间隙 5px，位置被忽略。
-        assert_eq!(axis_tiling(Repeat::Space, 0., 100., 30., &offset), (0., 30., 5., true));
+        assert_eq!(
+            axis_tiling(RepeatMode::Space, 0., 100., 30., &offset),
+            (0., 30., 5., true)
+        );
         // 只放得下一块时按 background-position 定位且不重复。
-        assert_eq!(axis_tiling(Repeat::Space, 0., 50., 30., &offset), (10., 30., 0., false));
+        assert_eq!(
+            axis_tiling(RepeatMode::Space, 0., 50., 30., &offset),
+            (10., 30., 0., false)
+        );
     }
 }

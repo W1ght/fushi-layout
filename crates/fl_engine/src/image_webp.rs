@@ -1298,7 +1298,7 @@ fn get_large_value(br: &mut BoolReader<'_>, p: &[u8]) -> i32 {
         };
         let mut v = 0i32;
         for &prob in table {
-            v += v + br.get_bit(prob) as i32;
+            v = 2 * v + br.get_bit(prob) as i32;
         }
         v + 3 + (8 << cat)
     }

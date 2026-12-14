@@ -4181,8 +4181,7 @@ impl<'a> LayoutContext<'a> {
                 // 替换元素的图片内容：object-fit / object-position 与 Blink 的源矩形收缩。
                 if let Some(sel) = self.image_sources.get(&id) {
                     let content = crate::inline_svg::content_box(rect, style);
-                    let natural =
-                        crate::images::Intrinsic::of_selected(self.dom, id, Some(sel));
+                    let natural = crate::images::Intrinsic::of_selected(self.dom, id, Some(sel));
                     replaced_paint::paint_replaced_image(
                         scene,
                         &sel.url,

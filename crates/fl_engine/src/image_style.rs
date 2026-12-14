@@ -66,7 +66,7 @@ impl Default for AspectRatio {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Repeat {
+pub(crate) enum RepeatMode {
     #[default]
     Repeat,
     Space,
@@ -131,7 +131,7 @@ pub(crate) struct Backgrounds {
     pub sizes: Vec<BgSize>,
     pub position_x: Vec<Offset>,
     pub position_y: Vec<Offset>,
-    pub repeats: Vec<[Repeat; 2]>,
+    pub repeats: Vec<[RepeatMode; 2]>,
     pub attachments: Vec<Attachment>,
     pub origins: Vec<BoxArea>,
     pub clips: Vec<BoxArea>,
@@ -144,7 +144,7 @@ impl Default for Backgrounds {
             sizes: vec![BgSize::Explicit(SizeComponent::Auto, SizeComponent::Auto)],
             position_x: vec![Offset::percent(0.)],
             position_y: vec![Offset::percent(0.)],
-            repeats: vec![[Repeat::Repeat; 2]],
+            repeats: vec![[RepeatMode::Repeat; 2]],
             attachments: vec![Attachment::Scroll],
             origins: vec![BoxArea::Padding],
             clips: vec![BoxArea::Border],
@@ -157,7 +157,7 @@ pub(crate) struct BgLayer<'a> {
     pub image: &'a ImageValue,
     pub size: &'a BgSize,
     pub position: [&'a Offset; 2],
-    pub repeat: [Repeat; 2],
+    pub repeat: [RepeatMode; 2],
     pub attachment: Attachment,
     pub origin: BoxArea,
     pub clip: BoxArea,
@@ -228,7 +228,7 @@ pub(crate) struct BorderImage {
     pub width: [BorderImageWidth; 4],
     pub outset: [BorderImageOutset; 4],
     /// 水平、垂直。
-    pub repeat: [Repeat; 2],
+    pub repeat: [RepeatMode; 2],
 }
 
 impl Default for BorderImage {
@@ -239,7 +239,7 @@ impl Default for BorderImage {
             fill: false,
             width: [const { BorderImageWidth::Number(1.) }; 4],
             outset: [BorderImageOutset::Number(0.); 4],
-            repeat: [Repeat::Stretch; 2],
+            repeat: [RepeatMode::Stretch; 2],
         }
     }
 }
@@ -437,7 +437,11 @@ fn parse_position(parts: &[&str], ctx: LengthContext) -> Option<[Offset; 2]> {
             match (ka, kb) {
                 (Some(x), Some(y)) => {
                     // 两个关键字可交换次序，但不能同轴。
-                    let (x, y) = if x.0 == Axis::Y || y.0 == Axis::X { (y, x) } else { (x, y) };
+                    let (x, y) = if x.0 == Axis::Y || y.0 == Axis::X {
+                        (y, x)
+                    } else {
+                        (x, y)
+                    };
                     if x.0 == Axis::Y || y.0 == Axis::X {
                         return None;
                     }
@@ -518,21 +522,21 @@ fn parse_size(parts: &[&str], ctx: LengthContext) -> Option<BgSize> {
     }
 }
 
-fn repeat_keyword(t: &str) -> Option<Repeat> {
+fn repeat_keyword(t: &str) -> Option<RepeatMode> {
     match lower(t).as_str() {
-        "repeat" => Some(Repeat::Repeat),
-        "space" => Some(Repeat::Space),
-        "round" => Some(Repeat::Round),
-        "no-repeat" => Some(Repeat::NoRepeat),
+        "repeat" => Some(RepeatMode::Repeat),
+        "space" => Some(RepeatMode::Space),
+        "round" => Some(RepeatMode::Round),
+        "no-repeat" => Some(RepeatMode::NoRepeat),
         _ => None,
     }
 }
 
-fn parse_repeat(parts: &[&str]) -> Option<[Repeat; 2]> {
+fn parse_repeat(parts: &[&str]) -> Option<[RepeatMode; 2]> {
     match parts {
         [one] => match lower(one).as_str() {
-            "repeat-x" => Some([Repeat::Repeat, Repeat::NoRepeat]),
-            "repeat-y" => Some([Repeat::NoRepeat, Repeat::Repeat]),
+            "repeat-x" => Some([RepeatMode::Repeat, RepeatMode::NoRepeat]),
+            "repeat-y" => Some([RepeatMode::NoRepeat, RepeatMode::Repeat]),
             _ => repeat_keyword(one).map(|r| [r, r]),
         },
         [a, b] => Some([repeat_keyword(a)?, repeat_keyword(b)?]),
@@ -607,7 +611,7 @@ struct ShorthandLayer {
     gradient: Option<String>,
     position: Option<[Offset; 2]>,
     size: Option<BgSize>,
-    repeat: Option<[Repeat; 2]>,
+    repeat: Option<[RepeatMode; 2]>,
     attachment: Option<Attachment>,
     boxes: Vec<BoxArea>,
     color: Option<CascadedColor>,
@@ -629,7 +633,9 @@ fn parse_shorthand_layer(layer: &str, last: bool, ctx: LengthContext) -> Option<
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i].as_str();
-        if !seen_image && (t.eq_ignore_ascii_case("none") || is_gradient(t) || parse_image(t).is_some()) {
+        if !seen_image
+            && (t.eq_ignore_ascii_case("none") || is_gradient(t) || parse_image(t).is_some())
+        {
             seen_image = true;
             if is_gradient(t) {
                 out.gradient = Some(t.to_owned());
@@ -639,7 +645,9 @@ fn parse_shorthand_layer(layer: &str, last: bool, ctx: LengthContext) -> Option<
             i += 1;
             continue;
         }
-        if out.repeat.is_none() && (repeat_keyword(t).is_some() || matches!(lower(t).as_str(), "repeat-x" | "repeat-y")) {
+        if out.repeat.is_none()
+            && (repeat_keyword(t).is_some() || matches!(lower(t).as_str(), "repeat-x" | "repeat-y"))
+        {
             let two = toks
                 .get(i + 1)
                 .filter(|n| repeat_keyword(n).is_some() && repeat_keyword(t).is_some());
@@ -784,17 +792,17 @@ fn parse_bi_outset(parts: &[&str], ctx: LengthContext) -> Option<[BorderImageOut
     four(&values?)
 }
 
-fn bi_repeat_keyword(t: &str) -> Option<Repeat> {
+fn bi_repeat_keyword(t: &str) -> Option<RepeatMode> {
     match lower(t).as_str() {
-        "stretch" => Some(Repeat::Stretch),
-        "repeat" => Some(Repeat::Repeat),
-        "round" => Some(Repeat::Round),
-        "space" => Some(Repeat::Space),
+        "stretch" => Some(RepeatMode::Stretch),
+        "repeat" => Some(RepeatMode::Repeat),
+        "round" => Some(RepeatMode::Round),
+        "space" => Some(RepeatMode::Space),
         _ => None,
     }
 }
 
-fn parse_bi_repeat(parts: &[&str]) -> Option<[Repeat; 2]> {
+fn parse_bi_repeat(parts: &[&str]) -> Option<[RepeatMode; 2]> {
     match parts {
         [a] => bi_repeat_keyword(a).map(|r| [r, r]),
         [a, b] => Some([bi_repeat_keyword(a)?, bi_repeat_keyword(b)?]),
@@ -810,7 +818,9 @@ fn parse_border_image(val: &str, ctx: LengthContext) -> Option<BorderImage> {
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i].as_str();
-        if !seen_source && (t.eq_ignore_ascii_case("none") || parse_image(t).is_some() || is_gradient(t)) {
+        if !seen_source
+            && (t.eq_ignore_ascii_case("none") || parse_image(t).is_some() || is_gradient(t))
+        {
             seen_source = true;
             out.source = parse_image(t);
             i += 1;
@@ -827,7 +837,9 @@ fn parse_border_image(val: &str, ctx: LengthContext) -> Option<BorderImage> {
             i = j;
             continue;
         }
-        if !seen_slice && (t.eq_ignore_ascii_case("fill") || parse_number(t.trim_end_matches('%')).is_some()) {
+        if !seen_slice
+            && (t.eq_ignore_ascii_case("fill") || parse_number(t.trim_end_matches('%')).is_some())
+        {
             seen_slice = true;
             let mut j = i;
             while j < toks.len()
@@ -844,7 +856,9 @@ fn parse_border_image(val: &str, ctx: LengthContext) -> Option<BorderImage> {
             // 可选的 / width / outset。
             let group = |start: usize| -> usize {
                 let mut k = start;
-                while k < toks.len() && toks[k] != "/" && bi_repeat_keyword(&toks[k]).is_none()
+                while k < toks.len()
+                    && toks[k] != "/"
+                    && bi_repeat_keyword(&toks[k]).is_none()
                     && parse_image(&toks[k]).is_none()
                     && !toks[k].eq_ignore_ascii_case("none")
                     && k - start < 4
@@ -942,7 +956,9 @@ pub(super) fn apply(
         }
         "background-image" => {
             if inherit {
-                img.backgrounds.images.clone_from(&parent.image.backgrounds.images);
+                img.backgrounds
+                    .images
+                    .clone_from(&parent.image.backgrounds.images);
                 return false;
             }
             let layers = split_top_level(val, b',');
@@ -1010,7 +1026,8 @@ pub(super) fn apply(
                     .unwrap_or_else(|| [Offset::percent(0.), Offset::percent(0.)]);
                 bg.position_x.push(x);
                 bg.position_y.push(y);
-                bg.repeats.push(layer.repeat.unwrap_or([Repeat::Repeat; 2]));
+                bg.repeats
+                    .push(layer.repeat.unwrap_or([RepeatMode::Repeat; 2]));
                 bg.attachments.push(layer.attachment.unwrap_or_default());
                 // 一个 <box> 同时设置 origin 与 clip；两个时依次为 origin、clip。
                 let (origin, clip) = match layer.boxes.as_slice() {
@@ -1080,7 +1097,9 @@ pub(super) fn apply(
             if reset {
                 img.backgrounds.repeats = Backgrounds::default().repeats;
             } else if inherit {
-                img.backgrounds.repeats.clone_from(&parent.image.backgrounds.repeats);
+                img.backgrounds
+                    .repeats
+                    .clone_from(&parent.image.backgrounds.repeats);
             } else if let Some(l) = list(val, parse_repeat) {
                 img.backgrounds.repeats = l;
             }
@@ -1140,7 +1159,9 @@ pub(super) fn apply(
             if reset || v == "none" {
                 img.border_image.source = None;
             } else if inherit {
-                img.border_image.source.clone_from(&parent.image.border_image.source);
+                img.border_image
+                    .source
+                    .clone_from(&parent.image.border_image.source);
             } else if let Some(i) = parse_image(val) {
                 img.border_image.source = Some(i);
             } else if is_gradient(val) {
@@ -1162,7 +1183,9 @@ pub(super) fn apply(
             if reset {
                 img.border_image.width = BorderImage::default().width;
             } else if inherit {
-                img.border_image.width.clone_from(&parent.image.border_image.width);
+                img.border_image
+                    .width
+                    .clone_from(&parent.image.border_image.width);
             } else if let Some(w) = parse_bi_width(&split_top_level_ws(val), ctx) {
                 img.border_image.width = w;
             }
@@ -1252,7 +1275,13 @@ mod tests {
         let parent = ComputedStyle::root_default(16., super::super::LineHeight::Normal);
         let mut style = parent.clone();
         // Chromium 158 接受 crisp-edges，按最近邻绘制；smooth 仍是无效声明。
-        assert!(apply(&mut style, &parent, "image-rendering", "crisp-edges", ctx()));
+        assert!(apply(
+            &mut style,
+            &parent,
+            "image-rendering",
+            "crisp-edges",
+            ctx()
+        ));
         assert_eq!(style.image.rendering, Interpolation::None);
         apply(&mut style, &parent, "image-rendering", "smooth", ctx());
         assert_eq!(style.image.rendering, Interpolation::None);
@@ -1281,10 +1310,16 @@ mod tests {
         )
         .unwrap();
         assert!(l.image.is_some());
-        assert_eq!(l.repeat, Some([Repeat::NoRepeat; 2]));
+        assert_eq!(l.repeat, Some([RepeatMode::NoRepeat; 2]));
         assert_eq!(l.attachment, Some(Attachment::Fixed));
         assert_eq!(l.boxes, [BoxArea::Content]);
-        assert!(matches!(l.size, Some(BgSize::Explicit(SizeComponent::Length(_), SizeComponent::Auto))));
+        assert!(matches!(
+            l.size,
+            Some(BgSize::Explicit(
+                SizeComponent::Length(_),
+                SizeComponent::Auto
+            ))
+        ));
         assert!(l.color.is_some());
     }
 
@@ -1295,13 +1330,14 @@ mod tests {
         assert_eq!(b.slice[0], SliceValue::Number(30.));
         assert_eq!(b.width[1], BorderImageWidth::Number(2.));
         assert_eq!(b.outset[2], BorderImageOutset::Length(4.));
-        assert_eq!(b.repeat, [Repeat::Round, Repeat::Space]);
+        assert_eq!(b.repeat, [RepeatMode::Round, RepeatMode::Space]);
         assert!(parse_border_image("url(a.png) 30 / / ", ctx()).is_none());
     }
 
     #[test]
     fn image_set_picks_by_dpr() {
-        let i = parse_image("image-set(url(a) 1x, url(b) 2x, url(c) type('image/avif') 3x)").unwrap();
+        let i =
+            parse_image("image-set(url(a) 1x, url(b) 2x, url(c) type('image/avif') 3x)").unwrap();
         assert_eq!(i.options.len(), 2);
         assert_eq!(i.pick(1.5), Some(("b", 2.)));
         assert_eq!(i.pick(3.), Some(("b", 2.)));
@@ -1310,10 +1346,7 @@ mod tests {
 
     #[test]
     fn aspect_ratio_values() {
-        assert_eq!(
-            parse_aspect_ratio("16 / 9").unwrap().ratio,
-            Some(16. / 9.)
-        );
+        assert_eq!(parse_aspect_ratio("16 / 9").unwrap().ratio, Some(16. / 9.));
         let a = parse_aspect_ratio("auto 2").unwrap();
         assert!(a.auto);
         assert_eq!(a.ratio, Some(2.));

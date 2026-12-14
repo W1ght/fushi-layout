@@ -6,12 +6,12 @@
 mod decode;
 #[path = "image_jpeg_progressive.rs"]
 mod jpeg_progressive;
-#[path = "image_webp.rs"]
-mod webp;
 #[path = "image_sampling.rs"]
 pub mod sampling;
 #[path = "srcset.rs"]
 pub(crate) mod srcset;
+#[path = "image_webp.rs"]
+mod webp;
 
 use crate::data_url::{parse_data_url, DataUrl};
 use crate::dom::{DomTree, NodeId};
@@ -73,7 +73,13 @@ fn is_svg_type(media_type: &str) -> bool {
 pub(crate) fn supported_type(media_type: &str) -> bool {
     matches!(
         media_type.trim().to_ascii_lowercase().as_str(),
-        "image/png" | "image/apng" | "image/gif" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/webp"
+        "image/png"
+            | "image/apng"
+            | "image/gif"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/pjpeg"
+            | "image/webp"
             | "image/svg+xml"
     )
 }
@@ -95,15 +101,18 @@ pub(crate) fn sized_svg(src: &str, size: [f64; 2]) -> Option<String> {
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut insert = String::new();
     for (name, value) in [("width", size[0]), ("height", size[1])] {
-        match root.attributes().find(|a| a.namespace().is_none() && a.name() == name) {
+        match root
+            .attributes()
+            .find(|a| a.namespace().is_none() && a.name() == name)
+        {
             Some(a) => edits.push((a.range_value(), value.to_string())),
             None => insert.push_str(&format!(" {name}=\"{value}\"")),
         }
     }
     // 根标签名之后插入缺少的属性。
     let open = root.range().start + 1;
-    let tag_end = open
-        + text[open..].find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')?;
+    let tag_end =
+        open + text[open..].find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')?;
     if !insert.is_empty() {
         edits.push((tag_end..tag_end, insert));
     }
@@ -115,7 +124,10 @@ pub(crate) fn sized_svg(src: &str, size: [f64; 2]) -> Option<String> {
     if out.len() > MAX_BYTES {
         return None;
     }
-    Some(format!("data:image/svg+xml;base64,{}", STANDARD.encode(out)))
+    Some(format!(
+        "data:image/svg+xml;base64,{}",
+        STANDARD.encode(out)
+    ))
 }
 
 fn svg_document(text: &str) -> Result<roxmltree::Document<'_>, String> {
@@ -330,8 +342,14 @@ impl Image {
                     return [300., 150.];
                 };
                 let root = doc.root_element();
-                let w = root.attribute("width").and_then(dimension).filter(|v| *v > 0.);
-                let h = root.attribute("height").and_then(dimension).filter(|v| *v > 0.);
+                let w = root
+                    .attribute("width")
+                    .and_then(dimension)
+                    .filter(|v| *v > 0.);
+                let h = root
+                    .attribute("height")
+                    .and_then(dimension)
+                    .filter(|v| *v > 0.);
                 let vb = root.attribute("viewBox").and_then(view_box);
                 match (w, h, vb) {
                     (Some(w), Some(h), _) => [w, h],

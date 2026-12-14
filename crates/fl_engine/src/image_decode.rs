@@ -656,7 +656,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                 // 跳过熵编码数据，停在下一个非填充、非重启的标记上。
                 let mut k = start + used;
                 while k + 1 < bytes.len()
-                    && !(bytes[k] == 0xFF && !matches!(bytes[k + 1], 0x00 | 0xD0..=0xD7 | 0xFF))
+                    && (bytes[k] != 0xFF || matches!(bytes[k + 1], 0x00 | 0xD0..=0xD7 | 0xFF))
                 {
                     k += 1;
                 }

@@ -261,7 +261,10 @@ fn parse_descriptors(list: &[String]) -> Option<Option<Descriptor>> {
         let (num, unit) = d.split_at(last);
         match unit {
             "w" if width.is_none() && density.is_none() => {
-                let n: u64 = num.parse().ok().filter(|_| num.bytes().all(|b| b.is_ascii_digit()))?;
+                let n: u64 = num
+                    .parse()
+                    .ok()
+                    .filter(|_| num.bytes().all(|b| b.is_ascii_digit()))?;
                 if n == 0 {
                     return None;
                 }
@@ -275,7 +278,10 @@ fn parse_descriptors(list: &[String]) -> Option<Option<Descriptor>> {
                 density = Some(n);
             }
             "h" if height.is_none() && density.is_none() => {
-                let n: u64 = num.parse().ok().filter(|_| num.bytes().all(|b| b.is_ascii_digit()))?;
+                let n: u64 = num
+                    .parse()
+                    .ok()
+                    .filter(|_| num.bytes().all(|b| b.is_ascii_digit()))?;
                 if n == 0 {
                     return None;
                 }
@@ -444,7 +450,9 @@ fn media_matches(query: &str, env: Env) -> bool {
     if q.is_empty() || q.eq_ignore_ascii_case("all") {
         return true;
     }
-    split_commas(q).iter().any(|part| media_query(part.trim(), env))
+    split_commas(q)
+        .iter()
+        .any(|part| media_query(part.trim(), env))
 }
 
 fn media_query(q: &str, env: Env) -> bool {
@@ -481,7 +489,12 @@ fn media_condition(cond: &str, env: Env) -> bool {
         let p = parts[0];
         let inner = p.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
         return match inner {
-            Some(inner) if inner.trim_start().starts_with('(') || inner.contains(" and ") || inner.contains(" or ") || inner.trim_start().starts_with("not ") => {
+            Some(inner)
+                if inner.trim_start().starts_with('(')
+                    || inner.contains(" and ")
+                    || inner.contains(" or ")
+                    || inner.trim_start().starts_with("not ") =>
+            {
                 media_condition(inner, env)
             }
             Some(inner) => media_feature(inner, env),
@@ -537,14 +550,14 @@ fn split_top_level_words(s: &str) -> Vec<&str> {
 fn media_feature(feature: &str, env: Env) -> bool {
     let [w, h] = env.viewport;
     let Some((name, value)) = feature.split_once(':') else {
-        return match feature.trim() {
-            "color" | "width" | "height" | "resolution" => true,
-            _ => false,
-        };
+        return matches!(feature.trim(), "color" | "width" | "height" | "resolution");
     };
     let (name, value) = (name.trim(), value.trim());
     let resolution = || -> Option<f64> {
-        if let Some(n) = value.strip_suffix("dppx").or_else(|| value.strip_suffix('x')) {
+        if let Some(n) = value
+            .strip_suffix("dppx")
+            .or_else(|| value.strip_suffix('x'))
+        {
             n.trim().parse().ok()
         } else if let Some(n) = value.strip_suffix("dpi") {
             n.trim().parse::<f64>().ok().map(|v| v / 96.)
@@ -588,7 +601,9 @@ mod tests {
 
     #[test]
     fn parses_data_urls_with_commas_and_descriptors() {
-        let c = parse_srcset("data:image/png;base64,AA 1x, data:image/png;base64,BB 2x,data:image/gif;base64,CC,");
+        let c = parse_srcset(
+            "data:image/png;base64,AA 1x, data:image/png;base64,BB 2x,data:image/gif;base64,CC,",
+        );
         assert_eq!(c.len(), 3);
         assert_eq!(c[1].descriptor, Some(Descriptor::Density(2.)));
         assert_eq!(c[2].url, "data:image/gif;base64,CC");
@@ -611,8 +626,14 @@ mod tests {
 
     #[test]
     fn sizes_and_media() {
-        assert_eq!(source_size(Some("(max-width: 300px) 100px, 50vw"), ENV), 200.);
-        assert_eq!(source_size(Some("(min-width: 300px) calc(50vw - 10px), 10px"), ENV), 190.);
+        assert_eq!(
+            source_size(Some("(max-width: 300px) 100px, 50vw"), ENV),
+            200.
+        );
+        assert_eq!(
+            source_size(Some("(min-width: 300px) calc(50vw - 10px), 10px"), ENV),
+            190.
+        );
         assert_eq!(source_size(Some("bad, 2em"), ENV), 32.);
         assert!(media_matches("(min-resolution: 2dppx)", ENV));
         assert!(!media_matches("(orientation: landscape)", ENV));
