@@ -188,25 +188,13 @@ export class PipeTransport extends EventTarget {
 }
 
 /**
- * launch 的选项。
- * @typedef {object} LaunchOptions
- * @property {number} [deviceScaleFactor] 给出时以 --force-device-scale-factor 固定整个浏览器的原生设备像素比。
- *   参考提取每次只跑一个 dpr，必须给出（#41，见 assertNativeMetrics）。
- */
-
-/**
  * 启动无头 Chromium，返回进程与 CDP 管道传输（首条命令有回应才算就绪）。
  * 启动失败（spawn 出错、提前退出、超时）时杀掉子进程并删掉临时用户目录再抛错。
  * @param {string} chrome
  * @param {number} timeoutMs
- * @param {LaunchOptions} [options]
  * @returns {Promise<{ proc: import('node:child_process').ChildProcess, transport: PipeTransport, profile: string }>}
  */
-export async function launch(chrome, timeoutMs, options = {}) {
-  const { deviceScaleFactor } = options;
-  if (deviceScaleFactor !== undefined && !(Number.isFinite(deviceScaleFactor) && deviceScaleFactor > 0)) {
-    throw new Error(`deviceScaleFactor 必须是有限正数：${deviceScaleFactor}`);
-  }
+export async function launch(chrome, timeoutMs) {
   const profile = mkdtempSync(join(tmpdir(), 'fl-chrome-'));
   const proc = spawn(
     chrome,
@@ -225,7 +213,6 @@ export async function launch(chrome, timeoutMs, options = {}) {
       // 新进程不继承 fd 3 / 4，--remote-debugging-pipe 管道断开、启动进程立即以 0 退出。
       // chrome-headless-shell 不降权；其它平台不认识这个开关，忽略。
       '--do-not-de-elevate',
-      ...(deviceScaleFactor === undefined ? [] : [`--force-device-scale-factor=${deviceScaleFactor}`]),
       'about:blank',
     ],
     { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] },
@@ -646,7 +633,7 @@ async function snapshot(cdp, sid, caseId, variant, ctx) {
  *
  * 合成器按失效区域增量光栅化：没有失效的图块沿用旧像素。字形墨迹会略微伸出行盒，脚本陆续插入、
  * 挪动文本行时，失效区域不一定盖住旧墨迹，旧帧的抗锯齿残点（单个像素差几级灰度）就留在图块里。
- * 原生设备像素比为 2（#41 之后用 --force-device-scale-factor 启动）时实测会出现：
+ * 实测（曾以原生设备像素比 2 启动时）会出现：
  * 同一个带脚本的用例（dict/mdx/script-clock-time-model）重复提取，L1 相同而 PNG 在几行文字边缘差 4 个像素，
  * 取决于真实时间里渲染了哪些中间帧。多等几帧无济于事（旧像素不会自己失效）。
  * 这里把默认背景色改成透明再撤销覆盖：视图背景变化让根视图整体失效、所有图块重新光栅化，
@@ -672,69 +659,52 @@ export async function repaintWholeView(cdp, sid, contextId) {
  * 提取是并发的（--concurrency），若都开成同一窗口里的标签页，只有最后创建 / 激活的那个在前台，
  * 其余标签页 document.visibilityState 为 hidden：hidden 文档不跑 requestAnimationFrame，
  * SETTLE_JS（等两帧）就一直挂到 CDP 超时。单独开窗口后每个页面都是 visible，互不抢前台。
- * 给出 viewport 时把页面内容区（CSS 像素）定成该尺寸，使导航后的文档从首次布局起就是矩阵视口（#41）。
- *
- * Target.createTarget 的 width / height 定的是「窗口」外框，不是内容区：chrome-headless-shell 没有浏览器界面，
- * 两者相同；完整版 Chrome 的 --headless=new 与有界面时走同一套浏览器窗口（标签栏、工具栏、窗框），
- * 内容区要扣掉这部分界面（实测 Linux CfT 158 高度少 143，360x640 得到 360x497）。
- * 所以建窗口后再用 Browser.setContentsSize 直接定内容区大小，由浏览器按自身界面尺寸反推窗口外框，
- * 与具体平台的界面高度无关。此时页面还是 about:blank，用例文档尚未导航，尺寸变化不落在用例的布局上。
- * 窗口有最小宽度的平台（Windows 完整版 Chrome 约 500）内容区仍可能达不到矩阵宽度，交给
- * assertNativeMetrics 判失败，不放过。
+ * 窗口保持浏览器默认尺寸：视口与设备像素比一律由设备模拟给出（见 waitEmulatedMetrics）。
  * @param {Pick<Cdp, 'send'>} cdp
- * @param {{ width: number, height: number }} [viewport]
  * @returns {Promise<string>} targetId
  */
-export async function createPageTarget(cdp, viewport) {
-  const size = viewport ? { width: viewport.width, height: viewport.height } : {};
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true, ...size });
-  if (viewport) {
-    const { windowId } = await cdp.send('Browser.getWindowForTarget', { targetId });
-    await cdp.send('Browser.setContentsSize', { windowId, ...size });
-  }
+export async function createPageTarget(cdp) {
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true });
   return targetId;
 }
 
-/** assertNativeMetrics 等待渲染进程收到新视口的上限（毫秒）；只限定等待，不放宽比较。 */
-const NATIVE_METRICS_WAIT_MS = 5000;
+/** waitEmulatedMetrics 等待设备模拟送达渲染进程的上限（毫秒）；只限定等待，不放宽比较。 */
+const EMULATED_METRICS_WAIT_MS = 5000;
 
 /**
- * 原生度量守卫（#41）：设备模拟生效之前，页面的设备像素比与视口必须已经等于矩阵取值。
+ * 设备模拟落地守卫（#41）：导航到用例之前，about:blank 上的设备像素比与视口必须已经等于矩阵取值。
  *
- * Emulation.setDeviceMetricsOverride 对导航后的新文档是异步补发的（新文档可能换渲染进程 / 帧部件，
- * 模拟参数与导航提交走不同的消息通道，先后不定）。若原生度量与模拟值不同，新文档的首次布局可能先按
- * 原生度量完成，模拟随后落地：设备像素比变化即页面缩放变化，全部元素重算样式；视口变化还会改变
- * 媒体查询与视口单位的结果。这次首次布局之后的样式重算让 Chromium 丢掉纵中横在行内的居中偏移
- * （#41 评论里的对照实验），于是参考答案取决于并发时的到达先后。原生度量与模拟值相同时模拟是空操作，
- * 首次布局之后不再有度量变化，结果与时序无关。度量不符直接抛错，不产出参考答案。
+ * 参考答案取设备模拟（Emulation.setDeviceMetricsOverride）下 Chrome 的渲染结果。不用
+ * --force-device-scale-factor 固定原生设备像素比：实测 Linux CfT 158 在原生 DSF 2 下的字形前进量与行高
+ * 和模拟 DSF 2 不同（同一批冒烟用例 29 个中 28 个 L1 不同），换用它等于换了参考设置。
  *
- * createPageTarget 的 Browser.setContentsSize 在浏览器端同步改尺寸，但新尺寸经渲染进程的视觉属性消息
- * 异步送达，紧接着的求值可能还读到旧视口（Linux CfT 158 上并发提取偶发 360x497）。所以读取前先在页面里
- * 等到视口等于矩阵取值（由 resize 事件驱动，不轮询），至多 NATIVE_METRICS_WAIT_MS；仍不相等就照常判失败。
- * 等待发生在 about:blank 上、用例文档导航之前，不影响用例的首次布局。
+ * #41 担心的是模拟晚于用例文档的首次布局落地：设备像素比变化即页面缩放变化，全部元素重算样式，
+ * Chromium 在首次布局之后的样式重算里会丢掉纵中横在行内的居中偏移。所以模拟在 about:blank 上先设好，
+ * 在页面里等到设备像素比与视口都等于矩阵取值（逐帧检查，至多 EMULATED_METRICS_WAIT_MS）再导航；
+ * 仍不相等直接抛错，不产出参考答案。
+ *
+ * 比较的尺寸：桌面模拟（mobile: false）下视口 innerWidth / innerHeight 就是模拟宽高；移动模拟下
+ * about:blank 的布局视口是 980 宽，模拟宽高体现在 screen.width / screen.height（实测 CfT 158）。
  * @param {Pick<Cdp, 'send'>} cdp
  * @param {string} sid
- * @param {{ vw: number, vh: number, dpr: number }} want
+ * @param {{ vw: number, vh: number, dpr: number, mobile?: boolean }} want
  * @returns {Promise<void>}
  */
-export async function assertNativeMetrics(cdp, sid, want) {
+export async function waitEmulatedMetrics(cdp, sid, want) {
+  const [w, h] = want.mobile ? ['screen.width', 'screen.height'] : ['innerWidth', 'innerHeight'];
   const expression = `new Promise((ok) => {
-    const read = () => [devicePixelRatio, innerWidth, innerHeight];
-    const hit = () => innerWidth === ${want.vw} && innerHeight === ${want.vh};
-    if (hit()) return ok(read());
-    const finish = () => { clearTimeout(timer); removeEventListener('resize', onResize); ok(read()); };
-    const onResize = () => { if (hit()) finish(); };
-    const timer = setTimeout(finish, ${NATIVE_METRICS_WAIT_MS});
-    addEventListener('resize', onResize);
+    const read = () => [devicePixelRatio, ${w}, ${h}];
+    const hit = () => devicePixelRatio === ${want.dpr} && ${w} === ${want.vw} && ${h} === ${want.vh};
+    const deadline = performance.now() + ${EMULATED_METRICS_WAIT_MS};
+    const check = () => (hit() || performance.now() > deadline ? ok(read()) : requestAnimationFrame(check));
+    check();
   })`;
   const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sid);
-  if (r.exceptionDetails) throw new Error(`原生度量查询异常：${r.exceptionDetails.text}`);
+  if (r.exceptionDetails) throw new Error(`设备模拟度量查询异常：${r.exceptionDetails.text}`);
   const [dpr, vw, vh] = /** @type {number[]} */ (r.result?.value ?? []);
   if (dpr !== want.dpr || vw !== want.vw || vh !== want.vh) {
     throw new Error(
-      `原生度量与矩阵不一致：设备像素比 ${dpr}、视口 ${vw}x${vh}，应为 ${want.dpr}、${want.vw}x${want.vh}。` +
-        '设备模拟会在首次布局之后才落地，引出与时序有关的样式重算（#41）；' +
-        '用 launch(…, { deviceScaleFactor }) 启动浏览器、createPageTarget(cdp, viewport) 建页面。',
+      `设备模拟未在导航前生效：设备像素比 ${dpr}、视口 ${vw}x${vh}，应为 ${want.dpr}、${want.vw}x${want.vh}（#41）。`,
     );
   }
 }
@@ -749,15 +719,13 @@ export async function assertNativeMetrics(cdp, sid, want) {
  * @returns {Promise<string>}
  */
 export async function extractCase(cdp, file, caseId, ctx) {
-  const targetId = await createPageTarget(cdp, { width: ctx.vw, height: ctx.vh });
+  const targetId = await createPageTarget(cdp);
   /** @type {() => void} */
   let offFetch = () => {};
   /** @type {() => void} */
   let offNavigation = () => {};
   try {
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    // #41：先确认原生度量已经等于矩阵取值，下面的设备模拟才是空操作（见 assertNativeMetrics）。
-    await assertNativeMetrics(cdp, sid, ctx);
     await Promise.all([
       cdp.send('Page.enable', {}, sid),
       // 实测（Chromium 160）：不开 Runtime 域时，新文档注入脚本不一定先于子框架里的脚本执行，
@@ -771,13 +739,14 @@ export async function extractCase(cdp, file, caseId, ctx) {
       // #41：并发时别的用例开关窗口会改变本窗口的激活 / 焦点状态，时机与本页布局无关。
       // 焦点模拟让每个页面始终处于串行时的「聚焦且激活」状态，不受其它窗口影响。
       cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sid),
-      // 原生度量已与矩阵一致（上面的守卫），这里只是钉住取值，不引起任何度量变化。
       cdp.send(
         'Emulation.setDeviceMetricsOverride',
         { width: ctx.vw, height: ctx.vh, deviceScaleFactor: ctx.dpr, mobile: false },
         sid,
       ),
     ]);
+    // #41：模拟必须先于用例文档的首次布局落地（见 waitEmulatedMetrics）。
+    await waitEmulatedMetrics(cdp, sid, ctx);
     // 虚拟时钟必须先于矩阵注入与任何页面脚本安装（同一会话按注册顺序执行）。
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: SCRIPT_CLOCK_INJECT }, sid);
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: ctx.injectScript }, sid);
@@ -883,7 +852,7 @@ async function main() {
   if (hostRowGroups !== undefined && cases.length !== 1) usage('行组清单需要唯一的离线宿主快照');
   const { vw, vh, variant } = matrixVariant(opt);
   const injectScript = buildMatrixInjectScript(opt);
-  const { proc, transport, profile } = await launch(opt.chrome, opt.timeout, { deviceScaleFactor: opt.dpr });
+  const { proc, transport, profile } = await launch(opt.chrome, opt.timeout);
   /** @type {Array<{ ok: boolean, message: string }>} */
   const results = new Array(cases.length);
   let failures = 0;
