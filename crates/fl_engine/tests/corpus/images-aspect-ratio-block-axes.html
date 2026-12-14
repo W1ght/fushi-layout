@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aspect-ratio：正常流块级盒由高度反推宽度、由宽度换算高度、box-sizing 与自动最小尺寸</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; }
+.cb { width: 200px; border: 1px solid #456; margin-bottom: 6px; }
+.r { background: #cde; margin-bottom: 4px; }
+.pad { padding: 3px 5px; border: 2px solid #89a; }
+</style>
+</head>
+<body>
+<div class="cb">
+  <!-- 高度确定、宽度 auto：auto 按 fit-content 取比例换算值，不再拉伸。 -->
+  <div class="r" style="height: 30px; aspect-ratio: 2"></div>
+  <!-- 比例换算值超出包含块时照样溢出（fit-content 的 min-content 即比例值）。 -->
+  <div class="r" style="height: 40px; aspect-ratio: 7 / 1"></div>
+  <!-- 不能整除的比例按 LayoutUnit MulDiv 截断。 -->
+  <div class="r" style="height: 25px; aspect-ratio: 16 / 9"></div>
+  <!-- 宽度由比例确定后，margin: auto 按剩余空间居中。 -->
+  <div class="r" style="height: 20px; aspect-ratio: 3; margin: 0 auto 4px"></div>
+  <!-- 高度为不可解析的百分比时按 stretch 取满。 -->
+  <div class="r" style="height: 50%; aspect-ratio: 4"></div>
+</div>
+<div class="cb" style="height: 120px">
+  <!-- 包含块高度确定时百分比高度可解析，宽度随之换算。 -->
+  <div class="r" style="height: 25%; aspect-ratio: 5 / 2"></div>
+  <!-- 宽高都给定时忽略比例。 -->
+  <div class="r" style="width: 50px; height: 30px; aspect-ratio: 1"></div>
+</div>
+<div class="cb" dir="rtl">
+  <!-- RTL：比例确定的宽度从行内起点（右侧）排起。 -->
+  <div class="r" style="height: 24px; aspect-ratio: 2"></div>
+</div>
+<div class="cb">
+  <!-- box-sizing: border-box 时比例作用于边框盒。 -->
+  <div class="r pad" style="height: 40px; aspect-ratio: 2; box-sizing: border-box"></div>
+  <!-- auto && <ratio> 的非替换盒按 content-box 计算，即使声明了 border-box。 -->
+  <div class="r pad" style="height: 40px; aspect-ratio: auto 2; box-sizing: border-box"></div>
+  <!-- content-box：边框与内边距加在比例换算的内容尺寸之外。 -->
+  <div class="r pad" style="height: 30px; aspect-ratio: 2"></div>
+  <!-- 宽度确定、高度 auto，border-box 与 content-box 对照。 -->
+  <div class="r pad" style="width: 80px; aspect-ratio: 4; box-sizing: border-box"></div>
+  <div class="r pad" style="width: 80px; aspect-ratio: auto 4; box-sizing: border-box"></div>
+</div>
+<div class="cb">
+  <!-- 自动最小尺寸：不可断开的内容比比例宽度宽时，宽度取内容 min-content。 -->
+  <div class="r" style="height: 14px; aspect-ratio: 1">Unbreakable</div>
+  <!-- 滚动容器不施加自动最小尺寸，保持比例宽度。 -->
+  <div class="r" style="height: 14px; aspect-ratio: 1; overflow: hidden">Unbreakable</div>
+  <!-- 显式 min-width 取代自动最小尺寸。 -->
+  <div class="r" style="height: 14px; aspect-ratio: 1; min-width: 30px">Unbreakable</div>
+  <!-- 由宽度换算高度时，内容溢出照样撑高（min-height: auto）。 -->
+  <div class="r" style="width: 40px; aspect-ratio: 4">several short words wrap here</div>
+  <!-- min-height 显式时不再按内容撑高。 -->
+  <div class="r" style="width: 40px; aspect-ratio: 4; min-height: 0">several short words wrap here</div>
+</div>
+</body>
+</html>

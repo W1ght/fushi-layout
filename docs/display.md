@@ -29,9 +29,9 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 ## 图像格式与采样
 
-- 内嵌位图按文件签名识别：PNG、GIF（第一帧）与基线 / 扩展顺序 JPEG，与 MIME 无关；SVG 按 `image/svg+xml` 识别。JPEG 的整数 IDCT、2:1 三角形上采样与 YCbCr 定点转换逐位对应 libjpeg-turbo 默认路径。图像的自然坐标：位图为像素，SVG 为根元素的 `width` / `height`（缺失时依次取 `viewBox` 与 300×150）。
-- `interpolation` 取 `default`（缺省，对应 `image-rendering: auto`）、`low`（`-webkit-optimize-contrast`）或 `none`（`pixelated`）。两个绘制端用同一规则换算实际采样（`images::sampling::plan`）：自然尺寸绘制或 `none` 用最近邻；`low` 用双线性；`default` 两个方向都放大时用 Catmull-Rom 三次插值，否则按 cc 软件解码缓存的规则取 mip 层（`MipMapUtil::GetLevelForSize`，Skia `SkMipmap` 的 1-1 / 1-2-1 整数盒式滤波）后再双线性采样。
-- Windows Skia 端把同一 mip 层交给 Skia，采样选项与 Chromium 软件光栅相同；可移植端用纯整数与 IEEE 基本运算实现同样的滤镜，跨平台逐字节一致，但不保证与 Skia 光栅管线逐位相同。SVG 先按目标倍率栅格化，再以接近 1:1 的比例采样。
+- 内嵌位图按文件签名识别：PNG、GIF（第一帧）、基线 / 扩展顺序 / 渐进式 JPEG 与 WebP（有损 VP8、无损 VP8L、alpha、动画取第一帧），与 MIME 无关；SVG 按 `image/svg+xml` 识别。JPEG 的整数 IDCT、2:1 三角形上采样、YCbCr 定点转换与渐进式的块平滑（`do_block_smoothing`）逐位对应 libjpeg-turbo 默认路径；WebP 对应 Chromium 所用 libwebp 的默认解码（fancy upsampling）。图像的自然坐标：位图为像素，SVG 为根元素的 `width` / `height`（缺失时依次取 `viewBox` 与 300×150）。
+- `interpolation` 取 `default`（缺省，对应 `image-rendering: auto`）、`low`（`-webkit-optimize-contrast`）或 `none`（`pixelated` 与 `crisp-edges`）。两个绘制端用同一规则换算实际采样（`images::sampling::plan`），对应 Chromium 软件光栅的 cc `SoftwareImageDecodeCache`：`none` 用原图最近邻；自然尺寸绘制（整数平移）退化为最近邻；其余（含放大与 `low`）一律双线性——缩小时先按 `MipMapUtil::GetLevelForSize` 选层（目标尺寸四舍五入、层尺寸向上取整），把整数源子图以 kMedium（双线性 + 最近 Skia mip 层）`scalePixels` 到该层尺寸，再双线性绘制。
+- Windows Skia 端用真实 Skia `scalePixels` 生成同一预缩放图并交给 Skia 采样，采样选项与 Chromium 软件光栅相同；可移植端用纯整数与 IEEE 基本运算实现同样的滤镜，跨平台逐字节一致，但不保证与 Skia 光栅管线逐位相同。SVG 先按目标倍率栅格化，再以接近 1:1 的比例采样。
 
 ## 字形与生成资源
 

@@ -920,11 +920,12 @@ pub(super) fn apply(
             }
         }
         "image-rendering" => {
-            // Chromium 只接受 auto、pixelated 与 -webkit-optimize-contrast；
-            // crisp-edges / smooth / high-quality 未实现，声明无效。
+            // Chromium 158 接受 auto、-webkit-optimize-contrast、pixelated 与 crisp-edges
+            // （css_parser_fast_paths.cc）；smooth / high-quality 声明无效。
+            // `ComputedStyle::GetInterpolationQuality`：pixelated 与 crisp-edges 都是最近邻。
             img.rendering = match v.as_str() {
                 "auto" | "initial" | "revert" | "revert-layer" => Interpolation::Default,
-                "pixelated" => Interpolation::None,
+                "pixelated" | "crisp-edges" => Interpolation::None,
                 "-webkit-optimize-contrast" => Interpolation::Low,
                 "inherit" | "unset" => parent.image.rendering,
                 _ => return true,
@@ -1247,6 +1248,17 @@ mod tests {
     }
 
     #[test]
+    fn image_rendering_keywords_follow_blink() {
+        let parent = ComputedStyle::root_default(16., super::super::LineHeight::Normal);
+        let mut style = parent.clone();
+        // Chromium 158 接受 crisp-edges，按最近邻绘制；smooth 仍是无效声明。
+        assert!(apply(&mut style, &parent, "image-rendering", "crisp-edges", ctx()));
+        assert_eq!(style.image.rendering, Interpolation::None);
+        apply(&mut style, &parent, "image-rendering", "smooth", ctx());
+        assert_eq!(style.image.rendering, Interpolation::None);
+    }
+
+    #[test]
     fn positions() {
         let p = parse_position(&["right", "10px", "bottom", "20%"], ctx()).unwrap();
         assert!(p[0].far && p[1].far);
@@ -1289,7 +1301,7 @@ mod tests {
 
     #[test]
     fn image_set_picks_by_dpr() {
-        let i = parse_image("image-set(url(a) 1x, url(b) 2x, url(c) type('image/webp') 3x)").unwrap();
+        let i = parse_image("image-set(url(a) 1x, url(b) 2x, url(c) type('image/avif') 3x)").unwrap();
         assert_eq!(i.options.len(), 2);
         assert_eq!(i.pick(1.5), Some(("b", 2.)));
         assert_eq!(i.pick(3.), Some(("b", 2.)));

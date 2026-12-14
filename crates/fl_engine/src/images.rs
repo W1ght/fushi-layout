@@ -1,9 +1,13 @@
 //! 从内嵌图片计算固有尺寸和绘制。不提供网络或本地文件解析器。
-//! 位图按文件签名识别（PNG / GIF / JPEG），解码见 [`decode`]；缩放采样见 [`sampling`]；
+//! 位图按文件签名识别（PNG / GIF / JPEG / WebP），解码见 [`decode`]；缩放采样见 [`sampling`]；
 //! `srcset` / `sizes` / `<picture>` 的选图见 [`srcset`]。
 
 #[path = "image_decode.rs"]
 mod decode;
+#[path = "image_jpeg_progressive.rs"]
+mod jpeg_progressive;
+#[path = "image_webp.rs"]
+mod webp;
 #[path = "image_sampling.rs"]
 pub mod sampling;
 #[path = "srcset.rs"]
@@ -69,7 +73,7 @@ fn is_svg_type(media_type: &str) -> bool {
 pub(crate) fn supported_type(media_type: &str) -> bool {
     matches!(
         media_type.trim().to_ascii_lowercase().as_str(),
-        "image/png" | "image/apng" | "image/gif" | "image/jpeg" | "image/jpg" | "image/pjpeg"
+        "image/png" | "image/apng" | "image/gif" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/webp"
             | "image/svg+xml"
     )
 }

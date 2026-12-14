@@ -1,21 +1,35 @@
 //! 图片缩放采样。两个绘制端共用同一份决策：先按 Blink 与 cc 的规则把
 //! `image-rendering` 换算成实际采样方式和 mip 层，再由各端执行。
+//! 以下规则逐条对照 Chromium 158（refs/branch-heads/8127）源码核实：
 //!
-//! - Blink `ComputedStyle::GetInterpolationQuality`：`pixelated` 为 None，
-//!   `-webkit-optimize-contrast` 为 Low，其余为桌面默认的 High。
-//! - cc `SoftwareImageDecodeCache` 的 `CacheKey::FromDrawImage`：High 缩小时降为 Medium，
-//!   Medium 在两个方向都放大或 mip 层为 0 时降为 Low；Medium 先把整幅图解码到
-//!   `MipMapUtil::GetLevelForSize` 选中的 mip 层，再以 Low（双线性）绘制。
-//! - `PaintFlags::FilterQualityToSkSamplingOptions`：High 为 Catmull-Rom 三次插值，
-//!   Low 为双线性，None 为最近邻。
+//! - Blink `ComputedStyle::GetInterpolationQuality`：`pixelated` 与 `crisp-edges` 为 None，
+//!   `-webkit-optimize-contrast` 为 Low，其余为桌面默认的 High；
+//!   `GraphicsContext::ComputeFilterQuality` 对惰性解码的位图取 min(默认, 样式质量)。
+//! - Blink 位图都是惰性解码图（`PaintImage::IsLazyGenerated`），软件光栅经
+//!   `PlaybackImageProvider` 一律走 cc `SoftwareImageDecodeCache`。
+//!   `CacheKey::FromDrawImage` 只区分是否最近邻（质量为 None）：
+//!   目标尺寸为 `SkScalarRoundToInt(|整数源矩形 × 缩放|)`（四舍五入，不是向上取整），
+//!   `MipMapUtil::GetLevelForSize` 选层；最近邻或层为 0 时用原图（kOriginal），
+//!   否则把整数源子图以 kMedium（双线性 + 最近 mip 层）`scalePixels` 到
+//!   `GetSizeForLevel` 尺寸（kSubrectAndScale）。
+//! - `GetDecodedFilterQuality`：解码结果只用 None 或 Low 绘制，
+//!   `FilterQualityToSkSamplingOptions(kLow)` 为双线性、无 mip。因此软件光栅里放大也是双线性，
+//!   High 的 Catmull-Rom 不会出现（旧版 cc 的「放大保留 High、缩小降 Medium」已在新版移除）。
+//! - `MipMapUtil` 的各层尺寸是向上取整的 `(size + 2^level − 1) >> level`（至少 1），
+//!   与 Skia `SkMipmap` 的向下取整不同。
+//! - 自然尺寸、整数设备坐标时变换只是整数平移，Skia 图像着色器把双线性降为最近邻
+//!   （Blink `ImagePainter` 已把目标矩形对齐到设备像素）。
 //!
-//! mip 层按 Skia `SkMipmap` 的 8888 下采样器逐位生成（整数 1-1 / 1-2-1 权重，截断右移），
-//! Skia 端直接把这一层交给 Skia 绘制。可移植端的 [`draw`] 是确定性的纯整数 / IEEE 基本运算
-//! 实现，不调用平台超越函数，跨平台逐字节一致；它不保证与 Skia 光栅管线逐位相同。
+//! Skia 端用真实 Skia `scalePixels` 生成解码缓存图（见 [`prepare_with`]）；可移植端的
+//! [`scale_pixels`] 与 [`draw`] 是确定性的纯整数 / IEEE 基本运算实现（对数用 `libm`），
+//! 跨平台逐字节一致；它们不保证与 Skia 光栅管线逐位相同。
 //!
 //! 参考：
-//! https://chromium.googlesource.com/chromium/src/+/main/cc/tiles/software_image_decode_cache_utils.cc
-//! https://chromium.googlesource.com/chromium/src/+/main/cc/paint/paint_flags.cc
+//! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/cc/tiles/software_image_decode_cache_utils.cc
+//! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/cc/tiles/software_image_decode_cache.cc
+//! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/cc/tiles/mipmap_util.cc
+//! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/cc/paint/paint_flags.cc
+//! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/cc/paint/paint_op.cc
 //! https://github.com/google/skia/blob/main/src/core/SkMipmap.cpp
 
 use crate::fragments::Rect;
@@ -47,33 +61,48 @@ pub fn plan(quality: Interpolation, src: [f64; 2], dst: [f64; 2]) -> Plan {
     };
     let valid = src.iter().chain(&dst).all(|v| v.is_finite() && *v > 0.);
     if !valid || quality == Interpolation::None {
+        // is_nearest_neighbor：原图 + 最近邻。
         return original(Filter::Nearest);
     }
-    // 自然尺寸绘制时没有缩放，Skia 对整数平移本来也退化为最近邻。
+    // 自然尺寸绘制时没有缩放，Skia 对整数平移把双线性退化为最近邻。
     if src == dst {
         return original(Filter::Nearest);
     }
-    let scale = [dst[0] / src[0], dst[1] / src[1]];
-    match quality {
-        Interpolation::Low => original(Filter::Linear),
-        Interpolation::None => original(Filter::Nearest),
-        Interpolation::Default => {
-            if scale[0] >= 1. && scale[1] >= 1. {
-                // 两个方向都放大时保留 High。
-                return original(Filter::CatmullRom);
-            }
-            // High 缩小降为 Medium，Medium 按 mip 层解码后以 Low 绘制。
-            let src_px = src.map(|v| v.ceil().max(1.) as u32);
-            let target = [
-                (src[0] * scale[0]).ceil().max(1.) as u32,
-                (src[1] * scale[1]).ceil().max(1.) as u32,
-            ];
-            Plan {
-                filter: Filter::Linear,
-                mip_level: level_for_size(src_px, target),
-            }
-        }
+    // Default 与 Low 在软件解码缓存里等价：都按 mip 层预缩放后以双线性绘制。
+    // DrawImage::scale 是 float 矩阵分解出的缩放；目标尺寸按 SkScalarRoundToInt 四舍五入。
+    let src_px = src.map(|v| v.ceil().max(1.) as u32);
+    let scale = [(dst[0] / src[0]) as f32, (dst[1] / src[1]) as f32];
+    let target = [0, 1].map(|i| round_to_int(src_px[i] as f32 * scale[i]));
+    if target.contains(&0) {
+        // 目标为空：cc 跳过解码，这里按原图绘制（结果本就不可见）。
+        return original(Filter::Linear);
     }
+    Plan {
+        filter: Filter::Linear,
+        mip_level: level_for_size(src_px, [target[0] as u32, target[1] as u32]),
+    }
+}
+
+/// Skia `SkScalarRoundToInt`：float 上 `floor(x + 0.5)` 后饱和到 int。
+fn round_to_int(x: f32) -> i64 {
+    let r = (x + 0.5).floor();
+    if r.is_nan() {
+        0
+    } else {
+        r.clamp(i32::MIN as f32, i32::MAX as f32) as i64
+    }
+}
+
+/// cc `ScaleAxisToMipLevel`：`(size + 2^level − 1) >> level`，至少为 1（向上取整）。
+fn scale_axis_to_mip_level(size: u32, level: u32) -> u32 {
+    if level == 0 {
+        return size;
+    }
+    if level >= 32 {
+        return 1;
+    }
+    let base = (u64::from(size) + (1u64 << level) - 1).min(i32::MAX as u64);
+    ((base >> level) as u32).max(1)
 }
 
 /// cc `MipMapUtil::GetLevelForSize`：总是取不小于目标的最低分辨率层，只缩小不放大。
@@ -87,8 +116,8 @@ pub fn level_for_size(src: [u32; 2], target: [u32; 2]) -> u32 {
         if level >= 31 {
             return level;
         }
-        next_w = (src_w >> (level + 1)).max(1);
-        next_h = (src_h >> (level + 1)).max(1);
+        next_w = scale_axis_to_mip_level(src_w, level + 1);
+        next_h = scale_axis_to_mip_level(src_h, level + 1);
         if next_h < target_h || next_w < target_w {
             return level;
         }
@@ -99,9 +128,75 @@ pub fn level_for_size(src: [u32; 2], target: [u32; 2]) -> u32 {
     }
 }
 
-/// cc `MipMapUtil::GetSizeForLevel`。
+/// cc `MipMapUtil::GetSizeForLevel`（向上取整）。
 pub fn size_for_level(src: [u32; 2], level: u32) -> [u32; 2] {
-    src.map(|v| v.checked_shr(level).unwrap_or(0).max(1))
+    src.map(|v| scale_axis_to_mip_level(v, level))
+}
+
+/// Skia `SkMipmap::ComputeLevelCount`：不含基础层的 mip 层数，即 floor(log2(最长边))。
+fn skia_level_count(w: u32, h: u32) -> u32 {
+    let largest = w.max(h);
+    if largest < 2 {
+        0
+    } else {
+        31 - largest.leading_zeros()
+    }
+}
+
+/// Skia `SkMipmapAccessor` 在 `SkMipmapMode::kNearest` 下选用的层（0 为原图）：
+/// `SkMipmap::ComputeLevel` 取两轴较小的缩放 s，L = max(−log2(s) − 0.5, 0)，四舍五入取层。
+fn skia_nearest_level(src: [u32; 2], dst: [u32; 2]) -> u32 {
+    // 逆矩阵的缩放（目标 → 源），再按 ComputeLevel({1/sx, 1/sy}) 取倒数。
+    let inv = [src[0] as f32 / dst[0] as f32, src[1] as f32 / dst[1] as f32];
+    let scale = (1. / inv[0]).min(1. / inv[1]);
+    if !(scale.is_finite() && scale > 0. && scale < 1.) {
+        return 0;
+    }
+    let level = (-libm::log2f(scale) - 0.5).max(0.);
+    if !(level.is_finite() && level > 0.) {
+        return 0;
+    }
+    let n = (level + 0.5).floor() as u32;
+    // 层不存在时 Skia 回退到原图。
+    if n > skia_level_count(src[0], src[1]) {
+        0
+    } else {
+        n
+    }
+}
+
+/// cc 解码缓存的预缩放：`SkPixmap::scalePixels(target, kMedium)`，即对整幅图（夹边）
+/// 先按 [`skia_nearest_level`] 取 Skia mip 层，再双线性重采样到 `target`，混合模式 kSrc。
+/// 这是可移植端的确定性实现；Skia 端改用真实 Skia（见 [`prepare_with`]）。
+pub fn scale_pixels(base: &Pixmap, target: [u32; 2]) -> Option<Pixmap> {
+    let (bw, bh) = (base.width(), base.height());
+    if target == [bw, bh] {
+        return Some(base.clone());
+    }
+    if target.contains(&0) {
+        return None;
+    }
+    let level = skia_nearest_level([bw, bh], target);
+    let chosen = if level > 0 {
+        Cow::Owned(mip_level(base, level)?)
+    } else {
+        Cow::Borrowed(base)
+    };
+    let (mw, mh) = (f64::from(chosen.width()), f64::from(chosen.height()));
+    let sampler = Sampler::new(&*chosen, [0., 0., mw, mh], Filter::Linear, false);
+    let mut out = Pixmap::new(target[0], target[1])?;
+    let (tw, th) = (f64::from(target[0]), f64::from(target[1]));
+    let width = target[0] as usize;
+    let data = out.data_mut();
+    for y in 0..target[1] as usize {
+        let v = (y as f64 + 0.5) * mh / th;
+        for x in 0..width {
+            let u = (x as f64 + 0.5) * mw / tw;
+            let o = (y * width + x) * 4;
+            data[o..o + 4].copy_from_slice(&sampler.sample(u, v));
+        }
+    }
+    Some(out)
 }
 
 /// Skia `SkMipmap` 的 8888 下采样：各轴源尺寸为 1 时单抽头，偶数时 (1, 1)，
@@ -178,8 +273,12 @@ pub fn pixel_source(source: [f64; 4], size: [u32; 2]) -> Option<[u32; 4]> {
     }
     let x0 = source[0].round().clamp(0., f64::from(size[0]));
     let y0 = source[1].round().clamp(0., f64::from(size[1]));
-    let x1 = (source[0] + source[2]).round().clamp(0., f64::from(size[0]));
-    let y1 = (source[1] + source[3]).round().clamp(0., f64::from(size[1]));
+    let x1 = (source[0] + source[2])
+        .round()
+        .clamp(0., f64::from(size[0]));
+    let y1 = (source[1] + source[3])
+        .round()
+        .clamp(0., f64::from(size[1]));
     (x1 > x0 && y1 > y0).then(|| [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
 }
 
@@ -215,19 +314,36 @@ pub fn draw(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let sampler = Sampler::new(image, src, filter, tiling.is_some() && tiling_has_no_gap(tiling));
+    let sampler = Sampler::new(
+        image,
+        src,
+        filter,
+        tiling.is_some() && tiling_has_no_gap(tiling),
+    );
     let width = target.width() as usize;
     let data = target.data_mut();
     for py in y0..y1 {
         let cy = py as f64 + 0.5;
-        let Some(v) = map_axis(cy, dy, dh, src[1], src[3], tiling.map(|t| (t.tile[1], t.tile[3], t.gap[1])))
-        else {
+        let Some(v) = map_axis(
+            cy,
+            dy,
+            dh,
+            src[1],
+            src[3],
+            tiling.map(|t| (t.tile[1], t.tile[3], t.gap[1])),
+        ) else {
             continue;
         };
         for px in x0..x1 {
             let cx = px as f64 + 0.5;
-            let Some(u) = map_axis(cx, dx, dw, src[0], src[2], tiling.map(|t| (t.tile[0], t.tile[2], t.gap[0])))
-            else {
+            let Some(u) = map_axis(
+                cx,
+                dx,
+                dw,
+                src[0],
+                src[2],
+                tiling.map(|t| (t.tile[0], t.tile[2], t.gap[0])),
+            ) else {
                 continue;
             };
             let s = sampler.sample(u, v);
@@ -394,6 +510,7 @@ pub struct Prepared<'a> {
 
 /// 两个绘制端共用的预处理：SVG 按目标倍率栅格化、平铺子图截取、按 cc 规则选 mip 层并下采样。
 /// `rect` 为绘制区域（平铺时为铺满区域），`tiling` 为 (单块矩形, 间隙)，均为 CSS px。
+/// 预缩放用可移植的 [`scale_pixels`]。
 pub fn prepare<'a>(
     image: &'a super::Image,
     dpr: f64,
@@ -402,13 +519,31 @@ pub fn prepare<'a>(
     tiling: Option<(Rect, [f64; 2])>,
     quality: Interpolation,
 ) -> Result<Option<Prepared<'a>>, String> {
+    prepare_with(image, dpr, rect, source, tiling, quality, &scale_pixels)
+}
+
+/// 同 [`prepare`]，`scaler` 负责 cc kSubrectAndScale 的预缩放（源子图 → 目标层尺寸）。
+pub fn prepare_with<'a>(
+    image: &'a super::Image,
+    dpr: f64,
+    rect: Rect,
+    source: Option<Rect>,
+    tiling: Option<(Rect, [f64; 2])>,
+    quality: Interpolation,
+    scaler: &dyn Fn(&Pixmap, [u32; 2]) -> Option<Pixmap>,
+) -> Result<Option<Prepared<'a>>, String> {
     let natural = image.natural_size();
     let src = source.map_or([0., 0., natural[0], natural[1]], |s| {
         [s.x, s.y, s.width, s.height]
     });
     let unit = tiling.map_or(rect, |(t, _)| t);
     let dst_unit = [unit.width * dpr, unit.height * dpr];
-    if !(src[2] > 0. && src[3] > 0. && dst_unit[0] > 0. && dst_unit[1] > 0. && rect.width > 0. && rect.height > 0.)
+    if !(src[2] > 0.
+        && src[3] > 0.
+        && dst_unit[0] > 0.
+        && dst_unit[1] > 0.
+        && rect.width > 0.
+        && rect.height > 0.)
     {
         return Ok(None);
     }
@@ -421,7 +556,12 @@ pub fn prepare<'a>(
     }
     let (mut bitmap, k) = image.pixels(scale)?;
     let mut src_px = [src[0] * k[0], src[1] * k[1], src[2] * k[0], src[3] * k[1]];
-    let whole = [0., 0., f64::from(bitmap.width()), f64::from(bitmap.height())];
+    let whole = [
+        0.,
+        0.,
+        f64::from(bitmap.width()),
+        f64::from(bitmap.height()),
+    ];
     // 平铺的子图必须是独立图像，块边缘只在子图内回绕。
     if tiling.is_some() && src_px != whole {
         let Some(px) = pixel_source(src_px, [bitmap.width(), bitmap.height()]) else {
@@ -432,11 +572,16 @@ pub fn prepare<'a>(
     }
     let plan = plan(quality, [src_px[2], src_px[3]], dst_unit);
     if plan.mip_level > 0 {
-        // cc kSubrectAndScale：先取包住源矩形的整数子图，再生成 mip 层。
+        // cc kSubrectAndScale：先取包住源矩形的整数子图（GetSrcRect：roundOut 后夹进图片），
+        // 再 scalePixels 到 GetSizeForLevel 尺寸；绘制时源矩形按 scale_adjustment 换算。
         let x0 = src_px[0].floor().max(0.);
         let y0 = src_px[1].floor().max(0.);
-        let x1 = (src_px[0] + src_px[2]).ceil().min(f64::from(bitmap.width()));
-        let y1 = (src_px[1] + src_px[3]).ceil().min(f64::from(bitmap.height()));
+        let x1 = (src_px[0] + src_px[2])
+            .ceil()
+            .min(f64::from(bitmap.width()));
+        let y1 = (src_px[1] + src_px[3])
+            .ceil()
+            .min(f64::from(bitmap.height()));
         if x1 <= x0 || y1 <= y0 {
             return Ok(None);
         }
@@ -446,7 +591,8 @@ pub fn prepare<'a>(
         } else {
             Cow::Owned(crop(&bitmap, sub).ok_or("图片子图截取失败")?)
         };
-        let level = mip_level(&base, plan.mip_level).ok_or("生成 mip 层失败")?;
+        let size = size_for_level([base.width(), base.height()], plan.mip_level);
+        let level = scaler(&*base, size).ok_or("生成 mip 层失败")?;
         let fx = f64::from(level.width()) / f64::from(base.width());
         let fy = f64::from(level.height()) / f64::from(base.height());
         src_px = [
@@ -475,26 +621,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_follows_cc_quality_downgrades() {
+    fn plan_follows_cc_software_decode_cache() {
         let p = plan(Interpolation::Default, [100., 100.], [100., 100.]);
         assert_eq!(p.filter, Filter::Nearest);
+        // 解码缓存只给出 None / Low：放大也是双线性。
         let p = plan(Interpolation::Default, [10., 10.], [40., 30.]);
-        assert_eq!(p.filter, Filter::CatmullRom);
+        assert_eq!((p.filter, p.mip_level), (Filter::Linear, 0));
         let p = plan(Interpolation::Default, [1000., 1000.], [300., 300.]);
         assert_eq!((p.filter, p.mip_level), (Filter::Linear, 1));
         let p = plan(Interpolation::Default, [100., 100.], [80., 120.]);
         assert_eq!((p.filter, p.mip_level), (Filter::Linear, 0));
-        let p = plan(Interpolation::Low, [10., 10.], [40., 40.]);
-        assert_eq!(p.filter, Filter::Linear);
+        // -webkit-optimize-contrast（Low）同样走 mip 选层。
+        let p = plan(Interpolation::Low, [1000., 1000.], [300., 300.]);
+        assert_eq!((p.filter, p.mip_level), (Filter::Linear, 1));
         let p = plan(Interpolation::None, [10., 10.], [40., 40.]);
         assert_eq!(p.filter, Filter::Nearest);
+        // 目标尺寸四舍五入：100 × 0.2549 = 25.49 → 25，层 2 的尺寸 25 不小于目标，选层 2；
+        // 若向上取整成 26 则只能选层 1。
+        let p = plan(Interpolation::Default, [100., 100.], [25.49, 25.49]);
+        assert_eq!(p.mip_level, 2);
     }
 
     #[test]
-    fn mip_levels_use_skia_box_filters() {
+    fn mip_levels_use_cc_ceil_sizes() {
         assert_eq!(level_for_size([1000, 1000], [250, 250]), 2);
         assert_eq!(level_for_size([1000, 1000], [251, 251]), 1);
-        assert_eq!(size_for_level([5, 3], 1), [2, 1]);
+        // cc 各层尺寸向上取整：101 的第 1 层为 51（Skia 为 50）。
+        assert_eq!(size_for_level([5, 3], 1), [3, 2]);
+        assert_eq!(size_for_level([101, 1], 1), [51, 1]);
+        assert_eq!(level_for_size([101, 101], [51, 51]), 1);
+        // Skia kNearest 选层：恰好一半时 L = 0.5，四舍五入到第 1 层；101 → 51 时 L < 0.5，用原图。
+        assert_eq!(skia_nearest_level([100, 100], [50, 50]), 1);
+        assert_eq!(skia_nearest_level([101, 101], [51, 51]), 0);
+        assert_eq!(skia_nearest_level([100, 100], [25, 25]), 2);
+    }
+
+    #[test]
+    fn scale_pixels_exact_half_equals_skia_mip() {
+        let mut image = Pixmap::new(4, 2).unwrap();
+        for (i, p) in image.data_mut().chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[(i * 30) as u8, 0, 0, 255]);
+        }
+        let scaled = scale_pixels(&image, [2, 1]).unwrap();
+        let mip = mip_level(&image, 1).unwrap();
+        assert_eq!(scaled.data(), mip.data());
+    }
+
+    #[test]
+    fn skia_box_filter_mip() {
         let mut image = Pixmap::new(3, 2).unwrap();
         for (i, p) in image.data_mut().chunks_exact_mut(4).enumerate() {
             p.copy_from_slice(&[(i * 40) as u8, 0, 0, 255]);

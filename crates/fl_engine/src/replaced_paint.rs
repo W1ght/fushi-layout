@@ -438,6 +438,38 @@ pub(crate) fn paint_backgrounds(
 
 // ---------------------------------------------------------------- border-image
 
+/// Blink `LayoutUnit(float)`：乘 64 后向零截断（饱和到 int 范围）。
+fn layout_unit_trunc(v: f32) -> f32 {
+    let raw = (v * 64.).clamp(i32::MIN as f32, i32::MAX as f32);
+    if raw.is_nan() {
+        0.
+    } else {
+        raw.trunc() / 64.
+    }
+}
+
+/// Blink `SnapEdgeWidths` 的单轴：两侧宽度之和与（整数）区尺寸相差不超过 1/64 时，
+/// 前一侧 `LayoutUnit::Round`、后一侧取补足；否则两侧各自 `Floor`。
+fn snap_edge_pair(a: f32, b: f32, extent: f64) -> (f64, f64) {
+    let extent = extent.round();
+    if extent - f64::from(a + b) <= 1. / 64. {
+        let first = (f64::from(a) + 0.5).floor();
+        (first, extent - first)
+    } else {
+        (f64::from(a).floor(), f64::from(b).floor())
+    }
+}
+
+/// Blink `LayoutUnit::FromFloatRound`：乘 64 后 roundf（半数远离零）。
+fn layout_unit_round(v: f32) -> f32 {
+    let raw = (v * 64.).clamp(i32::MIN as f32, i32::MAX as f32);
+    if raw.is_nan() {
+        0.
+    } else {
+        raw.round() / 64.
+    }
+}
+
 /// Blink `NinePieceImagePainter::ComputeTileParameters` 的单轴结果：
 /// (块尺寸, 首块相对目标起点的偏移, 间隙)。None 表示该块不绘制（space 放不下一块）。
 fn tile_parameters(rule: Repeat, dst: f64, tile: f64) -> Option<(f64, f64, f64)> {
@@ -463,11 +495,16 @@ fn tile_parameters(rule: Repeat, dst: f64, tile: f64) -> Option<(f64, f64, f64)>
 }
 
 /// 绘制 border-image。返回 true 表示已绘制，调用方不再画普通边框。
+///
+/// 九宫格照 Blink `NinePieceImageGrid` 在缩放后的局部布局单位（CSS px × 设备缩放）里计算：
+/// 边框图片区按 `ToPixelSnappedRect` 对齐；切片经 `LayoutUnit::FromFloatRound` 取到 1/64；
+/// 宽度为 `LayoutUnit`（1/64 截断），按比例缩小后由 `SnapEdgeWidths` 取整到整数像素。
+/// 变换只作用于绘制结果，局部坐标里的取整与无变换时相同，所以 `_transformed` 不影响计算。
 pub(crate) fn paint_border_image(
     scene: &mut Scene,
     style: &ComputedStyle,
     border_box: Rect,
-    transformed: bool,
+    _transformed: bool,
 ) -> bool {
     let bi = &style.image.border_image;
     let Some(value) = bi.source.as_ref() else {
@@ -489,11 +526,10 @@ pub(crate) fn paint_border_image(
         width: border_box.width + out[1] + out[3],
         height: border_box.height + out[0] + out[2],
     };
-    // 九宫格在设备像素整数网格上计算（Blink 的布局单位已含设备缩放）。
-    let scale = if transformed { 1. } else { dpr };
-    let area = if transformed {
-        area_css
-    } else {
+    // 九宫格在缩放后的整数像素网格上计算（Blink 的布局单位已含设备缩放）。
+    let zoom = dpr;
+    let scale = dpr;
+    let area = {
         let s = crate::frame::snapped(area_css, dpr);
         Rect {
             x: s.x * dpr,
@@ -527,46 +563,50 @@ pub(crate) fn paint_border_image(
     if !(iw > 0. && ih > 0.) {
         return false;
     }
-    // 图片单位到 CSS px 的换算：位图为分辨率倒数，SVG 为 1。
-    let unit = if svg { 1. } else { concrete[0] / iw };
-    // 切片：数字为图片单位，百分比相对图片尺寸；取整并限制在图片内（Blink ComputeEdgeSlice）。
-    let slice: [f64; 4] = std::array::from_fn(|i| {
-        let extent = if i % 2 == 0 { ih } else { iw };
-        let v = match bi.slice[i] {
-            SliceValue::Number(n) => n,
-            SliceValue::Percent(p) => extent * p / 100.,
+    // Blink 的「图片局部单位」：位图为像素，SVG 为缩放后的 px。`local` 为每个本地图片单位
+    // （位图像素 / SVG 的 CSS px）对应的局部单位数；`slice_scale` 为图片尺寸 ÷ 未缩放尺寸
+    // （位图即密度，SVG 即缩放）。
+    let local = if svg { zoom } else { 1. };
+    let slice_scale = if svg {
+        [zoom, zoom]
+    } else {
+        [iw / concrete[0], ih / concrete[1]]
+    };
+    // ComputeEdgeSlice：数字乘 slice_scale，百分比相对图片尺寸（float），夹到图片内，
+    // 再经 LayoutUnit::FromFloatRound 取到 1/64（不是取整到整数像素）。
+    let slice_local: [f64; 4] = std::array::from_fn(|i| {
+        let axis = if i % 2 == 0 { 1 } else { 0 };
+        let maximum = (size[axis] * local) as f32;
+        let resolved = match bi.slice[i] {
+            SliceValue::Number(n) => n as f32 * slice_scale[axis] as f32,
+            SliceValue::Percent(p) => maximum * p as f32 / 100.,
         };
-        let v = if svg { v } else { v.round() };
-        v.clamp(0., extent)
+        f64::from(layout_unit_round(resolved.min(maximum).max(0.)))
     });
-    // 宽度（设备单位，向下取整到整数）：数字乘以边框宽度，长度百分比相对区域，auto 取切片。
-    let widths: [f64; 4] = std::array::from_fn(|i| {
-        let extent_css = if i % 2 == 0 { area_css.height } else { area_css.width };
-        let css = match &bi.width[i] {
-            BorderImageWidth::Number(n) => n * bw[i],
-            BorderImageWidth::Length(l) => l.resolve(Some(extent_css)),
-            BorderImageWidth::Auto => slice[i] * unit,
+    let slice = slice_local.map(|v| v / local);
+    // ComputeEdgeWidth（缩放后单位，LayoutUnit 截断）：数字乘以整数边框宽度，
+    // auto 取切片 × zoom ÷ slice_scale，长度相对对齐后的边框图片区。
+    let resolved: [f32; 4] = std::array::from_fn(|i| {
+        let axis = if i % 2 == 0 { 1 } else { 0 };
+        let extent = if axis == 1 { area.height } else { area.width };
+        let border_side = (bw[i] * zoom).trunc();
+        let v = match &bi.width[i] {
+            BorderImageWidth::Number(n) => n * border_side,
+            BorderImageWidth::Length(l) => l.resolve(Some(extent / zoom)) * zoom,
+            BorderImageWidth::Auto => {
+                f64::from(slice_local[i] as f32 * (zoom / slice_scale[axis]) as f32)
+            }
         };
-        let dev = css * scale;
-        if transformed {
-            dev
-        } else {
-            dev.floor()
-        }
+        layout_unit_trunc(v as f32)
     });
-    let [mut wt, mut wr, mut wb, mut wl] = widths;
-    let fx = area.width / (wl + wr);
-    let fy = area.height / (wt + wb);
-    let f = fx.min(fy);
+    let [mut wt, mut wr, mut wb, mut wl] = resolved;
+    // 总宽超出边框图片区时按 f = min(区宽 / 左右和, 区高 / 上下和) 缩小（float）。
+    let f = (area.width as f32 / (wl + wr)).min(area.height as f32 / (wt + wb));
     if f < 1. {
-        wt *= f;
-        wr *= f;
-        wb *= f;
-        wl *= f;
-        if !transformed {
-            [wt, wr, wb, wl] = [wt, wr, wb, wl].map(f64::floor);
-        }
+        [wt, wr, wb, wl] = [wt, wr, wb, wl].map(|w| layout_unit_trunc(w * f));
     }
+    let (wl, wr) = snap_edge_pair(wl, wr, area.width);
+    let (wt, wb) = snap_edge_pair(wt, wb, area.height);
     let [st, sr, sb, sl] = slice;
     let to_css = |r: Rect| Rect {
         x: r.x / scale,
@@ -574,12 +614,13 @@ pub(crate) fn paint_border_image(
         width: r.width / scale,
         height: r.height / scale,
     };
-    // 九宫格边界：源（图片单位）与目标（设备单位）。
+    // 九宫格边界：源（本地图片单位）与目标（缩放后单位）。
     let sx = [0., sl, iw - sr, iw];
     let sy = [0., st, ih - sb, ih];
     let dx = [area.x, area.x + wl, area.x + area.width - wr, area.x + area.width];
     let dy = [area.y, area.y + wt, area.y + area.height - wb, area.y + area.height];
-    // 中间块的缩放：水平取上边（缺失时取下边）的比例，垂直取左边（缺失时取右边）的比例。
+    // 中间块的缩放：水平取上边（缺失时取下边）的比例，垂直取左边（缺失时取右边）的比例；
+    // 都没有时 Blink 用 zoom（每个图片局部单位放大 zoom 倍），换算到本地单位再乘 local。
     let factor = |dst: f64, src: f64| (dst > 0. && src > 0.).then(|| dst / src);
     let middle_x = factor(wt, st).or_else(|| factor(wb, sb));
     let middle_y = factor(wl, sl).or_else(|| factor(wr, sr));
@@ -607,9 +648,8 @@ pub(crate) fn paint_border_image(
             // 每块的缩放比例与平铺规则：角块拉伸；上下边水平按规则、垂直拉伸；左右边相反。
             let (rule_x, rule_y, scale_x, scale_y) = match (row, col) {
                 (1, 1) => {
-                    // 没有可借用的比例时不缩放：一个图片单位为 unit CSS px。
-                    let kx = middle_x.unwrap_or(unit * scale);
-                    let ky = middle_y.unwrap_or(unit * scale);
+                    let kx = middle_x.unwrap_or(zoom * local);
+                    let ky = middle_y.unwrap_or(zoom * local);
                     (bi.repeat[0], bi.repeat[1], kx, ky)
                 }
                 (0 | 2, 1) => {
@@ -656,6 +696,18 @@ pub(crate) fn paint_border_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn border_image_grid_rounding_follows_nine_piece_image_grid() {
+        // 切片取到 1/64 而不是整数像素：10.3 → 659/64。
+        assert_eq!(layout_unit_round(10.3), 659. / 64.);
+        // LayoutUnit(float) 向零截断：1.999 → 127/64。
+        assert_eq!(layout_unit_trunc(1.999), 127. / 64.);
+        // 两侧 12.5 + 7.5 恰好铺满 20：左侧四舍五入为 13，右侧补足 7。
+        assert_eq!(snap_edge_pair(12.5, 7.5, 20.), (13., 7.));
+        // 未铺满时各自向下取整。
+        assert_eq!(snap_edge_pair(12.5, 6.75, 20.), (12., 6.));
+    }
 
     #[test]
     fn border_image_tile_rules() {

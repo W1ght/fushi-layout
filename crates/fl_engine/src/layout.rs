@@ -16,6 +16,8 @@ mod replaced_paint;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "aspect_ratio.rs"]
+mod aspect_ratio;
 #[path = "column_layout.rs"]
 mod column_layout;
 #[path = "transform_paint.rs"]
@@ -1307,6 +1309,8 @@ impl<'a> LayoutContext<'a> {
                     },
             );
         }
+        // aspect-ratio：width 为 auto 时可由确定高度反推，或被转移的 min/max 约束。
+        self.aspect_resolve_block_width(id, &mut style, containing_width);
         let (content_width, eff_ml, eff_mr) =
             self.resolve_block_width_and_margins(id, &style, containing_width);
         let border_width = content_width + bl + br + pl + pr;
@@ -1444,26 +1448,10 @@ impl<'a> LayoutContext<'a> {
 
         self.container_inline_width = saved_container_w;
 
-        // aspect-ratio（CSS Sizing 4 §5）：高度为 auto 时由宽度换算；min-height: auto 的
-        // 自动最小尺寸让可见溢出的内容继续撑高盒子。
-        let ratio_height = style.image.aspect.ratio.map(|r| {
-            let hp = bl + br + pl + pr;
-            let border_box = style.box_sizing == BoxSizing::BorderBox;
-            let w = if border_box { content_width + hp } else { content_width };
-            let h = w / r;
-            if border_box {
-                (h - vp).max(0.)
-            } else {
-                h
-            }
-        });
-        let ratio_height = ratio_height.map(|h| {
-            if scroll_container || has_min_h {
-                h
-            } else {
-                h.max(flow.content_height)
-            }
-        });
+        // aspect-ratio（CSS Sizing 4 §5）：高度为 auto 时由整个盒的宽度换算（多栏时不取列宽）；
+        // min-height: auto 的自动最小尺寸让可见溢出的内容继续撑高盒子。
+        let ratio_height =
+            self.aspect_auto_block_size(id, &style, border_width, flow.content_height);
         let raw_content_h = explicit_height
             .or(ratio_height)
             .unwrap_or(flow.content_height);
@@ -2220,7 +2208,8 @@ impl<'a> LayoutContext<'a> {
         containing_width: f64,
         is_bfc_root: bool,
     ) -> BlockResult {
-        let style = self.style(id).clone();
+        let mut style = self.style(id).clone();
+        self.aspect_resolve_block_width(id, &mut style, containing_width);
         let [mt, _, mb, _] = style.margin;
         let [pt, pr, pb, pl] = style.padding;
         let [bt, br, bb, bl] = style.border_width;
@@ -2299,9 +2288,11 @@ impl<'a> LayoutContext<'a> {
 
         self.container_inline_width = saved_container_w;
 
-        let raw_h = explicit_height.unwrap_or(content_height);
-        let resolved_h = self.clamp_content_height(raw_h, &style, None, vp);
         let border_width = content_width + pl + pr + bl + br;
+        let raw_h = explicit_height
+            .or_else(|| self.aspect_auto_block_size(id, &style, border_width, content_height))
+            .unwrap_or(content_height);
+        let resolved_h = self.clamp_content_height(raw_h, &style, None, vp);
         let border_height = snap_layout_unit(resolved_h + vp);
         let rect = Rect {
             x: snap_layout_unit(box_x),
@@ -2345,7 +2336,9 @@ impl<'a> LayoutContext<'a> {
                 let content_w = (border_w - h).max(0.0);
                 (content_w, content_w)
             }
-            FlexItemKind::Element(c) => self.intrinsic_widths(*c),
+            FlexItemKind::Element(c) => self
+                .aspect_flex_item_intrinsic(container_id, *c)
+                .unwrap_or_else(|| self.intrinsic_widths(*c)),
             FlexItemKind::Anonymous(nodes) => {
                 let nodes = nodes.clone();
                 self.inline_intrinsic(container_id, &nodes)
@@ -2851,6 +2844,10 @@ impl<'a> LayoutContext<'a> {
                                 && matches!(align, AlignItems::Stretch | AlignItems::Auto)
                             {
                                 avail
+                            } else if let Some(w) =
+                                self.aspect_auto_width(c, &s, inner_cross, inner_cross, false, None)
+                            {
+                                w
                             } else {
                                 let (mn, mx) = self.flex_item_intrinsic(id, it);
                                 mx.min(avail.max(mn))
@@ -2899,9 +2896,13 @@ impl<'a> LayoutContext<'a> {
                             )
                             .unwrap_or(0.0),
                     };
+                    // 比例盒的内容基准尺寸是由交叉尺寸换算的高度，不含内容撑高。
+                    let content_based = self
+                        .aspect_height_from_width(c, &s, content_w)
+                        .unwrap_or(natural);
                     it.base = match self.resolve_length_raw(s.flex_basis, explicit_height) {
                         Some(b) => Self::to_content_size(b, vp, s.box_sizing),
-                        None => specified.unwrap_or(natural),
+                        None => specified.unwrap_or(content_based),
                     };
                     it.min_main = min_h.max(0.0);
                     it.max_main = max_h;
@@ -5112,11 +5113,21 @@ impl<'a> LayoutContext<'a> {
         } else {
             let raw = match self.resolve_length_raw(style.width, Some(avail_width)) {
                 Some(v) => Self::to_content_size(v, hp, style.box_sizing),
-                None => {
-                    let (min_c, max_c) = self.intrinsic_widths(elem);
-                    let avail_content = (avail_width - ml - mr - hp).max(0.0);
-                    max_c.min(avail_content.max(min_c))
-                }
+                None => match self.aspect_auto_width(
+                    elem,
+                    &style,
+                    avail_width,
+                    avail_width,
+                    false,
+                    None,
+                ) {
+                    Some(w) => w,
+                    None => {
+                        let (min_c, max_c) = self.intrinsic_widths(elem);
+                        let avail_content = (avail_width - ml - mr - hp).max(0.0);
+                        max_c.min(avail_content.max(min_c))
+                    }
+                },
             };
             self.prepare_size_keywords(elem);
             let intrinsic = self.size_intrinsic.get(&elem).copied();
@@ -5303,7 +5314,7 @@ impl<'a> LayoutContext<'a> {
                 let w = (self.measure_orthogonal_block(c).width - hp).max(0.0);
                 (w, w)
             }
-            None => self.intrinsic_widths(c),
+            None => self.aspect_contribution_widths(c),
         };
         if let Some(max_w) =
             self.resolve_max_size_content(cs.max_width, None, hp, cs.box_sizing, None)

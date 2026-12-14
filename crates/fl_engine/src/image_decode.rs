@@ -1,8 +1,9 @@
-//! 内嵌位图解码：按文件签名识别 PNG / GIF / JPEG（Chromium `ImageDecoder::SniffMimeType`
-//! 同样按内容而不是 MIME 判断）。GIF 取第一帧；JPEG 支持基线与扩展顺序哈夫曼（SOF0 / SOF1），
+//! 内嵌位图解码：按文件签名识别 PNG / GIF / JPEG / WebP（Chromium `ImageDecoder::SniffMimeType`
+//! 同样按内容而不是 MIME 判断）。GIF 取第一帧；JPEG 支持基线、扩展顺序与渐进式哈夫曼
+//! （SOF0 / SOF1 / SOF2，渐进式见 [`super::jpeg_progressive`]），
 //! 灰度或 YCbCr 三分量，逐位对应 Chromium 所用 libjpeg-turbo 的默认解码路径：
 //! `JDCT_ISLOW` 整数 IDCT、`do_fancy_upsampling` 三角形上采样与 `ycc_rgb_convert` 定点转换。
-//! 渐进式 JPEG、算术编码、CMYK 与嵌入色彩配置不支持，解码失败时图片按损坏处理。
+//! WebP 见 [`super::webp`]。算术编码、CMYK 与嵌入色彩配置不支持，解码失败时图片按损坏处理。
 //!
 //! 参考 libjpeg-turbo 的 jidctint.c、jdsample.c、jdcolor.c 与 jdmaster.c（prepare_range_limit_table）。
 
@@ -13,6 +14,7 @@ pub(crate) enum Kind {
     Png,
     Gif,
     Jpeg,
+    WebP,
 }
 
 pub(crate) fn sniff(bytes: &[u8]) -> Option<Kind> {
@@ -22,6 +24,10 @@ pub(crate) fn sniff(bytes: &[u8]) -> Option<Kind> {
         Some(Kind::Gif)
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some(Kind::Jpeg)
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        // Blink `ImageDecoder::SniffMimeType`：RIFF 头 + "WEBPVP"（这里放宽到 WEBP 四字节，
+        // 由 WebP 解码器判定块类型）。
+        Some(Kind::WebP)
     } else {
         None
     }
@@ -71,6 +77,7 @@ pub(crate) fn size(kind: Kind, bytes: &[u8]) -> Result<(u32, u32), String> {
             }
             Err("JPEG 缺少帧头".into())
         }
+        Kind::WebP => super::webp::size(bytes),
     }
 }
 
@@ -79,6 +86,7 @@ pub(crate) fn decode(kind: Kind, bytes: &[u8]) -> Result<Pixmap, String> {
         Kind::Png => Pixmap::decode_png(bytes).map_err(|e| e.to_string()),
         Kind::Gif => decode_gif(bytes),
         Kind::Jpeg => decode_jpeg(bytes),
+        Kind::WebP => super::webp::decode(bytes),
     }
 }
 
@@ -264,7 +272,11 @@ fn lzw(data: &[u8], min_code: u8, limit: usize) -> Vec<u8> {
         if !known && code != next {
             return out;
         }
-        let head = if known { first[usize::from(code)] } else { first[usize::from(p)] };
+        let head = if known {
+            first[usize::from(code)]
+        } else {
+            first[usize::from(p)]
+        };
         if next < 4096 {
             prefix[usize::from(next)] = p;
             suffix[usize::from(next)] = head;
@@ -290,14 +302,14 @@ fn lzw(data: &[u8], min_code: u8, limit: usize) -> Vec<u8> {
 
 // ---------------------------------------------------------------- JPEG
 
-const ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
-    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+pub(super) const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 #[derive(Clone, Default)]
-struct Huffman {
+pub(super) struct Huffman {
     /// 每个码长的 (最小码, 最大码, 值偏移)；最大码为 -1 表示该码长没有码字。
     min: [i32; 17],
     max: [i32; 18],
@@ -328,31 +340,49 @@ impl Huffman {
 }
 
 #[derive(Clone)]
-struct Component {
-    id: u8,
-    h: usize,
-    v: usize,
-    tq: usize,
-    td: usize,
-    ta: usize,
+pub(super) struct Component {
+    pub(super) id: u8,
+    pub(super) h: usize,
+    pub(super) v: usize,
+    pub(super) tq: usize,
+    pub(super) td: usize,
+    pub(super) ta: usize,
     /// 以 8×8 块为单位的平面尺寸（含填充）。
-    bw: usize,
-    bh: usize,
-    plane: Vec<u8>,
-    pred: i32,
+    pub(super) bw: usize,
+    pub(super) bh: usize,
+    pub(super) plane: Vec<u8>,
+    pub(super) pred: i32,
 }
 
-struct Bits<'a> {
+pub(super) struct Bits<'a> {
     data: &'a [u8],
-    pos: usize,
+    pub(super) pos: usize,
     acc: u32,
     count: u32,
+    /// `acc` 末尾的补零位数：遇到标记或数据尾时以 0 补位。
+    pad: u32,
+    /// libjpeg `insufficient_data`：消费到了补零位（`JWRN_HIT_MARKER`）。
+    pub(super) exhausted: bool,
+}
+
+impl<'a> Bits<'a> {
+    pub(super) fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            acc: 0,
+            count: 0,
+            pad: 0,
+            exhausted: false,
+        }
+    }
 }
 
 impl Bits<'_> {
     fn fill(&mut self) {
         while self.count <= 24 {
             let mut b = 0u8;
+            let mut real = false;
             if self.pos < self.data.len() {
                 let cur = self.data[self.pos];
                 if cur == 0xFF {
@@ -360,49 +390,68 @@ impl Bits<'_> {
                     if next == 0 {
                         self.pos += 2;
                         b = 0xFF;
+                        real = true;
                     }
                     // 其他标记：停止读取，以 0 补位（libjpeg 的 insufficient data 处理）。
                 } else {
                     self.pos += 1;
                     b = cur;
+                    real = true;
                 }
+            }
+            // 停在标记或数据尾上（不前进），之后每次补位都记为补零位。
+            if !real {
+                self.pad += 8;
             }
             self.acc |= u32::from(b) << (24 - self.count);
             self.count += 8;
         }
     }
+    /// 取走 n 位；超出真实位时记下数据不足。
+    fn consume(&mut self, n: u32) {
+        if n > self.count - self.pad {
+            self.exhausted = true;
+        }
+        self.acc = if n >= 32 { 0 } else { self.acc << n };
+        self.count -= n;
+        self.pad = self.pad.min(self.count);
+    }
     fn bit(&mut self) -> i32 {
         self.fill();
         let b = (self.acc >> 31) as i32;
-        self.acc <<= 1;
-        self.count -= 1;
+        self.consume(1);
         b
     }
-    fn bits(&mut self, n: u32) -> i32 {
+    pub(super) fn bits(&mut self, n: u32) -> i32 {
         if n == 0 {
             return 0;
         }
         self.fill();
         let v = (self.acc >> (32 - n)) as i32;
-        self.acc <<= n;
-        self.count -= n;
+        self.consume(n);
         v
     }
-    fn decode(&mut self, table: &Huffman) -> Result<u8, String> {
+    pub(super) fn decode(&mut self, table: &Huffman) -> Result<u8, String> {
         let mut code = 0i32;
         for len in 1..=16 {
             code = (code << 1) | self.bit();
             if table.max[len] >= 0 && code <= table.max[len] && code >= table.min[len] {
                 let idx = (code + table.offset[len]) as usize;
-                return table.values.get(idx).copied().ok_or_else(|| "JPEG 哈夫曼值越界".into());
+                return table
+                    .values
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| "JPEG 哈夫曼值越界".into());
             }
         }
         Err("JPEG 哈夫曼码非法".into())
     }
-    /// 重启标记前按字节对齐并跳过 RSTn。
-    fn restart(&mut self) {
+    /// 重启标记前按字节对齐并跳过 RSTn（`process_restart` 同时清除数据不足标记）。
+    pub(super) fn restart(&mut self) {
         self.acc = 0;
         self.count = 0;
+        self.pad = 0;
+        self.exhausted = false;
         while self.pos + 1 < self.data.len() {
             if self.data[self.pos] == 0xFF && (0xD0..=0xD7).contains(&self.data[self.pos + 1]) {
                 self.pos += 2;
@@ -413,7 +462,7 @@ impl Bits<'_> {
     }
 }
 
-fn extend(v: i32, n: u32) -> i32 {
+pub(super) fn extend(v: i32, n: u32) -> i32 {
     if n == 0 {
         0
     } else if v < 1 << (n - 1) {
@@ -433,6 +482,8 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
     let mut i = 2;
     let mut decoded = false;
     let mut adobe_rgb = false;
+    let mut progressive: Option<bool> = None;
+    let mut prog: Option<super::jpeg_progressive::Progressive> = None;
     while i + 4 <= bytes.len() {
         if bytes[i] != 0xFF {
             return Err("JPEG 标记错位".into());
@@ -474,7 +525,10 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                     let mut counts = [0u8; 16];
                     counts.copy_from_slice(&seg[p + 1..p + 17]);
                     let n: usize = counts.iter().map(|&c| usize::from(c)).sum();
-                    let values = seg.get(p + 17..p + 17 + n).ok_or("JPEG 哈夫曼表截断")?.to_vec();
+                    let values = seg
+                        .get(p + 17..p + 17 + n)
+                        .ok_or("JPEG 哈夫曼表截断")?
+                        .to_vec();
                     let table = Huffman::new(&counts, values);
                     if class == 0 {
                         dc[th] = table;
@@ -488,7 +542,11 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                 let b = seg.get(..2).ok_or("JPEG DRI 截断")?;
                 restart = usize::from(u16::from_be_bytes([b[0], b[1]]));
             }
-            0xC0 | 0xC1 => {
+            0xC0..=0xC2 => {
+                if progressive.is_some() {
+                    return Err("JPEG 帧头重复".into());
+                }
+                progressive = Some(marker == 0xC2);
                 if seg.len() < 6 || seg[0] != 8 {
                     return Err("仅支持 8 位 JPEG".into());
                 }
@@ -519,8 +577,8 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                     });
                 }
             }
-            0xC2 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                return Err("不支持渐进式、无损或算术编码的 JPEG".into());
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                return Err("不支持无损、分层或算术编码的 JPEG".into());
             }
             0xEE => {
                 // Adobe APP14：transform = 0 表示 RGB 直存，Chromium 按 RGB 输出，此处不支持。
@@ -550,23 +608,50 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                 let mut order = Vec::new();
                 for k in 0..ns {
                     let s = seg.get(1 + 2 * k..3 + 2 * k).ok_or("JPEG 扫描头截断")?;
-                    let idx = comps.iter().position(|c| c.id == s[0]).ok_or("JPEG 扫描分量未知")?;
+                    let idx = comps
+                        .iter()
+                        .position(|c| c.id == s[0])
+                        .ok_or("JPEG 扫描分量未知")?;
                     comps[idx].td = usize::from(s[1] >> 4) & 3;
                     comps[idx].ta = usize::from(s[1] & 15) & 3;
                     order.push(idx);
                 }
                 let start = i + 2 + len;
                 let data = &bytes[start..];
-                let used = scan(
-                    data,
-                    &mut comps,
-                    &order,
-                    &quant,
-                    (&dc, &ac),
-                    [mcux, mcuy],
-                    [width, height, hmax, vmax],
-                    restart,
-                )?;
+                let used = if progressive == Some(true) {
+                    // SOS 段尾：Ss、Se、Ah/Al（jdmarker.c get_sos）。
+                    let tail = seg.get(1 + 2 * ns..4 + 2 * ns).ok_or("JPEG 扫描头截断")?;
+                    let params = super::jpeg_progressive::ScanParams {
+                        ss: usize::from(tail[0]),
+                        se: usize::from(tail[1]),
+                        ah: u32::from(tail[2] >> 4),
+                        al: u32::from(tail[2] & 15),
+                    };
+                    let state = prog
+                        .get_or_insert_with(|| super::jpeg_progressive::Progressive::new(&comps));
+                    state.scan(
+                        data,
+                        &mut comps,
+                        &order,
+                        params,
+                        &quant,
+                        (&dc, &ac),
+                        [mcux, mcuy],
+                        [width, height, hmax, vmax],
+                        restart,
+                    )?
+                } else {
+                    scan(
+                        data,
+                        &mut comps,
+                        &order,
+                        &quant,
+                        (&dc, &ac),
+                        [mcux, mcuy],
+                        [width, height, hmax, vmax],
+                        restart,
+                    )?
+                };
                 decoded = true;
                 // 跳过熵编码数据，停在下一个非填充、非重启的标记上。
                 let mut k = start + used;
@@ -587,6 +672,14 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
     }
     let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
     let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
+    if let Some(state) = &prog {
+        // 缓冲图像模式：全部扫描读完后一次输出（jdcoefct.c decompress_data / smooth）。
+        state.output(
+            &mut comps,
+            [width, height, hmax, vmax],
+            height.div_ceil(8 * vmax),
+        );
+    }
     let planes: Vec<Vec<u8>> = comps
         .iter()
         .map(|c| upsample(c, [width, height], [hmax, vmax]))
@@ -616,63 +709,56 @@ fn scan(
     [width, height, hmax, vmax]: [usize; 4],
     restart: usize,
 ) -> Result<usize, String> {
-    let mut bits = Bits {
-        data,
-        pos: 0,
-        acc: 0,
-        count: 0,
-    };
-    let decode_block = |bits: &mut Bits<'_>,
-                        c: &mut Component,
-                        bx: usize,
-                        by: usize|
-     -> Result<(), String> {
-        let mut block = [0i32; 64];
-        let t = bits.decode(&dc[c.td])?;
-        let n = u32::from(t);
-        if n > 16 {
-            return Err("JPEG 直流码长非法".into());
-        }
-        let diff = extend(bits.bits(n), n);
-        c.pred += diff;
-        block[0] = c.pred;
-        let mut k = 1;
-        while k < 64 {
-            let rs = bits.decode(&ac[c.ta])?;
-            let (r, s) = (usize::from(rs >> 4), u32::from(rs & 15));
-            if s == 0 {
-                if r == 15 {
-                    k += 16;
-                    continue;
+    let mut bits = Bits::new(data);
+    let decode_block =
+        |bits: &mut Bits<'_>, c: &mut Component, bx: usize, by: usize| -> Result<(), String> {
+            let mut block = [0i32; 64];
+            let t = bits.decode(&dc[c.td])?;
+            let n = u32::from(t);
+            if n > 16 {
+                return Err("JPEG 直流码长非法".into());
+            }
+            let diff = extend(bits.bits(n), n);
+            c.pred += diff;
+            block[0] = c.pred;
+            let mut k = 1;
+            while k < 64 {
+                let rs = bits.decode(&ac[c.ta])?;
+                let (r, s) = (usize::from(rs >> 4), u32::from(rs & 15));
+                if s == 0 {
+                    if r == 15 {
+                        k += 16;
+                        continue;
+                    }
+                    break;
                 }
-                break;
+                k += r;
+                if k > 63 {
+                    return Err("JPEG 交流系数越界".into());
+                }
+                block[ZIGZAG[k]] = extend(bits.bits(s), s);
+                k += 1;
             }
-            k += r;
-            if k > 63 {
-                return Err("JPEG 交流系数越界".into());
+            let q = &quant[c.tq];
+            let mut out = [0u8; 64];
+            idct_islow(&block, q, &mut out);
+            let stride = c.bw * 8;
+            for row in 0..8 {
+                let o = (by * 8 + row) * stride + bx * 8;
+                c.plane[o..o + 8].copy_from_slice(&out[row * 8..row * 8 + 8]);
             }
-            block[ZIGZAG[k]] = extend(bits.bits(s), s);
-            k += 1;
-        }
-        let q = &quant[c.tq];
-        let mut out = [0u8; 64];
-        idct_islow(&block, q, &mut out);
-        let stride = c.bw * 8;
-        for row in 0..8 {
-            let o = (by * 8 + row) * stride + bx * 8;
-            c.plane[o..o + 8].copy_from_slice(&out[row * 8..row * 8 + 8]);
-        }
-        Ok(())
-    };
+            Ok(())
+        };
     let mut done = 0usize;
-    let check_restart = |bits: &mut Bits<'_>, comps: &mut [Component], done: usize, total: usize| {
-        if restart > 0 && done % restart == 0 && done < total {
-            bits.restart();
-            for c in comps.iter_mut() {
-                c.pred = 0;
+    let check_restart =
+        |bits: &mut Bits<'_>, comps: &mut [Component], done: usize, total: usize| {
+            if restart > 0 && done % restart == 0 && done < total {
+                bits.restart();
+                for c in comps.iter_mut() {
+                    c.pred = 0;
+                }
             }
-        }
-    };
+        };
     if order.len() == 1 {
         // 非交错扫描：只遍历覆盖该分量实际尺寸的块。
         let idx = order[0];
@@ -719,7 +805,7 @@ fn range_limit(x: i32) -> u8 {
 }
 
 /// libjpeg `jpeg_idct_islow`（CONST_BITS = 13，PASS1_BITS = 2）。
-fn idct_islow(coef: &[i32; 64], quant: &[i32; 64], out: &mut [u8; 64]) {
+pub(super) fn idct_islow(coef: &[i32; 64], quant: &[i32; 64], out: &mut [u8; 64]) {
     const CONST_BITS: i32 = 13;
     const PASS1_BITS: i32 = 2;
     const F0_298: i64 = 2446;
@@ -805,6 +891,8 @@ fn idct_islow(coef: &[i32; 64], quant: &[i32; 64], out: &mut [u8; 64]) {
 
 /// 把分量平面上采样到整幅图尺寸。比例为 2:1 时用 libjpeg-turbo 的三角形滤波，
 /// 其他比例按整数倍复制（`int_upsample`）。上下边界复制首末行（jdmainct 的上下文行）。
+/// jdsample.c `jinit_upsampler`：h2v1 / h2v2 只有下采样宽度大于 2 时才用 fancy 滤波，
+/// 否则退回逐点复制（`h2v1_upsample` / `h2v2_upsample`，纵向也不混合）；h1v2 不受此限。
 fn upsample(c: &Component, [width, height]: [usize; 2], [hmax, vmax]: [usize; 2]) -> Vec<u8> {
     let stride = c.bw * 8;
     let rows = c.bh * 8;
@@ -813,13 +901,18 @@ fn upsample(c: &Component, [width, height]: [usize; 2], [hmax, vmax]: [usize; 2]
     let dh = (height * c.v).div_ceil(vmax).max(1);
     let at = |x: usize, y: usize| i32::from(c.plane[y.min(rows - 1) * stride + x.min(stride - 1)]);
     let (fx, fy) = (hmax / c.h, vmax / c.v);
+    let fancy_h2 = dw > 2;
     let mut out = vec![0u8; width * height];
     // 横向：2 倍时三角形滤波；输入为一行（可能已是纵向混合后的列和）。
     let h2 = |row: &dyn Fn(usize) -> i32, x: usize, last: usize| -> (i32, i32) {
         let (i, odd) = (x / 2, x % 2 == 1);
         let cur = row(i);
         if !odd {
-            if i == 0 { (cur, 0) } else { (cur * 3 + row(i - 1), 1) }
+            if i == 0 {
+                (cur, 0)
+            } else {
+                (cur * 3 + row(i - 1), 1)
+            }
         } else if i + 1 >= last.max(1) {
             (cur, 0)
         } else {
@@ -830,6 +923,8 @@ fn upsample(c: &Component, [width, height]: [usize; 2], [hmax, vmax]: [usize; 2]
         for x in 0..width {
             let v = if fx == 1 && fy == 1 {
                 at(x, y)
+            } else if fx == 2 && (fy == 1 || fy == 2) && !fancy_h2 {
+                at(x / 2, y / fy)
             } else if fx == 2 && fy == 1 {
                 let row = |i: usize| at(i, y);
                 let (sum, kind) = h2(&row, x, dw);
@@ -840,19 +935,29 @@ fn upsample(c: &Component, [width, height]: [usize; 2], [hmax, vmax]: [usize; 2]
                 }
             } else if fx == 1 && fy == 2 {
                 let (i, odd) = (y / 2, y % 2 == 1);
-                let other = if odd { (i + 1).min(dh - 1) } else { i.saturating_sub(1) };
+                let other = if odd {
+                    (i + 1).min(dh - 1)
+                } else {
+                    i.saturating_sub(1)
+                };
                 let sum = at(x, i) * 3 + at(x, other);
                 (sum + if odd { 2 } else { 1 }) >> 2
             } else if fx == 2 && fy == 2 {
                 let (i, odd) = (y / 2, y % 2 == 1);
-                let other = if odd { (i + 1).min(dh - 1) } else { i.saturating_sub(1) };
+                let other = if odd {
+                    (i + 1).min(dh - 1)
+                } else {
+                    i.saturating_sub(1)
+                };
                 let colsum = |k: usize| at(k, i) * 3 + at(k, other);
                 let (j, right) = (x / 2, x % 2 == 1);
                 let this = colsum(j);
-                if dw == 1 {
-                    (this * 4 + if right { 7 } else { 8 }) >> 4
-                } else if !right {
-                    if j == 0 { (this * 4 + 8) >> 4 } else { (this * 3 + colsum(j - 1) + 8) >> 4 }
+                if !right {
+                    if j == 0 {
+                        (this * 4 + 8) >> 4
+                    } else {
+                        (this * 3 + colsum(j - 1) + 8) >> 4
+                    }
                 } else if j + 1 >= dw {
                     (this * 4 + 7) >> 4
                 } else {
@@ -901,6 +1006,26 @@ mod tests {
         let image = decode(Kind::Gif, &gif).unwrap();
         assert_eq!(&image.data()[..4], &[255, 0, 0, 255]);
         assert_eq!(image.data()[7], 0);
+    }
+
+    #[test]
+    fn narrow_chroma_uses_box_upsampling() {
+        // 4×1 的 4:2:2：色度下采样宽 2，libjpeg-turbo 不走 fancy，逐点复制。
+        let mut plane = vec![0u8; 64];
+        plane[..2].copy_from_slice(&[10, 50]);
+        let c = Component {
+            id: 1,
+            h: 1,
+            v: 1,
+            tq: 0,
+            td: 0,
+            ta: 0,
+            bw: 1,
+            bh: 1,
+            plane,
+            pred: 0,
+        };
+        assert_eq!(upsample(&c, [4, 1], [2, 1]), vec![10, 10, 50, 50]);
     }
 
     #[test]

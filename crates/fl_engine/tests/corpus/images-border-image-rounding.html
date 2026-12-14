@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>border-image：九宫格切片取 1/64、宽度 LayoutUnit 截断与 SnapEdgeWidths 取整、密度 2 图的切片换算</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; }
+div { display: inline-block; margin: 0 6px 6px 0; vertical-align: top; border: 9px solid transparent; }
+.a { width: 41px; height: 23px; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB8AAAAfCAYAAAAfrhY5AAAA1UlEQVR42sWUSw6DMAwFX6Us0ptwpm56tt7q3aZdUKFQ8rEdx2UTSJBmBgi3B/BGBnAHoscEZGyIPwgg7SoIFeB3TPszQJgAi/OjPEKAP9en8pUCrMxdylcIsDFfLfcUYGetWe4hwMF6t3xGgIJ7huWFwEsBfkIGz+KazalYXS4RoPLVqMp7AjR8F+rymgCNu8FUXgpwYiuayzEJniqfBZvLPcCmci+wutwTrCqX/jLdy72LxeWrwMPyleBu+WpwszwCXC2PAl/KI8Gn8mjwUf4PMAB8AJTHINi2VzLnAAAAAElFTkSuQmCC) 10.3 / 9.7px round; }
+.b { width: 30.5px; height: 17.25px; border-width: 7px 5px; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAw0lEQVR42sXUUQ6EIAwE0DHhA2/irfZs3mpus/vhxqAC1lpaEqOAyXOkMAH4IgOYi+vcHzCWgIwFvo0A0vYJcMP5v++wB87i+QCPxHnqp23lMRRnZeyS2BpnY7wJW+DszHXhNzhv5m9hDU7BO9XiauCrEP1ABs/iJItBUhXcw/lwOR7DNZyK4lPBJU5l1YuLy7qpEzMCZkRiRvxq2q5xhuWJZJqYEVXNiO3EiH3M8QdIdkeriT3QC+yFHmBPdIe9UQD4ASw8HqIQ+GiUAAAAAElFTkSuQmCC) 33.3% fill / 1.3 repeat space; }
+.c { width: 20px; height: 20px; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAw0lEQVR42sXUUQ6EIAwE0DHhA2/irfZs3mpus/vhxqAC1lpaEqOAyXOkMAH4IgOYi+vcHzCWgIwFvo0A0vYJcMP5v++wB87i+QCPxHnqp23lMRRnZeyS2BpnY7wJW+DszHXhNzhv5m9hDU7BO9XiauCrEP1ABs/iJItBUhXcw/lwOR7DNZyK4lPBJU5l1YuLy7qpEzMCZkRiRvxq2q5xhuWJZJqYEVXNiO3EiH3M8QdIdkeriT3QC+yFHmBPdIe9UQD4ASw8HqIQ+GiUAAAAAElFTkSuQmCC) 15 / 60% / 2px stretch; }
+.d { width: 50px; height: 31px; border-image: image-set(url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADwAAAA8CAYAAAA6/NlyAAABfklEQVR42uXY2W3DQAwE0Akg9eKuUlt+U9F0E3/EEHzo2IPkklwChmVpV8bDjH709Qv8YQG2z2p4bP1/K7AAC26YY4gHGEB6NB/fGzgzmk/Hy3/JkRbNt98vCWdDc+fcLjgDmgfnPyqdAc2Ta4cJR0Xz4volOBKaBWtOKx0JzcJ1RQl7R7NibRXYI5qV64sr7RHNhj3VCXtBs3FfM3gkmh17myo9Es3O/V0JW6MpcA8RsAWaQvfprrQFmoL3Ekv4Cf0jjP2GZ7Bk0lRoi2ilJdFUejxUEu5FE3qjCm5BE7qjVukWNKE/6gmXogmbMQOfoQm7Man0GZqwHdOE39GE/QwBj5whYI4Fr9NgzRPmTJWmn2d4nQZrkrAnrDrYG1a10h6xagl7xaqApd9Bua6052TFE46AFQNHwYpUOhK2O+Fo2C5wRGxzpaNimxKOjK0GR8dWVToDtjjhLNgicCbsZaWzYU8Tzog9BGfF7lY6M/Yj4ezYF/AM2K3Ss2AB4A5fMjtste9L5wAAAABJRU5ErkJggg==) 2x) 10 / auto fill round; }
+.e { width: 27px; height: 11px; border-width: 6.5px 3px 4px 8px; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB8AAAAfCAYAAAAfrhY5AAAA1UlEQVR42sWUSw6DMAwFX6Us0ptwpm56tt7q3aZdUKFQ8rEdx2UTSJBmBgi3B/BGBnAHoscEZGyIPwgg7SoIFeB3TPszQJgAi/OjPEKAP9en8pUCrMxdylcIsDFfLfcUYGetWe4hwMF6t3xGgIJ7huWFwEsBfkIGz+KazalYXS4RoPLVqMp7AjR8F+rymgCNu8FUXgpwYiuayzEJniqfBZvLPcCmci+wutwTrCqX/jLdy72LxeWrwMPyleBu+WpwszwCXC2PAl/KI8Gn8mjwUf4PMAB8AJTHINi2VzLnAAAAAElFTkSuQmCC) 7 11 9 4 / 1 auto 1.5 1 space round; }
+.f { width: 33px; height: 19px; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAw0lEQVR42sXUUQ6EIAwE0DHhA2/irfZs3mpus/vhxqAC1lpaEqOAyXOkMAH4IgOYi+vcHzCWgIwFvo0A0vYJcMP5v++wB87i+QCPxHnqp23lMRRnZeyS2BpnY7wJW+DszHXhNzhv5m9hDU7BO9XiauCrEP1ABs/iJItBUhXcw/lwOR7DNZyK4lPBJU5l1YuLy7qpEzMCZkRiRvxq2q5xhuWJZJqYEVXNiO3EiH3M8QdIdkeriT3QC+yFHmBPdIe9UQD4ASw8HqIQ+GiUAAAAAElFTkSuQmCC) 10 fill / 0 / 0 repeat; }
+</style>
+</head>
+<body>
+<!-- 图片为程序生成的原创渐变边框图案。 -->
+<div class="a"></div><div class="b"></div><div class="c"></div><div class="d"></div><div class="e"></div><div class="f"></div>
+</body>
+</html>

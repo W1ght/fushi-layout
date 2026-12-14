@@ -186,11 +186,15 @@ impl LayoutContext<'_> {
                 let (m, ma, hp, _) = self.flex_item_mbp(item);
                 let mut size = (width - m[1] - m[3] - hp).max(0.);
                 if let FlexItemKind::Element(c) = item.kind {
-                    let s = self.style(c);
+                    let s = self.style(c).clone();
                     if let Some(px) = self.resolve_length_raw(s.width, Some(width)) {
                         size = Self::to_content_size(px, hp, s.box_sizing);
+                    } else if let Some(w) = self.aspect_auto_width(c, &s, width, width, true, None)
+                    {
+                        // aspect-ratio：`normal` 对齐下高度确定时按比例取宽，否则拉伸并受转移范围约束。
+                        size = w;
                     }
-                    size = self.clamp_content_width(size, s, width, hp);
+                    size = self.clamp_content_width(size, &s, width, hp);
                 }
                 let rem = width - size - hp - m[1] - m[3];
                 let left = if ma[1] && ma[3] {

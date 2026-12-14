@@ -14,6 +14,33 @@ use skia_safe::{
     FilterMode, ImageInfo, Matrix, MipmapMode, Paint, Rect, SamplingOptions, TileMode,
 };
 
+/// cc 解码缓存的预缩放，用真实 Skia：`SkPixmap::scalePixels(target, kMedium)`，
+/// kMedium 即 `SkSamplingOptions(kLinear, kNearest)`（cc `FilterQualityToSkSamplingOptions`）。
+/// 像素按 RGBA8888 预乘直接交给 Skia，逐通道运算与通道顺序无关。
+fn skia_scale_pixels(base: &tiny_skia::Pixmap, target: [u32; 2]) -> Option<tiny_skia::Pixmap> {
+    let info = |w: u32, h: u32| {
+        ImageInfo::new(
+            (w as i32, h as i32),
+            ColorType::RGBA8888,
+            AlphaType::Premul,
+            None,
+        )
+    };
+    let src_info = info(base.width(), base.height());
+    let mut src_bytes = base.data().to_vec();
+    let src = skia_safe::Pixmap::new(&src_info, &mut src_bytes, src_info.min_row_bytes())?;
+    let mut out = tiny_skia::Pixmap::new(target[0], target[1])?;
+    let dst_info = info(target[0], target[1]);
+    let row_bytes = dst_info.min_row_bytes();
+    let mut dst = skia_safe::Pixmap::new(&dst_info, out.data_mut(), row_bytes)?;
+    let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
+    if !src.scale_pixels(&mut dst, sampling) {
+        return None;
+    }
+    drop(dst);
+    Some(out)
+}
+
 fn sampling_options(filter: Filter) -> SamplingOptions {
     match filter {
         Filter::Nearest => SamplingOptions::new(FilterMode::Nearest, MipmapMode::None),
@@ -50,7 +77,16 @@ pub(super) fn draw_rect(
     quality: Interpolation,
 ) -> Result<(), String> {
     let image = Image::from_data_url(src)?;
-    let Some(p) = sampling::prepare(&image, dpr, target, source, None, quality)? else {
+    let Some(p) = sampling::prepare_with(
+        &image,
+        dpr,
+        target,
+        source,
+        None,
+        quality,
+        &skia_scale_pixels,
+    )?
+    else {
         return Ok(());
     };
     let picture = skia_image(&p)?;
