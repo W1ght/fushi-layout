@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::collections::BTreeMap;
 
 use fl_engine::dom::{DomTree, NodeKind, StyleSource};
+use fl_engine::pipeline::Axes;
 use fl_engine::script_layout::EngineLayout;
 use fl_engine::subframe::{
     frame_source, lazy_load_deferred, FrameSource, Sandbox, SubframeDoc, MAX_FRAMES,
@@ -310,12 +311,15 @@ struct Page {
 }
 
 impl Page {
-    fn new(html: &str, path: &Path, opts: &RenderOptions) -> Result<Self, String> {
+    fn new(html: &str, path: &Path, opts: &RenderOptions, axes: &Axes<'_>) -> Result<Self, String> {
         let clock = SharedClock::new(ScriptConfig::default().random_seed);
         let base_dir = path.parent().ok_or("缺少词典目录")?.to_path_buf();
         // 脚本读几何 / 计算样式时按渲染同一套矩阵参数同步排版（见 script_layout.rs）。
-        let provider: Arc<dyn LayoutProvider> =
-            Arc::new(EngineLayout::new(base_dir.clone(), opts.clone()));
+        let provider: Arc<dyn LayoutProvider> = Arc::new(EngineLayout::with_axes(
+            base_dir.clone(),
+            opts.clone(),
+            axes,
+        ));
         let session = ScriptSession::new(
             html,
             snapshot_script_config(clock.clone(), true, Some(provider), opts.device_pixel_ratio),
@@ -572,20 +576,30 @@ impl FrameSet for Page {
     }
 }
 
-fn load(html: &str, path: &Path, opts: &RenderOptions) -> Result<Page, String> {
+fn load(html: &str, path: &Path, opts: &RenderOptions, axes: &Axes<'_>) -> Result<Page, String> {
     validate_path(path)?;
     if std::fs::read_to_string(path).map_err(|e| e.to_string())? != html {
         return Err("输入与词典语料内容不一致".into());
     }
-    Page::new(html, path, opts)
+    Page::new(html, path, opts, axes)
 }
 
-pub(crate) fn step_count(html: &str, path: &Path, opts: &RenderOptions) -> Result<usize, String> {
-    load(html, path, opts)?.step_count()
+pub(crate) fn step_count(
+    html: &str,
+    path: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+) -> Result<usize, String> {
+    load(html, path, opts, axes)?.step_count()
 }
 
-pub(crate) fn snapshot(html: &str, path: &Path, opts: &RenderOptions) -> Result<Snapshot, String> {
-    snapshot_step(html, path, 0, opts)
+pub(crate) fn snapshot(
+    html: &str,
+    path: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+) -> Result<Snapshot, String> {
+    snapshot_step(html, path, 0, opts, axes)
 }
 
 pub(crate) fn snapshot_step(
@@ -593,8 +607,9 @@ pub(crate) fn snapshot_step(
     path: &Path,
     step: usize,
     opts: &RenderOptions,
+    axes: &Axes<'_>,
 ) -> Result<Snapshot, String> {
-    let mut page = load(html, path, opts)?;
+    let mut page = load(html, path, opts, axes)?;
     page.run_steps(step)?;
     let (out, frames) = page.snapshot(0)?;
     check_resources(&out, path)?;
@@ -646,7 +661,7 @@ mod tests {
             }
             out
         };
-        let page = snapshot(&html, &path, &opts()).unwrap();
+        let page = snapshot(&html, &path, &opts(), &Axes::default()).unwrap();
         assert_eq!(text(&page.html, "r"), "main 775");
         // 主框架先取第一个随机数；子框架脚本运行在 0 ms，30 ms 定时器与主框架的 40 ms 定时器交错触发。
         let frames: Vec<&SubframeDoc> = page.frames.iter().map(|f| f.as_ref().unwrap()).collect();
@@ -661,7 +676,7 @@ mod tests {
             let dom = DomTree::parse(&page.html);
             assert_eq!(dom.attr(find(&dom, mark), "class"), Some("on"), "{mark}");
         }
-        let stepped = snapshot_step(&html, &path, 1, &opts()).unwrap();
+        let stepped = snapshot_step(&html, &path, 1, &opts(), &Axes::default()).unwrap();
         assert_eq!(stepped.frames.len(), 4);
         assert!(stepped.frames[3]
             .as_ref()
@@ -700,7 +715,7 @@ mod tests {
             validate_path(&repo().join("conformance/corpus/smoke/japanese/vertical.html")).is_err()
         );
         let file = repo().join("conformance/corpus/dict/mdx/styled-entry.html");
-        assert!(snapshot("<script></script>", &file, &opts()).is_err());
+        assert!(snapshot("<script></script>", &file, &opts(), &Axes::default()).is_err());
         assert!(check_resources("<style>@font-face { src:url(x) }</style>", &file).is_err());
         assert!(check_resources("<link rel='stylesheet' href='other.css'>", &file).is_err());
         assert!(check_resources("<img src='other.png'>", &file).is_err());
@@ -740,7 +755,7 @@ mod tests {
                 if file.extension().is_some_and(|s| s == "html") {
                     validate_path(&file).unwrap();
                     let original = std::fs::read_to_string(&file).unwrap();
-                    snapshot(&original, &file, &opts())
+                    snapshot(&original, &file, &opts(), &Axes::default())
                         .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
                     count += 1;
                 }
@@ -757,7 +772,7 @@ mod tests {
         ] {
             let file = repo().join("conformance/corpus/dict/mdx").join(file);
             let original = std::fs::read_to_string(&file).unwrap();
-            let snapshot = snapshot(&original, &file, &opts()).unwrap();
+            let snapshot = snapshot(&original, &file, &opts(), &Axes::default()).unwrap();
             let dom = DomTree::parse(&snapshot.html);
             assert!(dom.nodes.iter().any(|n| matches!(&n.kind, NodeKind::Element{attrs,..} if
                 attrs.get("class").is_some_and(|s| s.split_ascii_whitespace().any(|c| c==expected)))));
@@ -768,9 +783,12 @@ mod tests {
     fn jquery_step_snapshots() {
         let path = repo().join("conformance/corpus/dict/mdx/jquery-entry.html");
         let html = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(step_count(&html, &path, &opts()).unwrap(), 3);
+        assert_eq!(
+            step_count(&html, &path, &opts(), &Axes::default()).unwrap(),
+            3
+        );
         for (step, expected) in [(1, None), (2, Some("expanded")), (3, Some("collapsed"))] {
-            let result = snapshot_step(&html, &path, step, &opts()).unwrap();
+            let result = snapshot_step(&html, &path, step, &opts(), &Axes::default()).unwrap();
             let dom = DomTree::parse(&result.html);
             let by_id = |id: &str| {
                 dom.nodes
@@ -796,6 +814,6 @@ mod tests {
                 "步骤 {step}"
             );
         }
-        assert!(snapshot_step(&html, &path, 4, &opts()).is_err());
+        assert!(snapshot_step(&html, &path, 4, &opts(), &Axes::default()).is_err());
     }
 }

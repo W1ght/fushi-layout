@@ -758,13 +758,42 @@ function installWebApis(api) {
     return null;
   }
 
+  // 从 el 沿包含块链走到 stop（含 stop；stop 为 null 时走到根元素之前），累加途经滚动容器的
+  // 滚动偏移。几何是滚动后的视口坐标（布局位置 − 各级滚动容器的偏移），offset* 却是布局位置：
+  // Blink `LayoutBoxModelObject::AdjustedPositionRelativeTo` 只累加各级盒的 PhysicalLocation，
+  // 不扣任何滚动偏移（offsetParent 自身是滚动容器时同样不扣），所以要把这些偏移加回去。
+  function scrollShift(el, g, stop) {
+    let x = 0;
+    let y = 0;
+    let cur = el;
+    let cg = g;
+    while (cg.position !== 'fixed') {
+      let next = parentElementOf(cur);
+      if (cg.position === 'absolute') {
+        while (next !== null && next !== stop && !isRootElement(next) && geometryOf(next).position === 'static') {
+          next = parentElementOf(next);
+        }
+      }
+      // 根元素的滚动就是视口滚动，由调用方按视口另算。
+      if (next === null || isRootElement(next)) break;
+      const ng = geometryOf(next);
+      x += ng.scroll_offset[0];
+      y += ng.scroll_offset[1];
+      if (next === stop) break;
+      cur = next;
+      cg = ng;
+    }
+    return [x, y];
+  }
+
   // (offsetParent, 未取整的 left / top)。
   function offsetInfo(el) {
     const g = geometryOf(el);
     if (!g.has_box) return { __proto__: null, g, parent: null, left: 0, top: 0 };
     const parent = offsetParentOf(el, g);
-    let left = g.rect.x;
-    let top = g.rect.y;
+    const shift = scrollShift(el, g, parent);
+    let left = g.rect.x + shift[0];
+    let top = g.rect.y + shift[1];
     if (parent !== null && !(isBodyElement(parent) && geometryOf(parent).position === 'static')) {
       const pg = geometryOf(parent);
       left -= pg.rect.x + pg.border[3];

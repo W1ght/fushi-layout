@@ -2039,6 +2039,10 @@ body { margin: 8px; }
 p { margin-block-start: 1em; margin-block-end: 1em; }
 h1 { font-size: 2em; font-weight: 700; margin-block-start: 0.67em; margin-block-end: 0.67em; }
 h2 { font-size: 1.5em; font-weight: 700; margin-block-start: 0.83em; margin-block-end: 0.83em; }
+h3 { font-size: 1.17em; font-weight: 700; margin-block-start: 1em; margin-block-end: 1em; }
+h4 { font-weight: 700; margin-block-start: 1.33em; margin-block-end: 1.33em; }
+h5 { font-size: 0.83em; font-weight: 700; margin-block-start: 1.67em; margin-block-end: 1.67em; }
+h6 { font-size: 0.67em; font-weight: 700; margin-block-start: 2.33em; margin-block-end: 2.33em; }
 b, strong { font-weight: 700; }
 i, em, address, cite, dfn, var { font-style: italic; }
 button { font-style: normal; }
