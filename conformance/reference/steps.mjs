@@ -126,3 +126,18 @@ export function buildStepExecJs(step) {
     return true;
   })()`;
 }
+
+/**
+ * 从第 k 步起按顺序执行剩余步骤（每步依赖上一步的页面状态，不能并发），导出结果追加到 shots。
+ * @template T
+ * @param {number} k
+ * @param {Step[]} steps
+ * @param {T[]} shots
+ * @param {(step: Step, k: number) => Promise<T>} run
+ * @returns {Promise<void>}
+ */
+export async function runStepsFrom(k, steps, shots, run) {
+  if (k > steps.length) return;
+  shots.push(await run(steps[k - 1], k));
+  return runStepsFrom(k + 1, steps, shots, run);
+}

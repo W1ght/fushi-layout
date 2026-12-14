@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/script-clock">
+<!--
+  原创用例：词典条目脚本常用的计时方式（链式 setTimeout、requestAnimationFrame 逐帧、按 performance.now()
+  计时的动画、setInterval、Date.now()、CSS 过渡）在引擎与参考端走同一个虚拟时钟，结算后取同一个静止状态。
+  body 的元素子节点依次是：
+  - #chain：10 次链式 setTimeout(100)，每次高 +10px → 100px；
+  - #frames：requestAnimationFrame 连跳 30 帧，每帧高 +1px → 30px；
+  - #anim：按 performance.now() 计时的 400ms 动画，宽 0 → 200px；
+  - #ticks：setInterval(100) 每次高 +1px：load 后的 2000ms 窗口里 20 次，第 1 步后再 20 次；
+  - #late：3000ms 后才到期，load 后的窗口里不触发，第 1 步的窗口（2000–4000ms）里触发 → 50px；
+  - #clock：500ms 时按 Date.now() / new Date() 设高 / 宽（虚拟时钟起点 + 500）→ 50px / 50px；
+  - #tr：load 时改宽，带 1s 过渡；静止状态是终值 300px（引擎不实现过渡，直接是终值）；
+  - #box：第 1 步点击 #go 后用 requestAnimationFrame 跑 160ms 动画，高 0 → 80px。
+-->
+<title>MDX entry: script timers</title>
+<style>
+body { margin: 0 }
+div { width: 10px; height: 0; background: #1d4e89 }
+#tr { height: 4px; transition: width 1s linear }
+#tr.on { width: 300px }
+#go { display: block; width: 20px; height: 20px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<div id="chain"></div><div id="frames"></div><div id="anim"></div><div id="ticks"></div><div id="late"></div>
+<div id="clock"></div><div id="tr"></div><div id="box"></div><button id="go" type="button"></button>
+<script>
+var $ = function (id) { return document.getElementById(id); };
+var n = 0;
+(function chain() { if (n < 10) { n++; $('chain').style.height = n * 10 + 'px'; setTimeout(chain, 100); } })();
+var f = 0;
+(function frame() { f++; $('frames').style.height = f + 'px'; if (f < 30) requestAnimationFrame(frame); })();
+var t0 = performance.now();
+(function anim() {
+  var p = Math.min(1, (performance.now() - t0) / 400);
+  $('anim').style.width = 200 * p + 'px';
+  if (p < 1) requestAnimationFrame(anim);
+})();
+var k = 0;
+setInterval(function () { k++; $('ticks').style.height = k + 'px'; }, 100);
+setTimeout(function () { $('late').style.height = '50px'; }, 3000);
+setTimeout(function () {
+  $('clock').style.height = (Date.now() - 1700000000000) / 10 + 'px';
+  $('clock').style.width = (new Date().getTime() - 1700000000000) / 10 + 'px';
+}, 500);
+addEventListener('load', function () { void $('tr').offsetWidth; $('tr').classList.add('on'); });
+$('go').addEventListener('click', function () {
+  var s = performance.now();
+  (function grow() {
+    var p = Math.min(1, (performance.now() - s) / 160);
+    $('box').style.height = 80 * p + 'px';
+    if (p < 1) requestAnimationFrame(grow);
+  })();
+});
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#go" }
+]
+</script>
+</body>
+</html>

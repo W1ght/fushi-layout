@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/script-clock">
+<!--
+  原创用例：解析期间与 DOMContentLoaded 里动态插入的外链脚本，在 DOMContentLoaded 之后、load 之前
+  按插入顺序执行，执行后在 <script> 上派发 load。脚本设 async = false：浏览器里默认的异步脚本按各自加载
+  完成的先后执行（WebKit 并发提取时实测会换序），async = false 的才规定按插入顺序。外链脚本用仓库里的 jQuery；
+  每个阶段往 #order 里追加一个色块，顺序决定色块的位置与宽度。
+-->
+<title>MDX entry: dynamic script order</title>
+<style>
+body { margin: 0 }
+#order { display: flex; align-items: flex-start }
+#order span { height: 10px }
+</style>
+</head>
+<body>
+<div id="order"></div>
+<script>
+var stage = 0;
+function mark(color) {
+  stage++;
+  var s = document.createElement('span');
+  s.style.width = stage * 6 + 'px';
+  s.style.background = color;
+  document.getElementById('order').appendChild(s);
+}
+document.addEventListener('DOMContentLoaded', function () {
+  mark('#1d4e89');
+  insert('#c0392b');
+});
+addEventListener('load', function () { mark('#000000'); });
+function insert(color) {
+  var s = document.createElement('script');
+  s.async = false;
+  s.src = 'vendor/jquery-3.7.1.min.js';
+  s.addEventListener('load', function () { mark(color); });
+  document.head.appendChild(s);
+}
+insert('#5a6470');
+mark('#c9d6e4');
+</script>
+</body>
+</html>

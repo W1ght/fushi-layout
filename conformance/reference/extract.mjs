@@ -23,7 +23,11 @@
 // - 任何受检节点的平台字体查询出错（查不到不等于没用系统字体）；
 // - 字体加载失败；
 // - 页面尝试发起 http/https 外网请求（load 前后、每个交互步骤后均检查，直到写出参考答案前）；
-// - 交互步骤声明非法、找不到目标元素或目标类型不符。
+// - 交互步骤声明非法、找不到目标元素或目标类型不符；
+// - 页面有没有确定静止状态的动画（无限动画、暂停在中途的动画），或结算后页面一直不静止。
+// 页面脚本跑在参考端虚拟时钟上（script_clock.mjs）：load 后与每个交互步骤后按引擎同一语义结算定时器，
+// 再把有限动画播完、等真实时间来源落定，取 Chromium 的静止状态；与真实时间无关，同一输入每次取样的状态相同。
+// 时区固定为 UTC（与引擎垫片一致：本地时间按 UTC 解释）。
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -51,12 +55,14 @@ import {
 } from './common.mjs';
 import { LOCKED_STYLESHEET, preloadExpression } from './preload_fonts.mjs';
 import { buildMatrixInjectScript } from './matrix_inject.mjs';
-import { SETTLE_JS, STEPS_SOURCE_JS, buildStepExecJs, parseStepBlocks, stepVariantId } from './steps.mjs';
+import { ANIMATIONS_JS, buildScriptClockInjectScript, settleScriptClock } from './script_clock.mjs';
+import { SETTLE_JS, STEPS_SOURCE_JS, buildStepExecJs, parseStepBlocks, runStepsFrom, stepVariantId } from './steps.mjs';
 
 // 公共部分已移到 common.mjs；这里再导出，保持原有导入路径可用。
 export { EXTRACT_JS, assertNoBlockedRequests, caseIdFor, resolveCaseId };
 
 const here = dirname(fileURLToPath(import.meta.url));
+const SCRIPT_CLOCK_INJECT = buildScriptClockInjectScript();
 
 /**
  * @typedef {import('./common.mjs').MatrixCliOptions & {
@@ -552,7 +558,47 @@ export async function evaluateString(cdp, sid, expression, options = {}) {
 }
 
 /**
- * 导出当前页面状态的 L1 树与 L2 截图：先等字体就绪与两帧，再过字体守卫。
+ * 在当前文档上新建一个隔离世界，返回其执行上下文。等帧（SETTLE_JS）放在这里跑：
+ * 主世界的 requestAnimationFrame 已换成虚拟时钟上的定时器，不会随真实帧触发。
+ * @param {Cdp} cdp
+ * @param {string} sid
+ * @returns {Promise<number>}
+ */
+async function isolatedContext(cdp, sid) {
+  const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
+  const { executionContextId } = await cdp.send(
+    'Page.createIsolatedWorld',
+    { frameId: frameTree.frame.id, worldName: 'fl-reference-settle' },
+    sid,
+  );
+  return executionContextId;
+}
+
+/**
+ * 按引擎语义推进页面虚拟时钟（load 后与每个交互步骤后各一次）。
+ * @param {Cdp} cdp
+ * @param {string} sid
+ * @returns {Promise<void>}
+ */
+async function settleScripts(cdp, sid) {
+  await settleScriptClock((expression) => evaluateOrThrow(cdp, sid, expression, '推进虚拟时钟'));
+}
+
+/**
+ * 执行第 k 个交互步骤，再按引擎语义结算一次虚拟时钟。
+ * @param {Cdp} cdp
+ * @param {string} sid
+ * @param {import('./steps.mjs').Step} step
+ * @param {number} k 步号（从 1 开始，写进错误信息）
+ * @returns {Promise<void>}
+ */
+async function runStep(cdp, sid, step, k) {
+  await evaluateOrThrow(cdp, sid, buildStepExecJs(step), `交互步骤 ${k}（${step.action}）`);
+  await settleScripts(cdp, sid);
+}
+
+/**
+ * 导出当前页面状态的 L1 树与 L2 截图：先等字体就绪与两帧（隔离世界里的真实帧），复核没有动画在播放，再过字体守卫。
  * @param {Cdp} cdp
  * @param {string} sid
  * @param {string} caseId
@@ -561,7 +607,17 @@ export async function evaluateString(cdp, sid, expression, options = {}) {
  * @returns {Promise<{ dump: object, png: Buffer }>}
  */
 async function snapshot(cdp, sid, caseId, variant, ctx) {
-  await evaluateOrThrow(cdp, sid, SETTLE_JS, '等待布局稳定');
+  const contextId = await isolatedContext(cdp, sid);
+  const settled = await cdp.send(
+    'Runtime.evaluate',
+    { expression: SETTLE_JS, awaitPromise: true, returnByValue: true, contextId },
+    sid,
+  );
+  if (settled.exceptionDetails) throw new Error(`等待布局稳定失败：${settled.exceptionDetails.text}`);
+  const running = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, ANIMATIONS_JS, '检查动画'));
+  if (running.length > 0) {
+    throw new Error(`取样时仍有动画在播放（结算后又出现的动画，没有确定的静止状态）：[${running.join(', ')}]`);
+  }
   await assertLockedFonts(cdp, sid);
   const tree = await evaluateString(cdp, sid, EXTRACT_JS);
   const dump = buildDump({ ...ctx, caseId, variant }, JSON.parse(tree));
@@ -595,10 +651,17 @@ export async function extractCase(cdp, file, caseId, ctx) {
   const targetId = await createPageTarget(cdp);
   /** @type {() => void} */
   let offFetch = () => {};
+  /** @type {() => void} */
+  let offNavigation = () => {};
   try {
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     await Promise.all([
       cdp.send('Page.enable', {}, sid),
+      // 实测（Chromium 160）：不开 Runtime 域时，新文档注入脚本不一定先于子框架里的脚本执行，
+      // 子框架脚本就会跑在真实时钟上（见 script_clock.mjs 的 iframe 处理）。
+      cdp.send('Runtime.enable', {}, sid),
+      // 与引擎垫片一致：本地时间按 UTC 解释，结果与宿主机时区无关。
+      cdp.send('Emulation.setTimezoneOverride', { timezoneId: 'UTC' }, sid),
       cdp.send('DOM.enable', {}, sid),
       cdp.send('CSS.enable', {}, sid),
       cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*://*' }] }, sid),
@@ -607,8 +670,10 @@ export async function extractCase(cdp, file, caseId, ctx) {
         { width: ctx.vw, height: ctx.vh, deviceScaleFactor: ctx.dpr, mobile: false },
         sid,
       ),
-      cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: ctx.injectScript }, sid),
     ]);
+    // 虚拟时钟必须先于矩阵注入与任何页面脚本安装（同一会话按注册顺序执行）。
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: SCRIPT_CLOCK_INJECT }, sid);
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: ctx.injectScript }, sid);
 
     /** @type {string[]} */
     const blockedUrls = [];
@@ -646,20 +711,41 @@ export async function extractCase(cdp, file, caseId, ctx) {
       }, sid);
     }
     await navigateAndWaitLoad(cdp, sid, pathToFileURL(file).href);
+    // load 之后页面脚本发起的主框架跨文档导航（改 location、提交表单等）：取样的就不再是这个用例，记下判失败。
+    // 同文档导航（锚点、history.pushState）不换文档，不算。
+    const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
+    const mainFrameId = frameTree.frame.id;
+    offNavigation = cdp.on('Page.frameRequestedNavigation', sid, (params) => {
+      if (params.frameId === mainFrameId && params.disposition === 'currentTab') {
+        const target = String(params.url ?? '');
+        const sameDocument = target.includes('#') && target.split('#')[0] === pathToFileURL(file).href;
+        if (!sameDocument) blockedUrls.push(`导航到 ${target}`);
+      }
+    });
     if (ctx.hostRowGroups !== undefined) {
       const { restoreExpression } = await import('../hosts/fushi/offline.mjs');
       await evaluateOrThrow(cdp, sid, restoreExpression(ctx.hostRowGroups), '恢复宿主直接行');
     }
     if (preloadError) throw preloadError;
     assertNoBlockedRequests(blockedUrls, 'load 前');
-
-    const blocks = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, STEPS_SOURCE_JS, '读取交互步骤'));
-    const steps = parseStepBlocks(blocks);
-    const shots = [await snapshot(cdp, sid, caseId, stepVariantId(ctx.variant, 0), ctx)];
-    for (let k = 1; k <= steps.length; k++) {
-      await evaluateOrThrow(cdp, sid, buildStepExecJs(steps[k - 1]), `交互步骤 ${k}（${steps[k - 1].action}）`);
-      assertNoBlockedRequests(blockedUrls, `交互步骤 ${k} 后`);
-      shots.push(await snapshot(cdp, sid, caseId, stepVariantId(ctx.variant, k), ctx));
+    /** @type {Array<{ dump: object, png: Buffer }>} */
+    const shots = [];
+    /** @type {import('./steps.mjs').Step[]} */
+    let steps = [];
+    try {
+      await settleScripts(cdp, sid);
+      const blocks = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, STEPS_SOURCE_JS, '读取交互步骤'));
+      steps = parseStepBlocks(blocks);
+      shots.push(await snapshot(cdp, sid, caseId, stepVariantId(ctx.variant, 0), ctx));
+      await runStepsFrom(1, steps, shots, async (step, k) => {
+        await runStep(cdp, sid, step, k);
+        assertNoBlockedRequests(blockedUrls, `交互步骤 ${k} 后`);
+        return snapshot(cdp, sid, caseId, stepVariantId(ctx.variant, k), ctx);
+      });
+    } catch (e) {
+      // 外网请求或主框架导航往往让后续求值以别的错误收场（执行上下文被销毁等）；先报根因。
+      assertNoBlockedRequests(blockedUrls, '提取过程中');
+      throw e;
     }
     // load 之后（字体加载、脚本定时器等）发出的外网请求：提取结束、写出参考答案前再查一次。
     assertNoBlockedRequests(blockedUrls, 'load 后');
@@ -668,6 +754,7 @@ export async function extractCase(cdp, file, caseId, ctx) {
     return `✓ ${caseId} → ${relative(process.cwd(), outBases[0])}.json${stepNote}`;
   } finally {
     offFetch();
+    offNavigation();
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
   }
 }

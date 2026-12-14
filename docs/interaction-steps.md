@@ -39,7 +39,30 @@
 
 ## 逐步导出与命名约定
 
-每个状态导出前都做同样的稳定等待：`document.fonts.ready`，再等两帧（两次 `requestAnimationFrame`），然后**重新执行锁定字体守卫**（防止新显露的内容回退到系统字体）与外网请求检查。
+每个状态导出前都做同样的稳定等待：先按下面的「脚本时间模型」结算一次（定时器、动画、真实时间来源都落定），再等 `document.fonts.ready` 与两个真实帧（在隔离世界里等，不经过页面的 `requestAnimationFrame`），复核没有动画在播放，然后**重新执行锁定字体守卫**（防止新显露的内容回退到系统字体）与外网请求、主框架导航检查。
+
+### 脚本时间模型
+
+> 本节是引擎与参考端共同遵守的契约，改动需 Maintainer 确认（见 PR 描述）。
+
+引擎侧（`crates/fl_script`，`ScriptSession::settle_timers`）与参考端（`conformance/reference/script_clock.mjs`）用同一个虚拟时钟，页面脚本看不到真实时间，取样点只由输入决定。两边行为的一致性由语料 `conformance/corpus/dict/mdx/script-clock-*.html`（格子 `dict-mdx/script-clock`）经「引擎对参考端」对照守住，期望值不另行手抄：
+
+- **load 前不触发任何定时器。** `Date.now()` / `new Date()` 从虚拟起点 `1700000000000` 开始；`performance.now()` 从 0 开始，`performance.timeOrigin` 等于虚拟起点，都只随结算推进。时区固定为 UTC（引擎垫片按 UTC 解释本地时间；Chromium 端 `Emulation.setTimezoneOverride`，WebKit 宿主用进程池的时区覆盖）。
+- **脚本加载顺序**：文档里的脚本按序执行；解析期间与 `DOMContentLoaded` 里经 `createElement` 动态插入的外链脚本在 `DOMContentLoaded` 之后、`load` 之前执行，执行后在该 `<script>` 上派发 `load`（取不到源码派发 `error`）。引擎按插入顺序执行；浏览器只对 `async = false` 的脚本保证插入顺序，默认的异步脚本按各自加载完成的先后执行（WebKit 并发提取时实测会换序），依赖顺序的用例须设 `async = false`。已执行的外链脚本数达到上限后，参考端把新建的 `<script>` 改成不执行的类型，脚本链确定地截停并判失败（WebKit 的 `load` 会等这类脚本链）。
+- **结算**：load 后与每个交互步骤后各一次。按（到期时刻, 注册顺序）逐个触发到期时刻不晚于「本次结算起点 + 2000 ms」的定时器，虚拟时钟跳到该时刻；没有这样的定时器（稳定），或本次已触发 256 个定时器回调（上限，就地取样），即停止。之后到期的定时器留在队列里，下一次结算接着跑。
+- **动态外链脚本不计入 256 次上限**：Chromium 里它们由加载完成驱动、与定时器无关，达到上限后仍会执行；引擎在每次结算里先执行完已排队的外链脚本再判上限。互相插入的脚本链由「单次结算最多 256 个外链脚本」确定地截停：超出即判失败（引擎记错误，参考端报错），不依赖墙钟。
+- `requestAnimationFrame(cb)` 等同 16 ms 后到期的一次性定时器，回调参数是触发时的 `performance.now()`；`setTimeout` / `setInterval` 回调只收到注册时的附加参数。`requestIdleCallback(cb)` 等同 0 ms 的一次性定时器，参数是 `{ didTimeout: false, timeRemaining() { return 50 } }`（`options.timeout` 不影响排序）；`cancelIdleCallback` 同 `clearTimeout`。`requestAnimationFrame` / `requestIdleCallback` 的回调不是函数时抛 `TypeError`（与浏览器一致）。`setInterval` 的周期至少 16 ms；`setTimeout` 延迟取 `max(0, delay)` 四舍五入，非有限值按 0；`setTimeout` / `setInterval` 回调不是函数（字符串代码）时不排队、返回 0（参考端不动态求值字符串）。待触发定时器超过 10000 个时抛 `QuotaExceededError`。
+- `event.timeStamp` 是事件创建那一刻的 `performance.now()`（虚拟时钟）。`Math.random()` 是固定种子 `0x5eed_f1a5` 的 mulberry32（纯 32 位整数运算，各平台逐位相同）。
+- 每触发一个回调后先跑完微任务与其它已就绪的任务（参考端每个回调是一次独立的求值）。动态插入的外链脚本执行完（`load` / `error`）之前不推进虚拟时钟。
+
+浏览器有、引擎没有的真实时间来源，参考端取浏览器的**静止状态**，不改写页面（引擎缺的功能照实标红，不改参考）：
+
+- **CSS 动画 / 过渡与 Web Animations**：每轮定时器结算后，对所有有限动画调用 `finish()`，取播完后的状态（含 `fill-mode`；作者的 `!important` 过渡同样播完）。是否出现过动画由捕获阶段的 `animationstart` / `transitionrun` 监听与 `Element.prototype.animate` 包装记录，不看取样那一刻是否还在播放。无限动画、暂停在中途的动画没有确定的静止状态，该用例判失败。
+- **其它真实时间来源**（图片与字体加载、本地 `fetch` / `XMLHttpRequest`、`ResizeObserver`、`MessageChannel`、动画结束事件等）：等它们全部落定、再等两个真实帧；这期间页面只要有变化（DOM 变动、新动画、截止前新到期的定时器、新的外链脚本），就再结算一轮，直到一轮里什么都没变；8 轮仍未静止判失败。
+- **子框架**：照常加载、渲染并执行脚本（iframe 照常触发 `load`），与主框架共用同一个虚拟时钟（同一条定时器队列、同一个 `Math.random` 序列；子框架的 `performance.now()` 从它的文档创建时刻算起）。取不到主框架时钟的跨源 / 不透明源子框架（`data:` URL、沙箱）用一个永不推进的独立时钟：脚本照常同步执行，时间停在起点，定时器不触发。引擎没有嵌套浏览上下文，子框架内容、脚本的差异照实标红。Chromium 端必须先开 `Runtime` 域：实测（Chromium 160）不开时新文档注入脚本不一定先于子框架脚本执行。
+- **失败条件**：外网请求（Chromium 端拦截请求；WebKit 宿主把页面代理指向本地拒绝代理，逐条记录）、load 之后页面脚本发起的主框架跨文档导航（Chromium 端监听导航请求；WebKit 宿主取消并记录）。
+
+参考端不用 CDP 虚拟时间（`Emulation.setVirtualTimePolicy`）：在 Chromium 160（chrome-headless-shell）实测暂停会冻结加载任务（导航前暂停或给预算都会卡住 `load`）、暂停期间 `document.fonts.ready` 不兑现且截图超时，而 `requestAnimationFrame` 与 CSS 动画时间线按真实帧推进、不受虚拟时间约束。
 
 1. **初始状态（`load` 后）**：等 `load` 事件与上述稳定等待后导出 `<out>/<case>/<variant>.json`（`meta.variant = "<variant>"`）与 `.png`。初始态与没有声明步骤的用例走完全相同的路径，文件名、内容一致。
 2. **第 `k` 步（`k = 1, 2, …`）**：执行第 `k` 个步骤，稳定等待后导出 `<out>/<case>/<variant>-step<k>.json`（`meta.variant = "<variant>-step<k>"`）与 `.png`。

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/script-clock">
+<!--
+  原创用例：永不停止的 setTimeout(0) 链。load 前同步跑 1 次，每次结算触发 256 次后停在上限、就地取样：
+  初始态高 257px，点击后的结算再触发 256 次。动态外链脚本不占上限：load 时插入的外链脚本（仓库里的 jQuery）
+  在已达上限的结算里照常执行，它的 load 事件把 #ext 设宽。
+-->
+<title>MDX entry: settle cap</title>
+<style>
+body { margin: 0 }
+#x { width: 10px; height: 0; background: #1d4e89 }
+#ext { width: 0; height: 4px; background: #5a6470 }
+#go { display: block; width: 20px; height: 20px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<div id="x"></div><div id="ext"></div><button id="go" type="button"></button>
+<script>
+var c = 0;
+(function spin() { c++; document.getElementById('x').style.height = (c % 1000) + 'px'; setTimeout(spin, 0); })();
+addEventListener('load', function () {
+  var s = document.createElement('script');
+  s.src = 'vendor/jquery-3.7.1.min.js';
+  s.addEventListener('load', function () { document.getElementById('ext').style.width = '120px'; });
+  document.body.appendChild(s);
+});
+document.getElementById('go').addEventListener('click', function () {});
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#go" }
+]
+</script>
+</body>
+</html>

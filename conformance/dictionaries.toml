@@ -28,6 +28,7 @@ capabilities = [
   "sound-links",           # sound://…，宿主从 MDD 取字节播放
   "scripts",               # 内联 <script>：DOM 操作、事件、classList、style
   "script-src",            # <script src>，源码从 MDD 取
+  "script-clock",          # 定时器 / requestAnimationFrame / Date / performance / Math.random 等脚本时间模型（虚拟时钟）
   "jquery",                # 抽样里最常见的脚本依赖
   "ruby",
   "vertical",

@@ -136,6 +136,10 @@
       "pass": 3,
       "total": 3
     },
+    "dict-mdx/script-clock": {
+      "pass": 12,
+      "total": 12
+    },
     "dict-mdx/script-src": {
       "pass": 3,
       "total": 3

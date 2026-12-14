@@ -164,7 +164,7 @@ function installMatrixStyles(css, orderCss, attr) {
 
 /**
  * 构造在新文档创建时执行的注入脚本（CDP `Page.addScriptToEvaluateOnNewDocument` /
- * Playwright `addInitScript` 共用）。
+ * WKWebView 宿主的 `WKUserScript`（文档开始时注入）共用）。
  * @param {MatrixStyleOptions} opt
  * @returns {string}
  */
