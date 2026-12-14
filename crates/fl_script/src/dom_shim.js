@@ -776,8 +776,14 @@ function installDom(global, native, options) {
     get checked() {
       return native.hasAttr(thisId(this), 'checked');
     }
+    // 设置 checkedness：单选按钮设为真时同组其它单选按钮随之取消（web_shim.js 的 setCheckedness，
+    // 与激活行为、RadioNodeList.value 写入共用一套）。
     set checked(val) {
       const id = thisId(this);
+      if (webHooks !== null) {
+        webHooks.setCheckedness(this, !!val);
+        return;
+      }
       if (val) native.setAttr(id, 'checked', '');
       else native.removeAttr(id, 'checked');
     }
@@ -1919,6 +1925,27 @@ function installDom(global, native, options) {
     return hits;
   }
 
+  // 单选按钮组（HTML §4.10.5.1.15）：与 id 同在一棵树里、type=radio、name 非空且与它相同（区分大小写）、
+  // 表单所有者相同（或都没有）的 input，树序，含自身；id 不是单选按钮或没有 name 时只有自身。
+  // 表单所有者按 listedFormOwner 求，form 属性关联的外部单选按钮因此与表单内的同组。
+  function radioGroupOf(id) {
+    const group = newList();
+    const name = native.getAttr(id, 'name');
+    if (!isRadio(id) || name === null || name === '') {
+      listPush(group, id);
+      return group;
+    }
+    const owner = listedFormOwner(id);
+    const inputs = treeQuery(treeRoot(id), 'input');
+    for (let i = 0; i < inputs.length; i++) {
+      const r = inputs[i];
+      if (r === id || (isRadio(r) && native.getAttr(r, 'name') === name && listedFormOwner(r) === owner)) {
+        listPush(group, r);
+      }
+    }
+    return group;
+  }
+
   // ---------- 过去名称映射（HTML §4.10.3 named getter 第 4 步与「改变表单所有者」） ----------
   // 命名属性只有一个候选时记下 名字 → 元素（覆盖旧项）；之后按这个名字找不到候选时返回记下的元素
   // （控件改名、改 id 之后旧名仍可用）。元素的表单所有者一旦改变（含被移出表单根树时短暂失去所有者，
@@ -2091,7 +2118,7 @@ function installDom(global, native, options) {
       const members = radioMembers(radioListOf(this));
       for (let i = 0; i < members.length; i++) {
         if (isRadio(members[i]) && radioValue(members[i]) === want) {
-          webHooks.checkRadio(wrapNode(members[i]));
+          webHooks.setCheckedness(wrapNode(members[i]), true);
           return;
         }
       }
@@ -3046,6 +3073,7 @@ function installDom(global, native, options) {
     pastNamesDetachingChildren,
     pastNamesRecheck,
     controlCollection,
+    radioGroupOf,
   });
 
   // ---------- 调用栈不暴露垫片函数 ----------

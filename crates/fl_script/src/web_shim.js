@@ -32,6 +32,8 @@ function installWebApis(api) {
     pastNamesDetaching, pastNamesDetachingChildren, pastNamesRecheck,
     // form.elements / fieldset.elements 的活集合（dom_shim.js）。
     controlCollection,
+    // 单选按钮组成员的节点 id（HTML §4.10.5.1.15，dom_shim.js）。
+    radioGroupOf,
   } = api;
 
   // ---------- 捕获内建 ----------
@@ -2837,20 +2839,11 @@ function installWebApis(api) {
     for (let i = 0; i < kids.length; i++) if (tagOf(kids[i]) === tag) return kids[i];
     return null;
   }
+  // 单选按钮组（含自身，树序），规则见 dom_shim.js 的 radioGroupOf。
   function radioGroup(el) {
-    const name = native.getAttr(thisId(el), 'name');
-    if (name === null || name === '') return [el];
-    const form = el.form;
-    const scope = form !== null && form !== undefined ? form : el.getRootNode();
-    const all = scope.querySelectorAll('input');
+    const ids = radioGroupOf(thisId(el));
     const out = list();
-    for (let i = 0; i < all.length; i++) {
-      const r = all[i];
-      if (inputType(r) !== 'radio' || native.getAttr(thisId(r), 'name') !== name) continue;
-      const rf = r.form;
-      if ((rf === null || rf === undefined ? null : rf) !== (form === undefined ? null : form)) continue;
-      listPush(out, r);
-    }
+    for (let i = 0; i < ids.length; i++) listPush(out, wrapNode(ids[i]));
     return toArray(out);
   }
   function setChecked(el, flag) {
@@ -2858,12 +2851,15 @@ function installWebApis(api) {
     if (flag) native.setAttr(id, 'checked', '');
     else if (native.hasAttr(id, 'checked')) native.removeAttr(id, 'checked');
   }
-  // 把单选按钮的 checkedness 设为真（HTML §4.10.5.1.18「单选按钮」状态：同组其它单选按钮随之取消）。
-  // RadioNodeList 的 value 写入经这里（dom_shim.js）。
-  function checkRadio(el) {
-    const group = radioGroup(el);
-    for (let i = 0; i < group.length; i++) if (group[i] !== el) setChecked(group[i], false);
-    setChecked(el, true);
+  // 设置 checkedness 的唯一入口：单选按钮设为真时同组其它单选按钮随之取消（HTML §4.10.5.1.18
+  // 「单选按钮」状态）。IDL checked 写入、RadioNodeList.value 写入（dom_shim.js）与激活行为
+  // （preActivation）都经这里。
+  function setCheckedness(el, flag) {
+    if (flag && inputType(el) === 'radio') {
+      const group = radioGroup(el);
+      for (let i = 0; i < group.length; i++) if (group[i] !== el) setChecked(group[i], false);
+    }
+    setChecked(el, flag);
   }
 
   function isActivationEvent(event) {
@@ -2887,7 +2883,7 @@ function installWebApis(api) {
     const state = { __proto__: null, el, kind, wasChecked: false, group: null };
     if (kind === 'checkbox') {
       state.wasChecked = native.hasAttr(thisId(el), 'checked');
-      setChecked(el, !state.wasChecked);
+      setCheckedness(el, !state.wasChecked);
     } else if (kind === 'radio') {
       state.wasChecked = native.hasAttr(thisId(el), 'checked');
       const group = radioGroup(el);
@@ -2896,8 +2892,7 @@ function installWebApis(api) {
         if (group[i] !== el && native.hasAttr(thisId(group[i]), 'checked')) listPush(prev, group[i]);
       }
       state.group = prev;
-      for (let i = 0; i < prev.length; i++) setChecked(prev[i], false);
-      setChecked(el, true);
+      setCheckedness(el, true);
     }
     return state;
   }
@@ -4459,6 +4454,6 @@ function installWebApis(api) {
     onAbort,
     epoch: currentEpoch,
     runScrollSteps,
-    checkRadio,
+    setCheckedness,
   };
 }

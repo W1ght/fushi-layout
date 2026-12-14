@@ -3869,3 +3869,55 @@ return L.join('\n'); })()"#,
     ];
     assert_eq!(got.lines().collect::<Vec<_>>(), want);
 }
+
+/// IDL `checked = true` 按单选按钮组规则（HTML §4.10.5.1.15 / §4.10.5.1.18）取消同组其它单选按钮：
+/// 同一棵树、type=radio、name 非空且相同（区分大小写）、表单所有者相同（form 属性关联的外部控件与
+/// 表单内的同组，没有表单所有者的另成一组）。click() 激活、取消后的恢复与 RadioNodeList.value 写入
+/// 走同一个入口。期望值全部取自 CfT 158 实测。
+#[test]
+fn setting_checked_unchecks_the_rest_of_the_radio_group() {
+    let mut sess = session(
+        r#"<html><body><form id="f"><input type="radio" name="r" value="a"><input type="radio" name="r" value="b"><input type="radio" id="r"><fieldset name="fs"><input type="text" name="t" id="t1" value="t1"><output name="o"></output></fieldset><input type="text" name="t" value="t2"><input type="image" name="im"><img name="p"><object name="ob"></object><select name="s"><option>x</option></select><textarea name="ta"></textarea><button name="bt">b</button><input type="text" id="dual" name="dn"><label name="lab">l</label></form><input type="radio" name="r" value="z" form="f"><form id="g"><input type="radio" name="r" value="g1" checked></form><input type="radio" name="r" value="nf1"><input type="radio" name="r" value="nf2" checked><input type="radio" name="R" value="nf3" checked></body></html>"#,
+    );
+    let got = sess
+        .eval_script(
+            r#"(() => { const L = [];
+const log = (k, v) => L.push(k + '=' + (typeof v === 'string' ? JSON.stringify(v) : String(v)));
+const q = s => document.querySelector(s); const st = () => Array.from(document.querySelectorAll('input[type=radio]'), x => (x.value) + ':' + (x.checked ? 1 : 0)).join();
+log('init', st());
+q('[value=a]').checked = true; log('setA', st());
+q('[value=z]').checked = true; log('setZ', st());
+q('[value=nf1]').checked = true; log('setNf1', st());
+q('[value=g1]').checked = false; log('unsetG1', st());
+q('[value=b]').checked = true; q('[value=b]').checked = true; log('setBtwice', st());
+q('#r').checked = true; log('noName', st());
+q('[value=nf3]').checked = true; q('[value=nf1]').checked = true; log('caseSensitive', st());
+const d = document.createElement('div'); d.innerHTML = '<input type=radio name=r value=d1 checked><input type=radio name=r value=d2>';
+d.lastChild.checked = true; log('detached', Array.from(d.children, x => x.checked ? 1 : 0).join() + '/' + st());
+q('[value=a]').click(); log('clickA', st());
+q('[value=z]').addEventListener('click', e => e.preventDefault(), { once: true });
+q('[value=z]').click(); log('clickZcanceled', st());
+q('[value=z]').click(); log('clickZ', st());
+const cb = document.createElement('input'); cb.type = 'checkbox'; cb.name = 'r'; document.body.appendChild(cb); cb.checked = true; log('checkbox', cb.checked + '/' + st());
+const f = document.getElementById('f'); f.elements.namedItem('r').value = 'b'; log('rnlValue', st());
+return L.join('\n'); })()"#,
+        )
+        .unwrap();
+    let want = [
+        r#"init="a:0,b:0,on:0,z:0,g1:1,nf1:0,nf2:1,nf3:1""#,
+        r#"setA="a:1,b:0,on:0,z:0,g1:1,nf1:0,nf2:1,nf3:1""#,
+        r#"setZ="a:0,b:0,on:0,z:1,g1:1,nf1:0,nf2:1,nf3:1""#,
+        r#"setNf1="a:0,b:0,on:0,z:1,g1:1,nf1:1,nf2:0,nf3:1""#,
+        r#"unsetG1="a:0,b:0,on:0,z:1,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"setBtwice="a:0,b:1,on:0,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"noName="a:0,b:1,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"caseSensitive="a:0,b:1,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"detached="0,1/a:0,b:1,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"clickA="a:1,b:0,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"clickZcanceled="a:1,b:0,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"clickZ="a:0,b:0,on:1,z:1,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"checkbox="true/a:0,b:0,on:1,z:1,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"rnlValue="a:0,b:1,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+    ];
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
+}
