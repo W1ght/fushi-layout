@@ -24,6 +24,8 @@ cargo test
 
 改了引擎或语料时，再跑对照（见 [docs/conformance.md](docs/conformance.md)），并在 PR 里贴出受影响格子的前后通过数。
 
+PR 在主仓库只跑必需检查；跨平台确定性矩阵与 `webkit-host` 由维护者推到 fork 上跑（`node tools/ci_offload.mjs push|status <PR 号>`）。合并条件是主仓库必需检查通过，且 fork 上同一 SHA 的 `determinism-compare` 与 `webkit-host` 通过，见 [docs/conformance.md](docs/conformance.md#跨平台确定性)。
+
 ## 4. 通过率只升不降
 
 `conformance/ratchet.json` 记录每个格子的通过数，CI 里任何格子下降都判红。你的改动让通过数上升时，用
