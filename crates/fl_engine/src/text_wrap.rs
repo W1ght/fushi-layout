@@ -497,6 +497,8 @@ impl LayoutContext<'_> {
             let mut available_width = available_to_fit(last_line_index);
             let mut start_edge = end_candidate.pos_if_break - lu_to_f32(available_width);
             let mut best_hope = 0.0_f32;
+            // Blink 在循环内前移 `active`，只影响下一个 `end` 的起点；本轮仍遍历原区间。
+            let mut next_active = active;
             for start in active..end {
                 let line_index = scores[start].line_index;
                 if line_index != last_line_index {
@@ -527,7 +529,7 @@ impl LayoutContext<'_> {
                     width_score = delta * delta / zoom;
                 }
                 if delta < 0.0 {
-                    active = start + 1;
+                    next_active = start + 1;
                 } else {
                     best_hope = width_score;
                 }
@@ -537,6 +539,7 @@ impl LayoutContext<'_> {
                     best_prev_index = start;
                 }
             }
+            active = next_active;
             let line_index = scores[best_prev_index].line_index + 1;
             scores.push(Score {
                 score: best + end_candidate.penalty + line_penalty,
@@ -595,10 +598,10 @@ impl LayoutContext<'_> {
         let space_width = self.primary_space_width(style);
         if space_width > 0.0 {
             let num_line_chars = (lu_to_f32(available) / space_width) as u64;
-            let estimated = if num_line_chars == 0 {
-                u64::MAX
-            } else {
-                (text_content_length(text, original) as u64 + num_line_chars - 1) / num_line_chars
+            let chars = text_content_length(text, original) as u64;
+            let estimated = match num_line_chars {
+                0 => u64::MAX,
+                n => chars.div_ceil(n),
             };
             if estimated > (MAX_LINES_FOR_BALANCE * 2) as u64 {
                 return None;
