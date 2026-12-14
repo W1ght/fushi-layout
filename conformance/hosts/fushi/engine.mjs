@@ -6,6 +6,7 @@
 // 结果写 <work>/results.local.json（本机文件，含 case 编号；对外报告由 report.mjs 脱敏汇总）。
 
 import { painterFeatures } from '../../../crates/fl_engine/scripts/painter.mjs';
+import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
@@ -184,7 +185,7 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 
 /**
  * engine 步骤：用本仓库的 fl_engine / fl_conformance。
- * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean }} opt
+ * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean, glyphMetrics?: string | null }} opt
  * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
  */
 export async function runEngine(opt) {
@@ -199,6 +200,8 @@ export async function runEngine(opt) {
   const engine = join(target, 'release', `fl-engine${exe}`);
   const differ = join(target, 'release', `fl-conformance${exe}`);
   const hyphenData = join(dirname(opt.chrome), 'hyphen-data');
+  // 参考端由本机 Chrome 在本步骤内提取，引擎按本机平台的字体后端对齐（见 glyph_metrics.mjs）。
+  const glyphMetrics = resolveGlyphMetrics({ explicit: opt.glyphMetrics, env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
   const { jobs } = loadJobs(opt);
   /** @type {CaseResult[]} */
   const results = [];
@@ -329,7 +332,7 @@ export async function runEngine(opt) {
       const args = [
         snap, '--case-id', caseId, '--viewport', viewport, '--dpr', String(MATRIX.dpr),
         '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
-        '--matrix-injection', 'layer', '--out', act,
+        '--matrix-injection', 'layer', '--glyph-metrics', glyphMetrics, '--out', act,
       ];
       if (rowGroups) args.push('--host-row-groups', rowGroups);
       if (stable.restoredAnchors) args.push('--restore-nested-anchors', String(stable.restoredAnchors));

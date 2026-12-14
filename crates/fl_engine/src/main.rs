@@ -11,8 +11,9 @@
 //! `--matrix-injection` 必须与生成参考答案的提取器一致：main 的 `extract.mjs`（#22 合入后）用 `layer`（默认），
 //! #22 之前 main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
 //! 目录（`hyph-<locale>.hyb`），不给则不做 `hyphens: auto` 自动断字。`--glyph-metrics` 选择字形前进宽度
-//! 模拟的 Chromium 字体后端（见 `glyph_metrics`），默认取环境变量 `FL_GLYPH_METRICS`，未设置时按编译目标：
-//! Linux 为 `freetype`，其余为 `directwrite`。
+//! 模拟的 Chromium 字体后端（见 `glyph_metrics`），按生成参考答案的平台选：Linux / Android Chrome 为
+//! `freetype`，Windows Chrome 为 `directwrite`。默认取环境变量 `FL_GLYPH_METRICS`，未设置时固定为
+//! `freetype`，与引擎的编译平台无关。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -231,7 +232,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         return Err("--painter 只用于 --png-out".into());
     }
     let (build_frame, draw) = select_painter(painter_name.unwrap_or("tiny-skia"))?;
-    // 批量模式逐行重设，未给参数的行回到初始后端（环境变量或编译目标默认）。
+    // 批量模式逐行重设，未给参数的行回到初始后端（环境变量或固定默认值）。
     fl_engine::glyph_metrics::set_backend(glyph_metrics);
     let path = Path::new(html_path.ok_or_else(|| USAGE.to_owned())?);
     let resolved_case_id = case_id.unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));

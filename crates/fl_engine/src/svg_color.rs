@@ -52,7 +52,7 @@ fn matrix(name: &str, arg: &str) -> Option<Matrix> {
         } else {
             crate::rotated_surface::angle(arg)?
         };
-        let (s, c) = angle.sin_cos();
+        let (s, c) = libm::sincos(angle);
         let (s, c) = (s as f32, c as f32);
         m[..15].copy_from_slice(&[
             0.213 + c * 0.787 - s * 0.213,

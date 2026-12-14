@@ -1925,7 +1925,10 @@ fn conformance_env(name: &str, default: &str) -> String {
 /// （`node crates/fl_engine/scripts/conformance.mjs` 生成；回归语料的答案在参考目录的
 /// `fl_engine-regression/` 下，由 extract.mjs 以 `--case-root crates/fl_engine/tests/corpus` 提取）。环境变量：
 /// `FL_REFERENCE_DIR`（默认 conformance/out/reference）、`FL_MATRIX_INJECTION`（默认 layer，
-/// 必须与生成参考答案的提取器一致）、`FL_HYPHEN_DATA`（Chromium hyphen-data 目录）。
+/// 必须与生成参考答案的提取器一致）、`FL_HYPHEN_DATA`（Chromium hyphen-data 目录）、
+/// `FL_GLYPH_METRICS`（字形度量后端 `directwrite` / `freetype`，等价于命令行 `--glyph-metrics`；
+/// 命令行显式参数优先于环境变量，都不给时取默认 freetype，与编译平台无关。后端表示「对齐哪个平台的
+/// Chromium 生成的参考答案」：参考答案在 Windows 上生成就设 `directwrite`，Linux 上生成用默认的 `freetype`）。
 /// 缺任何前置条件直接失败，不跳过。
 #[test]
 #[ignore = "需要锁定字体与参考端转储（Chromium），见 crates/fl_engine/README.md；用 cargo test -- --ignored 运行"]

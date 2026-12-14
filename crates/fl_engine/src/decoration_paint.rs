@@ -540,9 +540,9 @@ impl Stroke {
                         break;
                     }
                     let phase = (x + step / 2. - self.left) * frequency;
-                    let y = center + direction * phase.sin() * amplitude;
-                    let slope = amplitude * frequency * phase.cos();
-                    let span = self.width * slope.hypot(1.);
+                    let y = center + direction * libm::sin(phase) * amplitude;
+                    let slope = amplitude * frequency * libm::cos(phase);
+                    let span = self.width * libm::hypot(slope, 1.);
                     emit(x, x + step, y - span / 2., span);
                 }
             }
