@@ -1,7 +1,9 @@
 # 跨平台确定性（docs/conformance.md「跨平台确定性」）：标准库的这些浮点方法调用平台 libm
 # （glibc / MSVC CRT / Apple libm），末位结果可能不同，会让同一输入在不同平台上排版或绘制不同。
 # 一律改用纯 Rust 的 `libm` crate（如 `libm::sin`、`libm::sincos`、`libm::hypot`）；整数次幂写成乘法。
-# sqrt、mul_add、四则运算由 IEEE 754 规定为正确舍入，不在此列。
+# `mul_add` 在没有 FMA 指令的目标（x86_64 基线、i686）上调用平台 C 库的 `fma`，同样改用 `libm::fma` / `libm::fmaf`。
+# sqrt、四则运算由 IEEE 754 规定为正确舍入，不在此列。
+# 内置的第三方 crate 不跑本仓 clippy，由 third_party/check_vendor.mjs 查同一批调用。
 disallowed-methods = [
     { path = "f32::sin", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
     { path = "f32::cos", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
@@ -30,6 +32,7 @@ disallowed-methods = [
     { path = "f32::hypot", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
     { path = "f32::cbrt", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
     { path = "f32::gamma", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
+    { path = "f32::mul_add", reason = "无 FMA 指令时调平台 libm 的 fma，改用 libm::fmaf（见 clippy.toml 头注释）" },
     { path = "f32::ln_gamma", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
     { path = "f64::sin", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
     { path = "f64::cos", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
@@ -58,5 +61,6 @@ disallowed-methods = [
     { path = "f64::hypot", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
     { path = "f64::cbrt", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
     { path = "f64::gamma", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
+    { path = "f64::mul_add", reason = "无 FMA 指令时调平台 libm 的 fma，改用 libm::fma（见 clippy.toml 头注释）" },
     { path = "f64::ln_gamma", reason = "平台 libm 结果不确定，改用 libm crate（见 clippy.toml 头注释）" },
 ]
