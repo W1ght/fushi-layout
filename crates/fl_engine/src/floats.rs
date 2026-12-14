@@ -15,6 +15,8 @@
 //!   （Blink `LineBreaker::HandleFloat`，见 [`LayoutContext::break_lines_around_floats`]）。
 //! - 顺序填充的分栏里，不可拆分的浮动放不下当前栏时在排版期断在它之前
 //!   （[`LayoutContext::place_float_in_flow`]），竖排的浮动见 vertical_floats.rs。
+//!   含浮动时行盒在排版期就排在栏坐标里（[`LayoutContext::align_lines_to_columns`]），
+//!   可拆分浮动续到下一栏的部分因此在那一栏的行盒旁边占据排除区。
 
 use super::shapes::ShapeExclusion;
 use super::{
@@ -764,6 +766,100 @@ fn next_line_top(boxes: &[(f64, f64)], delta: f64, boundary: f64) -> f64 {
 pub(super) struct Fragmentainer {
     pub(super) top: f64,
     pub(super) height: f64,
+    /// 排版期就把行盒排在栏坐标里（越过栏底的行移到下一栏的栏顶，见
+    /// [`LayoutContext::align_lines_to_columns`]）。只在分栏里有浮动时需要：排除区与行盒求交
+    /// 依赖绝对块向位置，长条坐标必须与栏坐标一致，浮动续到下一栏的部分才会在那一栏的
+    /// 行盒旁边占据排除区（Blink 在每个碎片容器里带着延续的 exclusion space 排版）。
+    /// 没有浮动时行盒排版与块向位置无关，事后平移即可。
+    pub(super) align_lines: bool,
+}
+
+/// 行间断点的吸引力（与 column_layout.rs 的 `line_appeal` 同一规则）：断点前本栏至少
+/// `orphans` 行、断点后至少 `widows` 行才是完美断点。
+fn line_break_perfect(before: usize, after: usize, orphans: usize, widows: usize) -> bool {
+    before >= orphans && after >= widows
+}
+
+impl LayoutContext<'_> {
+    /// 栏坐标排版（Blink 在碎片容器里排行盒）：一段行内内容的某行越过栏底时，在本段内选
+    /// 断点并把断点后的行整体下移到下一栏的栏顶。断点按碎片化一侧相同的规则选：
+    /// 越过栏底的那一行之前的断点若违反 `orphans` / `widows`，取本栏里最靠后的完美断点
+    /// （Blink `BreakAppeal` / `EarlyBreak` 在行间的效果）。
+    ///
+    /// 只处理段内的行间断点。首行就放不下（断在整个块之前）或本栏找不到完美断点时
+    /// 不移动：这类断点可能落在本段之外（前面的兄弟、整块移走），交给事后碎片化决定。
+    ///
+    /// `tops` 为各行顶边，`end_y` 为末行之后的块向位置；返回各行的下移量（单调不减）。
+    pub(super) fn align_lines_to_columns(
+        &self,
+        style: &ComputedStyle,
+        tops: &[f64],
+        end_y: f64,
+    ) -> Vec<f64> {
+        let count = tops.len();
+        let mut push = vec![0.; count];
+        let Some(frag) = self
+            .fragmentainer
+            .filter(|f| f.align_lines && f.height > 0.)
+        else {
+            return push;
+        };
+        let (orphans, widows) = (style.orphans as usize, style.widows as usize);
+        // 第 i 行（已含此前的下移）的顶边与底边（下一行顶边，末行取 end_y）。
+        let top = |push: &[f64], i: usize| tops[i] + push[i];
+        let bottom = |push: &[f64], i: usize| {
+            if i + 1 < count {
+                tops[i + 1] + push[i]
+            } else {
+                end_y + push[i]
+            }
+        };
+        let column_end = |y: f64| {
+            let k = libm::floor((y - frag.top) / frag.height + EPS).max(0.);
+            frag.top + (k + 1.) * frag.height
+        };
+        let mut first = 0;
+        let mut i = 0;
+        while i < count {
+            let end = column_end(top(&push, first));
+            if bottom(&push, i) <= end + 1e-6 {
+                i += 1;
+                continue;
+            }
+            if top(&push, i) >= end - 1e-6 {
+                // 已经整行落在后面的栏里（例如被浮动挤下）：从这一行起算新的一栏。
+                first = i;
+                continue;
+            }
+            if i == first {
+                // 本栏的首行就放不下：在栏顶时只能溢出；不在栏顶是断在整块之前，交给事后碎片化。
+                let start = end - frag.height;
+                if top(&push, i) > start + 1e-6 {
+                    return push;
+                }
+                i += 1;
+                continue;
+            }
+            // 在 (first, i] 里取最靠后的完美断点。本栏的行不从栏顶开始时，没有完美断点意味着
+            // 更好的断点可能在本段之外，不在这里决定；从栏顶开始时本栏只有本段的断点，
+            // 都不完美就在越界的那一行之前断开（放宽孤行寡行）。
+            let perfect = (first + 1..=i)
+                .rev()
+                .find(|&b| line_break_perfect(b - first, count - b, orphans, widows));
+            let b = match perfect {
+                Some(b) => b,
+                None if top(&push, first) <= end - frag.height + 1e-6 => i,
+                None => return push,
+            };
+            let delta = end - top(&push, b);
+            for p in &mut push[b..] {
+                *p += delta;
+            }
+            first = b;
+            i = b;
+        }
+        push
+    }
 }
 
 #[cfg(test)]

@@ -19,8 +19,10 @@
 //!   断开，其后照常碎片化。前导区里不发生任何断开。
 //! - **按块向尺寸拆开**：只有高度、没有内容的块，以及显式块向尺寸超出内容的块，剩余的块向
 //!   尺寸继续占用后面的碎片容器（Blink 的 consumed block size），而不是整块挪走。
-//! - **浮动**：浮动不参与块流断点，按块起点所在的碎片容器放置（`fragment_float`，
-//!   浮动内部的断开由浮动排版一侧接入）。
+//! - **浮动**：浮动不参与块流断点。浮动是平行流，从块起点所在的碎片容器起单独碎片化，
+//!   越过末端的部分续到下一个碎片容器（`fragment_float`）。含浮动的定高顺序填充分栏在排版期
+//!   已按栏坐标排行盒（floats.rs 的 `Fragmentainer::align_lines`），续接部分的排除区因此落在
+//!   下一栏的行盒旁边。
 //!
 //! 碎片化种类做成参数，原生分页（`fragment_pages`）复用同一套规则。
 use super::{
@@ -55,6 +57,8 @@ pub(super) struct Tracks {
     pub line_starts: BTreeMap<NodeId, Vec<usize>>,
     /// 接续排版：段落里必须在该逻辑缓冲区字节位置之前断行（`page_reflow`）。
     pub forced_line_starts: BTreeMap<NodeId, usize>,
+    /// 排版期按栏坐标排行盒的顺序填充分栏容器（含浮动，见 floats.rs 的 `Fragmentainer`）。
+    pub aligned: BTreeSet<NodeId>,
 }
 
 impl Tracks {
@@ -476,6 +480,8 @@ struct Columns<'p> {
     /// 碎片化上下文的书写模式。与它正交的盒不可分。
     wm: WritingMode,
     pages: Option<&'p PageChain<'p>>,
+    /// 排版期已按栏坐标排好行盒（`Tracks::aligned`）：长条上的位置就是栏内位置。
+    aligned: bool,
 }
 
 impl Columns<'_> {
@@ -807,7 +813,9 @@ impl LayoutContext<'_> {
                 continue;
             }
             let top = flow.start(r) + edge(flow.start_side());
-            let cols = Self::column_context(style, style.writing_mode, inline_size, top, height);
+            let mut cols =
+                Self::column_context(style, style.writing_mode, inline_size, top, height);
+            cols.aligned = self.tracks.aligned.contains(&id);
             // 首个子盒的 break-before 传播到多栏容器本身，在碎片化根上不再生效（§4.1）。
             let root = match self.column_blocks(id) {
                 Some(blocks) if blocks.is_empty() => Root::Lines(id),
@@ -847,6 +855,7 @@ impl LayoutContext<'_> {
             flow,
             wm,
             pages: None,
+            aligned: false,
         }
     }
 
@@ -971,6 +980,7 @@ impl LayoutContext<'_> {
             flow,
             wm,
             pages: Some(&chain),
+            aligned: false,
         };
         // 根元素按主书写模式参与碎片化（`used_writing_mode`），与 body 竖排时同样整体分页。
         let target = Root::Block(root);
@@ -1072,6 +1082,28 @@ impl LayoutContext<'_> {
         pass.segments.push((source, *pos));
     }
 
+    /// 按栏坐标排版的分栏里，整个落在当前栏之后的内容（被续到后面几栏的浮动挤下去的行或块）
+    /// 留在长条位置所在的那一栏、保持栏内位置，而不是移到下一栏的栏顶：这不是断点，
+    /// 是排除区把它推到了那里（Blink 在各栏带着延续的排除区排版）。返回是否这样跳过了。
+    fn jump(pos: &mut Offset, source: f64, cols: Columns<'_>, pass: &mut Pass) -> bool {
+        if !cols.aligned || cols.pages.is_some() {
+            return false;
+        }
+        let height = cols.end_at(pos.column) - cols.top;
+        let local = source + pos.dy;
+        if height <= EPSILON || local < cols.top + height - EPSILON {
+            return false;
+        }
+        let n = libm::floor((local - cols.top) / height + EPSILON);
+        for _ in 0..n as usize {
+            pos.column += 1;
+            pass.mark_start(pos.column, None);
+        }
+        pos.dy -= n * height;
+        pass.segments.push((source, *pos));
+        true
+    }
+
     // 混合匿名块与独立格式化上下文不拆开，避免以 DOM 顺序替代实际阅读顺序。
     // 浮动不在块流里，另由 `place_floats` 放置。
     fn column_blocks(&self, id: NodeId) -> Option<Vec<NodeId>> {
@@ -1131,9 +1163,16 @@ impl LayoutContext<'_> {
     /// 替换元素与表格。断点值也不跨过它们向上传播。
     pub(super) fn is_monolithic(&self, id: NodeId, wm: WritingMode) -> bool {
         let style = self.style(id);
+        // 浮动的 display 按 CSS Display 3 §2.7 块化：行内与行内块的浮动是块容器，可以断开。
+        let display = match style.display {
+            Display::Inline | Display::InlineBlock if style.float != FloatSide::None => {
+                Display::Block
+            }
+            d => d,
+        };
         style.columns.active()
             || self.used_writing_mode(id) != wm
-            || !matches!(style.display, Display::Block | Display::ListItem)
+            || !matches!(display, Display::Block | Display::ListItem)
             || style.grid.active
             || crate::images::is_replaced(self.dom.tag_name(id))
             || self.dom.tag_name(id) == Some("table")
@@ -1646,21 +1685,36 @@ impl LayoutContext<'_> {
         }
     }
 
-    /// 碎片化一侧给浮动排版的接口（浮动本身的断开由 swarm/floats2 实现）。
+    /// 浮动的块分片（Blink 对浮动的 block fragmentation）。浮动是平行流：从块起点所在的碎片
+    /// 容器 `at` 起，像普通块一样在内部断开（行间断点、只有高度的块按块向尺寸拆开），越过
+    /// 碎片容器末端的部分续到下一个碎片容器的块起点；不可分的浮动（替换元素等）整体放置。
     ///
-    /// - `at` 是浮动块起点所在的碎片容器及其块轴平移（`Pass::offset_at` 按源位置查得）；
-    /// - 该碎片容器的块向范围是 `[cols.top, cols.end_at(at.column)]`，可用 `Self::step`
-    ///   换到下一个碎片容器，并在 `tracks.fragments` 里登记逐段矩形。
-    ///
-    /// 缺省把浮动当作不可分盒，整体放进块起点所在的碎片容器（越过末端的部分溢出）。
+    /// 浮动不推进普通流，也不参与普通流的提前断点：它在独立的一次碎片化里排（`Pass` 只继承
+    /// 是否试排与块起点），其碎片容器用量并入外层供列平衡使用。续接部分在下一栏占据的排除区
+    /// 已在排版期按栏坐标求得（`Fragmentainer::align_lines`），这里只按同一断点移动几何。
     fn fragment_float(&mut self, id: NodeId, cols: Columns<'_>, at: Offset, pass: &mut Pass) {
         let Some(&r) = self.box_rects.get(&id) else {
             return;
         };
         let flow = cols.flow;
-        pass.note_extent(at.column, flow.start(r) + flow.size(r) + at.dy);
-        if !pass.dry {
-            self.move_column_box(id, at, cols);
+        if self.is_monolithic(id, cols.wm) {
+            pass.note_extent(at.column, flow.start(r) + flow.size(r) + at.dy);
+            if !pass.dry {
+                self.move_column_box(id, at, cols);
+            }
+            return;
+        }
+        let mut sub = Pass::new(pass.dry, false, BTreeSet::new(), pass.origin);
+        sub.segments.push((f64::NEG_INFINITY, at));
+        let mut pos = at;
+        self.fragment_block(id, cols, &mut pos, false, Appeal::Perfect, &mut sub);
+        for (column, &extent) in sub.probe.extents.iter().enumerate() {
+            if extent > 0. {
+                pass.note_extent(column, extent + pass.origin);
+            }
+        }
+        if let Some(s) = sub.probe.shortage {
+            pass.note_shortage(s);
         }
     }
 
@@ -1686,6 +1740,9 @@ impl LayoutContext<'_> {
         let style = self.style(id);
         let (orphans, widows) = (style.orphans as usize, style.widows as usize);
         let used = self.used_page(id);
+        let entry_pos = *pos;
+        // 首行被排除区推到后面的栏（`jump`）：盒仍从原处开始。
+        let mut jumped = false;
         let mut start = 0;
         let mut shifts: Vec<Offset> = Vec::with_capacity(count);
         while start < count {
@@ -1710,6 +1767,13 @@ impl LayoutContext<'_> {
             if stop < count && !early {
                 let shortage = top + lines[stop + 1].0 + pos.dy - end;
                 if stop == start {
+                    if Self::jump(pos, top + lines[start].0, cols, pass) {
+                        if start == 0 {
+                            jumped = true;
+                        }
+                        cols.claim(pos.column, used.as_deref());
+                        continue;
+                    }
                     if top + lines[start].0 + pos.dy > cols.top {
                         // 一行也放不下且不在碎片容器顶部：等于在本盒之前断开。
                         if pass.natural_break(entry, pos.column, Some(shortage)) {
@@ -1759,7 +1823,11 @@ impl LayoutContext<'_> {
             };
             self.move_inline_fragments(id, cols, &shift_at);
         }
-        shifts[0]
+        if jumped {
+            entry_pos
+        } else {
+            shifts[0]
+        }
     }
 
     /// 段落 `id` 第 `line` 个行盒之前的断点记号。首行之前的断点等于在段落之前断开，

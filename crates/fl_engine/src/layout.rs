@@ -1320,6 +1320,11 @@ impl<'a> LayoutContext<'a> {
         // 建立新块格式化上下文的盒子使用自己的浮动排除区，外层浮动不进入、内部浮动不外泄。
         let outer_space = (is_bfc_root || self.establishes_independent_fc(id))
             .then(|| std::mem::take(&mut self.exclusions));
+        // 不可在内部断开的盒（行内块、表格、替换元素等）整体参与碎片化，其内部不按栏排版。
+        let outer_fragmentainer = (self.fragmentainer.is_some()
+            && self.is_monolithic(id, WritingMode::HorizontalTb))
+        .then(|| self.fragmentainer.take())
+        .flatten();
         let result = if !is_bfc_root {
             self.layout_block_box(id, avail_x, avail_y, containing_width, false)
         } else {
@@ -1339,7 +1344,19 @@ impl<'a> LayoutContext<'a> {
         if let Some(space) = outer_space {
             self.exclusions = space;
         }
+        if outer_fragmentainer.is_some() {
+            self.fragmentainer = outer_fragmentainer;
+        }
         result
+    }
+
+    /// 子树里有没有参与排版的浮动（决定分栏是否需要在排版期按栏坐标排行盒）。
+    fn contains_float(&self, id: NodeId) -> bool {
+        self.dom.node(id).children.iter().any(|&c| {
+            matches!(self.dom.node(c).kind, NodeKind::Element { .. })
+                && self.style(c).display != Display::None
+                && (self.is_float_box(c) || self.contains_float(c))
+        })
     }
 
     fn layout_block_box(
@@ -1585,9 +1602,14 @@ impl<'a> LayoutContext<'a> {
                 let content_y = box_y + bt + pt;
                 let marker_w = self.inside_marker_width(id);
                 let saved_frag = column_height.map(|height| {
+                    let align_lines = self.contains_float(id);
+                    if align_lines {
+                        self.tracks.aligned.insert(id);
+                    }
                     self.fragmentainer.replace(floats::Fragmentainer {
                         top: content_y,
                         height,
+                        align_lines,
                     })
                 });
                 let r = self.layout_inline_children_with_marker(
@@ -2068,9 +2090,14 @@ impl<'a> LayoutContext<'a> {
         // 分栏容器交来的栏高：以临时原点为长条顶边（事后平移不改变相对位置）。
         let column_height = self.pending_column_height.take();
         let saved_fragmentainer = column_height.map(|height| {
+            let align_lines = self.contains_float(container_id);
+            if align_lines {
+                self.tracks.aligned.insert(container_id);
+            }
             self.fragmentainer.replace(floats::Fragmentainer {
                 top: temp_origin_y,
                 height,
+                align_lines,
             })
         });
         let mut strut = MarginStrut::default();
@@ -5400,6 +5427,20 @@ impl<'a> LayoutContext<'a> {
             y += ext.ascent + ext.descent;
         }
         y += annotations[lines.len()].gap_before;
+        // 栏坐标排版：越过栏底的行移到下一栏的栏顶（见 floats.rs）。
+        let tops: Vec<f64> = geoms.iter().map(|g| g.top).collect();
+        let push = self.align_lines_to_columns(container_style, &tops, y);
+        for (g, &d) in geoms.iter_mut().zip(&push) {
+            if d != 0. {
+                g.top += d;
+                g.bottom += d;
+                g.baseline += d;
+                if let Some(b) = &mut g.under_rt_baseline {
+                    *b += d;
+                }
+            }
+        }
+        y += push.last().copied().unwrap_or(0.);
         (geoms, y, annot_end)
     }
 

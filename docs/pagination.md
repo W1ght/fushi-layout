@@ -20,7 +20,8 @@
 - **推进方向**：分栏的碎片容器沿行内方向依次排列：横排向右（`direction: rtl` 时向左），竖排向下（`rtl` 时向上）。分页的页面沿页面推进方向排开：横排按 `direction`，竖排沿块流方向（`vertical-rl` 向左、`vertical-lr` 向右）。EPUB 的 `page-progression-direction` 只决定翻页顺序的呈现，不改变碎片化本身。
 - **块轴抽象**：引擎用逻辑块坐标描述碎片化（`column_layout.rs` 的 `Flow`）：横排沿 y 向下，`vertical-rl` 沿 x 向左（逻辑坐标取物理右边沿的相反数），`vertical-lr` 沿 x 向右。断点算法只看逻辑坐标，横排与竖排共用一套代码。
 - **主书写模式**（CSS Writing Modes 3 §8）：根元素为 `horizontal-tb` 而 body 为竖排时，body 的书写模式与 `direction` 传播到视口，作为页面的主书写模式：根元素按它参与分页（整体断开，不再当作正交的不可分盒只拆子盒），页面沿它的块流方向推进（`column_layout.rs::principal_writing_mode`）。
-- **浮动**：浮动不参与块级兄弟的断点，含浮动的块容器照常断开。浮动按它的块起点所在的碎片容器整体放置（`column_layout.rs::place_floats` → `fragment_float`）。浮动内部的断开由 swarm/floats2 接手：它只需替换 `fragment_float` 的实现，输入是浮动的节点与块起点所在的碎片容器（`Offset`），可以用 `Columns::end_at` / `origin` 读取碎片容器的范围并在 `Tracks::fragments` 里登记逐段矩形。
+- **浮动**：浮动不参与块级兄弟的断点，含浮动的块容器照常断开。浮动是平行流（Blink 的 parallel flow）：`column_layout.rs::place_floats` 按块起点查到所在的碎片容器，`fragment_float` 从那里起在独立的一次碎片化里像普通块一样断开（行间断点、只有高度的块按块向尺寸拆开），越过末端的部分续到下一个碎片容器的块起点；不可分的浮动（替换元素等）整体放置，放不下时排版期就断在它之前（`floats.rs::place_float_in_flow`）。浮动的 `display` 按 CSS Display 3 块化后再判断可不可分。
+- **续接部分的排除区**：Blink 在每个碎片容器里带着上一栏延续下来的排除区排版。本引擎先排在一条连续的长条上再事后分片；排除区与行盒求交依赖绝对块向位置，所以含浮动的顺序填充、定高横排分栏在排版期就把行盒排在栏坐标里（`floats.rs::align_lines_to_columns`：越过栏底的行按与碎片化一侧相同的孤行寡行规则选段内断点，移到下一栏栏顶），浮动内部的行同样如此。这样长条位置就是栏内位置，浮动续到下一栏的部分在那一栏的行盒旁边占据排除区；整个落在当前栏之后的内容（被续接的浮动挤下去的行）留在长条位置所在的那一栏（`column_layout.rs::jump`）。段内选不出断点的情形（首行放不下、本栏不从栏顶开始且没有完美断点）交给事后碎片化，这时排除区按长条位置近似。
 - **分段**：跨碎片容器的盒在每个碎片容器里各有一段。L1 目前只导出各段的并集，逐段矩形依赖 [#43](https://github.com/hajisensai/fushi-layout/issues/43)，见下文「跨页元素」。
 
 ## 断点
