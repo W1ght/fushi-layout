@@ -876,7 +876,8 @@ fn css_math_selectors_important_button_and_popup_flex_chrome() {
 }
 
 /// 审查项 3：hyphens:auto 用 Chromium 自带的 `hyph-*.hyb`（minikin 格式）断字，规则同 Blink。
-/// 词典随 Chromium 发布、不进本仓库；用 `FL_HYPHEN_DATA=<chrome>/hyphen-data cargo test -- --ignored` 运行。
+/// 这里读参考端 Chromium 的整个目录（含俄语）；用 `FL_HYPHEN_DATA=<chrome>/hyphen-data cargo test -- --ignored` 运行。
+/// 内置词典（不含俄语）的同类检查见 `src/hyphenation.rs` 的单测。
 #[test]
 #[ignore = "需要 Chromium 的 hyphen-data 目录：设置 FL_HYPHEN_DATA 后用 --ignored 运行"]
 fn hyphenation_matches_blink_with_chromium_dictionaries() {

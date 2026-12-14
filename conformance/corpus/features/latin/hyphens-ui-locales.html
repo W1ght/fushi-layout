@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/hyphens">
+<title>hyphens: auto 覆盖各 Latin 界面语言的词典与 lang 回退</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+p { width: 8.5em; hyphens: auto; margin: 0 0 6px; }
+</style>
+<!--
+  原创语料。每段一种界面语言，验证 Blink LayoutLocale::GetHyphenation 的 locale 回退：
+  en → en-us（精确匹配 "en" 改用 en-us）、en-GB → en-gb、en-AU → en-gb、de-AT → de-1996、
+  pt-BR → pt（截断子标签）、es-MX → es、fr-CA → fr。
+-->
+</head>
+<body>
+<p lang="en">Comprehensive documentation simplifies troubleshooting considerably.</p>
+<p lang="en-GB">Organisational responsibilities remain unquestionably interconnected.</p>
+<p lang="en-AU">Neighbourhood representatives acknowledged unprecedented participation.</p>
+<p lang="de-AT">Wörterbucheinträge erleichtern Übersetzungsvorschläge beträchtlich.</p>
+<p lang="fr-CA">Les bibliothécaires recommandent généralement l'anticonstitutionnalité.</p>
+<p lang="es-MX">Los desarrolladores documentaron cuidadosamente las aplicaciones.</p>
+<p lang="it">Gli amministratori aggiornano continuamente l'organizzazione interna.</p>
+<p lang="nl">Woordenboekgebruikers waarderen overzichtelijke verklaringen.</p>
+<p lang="pt-BR">Os pesquisadores registraram extraordinariamente as transformações.</p>
+</body>
+</html>

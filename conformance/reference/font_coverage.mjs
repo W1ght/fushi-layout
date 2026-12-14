@@ -363,7 +363,12 @@ export const PAGE_FONT_REPORT_JS = String.raw`(() => {
       }
     }
     if (cs.textOverflow === 'ellipsis') s += '…';
-    if ((cs.hyphens || cs.webkitHyphens) === 'auto') s += '-‐';
+    if ((cs.hyphens || cs.webkitHyphens) === 'auto') {
+      // hyphenate-character 给了字符串时断字处插入的是它（Blink ComputedStyle::HyphenString）。
+      const hc = (cs.hyphenateCharacter || cs.webkitHyphenateCharacter || 'auto').trim();
+      const q = /^["'](.*)["']$/.exec(hc);
+      s += q ? unescapeCss(q[1]) : '-‐';
+    }
     return s;
   };
   const contentText = (cs, el, label) => {

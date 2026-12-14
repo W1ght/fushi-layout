@@ -214,8 +214,8 @@ fn layout(
     let styles =
         style_engine.compute_tree_with_viewport(&dom, opts.viewport_width, opts.viewport_height);
     let hyphenation = match &opts.hyphen_data_dir {
-        Some(dir) => HyphenationRegistry::from_dir(dir)?,
-        None => HyphenationRegistry::empty(),
+        Some(dir) => HyphenationRegistry::builtin_with_dir(dir)?,
+        None => HyphenationRegistry::builtin(),
     };
     let cfg = LayoutConfig {
         case_id: opts.case_id.clone(),

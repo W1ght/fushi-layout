@@ -10,7 +10,7 @@
 //!
 //! `--matrix-injection` 必须与生成参考答案的提取器一致：main 的 `extract.mjs`（#22 合入后）用 `layer`（默认），
 //! #22 之前 main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
-//! 目录（`hyph-<locale>.hyb`），不给则不做 `hyphens: auto` 自动断字。`--glyph-metrics` 选择字形前进宽度
+//! 目录（`hyph-<locale>.hyb`），同名覆盖内置词典；不给则只用内置词典（见 data/hyphenation）。`--glyph-metrics` 选择字形前进宽度
 //! 模拟的 Chromium 字体后端（见 `glyph_metrics`），按生成参考答案的平台选：Linux / Android Chrome 为
 //! `freetype`，Windows Chrome 为 `directwrite`。默认取环境变量 `FL_GLYPH_METRICS`，未设置时固定为
 //! `freetype`，与引擎的编译平台无关。

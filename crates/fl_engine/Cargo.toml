@@ -14,6 +14,9 @@ path = "src/main.rs"
 
 [features]
 windows-skia = ["dep:skia-safe"]
+# 把 LGPL-2.1 的俄语断字词典（data/hyphenation-ru）编进二进制。默认关闭：开启后分发者需履行
+# LGPL-2.1 对该数据文件的义务；不开启时可在运行时用 --hyphen-data 提供同一文件。
+hyphenation-lgpl = []
 
 # 独立可选的 Windows 对照后端。禁止找不到预编译库时隐式编译整个 Skia。
 [target.'cfg(windows)'.dependencies]
