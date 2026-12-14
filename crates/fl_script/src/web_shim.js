@@ -2759,7 +2759,8 @@ function installWebApis(api) {
   }
 
   // ---- click 的激活行为（HTML §6.6.1 / DOM §2.9 的 legacy-pre-activation）----
-  // on* 事件处理器（内容属性与 IDL 属性）由 dom_shim.js 的「事件处理器」一节实现，这里不重复。
+  // 全仓唯一的激活实现：复选框 / 单选框、<summary>、<label>、<a href> 都在这里。on* 事件处理器
+  // （内容属性与 IDL 属性）由 dom_shim.js 的「事件处理器」一节实现，这里不重复。
   function inputType(el) {
     const t = native.getAttr(thisId(el), 'type');
     return t === null ? 'text' : asciiLower(t);
@@ -2886,6 +2887,10 @@ function installWebApis(api) {
       if (state.kind === 'radio' && state.wasChecked) return;
       fireSimple(el, 'input', Event, true);
       fireSimple(el, 'change', Event, true);
+    } else if (state.kind === 'anchor') {
+      // <a href> 的激活行为：由 Rust 判断协议（大小写不敏感、去首尾空白），且只在宿主驱动的
+      // 用户点击期间产生宿主动作；脚本自行 dispatch 的点击不会。
+      native.activateAnchor(thisId(el));
     } else if (state.kind === 'summary') {
       const details = parentElementOf(el);
       if (details !== null) setOpen(thisId(details), !native.hasAttr(thisId(details), 'open'));

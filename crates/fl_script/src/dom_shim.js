@@ -480,14 +480,6 @@ function installDom(global, native, options) {
     native.reportError(text);
   }
 
-  // `<a href>` 的默认动作：由 Rust 沿祖先找 `<a>` 并判断协议（大小写不敏感、去首尾空白），
-  // 且只在宿主驱动的用户点击期间生效；脚本自行 dispatch 的点击不会产生宿主动作。
-  function maybeDispatchAnchorProtocol(target, event) {
-    if (event.type !== 'click' || event.defaultPrevented) return;
-    const id = weakMapGet(wrapperIds, target);
-    if (id !== undefined) native.activateAnchor(id);
-  }
-
   class EventTarget {
     addEventListener(type, fn, options) {
       if (!fn) return;
@@ -555,7 +547,6 @@ function installDom(global, native, options) {
       event._dispatching = false;
       event._path = null;
       if (webHooks !== null) webHooks.postActivation(activation, event);
-      maybeDispatchAnchorProtocol(this, event);
       return !event.defaultPrevented;
     }
   }
