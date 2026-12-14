@@ -5,6 +5,8 @@
 #   bash crates/fl_engine/scripts/android_determinism.sh <fl-engine> <script_tests 测试程序> <主机 fl-conformance> <输出目录>
 #
 # 设备上的 /data/local/tmp/fl 是仓库根的镜像：只放引擎、用例与锁定字体。输出目录必须在仓库根下（相对路径）。
+# 词典脚本用例只认编译期仓库根（CARGO_MANIFEST_DIR）下的语料，所以引擎要在主机的同一绝对路径
+# /data/local/tmp/fl 下构建，并在那里运行本脚本（CI 的 determinism-android job）。
 set -euo pipefail
 
 engine=$1
@@ -12,6 +14,11 @@ tests=$2
 differ=$3
 out=$4
 dev=/data/local/tmp/fl
+
+if [ "$(pwd -P)" != "$dev" ]; then
+  echo "请在与设备镜像相同的路径 $dev 下运行（当前 $(pwd -P)）" >&2
+  exit 2
+fi
 
 case "$out" in
   /*|*..*) echo "输出目录必须是仓库根下的相对路径：$out" >&2; exit 2 ;;
