@@ -1,6 +1,6 @@
 # 架构（草案）
 
-当前实现由四个 crate 组成。fl_engine 负责解析与排版，fl_tree 定义对照格式，fl_conformance 负责矩阵、差异与覆盖，fl_script 在单独的 QuickJS 运行时处理离线词典脚本。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
+当前实现由五个 crate 组成。fl_engine 负责解析与排版，fl_tree 定义对照格式，fl_conformance 负责矩阵、差异与覆盖，fl_script 在单独的 QuickJS 运行时处理离线词典脚本，fl_blur 是从 Skia 移植的模糊核（no_std，图像模糊与蒙版模糊两套，内置 resvg 的 SVG 滤镜也经补丁使用它）。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
 
 ## 边界
 

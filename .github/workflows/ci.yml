@@ -72,6 +72,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # fl_blur（模糊核）承诺 no_std：只依赖 core / alloc / libm。在无 std 的目标上单独编一次，防止误引 std。
+      - name: fl_blur 的 no_std 构建
+        run: |
+          rustup target add thumbv7em-none-eabihf
+          cargo build --locked -p fl_blur --target thumbv7em-none-eabihf
       # 内置第三方 crate：与 crates.io 原包的差异只能是登记的补丁，编译源码里不得出现平台 libm 与架构相关调用
       # （third_party/vendor.json、各目录 PATCHES.md；docs/conformance.md「跨平台确定性」）；Cargo.lock 里的
       # 外部 crate 必须在 third_party/dependency_audit.json 审计登记，平台条件只允许 platform_allow.json 里的条目。

@@ -32,7 +32,7 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 `push_shadow` 用于 `text-shadow`。引擎为每个带投影的字形段和装饰线各开一个图层，与 Blink 逐个文字片段开滤镜层的做法相同。出栈时按 Skia 投影滤镜图合成：
 
-1. 取图层的 A 通道，以 σ = `blur` / 2 × `dpr` 做高斯模糊。σ 的换算即 Blink `BlurRadiusToStdDev`。模糊核按 SkBlurEngine 的 CPU 实现：窗口 `floor(σ·3·√(2π)/4 + 0.5)`，小于 255 时用三次盒式合成的 GaussPass，否则用两次盒式的 TentPass。先横向后纵向，中间结果量化为 8 位，窗口为 1 时不模糊。
+1. 取图层的 A 通道，以 σ = `blur` / 2 × `dpr` 做高斯模糊。σ 的换算即 Blink `BlurRadiusToStdDev`。模糊核按 SkBlurEngine 的 CPU 实现（`crates/fl_blur` 的 `image` 模块）：窗口按 f32 计算 `floor(σ·3·√(2π)/4 + 0.5)`，小于 255 时用三次盒式合成的 ThreeBoxApproxPass，否则用两次盒式的 TentPass；Chromium 定义了 `SK_AVOID_SLOW_RASTER_PIPELINE_BLURS`，σ < 2 也不走浮点高斯核。先横向后纵向，中间结果量化为 8 位，窗口为 1 时不模糊。`box-shadow` 不走这里，而是 `fl_blur::mask` 的 SkMaskBlurFilter / SkBlurMask::BlurRect（阈值与取整都不同）。
 2. 用投影色做 SrcIn 着色，即预乘颜色乘以覆盖率。
 3. 平移 `offset` × `dpr` 设备像素。整数部分直接移位，小数部分按双线性重采样。
 4. 从列表末尾开始依次 source-over 合成各投影，所以第一个投影在最上层。最后覆盖图层本身。

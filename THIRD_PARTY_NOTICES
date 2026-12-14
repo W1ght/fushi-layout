@@ -919,7 +919,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
         第三方许可再核对一次。
 
 ==============================================================================
-4. 内置代码中的额外声明（third_party/rquickjs-sys）
+4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、third_party/resvg）
 ==============================================================================
 
 --- QuickJS-ng（third_party/rquickjs-sys/quickjs/，编译进 rquickjs-sys）
@@ -951,6 +951,17 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
       Modified by Naohiko Shimizu/Tokai University, Japan 1997/08/25, for performance improvement on pipelined processors.
     许可证全文：[T32]（glibc s_tanh.c / s_expm1.c 头部的 fdlibm 原声明）
+
+--- Skia 模糊核与颜色空间转换移植（Skia chrome/m158 提交 70d936b61657a20bd03fe696c77e463d37eedb7d：crates/fl_blur 移植 src/core/SkBlurEngine.cpp、SkMaskBlurFilter.cpp、SkGaussFilter.cpp、SkBlurMask.cpp；third_party/resvg/src/filter/skia_color.rs 移植 src/opts/SkRasterPipeline_opts.h 与 modules/skcms/skcms.cc）
+    许可：BSD-3-Clause
+    版权：
+      Copyright (c) 2011 Google Inc. All rights reserved.
+      Copyright 2006 The Android Open Source Project
+      Copyright 2017 Google LLC
+      Copyright 2018 Google Inc.
+      Copyright 2018 Google LLC
+      Copyright 2024 Google LLC
+    许可证全文：[T22]（全文取自 crates/fl_blur/LICENSE-SKIA（Skia 上游 LICENSE 原文））
 
 ==============================================================================
 5. 编入二进制的数据文件（crates/fl_engine/data/*，按各目录 LICENSE）
@@ -2618,7 +2629,7 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 option.
 
 [T22] BSD-3-Clause
-适用于：tiny-skia-path 0.11.4、tiny-skia 0.11.4
+适用于：tiny-skia-path 0.11.4、tiny-skia 0.11.4、Skia（fl_blur 与 resvg 补丁 P4 的移植代码）
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
 <版权行：见引用本文本的各条目>
