@@ -2372,3 +2372,135 @@ fn vertical_lr_block_flow_margins_max_inline_size_and_orthogonal_children() {
     );
     assert_eq!(flex_vlr.rect.width, 300.0, "flex 列容器交叉轴拉伸至 300px");
 }
+
+/// #60 补验证：`!important` 的 8 种层叠组合（CSS Cascade 5 §6.1 / §6.4）在 `cargo test` 下直接锁住，
+/// 不依赖参考端产物。回归语料 `cascade-important.html` 里每个方块的正确宽度都写在注释里
+/// （101、103 … 115px，content box），把 `!important` 当普通声明时会变成右侧的「错误值」。
+#[test]
+fn important_cascade_corpus_follows_cascade5_order() {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let html = std::fs::read_to_string(corpus.join("cascade-important.html"))
+        .expect("读取 cascade-important.html");
+    let dump = render_html(
+        &html,
+        &corpus,
+        &unit_opts("fl_engine-regression/cascade-important.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    for (i, label) in [
+        "k1 具名层 important：先声明的层胜出",
+        "k2 分层 important 胜过未分层 important",
+        "k3 较晚的层 important 也胜过未分层 important",
+        "k4 低特异度 important 胜过高特异度普通声明",
+        "k5 作者 important 胜过 style 属性普通声明",
+        "k6 同块内先写的 important 胜过后写的普通声明",
+        "k7 style 属性 important 胜过作者各层 important",
+        "k8 自定义属性的 important 胜过后写的普通声明",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let content = 101.0 + 2.0 * i as f64;
+        // `.k` 有 1px 边框，rect 是 border box。
+        assert_eq!(
+            node(&dump, &format!("1/{i}")).rect.width,
+            content + 2.0,
+            "{label}"
+        );
+    }
+    // k8 的字体族 important（值含非 ASCII 族名）胜过 style 属性与高特异度普通声明：
+    // 用锁定的 Ahem（1em 方块），10px 下 "A" 前进量正好 10px；回退到普通拉丁字体则不是。
+    let k8 = node(&dump, "1/7");
+    let first = &k8.texts[0].clusters[0];
+    assert_eq!(first.text, "A");
+    assert_eq!(first.rects[0].width, 10.0, "k8 字体族 important 未生效");
+}
+
+/// #60 补验证：`<button>` 的 UA 样式把 letter-spacing / word-spacing / text-transform 重置为初始值
+/// （HTML §15.5.4 的 button 呈现规则），作者写 `inherit` 或具体值时胜过 UA 重置；普通块照常继承。
+#[test]
+fn button_ua_resets_inherited_text_spacing_and_transform() {
+    let dom = DomTree::parse(
+        r#"<!DOCTYPE html><html><head><style>
+        .host { letter-spacing: 3px; word-spacing: 10px; text-transform: uppercase; }
+        .inh { letter-spacing: inherit; word-spacing: inherit; text-transform: inherit; }
+        .custom { letter-spacing: 2px; word-spacing: 6px; text-transform: capitalize; }
+        </style></head><body><div class="host">
+        <p id="p">x</p>
+        <button id="reset">x</button>
+        <button id="inh" class="inh">x</button>
+        <button id="custom" class="custom">x</button>
+        </div></body></html>"#,
+    );
+    let mut fonts = fl_engine::fonts::FontRegistry::new();
+    let engine =
+        fl_engine::style::load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+    let styles = engine.compute_tree_with_viewport(&dom, 360.0, 640.0);
+    for (id, expected) in [
+        ("p", (3.0, 10.0, TextTransform::Uppercase)),
+        ("reset", (0.0, 0.0, TextTransform::None)),
+        ("inh", (3.0, 10.0, TextTransform::Uppercase)),
+        ("custom", (2.0, 6.0, TextTransform::Capitalize)),
+    ] {
+        let el = dom
+            .nodes
+            .iter()
+            .find(|n| dom.attr(n.id, "id") == Some(id))
+            .unwrap_or_else(|| panic!("缺元素 #{id}"));
+        let s = &styles[&el.id];
+        assert_eq!(
+            (s.letter_spacing, s.word_spacing, s.text_transform),
+            expected,
+            "#{id}"
+        );
+    }
+}
+
+/// #60 补验证：CSS Transforms 1 的百分比 translate 相对 border box（§6 transform-box 默认
+/// border-box），`scale()` 默认围绕 50% 50% 的 transform-origin，链式变换从右往左作用于点，
+/// 嵌套变换逐层复合。rect 与参考端 getBoundingClientRect 一致，是变换后 border box 的包围盒。
+/// 全部用空块，结果与字体无关，期望值按规范手算。
+#[test]
+fn percent_translate_scale_and_transform_origin() {
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; }
+        .pct { width: 80px; height: 20px; padding: 5px 10px; border: 5px solid; transform: translate(50%, -25%); }
+        .calc { width: 100px; height: 30px; border: 2px solid; transform: translateX(calc(25% + 4px)) translateY(-50%); }
+        .center { width: 100px; height: 40px; padding: 4px; border: 2px solid; transform: scale(1.5); }
+        .aniso { width: 80px; height: 20px; transform-origin: 0 0; transform: scale(0.5, 2); }
+        .ts { width: 60px; height: 20px; transform-origin: left top; transform: translate(20px, 0) scale(2); }
+        .st { width: 60px; height: 20px; transform-origin: left top; transform: scale(2) translate(20px, 0); }
+        .outer { width: 120px; height: 30px; transform-origin: top left; transform: scale(1.5); }
+        .inner { width: 40px; height: 20px; transform: translate(50%, 0); }
+        </style></head><body>
+        <div class="pct"></div>
+        <div class="calc"></div>
+        <div class="center"></div>
+        <div class="aniso"></div>
+        <div class="ts"></div>
+        <div class="st"></div>
+        <div class="outer"><div class="inner"></div></div>
+        </body></html>"#,
+    );
+    let rect = |path: &str| {
+        let r = &node(&dump, path).rect;
+        (r.x, r.y, r.width, r.height)
+    };
+    // 变换不影响流内位置：各块的布局 y 依次为 0、40、74、126、146、166、186。
+    // border box 110×40，translate(50%, -25%) = (+55, -10)。
+    assert_eq!(rect("1/0"), (55.0, -10.0, 110.0, 40.0));
+    // border box 104×34：translateX(26 + 4)、translateY(-17)。
+    assert_eq!(rect("1/1"), (30.0, 23.0, 104.0, 34.0));
+    // border box 112×52 绕中心 (56, 100) 放大 1.5 倍 → 168×78。
+    assert_eq!(rect("1/2"), (-28.0, 61.0, 168.0, 78.0));
+    // 原点 0 0 的非等比缩放。
+    assert_eq!(rect("1/3"), (0.0, 126.0, 40.0, 40.0));
+    // 先 translate 后 scale：x' = 2x + 20；先 scale 后 translate：x' = 2(x + 20)。
+    assert_eq!(rect("1/4"), (20.0, 146.0, 120.0, 40.0));
+    assert_eq!(rect("1/5"), (40.0, 166.0, 120.0, 40.0));
+    // 外层左上原点放大 1.5；内层先 translate(50%) = +20，再被外层放大到 +30、60×30。
+    assert_eq!(rect("1/6"), (0.0, 186.0, 180.0, 45.0));
+    assert_eq!(rect("1/6/0"), (30.0, 186.0, 60.0, 30.0));
+}
