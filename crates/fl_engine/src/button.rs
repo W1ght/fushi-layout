@@ -134,17 +134,6 @@ impl Button {
         }
         self.edge_colors(style).map(crate::frame::BorderEdge::solid)
     }
-    /// UA 影子树里的按钮（file 的 `::-webkit-file-upload-button`）与 color 输入的方形按钮外观：
-    /// 作者样式无法接手，原生主题照常绘制。
-    pub(super) fn ua(dark: bool, disabled: bool) -> Self {
-        Self {
-            dark,
-            disabled,
-            native: true,
-            outset: true,
-            focus: false,
-        }
-    }
     pub(crate) fn native(self) -> bool {
         self.native
     }

@@ -209,6 +209,22 @@ fn file_input_width_and_status_text() {
     assert_eq!(rects(&root, "input")[0].width, 340.);
 }
 
+/// 作者样式经 `::file-selector-button` 与旧名 `::-webkit-file-upload-button` 命中上传按钮，
+/// 按钮的内边距、边框与字号进入 `FileUploadControlIntrinsicInlineSize`；按钮的 margin 不参与
+/// （间距固定 4px）。CfT 158 实测（同一 Ahem 10px 写法）：420 / 418 / 490，高 16 / 14 / 36。
+#[test]
+fn file_selector_button_pseudo_element_takes_author_styles() {
+    let (root, _) = render(
+        "#b::file-selector-button{font-family:A;padding:0 80px;border:3px solid red;background:yellow}
+         #c::-webkit-file-upload-button{font-family:A;padding:0 80px}
+         #d::file-selector-button{font-family:A;font-size:30px;margin-inline-end:10px}",
+        r#"<div><input type=file id=b></div><div><input type=file id=c></div><div><input type=file id=d></div>"#,
+    );
+    let r = rects(&root, "input");
+    assert_eq!([r[0].width, r[1].width, r[2].width], [420., 418., 490.]);
+    assert_eq!([r[0].height, r[1].height, r[2].height], [16., 14., 36.]);
+}
+
 #[test]
 fn number_input_with_finite_range_reserves_spin_button() {
     let (root, _) = render(

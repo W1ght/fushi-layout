@@ -31,6 +31,7 @@ pub(crate) mod temporal;
 mod widgets;
 
 pub(super) use listbox::item_declarations as listbox_item_declarations;
+pub(super) use widgets::file_button_declarations;
 
 /// 控件种类。图片输入（`type=image`）按替换元素另行处理，不在这里建模。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -886,7 +887,7 @@ pub(super) fn expand(tree: &mut DomTree, computed: &mut Styles, source: &Styles)
         match control.kind {
             Kind::Temporal(t) => temporal::build(tree, computed, id, style, control, t),
             Kind::Color => widgets::color(tree, computed, id, style),
-            Kind::File => widgets::file(tree, computed, id, style, control),
+            Kind::File => widgets::file(tree, computed, id, style),
             _ => {
                 if let Some((text, placeholder)) = text {
                     // number 的内部编辑区位于装饰容器的视口里，调节按钮排在其后。

@@ -10,7 +10,7 @@
 //! - 日期 / 时间输入的日历与时钟图标（`::-webkit-calendar-picker-indicator` 的背景图）。
 use super::super::{apply_declaration, ComputedStyle, DomTree, NodeId};
 use super::temporal::Type;
-use super::{button, push_element, push_text, text_width, Control, Kind, Region, Styles};
+use super::{push_element, push_text, text_width, Control, Kind, Region, Styles};
 use crate::css_math::LengthContext;
 use crate::fonts::FontRegistry;
 use crate::fragments::Rect;
@@ -103,8 +103,13 @@ fn file_button_label(dom: &DomTree, id: NodeId) -> &'static str {
 /// 未选文件时的状态文字（`IDS_FORM_FILE_NO_FILE_LABEL`，en）。静态页面没有已选文件。
 const NO_FILE_LABEL: &str = "No file chosen";
 
-/// 上传按钮的 UA 声明（html.css 中 `input[type=button]` 一组与 `::-webkit-file-upload-button`）。
-fn file_button_style(host: &ComputedStyle, dark: bool, disabled: bool) -> ComputedStyle {
+/// 上传按钮的 UA 声明（html.css 中 `input[type=button]` 一组与 `::-webkit-file-upload-button`
+/// 的 `margin: 0; font-size: inherit`）。级联时以 UA 来源注入，作者的 `::file-selector-button` /
+/// `::-webkit-file-upload-button` 规则可以覆盖。
+pub(in crate::style) fn file_button_declarations(
+    dark: bool,
+    disabled: bool,
+) -> Vec<(&'static str, &'static str)> {
     let (color, background, border) = match (dark, disabled) {
         (false, false) => ("#000000", "#efefef", "#767676"),
         (true, false) => ("#ffffff", "#6b6b6b", "#6b6b6b"),
@@ -119,45 +124,42 @@ fn file_button_style(host: &ComputedStyle, dark: bool, disabled: bool) -> Comput
             "rgba(195, 195, 195, 0.3)",
         ),
     };
-    let mut s = synth(
-        host,
-        &[
-            ("display", "inline-block"),
-            ("box-sizing", "border-box"),
-            ("padding", "1px 6px"),
-            ("border-width", "2px"),
-            ("border-style", "outset"),
-            ("border-color", border),
-            ("background-color", background),
-            ("color", color),
-            ("text-align", "center"),
-            ("text-indent", "0"),
-            ("letter-spacing", "normal"),
-            ("word-spacing", "normal"),
-            ("text-transform", "none"),
-            ("white-space", "nowrap"),
-            ("margin", "0"),
-            ("margin-inline-end", "4px"),
-        ],
-    );
-    s.button = Some(button::Button::ua(dark, disabled));
-    s
+    vec![
+        ("display", "inline-block"),
+        ("box-sizing", "border-box"),
+        ("padding", "1px 6px"),
+        ("border-width", "2px"),
+        ("border-style", "outset"),
+        ("border-color", border),
+        ("background-color", background),
+        ("color", color),
+        ("text-align", "center"),
+        ("text-indent", "0"),
+        ("letter-spacing", "normal"),
+        ("word-spacing", "normal"),
+        ("text-transform", "none"),
+        ("white-space", "nowrap"),
+        ("margin", "0"),
+        ("margin-inline-end", "4px"),
+    ]
+}
+
+/// 级联得到的上传按钮样式（`::file-selector-button`，见 style.rs compute_node）。
+fn file_button_style(host: &ComputedStyle) -> Option<&ComputedStyle> {
+    host.generated
+        .iter()
+        .find(|(kind, _, _)| *kind == super::super::Pseudo::FileSelectorButton)
+        .map(|(_, _, style)| style)
 }
 
 /// file 输入的影子：上传按钮与状态文字。
-pub(super) fn file(
-    tree: &mut DomTree,
-    computed: &mut Styles,
-    id: NodeId,
-    host: &ComputedStyle,
-    control: Control,
-) {
+pub(super) fn file(tree: &mut DomTree, computed: &mut Styles, id: NodeId, host: &ComputedStyle) {
     let label = file_button_label(tree, id);
+    let Some(button_style) = file_button_style(host) else {
+        return;
+    };
     let button = push_element(tree, id, "::-webkit-file-upload-button");
-    computed.insert(
-        button,
-        file_button_style(host, control.dark, control.disabled),
-    );
+    computed.insert(button, button_style.clone());
     push_text(tree, button, label.to_owned());
     let status = push_element(tree, id, "span");
     computed.insert(status, ComputedStyle::inherit_from(host));
@@ -165,7 +167,8 @@ pub(super) fn file(
 }
 
 /// `FileUploadControlIntrinsicInlineSize`：取 34 个「0」的宽度与「状态文字 + 按钮 max-content +
-/// 4px 间距」的较大者，向上取整。按钮 max-content 为标签文字宽加左右内边距 6px 与边框 2px。
+/// 4px 间距（`kAfterButtonSpacing`，与按钮的 margin 无关）」的较大者，向上取整。按钮 max-content
+/// 按级联后的按钮样式算：标签文字宽加行内向内边距与边框（作者可经 `::file-selector-button` 改写）。
 pub(super) fn file_width(
     dom: &DomTree,
     id: NodeId,
@@ -173,9 +176,13 @@ pub(super) fn file_width(
     fonts: &FontRegistry,
 ) -> f64 {
     let min_default = 34. * text_width(fonts, style, "0") as f32;
-    let button =
-        crate::text::ceil_layout_unit(text_width(fonts, style, file_button_label(dom, id)))
-            + 2. * (6. + 2.);
+    let button = file_button_style(style).map_or(0., |b| {
+        crate::text::ceil_layout_unit(text_width(fonts, b, file_button_label(dom, id)))
+            + b.padding[1]
+            + b.padding[3]
+            + b.border_width[1]
+            + b.border_width[3]
+    });
     let label = text_width(fonts, style, NO_FILE_LABEL) as f32 + (button + 4.) as f32;
     f64::from(min_default.max(label).ceil())
 }

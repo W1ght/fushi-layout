@@ -9,6 +9,10 @@ pub(super) enum Pseudo {
     Before,
     After,
     Marker,
+    /// file 输入 UA 影子里的上传按钮（CSS Pseudo 4 `::file-selector-button`；Blink 的
+    /// `kPseudoIdFileSelectorButton`，影子元素的 pseudo id 为 `-webkit-file-upload-button`，
+    /// 两个名字匹配同一个元素）。不生成内容，样式由 forms 影子展开使用。
+    FileSelectorButton,
 }
 
 impl Pseudo {
@@ -19,6 +23,8 @@ impl Pseudo {
             ("::after", Self::After),
             (":before", Self::Before),
             (":after", Self::After),
+            ("::file-selector-button", Self::FileSelectorButton),
+            ("::-webkit-file-upload-button", Self::FileSelectorButton),
         ] {
             let Some(at) = selector.len().checked_sub(suffix.len()) else {
                 continue;
@@ -423,7 +429,7 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
     let pseudos = styles.values().any(|s| {
         s.generated
             .iter()
-            .any(|(kind, _, _)| *kind != Pseudo::Marker)
+            .any(|(kind, _, _)| matches!(kind, Pseudo::Before | Pseudo::After))
     });
     if !pseudos && !super::forms::needs_shadow(styles) {
         return None;
@@ -432,7 +438,13 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
     let mut computed = styles.clone();
     for (&id, style) in styles {
         for (pseudo, text, child_style) in &style.generated {
-            if *pseudo == Pseudo::Marker || child_style.display == Display::None {
+            // ::marker 在排版时解析；::file-selector-button 由表单影子展开（forms::expand）使用。
+            let tag = match pseudo {
+                Pseudo::Before => "::before",
+                Pseudo::After => "::after",
+                Pseudo::Marker | Pseudo::FileSelectorButton => continue,
+            };
+            if child_style.display == Display::None {
                 continue;
             }
             let elem = tree.nodes.len();
@@ -441,19 +453,15 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
                 parent: Some(id),
                 children: Vec::new(),
                 kind: NodeKind::Element {
-                    tag: match pseudo {
-                        Pseudo::Marker => "::marker",
-                        Pseudo::Before => "::before",
-                        Pseudo::After => "::after",
-                    }
-                    .into(),
+                    tag: tag.into(),
                     attrs: BTreeMap::new(),
                 },
             });
             let children = &mut tree.nodes[id].children;
-            match pseudo {
-                Pseudo::Before | Pseudo::Marker => children.insert(0, elem),
-                Pseudo::After => children.push(elem),
+            if *pseudo == Pseudo::Before {
+                children.insert(0, elem);
+            } else {
+                children.push(elem);
             }
             computed.insert(elem, child_style.clone());
             for piece in text.pieces() {

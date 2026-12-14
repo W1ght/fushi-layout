@@ -1772,9 +1772,25 @@ impl StyleEngine {
                 decl_stream.sort_by_key(|&(key, _, _)| key);
             }
         }
-        if pseudo.is_none()
-            && (dom.tag_name(id) == Some("button")
-                || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)))
+        // file 输入的上传按钮是 UA 影子里的 `<input type=button>`：先注入它的 UA 声明
+        // （html.css 的 input[type=button] 一组与 `::-webkit-file-upload-button`），再和按钮一样
+        // 按作者声明决定原生主题是否让位。作者规则经 `::file-selector-button` /
+        // `::-webkit-file-upload-button` 命中（rule.pseudo 与本次级联的 pseudo 相同）。
+        let file_button = pseudo == Some(Pseudo::FileSelectorButton);
+        if file_button {
+            let disabled = button::disabled(dom, id);
+            for (i, (key, value)) in forms::file_button_declarations(style.dark_scheme, disabled)
+                .into_iter()
+                .enumerate()
+            {
+                decl_stream.push(((0, UNLAYERED, (0, 1, 1), usize::MAX - 1, i), key, value));
+            }
+            decl_stream.sort_by_key(|&(key, _, _)| key);
+        }
+        if file_button
+            || pseudo.is_none()
+                && (dom.tag_name(id) == Some("button")
+                    || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)))
         {
             // color 输入是 kSquareButton 外观：与按钮共用 NativeThemeBase::PaintButton 与 ButtonFace 配色。
             button::Button::init(
@@ -1988,6 +2004,21 @@ impl StyleEngine {
                     }
                 }
             }
+            if style.display != Display::None && forms::Kind::of(dom, id) == Some(forms::Kind::File)
+            {
+                if let Some((text, computed)) = self.compute_node(
+                    tree,
+                    id,
+                    &style,
+                    cur_root_fs,
+                    out,
+                    Some(Pseudo::FileSelectorButton),
+                ) {
+                    style
+                        .generated
+                        .push((Pseudo::FileSelectorButton, text, computed));
+                }
+            }
         }
         // 实际字号与计算值分离，不能把校正后的尺寸再应用给后代或 em。
         if style.font_size_adjust.is_some() {
@@ -2000,6 +2031,10 @@ impl StyleEngine {
         }
         if style.legacy_break_word {
             style.overflow_wrap = OverflowWrap::Anywhere;
+        }
+        if pseudo == Some(Pseudo::FileSelectorButton) {
+            // 影子按钮没有生成内容，文字由 forms 影子展开写入。
+            return Some((generated::Text::default(), style));
         }
         if pseudo.is_some() {
             let value = decl_stream
