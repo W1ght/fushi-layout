@@ -1231,7 +1231,7 @@ impl LayoutContext<'_> {
         kept: &[(f64, f64)],
         forced: Option<(f64, f64)>,
         vertical: bool,
-    ) -> Option<((NodeId, usize, usize), (f64, f64))> {
+    ) -> Option<TruncatedCopy> {
         let eps = ellipsis_eps();
         let center = |r: &Rect| {
             if vertical {
@@ -1457,6 +1457,9 @@ impl LayoutContext<'_> {
         self.overflow.skipped.contains(&id)
     }
 }
+
+/// 截断副本：省略号的归属（文本节点、字素簇、矩形下标）与副本在行内轴上的范围。
+type TruncatedCopy = ((NodeId, usize, usize), (f64, f64));
 
 #[cfg(test)]
 mod tests {
