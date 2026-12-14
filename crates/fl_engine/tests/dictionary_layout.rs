@@ -181,3 +181,67 @@ fn folded_spaces_at_wrap_follow_the_next_fragment_in_the_same_node() {
         assert_eq!((c.rects[0].x, c.rects[0].width), (32., 0.));
     }
 }
+
+/// 按行收集节点子树内的字素簇文本（以簇矩形的 y 区分行，行序按 y 升序）。
+fn line_texts(node: &BoxNode) -> Vec<String> {
+    fn walk(node: &BoxNode, out: &mut Vec<(f64, f64, String)>) {
+        for run in &node.texts {
+            for cluster in &run.clusters {
+                if let Some(rect) = cluster.rects.first() {
+                    out.push((rect.y, rect.x, cluster.text.clone()));
+                }
+            }
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    let mut clusters = Vec::new();
+    walk(node, &mut clusters);
+    clusters.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut lines: Vec<(f64, String)> = Vec::new();
+    for (y, _, text) in clusters {
+        match lines.last_mut() {
+            Some((last, line)) if *last == y => line.push_str(&text),
+            _ => lines.push((y, text)),
+        }
+    }
+    lines.into_iter().map(|(_, line)| line).collect()
+}
+
+/// 行首重切老挝文词典段之后，`white-space: nowrap` 的行内段仍不可断。
+#[test]
+fn lao_line_start_resegmentation_keeps_nowrap_spans_whole() {
+    let tail = "ຄັ້ງດາລາຮຸ້ນກດູຊັງຮຕູ";
+    let body = render(
+        "div{width:0}",
+        &format!(r#"<div>ດັ່ງນັ້ນການ<span style="white-space:nowrap">{tail}</span></div>"#),
+    );
+    let lines = line_texts(&body.children[0]);
+    assert_eq!(lines.last().map(String::as_str), Some(tail), "{lines:?}");
+}
+
+/// 行内元素的 word-break 与容器不同时，行首重切后各元素仍按自己的取值断行：
+/// 结果与把同一取值直接设在容器上一致（两个方向都要成立）。
+#[test]
+fn lao_line_start_resegmentation_follows_inline_word_break() {
+    let text = "ດັ່ງນັ້ນການຕັດແຖວຄັ້ງດາລາຮຸ້ນກດູຊັງຮຕູ";
+    for (outer, inner) in [("normal", "break-all"), ("break-all", "normal")] {
+        let nested = render(
+            "div{width:0}",
+            &format!(
+                r#"<div style="word-break:{outer}"><span style="word-break:{inner}">{text}</span></div>"#
+            ),
+        );
+        let direct = render(
+            "div{width:0}",
+            &format!(r#"<div style="word-break:{inner}">{text}</div>"#),
+        );
+        let (nested, direct) = (
+            line_texts(&nested.children[0]),
+            line_texts(&direct.children[0]),
+        );
+        assert!(nested.len() > 2, "{nested:?}");
+        assert_eq!(nested, direct, "容器 {outer}、span {inner}");
+    }
+}

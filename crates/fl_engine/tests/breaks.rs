@@ -230,3 +230,13 @@ fn hyphen_can_end_a_fitting_line_but_cannot_stand_alone_at_its_start() {
     assert_eq!(zero[2].y, zero[3].y);
     assert!(zero[4].y > zero[3].y);
 }
+
+/// 每个词典引擎只处理本文字的 SA 字符，两种 SA 文字相接处是词典段边缘，按规则
+/// （LB1 把 SA 归为 AL）不可断；Chromium `Intl.v8BreakIterator` 与 `width: 0` 排版一致。
+#[test]
+fn adjacent_sa_scripts_do_not_break_at_the_script_change() {
+    assert_eq!(
+        fragments("ภาษาไทยພາສາລາວ", WordBreak::Normal),
+        ["ภาษา", "ไทยພາສາ", "ລາວ"]
+    );
+}

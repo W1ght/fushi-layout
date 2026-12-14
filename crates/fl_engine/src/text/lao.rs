@@ -6,6 +6,8 @@
 //! 老挝文全部在 BMP 内，UTF-16 码元数等于字符数，因此按字符下标计算，返回断点时转换成
 //! UTF-8 字节位置。ICU 的 `PossibleWord` 按起点缓存候选，结果只取决于起点和段尾，
 //! 这里用按起点记忆的纯函数代替三个轮转槽位。
+//!
+//! 移植自 ICU dictbe.cpp，版权与许可见 data/lao/LICENSE。
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -72,42 +74,93 @@ struct Candidates {
 }
 
 /// 一个词典段及其按起点记忆的候选。
+///
+/// 段尾按需向后扫描确定：行首重切通常几个词之后就与旧断点汇合，不必每次都把行首到
+/// 段尾的字符、偏移与候选表整段建出来（否则无空格的长段落会退化成平方级）。
 struct Range<'a> {
-    run: &'a str,
-    /// 每个字符的字节起点，末尾补段长。
+    /// 从段首起到整段文本末尾的切片；段尾在其中第一个不属于词典段的字符处。
+    text: &'a str,
+    /// 已读入的段内字符。
+    chars: Vec<char>,
+    /// 已读入字符的字节起点。
     offsets: Vec<usize>,
+    /// 已读入部分的字节长度。
+    scanned: usize,
+    /// 是否已扫到段尾。
+    complete: bool,
     memo: Vec<Option<Candidates>>,
 }
 
 impl<'a> Range<'a> {
-    fn new(run: &'a str) -> Self {
-        let mut offsets: Vec<usize> = run.char_indices().map(|(i, _)| i).collect();
-        let n = offsets.len();
-        offsets.push(run.len());
+    fn new(text: &'a str) -> Self {
         Self {
-            run,
-            offsets,
-            memo: (0..=n).map(|_| None).collect(),
+            text,
+            chars: Vec::new(),
+            offsets: Vec::new(),
+            scanned: 0,
+            complete: false,
+            memo: Vec::new(),
         }
     }
 
-    fn len(&self) -> usize {
-        self.offsets.len() - 1
+    /// 向后读入，直到第 `i` 个字符已读入或已到段尾。
+    fn scan_to(&mut self, i: usize) {
+        while !self.complete && self.chars.len() <= i {
+            match self.text[self.scanned..]
+                .chars()
+                .next()
+                .filter(|&c| in_range(c))
+            {
+                Some(c) => {
+                    self.chars.push(c);
+                    self.offsets.push(self.scanned);
+                    self.memo.push(None);
+                    self.scanned += c.len_utf8();
+                }
+                None => {
+                    // 段尾位置也可能被查询候选（结果为空）。
+                    self.memo.push(None);
+                    self.complete = true;
+                }
+            }
+        }
+    }
+
+    /// 字符下标 `i` 是否仍在段内（ICU 的 `i < rangeEnd`）。
+    fn within(&mut self, i: usize) -> bool {
+        self.scan_to(i);
+        i < self.chars.len()
+    }
+
+    /// 段内字符下标 `i`（或恰为段长）对应的字节偏移。
+    fn offset(&mut self, i: usize) -> usize {
+        if self.within(i) {
+            self.offsets[i]
+        } else {
+            self.scanned
+        }
+    }
+
+    /// 段的字节长度（扫到段尾）。
+    fn byte_len(&mut self) -> usize {
+        self.scan_to(usize::MAX - 1);
+        self.scanned
     }
 
     /// `UCharsDictionaryMatcher::matches`：逐字符沿词典前缀前进，记录成词位置；
     /// 失配、到达不再延伸的词（`FINAL_VALUE`）或段尾时停止。
     fn candidates(&mut self, at: usize) -> &Candidates {
-        let Self { run, offsets, memo } = self;
-        let end = offsets.len() - 1;
-        memo[at].get_or_insert_with(|| {
+        if self.memo[at].is_none() {
+            let text = self.text;
+            let from = self.offsets[at];
             let mut result = Candidates::default();
             let mut pool = dictionary();
             let mut k = 0;
-            while at + k < end {
+            while self.within(at + k) {
                 k += 1;
                 result.prefix = k;
-                let prefix = &run[offsets[at]..offsets[at + k]];
+                let to = self.offset(at + k);
+                let prefix = &text[from..to];
                 pool = &pool[pool.partition_point(|&word| word < prefix)..];
                 let Some(&first) = pool.first().filter(|word| word.starts_with(prefix)) else {
                     break;
@@ -121,8 +174,9 @@ impl<'a> Range<'a> {
                     }
                 }
             }
-            result
-        })
+            self.memo[at] = Some(result);
+        }
+        self.memo[at].get_or_insert_with(Candidates::default)
     }
 
     fn lens(&mut self, at: usize) -> Vec<usize> {
@@ -132,9 +186,8 @@ impl<'a> Range<'a> {
     /// 多个候选时的三词前瞻：从最长候选往回试，能接第二个词的候选记为首选；
     /// 第二个词还能接第三个词（或第二个词直达段尾）时立即采用。都不行就保留最后标记的候选。
     fn choose(&mut self, at: usize, lens: &[usize]) -> usize {
-        let n = self.len();
         let mut mark = lens.len() - 1;
-        if at + lens[mark] >= n {
+        if !self.within(at + lens[mark]) {
             return mark;
         }
         for i in (0..lens.len()).rev() {
@@ -144,7 +197,7 @@ impl<'a> Range<'a> {
                 continue;
             };
             mark = i;
-            if second_at + longest >= n {
+            if !self.within(second_at + longest) {
                 return mark;
             }
             if second
@@ -158,16 +211,17 @@ impl<'a> Range<'a> {
         mark
     }
 
-    /// `divideUpDictionaryRange`：返回段内断点的字符下标（不含段首、段尾）。
-    fn divide(&mut self) -> Vec<usize> {
-        let n = self.len();
-        let mut breaks = Vec::new();
-        if n < MIN_WORD_SPAN {
-            return breaks;
+    /// `divideUpDictionaryRange`：依次把段内断点（不含段首、段尾）的字节偏移交给 `emit`，
+    /// `emit` 返回假时停止切分。
+    ///
+    /// 切分状态只有当前位置 `current`（候选只取决于起点与段尾），所以两次切分一旦在同一
+    /// 位置相遇，之后的断点必然相同；行首重切据此在与旧断点汇合处提前停止。
+    fn divide(&mut self, mut emit: impl FnMut(usize) -> bool) {
+        if !self.within(MIN_WORD_SPAN - 1) {
+            return;
         }
-        let chars: Vec<char> = self.run.chars().collect();
         let mut current = 0;
-        while current < n {
+        while self.within(current) {
             let lens = self.lens(current);
             let mut word = match lens.len() {
                 0 => 0,
@@ -176,18 +230,18 @@ impl<'a> Range<'a> {
             };
             // 后面不是词典词时，把它并入不超过阈值的短词（或单独成段），直到出现
             // 「可收尾字符 + 可起词字符」且后者能起词典词的位置。
-            if current + word < n && word < ROOT_COMBINE_THRESHOLD {
+            if self.within(current + word) && word < ROOT_COMBINE_THRESHOLD {
                 let next = self.candidates(current + word);
                 if next.lens.is_empty() && (word == 0 || next.prefix < PREFIX_COMBINE_THRESHOLD) {
                     let mut at = current + word;
                     loop {
-                        let pc = chars[at];
+                        let pc = self.chars[at];
                         at += 1;
-                        if at >= n {
+                        if !self.within(at) {
                             break;
                         }
                         if ends_word(pc)
-                            && begins_word(chars[at])
+                            && begins_word(self.chars[at])
                             && !self.candidates(at).lens.is_empty()
                         {
                             break;
@@ -197,60 +251,88 @@ impl<'a> Range<'a> {
                 }
             }
             // 不在组合标记前断开。
-            while current + word < n && is_mark(chars[current + word]) {
+            while self.within(current + word) && is_mark(self.chars[current + word]) {
                 word += 1;
             }
             current += word;
-            breaks.push(current);
+            // 段尾不算段内断点。
+            if !self.within(current) {
+                break;
+            }
+            if !emit(self.offsets[current]) {
+                return;
+            }
         }
-        // 段尾不算段内断点。
-        if breaks.last().is_some_and(|&b| b >= n) {
-            breaks.pop();
-        }
-        breaks
     }
 }
 
-/// 用 ICU 算法重切 `run`，以 `base` 为字节偏移替换 `breaks` 中段内的断点。
-fn split(run: &str, base: usize, breaks: &mut BTreeSet<usize>) {
-    let mut range = Range::new(run);
-    let found = range.divide();
-    for &offset in &range.offsets[1..range.len()] {
-        breaks.remove(&(base + offset));
+/// 删除 `breaks` 中位于 `lo..hi` 的断点。
+fn remove_between(breaks: &mut BTreeSet<usize>, lo: usize, hi: usize) {
+    if lo >= hi {
+        return;
     }
-    breaks.extend(found.into_iter().map(|i| base + range.offsets[i]));
+    let stale: Vec<usize> = breaks.range(lo..hi).copied().collect();
+    for b in stale {
+        breaks.remove(&b);
+    }
 }
 
-/// 段落级断点：每个老挝文词典段从段首起切分。
+/// 段落级断点：每个老挝文词典段从段首起切分，替换段内原有断点。
 pub(super) fn dictionary_breaks(text: &str, breaks: &mut BTreeSet<usize>) {
     let mut start = 0;
     while let Some(i) = text[start..].find(in_range) {
         let base = start + i;
-        let run = text[base..]
-            .split(|c| !in_range(c))
-            .next()
-            .unwrap_or_default();
-        start = base + run.len();
-        split(run, base, breaks);
+        let mut range = Range::new(&text[base..]);
+        let end = base + range.byte_len();
+        remove_between(breaks, base + 1, end);
+        range.divide(|offset| {
+            breaks.insert(base + offset);
+            true
+        });
+        start = end;
     }
 }
 
-/// 行首落在老挝文词典段内部时，从行首重切该段剩余部分。
+/// 行首落在老挝文词典段内部时，从行首重切该段剩余部分；返回断点可能改变的字节区间
+/// （开区间两端的断点不变），行首不在词典段内部时返回 `None`。
 ///
 /// Blink `LineBreaker` 在每行开头调用 `LazyLineBreakIterator::SetStartOffset`，ICU 断行器
 /// 只看到行首之后的文本，词典段因此从行首重新开始切分（例如剩余不足 `MIN_WORD_SPAN`
-/// 个字符时整段不再断开）。
-pub(super) fn resegment_from(text: &str, start: usize, breaks: &mut BTreeSet<usize>) {
+/// 个字符时整段不再断开）。段内原有断点都是此前某次（起点更早的）切分经过的位置，
+/// 新切分落到其中任一位置后结果与旧断点一致，在那里停止。
+pub(super) fn resegment_from(
+    text: &str,
+    start: usize,
+    breaks: &mut BTreeSet<usize>,
+) -> Option<std::ops::Range<usize>> {
     let (Some(before), Some(after)) = (text.get(..start), text.get(start..)) else {
-        return;
+        return None;
     };
     if !(before.chars().next_back().is_some_and(in_range)
         && after.chars().next().is_some_and(in_range))
     {
-        return;
+        return None;
     }
-    let run = after.split(|c| !in_range(c)).next().unwrap_or_default();
-    split(run, start, breaks);
+    let mut range = Range::new(after);
+    let mut last = start;
+    let mut joined = None;
+    range.divide(|offset| {
+        let at = start + offset;
+        remove_between(breaks, last + 1, at);
+        if breaks.contains(&at) {
+            joined = Some(at);
+            return false;
+        }
+        breaks.insert(at);
+        last = at;
+        true
+    });
+    let end = joined.unwrap_or_else(|| {
+        let end = start + range.byte_len();
+        remove_between(breaks, last + 1, end);
+        end
+    });
+    Some(start..end)
 }
 
 #[cfg(test)]
@@ -307,5 +389,35 @@ mod tests {
         resegment_from(text, start, &mut breaks);
         assert!(breaks.contains(&start));
         assert!(!breaks.contains(&(start + "ຮ".len())));
+    }
+
+    /// 在旧断点处提前停止的增量重切，与从行首完整重切到段尾的结果一致。
+    #[test]
+    fn incremental_resegmentation_matches_full_division() {
+        let text = "ດັ່ງນັ້ນການຕັດແຖວຄັ້ງດາລາຮຸ້ນກດູຊັງຮຕູສລະ ຄັ້ງດາລາການຕັດ";
+        let mut lines = BTreeSet::new();
+        dictionary_breaks(text, &mut lines);
+        for (start, _) in text.char_indices().skip(1) {
+            let mut incremental = lines.clone();
+            let changed = resegment_from(text, start, &mut incremental);
+            let mut full = lines.clone();
+            let run_end = start
+                + text[start..]
+                    .find(|c| !in_range(c))
+                    .unwrap_or(text.len() - start);
+            if changed.is_some() {
+                remove_between(&mut full, start + 1, run_end);
+                Range::new(&text[start..]).divide(|offset| {
+                    full.insert(start + offset);
+                    true
+                });
+            }
+            assert_eq!(incremental, full, "行首 {start}");
+            if let Some(changed) = changed {
+                assert!(changed.start == start && changed.end <= run_end);
+            }
+            // 逐个行首连续重切（与排版一致）也保持一致。
+            lines = incremental;
+        }
     }
 }

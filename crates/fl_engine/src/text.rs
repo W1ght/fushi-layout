@@ -701,14 +701,17 @@ fn preceded_by_numeric_expr(units: &[LbUnit], idx: usize) -> bool {
 
 /// 判断边界 `i`（位于 `units[i - 1]` 与 `units[i]` 之间）是否属于需由规范修正层重算的边界。
 ///
-/// 仅在以下五类边界接管 ICU4X 结果，其余边界（含强制换行、空格、东南亚词典词界、谚文组合、
+/// 仅在以下六类边界接管 ICU4X 结果，其余边界（含强制换行、空格、东南亚词典段内部词界、谚文组合、
 /// 印度语系连字、区域指示符配对、表情修饰符等）直接沿用底盘 ICU4X：
 /// 1. 涉及引号 `QU`（Unicode 15.1+ LB19/LB19a 及 ICU4C `line_normal_cj.txt` `“`/`”`）；
 /// 2. 任一侧命中 [`profile_override_lb`] 重分类；
 /// 3. 命中上下文相关的 `loose` 例外（`IN ÷ IN`、`ID ÷ {U+2010, U+2013}`、东亚宽 `PO`）；
 /// 4. `word-break: break-all` 下任一侧由 `AL/HL/NU` 或原始类 `SA` 转为 `ID` 的边界；
 /// 5. `HL (HY | BA)` 之后的边界：ICU4X 1.5 按 Unicode 15.1 的 LB21a `HL (HY | BA) ×` 一律不断，
-///    Unicode 16.0 起右侧限定为 `[^HL]`（见 [`blocked_by_hyphens_and_inseparables`]）。
+///    Unicode 16.0 起右侧限定为 `[^HL]`（见 [`blocked_by_hyphens_and_inseparables`]）；
+/// 6. SA 段边缘（恰有一侧原始类为 `SA`，或两侧是不同文字的 `SA`）按规则判：ICU4C 的
+///    `DictionaryBreakEngine` 不报告词典段末尾的边界，段边缘只由 LB1 把 `SA` 归为 `AL` / `CM`
+///    之后的规则决定。
 fn boundary_needs_rule_override(
     units: &[LbUnit],
     i: usize,
@@ -733,8 +736,19 @@ fn boundary_needs_rule_override(
 
     // SA 词典段的边缘：ICU4X 词典在段尾额外报告边界，而 ICU4C 的
     // `DictionaryBreakEngine` 丢弃段尾断点（dictbe.cpp「Don't return a break for the end of
-    // the dictionary range」），段边缘只由规则决定（LB1 把 SA 归为 AL / CM）。
-    let sa_edge = (left.raw_lb == UaxLb::ComplexContext) != (right.raw_lb == UaxLb::ComplexContext);
+    // the dictionary range」），段边缘只由规则决定（LB1 把 SA 归为 AL / CM）。每个词典引擎
+    // 只处理本文字的字符（如 `[[:Thai:]&[:LineBreak=SA:]]`），所以两种 SA 文字相接处同样是
+    // 段边缘。
+    let sa_edge = match (
+        left.raw_lb == UaxLb::ComplexContext,
+        right.raw_lb == UaxLb::ComplexContext,
+    ) {
+        (true, true) => {
+            let script = icu_properties::maps::script();
+            script.get(left.base_char) != script.get(right.base_char)
+        }
+        (left_sa, right_sa) => left_sa != right_sa,
+    };
     sa_edge
         || left.raw_lb == UaxLb::Quotation
         || right.raw_lb == UaxLb::Quotation
@@ -1696,6 +1710,9 @@ pub fn line_break_opportunities_with_white_space(
 /// `HandleTextForFastMinContent` 也在每个断点处这样做），ICU 断行器只看到行首之后的文本，
 /// 行首所在的词典段因此从行首重新切分。目前老挝文按 ICU `LaoBreakEngine` 精确建模；
 /// `line-break: anywhere` 与 `word-break: break-all` 不走词典，保持不变。
+///
+/// `breaks` 应是按同一组 `line-break` / `word-break` 求出的整段断点（逐元素样式过滤之前）；
+/// 返回断点可能改变的字节区间，调用方据此只对这一段重新应用逐元素过滤。
 pub fn resegment_dictionary_at_line_start(
     text: &str,
     line_start: usize,
@@ -1703,13 +1720,13 @@ pub fn resegment_dictionary_at_line_start(
     word_break: WordBreak,
     lang: Option<&str>,
     breaks: &mut BTreeSet<usize>,
-) {
+) -> Option<std::ops::Range<usize>> {
     if word_break == WordBreak::BreakAll
         || resolve_line_break_profile(line_break, lang) == LineBreakProfile::Anywhere
     {
-        return;
+        return None;
     }
-    lao::resegment_from(text, line_start, breaks);
+    lao::resegment_from(text, line_start, breaks)
 }
 
 /// 单个整形后的字形及其归属的字符字节偏移。
