@@ -4,6 +4,7 @@
 //! `circle()`、`ellipse()` 与只写 `<geometry-box>` 的情形都是圆角矩形（椭圆即四角半径
 //! 等于半轴的圆角矩形），沿用 fl-display 的圆角矩形裁剪；`polygon()` 与 `path()`
 //! 是任意路径，用 fl-display/2 的 `push_path`。`url()` 引用的 SVG `<clipPath>` 尚未支持，按 none 处理。
+use super::css_position::{self, Position, Syntax};
 use super::{
     effects::parse_radii, inset_radii, parse_length_percentage, split_top_level,
     split_top_level_ws, ComputedStyle, LengthContext, LengthPercentage,
@@ -40,28 +41,6 @@ enum ShapeRadius {
     FarthestSide,
 }
 
-/// `<position>` 的一个轴：自起点或终点的偏移。
-#[derive(Clone, Debug, PartialEq)]
-struct Axis {
-    offset: LengthPercentage,
-    from_end: bool,
-}
-
-impl Axis {
-    const CENTER: Self = Self {
-        offset: LengthPercentage::Percent(50.),
-        from_end: false,
-    };
-    fn resolve(&self, size: f64) -> f64 {
-        let v = self.offset.resolve(Some(size));
-        if self.from_end {
-            size - v
-        } else {
-            v
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 enum Shape {
     Inset {
@@ -72,11 +51,11 @@ enum Shape {
     },
     Circle {
         radius: ShapeRadius,
-        at: [Axis; 2],
+        at: Position,
     },
     Ellipse {
         radii: [ShapeRadius; 2],
-        at: [Axis; 2],
+        at: Position,
     },
     Polygon {
         rule: FillRule,
@@ -143,98 +122,6 @@ fn parse_shape_radius(token: &str, ctx: LengthContext) -> Option<ShapeRadius> {
     }
 }
 
-/// CSS Values 4 `<position>`：一到四个值。返回横、纵两轴。
-fn parse_position(tokens: &[&str], ctx: LengthContext) -> Option<[Axis; 2]> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Key {
-        Left,
-        Right,
-        Top,
-        Bottom,
-        Center,
-    }
-    let key = |t: &str| {
-        Some(match t.to_ascii_lowercase().as_str() {
-            "left" => Key::Left,
-            "right" => Key::Right,
-            "top" => Key::Top,
-            "bottom" => Key::Bottom,
-            "center" => Key::Center,
-            _ => return None,
-        })
-    };
-    let start = |offset: LengthPercentage| Axis {
-        offset,
-        from_end: false,
-    };
-    let edge = |k: Key| match k {
-        Key::Left | Key::Top => start(LengthPercentage::Percent(0.)),
-        Key::Right | Key::Bottom => start(LengthPercentage::Percent(100.)),
-        Key::Center => Axis::CENTER,
-    };
-    let horizontal = |k: Key| matches!(k, Key::Left | Key::Right | Key::Center);
-    let vertical = |k: Key| matches!(k, Key::Top | Key::Bottom | Key::Center);
-    let lp = |t: &str| parse_length_percentage(t, ctx);
-    match tokens {
-        [a] => {
-            if let Some(k) = key(a) {
-                return Some(if matches!(k, Key::Top | Key::Bottom) {
-                    [Axis::CENTER, edge(k)]
-                } else {
-                    [edge(k), Axis::CENTER]
-                });
-            }
-            Some([start(lp(a)?), Axis::CENTER])
-        }
-        [a, b] => match (key(a), key(b)) {
-            (Some(x), Some(y)) if horizontal(x) && vertical(y) => Some([edge(x), edge(y)]),
-            (Some(y), Some(x)) if vertical(y) && horizontal(x) => Some([edge(x), edge(y)]),
-            (Some(x), None) if horizontal(x) => Some([edge(x), start(lp(b)?)]),
-            (None, Some(y)) if vertical(y) => Some([start(lp(a)?), edge(y)]),
-            (None, None) => Some([start(lp(a)?), start(lp(b)?)]),
-            _ => None,
-        },
-        [_, _, _] | [_, _, _, _] => {
-            // 三、四值写法：每个关键字后可跟一个偏移，偏移从该关键字所指的边量起。
-            let mut axes: [Option<Axis>; 2] = [None, None];
-            let mut i = 0;
-            let mut centers = 0;
-            while i < tokens.len() {
-                let k = key(tokens[i])?;
-                let offset = tokens.get(i + 1).and_then(|t| lp(t));
-                if offset.is_some() {
-                    if k == Key::Center {
-                        return None;
-                    }
-                    i += 1;
-                }
-                i += 1;
-                let axis = match (k, offset) {
-                    (Key::Center, _) => {
-                        centers += 1;
-                        continue;
-                    }
-                    (_, None) => edge(k),
-                    (_, Some(offset)) => Axis {
-                        offset,
-                        from_end: matches!(k, Key::Right | Key::Bottom),
-                    },
-                };
-                let slot = usize::from(matches!(k, Key::Top | Key::Bottom));
-                if axes[slot].replace(axis).is_some() {
-                    return None;
-                }
-            }
-            if centers > 1 {
-                return None;
-            }
-            let [x, y] = axes;
-            Some([x.unwrap_or(Axis::CENTER), y.unwrap_or(Axis::CENTER)])
-        }
-        _ => None,
-    }
-}
-
 /// 拆出 `at <position>` 之前与之后的部分。
 fn split_at<'a>(tokens: &'a [&'a str]) -> (&'a [&'a str], Option<&'a [&'a str]>) {
     match tokens.iter().position(|t| keyword(t, "at")) {
@@ -243,10 +130,10 @@ fn split_at<'a>(tokens: &'a [&'a str]) -> (&'a [&'a str], Option<&'a [&'a str]>)
     }
 }
 
-fn parse_at(rest: Option<&[&str]>, ctx: LengthContext) -> Option<[Axis; 2]> {
+fn parse_at(rest: Option<&[&str]>, ctx: LengthContext) -> Option<Position> {
     match rest {
-        None => Some([Axis::CENTER, Axis::CENTER]),
-        Some(tokens) => parse_position(tokens, ctx),
+        None => Some(Position::center()),
+        Some(tokens) => css_position::parse(tokens, Syntax::Position, ctx),
     }
 }
 
@@ -461,7 +348,7 @@ impl ComputedStyle {
                 radii: constrain(box_radii, w, h),
             });
         };
-        let center = |at: &[Axis; 2]| [x + at[0].resolve(w), y + at[1].resolve(h)];
+        let center = |at: &Position| [x + at.x.resolve(w), y + at.y.resolve(h)];
         let side = |r: &ShapeRadius, [c, size]: [f64; 2]| match r {
             ShapeRadius::Length(_) => 0.,
             ShapeRadius::ClosestSide => c.abs().min((size - c).abs()),
@@ -906,11 +793,19 @@ mod tests {
     }
 
     #[test]
-    fn position_accepts_keyword_offsets() {
-        let [x, y] = parse_position(&["right", "10px", "bottom", "20%"], ctx()).unwrap();
-        assert_eq!(x.resolve(100.), 90.);
-        assert_eq!(y.resolve(50.), 40.);
-        let [x, y] = parse_position(&["top", "left"], ctx()).unwrap();
-        assert_eq!((x.resolve(100.), y.resolve(50.)), (0., 0.));
+    fn at_position_uses_the_shared_position_grammar() {
+        let Some(Some(ClipPath {
+            shape: Some(Shape::Circle { at, .. }),
+            ..
+        })) = parse("circle(10px at right 10px bottom 20%)", ctx())
+        else {
+            panic!("四值 at 应合法");
+        };
+        assert_eq!((at.x.resolve(100.), at.y.resolve(50.)), (90., 40.));
+        // CfT 158：基本形状的 `at` 只接受 `<position>`，三值写法与同轴关键字非法。
+        assert!(parse("circle(10px at right 10px bottom)", ctx()).is_none());
+        assert!(parse("ellipse(1px 2px at left top 10px)", ctx()).is_none());
+        assert!(parse("circle(at top 10px)", ctx()).is_none());
+        assert!(parse("circle(at left right)", ctx()).is_none());
     }
 }

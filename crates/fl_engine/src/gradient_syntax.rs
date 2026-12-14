@@ -4,6 +4,7 @@
 //! https://www.w3.org/TR/css-images-4/#gradients
 //! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/third_party/blink/renderer/core/css/properties/css_parsing_utils.cc
 use super::super::color_parse;
+use super::super::css_position::{self, Position, Syntax};
 use super::super::{
     parse_length_percentage, split_top_level, split_top_level_ws, LengthContext, LengthPercentage,
 };
@@ -30,62 +31,6 @@ pub(crate) enum RadialSize {
     Extent(Extent),
     Circle(f64),
     Ellipse(LengthPercentage, LengthPercentage),
-}
-
-/// `<position>` 的一个轴：从起始边（左 / 上）或结束边（右 / 下）量起的偏移。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Edge {
-    pub(crate) from_end: bool,
-    pub(crate) offset: LengthPercentage,
-}
-
-impl Edge {
-    pub(crate) fn center() -> Self {
-        Self {
-            from_end: false,
-            offset: LengthPercentage::Percent(50.),
-        }
-    }
-
-    pub(crate) fn start() -> Self {
-        Self {
-            from_end: false,
-            offset: LengthPercentage::Percent(0.),
-        }
-    }
-
-    /// 百分比相对 `extent` 求值；结束边换算为 `extent - 偏移`。
-    pub(crate) fn resolve(&self, extent: f64) -> f64 {
-        let v = self.offset.resolve(Some(extent));
-        if self.from_end {
-            extent - v
-        } else {
-            v
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Position {
-    pub(crate) x: Edge,
-    pub(crate) y: Edge,
-}
-
-impl Position {
-    pub(crate) fn center() -> Self {
-        Self {
-            x: Edge::center(),
-            y: Edge::center(),
-        }
-    }
-
-    /// 左上角（`background-position` 的初值 `0% 0%`）。
-    pub(crate) fn origin() -> Self {
-        Self {
-            x: Edge::start(),
-            y: Edge::start(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -311,7 +256,7 @@ fn split_at_keyword<'a>(tokens: &'a [&'a str]) -> (&'a [&'a str], Option<&'a [&'
 fn radial(tokens: &[&str], ctx: LengthContext) -> Option<Kind> {
     let (head, at) = split_at_keyword(tokens);
     let at = match at {
-        Some(p) => position(p, ctx)?,
+        Some(p) => css_position::parse(p, Syntax::Position, ctx)?,
         None => Position::center(),
     };
     let mut shape: Option<bool> = None;
@@ -374,133 +319,13 @@ fn conic(tokens: &[&str], ctx: LengthContext) -> Option<Kind> {
         _ => return None,
     };
     let at = match at {
-        Some(p) => position(p, ctx)?,
+        Some(p) => css_position::parse(p, Syntax::Position, ctx)?,
         None => Position::center(),
     };
     if tokens.is_empty() {
         return None;
     }
     Some(Kind::Conic { from, at })
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Axis {
-    X,
-    Y,
-    Either,
-}
-
-fn keyword(t: &str) -> Option<(Axis, Option<bool>)> {
-    // (轴, 是否从结束边量起；None 表示 center)
-    Some(match t.to_ascii_lowercase().as_str() {
-        "left" => (Axis::X, Some(false)),
-        "right" => (Axis::X, Some(true)),
-        "top" => (Axis::Y, Some(false)),
-        "bottom" => (Axis::Y, Some(true)),
-        "center" => (Axis::Either, None),
-        _ => return None,
-    })
-}
-
-/// CSS Values 4 `<position>`（含 background-position 的三值与四值写法）。
-pub(crate) fn position(tokens: &[&str], ctx: LengthContext) -> Option<Position> {
-    let edge = |from_end: Option<bool>, offset: Option<LengthPercentage>| match from_end {
-        None => Edge::center(),
-        Some(e) => Edge {
-            from_end: e,
-            offset: offset.unwrap_or(LengthPercentage::Percent(0.)),
-        },
-    };
-    let lp = |t: &str| parse_length_percentage(t, ctx);
-    match tokens {
-        [a] => {
-            if let Some((axis, side)) = keyword(a) {
-                let e = edge(side, None);
-                return Some(match axis {
-                    Axis::Y => Position {
-                        x: Edge::center(),
-                        y: e,
-                    },
-                    _ => Position {
-                        x: e,
-                        y: Edge::center(),
-                    },
-                });
-            }
-            Some(Position {
-                x: Edge {
-                    from_end: false,
-                    offset: lp(a)?,
-                },
-                y: Edge::center(),
-            })
-        }
-        [a, b] => match (keyword(a), keyword(b)) {
-            (Some((ax, sa)), Some((bx, sb))) => {
-                let swap = ax == Axis::Y || bx == Axis::X;
-                let (xa, xs, ya, ys) = if swap {
-                    (bx, sb, ax, sa)
-                } else {
-                    (ax, sa, bx, sb)
-                };
-                if xa == Axis::Y || ya == Axis::X {
-                    return None;
-                }
-                Some(Position {
-                    x: edge(xs, None),
-                    y: edge(ys, None),
-                })
-            }
-            (ka, kb) => {
-                let x = match ka {
-                    Some((Axis::Y, _)) => return None,
-                    Some((_, s)) => edge(s, None),
-                    None => Edge {
-                        from_end: false,
-                        offset: lp(a)?,
-                    },
-                };
-                let y = match kb {
-                    Some((Axis::X, _)) => return None,
-                    Some((_, s)) => edge(s, None),
-                    None => Edge {
-                        from_end: false,
-                        offset: lp(b)?,
-                    },
-                };
-                Some(Position { x, y })
-            }
-        },
-        [_, _, _] | [_, _, _, _] => {
-            // 关键字后可跟偏移量：[关键字 偏移?] [关键字 偏移?]，center 不带偏移。
-            let mut groups: Vec<(Axis, Option<bool>, Option<LengthPercentage>)> = Vec::new();
-            let mut i = 0;
-            while i < tokens.len() {
-                let (axis, side) = keyword(tokens[i])?;
-                let offset = match tokens.get(i + 1) {
-                    Some(t) if keyword(t).is_none() => {
-                        side?;
-                        i += 1;
-                        Some(lp(t)?)
-                    }
-                    _ => None,
-                };
-                groups.push((axis, side, offset));
-                i += 1;
-            }
-            let [g0, g1] = <[_; 2]>::try_from(groups).ok()?;
-            let swap = g0.0 == Axis::Y || g1.0 == Axis::X;
-            let (gx, gy) = if swap { (g1, g0) } else { (g0, g1) };
-            if gx.0 == Axis::Y || gy.0 == Axis::X {
-                return None;
-            }
-            Some(Position {
-                x: edge(gx.1, gx.2),
-                y: edge(gy.1, gy.2),
-            })
-        }
-        _ => None,
-    }
 }
 
 fn stop_position(token: &str, conic: bool, ctx: LengthContext) -> Option<StopPos> {
@@ -570,7 +395,7 @@ mod tests {
             "linear-gradient(red, blue)",
             "repeating-linear-gradient(45deg, red 0 10px, blue 10px 20px)",
             "radial-gradient(circle 20px at 10% 20%, red, blue)",
-            "radial-gradient(closest-side ellipse at right 5px bottom, red, 30%, blue)",
+            "radial-gradient(closest-side ellipse at right 5px bottom 2px, red, 30%, blue)",
             "repeating-radial-gradient(10px 20%, red, blue 20%)",
             "conic-gradient(from 90deg at 25% 75%, red, blue 0.25turn, green)",
             "repeating-conic-gradient(red 0 10%, blue 10% 20%)",
@@ -634,11 +459,31 @@ mod tests {
     }
 
     #[test]
-    fn positions_accept_edge_offsets() {
-        let p = position(&["right", "10px", "bottom"], ctx()).unwrap();
-        assert!(p.x.from_end && p.y.from_end);
-        assert_eq!(p.x.resolve(100.), 90.);
-        assert!(position(&["top", "left"], ctx()).is_some());
-        assert!(position(&["left", "right"], ctx()).is_none());
+    fn at_position_uses_the_shared_position_grammar() {
+        // CfT 158：radial / conic 的 `at` 只接受 `<position>`，三值写法（`<bg-position>` 专有）非法。
+        let Some(Gradient {
+            kind: Kind::Radial { at, .. },
+            ..
+        }) = parse("radial-gradient(at right 10px bottom 5px, red, blue)")
+        else {
+            panic!("四值 at 应合法");
+        };
+        assert_eq!((at.x.resolve(100.), at.y.resolve(50.)), (90., 45.));
+        let Some(Gradient {
+            kind: Kind::Conic { at, .. },
+            ..
+        }) = parse("conic-gradient(at top left, red, blue)")
+        else {
+            panic!("两个关键字可交换次序");
+        };
+        assert_eq!(at, Position::origin());
+        for css in [
+            "radial-gradient(at right 10px bottom, red, blue)",
+            "conic-gradient(at left top 10px, red, blue)",
+            "radial-gradient(at top 10px, red, blue)",
+            "radial-gradient(at left right, red, blue)",
+        ] {
+            assert!(parse(css).is_none(), "{css}");
+        }
     }
 }

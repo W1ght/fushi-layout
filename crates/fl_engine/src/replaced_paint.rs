@@ -106,10 +106,10 @@ pub(crate) fn object_rect(content: Rect, natural: &Intrinsic, style: &ImageStyle
             }
         }
     };
-    let [px, py] = style.object_position();
+    let p = style.object_position();
     Rect {
-        x: content.x + px.resolve(cw - w),
-        y: content.y + py.resolve(ch - h),
+        x: content.x + p.x.resolve(cw - w),
+        y: content.y + p.y.resolve(ch - h),
         width: w,
         height: h,
     }

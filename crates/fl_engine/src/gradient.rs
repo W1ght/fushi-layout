@@ -422,8 +422,8 @@ fn try_vector(
                 b.sizes[0],
                 layers::BgSize::Explicit(layers::SizeAxis::Auto, layers::SizeAxis::Auto)
             )
-            && b.x[0] == syntax::Edge::start()
-            && b.y[0] == syntax::Edge::start()
+            && b.x[0] == super::css_position::Edge::start()
+            && b.y[0] == super::css_position::Edge::start()
     });
     if !default_layer {
         return false;
