@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>border-spacing、caption-side 与 empty-cells（CSS 2.2 §17.4、§17.6.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 10px; background: #eef; }
+td { border: 2px solid #446; background: #fff; padding: 2px; }
+.sp { border-spacing: 8px 3px; }
+.zero { border-spacing: 0; }
+.hide { empty-cells: hide; }
+caption { background: #fd8; padding: 2px; }
+.bottom { caption-side: bottom; }
+</style>
+</head>
+<body>
+<table class="sp">
+  <caption>top caption longer than the grid</caption>
+  <tr><td>a</td><td>b</td></tr>
+</table>
+<table class="zero bottom">
+  <caption>bottom caption</caption>
+  <tr><td>one</td><td>two</td><td>three</td></tr>
+</table>
+<table class="hide sp">
+  <tr><td>full</td><td></td><td> </td></tr>
+  <tr><td></td><td>&nbsp;</td><td>x</td></tr>
+</table>
+<table class="hide" style="border-collapse: collapse">
+  <tr><td>collapsed ignores</td><td></td></tr>
+</table>
+</body>
+</html>

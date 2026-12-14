@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>竖排表格：vertical-rl 与 vertical-lr 中的行列方向、跨列与合并边框</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; line-height: 20px; }
+.rl { writing-mode: vertical-rl; height: 260px; }
+.lr { writing-mode: vertical-lr; height: 260px; }
+table { border-spacing: 2px 4px; }
+td { border: 1px solid #333; padding: 2px; }
+.collapse { border-collapse: collapse; }
+</style>
+</head>
+<body>
+<div class="rl">
+<table>
+  <tr><td>見出し</td><td>品詞</td><td>意味</td></tr>
+  <tr><td colspan="2">二列にまたがる</td><td>語</td></tr>
+</table>
+<table class="collapse">
+  <tr><td>上</td><td style="border-width: 3px">太い枠</td></tr>
+  <tr><td style="vertical-align: bottom">下寄せ</td><td>長めの本文をここに置く</td></tr>
+</table>
+</div>
+<div class="lr">
+<table>
+  <caption>表題</caption>
+  <tr><td>左から右</td><td>行</td></tr>
+  <tr><td>二行目</td><td>終</td></tr>
+</table>
+</div>
+</body>
+</html>

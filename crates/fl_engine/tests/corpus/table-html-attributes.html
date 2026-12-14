@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HTML 表格呈现属性：border、cellpadding、cellspacing、width、bgcolor、valign、align</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<table border="1" cellpadding="4" cellspacing="0" width="300">
+  <tr bgcolor="#ddeeff"><th>form</th><th align="left">meaning</th></tr>
+  <tr><td valign="top" height="40">run</td><td>to move quickly on foot</td></tr>
+  <tr><td nowrap>ran, running</td><td bgcolor="ffeecc" align="right">past and participle</td></tr>
+</table>
+<table border="2" cellspacing="5" align="center">
+  <tr><td width="80">eighty</td><td>auto</td></tr>
+</table>
+<table border="0" cellpadding="0" cellspacing="0" width="50%">
+  <colgroup><col width="20%"><col></colgroup>
+  <tr><td>no border</td><td>half width</td></tr>
+</table>
+</body>
+</html>

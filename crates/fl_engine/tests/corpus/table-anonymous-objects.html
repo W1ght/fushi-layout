@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>匿名表格对象：缺失的表格、行与单元格包装盒（CSS 2.2 §17.2.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+.cell { display: table-cell; border: 1px solid #369; padding: 2px; }
+.row { display: table-row; }
+.table { display: table; border-spacing: 3px; background: #eef; }
+.itable { display: inline-table; border: 1px solid #963; }
+</style>
+</head>
+<body>
+<div><span class="cell">loose</span><span class="cell">cells</span><span class="cell">become a table</span></div>
+<div><div class="row"><span class="cell">row without table</span><span class="cell">x</span></div>
+<div class="row"><span class="cell">second row</span><span class="cell">y</span></div></div>
+<div class="table"><div class="row">text in a row gets a cell<span class="cell">real cell</span></div></div>
+<div class="table">bare text in a table<div class="row"><span class="cell">c</span></div></div>
+<p>before <span class="itable"><span class="row"><span class="cell">inline</span><span class="cell">table</span></span></span> after the baseline</p>
+</body>
+</html>

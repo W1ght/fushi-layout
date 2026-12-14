@@ -11,9 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "table_hints.rs"]
+mod table_hints;
 #[path = "table_style.rs"]
 mod table_style;
-pub use table_style::{Role as TableRole, TableStyle};
+pub(crate) use table_style::anonymous_box as anonymous_table_box;
+pub use table_style::{BorderKind, CellAlign, Role as TableRole, TableStyle};
 #[path = "button.rs"]
 mod button;
 #[path = "columns.rs"]
@@ -1183,6 +1186,15 @@ impl StyleEngine {
                 d.value.as_str(),
             ));
         }
+        // HTML §15.3.8 表格呈现提示：作者来源、特异性零、排在所有作者声明之前。
+        let table_hints = if pseudo.is_none() {
+            table_hints::hints(dom, id)
+        } else {
+            Vec::new()
+        };
+        for (di, (key, value)) in table_hints.iter().enumerate() {
+            decl_stream.push(((1, 0, (0, 0, 0), 0, di), *key, value.as_str()));
+        }
         if self.quirks && pseudo.is_none() {
             let (start, end) = quirks::margins(dom, id);
             // 排在 UA 普通声明末尾，优先级低于所有作者层，包括同值的显式 1em。
@@ -1610,13 +1622,15 @@ ul { list-style-type: disc; }
 ol { list-style-type: decimal; }
 ul ul, ol ul, ul ol, ol ol { margin-block-start: 0; margin-block-end: 0; }
 li { display: list-item; }
-table { display: table; border-spacing: 2px; box-sizing: border-box; }
+table { display: table; border-spacing: 2px; box-sizing: border-box; border-color: gray; }
 caption { display: table-caption; text-align: center; }
-thead { display: table-header-group; }
-tbody { display: table-row-group; }
-tfoot { display: table-footer-group; }
-tr { display: table-row; }
-td, th { display: table-cell; padding: 1px; }
+thead { display: table-header-group; vertical-align: middle; border-color: inherit; }
+tbody { display: table-row-group; vertical-align: middle; border-color: inherit; }
+tfoot { display: table-footer-group; vertical-align: middle; border-color: inherit; }
+tr { display: table-row; vertical-align: inherit; border-color: inherit; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px; }
 th { font-weight: 700; text-align: center; }
 details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }

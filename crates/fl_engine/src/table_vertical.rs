@@ -1,0 +1,257 @@
+//! 竖排表格（CSS Writing Modes 4 §7、CSS Tables 3 的逻辑方向表述）。
+//!
+//! 表格的行内方向是物理竖直方向：列自上而下（`direction: rtl` 时自下而上）排列，
+//! 行沿块轴推进，`vertical-rl` 从右向左，`vertical-lr` 从左向右。列宽、跨列、
+//! 合并边框与行高算法与横排共用（table_layout.rs），这里只做逻辑到物理坐标的映射，
+//! 单元格内容交给竖排块布局。
+//!
+//! 竖排单元格暂无中央基线信息，`vertical-align: baseline` 按 `top`（块起点）对齐。
+
+use super::table_borders::{BLOCK_END, BLOCK_START, INLINE_END, INLINE_START};
+use super::table_layout::MeasuredCell;
+use super::{Direction, LayoutContext, NodeId, Rect, VerticalBlockResult};
+use crate::style::{LengthOrAuto, WritingMode};
+
+impl LayoutContext<'_> {
+    pub(super) fn table_vertical_intrinsic(&mut self, id: NodeId) -> (f64, f64) {
+        self.table_intrinsic(id)
+    }
+
+    /// 竖排表格。参数与 `layout_vertical_block` 相同：盒放在 `origin_x` 起的块轴位置，
+    /// 返回边框盒的物理宽度（块尺寸），调用方再整体平移。
+    pub(super) fn layout_vertical_table(
+        &mut self,
+        id: NodeId,
+        origin_x: f64,
+        avail_y: f64,
+        containing_height: f64,
+        is_bfc_root: bool,
+        content_height_override: Option<f64>,
+    ) -> VerticalBlockResult {
+        let style = self.style(id).clone();
+        let wm = style.writing_mode;
+        let lr = wm == WritingMode::VerticalLr;
+        let plan = self.table_plan(id);
+        let caption_min = self.caption_min(&plan);
+        let margins = style.margin[0] + style.margin[2];
+        let available = match content_height_override {
+            Some(h) => {
+                h + style.padding[0]
+                    + style.padding[2]
+                    + style.border_width[0]
+                    + style.border_width[2]
+                    + margins
+            }
+            None => containing_height,
+        };
+        let height = self.table_inline_size(&plan, &style, available, None, caption_min);
+        let widths = plan.column_widths(height);
+        let offsets = plan.column_offsets(&widths);
+        let box_y = if is_bfc_root {
+            avail_y
+        } else {
+            avail_y + style.margin[0]
+        };
+        let rtl = style.direction == Direction::Rtl;
+        let physical_y = |offset: f64, size: f64| {
+            if rtl {
+                box_y + height - offset - size
+            } else {
+                box_y + offset
+            }
+        };
+
+        // 标题先按表格行内尺寸排版，块轴位置等总块尺寸确定后再平移。
+        let mut placed_captions = Vec::new();
+        let mut block = 0.;
+        let mut bottom_captions = Vec::new();
+        for &c in &plan.grid.captions.clone() {
+            if self.style(c).table.caption_bottom {
+                bottom_captions.push(c);
+                continue;
+            }
+            let size = self.layout_vertical_caption(c, box_y, height, wm);
+            placed_captions.push((c, block, size));
+            block += size;
+        }
+        let [_, gb] = plan.spacing;
+        let first_row =
+            block + plan.edges[BLOCK_START] + if plan.grid.rows.is_empty() { 0. } else { gb };
+
+        let side_bs = plan.side(BLOCK_START);
+        let side_be = plan.side(BLOCK_END);
+        let mut measured = Vec::with_capacity(plan.grid.cells.len());
+        let mut laid = Vec::with_capacity(plan.grid.cells.len());
+        for cell in plan.grid.cells.clone() {
+            let cs = self.style(cell.id).clone();
+            let (start, w) = plan.cell_extent(&offsets, &cell);
+            let logical = plan.cell_border(&cell, &cs);
+            let res = plan.to_physical(logical);
+            let content = (w - cs.padding[0] - cs.padding[2] - res[0] - res[2]).max(0.);
+            let y = physical_y(start, w);
+            let border_width = self
+                .layout_vertical_block(
+                    cell.id,
+                    0.,
+                    y + res[0] - cs.border_width[0],
+                    w,
+                    true,
+                    false,
+                    Some(content),
+                    wm,
+                )
+                .border_width;
+            let block_size = border_width - cs.border_width[side_bs] - cs.border_width[side_be]
+                + logical[BLOCK_START]
+                + logical[BLOCK_END];
+            measured.push(MeasuredCell {
+                cell,
+                inline_start: start,
+                inline_size: w,
+                block_size,
+                // 竖排暂不做基线对齐（见文件头）。
+                baseline: None,
+                align: match cs.table.align {
+                    crate::style::CellAlign::Baseline => crate::style::CellAlign::Top,
+                    other => other,
+                },
+                constrained: matches!(cs.width, LengthOrAuto::Px(_)),
+            });
+            laid.push((
+                border_width,
+                logical[BLOCK_START] - cs.border_width[side_bs],
+                y,
+            ));
+        }
+        let mut rows = self.table_rows(&plan, &measured, true);
+        let block_edges = plan.edges[BLOCK_START] + plan.edges[BLOCK_END];
+        let target = self
+            .resolve_length_raw(style.width, None)
+            .map(|w| Self::to_content_size(w, block_edges, style.box_sizing));
+        if let Some(size) = target {
+            self.grow_table_rows(&plan, &mut rows, size);
+        }
+        let row_offsets = rows.offsets(gb);
+        let grid_block = if plan.grid.rows.is_empty() {
+            target.unwrap_or(0.)
+        } else {
+            row_offsets[rows.sizes.len()] + gb
+        };
+        let after_grid = block + plan.edges[BLOCK_START] + grid_block + plan.edges[BLOCK_END];
+        let mut total = after_grid;
+        let mut bottom_placed = Vec::new();
+        for c in bottom_captions {
+            let size = self.layout_vertical_caption(c, box_y, height, wm);
+            bottom_placed.push((c, total, size));
+            total += size;
+        }
+        // 逻辑块偏移换成物理横坐标。
+        let physical_x = |offset: f64, size: f64| {
+            if lr {
+                origin_x + offset
+            } else {
+                origin_x + total - offset - size
+            }
+        };
+
+        for (m, &(border_width, lift, y)) in measured.iter().zip(&laid) {
+            let cell_block = rows.cell_block(&row_offsets, &m.cell, gb);
+            let shift = rows.align_shift(m, cell_block);
+            let cell_start = first_row + row_offsets[m.cell.row];
+            // 单元格以 x=0 排版，内容的块起点在自身边框之内；把它挪到解决后的边框之内并加上对齐偏移。
+            let content_start = cell_start + shift + lift;
+            let current = self.box_rects.get(&m.cell.id).map_or(0., |r| r.x);
+            let desired = physical_x(content_start, border_width);
+            let dx = desired - current;
+            if dx != 0. {
+                self.shift_subtree_x(m.cell.id, dx);
+            }
+            self.box_rects.insert(
+                m.cell.id,
+                Rect {
+                    x: physical_x(cell_start, cell_block),
+                    y,
+                    width: cell_block,
+                    height: m.inline_size,
+                },
+            );
+        }
+        let [gi, _] = plan.spacing;
+        let track_start = plan.edges[INLINE_START] + gi;
+        let track = (height - plan.edges[INLINE_START] - plan.edges[INLINE_END] - 2. * gi).max(0.);
+        let row_y = physical_y(track_start, track);
+        for (i, row) in plan.grid.rows.iter().enumerate() {
+            let start = first_row + row_offsets[i];
+            self.box_rects.insert(
+                row.id,
+                Rect {
+                    x: physical_x(start, rows.sizes[i]),
+                    y: row_y,
+                    width: rows.sizes[i],
+                    height: track,
+                },
+            );
+        }
+        for group in &plan.grid.groups {
+            if group.start == group.end {
+                continue;
+            }
+            let start = first_row + row_offsets[group.start];
+            let size = row_offsets[group.end] - gb - row_offsets[group.start];
+            self.box_rects.insert(
+                group.id,
+                Rect {
+                    x: physical_x(start, size),
+                    y: row_y,
+                    width: size,
+                    height: track,
+                },
+            );
+        }
+        for (c, offset, size) in placed_captions.into_iter().chain(bottom_placed) {
+            let current = self.box_rects.get(&c).map_or(0., |r| r.x);
+            let dx = physical_x(offset, size) - current;
+            if dx != 0. {
+                self.shift_subtree_x(c, dx);
+            }
+        }
+        self.box_rects.insert(
+            id,
+            Rect {
+                x: origin_x,
+                y: box_y,
+                width: total,
+                height,
+            },
+        );
+        VerticalBlockResult {
+            border_width: total,
+            margin_right: style.margin[1],
+            margin_left: style.margin[3],
+        }
+    }
+
+    /// 竖排标题：行内尺寸等于表格的行内尺寸，返回块尺寸。
+    fn layout_vertical_caption(
+        &mut self,
+        caption: NodeId,
+        y: f64,
+        height: f64,
+        wm: WritingMode,
+    ) -> f64 {
+        let cs = self.style(caption).clone();
+        let vp = cs.padding[0] + cs.padding[2] + cs.border_width[0] + cs.border_width[2];
+        let content = (height - vp - cs.margin[0] - cs.margin[2]).max(0.);
+        self.layout_vertical_block(
+            caption,
+            0.,
+            y + cs.margin[0],
+            height,
+            true,
+            false,
+            Some(content),
+            wm,
+        )
+        .border_width
+    }
+}
