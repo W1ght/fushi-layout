@@ -28,6 +28,8 @@ use std::process::{Command, Output};
 
 use fl_tree::LayoutDump;
 
+use crate::tool_path;
+
 use crate::diff::{self, Mismatch};
 
 /// 工具错误：外部命令崩溃、用法错误、契约被违反。`summary` 不含任何用例路径或内容，
@@ -141,6 +143,9 @@ impl PairRunner {
             } => {
                 let out_dir = self.work_dir.join("reference-out");
                 reset_dir(&out_dir)?;
+                // node 先解析成绝对路径（`--node` 可给绝对路径；裸名字按 tool_path 规则查找）。
+                let node = tool_path::resolve_executable(node)
+                    .map_err(|e| ToolError::new("参考端找不到 node", e))?;
                 let output = Command::new(node)
                     .arg(script)
                     .args(extra_args)
@@ -258,7 +263,7 @@ pub fn fill_template(template: &str, vars: &[(&str, &str)]) -> String {
 #[cfg(windows)]
 pub fn run_shell(command_line: &str) -> std::io::Result<Output> {
     use std::os::windows::process::CommandExt;
-    Command::new("cmd")
+    Command::new(tool_path::shell().map_err(std::io::Error::other)?)
         .arg("/D")
         .arg("/S")
         .arg("/C")
@@ -269,7 +274,9 @@ pub fn run_shell(command_line: &str) -> std::io::Result<Output> {
 /// 用平台 shell 执行一行命令，捕获输出（不直接打到终端，避免泄漏用例路径）。
 #[cfg(not(windows))]
 pub fn run_shell(command_line: &str) -> std::io::Result<Output> {
-    Command::new("sh").args(["-c", command_line]).output()
+    Command::new(tool_path::shell().map_err(std::io::Error::other)?)
+        .args(["-c", command_line])
+        .output()
 }
 
 /// 子进程的 stdout + stderr，用于工具错误的诊断细节。

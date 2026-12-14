@@ -69,7 +69,8 @@ jobs:
           node --check conformance/reference/matrix_inject.mjs
           node --check conformance/reference/common.mjs
           node --check conformance/reference/steps.mjs
-          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs
+          node --check conformance/reference/proc.mjs
+          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/proc.test.mjs
           node --test conformance/reference/batch.test.mjs
           for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/fushi/classify.test.mjs

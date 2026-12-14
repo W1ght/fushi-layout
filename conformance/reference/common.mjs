@@ -3,7 +3,6 @@
 // 矩阵注入见 matrix_inject.mjs（唯一注入实现）。
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -306,22 +305,4 @@ export function isEntryPoint(metaUrl) {
     return process.platform === 'win32' ? real.toLowerCase() : real;
   };
   return norm(resolve(process.argv[1])) === norm(fileURLToPath(metaUrl));
-}
-
-// 构建工具从 Rust 安装目录解析，避免在当前工作目录或 PATH 中执行同名程序。
-// 参考端与引擎对照脚本凡是要调起 cargo 的都经过这里，不按命令名交给 spawn 去找。
-/** @param {NodeJS.ProcessEnv} env @returns {string} */
-export function resolveCargo(env) {
-  if (env.CARGO) {
-    if (!isAbsolute(env.CARGO)) throw new Error('CARGO 必须是绝对路径');
-    return env.CARGO;
-  }
-  const home = env.CARGO_HOME || join(homedir(), '.cargo');
-  if (!isAbsolute(home)) throw new Error('CARGO_HOME 必须是绝对路径');
-  const win = process.platform === 'win32';
-  const candidates = [join(home, 'bin', win ? 'cargo.exe' : 'cargo')];
-  if (!win) candidates.push('/usr/local/bin/cargo', '/usr/bin/cargo', '/opt/homebrew/bin/cargo');
-  const cargo = candidates.find((path) => existsSync(path) && statSync(path).isFile());
-  if (!cargo) throw new Error('找不到 Cargo，请把 CARGO 设为 cargo 可执行文件的绝对路径');
-  return cargo;
 }

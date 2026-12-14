@@ -455,7 +455,7 @@ fn cli_fuzz_generate_and_reduce_end_to_end() {
     );
     assert!(a.contains(r#"href="../../../fonts/fonts.css""#), "{a}");
     // 放回语料目录后用同一个校验器复现。
-    let replay = Command::new("node")
+    let replay = Command::new(fl_conformance::tool_path::resolve_executable("node").unwrap())
         .arg(&oracle)
         .arg(&archived[0])
         .status()

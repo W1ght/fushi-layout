@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 import { Cdp, launch, resolveCaseId } from '../../reference/extract.mjs';
 import { contentDiff, contentRoots, findCause } from './classify.mjs';
-import { resolveExecutable } from './proc.mjs';
+import { resolveExecutable } from '../../reference/proc.mjs';
 import { validateGroups } from './offline.mjs';
 import { HOSTS, MATRIX, isOfflineSnapshot, loadJobs, variantOf } from './snapshot.mjs';
 

@@ -13,14 +13,6 @@ import {
   loadRulings,
   resolveFlBin,
 } from './compare_refs.mjs';
-import { resolveCargo } from './common.mjs';
-
-test('构建工具拒绝相对路径，优先使用明确指定的绝对路径', () => {
-  assert.throws(() => resolveCargo({ CARGO: 'cargo' }), /绝对路径/);
-  assert.throws(() => resolveCargo({ CARGO_HOME: './bin' }), /绝对路径/);
-  const cargo = join(tmpdir(), 'toolchain', 'cargo');
-  assert.equal(resolveCargo({ CARGO: cargo, PATH: '.' }), cargo);
-});
 
 const VARIANT = 'w360-h640-dpr2-f16-lhnormal-hor-light-s1';
 
