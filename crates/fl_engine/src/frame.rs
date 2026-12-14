@@ -1261,7 +1261,7 @@ pub(crate) struct PaintRuns {
     ink_clips: BTreeMap<usize, InkClip>,
     decoration_paths: BTreeMap<usize, crate::layout::decoration_paint::Vector>,
     /// 字形 run 的描边宽度与颜色（`-webkit-text-stroke`）。
-    glyph_strokes: BTreeMap<usize, (f64, [u8; 4], Option<[f32; 4]>)>,
+    glyph_strokes: BTreeMap<usize, GlyphStrokePaint>,
     /// 竖排装饰线；值为它跟随的字形 run，列原点吸附时一起平移。
     vertical_rules: BTreeMap<usize, Option<usize>>,
     vertical_paths: BTreeMap<usize, VerticalPath>,
@@ -1274,6 +1274,9 @@ pub(crate) struct PaintRuns {
     entries: Vec<(NodeId, Linear, Option<DisplayItem>)>,
     indices: BTreeMap<NodeId, Vec<usize>>,
 }
+/// 字形描边的宽度、量化色与光栅流水线源色。
+type GlyphStrokePaint = (f64, [u8; 4], Option<[f32; 4]>);
+
 /// 排版时的视觉顺序和两套输出中对应的槽位。不能跨越绘制层、延迟图片或行边界。
 struct EmittedGlyphs {
     line: usize,

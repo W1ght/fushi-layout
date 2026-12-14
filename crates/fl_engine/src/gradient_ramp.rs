@@ -183,7 +183,8 @@ fn approx_log2(x: f32) -> f32 {
     nmad(m, 1.498030302, e - 124.225514990) - 1.725879990 / (0.3520887068 + m)
 }
 
-#[allow(clippy::excessive_precision)]
+// `min(max(approx, 0), inf)` 照 Skia 的次序写（NaN 时与 clamp 的行为不同）。
+#[allow(clippy::excessive_precision, clippy::manual_clamp)]
 fn approx_pow2(x: f32) -> f32 {
     const INFINITY_BITS: f32 = 0x7f80_0000 as f32;
     let f = x - libm::floorf(x);

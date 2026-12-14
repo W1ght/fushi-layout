@@ -469,8 +469,9 @@ pub fn log2f(x: f32) -> f32 {
             return x;
         }
         if (ix & 0x8000_0000) != 0 || ix.wrapping_mul(2) >= 0xff00_0000 {
-            // __math_invalidf(x)：(x - x) / (x - x)。
-            return (x - x) / (x - x);
+            // __math_invalidf(x)：glibc 算 (x - x) / (x - x)，NaN 的符号与载荷随指令集而变；
+            // 这里统一返回规范 NaN，保证各平台逐位相同（下游只按 NaN 处理）。
+            return f32::NAN;
         }
         // 次正规数先规格化。
         ix = (x * f32::from_bits(0x4b00_0000)).to_bits();
