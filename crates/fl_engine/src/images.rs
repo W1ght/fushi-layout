@@ -690,17 +690,6 @@ impl Intrinsic {
         [self.width, self.height]
     }
 
-    /// `aspect-ratio`（CSS Sizing 4 §5.1）：`auto && <ratio>` 只在没有自然比例时使用给定比例，
-    /// 单独的 `<ratio>` 总是取代自然比例；自然宽高仍用于双 auto 的默认尺寸。
-    pub(crate) fn with_aspect_ratio(mut self, ratio: Option<f64>, auto: bool) -> Self {
-        if let Some(r) = ratio.filter(|r| r.is_finite() && *r > 0.) {
-            if !auto || self.ratio.is_none() {
-                self.ratio = Some(r);
-            }
-        }
-        self
-    }
-
     /// 选图结果的密度换算：自然尺寸 = 像素尺寸 ÷ 密度（HTML §4.8.4.3.5 current pixel density）。
     fn scaled(mut self, density: f64) -> Self {
         if density.is_finite() && density > 0. {
@@ -722,7 +711,7 @@ impl Intrinsic {
                 .unwrap_or_else(|_| Self::new(Some(0.), Some(0.), None)),
             (Some("video"), Some(sel)) => Self::from_data(&sel.url)
                 .map(|i| i.scaled(sel.density))
-                .unwrap_or_else(|_| Self::new(Some(300.), Some(150.), None)),
+                .unwrap_or_default(),
             _ => Self::of(dom, id),
         }
     }
@@ -733,12 +722,13 @@ impl Intrinsic {
                 .attr(id, "src")
                 .and_then(|src| Self::from_data(src).ok())
                 .unwrap_or_else(|| Self::new(Some(0.), Some(0.), None)),
-            // LayoutVideo::CalculateIntrinsicSize：没有视频帧时用已加载的 poster 尺寸，
-            // 否则为默认 300×150（带 2:1 比例）。
+            // Blink `LayoutVideo::GetNaturalDimensions`：没有视频帧时用已加载的 poster 尺寸，
+            // 否则没有自然尺寸也没有自然比例（`PhysicalNaturalSizingInfo::None()`），
+            // 由替换元素尺寸算法取默认 300×150（见 aspect_ratio.rs `replaced_content_size`）。
             Some("video") => dom
                 .attr(id, "poster")
                 .and_then(|src| Self::from_data(src).ok())
-                .unwrap_or_else(|| Self::new(Some(300.), Some(150.), None)),
+                .unwrap_or_default(),
             Some("canvas") => {
                 let attr = |name, default| {
                     Some(
@@ -767,26 +757,6 @@ impl Intrinsic {
                 .and_then(|v| crate::inline_svg::intrinsic_length(v, font_size))
         };
         Self::new(length("width"), length("height"), dom.attr(id, "viewbox"))
-    }
-
-    /// CSS Images 3 §4.3。只有比例而没有固有宽高时，用包含块的可用宽度。
-    pub fn resolve(&self, w: Option<f64>, h: Option<f64>, available: f64) -> (f64, f64) {
-        match (w, h, self.ratio) {
-            (Some(w), Some(h), _) => (w, h),
-            (Some(w), None, Some(r)) => (w, w / r),
-            (None, Some(h), Some(r)) => (h * r, h),
-            (None, None, Some(r)) => {
-                let w = self
-                    .width
-                    .or_else(|| self.height.map(|h| h * r))
-                    .unwrap_or(available);
-                (w, w / r)
-            }
-            (_, _, None) => (
-                w.or(self.width).unwrap_or(300.),
-                h.or(self.height).unwrap_or(150.),
-            ),
-        }
     }
 }
 
@@ -822,12 +792,10 @@ mod tests {
         for byte in tile.encode_png().unwrap() {
             write!(src, "%{byte:02x}").unwrap();
         }
-        assert_eq!(
-            Intrinsic::from_data(&src)
-                .unwrap()
-                .resolve(None, Some(24.), 120.),
-            (36., 24.)
-        );
+        // 自然尺寸与比例（按比例缩放的尺寸算法见 aspect_ratio.rs `replaced_size` 的单测）。
+        let natural = Intrinsic::from_data(&src).unwrap();
+        assert_eq!(natural.size(), [Some(18.), Some(12.)]);
+        assert_eq!(natural.ratio, Some(1.5));
         let image = Image::from_data_url(&src).unwrap();
         let bitmap = image.rasterize(36, 24).unwrap();
         assert!(bitmap.pixels().iter().all(|p| p.red() == 255));

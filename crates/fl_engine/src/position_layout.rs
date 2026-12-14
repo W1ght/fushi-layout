@@ -1,5 +1,6 @@
 //! 绝对定位独立于正常流。按树序先完成祖先的尺寸与坐标，再以其内边距盒为包含块。
 //! 所有偏移均在视觉变换前应用，避免试排或父级外边距折叠将脱流元素重复移动。
+use super::aspect_ratio::{AutoSize, InlineSpace};
 use super::{
     snap_layout_unit, Direction, Display, LayoutContext, NodeId, NodeKind, Rect, WritingMode,
 };
@@ -313,14 +314,23 @@ impl LayoutContext<'_> {
                     }
                     _ => None,
                 };
-                if let Some(w) = self.aspect_auto_width(
-                    id,
-                    &s,
-                    cb.width,
-                    cb.width - l.unwrap_or(0.) - r.unwrap_or(0.),
-                    !table && l.is_some() && r.is_some(),
-                    inset_block,
-                ) {
+                // 双侧偏移的 auto 尺寸隐式拉伸（`normal`），单侧为 fit-content。
+                let inset_auto = |both: bool| {
+                    if both {
+                        AutoSize::StretchImplicit
+                    } else {
+                        AutoSize::FitContent
+                    }
+                };
+                let space = InlineSpace {
+                    containing: Some(cb.width),
+                    available: cb.width - l.unwrap_or(0.) - r.unwrap_or(0.),
+                    inline: inset_auto(!table && l.is_some() && r.is_some()),
+                    block: inset_auto(inset_block.is_some()),
+                    stretched_block: inset_block,
+                    out_of_flow: true,
+                };
+                if let Some(w) = self.aspect_auto_width(id, &s, space) {
                     return Some(w);
                 }
                 if !table && l.is_some() && r.is_some() {
@@ -337,7 +347,11 @@ impl LayoutContext<'_> {
             .map(|h| Self::to_content_size(h, vp, s.box_sizing))
             .or_else(|| {
                 // 有比例的盒在 height: auto 时由宽度换算，不随上下偏移拉伸。
-                if replaced || table || self.aspect_applies(id, &s) {
+                // 竖排盒的高度是行内轴，照常拉伸。
+                if replaced
+                    || table
+                    || (self.aspect_applies(id, &s) && !s.writing_mode.is_vertical())
+                {
                     None
                 } else {
                     Some((cb.height - mt - mb - vp - t? - b?).max(0.))

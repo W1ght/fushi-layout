@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "aspect_ratio.rs"]
 mod aspect_ratio;
+use aspect_ratio::InlineSpace;
 #[path = "cjk_spacing_layout.rs"]
 mod cjk_spacing_layout;
 #[path = "column_layout.rs"]
@@ -1374,48 +1375,6 @@ impl<'a> LayoutContext<'a> {
         (content_w, eff_ml, eff_mr)
     }
 
-    /// CSS Images 3 §4.3 和 CSS 2.1 §10.4：明确尺寸优先，双 auto 时尽量按固有比例施加约束。
-    fn replaced_content_size(
-        &self,
-        id: NodeId,
-        style: &ComputedStyle,
-        containing: f64,
-    ) -> (f64, f64) {
-        let hp =
-            style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
-        let vp =
-            style.padding[0] + style.padding[2] + style.border_width[0] + style.border_width[2];
-        let cb_h = self.containing_block_definite_height(id);
-        let width = self.width_override.get(&id).copied().or_else(|| {
-            self.resolve_length_raw(style.width, Some(containing))
-                .map(|w| Self::to_content_size(w, hp, style.box_sizing))
-        });
-        let height = self.height_override.get(&id).copied().or_else(|| {
-            self.resolve_length_raw(style.height, cb_h)
-                .map(|h| Self::to_content_size(h, vp, style.box_sizing))
-        });
-        // aspect-ratio 先作用于自然比例（CSS Sizing 4 §5.1），再进入默认尺寸算法。
-        let natural = if self.dom.tag_name(id) == Some("svg") {
-            crate::images::Intrinsic::svg_root(self.dom, id, style.font_size)
-        } else {
-            crate::images::Intrinsic::of_selected(self.dom, id, self.image_sources.get(&id))
-        }
-        .with_aspect_ratio(style.image.aspect.ratio, style.image.aspect.auto);
-        let available = (containing - hp - style.margin[1] - style.margin[3]).max(0.);
-        let (w, h) = natural.resolve(width, height, available);
-        let clamp_w = |v| self.clamp_content_width(v, style, containing, hp);
-        // quirks：替换元素的 min / max-height 百分比按可用块尺寸解析（quirky_sizing.rs）。
-        let min_max_h = self.replaced_min_max_percentage_base(id, cb_h);
-        let clamp_h = |v| self.clamp_content_height(v, style, min_max_h, vp);
-        if width.is_none() && height.is_none() && natural.ratio.is_some() && w > 0. && h > 0. {
-            let min_scale = (clamp_w(0.) / w).max(clamp_h(0.) / h);
-            let max_scale = (clamp_w(f64::INFINITY) / w).min(clamp_h(f64::INFINITY) / h);
-            let scale = 1_f64.min(max_scale).max(min_scale);
-            (clamp_w(w * scale), clamp_h(h * scale))
-        } else {
-            (clamp_w(w), clamp_h(h))
-        }
-    }
     /// CSS Transforms 1 §2：可变换元素是块级盒与原子行内级盒。非原子行内盒（非替换元素的
     /// `display: inline`）与 `display: contents` 不受 transform 影响；行内的替换元素
     /// （img / svg / canvas / iframe）是原子行内盒，照常变换。
@@ -3419,6 +3378,10 @@ impl<'a> LayoutContext<'a> {
                 self.resolve_length_raw(style.height, height_base)
                     .map(|h| Self::to_content_size(h, vp, style.box_sizing))
             })
+            // aspect-ratio：行内轴（高度）auto 隐式拉伸，块轴（宽度）确定时由比例换算。
+            .or_else(|| {
+                self.aspect_vertical_auto_height(id, &style, height_base, containing_height)
+            })
             .unwrap_or(containing_height - mt - mb - vp);
         self.prepare_size_keywords(id);
         let intrinsic_h = self.size_intrinsic.get(&id).copied();
@@ -3470,7 +3433,7 @@ impl<'a> LayoutContext<'a> {
         self.vertical_baselines.remove(&id);
         let is_vertical_flex =
             matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active;
-        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) = if style.grid.active {
+        let (mut resolved_content_w, natural_content_w, eff_mr, eff_ml) = if style.grid.active {
             // 竖排网格容器：行内轴为物理竖直方向（见 grid.rs）。
             let natural_w = self.layout_vertical_grid(
                 id,
@@ -3520,6 +3483,18 @@ impl<'a> LayoutContext<'a> {
             );
             (explicit_w.unwrap_or(natural_w), natural_w, mr, ml)
         };
+        // aspect-ratio：块轴（宽度）auto 时由边框盒高度按比例换算，自动最小尺寸为内容宽度；
+        // rl 的块起点在右侧，内容随之右移。
+        if explicit_w.is_none() {
+            if let Some(w) =
+                self.aspect_vertical_auto_width(id, &style, avail_content_h + vp, natural_content_w)
+            {
+                if w != resolved_content_w && effective_wm != WritingMode::VerticalLr {
+                    self.shift_subtree_x(id, w - resolved_content_w);
+                }
+                resolved_content_w = w;
+            }
+        }
         // 本盒块轴结束侧（rl 为左、lr 为右）：边框隔断；显式或受限宽度在流内内容之后
         // 留下的内容区余量与结束侧内边距并入留给后继兄弟的注解空白（同横排）。
         let (end_pad, end_border) = if effective_wm == WritingMode::VerticalLr {
@@ -5511,10 +5486,7 @@ impl<'a> LayoutContext<'a> {
                 None => match self.aspect_auto_width(
                     elem,
                     &style,
-                    avail_width,
-                    avail_width,
-                    false,
-                    None,
+                    InlineSpace::fit_content(avail_width),
                 ) {
                     Some(w) => w,
                     None => {

@@ -22,12 +22,13 @@ mod track;
 
 pub(super) use oof::GridOofArea;
 
+use super::aspect_ratio::{AutoSize, InlineSpace};
 use super::{
     floor_layout_unit, snap_layout_unit, ComputedStyle, Direction, Display, FlexItem, FlexItemKind,
     LayoutContext, LengthOrAuto, MinSize, NodeId, NodeKind, WritingMode,
 };
-use crate::style::grid_style::{Breadth, ContentAlign, Placement, SelfAlign, TrackList, TrackSize};
-use crate::style::{LengthPercentage, MaxSize};
+use crate::style::grid_style::{Breadth, ContentAlign, Placement, TrackList, TrackSize};
+use crate::style::{AlignItems, LengthPercentage, MaxSize};
 use oof::OofAxis;
 use place::{AxisLines, ItemSpec, Placed};
 use subgrid::SubgridMap;
@@ -356,16 +357,16 @@ fn stretches(a: ContentAlign) -> bool {
 }
 
 /// 自身对齐在区域内的物理偏移（从区域的物理起边量起）。`reversed` 表示逻辑起点在物理终边。
-fn self_offset(align: SelfAlign, free: f64, reversed: bool, physical_lr: bool) -> f64 {
+fn self_offset(align: AlignItems, free: f64, reversed: bool, physical_lr: bool) -> f64 {
     // left / right 只在物理水平轴上有意义，其余轴按 start 处理。
     match align {
-        SelfAlign::Left if physical_lr => return 0.,
-        SelfAlign::Right if physical_lr => return free,
+        AlignItems::Left if physical_lr => return 0.,
+        AlignItems::Right if physical_lr => return free,
         _ => {}
     }
     let logical = match align {
-        SelfAlign::End | SelfAlign::LastBaseline => free,
-        SelfAlign::Center => floor_layout_unit(free / 2.),
+        AlignItems::End | AlignItems::LastBaseline => free,
+        AlignItems::Center => floor_layout_unit(free / 2.),
         _ => 0.,
     };
     if reversed {
@@ -427,7 +428,7 @@ fn is_percent_height(cs: &ComputedStyle) -> bool {
 
 /// 横排网格块轴的自身对齐偏移：auto 外边距优先，其次 `align-self`。`baseline` 为
 /// 共享基线要求的偏移（只对单行项目给出）。
-fn block_delta(ma: [bool; 4], align: SelfAlign, rem: f64, baseline: Option<f64>) -> f64 {
+fn block_delta(ma: [bool; 4], align: AlignItems, rem: f64, baseline: Option<f64>) -> f64 {
     if ma[0] && ma[2] {
         rem / 2.
     } else if ma[0] {
@@ -436,7 +437,7 @@ fn block_delta(ma: [bool; 4], align: SelfAlign, rem: f64, baseline: Option<f64>)
         0.
     } else {
         match (align, baseline) {
-            (SelfAlign::Baseline, Some(b)) => b,
+            (AlignItems::Baseline, Some(b)) => b,
             (other, _) => self_offset(other, rem, false, false),
         }
     }
@@ -990,42 +991,55 @@ impl LayoutContext<'_> {
         })
     }
 
-    /// 网格项目的自身对齐（已把 auto 换成容器的 *-items，把 normal 换成 stretch / start）。
+    /// 网格项目的自身对齐：auto 换成容器的 *-items，flex-start / flex-end 换成 start / end；
+    /// `normal` 对替换元素换成 start（fit-content），对非替换元素保留，表示隐式拉伸
+    /// （Blink `AxisEdgeFromItemPosition`：`is_replaced ? kFitContent : kStretchImplicit`）。
+    /// 各轴的自动尺寸行为见 [`AutoSize::from_alignment`]。
     fn grid_self_align(
         &self,
         container: &ComputedStyle,
         item: &FlexItem,
         inline_axis: bool,
-    ) -> SelfAlign {
+    ) -> AlignItems {
         let (own, replaced) = match item.kind {
             FlexItemKind::Element(c) => {
                 let style = self.style(c);
-                let s = &style.grid;
                 (
                     if inline_axis {
-                        s.justify_self
+                        style.grid.justify_self
                     } else {
-                        s.align_self
+                        style.align_self
                     },
-                    // 带 aspect-ratio 的非替换项目同样有首选宽高比（CSS Grid 1 §6.2 normal）。
-                    crate::images::is_replaced(self.dom.tag_name(c))
-                        || self.aspect_applies(c, style),
+                    crate::images::is_replaced(self.dom.tag_name(c)),
                 )
             }
-            FlexItemKind::Anonymous(_) => (SelfAlign::Auto, false),
+            FlexItemKind::Anonymous(_) => (AlignItems::Auto, false),
         };
-        let v = match own {
-            SelfAlign::Auto if inline_axis => container.grid.justify_items,
-            SelfAlign::Auto => container.grid.align_items,
-            other => other,
+        let items = if inline_axis {
+            container.grid.justify_items
+        } else {
+            container.align_items
         };
-        match v {
-            // 有首选宽高比的项目（替换元素、带 aspect-ratio 的盒），normal 按 start 处理
-            // （Blink `ItemAlignment`）。
-            SelfAlign::Normal | SelfAlign::Auto if replaced => SelfAlign::Start,
-            SelfAlign::Normal | SelfAlign::Auto => SelfAlign::Stretch,
+        match own.or_items(items) {
+            AlignItems::Normal | AlignItems::Auto if replaced => AlignItems::Start,
+            AlignItems::Auto => AlignItems::Normal,
+            AlignItems::FlexStart => AlignItems::Start,
+            AlignItems::FlexEnd => AlignItems::End,
             other => other,
         }
+    }
+
+    /// 网格项目在某一轴上的 auto 尺寸是否拉伸到区域：显式 `stretch` 总是拉伸；`normal` 隐式拉伸，
+    /// 但项目有比例、且比例能由另一轴确定本轴时让给比例（`ratio_decides`）。
+    fn grid_item_stretches(align: AlignItems, ratio_decides: bool) -> bool {
+        AutoSize::from_alignment(align, false).stretches(ratio_decides)
+    }
+
+    /// 与网格同向（物理轴相同）且 `aspect-ratio` 适用的项目：块轴尺寸由比例从行内尺寸换算。
+    fn grid_item_ratio_parallel(&self, container: &ComputedStyle, c: NodeId) -> bool {
+        let cs = self.style(c);
+        cs.writing_mode.is_vertical() == container.writing_mode.is_vertical()
+            && self.aspect_applies(c, cs)
     }
 
     /// 横排网格：项目在网格区域内的内容宽度与相对区域物理左边的外边距盒偏移。
@@ -1042,14 +1056,21 @@ impl LayoutContext<'_> {
         let cs = self.style(c).clone();
         let (m, ma, hp, _) = self.flex_item_mbp(item);
         let align = self.grid_self_align(container, item, true);
+        let inline_auto = if ma[1] || ma[3] {
+            AutoSize::FitContent
+        } else {
+            AutoSize::from_alignment(align, false)
+        };
+        let space = InlineSpace {
+            inline: inline_auto,
+            ..InlineSpace::fit_content(area_w)
+        };
         let mut size = if let Some(px) = self.resolve_length_raw(cs.width, Some(area_w)) {
             Self::to_content_size(px, hp, cs.box_sizing)
-        } else if let Some(w) =
-            self.aspect_auto_width(c, &cs, area_w, area_w, align == SelfAlign::Stretch, None)
-        {
+        } else if let Some(w) = self.aspect_auto_width(c, &cs, space) {
             // aspect-ratio：高度确定时按比例取宽，否则按对齐拉伸或收缩适应，并受转移范围约束。
             w
-        } else if align == SelfAlign::Stretch && !ma[1] && !ma[3] {
+        } else if inline_auto != AutoSize::FitContent {
             (area_w - m[1] - m[3] - hp).max(0.)
         } else {
             // fit-content：min(max-content, max(min-content, 区域))。
@@ -1176,7 +1197,7 @@ impl LayoutContext<'_> {
         }
 
         // ---- 行（块轴）贡献，含基线对齐的补偿
-        let aligns: Vec<SelfAlign> = items
+        let aligns: Vec<AlignItems> = items
             .iter()
             .map(|it| self.grid_self_align(style, it, false))
             .collect();
@@ -1188,7 +1209,7 @@ impl LayoutContext<'_> {
         };
         for (k, it) in items.iter().enumerate() {
             let (r0, r1) = setup.placed.rows[k];
-            if aligns[k] == SelfAlign::Baseline && r1 == r0 + 1 && r0 < rows_n {
+            if aligns[k] == AlignItems::Baseline && r1 == r0 + 1 && r0 < rows_n {
                 max_ascent[r0] = max_ascent[r0].max(ascent(self, it));
             }
         }
@@ -1260,7 +1281,7 @@ impl LayoutContext<'_> {
                 }
                 FlexItemKind::Anonymous(_) => outer,
             };
-            if aligns[k] == SelfAlign::Baseline && r1 == r0 + 1 && r0 < rows_n {
+            if aligns[k] == AlignItems::Baseline && r1 == r0 + 1 && r0 < rows_n {
                 let shim = max_ascent[r0] - ascent(self, it);
                 outer += shim;
                 minimum += shim;
@@ -1367,7 +1388,7 @@ impl LayoutContext<'_> {
                 let row_sub = map.rows.is_some();
                 let stretch = !ma[0]
                     && !ma[2]
-                    && align == SelfAlign::Stretch
+                    && Self::grid_item_stretches(align, self.grid_item_ratio_parallel(style, c))
                     && matches!(cs.height, LengthOrAuto::Auto)
                     && !crate::images::is_replaced(self.dom.tag_name(c));
                 if row_sub {
@@ -1411,7 +1432,7 @@ impl LayoutContext<'_> {
                         }
                         // 只因百分比高度重排：按新尺寸重新求块轴对齐偏移。
                         let rem = area_h - m[0] - m[2] - h;
-                        let shift = if align == SelfAlign::Baseline && single_row {
+                        let shift = if align == AlignItems::Baseline && single_row {
                             Some(max_ascent[r0] - ascent(self, item))
                         } else {
                             None
@@ -1429,7 +1450,7 @@ impl LayoutContext<'_> {
                     item.border_cross = snap_layout_unit(target + vp_item);
                 }
             }
-            let shift = if align == SelfAlign::Baseline && single_row {
+            let shift = if align == AlignItems::Baseline && single_row {
                 Some(max_ascent[r0] - ascent(self, item))
             } else {
                 None
@@ -1446,7 +1467,7 @@ impl LayoutContext<'_> {
         let first_row: Vec<usize> = (0..n).filter(|&k| setup.placed.rows[k].0 == 0).collect();
         let first = if let Some(&k) = first_row
             .iter()
-            .find(|&&k| aligns[k] == SelfAlign::Baseline && setup.placed.rows[k].1 == 1)
+            .find(|&&k| aligns[k] == AlignItems::Baseline && setup.placed.rows[k].1 == 1)
         {
             Some(tops[k] - (max_ascent[0] - ascent(self, &items[k])) + max_ascent[0])
         } else {
@@ -1665,8 +1686,11 @@ impl LayoutContext<'_> {
             let resolved = self.resolve_length_raw(cs.height, Some(area_h));
             // 拉伸（含沿用列轴的 subgrid）：高度取区域高度。横排项目的高度是它的块尺寸，
             // 也一样拉伸（排版时以确定高度传入）。
+            // 隐式拉伸的比例项目宽度确定时，高度（行内轴）由比例从宽度换算。
+            let ratio_decides =
+                self.grid_item_ratio_parallel(style, c) && !matches!(cs.width, LengthOrAuto::Auto);
             let stretched = resolved.is_none()
-                && (align == SelfAlign::Stretch || map.columns.is_some())
+                && (Self::grid_item_stretches(align, ratio_decides) || map.columns.is_some())
                 && !ma[0]
                 && !ma[2];
             let mut h = if let Some(px) = resolved {
@@ -1698,7 +1722,7 @@ impl LayoutContext<'_> {
             widths[k] = w;
         }
         // ---- 块轴（物理水平）：基线共享与行尺寸。
-        let aligns: Vec<SelfAlign> = items
+        let aligns: Vec<AlignItems> = items
             .iter()
             .map(|it| self.grid_self_align(style, it, false))
             .collect();
@@ -1711,13 +1735,13 @@ impl LayoutContext<'_> {
         let mut max_ascent = vec![0f64; rows_n];
         for k in 0..n {
             let (r0, r1) = setup.placed.rows[k];
-            if aligns[k] == SelfAlign::Baseline && r1 == r0 + 1 && r0 < rows_n {
+            if aligns[k] == AlignItems::Baseline && r1 == r0 + 1 && r0 < rows_n {
                 max_ascent[r0] = max_ascent[r0].max(ascents[k]);
             }
         }
         let shim = |k: usize| -> Option<f64> {
             let (r0, r1) = setup.placed.rows[k];
-            (aligns[k] == SelfAlign::Baseline && r1 == r0 + 1 && r0 < rows_n)
+            (aligns[k] == AlignItems::Baseline && r1 == r0 + 1 && r0 < rows_n)
                 .then(|| max_ascent[r0] - ascents[k])
         };
         let mut row_contrib = Vec::with_capacity(n);
@@ -1866,11 +1890,12 @@ impl LayoutContext<'_> {
             }
             let mut w = widths[k];
             // 块轴拉伸：竖排项目拉伸其块尺寸，横排项目拉伸其行内尺寸（宽度），都以物理宽度传入。
-            let stretch = aligns[k] == SelfAlign::Stretch
-                && !ma[1]
-                && !ma[3]
-                && matches!(cs.width, LengthOrAuto::Auto)
-                && !crate::images::is_replaced(self.dom.tag_name(c));
+            let stretch =
+                Self::grid_item_stretches(aligns[k], self.grid_item_ratio_parallel(style, c))
+                    && !ma[1]
+                    && !ma[3]
+                    && matches!(cs.width, LengthOrAuto::Auto)
+                    && !crate::images::is_replaced(self.dom.tag_name(c));
             if row_sub || (stretch && (area_w - m[1] - m[3] - w).abs() > 1e-9) {
                 let target = self.clamp_content_width(
                     (area_w - m[1] - m[3] - hp_item).max(0.),
@@ -1904,9 +1929,9 @@ impl LayoutContext<'_> {
             } else {
                 match aligns[k] {
                     // 共享中央基线：块起点到基线的距离补齐到本行最大值。
-                    SelfAlign::Baseline => shim(k).unwrap_or(0.),
-                    SelfAlign::End | SelfAlign::LastBaseline => free,
-                    SelfAlign::Center => floor_layout_unit(free / 2.),
+                    AlignItems::Baseline => shim(k).unwrap_or(0.),
+                    AlignItems::End | AlignItems::LastBaseline => free,
+                    AlignItems::Center => floor_layout_unit(free / 2.),
                     _ => 0.,
                 }
             };
