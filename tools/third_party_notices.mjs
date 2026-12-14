@@ -265,6 +265,36 @@ const lockSet = new Set([...lock.matchAll(/\[\[package\]\]\nname = "([^"]+)"\nve
  *   copyrightNote: string | null, files: {file: string, id: string, kind: string}[], fileNote: string | null}} Crate
  */
 
+const vendorManifest = JSON.parse(readFileSync(join(ROOT, "third_party", "vendor.json"), "utf8"));
+
+/**
+ * 内置 crate 参与编译的源文件（vendor.json 的 `compiled`：文件或目录）开头注释里的版权行，取并集。
+ * 只读每个文件的前 80 行（文件头声明所在），按文件路径排序，保证结果稳定。
+ * @param {string} dir 内置目录名（third_party/ 下）
+ * @param {(rel: string) => boolean} [keep] 只取满足条件的文件
+ * @returns {string[]}
+ */
+function compiledHeaderCopyrights(dir, keep = () => true) {
+  const entry = vendorManifest.crates.find((/** @type {any} */ c) => c.dir === dir);
+  if (!entry) return [];
+  const base = join(ROOT, "third_party", dir);
+  /** @type {string[]} */
+  const files = [];
+  const walk = (/** @type {string} */ rel) => {
+    const abs = join(base, rel);
+    if (!existsSync(abs)) throw new Error(`vendor.json 的 compiled 条目不存在：third_party/${dir}/${rel}`);
+    if (statSync(abs).isDirectory()) for (const n of readdirSync(abs)) walk(`${rel}/${n}`);
+    else if (/\.(rs|c|h)$/.test(rel) && keep(rel)) files.push(rel);
+  };
+  for (const rel of entry.compiled) walk(rel);
+  const out = [];
+  for (const rel of files.sort()) {
+    const head = readText(join(base, rel)).split("\n").slice(0, 80).join("\n");
+    out.push(...copyrightLines(head));
+  }
+  return [...new Set(out)];
+}
+
 /** @param {{name: string, version: string, local: string | null, spdx: string}} t @returns {Crate} */
 function collect(t) {
   const key = `${t.name}@${t.version}`;
@@ -299,6 +329,8 @@ function collect(t) {
     fileNote = `crate 包内没有许可证文件，按 Cargo.toml 的 license = "${spdx}" 采用 SPDX ${chosen[0]} 标准文本`
       + (/ OR |\//.test(spdx) ? `（多选一许可，此处选 ${chosen[0]}）` : "");
   }
+  // 内置 crate：许可证文件之外，再并入编译源码文件头的版权行（例如 QuickJS 各源文件的作者）。
+  if (isVendored) copyrights.push(...compiledHeaderCopyrights(relative(join(ROOT, "third_party"), dir).replace(/\\/g, "/")));
   let copyrightNote = null;
   let uniq = [...new Set(copyrights)];
   // 只有年份、没有持有人的版权行（如「Copyright (c) 2016--2023」）不算数。
@@ -347,8 +379,8 @@ const extras = [
   {
     name: "QuickJS-ng（third_party/rquickjs-sys/quickjs/，编译进 rquickjs-sys）",
     spdx: "MIT",
-    copyrights: copyrightLines(quickjsText),
-    note: "全文取自 third_party/rquickjs-sys/quickjs/LICENSE",
+    copyrights: [...new Set([...copyrightLines(quickjsText), ...compiledHeaderCopyrights("rquickjs-sys", (rel) => rel.startsWith("quickjs/"))])],
+    note: "全文取自 third_party/rquickjs-sys/quickjs/LICENSE；版权行另并入 vendor.json 所列编译源文件的文件头",
     id: addText(quickjsText, "MIT", "QuickJS-ng"),
   },
   {

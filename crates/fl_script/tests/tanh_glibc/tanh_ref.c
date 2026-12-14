@@ -11,7 +11,8 @@
  * - 各分支阈值两侧：tanh 的 2^-55、1、22，expm1 的 0.5 ln2、1.5 ln2、56 ln2 与 2^-54；
  * - 特殊值：±0、±最小次正规数、±最小正规数、±最大有限数、±Inf、NaN。
  *
- * 编译：cc -O2 -o tanh_ref tanh_ref.c -lm（不要加 -ffast-math）。用法：tanh_ref > pairs.txt
+ * 编译：gcc -O2 -fno-builtin -o tanh_ref tanh_ref.c -lm（不要加 -ffast-math；-fno-builtin 防止编译器在编译期
+ * 折叠或内联 tanh，CI 另用 `nm -D` 断言 tanh 是从 glibc 动态导入的）。用法：tanh_ref > pairs.txt
  */
 #include <math.h>
 #include <stdint.h>

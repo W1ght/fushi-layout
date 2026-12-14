@@ -155,12 +155,21 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      - name: QuickJS 确定性数学（本平台实测；必须真的执行了这一个测试）
+      # 32 位两路跑 fl_script 的全部脚本测试（含 P12 的 NaN 载荷、确定性数学），其余平台只跑数学测试；
+      # 两种情况都核对实际执行数，过滤后 0 个也不会显示绿。
+      - name: QuickJS 脚本测试（32 位全量，其余平台确定性数学；核对执行数）
         run: |
           set -euo pipefail
-          cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests math_functions_use_deterministic_libm \
-            -- --exact 2>&1 | tee "$RUNNER_TEMP/math.log"
-          grep -Eq 'test result: ok\. 1 passed' "$RUNNER_TEMP/math.log"
+          if [[ "${{ matrix.target }}" == i686-* ]]; then
+            cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests 2>&1 | tee "$RUNNER_TEMP/script.log"
+            grep -q 'test nan_payload_survives_float64array_roundtrip ... ok' "$RUNNER_TEMP/script.log"
+            grep -q 'test math_functions_use_deterministic_libm ... ok' "$RUNNER_TEMP/script.log"
+            grep -Eq 'test result: ok\. [1-9][0-9]+ passed; 0 failed' "$RUNNER_TEMP/script.log"
+          else
+            cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests math_functions_use_deterministic_libm \
+              -- --exact 2>&1 | tee "$RUNNER_TEMP/script.log"
+            grep -Eq 'test result: ok\. 1 passed' "$RUNNER_TEMP/script.log"
+          fi
       - run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
       - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
         run: >-
@@ -475,7 +484,9 @@ jobs:
             echo "== $sym @0x$addr size 0x$size"
             objdump -d --no-show-raw-insn --start-address="0x$addr" --stop-address="$(printf '0x%x' $((0x$addr + 0x$size)))" "$libm"
           done
-          gcc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
+          # -fno-builtin：不让 GCC 在编译期常量折叠或内联 tanh，结果必须来自运行时动态链接的 glibc。
+          gcc -O2 -fno-builtin -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
+          nm -D "$RUNNER_TEMP/tanh_ref" | grep -E '^ +U tanh(@|$)' || { echo "tanh_ref 没有动态导入 glibc 的 tanh" >&2; exit 1; }
           "$RUNNER_TEMP/tanh_ref" > "$RUNNER_TEMP/tanh_pairs.txt"
           FL_TANH_PAIRS="$RUNNER_TEMP/tanh_pairs.txt" cargo test --locked --release -p fl_script --test script_tests \
             tanh_matches_reference_glibc -- --ignored --exact --nocapture
