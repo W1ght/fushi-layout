@@ -134,10 +134,34 @@ fn fractional_size_uses_a_shared_rounded_em() {
 
 #[test]
 #[ignore = "需要锁定的日文字体"]
-fn grouped_ruby_wraps_at_shared_opportunities() {
+fn short_grouped_ruby_moves_as_a_whole() {
+    // 基文 3 个字形、注音 5 个字形，属于 Blink `IsMonolithicRuby` 的整块：整列移到下一行，不在柱内断开。
     let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
       <style>body{font-family:var(--fl-font-japanese);width:4em}</style>
       <body>海風<ruby>川山林<rt>a b c</rt></ruby></body></html>"#;
+    let frame = render_html(
+        html,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts"),
+        &options(),
+    )
+    .unwrap();
+    let body = &frame.layout_dump.root.children[1];
+    let ruby = &body.children[0];
+    let bases = &ruby.texts[0].clusters;
+    assert!(body.texts[0].clusters[0].rects[0].y < bases[0].rects[0].y);
+    assert_eq!(bases[0].rects[0].y, bases[2].rects[0].y);
+    let reading = &ruby.children[0].texts[0].clusters;
+    assert!(reading.iter().all(|c| c.rects.len() == 1));
+}
+
+#[test]
+#[ignore = "需要锁定的日文字体"]
+fn grouped_ruby_wraps_at_shared_opportunities() {
+    // 注音 11 个字形，超过 Blink `IsMonolithicRuby` 的 8 字形上限，可在柱内断开。
+    // Chrome：「川山 / aaa」留在首行，「林 / bbb ccc」折到第二行。
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+      <style>body{font-family:var(--fl-font-japanese);width:4em}</style>
+      <body>海風<ruby>川山林<rt>aaa bbb ccc</rt></ruby></body></html>"#;
     let frame = render_html(
         html,
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts"),
