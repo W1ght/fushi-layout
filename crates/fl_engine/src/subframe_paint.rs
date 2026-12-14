@@ -16,18 +16,41 @@
 //! 各向异性的，帧格式只有标量半径，按面积等效的各向同性半径表达；路径裁剪（`push_path`）逐控制点
 //! 映射，任意仿射下精确；`push_outside` 的圆角矩形与 `push` 的裁剪同样映射（非轴对齐时带
 //! [`Clip::transform`]）；描边（`stroke`）的线宽是标量，只在两轴等比的轴对齐仿射下输出。
+//! 变换分组（`push_transform`）的矩阵 `M` 作用在子帧坐标上，分组内的命令照常经复合仿射 `m`
+//! 映射，所以分组矩阵换成共轭 `m·M·m⁻¹`（射影矩阵也精确），合成层标记 `layer` 原样保留；
+//! `m` 不可逆时子帧内容退化，分组矩阵取线性部分为零的仿射，按 CSS Transforms 1 §6 不绘制，
+//! 但仍与 `pop` 配对保持图层栈平衡。
+//! 效果图层（`push_effect`）的透明度与混合模式不随坐标变化；裁剪与 `push` 的裁剪同样映射；
+//! 滤镜函数中颜色矩阵不变，`blur()` 的两轴标准差在轴对齐仿射下按两轴缩放、否则同投影按面积
+//! 等效半径，`drop-shadow()` 同投影；`url(#id)` 的 SVG 滤镜换到本帧的图片表，用户空间原点经
+//! 仿射映射——滤镜图本身按 DPR 栅格化，不随子帧缩放、旋转变形，只在平移下精确。
+//! 字形描边（`glyph_stroke`）与 `glyph_run` 同样映射原点并复合线性变换；笔宽在字形线性变换之前
+//! 给出，随线性变换一起缩放，任意仿射下精确。
 //!
 //! 子帧里的图片在镜像或非轴对齐仿射下无法表达：图片命令只有轴对齐矩形，矢量表面里的嵌套
 //! `<image>` 又不解析（`images.rs` 关闭了 usvg 的 href 解析），这类图片不绘制。
-use super::{Affine, Clip, Command, DropShadow, Linear, PathVerb, Radii, Scene, AFFINE_IDENTITY};
+use super::{
+    Affine, Clip, Command, DropShadow, FilterOp, Linear, PathVerb, Radii, Scene, AFFINE_IDENTITY,
+};
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     fonts::{FontRegistry, LoadedFont},
     fragments::Rect,
     subframe::Subframe,
+    transform3d::{projective_inverse, projective_mul, Projective},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::fmt::Write;
+
+/// 子帧变换分组的矩阵换到本帧坐标：`m·M·m⁻¹`（见模块说明）。`m` 不可逆时为不可逆的零仿射。
+fn conjugate(m: &Affine, matrix: &Projective) -> Projective {
+    let [a, b, c, d, e, f] = *m;
+    let outer: Projective = [a, c, e, b, d, f, 0., 0., 1.];
+    match projective_inverse(&outer) {
+        Some(inverse) => projective_mul(&projective_mul(&outer, matrix), &inverse),
+        None => [0., 0., 0., 0., 0., 0., 0., 0., 1.],
+    }
+}
 
 /// 先作用 `inner` 再作用 `outer`。
 pub(crate) fn compose(outer: Affine, inner: Affine) -> Affine {
@@ -49,6 +72,53 @@ fn axis_aligned(m: &Affine) -> bool {
 
 fn point(m: &Affine, x: f64, y: f64) -> [f64; 2] {
     [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
+}
+
+/// 字形原点经复合仿射映射，线性变换与仿射的线性部分复合（轴对齐时逐轴缩放）。
+fn map_glyphs(
+    m: &Affine,
+    linear: Linear,
+    glyphs: &[PositionedGlyph],
+) -> (Linear, Vec<PositionedGlyph>) {
+    let [ma, mb, mc, md, me, mf] = *m;
+    let [a, b, c, d] = linear;
+    if axis_aligned(m) {
+        (
+            [a * ma, b * md, c * ma, d * md],
+            glyphs
+                .iter()
+                .map(|g| PositionedGlyph {
+                    glyph_id: g.glyph_id,
+                    x: me + g.x * ma,
+                    y: mf + g.y * md,
+                    x_advance: g.x_advance * ma,
+                    y_advance: g.y_advance * md,
+                })
+                .collect(),
+        )
+    } else {
+        (
+            [
+                ma * a + mc * b,
+                mb * a + md * b,
+                ma * c + mc * d,
+                mb * c + md * d,
+            ],
+            glyphs
+                .iter()
+                .map(|g| {
+                    let [x, y] = point(m, g.x, g.y);
+                    PositionedGlyph {
+                        glyph_id: g.glyph_id,
+                        x,
+                        y,
+                        x_advance: ma * g.x_advance + mc * g.y_advance,
+                        y_advance: mb * g.x_advance + md * g.y_advance,
+                    }
+                })
+                .collect(),
+        )
+    }
 }
 
 /// 镜像时交换四角（依次为左上、右上、右下、左下）：水平镜像左右互换，垂直镜像上下互换。
@@ -287,6 +357,7 @@ impl Scene {
         if let Some((key, _)) = self.foreign_fonts.iter().find(|(_, f)| {
             f.face_index == font.face_index
                 && (std::sync::Arc::ptr_eq(&f.data, &font.data) || f.data == font.data)
+                && f.instance == font.instance
         }) {
             return key.clone();
         }
@@ -311,6 +382,56 @@ impl Scene {
     ///
     /// 复合仿射轴对齐时，子文档的旧显示列表按同一映射并入本文档（见 [`Self::embed_legacy`]）；
     /// 旧显示列表不能表达旋转与斜切（与旋转盒一样不输出）。
+    /// 子帧的滤镜函数换到本帧坐标与图片表（见模块说明）。
+    fn map_filters(&mut self, images: &[String], m: &Affine, ops: &[FilterOp]) -> Vec<FilterOp> {
+        let [ma, mb, mc, md, ..] = *m;
+        let scale = (ma * md - mb * mc).abs().sqrt();
+        let axis = axis_aligned(m);
+        ops.iter()
+            .filter_map(|op| {
+                Some(match op {
+                    FilterOp::Matrix { values } => FilterOp::Matrix {
+                        values: values.clone(),
+                    },
+                    FilterOp::Blur { std_dev: [x, y] } => FilterOp::Blur {
+                        std_dev: if axis {
+                            [x * ma.abs(), y * md.abs()]
+                        } else {
+                            [x * scale, y * scale]
+                        },
+                    },
+                    FilterOp::DropShadow { shadow } => {
+                        let [dx, dy] = shadow.offset;
+                        FilterOp::DropShadow {
+                            shadow: DropShadow {
+                                offset: [ma * dx + mc * dy, mb * dx + md * dy],
+                                blur: shadow.blur * scale,
+                                color: shadow.color,
+                            },
+                        }
+                    }
+                    FilterOp::Svg {
+                        resource,
+                        origin: [x, y],
+                    } => {
+                        let src = images.get(*resource)?;
+                        let resource = match self.images.iter().position(|s| s == src) {
+                            Some(i) => i,
+                            None => {
+                                self.images.push(src.clone());
+                                self.images.len() - 1
+                            }
+                        };
+                        FilterOp::Svg {
+                            resource,
+                            origin: point(m, *x, *y),
+                        }
+                    }
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn embed(
         &mut self,
         child: &Subframe,
@@ -362,7 +483,7 @@ impl Scene {
             clip: Some(clip),
         });
         let axis = axis_aligned(&m);
-        let [ma, mb, mc, md, me, mf] = m;
+        let [ma, mb, mc, md, ..] = m;
         let mut run = VectorRun::default();
         for command in &child.frame.commands {
             match command {
@@ -376,6 +497,31 @@ impl Scene {
                 Command::Pop => {
                     run.flush(self, &m);
                     self.commands.push(Command::Pop);
+                }
+                Command::PushTransform { matrix, layer } => {
+                    run.flush(self, &m);
+                    self.commands.push(Command::PushTransform {
+                        matrix: conjugate(&m, matrix),
+                        layer: *layer,
+                    });
+                }
+                Command::PushEffect {
+                    opacity,
+                    blend,
+                    filter,
+                    backdrop,
+                    clip,
+                } => {
+                    run.flush(self, &m);
+                    let filter = self.map_filters(&child.frame.images, &m, filter);
+                    let backdrop = self.map_filters(&child.frame.images, &m, backdrop);
+                    self.commands.push(Command::PushEffect {
+                        opacity: *opacity,
+                        blend: *blend,
+                        filter,
+                        backdrop,
+                        clip: clip.as_ref().map(|c| map_clip(&m, c)),
+                    });
                 }
                 Command::PushShadow { shadows } => {
                     run.flush(self, &m);
@@ -491,49 +637,37 @@ impl Scene {
                     let Some(&font) = fonts.get(*font) else {
                         continue;
                     };
-                    let [a, b, c, d] = *linear;
-                    let (linear, glyphs): (Linear, Vec<PositionedGlyph>) = if axis {
-                        (
-                            [a * ma, b * md, c * ma, d * md],
-                            glyphs
-                                .iter()
-                                .map(|g| PositionedGlyph {
-                                    glyph_id: g.glyph_id,
-                                    x: me + g.x * ma,
-                                    y: mf + g.y * md,
-                                    x_advance: g.x_advance * ma,
-                                    y_advance: g.y_advance * md,
-                                })
-                                .collect(),
-                        )
-                    } else {
-                        (
-                            [
-                                ma * a + mc * b,
-                                mb * a + md * b,
-                                ma * c + mc * d,
-                                mb * c + md * d,
-                            ],
-                            glyphs
-                                .iter()
-                                .map(|g| {
-                                    let [x, y] = point(&m, g.x, g.y);
-                                    PositionedGlyph {
-                                        glyph_id: g.glyph_id,
-                                        x,
-                                        y,
-                                        x_advance: ma * g.x_advance + mc * g.y_advance,
-                                        y_advance: mb * g.x_advance + md * g.y_advance,
-                                    }
-                                })
-                                .collect(),
-                        )
-                    };
+                    let (linear, glyphs) = map_glyphs(&m, *linear, glyphs);
                     self.commands.push(Command::GlyphRun {
                         font,
                         font_size: *font_size,
                         font_weight: *font_weight,
                         color: *color,
+                        linear,
+                        glyphs,
+                    });
+                }
+                // 笔宽在字形线性变换之前给出，随复合后的 linear 一起变换，原样保留。
+                Command::GlyphStroke {
+                    font,
+                    font_size,
+                    font_weight,
+                    color,
+                    width,
+                    linear,
+                    glyphs,
+                } => {
+                    run.flush(self, &m);
+                    let Some(&font) = fonts.get(*font) else {
+                        continue;
+                    };
+                    let (linear, glyphs) = map_glyphs(&m, *linear, glyphs);
+                    self.commands.push(Command::GlyphStroke {
+                        font,
+                        font_size: *font_size,
+                        font_weight: *font_weight,
+                        color: *color,
+                        width: *width,
                         linear,
                         glyphs,
                     });

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/filter-effects,dict-mdx/blend-modes,dict-mdx/box-decoration">
+<title>MDX entry with backdrop-filter, mix-blend-mode and isolation</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<!--
+  形态说明（内容原创）：词条卡片叠在条纹底图上。覆盖：backdrop-filter 的模糊（边缘镜像延拓）
+  与颜色函数、圆角裁剪、半透明底色；mix-blend-mode 的 multiply / screen / difference /
+  color-dodge / luminosity；isolation:isolate 截断混合；带 spread 与 inset 的 box-shadow 模糊。
+-->
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 15px; color: #1b1b1b; }
+.stage { position: relative; height: 150px; background: repeating-linear-gradient(90deg, #f2c14e 0 12px, #2f7f9f 12px 24px); }
+.glass { position: absolute; left: 14px; top: 14px; width: 170px; height: 54px; padding: 6px; border-radius: 10px;
+  background: rgba(255, 255, 255, 0.35); backdrop-filter: blur(4px) saturate(160%); }
+.tint { position: absolute; left: 210px; top: 14px; width: 90px; height: 54px; backdrop-filter: grayscale(1) brightness(0.8); }
+.row { position: absolute; left: 14px; top: 90px; }
+.row span { display: inline-block; width: 46px; height: 40px; margin-right: 4px; background: #c0392b; color: #fff; text-align: center; }
+.m { mix-blend-mode: multiply; } .s { mix-blend-mode: screen; } .d { mix-blend-mode: difference; }
+.c { mix-blend-mode: color-dodge; } .l { mix-blend-mode: luminosity; }
+.iso { isolation: isolate; display: inline-block; background: #ffffff; }
+.card { margin-top: 14px; width: 260px; padding: 10px; border-radius: 8px;
+  box-shadow: 0 2px 6px 1px rgba(0, 0, 0, 0.35), inset 0 0 10px 2px rgba(47, 127, 159, 0.4); }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="glass">headword <b>lumen</b><br>light passing through</div>
+  <div class="tint">grey note</div>
+  <div class="row"><span class="m">mul</span><span class="s">scr</span><span class="d">dif</span><span class="c">dod</span><span class="iso"><span class="l">lum</span></span></div>
+</div>
+<div class="card">A card whose blurred outer and inner shadows share the same kernel as filters.</div>
+</body>
+</html>

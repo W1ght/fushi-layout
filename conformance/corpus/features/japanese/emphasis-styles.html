@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/emphasis-styles">
+<title>Japanese text-emphasis shapes, fills, strings and positions</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 20px; }
+.dot { text-emphasis-style: dot; }
+.dot-o { text-emphasis-style: open dot; }
+.circle { text-emphasis-style: circle; }
+.circle-o { text-emphasis-style: open circle; }
+.double { text-emphasis-style: double-circle; }
+.double-o { text-emphasis-style: open double-circle; }
+.tri { text-emphasis-style: triangle; }
+.tri-o { text-emphasis-style: open triangle; }
+.sesame { text-emphasis-style: sesame; }
+.sesame-o { text-emphasis-style: open sesame; }
+.auto { text-emphasis: filled #0e7490; }
+.auto-o { text-emphasis: open #a21caf; }
+.str { text-emphasis: "※" #b45309; }
+.str2 { text-emphasis-style: "★☆"; }
+.under { text-emphasis-position: under right; }
+.vert { writing-mode: vertical-rl; height: 14em; }
+.left { text-emphasis-position: over left; }
+.tcy { text-combine-upright: all; }
+</style>
+</head>
+<body>
+<p><span class="dot">黒点</span><span class="dot-o">白点</span><span class="circle">黒丸</span><span class="circle-o">白丸</span><span class="double">二重</span><span class="double-o">蛇目</span></p>
+<p><span class="tri">三角</span><span class="tri-o">白三角</span><span class="sesame">胡麻</span><span class="sesame-o">白胡麻</span><span class="auto">自動の形</span><span class="auto-o">白い自動</span></p>
+<p><span class="str">文字列の印</span>と<span class="str2">先頭だけ</span>、空白 と「約物」にも。</p>
+<p class="under"><span class="circle">下側</span><span class="str">下の印</span><span class="auto">下の自動</span></p>
+<div class="vert">
+  <p><span class="auto">縦の自動は胡麻</span>、<span class="dot">縦の黒点</span>、<span class="str">縦の印</span>。</p>
+  <p class="left"><span class="circle">左側の丸</span>と<span class="tri-o">左の三角</span>、令和<span class="tcy sesame">12</span>年。</p>
+</div>
+</body>
+</html>

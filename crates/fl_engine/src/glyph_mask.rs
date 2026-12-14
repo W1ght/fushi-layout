@@ -284,10 +284,24 @@ impl Cache<'_> {
 }
 
 impl<'a> FaceState<'a> {
-    fn new(data: &'a [u8], index: u32, weight: u16) -> Option<FaceState<'a>> {
+    fn new(
+        data: &'a [u8],
+        index: u32,
+        weight: u16,
+        instance: Option<&fl_engine::fonts::font_match::FontInstance>,
+    ) -> Option<FaceState<'a>> {
         let font = FontRef::from_index(data, index).ok()?;
-        // Blink 对可变字体按 font-weight 设置 wght 轴，坐标经 avar 归一化。
-        let location = font.axes().location([("wght", f32::from(weight))]);
+        // 字体匹配得到实例时取实例的全部轴坐标（fl-display/2 字体条目的 `variations`），
+        // 否则 Blink 对可变字体按 font-weight 设置 wght 轴；坐标都经 avar 归一化。
+        let location = match instance {
+            Some(instance) => font.axes().location(
+                instance
+                    .resolved_variations()
+                    .into_iter()
+                    .map(|(tag, value)| (skrifa::Tag::new(&tag), value)),
+            ),
+            None => font.axes().location([("wght", f32::from(weight))]),
+        };
         Some(FaceState {
             outlines: font.outline_glyphs(),
             coords: location.coords().to_vec(),
@@ -341,8 +355,9 @@ impl<'a> FaceState<'a> {
     }
 }
 
-/// 一次文字绘制的参数。
-pub(crate) struct Run<'a> {
+/// 一次文字绘制的参数。字体与缓存同寿命（`'a`）；字形列表只在本次绘制里借用（`'g`），
+/// 变换分组按轴改写坐标时传入的是临时映射的字形。
+pub(crate) struct Run<'a, 'g> {
     pub(crate) font: &'a fl_engine::fonts::LoadedFont,
     /// 帧内字体下标，用作缓存键。
     pub(crate) font_index: usize,
@@ -350,7 +365,7 @@ pub(crate) struct Run<'a> {
     pub(crate) font_size: f64,
     pub(crate) dpr: f64,
     pub(crate) linear: Linear,
-    pub(crate) glyphs: &'a [PositionedGlyph],
+    pub(crate) glyphs: &'g [PositionedGlyph],
     pub(crate) color: [u8; 4],
     /// 画布不透明且未进入透明度分组时，Skia 才保留 LCD 文字。
     pub(crate) opaque_target: bool,
@@ -597,7 +612,7 @@ impl MaskSink for Pixmap {
 pub(crate) fn draw<'a>(
     surface: &mut Pixmap,
     cache: &mut Cache<'a>,
-    run: &Run<'a>,
+    run: &Run<'a, '_>,
 ) -> Result<bool, String> {
     draw_into(surface, cache, run)
 }
@@ -606,7 +621,7 @@ pub(crate) fn draw<'a>(
 pub(crate) fn draw_into<'a, S: MaskSink>(
     sink: &mut S,
     cache: &mut Cache<'a>,
-    run: &Run<'a>,
+    run: &Run<'a, '_>,
 ) -> Result<bool, String> {
     let platform = cache.platform;
     let [a, b, c, d] = run.linear;
@@ -630,7 +645,14 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     let Some(state) = cache
         .faces
         .entry((run.font_index, run.font_weight))
-        .or_insert_with(|| FaceState::new(&run.font.data, run.font.face_index, run.font_weight))
+        .or_insert_with(|| {
+            FaceState::new(
+                &run.font.data,
+                run.font.face_index,
+                run.font_weight,
+                run.font.instance.as_deref(),
+            )
+        })
     else {
         return Ok(false);
     };

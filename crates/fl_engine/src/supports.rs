@@ -100,7 +100,11 @@ fn term(group: &str, depth: usize) -> Option<bool> {
         ),
         // font-kerning、font-variant-*、font-feature-settings 等由 font_features 模块解析。
         // 名称已小写；值保留原大小写，避免改动字符串里的特性标签。
-        _ => crate::font_features::supports(&name, raw_value.trim()).unwrap_or(false),
+        // 其余字体匹配负责的属性（font-weight / font-stretch / font-style / 可变轴 / 光学尺寸）
+        // 交给 font_match；两个模块认领的属性名互不相交。
+        other => crate::font_features::supports(other, raw_value.trim())
+            .or_else(|| crate::fonts::font_match::supports(other, value))
+            .unwrap_or(false),
     })
 }
 

@@ -1,6 +1,5 @@
 //! CSS Filter Effects 1 的逐通道颜色函数。按 sRGB 非预乘通道计算，
 //! 每步单独保留，以便在两个矩阵之间钳制越界值。
-use super::ComputedStyle;
 use crate::frame::{Command, Scene};
 
 pub(crate) type Matrix = [f32; 20];
@@ -8,23 +7,11 @@ const IDENTITY: Matrix = [
     1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0.,
 ];
 
-pub(super) fn apply(
-    style: &mut ComputedStyle,
-    parent: &ComputedStyle,
-    key: &str,
-    value: &str,
-) -> bool {
-    if key != "filter" {
-        return false;
-    }
-    if value.eq_ignore_ascii_case("inherit") {
-        style.color_filters.clone_from(&parent.color_filters);
-    } else if let Some(filters) = parse(value) {
-        style.color_filters = filters;
-    }
-    true
-}
+// `filter` 的级联由 fx_style 负责：全部是颜色函数时它把矩阵写进 `color_filters`，
+// 本模块只提供矩阵系数与单幅 SVG 图片的预着色。
 
+/// 只供单元测试校验矩阵链；声明解析见 fx_style::parse_list。
+#[cfg(test)]
 fn parse(raw: &str) -> Option<Vec<Matrix>> {
     let lower = raw.trim().to_ascii_lowercase();
     let mut s = lower.as_str();
@@ -44,7 +31,7 @@ fn parse(raw: &str) -> Option<Vec<Matrix>> {
     (!filters.is_empty()).then_some(filters)
 }
 
-fn matrix(name: &str, arg: &str) -> Option<Matrix> {
+pub(super) fn matrix(name: &str, arg: &str) -> Option<Matrix> {
     let mut m = IDENTITY;
     if name == "hue-rotate" {
         let angle = if arg.is_empty() {
@@ -124,9 +111,9 @@ fn matrix(name: &str, arg: &str) -> Option<Matrix> {
 
 /// 只在图层的全部可见内容来自同一 SVG 时将滤镜封装进那份图像。
 /// 多图层不能逐项预着色，否则半透明叠合会使用错误的输入颜色。
-pub(crate) fn finish(scene: &mut Scene, start: usize, filters: &[Matrix]) {
+pub(crate) fn finish(scene: &mut Scene, start: usize, filters: &[Matrix]) -> bool {
     if filters.is_empty() {
-        return;
+        return false;
     }
     let mut image = None;
     for (i, command) in scene.commands[start..].iter().enumerate() {
@@ -134,19 +121,23 @@ pub(crate) fn finish(scene: &mut Scene, start: usize, filters: &[Matrix]) {
             Command::Image { resource, .. } if image.is_none() => {
                 image = Some((start + i, *resource))
             }
-            Command::Push { .. } | Command::Pop => {}
+            // 元素自己的 push_effect 图层在烘焙成功后由调用方去掉颜色矩阵。
+            Command::Push { .. }
+            | Command::PushTransform { .. }
+            | Command::PushEffect { .. }
+            | Command::Pop => {}
             Command::Box { color, .. } | Command::GlyphRun { color, .. } if color[3] == 0 => {}
-            _ => return,
+            _ => return false,
         }
     }
     let Some((i, index)) = image else {
-        return;
+        return false;
     };
     let Some(source) = scene.images.get(index) else {
-        return;
+        return false;
     };
     let Some(svg) = crate::images::colored_svg(source, filters) else {
-        return;
+        return false;
     };
     let slot = scene
         .images
@@ -159,6 +150,7 @@ pub(crate) fn finish(scene: &mut Scene, start: usize, filters: &[Matrix]) {
     if let Command::Image { resource, .. } = &mut scene.commands[i] {
         *resource = slot;
     }
+    true
 }
 
 #[cfg(test)]

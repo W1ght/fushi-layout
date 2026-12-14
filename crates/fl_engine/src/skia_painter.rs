@@ -6,7 +6,10 @@ use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
     frame::{
-        drop_shadow, Clip, Command, DropShadow, FillRule, Frame, Linear, PathVerb, Radii, SCHEMA,
+        drop_shadow,
+        effect::{self, Edge},
+        BlendMode, Clip, Command, DropShadow, FillRule, FilterOp, Frame, Linear, PathVerb, Radii,
+        SCHEMA,
     },
     images::Image,
     style::inset_radii,
@@ -294,7 +297,7 @@ fn draw_image(
 
 #[path = "windows_face.rs"]
 mod windows_face;
-use windows_face::weighted;
+use windows_face::{instanced, weighted};
 
 #[path = "skia_glyphs.rs"]
 mod skia_glyphs;
@@ -372,6 +375,7 @@ fn draw_glyphs(
     color: [u8; 4],
     source: &fl_engine::fonts::LoadedFont,
     weight: u16,
+    embolden: bool,
 ) -> Result<(), String> {
     if glyphs.is_empty() || color[3] == 0 || size == 0. {
         return Ok(());
@@ -390,12 +394,15 @@ fn draw_glyphs(
         .set_edging(Edging::SubpixelAntiAlias);
     // 正常水平轴使用 Skia 的四分之一像素字形缓存相位。在 f64 中先取相位，
     // 避免把视口绝对坐标先转 f32 后，接近 1/8 像素的笔尖被进位到下一相位。
-    // 变换文字在应用矩阵后才能确定设备像素位置，留给 Skia 处理。
+    // 变换文字在应用矩阵后才能确定设备像素位置，留给 Skia 处理；`push_transform`
+    // 分组里画布矩阵不是单位矩阵，局部坐标上的相位没有意义，同样交给 Skia
+    // （旋转、斜切时两个轴都取四分之一相位并关闭 hinting）。
     // 设备字号超过 256px 时 Skia 改按轮廓在精确位置填充（见
     // [`skia_draws_glyphs_as_paths`]），此时没有缓存相位，预先量化会让字形整体错开
     // 最多 1/8 设备像素；Chrome 同样走轮廓分支，字形落在未量化的笔尖上。
+    let untransformed = canvas.local_to_device_as_3x3().is_identity();
     let as_paths = skia_draws_glyphs_as_paths(device_size);
-    let phase = horizontal && linear == [1., 0., 0., 1.] && !as_paths;
+    let phase = untransformed && horizontal && linear == [1., 0., 0., 1.] && !as_paths;
     let count = face.count_glyphs();
     let mut ids = Vec::with_capacity(glyphs.len());
     let mut positions = Vec::with_capacity(glyphs.len());
@@ -408,7 +415,7 @@ fn draw_glyphs(
         let x = if phase { device_phase(x) } else { x as f32 };
         let y = glyph.y * dpr;
         // 侧转文字的字形局部 x 轴对应视口 y 轴，也要在转 f32 之前确定缓存相位。
-        let y = if linear == [0., 1., -1., 0.] && !as_paths {
+        let y = if untransformed && linear == [0., 1., -1., 0.] && !as_paths {
             device_phase(y)
         } else {
             y as f32
@@ -431,7 +438,19 @@ fn draw_glyphs(
         );
     }
     let save = canvas.save();
-    if b == 0. && c == 0. && d == 1. && a > 0. && a < 1. {
+    let compressed = b == 0. && c == 0. && d == 1. && a > 0. && a < 1.;
+    // 合成粗体：Blink 的 SkFont 字号是 CSS px，DPR 由画布矩阵施加，Skia 按 SkFont 字号
+    // 插值伪粗体的描边宽度。字号里已乘 DPR 时描边会按设备字号插值，因此改在 CSS 坐标里画。
+    font.set_embolden(embolden);
+    if embolden && !compressed {
+        font.set_size(size as f32);
+        for p in &mut positions {
+            p.x /= dpr as f32;
+            p.y /= dpr as f32;
+        }
+        canvas.scale((dpr as f32, dpr as f32));
+    }
+    if compressed {
         // 横向压缩在 CSS 坐标中进行，再整体映射到设备像素。把 DPR 提前
         // 乘进字号会改变 DirectWrite 对纵中横缩放字形的栅格化。
         font.set_size(size as f32);
@@ -460,9 +479,157 @@ fn draw_glyphs(
 
 /// 图层栈条目。`Save` 记录当前画布上的保存点；`Shadow` 表示随后的命令画进独立的
 /// 透明表面，出栈时再按投影合成到下一层画布。
-enum Saved<'a> {
+/// 投影已按进入时的画布矩阵映射（偏移经线性部分，模糊按行列式平方根，同通用绘制端）。
+enum Saved {
     Save(usize),
-    Shadow(&'a [DropShadow]),
+    Shadow(Vec<DropShadow>),
+    /// fl-display/2 `push_effect`：独立透明表面，出栈时滤镜后按透明度与混合模式合成。
+    /// 滤镜同投影，已按进入时的画布矩阵映射。
+    Effect(f64, BlendMode, Vec<FilterOp>),
+}
+
+/// 直接使用 Skia 的混合模式，与 Chromium 合成效果层时相同。
+fn sk_blend(mode: BlendMode) -> skia_safe::BlendMode {
+    use skia_safe::BlendMode as B;
+    match mode {
+        BlendMode::Normal => B::SrcOver,
+        BlendMode::Multiply => B::Multiply,
+        BlendMode::Screen => B::Screen,
+        BlendMode::Overlay => B::Overlay,
+        BlendMode::Darken => B::Darken,
+        BlendMode::Lighten => B::Lighten,
+        BlendMode::ColorDodge => B::ColorDodge,
+        BlendMode::ColorBurn => B::ColorBurn,
+        BlendMode::HardLight => B::HardLight,
+        BlendMode::SoftLight => B::SoftLight,
+        BlendMode::Difference => B::Difference,
+        BlendMode::Exclusion => B::Exclusion,
+        BlendMode::Hue => B::Hue,
+        BlendMode::Saturation => B::Saturation,
+        BlendMode::Color => B::Color,
+        BlendMode::Luminosity => B::Luminosity,
+        BlendMode::PlusLighter => B::Plus,
+    }
+}
+
+/// 画布矩阵（「CSS px × DPR → 设备像素」）换成 CSS px 之间的绘制空间。
+fn canvas_space(canvas: &Canvas, dpr: f64) -> crate::transform_raster::Space {
+    let m = canvas.local_to_device_as_3x3();
+    let k = |i: usize| f64::from(m[i]);
+    crate::transform_raster::Space([k(0), k(1), k(2) / dpr, k(3), k(4), k(5) / dpr, 0., 0., 1.])
+}
+
+/// 把画布读回为预乘 RGBA8，供两端共用的滤镜运算使用。
+fn read_rgba(canvas: &Canvas, dims: (i32, i32)) -> Result<Vec<u8>, String> {
+    let rgba = ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None);
+    let mut pixels = vec![0u8; dims.0 as usize * dims.1 as usize * 4];
+    if !canvas.read_pixels(&rgba, &mut pixels, rgba.min_row_bytes(), (0, 0)) {
+        return Err("无法读回效果图层".into());
+    }
+    Ok(pixels)
+}
+
+fn rgba_image(pixels: &[u8], dims: (i32, i32)) -> Result<skia_safe::Image, String> {
+    let info = ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None);
+    images::raster_from_data(&info, Data::new_copy(pixels), info.min_row_bytes())
+        .ok_or_else(|| "Skia 无法创建效果图像".to_owned())
+}
+
+/// `push_effect` 入栈：读取父层像素，运行背景滤镜，按边框盒圆角裁剪画入新表面底部。
+fn backdrop_layer(
+    parent: &Canvas,
+    layer: &mut skia_safe::Surface,
+    dims: (i32, i32),
+    frame: &Frame,
+    backdrop: &[FilterOp],
+    clip: Option<&Clip>,
+) -> Result<(), String> {
+    let Some(clip) = clip.filter(|_| !backdrop.is_empty()) else {
+        return Ok(());
+    };
+    let (w, h) = (dims.0 as usize, dims.1 as usize);
+    let mut pixels = read_rgba(parent, dims)?;
+    // 裁剪在局部坐标里：作用范围取经画布矩阵映射后的外包矩形，滤镜参数同样映射。
+    let space = canvas_space(parent, frame.dpr);
+    let region = effect::device_region(
+        &space.map_bounds(&clip.rect, clip.transform),
+        frame.dpr,
+        w,
+        h,
+    );
+    effect::apply(
+        &mut pixels,
+        w,
+        h,
+        frame.dpr,
+        &space.map_filters(backdrop),
+        &frame.images,
+        region,
+        Edge::Mirror,
+    );
+    let image = rgba_image(&pixels, dims)?;
+    let canvas = layer.canvas();
+    let save = canvas.save();
+    // 图层表面沿用父画布矩阵：圆角裁剪按局部坐标施加，像素按设备坐标贴回。
+    match clip.transform {
+        None => {
+            canvas.clip_rrect(shape(clip.rect, clip.radii, frame.dpr), None, true);
+        }
+        Some([a, b, cc, d, e, f]) => {
+            let px = |v: f64| (v * frame.dpr) as f32;
+            canvas.concat(&Matrix::new_all(
+                px(a),
+                px(cc),
+                px(e),
+                px(b),
+                px(d),
+                px(f),
+                0.,
+                0.,
+                1.,
+            ));
+            canvas.clip_rrect(shape(clip.rect, clip.radii, 1.), None, true);
+        }
+    }
+    canvas.reset_matrix();
+    canvas.draw_image(image, (0., 0.), None);
+    canvas.restore_to_count(save);
+    Ok(())
+}
+
+/// `push_effect` 出栈：读回图层运行滤镜链，再以 Skia 原生的透明度与混合模式画到父层。
+fn composite_effect(
+    parent: &Canvas,
+    layer: &mut skia_safe::Surface,
+    dims: (i32, i32),
+    frame: &Frame,
+    (opacity, blend, filter): (f64, BlendMode, &[FilterOp]),
+) -> Result<(), String> {
+    if !opacity.is_finite() || opacity <= 0. {
+        return Ok(());
+    }
+    let (w, h) = (dims.0 as usize, dims.1 as usize);
+    let mut pixels = read_rgba(layer.canvas(), dims)?;
+    effect::apply(
+        &mut pixels,
+        w,
+        h,
+        frame.dpr,
+        filter,
+        &frame.images,
+        [0, 0, w, h],
+        Edge::Decal,
+    );
+    let image = rgba_image(&pixels, dims)?;
+    let mut paint = Paint::default();
+    paint.set_alpha_f(opacity.clamp(0., 1.) as f32);
+    paint.set_blend_mode(sk_blend(blend));
+    // 图层像素已在设备坐标：暂时撤掉父层的分组矩阵，父层裁剪仍然生效。
+    let save = parent.save();
+    parent.reset_matrix();
+    parent.draw_image(image, (0., 0.), Some(&paint));
+    parent.restore_to_count(save);
+    Ok(())
 }
 
 /// fl-display/2 `push_path`：视口 CSS px 路径映射到设备像素。
@@ -564,11 +731,153 @@ fn composite_shadow(
     );
     let image = images::raster_from_data(&info, Data::new_copy(&out.pixels), info.min_row_bytes())
         .ok_or("Skia 无法创建投影图像")?;
+    // 合成结果已在设备像素：暂时撤掉父层的分组矩阵，父层裁剪仍然生效。
+    parent.save();
+    parent.reset_matrix();
     parent.draw_image(image, (out.x as f32, out.y as f32), None);
+    parent.restore();
     Ok(())
 }
 
+/// `-webkit-text-stroke`：Blink 以描边画笔绘制同一组字形（Skia 走字形路径），
+/// 笔宽为 CSS px 乘以 DPR，斜接上限 4，平头端点。
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph_stroke(
+    canvas: &Canvas,
+    dpr: f64,
+    face: &Typeface,
+    size: f64,
+    linear: Linear,
+    glyphs: &[PositionedGlyph],
+    color: [u8; 4],
+    width: f64,
+) -> Result<(), String> {
+    use skia_safe::paint;
+    if glyphs.is_empty() || color[3] == 0 || size == 0. || width <= 0. {
+        return Ok(());
+    }
+    let mut font = Font::new(face.clone(), (size * dpr) as f32);
+    font.set_subpixel(true)
+        .set_hinting(FontHinting::Normal)
+        .set_edging(Edging::AntiAlias);
+    let count = face.count_glyphs();
+    let mut ids = Vec::with_capacity(glyphs.len());
+    let mut positions = Vec::with_capacity(glyphs.len());
+    for glyph in glyphs {
+        if usize::from(glyph.glyph_id) >= count {
+            return Err("字形编号越界".into());
+        }
+        ids.push(glyph.glyph_id);
+        positions.push(Point::new((glyph.x * dpr) as f32, (glyph.y * dpr) as f32));
+    }
+    let mut brush = ink(color);
+    brush
+        .set_anti_alias(true)
+        .set_style(paint::Style::Stroke)
+        .set_stroke_width((width * dpr) as f32)
+        .set_stroke_miter(4.)
+        .set_stroke_cap(paint::Cap::Butt)
+        .set_stroke_join(paint::Join::Miter);
+    let save = canvas.save();
+    if linear != [1., 0., 0., 1.] {
+        // 与填充相同：字形原点已含变换，逆映射后由画布变换只作用于轮廓。
+        let [a, b, c, d] = linear.map(|k| k as f32);
+        let transform = Matrix::new_all(a, c, 0., b, d, 0., 0., 0., 1.);
+        let Some(inverse) = transform.invert() else {
+            canvas.restore_to_count(save);
+            return Ok(());
+        };
+        inverse.map_points_inplace(&mut positions);
+        canvas.concat(&transform);
+    }
+    canvas.draw_glyphs_at(&ids, positions.as_slice(), (0., 0.), &font, &brush);
+    canvas.restore_to_count(save);
+    Ok(())
+}
+
+/// 帧字体条目对应的 Skia 字体实例，按 (字体, 字重) 缓存。fl-display/2：条目带实例坐标时
+/// 按坐标实例化（忽略字重），否则按字重设 wght。
+fn instance_face<'m>(
+    instances: &'m mut BTreeMap<(usize, u16), Typeface>,
+    faces: &[Typeface],
+    key: &fl_engine::frame::FontKey,
+    font: usize,
+    weight: u16,
+) -> Result<&'m Typeface, String> {
+    use std::collections::btree_map::Entry;
+    Ok(match instances.entry((font, weight)) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => {
+            let base = faces.get(font).ok_or("字体索引越界")?;
+            e.insert(if key.variations.is_empty() {
+                weighted(base, key.face_index, weight)?
+            } else {
+                let coords: Vec<([u8; 4], f32)> = key
+                    .variations
+                    .iter()
+                    .filter_map(|v| Some((v.tag_bytes()?, v.value)))
+                    .collect();
+                instanced(base, key.face_index, &coords)?
+            })
+        }
+    })
+}
+
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
+    render(frame, fonts, true)
+}
+
+/// 合成层分组：与通用绘制端共用 cc 的栅格比例、双线性采样与边缘抗锯齿
+/// （`transform_raster::composite_group`），层内容由本绘制端在透明画布上栅格化，
+/// 结果按设备坐标叠到画布上，仍受当前裁剪与图层约束。
+fn composite_layer(
+    canvas: &Canvas,
+    frame: &Frame,
+    fonts: &FontRegistry,
+    group: &[Command],
+    matrix: &[f64; 9],
+    dims: (i32, i32),
+) -> Result<(), String> {
+    let dpr = frame.dpr;
+    // 画布矩阵把「CSS px × DPR」映射到设备像素，行主序与 `Projective` 一致。
+    let ctm = canvas.local_to_device_as_3x3();
+    let ctm: [f64; 9] = std::array::from_fn(|i| f64::from(ctm[i]));
+    let device = fl_engine::transform3d::projective_mul(
+        &ctm,
+        &fl_engine::transform3d::projective_mul(&[dpr, 0., 0., 0., dpr, 0., 0., 0., 1.], matrix),
+    );
+    let mut layer = Pixmap::new(dims.0 as u32, dims.1 as u32).ok_or("无法分配合成层")?;
+    crate::transform_raster::composite_group(
+        &mut layer,
+        group,
+        &device,
+        dpr,
+        &mut |local, viewport, scale| {
+            let sub = Frame {
+                schema: frame.schema.clone(),
+                viewport,
+                dpr: scale,
+                fonts: frame.fonts.clone(),
+                images: frame.images.clone(),
+                commands: local.to_vec(),
+            };
+            render(&sub, fonts, false)
+        },
+    )?;
+    let info = ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None);
+    let row_bytes = info.min_row_bytes();
+    let image = images::raster_from_data(&info, Data::new_copy(layer.data()), row_bytes)
+        .ok_or("无法创建合成层图像")?;
+    let save = canvas.save();
+    canvas.reset_matrix();
+    canvas.draw_image(&image, (0., 0.), None);
+    canvas.restore_to_count(save);
+    Ok(())
+}
+
+/// `opaque` 为假时在透明画布上绘制合成层内容：cc 不给非不透明、带变换的层开 LCD 文字，
+/// 所以像素排列设为未知，字形退回灰阶抗锯齿。
+fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, String> {
     if frame.schema != SCHEMA {
         return Err("未知绘制协议".into());
     }
@@ -579,12 +888,25 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
         return Err(format!("不可分配的画布尺寸 {w}×{h}"));
     }
     let dims = (w as i32, h as i32);
-    let info = ImageInfo::new_n32(dims, AlphaType::Opaque, None);
+    let alpha = if opaque {
+        AlphaType::Opaque
+    } else {
+        AlphaType::Premul
+    };
+    let info = ImageInfo::new_n32(dims, alpha, None);
     let commands = frame.commands.as_slice();
-    let geometry = PixelGeometry::RGBH;
+    let geometry = if opaque {
+        PixelGeometry::RGBH
+    } else {
+        PixelGeometry::Unknown
+    };
     let props = SurfaceProps::new_with_text_properties(Default::default(), geometry, 1., 0.);
     let mut surface = surfaces::raster(&info, None, Some(&props)).ok_or("Skia 无法创建画布")?;
-    surface.canvas().clear(Color::WHITE);
+    surface.canvas().clear(if opaque {
+        Color::WHITE
+    } else {
+        Color::TRANSPARENT
+    });
     // 投影图层各自的透明表面，按入栈顺序排列。
     let mut layers: Vec<skia_safe::Surface> = Vec::new();
     let manager = FontMgr::new();
@@ -652,9 +974,70 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     return Err("图层内存预算不足".into());
                 }
                 let transparent = ImageInfo::new_n32(dims, AlphaType::Premul, None);
-                let layer =
+                let mut layer =
                     surfaces::raster(&transparent, None, None).ok_or("Skia 无法创建投影图层")?;
-                saves.push(Saved::Shadow(shadows));
+                // `push_transform` 分组内的投影层沿用当前画布矩阵，层内内容与分组外一样变换。
+                layer.canvas().set_matrix(&canvas.local_to_device());
+                let m = canvas.local_to_device_as_3x3();
+                let space = crate::transform_raster::Space([
+                    f64::from(m[0]),
+                    f64::from(m[1]),
+                    0.,
+                    f64::from(m[3]),
+                    f64::from(m[4]),
+                    0.,
+                    0.,
+                    0.,
+                    1.,
+                ]);
+                saves.push(Saved::Shadow(space.map_shadows(shadows)));
+                layered.push(true);
+                layers.push(layer);
+            }
+            Command::PushTransform { matrix: m, layer } => {
+                // 有合成层或射影矩阵：先局部栅格化，再按 cc 的方式采样合成。
+                if !crate::transform_raster::draws_in_place(m, *layer) {
+                    let end = crate::transform_raster::group_end(commands, index)?;
+                    composite_layer(canvas, frame, fonts, &commands[index + 1..end], m, dims)?;
+                    next_index = end + 1;
+                    continue;
+                }
+                // 命令坐标是 CSS px、绘制时乘 DPR，所以设备矩阵为 S(dpr)·M·S(1/dpr)。
+                // 没有合成层的仿射分组与 Blink 一样把矩阵并入画布，在变换下直接绘制。
+                saves.push(Saved::Save(canvas.save()));
+                layered.push(false);
+                let d = dpr as f32;
+                let k = |v: f64| v as f32;
+                canvas.concat(&Matrix::new_all(
+                    k(m[0]),
+                    k(m[1]),
+                    k(m[2]) * d,
+                    k(m[3]),
+                    k(m[4]),
+                    k(m[5]) * d,
+                    k(m[6]) / d,
+                    k(m[7]) / d,
+                    k(m[8]),
+                ));
+            }
+            Command::PushEffect {
+                opacity,
+                blend,
+                filter,
+                backdrop,
+                clip,
+            } => {
+                if pixels * (saves.len() as u64 + 3) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                let transparent = ImageInfo::new_n32(dims, AlphaType::Premul, None);
+                let mut layer =
+                    surfaces::raster(&transparent, None, None).ok_or("Skia 无法创建效果图层")?;
+                // `push_transform` 分组内的效果层沿用当前画布矩阵（同投影图层）。
+                layer.canvas().set_matrix(&canvas.local_to_device());
+                backdrop_layer(canvas, &mut layer, dims, frame, backdrop, clip.as_ref())?;
+                let filter = canvas_space(canvas, dpr).map_filters(filter);
+                saves.push(Saved::Effect(*opacity, *blend, filter));
                 layered.push(true);
                 layers.push(layer);
             }
@@ -700,7 +1083,21 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                             Some(layer) => layer.canvas(),
                             None => surface.canvas(),
                         };
-                        composite_shadow(parent, &mut layer, dims, dpr, shadows)?;
+                        composite_shadow(parent, &mut layer, dims, dpr, &shadows)?;
+                    }
+                    Saved::Effect(opacity, blend, filter) => {
+                        let mut layer = layers.pop().ok_or("图层栈下溢")?;
+                        let parent = match layers.last_mut() {
+                            Some(layer) => layer.canvas(),
+                            None => surface.canvas(),
+                        };
+                        composite_effect(
+                            parent,
+                            &mut layer,
+                            dims,
+                            frame,
+                            (opacity, blend, &filter),
+                        )?;
                     }
                 }
             }
@@ -840,9 +1237,15 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 glyphs,
                 linear,
             } => {
-                use std::collections::btree_map::Entry;
+                let key = frame.fonts.get(*font).ok_or("字体索引越界")?;
                 let source = fonts.get(&frame.fonts[*font].family).ok_or("字体缺失")?;
-                if fontations.get(*font).copied().unwrap_or(false) && color[3] != 0 {
+                // glyph_mask 以设备像素整数平移贴蒙版，不经画布矩阵；变换分组里交给 Skia 绘制字形。
+                // 字形蒙版管线不做合成粗体（setEmbolden），加粗的字形交给 Skia。
+                if fontations.get(*font).copied().unwrap_or(false)
+                    && color[3] != 0
+                    && !key.synthetic_bold
+                    && canvas.local_to_device_as_3x3().is_identity()
+                {
                     let run = crate::glyph_mask::Run {
                         font: source,
                         font_index: *font,
@@ -852,20 +1255,15 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                         linear: *linear,
                         glyphs,
                         color: *color,
-                        opaque_target: !layered.contains(&true),
+                        opaque_target: opaque && !layered.contains(&true),
                     };
                     let mut sink = skia_glyphs::SkiaSink { canvas };
                     if crate::glyph_mask::draw_into(&mut sink, &mut text, &run)? {
                         continue;
                     }
                 }
-                let face = match instances.entry((*font, *font_weight)) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => {
-                        let base = faces.get(*font).ok_or("字体索引越界")?;
-                        e.insert(weighted(base, frame.fonts[*font].face_index, *font_weight)?)
-                    }
-                };
+                let face = instance_face(&mut instances, &faces, key, *font, *font_weight)?;
+                let embolden = key.synthetic_bold;
                 draw_glyphs(
                     canvas,
                     dpr,
@@ -876,6 +1274,23 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     *color,
                     source,
                     *font_weight,
+                    embolden,
+                )?;
+            }
+            Command::GlyphStroke {
+                font,
+                font_size,
+                font_weight,
+                color,
+                width,
+                glyphs,
+                linear,
+            } => {
+                // 与 glyph_run 共用实例缓存：同一 (字体, 字重) 必须得到同一实例。
+                let key = frame.fonts.get(*font).ok_or("字体索引越界")?;
+                let face = instance_face(&mut instances, &faces, key, *font, *font_weight)?;
+                draw_glyph_stroke(
+                    canvas, dpr, face, *font_size, *linear, glyphs, *color, *width,
                 )?;
             }
         }

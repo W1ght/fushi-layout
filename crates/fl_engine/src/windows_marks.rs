@@ -37,11 +37,14 @@ pub(super) fn align(scene: &mut Scene, registry: &FontRegistry) -> Result<(), St
                         let base = manager
                             .new_from_data(Data::new_copy(file.data.as_slice()), file.face_index)
                             .ok_or("无法读取着重号字体")?;
-                        e.insert(windows_face::weighted(
-                            &base,
-                            file.face_index,
-                            *font_weight,
-                        )?)
+                        e.insert(match &file.instance {
+                            Some(instance) => windows_face::instanced(
+                                &base,
+                                file.face_index,
+                                &instance.resolved_variations(),
+                            )?,
+                            None => windows_face::weighted(&base, file.face_index, *font_weight)?,
+                        })
                     }
                 };
                 let mut measure = Font::new(face.clone(), size);

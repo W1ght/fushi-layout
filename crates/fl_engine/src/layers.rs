@@ -125,6 +125,9 @@ pub(crate) fn fractional_rect(
 
 /// 宽度顺序为上、右、下、左。无边框时按 `SkCanvas::drawRRect`（直角退化为 `drawRect`）；
 /// 有边框时按 `SkDevice::drawDRRect`：外、内两条轮廓用奇偶填充一次性画环，半透明角上不会叠色。
+/// `xf` 把「局部 CSS px × DPR」映射到设备像素：没有变换分组时为单位矩阵；
+/// 在旋转、斜切分组里，轮廓按 Skia 的做法带着矩阵直接光栅化（矩形不再保持矩形时
+/// `drawRect` 也改走路径）。
 pub(crate) fn round_rect(
     surface: &mut Pixmap,
     dpr: f64,
@@ -132,6 +135,7 @@ pub(crate) fn round_rect(
     radii: Radii,
     widths: Option<[f64; 4]>,
     color: [u8; 4],
+    xf: Transform,
 ) {
     if color[3] == 0 {
         return;
@@ -143,7 +147,11 @@ pub(crate) fn round_rect(
         let (l, t, r, b) = (px(x), px(y), px(x + w), px(y + h));
         // SkRRect 为空（非有限或无面积）时 Skia 不画。
         if [l, t, r, b].iter().all(|n| n.is_finite()) && l < r && t < b {
-            aaa::fill_rect(surface, [l, t, r, b], color);
+            if xf.is_identity() {
+                aaa::fill_rect(surface, [l, t, r, b], color);
+            } else {
+                fill_rect_xf(surface, [l, t, r, b], color, xf);
+            }
         }
         return;
     }
@@ -160,13 +168,24 @@ pub(crate) fn round_rect(
             inset_radii(radii, [t, r, b, l]),
         );
     }
-    aaa::fill_path_rgba(
-        surface,
-        &path,
-        aaa::FillType::EVEN_ODD,
-        Transform::identity(),
-        color,
-    );
+    aaa::fill_path_rgba(surface, &path, aaa::FillType::EVEN_ODD, xf, color);
+}
+
+/// 变换分组里的矩形：矩阵不保持矩形时 `SkDraw::drawRect` 改按路径填充
+/// （`rectStaysRect` 为假），与圆角轮廓走同一 AAA 光栅器。设备矩形 `[l, t, r, b]` 先经 `xf`。
+pub(crate) fn fill_rect_xf(
+    surface: &mut Pixmap,
+    [l, t, r, b]: [f32; 4],
+    color: [u8; 4],
+    xf: Transform,
+) {
+    let mut path = aaa::Path::new();
+    path.move_to(l, t);
+    path.line_to(r, t);
+    path.line_to(r, b);
+    path.line_to(l, b);
+    path.close();
+    aaa::fill_path_rgba(surface, &path, aaa::FillType::WINDING, xf, color);
 }
 
 /// 对整幅同尺寸图层做预乘 RGBA 的 source-over。与 Chromium CPU 上的不透明跨度
@@ -218,8 +237,10 @@ fn clip_space(dpr: f64, transform: Option<[f64; 6]>) -> (f64, Transform) {
 }
 
 /// 先合并同一图层内的所有子项，最后只对整个图层应用一次透明度。
-/// `transform` 给出时裁剪的圆角矩形位于局部坐标，经仿射 `[a, b, c, d, e, f]`
-/// （CSS px，与 CSS `matrix()` 同序）映射到视口，再按设备像素比放大。
+/// 图层始终在设备空间（Skia `saveLayer`）；裁剪轮廓在 `push` 时的局部坐标里：
+/// `transform` 给出时裁剪的圆角矩形位于裁剪自身的局部坐标，经仿射 `[a, b, c, d, e, f]`
+/// （CSS px，与 CSS `matrix()` 同序）映射到当前坐标系；`xf` 再把「当前坐标系 CSS px × DPR」
+/// 映射到设备像素（变换分组的矩阵，没有分组时为单位矩阵）。
 pub(crate) fn composite(
     surface: &mut Pixmap,
     child: &Pixmap,
@@ -227,13 +248,17 @@ pub(crate) fn composite(
     opacity: f64,
     clip: Option<(Bounds, Radii)>,
     transform: Option<[f64; 6]>,
+    xf: Transform,
 ) {
     if !opacity.is_finite() || opacity <= 0. {
         return;
     }
     let mask = if let Some((bounds, radii)) = clip {
         let mut path = aaa::Path::new();
-        let (scale, device) = clip_space(dpr, transform);
+        // 轴对齐裁剪直接在设备坐标构造轮廓；带仿射的裁剪在局部 CSS 坐标构造，整体映射。
+        // 外面再乘变换分组的 `xf`（设备矩阵 = xf·S(dpr)·A）。
+        let (scale, clip_device) = clip_space(dpr, transform);
+        let device = xf.pre_concat(clip_device);
         if !contour(&mut path, scale, bounds, radii) {
             return;
         }
@@ -266,7 +291,6 @@ pub(crate) fn composite(
     );
 }
 
-/// 覆盖率蒙版：`SkRasterClip::op(path)` → `SkAAClip::setPath`，抗锯齿时覆盖率经 AAA（forceRLE）生成。
 /// `SkRasterClip::op(path)` → `SkAAClip::setPath`：裁剪路径先经当前矩阵 `transform` 映射到设备坐标，
 /// 覆盖率经 AAA（forceRLE）生成。
 fn clip_mask(
@@ -282,7 +306,8 @@ fn clip_mask(
 }
 
 /// fl-display/2 `push_path`：把视口 CSS px 中的路径映射到设备像素，用蒙版裁剪子图层。
-/// 空路径或退化路径不可见，整层丢弃。
+/// 空路径或退化路径不可见，整层丢弃。`xf` 是变换分组的「CSS px × DPR → 设备像素」矩阵，
+/// 路径在 `push_path` 时的局部坐标里，蒙版按变换后的路径生成。
 pub(crate) fn composite_path(
     surface: &mut Pixmap,
     child: &Pixmap,
@@ -290,6 +315,7 @@ pub(crate) fn composite_path(
     rule: fl_engine::frame::FillRule,
     path: &[fl_engine::frame::PathVerb],
     antialias: bool,
+    xf: Transform,
 ) {
     use fl_engine::frame::{FillRule as Rule, PathVerb};
     let px = |[x, y]: [f64; 2]| ((x * dpr) as f32, (y * dpr) as f32);
@@ -320,7 +346,7 @@ pub(crate) fn composite_path(
         Rule::Evenodd => aaa::FillType::EVEN_ODD,
     };
     let mask = if antialias {
-        clip_mask(surface, &dev, Transform::identity(), fill)
+        clip_mask(surface, &dev, xf, fill)
     } else {
         // 非抗锯齿裁剪走 `SkScan::FillPath`，AAA 没有对应移植（见 aaa.rs 头注释「未移植」）；
         // tiny-skia 的非抗锯齿扫描即该函数的移植，这里沿用。
@@ -331,7 +357,7 @@ pub(crate) fn composite_path(
             } else {
                 FillRule::Winding
             };
-            mask.fill_path(&tiny, rule, false, Transform::identity());
+            mask.fill_path(&tiny, rule, false, xf);
             Some(mask)
         })
     };
@@ -349,7 +375,8 @@ pub(crate) fn composite_path(
 /// fl-display/2 `push_outside`：只保留圆角矩形之外的部分（Skia `ClipOp::kDifference`，抗锯齿）。
 /// `SkRasterClip::op(path, kDifference)` 先按非零环绕生成路径的 AA 裁剪，再与整幅裁剪做差
 /// （`SkAAClip` 的 difference：`a · (255 − b)`，整幅时 a = 255），即覆盖率取反。
-/// 圆角矩形为空时不裁剪。
+/// 圆角矩形为空时不裁剪。`transform` 是裁剪自身的仿射（同 [`composite`]），`xf` 同
+/// [`composite_path`]；设备矩阵为 `xf·S(dpr)·A`。
 pub(crate) fn composite_outside(
     surface: &mut Pixmap,
     child: &Pixmap,
@@ -357,9 +384,11 @@ pub(crate) fn composite_outside(
     bounds: Bounds,
     radii: Radii,
     transform: Option<[f64; 6]>,
+    xf: Transform,
 ) {
     let mut path = aaa::Path::new();
-    let (scale, device) = clip_space(dpr, transform);
+    let (scale, clip_device) = clip_space(dpr, transform);
+    let device = xf.pre_concat(clip_device);
     let mask = if contour(&mut path, scale, bounds, radii) {
         clip_mask(surface, &path, device, aaa::FillType::WINDING).map(|mut mask| {
             mask.invert();
@@ -385,6 +414,8 @@ pub(crate) fn composite_outside(
 /// → AAA）。AAA 没有描边实现：虚线与描边几何沿用 tiny-skia 对 `SkDashPath` / `SkStroke` 的移植
 /// （tiny-skia 无圆锥曲线，轮廓的圆锥先按 `SkAutoConicToQuads` 拆成二次曲线），得到的描边路径
 /// 交给 AAA 填充，与其他路径填充走同一光栅器。
+/// `xf` 同 [`composite_path`]：在局部坐标描边后整体变换（Skia 在画布矩阵下描边，
+/// 描边精度按 `SkStrokeRec::setResScale(matrix)` 随矩阵缩放）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stroke_round_rect(
     surface: &mut Pixmap,
@@ -395,6 +426,7 @@ pub(crate) fn stroke_round_rect(
     color: [u8; 4],
     dash: Option<[f64; 2]>,
     round_cap: bool,
+    xf: Transform,
 ) {
     if color[3] == 0 || !width.is_finite() || width <= 0. {
         return;
@@ -406,12 +438,14 @@ pub(crate) fn stroke_round_rect(
     let Some(mut path) = outline.to_tiny() else {
         return;
     };
+    // 与 tiny-skia `stroke_path` / Skia 一致：虚线与描边的曲线细分精度按矩阵缩放。
+    let res_scale = tiny_skia::PathStroker::compute_resolution_scale(&xf);
     if let Some([on, off]) = dash {
         let intervals = vec![(on * dpr) as f32, (off * dpr) as f32];
         let Some(effect) = tiny_skia::StrokeDash::new(intervals, 0.) else {
             return;
         };
-        let Some(dashed) = path.dash(&effect, 1.) else {
+        let Some(dashed) = path.dash(&effect, res_scale) else {
             return;
         };
         path = dashed;
@@ -425,14 +459,14 @@ pub(crate) fn stroke_round_rect(
         },
         ..Default::default()
     };
-    let Some(filled) = path.stroke(&stroke, 1.) else {
+    let Some(filled) = path.stroke(&stroke, res_scale) else {
         return;
     };
     aaa::fill_path_rgba(
         surface,
         &aaa::Path::from_tiny(&filled),
         aaa::FillType::WINDING,
-        Transform::identity(),
+        xf,
         color,
     );
 }
@@ -451,6 +485,7 @@ mod tests {
             [[6., 4.]; 4],
             Some([1., 2., 3., 4.]),
             [255, 0, 0, 128],
+            Transform::identity(),
         );
         let alpha = |x, y| surface.pixel(x, y).unwrap().alpha();
         assert_eq!(alpha(4, 4), 0);
@@ -476,6 +511,7 @@ mod tests {
             [[0.; 2]; 4],
             None,
             [255, 0, 0, 255],
+            Transform::identity(),
         );
         composite(
             &mut surface,
@@ -484,6 +520,7 @@ mod tests {
             0.5,
             Some(([2., 2., 28., 28.], [[10., 10.]; 4])),
             None,
+            Transform::identity(),
         );
         let pixel = |x, y| surface.pixel(x, y).unwrap();
         assert_eq!(pixel(1, 16).alpha(), 0);
@@ -507,7 +544,15 @@ mod tests {
         child
             .data_mut()
             .copy_from_slice(&[187, 61, 30, 255, 0, 0, 128, 128]);
-        composite(&mut surface, &child, 1., 0.5, None, None);
+        composite(
+            &mut surface,
+            &child,
+            1.,
+            0.5,
+            None,
+            None,
+            Transform::identity(),
+        );
         assert_eq!(surface.data(), &[136, 59, 77, 255, 0, 0, 64, 64]);
     }
 
@@ -531,6 +576,7 @@ mod tests {
             [[0.; 2]; 4],
             Some([1.; 4]),
             [17, 17, 17, 255],
+            Transform::identity(),
         );
         let channel = |x, y| canvas.pixel(x, y).unwrap().red();
         assert_eq!(channel(0, 4), 17);
@@ -557,6 +603,7 @@ mod tests {
             [[0.; 2]; 4],
             Some([1.; 4]),
             [17, 17, 17, 255],
+            Transform::identity(),
         );
         // 画布必须是 N32（Windows 上为 BGRA）：Skia 只在 N32 目标上选 `SkARGB32_*_Blitter`，
         // 其他颜色类型走光栅管线，混合舍入不同。读回时再转成 RGBA。
@@ -591,10 +638,27 @@ mod tests {
             1.,
             Some(([0., 0., 0., 4.], [[0.; 2]; 4])),
             None,
+            Transform::identity(),
         );
-        composite(&mut surface, &child, 1., 0., None, None);
+        composite(
+            &mut surface,
+            &child,
+            1.,
+            0.,
+            None,
+            None,
+            Transform::identity(),
+        );
         assert!(surface.pixels().iter().all(|p| p.alpha() == 0));
-        composite(&mut surface, &child, 1., 1., None, None);
+        composite(
+            &mut surface,
+            &child,
+            1.,
+            1.,
+            None,
+            None,
+            Transform::identity(),
+        );
         assert_eq!(surface.data(), child.data());
     }
 }

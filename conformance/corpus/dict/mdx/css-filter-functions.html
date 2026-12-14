@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/filter-effects,dict-mdx/css-cascade">
+<title>MDX entry with CSS filter functions</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<!--
+  形态说明（内容原创）：词条里常见的滤镜写法。覆盖：blur() 的整数与小数标准差、
+  drop-shadow() 的偏移 / 模糊 / currentcolor、颜色函数链（顺序与逐级钳制）、
+  opacity() 与 opacity 属性同时存在、em 单位的 blur()，以及带圆角背景的块整体模糊。
+-->
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; line-height: 1.6; color: #22303c; }
+.tag { display: inline-block; padding: 2px 8px; border-radius: 6px; background: #c94f3d; color: #fff; }
+.soft { filter: blur(1.5px); }
+.wide { filter: blur(0.3em); }
+.lift { filter: drop-shadow(2px 3px 4px rgba(0, 0, 0, 0.5)); }
+.ink { color: #3a6fb0; filter: drop-shadow(0 0 3px currentcolor); }
+.chain { filter: sepia(0.6) saturate(180%) hue-rotate(-25deg) brightness(1.1); }
+.fade { opacity: 0.8; filter: opacity(50%) contrast(140%); }
+.mixed { filter: grayscale(1) blur(2px) drop-shadow(-2px 2px 0 #d08a1e); }
+</style>
+</head>
+<body>
+<div class="entry">
+<p><span class="tag soft">古語</span> うすらぐ【薄らぐ】</p>
+<p class="wide">霞のかかった遠い山並み。</p>
+<p><span class="tag lift">名詞</span> <span class="ink">藍染め</span></p>
+<p><span class="tag chain">色調</span> 夕焼けの色を写した見出し</p>
+<p><span class="tag fade">略</span> 薄れた注記</p>
+<p class="mixed">灰色にぼかした用例と橙の影</p>
+</div>
+</body>
+</html>

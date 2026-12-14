@@ -88,6 +88,10 @@
       "pass": 6,
       "total": 6
     },
+    "dict-mdx/blend-modes": {
+      "pass": 0,
+      "total": 0
+    },
     "dict-mdx/block-inline": {
       "pass": 15,
       "total": 15
@@ -107,6 +111,10 @@
     "dict-mdx/entry-links": {
       "pass": 15,
       "total": 15
+    },
+    "dict-mdx/filter-effects": {
+      "pass": 0,
+      "total": 0
     },
     "dict-mdx/flex": {
       "pass": 12,
@@ -167,6 +175,10 @@
     "dict-mdx/sound-links": {
       "pass": 12,
       "total": 12
+    },
+    "dict-mdx/svg-effects": {
+      "pass": 0,
+      "total": 0
     },
     "dict-mdx/table": {
       "pass": 6,
@@ -400,6 +412,10 @@
       "pass": 9,
       "total": 9
     },
+    "japanese/emphasis-styles": {
+      "pass": 0,
+      "total": 9
+    },
     "japanese/font-fallback": {
       "pass": 9,
       "total": 9
@@ -464,6 +480,10 @@
       "pass": 9,
       "total": 18
     },
+    "japanese/vertical-decoration": {
+      "pass": 0,
+      "total": 9
+    },
     "japanese/vertical-ruby": {
       "pass": 9,
       "total": 12
@@ -486,6 +506,10 @@
     },
     "latin/combining-marks": {
       "pass": 6,
+      "total": 6
+    },
+    "latin/font-matching": {
+      "pass": 0,
       "total": 6
     },
     "latin/hyphens": {
@@ -514,6 +538,14 @@
     },
     "latin/text-decoration": {
       "pass": 6,
+      "total": 6
+    },
+    "latin/text-decoration-geometry": {
+      "pass": 0,
+      "total": 6
+    },
+    "latin/text-stroke": {
+      "pass": 0,
       "total": 6
     },
     "latin/text-transform": {

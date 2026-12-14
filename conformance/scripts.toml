@@ -38,12 +38,15 @@ features = [
   "combining-marks",     # 越南语叠加声调符、组合附加符定位
   "text-transform",      # 土耳其语 i/İ 等按 lang 的大小写映射
   "text-decoration",     # 下划线 / 删除线 / text-underline-position
+  "text-decoration-geometry", # 粗细、偏移、线型、skip-ink、跨盒传播（Blink DecorationGeometry）
+  "text-stroke",         # -webkit-text-stroke
   "letter-word-spacing",
   "text-align-justify",
   "text-wrap-balance",   # text-wrap: balance（Blink 打分断行 / 二分平衡宽度）
   "text-wrap-pretty",    # text-wrap: pretty（段末至多 4 行的打分断行）
   "max-inline-size",     # flex 项（主轴冻结 / 交叉轴）与 inline-block 的行内轴上限及内在尺寸贡献
   "opentype-features",   # font-kerning / font-variant-* / font-feature-settings / 合成小型大写
+  "font-matching",       # @font-face 描述符匹配、合成粗斜体、可变轴与光学尺寸
 ]
 owners = []
 
@@ -91,6 +94,8 @@ features = [
   "text-orientation",    # text-orientation mixed / upright / sideways 与竖排 central / alphabetic 基线
   "sideways-writing-mode", # writing-mode: sideways-rl / sideways-lr
   "emphasis-marks",      # 着重号 text-emphasis
+  "emphasis-styles",     # 着重号全部形状、填充、字符串与位置组合（含竖排、纵中横）
+  "vertical-decoration", # 竖排装饰线：over/under 互换、left/right、线型
   "font-fallback",
   "text-wrap-balance",   # text-wrap: balance（含 ruby 时走二分平衡宽度）
   "text-wrap-pretty",    # text-wrap: pretty

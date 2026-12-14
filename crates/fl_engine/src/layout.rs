@@ -9,8 +9,16 @@
 //!   `text-align: start / end / left / right / center / justify`、`letter-spacing`、`word-spacing`；
 //! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/2`）。
 
+#[path = "decoration_geometry.rs"]
+pub(crate) mod decoration_geometry;
 #[path = "decoration_paint.rs"]
 pub(crate) mod decoration_paint;
+#[path = "decoration_scope.rs"]
+pub(crate) mod decoration_scope;
+#[path = "text_stroke.rs"]
+mod text_stroke;
+#[path = "vertical_decoration.rs"]
+mod vertical_decoration;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,12 +26,16 @@ use std::collections::{BTreeMap, BTreeSet};
 mod cjk_spacing_layout;
 #[path = "column_layout.rs"]
 mod column_layout;
+#[path = "transform_layout.rs"]
+mod transform_layout;
 #[path = "transform_paint.rs"]
 mod transform_paint;
 use transform_paint::BoxScale;
 
 #[path = "position_layout.rs"]
 mod position_layout;
+#[path = "stacking.rs"]
+mod stacking;
 
 #[path = "client_rects.rs"]
 mod client_rects;
@@ -271,6 +283,8 @@ struct LayoutContext<'a> {
     /// 已排版、绘制好的子框架文档（键为 `<iframe>` 元素）。
     subframes: BTreeMap<NodeId, crate::subframe::Subframe>,
     rotated: BTreeMap<NodeId, crate::rotated_surface::Surface>,
+    /// 一般变换（旋转、斜切、矩阵、3D、透视）元素的矩阵与绘制分组。
+    general: BTreeMap<NodeId, transform_layout::General>,
     split_inlines: BTreeSet<NodeId>,
     /// `inline-block` 原子盒的外边距盒尺寸（行内排版前测得）。
     atomic_boxes: BTreeMap<NodeId, AtomicBox>,
@@ -561,6 +575,7 @@ pub(crate) fn layout_scene(
         vector_images: BTreeMap::new(),
         subframes: BTreeMap::new(),
         rotated: BTreeMap::new(),
+        general: BTreeMap::new(),
         split_inlines: BTreeSet::new(),
         atomic_boxes: BTreeMap::new(),
         width_override: BTreeMap::new(),
@@ -644,6 +659,7 @@ pub(crate) fn layout_scene(
     ctx.apply_visual_transforms(root_id);
     // 被剔除的行内盒改用后代片段项，须在所有几何调整之后取最终矩形。
     ctx.resolve_culled_inline_fragments();
+    ctx.prepare_general_paint(root_id);
     if root_wm == WritingMode::VerticalRl && doc_width > cfg.viewport_width {
         // 右侧为初始滚动位置。合成时，先求整数 CSS 滚动原点，再把滚动量
         // 对齐到设备像素。保留 L1 的视口坐标，只平移用于绘制的文字与装饰。
@@ -656,6 +672,8 @@ pub(crate) fn layout_scene(
     }
 
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, cfg.device_pixel_ratio, mode);
+    // 一般变换的 L1 几何在绘制之后才映射：绘制始终使用变换前的局部坐标。
+    let hit_map = ctx.map_general_geometry(root_id, &std::mem::take(&mut scene.paint_order));
     let display_list = DisplayList {
         width: doc_width,
         height: doc_height,
@@ -676,6 +694,7 @@ pub(crate) fn layout_scene(
         LayoutOutput {
             display_list,
             layout_dump,
+            hit_map,
         },
         scene,
     ))
@@ -1188,23 +1207,35 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let style = self.style(id).clone();
-        if style.transforms.is_empty() && style.rotated_surface.is_none() {
+        if style.transforms.is_empty()
+            && style.rotated_surface.is_none()
+            && !style.has_general_transform()
+        {
             return;
         }
         let Some(border_rect) = self.box_rects.get(&id).copied() else {
             return;
         };
-        if let Some(sequence) = style.rotated_surface.as_deref() {
+        // 旧的旋转矢量表面只描述 transform 列表与边框参照盒；独立属性等交给一般变换。
+        let surface_ok = !matches!(style.transform3d(), Some(t) if !t.surface_compatible());
+        if let Some(sequence) = style.rotated_surface.as_deref().filter(|_| surface_ok) {
             if let Some((bounds, surface)) = sequence.resolve(self.dom, id, &style, border_rect) {
                 self.box_rects.insert(id, bounds);
                 self.rotated.insert(id, surface);
                 return;
             }
-            // 不能独立绘制的盒（有内容、圆角、渐变等）：CSSOM View `getClientRects()` 把
-            // 每段边框盒、每个字素簇矩形分别映射成 quad 再取包围盒，子树几何逐段映射。
-            // 跨行行内盒与跨栏块的每一段各自映射，不先合并。绘制暂不旋转。
+            // 不能独立绘制的盒（有内容、圆角、渐变等）交给一般变换：整组 `push_transform`
+            // 绘制，L1 几何（含逐段矩形）在绘制后由 `map_general_geometry` 逐段映射。
+            if self.record_general_transform(id, &style, border_rect) {
+                return;
+            }
+            // 一般变换无法表示时只映射几何：CSSOM View `getClientRects()` 把每段边框盒、
+            // 每个字素簇矩形分别映射成 quad 再取包围盒，跨行行内盒与跨栏块的每一段各自映射。
             let map = |r: Rect| sequence.map_rect(&style, border_rect, r);
             self.map_subtree_geometry(id, &map);
+            return;
+        }
+        if self.record_general_transform(id, &style, border_rect) {
             return;
         }
         let mut sx: f64 = 1.0;
@@ -1259,6 +1290,10 @@ impl<'a> LayoutContext<'a> {
         ty: f64,
         paint_delta: [f64; 2],
     ) {
+        // 一般变换子树保持局部坐标，外层仿射并进它的矩阵。
+        if self.fold_into_general(root, (sx, sy, tx, ty), paint_delta) {
+            return;
+        }
         self.display_items
             .transform(root, sx, sy, tx + paint_delta[0], ty + paint_delta[1]);
         let display = self.style(root).display;
@@ -3892,6 +3927,7 @@ impl<'a> LayoutContext<'a> {
                 color,
             );
         }
+        self.register_text_strokes(&mut runs);
         self.paint_node(root, canvas, &mut runs, &mut scene, None, false, false);
         runs.restore_visual_order(&mut scene);
         scene
@@ -3909,14 +3945,14 @@ impl<'a> LayoutContext<'a> {
                 Display::Block | Display::Flex | Display::ListItem
             ) && s.position == crate::style::Position::Static
                 && s.float == FloatSide::None
-                && s.transforms.is_empty()
-                && !self.rotated.contains_key(&child)
+                && !self.has_transform_group(child, s)
                 && s.color_filters.is_empty()
+                && !s.has_effect_layer()
                 && s.opacity == 1.
                 && !s.has_clip_path()
                 && s.table.role == crate::style::TableRole::Other
                 && s.button.is_none()
-        })
+        }) && !self.is_stacking_context(child)
     }
 
     /// CSS Fragmentation 的默认 slice 语义。行内起止边的 padding 已在
@@ -4085,56 +4121,6 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// CSS 2.2 附录 E。定位元素、变换和透明组按层级绘制，同一层级保持树序。
-    /// z-index 对静态普通流不生效，弹性项目和网格项目除外。
-    fn paint_level(&self, id: NodeId) -> Option<i32> {
-        let style = self.style(id);
-        if matches!(style.display, Display::None | Display::Contents) {
-            return None;
-        }
-        let positioned = style.position != crate::style::Position::Static;
-        if let Some(level) = style.z_index {
-            if positioned
-                || self
-                    .dom
-                    .node(id)
-                    .parent
-                    .and_then(|n| self.styles.get(&n))
-                    .is_some_and(|parent| {
-                        matches!(parent.display, Display::Flex | Display::InlineFlex)
-                            || parent.grid.active
-                    })
-            {
-                return Some(level);
-            }
-        }
-        (positioned
-            || style.opacity < 1.
-            || style.has_clip_path()
-            || !style.color_filters.is_empty()
-            || ((!matches!(style.display, Display::Inline)
-                || crate::images::is_replaced(self.dom.tag_name(id)))
-                && (!style.transforms.is_empty() || self.rotated.contains_key(&id))))
-        .then_some(0)
-    }
-
-    fn forms_paint_group(&self, id: NodeId) -> bool {
-        let s = self.style(id);
-        self.dom.document_element() == Some(id)
-            || s.overflow_x.clips()
-            || s.overflow_y.clips()
-            || s.opacity < 1.
-            || s.has_clip_path()
-            || !s.color_filters.is_empty()
-            || matches!(
-                s.position,
-                crate::style::Position::Fixed | crate::style::Position::Sticky
-            )
-            || (s.z_index.is_some() && self.paint_level(id).is_some())
-            || (self.transformable(id)
-                && (!s.transforms.is_empty() || self.rotated.contains_key(&id)))
-    }
-
     fn collect_paint_layers(&self, root: NodeId, out: &mut Vec<(i32, NodeId)>) {
         if self.vector_images.contains_key(&root) {
             return;
@@ -4196,10 +4182,16 @@ impl<'a> LayoutContext<'a> {
         if in_flow && self.paint_level(id).is_some() {
             return;
         }
+        // 非定位浮动已在所属块的浮动阶段原子绘制。
+        if in_flow && self.painted_as_float(id) {
+            return;
+        }
         let filter_start = scene.commands.len();
         let transformable = self.transformable(id);
         if let Some(surface) = self.rotated.get(&id) {
             // iframe 作为整体表面：子文档随同一仿射嵌入（见 rotated_surface）。
+            // 命中区域由 map_general_geometry 取表面自身的旋转矩形。
+            scene.paint_order.push(id);
             let frame = self.subframes.get(&id).map(|frame| (frame, self.fonts));
             surface.paint(scene, style, frame);
             crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
@@ -4216,40 +4208,106 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let transformed = scale.active;
-        let scaled_widths = scale.widths(style.border_width);
-        let translucent = style.opacity < 1.;
-        if translucent {
+        // 一般变换：整棵子树在局部坐标绘制，外面包一层 push_transform。
+        let group = match self.begin_general_group(id, scene) {
+            transform_layout::GroupState::Skip => return,
+            state => state,
+        };
+        // Filter Effects 1 §1 / Compositing 1 §3：滤镜 → clip-path → 透明度 → 混合模式。
+        // 透明度、混合模式与背景滤镜合在外层 push_effect，滤镜在 clip-path 之内单独一层。
+        let effect_box = self
+            .paint_boxes
+            .get(&id)
+            .or_else(|| self.box_rects.get(&id))
+            .copied();
+        let outer = style.has_outer_effect();
+        let translucent = style.opacity < 1. && !outer;
+        if outer {
+            let backdrop = effect_box
+                .map(|rect| {
+                    crate::style::fx_style::frame_ops(
+                        &style.fx.backdrop,
+                        style.color,
+                        self.dom,
+                        rect,
+                        scene,
+                    )
+                })
+                .unwrap_or_default();
+            scene.commands.push(Command::PushEffect {
+                opacity: style.opacity,
+                blend: style.fx.blend,
+                filter: Vec::new(),
+                backdrop,
+                clip: effect_box.map(|rect| Clip {
+                    rect,
+                    radii: scale.radii(style, rect),
+                    transform: None,
+                }),
+            });
+        } else if translucent {
             scene.commands.push(Command::Push {
                 opacity: style.opacity,
                 clip: None,
             });
         }
-        // clip-path 在透明组之内、背景与盒阴影之前生效，裁剪整个子树。
+        // clip-path 在透明组之内、背景与盒阴影之前生效，裁剪整个层叠上下文（含层级子项）。
         let shaped = style.has_clip_path() && self.push_clip_path(id, style, scale, scene);
+        let filter_layer = (!style.fx.filter.is_empty()).then(|| {
+            let filter = effect_box
+                .map(|rect| {
+                    crate::style::fx_style::frame_ops(
+                        &style.fx.filter,
+                        style.color,
+                        self.dom,
+                        rect,
+                        scene,
+                    )
+                })
+                .unwrap_or_default();
+            scene.commands.push(Command::PushEffect {
+                opacity: 1.,
+                blend: crate::frame::BlendMode::Normal,
+                filter,
+                backdrop: Vec::new(),
+                clip: None,
+            });
+            scene.commands.len() - 1
+        });
+        // 附录 E：负层级在根背景之后、块背景之前；0 层与正层级在全部流内内容之后。
+        let mut layers = Vec::new();
+        if self.forms_paint_group(id) {
+            self.collect_paint_layers(id, &mut layers);
+            layers.sort_by_key(|&(level, _)| level);
+        }
+        let first_normal = layers.partition_point(|&(level, _)| level < 0);
+        let mut negatives_done = false;
+        let mut phases_done = background_done;
         let mut clipped = false;
         if let Some(&rect) = self
             .paint_boxes
             .get(&id)
             .or_else(|| self.box_rects.get(&id))
         {
+            scene.paint_order.push(id);
             if !background_done {
                 self.paint_box_surface(id, canvas, scene, scale, rect);
             }
-            let [t, r, b, l] = scaled_widths;
-            let radii = scale.radii(style, rect);
-            let inner = Rect {
-                x: rect.x + l,
-                y: rect.y + t,
-                width: (rect.width - l - r).max(0.),
-                height: (rect.height - t - b).max(0.),
-            };
-            let (cx, cy) = (style.overflow_x.clips(), style.overflow_y.clips());
+            self.paint_layers(&layers[..first_normal], id, canvas, runs, scene, scale);
+            negatives_done = true;
             #[cfg(all(windows, feature = "windows-skia"))]
             if !style.position.out_of_flow() && !transformed && !scene.isolate_scroll {
                 use crate::style::Overflow::{Auto, Scroll};
                 let scroll_x = matches!(style.overflow_x, Auto | Scroll);
                 let scroll_y = matches!(style.overflow_y, Auto | Scroll);
                 if scroll_x || scroll_y {
+                    let [t, r, b, l] = scale.widths(style.border_width);
+                    let inner = Rect {
+                        x: rect.x + l,
+                        y: rect.y + t,
+                        width: (rect.width - l - r).max(0.),
+                        height: (rect.height - t - b).max(0.),
+                    };
                     let right = if scroll_x {
                         (inner.x + inner.width).round()
                     } else {
@@ -4265,39 +4323,30 @@ impl<'a> LayoutContext<'a> {
                         && self.scrolls_past(id, [right, bottom]);
                 }
             }
-            if cx || cy {
-                let mut bounds = inner;
-                if !cx {
-                    bounds.x = 0.;
-                    bounds.width = self.viewport_width;
-                }
-                if !cy {
-                    bounds.y = 0.;
-                    bounds.height = self.viewport_height;
-                }
-                let radii = if cx && cy {
-                    crate::style::inset_radii(radii, scaled_widths)
-                } else {
-                    [[0.; 2]; 4]
-                };
-                // 无变换、无圆角的矩形溢出裁剪与背景在同一 CSS 像素边界对齐。
-                // 分数裁剪会令 Skia 切换到掩码合成，连远离裁边的图标也会受影响。
-                if !transformed && radii == [[0.; 2]; 4] {
-                    bounds = crate::frame::snapped(bounds, 1.);
-                }
+            if let Some(clip) = self.overflow_clip(id, scale) {
                 scene.commands.push(Command::Push {
                     opacity: 1.,
-                    clip: Some(Clip {
-                        rect: bounds,
-                        radii,
-                        transform: None,
-                    }),
+                    clip: Some(clip),
                 });
                 clipped = true;
+            }
+            // 附录 E 第 4、5 步：流内块级后代背景，再到非定位浮动，均早于行内内容。
+            if !phases_done {
+                self.paint_block_backgrounds(id, canvas, scene, scale);
+                self.paint_floats(id, canvas, runs, scene, scale);
+                phases_done = true;
             }
             self.paint_marker(id, rect, scene);
             if let Some(frame) = self.subframes.get(&id) {
                 // 内容盒：边框与内边距都按当前缩放换算；未变换时与排版时一样对齐到 CSS 像素网格。
+                let [t, r, b, l] = scale.widths(style.border_width);
+                let radii = scale.radii(style, rect);
+                let inner = Rect {
+                    x: rect.x + l,
+                    y: rect.y + t,
+                    width: (rect.width - l - r).max(0.),
+                    height: (rect.height - t - b).max(0.),
+                };
                 let [pt, pr, pb, pl] = scale.widths(style.padding);
                 let mut content = Rect {
                     x: inner.x + pl,
@@ -4380,22 +4429,12 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        let mut layers = Vec::new();
-        if self.forms_paint_group(id) {
-            self.collect_paint_layers(id, &mut layers);
-            layers.sort_by_key(|&(level, _)| level);
+        if !negatives_done {
+            self.paint_layers(&layers[..first_normal], id, canvas, runs, scene, scale);
         }
-        let first_normal = layers.partition_point(|&(level, _)| level < 0);
-        for &(_, child) in &layers[..first_normal] {
-            self.paint_node(
-                child,
-                canvas,
-                runs,
-                scene,
-                transformed.then_some(scale),
-                false,
-                false,
-            );
+        if !phases_done {
+            self.paint_block_backgrounds(id, canvas, scene, scale);
+            self.paint_floats(id, canvas, runs, scene, scale);
         }
         scene.text_shadowed(runs, id, &style.used_text_shadows());
         let children = &self.dom.node(id).children;
@@ -4416,17 +4455,7 @@ impl<'a> LayoutContext<'a> {
             }
         } else if !self.vector_images.contains_key(&id) {
             // 内联 SVG 的图形由同一张图片绘制，不能重复作为 HTML 盒绘制。
-            for &child in children {
-                if self.prepaint_background(style, child) {
-                    if let Some(&rect) = self
-                        .paint_boxes
-                        .get(&child)
-                        .or_else(|| self.box_rects.get(&child))
-                    {
-                        self.paint_box_surface(child, canvas, scene, scale, rect);
-                    }
-                }
-            }
+            // 块级后代背景与浮动已在上面的阶段绘制，这里只剩前景。
             for &child in children {
                 self.paint_node(
                     child,
@@ -4445,27 +4474,31 @@ impl<'a> LayoutContext<'a> {
         {
             self.paint_table_grid(id, scene);
         }
-        for &(_, child) in &layers[first_normal..] {
-            self.paint_node(
-                child,
-                canvas,
-                runs,
-                scene,
-                transformed.then_some(scale),
-                false,
-                false,
-            );
-        }
+        // 图层不在本元素的裁剪图层内绘制，各自按包含块链重放裁剪。
         if clipped {
+            scene.commands.push(Command::Pop);
+        }
+        self.paint_layers(&layers[first_normal..], id, canvas, runs, scene, scale);
+        if filter_layer.is_some() {
             scene.commands.push(Command::Pop);
         }
         if shaped {
             scene.commands.push(Command::Pop);
         }
-        if translucent {
+        if translucent || outer {
             scene.commands.push(Command::Pop);
         }
-        crate::style::svg_color::finish(scene, filter_start, &style.color_filters);
+        if matches!(group, transform_layout::GroupState::Pushed) {
+            scene.commands.push(Command::Pop);
+        }
+        // 颜色矩阵已烘焙进单幅 SVG 图片时，滤镜层不再重复运行它们。
+        if crate::style::svg_color::finish(scene, filter_start, &style.color_filters) {
+            if let Some(Command::PushEffect { filter, .. }) =
+                filter_layer.and_then(|i| scene.commands.get_mut(i))
+            {
+                filter.retain(|op| !matches!(op, crate::frame::FilterOp::Matrix { .. }));
+            }
+        }
     }
 
     /// CSS Masking 1 §5：clip-path 裁剪元素自身与全部后代（含背景、盒阴影）。
@@ -6807,6 +6840,20 @@ impl<'a> LayoutContext<'a> {
         family: &str,
         mut linear: crate::frame::Linear,
     ) -> crate::frame::Linear {
+        // 已完成字体匹配的样式：是否合成斜体由所选实例决定（Blink
+        // `CSSSegmentedFontFace` + `FontCustomPlatformData`），切变量固定为 Skia 的 1/4。
+        if style.font_match.bound {
+            if self
+                .fonts
+                .get(family)
+                .is_some_and(|font| font.synthetic_italic())
+            {
+                let skew = crate::fonts::font_match::SYNTHETIC_ITALIC_SKEW;
+                linear[2] -= linear[0] * skew;
+                linear[3] -= linear[1] * skew;
+            }
+            return linear;
+        }
         if style.synthesize_style && style.font_skew != 0. {
             let slanted = self
                 .fonts
@@ -7714,7 +7761,7 @@ impl<'a> LayoutContext<'a> {
         };
         if !items.iter().any(|it| {
             matches!(it.payload, InlinePayload::RubyColumn { .. })
-                || (it.is_plain_text() && self.style(it.owner_elem).text_emphasis.is_some())
+                || (it.is_plain_text() && self.style(it.owner_elem).emphasis_mark().is_some())
         }) {
             let end = if lines.is_empty() { 0.0 } else { end_blank };
             return (rows, end);
@@ -7813,11 +7860,12 @@ impl<'a> LayoutContext<'a> {
                 // 向外取整；同一行内多个标记取最大占用量，不累加、不扩大字素选择框。
                 if item.is_plain_text() {
                     let base = self.style(item.owner_elem);
-                    if base.text_emphasis.is_some()
-                        && !item
+                    if base.emphasis_mark().is_some()
+                        && item
                             .shaped_text
                             .chars()
-                            .all(|c| c.is_whitespace() || c.is_control())
+                            .next()
+                            .is_some_and(crate::style::emphasis_style::can_receive_emphasis)
                     {
                         let extent = (base.font_size / 2.).ceil();
                         let under = if vertical {
@@ -9323,51 +9371,75 @@ impl<'a> LayoutContext<'a> {
             paint_pen = (piece.edges[1] == 0.0).then_some((owner, paint_owner, piece_origin, gx));
 
             let mut decorations = decoration_paint::Lines::default();
-            // 装饰由发起元素决定，后代声明 none 不会取消祖先的线。
-            // 分别保留每层的颜色、粗细和原始基线，不能直接把样式并入最内层。
-            let mut node = owner;
-            while let Some(source) = self.styles.get(&node) {
-                if source.text_underline || source.text_overline || source.text_line_through {
-                    // 只过滤参与求交的字形，完整文字绘制与 DOM 几何不变。
-                    let skip = source.decoration.skip;
-                    let filtered;
-                    let ink_glyphs = if glyphs.iter().any(|(_, ch)| skip.excludes(*ch)) {
-                        filtered = abs_glyphs
-                            .iter()
-                            .zip(&glyphs)
-                            .filter(|(_, (_, ch))| !skip.excludes(*ch))
-                            .map(|(g, _)| g.clone())
-                            .collect::<Vec<_>>();
-                        filtered.as_slice()
-                    } else {
-                        &abs_glyphs
-                    };
-                    let run = decoration_paint::Run {
-                        ink: &self.ink,
-                        x: piece_start_x,
-                        width: cursor_x - piece.edges[1] - piece_start_x,
-                        glyphs: ink_glyphs,
-                        font: self.fonts.get(&font_family),
-                        size: font_size,
-                        weight: font_weight,
-                    };
-                    let baseline = snap_layout_unit(
-                        geom.baseline - self.inline_shift(node, container_id, Some(geom)),
-                    );
-                    run.decorate(
-                        source,
-                        self.resolve_font_metrics(source),
-                        baseline,
-                        &mut decorations,
-                    );
-                }
-                if node == container_id {
-                    break;
-                }
-                let Some(parent) = self.dom.node(node).parent else {
-                    break;
+            // 装饰由发起元素决定，后代声明 none 不会取消祖先的线；传播规则见 decoration_scope。
+            // 由外到内绘制。分别保留每层的颜色、粗细和装饰盒，不能直接把样式并入最内层。
+            let boxes =
+                decoration_scope::decorating_boxes(self.dom, self.styles, owner, container_id);
+            if !boxes.is_empty() {
+                // 避让墨迹取目标文字自己的 text-decoration-skip-ink（Blink 用 TargetStyle）。
+                // 只过滤参与求交的字形，完整文字绘制与 DOM 几何不变。
+                let target = self.style(owner);
+                let skip = target.decoration.skip;
+                let filtered;
+                let ink_glyphs = if glyphs.iter().any(|(_, ch)| skip.excludes(*ch)) {
+                    filtered = abs_glyphs
+                        .iter()
+                        .zip(&glyphs)
+                        .filter(|(_, (_, ch))| !skip.excludes(*ch))
+                        .map(|(g, _)| g.clone())
+                        .collect::<Vec<_>>();
+                    filtered.as_slice()
+                } else {
+                    &abs_glyphs
                 };
-                node = parent;
+                let run = decoration_paint::Run {
+                    ink: &self.ink,
+                    x: piece_start_x,
+                    width: cursor_x - piece.edges[1] - piece_start_x,
+                    glyphs: ink_glyphs,
+                    font: self.fonts.get(&font_family),
+                    size: font_size,
+                    weight: font_weight,
+                };
+                // 上划线与删除线相对文字片段的顶边，下划线相对装饰盒的顶边。
+                let target_top = baseline_y - self.resolve_font_metrics(target).ascent;
+                for decorating in boxes {
+                    let source = self.style(decorating.source);
+                    let frame = self.style(decorating.frame);
+                    let metrics = self.resolve_font_metrics(frame);
+                    let font = decoration_geometry::FontFrame::new(
+                        self.fonts.primary_font(&frame.font_family),
+                        frame.font_size,
+                        frame.font_weight,
+                        metrics,
+                    );
+                    let box_top = snap_layout_unit(
+                        geom.baseline
+                            - self.inline_shift(decorating.frame, container_id, Some(geom)),
+                    ) - metrics.ascent;
+                    let lines = decoration_geometry::compute_lines(
+                        &decoration_geometry::LineInput {
+                            decoration: source.decoration,
+                            placement_style: frame.decoration,
+                            font: &font,
+                            vertical: false,
+                            prefers_over: false,
+                            underline_shift: 0.,
+                        },
+                        source.text_underline,
+                        source.text_overline,
+                        source.text_line_through,
+                    );
+                    let color = source.decoration.color(source.color);
+                    for line in &lines {
+                        let origin = if line.kind == decoration_geometry::LineKind::Underline {
+                            box_top
+                        } else {
+                            target_top
+                        };
+                        run.decorate(line, origin, color, skip, &mut decorations);
+                    }
+                }
             }
             let paint_start = self.display_items.len();
             decorations
@@ -10409,6 +10481,10 @@ impl<'a> LayoutContext<'a> {
             .flatten()
             .filter(|face| face.tables().vmtx.is_some() && face.tables().vorg.is_none());
         let mut fragment = sub.item_indices[0];
+        // 当前片段的装饰线覆盖的行内范围；分散对齐会重设笔位置，取片段内全部笔位的包络。
+        let (mut pen_min, mut pen_max) = (start, start);
+        // 与 `abs_glyphs` 平行：各字形所在字素簇的首字符，供墨迹避让按 skip-ink 取舍。
+        let mut ink_chars: Vec<char> = Vec::with_capacity(shaped.glyphs.len());
         for g in &shaped.glyphs {
             if previous != Some(g.cluster_byte) {
                 let i = sub
@@ -10416,21 +10492,26 @@ impl<'a> LayoutContext<'a> {
                     .partition_point(|&(_, end)| end <= g.cluster_byte);
                 if let Some(&idx) = sub.item_indices.get(i) {
                     if items[idx].paint_owner() != items[fragment].paint_owner() {
-                        let glyphs = std::mem::take(&mut abs_glyphs);
-                        let sizes = std::mem::take(&mut abs_sizes);
                         self.emit_vertical_glyphs(
                             &items[fragment],
                             &shaped.font_family,
                             shape_vert,
                             baseline_x,
-                            glyphs,
-                            &sizes,
+                            VerticalFragment {
+                                center_x,
+                                top: pen_min,
+                                bottom: pen_max,
+                                glyphs: std::mem::take(&mut abs_glyphs),
+                                sizes: std::mem::take(&mut abs_sizes),
+                                chars: std::mem::take(&mut ink_chars),
+                            },
                         );
                         if origins.is_none() && items[idx].owner_elem != items[fragment].owner_elem
                         {
                             gy = ceil_layout_unit(gy);
                         }
                         fragment = idx;
+                        (pen_min, pen_max) = (gy, gy);
                     }
                     if let Some(offsets) = origins {
                         gy = offsets[idx];
@@ -10477,6 +10558,14 @@ impl<'a> LayoutContext<'a> {
                 y_advance: g.y_advance,
             });
             abs_sizes.push(g.synthetic_size);
+            ink_chars.push(
+                sub.text
+                    .get(g.cluster_byte..)
+                    .and_then(|rest| rest.chars().next())
+                    .unwrap_or(' '),
+            );
+            pen_min = pen_min.min(gy).min(gy + adv);
+            pen_max = pen_max.max(gy).max(gy + adv);
             gy += adv;
         }
         self.emit_vertical_glyphs(
@@ -10484,50 +10573,78 @@ impl<'a> LayoutContext<'a> {
             &shaped.font_family,
             shape_vert,
             baseline_x,
-            abs_glyphs,
-            &abs_sizes,
+            VerticalFragment {
+                center_x,
+                top: pen_min,
+                bottom: pen_max,
+                glyphs: abs_glyphs,
+                sizes: abs_sizes,
+                chars: ink_chars,
+            },
         );
     }
 
-    /// 竖排字形按实际文本节点归属绘制命令，颜色与变换取该节点所属元素的样式。
-    /// `sizes` 与 `glyphs` 一一对应：合成小型大写的字形以缩小字号绘制，按字号拆成相邻的字形 run。
+    /// 竖排字形按实际文本节点归属绘制命令，颜色与变换取该节点所属元素的样式；
+    /// 装饰线（含墨迹避让）同样按该元素的装饰盒与字体逐片段求出，包在字形前后。
+    /// 合成小型大写的字形以缩小字号绘制，按字号拆成相邻的字形 run。
     fn emit_vertical_glyphs(
         &mut self,
         item: &InlineItem,
         family: &str,
         upright: bool,
         baseline_x: f64,
-        glyphs: Vec<PositionedGlyph>,
-        sizes: &[Option<f64>],
+        fragment: VerticalFragment,
     ) {
+        let VerticalFragment {
+            center_x,
+            top,
+            bottom,
+            glyphs,
+            sizes,
+            chars,
+        } = fragment;
         if glyphs.is_empty() {
             return;
         }
         let style = self.style(item.owner_elem).clone();
-        for (run_size, run_glyphs) in
-            crate::font_features::group_by_size(glyphs, sizes, style.font_size)
-        {
-            self.display_items.push_linear(
-                item.paint_owner(),
-                self.glyph_transform(
-                    &style,
-                    family,
-                    if upright {
-                        IDENTITY
-                    } else {
-                        crate::writing_modes::sideways_linear(&style)
+        let ink: Vec<(PositionedGlyph, char)> = glyphs.iter().cloned().zip(chars).collect();
+        let decorations = self.vertical_decorations(&vertical_decoration::VerticalSpan {
+            owner: item.owner_elem,
+            center_x,
+            top,
+            bottom,
+            glyphs: &ink,
+            sideways: !upright,
+            font_family: family,
+            size: style.font_size,
+            weight: style.font_weight,
+        });
+        let linear = self.glyph_transform(
+            &style,
+            family,
+            if upright {
+                IDENTITY
+            } else {
+                crate::writing_modes::sideways_linear(&style)
+            },
+        );
+        let runs = crate::font_features::group_by_size(glyphs, &sizes, style.font_size)
+            .into_iter()
+            .map(|(run_size, run_glyphs)| {
+                (
+                    linear,
+                    DisplayItem::GlyphRun {
+                        font_family: family.to_owned(),
+                        font_size: run_size,
+                        font_weight: style.font_weight,
+                        color: style.glyph_color(),
+                        baseline_y: baseline_x,
+                        glyphs: run_glyphs,
                     },
-                ),
-                DisplayItem::GlyphRun {
-                    font_family: family.to_owned(),
-                    font_size: run_size,
-                    font_weight: style.font_weight,
-                    color: style.glyph_color(),
-                    baseline_y: baseline_x,
-                    glyphs: run_glyphs,
-                },
-            );
-        }
+                )
+            })
+            .collect();
+        self.push_vertical_decorated(item.paint_owner(), decorations, runs);
     }
 
     /// 视口固定层不参与文档初始滚动。文字命令可以挂在文本或元素节点上。
@@ -10631,9 +10748,21 @@ impl<'a> LayoutContext<'a> {
             });
             ggx += g.x_advance;
         }
-        if !abs_glyphs.is_empty() {
-            self.display_items.push_linear(
-                *elem_id,
+        // 纵中横的装饰与着重号按竖排处理：线沿 1em 的组合盒延伸，
+        // 着重号只画一个，居中于组合盒（Blink `TextCombinePainter`）。
+        let decorations = self.vertical_decorations(&vertical_decoration::VerticalSpan {
+            owner: *elem_id,
+            center_x: text_x + box_w / 2.0,
+            top: y0,
+            bottom: y0 + em,
+            glyphs: &[],
+            sideways: false,
+            font_family: &font.family,
+            size: em,
+            weight: style.font_weight,
+        });
+        let run = (!abs_glyphs.is_empty()).then(|| {
+            (
                 self.glyph_transform(&style, &font.family, [scale_x, 0., 0., 1.]),
                 DisplayItem::GlyphRun {
                     font_family: font.family.clone(),
@@ -10643,7 +10772,14 @@ impl<'a> LayoutContext<'a> {
                     baseline_y,
                     glyphs: abs_glyphs,
                 },
-            );
+            )
+        });
+        self.push_vertical_decorated(*elem_id, decorations, run.into_iter().collect());
+        if let Some(first) = children
+            .iter()
+            .find(|c| matches!(c.payload, InlinePayload::Text { .. }))
+        {
+            self.paint_emphasis(first, tcy_rect, true);
         }
         for (ch, w) in children.iter().zip(comb.cluster_widths) {
             if let InlinePayload::Text {
@@ -10959,6 +11095,17 @@ fn neutral_clusters_preserve_script_and_leading_joiner() {
     // 行首 ZWJ 属于 Inherited，跳过后由其后的字母决定文字系统。
     assert!(crosses_script_boundary(&item("A "), &item("\u{200d}ب")));
     assert!(!crosses_script_boundary(&item("\u{200d}"), &item("ب")));
+}
+
+/// 竖排字形片段：同一绘制归属的字形、各字形的首字符与装饰覆盖的行内范围。
+struct VerticalFragment {
+    center_x: f64,
+    top: f64,
+    bottom: f64,
+    glyphs: Vec<PositionedGlyph>,
+    /// 与 `glyphs` 一一对应：合成小型大写字形的缩小字号。
+    sizes: Vec<Option<f64>>,
+    chars: Vec<char>,
 }
 
 struct StyledFontSubrun {

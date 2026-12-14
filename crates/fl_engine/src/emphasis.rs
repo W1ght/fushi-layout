@@ -9,15 +9,18 @@ use crate::ruby::vertical_rl_rt_horizontal_span;
 impl LayoutContext<'_> {
     pub(super) fn paint_emphasis(&mut self, item: &InlineItem, rect: Rect, vertical: bool) {
         let style = self.style(item.owner_elem);
-        let Some(mark) = style.text_emphasis.as_deref() else {
+        let Some(mark) = style.emphasis_mark() else {
             return;
         };
+        let mark: &str = &mark;
+        // Blink 按字素簇首字符判定是否接受着重号（`Character::CanReceiveTextEmphasis`）。
         if rect.width <= 0.
             || rect.height <= 0.
-            || item
+            || !item
                 .shaped_text
                 .chars()
-                .all(|c| c.is_whitespace() || c.is_control())
+                .next()
+                .is_some_and(crate::style::emphasis_style::can_receive_emphasis)
         {
             return;
         }

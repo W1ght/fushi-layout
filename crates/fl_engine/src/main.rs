@@ -40,6 +40,7 @@ mod painter;
 mod scripted;
 #[cfg(all(windows, feature = "windows-skia"))]
 mod skia_painter;
+mod transform_raster;
 
 type Painter = fn(
     &fl_engine::frame::Frame,

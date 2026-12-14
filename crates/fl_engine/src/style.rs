@@ -24,6 +24,8 @@ mod columns;
 mod counters;
 #[path = "effects.rs"]
 mod effects;
+#[path = "fx_style.rs"]
+pub(crate) mod fx_style;
 #[path = "gradient.rs"]
 pub(crate) mod gradient;
 #[path = "grid_style.rs"]
@@ -42,12 +44,16 @@ mod quirks;
 pub(crate) mod quotes;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
+#[path = "stacking_style.rs"]
+pub(crate) mod stacking_style;
 #[path = "svg_color.rs"]
 pub(crate) mod svg_color;
 #[path = "svg_style.rs"]
 pub(crate) mod svg_style;
 #[path = "text_shadow.rs"]
 pub(crate) mod text_shadow;
+#[path = "transform_style.rs"]
+pub(crate) mod transform_style;
 pub use effects::{inset_radii, Overflow};
 pub use position_style::Position;
 
@@ -67,7 +73,7 @@ use css_colors::parse_color;
 #[path = "decoration.rs"]
 pub(crate) mod decoration;
 #[path = "emphasis_style.rs"]
-mod emphasis_style;
+pub(crate) mod emphasis_style;
 #[path = "generated.rs"]
 pub(crate) mod generated;
 #[path = "hyphenate_style.rs"]
@@ -495,6 +501,8 @@ pub struct ComputedStyle {
     pub(crate) synthesize_style: bool,
     /// OpenType 特性相关的继承属性（font-variant-*、font-feature-settings 等）。
     pub(crate) font_variant: crate::font_features::FontVariantStyle,
+    /// 字体匹配的请求与合成开关（CSS Fonts 4 §5.2），见 [`crate::fonts::font_match`]。
+    pub(crate) font_match: crate::fonts::font_match::FontMatchStyle,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     font_size_adjust: Option<f64>,
     weight_axis: Option<u16>,
@@ -513,7 +521,7 @@ pub struct ComputedStyle {
     pub text_spacing_trim: TextSpacingTrim,
     pub text_autospace: TextAutospace,
     pub text_justify: TextJustify,
-    pub text_emphasis: Option<String>,
+    pub(crate) text_emphasis: Option<emphasis_style::EmphasisMark>,
     pub(crate) emphasis_color: Option<[u8; 4]>,
     pub(crate) emphasis_under: bool,
     pub(crate) emphasis_left: bool,
@@ -576,6 +584,8 @@ pub struct ComputedStyle {
     /// 非继承属性 `clip-path`；`None` 即 none。
     pub(crate) clip_path: Option<clip_path::ClipPath>,
     pub(crate) color_filters: Vec<svg_color::Matrix>,
+    /// 非继承属性 `filter` / `backdrop-filter` / `mix-blend-mode` / `isolation`。
+    pub(crate) fx: fx_style::Effects,
     /// SVG 绘制属性（fill / stroke / marker 等）的计算值，见 svg_style.rs。
     pub(crate) svg: svg_style::SvgStyle,
     pub border_radius: [[LengthPercentage; 2]; 4],
@@ -587,6 +597,10 @@ pub struct ComputedStyle {
     pub transform_origin: [LengthPercentage; 2],
     pub transforms: Vec<TransformOp>,
     pub(crate) rotated_surface: Option<Box<crate::rotated_surface::Sequence>>,
+    /// CSS Transforms 1/2 的完整计算值（一般矩阵、独立属性与 3D 属性）。全部不继承。
+    pub(crate) transform3d: Option<Box<transform_style::Transform3d>>,
+    /// 其余会建立层叠上下文的属性（非继承）。
+    pub(crate) stacking: stacking_style::Triggers,
     pub custom_props: BTreeMap<String, String>,
 }
 
@@ -634,6 +648,7 @@ impl ComputedStyle {
             font_skew: 0.,
             synthesize_style: true,
             font_variant: crate::font_features::FontVariantStyle::NORMAL,
+            font_match: Default::default(),
             font_size_adjust: None,
             weight_axis: None,
             legacy_break_word: false,
@@ -708,6 +723,7 @@ impl ComputedStyle {
             text_shadows: Vec::new(),
             clip_path: None,
             color_filters: Vec::new(),
+            fx: fx_style::Effects::default(),
             svg: svg_style::SvgStyle::default(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
@@ -720,8 +736,15 @@ impl ComputedStyle {
             ],
             transforms: Vec::new(),
             rotated_surface: None,
+            transform3d: None,
+            stacking: stacking_style::Triggers::default(),
             custom_props: BTreeMap::new(),
         }
+    }
+
+    /// 伪元素（::before / ::after / ::marker 等）各自的计算样式，供字体匹配逐个改写族栈。
+    pub(crate) fn pseudo_styles_mut(&mut self) -> impl Iterator<Item = &mut ComputedStyle> {
+        self.generated.iter_mut().map(|(_, _, style)| style)
     }
 
     fn inherit_from(parent: &ComputedStyle) -> Self {
@@ -767,6 +790,7 @@ impl ComputedStyle {
             font_skew: parent.font_skew,
             synthesize_style: parent.synthesize_style,
             font_variant: parent.font_variant.clone(),
+            font_match: parent.font_match.clone(),
             font_size_adjust: parent.font_size_adjust,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
@@ -841,6 +865,7 @@ impl ComputedStyle {
             text_shadows: parent.text_shadows.clone(),
             clip_path: None,
             color_filters: Vec::new(),
+            fx: fx_style::Effects::default(),
             svg: svg_style::SvgStyle::inherit_from(&parent.svg),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
@@ -853,6 +878,8 @@ impl ComputedStyle {
             ],
             transforms: Vec::new(),
             rotated_surface: None,
+            transform3d: None,
+            stacking: stacking_style::Triggers::default(),
             custom_props: parent.custom_props.clone(),
         }
     }
@@ -1740,8 +1767,14 @@ fn load_font_face_rule(body: &str, css_dir: &Path, fonts: &mut FontRegistry) {
     let mut family: Option<String> = None;
     let mut src_val: Option<String> = None;
     let mut ranges = Vec::new();
+    let mut descriptors: [Option<String>; 3] = [None, None, None];
     for d in decls {
-        if d.key == "font-family" {
+        if let Some(slot) = ["font-weight", "font-stretch", "font-style"]
+            .iter()
+            .position(|k| d.key == *k)
+        {
+            descriptors[slot] = Some(d.value);
+        } else if d.key == "font-family" {
             let unq = unquote(&d.value);
             if !unq.is_empty() {
                 family = Some(unq.to_owned());
@@ -1757,11 +1790,17 @@ fn load_font_face_rule(body: &str, css_dir: &Path, fonts: &mut FontRegistry) {
     let (Some(fam), Some(src)) = (family, src_val) else {
         return;
     };
+    let [weight, stretch, font_style] = &descriptors;
+    let caps = crate::fonts::font_match::FontCapabilities::from_descriptors(
+        weight.as_deref(),
+        stretch.as_deref(),
+        font_style.as_deref(),
+    );
     for url in extract_src_urls(&src) {
         if is_data_url(&url) {
             if let Ok(data) = parse_data_url(&url) {
                 if fonts
-                    .load_bytes_with_ranges(&fam, data.bytes, &ranges)
+                    .load_bytes_with_capabilities(&fam, data.bytes, &ranges, caps)
                     .is_ok()
                 {
                     return;
@@ -1774,7 +1813,7 @@ fn load_font_face_rule(body: &str, css_dir: &Path, fonts: &mut FontRegistry) {
         }
         let font_path = resolve_local_path(css_dir, &url);
         if fonts
-            .load_file_with_ranges(&fam, &font_path, &ranges)
+            .load_file_with_capabilities(&fam, &font_path, &ranges, caps)
             .is_ok()
         {
             return;
@@ -1942,6 +1981,7 @@ fn apply_declaration(
         || gradient::apply(style, parent, key, val, ctx)
         || apply_color_declaration(style, parent, key, val)
         || position_style::apply(style, parent, key, val, ctx)
+        || stacking_style::apply(style, parent, key, val)
         || apply_sizing_declaration(style, key, val, ctx)
         || apply_margin_padding_declaration(style, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
@@ -1951,11 +1991,12 @@ fn apply_declaration(
         || hyphenate_style::apply(style, parent, key, val)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
-        || svg_color::apply(style, parent, key, val)
         || svg_style::apply(style, parent, key, val, ctx)
+        || fx_style::apply(style, parent, key, val, ctx)
         || shadow::apply(style, parent, key, val, ctx)
         || text_shadow::apply(style, parent, key, val, ctx)
         || clip_path::apply(style, parent, key, val, ctx)
+        || transform_style::apply(style, parent, key, val, ctx)
         || apply_transform_declaration(style, key, val, ctx)
 }
 
@@ -2136,6 +2177,14 @@ fn apply_writing_and_font_declaration(
     val: &str,
     ctx: LengthContext,
 ) -> bool {
+    if crate::fonts::font_match::apply_declaration(
+        &mut style.font_match,
+        &parent.font_match,
+        key,
+        val,
+    ) {
+        return true;
+    }
     match key {
         "direction" => {
             if val.eq_ignore_ascii_case("rtl") {
@@ -2216,14 +2265,13 @@ fn apply_writing_and_font_declaration(
         "font-weight" => {
             if val.eq_ignore_ascii_case("inherit") {
                 style.font_weight = parent.font_weight;
-            } else if val.eq_ignore_ascii_case("bold") {
-                style.font_weight = 700;
-            } else if val.eq_ignore_ascii_case("normal") {
-                style.font_weight = 400;
-            } else if let Ok(n) = val.parse::<f64>() {
-                if (1.0..=1000.0).contains(&n) {
-                    style.font_weight = n.round() as u16;
-                }
+                style.font_match.weight = parent.font_match.weight;
+            } else if let Some(weight) =
+                crate::fonts::font_match::computed_weight(val, parent.font_match.weight)
+            {
+                // bolder / lighter 相对父元素的计算值（不含 'wght' 覆盖）。
+                style.font_match.weight = weight;
+                style.font_weight = (weight.round() as u16).clamp(1, 1000);
             }
         }
         "font-variation-settings" => {
@@ -2509,7 +2557,10 @@ fn apply_text_declaration(
         | "text-decoration-thickness"
         | "text-underline-position"
         | "text-underline-offset"
-        | "text-decoration-skip-ink" => {
+        | "text-decoration-skip-ink"
+        | "-webkit-text-stroke"
+        | "-webkit-text-stroke-width"
+        | "-webkit-text-stroke-color" => {
             decoration::apply(style, parent, key, val, ctx);
         }
         "hyphens" | "-webkit-hyphens" => {
@@ -3226,9 +3277,11 @@ fn apply_transform_declaration(
         }
         "transform" => {
             apply_transform(style, val, ctx);
+            transform_style::apply_transform_list(style, val, ctx);
         }
         "transform-origin" => {
             apply_transform_origin(style, val, ctx);
+            transform_style::apply_origin_z(style, val, ctx);
         }
         _ => return false,
     }
@@ -5017,5 +5070,47 @@ mod tests {
         assert_eq!(pos(&style), (false, true));
         set(&mut style, "initial");
         assert_eq!(pos(&style), (false, false));
+    }
+
+    #[test]
+    fn emphasis_auto_shape_resolves_per_writing_mode_at_use_time() {
+        let parent = ComputedStyle::root_default(16.0, LineHeight::Normal);
+        let mut style = parent.clone();
+        emphasis_style::apply(&mut style, &parent, "text-emphasis", "open");
+        // Blink 158：横排排版模式下 auto 形状为 dot，竖排为 sesame。
+        assert_eq!(style.emphasis_mark().as_deref(), Some("\u{25E6}"));
+        let mut child = style.clone();
+        child.writing_mode = WritingMode::VerticalRl;
+        assert_eq!(child.emphasis_mark().as_deref(), Some("\u{FE46}"));
+        emphasis_style::apply(&mut style, &parent, "text-emphasis-style", "'\u{203B}x'");
+        assert_eq!(style.emphasis_mark().as_deref(), Some("\u{203B}"));
+        assert!(!emphasis_style::can_receive_emphasis(' '));
+        assert!(!emphasis_style::can_receive_emphasis('\u{200D}'));
+        assert!(emphasis_style::can_receive_emphasis('\u{3002}'));
+    }
+
+    #[test]
+    fn text_stroke_keywords_scale_with_the_font() {
+        let parent = ComputedStyle::root_default(16.0, LineHeight::Normal);
+        let mut style = parent.clone();
+        let ctx = LengthContext {
+            em: 48.,
+            root_fs: 16.,
+            viewport_w: 800.,
+            viewport_h: 600.,
+            percent_base: None,
+        };
+        decoration::apply(&mut style, &parent, "-webkit-text-stroke", "thick red", ctx);
+        assert_eq!(
+            style.decoration.stroke.resolve([0; 4]),
+            Some((5., [255, 0, 0, 255]))
+        );
+        decoration::apply(&mut style, &parent, "-webkit-text-stroke-width", "10%", ctx);
+        assert_eq!(
+            style.decoration.stroke.resolve([0; 4]),
+            Some((5., [255, 0, 0, 255]))
+        );
+        decoration::apply(&mut style, &parent, "-webkit-text-stroke", "initial", ctx);
+        assert_eq!(style.decoration.stroke.resolve([0; 4]), None);
     }
 }

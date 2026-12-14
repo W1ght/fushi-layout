@@ -9,6 +9,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rustybuzz::ttf_parser;
 use rustybuzz::{Direction as HbDirection, Face, Language, UnicodeBuffer};
 
+/// CSS Fonts 4 字体样式匹配与合成（族内按描述符选面、可变轴映射、合成粗斜体）。
+#[path = "font_match.rs"]
+pub mod font_match;
+use font_match::{FontCapabilities, FontInstance};
+
 /// Blink `HanKerning::CharType` 解析后的标点挤压类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HanPunctClass {
@@ -55,6 +60,8 @@ pub struct LoadedFont {
     /// 见 [`LoadedFont::advance_probe_face`]：`None` 表示字体没有 GPOS 连笔附着。
     /// 同一字节的字体在进程内共用一个 [`AdvanceProbe`]（见 [`AdvanceProbe::shared`]）。
     advance_probe: Arc<OnceLock<Option<Arc<AdvanceProbe>>>>,
+    /// 字体匹配得到的实例（变体轴坐标与合成标记）；`None` 时沿用按字重设 `wght` 的旧行为。
+    pub instance: Option<Arc<FontInstance>>,
 }
 
 /// 连笔附着探测（见 [`LoadedFont::advance_probe_face`]）的整形输入。探测结果只由这些输入
@@ -73,6 +80,9 @@ pub(crate) struct AdvanceProbeKey {
     pub features: Vec<(u32, u32, u32, u32)>,
 }
 
+/// 探测位图缓存键：实例轴坐标（f32 按位）与整形输入。
+type ProbeMemoKey = (Vec<([u8; 4], u32)>, AdvanceProbeKey);
+
 /// 单个探测缓存最多保留的整形结果数，超过时整体清空（只影响速度，不影响结果）。
 const ADVANCE_PROBE_MEMO_LIMIT: usize = 1 << 15;
 /// 进程内最多保留的探测字体数，超过时整体清空。
@@ -89,7 +99,8 @@ pub(crate) struct AdvanceProbe {
     face_index: u32,
     /// 每个 `hmtx` 标称前进加 1 设计单位的字体字节。
     data: Vec<u8>,
-    rewritten: Mutex<BTreeMap<AdvanceProbeKey, Arc<[bool]>>>,
+    /// 键含实例的轴坐标（按位比较）：同一字节的不同匹配实例共用探测字体，但整形结果不同。
+    rewritten: Mutex<BTreeMap<ProbeMemoKey, Arc<[bool]>>>,
 }
 
 impl AdvanceProbe {
@@ -130,11 +141,18 @@ impl AdvanceProbe {
         Some(probe)
     }
 
-    /// 解析探测字体并设置字重轴。
-    fn face(&self, weight: u16) -> Option<Face<'_>> {
+    /// 解析探测字体并设置变体轴：有匹配实例时取实例的全部轴坐标，否则按字重设 `wght`
+    /// （与 [`LoadedFont::rustybuzz_face`] 相同）。
+    fn face(&self, weight: u16, instance: Option<&FontInstance>) -> Option<Face<'_>> {
         let mut face = Face::from_slice(&self.data, self.face_index)?;
         if face.is_variable() {
-            let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+            match instance {
+                Some(instance) => instance.apply(&mut face),
+                None => {
+                    let _ =
+                        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+                }
+            }
         }
         Some(face)
     }
@@ -231,6 +249,8 @@ struct RegisteredFace {
     decompositions: Arc<Mutex<BTreeMap<char, bool>>>,
     /// 空表示未声明范围，即 U+0-10FFFF。
     ranges: Vec<(u32, u32)>,
+    /// `@font-face` 的 font-weight / font-stretch / font-style 描述符范围。
+    caps: FontCapabilities,
 }
 
 impl RegisteredFace {
@@ -286,6 +306,8 @@ impl FontRegistry {
             .find(|f| {
                 f.face_index == font.face_index
                     && (Arc::ptr_eq(&f.data, &font.data) || f.data == font.data)
+                    // 同一文件的不同匹配实例（可变轴坐标、合成粗斜体）是不同的帧字体。
+                    && f.instance == font.instance
             })
             .map(|f| f.family.as_str())
     }
@@ -303,6 +325,8 @@ impl FontRegistry {
                 font,
                 ranges: Vec::new(),
                 decompositions: Default::default(),
+                // 子文档的字体已带匹配实例，本文档不再按描述符分组。
+                caps: FontCapabilities::default(),
             });
     }
 
@@ -331,6 +355,18 @@ impl FontRegistry {
         path: &Path,
         ranges: &[(u32, u32)],
     ) -> Result<(), String> {
+        self.load_file_with_capabilities(family, path, ranges, FontCapabilities::default())
+    }
+
+    /// 同 [`Self::load_file_with_ranges`]，并登记 `@font-face` 的样式描述符范围。
+    /// 解码后的字节按路径在注册表间共用。
+    pub(crate) fn load_file_with_capabilities(
+        &mut self,
+        family: &str,
+        path: &Path,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) -> Result<(), String> {
         let cached = self.files.0.lock().ok().and_then(|m| m.get(path).cloned());
         let data = match cached {
             Some(data) => data,
@@ -347,7 +383,7 @@ impl FontRegistry {
                 data
             }
         };
-        self.push_face(family, data, ranges);
+        self.push_face(family, data, ranges, caps);
         Ok(())
     }
 
@@ -370,12 +406,29 @@ impl FontRegistry {
         bytes: Vec<u8>,
         ranges: &[(u32, u32)],
     ) -> Result<(), String> {
+        self.load_bytes_with_capabilities(family, bytes, ranges, FontCapabilities::default())
+    }
+
+    /// 同 [`Self::load_bytes_with_ranges`]，并登记 `@font-face` 的样式描述符范围。
+    pub(crate) fn load_bytes_with_capabilities(
+        &mut self,
+        family: &str,
+        bytes: Vec<u8>,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) -> Result<(), String> {
         let bytes = Self::decode(bytes)?;
-        self.push_face(family, Arc::new(bytes), ranges);
+        self.push_face(family, Arc::new(bytes), ranges, caps);
         Ok(())
     }
 
-    fn push_face(&mut self, family: &str, data: Arc<Vec<u8>>, ranges: &[(u32, u32)]) {
+    fn push_face(
+        &mut self,
+        family: &str,
+        data: Arc<Vec<u8>>,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) {
         let faces = self.faces.entry(normalize_family(family)).or_default();
         // 字形 ID 只在对应字体内有意义。多分片时为每个分片保留独立的帧内键，
         // 使整形、度量和显示列表回查到同一个文件。CSS 输入的 NUL 不是合法族名字符。
@@ -394,9 +447,11 @@ impl FontRegistry {
                 face_index: 0,
                 han_kerning_cache: Arc::new(Mutex::default()),
                 advance_probe: Arc::default(),
+                instance: None,
             },
             ranges: ranges.to_vec(),
             decompositions: Default::default(),
+            caps,
         });
     }
 
@@ -503,12 +558,33 @@ impl FontRegistry {
 
 impl LoadedFont {
     /// 构建指定字重（可变字体 `wght` 轴）的 `rustybuzz::Face`。
+    /// 匹配得到的实例自带完整的轴坐标，此时忽略 `weight`。
     pub fn rustybuzz_face(&self, weight: u16) -> Option<Face<'_>> {
         let mut face = Face::from_slice(&self.data, self.face_index)?;
-        if face.is_variable() {
-            let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
-        }
+        self.apply_variations(&mut face, weight);
         Some(face)
+    }
+
+    fn apply_variations(&self, face: &mut Face<'_>, weight: u16) {
+        if !face.is_variable() {
+            return;
+        }
+        match &self.instance {
+            Some(instance) => instance.apply(face),
+            None => {
+                let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+            }
+        }
+    }
+
+    /// 匹配实例要求的合成粗体（Skia `setEmbolden`）。
+    pub fn synthetic_bold(&self) -> bool {
+        self.instance.as_ref().is_some_and(|i| i.synthetic_bold)
+    }
+
+    /// 匹配实例要求的合成斜体（Skia `setSkewX(-1/4)`）。
+    pub fn synthetic_italic(&self) -> bool {
+        self.instance.as_ref().is_some_and(|i| i.synthetic_italic)
     }
 
     /// 把每个 `hmtx` 标称前进加 1 设计单位的探测字体，只在字体含 GPOS 连笔附着
@@ -518,7 +594,7 @@ impl LoadedFont {
     /// 后一个字形），这些前进量不再含字体后端给的标称前进。对同一缓冲区用探测字体
     /// 再整形一次，前进量没有随之加 1 的字形就是被改写的字形。
     pub fn advance_probe_face(&self, weight: u16) -> Option<Face<'_>> {
-        self.advance_probe()?.face(weight)
+        self.advance_probe()?.face(weight, self.instance.as_deref())
     }
 
     fn advance_probe(&self) -> Option<&AdvanceProbe> {
@@ -542,10 +618,18 @@ impl LoadedFont {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
+        let instance = self.instance.as_deref();
+        let axes = instance.map_or_else(Vec::new, |i| {
+            i.variations
+                .iter()
+                .map(|&(t, v)| (t, v.to_bits()))
+                .collect()
+        });
+        let key = (axes, key);
         if let Some(hit) = lock().get(&key) {
             return Some(Arc::clone(hit));
         }
-        let flags: Arc<[bool]> = probe(state.face(key.weight)?).into();
+        let flags: Arc<[bool]> = probe(state.face(key.1.weight, instance)?).into();
         let mut memo = lock();
         if memo.len() >= ADVANCE_PROBE_MEMO_LIMIT {
             memo.clear();

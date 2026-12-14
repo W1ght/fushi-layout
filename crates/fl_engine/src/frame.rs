@@ -1,4 +1,5 @@
-//! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
+//! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址，
+//! 字体匹配得到的可变轴坐标与合成粗体随字体条目给出。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -40,13 +41,25 @@ mod border_complex;
 #[path = "border_measure.rs"]
 mod border_measure;
 
+// push_effect 图层：filter / backdrop-filter / mix-blend-mode，两个绘制端共用滤镜运算。
+#[path = "effect.rs"]
+pub mod effect;
+pub use effect::{BlendMode, FilterOp};
+
 /// fl-display/2 新增 `push_shadow`（文字投影图层）、`push_path`（路径裁剪图层，可选非抗锯齿）、
-/// `push_outside`（圆角矩形外裁剪图层）与 `stroke`（圆角矩形描边），迁移说明见 docs/display.md。
+/// `push_outside`（圆角矩形外裁剪图层）、`stroke`（圆角矩形描边）、`push_transform`（变换分组，
+/// 可选合成层标记）、`push_effect`（滤镜、背景滤镜与混合模式图层）与 `glyph_stroke`
+/// （`-webkit-text-stroke` 字形描边），以及 `push` 裁剪的可选仿射，迁移说明见 docs/display.md。
 pub const SCHEMA: &str = "fl-display/2";
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
 pub(crate) const SIDEWAYS: Linear = [0., 1., -1., 0.];
+
+/// serde 用：缺省值 `false` 不写入帧，保持旧帧逐字节不变。
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Frame {
@@ -63,6 +76,30 @@ pub struct FontKey {
     pub family: String,
     pub sha256: String,
     pub face_index: u32,
+    /// fl-display/2：可变字体实例的设计坐标，按轴去重、保持首次出现顺序。
+    /// 为空时由绘制端按 `glyph_run.font_weight` 设 `wght`（fl-display/1 行为）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variations: Vec<FontVariation>,
+    /// fl-display/2：合成粗体（Skia `SkFont::setEmbolden`）。前进量不变，轮廓按
+    /// `font_match::fake_bold_scale` 描边加粗。合成斜体已并入 `glyph_run.linear`。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic_bold: bool,
+}
+
+/// 单个变体轴的设计坐标（OpenType `fvar` 单位）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FontVariation {
+    /// 四字符轴标签，如 `wght`。
+    pub tag: String,
+    pub value: f32,
+}
+
+impl FontVariation {
+    /// 轴标签的四个字节；标签不是四个 ASCII 字符时返回 `None`。
+    pub fn tag_bytes(&self) -> Option<[u8; 4]> {
+        let bytes = self.tag.as_bytes();
+        (bytes.len() == 4).then(|| [bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
 }
 
 impl FontKey {
@@ -141,6 +178,33 @@ pub enum Command {
         )]
         antialias: bool,
     },
+    /// 变换分组（fl-display/2）：`matrix` 是 3×3 射影矩阵，行主序，作用于 CSS px 坐标的列向量
+    /// `(x, y, 1)`，结果点为 `(X/W, Y/W)`。末行为 `(0, 0, 1)` 时就是 2D 仿射，
+    /// 与 `Clip::transform` 的 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`。
+    /// 3D 变换已按 Blink 的展平规则投影到 z = 0 平面，透视时末行非零。
+    /// 分组内所有命令（含裁剪矩形）的坐标都在分组的局部坐标系中；与 `push` 共用 `pop` 出栈，
+    /// 本身不建立透明图层。
+    ///
+    /// `layer`（fl-display/2 加法字段，缺省 `false`，为 `false` 时不序列化）：Blink 给这个元素
+    /// 建立了独立合成层（3D 变换函数、3D 场景叶子、带 3D 后代的 `perspective` / `preserve-3d`
+    /// 容器）。合成层先在局部坐标按 cc 的栅格比例栅格化，再由合成器按矩阵双线性采样合成；
+    /// 其余分组把矩阵直接作用在路径、字形和图片上做矢量绘制。射影矩阵（末行非
+    /// `(0, 0, 1)`）总按合成层处理。
+    PushTransform {
+        matrix: [f64; 9],
+        #[serde(default, skip_serializing_if = "is_false")]
+        layer: bool,
+    },
+    /// 新透明图层（fl-display/2）。入栈时若 `backdrop` 非空，先读取父层当前像素中
+    /// `clip` 外包的区域，按镜像延拓运行背景滤镜，再以 `clip` 的圆角矩形裁剪画入本层底部。
+    /// 出栈时对整层依次运行 `filter`，乘 `opacity`，再按 `blend` 合成到父层。
+    PushEffect {
+        opacity: f64,
+        blend: BlendMode,
+        filter: Vec<FilterOp>,
+        backdrop: Vec<FilterOp>,
+        clip: Option<Clip>,
+    },
     Box {
         rect: Rect,
         radii: Radii,
@@ -176,6 +240,27 @@ pub enum Command {
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
     },
+    /// 字形轮廓描边（`-webkit-text-stroke`），紧跟在同一组字形的 `glyph_run` 之后绘制。
+    /// 字段与 `glyph_run` 相同；`width` 为 CSS px 笔宽，轮廓两侧各占一半，
+    /// 尖角连接（斜接上限 4）、平头端点，随 `linear` 一起变换。
+    GlyphStroke {
+        font: usize,
+        font_size: f64,
+        font_weight: u16,
+        color: [u8; 4],
+        width: f64,
+        linear: Linear,
+        glyphs: Vec<PositionedGlyph>,
+    },
+}
+
+/// 竖排装饰线的矢量图样（虚线、圆点、波浪线）。资源与矩形在排版时生成，
+/// 物化时只按首个兼容矩形的最终位移平移，覆盖其后 `count` 个兼容矩形。
+pub(crate) struct VerticalPath {
+    pub uri: String,
+    pub rect: Rect,
+    pub anchor: [f64; 2],
+    pub count: usize,
 }
 
 fn antialias_default() -> bool {
@@ -213,6 +298,8 @@ pub(crate) struct Scene {
     rasters: Vec<(usize, RasterTask)>,
     /// 子文档帧引用、本文档注册表里没有的字体（帧内键, 字体）。排版结束后由流水线并入注册表。
     pub(crate) foreign_fonts: Vec<(String, LoadedFont)>,
+    /// 实际绘制了盒的元素，按绘制顺序（供命中测试确定上下层）。不进入帧。
+    pub(crate) paint_order: Vec<NodeId>,
 }
 /// 分别对齐四条边，避免相邻盒出现缝隙。CSS 盒先对齐到 CSS 像素，
 /// 已经变换的盒保留映射后的精度，装饰线保留独立笔划坐标。
@@ -637,6 +724,18 @@ impl Scene {
                 }
             }
         }
+        if let Some(path) = runs.vertical_paths.remove(&index) {
+            if let (true, DisplayItem::TextDecoration { x, y, .. }) = (*linear == IDENTITY, &item) {
+                let rect = Rect {
+                    x: path.rect.x + x - path.anchor[0],
+                    y: path.rect.y + y - path.anchor[1],
+                    width: path.rect.width,
+                    height: path.rect.height,
+                };
+                self.image(&path.uri, rect);
+                *vector_end = index + path.count;
+            }
+        }
         if index < *vector_end {
             self.legacy.push(item);
             return;
@@ -686,6 +785,18 @@ impl Scene {
                     linear: *linear,
                     glyphs: glyphs.clone(),
                 });
+                // Blink 先填充后描边（`kFillStroke`）。
+                if let Some(&(width, stroke)) = runs.glyph_strokes.get(&index) {
+                    self.commands.push(Command::GlyphStroke {
+                        font,
+                        font_size: *font_size,
+                        font_weight: *font_weight,
+                        color: stroke,
+                        width,
+                        linear: *linear,
+                        glyphs: glyphs.clone(),
+                    });
+                }
             }
             DisplayItem::TextDecoration {
                 x,
@@ -694,6 +805,26 @@ impl Scene {
                 thickness,
                 color,
             } => {
+                if runs.vertical_rules.contains_key(&index) {
+                    // 竖排的线沿 y 延伸，线框的物理 x 等同横排的块向 y，按 CSS 像素吸附。
+                    self.commands.push(Command::Box {
+                        rect: Rect {
+                            x: if *linear == IDENTITY {
+                                (*x + 0.5).floor()
+                            } else {
+                                *x
+                            },
+                            y: *y,
+                            width: *width,
+                            height: *thickness,
+                        },
+                        radii: [[0.; 2]; 4],
+                        widths: None,
+                        color: *color,
+                    });
+                    self.legacy.push(item);
+                    return;
+                }
                 let clip = runs.ink_clips.remove(&index);
                 let edge = |x: f64, clip: bool| {
                     if clip {
@@ -775,10 +906,26 @@ impl Scene {
                 let font = registry
                     .get(&family)
                     .ok_or_else(|| format!("字体未注册 {family}"))?;
+                let variations = font
+                    .instance
+                    .as_ref()
+                    .map(|instance| {
+                        instance
+                            .resolved_variations()
+                            .into_iter()
+                            .map(|(tag, value)| FontVariation {
+                                tag: String::from_utf8_lossy(&tag).into_owned(),
+                                value,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Ok::<_, String>(FontKey {
                     family,
                     face_index: font.face_index,
                     sha256: FontKey::digest(font),
+                    variations,
+                    synthetic_bold: font.synthetic_bold(),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -806,6 +953,11 @@ pub(crate) struct PaintRuns {
     vertical_marks: BTreeMap<usize, [f64; 2]>,
     ink_clips: BTreeMap<usize, InkClip>,
     decoration_paths: BTreeMap<usize, crate::layout::decoration_paint::Vector>,
+    /// 字形 run 的描边宽度与颜色（`-webkit-text-stroke`）。
+    glyph_strokes: BTreeMap<usize, (f64, [u8; 4])>,
+    /// 竖排装饰线；值为它跟随的字形 run，列原点吸附时一起平移。
+    vertical_rules: BTreeMap<usize, Option<usize>>,
+    vertical_paths: BTreeMap<usize, VerticalPath>,
     /// 横排字形段及其前后装饰。显式登记，避免将竖排和纵中横误当成普通横排。
     horizontal: Vec<(std::ops::Range<usize>, f64)>,
     /// 竖排各字形段的首字形相对整列起点的偏移。与横排基线独立，保留侧转文字的局部位置。
@@ -828,6 +980,26 @@ impl PaintRuns {
     #[cfg(all(windows, feature = "windows-skia"))]
     pub(crate) fn register_vertical_mark(&mut self, center: [f64; 2]) {
         self.vertical_marks.insert(self.entries.len(), center);
+    }
+
+    pub(crate) fn record_glyph_stroke(&mut self, index: usize, width: f64, color: [u8; 4]) {
+        self.glyph_strokes.insert(index, (width, color));
+    }
+    /// 逐个列出字形 run 的槽位与所有者，供描边等按样式补登记。
+    pub(crate) fn glyph_runs(&self) -> Vec<(usize, NodeId)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (owner, _, item))| {
+                matches!(item, Some(DisplayItem::GlyphRun { .. })).then_some((i, *owner))
+            })
+            .collect()
+    }
+    pub(crate) fn register_vertical_rule(&mut self, index: usize, follows: Option<usize>) {
+        self.vertical_rules.insert(index, follows);
+    }
+    pub(crate) fn register_vertical_path(&mut self, index: usize, path: VerticalPath) {
+        self.vertical_paths.insert(index, path);
     }
 
     pub fn record_ink_clip(&mut self, index: usize, clip: InkClip) {
@@ -967,6 +1139,7 @@ impl PaintRuns {
     pub fn snap_line_origins(&mut self) {
         // 与 Blink ComputePhysicalBoxGeometry 一致，横竖排都只对齐物理 y 轴上的行框原点。
         // 先还原最终列顶再平移整段，不单独吸附每个字形，也不改变选择范围的几何。
+        let mut column_shift = BTreeMap::new();
         for (index, local_y) in std::mem::take(&mut self.vertical) {
             let Some(DisplayItem::GlyphRun { glyphs, .. }) = &mut self.entries[index].2 else {
                 continue;
@@ -976,6 +1149,16 @@ impl PaintRuns {
             let dy = (top + 0.5).floor() - top;
             for g in glyphs {
                 g.y += dy;
+            }
+            column_shift.insert(index, dy);
+        }
+        // 竖排装饰线与所属字形 run 同步平移。
+        for (&index, follows) in &self.vertical_rules {
+            let Some(dy) = follows.and_then(|run| column_shift.get(&run)) else {
+                continue;
+            };
+            if let Some(DisplayItem::TextDecoration { y, .. }) = &mut self.entries[index].2 {
+                *y += dy;
             }
         }
         for (range, local_baseline) in std::mem::take(&mut self.horizontal) {
@@ -1012,6 +1195,15 @@ impl PaintRuns {
         }
         if !self.decoration_paths.is_empty() {
             self.decoration_paths.split_off(&n);
+        }
+        if !self.glyph_strokes.is_empty() {
+            self.glyph_strokes.split_off(&n);
+        }
+        if !self.vertical_rules.is_empty() {
+            self.vertical_rules.split_off(&n);
+        }
+        if !self.vertical_paths.is_empty() {
+            self.vertical_paths.split_off(&n);
         }
         while self.visual_lines.last().is_some_and(|range| range.end > n) {
             self.visual_lines.pop();

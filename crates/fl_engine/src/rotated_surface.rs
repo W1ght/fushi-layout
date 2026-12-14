@@ -176,6 +176,8 @@ impl Sequence {
             )
         ) || style.gradient.is_some()
             || !style.shadows.is_empty()
+            // 滤镜、背景滤镜与混合模式要作用在整组像素上，矢量表面无法携带 push_effect。
+            || style.has_effect_layer()
             || style.button.is_some()
             || style.display == crate::style::Display::ListItem
             || style.resolved_border_radii(r.width, r.height) != [[0.; 2]; 4]
@@ -232,6 +234,20 @@ impl Affine {
 }
 
 impl Surface {
+    /// 命中区域：局部矩形 `(0, 0, w, h)` 与它到页面坐标的仿射（射影矩阵形式）。
+    pub(crate) fn hit_shape(&self) -> (Rect, crate::transform3d::Projective) {
+        let m = self.m;
+        (
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: self.w,
+                height: self.h,
+            },
+            [m.a, m.c, m.x, m.b, m.d, m.y, 0., 0., 1.],
+        )
+    }
+
     pub(crate) fn transform(&mut self, sx: f64, sy: f64, tx: f64, ty: f64) {
         let m = &mut self.m;
         m.a *= sx;
@@ -420,8 +436,8 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_surface_maps_geometry_with_the_full_sequence() {
-        // 有内容的盒不能独立绘制，但后一条合法声明照常胜出（CSS Cascade），
+    fn boxes_with_content_rotate_through_the_general_matrix() {
+        // 有内容的盒不走旋转矢量表面，交给一般变换分组；后一条合法声明照常胜出（CSS Cascade），
         // getBoundingClientRect 是整条变换序列作用后的四边形包围盒（CSSOM View §6.1），
         // 不能退回上一条 translate。transform-origin 为 0 0，盒 40×20。
         let close = |r: Rect, e: [f64; 4]| {

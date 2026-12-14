@@ -9,7 +9,8 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 ## 资源与坐标
 
 - `schema` 必须为 `fl-display/2`。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。
-- `fonts` 的数组下标是帧内编号。`sha256` 对加载到整形器的字体字节计算，WOFF 容器已解码。`face_index` 是文件内的字体索引，`family` 用于在本次注册表内查找。外部绘制端应以摘要与索引校验实际字体，按字重设置变体轴。帧只携带字体标识，跨进程时宿主仍需提供相同的文件。
+- `fonts` 的数组下标是帧内编号。`sha256` 对加载到整形器的字体字节计算，WOFF 容器已解码。`face_index` 是文件内的字体索引，`family` 用于在本次注册表内查找。外部绘制端应以摘要与索引校验实际字体。帧只携带字体标识，跨进程时宿主仍需提供相同的文件。
+- 字体条目可带 `variations`（`[{tag, value}]`，可变字体实例的设计坐标，已按轴去重）与 `synthetic_bold`。两者都是 fl-display/2 新增的可选字段，省略时分别为空和 `false`。`variations` 非空时按其中的坐标实例化字体并忽略 `glyph_run.font_weight`，为空时按字重设置 `wght`（fl-display/1 行为）。`synthetic_bold` 为真时与 Skia `SkFont::setEmbolden` 一致：在只施加字号的字形空间里对轮廓描边并填充，描边宽度为字号乘以按字号在 9px 与 36px 之间线性插值的 1/24 至 1/32，前进量不变。字号指 CSS px，不乘 DPR。
 - `images` 是内嵌图像资源表。相同内容复用同一编号。绘制端仅解码支持的内嵌格式，不能因资源引用而主动访问外网或文件系统。
 - 帧与引擎的字素矩形来自同一次布局。最终位置已包含匿名块平移、边距折叠、元素定位和变换。无需再根据 DOM 重新排版。
 
@@ -19,15 +20,18 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 | 操作 | 语义 |
 |---|---|
-| `push` | 新透明图层，可带裁剪矩形、圆角与整体透明度。嵌套图层按后进先出合并。裁剪可带可选的 `transform=[a,b,c,d,e,f]`（与 CSS `matrix()` 同序，CSS px）：此时裁剪圆角矩形位于局部坐标，经 `(a*x+c*y+e,b*x+d*y+f)` 映射到视口（旋转、斜切祖先下的子框架内容盒）。缺省即视口坐标，不带该字段的帧与旧版逐字节相同。 |
-| `pop` | 结束最近一次 `push` / `push_shadow` / `push_path` / `push_outside` 打开的图层，按该图层的方式合成，再覆盖到父层。`push` 层应用裁剪与透明度。 |
+| `push` | 新透明图层，可带裁剪矩形、圆角与整体透明度。嵌套图层按后进先出合并。裁剪可带可选的 `transform=[a,b,c,d,e,f]`（与 CSS `matrix()` 同序，CSS px）：此时裁剪圆角矩形位于局部坐标，经 `(a*x+c*y+e,b*x+d*y+f)` 映射到当前坐标系（旋转、斜切祖先下的子框架内容盒）。缺省即当前坐标系，不带该字段的帧与旧版逐字节相同。 |
+| `pop` | 结束最近一次 `push` / `push_shadow` / `push_path` / `push_outside` / `push_effect` 打开的图层，按该图层的方式合成，再覆盖到父层。`push` 层应用裁剪与透明度。结束 `push_transform` 分组时恢复进入分组前的坐标系。 |
+| `push_transform` | 变换分组，`matrix` 为 3×3 射影矩阵（行主序，作用于 CSS px 列向量 `(x, y, 1)`，结果点为 `(X/W, Y/W)`）。分组内全部命令（含 `push` / `push_outside` / `push_effect` 的裁剪矩形、`push_path` 的路径、`stroke` 的轮廓）使用分组的局部坐标；嵌套分组的矩阵依次相乘。末行为 `(0, 0, 1)` 时是 2D 仿射，与裁剪的仿射 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`；3D 变换已按 Blink 的展平规则投影到 z = 0 平面，带透视时末行非零。分组本身不建立透明图层，用 `pop` 结束。可选布尔字段 `layer`（缺省 `false`、为 `false` 时不写出）表示 Blink 为该元素建立了独立合成层，见「变换」。 |
 | `push_shadow` | 新透明图层，带 `shadows` 投影列表。每个投影有 `offset=[dx,dy]`、`blur` 与直通 RGBA8 `color`，偏移与模糊半径为 CSS px。出栈时按 Blink 文字投影滤镜合成，详见下文。 |
 | `push_path` | 新透明图层，带 `fill_rule`（`nonzero` / `evenodd`）与 `path` 路径。出栈时用路径蒙版裁剪图层，再覆盖到父层。可选 `antialias`，缺省为 `true`（抗锯齿蒙版）；为 `false` 时蒙版按像素中心取舍。 |
 | `push_outside` | 新透明图层，带 `clip`（`rect` 与 `radii`，同 `push`）。出栈时只保留圆角矩形之外的部分（抗锯齿），即 Skia 的 `ClipOp::kDifference`。圆角矩形为空时不裁剪。 |
+| `push_effect` | 新透明图层，带 `opacity`、混合模式 `blend`、滤镜链 `filter`、背景滤镜链 `backdrop` 与可选的圆角矩形 `clip`（同 `push` 的裁剪，可带 `transform`）。入栈时若 `backdrop` 非空，读取父层当前像素，对 `clip` 的整数外包区域运行背景滤镜，再按 `clip` 裁剪画入本层底部。出栈时对整层运行 `filter`，乘 `opacity`，按 `blend` 合成到父层。详见「效果图层」。 |
 | `stroke` | 沿圆角矩形 `rect` / `radii` 的轮廓描边，线宽 `width`，颜色 `color`。可选 `dash=[实段, 空段]` 与 `round_cap`，详见下文。 |
 | `box` | 绘制背景、装饰线或四边边框。`widths` 为空时填充，非空时依次表示上、右、下、左。半径按左上、右上、右下、左下排列，每角为水平、垂直半径。 |
 | `glyph_run` | 使用给定 `font`、`font_size`、`font_weight` 和字形编号。每个字形原点是绝对坐标。将字体轮廓换算为 y 向下的 CSS 坐标，再按 `linear=[a,b,c,d]` 计算相对原点的 `(a*x+c*y,b*x+d*y)`。前进量仅供检查，不能二次累加。 |
 | `image` | 将 `resource` 对应图像绘制在内容矩形，按内嵌格式解析固有比例。 |
+| `glyph_stroke` | `-webkit-text-stroke`。字段与 `glyph_run` 相同，另有 `width`（CSS px 笔宽）。沿字形轮廓描边，轮廓两侧各占一半笔宽；尖角连接、斜接上限 4、平头端点；笔画与轮廓一起按 `linear` 变换。紧跟在同一组字形的 `glyph_run` 之后，先填充后描边。 |
 
 ## 投影图层与路径裁剪
 
@@ -53,23 +57,64 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 `stroke` 的路径与 Skia `SkPath::addRRect(rrect, kCW, 0)` 相同：从左上角圆弧之后的上沿起点出发，顺时针一周后闭合，每个角是权重 √2/2 的圆锥。`dash` 从路径起点按相位 0 展开。`round_cap` 为 true 时用圆头端点，零长度实段画成直径等于线宽的圆点；否则用平头。缺少 `dash` 时画整条线。实段与空段已由引擎按 Blink `DashEffectFromStrokeStyle` 和 Skia `SkPathMeasure` 测得的路径长度选好，绘制端不再调整。
 
 groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyleColor` 算好写入颜色。帧里没有线型字段。
+## 效果图层
+
+`push_effect` 用于 CSS `filter`、`backdrop-filter`、`mix-blend-mode` 与 `isolation`。Blink 把这些属性放在同一个效果节点里，顺序是滤镜、`clip-path`、透明度、混合模式。引擎因此最多开两层：外层带 `opacity`、`blend`、`backdrop` 与边框盒 `clip`，位于 `push_path` 之外；内层只带 `filter`，位于 `push_path` 之内。
+
+`filter` 和 `backdrop` 都是滤镜函数数组，每项用 `fn` 区分：
+
+| `fn` | 字段 | 语义 |
+|---|---|---|
+| `matrix` | `values`：20 个数 | 行主序 4×5 颜色矩阵，作用于 sRGB 非预乘分量，第五列单位为 0..1。按 SkColorFilters::Matrix 去预乘、乘矩阵、钳到 [0, 1]、预乘，再乘 255 取最近整数（平局取偶）。CSS 的 `brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`opacity()`、`saturate()`、`sepia()` 都转成矩阵。 |
+| `blur` | `std_dev=[sx,sy]` | 两轴标准差，CSS px，乘 `dpr` 后用与 `push_shadow` 相同的 SkBlurEngine 整数滑窗模糊四个预乘通道。`filter` 中区域外按透明处理，`backdrop` 中按镜像延拓边缘。 |
+| `drop_shadow` | `shadow`：同 `push_shadow` 的单个投影 | `drop-shadow()`。σ = `blur` / 2，按投影图层的步骤合成到原图之下。 |
+| `svg` | `resource`、`origin=[x,y]` | `url(#id)` 引用的 SVG `<filter>`。`resource` 指向 `images` 里只含该滤镜的 SVG 文档，滤镜作用在原点处、大小等于边框盒的矩形上。绘制端用变换 `scale(dpr)` 加平移 `origin × dpr` 对整幅图层运行 resvg 的滤镜图。 |
+
+`blend` 取 Compositing 1 的关键字，如 `normal`、`multiply`、`color-dodge`、`plus-lighter`。tiny-skia 端用同名 `BlendMode` 合成，它移植自 Skia 光栅流水线。Windows 端直接用 SkBlendMode。滤镜运算在两端共用 `fl_engine::frame::effect`。Windows 端读回图层像素后计算，再画回画布。
+
+`url()` 指向不存在的对象或非 `<filter>` 元素时，整条滤镜链为空，但元素仍建立层叠上下文。
+
+`push_transform` 分组与子框架内的效果图层同其他图层命令：`clip` 位于局部坐标并随矩阵变换，背景滤镜的作用区域取变换后裁剪的设备外包矩形；滤镜长度换到画布坐标——`blur()` 在轴对齐矩阵下按两轴缩放，旋转、斜切下按线性部分行列式绝对值的平方根缩放，`drop-shadow()` 同 `push_shadow`，`svg` 只映射 `origin`。层内像素在设备空间运算与合成。
 
 ### 从 fl-display/1 迁移
 
 - `schema` 从 `fl-display/1` 改为 `fl-display/2`，旧版绘制端看到新版本号就应报错，不能忽略未知命令。
-- 新增 `push_shadow`、`push_path` 和 `push_outside` 三种入栈命令。它们和 `push` 共用同一个图层栈，都由 `pop` 结束。绘制端需要记录每层的种类，才能在出栈时选择合成方式。
+- `schema` 从 `fl-display/1` 改为 `fl-display/2`，旧版绘制端看到新版本号就应报错，不能忽略未知命令。
+- 新增 `push_shadow`、`push_path`、`push_outside` 和 `push_effect` 四种入栈命令。它们和 `push` 共用同一个图层栈，都由 `pop` 结束。绘制端需要记录每层的种类，才能在出栈时选择合成方式。
 - `push_path` 有可选字段 `antialias`。缺省为 `true`，序列化时省略。边框的硬斜接会写 `false`，绘制端必须据此关闭蒙版抗锯齿。
 - 新增绘制命令 `stroke`。绘制端要按上文的起点、方向和相位构造路径，再套虚线效果描边。tiny-skia 端用 `StrokeDash`，Windows Skia 端用 `SkDashPathEffect`。
-- 原有命令的字段与语义没有变化。不含投影、路径裁剪和非实线边框的页面，除版本号外与 fl-display/1 帧逐字节相同。实线边框的命令不变。含点线、虚线、双线、groove、ridge 边框的页面会改用上述命令。
-- 旧版 `--display-list-out` 不输出投影、路径裁剪、圆角外裁剪和描边。
+- 新增绘制命令 `glyph_stroke`（`-webkit-text-stroke`），紧跟同一组字形的 `glyph_run`。笔宽在字形线性变换之前给出，与轮廓一起按 `linear` 及所在变换分组的矩阵变换。tiny-skia 端用 `Stroke`，Windows Skia 端用描边画笔绘制字形。
+- 新增变换分组 `push_transform`，同样由 `pop` 结束，但不建立透明图层，只改变分组内命令的坐标系，详见「变换」。
+- 原有命令的字段与语义没有变化。不含投影、路径裁剪、效果属性、变换、文字描边和非实线边框的页面，除版本号外与 fl-display/1 帧逐字节相同。实线边框的命令不变。含点线、虚线、双线、groove、ridge 边框的页面会改用上述命令。
+- 旧版 `--display-list-out` 不输出投影、路径裁剪、圆角外裁剪、效果图层、描边、字形描边和变换分组。
 
 ## 字形与生成资源
 
-字形原点已包含字距、字重选择、合成倾斜所依赖的基线以及字形偏移。合成斜体与纵中横的横向压缩进入每个字形的线性变换。显式禁用样式合成时保留原有字体轮廓。行尾断字使用测量时选中的字体和字符，只有实际断行时才生成可见字形。
+字形原点已包含字距、字重选择、合成倾斜所依赖的基线以及字形偏移。合成斜体与纵中横的横向压缩进入每个字形的线性变换，合成斜体的切变固定为 Skia 的 1/4，与请求的倾斜角无关。显式禁用样式合成时保留原有字体轮廓。
 
-阴影和渐变复用图片资源表。Windows 原生端可直接处理受限的圆角线性渐变和装饰线图案，避免透明边缘经过两次预乘和舍入。其他渐变与模糊阴影在需要帧时才栅格化。先在设备坐标中计算位置与覆盖，再沿整数设备像素切片，以免接缝重置颜色停止点、抖动相位或阴影模糊。单资源和整帧预算仍单独检查。横排装饰以字形轮廓和装饰带的交点判断避让。Windows 原生端在一帧内复用波浪线蒙版，通用绘制端保留独立的静态图元。
+字体样式匹配按 CSS Fonts 4 §5.2 与 Blink `FontSelectionAlgorithm` 进行：同一族的 `@font-face` 按 `font-stretch`、`font-style`、`font-weight` 描述符范围分组，依次比较宽度、倾斜、字重选出一组，组内仍按 `unicode-range` 逆序分片。整组的字重上限低于 600 而请求达到 600 时请求合成粗体，倾斜上限低于 14 度而请求达到 14 度时请求合成斜体，再由 `font-synthesis` 控制。可变字体按请求和描述符映射 `wght`、`wdth`、`slnt` 与 `ital`（只有 `italic` 关键字取 1），描述符为 `auto` 或省略时改用字体自身的轴范围，此时轴能覆盖请求就不再合成。随后依次追加 `font-variation-settings`，未显式给出 `opsz` 时由 `font-optical-sizing: auto` 取 CSS 字号。文件本身已是粗体或斜体时不再合成。实现见 `crates/fl_engine/src/font_match.rs`。行尾断字使用测量时选中的字体和字符，只有实际断行时才生成可见字形。
 
-横排文字在行内保留整形精度，按实际行框与基线分量完成定位。双向文字以视觉段确定起点和绘制顺序，注释和脱流元素不会打断连续文字的笔尖。普通定位盒、负层级、透明组和变换盒依层叠顺序绘制，裁剪边界内的定位后代保留局部裁剪。滚动合成层可独立使用灰阶抗锯齿。
+阴影和渐变复用图片资源表。Windows 原生端可直接处理受限的圆角线性渐变和装饰线图案，避免透明边缘经过两次预乘和舍入。其他渐变与模糊阴影在需要帧时才栅格化。先在设备坐标中计算位置与覆盖，再沿整数设备像素切片，以免接缝重置颜色停止点、抖动相位或阴影模糊。单资源和整帧预算仍单独检查。装饰线的位置、粗细取整、双线间距、波浪参数和虚线间隔按 Chromium 158 的 `TextDecorationInfo`、`DecorationGeometry` 计算：实线是 `box`，虚线、圆点和波浪线是内嵌 SVG 图片。装饰以字形轮廓和装饰带的交点判断避让。竖排文字的装饰线沿 y 方向延伸，同样输出为 `box` 或 SVG 图片，不需要新的操作。Windows 原生端在一帧内复用波浪线蒙版，通用绘制端保留独立的静态图元。
+
+横排文字在行内保留整形精度，按实际行框与基线分量完成定位。双向文字以视觉段确定起点和绘制顺序，注释和脱流元素不会打断连续文字的笔尖。层叠顺序按 CSS 2.2 附录 E 生成命令：上下文根的背景与边框 → 负层级 → 全部流内块级后代的背景（树序，跨层级）→ 非定位浮动（逐个原子绘制）→ 行内内容与行内块 → 0 层与 `z-index: auto` 定位盒 → 正层级，同一层级保持树序。建立层叠上下文的条件对照 Blink `ComputedStyle`：根元素、`fixed` / `sticky`、定位盒或弹性 / 网格项目的非 `auto` 层级、`opacity < 1`、`filter`、`backdrop-filter`、`clip-path`、遮罩、`mix-blend-mode`、`isolation: isolate`、`will-change` 中会建立上下文的属性、`transform` 与独立变换属性、`perspective`、`transform-style: preserve-3d`、`offset-path`、`contain: layout | paint | strict | content`、`content-visibility: auto | hidden`、尺寸容器、`view-transition-name`。后三组变换与包含条件对非原子行内盒无效。溢出裁剪本身不是层叠上下文：层级子项在所属上下文中排序，绘制时按包含块链重放祖先的溢出裁剪，包含块在裁剪盒之外的绝对、固定定位后代不受其裁剪。这些规则只改变命令顺序与 `push` 的嵌套，协议本身不变。
+
+## 变换
+
+CSS Transforms 1/2 的全部变换函数（含 `skew`、`matrix`、`matrix3d`、3D 旋转与 `perspective()`）、独立属性 `translate` / `rotate` / `scale`、`transform-origin`（含 z）、`transform-box`、`perspective`、`perspective-origin`、`transform-style` 与 `backface-visibility` 都由引擎求出 4×4 矩阵。只含 2D 平移与缩放的变换直接改写命令坐标；其余变换把元素的整棵子树放进 `push_transform` 分组，子树在变换前的局部坐标中绘制，溢出裁剪随分组一起变换，祖先裁剪作用在变换后的内容上。
+
+累积矩阵遵循 Blink 的展平规则：父元素的 `transform-style` 用值不是 `preserve-3d`（含被 `overflow`、`opacity`、滤镜强制为 `flat` 的情形）时，继承的矩阵在进入子元素前展平到 z = 0 平面；容器的 `perspective` 围绕 `perspective-origin` 作用于子元素。`backface-visibility: hidden` 按 3D 上下文中的累积矩阵判断背面，背面朝向观察者或矩阵不可逆时整组不绘制。同一 3D 上下文中的平面按树序绘制，不做 cc 的深度排序与平面切分。
+
+L1（getBoundingClientRect）记录变换后四边形的包围盒；跨过投影中心的平面先在齐次空间裁到 w > 0 一侧再求包围盒。命中测试使用 `LayoutOutput::hit_map`，按绘制顺序取最上层、并按变换后的实际形状与各级祖先裁剪判断，而不是 L1 的轴对齐包围盒。
+
+绘制方式按 Blink / cc 的分层决定，两个绘制端一致：
+
+- 没有合成层的仿射分组（2D 旋转、斜切、`matrix()`、独立属性，以及外面套 `opacity`、裁剪的情形）与 Blink 一样把矩阵并入所属图层的画布，路径、边框、字形轮廓与图片按变换后的几何直接光栅化，不经重采样。通用 CPU 端在只含正缩放与平移时改写命令坐标，沿用无变换时的精确面积路径；含旋转、斜切、翻转时把矩阵交给 AAA 光栅器（矩形不再保持矩形时 `drawRect` 改走路径，与 Skia 相同），图片交给 tiny-skia 的图案填充。分组内的 `push` / `push_shadow` / `push_path` / `push_outside` 仍是设备空间图层：裁剪圆角矩形、路径蒙版与外裁剪轮廓随矩阵变换，`stroke` 在局部坐标描边后整体变换；投影偏移经矩阵线性部分映射，模糊半径按线性部分行列式绝对值的平方根缩放（非等比缩放与斜切下按面积等效的各向同性半径近似）。Windows Skia 端的 Fontations 字形蒙版按设备整数平移贴图，分组矩阵非单位时改由 Skia 在画布矩阵下绘制字形。
+- 字形在旋转、斜切矩阵下按 Skia 的规则栅格化：不做 hinting（`SkScalerContext_FreeType` 对非轴对齐矩阵关闭 hinting），设备原点在两个轴上都量化到四分之一像素相位（`computeAxisAlignmentForHText` 为 `kNone`）；字形在设备上任一方向超过 256 px 时 Skia 改画路径，不量化相位。
+- 图片在变换下用双线性采样、开启边缘抗锯齿：原尺寸绘制时 Blink 的 `ComputeInterpolationQuality` 给出 `kInterpolationNone`，随后提升为 `kInterpolationLow`。缩放的图片先按设备缩放栅格化到目标尺寸再映射。
+- `layer` 为真（Blink 的直接合成原因：`k3DTransform`、`k3DTranslate`、`k3DRotate`、`k3DScale`、`kTransform3DSceneLeaf`、`kPerspectiveWith3DDescendants`、`kPreserve3DWith3DDescendants`）或矩阵带透视时，内容先在局部坐标按 cc 的理想栅格比例（屏幕矩阵 2D 部分两列长度的较大者，带透视时取 DPR）栅格化到透明层，再按屏幕矩阵逆映射：纹理双线性采样并夹取到边缘，层四边形的边缘按像素中心到各边的距离做解析抗锯齿。Windows Skia 端的层内容由 Skia 栅格化（像素排列未知，文字退回灰阶），采样与合成共用同一实现。
+- 2D 变换、`opacity` 都不是直接合成原因。`will-change` 与动画、`translateZ(0)` 这类「平凡 3D」函数（计算值与 2D 写法无法区分）尚未建模。
+
+滚动合成层可独立使用灰阶抗锯齿。
 
 ## 与对照格式解耦（Issue #58）
 
@@ -86,10 +131,10 @@ Issue #58 的三个开放问题按最小且完整的方案定下，理由如下�
 | 扁平列表 push/pop 还是图层树 | 扁平 `commands`，`push` / `pop` 成对 | 宿主（Impeller、tiny-skia、Skia）的保存 / 恢复图层 API 都是栈式的，扁平列表可以流式绘制、按下标定位差异；栈不平衡判为错误 |
 | 图片跨 FFI 怎么引用 | 帧内资源表 `images`（内嵌 data URL），命令按下标引用，同内容复用同一编号 | 帧自包含，绘制端不需要再访问文件系统或网络；宿主若要零拷贝，可在 FFI 层把资源表换成句柄表，命令格式不变 |
 
-变换不单设命令：引擎把轴对齐的缩放与平移直接作用到所有坐标（盒、字形原点、装饰线），字形自身的倾斜 / 竖排旋转进入 `glyph_run.linear`；目前支持的非轴对齐情形（无子内容的纯色盒旋转，`rotated_surface.rs`）在引擎内转成矢量图片资源。这样绘制端只需实现矩形、字形和图片三类图元，不需要变换栈，也就不会出现两端矩阵乘法顺序或舍入不同的问题。带内容的任意变换尚未覆盖（见下「验证边界」），真正需要时再以新版本 `fl-display/2` 增加变换命令，不在 `/1` 里预留未实现的语义。参考绘制端是 `fl-engine` 命令行里的 `painter.rs`（tiny-skia，标量实现、超越函数走 libm），只按帧绘制、不再排版，CI 的引擎核心矩阵用它出 L2 帧。
+变换在 fl-display/1 不单设命令：引擎把轴对齐的缩放与平移直接作用到所有坐标（盒、字形原点、装饰线），字形自身的倾斜 / 竖排旋转进入 `glyph_run.linear`，无子内容的纯色盒旋转（`rotated_surface.rs`）在引擎内转成矢量图片资源。带内容的任意变换在 fl-display/2 用 `push_transform` 分组表示（见上「变换」），轴对齐的缩放与平移仍直接改写坐标。参考绘制端是 `fl-engine` 命令行里的 `painter.rs`（tiny-skia，标量实现、超越函数走 libm），只按帧绘制、不再排版，CI 的引擎核心矩阵用它出 L2 帧。
 
 ## 验证边界
 
 命令行默认使用 tiny-skia 和整形时的字形轮廓。可选的 Windows Skia 端通过本机字体栅格器绘制相同字形，两者均独立于浏览器。与 Chromium 的图片对照按 [L2](conformance.md) 执行。L3 始终用同一绘制端对 WPT 的两页作直接比较。CPU 结果不能代替 Flutter / Impeller 的最终截图。
 
-`clip-path` 的 `url()` 引用、变换文字的投影偏移随变换旋转，以及行内框的 clip-path 尚未覆盖。也尚未覆盖完整的层叠上下文、所有变换、彩色字体图层、复杂 SVG、所有渐变语法和完整的字体样式匹配。旧版 `--display-list-out` 仍输出简化命令，不描述新图层与资源；子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
+`clip-path` 的 `url()` 引用与行内框的 clip-path 尚未覆盖。效果图层尚未覆盖：`backdrop-filter` 的 Backdrop Root 只取最近一层父图层、`filter` 对视口外内容的取样；变换分组与子框架内 `url()` 滤镜只映射用户空间原点，滤镜图不随旋转、缩放变形；`blur()` 在旋转、斜切下按面积等效的各向同性标准差近似。也尚未覆盖 3D 上下文内的深度排序、彩色字体图层、复杂 SVG 和所有渐变语法。字体样式匹配尚未覆盖 `@font-face` 的 `font-variation-settings` 描述符、`local()` 源与 `font` 简写。变换分组内投影的各向异性模糊只按面积等效半径近似。旧版 `--display-list-out` 仍输出简化命令，不描述新图层与资源；子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
