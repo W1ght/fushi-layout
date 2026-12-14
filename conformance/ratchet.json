@@ -89,12 +89,12 @@
       "total": 15
     },
     "dict-mdx/box-decoration": {
-      "pass": 12,
-      "total": 12
+      "pass": 15,
+      "total": 15
     },
     "dict-mdx/css-cascade": {
-      "pass": 6,
-      "total": 6
+      "pass": 9,
+      "total": 9
     },
     "dict-mdx/custom-properties": {
       "pass": 18,
@@ -105,12 +105,16 @@
       "total": 15
     },
     "dict-mdx/flex": {
-      "pass": 9,
-      "total": 9
+      "pass": 12,
+      "total": 12
     },
     "dict-mdx/grid": {
-      "pass": 3,
-      "total": 3
+      "pass": 6,
+      "total": 6
+    },
+    "dict-mdx/iframes": {
+      "pass": 21,
+      "total": 21
     },
     "dict-mdx/images": {
       "pass": 3,
@@ -125,8 +129,8 @@
       "total": 3
     },
     "dict-mdx/positioning": {
-      "pass": 6,
-      "total": 6
+      "pass": 9,
+      "total": 9
     },
     "dict-mdx/pseudo-elements": {
       "pass": 9,
@@ -135,6 +139,10 @@
     "dict-mdx/ruby": {
       "pass": 3,
       "total": 3
+    },
+    "dict-mdx/script-clock": {
+      "pass": 12,
+      "total": 12
     },
     "dict-mdx/script-src": {
       "pass": 3,

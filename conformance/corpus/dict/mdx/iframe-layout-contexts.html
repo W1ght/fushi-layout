@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframes,dict-mdx/flex,dict-mdx/grid,dict-mdx/positioning">
+<title>MDX entry with frames inside flex, grid, columns and positioned boxes</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; }
+.row { display: flex; gap: 6px; align-items: flex-start; margin-bottom: 6px; }
+.row iframe { width: 80px; height: 30px; }
+.stretch { display: flex; height: 60px; margin-bottom: 6px; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-bottom: 6px; }
+.cols { column-count: 2; column-gap: 10px; column-fill: auto; height: 88px; margin-bottom: 6px; }
+.cols iframe { display: block; width: 100%; height: 40px; }
+.host { position: relative; height: 70px; border: 1px solid #999; }
+.abs { position: absolute; right: 4px; bottom: 4px; }
+.abs2 { position: absolute; left: 4px; top: 4px; right: 200px; }
+.float { float: right; width: 60px; height: 40px; margin-left: 6px; }
+</style>
+</head>
+<body>
+<div class="row"><iframe title="f1"></iframe><span>flex text</span><iframe title="f2"></iframe></div>
+<div class="stretch"><iframe title="stretch"></iframe><span>stretched row</span></div>
+<div class="grid"><iframe title="g1"></iframe><span>cell</span><span>cell</span><iframe width="60" height="20" title="g2"></iframe></div>
+<div class="cols"><iframe title="c1"></iframe><iframe title="c2"></iframe><iframe title="c3"></iframe></div>
+<p><iframe class="float" title="float"></iframe>Floated clip sits beside this sentence which wraps around it for a few lines of text.</p>
+<div class="host"><iframe class="abs" width="100" height="30" title="abs"></iframe><iframe class="abs2" title="abs stretched"></iframe></div>
+</body>
+</html>

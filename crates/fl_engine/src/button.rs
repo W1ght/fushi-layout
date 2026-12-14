@@ -195,10 +195,10 @@ impl Button {
     }
 }
 
-// 普通 CSS 盒仍可保留 UA 的 outset。按相对亮度决定每侧对比度，保持颜色比例及透明度。
+// 普通 CSS 盒的 inset / outset 也用它（style.rs border_colors）。按相对亮度决定每侧对比度，保持颜色比例及透明度。
 // https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/paint/box_border_painter.cc#L1051-L1069
 // https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/platform/graphics/color.cc#L1187-L1228
-fn shade(color: [u8; 4], shadow: bool) -> [u8; 4] {
+pub(super) fn shade(color: [u8; 4], shadow: bool) -> [u8; 4] {
     let linear = |v: u8| {
         let c = f32::from(v) / 255.;
         if c <= 0.04045 {

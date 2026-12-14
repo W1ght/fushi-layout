@@ -725,6 +725,227 @@ log.push('sync-end');
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn c4_dynamic_external_scripts_do_not_count_toward_settle_cap() {
+    // 与浏览器一致：动态外链脚本的执行不是定时器回调，不占 settle_max_steps；
+    // 定时器回调达到上限后，已插入的外链脚本照常执行。
+    let tmp = std::env::temp_dir().join(format!("fl_script_c4cap_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("tick.js"), "ran.push(n);").unwrap();
+    let html = r#"<!DOCTYPE html><html><body><script>
+var n = 0, ran = [];
+function spin() {
+  n++;
+  if (n === 2 || n === 3) {
+    var s = document.createElement('script');
+    s.src = 'tick.js';
+    document.body.appendChild(s);
+  }
+  setTimeout(spin, 0);
+}
+setTimeout(spin, 0);
+</script></body></html>"#;
+    let mut sess = ScriptSession::new(
+        html,
+        ScriptConfig {
+            base_dir: Some(tmp.clone()),
+            settle_max_steps: 3,
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    sess.run_document_scripts().unwrap();
+    // 3 次定时器回调（n = 1..3），两段外链脚本都执行且不占名额；第 3 次回调插入的脚本在上限后执行。
+    assert_eq!(
+        sess.eval_script("n + '|' + ran.join(',')").unwrap(),
+        "3|2,3"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn c4_dynamic_external_scripts_run_between_dom_content_loaded_and_load() {
+    // 与 Chromium 一致（chrome-headless-shell 160 实测 30/30 次同一顺序）：解析期间与 DOMContentLoaded
+    // 里插入的外链脚本都在 DOMContentLoaded 之后、load 之前按插入顺序执行；执行后在元素上派发
+    // load（取不到源码则派发 error）。
+    let tmp = std::env::temp_dir().join(format!("fl_script_c4order_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("ext1.js"), "log.push('ext1');").unwrap();
+    std::fs::write(tmp.join("ext2.js"), "log.push('ext2');").unwrap();
+    let html = r#"<!DOCTYPE html><html><body><script>
+var log = [];
+document.addEventListener('DOMContentLoaded', function () {
+  log.push('dcl');
+  var s = document.createElement('script'); s.src = 'ext2.js'; document.head.appendChild(s);
+});
+addEventListener('load', function () { log.push('load'); });
+var s = document.createElement('script'); s.src = 'ext1.js';
+s.addEventListener('load', function () { log.push('ext1-load'); });
+document.head.appendChild(s);
+log.push('inline-end');
+</script><p>x</p><script>log.push('second-inline');</script></body></html>"#;
+    let mut sess = ScriptSession::new(
+        html,
+        ScriptConfig {
+            base_dir: Some(tmp.clone()),
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    sess.run_document_scripts().unwrap();
+    assert_eq!(
+        sess.eval_script("log.join('|')").unwrap(),
+        "inline-end|second-inline|dcl|ext1|ext1-load|ext2|load"
+    );
+    // 取不到源码的外链脚本派发 error。（与成功加载的脚本之间的先后取决于浏览器的加载完成时刻，
+    // 这里不断言相对顺序。）
+    let mut sess = ScriptSession::new(
+        r#"<!DOCTYPE html><html><body><script>
+var log = [];
+var bad = document.createElement('script'); bad.src = 'missing.js';
+bad.addEventListener('error', function () { log.push('missing-error'); });
+bad.addEventListener('load', function () { log.push('missing-load'); });
+document.head.appendChild(bad);
+</script></body></html>"#,
+        ScriptConfig {
+            base_dir: Some(tmp.clone()),
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let report = sess.run_document_scripts().unwrap();
+    assert_eq!(sess.eval_script("log.join('|')").unwrap(), "missing-error");
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn c4_settle_max_scripts_stops_self_inserting_script_chains() {
+    // 互相插入的外链脚本链不受定时器上限约束，由 settle_max_scripts 确定地截停并记错误。
+    let tmp = std::env::temp_dir().join(format!("fl_script_c4chain_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("chain.js"),
+        "n++; var s = document.createElement('script'); s.src = 'chain.js'; document.body.appendChild(s);",
+    )
+    .unwrap();
+    let html = r#"<!DOCTYPE html><html><body><script>
+var n = 0;
+addEventListener('load', function () {
+  var s = document.createElement('script'); s.src = 'chain.js'; document.body.appendChild(s);
+});
+</script></body></html>"#;
+    let mut sess = ScriptSession::new(
+        html,
+        ScriptConfig {
+            base_dir: Some(tmp.clone()),
+            settle_max_scripts: 5,
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let report = sess.run_document_scripts().unwrap();
+    assert_eq!(sess.eval_script("String(n)").unwrap(), "5");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("动态外链脚本超过上限 5")),
+        "{:?}",
+        report.errors
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn c4_raf_and_idle_callbacks_require_functions() {
+    // 与浏览器一致：非函数回调抛 TypeError（setTimeout 才接受字符串代码）。
+    let mut sess = body_session();
+    assert_eq!(
+        sess.eval_script(
+            "[null, 'x', 1].map(function (v) {\
+               var out = [];\
+               try { requestAnimationFrame(v); out.push('ok'); } catch (e) { out.push(e.name); }\
+               try { requestIdleCallback(v); out.push('ok'); } catch (e) { out.push(e.name); }\
+               return out.join('/');\
+             }).join(',')"
+        )
+        .unwrap(),
+        "TypeError/TypeError,TypeError/TypeError,TypeError/TypeError"
+    );
+}
+
+// ---------- C4b：时间模型（performance、event.timeStamp、rAF / 定时器参数、空闲回调、Math.random） ----------
+
+#[test]
+fn c4_time_model_matches_browser_semantics_on_virtual_clock() {
+    let html = r#"<!DOCTYPE html><html><body><button id=b>b</button><script>
+var log = [];
+log.push('perf0=' + performance.now() + ',origin=' + performance.timeOrigin);
+setTimeout(function () { log.push('timeout-args=' + arguments.length); }, 5);
+setTimeout(function (a, b) { log.push('timeout-extra=' + a + b); }, 6, 'x', 'y');
+requestAnimationFrame(function (ts) { log.push('raf=' + ts + ',perf=' + performance.now()); });
+var idle = requestIdleCallback(function (d) {
+  log.push('idle=' + performance.now() + ',' + d.didTimeout + ',' + d.timeRemaining());
+});
+cancelIdleCallback(requestIdleCallback(function () { log.push('cancelled'); }));
+setTimeout(function () {
+  document.getElementById('b').addEventListener('click', function (e) { log.push('click=' + e.timeStamp); });
+  log.push('event=' + new Event('x').timeStamp);
+}, 40);
+</script></body></html>"#;
+    let mut sess = session(html);
+    sess.run_document_scripts().unwrap();
+    assert!(sess.click("#b").unwrap());
+    assert_eq!(
+        sess.eval_script("log.join('|')").unwrap(),
+        "perf0=0,origin=1700000000000|idle=0,false,50|timeout-args=0|timeout-extra=xy|\
+         raf=16,perf=16|event=40|click=40"
+    );
+}
+
+#[test]
+fn c4_math_random_is_seeded_mulberry32() {
+    // 与参考端 conformance/reference/script_clock.mjs 同一 PRNG 与种子；这里固定前几个值（逐位）。
+    let mut sess = body_session();
+    let first = sess
+        .eval_script("[Math.random(), Math.random(), Math.random()].map(String).join(',')")
+        .unwrap();
+    let mut other = body_session();
+    assert_eq!(
+        other
+            .eval_script("[Math.random(), Math.random(), Math.random()].map(String).join(',')")
+            .unwrap(),
+        first
+    );
+    // 期望值由下面的参考实现算出；与参考端的逐位一致由语料用例 dict/clock/time-model 的引擎对参考端对照守住。
+    assert_eq!(first, mulberry32_reference(0x5eed_f1a5, 3).join(","));
+}
+
+/// mulberry32 的 Rust 参考实现（u32 回绕运算），输出转成与 JS `String(number)` 相同的十进制。
+fn mulberry32_reference(seed: u32, count: usize) -> Vec<String> {
+    let mut state = seed;
+    (0..count)
+        .map(|_| {
+            state = state.wrapping_add(0x6d2b_79f5);
+            let mut t = state;
+            t = (t ^ (t >> 15)).wrapping_mul(t | 1);
+            t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
+            let v = f64::from(t ^ (t >> 14)) / 4_294_967_296.0;
+            js_number_string(v)
+        })
+        .collect()
+}
+
+/// 只覆盖 [0, 1) 内的值：JS 用最短往返表示，Rust 的 `{}` 对 f64 同样输出最短往返十进制。
+fn js_number_string(v: f64) -> String {
+    if v == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{v}")
+    }
+}
+
 // ---------- C5：协议识别、确定性、属性顺序 ----------
 
 #[test]
@@ -764,7 +985,7 @@ fn c5_protocol_case_whitespace_determinism_and_attribute_order() {
             )
             .unwrap(),
         "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)|1577934245000|\
-         1577934245000|1/1/1970, 12:00:00 AM|undefined|true"
+         1577934245000|1/1/1970, 12:00:00 AM|object|true"
     );
 
     sess.eval_script("var p = document.getElementById('p'); p.setAttribute('id', 'p2'); p.setAttribute('aria-x', '1');")

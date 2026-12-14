@@ -60,11 +60,11 @@
 
 ## 参考端
 
-`conformance/reference/extract.mjs`：只用 Node 内置模块，经 `--remote-debugging-pipe` 直连 Chrome DevTools Protocol 驱动无头 Chromium（Chrome / Edge），输出 L1 JSON 和 L2 PNG。不用 WebSocket：Node 内置 WebSocket 对压缩消息解压后单条硬限 4 MiB，大页面的 `DOM.getDocument` 与提取结果会断连；管道没有这个上限。用例并发提取，每个用例页面用 `createPageTarget` 单独开窗口：同一窗口里的后台标签页 `visibilityState` 为 hidden，不跑 `requestAnimationFrame`，等两帧的稳定等待会挂到超时。宿主工具复用其导出的 `launch`（返回 `{ proc, transport, profile }`）、`Cdp.connect(transport)` 与 `evaluateString(cdp, sid, expr, { contextId, chunkChars, awaitPromise })`。参考端共用的部分（命令行矩阵参数、用例收集与 case_id、fl-tree 提取脚本、输出写出）在 `common.mjs`，矩阵注入在 `matrix_inject.mjs`，各参考端只实现自己的浏览器驱动。脚本用例可声明交互步骤，参考端逐步执行、每步后导出一次，见 [interaction-steps.md](interaction-steps.md)。
+`conformance/reference/extract.mjs`：只用 Node 内置模块，经 `--remote-debugging-pipe` 直连 Chrome DevTools Protocol 驱动无头 Chromium（Chrome / Edge），输出 L1 JSON 和 L2 PNG。不用 WebSocket：Node 内置 WebSocket 对压缩消息解压后单条硬限 4 MiB，大页面的 `DOM.getDocument` 与提取结果会断连；管道没有这个上限。用例并发提取，每个用例页面用 `createPageTarget` 单独开窗口：同一窗口里的后台标签页 `visibilityState` 为 hidden，不跑 `requestAnimationFrame`，等两帧的稳定等待会挂到超时。宿主工具复用其导出的 `launch`（返回 `{ proc, transport, profile }`）、`Cdp.connect(transport)` 与 `evaluateString(cdp, sid, expr, { contextId, chunkChars, awaitPromise })`。参考端共用的部分（命令行矩阵参数、用例收集与 case_id、fl-tree 提取脚本、输出写出）在 `common.mjs`，矩阵注入在 `matrix_inject.mjs`，各参考端只实现自己的浏览器驱动。脚本用例可声明交互步骤，参考端逐步执行、每步后导出一次，见 [interaction-steps.md](interaction-steps.md)。页面脚本跑在与引擎同语义的虚拟时钟上（`script_clock.mjs`，新文档创建时注入），load 后与每步后按同一规则结算定时器 / `requestAnimationFrame`，CSS 过渡与动画禁用，取样点与真实时间无关，见 [interaction-steps.md](interaction-steps.md#脚本时间模型)。
 
 **锁定字体加载**：静态页面请求仓库的字体表时，先预热其直接引用的锁定字体文件。这个过程不向 DOM 或 document.fonts 注册新内容，作者样式表仍按原路径加载。包含脚本、iframe 或 object 的文档跳过预热。可用 conformance/reference/extract.stress.mjs 对比串行与并发的几何和截图。
 
-**确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。
+**确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。行盒的支柱（strut）与行内盒度量取自元素的**主字体**（`font-family` 的第一个族），与行里实际画了哪些字形无关：没有文字的行（只有行内块、图片）或主族是系统字体、字形却落到锁定后备族的行，行高都取决于平台的系统字体（例如 Windows 的 Times New Roman 16px 正常行高 18px），所以凡是含行内级内容的元素，其主族也必须是已加载的锁定族（`common.mjs` 的 `PRIMARY_FONT_ERRORS_JS`，两个参考端共用）。
 
 **参考答案以 CI 为准**：`reference` job 在 `ubuntu-latest` 上用锁定的 Linux x64 Chrome for Testing（`--headless=new`）生成参考答案。[工作流](../.github/workflows/ci.yml)记录版本与下载包的 SHA-256；校验通过后打印实际版本，两个浏览器测试和全部参考提取步骤使用同一个可执行文件。
 
@@ -109,9 +109,20 @@ L3 要求同一引擎把 WPT 测试页和参考页画成像素全等。若 CI �
 
 ### 第二参考端：WebKit
 
-`conformance/reference/extract_webkit.mjs`：经 Playwright WebKit（Apache-2.0，按需 `npm install --no-save playwright && npx playwright install webkit`，不写进仓库依赖）渲染同一批用例，输出同构的 `fl-tree/1` L1 JSON 与 L2 PNG（默认 `conformance/out/reference-webkit/`）。命令行参数、矩阵注入、case_id、fl-tree 提取脚本与输出写出和 Chromium 端共用 `common.mjs` / `matrix_inject.mjs`。
+`conformance/reference/extract_webkit.mjs`：在 macOS 上经系统 WebKit（与 Safari 同一引擎）渲染同一批用例——宿主是 `conformance/reference/wkwebview_host.swift`（`swiftc -O conformance/reference/wkwebview_host.swift -o <宿主>`，再 `--wk-host <宿主>` 或 `FL_WK_HOST`），不用第三方打包的 WebKit 构建（版本与系统 WebKit 不同）。页面脚本跑在与 Chromium 端同一个虚拟时钟上（[脚本时间模型](interaction-steps.md#脚本时间模型)），交互步骤与 Chromium 端相同；DPR 取屏幕的 backingScaleFactor，与 `--dpr` 不符即报错。输出同构的 `fl-tree/1` L1 JSON 与 L2 PNG（默认 `conformance/out/reference-webkit/`）。
 
-WebKit 经 Playwright 拿不到「实际用了哪些平台字体」，字体回退守卫改用 `font_coverage.mjs` 的**静态模型**：锁定字体 = `conformance/fonts/fonts.css` 的 `@font-face`（读字体文件 cmap + `unicode-range`）；页面里每段会渲染的文字（文本节点、`::before` / `::after` 的 `content`、`::marker`、着重号、省略号、自动断字连字符、表单控件的值与占位符）按计算后的 `font-family` 顺序逐个字素簇找第一个覆盖它的族——先遇到非锁定族、没有锁定族覆盖、或覆盖首字符却不覆盖簇内全部字符，都判失败；用到的锁定族还必须在 `document.fonts` 里已加载。与 Chromium 端的差别（都偏严或在文档里明示）：
+宿主保证与 Chromium 端相同的取样条件（都在 macOS 27.2 / WebKit 22625 上实测过）：
+
+- **外网请求逐条拦下**：每个页面用独立的非持久化数据存储，`proxyConfigurations` 指向宿主自己监听在 `127.0.0.1` 的拒绝代理；http / https / `fetch` / WebSocket 请求都经它（https 与隧道化的请求记为 `CONNECT host:port`），一律回 403 并记录，代理起不来宿主即退出。提取器在 load 前、每步交互后与写出前查询记录，有任何一条即判该用例失败（不靠 Resource Timing：被拦的请求不会出现在那里）。
+- **主框架导航**：load 完成后页面脚本发起的主框架跨文档导航一律取消并记录，判失败；同文档锚点跳转与子框架导航照常。
+- **文件读取范围**：`loadFileURL` 的 `allowingReadAccessTo` 是仓库根目录（用例在仓库外时是用例所在目录），不是整个文件系统。
+- **不节流**：窗口放在所有屏幕之外，并关闭 WKWebView 的窗口遮挡检测（SPI），离屏 / 被遮挡 / 锁屏时页面仍是 `visible`、`requestAnimationFrame` 照常出帧；SPI 不存在即退出。
+- **时区 UTC**：进程池配置的时区覆盖（SPI）设为 UTC；WebContent 进程不继承宿主的 `TZ` 环境变量。
+- 宿主收到非法 JSON 回 `id: 0` 的错误，提取器据此让所有未完成的调用失败。
+
+CI 的 macOS 作业编译宿主并跑 `script_clock.browser.test.mjs` 的 WebKit 部分；runner 的 WebKit 版本与维护者的 Mac 不同，以真机结果为准。命令行参数、矩阵注入、case_id、fl-tree 提取脚本与输出写出和 Chromium 端共用 `common.mjs` / `matrix_inject.mjs`。
+
+WKWebView 拿不到「实际用了哪些平台字体」，字体回退守卫改用 `font_coverage.mjs` 的**静态模型**：锁定字体 = `conformance/fonts/fonts.css` 的 `@font-face`（读字体文件 cmap + `unicode-range`）；页面里每段会渲染的文字（文本节点、`::before` / `::after` 的 `content`、`::marker`、着重号、省略号、自动断字连字符、表单控件的值与占位符）按计算后的 `font-family` 顺序逐个字素簇找第一个覆盖它的族——先遇到非锁定族、没有锁定族覆盖、或覆盖首字符却不覆盖簇内全部字符，都判失败；用到的锁定族还必须在 `document.fonts` 里已加载。与 Chromium 端的差别（都偏严或在文档里明示）：
 
 - 只认 `fonts.css` 里的 `@font-face`；用例自带的 `@font-face` 在 Chromium 端算自定义字体，在这里判失败；
 - 按「一簇一个字体」建模；浏览器实际可能给组合附加符单独找字体，这里一律判失败（宁可红）；

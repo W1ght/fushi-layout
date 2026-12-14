@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframes,dict-mdx/css-cascade">
+<title>MDX entry where CSS sizes override frame attributes</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 300px; }
+.wide { width: 180px; height: 50px; }
+.boxed { box-sizing: border-box; width: 100px; height: 30px; padding: 3px; }
+.capped { max-width: 140px; }
+.fill { display: block; width: auto; height: 2.5em; }
+.minh { min-height: 170px; width: 40px; }
+</style>
+</head>
+<body>
+<iframe class="wide" width="400" height="300" title="css wins"></iframe>
+<iframe class="boxed" title="border box"></iframe>
+<iframe class="capped" width="260" title="max width"></iframe>
+<iframe class="fill" width="90" height="90" title="auto stretches"></iframe>
+<iframe class="minh" title="min height"></iframe>
+</body>
+</html>

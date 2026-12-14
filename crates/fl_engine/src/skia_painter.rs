@@ -866,6 +866,53 @@ mod tests {
     }
 
     #[test]
+    fn straight_multicolor_border_miters_like_blink() {
+        let render = |css: &str| {
+            let html = format!(
+                "<!doctype html><style>body{{margin:0;background:#fff}}div{{width:40px;height:30px;margin:5px;{css}}}</style><div></div>"
+            );
+            let opts = RenderOptions {
+                case_id: "border.html".into(),
+                viewport_width: 80.,
+                viewport_height: 60.,
+                device_pixel_ratio: 1.,
+                font_size_px: 16.,
+                line_height: "normal".into(),
+                matrix_injection: MatrixInjection::Layer,
+                hyphen_data_dir: None,
+            };
+            let (build, paint) = crate::select_painter("windows-skia").unwrap();
+            let (_, fonts, frame) = build(
+                DomTree::parse_document(&html),
+                Path::new("."),
+                &opts,
+                &pipeline::Axes::default(),
+            )
+            .unwrap();
+            paint(&frame, &fonts).unwrap()
+        };
+        let rgb = |img: &Pixmap, x: u32, y: u32| {
+            let p = img.pixel(x, y).unwrap();
+            [p.red(), p.green(), p.blue()]
+        };
+        // 对照 Chrome（headless shell 160）：不等宽异色边的斜接像素只混合一次，覆盖率同 Skia 栅格化边多边形。
+        let mixed = render(
+            "border-style:solid;border-width:2px 5px 7px 3px;border-color:#c00 #0a0 #00c #000",
+        );
+        assert_eq!(rgb(&mixed, 5, 5), [67, 0, 0]);
+        assert_eq!(rgb(&mixed, 7, 6), [137, 0, 0]);
+        assert_eq!(rgb(&mixed, 48, 6), [165, 32, 0]);
+        assert_eq!(rgb(&mixed, 52, 5), [41, 136, 0]);
+        assert_eq!(rgb(&mixed, 48, 37), [0, 112, 70]);
+        // 同色角不斜接：右上角整片保持边框色，不因两次混合偏一个色阶。
+        let two_tone =
+            render("border-style:solid;border-width:6px;border-color:#336 #336 #eee #eee");
+        for (x, y) in [(56, 5), (53, 8), (51, 10)] {
+            assert_eq!(rgb(&two_tone, x, y), [51, 51, 102]);
+        }
+    }
+
+    #[test]
     fn native_png_composites_low_coverage_without_swapping_channels() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let rect = Bounds {

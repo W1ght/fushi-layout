@@ -192,6 +192,9 @@ pub struct ScriptConfig {
     pub settle_max_ms: u64,
     /// 虚拟时钟单次结算最大触发回调次数。
     pub settle_max_steps: usize,
+    /// 单次结算（以及 load 前那一轮）最多执行的动态外链脚本数。外链脚本不计入 `settle_max_steps`，
+    /// 互相插入的脚本链靠它确定地截停（超出即记一条错误并停止本次结算），不依赖墙钟。
+    pub settle_max_scripts: usize,
     /// `Math.random` 的固定种子（确定性）。
     pub random_seed: u32,
 }
@@ -219,6 +222,7 @@ impl Default for ScriptConfig {
             worker_stack_size: 16 * 1024 * 1024,
             settle_max_ms: 2_000,
             settle_max_steps: 256,
+            settle_max_scripts: 256,
             random_seed: 0x5eed_f1a5,
         }
     }
@@ -665,6 +669,7 @@ struct HostEntry {
     dispatch_details: Persistent<Function<'static>>,
     dispatch_value: Persistent<Function<'static>>,
     invoke_timer: Persistent<Function<'static>>,
+    dispatch_script_event: Persistent<Function<'static>>,
 }
 
 /// 脚本执行失败的分类。
@@ -983,6 +988,9 @@ impl Worker {
 
         let dcl = self.entry.fire_dom_content_loaded.clone();
         self.call_entry(&dcl, &[])?;
+        // 与 Chromium 一致（实测 chrome-headless-shell 160：解析期间与 DOMContentLoaded 里动态插入的
+        // 外链脚本都在 DOMContentLoaded 之后、load 之前执行，它们推迟 load 事件）。
+        self.run_pending_external()?;
         let load = self.entry.fire_load.clone();
         self.call_entry(&load, &[])?;
         self.settle_timers()?;
@@ -1083,6 +1091,46 @@ impl Worker {
         Ok(Ok(true))
     }
 
+    /// 按插入顺序执行已排队的动态外链脚本（执行中再插入的也排在后面一并执行）。
+    /// 超过 `settle_max_scripts` 个即记一条错误、停止执行余下的脚本（留在队列里）。
+    fn run_pending_external(&mut self) -> Result<(), String> {
+        let max_scripts = self.shared.state.borrow().config.settle_max_scripts;
+        let mut ran = 0usize;
+        loop {
+            if self.shared.guard.expired() {
+                return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
+            }
+            let pending = self.shared.state.borrow_mut().pending_external.pop_front();
+            let Some(script_id) = pending else {
+                return Ok(());
+            };
+            if ran >= max_scripts {
+                let mut inner = self.shared.state.borrow_mut();
+                inner.pending_external.push_front(script_id);
+                inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max_scripts}"));
+                return Ok(());
+            }
+            self.run_external(script_id)?;
+            ran += 1;
+        }
+    }
+
+    /// 执行一个动态外链脚本，然后与浏览器一样在该元素上派发 `load`（取到源码）或 `error`（取不到）。
+    /// 脚本本身抛异常仍算加载成功（浏览器同样派发 load）。
+    fn run_external(&mut self, script_id: NodeId) -> Result<(), String> {
+        let (source, handle) = {
+            let inner = self.shared.state.borrow();
+            (
+                script_source(&inner, script_id),
+                inner.dom.handle_of(script_id),
+            )
+        };
+        let loaded = !matches!(source, ScriptSource::Error(_));
+        self.run_source(source)?;
+        let func = self.entry.dispatch_script_event.clone();
+        self.call_entry(&func, &[handle as f64, if loaded { 1.0 } else { 0.0 }])
+    }
+
     fn settle_timers(&mut self) -> Result<usize, String> {
         let (start_ms, max_ms, max_steps) = {
             let inner = self.shared.state.borrow();
@@ -1093,19 +1141,32 @@ impl Worker {
             )
         };
         let deadline = start_ms.saturating_add(max_ms);
+        let max_scripts = self.shared.state.borrow().config.settle_max_scripts;
         let mut fired = 0usize;
+        let mut scripts = 0usize;
 
-        while fired < max_steps {
+        loop {
             if self.shared.guard.expired() {
                 return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
             }
-            // 动态插入的外链脚本按「异步脚本」语义在下一个任务执行。
+            // 动态插入的外链脚本按「异步脚本」语义在下一个任务执行，先于推进虚拟时钟。
+            // 与浏览器一致：脚本加载执行不是定时器回调，不计入 settle_max_steps，达到上限后也照常执行
+            // （浏览器不会因为定时器多而不执行已插入的脚本）。互相插入的脚本链由 settle_max_scripts
+            // 确定地截停：超出即记错误并结束本次结算。
             let pending = self.shared.state.borrow_mut().pending_external.pop_front();
             if let Some(script_id) = pending {
-                let source = script_source(&self.shared.state.borrow(), script_id);
-                self.run_source(source)?;
-                fired += 1;
+                if scripts >= max_scripts {
+                    let mut inner = self.shared.state.borrow_mut();
+                    inner.pending_external.push_front(script_id);
+                    inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max_scripts}"));
+                    break;
+                }
+                self.run_external(script_id)?;
+                scripts += 1;
                 continue;
+            }
+            if fired >= max_steps {
+                break;
             }
             let next = {
                 let mut inner = self.shared.state.borrow_mut();
@@ -1129,11 +1190,11 @@ impl Worker {
                 } else {
                     inner.timers.remove(&id);
                 }
-                (id, current_now)
+                id
             };
 
             let func = self.entry.invoke_timer.clone();
-            self.call_entry(&func, &[next.0 as f64, next.1 as f64])?;
+            self.call_entry(&func, &[next as f64])?;
             fired += 1;
         }
         Ok(fired)
@@ -1578,6 +1639,7 @@ fn install_shim<'js>(
     let init: Function = ctx.eval_with_options(DOM_SHIM_JS, script_eval_options())?;
     let options = Object::new(ctx.clone())?;
     options.set("randomSeed", f64::from(random_seed))?;
+    options.set("virtualEpoch", VIRTUAL_EPOCH_MS as f64)?;
     // 垫片上报错误前先按这个 UTF-16 长度截断，避免把超大异常文本整份复制进 Rust。
     options.set("maxErrorChars", max_error_bytes as f64)?;
     let document = {
@@ -1598,6 +1660,7 @@ fn install_shim<'js>(
         dispatch_details: get_fn("dispatchDetails")?,
         dispatch_value: get_fn("dispatchValue")?,
         invoke_timer: get_fn("invokeTimer")?,
+        dispatch_script_event: get_fn("dispatchScriptEvent")?,
     };
     // 最后一步才存进 Shared：之后 Worker 一定建成，由它的 Drop 负责清空。
     *shared.invalid_node_error.borrow_mut() = Some(get_fn("invalidNodeError")?);

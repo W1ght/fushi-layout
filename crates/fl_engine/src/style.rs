@@ -469,6 +469,8 @@ pub struct ComputedStyle {
     pub border_width: [f64; 4], // top, right, bottom, left（量化后的计算宽度）
     border_raw_width: [f64; 4], // 未受 border-style:none 归零前的声明宽度
     border_style_visible: [bool; 4],
+    /// 各边 inset / outset 的明暗方向，绘制时由 border_colors() 改色。
+    border_bevel: [Bevel; 4],
     /// 兼容旧调用方，取首条可见边的颜色。绘制多色边框请用 border_colors()。
     pub border_color: [u8; 4],
     border_paint: [CascadedColor; 4],
@@ -586,6 +588,7 @@ impl ComputedStyle {
             border_width: [0.0; 4],
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
+            border_bevel: [Bevel::Flat; 4],
             border_color: [0, 0, 0, 255],
             gap: 0.0,
             row_gap: 0.0,
@@ -701,6 +704,7 @@ impl ComputedStyle {
             border_width: [0.0; 4],
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
+            border_bevel: [Bevel::Flat; 4],
             border_color: parent.color,
             gap: 0.0,
             row_gap: 0.0,
@@ -1120,7 +1124,9 @@ impl StyleEngine {
             }
         }
 
-        if matches!(dom.tag_name(id), Some("img" | "svg")) {
+        // HTML §15.4.3：img / svg / iframe 的 width、height 属性映射为 CSS 尺寸提示；
+        // canvas 的同名属性是位图固有尺寸，在 images.rs 里读取。
+        if matches!(dom.tag_name(id), Some("img" | "svg" | "iframe")) {
             for (name, dimension) in [("width", &mut style.width), ("height", &mut style.height)] {
                 if let Some(value) = dom.attr(id, name).and_then(crate::images::hint) {
                     *dimension = value;
@@ -1633,6 +1639,7 @@ s, del { text-decoration: line-through; }
 ruby, table { text-indent: 0; }
 ruby { display: ruby; }
 ruby > rt { display: ruby-text; font-size: 50%; }
+iframe { border: 2px inset; }
 "#;
 
 fn block_start_idx(wm: WritingMode) -> usize {
@@ -2190,8 +2197,27 @@ impl ComputedStyle {
         self.text_fill.resolve(self.color)
     }
 
-    /// 每条边最终用于绘制的颜色，依次为上、右、下、左。
+    /// 每条边最终用于绘制的颜色，依次为上、右、下、左。inset / outset 按 Blink
+    /// `CalculateBorderStyleColor` 改色：inset 的上、左边与 outset 的右、下边取暗色，其余取亮色。
+    /// 这两种线型的颜色是 currentColor 时，Blink `ComputedStyleUtils::BorderSideColor`
+    /// 以 rgb(238, 238, 238) 为基色，而不是 color 属性。
     pub fn border_colors(&self) -> [[u8; 4]; 4] {
+        std::array::from_fn(|i| {
+            let top_left = i == 0 || i == 3;
+            let bevel = |shadow: bool| {
+                button::shade(self.border_paint[i].resolve(BEVEL_CURRENT_COLOR), shadow)
+            };
+            match self.border_bevel[i] {
+                Bevel::Flat => self.border_paint[i].resolve(self.color),
+                Bevel::Inset => bevel(top_left),
+                Bevel::Outset => bevel(!top_left),
+            }
+        })
+    }
+
+    /// 不计 inset / outset 明暗的边框颜色。合并边框模型里 inset / outset 按 ridge / groove
+    /// 绘制（CSS 2.2 §17.6.2.1），引擎尚未实现这两种线型，仍按指定颜色画实线。
+    pub(crate) fn border_flat_colors(&self) -> [[u8; 4]; 4] {
         self.border_paint.map(|color| color.resolve(self.color))
     }
 }
@@ -2523,7 +2549,7 @@ fn border_sides(name: &str, style: &ComputedStyle) -> Option<([usize; 4], usize)
 #[derive(Clone, Copy, Default)]
 struct Border {
     width: Option<f64>,
-    visible: Option<bool>,
+    visible: Option<(bool, Bevel)>,
     color: Option<CascadedColor>,
 }
 
@@ -2535,7 +2561,7 @@ impl Border {
             return None;
         }
         for tok in tokens {
-            if let Some(visible) = parse_border_style_visible(tok) {
+            if let Some(visible) = parse_border_style(tok) {
                 edge.visible.replace(visible).is_none().then_some(())?;
             } else if let Some(width) = parse_border_width_token(tok, ctx) {
                 edge.width.replace(width).is_none().then_some(())?;
@@ -2547,7 +2573,7 @@ impl Border {
         }
         // 简写必须把未出现的子属性重置为初始值。
         edge.width.get_or_insert(3.);
-        edge.visible.get_or_insert(false);
+        edge.visible.get_or_insert((false, Bevel::Flat));
         edge.color.get_or_insert(CascadedColor::Current);
         Some(edge)
     }
@@ -2587,6 +2613,11 @@ fn apply_border_declaration(
             }
             if kind == "style" || kind == "all" {
                 style.border_style_visible[side] = inherit && parent.border_style_visible[side];
+                style.border_bevel[side] = if inherit {
+                    parent.border_bevel[side]
+                } else {
+                    Bevel::Flat
+                };
             }
             if kind == "color" || kind == "all" {
                 style.border_paint[side] = if inherit {
@@ -2619,7 +2650,7 @@ fn apply_border_declaration(
                     edge.width = Some(w);
                 }
                 "style" => {
-                    let Some(vis) = parse_border_style_visible(tok) else {
+                    let Some(vis) = parse_border_style(tok) else {
                         return true;
                     };
                     edge.visible = Some(vis);
@@ -2645,8 +2676,9 @@ fn apply_border_declaration(
         if let Some(w) = edge.width {
             style.border_raw_width[i] = w;
         }
-        if let Some(v) = edge.visible {
+        if let Some((v, bevel)) = edge.visible {
             style.border_style_visible[i] = v;
+            style.border_bevel[i] = bevel;
         }
         if let Some(c) = edge.color {
             style.border_paint[i] = c;
@@ -2838,14 +2870,26 @@ fn parse_border_width_token(tok: &str, ctx: LengthContext) -> Option<f64> {
     }
 }
 
-fn parse_border_style_visible(tok: &str) -> Option<bool> {
+/// 线型记号：是否绘制，以及 inset / outset 的明暗方向。其余可见线型仍按实线绘制。
+fn parse_border_style(tok: &str) -> Option<(bool, Bevel)> {
     match tok.to_ascii_lowercase().as_str() {
-        "none" | "hidden" => Some(false),
-        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => {
-            Some(true)
-        }
+        "none" | "hidden" => Some((false, Bevel::Flat)),
+        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" => Some((true, Bevel::Flat)),
+        "inset" => Some((true, Bevel::Inset)),
+        "outset" => Some((true, Bevel::Outset)),
         _ => None,
     }
+}
+
+/// inset / outset 边框颜色为 currentColor 时的基色（Blink `BorderSideColor`）。
+const BEVEL_CURRENT_COLOR: [u8; 4] = [238, 238, 238, 255];
+
+/// CSS Backgrounds 3 §4.2 的 inset / outset：一侧取暗色、另一侧取亮色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bevel {
+    Flat,
+    Inset,
+    Outset,
 }
 
 fn parse_length_percentage(raw: &str, ctx: LengthContext) -> Option<LengthPercentage> {
@@ -4380,6 +4424,38 @@ mod tests {
             assert_eq!(style.border_width, expected);
             assert_eq!(style.border_colors()[end], [0x12, 0x34, 0x56, 255]);
         }
+    }
+
+    #[test]
+    fn inset_and_outset_borders_shade_each_side() {
+        let dom = DomTree::parse(
+            r#"<!doctype html><body><iframe id="ua"></iframe><div id="tinted" style="border:2px inset #c1121f;color:#123456"></div><div id="out" style="border:3px outset;border-left-style:solid"></div><table id="t" style="border:2px inset"></table></body>"#,
+        );
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 360.0, 640.0);
+        let by_id = |id: &str| {
+            dom.nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap()
+                .id
+        };
+        // UA 的 iframe 边框：currentColor 以 rgb(238, 238, 238) 为基色，上、左边取暗色。
+        let ua = &styles[&by_id("ua")];
+        assert_eq!(ua.border_width, [2.; 4]);
+        let (dark, light) = ([154, 154, 154, 255], [238, 238, 238, 255]);
+        assert_eq!(ua.border_colors(), [dark, light, light, dark]);
+        let tinted = styles[&by_id("tinted")].border_colors();
+        assert_eq!(tinted[1], tinted[2]);
+        assert_ne!(tinted[0], tinted[1]);
+        let out = styles[&by_id("out")].border_colors();
+        assert_eq!(out, [light, dark, dark, [0, 0, 0, 255]]);
+        // 合并边框模型不在这里改色。
+        assert_eq!(
+            styles[&by_id("t")].border_flat_colors(),
+            [[0, 0, 0, 255]; 4]
+        );
     }
 
     #[test]
