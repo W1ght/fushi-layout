@@ -80,7 +80,7 @@ async function main(argv) {
   mkdirSync(opt.out, { recursive: true });
   const root = mkdtempSync(join(opt.out, 'extract-stress-'));
   console.log('原始输出目录', root);
-  const { proc, transport, profile } = await launch(opt.chrome, 30000);
+  const { proc, transport, profile } = await launch(opt.chrome, 30000, { deviceScaleFactor: opt.dpr });
   const cdp = new StressCdp(transport, 30000);
   try {
     const { product } = await cdp.send('Browser.getVersion');
