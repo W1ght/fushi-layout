@@ -3,12 +3,14 @@
 //! `ComputedStyleUtils` 序列化）手写。
 use std::path::PathBuf;
 
+use std::sync::Arc;
+
 use fl_engine::script_layout::EngineLayout;
 use fl_engine::{style::MatrixInjection, RenderOptions};
-use fl_script::{LayoutProvider, LayoutSnapshot};
+use fl_script::{LayoutProvider, LayoutSnapshot, ScriptConfig, ScriptSession};
 
-fn layout(html: &str) -> LayoutSnapshot {
-    let options = RenderOptions {
+fn options() -> RenderOptions {
+    RenderOptions {
         case_id: "script-scroll".into(),
         viewport_width: 400.,
         viewport_height: 300.,
@@ -17,10 +19,24 @@ fn layout(html: &str) -> LayoutSnapshot {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
-    };
-    EngineLayout::new(PathBuf::from("."), options)
+    }
+}
+
+fn layout(html: &str) -> LayoutSnapshot {
+    EngineLayout::new(PathBuf::from("."), options())
         .layout(html)
         .unwrap()
+}
+
+/// 以引擎排版为同步布局提供者的脚本会话。
+fn scripted(html: &str) -> ScriptSession {
+    let config = ScriptConfig {
+        layout_provider: Some(
+            Arc::new(EngineLayout::new(PathBuf::from("."), options())) as Arc<dyn LayoutProvider>
+        ),
+        ..ScriptConfig::default()
+    };
+    ScriptSession::new(html, config).unwrap()
 }
 
 #[test]
@@ -138,6 +154,51 @@ fn vertical_stable_gutters_enter_the_scroll_origin() {
         let child = &s.elements[&format!("1/{i}/0")];
         assert_eq!(child.border_box.y - c(i).border_box.y, y, "第 {i} 个子元素");
     }
+}
+
+/// `clientWidth` / `clientHeight` 是内边距盒扣掉滚动条与稳定槽（Blink `LayoutBox::ClientWidth` /
+/// `ClientHeight` 用 `ComputeScrollbarsInternal`，含 scrollbar-gutter）。期望值为 CfT 158
+/// （--hide-scrollbars）实测的 `clientWidth clientHeight offsetWidth offsetHeight`。
+#[test]
+fn client_size_excludes_scrollbar_gutters() {
+    let mut sess = scripted(
+        "<!doctype html><html><head></head><body style='margin:0'>\
+         <div style='overflow:hidden;scrollbar-gutter:stable;width:200px;height:50px'></div>\
+         <div style='overflow:auto;scrollbar-gutter:stable both-edges;width:200px;height:50px;border:5px solid;padding:3px'></div>\
+         <div style='overflow:visible;scrollbar-gutter:stable;width:200px;height:50px'></div>\
+         <div style='overflow:auto;width:200px;height:50px'><div style='height:100px'></div></div>\
+         <div style='overflow:hidden;scrollbar-gutter:stable;scrollbar-width:thin;width:200px;height:50px'></div>\
+         <div style='overflow:hidden;scrollbar-gutter:stable;width:10px;height:50px'></div>\
+         <div dir=rtl style='overflow:hidden;scrollbar-gutter:stable;width:200px;height:50px;border-left:3px solid'></div>\
+         <div style='writing-mode:vertical-lr;overflow:hidden;scrollbar-gutter:stable;width:100px;height:120px;border:5px solid;padding:3px'></div>\
+         <div style='writing-mode:vertical-rl;overflow:hidden;scrollbar-gutter:stable both-edges;width:100px;height:120px'></div>\
+         <div style='overflow-x:hidden;overflow-y:visible;scrollbar-gutter:stable;width:200px;height:50px'></div>\
+         <div style='overflow:clip;scrollbar-gutter:stable;width:200px;height:50px'></div>\
+         <div style='display:flex;overflow:hidden;scrollbar-gutter:stable both-edges;width:200px;height:50px'></div>\
+         </body></html>",
+    );
+    let got = sess
+        .eval_script(
+            "JSON.stringify(Array.from(document.body.children, c => \
+             [c.clientWidth, c.clientHeight, c.offsetWidth, c.offsetHeight].join(' ')))",
+        )
+        .unwrap();
+    let want = [
+        "185 50 200 50",
+        "176 56 216 66",
+        "200 50 200 50",
+        "200 50 200 50",
+        "190 50 200 50",
+        "0 50 10 50",
+        "185 50 203 50",
+        "106 111 116 136",
+        "100 90 100 120",
+        "185 50 200 50",
+        "200 50 200 50",
+        "170 50 200 50",
+    ];
+    let got: Vec<String> = serde_json::from_str(&got).unwrap();
+    assert_eq!(got, want);
 }
 
 #[test]

@@ -819,17 +819,22 @@ function installWebApis(api) {
     const g = geometryOf(this);
     return g.has_box && !isInlineBox(g) ? mathRound(g.border[3]) : 0;
   });
+  // Blink `LayoutBox::ClientWidth` / `ClientHeight`：内边距盒扣掉滚动条与 scrollbar-gutter 稳定槽
+  // （`ComputeScrollbarsInternal`，横排的槽在左右、竖排的在上下），负值取 0；再按
+  // `PixelSnappedClientWidth` 以「边框盒起点 + clientLeft / clientTop」对齐像素。
   defineAccessor(elementProto, 'clientWidth', function () {
     if (isRootElement(this)) return viewport()[0];
     const g = geometryOf(this);
     if (!g.has_box || isInlineBox(g)) return 0;
-    return snap(g.rect.width - g.border[1] - g.border[3], g.rect.x + g.border[3]);
+    const w = mathMax(0, g.rect.width - g.border[1] - g.border[3] - g.scrollbar[1] - g.scrollbar[3]);
+    return snap(w, g.rect.x + g.border[3]);
   });
   defineAccessor(elementProto, 'clientHeight', function () {
     if (isRootElement(this)) return viewport()[1];
     const g = geometryOf(this);
     if (!g.has_box || isInlineBox(g)) return 0;
-    return snap(g.rect.height - g.border[0] - g.border[2], g.rect.y + g.border[0]);
+    const h = mathMax(0, g.rect.height - g.border[0] - g.border[2] - g.scrollbar[0] - g.scrollbar[2]);
+    return snap(h, g.rect.y + g.border[0]);
   });
   // 滚动元素（document.scrollingElement）的 scrollWidth / scrollHeight 是视口的可滚动溢出：
   // 视口尺寸加上视口滚动区间的跨度（与 window.scrollTo 的夹取同一口径）。

@@ -223,6 +223,9 @@ pub(crate) struct ScrollOutcome {
     /// 各滚动容器的可滚动溢出尺寸（Blink `PaintLayerScrollableArea::ScrollWidth` /
     /// `ScrollHeight`，即 `overflow_rect_` 的尺寸）。
     pub sizes: BTreeMap<NodeId, [f64; 2]>,
+    /// 各滚动容器边框与内边距之间的滚动条与稳定槽（物理上、右、下、左，Blink
+    /// `ComputeScrollbarsInternal`），只列非零的；`clientWidth` / `clientHeight` 从内边距盒里扣掉它。
+    pub scrollbars: BTreeMap<NodeId, [f64; 4]>,
     /// 视口实际采用的滚动位置。
     pub viewport_offset: [f64; 2],
     /// 视口的滚动位置取值区间。
@@ -250,6 +253,10 @@ impl LayoutContext<'_> {
             };
             out.ranges.insert(id, range);
             out.sizes.insert(id, size);
+            let strut = self.scrollbar_strut(id, self.style(id));
+            if strut != [0.0; 4] {
+                out.scrollbars.insert(id, strut);
+            }
             // 没写过偏移的容器停在初始偏移 0 夹进区间后的位置（Blink 布局后
             // `ClampScrollOffset(GetScrollOffset())`）。
             let requested = self.dom.attr(id, SCROLL_OFFSET_ATTR).and_then(parse_offset);

@@ -66,6 +66,10 @@ pub struct ElementLayout {
     /// 滚动原点在右侧的轴——横排 RTL、`vertical-rl`——`scrollLeft` 取 `[−溢出, 0]`；竖排 RTL 的
     /// `scrollTop` 取 `[−溢出, 0]`；其余取 `[0, 溢出]`）。不是滚动容器时全为 0（不能滚动）。
     pub scroll_range: [[f64; 2]; 2],
+    /// 边框与内边距之间的滚动条与 `scrollbar-gutter` 稳定槽（物理上、右、下、左；Blink
+    /// `LayoutBox::ComputeScrollbarsInternal`）。`clientWidth` / `clientHeight` 是内边距盒扣掉它
+    /// （`LayoutBox::ClientWidth` / `ClientHeight`）。不是滚动容器时全为 0。
+    pub scrollbar: [f64; 4],
 }
 
 /// 一次布局的结果。
@@ -218,6 +222,8 @@ pub(crate) struct GeometryReply {
     pub fragments: Vec<LayoutRect>,
     /// 上、右、下、左边框宽度。
     pub border: [f64; 4],
+    /// 上、右、下、左的滚动条与稳定槽（见 [`ElementLayout::scrollbar`]）。
+    pub scrollbar: [f64; 4],
     pub scroll_width: f64,
     pub scroll_height: f64,
     /// 视口宽高。
@@ -250,6 +256,7 @@ pub(crate) fn approximate_geometry(dom: &ScriptDom, id: NodeId) -> GeometryReply
         },
         fragments: Vec::new(),
         border: [0.0; 4],
+        scrollbar: [0.0; 4],
         scroll_width: w,
         scroll_height: h,
         viewport: [360.0, 640.0],
@@ -298,6 +305,7 @@ pub(crate) fn geometry_from_snapshot(
             rect: e.border_box,
             fragments: e.fragments.clone(),
             border: e.border,
+            scrollbar: e.scrollbar,
             scroll_width: e.scroll_size[0],
             scroll_height: e.scroll_size[1],
             viewport: snapshot.viewport,

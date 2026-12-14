@@ -257,6 +257,11 @@ fn collect(
             style: style_map,
             scroll_offset: if has_box { scroll_offset } else { [0.0, 0.0] },
             scroll_range: scroll_range.unwrap_or_default(),
+            scrollbar: id
+                .and_then(|id| inp.geometry.scrollbars.get(&id))
+                .copied()
+                .filter(|_| has_box)
+                .unwrap_or_default(),
         },
     );
     for child in &node.children {

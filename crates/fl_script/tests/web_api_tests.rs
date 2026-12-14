@@ -50,6 +50,7 @@ impl LayoutProvider for FakeLayout {
                         scroll_offset: [0.0, 0.0],
                         // 与 scroll_size 一致：竖向溢出 40，横向不溢出（只有滚动容器才用得上）。
                         scroll_range: [[0.0, 0.0], [0.0, 40.0]],
+                        scrollbar: [0.0; 4],
                     },
                 );
             };

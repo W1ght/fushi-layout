@@ -934,6 +934,11 @@ fn layout_scene_pass(
             .into_iter()
             .filter(|(id, _)| *id < source_len)
             .collect(),
+        scrollbars: scroll
+            .scrollbars
+            .into_iter()
+            .filter(|(id, _)| *id < source_len)
+            .collect(),
         viewport_scroll: scroll.viewport_offset,
         viewport_scroll_range: scroll.viewport_range,
     };
