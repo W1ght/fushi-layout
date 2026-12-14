@@ -864,6 +864,8 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "text-align-justify",
             "text-wrap-balance",
             "text-wrap-pretty",
+            "max-inline-size",
+            "opentype-features",
         ],
     ),
     (
@@ -884,6 +886,7 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "line-break",
             "text-align-justify",
             "numerals",
+            "unicode-bidi",
         ],
     ),
     (
@@ -900,10 +903,18 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "kinsoku",
             "punctuation-trim",
             "tate-chu-yoko",
+            "text-orientation",
+            "sideways-writing-mode",
             "emphasis-marks",
             "font-fallback",
             "text-wrap-balance",
             "text-wrap-pretty",
+            "orthogonal-max-inline-size",
+            "counter-styles",
+            "line-edge-trim",
+            "text-autospace",
+            "text-align-justify",
+            "opentype-features",
         ],
     ),
     (
@@ -915,6 +926,10 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "kinsoku",
             "punctuation-trim",
             "font-fallback",
+            "counter-styles",
+            "line-edge-trim",
+            "text-autospace",
+            "text-align-justify",
         ],
     ),
     (
@@ -926,6 +941,10 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "ruby",
             "kinsoku",
             "font-fallback",
+            "counter-styles",
+            "line-edge-trim",
+            "text-autospace",
+            "text-align-justify",
         ],
     ),
     (
@@ -936,6 +955,7 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "word-break-keep-all",
             "line-break",
             "font-fallback",
+            "counter-styles",
         ],
     ),
 ];
@@ -987,6 +1007,57 @@ pub fn classify_html(html: &str) -> (String, Vec<String>) {
     if has(is_cjk_punctuation) {
         features.insert("punctuation-trim");
         features.insert("punctuation-centered");
+    }
+    if css_has(&css, "writing-mode", "sideways") {
+        features.insert("sideways-writing-mode");
+    }
+    if css_has(&css, "text-orientation", "") {
+        features.insert("text-orientation");
+    }
+    if css_has(&css, "max-inline-size", "") {
+        // 竖排里块的行内轴与水平包含块正交：只在登记了 orthogonal-max-inline-size 的文字上单列。
+        features.insert(
+            if vertical && registered.contains(&"orthogonal-max-inline-size") {
+                "orthogonal-max-inline-size"
+            } else {
+                "max-inline-size"
+            },
+        );
+    }
+    if css_has(&css, "font-kerning", "")
+        || css_has(&css, "font-feature-settings", "")
+        || css_has(&css, "font-variant", "")
+        || [
+            "caps",
+            "ligatures",
+            "numeric",
+            "east-asian",
+            "position",
+            "alternates",
+        ]
+        .iter()
+        .any(|p| css_has(&css, &format!("font-variant-{p}"), ""))
+    {
+        features.insert("opentype-features");
+    }
+    if css_has(&css, "unicode-bidi", "")
+        || ["bdi", "bdo"].iter().any(|t| contains_open_tag(body, t))
+    {
+        features.insert("unicode-bidi");
+    }
+    if css_has(&css, "list-style-type", "")
+        || css_has(&css, "list-style", "")
+        || css.contains("counter(")
+        || css.contains("counters(")
+        || css.contains("@counter-style")
+    {
+        features.insert("counter-styles");
+    }
+    if css_has(&css, "text-spacing-trim", "") || css_has(&css, "text-spacing", "") {
+        features.insert("line-edge-trim");
+    }
+    if css_has(&css, "text-autospace", "") || css_has(&css, "text-spacing", "") {
+        features.insert("text-autospace");
     }
     if css_has(&css, "text-combine-upright", "") {
         features.insert("tate-chu-yoko");

@@ -1122,6 +1122,46 @@ function installDom(global, native, options) {
     get body() {
       return wrapNullable(native.getSpecialNode(thisId(this), 'body'));
     }
+    // HTML §3.1.3 document.title：树序第一个 title 元素的子文本内容（只取直接子 Text 节点），
+    // 去掉首尾 ASCII 空白并把内部连续 ASCII 空白折叠成一个空格；没有 title 元素时为空串。
+    get title() {
+      const id = thisId(this);
+      const el = native.queryOne(id, 'title');
+      if (el < 0) return '';
+      const ids = jsonParse(native.getChildNodesJson(el));
+      const parts = new intrinsicArray(0);
+      for (let i = 0; i < ids.length; i++) {
+        if (wrapNode(ids[i]).nodeType === 3) parts[parts.length] = native.getText(ids[i]);
+      }
+      const raw = arrayJoin(parts, '');
+      const out = new intrinsicArray(0);
+      let word = '';
+      for (let i = 0; i < raw.length; i++) {
+        const c = stringCharCodeAt(raw, i);
+        // ASCII 空白：TAB、LF、FF、CR、SPACE。
+        if (c === 9 || c === 10 || c === 12 || c === 13 || c === 32) {
+          if (word !== '') out[out.length] = word;
+          word = '';
+        } else {
+          word += raw[i];
+        }
+      }
+      if (word !== '') out[out.length] = word;
+      return arrayJoin(out, ' ');
+    }
+    // 设置：有 title 元素就替换它的全部子节点为一个文本节点；没有时在 head 里追加一个（无 head 则不做事）。
+    set title(value) {
+      const id = thisId(this);
+      const text = intrinsicString(value);
+      let el = native.queryOne(id, 'title');
+      if (el < 0) {
+        const head = native.getSpecialNode(id, 'head');
+        if (head < 0) return;
+        el = domResult(native.createElem('title'));
+        domResult(native.appendChild(head, el));
+      }
+      domResult(native.setText(el, text));
+    }
     createElement(tag) {
       thisId(this);
       return wrapNode(domResult(native.createElem(intrinsicString(tag))));

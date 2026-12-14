@@ -42,13 +42,17 @@ fn glyph_count(out: &LayoutOutput) -> usize {
         .sum()
 }
 
-/// 每个簇第一个矩形所在的行号。
-fn first_lines(out: &LayoutOutput) -> Vec<u32> {
+/// 每个簇自身字形所在的行号。
+///
+/// 断字处生成的连字符串是行尾一个独立片段，断点前后两个字素簇的 `getClientRects()`
+/// 都包含它（见 `layout.rs` 行尾连字符一节）：断点后的簇先拿到上一行末的连字符矩形，
+/// 排到下一行时才追加自身矩形。所以取最后一个矩形——它总是簇自身所在的那一行。
+fn cluster_lines(out: &LayoutOutput) -> Vec<u32> {
     let node = &out.layout_dump.root.children[1].children[0];
     node.texts[0]
         .clusters
         .iter()
-        .filter_map(|c| c.rects.first())
+        .filter_map(|c| c.rects.last())
         .map(|r| ((r.y - node.rect.y) / 20.).round() as u32)
         .collect()
 }
@@ -59,7 +63,7 @@ fn multi_character_string_is_shaped_and_measured() {
     for prop in ["hyphenate-character", "-webkit-hyphenate-character"] {
         let out = render(&format!("width:80px;{prop}:\"==\""), "en", "UV&shy;WXY");
         assert_eq!(glyph_count(&out), 5 + 2, "{prop}");
-        assert_eq!(first_lines(&out)[3], 1, "{prop}");
+        assert_eq!(cluster_lines(&out)[3], 1, "{prop}");
     }
 }
 
@@ -68,7 +72,7 @@ fn multi_character_string_is_shaped_and_measured() {
 fn empty_string_breaks_without_a_glyph() {
     let out = render("width:40px;hyphenate-character:\"\"", "en", "UV&shy;WX");
     assert_eq!(glyph_count(&out), 4);
-    assert_eq!(first_lines(&out)[3], 1);
+    assert_eq!(cluster_lines(&out)[3], 1);
 }
 
 /// 无效值整条丢弃，继续用继承下来的值。
@@ -88,7 +92,7 @@ fn builtin_dictionary_and_minimum_word_length() {
     let word = "internationalization";
     let auto = render("width:200px;hyphens:auto", "en", word);
     assert!(
-        first_lines(&auto).iter().any(|&l| l > 0),
+        cluster_lines(&auto).iter().any(|&l| l > 0),
         "内置 en-us 词典应断开"
     );
     let limited = render(
@@ -96,5 +100,5 @@ fn builtin_dictionary_and_minimum_word_length() {
         "en",
         word,
     );
-    assert!(first_lines(&limited).iter().all(|&l| l == 0));
+    assert!(cluster_lines(&limited).iter().all(|&l| l == 0));
 }

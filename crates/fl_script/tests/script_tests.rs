@@ -117,6 +117,34 @@ fn mdx_styled_entry_script_matches_dom_and_click_toggle() {
 }
 
 #[test]
+fn document_title_reads_child_text_and_collapses_ascii_whitespace() {
+    // HTML §3.1.3：取第一个 title 元素的直接子文本，去首尾 ASCII 空白、内部折叠为单个空格；
+    // U+00A0 不是 ASCII 空白，原样保留。
+    let mut sess = session(
+        "<!DOCTYPE html><html><head><title>\n  Moon\t\u{a0}and \r\n tide  </title><title>second</title></head><body></body></html>",
+    );
+    assert_eq!(
+        sess.eval_script("document.title").unwrap(),
+        "Moon \u{a0}and tide"
+    );
+    // 设置：替换子节点；没有 title 元素时在 head 里新建。
+    assert_eq!(
+        sess.eval_script("document.title = ' Ebb '; document.title + '|' + document.getElementsByTagName('title')[0].childNodes.length")
+            .unwrap(),
+        "Ebb|1"
+    );
+    let mut bare = session("<!DOCTYPE html><html><head></head><body></body></html>");
+    assert_eq!(bare.eval_script("document.title").unwrap(), "");
+    assert_eq!(
+        bare.eval_script(
+            "document.title = 'Shore'; document.head.lastChild.tagName + ' ' + document.title"
+        )
+        .unwrap(),
+        "TITLE Shore"
+    );
+}
+
+#[test]
 fn dom_mutations_events_bubbling_and_virtual_timers() {
     let html = r#"<!DOCTYPE html>
 <html><body>
