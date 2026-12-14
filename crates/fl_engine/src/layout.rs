@@ -5212,6 +5212,8 @@ impl<'a> LayoutContext<'a> {
         let mut lines = Vec::new();
         let mut extents: Vec<(f64, f64)> = Vec::new();
         if !items.is_empty() {
+            // 试排的原子盒会写入显示项；正式排版会再排一次，这里写入的须撤回。
+            let saved_dl_len = self.display_items.len();
             self.measure_atomics(items, max_width);
             let floats = self.bfc_exclusions(origin);
             let bands = floats.reaches_below(0.).then(|| floats::LineBands {
@@ -5243,6 +5245,8 @@ impl<'a> LayoutContext<'a> {
                 extents.push((y, h));
                 y += h;
             }
+            self.tracks.rollback(saved_dl_len);
+            self.display_items.truncate(saved_dl_len);
             // 试断行可能拆分 ruby 柱，行范围改回原行内项的下标不再可靠；这时只按行序估计。
             if trial.len() != items.len() {
                 lines.clear();
