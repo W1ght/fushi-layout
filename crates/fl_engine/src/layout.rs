@@ -8331,21 +8331,15 @@ impl<'a> LayoutContext<'a> {
                             }
                         }
                     }
-                    let a = self.style(prev);
-                    let b = self.style(owner);
-                    if prev == owner {
-                        return self.uninterrupted_text(owner, previous_node, paint_owner);
-                    }
-                    a.color == color
-                        && a.text_underline == b.text_underline
-                        && a.text_overline == b.text_overline
-                        && a.text_line_through == b.text_line_through
-                        && a.decoration == b.decoration
-                        // 同一字体跨元素仍可共同整形，绘制时在片段边界按布局起点重启。
-                        // 字体回退造成的分段则沿用精确笔尖，不能对每个回退段重新取整。
-                        && previous_face != face
-                        && a.text_emphasis == b.text_emphasis
-                        && self.can_shape_across(prev, owner, false)
+                    // 跨元素边界一律从本片段的布局起点重启，与两侧是否同一字体无关。
+                    // Blink 的每个 `InlineItem` 各自产生一个文本 `FragmentItem`：断行器以
+                    // `ShapeResultView::SnappedWidth()`（LayoutUnit 上取整）累加行内位置，
+                    // `TextFragmentPainter` 再从该片段的 LayoutUnit 原点起笔。字体回退只在
+                    // 同一 `InlineItem` 内（`HarfBuzzShaper` 按 `FontFallbackList` /
+                    // `SegmentedFontData` 的 unicode-range 分段）保留连续笔尖；
+                    // `This <span>&amp;</span> That` 的符号与后文各有独立的量化原点，
+                    // 而单个文本节点 `This &amp; That` 中的回退段沿用精确笔尖。
+                    prev == owner && self.uninterrupted_text(owner, previous_node, paint_owner)
                 })
                 .map_or(
                     (piece_start_x + paint_dx, piece_start_x + paint_dx),

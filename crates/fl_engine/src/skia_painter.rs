@@ -301,6 +301,18 @@ fn device_phase(x: f64) -> f32 {
     ((4. * x + 0.5).floor() * 0.25) as f32
 }
 
+/// Skia `SkStrikeSpec::ShouldDrawAsPath` 的尺寸条件：文字矩阵（字号 × 字体缩放、斜切 × 画布变换）
+/// 任一列向量的长度超过 256 设备像素时，位图设备（`SkGlyphRunListPainterCPU::drawForBitmapDevice`）
+/// 不建字形遮罩缓存，而是取 `SkStrikeSpec::MakePath` 的轮廓，在原始位置上按抗锯齿填充。
+/// 轮廓分支既不量化到四分之一像素相位，也不把纵向基线取整。
+///
+/// 这里只用于未变换（`linear` 为单位阵）或侧转 90°（`[0, 1, -1, 0]`）的字形，
+/// 两种情况下文字矩阵的两列长度都等于设备字号；画布本身在绘制字形时没有其他变换。
+fn skia_draws_glyphs_as_paths(device_size: f32) -> bool {
+    const MEMORY_LIMIT: f32 = 256.;
+    device_size * device_size > MEMORY_LIMIT * MEMORY_LIMIT
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_glyphs(
     canvas: &Canvas,
@@ -323,14 +335,19 @@ fn draw_glyphs(
     } else {
         size
     };
-    let mut font = Font::new(face.clone(), (size * dpr) as f32);
+    let device_size = (size * dpr) as f32;
+    let mut font = Font::new(face.clone(), device_size);
     font.set_subpixel(true)
         .set_hinting(FontHinting::Normal)
         .set_edging(Edging::SubpixelAntiAlias);
     // 正常水平轴使用 Skia 的四分之一像素字形缓存相位。在 f64 中先取相位，
     // 避免把视口绝对坐标先转 f32 后，接近 1/8 像素的笔尖被进位到下一相位。
     // 变换文字在应用矩阵后才能确定设备像素位置，留给 Skia 处理。
-    let phase = horizontal && linear == [1., 0., 0., 1.];
+    // 设备字号超过 256px 时 Skia 改按轮廓在精确位置填充（见
+    // [`skia_draws_glyphs_as_paths`]），此时没有缓存相位，预先量化会让字形整体错开
+    // 最多 1/8 设备像素；Chrome 同样走轮廓分支，字形落在未量化的笔尖上。
+    let as_paths = skia_draws_glyphs_as_paths(device_size);
+    let phase = horizontal && linear == [1., 0., 0., 1.] && !as_paths;
     let count = face.count_glyphs();
     let mut ids = Vec::with_capacity(glyphs.len());
     let mut positions = Vec::with_capacity(glyphs.len());
@@ -343,7 +360,7 @@ fn draw_glyphs(
         let x = if phase { device_phase(x) } else { x as f32 };
         let y = glyph.y * dpr;
         // 侧转文字的字形局部 x 轴对应视口 y 轴，也要在转 f32 之前确定缓存相位。
-        let y = if linear == [0., 1., -1., 0.] {
+        let y = if linear == [0., 1., -1., 0.] && !as_paths {
             device_phase(y)
         } else {
             y as f32
@@ -779,6 +796,39 @@ mod tests {
             assert_eq!(device_phase(boundary - 1. / 65536.), n as f32);
             assert_eq!(device_phase(boundary), n as f32 + 0.25);
             assert_eq!(device_phase(boundary + 1. / 65536.), n as f32 + 0.25);
+        }
+    }
+
+    #[test]
+    fn path_threshold_follows_skia_strike_spec() {
+        assert!(!skia_draws_glyphs_as_paths(256.));
+        assert!(skia_draws_glyphs_as_paths(256.0001));
+        assert!(skia_draws_glyphs_as_paths(300.));
+    }
+
+    /// 遮罩缓存分支把笔尖量化到 1/4 设备像素，0.1 设备像素的平移不改变输出；
+    /// 设备字号超过 256px 的轮廓分支按精确位置填充，同样的平移必须改变竖边的覆盖率。
+    #[test]
+    fn glyphs_above_atlas_size_keep_unquantized_pen() {
+        for (css_size, as_paths) in [(120., false), (140., true)] {
+            let (fonts, frame) = document(&format!(
+                "<!doctype html><style>@font-face{{font-family:Probe;src:url(tests/corpus/assets/ahem.woff)}}body{{font-family:Probe;font-size:{css_size}px}}</style>X"
+            ));
+            let base = draw(&frame, &fonts).unwrap();
+            let mut shifted = frame.clone();
+            let mut found = false;
+            for cmd in &mut shifted.commands {
+                if let Command::GlyphRun { glyphs, .. } = cmd {
+                    for g in glyphs.iter_mut() {
+                        // 2× DPR 下 0.05 CSS px = 0.1 设备像素，仍落在同一个四分之一像素相位内。
+                        g.x += 0.05;
+                    }
+                    found = true;
+                }
+            }
+            assert!(found);
+            let moved = draw(&shifted, &fonts).unwrap();
+            assert_eq!(base.data() != moved.data(), as_paths, "{css_size}px");
         }
     }
 
