@@ -1503,7 +1503,7 @@ impl StyleEngine {
                 d.value.as_str(),
             ));
         }
-        // HTML §15.3.8 表格呈现提示：作者来源、特异性零、排在所有作者声明之前。
+        // HTML §15.3.8 表格与 `<img align>` 的呈现提示：作者来源、特异性零、排在所有作者声明之前。
         let table_hints = if pseudo.is_none() {
             table_hints::hints(dom, id)
         } else {
@@ -2001,7 +2001,7 @@ const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 /// Chromium UA 默认样式表核心子集（对齐 HTML Living Standard §15.3 / §15.5 与 Chromium html.css）。
 const UA_STYLESHEET: &str = r#"
 head, title, meta, link, style, script, template, rp { display: none; }
-html, body, div, p, ul, ol, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre, details, summary, hr, figure, figcaption, dl, dt, dd, nav, aside { display: block; }
+html, body, div, p, form, ul, ol, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre, details, summary, hr, figure, figcaption, dl, dt, dd, nav, aside { display: block; }
 ul, ol, menu, dir { display: block; margin-block-start: 1em; margin-block-end: 1em; padding-inline-start: 40px; }
 ul, menu, dir { list-style-type: disc; }
 ol { list-style-type: decimal; }
@@ -2791,6 +2791,14 @@ impl CascadedColor {
 }
 
 impl ComputedStyle {
+    /// 作为表格单元格参与表格布局的盒：表格角色为单元格，且不是浮动或绝对 / 固定定位
+    /// （那两种情形按 CSS Display 3 §2.7 块级化，不再是单元格）。
+    pub(crate) fn is_in_flow_table_cell(&self) -> bool {
+        self.table.role == TableRole::Cell
+            && self.float == FloatSide::None
+            && !self.position.out_of_flow()
+    }
+
     /// 文字填色独立于 color；透明字形仍参与排版，后代和伪元素的 currentColor 也不变。
     pub(crate) fn glyph_color(&self) -> [u8; 4] {
         self.text_fill.resolve(self.color)

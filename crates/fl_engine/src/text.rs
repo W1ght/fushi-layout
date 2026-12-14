@@ -3459,31 +3459,6 @@ pub struct VisualBidiRun {
     pub rtl: bool,
 }
 
-/// 测量用整形方向：Blink 按双向层级把文本项切开、各自按层级奇偶整形（`InlineItem::Direction`），
-/// 测量与排版用同一份整形结果。`text` 内非空白字符的解析层级奇偶一致时取该方向（例如 RTL
-/// 段落里的拉丁文是层级 2，按 LTR 整形）；层级混杂或只有空白时沿用段落方向。
-pub fn measure_run_is_rtl(text: &str, base_direction: Direction) -> bool {
-    let base_rtl = base_direction == Direction::Rtl;
-    if text.is_empty() {
-        return base_rtl;
-    }
-    let base_level = if base_rtl { Level::rtl() } else { Level::ltr() };
-    let bidi = BidiInfo::new(text, Some(base_level));
-    let mut parity: Option<bool> = None;
-    for (at, ch) in text.char_indices() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        let rtl = bidi.levels.get(at).map_or(base_rtl, Level::is_rtl);
-        match parity {
-            None => parity = Some(rtl),
-            Some(p) if p != rtl => return base_rtl,
-            Some(_) => {}
-        }
-    }
-    parity.unwrap_or(base_rtl)
-}
-
 /// 对单行逻辑文本运行 UAX #9 双向算法，返回从左到右排列的视觉段列表。
 pub fn bidi_visual_runs(line_text: &str, base_direction: Direction) -> Vec<VisualBidiRun> {
     if line_text.is_empty() {
