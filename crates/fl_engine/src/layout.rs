@@ -90,7 +90,8 @@ enum InlinePayload {
         is_space: bool,
         is_soft_hyphen: bool,
     },
-    /// 单个 `<ruby>` 内部的一对（基文 + 可选 `<rt>`），作为原子单元参与断行与排版。
+    /// 单个 `<ruby>` 内部的一对（基文 + 可选 `<rt>`）。先作为整体参与断行，放不下时可在基文与注音
+    /// 内同步拆成前后两列（见 `break_ruby_lines`）。
     RubyColumn {
         ruby_elem: NodeId,
         is_first_in_ruby: bool,
@@ -98,6 +99,8 @@ enum InlinePayload {
         base_items: Vec<InlineItem>,
         rt_elem: Option<NodeId>,
         rt_items: Vec<InlineItem>,
+        /// 该列是在 ruby 柱内断开后的前半列：Blink 在柱内断行后结束当前行（`LineBreakState::kDone`）。
+        ends_line: bool,
     },
     /// 竖排纵中横（`text-combine-upright: all`）原子单元。
     TextCombine {
@@ -197,6 +200,18 @@ impl InlineItem {
     #[inline]
     fn is_forced_break(&self) -> bool {
         matches!(self.payload, InlinePayload::ForcedBreak { .. })
+    }
+
+    /// 是否为在 ruby 柱内断开后的前半列（其后必须断行）。
+    #[inline]
+    fn ends_line_in_ruby(&self) -> bool {
+        matches!(
+            self.payload,
+            InlinePayload::RubyColumn {
+                ends_line: true,
+                ..
+            }
+        )
     }
 
     #[inline]
@@ -5793,7 +5808,7 @@ impl<'a> LayoutContext<'a> {
             let mut idx = line_start;
             while idx < items.len() {
                 let next_idx = idx + 1;
-                let forced = items[idx].is_forced_break();
+                let forced = items[idx].is_forced_break() || items[idx].ends_line_in_ruby();
                 let hyphen = hyphen_after(line_start, idx);
                 // anywhere 可在 SHY 前断行，但已有更早合法断点时，应先把连字符的
                 // 宽度计入当前候选。放不下就退回前一断点，不把零宽 SHY 推到行首。
@@ -6619,8 +6634,10 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 先按完整列试排。若基文逐字与注音中的词一一对应，可在两层共同允许的位置
-    /// 将下一行的首列拆出一部分排入当前行。未换行的组注音仍按一整列对齐。
+    /// 对齐 Blink `LineBreaker::HandleRuby` 与 `HandleOverflow` 对 ruby 柱的重试：先按完整列
+    /// 试排，再逐行检查被推到下一行行首、或在行首仍放不下的 ruby 柱。非整块（见
+    /// [`RubySubLine::is_monolithic`]）的列在基文与注音两条子行里分别截断：前半列排入当前行并
+    /// 结束该行，后半列成为下一行行首的新列，可以再次拆分。只在横排、基文与注音都是纯文本时拆分。
     fn break_ruby_lines(
         &self,
         container: NodeId,
@@ -6634,85 +6651,46 @@ impl<'a> LayoutContext<'a> {
             self.compute_line_breaks(container, items, text, style, width, false, false)
         };
         let mut lines = layout(items);
-        if lines.len() < 2 {
+        if !width.is_finite() {
             return lines;
         }
-        let mut i = 1;
+        let is_ruby = |item: &InlineItem| matches!(item.payload, InlinePayload::RubyColumn { .. });
+        let mut i = 0;
         while i < lines.len() {
-            let index = lines[i].range.start;
-            let previous = lines[i - 1].range.clone();
-            i += 1;
-            if previous.end != index || items[index - 1].is_forced_break() {
-                continue;
+            let line = lines[i].range.clone();
+            // Blink `AvailableWidthToFit()`：可用宽度另加 1 个 LayoutUnit 的容差。
+            let available =
+                (width - line_indent(style, width, line.start == 0)).max(0.0) + 1.0 / 64.0;
+            let mut split: Option<(usize, InlineItem, InlineItem)> = None;
+            // 行首 ruby 柱：自身比整行宽，或其后不可断开的内容使本行溢出。
+            if is_ruby(&items[line.start]) {
+                let end = trim_trailing_spaces(items, line.start, line.end);
+                let used = self.measure_line_inline_size(&items[line.start..end], false);
+                split = self
+                    .split_ruby_column(&items[line.start], available, 0.0, used > available, true)
+                    .map(|(left, right)| (line.start, left, right));
             }
-            let item = &items[index];
-            let InlinePayload::RubyColumn {
-                base_items,
-                rt_items,
-                ..
-            } = &item.payload
-            else {
-                continue;
-            };
-            if base_items.len() < 2 || !base_items.iter().all(|it| it.is_plain_text()) {
-                continue;
+            // 行末：下一行以 ruby 柱开头，且本行不是因强制断行或在 ruby 柱内断开而结束。
+            let next_start = lines.get(i + 1).map(|l| l.range.start);
+            if split.is_none()
+                && line.end > line.start
+                && next_start == Some(line.end)
+                && is_ruby(&items[line.end])
+                && !items[line.end - 1].is_forced_break()
+                && !items[line.end - 1].ends_line_in_ruby()
+            {
+                // Blink `RemainingAvailableWidth()`：行内已有内容（含其后的空格）之后的剩余宽度。
+                let remaining =
+                    available - self.measure_line_inline_size(&items[line.clone()], false);
+                if remaining > 0.0 {
+                    let pair = [items[line.end - 1].clone(), items[line.end].clone()];
+                    let start_overhang = self.measure_ruby_column(&pair, 1, false).start_overhang;
+                    split = self
+                        .split_ruby_column(&items[line.end], remaining, start_overhang, true, false)
+                        .map(|(left, right)| (line.end, left, right));
+                }
             }
-            let spaces = rt_items
-                .iter()
-                .enumerate()
-                .filter_map(|(i, t)| t.is_space().then_some(i))
-                .collect::<Vec<_>>();
-            if spaces.len() + 1 != base_items.len() {
-                continue;
-            }
-            let breaks = line_break_opportunities_with_white_space(
-                &item.shaped_text,
-                style.line_break,
-                style.word_break,
-                style.white_space,
-                self.dom.effective_lang(item.owner_elem).as_deref(),
-            );
-            let indent = line_indent(style, width, previous.start == 0);
-            let available = width - indent - self.measure_line_inline_size(&items[previous], false);
-            if available <= 0.0 {
-                continue;
-            }
-            for (at, &space) in spaces.iter().enumerate().rev() {
-                let split = at + 1;
-                let byte = base_items[split].buf_start - base_items[0].buf_start;
-                if !breaks.contains(&byte) || !item.shaped_text.is_char_boundary(byte) {
-                    continue;
-                }
-                let mut left = item.clone();
-                let mut right = item.clone();
-                right.shaped_text = left.shaped_text.split_off(byte);
-                left.buf_end = left.buf_start + byte;
-                right.buf_start = left.buf_end;
-                if let InlinePayload::RubyColumn {
-                    base_items,
-                    rt_items,
-                    is_last_in_ruby,
-                    ..
-                } = &mut left.payload
-                {
-                    base_items.truncate(split);
-                    rt_items.truncate(space + 1);
-                    *is_last_in_ruby = false;
-                }
-                if self.measure_line_inline_size(std::slice::from_ref(&left), false) > available {
-                    continue;
-                }
-                if let InlinePayload::RubyColumn {
-                    base_items,
-                    rt_items,
-                    is_first_in_ruby,
-                    ..
-                } = &mut right.payload
-                {
-                    base_items.drain(..split);
-                    rt_items.drain(..space);
-                    *is_first_in_ruby = false;
-                }
+            if let Some((index, left, right)) = split {
                 items.splice(index..=index, [left, right]);
                 for mark in &mut *collapsed {
                     let (CollapsedMark::Space { after_item, .. }
@@ -6724,10 +6702,170 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 lines = layout(items);
-                break;
             }
+            i += 1;
         }
         lines
+    }
+
+    /// 按 Blink `HandleRuby` 拆分一个 ruby 柱，返回（排入当前行的前半列, 后半列）。
+    ///
+    /// - `available`：放置该列时的剩余宽度（已含 1 个 LayoutUnit 容差）；
+    /// - `start_overhang`：该列可探入前方文字的量，整列放得下时才计入；
+    /// - `pushed`：整列放得下时，其后不可断开的内容仍使本行溢出（Blink 回退到该列并以
+    ///   `retry_size` 重试）；
+    /// - `first_on_line`：该列是行内首项，重试也缩不短时不能再向前回退，接受拆分结果。
+    fn split_ruby_column(
+        &self,
+        item: &InlineItem,
+        available: f64,
+        start_overhang: f64,
+        pushed: bool,
+        first_on_line: bool,
+    ) -> Option<(InlineItem, InlineItem)> {
+        let InlinePayload::RubyColumn {
+            ruby_elem,
+            is_first_in_ruby,
+            is_last_in_ruby,
+            base_items,
+            rt_elem: Some(rt_elem),
+            rt_items,
+            ..
+        } = &item.payload
+        else {
+            return None;
+        };
+        if !base_items
+            .iter()
+            .chain(rt_items)
+            .all(InlineItem::is_plain_text)
+        {
+            return None;
+        }
+        let ruby_style = self.style(*ruby_elem);
+        // Blink `IsMonolithicRuby`：不自动换行（`auto_wrap_` 为假）时整列不可拆。
+        if matches!(ruby_style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+            return None;
+        }
+        let base = self.ruby_sub_line(base_items, *ruby_elem, 0);
+        // 注音子行以 `WhitespaceState::kLeading` 开始：行首空格折叠，不占宽度、不作断点。
+        let lead = rt_items.iter().take_while(|it| it.is_space()).count();
+        let ann = self.ruby_sub_line(rt_items, *rt_elem, lead);
+        if base.is_monolithic(&ann) {
+            return None;
+        }
+        let (base_size, ann_size) = (base.width(base.len()), ann.width(ann.len()));
+        let ruby_size = base_size.max(ann_size);
+        // 以 LayoutUnit 定点整数复现 Blink 的 `a * b / c`（乘、除各自向零截断）。
+        let lu = |v: f64| (v * 64.0).round() as i64;
+        let scale = |a: f64, b: f64, c: f64| -> f64 {
+            if lu(c) <= 0 {
+                return 0.0;
+            }
+            (64 * (lu(a) * lu(b) / 64) / lu(c)) as f64 / 64.0
+        };
+        // 一次截断：基文按 `base_target` 断行；基文被截断时注音按 `annotation_limit` 断行，
+        // 基文完整放下时注音也完整放下。返回（基文项数, 注音项数, 基文宽, 列宽）。
+        let attempt = |base_target: f64, annotation_limit: &dyn Fn(f64) -> f64| {
+            let kb = base.break_at(base_target);
+            let base_width = base.width(kb);
+            let ka = if kb < base.len() {
+                ann.break_at(annotation_limit(base_width))
+            } else {
+                ann.len()
+            };
+            (kb, ka, base_width, base_width.max(ann.width(ka)))
+        };
+        // `HandleOverflow` 回退到该列时以已排基文宽 `retry_size` 重试：基文目标比它少 1px，
+        // 注音按新基文宽占原基文宽的比例截断。
+        let retry =
+            |retry_size: f64| attempt(retry_size - 1.0, &|width| scale(ann_size, width, base_size));
+        // 重试缩短了基文即结束本行；缩不短时只有行内首项接受拆分（无法再向前回退）。
+        let accept_retry = |retry_size: f64| {
+            let r = retry(retry_size);
+            ((r.2 > 0.0 && r.2 != retry_size) || (first_on_line && r.0 < base.len())).then_some(r)
+        };
+        let chosen = if ruby_size <= available + start_overhang {
+            if !pushed {
+                return None;
+            }
+            accept_retry(base_size)
+        } else {
+            let first = attempt(scale(available, base_size, ruby_size), &|_| {
+                scale(available, ann_size, ruby_size)
+            });
+            if first.0 < base.len() && first.3 <= available {
+                Some(first)
+            } else {
+                // 整列（基文未被截断）或前半列仍超出可用宽度：`HandleOverflowIfNeeded` 回退重试。
+                accept_retry(first.2)
+            }
+        }?;
+        let (kb, ka, _, _) = chosen;
+        if kb == 0 || kb >= base.len() {
+            return None;
+        }
+        // 注音断点前的折叠空格在两行各留一个零宽矩形：前半列保留到断点，后半列从空格起。
+        let space_start = (lead..ka)
+            .rev()
+            .take_while(|&j| rt_items[j].is_space())
+            .last()
+            .unwrap_or(ka);
+        let byte = base_items[kb].buf_start - base_items[0].buf_start;
+        if !item.shaped_text.is_char_boundary(byte) {
+            return None;
+        }
+        let mut left = item.clone();
+        let mut right = item.clone();
+        right.shaped_text = left.shaped_text.split_off(byte);
+        left.buf_end = left.buf_start + byte;
+        right.buf_start = left.buf_end;
+        left.payload = InlinePayload::RubyColumn {
+            ruby_elem: *ruby_elem,
+            is_first_in_ruby: *is_first_in_ruby,
+            is_last_in_ruby: false,
+            base_items: base_items[..kb].to_vec(),
+            rt_elem: Some(*rt_elem),
+            rt_items: rt_items[..ka].to_vec(),
+            ends_line: true,
+        };
+        right.payload = InlinePayload::RubyColumn {
+            ruby_elem: *ruby_elem,
+            is_first_in_ruby: false,
+            is_last_in_ruby: *is_last_in_ruby,
+            base_items: base_items[kb..].to_vec(),
+            rt_elem: Some(*rt_elem),
+            rt_items: rt_items[space_start..].to_vec(),
+            ends_line: false,
+        };
+        Some((left, right))
+    }
+
+    /// 以 max-content 方式整形 ruby 基文或注音子行（Blink `CreateSubLineInfo`），记录各项前进宽度、
+    /// 字形数与按该元素样式求得的断行机会。`lead` 之前的项是已折叠的行首空格。
+    fn ruby_sub_line(&self, items: &[InlineItem], elem: NodeId, lead: usize) -> RubySubLine {
+        let style = self.style(elem);
+        let run = self.shape_ruby_run(&items[lead..], false);
+        let mut text = String::new();
+        let mut ends = Vec::with_capacity(items.len() - lead);
+        for it in &items[lead..] {
+            text.push_str(&it.shaped_text);
+            ends.push(text.len());
+        }
+        let opportunities = line_break_opportunities_with_white_space(
+            &text,
+            style.line_break,
+            style.word_break,
+            style.white_space,
+            self.dom.effective_lang(elem).as_deref(),
+        );
+        RubySubLine {
+            lead,
+            breaks: ends.iter().map(|end| opportunities.contains(end)).collect(),
+            glyphs: run.shaped.iter().map(|(_, s)| s.glyphs.len()).sum(),
+            items: items[lead..].to_vec(),
+            advances: run.advances,
+        }
     }
 
     /// 求各行之间为注解（注音、着重号）留出的间距与末行留给后继的空白：注解超出行盒的
@@ -7082,6 +7220,7 @@ impl<'a> LayoutContext<'a> {
                     base_items,
                     rt_elem,
                     rt_items,
+                    ends_line: false,
                 },
             });
         }
@@ -7430,6 +7569,7 @@ impl<'a> LayoutContext<'a> {
             base_items,
             rt_elem,
             rt_items,
+            ..
         } = &line_items[idx].payload
         else {
             return MeasuredRuby::empty();
@@ -9509,6 +9649,54 @@ impl RubyRun {
                 self.advances[i] += step;
             }
         }
+    }
+}
+
+/// ruby 基文或注音的一条子行（Blink `HandleRuby` 中的 `LineInfo`），供 ruby 柱拆分使用。
+/// 项数与下标都按原始项序列计（含 `lead` 个已折叠的行首空格）。
+struct RubySubLine {
+    lead: usize,
+    items: Vec<InlineItem>,
+    advances: Vec<f64>,
+    /// `breaks[j]`：第 `lead + j` 项之后是否为合法断点。
+    breaks: Vec<bool>,
+    glyphs: usize,
+}
+
+impl RubySubLine {
+    /// 原始项数。
+    fn len(&self) -> usize {
+        self.lead + self.items.len()
+    }
+
+    /// 前 `k` 项（行尾折叠空格不计）的 LayoutUnit 宽度。
+    fn width(&self, k: usize) -> f64 {
+        let k = k.saturating_sub(self.lead).min(self.items.len());
+        let end = trim_trailing_spaces(&self.items, 0, k);
+        ceil_layout_unit(self.advances[..end].iter().sum())
+    }
+
+    /// 贪心断行：最后一个宽度不超过 `limit`（另加 1 个 LayoutUnit 容差）的合法断点；
+    /// 一个都放不下时取第一个合法断点（首段溢出）。返回前半段的原始项数。
+    fn break_at(&self, limit: f64) -> usize {
+        let n = self.items.len();
+        let legal = |k: usize| k == n || self.breaks[k - 1];
+        let mut first = None;
+        let mut best = None;
+        for k in (1..=n).filter(|&k| legal(k)) {
+            first.get_or_insert(k);
+            if self.width(self.lead + k) <= limit + 1.0 / 64.0 {
+                best = Some(k);
+            } else {
+                break;
+            }
+        }
+        self.lead + best.or(first).unwrap_or(n)
+    }
+
+    /// Blink `IsMonolithicRuby`：基文宽为零，或基文不超过 4 个字形且注音不超过 8 个字形时整列不拆。
+    fn is_monolithic(&self, annotation: &RubySubLine) -> bool {
+        self.width(self.len()) <= 0.0 || (self.glyphs <= 4 && annotation.glyphs <= 8)
     }
 }
 

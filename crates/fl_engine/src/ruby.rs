@@ -2,7 +2,7 @@
 //!
 //! 对齐 Blink `ruby_utils.cc` / `JustificationUtils` 与 CSS Ruby / Writing Modes 规范：
 //! - `ruby-align: space-around`：在 CJK 扩展机会之间均分间距，并在首尾各留半个间距（拉丁整词无内部机会时首尾各半居中）；
-//! - `ruby-overhang: auto`：当 `<rt>` 宽于基文时，允许首尾探出相邻普通文本最多 `min(base_inset, rt_font_size / 2)`；
+//! - `ruby-overhang: auto`：当 `<rt>` 宽于基文时，允许首尾探出相邻普通文本最多 `min(base_inset, 注音整数像素字号 / 2)`；
 //! - 纵中横：保留能放下的自然字宽，否则按顺序尝试窄字形，最后才等比压缩原始字形的横向尺寸。
 
 use rustybuzz::ttf_parser::Tag;
@@ -64,14 +64,19 @@ pub fn distribute_ruby_space_around(
     (out, inset)
 }
 
-/// 计算 Ruby 首尾允许探出（overhang）量，对齐 Blink `ComputeRubyOverhang`。
+/// 计算 Ruby 首尾允许探出（overhang）量，对齐 Blink `GetOverhang`：上限
+/// `half_width_of_annotation_font = LayoutUnit(annotation.FontSize() / 2)`，其中
+/// `ComputedStyle::FontSize()` 是 `ComputedPixelSize()`（四舍五入到整数像素的 `int`），
+/// 再做整数除法；例如 8.75px 的注音取 `9 / 2 = 4`，不是 4.375。
 pub fn compute_ruby_overhang(
     base_inset: f64,
     rt_font_size: f64,
     can_overhang_start: bool,
     can_overhang_end: bool,
 ) -> (f64, f64) {
-    let limit = (base_inset.max(0.0).min(rt_font_size / 2.0) * 64.0).trunc() / 64.0;
+    let pixel_size = (rt_font_size.max(0.0) + 0.5).floor();
+    let half_width = (pixel_size / 2.0).floor();
+    let limit = (base_inset.max(0.0).min(half_width) * 64.0).trunc() / 64.0;
     let start = if can_overhang_start { limit } else { 0.0 };
     let end = if can_overhang_end { limit } else { 0.0 };
     (start, end)
@@ -325,8 +330,21 @@ mod tests {
         // 探出量上限亦向零截断至 1/64 px 网格。
         let (s, e) = compute_ruby_overhang(17.0 / 64.0, 8.0, true, false);
         assert_eq!((s, e), (17.0 / 64.0, 0.0));
+        // 上限按整数像素字号整除：7px → 3，8.75px → round(8.75) = 9 → 4，9.5px → 10 → 5。
         let (s2, e2) = compute_ruby_overhang(5.0, 7.0, true, true);
-        assert_eq!((s2, e2), (3.5, 3.5));
+        assert_eq!((s2, e2), (3.0, 3.0));
+        assert_eq!(compute_ruby_overhang(8.75, 8.75, true, false), (4.0, 0.0));
+        assert_eq!(compute_ruby_overhang(8.75, 9.5, false, true), (0.0, 5.0));
+    }
+
+    #[test]
+    fn space_around_expands_once_after_word_space() {
+        // "m4 goi1" 只有空格之后一处扩展机会：'4' 保持自然宽，' ' 得到完整间距，首尾各得半份。
+        let texts = ["m", "4", " ", "g", "o", "i", "1"];
+        let nat = [6.5, 4.0, 1.5, 4.0, 4.0, 2.0, 4.0];
+        let (advs, inset) = distribute_ruby_space_around(&texts, &nat, 28.0);
+        assert_eq!(inset, 0.5);
+        assert_eq!(advs, vec![7.0, 4.0, 2.5, 4.0, 4.0, 2.0, 4.5]);
     }
 
     fn stub_metrics(line_height_normal: f64) -> FontMetrics {

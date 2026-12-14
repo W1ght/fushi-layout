@@ -82,6 +82,13 @@ CI 实测（`.github/workflows/ci.yml`）：
 - 只交叉编译、不运行：`aarch64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`（`determinism-android` job 每次编译并链接引擎；GitHub 托管的 arm64 runner 不支持嵌套虚拟化，arm64 指令的运行结果由 linux-aarch64 与 macos-arm64 实测代表，但 bionic 上的 arm64 与 32 位 Android 本身没有运行过）。
 - 没有覆盖：macOS x86_64、Windows ARM64、iOS、32 位 ARM Linux、RISC-V 等，CI 不构建也不运行；其中 iOS 与 `riscv64-linux-android` 没有 QuickJS 预生成绑定（`third_party/rquickjs-sys/PATCHES.md` B1）。
 
+**PR 的跨平台检查在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
+
+- 主仓库的 `pull_request` 运行只跑 `rust`、`reference`、`windows-painter`；`determinism`（各路）、`determinism-android`、`webkit-host` 跳过，`determinism-compare` 以成功结束并注明原因（不会一直 pending）。主仓库 main 上的 push 始终跑全矩阵。
+- 维护者在本机用 `node tools/ci_offload.mjs push <PR 号>` 把 PR 的 head 提交指向 fork（默认 `W1ght/fushi-layout`，可用 `FL_CI_FORK` 改）的 `pr-<PR 号>` 分支，fork 的 `ci.yml` 在 push 时跑全矩阵；`node tools/ci_offload.mjs status <PR 号>` 按 PR 当前 head SHA 找 fork 上的运行，给出 `determinism-compare` 与 `webkit-host` 的结论（退出码 0 通过、1 失败、3 未跑完）。脚本只调 GitHub REST API，令牌取自本机的 `GH_TOKEN`（如 `GH_TOKEN=$(gh auth token)`），主仓库的 CI 不持有 fork 的凭据。PR 有新提交时重新 `push`。
+- **合并条件**：主仓库的必需检查通过，且 fork 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
+- fork 上的 push 可用本机自托管 runner（标签 `fl-local`）跑 linux-x86_64、linux-i686、windows-x86_64、windows-i686、windows-x86_64-skia：只在 fork 的仓库变量 `FL_SELF_HOSTED` 为 `true` 时启用，runner 不在线就把变量改掉，回到 GitHub 托管 runner。自托管时不用 rust-cache，target 放在 runner 工作区外按矩阵名持久保留。linux-aarch64、macos-arm64、Android 始终用托管 runner；`pull_request` 事件一律不用自托管。
+
 每一路先跑 `cargo test -p fl_script --test script_tests math_functions_use_deterministic_libm -- --exact`（并检查确实执行了 1 个测试，避免过滤后 0 个也显示绿），再用默认后端与 `directwrite` 两种后端，对 `conformance/corpus` 与 `crates/fl_engine/tests/corpus` 的全部用例 × 核心矩阵三组组合输出上面四种产物（`crates/fl_engine/scripts/determinism_dump.mjs`，不提取参考端；请求里的路径相对仓库根，同一批请求可以转发到设备上执行）。各路只上传每个文件的 SHA-256 摘要，全量产物暂存在本次运行专用的缓存里；`determinism-compare` job（上游任何一路没成功也会运行并显式判红）先比较八份摘要，不一致时才取回全量产物逐字节比较，列出文件和首处差异、上传不一致的文件后判红。`crates/fl_engine/tests/corpus/determinism-*.html` 与 `conformance/corpus/dict/mdx/script-math-sizes.html`、`script-math-tanh.html` 专门覆盖超越函数会进入输出的路径：角度渐变、波浪线、`oblique` 角度、`hue-rotate`、`rotate` 变换、内联 SVG 的圆 / 椭圆 / 圆角矩形 / `A` 弧线 / `rotate` 与 `skew` 变换 / 曲线描边、SVG 图片里的 `feColorMatrix` / `feComponentTransfer` / 光照滤镜与 `color-dodge` / `color-burn` 混合，以及词典脚本里平台 C 库与 fdlibm 系实现末位可能不同的 `Math` 输入。
 
 消除平台差异的机制：
@@ -195,6 +202,30 @@ node conformance/hosts/reader/host.mjs summary
 - **summary**：`summary.json` 只含通过数与脱敏后的失败结构（无正文、书名、文件名；书与章节用本次运行内的匿名编号，计数分桶）。
 
 书的内容（解包、章节、L1、diff）只写 `--out`（默认 `conformance/out/reader`，已 gitignore）或仓库外；`--out` 指向仓库里其余位置时拒绝运行。
+
+## L1 差异自动跟踪
+
+CI 的「引擎核心矩阵 L1、CPU L2 与引擎 WPT L3」一步在锁定的 Linux Chrome 下跑完核心矩阵后，
+`conformance_report.mjs` 从同一轮的 `engine-checks.json`、`engine-batch-report.json` 和逐项 `.diff`
+生成 L1 差异摘要 `engine-l1-issues.json`（只含用例路径、组合与各差异类型的条数），不另跑对照。
+范围是 `smoke/`、`features/`、`dict/`（含交互步，记作 `用例#stepN`）与引擎回归页；不含 L2、WPT L3 和本地书籍。
+附件 `engine-conformance` 里有摘要和逐项 `.diff`。
+
+- 摘要生成即校验：对照未完整结束、有引擎错误、漏跑页面、通过的组合留有旧 `.diff`、出现 `meta`（环境错配）或未知差异类型、与批量报告计数不符，都令 `reference` job 失败，本轮不建单。
+- 只有本仓库推送到 `main` 且 `rust`、`reference` 均成功后，`sync-l1-issues` 才带 `issues: write` 运行；写前确认 `main` 仍指向本次提交，同步串行执行。PR 上由 `l1-issues-dry-run` 用同一份摘要只读演练，在作业摘要里列出将要执行的操作。
+- 按 fl-conformance 的差异类型（如 `cluster_rect`、`box_rect`）去重：每类一个 Issue，表格按页面和组合列出条数，计数不变时不重复写入。
+- 连续 2 轮完整复测都不再出现该类差异，才关闭该类机器人工单，避免偶发不稳定的用例反复开关；再次出现时重开原单。手工锁定或标记为不计划处理的工单不再改动。删除或改名的页面标为「未复测」，留给维护者确认后从表格删去。
+- 单轮写入至多每类一次、每张人工单一次（共 11 次），写请求之间间隔 1 秒。
+- 已有工单在 `crates/fl_engine/scripts/conformance_issues.mjs` 的 `existing` 中按用例路径登记。机器人只更新自己的单条评论，不改人工工单正文或状态。首次登记前请核对工单范围。
+- 机器人管理的正文区块以 `<!-- /fl-l1 -->` 结束，人工补充请写在其后。运行链接指向最近一次差异计数变化，附件保留 14 天。
+
+本机复现（只读现有工单，不写入）：
+
+```sh
+node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --output-dir conformance/out/l1-local
+node crates/fl_engine/scripts/conformance_report.mjs conformance/out/l1-local conformance/out/l1-local/engine-l1-issues.json
+GITHUB_REPOSITORY=hajisensai/fushi-layout node crates/fl_engine/scripts/conformance_issues.mjs --dry-run --report conformance/out/l1-local/engine-l1-issues.json
+```
 
 ## 守卫
 
