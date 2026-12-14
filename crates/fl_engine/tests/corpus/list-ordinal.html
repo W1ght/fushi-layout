@@ -5,7 +5,8 @@
 <title>列表序号：ol 的 reversed / start、li 的 value、counter-set / counter-increment list-item、列表所有者与嵌套样式</title>
 <link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
 <style>
-body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+/* ::marker 里的 → 不在 Noto Serif 里，接日文栈兜住，避免落到系统字体。 */
+body { margin: 8px; font-family: var(--fl-font-latin), var(--fl-font-japanese); font-size: 16px; }
 ol, ul, menu { margin: 0 0 4px; }
 .step li { counter-increment: list-item 3; }
 .set li:nth-child(3) { counter-set: list-item 40; }

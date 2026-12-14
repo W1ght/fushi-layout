@@ -25,7 +25,8 @@
 @layer base { @counter-style layered { system: cyclic; symbols: "L1"; suffix: " "; } }
 @counter-style layered { system: cyclic; symbols: "L2"; suffix: " "; }
 @media (min-width: 10000px) { @counter-style thumbs { system: cyclic; symbols: "不适用"; } }
-body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+/* 标记与计数符号（◆ ○ Ⓐ Ⅴ ∅ ♠ → 甲 等）不在 Noto Serif 里，接日文栈兜住，避免落到系统字体。 */
+body { margin: 8px; font-family: var(--fl-font-latin), var(--fl-font-japanese); font-size: 16px; }
 ol { width: 320px; margin: 0 0 6px; padding-left: 4em; }
 .in { list-style-position: inside; }
 .c p { margin: 0; counter-increment: n; }

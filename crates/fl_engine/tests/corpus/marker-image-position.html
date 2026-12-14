@@ -5,7 +5,8 @@
 <title>::marker 样式与定位：list-style-position、list-style-image（有 / 无固有尺寸）、::marker content</title>
 <link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
 <style>
-body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+/* ::marker 里的 → 不在 Noto Serif 里，接日文栈兜住，避免落到系统字体。 */
+body { margin: 8px; font-family: var(--fl-font-latin), var(--fl-font-japanese); font-size: 16px; }
 ul, ol { width: 300px; margin: 0 0 6px; padding-left: 3em; }
 .sq { list-style-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI4IiBoZWlnaHQ9IjgiPjxyZWN0IHdpZHRoPSI4IiBoZWlnaHQ9IjgiIGZpbGw9IiNjMDAiLz48L3N2Zz4="); }
 .ratio { list-style-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMCAxMCI+PHJlY3Qgd2lkdGg9IjIwIiBoZWlnaHQ9IjEwIiBmaWxsPSIjMDZjIi8+PC9zdmc+"); }
