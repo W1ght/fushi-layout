@@ -130,10 +130,8 @@ impl LayoutContext<'_> {
             || style.writing_mode != WritingMode::HorizontalTb
             || !matches!(style.display, Display::Block | Display::ListItem)
             || style.grid.active
-            || matches!(
-                self.dom.tag_name(id),
-                Some("img" | "svg" | "canvas" | "table")
-            );
+            || crate::images::is_replaced(self.dom.tag_name(id))
+            || self.dom.tag_name(id) == Some("table");
         let mut y = r.y + pos.dy;
         let end = cols.top + cols.height;
         // avoid 优先移到下一列；若独占一列仍放不下，允许在内部断开。

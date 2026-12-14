@@ -258,7 +258,7 @@ impl LayoutContext<'_> {
                         && align == AlignItems::Stretch
                         && rem > 0.
                         && matches!(cs.height, LengthOrAuto::Auto)
-                        && !matches!(self.dom.tag_name(c), Some("img" | "svg" | "canvas"))
+                        && !crate::images::is_replaced(self.dom.tag_name(c))
                     {
                         let target = self.clamp_content_height(
                             (row_h - m[0] - m[2] - vp).max(0.),

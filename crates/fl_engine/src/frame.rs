@@ -205,7 +205,10 @@ impl Scene {
             height: h,
         } = rect;
         // 圆角需要保留完整的内外曲线。按边带裁剪同一条环形路径，四个带互不重叠。
-        if radii != [[0.; 2]; 4] {
+        // Windows 原生绘制端的直角多色边框也走这条路，由 skia_border 按 Blink 逐边画斜接。
+        // 与 skia_border::Ring::from_commands 的识别条件一致；不满足时仍走下面的分色带。
+        let native = self.native_border_joins() && w > l + r && h > t + b;
+        if radii != [[0.; 2]; 4] || native {
             let bands = [
                 [x, y, w, t],
                 [x + w - r, y + t, r, h - t - b],
@@ -213,7 +216,8 @@ impl Scene {
                 [x, y + t, l, h - t - b],
             ];
             for (i, [x, y, width, height]) in bands.into_iter().enumerate() {
-                if width <= 0. || height <= 0. || colors[i][3] == 0 {
+                // 直角原生路径要四条带齐全，skia_border 才能识别整圈边框并按边画斜接。
+                if (width <= 0. || height <= 0. || colors[i][3] == 0) && radii != [[0.; 2]; 4] {
                     continue;
                 }
                 let band = Rect {
@@ -262,6 +266,17 @@ impl Scene {
         ] {
             self.join(corner, a, c);
         }
+    }
+
+    /// Windows 原生绘制端用 Skia 按 Blink 的边多边形裁剪画斜接（skia_border）。
+    #[cfg(all(windows, feature = "windows-skia"))]
+    fn native_border_joins(&self) -> bool {
+        matches!(self.mode, RasterMode::Windows)
+    }
+
+    #[cfg(not(all(windows, feature = "windows-skia")))]
+    fn native_border_joins(&self) -> bool {
+        false
     }
 
     fn band(&mut self, [x, y, width, height]: [f64; 4], color: [u8; 4]) {

@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframes,dict-mdx/block-inline">
+<title>MDX entry with inline frames on the text baseline</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; }
+iframe { width: 48px; height: 20px; }
+.mid { vertical-align: middle; }
+.top { vertical-align: top; }
+.sp { margin: 0 6px 4px; }
+.big { font-size: 28px; line-height: 1.2; }
+</style>
+</head>
+<body>
+<p>Say <iframe title="a"></iframe> then <iframe class="mid" title="b"></iframe> or <iframe class="top" title="c"></iframe> aloud.</p>
+<p class="big">Echo <iframe class="sp" title="d"></iframe> chamber</p>
+<p>Wrapping line with several clips <iframe title="e"></iframe> <iframe title="f"></iframe> <iframe title="g"></iframe> <iframe title="h"></iframe> <iframe title="i"></iframe> continues here.</p>
+</body>
+</html>

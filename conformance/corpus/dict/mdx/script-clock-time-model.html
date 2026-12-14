@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/script-clock">
+<!--
+  原创用例：脚本可观察的时间模型。每一行由脚本写出：performance.now() / timeOrigin、setTimeout 附加参数、
+  requestAnimationFrame 的时间戳、requestIdleCallback 的截止对象、非函数回调的异常、event.timeStamp、
+  Math.random（固定种子的 mulberry32）、Date 的本地时间（UTC）、待触发定时器数上限（10000）。引擎与参考端逐字相同才算通过。
+-->
+<title>MDX entry: script time model</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; color: #1c2430 }
+p { margin: 0 0 4px }
+#b { display: block; width: 24px; height: 16px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<button id="b" type="button"></button>
+<div id="log"></div>
+<script>
+function log(text) {
+  var p = document.createElement('p');
+  p.textContent = text;
+  document.getElementById('log').appendChild(p);
+}
+log('perf0=' + performance.now() + ' origin=' + performance.timeOrigin);
+log('random=' + [Math.random(), Math.random(), Math.random()].map(String).join(' '));
+log('date=' + new Date().getHours() + ':' + new Date().getMinutes() + ' offset=' + new Date().getTimezoneOffset());
+['requestAnimationFrame', 'requestIdleCallback'].forEach(function (name) {
+  try { window[name](null); log(name + '(null)=ok'); } catch (e) { log(name + '(null)=' + e.name); }
+});
+var ids = [];
+try {
+  for (var i = 0; i < 10001; i++) ids.push(setTimeout(function () {}, 99999));
+  log('quota=none');
+} catch (e) {
+  log('quota=' + e.name + ' after ' + ids.length);
+}
+ids.forEach(clearTimeout);
+setTimeout(function () { log('timeout-args=' + arguments.length); }, 5);
+setTimeout(function (a, b) { log('timeout-extra=' + a + b); }, 6, 'x', 'y');
+requestAnimationFrame(function (ts) { log('raf=' + ts + ' perf=' + performance.now()); });
+requestIdleCallback(function (d) {
+  log('idle=' + performance.now() + ' ' + d.didTimeout + ' ' + d.timeRemaining());
+});
+cancelIdleCallback(requestIdleCallback(function () { log('cancelled'); }));
+setTimeout(function () {
+  document.getElementById('b').addEventListener('click', function (e) { log('click=' + e.timeStamp); });
+  log('event=' + new Event('x').timeStamp);
+}, 40);
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#b" }
+]
+</script>
+</body>
+</html>

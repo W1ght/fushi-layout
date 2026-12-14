@@ -146,6 +146,12 @@
 
   const maxErrorChars = mathMax(0, intrinsicNumber(options.maxErrorChars) || 0);
   const documentHandle = intrinsicNumber(options.documentHandle) || 0;
+  // 虚拟时钟起点（Date.now() 的初值）。performance.now()、event.timeStamp 与 requestAnimationFrame
+  // 的时间戳按浏览器语义取「文档创建以来」的毫秒数，即虚拟时钟减去起点。
+  const virtualEpoch = intrinsicNumber(options.virtualEpoch) || 0;
+  function perfNow() {
+    return native.now() - virtualEpoch;
+  }
   // 句柄 → 包装对象（同一节点始终是同一个包装）。
   const nodeCache = new NativeMap();
   // 包装对象 → 句柄：`idOf` 只认这里登记过的对象（不读脚本可伪造的 `_id`）。
@@ -484,8 +490,8 @@
       this.target = null;
       this.currentTarget = null;
       this.eventPhase = 0;
-      // 虚拟时钟（与全局 Date.now 一致；局部 `Date` 是原始构造函数，读的是宿主真实时钟）。
-      this.timeStamp = native.now();
+      // 与浏览器一致取 DOMHighResTimeStamp（文档创建以来的虚拟毫秒数，与 performance.now() 同一时间轴）。
+      this.timeStamp = perfNow();
       this._stopped = false;
       this._immediateStopped = false;
     }
@@ -1684,11 +1690,14 @@
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 
-  function scheduleCallback(fn, delayMs, repeat, extraArgs) {
+  // frame 为真时（requestAnimationFrame）回调参数是触发时的 performance.now()；其余按注册时的附加参数调用。
+  function scheduleCallback(fn, delayMs, repeat, extraArgs, frame) {
     if (typeof fn !== 'function') return 0;
     const delay = mathMax(0, intrinsicNumber(delayMs) || 0);
     const id = native.scheduleTimer(delay, intrinsicBoolean(repeat));
-    mapSet(timerCallbacks, id, { __proto__: null, fn, repeat: intrinsicBoolean(repeat), args: extraArgs });
+    mapSet(timerCallbacks, id, {
+      __proto__: null, fn, repeat: intrinsicBoolean(repeat), args: extraArgs, frame: frame === true,
+    });
     return id;
   }
 
@@ -1707,12 +1716,40 @@
     mapDelete(timerCallbacks, intrinsicNumber(id));
     native.cancelTimer(intrinsicNumber(id));
   };
+  // 与浏览器一致：requestAnimationFrame / requestIdleCallback 的回调必须是函数，否则抛 TypeError
+  // （setTimeout / setInterval 才接受字符串代码；这里对它们不排队、返回 0，见 scheduleCallback）。
+  function requireCallback(fn, method) {
+    if (typeof fn !== 'function') {
+      throw new intrinsicTypeError(
+        "Failed to execute '" + method + "' on 'Window': parameter 1 is not of type 'Function'.",
+      );
+    }
+  }
   global.requestAnimationFrame = function (fn) {
-    return scheduleCallback(fn, 16, false, []);
+    requireCallback(fn, 'requestAnimationFrame');
+    return scheduleCallback(fn, 16, false, [], true);
   };
   global.cancelAnimationFrame = function (id) {
     mapDelete(timerCallbacks, intrinsicNumber(id));
     native.cancelTimer(intrinsicNumber(id));
+  };
+  // 空闲回调：虚拟时钟上没有「忙」的概念，按 0 ms 定时器排队（排在同一时刻已注册的定时器之后）；
+  // 截止对象的 timeRemaining() 恒为规范上限 50 ms，didTimeout 恒为 false。
+  global.requestIdleCallback = function (fn) {
+    requireCallback(fn, 'requestIdleCallback');
+    const deadline = { didTimeout: false, timeRemaining: () => 50 };
+    return scheduleCallback(fn, 0, false, [deadline]);
+  };
+  global.cancelIdleCallback = function (id) {
+    mapDelete(timerCallbacks, intrinsicNumber(id));
+    native.cancelTimer(intrinsicNumber(id));
+  };
+  // 只暴露确定性的部分：now() 取虚拟时钟，timeOrigin 为虚拟起点。
+  global.performance = {
+    now() {
+      return perfNow();
+    },
+    timeOrigin: virtualEpoch,
   };
 
   // ---------- 调用栈不暴露垫片函数 ----------
@@ -2379,6 +2416,11 @@
       readyStateValue = 'complete';
       reflectApply(originalDispatch, windowEvents, [new Event('load', { bubbles: false })]);
     },
+    // 动态外链脚本执行后在元素上派发 load（取到源码）/ error（取不到），不冒泡。
+    dispatchScriptEvent(id, loaded) {
+      const ev = new Event(loaded ? 'load' : 'error', { bubbles: false });
+      reflectApply(originalDispatch, wrapNode(id), [ev]);
+    },
     dispatchClick(id) {
       const target = wrapNode(id);
       const ev = new Event('click', { bubbles: true, cancelable: true });
@@ -2396,11 +2438,12 @@
       emit(target, 'input', true);
       emit(target, 'change', true);
     },
-    invokeTimer(id, nowMs) {
+    invokeTimer(id) {
       const entry = mapGet(timerCallbacks, id);
       if (!entry) return;
       if (!entry.repeat) mapDelete(timerCallbacks, id);
-      const args = entry.args.length > 0 ? entry.args : [nowMs];
+      // 与浏览器一致：setTimeout / setInterval 只收注册时的附加参数，requestAnimationFrame 收时间戳。
+      const args = entry.frame ? [perfNow()] : entry.args;
       try {
         reflectApply(entry.fn, global, args);
       } catch (err) {

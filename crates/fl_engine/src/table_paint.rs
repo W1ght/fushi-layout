@@ -222,7 +222,7 @@ impl LayoutContext<'_> {
         let mut grid = Edges::default();
         for (order, (id, l, r, t, b)) in cells.into_iter().enumerate() {
             let s = self.style(id);
-            let colors = s.border_colors();
+            let colors = s.border_flat_colors();
             let edge = |i: usize| Edge {
                 width: s.border_width[i],
                 order,

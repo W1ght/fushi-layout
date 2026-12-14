@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframes,dict-mdx/box-decoration">
+<title>MDX entry restyling the default frame border</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+iframe { width: 120px; height: 36px; margin: 2px; vertical-align: top; }
+.none { border: 0; }
+.solid { border: 1px solid #1d4e89; }
+.tinted { border-color: #c1121f; }
+.thick { border-width: 5px; }
+.outset { border: 4px outset #2a6f62; }
+.pad { border: 0; padding: 6px; background: #f3e9d2; }
+</style>
+</head>
+<body>
+<iframe title="ua inset"></iframe><iframe class="none" title="no border"></iframe><iframe class="solid" title="solid"></iframe>
+<iframe class="tinted" title="tinted inset"></iframe><iframe class="thick" title="thick inset"></iframe><iframe class="outset" title="outset"></iframe>
+<iframe class="pad" title="padded"></iframe>
+</body>
+</html>

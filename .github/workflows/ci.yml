@@ -61,6 +61,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine -- --include-ignored
 
+  # WebKit 参考端：编译 WKWebView 宿主，跑虚拟时钟真浏览器测试的 WebKit 部分。
+  # runner 的系统 WebKit 与维护者的 Mac 版本不同，结论以真机为准；这里守住宿主能编译、守卫与时钟在 WebKit 上成立。
+  webkit-host:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+      - name: 编译 WKWebView 宿主
+        run: swiftc -O conformance/reference/wkwebview_host.swift -o "$RUNNER_TEMP/wkhost"
+      - name: 参考端虚拟时钟真浏览器测试（WebKit）
+        # WKWebView 不能模拟 DPR：按 runner 屏幕的倍率提取。
+        run: |
+          dpr="$(echo 'import AppKit; print(Int(NSScreen.main?.backingScaleFactor ?? 1))' | swift -)"
+          FL_WK_DPR="$dpr" FL_WK_HOST="$RUNNER_TEMP/wkhost" node --test conformance/reference/script_clock.browser.test.mjs
+
   # 跨平台确定性：同一输入、同一选项在各平台、各架构、32 / 64 位构建上的 L1 转储、显示列表、fl-display/1 帧与
   # CPU 绘制的 PNG 必须逐字节相同（docs/conformance.md「跨平台确定性」）。每一路都是必需检查（见 PR 说明）。
   # macos-latest 与 ubuntu-24.04-arm 是 arm64（FMA 硬件、Apple libm / aarch64 glibc）；i686 覆盖 32 位
@@ -382,7 +404,8 @@ jobs:
           node --check conformance/reference/matrix_inject.mjs
           node --check conformance/reference/common.mjs
           node --check conformance/reference/steps.mjs
-          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs
+          node --check conformance/reference/script_clock.mjs
+          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/script_clock.test.mjs
           node --test conformance/reference/batch.test.mjs
           for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/fushi/classify.test.mjs
@@ -446,6 +469,16 @@ jobs:
       - run: node conformance/fonts/fetch_fonts.mjs
       - name: 字体覆盖与宿主快照测试
         run: node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
+      # 用到词典语料（锁定字体），放在取字体之后。
+      - name: 参考端虚拟时钟真浏览器测试（确定性、动画静止状态、子框架共用时钟、脚本链上限、外网与导航守卫）
+        run: node --test conformance/reference/script_clock.browser.test.mjs
+      - name: 带脚本词典用例重复并发提取逐字节一致（虚拟时钟确定性）
+        run: >-
+          node conformance/reference/extract.stress.mjs --chrome "$CHROME" --rounds 8 --concurrency 4
+          --writing-mode vertical-rl --theme dark
+          conformance/corpus/dict/mdx/jquery-entry.html conformance/corpus/dict/mdx/styled-entry.html
+          conformance/corpus/dict/mdx/script-clock-timers.html conformance/corpus/dict/mdx/script-clock-time-model.html
+          conformance/corpus/dict/mdx/script-clock-cap.html conformance/corpus/dict/mdx/script-clock-order.html
       - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
         # #41：基线提取单并发，独立的 extract.browser.test.mjs 仍验证并发窗口。
         run: node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 conformance/corpus

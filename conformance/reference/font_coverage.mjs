@@ -1,7 +1,7 @@
-// 字体回退守卫（静态模型），供拿不到「实际用了哪些平台字体」的参考端使用（WebKit / Playwright）。
+// 字体回退守卫（静态模型），供拿不到「实际用了哪些平台字体」的参考端使用（WebKit：WKWebView 宿主）。
 //
 // Chromium 参考端用 CSS.getPlatformFontsForNode 直接问排版引擎每个节点实际用了哪些字体，是精确的。
-// WebKit 经 Playwright 没有等价接口，这里按 CSS 字体匹配规则做一个保守的静态判定：
+// WKWebView 没有等价接口，这里按 CSS 字体匹配规则做一个保守的静态判定：
 // 1. 锁定字体 = fonts.json 登记且通过哈希校验的各样式表中的 @font-face（族名 → 文件 → cmap 覆盖 + unicode-range）；
 // 2. 页面里每段会被渲染的文字（文本节点、::before / ::after 的 content、::marker、着重号、省略号、
 //    自动断字连字符、表单控件的值与占位符）连同它的计算后 font-family 列表一起取出；
