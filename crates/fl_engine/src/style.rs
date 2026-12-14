@@ -321,11 +321,19 @@ pub enum JustifyContent {
     SpaceEvenly,
 }
 
-/// CSS Flexbox `align-items` / `align-self`（`Auto` 只用于 `align-self`）。
-/// `FlexStart / FlexEnd` 随 `wrap-reverse` 互换，`Start / End` 不随之互换。
+/// 项目自身对齐 `align-items / align-self / justify-items / justify-self` 的计算值
+/// （CSS Box Alignment 3 §6），弹性与网格共用同一个枚举与同一份解析（`flex_style::parse_self_alignment`）。
+///
+/// - `Auto` 只用于 `*-self`，取容器的 `*-items`；
+/// - `Normal`：弹性布局按 `stretch`（Blink `FlexLayoutAlgorithm::ResolvedAlignSelf`）；网格按各轴的自动
+///   尺寸行为，非替换元素隐式拉伸、替换元素按 start（Blink `AxisEdgeFromItemPosition`，见
+///   `aspect_ratio::AutoSize`）；
+/// - `FlexStart / FlexEnd` 在弹性布局随 `wrap-reverse` 互换，在网格等同 `Start / End`；
+/// - `Left / Right` 只出现在 `justify-*`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlignItems {
     Auto,
+    Normal,
     Baseline,
     LastBaseline,
     Start,
@@ -334,6 +342,27 @@ pub enum AlignItems {
     FlexStart,
     FlexEnd,
     Center,
+    Left,
+    Right,
+}
+
+impl AlignItems {
+    /// `*-self: auto` 取容器的 `*-items`。
+    pub(crate) fn or_items(self, items: AlignItems) -> AlignItems {
+        if self == AlignItems::Auto {
+            items
+        } else {
+            self
+        }
+    }
+
+    /// 弹性项目在交叉轴上是否按 stretch 对齐（`normal` 在弹性布局里就是 stretch）。
+    pub(crate) fn flex_stretches(self) -> bool {
+        matches!(
+            self,
+            AlignItems::Stretch | AlignItems::Normal | AlignItems::Auto
+        )
+    }
 }
 
 /// 矩阵基准字号 / 行高注入方式：必须与生成参考答案的提取器一致。
@@ -814,7 +843,7 @@ impl ComputedStyle {
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
             justify_content: JustifyContent::FlexStart,
-            align_items: AlignItems::Stretch,
+            align_items: AlignItems::Normal,
             align_self: AlignItems::Auto,
             flex_grow: 0.0,
             flex_shrink: 1.0,
@@ -965,7 +994,7 @@ impl ComputedStyle {
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
             justify_content: JustifyContent::FlexStart,
-            align_items: AlignItems::Stretch,
+            align_items: AlignItems::Normal,
             align_self: AlignItems::Auto,
             flex_grow: 0.0,
             flex_shrink: 1.0,
@@ -2198,7 +2227,7 @@ fn apply_declaration(
         || grid_style::apply(style, parent, key, val, ctx)
         || columns::apply(style, parent, key, val, ctx)
         || hyphenate_style::apply(style, parent, key, val)
-        || flex_style::apply(style, key, val, ctx)
+        || flex_style::apply(style, parent, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
         || svg_style::apply(style, parent, key, val, ctx)

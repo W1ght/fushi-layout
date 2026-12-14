@@ -10,8 +10,9 @@
 //!
 //! 百分比轨道保留到包含块尺寸已知时再解析；em 等相对单位在计算期按 `LengthContext` 解析。
 use super::{
-    apply_flex_declaration, columns, eval_length_px, parse_length_percentage, split_top_level,
-    ComputedStyle, LengthContext, LengthPercentage,
+    apply_flex_declaration, columns, eval_length_px, flex_style::parse_self_alignment,
+    parse_length_percentage, split_top_level, AlignItems, ComputedStyle, LengthContext,
+    LengthPercentage,
 };
 
 /// 单个轨道尺寸函数的「宽度」部分。
@@ -225,22 +226,6 @@ pub(crate) struct Placement {
     pub column_end: Line,
 }
 
-/// `justify-self / align-self / *-items` 的网格语义（CSS Box Alignment 3 §6）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SelfAlign {
-    #[default]
-    Auto,
-    Normal,
-    Stretch,
-    Start,
-    End,
-    Center,
-    Baseline,
-    LastBaseline,
-    Left,
-    Right,
-}
-
 /// `justify-content / align-content` 的网格语义（CSS Box Alignment 3 §5）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ContentAlign {
@@ -270,10 +255,10 @@ pub(crate) struct Grid {
     pub flow_column: bool,
     pub dense: bool,
     pub placement: Placement,
-    pub justify_items: SelfAlign,
-    pub justify_self: SelfAlign,
-    pub align_items: SelfAlign,
-    pub align_self: SelfAlign,
+    /// `justify-items / justify-self`；块轴的 `align-items / align-self` 与弹性布局共用
+    /// [`ComputedStyle::align_items`] / [`ComputedStyle::align_self`]。
+    pub justify_items: AlignItems,
+    pub justify_self: AlignItems,
     pub justify_content: ContentAlign,
     pub align_content: ContentAlign,
     /// 行 / 列间距的原始值；百分比要按网格容器内容盒解析，`None` 表示 `normal`。
@@ -293,10 +278,8 @@ impl Default for Grid {
             flow_column: false,
             dense: false,
             placement: Placement::default(),
-            justify_items: SelfAlign::Normal,
-            justify_self: SelfAlign::Auto,
-            align_items: SelfAlign::Normal,
-            align_self: SelfAlign::Auto,
+            justify_items: AlignItems::Normal,
+            justify_self: AlignItems::Auto,
             justify_content: ContentAlign::Normal,
             align_content: ContentAlign::Normal,
             row_gap: None,
@@ -922,22 +905,12 @@ fn strip_overflow(value: &str) -> String {
     lower
 }
 
-fn parse_self(value: &str) -> Option<SelfAlign> {
-    Some(match strip_overflow(value).as_str() {
-        "auto" => SelfAlign::Auto,
-        "normal" => SelfAlign::Normal,
-        "stretch" => SelfAlign::Stretch,
-        "start" | "flex-start" | "self-start" => SelfAlign::Start,
-        "end" | "flex-end" | "self-end" => SelfAlign::End,
-        "center" => SelfAlign::Center,
-        "baseline" | "first baseline" => SelfAlign::Baseline,
-        "last baseline" => SelfAlign::LastBaseline,
-        "left" => SelfAlign::Left,
-        "right" => SelfAlign::Right,
-        // `legacy` 只影响继承；对网格项目等同 normal。
-        v if v.starts_with("legacy") => SelfAlign::Normal,
-        _ => return None,
-    })
+/// `justify-*` 的取值：共用 [`parse_self_alignment`]；`legacy` 只影响继承，对网格项目等同 normal。
+fn parse_self(value: &str) -> Option<AlignItems> {
+    if strip_overflow(value).starts_with("legacy") {
+        return Some(AlignItems::Normal);
+    }
+    parse_self_alignment(value).map(|(a, _)| a)
 }
 
 fn parse_content(value: &str) -> Option<ContentAlign> {
@@ -1262,30 +1235,11 @@ pub(super) fn apply(
             };
             match parsed {
                 // `justify-items: auto` 不合法。
-                Some(SelfAlign::Auto) if key == "justify-items" => {}
+                Some(AlignItems::Auto) if key == "justify-items" => {}
                 Some(a) if key == "justify-items" => g.justify_items = a,
                 Some(a) => g.justify_self = a,
                 None => {}
             }
-        }
-        "align-items" | "align-self" => {
-            let parsed = if keyword {
-                Some(if key == "align-items" {
-                    src.align_items
-                } else {
-                    src.align_self
-                })
-            } else {
-                parse_self(value)
-            };
-            match parsed {
-                Some(SelfAlign::Auto) if key == "align-items" => {}
-                Some(a) if key == "align-items" => g.align_items = a,
-                Some(a) => g.align_self = a,
-                None => {}
-            }
-            // flex 仍需写入自己的 align-items / align-self。
-            return false;
         }
         "justify-content" | "align-content" => {
             let parsed = if keyword {
@@ -1312,17 +1266,16 @@ pub(super) fn apply(
                 return true;
             };
             match key {
+                // 交叉 / 块轴分量（`align-*`）由 flex_style 写入 `ComputedStyle`，这里只取行内轴分量。
                 "place-items" => {
                     if let (Some(x), Some(y)) = (parse_self(&a), parse_self(&b)) {
-                        if x != SelfAlign::Auto && y != SelfAlign::Auto {
-                            g.align_items = x;
+                        if x != AlignItems::Auto && y != AlignItems::Auto {
                             g.justify_items = y;
                         }
                     }
                 }
                 "place-self" => {
-                    if let (Some(x), Some(y)) = (parse_self(&a), parse_self(&b)) {
-                        g.align_self = x;
+                    if let (Some(_), Some(y)) = (parse_self(&a), parse_self(&b)) {
                         g.justify_self = y;
                     }
                 }

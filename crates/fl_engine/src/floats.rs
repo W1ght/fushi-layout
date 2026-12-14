@@ -1,7 +1,7 @@
 //! CSS 2.1 §9.5、§10.3.5：横排块容器里的浮动排除区域。
 //! 坐标均相对内容区；每个独立格式化上下文单独维护，不参与普通流外边距折叠。
 
-use super::{LayoutContext, NodeId};
+use super::{InlineSpace, LayoutContext, NodeId};
 use crate::style::FloatSide;
 
 struct Exclusion {
@@ -56,7 +56,7 @@ impl LayoutContext<'_> {
         let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
         let natural = match self.resolve_length_raw(s.width, Some(width)) {
             Some(v) => Self::to_content_size(v, hp, s.box_sizing),
-            None => match self.aspect_auto_width(id, &s, width, width, false, None) {
+            None => match self.aspect_auto_width(id, &s, InlineSpace::fit_content(width)) {
                 Some(w) => w,
                 None => {
                     let (min, max) = self.intrinsic_widths(id);

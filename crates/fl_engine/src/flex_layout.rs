@@ -565,9 +565,12 @@ impl LayoutContext<'_> {
             AlignItems::FlexEnd if wrap_reverse => CrossAlign::Start,
             AlignItems::FlexEnd | AlignItems::End => CrossAlign::End,
             AlignItems::Center => CrossAlign::Center,
-            AlignItems::Stretch | AlignItems::Auto => CrossAlign::Stretch,
+            // `normal` 在弹性布局里就是 stretch。
+            AlignItems::Stretch | AlignItems::Normal | AlignItems::Auto => CrossAlign::Stretch,
             AlignItems::Baseline => CrossAlign::Baseline { last: false },
             AlignItems::LastBaseline => CrossAlign::Baseline { last: true },
+            // `left / right` 不是 `align-*` 的合法值，解析时已拒绝。
+            AlignItems::Left | AlignItems::Right => CrossAlign::Start,
         };
         (kind, safe)
     }
@@ -934,10 +937,7 @@ impl LayoutContext<'_> {
                         None => match self.aspect_auto_width(
                             c,
                             &s,
-                            inner_cross,
-                            inner_cross,
-                            false,
-                            None,
+                            InlineSpace::fit_content(inner_cross),
                         ) {
                             Some(w) => w,
                             None => {
@@ -993,7 +993,13 @@ impl LayoutContext<'_> {
                             if s.overflow_scroll_or_clip {
                                 0.0
                             } else {
-                                specified.map_or(natural, |h| h.min(natural)).min(max_h)
+                                // 内容尺寸建议：比例盒取比例换算高度与内容高度的较大者。
+                                let suggestion = self.aspect_flex_column_content_suggestion(
+                                    c, &s, content_w, natural,
+                                );
+                                specified
+                                    .map_or(suggestion, |h| h.min(suggestion))
+                                    .min(max_h)
                             }
                         }
                         other => self
@@ -1301,7 +1307,9 @@ impl LayoutContext<'_> {
         let cross_edge = match align {
             AlignItems::FlexStart if wrap_reverse => Edge::End,
             AlignItems::FlexEnd if wrap_reverse => Edge::Start,
-            AlignItems::Stretch | AlignItems::Auto if wrap_reverse => Edge::End,
+            AlignItems::Stretch | AlignItems::Normal | AlignItems::Auto if wrap_reverse => {
+                Edge::End
+            }
             AlignItems::FlexEnd | AlignItems::End | AlignItems::LastBaseline => Edge::End,
             AlignItems::Center => Edge::Center,
             _ => Edge::Start,

@@ -52,10 +52,14 @@ impl Offset {
 }
 
 /// `aspect-ratio`：初始值 `auto`。
+///
+/// `ratio` 按 Blink `StyleAspectRatio::ratio_`（`gfx::SizeF`）存分子与分母两个 float：
+/// `16 / 9` 存 `[16, 9]`，单个 `<number>` 存 `[n, 1]`；布局表示在 `aspect_ratio::layout_ratio`
+/// 里由它换成 LayoutUnit。任一分量为 0 的退化比例对布局等同 auto（Blink `GetType()`），这里直接存 `None`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AspectRatio {
     pub auto: bool,
-    pub ratio: Option<f64>,
+    pub ratio: Option<[f32; 2]>,
 }
 
 impl Default for AspectRatio {
@@ -731,7 +735,10 @@ fn parse_aspect_ratio(v: &str) -> Option<AspectRatio> {
     if a < 0. || b < 0. {
         return None;
     }
-    let ratio = (a > 0. && b > 0.).then(|| a / b);
+    // `CSSPrimitiveValue::GetFloatValue`：double 饱和转换为 float。
+    let float = |v: f64| v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+    let (a, b) = (float(a), float(b));
+    let ratio = (a > 0. && b > 0.).then_some([a, b]);
     Some(AspectRatio { auto, ratio })
 }
 
@@ -803,10 +810,10 @@ mod tests {
 
     #[test]
     fn aspect_ratio_values() {
-        assert_eq!(parse_aspect_ratio("16 / 9").unwrap().ratio, Some(16. / 9.));
+        assert_eq!(parse_aspect_ratio("16 / 9").unwrap().ratio, Some([16., 9.]));
         let a = parse_aspect_ratio("auto 2").unwrap();
         assert!(a.auto);
-        assert_eq!(a.ratio, Some(2.));
+        assert_eq!(a.ratio, Some([2., 1.]));
         assert_eq!(parse_aspect_ratio("0 / 1").unwrap().ratio, None);
         assert!(parse_aspect_ratio("-1").is_none());
     }

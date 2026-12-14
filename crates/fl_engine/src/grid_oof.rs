@@ -13,8 +13,9 @@
 //! 约束、竖排 rl 的右对齐平移）还没定，脱流定位在所有祖先排完之后再换算成绝对坐标。
 use super::super::{Display, Rect};
 use super::place::{self, AxisLines};
-use super::{floor_layout_unit, ComputedStyle, LayoutContext, NodeId, SelfAlign};
+use super::{floor_layout_unit, ComputedStyle, LayoutContext, NodeId};
 use crate::style::grid_style::Line;
+use crate::style::AlignItems;
 
 /// 区域的一条物理边：到网格容器内边距盒左 / 上边（`Near`）或右 / 下边（`Far`）的距离。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,12 +144,12 @@ impl OofAxis<'_> {
     }
 
     /// 自身对齐换成物理方向：`left / right` 只在物理水平轴上有意义，其余按 start。
-    fn align(&self, a: SelfAlign) -> StaticAlign {
+    fn align(&self, a: AlignItems) -> StaticAlign {
         let logical_end = match a {
-            SelfAlign::Center => return StaticAlign::Center,
-            SelfAlign::Left if self.horizontal => return StaticAlign::Near,
-            SelfAlign::Right if self.horizontal => return StaticAlign::Far,
-            SelfAlign::End | SelfAlign::LastBaseline => true,
+            AlignItems::Center => return StaticAlign::Center,
+            AlignItems::Left if self.horizontal => return StaticAlign::Near,
+            AlignItems::Right if self.horizontal => return StaticAlign::Far,
+            AlignItems::End | AlignItems::FlexEnd | AlignItems::LastBaseline => true,
             _ => false,
         };
         if logical_end != self.reversed {
@@ -189,12 +190,12 @@ impl LayoutContext<'_> {
             let p = &cs.grid.placement;
             let col = columns.edges(&p.column_start, &p.column_end);
             let row = rows.edges(&p.row_start, &p.row_end);
-            let or_items = |own: SelfAlign, items: SelfAlign| match own {
-                SelfAlign::Auto => items,
+            let or_items = |own: AlignItems, items: AlignItems| match own {
+                AlignItems::Auto => items,
                 other => other,
             };
             let col_align = columns.align(or_items(cs.grid.justify_self, style.grid.justify_items));
-            let row_align = rows.align(or_items(cs.grid.align_self, style.grid.align_items));
+            let row_align = rows.align(or_items(cs.align_self, style.align_items));
             let mut edges = [None; 4];
             let mut align = [StaticAlign::Near; 2];
             for (horizontal, (lo, hi), a) in [
