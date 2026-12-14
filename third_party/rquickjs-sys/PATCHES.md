@@ -13,7 +13,7 @@
 - 构建：与上游相同，用 `cc` 编译 C 源码、使用 `src/bindings/` 下的预生成绑定，不需要 bindgen / libclang。补丁不改 `quickjs.h`、不改任何结构体布局，预生成绑定继续有效。P9 另加了编译选项（禁止浮点收缩、32 位 x86 用 SSE2）。
 - 补丁里的 C 注释用英文，并以 `fushi-layout patch (PATCHES.md Pn)` 开头，便于 `grep` 定位和整理成上游（quickjs-ng）补丁。C 源码保持 ASCII 注释还有一个原因：MSVC 在中文系统代码页（936）下按 GBK 读无 BOM 的源文件（警告 C4819），非 ASCII 注释有被误解码的风险。`build.rs` 与 `src/*.rs` 的补丁注释用中文。
 
-升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8，`math_functions_use_deterministic_libm` 覆盖 P10，`json_parse_numbers_are_platform_independent` 覆盖 P11，`nan_payload_survives_float64array_roundtrip`（在 `--target i686-pc-windows-msvc` 下跑才有区分力）覆盖 P12；P9 与 B1 没有运行时可观察的单独用例，靠 `--target i686-pc-windows-msvc` 跑同一套测试与跨平台确定性检查覆盖；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
+升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8，`math_functions_use_deterministic_libm` 覆盖 P10，`json_parse_numbers_are_platform_independent` 覆盖 P11，`nan_payload_survives_float64array_roundtrip`（在 `--target i686-pc-windows-msvc` 下跑才有区分力）覆盖 P12，`p13_recursion_depth_is_deterministic` / `p13_unchecked_native_recursion_is_bounded` 覆盖 P13，`p14_gc_timing_is_deterministic` / `p14_memory_limit_trip_point_is_deterministic` 覆盖 P14（P12–P14 的断言值要在 64 位与 `--target i686-pc-windows-msvc` 下都成立）；P9 与 B1 没有运行时可观察的单独用例，靠 `--target i686-pc-windows-msvc` 跑同一套测试与跨平台确定性检查覆盖；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
 
 ## 与原包差异的校验
 
@@ -25,8 +25,8 @@
 | `LICENSE` | 新增（rquickjs 仓库的 MIT 许可证） |
 | `build.rs` | P0、P9 |
 | `quickjs/cutils.c`、`quickjs/cutils.h` | P7、P8 |
-| `quickjs/libregexp.c`、`quickjs/libregexp.h` | P7、P8 |
-| `quickjs/quickjs.c` | P1–P12 |
+| `quickjs/libregexp.c`、`quickjs/libregexp.h` | P7、P8、P13、P14 |
+| `quickjs/quickjs.c` | P1–P14 |
 | `quickjs/quickjs.h` | P12 |
 | `src/bindings/aarch64-linux-android.rs`、`src/bindings/x86_64-linux-android.rs`、`src/bindings/i686-linux-android.rs`、`src/bindings/armv7-linux-androideabi.rs` | B1（新增） |
 | `src/bindings/i686-pc-windows-msvc.rs`、`src/bindings/i686-unknown-linux-gnu.rs` | B1（新增 / P12 重新生成） |
@@ -385,14 +385,56 @@
 
 `third_party/check_vendor.mjs` 的平台条件扫描查出两处按平台改变可观察行为的代码：
 
-- **32 位 NaN-boxing**（`quickjs.h`：`#if INTPTR_MAX < INT64_MAX` 时 `JS_NAN_BOXING 1`）：32 位目标把 JSValue 压成 64 位整数，所有存进 JSValue 的 NaN 都被规范化成同一个位模式；64 位目标用结构体表示，保留 NaN 的载荷。于是从 `Float64Array` 读出一个带载荷的 NaN 再写回，i686 / armv7 与 x86_64 / aarch64 写出的字节不同（实测：补丁前 `--target i686-pc-windows-msvc` 下 `nan_payload_survives_float64array_roundtrip` 得到 `0,0,0,0,0,0,248,127`，64 位为 `1,0,0,0,0,0,248,127`）。修改：`JS_NAN_BOXING` 恒为 0，所有指针宽度都用上游 64 位的结构体表示（`{ JSValueUnion u; int64_t tag; }`，C 代码本来就对两种表示都适用）；`src/lib.rs` 统一使用 `inlines/ptr_64.rs`（结构体版的内联辅助函数，不依赖指针宽度），删除 `inlines/ptr_32_nan_boxing.rs`。保留载荷与 64 位构建、也与参考端 V8 在这一用法上的行为一致。
-- **`MALLOC_OVERHEAD`**（`quickjs.c`：Apple 上 0，其余 8）：每次分配都按它计入 `malloc_size`，它决定内存上限何时抛错、自动 GC 何时触发；fl_script 启用了 `WeakRef` / `FinalizationRegistry`，GC 时机可被脚本观察。修改：恒为 8。
+- **32 位 NaN-boxing**（`quickjs.h`：`#if INTPTR_MAX < INT64_MAX` 时 `JS_NAN_BOXING 1`）：32 位目标把 JSValue 压成 64 位整数，所有存进 JSValue 的 NaN 都被规范化成同一个位模式；64 位目标用结构体表示，保留 NaN 的载荷。于是从 `Float64Array` 读出一个带载荷的 NaN 再写回，i686 / armv7 与 x86_64 / aarch64 写出的字节不同（实测：补丁前 `--target i686-pc-windows-msvc` 下 `nan_payload_survives_float64array_roundtrip` 得到 `0,0,0,0,0,0,248,127`，64 位为 `1,0,0,0,0,0,248,127`）。修改：`JS_NAN_BOXING` 恒为 0（构建时从外部定义这个宏会被 `#error` 拒绝，不会悄悄退回 NaN-boxing 布局），所有指针宽度都用上游 64 位的结构体表示（`{ JSValueUnion u; int64_t tag; }`，C 代码本来就对两种表示都适用）；`src/lib.rs` 统一使用 `inlines/ptr_64.rs`（结构体版的内联辅助函数，不依赖指针宽度），删除 `inlines/ptr_32_nan_boxing.rs`。保留载荷与 64 位构建、也与参考端 V8 在这一用法上的行为一致。
+- **`MALLOC_OVERHEAD`**（`quickjs.c`：Apple 上 0，其余 8）：每次分配都按它计入 `malloc_size`，它决定内存上限何时抛错、自动 GC 何时触发；fl_script 启用了 `WeakRef` / `FinalizationRegistry`，GC 时机可被脚本观察。修改：恒为 8。这只去掉了按平台选常量的分支，**并没有让计费跨平台一致**：`malloc_size` 累加的仍是每次分配的真实大小，而结构体大小随指针宽度、int64 对齐与 MSVC 位域布局变化（`JSString` 在 x86_64 为 40 字节、i686 为 28 字节，`JSObject` 在 x86_64 MSVC 实测 80、i686 MSVC 实测 48，GCC / Clang 的 LP64 按布局规则为 72），GC 时机与内存上限的触发点仍随目标不同，由 P14 处理。
 
 绑定随之更新（B1 的生成方法，bindgen 0.72.1、libclang 22.1.6）：
 
 - 32 位：`i686-pc-windows-msvc`、`i686-linux-android`、`armv7-linux-androideabi` 用修改后的头文件重新生成，`JSValue` 从 `u64` 变为结构体（i686 Linux / Android 16 字节、对齐 4；MSVC 与 armv7 对齐 8）。`i686-unknown-linux-gnu.rs` 在 Windows 上无法直接生成（缺 32 位 glibc 头文件），由新的 `i686-linux-android.rs` 把顶层匿名枚举编号整体加 2 得到：同一变换作用于补丁前的 `i686-linux-android.rs`，结果与上游发布包的 `i686-unknown-linux-gnu.rs` 逐字节相同（两者只差 glibc 头文件在 `quickjs.h` 之前多出的两个匿名枚举）。CI 的 linux-i686 一路编译并运行全部 `fl_script` 数学测试与确定性转储，布局断言（`size_of` / `offset_of!`）在编译期核对。
 - 64 位：重新生成 `x86_64-pc-windows-msvc`、`x86_64-linux-android`，与旧文件相比只多出一行 `pub const JS_NAN_BOXING: u32 = 0;`（头文件现在无条件定义这个宏）；其余 64 位目标的文件按同样结果补上这一行。
 - `wasm32-wasip1` / `wasm32-wasip2`：上游文件是 NaN-boxing 版（`JS_NAN_BOXING = 1`），与修改后的头文件不再一致；本仓库不构建 wasm，删除这两个文件，在 wasm 上构建会在 `include!` 处直接报错，而不是带着不一致的布局编译通过。需要时用 wasi-sdk 按 B1 的方法重新生成。
+
+## P13 `quickjs/quickjs.c`、`quickjs/libregexp.c`、`quickjs/libregexp.h`：递归深度按确定性预算计
+
+**问题**：上游在每个递归入口比较栈指针与 `stack_top - stack_size`（`js_check_stack_overflow()`），抛 `RangeError: Maximum call stack size exceeded` 的层数取决于编译器产生的栈帧大小——随指针宽度、ABI、编译器、优化级别变化。修改前 fl_script（1 MiB）下同一脚本：JS 递归 x86_64 / i686 release 为 305 / 357 层、x86_64 debug 79 层；`JSON.parse` 嵌套 4027 / 11241；数组字面量嵌套 879 / 1749；`!` 链 9291 / 28962。脚本能捕获这个异常并据此改变输出。另外 `instanceof` 沿绑定函数链（目标原型上没有 `Symbol.hasInstance` 时）递归时上游没有任何栈检查。
+
+**修改**：`JSRuntime` 新增 `det_stack_size` / `det_stack_used`。每个会递归的入口在进入时按与平台无关的规范字节数计费、返回时退还（`js_det_stack_enter()` / `js_det_stack_pop()`；实现方式是把原函数改名为 `*_body`、同名包装函数负责计费，函数体与所有出口不动），累计将超过 `det_stack_size = stack_size / JS_DET_STACK_RATIO`（8）时抛同样的 `RangeError`（正则编译仍报 `SyntaxError: stack overflow`，与上游一致）。计费点与规范成本：
+
+| 入口 | 成本（字节） |
+|---|---|
+| `JS_CallInternal()`（所有 JS 调用、原生函数调用、生成器 / async 恢复） | 4096，字节码函数另加 16 ×（参数副本 + 局部变量 + 操作数栈槽位，与函数体内 `alloca_size` 同一公式；P12 后 `sizeof(JSValue)` 在所有目标上都是 16，有编译期检查） |
+| `js_call_bound_function()` | 1024 + 16 × 参数个数 |
+| `JS_CallConstructorInternal()` 的原生构造器分支、`JS_OrdinaryIsInstanceOf()` 的绑定函数分支 | 1024 |
+| 解析器 `js_parse_unary` / `js_parse_postfix_expr` / `js_parse_assign_expr2` / `js_parse_statement_or_decl` / `js_parse_destructuring_element` | 各 512（任何嵌套形式的每一层至少经过其中一个） |
+| `json_parse_value()` | 512 |
+| `js_json_to_str()`、`internalize_json_property()`（reviver） | 1024 |
+| libregexp `re_parse_disjunction()`（经新增的 `lre_det_stack_push()` / `lre_det_stack_pop()` 回调） | 512 |
+| Proxy 的 12 个内部方法（`js_proxy_get` 等） | 1024 |
+| `JS_FlattenIntoArray()` | 512 |
+
+原有的栈指针检查全部保留，作为兜底：只有某个构建每层的实际栈用量超过规范成本的 8 倍时才会先于确定性预算触发。成本按实测取值：在本机 x86_64 / i686 MSVC 的 release 与 debug 四种构建上，用临时插桩记录每次计费时「实际已用栈 / 已计费」的最大值，跑 33 种递归形态（JS 递归、括号 / 数组 / 对象 / 模板 / 箭头函数 / `if` / 块嵌套、`!` / `**` / `?:` / 赋值链、JSON.parse / stringify / reviver、嵌套数组转字符串、正则分组、Proxy get / 原型 / call / new 链、绑定函数 call / new / instanceof 链、`flat`、getter、`sort` 比较函数、`toString`、DOM 事件里递归派发）：x86_64 release 1.149、i686 release 0.954、x86_64 debug 3.592、i686 debug 1.839，都低于 8；33 种形态的触顶层数在四种构建上完全相同。
+
+**宿主**：`JS_SetMaxStackSize()` 的参数仍是原生栈上限（兜底），确定性预算是它的 1/8。fl_script 的 `max_stack_size` 从 1 MiB 改为 32 MiB（预算 4 MiB：JS 递归 1015 层，与修改前 Windows x86_64 的 305 层、Linux 上更深的层数相比取了中间偏宽的值，能覆盖 `max_dom_depth` 512 层的递归遍历），工作线程栈从 16 MiB 改为 48 MiB：实测最大比值 3.59 时触顶处实际用栈约 14.4 MiB，兜底在 32 MiB，再留 16 MiB 给 JS 之外的 Rust 栈帧（HTML 解析、rquickjs 桥）。线程栈只保留地址空间、按需提交。
+
+**仍未覆盖**：模块链接 / 求值（`js_inner_module_linking` 等）与字节码读写（`JS_ReadObjectRec` / `JS_WriteObjectRec`）只有栈指针检查——fl_script 不加载模块也不读写字节码，脚本走不到；`next_token()` / `json_next_token()` / `get_proxy_method()` / `async_func_resume()` 里的检查保留为兜底。上游既没有栈检查、本补丁也没有发现的其他原生递归，仍只受线程栈约束。兜底倍数 8 是按本机 MSVC 实测定的，GCC / Clang 的 `-O0` 构建没有在本机测过（CI 跑 release）。
+
+## P14 `quickjs/quickjs.c`、`quickjs/libregexp.c`：内存计费按规范大小
+
+**问题**：`malloc_size` 同时决定内存上限（`JS_SetMemoryLimit`，超限抛 out of memory）与自动 GC（`malloc_gc_threshold`，GC 时机经 `WeakRef` / `FinalizationRegistry` 可被脚本观察）。上游累加每次分配的真实 usable size，而请求大小随指针宽度、int64 对齐、MSVC 位域布局变化（见 P12 末尾）；同一脚本里一个只被 `WeakRef` 引用的环在 x86_64 / i686 上分别在第 1402 / 1785 次保留分配后被回收，64 MiB 下 `push({})` 分别到 462450 / 578465 个才触顶。另外 `JS_ConcatStrings()` 用「usable size − `sizeof(JSString)`」判断能否原地追加，`sizeof(JSString)` 在 32 / 64 位模 8 不同余，连分配序列都会分叉。
+
+**修改**：每次分配计入 `js_canon_size(u) = max(u, 128) + 8`（u 为 usable size，`JS_CANON_MIN_ALLOC` = 128），上限检查、`realloc` 差额与 `js_trigger_gc()` 都用同一函数，JSRuntime 自身按常量 512 计。小于 128 字节的定长结构体在任何目标上都按 128 计；可能超过 128 字节、且大小随目标变化的分配改为按规范大小申请（各目标中最大的 `sizeof`，即 x86_64 MSVC 的实测值；内存布局不变，只是尾部多申请几字节）：
+
+- 字符串头 `JS_CANON_STRING` = 40（`js_alloc_string_rt`、`__JS_NewAtom` 的复制、StringBuffer 的 widen / realloc / 收尾 realloc），`JS_ConcatStrings()` 的原地追加判断也用 40——条件只会更严，实际剩余空间不会更小；
+- 指针数组按每元素 8 字节：atom 数组、shape 哈希表、闭包 `var_refs`、正则 `capture` 数组；Map 哈希桶（`list_head`）按 16 字节；
+- `get_shape_size()` 用 `JS_CANON_SHAPE` = 72（`js_clone_shape()` 只拷贝实际使用的部分）；`JSContext` 560、`JSFunctionDef` 488、`JSClass` 数组 40 / 个、绑定函数头 40、`JSAsyncFunctionData` 176、`JSAsyncGeneratorData` 136、`Array.prototype.sort` 的 `ValueSlot` 32 / 个；
+- 函数字节码：各段偏移仍用真实大小，总申请量补到 `JSFunctionBytecode` 144 与 `JSVarDef` 20 / 个；编译期的标签、变量、参数数组经新的 `js_realloc_array_canon()` 按 24 / 20 / 20 字节一个申请（容量也按规范大小推算）；
+- libregexp 回溯状态栈按 64 位的状态大小（头 32 + 每个捕获 / 栈槽 8 字节）申请。
+
+所有规范常量在 `quickjs.c` 末尾（`JS_CANON_CHECK`）与 libregexp 里用负数组长度做编译期检查：任何目标上 `sizeof` 超过常量都会编译失败，所以规范大小不会小于真实大小，真实堆用量也不会超过上限。usable size 由分配器决定：fl_script 用 rquickjs 的 `RustAllocator`，usable size 是请求大小向上取 8 的倍数，因此计费总量只取决于请求序列；换用 usable size 随平台变化的分配器（例如系统 `malloc_usable_size`）会重新引入差异。
+
+**验证**：临时插桩在每次自动 GC 时打印 `malloc_size` 与分配次数，串行跑整套 fl_script 测试，72 个测试的 GC 序列在 x86_64 与 i686 上逐条相同（其余 6 个是墙钟 / 中断类测试与工作线程测试，迭代次数取决于机器速度）。修改后上面两个例子在两个目标上都是 498 / 225709（具体数值随 `dom_shim.js` 初始化时的分配量变化，两目标仍逐个相同；回归测试 `p14_*` 的期望值按当前 `dom_shim.js` 取）。语义变化：上限现在是规范字节，小对象按 136 字节计，64 MiB 下 `push({})` 约 22.6 万个（修改前 x86_64 约 46 万）；触顶时如果连错误对象都分配不出，QuickJS 照旧抛出 `null`。
+
+**仍未覆盖**：模块（`js_new_module_def` 等 11 处）与字节码读写（5 处）的分配没有规范化，fl_script 走不到；宿主经 `JS_EnqueueJob` 传 5 个以上参数、`JS_NewCFunctionData` 绑定 5 个以上数据时，这两处请求会超过 128 字节且随目标变化（引擎自身不会这样调用）。审计按 x86_64 / aarch64（LP64 与 Windows LLP64）、i686 Linux、i686 MSVC、armv7 的布局规则逐个调用点核对；本机实测只覆盖 x86_64 与 i686 MSVC，其余目标由编译期检查保证「规范大小 ≥ 真实大小」，计费相等依赖「请求的就是规范大小」这一点，与目标无关。
 
 ## B1 `src/bindings/`：新增 Android 与 32 位 Windows 的预生成绑定
 

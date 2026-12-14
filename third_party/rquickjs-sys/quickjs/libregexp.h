@@ -63,6 +63,10 @@ void lre_byte_swap(uint8_t *buf, size_t len, bool is_byte_swapped);
 
 /* must be provided by the user */
 bool lre_check_stack_overflow(void *opaque, size_t alloca_size);
+/* fushi-layout patch (PATCHES.md P13): charge / release one level of the deterministic
+   recursion budget; push returns true if it is exhausted */
+bool lre_det_stack_push(void *opaque);
+void lre_det_stack_pop(void *opaque);
 /* must be provided by the user, return non zero if time out */
 int lre_check_timeout(void *opaque);
 /* fushi-layout patch (PATCHES.md P7): must be provided by the user, called

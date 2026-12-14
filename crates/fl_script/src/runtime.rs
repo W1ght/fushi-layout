@@ -158,7 +158,12 @@ pub struct ScriptConfig {
     pub instruction_budget: u64,
     /// JS 堆上限（字节，`JS_SetMemoryLimit`）；超限抛 `InternalError: out of memory`。
     pub memory_limit: usize,
-    /// JS 栈上限（字节，`JS_SetMaxStackSize`）；超限抛 `RangeError`，须明显小于 `worker_stack_size`。
+    /// 原生栈兜底上限（字节，`JS_SetMaxStackSize`），须明显小于 `worker_stack_size`。
+    ///
+    /// 递归深度由确定性预算决定（`rquickjs-sys` PATCHES.md P13）：每层递归（JS 调用、解析器、
+    /// JSON、正则、Proxy 等）按与平台无关的规范字节数计费，累计超过本值的 1/8 时抛 `RangeError`，
+    /// 所以同一脚本在所有目标上于同一层抛错；按栈指针的检查只在某个构建的实际栈帧超过规范值
+    /// 8 倍时才会先触发，作为兜底。
     pub max_stack_size: usize,
     /// DOM 存活节点总数上限（含解析出的初始文档；脚本创建节点超限时抛 `QuotaExceededError`）。
     /// 被 `textContent` / `innerHTML` 替换掉、脚本已无法触及的节点会回收。
@@ -185,7 +190,7 @@ pub struct ScriptConfig {
     /// 宿主动作队列上限（每次用户点击最多产生 1 个宿主动作）。
     pub max_host_actions: usize,
     /// 工作线程栈大小（字节）。所有 DOM 遍历都是迭代的；JS 侧递归受 `max_stack_size` 约束，
-    /// 余量留给原生桥与 HTML 解析的 Rust 栈帧。
+    /// 余量留给原生桥与 HTML 解析的 Rust 栈帧。只是保留地址空间，按需提交。
     pub worker_stack_size: usize,
     /// 虚拟时钟单次结算最大推进毫秒数（用于 jQuery 动画等定时器收尾）。
     pub settle_max_ms: u64,
@@ -207,7 +212,7 @@ impl Default for ScriptConfig {
             call_time_limit: Duration::from_secs(2),
             instruction_budget: 200_000_000,
             memory_limit: 64 * 1024 * 1024,
-            max_stack_size: 1024 * 1024,
+            max_stack_size: 32 * 1024 * 1024,
             max_dom_nodes: 200_000,
             max_dom_depth: 512,
             max_dom_string_bytes: 32 * 1024 * 1024,
@@ -218,7 +223,7 @@ impl Default for ScriptConfig {
             max_host_action_bytes: 4096,
             max_script_bytes: 4 * 1024 * 1024,
             max_host_actions: 64,
-            worker_stack_size: 16 * 1024 * 1024,
+            worker_stack_size: 48 * 1024 * 1024,
             settle_max_ms: 2_000,
             settle_max_steps: 256,
             settle_max_scripts: 256,

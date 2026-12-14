@@ -83,10 +83,12 @@ typedef uint32_t JSAtom;
    payload, so e.g. reading a NaN out of a Float64Array and writing it back gives different
    bytes on i686 / armv7 than on x86_64 / aarch64. The struct representation (used upstream
    on 64-bit) works on every pointer width; the 32-bit pre-generated bindings are regenerated
-   for it (PATCHES.md B1). */
-#ifndef JS_NAN_BOXING
-#define JS_NAN_BOXING 0
+   for it (PATCHES.md B1). Overriding the macro from the build would silently bring back the
+   NaN-boxed layout and break the bindings, so it is rejected outright. */
+#ifdef JS_NAN_BOXING
+#error "fushi-layout patch (PATCHES.md P12): JS_NAN_BOXING must not be overridden"
 #endif
+#define JS_NAN_BOXING 0
 
 enum {
     /* all tags with a reference count are negative */

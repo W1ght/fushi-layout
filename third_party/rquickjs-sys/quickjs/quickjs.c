@@ -73,6 +73,29 @@
    and the point where the memory limit throws differed between macOS and other platforms. */
 #define MALLOC_OVERHEAD  8
 
+/* fushi-layout patch (PATCHES.md P14): canonical sizes, the largest sizeof() over all targets
+   (measured on x86_64 MSVC, whose bit-field layout makes several
+   structures larger than with GCC / Clang; ENABLE_DUMPS adds a list_head
+   to JSString when NDEBUG is not defined). Allocations whose size can
+   exceed JS_CANON_MIN_ALLOC request these sizes instead of sizeof() so that
+   the charged size is the same on every target; the checks at the end of
+   this file make sure they are never smaller than the real size. */
+#define JS_CANON_PTR                  8
+#define JS_CANON_LIST_HEAD            16
+#define JS_CANON_STRING               40
+#define JS_CANON_SHAPE                72
+#define JS_CANON_FUNCTION_BYTECODE    144
+#define JS_CANON_VARDEF               20
+#define JS_CANON_LABEL_SLOT           24
+#define JS_CANON_CONTEXT              560
+#define JS_CANON_FUNCTION_DEF         488
+#define JS_CANON_CLASS                40
+#define JS_CANON_BOUND_FUNCTION       40
+#define JS_CANON_ASYNC_FUNCTION_DATA  176
+#define JS_CANON_ASYNC_GENERATOR_DATA 136
+#define JS_CANON_VALUE_SLOT           32
+#define JS_CANON_RUNTIME              512
+
 #if defined(__NEWLIB__)
 #define NO_TM_GMTOFF
 #endif
@@ -293,6 +316,10 @@ struct JSRuntime {
     uintptr_t stack_size; /* in bytes, 0 if no limit */
     uintptr_t stack_top;
     uintptr_t stack_limit; /* lower stack limit */
+    /* fushi-layout patch (PATCHES.md P13): deterministic recursion budget in canonical bytes
+       (stack_size / JS_DET_STACK_RATIO, 0 if no limit) and its current use */
+    size_t det_stack_size;
+    size_t det_stack_used;
 
     JSValue current_exception;
     /* true if inside an out of memory error, to avoid recursing */
@@ -1566,6 +1593,39 @@ static size_t js_malloc_usable_size_unknown(const void *ptr)
     return 0;
 }
 
+/* fushi-layout patch (PATCHES.md P14): canonical memory accounting.
+   malloc_size drives both the memory limit and the automatic GC (whose
+   timing scripts observe through WeakRef / FinalizationRegistry). Upstream
+   it adds the real usable size of every allocation, which depends on the
+   pointer width and on the ABI (int64 alignment, MSVC bit-field layout), so
+   the same script ran out of memory, or saw a WeakRef cleared, after a
+   different number of steps on each target. Every allocation is now
+   charged
+       js_canon_size(u) = max(u, JS_CANON_MIN_ALLOC) + MALLOC_OVERHEAD
+   where u is its usable size. Allocations whose real size depends on the
+   target are either below JS_CANON_MIN_ALLOC on every target (fixed size
+   structures) or request a canonical size (the largest size over all
+   targets, see the JS_CANON_* constants and their checks at the end of
+   this file; the memory layout is unchanged, only the tail is unused), so
+   with an allocator whose usable size is a function of the requested size
+   (fl_script uses rquickjs' RustAllocator: rounded up to 8) the charged
+   total is the same on every target. js_canon_size(u) >= u + 8, so the
+   real heap stays below the limit. */
+#define JS_CANON_MIN_ALLOC 128
+
+static inline size_t js_canon_size(size_t usable)
+{
+    if (usable < JS_CANON_MIN_ALLOC)
+        usable = JS_CANON_MIN_ALLOC;
+    return usable + MALLOC_OVERHEAD;
+}
+
+/* charge of a request of 'size' bytes, before it is allocated */
+static inline size_t js_canon_request(size_t size)
+{
+    return js_canon_size((size + 7) & ~(size_t)7);
+}
+
 void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 {
     void *ptr;
@@ -1580,7 +1640,8 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
+    /* fushi-layout patch (PATCHES.md P14): canonical charge */
+    if (unlikely(s->malloc_size + js_canon_request(count * size) > s->malloc_limit - 1))
         return NULL;
 
     ptr = rt->mf.js_calloc(s->opaque, count, size);
@@ -1588,7 +1649,7 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
         return NULL;
 
     s->malloc_count++;
-    s->malloc_size += rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
+    s->malloc_size += js_canon_size(rt->mf.js_malloc_usable_size(ptr));
     return ptr;
 }
 
@@ -1602,7 +1663,8 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
 
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + size > s->malloc_limit - 1))
+    /* fushi-layout patch (PATCHES.md P14): canonical charge */
+    if (unlikely(s->malloc_size + js_canon_request(size) > s->malloc_limit - 1))
         return NULL;
 
     ptr = rt->mf.js_malloc(s->opaque, size);
@@ -1610,7 +1672,7 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
         return NULL;
 
     s->malloc_count++;
-    s->malloc_size += rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
+    s->malloc_size += js_canon_size(rt->mf.js_malloc_usable_size(ptr));
     return ptr;
 }
 
@@ -1623,7 +1685,8 @@ void js_free_rt(JSRuntime *rt, void *ptr)
 
     s = &rt->malloc_state;
     s->malloc_count--;
-    s->malloc_size -= rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
+    /* fushi-layout patch (PATCHES.md P14): canonical charge */
+    s->malloc_size -= js_canon_size(rt->mf.js_malloc_usable_size(ptr));
     rt->mf.js_free(s->opaque, ptr);
 }
 
@@ -1644,14 +1707,17 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
     old_size = rt->mf.js_malloc_usable_size(ptr);
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (s->malloc_size + size - old_size > s->malloc_limit - 1)
+    /* fushi-layout patch (PATCHES.md P14): canonical charge (malloc_size includes the old charge) */
+    if (s->malloc_size - js_canon_size(old_size) + js_canon_request(size) >
+        s->malloc_limit - 1)
         return NULL;
 
     ptr = rt->mf.js_realloc(s->opaque, ptr, size);
     if (!ptr)
         return NULL;
 
-    s->malloc_size += rt->mf.js_malloc_usable_size(ptr) - old_size;
+    s->malloc_size += js_canon_size(rt->mf.js_malloc_usable_size(ptr)) -
+        js_canon_size(old_size);
     return ptr;
 }
 
@@ -1763,21 +1829,31 @@ char *js_strdup(JSContext *ctx, const char *str)
     return js_strndup(ctx, str, strlen(str));
 }
 
-static no_inline int js_realloc_array(JSContext *ctx, void **parray,
-                                      int elem_size, int *psize, int req_size)
+/* fushi-layout patch (PATCHES.md P14): canon_size (>= elem_size) is the element size
+   requested from the allocator, so that arrays of structures whose size
+   depends on the target are charged the same everywhere */
+static no_inline int js_realloc_array_canon(JSContext *ctx, void **parray,
+                                            int canon_size, int *psize,
+                                            int req_size)
 {
     int new_size;
     size_t slack;
     void *new_array;
     /* XXX: potential arithmetic overflow */
     new_size = max_int(req_size, *psize * 3 / 2);
-    new_array = js_realloc2(ctx, *parray, new_size * elem_size, &slack);
+    new_array = js_realloc2(ctx, *parray, new_size * canon_size, &slack);
     if (!new_array)
         return -1;
-    new_size += slack / elem_size;
+    new_size += slack / canon_size;
     *psize = new_size;
     *parray = new_array;
     return 0;
+}
+
+static no_inline int js_realloc_array(JSContext *ctx, void **parray,
+                                      int elem_size, int *psize, int req_size)
+{
+    return js_realloc_array_canon(ctx, parray, elem_size, psize, req_size);
 }
 
 /* resize the array and update its size if req_size > *psize */
@@ -1909,6 +1985,61 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
     return unlikely(sp < rt->stack_limit);
 }
 
+/* fushi-layout patch (PATCHES.md P13): deterministic recursion limit.
+   The native stack pointer check above depends on the stack frame sizes the
+   compiler produced (pointer width, ABI, compiler, optimization level), so
+   the depth at which "Maximum call stack size exceeded" is thrown differed
+   between targets. Every recursive entry point now also charges a fixed,
+   target independent cost in canonical bytes; the RangeError is thrown when
+   the charged total would exceed det_stack_size = stack_size /
+   JS_DET_STACK_RATIO. The costs are upper bounds of the native stack use per
+   recursion level of the largest release build measured (x86_64 MSVC), and
+   JS frame slots are charged 16 bytes each, which is sizeof(JSValue) on
+   every target (P12). The stack pointer check stays as a fallback that only
+   fires if a build uses more than JS_DET_STACK_RATIO times the canonical
+   cost per level. */
+#define JS_DET_STACK_RATIO   8
+#define JS_DET_VALUE_SIZE    16
+#define JS_DET_COST_CALL     4096 /* JS_CallInternal() frame, + slots */
+#define JS_DET_COST_NATIVE   1024 /* bound / native constructor / instanceof */
+#define JS_DET_COST_PARSE    512  /* one recursive parser function */
+#define JS_DET_COST_JSON     512  /* JSON.parse value */
+#define JS_DET_COST_JSON_STR 1024 /* JSON.stringify value, reviver walk */
+#define JS_DET_COST_REGEXP   512  /* regexp disjunction */
+#define JS_DET_COST_PROXY    1024 /* proxy internal method */
+#define JS_DET_COST_FLAT     512  /* Array.prototype.flat level */
+
+typedef char js_det_value_size_check[sizeof(JSValue) == JS_DET_VALUE_SIZE ? 1 : -1];
+
+/* return true if the deterministic budget or the native stack is
+   exhausted; otherwise charge 'cost' */
+static inline bool js_det_stack_push(JSRuntime *rt, size_t cost)
+{
+    if (unlikely(rt->det_stack_size != 0 &&
+                 rt->det_stack_used + cost > rt->det_stack_size))
+        return true;
+    if (js_check_stack_overflow(rt, 0))
+        return true;
+    rt->det_stack_used += cost;
+    return false;
+}
+
+
+static inline void js_det_stack_pop(JSRuntime *rt, size_t cost)
+{
+    rt->det_stack_used -= cost;
+}
+
+/* same as js_det_stack_push() but throws the RangeError */
+static bool js_det_stack_enter(JSContext *ctx, size_t cost)
+{
+    if (js_det_stack_push(ctx->rt, cost)) {
+        JS_ThrowStackOverflow(ctx);
+        return true;
+    }
+    return false;
+}
+
 JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 {
     JSRuntime *rt;
@@ -1928,7 +2059,8 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     }
     /* Inline what js_malloc_rt does since we cannot use it here. */
     ms.malloc_count++;
-    ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + MALLOC_OVERHEAD;
+    /* fushi-layout patch (PATCHES.md P14): the runtime structure is charged a constant */
+    ms.malloc_size += js_canon_size(JS_CANON_RUNTIME);
     rt->malloc_state = ms;
     rt->malloc_gc_threshold = 256 * 1024;
 
@@ -2174,7 +2306,8 @@ static inline JSAtomStruct *atom_set_free(uint32_t v)
 static JSString *js_alloc_string_rt(JSRuntime *rt, int max_len, int is_wide_char)
 {
     JSString *str;
-    str = js_malloc_rt(rt, sizeof(JSString) + (max_len << is_wide_char) + 1 - is_wide_char);
+    /* fushi-layout patch (PATCHES.md P14): canonical header size */
+    str = js_malloc_rt(rt, JS_CANON_STRING + (max_len << is_wide_char) + 1 - is_wide_char);
     if (unlikely(!str))
         return NULL;
     str->header.ref_count = 1;
@@ -2433,7 +2566,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     JSContext *ctx;
     int i;
 
-    ctx = js_mallocz_rt(rt, sizeof(JSContext));
+    /* fushi-layout patch (PATCHES.md P14): canonical size */
+    ctx = js_mallocz_rt(rt, JS_CANON_CONTEXT);
     if (!ctx)
         return NULL;
     ctx->header.ref_count = 1;
@@ -2676,6 +2810,8 @@ JSRuntime *JS_GetRuntime(JSContext *ctx)
 
 static void update_stack_limit(JSRuntime *rt)
 {
+    /* fushi-layout patch (PATCHES.md P13) */
+    rt->det_stack_size = rt->stack_size / JS_DET_STACK_RATIO;
 #if defined(__wasi__)
     rt->stack_limit = 0; /* no limit */
 #else
@@ -3057,7 +3193,8 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
         if (new_size > JS_ATOM_MAX)
             goto fail;
         /* XXX: should use realloc2 to use slack space */
-        new_array = js_realloc_rt(rt, rt->atom_array, sizeof(*new_array) * new_size);
+        /* fushi-layout patch (PATCHES.md P14): canonical pointer size */
+        new_array = js_realloc_rt(rt, rt->atom_array, JS_CANON_PTR * new_size);
         if (!new_array)
             goto fail;
         /* Note: the atom 0 is not used */
@@ -3096,7 +3233,8 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
             p = str;
             p->atom_type = atom_type;
         } else {
-            p = js_malloc_rt(rt, sizeof(JSString) +
+            /* fushi-layout patch (PATCHES.md P14): canonical header size */
+            p = js_malloc_rt(rt, JS_CANON_STRING +
                              (str->len << str->is_wide_char) +
                              1 - str->is_wide_char);
             if (unlikely(!p))
@@ -3755,7 +3893,7 @@ static int JS_NewClass1(JSRuntime *rt, JSClassID class_id,
         }
         /* reallocate the class array */
         new_class_array = js_realloc_rt(rt, rt->class_array,
-                                        sizeof(JSClass) * new_size);
+                                        JS_CANON_CLASS * new_size); /* fushi-layout patch (PATCHES.md P14) */
         if (!new_class_array)
             return -1;
         memset(new_class_array + rt->class_count, 0,
@@ -3956,7 +4094,8 @@ static no_inline int string_buffer_widen(StringBuffer *s, int size)
     if (s->error_status)
         return -1;
 
-    str = js_realloc2(s->ctx, s->str, sizeof(JSString) + (size << 1), &slack);
+    /* fushi-layout patch (PATCHES.md P14): canonical header size */
+    str = js_realloc2(s->ctx, s->str, JS_CANON_STRING + (size << 1), &slack);
     if (!str)
         return string_buffer_set_error(s);
     size += slack >> 1;
@@ -3986,7 +4125,8 @@ static no_inline int string_buffer_realloc(StringBuffer *s, int new_len, int c)
     if (!s->is_wide_char && c >= 0x100) {
         return string_buffer_widen(s, new_size);
     }
-    new_size_bytes = sizeof(JSString) + (new_size << s->is_wide_char) + 1 - s->is_wide_char;
+    /* fushi-layout patch (PATCHES.md P14): canonical header size */
+    new_size_bytes = JS_CANON_STRING + (new_size << s->is_wide_char) + 1 - s->is_wide_char;
     new_str = js_realloc2(s->ctx, s->str, new_size_bytes, &slack);
     if (!new_str)
         return string_buffer_set_error(s);
@@ -4212,7 +4352,8 @@ static JSValue string_buffer_end(StringBuffer *s)
         /* smaller size so js_realloc should not fail, but OK if it does */
         /* XXX: should add some slack to avoid unnecessary calls */
         /* XXX: might need to use malloc+free to ensure smaller size */
-        str = js_realloc_rt(s->ctx->rt, str, sizeof(JSString) +
+        /* fushi-layout patch (PATCHES.md P14): canonical header size */
+        str = js_realloc_rt(s->ctx->rt, str, JS_CANON_STRING +
                             (s->len << s->is_wide_char) + 1 - s->is_wide_char);
         if (str == NULL)
             str = s->str;
@@ -4592,7 +4733,10 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
         goto ret_op1;
     }
     if (p1->header.ref_count == 1 && p1->is_wide_char == p2->is_wide_char
-    &&  js_malloc_usable_size(ctx, p1) >= sizeof(*p1) + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {
+    /* fushi-layout patch (PATCHES.md P14): the free space is computed with the canonical header
+       size (all strings request it), so the decision is the same on every
+       target; the real space is never smaller */
+    &&  js_malloc_usable_size(ctx, p1) >= JS_CANON_STRING + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {
         /* Concatenate in place in available space at the end of p1 */
         /* fushi-layout patch (PATCHES.md P5): O(len2) copy */
         js_charge_deferred(ctx, (int64_t)p2->len << p2->is_wide_char);
@@ -4616,9 +4760,11 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
 
 /* Shape support */
 
+/* fushi-layout patch (PATCHES.md P14): allocation size with the canonical JSShape size;
+   the layout (get_shape_from_alloc()) uses the real one */
 static inline size_t get_shape_size(size_t hash_size, size_t prop_size)
 {
-    return hash_size * sizeof(uint32_t) + sizeof(JSShape) +
+    return hash_size * sizeof(uint32_t) + JS_CANON_SHAPE +
         prop_size * sizeof(JSShapeProperty);
 }
 
@@ -4647,7 +4793,8 @@ static int init_shape_hash(JSRuntime *rt)
     rt->shape_hash_bits = 6;   /* 64 shapes */
     rt->shape_hash_size = 1 << rt->shape_hash_bits;
     rt->shape_hash_count = 0;
-    rt->shape_hash = js_mallocz_rt(rt, sizeof(rt->shape_hash[0]) *
+    /* fushi-layout patch (PATCHES.md P14): canonical pointer size */
+    rt->shape_hash = js_mallocz_rt(rt, JS_CANON_PTR *
                                    rt->shape_hash_size);
     if (!rt->shape_hash)
         return -1;
@@ -4682,7 +4829,8 @@ static int resize_shape_hash(JSRuntime *rt, int new_shape_hash_bits)
     JSShape **new_shape_hash, *sh, *sh_next;
 
     new_shape_hash_size = 1 << new_shape_hash_bits;
-    new_shape_hash = js_mallocz_rt(rt, sizeof(rt->shape_hash[0]) *
+    /* fushi-layout patch (PATCHES.md P14): canonical pointer size */
+    new_shape_hash = js_mallocz_rt(rt, JS_CANON_PTR *
                                    new_shape_hash_size);
     if (!new_shape_hash)
         return -1;
@@ -4782,7 +4930,8 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     if (!sh_alloc)
         return NULL;
     sh_alloc1 = get_alloc_from_shape(sh1);
-    memcpy(sh_alloc, sh_alloc1, size);
+    /* fushi-layout patch (PATCHES.md P14): copy the used part only */
+    memcpy(sh_alloc, sh_alloc1, size - (JS_CANON_SHAPE - sizeof(JSShape)));
     sh = get_shape_from_alloc(sh_alloc, hash_size);
     sh->header.ref_count = 1;
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
@@ -5115,7 +5264,8 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
 {
     JSObject *p;
 
-    js_trigger_gc(ctx->rt, sizeof(JSObject));
+    /* fushi-layout patch (PATCHES.md P14): canonical charge of the object about to be allocated */
+    js_trigger_gc(ctx->rt, js_canon_request(sizeof(JSObject)));
     p = js_malloc(ctx, sizeof(JSObject));
     if (unlikely(!p))
         goto fail;
@@ -7828,7 +7978,13 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
     p = JS_VALUE_GET_OBJ(obj);
     if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
         JSBoundFunction *s = p->u.bound_function;
-        return JS_IsInstanceOf(ctx, val, s->func_obj);
+        /* fushi-layout patch (PATCHES.md P13): bound function chains recurse here
+           (with no stack check upstream) */
+        if (js_det_stack_enter(ctx, JS_DET_COST_NATIVE))
+            return -1;
+        ret = JS_IsInstanceOf(ctx, val, s->func_obj);
+        js_det_stack_pop(ctx->rt, JS_DET_COST_NATIVE);
+        return ret;
     }
 
     /* Only explicitly boxed values are instances of constructors */
@@ -16234,7 +16390,8 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
     p->u.func.home_object = NULL;
     p->u.func.var_refs = NULL;
     if (b->closure_var_count) {
-        var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
+        /* fushi-layout patch (PATCHES.md P14): canonical pointer size */
+        var_refs = js_mallocz(ctx, JS_CANON_PTR * b->closure_var_count);
         if (!var_refs)
             goto fail;
         p->u.func.var_refs = var_refs;
@@ -16611,6 +16768,8 @@ static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
     JSObject *p;
     JSBoundFunction *bf;
     JSValueConst *arg_buf, new_target;
+    JSValue ret;
+    size_t cost;
     int arg_count, i;
 
     p = JS_VALUE_GET_OBJ(func_obj);
@@ -16618,6 +16777,10 @@ static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
     arg_count = bf->argc + argc;
     if (js_check_stack_overflow(ctx->rt, sizeof(JSValue) * arg_count))
         return JS_ThrowStackOverflow(ctx);
+    /* fushi-layout patch (PATCHES.md P13): the argument buffer is charged like JS frame slots */
+    cost = JS_DET_COST_NATIVE + JS_DET_VALUE_SIZE * (size_t)arg_count;
+    if (js_det_stack_enter(ctx, cost))
+        return JS_EXCEPTION;
     arg_buf = alloca(sizeof(JSValue) * arg_count);
     for(i = 0; i < bf->argc; i++) {
         arg_buf[i] = bf->argv[i];
@@ -16629,12 +16792,14 @@ static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
         new_target = this_obj;
         if (js_same_value(ctx, func_obj, new_target))
             new_target = bf->func_obj;
-        return JS_CallConstructor2(ctx, bf->func_obj, new_target,
-                                   arg_count, arg_buf);
+        ret = JS_CallConstructor2(ctx, bf->func_obj, new_target,
+                                  arg_count, arg_buf);
     } else {
-        return JS_Call(ctx, bf->func_obj, bf->this_val,
-                       arg_count, arg_buf);
+        ret = JS_Call(ctx, bf->func_obj, bf->this_val,
+                      arg_count, arg_buf);
     }
+    js_det_stack_pop(ctx->rt, cost);
+    return ret;
 }
 
 /* argument of OP_special_object */
@@ -16672,7 +16837,7 @@ static bool needs_backtrace(JSValue exc)
 }
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
-static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+static JSValue JS_CallInternal_body(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValueConst *argv, int flags)
 {
@@ -19248,6 +19413,34 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     return ret_val;
 }
 
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget: a fixed cost per
+   call plus the JSValue slots JS_CallInternal_body() allocates on the
+   stack for a bytecode function (same formula as its alloca_size) */
+static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                               JSValueConst this_obj, JSValueConst new_target,
+                               int argc, JSValueConst *argv, int flags)
+{
+    size_t cost = JS_DET_COST_CALL;
+    JSValue ret;
+
+    if (JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(func_obj);
+        if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+            JSFunctionBytecode *b = p->u.func.function_bytecode;
+            size_t slots = (size_t)b->var_count + b->stack_size;
+            if (argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))
+                slots += b->arg_count;
+            cost += JS_DET_VALUE_SIZE * slots;
+        }
+    }
+    if (js_det_stack_enter(caller_ctx, cost))
+        return JS_EXCEPTION;
+    ret = JS_CallInternal_body(caller_ctx, func_obj, this_obj, new_target,
+                               argc, argv, flags);
+    js_det_stack_pop(caller_ctx->rt, cost);
+    return ret;
+}
+
 JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
                 int argc, JSValueConst *argv)
 {
@@ -19370,8 +19563,16 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
            constructors are charged there */
         if (unlikely(argc >= JS_CHARGE_BIG_ARGC))
             js_charge_deferred(ctx, (int64_t)argc * JS_CHARGE_W_ARG);
-        return call_func(ctx, func_obj, new_target, argc,
-                         argv, flags);
+        /* fushi-layout patch (PATCHES.md P13): native constructors (proxies, bound
+           functions) recurse without going through JS_CallInternal() */
+        {
+            JSValue ret;
+            if (js_det_stack_enter(ctx, JS_DET_COST_NATIVE))
+                return JS_EXCEPTION;
+            ret = call_func(ctx, func_obj, new_target, argc, argv, flags);
+            js_det_stack_pop(ctx->rt, JS_DET_COST_NATIVE);
+            return ret;
+        }
     }
 
     b = p->u.func.function_bytecode;
@@ -19869,7 +20070,8 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
     JSValue promise;
     JSAsyncFunctionData *s;
 
-    s = js_mallocz(ctx, sizeof(*s));
+    /* fushi-layout patch (PATCHES.md P14): canonical size */
+    s = js_mallocz(ctx, JS_CANON_ASYNC_FUNCTION_DATA);
     if (!s)
         return JS_EXCEPTION;
     s->header.ref_count = 1;
@@ -20315,7 +20517,8 @@ static JSValue js_async_generator_function_call(JSContext *ctx,
     JSValue obj, func_ret;
     JSAsyncGeneratorData *s;
 
-    s = js_mallocz(ctx, sizeof(*s));
+    /* fushi-layout patch (PATCHES.md P14): canonical size */
+    s = js_mallocz(ctx, JS_CANON_ASYNC_GENERATOR_DATA);
     if (!s)
         return JS_EXCEPTION;
     s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
@@ -22293,9 +22496,11 @@ static int new_label_fd(JSFunctionDef *fd)
     int label;
     LabelSlot *ls;
 
-    if (js_resize_array(fd->ctx, (void *)&fd->label_slots,
-                            sizeof(fd->label_slots[0]),
-                            &fd->label_size, fd->label_count + 1))
+    /* fushi-layout patch (PATCHES.md P14): canonical element size */
+    if (unlikely(fd->label_count + 1 > fd->label_size) &&
+        js_realloc_array_canon(fd->ctx, (void *)&fd->label_slots,
+                               JS_CANON_LABEL_SLOT,
+                               &fd->label_size, fd->label_count + 1))
         return -1;
     label = fd->label_count++;
     ls = &fd->label_slots[label];
@@ -22671,8 +22876,10 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
                             JS_MAX_LOCAL_VARS - 1);
         return -1;
     }
-    if (js_resize_array(ctx, (void **)&fd->vars, sizeof(fd->vars[0]),
-                        &fd->var_size, fd->var_count + 1))
+    /* fushi-layout patch (PATCHES.md P14): canonical element size */
+    if (unlikely(fd->var_count + 1 > fd->var_size) &&
+        js_realloc_array_canon(ctx, (void **)&fd->vars, JS_CANON_VARDEF,
+                               &fd->var_size, fd->var_count + 1))
         return -1;
     vd = &fd->vars[fd->var_count++];
     memset(vd, 0, sizeof(*vd));
@@ -22755,8 +22962,10 @@ static int add_arg(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
                             JS_MAX_LOCAL_VARS - 1);
         return -1;
     }
-    if (js_resize_array(ctx, (void **)&fd->args, sizeof(fd->args[0]),
-                        &fd->arg_size, fd->arg_count + 1))
+    /* fushi-layout patch (PATCHES.md P14): canonical element size */
+    if (unlikely(fd->arg_count + 1 > fd->arg_size) &&
+        js_realloc_array_canon(ctx, (void **)&fd->args, JS_CANON_VARDEF,
+                               &fd->arg_size, fd->arg_count + 1))
         return -1;
     vd = &fd->args[fd->arg_count++];
     memset(vd, 0, sizeof(*vd));
@@ -22986,6 +23195,11 @@ static int seal_template_obj(JSContext *ctx, JSValue obj)
     return 0;
 }
 
+static int js_parse_destructuring_element(JSParseState *s, int tok,
+                                          bool is_arg, bool hasval,
+                                          int has_ellipsis,
+                                          bool allow_initializer,
+                                          bool export_flag);
 static __exception int js_parse_template(JSParseState *s, int call, int *argc)
 {
     JSContext *ctx = s->ctx;
@@ -24795,7 +25009,7 @@ fail:
 
 /* Return -1 if error, 0 if no initializer, 1 if an initializer is
    present at the top level. */
-static int js_parse_destructuring_element(JSParseState *s, int tok,
+static int js_parse_destructuring_element_body(JSParseState *s, int tok,
                                           bool is_arg, bool hasval,
                                           int has_ellipsis, // tri-state
                                           bool allow_initializer,
@@ -25222,6 +25436,22 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
     return -1;
 }
 
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_parse_destructuring_element(JSParseState *s, int tok,
+                                          bool is_arg, bool hasval,
+                                          int has_ellipsis,
+                                          bool allow_initializer,
+                                          bool export_flag)
+{
+    int ret;
+    if (js_det_stack_enter(s->ctx, JS_DET_COST_PARSE)) {
+        return -1;
+    }
+    ret = js_parse_destructuring_element_body(s, tok, is_arg, hasval, has_ellipsis, allow_initializer, export_flag);
+    js_det_stack_pop((s->ctx)->rt, JS_DET_COST_PARSE);
+    return ret;
+}
+
 typedef enum FuncCallType {
     FUNC_CALL_NORMAL,
     FUNC_CALL_NEW,
@@ -25247,7 +25477,7 @@ static void optional_chain_test(JSParseState *s, int *poptional_chaining_label,
 }
 
 /* allowed parse_flags: PF_POSTFIX_CALL */
-static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
+static __exception int js_parse_postfix_expr_body(JSParseState *s, int parse_flags)
 {
     FuncCallType call_type;
     int optional_chaining_label;
@@ -25883,6 +26113,18 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     return 0;
 }
 
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
+{
+    int ret;
+    if (js_det_stack_enter(s->ctx, JS_DET_COST_PARSE)) {
+        return -1;
+    }
+    ret = js_parse_postfix_expr_body(s, parse_flags);
+    js_det_stack_pop((s->ctx)->rt, JS_DET_COST_PARSE);
+    return ret;
+}
+
 static __exception int js_parse_delete(JSParseState *s)
 {
     JSFunctionDef *fd = s->cur_func;
@@ -25976,7 +26218,7 @@ static __exception int js_parse_delete(JSParseState *s)
 }
 
 /* allowed parse_flags: PF_POW_ALLOWED, PF_POW_FORBIDDEN */
-static __exception int js_parse_unary(JSParseState *s, int parse_flags)
+static __exception int js_parse_unary_body(JSParseState *s, int parse_flags)
 {
     int op;
 
@@ -26100,6 +26342,18 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
         }
     }
     return 0;
+}
+
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static __exception int js_parse_unary(JSParseState *s, int parse_flags)
+{
+    int ret;
+    if (js_det_stack_enter(s->ctx, JS_DET_COST_PARSE)) {
+        return -1;
+    }
+    ret = js_parse_unary_body(s, parse_flags);
+    js_det_stack_pop((s->ctx)->rt, JS_DET_COST_PARSE);
+    return ret;
 }
 
 /* allowed parse_flags: PF_IN_ACCEPTED */
@@ -26365,7 +26619,7 @@ static __exception int js_parse_cond_expr(JSParseState *s, int parse_flags)
 }
 
 /* allowed parse_flags: PF_IN_ACCEPTED */
-static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
+static __exception int js_parse_assign_expr2_body(JSParseState *s, int parse_flags)
 {
     int opcode, op, scope;
     JSAtom name0 = JS_ATOM_NULL;
@@ -26664,6 +26918,18 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         emit_label(s, label2);
     }
     return 0;
+}
+
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
+{
+    int ret;
+    if (js_det_stack_enter(s->ctx, JS_DET_COST_PARSE)) {
+        return -1;
+    }
+    ret = js_parse_assign_expr2_body(s, parse_flags);
+    js_det_stack_pop((s->ctx)->rt, JS_DET_COST_PARSE);
+    return ret;
 }
 
 static __exception int js_parse_assign_expr(JSParseState *s)
@@ -27275,7 +27541,7 @@ static void set_eval_ret_undefined(JSParseState *s)
     }
 }
 
-static __exception int js_parse_statement_or_decl(JSParseState *s,
+static __exception int js_parse_statement_or_decl_body(JSParseState *s,
                                                   int decl_mask)
 {
     JSContext *ctx = s->ctx;
@@ -28026,6 +28292,19 @@ done:
 fail:
     JS_FreeAtom(ctx, label_name);
     return -1;
+}
+
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static __exception int js_parse_statement_or_decl(JSParseState *s,
+                                                  int decl_mask)
+{
+    int ret;
+    if (js_det_stack_enter(s->ctx, JS_DET_COST_PARSE)) {
+        return -1;
+    }
+    ret = js_parse_statement_or_decl_body(s, decl_mask);
+    js_det_stack_pop((s->ctx)->rt, JS_DET_COST_PARSE);
+    return ret;
 }
 
 #endif // QJS_DISABLE_PARSER
@@ -28924,7 +29203,8 @@ static int js_create_module_bytecode_function(JSContext *ctx, JSModuleDef *m)
     p->u.func.home_object = NULL;
     p->u.func.var_refs = NULL;
     if (b->closure_var_count) {
-        var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
+        /* fushi-layout patch (PATCHES.md P14): canonical pointer size */
+        var_refs = js_mallocz(ctx, JS_CANON_PTR * b->closure_var_count);
         if (!var_refs)
             goto fail;
         p->u.func.var_refs = var_refs;
@@ -30298,7 +30578,8 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
 {
     JSFunctionDef *fd;
 
-    fd = js_mallocz(ctx, sizeof(*fd));
+    /* fushi-layout patch (PATCHES.md P14): canonical size */
+    fd = js_mallocz(ctx, JS_CANON_FUNCTION_DEF);
     if (!fd)
         return NULL;
 
@@ -34310,7 +34591,12 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     byte_code_offset = function_size;
     function_size += fd->byte_code.size;
 
-    b = js_mallocz(ctx, function_size);
+    /* fushi-layout patch (PATCHES.md P14): request the canonical size (the offsets above use
+       the real sizes) */
+    b = js_mallocz(ctx, function_size +
+                   (JS_CANON_FUNCTION_BYTECODE - sizeof(*b)) +
+                   (fd->arg_count + fd->var_count) *
+                   (JS_CANON_VARDEF - sizeof(*b->vardefs)));
     if (!b)
         goto fail;
     b->header.ref_count = 1;
@@ -39647,7 +39933,8 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_OBJ(func_obj);
     p->is_constructor = JS_IsConstructor(ctx, this_val);
     arg_count = max_int(0, argc - 1);
-    bf = js_malloc(ctx, sizeof(*bf) + arg_count * sizeof(JSValue));
+    /* fushi-layout patch (PATCHES.md P14): canonical header size */
+    bf = js_malloc(ctx, JS_CANON_BOUND_FUNCTION + arg_count * sizeof(JSValue));
     if (!bf)
         goto exception;
     bf->func_obj = js_dup(this_val);
@@ -41595,6 +41882,11 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
                                    JSValueConst source, int64_t sourceLen,
                                    int64_t targetIndex, int depth,
                                    JSValueConst mapperFunction,
+                                   JSValueConst thisArg);
+static int64_t JS_FlattenIntoArray_body(JSContext *ctx, JSValueConst target,
+                                   JSValueConst source, int64_t sourceLen,
+                                   int64_t targetIndex, int depth,
+                                   JSValueConst mapperFunction,
                                    JSValueConst thisArg)
 {
     JSValue element;
@@ -41653,6 +41945,22 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
 fail:
     JS_FreeValue(ctx, element);
     return -1;
+}
+
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
+                                   JSValueConst source, int64_t sourceLen,
+                                   int64_t targetIndex, int depth,
+                                   JSValueConst mapperFunction,
+                                   JSValueConst thisArg)
+{
+    int64_t ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_FLAT)) {
+        return -1;
+    }
+    ret = JS_FlattenIntoArray_body(ctx, target, source, sourceLen, targetIndex, depth, mapperFunction, thisArg);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_FLAT);
+    return ret;
 }
 
 static JSValue js_array_flatten(JSContext *ctx, JSValueConst this_val,
@@ -41803,10 +42111,11 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
             size_t new_size, slack;
             ValueSlot *new_array;
             new_size = (array_size + (array_size >> 1) + 31) & ~15;
-            new_array = js_realloc2(ctx, array, new_size * sizeof(*array), &slack);
+            /* fushi-layout patch (PATCHES.md P14): canonical element size */
+            new_array = js_realloc2(ctx, array, new_size * JS_CANON_VALUE_SLOT, &slack);
             if (new_array == NULL)
                 goto exception;
-            new_size += slack / sizeof(*new_array);
+            new_size += slack / JS_CANON_VALUE_SLOT;
             array = new_array;
             array_size = new_size;
         }
@@ -46380,6 +46689,19 @@ bool lre_check_stack_overflow(void *opaque, size_t alloca_size)
     return js_check_stack_overflow(ctx->rt, alloca_size);
 }
 
+/* fushi-layout patch (PATCHES.md P13) */
+bool lre_det_stack_push(void *opaque)
+{
+    JSContext *ctx = opaque;
+    return js_det_stack_push(ctx->rt, JS_DET_COST_REGEXP);
+}
+
+void lre_det_stack_pop(void *opaque)
+{
+    JSContext *ctx = opaque;
+    js_det_stack_pop(ctx->rt, JS_DET_COST_REGEXP);
+}
+
 int lre_check_timeout(void *opaque)
 {
     JSContext *ctx = opaque;
@@ -46507,7 +46829,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     str = JS_VALUE_GET_STRING(str_val);
     capture_count = lre_get_capture_count(re_bytecode);
     if (capture_count > 0) {
-        capture = js_malloc(ctx, sizeof(capture[0]) * capture_count * 2);
+        /* fushi-layout patch (PATCHES.md P14): canonical pointer size */
+        capture = js_malloc(ctx, JS_CANON_PTR * capture_count * 2);
         if (!capture)
             goto fail;
     }
@@ -46706,7 +47029,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
     }
     capture_count = lre_get_capture_count(re_bytecode);
     if (capture_count > 0) {
-        capture = js_malloc(ctx, sizeof(capture[0]) * capture_count * 2);
+        /* fushi-layout patch (PATCHES.md P14): canonical pointer size */
+        capture = js_malloc(ctx, JS_CANON_PTR * capture_count * 2);
         if (!capture)
             goto fail;
     }
@@ -47570,7 +47894,8 @@ void JS_AddIntrinsicRegExp(JSContext *ctx)
 
 /* JSON */
 
-static JSValue json_parse_value(JSParseState *s)
+static JSValue json_parse_value(JSParseState *s);
+static JSValue json_parse_value_body(JSParseState *s)
 {
     JSContext *ctx = s->ctx;
     JSValue val = JS_NULL;
@@ -47701,6 +48026,18 @@ static JSValue json_parse_value(JSParseState *s)
     return JS_EXCEPTION;
 }
 
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static JSValue json_parse_value(JSParseState *s)
+{
+    JSValue ret;
+    if (js_det_stack_enter(s->ctx, JS_DET_COST_JSON)) {
+        return JS_EXCEPTION;
+    }
+    ret = json_parse_value_body(s);
+    js_det_stack_pop((s->ctx)->rt, JS_DET_COST_JSON);
+    return ret;
+}
+
 /* 'buf' must be zero terminated i.e. buf[buf_len] = '\0'. */
 JSValue JS_ParseJSON(JSContext *ctx, const char *buf, size_t buf_len, const char *filename)
 {
@@ -47725,6 +48062,8 @@ JSValue JS_ParseJSON(JSContext *ctx, const char *buf, size_t buf_len, const char
 }
 
 static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
+                                         JSAtom name, JSValueConst reviver);
+static JSValue internalize_json_property_body(JSContext *ctx, JSValueConst holder,
                                          JSAtom name, JSValueConst reviver)
 {
     JSValue val, new_el, name_val, res;
@@ -47791,6 +48130,19 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
     js_free_prop_enum(ctx, atoms, len);
     JS_FreeValue(ctx, val);
     return JS_EXCEPTION;
+}
+
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
+                                         JSAtom name, JSValueConst reviver)
+{
+    JSValue ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_JSON_STR)) {
+        return JS_EXCEPTION;
+    }
+    ret = internalize_json_property_body(ctx, holder, name, reviver);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_JSON_STR);
+    return ret;
 }
 
 static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
@@ -47900,6 +48252,9 @@ exception:
 }
 
 static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+                          JSValueConst holder, JSValue val,
+                          JSValueConst indent);
+static int js_json_to_str_body(JSContext *ctx, JSONStringifyContext *jsc,
                           JSValueConst holder, JSValue val,
                           JSValueConst indent)
 {
@@ -48091,6 +48446,21 @@ exception:
     JS_FreeValue(ctx, indent1);
     JS_FreeValue(ctx, prop);
     return -1;
+}
+
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+                          JSValueConst holder, JSValue val,
+                          JSValueConst indent)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_JSON_STR)) {
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
+    ret = js_json_to_str_body(ctx, jsc, holder, val, indent);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_JSON_STR);
+    return ret;
 }
 
 JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
@@ -48445,6 +48815,30 @@ static JSValue JS_ThrowTypeErrorRevokedProxy(JSContext *ctx)
     return JS_ThrowTypeError(ctx, "revoked proxy");
 }
 
+/* fushi-layout patch (PATCHES.md P13): the wrappers below charge the recursion budget */
+static JSValue js_proxy_getPrototypeOf(JSContext *ctx, JSValueConst obj);
+static int js_proxy_setPrototypeOf(JSContext *ctx, JSValueConst obj,
+                                   JSValueConst proto_val, bool throw_flag);
+static int js_proxy_isExtensible(JSContext *ctx, JSValueConst obj);
+static int js_proxy_preventExtensions(JSContext *ctx, JSValueConst obj);
+static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom);
+static JSValue js_proxy_get(JSContext *ctx, JSValueConst obj, JSAtom atom,
+                            JSValueConst receiver);
+static int js_proxy_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
+                        JSValueConst value, JSValueConst receiver, int flags);
+static int js_proxy_get_own_property(JSContext *ctx, JSPropertyDescriptor *pdesc,
+                                     JSValueConst obj, JSAtom prop);
+static int js_proxy_define_own_property(JSContext *ctx, JSValueConst obj,
+                                        JSAtom prop, JSValueConst val,
+                                        JSValueConst getter,
+                                        JSValueConst setter, int flags);
+static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
+                                    JSAtom atom);
+static int js_proxy_get_own_property_names(JSContext *ctx,
+                                           JSPropertyEnum **ptab,
+                                           uint32_t *plen,
+                                           JSValueConst obj);
+static int js_proxy_isArray(JSContext *ctx, JSValueConst obj);
 static JSProxyData *get_proxy_method(JSContext *ctx, JSValue *pmethod,
                                      JSValueConst obj, JSAtom name)
 {
@@ -48471,7 +48865,7 @@ static JSProxyData *get_proxy_method(JSContext *ctx, JSValue *pmethod,
     return s;
 }
 
-static JSValue js_proxy_getPrototypeOf(JSContext *ctx, JSValueConst obj)
+static JSValue js_proxy_getPrototypeOf_body(JSContext *ctx, JSValueConst obj)
 {
     JSProxyData *s;
     JSValue method, ret, proto1;
@@ -48512,7 +48906,19 @@ static JSValue js_proxy_getPrototypeOf(JSContext *ctx, JSValueConst obj)
     return ret;
 }
 
-static int js_proxy_setPrototypeOf(JSContext *ctx, JSValueConst obj,
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static JSValue js_proxy_getPrototypeOf(JSContext *ctx, JSValueConst obj)
+{
+    JSValue ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return JS_EXCEPTION;
+    }
+    ret = js_proxy_getPrototypeOf_body(ctx, obj);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
+static int js_proxy_setPrototypeOf_body(JSContext *ctx, JSValueConst obj,
                                    JSValueConst proto_val, bool throw_flag)
 {
     JSProxyData *s;
@@ -48557,7 +48963,20 @@ static int js_proxy_setPrototypeOf(JSContext *ctx, JSValueConst obj,
     return true;
 }
 
-static int js_proxy_isExtensible(JSContext *ctx, JSValueConst obj)
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_setPrototypeOf(JSContext *ctx, JSValueConst obj,
+                                   JSValueConst proto_val, bool throw_flag)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_setPrototypeOf_body(ctx, obj, proto_val, throw_flag);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
+static int js_proxy_isExtensible_body(JSContext *ctx, JSValueConst obj)
 {
     JSProxyData *s;
     JSValue method, ret;
@@ -48583,7 +49002,19 @@ static int js_proxy_isExtensible(JSContext *ctx, JSValueConst obj)
     return res;
 }
 
-static int js_proxy_preventExtensions(JSContext *ctx, JSValueConst obj)
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_isExtensible(JSContext *ctx, JSValueConst obj)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_isExtensible_body(ctx, obj);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
+static int js_proxy_preventExtensions_body(JSContext *ctx, JSValueConst obj)
 {
     JSProxyData *s;
     JSValue method, ret;
@@ -48611,7 +49042,19 @@ static int js_proxy_preventExtensions(JSContext *ctx, JSValueConst obj)
     return res;
 }
 
-static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_preventExtensions(JSContext *ctx, JSValueConst obj)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_preventExtensions_body(ctx, obj);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
+static int js_proxy_has_body(JSContext *ctx, JSValueConst obj, JSAtom atom)
 {
     JSProxyData *s;
     JSValue method, ret1, atom_val;
@@ -48655,7 +49098,19 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
     return ret;
 }
 
-static JSValue js_proxy_get(JSContext *ctx, JSValueConst obj, JSAtom atom,
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_has_body(ctx, obj, atom);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
+static JSValue js_proxy_get_body(JSContext *ctx, JSValueConst obj, JSAtom atom,
                             JSValueConst receiver)
 {
     JSProxyData *s;
@@ -48705,7 +49160,20 @@ static JSValue js_proxy_get(JSContext *ctx, JSValueConst obj, JSAtom atom,
     return ret;
 }
 
-static int js_proxy_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static JSValue js_proxy_get(JSContext *ctx, JSValueConst obj, JSAtom atom,
+                            JSValueConst receiver)
+{
+    JSValue ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return JS_EXCEPTION;
+    }
+    ret = js_proxy_get_body(ctx, obj, atom, receiver);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
+static int js_proxy_set_body(JSContext *ctx, JSValueConst obj, JSAtom atom,
                         JSValueConst value, JSValueConst receiver, int flags)
 {
     JSProxyData *s;
@@ -48763,6 +49231,19 @@ static int js_proxy_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
     return ret;
 }
 
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
+                        JSValueConst value, JSValueConst receiver, int flags)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_set_body(ctx, obj, atom, value, receiver, flags);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
 static JSValue js_create_desc(JSContext *ctx, JSValueConst val,
                               JSValueConst getter, JSValueConst setter,
                               int flags)
@@ -48801,7 +49282,7 @@ static JSValue js_create_desc(JSContext *ctx, JSValueConst val,
     return ret;
 }
 
-static int js_proxy_get_own_property(JSContext *ctx, JSPropertyDescriptor *pdesc,
+static int js_proxy_get_own_property_body(JSContext *ctx, JSPropertyDescriptor *pdesc,
                                      JSValueConst obj, JSAtom prop)
 {
     JSProxyData *s;
@@ -48898,7 +49379,20 @@ static int js_proxy_get_own_property(JSContext *ctx, JSPropertyDescriptor *pdesc
     return ret;
 }
 
-static int js_proxy_define_own_property(JSContext *ctx, JSValueConst obj,
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_get_own_property(JSContext *ctx, JSPropertyDescriptor *pdesc,
+                                     JSValueConst obj, JSAtom prop)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_get_own_property_body(ctx, pdesc, obj, prop);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
+static int js_proxy_define_own_property_body(JSContext *ctx, JSValueConst obj,
                                         JSAtom prop, JSValueConst val,
                                         JSValueConst getter,
                                         JSValueConst setter, int flags)
@@ -48998,7 +49492,22 @@ static int js_proxy_define_own_property(JSContext *ctx, JSValueConst obj,
     return 1;
 }
 
-static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_define_own_property(JSContext *ctx, JSValueConst obj,
+                                        JSAtom prop, JSValueConst val,
+                                        JSValueConst getter,
+                                        JSValueConst setter, int flags)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_define_own_property_body(ctx, obj, prop, val, getter, setter, flags);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
+static int js_proxy_delete_property_body(JSContext *ctx, JSValueConst obj,
                                     JSAtom atom)
 {
     JSProxyData *s;
@@ -49050,6 +49559,19 @@ static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
     return res;
 }
 
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
+                                    JSAtom atom)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_delete_property_body(ctx, obj, atom);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
 /* return the index of the property or -1 if not found */
 static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
 {
@@ -49061,7 +49583,7 @@ static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
     return -1;
 }
 
-static int js_proxy_get_own_property_names(JSContext *ctx,
+static int js_proxy_get_own_property_names_body(JSContext *ctx,
                                            JSPropertyEnum **ptab,
                                            uint32_t *plen,
                                            JSValueConst obj)
@@ -49179,6 +49701,21 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
     return -1;
 }
 
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_get_own_property_names(JSContext *ctx,
+                                           JSPropertyEnum **ptab,
+                                           uint32_t *plen,
+                                           JSValueConst obj)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_get_own_property_names_body(ctx, ptab, plen, obj);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
+}
+
 static JSValue js_proxy_call_constructor(JSContext *ctx, JSValueConst func_obj,
                                          JSValueConst new_target,
                                          int argc, JSValueConst *argv)
@@ -49248,7 +49785,7 @@ static JSValue js_proxy_call(JSContext *ctx, JSValueConst func_obj,
     return ret;
 }
 
-static int js_proxy_isArray(JSContext *ctx, JSValueConst obj)
+static int js_proxy_isArray_body(JSContext *ctx, JSValueConst obj)
 {
     JSProxyData *s = JS_GetOpaque(obj, JS_CLASS_PROXY);
     if (!s)
@@ -49264,6 +49801,18 @@ static int js_proxy_isArray(JSContext *ctx, JSValueConst obj)
         return -1;
     }
     return js_is_array(ctx, s->target);
+}
+
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
+static int js_proxy_isArray(JSContext *ctx, JSValueConst obj)
+{
+    int ret;
+    if (js_det_stack_enter(ctx, JS_DET_COST_PROXY)) {
+        return -1;
+    }
+    ret = js_proxy_isArray_body(ctx, obj);
+    js_det_stack_pop((ctx)->rt, JS_DET_COST_PROXY);
+    return ret;
 }
 
 static const JSClassExoticMethods js_proxy_exotic_methods = {
@@ -49729,8 +50278,9 @@ static void map_hash_resize(JSContext *ctx, JSMapState *s)
         new_hash_size = 4;
     else
         new_hash_size = s->hash_size * 2;
+    /* fushi-layout patch (PATCHES.md P14): canonical list_head size */
     new_hash_table = js_realloc(ctx, s->hash_table,
-                                sizeof(new_hash_table[0]) * new_hash_size);
+                                JS_CANON_LIST_HEAD * new_hash_size);
     if (!new_hash_table)
         return;
 
@@ -59105,6 +59655,29 @@ uintptr_t js_std_cmd(int cmd, ...) {
 
     return rv;
 }
+
+
+/* fushi-layout patch (PATCHES.md P14): the canonical sizes must never be smaller than the real
+   ones (a negative array size fails to compile) */
+#define JS_CANON_CHECK(name, real, canon) \
+    typedef char js_canon_check_ ## name[(real) <= (canon) ? 1 : -1]
+JS_CANON_CHECK(ptr, sizeof(void *), JS_CANON_PTR);
+JS_CANON_CHECK(list_head, sizeof(struct list_head), JS_CANON_LIST_HEAD);
+JS_CANON_CHECK(string, sizeof(JSString), JS_CANON_STRING);
+JS_CANON_CHECK(shape, sizeof(JSShape), JS_CANON_SHAPE);
+JS_CANON_CHECK(function_bytecode, sizeof(JSFunctionBytecode), JS_CANON_FUNCTION_BYTECODE);
+JS_CANON_CHECK(vardef, sizeof(JSVarDef), JS_CANON_VARDEF);
+JS_CANON_CHECK(label_slot, sizeof(LabelSlot), JS_CANON_LABEL_SLOT);
+JS_CANON_CHECK(context, sizeof(JSContext), JS_CANON_CONTEXT);
+JS_CANON_CHECK(function_def, sizeof(JSFunctionDef), JS_CANON_FUNCTION_DEF);
+JS_CANON_CHECK(class, sizeof(JSClass), JS_CANON_CLASS);
+JS_CANON_CHECK(bound_function, sizeof(JSBoundFunction), JS_CANON_BOUND_FUNCTION);
+JS_CANON_CHECK(async_function_data, sizeof(JSAsyncFunctionData), JS_CANON_ASYNC_FUNCTION_DATA);
+JS_CANON_CHECK(async_generator_data, sizeof(JSAsyncGeneratorData), JS_CANON_ASYNC_GENERATOR_DATA);
+JS_CANON_CHECK(value_slot, sizeof(ValueSlot), JS_CANON_VALUE_SLOT);
+JS_CANON_CHECK(runtime, sizeof(JSRuntime), JS_CANON_RUNTIME);
+/* the object charged by js_trigger_gc() must stay below the threshold */
+JS_CANON_CHECK(object, sizeof(JSObject), JS_CANON_MIN_ALLOC);
 
 #undef malloc
 #undef free
