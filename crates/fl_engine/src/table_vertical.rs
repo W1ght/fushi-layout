@@ -14,7 +14,7 @@ use super::table_borders::{BLOCK_END, BLOCK_START, INLINE_END, INLINE_START};
 use super::table_grid::GridCell;
 use super::table_layout::{cell_block_size, has_content, table_sections, MeasuredCell, Plan};
 use super::{Direction, LayoutContext, NodeId, Rect, VerticalBlockResult};
-use crate::style::{ComputedStyle, LengthOrAuto, WritingMode};
+use crate::style::{BoxSizing, ComputedStyle, LengthOrAuto, WritingMode};
 
 /// 竖排单元格一次排版的结果。
 struct VerticalCell {
@@ -304,6 +304,18 @@ impl LayoutContext<'_> {
         let logical = plan.cell_border(cell, cs);
         let res = plan.to_physical(logical);
         let content = (w - cs.padding[0] - cs.padding[2] - res[0] - res[2]).max(0.);
+        // 完整 quirks 模式下 content-box 单元格的指定块尺寸（竖排时是 width）按 border-box 处理，
+        // 与 cell_block_size 一致（见 table_layout.rs 的 layout_table_cell）。
+        let quirk_width = match cs.width {
+            LengthOrAuto::Px(v)
+                if self.mode.in_quirks() && cs.box_sizing != BoxSizing::BorderBox =>
+            {
+                let hp = cs.padding[1] + cs.padding[3] + cs.border_width[1] + cs.border_width[3];
+                Some((v - hp).max(0.))
+            }
+            _ => None,
+        };
+        let saved_width = quirk_width.and_then(|v| self.width_override.insert(cell.id, v));
         let border_width = self
             .layout_vertical_block(
                 cell.id,
@@ -316,6 +328,12 @@ impl LayoutContext<'_> {
                 wm,
             )
             .border_width;
+        if quirk_width.is_some() {
+            match saved_width {
+                Some(v) => self.width_override.insert(cell.id, v),
+                None => self.width_override.remove(&cell.id),
+            };
+        }
         let block_size = border_width - cs.border_width[side_bs] - cs.border_width[side_be]
             + logical[BLOCK_START]
             + logical[BLOCK_END];

@@ -67,7 +67,9 @@ fn css_roles_separate_spacing_and_row_alignment() {
     let table = boxes(&root, "section")[0];
     assert_eq!((table.width, table.height), (42., 16.));
     assert_eq!(boxes(&root, "span")[1].x, 23.);
-    assert_eq!(boxes(&root, "i")[0].y, 5.);
+    // 两个单元格都没有行盒，基线取内容盒块末端（CSS 2 §17.5.3）：b 格 10px、i 格 6px，
+    // 按基线对齐后 i 格内容下移 4px，即 3（行间距）+ 4 = 7。Chrome 158 带 / 不带 DOCTYPE 实测均为 7。
+    assert_eq!(boxes(&root, "i")[0].y, 7.);
 }
 
 #[test]

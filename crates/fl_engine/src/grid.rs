@@ -4,6 +4,7 @@ use super::{
     FlexItemKind, LayoutContext, LengthOrAuto, NodeId,
 };
 use crate::style::grid_style::Track;
+use crate::style::JustifyContent;
 
 #[derive(Default, Clone, Copy)]
 struct Column {
@@ -86,6 +87,46 @@ fn sizes(columns: &[Column], available: f64) -> Vec<f64> {
         *w = snap_layout_unit(offset) - start;
     }
     widths
+}
+
+/// 网格列的 `justify-content`：返回（首列起点偏移, 每列之间追加的间距）。
+///
+/// 原先与弹性布局共用 `LayoutContext::justify_offsets`；弹性布局改用 `ContentAlign` 后该函数被删，
+/// 这里按原语义保留给网格。`start / flex-start` 同为起点，`end / flex-end` 同为终点，
+/// `left / right` 按行内方向折算。
+fn justify_offsets(style: &ComputedStyle, free: f64, count: usize) -> (f64, f64) {
+    let n = count as f64;
+    // 居中是 LayoutUnit 的有符号整数除法，奇数个最小单位时余数留在末端。
+    let center = (free * 32.).trunc() / 64.;
+    let ltr = style.direction == Direction::Ltr;
+    match style.justify_content {
+        JustifyContent::FlexStart | JustifyContent::Start => (0.0, 0.0),
+        JustifyContent::FlexEnd | JustifyContent::End => (free, 0.0),
+        JustifyContent::Left => (if ltr { 0.0 } else { free }, 0.0),
+        JustifyContent::Right => (if ltr { free } else { 0.0 }, 0.0),
+        JustifyContent::Center => (center, 0.0),
+        JustifyContent::SpaceBetween => {
+            if free <= 0.0 || count < 2 {
+                (0.0, 0.0)
+            } else {
+                (0.0, free / (n - 1.0))
+            }
+        }
+        JustifyContent::SpaceAround => {
+            if free <= 0.0 {
+                (center, 0.0)
+            } else {
+                (free / n / 2.0, free / n)
+            }
+        }
+        JustifyContent::SpaceEvenly => {
+            if free <= 0.0 {
+                (center, 0.0)
+            } else {
+                (free / (n + 1.0), free / (n + 1.0))
+            }
+        }
+    }
 }
 
 impl LayoutContext<'_> {
@@ -174,7 +215,7 @@ impl LayoutContext<'_> {
         let gaps = style.gap * (n - 1) as f64;
         let widths = sizes(&columns, available - gaps);
         let free = available - gaps - widths.iter().sum::<f64>();
-        let (start, extra) = Self::justify_offsets(style.justify_content, free, n);
+        let (start, extra) = justify_offsets(style, free, n);
         let rows = items.len().div_ceil(n);
         let mut heights = vec![0f64; rows];
         let mut baselines = vec![0f64; rows];

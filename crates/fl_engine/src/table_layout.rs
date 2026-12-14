@@ -800,7 +800,26 @@ impl LayoutContext<'_> {
         // layout_block 按单元格自身的边框放内容；平移盒的起点，使内容落在解决后的边框之内。
         let box_x = left + res[3] - cs.border_width[3] - cs.margin[3];
         let lift = res[0] - cs.border_width[0];
+        // 完整 quirks 模式下 content-box 单元格的指定高度按 border-box 处理（Blink
+        // table_layout_utils.cc 的 table-cell-height-box-sizing-quirk）。单元格自身排版也要用
+        // 同一尺寸，否则按 content-box 撑出的高度会盖过 cell_block_size 算出的行高。
+        let quirk_height = match cs.height {
+            LengthOrAuto::Px(v)
+                if self.mode.in_quirks() && cs.box_sizing != BoxSizing::BorderBox =>
+            {
+                let vp = cs.padding[0] + cs.padding[2] + cs.border_width[0] + cs.border_width[2];
+                Some((v - vp).max(0.))
+            }
+            _ => None,
+        };
+        let saved_height = quirk_height.and_then(|h| self.height_override.insert(cell.id, h));
         let result = self.layout_block(cell.id, box_x, first_row + lift, w, true);
+        if quirk_height.is_some() {
+            match saved_height {
+                Some(h) => self.height_override.insert(cell.id, h),
+                None => self.height_override.remove(&cell.id),
+            };
+        }
         self.width_override.remove(&cell.id);
         let block_size =
             result.border_height - cs.border_width[0] - cs.border_width[2] + res[0] + res[2];

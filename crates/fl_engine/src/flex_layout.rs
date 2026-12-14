@@ -1262,9 +1262,9 @@ impl LayoutContext<'_> {
             Edge::Center
         } else if justify.dist == Distribution::Default && justify.pos == ContentPos::Start {
             Edge::Start
-        } else if justify.dist == Distribution::Default && justify.pos == ContentPos::End {
-            Edge::End
-        } else if flex_reverse {
+        } else if (justify.dist == Distribution::Default && justify.pos == ContentPos::End)
+            || flex_reverse
+        {
             Edge::End
         } else {
             Edge::Start
