@@ -114,6 +114,8 @@ export function findCause(mismatches, tol = 1 / 64) {
       if (!near(r.x, a.x, tol) || !near(r.y, a.y, tol)) return { path: node, aspect: 'position' };
       if (!near(r.width, a.width, tol)) return { path: node, aspect: 'width' };
     }
+    // 段数或逐段位置不同：断在哪一行 / 哪一栏变了，按位置类归因。
+    if (mine.some((m) => m.kind === 'fragment_count' || m.kind === 'fragment_rect')) return { path: node, aspect: 'position' };
     if (mine.some((m) => m.kind === 'cluster_rect')) return { path: node, aspect: 'text' };
     const prefix = node === '' ? '' : `${node}/`;
     let best = -1;
@@ -167,7 +169,7 @@ export function labelOf(key) {
 
 /**
  * @typedef {{ x: number, y: number, width: number, height: number }} Rect
- * @typedef {{ path: string, tag: string, rect: Rect, texts?: Array<{ node_index: number,
+ * @typedef {{ path: string, tag: string, rect: Rect, fragments?: Rect[], texts?: Array<{ node_index: number,
  *   clusters: Array<{ offset: number, text: string, rects: Rect[] }> }>, children?: BoxNode[] }} BoxNode
  * @typedef {{ roots: number, comparable: number, widthDiffers: number, blockers: string[], pass: boolean,
  *   mismatchCount: number, cause: Cause | null }} ContentDiff
@@ -223,6 +225,16 @@ export function contentDiff(ref, act, roots, tol = 1 / 64) {
       return;
     }
     if (!close(r.rect, a.rect, or, oa)) out.push({ kind: 'box_rect', path: r.path, reference: r.rect, actual: a.rect });
+    // fl-tree/2 逐段比对，规则同 crates/fl_conformance 的 diff：省略 fragments 记作 rect 一段。
+    const rf = (r.fragments?.length ?? 0) > 1 ? r.fragments : [r.rect];
+    const af = (a.fragments?.length ?? 0) > 1 ? a.fragments : [a.rect];
+    if (rf.length !== af.length) {
+      out.push({ kind: 'fragment_count', path: r.path, reference: rf.length, actual: af.length });
+    } else if (rf.length > 1) {
+      rf.forEach((f, index) => {
+        if (!close(f, af[index], or, oa)) out.push({ kind: 'fragment_rect', path: r.path, index, reference: f, actual: af[index] });
+      });
+    }
     const rt = r.texts ?? [];
     const atx = a.texts ?? [];
     if (rt.length !== atx.length || rt.some((t, i) => t.node_index !== atx[i].node_index)) {

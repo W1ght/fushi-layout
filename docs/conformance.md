@@ -18,14 +18,29 @@
 
 ## L1 转储格式
 
-格式定义在 `crates/fl_tree`（`fl-tree/1`），参考端和被测端都输出它：
+格式定义在 `crates/fl_tree`（`fl-tree/2`），参考端和被测端都输出它：
 
 - 元素路径 `path`：从 `<html>` 起每层取「在父元素的元素子节点里的下标」，用 `/` 连接，根为空串；
+- 元素 `rect` 是 border box 的并集框（`getBoundingClientRect()`）；被分段的元素（跨行的行内盒、跨栏 / 跨页的块）另记 `fragments`：`getClientRects()` 的逐段 border box，按片段顺序（行序、栏序 / 页序）。只有两段及以上才输出，一段或零段（`display: none` / `contents`）省略，此时 `rect` 就是唯一一段；
 - 文本按 DOM 文本节点记录（`node_index` 是在父元素全部子节点里的下标），每个字素簇记 UTF-16 偏移和 `getClientRects()` 等价的矩形列表；
 - `head` / `script` / `style` / `title` / `template` / `noscript` 内的文本不导出；
 - 带脚本的用例：两端都执行脚本，导出的是 `load` 之后的布局（交互步骤见 [dictionaries.md](dictionaries.md#脚本)）。
 
 比对：`cargo run -p fl_conformance -- diff <参考.json> <被测.json>`，输出全部不一致（JSON），退出码 0 = 通过。
+
+逐段比对（`fl-tree/2`）：段数按「省略记一段」计。段数不同单独报 `fragment_count`（断点落在别的行 / 栏，逐段位置已无意义，不再逐段报）；段数相同且不少于两段时，逐段按同一容差比较，第 `index` 段不一致报 `fragment_rect`。并集框照旧报 `box_rect`，两类可以同时出现。
+
+### fl-tree/2 迁移
+
+`fl-tree/2`（Issue #43）只在 `BoxNode` 上加了可选字段 `fragments`，其余字段、路径与文本规则与 `fl-tree/1` 相同。
+
+- **版本门禁不变**：`LayoutDump::from_json` 只接受 `fl-tree/2`。旧的 `fl-tree/1` 转储（本机缓存的参考答案、宿主快照的 `live/*.json`、本地词典回报的中间结果）一律用当前提取器 / 引擎重新生成，不做兼容读取：旧转储缺 `fragments`，按「省略记一段」读进来会把真实分段的元素误判成 `fragment_count`。
+- **参考端**：`conformance/reference/common.mjs` 的 `EXTRACT_JS`（`extract.mjs`、`extract_webkit.mjs`、`hosts/fushi`、`hosts/reader` 共用）对每个元素取 `getClientRects()`，两段及以上写入 `fragments`。
+- **被测端**：引擎排版时本就按段记录跨行的行内盒与跨栏的块（按段画背景和边框用的同一份数据，`column_layout::Tracks::fragments`），导出模块 `crates/fl_engine/src/export.rs` 原样转成 `fragments`，不另算。
+- **比对工具**：`fl_conformance diff` 新增 `fragment_count` / `fragment_rect` 两类差异；`max_rect_delta` 与本地词典回报的脱敏摘要都计入 `fragment_rect` 的偏差。宿主对照的保真比对（`hosts/fushi/classify.mjs`）按同一规则逐段比，并把两类都归到「位置」原因。
+- **自己写转储的工具**：`BoxNode` 字面量要补 `fragments: vec![]`；判断段数请用 `BoxNode::fragment_rects()`，不要直接看 `fragments.len()`。
+
+不在 `fl-tree/2` 里的：文档级的栏盒 / 页盒（`fragmentainers`）。浏览器没有任何 DOM API 返回栏盒或页盒的几何，参考端只能按 `column-count` / `column-gap` 等计算值自己推算，那是在提取器里重做一遍排版，而不是测量；栏的位置已经由跨栏元素的逐段矩形和其中字素簇的矩形钉住。等引擎原生分页（CSS Paged Media）有了可测量的参考来源再单独升版本。
 
 ## L2 像素比对
 
@@ -120,7 +135,7 @@ L3 要求同一引擎把 WPT 测试页和参考页画成像素全等。若 CI �
 
 ### 第二参考端：WebKit
 
-`conformance/reference/extract_webkit.mjs`：在 macOS 上经系统 WebKit（与 Safari 同一引擎）渲染同一批用例——宿主是 `conformance/reference/wkwebview_host.swift`（`swiftc -O conformance/reference/wkwebview_host.swift -o <宿主>`，再 `--wk-host <宿主>` 或 `FL_WK_HOST`），不用第三方打包的 WebKit 构建（版本与系统 WebKit 不同）。页面脚本跑在与 Chromium 端同一个虚拟时钟上（[脚本时间模型](interaction-steps.md#脚本时间模型)），交互步骤与 Chromium 端相同；DPR 取屏幕的 backingScaleFactor，与 `--dpr` 不符即报错。输出同构的 `fl-tree/1` L1 JSON 与 L2 PNG（默认 `conformance/out/reference-webkit/`）。
+`conformance/reference/extract_webkit.mjs`：在 macOS 上经系统 WebKit（与 Safari 同一引擎）渲染同一批用例——宿主是 `conformance/reference/wkwebview_host.swift`（`swiftc -O conformance/reference/wkwebview_host.swift -o <宿主>`，再 `--wk-host <宿主>` 或 `FL_WK_HOST`），不用第三方打包的 WebKit 构建（版本与系统 WebKit 不同）。页面脚本跑在与 Chromium 端同一个虚拟时钟上（[脚本时间模型](interaction-steps.md#脚本时间模型)），交互步骤与 Chromium 端相同；DPR 取屏幕的 backingScaleFactor，与 `--dpr` 不符即报错。输出同构的 `fl-tree/2` L1 JSON 与 L2 PNG（默认 `conformance/out/reference-webkit/`）。
 
 宿主保证与 Chromium 端相同的取样条件（都在 macOS 27.2 / WebKit 22625 上实测过）：
 

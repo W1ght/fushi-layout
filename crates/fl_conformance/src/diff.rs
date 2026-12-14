@@ -2,6 +2,10 @@
 //!
 //! 判定：两端树结构一致（同路径、同标签、同文本节点、同字素簇），且每个矩形的四个分量
 //! 相差都不超过容差。默认容差 1/64 px，即 Chromium `LayoutUnit` 的精度。
+//!
+//! `fl-tree/2` 起元素还按段比对（Issue #43）：段数不一致单独报 [`Mismatch::FragmentCount`]
+//! （断在哪一行 / 哪一栏不同，逐段位置已无意义），段数一致时逐段报 [`Mismatch::FragmentRect`]。
+//! 未分段的元素两端都只有 `rect` 这一段，不会重复报 `BoxRect` 之外的差异。
 
 use fl_tree::{BoxNode, Cluster, LayoutDump, Rect, TextRun};
 use serde::Serialize;
@@ -39,6 +43,20 @@ pub enum Mismatch {
     },
     BoxRect {
         path: String,
+        reference: Rect,
+        actual: Rect,
+    },
+    /// 元素的段数不一致（例如参考端跨两栏、被测端留在一栏）。段数按
+    /// [`BoxNode::fragment_rects`] 计：省略 `fragments` 记作一段。
+    FragmentCount {
+        path: String,
+        reference: usize,
+        actual: usize,
+    },
+    /// 段数一致时，第 `index` 段（按片段顺序，从 0 起）的 border box 不一致。
+    FragmentRect {
+        path: String,
+        index: usize,
         reference: Rect,
         actual: Rect,
     },
@@ -98,6 +116,9 @@ pub fn max_rect_delta(mismatches: &[Mismatch]) -> Option<f64> {
     for m in mismatches {
         match m {
             Mismatch::BoxRect {
+                reference, actual, ..
+            }
+            | Mismatch::FragmentRect {
                 reference, actual, ..
             } => update(reference, actual),
             Mismatch::ClusterRect {
@@ -188,6 +209,7 @@ fn compare_box(r: &BoxNode, a: &BoxNode, tolerance: f64, out: &mut Vec<Mismatch>
             actual: a.rect,
         });
     }
+    compare_fragments(r, a, tolerance, out);
     compare_texts(&r.path, &r.texts, &a.texts, tolerance, out);
 
     for (rc, ac) in r.children.iter().zip(&a.children) {
@@ -204,6 +226,32 @@ fn compare_box(r: &BoxNode, a: &BoxNode, tolerance: f64, out: &mut Vec<Mismatch>
             path: r.path.clone(),
             index,
         });
+    }
+}
+
+/// 逐段比对（`fl-tree/2`）。两端都未分段时各自只有 `rect` 一段，已由 `BoxRect` 比过，直接跳过。
+fn compare_fragments(r: &BoxNode, a: &BoxNode, tolerance: f64, out: &mut Vec<Mismatch>) {
+    let (rf, af) = (r.fragment_rects(), a.fragment_rects());
+    if rf.len() != af.len() {
+        out.push(Mismatch::FragmentCount {
+            path: r.path.clone(),
+            reference: rf.len(),
+            actual: af.len(),
+        });
+        return;
+    }
+    if rf.len() < 2 {
+        return;
+    }
+    for (index, (rr, ar)) in rf.iter().zip(af).enumerate() {
+        if !rect_close(rr, ar, tolerance) {
+            out.push(Mismatch::FragmentRect {
+                path: r.path.clone(),
+                index,
+                reference: *rr,
+                actual: *ar,
+            });
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! fushi-layout 排版核心，提供几何转储、兼容显示列表和版本化绘制帧。
 //!
 //! 流水线对齐 `docs/architecture.md`：
-//! `HTML5 解析 (html5ever) → 样式级联与自定义属性 → 锁定字体加载与度量 → ICU4X 切分 / Bidi / HarfBuzz 整形 → 块与行内排版 → 显示列表 + L1 布局树 (fl-tree/1)`。
+//! `HTML5 解析 (html5ever) → 样式级联与自定义属性 → 锁定字体加载与度量 → ICU4X 切分 / Bidi / HarfBuzz 整形 → 块与行内排版 → 显示列表 + L1 布局树 (fl-tree/2)`。
 
 pub mod case_map;
 pub mod css_math;
@@ -60,7 +60,7 @@ impl RenderOptions {
     }
 }
 
-/// 渲染 HTML 字符串，返回显示列表与 `fl-tree/1` 布局转储。
+/// 渲染 HTML 字符串，返回显示列表与 `fl-tree/2` 布局转储。
 pub fn render_html(
     html: &str,
     base_dir: &Path,

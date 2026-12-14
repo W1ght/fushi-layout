@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/line-break">
+<title>变换过的容器里跨行的行内盒：每段映射后取包围盒</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.card { width: 10em; margin: 40px 30px; }
+.r90 { transform: rotate(90deg); }
+.r30 { transform: rotate(30deg); transform-origin: 0 0; }
+.mix { transform: translate(12px, 4px) rotate(-20deg) scale(1.2); }
+.sc { transform: scale(1.5, 0.75); transform-origin: 0 0; }
+.tint { background: #ece4f5; }
+</style>
+</head>
+<body>
+<div class="card r90">Morning <span class="tint">ferries leave the pier on time</span> daily.</div>
+<div class="card r30">Small <span>boats rock gently by the wooden dock</span> here.</div>
+<div class="card mix">Sails <span class="tint">fill with the warm southern breeze</span> now.</div>
+<div class="card sc">Nets <span class="tint">dry on long poles beside the sheds</span> all day.</div>
+</body>
+</html>

@@ -1,4 +1,4 @@
-//! 块格式化上下文、行内格式化上下文、显示列表生成与 `fl-tree/1` 转储导出。
+//! 块格式化上下文、行内格式化上下文、显示列表生成与 `fl-tree/2` 转储导出。
 //!
 //! 实现特性：
 //! - 块级布局：CSS 2.1 垂直外边距折叠（相邻兄弟、父子首尾外边距折叠、根元素 BFC 隔离）、
@@ -7,7 +7,7 @@
 //! - 行内布局：CSS Text 3 空白折叠、跨行内元素（`<span>` / `<u>` / `<s>` 等）连续断行、
 //!   ICU4X 词典断行、UAX #9 双向视觉重排、按字素簇字体回退栈 + `rustybuzz` HarfBuzz 整形、
 //!   `text-align: start / end / left / right / center / justify`、`letter-spacing`、`word-spacing`；
-//! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/1`）。
+//! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/2`）。
 
 #[path = "decoration_paint.rs"]
 pub(crate) mod decoration_paint;
@@ -22,6 +22,9 @@ use transform_paint::BoxScale;
 
 #[path = "position_layout.rs"]
 mod position_layout;
+
+#[path = "client_rects.rs"]
+mod client_rects;
 
 use crate::export;
 pub use crate::export::LayoutOutput;
@@ -278,6 +281,11 @@ struct LayoutContext<'a> {
     /// 惩罚参数取未收窄的默认行宽（`LineWidths::Default()`）。
     inline_float_band: Option<f64>,
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
+    /// Blink 文本片段项：每个文本节点按片段顺序记录组成各项的字素簇矩形下标 `(簇, 第几个矩形)`。
+    /// 只存下标，取用时再求并集，平移、分栏与变换对字素簇矩形的修改自动生效。
+    text_items: BTreeMap<NodeId, Vec<Vec<(usize, usize)>>>,
+    /// 块包在行内时，匿名块（以首个子节点为键）各行属于外层行内盒的片段。
+    split_lines: BTreeMap<NodeId, Vec<client_rects::LineAnchor>>,
     display_items: PaintRuns,
     tracks: column_layout::Tracks,
 }
@@ -469,7 +477,7 @@ struct VerticalBlockResult {
     margin_left: f64,
 }
 
-/// 对已解析与计算样式的 DOM 树执行布局并导出显示列表与 `fl-tree/1`。
+/// 对已解析与计算样式的 DOM 树执行布局并导出显示列表与 `fl-tree/2`。
 pub fn layout_document(
     dom: &DomTree,
     styles: &BTreeMap<NodeId, ComputedStyle>,
@@ -538,6 +546,8 @@ pub(crate) fn layout_scene(
         anonymous_after_sibling: false,
         inline_float_band: None,
         text_clusters: BTreeMap::new(),
+        text_items: BTreeMap::new(),
+        split_lines: BTreeMap::new(),
         display_items: PaintRuns::default(),
         tracks: column_layout::Tracks {
             enabled: styles.values().any(|s| s.columns.sequential()),
@@ -546,7 +556,7 @@ pub(crate) fn layout_scene(
     };
 
     // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
-    // fl-tree/1 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
+    // fl-tree/2 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
     ctx.init_text_clusters(root_id, false);
 
     // CSS Writing Modes §8：若 <html> 为默认 horizontal-tb 而 <body> 为竖排，则将 <body> 的
@@ -602,6 +612,8 @@ pub(crate) fn layout_scene(
     // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
     ctx.subframes = ctx.layout_subframes(embed)?;
     ctx.apply_visual_transforms(root_id);
+    // 被剔除的行内盒改用后代片段项，须在所有几何调整之后取最终矩形。
+    ctx.resolve_culled_inline_fragments();
     if root_wm == WritingMode::VerticalRl && doc_width > cfg.viewport_width {
         // 右侧为初始滚动位置。合成时，先求整数 CSS 滚动原点，再把滚动量
         // 对齐到设备像素。保留 L1 的视口坐标，只平移用于绘制的文字与装饰。
@@ -626,6 +638,7 @@ pub(crate) fn layout_scene(
             dom: source_dom,
             root: root_id,
             box_rects: ctx.box_rects,
+            box_fragments: ctx.tracks.fragments,
             text_clusters: ctx.text_clusters,
         },
     );
@@ -780,7 +793,18 @@ impl<'a> LayoutContext<'a> {
     /// 行内元素跨越块边界时，文字行上下多余行距不计入 getBoundingClientRect。
     /// 先处理后代，父级取可见行内片段与流内块的并集，不对已布置的内容再次平移。
     fn resolve_split_inlines(&mut self) {
-        for &id in self.split_inlines.iter().rev() {
+        let split: Vec<NodeId> = self.split_inlines.iter().rev().copied().collect();
+        for id in split {
+            // 块包在行内的行内盒生成盒片段（Blink `AppendBlockInInline` 取消剔除）：
+            // 各匿名块的行与块所在的行依流顺序各是一段。此时盒矩形仍是按块排版的整宽矩形。
+            if let Some(&own) = self.box_rects.get(&id) {
+                let parts = self.block_in_inline_parts(id, own);
+                if parts.len() > 1 {
+                    self.tracks.fragments.insert(id, parts);
+                } else {
+                    self.tracks.fragments.remove(&id);
+                }
+            }
             let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
             let mut bounds: Option<Rect> = None;
             let mut add = |r| bounds = Some(bounds.map_or(r, |b| union_rect(b, r)));
@@ -1142,6 +1166,12 @@ impl<'a> LayoutContext<'a> {
                 self.rotated.insert(id, surface);
                 return;
             }
+            // 不能独立绘制的盒（有内容、圆角、渐变等）：CSSOM View `getClientRects()` 把
+            // 每段边框盒、每个字素簇矩形分别映射成 quad 再取包围盒，子树几何逐段映射。
+            // 跨行行内盒与跨栏块的每一段各自映射，不先合并。绘制暂不旋转。
+            let map = |r: Rect| sequence.map_rect(&style, border_rect, r);
+            self.map_subtree_geometry(id, &map);
+            return;
         }
         let mut sx: f64 = 1.0;
         let mut sy: f64 = 1.0;
@@ -3155,6 +3185,8 @@ impl<'a> LayoutContext<'a> {
         let saved_log = self.collapse_log.take();
         let saved_markers = std::mem::take(&mut self.marker_edges);
         let saved_splits = std::mem::take(&mut self.split_inlines);
+        let saved_text_items = self.text_items.clone();
+        let saved_split_lines = self.split_lines.clone();
         let saved_display_len = self.display_items.len();
         let mut saved_text_rects = Vec::new();
         self.collect_subtree_text_rects(id, &mut saved_text_rects);
@@ -3168,6 +3200,8 @@ impl<'a> LayoutContext<'a> {
         self.collapse_log = saved_log;
         self.marker_edges = saved_markers;
         self.split_inlines = saved_splits;
+        self.text_items = saved_text_items;
+        self.split_lines = saved_split_lines;
         self.box_rects = saved_boxes;
         self.atomic_boxes = saved_atomics;
         self.cluster_caret_end = saved_carets;
@@ -3904,10 +3938,9 @@ impl<'a> LayoutContext<'a> {
                         color,
                     });
                     // 旧协议没有裁剪指令，只导出本片段的填充矩形。
-                    scene.legacy.push(DisplayItem::FillRect {
-                        rect: clip.into(),
-                        color,
-                    });
+                    scene
+                        .legacy
+                        .push(DisplayItem::FillRect { rect: clip, color });
                 }
                 crate::style::gradient::enqueue(scene, style, ribbon, radii, scale.active);
                 scene.commands.push(Command::Pop);
@@ -4736,6 +4769,8 @@ impl<'a> LayoutContext<'a> {
         // CSS Fragmentation §5.4：各行的行内边框盒分别绘制。只有几何转储
         // 需要联合矩形，过早合并会把两行之间和其它文字的背景一起覆盖。
         let mut fragments: BTreeMap<NodeId, Vec<Rect>> = BTreeMap::new();
+        let mut split_anchors: Vec<client_rects::LineAnchor> = Vec::new();
+        self.reset_text_items(&items);
         let line_count = lines.len();
         let mut track = Vec::new();
         let mut line_edges: Vec<(f64, f64)> = Vec::with_capacity(line_count);
@@ -4761,11 +4796,13 @@ impl<'a> LayoutContext<'a> {
             };
             let max_width = (max_width - indent).max(0.);
             let mut inline_elem_bounds = BTreeMap::new();
-            let edges = if line_items
+            let mut line_frags = client_rects::LineFragments::default();
+            let has_ruby = line_items
                 .iter()
-                .any(|it| matches!(it.payload, InlinePayload::RubyColumn { .. }))
-            {
-                self.place_single_line_with_ruby(
+                .any(|it| matches!(it.payload, InlinePayload::RubyColumn { .. }));
+            let edges = if has_ruby {
+                let before = self.cluster_rect_counts(line_items);
+                let edges = self.place_single_line_with_ruby(
                     line_items,
                     ParagraphContext::around(&items, line.range.start, trim_end),
                     &container_style,
@@ -4773,7 +4810,9 @@ impl<'a> LayoutContext<'a> {
                     geoms[line_idx],
                     max_width,
                     &mut inline_elem_bounds,
-                )
+                );
+                self.record_texts_since(line_items, &before);
+                edges
             } else {
                 self.place_single_line(
                     line_items,
@@ -4787,6 +4826,7 @@ impl<'a> LayoutContext<'a> {
                     is_last_line,
                     line.hyphen_owner,
                     &mut inline_elem_bounds,
+                    &mut line_frags,
                 )
             };
             if line_idx == 0 && marker_width.is_some() {
@@ -4798,9 +4838,43 @@ impl<'a> LayoutContext<'a> {
                 self.marker_edges
                     .insert(container_id, (delta, geoms[0].baseline - origin_y));
             }
-            for (elem_id, rect) in inline_elem_bounds {
-                if elem_id != container_id {
-                    fragments.entry(elem_id).or_default().push(rect);
+            if has_ruby {
+                for (elem_id, rect) in inline_elem_bounds {
+                    if elem_id != container_id {
+                        fragments.entry(elem_id).or_default().push(rect);
+                    }
+                }
+            } else {
+                // 行尾被折叠空白里打开、生成盒片段的行内盒仍在本行留下起始边片段。
+                self.record_trailing_open_edges(
+                    &items[trim_end..line.range.end],
+                    container_id,
+                    container_style.direction,
+                    edges,
+                    geoms[line_idx],
+                    &mut line_frags,
+                );
+                self.flush_line_texts(&mut line_frags);
+                // 同一行内被双向重排隔开的视觉段各是一个盒片段（按视觉顺序）。
+                for (elem_id, parts) in std::mem::take(&mut line_frags.boxes) {
+                    if elem_id != container_id {
+                        fragments.entry(elem_id).or_default().extend(parts);
+                    }
+                }
+            }
+            // 块包在行内：容器本身是行内盒，匿名块里的每行也是它的一个片段。
+            if container_style.display == Display::Inline {
+                let m = self.resolve_font_metrics(&container_style);
+                let top = container_style.padding[0] + container_style.border_width[0];
+                let bottom = container_style.padding[2] + container_style.border_width[2];
+                let rect = Rect {
+                    x: snap_layout_unit(edges.0),
+                    y: snap_layout_unit(geoms[line_idx].baseline - m.ascent - top),
+                    width: snap_layout_unit((edges.1 - edges.0).max(0.)),
+                    height: snap_layout_unit(m.ascent + m.descent + top + bottom),
+                };
+                if let Some(anchor) = self.anchor_line(line_items, rect) {
+                    split_anchors.push(anchor);
                 }
             }
             line_edges.push(edges);
@@ -4829,6 +4903,7 @@ impl<'a> LayoutContext<'a> {
                 .reduce(union_rect)
                 .expect("行内片段非空");
             self.box_rects.insert(id, bounds);
+            // 被剔除的行内盒在全部排版结束后改由后代片段项决定（见 `client_rects`）。
             if self.style(id).display == Display::Inline {
                 if parts.len() > 1 {
                     self.tracks.fragments.insert(id, parts);
@@ -4836,6 +4911,11 @@ impl<'a> LayoutContext<'a> {
                     // 收缩包裹和弹性项目可能按新宽度重新排成单行。
                     self.tracks.fragments.remove(&id);
                 }
+            }
+        }
+        if container_style.display == Display::Inline {
+            if let Some(&first) = children.first() {
+                self.split_lines.insert(first, split_anchors);
             }
         }
         self.emit_collapsed_marks(&items, &collapsed, &lines, container_style.direction);
@@ -5719,7 +5799,9 @@ impl<'a> LayoutContext<'a> {
             + annotations.iter().map(|a| a.gap_before).sum::<f64>();
         let total_w = explicit_width.unwrap_or(natural_w);
 
-        let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
+        // 竖排每列各是一个行盒：跨列的行内盒每列一个片段（与横排跨行相同）。
+        let mut column_parts: BTreeMap<NodeId, Vec<Rect>> = BTreeMap::new();
+        self.reset_text_items(&items);
         for (col_idx, line) in lines.iter().enumerate() {
             let range = &line.range;
             let width = column_widths[col_idx];
@@ -5772,6 +5854,8 @@ impl<'a> LayoutContext<'a> {
                 ))
             };
             let paint_start = self.display_items.len();
+            let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
+            let before = self.cluster_rect_counts(col_items);
             self.place_single_vertical_column(
                 col_items,
                 ParagraphContext::around(&items, range.start, trim_end),
@@ -5782,13 +5866,29 @@ impl<'a> LayoutContext<'a> {
                 left_half_leading,
                 &mut inline_elem_bounds,
             );
+            self.record_texts_since(col_items, &before);
             self.display_items
                 .record_vertical_column(paint_start, col_y);
+            for (elem_id, rect) in inline_elem_bounds {
+                if elem_id != container_id {
+                    column_parts.entry(elem_id).or_default().push(rect);
+                }
+            }
         }
 
-        for (elem_id, rect) in inline_elem_bounds {
-            if elem_id != container_id {
-                self.box_rects.insert(elem_id, rect);
+        for (elem_id, parts) in column_parts {
+            let bounds = parts
+                .iter()
+                .copied()
+                .reduce(union_rect)
+                .expect("竖排行内片段非空");
+            self.box_rects.insert(elem_id, bounds);
+            if self.style(elem_id).display == Display::Inline {
+                if parts.len() > 1 {
+                    self.tracks.fragments.insert(elem_id, parts);
+                } else {
+                    self.tracks.fragments.remove(&elem_id);
+                }
             }
         }
 
@@ -8283,6 +8383,7 @@ impl<'a> LayoutContext<'a> {
         is_last_line: bool,
         hyphen_owner: Option<NodeId>,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+        line_frags: &mut client_rects::LineFragments,
     ) -> (f64, f64) {
         // 1. 拼出单行逻辑字符串，并建立字符字节偏移 → line_items 下标映射。
         let mut line_str = String::new();
@@ -8605,6 +8706,16 @@ impl<'a> LayoutContext<'a> {
         let mut previous_item: Option<usize> = None;
         let mut expanded_spaces = 0;
         for (starts_run, ends_fragment, piece) in pieces {
+            // 视觉槽所在的行内盒链：不在链上的盒在视觉顺序里被隔断（bidi 切段）。
+            let slot_owner = match &piece.kind {
+                PieceKind::Text { owner, .. } => *owner,
+                PieceKind::Atomic(elem_id, _) => {
+                    self.dom.node(*elem_id).parent.unwrap_or(container_id)
+                }
+                PieceKind::Break(_, owner, _) => *owner,
+                PieceKind::ListMarker => container_id,
+            };
+            line_frags.enter_slot(&self.inline_chain(slot_owner, container_id), starts_run);
             if starts_run || piece.edges[0] != 0.0 || !matches!(piece.kind, PieceKind::Text { .. })
             {
                 paint_pen = None;
@@ -8625,8 +8736,9 @@ impl<'a> LayoutContext<'a> {
                         };
                         self.shift_subtree_y(elem_id, y);
                         let owner = self.dom.node(elem_id).parent.unwrap_or(container_id);
-                        self.record_inline_ancestors(
+                        self.record_line_ancestors(
                             inline_elem_bounds,
+                            line_frags,
                             owner,
                             container_id,
                             [piece_start_x, piece_start_x + a.margin_width],
@@ -8813,6 +8925,11 @@ impl<'a> LayoutContext<'a> {
                 };
                 if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                     tc.rects[cluster_idx].push(rect);
+                    line_frags.record_text(
+                        text_node_id,
+                        cluster_idx,
+                        tc.rects[cluster_idx].len() - 1,
+                    );
                 }
                 let before_mark = self.display_items.len();
                 self.paint_emphasis(it, rect, false);
@@ -8824,8 +8941,9 @@ impl<'a> LayoutContext<'a> {
                 }
                 self.cluster_caret_end
                     .insert((text_node_id, cluster_idx), local_x + width);
-                self.record_inline_ancestors(
+                self.record_line_ancestors(
                     inline_elem_bounds,
+                    line_frags,
                     it.owner_elem,
                     container_id,
                     [x0, x1],
@@ -8980,8 +9098,10 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
-            self.record_inline_ancestors(
+            line_frags.enter_slot(&self.inline_chain(owner, container_id), false);
+            self.record_line_ancestors(
                 inline_elem_bounds,
+                line_frags,
                 owner,
                 container_id,
                 [cursor_x, cursor_x + w],

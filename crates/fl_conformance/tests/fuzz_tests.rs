@@ -521,7 +521,7 @@ fn cli_fuzz_reduce_stops_on_tool_error_and_unreproduced_original() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// 假的参考端 / 被测端：写 fl-tree/1 转储。参考端在字体表解析不到时退出 1（不可信）；
+/// 假的参考端 / 被测端：写 fl-tree/2 转储。参考端在字体表解析不到时退出 1（不可信）；
 /// 被测端遇到 `<ruby` 时把根盒宽度算错（制造 L1 不一致），`crash` 模式退出 3（工具错误）。
 fn write_fake_sides(dir: &Path) -> PathBuf {
     let path = dir.join("sides.mjs");
@@ -538,7 +538,7 @@ if (role === 'ref') {
 }
 const width = role === 'engine-ruby-bug' && s.includes('<ruby') ? 200 : 100;
 writeFileSync(out, JSON.stringify({
-  schema: 'fl-tree/1',
+  schema: 'fl-tree/2',
   meta: { engine: role, case_id: caseId, variant: variant ?? 'v', viewport: { width: 360, height: 640 }, device_pixel_ratio: 2 },
   root: { path: '', tag: 'html', rect: { x: 0, y: 0, width, height: 10 } },
 }));

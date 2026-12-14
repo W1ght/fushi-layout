@@ -1,4 +1,4 @@
-//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/1`）与可选显示列表 JSON，
+//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/2`）与可选显示列表 JSON，
 //! 或运行 `line-breaks` 子命令批量导出断行点供探针与 Chromium 比对。
 //!
 //! ```text

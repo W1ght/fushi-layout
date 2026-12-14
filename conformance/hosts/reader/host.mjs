@@ -671,7 +671,7 @@ async function renderPage(cdp, job) {
 }
 
 /**
- * 写一份 fl-tree/1 转储（复用 common.buildDump）。
+ * 写一份 fl-tree/2 转储（复用 common.buildDump）。
  * @param {string} path
  * @param {string} engine
  * @param {string} caseId

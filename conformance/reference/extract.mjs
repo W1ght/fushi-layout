@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 参考端提取器：用无头 Chromium（Chrome / Edge）渲染用例，导出 L1 布局树（fl-tree/1）和 L2 截图。
+// 参考端提取器：用无头 Chromium（Chrome / Edge）渲染用例，导出 L1 布局树（fl-tree/2）和 L2 截图。
 // 只用 Node 内置模块（Node ≥ 22），经 --remote-debugging-pipe 直连 Chrome DevTools Protocol。
 //
 // 用法：
