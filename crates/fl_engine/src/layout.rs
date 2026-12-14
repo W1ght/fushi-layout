@@ -389,6 +389,9 @@ struct LayoutContext<'a> {
     /// 因排版而隐藏、不绘制的盒（Blink `IsHiddenDueToLayout`）：`visibility: collapse` 的行
     /// 与行组，以及所跨列全部折叠的单元格。见 table_collapse.rs。
     hidden_by_layout: BTreeSet<NodeId>,
+    /// 定位阶段按滚动位置 0 施加的粘性偏移（按施加顺序，即祖先先于后代）。脚本写入滚动偏移后，
+    /// `scroll_offset.rs` 按实际滚动位置重算并补上差值。
+    sticky_applied: Vec<(NodeId, [f64; 2])>,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -767,6 +770,7 @@ fn layout_scene_pass(
         ),
         mode: cfg.mode,
         hidden_by_layout: BTreeSet::new(),
+        sticky_applied: Vec::new(),
     };
 
     // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，

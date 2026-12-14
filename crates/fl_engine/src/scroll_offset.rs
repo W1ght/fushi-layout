@@ -35,6 +35,16 @@
 //! 书写模式与排版一致（根元素，根元素为横排时取 `<body>` 的），方向按 CSS Writing Modes §8 取
 //! `<body>` 的（没有 `<body>` 时取根元素的）。视口滚动时除 `fixed` 子树外的所有内容（含根元素
 //! 自身的盒）一起平移，绝对定位元素的初始包含块随文档滚动。视口先于元素滚动容器处理。
+//!
+//! **与其它几何调整的先后**（按 Blink 属性树的坐标空间）：
+//! - 页边距（根元素 / `<body>` 的外边距、阅读器宿主注入的页边距样式）是排版几何本身，属于滚动
+//!   内容：先排版，可滚动溢出把根元素的末端外边距算进去，滚动时随内容一起平移。
+//! - 粘性定位：Blink 的 StickyTranslation 挂在粘性滚动容器的 ScrollTranslation 之下，偏移由
+//!   `ComputeStickyOffset(scroll_position)` 在滚动内容空间里求。所以定位阶段先按滚动位置 0 施加，
+//!   这里夹取出实际滚动位置后、平移被滚动内容之前，按该滚动位置重算并补差（`restick`），再随
+//!   内容一起平移，粘住的元素在画面上留在约束矩形内。
+//! - 视觉变换（`transform`）与子框架嵌入在滚动平移之后：ScrollTranslation 在容器自身的
+//!   transform 之内，被滚动的后代先平移再随祖先变换。
 
 use std::collections::BTreeMap;
 
@@ -197,6 +207,7 @@ impl LayoutContext<'_> {
             };
             let offset = clamp_into(requested, range);
             if offset != [0.0, 0.0] {
+                self.restick(Some(id), offset);
                 let positioned = establishes_containing_block(self.style(id));
                 let seeds = self.child_seeds(id, positioned);
                 self.shift_scrolled_nodes(seeds, -offset[0], -offset[1]);
@@ -251,9 +262,38 @@ impl LayoutContext<'_> {
         };
         let offset = clamp_into(requested, range);
         if offset != [0.0, 0.0] {
+            self.restick(None, offset);
             self.shift_scrolled_nodes(vec![(root, true)], -offset[0], -offset[1]);
         }
         out.viewport_offset = offset;
+    }
+
+    /// 以 `scroller`（`None` 为视口）为粘性滚动容器的粘性元素，按滚动位置 `offset` 重算粘性偏移，
+    /// 补上与定位阶段（滚动位置 0）的差值。在平移被滚动内容之前、滚动内容坐标里进行：
+    /// Blink 的 StickyTranslation 节点挂在滚动容器的 ScrollTranslation 之下，粘性偏移按
+    /// `ComputeStickyOffset(scroll_position)` 在滚动内容空间里求，再随内容一起被滚动平移。
+    /// 按施加顺序（祖先先于后代）处理，祖先补的差值已随子树带给后代。
+    fn restick(&mut self, scroller: Option<NodeId>, offset: [f64; 2]) {
+        for i in 0..self.sticky_applied.len() {
+            let (id, applied) = self.sticky_applied[i];
+            if self.sticky_scroller(id) != scroller {
+                continue;
+            }
+            let Some(rect) = self.box_rects.get(&id).copied() else {
+                continue;
+            };
+            let base = Rect {
+                x: rect.x - applied[0],
+                y: rect.y - applied[1],
+                ..rect
+            };
+            let (dx, dy) = self.sticky_offset(id, base, offset);
+            let delta = [dx - applied[0], dy - applied[1]];
+            if delta != [0.0, 0.0] {
+                self.move_positioned(id, delta[0], delta[1]);
+            }
+            self.sticky_applied[i].1 = [dx, dy];
+        }
     }
 
     /// 根元素的 `<body>` 子元素。

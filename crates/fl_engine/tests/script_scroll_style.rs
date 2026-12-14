@@ -116,3 +116,29 @@ fn border_styles_and_font_style_come_from_the_engine_cascade() {
     assert_eq!(s.elements["1/2/0"].style["font-style"], "italic", "继承");
     assert_eq!(s.elements["1/3"].style["font-style"], "oblique");
 }
+
+/// 粘性定位在脚本滚动之后按实际滚动位置求偏移（Blink StickyTranslation 挂在滚动容器的
+/// ScrollTranslation 之下，`ComputeStickyOffset(scroll_position)`）。期望值为 Chrome（CfT 158，
+/// --hide-scrollbars）实测的 `粘性元素.getBoundingClientRect().y − 容器.getBoundingClientRect().y`：
+/// a（scrollTop 50）0、b（scrollTop 70，受 section 末端限制）−10、c（scrollTop 5，未粘住）25。
+#[test]
+fn sticky_boxes_follow_the_script_scroll_position() {
+    let s = layout(
+        "<!doctype html><html><head></head><body style='margin:0'>\
+         <div style='overflow:hidden;width:100px;height:100px' data-fl-scroll-offset='0 50'>\
+         <div style='position:sticky;top:0;height:20px'></div><div style='height:300px'></div></div>\
+         <div style='overflow:hidden;width:100px;height:100px' data-fl-scroll-offset='0 70'>\
+         <section style='height:80px'><div style='position:sticky;top:0;height:20px'></div></section>\
+         <div style='height:300px'></div></div>\
+         <div style='overflow:hidden;width:100px;height:100px' data-fl-scroll-offset='0 5'>\
+         <div style='height:30px'></div><div style='position:sticky;top:10px;height:20px'></div>\
+         <div style='height:300px'></div></div></body></html>",
+    );
+    let rel = |container: &str, sticky: &str| {
+        s.elements[sticky].border_box.y - s.elements[container].border_box.y
+    };
+    assert_eq!(s.elements["1/0"].scroll_offset, [0.0, 50.0]);
+    assert_eq!(rel("1/0", "1/0/0"), 0.0);
+    assert_eq!(rel("1/1", "1/1/0/0"), -10.0);
+    assert_eq!(rel("1/2", "1/2/1"), 25.0);
+}
