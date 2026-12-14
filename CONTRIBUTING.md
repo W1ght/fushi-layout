@@ -16,11 +16,18 @@ English contributions are welcome; maintainers reply in the language you write i
 
 ## 3. 本地必须通过
 
+**推送前运行 preverify**：
+
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+node tools/preverify.mjs
 ```
+
+它按 CI 的口径一次跑完 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`（Windows 上再加 `windows-skia` feature 跑一遍）、`cargo test --locked`、覆盖与 ratchet 守卫、内置第三方 crate 守卫、第三方许可声明，以及全部 `.mjs` 语法检查和 Node 单测（真浏览器测试除外）。互不依赖的步骤并行跑，任何一步失败就停下，最后打印汇总；各步日志写在 `target/preverify/logs/`。
+
+- 改了 `crates/`、`third_party/`、`Cargo.*` 或 `conformance/{corpus,fonts,matrix.toml}` 时，还会做一次确定性转储，并和 main 最新一次 CI 的同平台摘要比对（需要已登录的 `gh`）。比出差异只作提示，加 `--strict-baseline` 才判红。`--determinism always|never` 可以强制开或关。
+- 在 Windows 上，如果装了带 cargo 和 node 的 WSL 发行版，会把同一份工作区放进 WSL，跑一遍 Linux 版 `cargo test` 和确定性转储，再和 Windows 的转储逐字节比对，不一致判红。`--wsl never` 可以关掉。
+- `--pixel`（仅 Windows）：跑 Windows 原生绘制端测试；同时给了 `--chrome` 或 `--reference` 时，再用 `windows-skia` 和 `FL_GLYPH_METRICS=directwrite` 跑像素基准，结果只作报告。
+- `fl_script` 的墙钟上限测试在 debug 构建下会随机器负载抖动，所以 preverify 用 `--release` 跑这个 crate，其余 crate 和 CI 一样用 debug。
 
 改了引擎或语料时，再跑对照（见 [docs/conformance.md](docs/conformance.md)），并在 PR 里贴出受影响格子的前后通过数。
 
