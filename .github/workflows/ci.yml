@@ -667,7 +667,7 @@ jobs:
           retention-days: 1
       # compare_refs 单测在 reference-tests 里构建 debug 版 fl-conformance：一并编译，写回的缓存才包含它的依赖。
       - name: 补齐 rust-cache 的 debug 依赖
-        run: cargo build -q -p fl_conformance
+        run: cargo build --locked -q -p fl_conformance
       # Math.tanh 与参考端一致性哨兵（third_party/rquickjs-sys/PATCHES.md P10）：Chrome 158 的 Math.tanh 是本机
       # glibc 的 tanh。在这台与生成参考答案同种的 runner 上，用 C 程序调用 glibc tanh 输出约 4.9 万个输入
       # （含 expm1 归约 k 的取整边界）的位模式，与引擎 QuickJS 的移植实现逐位比较；runner 的 glibc 一变就判红。
