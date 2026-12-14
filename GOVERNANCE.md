@@ -4,7 +4,7 @@
 
 | 角色 | 谁 | 权限 / 职责 |
 |---|---|---|
-| Maintainer | @hajisensai | 合并 PR、最终裁定、发布、改本文件 |
+| Maintainer | @hajisensai、@W1ght | 合并 PR、最终裁定、发布、改本文件 |
 | Script owner | `conformance/scripts.toml` 里各文字的 `owners` | 审该文字的 PR（CODEOWNERS 自动请求）、分歧初审 |
 | Contributor | 任何人 | 认领格子、提 PR、提用例、报对照失败 |
 
@@ -12,8 +12,10 @@ Script owner 由本人在 PR 里自荐、Maintainer 合并即生效；连续 90 
 
 ## 合并规则
 
-- `main` 只收 PR，CI 全绿 + 至少一个审查通过才能合并。改到某文字的 PR 需要该文字 owner（有的话）审过。
-- 公共契约（`crates/fl_tree` 的格式、引擎对外 API）、容差、矩阵维度、仲裁顺序的变更需要 Maintainer 批准。
+- `main` 只收 PR，CI 全绿、审查对话全部解决才能合并。
+- 任一 Maintainer 可以直接合并，包括自己开的 PR，不要求第二个人审批。审查照常做，但只有阻断项和应修项挡合并；建议项另开 issue / PR 跟进。
+- 改到某文字的 PR 会自动请求该文字 owner（有的话）审查，owner 的意见由合并的 Maintainer 处理，不作为硬门槛。
+- 公共契约（`crates/fl_tree` 的格式、引擎对外 API）、容差、矩阵维度、仲裁顺序的变更由任一 Maintainer 决定。
 
 ## 参考答案的仲裁顺序
 
