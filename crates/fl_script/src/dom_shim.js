@@ -2451,6 +2451,22 @@ function installDom(global, native, options) {
       }
     },
     reportError,
+    // anim_shim.js（Web Animations / CSS 动画与过渡）用的内部构件，只交给 Rust 转手，不挂到全局。
+    animationHooks: {
+      __proto__: null,
+      Event,
+      EventTarget,
+      Element,
+      Document,
+      DOMException,
+      documentNode,
+      wrapNode,
+      idOf,
+      perfNow,
+      reportError,
+      dispatch: originalDispatch,
+      camelToKebab,
+    },
     // 原生桥遇到无效节点句柄（伪造、越界、已回收或代际不符）时经它抛 DOMException。
     invalidNodeError(message) {
       return new DOMException(message, 'InvalidStateError');

@@ -84,6 +84,10 @@
       "pass": 6,
       "total": 6
     },
+    "dict-mdx/animations": {
+      "pass": 0,
+      "total": 9
+    },
     "dict-mdx/block-inline": {
       "pass": 15,
       "total": 15

@@ -1436,7 +1436,7 @@ impl ScriptDom {
         true
     }
 
-    fn computed_style_with(
+    pub(crate) fn computed_style_with(
         &self,
         id: NodeId,
         rules: &[CompiledRule],
@@ -1496,7 +1496,7 @@ impl ScriptDom {
     }
 
     /// 文档样式表规则，选择器预先编译（非法选择器记为 `None`，整条规则丢弃）。
-    fn compiled_stylesheet_rules(&self) -> Vec<CompiledRule> {
+    pub(crate) fn compiled_stylesheet_rules(&self) -> Vec<CompiledRule> {
         let mut poll = Poller::new();
         let mut out = Vec::new();
         for rule in self.collect_inline_css_rules() {
@@ -1513,7 +1513,7 @@ impl ScriptDom {
 }
 
 /// 选择器已编译的样式规则。
-struct CompiledRule {
+pub(crate) struct CompiledRule {
     selector: Option<SelectorList>,
     decls: Vec<Declaration>,
 }

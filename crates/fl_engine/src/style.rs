@@ -53,6 +53,8 @@ use font_units::FontUnits;
 #[path = "css_colors.rs"]
 mod css_colors;
 use css_colors::parse_color;
+#[path = "animation/mod.rs"]
+pub(crate) mod animation;
 #[path = "decoration.rs"]
 pub(crate) mod decoration;
 #[path = "emphasis_style.rs"]
@@ -751,6 +753,18 @@ enum Origin {
 /// 未分层规则的层序（CSS Cascade 5：普通声明里未分层规则高于任何具名层）。
 const UNLAYERED: u32 = u32::MAX;
 
+/// 级联来源段（CSS Cascade 5 §6.1，升序即优先级升序）。
+const BAND_UA: u8 = 0;
+const BAND_AUTHOR: u8 = 1;
+const BAND_INLINE: u8 = 2;
+/// 动画来源：作者普通声明之上、`!important` 之下。
+const BAND_ANIMATION: u8 = 3;
+const BAND_AUTHOR_IMPORTANT: u8 = 4;
+const BAND_INLINE_IMPORTANT: u8 = 5;
+const BAND_UA_IMPORTANT: u8 = 6;
+/// 过渡来源：高于所有来源。
+const BAND_TRANSITION: u8 = 7;
+
 /// 单条 CSS 声明（含是否携带 `!important`）。
 #[derive(Debug, Clone)]
 struct Declaration {
@@ -837,12 +851,16 @@ struct CascadeTree<'a> {
     dom: &'a DomTree,
     viewport_w: f64,
     viewport_h: f64,
+    /// 脚本快照带来的动画状态与元素序号。
+    anim: &'a animation::TreeState,
 }
 
 /// 已解析的样式表集合（含收集到的 `@font-face` 与规则列表）。
 pub struct StyleEngine {
     pub(crate) quirks: bool,
     rules: Vec<StyleRule>,
+    /// `@keyframes` 规则（文档顺序；同名取最后一条媒体条件成立的）。
+    keyframes: Vec<animation::keyframes::KeyframesRule>,
     fonts: FontRegistry,
     next_order: usize,
     layer_names: Vec<String>,
@@ -862,6 +880,7 @@ pub fn load_document_styles(
     let mut engine = StyleEngine {
         quirks: false,
         rules: Vec::new(),
+        keyframes: Vec::new(),
         fonts: FontRegistry::new(),
         next_order: 0,
         layer_names: Vec::new(),
@@ -1000,8 +1019,12 @@ impl StyleEngine {
             if let Some(condition) = strip_prefix_ci(header, "@media") {
                 // 视口在 compute_tree_with_viewport 时才确定；保留规则原始顺序与层。
                 let start = self.rules.len();
+                let keyframes_start = self.keyframes.len();
                 self.parse_stylesheet(body, origin, layer, css_dir, fonts);
                 for rule in &mut self.rules[start..] {
+                    rule.media.push(condition.to_ascii_lowercase());
+                }
+                for rule in &mut self.keyframes[keyframes_start..] {
                     rule.media.push(condition.to_ascii_lowercase());
                 }
                 continue;
@@ -1010,6 +1033,16 @@ impl StyleEngine {
                 if supports::enabled(condition) {
                     self.parse_stylesheet(body, origin, layer, css_dir, fonts);
                 }
+                continue;
+            }
+            // CSS Animations 1 §4：`@keyframes`（含 `-webkit-` 别名）。名字非法的整条忽略。
+            if let Some(name) = strip_prefix_ci(header, "@keyframes")
+                .or_else(|| strip_prefix_ci(header, "@-webkit-keyframes"))
+                .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+                .and_then(animation::keyframes::parse_name)
+            {
+                self.keyframes
+                    .push(animation::keyframes::parse_body(name, Vec::new(), body));
                 continue;
             }
             if header.starts_with('@') {
@@ -1067,10 +1100,12 @@ impl StyleEngine {
         let mut styles: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         if let Some(root) = dom.document_element() {
             let root_style = ComputedStyle::root_default(INITIAL_FONT_SIZE_PX, LineHeight::Normal);
+            let anim = animation::TreeState::from_dom(dom);
             let tree = CascadeTree {
                 dom,
                 viewport_w,
                 viewport_h,
+                anim: &anim,
             };
             self.compute_node(
                 &tree,
@@ -1105,6 +1140,7 @@ impl StyleEngine {
             dom,
             viewport_w,
             viewport_h,
+            anim,
         } = *tree;
         let is_root = pseudo.is_none() && dom.document_element() == Some(id);
         let mut style = if is_root {
@@ -1144,7 +1180,8 @@ impl StyleEngine {
         }
 
         // CSS Cascade 5 §6：每条声明独立按 (priority_band, layer_rank, specificity, order, decl_idx) 排序。
-        // priority_band：0=UA普通, 1=作者普通, 2=行内普通, 3=作者!important, 4=行内!important, 5=UA!important。
+        // priority_band 见 BAND_* 常量：UA 普通 < 作者普通 < 行内普通 < 动画 < 作者 !important
+        // < 行内 !important < UA !important < 过渡。
         type DeclKey = (u8, u32, (u32, u32, u32), usize, usize);
         let mut decl_stream: Vec<(DeclKey, &str, &str)> = Vec::new();
         for rule in &self.rules {
@@ -1157,10 +1194,10 @@ impl StyleEngine {
             {
                 for (di, d) in rule.decls.iter().enumerate() {
                     let (band, layer_rank) = match (rule.origin, d.important) {
-                        (Origin::Ua, false) => (0u8, rule.layer),
-                        (Origin::Author, false) => (1u8, rule.layer),
-                        (Origin::Author, true) => (3u8, u32::MAX - rule.layer),
-                        (Origin::Ua, true) => (5u8, u32::MAX - rule.layer),
+                        (Origin::Ua, false) => (BAND_UA, rule.layer),
+                        (Origin::Author, false) => (BAND_AUTHOR, rule.layer),
+                        (Origin::Author, true) => (BAND_AUTHOR_IMPORTANT, u32::MAX - rule.layer),
+                        (Origin::Ua, true) => (BAND_UA_IMPORTANT, u32::MAX - rule.layer),
                     };
                     decl_stream.push((
                         (band, layer_rank, rule.selector.specificity, rule.order, di),
@@ -1176,7 +1213,11 @@ impl StyleEngine {
             .map(parse_declarations)
             .unwrap_or_default();
         for (di, d) in inline_decls.iter().enumerate() {
-            let band = if d.important { 4u8 } else { 2u8 };
+            let band = if d.important {
+                BAND_INLINE_IMPORTANT
+            } else {
+                BAND_INLINE
+            };
             decl_stream.push((
                 (band, UNLAYERED, (0, 0, 0), usize::MAX, di),
                 d.key.as_str(),
@@ -1221,6 +1262,31 @@ impl StyleEngine {
             }
         }
 
+        // CSS Animations / Transitions / Web Animations：取样结果作为动画来源与过渡来源的声明插回级联。
+        let animated = self.animated_declarations(
+            anim,
+            (viewport_w, viewport_h),
+            id,
+            pseudo,
+            &decl_stream,
+            &style,
+            parent_style,
+        );
+        for (i, (band, k, v)) in animated.iter().enumerate() {
+            if k.starts_with("--") {
+                style.custom_props.insert(k.clone(), v.clone());
+            } else {
+                decl_stream.push((
+                    (*band, UNLAYERED, (0, 0, 0), usize::MAX, i),
+                    k.as_str(),
+                    v.as_str(),
+                ));
+            }
+        }
+        if !animated.is_empty() {
+            decl_stream.sort_by_key(|&(key, _, _)| key);
+        }
+
         // 第二遍：先应用 `font-size`、`writing-mode`、`direction`，使后续 `em` 与逻辑属性基于最终值计算。
         // 主题属性先于 UA 控件颜色求值，普通作者色仍按原有级联顺序处理。
         for &(_, key, raw) in &decl_stream {
@@ -1247,7 +1313,7 @@ impl StyleEngine {
                 dom,
                 id,
                 decl_stream.iter().filter_map(|&((band, ..), key, val)| {
-                    matches!(band, 1..=4).then_some((key, val))
+                    matches!(band, BAND_AUTHOR..=BAND_INLINE_IMPORTANT).then_some((key, val))
                 }),
             );
         }
@@ -1344,7 +1410,7 @@ impl StyleEngine {
                     resolved = metrics.resolve(&resolved);
                 }
                 apply_declaration(&mut style, parent_style, k, &resolved, len_ctx);
-                if band == 0 && k == "border" {
+                if band == BAND_UA && k == "border" {
                     if let Some(button) = style.button {
                         button.border(&mut style);
                     }
@@ -1481,6 +1547,58 @@ impl StyleEngine {
         }
         out.insert(id, style);
         None
+    }
+}
+
+impl StyleEngine {
+    /// 元素（或伪元素）上 CSS 动画、脚本动画与脚本触发过渡的取样结果：`(来源段, 属性, 值)`。
+    #[allow(clippy::too_many_arguments)]
+    fn animated_declarations(
+        &self,
+        anim: &animation::TreeState,
+        (vw, vh): (f64, f64),
+        id: NodeId,
+        pseudo: Option<Pseudo>,
+        decl_stream: &[((u8, u32, (u32, u32, u32), usize, usize), &str, &str)],
+        style: &ComputedStyle,
+        parent: &ComputedStyle,
+    ) -> Vec<(u8, String, String)> {
+        let pseudo_name = match pseudo {
+            None => "",
+            Some(Pseudo::Before) => "::before",
+            Some(Pseudo::After) => "::after",
+            Some(Pseudo::Marker) => "::marker",
+        };
+        let has_css = decl_stream
+            .iter()
+            .any(|(_, k, _)| k.starts_with("animation") || k.starts_with("-webkit-animation"));
+        if !has_css && !anim.has_script_animations(id) {
+            return Vec::new();
+        }
+        let cascaded: Vec<(u8, &str, String)> = decl_stream
+            .iter()
+            .map(|&((band, ..), k, v)| (band, k, resolve_vars(v, &style.custom_props)))
+            .collect();
+        let el = animation::Element {
+            node: id,
+            pseudo: pseudo_name,
+            cascaded: &cascaded,
+            normal_max: BAND_INLINE,
+            current_color: style.color,
+            parent_color: parent.color,
+            parent_font_size: parent.font_size,
+        };
+        let media_ok = |conds: &[String]| conds.iter().all(|q| media::matches(q, vw, vh));
+        let out = animation::compute(&self.keyframes, &media_ok, anim, &el);
+        out.animation
+            .into_iter()
+            .map(|(k, v)| (BAND_ANIMATION, k, v))
+            .chain(
+                out.transition
+                    .into_iter()
+                    .map(|(k, v)| (BAND_TRANSITION, k, v)),
+            )
+            .collect()
     }
 }
 

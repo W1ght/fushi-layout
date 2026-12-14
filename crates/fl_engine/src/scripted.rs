@@ -109,8 +109,12 @@ fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
             .is_some_and(|rest| rest.trim_start().starts_with('{'))
         {
             has_font = true;
-        } else if !rule.starts_with("media ") {
-            return Err("对照快照的内联样式只允许 @media 与锁定的 @font-face".into());
+        } else if !(rule.starts_with("media ")
+            || rule.starts_with("keyframes ")
+            || rule.starts_with("-webkit-keyframes "))
+        {
+            // @keyframes 只声明动画关键帧，不引入外部资源。
+            return Err("对照快照的内联样式只允许 @media、@keyframes 与锁定的 @font-face".into());
         }
     }
     if !has_font {

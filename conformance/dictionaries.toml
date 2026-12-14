@@ -21,6 +21,7 @@ capabilities = [
   "positioning",           # relative / absolute / float
   "box-decoration",        # border-radius、box-shadow、background-image、渐变
   "transforms-transitions",# transform、transition、animation、filter
+  "animations",            # @keyframes 动画、脚本触发的过渡、element.animate()：按参考端 finish() 后的静止状态取值
   "web-fonts",             # @font-face，字体文件来自 MDD
   "media-queries",
   "images",                # MDD 里的 png/jpg/gif/svg
