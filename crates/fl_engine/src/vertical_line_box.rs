@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use std::collections::BTreeMap;
 
 use super::{
-    pick_font_for_cluster, record_inline_bound, InlineItem, InlinePayload, LayoutContext,
-    LineHeight, NodeId, Rect,
+    pick_font_for_cluster, record_inline_bound, InlineEdge, InlineItem, InlinePayload,
+    LayoutContext, LineHeight, LineVisualOrder, NodeId, Rect,
 };
 use crate::style::ComputedStyle;
 use crate::text::snap_layout_unit;
@@ -73,6 +73,82 @@ pub(super) fn vertical_pass_sides(style: &ComputedStyle) -> [usize; 2] {
 }
 
 impl LayoutContext<'_> {
+    /// 双向重排后，把列内行内盒的行内轴边缘挂到盒在本列视觉范围的两端（Blink
+    /// `InlineLayoutStateStack::ComputeInlinePositions` 按盒子项重排后的视觉范围放置
+    /// `margin_line_left` / `margin_line_right`）：排版时的前边（行左）挂在盒内最先摆放的项上，
+    /// 后边（行右）挂在最后摆放的项上。收集时边缘按盒的方向分到首末片段；没有边缘需要移动时
+    /// （包括不重排的列）原样返回。同一项上的多个边缘保持内层盒在前（见 [`Self::vertical_inline_edges`]）。
+    pub(super) fn place_vertical_edges_visually<'i>(
+        &self,
+        items: &'i [InlineItem],
+        visual: &LineVisualOrder,
+        container: NodeId,
+        pass_top: usize,
+    ) -> std::borrow::Cow<'i, [InlineItem]> {
+        if items.iter().all(|it| it.edges.is_empty()) {
+            return std::borrow::Cow::Borrowed(items);
+        }
+        let mut rank = vec![0_usize; items.len()];
+        for (r, (li, _)) in visual.visual_items().into_iter().enumerate() {
+            rank[li] = r;
+        }
+        // 元素到容器的深度（越深越靠内）；`None` 表示不在 `elem` 之内。
+        let depth_within = |elem: NodeId, mut node: NodeId| -> Option<usize> {
+            let mut depth = 0;
+            loop {
+                if node == elem {
+                    return Some(depth);
+                }
+                if node == container {
+                    return None;
+                }
+                node = self.dom.node(node).parent?;
+                depth += 1;
+            }
+        };
+        let box_depth = |elem: NodeId| -> usize {
+            let mut depth = 0;
+            let mut node = elem;
+            while node != container {
+                match self.dom.node(node).parent {
+                    Some(parent) => node = parent,
+                    None => break,
+                }
+                depth += 1;
+            }
+            depth
+        };
+        // （目标项, 盒深度, 原顺序, 边缘）
+        let mut placed: Vec<(usize, usize, usize, InlineEdge)> = Vec::new();
+        let mut moved = false;
+        for (li, it) in items.iter().enumerate() {
+            for &edge in &it.edges {
+                let members = (0..items.len())
+                    .filter(|&j| depth_within(edge.elem, items[j].owner_elem).is_some());
+                let target = if edge.side == pass_top {
+                    members.min_by_key(|&j| rank[j])
+                } else {
+                    members.max_by_key(|&j| rank[j])
+                }
+                .unwrap_or(li);
+                moved |= target != li;
+                placed.push((target, box_depth(edge.elem), placed.len(), edge));
+            }
+        }
+        if !moved {
+            return std::borrow::Cow::Borrowed(items);
+        }
+        placed.sort_by_key(|&(target, depth, seq, _)| (target, std::cmp::Reverse(depth), seq));
+        let mut out = items.to_vec();
+        for it in &mut out {
+            it.edges.clear();
+        }
+        for (target, _, _, edge) in placed {
+            out[target].edges.push(edge);
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
     /// 在排版位置 `y` 依次放下 `item` 上挂在物理边 `side` 的行内盒边缘（`leading` 为 1 时是
     /// 排版顺序中的前边）（CSS Inline §2：外边距
     /// 只占行内空间，边框与内边距计入盒片段），返回之后的位置。前边从外层盒到内层盒，

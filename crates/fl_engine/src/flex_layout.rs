@@ -1524,6 +1524,7 @@ impl LayoutContext<'_> {
         let saved_boxes = std::mem::take(&mut self.box_rects);
         let saved_atomics = std::mem::take(&mut self.atomic_boxes);
         let saved_carets = std::mem::take(&mut self.cluster_caret_end);
+        let saved_caret_starts = std::mem::take(&mut self.vertical_caret_start);
         let saved_log = self.collapse_log.take();
         let saved_markers = std::mem::take(&mut self.marker_edges);
         let saved_splits = std::mem::take(&mut self.split_inlines);
@@ -1537,6 +1538,7 @@ impl LayoutContext<'_> {
         self.box_rects = saved_boxes;
         self.atomic_boxes = saved_atomics;
         self.cluster_caret_end = saved_carets;
+        self.vertical_caret_start = saved_caret_starts;
         self.tracks.rollback(saved_display_len);
         self.display_items.truncate(saved_display_len);
         for (tid, rects) in saved_text_rects {
