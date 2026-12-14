@@ -47,10 +47,20 @@ mod floats;
 mod grid;
 #[path = "marker.rs"]
 mod marker;
+#[path = "table_algo.rs"]
+mod table_algo;
+#[path = "table_anon.rs"]
+mod table_anon;
+#[path = "table_borders.rs"]
+mod table_borders;
+#[path = "table_grid.rs"]
+mod table_grid;
 #[path = "table_layout.rs"]
 mod table_layout;
 #[path = "table_paint.rs"]
 mod table_paint;
+#[path = "table_vertical.rs"]
+mod table_vertical;
 use crate::style::FloatSide;
 use crate::style::{
     AlignItems, BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens,
@@ -493,6 +503,9 @@ pub(crate) fn layout_scene(
     let (dom, styles) = generated
         .as_ref()
         .map_or((source_dom, source_styles), |(d, s)| (d, s));
+    // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
+    let anonymous = table_anon::expand(dom, styles);
+    let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let mut ctx = LayoutContext {
         ink: decoration_paint::InkSource::new(mode),
         dom,
@@ -2607,6 +2620,9 @@ impl<'a> LayoutContext<'a> {
         if style.display == Display::None {
             return (0.0, 0.0);
         }
+        if style.table.role == crate::style::TableRole::Table && style.writing_mode.is_vertical() {
+            return self.table_vertical_intrinsic(id);
+        }
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         if matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active {
             return self.vertical_flex_intrinsic_heights(id, &style, &children);
@@ -2847,6 +2863,17 @@ impl<'a> LayoutContext<'a> {
         // 若竖排父盒内的子块为正交横排流（horizontal-tb），建立独立横排 BFC 排版。
         if !is_root_html && style.writing_mode == WritingMode::HorizontalTb {
             return self.layout_orthogonal_horizontal_block(id, origin_x, avail_y, &style);
+        }
+        // 竖排表格：列沿物理竖直方向排列，行沿块轴推进（见 table_vertical.rs）。
+        if !is_root_html && style.table.role == crate::style::TableRole::Table {
+            return self.layout_vertical_table(
+                id,
+                origin_x,
+                avail_y,
+                containing_height,
+                is_bfc_root,
+                content_height_override,
+            );
         }
 
         let effective_wm = if is_root_html {
@@ -3355,6 +3382,10 @@ impl<'a> LayoutContext<'a> {
         rect: Rect,
     ) {
         let style = self.style(id);
+        // CSS 2.2 §17.6.1.1：`empty-cells: hide` 的空单元格不绘制背景与边框。
+        if self.hides_empty_cell(id) {
+            return;
+        }
         if style.display == Display::Inline {
             if let Some(parts) = self.tracks.fragments.get(&id) {
                 Self::paint_inline_surface(style, scene, scale, parts);
@@ -3389,6 +3420,10 @@ impl<'a> LayoutContext<'a> {
             }
         } else {
             crate::style::gradient::enqueue(scene, style, rect, radii, transformed);
+        }
+        // 列组与列的背景位于表格背景之上、行组背景之下（CSS 2.2 §17.5.1）。
+        if style.table.role == crate::style::TableRole::Table {
+            self.paint_table_columns(id, scene, transformed);
         }
         crate::style::shadow::enqueue(scene, style, rect, true);
         let [t, r, b, l] = scaled_widths;

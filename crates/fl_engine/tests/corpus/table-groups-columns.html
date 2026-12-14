@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>行组与列组：thead/tfoot 次序、col/colgroup 宽度与背景层叠（CSS 2.2 §17.5.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { border-spacing: 2px; margin-bottom: 10px; background: #f4f4f4; }
+td, th { padding: 2px 5px; }
+colgroup.g { background: #fde; }
+col.c { background: #dfe; width: 90px; }
+thead { background: #cdf; }
+tfoot { background: #ffc; }
+tr.r { background: #fcc; }
+td.cell { background: #ccc; }
+</style>
+</head>
+<body>
+<table>
+  <colgroup class="g" span="2"></colgroup>
+  <colgroup><col class="c"><col></colgroup>
+  <tfoot><tr><td>foot</td><td>f</td><td>f</td><td>f</td></tr></tfoot>
+  <tbody><tr><td>body</td><td>b</td><td>b</td><td>b</td></tr>
+  <tr class="r"><td>row bg</td><td class="cell">cell bg</td><td>r</td><td>r</td></tr></tbody>
+  <thead><tr><th>head</th><th>h</th><th>h</th><th>h</th></tr></thead>
+</table>
+<table>
+  <col span="2" style="width: 50px; background: #def">
+  <col style="background: #efd">
+  <tr><td colspan="3">spanning three colored columns</td></tr>
+  <tr><td>a</td><td>b</td><td>c</td></tr>
+</table>
+</body>
+</html>
