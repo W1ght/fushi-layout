@@ -1,5 +1,5 @@
 //! 仅供对照使用的 CPU 绘制端。使用布局时持有的字体实例，不查询系统字体或再次整形。
-use crate::layers;
+use crate::{glyph_mask, layers};
 use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
@@ -140,6 +140,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut consumed = None;
+    let mut text = glyph_mask::Cache::default();
     for (index, item) in frame.commands.iter().enumerate() {
         if consumed == Some(index) {
             continue;
@@ -237,6 +238,24 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     .get(*font)
                     .and_then(|f| f.rustybuzz_face(*font_weight))
                     .ok_or("未注册的字体")?;
+                if color[3] == 0 {
+                    continue;
+                }
+                // 参考端 Chrome Linux 经 Skia 的 Fontations 后端出字形蒙版；能覆盖的字体与变换都按同一管线绘制。
+                let run = glyph_mask::Run {
+                    font: faces[*font],
+                    font_index: *font,
+                    font_weight: *font_weight,
+                    font_size: *font_size,
+                    dpr,
+                    linear: *linear,
+                    glyphs,
+                    color: *color,
+                    opaque_target: stack.is_empty(),
+                };
+                if glyph_mask::draw(&mut surface, &mut text, &run)? {
+                    continue;
+                }
                 let scale = (*font_size * dpr / f64::from(face.units_per_em())) as f32;
                 let brush = paint(*color);
                 let [a, b, c, d] = linear.map(|k| k as f32 * scale);
