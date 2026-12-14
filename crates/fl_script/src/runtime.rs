@@ -1569,6 +1569,12 @@ impl Worker {
             owner: base.as_ref().map(|b| b.owner),
             origin: base.as_ref().map_or(FrameOrigin::Tuple, |b| b.origin),
         });
+        // 垫片（dom_shim.js + web_shim.js，约 270 KB 源码）的编译与安装是与输入无关的固定开销，
+        // 不计入本次宿主调用的墙钟：期间暂停墙钟截止，装完把截止时刻顺延所用时间。墙钟只约束
+        // 文档解析与页面脚本；垫片仍受确定性的执行步预算与宿主取消约束。否则垫片编译在机器高负载
+        // 时就能单独吃满一次调用的墙钟上限（会话初始化与 open_frame 都经过这里）。
+        let shim_started = Instant::now();
+        let paused_deadline = shared.guard.deadline.take();
         let installed =
             context.with(
                 |ctx| match install_shim(&ctx, &shared, time_origin, max_error_bytes) {
@@ -1583,6 +1589,12 @@ impl Worker {
                     Err(e) => Err(e.to_string()),
                 },
             );
+        if let Some(deadline) = paused_deadline {
+            shared
+                .guard
+                .deadline
+                .set(Some(deadline + shim_started.elapsed()));
+        }
         let (entry, wrap_node, global) = match installed {
             Ok(parts) => parts,
             Err(detail) => {
