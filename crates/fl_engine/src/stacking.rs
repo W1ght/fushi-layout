@@ -67,6 +67,11 @@ impl LayoutContext<'_> {
                     || s.stacking.any_box()
                     // CSS Conditional 5：size / inline-size 容器隐含布局包含。
                     || s.container_inline_size))
+            // CSS Contain 2 §3.2/§3.3：布局、绘制包含（含 content-visibility 隐含的包含）
+            // 建立层叠上下文；生效条件（Blink `IsEligibleForPaintOrLayoutContainment`）
+            // 已排除非原子行内盒与表格内部盒。
+            || s.contains_layout()
+            || s.contains_paint()
     }
 
     /// 元素作为图层时的层级。`None` 表示它随所在阶段在流内绘制。
@@ -92,6 +97,10 @@ impl LayoutContext<'_> {
 
     /// 绘制时逐个访问的元素子节点。关闭的 `details` 只绘制 `summary`。
     fn painted_children(&self, id: NodeId) -> Vec<NodeId> {
+        // `content-visibility` 跳过的内容仍排版，但不绘制（见 `overflow_layout`）。
+        if self.skips_contents(id) {
+            return Vec::new();
+        }
         let closed =
             self.dom.tag_name(id) == Some("details") && self.dom.attr(id, "open").is_none();
         let mut out = Vec::new();
@@ -125,7 +134,8 @@ impl LayoutContext<'_> {
     /// 溢出裁剪的绘制范围：内边距盒，只裁剪的那一轴，另一轴放开到视口。
     pub(super) fn overflow_clip(&self, id: NodeId, scale: BoxScale) -> Option<Clip> {
         let style = self.style(id);
-        let (cx, cy) = (style.overflow_x.clips(), style.overflow_y.clips());
+        // paint 包含两轴都裁剪（见 `overflow_layout::clip_axes`）。
+        let (cx, cy) = self.clip_axes(style);
         if !cx && !cy {
             return None;
         }
@@ -149,11 +159,22 @@ impl LayoutContext<'_> {
             bounds.y = 0.;
             bounds.height = self.viewport_height;
         }
-        let radii = if cx && cy {
+        let mut radii = if cx && cy {
             crate::style::inset_radii(scale.radii(style, rect), scaled_widths)
         } else {
             [[0.; 2]; 4]
         };
+        // CSS Overflow 4 `overflow-clip-margin`：两轴都为 clip（或 paint 包含）时外扩裁剪框。
+        if let Some((margin_bounds, margin_radii)) = self.overflow_clip_margin(
+            style,
+            rect,
+            scaled_widths,
+            scale.widths(style.padding),
+            scale.radii(style, rect),
+        ) {
+            bounds = margin_bounds;
+            radii = margin_radii;
+        }
         // 无变换、无圆角的矩形溢出裁剪与背景在同一 CSS 像素边界对齐。
         // 分数裁剪会令 Skia 切换到掩码合成，连远离裁边的图标也会受影响。
         if !scale.active && radii == [[0.; 2]; 4] {
@@ -186,16 +207,17 @@ impl LayoutContext<'_> {
                 break;
             }
             let s = self.style(ancestor);
+            // 包含块判定与 `position_layout` 相同：Blink `ComputeIsAbsoluteContainer` /
+            // `ComputeIsFixedContainer`（变换、滤镜、布局 / 绘制包含等）。
             let contains = s.display != Display::Contents
                 && match escaping {
-                    Position::Absolute => {
-                        s.position != Position::Static || !s.transforms.is_empty()
-                    }
-                    Position::Fixed => !s.transforms.is_empty(),
+                    Position::Absolute => s.contains_absolute(),
+                    Position::Fixed => s.contains_fixed(),
                     _ => true,
                 };
             if contains {
-                if s.overflow_x.clips() || s.overflow_y.clips() {
+                let (cx, cy) = self.clip_axes(s);
+                if cx || cy {
                     clippers.push(ancestor);
                 }
                 escaping = s.position;

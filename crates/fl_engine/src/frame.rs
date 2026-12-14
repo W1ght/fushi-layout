@@ -1060,6 +1060,18 @@ impl PaintRuns {
             .push(self.entries.len());
         self.entries.push((owner, linear, Some(item)));
     }
+    /// 行内截断（`text-overflow` / line-clamp）需要就地隐藏一段区间内的字形与装饰线。
+    /// 置为 `None` 的项与 [`Self::discard`] 一样不再绘制。
+    pub(crate) fn items_mut(
+        &mut self,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (usize, &mut Option<DisplayItem>)> {
+        let start = range.start;
+        self.entries[range]
+            .iter_mut()
+            .enumerate()
+            .map(move |(i, (_, _, item))| (start + i, item))
+    }
     /// 中间的弹性项目重排时保留后续项目及其索引，避免撤销兄弟节点的绘制命令。
     pub fn discard(&mut self, range: std::ops::Range<usize>) {
         for (_, _, item) in &mut self.entries[range] {

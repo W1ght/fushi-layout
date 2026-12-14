@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>竖排 -webkit-line-clamp：截断列放省略号，自动宽度截到截断列；rl 保持右侧、lr 保持左侧；跨后代块累计列数</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese), var(--fl-font-latin); }
+.c { writing-mode: vertical-rl; display: -webkit-box; -webkit-box-orient: vertical; height: 90px; overflow: hidden; border: 1px solid #999; margin-bottom: 6px; padding: 2px 4px; }
+.lr { writing-mode: vertical-lr; }
+p { margin: 0 0 0 6px; }
+</style>
+</head>
+<body>
+<div class="c" style="-webkit-line-clamp:2">辞書の定義は二列で切り詰められ、その後の文章は隠れる</div>
+<div class="c lr" style="-webkit-line-clamp:2">左から右へ進む列でも二列目の末尾に省略記号を置く</div>
+<div class="c" style="-webkit-line-clamp:3"><p>最初の段落は一列</p><p>二つ目の段落は少し長めの文章で二列に渡る</p><p>三つ目は表示されない</p></div>
+<div class="c" style="-webkit-line-clamp:4">短い本文</div>
+<div class="c" style="-webkit-line-clamp:1; width:80px">幅を指定した箱は幅が変わらない長い文章</div>
+</body>
+</html>

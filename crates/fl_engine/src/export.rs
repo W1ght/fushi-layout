@@ -165,6 +165,7 @@ mod tests {
             viewport_width: 360.0,
             viewport_height: 640.0,
             device_pixel_ratio: 2.0,
+            scrollbar_theme: Default::default(),
         };
         let exported = dump(&cfg, tree);
         let parsed = LayoutDump::from_json(&exported.to_json()).unwrap();
@@ -229,6 +230,7 @@ mod tests {
             viewport_width: 360.0,
             viewport_height: 640.0,
             device_pixel_ratio: 2.0,
+            scrollbar_theme: Default::default(),
         };
         let exported = dump(&cfg, tree);
         let json = exported.to_json();

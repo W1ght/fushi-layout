@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>content-visibility：hidden 跳过内容、auto 首帧按视口 150% 外扩判断、contain-intrinsic-size auto</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.cv { width: 300px; background: #efe; margin: 0; }
+</style>
+</head>
+<body>
+<div class="cv" style="content-visibility:hidden"><p>hidden content still has geometry</p></div>
+<div class="cv" style="content-visibility:hidden; contain-intrinsic-size:auto 50px"><p>placeholder size</p></div>
+<div class="cv" style="content-visibility:auto; contain-intrinsic-size:auto 80px"><p>near the viewport, rendered</p><div style="height:120px"></div></div>
+<div style="height:3000px">spacer</div>
+<div class="cv" style="content-visibility:auto; contain-intrinsic-size:auto 80px"><p>far below, skipped</p><div style="height:300px"></div></div>
+<div class="cv" style="content-visibility:auto"><p>skipped without placeholder</p></div>
+</body>
+</html>

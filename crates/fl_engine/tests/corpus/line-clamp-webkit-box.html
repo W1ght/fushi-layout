@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>-webkit-line-clamp：查词弹窗释义截断、跨嵌套块计数、无后续内容不截断、不带前缀的 line-clamp 在 Chromium 158 无效</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.clamp { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; width: 200px; margin-bottom: 10px; border: 1px solid #aaa; padding: 4px; }
+.two { -webkit-line-clamp: 2; }
+.three { -webkit-line-clamp: 3; }
+p { margin: 6px 0; }
+</style>
+</head>
+<body>
+<div class="clamp two">to move quickly on foot, so that both feet are off the ground at the same time during each stride</div>
+<div class="clamp three"><p>1. a short sense</p><p>2. a longer sense that wraps across more than one line of the popup</p><p>3. hidden sense</p></div>
+<div class="clamp two">exactly one line</div>
+<div class="clamp two" style="height:100px">explicit height keeps its size while the text keeps wrapping onto more lines</div>
+<div class="clamp two"><span>nested <b>inline</b> content that wraps a few times inside the clamp</span></div>
+<div class="clamp two"><div style="display:flow-root">independent context lines are not counted at all here</div>after</div>
+<div style="width:200px; line-clamp:2; overflow:hidden">unprefixed line-clamp is ignored, so every line of this text stays visible</div>
+<div style="display:-webkit-box; -webkit-line-clamp:2; width:200px; overflow:hidden">horizontal webkit box is a flex container and does not clamp anything</div>
+<div style="display:-webkit-box; -webkit-box-pack:center; -webkit-box-align:center; width:200px; height:40px; border:1px solid"><span>a</span><span style="-webkit-box-flex:1">b</span></div>
+</body>
+</html>

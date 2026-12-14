@@ -223,6 +223,7 @@ pub fn lazy_load_deferred(loading: Option<&str>, source: &FrameSource) -> bool {
 }
 
 /// 已绘制好的子文档：物化后的帧，以及帧里每个字体（与 `frame.fonts` 下标一一对应）。
+#[derive(Clone)]
 pub(crate) struct Subframe {
     pub frame: Frame,
     pub fonts: Vec<LoadedFont>,

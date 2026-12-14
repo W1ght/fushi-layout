@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>绝对定位的静态位置：块之后、文字之后、行内父元素中、RTL</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.cb { position: relative; width: 280px; border: 1px solid #888; margin-bottom: 8px; }
+.a { position: absolute; width: 14px; height: 14px; background: #c96; }
+</style>
+</head>
+<body>
+<div class="cb"><div style="height:30px">block</div><div class="a"></div><div style="height:20px">after</div></div>
+<div class="cb">Text before <span class="a"></span> and text after.</div>
+<div class="cb">Lead <span style="font-size:20px">inline <span class="a" style="display:inline-block"></span> parent</span> tail</div>
+<div class="cb" dir="rtl">Right to left <span class="a"></span> words.</div>
+<div class="cb"><div class="a" style="left:auto; top:auto; margin:5px"></div><p style="margin:12px 0">margin</p></div>
+</body>
+</html>

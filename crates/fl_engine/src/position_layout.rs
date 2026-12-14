@@ -3,7 +3,7 @@
 use super::{
     snap_layout_unit, Direction, Display, LayoutContext, NodeId, NodeKind, Rect, WritingMode,
 };
-use crate::style::{ComputedStyle, Position};
+use crate::style::{ComputedStyle, Overflow, Position};
 
 fn inset_rect(r: Rect, [t, rgt, b, l]: [f64; 4]) -> Rect {
     Rect {
@@ -40,6 +40,8 @@ struct Axis {
     margins: [f64; 2],
     auto: [bool; 2],
     reversed: bool,
+    /// 本轴是包含块的块轴：两侧 auto 外边距在剩余空间为负时仍均分（Blink `ComputeMargins`）。
+    block_axis: bool,
     fallback: f64,
 }
 
@@ -55,7 +57,7 @@ impl Axis {
             (Some(x), Some(y)) => {
                 let extra = self.available - x - y - m - n - self.size;
                 let shift = match self.auto {
-                    [true, true] if extra >= 0. => extra / 2.,
+                    [true, true] if extra >= 0. || self.block_axis => extra / 2.,
                     [true, false] => extra,
                     [false, true] => 0.,
                     _ if self.reversed => extra,
@@ -74,11 +76,27 @@ impl LayoutContext<'_> {
             .is_some_and(|s| s.position.out_of_flow() && s.display != Display::Contents)
     }
 
+    /// 定位后代的包含块：内边距盒再扣除滚动条与 scrollbar-gutter（Blink 中二者位于边框内侧）。
     fn padding_box(&self, id: NodeId) -> Rect {
+        let style = self.style(id);
+        let [t, r, b, l] = style.border_width;
+        let [st, sr, sb, sl] = self.scrollbar_strut(id, style);
         inset_rect(
             self.box_rects.get(&id).copied().unwrap_or_default(),
-            self.style(id).border_width,
+            [t + st, r + sr, b + sb, l + sl],
         )
+    }
+
+    /// Blink `ComputeIsFixedContainer`：根元素上的 filter / backdrop-filter 不建立包含块。
+    fn is_fixed_container(&self, id: NodeId, style: &ComputedStyle) -> bool {
+        if self.dom.document_element() == Some(id) {
+            let mut s = style.clone();
+            s.overflow_ext.filter = false;
+            s.overflow_ext.backdrop_filter = false;
+            s.color_filters.clear();
+            return s.contains_fixed();
+        }
+        style.contains_fixed()
     }
 
     fn content_box(&self, id: NodeId) -> Rect {
@@ -111,13 +129,14 @@ impl LayoutContext<'_> {
         }
         let has_box = style.display != Display::Contents;
         let parent = if has_box { id } else { parent };
-        let transformed = has_box && !style.transforms.is_empty();
-        let absolute = if (has_box && style.position != Position::Static) || transformed {
+        // 变换、滤镜、layout / paint 包含等为全部定位后代建立包含块；非 static 定位只对绝对定位。
+        let fixed_container = has_box && self.is_fixed_container(id, style);
+        let absolute = if (has_box && style.contains_absolute()) || fixed_container {
             Some(id)
         } else {
             absolute
         };
-        let fixed = if transformed { Some(id) } else { fixed };
+        let fixed = if fixed_container { Some(id) } else { fixed };
         let children = self.dom.node(id).children.clone();
         for c in children {
             if !matches!(&self.dom.node(c).kind, NodeKind::Element { .. })
@@ -151,6 +170,13 @@ impl LayoutContext<'_> {
                     }
                 };
                 self.move_positioned(c, shift(l, r, rx), shift(t, b, ry));
+            } else if self.styles.get(&c).is_some_and(|s| {
+                s.position == Position::Sticky
+                    && !matches!(s.display, Display::None | Display::Contents)
+            }) {
+                // 粘性定位按快照的初始滚动位置（0）求偏移，祖先的粘性偏移已随子树平移。
+                let (dx, dy) = self.sticky_offset(c);
+                self.move_positioned(c, dx, dy);
             }
         }
         // 先放置直属子盒及相对偏移，再布局后代；固定定位不继承相对定位祖先的位移。
@@ -240,6 +266,10 @@ impl LayoutContext<'_> {
         let (rx, ry) = container
             .map(|c| axis_start(self.style(c).writing_mode, self.style(c).direction))
             .unwrap_or_default();
+        // 包含块（无则为初始包含块，取根的书写模式）的块轴是否为物理竖轴。
+        let cb_vertical_block = container
+            .or(self.dom.document_element())
+            .is_none_or(|c| self.style(c).writing_mode == WritingMode::HorizontalTb);
         let s = self.style(id).clone();
         let [t, r, b, l] = offsets(&s, cb);
         let [mt, mr, mb, ml] = s.margin;
@@ -302,6 +332,7 @@ impl LayoutContext<'_> {
             margins: [ml, mr],
             auto: [al, ar],
             reversed: rx,
+            block_axis: !cb_vertical_block,
             fallback: x,
         }
         .place();
@@ -313,6 +344,7 @@ impl LayoutContext<'_> {
             margins: [mt, mb],
             auto: [at, ab],
             reversed: ry,
+            block_axis: cb_vertical_block,
             fallback: y,
         }
         .place();
@@ -321,5 +353,190 @@ impl LayoutContext<'_> {
             snap_layout_unit(left) - rect.x,
             snap_layout_unit(top) - rect.y,
         );
+    }
+}
+
+/// 粘性约束的单轴数据（Blink `StickyPositionScrollingConstraints::PerAxisData`），
+/// 区间均为绝对坐标中的 `[起点, 终点)`。
+struct StickyAxis {
+    min_inset: Option<f64>,
+    max_inset: Option<f64>,
+    sticky: [f64; 2],
+    containing: [f64; 2],
+    constraining: [f64; 2],
+}
+
+impl StickyAxis {
+    /// Blink `PerAxisData::ComputeOffset`，滚动位置为 0。先满足 end 侧（bottom / right），
+    /// 再由 start 侧（top / left）覆盖；两者都不能把盒推出粘性容器。
+    fn offset(&self) -> f64 {
+        let [s0, s1] = self.sticky;
+        let [c0, c1] = self.containing;
+        let [v0, v1] = self.constraining;
+        let mut moved = 0.;
+        if let Some(max) = self.max_inset {
+            let mut delta = (v1 - max - s1).min(0.);
+            let available = (c0 - s0).min(0.);
+            if delta < available {
+                delta = available;
+            }
+            moved += delta;
+        }
+        if let Some(min) = self.min_inset {
+            let mut delta = (v0 + min - s0).max(0.);
+            let available = (c1 - s1).max(0.);
+            if delta > available {
+                delta = available;
+            }
+            moved += delta;
+        }
+        moved
+    }
+}
+
+impl LayoutContext<'_> {
+    /// Blink `ContainingBlock()`：跳过行内盒与 `display: contents`，取最近的块容器祖先。
+    fn sticky_container(&self, id: NodeId) -> Option<NodeId> {
+        let mut node = self.dom.node(id).parent?;
+        loop {
+            let style = self.styles.get(&node)?;
+            if !matches!(style.display, Display::Inline | Display::Contents) {
+                return Some(node);
+            }
+            node = self.dom.node(node).parent?;
+        }
+    }
+
+    /// 最近的滚动容器祖先（overflow 为 hidden / scroll / auto；clip 不算）。
+    fn sticky_scroller(&self, id: NodeId) -> Option<NodeId> {
+        let mut node = self.dom.node(id).parent?;
+        loop {
+            let style = self.styles.get(&node)?;
+            let scrolls =
+                |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+            if !self.is_viewport_defining(node)
+                && !matches!(style.display, Display::Inline | Display::Contents)
+                && (scrolls(style.overflow_x) || scrolls(style.overflow_y))
+            {
+                return Some(node);
+            }
+            node = self.dom.node(node).parent?;
+        }
+    }
+
+    /// 滚动容器的可滚动溢出区域（近似 Blink `ScrollableOverflowRect`）：内边距盒并上
+    /// 各子盒的边框盒及块轴结束侧内边距。
+    fn scrollable_overflow(&self, id: NodeId) -> Rect {
+        let padding = self.padding_box(id);
+        let pad = self.style(id).padding;
+        let (mut right, mut bottom) = (padding.x + padding.width, padding.y + padding.height);
+        for &c in &self.dom.node(id).children {
+            if let Some(r) = self.box_rects.get(&c) {
+                right = right.max(r.x + r.width + pad[1]);
+                bottom = bottom.max(r.y + r.height + pad[2]);
+            }
+        }
+        Rect {
+            width: right - padding.x,
+            height: bottom - padding.y,
+            ..padding
+        }
+    }
+
+    /// Blink `ComputeStickyPositionConstraints` + `ComputeStickyOffset`（滚动位置 0）。
+    fn sticky_offset(&self, id: NodeId) -> (f64, f64) {
+        let style = self.style(id);
+        let Some(sticky) = self.box_rects.get(&id).copied() else {
+            return (0., 0.);
+        };
+        let Some(container) = self.sticky_container(id) else {
+            return (0., 0.);
+        };
+        let scroller = self.sticky_scroller(id);
+        // 约束矩形：滚动容器的内容盒（扣除滚动条）；没有时为视口。
+        let constraining = match scroller {
+            Some(s) => inset_rect(self.padding_box(s), self.style(s).padding),
+            None => Rect {
+                x: 0.,
+                y: 0.,
+                width: self.viewport_width,
+                height: self.viewport_height,
+            },
+        };
+        // 粘性容器矩形：容器的内容盒（容器即滚动容器时取可滚动溢出区域去掉内边距），
+        // 再按粘性元素自身外边距内缩（LayoutIgnoreMarginsForSticky 未启用）。
+        let base = if scroller == Some(container) {
+            self.scrollable_overflow(container)
+        } else {
+            self.padding_box(container)
+        };
+        let [mt, mr, mb, ml] = style.margin;
+        let containing = inset_rect(
+            inset_rect(base, self.style(container).padding),
+            [mt, mr, mb, ml],
+        );
+        let cs = self.style(container);
+        // WritingDirectionMode::IsFlippedX / IsFlippedY。
+        let (flipped_x, flipped_y) = match cs.writing_mode {
+            WritingMode::HorizontalTb => (cs.direction == Direction::Rtl, false),
+            WritingMode::VerticalRl => (true, cs.direction == Direction::Rtl),
+            WritingMode::VerticalLr => (false, cs.direction == Direction::Rtl),
+        };
+        let resolve = |i: usize, basis: f64| {
+            style.inset[i]
+                .as_ref()
+                .map(|v| (v.resolve(Some(basis)) * 64.).trunc() / 64.)
+        };
+        let axis = |min: Option<f64>,
+                    max: Option<f64>,
+                    available: f64,
+                    size: f64,
+                    flipped: bool,
+                    sticky: [f64; 2],
+                    containing: [f64; 2],
+                    constraining: [f64; 2]| {
+            let (mut min, mut max) = (min, max);
+            // 两侧都指定且放不下时，缩减 end 侧（翻转轴缩减 start 侧）。
+            if let (Some(a), Some(b)) = (min, max) {
+                let free = available - size - a - b;
+                if free < 0. {
+                    if flipped {
+                        min = Some(a + free);
+                    } else {
+                        max = Some(b + free);
+                    }
+                }
+            }
+            StickyAxis {
+                min_inset: min,
+                max_inset: max,
+                sticky,
+                containing,
+                constraining,
+            }
+            .offset()
+        };
+        // Blink SingleAxisScrollContainers 未启用时两轴一起参与；未指定的轴没有约束，偏移为 0。
+        let dx = axis(
+            resolve(3, constraining.width),
+            resolve(1, constraining.width),
+            constraining.width,
+            sticky.width,
+            flipped_x,
+            [sticky.x, sticky.x + sticky.width],
+            [containing.x, containing.x + containing.width],
+            [constraining.x, constraining.x + constraining.width],
+        );
+        let dy = axis(
+            resolve(0, constraining.height),
+            resolve(2, constraining.height),
+            constraining.height,
+            sticky.height,
+            flipped_y,
+            [sticky.y, sticky.y + sticky.height],
+            [containing.y, containing.y + containing.height],
+            [constraining.y, constraining.y + constraining.height],
+        );
+        (snap_layout_unit(dx), snap_layout_unit(dy))
     }
 }

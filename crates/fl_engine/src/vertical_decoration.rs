@@ -419,14 +419,17 @@ impl LayoutContext<'_> {
         owner: NodeId,
         lines: VerticalLines,
         runs: Vec<(Linear, DisplayItem)>,
-    ) {
+    ) -> Option<usize> {
         let below: usize = lines.below.iter().map(|p| p.rects.len()).sum();
         let glyph = (!runs.is_empty()).then(|| self.display_items.len() + below);
         self.push_vertical_pieces(owner, lines.below, glyph);
+        // 返回首个字形 run 的显示项下标（没有 run 时为 `None`）。
+        let first = (!runs.is_empty()).then(|| self.display_items.len());
         for (linear, item) in runs {
             self.display_items.push_linear(owner, linear, item);
         }
         self.push_vertical_pieces(owner, lines.above, glyph);
+        first
     }
 
     /// 输出竖排装饰线。`follows` 为所属字形 run 的槽位，列原点吸附时同步平移。

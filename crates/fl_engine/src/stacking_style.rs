@@ -39,10 +39,6 @@ pub(crate) struct Triggers {
     preserve_3d: bool,
     /// `offset-path` 非 `none`。
     offset_path: bool,
-    /// `contain` 含 `layout` 或 `paint`（`strict`、`content` 都隐含两者）。
-    contain_layout_paint: bool,
-    /// `content-visibility: auto | hidden` 隐含绘制包含。
-    content_visibility: bool,
     /// `will-change` 列出的某个属性取非初始值即会建立层叠上下文。
     will_change: bool,
     /// `will-change: z-index`。只有 z-index 能生效（定位盒或弹性、网格项目）时才建立。
@@ -71,8 +67,6 @@ impl Triggers {
             || self.perspective
             || self.preserve_3d
             || self.offset_path
-            || self.contain_layout_paint
-            || self.content_visibility
     }
 
     pub(crate) fn will_change_z_index(self) -> bool {
@@ -84,16 +78,6 @@ impl Triggers {
 fn is_initial(val: &str, initial: &str) -> bool {
     let lower = val.trim().to_ascii_lowercase();
     lower.is_empty() || lower == initial || lower == "initial" || lower == "unset"
-}
-
-/// 解析 `contain` 是否隐含布局或绘制包含。
-fn contains_layout_or_paint(val: &str) -> bool {
-    val.split_ascii_whitespace().any(|word| {
-        matches!(
-            word.to_ascii_lowercase().as_str(),
-            "layout" | "paint" | "strict" | "content"
-        )
-    })
 }
 
 /// 解析 `will-change` 的逗号分隔列表，返回（无条件建立, 依 z-index 建立）。
@@ -266,20 +250,6 @@ pub(super) fn apply(
                 !is_initial(val, "none")
             }
         }
-        "contain" => {
-            t.contain_layout_paint = if inherit {
-                p.contain_layout_paint
-            } else {
-                contains_layout_or_paint(val)
-            }
-        }
-        "content-visibility" => {
-            t.content_visibility = if inherit {
-                p.content_visibility
-            } else {
-                matches!(val.trim().to_ascii_lowercase().as_str(), "auto" | "hidden")
-            }
-        }
         "will-change" => {
             if inherit {
                 t.will_change = p.will_change;
@@ -306,16 +276,6 @@ mod tests {
         assert_eq!(will_change_hints("left, opacity"), (true, false));
         assert_eq!(will_change_hints("Z-Index"), (false, true));
         assert_eq!(will_change_hints("auto"), (false, false));
-    }
-
-    #[test]
-    fn contain_keywords_imply_layout_or_paint() {
-        assert!(contains_layout_or_paint("strict"));
-        assert!(contains_layout_or_paint("content"));
-        assert!(contains_layout_or_paint("size paint"));
-        assert!(!contains_layout_or_paint("size style"));
-        assert!(!contains_layout_or_paint("inline-size"));
-        assert!(!contains_layout_or_paint("none"));
     }
 
     #[test]
