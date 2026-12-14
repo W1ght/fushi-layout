@@ -14,6 +14,8 @@ fn disclosure_size(style: &ComputedStyle) -> f64 {
 fn bullet_size(ascent: f64) -> f64 {
     ((ascent * 2. / 3.).floor() + 1.).div_euclid(2.)
 }
+/// Blink `kCMarkerPaddingPx`：图片标记与内容之间的间距。
+const MARKER_PADDING: f64 = 7.;
 
 impl LayoutContext<'_> {
     fn marker_shape(&self, id: NodeId, style: &ComputedStyle, text: &str) -> Option<ShapedRun> {
@@ -42,18 +44,43 @@ impl LayoutContext<'_> {
         if let Some(value) = text {
             return self.marker_shape(id, marker, value);
         }
-        if let ListStyleType::Counter(counter) = style.list_style_type {
-            // Blink `ListMarker::MarkerText`：表示 + suffix；从右到左时 suffix 落在视觉左侧。
-            let number = counter.representation(style.marker_ordinal);
-            let suffix = counter.suffix();
+        if let Some((body, suffix)) = &style.marker_counter {
+            // Blink `ListMarker::MarkerText`：prefix + 表示 + suffix；从右到左时 suffix 落在视觉左侧。
             let value = if marker.direction == Direction::Rtl {
-                format!("{}{number}", suffix.chars().rev().collect::<String>())
+                format!("{}{body}", suffix.chars().rev().collect::<String>())
             } else {
-                format!("{number}{suffix}")
+                format!("{body}{suffix}")
             };
             return self.marker_shape(id, marker, &value);
         }
         None
+    }
+
+    /// 图片标记的地址与尺寸。Blink `LayoutListMarkerImage`：有固有尺寸时取固有尺寸，
+    /// 否则按默认对象尺寸（边长为标记字体 ascent 的一半的正方形）求具体尺寸；
+    /// 图片无法解码时回退到 `list-style-type`（返回 `None`）。
+    fn marker_image(&self, style: &ComputedStyle) -> Option<(String, f64, f64)> {
+        let url = style.marker_image()?;
+        let (w, h, ratio) = crate::images::data_url_intrinsic(url)?;
+        let (marker, _) = style.marker_content();
+        let side = self.resolve_font_metrics(marker).ascent / 2.;
+        let (w, h) = match (w, h, ratio) {
+            (Some(w), Some(h), _) => (w, h),
+            (Some(w), None, Some(r)) if r > 0. => (w, w / r),
+            (None, Some(h), Some(r)) => (h * r, h),
+            (Some(w), None, _) => (w, side),
+            (None, Some(h), _) => (side, h),
+            // 只有比例：在默认正方形内按 contain 适配。
+            (None, None, Some(r)) if r > 0. => {
+                if r >= 1. {
+                    (side, side / r)
+                } else {
+                    (side * r, side)
+                }
+            }
+            _ => (side, side),
+        };
+        Some((url.to_owned(), w, h))
     }
     pub(super) fn inside_marker_width(&self, id: NodeId) -> Option<f64> {
         let style = self.style(id);
@@ -62,8 +89,12 @@ impl LayoutContext<'_> {
         {
             return None;
         }
+        if let Some((_, w, _)) = self.marker_image(style) {
+            // Blink `InlineMarginsForInside`：图片标记的行尾外边距为 7px。
+            return Some(w + MARKER_PADDING);
+        }
         let (marker, text) = style.marker_content();
-        if text.is_some() || matches!(style.list_style_type, ListStyleType::Counter(_)) {
+        if text.is_some() || style.marker_counter.is_some() {
             return self
                 .marker_run(id, style)
                 .map(|r| ceil_layout_unit(r.total_advance))
@@ -116,8 +147,28 @@ impl LayoutContext<'_> {
         let inside = implicit || style.list_style_position == ListStylePosition::Inside;
         let start = |width: f64| if inside == rtl { edge - width } else { edge };
         let (marker, text) = style.marker_content();
-        if marker.font_size <= 0. || marker.color[3] == 0 {
-            return;
+        if !implicit {
+            if let Some((url, w, h)) = self.marker_image(style) {
+                // Blink `InlineMarginsForOutside`：外侧图片标记的起始外边距为 -(宽 + 7)；
+                // 图片作为原子行内盒，下边缘落在首行基线上；图片不受标记颜色影响。
+                let x = if inside {
+                    start(w)
+                } else if rtl {
+                    edge + MARKER_PADDING
+                } else {
+                    edge - w - MARKER_PADDING
+                };
+                scene.image(
+                    &url,
+                    Rect {
+                        x,
+                        y: baseline - h,
+                        width: w,
+                        height: h,
+                    },
+                );
+                return;
+            }
         }
         let ty = if implicit {
             if self.dom.attr(id, "open").is_some() {
@@ -126,9 +177,12 @@ impl LayoutContext<'_> {
                 ListStyleType::DisclosureClosed
             }
         } else {
-            style.list_style_type
+            style.list_style_type.clone()
         };
-        if !implicit && (text.is_some() || matches!(ty, ListStyleType::Counter(_))) {
+        if marker.font_size <= 0. || marker.color[3] == 0 {
+            return;
+        }
+        if !implicit && (text.is_some() || style.marker_counter.is_some()) {
             if let Some(run) = self.marker_run(id, style) {
                 let x = start(ceil_layout_unit(run.total_advance));
                 paint_run(id, marker, run, x, baseline, scene);

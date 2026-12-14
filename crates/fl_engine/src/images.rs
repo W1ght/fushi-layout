@@ -482,6 +482,13 @@ pub(crate) fn replaced_svg(src: &str, logical: [f64; 2], target: [f64; 2]) -> Op
     ))
 }
 
+/// 内嵌 data URL 图片的固有尺寸 (宽, 高, 宽高比)；不能解码时返回 `None`。
+/// 列表标记图片（`list-style-image`、`::marker { content: url() }`）用它决定标记盒大小。
+pub(crate) fn data_url_intrinsic(src: &str) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+    let size = Intrinsic::from_data(src).ok()?;
+    Some((size.width, size.height, size.ratio))
+}
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Intrinsic {
     width: Option<f64>,

@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/horizontal,japanese/counter-styles">
+<title>日本語の計数器様式：漢数字（正式・略式）、かな、入れ子の counters() と鉤括弧</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+ol { margin: 0 0 6px; padding-left: 5em; }
+.informal { list-style-type: japanese-informal; }
+.formal { list-style-type: japanese-formal; }
+.iroha { list-style-type: katakana-iroha; list-style-position: inside; }
+.kansuji { list-style-type: cjk-decimal; }
+.toc, .toc ol { list-style: none; counter-reset: sec; padding-left: 1.5em; }
+.toc li { counter-increment: sec; }
+.toc li::before { content: "第" counters(sec, "の", japanese-informal) "節　"; }
+.note::before { content: "※" open-quote; }
+.note::after { content: close-quote; }
+</style>
+</head>
+<body>
+<ol class="informal" start="9"><li>辞書の見出し語を引く</li><li>用例を確かめる</li><li>派生語に進む</li></ol>
+<ol class="formal" start="1110"><li>契約書の条番号</li><li>壱阡百拾壱</li></ol>
+<ol class="iroha" start="46"><li>いろは順の最後</li><li>一周して二文字</li></ol>
+<ol class="kansuji" start="2025"><li>暦の年</li><li>翌年</li></ol>
+<ol class="toc"><li>総説<ol><li>語の成り立ち</li><li>読み方<ol><li>音読み</li></ol></li></ol></li><li>各論</li></ol>
+<p class="note">見出し語の<q>読み<q>表記</q></q>を確かめる</p>
+</body>
+</html>

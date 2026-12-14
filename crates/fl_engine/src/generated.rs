@@ -1,6 +1,7 @@
 //! 生成内容在选择器匹配后才生成排版子节点；导出一直使用原始文档的节点编号。
 use super::{ComputedStyle, Display, DomTree, NodeId, NodeKind};
 use crate::dom::DomNode;
+use crate::style::quotes::QuoteKind;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,118 +37,349 @@ impl Pseudo {
 
 /// counter() 会生成独立的计数器文字盒。相邻字符串仍合并，但不能把标点与
 /// 计数器并成同一个排版片段，否则前进量只量化一次，后续普通文本会偏移。
+/// 引号（Blink `LayoutQuote`）同样单独成段；图片（`url()`）在 `images` 里按字节位置插入。
 #[derive(Clone, Debug, Default)]
 pub(super) struct Text {
     value: String,
     boundaries: Vec<usize>,
+    images: Vec<(usize, String)>,
+}
+
+/// 生成内容的一个排版片段。
+pub(super) enum Piece<'a> {
+    Text(&'a str),
+    Image(&'a str),
 }
 
 impl Text {
-    fn fragments(&self) -> impl Iterator<Item = &str> {
+    fn fragments(&self) -> Vec<&str> {
+        let mut cuts: Vec<usize> = self.boundaries.clone();
+        cuts.extend(self.images.iter().map(|(at, _)| *at));
+        cuts.push(self.value.len());
+        cuts.sort_unstable();
         let mut start = 0;
-        self.boundaries
-            .iter()
-            .copied()
-            .chain(std::iter::once(self.value.len()))
-            .filter_map(move |end| {
-                let part = &self.value[start..end];
-                start = end;
-                (!part.is_empty()).then_some(part)
-            })
+        let mut out = Vec::new();
+        for end in cuts {
+            let part = &self.value[start..end];
+            start = end;
+            if !part.is_empty() {
+                out.push(part);
+            }
+        }
+        out
+    }
+
+    /// 按文档顺序交替给出文字片段与图片。
+    pub(super) fn pieces(&self) -> Vec<Piece<'_>> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        let mut next = 0;
+        for part in self.fragments() {
+            while next < self.images.len() && self.images[next].0 <= offset {
+                out.push(Piece::Image(self.images[next].1.as_str()));
+                next += 1;
+            }
+            offset += part.len();
+            out.push(Piece::Text(part));
+        }
+        for (_, url) in &self.images[next..] {
+            out.push(Piece::Image(url.as_str()));
+        }
+        out
+    }
+
+    /// 是否含有图片（列表标记据此改用图片绘制）。
+    pub(crate) fn first_image(&self) -> Option<&str> {
+        self.images.first().map(|(_, u)| u.as_str())
     }
 }
 
-// CSS Syntax §4.3.5：字符串转义，最多六个十六进制位及一个可选空白终止符。
+/// `content` 里需要按文档位置求值的部分：计数器与引号。
+pub(super) trait Resolver {
+    /// `counter(name, style)` 的文字（不含 prefix / suffix）。
+    fn counter(&mut self, name: &str, style: &str) -> String;
+    /// `counters(name, sep, style)`：由外到内全部同名计数器，用 sep 连接。
+    fn counters(&mut self, name: &str, sep: &str, style: &str) -> String;
+    /// open-quote / close-quote / no-open-quote / no-close-quote。
+    fn quote(&mut self, kind: QuoteKind) -> String;
+}
+
+/// 级联阶段尚不知道计数器与引号深度，先输出空串；`counters::resolve` 再按文档顺序重算。
+pub(super) struct Pending;
+
+impl Resolver for Pending {
+    fn counter(&mut self, _: &str, _: &str) -> String {
+        String::new()
+    }
+    fn counters(&mut self, _: &str, _: &str, _: &str) -> String {
+        String::new()
+    }
+    fn quote(&mut self, _: QuoteKind) -> String {
+        String::new()
+    }
+}
+
+/// 含计数器或引号、必须在文档顺序遍历中重算的 `content` 值。
+pub(super) fn needs_resolution(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("counter") || lower.contains("quote")
+}
+
+/// CSS Generated Content 3 §2：`content` 的值。字符串（CSS Syntax §4.3.5 转义）、`attr()`、
+/// `counter()` / `counters()`、四种引号关键字与 `url()` 图片；`/` 之后的替代文字只供无障碍使用，
+/// 不参与排版。
 pub(super) fn text(
     value: &str,
     dom: &DomTree,
     id: NodeId,
-    read: impl Fn(&str) -> i32,
+    resolver: &mut dyn Resolver,
 ) -> Option<Text> {
-    parse_text(value, Some((dom, id)), read)
+    parse_text(value, Some((dom, id)), resolver)
 }
 
 pub(super) fn literal(value: &str) -> Option<String> {
-    parse_text(value, None, |_| 0).map(|s| s.value)
+    parse_text(value, None, &mut Pending).map(|s| s.value)
+}
+
+/// 读开头的一个 CSS 字符串，返回 (内容, 余下部分)。
+pub(super) fn leading_string(value: &str) -> Option<(String, &str)> {
+    let mut chars = value.chars();
+    let quote = chars.next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            c if c == quote => break,
+            '\\' => match chars.next()? {
+                '\n' => {}
+                digit if digit.is_ascii_hexdigit() => {
+                    let mut code = digit.to_digit(16)?;
+                    for _ in 1..6 {
+                        let Some(d) = chars.as_str().chars().next().and_then(|v| v.to_digit(16))
+                        else {
+                            break;
+                        };
+                        chars.next();
+                        code = code * 16 + d;
+                    }
+                    if chars.as_str().starts_with([' ', '\n', '\t', '\r', '\x0c']) {
+                        chars.next();
+                    }
+                    out.push(
+                        char::from_u32(code)
+                            .filter(|c| *c != '\0')
+                            .unwrap_or('\u{fffd}'),
+                    );
+                }
+                c => out.push(c),
+            },
+            '\n' => return None,
+            c => out.push(c),
+        }
+    }
+    Some((out, chars.as_str()))
+}
+
+/// 找与开头 `(` 之后配对的 `)`（跳过字符串与嵌套括号），返回 (括号内, 余下部分)。
+fn function_args(rest: &str) -> Option<(&str, &str)> {
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(_) if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\\' => escaped = true,
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((&rest[..i], &rest[i + 1..]));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// 在顶层（字符串与括号之外）按分隔符切分。
+fn split_top(value: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, c) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(_) if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\\' => escaped = true,
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                c if c == sep && depth == 0 => {
+                    out.push(&value[start..i]);
+                    start = i + c.len_utf8();
+                }
+                _ => {}
+            },
+        }
+    }
+    out.push(&value[start..]);
+    out
+}
+
+fn is_ident(name: &str) -> bool {
+    crate::counter_style::is_custom_ident(name.trim())
+}
+
+/// `counter()` / `counters()` 的计数器样式参数：`<counter-style-name>`、`symbols()` 或 `none`。
+fn counter_style_arg(arg: Option<&str>) -> Option<String> {
+    let Some(arg) = arg.map(str::trim) else {
+        return Some("decimal".into());
+    };
+    if arg.eq_ignore_ascii_case("none") {
+        return Some("none".into());
+    }
+    if crate::counter_style::anonymous(arg).is_some() {
+        return Some(arg.to_owned());
+    }
+    is_ident(arg).then(|| crate::counter_style::normalize_name(arg).into_owned())
+}
+
+/// `url( <string> | 未加引号的地址 )`。
+fn url_arg(args: &str) -> Option<String> {
+    let args = args.trim();
+    if args.starts_with(['"', '\'']) {
+        let (s, rest) = leading_string(args)?;
+        return rest.trim().is_empty().then_some(s);
+    }
+    (!args.is_empty() && !args.contains(['"', '\'', '(', ' '])).then(|| args.to_owned())
 }
 
 fn parse_text(
     value: &str,
     source: Option<(&DomTree, NodeId)>,
-    read: impl Fn(&str) -> i32,
+    resolver: &mut dyn Resolver,
 ) -> Option<Text> {
-    let mut value = value.trim();
-    if value.is_empty() {
+    // `content: <内容列表> / <替代文字>`：替代文字只供无障碍，排版只取斜线之前。
+    let parts = split_top(value, '/');
+    let mut value = parts.first()?.trim();
+    if parts.len() > 2 || value.is_empty() {
         return None;
     }
     let mut out = String::new();
     let mut boundaries = Vec::new();
+    let mut images = Vec::new();
     while !value.is_empty() {
-        if let Some(rest) = super::strip_prefix_ci(value, "counter(") {
-            let (args, tail) = rest.split_once(')')?;
-            let (key, kind) = args.split_once(',').unwrap_or((args, "decimal"));
-            // counter(name, <counter-style>)：与列表标记共用预定义计数器样式，表示不带 suffix。
-            let style = crate::counter_style::CounterStyle::parse(kind)?;
-            if key.trim().is_empty() {
-                return None;
-            }
-            boundaries.push(out.len());
-            out.push_str(&style.representation(read(key.trim())));
-            boundaries.push(out.len());
-            value = tail.trim_start();
-            continue;
-        }
-        if let Some(rest) = super::strip_prefix_ci(value, "attr(") {
-            let (dom, id) = source?;
-            let (name, tail) = rest.split_once(')')?;
-            out.push_str(
-                dom.attr(id, &name.trim().to_ascii_lowercase())
-                    .unwrap_or(""),
-            );
-            value = tail.trim_start();
-            continue;
-        }
-        let mut chars = value.chars();
-        let quote = chars.next()?;
-        if !matches!(quote, '\'' | '"') {
-            return None;
-        }
-        loop {
-            match chars.next()? {
-                c if c == quote => break,
-                '\\' => match chars.next()? {
-                    '\n' => {}
-                    digit if digit.is_ascii_hexdigit() => {
-                        let mut code = digit.to_digit(16)?;
-                        for _ in 1..6 {
-                            let Some(d) =
-                                chars.as_str().chars().next().and_then(|v| v.to_digit(16))
-                            else {
-                                break;
-                            };
-                            chars.next();
-                            code = code * 16 + d;
-                        }
-                        if chars.as_str().starts_with([' ', '\n', '\t', '\r', '\x0c']) {
-                            chars.next();
-                        }
-                        out.push(
-                            char::from_u32(code)
-                                .filter(|c| *c != '\0')
-                                .unwrap_or('\u{fffd}'),
-                        );
+        let fn_name = value
+            .find('(')
+            .filter(|&i| {
+                value[..i]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+            .map(|i| (value[..i].to_ascii_lowercase(), i));
+        if let Some((name, open)) = fn_name {
+            let (args, tail) = function_args(&value[open + 1..])?;
+            match name.as_str() {
+                "counter" | "counters" => {
+                    let parts = split_top(args, ',');
+                    let key = parts.first()?.trim();
+                    if !is_ident(key) {
+                        return None;
                     }
-                    c => out.push(c),
-                },
-                '\n' => return None,
-                c => out.push(c),
+                    let text = if name == "counter" {
+                        if parts.len() > 2 {
+                            return None;
+                        }
+                        let style = counter_style_arg(parts.get(1).copied())?;
+                        resolver.counter(key, &style)
+                    } else {
+                        if !(2..=3).contains(&parts.len()) {
+                            return None;
+                        }
+                        let (sep, rest) = leading_string(parts[1].trim())?;
+                        if !rest.trim().is_empty() {
+                            return None;
+                        }
+                        let style = counter_style_arg(parts.get(2).copied())?;
+                        resolver.counters(key, &sep, &style)
+                    };
+                    boundaries.push(out.len());
+                    out.push_str(&text);
+                    boundaries.push(out.len());
+                }
+                "attr" => {
+                    // attr(name) 与 CSS Values 5 的 attr(name, fallback)：属性缺失时用后备字符串。
+                    let (dom, id) = source?;
+                    let parts = split_top(args, ',');
+                    let attr_name = parts
+                        .first()?
+                        .split_whitespace()
+                        .next()?
+                        .to_ascii_lowercase();
+                    match dom.attr(id, &attr_name) {
+                        Some(v) => out.push_str(v),
+                        None => {
+                            if let Some(fallback) = parts.get(1) {
+                                let (s, _) = leading_string(fallback.trim())?;
+                                out.push_str(&s);
+                            }
+                        }
+                    }
+                }
+                "url" => images.push((out.len(), url_arg(args)?)),
+                // 渐变等其他 <image> 交给替换元素路径；不能解码时按零尺寸处理。
+                "linear-gradient"
+                | "radial-gradient"
+                | "conic-gradient"
+                | "repeating-linear-gradient"
+                | "repeating-radial-gradient"
+                | "repeating-conic-gradient"
+                | "image-set"
+                | "-webkit-image-set" => {
+                    images.push((out.len(), format!("{name}({args})")));
+                }
+                _ => return None,
             }
+            value = tail.trim_start();
+            continue;
         }
-        value = chars.as_str().trim_start();
+        if value.starts_with(['"', '\'']) {
+            let (s, tail) = leading_string(value)?;
+            out.push_str(&s);
+            value = tail.trim_start();
+            continue;
+        }
+        let end = value.find(char::is_whitespace).unwrap_or(value.len());
+        let kind = QuoteKind::parse(&value[..end])?;
+        boundaries.push(out.len());
+        out.push_str(&resolver.quote(kind));
+        boundaries.push(out.len());
+        value = value[end..].trim_start();
     }
     Some(Text {
         value: out,
         boundaries,
+        images,
     })
 }
 
@@ -194,14 +426,27 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
                 Pseudo::After => children.push(elem),
             }
             computed.insert(elem, child_style.clone());
-            for fragment in text.fragments() {
+            for piece in text.pieces() {
                 let child = tree.nodes.len();
                 tree.nodes[elem].children.push(child);
+                let kind = match piece {
+                    Piece::Text(fragment) => NodeKind::Text(fragment.to_owned()),
+                    // `content: url()`：生成内容里的图片按匿名替换元素排版（CSS Generated Content 3 §2）。
+                    Piece::Image(url) => {
+                        let mut image_style = ComputedStyle::inherit_from(child_style);
+                        image_style.display = Display::Inline;
+                        computed.insert(child, image_style);
+                        NodeKind::Element {
+                            tag: "img".into(),
+                            attrs: BTreeMap::from([("src".to_owned(), url.to_owned())]),
+                        }
+                    }
+                };
                 tree.nodes.push(DomNode {
                     id: child,
                     parent: Some(elem),
                     children: Vec::new(),
-                    kind: NodeKind::Text(fragment.to_owned()),
+                    kind,
                 });
             }
         }
@@ -224,64 +469,81 @@ impl ComputedStyle {
         }
         (self, self.marker_string.as_deref())
     }
-}
 
-pub(super) fn number_items(dom: &DomTree, styles: &mut Styles) {
-    if !styles.values().any(|s| s.display == Display::ListItem) {
-        return;
-    }
-    for node in &dom.nodes {
-        if node.children.is_empty() {
-            continue;
+    /// 图片标记：`::marker { content: url() }` 优先；`content` 为 normal 时取 `list-style-image`
+    /// （CSS Lists 3 §3.1，图片无效时退回 `list-style-type`，由调用方判断能否解码）。
+    pub(crate) fn marker_image(&self) -> Option<&str> {
+        if let Some((_, text, marker)) = self
+            .generated
+            .iter()
+            .find(|(kind, _, _)| *kind == Pseudo::Marker)
+        {
+            if marker.marker_override {
+                return text.first_image();
+            }
         }
-        let reversed =
-            dom.tag_name(node.id) == Some("ol") && dom.attr(node.id, "reversed").is_some();
-        let number = |id, key| dom.attr(id, key).and_then(|s| s.trim().parse::<i32>().ok());
-        let mut ordinal = number(node.id, "start").unwrap_or_else(|| {
-            if reversed {
-                node.children
-                    .iter()
-                    .filter(|c| {
-                        styles
-                            .get(c)
-                            .is_some_and(|s| s.display == Display::ListItem)
-                    })
-                    .count() as i32
-            } else {
-                1
-            }
-        });
-        for &child in &node.children {
-            let Some(style) = styles.get_mut(&child) else {
-                continue;
-            };
-            if style.display != Display::ListItem {
-                continue;
-            }
-            if dom.tag_name(child) == Some("li") {
-                ordinal = number(child, "value").unwrap_or(ordinal);
-            }
-            style.marker_ordinal = ordinal;
-            ordinal = ordinal.saturating_add(if reversed { -1 } else { 1 });
-        }
+        self.list_style_image.as_deref()
     }
 }
 
 #[cfg(test)]
 mod content_tests {
     use super::*;
+
+    struct Fixed;
+    impl Resolver for Fixed {
+        fn counter(&mut self, name: &str, _: &str) -> String {
+            if name == "b" {
+                "-3".into()
+            } else {
+                "12".into()
+            }
+        }
+        fn counters(&mut self, _: &str, sep: &str, _: &str) -> String {
+            format!("1{sep}2")
+        }
+        fn quote(&mut self, kind: QuoteKind) -> String {
+            match kind {
+                QuoteKind::Open => "「".into(),
+                QuoteKind::Close => "」".into(),
+                _ => String::new(),
+            }
+        }
+    }
+
     #[test]
     fn counters_keep_their_own_text_fragments() {
         let content = parse_text(
-            r#""序" counter(a) "：" " " counter(b) counter(c) ".""#,
+            r#""序" counter(a) "：" " " counter(b) counter(c, symbols(cyclic "*")) ".""#,
             None,
-            |name| if name == "b" { -3 } else { 12 },
+            &mut Fixed,
         )
         .unwrap();
-        assert_eq!(
-            content.fragments().collect::<Vec<_>>(),
-            ["序", "12", "： ", "-3", "12", "."]
-        );
+        assert_eq!(content.fragments(), ["序", "12", "： ", "-3", "12", "."]);
         assert_eq!(content.value, "序12： -312.");
+    }
+
+    #[test]
+    fn quotes_counters_images_and_alt_text() {
+        let content = parse_text(
+            r#"open-quote counters(sec, ".", lower-roman) url("data:image/png;base64,AA==") no-open-quote close-quote / "替代""#,
+            None,
+            &mut Fixed,
+        )
+        .unwrap();
+        assert_eq!(content.value, "「1.2」");
+        let pieces: Vec<String> = content
+            .pieces()
+            .into_iter()
+            .map(|p| match p {
+                Piece::Text(t) => t.to_owned(),
+                Piece::Image(u) => format!("<{u}>"),
+            })
+            .collect();
+        assert_eq!(pieces, ["「", "1.2", "<data:image/png;base64,AA==>", "」"]);
+        assert!(parse_text("counter(1a)", None, &mut Fixed).is_none());
+        assert!(parse_text("counters(a)", None, &mut Fixed).is_none());
+        assert!(parse_text(r#""a" / "b" / "c""#, None, &mut Fixed).is_none());
+        assert!(needs_resolution("OPEN-QUOTE"));
     }
 }
