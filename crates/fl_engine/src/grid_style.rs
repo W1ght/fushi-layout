@@ -93,8 +93,11 @@ pub(crate) struct TrackList {
     pub head: Vec<Component>,
     pub repeat: Option<AutoRepeat>,
     pub tail: Vec<Component>,
-    /// `subgrid [名字]*`：本轴沿用父网格的轨道；内层为各条线的名字。
+    /// `subgrid [名字]*`：本轴沿用父网格的轨道；内层为各条线的名字（不含 auto-fill 重复体）。
     pub subgrid: Option<Vec<Vec<String>>>,
+    /// subgrid 名字列表里的 `repeat(auto-fill, [名字]+)`：`(插入位置, 重复体)`。
+    /// 重复次数要等子网格跨度确定后才能求（CSS Grid 2 §9.2，见 [`TrackList::subgrid_line_names`]）。
+    pub subgrid_fill: Option<(usize, Vec<Vec<String>>)>,
 }
 
 /// 按给定的 auto 重复次数展开后的显式轨道。
@@ -108,6 +111,36 @@ pub(crate) struct Expanded {
 }
 
 impl TrackList {
+    /// subgrid 跨 `lines - 1` 条轨道时各条线的名字（长度恰为 `lines`）。
+    ///
+    /// `repeat(auto-fill, …)` 在不超出线数的前提下尽量多重复（Blink
+    /// `ComputedGridTrackList` 的 subgrid 自动重复：`(线数 - 固定名字数) / 重复体长度`，向下取整，
+    /// 可以是 0 次）；多出的名字丢弃，缺的线没有名字。
+    pub(crate) fn subgrid_line_names(&self, lines: usize) -> Vec<Vec<String>> {
+        let mut names = self.subgrid.clone().unwrap_or_default();
+        if let Some((at, body)) = &self.subgrid_fill {
+            if !body.is_empty() {
+                let reps = lines.saturating_sub(names.len()) / body.len();
+                let at = (*at).min(names.len());
+                let fill: Vec<Vec<String>> = (0..reps.min(MAX_TRACKS))
+                    .flat_map(|_| body.iter().cloned())
+                    .collect();
+                let tail = names.split_off(at);
+                names.extend(fill);
+                names.extend(tail);
+            }
+        }
+        names.resize(lines, Vec::new());
+        names
+    }
+
+    /// 未指定跨度的 subgrid 按名字列表决定跨度（线数 - 1，至少 1）；auto-fill 重复体不计入。
+    pub(crate) fn subgrid_span_hint(&self) -> Option<u32> {
+        self.subgrid
+            .as_ref()
+            .map(|n| n.len().saturating_sub(1).max(1) as u32)
+    }
+
     pub(crate) fn is_none(&self) -> bool {
         self.head.is_empty() && self.repeat.is_none() && self.tail.is_empty()
     }
@@ -350,8 +383,7 @@ fn is_ident(s: &str) -> bool {
     first_ok
         && !first.is_ascii_digit()
         && !(first == '-' && s[1..].starts_with(|c: char| c.is_ascii_digit()))
-        && s
-            .chars()
+        && s.chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
 }
 
@@ -484,6 +516,7 @@ pub(crate) fn parse_track_list(value: &str, ctx: LengthContext) -> Option<TrackL
         .is_some_and(|t| t.eq_ignore_ascii_case("subgrid"))
     {
         let mut names = Vec::new();
+        let mut fill: Option<(usize, Vec<Vec<String>>)> = None;
         for t in &toks[1..] {
             if let Some(args) = function(t, "repeat") {
                 let parts = split_top_level(args, b',');
@@ -494,11 +527,18 @@ pub(crate) fn parse_track_list(value: &str, ctx: LengthContext) -> Option<TrackL
                     .into_iter()
                     .map(line_names)
                     .collect::<Option<_>>()?;
-                // auto-fill 在 subgrid 里只按一次计（重复次数由父网格跨度决定，集成时细化）。
-                let n = match count.trim().to_ascii_lowercase().as_str() {
-                    "auto-fill" => 1,
-                    c => c.parse::<usize>().ok().filter(|&n| n > 0)?,
-                };
+                if body.is_empty() {
+                    return None;
+                }
+                if count.trim().eq_ignore_ascii_case("auto-fill") {
+                    // 每个名字列表最多一个 auto-fill；重复次数到排版时按跨度求。
+                    if fill.is_some() {
+                        return None;
+                    }
+                    fill = Some((names.len(), body));
+                    continue;
+                }
+                let n = count.trim().parse::<usize>().ok().filter(|&n| n > 0)?;
                 for _ in 0..n.min(MAX_TRACKS) {
                     names.extend(body.iter().cloned());
                 }
@@ -508,6 +548,7 @@ pub(crate) fn parse_track_list(value: &str, ctx: LengthContext) -> Option<TrackL
         }
         return Some(TrackList {
             subgrid: Some(names),
+            subgrid_fill: fill,
             ..TrackList::default()
         });
     }
@@ -664,7 +705,10 @@ fn build_areas(rows: &[&str]) -> Option<Areas> {
             return None;
         }
         for row in &grid[*r0..*r1] {
-            if row[*c0..*c1].iter().any(|c| c.as_deref() != Some(name.as_str())) {
+            if row[*c0..*c1]
+                .iter()
+                .any(|c| c.as_deref() != Some(name.as_str()))
+            {
                 return None;
             }
         }
@@ -850,8 +894,14 @@ fn parse_area(value: &str) -> Option<Placement> {
         .map(|p| parse_line(p.trim()))
         .collect::<Option<Vec<_>>>()?;
     let row_start = lines[0].clone();
-    let column_start = lines.get(1).cloned().unwrap_or_else(|| implied_end(&row_start));
-    let row_end = lines.get(2).cloned().unwrap_or_else(|| implied_end(&row_start));
+    let column_start = lines
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| implied_end(&row_start));
+    let row_end = lines
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| implied_end(&row_start));
     let column_end = lines
         .get(3)
         .cloned()
@@ -914,7 +964,8 @@ fn parse_content(value: &str) -> Option<ContentAlign> {
 fn split_pair(value: &str) -> Option<(String, String)> {
     let words: Vec<&str> = value.split_ascii_whitespace().collect();
     let joined = |w: &[&str]| w.join(" ");
-    let is_single = |w: &[&str]| parse_self(&joined(w)).is_some() || parse_content(&joined(w)).is_some();
+    let is_single =
+        |w: &[&str]| parse_self(&joined(w)).is_some() || parse_content(&joined(w)).is_some();
     if is_single(&words) {
         let v = joined(&words);
         return Some((v.clone(), v));
@@ -1059,7 +1110,11 @@ pub(super) fn apply(
         "grid-template-columns" | "grid-template-rows" => {
             let rows = key.ends_with("rows");
             let parsed = if keyword {
-                Some(if rows { src.rows.clone() } else { src.columns.clone() })
+                Some(if rows {
+                    src.rows.clone()
+                } else {
+                    src.columns.clone()
+                })
             } else {
                 parse_track_list(value, ctx)
             };
@@ -1166,7 +1221,10 @@ pub(super) fn apply(
         "grid-row" | "grid-column" => {
             let parsed = if keyword {
                 Some(if key == "grid-row" {
-                    (src.placement.row_start.clone(), src.placement.row_end.clone())
+                    (
+                        src.placement.row_start.clone(),
+                        src.placement.row_end.clone(),
+                    )
                 } else {
                     (
                         src.placement.column_start.clone(),
@@ -1356,6 +1414,32 @@ mod tests {
         assert!(parse_track_list("repeat(auto-fit, minmax(100px, 1fr))", ctx()).is_some());
         assert!(parse_track_list("repeat(auto-fit, 1fr)", ctx()).is_none());
         assert!(parse_track_list("auto repeat(auto-fill, 10px)", ctx()).is_none());
+    }
+
+    #[test]
+    fn subgrid_auto_fill_names_fill_the_span() {
+        let list = parse_track_list("subgrid [a] repeat(auto-fill, [b] [c]) [d]", ctx()).unwrap();
+        assert_eq!(list.subgrid_fill.as_ref().map(|f| f.0), Some(1));
+        // 跨 5 条轨道 = 6 条线：固定 2 个名字，余 4 条线放得下两次 [b] [c]。
+        let n = list.subgrid_line_names(6);
+        let flat: Vec<&str> = n
+            .iter()
+            .map(|v| v.first().map_or("", |s| s.as_str()))
+            .collect();
+        assert_eq!(flat, ["a", "b", "c", "b", "c", "d"]);
+        // 只有 3 条线：放不下一次完整的重复体，重复 0 次，[d] 落在第二条线。
+        let n = list.subgrid_line_names(3);
+        let flat: Vec<&str> = n
+            .iter()
+            .map(|v| v.first().map_or("", |s| s.as_str()))
+            .collect();
+        assert_eq!(flat, ["a", "d", ""]);
+        assert_eq!(list.subgrid_span_hint(), Some(1));
+        assert!(parse_track_list(
+            "subgrid repeat(auto-fill, [a]) repeat(auto-fill, [b])",
+            ctx()
+        )
+        .is_none());
     }
 
     #[test]

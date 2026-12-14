@@ -247,6 +247,10 @@ struct LayoutContext<'a> {
     height_override: BTreeMap<NodeId, f64>,
     /// 父网格交给 subgrid 子网格的轨道与回传的行贡献（见 `grid::Subgrid`）。
     grid_subgrid: BTreeMap<NodeId, grid::Subgrid>,
+    /// 网格项目的包含块（网格区域）物理高度，供项目自身与后代解析百分比高度（见 grid.rs）。
+    grid_area_heights: BTreeMap<NodeId, f64>,
+    /// 以网格容器为包含块的脱流子元素的网格区域（见 grid_oof.rs）。
+    grid_oof_areas: BTreeMap<NodeId, grid::GridOofArea>,
     /// 行内轴 min / max 尺寸使用固有尺寸关键字的元素，其内容区 `(min-content, max-content)`
     /// 行内尺寸（横排为宽度，竖排为高度）。排版前由 [`Self::prepare_size_keywords`] 求得。
     size_intrinsic: BTreeMap<NodeId, (f64, f64)>,
@@ -513,6 +517,8 @@ pub(crate) fn layout_scene(
         size_intrinsic: BTreeMap::new(),
         height_override: BTreeMap::new(),
         grid_subgrid: BTreeMap::new(),
+        grid_area_heights: BTreeMap::new(),
+        grid_oof_areas: BTreeMap::new(),
         collapse_log: None,
         cluster_caret_end: BTreeMap::new(),
         horizontal_annotation_space: 0.0,
@@ -2198,10 +2204,11 @@ impl<'a> LayoutContext<'a> {
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_x = box_x + bl + pl;
         let content_y = box_y + bt + pt;
+        // 百分比高度按包含块的确定高度解析（网格项目为其网格区域，见 grid.rs）。
         let explicit_height = match self.height_override.get(&id).copied() {
             Some(ov) => Some(ov),
             None => self
-                .resolve_length_raw(style.height, None)
+                .resolve_length_raw(style.height, self.containing_block_definite_height(id))
                 .map(|v| Self::to_content_size(v, vp, style.box_sizing)),
         };
         let min_content_h =
@@ -2985,6 +2992,14 @@ impl<'a> LayoutContext<'a> {
         if self.dom.tag_name(parent).is_none() {
             return Some(self.viewport_height);
         }
+        // 网格项目的包含块是其网格区域（CSS Grid 1 §6.1；Blink 以区域尺寸作项目的
+        // 包含块尺寸）：区域块尺寸在行轨道定下之前不确定，百分比按 auto 处理。
+        if let Some(&h) = self.grid_area_heights.get(&id) {
+            return Some(h);
+        }
+        if self.style(parent).grid.active && !self.is_out_of_flow(id) {
+            return None;
+        }
         if let Some(&h) = self.height_override.get(&parent) {
             return Some(h);
         }
@@ -3133,7 +3148,7 @@ impl<'a> LayoutContext<'a> {
         if style.display == Display::None {
             return (0.0, 0.0);
         }
-        if style.grid.active && self.grid_vertical_supported(id) {
+        if style.grid.active {
             return self.vertical_intrinsic_grid(id, &style);
         }
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
@@ -3460,9 +3475,7 @@ impl<'a> LayoutContext<'a> {
         let saved_height = self.height_override.insert(id, avail_content_h);
         let content_x = origin_x + bl + pl;
 
-        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) = if style.grid.active
-            && self.grid_vertical_supported(id)
-        {
+        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) = if style.grid.active {
             // 竖排网格容器：行内轴为物理竖直方向（见 grid.rs）。
             let natural_w = self.layout_vertical_grid(
                 id,
@@ -5412,18 +5425,52 @@ impl<'a> LayoutContext<'a> {
         explicit_width: Option<f64>,
         writing_mode: WritingMode,
     ) -> f64 {
+        self.layout_inline_vertical_nodes(
+            container_id,
+            None,
+            content_x,
+            content_y,
+            max_height,
+            explicit_width,
+            writing_mode,
+        )
+    }
+
+    /// 同 [`Self::layout_inline_vertical`]，`subset` 给出时只排这组子节点（竖排匿名块，
+    /// 如竖排网格容器里连续文本合成的匿名网格项目）。
+    #[allow(clippy::too_many_arguments)]
+    fn layout_inline_vertical_nodes(
+        &mut self,
+        container_id: NodeId,
+        subset: Option<&[NodeId]>,
+        content_x: f64,
+        content_y: f64,
+        max_height: f64,
+        explicit_width: Option<f64>,
+        writing_mode: WritingMode,
+    ) -> f64 {
         let container_style = self.style(container_id).clone();
         let mut items: Vec<InlineItem> = Vec::new();
         let mut logical_buf = String::new();
         let mut prev_was_space = true;
 
-        self.collect_inline_items(
-            container_id,
-            true,
-            &mut items,
-            &mut logical_buf,
-            &mut prev_was_space,
-        );
+        match subset {
+            Some(nodes) => self.collect_inline_children(
+                container_id,
+                nodes,
+                true,
+                &mut items,
+                &mut logical_buf,
+                &mut prev_was_space,
+            ),
+            None => self.collect_inline_items(
+                container_id,
+                true,
+                &mut items,
+                &mut logical_buf,
+                &mut prev_was_space,
+            ),
+        }
 
         while items.last().is_some_and(InlineItem::is_space) {
             if let Some(popped) = items.pop() {

@@ -91,7 +91,10 @@ fn auto_fill_and_dense_backfill() {
     // 360px 放得下 3 条 100px 轨道；第二个两格项目换行，dense 把第三项回填到第一行。
     assert_eq!(grid.children[1].rect.y, 10.);
     assert_eq!(grid.children[1].rect.x, 0.);
-    assert_eq!((grid.children[2].rect.x, grid.children[2].rect.y), (200., 0.));
+    assert_eq!(
+        (grid.children[2].rect.x, grid.children[2].rect.y),
+        (200., 0.)
+    );
 }
 
 #[test]
@@ -102,7 +105,10 @@ fn negative_line_creates_leading_implicit_column() {
     // 第 -4 条线在显式网格之前，生成一条 15px 的隐式列，显式网格整体后移。
     assert_eq!(grid.children[1].rect.x, 0.);
     assert_eq!(grid.children[1].rect.width, 15.);
-    assert_eq!((grid.children[0].rect.x, grid.children[0].rect.width), (15., 40.));
+    assert_eq!(
+        (grid.children[0].rect.x, grid.children[0].rect.width),
+        (15., 40.)
+    );
     assert_eq!(grid.children[0].rect.y, grid.children[1].rect.y);
 }
 
@@ -145,4 +151,133 @@ fn fractional_tracks_carry_remainder_forward_and_keep_the_first_origin() {
             assert_eq!(grid.children[i].rect.x, widths[..i].iter().sum::<f64>());
         }
     }
+}
+
+#[test]
+fn negative_free_space_keeps_space_around_and_evenly_at_the_start() {
+    // 三条 50px 轨道放进 100px：剩余 -50。space-around / evenly 回退为 safe center，溢出时从起点排。
+    for mode in ["space-around", "space-evenly"] {
+        let out = render(
+            &format!("section{{width:100px;grid-template-columns:repeat(3,50px);justify-content:{mode}}}"),
+            "<div>X</div><div>X</div><div>X</div>",
+            360.,
+        );
+        let grid = &out.layout_dump.root.children[1].children[0];
+        assert_eq!(grid.children[0].rect.x, 0., "{mode}");
+        assert_eq!(grid.children[1].rect.x, 50., "{mode}");
+    }
+}
+
+#[test]
+fn percent_heights_resolve_against_the_grid_area() {
+    let css = "section{height:300px;grid-template-columns:50px;grid-template-rows:100px 80px}.a{height:50%}.p{height:50%}";
+    let out = render(
+        css,
+        "<div class=a></div><div><div class=p></div></div>",
+        360.,
+    );
+    let grid = &out.layout_dump.root.children[1].children[0];
+    // 自身百分比按区域 100px，而不是网格容器的 300px。
+    assert_eq!(grid.children[0].rect.height, 50.);
+    // 被拉伸的项目高度确定（80px），子元素的 50% 以它为基准。
+    assert_eq!(grid.children[1].rect.height, 80.);
+    assert_eq!(grid.children[1].children[0].rect.height, 40.);
+}
+
+#[test]
+fn absolute_child_uses_its_grid_area_as_containing_block() {
+    let css = "section{position:relative;padding:7px;gap:5px;grid-template-columns:30px 40px 50px;grid-template-rows:20px 30px}.o{position:absolute;grid-column:2/4;grid-row:2;inset:0}.s{position:absolute;grid-column:2;grid-row:2;width:10px;height:10px}";
+    let out = render(css, "<div class=o></div><div class=s></div>", 360.);
+    let grid = &out.layout_dump.root.children[1].children[0];
+    let o = &grid.children[0].rect;
+    // 列 2 起点 = 内边距 7 + 30 + 5；止线 4 是末线，取末轨道终点 7 + 130。行 2 = 7 + 25 .. 7 + 55。
+    assert_eq!((o.x, o.y, o.width, o.height), (42., 32., 95., 30.));
+    // 偏移全 auto：静态位置在区域起点。
+    let s = &grid.children[1].rect;
+    assert_eq!((s.x, s.y), (42., 32.));
+}
+
+#[test]
+fn vertical_grid_wraps_bare_text_in_an_anonymous_item() {
+    let css = "section{writing-mode:vertical-rl;height:100px;grid-template-columns:40px 60px}";
+    let out = render(css, "AB<div>C</div>", 360.);
+    let grid = &out.layout_dump.root.children[1].children[0];
+    // 文本占第一列（物理竖直 0..40），元素项目落在第二列并被拉伸到 60px。
+    assert_eq!(grid.children[0].rect.y, 40.);
+    assert_eq!(grid.children[0].rect.height, 60.);
+}
+
+#[test]
+fn vertical_grid_shares_central_baseline_and_stretches_horizontal_items() {
+    let css = "section{writing-mode:vertical-rl;height:100px;grid-template-columns:50px 50px;align-items:baseline}.a{padding-right:6px}";
+    let out = render(css, "<div class=a>X</div><div>X</div>", 360.);
+    let grid = &out.layout_dump.root.children[1].children[0];
+    // a 的基线距块起点（右边）6 + 5；b 只有 5，要向块终点（左）让出 6px，两者右缘相差 6。
+    let a = &grid.children[0].rect;
+    let b = &grid.children[1].rect;
+    assert_eq!(a.x + a.width - (b.x + b.width), 6.);
+    assert_eq!(b.x, 0.);
+
+    let css = "section{writing-mode:vertical-rl;height:100px;grid-template-columns:100px}div{writing-mode:horizontal-tb}";
+    let out = render(css, "<div>X</div>", 360.);
+    let grid = &out.layout_dump.root.children[1].children[0];
+    // 横排项目沿网格行内轴（它的块轴）拉伸到区域高度。
+    assert_eq!(grid.children[0].rect.height, 100.);
+}
+
+#[test]
+fn subgrid_own_gap_splits_the_difference_into_adjacent_tracks() {
+    let css = "section{grid-template-columns:50px 50px 50px;column-gap:10px}.s{display:grid;grid-column:1/-1;grid-template-columns:subgrid;column-gap:20px}";
+    let out = render(
+        css,
+        "<div class=s><div></div><div></div><div></div></div>",
+        360.,
+    );
+    let sub = &out.layout_dump.root.children[1].children[0].children[0];
+    // 差额 10 的一半记到内侧间隙两边：45 | 20 | 40 | 20 | 45。
+    let xs: Vec<(f64, f64)> = sub
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.width))
+        .collect();
+    assert_eq!(xs, vec![(0., 45.), (65., 40.), (125., 45.)]);
+}
+
+#[test]
+fn subgrid_inherits_parent_line_names_and_fills_auto_fill_names() {
+    let css = "section{grid-template-columns:[a] 40px [b] 40px [c] 40px [d]}.s{display:grid;grid-column:1/-1;grid-template-columns:subgrid}.k{grid-column:b/d}";
+    let out = render(css, "<div class=s><div class=k></div></div>", 360.);
+    let k = &out.layout_dump.root.children[1].children[0].children[0].children[0].rect;
+    assert_eq!((k.x, k.width), (40., 80.));
+
+    // 跨 3 轨 = 4 条线：[x] 之后 auto-fill 重复 3 次 [y]，第 2、3 个 y 是第 3、4 条线。
+    let css = "section{grid-template-columns:40px 40px 40px}.s{display:grid;grid-column:1/-1;grid-template-columns:subgrid [x] repeat(auto-fill,[y])}.k{grid-column:y 2/y 3}";
+    let out = render(css, "<div class=s><div class=k></div></div>", 360.);
+    let k = &out.layout_dump.root.children[1].children[0].children[0].children[0].rect;
+    assert_eq!((k.x, k.width), (80., 40.));
+}
+
+#[test]
+fn orthogonal_and_vertical_subgrids_follow_parent_tracks() {
+    // 横排父网格里的 vertical-lr 子网格：它的行轴（物理水平、自左向右）沿用父网格的列。
+    let css = "section{grid-template-columns:30px 50px}.s{display:grid;grid-column:1/-1;writing-mode:vertical-lr;grid-template-rows:subgrid;height:60px}";
+    let out = render(css, "<div class=s><div>X</div><div>X</div></div>", 360.);
+    let sub = &out.layout_dump.root.children[1].children[0].children[0];
+    assert_eq!(
+        (sub.children[0].rect.x, sub.children[0].rect.width),
+        (0., 30.)
+    );
+    assert_eq!(
+        (sub.children[1].rect.x, sub.children[1].rect.width),
+        (30., 50.)
+    );
+
+    // 竖排父网格里的竖排子网格：列轴（物理竖直）沿用父网格的 40px / 60px。
+    let css = "section{writing-mode:vertical-rl;height:100px;grid-template-columns:40px 60px}.s{display:grid;grid-column:1/-1;grid-template-columns:subgrid}";
+    let out = render(css, "<div class=s><div>X</div><div>X</div></div>", 360.);
+    let sub = &out.layout_dump.root.children[1].children[0].children[0];
+    assert_eq!(
+        (sub.children[1].rect.y, sub.children[1].rect.height),
+        (40., 60.)
+    );
 }

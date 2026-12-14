@@ -197,9 +197,7 @@ impl State<'_> {
             let mut incurred = vec![0f64; aff.len()];
             // 1) 均分到上限，到达上限的轨道冻结。
             let mut active: Vec<usize> = (0..aff.len())
-                .filter(|&k| {
-                    self.affected_size(aff[k], target) < self.limit(aff[k], target) - EPS
-                })
+                .filter(|&k| self.affected_size(aff[k], target) < self.limit(aff[k], target) - EPS)
                 .collect();
             while space > EPS && !active.is_empty() {
                 let share = space / active.len() as f64;
@@ -267,7 +265,12 @@ impl State<'_> {
     }
 
     /// 跨越弹性轨道的项目：只增长弹性轨道的基础尺寸，按 fr 比例分配（CSS Grid 2 §12.5 第 4 步）。
-    fn distribute_flexible(&mut self, items: &[Contribution], kind: Kind, affected: &dyn Fn(&TrackFn) -> bool) {
+    fn distribute_flexible(
+        &mut self,
+        items: &[Contribution],
+        kind: Kind,
+        affected: &dyn Fn(&TrackFn) -> bool,
+    ) {
         let n = self.base.len();
         let tracks = self.input.tracks;
         let mut planned = vec![0f64; n];
@@ -365,7 +368,8 @@ pub(super) fn size_tracks(input: &Input) -> Vec<f64> {
             st.growth[i] = floor_layout_unit(v).max(st.base[i]);
         }
     }
-    let crosses_flex = |c: &Contribution| (c.start..c.end.min(n)).any(|i| tracks[i].flex().is_some());
+    let crosses_flex =
+        |c: &Contribution| (c.start..c.end.min(n)).any(|i| tracks[i].flex().is_some());
     // §12.5 第 2 步：单跨、非弹性轨道的项目。
     let mut content_growth: Vec<Option<f64>> = vec![None; n];
     for c in input.items {
@@ -428,7 +432,13 @@ pub(super) fn size_tracks(input: &Input) -> Vec<f64> {
             .map_or(multi.len(), |p| group_start + p);
         let group = &multi[group_start..group_end];
         let max_content_space = input.space == Space::MaxContent;
-        st.distribute(group, Target::Base, Kind::Minimum, &|t: &TrackFn| t.intrinsic_min(), false);
+        st.distribute(
+            group,
+            Target::Base,
+            Kind::Minimum,
+            &|t: &TrackFn| t.intrinsic_min(),
+            false,
+        );
         st.distribute(
             group,
             Target::Base,
@@ -447,7 +457,13 @@ pub(super) fn size_tracks(input: &Input) -> Vec<f64> {
         );
         st.fix_growth();
         st.infinitely_growable.iter_mut().for_each(|g| *g = false);
-        st.distribute(group, Target::Growth, Kind::MinContent, &|t: &TrackFn| t.intrinsic_max(), true);
+        st.distribute(
+            group,
+            Target::Growth,
+            Kind::MinContent,
+            &|t: &TrackFn| t.intrinsic_max(),
+            true,
+        );
         st.distribute(
             group,
             Target::Growth,
@@ -597,7 +613,11 @@ mod tests {
     use super::*;
 
     fn track(min: Sizing, max: Sizing) -> TrackFn {
-        TrackFn { min, max, fit: None }
+        TrackFn {
+            min,
+            max,
+            fit: None,
+        }
     }
 
     fn item(start: usize, end: usize, mn: f64, mx: f64) -> Contribution {

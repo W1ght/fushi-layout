@@ -126,9 +126,7 @@ fn resolve(axis: &AxisLines, start: &Line, end: &Line, hint: Option<u32>) -> Res
         },
         (None, Some(e)) => match start {
             Line::Span(n, None) => Resolved::Definite(e - *n as i32, e),
-            Line::Span(n, Some(name)) => {
-                Resolved::Definite(axis.span_named(e, *n, name, false), e)
-            }
+            Line::Span(n, Some(name)) => Resolved::Definite(axis.span_named(e, *n, name, false), e),
             _ => Resolved::Definite(e - 1, e),
         },
         (None, None) => {
@@ -140,6 +138,38 @@ fn resolve(axis: &AxisLines, start: &Line, end: &Line, hint: Option<u32>) -> Res
                 hint.unwrap_or(1)
             };
             Resolved::Auto(span.max(1))
+        }
+    }
+}
+
+/// CSS Grid 1 §9.2 绝对定位子元素的网格线（Blink `GridItemData::ComputeOutOfFlowItemPlacement`）：
+/// 先按流内规则解析（`auto` + 确定线按跨度 1、命名线、span 搜索），再把
+/// - 样式里写的是 `auto` 的一侧，
+/// - 落在隐式网格之外的线（平移后小于 0 或大于轨道数），
+///
+/// 都当作 `auto`，由调用方取网格容器的内边距边；两侧都不确定（`auto` / `span` 搭配）时两侧都是 `auto`。
+/// `offset` 为显式网格之前的隐式轨道数，`count` 为隐式网格的轨道数；返回隐式网格坐标中的（起线，止线）。
+pub(super) fn resolve_out_of_flow(
+    axis: &AxisLines,
+    start: &Line,
+    end: &Line,
+    offset: usize,
+    count: usize,
+) -> (Option<usize>, Option<usize>) {
+    match resolve(axis, start, end, None) {
+        Resolved::Auto(_) => (None, None),
+        Resolved::Definite(a, b) => {
+            let translate = |l: i32| -> Option<usize> {
+                let k = l + offset as i32;
+                (0..=count as i32).contains(&k).then_some(k as usize)
+            };
+            let a = (!matches!(start, Line::Auto))
+                .then_some(a)
+                .and_then(translate);
+            let b = (!matches!(end, Line::Auto))
+                .then_some(b)
+                .and_then(translate);
+            (a, b)
         }
     }
 }
@@ -418,6 +448,39 @@ mod tests {
         assert_eq!(p.column_offset, 1);
         assert_eq!(p.columns[0], (0, 1));
         assert_eq!(p.column_count, 3);
+    }
+
+    #[test]
+    fn out_of_flow_lines_outside_the_grid_become_auto() {
+        let names = vec![Vec::new(); 3];
+        let axis = AxisLines {
+            count: 2,
+            names: &names,
+        };
+        let auto = Line::Auto;
+        let two = Line::Index(2, None);
+        let five = Line::Index(5, None);
+        let span2 = Line::Span(2, None);
+        // 起线 2 确定、止线 auto：止线取内边距边。
+        assert_eq!(
+            resolve_out_of_flow(&axis, &two, &auto, 0, 2),
+            (Some(1), None)
+        );
+        // 第 5 条线在隐式网格之外：当作 auto。
+        assert_eq!(
+            resolve_out_of_flow(&axis, &two, &five, 0, 2),
+            (Some(1), None)
+        );
+        // span 与 auto 搭配：两侧都是 auto。
+        assert_eq!(
+            resolve_out_of_flow(&axis, &span2, &auto, 0, 2),
+            (None, None)
+        );
+        // 有一条前置隐式轨道时整体平移。
+        assert_eq!(
+            resolve_out_of_flow(&axis, &two, &span2, 1, 3),
+            (Some(2), None)
+        );
     }
 
     #[test]
