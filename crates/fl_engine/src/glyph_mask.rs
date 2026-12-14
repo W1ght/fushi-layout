@@ -19,7 +19,17 @@
 //!   按文字颜色分档查表后打包成 RGB565，A8 按亮度取一张表；
 //! - 混合：LCD 按 `blend_lcd16(_opaque)` 以 5 位精度逐通道混合，A8 按 `blit_mask_d32_a8` 的
 //!   `approxMulDiv255` 混合。
+//!
+//! Windows Chrome 并不全走 DirectWrite：Blink `WebFontTypefaceFactory` 把 CBDT/CBLC、COLRv1、sbix、
+//! CFF2 与 avar2 网页字体交给同一个 Fontations 后端（见 `fontations_routed`）。这些字体在 windows-skia
+//! 绘制端也经本模块出蒙版，只换两处平台参数（`Platform`）：
+//!
+//! - hinting：Windows 的 `FontPlatformData::CreateSkFont` 不调用 `setHinting`，保持 SkFont 默认的
+//!   `kNormal`；Fontations 据此取 `SmoothMode::Normal` + `Engine::AutoFallback`（不强制自动 hinting）；
+//! - gamma：Chromium `skia/BUILD.gn` 在 Windows 上定义 `SK_GAMMA_SRGB`、`SK_GAMMA_CONTRAST=1.0`，
+//!   `gfx::FontRenderParams` 在没有 ClearType 调校注册表项时原样交给 `SkSurfaceProps`，即 sRGB 亮度曲线、对比度 1。
 
+use crate::bitmap_glyph::BitmapGlyph;
 use fl_engine::display_list::PositionedGlyph;
 use fl_engine::frame::Linear;
 use skrifa::instance::{LocationRef, Size};
@@ -28,46 +38,104 @@ use skrifa::outline::{
     OutlineGlyphCollection, OutlinePen, SmoothMode, Target,
 };
 use skrifa::raw::types::F2Dot14;
+use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use tiny_skia::Pixmap;
 
-/// `SkTMaskGamma<3,3,3>`：8 张按亮度分档的校正表（`SkTMaskGamma_build_correcting_lut`）。
-fn mask_gamma() -> &'static [[u8; 256]; 8] {
-    static TABLES: OnceLock<[[u8; 256]; 8]> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        // SkScalerContextRec 以内部定点保存：gamma 取 floor(1.2 × 64) / 64，对比度取 round(0.2 × 255) / 255。
-        let gamma = ((1.2_f32 * 64.) as u8) as f32 / 64.;
-        let contrast = ((0.2_f32 * 255. + 0.5) as u8) as f32 / 255.;
-        let to_luma = |v: f32| libm::powf(v, gamma);
-        let from_luma = |v: f32| libm::powf(v, 1. / gamma);
-        let round = |v: f32| libm::floorf(v + 0.5) as i32;
-        let mut tables = [[0_u8; 256]; 8];
-        for (i, table) in tables.iter_mut().enumerate() {
-            let i = i as u32;
-            let lum = (i << 5) | (i << 2) | (i >> 1);
-            let src = lum as f32 / 255.;
-            let lin_src = to_luma(src);
-            let dst = 1. - src;
-            let lin_dst = to_luma(dst);
-            let adjusted = contrast * lin_dst;
-            for (j, slot) in table.iter_mut().enumerate() {
-                let raw = j as f32 / 255.;
-                let srca = raw + (1. - raw) * adjusted * raw;
-                let value = if (src - dst).abs() < 1. / 256. {
-                    round(255. * srca)
+/// 参考端 Chrome 所在平台：决定 Fontations 字形的 hinting 与文字 gamma / 对比度。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Platform {
+    /// fontconfig 默认 hintslight；`SK_GAMMA_EXPONENT=1.2`、`SK_GAMMA_CONTRAST=0.2`。
+    Linux,
+    /// SkFont 默认 `kNormal` hinting；`SK_GAMMA_SRGB`、`SK_GAMMA_CONTRAST=1.0`。
+    /// 只有 windows-skia 绘制端构造。
+    #[allow(dead_code)]
+    Windows,
+}
+
+/// `SkColorSpaceLuminance`：gamma 为 0 时是 sRGB 传递函数，否则是幂函数。
+#[derive(Clone, Copy)]
+enum Luminance {
+    Power(f32),
+    Srgb,
+}
+
+impl Luminance {
+    fn to_luma(self, v: f32) -> f32 {
+        match self {
+            Luminance::Power(g) => libm::powf(v, g),
+            Luminance::Srgb => {
+                if v <= 0.04045 {
+                    v / 12.92
                 } else {
-                    let dsta = 1. - srca;
-                    let lin_out = lin_src * srca + dsta * lin_dst;
-                    let out = from_luma(lin_out);
-                    round(255. * ((out - dst) / (src - dst)))
-                };
-                *slot = value.clamp(0, 255) as u8;
+                    libm::powf((v + 0.055) / 1.055, 2.4)
+                }
             }
         }
-        tables
-    })
+    }
+
+    fn from_luma(self, v: f32) -> f32 {
+        match self {
+            Luminance::Power(g) => libm::powf(v, 1. / g),
+            Luminance::Srgb => {
+                if v <= 0.0031308 {
+                    v * 12.92
+                } else {
+                    1.055 * libm::powf(v, 1. / 2.4) - 0.055
+                }
+            }
+        }
+    }
+}
+
+/// `SkTMaskGamma<3,3,3>`：8 张按亮度分档的校正表（`SkTMaskGamma_build_correcting_lut`）。
+fn mask_gamma(platform: Platform) -> &'static [[u8; 256]; 8] {
+    static LINUX: OnceLock<[[u8; 256]; 8]> = OnceLock::new();
+    static WINDOWS: OnceLock<[[u8; 256]; 8]> = OnceLock::new();
+    // SkScalerContextRec 以内部定点保存：gamma 取 floor(g × 64) / 64（0 仍是 0，即 sRGB），
+    // 对比度取 round(c × 255) / 255。
+    let contrast_of = |c: f32| ((c * 255. + 0.5) as u8) as f32 / 255.;
+    match platform {
+        Platform::Linux => LINUX.get_or_init(|| {
+            let gamma = ((1.2_f32 * 64.) as u8) as f32 / 64.;
+            build_mask_gamma(Luminance::Power(gamma), contrast_of(0.2))
+        }),
+        Platform::Windows => {
+            WINDOWS.get_or_init(|| build_mask_gamma(Luminance::Srgb, contrast_of(1.0)))
+        }
+    }
+}
+
+fn build_mask_gamma(space: Luminance, contrast: f32) -> [[u8; 256]; 8] {
+    let to_luma = |v: f32| space.to_luma(v);
+    let from_luma = |v: f32| space.from_luma(v);
+    let round = |v: f32| libm::floorf(v + 0.5) as i32;
+    let mut tables = [[0_u8; 256]; 8];
+    for (i, table) in tables.iter_mut().enumerate() {
+        let i = i as u32;
+        let lum = (i << 5) | (i << 2) | (i >> 1);
+        let src = lum as f32 / 255.;
+        let lin_src = to_luma(src);
+        let dst = 1. - src;
+        let lin_dst = to_luma(dst);
+        let adjusted = contrast * lin_dst;
+        for (j, slot) in table.iter_mut().enumerate() {
+            let raw = j as f32 / 255.;
+            let srca = raw + (1. - raw) * adjusted * raw;
+            let value = if (src - dst).abs() < 1. / 256. {
+                round(255. * srca)
+            } else {
+                let dsta = 1. - srca;
+                let lin_out = lin_src * srca + dsta * lin_dst;
+                let out = from_luma(lin_out);
+                round(255. * ((out - dst) / (src - dst)))
+            };
+            *slot = value.clamp(0, 255) as u8;
+        }
+    }
+    tables
 }
 
 /// `approxMulDiv255`：`(a·b + a) >> 8`。
@@ -206,10 +274,19 @@ struct FaceState<'a> {
     instances: HashMap<u32, Option<HintingInstance>>,
 }
 
-/// 一帧内按 (字体下标, 字重) 缓存的 skrifa 状态。
-#[derive(Default)]
+/// 一帧内按 (字体下标, 字重) 缓存的 skrifa 状态。平台在一帧内固定。
 pub(crate) struct Cache<'a> {
     faces: HashMap<(usize, u16), Option<FaceState<'a>>>,
+    platform: Platform,
+}
+
+impl Cache<'_> {
+    pub(crate) fn new(platform: Platform) -> Self {
+        Cache {
+            faces: HashMap::new(),
+            platform,
+        }
+    }
 }
 
 impl<'a> FaceState<'a> {
@@ -225,8 +302,8 @@ impl<'a> FaceState<'a> {
         })
     }
 
-    /// `make_hinting_instance`（slight）或依赖指令的字体的 `make_mono_hinting_instance`。
-    fn instance(&mut self, size: f32) -> Option<&HintingInstance> {
+    /// `make_hinting_instance`（Linux slight / Windows normal）或依赖指令的字体的 `make_mono_hinting_instance`。
+    fn instance(&mut self, size: f32, platform: Platform) -> Option<&HintingInstance> {
         let outlines = &self.outlines;
         let coords = LocationRef::new(&self.coords);
         let styles = &self.styles;
@@ -242,16 +319,24 @@ impl<'a> FaceState<'a> {
                     )
                     .ok();
                 }
-                let engine = match outlines.format() {
-                    Some(skrifa::outline::OutlineGlyphFormat::Glyf) => Engine::Auto(Some(
-                        styles.get_or_init(|| GlyphStyles::new(outlines)).clone(),
-                    )),
-                    _ => Engine::AutoFallback,
+                // kSlight 对 glyf 强制自动 hinting（`AutoHintingControl::ForceForGlyf`）；
+                // kNormal 保持 `Fallback`：有 fpgm / prep 指令的 TrueType 走解释器，否则自动 hinting。
+                let (engine, mode) = match platform {
+                    Platform::Linux => (
+                        match outlines.format() {
+                            Some(skrifa::outline::OutlineGlyphFormat::Glyf) => Engine::Auto(Some(
+                                styles.get_or_init(|| GlyphStyles::new(outlines)).clone(),
+                            )),
+                            _ => Engine::AutoFallback,
+                        },
+                        SmoothMode::Light,
+                    ),
+                    Platform::Windows => (Engine::AutoFallback, SmoothMode::Normal),
                 };
                 let options = HintingOptions {
                     engine,
                     target: Target::Smooth {
-                        mode: SmoothMode::Light,
+                        mode,
                         symmetric_rendering: true,
                         preserve_linear_metrics: false,
                     },
@@ -334,35 +419,41 @@ fn coverage(path: &DevicePath, scale_x: i32) -> (Vec<u8>, usize) {
 }
 
 /// 直立竖排字形的竖向修正（CSS px）：Blink 实际顶边 `-bounds.top` 与布局估计 `ceil(yMax · 字号 / upem)` 之差。
-/// `bounds` 是 CSS 字号、次像素偏移 0、slight hinting 下的字形路径包围盒 roundOut（`SkGlyph` 的整数边界）。
-fn vertical_ink_shift(
-    state: &mut FaceState<'_>,
+/// `top` 是 CSS 字号、次像素偏移 0 时 `SkGlyph` 的整数顶边（轮廓、COLR 字形图或位图各自的 roundOut）。
+/// windows-skia 的 DirectWrite 字体走 `skia_painter::align_vertical_ink`，两处共用同一公式。
+fn ink_shift_from_top(
     design: &rustybuzz::Face<'_>,
     glyph_id: u16,
     css_size: f32,
-) -> f64 {
-    let Some(bbox) = design.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(glyph_id)) else {
-        return 0.;
-    };
-    let Some(outline) = state.outlines.get(GlyphId::new(u32::from(glyph_id))) else {
-        return 0.;
-    };
+    top: f32,
+) -> Option<f64> {
+    let bbox = design.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(glyph_id))?;
+    let scale = f64::from(css_size) / f64::from(design.units_per_em());
+    Some(-f64::from(top) - libm::ceil(f64::from(bbox.y_max) * scale))
+}
+
+/// 轮廓字形在 CSS 字号下的整数顶边：与绘制同一平台的 hinting，路径包围盒 roundOut 的上沿。
+fn outline_top(
+    state: &mut FaceState<'_>,
+    glyph_id: u16,
+    css_size: f32,
+    platform: Platform,
+) -> Option<f32> {
+    let outline = state.outlines.get(GlyphId::new(u32::from(glyph_id)))?;
     let coords = state.coords.clone();
-    let settings = match state.instance(css_size) {
+    let settings = match state.instance(css_size, platform) {
         Some(instance) => DrawSettings::hinted(instance, false),
         None => DrawSettings::unhinted(Size::new(css_size), LocationRef::new(&coords)),
     };
     let mut pen = Pen::new();
-    if outline.draw(settings, &mut pen).is_err() {
-        return 0.;
-    }
-    let Some(path) = pen.finish() else {
-        return 0.;
-    };
-    let ink_top = f64::from(libm::floorf(path.bounds().top()));
-    let scale = f64::from(css_size) / f64::from(design.units_per_em());
-    let estimated = libm::ceil(f64::from(bbox.y_max) * scale);
-    -ink_top - estimated
+    outline.draw(settings, &mut pen).ok()?;
+    let path = pen.finish()?;
+    Some(libm::floorf(path.bounds().top()))
+}
+
+/// 字形局部坐标里的竖向修正映射到视口：字形原点已含变换，局部 (0, s) 经线性部分成为 (c·s, d·s)。
+pub(crate) fn shift_in_viewport(linear: Linear, shift: f64) -> [f64; 2] {
+    [linear[2] * shift, linear[3] * shift]
 }
 
 /// `pack4xHToMask`：四倍横向采样经三组 FIR 得到每像素 R、G、B 覆盖率；输出宽度为采样宽 / 4 + 2。
@@ -394,13 +485,140 @@ fn pack_4x(samples: &[u8], sample_width: usize) -> Vec<[u8; 3]> {
     out
 }
 
-/// 按 Chrome Linux 的管线绘制一段字形。返回 `Ok(false)` 表示该字体或变换不在本管线覆盖范围内，
-/// 调用方应改用通用路径。
+/// 字形蒙版的去处：Linux 绘制端的 tiny-skia 画布，或 windows-skia 绘制端的 Skia 画布。
+/// 坐标都是设备像素的左上角；路径蒙版已按平台的预混表校正。
+pub(crate) trait MaskSink {
+    /// LCD16：每像素 R、G、B 三个 5 位覆盖率（`blend_lcd16` 的输入），`width` 为每行像素数。
+    fn lcd(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        masks: &[[u32; 3]],
+        color: [u8; 4],
+    ) -> Result<(), String>;
+    /// A8 覆盖率，以文字颜色经 `blit_mask_d32_a8` 混合。
+    fn a8(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        coverage: &[u8],
+        color: [u8; 4],
+    ) -> Result<(), String>;
+    /// 预乘 RGBA 字形图（COLR），整张以 paint alpha 调制后 SrcOver。
+    fn argb(&mut self, image: &crate::colr::ColorImage, paint_alpha: u8) -> Result<(), String>;
+    /// 能否按 Skia 的 `generateBitmapImage` 把位图字形缩放进字形图。不能时带 CBDT / sbix 的字体
+    /// 整段交还通用路径。
+    fn supports_bitmaps(&self) -> bool {
+        false
+    }
+    /// 画一枚位图字形。
+    fn bitmap(&mut self, _glyph: &BitmapGlyph<'_>, _place: &BitmapPlace) -> Result<(), String> {
+        Ok(())
+    }
+    /// 位图字形在字号 `ppem`、恒等剩余矩阵、无次像素偏移时的整数顶边（竖排原点用）。
+    fn bitmap_top(&mut self, _glyph: &BitmapGlyph<'_>, _ppem: f32, _upem: u16) -> Option<f32> {
+        None
+    }
+}
+
+/// 一枚位图字形的设备空间参数（`SkFontationsScalerContext` 的 `fScale.y()`、`fRemainingMatrix`
+/// 与字形缓存的整数原点、次像素相位）。只由能缩放位图的绘制端（windows-skia）读取。
+#[allow(dead_code)]
+pub(crate) struct BitmapPlace {
+    pub(crate) ppem: f32,
+    pub(crate) upem: u16,
+    pub(crate) remaining: [f32; 4],
+    pub(crate) origin: [i64; 2],
+    pub(crate) offset: [f32; 2],
+    pub(crate) color: [u8; 4],
+}
+
+impl MaskSink for Pixmap {
+    fn lcd(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        masks: &[[u32; 3]],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        let w = i64::from(self.width());
+        let h = i64::from(self.height());
+        for (row, line) in masks.chunks_exact(width.max(1)).enumerate() {
+            let dy = top + row as i64;
+            if dy < 0 || dy >= h {
+                continue;
+            }
+            for (col, &mask) in line.iter().enumerate() {
+                let dx = left + col as i64;
+                if mask == [0; 3] || dx < 0 || dx >= w {
+                    continue;
+                }
+                let i = (dy * w + dx) as usize * 4;
+                blend_lcd(&mut self.data_mut()[i..i + 4], color, mask);
+            }
+        }
+        Ok(())
+    }
+
+    fn a8(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        coverage: &[u8],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        let w = i64::from(self.width());
+        let h = i64::from(self.height());
+        for (row, line) in coverage.chunks_exact(width.max(1)).enumerate() {
+            let dy = top + row as i64;
+            if dy < 0 || dy >= h {
+                continue;
+            }
+            for (col, &aa) in line.iter().enumerate() {
+                let dx = left + col as i64;
+                if aa == 0 || dx < 0 || dx >= w {
+                    continue;
+                }
+                let i = (dy * w + dx) as usize * 4;
+                blend_a8(&mut self.data_mut()[i..i + 4], color, u32::from(aa));
+            }
+        }
+        Ok(())
+    }
+
+    fn argb(&mut self, image: &crate::colr::ColorImage, paint_alpha: u8) -> Result<(), String> {
+        crate::colr::blit_argb(
+            self,
+            &image.pixels,
+            image.width,
+            [image.left, image.top],
+            paint_alpha,
+        );
+        Ok(())
+    }
+}
+
+/// 按 Chrome Linux 的管线把一段字形画进 tiny-skia 画布。返回 `Ok(false)` 表示该字体或变换不在
+/// 本管线覆盖范围内，调用方应改用通用路径。
 pub(crate) fn draw<'a>(
     surface: &mut Pixmap,
     cache: &mut Cache<'a>,
     run: &Run<'a>,
 ) -> Result<bool, String> {
+    draw_into(surface, cache, run)
+}
+
+/// 按 Fontations + Skia 的管线绘制一段字形，蒙版交给 `sink`。平台参数取自 `cache`。
+pub(crate) fn draw_into<'a, S: MaskSink>(
+    sink: &mut S,
+    cache: &mut Cache<'a>,
+    run: &Run<'a>,
+) -> Result<bool, String> {
+    let platform = cache.platform;
     let [a, b, c, d] = run.linear;
     let horizontal = b == 0. && run.glyphs.iter().all(|g| g.y_advance == 0.);
     // Blink 字体缓存把字号截断到 1/100 CSS px；竖排直立的字形由画布逆旋转，不经过这一步。
@@ -428,16 +646,19 @@ pub(crate) fn draw<'a>(
     };
     let font =
         FontRef::from_index(&run.font.data, run.font.face_index).map_err(|e| e.to_string())?;
-    // 位图彩色字形（CBDT / sbix）不在本管线内；COLR 字形逐个走 colr 模块（ARGB 字形图）。
-    if font
+    // 位图字形（CBDT / sbix）只有能按 Skia 缩放位图的绘制端才接手；COLR 字形逐个走 colr 模块。
+    let color_bitmaps = font
         .table_data(skrifa::raw::types::Tag::new(b"CBDT"))
         .is_some()
         || font
             .table_data(skrifa::raw::types::Tag::new(b"sbix"))
-            .is_some()
-    {
+            .is_some();
+    if color_bitmaps && !sink.supports_bitmaps() {
         return Ok(false);
     }
+    let bitmaps = sink.supports_bitmaps() && crate::bitmap_glyph::has_bitmap_tables(&font);
+    let has_outlines = state.outlines.format().is_some();
+    let upem = font.head().map(|h| h.units_per_em()).unwrap_or(0);
     let has_colr = font
         .table_data(skrifa::raw::types::Tag::new(b"COLR"))
         .is_some();
@@ -446,10 +667,8 @@ pub(crate) fn draw<'a>(
         return Ok(true);
     }
     let lcd = run.opaque_target && (ppem * remaining[0]) * ppem <= 48. * 48.;
-    let width = surface.width() as i64;
-    let height = surface.height() as i64;
     let color = run.color;
-    let tables = mask_gamma();
+    let tables = mask_gamma(platform);
     let [lut_r, lut_g, lut_b] =
         [color[0], color[1], color[2]].map(|v| &tables[usize::from(v >> 5)]);
     // A8 的预混表按亮度（SkComputeLuminance）取一张。
@@ -457,8 +676,8 @@ pub(crate) fn draw<'a>(
         (u32::from(color[0]) * 54 + u32::from(color[1]) * 183 + u32::from(color[2]) * 19) >> 8;
     let lut_a8 = &tables[(luminance >> 5) as usize];
     // 直立竖排：Blink 的竖排原点（`OpenTypeVerticalData::GetVerticalTranslationsForGlyphs`，无 VORG 时）
-    // 取 `SkFontGetBoundsForGlyph` 的顶边，即 CSS 字号下经 slight hinting 的轮廓包围盒 roundOut；
-    // 布局只能按设计轮廓 yMax 估计整数顶边，这里换成 Fontations 的实际顶边。
+    // 取 `SkFontGetBoundsForGlyph` 的顶边，即 CSS 字号下 `SkGlyph` 的整数边界；布局只能按设计轮廓
+    // yMax 估计整数顶边（仅 glyf 字体），这里换成 Fontations 的实际顶边。
     let upright_vertical = run.glyphs.iter().all(|g| g.x_advance == 0.)
         && run.glyphs.iter().any(|g| g.y_advance < 0.)
         && font
@@ -478,23 +697,26 @@ pub(crate) fn draw<'a>(
     let css_size = libm::floorf(run.font_size as f32 * 100.) / 100.;
     for glyph in run.glyphs {
         let glyph_id = GlyphId::new(u32::from(glyph.glyph_id));
+        // 竖排修正（CSS px，字形局部 y 向）换成设备像素中的字形原点。
+        let at = |shift: f64, axis: Axis| {
+            let [sx, sy] = shift_in_viewport(run.linear, shift);
+            place((glyph.x + sx) * run.dpr, (glyph.y + sy) * run.dpr, axis)
+        };
         if has_colr && crate::colr::has_color_glyph(&font, glyph_id) {
+            let ink_shift = design
+                .as_ref()
+                .and_then(|design| {
+                    let top = crate::colr::ink_top(
+                        &font,
+                        LocationRef::new(&state.coords),
+                        glyph_id,
+                        css_size,
+                    )?;
+                    ink_shift_from_top(design, glyph.glyph_id, css_size, top)
+                })
+                .unwrap_or(0.);
             // 彩色字形图不带次像素平移，只取字形原点的整数部分。
-            let ink_shift = match &design {
-                Some(design) => {
-                    crate::colr::ink_top(&font, LocationRef::new(&state.coords), glyph_id, css_size)
-                        .and_then(|top| {
-                            let bbox = design.glyph_bounding_box(
-                                rustybuzz::ttf_parser::GlyphId(glyph.glyph_id),
-                            )?;
-                            let scale = f64::from(css_size) / f64::from(design.units_per_em());
-                            Some(-f64::from(top) - libm::ceil(f64::from(bbox.y_max) * scale))
-                        })
-                        .unwrap_or(0.)
-                }
-                None => 0.,
-            };
-            let placement = place(glyph.x * run.dpr, (glyph.y + ink_shift) * run.dpr, axis);
+            let placement = at(ink_shift, axis);
             let color_run = crate::colr::ColorGlyphRun {
                 font: &font,
                 outlines: &state.outlines,
@@ -505,7 +727,45 @@ pub(crate) fn draw<'a>(
                 origin: placement.origin,
                 color,
             };
-            if crate::colr::draw(surface, &color_run) {
+            match crate::colr::render(&color_run) {
+                Some(Some(image)) => {
+                    sink.argb(&image, color[3])?;
+                    continue;
+                }
+                Some(None) => continue,
+                None => {}
+            }
+        }
+        if bitmaps {
+            if let Some(bitmap) =
+                crate::bitmap_glyph::select(&font, glyph_id, ppem, has_outlines, true)
+            {
+                let ink_shift = design
+                    .as_ref()
+                    .and_then(|design| {
+                        let at_css = crate::bitmap_glyph::select(
+                            &font,
+                            glyph_id,
+                            css_size,
+                            has_outlines,
+                            true,
+                        )?;
+                        let top = sink.bitmap_top(&at_css, css_size, upem)?;
+                        ink_shift_from_top(design, glyph.glyph_id, css_size, top)
+                    })
+                    .unwrap_or(0.);
+                let placement = at(ink_shift, axis);
+                sink.bitmap(
+                    &bitmap,
+                    &BitmapPlace {
+                        ppem,
+                        upem,
+                        remaining,
+                        origin: placement.origin,
+                        offset: placement.offset,
+                        color,
+                    },
+                )?;
                 continue;
             }
         }
@@ -513,7 +773,7 @@ pub(crate) fn draw<'a>(
             return Err("字形编号越界".into());
         };
         let coords = state.coords.clone();
-        let settings = match state.instance(ppem) {
+        let settings = match state.instance(ppem, platform) {
             Some(instance) => DrawSettings::hinted(instance, false),
             None => DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&coords)),
         };
@@ -525,10 +785,12 @@ pub(crate) fn draw<'a>(
             continue;
         };
         let ink_shift = match &design {
-            Some(design) => vertical_ink_shift(state, design, glyph.glyph_id, css_size),
+            Some(design) => outline_top(state, glyph.glyph_id, css_size, platform)
+                .and_then(|top| ink_shift_from_top(design, glyph.glyph_id, css_size, top))
+                .unwrap_or(0.),
             None => 0.,
         };
-        let placement = place(glyph.x * run.dpr, (glyph.y + ink_shift) * run.dpr, axis);
+        let placement = at(ink_shift, axis);
         let [m0, m1, m2, m3] = remaining;
         let [dx, dy] = placement.offset;
         let path = if remaining == [1., 0., 0., 1.] {
@@ -554,58 +816,39 @@ pub(crate) fn draw<'a>(
         let [l, top, _, _] = path.bounds;
         if lcd {
             let (samples, sample_width) = coverage(&path, 4);
-            let pixels = pack_4x(&samples, sample_width);
-            let cols = sample_width / 4 + 2;
-            for (row, line) in pixels.chunks_exact(cols).enumerate() {
-                let dy = oy + i64::from(top) + row as i64;
-                if dy < 0 || dy >= height {
-                    continue;
-                }
-                for (col, rgb) in line.iter().enumerate() {
-                    let dx = ox + i64::from(l) - 1 + col as i64;
-                    if dx < 0 || dx >= width {
-                        continue;
-                    }
-                    // 预混表 → RGB565；blend_lcd16：绿色 6 位右移成 5 位。
-                    let mask = [
+            // 预混表 → RGB565；blend_lcd16：绿色 6 位右移成 5 位。
+            let masks: Vec<[u32; 3]> = pack_4x(&samples, sample_width)
+                .iter()
+                .map(|rgb| {
+                    [
                         u32::from(lut_r[usize::from(rgb[0])] >> 3),
                         u32::from(lut_g[usize::from(rgb[1])] >> 2) >> 1,
                         u32::from(lut_b[usize::from(rgb[2])] >> 3),
-                    ];
-                    if mask == [0; 3] {
-                        continue;
-                    }
-                    let i = (dy * width + dx) as usize * 4;
-                    blend_lcd(&mut surface.data_mut()[i..i + 4], color, mask);
-                }
-            }
+                    ]
+                })
+                .collect();
+            let cols = sample_width / 4 + 2;
+            sink.lcd(
+                ox + i64::from(l) - 1,
+                oy + i64::from(top),
+                cols,
+                &masks,
+                color,
+            )?;
         } else {
             let (cover, cols) = coverage(&path, 1);
             if cols == 0 {
                 continue;
             }
-            for (row, line) in cover.chunks_exact(cols).enumerate() {
-                let dy = oy + i64::from(top) + row as i64;
-                if dy < 0 || dy >= height {
-                    continue;
-                }
-                for (col, &aa) in line.iter().enumerate() {
-                    let aa = lut_a8[usize::from(aa)];
-                    let dx = ox + i64::from(l) + col as i64;
-                    if aa == 0 || dx < 0 || dx >= width {
-                        continue;
-                    }
-                    let i = (dy * width + dx) as usize * 4;
-                    blend_a8(&mut surface.data_mut()[i..i + 4], color, u32::from(aa));
-                }
-            }
+            let cover: Vec<u8> = cover.iter().map(|&aa| lut_a8[usize::from(aa)]).collect();
+            sink.a8(ox + i64::from(l), oy + i64::from(top), cols, &cover, color)?;
         }
     }
     Ok(true)
 }
 
 /// `blend_lcd16_opaque` / `blend_lcd16`：目标为预乘 RGBA8。
-fn blend_lcd(dst: &mut [u8], color: [u8; 4], mask: [u32; 3]) {
+pub(crate) fn blend_lcd(dst: &mut [u8], color: [u8; 4], mask: [u32; 3]) {
     let upscale = |v: u32| v + (v >> 4);
     let blend = |src: i32, dst: i32, scale: u32| (dst + (((src - dst) * scale as i32) >> 5)) as u8;
     let mut m = mask.map(upscale);
@@ -660,6 +903,26 @@ mod tests {
             blend_lcd(&mut px, [17, 17, 17, 255], [level, 0, 0]);
             assert_eq!(px, [want, 255, 255, 255]);
         }
+    }
+
+    #[test]
+    fn gamma_tables_keep_endpoints_for_both_platforms() {
+        for platform in [Platform::Linux, Platform::Windows] {
+            for table in mask_gamma(platform) {
+                assert_eq!(table[0], 0);
+                assert_eq!(table[255], 255);
+            }
+        }
+        // 黑字半覆盖：Linux 幂 1.2、对比度 0.2 约 125；Windows sRGB 曲线、对比度 1 约 119，
+        // 两张表确实按平台参数分开生成。
+        assert!(mask_gamma(Platform::Linux)[0][128] > mask_gamma(Platform::Windows)[0][128]);
+    }
+
+    #[test]
+    fn vertical_shift_follows_the_glyph_transform() {
+        assert_eq!(shift_in_viewport([1., 0., 0., 1.], 2.), [0., 2.]);
+        assert_eq!(shift_in_viewport([2., 0., 0., 2.], 1.5), [0., 3.]);
+        assert_eq!(shift_in_viewport([0., 1., -1., 0.], 1.), [-1., 0.]);
     }
 
     #[test]

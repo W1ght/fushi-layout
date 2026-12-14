@@ -140,7 +140,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut consumed = None;
-    let mut text = glyph_mask::Cache::default();
+    let mut text = glyph_mask::Cache::new(glyph_mask::Platform::Linux);
     for (index, item) in frame.commands.iter().enumerate() {
         if consumed == Some(index) {
             continue;
