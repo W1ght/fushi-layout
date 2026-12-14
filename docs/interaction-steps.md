@@ -59,7 +59,7 @@
 
 - **CSS 动画 / 过渡与 Web Animations**：每轮定时器结算后，对所有有限动画调用 `finish()`，取播完后的状态（含 `fill-mode`；作者的 `!important` 过渡同样播完）。是否出现过动画由捕获阶段的 `animationstart` / `transitionrun` 监听与 `Element.prototype.animate` 包装记录，不看取样那一刻是否还在播放。无限动画、暂停在中途的动画没有确定的静止状态，该用例判失败。
 - **其它真实时间来源**（图片与字体加载、本地 `fetch` / `XMLHttpRequest`、`ResizeObserver`、`MessageChannel`、动画结束事件等）：等它们全部落定、再等两个真实帧；这期间页面只要有变化（DOM 变动、新动画、截止前新到期的定时器、新的外链脚本），就再结算一轮，直到一轮里什么都没变；8 轮仍未静止判失败。
-- **子框架**：照常加载、渲染并执行脚本（iframe 照常触发 `load`），与主框架共用同一个虚拟时钟（同一条定时器队列、同一个 `Math.random` 序列；子框架的 `performance.now()` 从它的文档创建时刻算起）。取不到主框架时钟的跨源 / 不透明源子框架（`data:` URL、沙箱）用一个永不推进的独立时钟：脚本照常同步执行，时间停在起点，定时器不触发。引擎没有嵌套浏览上下文，子框架内容、脚本的差异照实标红。Chromium 端必须先开 `Runtime` 域：实测（Chromium 160）不开时新文档注入脚本不一定先于子框架脚本执行。
+- **子框架**：照常加载、渲染并执行脚本（iframe 照常触发 `load`），与主框架共用同一个虚拟时钟（同一条定时器队列、同一个 `Math.random` 序列；子框架的 `performance.now()` 从它的文档创建时刻算起）。取不到主框架时钟的跨源 / 不透明源子框架（`data:` URL、沙箱）用一个永不推进的独立时钟：脚本照常同步执行，时间停在起点，定时器不触发。引擎把 `<iframe>` 排成替换元素（默认对象尺寸 300×150、UA 样式 `border: 2px inset`，与 Chromium 相同，见格子 `dict-mdx/iframes`），但没有嵌套浏览上下文：子框架里的内容与脚本不渲染、不执行，这部分差异（L2 画面）照实标红。Chromium 端必须先开 `Runtime` 域：实测（Chromium 160）不开时新文档注入脚本不一定先于子框架脚本执行。
 - **失败条件**：外网请求（Chromium 端拦截请求；WebKit 宿主把页面代理指向本地拒绝代理，逐条记录）、load 之后页面脚本发起的主框架跨文档导航（Chromium 端监听导航请求；WebKit 宿主取消并记录）。
 
 参考端不用 CDP 虚拟时间（`Emulation.setVirtualTimePolicy`）：在 Chromium 160（chrome-headless-shell）实测暂停会冻结加载任务（导航前暂停或给预算都会卡住 `load`）、暂停期间 `document.fonts.ready` 不兑现且截图超时，而 `requestAnimationFrame` 与 CSS 动画时间线按真实帧推进、不受虚拟时间约束。
