@@ -640,7 +640,10 @@ fn store(v: f32) -> u8 {
 impl Gradient {
     /// 设备像素中心处的预乘颜色；落在锥形渐变的未定义区时返回 `None`（透明）。
     fn shade(&self, x: f32, y: f32) -> Option<[f32; 4]> {
-        let p = self.inverse.map_point_xy(x, y);
+        // 着色器把设备点经逆矩阵映回渐变空间（`SkMatrix::mapPoints`）。
+        let mut q = tiny_skia::Point::from_xy(x, y);
+        self.inverse.map_point(&mut q);
+        let p = [q.x, q.y];
         let t = match self.geometry {
             Geometry::Linear { p0, p1 } => {
                 let d = [p1[0] - p0[0], p1[1] - p0[1]];

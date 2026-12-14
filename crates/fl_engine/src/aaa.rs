@@ -277,7 +277,7 @@ fn quick_div(a: i32, b: i32) -> i32 {
     const MAX_ABS_A: i32 = 1 << (MAX_BITS - (22 - MIN_BITS));
     let abs_a = abs32(a);
     let abs_b = abs32(b);
-    if abs_b >= (1 << MIN_BITS) && abs_b < INVERSE_TABLE_SIZE && abs_a < MAX_ABS_A {
+    if ((1 << MIN_BITS)..INVERSE_TABLE_SIZE).contains(&abs_b) && abs_a < MAX_ABS_A {
         return a.wrapping_mul(quick_inverse(b)) >> 6;
     }
     fdot6_div(a, b)
@@ -886,7 +886,7 @@ impl Edge {
             }
             oldx = newx;
             oldy = newy;
-            if !(count > 0 && !success) {
+            if count <= 0 || success {
                 break;
             }
         }
@@ -1041,7 +1041,7 @@ impl Edge {
             oldx = newx;
             oldy = newy;
             self.c_snapped_y = new_snapped_y;
-            if !(count < 0 && !success) {
+            if count >= 0 || success {
                 break;
             }
         }
@@ -1218,24 +1218,36 @@ impl Path {
         }
     }
 
-    /// 从 tiny-skia 路径逐动词拷贝（tiny-skia 没有圆锥曲线）。
+    /// 从 tiny-skia 路径逐动词拷贝（tiny-skia 没有圆锥曲线）。tiny-skia 只公开 `PathVerb` 于
+    /// `tiny_skia_path`，这里经其公开的逐段迭代器读取：未开启 auto-close 时它与动词一一对应，
+    /// 不插入也不合并任何段，点序与 `points()` 相同。
     pub(crate) fn from_tiny(path: &tiny_skia::Path) -> Path {
-        let verbs = path
-            .verbs()
-            .iter()
-            .map(|v| match v {
-                tiny_skia::PathVerb::Move => Verb::Move,
-                tiny_skia::PathVerb::Line => Verb::Line,
-                tiny_skia::PathVerb::Quad => Verb::Quad,
-                tiny_skia::PathVerb::Cubic => Verb::Cubic,
-                tiny_skia::PathVerb::Close => Verb::Close,
-            })
-            .collect();
-        let pts = path
-            .points()
-            .iter()
-            .map(|p| Pt { x: p.x, y: p.y })
-            .collect();
+        let mut verbs = Vec::with_capacity(path.len());
+        let mut pts = Vec::with_capacity(path.points().len());
+        let mut last_move = 0;
+        let pt = |p: tiny_skia::Point| Pt { x: p.x, y: p.y };
+        for seg in path.segments() {
+            match seg {
+                tiny_skia::PathSegment::MoveTo(p) => {
+                    last_move = pts.len();
+                    verbs.push(Verb::Move);
+                    pts.push(pt(p));
+                }
+                tiny_skia::PathSegment::LineTo(p) => {
+                    verbs.push(Verb::Line);
+                    pts.push(pt(p));
+                }
+                tiny_skia::PathSegment::QuadTo(a, b) => {
+                    verbs.push(Verb::Quad);
+                    pts.extend([pt(a), pt(b)]);
+                }
+                tiny_skia::PathSegment::CubicTo(a, b, c) => {
+                    verbs.push(Verb::Cubic);
+                    pts.extend([pt(a), pt(b), pt(c)]);
+                }
+                tiny_skia::PathSegment::Close => verbs.push(Verb::Close),
+            }
+        }
         Path {
             verbs,
             pts,
@@ -2808,8 +2820,8 @@ fn blit_aaa_trapezoid_row(
         let second = ll.wrapping_sub(ul).wrapping_sub(first);
         let a1 = full.wrapping_sub(partial_triangle_to_alpha(first, l_dy));
         let a2 = partial_triangle_to_alpha(second, l_dy);
-        alphas[0] = if alphas[0] > a1 { alphas[0] - a1 } else { 0 };
-        alphas[1] = if alphas[1] > a2 { alphas[1] - a2 } else { 0 };
+        alphas[0] = alphas[0].saturating_sub(a1);
+        alphas[1] = alphas[1].saturating_sub(a2);
     } else {
         compute_alpha_below_line(
             &mut temp,
@@ -2821,7 +2833,7 @@ fn blit_aaa_trapezoid_row(
         );
         for i in u_l..l_l {
             let k = i.wrapping_sub(l) as usize;
-            if k >= n + 1 {
+            if k > n {
                 continue;
             }
             if alphas[k] > temp[k] {
@@ -2840,16 +2852,8 @@ fn blit_aaa_trapezoid_row(
         let a1 = partial_triangle_to_alpha(first, r_dy);
         let a2 = full.wrapping_sub(partial_triangle_to_alpha(second, r_dy));
         if n >= 2 {
-            alphas[n - 2] = if alphas[n - 2] > a1 {
-                alphas[n - 2] - a1
-            } else {
-                0
-            };
-            alphas[n - 1] = if alphas[n - 1] > a2 {
-                alphas[n - 1] - a2
-            } else {
-                0
-            };
+            alphas[n - 2] = alphas[n - 2].saturating_sub(a1);
+            alphas[n - 1] = alphas[n - 1].saturating_sub(a2);
         }
     } else {
         compute_alpha_above_line(
@@ -2862,7 +2866,7 @@ fn blit_aaa_trapezoid_row(
         );
         for i in u_r..l_r {
             let k = i.wrapping_sub(l) as usize;
-            if k >= n + 1 {
+            if k > n {
                 continue;
             }
             if alphas[k] > temp[k] {
