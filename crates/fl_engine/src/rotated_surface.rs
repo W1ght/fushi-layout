@@ -420,13 +420,45 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_surface_keeps_entire_previous_transform() {
+    fn unsupported_surface_maps_geometry_with_the_full_sequence() {
+        // 有内容的盒不能独立绘制，但后一条合法声明照常胜出（CSS Cascade），
+        // getBoundingClientRect 是整条变换序列作用后的四边形包围盒（CSSOM View §6.1），
+        // 不能退回上一条 translate。transform-origin 为 0 0，盒 40×20。
+        let close = |r: Rect, e: [f64; 4]| {
+            [r.x, r.y, r.width, r.height]
+                .iter()
+                .zip(e)
+                .all(|(a, b)| (a - b).abs() < 1e-9)
+        };
         let initial = "transform:translate(3px, 5px)";
-        for tail in [
-            "rotate(10deg) translateX(31px)",
-            "scale(3) rotate(44deg)",
-            "rotate(12px) scale(2)",
-        ] {
+        // rotate(10deg) translateX(31px)：原点平移到 (31cos, 31sin)，再旋转 40×20。
+        let (s, c) = libm::sincos(10f64.to_radians());
+        let rect = bounds(
+            &format!("{initial};transform:rotate(10deg) translateX(31px)"),
+            "<span></span>",
+        );
+        let expected = [
+            31. * c - 20. * s,
+            31. * s,
+            40. * c + 20. * s,
+            40. * s + 20. * c,
+        ];
+        assert!(close(rect, expected), "{rect:?} vs {expected:?}");
+        // scale(3) rotate(44deg)：矩阵 [3cos, 3sin, -3sin, 3cos]。
+        let (s, c) = libm::sincos(44f64.to_radians());
+        let rect = bounds(
+            &format!("{initial};transform:scale(3) rotate(44deg)"),
+            "<span></span>",
+        );
+        let expected = [-60. * s, 0., 120. * c + 60. * s, 120. * s + 60. * c];
+        assert!(close(rect, expected), "{rect:?} vs {expected:?}");
+    }
+
+    #[test]
+    fn invalid_transform_keeps_entire_previous_transform() {
+        let initial = "transform:translate(3px, 5px)";
+        // rotate(12px) 不是 <angle>：整条声明无效，沿用上一条合法声明。
+        for tail in ["rotate(12px) scale(2)", "rotate(10deg) translateX(31deg)"] {
             let css = format!("{initial};transform:{tail}");
             let rect = bounds(&css, "<span></span>");
             assert_eq!(
