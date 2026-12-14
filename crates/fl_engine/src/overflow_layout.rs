@@ -945,7 +945,9 @@ impl LayoutContext<'_> {
             }
         });
         let vertical = matches!(line.axis, LineAxis::Vertical { .. });
-        let rtl = !vertical && style.direction == Direction::Rtl;
+        // 行内截断在重排后的视觉行上进行（Blink `LineTruncator`）：RTL 行的省略号在行左。
+        // 竖排的行左是排版时的上边（`sideways-lr` 镜像前），与横排同一判断。
+        let rtl = style.direction == Direction::Rtl;
         // 竖排省略号由 `HarfBuzzShaper::Shape(font, direction)` 整形：全是 Latin-1 的 8 位字符串
         // 不做分段，方向取 `kKeep`（沿用竖排字体的直立方向，如 `"..."` 与 `'~'`）；
         // 其余字符串经 `RunSegmenter` 按 UAX #50 决定直立或侧转。

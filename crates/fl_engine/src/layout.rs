@@ -365,6 +365,9 @@ struct LayoutContext<'a> {
     ruby_base_depth: usize,
     /// 水平行内字素簇未取整的行内末端（逻辑方向），供折叠空白定位光标。
     cluster_caret_end: BTreeMap<(NodeId, usize), f64>,
+    /// 竖排字素簇的逻辑起始光标位置（排版时的 y）：RTL 段的字素簇起始在行右（下边），
+    /// 供换列处折叠空白的零高度矩形取下一列首字素簇的光标。
+    vertical_caret_start: BTreeMap<(NodeId, usize), f64>,
     /// 横排块格式化上下文中，前一个流内兄弟块留给当前块首行的注解空白：该兄弟末行
     /// 下侧的富余、其后的块轴结束内边距与二者之间的折叠外边距。只供当前块自身的
     /// 行内内容借用，不向其首个子块下传（祖先外边距由 `line_annotations` 另行计入）。
@@ -801,6 +804,7 @@ fn layout_scene_pass(
         float_shift: 0.0,
         ruby_base_depth: 0,
         cluster_caret_end: BTreeMap::new(),
+        vertical_caret_start: BTreeMap::new(),
         horizontal_annotation_space: 0.0,
         horizontal_annotation_end: 0.0,
         vertical_annotation_space: 0.0,
@@ -3231,6 +3235,7 @@ impl<'a> LayoutContext<'a> {
         let saved_boxes = std::mem::take(&mut self.box_rects);
         let saved_atomics = std::mem::take(&mut self.atomic_boxes);
         let saved_carets = std::mem::take(&mut self.cluster_caret_end);
+        let saved_caret_starts = std::mem::take(&mut self.vertical_caret_start);
         let saved_log = self.collapse_log.take();
         let saved_markers = std::mem::take(&mut self.marker_edges);
         let saved_splits = std::mem::take(&mut self.split_inlines);
@@ -3254,6 +3259,7 @@ impl<'a> LayoutContext<'a> {
         self.box_rects = saved_boxes;
         self.atomic_boxes = saved_atomics;
         self.cluster_caret_end = saved_carets;
+        self.vertical_caret_start = saved_caret_starts;
         self.tracks.rollback(saved_display_len);
         self.display_items.truncate(saved_display_len);
         for (tid, rects) in saved_text_rects {
@@ -6525,7 +6531,17 @@ impl<'a> LayoutContext<'a> {
                 content_y
             };
             let max_height = (max_height - indent).max(0.);
-            // 竖排同样两端对齐：扩展机会与横排共用 `JustificationContext`，按逻辑顺序领取余数。
+            // 列内各项按 UAX #9 重排后的视觉顺序沿列摆放（与横排 `place_single_line` 同一重排）。
+            let visual = self.line_visual_runs(col_items, container_id, &container_style);
+            let relocated = self.place_vertical_edges_visually(
+                col_items,
+                &visual,
+                container_id,
+                vertical_pass_sides(&container_style)[0],
+            );
+            let col_items = relocated.as_ref();
+            // 竖排同样两端对齐：扩展机会与横排共用 `JustificationContext`，按逻辑顺序求出，
+            // 与横排一样按视觉顺序领取余数。
             let should_justify = align == TextAlign::Justify
                 && (!is_last || container_style.text_align_last == Some(TextAlign::Justify));
             let justify_slots = if should_justify {
@@ -6543,11 +6559,15 @@ impl<'a> LayoutContext<'a> {
             } else {
                 0.0
             };
+            let mut visual_rank = vec![0_usize; col_items.len()];
+            for (rank, (li, _)) in visual.visual_items().into_iter().enumerate() {
+                visual_rank[li] = rank;
+            }
             let justify_space = cjk_spacing_layout::spread_justification(
                 &justify_slots,
                 justify_extra,
                 col_items.len(),
-                &|li| li,
+                &|li| visual_rank[li],
             );
             let col_y = if align == TextAlign::Start && container_style.direction == Direction::Ltr
             {
@@ -6576,8 +6596,12 @@ impl<'a> LayoutContext<'a> {
                 line.trim_start,
                 compress_end,
                 &justify_space,
+                &visual,
                 &mut inline_elem_bounds,
             );
+            if visual.has_rtl {
+                self.display_items.record_visual_line(paint_start);
+            }
             self.record_texts_since(col_items, &before);
             // text-overflow 与 -webkit-line-clamp 的截断：竖排的行内轴为 y，块轴结束侧
             // 在 rl 为列的左缘、lr 为列的右缘。
@@ -6690,11 +6714,18 @@ impl<'a> LayoutContext<'a> {
                         ..r
                     })
                 });
-                let after = tc
-                    .rects
-                    .get(end)
-                    .and_then(|rs| rs.first())
-                    .map(|&r| Rect { height: 0.0, ..r });
+                let after = tc.rects.get(end).and_then(|rs| rs.first()).map(|&r| {
+                    let y = self
+                        .vertical_caret_start
+                        .get(&(node, end))
+                        .copied()
+                        .unwrap_or(r.y);
+                    Rect {
+                        y: floor_layout_unit(y),
+                        height: 0.0,
+                        ..r
+                    }
+                });
                 for i in start..end {
                     if !tc.slices[i]
                         .text
@@ -7883,12 +7914,18 @@ impl<'a> LayoutContext<'a> {
                         let before = items.len();
                         self.collect_inline_items(child, vertical, items, buf, prev_was_space);
                         if vertical && cstyle.display == Display::Inline && items.len() > before {
-                            // 竖排行内盒的行内轴边缘（物理上下边）：竖排列不做 bidi 重排，按
-                            // 自上而下的排版顺序挂在首末项上；`sideways-lr` 先自上而下排再镜像，
-                            // 排版时的上边是物理下边。
+                            // 竖排行内盒的行内轴边缘（物理上下边）：与横排相同按盒的方向分到
+                            // 逻辑首末片段——排版时的上边（行左）对 LTR 盒是起始边、对 RTL 盒是
+                            // 结束边；`sideways-lr` 先自上而下排再镜像，排版时的上边是物理下边。
+                            // 双向重排后再挂到盒在列内视觉范围的两端（`place_vertical_edges_visually`）。
                             let end = items.len() - 1;
                             let [pass_top, pass_bottom] = vertical_pass_sides(&cstyle);
-                            for (side, at) in [(pass_top, before), (pass_bottom, end)] {
+                            let (first, last) = if cstyle.direction == Direction::Ltr {
+                                (before, end)
+                            } else {
+                                (end, before)
+                            };
+                            for (side, at) in [(pass_top, first), (pass_bottom, last)] {
                                 let advance = cstyle.margin[side]
                                     + cstyle.padding[side]
                                     + cstyle.border_width[side];
@@ -9175,7 +9212,9 @@ impl<'a> LayoutContext<'a> {
             )
         };
         let base_rtl = style.direction == Direction::Rtl;
-        if vertical {
+        // 直立文字恒自上而下整形，与双向层级无关；侧转文字与横排一样按层级方向整形
+        // （竖排列排布时按视觉段整形，见 `place_vertical_text_slice`）。
+        if shape_vert {
             return shape(
                 &sub.text,
                 false,
@@ -9502,56 +9541,16 @@ impl<'a> LayoutContext<'a> {
         crate::writing_modes::bidi_runs_with_contexts(line_str, &pieces, container_style.direction)
     }
 
-    /// `unicode-bidi: plaintext` 块容器中一行的基础方向（Blink `LineBreaker::ComputeBaseDirection`）：
-    /// 段落以强制断行（`<br>`、保留的换行）分隔，取段首到段尾首个强字符，没有时为 LTR；
-    /// 首段按 UAX #9 P2 跳过隔离内容。非 plaintext 容器返回 `None`。
-    fn plaintext_line_direction(
+    /// 一行（竖排为一列）按 UAX #9 重排后的视觉顺序（Blink `LogicalLineBuilder::BidiReorder`）：
+    /// 视觉段从行左到行右排列，各段内的行内项保持逻辑顺序，`rtl` 段由调用方倒序摆放。
+    /// 横排的行左是左边；竖排的行左是排版时的上边（Blink 行内排版恒以 LTR 的书写方向换算物理
+    /// 坐标，`sideways-lr` 先自上而下排再镜像）。
+    fn line_visual_runs(
         &self,
-        items: &[InlineItem],
-        line_start: usize,
-        container_style: &ComputedStyle,
-    ) -> Option<Direction> {
-        if container_style.unicode_bidi != crate::writing_modes::UnicodeBidi::Plaintext {
-            return None;
-        }
-        let is_break = |it: &InlineItem| it.is_forced_break() || it.shaped_text.contains('\n');
-        let start = items[..line_start.min(items.len())]
-            .iter()
-            .rposition(is_break)
-            .map_or(0, |i| i + 1);
-        let end = items[start..]
-            .iter()
-            .position(is_break)
-            .map_or(items.len(), |i| start + i);
-        let text: String = items[start..end]
-            .iter()
-            .map(|it| it.shaped_text.as_str())
-            .collect();
-        Some(
-            crate::writing_modes::first_strong_direction(&text, start == 0)
-                .unwrap_or(Direction::Ltr),
-        )
-    }
-
-    /// 排布一行（不含注音列）：UAX #9 视觉重排、逐段整形、对齐与两端对齐、原子盒与 `<br>`、
-    /// 行尾连字符；每个字素簇的矩形取其所属行内盒主字体的 ascent / descent（Blink 文本片段高度）。
-    #[allow(clippy::too_many_arguments)]
-    fn place_single_line(
-        &mut self,
         line_items: &[InlineItem],
-        para: ParagraphContext<'_>,
-        next_item: Option<&InlineItem>,
         container_id: NodeId,
         container_style: &ComputedStyle,
-        origin_x: f64,
-        geom: LineGeom,
-        max_width: f64,
-        is_last_line: bool,
-        trim_start: bool,
-        hyphen_owner: Option<NodeId>,
-        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
-        line_frags: &mut client_rects::LineFragments,
-    ) -> (f64, f64) {
+    ) -> LineVisualOrder {
         // 1. 拼出单行逻辑字符串，并建立字符字节偏移 → line_items 下标映射。
         let mut line_str = String::new();
         let mut item_byte_ranges: Vec<(usize, usize)> = Vec::with_capacity(line_items.len());
@@ -9603,6 +9602,93 @@ impl<'a> LayoutContext<'a> {
             }
         });
 
+        let mut runs: Vec<LineVisualRun> = Vec::with_capacity(bidi_runs.len());
+        for (run_idx, bidi_run) in bidi_runs.into_iter().enumerate() {
+            let mut items: Vec<usize> = Vec::new();
+            for (idx, &(bs, be)) in item_byte_ranges.iter().enumerate() {
+                let in_range = if trailing_break == Some(idx) {
+                    Some(run_idx) == break_run
+                } else if Some(run_idx) == break_run {
+                    false
+                } else if bs < be {
+                    // 项按首字节归段：跨段的项（例如层级不同的字符合成的 ruby 柱）不会被丢掉。
+                    bs >= bidi_run.byte_start && bs < bidi_run.byte_end
+                } else {
+                    // 零长度项（`<br>` 等）归入其逻辑位置所在的段；位于行尾时归入以行尾结束的段。
+                    bs >= bidi_run.byte_start
+                        && (bs < bidi_run.byte_end
+                            || (bs == line_str_len && bidi_run.byte_end == line_str_len))
+                };
+                if in_range {
+                    items.push(idx);
+                }
+            }
+            if !items.is_empty() {
+                runs.push(LineVisualRun {
+                    rtl: bidi_run.rtl,
+                    items,
+                });
+            }
+        }
+        LineVisualOrder { runs, has_rtl }
+    }
+
+    /// `unicode-bidi: plaintext` 块容器中一行的基础方向（Blink `LineBreaker::ComputeBaseDirection`）：
+    /// 段落以强制断行（`<br>`、保留的换行）分隔，取段首到段尾首个强字符，没有时为 LTR；
+    /// 首段按 UAX #9 P2 跳过隔离内容。非 plaintext 容器返回 `None`。
+    fn plaintext_line_direction(
+        &self,
+        items: &[InlineItem],
+        line_start: usize,
+        container_style: &ComputedStyle,
+    ) -> Option<Direction> {
+        if container_style.unicode_bidi != crate::writing_modes::UnicodeBidi::Plaintext {
+            return None;
+        }
+        let is_break = |it: &InlineItem| it.is_forced_break() || it.shaped_text.contains('\n');
+        let start = items[..line_start.min(items.len())]
+            .iter()
+            .rposition(is_break)
+            .map_or(0, |i| i + 1);
+        let end = items[start..]
+            .iter()
+            .position(is_break)
+            .map_or(items.len(), |i| start + i);
+        let text: String = items[start..end]
+            .iter()
+            .map(|it| it.shaped_text.as_str())
+            .collect();
+        Some(
+            crate::writing_modes::first_strong_direction(&text, start == 0)
+                .unwrap_or(Direction::Ltr),
+        )
+    }
+
+    /// 排布一行（不含注音列）：UAX #9 视觉重排、逐段整形、对齐与两端对齐、原子盒与 `<br>`、
+    /// 行尾连字符；每个字素簇的矩形取其所属行内盒主字体的 ascent / descent（Blink 文本片段高度）。
+    #[allow(clippy::too_many_arguments)]
+    fn place_single_line(
+        &mut self,
+        line_items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        next_item: Option<&InlineItem>,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
+        origin_x: f64,
+        geom: LineGeom,
+        max_width: f64,
+        is_last_line: bool,
+        trim_start: bool,
+        hyphen_owner: Option<NodeId>,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+        line_frags: &mut client_rects::LineFragments,
+    ) -> (f64, f64) {
+        // 1–2. UAX #9 双向视觉重排：按视觉段（从左到右）列出各段的行内项。
+        let LineVisualOrder {
+            runs: visual_runs,
+            has_rtl,
+        } = self.line_visual_runs(line_items, container_id, container_style);
+
         // 3. 按视觉段 × 样式/字体分段并整形，得到每个可见项的前进宽度与字形。
         enum PieceKind {
             Text {
@@ -9642,28 +9728,8 @@ impl<'a> LayoutContext<'a> {
         let mut pieces: Vec<(bool, bool, PlacedVisualPiece)> = Vec::new();
         let mut line_width: f64 = 0.0;
 
-        for (run_idx, bidi_run) in bidi_runs.into_iter().enumerate() {
-            let mut run_indices: Vec<usize> = Vec::new();
-            for (idx, &(bs, be)) in item_byte_ranges.iter().enumerate() {
-                let in_range = if trailing_break == Some(idx) {
-                    Some(run_idx) == break_run
-                } else if Some(run_idx) == break_run {
-                    false
-                } else if bs < be {
-                    bs >= bidi_run.byte_start && be <= bidi_run.byte_end
-                } else {
-                    // 零长度项（`<br>` 等）归入其逻辑位置所在的段；位于行尾时归入以行尾结束的段。
-                    bs >= bidi_run.byte_start
-                        && (bs < bidi_run.byte_end
-                            || (bs == line_str_len && bidi_run.byte_end == line_str_len))
-                };
-                if in_range {
-                    run_indices.push(idx);
-                }
-            }
-            if run_indices.is_empty() {
-                continue;
-            }
+        for bidi_run in visual_runs {
+            let run_indices = bidi_run.items;
 
             // 文本项按样式/字体分段；原子盒与 `<br>` 各自成段（逻辑顺序）。
             let mut run_pieces: Vec<PlacedVisualPiece> = Vec::new();
@@ -11137,13 +11203,13 @@ impl<'a> LayoutContext<'a> {
         trim_start: bool,
         compress_end: bool,
         justify_space: &[(f64, f64)],
+        visual: &LineVisualOrder,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> f64 {
         let text_x = snap_layout_unit(col_x + half_leading);
         let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
         let box_w = snap_layout_unit(font_box_width);
         let mut cursor_y = origin_y;
-        let mut i: usize = 0;
         let line_height = self.resolve_line_height(container_style);
         let over_is_right = crate::writing_modes::sideways_over_is_right(container_style);
         let alphabetic_baseline = (crate::writing_modes::font_baseline(container_style)
@@ -11162,7 +11228,13 @@ impl<'a> LayoutContext<'a> {
             std::mem::replace(&mut self.vertical_alphabetic_baseline, alphabetic_baseline);
 
         let pass_sides = vertical_pass_sides(container_style);
-        while i < col_items.len() {
+        // 按 UAX #9 重排后的视觉顺序沿列方向（排版时自上而下，即行左到行右）摆放：
+        // 视觉段依次排列，RTL 段内的项倒序（Blink `BidiReorder` 后的 `LogicalLineItems`）。
+        let order = visual.visual_items();
+        let mut k: usize = 0;
+        while k < order.len() {
+            let (i, run_idx) = order[k];
+            let rtl = visual.runs[run_idx].rtl;
             let single = (!col_items[i].is_plain_text()).then_some(i);
             if let Some(si) = single {
                 cursor_y = self.vertical_inline_edges(
@@ -11175,21 +11247,29 @@ impl<'a> LayoutContext<'a> {
             }
             match &col_items[i].payload {
                 InlinePayload::Text { .. } => {
-                    let start = i;
-                    while i < col_items.len() && col_items[i].is_plain_text() {
-                        i += 1;
+                    // 同一视觉段内连续的文字项一起整形；RTL 段的整形输入仍按逻辑顺序。
+                    let start = k;
+                    while k < order.len()
+                        && order[k].1 == run_idx
+                        && col_items[order[k].0].is_plain_text()
+                    {
+                        k += 1;
+                    }
+                    let mut group: Vec<usize> = order[start..k].iter().map(|&(li, _)| li).collect();
+                    if rtl {
+                        group.reverse();
                     }
                     cursor_y = self.place_vertical_text_slice(
                         col_items,
                         para,
                         container_style,
-                        start,
-                        i,
+                        &group,
+                        rtl,
                         text_x,
                         box_w,
                         cursor_y,
-                        trim_start && start == 0,
-                        compress_end && i == col_items.len(),
+                        trim_start,
+                        compress_end,
                         justify_space,
                         inline_elem_bounds,
                     );
@@ -11206,7 +11286,7 @@ impl<'a> LayoutContext<'a> {
                         inline_elem_bounds,
                     );
                     cursor_y += h + after;
-                    i += 1;
+                    k += 1;
                 }
                 InlinePayload::RubyColumn { .. } => {
                     let m = self.measure_ruby_column(col_items, i, true, para.after);
@@ -11220,7 +11300,7 @@ impl<'a> LayoutContext<'a> {
                         inline_elem_bounds,
                     );
                     cursor_y += m.advance;
-                    i += 1;
+                    k += 1;
                 }
                 InlinePayload::ForcedBreak { elem_id, cluster } => {
                     let rect = Rect {
@@ -11236,7 +11316,7 @@ impl<'a> LayoutContext<'a> {
                     } else {
                         self.box_rects.insert(*elem_id, rect);
                     }
-                    i += 1;
+                    k += 1;
                 }
                 InlinePayload::Atomic { elem_id } => {
                     let a = self.atomic_boxes[elem_id];
@@ -11269,9 +11349,9 @@ impl<'a> LayoutContext<'a> {
                     self.shift_subtree_x(*elem_id, desired_x - r.x);
                     self.shift_subtree_y(*elem_id, cursor_y + margin[0] - r.y);
                     cursor_y += a.margin_height + after;
-                    i += 1;
+                    k += 1;
                 }
-                InlinePayload::ListMarker { .. } => i += 1,
+                InlinePayload::ListMarker { .. } => k += 1,
             }
             if let Some(si) = single {
                 cursor_y = self.vertical_inline_edges(
@@ -11327,8 +11407,8 @@ impl<'a> LayoutContext<'a> {
         col_items: &[InlineItem],
         para: ParagraphContext<'_>,
         root_style: &ComputedStyle,
-        start: usize,
-        end: usize,
+        indices: &[usize],
+        rtl: bool,
         text_x: f64,
         box_w: f64,
         start_y: f64,
@@ -11338,8 +11418,11 @@ impl<'a> LayoutContext<'a> {
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> f64 {
         let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
-        let indices: Vec<usize> = (start..end).collect();
-        let subruns = self.split_indexed_style_font_runs(col_items, &indices, true);
+        let mut subruns = self.split_indexed_style_font_runs(col_items, indices, true);
+        // RTL 视觉段：子段与段内字素簇都按视觉顺序（逻辑倒序）沿列摆放。
+        if rtl {
+            subruns.reverse();
+        }
         let mut local_y = start_y;
         let mut prev_owner: Option<NodeId> = None;
         let pass_sides = vertical_pass_sides(root_style);
@@ -11354,6 +11437,8 @@ impl<'a> LayoutContext<'a> {
             let lang = self.dom.effective_lang(sub.owner_elem);
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
+            // 视觉上先摆的项：跨元素取整与 `prev_owner` 按摆放顺序判断。
+            let lead_li = if rtl { last_li } else { first_li };
             let shape_vert = sub.upright;
             let mut start_feature: Vec<rustybuzz::Feature> = Vec::new();
             if trim_line_start && first_li == 0 {
@@ -11380,7 +11465,9 @@ impl<'a> LayoutContext<'a> {
                 ShapeOptions {
                     font_size: style.font_size,
                     font_weight: style.font_weight,
-                    rtl: false,
+                    // 侧转文字按横排整形，RTL 段由 HarfBuzz 输出视觉顺序（Blink 按双向层级
+                    // 决定整形方向）；直立文字恒自上而下整形，下面再倒成视觉顺序。
+                    rtl: rtl && !shape_vert,
                     vertical: shape_vert,
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
@@ -11395,13 +11482,30 @@ impl<'a> LayoutContext<'a> {
                 &before,
                 &after,
             );
-            self.apply_text_autospace(&mut shaped, &sub, col_items, last_li + 1, shape_vert, false);
+            self.apply_text_autospace(
+                &mut shaped,
+                &sub,
+                col_items,
+                last_li + 1,
+                shape_vert,
+                rtl && !shape_vert,
+            );
+            if rtl && shape_vert {
+                shaped.glyphs.reverse();
+            }
+            // 每项的前进量按逻辑顺序；RTL 段的字形是视觉顺序。
             let advs =
-                distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, false, shape_vert);
+                distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, rtl, shape_vert);
+            // 摆放顺序：RTL 段逻辑倒序。
+            let placed: Vec<(usize, f64)> = if rtl {
+                sub.item_indices.iter().copied().zip(advs).rev().collect()
+            } else {
+                sub.item_indices.iter().copied().zip(advs).collect()
+            };
             // 不同 DOM 元素片段边界按 LayoutUnit 向上对齐，同一元素内保持浮点累计（对齐 Blink
             // NGTextFragment）。子段可以跨元素合并整形，所以边界可能落在子段内部：子段起点在此
             // 取整，内部边界由簇矩形循环与 `paint_vertical_run` 按同一规则取整。
-            if prev_owner.is_some_and(|p| p != col_items[first_li].owner_elem) {
+            if prev_owner.is_some_and(|p| p != col_items[lead_li].owner_elem) {
                 local_y = ceil_layout_unit(local_y);
             }
             // 两端对齐时每个字素簇按（前置，后置）扩展重设笔位置；没有扩展时沿用连续累进。
@@ -11415,7 +11519,7 @@ impl<'a> LayoutContext<'a> {
                 let mut origins = vec![0.0; col_items.len()];
                 let mut y = local_y;
                 let mut owner = prev_owner;
-                for (&li, &adv) in sub.item_indices.iter().zip(&advs) {
+                for &(li, adv) in &placed {
                     let elem = col_items[li].owner_elem;
                     if owner.is_some_and(|p| p != elem) {
                         y = ceil_layout_unit(y);
@@ -11436,7 +11540,7 @@ impl<'a> LayoutContext<'a> {
                 local_y,
                 origins.as_deref(),
             );
-            for (&li, adv) in sub.item_indices.iter().zip(advs) {
+            for (li, adv) in placed {
                 let it = &col_items[li];
                 if prev_owner.is_some_and(|p| p != it.owner_elem) {
                     local_y = ceil_layout_unit(local_y);
@@ -11469,8 +11573,16 @@ impl<'a> LayoutContext<'a> {
                     if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                         tc.rects[cluster_idx].push(rect);
                     }
+                    // 光标的逻辑起止端：RTL 段的字素簇从行右（排版时的下边）开始、在行左结束。
+                    let (caret_start, caret_end) = if rtl {
+                        (local_y + adv, local_y)
+                    } else {
+                        (local_y, local_y + adv)
+                    };
+                    self.vertical_caret_start
+                        .insert((text_node_id, cluster_idx), caret_start);
                     self.cluster_caret_end
-                        .insert((text_node_id, cluster_idx), local_y + adv);
+                        .insert((text_node_id, cluster_idx), caret_end);
                     record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
                     local_y += adv;
                     local_y = self.vertical_inline_edges(
@@ -11548,7 +11660,17 @@ impl<'a> LayoutContext<'a> {
                 decorated: false,
             },
         };
-        let mut fragment = sub.item_indices.first().copied();
+        // 首个片段归属首个摆放的项：RTL 段的字形是视觉顺序（簇字节递减），从逻辑末项开始。
+        let visual_reversed = shaped
+            .glyphs
+            .first()
+            .zip(shaped.glyphs.last())
+            .is_some_and(|(first, last)| first.cluster_byte > last.cluster_byte);
+        let mut fragment = if visual_reversed {
+            sub.item_indices.last().copied()
+        } else {
+            sub.item_indices.first().copied()
+        };
         // 当前片段的装饰线覆盖的行内范围；分散对齐会重设笔位置，取片段内全部笔位的包络。
         let (mut pen_min, mut pen_max) = (start, start);
         // 与 `abs_glyphs` 平行：各字形所在字素簇的首字符，供墨迹避让按 skip-ink 取舍。
@@ -12241,6 +12363,34 @@ struct VerticalFragment {
     chars: Vec<char>,
     /// 与 `glyphs` 一一对应：笔位、前进量与所属 HarfBuzz 簇，供行内截断按簇处理。
     units: Vec<(f64, f64, usize)>,
+}
+
+/// 一行的一个视觉段：`items` 为逻辑顺序的 `line_items` 下标。
+struct LineVisualRun {
+    rtl: bool,
+    items: Vec<usize>,
+}
+
+/// [`LayoutContext::line_visual_runs`] 的结果：视觉段从行左到行右；`has_rtl` 表示 UAX #9
+/// 解出了 RTL 段（不计只为 `<br>` 补的基础方向段）。
+struct LineVisualOrder {
+    runs: Vec<LineVisualRun>,
+    has_rtl: bool,
+}
+
+impl LineVisualOrder {
+    /// 按视觉顺序（行左到行右）列出 `(项下标, 视觉段下标)`：RTL 段内逻辑倒序。
+    fn visual_items(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (run_idx, run) in self.runs.iter().enumerate() {
+            if run.rtl {
+                out.extend(run.items.iter().rev().map(|&li| (li, run_idx)));
+            } else {
+                out.extend(run.items.iter().map(|&li| (li, run_idx)));
+            }
+        }
+        out
+    }
 }
 
 struct StyledFontSubrun {
