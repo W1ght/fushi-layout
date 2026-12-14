@@ -1,0 +1,133 @@
+// 跨平台确定性检查的纯函数部分：枚举语料、生成引擎批量请求、比较多份输出目录。
+// 命令行入口见 determinism_dump.mjs，背景见 docs/conformance.md「跨平台确定性」。
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
+
+/** 每个用例 × 组合输出的三种产物：L1 转储、旧显示列表、fl-display/1 帧。 */
+export const ARTIFACTS = Object.freeze([
+  { flag: '--out', ext: '.l1.json' },
+  { flag: '--display-list-out', ext: '.dl.json' },
+  { flag: '--frame-out', ext: '.frame.json' },
+]);
+
+/**
+ * 列出 root 下全部 .html，返回相对 root 的 POSIX 路径，按字典序。
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function listHtml(root) {
+  /** @type {string[]} */
+  const out = [];
+  /** @param {string} dir */
+  const walk = (dir) => {
+    for (const name of readdirSync(dir).sort()) {
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (name.endsWith('.html')) out.push(relative(root, p).split(sep).join('/'));
+    }
+  };
+  if (existsSync(root)) walk(root);
+  return out;
+}
+
+/**
+ * 一个渲染请求：引擎 argv 与产物路径前缀（相对输出目录、POSIX 分隔）。
+ * @typedef {{ argv: string[], stem: string }} Request
+ */
+
+/**
+ * @param {{ suite: string, root: string, id: string, scripts: boolean, step: number,
+ *   variant: { id: string, args: string[] }, backend: string | null, outDir: string }} p
+ * @returns {Request}
+ */
+export function renderRequest({ suite, root, id, scripts, step, variant, backend, outDir }) {
+  const label = backend ?? 'default';
+  const variantId = step ? `${variant.id}-step${step}` : variant.id;
+  const stem = [label, variantId, suite, id.slice(0, -'.html'.length)].join('/');
+  const argv = [join(root, id), '--case-id', id, ...variant.args, '--matrix-injection', 'layer'];
+  if (scripts) argv.push('--scripts');
+  if (step) argv.push('--step', String(step));
+  // 默认后端组不传参数，检验的正是「不指定时」的结果与平台无关。
+  if (backend) argv.push('--glyph-metrics', backend);
+  for (const { flag, ext } of ARTIFACTS) argv.push(flag, join(outDir, stem + ext));
+  return { argv, stem };
+}
+
+/**
+ * 列出目录下全部文件（相对路径、POSIX 分隔、字典序）。
+ * @param {string} dir
+ * @returns {string[]}
+ */
+export function listFiles(dir) {
+  /** @type {string[]} */
+  const out = [];
+  /** @param {string} d */
+  const walk = (d) => {
+    for (const name of readdirSync(d).sort()) {
+      const p = join(d, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else out.push(relative(dir, p).split(sep).join('/'));
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+
+/**
+ * 两段字节的首处差异：偏移、行号与两边该行（截断到 200 字符）。相同时返回 null。
+ * @param {Buffer} a
+ * @param {Buffer} b
+ * @returns {{ offset: number, line: number, a: string, b: string } | null}
+ */
+export function firstDifference(a, b) {
+  const n = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < n && a[i] === b[i]) i++;
+  if (i === n && a.length === b.length) return null;
+  let line = 1;
+  let start = 0;
+  for (let k = 0; k < i; k++) {
+    if (a[k] === 0x0a) {
+      line++;
+      start = k + 1;
+    }
+  }
+  /** @param {Buffer} buf */
+  const lineOf = (buf) => {
+    let end = buf.indexOf(0x0a, start);
+    if (end < 0) end = buf.length;
+    return buf.subarray(start, end).toString('utf8').slice(0, 200);
+  };
+  return { offset: i, line, a: lineOf(a), b: lineOf(b) };
+}
+
+/**
+ * 以第一份为基准逐份比较目录：缺文件、多文件与内容差异都算不一致。
+ * @param {string[]} dirs
+ * @returns {{ files: number, problems: string[] }}
+ */
+export function compareDirs(dirs) {
+  if (dirs.length < 2) throw new Error('至少需要两份输出目录');
+  const [base, ...others] = dirs;
+  const baseFiles = listFiles(base);
+  if (!baseFiles.length) throw new Error(`${base} 没有任何文件`);
+  /** @type {string[]} */
+  const problems = [];
+  for (const other of others) {
+    const files = new Set(listFiles(other));
+    for (const f of baseFiles) {
+      if (!files.has(f)) {
+        problems.push(`${other} 缺少 ${f}`);
+        continue;
+      }
+      files.delete(f);
+      const diff = firstDifference(readFileSync(join(base, f)), readFileSync(join(other, f)));
+      if (diff) {
+        problems.push(`${f} 不一致（${base} 对 ${other}）：字节 ${diff.offset}、第 ${diff.line} 行\n` +
+          `  ${base}: ${diff.a}\n  ${other}: ${diff.b}`);
+      }
+    }
+    for (const f of files) problems.push(`${other} 多出 ${f}`);
+  }
+  return { files: baseFiles.length, problems };
+}

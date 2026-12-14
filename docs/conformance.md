@@ -70,7 +70,19 @@
 
 Chromium 的字体后端随平台而变（Linux FreeType / Windows DirectWrite / macOS CoreText），同一锁定字体的字形前进宽度在 LayoutUnit（1/64 px）精度上不一致：例如 1000 upem 字体在 Linux 上经 FreeType 16.16 定点缩放，Ahem 20px 的 `1ch` 是 19.984375px、Noto Sans JP 16px 的全角宽在盒尺寸上取整为 16.015625px，而 Windows 上都是整数。所以本地 Windows / macOS 跑出的 L1 / L3 结果只作参考，与 CI 不一致时以 CI 为准；要在本地复现 CI，请在 Linux 上使用工作流锁定的同一 Chrome for Testing 版本。
 
-引擎按字体后端模拟这条差异（`crates/fl_engine/src/glyph_metrics.rs`）：FreeType 模型按 Skia 无微调时的线性度量链计算标称前进——`FT_Set_Char_Size` 的 26.6 字号向零截断、`x_scale = FT_DivFix(字号, upem)`、`linearHoriAdvance = FT_MulDiv(设计前进, x_scale, 64)`；DirectWrite 模型按单精度线性缩放。GPOS 字距与锚点、竖排前进不经字体后端，两种模型相同。后端默认按编译目标选择（Linux 与 Android 构建为 `freetype`，其余为 `directwrite`；macOS / iOS 的 CoreText 未建模，按 `directwrite` 近似），与同一平台上生成的参考答案对照；嵌入宿主（如 Fushi）要对齐某个平台的 WebView 时应显式设置，不依赖编译目标；`fl-engine --glyph-metrics directwrite|freetype` 或环境变量 `FL_GLYPH_METRICS` 可以覆盖，例如在 Windows 上用 `FL_GLYPH_METRICS=freetype` 对照从 CI 下载的 Linux 参考答案。
+引擎按字体后端模拟这条差异（`crates/fl_engine/src/glyph_metrics.rs`）：FreeType 模型按 Skia 无微调时的线性度量链计算标称前进——`FT_Set_Char_Size` 的 26.6 字号向零截断、`x_scale = FT_DivFix(字号, upem)`、`linearHoriAdvance = FT_MulDiv(设计前进, x_scale, 64)`；DirectWrite 模型按单精度线性缩放。GPOS 字距与锚点、竖排前进不经字体后端，两种模型相同。后端的语义是「对齐哪个平台生成的参考答案」，与引擎的编译平台无关：默认固定为 `freetype`（CI 权威参考端是 Linux Chrome，Fushi 的主要宿主 Android WebView 同样经 Skia 的 FreeType 后端取前进宽度），对照 Windows Chrome 生成的参考答案时用 `fl-engine --glyph-metrics directwrite` 或环境变量 `FL_GLYPH_METRICS=directwrite` 显式选择；macOS / iOS 的 CoreText 未建模，对照 macOS 参考时按 `directwrite` 近似。对照工具都显式传后端：`crates/fl_engine/scripts/conformance.mjs` 与宿主工具（`conformance/hosts/**`）在本轮用本机 Chrome 提取参考时按本机平台推断，`--skip-extract` 复用参考时必须用 `--glyph-metrics` 指明；`fl-conformance fuzz run` / `local-dict` 在未设 `FL_GLYPH_METRICS` 时按本机平台给被测端设置该变量。
+
+### 跨平台确定性
+
+同一输入、同一选项，引擎在 Linux / Windows / macOS / Android 构建上必须产出逐字节相同的 L1 转储、显示列表（`--display-list-out`）与 `fl-display/1` 帧（`--frame-out`）。CI 的 `determinism` job 在 ubuntu / windows / macos（arm64）上各自构建 release 引擎，用默认后端与 `directwrite` 两种后端，对 `conformance/corpus` 与 `crates/fl_engine/tests/corpus` 的全部用例 × 核心矩阵三组组合输出转储（`crates/fl_engine/scripts/determinism_dump.mjs`，不提取参考端），`determinism-compare` job 要求三份逐字节相同，否则列出文件和首处差异后判红。消除平台差异的机制：
+
+- 字体后端与编译平台解耦（见上）；
+- 影响排版、显示列表或帧的超越函数（三角、双曲、指数、对数、幂、`hypot`、`cbrt`）不调用平台 libm（glibc / MSVC CRT / Apple libm 末位可能不同），改用纯 Rust 的 `libm` crate；`powi` 改写为乘法。`sqrt`、`mul_add`、四则运算由 IEEE 754 规定为正确舍入，可以直接用；
+- 词典脚本的 QuickJS：`Math` 的超越函数与 `**` 运算符改用同一份 `libm` 实现，C 源码以 `-ffp-contract=off` 编译，禁止编译器在 arm64 上把乘加合成 FMA（见 `third_party/rquickjs-sys/PATCHES.md` P9、P10）；`Date` 走虚拟时钟与固定 UTC，`Math.random` 固定种子；
+- 输入换行由 `.gitattributes`（`* text=auto eol=lf`）在各平台统一为 LF，锁定字体按 SHA-256 校验；
+- `windows-skia` 只改变 Windows 原生绘制的像素与该绘制端的帧，不改变 L1 转储与默认（tiny-skia）帧。
+
+Android 不在 CI 上运行，也不做交叉编译检查：内置的 `rquickjs-sys` 没有 Android 目标的预生成绑定（需要 `bindgen` 特性与 NDK 的 libclang），编译检查的成本不低。Android 与 Linux 走同一条代码路径：引擎里没有按 `target_os` 分支的排版代码（`cfg(windows)` 只出现在 `windows-skia` 绘制端与资源路径的重解析点检查），字体后端默认值不看平台，数学函数不依赖系统 libm，`usize` 宽度不进入输出。
 
 **升级 Chrome**：单独开 PR，在工作流里一起更新版本与对应 Linux x64 ZIP 的 SHA-256。用候选版本重新生成全部参考答案，跑完工作流中的两组 WPT 像素验证，并逐项复核 [wpt.toml](../conformance/corpus/wpt/wpt.toml) 里的 `reference_known_failure`。按下文的登记规则记录确认发生的变化，在 PR 里附旧版、新版和验证结果。
 

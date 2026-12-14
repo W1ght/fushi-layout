@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+// 跨平台确定性检查（docs/conformance.md「跨平台确定性」）。不提取参考端，只跑引擎。
+//
+//   node crates/fl_engine/scripts/determinism_dump.mjs dump [--out <目录>] [--engine <fl-engine>] [--differ <fl-conformance>] [--jobs N]
+//   node crates/fl_engine/scripts/determinism_dump.mjs compare <目录A> <目录B> [...]
+//
+// dump：对 conformance/corpus 与 crates/fl_engine/tests/corpus 的全部用例（词典用例含每个交互步）×
+// matrix.toml 的核心组合，分别用默认字形度量后端（不传参数）与 directwrite 输出 L1 转储、显示列表与
+// fl-display/1 帧，写入 <目录>/<后端>/<组合>/<语料>/<用例>.{l1,dl,frame}.json。引擎需事先以 release 构建。
+// compare：以第一份目录为基准逐字节比较，列出缺失、多余与首处差异。
+// 退出码 0 一致（或全部渲染成功），1 不一致或有用例渲染失败，2 工具错误。
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { compareDirs, listHtml, renderRequest } from './determinism.mjs';
+import { parseBatch } from './ordered_jobs.mjs';
+
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const exe = process.platform === 'win32' ? '.exe' : '';
+const release = resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release');
+/** 后端组：null 表示不传 --glyph-metrics（检验默认值与平台无关）。 */
+const BACKENDS = [null, 'directwrite'];
+const SUITES = [
+  { suite: 'corpus', root: join(repo, 'conformance', 'corpus') },
+  { suite: 'regression', root: join(repo, 'crates', 'fl_engine', 'tests', 'corpus') },
+];
+
+/** @param {string} msg @returns {never} */
+function fail(msg) {
+  throw new Error(msg);
+}
+
+/**
+ * @param {string} engine
+ * @param {string[][]} requests
+ * @returns {Promise<{status: number, count?: number, error?: string}[]>}
+ */
+function batch(engine, requests) {
+  return new Promise((accept, reject) => {
+    if (!requests.length) return accept([]);
+    const child = spawn(engine, ['--batch-jsonl'], { cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; });
+    child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      try {
+        if (![0, 2].includes(code ?? -1)) fail(`引擎批处理异常退出 ${code}\n${stderr}`);
+        accept(parseBatch(stdout, requests.length, code ?? -1, true));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    child.stdin.end(requests.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  });
+}
+
+/**
+ * 按 jobs 份切块并发跑，结果按原序拼回。
+ * @param {string} engine
+ * @param {string[][]} requests
+ * @param {number} jobs
+ */
+async function parallelBatch(engine, requests, jobs) {
+  const size = Math.max(1, Math.ceil(requests.length / jobs));
+  const chunks = [];
+  for (let i = 0; i < requests.length; i += size) chunks.push(requests.slice(i, i + size));
+  return (await Promise.all(chunks.map((c) => batch(engine, c)))).flat();
+}
+
+/** 错误信息里的仓库绝对路径与分隔符因平台而异，归一后再写出。 @param {string} text */
+function normalizeError(text) {
+  return text.split(repo).join('<repo>').replaceAll('\\', '/');
+}
+
+/** @param {string[]} argv */
+async function dump(argv) {
+  const opt = { out: join(repo, 'conformance', 'out', 'determinism'), engine: join(release, 'fl-engine' + exe),
+    differ: join(release, 'fl-conformance' + exe), jobs: availableParallelism() };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => argv[++i] ?? fail(`${a} 缺参数`);
+    if (a === '--out') opt.out = resolve(next());
+    else if (a === '--engine') opt.engine = resolve(next());
+    else if (a === '--differ') opt.differ = resolve(next());
+    else if (a === '--jobs') {
+      opt.jobs = Number(next());
+      if (!Number.isSafeInteger(opt.jobs) || opt.jobs < 1) fail('--jobs 必须是正整数');
+    } else fail(`未知参数 ${a}`);
+  }
+  if (process.env.FL_GLYPH_METRICS) fail('FL_GLYPH_METRICS 会改变默认后端组的含义，运行前请清除');
+  const matrix = spawnSync(opt.differ, ['matrix', 'conformance/matrix.toml', '--json', '--core-only'], { cwd: repo, encoding: 'utf8' });
+  if (matrix.status !== 0) fail('读取矩阵失败 ' + (matrix.error?.message ?? matrix.stderr));
+  const variants = JSON.parse(matrix.stdout).map((/** @type {any} */ v) => ({
+    id: v.id,
+    args: ['--viewport', v.viewport, '--dpr', String(v.device_pixel_ratio), '--font-size', String(v.font_size_px),
+      '--line-height', v.line_height, '--writing-mode', v.writing_mode, '--theme', v.theme, '--ui-scale', String(v.ui_scale)],
+  }));
+  if (!variants.length) fail('矩阵为空');
+
+  const cases = SUITES.flatMap(({ suite, root }) => listHtml(root).map((id) => ({
+    suite, root, id, scripts: suite === 'corpus' && id.startsWith('dict/'),
+  })));
+  if (!cases.length) fail('没有用例');
+  // 交互步数由脚本加载后的 DOM 决定，与组合和后端无关。
+  const scripted = cases.filter((c) => c.scripts);
+  const counts = await parallelBatch(opt.engine, scripted.map((c) => [join(c.root, c.id), '--scripts', '--step-count']), opt.jobs);
+  const steps = new Map(scripted.map((c, i) => {
+    const row = counts[i];
+    if (row.status !== 0 || !Number.isSafeInteger(row.count) || /** @type {number} */ (row.count) < 0) fail(`${c.id} 交互步数读取失败 ${row.error ?? ''}`);
+    return [c.id, /** @type {number} */ (row.count)];
+  }));
+
+  rmSync(opt.out, { recursive: true, force: true });
+  const requests = [];
+  for (const backend of BACKENDS) {
+    for (const variant of variants) {
+      for (const c of cases) {
+        for (let step = 0; step <= (steps.get(c.id) ?? 0); step++) {
+          requests.push(renderRequest({ ...c, step, variant, backend, outDir: opt.out }));
+        }
+      }
+    }
+  }
+  for (const r of requests) mkdirSync(dirname(join(opt.out, r.stem)), { recursive: true });
+  const started = Date.now();
+  const rows = await parallelBatch(opt.engine, requests.map((r) => r.argv), opt.jobs);
+  let failed = 0;
+  rows.forEach((row, i) => {
+    if (row.status === 0) return;
+    failed++;
+    // 失败也是输出的一部分：各平台应以同样的错误失败。
+    writeFileSync(join(opt.out, requests[i].stem + '.error.txt'), normalizeError(String(row.error)) + '\n');
+    console.log('渲染失败', requests[i].stem);
+  });
+  console.log(`${requests.length} 次渲染（${cases.length} 个用例 × ${variants.length} 组合 × ${BACKENDS.length} 组后端，含交互步），` +
+    `失败 ${failed}，用时 ${((Date.now() - started) / 1000).toFixed(1)} s，输出 ${opt.out}`);
+  return failed ? 1 : 0;
+}
+
+/** @param {string[]} dirs */
+function compare(dirs) {
+  const { files, problems } = compareDirs(dirs.map((d) => resolve(d)));
+  for (const p of problems) console.log(p);
+  console.log(problems.length ? `${problems.length} 处不一致（基准 ${files} 个文件）` : `${dirs.length} 份输出逐字节一致，共 ${files} 个文件`);
+  return problems.length ? 1 : 0;
+}
+
+try {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === 'dump') process.exitCode = await dump(rest);
+  else if (cmd === 'compare') process.exitCode = compare(rest);
+  else fail('用法：determinism_dump.mjs dump [选项] | compare <目录A> <目录B> [...]');
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 2;
+}
