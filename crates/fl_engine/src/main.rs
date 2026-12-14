@@ -23,7 +23,9 @@ use std::process::ExitCode;
 use fl_engine::glyph_metrics::GlyphMetricsBackend;
 use fl_engine::pipeline;
 use fl_engine::style::{LineBreak, MatrixInjection, WhiteSpace, WordBreak};
-use fl_engine::text::line_break_opportunities_with_white_space;
+use fl_engine::text::{
+    line_break_opportunities_with_white_space, resegment_dictionary_at_line_start,
+};
 use fl_engine::RenderOptions;
 mod layers;
 #[path = "text/line_start.rs"]
@@ -352,6 +354,25 @@ fn apply_zero_width_line_starts(text: &str, breaks: &mut std::collections::BTree
     });
 }
 
+/// 零宽探针的每个断点都是新行行首。Blink 在行首重设 ICU 断行器，行首所在的词典段
+/// 从这里重新切分，所以逐个行首修正其后的断点。
+fn apply_zero_width_dictionary_line_starts(
+    text: &str,
+    lb: LineBreak,
+    wb: WordBreak,
+    lang: Option<&str>,
+    breaks: &mut std::collections::BTreeSet<usize>,
+) {
+    let mut start = 0;
+    while let Some(&next) = breaks.range(start + 1..).next() {
+        if next >= text.len() {
+            break;
+        }
+        resegment_dictionary_at_line_start(text, next, lb, wb, lang, breaks);
+        start = next;
+    }
+}
+
 /// 解析 `line-breaks` 子命令并按 TSV（`lang\tline-break\tword-break\ttext` 或可选
 /// `lang\tline-break\tword-break\twhite-space\ttext`）逐行输出断行标量下标。
 fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
@@ -451,6 +472,9 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
         let mut breaks = line_break_opportunities_with_white_space(text, lb, wb, ws, lang);
         if zero_width && wb == WordBreak::BreakAll && lb != LineBreak::Anywhere {
             apply_zero_width_line_starts(text, &mut breaks);
+        }
+        if zero_width && !matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+            apply_zero_width_dictionary_line_starts(text, lb, wb, lang, &mut breaks);
         }
         let indices: Vec<String> = breaks
             .into_iter()

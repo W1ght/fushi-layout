@@ -76,7 +76,7 @@ cargo run --release -p fl_engine -- conformance/corpus/dict/mdx/jquery-entry.htm
 
 Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-<locale>.hyb`（Android minikin 格式，
 源自 TeX hyph-utf8 的 Liang 断字模式）。引擎读取**同一批文件**（`--hyphen-data`，脚本默认取 `<chrome 目录>/hyphen-data`），
-算法与 Blink 逐项对应，见 [src/hyphenation.rs](src/hyphenation.rs) 头注释。仓库不分发 .hyb 自动断字文件。高棉文分词另用[随引擎提供的 ICU 词表](data/khmer/README.md)。
+算法与 Blink 逐项对应，见 [src/hyphenation.rs](src/hyphenation.rs) 头注释。仓库不分发 .hyb 自动断字文件。高棉文分词另用[随引擎提供的 ICU 词表](data/khmer/README.md)；老挝文按 ICU `LaoBreakEngine` 切分，使用 [Chromium 保留的 ICU 69-1 词表](data/lao/README.md)，并在每个行首从行首重切所在词典段（Blink `SetStartOffset`）。
 
 参考端是否断字取决于环境：没有 `hyphen-data` 的 Chromium（或 macOS 上走系统断字的 Chrome / Safari）结果不同。
 对照时引擎必须指向参考端那份 Chromium 的 `hyphen-data`；不给 `--hyphen-data` 时引擎不做自动断字，

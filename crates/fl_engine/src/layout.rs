@@ -5773,6 +5773,17 @@ impl<'a> LayoutContext<'a> {
             if line_start >= items.len() {
                 break;
             }
+            // Blink 在每行开头重设 ICU 断行器的起点，行首所在的词典段从这里重新切分。
+            if !lines.is_empty() {
+                crate::text::resegment_dictionary_at_line_start(
+                    logical_buf,
+                    items[line_start].buf_start,
+                    container_style.line_break,
+                    container_style.word_break,
+                    lang.as_deref(),
+                    &mut break_bytes,
+                );
+            }
 
             let indent = line_indent(container_style, max_inline_size, lines.is_empty());
             let max_inline_size = (max_inline_size - indent).max(0.);
