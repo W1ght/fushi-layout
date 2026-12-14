@@ -15,8 +15,13 @@ fn body(content: &str) -> BoxNode {
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
     };
-    let html = format!("<!doctype html><body style='margin:0'>{content}</body>");
-    render_html(&html, Path::new("."), &options)
+    // 行数相关的用例在同一锁定字体下互相比较：引擎没有隐式的系统后备字体，
+    // 不声明字体的文字前进量为零（整段落在一行）。
+    let html = format!(
+        "<!doctype html><link rel=stylesheet href=fonts.css><body style='margin:0;font-family:var(--fl-font-latin)'>{content}</body>"
+    );
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    render_html(&html, &fonts, &options)
         .unwrap()
         .layout_dump
         .root
