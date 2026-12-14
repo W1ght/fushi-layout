@@ -35,6 +35,8 @@ use transform_paint::BoxScale;
 
 #[path = "overflow_layout.rs"]
 mod overflow_layout;
+#[path = "vertical_line_box.rs"]
+mod vertical_line_box;
 #[path = "position_layout.rs"]
 mod position_layout;
 #[path = "stacking.rs"]
@@ -5770,10 +5772,15 @@ impl<'a> LayoutContext<'a> {
         let line_height = self.resolve_line_height(&container_style);
         let font_metrics = self.resolve_font_metrics(&container_style);
         let font_box_width = font_metrics.line_height_normal;
-        // `vertical-rl` 下 block-start 位于右侧、block-end 位于左侧：
-        // 先给右侧分配向下取整的半行距，余数全部保留在左侧，包括不足 1px 的部分。
+        // 行距按 `CalculateLeadingSpace` 分配：over 侧取向下取整的半行距，余数（包括不足
+        // 1px 的部分）给 under 侧。over 侧通常在右（左侧是 under 半行距）；`sideways-lr` 的
+        // over 侧在左。
         let leading = line_height - font_box_width;
-        let left_half_leading = leading - (leading / 2.0).floor();
+        let left_half_leading = if crate::writing_modes::sideways_over_is_right(&container_style) {
+            leading - (leading / 2.0).floor()
+        } else {
+            (leading / 2.0).floor()
+        };
 
         // 竖排与横排共用同一套断行：贪心断行、Blink `HandleRuby` 的 ruby 柱跨行拆分与
         // `text-wrap-style` 重排。竖排没有折叠空白标记。
@@ -5792,54 +5799,31 @@ impl<'a> LayoutContext<'a> {
             self.line_annotations(container_id, &lines, &items, true, is_lr, false);
         self.vertical_annotation_end = annot_end;
         let mut extra = 0.0;
-        // 行盒主基线（Blink `GetFontBaseline`）：central 时原子盒以中线对齐、列宽取最大者；
-        // alphabetic 时原子盒（合成基线）的 under 外边距边坐落在基线上，列宽 = over 伸展 + under 伸展。
-        let alphabetic = crate::writing_modes::font_baseline(&container_style)
-            == crate::writing_modes::FontBaseline::Alphabetic;
-        let strut = (font_metrics.ascent, font_metrics.descent);
-        let column_extents: Vec<(f64, f64)> = lines
+        // 每列的行盒伸展（Blink `InlineBoxState` 行盒度量，见 vertical_line_box.rs）：
+        // 主基线 central 或 alphabetic，计入各层行内盒的字号与行高、`line-height: normal`
+        // 时实际用到的字体，以及原子行内盒。
+        let ifc_baseline = crate::writing_modes::font_baseline(&container_style);
+        let over_is_right = crate::writing_modes::sideways_over_is_right(&container_style);
+        let column_extents: Vec<vertical_line_box::ColumnExtent> = lines
             .iter()
             .map(|line| {
-                let atomics = items[line.range.clone()]
-                    .iter()
-                    .filter_map(|it| match it.payload {
-                        InlinePayload::Atomic { elem_id } => {
-                            Some(self.atomic_boxes[&elem_id].margin_width)
-                        }
-                        _ => None,
-                    });
                 // 行高 quirk：只含原子盒的列不放根盒支柱（line_height_quirk.rs）。
                 let strut_size = self.vertical_column_strut(
                     &items[line.range.clone()],
                     &container_style,
                     line_height,
                 );
-                if alphabetic {
-                    if strut_size > 0.0 {
-                        crate::writing_modes::alphabetic_column_extent(
-                            line_height,
-                            strut.0,
-                            strut.1,
-                            atomics,
-                        )
-                    } else {
-                        // 没有支柱时列宽只由原子盒决定：under 外边距边坐落在基线上。
-                        (atomics.fold(0.0, f64::max), 0.0)
-                    }
-                } else {
-                    let w = atomics.fold(strut_size, f64::max);
-                    (w / 2.0, w / 2.0)
-                }
+                self.vertical_column_extent(
+                    &items[line.range.clone()],
+                    container_id,
+                    &container_style,
+                    strut_size > 0.0,
+                )
             })
             .collect();
-        let column_widths: Vec<f64> = column_extents.iter().map(|&(o, u)| o + u).collect();
-        let strut_over = crate::writing_modes::alphabetic_column_extent(
-            line_height,
-            strut.0,
-            strut.1,
-            std::iter::empty::<f64>(),
-        )
-        .0;
+        let column_widths: Vec<f64> = column_extents.iter().map(|e| e.width()).collect();
+        // 容器自身（根行内盒）的伸展：列内容以它的行高盒为参照定位（`col_x`）。
+        let (root_over, root_under) = self.vertical_box_height(&container_style, ifc_baseline);
         // `sideways-lr` 的行内方向自下而上：先按自上而下排，最后整体沿 y 轴镜像。
         let reversed = crate::writing_modes::is_inline_reversed(&container_style);
         let mirror_sum = 2.0 * content_y + max_height;
@@ -5878,14 +5862,12 @@ impl<'a> LayoutContext<'a> {
             } else {
                 total_w - extra
             };
-            let col_x = if !alphabetic {
-                content_x + col_offset + (width - line_height) * 0.5
-            } else if crate::writing_modes::sideways_over_is_right(&container_style) {
-                // over 侧在右：基线 = 列左边 + strut under 伸展，行高盒贴列左边。
-                content_x + col_offset
+            // 列主基线距 over 侧为本列 over 伸展；`col_x` 是根行内盒行高盒的左边。
+            let extent = column_extents[col_idx];
+            let col_x = if over_is_right {
+                content_x + col_offset + extent.under - root_under
             } else {
-                // over 侧在左（sideways-lr）：基线 = 列左边 + 本列 over 伸展。
-                content_x + col_offset + column_extents[col_idx].0 - strut_over
+                content_x + col_offset + extent.over - root_over
             };
             let trim_end = trim_trailing_spaces(&items, range.start, range.end);
             let merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
@@ -7209,7 +7191,7 @@ impl<'a> LayoutContext<'a> {
                         });
                         *prev_was_space = true;
                     } else if matches!(cstyle.display, Display::InlineBlock | Display::InlineFlex)
-                        || (is_replaced && !vertical)
+                        || is_replaced
                         || (!vertical && self.ruby_base_depth > 0 && self.is_block_box(child))
                     {
                         // 原子行内盒：整体参与断行，按 U+FFFC 参与 UAX #14 / UAX #9。
@@ -10407,6 +10389,7 @@ impl<'a> LayoutContext<'a> {
                     cursor_y = self.place_vertical_text_slice(
                         col_items,
                         para,
+                        container_style,
                         start,
                         i,
                         text_x,
@@ -10534,6 +10517,7 @@ impl<'a> LayoutContext<'a> {
         &mut self,
         col_items: &[InlineItem],
         para: ParagraphContext<'_>,
+        root_style: &ComputedStyle,
         start: usize,
         end: usize,
         text_x: f64,
@@ -10555,6 +10539,8 @@ impl<'a> LayoutContext<'a> {
             let Some(font) = self.fonts.get(&sub.font_family) else {
                 continue;
             };
+            // 字号不同的行内盒：文字矩形按自身字体度量落在列主基线上。
+            let (text_x, box_w) = self.vertical_text_box(&style, root_style, text_x, box_w);
             let lang = self.dom.effective_lang(sub.owner_elem);
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");

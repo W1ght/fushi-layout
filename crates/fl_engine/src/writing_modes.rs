@@ -284,24 +284,6 @@ pub(crate) fn alphabetic_baseline_x(
     }
 }
 
-/// 竖排单列的行盒在块轴上的 over / under 伸展（相对 alphabetic 基线），
-/// 计入 strut 与以 under 外边距边坐落在基线上的原子盒（CSS Inline 3 合成基线）。
-pub(crate) fn alphabetic_column_extent(
-    line_height: f64,
-    ascent: f64,
-    descent: f64,
-    atomic_margin_widths: impl IntoIterator<Item = f64>,
-) -> (f64, f64) {
-    let leading = line_height - (ascent + descent);
-    let over_leading = libm::floor(leading / 2.0);
-    let mut over = over_leading + ascent;
-    let under = line_height - over;
-    for w in atomic_margin_widths {
-        over = over.max(w);
-    }
-    (over, under)
-}
-
 /// 一层双向上下文：`key` 标识产生它的元素（同一元素的上下文在相邻项间共享），
 /// `enter` / `exit` 是注入的控制符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,12 +532,6 @@ mod tests {
             alphabetic_baseline_x(0., 31., 14., 4., true),
             31. - 6. - 14.
         );
-    }
-
-    #[test]
-    fn alphabetic_extent_grows_over_side_for_tall_atomics() {
-        assert_eq!(alphabetic_column_extent(30., 14., 4., [10.]), (20., 10.));
-        assert_eq!(alphabetic_column_extent(30., 14., 4., [50.]), (50., 10.));
     }
 
     #[test]
