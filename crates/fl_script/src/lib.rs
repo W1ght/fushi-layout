@@ -15,10 +15,15 @@
 
 pub mod dom;
 mod interrupt;
+pub mod layout_bridge;
+pub mod node_state;
 pub mod runtime;
 pub mod selector;
+pub mod shorthand;
 mod steps;
 
+pub use layout_bridge::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot};
+pub use node_state::{SCROLL_OFFSET_ATTR, VIEWPORT_SCROLL_ATTR};
 pub use runtime::{
     scripts_available, settle_frames, FrameElement, FrameSet, HostAction, OriginPolicy,
     PendingScript, ScriptConfig, ScriptReport, ScriptSession, SessionError, SharedClock,

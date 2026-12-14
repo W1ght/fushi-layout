@@ -1,12 +1,16 @@
 //! 只用于仓库的离线词典对照。JS 外链按内存资源表解析，宿主动作不会在此执行。
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use std::collections::BTreeMap;
 
 use fl_engine::dom::{DomTree, NodeKind, StyleSource};
+use fl_engine::script_layout::EngineLayout;
 use fl_engine::subframe::{
     frame_source, lazy_load_deferred, FrameSource, Sandbox, SubframeDoc, MAX_FRAMES,
 };
+use fl_engine::RenderOptions;
+use fl_script::LayoutProvider;
 use fl_script::{
     settle_frames, FrameElement, FrameSet, OriginPolicy, ScriptConfig, ScriptSession, SharedClock,
 };
@@ -116,8 +120,9 @@ fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
             .is_some_and(|rest| rest.trim_start().starts_with('{'))
         {
             has_font = true;
-        } else if !rule.starts_with("media ") {
-            return Err("对照快照的内联样式只允许 @media 与锁定的 @font-face".into());
+        } else if !rule.starts_with("media ") && !rule.starts_with("layer ") {
+            // `@layer` 只声明 / 包裹级联层，不引入外部资源；层内的 @font-face 仍按上面逐条检查。
+            return Err("对照快照的内联样式只允许 @media、@layer 与锁定的 @font-face".into());
         }
     }
     if !has_font {
@@ -215,12 +220,20 @@ pub(crate) struct Snapshot {
     pub frames: Vec<Option<SubframeDoc>>,
 }
 
-fn script_config(clock: SharedClock, scripting: bool) -> ScriptConfig {
+/// 框架的脚本配置。`layout_provider` 只给主框架：同步布局按渲染同一套矩阵参数排主文档
+/// （见 `script_layout.rs`）；子框架的视口是 iframe 的内容盒，引擎还没有按子框架视口单独排版的
+/// 提供者，子框架的几何读取退回 `fl_script` 的近似几何（与合并前一致）。
+fn script_config(
+    clock: SharedClock,
+    scripting: bool,
+    layout_provider: Option<Arc<dyn LayoutProvider>>,
+) -> ScriptConfig {
     ScriptConfig {
         script_sources: Some([("vendor/jquery-3.7.1.min.js".to_owned(), JQUERY.to_owned())].into()),
         clock: Some(clock),
         host_driven: true,
         scripting,
+        layout_provider,
         ..ScriptConfig::default()
     }
 }
@@ -258,10 +271,13 @@ struct Page {
 }
 
 impl Page {
-    fn new(html: &str, path: &Path) -> Result<Self, String> {
+    fn new(html: &str, path: &Path, opts: &RenderOptions) -> Result<Self, String> {
         let clock = SharedClock::new(ScriptConfig::default().random_seed);
-        let session = ScriptSession::new(html, script_config(clock.clone(), true))?;
         let base_dir = path.parent().ok_or("缺少词典目录")?.to_path_buf();
+        // 脚本读几何 / 计算样式时按渲染同一套矩阵参数同步排版（见 script_layout.rs）。
+        let provider: Arc<dyn LayoutProvider> =
+            Arc::new(EngineLayout::new(base_dir.clone(), opts.clone()));
+        let session = ScriptSession::new(html, script_config(clock.clone(), true, Some(provider)))?;
         let mut page = Self {
             contexts: vec![Context {
                 session,
@@ -412,7 +428,7 @@ impl Page {
         let session = self.contexts[parent].session.open_frame(
             element.handle,
             &source,
-            script_config(clock.clone(), sandbox.scripts),
+            script_config(clock.clone(), sandbox.scripts, None),
             origin,
         )?;
         let index = self.contexts.len();
@@ -508,24 +524,29 @@ impl FrameSet for Page {
     }
 }
 
-fn load(html: &str, path: &Path) -> Result<Page, String> {
+fn load(html: &str, path: &Path, opts: &RenderOptions) -> Result<Page, String> {
     validate_path(path)?;
     if std::fs::read_to_string(path).map_err(|e| e.to_string())? != html {
         return Err("输入与词典语料内容不一致".into());
     }
-    Page::new(html, path)
+    Page::new(html, path, opts)
 }
 
-pub(crate) fn step_count(html: &str, path: &Path) -> Result<usize, String> {
-    load(html, path)?.step_count()
+pub(crate) fn step_count(html: &str, path: &Path, opts: &RenderOptions) -> Result<usize, String> {
+    load(html, path, opts)?.step_count()
 }
 
-pub(crate) fn snapshot(html: &str, path: &Path) -> Result<Snapshot, String> {
-    snapshot_step(html, path, 0)
+pub(crate) fn snapshot(html: &str, path: &Path, opts: &RenderOptions) -> Result<Snapshot, String> {
+    snapshot_step(html, path, 0, opts)
 }
 
-pub(crate) fn snapshot_step(html: &str, path: &Path, step: usize) -> Result<Snapshot, String> {
-    let mut page = load(html, path)?;
+pub(crate) fn snapshot_step(
+    html: &str,
+    path: &Path,
+    step: usize,
+    opts: &RenderOptions,
+) -> Result<Snapshot, String> {
+    let mut page = load(html, path, opts)?;
     page.run_steps(step)?;
     let (out, frames) = page.snapshot(0)?;
     check_resources(&out, path)?;
@@ -535,6 +556,21 @@ pub(crate) fn snapshot_step(html: &str, path: &Path, step: usize) -> Result<Snap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fl_engine::style::MatrixInjection;
+
+    /// 测试用渲染参数：与命令行默认值（360x640、dpr 2、16px、normal、层注入）一致。
+    fn opts() -> RenderOptions {
+        RenderOptions {
+            case_id: "scripted-test".into(),
+            viewport_width: 360.0,
+            viewport_height: 640.0,
+            device_pixel_ratio: 2.0,
+            font_size_px: 16.0,
+            line_height: "normal".into(),
+            matrix_injection: MatrixInjection::Layer,
+            hyphen_data_dir: None,
+        }
+    }
 
     #[test]
     fn scripted_frames_share_the_page_clock_and_load_before_their_parent() {
@@ -562,7 +598,7 @@ mod tests {
             }
             out
         };
-        let page = snapshot(&html, &path).unwrap();
+        let page = snapshot(&html, &path, &opts()).unwrap();
         assert_eq!(text(&page.html, "r"), "main 775");
         // 主框架先取第一个随机数；子框架脚本运行在 0 ms，30 ms 定时器与主框架的 40 ms 定时器交错触发。
         let frames: Vec<&SubframeDoc> = page.frames.iter().map(|f| f.as_ref().unwrap()).collect();
@@ -577,7 +613,7 @@ mod tests {
             let dom = DomTree::parse(&page.html);
             assert_eq!(dom.attr(find(&dom, mark), "class"), Some("on"), "{mark}");
         }
-        let stepped = snapshot_step(&html, &path, 1).unwrap();
+        let stepped = snapshot_step(&html, &path, 1, &opts()).unwrap();
         assert_eq!(stepped.frames.len(), 4);
         assert!(stepped.frames[3]
             .as_ref()
@@ -592,7 +628,7 @@ mod tests {
             validate_path(&repo().join("conformance/corpus/smoke/japanese/vertical.html")).is_err()
         );
         let file = repo().join("conformance/corpus/dict/mdx/styled-entry.html");
-        assert!(snapshot("<script></script>", &file).is_err());
+        assert!(snapshot("<script></script>", &file, &opts()).is_err());
         assert!(check_resources("<style>@font-face { src:url(x) }</style>", &file).is_err());
         assert!(check_resources("<link rel='stylesheet' href='other.css'>", &file).is_err());
         assert!(check_resources("<img src='other.png'>", &file).is_err());
@@ -632,7 +668,7 @@ mod tests {
                 if file.extension().is_some_and(|s| s == "html") {
                     validate_path(&file).unwrap();
                     let original = std::fs::read_to_string(&file).unwrap();
-                    snapshot(&original, &file)
+                    snapshot(&original, &file, &opts())
                         .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
                     count += 1;
                 }
@@ -649,7 +685,7 @@ mod tests {
         ] {
             let file = repo().join("conformance/corpus/dict/mdx").join(file);
             let original = std::fs::read_to_string(&file).unwrap();
-            let snapshot = snapshot(&original, &file).unwrap();
+            let snapshot = snapshot(&original, &file, &opts()).unwrap();
             let dom = DomTree::parse(&snapshot.html);
             assert!(dom.nodes.iter().any(|n| matches!(&n.kind, NodeKind::Element{attrs,..} if
                 attrs.get("class").is_some_and(|s| s.split_ascii_whitespace().any(|c| c==expected)))));
@@ -660,9 +696,9 @@ mod tests {
     fn jquery_step_snapshots() {
         let path = repo().join("conformance/corpus/dict/mdx/jquery-entry.html");
         let html = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(step_count(&html, &path).unwrap(), 3);
+        assert_eq!(step_count(&html, &path, &opts()).unwrap(), 3);
         for (step, expected) in [(1, None), (2, Some("expanded")), (3, Some("collapsed"))] {
-            let result = snapshot_step(&html, &path, step).unwrap();
+            let result = snapshot_step(&html, &path, step, &opts()).unwrap();
             let dom = DomTree::parse(&result.html);
             let by_id = |id: &str| {
                 dom.nodes
@@ -688,6 +724,6 @@ mod tests {
                 "步骤 {step}"
             );
         }
-        assert!(snapshot_step(&html, &path, 4).is_err());
+        assert!(snapshot_step(&html, &path, 4, &opts()).is_err());
     }
 }

@@ -16,7 +16,7 @@
 //! 不改变既有输出。
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rustybuzz::ttf_parser;
 
@@ -925,11 +925,10 @@ impl FontRegistry {
                         family: name,
                         data: Arc::clone(&source.font.data),
                         face_index: source.font.face_index,
-                        han_kerning_cache: Arc::new(Mutex::default()),
-                        advance_probe: Arc::clone(&source.font.advance_probe),
+                        // 派生缓存只依赖字体字节，与源分片共用；整形缓存的键含实例轴坐标。
+                        caches: Arc::clone(&source.font.caches),
                         instance: Some(Arc::new(instance)),
                     },
-                    decompositions: Arc::clone(&source.decompositions),
                     ranges: source.ranges.clone(),
                     caps: source.caps,
                 }

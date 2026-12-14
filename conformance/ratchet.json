@@ -108,6 +108,10 @@
       "pass": 18,
       "total": 21
     },
+    "dict-mdx/dom-api": {
+      "pass": 0,
+      "total": 31
+    },
     "dict-mdx/entry-links": {
       "pass": 15,
       "total": 15

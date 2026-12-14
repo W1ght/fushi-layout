@@ -61,6 +61,8 @@ pub use visibility::Visibility;
 pub(crate) mod shadow;
 #[path = "stacking_style.rs"]
 pub(crate) mod stacking_style;
+#[path = "style_keywords.rs"]
+pub(crate) mod style_keywords;
 #[path = "svg_color.rs"]
 pub(crate) mod svg_color;
 #[path = "svg_style.rs"]
@@ -69,6 +71,9 @@ pub(crate) mod svg_style;
 pub(crate) mod text_shadow;
 #[path = "transform_style.rs"]
 pub(crate) mod transform_style;
+pub use style_keywords::{BorderLineStyle, FontStyleKeyword};
+#[path = "font_shorthand.rs"]
+mod font_shorthand;
 pub use effects::{inset_radii, Overflow};
 pub use position_style::Position;
 
@@ -563,7 +568,7 @@ pub struct ComputedStyle {
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     font_size_adjust: Option<f64>,
     weight_axis: Option<u16>,
-    legacy_break_word: bool,
+    pub(crate) legacy_break_word: bool,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub text_align_last: Option<TextAlign>,
@@ -1549,6 +1554,26 @@ impl StyleEngine {
                     style.custom_props.insert(key, val);
                 }
             }
+        }
+
+        // CSS Fonts 4 §2.8：含 `var()` 的 `font` 简写是 pending-substitution 值，解析期没有展开
+        // （font_shorthand.rs）；自定义属性已就绪，这里代入后再展开成长属性，沿用简写的层叠位置。
+        let font_expanded: Vec<(DeclKey, &'static str, String)> = decl_stream
+            .iter()
+            .filter(|&&(_, k, _)| k == "font")
+            .filter_map(|&(key, _, raw)| {
+                font_shorthand::expand(&resolve_vars(raw, &style.custom_props)).map(|l| (key, l))
+            })
+            .flat_map(|(key, l)| l.into_iter().map(move |(k, v)| (key, k, v)))
+            .collect();
+        if decl_stream.iter().any(|&(_, k, _)| k == "font") {
+            decl_stream.retain(|&(_, k, _)| k != "font");
+            decl_stream.extend(
+                font_expanded
+                    .iter()
+                    .map(|(key, k, v)| (*key, *k, v.as_str())),
+            );
+            decl_stream.sort_by_key(|&(key, _, _)| key);
         }
 
         // 第二遍：先应用 `font-size`、`writing-mode`、`direction`，使后续 `em` 与逻辑属性基于最终值计算。
@@ -2808,6 +2833,30 @@ impl ComputedStyle {
         })
     }
 
+    /// 各边 `border-*-style` 的计算值关键字（CSSOM 序列化用），由绘制用的同一份状态
+    /// （`border_style_visible` / `border_hidden` / `border_line`）派生，不另存一份。
+    pub fn border_style_keyword(&self, side: usize) -> BorderLineStyle {
+        if self.border_style_visible[side] {
+            BorderLineStyle::from(self.border_line[side])
+        } else if self.border_hidden[side] {
+            BorderLineStyle::Hidden
+        } else {
+            BorderLineStyle::None
+        }
+    }
+
+    /// `font-style` 的计算值（CSSOM 序列化用），由字体匹配用的同一份状态（`font_match` 的
+    /// 斜度与 `italic` 关键字）派生。
+    pub fn font_style_keyword(&self) -> FontStyleKeyword {
+        if self.font_match.italic_keyword {
+            FontStyleKeyword::Italic
+        } else if self.font_match.slope == 0. {
+            FontStyleKeyword::Normal
+        } else {
+            FontStyleKeyword::Oblique(f64::from(self.font_match.slope))
+        }
+    }
+
     /// Blink `BorderEdge` 的线型（渗色规避用）：`none`、`hidden` 或可见线型。
     pub(crate) fn bleed_edge_styles(&self) -> [crate::paint_hints::EdgeStyle; 4] {
         use crate::paint_hints::EdgeStyle;
@@ -4051,6 +4100,17 @@ fn parse_declarations(body: &str) -> Vec<Declaration> {
         } else {
             key.to_ascii_lowercase()
         };
+        // CSS Fonts 4 §2.8：`font` 简写在解析期展开成长属性（同 Blink），长属性沿用简写的位置。
+        if norm_key == "font" {
+            if let Some(longhands) = font_shorthand::expand(val) {
+                out.extend(longhands.into_iter().map(|(k, v)| Declaration {
+                    key: k.to_owned(),
+                    value: v,
+                    important,
+                }));
+                continue;
+            }
+        }
         out.push(Declaration {
             key: norm_key,
             value: val.to_owned(),

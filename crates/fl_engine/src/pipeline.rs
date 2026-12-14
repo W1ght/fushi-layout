@@ -3,16 +3,17 @@ use crate::dom::ParsedDocument;
 use crate::subframe::{frame_source, FrameRequest, FrameSource, Subframe, SubframeDoc};
 use crate::{
     display_list::DisplayItem,
-    dom::DomTree,
+    dom::{DomTree, NodeId},
     fonts::{FontRegistry, LoadedFont},
     frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
     layout::{layout_scene, LayoutConfig, LayoutOutput},
-    style::{load_document_styles, AdoptedSheet, MatrixInjection},
+    style::{load_document_styles, AdoptedSheet, ComputedStyle, MatrixInjection},
     RenderOptions,
 };
 use html5ever::interface::QuirksMode;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq)]
@@ -349,15 +350,36 @@ struct FrameEnv<'a> {
     frames_left: Cell<usize>,
 }
 
-fn layout(
+/// 层叠完成、尚未排版的文档：注入矩阵样式后的 DOM、各节点计算样式与样式表加载的字体。
+struct Styled {
+    dom: DomTree,
+    styles: BTreeMap<NodeId, ComputedStyle>,
+    fonts: FontRegistry,
+    mode: QuirksMode,
+}
+
+/// 脚本同步布局（`script_layout.rs`）的入口：按默认矩阵轴排版，并交回排版所用的 DOM 与
+/// 计算样式，供 `getComputedStyle` 等查询直接取用，不必再单独层叠一遍。
+///
+/// 交回的是字体匹配（`bind_styles`）之前的计算样式：匹配把族栈改写成引擎内部的实例键，
+/// 而 `getComputedStyle` 要的是层叠得到的 `font-family`。子框架不加载（`Frames::Given(&[])`）：
+/// iframe 的尺寸只由父文档的样式决定，子文档内容不影响父文档几何。
+pub(crate) fn layout_for_script(
     document: ParsedDocument,
     base_dir: &Path,
     opts: &RenderOptions,
-    axes: &Axes<'_>,
-    raster: RasterMode,
-    frames: Option<&[Option<SubframeDoc>]>,
-    document_path: Option<&Path>,
-) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
+    let axes = Axes::default();
+    check_matrix(opts, &axes)?;
+    let env = FrameEnv::new(&axes, RasterMode::Portable, opts)?;
+    let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new())?;
+    let computed = styled.styles.clone();
+    let (output, _scene) = env.layout_styled(&mut styled, base_dir, opts, &Frames::Given(&[]))?;
+    Ok((output, styled.dom, computed))
+}
+
+/// 校验矩阵参数：行高、书写模式与主题取值合法，各维度为正有限数；非默认轴需要 layer 注入。
+fn check_matrix(opts: &RenderOptions, axes: &Axes<'_>) -> Result<(), String> {
     if !valid_line_height(&opts.line_height)
         || axes.short_mode().is_none()
         || !matches!(axes.theme, "light" | "dark" | "sepia")
@@ -377,16 +399,20 @@ fn layout(
     if opts.matrix_injection != MatrixInjection::Layer && *axes != Axes::default() {
         return Err("非默认书写模式、主题或缩放需要 layer 注入".into());
     }
-    let hyphenation = match &opts.hyphen_data_dir {
-        Some(dir) => HyphenationRegistry::builtin_with_dir(dir)?,
-        None => HyphenationRegistry::builtin(),
-    };
-    let env = FrameEnv {
-        axes,
-        raster,
-        hyphenation,
-        frames_left: Cell::new(crate::subframe::MAX_FRAMES),
-    };
+    Ok(())
+}
+
+fn layout(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    raster: RasterMode,
+    frames: Option<&[Option<SubframeDoc>]>,
+    document_path: Option<&Path>,
+) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+    check_matrix(opts, axes)?;
+    let env = FrameEnv::new(axes, raster, opts)?;
     let frames = match frames {
         Some(list) => Frames::Given(list),
         // 主文档来自本地文件时，它的 URL 是祖先链的最后一环（Blink 从父框架一直查到主框架）。
@@ -401,7 +427,20 @@ fn layout(
     env.layout_document(document, base_dir, opts, &frames, FontRegistry::new())
 }
 
-impl FrameEnv<'_> {
+impl<'a> FrameEnv<'a> {
+    fn new(axes: &'a Axes<'a>, raster: RasterMode, opts: &RenderOptions) -> Result<Self, String> {
+        let hyphenation = match &opts.hyphen_data_dir {
+            Some(dir) => HyphenationRegistry::builtin_with_dir(dir)?,
+            None => HyphenationRegistry::builtin(),
+        };
+        Ok(Self {
+            axes,
+            raster,
+            hyphenation,
+            frames_left: Cell::new(crate::subframe::MAX_FRAMES),
+        })
+    }
+
     /// 排版一个文档（主文档或子文档）。子文档在排版到对应 iframe 时递归进入本函数。
     fn layout_document(
         &self,
@@ -409,8 +448,21 @@ impl FrameEnv<'_> {
         base_dir: &Path,
         opts: &RenderOptions,
         frames: &Frames<'_>,
-        mut font_registry: FontRegistry,
+        font_registry: FontRegistry,
     ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+        let mut styled = self.cascade(document, base_dir, opts, font_registry)?;
+        let (output, scene) = self.layout_styled(&mut styled, base_dir, opts, frames)?;
+        Ok((output, styled.fonts, scene))
+    }
+
+    /// 按注入方式准备 DOM 与采纳样式表，再加载样式表并层叠（字体匹配之前）。
+    fn cascade(
+        &self,
+        document: ParsedDocument,
+        base_dir: &Path,
+        opts: &RenderOptions,
+        mut font_registry: FontRegistry,
+    ) -> Result<Styled, String> {
         let axes = self.axes;
         let ParsedDocument {
             mut dom,
@@ -433,14 +485,38 @@ impl FrameEnv<'_> {
             load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
         style_engine.quirks = mode == QuirksMode::Quirks;
         style_engine.scripting = scripting;
-        let mut styles = style_engine.compute_tree_with_viewport(
+        let styles = style_engine.compute_tree_with_viewport(
             &dom,
             opts.viewport_width,
             opts.viewport_height,
         );
+        Ok(Styled {
+            dom,
+            styles,
+            fonts: font_registry,
+            mode,
+        })
+    }
+
+    /// 排版层叠好的文档；子框架按 `frames` 嵌入。
+    fn layout_styled(
+        &self,
+        styled: &mut Styled,
+        base_dir: &Path,
+        opts: &RenderOptions,
+        frames: &Frames<'_>,
+    ) -> Result<(LayoutOutput, Scene), String> {
+        let axes = self.axes;
+        let Styled {
+            dom,
+            styles,
+            fonts: font_registry,
+            mode,
+        } = styled;
+        let mode = *mode;
         // CSS Fonts 4 §5.2：按描述符选面并登记可变轴 / 合成实例，族栈改写为实例族。
         // 子文档有自己的注册表，在各自的样式上绑定。
-        crate::fonts::font_match::bind_styles(&mut styles, &mut font_registry);
+        crate::fonts::font_match::bind_styles(styles, font_registry);
         let cfg = LayoutConfig {
             case_id: opts.case_id.clone(),
             variant: axes.id(opts),
@@ -451,13 +527,13 @@ impl FrameEnv<'_> {
             mode: mode.into(),
         };
         let (output, mut scene) = {
-            let registry = &font_registry;
+            let registry = &*font_registry;
             let mut embed = |request: FrameRequest<'_>| {
                 self.subframe(request, base_dir, opts, frames, registry)
             };
             layout_scene(
-                &dom,
-                &styles,
+                dom,
+                styles,
                 registry,
                 &self.hyphenation,
                 &cfg,
@@ -468,7 +544,7 @@ impl FrameEnv<'_> {
         for (key, font) in std::mem::take(&mut scene.foreign_fonts) {
             font_registry.adopt(&key, &font);
         }
-        Ok((output, font_registry, scene))
+        Ok((output, scene))
     }
 
     /// 解析并绘制一个 iframe 的子文档；没有可渲染的文档时返回 `None`（内容盒保持透明）。

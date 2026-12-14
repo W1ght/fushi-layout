@@ -2562,6 +2562,40 @@ fn shape_with_caps(
     result
 }
 
+/// [`shape_script`] 结果缓存的键：整形结果依赖的全部输入（字体文件由缓存所挂的
+/// [`crate::fonts`] 派生缓存区分）。
+///
+/// 对齐 Blink `ShapeCache`：整形结果按字体缓存，键含文本、方向与影响字形选择 / 定位的
+/// 字体描述（字号、字重、实例的变体轴坐标、语言、间距、最终交给 HarfBuzz 的 OpenType 特性）。
+/// 特性列表在查缓存前算好（含 `font-variant-*`、大小写合成、HanKerning 的 halt / vhal 区间），
+/// 因而 `font-feature-settings`、`@font-feature-values`、标点挤压的相邻字符等输入都经它进入键；
+/// 前后文参与上下文整形，也计入键。
+/// 字体匹配实例在缓存键里的形式：(轴标签, 坐标 f32 按位) 列表、合成粗体、合成斜体。
+type InstanceKey = (Vec<([u8; 4], u32)>, bool, bool);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ShapeKey {
+    text: String,
+    before: String,
+    after: String,
+    previous: Option<char>,
+    font_size: u64,
+    font_weight: u16,
+    /// 字体匹配实例的变体轴坐标（f32 按位）与合成粗体 / 斜体标记；同一文件的各实例共用缓存表。
+    instance: Option<InstanceKey>,
+    rtl: bool,
+    vertical: bool,
+    lang: Option<String>,
+    /// `font-language-override` 换给 HarfBuzz 的语言。
+    language_override: Option<String>,
+    letter_spacing: u64,
+    word_spacing: u64,
+    /// 每个 OpenType 特性的 (tag, value, start, end)，即交给 HarfBuzz 的最终列表。
+    features: Vec<(u32, u32, u32, u32)>,
+    /// 字形度量后端是否为 FreeType（线程级设置，决定前进量的取法）。
+    freetype: bool,
+}
+
 fn shape_script(
     text: &str,
     font: &LoadedFont,
@@ -2570,6 +2604,67 @@ fn shape_script(
     before: &str,
     after: &str,
     caps: crate::font_features::Caps,
+) -> ShapedRun {
+    // 顺序对齐 Blink：`ShapeRange` 前插的 alternates、`CapsFeatureSettingsScopedOverlay`
+    // 前插的大小写特性、`FromFontDescription`（含 letter-spacing 关闭可选连字、chws 默认值），
+    // 最后是 HanKerning 的 halt / vhal 区间。同标签的全局特性后者生效。
+    let (mut features, han_allowed) =
+        opts.font
+            .features(font, caps, opts.letter_spacing, opts.vertical);
+    if opts.han_kerning && han_allowed {
+        features.extend(compute_han_kerning_features(text, font, opts));
+    }
+    features.extend_from_slice(opts.extra_features);
+    let key = ShapeKey {
+        text: text.to_owned(),
+        before: before.to_owned(),
+        after: after.to_owned(),
+        previous,
+        font_size: opts.font_size.to_bits(),
+        font_weight: opts.font_weight,
+        instance: font.instance.as_deref().map(|i| {
+            (
+                i.variations
+                    .iter()
+                    .map(|&(t, v)| (t, v.to_bits()))
+                    .collect(),
+                i.synthetic_bold,
+                i.synthetic_italic,
+            )
+        }),
+        rtl: opts.rtl,
+        vertical: opts.vertical,
+        lang: opts.lang.map(str::to_owned),
+        language_override: opts
+            .font
+            .variant
+            .override_language()
+            .map(|l| l.as_str().to_owned()),
+        letter_spacing: opts.letter_spacing.to_bits(),
+        word_spacing: opts.word_spacing.to_bits(),
+        features: features
+            .iter()
+            .map(|f| (f.tag.0, f.value, f.start, f.end))
+            .collect(),
+        freetype: crate::glyph_metrics::backend()
+            == crate::glyph_metrics::GlyphMetricsBackend::FreeType,
+    };
+    if let Some(hit) = font.cached_shape(&key) {
+        return hit;
+    }
+    let run = shape_script_uncached(text, font, opts, previous, before, after, &features);
+    font.store_shape(key, &run);
+    run
+}
+
+fn shape_script_uncached(
+    text: &str,
+    font: &LoadedFont,
+    opts: ShapeOptions<'_>,
+    previous: Option<char>,
+    before: &str,
+    after: &str,
+    features: &[Feature],
 ) -> ShapedRun {
     let Some(face) = font.rustybuzz_face(opts.font_weight) else {
         return ShapedRun {
@@ -2645,20 +2740,9 @@ fn shape_script(
         buffer
     };
 
-    // 顺序对齐 Blink：`ShapeRange` 前插的 alternates、`CapsFeatureSettingsScopedOverlay`
-    // 前插的大小写特性、`FromFontDescription`（含 letter-spacing 关闭可选连字、chws 默认值），
-    // 最后是 HanKerning 的 halt / vhal 区间。同标签的全局特性后者生效。
-    let (mut features, han_allowed) =
-        opts.font
-            .features(font, caps, opts.letter_spacing, opts.vertical);
-    if opts.han_kerning && han_allowed {
-        features.extend(compute_han_kerning_features(text, font, opts));
-    }
-    features.extend_from_slice(opts.extra_features);
-
     let buffer = make_buffer();
     let shaped_script = buffer.script();
-    let output = rustybuzz::shape(&face, &features, buffer);
+    let output = rustybuzz::shape(&face, features, buffer);
     let infos = output.glyph_infos();
     let positions = output.glyph_positions();
     let freetype =
@@ -2684,7 +2768,7 @@ fn shape_script(
                     .collect(),
             };
             font.advance_rewrites(key, |probe_face| {
-                let probe = rustybuzz::shape(&probe_face, &features, make_buffer());
+                let probe = rustybuzz::shape(&probe_face, features, make_buffer());
                 let probe = probe.glyph_positions();
                 if probe.len() == positions.len() {
                     probe
@@ -2710,7 +2794,7 @@ fn shape_script(
         opts.lang,
         opts.vertical,
         gpos_order_is_backward(shaped_script, text, opts.rtl, opts.vertical),
-        &features,
+        features,
     );
 
     let mut glyphs: Vec<ShapedGlyph> = Vec::with_capacity(infos.len());

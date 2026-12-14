@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：词性标签的样式审计。脚本读取 getComputedStyle 的 border-*-style、font-style、font 简写与
+  若干文本属性，写进每个标签后面。这些值必须来自真实级联：!important 压过行内样式、@layer 的
+  先后、var() 代入、继承（斜体从 .pos 继承给内部的 <span>）、UA 样式表（<em> 默认 italic）、
+  font 简写展开成长属性并复位未写的部分、oblique 带角度。简化级联（不做继承、不代入 var()、
+  不分层）在这些情形下都会读错。
+-->
+<title>MDX entry: computed styles from the real cascade</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+@layer base, theme;
+:root { --edge: groove; --slant: oblique 12deg }
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 13px; line-height: 18px }
+.pos { display: inline-block; border: 2px solid #3a6ea5; padding: 0 4px; font-style: italic }
+.pos.strong { border-left-style: ridge !important; font: bold 15px/22px var(--fl-font-latin) }
+.pos.var { border-right-style: var(--edge); font-style: var(--slant) }
+.out { color: #5a6470; font-size: 11px; margin: 2px 0 6px }
+/* !important 的层序反转：先声明的 base 层压过 theme 层（虽然 theme 的规则在源码里更靠后）。 */
+@layer base { .pos { border-bottom-style: double !important } }
+@layer theme { .pos { border-bottom-style: dotted !important } }
+</style>
+</head>
+<body>
+<span class="pos" id="p1"><span id="inner">noun</span></span><div class="out"></div>
+<span class="pos strong" id="p2" style="border-left-style: inset; font-style: oblique 30deg">verb</span><div class="out"></div>
+<span class="pos var" id="p3" style="text-transform: uppercase; word-break: keep-all">adj.</span><div class="out"></div>
+<em id="p4">adverb</em><div class="out"></div>
+<script>
+(function () {
+  var ids = ['p1', 'inner', 'p2', 'p3', 'p4'];
+  for (var i = 0; i < ids.length; i++) {
+    var el = document.getElementById(ids[i]);
+    var cs = getComputedStyle(el);
+    var text = ids[i] + ': ' + [cs.borderTopStyle, cs.borderRightStyle, cs.borderBottomStyle, cs.borderLeftStyle].join(' ') +
+      ' | style ' + cs.fontStyle + ' | font ' + cs.font + ' | ' + cs.textTransform + ' ' + cs.wordBreak;
+    var host = el.id === 'inner' ? el.parentNode : el;
+    var out = host.nextElementSibling;
+    out.textContent = out.textContent ? out.textContent + ' / ' + text : text;
+  }
+})();
+</script>
+</body>
+</html>
