@@ -141,10 +141,6 @@ impl TrackList {
             .map(|n| n.len().saturating_sub(1).max(1) as u32)
     }
 
-    pub(crate) fn is_none(&self) -> bool {
-        self.head.is_empty() && self.repeat.is_none() && self.tail.is_empty()
-    }
-
     /// 非 auto 重复部分与重复体各自的轨道。用于求 auto 重复次数（§7.2.3.2）。
     pub(crate) fn repeat_parts(&self) -> Option<(Vec<TrackSize>, Vec<TrackSize>)> {
         let rep = self.repeat.as_ref()?;
@@ -747,7 +743,7 @@ fn parse_template_with_areas(
             leading = Some(line_names(toks[i])?);
             i += 1;
         }
-        let s = unquote(*toks.get(i)?)?;
+        let s = unquote(toks.get(i)?)?;
         strings.push(s);
         i += 1;
         if let Some(names) = leading {

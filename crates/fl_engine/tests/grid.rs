@@ -190,8 +190,10 @@ fn absolute_child_uses_its_grid_area_as_containing_block() {
     let out = render(css, "<div class=o></div><div class=s></div>", 360.);
     let grid = &out.layout_dump.root.children[1].children[0];
     let o = &grid.children[0].rect;
-    // 列 2 起点 = 内边距 7 + 30 + 5；止线 4 是末线，取末轨道终点 7 + 130。行 2 = 7 + 25 .. 7 + 55。
-    assert_eq!((o.x, o.y, o.width, o.height), (42., 32., 95., 30.));
+    // 列 2 起点 = 内边距 7 + 30 + 5；止线 4 是末线，取末轨道终点 7 + 130。
+    // `grid-row:2` 的止线是 auto，绝对定位项目的 auto 线取内边距边（CSS Grid 1 §9.1）：
+    // 行起点 7 + 25 = 32，止于内边距盒底 7 + 55 + 7 = 69，高 37（Chrome 159 实测一致）。
+    assert_eq!((o.x, o.y, o.width, o.height), (42., 32., 95., 37.));
     // 偏移全 auto：静态位置在区域起点。
     let s = &grid.children[1].rect;
     assert_eq!((s.x, s.y), (42., 32.));
