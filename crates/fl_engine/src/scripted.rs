@@ -243,15 +243,24 @@ pub(crate) struct Snapshot {
     pub frames: Vec<Option<SubframeDoc>>,
 }
 
-/// 框架的脚本配置。`layout_provider` 只给主框架：同步布局按渲染同一套矩阵参数排主文档
+/// 对照快照里框架的脚本配置。`layout_provider` 只给主框架：同步布局按渲染同一套矩阵参数排主文档
 /// （见 `script_layout.rs`）；子框架的视口是 iframe 的内容盒，引擎还没有按子框架视口单独排版的
 /// 提供者，子框架的几何读取退回 `fl_script` 的近似几何（与合并前一致）。
-fn script_config(
+///
+/// 只有本模块（`fl-engine --scripts`，`validate_path` 把输入限定在仓库的词典语料里）走这里，
+/// 产品宿主（词典弹窗、阅读器）自己按 `ScriptConfig::default()` 构造会话，墙钟上限保持开启，
+/// 防止恶意脚本占住宿主；`fl_engine` 库本身不建脚本会话。
+///
+/// `device_pixel_ratio` 取渲染矩阵的设备像素比（参考端 `Emulation.setDeviceMetricsOverride` 的
+/// `deviceScaleFactor`），主框架与子框架相同（Chromium 的设备像素比属于整页）。
+fn snapshot_script_config(
     clock: SharedClock,
     scripting: bool,
     layout_provider: Option<Arc<dyn LayoutProvider>>,
+    device_pixel_ratio: f64,
 ) -> ScriptConfig {
     ScriptConfig {
+        device_pixel_ratio,
         script_sources: Some([("vendor/jquery-3.7.1.min.js".to_owned(), JQUERY.to_owned())].into()),
         clock: Some(clock),
         host_driven: true,
@@ -296,6 +305,8 @@ struct Page {
     /// 与主框架共用时钟、有会话的上下文（结算顺序按加入先后）。
     shared: Vec<usize>,
     clock: SharedClock,
+    /// 渲染矩阵的设备像素比（各框架的 `window.devicePixelRatio`）。
+    device_pixel_ratio: f64,
 }
 
 impl Page {
@@ -305,7 +316,10 @@ impl Page {
         // 脚本读几何 / 计算样式时按渲染同一套矩阵参数同步排版（见 script_layout.rs）。
         let provider: Arc<dyn LayoutProvider> =
             Arc::new(EngineLayout::new(base_dir.clone(), opts.clone()));
-        let session = ScriptSession::new(html, script_config(clock.clone(), true, Some(provider)))?;
+        let session = ScriptSession::new(
+            html,
+            snapshot_script_config(clock.clone(), true, Some(provider), opts.device_pixel_ratio),
+        )?;
         let mut page = Self {
             contexts: vec![Context {
                 session,
@@ -320,6 +334,7 @@ impl Page {
             }],
             shared: vec![0],
             clock,
+            device_pixel_ratio: opts.device_pixel_ratio,
         };
         page.load_context(0)?;
         page.settle()?;
@@ -456,7 +471,12 @@ impl Page {
         let session = self.contexts[parent].session.open_frame(
             element.handle,
             &source,
-            script_config(clock.clone(), sandbox.scripts, None),
+            snapshot_script_config(
+                clock.clone(),
+                sandbox.scripts,
+                None,
+                self.device_pixel_ratio,
+            ),
             origin,
         )?;
         let index = self.contexts.len();
@@ -648,6 +668,30 @@ mod tests {
             .unwrap()
             .html
             .contains("width: 120px"));
+    }
+
+    #[test]
+    fn only_the_snapshot_config_turns_off_the_wall_clock() {
+        // 产品宿主用 `ScriptConfig::default()`：墙钟上限开着（2 s），防止恶意脚本占住宿主。
+        let product = ScriptConfig::default();
+        assert!(product.enforce_call_time_limit);
+        assert_eq!(product.call_time_limit, std::time::Duration::from_secs(2));
+        // 对照快照（主框架与子框架同一个构造）只由输入决定：关墙钟，其余预算与默认值相同。
+        let clock = SharedClock::new(product.random_seed);
+        for (scripting, provider) in [
+            (true, None),
+            (false, None),
+            (
+                true,
+                Some(Arc::new(EngineLayout::new(repo(), opts())) as Arc<dyn LayoutProvider>),
+            ),
+        ] {
+            let snap = snapshot_script_config(clock.clone(), scripting, provider, 2.0);
+            assert!(!snap.enforce_call_time_limit);
+            assert_eq!(snap.instruction_budget, product.instruction_budget);
+            assert_eq!(snap.max_sync_layouts, product.max_sync_layouts);
+            assert_eq!(snap.memory_limit, product.memory_limit);
+        }
     }
 
     #[test]

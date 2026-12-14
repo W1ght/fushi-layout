@@ -33,6 +33,9 @@ pub struct ScriptGeometry {
     /// 各滚动容器的滚动位置取值区间 `[[x_min, x_max], [y_min, y_max]]`（滚动原点在右 / 下侧的
     /// 轴取非正值，见 `scroll_offset::scroll_origin`）。
     pub scroll_ranges: std::collections::BTreeMap<NodeId, [[f64; 2]; 2]>,
+    /// 各滚动容器的可滚动溢出尺寸（`scrollWidth` / `scrollHeight`，Blink
+    /// `PaintLayerScrollableArea::ScrollWidth`）。
+    pub scroll_sizes: std::collections::BTreeMap<NodeId, [f64; 2]>,
     /// 视口实际采用的滚动位置（`window.scrollX` / `scrollY`）。
     pub viewport_scroll: [f64; 2],
     /// 视口的滚动位置取值区间。

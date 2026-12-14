@@ -151,6 +151,8 @@ function installDom(global, native, options) {
   // 虚拟时钟起点（Date.now() 的初值）。performance.now()、event.timeStamp 与 requestAnimationFrame
   // 的时间戳按浏览器语义取「文档创建以来」的毫秒数，即虚拟时钟减去起点。
   const virtualEpoch = intrinsicNumber(options.virtualEpoch) || 0;
+  // 设备像素比（window.devicePixelRatio）：宿主按当前渲染的设备像素比给出，Rust 侧已保证是正的有限数。
+  const devicePixelRatio = intrinsicNumber(options.devicePixelRatio) || 1;
   function perfNow() {
     return native.now() - virtualEpoch;
   }
@@ -1844,8 +1846,7 @@ function installDom(global, native, options) {
   // [LegacyUnenumerableNamedProperties]：不出现在属性枚举里。事件处理器内容属性的作用域链
   // （document → 表单所有者 → 元素，HTML §8.1.8.1）靠它解析控件名。form 的包装对象因此是一个
   // Proxy；陷阱里只用原生桥，不经可改写的包装属性，避免递归与脚本篡改。
-  // 未建模：「过去名称映射」（控件改名 / 移走后旧名仍指向它），多个同名控件时返回按树序的数组
-  // 而不是活的 RadioNodeList。
+  // 多个候选时返回活的 RadioNodeList（见下），只有一个候选时记进表单的「过去名称映射」。
   const LISTED_SELECTOR = 'button, fieldset, input, object, output, select, textarea';
   const reflectHasOwn = intrinsicReflect.has;
 
@@ -1858,11 +1859,28 @@ function installDom(global, native, options) {
     return -1;
   }
 
-  // 列出元素的表单所有者（HTML §4.10.17.3「重置表单所有者」）：有 form 内容属性时取同树中
-  // 第一个该 id 的元素（必须是 form），否则取最近的 form 祖先。
+  // 节点所在树的根（连入文档时是文档节点）。
+  function treeRoot(id) {
+    let cur = id;
+    for (let p = native.getParent(cur); p >= 0; p = native.getParent(cur)) cur = p;
+    return cur;
+  }
+
+  // root 及其后代里匹配 selector 的元素，树序（queryAll 不含 root 自身）。
+  function treeQuery(root, selector) {
+    const found = jsonParse(native.queryAllJson(root, selector));
+    if (!native.matches(root, selector)) return found;
+    const out = newList();
+    listPush(out, root);
+    for (let i = 0; i < found.length; i++) listPush(out, found[i]);
+    return out;
+  }
+
+  // 列出元素的表单所有者（HTML §4.10.17.3「重置表单所有者」）：有 form 内容属性且连入文档时取
+  // 文档中第一个该 id 的元素（必须是 form，否则没有所有者）；其余情况取最近的 form 祖先。
   function listedFormOwner(id) {
     const ref = native.getAttr(id, 'form');
-    if (ref === null) return nearestFormAncestor(id);
+    if (ref === null || !native.isConnected(id)) return nearestFormAncestor(id);
     if (ref === '') return -1;
     const forms = jsonParse(native.queryAllJson(documentHandle, 'form, [id]'));
     for (let i = 0; i < forms.length; i++) {
@@ -1871,27 +1889,289 @@ function installDom(global, native, options) {
     return -1;
   }
 
-  function formNamedItem(formId, name) {
-    if (name === '') return undefined;
+  function isImageInput(id) {
+    return native.matches(id, 'input') && stringToLowerCase(native.getAttr(id, 'type') || '') === 'image';
+  }
+
+  // 表单 elements 集合（列出元素，不含 type=image 的 input；表单所有者是 formId，表单根树里按树序）
+  // 中 id 或 name 等于 name 的元素。
+  function formListedNamed(formId, name) {
     const hits = newList();
-    const named = (id) => native.getAttr(id, 'id') === name || native.getAttr(id, 'name') === name;
-    const listed = jsonParse(native.queryAllJson(documentHandle, LISTED_SELECTOR));
+    const listed = treeQuery(treeRoot(formId), LISTED_SELECTOR);
     for (let i = 0; i < listed.length; i++) {
       const id = listed[i];
-      if (native.matches(id, 'input') && stringToLowerCase(native.getAttr(id, 'type') || '') === 'image') continue;
-      if (named(id) && listedFormOwner(id) === formId) listPush(hits, id);
+      if (isImageInput(id)) continue;
+      if ((native.getAttr(id, 'id') === name || native.getAttr(id, 'name') === name) &&
+        listedFormOwner(id) === formId) listPush(hits, id);
     }
-    if (hits.length === 0) {
-      const imgs = jsonParse(native.queryAllJson(formId, 'img'));
-      for (let i = 0; i < imgs.length; i++) {
-        if (named(imgs[i]) && nearestFormAncestor(imgs[i]) === formId) listPush(hits, imgs[i]);
+    return hits;
+  }
+
+  // 表单所有者是 formId 的 img 里 id 或 name 等于 name 的，按树序。
+  function formImagesNamed(formId, name) {
+    const hits = newList();
+    const imgs = jsonParse(native.queryAllJson(formId, 'img'));
+    for (let i = 0; i < imgs.length; i++) {
+      const id = imgs[i];
+      if ((native.getAttr(id, 'id') === name || native.getAttr(id, 'name') === name) &&
+        nearestFormAncestor(id) === formId) listPush(hits, id);
+    }
+    return hits;
+  }
+
+  // ---------- 过去名称映射（HTML §4.10.3 named getter 第 4 步与「改变表单所有者」） ----------
+  // 命名属性只有一个候选时记下 名字 → 元素（覆盖旧项）；之后按这个名字找不到候选时返回记下的元素
+  // （控件改名、改 id 之后旧名仍可用）。元素的表单所有者一旦改变（含被移出表单根树时短暂失去所有者，
+  // 再插回原表单也一样）就从映射里删掉它的全部项。所有者的变化只发生在树变更与属性变更时：
+  // web_shim.js 包装的原生变更调用在摘下节点之前调 pastNamesDetaching，变更之后调 pastNamesRecheck。
+  // 实测（CfT 158）：改名后旧名仍返回元素、`in` 为真；移到表单内别处、移出表单、form 属性指向别的
+  // 表单都会删项；连同表单一起移出文档、innerHTML 改写别处、改 type=image 不删项。
+  const pastNames = new NativeMap();
+  let pastNameCount = 0;
+
+  function pastNameOwner(formId, el) {
+    return native.matches(el, 'img') ? nearestFormAncestor(el) : listedFormOwner(el);
+  }
+
+  function pastNameSet(formId, name, el) {
+    let names = mapGet(pastNames, formId);
+    if (names === undefined) {
+      names = new NativeMap();
+      mapSet(pastNames, formId, names);
+    }
+    if (mapGet(names, name) === undefined) pastNameCount++;
+    mapSet(names, name, el);
+  }
+
+  // 删掉满足 drop(表单, 元素) 的全部项。
+  function pastNamesDrop(drop) {
+    const doomed = newList();
+    mapForEach(pastNames, (names, formId) => {
+      mapForEach(names, (el, name) => {
+        if (drop(formId, el)) listPush(doomed, { __proto__: null, formId, name });
+      });
+    });
+    for (let i = 0; i < doomed.length; i++) {
+      const names = mapGet(pastNames, doomed[i].formId);
+      mapDelete(names, doomed[i].name);
+      pastNameCount--;
+    }
+  }
+
+  // 节点即将从父节点摘下：子树里的元素与表单不再同根时失去表单所有者（Blink
+  // `ListedElement::RemovedFrom`：元素与表单的最高祖先不同即重置所有者）。
+  function pastNamesDetaching(nodeId) {
+    if (pastNameCount === 0 || native.getParent(nodeId) < 0) return;
+    pastNamesDrop((formId, el) =>
+      (el === nodeId || native.contains(nodeId, el)) &&
+      !(formId === nodeId || native.contains(nodeId, formId)));
+  }
+
+  // 即将替换 parentId 的全部子节点（textContent / innerHTML 写入）。
+  function pastNamesDetachingChildren(parentId) {
+    if (pastNameCount === 0) return;
+    const kids = jsonParse(native.getChildNodesJson(parentId));
+    for (let i = 0; i < kids.length; i++) pastNamesDetaching(kids[i]);
+  }
+
+  // 树或属性变更之后：所有者已经变了的元素删项（form 属性、id 变化、插入到别的表单里）。
+  function pastNamesRecheck() {
+    if (pastNameCount === 0) return;
+    pastNamesDrop((formId, el) => pastNameOwner(formId, el) !== formId);
+  }
+
+  // ---------- NodeList / RadioNodeList（DOM §4.2.10.1、HTML §2.7.4 / §4.10.3） ----------
+  // 只有表单命名属性产生 RadioNodeList（其余节点列表仍是普通数组）。列表是活的：长度、下标与
+  // item() 每次按当前 DOM 求值；同一 (表单, 名字, 种类) 返回同一个对象（实测 f.r === f.r）。
+  // 候选来自 img 时（Blink `HTMLFormElement::GetRadioNodeList(name, only_match_img)`）列表只含
+  // img，否则只含 elements 集合里的元素。下标属性是只读、可枚举的命名空间外属性（Proxy 提供），
+  // 不能写入、定义或删除。
+  const nodeListToken = {};
+  const radioListState = new NativeWeakMap();
+  const radioLists = new NativeMap();
+  const arrayValues = uncurry(intrinsicArray.prototype.values);
+  const arrayKeys = uncurry(intrinsicArray.prototype.keys);
+  const arrayEntries = uncurry(intrinsicArray.prototype.entries);
+  const reflectOwnKeys = intrinsicReflect.ownKeys;
+
+  function radioListOf(self) {
+    const st = self !== null && typeof self === 'object' ? weakMapGet(radioListState, self) : undefined;
+    if (st === undefined) throw new intrinsicTypeError('Illegal invocation');
+    return st;
+  }
+
+  function radioMembers(st) {
+    return st.img ? formImagesNamed(st.formId, st.name) : formListedNamed(st.formId, st.name);
+  }
+
+  // 规范的数组下标（"0"、"17"，不含前导零，小于 2^32 − 1）→ 数值；不是时为 -1。
+  function arrayIndexOf(key) {
+    if (typeof key !== 'string' || key.length === 0 || key.length > 10) return -1;
+    if (key.length > 1 && stringCharCodeAt(key, 0) === 48) return -1;
+    let n = 0;
+    for (let i = 0; i < key.length; i++) {
+      const c = stringCharCodeAt(key, i);
+      if (c < 48 || c > 57) return -1;
+      n = n * 10 + (c - 48);
+    }
+    return n < 4294967295 ? n : -1;
+  }
+
+  // 单选按钮的 value（HTML「default/on」模式）：value 属性，缺省 "on"。
+  function radioValue(id) {
+    const v = native.getAttr(id, 'value');
+    return v === null ? 'on' : v;
+  }
+
+  function isRadio(id) {
+    return native.matches(id, 'input') && stringToLowerCase(native.getAttr(id, 'type') || '') === 'radio';
+  }
+
+  class NodeList {
+    constructor(token) {
+      if (token !== nodeListToken) throw new intrinsicTypeError('Illegal constructor');
+    }
+    get length() {
+      return radioMembers(radioListOf(this)).length;
+    }
+    item(index) {
+      const members = radioMembers(radioListOf(this));
+      const i = intrinsicNumber(index) >>> 0;
+      return i < members.length ? wrapNode(members[i]) : null;
+    }
+    forEach(callback, thisArg) {
+      const st = radioListOf(this);
+      if (typeof callback !== 'function') {
+        throw new intrinsicTypeError("Failed to execute 'forEach' on 'NodeList': The callback provided as parameter 1 is not a function.");
+      }
+      for (let i = 0; ; i++) {
+        const members = radioMembers(st);
+        if (i >= members.length) break;
+        reflectApply(callback, thisArg, [wrapNode(members[i]), i, this]);
       }
     }
-    if (hits.length === 0) return undefined;
-    if (hits.length === 1) return wrapNode(hits[0]);
-    const out = new intrinsicArray(hits.length);
-    for (let i = 0; i < hits.length; i++) out[i] = wrapNode(hits[i]);
-    return out;
+    keys() {
+      return arrayKeys(toScriptArray(radioMembers(radioListOf(this))));
+    }
+    values() {
+      const members = radioMembers(radioListOf(this));
+      const out = new intrinsicArray(members.length);
+      for (let i = 0; i < members.length; i++) out[i] = wrapNode(members[i]);
+      return arrayValues(out);
+    }
+    entries() {
+      const members = radioMembers(radioListOf(this));
+      const out = new intrinsicArray(members.length);
+      for (let i = 0; i < members.length; i++) out[i] = [i, wrapNode(members[i])];
+      return arrayEntries(out);
+    }
+  }
+  objectDefineProperty(NodeList.prototype, intrinsicSymbol.iterator, {
+    __proto__: null, value: NodeList.prototype.values, writable: true, enumerable: false, configurable: true,
+  });
+  objectDefineProperty(NodeList.prototype, intrinsicSymbol.toStringTag, {
+    __proto__: null, value: 'NodeList', writable: false, enumerable: false, configurable: true,
+  });
+
+  class RadioNodeList extends NodeList {
+    constructor(token) {
+      super(token);
+    }
+    // 第一个处于选中状态的单选按钮的 value；没有时为空串。
+    get value() {
+      const members = radioMembers(radioListOf(this));
+      for (let i = 0; i < members.length; i++) {
+        if (isRadio(members[i]) && native.hasAttr(members[i], 'checked')) return radioValue(members[i]);
+      }
+      return '';
+    }
+    // 选中第一个 value 等于新值的单选按钮（同组其它单选按钮随之取消）；没有匹配时不变。
+    set value(v) {
+      const want = intrinsicString(v);
+      const members = radioMembers(radioListOf(this));
+      for (let i = 0; i < members.length; i++) {
+        if (isRadio(members[i]) && radioValue(members[i]) === want) {
+          webHooks.checkRadio(wrapNode(members[i]));
+          return;
+        }
+      }
+    }
+  }
+  objectDefineProperty(RadioNodeList.prototype, intrinsicSymbol.toStringTag, {
+    __proto__: null, value: 'RadioNodeList', writable: false, enumerable: false, configurable: true,
+  });
+  for (const ctor of [NodeList, RadioNodeList]) {
+    objectDefineProperty(global, ctor.name, {
+      __proto__: null, value: ctor, writable: true, enumerable: false, configurable: true,
+    });
+  }
+
+  function radioNodeList(formId, name, img) {
+    const key = intrinsicString(formId) + (img ? '\u0000img\u0000' : '\u0000') + name;
+    const cached = mapGet(radioLists, key);
+    if (cached !== undefined) return cached;
+    const st = { __proto__: null, formId, name, img };
+    const proxy = new NativeProxy(new RadioNodeList(nodeListToken), {
+      __proto__: null,
+      get(target, key, receiver) {
+        const i = arrayIndexOf(key);
+        if (i < 0) return reflectGet(target, key, receiver);
+        const members = radioMembers(st);
+        return i < members.length ? wrapNode(members[i]) : undefined;
+      },
+      has(target, key) {
+        const i = arrayIndexOf(key);
+        return i < 0 ? reflectHasOwn(target, key) : i < radioMembers(st).length;
+      },
+      getOwnPropertyDescriptor(target, key) {
+        const i = arrayIndexOf(key);
+        if (i < 0) return objectGetOwnPropertyDescriptor(target, key);
+        const members = radioMembers(st);
+        if (i >= members.length) return undefined;
+        return { __proto__: null, value: wrapNode(members[i]), writable: false, enumerable: true, configurable: true };
+      },
+      ownKeys(target) {
+        const members = radioMembers(st);
+        const own = reflectOwnKeys(target);
+        const out = new intrinsicArray(members.length + own.length);
+        for (let i = 0; i < members.length; i++) out[i] = intrinsicString(i);
+        for (let i = 0; i < own.length; i++) out[members.length + i] = own[i];
+        return out;
+      },
+      set(target, key, value, receiver) {
+        return arrayIndexOf(key) < 0 ? reflectSet(target, key, value, receiver) : false;
+      },
+      defineProperty(target, key, desc) {
+        return arrayIndexOf(key) < 0 ? reflectDefineProperty(target, key, desc) : false;
+      },
+      deleteProperty(target, key) {
+        const i = arrayIndexOf(key);
+        return i < 0 ? reflectDeleteProperty(target, key) : i >= radioMembers(st).length;
+      },
+    });
+    weakMapSet(radioListState, proxy, st);
+    mapSet(radioLists, key, proxy);
+    return proxy;
+  }
+
+  // HTML §4.10.3 HTMLFormElement 的 named getter：候选先取 elements 集合里的同名元素，没有时取 img；
+  // 没有候选时查过去名称映射；多个候选返回 RadioNodeList；恰好一个时记进过去名称映射再返回它。
+  function formNamedItem(formId, name) {
+    if (name === '') return undefined;
+    let hits = formListedNamed(formId, name);
+    let img = false;
+    if (hits.length === 0) {
+      hits = formImagesNamed(formId, name);
+      img = true;
+    }
+    if (hits.length === 0) {
+      const names = mapGet(pastNames, formId);
+      const past = names === undefined ? undefined : mapGet(names, name);
+      return past === undefined ? undefined : wrapNode(past);
+    }
+    if (hits.length > 1) return radioNodeList(formId, name, img);
+    pastNameSet(formId, name, hits[0]);
+    return wrapNode(hits[0]);
   }
 
   function formWrapper(id, inst) {
@@ -2566,6 +2846,10 @@ function installDom(global, native, options) {
     EventTarget, Node, Element, HTMLElement, Document, DocumentFragment, Text, Comment,
     DOMTokenList, documentNode, windowEvents, reportError, scheduleCallback, setOpen,
     nowMs: () => native.now(),
+    devicePixelRatio,
+    pastNamesDetaching,
+    pastNamesDetachingChildren,
+    pastNamesRecheck,
   });
 
   // ---------- 调用栈不暴露垫片函数 ----------
