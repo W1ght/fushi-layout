@@ -7,7 +7,8 @@
 //!   `SkRectClipBlitter`）；
 //! - `src/core/SkBlitter_ARGB32.cpp`、`src/core/SkColorData.h`、`src/opts/SkBlitRow_opts.h`
 //!   （`blit_row_color32`）、`src/opts/SkBlitMask_opts.h`（x86 的 `Sk4px` 分支 `blit_mask_d32_a8`）；
-//! - `src/core/SkScan_Antihair.cpp`（`antifilldot8`、`do_scanline`、`SkScan::AntiFillRect`）。
+//! - `src/core/SkScan_Antihair.cpp`（`antifilldot8`、`do_scanline`、`SkScan::AntiFillRect`、
+//!   `SkScan::AntiFrameRect` 及其 `innerstrokedot8` / `inner_scanline` / `align_thin_stroke`）。
 //!
 //! 像素按 `SkPMColor` 打包（A 在 24 位、R 16、G 8、B 0，即 Linux 的 BGRA）后做与 C++ 相同的整数运算，
 //! 跨通道进位也如实保留；写回 tiny-skia 的预乘 RGBA 字节。全部是整数 / 定点运算。
@@ -618,8 +619,8 @@ fn do_scanline(l: i32, top: i32, r: i32, alpha: i32, sink: &mut dyn Sink) {
     }
 }
 
-/// `antifilldot8`（`fillInner = true`）。
-fn antifilldot8(l: i32, t: i32, r: i32, b: i32, sink: &mut dyn Sink) {
+/// `antifilldot8`：`fill_inner` 为 false 时只画外圈（`SkScan::AntiFrameRect` 的外沿）。
+fn antifilldot8(l: i32, t: i32, r: i32, b: i32, sink: &mut dyn Sink, fill_inner: bool) {
     if l >= r || t >= b {
         return;
     }
@@ -647,7 +648,7 @@ fn antifilldot8(l: i32, t: i32, r: i32, b: i32, sink: &mut dyn Sink) {
             }
             let rite = r >> 8;
             let width = rite.wrapping_sub(left);
-            if width > 0 {
+            if width > 0 && fill_inner {
                 sink.blit_rect(left, top, width, height);
             }
             if r & 0xFF != 0 {
@@ -687,7 +688,175 @@ pub(super) fn anti_fill_rect(r: [f32; 4], clip: &IRect, sink: &mut dyn Sink) {
         fixed_to_fdot8(float_to_fixed(rr)),
         fixed_to_fdot8(float_to_fixed(b)),
         sink,
+        true,
     );
+}
+
+// ───────────────────────────── SkScan::AntiFrameRect（SkScan_Antihair.cpp） ─────────────────────────────
+
+/// `fillcheckrect`：非空时 `blitRect`。
+fn fillcheckrect(l: i32, t: i32, r: i32, b: i32, sink: &mut dyn Sink) {
+    if l < r && t < b {
+        sink.blit_rect(l, t, r.wrapping_sub(l), b.wrapping_sub(t));
+    }
+}
+
+/// `SkScalarToFDot8`：`(int)(x * 256)`。
+fn scalar_to_fdot8(x: f32) -> i32 {
+    (x * 256.) as i32
+}
+
+fn fdot8_floor(x: i32) -> i32 {
+    x >> 8
+}
+
+fn fdot8_ceil(x: i32) -> i32 {
+    x.wrapping_add(0xFF) >> 8
+}
+
+/// `InvAlphaMul`：`1 − (1 − a)(1 − b)`，用 `SkMulDiv255Round` 精确舍入。
+fn inv_alpha_mul(a: i32, b: i32) -> u8 {
+    (a + b - mul_div255_round(a as u32, b as u32) as i32) as u8
+}
+
+/// `inner_scanline`：内沿的一条扫描线，小数部分按反向偏置。
+fn inner_scanline(l: i32, top: i32, r: i32, alpha: i32, sink: &mut dyn Sink) {
+    if (l >> 8) == (r.wrapping_sub(1) >> 8) {
+        // 1×1 像素；256 钳到 255（skbug/4406）。
+        let mut wid_clamp = r.wrapping_sub(l);
+        wid_clamp -= wid_clamp >> 8;
+        sink.blit_v(l >> 8, top, 1, inv_alpha_mul(alpha, wid_clamp));
+        return;
+    }
+    let mut left = l >> 8;
+    if l & 0xFF != 0 {
+        sink.blit_v(left, top, 1, inv_alpha_mul(alpha, l & 0xFF));
+        left = left.wrapping_add(1);
+    }
+    let rite = r >> 8;
+    let width = rite.wrapping_sub(left);
+    if width > 0 {
+        call_hline_blitter(sink, left, top, width, alpha);
+    }
+    if r & 0xFF != 0 {
+        sink.blit_v(rite, top, 1, inv_alpha_mul(alpha, !r & 0xFF));
+    }
+}
+
+/// `innerstrokedot8`：与 `antifilldot8` 相似，但小数坐标取反向偏置（这是内沿）。
+fn innerstrokedot8(l: i32, t: i32, r: i32, b: i32, sink: &mut dyn Sink) {
+    let mut top = t >> 8;
+    if top == (b.wrapping_sub(1) >> 8) {
+        // 只有一条扫描线：取 B − T 的补
+        let alpha = 256 - b.wrapping_sub(t);
+        if alpha != 0 {
+            inner_scanline(l, top, r, alpha, sink);
+        }
+        return;
+    }
+    if t & 0xFF != 0 {
+        inner_scanline(l, top, r, t & 0xFF, sink);
+        top = top.wrapping_add(1);
+    }
+    let bot = b >> 8;
+    let height = bot.wrapping_sub(top);
+    if height > 0 {
+        if l & 0xFF != 0 {
+            sink.blit_v(l >> 8, top, height, (l & 0xFF) as u8);
+        }
+        if r & 0xFF != 0 {
+            sink.blit_v(r >> 8, top, height, (!r & 0xFF) as u8);
+        }
+    }
+    if b & 0xFF != 0 {
+        inner_scanline(l, bot, r, !b & 0xFF, sink);
+    }
+}
+
+/// `align_thin_stroke`：两条边落在同一像素时，让其中一条与像素边重合。
+fn align_thin_stroke(edge1: &mut i32, edge2: &mut i32) {
+    if fdot8_floor(*edge1) == fdot8_floor(*edge2) {
+        *edge2 = edge2.wrapping_sub(*edge1 & 0xFF);
+        *edge1 &= !0xFF;
+    }
+}
+
+/// `SkScan::AntiFrameRect(r, strokeSize, BW 矩形裁剪, blitter)`：斜接、无路径效果的矩形描边。
+/// `r` 为排序后的设备坐标中线矩形，`stroke` 为设备空间的描边宽高。
+pub(super) fn anti_frame_rect(r: [f32; 4], stroke: [f32; 2], clip: &IRect, sink: &mut dyn Sink) {
+    let mut rx = stroke[0] / 2.;
+    let mut ry = stroke[1] / 2.;
+    // 某一轴为空时去掉外扩量，与多边形描边一致（看成一条线，不延伸斜接）。
+    if r[2] - r[0] == 0. {
+        ry = 0.;
+    }
+    if r[3] - r[1] == 0. {
+        rx = 0.;
+    }
+    let mut outer_l = scalar_to_fdot8(r[0] - rx);
+    let mut outer_t = scalar_to_fdot8(r[1] - ry);
+    let mut outer_r = scalar_to_fdot8(r[2] + rx);
+    let mut outer_b = scalar_to_fdot8(r[3] + ry);
+    let outer = IRect {
+        l: fdot8_floor(outer_l),
+        t: fdot8_floor(outer_t),
+        r: fdot8_ceil(outer_r),
+        b: fdot8_ceil(outer_b),
+    };
+    // SkRegion::quickReject / contains → SkBlitterClipper::apply（矩形裁剪包 SkRectClipBlitter）
+    if outer.is_empty() || clip.intersect(&outer).is_none() {
+        return;
+    }
+    let mut rect_clip;
+    let s: &mut dyn Sink = if !clip.contains(&outer) {
+        rect_clip = RectClip {
+            inner: sink,
+            clip: *clip,
+        };
+        &mut rect_clip
+    } else {
+        sink
+    };
+    // 弥补 diameter / 2 可能丢掉的一位
+    let rx = stroke[0] - rx;
+    let ry = stroke[1] - ry;
+    let mut inner_l = scalar_to_fdot8(r[0] + rx);
+    let mut inner_t = scalar_to_fdot8(r[1] + ry);
+    let mut inner_r = scalar_to_fdot8(r[2] - rx);
+    let mut inner_b = scalar_to_fdot8(r[3] - ry);
+    // 不足一像素的描边：避免同一扫描线画两次、同像素两条边的覆盖率算错。
+    if stroke[0] < 1. || stroke[1] < 1. {
+        align_thin_stroke(&mut outer_l, &mut inner_l);
+        align_thin_stroke(&mut outer_t, &mut inner_t);
+        align_thin_stroke(&mut inner_r, &mut outer_r);
+        align_thin_stroke(&mut inner_b, &mut outer_b);
+    }
+    // 外圈
+    antifilldot8(outer_l, outer_t, outer_r, outer_b, s, false);
+    // 中段的外框
+    let outer = IRect {
+        l: fdot8_ceil(outer_l),
+        t: fdot8_ceil(outer_t),
+        r: fdot8_floor(outer_r),
+        b: fdot8_floor(outer_b),
+    };
+    if inner_l >= inner_r || inner_t >= inner_b {
+        fillcheckrect(outer.l, outer.t, outer.r, outer.b, s);
+    } else {
+        let inner = IRect {
+            l: fdot8_floor(inner_l),
+            t: fdot8_floor(inner_t),
+            r: fdot8_ceil(inner_r),
+            b: fdot8_ceil(inner_b),
+        };
+        // 四块
+        fillcheckrect(outer.l, outer.t, outer.r, inner.t, s);
+        fillcheckrect(outer.l, inner.t, inner.l, inner.b, s);
+        fillcheckrect(inner.r, inner.t, outer.r, inner.b, s);
+        fillcheckrect(outer.l, inner.b, outer.r, outer.b, s);
+        // 内沿
+        innerstrokedot8(inner_l, inner_t, inner_r, inner_b, s);
+    }
 }
 
 #[cfg(test)]

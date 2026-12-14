@@ -30,43 +30,8 @@ impl OutlineBuilder for Outline {
     }
 }
 
-/// 纯色矩形：`SkCanvas::drawRect` → `skcpu::Draw::drawRect` → `SkScan::AntiFillRect`。
-fn rect(surface: &mut Pixmap, dpr: f64, [x, y, w, h]: [f64; 4], color: [u8; 4]) {
-    let px = |v: f64| (v * dpr) as f32;
-    aaa::fill_rect(surface, [px(x), px(y), px(x + w), px(y + h)], color);
-}
-
 fn bounds(r: &Bounds) -> [f64; 4] {
     [r.x, r.y, r.width, r.height]
-}
-
-/// 仅跳过完全透明的图元，不跨越变换、裁剪或分组边界。
-pub(crate) fn next_cover(
-    commands: &[Command],
-    rect: &Bounds,
-) -> Option<(usize, Option<[f64; 4]>, [u8; 4])> {
-    let (index, cmd) = commands.iter().enumerate().find(|(_, cmd)| {
-        !matches!(
-            cmd,
-            Command::GlyphRun {
-                color: [_, _, _, 0],
-                ..
-            } | Command::Box {
-                color: [_, _, _, 0],
-                ..
-            }
-        )
-    })?;
-    let Command::Box {
-        rect: cover,
-        widths,
-        color,
-        radii,
-    } = cmd
-    else {
-        return None;
-    };
-    (rect == cover && color[3] == 255 && *radii == [[0.; 2]; 4]).then_some((index, *widths, *color))
 }
 
 /// 同尺寸 PNG 无需插值；按预乘 RGBA8 做 source-over，保留低透明度阴影的整数覆盖率。
@@ -130,12 +95,8 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 .ok_or_else(|| format!("字体摘要或索引不符 {}", key.family))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut consumed = None;
     let mut text = glyph_mask::Cache::default();
-    for (index, item) in frame.commands.iter().enumerate() {
-        if consumed == Some(index) {
-            continue;
-        }
+    for item in &frame.commands {
         match item {
             Command::Push { opacity, clip } => {
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
@@ -164,34 +125,9 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 widths,
                 color,
             } => {
-                if color[3] == 0 {
-                    continue;
-                }
-                if widths.is_none() && *radii == [[0.; 2]; 4] {
-                    // 相邻不透明矩形完全覆盖时，底色不应从半像素边缘透出。
-                    // 同盒的底色和不透明边框只算一次像素面积，防止外沿二次混色。
-                    if let Some((next, stroke, ink)) = next_cover(&frame.commands[index + 1..], r) {
-                        if stroke.is_none() {
-                            continue;
-                        }
-                        if color[3] == 255
-                            && layers::fractional_rect(
-                                &mut surface,
-                                dpr,
-                                bounds(r),
-                                stroke,
-                                ink,
-                                Some(*color),
-                            )
-                        {
-                            consumed = Some(index + 1 + next);
-                            continue;
-                        }
-                    }
-                    rect(&mut surface, dpr, bounds(r), *color)
-                } else {
-                    layers::round_rect(&mut surface, dpr, bounds(r), *radii, *widths, *color)
-                }
+                // Blink 的背景（BoxPainterBase）与边框（BoxBorderPainter）是两次独立绘制，
+                // 各自经 Skia 扫描器与下层做 source-over，不合并成一次覆盖。
+                layers::round_rect(&mut surface, dpr, bounds(r), *radii, *widths, *color);
             }
             Command::Image { rect: r, resource } => {
                 let (x, y) = ((r.x * dpr).round() as i32, (r.y * dpr).round() as i32);
@@ -312,38 +248,59 @@ mod tests {
         }
     }
 
+    /// 依次画每个盒子：白底上逐条 `layers::round_rect`。
+    fn sequential(shapes: &[Command]) -> Pixmap {
+        let mut canvas = Pixmap::new(18, 18).unwrap();
+        canvas.fill(Color::WHITE);
+        for shape in shapes {
+            let Command::Box {
+                rect,
+                radii,
+                widths,
+                color,
+            } = shape
+            else {
+                unreachable!()
+            };
+            layers::round_rect(&mut canvas, 1.5, bounds(rect), *radii, *widths, *color);
+        }
+        canvas
+    }
+
     #[test]
-    fn opaque_cover_removes_hidden_edge_but_respects_layer_boundaries() {
+    fn covered_background_still_composites_its_own_edge() {
+        // 与 Chrome 一致：下层不透明矩形的半像素边沿先混入画布，上层再与之 source-over。
         let base = shape(1., 7., [255, 0, 0, 255], None);
         let front = shape(1., 7., [0, 128, 0, 255], None);
-        let single = sample(vec![front.clone()]);
-        let covered = sample(vec![
-            base.clone(),
-            shape(0., 3., [0; 4], None),
-            front.clone(),
-        ]);
-        assert_eq!(single.data(), covered.data());
+        let both = vec![base.clone(), shape(0., 3., [0; 4], None), front.clone()];
+        assert_eq!(
+            sample(both).data(),
+            sequential(&[base.clone(), front.clone()]).data()
+        );
+        assert_ne!(
+            sample(vec![base.clone(), front.clone()]).data(),
+            sample(vec![front.clone()]).data()
+        );
         let translucent = sample(vec![
             base,
             Command::Push {
                 opacity: 0.5,
                 clip: None,
             },
-            front,
+            front.clone(),
             Command::Pop,
         ]);
-        assert_ne!(single.data(), translucent.data());
+        assert_ne!(sample(vec![front]).data(), translucent.data());
     }
 
     #[test]
-    fn opaque_frame_and_fill_share_their_outer_coverage() {
+    fn background_and_border_are_separate_draws() {
         let paint = [0, 128, 0, 255];
         let canvas = shape(2., 6., paint, None);
         let border = shape(2., 6., [255; 4], Some([0., 0., 0., 1.]));
-        let inset = shape(3., 5., paint, None);
         assert_eq!(
-            sample(vec![canvas, border]).data(),
-            sample(vec![inset]).data()
+            sample(vec![canvas.clone(), border.clone()]).data(),
+            sequential(&[canvas, border]).data()
         );
     }
 
