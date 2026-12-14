@@ -1216,7 +1216,12 @@ impl<'a> LayoutContext<'a> {
         let Some(border_rect) = self.box_rects.get(&id).copied() else {
             return;
         };
-        // 旧的旋转矢量表面只描述 transform 列表与边框参照盒；独立属性等交给一般变换。
+        // 一般变换（旋转、斜切、矩阵、独立属性、3D）按 Blink 的变换属性节点整组 `push_transform`
+        // 就地绘制，L1 几何（含逐段矩形）在绘制后由 `map_general_geometry` 逐段映射。
+        if self.record_general_transform(id, &style, border_rect) {
+            return;
+        }
+        // 一般变换表示不了时，退回旧的旋转矢量表面（只描述 transform 列表与边框参照盒）。
         let surface_ok = !matches!(style.transform3d(), Some(t) if !t.surface_compatible());
         if let Some(sequence) = style.rotated_surface.as_deref().filter(|_| surface_ok) {
             if let Some((bounds, surface)) = sequence.resolve(self.dom, id, &style, border_rect) {
@@ -1224,18 +1229,10 @@ impl<'a> LayoutContext<'a> {
                 self.rotated.insert(id, surface);
                 return;
             }
-            // 不能独立绘制的盒（有内容、圆角、渐变等）交给一般变换：整组 `push_transform`
-            // 绘制，L1 几何（含逐段矩形）在绘制后由 `map_general_geometry` 逐段映射。
-            if self.record_general_transform(id, &style, border_rect) {
-                return;
-            }
-            // 一般变换无法表示时只映射几何：CSSOM View `getClientRects()` 把每段边框盒、
+            // 仍无法绘制时只映射几何：CSSOM View `getClientRects()` 把每段边框盒、
             // 每个字素簇矩形分别映射成 quad 再取包围盒，跨行行内盒与跨栏块的每一段各自映射。
             let map = |r: Rect| sequence.map_rect(&style, border_rect, r);
             self.map_subtree_geometry(id, &map);
-            return;
-        }
-        if self.record_general_transform(id, &style, border_rect) {
             return;
         }
         let mut sx: f64 = 1.0;

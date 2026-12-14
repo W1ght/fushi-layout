@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn rotated_iframe_embeds_its_document_under_the_same_affine() {
+    fn rotated_iframe_embeds_its_document_inside_the_transform_group() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let opts = RenderOptions {
             case_id: "unit/rotated-frame.html".into(),
@@ -540,31 +540,47 @@ mod tests {
             &crate::pipeline::Axes::default(),
         )
         .unwrap();
-        let clip = frame
+        // 旋转的 iframe 与其他 2D 变换一样整组 `push_transform` 就地绘制（docs/display.md「变换」，
+        // Blink 在变换属性节点下绘制子文档）：子文档在分组的局部坐标里嵌入，内容盒裁剪不再带仿射。
+        let group = frame
             .commands
+            .iter()
+            .position(|c| matches!(c, Command::PushTransform { .. }))
+            .expect("旋转的 iframe 走变换分组");
+        let Command::PushTransform { matrix: m, layer } = &frame.commands[group] else {
+            unreachable!();
+        };
+        assert!(!layer, "2D 旋转不是直接合成原因");
+        // rotate(90deg) 绕边框盒左上角 (10, 10)：(x, y) → (20 − y, x)。
+        let want = [0., -1., 20., 1., 0., 0., 0., 0., 1.];
+        assert!(
+            m.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12),
+            "{m:?}"
+        );
+        let inner = &frame.commands[group + 1..];
+        let clip = inner
             .iter()
             .find_map(|c| match c {
                 Command::Push {
                     clip: Some(clip), ..
-                } if clip.transform.is_some() => Some(clip.clone()),
+                } => Some(clip.clone()),
                 _ => None,
             })
-            .expect("内容盒裁剪带仿射");
-        // 内容盒在盒局部坐标里距边框盒左上角 2 px；rotate(90deg) 绕边框盒左上角 (10, 10)。
+            .expect("内容盒裁剪");
+        // 内容盒在局部坐标里距边框盒左上角 2 px，即 (12, 12)；经分组矩阵映射后与旧表面的
+        // 仿射 [0, 1, −1, 0, 10, 10] 作用于盒局部 (2, 2) 的结果 (8, 12) 相同。
+        assert_eq!(clip.transform, None);
         assert_eq!(
             clip.rect,
             Rect {
-                x: 2.,
-                y: 2.,
+                x: 12.,
+                y: 12.,
                 width: 40.,
                 height: 20.,
             }
         );
-        let [a, b, c, d, e, f] = clip.transform.unwrap();
-        assert!(a.abs() < 1e-12 && (b - 1.).abs() < 1e-12 && (c + 1.).abs() < 1e-12);
-        assert!(d.abs() < 1e-12 && e == 10. && f == 10.);
-        // 子文档的画布背景整张画成矢量表面，不再按轴对齐矩形输出。
-        assert!(!frame.commands.iter().any(|c| matches!(
+        // 子文档的画布背景在分组局部坐标里按矩形绘制，由分组矩阵带到旋转后的位置。
+        assert!(inner.iter().any(|c| matches!(
             c,
             Command::Box {
                 color: [10, 11, 12, 255],
