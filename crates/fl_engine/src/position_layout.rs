@@ -248,7 +248,7 @@ impl LayoutContext<'_> {
         let vp = s.padding[0] + s.padding[2] + s.border_width[0] + s.border_width[2];
         // 绝对定位表格的 auto 尺寸仍按表格内在尺寸求解，不因双侧偏移而拉伸。
         let table = s.table.role == crate::style::TableRole::Table;
-        let replaced = matches!(self.dom.tag_name(id), Some("img" | "canvas" | "svg"));
+        let replaced = crate::images::is_replaced(self.dom.tag_name(id));
         let width = self
             .resolve_length_raw(s.width, Some(cb.width))
             .map(|w| Self::to_content_size(w, hp, s.box_sizing))

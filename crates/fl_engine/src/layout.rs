@@ -641,10 +641,8 @@ impl<'a> LayoutContext<'a> {
             || style.flow_root
             || style.overflow_scroll_or_clip
             || style.writing_mode != parent_wm
-            || matches!(
-                self.dom.tag_name(id),
-                Some("svg" | "img" | "canvas" | "button")
-            )
+            || crate::images::is_replaced(self.dom.tag_name(id))
+            || self.dom.tag_name(id) == Some("button")
     }
 
     /// 元素是否为块级盒（参与块格式化，而不是并入匿名块盒做行内格式化）。
@@ -663,9 +661,7 @@ impl<'a> LayoutContext<'a> {
         }
         // CSS 2 §9.2.1.1：行内后代中的流内块中断上下文。只包裹块的情形，
         // 或整段都在同一行内容器里时，可直接复用匿名块分组，不拆散文字与它的样式。
-        if style.display != Display::Inline
-            || matches!(self.dom.tag_name(id), Some("svg" | "img" | "canvas"))
-        {
+        if style.display != Display::Inline || crate::images::is_replaced(self.dom.tag_name(id)) {
             return false;
         }
         let mut has_block = false;
@@ -1244,7 +1240,7 @@ impl<'a> LayoutContext<'a> {
         let vp = bt + bb + pt + pb;
 
         // `<svg>` 等替换元素按固有/指定尺寸排版，不对内部图形子元素做 HTML 流排版。
-        if matches!(self.dom.tag_name(id), Some("svg" | "img" | "canvas")) {
+        if crate::images::is_replaced(self.dom.tag_name(id)) {
             let (content_w, content_h) = self.replaced_content_size(id, &style, containing_width);
             let border_w = content_w + bl + br + pl + pr;
             let border_h = snap_layout_unit(content_h + vp);
@@ -2722,8 +2718,9 @@ impl<'a> LayoutContext<'a> {
                         && matches!(align, AlignItems::Stretch | AlignItems::Auto)
                         && auto_height
                     {
-                        let target_border_h =
-                            snap_layout_unit((cross - m[0] - m[2]).max(it.border_cross));
+                        // CSS Flexbox 1 §9.4 第 11 步：拉伸后的交叉尺寸就是行交叉尺寸减外边距，
+                        // 单行且容器交叉尺寸确定时行可以比项目矮，项目随之变矮、内容溢出。
+                        let target_border_h = snap_layout_unit((cross - m[0] - m[2]).max(0.));
                         let target_content_h = self.clamp_content_height(
                             (target_border_h - vp).max(0.0),
                             &cs,
@@ -5037,8 +5034,7 @@ impl<'a> LayoutContext<'a> {
         let [mt, mr, mb, ml] = style.margin;
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
-        if style.display == Display::Inline
-            && !matches!(self.dom.tag_name(elem), Some("svg" | "img" | "canvas"))
+        if style.display == Display::Inline && !crate::images::is_replaced(self.dom.tag_name(elem))
         {
             let metrics = self.resolve_font_metrics(&style);
             let ext = self.box_extent(&style);
@@ -5064,7 +5060,7 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         // 替换元素直接按包含块布局。预先覆盖宽度会重复计算约束，并破坏双 auto 的固有比例。
-        let res = if matches!(self.dom.tag_name(elem), Some("svg" | "img" | "canvas")) {
+        let res = if crate::images::is_replaced(self.dom.tag_name(elem)) {
             self.layout_block(elem, 0., mt, avail_width, true)
         } else {
             let raw = match self.resolve_length_raw(style.width, Some(avail_width)) {
@@ -5136,7 +5132,7 @@ impl<'a> LayoutContext<'a> {
             return self.table_intrinsic(id);
         }
         let style = self.style(id).clone();
-        if matches!(self.dom.tag_name(id), Some("svg" | "img" | "canvas")) {
+        if crate::images::is_replaced(self.dom.tag_name(id)) {
             let w = self
                 .replaced_content_size(id, &style, self.viewport_width)
                 .0;
@@ -6340,7 +6336,7 @@ impl<'a> LayoutContext<'a> {
             match &self.dom.node(child).kind {
                 NodeKind::Element { tag, .. } => {
                     let is_br = tag == "br";
-                    let is_replaced = matches!(tag.as_str(), "svg" | "img" | "canvas");
+                    let is_replaced = crate::images::is_replaced(Some(tag.as_str()));
                     let cstyle = self.style(child).clone();
                     if cstyle.display == Display::None {
                         self.box_rects.insert(child, zero_rect());

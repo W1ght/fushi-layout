@@ -32,6 +32,7 @@ capabilities = [
   "jquery",                # 抽样里最常见的脚本依赖
   "ruby",
   "vertical",
+  "iframes",               # 内嵌 <iframe>（视频 / 地图等）：替换元素盒与 UA inset 边框
 ]
 
 [formats.yomitan]

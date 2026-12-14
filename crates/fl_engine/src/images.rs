@@ -349,6 +349,13 @@ impl Image {
     }
 }
 
+/// 按替换元素排版的 HTML 元素（HTML §15.4 Replaced elements）：内容不参与 CSS 流排版，
+/// 尺寸来自固有尺寸，或 CSS Images 3 §4.3 的默认对象尺寸 300×150。
+/// `<iframe>` 是嵌入内容（HTML §4.8.5），Chromium 的 LayoutIFrame 同样是 LayoutReplaced。
+pub(crate) fn is_replaced(tag: Option<&str>) -> bool {
+    matches!(tag, Some("svg" | "img" | "canvas" | "iframe"))
+}
+
 /// HTML 按非负整数算法读取前导数字，忽略数字之后的单位等字符。
 fn canvas_attribute(raw: &str) -> Option<u32> {
     let s = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
@@ -533,6 +540,9 @@ impl Intrinsic {
                 };
                 Self::new(attr("width", 300.), attr("height", 150.), None)
             }
+            // 嵌套浏览上下文没有固有尺寸与比例（HTML §15.4.3），按默认对象尺寸 300×150 解析；
+            // `width` / `height` 属性是映射到 CSS 的尺寸提示，不是固有尺寸，见 style.rs。
+            Some("iframe") => Self::default(),
             Some("svg") => Self::new(
                 dom.attr(id, "width").and_then(dimension),
                 dom.attr(id, "height").and_then(dimension),
@@ -634,6 +644,38 @@ mod tests {
             [(60., 20.), (36., 12.), (100., 40.), (120., 40.)]
         );
         assert_eq!(children[2].rect.x, 96.);
+    }
+
+    #[test]
+    fn iframe_is_replaced_with_default_object_size_and_ua_inset_border() {
+        let opts = RenderOptions {
+            case_id: "iframe".into(),
+            viewport_width: 360.,
+            viewport_height: 640.,
+            device_pixel_ratio: 1.,
+            font_size_px: 16.,
+            line_height: "normal".into(),
+            matrix_injection: MatrixInjection::Layer,
+            hyphen_data_dir: None,
+        };
+        let html = r#"<!doctype html><style>body{width:240px;margin:0}div{display:block}</style><body><iframe></iframe><iframe width="60" height="20"></iframe><iframe width="50%"></iframe><iframe width="400" style="width:30px;border:0"></iframe><iframe srcdoc="<p>x</p>" style="display:block;height:auto">fallback</iframe></body>"#;
+        let out = render_html(html, Path::new("."), &opts).unwrap();
+        let children = &out.layout_dump.root.children[1].children;
+        let dimensions: Vec<_> = children
+            .iter()
+            .map(|n| (n.rect.width, n.rect.height))
+            .collect();
+        // 默认对象尺寸 300×150 没有固有比例：只给宽度时高度仍是 150。
+        assert_eq!(
+            dimensions,
+            [
+                (304., 154.),
+                (64., 24.),
+                (124., 154.),
+                (30., 150.),
+                (304., 154.)
+            ]
+        );
     }
 
     #[test]
