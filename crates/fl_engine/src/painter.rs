@@ -449,7 +449,10 @@ fn draw_raster_pipeline(
 ) -> Result<(), String> {
     let mut white = raw.clone();
     match &mut white {
-        Command::Box { color, source, .. } | Command::GlyphRun { color, source, .. } => {
+        Command::Box { color, source, .. }
+        | Command::GlyphRun { color, source, .. }
+        | Command::Stroke { color, source, .. }
+        | Command::GlyphStroke { color, source, .. } => {
             *color = [255; 4];
             *source = None;
         }
@@ -596,6 +599,14 @@ pub(crate) fn render(
             | Command::GlyphRun {
                 source: Some(source),
                 ..
+            }
+            | Command::Stroke {
+                source: Some(source),
+                ..
+            }
+            | Command::GlyphStroke {
+                source: Some(source),
+                ..
             } => draw_raster_pipeline(&mut surface, target, &space, raw, *source)?,
             Command::PushTransform { .. } => {
                 // 矩阵取未改写的原始命令，它作用在当前空间的局部坐标上。
@@ -732,6 +743,7 @@ pub(crate) fn render(
                     color,
                     dash,
                     round_cap,
+                    ..
                 } = raw
                 else {
                     unreachable!("映射保持命令种类");
@@ -1108,6 +1120,7 @@ pub(crate) fn render(
                     width,
                     glyphs,
                     linear,
+                    ..
                 } = raw
                 else {
                     unreachable!("映射保持命令种类");

@@ -613,6 +613,7 @@ impl Scene {
                     color,
                     dash,
                     round_cap,
+                    source,
                 } => {
                     // 描边线宽与虚线段长是标量：只在两轴等比的轴对齐仿射下能精确表达，
                     // 其余仿射下不绘制（与图片相同，见模块说明）。
@@ -625,6 +626,7 @@ impl Scene {
                             color: *color,
                             dash: dash.map(|d| d.map(|v| v * k)),
                             round_cap: *round_cap,
+                            source: *source,
                         });
                     }
                 }
@@ -740,6 +742,7 @@ impl Scene {
                     width,
                     linear,
                     glyphs,
+                    source,
                 } => {
                     run.flush(self, &m);
                     let Some(&font) = fonts.get(*font) else {
@@ -754,6 +757,7 @@ impl Scene {
                         width: *width,
                         linear,
                         glyphs,
+                        source: *source,
                     });
                 }
             }
@@ -880,6 +884,7 @@ impl Scene {
                     width,
                     thickness,
                     color,
+                    source,
                 } => {
                     let line = axis_rect(
                         m,
@@ -897,6 +902,7 @@ impl Scene {
                             width: r.width,
                             thickness: r.height,
                             color: *color,
+                            source: *source,
                         });
                     }
                 }

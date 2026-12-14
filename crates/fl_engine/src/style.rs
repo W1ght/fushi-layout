@@ -2904,6 +2904,53 @@ impl ComputedStyle {
         paint_color::PaintColor::from_color(self.used_exact(self.background_paint))
     }
 
+    /// 文字装饰线的颜色（量化值与光栅流水线源色），currentColor 取全精度。
+    pub(crate) fn decoration_paint(&self) -> ([u8; 4], Option<[f32; 4]>) {
+        let c = self.decoration.cascaded_color();
+        (
+            self.used(c),
+            paint_color::PaintColor::from_color(self.used_exact(c)).source,
+        )
+    }
+
+    /// `-webkit-text-stroke` 的宽度、颜色与光栅流水线源色；宽度不为正时为 `None`。
+    pub(crate) fn text_stroke_paint(&self) -> Option<(f64, [u8; 4], Option<[f32; 4]>)> {
+        let (width, c) = self.decoration.stroke.cascaded()?;
+        Some((
+            width,
+            self.used(c),
+            paint_color::PaintColor::from_color(self.used_exact(c)).source,
+        ))
+    }
+
+    /// 各边边框颜色的「量化色 → 光栅流水线源色」表，供 [`crate::frame::Scene::fill_paint_sources`]
+    /// 给边框展开出的盒与描边补源色。
+    ///
+    /// - 立体线型（inset / outset / groove / ridge）的明暗按 Blink `Color::Dark` / `Light` 在 8 位
+    ///   分量上计算，结果总在色域内，不进表。
+    /// - 各可见边同色时，Blink `BoxBorderPainter` 的快速路径以该色（含透明度）直接
+    ///   `FillDRRect`，进表。
+    /// - 各边不同色时，Blink 走 `PaintOpacityGroup`：半透明的边在透明图层里用不透明的颜色画，
+    ///   图层再乘透明度，引擎的分色带与之在旧式绘制器下结果相同，只有不透明的颜色进表
+    ///   （不透明时光栅流水线与旧式绘制器的量化相同）。
+    pub(crate) fn border_source_table(&self) -> Vec<([u8; 4], [f32; 4])> {
+        let visible: Vec<usize> = (0..4)
+            .filter(|&i| self.border_width[i] > 0. && self.border_style_visible[i])
+            .collect();
+        let uniform = visible
+            .iter()
+            .all(|&i| self.border_paint[i] == self.border_paint[visible[0]]);
+        visible
+            .into_iter()
+            .filter(|&i| !self.border_line[i].three_d())
+            .filter_map(|i| {
+                let c = self.border_paint[i];
+                let source = paint_color::PaintColor::from_color(self.used_exact(c)).source?;
+                (uniform || source[3] >= 1.).then(|| (self.used(c), source))
+            })
+            .collect()
+    }
+
     /// 元素的使用配色是否为深色（`color-scheme`）。
     pub(crate) fn dark_color_scheme(&self) -> bool {
         self.dark_scheme
@@ -2942,13 +2989,14 @@ impl ComputedStyle {
     pub fn border_edges(&self) -> [BorderEdge; 4] {
         std::array::from_fn(|i| {
             let line = self.border_line[i];
-            let base = if line.three_d() {
-                BEVEL_CURRENT_COLOR
+            // 非立体线型的 currentColor 取全精度（与背景、文字一致）；立体线型以 rgb(238,238,238) 为基色。
+            let color = if line.three_d() {
+                self.border_paint[i].resolve(BEVEL_CURRENT_COLOR)
             } else {
-                self.color
+                self.used(self.border_paint[i])
             };
             BorderEdge {
-                color: self.border_paint[i].resolve(base),
+                color,
                 line,
                 top_left: i == 0 || i == 3,
             }

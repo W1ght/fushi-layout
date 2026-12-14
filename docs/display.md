@@ -9,7 +9,7 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 ## 资源与坐标
 
 - `schema` 必须为 `fl-display/2`（绘制端同时接受 `fl-display/1` 的旧帧：第 2 版对第 1 版只做加法）。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。CSS Color 4 / 5 的颜色（`oklch()`、`lab()`、`color()`、`color-mix()`、相对颜色、`contrast-color()` 等）在引擎内按 Blink 与 skcms 的单精度运算转到 sRGB，不做色域映射，再按 Skia `Sk4f_toL32` 截到 [0, 255]，绘制端不需要再做颜色空间转换。颜色路径里 Blink 调 C 库的 `powf` / `cosf` / `sinf` / `atan2f` 按参考端 glibc 2.43 的实现逐位移植（`crates/fl_blur/src/glibc_mathf.rs`）。
-- 纯色的预乘见下节「半透明颜色的预乘」：`box` 与 `glyph_run` 可带可选的 `source`。
+- 纯色的预乘见下节「半透明颜色的预乘」：`box`、`stroke`、`glyph_run` 与 `glyph_stroke` 可带可选的 `source`。
 - `fonts` 的数组下标是帧内编号。`sha256` 对加载到整形器的字体字节计算，WOFF 容器已解码。`face_index` 是文件内的字体索引，`family` 用于在本次注册表内查找。外部绘制端应以摘要与索引校验实际字体。帧只携带字体标识，跨进程时宿主仍需提供相同的文件。
 - 字体条目可带 `variations`（`[{tag, value}]`，可变字体实例的设计坐标，已按轴去重）与 `synthetic_bold`。两者都是 fl-display/2 新增的可选字段，省略时分别为空和 `false`。`variations` 非空时按其中的坐标实例化字体并忽略 `glyph_run.font_weight`，为空时按字重设置 `wght`（fl-display/1 行为）。`synthetic_bold` 为真时与 Skia `SkFont::setEmbolden` 一致：在只施加字号的字形空间里对轮廓描边并填充，描边宽度为字号乘以按字号在 9px 与 36px 之间线性插值的 1/24 至 1/32，前进量不变。字号指 CSS px，不乘 DPR。
 - `images` 是内嵌图像资源表。相同内容复用同一编号。绘制端仅解码支持的内嵌格式，不能因资源引用而主动访问外网或文件系统。
@@ -24,11 +24,12 @@ Chrome 把 CSS 颜色以单精度直通色（`SkColor4f`，扩展 sRGB）交给 
 | 四个分量都在 [0, 1]（`fitsInBytes`），src-over、不抖动 | 旧式 `SkARGB32_Blitter` | 先 `Sk4f_toL32` 量化直通色，再 `SkPreMultiplyColor` 预乘 | 旧式整数混合 |
 | 某分量越出 [0, 1] | `SkRasterPipelineBlitter` | 先单精度预乘 `c*a`，常量折叠只 `clamp_01`；三个分量都在 [0, a] 时进低精度（`(p*255+0.5)` 截断），否则进高精度保持浮点 | 低精度：`s + div255_accurate(d*(255-sa))`，覆盖率 `div255(d*(255-c) + v*c)`，`div255 = (v+255)>>8`；高精度：`fma(d, 1-sa, s)`、`fma(v-d, c, d)`，目标按 `u8*(1/255.0f)` 读入，写回 `cvtps` 就近舍入到偶数；不透明时 src-over 降为 src |
 
-色域内的颜色只用 `color`，与 /1 相同。越界的颜色（`lab()` / `oklch()` / `color(display-p3 …)` / `color-mix()` 常见）在 `box` 与 `glyph_run` 上额外带 `source: [r, g, b, a]`：交给 Skia 的直通浮点色，引擎已预先做掉 `clamp_01`（负分量取 0；`c*a > 1` 的分量取一个使 `s*a` 舍入为 1 的值；不透明时截到 1），所以 Skia 自己的 `premul()` 恰好得到 Chrome 折叠后的预乘值。`color` 仍是 `Sk4f_toL32` 的直通值，不认识 `source` 的读取方按 /1 绘制，只差预乘的舍入。
+色域内的颜色只用 `color`，与 /1 相同。越界的颜色（`lab()` / `oklch()` / `color(display-p3 …)` / `color-mix()` 常见）在 `box`、`stroke`、`glyph_run` 与 `glyph_stroke` 上额外带 `source: [r, g, b, a]`：交给 Skia 的直通浮点色，引擎已预先做掉 `clamp_01`（负分量取 0；`c*a > 1` 的分量取一个使 `s*a` 舍入为 1 的值；不透明时截到 1），所以 Skia 自己的 `premul()` 恰好得到 Chrome 折叠后的预乘值。`color` 仍是 `Sk4f_toL32` 的直通值，不认识 `source` 的读取方按 /1 绘制，只差预乘的舍入。
 
 - Windows 原生端把 `source` 交给 `SkPaint::setColor4f`，并压入不透明白色的着色器裁剪强制走光栅流水线（本端画布没有色彩空间，否则 Skia 会因 `cs == nullptr` 跳过越界检查而用旧式绘制器）；白色裁剪的覆盖率在低精度 `div255(x*255)` 与高精度 `x*1.0` 下都原样返回。
 - tiny-skia 端只接受 [0, 1] 的颜色、低精度混合用近似 `div255`，因此先用不透明白色把同一图元画到透明画布取覆盖率，再按上表逐像素混合（`paint_color::Source::blend`）。
-- 目前背景色（`background-color`）与文字填色带 `source`；边框、装饰线、阴影等仍只有 `color`。
+- 带 `source` 的图元：背景色（`background-color`）、文字填色、`-webkit-text-stroke`、实线与双线的文字装饰线（横排与竖排），以及边框——各可见边同色时（Blink `BoxBorderPainter` 的快速路径以带透明度的浮点色直接 `FillDRRect`）整条边框展开出的盒与描边都带；各边不同色时 Blink 走 `PaintOpacityGroup`（半透明的边在透明图层里用不透明颜色画，图层再乘透明度），只有不透明的边带。立体线型（inset / outset / groove / ridge）的明暗在 8 位分量上计算，不带。
+- 仍只有 `color`：点线 / 虚线 / 波浪线的装饰线（矢量图样或栅格图块）、`box-shadow` 与 `text-shadow`（引擎栅格化的投影图块与投影图层合成），以及列表标记以外的生成图像。
 
 /2 只在 /1 上做了加法：去掉 `source` 字段、把 `schema` 改回 `fl-display/1` 即得到等价的 /1 帧。
 

@@ -19,8 +19,8 @@ impl LayoutContext<'_> {
             let Some(style) = self.styles.get(&element) else {
                 continue;
             };
-            if let Some((width, color)) = style.decoration.stroke.resolve(style.color) {
-                runs.record_glyph_stroke(index, width, color);
+            if let Some((width, color, source)) = style.text_stroke_paint() {
+                runs.record_glyph_stroke(index, width, color, source);
             }
         }
     }

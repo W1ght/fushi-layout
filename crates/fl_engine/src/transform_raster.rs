@@ -470,7 +470,9 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             width,
             linear: [a, b, c, d],
             glyphs,
+            source,
         } => Command::GlyphStroke {
+            source: *source,
             font: *font,
             font_size: *font_size,
             font_weight: *font_weight,
@@ -584,9 +586,11 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             color,
             dash,
             round_cap,
+            source,
         } => {
             let scale = (sx * sy).sqrt();
             Command::Stroke {
+                source: *source,
                 rect: rect(r),
                 radii: radii(k),
                 width: width * scale,

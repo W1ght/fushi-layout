@@ -168,6 +168,14 @@ impl<'a> RasterPipelineSource<'a> {
         | Command::GlyphRun {
             source: Some(source),
             ..
+        }
+        | Command::Stroke {
+            source: Some(source),
+            ..
+        }
+        | Command::GlyphStroke {
+            source: Some(source),
+            ..
         }) = command
         else {
             return None;
@@ -1223,9 +1231,13 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 color,
                 dash,
                 round_cap,
-            } => stroke_round_rect(
-                canvas, dpr, *rect, *radii, *width, *color, *dash, *round_cap,
-            ),
+                ..
+            } => {
+                let _raster_pipeline = RasterPipelineSource::enter(canvas, command);
+                stroke_round_rect(
+                    canvas, dpr, *rect, *radii, *width, *color, *dash, *round_cap,
+                );
+            }
             Command::Pop => {
                 layered.pop();
                 match saves.pop().ok_or("图层栈下溢")? {
@@ -1550,7 +1562,9 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 width,
                 glyphs,
                 linear,
+                ..
             } => {
+                let _raster_pipeline = RasterPipelineSource::enter(canvas, command);
                 // 与 glyph_run 共用实例缓存：同一 (字体, 字重) 必须得到同一实例。
                 let key = frame.fonts.get(*font).ok_or("字体索引越界")?;
                 let face = instance_face(&mut instances, &faces, key, *font, *font_weight)?;

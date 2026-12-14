@@ -49,6 +49,9 @@ pub enum DisplayItem {
         width: f64,
         thickness: f64,
         color: [u8; 4],
+        /// 光栅流水线源色（见 fl-display/2 `box.source`）；旧版显示列表 JSON 不输出。
+        #[serde(skip)]
+        source: Option<[f32; 4]>,
     },
 }
 

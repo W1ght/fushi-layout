@@ -355,6 +355,8 @@ struct Stroke {
     /// 使用粗细（未取整）。
     width: f64,
     color: [u8; 4],
+    /// 光栅流水线源色（见 fl-display/2 `box.source`）。
+    source: Option<[f32; 4]>,
     pattern: Pattern,
     double_offset: f64,
     wavy_offset: f64,
@@ -386,7 +388,7 @@ impl Run<'_> {
         &self,
         line: &LineGeometry,
         origin: f64,
-        color: [u8; 4],
+        (color, source): ([u8; 4], Option<[f32; 4]>),
         skip: SkipInk,
         lines: &mut Lines,
     ) {
@@ -403,6 +405,7 @@ impl Run<'_> {
             y: origin + line.offset,
             width: line.thickness,
             color,
+            source,
             pattern: line.pattern,
             double_offset: line.double_offset,
             wavy_offset: line.wavy_offset,
@@ -512,6 +515,7 @@ impl Run<'_> {
                             width: 0.,
                             thickness: geometry::round_down_thickness(line.width),
                             color: line.color,
+                            source: line.source,
                         });
                     }
                     start = start.max(end);
@@ -541,6 +545,7 @@ impl Stroke {
                     width,
                     thickness,
                     color: self.color,
+                    source: self.source,
                 });
             }
         };

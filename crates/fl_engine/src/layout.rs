@@ -3926,6 +3926,7 @@ impl<'a> LayoutContext<'a> {
                 widths[1] = 0.;
             }
             if widths.iter().any(|&v| v > 0.) {
+                let start = scene.commands.len();
                 scene.border_item(
                     part,
                     radii,
@@ -3933,6 +3934,7 @@ impl<'a> LayoutContext<'a> {
                     scale.edges(style.border_edges()),
                     scale.active,
                 );
+                scene.fill_paint_sources(start, &style.border_source_table());
             }
         }
     }
@@ -4041,7 +4043,11 @@ impl<'a> LayoutContext<'a> {
             let edges = style
                 .button
                 .map_or_else(|| style.border_edges(), |button| button.edges(style));
+            let start = scene.commands.len();
             scene.border_item(outer, radii, scaled_widths, scale.edges(edges), transformed);
+            if style.button.is_none() {
+                scene.fill_paint_sources(start, &style.border_source_table());
+            }
             border_outer = outer;
         }
         if let Some(index) = background {
@@ -9678,14 +9684,14 @@ impl<'a> LayoutContext<'a> {
                         source.text_overline,
                         source.text_line_through,
                     );
-                    let color = source.decoration.color(source.color);
+                    let paint = source.decoration_paint();
                     for line in &lines {
                         let origin = if line.kind == decoration_geometry::LineKind::Underline {
                             box_top
                         } else {
                             target_top
                         };
-                        run.decorate(line, origin, color, skip, &mut decorations);
+                        run.decorate(line, origin, paint, skip, &mut decorations);
                     }
                 }
             }

@@ -292,6 +292,9 @@ pub enum Command {
         color: [u8; 4],
         dash: Option<[f64; 2]>,
         round_cap: bool,
+        /// 同 `Box::source`（边框的点线、虚线）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
     /// fl-display/2：把图片的 `source` 部分（图片自然坐标，缺省为整幅）绘制到 `rect`。
     /// 对应 Skia `drawImageRect` 的快速源矩形约束：不做抗锯齿，像素中心落在 `rect` 内才绘制。
@@ -339,6 +342,9 @@ pub enum Command {
         width: f64,
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
+        /// 同 `Box::source`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
 }
 
@@ -522,6 +528,27 @@ impl Scene {
 
     pub fn background_item(&mut self, rect: Rect, radii: Radii, color: [u8; 4], transformed: bool) {
         self.background_item_source(rect, radii, color, None, transformed);
+    }
+
+    /// 给 `start` 之后录下、尚无源色的盒与描边补上光栅流水线源色：颜色等于表中某个量化色时
+    /// 取对应的源色（见 docs/display.md「光栅流水线源色」）。边框按 Blink 展开成多条盒、分色带与
+    /// 点线描边，这些图元都用同一条边的颜色，Chrome 对它们一样按 `SkPaint` 的浮点色选绘制器；
+    /// 量化色只在本元素这一步的作用域内对应源色，不会误配别的元素。
+    pub(crate) fn fill_paint_sources(&mut self, start: usize, table: &[([u8; 4], [f32; 4])]) {
+        if table.is_empty() {
+            return;
+        }
+        let lookup = |color: &[u8; 4]| table.iter().find(|(c, _)| c == color).map(|(_, s)| *s);
+        for command in self.commands.iter_mut().skip(start) {
+            match command {
+                Command::Box { color, source, .. } | Command::Stroke { color, source, .. }
+                    if source.is_none() =>
+                {
+                    *source = lookup(color);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// 同 [`Scene::background_item`]，并附上光栅流水线源色（`source`，见 docs/display.md）。
@@ -1052,7 +1079,7 @@ impl Scene {
                     source: *source,
                 });
                 // Blink 先填充后描边（`kFillStroke`）。
-                if let Some(&(width, stroke)) = runs.glyph_strokes.get(&index) {
+                if let Some(&(width, stroke, stroke_source)) = runs.glyph_strokes.get(&index) {
                     self.commands.push(Command::GlyphStroke {
                         font,
                         font_size: *font_size,
@@ -1061,6 +1088,7 @@ impl Scene {
                         width,
                         linear: *linear,
                         glyphs: glyphs.clone(),
+                        source: stroke_source,
                     });
                 }
             }
@@ -1070,6 +1098,7 @@ impl Scene {
                 width,
                 thickness,
                 color,
+                source,
             } => {
                 if runs.vertical_rules.contains_key(&index) {
                     // 竖排的线沿 y 延伸，线框的物理 x 等同横排的块向 y，按 CSS 像素吸附。
@@ -1089,7 +1118,7 @@ impl Scene {
                         color: *color,
                         bleed: None,
                         transformed: false,
-                        source: None,
+                        source: *source,
                     });
                     self.legacy.push(item);
                     return;
@@ -1126,7 +1155,7 @@ impl Scene {
                         color: *color,
                         bleed: None,
                         transformed: false,
-                        source: None,
+                        source: *source,
                     });
                 }
                 if matches!(clip, Some(InkClip::Leading(_))) {
@@ -1232,7 +1261,7 @@ pub(crate) struct PaintRuns {
     ink_clips: BTreeMap<usize, InkClip>,
     decoration_paths: BTreeMap<usize, crate::layout::decoration_paint::Vector>,
     /// 字形 run 的描边宽度与颜色（`-webkit-text-stroke`）。
-    glyph_strokes: BTreeMap<usize, (f64, [u8; 4])>,
+    glyph_strokes: BTreeMap<usize, (f64, [u8; 4], Option<[f32; 4]>)>,
     /// 竖排装饰线；值为它跟随的字形 run，列原点吸附时一起平移。
     vertical_rules: BTreeMap<usize, Option<usize>>,
     vertical_paths: BTreeMap<usize, VerticalPath>,
@@ -1260,8 +1289,14 @@ impl PaintRuns {
         self.vertical_marks.insert(self.entries.len(), center);
     }
 
-    pub(crate) fn record_glyph_stroke(&mut self, index: usize, width: f64, color: [u8; 4]) {
-        self.glyph_strokes.insert(index, (width, color));
+    pub(crate) fn record_glyph_stroke(
+        &mut self,
+        index: usize,
+        width: f64,
+        color: [u8; 4],
+        source: Option<[f32; 4]>,
+    ) {
+        self.glyph_strokes.insert(index, (width, color, source));
     }
     /// 逐个列出字形 run 的槽位与所有者，供描边等按样式补登记。
     pub(crate) fn glyph_runs(&self) -> Vec<(usize, NodeId)> {
@@ -1636,6 +1671,7 @@ mod ink_tests {
                 width: 0.,
                 thickness: 1.,
                 color: [0, 0, 0, 255],
+                source: None,
             },
         ));
         // 模拟弹性布局中的最终平移。遮挡区的左界投到 20，而线起点在 19.96875。
