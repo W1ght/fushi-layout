@@ -23,7 +23,7 @@
 | `quickjs/libregexp.c`、`quickjs/libregexp.h` | P7、P8 |
 | `quickjs/quickjs.c` | P1–P11 |
 | `src/bindings/aarch64-linux-android.rs`、`src/bindings/x86_64-linux-android.rs`、`src/bindings/i686-pc-windows-msvc.rs` | B1（新增） |
-| `src/det_math.rs`、`src/lib.rs` | P10 |
+| `src/det_math.rs`、`src/glibc_tanh.rs`、`src/lib.rs` | P10 |
 
 ## P0 `build.rs`：源文件变化时重新构建
 
@@ -296,19 +296,31 @@
 
 - `acos` `asin` `atan` `atan2` `cos` `exp` `expm1` `log` `log1p` `log2` `log10` `cbrt` `sin` `tan` `pow` 调 LLVM libc，结果正确舍入；
 - `acosh` `asinh` `atanh` `cosh` `sinh` 是 V8 自带的 fdlibm 移植，内部调用上面那些正确舍入的 `log` / `log1p` / `exp` / `expm1`；
-- `tanh` 在这一版调 `std::tanh`（参考端 Linux 上即 glibc），V8 随后（`71a27db3fb`）改为 LLVM libc 的正确舍入实现；
+- `tanh` 在这一版是 `std::tanh`，即生成参考答案的机器上动态链接的 glibc `tanh`（V8 随后在 `71a27db3fb` 改为 LLVM libc；CI 锁定的 Chrome 158 还没有这一改动）；
 - `Math.pow` / `**` 先按 ECMAScript 处理 NaN 指数与 `(±1) ** ±Infinity`，再把 `x ** 2` 算成 `x * x`、`x ** 0.5` 算成 `sqrt(x + 0)`（`-Infinity` 得 `Infinity`），其余调 LLVM libc；
 - `Math.hypot` 是 Torque 内建：三个及以下参数除以最大值后平方求和（三个参数时带一次补偿），更多参数用 Kahan 求和，最后 `sqrt(sum) * max`。
 
 **修改**：
 
 - `quickjs.c`：在 `js_math_pow()` 前声明 `fl_det_*` 外部函数；`js_math_acos` … `js_math_cbrt` 共 19 个单参数包装、`js_math_atan2()`、`js_math_pow()`（`Math.pow` 与 `**` 运算符共用）改调对应的 `fl_det_*`；`js_math_hypot()` 改为上面 V8 `MathHypot` 的算法（只用四则运算与 `sqrt`，参数按顺序转换，多于三个参数时临时分配数组）。`sqrt`、`floor`、`ceil`、`trunc`、`fabs`、`fround`、`round` 由 IEEE 754 规定为精确结果，保持不变。
-- `src/det_math.rs`（`src/lib.rs` 里 `mod det_math;`）：用 `#[no_mangle] extern "C"` 导出 21 个函数。V8 走 LLVM libc 的 15 个与 `tanh` 转发内置的 `pxfm` crate（`third_party/pxfm`，CORE-MATH 一系的正确舍入实现，架构分支已折叠为同一条路径、FMA 用 `libm::fma`，见该目录 PATCHES.md）；`acosh` `asinh` `atanh` `cosh` `sinh` 逐行移植 V8 的 fdlibm 代码；`fl_det_pow` 带上 V8 的 JS 层捷径，以及 C 语义的 `pow(x, ±0) = 1`（pxfm 对 NaN 底数返回 NaN）。
+- `src/det_math.rs`（`src/lib.rs` 里 `mod det_math;`）：用 `#[no_mangle] extern "C"` 导出 21 个函数。V8 走 LLVM libc 的 15 个转发内置的 `pxfm` crate（`third_party/pxfm`，CORE-MATH 一系的正确舍入实现，架构分支已折叠为同一条路径、FMA 用 `libm::fma`，见该目录 PATCHES.md）；`acosh` `asinh` `atanh` `cosh` `sinh` 逐行移植 V8 的 fdlibm 代码；`fl_det_pow` 带上 V8 的 JS 层捷径，以及 C 语义的 `pow(x, ±0) = 1`（pxfm 对 NaN 底数返回 NaN）。
 - `Cargo.toml`：增加依赖 `pxfm = "0.1.30"`（由仓库根 `[patch.crates-io]` 指向内置副本）与 `libm = "0.2.16"`（只用 `sqrt` / `fabs` 这类精确运算）。`Cargo.toml.orig` 是发布包原样，不改。
 
-**与参考端仍可能不同的地方**：`tanh` 取正确舍入结果，与新版 V8 一致；参考端这一版的 glibc `tanh` 不保证正确舍入，个别输入可能差一个 ulp。升级 Chrome 到包含 `71a27db3fb` 的版本后两者一致。
+- `src/glibc_tanh.rs`（`src/lib.rs` 里 `mod glibc_tanh;`）：`Math.tanh`，移植参考机器上 glibc 的 `tanh` 及其调用的 `expm1`，见下。
 
-回归测试 `fl_script` 的 `math_functions_use_deterministic_libm` 用 mpmath 高精度离线算出的期望位模式逐个核对（正确舍入函数取最近偶数舍入的真值，fdlibm 移植的五个函数按 V8 的算法逐步计算），并覆盖 ECMAScript 与 C 语义不同的边界。
+**`Math.tanh` 与参考机器的 glibc**：
+
+- 证据链：
+  1. V8 `b601a234…` 的 `src/base/ieee754.cc` 里 `double tanh(double x) { return std::tanh(x); }`；
+  2. CfT 158.0.8127.88 的 `chrome-linux64/chrome` 的 `.dynsym` 里 `tanh` 是未定义的全局符号，`DT_NEEDED` 含 `libm.so.6`（版本 `GLIBC_2.2.5`）：没有静态链接 LLVM libc 或其他实现，运行时用宿主的 glibc；
+  3. 参考答案在 CI 的 `ubuntu-latest` 上生成：Ubuntu 26.04.1，`libc6` `2.43-2ubuntu2.7`，AMD EPYC 9V74（有 FMA / AVX2）；
+  4. 在同一种 runner 上实测（fork 调试分支 `debug/tanh-probe`）：Chrome 158 对 28014 个输入算出的 `Math.tanh` 与同机 C 程序调用 glibc `tanh` 的结果全部逐位相同，其中 5060 个与正确舍入结果不同——所以 Chrome 158 的 `tanh` 不是正确舍入的，必须照 glibc 算。
+- 这份 `libm.so.6` 导出的 `tanh`（`0x6fa40`，318 字节）与 `expm1`（`0x6c240`，954 字节）是普通函数（`STT_FUNC`，不是 ifunc），代码本身就使用 VEX / FMA 指令，即这份 glibc 以带 FMA 的指令集为基线编译，GCC 把 fdlibm `s_expm1.c` 里的若干 `a * b + c` 合成了 `vfmadd` / `vfnmadd` / `vfmsub`。`s_tanh.c` 本身没有可合成的运算。glibc 2.43 的 `sysdeps/ieee754/dbl-64/s_tanh.c`、`s_expm1.c` 与 2.39 相同（只差 `SECTION` 宏）。
+- `src/glibc_tanh.rs` 按反汇编逐条移植：合成了 FMA 的地方写成 `libm::fma`（精确舍入，与硬件 FMA 结果相同、与平台无关），其余按原顺序用普通 IEEE 754 运算，取整用截断（`vcvttsd2si`），高低字操作照搬 `GET_HIGH_WORD` / `SET_HIGH_WORD`。只在 `tanh` 里调用这份 `expm1`；`Math.expm1` 本身在 V8 里走 LLVM libc，仍用 pxfm。
+- 验证：移植结果与 Chrome 158 在上面 28014 个输入上逐位相同；词典语料 `conformance/corpus/dict/mdx/script-math-tanh.html` 用 `tanh(0.7)`、`tanh(1.29)`、`tanh(-0.51)`、`tanh(2.23)`（glibc 与正确舍入分别差 1、1、2、1 ulp）的末位决定条宽，由 CI 的 L1 对照与跨平台确定性比较覆盖。
+- 升级 Chrome 时：新版 V8 的 `tanh` 走 LLVM libc（正确舍入），届时改回 pxfm 的 `f_tanh`；若参考 runner 的发行版或 glibc 版本变了，按上面的方法重新核对。
+
+回归测试 `fl_script` 的 `math_functions_use_deterministic_libm` 用 mpmath 高精度离线算出的期望位模式逐个核对（正确舍入函数取最近偶数舍入的真值，fdlibm 移植的五个函数按 V8 的算法逐步计算，`tanh` 取上面在参考机器上实测的 Chrome 输出），并覆盖 ECMAScript 与 C 语义不同的边界。
 
 ## P11 `quickjs/quickjs.c`：`JSON.parse` 的数字不走 C 库 `strtod`
 

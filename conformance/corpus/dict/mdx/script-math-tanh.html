@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/scripts,dict-mdx/custom-properties,dict-mdx/box-decoration,dict-mdx/block-inline">
+<title>MDX entry sized by Math.tanh</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+:root { --bar: #2b6cb0; }
+.entry { border: 1px solid var(--bar); border-radius: 6px; padding: 8px; }
+.row { display: block; margin: 4px 0; }
+.bar { display: inline-block; height: 12px; background: var(--bar); vertical-align: middle; }
+.val { margin-left: 6px; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="entry" id="e">
+<b>swell</b> <i>verb</i>
+<div class="row"><span class="bar"></span><span class="val"></span></div>
+<div class="row"><span class="bar"></span><span class="val"></span></div>
+<div class="row"><span class="bar"></span><span class="val"></span></div>
+<div class="row"><span class="bar"></span><span class="val"></span></div>
+</div>
+<script>
+// 词典脚本用 Math.tanh 做缓动或压缩曲线时，结果直接进入样式。所选输入上，参考端 Chrome 158 调用的
+// glibc tanh（fdlibm 算法）与正确舍入的结果不同（-0.51 差两个 ulp）：把结果的最低 6 位二进制尾数映射成
+// 条宽，再写出完整十进制，任何一位不同都会改变 L1。
+(function () {
+  var view = new DataView(new ArrayBuffer(8));
+  function lowBits(x) {
+    view.setFloat64(0, x);
+    return view.getUint8(7) & 63;
+  }
+  var values = [Math.tanh(0.7), Math.tanh(1.29), Math.tanh(-0.51), Math.tanh(2.23)];
+  var rows = document.querySelectorAll('#e .row');
+  for (var i = 0; i < rows.length; i++) {
+    rows[i].querySelector('.bar').style.width = (16 + lowBits(values[i])) + 'px';
+    rows[i].querySelector('.val').textContent = String(values[i]);
+  }
+})();
+</script>
+</body>
+</html>

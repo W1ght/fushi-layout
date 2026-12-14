@@ -2445,8 +2445,10 @@ fn math_functions_use_deterministic_libm() {
     )
     .unwrap();
     // 期望位模式由高精度计算离线得出，不取自任何 C 库：
-    // - V8 走 LLVM libc 的函数（acos … cbrt、pow、atan2）与 tanh：mpmath 400 位精度求值后
+    // - V8 走 LLVM libc 的函数（acos … cbrt、pow、atan2）：mpmath 400 位精度求值后
     //   按最近偶数舍入到 binary64，即正确舍入结果；
+    // - tanh：CI 锁定的 Chrome 158 在参考机器（Ubuntu 26.04，glibc 2.43）上实测输出的位模式
+    //   （PATCHES.md P10；其中 0.7、1.29、-0.51、2.23 与正确舍入结果不同）；
     // - V8 自带 fdlibm 移植的 acosh / asinh / atanh / cosh / sinh：按 V8 的算法逐步用 binary64
     //   计算，其中的 log / log1p / exp / expm1 取正确舍入结果；
     // - hypot：V8 MathHypot 的算法（除以最大值后平方求和，三个以上参数用 Kahan 补偿）。
@@ -2509,12 +2511,15 @@ fn math_functions_use_deterministic_libm() {
         ("Math.tan(123.456)", "3ff5a0fe:5da94891"),
         ("Math.tan(1e-7)", "3e7ad7f2:9abcaf61"),
         ("Math.tanh(0.3)", "3fd2a4dd:a7d914fa"),
-        ("Math.tanh(0.7)", "3fe356fb:17af2e91"),
+        ("Math.tanh(0.7)", "3fe356fb:17af2e92"),
         ("Math.tanh(1.7)", "3fedeedf:d3e7f5"),
         ("Math.tanh(-2.3)", "bfef5cf3:1e1c8103"),
         ("Math.tanh(10.25)", "3fefffff:fea85c50"),
         ("Math.tanh(123.456)", "3ff00000:0"),
-        ("Math.tanh(1e-7)", "3e7ad7f2:9abcaf2f"),
+        ("Math.tanh(1e-7)", "3e7ad7f2:9abcaf2e"),
+        ("Math.tanh(2.23)", "3fef44ba:40d8a6a6"),
+        ("Math.tanh(-0.51)", "bfde1395:7151856"),
+        ("Math.tanh(1.29)", "3feb7df6:f0183464"),
         ("Math.expm1(0.3)", "3fd66416:32306a56"),
         ("Math.expm1(0.7)", "3ff03854:c24d130d"),
         ("Math.expm1(1.7)", "4011e552:770df8a7"),

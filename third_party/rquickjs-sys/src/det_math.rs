@@ -11,7 +11,8 @@
 //!   `pxfm` crate (CORE-MATH style algorithms), whose CPU-feature dispatch is folded to the
 //!   single FMA path with a software-exact `libm::fma` (third_party/pxfm/PATCHES.md), so the
 //!   result does not depend on the CPU either.
-//! - `tanh` is correctly rounded as well (V8 switched it to LLVM libc; see PATCHES.md P10).
+//! - `tanh` is `std::tanh` in that V8, i.e. the reference machine's glibc; `src/glibc_tanh.rs`
+//!   ports that exact machine code (fdlibm tanh + expm1 with GCC's FMA contractions).
 //! - V8 keeps its own fdlibm ports for `acosh` `asinh` `atanh` `cosh` `sinh`; they are
 //!   ported below line by line and call the correctly rounded `log` / `log1p` / `exp` /
 //!   `expm1` exactly where V8 does.
@@ -40,12 +41,17 @@ unary! {
     fl_det_log => pxfm::f_log,
     fl_det_sin => pxfm::f_sin,
     fl_det_tan => pxfm::f_tan,
-    fl_det_tanh => pxfm::f_tanh,
     fl_det_expm1 => pxfm::f_expm1,
     fl_det_log1p => pxfm::f_log1p,
     fl_det_log2 => pxfm::f_log2,
     fl_det_log10 => pxfm::f_log10,
     fl_det_cbrt => pxfm::f_cbrt,
+}
+
+/// V8 `base::ieee754::tanh` = `std::tanh` (glibc on the reference machine).
+#[no_mangle]
+pub extern "C" fn fl_det_tanh(x: f64) -> f64 {
+    crate::glibc_tanh::tanh(x)
 }
 
 #[no_mangle]
