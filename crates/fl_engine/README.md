@@ -123,13 +123,13 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 
 按 Blink（Chromium 分支 8127）的机制实现，入口在 `src/position_layout.rs`、`src/overflow_layout.rs` 与 `src/overflow_style.rs`。
 
-- 包含块：非 static 定位与 `will-change: position` 为绝对定位后代建立包含块；`transform`、独立变换属性、`perspective`、`transform-style: preserve-3d`、`filter`（根元素除外）、`backdrop-filter`、layout / paint 包含（含 `content-visibility` 非 visible）与 `will-change: transform / contain` 同时为固定定位后代建立包含块（`ComputeIsFixedContainer`）。`container-type` 只带来 style 与尺寸包含，不建立包含块。包含块为内边距盒扣除滚动条与 `scrollbar-gutter`。
+- 包含块：非 static 定位与 `will-change: position` 为绝对定位后代建立包含块；`transform`、独立变换属性、`perspective`、`transform-style: preserve-3d`、`filter`（根元素除外）、`backdrop-filter`、layout / paint 包含（含 `content-visibility` 非 visible）与 `will-change: transform / contain` 同时为固定定位后代建立包含块（`ComputeIsFixedContainer`）。`container-type` 只带来 style 与尺寸包含，不建立包含块。包含块为内边距盒扣除滚动条与 `scrollbar-gutter`。块、弹性、网格与表格容器都把滚动条占位放在边框与内边距之间（`BorderScrollbarPadding`）；表格按 `StyleAdjuster::AdjustOverflow` 只保留 `overflow: hidden`，其余值计算为 visible，两轴冲突时都取 visible。
 - `position: sticky`：按快照的初始滚动位置（0）求偏移（`StickyPositionScrollingConstraints::ComputeOffset`），约束矩形为最近滚动容器的内容盒或视口，粘性容器为包含块内容盒按自身外边距内缩。
 - 滚动条：参考端以 `--hide-scrollbars` 启动，真实滚动条不占位；`scrollbar-gutter: stable` 仍按 Linux 经典 Aura 主题预留 15px（`scrollbar-width: thin` 为 10px，`none` 为 0），覆盖式主题不预留。`LayoutConfig::scrollbar_theme` 可切换为经典（`scroll` 恒定占位、`auto` 溢出时重排占位）或覆盖式。
 - `overflow-clip-margin` 只在两轴均为 `clip` 或 paint 包含且不是滚动容器时外扩裁剪矩形。
-- `text-overflow`：省略号或作者字符串（`TextOverflowString` 为 stable），按 `LineTruncator::TruncateLine` 隐藏越界字形与原子行内盒，行首单元至少保留一个字符；只改绘制，不改几何转储。
-- `-webkit-line-clamp`：仅 `display: -webkit-box` + `-webkit-box-orient: vertical` 时生效并转为 `flow-root`；行数跨非独立格式化上下文的后代块累计，截断行之后仍有内容才放省略号并把截断链上各块的自动高度截到截断位置。`CSSLineClamp` 在 158 稳定版未启用，不带前缀的 `line-clamp` 被忽略。不带截断的 `-webkit-box` 映射为旧式弹性盒（`-webkit-box-orient / direction / pack / align / flex`）。
-- `contain` / `content-visibility`：尺寸包含以 `contain-intrinsic-*` 为内在尺寸；`hidden` 与首帧不相关的 `auto` 跳过内容（几何仍按强制布局给出，但不绘制）。`auto` 的相关性按视口尺寸 50% 外扩目标矩形判断，位置取「全部锁定」时的位置。
+- `text-overflow`：省略号或作者字符串（`TextOverflowString` 为 stable），按 `LineTruncator::TruncateLine` 隐藏越界内容，行首单元至少保留一个字符；只改绘制，不改几何转储。文字以 HarfBuzz 簇为单位截断（`ShapeResult::OffsetToFit` 不拆字形）：连字跨越截断位置时整体舍弃，基字与组合附标同进同退。横排与竖排（`vertical-rl` / `vertical-lr`，行内轴为 y）共用同一机制，竖排省略号按 UAX #50 直立或侧转。
+- `-webkit-line-clamp`：仅 `display: -webkit-box` + `-webkit-box-orient: vertical` 时生效并转为 `flow-root`；行数跨非独立格式化上下文的后代块累计，截断行之后仍有内容才放省略号并把截断链上各块的自动块尺寸截到截断位置（竖排为宽度：rl 保持右侧块起点，lr 保持左侧）。`CSSLineClamp` 在 158 稳定版未启用，不带前缀的 `line-clamp` 被忽略。不带截断的 `-webkit-box` 映射为旧式弹性盒（`-webkit-box-orient / direction / pack / align / flex`）。
+- `contain` / `content-visibility`：尺寸包含以 `contain-intrinsic-*` 为内在尺寸；`hidden` 与首帧不相关的 `auto` 跳过内容（几何仍按强制布局给出，但不绘制）。`auto` 按 `DisplayLockDocumentState`：先全部锁定排版，交叉观察器把目标矩形按视口尺寸 150% 外扩后与视口求交（相邻也算），每个元素的首次通知同步生效，相交的解锁并重排；新排进来的嵌套元素同样在下一次排版后收到首次通知，直到不再有元素解锁。已通知元素的后续变化属于下一帧，不在快照内。
 
 ## 验证限制
 

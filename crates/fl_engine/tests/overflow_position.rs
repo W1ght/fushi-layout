@@ -170,3 +170,91 @@ fn unprefixed_line_clamp_is_ignored() {
     ));
     assert_eq!(b.children[0].rect.height, b.children[1].rect.height);
 }
+
+/// 按标签深度优先找第一个节点。
+fn find<'a>(node: &'a BoxNode, tag: &str) -> Option<&'a BoxNode> {
+    if node.tag == tag {
+        return Some(node);
+    }
+    node.children.iter().find_map(|c| find(c, tag))
+}
+
+#[test]
+fn webkit_line_clamp_in_vertical_writing_mode_cuts_the_block_width() {
+    let words = "a a a a a a a a a a a a a a a a a a a a a a a a";
+    let b = body(&format!(
+        "<div style='writing-mode:vertical-rl;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;height:60px'>{words}</div><div style='writing-mode:vertical-rl;height:60px'>a<br>a</div><div style='writing-mode:vertical-rl;height:60px'>{words}</div>"
+    ));
+    let two_columns = b.children[1].rect.width;
+    assert_eq!(b.children[0].rect.width, two_columns);
+    assert!(b.children[2].rect.width > two_columns);
+}
+
+#[test]
+fn vertical_line_clamp_keeps_the_block_start_side() {
+    let words = "a a a a a a a a a a a a a a a a a a a a a a a a";
+    let b = body(&format!(
+        "<div style='writing-mode:vertical-rl;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;height:60px'><p style='margin:0'>{words}</p></div>"
+    ));
+    // vertical-rl 的块轴起点在右：截断后段落的右边仍贴住截断根内容盒的右边。
+    let root = &b.children[0];
+    let p = &root.children[0];
+    assert_eq!(p.rect.x + p.rect.width, root.rect.x + root.rect.width);
+    assert_eq!(p.rect.width, root.rect.width);
+}
+
+#[test]
+fn stable_scrollbar_gutter_shrinks_flex_and_grid_containers() {
+    let b = body(concat!(
+        "<div style='display:flex;overflow:auto;scrollbar-gutter:stable;width:200px;height:50px'><div style='flex:1;height:10px'></div></div>",
+        "<div style='display:flex;overflow:hidden;scrollbar-gutter:stable both-edges;width:200px;height:50px'><div style='flex:1;height:10px'></div></div>",
+        "<div dir='rtl' style='display:flex;overflow:auto;scrollbar-gutter:stable;width:200px;height:50px'><div style='flex:1;height:10px'></div></div>",
+        "<div style='display:grid;overflow:auto;scrollbar-gutter:stable;width:200px;height:50px'><div style='height:10px'></div></div>",
+    ));
+    check(&b.children[0].children[0], [0., 0., 185., 10.]);
+    check(&b.children[1].children[0], [15., 50., 170., 10.]);
+    check(&b.children[2].children[0], [15., 100., 185., 10.]);
+    check(&b.children[3].children[0], [0., 150., 185., 10.]);
+    // 容器自身的边框盒不变。
+    check(&b.children[0], [0., 0., 200., 50.]);
+}
+
+#[test]
+fn stable_scrollbar_gutter_on_tables_follows_the_hidden_only_rule() {
+    let table = |overflow: &str| {
+        let b = body(&format!(
+            "<table style='overflow:{overflow};scrollbar-gutter:stable;width:200px;border-spacing:0'><tr><td style='padding:0;height:10px'></td></tr></table>"
+        ));
+        find(&b, "td").unwrap().rect.width
+    };
+    // 表格只保留 overflow: hidden（滚动容器，预留稳定槽）；auto / scroll 计算为 visible。
+    assert_eq!(table("hidden"), 185.);
+    assert_eq!(table("auto"), 200.);
+    assert_eq!(table("scroll"), 200.);
+}
+
+#[test]
+fn content_visibility_auto_uses_a_150_percent_viewport_margin() {
+    // 视口 300 高：锁定矩形 [600, 640] 外扩 450 后与视口相交，解锁。
+    let b = body("<div style='height:600px'></div><div style='content-visibility:auto;contain-intrinsic-size:auto 40px'><div style='height:100px'></div></div>");
+    check(&b.children[1], [0., 600., 400., 100.]);
+}
+
+#[test]
+fn content_visibility_auto_intersection_is_judged_on_the_locked_layout() {
+    // 先按全部锁定排版：第二个元素锁定时位于 40，与视口相交，所以两者都解锁；
+    // 解锁后它被第一个元素推到 1000，也不会在首帧重新锁定。
+    let b = body(concat!(
+        "<div style='content-visibility:auto;contain-intrinsic-size:auto 40px'><div style='height:1000px'></div></div>",
+        "<div style='content-visibility:auto;contain-intrinsic-size:auto 40px'><div style='height:100px'></div></div>",
+    ));
+    check(&b.children[0], [0., 0., 400., 1000.]);
+    check(&b.children[1], [0., 1000., 400., 100.]);
+}
+
+#[test]
+fn nested_content_visibility_auto_is_observed_after_its_ancestor_unlocks() {
+    let b = body("<div style='content-visibility:auto;contain-intrinsic-size:auto 10px'><div style='content-visibility:auto;contain-intrinsic-size:auto 20px'><div style='height:100px'></div></div></div>");
+    check(&b.children[0].children[0], [0., 0., 400., 100.]);
+    check(&b.children[0], [0., 0., 400., 100.]);
+}

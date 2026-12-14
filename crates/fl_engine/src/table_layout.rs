@@ -233,6 +233,12 @@ impl LayoutContext<'_> {
                 grow(pref, hi - gaps, &weights);
             }
         }
+        // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间，
+        // 与边框、内边距一起从表格网格的可用空间中扣除（表格只可能是 overflow: hidden）。
+        let scrollbar = self.scrollbar_strut(id, &style);
+        for (e, s) in edges.iter_mut().zip(scrollbar) {
+            *e += s;
+        }
         let gutters = horizontal(edges) + if n > 0 { gap[0] * (n + 1) as f64 } else { 0. };
         let mut min_outer = min.iter().sum::<f64>() + gutters;
         for &caption in &captions {

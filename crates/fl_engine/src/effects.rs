@@ -49,6 +49,25 @@ pub(super) const SQUARE: [Radius; 4] = [const { [LengthPercentage::ZERO; 2] }; 4
 
 impl ComputedStyle {
     pub(super) fn compute_overflow(&mut self) {
+        // Blink `StyleAdjuster::AdjustOverflow`：表格只支持 hidden 与 visible，其余值计算为
+        // visible；两轴冲突（一轴 hidden、一轴 visible）时都取 visible。表格不是块容器，
+        // 不走下面两轴联动的规则。
+        let clip_or_visible = |o: Overflow| matches!(o, Overflow::Clip | Overflow::Visible);
+        if self.table.role == super::TableRole::Table
+            && !(clip_or_visible(self.overflow_x) && clip_or_visible(self.overflow_y))
+        {
+            if self.overflow_x != Overflow::Hidden {
+                self.overflow_x = Overflow::Visible;
+            }
+            if self.overflow_y != Overflow::Hidden {
+                self.overflow_y = Overflow::Visible;
+            }
+            if self.overflow_x == Overflow::Visible {
+                self.overflow_y = Overflow::Visible;
+            } else if self.overflow_y == Overflow::Visible {
+                self.overflow_x = Overflow::Visible;
+            }
+        }
         // 两轴的指定值有一轴可滚动时，另一轴的 visible 计算为 auto，clip 计算为 hidden。
         // 布局侧的这个旧字段只用于 flex 自动最小尺寸，纯 clip 仍需保留内容下限。
         self.overflow_scroll_or_clip = self.overflow_x.scrollable() || self.overflow_y.scrollable();

@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>弹性 / 网格 / 表格容器的滚动条占位：scrollbar-gutter 扣除内容盒；表格只认 overflow: hidden</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.f { display: flex; width: 220px; height: 50px; margin-bottom: 6px; border: 2px solid #777; padding: 3px; }
+.f > div { flex: 1; background: #def; }
+.g { display: grid; grid-template-columns: 1fr 1fr; width: 220px; height: 50px; margin-bottom: 6px; border: 2px solid #777; }
+.g > div { background: #fed; }
+table { width: 220px; margin-bottom: 6px; border: 2px solid #777; border-spacing: 2px; }
+td { background: #efd; }
+</style>
+</head>
+<body>
+<div class="f" style="overflow:auto; scrollbar-gutter:stable"><div>flex item</div></div>
+<div class="f" style="overflow:hidden; scrollbar-gutter:stable both-edges"><div>both edges</div></div>
+<div class="f" style="overflow:auto; scrollbar-gutter:stable; flex-direction:column; height:auto"><div>column</div><div>second</div></div>
+<div class="f" dir="rtl" style="overflow:auto; scrollbar-gutter:stable"><div>rtl flex</div></div>
+<div class="f" style="overflow:auto; scrollbar-gutter:stable; scrollbar-width:thin"><div>thin</div></div>
+<div style="display:inline-flex; overflow:auto; scrollbar-gutter:stable; border:1px solid"><span>shrink to fit</span></div>
+<div class="g" style="overflow:auto; scrollbar-gutter:stable"><div>grid a</div><div>grid b</div></div>
+<table style="overflow:hidden; scrollbar-gutter:stable"><tr><td>hidden table</td><td>cell</td></tr></table>
+<table style="overflow:auto; scrollbar-gutter:stable"><tr><td>auto becomes visible</td></tr></table>
+<table style="overflow-x:hidden; scrollbar-gutter:stable"><tr><td>conflicting axes resolve to visible</td></tr></table>
+<table style="overflow:hidden; scrollbar-gutter:stable both-edges; border-collapse:collapse"><tr><td>collapsed borders</td></tr></table>
+</body>
+</html>

@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>content-visibility: auto 首帧：先全部锁定排版再判定相交；被推远的元素不在首帧重新锁定；嵌套元素在祖先解锁后判定</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.cv { content-visibility: auto; contain-intrinsic-size: auto 40px; width: 300px; background: #eef; margin: 0 0 4px; }
+</style>
+</head>
+<body>
+<div class="cv"><p>first section grows when unlocked</p><div style="height:2400px"></div></div>
+<div class="cv"><p>locked position was near, so it unlocks too</p><div style="height:200px"></div></div>
+<div class="cv" style="contain-intrinsic-size:auto 20px"><div class="cv" style="contain-intrinsic-size:auto 10px"><p>nested section</p><div style="height:150px"></div></div></div>
+<div style="height:4000px">spacer</div>
+<div class="cv"><p>far away, stays locked</p><div style="height:500px"></div></div>
+</body>
+</html>

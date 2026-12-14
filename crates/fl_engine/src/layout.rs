@@ -489,6 +489,33 @@ pub(crate) fn layout_scene(
     cfg: &LayoutConfig,
     mode: crate::frame::RasterMode,
 ) -> Result<(LayoutOutput, Scene), String> {
+    // `content-visibility: auto` 的首次视口相交通知同步生效并重排（见 `overflow_layout`）。
+    overflow_layout::settle_content_visibility(|unlocked| {
+        layout_scene_pass(
+            source_dom,
+            source_styles,
+            fonts,
+            hyphenation,
+            cfg,
+            mode,
+            unlocked,
+        )
+    })
+}
+
+/// 一次完整排版。`cv_unlocked` 为已收到「与视口相交」通知而解锁的
+/// `content-visibility: auto` 元素；返回值附带本次首次参与排版（未嵌在锁定子树中）
+/// 的 `auto` 元素及其是否与视口相交。
+#[allow(clippy::type_complexity)]
+fn layout_scene_pass(
+    source_dom: &DomTree,
+    source_styles: &BTreeMap<NodeId, ComputedStyle>,
+    fonts: &FontRegistry,
+    hyphenation: &HyphenationRegistry,
+    cfg: &LayoutConfig,
+    mode: crate::frame::RasterMode,
+    cv_unlocked: &BTreeSet<NodeId>,
+) -> Result<((LayoutOutput, Scene), Vec<(NodeId, bool)>), String> {
     let root_id = source_dom
         .document_element()
         .ok_or_else(|| "文档缺少 <html> 根元素".to_owned())?;
@@ -532,6 +559,7 @@ pub(crate) fn layout_scene(
         },
         overflow: overflow_layout::OverflowState {
             theme: cfg.scrollbar_theme,
+            cv_unlocked: cv_unlocked.clone(),
             ..Default::default()
         },
     };
@@ -602,6 +630,7 @@ pub(crate) fn layout_scene(
         }
     }
 
+    let cv_observations = ctx.content_visibility_observations();
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, cfg.device_pixel_ratio, mode);
     let display_list = DisplayList {
         width: doc_width,
@@ -619,11 +648,14 @@ pub(crate) fn layout_scene(
         },
     );
     Ok((
-        LayoutOutput {
-            display_list,
-            layout_dump,
-        },
-        scene,
+        (
+            LayoutOutput {
+                display_list,
+                layout_dump,
+            },
+            scene,
+        ),
+        cv_observations,
     ))
 }
 
@@ -2212,20 +2244,30 @@ impl<'a> LayoutContext<'a> {
         let vp = pt + pb + bt + bb;
         let (content_width, eff_ml, _) =
             self.resolve_block_width_and_margins(id, &style, containing_width);
+        // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间，
+        // 弹性 / 网格容器同块容器一样从内容盒中扣除（物理上、右、下、左）。
+        let scrollbar = self.scrollbar_strut(id, &style);
+        let scrollbar_inline = scrollbar[1] + scrollbar[3];
+        let scrollbar_block = scrollbar[0] + scrollbar[2];
+        let content_width = (content_width - scrollbar_inline).max(0.);
         let box_x = avail_x + eff_ml;
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
-        let content_x = box_x + bl + pl;
-        let content_y = box_y + bt + pt;
-        let explicit_height = match self.height_override.get(&id).copied() {
+        let content_x = box_x + bl + pl + scrollbar[3];
+        let content_y = box_y + bt + pt + scrollbar[0];
+        // 指定高度含滚动条占位；项目可用的内容高度要再扣除横向滚动条。
+        let outer_explicit_height = match self.height_override.get(&id).copied() {
             Some(ov) => Some(ov),
             None => self
                 .resolve_length_raw(style.height, None)
                 .map(|v| Self::to_content_size(v, vp, style.box_sizing)),
         };
-        let min_content_h =
-            self.resolve_min_size_content(style.min_height, None, vp, style.box_sizing, None);
-        let max_content_h =
-            self.resolve_max_size_content(style.max_height, None, vp, style.box_sizing, None);
+        let explicit_height = outer_explicit_height.map(|h| (h - scrollbar_block).max(0.));
+        let min_content_h = self
+            .resolve_min_size_content(style.min_height, None, vp, style.box_sizing, None)
+            .map(|h| (h - scrollbar_block).max(0.));
+        let max_content_h = self
+            .resolve_max_size_content(style.max_height, None, vp, style.box_sizing, None)
+            .map(|h| (h - scrollbar_block).max(0.));
 
         let saved_container_w = self.container_inline_width;
         if style.container_inline_size {
@@ -2284,9 +2326,10 @@ impl<'a> LayoutContext<'a> {
 
         self.container_inline_width = saved_container_w;
 
-        let raw_h = explicit_height.unwrap_or(content_height);
+        // 自动高度把横向滚动条计入；min / max 约束作用在含滚动条的尺寸上。
+        let raw_h = outer_explicit_height.unwrap_or(content_height + scrollbar_block);
         let resolved_h = self.clamp_content_height(raw_h, &style, None, vp);
-        let border_width = content_width + pl + pr + bl + br;
+        let border_width = content_width + scrollbar_inline + pl + pr + bl + br;
         let border_height = snap_layout_unit(resolved_h + vp);
         let rect = Rect {
             x: snap_layout_unit(box_x),
@@ -2302,8 +2345,8 @@ impl<'a> LayoutContext<'a> {
             margin_bottom: MarginStrut::from_margin(mb),
             collapsed_through: false,
             // CSS Flexbox §8.5：向父级暴露首行的共享基线，或首个项目的基线。
-            first_baseline: baseline.map(|b| bt + pt + b),
-            last_baseline: baseline.map(|b| bt + pt + b),
+            first_baseline: baseline.map(|b| bt + pt + scrollbar[0] + b),
+            last_baseline: baseline.map(|b| bt + pt + scrollbar[0] + b),
         }
     }
 
@@ -3355,8 +3398,9 @@ impl<'a> LayoutContext<'a> {
 
     /// 竖排（`vertical-rl` / `vertical-lr`）块格式化上下文布局：
     /// `vertical-rl` 从右向左推进，`vertical-lr` 从左向右推进并折叠水平外边距，行内方向自上而下排布列。
+    /// 本函数为排版本体；入口为 `overflow_layout` 中的 `layout_vertical_block`（line-clamp）。
     #[allow(clippy::too_many_arguments)]
-    fn layout_vertical_block(
+    fn layout_vertical_block_flow(
         &mut self,
         id: NodeId,
         origin_x: f64,
@@ -4607,11 +4651,12 @@ impl<'a> LayoutContext<'a> {
                 paint_start: line_paint_start,
                 line_left: origin_x,
                 line_width: max_width,
-                geom: geoms[line_idx],
                 edges,
                 line_items,
                 more_lines: !is_last_line,
                 last_child: children.last().copied(),
+                block_end: geoms[line_idx].bottom,
+                axis: overflow_layout::LineAxis::Horizontal(geoms[line_idx]),
             });
             for (elem_id, rect) in inline_elem_bounds {
                 if elem_id != container_id {
@@ -5578,7 +5623,7 @@ impl<'a> LayoutContext<'a> {
                 ))
             };
             let paint_start = self.display_items.len();
-            self.place_single_vertical_column(
+            let col_end = self.place_single_vertical_column(
                 col_items,
                 &container_style,
                 col_x,
@@ -5587,6 +5632,25 @@ impl<'a> LayoutContext<'a> {
                 left_half_leading,
                 &mut inline_elem_bounds,
             );
+            // text-overflow 与 -webkit-line-clamp 的截断：竖排的行内轴为 y，块轴结束侧
+            // 在 rl 为列的左缘、lr 为列的右缘。
+            let col_left = content_x + col_offset;
+            self.finish_line_overflow(overflow_layout::LineOverflow {
+                container_id,
+                style: &container_style,
+                paint_start,
+                line_left: content_y,
+                line_width: max_height,
+                edges: (col_y, col_end),
+                line_items: col_items,
+                more_lines: col_idx + 1 < col_count,
+                last_child: self.dom.node(container_id).children.last().copied(),
+                block_end: if is_lr { col_left + width } else { col_left },
+                axis: overflow_layout::LineAxis::Vertical {
+                    center_x: snap_layout_unit(col_x + left_half_leading)
+                        + snap_layout_unit(font_box_width) / 2.0,
+                },
+            });
             self.display_items
                 .record_vertical_column(paint_start, col_y);
         }
@@ -7777,6 +7841,8 @@ impl<'a> LayoutContext<'a> {
                 font_weight: u16,
                 color: [u8; 4],
                 glyphs: Vec<(PositionedGlyph, char)>,
+                /// 每个字形的 HarfBuzz cluster（`sub.text` 内的字节偏移），供行内截断按簇处理。
+                clusters: Vec<usize>,
             },
             Atomic(NodeId, usize),
             Break(NodeId, NodeId, Option<usize>),
@@ -7888,8 +7954,10 @@ impl<'a> LayoutContext<'a> {
                                 .zip(item_advs[start..end].iter().copied())
                                 .collect();
                             let mut painted = Vec::new();
+                            let mut painted_clusters = Vec::new();
                             let byte_end = sub.local_ranges[end - 1].1;
                             while let Some(g) = glyphs.next_if(|g| g.cluster_byte < byte_end) {
+                                painted_clusters.push(g.cluster_byte);
                                 let ch = sub
                                     .text
                                     .get(g.cluster_byte..)
@@ -7909,6 +7977,7 @@ impl<'a> LayoutContext<'a> {
                             if bidi_run.rtl {
                                 cluster_advances.reverse();
                                 painted.reverse();
+                                painted_clusters.reverse();
                             }
                             let paint_style = ctx.style(owner);
                             let mut edges = [0.0; 2];
@@ -7925,6 +7994,7 @@ impl<'a> LayoutContext<'a> {
                                     font_weight: style.font_weight,
                                     color: paint_style.glyph_color(),
                                     glyphs: painted,
+                                    clusters: painted_clusters,
                                 },
                                 cluster_advances,
                                 total_advance: item_advs[start..end].iter().sum(),
@@ -8129,6 +8199,7 @@ impl<'a> LayoutContext<'a> {
                 font_weight,
                 color,
                 glyphs,
+                clusters,
             } = piece.kind
             else {
                 continue;
@@ -8203,7 +8274,9 @@ impl<'a> LayoutContext<'a> {
                         && line_items[..li].iter().all(|it| it.shaped_text == " ")
                 });
             let mut glyph_spaces = expanded_spaces;
-            for (glyph, ch) in &glyphs {
+            // 行内截断以 HarfBuzz 簇为单位：记录每个字形的笔位、前进量与所属簇。
+            let mut unit_pens: Vec<(f64, f64, usize)> = Vec::with_capacity(glyphs.len());
+            for ((glyph, ch), &cluster) in glyphs.iter().zip(&clusters) {
                 let mut g = glyph.clone();
                 let space = *ch == ' ';
                 if indent && !space {
@@ -8217,7 +8290,9 @@ impl<'a> LayoutContext<'a> {
                 }
                 // Blink 输出片段内累计前进量时转为 float，再由画布平移到页面。
                 // 字形和附标偏移仍保留子像素精度，不能与 CSS 盒边一起取整。
-                g.x += piece_origin + f64::from((gx - piece_origin) as f32);
+                let pen = piece_origin + f64::from((gx - piece_origin) as f32);
+                unit_pens.push((pen, g.x_advance, cluster));
+                g.x += pen;
                 g.y = baseline_y - g.y;
                 gx += g.x_advance;
                 abs_glyphs.push(g);
@@ -8365,6 +8440,7 @@ impl<'a> LayoutContext<'a> {
                 .below
                 .enqueue(&mut self.display_items, paint_owner);
             if !abs_glyphs.is_empty() {
+                self.note_glyph_units(self.display_items.len(), &unit_pens);
                 self.display_items.push_linear(
                     paint_owner,
                     self.glyph_transform(self.style(owner), &font_family, IDENTITY),
@@ -8990,7 +9066,7 @@ impl<'a> LayoutContext<'a> {
         font_box_width: f64,
         half_leading: f64,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
-    ) {
+    ) -> f64 {
         let text_x = snap_layout_unit(col_x + half_leading);
         let box_w = snap_layout_unit(font_box_width);
         let mut cursor_y = origin_y;
@@ -9069,6 +9145,8 @@ impl<'a> LayoutContext<'a> {
                 InlinePayload::ListMarker { .. } => i += 1,
             }
         }
+        // 列内容在行内轴（y）上的结束位置，供 text-overflow 判断溢出。
+        cursor_y
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9192,6 +9270,7 @@ impl<'a> LayoutContext<'a> {
             .then(|| font.rustybuzz_face(style.font_weight))
             .flatten()
             .filter(|face| face.tables().vmtx.is_some() && face.tables().vorg.is_none());
+        let mut unit_pens: Vec<(f64, f64, usize)> = Vec::with_capacity(shaped.glyphs.len());
         for g in &shaped.glyphs {
             if let Some(offsets) = origins {
                 if previous != Some(g.cluster_byte) {
@@ -9233,9 +9312,11 @@ impl<'a> LayoutContext<'a> {
                 x_advance: g.x_advance,
                 y_advance: g.y_advance,
             });
+            unit_pens.push((gy, adv, g.cluster_byte));
             gy += adv;
         }
         if !abs_glyphs.is_empty() {
+            self.note_glyph_units(self.display_items.len(), &unit_pens);
             self.display_items.push_linear(
                 owner,
                 self.glyph_transform(
