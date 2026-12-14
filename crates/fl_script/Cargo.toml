@@ -19,5 +19,9 @@ html5ever.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+# 回归测试按位核对 QuickJS 的 Math.* 与纯 Rust libm（third_party/rquickjs-sys/PATCHES.md P10）。
+libm = "0.2.16"
+
 [lints]
 workspace = true

@@ -8,7 +8,7 @@
 - 构建：与上游相同，用 `cc` 编译 C 源码、使用 `src/bindings/` 下的预生成绑定，不需要 bindgen / libclang。补丁不改 `quickjs.h`、不改任何结构体布局，预生成绑定继续有效。
 - 补丁里的 C 注释用英文，并以 `fushi-layout patch (PATCHES.md Pn)` 开头，便于 `grep` 定位和整理成上游（quickjs-ng）补丁。
 
-升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
+升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8，`math_functions_use_deterministic_libm` 覆盖 P10；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
 
 ## P0 `build.rs`：源文件变化时重新构建
 
@@ -250,6 +250,24 @@
 **修复后实测**：本机 release（64 MiB 堆、墙钟 1.5 s 的 `for (;;)` 循环、每项 3 次，执行步预算不限）全部由引擎内中断返回，墙钟到期后的超时量：`errT64`（64 层大函数里循环抛错）27～45 ms、1e5 层原型链 `o.zz` / `in` / `instanceof` ≤ 9 ms（drop 后释放整条链 31～47 ms 才退出）、`eval` 顶层长循环 ≤ 5.5 ms、`Reflect.construct(Array, …)` ≤ 4.6 ms、`new RegExp('[\\p{L}]'×2e4, 'iu')` ≤ 3 ms、函数内长循环 / async / 生成器两种 ≤ 2 ms、`Reflect.construct(Boolean, …)` / `new Boolean(...a)` / 字符类 2 万字符 / `Uint8Array(4e7).sort()` ≤ 0.7 ms（`Float64Array(4e6).sort()` 一次 0.2 ms）；其余 drop 后 ≤ 3.4 ms 退出。复审端到端（墙钟 1 s、默认配置）`cases.txt` / `ctor.txt` / `more.txt` / `proto.txt` 39 项（不含复审自身 setup 报错的 `protoChain` / `protoIn`）全部由墙钟在引擎内中断（1000～1075 ms，修复前 16 项宿主丢弃，其中 3 项 drop 后 8 s 仍在跑），`taSortU8` 不再先耗尽预算；`protoSet1e5` / `protoLit1e5` 的建链脚本本身是平方级，现在在 setup 阶段就被墙钟中断（P6 超过 20 s 宿主丢弃）。复审的 `once.txt`（默认预算、20 s 墙钟）7 项结果与耗时和 P6 相同（`i16small4000` 31.5 ms、`u8small1e5` 259 ms，P7 分别 170 / 38 ms 耗尽预算）。
 
 **开销**（release，相对 P7，交错 7 轮取中位数）：`f(i++, 1)`、方法调用、`fib(25)`、`for` / `while` 1e6 次空循环、DOM 建节点 + `querySelectorAll`、`getElementById` + 类选择器、`map` / `filter`、全局正则 `match`、64 元素 `Int32Array` 排序、8 层原型链取属性、`instanceof`、短正则编译、抛错取 `stack`、生成器 `next()` 前后差在 −5%～+2.9%，属于噪声；`Int16Array(64)` 排序快 98%（P7 的 65536 个桶）、`Uint8Array(16)` 快 15%。单看间隔（P7 上只把间隔改成 1000 / 100，交错 9 轮）：同一组普通代码 −3.1%～+4.6% / −2.4%～+2.6%，同样在噪声内。
+
+## P9 `build.rs`：C 源码禁止浮点收缩（FMA 合成）
+
+**问题**：GCC 默认 `-ffp-contract=fast`、Clang 默认 `-ffp-contract=on`，在有 FMA 指令的目标（aarch64：macOS、Android）上会把同一表达式里的 `a * b + c` 合成一条 FMA，只舍入一次；x86-64 基线没有 FMA，按两次舍入计算。同一份 QuickJS 源码因此在不同平台上得到不同的末位结果，词典脚本算出的尺寸会让排版跨平台不一致。
+
+**修改**：`build.rs` 给非 MSVC 编译器加 `-ffp-contract=off`；MSVC 显式给 `/fp:precise`（该模式默认不收缩）。不改任何 C 源码。
+
+## P10 `quickjs/quickjs.c`、`src/det_math.rs`、`src/lib.rs`、`Cargo.toml`：超越函数不走平台 C 库
+
+**问题**：`Math.sin` / `Math.pow` / `**` 等直接调用平台 C 库（glibc / MSVC CRT / Apple libm），各家的末位结果不同（例如 jQuery 的 `swing` 缓动用 `Math.cos`），同一词典脚本在不同平台上写出的内联样式会差一个 ulp，进而改变排版。
+
+**修改**：
+
+- `quickjs.c`：在 `js_math_pow()` 前声明 `fl_det_*` 外部函数；`js_math_acos` … `js_math_cbrt` 共 19 个单参数包装、`js_math_atan2()`、`js_math_pow()`（`Math.pow` 与 `**` 运算符共用）和 `js_math_hypot()` 里的 `hypot` 改调对应的 `fl_det_*`。`sqrt`、`floor`、`ceil`、`trunc`、`fabs`、`fround`、`round` 由 IEEE 754 规定为精确结果，保持不变。
+- `src/det_math.rs`（`src/lib.rs` 里 `mod det_math;`）：用 `#[no_mangle] extern "C"` 导出这 22 个函数，实现直接转发纯 Rust 的 `libm` crate（musl libm 移植，只在 `sqrt` / `fma` / `rint` 这类精确运算上用硬件指令）。
+- `Cargo.toml`：增加依赖 `libm = "0.2.16"`（`no_std`，与本 crate 一致）。`Cargo.toml.orig` 是发布包原样，不改。
+
+**取舍**：musl 的算法与 glibc 在极少数输入上末位不同，Linux 上 `Math.*` 的结果因此可能比补丁前差一个 ulp；换来的是所有平台逐字节一致。回归测试 `fl_script` 的 `math_functions_use_deterministic_libm` 逐个函数核对与 `libm` crate 的结果按位相同。
 
 ## 未处理（上游已有，与本补丁无关）
 

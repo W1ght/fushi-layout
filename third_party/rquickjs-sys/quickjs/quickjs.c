@@ -13767,6 +13767,32 @@ static int js_is_array(JSContext *ctx, JSValueConst val)
     }
 }
 
+/* fushi-layout patch (PATCHES.md P10): transcendental functions come from Rust
+   (rquickjs-sys src/det_math.rs, pure-Rust `libm` crate) instead of the platform
+   C library, whose last-bit results differ between glibc, the MSVC CRT and Apple libm. */
+extern double fl_det_acos(double);
+extern double fl_det_asin(double);
+extern double fl_det_atan(double);
+extern double fl_det_atan2(double, double);
+extern double fl_det_cos(double);
+extern double fl_det_exp(double);
+extern double fl_det_log(double);
+extern double fl_det_sin(double);
+extern double fl_det_tan(double);
+extern double fl_det_cosh(double);
+extern double fl_det_sinh(double);
+extern double fl_det_tanh(double);
+extern double fl_det_acosh(double);
+extern double fl_det_asinh(double);
+extern double fl_det_atanh(double);
+extern double fl_det_expm1(double);
+extern double fl_det_log1p(double);
+extern double fl_det_log2(double);
+extern double fl_det_log10(double);
+extern double fl_det_cbrt(double);
+extern double fl_det_pow(double, double);
+extern double fl_det_hypot(double, double);
+
 static double js_math_pow(double a, double b)
 {
     double d;
@@ -13776,7 +13802,8 @@ static double js_math_pow(double a, double b)
         d = NAN;
     } else {
         JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-        d = pow(a, b);
+        /* fushi-layout patch (PATCHES.md P10): deterministic pow, also used by `**` */
+        d = fl_det_pow(a, b);
         JS_X87_FPCW_RESTORE(fpcw);
     }
     return d;
@@ -45307,7 +45334,7 @@ static JSValue js_math_hypot(JSContext *ctx, JSValueConst this_val,
             for (i = 1; i < argc; i++) {
                 if (JS_ToFloat64(ctx, &a, argv[i]))
                     return JS_EXCEPTION;
-                r = hypot(r, a);
+                r = fl_det_hypot(r, a); /* fushi-layout patch (PATCHES.md P10) */
             }
         }
     }
@@ -45641,27 +45668,27 @@ static double js_math_fabs(double d) { return fabs(d); }
 static double js_math_floor(double d) { return floor(d); }
 static double js_math_ceil(double d) { return ceil(d); }
 static double js_math_sqrt(double d) { return sqrt(d); }
-static double js_math_acos(double d) { return acos(d); }
-static double js_math_asin(double d) { return asin(d); }
-static double js_math_atan(double d) { return atan(d); }
-static double js_math_atan2(double a, double b) { return atan2(a, b); }
-static double js_math_cos(double d) { return cos(d); }
-static double js_math_exp(double d) { return exp(d); }
-static double js_math_log(double d) { return log(d); }
-static double js_math_sin(double d) { return sin(d); }
-static double js_math_tan(double d) { return tan(d); }
+static double js_math_acos(double d) { return fl_det_acos(d); }
+static double js_math_asin(double d) { return fl_det_asin(d); }
+static double js_math_atan(double d) { return fl_det_atan(d); }
+static double js_math_atan2(double a, double b) { return fl_det_atan2(a, b); }
+static double js_math_cos(double d) { return fl_det_cos(d); }
+static double js_math_exp(double d) { return fl_det_exp(d); }
+static double js_math_log(double d) { return fl_det_log(d); }
+static double js_math_sin(double d) { return fl_det_sin(d); }
+static double js_math_tan(double d) { return fl_det_tan(d); }
 static double js_math_trunc(double d) { return trunc(d); }
-static double js_math_cosh(double d) { return cosh(d); }
-static double js_math_sinh(double d) { return sinh(d); }
-static double js_math_tanh(double d) { return tanh(d); }
-static double js_math_acosh(double d) { return acosh(d); }
-static double js_math_asinh(double d) { return asinh(d); }
-static double js_math_atanh(double d) { return atanh(d); }
-static double js_math_expm1(double d) { return expm1(d); }
-static double js_math_log1p(double d) { return log1p(d); }
-static double js_math_log2(double d) { return log2(d); }
-static double js_math_log10(double d) { return log10(d); }
-static double js_math_cbrt(double d) { return cbrt(d); }
+static double js_math_cosh(double d) { return fl_det_cosh(d); }
+static double js_math_sinh(double d) { return fl_det_sinh(d); }
+static double js_math_tanh(double d) { return fl_det_tanh(d); }
+static double js_math_acosh(double d) { return fl_det_acosh(d); }
+static double js_math_asinh(double d) { return fl_det_asinh(d); }
+static double js_math_atanh(double d) { return fl_det_atanh(d); }
+static double js_math_expm1(double d) { return fl_det_expm1(d); }
+static double js_math_log1p(double d) { return fl_det_log1p(d); }
+static double js_math_log2(double d) { return fl_det_log2(d); }
+static double js_math_log10(double d) { return fl_det_log10(d); }
+static double js_math_cbrt(double d) { return fl_det_cbrt(d); }
 
 static const JSCFunctionListEntry js_math_funcs[] = {
     JS_CFUNC_MAGIC_DEF("min", 2, js_math_min_max, 0 ),

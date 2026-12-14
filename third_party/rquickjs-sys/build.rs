@@ -244,6 +244,18 @@ fn main() {
         bindgen_cflags,
     );
 
+    // fushi-layout patch (PATCHES.md P9): forbid floating-point contraction. GCC (default
+    // `-ffp-contract=fast`) and Clang (default `on`) fuse `a * b + c` into one FMA wherever the
+    // target has it (aarch64: macOS, Android), so the same C source rounds differently than on
+    // x86-64. MSVC `/fp:precise` does not contract by default; state it explicitly.
+    // Decided from the target, not `get_compiler()`: querying the compiler would cache the
+    // environment flags before the CFLAGS setup above.
+    if target_env == "msvc" {
+        builder.flag("/fp:precise");
+    } else {
+        builder.flag("-ffp-contract=off");
+    }
+
     for (name, value) in &defines {
         builder.define(name, *value);
     }

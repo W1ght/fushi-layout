@@ -2432,3 +2432,78 @@ fn p8_charged_paths_results_unchanged() {
         assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
     }
 }
+
+/// QuickJS 的超越函数与 `**` 不走平台 C 库，与纯 Rust `libm` 按位相同（PATCHES.md P10），
+/// 词典脚本算出的数值因此在各平台上逐字节一致。
+#[test]
+fn math_functions_use_deterministic_libm() {
+    let mut sess = body_session();
+    // NaN 的载荷不可观察（JS 会规范化），只比「是 NaN」。
+    let bits = |v: f64| {
+        if v.is_nan() {
+            return "nan".to_owned();
+        }
+        let b = v.to_bits();
+        format!("{:x}:{:x}", b >> 32, b & 0xffff_ffff)
+    };
+    sess.eval_script(
+        "var fl_dv = new DataView(new ArrayBuffer(8)); \
+         function fl_bits(v) { if (v !== v) return 'nan'; fl_dv.setFloat64(0, v); \
+           return fl_dv.getUint32(0).toString(16) + ':' + fl_dv.getUint32(4).toString(16); } ''",
+    )
+    .unwrap();
+    let inputs = ["0.3", "0.7", "1.7", "-2.3", "10.25", "123.456", "1e-7"];
+    type Unary = fn(f64) -> f64;
+    let unary: [(&str, Unary); 19] = [
+        ("acos", libm::acos),
+        ("asin", libm::asin),
+        ("atan", libm::atan),
+        ("cos", libm::cos),
+        ("exp", libm::exp),
+        ("log", libm::log),
+        ("sin", libm::sin),
+        ("tan", libm::tan),
+        ("cosh", libm::cosh),
+        ("sinh", libm::sinh),
+        ("tanh", libm::tanh),
+        ("acosh", libm::acosh),
+        ("asinh", libm::asinh),
+        ("atanh", libm::atanh),
+        ("expm1", libm::expm1),
+        ("log1p", libm::log1p),
+        ("log2", libm::log2),
+        ("log10", libm::log10),
+        ("cbrt", libm::cbrt),
+    ];
+    for (name, f) in unary {
+        for x in inputs {
+            let want = bits(f(x.parse().unwrap()));
+            let got = sess
+                .eval_script(&format!("fl_bits(Math.{name}({x}))"))
+                .unwrap();
+            assert_eq!(got, want, "Math.{name}({x})");
+        }
+    }
+    for (x, y) in [
+        ("1.7", "2.3"),
+        ("-2.3", "0.7"),
+        ("10.25", "-3"),
+        ("0.3", "123.456"),
+    ] {
+        let (a, b): (f64, f64) = (x.parse().unwrap(), y.parse().unwrap());
+        for (code, want) in [
+            (format!("fl_bits(Math.atan2({x}, {y}))"), libm::atan2(a, b)),
+            (format!("fl_bits(Math.hypot({x}, {y}))"), libm::hypot(a, b)),
+            (format!("fl_bits(Math.pow({x}, {y}))"), libm::pow(a, b)),
+            (format!("fl_bits(({x}) ** ({y}))"), libm::pow(a, b)),
+        ] {
+            assert_eq!(sess.eval_script(&code).unwrap(), bits(want), "{code}");
+        }
+    }
+    // `Math.pow(±1, ±Infinity)` 仍按 ECMAScript 返回 NaN，不是 C 的 1。
+    assert_eq!(
+        sess.eval_script("String(Math.pow(1, Infinity)) + (1 ** -Infinity)")
+            .unwrap(),
+        "NaNNaN"
+    );
+}

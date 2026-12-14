@@ -315,6 +315,7 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "icu_segmenter",
+ "libm",
  "miniz_oxide 0.8.9",
  "resvg",
  "rustybuzz",
@@ -333,6 +334,7 @@ name = "fl_script"
 version = "0.1.0"
 dependencies = [
  "html5ever",
+ "libm",
  "rquickjs",
  "serde",
  "serde_json",
@@ -958,6 +960,7 @@ name = "rquickjs-sys"
 version = "0.11.0"
 dependencies = [
  "cc",
+ "libm",
 ]
 
 [[package]]

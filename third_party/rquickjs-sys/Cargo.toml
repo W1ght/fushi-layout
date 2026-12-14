@@ -55,6 +55,10 @@ update-bindings = ["bindgen"]
 name = "rquickjs_sys"
 path = "src/lib.rs"
 
+# fushi-layout patch (PATCHES.md P10): pure-Rust math for deterministic Math.* / `**`.
+[dependencies.libm]
+version = "0.2.16"
+
 [build-dependencies.bindgen-rs]
 version = "0.72"
 optional = true
