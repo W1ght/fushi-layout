@@ -114,7 +114,9 @@ impl LayoutContext<'_> {
         let layered = style.position != crate::style::Position::Static
             || style.opacity < 1.
             || !style.color_filters.is_empty();
-        if decorated || spaced || layered {
+        // `CanBeHitTestTargetPseudoNodeStyle`：::before / ::after 总生成自己的盒片段。
+        let hit_test_pseudo = matches!(self.dom.tag_name(id), Some("::before" | "::after"));
+        if decorated || spaced || layered || hit_test_pseudo {
             return true;
         }
         // `InlineItemsBuilder`：子盒打开时按 `ShouldCreateBoxFragmentForChild` 取消父盒剔除；
@@ -152,8 +154,13 @@ impl LayoutContext<'_> {
                     if tag == Some("br") {
                         continue;
                     }
-                    if !matches!(cs.display, Display::Inline | Display::Ruby)
-                        || crate::images::is_replaced(tag)
+                    // `<rt>` 也是行内盒（Blink 的 ruby-text 在 `EnterInline` 里同样按
+                    // `ShouldCreateBoxFragmentForChild` 比较度量）：注音字号与 ruby 不同时
+                    // ruby 生成盒片段，相同时 ruby 被剔除。
+                    if !matches!(
+                        cs.display,
+                        Display::Inline | Display::Ruby | Display::RubyText
+                    ) || crate::images::is_replaced(tag)
                     {
                         return true;
                     }
@@ -294,28 +301,30 @@ impl LayoutContext<'_> {
         }
     }
 
-    /// 行内格式化上下文开始排版时清掉其文本节点上一轮的文本片段项。
+    /// 行内格式化上下文开始排版时清掉其文本节点上一轮的文本片段项（含 ruby 基文与注音）。
     pub(super) fn reset_text_items(&mut self, items: &[InlineItem]) {
-        for item in items {
-            if let InlinePayload::Text { text_node_id, .. } = item.payload {
-                self.text_items.remove(&text_node_id);
-            }
+        let mut nodes = BTreeSet::new();
+        super::collect_item_text_nodes(items, &mut nodes);
+        for node in nodes {
+            self.text_items.remove(&node);
         }
     }
 
     /// 各文本项所在字素簇当前的矩形数，供 [`Self::record_texts_since`] 找出本行新写入的矩形。
+    /// 顺序与 [`flat_text_items`] 一致。
     pub(super) fn cluster_rect_counts(&self, items: &[InlineItem]) -> Vec<usize> {
-        items
-            .iter()
-            .map(|item| match item.payload {
-                InlinePayload::Text {
+        let mut flat = Vec::new();
+        flat_text_items(items, &mut flat);
+        flat.iter()
+            .map(|item| match item.map(|it| &it.payload) {
+                Some(InlinePayload::Text {
                     text_node_id,
                     cluster_idx,
                     ..
-                } => self
+                }) => self
                     .text_clusters
-                    .get(&text_node_id)
-                    .and_then(|tc| tc.rects.get(cluster_idx))
+                    .get(text_node_id)
+                    .and_then(|tc| tc.rects.get(*cluster_idx))
                     .map_or(0, Vec::len),
                 _ => 0,
             })
@@ -323,21 +332,25 @@ impl LayoutContext<'_> {
     }
 
     /// 不经过 [`LineFragments`] 的排布路径（竖排列、含 Ruby 的横排行）：一行 / 一列里同一
-    /// 文本节点连续的项合成一个文本片段项，取本行新写入的那个矩形。
+    /// 文本节点连续的项合成一个文本片段项，取本行新写入的那个矩形。Ruby 柱的基文与注音
+    /// 各自是独立的文本片段项（Blink 在柱内另排基文行与注音行），按 DOM 顺序先基文后注音。
     pub(super) fn record_texts_since(&mut self, items: &[InlineItem], before: &[usize]) {
+        let mut flat = Vec::new();
+        flat_text_items(items, &mut flat);
         let mut current: Option<(NodeId, Vec<(usize, usize)>)> = None;
         let mut done: Vec<(NodeId, Vec<(usize, usize)>)> = Vec::new();
-        for (item, &count) in items.iter().zip(before) {
-            let InlinePayload::Text {
+        for (item, &count) in flat.iter().zip(before) {
+            let Some(InlinePayload::Text {
                 text_node_id,
                 cluster_idx,
                 ..
-            } = item.payload
+            }) = item.map(|it| &it.payload)
             else {
-                // 原子盒等非文本项隔断文本片段项。
+                // 原子盒、ruby 柱边界等非文本项隔断文本片段项。
                 done.extend(current.take());
                 continue;
             };
+            let (text_node_id, cluster_idx) = (*text_node_id, *cluster_idx);
             let now = self
                 .text_clusters
                 .get(&text_node_id)
@@ -403,8 +416,12 @@ impl LayoutContext<'_> {
                         continue;
                     }
                     let cs = self.style(child);
-                    let plain_inline = cs.display == Display::Inline
-                        && !crate::images::is_replaced(self.dom.tag_name(child))
+                    // ruby 与 `<rt>` 也是可剔除的行内盒：`CulledInlineTraversal` 遇到被剔除的
+                    // ruby 时继续深入，依 DOM 顺序列出基文项与注音（被剔除的 `<rt>` 再列其文本项）。
+                    let plain_inline = matches!(
+                        cs.display,
+                        Display::Inline | Display::Ruby | Display::RubyText
+                    ) && !crate::images::is_replaced(self.dom.tag_name(child))
                         && self.dom.tag_name(child) != Some("br");
                     if plain_inline && !self.creates_box_fragment(child) {
                         if !self.collect_culled_rects(child, out) {
@@ -424,6 +441,29 @@ impl LayoutContext<'_> {
         true
     }
 
+    /// SVG 内容元素不是 CSS 行内盒：Blink 的 `LayoutSVGModelObject::AbsoluteQuads`
+    /// 只给出一个包围盒 quad，`getClientRects()` 恒为一段。
+    fn in_svg_subtree(&self, id: NodeId) -> bool {
+        let mut cur = self.dom.node(id).parent;
+        while let Some(p) = cur {
+            if self.dom.tag_name(p) == Some("svg") {
+                return true;
+            }
+            cur = self.dom.node(p).parent;
+        }
+        false
+    }
+
+    /// 弹性 / 网格项目在样式表里仍记 `display: inline`，但按 CSS Display 3 §2.7 已块化，
+    /// 是块盒而不是行内盒，`getClientRects()` 只有一段边框盒。
+    fn is_flex_or_grid_item(&self, id: NodeId) -> bool {
+        self.dom.node(id).parent.is_some_and(|parent| {
+            self.styles.get(&parent).is_some_and(|ps| {
+                ps.grid.active || matches!(ps.display, Display::Flex | Display::InlineFlex)
+            })
+        })
+    }
+
     /// 排版、分栏、定位与变换全部结束后，被剔除的行内盒改用后代片段项作为逐段矩形。
     /// 文本片段项只存字素簇矩形下标，这里取到的是最终几何。
     pub(super) fn resolve_culled_inline_fragments(&mut self) {
@@ -431,14 +471,20 @@ impl LayoutContext<'_> {
             .styles
             .iter()
             .filter(|&(&id, style)| {
-                style.display == Display::Inline
+                // 被剔除的 ruby 自身的 `getClientRects()` 只取基文（各行的柱基文范围），
+                // 不列注音，沿用排版时的逐行片段；被剔除的 `<rt>` 与普通行内盒一样列后代片段项。
+                matches!(style.display, Display::Inline | Display::RubyText)
                     && self.box_rects.contains_key(&id)
                     && matches!(self.dom.node(id).kind, NodeKind::Element { .. })
                     && !crate::images::is_replaced(self.dom.tag_name(id))
                     && self.dom.tag_name(id) != Some("br")
             })
             .map(|(&id, _)| id)
-            .filter(|&id| !self.creates_box_fragment(id))
+            .filter(|&id| {
+                !self.in_svg_subtree(id)
+                    && !self.is_flex_or_grid_item(id)
+                    && !self.creates_box_fragment(id)
+            })
             .collect();
         for id in culled {
             let mut parts = Vec::new();
@@ -533,12 +579,32 @@ impl LayoutContext<'_> {
                         width: own.width,
                         ..block
                     };
+                    // 行内盒以块开头：起始标签仍落在块之前的一个空行里（Blink 在块前后总有
+                    // 一行），空行没有行高，盒片段是块起点处的零尺寸矩形。
+                    if parts.is_empty() {
+                        parts.push(Rect {
+                            width: 0.,
+                            height: 0.,
+                            ..rect
+                        });
+                    }
                     match parts.last_mut() {
                         Some(last) if previous_block => *last = union_rect(*last, rect),
                         _ => parts.push(rect),
                     }
                     previous_block = true;
                 }
+            }
+        }
+        // 以块结尾：结束标签落在块之后的空行里，同样是零尺寸片段。
+        if previous_block {
+            if let Some(&last) = parts.last() {
+                parts.push(Rect {
+                    x: own.x,
+                    y: last.y + last.height,
+                    width: 0.,
+                    height: 0.,
+                });
             }
         }
         parts
@@ -584,6 +650,28 @@ impl LayoutContext<'_> {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+/// 把行内项展开成文本片段项的扫描序列：ruby 柱展开为「基文项、隔断、注音项、隔断」，
+/// 纵中横单元与其他非文本项记为隔断（`None`）。
+fn flat_text_items<'a>(items: &'a [InlineItem], out: &mut Vec<Option<&'a InlineItem>>) {
+    for item in items {
+        match &item.payload {
+            InlinePayload::Text { .. } => out.push(Some(item)),
+            InlinePayload::RubyColumn {
+                base_items,
+                rt_items,
+                ..
+            } => {
+                out.push(None);
+                flat_text_items(base_items, out);
+                out.push(None);
+                flat_text_items(rt_items, out);
+                out.push(None);
+            }
+            _ => out.push(None),
         }
     }
 }

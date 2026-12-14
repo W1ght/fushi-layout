@@ -382,7 +382,7 @@ pub(crate) fn hint(raw: &str) -> Option<LengthOrAuto> {
     }
 }
 
-fn view_box(raw: &str) -> Option<[f64; 4]> {
+pub(crate) fn view_box(raw: &str) -> Option<[f64; 4]> {
     let mut vals = raw
         .split(|c: char| c == ',' || c.is_ascii_whitespace())
         .filter(|v| !v.is_empty())

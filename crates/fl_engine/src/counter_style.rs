@@ -590,10 +590,13 @@ fn with(mut r: CounterStyleRule, f: impl FnOnce(&mut CounterStyleRule)) -> Count
 
 const IDEOGRAPHIC_COMMA: &str = "\u{3001}";
 
-/// 中日韩复杂样式的公共描述符：range -9999..9999，fallback cjk-decimal。
+/// 中文与韩文复杂样式的公共描述符：fallback cjk-decimal，range 取 auto。
+/// 规范把范围定为 -9999..9999，但允许实现支持更大范围；Blink `ua_counter_style_map.cc`
+/// 不写 range（`CounterStyle::RangeContains` 对这些内部系统恒为真），
+/// `CJKIdeoGraphicAlgorithm` 按四位一组处理到第 4 组。日文两种是普通 additive，仍限 -9999..9999。
 fn cjk(name: &str, system: System, negative: &str, suffix: &str) -> CounterStyleRule {
     CounterStyleRule {
-        range: Some(vec![(-9999, 9999)]),
+        range: Some(Vec::new()),
         negative: Some((negative.into(), String::new())),
         suffix: Some(suffix.into()),
         fallback: Some("cjk-decimal".into()),
@@ -1717,11 +1720,11 @@ mod tests {
             "貳仟零貳拾陸"
         );
         assert_eq!(m.representation("cjk-ideographic", 15), "十五");
-        // range -9999..9999 之外回退 cjk-decimal。
-        assert_eq!(
-            m.representation("trad-chinese-informal", 10000),
-            "一〇〇〇〇"
-        );
+        // Blink 不限 range：10000 仍按四位一组生成（CfT 158 实测 cjk-ideographic 10000 为两字）。
+        assert_eq!(m.representation("trad-chinese-informal", 10000), "一萬");
+        assert_eq!(m.representation("simp-chinese-informal", -10000), "负一万");
+        // 日文两种是 additive，range -9999..9999 之外回退 cjk-decimal。
+        assert_eq!(m.representation("japanese-informal", 10000), "一〇〇〇〇");
         assert_eq!(m.marker_text("simp-chinese-informal", 2).1, "、");
     }
 
