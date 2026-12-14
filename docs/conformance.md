@@ -101,6 +101,7 @@ CI 实测（`.github/workflows/ci.yml`）：
 - 取舍：引擎自身与内置的 kurbo / svgtypes / usvg / resvg / tiny-skia 用的是 musl 系的纯 Rust `libm` crate，而参考端 Chrome 在 Linux 上走 Skia 与 glibc（以及 V8 的 LLVM libc），两边的超越函数末位可能不同。这类差异各平台一致，只影响与参考答案的比较：落到 L1 的几何（弧线、变换的包围盒）经 LayoutUnit 量化后通常吸收；不能吸收时按「按类修」把对应函数换成与参考端相同的实现（QuickJS 的 `Math` 已这样做），而不是放宽容差；
 - 输入换行由 `.gitattributes`（`* text=auto eol=lf`）在各平台统一为 LF，锁定字体按 SHA-256 校验；
 - `windows-skia` 只改变 Windows 原生绘制端（`--painter windows-skia`）的像素与帧，不改变 L1 转储、显示列表、默认（tiny-skia）帧与 PNG：CI 的 windows-x86_64-skia 一路以同一批输出参与比较。
+- 链接结果守卫（`crates/fl_engine/scripts/check_imports.mjs`）：每一路构建后解析引擎二进制的导入表（ELF / PE / Mach-O），不得从平台 C 库导入超越函数与 `fma`；Android 四个目标同样检查。windows-skia 构建链接的 Skia（skia-bindings 预编译的 C++ 静态库）自身调用 CRT 的数学函数，这些调用只在 `--painter windows-skia`（`RasterMode::Windows`，只由 `pipeline::render_parsed_frame_windows` 设置）下执行：引擎里所有 `skia_safe` 调用都在这一模式的分支或原生绘制端模块里，`determinism_dump.mjs` 不选这个绘制端。因此这一路给守卫加 `--native-lib <Skia 静态库>`：导入表里的禁用函数只有被这些静态库的目标文件作为未定义外部符号引用时才归属原生绘制端、单独列出；归属不到的照样判红。Rust 代码（含 `windows-skia` 特性下的代码）调用这些函数由 windows-painter job 带特性跑的 clippy `disallowed-methods` 挡住；这一路产物与其他七路逐字节相同，是原生路径不影响比较产物的实测依据。
 
 **升级 Chrome**：单独开 PR，在工作流里一起更新版本与对应 Linux x64 ZIP 的 SHA-256。用候选版本重新生成全部参考答案，跑完工作流中的两组 WPT 像素验证，并逐项复核 [wpt.toml](../conformance/corpus/wpt/wpt.toml) 里的 `reference_known_failure`。按下文的登记规则记录确认发生的变化，在 PR 里附旧版、新版和验证结果。
 

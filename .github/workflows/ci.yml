@@ -220,11 +220,22 @@ jobs:
           fi
       - run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
       # 链接结果层面的守卫：引擎二进制不得从平台 C 库导入超越函数与 fma（scripts/check_imports.mjs）。
+      # windows-skia 构建另给出 Skia 静态库：Skia 自身对 CRT 数学函数的引用归属原生绘制端（只在
+      # --painter windows-skia 下执行，比较的产物不经过它），其余禁用导入照样判红（check_imports.mjs 头注释）。
       - name: 引擎导入表不含平台数学函数
+        env:
+          SKIA: ${{ contains(matrix.features, 'windows-skia') }}
         run: |
+          set -euo pipefail
           engine="$BIN_DIR/fl-engine"
           [ -f "$engine.exe" ] && engine="$engine.exe"
-          node crates/fl_engine/scripts/check_imports.mjs "$engine"
+          native=()
+          if [ "$SKIA" = true ]; then
+            shopt -s nullglob
+            for lib in "$BIN_DIR"/build/skia-bindings-*/out/skia/*.lib; do native+=(--native-lib "$lib"); done
+            [ ${#native[@]} -gt 0 ] || { echo "找不到 skia-bindings 的静态库" >&2; exit 2; }
+          fi
+          node crates/fl_engine/scripts/check_imports.mjs "$engine" "${native[@]}"
       - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
         run: >-
           node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
