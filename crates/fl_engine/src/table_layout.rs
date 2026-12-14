@@ -18,7 +18,7 @@ use super::table_algo::{
 use super::table_borders::{
     physical_side, Collapsed, BLOCK_END, BLOCK_START, INLINE_END, INLINE_START,
 };
-use super::table_collapse::{cell_block as collapse_cell_block, row_offsets};
+use super::table_collapse::{cell_block as collapse_cell_block, row_offsets, GridOffsets};
 use super::table_grid::{GridCell, GridColumn, TableGrid};
 use super::table_rows::{
     distribute_excess, distribute_sections, sort_rowspans, RowSize, RowspanCell, SectionSize,
@@ -57,6 +57,16 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// `GenerateFragment` 放置行组与行时用的 border-spacing：网格没有列（`is_grid_empty`）时
+    /// 两个方向都为 0，否则同 [`Self::spacing`]。
+    pub fn generate_spacing(&self) -> [f64; 2] {
+        if self.grid.columns.is_empty() {
+            [0.; 2]
+        } else {
+            self.spacing
+        }
+    }
+
     /// 参与分配的（不可合并的）列数。
     pub fn live_columns(&self) -> usize {
         self.grid.mergeable.iter().filter(|m| !**m).count()
@@ -188,23 +198,15 @@ pub(super) struct RowPlan {
 }
 
 impl RowPlan {
-    /// 各行块起点（相对第一行块起点），末项为最后一行终点加一份间距。
-    pub fn offsets(&self, plan: &Plan, spacing: f64) -> Vec<f64> {
-        row_offsets(plan, &self.sizes, &self.collapsed, spacing)
+    /// 各行与行组的块起点（相对第一行块起点），见 [`row_offsets`]。
+    pub fn offsets(&self, plan: &Plan, spacing: f64) -> GridOffsets {
+        let section_sizes: Vec<f64> = self.sections.iter().map(|s| px(s.size)).collect();
+        row_offsets(plan, &self.sizes, &self.collapsed, &section_sizes, spacing)
     }
 
     /// 单元格跨越的块尺寸（跳过折叠行）。
     pub fn cell_block(&self, cell: &GridCell, spacing: f64) -> f64 {
         collapse_cell_block(&self.sizes, &self.collapsed, cell, spacing)
-    }
-
-    /// 行组（或行区间 `[start, end)`）的块尺寸：末行终点减首行起点；空区间为 0。
-    pub fn span_size(&self, offsets: &[f64], start: usize, end: usize) -> f64 {
-        if end <= start {
-            0.
-        } else {
-            offsets[end - 1] + self.sizes[end - 1] - offsets[start]
-        }
     }
 
     /// 单元格内容在块轴的偏移（CSS 2.2 §17.5.3）。
@@ -433,13 +435,13 @@ impl LayoutContext<'_> {
                 style.border_width[physical(l)] + style.padding[physical(l)]
             }),
         };
-        let [sx, sy] = style.table.spacing;
+        // `border-spacing` 的两个分量按逻辑方向取用，不随书写模式换成物理方向：Blink
+        // `ComputedStyle::TableBorderSpacing()` 返回 `LogicalSize(HorizontalBorderSpacing,
+        // VerticalBorderSpacing)`，第一个值恒为行内（列间）间距、第二个值恒为块轴（行间）间距。
         let spacing = if collapsed {
             [0.; 2]
-        } else if vertical {
-            [sy, sx]
         } else {
-            [sx, sy]
+            style.table.spacing
         };
         let (table_length, _, _) = Self::inline_sizes(&style, vertical);
         let fixed = style.table.fixed && table_length != LengthOrAuto::Auto;
@@ -817,26 +819,9 @@ impl LayoutContext<'_> {
         // layout_block 按单元格自身的边框放内容；平移盒的起点，使内容落在解决后的边框之内。
         let box_x = left + res[3] - cs.border_width[3] - cs.margin[3];
         let lift = res[0] - cs.border_width[0];
-        // 完整 quirks 模式下 content-box 单元格的指定高度按 border-box 处理（Blink
-        // table_layout_utils.cc 的 table-cell-height-box-sizing-quirk）。单元格自身排版也要用
-        // 同一尺寸，否则按 content-box 撑出的高度会盖过 cell_block_size 算出的行高。
-        let quirk_height = match cs.height {
-            LengthOrAuto::Px(v)
-                if self.mode.in_quirks() && cs.box_sizing != BoxSizing::BorderBox =>
-            {
-                let vp = cs.padding[0] + cs.padding[2] + cs.border_width[0] + cs.border_width[2];
-                Some((v - vp).max(0.))
-            }
-            _ => None,
-        };
-        let saved_height = quirk_height.and_then(|h| self.height_override.insert(cell.id, h));
+        // 单元格自身排版不看指定高度（layout_block 对单元格取内在块尺寸），指定高度只经
+        // `cell_block_size` 参与行高。
         let result = self.layout_block(cell.id, box_x, first_row + lift, w, true);
-        if quirk_height.is_some() {
-            match saved_height {
-                Some(h) => self.height_override.insert(cell.id, h),
-                None => self.height_override.remove(&cell.id),
-            };
-        }
         self.width_override.remove(&cell.id);
         let block_size =
             result.border_height - cs.border_width[0] - cs.border_width[2] + res[0] + res[2];
@@ -909,7 +894,7 @@ impl LayoutContext<'_> {
             }
         }
         let grid_top = y;
-        let [gx, gy] = plan.spacing;
+        let [gx, gy] = plan.generate_spacing();
         let first_row = grid_top
             + plan.content_edge(BLOCK_START)
             + if plan.grid.rows.is_empty() { 0. } else { gy };
@@ -958,7 +943,8 @@ impl LayoutContext<'_> {
         }
         rows.collapse_rows(&mut target, block_edges, gy);
         self.hide_collapsed(&plan, &rows, columns_collapsed);
-        let row_offsets = rows.offsets(&plan, gy);
+        let grid_offsets = rows.offsets(&plan, gy);
+        let row_offsets = &grid_offsets.rows;
 
         // 有折叠列时按折叠后的列位置重排单元格；行高沿用折叠前测得的值（Blink 先 ComputeRows，
         // 再以 shrink_collapsed 重算列位置并排版单元格）。
@@ -1026,28 +1012,29 @@ impl LayoutContext<'_> {
                 last = Some(row_y - top + b);
             }
         }
-        for group in &plan.grid.groups {
-            if group.start == group.end {
-                continue;
-            }
-            let start = first_row + row_offsets[group.start];
+        for (group, (start, size)) in table_sections(&plan)
+            .into_iter()
+            .zip(&grid_offsets.sections)
+            .filter_map(|((_, _, g, _), s)| g.map(|g| (g, *s)))
+        {
             self.box_rects.insert(
-                group.id,
+                group,
                 Rect {
                     x: row_x,
-                    y: start,
+                    y: first_row + start,
                     width: track,
-                    height: rows.span_size(&row_offsets, group.start, group.end),
+                    height: size,
                 },
             );
         }
         let first = first.or(first_cell_baseline);
         let last = last.or(first);
         // 网格块尺寸不小于表格指定的块尺寸（`EndTableBoxLayout` 的 minimal_table_grid_block_size）。
-        let grid_block = if plan.grid.rows.is_empty() {
+        let grid_block = if grid_offsets.sections.is_empty() {
             target.unwrap_or(0.)
         } else {
-            (row_offsets[rows.sizes.len()] + gy).max(target.unwrap_or(0.))
+            let base = if plan.grid.rows.is_empty() { 0. } else { gy };
+            (row_offsets[rows.sizes.len()] + base).max(target.unwrap_or(0.))
         };
         // 列与列组的矩形：行内取列位置，块轴取全部行组的并集。
         let (sections_start, sections_size) = if plan.grid.rows.is_empty() {
@@ -1055,12 +1042,23 @@ impl LayoutContext<'_> {
         } else {
             (first_row, row_offsets[rows.sizes.len()] - gy)
         };
-        self.place_table_columns(&plan, &offsets, (x, top), &|start, size| Rect {
-            x: physical_x(start, size),
-            y: sections_start,
-            width: size,
-            height: sections_size,
-        });
+        self.place_table_columns(
+            &plan,
+            &offsets,
+            (x, top),
+            &|start, size| Rect {
+                x: physical_x(start, size),
+                y: sections_start,
+                width: size,
+                height: sections_size,
+            },
+            &|r, group| Rect {
+                x: r.x,
+                y: group.map_or(top, |g| g.y),
+                width: 0.,
+                height: 0.,
+            },
+        );
         y = grid_top + plan.content_edge(BLOCK_START) + grid_block + plan.content_edge(BLOCK_END);
         for &c in &plan.grid.captions {
             if self.style(c).table.caption_bottom {

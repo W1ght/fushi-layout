@@ -14,7 +14,7 @@ use super::table_borders::{BLOCK_END, BLOCK_START, INLINE_END, INLINE_START};
 use super::table_grid::GridCell;
 use super::table_layout::{cell_block_size, has_content, table_sections, MeasuredCell, Plan};
 use super::{Direction, LayoutContext, NodeId, Rect, VerticalBlockResult};
-use crate::style::{BoxSizing, ComputedStyle, LengthOrAuto, WritingMode};
+use crate::style::{ComputedStyle, LengthOrAuto, WritingMode};
 
 /// 竖排单元格一次排版的结果。
 struct VerticalCell {
@@ -104,7 +104,7 @@ impl LayoutContext<'_> {
             placed_captions.push((c, block, size));
             block += size;
         }
-        let [_, gb] = plan.spacing;
+        let [gi, gb] = plan.generate_spacing();
         let first_row = block
             + plan.content_edge(BLOCK_START)
             + if plan.grid.rows.is_empty() { 0. } else { gb };
@@ -152,7 +152,8 @@ impl LayoutContext<'_> {
         }
         rows.collapse_rows(&mut target, block_edges, gb);
         self.hide_collapsed(&plan, &rows, columns_collapsed);
-        let row_offsets = rows.offsets(&plan, gb);
+        let grid_offsets = rows.offsets(&plan, gb);
+        let row_offsets = &grid_offsets.rows;
         // 有折叠列时按折叠后的列位置重排单元格，行高沿用折叠前测得的值。
         if columns_collapsed {
             for (m, entry) in measured.iter_mut().zip(laid.iter_mut()) {
@@ -168,10 +169,11 @@ impl LayoutContext<'_> {
                 *entry = (laid_cell.border_width, laid_cell.lift, y, laid_cell.painted);
             }
         }
-        let grid_block = if plan.grid.rows.is_empty() {
+        let grid_block = if grid_offsets.sections.is_empty() {
             target.unwrap_or(0.)
         } else {
-            (row_offsets[rows.sizes.len()] + gb).max(target.unwrap_or(0.))
+            let base = if plan.grid.rows.is_empty() { 0. } else { gb };
+            (row_offsets[rows.sizes.len()] + base).max(target.unwrap_or(0.))
         };
         let after_grid =
             block + plan.content_edge(BLOCK_START) + grid_block + plan.content_edge(BLOCK_END);
@@ -213,7 +215,6 @@ impl LayoutContext<'_> {
                 },
             );
         }
-        let [gi, _] = plan.spacing;
         // 同横排：行组与行按 `BorderScrollbarPadding` 放置。
         let track_start = plan.content_edge(INLINE_START) + gi;
         let track =
@@ -232,14 +233,14 @@ impl LayoutContext<'_> {
                 },
             );
         }
-        for group in &plan.grid.groups {
-            if group.start == group.end {
-                continue;
-            }
-            let start = first_row + row_offsets[group.start];
-            let size = rows.span_size(&row_offsets, group.start, group.end);
+        for (group, (start, size)) in table_sections(&plan)
+            .into_iter()
+            .zip(&grid_offsets.sections)
+            .filter_map(|((_, _, g, _), s)| g.map(|g| (g, *s)))
+        {
+            let start = first_row + start;
             self.box_rects.insert(
-                group.id,
+                group,
                 Rect {
                     x: physical_x(start, size),
                     y: row_y,
@@ -254,12 +255,25 @@ impl LayoutContext<'_> {
         } else {
             (first_row, row_offsets[rows.sizes.len()] - gb)
         };
-        self.place_table_columns(&plan, &offsets, (origin_x, box_y), &|start, size| Rect {
-            x: physical_x(sections_start, sections_size),
-            y: physical_y(start, size),
-            width: sections_size,
-            height: size,
-        });
+        // 表格片段的块起点：vertical-rl 在右缘，vertical-lr 在左缘。
+        let table_block_start = physical_x(0., 0.);
+        self.place_table_columns(
+            &plan,
+            &offsets,
+            (origin_x, box_y),
+            &|start, size| Rect {
+                x: physical_x(sections_start, sections_size),
+                y: physical_y(start, size),
+                width: sections_size,
+                height: size,
+            },
+            &|r, group| Rect {
+                x: group.map_or(table_block_start, |g| if lr { g.x } else { g.x + g.width }),
+                y: r.y,
+                width: 0.,
+                height: 0.,
+            },
+        );
         // 表格自身的首末基线：首个 / 最后一个有基线的行（相对表格边框盒块起点）。
         let row_baselines: Vec<f64> = rows
             .baselines
@@ -309,18 +323,7 @@ impl LayoutContext<'_> {
         let logical = plan.cell_border(cell, cs);
         let res = plan.to_physical(logical);
         let content = (w - cs.padding[0] - cs.padding[2] - res[0] - res[2]).max(0.);
-        // 完整 quirks 模式下 content-box 单元格的指定块尺寸（竖排时是 width）按 border-box 处理，
-        // 与 cell_block_size 一致（见 table_layout.rs 的 layout_table_cell）。
-        let quirk_width = match cs.width {
-            LengthOrAuto::Px(v)
-                if self.mode.in_quirks() && cs.box_sizing != BoxSizing::BorderBox =>
-            {
-                let hp = cs.padding[1] + cs.padding[3] + cs.border_width[1] + cs.border_width[3];
-                Some((v - hp).max(0.))
-            }
-            _ => None,
-        };
-        let saved_width = quirk_width.and_then(|v| self.width_override.insert(cell.id, v));
+        // 单元格自身排版不看指定块尺寸（竖排时是 width），见 table_layout.rs 的 layout_table_cell。
         let border_width = self
             .layout_vertical_block(
                 cell.id,
@@ -333,12 +336,6 @@ impl LayoutContext<'_> {
                 wm,
             )
             .border_width;
-        if quirk_width.is_some() {
-            match saved_width {
-                Some(v) => self.width_override.insert(cell.id, v),
-                None => self.width_override.remove(&cell.id),
-            };
-        }
         let block_size = border_width - cs.border_width[side_bs] - cs.border_width[side_be]
             + logical[BLOCK_START]
             + logical[BLOCK_END];

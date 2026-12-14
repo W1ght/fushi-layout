@@ -1,6 +1,7 @@
 //! HTML 表格元素的呈现提示（HTML §15.3.8 Tables，Blink `HTMLTableElement`、
 //! `HTMLTableCellElement`、`HTMLTablePartElement`、`HTMLTableColElement` 的
-//! `CollectStyleForPresentationAttribute` 与 `AdditionalCellStyle`）。
+//! `CollectStyleForPresentationAttribute` 与 `AdditionalCellStyle`），以及 `<img align>`
+//! （HTML §15.4.3，Blink `HTMLImageElement::CollectStyleForPresentationAttribute`）。
 //!
 //! 提示按作者来源、特异性为零、排在全部作者样式之前参与级联，所以任何作者声明都能覆盖。
 
@@ -184,6 +185,31 @@ pub(super) fn hints(dom: &DomTree, id: NodeId) -> Vec<(&'static str, String)> {
             push_align(&mut out, dom.attr(id, "align"));
             push_valign(&mut out, dom.attr(id, "valign"));
             push_background(&mut out, dom, id);
+        }
+        // Blink `HTMLImageElement::CollectStyleForPresentationAttribute` 的 align 分支
+        // （`HTMLElement::ApplyAlignmentAttributeToStyle`）：left / right 为浮动并顶端对齐，
+        // 其余取值映射到 vertical-align。middle / center 对应的 `-webkit-baseline-middle`
+        // 引擎尚未实现，不产出声明。
+        "img" => {
+            if let Some(align) = dom.attr(id, "align") {
+                let a = align.to_ascii_lowercase();
+                let (float, valign) = match a.as_str() {
+                    "absmiddle" | "abscenter" => (None, Some("middle")),
+                    "absbottom" => (None, Some("bottom")),
+                    "left" => (Some("left"), Some("top")),
+                    "right" => (Some("right"), Some("top")),
+                    "top" => (None, Some("top")),
+                    "bottom" => (None, Some("baseline")),
+                    "texttop" => (None, Some("text-top")),
+                    _ => (None, None),
+                };
+                if let Some(f) = float {
+                    out.push(("float", f.to_owned()));
+                }
+                if let Some(v) = valign {
+                    out.push(("vertical-align", v.to_owned()));
+                }
+            }
         }
         "col" | "colgroup" => {
             if let Some(w) = dom.attr(id, "width").and_then(dimension) {

@@ -96,39 +96,57 @@ impl RowPlan {
     }
 }
 
-/// 行的块起点（相对第一个行组的块起点），末项为最后一个行组终点加一份间距
-/// （`TableLayoutAlgorithm::GenerateFragment` 与 `TableSectionLayoutAlgorithm::Layout`）：
-/// 行组之间加间距，空行组不占间距；行组内第一个未折叠的行之后、未折叠的行之前加间距。
-/// 没有折叠行时与「每行之后加一份间距」相同。
+/// 行与行组在块轴的位置（`TableLayoutAlgorithm::GenerateFragment` 与
+/// `TableSectionLayoutAlgorithm::Layout`），都相对第一行的块起点（即网格内容起点加一份间距；
+/// 没有行时就是网格内容起点）。
+pub(super) struct GridOffsets {
+    /// 各行的块起点，末项为最后一个行组终点加一份间距。
+    pub rows: Vec<f64>,
+    /// 各行组（顺序同 [`table_sections`]）的（块起点, 块尺寸）。
+    pub sections: Vec<(f64, f64)>,
+}
+
+/// 行组之间加间距；行组内第一个未折叠的行之后、未折叠的行之前加间距。没有折叠行时与
+/// 「每行之后加一份间距」相同。
+///
+/// 没有行的行组（`HasDescendantsForTablePart` 为假）撤回它前面的间距，放在当前位置，
+/// 块尺寸取表格高度分到它的量（`section_sizes`，`CreateSectionConstraintSpace` 对无行的
+/// 行组给定固定块尺寸），之后的位置照样推进；最后一个行组之后仍加一份间距
+/// （`border_spacing_after_last_section`）。
 pub(super) fn row_offsets(
     plan: &Plan,
     sizes: &[f64],
     collapsed: &[bool],
+    section_sizes: &[f64],
     spacing: f64,
-) -> Vec<f64> {
-    let mut out = vec![0.; sizes.len() + 1];
+) -> GridOffsets {
+    let mut rows = vec![0.; sizes.len() + 1];
+    let mut sections = Vec::new();
+    // 按网格内容起点计；第一行的块起点前有一份间距。
+    let base = if sizes.is_empty() { 0. } else { spacing };
     let mut pos = 0.;
-    let mut entered = false;
-    for (start, count, _, _) in table_sections(plan) {
+    for (k, (start, count, _, _)) in table_sections(plan).into_iter().enumerate() {
         if count == 0 {
+            let size = section_sizes.get(k).copied().unwrap_or(0.);
+            sections.push((pos - base, size));
+            pos += size;
             continue;
         }
-        if entered {
-            pos += spacing;
-        }
-        entered = true;
+        pos += spacing;
+        let section_start = pos;
         let mut first_live = true;
         for r in start..start + count {
             if !first_live && !collapsed[r] {
                 pos += spacing;
             }
-            out[r] = pos;
+            rows[r] = pos - base;
             pos += sizes[r];
             first_live &= collapsed[r];
         }
+        sections.push((section_start - base, pos - section_start));
     }
-    out[sizes.len()] = pos + spacing;
-    out
+    rows[sizes.len()] = pos + spacing - base;
+    GridOffsets { rows, sections }
 }
 
 /// 单元格跨越的块尺寸（`ComputeCellBlockSize`）：起始行折叠时为 0，否则累计未折叠的行，

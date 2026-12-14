@@ -1348,11 +1348,13 @@ impl<'a> LayoutContext<'a> {
             crate::images::Intrinsic::of(self.dom, id)
         };
         let available = (containing - hp - style.margin[1] - style.margin[3]).max(0.);
-        let (w, h) = natural.resolve(width, height, available);
         let clamp_w = |v| self.clamp_content_width(v, style, containing, hp);
         // quirks：替换元素的 min / max-height 百分比按可用块尺寸解析（quirky_sizing.rs）。
         let min_max_h = self.replaced_min_max_percentage_base(id, cb_h);
         let clamp_h = |v| self.clamp_content_height(v, style, min_max_h, vp);
+        // 指定的尺寸先按自身 min / max 收紧，再经宽高比换算另一轴（Blink `ComputeReplacedSize`：
+        // 块尺寸确定时取 `ClampSizeToMinAndMax` 后的值求行内尺寸，反之亦然）。
+        let (w, h) = natural.resolve(width.map(clamp_w), height.map(clamp_h), available);
         if width.is_none() && height.is_none() && natural.ratio.is_some() && w > 0. && h > 0. {
             let min_scale = (clamp_w(0.) / w).max(clamp_h(0.) / h);
             let max_scale = (clamp_w(f64::INFINITY) / w).min(clamp_h(f64::INFINITY) / h);
@@ -1683,8 +1685,14 @@ impl<'a> LayoutContext<'a> {
             avail_x + eff_ml
         };
 
+        // 表格单元格自身的块布局不看 CSS 块尺寸属性（Blink `ComputeMinimumRowBlockSize`：
+        // 「Cell's block layout ignores CSS block size properties」；测量时约束空间的
+        // `is_initial_block_size_indefinite` 使 `ComputeBlockSizeForFragment` 直接取内在块尺寸）。
+        // 指定高度只经 `cell_block_size` 参与行高，内容按内在高度对齐。
+        let is_table_cell = style.is_in_flow_table_cell();
         let explicit_height = match self.height_override.get(&id).copied() {
             Some(ov) => Some(ov),
+            None if is_table_cell => None,
             None => self
                 .resolve_length_raw(style.height, self.containing_block_definite_height(id))
                 .map(|v| Self::to_content_size(v, vp, style.box_sizing)),
@@ -1810,7 +1818,11 @@ impl<'a> LayoutContext<'a> {
                 flow.margin_bottom,
             )
         });
-        let resolved_content_h = self.clamp_content_height(raw_content_h, &style, None, vp);
+        let resolved_content_h = if is_table_cell {
+            raw_content_h
+        } else {
+            self.clamp_content_height(raw_content_h, &style, None, vp)
+        };
 
         // 本盒块轴结束侧：边框隔断；显式或受限高度在流内内容之后留下的内容区余量、
         // 以及结束侧内边距，都并入留给后继兄弟的注解空白。内容溢出内容区时余量为负，
@@ -3332,18 +3344,40 @@ impl<'a> LayoutContext<'a> {
         } else {
             self.containing_block_definite_width(id)
         };
-        let min_w = self
-            .resolve_min_size_content(style.min_width, width_base, hp, style.box_sizing, None)
-            .unwrap_or(0.0);
-        let max_w = self
-            .resolve_max_size_content(style.max_width, width_base, hp, style.box_sizing, None)
-            .unwrap_or(f64::INFINITY);
+        // 竖排单元格的块尺寸（物理宽度）同横排：单元格自身的块布局不看 CSS 块尺寸属性
+        // （Blink `ComputeMinimumRowBlockSize`），指定宽度只经 `cell_block_size` 参与行高。
+        let is_table_cell = style.is_in_flow_table_cell();
+        let (min_w, max_w) = if is_table_cell {
+            (0.0, f64::INFINITY)
+        } else {
+            (
+                self.resolve_min_size_content(
+                    style.min_width,
+                    width_base,
+                    hp,
+                    style.box_sizing,
+                    None,
+                )
+                .unwrap_or(0.0),
+                self.resolve_max_size_content(
+                    style.max_width,
+                    width_base,
+                    hp,
+                    style.box_sizing,
+                    None,
+                )
+                .unwrap_or(f64::INFINITY),
+            )
+        };
         let constrain = |w: f64| w.min(max_w).max(min_w);
         let explicit_w = self
             .width_override
             .get(&id)
             .copied()
             .or_else(|| {
+                if is_table_cell {
+                    return None;
+                }
                 self.resolve_length_raw(style.width, width_base)
                     .map(|w| Self::to_content_size(w, hp, style.box_sizing))
             })
@@ -5202,49 +5236,16 @@ impl<'a> LayoutContext<'a> {
         let mut bottom_height: f64 = 0.;
         let mut used: BTreeSet<(NodeId, String)> = BTreeSet::new();
         for it in line_items {
-            let source = match &it.payload {
-                // Ruby 列的文字在 `<ruby>` 盒内，由下面的基文循环计入。
-                InlinePayload::Atomic { .. } | InlinePayload::RubyColumn { .. } => {
-                    StrutSource::Atomic
-                }
-                InlinePayload::ForcedBreak { .. } => StrutSource::Control,
-                _ => StrutSource::Text,
-            };
-            if let InlinePayload::Atomic { elem_id } = &it.payload {
-                // quirk 下空行内盒（只有外边距）的占位项是 `IsEmptyItem`，不参与行高。
-                if self.is_quirky_empty_inline(&struts, *elem_id) {
-                    continue;
-                }
-            }
-            if let InlinePayload::ListMarker { .. } = &it.payload {
-                self.unite_root_strut(&mut struts, container_id, container_style, &mut ext);
-            }
-            self.unite_item_struts(
+            if !self.unite_line_item_struts(
                 &mut struts,
-                it.owner_elem,
+                it,
                 container_id,
                 container_style,
-                source,
                 &mut ext,
-            );
+            ) {
+                continue;
+            }
             match &it.payload {
-                InlinePayload::RubyColumn {
-                    ruby_elem,
-                    base_items,
-                    ..
-                } => {
-                    // 基文中的大字号行内盒也参与本行高度。rt 使用独立的注音基线。
-                    for base in base_items {
-                        self.unite_item_struts(
-                            &mut struts,
-                            base.owner_elem,
-                            *ruby_elem,
-                            self.style(*ruby_elem),
-                            StrutSource::Text,
-                            &mut ext,
-                        );
-                    }
-                }
                 InlinePayload::Atomic { elem_id } => {
                     if let Some(a) = self.atomic_boxes.get(elem_id) {
                         if self.style(*elem_id).align_top {
@@ -5798,8 +5799,18 @@ impl<'a> LayoutContext<'a> {
                         (atomics.fold(0.0, f64::max), 0.0)
                     }
                 } else {
-                    let w = atomics.fold(strut_size, f64::max);
-                    (w / 2.0, w / 2.0)
+                    // central：原子盒按自身 over 侧伸展对齐中线（见 `vertical_atomic_over`）。
+                    items[line.range.clone()].iter().fold(
+                        (strut_size / 2.0, strut_size / 2.0),
+                        |(over, under), it| match it.payload {
+                            InlinePayload::Atomic { elem_id } => {
+                                let w = self.atomic_boxes[&elem_id].margin_width;
+                                let o = self.vertical_atomic_over(elem_id, w, writing_mode);
+                                (over.max(o), under.max(w - o))
+                            }
+                            _ => (over, under),
+                        },
+                    )
                 }
             })
             .collect();
@@ -5850,7 +5861,8 @@ impl<'a> LayoutContext<'a> {
                 total_w - extra
             };
             let col_x = if !alphabetic {
-                content_x + col_offset + (width - line_height) * 0.5
+                // 列的 over 侧（右缘）减去本列 over 伸展是 central 基线；行高盒以它为中线。
+                content_x + col_offset + width - column_extents[col_idx].0 - line_height * 0.5
             } else if crate::writing_modes::sideways_over_is_right(&container_style) {
                 // over 侧在右：基线 = 列左边 + strut under 伸展，行高盒贴列左边。
                 content_x + col_offset
@@ -8399,32 +8411,107 @@ impl<'a> LayoutContext<'a> {
         };
         let lang = self.dom.effective_lang(sub.owner_elem);
         let shape_vert = vertical && sub.upright;
-        crate::text::shape_context_run_within(
-            &sub.text,
-            font,
-            ShapeOptions {
-                font_size: style.font_size,
-                font_weight: style.font_weight,
-                rtl: !vertical && style.direction == Direction::Rtl,
-                vertical: shape_vert,
-                lang: lang.as_deref(),
-                letter_spacing: style.letter_spacing,
-                word_spacing: style.word_spacing,
-                han_kerning: (!vertical || sub.upright)
-                    && should_trim_adjacent(style.text_spacing_trim),
+        let script = if vertical {
+            None
+        } else {
+            self.script_context(first)
+        };
+        let shape = |text: &str,
+                     rtl: bool,
+                     prev_char: Option<char>,
+                     next_char: Option<char>,
+                     before: &str,
+                     after: &str,
+                     features: &[rustybuzz::Feature]| {
+            crate::text::shape_context_run_within(
+                text,
+                font,
+                ShapeOptions {
+                    font_size: style.font_size,
+                    font_weight: style.font_weight,
+                    rtl,
+                    vertical: shape_vert,
+                    lang: lang.as_deref(),
+                    letter_spacing: style.letter_spacing,
+                    word_spacing: style.word_spacing,
+                    han_kerning: (!vertical || sub.upright)
+                        && should_trim_adjacent(style.text_spacing_trim),
+                    prev_char,
+                    next_char,
+                    extra_features: features,
+                    font: crate::font_features::FontContext::new(style, self.fonts),
+                },
+                script,
+                before,
+                after,
+            )
+        };
+        let base_rtl = style.direction == Direction::Rtl;
+        if vertical {
+            return shape(
+                &sub.text,
+                false,
                 prev_char,
                 next_char,
-                extra_features: start_feature.as_slice(),
-                font: crate::font_features::FontContext::new(style, self.fonts),
-            },
-            if vertical {
-                None
+                context.0,
+                context.1,
+                start_feature.as_slice(),
+            );
+        }
+        // 横排按 UAX #9 解析出的方向逐段整形（Blink `InlineItemsBuilder` 在双向层级边界切分
+        // 文本项，每项按自身层级的方向整形，断行器累加各项宽度），与排布时的视觉段一致；
+        // 不能把 rtl 段落里的 LTR 文字整段按 RTL 整形。
+        let mut runs = crate::text::bidi_visual_runs(&sub.text, style.direction);
+        if runs.len() <= 1 {
+            let rtl = runs.first().map_or(base_rtl, |r| r.rtl);
+            return shape(
+                &sub.text,
+                rtl,
+                prev_char,
+                next_char,
+                context.0,
+                context.1,
+                start_feature.as_slice(),
+            );
+        }
+        runs.sort_by_key(|r| r.byte_start);
+        let mut out = crate::text::ShapedRun {
+            font_family: font.family.clone(),
+            total_advance: 0.0,
+            glyphs: Vec::new(),
+        };
+        for run in runs {
+            let (a, b) = (run.byte_start, run.byte_end);
+            let text = &sub.text[a..b];
+            let prev = if a == 0 {
+                prev_char
             } else {
-                self.script_context(first)
-            },
-            context.0,
-            context.1,
-        )
+                sub.text[..a].chars().next_back()
+            };
+            let next = if b == sub.text.len() {
+                next_char
+            } else {
+                sub.text[b..].chars().next()
+            };
+            let before = if a == 0 { context.0 } else { &sub.text[..a] };
+            let after = if b == sub.text.len() {
+                context.1
+            } else {
+                &sub.text[b..]
+            };
+            let features: &[rustybuzz::Feature] = if a == 0 {
+                start_feature.as_slice()
+            } else {
+                &[]
+            };
+            let mut part = shape(text, run.rtl, prev, next, before, after, features);
+            for g in &mut part.glyphs {
+                g.cluster_byte += a;
+            }
+            out.total_advance += part.total_advance;
+            out.glyphs.extend(part.glyphs);
+        }
+        out
     }
 
     /// 基文、注音与同行普通文本复用整形结果，布局与绘制使用同一批字形。
@@ -8805,7 +8892,8 @@ impl<'a> LayoutContext<'a> {
                 clusters: Vec<usize>,
             },
             Atomic(NodeId, usize),
-            Break(NodeId, NodeId, Option<usize>),
+            /// （`<br>` 元素, 所在盒, 文本簇下标, `line_items` 下标）。
+            Break(NodeId, NodeId, Option<usize>, usize),
             ListMarker,
         }
         struct PlacedVisualPiece {
@@ -9024,7 +9112,7 @@ impl<'a> LayoutContext<'a> {
                         flush_text(self, &mut text_group, &mut run_pieces);
                         run_pieces.push(PlacedVisualPiece {
                             edges: [line_items[li].edge_width(3), line_items[li].edge_width(1)],
-                            kind: PieceKind::Break(elem_id, line_items[li].owner_elem, cluster),
+                            kind: PieceKind::Break(elem_id, line_items[li].owner_elem, cluster, li),
                             cluster_advances: Vec::new(),
                             total_advance: 0.0,
                         });
@@ -9185,7 +9273,7 @@ impl<'a> LayoutContext<'a> {
                 PieceKind::Atomic(elem_id, _) => {
                     self.dom.node(*elem_id).parent.unwrap_or(container_id)
                 }
-                PieceKind::Break(_, owner, _) => *owner,
+                PieceKind::Break(_, owner, _, _) => *owner,
                 PieceKind::ListMarker => container_id,
             };
             line_frags.enter_slot(&self.inline_chain(slot_owner, container_id), starts_run);
@@ -9225,17 +9313,26 @@ impl<'a> LayoutContext<'a> {
                     cursor_x = piece_start_x + piece.total_advance + justify_after + piece.edges[1];
                     continue;
                 }
-                PieceKind::Break(br_id, owner, cluster) => {
-                    let m = self.resolve_font_metrics(self.style(owner));
+                PieceKind::Break(br_id, owner, cluster, li) => {
+                    let box_baseline =
+                        geom.baseline - self.inline_shift(owner, container_id, Some(geom));
+                    // quirk 下所在盒没有文字度量时，片段是盒基线上的空矩形（line_height_quirk.rs）。
+                    let (ascent, descent) = if self.control_without_text_metrics(
+                        line_items,
+                        li,
+                        container_id,
+                        container_style,
+                    ) {
+                        (0.0, 0.0)
+                    } else {
+                        let m = self.resolve_font_metrics(self.style(owner));
+                        (m.ascent, m.descent)
+                    };
                     let rect = Rect {
                         x: snap_layout_unit(piece_start_x),
-                        y: snap_layout_unit(
-                            geom.baseline
-                                - self.inline_shift(owner, container_id, Some(geom))
-                                - m.ascent,
-                        ),
+                        y: snap_layout_unit(box_baseline - ascent),
                         width: 0.0,
-                        height: snap_layout_unit(m.ascent + m.descent),
+                        height: snap_layout_unit(ascent + descent),
                     };
                     if let Some(idx) = cluster {
                         if let Some(tc) = self.text_clusters.get_mut(&br_id) {
@@ -10277,6 +10374,23 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 竖排 central 主基线下原子盒外边距盒在 over 侧（右侧）的伸展：行内表格取自身首行的
+    /// central 基线（Blink 行内表格以首个行组的首行基线参与行内对齐，书写模式相同时可用），
+    /// 其余原子盒合成外边距盒中线（伸展为宽度一半）。
+    fn vertical_atomic_over(&self, elem: NodeId, margin_width: f64, wm: WritingMode) -> f64 {
+        let s = self.style(elem);
+        if s.table.inline && s.table.role == crate::style::TableRole::Table {
+            if let Some(b) = self.vertical_first_baseline(elem, wm) {
+                return if wm == WritingMode::VerticalLr {
+                    margin_width - (s.margin[3] + b)
+                } else {
+                    s.margin[1] + b
+                };
+            }
+        }
+        margin_width / 2.0
+    }
+
     /// 排布 `vertical-rl` 中的单列（支持直立 CJK、侧转拉丁、纵中横 `tcy` 与竖排 `<ruby>`）。
     #[allow(clippy::too_many_arguments)]
     fn place_single_vertical_column(
@@ -10388,7 +10502,14 @@ impl<'a> LayoutContext<'a> {
                     // alphabetic 主基线：合成基线是外边距盒的 under 边（CSS Inline 3 §4.1），
                     // 侧转文字的 under 侧在 over 的对侧。
                     let desired_x = match alphabetic_baseline {
-                        None => col_x + line_height * 0.5 - a.margin_width * 0.5 + margin[3],
+                        None => {
+                            let over = self.vertical_atomic_over(
+                                *elem_id,
+                                a.margin_width,
+                                container_style.writing_mode,
+                            );
+                            col_x + line_height * 0.5 + over - a.margin_width + margin[3]
+                        }
                         Some(baseline) if over_is_right => baseline + margin[3],
                         Some(baseline) => baseline - a.margin_width + margin[3],
                     };

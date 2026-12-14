@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{InlineItem, LayoutContext, VExtent};
+use super::{InlineItem, InlinePayload, LayoutContext, VExtent};
 use crate::dom::NodeId;
 use crate::style::{ComputedStyle, Display};
 
@@ -122,6 +122,84 @@ impl LayoutContext<'_> {
             });
         }
         self.mark_has_metrics(struts, owner, container_id);
+    }
+
+    /// 行内一项向行盒提供的支柱（`line_extent` 逐项调用）。返回 false 表示该项是 quirk 下的
+    /// 空行内盒占位项（`IsEmptyItem`），不参与行高。
+    pub(super) fn unite_line_item_struts(
+        &self,
+        struts: &mut LineStruts<'_>,
+        it: &InlineItem,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
+        ext: &mut VExtent,
+    ) -> bool {
+        let source = match &it.payload {
+            // Ruby 列的文字在 `<ruby>` 盒内，由下面的基文循环计入。
+            InlinePayload::Atomic { .. } | InlinePayload::RubyColumn { .. } => StrutSource::Atomic,
+            InlinePayload::ForcedBreak { .. } => StrutSource::Control,
+            _ => StrutSource::Text,
+        };
+        if let InlinePayload::Atomic { elem_id } = &it.payload {
+            // quirk 下空行内盒（只有外边距）的占位项是 `IsEmptyItem`，不参与行高。
+            if self.is_quirky_empty_inline(struts, *elem_id) {
+                return false;
+            }
+        }
+        if let InlinePayload::ListMarker { .. } = &it.payload {
+            self.unite_root_strut(struts, container_id, container_style, ext);
+        }
+        self.unite_item_struts(
+            struts,
+            it.owner_elem,
+            container_id,
+            container_style,
+            source,
+            ext,
+        );
+        if let InlinePayload::RubyColumn {
+            ruby_elem,
+            base_items,
+            ..
+        } = &it.payload
+        {
+            // 基文中的大字号行内盒也参与本行高度。rt 使用独立的注音基线。
+            for base in base_items {
+                self.unite_item_struts(
+                    struts,
+                    base.owner_elem,
+                    *ruby_elem,
+                    self.style(*ruby_elem),
+                    StrutSource::Text,
+                    ext,
+                );
+            }
+        }
+        true
+    }
+
+    /// 行里第 `index` 项（`<br>` 等控制项）放置时，所在盒是否没有文字度量。
+    ///
+    /// Blink `LogicalLineBuilder::PlaceControlItem` 以所在盒的 `text_top` / `text_height` 作为
+    /// 控制项片段的块偏移与高度；quirk 下只有该盒尚无度量时才 `EnsureTextMetrics`，盒已有度量
+    /// （例如同一行先放了图片）而文字度量仍为空时两者都是 0（`ResetTextMetrics`），片段是
+    /// 位于盒基线上的空矩形。按 `line_extent` 的顺序重放到这一项为止。
+    pub(super) fn control_without_text_metrics(
+        &self,
+        line_items: &[InlineItem],
+        index: usize,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
+    ) -> bool {
+        if !self.mode.in_line_height_quirks() {
+            return false;
+        }
+        let mut struts = LineStruts::new(true, line_items);
+        let mut ext = self.initial_line_extent(&mut struts, container_id, container_style);
+        for it in &line_items[..=index] {
+            self.unite_line_item_struts(&mut struts, it, container_id, container_style, &mut ext);
+        }
+        !struts.seen.contains(&line_items[index].owner_elem)
     }
 
     /// 列表标记：Blink `PlaceListMarker` 对根行盒 `EnsureTextMetrics`。
