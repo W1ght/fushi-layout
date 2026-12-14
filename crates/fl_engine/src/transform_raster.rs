@@ -279,6 +279,17 @@ fn content_bounds(commands: &[Command]) -> Option<[f64; 4]> {
                     union(&mut acc, [g.x - pad, g.y - pad, g.x + pad, g.y + pad]);
                 }
             }
+            Command::GlyphStroke {
+                font_size,
+                width,
+                glyphs,
+                ..
+            } => {
+                let pad = font_size.abs() * 2. + width.abs() * 2.;
+                for g in glyphs {
+                    union(&mut acc, [g.x - pad, g.y - pad, g.x + pad, g.y + pad]);
+                }
+            }
             Command::PushTransform { matrix, .. } => {
                 // 嵌套分组的范围经它自己的矩阵映射回本层。
                 let end = group_end(commands, i).unwrap_or(commands.len() - 1);
@@ -403,6 +414,34 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
         Command::Image { resource, rect: r } => Command::Image {
             resource: *resource,
             rect: rect(r),
+        },
+        // 字形描边的笔宽在字形线性变换之前给出，随 linear 一起缩放（同绘制端）。
+        Command::GlyphStroke {
+            font,
+            font_size,
+            font_weight,
+            color,
+            width,
+            linear: [a, b, c, d],
+            glyphs,
+        } => Command::GlyphStroke {
+            font: *font,
+            font_size: *font_size,
+            font_weight: *font_weight,
+            color: *color,
+            width: *width,
+            linear: [a * sx, b * sy, c * sx, d * sy],
+            glyphs: glyphs
+                .iter()
+                .map(|g| {
+                    let mut g = g.clone();
+                    g.x = g.x * sx + tx;
+                    g.y = g.y * sy + ty;
+                    g.x_advance *= sx;
+                    g.y_advance *= sy;
+                    g
+                })
+                .collect(),
         },
         Command::GlyphRun {
             font,

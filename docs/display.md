@@ -30,6 +30,7 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 | `box` | 绘制背景、装饰线或四边边框。`widths` 为空时填充，非空时依次表示上、右、下、左。半径按左上、右上、右下、左下排列，每角为水平、垂直半径。 |
 | `glyph_run` | 使用给定 `font`、`font_size`、`font_weight` 和字形编号。每个字形原点是绝对坐标。将字体轮廓换算为 y 向下的 CSS 坐标，再按 `linear=[a,b,c,d]` 计算相对原点的 `(a*x+c*y,b*x+d*y)`。前进量仅供检查，不能二次累加。 |
 | `image` | 将 `resource` 对应图像绘制在内容矩形，按内嵌格式解析固有比例。 |
+| `glyph_stroke` | `-webkit-text-stroke`。字段与 `glyph_run` 相同，另有 `width`（CSS px 笔宽）。沿字形轮廓描边，轮廓两侧各占一半笔宽；尖角连接、斜接上限 4、平头端点；笔画与轮廓一起按 `linear` 变换。紧跟在同一组字形的 `glyph_run` 之后，先填充后描边。 |
 
 ## 投影图层与路径裁剪
 
@@ -81,15 +82,16 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 - 新增 `push_shadow`、`push_path`、`push_outside` 和 `push_effect` 四种入栈命令。它们和 `push` 共用同一个图层栈，都由 `pop` 结束。绘制端需要记录每层的种类，才能在出栈时选择合成方式。
 - `push_path` 有可选字段 `antialias`。缺省为 `true`，序列化时省略。边框的硬斜接会写 `false`，绘制端必须据此关闭蒙版抗锯齿。
 - 新增绘制命令 `stroke`。绘制端要按上文的起点、方向和相位构造路径，再套虚线效果描边。tiny-skia 端用 `StrokeDash`，Windows Skia 端用 `SkDashPathEffect`。
+- 新增绘制命令 `glyph_stroke`（`-webkit-text-stroke`），紧跟同一组字形的 `glyph_run`。笔宽在字形线性变换之前给出，与轮廓一起按 `linear` 及所在变换分组的矩阵变换。tiny-skia 端用 `Stroke`，Windows Skia 端用描边画笔绘制字形。
 - 新增变换分组 `push_transform`，同样由 `pop` 结束，但不建立透明图层，只改变分组内命令的坐标系，详见「变换」。
-- 原有命令的字段与语义没有变化。不含投影、路径裁剪、效果属性、变换和非实线边框的页面，除版本号外与 fl-display/1 帧逐字节相同。实线边框的命令不变。含点线、虚线、双线、groove、ridge 边框的页面会改用上述命令。
-- 旧版 `--display-list-out` 不输出投影、路径裁剪、圆角外裁剪、效果图层、描边和变换分组。
+- 原有命令的字段与语义没有变化。不含投影、路径裁剪、效果属性、变换、文字描边和非实线边框的页面，除版本号外与 fl-display/1 帧逐字节相同。实线边框的命令不变。含点线、虚线、双线、groove、ridge 边框的页面会改用上述命令。
+- 旧版 `--display-list-out` 不输出投影、路径裁剪、圆角外裁剪、效果图层、描边、字形描边和变换分组。
 
 ## 字形与生成资源
 
 字形原点已包含字距、字重选择、合成倾斜所依赖的基线以及字形偏移。合成斜体与纵中横的横向压缩进入每个字形的线性变换。显式禁用样式合成时保留原有字体轮廓。行尾断字使用测量时选中的字体和字符，只有实际断行时才生成可见字形。
 
-阴影和渐变复用图片资源表。Windows 原生端可直接处理受限的圆角线性渐变和装饰线图案，避免透明边缘经过两次预乘和舍入。其他渐变与模糊阴影在需要帧时才栅格化。先在设备坐标中计算位置与覆盖，再沿整数设备像素切片，以免接缝重置颜色停止点、抖动相位或阴影模糊。单资源和整帧预算仍单独检查。横排装饰以字形轮廓和装饰带的交点判断避让。Windows 原生端在一帧内复用波浪线蒙版，通用绘制端保留独立的静态图元。
+阴影和渐变复用图片资源表。Windows 原生端可直接处理受限的圆角线性渐变和装饰线图案，避免透明边缘经过两次预乘和舍入。其他渐变与模糊阴影在需要帧时才栅格化。先在设备坐标中计算位置与覆盖，再沿整数设备像素切片，以免接缝重置颜色停止点、抖动相位或阴影模糊。单资源和整帧预算仍单独检查。装饰线的位置、粗细取整、双线间距、波浪参数和虚线间隔按 Chromium 158 的 `TextDecorationInfo`、`DecorationGeometry` 计算：实线是 `box`，虚线、圆点和波浪线是内嵌 SVG 图片。装饰以字形轮廓和装饰带的交点判断避让。竖排文字的装饰线沿 y 方向延伸，同样输出为 `box` 或 SVG 图片，不需要新的操作。Windows 原生端在一帧内复用波浪线蒙版，通用绘制端保留独立的静态图元。
 
 横排文字在行内保留整形精度，按实际行框与基线分量完成定位。双向文字以视觉段确定起点和绘制顺序，注释和脱流元素不会打断连续文字的笔尖。层叠顺序按 CSS 2.2 附录 E 生成命令：上下文根的背景与边框 → 负层级 → 全部流内块级后代的背景（树序，跨层级）→ 非定位浮动（逐个原子绘制）→ 行内内容与行内块 → 0 层与 `z-index: auto` 定位盒 → 正层级，同一层级保持树序。建立层叠上下文的条件对照 Blink `ComputedStyle`：根元素、`fixed` / `sticky`、定位盒或弹性 / 网格项目的非 `auto` 层级、`opacity < 1`、`filter`、`backdrop-filter`、`clip-path`、遮罩、`mix-blend-mode`、`isolation: isolate`、`will-change` 中会建立上下文的属性、`transform` 与独立变换属性、`perspective`、`transform-style: preserve-3d`、`offset-path`、`contain: layout | paint | strict | content`、`content-visibility: auto | hidden`、尺寸容器、`view-transition-name`。后三组变换与包含条件对非原子行内盒无效。溢出裁剪本身不是层叠上下文：层级子项在所属上下文中排序，绘制时按包含块链重放祖先的溢出裁剪，包含块在裁剪盒之外的绝对、固定定位后代不受其裁剪。这些规则只改变命令顺序与 `push` 的嵌套，协议本身不变。
 

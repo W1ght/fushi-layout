@@ -691,6 +691,62 @@ fn composite_shadow(
     Ok(())
 }
 
+/// `-webkit-text-stroke`：Blink 以描边画笔绘制同一组字形（Skia 走字形路径），
+/// 笔宽为 CSS px 乘以 DPR，斜接上限 4，平头端点。
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph_stroke(
+    canvas: &Canvas,
+    dpr: f64,
+    face: &Typeface,
+    size: f64,
+    linear: Linear,
+    glyphs: &[PositionedGlyph],
+    color: [u8; 4],
+    width: f64,
+) -> Result<(), String> {
+    use skia_safe::paint;
+    if glyphs.is_empty() || color[3] == 0 || size == 0. || width <= 0. {
+        return Ok(());
+    }
+    let mut font = Font::new(face.clone(), (size * dpr) as f32);
+    font.set_subpixel(true)
+        .set_hinting(FontHinting::Normal)
+        .set_edging(Edging::AntiAlias);
+    let count = face.count_glyphs();
+    let mut ids = Vec::with_capacity(glyphs.len());
+    let mut positions = Vec::with_capacity(glyphs.len());
+    for glyph in glyphs {
+        if usize::from(glyph.glyph_id) >= count {
+            return Err("字形编号越界".into());
+        }
+        ids.push(glyph.glyph_id);
+        positions.push(Point::new((glyph.x * dpr) as f32, (glyph.y * dpr) as f32));
+    }
+    let mut brush = ink(color);
+    brush
+        .set_anti_alias(true)
+        .set_style(paint::Style::Stroke)
+        .set_stroke_width((width * dpr) as f32)
+        .set_stroke_miter(4.)
+        .set_stroke_cap(paint::Cap::Butt)
+        .set_stroke_join(paint::Join::Miter);
+    let save = canvas.save();
+    if linear != [1., 0., 0., 1.] {
+        // 与填充相同：字形原点已含变换，逆映射后由画布变换只作用于轮廓。
+        let [a, b, c, d] = linear.map(|k| k as f32);
+        let transform = Matrix::new_all(a, c, 0., b, d, 0., 0., 0., 1.);
+        let Some(inverse) = transform.invert() else {
+            canvas.restore_to_count(save);
+            return Ok(());
+        };
+        inverse.map_points_inplace(&mut positions);
+        canvas.concat(&transform);
+    }
+    canvas.draw_glyphs_at(&ids, positions.as_slice(), (0., 0.), &font, &brush);
+    canvas.restore_to_count(save);
+    Ok(())
+}
+
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
     render(frame, fonts, true)
 }
@@ -1188,6 +1244,27 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                     *color,
                     source,
                     *font_weight,
+                )?;
+            }
+            Command::GlyphStroke {
+                font,
+                font_size,
+                font_weight,
+                color,
+                width,
+                glyphs,
+                linear,
+            } => {
+                use std::collections::btree_map::Entry;
+                let face = match instances.entry((*font, *font_weight)) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let base = faces.get(*font).ok_or("字体索引越界")?;
+                        e.insert(weighted(base, frame.fonts[*font].face_index, *font_weight)?)
+                    }
+                };
+                draw_glyph_stroke(
+                    canvas, dpr, face, *font_size, *linear, glyphs, *color, *width,
                 )?;
             }
         }

@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/vertical-decoration">
+<title>Japanese vertical underline, overline, line-through and positions</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 20px; writing-mode: vertical-rl; height: 16em; }
+.u { text-decoration: underline #1d4e89; }
+.o { text-decoration: overline #9a3412; }
+.s { text-decoration: line-through 2px #374151; }
+.left { text-decoration: underline; text-underline-position: left; }
+.right { text-decoration: underline; text-underline-position: right; }
+.double { text-decoration: underline double #166534; }
+.wavy { text-decoration: underline wavy #b91c1c; }
+.dotted { text-decoration: overline dotted 2px #6b21a8; }
+.latin { text-decoration: underline 2px; text-decoration-skip-ink: auto; }
+.tcy { text-combine-upright: all; }
+.en { text-decoration: underline; }
+</style>
+</head>
+<body>
+<p>既定では<span class="u">下線が右側</span>に、<span class="o">上線は左側</span>に、<span class="s">取り消し線は中央</span>に引かれる。</p>
+<p><span class="left">左に置く下線</span>と<span class="right">右に置く下線</span>。</p>
+<p><span class="double">二重線</span>、<span class="wavy">波線の強調</span>、<span class="dotted">点線の上線</span>。</p>
+<p>横倒しの<span class="latin">gypsy jog</span>と、令和<span class="tcy u">12</span>年。</p>
+<p lang="en">An <span class="en">English vertical line</span> puts its underline on the left.</p>
+</body>
+</html>

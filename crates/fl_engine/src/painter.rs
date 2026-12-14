@@ -39,6 +39,27 @@ impl OutlineBuilder for Outline {
     }
 }
 
+/// `glyph_stroke` 的字形轮廓：描边走 tiny-skia 的描边器，路径用它自己的构造器。
+#[derive(Default)]
+struct StrokeOutline(tiny_skia::PathBuilder);
+impl OutlineBuilder for StrokeOutline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y)
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y)
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.0.quad_to(x1, y1, x, y)
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.0.cubic_to(x1, y1, x2, y2, x, y)
+    }
+    fn close(&mut self) {
+        self.0.close()
+    }
+}
+
 /// 纯色矩形：`SkCanvas::drawRect` → `skcpu::Draw::drawRect` → `SkScan::AntiFillRect`。
 /// 变换分组里矩阵不保持矩形时改按路径填充（见 [`layers::fill_rect_xf`]）。
 fn rect(surface: &mut Pixmap, dpr: f64, [x, y, w, h]: [f64; 4], color: [u8; 4], xf: Transform) {
@@ -818,6 +839,62 @@ pub(crate) fn render(
                         transform,
                         *color,
                     );
+                }
+            }
+            // 笔宽是标量，非等比缩放下不能改写坐标，与 `stroke` 一样总在原始命令上带矩阵绘制。
+            Command::GlyphStroke { .. } => {
+                let Command::GlyphStroke {
+                    font,
+                    font_size,
+                    font_weight,
+                    color,
+                    width,
+                    glyphs,
+                    linear,
+                } = raw
+                else {
+                    unreachable!("映射保持命令种类");
+                };
+                if color[3] == 0 || *width <= 0. || *font_size <= 0. {
+                    continue;
+                }
+                let face = faces
+                    .get(*font)
+                    .and_then(|f| f.rustybuzz_face(*font_weight))
+                    .ok_or("未注册的字体")?;
+                let upem = f64::from(face.units_per_em());
+                let scale = (*font_size * dpr / upem) as f32;
+                let mut brush = Paint::default();
+                brush.set_color_rgba8(color[0], color[1], color[2], color[3]);
+                brush.anti_alias = true;
+                // 笔宽在字体设计单位中给出，随字形变换一起映射到设备像素。
+                let stroke = tiny_skia::Stroke {
+                    width: (*width * upem / *font_size) as f32,
+                    miter_limit: 4.,
+                    line_cap: tiny_skia::LineCap::Butt,
+                    line_join: tiny_skia::LineJoin::Miter,
+                    dash: None,
+                };
+                let [a, b, c, d] = linear.map(|k| k as f32 * scale);
+                let device = space.device(dpr);
+                for glyph in glyphs {
+                    let gid = GlyphId(glyph.glyph_id);
+                    if gid.0 >= face.number_of_glyphs() {
+                        return Err("字形编号越界".into());
+                    }
+                    let mut outline = StrokeOutline::default();
+                    face.outline_glyph(gid, &mut outline);
+                    if let Some(path) = outline.0.finish() {
+                        let transform = device.pre_concat(Transform::from_row(
+                            a,
+                            b,
+                            -c,
+                            -d,
+                            (glyph.x * dpr) as f32,
+                            (glyph.y * dpr) as f32,
+                        ));
+                        surface.stroke_path(&path, &brush, &stroke, transform, None);
+                    }
                 }
             }
         }

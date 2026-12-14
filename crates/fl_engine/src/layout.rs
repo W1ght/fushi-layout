@@ -9,8 +9,16 @@
 //!   `text-align: start / end / left / right / center / justify`、`letter-spacing`、`word-spacing`；
 //! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/2`）。
 
+#[path = "decoration_geometry.rs"]
+pub(crate) mod decoration_geometry;
 #[path = "decoration_paint.rs"]
 pub(crate) mod decoration_paint;
+#[path = "decoration_scope.rs"]
+pub(crate) mod decoration_scope;
+#[path = "text_stroke.rs"]
+mod text_stroke;
+#[path = "vertical_decoration.rs"]
+mod vertical_decoration;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -3913,6 +3921,7 @@ impl<'a> LayoutContext<'a> {
                 color,
             );
         }
+        self.register_text_strokes(&mut runs);
         self.paint_node(root, canvas, &mut runs, &mut scene, None, false, false);
         runs.restore_visual_order(&mut scene);
         scene
@@ -7698,7 +7707,7 @@ impl<'a> LayoutContext<'a> {
         };
         if !items.iter().any(|it| {
             matches!(it.payload, InlinePayload::RubyColumn { .. })
-                || (it.is_plain_text() && self.style(it.owner_elem).text_emphasis.is_some())
+                || (it.is_plain_text() && self.style(it.owner_elem).emphasis_mark().is_some())
         }) {
             let end = if lines.is_empty() { 0.0 } else { end_blank };
             return (rows, end);
@@ -7797,11 +7806,12 @@ impl<'a> LayoutContext<'a> {
                 // 向外取整；同一行内多个标记取最大占用量，不累加、不扩大字素选择框。
                 if item.is_plain_text() {
                     let base = self.style(item.owner_elem);
-                    if base.text_emphasis.is_some()
-                        && !item
+                    if base.emphasis_mark().is_some()
+                        && item
                             .shaped_text
                             .chars()
-                            .all(|c| c.is_whitespace() || c.is_control())
+                            .next()
+                            .is_some_and(crate::style::emphasis_style::can_receive_emphasis)
                     {
                         let extent = (base.font_size / 2.).ceil();
                         let under = if vertical {
@@ -9218,51 +9228,75 @@ impl<'a> LayoutContext<'a> {
             paint_pen = (piece.edges[1] == 0.0).then_some((owner, paint_owner, piece_origin, gx));
 
             let mut decorations = decoration_paint::Lines::default();
-            // 装饰由发起元素决定，后代声明 none 不会取消祖先的线。
-            // 分别保留每层的颜色、粗细和原始基线，不能直接把样式并入最内层。
-            let mut node = owner;
-            while let Some(source) = self.styles.get(&node) {
-                if source.text_underline || source.text_overline || source.text_line_through {
-                    // 只过滤参与求交的字形，完整文字绘制与 DOM 几何不变。
-                    let skip = source.decoration.skip;
-                    let filtered;
-                    let ink_glyphs = if glyphs.iter().any(|(_, ch)| skip.excludes(*ch)) {
-                        filtered = abs_glyphs
-                            .iter()
-                            .zip(&glyphs)
-                            .filter(|(_, (_, ch))| !skip.excludes(*ch))
-                            .map(|(g, _)| g.clone())
-                            .collect::<Vec<_>>();
-                        filtered.as_slice()
-                    } else {
-                        &abs_glyphs
-                    };
-                    let run = decoration_paint::Run {
-                        ink: &self.ink,
-                        x: piece_start_x,
-                        width: cursor_x - piece.edges[1] - piece_start_x,
-                        glyphs: ink_glyphs,
-                        font: self.fonts.get(&font_family),
-                        size: font_size,
-                        weight: font_weight,
-                    };
-                    let baseline = snap_layout_unit(
-                        geom.baseline - self.inline_shift(node, container_id, Some(geom)),
-                    );
-                    run.decorate(
-                        source,
-                        self.resolve_font_metrics(source),
-                        baseline,
-                        &mut decorations,
-                    );
-                }
-                if node == container_id {
-                    break;
-                }
-                let Some(parent) = self.dom.node(node).parent else {
-                    break;
+            // 装饰由发起元素决定，后代声明 none 不会取消祖先的线；传播规则见 decoration_scope。
+            // 由外到内绘制。分别保留每层的颜色、粗细和装饰盒，不能直接把样式并入最内层。
+            let boxes =
+                decoration_scope::decorating_boxes(self.dom, self.styles, owner, container_id);
+            if !boxes.is_empty() {
+                // 避让墨迹取目标文字自己的 text-decoration-skip-ink（Blink 用 TargetStyle）。
+                // 只过滤参与求交的字形，完整文字绘制与 DOM 几何不变。
+                let target = self.style(owner);
+                let skip = target.decoration.skip;
+                let filtered;
+                let ink_glyphs = if glyphs.iter().any(|(_, ch)| skip.excludes(*ch)) {
+                    filtered = abs_glyphs
+                        .iter()
+                        .zip(&glyphs)
+                        .filter(|(_, (_, ch))| !skip.excludes(*ch))
+                        .map(|(g, _)| g.clone())
+                        .collect::<Vec<_>>();
+                    filtered.as_slice()
+                } else {
+                    &abs_glyphs
                 };
-                node = parent;
+                let run = decoration_paint::Run {
+                    ink: &self.ink,
+                    x: piece_start_x,
+                    width: cursor_x - piece.edges[1] - piece_start_x,
+                    glyphs: ink_glyphs,
+                    font: self.fonts.get(&font_family),
+                    size: font_size,
+                    weight: font_weight,
+                };
+                // 上划线与删除线相对文字片段的顶边，下划线相对装饰盒的顶边。
+                let target_top = baseline_y - self.resolve_font_metrics(target).ascent;
+                for decorating in boxes {
+                    let source = self.style(decorating.source);
+                    let frame = self.style(decorating.frame);
+                    let metrics = self.resolve_font_metrics(frame);
+                    let font = decoration_geometry::FontFrame::new(
+                        self.fonts.primary_font(&frame.font_family),
+                        frame.font_size,
+                        frame.font_weight,
+                        metrics,
+                    );
+                    let box_top = snap_layout_unit(
+                        geom.baseline
+                            - self.inline_shift(decorating.frame, container_id, Some(geom)),
+                    ) - metrics.ascent;
+                    let lines = decoration_geometry::compute_lines(
+                        &decoration_geometry::LineInput {
+                            decoration: source.decoration,
+                            placement_style: frame.decoration,
+                            font: &font,
+                            vertical: false,
+                            prefers_over: false,
+                            underline_shift: 0.,
+                        },
+                        source.text_underline,
+                        source.text_overline,
+                        source.text_line_through,
+                    );
+                    let color = source.decoration.color(source.color);
+                    for line in &lines {
+                        let origin = if line.kind == decoration_geometry::LineKind::Underline {
+                            box_top
+                        } else {
+                            target_top
+                        };
+                        run.decorate(line, origin, color, skip, &mut decorations);
+                    }
+                }
             }
             let paint_start = self.display_items.len();
             decorations
@@ -10241,6 +10275,10 @@ impl<'a> LayoutContext<'a> {
             .flatten()
             .filter(|face| face.tables().vmtx.is_some() && face.tables().vorg.is_none());
         let mut fragment = sub.item_indices[0];
+        // 当前片段的装饰线覆盖的行内范围；分散对齐会重设笔位置，取片段内全部笔位的包络。
+        let (mut pen_min, mut pen_max) = (start, start);
+        // 与 `abs_glyphs` 平行：各字形所在字素簇的首字符，供墨迹避让按 skip-ink 取舍。
+        let mut ink_chars: Vec<char> = Vec::with_capacity(shaped.glyphs.len());
         for g in &shaped.glyphs {
             if previous != Some(g.cluster_byte) {
                 let i = sub
@@ -10248,19 +10286,25 @@ impl<'a> LayoutContext<'a> {
                     .partition_point(|&(_, end)| end <= g.cluster_byte);
                 if let Some(&idx) = sub.item_indices.get(i) {
                     if items[idx].paint_owner() != items[fragment].paint_owner() {
-                        let glyphs = std::mem::take(&mut abs_glyphs);
                         self.emit_vertical_glyphs(
                             &items[fragment],
                             &shaped.font_family,
                             shape_vert,
                             baseline_x,
-                            glyphs,
+                            VerticalFragment {
+                                center_x,
+                                top: pen_min,
+                                bottom: pen_max,
+                                glyphs: std::mem::take(&mut abs_glyphs),
+                                chars: std::mem::take(&mut ink_chars),
+                            },
                         );
                         if origins.is_none() && items[idx].owner_elem != items[fragment].owner_elem
                         {
                             gy = ceil_layout_unit(gy);
                         }
                         fragment = idx;
+                        (pen_min, pen_max) = (gy, gy);
                     }
                     if let Some(offsets) = origins {
                         gy = offsets[idx];
@@ -10304,6 +10348,14 @@ impl<'a> LayoutContext<'a> {
                 x_advance: g.x_advance,
                 y_advance: g.y_advance,
             });
+            ink_chars.push(
+                sub.text
+                    .get(g.cluster_byte..)
+                    .and_then(|rest| rest.chars().next())
+                    .unwrap_or(' '),
+            );
+            pen_min = pen_min.min(gy).min(gy + adv);
+            pen_max = pen_max.max(gy).max(gy + adv);
             gy += adv;
         }
         self.emit_vertical_glyphs(
@@ -10311,25 +10363,50 @@ impl<'a> LayoutContext<'a> {
             &shaped.font_family,
             shape_vert,
             baseline_x,
-            abs_glyphs,
+            VerticalFragment {
+                center_x,
+                top: pen_min,
+                bottom: pen_max,
+                glyphs: abs_glyphs,
+                chars: ink_chars,
+            },
         );
     }
 
-    /// 竖排字形按实际文本节点归属绘制命令，颜色与变换取该节点所属元素的样式。
+    /// 竖排字形按实际文本节点归属绘制命令，颜色与变换取该节点所属元素的样式；
+    /// 装饰线（含墨迹避让）同样按该元素的装饰盒与字体逐片段求出，包在字形前后。
     fn emit_vertical_glyphs(
         &mut self,
         item: &InlineItem,
         family: &str,
         upright: bool,
         baseline_x: f64,
-        glyphs: Vec<PositionedGlyph>,
+        fragment: VerticalFragment,
     ) {
+        let VerticalFragment {
+            center_x,
+            top,
+            bottom,
+            glyphs,
+            chars,
+        } = fragment;
         if glyphs.is_empty() {
             return;
         }
         let style = self.style(item.owner_elem).clone();
-        self.display_items.push_linear(
-            item.paint_owner(),
+        let ink: Vec<(PositionedGlyph, char)> = glyphs.iter().cloned().zip(chars).collect();
+        let decorations = self.vertical_decorations(&vertical_decoration::VerticalSpan {
+            owner: item.owner_elem,
+            center_x,
+            top,
+            bottom,
+            glyphs: &ink,
+            sideways: !upright,
+            font_family: family,
+            size: style.font_size,
+            weight: style.font_weight,
+        });
+        let run = (
             self.glyph_transform(
                 &style,
                 family,
@@ -10348,6 +10425,7 @@ impl<'a> LayoutContext<'a> {
                 glyphs,
             },
         );
+        self.push_vertical_decorated(item.paint_owner(), decorations, Some(run));
     }
 
     /// 视口固定层不参与文档初始滚动。文字命令可以挂在文本或元素节点上。
@@ -10451,9 +10529,21 @@ impl<'a> LayoutContext<'a> {
             });
             ggx += g.x_advance;
         }
-        if !abs_glyphs.is_empty() {
-            self.display_items.push_linear(
-                *elem_id,
+        // 纵中横的装饰与着重号按竖排处理：线沿 1em 的组合盒延伸，
+        // 着重号只画一个，居中于组合盒（Blink `TextCombinePainter`）。
+        let decorations = self.vertical_decorations(&vertical_decoration::VerticalSpan {
+            owner: *elem_id,
+            center_x: text_x + box_w / 2.0,
+            top: y0,
+            bottom: y0 + em,
+            glyphs: &[],
+            sideways: false,
+            font_family: &font.family,
+            size: em,
+            weight: style.font_weight,
+        });
+        let run = (!abs_glyphs.is_empty()).then(|| {
+            (
                 self.glyph_transform(&style, &font.family, [scale_x, 0., 0., 1.]),
                 DisplayItem::GlyphRun {
                     font_family: font.family.clone(),
@@ -10463,7 +10553,14 @@ impl<'a> LayoutContext<'a> {
                     baseline_y,
                     glyphs: abs_glyphs,
                 },
-            );
+            )
+        });
+        self.push_vertical_decorated(*elem_id, decorations, run);
+        if let Some(first) = children
+            .iter()
+            .find(|c| matches!(c.payload, InlinePayload::Text { .. }))
+        {
+            self.paint_emphasis(first, tcy_rect, true);
         }
         for (ch, w) in children.iter().zip(comb.cluster_widths) {
             if let InlinePayload::Text {
@@ -10776,6 +10873,15 @@ fn neutral_clusters_preserve_script_and_leading_joiner() {
     // 行首 ZWJ 属于 Inherited，跳过后由其后的字母决定文字系统。
     assert!(crosses_script_boundary(&item("A "), &item("\u{200d}ب")));
     assert!(!crosses_script_boundary(&item("\u{200d}"), &item("ب")));
+}
+
+/// 竖排字形片段：同一绘制归属的字形、各字形的首字符与装饰覆盖的行内范围。
+struct VerticalFragment {
+    center_x: f64,
+    top: f64,
+    bottom: f64,
+    glyphs: Vec<PositionedGlyph>,
+    chars: Vec<char>,
 }
 
 struct StyledFontSubrun {

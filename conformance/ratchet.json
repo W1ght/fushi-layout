@@ -388,6 +388,10 @@
       "pass": 9,
       "total": 9
     },
+    "japanese/emphasis-styles": {
+      "pass": 0,
+      "total": 9
+    },
     "japanese/font-fallback": {
       "pass": 9,
       "total": 9
@@ -436,6 +440,10 @@
       "pass": 9,
       "total": 18
     },
+    "japanese/vertical-decoration": {
+      "pass": 0,
+      "total": 9
+    },
     "japanese/vertical-ruby": {
       "pass": 9,
       "total": 12
@@ -482,6 +490,14 @@
     },
     "latin/text-decoration": {
       "pass": 6,
+      "total": 6
+    },
+    "latin/text-decoration-geometry": {
+      "pass": 0,
+      "total": 6
+    },
+    "latin/text-stroke": {
+      "pass": 0,
       "total": 6
     },
     "latin/text-transform": {

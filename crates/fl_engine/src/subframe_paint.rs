@@ -24,6 +24,8 @@
 //! 滤镜函数中颜色矩阵不变，`blur()` 的两轴标准差在轴对齐仿射下按两轴缩放、否则同投影按面积
 //! 等效半径，`drop-shadow()` 同投影；`url(#id)` 的 SVG 滤镜换到本帧的图片表，用户空间原点经
 //! 仿射映射——滤镜图本身按 DPR 栅格化，不随子帧缩放、旋转变形，只在平移下精确。
+//! 字形描边（`glyph_stroke`）与 `glyph_run` 同样映射原点并复合线性变换；笔宽在字形线性变换之前
+//! 给出，随线性变换一起缩放，任意仿射下精确。
 //!
 //! 子帧里的图片在镜像或非轴对齐仿射下无法表达：图片命令只有轴对齐矩形，矢量表面里的嵌套
 //! `<image>` 又不解析（`images.rs` 关闭了 usvg 的 href 解析），这类图片不绘制。
@@ -70,6 +72,53 @@ fn axis_aligned(m: &Affine) -> bool {
 
 fn point(m: &Affine, x: f64, y: f64) -> [f64; 2] {
     [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
+}
+
+/// 字形原点经复合仿射映射，线性变换与仿射的线性部分复合（轴对齐时逐轴缩放）。
+fn map_glyphs(
+    m: &Affine,
+    linear: Linear,
+    glyphs: &[PositionedGlyph],
+) -> (Linear, Vec<PositionedGlyph>) {
+    let [ma, mb, mc, md, me, mf] = *m;
+    let [a, b, c, d] = linear;
+    if axis_aligned(m) {
+        (
+            [a * ma, b * md, c * ma, d * md],
+            glyphs
+                .iter()
+                .map(|g| PositionedGlyph {
+                    glyph_id: g.glyph_id,
+                    x: me + g.x * ma,
+                    y: mf + g.y * md,
+                    x_advance: g.x_advance * ma,
+                    y_advance: g.y_advance * md,
+                })
+                .collect(),
+        )
+    } else {
+        (
+            [
+                ma * a + mc * b,
+                mb * a + md * b,
+                ma * c + mc * d,
+                mb * c + md * d,
+            ],
+            glyphs
+                .iter()
+                .map(|g| {
+                    let [x, y] = point(m, g.x, g.y);
+                    PositionedGlyph {
+                        glyph_id: g.glyph_id,
+                        x,
+                        y,
+                        x_advance: ma * g.x_advance + mc * g.y_advance,
+                        y_advance: mb * g.x_advance + md * g.y_advance,
+                    }
+                })
+                .collect(),
+        )
+    }
 }
 
 /// 镜像时交换四角（依次为左上、右上、右下、左下）：水平镜像左右互换，垂直镜像上下互换。
@@ -433,7 +482,7 @@ impl Scene {
             clip: Some(clip),
         });
         let axis = axis_aligned(&m);
-        let [ma, mb, mc, md, me, mf] = m;
+        let [ma, mb, mc, md, ..] = m;
         let mut run = VectorRun::default();
         for command in &child.frame.commands {
             match command {
@@ -587,49 +636,37 @@ impl Scene {
                     let Some(&font) = fonts.get(*font) else {
                         continue;
                     };
-                    let [a, b, c, d] = *linear;
-                    let (linear, glyphs): (Linear, Vec<PositionedGlyph>) = if axis {
-                        (
-                            [a * ma, b * md, c * ma, d * md],
-                            glyphs
-                                .iter()
-                                .map(|g| PositionedGlyph {
-                                    glyph_id: g.glyph_id,
-                                    x: me + g.x * ma,
-                                    y: mf + g.y * md,
-                                    x_advance: g.x_advance * ma,
-                                    y_advance: g.y_advance * md,
-                                })
-                                .collect(),
-                        )
-                    } else {
-                        (
-                            [
-                                ma * a + mc * b,
-                                mb * a + md * b,
-                                ma * c + mc * d,
-                                mb * c + md * d,
-                            ],
-                            glyphs
-                                .iter()
-                                .map(|g| {
-                                    let [x, y] = point(&m, g.x, g.y);
-                                    PositionedGlyph {
-                                        glyph_id: g.glyph_id,
-                                        x,
-                                        y,
-                                        x_advance: ma * g.x_advance + mc * g.y_advance,
-                                        y_advance: mb * g.x_advance + md * g.y_advance,
-                                    }
-                                })
-                                .collect(),
-                        )
-                    };
+                    let (linear, glyphs) = map_glyphs(&m, *linear, glyphs);
                     self.commands.push(Command::GlyphRun {
                         font,
                         font_size: *font_size,
                         font_weight: *font_weight,
                         color: *color,
+                        linear,
+                        glyphs,
+                    });
+                }
+                // 笔宽在字形线性变换之前给出，随复合后的 linear 一起变换，原样保留。
+                Command::GlyphStroke {
+                    font,
+                    font_size,
+                    font_weight,
+                    color,
+                    width,
+                    linear,
+                    glyphs,
+                } => {
+                    run.flush(self, &m);
+                    let Some(&font) = fonts.get(*font) else {
+                        continue;
+                    };
+                    let (linear, glyphs) = map_glyphs(&m, *linear, glyphs);
+                    self.commands.push(Command::GlyphStroke {
+                        font,
+                        font_size: *font_size,
+                        font_weight: *font_weight,
+                        color: *color,
+                        width: *width,
                         linear,
                         glyphs,
                     });
