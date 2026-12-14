@@ -48,10 +48,4 @@ all = { level = "warn", priority = -1 }
 # - kurbo / svgtypes / usvg / resvg / tiny-skia / tiny-skia-path：超越函数改走纯 Rust 的 libm、
 #   tiny-skia 只保留标量实现（跨平台确定性，见 docs/conformance.md「跨平台确定性」）。
 [patch.crates-io]
-kurbo = { path = "third_party/kurbo" }
-resvg = { path = "third_party/resvg" }
 rquickjs-sys = { path = "third_party/rquickjs-sys" }
-svgtypes = { path = "third_party/svgtypes" }
-tiny-skia = { path = "third_party/tiny-skia" }
-tiny-skia-path = { path = "third_party/tiny-skia-path" }
-usvg = { path = "third_party/usvg" }
