@@ -1,6 +1,6 @@
 // fontlock.mjs 的单元测试：node --test conformance/hosts/reader/fontlock.test.mjs
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +9,8 @@ import {
   embeddedFamilies,
   lockCss,
   lockHtml,
+  lockedFontFaces,
+  supplementalFamilies,
   lockStack,
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
@@ -58,18 +60,51 @@ test('HTML：改 <style> 与 style 属性，锁定 @font-face 追加进 fushi-re
   assert.match(out, /<p style="font-family: 'FL Noto Sans JP', 'FL Noto Serif'">/);
 });
 
-test('引擎可加载性：远程 / 缺文件 / 非 TrueType 判问题，只有 local() 的跳过', () => {
+test('引擎可加载性：远程 / 缺文件 / 非 字体容器判问题，WOFF2 保留，只有 local() 的跳过', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fl-lock-'));
   writeFileSync(join(dir, 'a.ttf'), Buffer.from([0, 1, 0, 0, 0, 0]));
   writeFileSync(join(dir, 'b.woff2'), Buffer.from('wOF2xxxx'));
+  writeFileSync(join(dir, 'bad.ttf'), Buffer.from('????'));
   const css = [
     '@font-face{font-family:A;src:url(a.ttf)}',
     '@font-face{font-family:B;src:url(b.woff2) format("woff2")}',
+    '@font-face{font-family:Invalid;src:url(bad.ttf)}',
     '@font-face{font-family:C;src:url("https://fushi.local/x.woff2")}',
     '@font-face{font-family:D;src:url(missing.otf)}',
     '@font-face{font-family:E;src:local("Noto Serif CJK JP")}',
   ].join('\n');
   const r = stripEngineUnloadableFontFaces(css, dir);
   assert.deepEqual(r.problems, { format: 1, remote: 1, missing: 1 });
-  assert.equal(r.css, '@font-face{font-family:A;src:url(a.ttf)}\n\n\n\n@font-face{font-family:E;src:local("Noto Serif CJK JP")}');
+  assert.equal(r.css, '@font-face{font-family:A;src:url(a.ttf)}\n@font-face{font-family:B;src:url(b.woff2) format("woff2")}\n\n\n\n@font-face{font-family:E;src:local("Noto Serif CJK JP")}');
+});
+
+test('诊断不应删除首项失败但后备字体存在的规则', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-face-'));
+  try {
+    writeFileSync(join(dir, 'local face.woff2'), Buffer.from('wOF2xxxx'));
+    const css = '@font-face{font-family:Book;src:url(https://example.invalid/face),url("local%20face.woff2?rev=1")}';
+    assert.deepEqual(stripEngineUnloadableFontFaces(css, dir), { css, problems: {} });
+    const data = '@font-face{font-family:Inline;src:url(data:font/woff2;base64,d09GMg==)}';
+    assert.deepEqual(stripEngineUnloadableFontFaces(data, dir), { css: data, problems: {} });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('引用公共锁定字体，保留扩展 B–F/I 的码位限定，路径相对当前文档', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-stack-'));
+  try {
+    const fonts = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
+    for (const f of fonts) writeFileSync(join(dir, f.file), 'test');
+    const book = join(dir, 'book');
+    const css = lockedFontFaces(dir, book, join(book, 'EPUB'));
+    assert.match(css, /url\("\.\.\/__fl_fonts\/NotoSerif\.ttf"\)/);
+    assert.doesNotMatch(css, /url\("files\/|FL Ahem/);
+    assert.match(css, /unicode-range:\s*U\+20000-2A6DF, U\+2A700-2B73F, U\+2B740-2B81E, U\+2B820-2CEAD, U\+2CEB0-2EBE0, U\+2EBF0-2EE5D;/);
+    for (const family of supplementalFamilies) assert.ok(css.includes('"' + family + '"'));
+    assert.equal(lockStack('th-TH')[0], 'FL Noto Sans Thai');
+    assert.equal(lockStack('ar')[0], 'FL Noto Naskh Arabic');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

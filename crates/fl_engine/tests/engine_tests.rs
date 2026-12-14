@@ -1,9 +1,15 @@
 use std::path::{Path, PathBuf};
 
 use fl_conformance::diff;
+use fl_engine::css_math::{eval_length_px, LengthContext};
+use fl_engine::data_url::{
+    is_data_url, is_remote_or_unsupported_scheme, parse_data_url, percent_decode_str,
+};
+use fl_engine::display_list::DisplayItem;
 use fl_engine::dom::{DomTree, NodeKind};
 use fl_engine::fonts::FontMetrics;
 use fl_engine::hyphenation::HyphenationRegistry;
+use fl_engine::pipeline;
 use fl_engine::ruby::{
     compute_ruby_overhang, distribute_ruby_space_around, horizontal_rt_vertical_span,
     vertical_rl_rt_horizontal_span,
@@ -15,7 +21,7 @@ use fl_engine::text::{
     segment_graphemes,
 };
 use fl_engine::vertical_orientation::{vertical_orientation, VerticalOrientation};
-use fl_engine::{render_file, render_html, RenderOptions};
+use fl_engine::{render_html, RenderOptions};
 use fl_tree::{BoxNode, LayoutDump};
 
 #[test]
@@ -74,66 +80,6 @@ fn empty_lang_blocks_inherited_text_transform_locale() {
             apply_text_transform("I", TextTransform::Lowercase, lang.as_deref()),
             expected,
             "元素 #{id} 的小写结果"
-        );
-    }
-}
-
-#[test]
-fn turkic_case_mapping_respects_dot_context() {
-    for lang in ["tr", "tr-TR", "az", "az-Latn"] {
-        let lower = |text| apply_text_transform(text, TextTransform::Lowercase, Some(lang));
-        assert_eq!(lower("I\u{307}"), "i");
-        assert_eq!(lower("İI"), "iı");
-        // 下加点（CCC 220）可跨过，上加锐音（230）和新基字符（0）会阻断。
-        assert_eq!(lower("I\u{323}\u{307}"), "i\u{323}");
-        assert_eq!(lower("I\u{301}\u{307}"), "ı\u{301}\u{307}");
-        assert_eq!(lower("IA\u{307}"), "ıa\u{307}");
-        assert_eq!(lower("I\u{307}\u{307}"), "i\u{307}");
-        assert_eq!(
-            apply_text_transform("iı", TextTransform::Uppercase, Some(lang)),
-            "İI"
-        );
-    }
-    for lang in [None, Some("en"), Some("aze")] {
-        assert_eq!(
-            apply_text_transform("I\u{307}", TextTransform::Lowercase, lang),
-            "i\u{307}"
-        );
-    }
-}
-
-/// 回归语料 `turkic-dotted-i.html` 走 DOM 的 `lang` 继承（`tr` 根 / `az-Latn` / `az`，取值统一为小写）后再做
-/// text-transform。L1 不比较变换后的字形，这里锁住「继承来的语言标签 → 土耳其语大小写映射」整条路径。
-#[test]
-fn turkic_dotted_i_corpus_uses_inherited_lang() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/turkic-dotted-i.html");
-    let dom = DomTree::parse(&std::fs::read_to_string(path).expect("读取 turkic-dotted-i.html"));
-    let divs: Vec<_> = dom
-        .nodes
-        .iter()
-        .filter(|n| dom.tag_name(n.id) == Some("div"))
-        .collect();
-    let expected = [
-        (Some("tr"), TextTransform::Lowercase, "i i ı"),
-        (Some("az-latn"), TextTransform::Lowercase, "i i ı"),
-        (Some("az"), TextTransform::Uppercase, "İ I"),
-    ];
-    assert_eq!(divs.len(), expected.len());
-    for (div, (lang, transform, out)) in divs.iter().zip(expected) {
-        let text: String = div
-            .children
-            .iter()
-            .filter_map(|&c| match &dom.node(c).kind {
-                NodeKind::Text(t) => Some(t.as_str()),
-                _ => None,
-            })
-            .collect();
-        let effective = dom.effective_lang(div.id);
-        assert_eq!(effective.as_deref(), lang);
-        assert_eq!(
-            apply_text_transform(&text, transform, effective.as_deref()),
-            out,
-            "lang={lang:?} 文本 {text:?}"
         );
     }
 }
@@ -287,65 +233,6 @@ fn node<'a>(dump: &'a LayoutDump, path: &str) -> &'a BoxNode {
 }
 
 #[test]
-fn under_ruby_extends_only_the_missing_descent() {
-    // 无外部字体时引擎的 20px 基文度量为 16 + 4，10px 注音为 8 + 2。
-    // 24px 行高各分 2px 行距。基线在 18px，基文下沿在 22px，下置注音再占 10px。
-    // 同行两列只占一层，已有的下行距可容纳时不再增高。
-    let dump = render(
-        r#"<!doctype html><style>
-        body { margin: 0; font-size: 20px; line-height: 24px; ruby-position: under }
-        </style><body>
-        <div><ruby>山<rt>やま</rt></ruby><ruby>川<rt>かわ</rt></ruby></div>
-        <div style="line-height: 48px"><ruby>日<rt>ひ</rt></ruby></div>
-        <div><ruby>木<rt></rt></ruby></div>
-        </body>"#,
-    );
-    assert_eq!(node(&dump, "1/0").rect.height, 32.0);
-    assert_eq!(node(&dump, "1/0/0").rect.y, 2.0);
-    assert_eq!(node(&dump, "1/0/0/0").rect.y, 22.0);
-    assert_eq!(node(&dump, "1/0/1/0").rect.y, 22.0);
-    assert_eq!(node(&dump, "1/1").rect.y, 32.0);
-    assert_eq!(node(&dump, "1/1").rect.height, 48.0);
-    assert_eq!(node(&dump, "1/2").rect.height, 24.0);
-}
-
-#[test]
-fn max_inline_size_limits_the_content_box_before_layout() {
-    let dump = render(
-        r#"<!doctype html><style>
-        body { margin: 0; width: 200px; font-size: 10px }
-        div { max-inline-size: 12em }
-        </style><body><div style="padding: 2px"><section style="width: 100%"></section></div>
-        <div style="width: 180px; max-inline-size: 40%"></div>
-        <div style="width: 60px"></div>
-        <div style="max-inline-size: -10px; max-inline-size: auto"></div>
-        <div style="max-inline-size: none"></div>
-        <div style="max-inline-size: 0"></div></body>"#,
-    );
-    assert_eq!(node(&dump, "1/0").rect.width, 124.0);
-    assert_eq!(node(&dump, "1/0/0").rect.width, 120.0);
-    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
-    assert_eq!(node(&dump, "1/2").rect.width, 60.0);
-    assert_eq!(node(&dump, "1/3").rect.width, 120.0);
-    assert_eq!(node(&dump, "1/4").rect.width, 200.0);
-    assert_eq!(node(&dump, "1/5").rect.width, 0.0);
-}
-
-#[test]
-fn vertical_rl_max_inline_size_limits_height() {
-    let dump = render(
-        r#"<!doctype html><style>
-        html { writing-mode: vertical-rl }
-        body { margin: 0; height: 200px }
-        div { width: 70px; height: 160px; max-inline-size: 25% }
-        </style><body><div></div></body>"#,
-    );
-    let rect = &node(&dump, "1/0").rect;
-    assert_eq!(rect.width, 70.0);
-    assert_eq!(rect.height, 50.0);
-}
-
-#[test]
 fn flex_and_inline_block_respect_max_inline_size() {
     let dump = render(
         r#"<!doctype html><style>
@@ -448,14 +335,6 @@ fn orthogonal_flow_max_inline_size_uses_inline_axis_containing_size() {
     assert_eq!(node(&dump, "1/3/1").rect.height, 60.0);
 }
 
-#[test]
-fn nested_var_fallback_preserves_width() {
-    let dump = render(include_str!("corpus/nested-var-fallback.html"));
-    assert_eq!(node(&dump, "1/0").rect.width, 80.0);
-    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
-    assert_eq!(node(&dump, "1/2").rect.width, 42.0);
-}
-
 /// 审查项 4：块容器里文本与块兄弟并列时包进匿名块盒（CSS 2 §9.2.1.1），文本不丢、占行高。
 #[test]
 fn anonymous_block_boxes_keep_text_around_block_siblings() {
@@ -527,22 +406,6 @@ fn empty_block_margins_collapse_through() {
     assert_eq!(node(&dump, "1/0/2").rect.y, 51.0);
     // 第二个空块含负外边距子块：正最大 30 + 负最小 -12 = 18 → 第三个 .a 在 51 + 10 + 18 = 79。
     assert_eq!(node(&dump, "1/0/4").rect.y, 79.0);
-}
-
-#[test]
-fn unitless_line_height_uses_the_childs_rounded_font_size() {
-    let dump = render(
-        r#"<!doctype html><style>body { margin: 0; line-height: 2 }</style><body>
-        <div style="font-size: 15.4px">a<br>b<br>c</div>
-        <div style="font-size: 16.1px">a<br>b<br>c</div>
-        <div style="font-size: 18.4px; line-height: 1.75">a<br>b<br>c</div>
-        <div style="font-size: 15.4px; line-height: 28px">a<br>b</div></body>"#,
-    );
-    // 三个小数字号分别覆盖进位、舍去和倍率乘积仍有不足一个布局单位的尾数。
-    assert_eq!(node(&dump, "1/0").rect.height, 3.0 * 30.8125);
-    assert_eq!(node(&dump, "1/1").rect.height, 3.0 * 32.1875);
-    assert_eq!(node(&dump, "1/2").rect.height, 3.0 * 32.203125);
-    assert_eq!(node(&dump, "1/3").rect.height, 56.0);
 }
 
 /// 审查项 8：行盒高度由支柱与各行内盒（自身字号、半行距）按基线对齐取并集，大字号内容撑高行盒。
@@ -688,6 +551,327 @@ fn flex_container_distributes_main_axis_and_aligns_cross_axis() {
     assert_eq!(
         node(&dump, "1/3/2").rect.y - node(&dump, "1/3").rect.y,
         90.0
+    );
+}
+
+/// 机制 1（CSS Fonts 4 §4.3 / §4.5 / §5.2）：`@font-face` 字体文件缺失、远程 URL、不支持格式或损坏
+/// `data:` URL 时不报错，视为该 face 不可用并按 `font-family` 列表回退到下一个族；多 `src` 跳过失效源，
+/// 失败不会覆盖同族已有面。
+#[test]
+fn font_face_missing_remote_and_invalid_src_fallback_without_error() {
+    let opts = unit_opts("unit/font-fallback.html");
+
+    // 1. 不依赖磁盘字体文件：首选族指向缺失文件、远程 URL、不支持的 data:font/woff、损坏的 data:font/ttf，
+    //    排在 font-family 首位时不报错，且与直接无失效 @font-face 时产出完全一致的 L1 布局树。
+    let html_broken_only = r#"<!DOCTYPE html><html><head><style>
+        @font-face { font-family: "MissingLocal"; src: url("no-such-font-file.ttf"); }
+        @font-face { font-family: "RemoteFace"; src: url("https://example.invalid/font.ttf"); }
+        @font-face { font-family: "UnsupportedWoff"; src: url("data:font/woff;base64,d09GRgABAAAAAA=="); }
+        @font-face { font-family: "CorruptTtf"; src: url("data:font/ttf;base64,AAAA"); }
+        body { margin: 0; font-family: "MissingLocal", "RemoteFace", "UnsupportedWoff", "CorruptTtf", serif; }
+        p { margin: 0; }
+    </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+
+    let html_plain = r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; font-family: serif; }
+        p { margin: 0; }
+    </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+
+    let out_broken = render_html(html_broken_only, Path::new("."), &opts).unwrap();
+    let out_plain = render_html(html_plain, Path::new("."), &opts).unwrap();
+    let mismatches = diff::compare(
+        &out_plain.layout_dump,
+        &out_broken.layout_dump,
+        diff::DEFAULT_TOLERANCE,
+    );
+    assert!(
+        mismatches.is_empty(),
+        "失效 @font-face 回退后的 L1 树应与直接使用后备族完全一致：{mismatches:?}"
+    );
+
+    // 2. 若本机已下载锁定字体，额外验证：多 src 跳过失效源命中真实 TTF，且后续同名失败声明不覆盖有效面。
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fonts_dir = repo_root.join("conformance/fonts/files");
+    if fonts_dir.join("NotoSerif.ttf").is_file() {
+        let html_direct_fallback = r#"<!DOCTYPE html><html><head><style>
+            @font-face { font-family: "LockedFallback"; src: url("NotoSerif.ttf"); }
+            body { margin: 0; font-family: "LockedFallback"; }
+            p { margin: 0; }
+        </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+        let html_with_broken_and_locked = r#"<!DOCTYPE html><html><head><style>
+            @font-face { font-family: "MissingLocal"; src: url("no-such-font-file.ttf"); }
+            @font-face { font-family: "RemoteFace"; src: url("https://example.invalid/font.ttf"); }
+            @font-face { font-family: "CorruptTtf"; src: url("data:font/ttf;base64,AAAA"); }
+            @font-face { font-family: "LockedFallback"; src: url("NotoSerif.ttf"); }
+            body { margin: 0; font-family: "MissingLocal", "RemoteFace", "CorruptTtf", "LockedFallback"; }
+            p { margin: 0; }
+        </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+        let html_multi_src = r#"<!DOCTYPE html><html><head><style>
+            @font-face {
+                font-family: "MultiSrc";
+                src: url("https://example.invalid/a.woff2") format("woff2"),
+                     url("does-not-exist.ttf") format("truetype"),
+                     url("NotoSerif.ttf") format("truetype");
+            }
+            @font-face {
+                font-family: "MultiSrc";
+                src: url("still-missing.ttf");
+            }
+            body { margin: 0; font-family: "MultiSrc"; }
+            p { margin: 0; }
+        </style></head><body><p>Fallback metrics must match exactly.</p></body></html>"#;
+        let out_direct = render_html(html_direct_fallback, &fonts_dir, &opts).unwrap();
+        let out_fb = render_html(html_with_broken_and_locked, &fonts_dir, &opts).unwrap();
+        let out_multi = render_html(html_multi_src, &fonts_dir, &opts).unwrap();
+        assert!(diff::compare(
+            &out_direct.layout_dump,
+            &out_fb.layout_dump,
+            diff::DEFAULT_TOLERANCE,
+        )
+        .is_empty());
+        assert!(diff::compare(
+            &out_direct.layout_dump,
+            &out_multi.layout_dump,
+            diff::DEFAULT_TOLERANCE,
+        )
+        .is_empty());
+    }
+}
+
+/// 机制 2（RFC 2397 + WHATWG Fetch §6）：`data:` URL 解码器与 `<link rel="stylesheet" href="data:text/css,...">`。
+#[test]
+fn data_url_parser_and_stylesheet_link_decoding() {
+    // 协议识别：大小写不敏感、避开 Windows 盘符、非 ASCII 前缀不 panic。
+    assert!(is_data_url("data:text/css,body{}"));
+    assert!(is_data_url("  DATA:text/css;base64,Cg== "));
+    assert!(!is_data_url("日本語テスト"));
+    assert!(!is_remote_or_unsupported_scheme("C:\\fonts\\a.ttf"));
+    assert!(!is_remote_or_unsupported_scheme("D:/fonts/a.ttf"));
+    assert!(!is_remote_or_unsupported_scheme("file:///D:/a.css"));
+    assert!(!is_remote_or_unsupported_scheme("data:text/css,"));
+    assert!(is_remote_or_unsupported_scheme("https://example.com/a.css"));
+    assert!(is_remote_or_unsupported_scheme("//cdn.example.com/a.css"));
+    assert!(is_remote_or_unsupported_scheme("dictmedia://res/a.ttf"));
+
+    // 百分号解码与非法 % 保留。
+    assert_eq!(percent_decode_str("a%20b%ZZ%E4%B8%AD"), "a b%ZZ中");
+
+    // 百分号编码 + fragment 截断。
+    let parsed_pct =
+        parse_data_url("data:text/css;charset=utf-8,body%20%7B%20margin%3A0%20%7D#frag").unwrap();
+    assert_eq!(parsed_pct.media_type, "text/css");
+    assert_eq!(parsed_pct.charset.as_deref(), Some("utf-8"));
+    assert_eq!(parsed_pct.decode_text(), "body { margin:0 }");
+
+    // forgiving-base64（含换行/空格与无 `=` 填充）与 UTF-8 BOM 剥除。
+    // EF BB BF + "p{width:40px}" -> 77u/cHt3aWR0aDo0MHB4fQ==
+    let parsed_b64 = parse_data_url("data:text/css;base64, 77u/cHt3aWR0aDo0MHB4fQ\n").unwrap();
+    assert_eq!(parsed_b64.media_type, "text/css");
+    assert_eq!(parsed_b64.decode_text(), "p{width:40px}");
+
+    // 省略媒体类型默认为 text/plain；空样式表允许通过。
+    let parsed_plain = parse_data_url("data:,div%7Bwidth%3A99px%7D").unwrap();
+    assert_eq!(parsed_plain.media_type, "text/plain");
+    let parsed_empty = parse_data_url("data:text/css,").unwrap();
+    assert_eq!(parsed_empty.media_type, "text/css");
+    assert_eq!(parsed_empty.decode_text(), "");
+
+    // 端到端渲染：百分号编码 + Base64 + 空表生效；非 text/css 忽略；远程与缺失外链不报错。
+    // Base64(".b{height:30px}") = LmJ7aGVpZ2h0OjMwcHh9
+    let dump = render(
+        r#"<!DOCTYPE html><html><head>
+        <link rel="stylesheet" href="data:text/css,body%7Bmargin%3A0%7D.a%7Bwidth%3A120px%3Bheight%3A20px%7D#ignored">
+        <link rel="stylesheet" href="data:text/css;base64,LmJ7aGVpZ2h0OjMwcHh9">
+        <link rel="stylesheet" href="data:text/css,">
+        <link rel="stylesheet" href="data:,.a%7Bwidth%3A10px%7D">
+        <link rel="stylesheet" href="https://example.invalid/style.css">
+        <link rel="stylesheet" href="missing-local.css">
+        </head><body><div class="a"></div><div class="b"></div></body></html>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/0").rect.height, 20.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 30.0);
+}
+
+/// 机制 3（HTML Living Standard §15.3.4 + CSS Containment 2 §4.2）：`<details>` / `<summary>` 折叠、
+/// 展开、首个直接子 `<summary>` 提升、无 `<summary>` 合成占位与闭态隐藏内容不入显示列表。
+#[test]
+fn details_summary_closed_open_anonymous_and_display_list() {
+    let opts = unit_opts("unit/details.html");
+    let html = r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; line-height: 20px; }
+        summary { margin-bottom: 15px; }
+        p { margin: 0; height: 40px; }
+        .hid { background: red; }
+        .vis { background: green; }
+    </style></head><body>
+        <details id="closed"><p class="hid">Hidden body</p><summary>Title</summary></details>
+        <details id="opened" open><summary>Title</summary><p class="vis">Visible body</p></details>
+        <details id="nosum"><p class="hid">No summary body</p></details>
+        <div id="after" style="height:10px"></div>
+    </body></html>"#;
+    let out = render_html(html, Path::new("."), &opts).unwrap();
+    let dump = &out.layout_dump;
+
+    // 1. 闭态 <details>：后方的 <summary> 提升到首槽，::details-content 为高 0 且建立布局隔离的块槽，
+    //    summary 的 margin-bottom（15px）被包裹在 details 内部（20 + 15 = 35）而不穿透到后续兄弟。
+    let closed = node(dump, "1/0");
+    let closed_p = node(dump, "1/0/0");
+    let closed_sum = node(dump, "1/0/1");
+    assert_eq!(closed.rect.height, 35.0);
+    assert_eq!(closed_sum.rect.y, 0.0);
+    assert_eq!(
+        closed_p.rect.height, 40.0,
+        "闭态隐藏后代仍应完成强制布局以匹配 getBoundingClientRect"
+    );
+
+    // 2. 展开态 <details open>：紧接在闭态下方（y = 35），包含 summary(20) + margin-bottom(15) + p(40) = 75。
+    let opened = node(dump, "1/1");
+    assert_eq!(opened.rect.y, 35.0);
+    assert_eq!(opened.rect.height, 75.0);
+
+    // 3. 无直接子 <summary> 的闭态 <details>：合成单行 UA summary 占位（高度 20）。
+    let nosum = node(dump, "1/2");
+    assert_eq!(nosum.rect.y, 110.0);
+    assert_eq!(nosum.rect.height, 20.0);
+    assert_eq!(node(dump, "1/3").rect.y, 130.0);
+
+    // 4. 显示列表绝不包含闭态隐藏内容的背景绘制项（red），但包含展开态内容（green）。
+    let fill_colors: Vec<[u8; 4]> = out
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::FillRect { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !fill_colors.contains(&[255, 0, 0, 255]),
+        "闭态隐藏后代不应写入显示列表：{fill_colors:?}"
+    );
+    assert!(
+        fill_colors.contains(&[0, 128, 0, 255]),
+        "展开态后代应写入显示列表：{fill_colors:?}"
+    );
+}
+
+/// 机制 4（CSS Values 4 / Selectors 4 / Cascade 5 / Flexbox 1 / HTML §15.5.4）：数学函数、
+/// `!important`（含非 ASCII 值不 panic）、结构/逻辑伪类、`box-sizing`、`<button>`、Flex 标题栏与
+/// `data-fl-matrix-layer-order` 路径跳过契约。
+#[test]
+fn css_math_selectors_important_button_and_popup_flex_chrome() {
+    // 1. CSS Values 4 数学函数与视口单位。
+    let ctx = LengthContext {
+        em: 16.0,
+        root_fs: 16.0,
+        viewport_w: 480.0,
+        viewport_h: 480.0,
+        percent_base: Some(200.0),
+    };
+    assert_eq!(eval_length_px("clamp(32px, 9vw, 40px)", ctx), Some(40.0));
+    assert_eq!(
+        eval_length_px("max(0px, calc((48px - 40px) / 2))", ctx),
+        Some(4.0)
+    );
+    assert_eq!(eval_length_px("min(50%, 80px)", ctx), Some(80.0));
+    assert_eq!(
+        eval_length_px("calc(1rem + 2 * 10px - 4px)", ctx),
+        Some(32.0)
+    );
+
+    // 2. 弹窗标题栏综合：!important（含非 ASCII 值不 panic）、:is()/:first-child、border-box、
+    //    inline-flex、margin-left:auto、min-height + flex-wrap、order、display:contents、
+    //    transform:translateY 与 data-fl-matrix-layer-order 路径跳过。
+    let mut opts = unit_opts("unit/popup-chrome.html");
+    opts.viewport_width = 480.0;
+    opts.viewport_height = 480.0;
+    opts.device_pixel_ratio = 1.0;
+    let html = r#"<!DOCTYPE html><html><head>
+        <style data-fl-matrix-layer-order="">@layer __fl_matrix_base;</style>
+        <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: "メイリオ", sans-serif; }
+        :is(.entry, .other) { padding: 12px 0; }
+        .entry:first-child { padding-top: 0 !important; }
+        body > div.entry:first-child { padding-top: 24px; }
+        .header { display: flex; flex-wrap: wrap; align-items: center; min-height: 48px; gap: 12px; }
+        .main { flex: 1 1 auto; min-width: 0; height: 24px; }
+        .wrap-contents { display: contents; }
+        .btns { display: flex; gap: 4px; margin-left: auto; }
+        button.act {
+            display: inline-flex; align-items: center; justify-content: center;
+            width: clamp(32px, 9vw, 40px); height: clamp(32px, 9vw, 40px);
+            padding: 8px; border: 0;
+        }
+        button.shifted { transform: translateY(1px); }
+        button.act > span { display: block; width: 20px; height: 20px; }
+        .second { order: 2; }
+        .first { order: 1; }
+        </style>
+    </head><body>
+        <div class="entry">
+            <div class="header">
+                <div class="main"></div>
+                <div class="wrap-contents">
+                    <div class="btns">
+                        <button class="act shifted second"><span></span></button>
+                        <button class="act first"><span></span></button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </body></html>"#;
+    let dump = render_html(html, Path::new("."), &opts)
+        .unwrap()
+        .layout_dump;
+
+    // head 中带 data-fl-matrix-layer-order 的 <style> 必须被跳过，仅剩 1 个作者 <style>。
+    assert_eq!(dump.root.children[0].children.len(), 1);
+    assert_eq!(dump.root.children[0].children[0].path, "0/0");
+
+    // :first-child 消除 padding-top: 12px，标题行顶对齐 y = 0 且由 min-height 撑至 48px。
+    let header = node(&dump, "1/0/0");
+    assert_eq!(header.rect.y, 0.0);
+    assert_eq!(header.rect.height, 48.0);
+
+    // 标题区 flex:1 占满 480 - 12(gap) - 84(btns) = 384px，纵向居中 y = (48 - 24) / 2 = 12。
+    let main = node(&dump, "1/0/0/0");
+    assert_eq!(main.rect.width, 384.0);
+    assert_eq!(main.rect.y, 12.0);
+
+    // .btns 穿过 display:contents 参与 Flex，margin-left:auto 推至右端 480 - 84 = 396。
+    let btns = node(&dump, "1/0/0/1/0");
+    assert_eq!(btns.rect.x, 396.0);
+    assert_eq!(btns.rect.width, 84.0);
+    assert_eq!(btns.rect.y, 4.0);
+
+    // 按钮尺寸为 40x40；order:1 的第二个按钮排在左（x=396），order:2 且 translateY(1px) 的在右（x=440, y=5）。
+    let btn_shifted = node(&dump, "1/0/0/1/0/0");
+    let btn_first = node(&dump, "1/0/0/1/0/1");
+    assert_eq!(
+        (
+            btn_first.rect.x,
+            btn_first.rect.y,
+            btn_first.rect.width,
+            btn_first.rect.height
+        ),
+        (396.0, 4.0, 40.0, 40.0)
+    );
+    assert_eq!(
+        (
+            btn_shifted.rect.x,
+            btn_shifted.rect.y,
+            btn_shifted.rect.width,
+            btn_shifted.rect.height
+        ),
+        (440.0, 5.0, 40.0, 40.0)
+    );
+    // 按钮内 20x20 图标在 40x40 border-box 中居中（x + 10, y + 10）。
+    let icon = node(&dump, "1/0/0/1/0/0/0");
+    assert_eq!(
+        (icon.rect.x, icon.rect.y, icon.rect.width, icon.rect.height),
+        (450.0, 15.0, 20.0, 20.0)
     );
 }
 
@@ -1276,6 +1460,7 @@ fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
         join_breaks("中-文", LineBreak::Normal, WordBreak::BreakAll, Some("zh")),
         "中-|文"
     );
+
     // CSS Text 3 §5.2：原始类 SA（含 Mn/Mc 组合标记）在 break-all 下按 ID 处理，与 Blink 的
     // break-all 表一致；原始类 CM 的组合标记与 ZWJ 仍由 LB9 附着在基字上。
     assert_eq!(
@@ -1399,14 +1584,17 @@ fn logical_sizes_and_orthogonal_vertical_auto_height() {
 }
 
 #[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
 fn wrapped_space_rects_follow_text_node_line_presence() {
-    // 用确定宽度的 inline-block + U+2060 词连接符在空格处触发软换行（不依赖外部字体）：
+    // 用确定宽度的 inline-block + U+2060 词连接符在空格处触发软换行。本引擎不回退系统字体，
+    // 无锁定字体时文字不产生字素矩形，因此链接对照字体：
     // 1. 同一文本节点跨两行：在第一行尾与第二行首各产出 1 个矩形（共 2 个）；
     // 2. `</u>` 后文本节点开头的空格：本节点只在第二行有文本，仅在第二行起点产出 1 个矩形；
     // 3. `<span>` 前文本节点末尾的空格：本节点只在第一行有文本，仅在第一行尾产出 1 个矩形；
     // 4. 两个行内元素之间的孤立空格文本节点：两行都无本节点文本，产出 0 个矩形。
-    let html = r#"<!doctype html><style>
-      body { margin: 0; }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><link rel="stylesheet" href="conformance/fonts/fonts.css"><style>
+      body { margin: 0; font-family: var(--fl-font-latin); }
       p { width: 100px; margin: 0; }
       .b { display: inline-block; width: 70px; height: 10px; }
     </style>
@@ -1414,7 +1602,9 @@ fn wrapped_space_rects_follow_text_node_line_presence() {
     <p><u><span class="b"></span>x</u> y&#x2060;<span class="b"></span></p>
     <p><span class="b"></span>x <span>y&#x2060;<span class="b"></span></span></p>
     <p><span><span class="b"></span>x</span> <span>y&#x2060;<span class="b"></span></span></p>"#;
-    let dump = render(html);
+    let dump = render_html(html, &repo_root, &unit_opts("unit/wrapped-space.html"))
+        .unwrap()
+        .layout_dump;
 
     let find_space = |p_path: &str| {
         node(&dump, p_path)
@@ -1580,7 +1770,7 @@ fn cross_inline_shaping_preserves_kerning_and_splits_paint_items() {
       <link rel="stylesheet" href="conformance/fonts/fonts.css">
       <style>
         body { margin: 0; font-family: var(--fl-font-latin); }
-        .u { color: #1d4e89; text-decoration: underline; }
+        .u { color: #1d4e89; text-decoration: underline; text-decoration-skip-ink: none; }
         .av { font-size: 40px; }
         .av b, .av i { font-weight: 400; font-style: normal; }
       </style></head><body>
@@ -1650,6 +1840,7 @@ fn cross_inline_shaping_preserves_kerning_and_splits_paint_items() {
     }
 
     // 合并整形后仍按 owner_elem 拆回显示项：蓝色文字和黑点分开，下划线只覆盖 span。
+    // `.u` 关闭 skip-ink，避免下划线在 y 的下伸部处断成两段，便于按单段核对宽度。
     let blue = [0x1d, 0x4e, 0x89, 0xff];
     let has_blue_run = out.display_list.items.iter().any(|it| {
         matches!(
@@ -1741,13 +1932,22 @@ fn conformance_all_cases_all_core_variants_strict() {
     );
     cases.sort_by(|a, b| a.2.cmp(&b.2));
 
-    let variants = [
-        (360.0, 640.0, 2.0, 16.0, "normal"),
-        (390.0, 844.0, 3.0, 20.0, "1.5"),
-        (1920.0, 1080.0, 1.0, 14.0, "2.0"),
-    ];
+    use fl_conformance::matrix::{expand, MatrixConfig};
+    let matrix = MatrixConfig::from_toml(include_str!("../../../conformance/matrix.toml")).unwrap();
     let mut failures: Vec<String> = Vec::new();
-    for (w, h, dpr, fs, lh) in variants {
+    for v in expand(&matrix, true).unwrap() {
+        let axes = pipeline::Axes {
+            writing_mode: &v.writing_mode,
+            theme: &v.theme,
+            scale: v.ui_scale,
+        };
+        let (w, h, dpr, fs, lh) = (
+            f64::from(v.viewport_width),
+            f64::from(v.viewport_height),
+            v.device_pixel_ratio,
+            f64::from(v.font_size_px),
+            &v.line_height,
+        );
         for (case_root, case_ref_root, case) in &cases {
             let opts = RenderOptions {
                 case_id: case.clone(),
@@ -1760,18 +1960,24 @@ fn conformance_all_cases_all_core_variants_strict() {
                 hyphen_data_dir: hyphen_data_dir.clone(),
             };
             let base = case.trim_end_matches(".html");
-            let ref_path = case_ref_root
-                .join(base)
-                .join(format!("{}.json", opts.variant_id()));
+            let ref_path = case_ref_root.join(base).join(format!("{}.json", v.id));
             let ref_text = std::fs::read_to_string(&ref_path)
                 .unwrap_or_else(|e| panic!("缺参考答案 {}：{e}", ref_path.display()));
             let ref_dump = LayoutDump::from_json(&ref_text).unwrap();
-            let out = render_file(&case_root.join(case), &opts).unwrap();
+            let path = case_root.join(case);
+            let (out, _) = pipeline::render(
+                &std::fs::read_to_string(&path).unwrap(),
+                path.parent().unwrap(),
+                &opts,
+                &axes,
+            )
+            .unwrap();
+            assert_eq!(out.layout_dump.meta.variant, v.id);
             let mismatches = diff::compare(&ref_dump, &out.layout_dump, diff::DEFAULT_TOLERANCE);
             if !mismatches.is_empty() {
                 failures.push(format!(
                     "{case} {}：{} 处不一致，首处 {:?}",
-                    opts.variant_id(),
+                    v.id,
                     mismatches.len(),
                     mismatches[0]
                 ));
@@ -1793,6 +1999,266 @@ fn collect_html(dir: &Path, corpus: &Path, out: &mut Vec<String>) {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
+}
+
+/// WOFF 1.0 / 2.0 解码：回归语料用到的 `assets/ahem.woff(2)` 还原后与锁定的 Ahem.ttf 逐字形一致
+/// （轮廓、advance、lsb 与未变换表逐字节相同；glyf / loca / hmtx 经 WOFF2 §5 逆变换重建）。
+#[test]
+#[ignore = "需要锁定字体（node conformance/fonts/fetch_fonts.mjs）；用 cargo test -- --ignored 运行"]
+fn woff_containers_decode_to_locked_ahem() {
+    use rustybuzz::ttf_parser::{Face, GlyphId, OutlineBuilder, Tag};
+
+    #[derive(Default)]
+    struct Path2d(Vec<String>);
+    impl OutlineBuilder for Path2d {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.push(format!("M{x},{y}"));
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.push(format!("L{x},{y}"));
+        }
+        fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+            self.0.push(format!("Q{x1},{y1},{x},{y}"));
+        }
+        fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+            self.0.push(format!("C{x1},{y1},{x2},{y2},{x},{y}"));
+        }
+        fn close(&mut self) {
+            self.0.push("Z".to_owned());
+        }
+    }
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ttf_path = manifest.join("../../conformance/fonts/files/Ahem.ttf");
+    let ttf = std::fs::read(&ttf_path)
+        .unwrap_or_else(|e| panic!("缺锁定字体 {}：{e}", ttf_path.display()));
+    let expected = Face::parse(&ttf, 0).expect("Ahem.ttf 应可解析");
+    for name in ["ahem.woff", "ahem.woff2"] {
+        let raw = std::fs::read(manifest.join("tests/corpus/assets").join(name)).unwrap();
+        let sfnt = fl_engine::woff::decode_font_container(raw).unwrap();
+        let actual = Face::parse(&sfnt, 0).unwrap_or_else(|e| panic!("{name} 还原后不可解析：{e}"));
+        assert_eq!(
+            expected.number_of_glyphs(),
+            actual.number_of_glyphs(),
+            "{name}"
+        );
+        for g in 0..expected.number_of_glyphs() {
+            let g = GlyphId(g);
+            assert_eq!(
+                expected.glyph_hor_advance(g),
+                actual.glyph_hor_advance(g),
+                "{name} {g:?}"
+            );
+            assert_eq!(
+                expected.glyph_hor_side_bearing(g),
+                actual.glyph_hor_side_bearing(g),
+                "{name} {g:?}"
+            );
+            let (mut pe, mut pa) = (Path2d::default(), Path2d::default());
+            assert_eq!(
+                expected.outline_glyph(g, &mut pe),
+                actual.outline_glyph(g, &mut pa),
+                "{name} {g:?}"
+            );
+            assert_eq!(pe.0, pa.0, "{name} {g:?}");
+        }
+        for rec in expected.raw_face().table_records {
+            let rebuilt = [b"glyf", b"loca", b"hmtx", b"head"]
+                .iter()
+                .any(|t| rec.tag == Tag::from_bytes(t));
+            if !rebuilt {
+                assert_eq!(
+                    expected.raw_face().table(rec.tag),
+                    actual.raw_face().table(rec.tag),
+                    "{name} {:?}",
+                    rec.tag
+                );
+            }
+        }
+    }
+}
+
+/// 注入层是否先于作者层登记只由 `AdoptedSheet::predeclared_layer`（即 `MatrixInjection::Layer`）决定，
+/// 不看 CSS 文本里有没有层名：同一段 CSS 不预先登记时，注入层排在作者 `@layer base` 之后、反而胜出。
+#[test]
+fn matrix_layer_predeclaration_is_driven_by_injection() {
+    use fl_engine::fonts::FontRegistry;
+    use fl_engine::style::{load_document_styles, AdoptedSheet};
+
+    let html = r#"<!DOCTYPE html><html><head><style>
+        @layer base { html { font-size: 12px; } }
+    </style></head><body></body></html>"#;
+    let dom = DomTree::parse(html);
+    let root = dom.document_element().expect("有根元素");
+    let root_font_size = |adopted: Option<&AdoptedSheet>| -> f64 {
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), adopted, &mut fonts).unwrap();
+        engine.compute_tree_with_viewport(&dom, 360.0, 640.0)[&root].font_size
+    };
+
+    let layered = MatrixInjection::Layer
+        .adopted_sheet(20.0, "normal")
+        .unwrap();
+    assert_eq!(layered.predeclared_layer, Some(MatrixInjection::LAYER_NAME));
+    assert_eq!(root_font_size(Some(&layered)), 12.0);
+
+    let not_predeclared = AdoptedSheet {
+        predeclared_layer: None,
+        ..layered
+    };
+    assert_eq!(root_font_size(Some(&not_predeclared)), 20.0);
+    assert_eq!(root_font_size(None), 12.0);
+
+    assert!(MatrixInjection::StyleElement
+        .adopted_sheet(20.0, "normal")
+        .is_none());
+    assert!(MatrixInjection::StyleElement
+        .head_style_element(20.0, "normal")
+        .is_some());
+    assert!(MatrixInjection::None
+        .adopted_sheet(20.0, "normal")
+        .is_none());
+}
+
+#[test]
+fn turkic_case_mapping_respects_dot_context() {
+    for lang in ["tr", "tr-TR", "az", "az-Latn"] {
+        let lower = |text| apply_text_transform(text, TextTransform::Lowercase, Some(lang));
+        assert_eq!(lower("I\u{307}"), "i");
+        assert_eq!(lower("İI"), "iı");
+        // 下加点（CCC 220）可跨过，上加锐音（230）和新基字符（0）会阻断。
+        assert_eq!(lower("I\u{323}\u{307}"), "i\u{323}");
+        assert_eq!(lower("I\u{301}\u{307}"), "ı\u{301}\u{307}");
+        assert_eq!(lower("IA\u{307}"), "ıa\u{307}");
+        assert_eq!(lower("I\u{307}\u{307}"), "i\u{307}");
+        assert_eq!(
+            apply_text_transform("iı", TextTransform::Uppercase, Some(lang)),
+            "İI"
+        );
+    }
+    for lang in [None, Some("en"), Some("aze")] {
+        assert_eq!(
+            apply_text_transform("I\u{307}", TextTransform::Lowercase, lang),
+            "i\u{307}"
+        );
+    }
+}
+
+#[test]
+fn turkic_dotted_i_corpus_uses_inherited_lang() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/turkic-dotted-i.html");
+    let dom = DomTree::parse(&std::fs::read_to_string(path).expect("读取 turkic-dotted-i.html"));
+    let divs: Vec<_> = dom
+        .nodes
+        .iter()
+        .filter(|n| dom.tag_name(n.id) == Some("div"))
+        .collect();
+    let expected = [
+        (Some("tr"), TextTransform::Lowercase, "i i ı"),
+        (Some("az-latn"), TextTransform::Lowercase, "i i ı"),
+        (Some("az"), TextTransform::Uppercase, "İ I"),
+    ];
+    assert_eq!(divs.len(), expected.len());
+    for (div, (lang, transform, out)) in divs.iter().zip(expected) {
+        let text: String = div
+            .children
+            .iter()
+            .filter_map(|&c| match &dom.node(c).kind {
+                NodeKind::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let effective = dom.effective_lang(div.id);
+        assert_eq!(effective.as_deref(), lang);
+        assert_eq!(
+            apply_text_transform(&text, transform, effective.as_deref()),
+            out,
+            "lang={lang:?} 文本 {text:?}"
+        );
+    }
+}
+
+#[test]
+fn under_ruby_extends_only_the_missing_descent() {
+    // 无外部字体时引擎的 20px 基文度量为 16 + 4，10px 注音为 8 + 2。
+    // 24px 行高各分 2px 行距。基线在 18px，基文下沿在 22px，下置注音再占 10px。
+    // 同行两列只占一层，已有的下行距可容纳时不再增高。
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; font-size: 20px; line-height: 24px; ruby-position: under }
+        </style><body>
+        <div><ruby>山<rt>やま</rt></ruby><ruby>川<rt>かわ</rt></ruby></div>
+        <div style="line-height: 48px"><ruby>日<rt>ひ</rt></ruby></div>
+        <div><ruby>木<rt></rt></ruby></div>
+        </body>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.height, 32.0);
+    assert_eq!(node(&dump, "1/0/0").rect.y, 2.0);
+    assert_eq!(node(&dump, "1/0/0/0").rect.y, 22.0);
+    assert_eq!(node(&dump, "1/0/1/0").rect.y, 22.0);
+    assert_eq!(node(&dump, "1/1").rect.y, 32.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 48.0);
+    assert_eq!(node(&dump, "1/2").rect.height, 24.0);
+}
+
+#[test]
+fn max_inline_size_limits_the_content_box_before_layout() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px; font-size: 10px }
+        div { max-inline-size: 12em }
+        </style><body><div style="padding: 2px"><section style="width: 100%"></section></div>
+        <div style="width: 180px; max-inline-size: 40%"></div>
+        <div style="width: 60px"></div>
+        <div style="max-inline-size: -10px; max-inline-size: auto"></div>
+        <div style="max-inline-size: none"></div>
+        <div style="max-inline-size: 0"></div></body>"#,
+    );
+    assert_eq!(node(&dump, "1/0").rect.width, 124.0);
+    assert_eq!(node(&dump, "1/0/0").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2").rect.width, 60.0);
+    assert_eq!(node(&dump, "1/3").rect.width, 120.0);
+    assert_eq!(node(&dump, "1/4").rect.width, 200.0);
+    assert_eq!(node(&dump, "1/5").rect.width, 0.0);
+}
+
+#[test]
+fn vertical_rl_max_inline_size_limits_height() {
+    let dump = render(
+        r#"<!doctype html><style>
+        html { writing-mode: vertical-rl }
+        body { margin: 0; height: 200px }
+        div { width: 70px; height: 160px; max-inline-size: 25% }
+        </style><body><div></div></body>"#,
+    );
+    let rect = &node(&dump, "1/0").rect;
+    assert_eq!(rect.width, 70.0);
+    assert_eq!(rect.height, 50.0);
+}
+
+#[test]
+fn nested_var_fallback_preserves_width() {
+    let dump = render(include_str!("corpus/nested-var-fallback.html"));
+    assert_eq!(node(&dump, "1/0").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2").rect.width, 42.0);
+}
+
+#[test]
+fn unitless_line_height_uses_the_childs_rounded_font_size() {
+    let dump = render(
+        r#"<!doctype html><style>body { margin: 0; line-height: 2 }</style><body>
+        <div style="font-size: 15.4px">a<br>b<br>c</div>
+        <div style="font-size: 16.1px">a<br>b<br>c</div>
+        <div style="font-size: 18.4px; line-height: 1.75">a<br>b<br>c</div>
+        <div style="font-size: 15.4px; line-height: 28px">a<br>b</div></body>"#,
+    );
+    // 三个小数字号分别覆盖进位、舍去和倍率乘积仍有不足一个布局单位的尾数。
+    assert_eq!(node(&dump, "1/0").rect.height, 3.0 * 30.8125);
+    assert_eq!(node(&dump, "1/1").rect.height, 3.0 * 32.1875);
+    assert_eq!(node(&dump, "1/2").rect.height, 3.0 * 32.203125);
+    assert_eq!(node(&dump, "1/3").rect.height, 56.0);
 }
 
 #[test]

@@ -8,7 +8,7 @@
 //
 // 正确性以规范 > Chromium 为准；Fushi 只提供真实输入（设置、原生 sanitize、注入样式）。
 // 主对照（primary）是连续模式静态页：不跑阅读器脚本；只做不改结构的输入整理（static_page.mjs：
-// 标准模式）。分页参考组（paged-reference）按阅读器装配顺序注入脚本后定格，不计入通过率。
+// 标准模式、大图 class）。分页参考组（paged-reference）按阅读器装配顺序注入脚本后定格，不计入通过率。
 //
 // 用法（仓库根目录）：
 //   node conformance/hosts/reader/host.mjs prepare --codehibiki <codehibiki 检出> [--out <目录>]
@@ -19,6 +19,7 @@
 //        [--hyphen-data <chrome 目录>/hyphen-data]
 //   node conformance/hosts/reader/host.mjs classify [--out <目录>]   # 不重跑引擎，按已存 diff 重新归类
 //   node conformance/hosts/reader/host.mjs summary [--out <目录>]
+//   node conformance/hosts/reader/host.mjs verify [--out <目录>]  # 六种主对照组合均须实测通过
 //
 // prepare 的前置条件：
 // - codehibiki 检出已 `flutter pub get`（含 ci/apply-patches.sh、gen_i18n）；
@@ -26,7 +27,7 @@
 //   并经 --fushi-compute-lib 或环境变量 FUSHI_COMPUTE_LIB 指给 Fushi。库与 Dart 侧 ABI 版本必须一致
 //   （旧库会报 ABI 不匹配，例如 3 对 4），换 codehibiki 提交后要重建；
 // - 锁定字体已下载（node conformance/fonts/fetch_fonts.mjs）。
-// prepare 把 dart/fushi_reader_host_dump_test.dart 临时复制进 <codehibiki>/fushi/test/ 用 flutter test 运行
+// prepare 以 <codehibiki>/fushi 为工作目录，用 flutter test --no-pub 运行本仓库的 Dart 文件
 // （调用 Fushi 自己的 EPUB 解析、原生 sanitize、ReaderContentStyles.css、引擎源码与 boot），
 // 再做字体锁定（fontlock.mjs）与静态页整理（static_page.mjs）。记录 codehibiki 提交号。
 // render：参考端渲染。字体不确定（回退到锁定字体之外、加载失败）或有外网请求的用例记为
@@ -37,7 +38,7 @@
 // 退出码：0 成功；1 有用例渲染失败；2 用法错误或工具错误。
 
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -51,9 +52,10 @@ import {
   parseCli,
   usage,
 } from '../../reference/common.mjs';
-import { Cdp, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
+import { Cdp, createPageTarget, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
 import {
   collectEmbedded,
+  supplementalFamilies,
   lockCssFiles,
   lockHtml,
   lockStack,
@@ -71,7 +73,7 @@ export const DEFAULT_OUT = join(repo, 'conformance', 'out', 'reader');
 
 // ───────────────────────────── 通用 ─────────────────────────────
 
-/** Ctrl-C 时要做的清理（临时 Dart 文件、Chromium profile 目录等）。 @type {Set<() => void>} */
+/** Ctrl-C 时要做的清理（Chromium profile 目录等）。 @type {Set<() => void>} */
 const cleanups = new Set();
 let sigintHooked = false;
 
@@ -123,8 +125,11 @@ function parseArgs(argv, opt, setters) {
  * @returns {void}
  */
 export function assertSafeOut(out, root = repo) {
-  const rel = relative(root, out);
-  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return;
+  let parent = out;
+  while (!existsSync(parent) && dirname(parent) !== parent) parent = dirname(parent);
+  const physical = resolve(realpathSync(parent), relative(parent, out));
+  const rel = relative(realpathSync(root), physical);
+  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return;
   const relPosix = rel.split(sep).join('/');
   if (!relPosix.startsWith('conformance/out/')) {
     throw new Error(`--out 在仓库里时只能放在已 gitignore 的 conformance/out/ 之下：${relPosix || '.'}`);
@@ -149,6 +154,16 @@ function outDir(v) {
 /** @param {string} p @returns {any} */
 function readJson(p) {
   return JSON.parse(readFileSync(p, 'utf8'));
+}
+
+/** @param {string} out @returns {any} */
+function loadPrepared(out) {
+  const manifest = readJson(join(out, 'manifest.json'));
+  const job = readJson(join(out, 'job.json'));
+  if (!/^run-[a-z0-9]{6}$/i.test(manifest.run) || join(out, manifest.run, 'host') !== job.out) {
+    throw new Error('当前批次导出不完整，请重新执行 prepare');
+  }
+  return manifest;
 }
 
 /** @param {string} p @param {unknown} v @returns {void} */
@@ -335,7 +350,9 @@ function prepare(argv) {
   if (!o.codehibiki) usage('需要 --codehibiki <codehibiki 检出目录>');
   const out = outDir(o.out);
   if (!Number.isInteger(o.samples) || o.samples < 1) usage('--samples 必须是正整数');
-  const profiles = expandProfiles(o.profiles ? o.profiles.split(',') : []);
+  const requested = o.profiles ? o.profiles.split(',') : [];
+  const profiles = expandProfiles(requested);
+  if (requested.some((id) => !profiles.some((p) => p.id === id))) usage('--profiles 含未知组合');
   if (profiles.length === 0) usage('--profiles 没有匹配任何组合');
   if (o.inputs.length === 0) usage('需要至少一个 EPUB 或目录');
   if (!existsSync(join(fontsDir, 'NotoSansJP.ttf'))) usage('缺锁定字体：先跑 node conformance/fonts/fetch_fonts.mjs');
@@ -345,13 +362,18 @@ function prepare(argv) {
   if (!o.lib) console.warn('未指定 --fushi-compute-lib / FUSHI_COMPUTE_LIB：Fushi 将按自身规则查找原生库（找不到或 ABI 不匹配时 flutter test 会失败）');
 
   // 书的匿名编号：本次运行内按输入路径排序编号（不用内容哈希，避免跨运行 / 跨机器关联到具体文件）。
-  const books = collectEpubs(o.inputs).map((f, i) => {
+  const files = collectEpubs(o.inputs);
+  if (files.length === 0) usage('没有匹配的 EPUB');
+  mkdirSync(out, { recursive: true });
+  // 每次独立解包，不删除用户已有目录；跨批次也不会复用旧的章节和差异。
+  const runRoot = mkdtempSync(join(out, 'run-'));
+  const books = files.map((f, i) => {
     const id = `b${String(i + 1).padStart(2, '0')}`;
-    return { id, epub: f, extractDir: join(out, 'books', id) };
+    return { id, epub: f, extractDir: join(runRoot, 'books', id) };
   });
   const job = {
     samples: o.samples,
-    out: join(out, 'host'),
+    out: join(runRoot, 'host'),
     profiles: profiles.map((p) => ({
       id: p.id,
       platform: p.platform,
@@ -370,36 +392,30 @@ function prepare(argv) {
   const jobPath = join(out, 'job.json');
   writeJson(jobPath, job);
 
-  const commit = run('git', ['-C', o.codehibiki, 'rev-parse', 'HEAD']).stdout.trim();
-  const dirty = run('git', ['-C', o.codehibiki, 'status', '--porcelain', '--', 'fushi/lib', 'packages', 'native']).stdout.trim();
-  const testName = `fl_reader_host_${process.pid}_test.dart`;
-  const testFile = join(fushiDir, 'test', testName);
-  copyFileSync(join(here, 'dart', 'fushi_reader_host_dump_test.dart'), testFile);
-  const off = onInterrupt(() => rmSync(testFile, { force: true }));
-  const env = { ...process.env, FL_READER_JOB: jobPath };
+  const revision = run('git', ['-C', o.codehibiki, 'rev-parse', 'HEAD']);
+  const status = run('git', ['-C', o.codehibiki, 'status', '--porcelain', '--', 'fushi/lib', 'fushi/assets/reader_engine', 'packages', 'native']);
+  if (revision.status !== 0 || status.status !== 0) throw new Error('无法确认 Fushi 源码版本');
+  const commit = revision.stdout.trim();
+  const dirty = status.stdout.trim();
+  // 让 Flutter 使用现有工作区包配置；不复制、删除 Fushi 仓库中的任何测试源码。
+  const testFile = join(here, 'dart', 'fushi_reader_host_dump_test.dart');
+  const env = { ...process.env, FL_READER_JOB: jobPath, FL_READER_TEST: testFile };
   if (o.lib) env.FUSHI_COMPUTE_LIB = o.lib;
-  let r;
-  try {
-    // Windows 上 flutter 是 .bat，只能经 shell 启动；命令串只含固定文本与本进程生成的文件名。
-    r =
-      process.platform === 'win32'
-        ? run(`flutter test test/${testName}`, [], { cwd: fushiDir, env, shell: true })
-        : run('flutter', ['test', `test/${testName}`], { cwd: fushiDir, env });
-  } finally {
-    rmSync(testFile, { force: true });
-    off();
-  }
+  const r = process.platform === 'win32'
+    ? run('flutter test --no-pub "%FL_READER_TEST%"', [], { cwd: fushiDir, env, shell: true })
+    : run('flutter', ['test', '--no-pub', testFile], { cwd: fushiDir, env });
   writeFileSync(join(out, 'flutter-test.log'), `${r.stdout}\n${r.stderr}`);
   if (r.status !== 0) {
     console.error(`flutter test 失败（退出码 ${r.status}），见 ${join(out, 'flutter-test.log')}`);
     process.exit(2);
   }
 
-  const manifest = readJson(join(out, 'host', 'manifest.json'));
+  const manifest = readJson(join(job.out, 'manifest.json'));
+  if (manifest.books.length !== books.length) throw new Error('EPUB 导出数量不符');
   const staticIds = new Set(profiles.filter((p) => p.staticPage).map((p) => p.id));
   for (const book of manifest.books) {
-    const extractDir = join(out, 'books', book.id);
-    const stack = lockStack(book.language);
+    const extractDir = join(runRoot, 'books', book.id);
+    const stack = [...lockStack(book.language), ...supplementalFamilies];
     const cssFiles = listFiles(extractDir, /\.css$/i);
     const servedFiles = book.chapters.flatMap((c) => Object.values(c.served).map((s) => s.file));
     // 字体锁定：书样式表就地改写；每份 served 章节改写 <style> / style 属性并追加锁定 @font-face。
@@ -412,7 +428,7 @@ function prepare(argv) {
         // 原始文档模式（Fushi 以 text/html 下发时 WebView 实际进入的模式），各组合同一份源，记一次即可。
         c.sourceMode ??= htmlDocumentMode(html);
         if (staticIds.has(pid)) {
-          // 主对照静态页：标准模式；运行时脚本的 DOM 改写（含大图 block-img）不进主对照。
+          // 主对照静态页只统一为标准模式；大图 `block-img` 属于运行时 DOM 改写，不进主对照。
           html = toStandardsMode(html);
         }
         writeFileSync(sv.file, html);
@@ -423,6 +439,7 @@ function prepare(argv) {
   }
   manifest.codehibiki = { commit, dirty: dirty.length > 0 };
   manifest.samples = o.samples;
+  manifest.run = relative(out, runRoot);
   manifest.profiles = profiles;
   writeJson(join(out, 'manifest.json'), manifest);
   const nChapters = manifest.books.reduce((n, b) => n + b.chapters.length, 0);
@@ -557,7 +574,7 @@ export function referenceProblems(s) {
  * @returns {Promise<{ root: object, features: Record<string, string[]> | null, frozen: { html: string, notes: string[], compatMode: string } | null, problems: string[], restored: boolean, compatMode: string, errors: string[] }>}
  */
 async function renderPage(cdp, job) {
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const targetId = await createPageTarget(cdp);
   /** @type {() => void} */
   let offFetch = () => {};
   try {
@@ -610,7 +627,7 @@ async function renderPage(cdp, job) {
       restored = waited.result?.value === true;
     }
     // 字体与图片加载完、再过两帧，布局才稳定。
-    await cdp.send(
+    const settled = await cdp.send(
       'Runtime.evaluate',
       {
         expression: `document.fonts.ready.then(() => Promise.all([...document.images].map((i) => i.complete ? 0 : new Promise((ok) => { i.onload = i.onerror = ok; }))))
@@ -620,7 +637,9 @@ async function renderPage(cdp, job) {
       sid,
       job.timeout,
     );
+    if (settled.exceptionDetails) throw new Error('等待稳定失败');
     const fontErrors = await cdp.send('Runtime.evaluate', { expression: FONT_ERRORS_JS, awaitPromise: true, returnByValue: true }, sid);
+    if (fontErrors.exceptionDetails || !Array.isArray(fontErrors.result?.value)) throw new Error('无法确认字体状态');
     const unlocked = await unlockedFonts(cdp, sid);
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
     const compat = await cdp.send('Runtime.evaluate', { expression: 'document.compatMode', returnByValue: true }, sid);
@@ -663,8 +682,9 @@ function writeDump(path, engine, caseId, p, root) {
  * @param {string} tag 组合 id
  * @returns {{ file: string, problems: Record<string, number> } | null}
  */
-export function buildDiag(pageFile, tag) {
+export function buildDiag(pageFile, tag, bookRoot = dirname(pageFile)) {
   const dir = dirname(pageFile);
+  if (!/^[a-z0-9-]+$/i.test(tag)) throw new Error('诊断组合名非法');
   /** @type {Record<string, number>} */
   const problems = {};
   /** @param {Record<string, number>} p @returns {void} */
@@ -673,7 +693,7 @@ export function buildDiag(pageFile, tag) {
   };
   let html = readFileSync(pageFile, 'utf8');
   html = html.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (_m, open, body, close) => {
-    const r = stripEngineUnloadableFontFaces(body, dir);
+    const r = stripEngineUnloadableFontFaces(body, dir, bookRoot);
     add(r.problems);
     return `${open}${r.css}${close}`;
   });
@@ -682,8 +702,10 @@ export function buildDiag(pageFile, tag) {
     const h = link.match(/href\s*=\s*(["'])([^"']*)\1/i);
     if (!h) return link;
     const cssPath = join(dir, h[2]);
+    const rel = relative(bookRoot, cssPath);
+    if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) return link;
     if (!existsSync(cssPath) || !/\.css$/i.test(cssPath)) return link;
-    const r = stripEngineUnloadableFontFaces(readFileSync(cssPath, 'utf8'), dirname(cssPath));
+    const r = stripEngineUnloadableFontFaces(readFileSync(cssPath, 'utf8'), dirname(cssPath), bookRoot);
     if (Object.keys(r.problems).length === 0) return link;
     add(r.problems);
     const suffix = `.fl-diag.${tag}.css`;
@@ -727,7 +749,7 @@ async function render(argv) {
   if (!o.chrome || !existsSync(o.chrome)) usage('需要 --chrome <chrome-headless-shell>（或环境变量 CHROME）');
   if (!Number.isInteger(o.concurrency) || o.concurrency < 1) usage('--concurrency 必须是正整数');
   if (!Number.isInteger(o.timeout) || o.timeout < 1000) usage('--timeout 必须是不少于 1000 的整数（毫秒）');
-  const manifest = readJson(join(out, 'manifest.json'));
+  const manifest = loadPrepared(out);
   /** @type {Map<string, import('./profiles.mjs').Profile>} */
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
   /** @type {Array<{ book: string, index: number, profile: string, served: any }>} */
@@ -741,6 +763,7 @@ async function render(argv) {
       }
     }
   }
+  if (jobs.length === 0) usage('没有匹配的用例');
   // 参考端走 --remote-debugging-pipe：单条 CDP 消息没有上限，大章节的 L1 一次取回。
   const { proc, transport, profile: userDir } = await launch(o.chrome, o.timeout);
   const off = onInterrupt(() => {
@@ -760,9 +783,11 @@ async function render(argv) {
         const j = jobs[next++];
         const p = /** @type {import('./profiles.mjs').Profile} */ (profiles.get(j.profile));
         const caseId = `${j.book}/${chapterDir(j.index)}/${j.profile}`;
-        const dir = caseDir(out, j.book, j.index, j.profile);
+        const dir = caseDir(join(out, manifest.run), j.book, j.index, j.profile);
+        // 渲染未完成时不能继续消费旧的通过记录。
+        writeJson(join(dir, 'render.json'), { ok: false, caseId });
         /** @type {Record<string, unknown>} */
-        const info = { caseId, book: j.book, chapter: j.index, profile: j.profile, group: p.group };
+        const info = { caseId, version: crypto.randomUUID(), book: j.book, chapter: j.index, profile: j.profile, group: p.group };
         try {
           /** @type {Awaited<ReturnType<typeof renderPage>> | null} */
           let live = null;
@@ -792,11 +817,12 @@ async function render(argv) {
           });
           writeDump(join(dir, 'frozen.json'), engine, caseId, p, ref.root);
           writeJson(join(dir, 'features.json'), ref.features);
-          // 分页脚本没等到 onRestoreComplete 就定格，页面可能停在分页途中：不能当作确定的参考答案。
-          const restoreProblems = live && !live.restored ? ['restore-timeout'] : [];
-          const problems = [...new Set([...(live?.problems ?? []), ...ref.problems, ...restoreProblems])];
+          const problems = [...new Set([...(live?.problems ?? []), ...ref.problems])];
           // 诊断变体：去掉引擎加载不了的 @font-face 后同样交给 Chromium 渲染一遍（参考端同输入）。
-          const diag = buildDiag(pageFile, j.profile);
+          if (p.staticPage && ref.compatMode !== 'CSS1Compat') problems.push('non-standard-mode');
+          if (live && !live.restored) problems.push('restore-incomplete');
+          if (live?.errors.length || ref.errors.length) problems.push('page-error');
+          const diag = buildDiag(pageFile, j.profile, join(out, manifest.run, 'books', j.book));
           if (diag) {
             const d = await renderPage(cdp, {
               url: pathToFileURL(diag.file).href,
@@ -943,10 +969,18 @@ export function classifyDiff(mism, features, refRoot) {
     for (const c of n.children ?? []) walk(c);
   };
   walk(refRoot);
+  // meta 是两端渲染环境不同，没有元素路径，不参与叶子与主因判定。
   const real = mism.filter((m) => m.kind !== 'meta');
-  const paths = [...new Set(real.map((m) => m.path))];
-  const isContainer = (p) => paths.some((q) => q !== p && (p === '' ? q !== '' : q.startsWith(`${p}/`)));
-  const leaves = real.filter((m) => STRUCTURE_KINDS.has(m.kind) || !isContainer(m.path));
+  const containers = new Set();
+  for (const { path } of real) {
+    let p = path;
+    while (p) {
+      p = p.slice(0, Math.max(0, p.lastIndexOf('/')));
+      if (containers.has(p)) break;
+      containers.add(p);
+    }
+  }
+  const leaves = real.filter((m) => STRUCTURE_KINDS.has(m.kind) || !containers.has(m.path));
   const mech = new Set();
   for (const m of leaves) for (const k of mechanismsOf(m, features, textPaths)) mech.add(k);
   const first = [...leaves].sort((x, y) => (order.get(x.path) ?? 1e9) - (order.get(y.path) ?? 1e9))[0];
@@ -1034,17 +1068,19 @@ function baseline(argv) {
   if (!o.engine) usage('需要 --engine <fl-engine>');
   if (!o.differ) usage('需要 --differ <fl-conformance>');
   const tools = { engineBin: o.engine, differ: o.differ, hyphen: o.hyphen };
-  const manifest = readJson(join(out, 'manifest.json'));
+  const manifest = loadPrepared(out);
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
   let n = 0;
   for (const b of manifest.books) {
     for (const c of b.chapters) {
       for (const pid of Object.keys(c.served)) {
         const p = profiles.get(pid);
-        const dir = caseDir(out, b.id, c.index, pid);
+        const dir = caseDir(join(out, manifest.run), b.id, c.index, pid);
         const info = readJson(join(dir, 'render.json'));
+        if (!info.version) throw new Error('上次渲染未完成，请重新执行 render');
+        writeJson(join(dir, 'baseline.json'), { caseId: info.caseId });
         /** @type {Record<string, unknown>} */
-        const res = { caseId: info.caseId };
+        const res = { caseId: info.caseId, version: info.version };
         if (!info.ok) res.skipped = 'render-failed';
         else if (info.reference !== 'ok') res.skipped = 'reference-undetermined';
         if (res.skipped) {
@@ -1100,18 +1136,19 @@ function classify(argv) {
     },
   });
   const out = outDir(o.out);
-  const manifest = readJson(join(out, 'manifest.json'));
+  const manifest = loadPrepared(out);
   let n = 0;
   for (const b of manifest.books) {
     for (const c of b.chapters) {
       for (const pid of Object.keys(c.served)) {
-        const dir = caseDir(out, b.id, c.index, pid);
+        const dir = caseDir(join(out, manifest.run), b.id, c.index, pid);
         const bp = join(dir, 'baseline.json');
         if (!existsSync(bp)) continue;
         const res = readJson(bp);
+        if (res.version !== readJson(join(dir, 'render.json')).version) continue;
         for (const [key, ref, feat] of [['strict', 'frozen', 'features'], ['diag', 'diag', 'diag.features']]) {
           const df = join(dir, `engine.${ref}.diff.json`);
-          if (!res[key] || !existsSync(df)) continue;
+          if (!res[key] || isEngineError(res[key]) || !existsSync(df)) continue;
           res[key] = classifyDiff(readJson(df), readJson(join(dir, `${feat}.json`)), readJson(join(dir, `${ref}.json`)).root);
         }
         writeJson(bp, res);
@@ -1152,12 +1189,19 @@ function effectiveOf(r) {
  * @returns {any}
  */
 export function buildSummary(manifest, load) {
+  const languageOf = (b) => {
+    const language = String(b.language ?? '').split('-')[0].toLowerCase();
+    return /^[a-z]{2,3}$/.test(language) ? language : 'und';
+  };
+  const modeOf = (mode) => ['horizontal-tb', 'vertical-rl', 'vertical-lr'].includes(mode) ? mode : undefined;
   const groupOf = new Map(manifest.profiles.map((/** @type {any} */ p) => [p.id, p.group]));
   /** @type {any[]} */
   const rows = [];
   for (const b of manifest.books) {
+    if (!b.chapters.length) throw new Error('清单没有章节');
     b.chapters.forEach((/** @type {any} */ c, /** @type {number} */ ci) => {
-      for (const pid of Object.keys(c.served)) {
+      for (const pid of groupOf.keys()) {
+        if (!Object.hasOwn(c.served, pid)) throw new Error('清单缺少已选组合');
         const { info, base } = load(b.id, c.index, pid);
         const group = groupOf.get(pid);
         rows.push({
@@ -1165,11 +1209,11 @@ export function buildSummary(manifest, load) {
           book: b.id,
           chapter: `c${ci + 1}`,
           profile: pid,
-          language: (b.language ?? 'und').split('-')[0],
-          writingMode: c.served[pid].writingMode,
+          language: languageOf(b),
+          writingMode: modeOf(c.served[pid].writingMode),
           viewMode: c.served[pid].viewMode,
           render: info.ok ? 'ok' : 'failed',
-          renderError: info.ok ? undefined : (info.errorKind ?? 'error'),
+          renderError: info.ok ? undefined : (info.errorKind ?? 'render-failed'),
           reference: info.ok ? info.reference : undefined,
           referenceProblems: info.referenceProblems,
           sourceMode: c.sourceMode,
@@ -1177,7 +1221,7 @@ export function buildSummary(manifest, load) {
           liveCompatMode: info.liveCompatMode,
           restored: info.restored,
           jsErrors: bucket(info.jsErrors),
-          freezeNotes: info.freezeNotes?.map((/** @type {string} */ n) => (n.startsWith('scrolled:') ? 'scrolled' : n)),
+          freezeNotes: info.freezeNotes && [...new Set(info.freezeNotes.map((note) => note.split(':')[0]))],
           fidelity:
             group === 'paged-reference' && base.fidelityMismatches !== undefined
               ? { ok: base.fidelityMismatches === 0, mismatches: bucket(base.fidelityMismatches), kinds: bucketKinds(base.fidelityKinds) }
@@ -1229,8 +1273,8 @@ export function buildSummary(manifest, load) {
     samplesPerBook: manifest.samples,
     books: manifest.books.map((/** @type {any} */ b) => ({
       id: b.id,
-      language: (b.language ?? 'und').split('-')[0],
-      originalWritingMode: b.originalWritingMode,
+      language: languageOf(b),
+      originalWritingMode: modeOf(b.originalWritingMode),
       embeddedFontFamilies: fontCountBucket(b.embeddedFontFamilies),
     })),
     byProfile,
@@ -1252,7 +1296,10 @@ export function groupChapters(rows) {
     const g = (out[r.group] ??= { cases: 0, judged: 0, pass: 0, chapters: new Set(), passAll: new Map(), primary: {}, any: {} });
     const key = `${r.book}/${r.chapter}`;
     g.cases++;
-    if (r.render !== 'ok' || r.reference !== 'ok') continue;
+    if (r.render !== 'ok' || r.reference !== 'ok') {
+      g.passAll.set(key, false);
+      continue;
+    }
     g.judged++;
     g.chapters.add(key);
     const eff = effectiveOf(r);
@@ -1279,8 +1326,23 @@ export function groupChapters(rows) {
   );
 }
 
-/** @param {string[]} argv @returns {void} */
-function summary(argv) {
+/** @param {{version?:string}} info @param {{version?:string}} base @returns {void} */
+export function assertSameRender(info, base) {
+  if (!info.version || info.version !== base.version) throw new Error('缺当前渲染的对照结果，请执行 baseline');
+}
+
+/** 六种主对照配置必须覆盖每本书的每个抽样章节。分页与诊断变体不计入。
+ * @param {ReturnType<typeof buildSummary>} result @returns {boolean}
+ */
+export function allPrimaryPassed(result) {
+  const group = result.byGroup.primary;
+  if (!group?.cases || group.judged !== group.cases || group.strictPass !== group.cases) return false;
+  return expandProfiles([]).filter((p) => p.group === 'primary').every(({ id }) =>
+    result.byProfile[id]?.strictPass === group.chapters);
+}
+
+/** @param {string[]} argv @param {boolean} check @returns {void} */
+function summary(argv, check) {
   const o = { out: /** @type {string | undefined} */ (undefined), inputs: /** @type {string[]} */ ([]) };
   parseArgs(argv, o, {
     '--out': (v) => {
@@ -1288,15 +1350,19 @@ function summary(argv) {
     },
   });
   const out = outDir(o.out);
-  const manifest = readJson(join(out, 'manifest.json'));
+  const manifest = loadPrepared(out);
   const result = buildSummary(manifest, (book, chapter, profile) => {
-    const dir = caseDir(out, book, chapter, profile);
-    return {
-      info: readJson(join(dir, 'render.json')),
-      base: existsSync(join(dir, 'baseline.json')) ? readJson(join(dir, 'baseline.json')) : {},
-    };
+    const dir = caseDir(join(out, manifest.run), book, chapter, profile);
+    const info = readJson(join(dir, 'render.json'));
+    const base = existsSync(join(dir, 'baseline.json')) ? readJson(join(dir, 'baseline.json')) : {};
+    assertSameRender(info, base);
+    return { info, base };
   });
   writeJson(join(out, 'summary.json'), result);
+  if (check && !allPrimaryPassed(result)) {
+    console.error('阅读器主对照未全过或组合不完整');
+    process.exitCode = 1;
+  }
   console.log(`summary → ${join(out, 'summary.json')}`);
 }
 
@@ -1311,8 +1377,8 @@ async function main(args) {
   else if (cmd === 'render') await render(rest);
   else if (cmd === 'baseline') baseline(rest);
   else if (cmd === 'classify') classify(rest);
-  else if (cmd === 'summary') summary(rest);
-  else usage('用法：host.mjs prepare|render|baseline|classify|summary …（见文件头）');
+  else if (cmd === 'summary' || cmd === 'verify') summary(rest, cmd === 'verify');
+  else usage('用法：host.mjs prepare|render|baseline|classify|summary|verify …（见文件头）');
 }
 
 if (isEntryPoint(import.meta.url)) {

@@ -5,7 +5,7 @@
 //! 元素 `path` 与文本 `node_index`。
 
 use std::borrow::Cow;
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::BTreeMap;
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
@@ -52,9 +52,30 @@ pub struct DomTree {
     pub document: NodeId,
 }
 
+/// 保存解析器判定的文档模式；既有 DomTree 字面构造和节点编号保持不变。
+#[derive(Debug, Clone)]
+pub struct ParsedDocument {
+    pub dom: DomTree,
+    pub(crate) mode: QuirksMode,
+}
+
+impl From<DomTree> for ParsedDocument {
+    fn from(dom: DomTree) -> Self {
+        Self {
+            dom,
+            mode: QuirksMode::NoQuirks,
+        }
+    }
+}
+
 impl DomTree {
-    /// 解析 HTML5 文档字符串。
+    /// 只需要 DOM 结构时使用。排版请保留 parse_document 返回的模式。
     pub fn parse(html: &str) -> DomTree {
+        Self::parse_document(html).dom
+    }
+
+    /// 使用 HTML5 树构建器判定的模式，避免从 doctype 字符串再次猜测。
+    pub fn parse_document(html: &str) -> ParsedDocument {
         let sink = ArenaSink::new();
         let parser = parse_document(sink, ParseOpts::default());
         parser.one(html)
@@ -182,6 +203,7 @@ impl DomTree {
 }
 
 struct ArenaSink {
+    mode: Cell<QuirksMode>,
     nodes: RefCell<Vec<DomNode>>,
     qual_names: RefCell<Vec<Option<QualName>>>,
 }
@@ -195,6 +217,7 @@ impl ArenaSink {
             kind: NodeKind::Document,
         };
         Self {
+            mode: Cell::new(QuirksMode::NoQuirks),
             nodes: RefCell::new(vec![doc]),
             qual_names: RefCell::new(vec![None]),
         }
@@ -223,16 +246,19 @@ impl ArenaSink {
 
 impl TreeSink for ArenaSink {
     type Handle = NodeId;
-    type Output = DomTree;
+    type Output = ParsedDocument;
     type ElemName<'a>
         = Ref<'a, QualName>
     where
         Self: 'a;
 
     fn finish(self) -> Self::Output {
-        DomTree {
-            nodes: self.nodes.into_inner(),
-            document: 0,
+        ParsedDocument {
+            dom: DomTree {
+                nodes: self.nodes.into_inner(),
+                document: 0,
+            },
+            mode: self.mode.get(),
         }
     }
 
@@ -328,7 +354,9 @@ impl TreeSink for ArenaSink {
         x == y
     }
 
-    fn set_quirks_mode(&self, _mode: QuirksMode) {}
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.mode.set(mode);
+    }
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
         let parent = self.nodes.borrow()[*sibling]

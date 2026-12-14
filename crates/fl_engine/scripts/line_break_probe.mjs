@@ -10,11 +10,14 @@
 // 用法（仓库根目录执行）：
 //   cargo build --release -p fl_engine
 //   node crates/fl_engine/scripts/line_break_probe.mjs --chrome <chrome-headless-shell>
-//        [--set dev|holdout|white-space] [--engine <fl-engine>]
+//        [--zero-width] [--set dev|holdout|white-space] [--engine <fl-engine>]
 //        [--baseline <修复前引擎输出.txt> | --baseline-engine <修复前 fl-engine>]
 //        [--reuse-chrome <已有chrome输出.txt>] [--dump-chrome <输出.txt>]
 //        [--dump-engine <输出.txt>] [--verbose]
 //
+// --zero-width 附加独立的行首复查：用同一份 Chromium width:0 结果对照 LB20a 重判后的断点，
+// 并在有 --chrome 时对所有原始不一致的边界逐个做前缀宽度复测。保留默认的整段候选、
+// --dump-engine、基线比较与退出码。此处不测量引擎字形；真实行结构另跑 layout_probe.mjs。
 // --baseline-engine 指向另一份支持 `line-breaks --input <tsv>` 的可执行文件（旧版适配见 README），
 // 与当前引擎读同一份 TSV，用来统计相对它的断点退步。
 //
@@ -142,6 +145,7 @@ function parseArgs(argv) {
     dumpChrome: null,
     dumpEngine: null,
     verbose: false,
+    zeroWidth: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -155,6 +159,7 @@ function parseArgs(argv) {
     else if (a === '--dump-chrome') opt.dumpChrome = resolve(next());
     else if (a === '--dump-engine') opt.dumpEngine = resolve(next());
     else if (a === '--verbose') opt.verbose = true;
+    else if (a === '--zero-width') opt.zeroWidth = true;
     else fail(`未知参数：${a}`);
   }
   if (!['dev', 'holdout', 'white-space'].includes(opt.set)) fail(`--set 取值无效：${opt.set}`);
@@ -320,12 +325,13 @@ document.getElementById('out').textContent=res.join('\\n');
 }
 
 /** 调用 `fl-engine line-breaks` 计算全部用例断点。 */
-function probeEngine(enginePath, cases, workDir, withWhiteSpace = false) {
+function probeEngine(enginePath, cases, workDir, withWhiteSpace = false, zeroWidth = false) {
   const tsvPath = join(workDir, 'cases.tsv');
   const cols = (c) => (withWhiteSpace ? [c.l, c.lb, c.wb, c.ws, c.t] : [c.l, c.lb, c.wb, c.t]);
   const tsv = cases.map((c) => cols(c).join('\t')).join('\n') + '\n';
   writeFileSync(tsvPath, tsv, 'utf8');
   const args = ['line-breaks', '--input', tsvPath, ...(withWhiteSpace ? ['--with-white-space'] : [])];
+  if (zeroWidth) args.push('--zero-width');
   const r = spawnSync(enginePath, args, {
     cwd: repo,
     encoding: 'utf8',
@@ -354,6 +360,12 @@ function writeOut(path, lines) {
 }
 
 function main() {
+  if (process.argv.includes('--help')) {
+    console.log('node line_break_probe.mjs --chrome <路径> [--set dev|white-space|holdout] [--baseline-engine <旧引擎>] [--zero-width]');
+    console.log('默认比较整段候选与 Chromium 的零宽换行。--zero-width 额外重判行首连字符，并对原始差异逐个定宽验证。');
+    console.log('使用 --reuse-chrome <文件> 且未传 --chrome 时，无法做定宽复查。留出集仅在冻结规则后运行一次。');
+    return;
+  }
   const opt = parseArgs(process.argv.slice(2));
   const cases = buildCases(opt.set);
   const enginePath = resolveEngineBinary(opt.engine);
@@ -454,6 +466,28 @@ function main() {
       if (!s) continue;
       const baseStr = baselineLines ? `（基线 ${s.baseMatch}/${s.total}）` : '';
       console.log(`  ${k.padEnd(20)} ${s.match}/${s.total}${baseStr}`);
+    }
+
+    if (opt.zeroWidth) {
+      const lines = probeEngine(enginePath, cases, workDir, opt.set === 'white-space', true);
+      const matched = lines.filter((line, i) => line === chromeLines[i]).length;
+      console.log('零宽行首复查（按组）：' + matched + '/' + cases.length);
+      if (opt.chrome) {
+        const checks = [];
+        for (const [i, c] of cases.entries()) {
+          if (chromeLines[i] === engineLines[i]) continue;
+          const ch = parseBreaks(chromeLines[i]);
+          const en = parseBreaks(engineLines[i]);
+          for (const k of new Set([...ch, ...en])) {
+            if (ch.has(k) !== en.has(k)) checks.push({ ...c, k, candidate: en.has(k) });
+          }
+        }
+        const fit = verifyFitWidth(opt.chrome, checks, workDir);
+        const same = fit.filter((value, i) => value === checks[i].candidate).length;
+        const unknown = fit.filter((value) => value === null).length;
+        console.log('原始差异定宽复查（按边界）：' + same + '/' + checks.length +
+          ' 与整段候选一致，' + (checks.length - same - unknown) + ' 不一致，' + unknown + ' 无法判断');
+      }
     }
 
     if (opt.verbose && misses.size > 0) {

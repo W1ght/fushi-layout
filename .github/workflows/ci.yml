@@ -31,6 +31,20 @@ jobs:
       - name: ratchet 守卫（引擎接入前用基线自检格式）
         run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
 
+  windows-painter:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Windows 原生绘制与字体轴测试
+        run: |
+          node conformance/fonts/fetch_fonts.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine -- --include-ignored
+
   reference:
     outputs:
       l1_report: ${{ steps.engine.outputs.report }}
@@ -57,15 +71,13 @@ jobs:
           node --check conformance/reference/matrix_inject.mjs
           node --check conformance/reference/common.mjs
           node --check conformance/reference/steps.mjs
-          node --check crates/fl_engine/scripts/conformance.mjs
-          node --test crates/fl_engine/scripts/conformance_output.test.mjs
           node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs
           node --test conformance/reference/batch.test.mjs
           node --test crates/fl_engine/scripts/conformance_issues.test.mjs
           for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/fushi/classify.test.mjs
-          node --check conformance/hosts/reader/host.mjs
-          node --test conformance/hosts/reader/fontlock.test.mjs conformance/hosts/reader/host.test.mjs
+          for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done
+          node --test conformance/hosts/reader/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/reference/extract.stress.test.mjs
       - name: 安装锁定版本的 Chrome for Testing
         env:
           CHROME_VERSION: '158.0.8127.88'
@@ -103,14 +115,15 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      - name: 用锁定字体检查词典宿主的符号覆盖
-        run: node --test conformance/hosts/fushi/fonts.test.mjs
+      - name: 字体覆盖与宿主快照测试
+        run: node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
       - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
         # #41：基线提取单并发，独立的 extract.browser.test.mjs 仍验证并发窗口。
         run: node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 conformance/corpus
       - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
         run: |
           node --check conformance/fonts/fetch_fonts.mjs
+          node --test conformance/corpus/wpt/collect_evidence.test.mjs conformance/corpus/wpt/isolate_reftests.test.mjs
           node --check conformance/corpus/wpt/wpt_manifest.mjs
           node --check conformance/corpus/wpt/verify_reftests.mjs
           node --check conformance/corpus/wpt/check_upstream.mjs
@@ -122,6 +135,33 @@ jobs:
           node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1
           --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5
           --writing-mode vertical-rl --theme dark --ui-scale 1 conformance/corpus
+      - name: 引擎核心矩阵 L1、CPU L2 与引擎 WPT L3
+        run: |
+          # 独立目录保留引擎所用的串行参考帧，避免覆写上面的参考端自检产物。
+          status=0
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1 --jobs 2 \
+            --reference conformance/out/engine-reference || status=$?
+          case "$status" in
+            0) ;;
+            1) echo '::warning::三层对照尚未全过，不能切换宿主。详见 engine-checks.json' ;;
+            *) exit "$status" ;;
+          esac
+          cat conformance/out/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
+          FL_ENGINE="$PWD/target/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
+          FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
+            cargo test --release --locked -p fl_engine -- --ignored
+          target/release/fl-conformance ratchet check conformance/ratchet.json conformance/out/engine-results.json
+      - name: 保存引擎对照报告
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: engine-conformance
+          path: |
+            conformance/out/engine-summary.md
+            conformance/out/engine-*.json
+            conformance/out/engine*/**/*.diff
+            conformance/out/engine*/**/*.pixel.json
+          retention-days: 14
       # 失败时也上传截图，便于看差异图。
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

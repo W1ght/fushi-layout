@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>button 不继承 letter-spacing / word-spacing / text-transform（HTML §15.3.10 Form controls）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+/* 父容器设置三项可继承的排版属性：段落照常继承，button 被 UA 样式重置为初始值。
+ * text-indent 的重置同样写在 UA 样式里，但引擎尚未实现 text-indent，这里不覆盖。 */
+.inherited-host {
+  width: 280px;
+  letter-spacing: 3px;
+  word-spacing: 10px;
+  text-transform: uppercase;
+}
+.inherited-host p {
+  margin: 0 0 8px;
+  border: 1px solid;
+}
+/* 按钮字号改成整数：UA 的 13.333333px 下引擎与 Chromium 的字形前进量有 1/64px 级差异（与本用例
+ * 无关的另一类问题，不带任何 spacing 的 span 同样复现），这里只验证继承与重置。 */
+.inherited-host button {
+  font-family: var(--fl-font-latin);
+  font-size: 14px;
+  margin: 0 0 8px;
+}
+/* 作者样式在 button 上写 inherit 或具体值时胜过 UA 的重置。 */
+.btn-inherit {
+  letter-spacing: inherit;
+  word-spacing: inherit;
+  text-transform: inherit;
+}
+.btn-custom {
+  width: 200px;
+  letter-spacing: 2px;
+  word-spacing: 6px;
+  text-transform: capitalize;
+}
+</style>
+</head>
+<body>
+<div class="inherited-host">
+  <p>alpha beta paragraph inherits spacing</p>
+  <div><button>alpha beta reset</button></div>
+  <div><button class="btn-inherit">alpha beta inherit</button></div>
+  <div><button class="btn-custom">alpha beta custom</button></div>
+</div>
+</body>
+</html>

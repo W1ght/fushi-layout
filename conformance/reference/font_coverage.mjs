@@ -2,7 +2,7 @@
 //
 // Chromium 参考端用 CSS.getPlatformFontsForNode 直接问排版引擎每个节点实际用了哪些字体，是精确的。
 // WebKit 经 Playwright 没有等价接口，这里按 CSS 字体匹配规则做一个保守的静态判定：
-// 1. 锁定字体 = conformance/fonts/fonts.css 里的 @font-face（族名 → 文件 → cmap 覆盖 + unicode-range）；
+// 1. 锁定字体 = fonts.json 登记且通过哈希校验的各样式表中的 @font-face（族名 → 文件 → cmap 覆盖 + unicode-range）；
 // 2. 页面里每段会被渲染的文字（文本节点、::before / ::after 的 content、::marker、着重号、省略号、
 //    自动断字连字符、表单控件的值与占位符）连同它的计算后 font-family 列表一起取出；
 // 3. 逐个扩展字素簇按 font-family 顺序找第一个能覆盖它的族：
@@ -12,6 +12,7 @@
 // 4. 用到的锁定族必须在 document.fonts 里有 status === 'loaded' 的 FontFace（没链接 fonts.css 时
 //    同名族会被当成本地字体名去系统里找）。
 // 宁可红：模型拿不准的情况（未知的 list-style-type 等）一律判失败。不等价之处见 docs/conformance.md。
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
@@ -22,12 +23,45 @@ import { LAYER_ORDER_ATTR } from './matrix_inject.mjs';
 /** @typedef {{ usages: TextUsage[], faces: Array<{ family: string, status: string }>, unknown: string[] }} PageFontReport */
 
 /**
+ * format 14 的 U+FE0F（VS16）记录。单色 cmap 命中 U+2764 并不能保证「❤️」不回退。
+ * 默认映射仍须在主 cmap 命中，非默认映射须有非零字形；调用方会另查主 cmap 与 unicode-range。
+ * @param {DataView} dv
+ * @param {number} base
+ * @param {Set<number>} out
+ */
+function collectEmojiVariants(dv, base, out) {
+  const u24 = (p) => dv.getUint16(p) * 256 + dv.getUint8(p + 2);
+  for (let i = 0; i < dv.getUint32(base + 6); i++) {
+    const record = base + 10 + i * 11;
+    if (u24(record) !== 0xfe0f) continue;
+    const defaults = dv.getUint32(record + 3);
+    const alternates = dv.getUint32(record + 7);
+    if (defaults) {
+      const start = base + defaults;
+      for (let j = 0; j < dv.getUint32(start); j++) {
+        const p = start + 4 + j * 4;
+        const cp = u24(p);
+        for (let k = 0; k <= dv.getUint8(p + 3); k++) out.add(cp + k);
+      }
+    }
+    if (alternates) {
+      const start = base + alternates;
+      for (let j = 0; j < dv.getUint32(start); j++) {
+        const p = start + 4 + j * 5;
+        if (dv.getUint16(p + 3)) out.add(u24(p));
+      }
+    }
+  }
+}
+
+/**
  * 解析 TrueType / OpenType 字体的 cmap，返回映射到非 0 字形的码位集合。
  * 支持 (3,10)/(0,4)/(0,6) 的 format 12 与 (3,1)/(0,3)/(0,*) 的 format 4。
  * @param {Uint8Array} buf
+ * @param {Set<number>} [emojiVariants] 需要收集 VS16 记录时传入空集合
  * @returns {Set<number>}
  */
-export function parseCmap(buf) {
+export function parseCmap(buf, emojiVariants) {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const numTables = dv.getUint16(4);
   let cmapOffset = -1;
@@ -46,6 +80,9 @@ export function parseCmap(buf) {
     const encoding = dv.getUint16(rec + 2);
     const offset = cmapOffset + dv.getUint32(rec + 4);
     const format = dv.getUint16(offset);
+    if (emojiVariants && platform === 0 && encoding === 5 && format === 14) {
+      collectEmojiVariants(dv, offset, emojiVariants);
+    }
     let score = 0;
     if (format === 12 && (platform === 0 || (platform === 3 && encoding === 10))) score = 2;
     else if (format === 4 && (platform === 0 || (platform === 3 && encoding === 1))) score = 1;
@@ -101,16 +138,13 @@ export function parseCmap(buf) {
  */
 export function parseUnicodeRange(v) {
   return v.split(',').map((part) => {
-    const t = part.trim().replace(/^u\+/i, '');
-    if (t.includes('?')) {
-      return /** @type {[number, number]} */ ([
-        Number.parseInt(t.replaceAll('?', '0'), 16),
-        Number.parseInt(t.replaceAll('?', 'F'), 16),
-      ]);
-    }
-    const [a, b] = t.split('-');
-    const lo = Number.parseInt(a, 16);
-    return /** @type {[number, number]} */ ([lo, b === undefined ? lo : Number.parseInt(b, 16)]);
+    const m = /^u\+([0-9a-f]{1,6})(?:-([0-9a-f]{1,6}))?$/i.exec(part.trim());
+    const wildcard = /^u\+([0-9a-f]*\?{1,5})$/i.exec(part.trim())?.[1];
+    if (!m && (!wildcard || wildcard.length > 6)) throw new Error('非法 unicode-range：' + part);
+    const lo = Number.parseInt(m ? m[1] : wildcard.replaceAll('?', '0'), 16);
+    const hi = Number.parseInt(m ? (m[2] ?? m[1]) : wildcard.replaceAll('?', 'F'), 16);
+    if (lo > hi || hi > 0x10ffff) throw new Error('非法 unicode-range：' + part);
+    return /** @type {[number, number]} */ ([lo, hi]);
   });
 }
 
@@ -137,30 +171,52 @@ export function parseLockedFaces(css, baseDir) {
 
 /**
  * 锁定字体覆盖表：族名（小写）→ 若干 { cmap, ranges }。
- * @typedef {Map<string, Array<{ cmap: Set<number>, ranges: Array<[number, number]> | null }>>} Coverage
+ * @typedef {Map<string, Array<{ cmap: Set<number>, emojiVariants?: Set<number>, ranges: Array<[number, number]> | null }>>} Coverage
  */
 
 /**
- * 读取 fonts.css 及其字体文件，构建覆盖表。
+ * 读取主样式表与清单登记的宿主附加样式表。浏览器只加载页面实际需要的字体；
+ * 这里校验每个文件的族名、来源样式表和哈希，实际使用的族还须通过页面加载状态检查。
  * @param {string} fontsCssPath
  * @returns {Coverage}
  */
 export function loadLockedCoverage(fontsCssPath) {
-  const faces = parseLockedFaces(readFileSync(fontsCssPath, 'utf8'), dirname(fontsCssPath));
+  const dir = dirname(fontsCssPath);
+  const manifest = JSON.parse(readFileSync(resolve(dir, 'fonts.json'), 'utf8'));
+  const entries = new Map();
+  const sheets = new Map([['fonts.css', fontsCssPath]]);
+  for (const f of manifest.files) {
+    if (f.stylesheet === 'supplemental.css') sheets.set(f.stylesheet, resolve(dir, f.stylesheet));
+    const path = resolve(dir, 'files', f.file);
+    if (entries.has(path)) throw new Error(`重复登记字体：${f.file}`);
+    entries.set(path, f);
+  }
   /** @type {Coverage} */
   const cov = new Map();
-  for (const f of faces) {
-    let buf;
-    try {
-      buf = readFileSync(f.file);
-    } catch {
-      throw new Error(`锁定字体文件不存在：${f.file}（先跑 node conformance/fonts/fetch_fonts.mjs）`);
+  for (const [sheet, path] of sheets) {
+    for (const f of parseLockedFaces(readFileSync(path, 'utf8'), dir)) {
+      const entry = entries.get(f.file);
+      if (!entry || entry.family !== f.family || (entry.stylesheet ?? 'fonts.css') !== sheet) {
+        throw new Error(`${sheet} 字体声明与 fonts.json 不符：${f.family} ${f.file}`);
+      }
+      entries.delete(f.file);
+      let buf;
+      try {
+        buf = readFileSync(f.file);
+      } catch {
+        throw new Error(`锁定字体文件不存在：${f.file}（先跑 node conformance/fonts/fetch_fonts.mjs）`);
+      }
+      if (createHash('sha256').update(buf).digest('hex') !== entry.sha256) {
+        throw new Error(`锁定字体哈希不符：${f.file}（请重跑 node conformance/fonts/fetch_fonts.mjs）`);
+      }
+      const key = f.family.toLowerCase();
+      const list = cov.get(key) ?? [];
+      const emojiVariants = new Set();
+      list.push({ cmap: parseCmap(buf, emojiVariants), emojiVariants, ranges: f.ranges });
+      cov.set(key, list);
     }
-    const key = f.family.toLowerCase();
-    const list = cov.get(key) ?? [];
-    list.push({ cmap: parseCmap(buf), ranges: f.ranges });
-    cov.set(key, list);
   }
+  if (entries.size) throw new Error(`缺少锁定字体声明：${[...entries.keys()].join('、')}`);
   return cov;
 }
 
@@ -184,7 +240,7 @@ const IGNORABLE =
   /[\0-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFF8\u{1BCA0}-\u{1BCA3}\u{E0000}-\u{E0FFF}]/u;
 
 /**
- * @param {Array<{ cmap: Set<number>, ranges: Array<[number, number]> | null }>} faces
+ * @param {Array<{ cmap: Set<number>, emojiVariants?: Set<number>, ranges: Array<[number, number]> | null }>} faces
  * @param {number} cp
  * @returns {boolean}
  */
@@ -211,6 +267,10 @@ export function findFontProblems(report, cov) {
         .filter((ch) => !IGNORABLE.test(ch))
         .map((ch) => (ch === ' ' ? 0x20 : /** @type {number} */ (ch.codePointAt(0))));
       if (cps.length === 0) continue;
+      // 默认文本呈现的符号后接 VS16 时，需要字体显式提供相应变体。原本以 emoji 呈现的字符不强制。
+      const variants = [...segment.matchAll(/(\p{Emoji})\uFE0F/gu)]
+        .filter((m) => !/\p{Emoji_Presentation}/u.test(m[1]))
+        .map((m) => m[1].codePointAt(0));
       const shown = JSON.stringify(segment);
       let resolved = false;
       for (const name of families) {
@@ -221,6 +281,7 @@ export function findFontProblems(report, cov) {
           break;
         }
         if (!familyCovers(faces, cps[0])) continue;
+        if (variants.some((cp) => !faces.some((f) => f.emojiVariants?.has(cp) && familyCovers([f], cp)))) continue;
         usedLocked.add(name.toLowerCase());
         const missing = cps.filter((cp) => !familyCovers(faces, cp));
         if (missing.length > 0) {

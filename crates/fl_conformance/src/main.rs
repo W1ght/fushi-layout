@@ -33,7 +33,7 @@ use fl_tree::LayoutDump;
 const USAGE: &str = "用法：
   fl-conformance diff <参考.json> <被测.json> [--tolerance <px>]
   fl-conformance coverage <conformance 目录>
-  fl-conformance matrix <matrix.toml> [--core-only] [--active-dims] [--json]
+  fl-conformance --batch-jsonl (标准输入逐行传入对照 argv 数组)\n  fl-conformance matrix <matrix.toml> [--core-only] [--active-dims] [--json]
   fl-conformance batch <corpus 目录> <参考目录> <被测目录> [--matrix <matrix.toml>] [--core-only] [--active-dims] [--variant <id>] [--scope <语料子目录或用例>]... [--baseline <ratchet.json>] [--tolerance <px>] [--ratchet-out <结果.json>] [--report-out <报告.json>]
   fl-conformance fuzz generate <输出目录> [--script <文字|all>] [--count <N>] [--seed <S>] [--fonts-css <相对路径>]
   fl-conformance fuzz reduce <失败用例.html> --cmd <校验命令> [--out <最小用例.html>] [--archive-corpus <corpus 目录>]
@@ -67,6 +67,7 @@ fn read(path: &str) -> Result<String, String> {
 
 fn run(argv: &[&str]) -> Result<bool, String> {
     match argv {
+        ["--batch-jsonl"] => batch_compare(std::io::stdin().lock(), std::io::stdout().lock()),
         ["-h" | "--help"] => {
             println!("{USAGE}");
             Ok(true)
@@ -83,22 +84,10 @@ fn run(argv: &[&str]) -> Result<bool, String> {
                 }
                 _ => return Err(USAGE.to_owned()),
             };
-            let r = LayoutDump::from_json(&read(reference)?)?;
-            let a = LayoutDump::from_json(&read(actual)?)?;
-            let mismatches = diff::compare(&r, &a, tolerance);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&mismatches).expect("Mismatch 序列化不会失败")
-            );
-            if let Some(delta) = diff::max_rect_delta(&mismatches) {
-                eprintln!(
-                    "{} 处不一致（最大几何偏差 {delta:.4} px）",
-                    mismatches.len()
-                );
-            } else {
-                eprintln!("{} 处不一致", mismatches.len());
-            }
-            Ok(mismatches.is_empty())
+            let (passed, json, summary) = geometry(reference, actual, tolerance)?;
+            println!("{json}");
+            eprintln!("{summary}");
+            Ok(passed)
         }
         ["pixel-diff", reference, actual, rest @ ..] => run_pixel_diff(reference, actual, rest),
         ["coverage", dir] => {
@@ -697,7 +686,11 @@ fn run_local_dict(entries_dir: &str, rest: &[&str]) -> Result<bool, String> {
     Ok(report.failed == 0)
 }
 
-fn run_pixel_diff(reference: &str, actual: &str, rest: &[&str]) -> Result<bool, String> {
+fn pixel_report(
+    reference: &str,
+    actual: &str,
+    rest: &[&str],
+) -> Result<pixel::PixelDiffReport, String> {
     let mut layout_path: Option<&str> = None;
     let mut exact = false;
     let mut diff_out: Option<&str> = None;
@@ -755,6 +748,11 @@ fn run_pixel_diff(reference: &str, actual: &str, rest: &[&str]) -> Result<bool, 
         mask.to_debug_image().write_png(Path::new(out_path))?;
     }
 
+    Ok(report)
+}
+
+fn run_pixel_diff(reference: &str, actual: &str, rest: &[&str]) -> Result<bool, String> {
+    let report = pixel_report(reference, actual, rest)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&report).expect("PixelDiffReport 序列化不会失败")
@@ -770,4 +768,67 @@ fn run_pixel_diff(reference: &str, actual: &str, rest: &[&str]) -> Result<bool, 
         report.masked_pixels
     );
     Ok(report.passed)
+}
+
+fn geometry(
+    reference: &str,
+    actual: &str,
+    tolerance: f64,
+) -> Result<(bool, String, String), String> {
+    let r = LayoutDump::from_json(&read(reference)?)?;
+    let a = LayoutDump::from_json(&read(actual)?)?;
+    let mismatches = diff::compare(&r, &a, tolerance);
+    let json = serde_json::to_string_pretty(&mismatches).map_err(|e| e.to_string())?;
+    let summary = if let Some(delta) = diff::max_rect_delta(&mismatches) {
+        format!(
+            "{} 处不一致（最大几何偏差 {delta:.4} px）",
+            mismatches.len()
+        )
+    } else {
+        format!("{} 处不一致", mismatches.len())
+    };
+    Ok((mismatches.is_empty(), json, summary))
+}
+
+/// 每条比对都使用同一个严格判据。大差异直接落盘，管道只传索引、通过状态和像素计数。
+fn batch_compare(
+    reader: impl std::io::BufRead,
+    mut out: impl std::io::Write,
+) -> Result<bool, String> {
+    let mut all = true;
+    for (index, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        let args: Vec<String> = serde_json::from_str(&line)
+            .map_err(|e| format!("第 {} 条比对命令无效：{e}", index + 1))?;
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (passed, failed) = match argv.as_slice() {
+            ["diff", reference, actual, "--report", path] => {
+                let (ok, json, summary) = geometry(reference, actual, diff::DEFAULT_TOLERANCE)?;
+                if !ok {
+                    fs::write(path, format!("{json}\n{summary}\n"))
+                        .map_err(|e| format!("写不了 {path}：{e}"))?;
+                }
+                (ok, None)
+            }
+            ["pixel-diff", reference, actual, "--layout", layout, "--report", path] => {
+                let report = pixel_report(reference, actual, &["--layout", layout])?;
+                if !report.passed {
+                    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                    fs::write(path, format!("{json}\n"))
+                        .map_err(|e| format!("写不了 {path}：{e}"))?;
+                }
+                (report.passed, Some(report.failed_pixels))
+            }
+            ["pixel-diff", reference, actual, "--exact"] => {
+                let report = pixel_report(reference, actual, &["--exact"])?;
+                (report.passed, Some(report.failed_pixels))
+            }
+            _ => return Err(format!("第 {} 条比对命令不支持", index + 1)),
+        };
+        all &= passed;
+        let response =
+            serde_json::json!({"index":index,"status":if passed{0}else{1},"failedPixels":failed});
+        writeln!(out, "{response}").map_err(|e| e.to_string())?;
+    }
+    Ok(all)
 }

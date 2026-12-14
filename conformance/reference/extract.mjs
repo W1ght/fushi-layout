@@ -25,7 +25,7 @@
 // - 页面尝试发起 http/https 外网请求（load 前后、每个交互步骤后均检查，直到写出参考答案前）；
 // - 交互步骤声明非法、找不到目标元素或目标类型不符。
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -49,6 +49,7 @@ import {
   validateMatrixCli,
   writeReference,
 } from './common.mjs';
+import { LOCKED_STYLESHEET, preloadExpression } from './preload_fonts.mjs';
 import { buildMatrixInjectScript } from './matrix_inject.mjs';
 import { SETTLE_JS, STEPS_SOURCE_JS, buildStepExecJs, parseStepBlocks, stepVariantId } from './steps.mjs';
 
@@ -438,6 +439,7 @@ export async function navigateAndWaitLoad(cdp, sid, url) {
  *   vw: number,
  *   vh: number,
  *   dpr: number,
+ *   hostRowGroups?: string,
  * }} ExtractContext
  */
 
@@ -585,7 +587,7 @@ export async function createPageTarget(cdp) {
  * @param {ExtractContext} ctx
  * @returns {Promise<string>}
  */
-async function extractCase(cdp, file, caseId, ctx) {
+export async function extractCase(cdp, file, caseId, ctx) {
   const targetId = await createPageTarget(cdp);
   /** @type {() => void} */
   let offFetch = () => {};
@@ -606,10 +608,19 @@ async function extractCase(cdp, file, caseId, ctx) {
 
     /** @type {string[]} */
     const blockedUrls = [];
+    let preloadError;
     offFetch = cdp.on('Fetch.requestPaused', sid, (params) => {
       const url = params.request?.url ?? '';
       if (ALLOWED_LOCAL_SCHEMES.test(url)) {
-        cdp.send('Fetch.continueRequest', { requestId: params.requestId }, sid).catch(() => {});
+        const resume = () => cdp.send('Fetch.continueRequest', { requestId: params.requestId }, sid).catch(() => {});
+        if (params.resourceType === 'Stylesheet' && url === LOCKED_STYLESHEET) {
+          // 只暂停声明字体的样式表；字体请求和并发的其它文档仍然正常通过。
+          void preloadExpression(file).then((expression) => {
+            if (expression) return evaluateOrThrow(cdp, sid, expression, '预热锁定字体');
+          }).catch((error) => { preloadError = error; }).finally(resume);
+        } else {
+          void resume();
+        }
         return;
       }
       blockedUrls.push(url || 'unknown');
@@ -618,7 +629,24 @@ async function extractCase(cdp, file, caseId, ctx) {
         .catch(() => {});
     });
 
+    // 仅显式传入结构清单的离线宿主快照启用。常规语料和 WPT 保持原提取流程。
+    if (ctx.hostRowGroups !== undefined) {
+      const { isOfflineSnapshot, validateGroups } = await import('../hosts/fushi/offline.mjs');
+      validateGroups(ctx.hostRowGroups);
+      if (!caseId.startsWith('external/') || !isOfflineSnapshot(readFileSync(file, 'utf8'))) {
+        throw new Error('结构回放仅适用于离线宿主快照');
+      }
+      await cdp.send('Network.enable', {}, sid);
+      await cdp.send('Network.emulateNetworkConditions', {
+        offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0,
+      }, sid);
+    }
     await navigateAndWaitLoad(cdp, sid, pathToFileURL(file).href);
+    if (ctx.hostRowGroups !== undefined) {
+      const { restoreExpression } = await import('../hosts/fushi/offline.mjs');
+      await evaluateOrThrow(cdp, sid, restoreExpression(ctx.hostRowGroups), '恢复宿主直接行');
+    }
+    if (preloadError) throw preloadError;
     assertNoBlockedRequests(blockedUrls, 'load 前');
 
     const blocks = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, STEPS_SOURCE_JS, '读取交互步骤'));
@@ -641,7 +669,11 @@ async function extractCase(cdp, file, caseId, ctx) {
 }
 
 async function main() {
-  const opt = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const groupFlag = argv.indexOf('--host-row-groups');
+  const hostRowGroups = groupFlag < 0 ? undefined : argv.splice(groupFlag, 2)[1];
+  if (groupFlag >= 0 && !hostRowGroups) usage('--host-row-groups 缺少清单');
+  const opt = parseArgs(argv);
   /** @type {string[]} */
   let cases = [];
   try {
@@ -650,6 +682,7 @@ async function main() {
     usage(e instanceof Error ? e.message : String(e));
   }
   if (cases.length === 0) usage('没有找到任何 .html 用例');
+  if (hostRowGroups !== undefined && cases.length !== 1) usage('行组清单需要唯一的离线宿主快照');
   const { vw, vh, variant } = matrixVariant(opt);
   const injectScript = buildMatrixInjectScript(opt);
   const { proc, transport, profile } = await launch(opt.chrome, opt.timeout);
@@ -662,7 +695,7 @@ async function main() {
     const { product } = await cdp.send('Browser.getVersion');
     const engine = `chromium/${product.split('/')[1] ?? product}`;
     /** @type {ExtractContext} */
-    const ctx = { engine, variant, injectScript, out: opt.out, vw, vh, dpr: opt.dpr };
+    const ctx = { engine, variant, injectScript, out: opt.out, vw, vh, dpr: opt.dpr, hostRowGroups };
 
     let nextIndex = 0;
     const worker = async () => {

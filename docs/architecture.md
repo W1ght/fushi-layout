@@ -1,13 +1,13 @@
 # 架构（草案）
 
-> 引擎本体尚未开工。本文是方向，具体 crate 划分由第一批 PR 在 issue 里讨论确定。
+当前实现由四个 crate 组成。fl_engine 负责解析与排版，fl_tree 定义对照格式，fl_conformance 负责矩阵、差异与覆盖，fl_script 在单独的 QuickJS 运行时处理离线词典脚本。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
 
 ## 边界
 
 - **输入**：HTML 字符串 + CSS + 字体集 + 视口参数，以及词典条目自带的脚本（见下「脚本」）。
-- **输出**：显示列表（字形 run、矩形、边框、图片引用）+ L1 布局树（`fl-tree/1`，供对照）。
-- **绘制在 Fushi 侧**：Flutter（Impeller）按显示列表绘制。引擎不依赖任何 GPU / 窗口系统。
-- 与 Fushi 的接口遵守 Fushi「Rust 胖核心、Flutter 薄 UI」规则：C ABI + `dart:ffi`，粗粒度命令（加载文档、设视口、分页、命中测试、取选区）+ 快照，不逐元素跨边界。
+- **输出**：[版本化显示列表](display.md)（字形 run、矩形、边框、图片引用）+ L1 布局树（`fl-tree/1`，供对照）。
+- **宿主目标**：Flutter（Impeller）按显示列表绘制。引擎不依赖 GPU 或窗口系统。命令行自测使用 CPU 绘制，Flutter 接入和像素验证尚未完成。
+- 计划中的 Fushi 接口遵守 Fushi「Rust 胖核心、Flutter 薄 UI」规则：C ABI + `dart:ffi`，粗粒度命令（加载文档、设视口、分页、命中测试、取选区）+ 快照，不逐元素跨边界。
 
 ## 流水线
 
@@ -25,19 +25,10 @@ HTML 解析 → 样式（级联 / 计算值）→ 盒树 → 布局（块 / 行�
 - 竖排：`writing-mode`、`text-orientation`、纵中横、标点按地区的位置（日 / 简体 / 港台不同）。
 - ruby：只渲染来源自带的 `<ruby>`，**不做任何自动注音**（Fushi 功能黑名单）。
 
-## 脚本（词典条目）
+## 脚本与资源
 
-MDX 词典条目常自带脚本（常见 jQuery），因此引擎内嵌 JS 引擎（QuickJS，经 `rquickjs`；2026-12-11 在 #18 按实测裁定，见 [script-engine.md](script-engine.md)）并实现词典用 DOM 子集，验收标准是跑通 jQuery 与抽样词典脚本。详见 [dictionaries.md](dictionaries.md#脚本)。脚本只能改 DOM / 样式，不能联网；`entry://`、`sound://` 等交给宿主。
+[fl_script](../crates/fl_script/README.md) 运行词典 DOM 子集，选型和基准数据见[脚本引擎](script-engine.md)。命令行对照仅对仓库离线词典开放脚本回放。外链脚本由内存资源表提供，查词和音频动作只记录。宿主对照走独立的真实页面快照路径。
 
-## 样式层
+## 数据流
 
-本机词典样式表抽样显示 `var()`、伪元素、`:nth-child`、`:hover`、flex、定位、transform 都是高频（[dictionaries.md](dictionaries.md#抽样词典-css-实际用到什么)），自研 CSS 子集撑不住，样式层倾向直接采用 Stylo。
-
-## 候选依赖（待评估，需实测再定）
-
-- 样式：Stylo（Servo 的 CSS 引擎，MPL-2.0，与本仓库同许可）；
-- 脚本：QuickJS（rquickjs，已选定，见 [script-engine.md](script-engine.md)；Boa 仅留作基准对照）；
-- 布局：Taffy（弹性 / 网格）+ 自研块 / 行内 / 竖排；
-- 文本：ICU4X、HarfBuzz 的 Rust 实现、Parley 的部分组件。
-
-每个候选进来前先用对照框架跑冒烟语料，证明它在 T0 文字上能达到或可以修到 L1 100%。
+HTML 由 html5ever 构建 DOM。作者样式、UA 样式和矩阵基准层共同决定计算值。ICU4X、unicode-bidi 和 rustybuzz 负责切分、双向处理和整形。布局阶段保存元素、字素片段和按节点索引的绘制记录，定位结束后按树序建立绘制帧。对照导出由 export.rs 单独处理，伪元素参与布局而不改变原始文档中的路径。CLI 可同时输出几何、绘制命令和 PNG。

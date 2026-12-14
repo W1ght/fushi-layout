@@ -23,12 +23,9 @@
 @font-face { font-family: "FL Noto Sans Telugu"; src: url("files/NotoSansTelugu.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans Gujarati"; src: url("files/NotoSansGujarati.ttf"); font-weight: 100 900; }
 @font-face { font-family: "FL Noto Sans Sinhala"; src: url("files/NotoSansSinhala.ttf"); font-weight: 100 900; }
-@font-face { font-family: "FL Noto Sans Math"; src: url("files/NotoSansMath.ttf"); }
-@font-face { font-family: "FL Noto Sans Symbols 2"; src: url("files/NotoSansSymbols2.ttf"); }
 @font-face { font-family: "FL Noto Color Emoji"; src: url("files/NotoColorEmoji.ttf"); }
 @font-face { font-family: "FL Noto Sans Mongolian"; src: url("files/NotoSansMongolian.ttf"); }
 @font-face { font-family: "FL Noto Emoji"; src: url("files/NotoEmoji.ttf"); font-weight: 300 700; }
-@font-face { font-family: "FL Plangothic P1"; src: url("files/PlangothicP1.ttf"); }
 @font-face { font-family: "FL Ahem"; src: url("files/Ahem.ttf"); }
 
 :root {

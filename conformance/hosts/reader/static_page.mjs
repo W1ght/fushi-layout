@@ -18,7 +18,8 @@ const { QUIRKS_PUBLIC_PREFIXES, QUIRKS_SYSTEM_ID, HTML401_FRAMESET_TRANSITIONAL,
 const QUIRKS_PUBLIC_EXACT = new Set(ids.QUIRKS_PUBLIC_EXACT);
 
 // 文档开头可以出现在 doctype 之前、不影响模式判定的部分：BOM、空白、XML 声明（HTML 解析下是注释）、注释。
-const LEADING_RE = /^(?:﻿|\s+|<\?[^>]*>|<!--[\s\S]*?-->)*/;
+// 空白只认 HTML 的 ASCII 空白（U+00A0 等是文本，会让文档落入 quirks）。
+const LEADING_RE = /^(?:﻿|[\t\n\f\r ]+|<\?[^>]*>|<!--[\s\S]*?-->)*/;
 // PUBLIC / SYSTEM 关键字与标识符之间缺空白只是解析错误，标识符照样生效（HTML 规范「after DOCTYPE
 // public keyword」等状态），所以这里用 `\s*`。
 const DOCTYPE_RE =
@@ -56,8 +57,8 @@ export function htmlDocumentMode(html) {
 }
 
 /**
- * 用 HTML 解析器 + 标准模式近似 XML 解析：去掉开头的 XML 声明与原 doctype，统一换成 `<!DOCTYPE html>`。
- * 开头的注释保留（不是元素，不影响 L1 路径）。
+ * 用 HTML 解析器 + 标准模式近似 XML 解析：去掉开头的 XML 声明与原 doctype（含内部子集），统一换成
+ * `<!DOCTYPE html>`。开头的注释保留（不是元素，不影响 L1 路径）。
  * @param {string} html
  * @returns {string}
  */

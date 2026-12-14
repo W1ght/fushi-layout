@@ -1,0 +1,687 @@
+//! 横排装饰。旧显示列表保留矩形，新帧利用已有内嵌 SVG 路径表示曲线和虚线。
+use super::{ComputedStyle, DisplayItem, FontMetrics, LoadedFont, PositionedGlyph};
+use crate::style::decoration::Pattern;
+use rustybuzz::ttf_parser::GlyphId;
+
+#[cfg(all(windows, feature = "windows-skia"))]
+#[path = "windows_ink.rs"]
+mod windows_ink;
+#[cfg(all(windows, feature = "windows-skia"))]
+#[path = "windows_wave.rs"]
+mod windows_wave;
+
+pub(super) enum InkSource {
+    Portable,
+    #[cfg(all(windows, feature = "windows-skia"))]
+    Windows(windows_ink::Ink),
+}
+
+impl InkSource {
+    pub(super) fn new(mode: crate::frame::RasterMode) -> Self {
+        match mode {
+            crate::frame::RasterMode::Portable => Self::Portable,
+            #[cfg(all(windows, feature = "windows-skia"))]
+            crate::frame::RasterMode::Windows => Self::Windows(windows_ink::Ink::default()),
+        }
+    }
+}
+
+pub(super) struct Run<'a> {
+    pub ink: &'a InkSource,
+    pub x: f64,
+    pub width: f64,
+    pub glyphs: &'a [PositionedGlyph],
+    pub font: Option<&'a LoadedFont>,
+    pub size: f64,
+    pub weight: u16,
+}
+
+#[derive(Default)]
+pub(super) struct Lines {
+    pub below: Part,
+    pub above: Part,
+}
+
+#[derive(Default)]
+pub(super) struct Part {
+    legacy: Vec<DisplayItem>,
+    vectors: Vec<(usize, Vector)>,
+    clips: Vec<(usize, crate::frame::InkClip)>,
+}
+
+impl Part {
+    pub fn enqueue(self, runs: &mut crate::frame::PaintRuns, owner: crate::dom::NodeId) {
+        for (index, clip) in self.clips {
+            runs.record_ink_clip(runs.len() + index, clip);
+        }
+        for (index, vector) in self.vectors {
+            runs.register_decoration(runs.len() + index, vector);
+        }
+        for rect in self.legacy {
+            runs.push((owner, rect));
+        }
+    }
+}
+
+/// 记录一个可见片段及其在兼容列表中的起点。到试排与行框定位完成后，
+/// 以首个矩形的实际位移还原矢量路径，二者共享同一份布局结果。
+pub(crate) struct Vector {
+    gaps: Vec<[f64; 2]>,
+    #[cfg(all(windows, feature = "windows-skia"))]
+    wave: Option<std::rc::Rc<windows_wave::Tile>>,
+    line: Stroke,
+    left: f64,
+    right: f64,
+    direction: f64,
+    anchor: [f64; 2],
+    pub count: usize,
+}
+
+impl Vector {
+    pub(crate) fn correct_line_origin(&mut self, dy: f64) {
+        if matches!(self.line.pattern, Pattern::Dashed | Pattern::Dotted) {
+            self.anchor[1] += dy;
+        }
+    }
+
+    fn clipped_dash(
+        &self,
+        scene: &mut crate::frame::Scene,
+        uri: &str,
+        rect: crate::fragments::Rect,
+        dpr: f64,
+    ) {
+        use crate::fragments::Rect;
+        use crate::frame::{Clip, Command};
+        let pen = self.line.width.round().max(1.);
+        let mid = rect.y + rect.height / 2. - (pen % 2.) * 0.5;
+        let snap = |v: f64| (v * dpr + 0.5).floor() / dpr;
+        let clip_top = snap(mid - (pen + 1.) * 0.5);
+        let clip_bottom = snap(mid + (pen + 1.) * 0.5);
+        let dx = rect.x - self.line.left.floor();
+        let left = (rect.x * dpr).floor() / dpr;
+        let right = ((rect.x + rect.width) * dpr).ceil() / dpr;
+        let y0 = ((mid - self.line.width) * dpr).floor() / dpr;
+        let y1 = ((mid + self.line.width + 1.) * dpr).ceil() / dpr;
+        let visible = |scene: &mut crate::frame::Scene, x0: f64, x1: f64, top: f64, bottom: f64| {
+            if x1 <= x0 || bottom <= top {
+                return;
+            }
+            let bounds = Rect {
+                x: x0,
+                y: top,
+                width: x1 - x0,
+                height: bottom - top,
+            };
+            scene.commands.push(Command::Push {
+                opacity: 1.,
+                clip: Some(Clip {
+                    rect: bounds,
+                    radii: [[0.; 2]; 4],
+                }),
+            });
+            scene.image(uri, rect);
+            scene.commands.push(Command::Pop);
+        };
+        let mut start = left;
+        for [a, b] in &self.gaps {
+            let edge = snap(a + dx).clamp(start, right);
+            let end = snap(b + dx).clamp(edge, right);
+            visible(scene, start, edge, y0, y1);
+            let ymid = rect.y + rect.height / 2.;
+            if ymid - self.line.width / 2. < clip_top {
+                visible(scene, edge, end, y0, clip_top);
+            }
+            if ymid + self.line.width / 2. > clip_bottom {
+                visible(scene, edge, end, clip_bottom, y1);
+            }
+            start = end;
+        }
+        visible(scene, start, right, y0, y1);
+    }
+
+    pub fn render(
+        self,
+        scene: &mut crate::frame::Scene,
+        item: &DisplayItem,
+        dpr: f64,
+    ) -> Option<usize> {
+        use crate::fragments::Rect;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::fmt::Write;
+        let DisplayItem::TextDecoration { x, y, .. } = *item else {
+            return None;
+        };
+        let line = self.line;
+        let dashed = matches!(line.pattern, Pattern::Dotted | Pattern::Dashed);
+        // 虚线实际笔画沿整数 CSS 起点分配，只有墨迹裁剪边沿保留浮点坐标。
+        let left = if dashed && self.left == line.left {
+            self.left.floor()
+        } else {
+            self.left
+        };
+        let right = if dashed && self.right == line.right {
+            self.right.floor()
+        } else {
+            self.right
+        };
+        let width = right - left;
+        let half = (line.width * 3. + 2.).ceil();
+        if !(1.0..=16384.).contains(&width) || !(1.0..=128.).contains(&half) {
+            return None;
+        }
+        if (width * dpr).ceil() * (2. * half * dpr).ceil() > crate::images::MAX_PIXELS as f64 {
+            return None;
+        }
+        #[cfg(all(windows, feature = "windows-skia"))]
+        if let Some(tile) = self.wave {
+            let mut stroke = line;
+            let dx = x - self.anchor[0];
+            stroke.left += dx;
+            stroke.right += dx;
+            stroke.y += y - self.anchor[1] + self.direction * (line.width + 1.);
+            // 内边沿由墨迹避让硬裁剪；外边沿保留图案矩形自己的抗锯齿。
+            let clip_start = if left == line.left {
+                (stroke.left * dpr).floor() / dpr
+            } else {
+                ((left + dx) * dpr).round() / dpr
+            };
+            let clip_end = if right == line.right {
+                (stroke.right * dpr).ceil() / dpr
+            } else {
+                ((right + dx) * dpr).round() / dpr
+            };
+            if clip_end > clip_start {
+                let (uri, rect) = tile.pattern(stroke, [clip_start, clip_end]);
+                scene.image(&uri, rect);
+            }
+            return Some(self.count);
+        }
+        let mut path = String::new();
+        let (mid, pen) = match line.pattern {
+            Pattern::Wavy => {
+                let period = (2. * line.width).floor() * 2. + 3.;
+                let control = self.direction * ((3. * line.width).floor() + 1.5);
+                let mut x = -((self.left - line.left).rem_euclid(period)) - period;
+                write!(path, "M{x} {half}").ok()?;
+                while x < width + period {
+                    let mid = x + period / 2.;
+                    x += period;
+                    write!(
+                        path,
+                        "C{mid} {} {mid} {} {x} {half}",
+                        half + control,
+                        half - control
+                    )
+                    .ok()?;
+                }
+                // 重复波形的笔宽间距先吸附到设备像素；路径本身保留原始粗细。
+                let spacing = (line.width * dpr).round() / dpr;
+                (line.y + self.direction * (spacing + 1.5), line.width)
+            }
+            Pattern::Dashed | Pattern::Dotted => {
+                let (origin, step, mark, pen) = line.dash_pattern();
+                let first = ((left - origin) / step).floor();
+                let mut x = origin + step * first - left;
+                while x < width {
+                    if x + mark > 0. {
+                        write!(path, "M{x} {half}h{mark}").ok()?;
+                    }
+                    x += step;
+                }
+                // 虚线间隔按整数笔宽分配，笔迹仍使用实际粗细。奇数笔宽
+                // 对齐半像素中心线，偶数笔宽对齐整像素中心线。
+                (
+                    (line.y + y - self.anchor[1] + (line.width / 2.).max(0.5)).floor()
+                        + (pen % 2.) * 0.5
+                        - y
+                        + self.anchor[1],
+                    line.width,
+                )
+            }
+            _ => return None,
+        };
+        let [r, g, b, a] = line.color;
+        let height = 2. * half;
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><path d="{path}" fill="none" stroke="#{r:02x}{g:02x}{b:02x}" stroke-width="{pen}" stroke-opacity="{}"/></svg>"##,
+            f64::from(a) / 255.
+        );
+        let mut uri = String::from("data:image/svg+xml;base64,");
+        STANDARD.encode_string(svg.as_bytes(), &mut uri);
+        let rect = Rect {
+            x: left + x - self.anchor[0],
+            y: mid - half + y - self.anchor[1],
+            width,
+            height,
+        };
+        if self.gaps.is_empty() {
+            scene.image(&uri, rect);
+        } else {
+            self.clipped_dash(scene, &uri, rect, dpr);
+        }
+        Some(self.count)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stroke {
+    left: f64,
+    right: f64,
+    y: f64,
+    width: f64,
+    color: [u8; 4],
+    pattern: Pattern,
+}
+
+impl Run<'_> {
+    pub fn decorate(
+        &self,
+        style: &ComputedStyle,
+        metrics: FontMetrics,
+        baseline: f64,
+        lines: &mut Lines,
+    ) {
+        let deco = style.decoration;
+        let face = self.font.and_then(|f| f.rustybuzz_face(self.weight));
+        let underline = face.as_ref().and_then(|face| {
+            let u = face.underline_metrics()?;
+            let scale = style.font_size / f64::from(face.units_per_em());
+            Some((
+                -f64::from(u.position) * scale,
+                f64::from(u.thickness) * scale,
+            ))
+        });
+        let width = deco.thickness(style.font_size, underline.map(|(_, t)| t));
+        if width <= 0. || !width.is_finite() || self.width <= 0. || !self.width.is_finite() {
+            return;
+        }
+        let line = Stroke {
+            left: self.x,
+            right: self.x + self.width,
+            y: baseline,
+            width,
+            color: deco.color(style.color),
+            pattern: deco.pattern,
+        };
+        let thickness = width.floor().max(1.);
+        if style.text_underline {
+            let offset = deco.underline(
+                style.font_size,
+                metrics.typo_descent,
+                underline.map(|(p, _)| p),
+                width,
+            );
+            self.draw(
+                Stroke {
+                    y: baseline + offset,
+                    ..line
+                },
+                1.,
+                deco.skip != crate::style::decoration::SkipInk::None,
+                &mut lines.below,
+            );
+        }
+        if style.text_overline {
+            self.draw(
+                Stroke {
+                    y: baseline - metrics.ascent - thickness,
+                    ..line
+                },
+                -1.,
+                deco.skip != crate::style::decoration::SkipInk::None,
+                &mut lines.below,
+            );
+        }
+        if style.text_line_through {
+            self.draw(
+                Stroke {
+                    y: baseline - (style.font_size * 0.4).round(),
+                    ..line
+                },
+                1.,
+                false,
+                &mut lines.above,
+            );
+        }
+    }
+
+    /// 裁剪只改变可见区间，虚线和波浪线以整段起点为相位原点。
+    fn draw(&self, line: Stroke, direction: f64, skip: bool, out: &mut Part) {
+        let band = if line.pattern == Pattern::Wavy {
+            let center = line.y + direction * (line.width + 1.5);
+            (center - 1.5 * line.width, center + 1.5 * line.width)
+        } else if matches!(line.pattern, Pattern::Dashed | Pattern::Dotted) {
+            let pen = line.width.round().max(1.);
+            let mid = (line.y + (line.width / 2.).max(0.5)).floor();
+            (mid - pen / 2., mid + pen / 2.)
+        } else {
+            (line.y, line.y + line.width.max(1.))
+        };
+        #[cfg(all(windows, feature = "windows-skia"))]
+        let tile = match self.ink {
+            InkSource::Windows(cache) if line.pattern == Pattern::Wavy => {
+                cache.wave(line.width as f32)
+            }
+            _ => None,
+        };
+        #[cfg(all(windows, feature = "windows-skia"))]
+        let band = tile.as_ref().map_or(band, |tile| {
+            tile.band(line.y + direction * (line.width + 1.))
+        });
+        #[cfg(all(windows, feature = "windows-skia"))]
+        let first = out.vectors.len();
+        let mut clips = Vec::new();
+        self.draw_segments(line, direction, band, skip, out, &mut clips);
+        #[cfg(all(windows, feature = "windows-skia"))]
+        if matches!(self.ink, InkSource::Windows(_))
+            && !clips.is_empty()
+            && clips.len() < 512
+            && line.right - line.left <= 16384.
+            && line.width <= 40.
+            && out.vectors.len() > first
+        {
+            let old = out.vectors[first..].iter().map(|(_, v)| v.count).sum();
+            out.vectors.truncate(first + 1);
+            let v = &mut out.vectors[first].1;
+            v.count = old;
+            v.left = line.left;
+            v.right = line.right;
+            v.gaps = clips;
+        }
+        #[cfg(all(windows, feature = "windows-skia"))]
+        if tile.is_some() {
+            for (_, segment) in &mut out.vectors[first..] {
+                segment.wave = tile.clone();
+            }
+        }
+    }
+
+    fn draw_segments(
+        &self,
+        line: Stroke,
+        direction: f64,
+        (top, bottom): (f64, f64),
+        skip: bool,
+        out: &mut Part,
+        clips: &mut Vec<[f64; 2]>,
+    ) {
+        let mut start = line.left;
+        if skip && self.size > 0. {
+            if let Some(face) = self.font.and_then(|font| font.rustybuzz_face(self.weight)) {
+                let scale = self.size / f64::from(face.units_per_em());
+                let clearance = line.width.min(13.);
+                let portable = || {
+                    self.glyphs
+                        .iter()
+                        .filter_map(|glyph| {
+                            ink_interval(&face, glyph, scale, top + 0.5, bottom - 0.5)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let mut gaps = match self.ink {
+                    InkSource::Portable => portable(),
+                    #[cfg(all(windows, feature = "windows-skia"))]
+                    InkSource::Windows(cache) => cache
+                        .intervals(self, top + 0.5, bottom - 0.5)
+                        .unwrap_or_else(portable),
+                };
+                // 组合附标及双向文本的字形顺序不保证与遮挡区间顺序相同。
+                gaps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                for (a, b) in gaps {
+                    let (edge, end) = (a - clearance, b + clearance);
+                    if line.pattern == Pattern::Dashed {
+                        clips.push([edge, end]);
+                    }
+                    if edge > start {
+                        line.segment(start, edge.min(line.right), direction, out);
+                    } else if !matches!(self.ink, InkSource::Portable)
+                        && start == line.left
+                        && end > line.left
+                        && line.pattern == Pattern::Solid
+                    {
+                        // 遮挡区与起笔点相交时，设备裁剪边可能落在起笔点右方。保留相对位置，
+                        // 待行内盒完成最终平移后再决定是否有可见的首像素。
+                        out.clips.push((
+                            out.legacy.len(),
+                            crate::frame::InkClip::Leading(edge - start),
+                        ));
+                        out.legacy.push(DisplayItem::TextDecoration {
+                            x: start,
+                            y: line.y,
+                            width: 0.,
+                            thickness: line.width.floor().max(1.),
+                            color: line.color,
+                        });
+                    }
+                    start = start.max(end);
+                    if start >= line.right {
+                        return;
+                    }
+                }
+            }
+        }
+        line.segment(start, line.right, direction, out);
+    }
+}
+
+impl Stroke {
+    fn dash_pattern(&self) -> (f64, f64, f64, f64) {
+        let pen = self.width.round().max(1.);
+        let dotted = self.pattern == Pattern::Dotted;
+        // Blink 的细虚线取 3:2，粗虚线取 2:1。虚线端点先投到 CSS
+        // 像素网格，间隙再均摊剩余长度，避免一行末端出现半个笔划。
+        let (mark, space) = if dotted {
+            (pen, pen)
+        } else if pen <= 2. {
+            (3. * pen, 2. * pen)
+        } else {
+            (2. * pen, pen)
+        };
+        let origin = self.left.floor();
+        let span = self.right.floor() - origin;
+        // 巨大溢出盒不能分配无限个图元。
+        let gaps = ((span - mark) / (mark + space)).round().clamp(1., 4096.);
+        let step = ((span - mark) / gaps).max(mark);
+        (origin, step, mark, pen)
+    }
+
+    fn segment(&self, left: f64, right: f64, direction: f64, out: &mut Part) {
+        if right <= left {
+            return;
+        }
+        let start = out.legacy.len();
+        let mut emit = |x: f64, end: f64, y: f64, thickness: f64| {
+            let x = x.max(left);
+            let width = end.min(right) - x;
+            if width > 0. {
+                out.legacy.push(DisplayItem::TextDecoration {
+                    x,
+                    y,
+                    width,
+                    thickness,
+                    color: self.color,
+                });
+            }
+        };
+        let thickness = self.width.floor().max(1.);
+        let pen = self.width.round().max(1.);
+        let length = self.right - self.left;
+        match self.pattern {
+            Pattern::Solid => emit(left, right, self.y, thickness),
+            Pattern::Double => {
+                emit(left, right, self.y, thickness);
+                emit(left, right, self.y + direction * (pen + 1.), thickness);
+            }
+            Pattern::Dotted | Pattern::Dashed => {
+                let (origin, step, mark, pen) = self.dash_pattern();
+                let first = ((left - origin) / step).floor() as usize;
+                let y = self.y + (thickness - pen) / 2.;
+                for i in first..=4096 {
+                    let x = origin + step * i as f64;
+                    if x >= right {
+                        break;
+                    }
+                    emit(x, x + mark, y, pen);
+                }
+            }
+            Pattern::Wavy => {
+                // 从连续半波的 CSS 像素节距推导整周期，避免长段逐渐错相。
+                let period = (self.width * 2.).floor() * 2. + 3.;
+                let amplitude = self.width;
+                let center = self.y + direction * (amplitude + 1.5);
+                // 在局部切线上按法向笔宽求竖直切片，避免波峰附近变粗、斜段变细。
+                let step = (period / 24.).clamp(0.25, 0.5).max(length / 8192.);
+                let frequency = std::f64::consts::TAU / period;
+                let first = ((left - self.left) / step).floor() as usize;
+                for i in first..8192 {
+                    let x = self.left + i as f64 * step;
+                    if x >= right {
+                        break;
+                    }
+                    let phase = (x + step / 2. - self.left) * frequency;
+                    let y = center + direction * phase.sin() * amplitude;
+                    let slope = amplitude * frequency * phase.cos();
+                    let span = self.width * slope.hypot(1.);
+                    emit(x, x + step, y - span / 2., span);
+                }
+            }
+        }
+        // 字形避让是硬裁剪，不给缺口二次抗锯齿。线条真正起止端仍保留小数像素。
+        if matches!(self.pattern, Pattern::Solid | Pattern::Double)
+            && (left > self.left || right < self.right)
+        {
+            for i in start..out.legacy.len() {
+                out.clips.push((
+                    i,
+                    crate::frame::InkClip::Segment([left > self.left, right < self.right]),
+                ));
+            }
+        }
+        if matches!(
+            self.pattern,
+            Pattern::Wavy | Pattern::Dashed | Pattern::Dotted
+        ) {
+            if let Some(&DisplayItem::TextDecoration { x, y, .. }) = out.legacy.get(start) {
+                out.vectors.push((
+                    start,
+                    Vector {
+                        gaps: Vec::new(),
+                        #[cfg(all(windows, feature = "windows-skia"))]
+                        wave: None,
+                        line: *self,
+                        left,
+                        right,
+                        direction,
+                        anchor: [x, y],
+                        count: out.legacy.len() - start,
+                    },
+                ));
+            }
+        }
+    }
+}
+
+/// 装饰线只回避穿过笔画带的墨迹。例如小写 p 的字腹不遮住基线以下的线。
+/// 按字体设计坐标求交再映射回 CSS px，保留组合附标的实际字形原点。
+struct Band {
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+    point: [f32; 2],
+    first: [f32; 2],
+}
+
+impl Band {
+    fn edge(&mut self, to: [f32; 2]) {
+        let [x, y] = self.point;
+        self.point = to;
+        if y.max(to[1]) < self.top || y.min(to[1]) > self.bottom {
+            return;
+        }
+        let dy = to[1] - y;
+        let (x0, x1) = if dy == 0. {
+            (x, to[0])
+        } else {
+            let at = |level: f32| x + (to[0] - x) * ((level - y) / dy).clamp(0., 1.);
+            (at(self.top), at(self.bottom))
+        };
+        self.left = self.left.min(x0).min(x1);
+        self.right = self.right.max(x0).max(x1);
+    }
+    fn curve(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2]) {
+        let start = self.point;
+        if start[1].max(a[1]).max(b[1]).max(c[1]) < self.top
+            || start[1].min(a[1]).min(b[1]).min(c[1]) > self.bottom
+        {
+            self.point = c;
+            return;
+        }
+        // 仅对可能穿过带子的曲线细分，工作量按轮廓段有界。
+        for n in 1..=16 {
+            let t = n as f32 / 16.;
+            let u = 1. - t;
+            let at = |i: usize| {
+                u * u * u * start[i]
+                    + 3. * u * u * t * a[i]
+                    + 3. * u * t * t * b[i]
+                    + t * t * t * c[i]
+            };
+            self.edge([at(0), at(1)]);
+        }
+    }
+}
+
+impl rustybuzz::ttf_parser::OutlineBuilder for Band {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.point = [x, y];
+        self.first = self.point;
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.edge([x, y]);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let p = [
+            (self.point[0] + 2. * x1) / 3.,
+            (self.point[1] + 2. * y1) / 3.,
+        ];
+        let q = [(x + 2. * x1) / 3., (y + 2. * y1) / 3.];
+        self.curve(p, q, [x, y]);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.curve([x1, y1], [x2, y2], [x, y]);
+    }
+    fn close(&mut self) {
+        self.edge(self.first);
+    }
+}
+
+fn ink_interval(
+    face: &rustybuzz::Face<'_>,
+    glyph: &PositionedGlyph,
+    scale: f64,
+    top: f64,
+    bottom: f64,
+) -> Option<(f64, f64)> {
+    let id = GlyphId(glyph.glyph_id);
+    let bounds = face.glyph_bounding_box(id)?;
+    let y0 = ((glyph.y - bottom) / scale) as f32;
+    let y1 = ((glyph.y - top) / scale) as f32;
+    if f32::from(bounds.y_max) <= y0 || f32::from(bounds.y_min) >= y1 {
+        return None;
+    }
+    let mut band = Band {
+        top: y0,
+        bottom: y1,
+        left: f32::INFINITY,
+        right: f32::NEG_INFINITY,
+        point: [0.; 2],
+        first: [0.; 2],
+    };
+    face.outline_glyph(id, &mut band)?;
+    (band.left < band.right).then_some((
+        glyph.x + f64::from(band.left) * scale,
+        glyph.x + f64::from(band.right) * scale,
+    ))
+}

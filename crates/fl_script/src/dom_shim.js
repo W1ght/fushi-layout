@@ -1012,7 +1012,37 @@
     }
   }
 
-  class HTMLElement extends Element {}
+  let activeElement = null;
+  function emit(target, type, bubbles) {
+    reflectApply(originalDispatch, target, [new Event(type, { bubbles })]);
+  }
+  function focusElement(target) {
+    if (target === activeElement || (target && target.disabled)) return;
+    const previous = activeElement;
+    activeElement = null;
+    if (previous) {
+      emit(previous, 'blur', false);
+      emit(previous, 'focusout', true);
+    }
+    if (target) {
+      activeElement = target;
+      emit(target, 'focus', false);
+      emit(target, 'focusin', true);
+    }
+  }
+  function setOpen(id, flag) {
+    if (native.hasAttr(id, 'open') === flag) return;
+    if (flag) native.setAttr(id, 'open', '');
+    else native.removeAttr(id, 'open');
+    scheduleCallback(() => emit(wrapNode(id), 'toggle', false), 0, false, []);
+  }
+
+  class HTMLElement extends Element {
+    focus() { focusElement(this); }
+    blur() { if (activeElement === this) focusElement(null); }
+    get open() { return native.hasAttr(this._id, 'open'); }
+    set open(flag) { setOpen(this._id, Boolean(flag)); }
+  }
 
   class Document extends Node {
     constructor(id) {
@@ -1026,6 +1056,7 @@
         },
       });
     }
+    get activeElement() { return activeElement || this.body; }
     get readyState() {
       thisId(this);
       return readyStateValue;
@@ -2352,6 +2383,18 @@
       const target = wrapNode(id);
       const ev = new Event('click', { bubbles: true, cancelable: true });
       reflectApply(originalDispatch, target, [ev]);
+    },
+    dispatchFocus(id) {
+      focusElement(wrapNode(id));
+    },
+    dispatchDetails(id) {
+      setOpen(id, !native.hasAttr(id, 'open'));
+    },
+    dispatchValue(id, value) {
+      const target = wrapNode(id);
+      native.setAttr(id, 'value', value);
+      emit(target, 'input', true);
+      emit(target, 'change', true);
     },
     invokeTimer(id, nowMs) {
       const entry = mapGet(timerCallbacks, id);

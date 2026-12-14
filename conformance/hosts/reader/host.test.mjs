@@ -1,23 +1,26 @@
 // host.mjs / static_page.mjs 中不依赖 Chromium、flutter 与引擎的逻辑的单测（node --test，只用内置模块）。
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 import {
   assertSafeOut,
+  allPrimaryPassed,
+  assertSameRender,
   bucket,
   buildDiag,
   buildSummary,
   classifyDiff,
   classifyEngineError,
+  errorKind,
   isEngineError,
   primaryOf,
   redact,
-  errorKind,
   referenceProblems,
 } from './host.mjs';
+import { expandProfiles } from './profiles.mjs';
 import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 
 /** 参考端 L1：html > body > (p「文字」, img)。 */
@@ -173,6 +176,7 @@ test('assertSafeOut：仓库外与 conformance/out/ 之下放行；仓库里其�
 test('htmlDocumentMode：按 HTML 规范的 doctype 判定表', () => {
   assert.equal(htmlDocumentMode('<?xml version="1.0"?>\n<html></html>'), 'quirks');
   assert.equal(htmlDocumentMode('<!DOCTYPE html><html></html>'), 'no-quirks');
+  assert.equal(htmlDocumentMode('\u00a0<!DOCTYPE html><html></html>'), 'quirks');
   assert.equal(
     htmlDocumentMode(
       '<?xml version="1.0"?>\n<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">',
@@ -220,4 +224,66 @@ test('doctype 边缘写法：内部子集判 quirks 且能整体剥掉；PUBLIC 
     htmlDocumentMode('<!DOCTYPE html PUBLIC"-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html></html>'),
     'limited-quirks',
   );
+});
+
+test('汇总不携带错误原文、语言字段中的自由文本、实际滚动坐标和精确计数', () => {
+  const manifest = {
+    profiles: [{ id: 'desktop-paged', group: 'paged-reference' }],
+    books: [{
+      id: 'b01', language: 'private-title', originalWritingMode: 'private',
+      chapters: [{ index: 7, served: { 'desktop-paged': {} } }],
+    }],
+  };
+  const info = {
+    ok: false, error: 'private-title private-book.xhtml',
+    freezeNotes: ['scrolled:0,4756', 'cssom-rewritten'], jsErrors: 4756, diagProblems: { missing: 4756 },
+  };
+  const s = buildSummary(manifest, () => ({ info, base: {} }));
+  assert.doesNotMatch(JSON.stringify(s), /private|4756/);
+  assert.deepEqual(s.rows[0].freezeNotes, ['scrolled', 'cssom-rewritten']);
+  assert.equal(s.rows[0].diagProblems.missing, '1000+');
+});
+
+test('缺组合、未判定、诊断变体或单个视口通过都不算整章通过', () => {
+  const profiles = expandProfiles([]).filter((p) => p.group === 'primary');
+  const served = Object.fromEntries(profiles.map(({ id }) => [id, {}]));
+  const manifest = { profiles, books: [{ id: 'b01', chapters: [{ index: 0, served }] }] };
+  const ok = { info: { ok: true, reference: 'ok' }, base: { strict: { pass: true } } };
+  const result = (bad) => buildSummary(manifest, (_, __, p) => p === 'desktop-vertical' ? bad : ok);
+  assert.equal(allPrimaryPassed(result(ok)), true);
+  for (const row of [
+    { info: { ok: true, reference: 'undetermined' }, base: {} },
+    { info: { ok: false }, base: {} },
+    { info: ok.info, base: { strict: { pass: false, primary: 'engine-error:font-face' }, diag: { pass: true } } },
+  ]) {
+    const s = result(row);
+    assert.equal(s.byGroup.primary.chaptersPassingAllProfiles, 0);
+    assert.equal(s.byGroup.primary.strictPass, 5);
+    assert.equal(allPrimaryPassed(s), false);
+  }
+  delete served['desktop-vertical'];
+  assert.throws(() => result(ok), /缺少已选组合/);
+  manifest.profiles = profiles.slice(0, 1);
+  assert.equal(allPrimaryPassed(result(ok)), false);
+});
+
+test('旧输出不得冒充新渲染的结果', () => {
+  assert.throws(() => assertSameRender({ version: 'new' }, { version: 'old' }), /baseline/);
+  assert.throws(() => assertSameRender({}, {}), /baseline/);
+  assert.doesNotThrow(() => assertSameRender({ version: 'new' }, { version: 'new' }));
+});
+
+test('只将外部样式表的诊断副本写入当前解包目录', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-boundary-'));
+  try {
+    const sub = join(dir, 'book');
+    mkdirSync(sub);
+    writeFileSync(join(dir, 'unrelated.css'), '@font-face{font-family:X;src:url(missing.ttf)}');
+    const page = join(sub, 'ch.html');
+    writeFileSync(page, '<link rel="stylesheet" href="../unrelated.css">');
+    assert.equal(buildDiag(page, 'phone-horizontal'), null);
+    assert.equal(existsSync(join(dir, 'unrelated.fl-diag.phone-horizontal.css')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

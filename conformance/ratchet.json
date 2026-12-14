@@ -1,7 +1,7 @@
 {
   "cells": {
     "arabic/bidi": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "arabic/joining": {
@@ -49,8 +49,8 @@
       "total": 6
     },
     "cyrillic/line-break": {
-      "pass": 6,
-      "total": 6
+      "pass": 9,
+      "total": 9
     },
     "cyrillic/text-decoration": {
       "pass": 3,
@@ -65,152 +65,152 @@
       "total": 6
     },
     "dict-dsl/entry-links": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-dsl/images": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-dsl/indentation": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-dsl/inline-markup": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-dsl/sound-links": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-mdx/block-inline": {
-      "pass": 0,
-      "total": 0
+      "pass": 9,
+      "total": 9
     },
     "dict-mdx/box-decoration": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-mdx/css-cascade": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-mdx/custom-properties": {
-      "pass": 0,
-      "total": 0
+      "pass": 12,
+      "total": 12
     },
     "dict-mdx/entry-links": {
-      "pass": 0,
-      "total": 0
+      "pass": 15,
+      "total": 15
     },
     "dict-mdx/flex": {
-      "pass": 0,
-      "total": 0
+      "pass": 9,
+      "total": 9
     },
     "dict-mdx/grid": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-mdx/images": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-mdx/jquery": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-mdx/media-queries": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-mdx/positioning": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-mdx/pseudo-elements": {
-      "pass": 0,
-      "total": 0
+      "pass": 9,
+      "total": 9
     },
     "dict-mdx/ruby": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-mdx/script-src": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-mdx/scripts": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-mdx/selectors": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-mdx/sound-links": {
-      "pass": 0,
-      "total": 0
+      "pass": 12,
+      "total": 12
     },
     "dict-mdx/table": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-mdx/transforms-transitions": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-mdx/vertical": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-mdx/web-fonts": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-stardict/html": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-stardict/images": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-stardict/pango-markup": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-stardict/plain-text": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-stardict/xdxf": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-yomitan/frequency-tags": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-yomitan/images": {
-      "pass": 0,
-      "total": 0
+      "pass": 3,
+      "total": 3
     },
     "dict-yomitan/pitch-accent": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-yomitan/ruby": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-yomitan/structured-content": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "dict-yomitan/styles-css": {
-      "pass": 0,
-      "total": 0
+      "pass": 6,
+      "total": 6
     },
     "emoji/font-fallback": {
       "pass": 3,
@@ -257,8 +257,8 @@
       "total": 6
     },
     "han-simplified/horizontal": {
-      "pass": 6,
-      "total": 6
+      "pass": 12,
+      "total": 12
     },
     "han-simplified/kinsoku": {
       "pass": 15,
@@ -293,15 +293,15 @@
       "total": 6
     },
     "han-traditional/ruby": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "han-traditional/vertical": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "hangul/font-fallback": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "hangul/horizontal": {
@@ -337,12 +337,12 @@
       "total": 9
     },
     "japanese/font-fallback": {
-      "pass": 6,
+      "pass": 9,
       "total": 9
     },
     "japanese/horizontal": {
-      "pass": 9,
-      "total": 9
+      "pass": 12,
+      "total": 12
     },
     "japanese/kinsoku": {
       "pass": 12,
@@ -353,8 +353,8 @@
       "total": 12
     },
     "japanese/ruby": {
-      "pass": 9,
-      "total": 9
+      "pass": 12,
+      "total": 12
     },
     "japanese/tate-chu-yoko": {
       "pass": 9,
@@ -397,8 +397,8 @@
       "total": 9
     },
     "latin/line-break": {
-      "pass": 6,
-      "total": 6
+      "pass": 12,
+      "total": 12
     },
     "latin/text-align-justify": {
       "pass": 6,
@@ -409,7 +409,7 @@
       "total": 6
     },
     "latin/text-transform": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "mongolian/joining": {

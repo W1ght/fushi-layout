@@ -7,6 +7,11 @@
 //! - 双向文本使用 `unicode-bidi`（UAX #9）；
 //! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
 
+mod khmer;
+mod lao;
+mod line_start;
+pub(crate) use line_start::joins_initial_hyphen;
+
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
@@ -39,7 +44,7 @@ pub struct GraphemeSlice {
     pub text: String,
 }
 
-/// 用 ICU4X 按 UAX #29 将 DOM 文本节点切分为扩展字素簇并计算 UTF-16 偏移。
+/// 按 UAX #29 将 DOM 文本节点切分为扩展字素簇并计算 UTF-16 偏移。
 pub fn segment_graphemes(text: &str) -> Vec<GraphemeSlice> {
     let boundaries = grapheme_boundaries(text);
     let mut out: Vec<GraphemeSlice> = Vec::with_capacity(boundaries.len().saturating_sub(1));
@@ -427,6 +432,123 @@ impl LbUnit {
     }
 }
 
+/// 泰文断词使用 ICU4X 自带的 ICU 词典。单纯最长匹配可能吞掉下一个词的首字，
+/// 因此仿照 ICU 的 ThaiBreakEngine，只有后续也能切出词才优先选择该候选。
+fn thai_dictionary_breaks(text: &str, breaks: &mut BTreeSet<usize>) {
+    use icu_collections::char16trie::{Char16Trie, TrieResult};
+    use icu_provider::prelude::*;
+    use icu_segmenter::provider::{Baked, DictionaryForWordLineExtendedV1Marker};
+
+    fn thai_letter(c: char) -> bool {
+        matches!(c, '\u{0e01}'..='\u{0e3a}'|'\u{0e40}'..='\u{0e4e}')
+    }
+    if !text.chars().any(thai_letter) {
+        return;
+    }
+    let req = DataRequest {
+        locale: &"th".parse().expect("泰文区域标识"),
+        metadata: Default::default(),
+    };
+    let Ok(data) = DataProvider::<DictionaryForWordLineExtendedV1Marker>::load(&Baked, req)
+        .and_then(|resp| resp.take_payload())
+    else {
+        return;
+    };
+    let trie = Char16Trie::new(data.get().trie_data.clone());
+
+    // 仅在同一段泰文内搜索，保留与数字、标点、其他文字的原始边界。
+    let mut start = 0;
+    while let Some((offset, _)) = text[start..]
+        .char_indices()
+        .find(|&(_, ch)| thai_letter(ch))
+    {
+        let base = start + offset;
+        let run = text[base..].split(|ch| !thai_letter(ch)).next().unwrap();
+        start = base + run.len();
+        let mut words = Vec::new();
+        let mut offsets = Vec::new();
+        for (pos, _) in run.char_indices() {
+            offsets.push(base + pos);
+            let mut candidates = Vec::new();
+            let mut iter = trie.iter();
+            for (i, c) in run[pos..].chars().enumerate() {
+                match iter.next(c) {
+                    TrieResult::NoMatch => break,
+                    TrieResult::NoValue => {}
+                    TrieResult::Intermediate(_) => candidates.push(i + 1),
+                    TrieResult::FinalValue(_) => {
+                        candidates.push(i + 1);
+                        break;
+                    }
+                }
+            }
+            words.push(candidates);
+        }
+        let chars: Vec<char> = run.chars().collect();
+        let n = words.len();
+        if n < 2 {
+            continue;
+        }
+        let mut at = 0;
+        let mut desired = Vec::new();
+        while at < n {
+            let mut next = at;
+            let mut rank = 0;
+            for &len in words[at].iter().rev() {
+                let end = at + len;
+                let score = if end == n
+                    || words[end]
+                        .iter()
+                        .any(|&step| end + step == n || !words[end + step].is_empty())
+                {
+                    3
+                } else if !words[end].is_empty() {
+                    2
+                } else {
+                    1
+                };
+                if score > rank {
+                    next = end;
+                    rank = score;
+                }
+                if rank == 3 {
+                    break;
+                }
+            }
+            // 无法识别的词段并入短词；遇到可作为下一个词起点的位置再恢复词典切分。
+            if next - at < 3 && next < n && words[next].is_empty() {
+                next += 1;
+                while next < n && words[next].is_empty() {
+                    next += 1;
+                }
+            }
+            while next < n
+                && matches!(
+                    maps::general_category().get(chars[next]),
+                    GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
+                )
+            {
+                next += 1;
+            }
+            // 泰文缩写符、重复符应附着在前一个词后。
+            if next < n && chars[next] == 'ฯ' && !matches!(chars[next - 1], 'ฯ' | 'ๆ') {
+                next += 1;
+            }
+            if next < n && chars[next] == 'ๆ' && chars[next - 1] != 'ๆ' {
+                next += 1;
+            }
+            if next < n {
+                desired.push(offsets[next]);
+            }
+            at = next;
+        }
+        let old: Vec<_> = breaks.range(base + 1..base + run.len()).copied().collect();
+        for b in old {
+            breaks.remove(&b);
+        }
+        breaks.extend(desired);
+    }
+}
 /// 按 UAX #14 LB1、当前配置档与 CSS Text 3 §5.2 `word-break: break-all` 计算字符的行断类。
 ///
 /// 返回 `(base_lb, eff_lb, profile_reclassified, break_all_reclassified)`：
@@ -579,14 +701,17 @@ fn preceded_by_numeric_expr(units: &[LbUnit], idx: usize) -> bool {
 
 /// 判断边界 `i`（位于 `units[i - 1]` 与 `units[i]` 之间）是否属于需由规范修正层重算的边界。
 ///
-/// 仅在以下五类边界接管 ICU4X 结果，其余边界（含强制换行、空格、东南亚词典词界、谚文组合、
+/// 仅在以下六类边界接管 ICU4X 结果，其余边界（含强制换行、空格、东南亚词典段内部词界、谚文组合、
 /// 印度语系连字、区域指示符配对、表情修饰符等）直接沿用底盘 ICU4X：
 /// 1. 涉及引号 `QU`（Unicode 15.1+ LB19/LB19a 及 ICU4C `line_normal_cj.txt` `“`/`”`）；
 /// 2. 任一侧命中 [`profile_override_lb`] 重分类；
 /// 3. 命中上下文相关的 `loose` 例外（`IN ÷ IN`、`ID ÷ {U+2010, U+2013}`、东亚宽 `PO`）；
 /// 4. `word-break: break-all` 下任一侧由 `AL/HL/NU` 或原始类 `SA` 转为 `ID` 的边界；
 /// 5. `HL (HY | BA)` 之后的边界：ICU4X 1.5 按 Unicode 15.1 的 LB21a `HL (HY | BA) ×` 一律不断，
-///    Unicode 16.0 起右侧限定为 `[^HL]`（见 [`blocked_by_hyphens_and_inseparables`]）。
+///    Unicode 16.0 起右侧限定为 `[^HL]`（见 [`blocked_by_hyphens_and_inseparables`]）；
+/// 6. SA 段边缘（恰有一侧原始类为 `SA`，或两侧是不同文字的 `SA`）按规则判：ICU4C 的
+///    `DictionaryBreakEngine` 不报告词典段末尾的边界，段边缘只由 LB1 把 `SA` 归为 `AL` / `CM`
+///    之后的规则决定。
 fn boundary_needs_rule_override(
     units: &[LbUnit],
     i: usize,
@@ -609,7 +734,23 @@ fn boundary_needs_rule_override(
         return false;
     }
 
-    left.raw_lb == UaxLb::Quotation
+    // SA 词典段的边缘：ICU4X 词典在段尾额外报告边界，而 ICU4C 的
+    // `DictionaryBreakEngine` 丢弃段尾断点（dictbe.cpp「Don't return a break for the end of
+    // the dictionary range」），段边缘只由规则决定（LB1 把 SA 归为 AL / CM）。每个词典引擎
+    // 只处理本文字的字符（如 `[[:Thai:]&[:LineBreak=SA:]]`），所以两种 SA 文字相接处同样是
+    // 段边缘。
+    let sa_edge = match (
+        left.raw_lb == UaxLb::ComplexContext,
+        right.raw_lb == UaxLb::ComplexContext,
+    ) {
+        (true, true) => {
+            let script = icu_properties::maps::script();
+            script.get(left.base_char) != script.get(right.base_char)
+        }
+        (left_sa, right_sa) => left_sa != right_sa,
+    };
+    sa_edge
+        || left.raw_lb == UaxLb::Quotation
         || right.raw_lb == UaxLb::Quotation
         || left.profile_reclassified
         || right.profile_reclassified
@@ -659,17 +800,21 @@ fn blocked_by_mandatory_and_glue(left: LbUnit, right: LbUnit) -> bool {
             ))
 }
 
-/// UAX #14 LB13、LB14、LB16、LB17：闭合标点、开括号、闭括号后非首字与双连破折号禁断。
-fn blocked_by_punctuation_and_brackets(left: LbUnit, right: LbUnit) -> bool {
-    // LB13: × (CL | CP | EX | IS | SY)
-    if matches!(
-        right.eff_lb,
+/// LB13：闭合标点、感叹号、数字分隔符及斜杠等符号。
+fn is_lb13_punctuation(class: UaxLb) -> bool {
+    matches!(
+        class,
         UaxLb::ClosePunctuation
             | UaxLb::CloseParenthesis
             | UaxLb::Exclamation
             | UaxLb::InfixNumeric
             | UaxLb::BreakSymbols
-    ) {
+    )
+}
+
+/// UAX #14 LB13、LB14、LB16、LB17：闭合标点、开括号、闭括号后非首字与双连破折号禁断。
+fn blocked_by_punctuation_and_brackets(left: LbUnit, right: LbUnit) -> bool {
+    if is_lb13_punctuation(right.eff_lb) {
         return true;
     }
     // LB14: OP ×（含 NormalCj/LooseCj 中由 ICU4C line_normal_cj.txt 重分类为 OP 的 U+201C）
@@ -1007,35 +1152,6 @@ pub fn line_break_opportunities(
     word_break: WordBreak,
 ) -> BTreeSet<usize> {
     line_break_opportunities_for_lang(text, line_break, word_break, None)
-}
-
-/// 行首重新应用 UAX #14 LB20a（`^ (HY | U+2010) × AL`，Unicode 16.0 起 U+2010 归 `HH`）：
-/// break-all 允许在连字符前换行，但落在行首的连字符不能与后面的字母分离。`AL` 取 LB1 解析后的类：
-/// `AL | HL | AI | SG | XX`，以及非 `Mn`/`Mc` 的 `SA`。
-///
-/// Chromium 对「两侧都是 ASCII」的字符对走自带的 ASCII 断行表（break-all 下 `-` 与 ASCII 字母之间
-/// 可断），不经 ICU，因此这一对都是 ASCII 时不并。Chrome 160 `width: 0` 实测：`ab-cd` → `-|c`，
-/// `ab-éc` → `-é`，`аб-вг` → `-в`，`ab-§c` → `-§`，`ab-กขค` → `-ก`，`‐cd` → `‐c`，`a-1` → `-|1`，
-/// `ab-Ａc` → `-|Ａ`（ID 不属于 AL）。
-pub(crate) fn joins_initial_hyphen(first: &str, rest: &str) -> bool {
-    let lb = maps::line_break();
-    let (Some(hyphen), Some(next)) = (first.chars().next(), rest.chars().next()) else {
-        return false;
-    };
-    let is_hyphen = hyphen == '\u{2010}' || lb.get(hyphen) == UaxLb::Hyphen;
-    let next_is_al = match lb.get(next) {
-        UaxLb::Alphabetic
-        | UaxLb::HebrewLetter
-        | UaxLb::Ambiguous
-        | UaxLb::Surrogate
-        | UaxLb::Unknown => true,
-        UaxLb::ComplexContext => !matches!(
-            maps::general_category().get(next),
-            GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
-        ),
-        _ => false,
-    };
-    is_hyphen && next_is_al && !(hyphen.is_ascii() && next.is_ascii())
 }
 
 /// Chromium 在 break-all 下允许复杂文字（原始行断类 `SA`）字素簇的末尾单独换行。
@@ -1486,11 +1602,31 @@ pub fn line_break_opportunities_with_white_space(
         .filter(|&pos| pos > 0 && pos <= text.len())
         .collect();
 
+    if word_break != WordBreak::BreakAll {
+        thai_dictionary_breaks(text, &mut breaks);
+        khmer::dictionary_breaks(text, &mut breaks);
+        lao::dictionary_breaks(text, &mut breaks);
+    }
     let units = collect_lb_units(text, profile, word_break);
     for i in 1..units.len() {
         let left = units[i - 1];
         let right = units[i];
         let pos = right.byte_start;
+        // Blink 先处理可折叠空格串的末端，再对非空白边界应用标点禁断。
+        // ICU4X 直接按 LB13 处理会把空格与随后的标点粘在一起，导致整词被挤到下一行。
+        if left.raw_lb == UaxLb::Space
+            && is_lb13_punctuation(right.eff_lb)
+            && matches!(white_space, WhiteSpace::Normal | WhiteSpace::PreLine)
+        {
+            breaks.insert(pos);
+            continue;
+        }
+        // ICU4X 的词典在 SA 字串末尾额外报告一个边界。LB7 不允许在空格前断行。
+        if left.raw_lb == UaxLb::ComplexContext && right.raw_lb == UaxLb::Space {
+            breaks.remove(&pos);
+            continue;
+        }
+        // Blink ASCII 快速断行表（见 blink_ascii_fast_break）；break-all 下不可断的仍交给后续规则。
         if let Some(fast_can_break) = ascii_fast_break_at(text, pos) {
             if fast_can_break {
                 breaks.insert(pos);
@@ -1501,25 +1637,39 @@ pub fn line_break_opportunities_with_white_space(
                 continue;
             }
         }
-        // break-all 把 SA 重分类成 ID。连续附标有时分属多个字素簇（如缅文
-        // တေ + ာ်），只检查簇内末标量会多放断点。保留最后一个附标前的
-        // 候选位置，交给原有禁则和簇内规则决定，不能拆开前面的附标串。
-        if word_break == WordBreak::BreakAll
-            && left.raw_lb == UaxLb::ComplexContext
-            && right.is_sa_mark()
-            && units.get(i + 1).is_some_and(LbUnit::is_sa_mark)
-        {
-            breaks.remove(&pos);
-            continue;
+        if word_break != WordBreak::BreakAll && right.base_char.is_ascii_alphanumeric() {
+            // Blink 在 ASCII 路径、单词与表达式中不在斜杠和感叹号后换行。
+            if matches!(left.base_char, '/' | '!') {
+                breaks.remove(&pos);
+                continue;
+            }
+            if matches!(left.base_char, '-' | '?')
+                && i >= 2
+                && units[i - 2].base_char.is_ascii_alphanumeric()
+            {
+                breaks.insert(pos);
+                continue;
+            }
         }
-        if word_break == WordBreak::KeepAll
-            && left.raw_lb != UaxLb::ComplexContext
-            && right.raw_lb != UaxLb::ComplexContext
-            && is_letter_or_number(left.gc)
-            && is_letter_or_number(right.gc)
-        {
-            breaks.remove(&pos);
-            continue;
+        if word_break == WordBreak::KeepAll {
+            // ICU4X 直接按 ID 禁断时会把 emoji 当成文字。按类别区分符号和字母，
+            // 但保留肤色修饰符与 ZWJ 序列的约束。
+            if is_letter_or_number(left.gc)
+                && is_letter_or_number(right.gc)
+                && left.raw_lb != UaxLb::ComplexContext
+                && right.raw_lb != UaxLb::ComplexContext
+            {
+                breaks.remove(&pos);
+                continue;
+            }
+            if !left.ends_with_zwj
+                && is_ideographic_or_hangul(left.eff_lb)
+                && !is_letter_or_number(left.gc)
+                && right.eff_lb == UaxLb::Alphabetic
+            {
+                breaks.insert(pos);
+                continue;
+            }
         }
         if !boundary_needs_rule_override(&units, i, profile, word_break) {
             continue;
@@ -1531,7 +1681,8 @@ pub fn line_break_opportunities_with_white_space(
         }
     }
 
-    // 字母重分类不能拆开天城文连写或 emoji 序列。与排版层共用 SA 的簇内分段规则。
+    // 字母重分类不能拆开天城文连写或 emoji 序列。这里计算原始候选断点，
+    // 真实排版按 GB9c 合并叠写辅音，连写簇只在 complex_break_tail 处提供行内项边界。
     if word_break == WordBreak::BreakAll && !text.is_ascii() {
         let mut start = 0;
         for end in grapheme_boundaries(text).into_iter().skip(1) {
@@ -1542,8 +1693,40 @@ pub fn line_break_opportunities_with_white_space(
             }
             start = end;
         }
+        // 部分复杂文字的依附元音（如缅文 AA）本身就是新字素簇。连续的 SA 标记
+        // 仍属一个基字，只允许最后一个标记单独换行，不能沿字素簇边界重复拆分。
+        for pair in units.windows(2) {
+            if pair[0].is_sa_mark() && pair[1].is_sa_mark() {
+                breaks.remove(&pair[0].byte_start);
+            }
+        }
     }
     breaks
+}
+
+/// 新行从 `line_start` 开始时，按 Blink 的行首上下文修正其后的词典断点。
+///
+/// Blink `LineBreaker` 在每行开头调用 `LazyLineBreakIterator::SetStartOffset`（min-content 的
+/// `HandleTextForFastMinContent` 也在每个断点处这样做），ICU 断行器只看到行首之后的文本，
+/// 行首所在的词典段因此从行首重新切分。目前老挝文按 ICU `LaoBreakEngine` 精确建模；
+/// `line-break: anywhere` 与 `word-break: break-all` 不走词典，保持不变。
+///
+/// `breaks` 应是按同一组 `line-break` / `word-break` 求出的整段断点（逐元素样式过滤之前）；
+/// 返回断点可能改变的字节区间，调用方据此只对这一段重新应用逐元素过滤。
+pub fn resegment_dictionary_at_line_start(
+    text: &str,
+    line_start: usize,
+    line_break: LineBreak,
+    word_break: WordBreak,
+    lang: Option<&str>,
+    breaks: &mut BTreeSet<usize>,
+) -> Option<std::ops::Range<usize>> {
+    if word_break == WordBreak::BreakAll
+        || resolve_line_break_profile(line_break, lang) == LineBreakProfile::Anywhere
+    {
+        return None;
+    }
+    lao::resegment_from(text, line_start, breaks)
 }
 
 /// 单个整形后的字形及其归属的字符字节偏移。
@@ -1629,6 +1812,18 @@ fn classify_han_punct(ch: char, data: &HanKerningFontData) -> HanPunctClass {
     }
 }
 
+/// 行末超宽时才允许压缩收尾标点，不影响同段中仍放得下的全宽标点。
+pub(crate) fn allows_end_trim(ch: char, font: &LoadedFont, opts: ShapeOptions<'_>) -> bool {
+    // 行尾空间不足时，Chromium 可压缩闭括号。句读点仅参与相邻标点挤压，
+    // 即使字体提供 halt，也不因此额外增加一个能装下句读点的断行机会。
+    // 字体没有 halt / vhal 时 Blink 不做 HanKerning，也就无从压缩。
+    // 句读点、冒号、分号即使按字体归为 Close 类，也只参与相邻挤压，不作为行尾压缩对象。
+    let data = font.han_kerning_data(opts.vertical, opts.lang);
+    data.has_alternate_spacing
+        && !matches!(ch, '、' | '。' | '，' | '．' | '：' | '；')
+        && classify_han_punct(ch, &data) == HanPunctClass::Close
+}
+
 /// Blink `HanKerning::ShouldKern`：开标点前接开/居中/闭/窄开标点时挤压自身。
 #[inline]
 fn should_kern_open(cur: HanPunctClass, prev: HanPunctClass) -> bool {
@@ -1657,12 +1852,9 @@ fn should_kern_close(next: HanPunctClass, cur: HanPunctClass) -> bool {
 fn compute_han_kerning_features(
     text: &str,
     font: &LoadedFont,
-    vertical: bool,
-    lang: Option<&str>,
-    prev_char: Option<char>,
-    next_char: Option<char>,
+    opts: ShapeOptions<'_>,
 ) -> Vec<Feature> {
-    let font_data = font.han_kerning_data(vertical, lang);
+    let font_data = font.han_kerning_data(opts.vertical, opts.lang);
     if !font_data.has_alternate_spacing {
         return Vec::new();
     }
@@ -1674,13 +1866,17 @@ fn compute_han_kerning_features(
         return Vec::new();
     }
 
-    let tag = if vertical {
+    let tag = if opts.vertical {
         Tag::from_bytes(b"vhal")
     } else {
         Tag::from_bytes(b"halt")
     };
-    let prev_outer = prev_char.map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
-    let next_outer = next_char.map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
+    let prev_outer = opts
+        .prev_char
+        .map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
+    let next_outer = opts
+        .next_char
+        .map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
 
     let mut features: Vec<Feature> = Vec::new();
     for (i, &(bs, be, cur)) in chars.iter().enumerate() {
@@ -1714,14 +1910,174 @@ pub fn is_word_separator(ch: char) -> bool {
 
 /// 对一段同字体、同方向的连续文本执行 `rustybuzz` HarfBuzz 整形。
 pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> ShapedRun {
-    shape_with_script(None, text, font, opts)
+    shape_context_run(text, font, opts, None)
 }
 
-pub(crate) fn shape_with_script(
-    script: Option<icu_properties::Script>,
+/// 视觉段或换行边界不会重置 UAX #24 文字上下文。弱字符在独立的缓冲区里
+/// 也应沿用逻辑前文的文字系统，以便选到同一套 OpenType 本地化标点。
+pub(crate) fn shape_context_run(
     text: &str,
     font: &LoadedFont,
     opts: ShapeOptions<'_>,
+    previous: Option<char>,
+) -> ShapedRun {
+    use icu_properties::Script as UnicodeScript;
+
+    // 同一字体可能同时覆盖几种文字。HarfBuzz 每个缓冲区只能应用一种脚本的
+    // GSUB/GPOS；整段按首字符跑会使混排中后续文字丢失字偶距、组合定位等。
+    // Common/Inherited 跟随当前文字，开头的弱字符并入首个有明确脚本的片段。
+    let script = maps::script();
+    let mut current = previous.map(|c| script.get(c));
+    let mut start = 0;
+    let mut ranges = Vec::new();
+    for (index, ch) in text.char_indices() {
+        let sc = script.get(ch);
+        if matches!(
+            sc,
+            UnicodeScript::Common | UnicodeScript::Inherited | UnicodeScript::Unknown
+        ) {
+            continue;
+        }
+        if index > 0 && current.is_some_and(|prev| prev != sc) {
+            ranges.push(start..index);
+            start = index;
+        }
+        current = Some(sc);
+    }
+    if ranges.is_empty() {
+        return shape_script(text, font, opts, previous, "", "");
+    }
+    ranges.push(start..text.len());
+    if opts.rtl && !opts.vertical {
+        ranges.reverse();
+    }
+    let mut result = ShapedRun {
+        font_family: font.family.clone(),
+        total_advance: 0.,
+        glyphs: Vec::new(),
+    };
+    for range in ranges {
+        let mut local = opts;
+        if range.start > 0 {
+            local.prev_char = text[..range.start].chars().next_back();
+        }
+        if range.end < text.len() {
+            local.next_char = text[range.end..].chars().next();
+        }
+        let mut features = Vec::new();
+        for feat in opts.extra_features {
+            let mut f = *feat;
+            f.start = f.start.saturating_sub(range.start as u32);
+            f.end = f.end.saturating_sub(range.start as u32);
+            if f.end > f.start {
+                features.push(f);
+            }
+        }
+        local.extra_features = &features;
+        let run = shape_script(
+            &text[range.clone()],
+            font,
+            local,
+            previous.filter(|_| range.start == 0),
+            &text[..range.start],
+            &text[range.end..],
+        );
+        result.total_advance += run.total_advance;
+        result.glyphs.extend(run.glyphs.into_iter().map(|mut g| {
+            g.cluster_byte += range.start;
+            g
+        }));
+    }
+    result
+}
+
+/// 还原可变字体中 MarkToBase 锚点的小数设计单位。只有两个锚点的
+/// 整数差和整形器返回的相对位置都吻合时才采用，避免把未启用的
+/// 文字/语言查找表误套到当前字形。此处不改字符前进量。
+fn mark_fraction(
+    face: &rustybuzz::Face<'_>,
+    base: u16,
+    mark: u16,
+    relative: [i32; 2],
+) -> Option<[f64; 2]> {
+    use rustybuzz::ttf_parser::{
+        gpos::{Device, PositioningSubtable},
+        GlyphId,
+    };
+    let tables = face.tables();
+    let gpos = tables.gpos?;
+    let gdef = tables.gdef?;
+    let delta = |device: Option<Device<'_>>| -> Option<f32> {
+        match device {
+            Some(Device::Variation(v)) => gdef.glyph_variation_delta(
+                v.outer_index,
+                v.inner_index,
+                face.variation_coordinates(),
+            ),
+            None => Some(0.),
+            _ => None,
+        }
+    };
+    for feature in gpos.features {
+        if feature.tag != Tag::from_bytes(b"mark") {
+            continue;
+        }
+        for index in feature.lookup_indices {
+            let Some(lookup) = gpos.lookups.get(index) else {
+                continue;
+            };
+            for table in lookup.subtables.into_iter::<PositioningSubtable>() {
+                let PositioningSubtable::MarkToBase(t) = table else {
+                    continue;
+                };
+                let Some((class, m)) = t
+                    .mark_coverage
+                    .get(GlyphId(mark))
+                    .and_then(|i| t.marks.get(i))
+                else {
+                    continue;
+                };
+                let Some(b) = t
+                    .base_coverage
+                    .get(GlyphId(base))
+                    .and_then(|row| t.anchors.get(row, class))
+                else {
+                    continue;
+                };
+                let mut correction = [0.; 2];
+                let base_adjust = [delta(b.x_device)?, delta(b.y_device)?];
+                let mark_adjust = [delta(m.x_device)?, delta(m.y_device)?];
+                let origin = [
+                    i32::from(b.x) - i32::from(m.x),
+                    i32::from(b.y) - i32::from(m.y),
+                ];
+                let mut matches = true;
+                for axis in 0..2 {
+                    let da = base_adjust[axis];
+                    let db = mark_adjust[axis];
+                    let rounded = da.round() - db.round();
+                    if origin[axis] + rounded as i32 != relative[axis] {
+                        matches = false;
+                        break;
+                    }
+                    correction[axis] = f64::from(da - db - rounded);
+                }
+                if matches {
+                    return Some(correction);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn shape_script(
+    text: &str,
+    font: &LoadedFont,
+    opts: ShapeOptions<'_>,
+    previous: Option<char>,
+    before: &str,
+    after: &str,
 ) -> ShapedRun {
     let Some(face) = font.rustybuzz_face(opts.font_weight) else {
         return ShapedRun {
@@ -1732,31 +2088,65 @@ pub(crate) fn shape_with_script(
     };
 
     let upem = f64::from(face.units_per_em()).max(1.0);
-    let scale = crate::fonts::cached_font_size(opts.font_size) / upem;
+    // Blink 字体缓存用百分之一 CSS px 为精度截断有效字号。只影响字体整形，
+    // 不改变盒模型的 em 基准和行高。例如 17.5px × 1.15 以 20.12px 整形。
+    let size = crate::fonts::cached_font_size(opts.font_size);
+    // 字距和词距从计算样式进入 ShapeResultSpacing 时，先转为 16.16 CSS 像素。
+    // 负字距向零截断；累加后再量化会改变后续字形的设备像素相位。
+    let text_unit = |px: f32| f64::from(px * 65536.0).trunc() / 65536.0;
+    let letter_spacing = text_unit(opts.letter_spacing as f32);
+    let word_spacing = text_unit(opts.word_spacing as f32);
+    // HarfBuzz 以 16.16 有符号定点像素返回字形度量，先逐字截断再累加。
+    // 例如 17.5px 下恰落在 1/64 边界的游标，在放大后会暴露过早舍入的偏差。
+    let scaled = |units: i32| -> f64 {
+        // 字体后端以单精度返回 CSS 像素。先还原这个精度再转为定点，
+        // 否则临近整数的尾数截断后会让绘制笔尖跨过设备子像素边界。
+        let pixels = (f64::from(units) * size / upem) as f32;
+        text_unit(pixels)
+    };
 
-    let mut buffer = UnicodeBuffer::new();
-    buffer.push_str(text);
-    buffer.set_direction(if opts.vertical {
-        HbDirection::TopToBottom
-    } else if opts.rtl {
-        HbDirection::RightToLeft
-    } else {
-        HbDirection::LeftToRight
-    });
-    if let Some(lang) = opts.lang {
-        if let Ok(hb_lang) = Language::from_str(lang) {
-            buffer.set_language(hb_lang);
+    // GPOS 锚点和附标偏移按字体的 em 缩放到最近的 16.16 定点，
+    // 与字体后端返回的字形前进量分开处理。负偏移也不能直接向零截断。
+    let offset = |units: i32| (f64::from(units) * size * 65536.0 / upem).round() / 65536.0;
+    // 同一缓冲区可能要整形两次（见下方连笔附着探测），构建过程放进闭包。
+    let make_buffer = || {
+        let mut buffer = UnicodeBuffer::new();
+        buffer.push_str(text);
+        // U+200D 等连接字符可能被归入相邻的 Script 段。保留两侧上下文供
+        // HarfBuzz 判定连接形式，不在当前段重复输出相邻字符。
+        buffer.set_pre_context(before);
+        buffer.set_post_context(after);
+        buffer.set_direction(if opts.vertical {
+            HbDirection::TopToBottom
+        } else if opts.rtl {
+            HbDirection::RightToLeft
+        } else {
+            HbDirection::LeftToRight
+        });
+        if let Some(lang) = opts.lang {
+            if let Ok(hb_lang) = Language::from_str(lang) {
+                buffer.set_language(hb_lang);
+            }
+            // 当分段仅含空格/标点（UAX #24 Common）时，结合文档语言设置默认脚本，
+            // 对齐 Blink ScriptRunIterator 使字体 `locl`（如 NotoSansKR `hang/KOR ` 空格）生效。
+            // 已知前文时下方改用前文的文字系统。
+            if text.chars().all(|c| !c.is_alphabetic()) {
+                if let Some(sc) = default_script_for_lang(lang) {
+                    buffer.set_script(sc);
+                }
+            }
         }
-    }
-    // 已知前文时优先沿用逻辑文字系统，仅在没有上下文时回退到文档语言。
-    if text.chars().all(|c| !c.is_alphabetic()) {
-        let contextual = script
-            .and_then(|sc| icu_properties::Script::enum_to_short_name_mapper().get(sc))
-            .and_then(|name| name.as_str().parse::<Script>().ok());
-        if let Some(sc) = contextual.or_else(|| opts.lang.and_then(default_script_for_lang)) {
-            buffer.set_script(sc);
+
+        if let Some(ch) = previous {
+            // 只借用 script，不能把前文塞进待绘字串或改变 cluster 的字节偏移。
+            let mut context = UnicodeBuffer::new();
+            context.add(ch, 0);
+            context.guess_segment_properties();
+            buffer.set_script(context.script());
         }
-    }
+        buffer.guess_segment_properties();
+        buffer
+    };
 
     let mut features: Vec<Feature> = Vec::new();
     // CSS Text 3 §8.2：非零 letter-spacing 禁用可选连字（liga / clig）。
@@ -1765,22 +2155,29 @@ pub(crate) fn shape_with_script(
         features.push(Feature::new(Tag::from_bytes(b"clig"), 0, ..));
     }
     if opts.han_kerning {
-        features.extend(compute_han_kerning_features(
-            text,
-            font,
-            opts.vertical,
-            opts.lang,
-            opts.prev_char,
-            opts.next_char,
-        ));
+        features.extend(compute_han_kerning_features(text, font, opts));
     }
     features.extend_from_slice(opts.extra_features);
 
-    buffer.guess_segment_properties();
+    let buffer = make_buffer();
     let shaped_script = buffer.script();
     let output = rustybuzz::shape(&face, &features, buffer);
     let infos = output.glyph_infos();
     let positions = output.glyph_positions();
+    let freetype =
+        crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::FreeType;
+    // FreeType 后端的标称前进与 HarfBuzz 按字号缩放的锚点不在同一尺度。连笔附着
+    // 改写的前进只含锚点，不能再拆出 FreeType 标称前进；用探测字体找出这些字形。
+    let probe = (freetype && !opts.vertical)
+        .then(|| font.advance_probe_face(opts.font_weight))
+        .flatten()
+        .map(|probe| rustybuzz::shape(&probe, &features, make_buffer()));
+    let rewritten = |idx: usize| {
+        probe.as_ref().is_some_and(|probe| {
+            probe.glyph_positions().len() == positions.len()
+                && probe.glyph_positions()[idx].x_advance == positions[idx].x_advance
+        })
+    };
     let var_residuals = variable_font_advance_residuals(
         &face,
         infos,
@@ -1794,26 +2191,88 @@ pub(crate) fn shape_with_script(
     let mut glyphs: Vec<ShapedGlyph> = Vec::with_capacity(infos.len());
     let mut total_advance: f64 = 0.0;
 
+    let variable_kerning = !opts.vertical
+        && !opts.rtl
+        && face.is_variable()
+        && face.variation_coordinates().iter().any(|v| v.get() != 0)
+        && !opts
+            .extra_features
+            .iter()
+            .any(|f| f.tag == Tag::from_bytes(b"kern") && f.value == 0);
     for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
         let cluster_byte = info.cluster as usize;
-        let residual = var_residuals.get(idx).copied().unwrap_or(0.0);
-        let mut x_adv =
-            (f64::from(pos.x_advance) + if opts.vertical { 0.0 } else { residual }) * scale;
-        let mut y_adv =
-            (f64::from(pos.y_advance) - if opts.vertical { residual } else { 0.0 }) * scale;
-        let x_off = f64::from(pos.x_offset) * scale;
-        let y_off = f64::from(pos.y_offset) * scale;
+        // 字体后端返回的标称前进先截断到 16.16，GPOS 字距则单独缩放、舍入后
+        // 累加。在设计单位合并再缩放会让子像素相位临界点跨越一档。
+        // 非默认变体轴的字距保留下方的插值余量；拆分其整数分量会额外舍入一次。
+        let mut x_adv = if !opts.vertical && freetype && pos.x_advance > 0 && rewritten(idx) {
+            offset(pos.x_advance)
+        } else if !opts.vertical && freetype && pos.x_advance > 0 {
+            // FreeType 后端：标称前进取 linearHoriAdvance（已是 16.16 定点），
+            // HarfBuzz 在其上叠加按自身字号缩放的 GPOS 字距。
+            let nominal = face
+                .glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
+                .map_or(pos.x_advance, i32::from);
+            let kerning = pos.x_advance - nominal;
+            crate::glyph_metrics::freetype_advance_px(nominal, face.units_per_em(), size)
+                + if kerning == 0 { 0.0 } else { offset(kerning) }
+        } else if !opts.vertical && !variable_kerning && pos.x_advance > 0 {
+            match face
+                .glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
+                .map(i32::from)
+            {
+                Some(base) if base != pos.x_advance => scaled(base) + offset(pos.x_advance - base),
+                _ => scaled(pos.x_advance),
+            }
+        } else {
+            scaled(pos.x_advance)
+        };
+        let mut y_adv = scaled(pos.y_advance);
+        // 可变字体的 GPOS 字距变化量：rustybuzz 舍去的小数与 ttf-parser 漏读的 PairPos
+        // Format 1 设备表，见 variable_font_advance_residuals。
+        let residual = var_residuals.get(idx).copied().unwrap_or(0.0) * size / upem;
+        if opts.vertical {
+            y_adv -= residual;
+        } else {
+            x_adv += residual;
+        }
+        let mut x_off = offset(pos.x_offset);
+        let mut y_off = offset(pos.y_offset);
+        // 同簇、紧随基字且无前进量的附标可直接重建两锚点的相对位置。
+        if !opts.rtl
+            && !opts.vertical
+            && idx > 0
+            && pos.x_advance == 0
+            && positions[idx - 1].x_advance > 0
+            && info.cluster == infos[idx - 1].cluster
+            && face.is_variable()
+            && face.variation_coordinates().iter().any(|v| v.get() != 0)
+        {
+            let prev = positions[idx - 1];
+            let relative = [
+                pos.x_offset + prev.x_advance - prev.x_offset,
+                pos.y_offset - prev.y_offset,
+            ];
+            if let Some([dx, dy]) = mark_fraction(
+                &face,
+                infos[idx - 1].glyph_id as u16,
+                info.glyph_id as u16,
+                relative,
+            ) {
+                x_off += dx * size / upem;
+                y_off += dy * size / upem;
+            }
+        }
 
         if opts.vertical {
             let mut v_adv = -y_adv;
             if v_adv > 0.0 {
-                v_adv += opts.letter_spacing;
+                v_adv += letter_spacing;
                 if text[cluster_byte..]
                     .chars()
                     .next()
                     .is_some_and(is_word_separator)
                 {
-                    v_adv += opts.word_spacing;
+                    v_adv += word_spacing;
                 }
             }
             y_adv = -v_adv;
@@ -1821,13 +2280,13 @@ pub(crate) fn shape_with_script(
         } else {
             // 仅在有前进宽度的基字形上叠加字距 / 词距（避免附加组合符号被拉开）。
             if x_adv > 0.0 {
-                x_adv += opts.letter_spacing;
+                x_adv += letter_spacing;
                 if text[cluster_byte..]
                     .chars()
                     .next()
                     .is_some_and(is_word_separator)
                 {
-                    x_adv += opts.word_spacing;
+                    x_adv += word_spacing;
                 }
             }
             total_advance += x_adv;
@@ -2409,7 +2868,47 @@ pub fn pick_font_for_cluster<'a>(
         .chars()
         .find(|&c| !c.is_control())
         .or_else(|| cluster_text.chars().next())?;
-    fonts.resolve_for_presentation(stack, base_ch, EmojiPresentation::of_cluster(cluster_text))
+    // VS15 / VS16 显式要求的呈现方式：跳过字形彩色与否不符的字体（Blink
+    // `kEmojiTextWithVS` / `kEmojiEmojiWithVS`）；栈中没有相符字体时退回第一个可绘制的字体。
+    let presentation = EmojiPresentation::of_cluster(cluster_text);
+    let fits = |font: &LoadedFont| {
+        presentation
+            .is_none_or(|p| font.has_color_glyph(base_ch) == (p == EmojiPresentation::Emoji))
+    };
+    if let Some(font) = fonts
+        .variation_face(stack, cluster_text)
+        .filter(|f| fits(f))
+    {
+        return Some(font);
+    }
+    let mut first = None;
+    let mut first_drawable = None;
+    for font in fonts.candidates_for_char(stack, base_ch) {
+        first.get_or_insert(font);
+        let drawable = if base_ch.len_utf8() == cluster_text.len() && font.has_glyph(base_ch) {
+            true
+        } else {
+            // cmap 没有预组字符时，HarfBuzz 仍可能用基字和组合符号绘出整簇。
+            // 同理，仅命中基字不代表组合标记也可绘制，必须整簇检查 .notdef。
+            let Some(face) = font.rustybuzz_face(400) else {
+                continue;
+            };
+            let mut input = UnicodeBuffer::new();
+            input.push_str(cluster_text);
+            input.guess_segment_properties();
+            let shaped = rustybuzz::shape(&face, &[], input);
+            !shaped.glyph_infos().is_empty()
+                && shaped.glyph_infos().iter().all(|info| info.glyph_id != 0)
+        };
+        if !drawable {
+            continue;
+        }
+        if fits(font) {
+            return Some(font);
+        }
+        first_drawable.get_or_insert(font);
+    }
+    first_drawable.or(first)
 }
 
 /// 按 Blink `LayoutUnit`（1/64 CSS px）量化坐标。

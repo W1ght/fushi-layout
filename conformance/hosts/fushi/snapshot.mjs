@@ -20,6 +20,7 @@
 // 每个 case × 宿主产出：<work>/snapshots/<host>/<case>.html、<work>/live/<host>/<case>.json（原页面 L1）、
 // <work>/features/<host>/<case>.json（每个元素的机制特征，供失败归类与 Yomitan CSS 特性统计）。
 
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -27,12 +28,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   Cdp,
   EXTRACT_JS,
+  createPageTarget,
   evaluateString,
   launch,
   navigateAndWaitLoad,
   resolveCaseId,
 } from '../../reference/extract.mjs';
 import { LAYER_ORDER_ATTR, MATRIX_DEFAULTS, buildMatrixInjectScript, formatVariantId } from '../../reference/matrix_inject.mjs';
+import { OFFLINE_POLICY, isOfflineSnapshot } from './offline.mjs';
+export { isOfflineSnapshot };
 import { STANDARD_COUNTER_STYLES } from './classify.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -63,11 +67,14 @@ export function variantOf(viewport) {
   return formatVariantId({ ...MATRIX, vw, vh });
 }
 
-/** 正文字体优先，数学、符号、单色 emoji 与 CJK 扩展区（B–F/I）在其后，最后是 popup.css 内嵌的图标字体。 */
+/** 主文档与定格 iframe 共用同一套字体声明。 */
+const FONT_HREFS = ['fonts.css', 'supplemental.css'].map((file) =>
+  pathToFileURL(join(repo, 'conformance', 'fonts', file)).href,
+);
+
+/** 日中韩、拉丁、阿拉伯、泰文之后补表情、数学、符号和扩展 B–F/I，最后是 popup.css 内嵌的图标字体。 */
 const LOCKED_STACK =
-  '"FL Noto Sans JP", "FL Noto Sans SC", "FL Noto Sans HK", "FL Noto Sans KR", ' +
-  '"FL Noto Naskh Arabic", "FL Noto Sans Thai", "FL Noto Serif", ' +
-  '"FL Noto Sans Math", "FL Noto Sans Symbols 2", "FL Noto Emoji", "FL Plangothic P1", "Hibiki Symbols"';
+  '"FL Noto Sans JP", "FL Noto Sans SC", "FL Noto Sans HK", "FL Noto Sans KR", "FL Noto Naskh Arabic", "FL Noto Sans Thai", "FL Noto Serif", var(--fl-font-supplemental), "Hibiki Symbols"';
 
 /** 宿主替身样式：字体锁 + 动画归零。 */
 export const HOST_LOCK_CSS = [
@@ -155,24 +162,26 @@ const MEDIA_PATCH_JS = String.raw`
  * 宿主页面：对应 DictionaryPopupWebViewState._buildInlinePopupHtml（Windows 内联路径），
  * 多出字体表、宿主替身样式、桥替身与媒体补丁四个 head 元素。
  * @param {string} popupDir Fushi 的 fushi/assets/popup
+ * @param {boolean} [offline] 离线抽样时只允许宿主自带的脚本
  * @returns {string}
  */
-export function buildHostHtml(popupDir) {
+export function buildHostHtml(popupDir, offline = false) {
   // 与 Fushi 的内联路径同一转义：css 里 `</style`、js 里 `</script`。
   const read = (/** @type {string} */ f) =>
     readFileSync(join(popupDir, f), 'utf8').replaceAll(f.endsWith('.css') ? '</style' : '</script', f.endsWith('.css') ? '<\\/style' : '<\\/script');
-  const fontsCss = pathToFileURL(join(repo, 'conformance', 'fonts', 'fonts.css')).href;
+  const scripts = [SHIM_JS, read('dict-media.js'), MEDIA_PATCH_JS, read('selection.js'), read('popup.js')];
+  // 哈希只取自注入词典内容之前的宿主静态资源。浏览器解析 HTML 会统一换行。
+  const hashes = scripts.map((src) => "'sha256-" +
+    createHash('sha256').update(src.replace(/\r\n?/g, '\n')).digest('base64') + "'").join(' ');
+  const policy = OFFLINE_POLICY + hashes;
+  const guard = offline ? '<meta data-fl-local-only http-equiv="Content-Security-Policy" content="' + policy + '">' : '';
   return (
-    '<!DOCTYPE html><html data-theme="light" style="--background-color:#fdf8fd"><head>' +
+    '<!DOCTYPE html><html data-theme="light" style="--background-color:#fdf8fd"><head>' + guard +
     '<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">' +
-    `<link rel="stylesheet" href="${fontsCss}">` +
+    FONT_HREFS.map((url) => `<link rel="stylesheet" href="${url}">`).join('') +
     `<style>${read('popup.css')}</style>` +
     `<style id="fl-host-lock">${HOST_LOCK_CSS}</style>` +
-    `<script>${SHIM_JS}</script>` +
-    `<script>${read('dict-media.js')}</script>` +
-    `<script>${MEDIA_PATCH_JS}</script>` +
-    `<script>${read('selection.js')}</script>` +
-    `<script>${read('popup.js')}</script>` +
+    scripts.map((src, i) => (i === 0 ? '<script data-fl-host-shim="">' : '<script>') + src + '</script>').join('') +
     '</head><body><div id="entries-container"></div></body></html>'
   );
 }
@@ -218,7 +227,7 @@ export function buildInjectJs(p) {
     .map(([k, v]) => `document.documentElement.style.setProperty(${JSON.stringify(k)}, ${JSON.stringify(v)});`)
     .join('\n');
   const article = p.article
-    ? `window.__fushiSetArticle && window.__fushiSetArticle(${JSON.stringify({ dictionary: p.article.dictionary, vertical: p.article.vertical, scale: 1, emptyLabel: '' })});`
+    ? `if (typeof window.__fushiSetArticle !== 'function') throw new Error('翻阅宿主缺少 __fushiSetArticle'); window.__fushiSetArticle(${JSON.stringify({ dictionary: p.article.dictionary, vertical: p.article.vertical, scale: 1, emptyLabel: '' })});`
     : '';
   return `
 (function(){
@@ -331,19 +340,36 @@ const WAIT_STABLE_JS = String.raw`(async () => {
  * 页面里执行的定格序列化器（主文档与 iframe 文档共用）。frames：data-fl-frame-idx → 已定格的 iframe 文档。
  * @param {Record<string, string>} frames
  * @param {string} lockCss
- * @param {string} fontsHref
+ * @param {string[]} fontHrefs
  * @param {boolean} isFrame
  * @param {string} skipAttr 带这个属性的元素（矩阵层序标记）不写进快照
  * @returns {string}
  */
-function freezeDocument(frames, lockCss, fontsHref, isFrame, skipAttr) {
+export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
+  // HTML 解析器遇到第二个 a 时会提前关闭前一个。只给主文档里动态嵌套的 HTML 锚点用占位标签。
+  // 复用原宿主桥所在的 script 节点重建链接，不改变元素路径，不执行原页面的脚本或拼接词典内容。
+  const nested = new Set(isFrame ? [] : [...document.querySelectorAll('a a')].filter((el) => el instanceof HTMLAnchorElement));
+  const shim = document.head.querySelector('script[data-fl-host-shim]');
+  if (nested.size && (!shim || document.querySelector('fl-frozen-anchor'))) {
+    throw new Error('无法无歧义地保存嵌套链接');
+  }
+  function restoreAnchors() {
+    document.addEventListener('DOMContentLoaded', () => {
+      for (const placeholder of document.querySelectorAll('fl-frozen-anchor')) {
+        const a = document.createElement('a');
+        for (const attr of placeholder.attributes) a.setAttributeNode(attr.cloneNode());
+        while (placeholder.firstChild) a.appendChild(placeholder.firstChild);
+        placeholder.replaceWith(a);
+      }
+    }, { once: true });
+  }
   const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
   const RAW = new Set(['style', 'script', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'noscript']);
   const escText = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/ /g, '&nbsp;');
   const escAttr = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/ /g, '&nbsp;');
   // <style> 一律保留原始文本（引擎要测的正是对原始 CSS 的解析容错）。只有页面脚本经 CSSOM
   // （insertRule / deleteRule）改过、原文本已经表达不了当前规则时，才退回 CSSOM 序列化并计数。
-  const stats = (window.__flFreezeStats = { cssom: 0 });
+  const stats = (window.__flFreezeStats = { cssom: 0, restoredAnchors: nested.size });
   const cssOf = (styleEl) => {
     const text = styleEl.textContent;
     const sheet = styleEl.sheet;
@@ -367,7 +393,7 @@ function freezeDocument(frames, lockCss, fontsHref, isFrame, skipAttr) {
   const attrs = (el, drop, extra) => {
     let s = '';
     for (const a of el.attributes) {
-      if (drop.has(a.name)) {
+      if (drop.has(a.name) || (/^on/i.test(a.name) && a.name.toLowerCase() in el)) {
         s += ` data-fl-frozen-${a.name}="${escAttr(a.value)}"`;
         continue;
       }
@@ -390,10 +416,22 @@ function freezeDocument(frames, lockCss, fontsHref, isFrame, skipAttr) {
     const el = node;
     // 对照工具自己注入的矩阵层序标记（参考端会重新注入，且提取时跳过）不属于 Fushi 页面，不进快照。
     if (el.hasAttribute(skipAttr)) return;
-    const tag = el.namespaceURI === 'http://www.w3.org/1999/xhtml' ? el.localName : el.tagName;
+    const tag = nested.has(el) ? 'fl-frozen-anchor'
+      : el.namespaceURI === 'http://www.w3.org/1999/xhtml' ? el.localName : el.tagName;
+    if (nested.size && el === shim) {
+      out.push('<script data-fl-host-shim="">(' + restoreAnchors.toString() + ')();</script>');
+      return;
+    }
     const lower = el.localName;
     if (lower === 'script') {
       out.push(`<script${attrs(el, new Set(['type', 'src']), [['type', 'text/x-fl-frozen']])}></script>`);
+      return;
+    }
+    if (lower === 'meta' && el.hasAttribute('data-fl-local-only')) {
+      // 离线快照连宿主脚本也禁用；不能还原的动态 DOM 由原页面保真对照排除。
+      const original = el.getAttribute('content') ?? '';
+      const policy = original.replace(/script-src .*/, "script-src 'none'");
+      out.push('<meta data-fl-local-only http-equiv="Content-Security-Policy" content="' + escAttr(policy) + '">');
       return;
     }
     if (lower === 'meta' && (el.getAttribute('http-equiv') || '').toLowerCase() === 'content-security-policy') {
@@ -426,7 +464,8 @@ function freezeDocument(frames, lockCss, fontsHref, isFrame, skipAttr) {
     // iframe 文档：在 head 末尾补锁定字体与宿主替身样式（快照里没有沙箱 CSP，可直接引用本机字体）。
     // 只写进序列化结果，不动活页面（改活页面会让沙箱里的高度回报再触发一轮重排）。
     if (isFrame && lower === 'head') {
-      out.push(`<link rel="stylesheet" data-fl-host="" href="${escAttr(fontsHref)}"><style data-fl-host="">${lockCss}</style>`);
+      for (const href of fontHrefs) out.push(`<link rel="stylesheet" data-fl-host="" href="${escAttr(href)}">`);
+      out.push(`<style data-fl-host="">${lockCss}</style>`);
     }
     if (!VOID.has(lower)) out.push(`</${tag}>`);
   };
@@ -440,16 +479,22 @@ function freezeDocument(frames, lockCss, fontsHref, isFrame, skipAttr) {
  * 页面里：解析器等价化——把脚本直接挂在 <table> 下的 <tr> 包进 <tbody>（HTML 解析器重新解析时本来就会补；
  * 在 CSS 表格模型里它原本就是匿名行组）。返回补出的 <tbody> 的元素路径（与 BoxNode.path 同口径，补完后的树）。
  * @param {string} skipAttr 路径计数时跳过带这个属性的元素（与 extract.mjs 同口径）
+ * @param {boolean} [detached] 在副本中提取行组路径，不触发宿主监听器
  * @returns {string[]}
  */
-function parserNormalize(skipAttr) {
+export function parserNormalize(skipAttr, detached = false) {
+  // 离线模式在非活跃文档中模拟重新解析会创建的行组，既不影响原页面 CSS，
+  // 也不会触发 ResizeObserver 再把临时高度写入要冻结的快照。
+  const root = detached
+    ? document.implementation.createHTMLDocument('').importNode(document.documentElement, true)
+    : document.documentElement;
   const added = [];
-  for (const table of document.querySelectorAll('table')) {
+  for (const table of root.querySelectorAll('table')) {
     let run = null;
     for (const c of [...table.childNodes]) {
       if (c.nodeType === Node.ELEMENT_NODE && c.localName === 'tr') {
         if (!run) {
-          run = document.createElement('tbody');
+          run = root.ownerDocument.createElement('tbody');
           table.insertBefore(run, c);
           added.push(run);
         }
@@ -467,7 +512,7 @@ function parserNormalize(skipAttr) {
   }
   const pathOf = (el) => {
     const parts = [];
-    while (el && el !== document.documentElement) {
+    while (el && el !== root) {
       parts.unshift([...el.parentElement.children].filter((c) => !c.hasAttribute(skipAttr)).indexOf(el));
       el = el.parentElement;
     }
@@ -622,13 +667,13 @@ function collectScCss(yomitanDicts, dictAnon, counterStyles) {
  * @param {Cdp} cdp
  * @param {{ hostFile: string, hostKey: keyof typeof HOSTS, payload: any, styles: Record<string,string>,
  *   dictAnon: Record<string,string>, yomitanDicts: string[], outSnapshot: string, outLive: string, outFeatures: string,
- *   timeout: number }} job
+ *   offline?: boolean, timeout: number }} job
  * @returns {Promise<{ ok: boolean, note?: string }>}
  */
 async function renderOne(cdp, job) {
   const host = HOSTS[job.hostKey];
   const [vw, vh] = host.viewport.split('x').map(Number);
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const targetId = await createPageTarget(cdp);
   let offFetch = () => {};
   try {
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
@@ -640,6 +685,12 @@ async function renderOne(cdp, job) {
       cdp.send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: MATRIX.dpr, mobile: false }, sid),
       cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: buildMatrixInjectScript(MATRIX) }, sid),
     ]);
+    if (job.offline) {
+      await cdp.send('Network.enable', {}, sid);
+      await cdp.send('Network.emulateNetworkConditions', {
+        offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0,
+      }, sid);
+    }
     let blocked = 0;
     offFetch = cdp.on('Fetch.requestPaused', sid, (params) => {
       const url = params.request?.url ?? '';
@@ -675,14 +726,17 @@ async function renderOne(cdp, job) {
       if (r.exceptionDetails) throw new Error(`页面脚本异常：${r.exceptionDetails.exception?.description?.split('\n')[0] ?? r.exceptionDetails.text}`);
       return r.result?.value;
     };
+    if (job.offline && !(await ev("Boolean(document.head.querySelector('meta[data-fl-local-only]'))"))) {
+      throw new Error('未能验证离线策略，拒绝加载样本');
+    }
     await ev(setData);
     await ev(buildInjectJs({ popupJson, kanjiResults: p.kanjiResults ?? [], styles, width: vw, height: vh, article }));
     const stable = await ev(WAIT_STABLE_JS, true);
+    if (stable.timedOut) throw new Error('宿主渲染未在时限内稳定，拒绝生成快照');
     // 合并相邻文本节点、删空文本节点：重新解析时本来就会合并，不改布局。
     await ev('document.documentElement.normalize(); true;');
 
     // 沙箱 iframe：逐个进 frame 定格。
-    const fontsHref = pathToFileURL(join(repo, 'conformance', 'fonts', 'fonts.css')).href;
     const frames = {};
     const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
     let frameIdx = 0;
@@ -698,7 +752,7 @@ async function renderOne(cdp, job) {
       frames[idx] = await evaluateString(
         cdp,
         sid,
-        `(${freezeDocument.toString()})({}, ${JSON.stringify(HOST_LOCK_CSS)}, ${JSON.stringify(fontsHref)}, true, ${JSON.stringify(LAYER_ORDER_ATTR)})`,
+        `(${freezeDocument.toString()})({}, ${JSON.stringify(HOST_LOCK_CSS)}, ${JSON.stringify(FONT_HREFS)}, true, ${JSON.stringify(LAYER_ORDER_ATTR)})`,
         { contextId: world.executionContextId },
       );
       const fs = await cdp.send('Runtime.evaluate', { expression: 'window.__flFreezeStats?.cssom ?? 0', returnByValue: true, contextId: world.executionContextId }, sid);
@@ -710,8 +764,8 @@ async function renderOne(cdp, job) {
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
     // 之后才做解析器等价化（补 <tbody>）。补出来的元素在 Fushi DOM 里没有对应，保真比对时从快照 L1 里
     // 摘掉（子节点上提）再比；补完不在活页面上重新取几何（Blink 对动态插入的行组不重算折叠边框几何）。
-    const parserFixes = await ev(`(${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)})`);
-    // 脚本造出的嵌套 <a>：HTML 解析器会把外层 a 提前关闭，快照无法还原（保真比对会失败，报告里单列原因）。
+    const parserFixes = await ev(`(${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)})`);
+    // 记录动态链接数量；恢复后仍需与未改写的原始 DOM 逐项核对。
     const nestedAnchors = await ev(`document.querySelectorAll('a a').length`);
     const features = JSON.parse(
       await evaluateString(cdp, sid, `JSON.stringify((${collectFeatures.toString()})(${JSON.stringify(job.dictAnon)}, ${JSON.stringify(job.yomitanDicts)}, ${JSON.stringify(LAYER_ORDER_ATTR)}))`),
@@ -719,8 +773,10 @@ async function renderOne(cdp, job) {
     const scCss = await ev(
       `(${collectScCss.toString()})(${JSON.stringify(job.yomitanDicts)}, ${JSON.stringify(job.dictAnon)}, ${JSON.stringify([...STANDARD_COUNTER_STYLES])})`,
     );
-    const html = await evaluateString(cdp, sid, `(${freezeDocument.toString()})(${JSON.stringify(frames)}, '', '', false, ${JSON.stringify(LAYER_ORDER_ATTR)})`);
+    const html = await evaluateString(cdp, sid, `(${freezeDocument.toString()})(${JSON.stringify(frames)}, '', [], false, ${JSON.stringify(LAYER_ORDER_ATTR)})`);
     cssomStyles += Number(await ev('window.__flFreezeStats?.cssom ?? 0'));
+    const restoredAnchors = Number(await ev('window.__flFreezeStats.restoredAnchors'));
+    if (job.offline && !isOfflineSnapshot(html)) throw new Error('快照未满足离线限制，拒绝写出');
     mkdirSync(dirname(job.outSnapshot), { recursive: true });
     writeFileSync(job.outSnapshot, html);
     const variant = variantOf(host.viewport);
@@ -732,8 +788,8 @@ async function renderOne(cdp, job) {
     mkdirSync(dirname(job.outLive), { recursive: true });
     writeFileSync(job.outLive, JSON.stringify(dump));
     mkdirSync(dirname(job.outFeatures), { recursive: true });
-    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, blocked, frames: frameIdx, parserFixes, nestedAnchors, cssomStyles }, features, scCss }));
-    return { ok: true, note: stable.timedOut ? 'timeout' : undefined };
+    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles }, features, scCss }));
+    return { ok: true };
   } finally {
     offFetch();
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
@@ -756,11 +812,16 @@ export function loadJobs(opt) {
     dictAnon[d.name] = d.anon;
   }
   const yomitanDicts = meta.dictionaries.filter((d) => d.format === 'yomitan').map((d) => d.anon);
-  const cases = readdirSync(join(exportDir, 'cases'))
+  // 老导出没有本轮清单；新导出不能混进之前抽样留下的条目。
+  const manifest = meta.caseIds ?? readdirSync(join(exportDir, 'cases'))
     .filter((f) => f.endsWith('.json'))
-    .map((f) => f.replace(/\.json$/, ''))
+    .map((f) => f.replace(/\.json$/, ''));
+  if (!Array.isArray(manifest) || manifest.some((id) => typeof id !== 'string' || !/^(d\d+-e|q)\d+$/.test(id))) {
+    throw new Error('非法词典抽样编号');
+  }
+  const cases = manifest
     .filter((id) => opt.only.length === 0 || opt.only.includes(id))
-    .sort();
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   /** @type {Array<{ id: string, hostKey: keyof typeof HOSTS, format: string }>} */
   const jobs = [];
   for (const id of cases) {
@@ -772,12 +833,13 @@ export function loadJobs(opt) {
       jobs.push({ id, hostKey: 'article-v', format });
     }
   }
+  if (jobs.length === 0) throw new Error('没有可用词典样本，请检查导出和 --only');
   return { jobs, dictAnon, yomitanDicts, formatOf };
 }
 
 /**
  * snapshot 步骤：全部 case × 宿主渲染定格。
- * @param {{ work: string, only: string[], chrome: string, fushiRepo: string, articleRepo: string, concurrency: number }} opt
+ * @param {{ work: string, only: string[], chrome: string, offline?: boolean, fushiRepo: string, articleRepo: string, concurrency: number }} opt
  * @returns {Promise<number>} 失败的 case × 宿主数
  */
 export async function runSnapshots(opt) {
@@ -788,8 +850,11 @@ export async function runSnapshots(opt) {
   mkdirSync(hostDir, { recursive: true });
   const popupHost = join(hostDir, 'popup-host.html');
   const articleHost = join(hostDir, 'article-host.html');
-  writeFileSync(popupHost, buildHostHtml(join(opt.fushiRepo, 'fushi', 'assets', 'popup')));
-  writeFileSync(articleHost, buildHostHtml(join(opt.articleRepo, 'fushi', 'assets', 'popup')));
+  writeFileSync(popupHost, buildHostHtml(join(opt.fushiRepo, 'fushi', 'assets', 'popup'), opt.offline));
+  if (jobs.some((j) => j.hostKey !== 'popup')) {
+    if (!opt.articleRepo) throw new Error('MDX 翻阅样本需要 --article-repo');
+    writeFileSync(articleHost, buildHostHtml(join(opt.articleRepo, 'fushi', 'assets', 'popup'), opt.offline));
+  }
   const timeout = 60000;
   const { proc, transport, profile } = await launch(opt.chrome, timeout);
   let failures = 0;
@@ -802,7 +867,9 @@ export async function runSnapshots(opt) {
         const j = jobs[next++];
         const payload = JSON.parse(readFileSync(join(opt.work, 'export', 'cases', `${j.id}.json`), 'utf8'));
         try {
+          if (opt.offline) payload.assets = {};
           const r = await renderOne(cdp, {
+            offline: opt.offline,
             hostFile: j.hostKey === 'popup' ? popupHost : articleHost,
             hostKey: j.hostKey,
             payload,
