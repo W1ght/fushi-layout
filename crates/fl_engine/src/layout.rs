@@ -6622,6 +6622,8 @@ impl<'a> LayoutContext<'a> {
             let Some(hyphenator) = self.hyphenation.for_lang(lang.as_deref()) else {
                 continue;
             };
+            // Blink `GetHyphenationWithLimits`：按元素的 `hyphenate-limit-chars` 设置长度限制。
+            let hyphenator = hyphenator.with_limits(self.style(owner).hyphenate.limits());
             let is_space = |c: char| c.is_whitespace();
             let word_start = first.buf_start;
             let last_word_of_paragraph = logical_buf[e..].chars().all(is_space)
@@ -6650,11 +6652,12 @@ impl<'a> LayoutContext<'a> {
         out
     }
 
-    /// Blink `ComputedStyle::HyphenString`：主字体有 U+2010 则用它，否则用 U+002D。
-    fn hyphen_text(&self, style: &ComputedStyle) -> (&'static str, Option<&LoadedFont>) {
+    /// Blink `ComputedStyle::HyphenString`：`hyphenate-character` 给了字符串就用它；
+    /// 否则主字体有 U+2010 则用它，没有用 U+002D。
+    fn hyphen_text<'s>(&self, style: &'s ComputedStyle) -> (&'s str, Option<&LoadedFont>) {
         let primary = self.fonts.primary_font(&style.font_family);
         let has_hyphen = primary.is_some_and(|f| f.has_glyph('\u{2010}'));
-        (if has_hyphen { "\u{2010}" } else { "-" }, primary)
+        (style.hyphenate.hyphen_string(has_hyphen), primary)
     }
 
     /// 字形局部先按基线倾斜，再应用纵中横压缩或侧写旋转。字形原点和 L1 前进量不变。
@@ -6681,31 +6684,38 @@ impl<'a> LayoutContext<'a> {
     /// 行尾连字符的行进宽度。
     fn hyphen_advance(&self, owner: NodeId) -> f64 {
         self.shaped_hyphen(owner)
-            .map_or(0., |run| run.total_advance)
+            .iter()
+            .map(|run| run.total_advance)
+            .sum()
     }
 
-    fn shaped_hyphen(&self, owner: NodeId) -> Option<crate::text::ShapedRun> {
+    /// Blink `HyphenResult::Shape`：按元素字体整形连字符串。主字体能覆盖整串时只用主字体
+    /// （默认的 U+2010 / U+002D 走这条）；否则按字素簇沿 font-family 回退栈分段整形，
+    /// 对应 HarfBuzzShaper 的逐段字体回退。空串（`hyphenate-character: ""`）返回空。
+    fn shaped_hyphen(&self, owner: NodeId) -> Vec<crate::text::ShapedRun> {
         let style = self.style(owner);
-        let (text, font) = self.hyphen_text(style);
-        let font = font?;
+        let (text, primary) = self.hyphen_text(style);
         let lang = self.dom.effective_lang(owner);
-        Some(shape_run(
-            text,
-            font,
-            ShapeOptions {
-                font_size: style.font_size,
-                font_weight: style.font_weight,
-                rtl: false,
-                vertical: false,
-                lang: lang.as_deref(),
-                letter_spacing: 0.0,
-                word_spacing: 0.0,
-                han_kerning: false,
-                prev_char: None,
-                next_char: None,
-                extra_features: &[],
-            },
-        ))
+        let opts = ShapeOptions {
+            font_size: style.font_size,
+            font_weight: style.font_weight,
+            rtl: false,
+            vertical: false,
+            lang: lang.as_deref(),
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            han_kerning: false,
+            prev_char: None,
+            next_char: None,
+            extra_features: &[],
+        };
+        let segments = crate::style::hyphenate_style::font_segments(text, primary, |ch| {
+            self.fonts.resolve_for_char(&style.font_family, ch)
+        });
+        segments
+            .into_iter()
+            .map(|(range, font)| shape_run(&text[range], font, opts))
+            .collect()
     }
     #[allow(clippy::too_many_arguments)]
     fn emit_wrapped_space_rects(
@@ -8670,10 +8680,11 @@ impl<'a> LayoutContext<'a> {
             }
         }
 
-        let hyphen =
-            hyphen_owner.and_then(|owner| self.shaped_hyphen(owner).map(|run| (owner, run)));
-        if let Some((_, run)) = &hyphen {
-            line_width += ceil_layout_unit(run.total_advance);
+        let hyphen = hyphen_owner
+            .map(|owner| (owner, self.shaped_hyphen(owner)))
+            .filter(|(_, runs)| !runs.is_empty());
+        if let Some((_, runs)) = &hyphen {
+            line_width += ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>());
         }
 
         // 4. 计算水平对齐起始 x 与两端对齐额外词距（支持 `text-align-last`）。
@@ -9063,48 +9074,54 @@ impl<'a> LayoutContext<'a> {
 
         // 6. 行尾连字符：Blink 把它作为生成的文本片段放在断点处；
         //    断点前后两个字素簇的 `Range.getClientRects()` 都会包含它。
-        if let Some((owner, run)) = hyphen {
-            let w = ceil_layout_unit(run.total_advance);
-            let style = self.style(owner);
+        if let Some((owner, runs)) = hyphen {
+            let total_advance: f64 = runs.iter().map(|r| r.total_advance).sum();
+            let w = ceil_layout_unit(total_advance);
+            // 取 `'a` 生命周期的样式引用：循环里要多次可变借用 `self.display_items`。
+            let styles = self.styles;
+            let style = &styles[&owner];
             let m = self.resolve_font_metrics(style);
             let baseline_y = snap_layout_unit(
                 geom.baseline - self.inline_shift(owner, container_id, Some(geom)),
             );
             let mut x = cursor_x;
-            let glyphs = run
-                .glyphs
-                .into_iter()
-                .map(|g| {
-                    let result = PositionedGlyph {
-                        glyph_id: g.glyph_id,
-                        x: snap_layout_unit(x + g.x_offset),
-                        y: snap_layout_unit(baseline_y - g.y_offset),
-                        x_advance: g.x_advance,
-                        y_advance: g.y_advance,
-                    };
-                    x += g.x_advance;
-                    result
-                })
-                .collect();
             let paint_start = self.display_items.len();
-            self.display_items.push_linear(
-                line_items.last().map_or(owner, InlineItem::paint_owner),
-                self.glyph_transform(style, &run.font_family, IDENTITY),
-                DisplayItem::GlyphRun {
-                    font_family: run.font_family,
-                    font_size: style.font_size,
-                    font_weight: style.font_weight,
-                    color: style.glyph_color(),
-                    baseline_y,
-                    glyphs,
-                },
-            );
+            // 回退分段时每段一个字形串，笔位接续（Blink 是一个多字体 ShapeResult）。
+            for run in runs {
+                let glyphs = run
+                    .glyphs
+                    .into_iter()
+                    .map(|g| {
+                        let result = PositionedGlyph {
+                            glyph_id: g.glyph_id,
+                            x: snap_layout_unit(x + g.x_offset),
+                            y: snap_layout_unit(baseline_y - g.y_offset),
+                            x_advance: g.x_advance,
+                            y_advance: g.y_advance,
+                        };
+                        x += g.x_advance;
+                        result
+                    })
+                    .collect();
+                self.display_items.push_linear(
+                    line_items.last().map_or(owner, InlineItem::paint_owner),
+                    self.glyph_transform(style, &run.font_family, IDENTITY),
+                    DisplayItem::GlyphRun {
+                        font_family: run.font_family,
+                        font_size: style.font_size,
+                        font_weight: style.font_weight,
+                        color: style.glyph_color(),
+                        baseline_y,
+                        glyphs,
+                    },
+                );
+            }
             let offset = self.horizontal_paint_offset(owner, container_id, geom, baseline_y);
             self.display_items.record_horizontal(paint_start, offset);
             let rect = Rect {
                 x: snap_layout_unit(cursor_x),
                 y: snap_layout_unit(geom.baseline - m.ascent),
-                width: snap_layout_unit(run.total_advance),
+                width: snap_layout_unit(total_advance),
                 height: snap_layout_unit(m.ascent + m.descent),
             };
             let targets = [line_items.last(), next_item];

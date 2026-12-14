@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/hyphens">
+<title>hyphenate-limit-chars：最短词长、断点前后最少字符与 auto 补位</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+p { width: 7em; hyphens: auto; margin: 0 0 6px; }
+.w12 { hyphenate-limit-chars: 12; }
+.b4 { hyphenate-limit-chars: auto 4; }
+.a5 { hyphenate-limit-chars: auto auto 5; }
+.all { hyphenate-limit-chars: 6 3 3; }
+.small { hyphenate-limit-chars: 3 1 1; }
+.inherit { hyphenate-limit-chars: 30; }
+.bad { hyphenate-limit-chars: 6 3 3; hyphenate-limit-chars: 0; }
+</style>
+<!--
+  原创语料。Blink Hyphenation::SetLimits：只给「前」时「后」与之相同；只给「后」时「前」取 2；
+  最短词长不小于前 + 后。0 与多于三个值都是无效声明。minikin 词典自身另有前 2 / 后 3 的下限。
+-->
+</head>
+<body>
+<p>Photographers experimented with unconventional perspectives.</p>
+<p class="w12">Photographers experimented with unconventional perspectives.</p>
+<p class="b4">Photographers experimented with unconventional perspectives.</p>
+<p class="a5">Photographers experimented with unconventional perspectives.</p>
+<p class="all" lang="de">Fahrradwerkstätten reparieren Gangschaltungen zuverlässig.</p>
+<p class="small" lang="es">Las computadoras procesan información rápidamente.</p>
+<div class="inherit"><p>Photographers experimented with unconventional perspectives.</p></div>
+<p class="bad" lang="nl">Fietsenmakers herstellen versnellingsnaven betrouwbaar.</p>
+</body>
+</html>

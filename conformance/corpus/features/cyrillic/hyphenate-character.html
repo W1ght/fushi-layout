@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="cyrillic/hyphens">
+<title>Cyrillic：hyphens: auto 与 hyphenate-character、hyphenate-limit-chars</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-cyrillic); }
+p { width: 9em; hyphens: auto; margin: 0 0 6px; }
+.eq { hyphenate-character: "="; }
+.limits { hyphenate-limit-chars: 8 4 4; }
+.empty { -webkit-hyphenate-character: ""; }
+</style>
+<!--
+  原创语料。俄语词典 hyph-ru.hyb；lang="ru-RU" 截断回退到 ru；Blink 对英语以外的语言
+  也断开首字母大写的词。
+-->
+</head>
+<body>
+<p>Исследователи систематически анализируют произношение.</p>
+<p class="eq" lang="ru-RU">Переводчики предпочитают последовательную терминологию.</p>
+<p class="limits">Преподаватели рекомендуют самостоятельные упражнения.</p>
+<p class="empty">Библиотекари каталогизируют многочисленные энциклопедии.</p>
+<p>Достопримечательности Петербурга впечатляют путешественников.</p>
+</body>
+</html>

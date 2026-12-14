@@ -49,8 +49,8 @@ pub struct RenderOptions {
     pub line_height: String,
     /// 矩阵基准字号 / 行高的注入方式（必须与生成参考答案的提取器一致）。
     pub matrix_injection: MatrixInjection,
-    /// `hyphens: auto` 用的断字词典目录（Chromium `hyphen-data` 格式 `hyph-<locale>.hyb`）；
-    /// `None` 时不做自动断字（等同参考端没有词典的环境）。
+    /// `hyphens: auto` 额外的断字词典目录（Chromium `hyphen-data` 格式 `hyph-<locale>.hyb`），
+    /// 同名覆盖内置词典；`None` 时只用内置词典（见 `data/hyphenation/README.md`）。
     pub hyphen_data_dir: Option<PathBuf>,
 }
 

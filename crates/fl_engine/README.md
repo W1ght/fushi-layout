@@ -77,12 +77,16 @@ cargo run --release -p fl_engine -- conformance/corpus/dict/mdx/jquery-entry.htm
 ### 自动断字（`hyphens: auto`）
 
 Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-<locale>.hyb`（Android minikin 格式，
-源自 TeX hyph-utf8 的 Liang 断字模式）。引擎读取**同一批文件**（`--hyphen-data`，脚本默认取 `<chrome 目录>/hyphen-data`），
-算法与 Blink 逐项对应，见 [src/hyphenation.rs](src/hyphenation.rs) 头注释。仓库不分发 .hyb 自动断字文件。泰、老挝、缅甸、高棉文按 ICU4C `dictbe.cpp` 的四个词典引擎切分（`src/text/dictbe.rs`），词表与 Chromium 158 所带 ICU 一致：[泰文](data/thai/README.md)、[老挝文（ICU 69-1 精简版）](data/lao/README.md)、[缅文](data/burmese/README.md)、[高棉文（精简版与阈值补丁）](data/khmer/README.md)；每个行首从行首重切所在词典段（Blink `SetStartOffset`）。
+源自 TeX hyph-utf8 的 Liang 断字模式），算法与 Blink 逐项对应，见 [src/hyphenation.rs](src/hyphenation.rs) 头注释。
+引擎内置英、德、法、西、意、荷、葡的词典，逐字节取自 Chromium 158.0.8127.88 的同一批文件，来源、哈希与许可见
+[data/hyphenation](data/hyphenation/README.md)；俄语词典是 LGPL-2.1，见 [data/hyphenation-ru](data/hyphenation-ru/README.md)，
+只在启用 cargo feature `hyphenation-lgpl` 时编入，否则在运行时用 `--hyphen-data` 提供。
+`--hyphen-data <目录>`（脚本默认取 `<chrome 目录>/hyphen-data`）里的词典同名覆盖内置词典。
+`hyphenate-character`（含 `-webkit-` 别名）与 `hyphenate-limit-chars` 按 Blink 的 `HyphenString` 与 `Hyphenation::SetLimits` 实现，见
+[src/hyphenate_style.rs](src/hyphenate_style.rs)。泰、老挝、缅甸、高棉文按 ICU4C `dictbe.cpp` 的四个词典引擎切分（`src/text/dictbe.rs`），词表与 Chromium 158 所带 ICU 一致：[泰文](data/thai/README.md)、[老挝文（ICU 69-1 精简版）](data/lao/README.md)、[缅文](data/burmese/README.md)、[高棉文（精简版与阈值补丁）](data/khmer/README.md)；每个行首从行首重切所在词典段（Blink `SetStartOffset`）。
 
 参考端是否断字取决于环境：没有 `hyphen-data` 的 Chromium（或 macOS 上走系统断字的 Chrome / Safari）结果不同。
-对照时引擎必须指向参考端那份 Chromium 的 `hyphen-data`；不给 `--hyphen-data` 时引擎不做自动断字，
-对应「参考端没有词典」的环境，而不是把断字差异当成通过。
+对照时引擎指向参考端那份 Chromium 的 `hyphen-data`（与内置词典逐字节相同，俄语也由该目录提供）。
 
 ## 断行与排版探针
 

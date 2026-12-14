@@ -66,6 +66,8 @@ pub(crate) mod decoration;
 mod emphasis_style;
 #[path = "generated.rs"]
 pub(crate) mod generated;
+#[path = "hyphenate_style.rs"]
+pub(crate) mod hyphenate_style;
 #[path = "supports.rs"]
 mod supports;
 use generated::Pseudo;
@@ -516,6 +518,8 @@ pub struct ComputedStyle {
     pub(crate) orphans: u32,
     pub(crate) widows: u32,
     pub hyphens: Hyphens,
+    /// `hyphenate-character` 与 `hyphenate-limit-chars`（继承）。
+    pub(crate) hyphenate: hyphenate_style::Hyphenate,
     pub flex_direction: FlexDirection,
     pub flex_wrap: bool,
     pub justify_content: JustifyContent,
@@ -640,6 +644,7 @@ impl ComputedStyle {
             orphans: 2,
             widows: 2,
             hyphens: Hyphens::Manual,
+            hyphenate: hyphenate_style::Hyphenate::default(),
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
             justify_content: JustifyContent::FlexStart,
@@ -763,6 +768,7 @@ impl ComputedStyle {
             orphans: parent.orphans,
             widows: parent.widows,
             hyphens: parent.hyphens,
+            hyphenate: parent.hyphenate.clone(),
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
             justify_content: JustifyContent::FlexStart,
@@ -1784,6 +1790,7 @@ fn apply_declaration(
         || apply_border_declaration(style, parent, key, val, ctx)
         || counters::apply(style, key, val)
         || columns::apply(style, parent, key, val, ctx)
+        || hyphenate_style::apply(style, parent, key, val)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
         || svg_color::apply(style, parent, key, val)

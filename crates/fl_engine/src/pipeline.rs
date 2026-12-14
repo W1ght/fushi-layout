@@ -378,8 +378,8 @@ fn layout(
         return Err("非默认书写模式、主题或缩放需要 layer 注入".into());
     }
     let hyphenation = match &opts.hyphen_data_dir {
-        Some(dir) => HyphenationRegistry::from_dir(dir)?,
-        None => HyphenationRegistry::empty(),
+        Some(dir) => HyphenationRegistry::builtin_with_dir(dir)?,
+        None => HyphenationRegistry::builtin(),
     };
     let env = FrameEnv {
         axes,

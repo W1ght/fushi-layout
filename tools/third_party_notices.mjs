@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 生成仓库根目录的 THIRD_PARTY_NOTICES：汇总引擎二进制（fl_engine 及其 normal 依赖）中
 // 全部第三方 crate 的名字、版本、SPDX 许可、版权行与许可证全文，外加内置代码里的额外声明
-// （QuickJS-ng、V8、Sun fdlibm）与 crates/fl_engine/data/*/LICENSE 下的数据许可。
+// （QuickJS-ng、V8、Sun fdlibm）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
 //
 // 用法（在仓库根目录或任意位置）：
 //   node tools/third_party_notices.mjs            # 重写 THIRD_PARTY_NOTICES
@@ -166,11 +166,12 @@ is preserved.`;
 // ---- 版权行与许可证文本 ----
 
 const LICENSE_FILE = /^(licen[cs]e|copying|notice|copyright|unlicense)/i;
-const TEMPLATE = /<year>|<owner>|<copyright holders>|\[yyyy\]|\[name of copyright owner\]|\{yyyy\}/i;
+const TEMPLATE = /<year>|<owner>|<copyright holders>|\[yyyy\]|\[name of copyright owner\]|\{yyyy\}|\{year\}/i;
 
 /** @param {string} line @returns {string} */
 function stripComment(line) {
-  return line.replace(/^\s*(?:(?:\/\/+|\/?\*+|#+|;+|--)\s*)*/, "").replace(/\s*\*\/\s*$/, "").trim();
+  // 末尾的 replace 去掉 hyph-utf8 YAML 头的「copyright: Copyright …」字段名。
+  return line.replace(/^\s*(?:(?:\/\/+|\/?\*+|#+|;+|--|%+)\s*)*/, "").replace(/^copyright:\s*(?=copyright\b|\(c\)|©)/i, "").replace(/\s*\*\/\s*$/, "").trim();
 }
 
 /** 是否为「Copyright 年份/(c)/持有人」这样的版权声明行（排除条款正文与模板占位）。 */
@@ -209,6 +210,10 @@ function classify(/** @type {string} */ text, /** @type {string} */ file) {
   if (/Apache License,? Version 2\.0/i.test(t) && /TERMS AND CONDITIONS FOR USE/i.test(t)) return "Apache-2.0";
   if (/UNICODE LICENSE V3/i.test(t)) return "Unicode-3.0";
   if (/Unicode, Inc\./.test(t) && /Data Files/.test(t)) return "Unicode-DFS-2016";
+  if (/unicode\.org\/copyright\.html/i.test(t) && /Data Files/.test(t)) return "Unicode-DFS-2015";
+  if (/GNU LESSER GENERAL PUBLIC LICENSE Version 2\.1/i.test(t)) return "LGPL-2.1";
+  if (/Copying and distribution of this file, with or without modification,[\s%]+are permitted in any medium without royalty/i.test(t)) return "FSFAP";
+  if (/Redistribution and use in source and binary forms/i.test(t) && /Creative Commons,? Attribution 3\.0/i.test(t)) return "BSD-3-Clause OR CC-BY-3.0";
   if (/This is free and unencumbered software released into the public domain/i.test(t)) return "Unlicense";
   if (/Permission to use, copy, modify, and\/or distribute this software for any purpose with or without fee/i.test(t)) return "0BSD";
   if (/This software is provided 'as-is'/i.test(t) && /altered source versions must be plainly marked/i.test(t)) return "Zlib";
@@ -411,15 +416,20 @@ const skiaNote = addText(
   "Skia（windows-skia 预编译库）",
 );
 
-// 数据文件
+// 数据文件：每个目录的 LICENSE，以及按文件分许可的 LICENSE.<后缀>（如断字词典各语言一份）。
+// 目录里有 FEATURE 文件时，其内容是编入该数据所需的 cargo feature（默认不编入）。
 const dataRoot = join(ROOT, "crates", ENGINE, "data");
 const dataEntries = [];
 for (const d of readdirSync(dataRoot).sort()) {
-  const lic = join(dataRoot, d, "LICENSE");
-  if (!existsSync(lic)) continue;
-  const text = readText(lic);
-  const label = `crates/${ENGINE}/data/${d}`;
-  dataEntries.push({ label, copyrights: copyrightLines(text), id: addText(text, classify(text, "LICENSE"), label) });
+  const dir = join(dataRoot, d);
+  const featureFile = join(dir, "FEATURE");
+  const feature = existsSync(featureFile) ? readText(featureFile).trim() : null;
+  const licenses = readdirSync(dir).filter((f) => /^LICENSE(\.[A-Za-z0-9-]+)?$/.test(f)).sort();
+  for (const f of licenses) {
+    const text = readText(join(dir, f));
+    const label = `crates/${ENGINE}/data/${d}${f === "LICENSE" ? "" : `/${f}`}`;
+    dataEntries.push({ label, file: f, feature, copyrights: copyrightLines(text), id: addText(text, classify(text, f), label) });
+  }
 }
 
 // ---- 校验 ----
@@ -499,12 +509,13 @@ for (const e of extras) {
 }
 
 L.push(rule);
-L.push(`5. 编入二进制的数据文件（crates/${ENGINE}/data/*，按各目录 LICENSE）`);
+L.push(`5. 编入二进制的数据文件（crates/${ENGINE}/data/*，按各目录 LICENSE / LICENSE.*）`);
 L.push(rule);
 L.push("");
 for (const d of dataEntries) {
   L.push(`--- ${d.label}`);
-  L.push(`    许可证全文：[${d.id}]（${d.label}/LICENSE 原文）`);
+  if (d.feature) L.push(`    仅在启用 cargo feature \`${d.feature}\` 时编入（默认不编入）`);
+  L.push(`    许可证全文：[${d.id}]（${d.file === "LICENSE" ? `${d.label}/LICENSE` : d.label} 原文）`);
   L.push("    版权：");
   for (const line of d.copyrights) L.push(`      ${line}`);
   L.push("");
