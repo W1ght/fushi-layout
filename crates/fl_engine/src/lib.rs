@@ -23,6 +23,8 @@ pub mod images;
 mod incb_data;
 mod inline_svg;
 pub mod layout;
+mod page_margins;
+pub mod paged;
 pub mod paint_hints;
 pub mod pipeline;
 pub mod pixel_snap;
@@ -75,6 +77,20 @@ pub fn render_html(
     opts: &RenderOptions,
 ) -> Result<LayoutOutput, String> {
     pipeline::render(html, base_dir, opts, &pipeline::Axes::default()).map(|(output, _)| output)
+}
+
+/// 原生分页渲染：返回与 [`render_html`] 相同格式的显示列表与布局树，外加各页的页盒与页面区域。
+///
+/// **新增 API，需 Maintainer 评审**（docs/pagination.md「页盒（分页上下文）」）。以加法方式新增，
+/// 不改动 [`RenderOptions`]：其视口尺寸在这里是 `@page { size: auto }` 时的页盒尺寸，
+/// `@page` 的 `size` 与 `margin` 决定页盒与页面区域，排版视口是页面区域。
+pub fn render_html_paged(
+    html: &str,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    page: &paged::PageOptions,
+) -> Result<paged::PagedOutput, String> {
+    pipeline::render_paged(html, base_dir, opts, &pipeline::Axes::default(), page)
 }
 
 /// 从本地 HTML 文件渲染。主文档的文件 URL 计入子框架自引用判定的祖先链（见 [`pipeline::render_parsed_file`]）。

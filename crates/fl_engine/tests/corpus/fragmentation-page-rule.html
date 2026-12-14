@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>@page 的 size 与 margin、:first 页、左右页空白页与页边距盒；非分页渲染时 @page 不影响布局</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@page { size: 360px 240px; margin: 20px 30px; }
+@page :first { margin-top: 60px; }
+@page { @top-center { content: "Patient Gardens, page " counter(page); font-size: 11px; } }
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 15px; line-height: 20px; }
+h1 { font-size: 20px; line-height: 28px; margin: 0 0 8px; }
+h2 { font-size: 16px; line-height: 24px; margin: 0 0 6px; break-before: right; break-after: avoid; }
+p { margin: 0 0 8px; }
+figure { margin: 0; break-inside: avoid; border: 2px solid #567; padding: 6px; }
+</style>
+</head>
+<body>
+<h1>A Short Guide to Patient Gardens</h1>
+<p>Some gardens grow quickly and some grow thoughtfully. This guide concerns the second kind, which prefers to be visited on days when nothing in particular is expected of it.</p>
+<h2>Chapter One: Waiting</h2>
+<p>Plant the seeds, water them, and then go and do something else for a long time. Looking at them does not help, though it is allowed.</p>
+<p>When the first leaf appears, resist the urge to make a speech. The leaf already knows.</p>
+<figure>A sketch of a seedling wearing a very small hat, drawn from memory and slightly improved.</figure>
+<p>By the end of summer the garden will have opinions about the fence, the neighbours and the weather, most of them reasonable.</p>
+<h2>Chapter Two: Listening</h2>
+<p>Gardens speak mostly in rustles. Learn the difference between a rustle that means wind and a rustle that means a hedgehog with plans.</p>
+</body>
+</html>

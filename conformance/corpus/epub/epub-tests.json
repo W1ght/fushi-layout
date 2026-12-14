@@ -1,0 +1,357 @@
+{
+  "upstream": {
+    "repo": "https://github.com/w3c/epub-tests",
+    "commit": "41a08f90ec71ae3d57bce69f1c69949f884bdca5",
+    "date": "2026-12-10",
+    "license": "W3C Software and Document License (2023)",
+    "license_url": "https://www.w3.org/copyright/software-license-2023/",
+    "license_notice": "LICENSE.md",
+    "license_notice_sha256": "3b4399ee9710e14b0aa5372a4cfdff3e1eb35201735f9596cec0a3c00e9baddd"
+  },
+  "cases": [
+    {
+      "id": "epub/css-epub-hyphens",
+      "upstream": "tests/css-epub-hyphens",
+      "group": "layout",
+      "topic": "-epub-hyphens 前缀属性的断字",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "ff909aeb38aa7f5d3cfeaa83e4b4098a6ea05f1538a0c2a35c83f4795be46384",
+        "EPUB/nav.xhtml": "e0c8c4a6ae51d61f0a6db3ab297cff897c21b350d8cb8984361ae21efcab5a71",
+        "EPUB/package.opf": "31712da7992ec68903e4a72b28578f002f0afe2cb646e47b091f75aea5ad98ba",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/css-epub-line-break",
+      "upstream": "tests/css-epub-line-break",
+      "group": "layout",
+      "topic": "-epub-line-break 前缀属性的 CJK 断行严格度",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "63bdfc6ed8a3c523b8359e1d15e51d1fa8e737a2c4a82c47c776200a569eb0e7",
+        "EPUB/nav.xhtml": "ff8d9b10a41a566fcb950de407bb547b31ff0df0cb150d0d4f382b918cdc1901",
+        "EPUB/package.opf": "3e781ba2f67dbea468594f7113e0850d129d349ffb2c92e22e379cf655afa5e6",
+        "META-INF/container.xml": "ba3c8e07da30dfe1715c9f4331c3b8b71e75c9025b2d1658026a468e426a2264",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/css-epub-text-align-last",
+      "upstream": "tests/css-epub-text-align-last",
+      "group": "layout",
+      "topic": "-epub-text-align-last 前缀属性的末行对齐",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "67d64a7f7b994010840ce93daa78d11c23278fe55de401c1dafb45a9f7887374",
+        "EPUB/nav.xhtml": "7251f76721c626601843f020c567aa674928ca849df16bca8e0009df8da7f2af",
+        "EPUB/package.opf": "13a4c81449395b971b4ece78c8df54478dc736170bd3f6600e1a4f27c46aeaf2",
+        "META-INF/container.xml": "ba3c8e07da30dfe1715c9f4331c3b8b71e75c9025b2d1658026a468e426a2264",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/css-epub-text-combine-horizontal",
+      "upstream": "tests/css-epub-text-combine-horizontal",
+      "group": "layout",
+      "topic": "-epub-text-combine-horizontal 前缀属性的纵中横",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "cf8649ccfdd429dd2e3526d4105160dd24c3ee53b376ca92fe2c0e92a3c36b3a",
+        "EPUB/nav.xhtml": "728602cf49282e173226033c209bd25bba14e750e573c37f1468a5f0890fdb03",
+        "EPUB/package.opf": "100638b96061bdc8d630364b8478a4a7bbd3b85e483c8ef7ca2e5dc07c215512",
+        "META-INF/container.xml": "c1e6e8a99ca8c8e1e02c2b94b704b4cd636294d7034ff221f18298e7b3b33c2a",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/css-epub-text-orientation",
+      "upstream": "tests/css-epub-text-orientation",
+      "group": "layout",
+      "topic": "-epub-text-orientation 前缀属性的竖排字形方向",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "47573ca6ad23be8f43d484c5691fbe0140ba5f776b25a631ed04be5f6f29f158",
+        "EPUB/content_002.xhtml": "66ea8c4baf1354784cced12d0758d64af43787b1fe90593ce3490aace54f3625",
+        "EPUB/nav.xhtml": "00b18cc2a9b1e7dbe5dd6a5df77cd37f832a8ddc684b565b2ec08910b7633bc9",
+        "EPUB/package.opf": "bf4f1fa83aa878e9841e3e53c652b4ad801bd8b8a929df450ddcc9c75fde1e8b",
+        "META-INF/container.xml": "ba3c8e07da30dfe1715c9f4331c3b8b71e75c9025b2d1658026a468e426a2264",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/css-epub-text-transform",
+      "upstream": "tests/css-epub-text-transform",
+      "group": "layout",
+      "topic": "text-transform 的 -epub-fullwidth 前缀取值",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "892e05ac17f5631b7ae8831f5eb9282fed613ace18f32d64f2412625eb345893",
+        "EPUB/nav.xhtml": "ed267b1850a199739b862ad5bad84d4cf04189a4707fb1b5b8859aaf081ea045",
+        "EPUB/package.opf": "5922d3fedcd716f03fb832d5e4ba7534e6e661d527a6d7eb896a95fb3f6f38cc",
+        "META-INF/container.xml": "ba3c8e07da30dfe1715c9f4331c3b8b71e75c9025b2d1658026a468e426a2264",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/css-epub-text-underline-position",
+      "upstream": "tests/css-epub-text-underline-position",
+      "group": "layout",
+      "topic": "-epub-text-underline-position 前缀属性的下划线位置",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "a898258ad493e4e3e9f5b785d36b45df2df5930b404bff9cde3fad597d7ed5c2",
+        "EPUB/content_002.xhtml": "bc1cd165820798a6407a309e198271d5a70764f9c0819ff1fbda12226fc2d2ae",
+        "EPUB/content_003.xhtml": "453923d9524d978713b246d3161ac04aaf9ab44bb6da85acb57d0c3badf92037",
+        "EPUB/content_004.xhtml": "00b0c9ba49047a4ba121d76abd3ac399f0f397583f8fb01cfc0739fc8430f5d4",
+        "EPUB/content_005.xhtml": "fa8ab2ae30ec91f323d82e137108bf69b4ec96d76d9c859306b261d9a7516db8",
+        "EPUB/nav.xhtml": "3f379d259a33f0f659fd1030f8c0938936fb83d8e42e1833d502d79e110cf4d6",
+        "EPUB/package.opf": "022766c976f20a58ca9d814e7291d403fc9d5506ec7cbf1b83b068921aa4cb9d",
+        "META-INF/container.xml": "ba3c8e07da30dfe1715c9f4331c3b8b71e75c9025b2d1658026a468e426a2264",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/css-epub-word-break",
+      "upstream": "tests/css-epub-word-break",
+      "group": "layout",
+      "topic": "-epub-word-break 前缀属性的断词",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "705d87324e21bf039a52b4561a670347b95dddbcacc082ef8268767e240df7a3",
+        "EPUB/nav.xhtml": "fc1a501b84b5e7f862b674500514f729645dd294fd6f2402a2b3b29fed8cf554",
+        "EPUB/package.opf": "a1c7cd8821a7dab1a314f3986b1b28d358349032fe732cd670a1899eee338b7f",
+        "META-INF/container.xml": "ba3c8e07da30dfe1715c9f4331c3b8b71e75c9025b2d1658026a468e426a2264",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/css-epub-writing-mode",
+      "upstream": "tests/css-epub-writing-mode",
+      "group": "layout",
+      "topic": "-epub-writing-mode 前缀属性的书写模式",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "c3125fa858343bb767a02ee5938a38cdc91b374e1941995f4b695157f1b7e280",
+        "EPUB/content_002.xhtml": "0cb21c0292ee46fcb52a87df12a2f367c2bdd88bb846cd6f42bf57f7f0879391",
+        "EPUB/content_003.xhtml": "1b63c77e33639c345fcf2898714e53cb1ceb0f893cd17f6beaf0ec178043b1ac",
+        "EPUB/nav.xhtml": "cce42018bb0b666b832006d96e582e7b2b1cadb5ac1bf21b2d560056e0713371",
+        "EPUB/package.opf": "a736a9837dc4634a1122fd00d1e7bf5f7ed089e6dee017cd0968581ccaedb198",
+        "META-INF/container.xml": "ba3c8e07da30dfe1715c9f4331c3b8b71e75c9025b2d1658026a468e426a2264",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/lay-reflow-align-x-center",
+      "upstream": "tests/lay-reflow-align-x-center",
+      "group": "pagination",
+      "topic": "重排内容的 rendition:align-x-center 逐页居中",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "d040fe2f8d16a423899e4dfcd6aeaf003b2564103c1bc7192f7da4df53f39778",
+        "EPUB/content_002.xhtml": "fb31f143a9df67a17a85a3a1d17c1700dfad163ed1157a0113438ec49265c384",
+        "EPUB/content_003.xhtml": "f823ffa3eb3aa4569a452be0507b3d3f9102e1c3b7345a271e4fd42493d162a1",
+        "EPUB/nav.xhtml": "9b8f57dfae76480240e29d56dd9ae30de8659d221d08609a95ed0d125d134daf",
+        "EPUB/package.opf": "1a83737eb8d088bcc3480d1a603720a8e6919db644fc90239e33d04776704919",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/lay-pkg-flow-paginated",
+      "upstream": "tests/lay-pkg-flow-paginated",
+      "group": "pagination",
+      "topic": "rendition:flow paginated：溢出内容动态分页",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "1abdeb8bfd08c6d663bbabb397a908e14f20ccfc3fe97674b0d2aae5d9a57c25",
+        "EPUB/content_002.xhtml": "802815e3c1ef5fd98e993d6ce9b934c542173a463c875a58a31072e119032b8b",
+        "EPUB/content_003.xhtml": "948d503d3d52aa9ac9cf75e614d6f788b0f05cdd4f435eb7208afb82ea41214d",
+        "EPUB/content_004.xhtml": "ae4f3a0c205129f235708d2db0a2abee75b896b5f9f335cc7d70d18463d63d54",
+        "EPUB/nav.xhtml": "a82ca89e2c9d6d5738459028623ed18436b4ced1bdf27e473bc4098e63cad9ff",
+        "EPUB/package.opf": "10213f777f143656b00c522b91407f275beaa7b7637f6f5f4e098569a3291eba",
+        "META-INF/container.xml": "8d66faaa2d000947b5e7566e086b06a8995a71e878147ed41cf6c854b2e23f2c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/lay-pkg-flow-scrolled-continuous",
+      "upstream": "tests/lay-pkg-flow-scrolled-continuous",
+      "group": "pagination",
+      "topic": "rendition:flow scrolled-continuous：整书连续滚动、不分页",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "b0474db5b8b61e434c497efc012ee3fc013489eb3657cc4503e368545fffa816",
+        "EPUB/content_002.xhtml": "18913ed03c3d9735e7c2faea1506b626b6705083accdaa22b5ffd86f77b1f963",
+        "EPUB/content_003.xhtml": "52a4e0d116ba82a6b16c70eb0238e502a90662642c1b5d6a25e02f0bda4c61d6",
+        "EPUB/content_004.xhtml": "1f0f340d3c6250b765311cba4798f4c34ec070dd8eb22536f73c43b3117ef5e6",
+        "EPUB/nav.xhtml": "fd69ac9b9a5cd589b64c256660f0dd00e55eb47298242b4ed7f0a2bfa69871ac",
+        "EPUB/package.opf": "5fb933bf65df0da2a2f6e3d28ca37d9fbea55ee793d4cd5b9a9c65cc5eff721c",
+        "META-INF/container.xml": "8d66faaa2d000947b5e7566e086b06a8995a71e878147ed41cf6c854b2e23f2c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/lay-pkg-flow-scrolled-doc",
+      "upstream": "tests/lay-pkg-flow-scrolled-doc",
+      "group": "pagination",
+      "topic": "rendition:flow scrolled-doc：每章纵向滚动、章间横向切换",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "d4e77981bc2c2b706b76830c113bec2073c818d74176df4ccdcf09e4bc140793",
+        "EPUB/content_002.xhtml": "f4abed72091c068adf22b8a144305c9daa4d7e06f363d74e32303953eccdd5ad",
+        "EPUB/content_003.xhtml": "8beba3ada176cd2a3837aedeb77e3643837cdd2d32bf76272bb5f9e177e11196",
+        "EPUB/content_004.xhtml": "40e4d662559c1b360a524844fdeb8543bd685a422ec7d32c573db6a0d41e72c6",
+        "EPUB/nav.xhtml": "60a6c138e91d5d99b588c7b886a5547b460cb97b1a6df45a3cf978c9924a87a9",
+        "EPUB/package.opf": "ae67450ae5e30dcbff7fb60b73fb3aee1bb7ae4b316ebb5043d6eaded41d2627",
+        "META-INF/container.xml": "8d66faaa2d000947b5e7566e086b06a8995a71e878147ed41cf6c854b2e23f2c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/lay-rendition-flow-pre-pag",
+      "upstream": "tests/lay-rendition-flow-pre-pag",
+      "group": "pagination",
+      "topic": "固定版式条目忽略 rendition:flow",
+      "checks": [],
+      "files": {
+        "EPUB/content_001.xhtml": "f5a93244fbbb19fee577f4dcf425c5b26b2a445a2b77439a7895aa46cd728720",
+        "EPUB/content_002.xhtml": "61265e3951b7519e19e0604c07d43bdc3d338631c4605578ebf3212e13f0e258",
+        "EPUB/content_003.xhtml": "4d6bfd64eead2265aaaedbddcc65885091183766c7959c5882de7a7b766337e7",
+        "EPUB/content_004.xhtml": "11f1ef05a7d7a7794fb3ff699693e317ef17cdbf2cc951b45359d16529964c1d",
+        "EPUB/fixed.css": "07fadcc6e5a9261aeee9ec8f932a061d06c2cc686958d8f19d78513e0bb112a1",
+        "EPUB/nav.xhtml": "92933e65c9a550a7f5a40a3e8e5b8764706788670ba67fc7a645dda1d5eee097",
+        "EPUB/package.opf": "f3ba21d31158f9e557878963aa22d4b87bb0401698d64ee18864083093be7ddb",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/lay-pp-layout-default",
+      "upstream": "tests/lay-pp-layout-default",
+      "group": "pagination",
+      "topic": "rendition:layout 缺省为 reflowable",
+      "checks": [
+        "spine"
+      ],
+      "files": {
+        "EPUB/content_001.xhtml": "c0195c8c9ba7a3318156c70262411c4bfb48752e0847a049c49755240eb4eef2",
+        "EPUB/nav.xhtml": "e08453b5034392befe6e18e68c862cdb109bd537ac6ae774b4835c4a8b3cd70e",
+        "EPUB/package.opf": "596fb872526c965eb045d5d7e2733a8cf177c5a833a5f29a13f3af31919c44f8",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/pkg-spine-duplicate-item-rendering",
+      "upstream": "tests/pkg-spine-duplicate-item-rendering",
+      "group": "reading-order",
+      "topic": "同一资源在书脊里重复引用，各自呈现",
+      "checks": [
+        "spine"
+      ],
+      "files": {
+        "EPUB/content_001.xhtml": "a0a045eca89032a3813650e07365a6fa4d67ed5e7918f51239082602b14f6e7f",
+        "EPUB/content_002.xhtml": "a852058812cb294051192e80ab1c413f335c1e6ac25feebbbd7edc2da619cb98",
+        "EPUB/nav.xhtml": "088de53fbe2f3e15db40c0ef56b955129fc2c3024b6b3135449c17d8ad7800b2",
+        "EPUB/package.opf": "ec372c681e11ae782af49bdf1e835beeb2f037c1837cfa69e10b6dc192a85aee",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/pkg-spine-nonlinear-activation",
+      "upstream": "tests/pkg-spine-nonlinear-activation",
+      "group": "reading-order",
+      "topic": "linear=\"no\" 的条目只能经链接激活",
+      "checks": [
+        "spine"
+      ],
+      "files": {
+        "EPUB/content_001.xhtml": "aadde2480322ce62b782bd86de6413e3dc61e507e749921d526f9c06ae769312",
+        "EPUB/content_002.xhtml": "ad0d2ced202ed5b779dc8de3dac04ad11d3c46bca24413dd9551849c87b7aba5",
+        "EPUB/nav.xhtml": "2ea8bcc4d272d33b7491dabce50b068384b702531e4b97b67fb34df5c6021445",
+        "EPUB/package.opf": "254063234c8236aa2cb1b0c907c8e128cea92e4b89287dc6da068df923c18ff8",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/pkg-spine-order",
+      "upstream": "tests/pkg-spine-order",
+      "group": "reading-order",
+      "topic": "按书脊顺序而不是清单或文件名顺序呈现",
+      "checks": [
+        "spine"
+      ],
+      "files": {
+        "EPUB/a-content_004.xhtml": "8c828857819cf090a0e978d229df8bc06c095c8d9a45232cd48fdf00980d6d45",
+        "EPUB/b-content_003.xhtml": "3178d10e434c0e93b8216e0e6933bf308002af7d132e8f0fe0614eca354f2940",
+        "EPUB/c-content_002.xhtml": "279a7b059db3a5689f71219720e4a9b7350db7880e269fe645f6c2e4e966301f",
+        "EPUB/d-content_001.xhtml": "cbf8fa90758463424ce918f1588d4a00589923910d853420bf54994d6871cefd",
+        "EPUB/nav.xhtml": "a9aa96e33edd7620b1522c6e7bdf9b52a5910936b15f21d475cc5763f8ab2d3b",
+        "EPUB/package.opf": "ec781a01f9490704f348822e25f7aee29c08a232c1cb22189874dbc67b74a319",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/pkg-spine-progression-default",
+      "upstream": "tests/pkg-spine-progression-default",
+      "group": "reading-order",
+      "topic": "page-progression-direction 缺省时的翻页方向",
+      "checks": [
+        "spine"
+      ],
+      "files": {
+        "EPUB/content_001.xhtml": "350e4c548fc7e7b0afe0a16193d08eea5754c303835282f788e50e8c72de0d92",
+        "EPUB/content_002.xhtml": "7de6e578c23f9ecaa7b05d1762ee2c549ab6f5b7492d109ebe7409009c3f30b4",
+        "EPUB/content_003.xhtml": "6c13dc7583d761bb5e320e5c0fb7b508f1bf843ceaa4e8303fe88102dd924e5a",
+        "EPUB/content_004.xhtml": "3c9546381b8e68a9c4d9f6ba05eac3bf32ad0793634a7c691cc9a114ff8ccbe6",
+        "EPUB/nav.xhtml": "2bcedad9ef5e98c32c9f9164f879f2d341500b5925ad0d7f64e1834f56b76f68",
+        "EPUB/package.opf": "eaf863803a6842b471cf37ea0903a97301a7325875aeb9858a9b9115f62db805",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/pkg-spine-progression_ltr",
+      "upstream": "tests/pkg-spine-progression_ltr",
+      "group": "reading-order",
+      "topic": "page-progression-direction=ltr 的翻页方向",
+      "checks": [
+        "spine"
+      ],
+      "files": {
+        "EPUB/content_001.xhtml": "2e827fb708a50b402794d29525141e44c9cee049b6dfa6614003047549f2da14",
+        "EPUB/content_002.xhtml": "aecb6862dc5243ec10f57e2e7826664094462bf60f9272ad8226caf874e141c9",
+        "EPUB/content_003.xhtml": "45720851038d6f460257a47a73275490546bdafe03b8fed49b0dcebddd2bcb36",
+        "EPUB/content_004.xhtml": "83cfdba6356c09ae22f727be237f86c478878b1309b194a85b49eb23caefe235",
+        "EPUB/nav.xhtml": "eb087b2468f3be4a0c2cb69963999d904b32075c0c730815a089f910a531afeb",
+        "EPUB/package.opf": "349db3ca031ffd50fb0734737a1e92e664a05fa043c511e8d061d8c171d001f5",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    },
+    {
+      "id": "epub/pkg-spine-progression_rtl",
+      "upstream": "tests/pkg-spine-progression_rtl",
+      "group": "reading-order",
+      "topic": "page-progression-direction=rtl 的翻页方向",
+      "checks": [
+        "spine"
+      ],
+      "files": {
+        "EPUB/content_001.xhtml": "b652398d346e49ed7b828f4fc67d8826cf1c8cbab61506a3940d6a2318f2848a",
+        "EPUB/content_002.xhtml": "7f035ea6579d251cdab1bcea629227bde70922ae0c4ca0b4b8f5adc0928458ed",
+        "EPUB/content_003.xhtml": "96ff10174ab2840b7a67c381a9c5c36445fe73dc9c248314178edd8703b9b84e",
+        "EPUB/content_004.xhtml": "03fed5778acb7e66fa9e18e7e543c074ce0f91a5bbe307ce183e68cd539ab3a8",
+        "EPUB/nav.xhtml": "2db9bfc1213aab2ca3082ae906ded10c5f43730655e33bae44aa359c983325c0",
+        "EPUB/package.opf": "76db17ddbf070c87560cf11b1f94d52be6771b7d91ddd0f2bf343d06ff6a678a",
+        "META-INF/container.xml": "b871e7745e5d2bfa067a032b9b9a771185adcf0e8173b36fdbeed181163ef93c",
+        "mimetype": "e468e350d1143eb648f60c7b0bd6031101ec0544a361ca74ecef256ac901f48b"
+      }
+    }
+  ]
+}

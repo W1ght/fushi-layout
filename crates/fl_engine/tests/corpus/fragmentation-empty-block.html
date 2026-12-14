@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>只有高度、没有内容的块按块向尺寸跨栏拆开；break-inside: avoid 时整块移到下一栏</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px; }
+section { columns: 3; column-gap: 16px; column-fill: auto; width: 540px; height: 120px; margin-bottom: 16px; }
+.spacer { height: 150px; background: linear-gradient(#cde, #fdc); border: 3px solid #345; }
+.clone { box-decoration-break: clone; }
+.keep { height: 70px; background: #9b7; break-inside: avoid; }
+p { margin: 0 0 6px; }
+</style>
+</head>
+<body>
+<section>
+  <p>A shelf of empty jars waiting for jam.</p>
+  <div class="spacer"></div>
+  <p>The jam arrived in autumn and filled exactly half of them.</p>
+</section>
+<section>
+  <p>Cloned decorations close every column.</p>
+  <div class="spacer clone"></div>
+  <p>Each piece wears its own frame.</p>
+</section>
+<section>
+  <p>One sentence before the block that refuses to break.</p>
+  <div class="keep"></div>
+  <div class="keep"></div>
+</section>
+</body>
+</html>

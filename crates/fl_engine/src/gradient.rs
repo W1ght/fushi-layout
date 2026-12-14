@@ -41,6 +41,40 @@ pub(crate) fn has_image(style: &ComputedStyle) -> bool {
     style.backgrounds.as_ref().is_some_and(|b| b.paints())
 }
 
+pub(crate) use syntax::Gradient;
+
+impl Gradient {
+    /// 作为 `<image>` 用在背景以外的属性（如 `shape-outside`）时的解析入口。
+    pub(crate) fn parse_image(raw: &str, ctx: LengthContext) -> Option<Self> {
+        Self::parse(raw, ctx)
+    }
+
+    /// 在 `width × height` 的 CSS px 图像上按像素中心求各像素的 alpha（0–255，行优先）。
+    /// 与背景绘制共用同一套求值（`resolve` 的几何与色标、`ramp::Shader` 取色），
+    /// 供 `shape-outside: <gradient>` 按 alpha 阈值取形状（Blink 先把生成图片绘制成位图再扫描，
+    /// `ShapeOutsideInfo::CreateShapeForImage`）。alpha 与抖动无关，不加噪声。
+    pub(crate) fn alpha_raster(&self, current: color::Color, width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width as usize * height as usize);
+        if width == 0 || height == 0 {
+            return out;
+        }
+        let resolved = self.resolve([f64::from(width), f64::from(height)], current);
+        let Some(shader) = ramp::Shader::new(&resolved.stops) else {
+            out.resize(width as usize * height as usize, 0);
+            return out;
+        };
+        for y in 0..height {
+            let v = f64::from(y) + 0.5;
+            for x in 0..width {
+                let u = f64::from(x) + 0.5;
+                let c = shader.shade(resolved.geometry.t(u, v));
+                out.push(ramp::store(c, 0., 1.)[3]);
+            }
+        }
+        out
+    }
+}
+
 pub(super) fn apply(
     style: &mut ComputedStyle,
     parent: &ComputedStyle,

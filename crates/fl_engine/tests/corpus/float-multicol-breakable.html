@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>多栏中的浮动：可拆分的浮动在内部断开续到下一栏；不可拆分的浮动放不下时断在它之前进入下一栏栏顶，原栏旁边的行按全宽排版（CSS Fragmentation 3、Blink PositionFloat）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+.mc { columns: 2; column-gap: 16px; column-fill: auto; height: 120px; width: 320px; border: 1px solid; margin-bottom: 10px; }
+p { margin: 0; line-height: 16px; }
+.b { float: left; width: 60px; margin-right: 6px; background: #cde; line-height: 16px; }
+.m { float: right; display: block; width: 40px; height: 72px; margin-left: 6px; background: #edc; }
+</style>
+</head>
+<body>
+<div class="mc"><p>Rain tapped on the roof of the shed. <span class="b">one two three four five six seven eight nine ten eleven twelve</span>Inside, the old bicycle leaned against a crate of apples while the cat watched the drops slide down the glass.</p></div>
+<div class="mc"><p>The ferry left at dawn and the gulls followed it out past the harbour wall, crying over the wake. The captain checked the charts twice. <canvas class="m" width="40" height="72"></canvas>Passengers wrapped themselves in blankets and watched the island grow from a smudge into cliffs and pines.</p></div>
+<div class="mc"><div class="b" style="height:auto">Notes taped to the fridge listed chores for the week: water the ferns, mend the gate, return the ladder, sort the seeds, sweep the porch.</div><p>Downstairs the radio played quietly, and the smell of toast drifted up the stairs.</p></div>
+</body>
+</html>

@@ -137,6 +137,35 @@ pub(super) fn text(
     parse_text(value, Some((dom, id)), resolver)
 }
 
+/// 页边距盒的 `content`：字符串与 `counter()`（`page`、`pages` 等由 `read` 给值）。非法时为 `None`。
+pub(crate) fn evaluate(value: &str, read: impl Fn(&str) -> i32) -> Option<String> {
+    parse_text(value, None, &mut PageCounters(read)).map(|t| t.value)
+}
+
+/// 页边距盒的计数器只有 `counter(name, style)`（值由 `read` 给出，按样式格式化）；
+/// 页边距盒不在文档树里，没有嵌套的同名计数器与引号深度（css-page-3 §4.3）。
+struct PageCounters<F: Fn(&str) -> i32>(F);
+
+/// 按预定义计数器样式格式化（`none` 为空串）。
+fn format_counter(value: i32, style: &str) -> String {
+    if style == "none" {
+        return String::new();
+    }
+    crate::counter_style::CounterStyleMap::predefined().representation(style, value)
+}
+
+impl<F: Fn(&str) -> i32> Resolver for PageCounters<F> {
+    fn counter(&mut self, name: &str, style: &str) -> String {
+        format_counter((self.0)(name), style)
+    }
+    fn counters(&mut self, name: &str, _: &str, style: &str) -> String {
+        format_counter((self.0)(name), style)
+    }
+    fn quote(&mut self, _: QuoteKind) -> String {
+        String::new()
+    }
+}
+
 pub(super) fn literal(value: &str) -> Option<String> {
     parse_text(value, None, &mut Pending).map(|s| s.value)
 }

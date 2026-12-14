@@ -602,6 +602,8 @@ jobs:
           node --test conformance/hosts/fushi/classify.test.mjs
           for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/reader/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/reference/extract.stress.test.mjs
+          node --check conformance/corpus/epub/fetch_epub_tests.mjs
+          node --test conformance/corpus/epub/fetch_epub_tests.test.mjs
       - uses: ./.github/actions/chrome-for-testing
       - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
         run: node --test conformance/reference/matrix_inject.browser.test.mjs

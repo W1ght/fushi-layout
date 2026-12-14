@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     fragments::Rect,
-    frame::{Radii, RasterMode, Scene},
+    frame::{Clip, Command, Radii, RasterMode, Scene},
     images::MAX_PIXELS,
 };
 use tiny_skia::Pixmap;
@@ -545,6 +545,115 @@ pub(crate) fn enqueue(scene: &mut Scene, style: &ComputedStyle, rect: Rect, inse
     }
 }
 
+/// 断开的盒（`box-decoration-break: slice`）的一段：`include` 为 `[上, 右, 下, 左]` 各边是否属于本段
+/// （断开处的边不属于）。对齐 Blink `PaintNormalBoxShadow` / `PaintInsetBoxShadow` 的
+/// `sides_to_include`：
+/// - 不属于本段的边两端没有圆角；
+/// - 投影形状越过断开的边延伸（`AdjustRectForSideClipping`：外阴影延伸 max(偏移, 0) + 模糊半径），
+///   使断口处看不到阴影的边缘与模糊衰减；
+/// - 外阴影裁到「各属于本段的边向外留足阴影范围、断开的边贴着盒边」的矩形（`ClipToSides`），
+///   内阴影裁到本段的内边距盒。
+pub(crate) fn enqueue_sides(
+    scene: &mut Scene,
+    style: &ComputedStyle,
+    rect: Rect,
+    inset: bool,
+    include: [bool; 4],
+) {
+    if include == [true; 4] {
+        enqueue(scene, style, rect, inset);
+        return;
+    }
+    if style.shadows.is_empty() || rect.width <= 0. || rect.height <= 0. {
+        return;
+    }
+    let [t, r, b, l] = if inset { style.border_width } else { [0.; 4] };
+    let mut radii = if inset {
+        style.resolved_padding_radii(rect.width, rect.height)
+    } else {
+        style.resolved_border_radii(rect.width, rect.height)
+    };
+    // 圆角顺序 [左上, 右上, 右下, 左下]；一条边不属于本段时，它两端的圆角都去掉。
+    for (side, corners) in [(0, [0, 1]), (1, [1, 2]), (2, [2, 3]), (3, [3, 0])] {
+        if !include[side] {
+            for c in corners {
+                radii[c] = [0.; 2];
+            }
+        }
+    }
+    let bounds = [
+        rect.x + l,
+        rect.y + t,
+        rect.x + rect.width - r,
+        rect.y + rect.height - b,
+    ]
+    .map(|v| (v + 0.5).floor());
+    let bands: &[Band] = if inset {
+        &[Band::Whole]
+    } else {
+        &[Band::Top, Band::Bottom, Band::Left, Band::Right]
+    };
+    for &shadow in style.shadows.iter().rev().filter(|s| s.inset == inset) {
+        let color = shadow.color.resolve(style.color);
+        if color[3] == 0 {
+            continue;
+        }
+        let [ox, oy, blur, spread] = shadow.lengths;
+        let mut extended = bounds;
+        if !include[3] {
+            extended[0] -= libm::fmax(ox, 0.) + blur;
+        }
+        if !include[0] {
+            extended[1] -= libm::fmax(oy, 0.) + blur;
+        }
+        if !include[1] {
+            extended[2] += blur - libm::fmin(ox, 0.);
+        }
+        if !include[2] {
+            extended[3] += blur - libm::fmin(oy, 0.);
+        }
+        let keep = if inset {
+            let [x0, y0, x1, y1] = bounds;
+            Rect {
+                x: x0,
+                y: y0,
+                width: x1 - x0,
+                height: y1 - y0,
+            }
+        } else {
+            // 「伪无穷」的外扩量：足以容下偏移、扩张与模糊。
+            let reach = 2. * blur + ox.abs() + oy.abs() + spread.abs() + 1.;
+            let out = |side: usize| if include[side] { reach } else { 0. };
+            Rect {
+                x: rect.x - out(3),
+                y: rect.y - out(0),
+                width: rect.width + out(3) + out(1),
+                height: rect.height + out(0) + out(2),
+            }
+        };
+        scene.commands.push(Command::Push {
+            opacity: 1.,
+            clip: Some(Clip {
+                rect: keep,
+                radii: [[0.; 2]; 4],
+                transform: None,
+            }),
+            fold: false,
+            transformed: false,
+        });
+        let hole = Shape {
+            bounds: extended,
+            radii,
+        };
+        for &band in bands {
+            scene.raster_with_mode(move |dpr, viewport, mode| {
+                shadow.tile(hole, band, color, dpr, viewport, mode)
+            });
+        }
+        scene.commands.push(Command::Pop);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -743,5 +852,38 @@ mod tests {
             .unwrap()
             .images
             .is_empty());
+    }
+
+    #[test]
+    fn sliced_fragments_clip_the_shadow_at_the_break() {
+        // slice：第 0 段（y 20..70）在下边断开，第 1 段（y 20..50）在上边断开。
+        // 阴影裁剪矩形在断开的一侧贴着段的边，其余三侧向外留出阴影范围（Blink ClipToSides）。
+        let html = "<!doctype html><style>body{margin:20px}
+            section{columns:2;column-gap:20px;column-fill:auto;width:200px;height:50px}
+            div{height:80px;box-shadow:0 0 0 4px red}</style><section><div></div></section>";
+        let frame = render_parsed_frame(
+            DomTree::parse_document(html),
+            Path::new("."),
+            &opts(1.),
+            &Axes::default(),
+        )
+        .map(|(_, _, f)| f)
+        .unwrap();
+        let clips: Vec<_> = frame
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Push {
+                    clip: Some(clip), ..
+                } => Some(clip.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(clips
+            .iter()
+            .any(|r| r.y < 20. && (r.y + r.height - 70.).abs() < 1e-9 && r.x < 20.));
+        assert!(clips
+            .iter()
+            .any(|r| r.y == 20. && r.y + r.height > 50. && r.x < 130.));
     }
 }

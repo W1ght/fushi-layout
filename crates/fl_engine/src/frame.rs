@@ -526,6 +526,79 @@ impl Scene {
         }
     }
 
+    /// 把另一次排版的场景接在后面，并裁剪到 `clip`（原生分页逐段重排后拼接，见
+    /// `layout/page_reflow.rs`）。字体与图片资源按名字重新编号，延迟栅格任务与竖排着重号的
+    /// 命令序号整体后移。旧协议没有裁剪指令，旧显示列表只保留 `keep` 选中的项。
+    /// 只用已有的 Push / Pop 指令，显示列表协议不变。
+    pub(crate) fn append_clipped(
+        &mut self,
+        mut other: Scene,
+        clip: Clip,
+        keep: impl Fn(&DisplayItem) -> bool,
+    ) {
+        #[cfg(all(windows, feature = "windows-skia"))]
+        let (isolate_scroll, vertical_marks) = (
+            other.isolate_scroll,
+            std::mem::take(&mut other.vertical_marks),
+        );
+        let legacy = std::mem::take(&mut other.legacy);
+        let commands = std::mem::take(&mut other.commands);
+        let images = std::mem::take(&mut other.images);
+        let families = std::mem::take(&mut other.families);
+        let rasters = std::mem::take(&mut other.rasters);
+        self.commands.push(Command::Push {
+            opacity: 1.,
+            clip: Some(clip),
+            fold: false,
+            transformed: false,
+        });
+        let base = self.commands.len();
+        for mut command in commands {
+            match &mut command {
+                Command::GlyphRun { font, .. } => {
+                    let family = &families[*font];
+                    *font = self
+                        .families
+                        .iter()
+                        .position(|f| f == family)
+                        .unwrap_or_else(|| {
+                            self.families.push(family.clone());
+                            self.families.len() - 1
+                        });
+                }
+                Command::Image { resource, .. } => {
+                    let src = &images[*resource];
+                    *resource = self
+                        .images
+                        .iter()
+                        .position(|s| s == src)
+                        .unwrap_or_else(|| {
+                            self.images.push(src.clone());
+                            self.images.len() - 1
+                        });
+                }
+                _ => {}
+            }
+            self.commands.push(command);
+        }
+        self.rasters.extend(
+            rasters
+                .into_iter()
+                .map(|(index, task)| (index + base, task)),
+        );
+        #[cfg(all(windows, feature = "windows-skia"))]
+        {
+            self.vertical_marks.extend(
+                vertical_marks
+                    .into_iter()
+                    .map(|(index, center)| (index + base, center)),
+            );
+            self.isolate_scroll |= isolate_scroll;
+        }
+        self.commands.push(Command::Pop);
+        self.legacy.extend(legacy.into_iter().filter(keep));
+    }
+
     pub fn background_item(&mut self, rect: Rect, radii: Radii, color: [u8; 4], transformed: bool) {
         self.background_item_source(rect, radii, color, None, transformed);
     }

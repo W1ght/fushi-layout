@@ -23,6 +23,9 @@ mod button;
 pub(crate) mod clip_path;
 #[path = "columns.rs"]
 mod columns;
+#[path = "page_style.rs"]
+mod page_style;
+pub(crate) use columns::{BoxDecorationBreak, BreakBetween, FragmentationKind};
 #[path = "counters.rs"]
 mod counters;
 #[path = "css_position.rs"]
@@ -63,6 +66,8 @@ mod visibility;
 pub use visibility::Visibility;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
+#[path = "shape_style.rs"]
+pub(crate) mod shape_style;
 #[path = "stacking_style.rs"]
 pub(crate) mod stacking_style;
 #[path = "style_keywords.rs"]
@@ -688,6 +693,8 @@ pub struct ComputedStyle {
     pub row_gap: f64,
     pub(crate) grid: grid_style::Grid,
     pub(crate) columns: columns::Columns,
+    /// CSS Shapes 1：浮动的 `shape-outside` / `shape-margin` / `shape-image-threshold`（不继承）。
+    pub(crate) shape: shape_style::ShapeStyle,
     pub(crate) orphans: u32,
     pub(crate) widows: u32,
     pub hyphens: Hyphens,
@@ -842,6 +849,7 @@ impl ComputedStyle {
             row_gap: 0.0,
             grid: grid_style::Grid::default(),
             columns: columns::Columns::default(),
+            shape: shape_style::ShapeStyle::default(),
             orphans: 2,
             widows: 2,
             hyphens: Hyphens::Manual,
@@ -994,6 +1002,7 @@ impl ComputedStyle {
             row_gap: 0.0,
             grid: grid_style::Grid::default(),
             columns: columns::Columns::default(),
+            shape: shape_style::ShapeStyle::default(),
             orphans: parent.orphans,
             widows: parent.widows,
             hyphens: parent.hyphens,
@@ -1050,6 +1059,18 @@ struct Declaration {
     key: String,
     value: String,
     important: bool,
+}
+
+/// 一条 `@page` 规则（css-page-3 §2）：页面选择器列表、顶层声明与嵌套的页边距规则。
+#[derive(Debug, Clone)]
+struct PageRule {
+    media: Vec<String>,
+    selectors: Vec<page_style::PageSelector>,
+    origin: Origin,
+    layer: u32,
+    order: usize,
+    decls: Vec<Declaration>,
+    margins: Vec<(crate::page_margins::MarginSlot, Vec<Declaration>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1141,6 +1162,8 @@ pub struct StyleEngine {
     /// html.css 里没有 noscript 规则、由元素自己处理），禁用时与普通元素一样按层叠结果生成盒。
     pub(crate) scripting: bool,
     rules: Vec<StyleRule>,
+    /// `@page` 规则（css-page-3）。只在原生分页时用来求页盒尺寸与页边距。
+    page_rules: Vec<PageRule>,
     fonts: FontRegistry,
     next_order: usize,
     layer_names: Vec<String>,
@@ -1163,6 +1186,7 @@ pub fn load_document_styles(
         quirks: false,
         scripting: true,
         rules: Vec::new(),
+        page_rules: Vec::new(),
         fonts: FontRegistry::new(),
         next_order: 0,
         layer_names: Vec::new(),
@@ -1322,12 +1346,34 @@ impl StyleEngine {
                 // 视口在 compute_tree_with_viewport 时才确定；保留规则原始顺序与层。
                 let start = self.rules.len();
                 let counter_start = self.counter_styles.len();
+                let page_start = self.page_rules.len();
                 self.parse_stylesheet(body, origin, layer, css_dir, fonts);
                 for rule in &mut self.rules[start..] {
                     rule.media.push(condition.to_ascii_lowercase());
                 }
                 for (media, _, _) in &mut self.counter_styles[counter_start..] {
                     media.push(condition.to_ascii_lowercase());
+                }
+                for rule in &mut self.page_rules[page_start..] {
+                    rule.media.push(condition.to_ascii_lowercase());
+                }
+                continue;
+            }
+            if let Some(prelude) = strip_prefix_ci(header, "@page") {
+                // css-page-3 §2：选择器非法时整条规则无效；页边距盒是嵌套的 at 规则。
+                if let Some(selectors) = page_style::parse_page_selectors(prelude) {
+                    let (top, nested) = page_style::split_page_body(body);
+                    let order = self.next_order;
+                    self.next_order += 1;
+                    self.page_rules.push(PageRule {
+                        media: Vec::new(),
+                        selectors,
+                        origin,
+                        layer,
+                        order,
+                        decls: parse_declarations(&top),
+                        margins: page_style::margin_rules(nested),
+                    });
                 }
                 continue;
             }
@@ -2243,6 +2289,7 @@ fn apply_declaration(
         || columns::apply(style, parent, key, val, ctx)
         || hyphenate_style::apply(style, parent, key, val)
         || flex_style::apply(style, parent, key, val, ctx)
+        || shape_style::apply(style, parent, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
         || svg_style::apply(style, parent, key, val, ctx)

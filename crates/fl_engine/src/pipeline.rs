@@ -7,7 +7,8 @@ use crate::{
     fonts::{FontRegistry, LoadedFont},
     frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
-    layout::{layout_scene, LayoutConfig, LayoutOutput},
+    layout::{layout_scene_paged, LayoutConfig, LayoutOutput},
+    paged::{Page, PageModel, PageOptions, PagedOutput},
     style::{load_document_styles, AdoptedSheet, ComputedStyle, MatrixInjection},
     RenderOptions,
 };
@@ -356,6 +357,10 @@ struct Styled {
     styles: BTreeMap<NodeId, ComputedStyle>,
     fonts: FontRegistry,
     mode: QuirksMode,
+    /// 排版视口：不分页时为调用方视口，原生分页时为首页的页面区域（css-page-3 §3.2）。
+    viewport: [f64; 2],
+    /// 原生分页的页面模型（`@page` 规则求得的各页页盒与页边距）；不分页为 `None`。
+    page_model: Option<PageModel>,
 }
 
 /// 脚本同步布局（`script_layout.rs`）的入口：按渲染同一组矩阵轴（书写模式、主题、缩放）排版——
@@ -373,10 +378,37 @@ pub(crate) fn layout_for_script(
 ) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
     check_matrix(opts, axes)?;
     let env = FrameEnv::new(axes, RasterMode::Portable, opts)?;
-    let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new())?;
+    let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
     let computed = styled.styles.clone();
-    let (output, _scene) = env.layout_styled(&mut styled, base_dir, opts, &Frames::Given(&[]))?;
+    let (output, _scene, _) =
+        env.layout_styled(&mut styled, base_dir, opts, &Frames::Given(&[]))?;
     Ok((output, styled.dom, computed))
+}
+
+/// 原生分页（新增 API，见 docs/pagination.md）。`opts` 的视口尺寸是 `@page { size: auto }`
+/// 时的页盒尺寸；排版用的视口是首页的页面区域（页盒减去页边距）。子框架按属性静态加载。
+pub fn render_paged(
+    html: &str,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    page: &PageOptions,
+) -> Result<PagedOutput, String> {
+    check_matrix(opts, axes)?;
+    let env = FrameEnv::new(axes, RasterMode::Portable, opts)?;
+    let frames = Frames::Static {
+        ancestors: Vec::new(),
+        sandbox: crate::subframe::Sandbox::NONE,
+    };
+    let mut styled = env.cascade(
+        DomTree::parse_document(html),
+        base_dir,
+        opts,
+        FontRegistry::new(),
+        Some(page),
+    )?;
+    let (output, _scene, pages) = env.layout_styled(&mut styled, base_dir, opts, &frames)?;
+    Ok(PagedOutput { output, pages })
 }
 
 /// 校验矩阵参数：行高、书写模式与主题取值合法，各维度为正有限数；非默认轴需要 layer 注入。
@@ -451,18 +483,20 @@ impl<'a> FrameEnv<'a> {
         frames: &Frames<'_>,
         font_registry: FontRegistry,
     ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
-        let mut styled = self.cascade(document, base_dir, opts, font_registry)?;
-        let (output, scene) = self.layout_styled(&mut styled, base_dir, opts, frames)?;
+        let mut styled = self.cascade(document, base_dir, opts, font_registry, None)?;
+        let (output, scene, _) = self.layout_styled(&mut styled, base_dir, opts, frames)?;
         Ok((output, styled.fonts, scene))
     }
 
-    /// 按注入方式准备 DOM 与采纳样式表，再加载样式表并层叠（字体匹配之前）。
+    /// 按注入方式准备 DOM 与采纳样式表，再加载样式表并层叠（字体匹配之前）。给出 `page` 时
+    /// 按 `@page` 规则求页面模型，并以首页页面区域为视口重新层叠。
     fn cascade(
         &self,
         document: ParsedDocument,
         base_dir: &Path,
         opts: &RenderOptions,
         mut font_registry: FontRegistry,
+        page: Option<&PageOptions>,
     ) -> Result<Styled, String> {
         let axes = self.axes;
         let ParsedDocument {
@@ -486,16 +520,47 @@ impl<'a> FrameEnv<'a> {
             load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
         style_engine.quirks = mode == QuirksMode::Quirks;
         style_engine.scripting = scripting;
-        let styles = style_engine.compute_tree_with_viewport(
+        // 分页时视口是首页的页面区域（css-page-3 §3.2；Blink 的初始包含块按首页求）。各页的页盒与
+        // 页边距由页面选择器决定，先用调用方视口求一次样式，得到根元素样式、用到的页名与首页页名。
+        let mut styles = style_engine.compute_tree_with_viewport(
             &dom,
             opts.viewport_width,
             opts.viewport_height,
         );
+        let page_model = page.and_then(|options| {
+            let root = dom.document_element()?;
+            let root_style = styles.get(&root)?;
+            let names: std::collections::BTreeSet<String> = styles
+                .values()
+                .filter_map(|s| s.columns.page.clone())
+                .collect();
+            Some(style_engine.page_model(
+                root_style,
+                &names,
+                [opts.viewport_width, opts.viewport_height],
+                opts.font_size_px * axes.scale,
+                options,
+                opts.viewport_width,
+                opts.viewport_height,
+            ))
+        });
+        let viewport = match (&page_model, dom.document_element()) {
+            (Some(model), Some(root)) => {
+                let key = crate::paged::first_page_key(&dom, &styles, root);
+                model.setup(&key).area()
+            }
+            _ => [opts.viewport_width, opts.viewport_height],
+        };
+        if viewport != [opts.viewport_width, opts.viewport_height] {
+            styles = style_engine.compute_tree_with_viewport(&dom, viewport[0], viewport[1]);
+        }
         Ok(Styled {
             dom,
             styles,
             fonts: font_registry,
             mode,
+            viewport,
+            page_model,
         })
     }
 
@@ -506,13 +571,15 @@ impl<'a> FrameEnv<'a> {
         base_dir: &Path,
         opts: &RenderOptions,
         frames: &Frames<'_>,
-    ) -> Result<(LayoutOutput, Scene), String> {
+    ) -> Result<(LayoutOutput, Scene, Vec<Page>), String> {
         let axes = self.axes;
         let Styled {
             dom,
             styles,
             fonts: font_registry,
             mode,
+            viewport,
+            page_model,
         } = styled;
         let mode = *mode;
         // CSS Fonts 4 §5.2：按描述符选面并登记可变轴 / 合成实例，族栈改写为实例族。
@@ -521,18 +588,18 @@ impl<'a> FrameEnv<'a> {
         let cfg = LayoutConfig {
             case_id: opts.case_id.clone(),
             variant: axes.id(opts),
-            viewport_width: opts.viewport_width,
-            viewport_height: opts.viewport_height,
+            viewport_width: viewport[0],
+            viewport_height: viewport[1],
             device_pixel_ratio: opts.device_pixel_ratio,
             scrollbar_theme: Default::default(),
             mode: mode.into(),
         };
-        let (output, mut scene) = {
+        let (output, mut scene, pages) = {
             let registry = &*font_registry;
             let mut embed = |request: FrameRequest<'_>| {
                 self.subframe(request, base_dir, opts, frames, registry)
             };
-            layout_scene(
+            layout_scene_paged(
                 dom,
                 styles,
                 registry,
@@ -540,12 +607,13 @@ impl<'a> FrameEnv<'a> {
                 &cfg,
                 self.raster,
                 &mut embed,
+                page_model.as_ref(),
             )?
         };
         for (key, font) in std::mem::take(&mut scene.foreign_fonts) {
             font_registry.adopt(&key, &font);
         }
-        Ok((output, scene))
+        Ok((output, scene, pages))
     }
 
     /// 解析并绘制一个 iframe 的子文档；没有可渲染的文档时返回 `None`（内容盒保持透明）。

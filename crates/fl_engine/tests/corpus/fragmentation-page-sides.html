@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>原生分页的左右页：只看根元素的 direction（Blink IsLeftPage），竖排文档的首页仍是右页</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@page { size: 260px 300px; margin: 20px; }
+@page :right { margin-right: 36px; }
+@page :left { margin-left: 36px; }
+html { writing-mode: vertical-rl; }
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 14px; line-height: 22px; }
+h2 { font-size: 16px; margin: 0 0 0 10px; break-before: right; }
+p { margin: 0 0 0 8px; }
+</style>
+</head>
+<body>
+<h2>The Kite</h2>
+<p>A kite was found tangled in the bell tower on a windless day, which raised questions nobody was willing to ask aloud.</p>
+<h2>The String</h2>
+<p>Its string led down the stairs, out the door and along the river path, ending at a bench where an old dog was sleeping with an expression of complete innocence.</p>
+</body>
+</html>

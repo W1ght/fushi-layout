@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>页边距盒：16 个位置的尺寸分配、auto 外边距、vertical-align 与 counter(page) / counter(pages)</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@page {
+  size: 360px 260px; margin: 40px 50px;
+  font-family: var(--fl-font-latin); font-size: 10px; line-height: 12px;
+  @top-left-corner { content: "TL"; background: #fde; }
+  @top-left { content: "Field notes"; border-bottom: 1px solid #456; }
+  @top-center { content: "on clouds, puddles and other temporary things"; }
+  @top-right { content: "draft"; color: #a33; }
+  @top-right-corner { content: "TR"; background: #def; }
+  @right-top { content: "R1"; }
+  @right-middle { content: "R2"; height: 30px; margin: auto; background: #efd; }
+  @bottom-left { content: "printed on " "imaginary paper"; }
+  @bottom-center { content: counter(page) " / " counter(pages); font-size: 12px; }
+  @bottom-right-corner { content: none; }
+  @left-bottom { content: "L3"; vertical-align: top; }
+}
+@page :left { @bottom-left { content: "left page"; text-align: right; } }
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px; }
+p { margin: 0 0 8px; }
+</style>
+</head>
+<body>
+<p>A cloud is a lake that has decided to travel. It packs nothing, leaves no forwarding address, and arrives everywhere slightly late.</p>
+<p>Puddles are the opposite: they arrive early and stay only until someone important walks past in good shoes.</p>
+<p>Fog is a cloud that lost its nerve halfway down. It sits in the valley, embarrassed, until the sun gently suggests it might be time to go home.</p>
+<p>Frost writes on windows in a handwriting no one can read. Scholars agree it is mostly complaints about the temperature.</p>
+<p>Snow is weather that wants to be furniture. It settles on benches and rooftops as though it has always lived there.</p>
+<p>Rain, finally, is the sky doing the washing up. The clatter is the gutters; the quiet afterwards is the drying rack.</p>
+</body>
+</html>

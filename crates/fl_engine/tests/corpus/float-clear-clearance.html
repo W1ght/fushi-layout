@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>clear 与清除间隙：清除浮动的空块撑开父块、清除间隙阻断外边距折叠、浮动自身的 clear（CSS 2.1 §9.5.2）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+.f { float: left; width: 50px; height: 40px; background: #bcd; }
+.g { float: right; width: 30px; height: 60px; background: #dcb; }
+.wrap { border: 1px solid; margin-bottom: 10px; }
+.c { clear: both; } .cl { clear: left; margin-top: 30px; height: 10px; background: #8a8; }
+.m { margin-top: 70px; height: 4px; background: #555; clear: right; }
+p { margin: 0; }
+</style>
+</head>
+<body>
+<div class="wrap"><div class="f"></div><p>Short text.</p><div class="c"></div></div>
+<div class="wrap"><div class="f"></div><div class="cl"></div><p>after the cleared block</p></div>
+<div class="wrap"><div class="g"></div><div class="m"></div></div>
+<div class="wrap"><div class="f"></div><div class="f" style="clear:left;width:20px"></div><p>Second float sits below the first.</p></div>
+</body>
+</html>

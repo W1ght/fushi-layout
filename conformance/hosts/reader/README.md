@@ -22,8 +22,8 @@ node "$reader/host.mjs" verify --out $out
 ```
 
 * 最小回归可运行 `python conformance/hosts/reader/smoke.py` 生成两章原创 EPUB（普通段落、来源自带 ruby）。将上例输入换为 `conformance/out/reader-source/smoke.epub`，指定独立输出目录，跳过两条 W3C 命令。
-* 首次运行 `w3c.py` 按 [W3C EPUB 测试仓库](https://github.com/w3c/epub-tests/tree/41a08f90ec71ae3d57bce69f1c69949f884bdca5) 锁定提交逐文件校验 SHA-256，生成六本 EPUB。文档许可见[上游声明](https://github.com/w3c/epub-tests/blob/41a08f90ec71ae3d57bce69f1c69949f884bdca5/LICENSE.md)和本地缓存 `cache/LICENSE.md`。本仓库仅含路径和摘要，正文只在被忽略的输出目录。后续可加 `--offline`。
-* `--check-host` 独立解析 OPF，与本机 Fushi 导出的每一章比较顺序、线性标记和翻页方向元数据。六组覆盖默认排版、乱序清单、重复引用、非线性引用、左右两种翻页方向。它只核对书脊元数据。链接激活、实际翻页顺序、默认版式渲染等交互仍须另测。
+* 首次运行 `w3c.py` 时，它按 [corpus/epub](../../corpus/epub/README.md) 的锁定清单 `epub-tests.json`，从 [W3C EPUB 测试仓库](https://github.com/w3c/epub-tests/tree/41a08f90ec71ae3d57bce69f1c69949f884bdca5)的固定提交拉取文件，逐个校验 SHA-256，再把清单里带 `spine` 检查的七个用例打包成 EPUB。许可见 [corpus/epub/LICENSE](../../corpus/epub/LICENSE) 与本地缓存 `cache/LICENSE.md`。本仓库只存路径和摘要，正文只放在被忽略的输出目录。之后再运行可以加 `--offline`。
+* `--check-host` 独立解析 OPF，与本机 Fushi 导出的每一章比较顺序、线性标记和翻页方向元数据，按 `fl-epub-rs/1` 格式输出（见 [docs/pagination.md](../../../docs/pagination.md#对照方式)）。七组用例覆盖：默认排版、乱序清单、重复引用、非线性引用，以及缺省、从左到右、从右到左三种翻页方向。它只核对书脊元数据。链接激活、实际翻页顺序、默认版式渲染等交互仍须另测。
 * `prepare` 也接受本机受信任的 EPUB 路径或目录。每次生成独立的 `run-*`，不清空先前批次。尽量选择新输出目录。仅在自己的机器保留解包文件、日志、转储、差异和清单。只有 `summary.json` 是脱敏报告，分享前仍应复核。
 * `prepare --profiles desktop-horizontal,desktop-vertical` 可只跑部分组合。部分组合用 `summary` 看统计，不能通过 `verify`。单章排查可对 `render` 加 `--only b01/ch0000`；修改引擎后复用同一参考运行 `baseline` 即可。
 * `verify` 和 `summary` 都写脱敏报告。只有六组连续模式全部得到可信参考、全部严格通过，`verify` 才返回 0。缺组合、未判定或引擎差异返回非零。用例必须对应同一批次和同一次渲染。脚本报错、未完成恢复、字体回退、字体加载失败、外网请求在参考端单独记为不可判定。诊断副本只用于归类。
@@ -31,7 +31,7 @@ node "$reader/host.mjs" verify --out $out
 
 ## 原生分页验收草案
 
-本节梳理 [#44](https://github.com/hajisensai/fushi-layout/issues/44) 的行为约束。下表的输出是测试要求，尚未更改公共转储契约。
+本节梳理 [#44](https://github.com/hajisensai/fushi-layout/issues/44) 的行为约束。下表的输出是测试要求，尚未更改公共转储契约。断点规则、引擎实现与对照方式的完整规范见 [docs/pagination.md](../../../docs/pagination.md)。
 
 | 层次 | 核验方式 |
 |---|---|
