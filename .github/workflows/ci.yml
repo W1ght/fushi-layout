@@ -519,6 +519,15 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # 光栅流水线的指令集档位（docs/conformance.md「参考端光栅流水线的指令集档位」）：Skia 按 CPU 选
+      # 基线 / ML3（HSW）/ ML4（SKX）阶段，引擎按 fl_blur::pipeline::RASTER_PIPELINE_TIER 对齐。记录这台
+      # runner 的型号与相关标志，参考答案出现可疑的末位差时据此核对。只记录，不判红。
+      - name: 记录参考机器 CPU 指令集
+        run: |
+          grep -m1 'model name' /proc/cpuinfo || true
+          for f in sse4_2 avx f16c fma bmi1 bmi2 avx2 avx512f avx512dq avx512cd avx512bw avx512vl avx512_vbmi2; do
+            if grep -m1 '^flags' /proc/cpuinfo | grep -qw "$f"; then echo "$f: yes"; else echo "$f: no"; fi
+          done
       - name: 第二参考端（WebKit）与双端比对工具单测
         run: |
           node --check conformance/reference/extract_webkit.mjs

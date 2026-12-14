@@ -4,8 +4,9 @@
 //! 1. Chromium 定义了 `SK_AVOID_SLOW_RASTER_PIPELINE_BLURS`，跳过 σ < 2 的浮点 `GaussianPass`；
 //! 2. `ThreeBoxApproxPass`：窗口 `BoxBlurWindow(σ) < 255`（σ ≲ 135）；窗口为 1 的一轴是恒等变换，
 //!    `eval_blur_passes` 直接跳过；
-//! 3. `TentPass`：窗口 `3·window/2 < 4104`。Skia 的非旧式模糊在 σ > 135（`maxSigma`）时先由
-//!    `FilterResult::rescale` 缩小图像再模糊，不会走到这里；本仓不移植缩放，保留 Tent 作上限。
+//! 3. `TentPass`：窗口 `3·window/2 < 4104`。只有旧式（legacy）模糊会走到：非旧式模糊的
+//!    `maxSigma()` 是 135，任一轴 σ > 135 时 `FilterResult::rescale` 先缩小图像，低分辨率上的
+//!    σ' ≤ 135，仍是三次盒式（见 [`crate::rescale`]）。
 //!
 //! `eval_blur_passes` 先横向后纵向，两趟之间结果量化为 8 位（就地写回 8888 图层）；区域外按
 //! 透明处理（decal）。8888 的四个通道在 skvx 四路向量里互不影响，逐通道运行同一滑窗结果相同。
@@ -70,14 +71,50 @@ fn pass(sigma: f32) -> Option<Boxes> {
 
 /// 模糊核单侧影响的像素数（Skia 的 border）。这一轴不模糊时为 0。
 /// 调用方按它给输入四周补透明边（decal）或镜像延拓（`backdrop-filter` 的 kMirror）。
+/// σ > 135 走缩放路径，输出区每侧比输入多 `ceil(3σ − 1e-3)`（`Builder::blur` 的半径），之外为 0。
 pub fn border(sigma: f32) -> usize {
+    if sigma > crate::rescale::MAX_SIGMA {
+        return crate::rescale::radius(sigma);
+    }
     pass(sigma).map_or(0, |p| p.border)
 }
 
 /// 交错存放的多通道平面（预乘 RGBA8 为 4 通道，单独的覆盖率平面为 1 通道）的两轴模糊。
 /// `sigma` 为设备像素中的 `[横向, 纵向]` 标准差。就地写回，输出与输入逐格对齐，
 /// 区域外按透明处理：需要模糊外溢到区域外的结果时，调用方先在四周留出 [`border`] 宽的透明边。
+///
+/// 任一轴 σ > 135 时按 [`crate::rescale::blur`] 缩小、模糊、放大，整个缓冲区既当输入图层
+/// 也当输出区。输入图层边界与缓冲区不同（例如缓冲区含透明边）时，缩放的几何与 Skia 不同，
+/// 调用方应改用 [`crate::rescale::blur`] 传入真实的图层边界。
 pub fn blur(pixels: &mut [u8], width: usize, height: usize, channels: usize, sigma: [f32; 2]) {
+    if width == 0 || height == 0 || channels == 0 || pixels.len() != width * height * channels {
+        return;
+    }
+    if crate::rescale::needs_rescale(sigma) {
+        let bounds = crate::rescale::IRect::new(0, 0, width as i32, height as i32);
+        let layer = crate::rescale::Layer {
+            pixels: &*pixels,
+            bounds,
+            channels,
+        };
+        let result = crate::rescale::blur(&layer, sigma, [0.0; 2], bounds);
+        match result {
+            Some(r) => pixels.copy_from_slice(&r.finish()),
+            None => pixels.fill(0),
+        }
+        return;
+    }
+    blur_direct(pixels, width, height, channels, sigma);
+}
+
+/// 不缩放的两轴模糊（σ ≤ 135 时 Skia 直接在原分辨率上跑 `eval_blur_passes`）。
+pub(crate) fn blur_direct(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    sigma: [f32; 2],
+) {
     if width == 0 || height == 0 || channels == 0 || pixels.len() != width * height * channels {
         return;
     }

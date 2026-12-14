@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>跨平台确定性：σ &gt; 135 的图像模糊先缩小、模糊、再放大（FilterResult::rescale），与外阴影矩形的九宫格蒙版（filterRectsToNine + draw_nine）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); background: #eef0e6; }
+.row { display: flex; gap: 26px; margin: 18px 10px; align-items: flex-start; }
+/* filter: blur(150px)：σ = 150 > 135，缩小一次（倍数 135/150），低分辨率上 σ' = 135。 */
+.huge { width: 120px; height: 70px; background: linear-gradient(90deg, #7a2d5c, #2d7a6e); filter: blur(150px); }
+/* σ = 290：缩小两步（先 1/2 再补到 135/290），低分辨率宽度不是整数，放大时有小数边缘覆盖率。 */
+.giant { width: 47.5px; height: 31px; background: #c08a1f; filter: blur(290px); }
+/* 刚过阈值的 σ = 135.5：单步倍数 0.9963 &lt; 0.999，仍要缩放。 */
+.edge { width: 60px; height: 60px; border-radius: 9px; background: #3a4fa8; filter: blur(135.5px); }
+/* 文字投影的 σ = 140（blur 280px）：drop shadow 的 alpha 走缩放，SrcIn 着色在放大之后。 */
+.glow { font-size: 26px; color: #213; text-shadow: 3.5px 2px 280px #d0402f; }
+/* 外阴影矩形，九宫格条件成立：小数边缘、不同 σ、分数偏移。 */
+.card { width: 73px; height: 41px; background: #fbfaf5; }
+.n1 { box-shadow: 2.3px 1.6px 9px rgba(40, 30, 70, 0.68); }
+.n2 { width: 120.4px; height: 23.7px; box-shadow: -4px 5.5px 21px 3px rgba(12, 90, 60, 0.55); }
+.n3 { margin-left: 0.4px; box-shadow: 0 0 3px #6b1d1d, 6px 7px 31px rgba(30, 50, 140, 0.5); }
+/* 九宫格条件不成立（矩形比模糊窄）：回到抗锯齿蒙版 + 蒙版模糊。 */
+.n4 { width: 14px; height: 52px; box-shadow: 3px 3px 18px rgba(90, 20, 110, 0.7); }
+</style>
+</head>
+<body>
+<div class="row"><div class="huge"></div><div class="giant"></div><div class="edge"></div></div>
+<p class="glow">Lanterns over the quiet harbour</p>
+<div class="row"><div class="card n1"></div><div class="card n2"></div><div class="card n3"></div><div class="card n4"></div></div>
+</body>
+</html>

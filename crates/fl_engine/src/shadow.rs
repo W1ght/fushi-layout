@@ -368,18 +368,16 @@ impl Tile {
             }
         }
         // Blink 用 DrawLooper 给填充设置 SkMaskFilter::MakeBlur，CPU 光栅走 SkBlurMaskFilterImpl：
-        // 外阴影是单个矩形（FillRect）且满足九宫格条件时用 SkBlurMask::BlurRect 的解析轮廓；
+        // 外阴影是单个矩形（FillRect）且满足九宫格条件时走 filterRectsToNine：对缩小后的矩形生成
+        // SkBlurMask::BlurRect 解析蒙版，再由 draw_nine 拉伸（四角原样、四边重复中心行列、中间填满）；
         // 其余（圆角、内阴影的「外框减投射形状」、相对模糊太小的矩形）把抗锯齿形状画进 A8
         // 蒙版再交给 SkMaskBlurFilter。两者都在 fl_blur::mask，与图像模糊（文字投影、blur()）
         // 的阈值和取整都不同。
         let sigma = self.sigma as f32;
         let [cl, ct, cr, cb] = self.cast.bounds.map(|v| v as f32);
         let cast = [cl, ct, cr, cb];
-        let analytic = if !self.inset
-            && self.cast.radii == [[0.; 2]; 4]
-            && fl_blur::mask::rect_is_analytic(sigma, cast)
-        {
-            fl_blur::mask::BlurRect::new(sigma, cast)
+        let analytic = if !self.inset && self.cast.radii == [[0.; 2]; 4] {
+            fl_blur::mask::NinePatch::new(sigma, cast)
         } else {
             None
         };
@@ -438,6 +436,10 @@ impl Shadow {
         mode: RasterMode,
     ) -> Result<Option<(Rect, Pixmap)>, String> {
         let [ox, oy, blur, spread] = self.lengths.map(|v| v * dpr);
+        // Blink ShadowData::BlurAsSigma：σ = 模糊半径 · 0.5（f32，CSS 像素）；DrawLooper 以
+        // kShadowRespectsTransforms 建 SkMaskFilter，设备 σ 是 CTM 的 mapRadius，均匀缩放下即
+        // f32 的 σ · dpr（sqrt(x·x) = |x|）。按同样的 f32 顺序算，避免 f64 先乘后截的末位差。
+        let sigma = (self.lengths[2] as f32 * 0.5) * dpr as f32;
         // 三次均值卷积的等效窗口约为 3·sqrt(2π)·σ / 4。
         let diameter = (blur * 0.5 * (3. * std::f64::consts::TAU.sqrt() / 4.)).round();
         if ![ox, oy, spread, diameter].iter().all(|v| v.is_finite()) || diameter > 1024. {
@@ -452,7 +454,7 @@ impl Shadow {
             // 蒙版模糊的单侧外扩（SkMaskBlurFilter 的 margin）与 BlurRect 的轮廓半宽 ceil(6σ)/2
             // 取大者，再多留一格给轮廓边界的四舍五入。
             RasterMode::Portable => {
-                let border = fl_blur::mask::border((blur * 0.5) as f32) as f64;
+                let border = fl_blur::mask::border(sigma) as f64;
                 border.max(((3. * blur).ceil() / 2.).floor() + 1.)
             }
             #[cfg(all(windows, feature = "windows-skia"))]
@@ -497,7 +499,7 @@ impl Shadow {
             cast,
             bounds,
             halo: halo as usize,
-            sigma: blur / 2.,
+            sigma: f64::from(sigma),
             inset: self.inset,
             color,
         }

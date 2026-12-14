@@ -14,6 +14,10 @@
 //! 整数高斯核来自 `SkGaussFilter`。单个矩形的蒙版模糊还有解析解 `SkBlurMask::BlurRect`
 //! （[`mask::BlurRect`]），由 `SkBlurMaskFilterImpl::filterRectsToNine` 选用。
 //!
+//! 图像模糊任一轴 σ > 135 时 Skia 先缩小图像、在低分辨率上模糊、绘制时放大（[`rescale`]）。
+//! 缩放与放大的双线性采样是光栅流水线阶段，乘加的舍入方式按 [`pipeline::RASTER_PIPELINE_TIER`]
+//! （全仓统一的参考机器指令集档位）。
+//!
 //! 卷积本身全部是整数运算；只有窗口宽度、高斯核权重、矩形轮廓这类参数推导按 Skia 原样
 //! 用 f32 / f64，超越函数走纯 Rust 的 `libm`，不经平台 C 库，全平台逐字节一致。
 #![cfg_attr(not(test), no_std)]
@@ -24,3 +28,5 @@ mod boxes;
 mod gauss;
 pub mod image;
 pub mod mask;
+pub mod pipeline;
+pub mod rescale;

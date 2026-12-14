@@ -5,8 +5,11 @@
 //!   σ < 1/3（`hasNoBlur`）时不模糊，Skia 改画原形状；σ < 2 走 `small_blur`（`SkGaussFilter`
 //!   整数高斯核，先纵向后横向）；否则 `PlanGauss` 三次盒式（窗口按 f64 计算，先横向后纵向）。
 //!   与图像模糊（[`crate::image`]）相比：阈值不同、σ < 2 不是盒式、盒式的取整也不同。
-//! - 单个矩形：`filterRectsToNine` → `SkBlurMask::BlurRect` 的解析轮廓（[`BlurRect`]），
-//!   九宫格的条件不满足时（矩形相对模糊太小）回到任意形状路径（[`rect_is_analytic`]）。
+//! - 单个矩形：`SkMaskFilterBase::filterRects` → `filterRectsToNine` 先只按 `SkBlurMask::BlurRect`
+//!   算出整块蒙版的边界，再把矩形缩成「两侧各一圈模糊 + 两个可能的小数边缘像素 + 一行一列可拉伸的
+//!   中心」的小矩形，对小矩形生成解析模糊蒙版（[`BlurRect`]），最后由 `draw_nine` 拉伸贴回
+//!   （[`NinePatch`]）：四角原样贴，四边重复小图中心那一行 / 列，中间整块填满。拉伸是逐像素复制，
+//!   不做插值。九宫格的条件不满足时（矩形相对模糊太小）回到任意形状路径。
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -264,6 +267,28 @@ pub struct BlurRect {
 }
 
 impl BlurRect {
+    /// `BlurRect(kJustComputeBounds)`：只求蒙版边界 `[left, top, right, bottom)`。
+    /// σ 不产生轮廓（`ceil(6σ) ≤ 0`）时返回 `None`。
+    pub fn bounds(sigma: f32, rect: [f32; 4]) -> Option<[i32; 4]> {
+        let sigma = if sigma < MAX_DEVICE_SIGMA {
+            sigma
+        } else {
+            MAX_DEVICE_SIGMA
+        };
+        let profile_size = saturate2int(libm::ceilf(6.0 * sigma));
+        if profile_size <= 0 {
+            return None;
+        }
+        let pad = (profile_size / 2) as f32;
+        let [l, t, r, b] = rect;
+        Some([
+            round2int(l - pad),
+            round2int(t - pad),
+            round2int(r + pad),
+            round2int(b + pad),
+        ])
+    }
+
     /// `rect` 为设备空间 `[left, top, right, bottom]`（f32，与 SkRect 同精度）。
     /// σ 不产生轮廓（`ceil(6σ) ≤ 0`）时返回 `None`。
     pub fn new(sigma: f32, rect: [f32; 4]) -> Option<Self> {
@@ -307,35 +332,93 @@ impl BlurRect {
     }
 }
 
-/// `filterRectsToNine`（单个矩形、kNormal）能否走 [`BlurRect`] 九宫格。不能时 Skia 回到
-/// `filterPath` 的通用路径：把抗锯齿矩形画进 A8 蒙版再 [`blur`]。
-pub fn rect_is_analytic(sigma: f32, rect: [f32; 4]) -> bool {
-    let [l, t, r, b] = rect;
-    let limit = 32767.0;
-    // rect_exceeds：坐标或尺寸超过 32767 的走旧路径。
-    if l < -limit || t < -limit || r > limit || b > limit || r - l > limit || b - t > limit {
-        return false;
+/// `filterRectsToNine`（单个矩形、kNormal）+ `draw_nine`（`fillCenter = true`）的九宫格。
+/// 蒙版覆盖设备像素 `outer`；四角取自小蒙版，四边重复小蒙版中心的行 / 列，中间为 255。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NinePatch {
+    /// `dstM.fBounds`：按原矩形算出的整块蒙版边界 `[left, top, right, bottom)`。
+    pub outer: [i32; 4],
+    /// 小蒙版中可拉伸的中心列与中心行。
+    center: [i32; 2],
+    /// 小矩形的解析模糊蒙版（边界平移到原点）。
+    small: BlurRect,
+}
+
+impl NinePatch {
+    /// `rect` 为设备空间 `[left, top, right, bottom]`。九宫格不可用（坐标超过 32767、σ 不产生轮廓、
+    /// 矩形相对模糊太小）时返回 `None`，Skia 回到 `filterPath` 的通用路径：把抗锯齿矩形画进
+    /// A8 蒙版再 [`blur`]（σ 太小时不模糊）。
+    pub fn new(sigma: f32, rect: [f32; 4]) -> Option<Self> {
+        let [l, t, r, b] = rect;
+        let limit = 32767.0;
+        // rect_exceeds：坐标或尺寸超过 32767 的走旧路径。
+        if l < -limit || t < -limit || r > limit || b > limit || r - l > limit || b - t > limit {
+            return None;
+        }
+        // filterRectMask(kJustComputeBounds)：只求整块蒙版的边界。
+        let outer = BlurRect::bounds(sigma, rect)?;
+        // srcM.fBounds = rect.roundOut()（SkRect::roundOut，没有容差）。
+        let src = [
+            saturate2int(libm::floorf(l)),
+            saturate2int(libm::floorf(t)),
+            saturate2int(libm::ceilf(r)),
+            saturate2int(libm::ceilf(b)),
+        ];
+        let (src_w, src_h) = (src[2] - src[0], src[3] - src[1]);
+        // 两侧各一个可能的小数边缘像素（+2），中心坐标取在这里；再加一行一列可拉伸的中心（+1）。
+        let small_w = (outer[2] - outer[0]) - src_w + 2;
+        let small_h = (outer[3] - outer[1]) - src_h + 2;
+        let center = [small_w, small_h];
+        let (dx, dy) = (src_w - (small_w + 1), src_h - (small_h + 1));
+        if dx < 0 || dy < 0 {
+            return None;
+        }
+        // 内缩量取整数，保持右、下边的小数相位不变。
+        let small_rect = [l, t, r - dx as f32, b - dy as f32];
+        if small_rect[2] - small_rect[0] < 2.0 || small_rect[3] - small_rect[1] < 2.0 {
+            return None;
+        }
+        let mut small = BlurRect::new(sigma, small_rect)?;
+        small.left = 0;
+        small.top = 0;
+        Some(Self {
+            outer,
+            center,
+            small,
+        })
     }
-    let Some(blurred) = BlurRect::new(sigma, rect) else {
-        return false;
-    };
-    // srcM.fBounds = rect.roundOut()。
-    let src = [
-        saturate2int(libm::floorf(l)),
-        saturate2int(libm::floorf(t)),
-        saturate2int(libm::ceilf(r)),
-        saturate2int(libm::ceilf(b)),
-    ];
-    let (src_w, src_h) = (src[2] - src[0], src[3] - src[1]);
-    // 九宫格最小矩形：两侧各一个可能的小数边缘像素，加一个可拉伸的中间行列。
-    let small_w = blurred.width as i32 - src_w + 2 + 1;
-    let small_h = blurred.height as i32 - src_h + 2 + 1;
-    let (dx, dy) = (src_w - small_w, src_h - small_h);
-    if dx < 0 || dy < 0 {
-        return false;
+
+    /// 设备像素 `(x, y)` 处的蒙版值（`draw_nine_clipped` 的逐像素等价形式），蒙版外为 0。
+    pub fn at(&self, x: i64, y: i64) -> u8 {
+        let [ol, ot, or, ob] = self.outer.map(i64::from);
+        if x < ol || y < ot || x >= or || y >= ob {
+            return 0;
+        }
+        let (mw, mh) = (self.small.width as i64, self.small.height as i64);
+        let [cx, cy] = self.center.map(i64::from);
+        // innerR：中间整块的范围。
+        let (il, it) = (ol + cx, ot + cy);
+        let (ir, ib) = (or + (cx + 1 - mw), ob + (cy + 1 - mh));
+        // 左侧取小蒙版的左段，右侧取右段（右对齐到 outer.right），中间重复中心列。
+        let mx = if x < il {
+            Some(x - ol)
+        } else if x >= ir {
+            Some(x - or + mw)
+        } else {
+            None
+        };
+        let my = if y < it {
+            Some(y - ot)
+        } else if y >= ib {
+            Some(y - ob + mh)
+        } else {
+            None
+        };
+        match (mx, my) {
+            (None, None) => 255,
+            (mx, my) => self.small.at(mx.unwrap_or(cx), my.unwrap_or(cy)),
+        }
     }
-    // smallR 的宽高须至少为 2。
-    (r - dx as f32) - l >= 2.0 && (b - dy as f32) - t >= 2.0
 }
 
 #[cfg(test)]
@@ -395,7 +478,57 @@ mod tests {
 
     #[test]
     fn small_rects_fall_back_to_the_mask_path() {
-        assert!(rect_is_analytic(2.0, [0.0, 0.0, 100.0, 100.0]));
-        assert!(!rect_is_analytic(10.0, [0.0, 0.0, 20.0, 20.0]));
+        assert!(NinePatch::new(2.0, [0.0, 0.0, 100.0, 100.0]).is_some());
+        assert!(NinePatch::new(10.0, [0.0, 0.0, 20.0, 20.0]).is_none());
+        assert!(NinePatch::new(2.0, [0.0, 0.0, 40000.0, 10.0]).is_none());
+    }
+
+    #[test]
+    fn nine_patch_geometry_follows_filter_rects_to_nine() {
+        // σ = 3：profileSize = 18，pad = 9；矩形 [10.3, 10, 70.6, 50)。
+        let rect = [10.3, 10.0, 70.6, 50.0];
+        let patch = NinePatch::new(3.0, rect).unwrap();
+        // outer = round(l − 9) … round(r + 9)。
+        assert_eq!(patch.outer, [1, 1, 80, 59]);
+        // srcM = roundOut = [10, 10, 71, 50]：smallW = 79 − 61 + 2 = 20，smallH = 58 − 40 + 2 = 20。
+        assert_eq!(patch.center, [20, 20]);
+        // 小矩形 [10.3, 10, 70.6 − 40, 50 − 19)，小蒙版宽 round(30.6 + 9) − round(1.3) = 39。
+        assert_eq!(patch.small.width, 39);
+        assert_eq!(patch.small.height, 39);
+        // 中间整块为 255，外面为 0。
+        assert_eq!(patch.at(40, 30), 255);
+        assert_eq!(patch.at(0, 30), 0);
+        assert_eq!(patch.at(80, 30), 0);
+    }
+
+    #[test]
+    fn nine_patch_edges_repeat_the_centre_of_the_small_mask() {
+        let patch = NinePatch::new(3.0, [10.3, 10.0, 70.6, 50.0]).unwrap();
+        let [cx, cy] = patch.center.map(i64::from);
+        // 上边：每一列都取小蒙版中心列。
+        for y in 1..patch.outer[1] as i64 + cy {
+            let expect = patch.small.at(cx, y - 1);
+            for x in [30, 40, 50] {
+                assert_eq!(patch.at(x, y), expect, "({x}, {y})");
+            }
+        }
+        // 左上角原样取小蒙版。
+        assert_eq!(patch.at(1, 1), patch.small.at(0, 0));
+        assert_eq!(patch.at(5, 7), patch.small.at(4, 6));
+        // 右下角右对齐：outer 的最后一个像素对应小蒙版最后一个像素。
+        let (mw, mh) = (patch.small.width as i64, patch.small.height as i64);
+        assert_eq!(patch.at(79, 58), patch.small.at(mw - 1, mh - 1));
+    }
+
+    #[test]
+    fn nine_patch_differs_from_the_full_analytic_mask_only_where_skia_does() {
+        // 大矩形：九宫格的中心是常数 255，整块解析蒙版在长边中部也是 255；
+        // 两者在角上的差异来自小矩形扫描线走了另一条分支（profile 查表 vs 积分），这里只验证
+        // 九宫格在中心行列上是对称拼接的。
+        let patch = NinePatch::new(4.0, [0.0, 0.0, 200.0, 100.0]).unwrap();
+        let [ol, _, or, _] = patch.outer.map(i64::from);
+        for x in 0..(or - ol) / 2 {
+            assert_eq!(patch.at(ol + x, 50), patch.at(or - 1 - x, 50));
+        }
     }
 }

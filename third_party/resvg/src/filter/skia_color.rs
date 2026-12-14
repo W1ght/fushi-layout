@@ -9,9 +9,11 @@
 // 这里逐位移植这些阶段（Skia chrome/m158 的 SkRasterPipeline_opts.h 与 modules/skcms/skcms.cc）。
 //
 // 浮点约定：
-// - 光栅流水线取 x86-64 运行时分派到的 HSW / SKX 阶段（以及 ARM64 NEON）：`mad` / `nmad` 是融合乘加，
-//   这里用 `libm::fmaf`；`round` 是向最近偶数取整（`_mm256_cvtps_epi32`），用 `libm::rintf`。
-// - skcms 本体按基线指令集编译、不合并乘加：逆传递函数的推导用普通四则运算。
+// - 光栅流水线的指令集档位按全仓统一的 `fl_blur::pipeline::RASTER_PIPELINE_TIER`（参考机器的
+//   HSW / SKX 阶段，依据见该模块文档与 docs/conformance.md）：`mad` / `nmad` 是融合乘加，
+//   `to_unorm` 的 `round` 是向最近偶数取整（`_mm256_cvtps_epi32`），都取自 `fl_blur::pipeline`。
+// - skcms 本体在各档位数值相同（Chromium 全局 `-ffp-contract=off`、源码无显式 FMA）：逆传递函数的
+//   推导用普通四则运算。
 // 全部走纯 Rust 的 libm，不经平台 C 库，各平台逐字节一致。
 
 /// skcms 的参数化传递函数：`x < d ? c·x + f : (a·x + b)^g + e`。
@@ -166,17 +168,9 @@ fn skcms_invert(src: &TransferFn) -> Option<TransferFn> {
     sane.then_some(inv)
 }
 
-// ---- SkRasterPipeline_opts.h 的 highp 阶段（HSW：融合乘加）----
+// ---- SkRasterPipeline_opts.h 的 highp 阶段（档位见 fl_blur::pipeline）----
 
-/// `mad(f, m, a) = f·m + a`（`_mm256_fmadd_ps`）。
-fn mad(f: f32, m: f32, a: f32) -> f32 {
-    libm::fmaf(f, m, a)
-}
-
-/// `nmad(f, m, a) = a - f·m`（`_mm256_fnmadd_ps`）。
-fn nmad(f: f32, m: f32, a: f32) -> f32 {
-    libm::fmaf(-f, m, a)
-}
+use fl_blur::pipeline::{mad, nmad, to_unorm};
 
 /// `approx_log2`。
 fn approx_log2(x: f32) -> f32 {
@@ -222,14 +216,6 @@ fn parametric(tf: &TransferFn, v: f32) -> f32 {
         approx_powf(mad(tf.a, v, tf.b), tf.g) + tf.e
     };
     f32::from_bits(sign | r.to_bits())
-}
-
-/// `to_unorm(v, 255)`：截到 [0, 255] 后向最近偶数取整。
-fn to_unorm(v: f32) -> u8 {
-    let v = mad(v, 255.0, 0.0);
-    let v = if v > 0.0 { v } else { 0.0 };
-    let v = if v < 255.0 { v } else { 255.0 };
-    libm::rintf(v) as u8
 }
 
 /// 对预乘 RGBA8 逐像素运行 load_8888 → unpremul → parametric → premul → store_8888。

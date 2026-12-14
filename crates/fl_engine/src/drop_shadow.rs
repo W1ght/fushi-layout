@@ -52,6 +52,8 @@ struct Plan {
     /// 对非整数平移的默认线性采样一致。
     shift: [i64; 2],
     frac: [f32; 2],
+    /// 设备像素中的原始平移（σ > 135 的缩放路径把它并进放大变换）。
+    offset: [f32; 2],
     /// 预乘的投影色。
     color: [u8; 4],
 }
@@ -74,6 +76,7 @@ impl Plan {
             sigma,
             shift: whole.map(|v| v as i64),
             frac: [offset[0] - whole[0], offset[1] - whole[1]],
+            offset,
             color: [premul(r), premul(g), premul(b), a],
         })
     }
@@ -154,6 +157,10 @@ pub fn compose(
     let (out_w, out_h) = ((x1 - x0) as usize, (y1 - y0) as usize);
     let mut out = vec![0u8; out_w * out_h * 4];
     for plan in plans.iter().rev() {
+        if fl_blur::rescale::needs_rescale([plan.sigma; 2]) {
+            rescaled_shadow(layer, width, ink, plan, [x0, y0, x1, y1], &mut out);
+            continue;
+        }
         // 采样区：墨迹盒四周各留出模糊核的半宽，画布外按透明处理。
         let border = plan.border();
         let [sx0, sy0] = [ink[0] - border, ink[1] - border];
@@ -240,6 +247,53 @@ pub fn compose(
     })
 }
 
+/// σ > 135：Skia 先缩小图层、在低分辨率上模糊，SrcIn 着色与平移都推迟到放大绘制时
+/// （`FilterResult` 的颜色滤镜与变换），所以按「双线性放大采样 → SrcIn → 覆盖率」的流水线顺序合成。
+/// 输入图层边界取墨迹盒（Blink 文字投影图层的内容范围），输出区是合成区域。
+fn rescaled_shadow(
+    layer: &[u8],
+    width: usize,
+    ink: [i64; 4],
+    plan: &Plan,
+    region: [i64; 4],
+    out: &mut [u8],
+) {
+    use fl_blur::rescale::{apply_coverage, IRect, Layer};
+    let [ix0, iy0, ix1, iy1] = ink;
+    let (iw, ih) = ((ix1 - ix0) as usize, (iy1 - iy0) as usize);
+    let mut alpha = vec![0u8; iw * ih];
+    for (row, dst) in alpha.chunks_exact_mut(iw).enumerate() {
+        let y = iy0 as usize + row;
+        for (col, a) in dst.iter_mut().enumerate() {
+            *a = layer[(y * width + ix0 as usize + col) * 4 + 3];
+        }
+    }
+    let src = Layer {
+        pixels: &alpha,
+        bounds: IRect::new(ix0 as i32, iy0 as i32, ix1 as i32, iy1 as i32),
+        channels: 1,
+    };
+    let [x0, y0, x1, y1] = region.map(|v| v as i32);
+    let output = IRect::new(x0, y0, x1, y1);
+    let Some(res) = fl_blur::rescale::blur(&src, [plan.sigma; 2], plan.offset, output) else {
+        return;
+    };
+    for (i, (&a, &cov)) in res.samples.iter().zip(&res.coverage).enumerate() {
+        if cov == 0 || a == 0 {
+            continue;
+        }
+        // lowp srcin：div255_accurate(颜色 · 采样 alpha)，再乘覆盖率。
+        let px = plan.color.map(|c| {
+            let v = u32::from(c) * u32::from(a) + 128;
+            let tinted = ((v + (v >> 8)) >> 8) as u8;
+            apply_coverage(tinted, cov)
+        });
+        if px[3] != 0 {
+            over(&mut out[i * 4..i * 4 + 4], &px);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +341,35 @@ mod tests {
         // 1.5 设备像素：第 1、2 格各得一半覆盖。
         assert_eq!(out.pixels[7], 128);
         assert_eq!(out.pixels[11], 128);
+    }
+
+    #[test]
+    fn huge_blur_goes_through_the_rescale_path() {
+        // σ = 150 设备像素（blur 300px）：超过 135，按 Skia 先缩小再模糊再放大。
+        let (w, h) = (900, 40);
+        let mut layer = vec![0u8; w * h * 4];
+        for y in 0..40 {
+            for x in 300..600 {
+                layer[(y * w + x) * 4..][..4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let out = compose(
+            &layer,
+            w,
+            h,
+            1.,
+            &[DropShadow {
+                offset: [0.5, 0.],
+                blur: 300.,
+                color: [0, 0, 255, 255],
+            }],
+        )
+        .unwrap();
+        // 输出区横向覆盖墨迹盒外 ceil(3σ) = 450 的范围（截到画布）。
+        assert_eq!((out.x, out.width), (0, 900));
+        // 墨迹左侧 100 像素处是淡蓝色投影（只有蓝与 alpha）。
+        let i = (20 * out.width + 200) * 4;
+        let p = &out.pixels[i..i + 4];
+        assert!(p[0] == 0 && p[1] == 0 && p[3] > 0 && p[2] == p[3], "{p:?}");
     }
 }
