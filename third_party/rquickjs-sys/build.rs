@@ -153,6 +153,7 @@ fn main() {
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
 
     let mut builder = cc::Build::new();
     builder
@@ -243,6 +244,58 @@ fn main() {
         &defines,
         bindgen_cflags,
     );
+
+    // fushi-layout patch (PATCHES.md P9)：禁止浮点收缩（FMA 合成），32 位 x86 禁用 x87。
+    // GCC（默认 `-ffp-contract=fast`）与 Clang（默认 `on`）会在有 FMA 的目标（aarch64：
+    // macOS、Android）上把 `a * b + c` 合成一条 FMA，只舍入一次，与 x86-64 结果不同。
+    //
+    // 按实际编译器（而不是目标的 `target_env`）选择写法：msvc 目标也可以用 `CC=clang`
+    // （GNU 风格驱动），反之亦然。`get_compiler()` 必须放在上面所有 `env::set_var`
+    // （CFLAGS / CC）之后：cc 在第一次读环境变量时给整个 `Build` 拍一次环境快照
+    // （cc 1.14 `build_env.rs` 的 `BuildEnv::inherited`），之后的 `set_var` 对它不可见。
+    let compiler = builder.get_compiler();
+    if compiler.is_like_msvc() {
+        // `/fp:precise` 加强制包含的 `#pragma fp_contract(off)`。MSVC 文档（`/fp` 页）：
+        // VS 2022 起 `/fp:precise` 默认不收缩，更早的版本默认 `fp_contract(on)`，且命令行
+        // 没有「关闭收缩」的开关（VS 2022 新增的 `/fp:contract` 只能打开）。`/fp:strict`
+        // 虽然不收缩，但它同时打开 fenv_access，`INFINITY` / `NAN`（UCRT 里是浮点溢出
+        // 表达式）不再是常量表达式，`quickjs.c` 的静态属性表（`Number.POSITIVE_INFINITY`
+        // 等）编译报 C2099，不能用。`fp_contract` pragma 在 VS 2015 的文档里已有，
+        // 对其后定义的所有函数生效；用 `/FI` 放在每个翻译单元最前面，不改 C 源码。
+        let fp_header = out_dir.join("fl_fp_contract_off.h");
+        fs::write(
+            &fp_header,
+            "/* fushi-layout patch (PATCHES.md P9): forced include, no FP contraction. */\n\
+             #if defined(__clang__)\n\
+             #pragma STDC FP_CONTRACT OFF\n\
+             #else\n\
+             #pragma fp_contract(off)\n\
+             #endif\n",
+        )
+        .expect("Unable to write fl_fp_contract_off.h");
+        builder.flag("/fp:precise");
+        builder.flag(format!("/FI{}", fp_header.display()));
+        if compiler.is_like_clang_cl() {
+            // clang-cl 把 `/fp:precise` 映射为 `-ffp-model=precise`，即 `-ffp-contract=on`
+            // （同一表达式内仍会合成 FMA）；显式关掉。`/clang:` 透传自 clang 9 起可用。
+            builder.flag("/clang:-ffp-contract=off");
+        }
+        if target_arch == "x86" {
+            // MSVC 的 x86 默认就是 `/arch:SSE2`（VS 2012 起），cc 只给 clang-cl 显式传了
+            // `-arch:SSE2`；这里对 cl.exe 也写明。外部 CFLAGS 若带 `/arch:IA32` 让双精度
+            // 运算回到 x87，由 `quickjs.c` 开头的编译期断言拦下。
+            builder.flag("/arch:SSE2");
+        }
+    } else {
+        builder.flag("-ffp-contract=off");
+        if target_arch == "x86" {
+            // 32 位 x86：cc 对 i686 只传 `-m32 -march=i686`，不含 SSE2，GCC 在 `-m32` 下
+            // 默认 `-mfpmath=387`，中间结果按 x87 的 80 位精度（扩展指数范围）计算，
+            // 次正规数附近会出现双重舍入，与 64 位构建结果不同。Rust 的 i686 目标本身
+            // 已假定 SSE2，这里让 C 代码同样用 SSE2 做标量浮点运算。
+            builder.flag("-msse2").flag("-mfpmath=sse");
+        }
+    }
 
     for (name, value) in &defines {
         builder.define(name, *value);

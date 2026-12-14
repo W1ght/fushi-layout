@@ -1,0 +1,2393 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 9da1698d96519b29b2ec951c82f6123b7310b1db..94d14a9b9419fcb83d6cde1ad3215687a44445b2 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -26,6 +26,10 @@ categories = ["rendering"]
+ license = "BSD-3-Clause"
+ repository = "https://github.com/RazrFalcon/tiny-skia"
+ 
++# fushi-layout 补丁（PATCHES.md）：确定性浮点函数用纯 Rust 的 libm。
++[dependencies.libm]
++version = "0.2.16"
++
+ [dependencies.arrayref]
+ version = "0.3.6"
+ 
+@@ -62,5 +66,6 @@ png-format = [
+     "std",
+     "png",
+ ]
++# fushi-layout 补丁（PATCHES.md）：SIMD 分支已删除，各架构统一走标量实现；保留特性名只为兼容依赖方的特性列表。
+ simd = []
+ std = ["tiny-skia-path/std"]
+diff --git b/src/det_math.rs b/src/det_math.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5dabb1f55c260784fb97f76a070df6dfeebc984
+--- /dev/null
++++ b/src/det_math.rs
+@@ -0,0 +1,187 @@
++// fushi-layout 补丁（见本 crate 的 PATCHES.md）：本文件随所在 crate 的许可证发布。
++//
++//! 确定性浮点函数：超越函数、整数次幂与乘加一律走纯 Rust 的 `libm` crate，不调用平台 C 库
++//! （glibc / MSVC CRT / Apple libm / bionic 的末位结果可能不同），保证同一输入在各平台上逐位相同。
++//! 原来的 `x.sin()` 写作 `x.det_sin()`，其余同理。
++
++#![allow(dead_code)]
++
++/// 与标准库同名方法语义相同，只是实现固定为 `libm`。
++pub(crate) trait DetMath: Sized + Copy {
++    fn det_sin(self) -> Self;
++    fn det_cos(self) -> Self;
++    fn det_tan(self) -> Self;
++    fn det_asin(self) -> Self;
++    fn det_acos(self) -> Self;
++    fn det_atan(self) -> Self;
++    fn det_atan2(self, other: Self) -> Self;
++    fn det_sin_cos(self) -> (Self, Self);
++    fn det_sinh(self) -> Self;
++    fn det_cosh(self) -> Self;
++    fn det_tanh(self) -> Self;
++    fn det_asinh(self) -> Self;
++    fn det_acosh(self) -> Self;
++    fn det_atanh(self) -> Self;
++    fn det_exp(self) -> Self;
++    fn det_exp2(self) -> Self;
++    fn det_exp_m1(self) -> Self;
++    fn det_ln(self) -> Self;
++    fn det_ln_1p(self) -> Self;
++    fn det_log(self, base: Self) -> Self;
++    fn det_log2(self) -> Self;
++    fn det_log10(self) -> Self;
++    fn det_powf(self, n: Self) -> Self;
++    fn det_powi(self, n: i32) -> Self;
++    fn det_cbrt(self) -> Self;
++    fn det_hypot(self, other: Self) -> Self;
++    fn det_mul_add(self, a: Self, b: Self) -> Self;
++}
++
++macro_rules! impl_det_math {
++    ($t:ty, $sin:ident, $cos:ident, $tan:ident, $asin:ident, $acos:ident, $atan:ident, $atan2:ident,
++     $sinh:ident, $cosh:ident, $tanh:ident, $asinh:ident, $acosh:ident, $atanh:ident, $exp:ident,
++     $exp2:ident, $expm1:ident, $log:ident, $log1p:ident, $log2:ident, $log10:ident, $pow:ident,
++     $cbrt:ident, $hypot:ident, $fma:ident) => {
++        impl DetMath for $t {
++            #[inline]
++            fn det_sin(self) -> Self {
++                libm::$sin(self)
++            }
++            #[inline]
++            fn det_cos(self) -> Self {
++                libm::$cos(self)
++            }
++            #[inline]
++            fn det_tan(self) -> Self {
++                libm::$tan(self)
++            }
++            #[inline]
++            fn det_asin(self) -> Self {
++                libm::$asin(self)
++            }
++            #[inline]
++            fn det_acos(self) -> Self {
++                libm::$acos(self)
++            }
++            #[inline]
++            fn det_atan(self) -> Self {
++                libm::$atan(self)
++            }
++            #[inline]
++            fn det_atan2(self, other: Self) -> Self {
++                libm::$atan2(self, other)
++            }
++            #[inline]
++            fn det_sin_cos(self) -> (Self, Self) {
++                (libm::$sin(self), libm::$cos(self))
++            }
++            #[inline]
++            fn det_sinh(self) -> Self {
++                libm::$sinh(self)
++            }
++            #[inline]
++            fn det_cosh(self) -> Self {
++                libm::$cosh(self)
++            }
++            #[inline]
++            fn det_tanh(self) -> Self {
++                libm::$tanh(self)
++            }
++            #[inline]
++            fn det_asinh(self) -> Self {
++                libm::$asinh(self)
++            }
++            #[inline]
++            fn det_acosh(self) -> Self {
++                libm::$acosh(self)
++            }
++            #[inline]
++            fn det_atanh(self) -> Self {
++                libm::$atanh(self)
++            }
++            #[inline]
++            fn det_exp(self) -> Self {
++                libm::$exp(self)
++            }
++            #[inline]
++            fn det_exp2(self) -> Self {
++                libm::$exp2(self)
++            }
++            #[inline]
++            fn det_exp_m1(self) -> Self {
++                libm::$expm1(self)
++            }
++            #[inline]
++            fn det_ln(self) -> Self {
++                libm::$log(self)
++            }
++            #[inline]
++            fn det_ln_1p(self) -> Self {
++                libm::$log1p(self)
++            }
++            #[inline]
++            fn det_log(self, base: Self) -> Self {
++                // 与标准库 `log` 相同：ln(self) / ln(base)。
++                libm::$log(self) / libm::$log(base)
++            }
++            #[inline]
++            fn det_log2(self) -> Self {
++                libm::$log2(self)
++            }
++            #[inline]
++            fn det_log10(self) -> Self {
++                libm::$log10(self)
++            }
++            #[inline]
++            fn det_powf(self, n: Self) -> Self {
++                libm::$pow(self, n)
++            }
++            #[inline]
++            fn det_powi(self, n: i32) -> Self {
++                // 与 compiler-rt `__powidf2` / `__powisf2` 相同的二进制幂算法：只用乘法与一次倒数，
++                // 每一步都是正确舍入的四则运算。
++                let recip = n < 0;
++                let mut n = n;
++                let mut base = self;
++                let mut r: Self = 1.0;
++                loop {
++                    if n & 1 != 0 {
++                        r *= base;
++                    }
++                    n /= 2;
++                    if n == 0 {
++                        break;
++                    }
++                    base *= base;
++                }
++                if recip {
++                    1.0 / r
++                } else {
++                    r
++                }
++            }
++            #[inline]
++            fn det_cbrt(self) -> Self {
++                libm::$cbrt(self)
++            }
++            #[inline]
++            fn det_hypot(self, other: Self) -> Self {
++                libm::$hypot(self, other)
++            }
++            #[inline]
++            fn det_mul_add(self, a: Self, b: Self) -> Self {
++                // 没有 FMA 指令的目标上，标准库的 `mul_add` 会调用平台 C 库的 `fma`。
++                libm::$fma(self, a, b)
++            }
++        }
++    };
++}
++
++impl_det_math!(
++    f64, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, exp, exp2,
++    expm1, log, log1p, log2, log10, pow, cbrt, hypot, fma
++);
++impl_det_math!(
++    f32, sinf, cosf, tanf, asinf, acosf, atanf, atan2f, sinhf, coshf, tanhf, asinhf, acoshf,
++    atanhf, expf, exp2f, expm1f, logf, log1pf, log2f, log10f, powf, cbrtf, hypotf, fmaf
++);
+diff --git a/src/lib.rs b/src/lib.rs
+index 38de1cb234239f15e6eeba3367ac72783185fada..941a33f5e8cd2706eb68f881ad8905d2ea80042a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -34,6 +34,8 @@ extern crate std;
+ 
+ extern crate alloc;
+ 
++// fushi-layout 补丁：确定性浮点函数（PATCHES.md）。
++mod det_math;
+ mod alpha_runs;
+ mod blend_mode;
+ mod blitter;
+diff --git a/src/path64/cubic64.rs b/src/path64/cubic64.rs
+index ccedcfc6a2fd206812d02f152740cd7eaf844448..1398fa4b8aa59ffad1ae042505d8ee87afc8a6d4 100644
+--- a/src/path64/cubic64.rs
++++ b/src/path64/cubic64.rs
+@@ -4,6 +4,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++use crate::det_math::DetMath;
+ use super::point64::{Point64, SearchAxis};
+ use super::quad64;
+ use super::Scalar64;
+@@ -322,20 +323,20 @@ fn roots_real(a: f64, b: f64, c: f64, d: f64, s: &mut [f64; 3]) -> usize {
+         // we have 3 real roots
+ 
+         // the divide/root can, due to finite precisions, be slightly outside of -1...1
+-        let theta = (r / q3.sqrt()).bound(-1.0, 1.0).acos();
++        let theta = (r / q3.sqrt()).bound(-1.0, 1.0).det_acos();
+         let neg2_root_q = -2.0 * q.sqrt();
+ 
+-        let mut rr = neg2_root_q * (theta / 3.0).cos() - adiv3;
++        let mut rr = neg2_root_q * (theta / 3.0).det_cos() - adiv3;
+         s[offset] = rr;
+         offset += 1;
+ 
+-        rr = neg2_root_q * ((theta + 2.0 * PI) / 3.0).cos() - adiv3;
++        rr = neg2_root_q * ((theta + 2.0 * PI) / 3.0).det_cos() - adiv3;
+         if !s[0].almost_dequal_ulps(rr) {
+             s[offset] = rr;
+             offset += 1;
+         }
+ 
+-        rr = neg2_root_q * ((theta - 2.0 * PI) / 3.0).cos() - adiv3;
++        rr = neg2_root_q * ((theta - 2.0 * PI) / 3.0).det_cos() - adiv3;
+         if !s[0].almost_dequal_ulps(rr) && (offset == 1 || !s[1].almost_dequal_ulps(rr)) {
+             s[offset] = rr;
+             offset += 1;
+diff --git a/src/wide/f32x4_t.rs b/src/wide/f32x4_t.rs
+index 21d5140f03cd970c302bbfc7d63180522150336a..ca57234a1fac97bc6b433f91d85edd286cb7c986 100644
+--- a/src/wide/f32x4_t.rs
++++ b/src/wide/f32x4_t.rs
+@@ -12,37 +12,11 @@ use tiny_skia_path::NoStdFloat;
+ 
+ use super::i32x4;
+ 
+-cfg_if::cfg_if! {
+-    if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-        #[cfg(target_arch = "x86")]
+-        use core::arch::x86::*;
+-        #[cfg(target_arch = "x86_64")]
+-        use core::arch::x86_64::*;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct f32x4(__m128);
+-    } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-        use core::arch::wasm32::*;
+-
+-        // repr(transparent) allows for directly passing the v128 on the WASM stack.
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(transparent)]
+-        pub struct f32x4(v128);
+-    } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-        use core::arch::aarch64::*;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct f32x4(float32x4_t);
+-    } else {
+-        use super::FasterMinMax;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct f32x4([f32; 4]);
+-    }
+-}
++use super::FasterMinMax;
++
++#[derive(Clone, Copy, Debug)]
++#[repr(C, align(16))]
++pub struct f32x4([f32; 4]);
+ 
+ unsafe impl bytemuck::Zeroable for f32x4 {}
+ unsafe impl bytemuck::Pod for f32x4 {}
+@@ -59,350 +33,174 @@ impl f32x4 {
+     }
+ 
+     pub fn floor(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_floor(self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vrndmq_f32(self.0) })
+-            } else {
+-                let roundtrip: f32x4 = cast(self.trunc_int().to_f32x4());
+-                roundtrip - roundtrip.cmp_gt(self).blend(f32x4::splat(1.0), f32x4::default())
+-            }
+-        }
++        let roundtrip: f32x4 = cast(self.trunc_int().to_f32x4());
++        roundtrip - roundtrip.cmp_gt(self).blend(f32x4::splat(1.0), f32x4::default())
+     }
+ 
+     pub fn abs(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_abs(self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vabsq_f32(self.0) })
+-            } else {
+-                let non_sign_bits = f32x4::splat(f32::from_bits(i32::MAX as u32));
+-                self & non_sign_bits
+-            }
+-        }
++        let non_sign_bits = f32x4::splat(f32::from_bits(i32::MAX as u32));
++        self & non_sign_bits
+     }
+ 
+     pub fn max(self, rhs: Self) -> Self {
+         // These technically don't have the same semantics for NaN and 0, but it
+         // doesn't seem to matter as Skia does it the same way.
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_max_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_pmax(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vmaxq_f32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0].faster_max(rhs.0[0]),
+-                    self.0[1].faster_max(rhs.0[1]),
+-                    self.0[2].faster_max(rhs.0[2]),
+-                    self.0[3].faster_max(rhs.0[3]),
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0].faster_max(rhs.0[0]),
++            self.0[1].faster_max(rhs.0[1]),
++            self.0[2].faster_max(rhs.0[2]),
++            self.0[3].faster_max(rhs.0[3]),
++        ])
+     }
+ 
+     pub fn min(self, rhs: Self) -> Self {
+         // These technically don't have the same semantics for NaN and 0, but it
+         // doesn't seem to matter as Skia does it the same way.
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_min_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_pmin(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vminq_f32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0].faster_min(rhs.0[0]),
+-                    self.0[1].faster_min(rhs.0[1]),
+-                    self.0[2].faster_min(rhs.0[2]),
+-                    self.0[3].faster_min(rhs.0[3]),
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0].faster_min(rhs.0[0]),
++            self.0[1].faster_min(rhs.0[1]),
++            self.0[2].faster_min(rhs.0[2]),
++            self.0[3].faster_min(rhs.0[3]),
++        ])
+     }
+ 
+     pub fn cmp_eq(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_cmpeq_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_eq(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { vceqq_f32(self.0, rhs.0) }))
+-            } else {
+-                Self([
+-                    if self.0[0] == rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[1] == rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[2] == rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[3] == rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] == rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[1] == rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[2] == rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[3] == rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
++        ])
+     }
+ 
+     pub fn cmp_ne(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_cmpneq_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_ne(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { vmvnq_u32(vceqq_f32(self.0, rhs.0)) }))
+-            } else {
+-                Self([
+-                    if self.0[0] != rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[1] != rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[2] != rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[3] != rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] != rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[1] != rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[2] != rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[3] != rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
++        ])
+     }
+ 
+     pub fn cmp_ge(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_cmpge_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_ge(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { vcgeq_f32(self.0, rhs.0) }))
+-            } else {
+-                Self([
+-                    if self.0[0] >= rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[1] >= rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[2] >= rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[3] >= rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] >= rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[1] >= rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[2] >= rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[3] >= rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
++        ])
+     }
+ 
+     pub fn cmp_gt(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_cmpgt_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_gt(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { vcgtq_f32(self.0, rhs.0) }))
+-            } else {
+-                Self([
+-                    if self.0[0] > rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[1] > rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[2] > rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[3] > rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] > rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[1] > rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[2] > rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[3] > rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
++        ])
+     }
+ 
+     pub fn cmp_le(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_cmple_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_le(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { vcleq_f32(self.0, rhs.0) }))
+-            } else {
+-                Self([
+-                    if self.0[0] <= rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[1] <= rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[2] <= rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[3] <= rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] <= rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[1] <= rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[2] <= rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[3] <= rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
++        ])
+     }
+ 
+     pub fn cmp_lt(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_cmplt_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_lt(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { vcltq_f32(self.0, rhs.0) }))
+-            } else {
+-                Self([
+-                    if self.0[0] < rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[1] < rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[2] < rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                    if self.0[3] < rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] < rhs.0[0] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[1] < rhs.0[1] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[2] < rhs.0[2] { f32::from_bits(u32::MAX) } else { 0.0 },
++            if self.0[3] < rhs.0[3] { f32::from_bits(u32::MAX) } else { 0.0 },
++        ])
+     }
+ 
+     #[inline]
+     pub fn blend(self, t: Self, f: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse4.1"))] {
+-                Self(unsafe { _mm_blendv_ps(f.0, t.0, self.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_bitselect(t.0, f.0, self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { cast(vbslq_u32( cast(self.0), cast(t.0), cast(f.0))) })
+-            } else {
+-                super::generic_bit_blend(self, t, f)
+-            }
+-        }
++        super::generic_bit_blend(self, t, f)
+     }
+ 
+     pub fn round(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse4.1"))] {
+-                Self(
+-                    unsafe { _mm_round_ps(self.0, _MM_FROUND_NO_EXC | _MM_FROUND_TO_NEAREST_INT) },
+-                )
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_nearest(self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vrndnq_f32(self.0) })
+-            } else {
+-                use super::u32x4;
+-
+-                let to_int = f32x4::splat(1.0 / f32::EPSILON);
+-                let u: u32x4 = cast(self);
+-                let e: i32x4 = cast(u.shr::<23>() & u32x4::splat(0xff));
+-                let mut y: f32x4;
+-
+-                let no_op_magic = i32x4::splat(0x7f + 23);
+-                let no_op_mask: f32x4 = cast(e.cmp_gt(no_op_magic) | e.cmp_eq(no_op_magic));
+-                let no_op_val: f32x4 = self;
+-
+-                let zero_magic = i32x4::splat(0x7f - 1);
+-                let zero_mask: f32x4 = cast(e.cmp_lt(zero_magic));
+-                let zero_val: f32x4 = self * f32x4::splat(0.0);
+-
+-                let neg_bit: f32x4 = cast(cast::<u32x4, i32x4>(u).cmp_lt(i32x4::default()));
+-                let x: f32x4 = neg_bit.blend(-self, self);
+-                y = x + to_int - to_int - x;
+-                y = y.cmp_gt(f32x4::splat(0.5)).blend(
+-                    y + x - f32x4::splat(-1.0),
+-                    y.cmp_lt(f32x4::splat(-0.5)).blend(y + x + f32x4::splat(1.0), y + x),
+-                );
+-                y = neg_bit.blend(-y, y);
+-
+-                no_op_mask.blend(no_op_val, zero_mask.blend(zero_val, y))
+-            }
+-        }
++        use super::u32x4;
++
++        let to_int = f32x4::splat(1.0 / f32::EPSILON);
++        let u: u32x4 = cast(self);
++        let e: i32x4 = cast(u.shr::<23>() & u32x4::splat(0xff));
++        let mut y: f32x4;
++
++        let no_op_magic = i32x4::splat(0x7f + 23);
++        let no_op_mask: f32x4 = cast(e.cmp_gt(no_op_magic) | e.cmp_eq(no_op_magic));
++        let no_op_val: f32x4 = self;
++
++        let zero_magic = i32x4::splat(0x7f - 1);
++        let zero_mask: f32x4 = cast(e.cmp_lt(zero_magic));
++        let zero_val: f32x4 = self * f32x4::splat(0.0);
++
++        let neg_bit: f32x4 = cast(cast::<u32x4, i32x4>(u).cmp_lt(i32x4::default()));
++        let x: f32x4 = neg_bit.blend(-self, self);
++        y = x + to_int - to_int - x;
++        y = y.cmp_gt(f32x4::splat(0.5)).blend(
++            y + x - f32x4::splat(-1.0),
++            y.cmp_lt(f32x4::splat(-0.5)).blend(y + x + f32x4::splat(1.0), y + x),
++        );
++        y = neg_bit.blend(-y, y);
++
++        no_op_mask.blend(no_op_val, zero_mask.blend(zero_val, y))
+     }
+ 
+     pub fn round_int(self) -> i32x4 {
+         // These technically don't have the same semantics for NaN and out of
+         // range values, but it doesn't seem to matter as Skia does it the same
+         // way.
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                i32x4(unsafe { _mm_cvtps_epi32(self.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                i32x4(i32x4_trunc_sat_f32x4(self.round().0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                i32x4(unsafe { vcvtnq_s32_f32(self.0) } )
+-            } else {
+-                let rounded: [f32; 4] = cast(self.round());
+-                cast([
+-                    rounded[0] as i32,
+-                    rounded[1] as i32,
+-                    rounded[2] as i32,
+-                    rounded[3] as i32,
+-                ])
+-            }
+-        }
++        let rounded: [f32; 4] = cast(self.round());
++        cast([
++            rounded[0] as i32,
++            rounded[1] as i32,
++            rounded[2] as i32,
++            rounded[3] as i32,
++        ])
+     }
+ 
+     pub fn trunc_int(self) -> i32x4 {
+         // These technically don't have the same semantics for NaN and out of
+         // range values, but it doesn't seem to matter as Skia does it the same
+         // way.
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                i32x4(unsafe { _mm_cvttps_epi32(self.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                i32x4(i32x4_trunc_sat_f32x4(self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                i32x4(unsafe { vcvtq_s32_f32(self.0) })
+-            } else {
+-                cast([
+-                    self.0[0] as i32,
+-                    self.0[1] as i32,
+-                    self.0[2] as i32,
+-                    self.0[3] as i32,
+-                ])
+-            }
+-        }
++        cast([
++            self.0[0] as i32,
++            self.0[1] as i32,
++            self.0[2] as i32,
++            self.0[3] as i32,
++        ])
+     }
+ 
+     pub fn recip_fast(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_rcp_ps(self.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_div(f32x4_splat(1.0), self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                unsafe {
+-                    let a = vrecpeq_f32(self.0);
+-                    let a = vmulq_f32(vrecpsq_f32(self.0, a), a);
+-                    Self(a)
+-                }
+-            } else {
+-                Self::from([
+-                    1.0 / self.0[0],
+-                    1.0 / self.0[1],
+-                    1.0 / self.0[2],
+-                    1.0 / self.0[3],
+-                ])
+-            }
+-        }
++        Self::from([
++            1.0 / self.0[0],
++            1.0 / self.0[1],
++            1.0 / self.0[2],
++            1.0 / self.0[3],
++        ])
+     }
+ 
+     pub fn recip_sqrt(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_rsqrt_ps(self.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_div(f32x4_splat(1.0), f32x4_sqrt(self.0)))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                unsafe {
+-                    let a = vrsqrteq_f32(self.0);
+-                    let a = vmulq_f32(vrsqrtsq_f32(self.0, vmulq_f32(a, a)), a);
+-                    Self(a)
+-                }
+-            } else {
+-                Self::from([
+-                    1.0 / self.0[0].sqrt(),
+-                    1.0 / self.0[1].sqrt(),
+-                    1.0 / self.0[2].sqrt(),
+-                    1.0 / self.0[3].sqrt(),
+-                ])
+-            }
+-        }
++        Self::from([
++            1.0 / self.0[0].sqrt(),
++            1.0 / self.0[1].sqrt(),
++            1.0 / self.0[2].sqrt(),
++            1.0 / self.0[3].sqrt(),
++        ])
+     }
+ 
+     pub fn sqrt(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_sqrt_ps(self.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_sqrt(self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vsqrtq_f32(self.0) })
+-            } else {
+-                Self::from([
+-                    self.0[0].sqrt(),
+-                    self.0[1].sqrt(),
+-                    self.0[2].sqrt(),
+-                    self.0[3].sqrt(),
+-                ])
+-            }
+-        }
++        Self::from([
++            self.0[0].sqrt(),
++            self.0[1].sqrt(),
++            self.0[2].sqrt(),
++            self.0[3].sqrt(),
++        ])
+     }
+ }
+ 
+@@ -422,22 +220,12 @@ impl core::ops::Add for f32x4 {
+     type Output = Self;
+ 
+     fn add(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_add_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_add(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vaddq_f32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0] + rhs.0[0],
+-                    self.0[1] + rhs.0[1],
+-                    self.0[2] + rhs.0[2],
+-                    self.0[3] + rhs.0[3],
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0] + rhs.0[0],
++            self.0[1] + rhs.0[1],
++            self.0[2] + rhs.0[2],
++            self.0[3] + rhs.0[3],
++        ])
+     }
+ }
+ 
+@@ -451,22 +239,12 @@ impl core::ops::Sub for f32x4 {
+     type Output = Self;
+ 
+     fn sub(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_sub_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_sub(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vsubq_f32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0] - rhs.0[0],
+-                    self.0[1] - rhs.0[1],
+-                    self.0[2] - rhs.0[2],
+-                    self.0[3] - rhs.0[3],
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0] - rhs.0[0],
++            self.0[1] - rhs.0[1],
++            self.0[2] - rhs.0[2],
++            self.0[3] - rhs.0[3],
++        ])
+     }
+ }
+ 
+@@ -474,22 +252,12 @@ impl core::ops::Mul for f32x4 {
+     type Output = Self;
+ 
+     fn mul(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_mul_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_mul(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vmulq_f32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0] * rhs.0[0],
+-                    self.0[1] * rhs.0[1],
+-                    self.0[2] * rhs.0[2],
+-                    self.0[3] * rhs.0[3],
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0] * rhs.0[0],
++            self.0[1] * rhs.0[1],
++            self.0[2] * rhs.0[2],
++            self.0[3] * rhs.0[3],
++        ])
+     }
+ }
+ 
+@@ -503,22 +271,12 @@ impl core::ops::Div for f32x4 {
+     type Output = Self;
+ 
+     fn div(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_div_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(f32x4_div(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vdivq_f32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0] / rhs.0[0],
+-                    self.0[1] / rhs.0[1],
+-                    self.0[2] / rhs.0[2],
+-                    self.0[3] / rhs.0[3],
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0] / rhs.0[0],
++            self.0[1] / rhs.0[1],
++            self.0[2] / rhs.0[2],
++            self.0[3] / rhs.0[3],
++        ])
+     }
+ }
+ 
+@@ -527,22 +285,12 @@ impl core::ops::BitAnd for f32x4 {
+ 
+     #[inline(always)]
+     fn bitand(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_and_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_and(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { vandq_u32(cast(self.0), cast(rhs.0)) }))
+-            } else {
+-                Self([
+-                    f32::from_bits(self.0[0].to_bits() & rhs.0[0].to_bits()),
+-                    f32::from_bits(self.0[1].to_bits() & rhs.0[1].to_bits()),
+-                    f32::from_bits(self.0[2].to_bits() & rhs.0[2].to_bits()),
+-                    f32::from_bits(self.0[3].to_bits() & rhs.0[3].to_bits()),
+-                ])
+-            }
+-        }
++        Self([
++            f32::from_bits(self.0[0].to_bits() & rhs.0[0].to_bits()),
++            f32::from_bits(self.0[1].to_bits() & rhs.0[1].to_bits()),
++            f32::from_bits(self.0[2].to_bits() & rhs.0[2].to_bits()),
++            f32::from_bits(self.0[3].to_bits() & rhs.0[3].to_bits()),
++        ])
+     }
+ }
+ 
+@@ -551,22 +299,12 @@ impl core::ops::BitOr for f32x4 {
+ 
+     #[inline(always)]
+     fn bitor(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_or_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_or(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { vorrq_u32(cast(self.0), cast(rhs.0)) }))
+-            } else {
+-                Self([
+-                    f32::from_bits(self.0[0].to_bits() | rhs.0[0].to_bits()),
+-                    f32::from_bits(self.0[1].to_bits() | rhs.0[1].to_bits()),
+-                    f32::from_bits(self.0[2].to_bits() | rhs.0[2].to_bits()),
+-                    f32::from_bits(self.0[3].to_bits() | rhs.0[3].to_bits()),
+-                ])
+-            }
+-        }
++        Self([
++            f32::from_bits(self.0[0].to_bits() | rhs.0[0].to_bits()),
++            f32::from_bits(self.0[1].to_bits() | rhs.0[1].to_bits()),
++            f32::from_bits(self.0[2].to_bits() | rhs.0[2].to_bits()),
++            f32::from_bits(self.0[3].to_bits() | rhs.0[3].to_bits()),
++        ])
+     }
+ }
+ 
+@@ -575,22 +313,12 @@ impl core::ops::BitXor for f32x4 {
+ 
+     #[inline(always)]
+     fn bitxor(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_xor_ps(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_xor(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { veorq_u32(cast(self.0), cast(rhs.0)) }))
+-            } else {
+-                Self([
+-                    f32::from_bits(self.0[0].to_bits() ^ rhs.0[0].to_bits()),
+-                    f32::from_bits(self.0[1].to_bits() ^ rhs.0[1].to_bits()),
+-                    f32::from_bits(self.0[2].to_bits() ^ rhs.0[2].to_bits()),
+-                    f32::from_bits(self.0[3].to_bits() ^ rhs.0[3].to_bits()),
+-                ])
+-            }
+-        }
++        Self([
++            f32::from_bits(self.0[0].to_bits() ^ rhs.0[0].to_bits()),
++            f32::from_bits(self.0[1].to_bits() ^ rhs.0[1].to_bits()),
++            f32::from_bits(self.0[2].to_bits() ^ rhs.0[2].to_bits()),
++            f32::from_bits(self.0[3].to_bits() ^ rhs.0[3].to_bits()),
++        ])
+     }
+ }
+ 
+@@ -606,35 +334,12 @@ impl core::ops::Not for f32x4 {
+     type Output = Self;
+ 
+     fn not(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                unsafe {
+-                    let all_bits = _mm_set1_ps(f32::from_bits(u32::MAX));
+-                    Self(_mm_xor_ps(self.0, all_bits))
+-                }
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_not(self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(cast(unsafe { vmvnq_u32(cast(self.0)) }))
+-            } else {
+-                self ^ Self::splat(cast(u32::MAX))
+-            }
+-        }
++        self ^ Self::splat(cast(u32::MAX))
+     }
+ }
+ 
+ impl core::cmp::PartialEq for f32x4 {
+     fn eq(&self, rhs: &Self) -> bool {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                unsafe { _mm_movemask_ps(_mm_cmpeq_ps(self.0, rhs.0)) == 0b1111 }
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                unsafe { vminvq_u32(vceqq_f32(self.0, rhs.0)) != 0 }
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                u32x4_all_true(f32x4_eq(self.0, rhs.0))
+-            } else {
+-                self.0 == rhs.0
+-            }
+-        }
++        self.0 == rhs.0
+     }
+ }
+diff --git a/src/wide/f32x8_t.rs b/src/wide/f32x8_t.rs
+index 60393346c5763b81ea32166ebf604a827a01daf7..39b23ee769e47ab34a1a0128d7be92c8e1283e64 100644
+--- a/src/wide/f32x8_t.rs
++++ b/src/wide/f32x8_t.rs
+@@ -9,24 +9,11 @@ use bytemuck::cast;
+ 
+ use super::{i32x8, u32x8};
+ 
+-cfg_if::cfg_if! {
+-    if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-        #[cfg(target_arch = "x86")]
+-        use core::arch::x86::*;
+-        #[cfg(target_arch = "x86_64")]
+-        use core::arch::x86_64::*;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(32))]
+-        pub struct f32x8(__m256);
+-    } else {
+-        use super::f32x4;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(32))]
+-        pub struct f32x8(pub f32x4, pub f32x4);
+-    }
+-}
++use super::f32x4;
++
++#[derive(Clone, Copy, Debug)]
++#[repr(C, align(32))]
++pub struct f32x8(pub f32x4, pub f32x4);
+ 
+ unsafe impl bytemuck::Zeroable for f32x8 {}
+ unsafe impl bytemuck::Pod for f32x8 {}
+@@ -67,74 +54,32 @@ impl f32x8 {
+     }
+ 
+     pub fn cmp_eq(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_cmp_ps(self.0, rhs.0, _CMP_EQ_OQ) })
+-            } else {
+-                Self(self.0.cmp_eq(rhs.0), self.1.cmp_eq(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_eq(rhs.0), self.1.cmp_eq(rhs.1))
+     }
+ 
+     pub fn cmp_ne(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_cmp_ps(self.0, rhs.0, _CMP_NEQ_OQ) })
+-            } else {
+-                Self(self.0.cmp_ne(rhs.0), self.1.cmp_ne(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_ne(rhs.0), self.1.cmp_ne(rhs.1))
+     }
+ 
+     pub fn cmp_ge(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_cmp_ps(self.0, rhs.0, _CMP_GE_OQ) })
+-            } else {
+-                Self(self.0.cmp_ge(rhs.0), self.1.cmp_ge(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_ge(rhs.0), self.1.cmp_ge(rhs.1))
+     }
+ 
+     pub fn cmp_gt(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_cmp_ps(self.0, rhs.0, _CMP_GT_OQ) })
+-            } else {
+-                Self(self.0.cmp_gt(rhs.0), self.1.cmp_gt(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_gt(rhs.0), self.1.cmp_gt(rhs.1))
+     }
+ 
+     pub fn cmp_le(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_cmp_ps(self.0, rhs.0, _CMP_LE_OQ) })
+-            } else {
+-                Self(self.0.cmp_le(rhs.0), self.1.cmp_le(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_le(rhs.0), self.1.cmp_le(rhs.1))
+     }
+ 
+     pub fn cmp_lt(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_cmp_ps(self.0, rhs.0, _CMP_LT_OQ) })
+-            } else {
+-                Self(self.0.cmp_lt(rhs.0), self.1.cmp_lt(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_lt(rhs.0), self.1.cmp_lt(rhs.1))
+     }
+ 
+     #[inline]
+     pub fn blend(self, t: Self, f: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_blendv_ps(f.0, t.0, self.0) })
+-            } else {
+-                Self(self.0.blend(t.0, f.0), self.1.blend(t.1, f.1))
+-            }
+-        }
++        Self(self.0.blend(t.0, f.0), self.1.blend(t.1, f.1))
+     }
+ 
+     pub fn abs(self) -> Self {
+@@ -145,25 +90,13 @@ impl f32x8 {
+     pub fn max(self, rhs: Self) -> Self {
+         // These technically don't have the same semantics for NaN and 0, but it
+         // doesn't seem to matter as Skia does it the same way.
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_max_ps(self.0, rhs.0) })
+-            } else {
+-                Self(self.0.max(rhs.0), self.1.max(rhs.1))
+-            }
+-        }
++        Self(self.0.max(rhs.0), self.1.max(rhs.1))
+     }
+ 
+     pub fn min(self, rhs: Self) -> Self {
+         // These technically don't have the same semantics for NaN and 0, but it
+         // doesn't seem to matter as Skia does it the same way.
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_min_ps(self.0, rhs.0) })
+-            } else {
+-                Self(self.0.min(rhs.0), self.1.min(rhs.1))
+-            }
+-        }
++        Self(self.0.min(rhs.0), self.1.min(rhs.1))
+     }
+ 
+     pub fn is_finite(self) -> Self {
+@@ -175,69 +108,33 @@ impl f32x8 {
+     }
+ 
+     pub fn round(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_round_ps(self.0, _MM_FROUND_NO_EXC | _MM_FROUND_TO_NEAREST_INT) })
+-            } else {
+-                Self(self.0.round(), self.1.round())
+-            }
+-        }
++        Self(self.0.round(), self.1.round())
+     }
+ 
+     pub fn round_int(self) -> i32x8 {
+         // These technically don't have the same semantics for NaN and out of
+         // range values, but it doesn't seem to matter as Skia does it the same
+         // way.
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                cast(unsafe { _mm256_cvtps_epi32(self.0) })
+-            } else {
+-                i32x8(self.0.round_int(), self.1.round_int())
+-            }
+-        }
++        i32x8(self.0.round_int(), self.1.round_int())
+     }
+ 
+     pub fn trunc_int(self) -> i32x8 {
+         // These technically don't have the same semantics for NaN and out of
+         // range values, but it doesn't seem to matter as Skia does it the same
+         // way.
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                cast(unsafe { _mm256_cvttps_epi32(self.0) })
+-            } else {
+-                i32x8(self.0.trunc_int(), self.1.trunc_int())
+-            }
+-        }
++        i32x8(self.0.trunc_int(), self.1.trunc_int())
+     }
+ 
+     pub fn recip_fast(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_rcp_ps(self.0) })
+-            } else {
+-                Self(self.0.recip_fast(), self.1.recip_fast())
+-            }
+-        }
++        Self(self.0.recip_fast(), self.1.recip_fast())
+     }
+ 
+     pub fn recip_sqrt(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_rsqrt_ps(self.0) })
+-            } else {
+-                Self(self.0.recip_sqrt(), self.1.recip_sqrt())
+-            }
+-        }
++        Self(self.0.recip_sqrt(), self.1.recip_sqrt())
+     }
+ 
+     pub fn sqrt(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_sqrt_ps(self.0) })
+-            } else {
+-                Self(self.0.sqrt(), self.1.sqrt())
+-            }
+-        }
++        Self(self.0.sqrt(), self.1.sqrt())
+     }
+ }
+ 
+@@ -257,13 +154,7 @@ impl core::ops::Add for f32x8 {
+     type Output = Self;
+ 
+     fn add(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_add_ps(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 + rhs.0, self.1 + rhs.1)
+-            }
+-        }
++        Self(self.0 + rhs.0, self.1 + rhs.1)
+     }
+ }
+ 
+@@ -277,13 +168,7 @@ impl core::ops::Sub for f32x8 {
+     type Output = Self;
+ 
+     fn sub(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_sub_ps(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 - rhs.0, self.1 - rhs.1)
+-            }
+-        }
++        Self(self.0 - rhs.0, self.1 - rhs.1)
+     }
+ }
+ 
+@@ -291,13 +176,7 @@ impl core::ops::Mul for f32x8 {
+     type Output = Self;
+ 
+     fn mul(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_mul_ps(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 * rhs.0, self.1 * rhs.1)
+-            }
+-        }
++        Self(self.0 * rhs.0, self.1 * rhs.1)
+     }
+ }
+ 
+@@ -311,13 +190,7 @@ impl core::ops::Div for f32x8 {
+     type Output = Self;
+ 
+     fn div(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_div_ps(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 / rhs.0, self.1 / rhs.1)
+-            }
+-        }
++        Self(self.0 / rhs.0, self.1 / rhs.1)
+     }
+ }
+ 
+@@ -326,13 +199,7 @@ impl core::ops::BitAnd for f32x8 {
+ 
+     #[inline(always)]
+     fn bitand(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_and_ps(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 & rhs.0, self.1 & rhs.1)
+-            }
+-        }
++        Self(self.0 & rhs.0, self.1 & rhs.1)
+     }
+ }
+ 
+@@ -341,13 +208,7 @@ impl core::ops::BitOr for f32x8 {
+ 
+     #[inline(always)]
+     fn bitor(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_or_ps(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 | rhs.0, self.1 | rhs.1)
+-            }
+-        }
++        Self(self.0 | rhs.0, self.1 | rhs.1)
+     }
+ }
+ 
+@@ -356,13 +217,7 @@ impl core::ops::BitXor for f32x8 {
+ 
+     #[inline(always)]
+     fn bitxor(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                Self(unsafe { _mm256_xor_ps(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 ^ rhs.0, self.1 ^ rhs.1)
+-            }
+-        }
++        Self(self.0 ^ rhs.0, self.1 ^ rhs.1)
+     }
+ }
+ 
+@@ -378,26 +233,12 @@ impl core::ops::Not for f32x8 {
+     type Output = Self;
+ 
+     fn not(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                let all_bits = unsafe { _mm256_set1_ps(f32::from_bits(u32::MAX)) };
+-                Self(unsafe { _mm256_xor_ps(self.0, all_bits) })
+-            } else {
+-                Self(!self.0, !self.1)
+-            }
+-        }
++        Self(!self.0, !self.1)
+     }
+ }
+ 
+ impl core::cmp::PartialEq for f32x8 {
+     fn eq(&self, rhs: &Self) -> bool {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                let mask = unsafe { _mm256_cmp_ps(self.0, rhs.0, _CMP_EQ_OQ) };
+-                unsafe { _mm256_movemask_ps(mask) == 0b1111_1111 }
+-            } else {
+-                self.0 == rhs.0 && self.1 == rhs.1
+-            }
+-        }
++        self.0 == rhs.0 && self.1 == rhs.1
+     }
+ }
+diff --git a/src/wide/i32x4_t.rs b/src/wide/i32x4_t.rs
+index fb77a0fcb158f3fea04a0240d8fd927516ca12aa..f9587c78ab0597d9f30ee2487ba1db4e00b6f888 100644
+--- a/src/wide/i32x4_t.rs
++++ b/src/wide/i32x4_t.rs
+@@ -9,34 +9,9 @@ use bytemuck::cast;
+ 
+ use super::f32x4;
+ 
+-cfg_if::cfg_if! {
+-    if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-        #[cfg(target_arch = "x86")]
+-        use core::arch::x86::*;
+-        #[cfg(target_arch = "x86_64")]
+-        use core::arch::x86_64::*;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct i32x4(pub __m128i);
+-    } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-        use core::arch::wasm32::*;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct i32x4(pub v128);
+-    } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-        use core::arch::aarch64::*;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct i32x4(pub int32x4_t);
+-    } else {
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct i32x4([i32; 4]);
+-    }
+-}
++#[derive(Clone, Copy, Debug)]
++#[repr(C, align(16))]
++pub struct i32x4([i32; 4]);
+ 
+ unsafe impl bytemuck::Zeroable for i32x4 {}
+ unsafe impl bytemuck::Pod for i32x4 {}
+@@ -53,94 +28,44 @@ impl i32x4 {
+     }
+ 
+     pub fn blend(self, t: Self, f: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse4.1"))] {
+-                Self(unsafe { _mm_blendv_epi8(f.0, t.0, self.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_bitselect(t.0, f.0, self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vbslq_s32(cast(self.0), t.0, f.0) })
+-            } else {
+-                super::generic_bit_blend(self, t, f)
+-            }
+-        }
++        super::generic_bit_blend(self, t, f)
+     }
+ 
+     pub fn cmp_eq(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                cast(Self(cast(unsafe { _mm_cmpeq_epi32(self.0, rhs.0) })))
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(i32x4_eq(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { cast(vceqq_s32(self.0, rhs.0)) })
+-            } else {
+-                Self([
+-                    if self.0[0] == rhs.0[0] { -1 } else { 0 },
+-                    if self.0[1] == rhs.0[1] { -1 } else { 0 },
+-                    if self.0[2] == rhs.0[2] { -1 } else { 0 },
+-                    if self.0[3] == rhs.0[3] { -1 } else { 0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] == rhs.0[0] { -1 } else { 0 },
++            if self.0[1] == rhs.0[1] { -1 } else { 0 },
++            if self.0[2] == rhs.0[2] { -1 } else { 0 },
++            if self.0[3] == rhs.0[3] { -1 } else { 0 },
++        ])
+     }
+ 
+     pub fn cmp_gt(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                cast(Self(cast(unsafe { _mm_cmpgt_epi32(self.0, rhs.0) })))
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(i32x4_gt(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { cast(vcgtq_s32(self.0, rhs.0)) })
+-            } else {
+-                Self([
+-                    if self.0[0] > rhs.0[0] { -1 } else { 0 },
+-                    if self.0[1] > rhs.0[1] { -1 } else { 0 },
+-                    if self.0[2] > rhs.0[2] { -1 } else { 0 },
+-                    if self.0[3] > rhs.0[3] { -1 } else { 0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] > rhs.0[0] { -1 } else { 0 },
++            if self.0[1] > rhs.0[1] { -1 } else { 0 },
++            if self.0[2] > rhs.0[2] { -1 } else { 0 },
++            if self.0[3] > rhs.0[3] { -1 } else { 0 },
++        ])
+     }
+ 
+     pub fn cmp_lt(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                cast(Self(cast(unsafe { _mm_cmplt_epi32(self.0, rhs.0) })))
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(i32x4_lt(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { cast(vcltq_s32(self.0, rhs.0)) })
+-            } else {
+-                Self([
+-                    if self.0[0] < rhs.0[0] { -1 } else { 0 },
+-                    if self.0[1] < rhs.0[1] { -1 } else { 0 },
+-                    if self.0[2] < rhs.0[2] { -1 } else { 0 },
+-                    if self.0[3] < rhs.0[3] { -1 } else { 0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] < rhs.0[0] { -1 } else { 0 },
++            if self.0[1] < rhs.0[1] { -1 } else { 0 },
++            if self.0[2] < rhs.0[2] { -1 } else { 0 },
++            if self.0[3] < rhs.0[3] { -1 } else { 0 },
++        ])
+     }
+ 
+     pub fn to_f32x4(self) -> f32x4 {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                cast(Self(cast(unsafe { _mm_cvtepi32_ps(self.0) })))
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                cast(Self(f32x4_convert_i32x4(self.0)))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                cast(Self(unsafe { cast(vcvtq_f32_s32(self.0)) }))
+-            } else {
+-                let arr: [i32; 4] = cast(self);
+-                cast([
+-                    arr[0] as f32,
+-                    arr[1] as f32,
+-                    arr[2] as f32,
+-                    arr[3] as f32,
+-                ])
+-            }
+-        }
++        let arr: [i32; 4] = cast(self);
++        cast([
++            arr[0] as f32,
++            arr[1] as f32,
++            arr[2] as f32,
++            arr[3] as f32,
++        ])
+     }
+ 
+     pub fn to_f32x4_bitcast(self) -> f32x4 {
+@@ -164,22 +89,12 @@ impl core::ops::Add for i32x4 {
+     type Output = Self;
+ 
+     fn add(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_add_epi32(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(i32x4_add(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vaddq_s32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0].wrapping_add(rhs.0[0]),
+-                    self.0[1].wrapping_add(rhs.0[1]),
+-                    self.0[2].wrapping_add(rhs.0[2]),
+-                    self.0[3].wrapping_add(rhs.0[3]),
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0].wrapping_add(rhs.0[0]),
++            self.0[1].wrapping_add(rhs.0[1]),
++            self.0[2].wrapping_add(rhs.0[2]),
++            self.0[3].wrapping_add(rhs.0[3]),
++        ])
+     }
+ }
+ 
+@@ -187,22 +102,12 @@ impl core::ops::BitAnd for i32x4 {
+     type Output = Self;
+ 
+     fn bitand(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_and_si128(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_and(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vandq_s32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0] & rhs.0[0],
+-                    self.0[1] & rhs.0[1],
+-                    self.0[2] & rhs.0[2],
+-                    self.0[3] & rhs.0[3],
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0] & rhs.0[0],
++            self.0[1] & rhs.0[1],
++            self.0[2] & rhs.0[2],
++            self.0[3] & rhs.0[3],
++        ])
+     }
+ }
+ 
+@@ -210,25 +115,15 @@ impl core::ops::Mul for i32x4 {
+     type Output = Self;
+ 
+     fn mul(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse4.1"))] {
+-                Self(unsafe { _mm_mullo_epi32(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(i32x4_mul(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vmulq_s32(self.0, rhs.0) })
+-            } else {
+-                // Cast is required, since we have to use scalar multiplication on SSE2.
+-                let a: [i32; 4] = cast(self);
+-                let b: [i32; 4] = cast(rhs);
+-                Self(cast([
+-                    a[0].wrapping_mul(b[0]),
+-                    a[1].wrapping_mul(b[1]),
+-                    a[2].wrapping_mul(b[2]),
+-                    a[3].wrapping_mul(b[3]),
+-                ]))
+-            }
+-        }
++        // Cast is required, since we have to use scalar multiplication on SSE2.
++        let a: [i32; 4] = cast(self);
++        let b: [i32; 4] = cast(rhs);
++        Self(cast([
++            a[0].wrapping_mul(b[0]),
++            a[1].wrapping_mul(b[1]),
++            a[2].wrapping_mul(b[2]),
++            a[3].wrapping_mul(b[3]),
++        ]))
+     }
+ }
+ 
+@@ -237,22 +132,12 @@ impl core::ops::BitOr for i32x4 {
+ 
+     #[inline]
+     fn bitor(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_or_si128(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_or(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vorrq_s32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0] | rhs.0[0],
+-                    self.0[1] | rhs.0[1],
+-                    self.0[2] | rhs.0[2],
+-                    self.0[3] | rhs.0[3],
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0] | rhs.0[0],
++            self.0[1] | rhs.0[1],
++            self.0[2] | rhs.0[2],
++            self.0[3] | rhs.0[3],
++        ])
+     }
+ }
+ 
+@@ -261,21 +146,11 @@ impl core::ops::BitXor for i32x4 {
+ 
+     #[inline]
+     fn bitxor(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_xor_si128(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_xor(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { veorq_s32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0] ^ rhs.0[0],
+-                    self.0[1] ^ rhs.0[1],
+-                    self.0[2] ^ rhs.0[2],
+-                    self.0[3] ^ rhs.0[3],
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0] ^ rhs.0[0],
++            self.0[1] ^ rhs.0[1],
++            self.0[2] ^ rhs.0[2],
++            self.0[3] ^ rhs.0[3],
++        ])
+     }
+ }
+diff --git a/src/wide/i32x8_t.rs b/src/wide/i32x8_t.rs
+index 52f9729c6ed542e40f9ec7ed9164622aeb3cf086..06cf7f2f7c3ddb33dc417a8eae5b6d79be41ff07 100644
+--- a/src/wide/i32x8_t.rs
++++ b/src/wide/i32x8_t.rs
+@@ -9,24 +9,11 @@ use bytemuck::cast;
+ 
+ use super::{f32x8, u32x8};
+ 
+-cfg_if::cfg_if! {
+-    if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-        #[cfg(target_arch = "x86")]
+-        use core::arch::x86::*;
+-        #[cfg(target_arch = "x86_64")]
+-        use core::arch::x86_64::*;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(32))]
+-        pub struct i32x8(__m256i);
+-    } else {
+-        use super::i32x4;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(32))]
+-        pub struct i32x8(pub i32x4, pub i32x4);
+-    }
+-}
++use super::i32x4;
++
++#[derive(Clone, Copy, Debug)]
++#[repr(C, align(32))]
++pub struct i32x8(pub i32x4, pub i32x4);
+ 
+ unsafe impl bytemuck::Zeroable for i32x8 {}
+ unsafe impl bytemuck::Pod for i32x8 {}
+@@ -43,59 +30,23 @@ impl i32x8 {
+     }
+ 
+     pub fn blend(self, t: Self, f: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_blendv_epi8(f.0, t.0, self.0) })
+-            } else {
+-                Self(self.0.blend(t.0, f.0), self.1.blend(t.1, f.1))
+-            }
+-        }
++        Self(self.0.blend(t.0, f.0), self.1.blend(t.1, f.1))
+     }
+ 
+     pub fn cmp_eq(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_cmpeq_epi32(self.0, rhs.0) })
+-            } else {
+-                Self(self.0.cmp_eq(rhs.0), self.1.cmp_eq(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_eq(rhs.0), self.1.cmp_eq(rhs.1))
+     }
+ 
+     pub fn cmp_gt(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_cmpgt_epi32(self.0, rhs.0) })
+-            } else {
+-                Self(self.0.cmp_gt(rhs.0), self.1.cmp_gt(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_gt(rhs.0), self.1.cmp_gt(rhs.1))
+     }
+ 
+     pub fn cmp_lt(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                // There is no `_mm256_cmpLT_epi32`, therefore we have to use
+-                // `_mm256_cmpGT_epi32` and then invert the result.
+-                let v = unsafe { _mm256_cmpgt_epi32(self.0, rhs.0) };
+-                let all_bits = unsafe { _mm256_set1_epi16(-1) };
+-                Self(unsafe { _mm256_xor_si256(v, all_bits) })
+-            } else {
+-                Self(self.0.cmp_lt(rhs.0), self.1.cmp_lt(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_lt(rhs.0), self.1.cmp_lt(rhs.1))
+     }
+ 
+     pub fn to_f32x8(self) -> f32x8 {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                cast(unsafe { _mm256_cvtepi32_ps(self.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "avx"))] {
+-                cast([self.0.to_f32x4(), self.1.to_f32x4()])
+-            } else {
+-                f32x8(self.0.to_f32x4(), self.1.to_f32x4())
+-            }
+-        }
++        f32x8(self.0.to_f32x4(), self.1.to_f32x4())
+     }
+ 
+     pub fn to_u32x8_bitcast(self) -> u32x8 {
+@@ -123,13 +74,7 @@ impl core::ops::Add for i32x8 {
+     type Output = Self;
+ 
+     fn add(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_add_epi32(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 + rhs.0, self.1 + rhs.1)
+-            }
+-        }
++        Self(self.0 + rhs.0, self.1 + rhs.1)
+     }
+ }
+ 
+@@ -137,13 +82,7 @@ impl core::ops::BitAnd for i32x8 {
+     type Output = Self;
+ 
+     fn bitand(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_and_si256(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 & rhs.0, self.1 & rhs.1)
+-            }
+-        }
++        Self(self.0 & rhs.0, self.1 & rhs.1)
+     }
+ }
+ 
+@@ -151,13 +90,7 @@ impl core::ops::Mul for i32x8 {
+     type Output = Self;
+ 
+     fn mul(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_mullo_epi32(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 * rhs.0, self.1 * rhs.1)
+-            }
+-        }
++        Self(self.0 * rhs.0, self.1 * rhs.1)
+     }
+ }
+ 
+@@ -166,13 +99,7 @@ impl core::ops::BitOr for i32x8 {
+ 
+     #[inline]
+     fn bitor(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_or_si256(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 | rhs.0, self.1 | rhs.1)
+-            }
+-        }
++        Self(self.0 | rhs.0, self.1 | rhs.1)
+     }
+ }
+ 
+@@ -181,12 +108,6 @@ impl core::ops::BitXor for i32x8 {
+ 
+     #[inline]
+     fn bitxor(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_xor_si256(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 ^ rhs.0, self.1 ^ rhs.1)
+-            }
+-        }
++        Self(self.0 ^ rhs.0, self.1 ^ rhs.1)
+     }
+ }
+diff --git a/src/wide/u16x16_t.rs b/src/wide/u16x16_t.rs
+index 5e1a4649b520f244e898dfcf6236b332d8c3ab5f..426a8d02ba795449ec3a66e030a7a015ee06eec5 100644
+--- a/src/wide/u16x16_t.rs
++++ b/src/wide/u16x16_t.rs
+@@ -12,11 +12,6 @@
+ // We also have to inline all the methods. They are pretty large,
+ // but without the inlining the performance is plummeting.
+ 
+-#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+-use bytemuck::cast;
+-#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+-use core::arch::aarch64::uint16x8_t;
+-
+ #[allow(non_camel_case_types)]
+ #[derive(Copy, Clone, PartialEq, Default, Debug)]
+ pub struct u16x16(pub [u16; 16]);
+@@ -44,18 +39,6 @@ macro_rules! impl_u16x16_op {
+     };
+ }
+ 
+-#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+-macro_rules! impl_aarch64_call {
+-    ($f:ident, $a:expr, $b:expr) => {
+-        let a = $a.split();
+-        let b = $b.split();
+-        Self(bytemuck::cast([
+-            unsafe { core::arch::aarch64::$f(a.0, b.0) },
+-            unsafe { core::arch::aarch64::$f(a.1, b.1) },
+-        ]))
+-    };
+-}
+-
+ impl u16x16 {
+     #[inline]
+     pub fn splat(n: u16) -> Self {
+@@ -69,52 +52,34 @@ impl u16x16 {
+ 
+     #[inline]
+     pub fn min(&self, rhs: &Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                impl_aarch64_call!(vminq_u16, self, rhs)
+-            } else {
+-                impl_u16x16_op!(self, min, rhs)
+-            }
+-        }
++        impl_u16x16_op!(self, min, rhs)
+     }
+ 
+     #[inline]
+     pub fn max(&self, rhs: &Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                impl_aarch64_call!(vmaxq_u16, self, rhs)
+-            } else {
+-                impl_u16x16_op!(self, max, rhs)
+-            }
+-        }
++        impl_u16x16_op!(self, max, rhs)
+     }
+ 
+     #[inline]
+     pub fn cmp_le(&self, rhs: &Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                impl_aarch64_call!(vcleq_u16, self, rhs)
+-            } else {
+-                Self([
+-                    if self.0[ 0] <= rhs.0[ 0] { !0 } else { 0 },
+-                    if self.0[ 1] <= rhs.0[ 1] { !0 } else { 0 },
+-                    if self.0[ 2] <= rhs.0[ 2] { !0 } else { 0 },
+-                    if self.0[ 3] <= rhs.0[ 3] { !0 } else { 0 },
+-                    if self.0[ 4] <= rhs.0[ 4] { !0 } else { 0 },
+-                    if self.0[ 5] <= rhs.0[ 5] { !0 } else { 0 },
+-                    if self.0[ 6] <= rhs.0[ 6] { !0 } else { 0 },
+-                    if self.0[ 7] <= rhs.0[ 7] { !0 } else { 0 },
+-                    if self.0[ 8] <= rhs.0[ 8] { !0 } else { 0 },
+-                    if self.0[ 9] <= rhs.0[ 9] { !0 } else { 0 },
+-                    if self.0[10] <= rhs.0[10] { !0 } else { 0 },
+-                    if self.0[11] <= rhs.0[11] { !0 } else { 0 },
+-                    if self.0[12] <= rhs.0[12] { !0 } else { 0 },
+-                    if self.0[13] <= rhs.0[13] { !0 } else { 0 },
+-                    if self.0[14] <= rhs.0[14] { !0 } else { 0 },
+-                    if self.0[15] <= rhs.0[15] { !0 } else { 0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[ 0] <= rhs.0[ 0] { !0 } else { 0 },
++            if self.0[ 1] <= rhs.0[ 1] { !0 } else { 0 },
++            if self.0[ 2] <= rhs.0[ 2] { !0 } else { 0 },
++            if self.0[ 3] <= rhs.0[ 3] { !0 } else { 0 },
++            if self.0[ 4] <= rhs.0[ 4] { !0 } else { 0 },
++            if self.0[ 5] <= rhs.0[ 5] { !0 } else { 0 },
++            if self.0[ 6] <= rhs.0[ 6] { !0 } else { 0 },
++            if self.0[ 7] <= rhs.0[ 7] { !0 } else { 0 },
++            if self.0[ 8] <= rhs.0[ 8] { !0 } else { 0 },
++            if self.0[ 9] <= rhs.0[ 9] { !0 } else { 0 },
++            if self.0[10] <= rhs.0[10] { !0 } else { 0 },
++            if self.0[11] <= rhs.0[11] { !0 } else { 0 },
++            if self.0[12] <= rhs.0[12] { !0 } else { 0 },
++            if self.0[13] <= rhs.0[13] { !0 } else { 0 },
++            if self.0[14] <= rhs.0[14] { !0 } else { 0 },
++            if self.0[15] <= rhs.0[15] { !0 } else { 0 },
++        ])
+     }
+ 
+     #[inline]
+@@ -122,12 +87,6 @@ impl u16x16 {
+         (t & self) | (e & !self)
+     }
+ 
+-    #[inline]
+-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+-    pub fn split(self) -> (uint16x8_t, uint16x8_t) {
+-        let pair: [uint16x8_t; 2] = cast(self.0);
+-        (pair[0], pair[1])
+-    }
+ }
+ 
+ impl core::ops::Add<u16x16> for u16x16 {
+@@ -135,13 +94,7 @@ impl core::ops::Add<u16x16> for u16x16 {
+ 
+     #[inline]
+     fn add(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                impl_aarch64_call!(vaddq_u16, self, rhs)
+-            } else {
+-                impl_u16x16_op!(self, add, rhs)
+-            }
+-        }
++        impl_u16x16_op!(self, add, rhs)
+     }
+ }
+ 
+@@ -150,13 +103,7 @@ impl core::ops::Sub<u16x16> for u16x16 {
+ 
+     #[inline]
+     fn sub(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                impl_aarch64_call!(vsubq_u16, self, rhs)
+-            } else {
+-                impl_u16x16_op!(self, sub, rhs)
+-            }
+-        }
++        impl_u16x16_op!(self, sub, rhs)
+     }
+ }
+ 
+@@ -165,13 +112,7 @@ impl core::ops::Mul<u16x16> for u16x16 {
+ 
+     #[inline]
+     fn mul(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                impl_aarch64_call!(vmulq_u16, self, rhs)
+-            } else {
+-                impl_u16x16_op!(self, mul, rhs)
+-            }
+-        }
++        impl_u16x16_op!(self, mul, rhs)
+     }
+ }
+ 
+@@ -189,13 +130,7 @@ impl core::ops::BitAnd<u16x16> for u16x16 {
+ 
+     #[inline]
+     fn bitand(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                impl_aarch64_call!(vandq_u16, self, rhs)
+-            } else {
+-                impl_u16x16_op!(self, bitand, rhs)
+-            }
+-        }
++        impl_u16x16_op!(self, bitand, rhs)
+     }
+ }
+ 
+@@ -204,13 +139,7 @@ impl core::ops::BitOr<u16x16> for u16x16 {
+ 
+     #[inline]
+     fn bitor(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                impl_aarch64_call!(vorrq_u16, self, rhs)
+-            } else {
+-                impl_u16x16_op!(self, bitor, rhs)
+-            }
+-        }
++        impl_u16x16_op!(self, bitor, rhs)
+     }
+ }
+ 
+diff --git a/src/wide/u32x4_t.rs b/src/wide/u32x4_t.rs
+index 826649f55c76a4de03c41d0135d9e591679bd216..b01070380868845ddc19aacc346c4d738bbe6009 100644
+--- a/src/wide/u32x4_t.rs
++++ b/src/wide/u32x4_t.rs
+@@ -5,38 +5,9 @@
+ 
+ // Based on https://github.com/Lokathor/wide (Zlib)
+ 
+-cfg_if::cfg_if! {
+-    if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-        #[cfg(target_arch = "x86")]
+-        use core::arch::x86::*;
+-        #[cfg(target_arch = "x86_64")]
+-        use core::arch::x86_64::*;
+-
+-        // unused when AVX is available
+-        #[cfg(not(all(feature = "simd", target_feature = "avx2")))]
+-        use bytemuck::cast;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct u32x4(__m128i);
+-    } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-        use core::arch::wasm32::*;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct u32x4(v128);
+-    } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-        use core::arch::aarch64::*;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct u32x4(uint32x4_t);
+-    } else {
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(16))]
+-        pub struct u32x4([u32; 4]);
+-    }
+-}
++#[derive(Clone, Copy, Debug)]
++#[repr(C, align(16))]
++pub struct u32x4([u32; 4]);
+ 
+ unsafe impl bytemuck::Zeroable for u32x4 {}
+ unsafe impl bytemuck::Pod for u32x4 {}
+@@ -53,70 +24,35 @@ impl u32x4 {
+     }
+ 
+     // unused when AVX is available
+-    #[cfg(not(all(feature = "simd", target_feature = "avx2")))]
+     pub fn cmp_eq(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_cmpeq_epi32(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(u32x4_eq(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vceqq_u32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    if self.0[0] == rhs.0[0] { u32::MAX } else { 0 },
+-                    if self.0[1] == rhs.0[1] { u32::MAX } else { 0 },
+-                    if self.0[2] == rhs.0[2] { u32::MAX } else { 0 },
+-                    if self.0[3] == rhs.0[3] { u32::MAX } else { 0 },
+-                ])
+-            }
+-        }
++        Self([
++            if self.0[0] == rhs.0[0] { u32::MAX } else { 0 },
++            if self.0[1] == rhs.0[1] { u32::MAX } else { 0 },
++            if self.0[2] == rhs.0[2] { u32::MAX } else { 0 },
++            if self.0[3] == rhs.0[3] { u32::MAX } else { 0 },
++        ])
+     }
+ 
+     // unused when AVX is available
+-    #[cfg(not(all(feature = "simd", target_feature = "avx2")))]
+     pub fn shl<const RHS: i32>(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                let shift = cast([RHS as u64, 0]);
+-                Self(unsafe { _mm_sll_epi32(self.0, shift) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(u32x4_shl(self.0, RHS as _))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vshlq_n_u32::<RHS>(self.0) })
+-            } else {
+-                let u = RHS as u64;
+-                Self([
+-                    self.0[0] << u,
+-                    self.0[1] << u,
+-                    self.0[2] << u,
+-                    self.0[3] << u,
+-                ])
+-            }
+-        }
++        let u = RHS as u64;
++        Self([
++            self.0[0] << u,
++            self.0[1] << u,
++            self.0[2] << u,
++            self.0[3] << u,
++        ])
+     }
+ 
+     // unused when AVX is available
+-    #[cfg(not(all(feature = "simd", target_feature = "avx2")))]
+     pub fn shr<const RHS: i32>(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                let shift: __m128i = cast([RHS as u64, 0]);
+-                Self(unsafe { _mm_srl_epi32(self.0, shift) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(u32x4_shr(self.0, RHS as _))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vshrq_n_u32::<RHS>(self.0) })
+-            } else {
+-                let u = RHS as u64;
+-                Self([
+-                    self.0[0] >> u,
+-                    self.0[1] >> u,
+-                    self.0[2] >> u,
+-                    self.0[3] >> u,
+-                ])
+-            }
+-        }
++        let u = RHS as u64;
++        Self([
++            self.0[0] >> u,
++            self.0[1] >> u,
++            self.0[2] >> u,
++            self.0[3] >> u,
++        ])
+     }
+ }
+ 
+@@ -124,23 +60,12 @@ impl core::ops::Not for u32x4 {
+     type Output = Self;
+ 
+     fn not(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                let all_bits = unsafe { _mm_set1_epi32(-1) };
+-                Self(unsafe { _mm_xor_si128(self.0, all_bits) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_not(self.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vmvnq_u32(self.0) })
+-            } else {
+-                Self([
+-                    !self.0[0],
+-                    !self.0[1],
+-                    !self.0[2],
+-                    !self.0[3],
+-                ])
+-            }
+-        }
++        Self([
++            !self.0[0],
++            !self.0[1],
++            !self.0[2],
++            !self.0[3],
++        ])
+     }
+ }
+ 
+@@ -148,22 +73,12 @@ impl core::ops::Add for u32x4 {
+     type Output = Self;
+ 
+     fn add(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_add_epi32(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(u32x4_add(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vaddq_u32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0].wrapping_add(rhs.0[0]),
+-                    self.0[1].wrapping_add(rhs.0[1]),
+-                    self.0[2].wrapping_add(rhs.0[2]),
+-                    self.0[3].wrapping_add(rhs.0[3]),
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0].wrapping_add(rhs.0[0]),
++            self.0[1].wrapping_add(rhs.0[1]),
++            self.0[2].wrapping_add(rhs.0[2]),
++            self.0[3].wrapping_add(rhs.0[3]),
++        ])
+     }
+ }
+ 
+@@ -171,21 +86,11 @@ impl core::ops::BitAnd for u32x4 {
+     type Output = Self;
+ 
+     fn bitand(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "sse2"))] {
+-                Self(unsafe { _mm_and_si128(self.0, rhs.0) })
+-            } else if #[cfg(all(feature = "simd", target_feature = "simd128"))] {
+-                Self(v128_and(self.0, rhs.0))
+-            } else if #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))] {
+-                Self(unsafe { vandq_u32(self.0, rhs.0) })
+-            } else {
+-                Self([
+-                    self.0[0] & rhs.0[0],
+-                    self.0[1] & rhs.0[1],
+-                    self.0[2] & rhs.0[2],
+-                    self.0[3] & rhs.0[3],
+-                ])
+-            }
+-        }
++        Self([
++            self.0[0] & rhs.0[0],
++            self.0[1] & rhs.0[1],
++            self.0[2] & rhs.0[2],
++            self.0[3] & rhs.0[3],
++        ])
+     }
+ }
+diff --git a/src/wide/u32x8_t.rs b/src/wide/u32x8_t.rs
+index b3791b583c8be37f03d550db43a4f8d4f1d5db51..1e0a219632bf2389888a51ee8dd5126999295f86 100644
+--- a/src/wide/u32x8_t.rs
++++ b/src/wide/u32x8_t.rs
+@@ -7,26 +7,11 @@
+ 
+ use super::{f32x8, i32x8};
+ 
+-cfg_if::cfg_if! {
+-    if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-        #[cfg(target_arch = "x86")]
+-        use core::arch::x86::*;
+-        #[cfg(target_arch = "x86_64")]
+-        use core::arch::x86_64::*;
+-
+-        use bytemuck::cast;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(32))]
+-        pub struct u32x8(__m256i);
+-    } else {
+-        use super::u32x4;
+-
+-        #[derive(Clone, Copy, Debug)]
+-        #[repr(C, align(32))]
+-        pub struct u32x8(u32x4, u32x4);
+-    }
+-}
++use super::u32x4;
++
++#[derive(Clone, Copy, Debug)]
++#[repr(C, align(32))]
++pub struct u32x8(u32x4, u32x4);
+ 
+ unsafe impl bytemuck::Zeroable for u32x8 {}
+ unsafe impl bytemuck::Pod for u32x8 {}
+@@ -51,35 +36,15 @@ impl u32x8 {
+     }
+ 
+     pub fn cmp_eq(self, rhs: Self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_cmpeq_epi32(self.0, rhs.0) })
+-            } else {
+-                Self(self.0.cmp_eq(rhs.0), self.1.cmp_eq(rhs.1))
+-            }
+-        }
++        Self(self.0.cmp_eq(rhs.0), self.1.cmp_eq(rhs.1))
+     }
+ 
+     pub fn shl<const RHS: i32>(self) -> Self {
+-        cfg_if::cfg_if! {
+-           if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                let shift: __m128i = cast([RHS as u64, 0]);
+-                Self(unsafe { _mm256_sll_epi32(self.0, shift) })
+-            } else {
+-                Self(self.0.shl::<RHS>(), self.1.shl::<RHS>())
+-            }
+-        }
++        Self(self.0.shl::<RHS>(), self.1.shl::<RHS>())
+     }
+ 
+     pub fn shr<const RHS: i32>(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                let shift: __m128i = cast([RHS as u64, 0]);
+-                Self(unsafe { _mm256_srl_epi32(self.0, shift) })
+-            } else {
+-                Self(self.0.shr::<RHS>(), self.1.shr::<RHS>())
+-            }
+-        }
++        Self(self.0.shr::<RHS>(), self.1.shr::<RHS>())
+     }
+ }
+ 
+@@ -87,14 +52,7 @@ impl core::ops::Not for u32x8 {
+     type Output = Self;
+ 
+     fn not(self) -> Self {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                let all_bits = unsafe { _mm256_set1_epi16(-1) };
+-                Self(unsafe { _mm256_xor_si256(self.0, all_bits) })
+-            } else {
+-                Self(!self.0, !self.1)
+-            }
+-        }
++        Self(!self.0, !self.1)
+     }
+ }
+ 
+@@ -102,13 +60,7 @@ impl core::ops::Add for u32x8 {
+     type Output = Self;
+ 
+     fn add(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_add_epi32(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 + rhs.0, self.1 + rhs.1)
+-            }
+-        }
++        Self(self.0 + rhs.0, self.1 + rhs.1)
+     }
+ }
+ 
+@@ -116,12 +68,6 @@ impl core::ops::BitAnd for u32x8 {
+     type Output = Self;
+ 
+     fn bitand(self, rhs: Self) -> Self::Output {
+-        cfg_if::cfg_if! {
+-            if #[cfg(all(feature = "simd", target_feature = "avx2"))] {
+-                Self(unsafe { _mm256_and_si256(self.0, rhs.0) })
+-            } else {
+-                Self(self.0 & rhs.0, self.1 & rhs.1)
+-            }
+-        }
++        Self(self.0 & rhs.0, self.1 & rhs.1)
+     }
+ }

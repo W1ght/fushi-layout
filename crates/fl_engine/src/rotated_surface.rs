@@ -78,7 +78,7 @@ impl Sequence {
         for op in &self.0 {
             match op {
                 Step::Rotate(v) => {
-                    let (s, c) = v.sin_cos();
+                    let (s, c) = libm::sincos(*v);
                     (m.a, m.b, m.c, m.d) = (
                         m.a * c + m.c * s,
                         m.b * c + m.d * s,

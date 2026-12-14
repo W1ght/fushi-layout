@@ -3,12 +3,37 @@
 本目录是 crates.io 上 `rquickjs-sys 0.11.0` 的内置副本，经仓库根 `Cargo.toml` 的 `[patch.crates-io]` 替换上游包。
 
 - 来源：`rquickjs-sys-0.11.0.crate`（sha256 `27344601ef27460e82d6a4e1ecb9e7e99f518122095f3c51296da8e9be2b9d83`，即原 `Cargo.lock` 记录的 checksum），对应上游仓库 <https://github.com/DelSkayn/rquickjs> commit `c99675e50201d74554d0f667094f800e1287001b` 的 `sys/` 目录；内置的 QuickJS-ng 为 0.11.0。
-- 与发布包的差异：删去 QuickJS-ng 的网站文档 `quickjs/docs/`（不参与构建）；删去 cargo 解包标记 `.cargo-ok`；补上 rquickjs 仓库的 `LICENSE`（MIT，Mees Delzenne，发布包里没有）；Windows 目标的预生成绑定入库时换行按仓库 `.gitattributes` 归一为 LF（内容不变）；以及下面列出的源码补丁。
+- 与发布包的差异：删去 QuickJS-ng 的网站文档 `quickjs/docs/`（不参与构建）；删去 cargo 解包标记 `.cargo-ok`；补上 rquickjs 仓库的 `LICENSE`（MIT，Mees Delzenne，发布包里没有）；Windows 目标的预生成绑定入库时换行按仓库 `.gitattributes` 归一为 LF（内容不变）；新增 `aarch64-linux-android`、`x86_64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`、`i686-pc-windows-msvc` 五个目标的预生成绑定（见「B1」）；以及下面列出的源码补丁。
 - 许可证：rquickjs-sys 为 MIT（`LICENSE`）；QuickJS-ng 为 MIT（`quickjs/LICENSE`，版权归 Fabrice Bellard、Charlie Gordon、Ben Noordhuis、Saúl Ibarra Corretgé 等，各源文件头部的版权声明原样保留）。
-- 构建：与上游相同，用 `cc` 编译 C 源码、使用 `src/bindings/` 下的预生成绑定，不需要 bindgen / libclang。补丁不改 `quickjs.h`、不改任何结构体布局，预生成绑定继续有效。
-- 补丁里的 C 注释用英文，并以 `fushi-layout patch (PATCHES.md Pn)` 开头，便于 `grep` 定位和整理成上游（quickjs-ng）补丁。
+- 补丁新增代码的许可（各文件头原样保留出处声明，汇总见仓库根 `THIRD_PARTY_NOTICES`）：
+  - `src/det_math.rs`：`fl_det_acosh` / `asinh` / `atanh` / `cosh` / `sinh` 移植自 V8 `src/base/ieee754.cc`，为 V8 的 BSD-3-Clause（Copyright 2014 / 2016 the V8 project authors）加 Sun fdlibm 声明（Copyright (C) 1993 Sun Microsystems）；其余为补丁原创，随本 crate 用 MIT。
+  - `src/glibc_tanh.rs`：fdlibm `s_tanh.c` / `s_expm1.c`（glibc 2.43 的 `sysdeps/ieee754/dbl-64/` 版本，含 Naohiko Shimizu 1997 年的修改），Sun fdlibm 许可（glibc `LICENSES` 把这些文件列在 Sun 声明下，不是 LGPL）。
+  - `quickjs/quickjs.c` 的 `js_math_hypot()`：移植自 V8 `src/builtins/math.tq` 的 `MathHypot`，V8 的 BSD-3-Clause（Copyright 2019 the V8 project authors）。
+  - 依赖 `pxfm`（BSD-3-Clause 或 Apache-2.0，见 `third_party/pxfm`）与 `libm`（MIT / Apache-2.0，上游 musl 部分为 MIT）。
+- 构建：与上游相同，用 `cc` 编译 C 源码、使用 `src/bindings/` 下的预生成绑定，不需要 bindgen / libclang。补丁不改 `quickjs.h`、不改任何结构体布局，预生成绑定继续有效。P9 另加了编译选项（禁止浮点收缩、32 位 x86 用 SSE2）。
+- 补丁里的 C 注释用英文，并以 `fushi-layout patch (PATCHES.md Pn)` 开头，便于 `grep` 定位和整理成上游（quickjs-ng）补丁。C 源码保持 ASCII 注释还有一个原因：MSVC 在中文系统代码页（936）下按 GBK 读无 BOM 的源文件（警告 C4819），非 ASCII 注释有被误解码的风险。`build.rs` 与 `src/*.rs` 的补丁注释用中文。
 
-升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
+升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8，`math_functions_use_deterministic_libm` 覆盖 P10，`json_parse_numbers_are_platform_independent` 覆盖 P11，`nan_payload_survives_float64array_roundtrip`（在 `--target i686-pc-windows-msvc` 下跑才有区分力）覆盖 P12；P9 与 B1 没有运行时可观察的单独用例，靠 `--target i686-pc-windows-msvc` 跑同一套测试与跨平台确定性检查覆盖；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
+
+## 与原包差异的校验
+
+全部差异登记在 `third_party/patches/rquickjs-sys.patch`（`git diff --no-index` 生成），`third_party/vendor.json` 记录原包 SHA-256 与整目录删去的 `quickjs/docs/`；`node third_party/check_vendor.mjs`（CI 的 `rust` job）校验「原包（文本换行归一为 LF）+ 补丁 = 内置副本」、补丁里每个文件都在本文点名，并检查参与构建的 C / Rust 源码里没有平台 libm 超越函数与 `strtod` / `atof` / `setlocale` 等受 locale 影响的调用（`#if 0` 块与注释除外）。改了内置源码后用 `node third_party/check_vendor.mjs --write rquickjs-sys` 重新生成补丁。补丁涉及的文件：
+
+| 文件 | 补丁 |
+|---|---|
+| `Cargo.toml` | P10（`pxfm`、`libm` 依赖） |
+| `LICENSE` | 新增（rquickjs 仓库的 MIT 许可证） |
+| `build.rs` | P0、P9 |
+| `quickjs/cutils.c`、`quickjs/cutils.h` | P7、P8 |
+| `quickjs/libregexp.c`、`quickjs/libregexp.h` | P7、P8 |
+| `quickjs/quickjs.c` | P1–P12 |
+| `quickjs/quickjs.h` | P12 |
+| `src/bindings/aarch64-linux-android.rs`、`src/bindings/x86_64-linux-android.rs`、`src/bindings/i686-linux-android.rs`、`src/bindings/armv7-linux-androideabi.rs` | B1（新增） |
+| `src/bindings/i686-pc-windows-msvc.rs`、`src/bindings/i686-unknown-linux-gnu.rs` | B1（新增 / P12 重新生成） |
+| `src/bindings/aarch64-apple-darwin.rs`、`src/bindings/aarch64-pc-windows-msvc.rs`、`src/bindings/aarch64-unknown-linux-gnu.rs`、`src/bindings/aarch64-unknown-linux-musl.rs`、`src/bindings/loongarch64-unknown-linux-gnu.rs`、`src/bindings/loongarch64-unknown-linux-musl.rs`、`src/bindings/x86_64-apple-darwin.rs`、`src/bindings/x86_64-pc-windows-gnu.rs`、`src/bindings/x86_64-pc-windows-msvc.rs`、`src/bindings/x86_64-unknown-linux-gnu.rs`、`src/bindings/x86_64-unknown-linux-musl.rs` | P12（新增常量 `JS_NAN_BOXING = 0`） |
+| `src/bindings/wasm32-wasip1.rs`、`src/bindings/wasm32-wasip2.rs`、`src/inlines/ptr_32_nan_boxing.rs` | P12（删除） |
+| `src/det_math.rs`、`src/glibc_tanh.rs` | P10 |
+| `src/lib.rs` | P10、P12 |
 
 ## P0 `build.rs`：源文件变化时重新构建
 
@@ -250,6 +275,135 @@
 **修复后实测**：本机 release（64 MiB 堆、墙钟 1.5 s 的 `for (;;)` 循环、每项 3 次，执行步预算不限）全部由引擎内中断返回，墙钟到期后的超时量：`errT64`（64 层大函数里循环抛错）27～45 ms、1e5 层原型链 `o.zz` / `in` / `instanceof` ≤ 9 ms（drop 后释放整条链 31～47 ms 才退出）、`eval` 顶层长循环 ≤ 5.5 ms、`Reflect.construct(Array, …)` ≤ 4.6 ms、`new RegExp('[\\p{L}]'×2e4, 'iu')` ≤ 3 ms、函数内长循环 / async / 生成器两种 ≤ 2 ms、`Reflect.construct(Boolean, …)` / `new Boolean(...a)` / 字符类 2 万字符 / `Uint8Array(4e7).sort()` ≤ 0.7 ms（`Float64Array(4e6).sort()` 一次 0.2 ms）；其余 drop 后 ≤ 3.4 ms 退出。复审端到端（墙钟 1 s、默认配置）`cases.txt` / `ctor.txt` / `more.txt` / `proto.txt` 39 项（不含复审自身 setup 报错的 `protoChain` / `protoIn`）全部由墙钟在引擎内中断（1000～1075 ms，修复前 16 项宿主丢弃，其中 3 项 drop 后 8 s 仍在跑），`taSortU8` 不再先耗尽预算；`protoSet1e5` / `protoLit1e5` 的建链脚本本身是平方级，现在在 setup 阶段就被墙钟中断（P6 超过 20 s 宿主丢弃）。复审的 `once.txt`（默认预算、20 s 墙钟）7 项结果与耗时和 P6 相同（`i16small4000` 31.5 ms、`u8small1e5` 259 ms，P7 分别 170 / 38 ms 耗尽预算）。
 
 **开销**（release，相对 P7，交错 7 轮取中位数）：`f(i++, 1)`、方法调用、`fib(25)`、`for` / `while` 1e6 次空循环、DOM 建节点 + `querySelectorAll`、`getElementById` + 类选择器、`map` / `filter`、全局正则 `match`、64 元素 `Int32Array` 排序、8 层原型链取属性、`instanceof`、短正则编译、抛错取 `stack`、生成器 `next()` 前后差在 −5%～+2.9%，属于噪声；`Int16Array(64)` 排序快 98%（P7 的 65536 个桶）、`Uint8Array(16)` 快 15%。单看间隔（P7 上只把间隔改成 1000 / 100，交错 9 轮）：同一组普通代码 −3.1%～+4.6% / −2.4%～+2.6%，同样在噪声内。
+
+## P9 `build.rs`、`quickjs/quickjs.c`：C 源码禁止浮点收缩（FMA 合成），32 位 x86 不用 x87
+
+**问题**：
+
+1. 浮点收缩：GCC 默认 `-ffp-contract=fast`、Clang 默认 `-ffp-contract=on`，在有 FMA 指令的目标（aarch64：macOS、Android、Windows on ARM）上会把同一表达式里的 `a * b + c` 合成一条 FMA，只舍入一次；x86-64 基线没有 FMA，按两次舍入计算。同一份 QuickJS 源码因此在不同平台上得到不同的末位结果，词典脚本算出的尺寸会让排版跨平台不一致。MSVC 的 `/fp:precise` 在 VS 2022 之前默认也允许收缩（`fp_contract(on)`）；clang-cl 的 `/fp:precise` 映射为 `-ffp-model=precise`，即 `-ffp-contract=on`。
+2. x87：cc（1.14）给 `i686-*-linux-*` 的 GCC / Clang 只传 `-m32 -march=i686`，不含 SSE2；`-m32` 下 GCC 默认 `-mfpmath=387`，Clang 在没有 SSE2 时也只能用 x87。x87 寄存器里的中间结果是 80 位扩展精度（指数范围也更宽），赋值时再舍入到 double，会出现双重舍入，次正规数附近尤其明显；`i686-unknown-linux-gnu` 因此可能与 64 位构建结果不同。上游只在 `js_math_pow`、整数除法 / 取模几处用 `JS_X87_FPCW_SAVE_AND_ADJUST` 把精度控制字临时设为 53 位（只管尾数，不管指数范围），覆盖不了解释器里的普通四则运算。
+
+**修改**：
+
+- `build.rs`：编译器取向改由 `builder.get_compiler()` 判断（msvc 目标也可以用 GNU 风格的 `CC=clang`，反之亦然），调用放在所有 `env::set_var`（`CFLAGS`、WASI 的 `CC` / `AR`）之后——cc 1.14 在第一次读环境变量时给整个 `Build` 拍一次环境快照（`build_env.rs` 的 `BuildEnv::inherited`，`OnceLock`），提前调用会让之后设置的 `CFLAGS` 失效。
+  - 类 MSVC（cl.exe、clang-cl）：`/fp:precise`，并用 `/FI` 强制包含 `OUT_DIR` 下生成的 `fl_fp_contract_off.h`（cl.exe 走 `#pragma fp_contract(off)`，clang 走 `#pragma STDC FP_CONTRACT OFF`），对每个翻译单元其后的所有函数生效，不改 C 源码。clang-cl 另加 `/clang:-ffp-contract=off`。x86 目标对 cl.exe 显式传 `/arch:SSE2`（cc 只给 clang-cl 传了 `-arch:SSE2`）。
+  - 其余（GCC / Clang）：`-ffp-contract=off`；`target_arch == "x86"` 时加 `-msse2 -mfpmath=sse`（Rust 的 i686 目标本身就假定 SSE2，对 C 代码不构成新的硬件要求）。
+- `quickjs.c`（include 之后）：编译期断言——MSVC x86 要求 `_M_IX86_FP >= 2`，GCC / Clang 的 `__i386__` 要求 `__SSE2_MATH__`。外部 `CFLAGS` 把 `/arch:IA32` 或 `-mfpmath=387` 带进来时直接编译失败，而不是悄悄产出不一致的结果。
+
+**为什么 MSVC 不用 `/fp:strict`**：MSVC 文档（`/fp` 页）写明 `/fp:strict` 不生成收缩，但它同时打开 `fenv_access`（与 `/fp:except`），浮点常量折叠被禁止；UCRT 的 `INFINITY` / `NAN` 是浮点溢出表达式，`quickjs.c` 里 `Number.POSITIVE_INFINITY` 等静态属性表因此报 `C2099: 初始值设定项不是常量`（本机 MSVC 14.44 实测）。命令行上也没有「关闭收缩」的开关（VS 2022 新增的 `/fp:contract` 只能打开），所以用 pragma。
+
+**依据与最低版本**：
+
+- MSVC：`/fp:precise` 自 VS 2005 起可用；`#pragma fp_contract` 在 VS 2015（msvc-140）的文档里已有；VS 2022 起 `/fp:precise` 本身就默认 `fp_contract(off)`，更早版本靠这条 pragma。x86 的 `/arch:SSE2` 自 VS 2012 起是默认值（当前文档：未指定 `/arch` 时默认 SSE2），`/arch` 选项本身更早就有。本机验证（MSVC 14.44，`/O2 /arch:AVX2 /fp:precise /fp:contract` 打开收缩，编译 `return a * b + c;`）：不加强制包含生成 `vfmadd213sd`，加 `/FI fl_fp_contract_off.h` 后为 `vmulsd` + `vaddsd`。
+- clang-cl：`/clang:` 透传选项自 clang 9 起可用。本机 clang-cl 22.1.6 验证：`/O2 /arch:AVX2 /fp:precise` 生成 FMA；加强制包含头或 `/clang:-ffp-contract=off` 任一项后都不再生成（后者会报 `-Woverriding-option` 警告，无害）。
+- GCC / Clang：`-ffp-contract=off` 在 GCC ≥ 4.6、Clang ≥ 3.x 可用；`-msse2 -mfpmath=sse` 两者都支持。本机 clang 22 验证 `--target=i686-unknown-linux-gnu -m32 -march=i686` 不定义 `__SSE2_MATH__`（即用 x87），加 `-msse2 -mfpmath=sse` 后定义；NDK r28 的 `i686-linux-android` 默认就有 SSE2。`CC_ENABLE_DEBUG_OUTPUT=1` 核对的实际命令行：`i686-pc-windows-msvc` 为 `cl.exe … /fp:precise /FI…\fl_fp_contract_off.h /arch:SSE2 …`，NDK `aarch64-linux-android` 为 `clang --target=aarch64-linux-android21 … -ffp-contract=off …`，NDK `i686-linux-android` 为 `… -m32 … -ffp-contract=off -msse2 -mfpmath=sse …`。
+
+## P10 `quickjs/quickjs.c`、`src/det_math.rs`、`src/glibc_tanh.rs`、`src/lib.rs`、`Cargo.toml`：超越函数不走平台 C 库，与参考端 V8 按位相同
+
+**问题**：`Math.sin` / `Math.pow` / `**` 等直接调用平台 C 库（glibc / MSVC CRT / Apple libm / bionic），各家的末位结果不同（例如 jQuery 的 `swing` 缓动用 `Math.cos`），同一词典脚本在不同平台上写出的内联样式会差一个 ulp，进而改变排版。只做到「各平台一致」还不够：参考答案由 Chrome 生成，脚本算出的数值也要与 Chrome 的 V8 相同，否则 L1 与参考答案不一致（`conformance/corpus/dict/mdx/script-math-sizes.html` 曾因 musl 系 `libm` crate 的 `atan2` / `pow` 与 V8 差一个 ulp 而 L1 失败）。
+
+**参考端的实现**（CI 锁定的 Chrome 158.0.8127.88，V8 `b601a2347f005e8bfadd32f285df97ffba5cf1bd`，`src/base/ieee754.cc`、`src/numbers/ieee754.cc`、`src/builtins/math.tq`）：
+
+- `acos` `asin` `atan` `atan2` `cos` `exp` `expm1` `log` `log1p` `log2` `log10` `cbrt` `sin` `tan` `pow` 调 LLVM libc，结果正确舍入；
+- `acosh` `asinh` `atanh` `cosh` `sinh` 是 V8 自带的 fdlibm 移植，内部调用上面那些正确舍入的 `log` / `log1p` / `exp` / `expm1`；
+- `tanh` 在这一版是 `std::tanh`，即生成参考答案的机器上动态链接的 glibc `tanh`（V8 随后在 `71a27db3fb` 改为 LLVM libc；CI 锁定的 Chrome 158 还没有这一改动）；
+- `Math.pow` / `**` 先按 ECMAScript 处理 NaN 指数与 `(±1) ** ±Infinity`，再把 `x ** 2` 算成 `x * x`、`x ** 0.5` 算成 `sqrt(x + 0)`（`-Infinity` 得 `Infinity`），其余调 LLVM libc；
+- `Math.hypot` 是 Torque 内建：三个及以下参数除以最大值后平方求和（三个参数时带一次补偿），更多参数用 Kahan 求和，最后 `sqrt(sum) * max`。
+
+**修改**：
+
+- `quickjs.c`：在 `js_math_pow()` 前声明 `fl_det_*` 外部函数；`js_math_acos` … `js_math_cbrt` 共 19 个单参数包装、`js_math_atan2()`、`js_math_pow()`（`Math.pow` 与 `**` 运算符共用）改调对应的 `fl_det_*`；`js_math_hypot()` 改为上面 V8 `MathHypot` 的算法（只用四则运算与 `sqrt`，参数按顺序转换，多于三个参数时临时分配数组）。`sqrt`、`floor`、`ceil`、`trunc`、`fabs`、`fround`、`round` 由 IEEE 754 规定为精确结果，保持不变。
+- `src/det_math.rs`（`src/lib.rs` 里 `mod det_math;`）：用 `#[no_mangle] extern "C"` 导出 21 个函数。V8 走 LLVM libc 的 15 个转发内置的 `pxfm` crate（`third_party/pxfm`，CORE-MATH 一系的正确舍入实现，架构分支已折叠为同一条路径、FMA 用 `libm::fma`，见该目录 PATCHES.md）；`acosh` `asinh` `atanh` `cosh` `sinh` 逐行移植 V8 的 fdlibm 代码；`fl_det_pow` 带上 V8 的 JS 层捷径，以及 C 语义的 `pow(x, ±0) = 1`（pxfm 对 NaN 底数返回 NaN）。
+- `Cargo.toml`：增加依赖 `pxfm = "0.1.30"`（由仓库根 `[patch.crates-io]` 指向内置副本）与 `libm = "0.2.16"`（只用 `sqrt` / `fabs` 这类精确运算）。`Cargo.toml.orig` 是发布包原样，不改。
+
+- `src/glibc_tanh.rs`（`src/lib.rs` 里 `mod glibc_tanh;`）：`Math.tanh`，即 fdlibm `s_tanh.c` / `s_expm1.c`（glibc 2.43 版本，Sun 许可），FMA 合成位置对照参考机器二进制确定，见下。
+
+**`Math.tanh` 与参考机器的 glibc**：
+
+- 证据链：
+  1. V8 `b601a234…` 的 `src/base/ieee754.cc` 里 `double tanh(double x) { return std::tanh(x); }`；
+  2. CfT 158.0.8127.88 的 `chrome-linux64/chrome` 的 `.dynsym` 里 `tanh` 是未定义的全局符号，`DT_NEEDED` 含 `libm.so.6`（版本 `GLIBC_2.2.5`）：没有静态链接 LLVM libc 或其他实现，运行时用宿主的 glibc；
+  3. 参考答案在 CI 的 `ubuntu-latest` 上生成：Ubuntu 26.04.1，`libc6` `2.43-2ubuntu2.7`，AMD EPYC 9V74（有 FMA / AVX2）；
+  4. 在同一种 runner 上实测（fork 调试分支 `debug/tanh-probe`）：Chrome 158 对 28021 个输入算出的 `Math.tanh` 与同机 C 程序调用 glibc `tanh` 的结果全部逐位相同，其中 5064 个与正确舍入结果（mpmath 400 位求值后舍入）不同——所以 Chrome 158 的 `tanh` 不是正确舍入的，必须照 glibc 算。
+- 算法就是 fdlibm `s_tanh.c` / `s_expm1.c`（glibc 2.43 的 `sysdeps/ieee754/dbl-64/` 版本，与 2.39 相同，只差 `SECTION` 宏）。差别只在编译：参考机器 `libm.so.6` 导出的 `tanh`（`0x6fa40`，318 字节）与 `expm1`（`0x6c240`，954 字节）是普通函数（`STT_FUNC`，不是 ifunc），代码本身用 VEX / FMA 指令，即这份 glibc 以带 FMA 的指令集为基线编译，GCC 把 `s_expm1.c` 的部分 `a * b + c` 合成了 FMA；`s_tanh.c` 没有被合成的运算（`tanh` 直接 `call` 导出的 `expm1`）。合成位置对照这份二进制的反汇编确定（runner 上 `objdump -d`，CI 的 reference job 每次都打印），关键片段：
+
+  ```text
+  # k = (int)(invln2 * x + ±0.5)：乘、加分开，没有合成，截断取整
+  6c275 vmulsd    xmm2, xmm0, [invln2]
+  6c289 vaddsd    xmm1, xmm1, xmm2          # xmm1 = ±0.5
+  6c291 vcvttsd2si eax, xmm1
+  6c299 vcvtsi2sd xmm1, xmm1, eax
+  6c29d vfnmadd231sd xmm7, xmm1, [ln2_hi]   # hi = x - t*ln2_hi（合成）
+  6c2a6 vmulsd    xmm1, xmm1, [ln2_lo]      # lo = t*ln2_lo
+  # 负数分支 6c540 同样是 vmulsd 后跳到 6c289 的 vaddsd（-0.5）
+  # 有理式 r1 = 1 + hxs*(Q1 + hxs*(Q2 + ...))：按 hxs、hxs^2、hxs^4 重排后全部合成
+  6c2f8 vfmadd213sd xmm10, xmm3, [Q2]       # Q2 + hxs*Q3
+  6c301 vfmadd213sd xmm8, xmm3, [Q4]        # Q4 + hxs*Q5
+  6c312 vfmadd132sd xmm9, xmm2, [Q1]        # 1 + hxs*Q1
+  6c31f vfmadd132sd xmm6, xmm9, xmm10       # + h2*(...)
+  6c324 vfmadd132sd xmm1, xmm6, xmm8        # + h4*(...)
+  6c329 vfnmadd213sd xmm4, xmm1, [3.0]      # t = 3 - r1*hfx
+  6c336 vfnmadd213sd xmm4, xmm0, [6.0]      # 6 - x*t
+  6c353 vfmsub132sd xmm1, xmm7, xmm0        # e = x*(e-c) - c
+  6c3f0 vfmsub132sd xmm1, xmm3, xmm0        # k == 0：x*e - hxs
+  6c574 vfmadd213sd xmm0, xmm5, [-0.5]      # k == -1：0.5*(x-e) - 0.5
+  6c5d4 vfmadd132sd xmm0, xmm2, [2.0]       # k == 1：1 + 2*(x-e)
+  ```
+
+- `src/glibc_tanh.rs` 按源码顺序写 fdlibm 的运算，上面合成的位置写成 `libm::fma`（精确舍入，与硬件 FMA 结果相同、与平台无关），其余是普通 IEEE 754 运算，取整用截断，高低字操作照搬 `GET_HIGH_WORD` / `SET_HIGH_WORD`。只在 `tanh` 里调用这份 `expm1`；`Math.expm1` 本身在 V8 里走 LLVM libc，仍用 pxfm。
+- 验证：移植结果与 Chrome 158 在上面 28021 个输入上逐位相同；词典语料 `conformance/corpus/dict/mdx/script-math-tanh.html` 用 `tanh(0.7)`、`tanh(1.29)`、`tanh(-0.51)`、`tanh(2.23)`（glibc 与正确舍入分别差 1、1、2、1 ulp）的末位决定条宽，由 CI 的 L1 对照与跨平台确定性比较覆盖。
+- 持续比对（runner 的 glibc 变化哨兵）：CI 的 reference job 在参考机器上打印 `libc6` 版本、`libm.so.6` 的 SHA-256 与 `tanh` / `expm1` 的反汇编，再编译 `crates/fl_script/tests/tanh_glibc/tanh_ref.c`（调用系统 glibc `tanh`），对约 4.9 万个输入（固定种子的伪随机，加上 expm1 归约 `k = (int)(invln2 * a ± 0.5)` 每个取整边界两侧各 24 ulp、各分支阈值两侧与特殊值）输出位模式，由 `fl_script` 的 `tanh_matches_reference_glibc` 与 QuickJS 的 `Math.tanh` 逐个比较，不一致或比较个数不足即判红。
+- 升级 Chrome 时：新版 V8 的 `tanh` 走 LLVM libc（正确舍入），届时改回 pxfm 的 `f_tanh`；若参考 runner 的发行版或 glibc 版本变了，按上面的方法重新核对。
+
+回归测试 `fl_script` 的 `math_functions_use_deterministic_libm` 用 mpmath 高精度离线算出的期望位模式逐个核对（正确舍入函数取最近偶数舍入的真值，fdlibm 移植的五个函数按 V8 的算法逐步计算，`tanh` 取上面在参考机器上实测的 Chrome 输出），并覆盖 ECMAScript 与 C 语义不同的边界。
+
+## P11 `quickjs/quickjs.c`：`JSON.parse` 的数字不走 C 库 `strtod`
+
+**问题**：`json_parse_number()` 校验完 JSON 数字语法后调用 `strtod()` 转换。`strtod` 受 `LC_NUMERIC` 影响：宿主进程只要把区域设置改成小数点不是 `.` 的语言（如 `de_DE`），`JSON.parse('1.5')` 就在 `.` 处截断得 1；各平台 libc 的实现也不同（glibc / UCRT / bionic / Apple libc 对超长尾数的处理、历史版本的舍入缺陷）。同一份词典 JSON 在不同平台、不同宿主里可能得到不同的数。
+
+**修改**：改调 QuickJS 自带的 `js_atod(p_start, NULL, 10, 0, &atod_mem)`——与 JS 源码里的数字字面量、`Number()`、`parseFloat` 是同一套转换（`dtoa.c`，纯整数运算，与区域设置和 C 库无关）。`radix` 固定为 10（不认 `0x` 前缀）、`flags` 为 0（不认数字分隔符与 `Infinity`），而 `[p_start, p)` 已按 JSON 语法校验过，所以 `js_atod` 消耗的字符与校验的范围完全相同；JSON 语法的严格性不变（`0x10`、`1_000`、`+1`、`.5`、`1.`、`01`、`Infinity` 仍是 `SyntaxError`）。
+
+**行为变化**：`js_atod` 对十进制最多取 38 位有效数字、其余截断（`dtoa.c` 的 `atod_max_digits_table`），在 ECMAScript `RoundMVResult` 允许的范围内（超过 20 位有效数字时可以把第 20 位之后当作 0）。所以超长尾数恰好落在两个 double 正中间附近时，结果可能与正确舍入的 `strtod` 差一个 ulp：例如 `9007199254740993.000…0001`（小数点后 45 个 0 再接 1）补丁前在 glibc / UCRT 上得 9007199254740994，补丁后得 9007199254740992——与同一串字符作为 JS 字面量或 `Number()` 的结果一致。20 位以内有效数字的输入都是正确舍入，与补丁前相同。
+
+**审计**（`quickjs/*.c`、`src/**`、`build.rs` 里受区域设置或平台 C 库影响的调用，能否被 rquickjs 运行时路径触达）：
+
+| 位置 | 调用 | 结论 |
+|---|---|---|
+| `quickjs.c` `json_parse_number()` | `strtod` | 能触达（`JSON.parse`），本补丁改为 `js_atod` |
+| `qjs.c`、`qjsc.c` | `strtod` | 命令行工具的参数解析，不参与构建（`build.rs` 只编 `libregexp.c`、`libunicode.c`、`cutils.c`、`quickjs.c`、`dtoa.c`） |
+| `quickjs.c` `JS_DumpValue()`、`dump_token()`、`bc_read_trace()`、`JS_DumpMemoryUsage()`；`dtoa.c` 的统计输出 | `printf` / `fprintf` 的 `%g` / `%.14g` / `%0.1f` / `%5.2f` | 调试转储：`__maybe_unused` / `ENABLE_DUMPS` / `#if 0` / `JS_DTOA_DUMP_STATS` 下才编译或调用，写到 stdout / `FILE*`，不进 JS 值；`JS_DumpMemoryUsage` 在 bindgen 里被 blocklist |
+| `dtoa.c` 的 `log2` / `ceil` / `floor` / `lrint` | libm | 全在 `#if 0` 的建表 / 自测函数里，运行时用的是写死的表 |
+| `quickjs.c` 其余数字 ↔ 字符串 | `js_atof` → `js_atod`、`js_dtoa`、`u32toa` / `i64toa` | QuickJS 自带实现，不用 C 库 |
+| `quickjs.c` `fmod`、`lrint`（`Uint8ClampedArray`）、`round`（只在内存统计里）、`cutils.h` 的 `frexp` / `scalbn`（`Float16Array`） | libm | IEEE 754 精确运算（结果唯一，与实现无关）；`lrint` 依赖当前舍入模式，QuickJS 与 fl_script 都不改舍入模式 |
+| 超越函数 | `sin` / `pow` / … | 已由 P10 改走确定性实现（pxfm、V8 fdlibm 移植、fdlibm tanh / expm1） |
+| 时区 / 本地时间 | `localtime_r` / `GetTimeZoneInformation` | 平台相关但与浮点无关；fl_script 的 `dom_shim.js` 把全局 `Date` 包成「虚拟时钟 + 固定 UTC」，脚本看不到宿主时区 |
+| `setlocale` / `localeconv` / `strtold` / `atof` / `snprintf` 格式化浮点 | — | 在参与构建的 C 源码与 `src/**`、`build.rs` 里都没有 |
+
+回归测试 `fl_script` 的 `json_parse_numbers_are_platform_independent` 逐位核对 30 余个边界输入（`0.1 + 0.2` 式相邻 double、舍入到偶数、超过 38 位的尾数、`1e400` / `-1e400`、400 位整数与小数、`-0`、最小次正规数与它一半附近的舍入、`DBL_MIN` 附近、`DBL_MAX` 与溢出阈值），并要求 `JSON.parse`、`Number()` 与数字字面量三者逐位相同。
+
+## P12 `quickjs/quickjs.h`、`quickjs/quickjs.c`、`src/lib.rs`、`src/bindings/`：去掉按平台选择的 JSValue 表示与内存计费
+
+`third_party/check_vendor.mjs` 的平台条件扫描查出两处按平台改变可观察行为的代码：
+
+- **32 位 NaN-boxing**（`quickjs.h`：`#if INTPTR_MAX < INT64_MAX` 时 `JS_NAN_BOXING 1`）：32 位目标把 JSValue 压成 64 位整数，所有存进 JSValue 的 NaN 都被规范化成同一个位模式；64 位目标用结构体表示，保留 NaN 的载荷。于是从 `Float64Array` 读出一个带载荷的 NaN 再写回，i686 / armv7 与 x86_64 / aarch64 写出的字节不同（实测：补丁前 `--target i686-pc-windows-msvc` 下 `nan_payload_survives_float64array_roundtrip` 得到 `0,0,0,0,0,0,248,127`，64 位为 `1,0,0,0,0,0,248,127`）。修改：`JS_NAN_BOXING` 恒为 0，所有指针宽度都用上游 64 位的结构体表示（`{ JSValueUnion u; int64_t tag; }`，C 代码本来就对两种表示都适用）；`src/lib.rs` 统一使用 `inlines/ptr_64.rs`（结构体版的内联辅助函数，不依赖指针宽度），删除 `inlines/ptr_32_nan_boxing.rs`。保留载荷与 64 位构建、也与参考端 V8 在这一用法上的行为一致。
+- **`MALLOC_OVERHEAD`**（`quickjs.c`：Apple 上 0，其余 8）：每次分配都按它计入 `malloc_size`，它决定内存上限何时抛错、自动 GC 何时触发；fl_script 启用了 `WeakRef` / `FinalizationRegistry`，GC 时机可被脚本观察。修改：恒为 8。
+
+绑定随之更新（B1 的生成方法，bindgen 0.72.1、libclang 22.1.6）：
+
+- 32 位：`i686-pc-windows-msvc`、`i686-linux-android`、`armv7-linux-androideabi` 用修改后的头文件重新生成，`JSValue` 从 `u64` 变为结构体（i686 Linux / Android 16 字节、对齐 4；MSVC 与 armv7 对齐 8）。`i686-unknown-linux-gnu.rs` 在 Windows 上无法直接生成（缺 32 位 glibc 头文件），由新的 `i686-linux-android.rs` 把顶层匿名枚举编号整体加 2 得到：同一变换作用于补丁前的 `i686-linux-android.rs`，结果与上游发布包的 `i686-unknown-linux-gnu.rs` 逐字节相同（两者只差 glibc 头文件在 `quickjs.h` 之前多出的两个匿名枚举）。CI 的 linux-i686 一路编译并运行全部 `fl_script` 数学测试与确定性转储，布局断言（`size_of` / `offset_of!`）在编译期核对。
+- 64 位：重新生成 `x86_64-pc-windows-msvc`、`x86_64-linux-android`，与旧文件相比只多出一行 `pub const JS_NAN_BOXING: u32 = 0;`（头文件现在无条件定义这个宏）；其余 64 位目标的文件按同样结果补上这一行。
+- `wasm32-wasip1` / `wasm32-wasip2`：上游文件是 NaN-boxing 版（`JS_NAN_BOXING = 1`），与修改后的头文件不再一致；本仓库不构建 wasm，删除这两个文件，在 wasm 上构建会在 `include!` 处直接报错，而不是带着不一致的布局编译通过。需要时用 wasi-sdk 按 B1 的方法重新生成。
+
+## B1 `src/bindings/`：新增 Android 与 32 位 Windows 的预生成绑定
+
+发布包没有 Android 四个目标（`aarch64-linux-android`、`x86_64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`）与 `i686-pc-windows-msvc` 的绑定（`build.rs` 只打印「probably doesn't ship bindings」警告，随后 `src/lib.rs` 的 `include!` 编译失败）。五个文件都用本 crate 自己的 `update-bindings` 特性生成（`build.rs` 的 `bindgen()` 原样，bindgen 0.72.1——与现有文件头一致，libclang 22.1.6），换行归一为 LF 后入库：
+
+- 生成方法：把本目录复制到仓库外，`Cargo.toml` 里把 bindgen 固定为 `=0.72.1`，设 `LIBCLANG_PATH`，`cargo build --features update-bindings --target <目标>`，构建脚本把 `OUT_DIR/bindings.rs` 写回 `src/bindings/<目标>.rs`。用同样方法重新生成 `x86_64-pc-windows-msvc.rs`，归一换行后与入库文件逐字节相同，证明流程可复现。
+- Android：`BINDGEN_EXTRA_CLANG_ARGS=--sysroot=<NDK r28.2.13676358>/toolchains/llvm/prebuilt/windows-x86_64/sysroot`（路径要用 `/`，反斜杠会被 bindgen 按 shell 规则吃掉）。两个文件彼此逐字节相同。与 `x86_64-unknown-linux-gnu.rs` 相比只有匿名枚举的编号不同（`_bindgen_ty_3` / `_bindgen_ty_4` ↔ `_bindgen_ty_1` / `_bindgen_ty_2`，因为 glibc 头文件在 `quickjs.h` 之前多出两个匿名枚举）；常量值、类型宽度、结构体布局断言完全相同，rquickjs-core 也不引用这些匿名类型名。这与「现有 `aarch64` / `x86_64` / `loongarch64` 的 `-unknown-linux-gnu` / `-musl` 六个文件逐字节相同」一致：绑定只取决于 LP64 数据模型与 C ABI（AAPCS64 / SysV x86-64），与 libc 无关。仍选择提交 bindgen 的实际输出、而不是在 `build.rs` 里映射到 linux-gnu 文件：不用在构建脚本里维护目标别名，将来重新生成时也只是多两个文件。
+- `i686-pc-windows-msvc`：不能复用 `i686-unknown-linux-gnu.rs`。32 位 Windows 上 `uint64_t` / `double` 在结构体里按 8 字节对齐，i386 SysV 是 4 字节，生成结果里 `JSPropertyDescriptor` 为 32 字节（Linux 28 字节）、`value` / `getter` / `setter` 偏移为 8 / 16 / 24（Linux 4 / 12 / 20），`JSMemoryUsage` 对齐 8（Linux 4）；另外 MSVC 的枚举底层类型是 `int`（`JSTypedArrayEnum` 为 `c_int`，Linux 为 `c_uint`），`size_t` 为 `c_uint`。生成时清空了 `INCLUDE`（本机的 `INCLUDE` 只指向一个无关 SDK，会让 clang 找不到 UCRT 头）。
+- 验证：`cargo build -p fl_script --target {i686-pc-windows-msvc,aarch64-linux-android,x86_64-linux-android}` 通过（Android 用 NDK r28 的 `*-linux-android21-clang.cmd` 作 `CC_<target>`、`llvm-ar` 作 `AR_<target>`；只编库，不链接）；`cargo test -p fl_script --target i686-pc-windows-msvc` 在本机（64 位 Windows 直接运行 32 位测试）通过。
+- 32 位 Android（`i686-linux-android`、`armv7-linux-androideabi`）：同样方法，NDK r28.2.13676358 的 sysroot，libclang 22.1.6；同一次运行重新生成的 `x86_64-linux-android.rs` 与入库文件逐字节相同。`i686-linux-android.rs` 与 `i686-unknown-linux-gnu.rs` 只差匿名枚举编号（i386 SysV：`uint64_t` / `double` 在结构体里 4 字节对齐）；`armv7-linux-androideabi.rs` 与 i686 版只差 8 处对齐 / 偏移断言（AAPCS32 下 64 位类型 8 字节对齐：`JSPropertyDescriptor` 32 字节、`value` / `getter` / `setter` 偏移 8 / 16 / 24，`JSMemoryUsage`、`JSCFunctionListEntry` 对齐 8）。验证：本机用 NDK 的 `*-linux-android24-clang` 交叉编译并链接 `fl_engine` 通过；CI 的 `determinism-android` job 每次交叉编译四个 Android 目标的引擎（只有 x86_64 在模拟器里运行）。
+- 仍没有绑定的目标：`riscv64-linux-android`、iOS（`aarch64-apple-ios` 等）、`armv7-unknown-linux-gnueabihf` 等，引擎没有在这些目标上构建或测试（见 docs/conformance.md「跨平台确定性」）。
 
 ## 未处理（上游已有，与本补丁无关）
 

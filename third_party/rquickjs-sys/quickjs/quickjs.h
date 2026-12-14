@@ -78,11 +78,14 @@ typedef uint32_t JSAtom;
    - string contents is either pure ASCII or is UTF-8 encoded.
  */
 
-/* Overridable purely for testing purposes; don't touch. */
+/* fushi-layout patch (PATCHES.md P12): never NaN-box. Upstream NaN-boxes JSValue on 32-bit
+   targets, which canonicalizes every NaN stored in a JSValue while 64-bit builds keep the
+   payload, so e.g. reading a NaN out of a Float64Array and writing it back gives different
+   bytes on i686 / armv7 than on x86_64 / aarch64. The struct representation (used upstream
+   on 64-bit) works on every pointer width; the 32-bit pre-generated bindings are regenerated
+   for it (PATCHES.md B1). */
 #ifndef JS_NAN_BOXING
-#if INTPTR_MAX < INT64_MAX
-#define JS_NAN_BOXING 1 /* Use NAN boxing for 32bit builds. */
-#endif
+#define JS_NAN_BOXING 0
 #endif
 
 enum {
