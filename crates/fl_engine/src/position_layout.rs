@@ -197,6 +197,11 @@ impl LayoutContext<'_> {
         }
         let (right, bottom) = axis_start(ps.writing_mode, ps.direction);
         let [mt, mr, mb, ml] = style.margin;
+        // 行内格式化上下文里原为行内级的脱流盒：静态位置在排版行时已记下。
+        if let Some((x, y, rtl)) = self.oof_static_point(id) {
+            let x = if rtl { x - rect.width - mr } else { x + ml };
+            return (x, y + mt);
+        }
         let mut x = if right {
             content.x + content.width - rect.width - mr
         } else {
