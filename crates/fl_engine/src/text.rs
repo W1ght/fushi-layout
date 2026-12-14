@@ -2141,6 +2141,81 @@ fn should_kern_close(next: HanPunctClass, cur: HanPunctClass) -> bool {
         )
 }
 
+/// Blink `IsSpaceForRubyOverhang`：一般类别为 `Zs`（空格分隔符，含 U+3000 与 U+00A0）。
+pub(crate) fn is_space_for_ruby_overhang(ch: char) -> bool {
+    maps::general_category().get(ch) == GeneralCategory::SpaceSeparator
+}
+
+/// Blink `MaybeHanKerningOpenOrCloseFast`：只按码位范围粗筛开 / 闭标点。
+fn maybe_han_kerning_open_or_close_fast(ch: char) -> bool {
+    ('\u{2018}'..='\u{301F}').contains(&ch) || ('\u{FF08}'..='\u{FF60}').contains(&ch)
+}
+
+/// Blink 字符属性表 `SetHanKerning` 的 `[[:blk=CJK_Symbols:][:ea=F:]]`。
+fn is_cjk_symbols_or_fullwidth(ch: char) -> bool {
+    ('\u{3000}'..='\u{303F}').contains(&ch)
+        || maps::east_asian_width().get(ch) == EastAsianWidth::Fullwidth
+}
+
+/// Blink `unicode::MaybeHanKerningOpen`：不看字体时可能属于 `kOpen` / `kOpenQuote` 的字符。
+pub(crate) fn maybe_han_kerning_open(ch: char) -> bool {
+    maybe_han_kerning_open_or_close_fast(ch)
+        && (matches!(ch, '\u{2018}' | '\u{201C}')
+            || (is_cjk_symbols_or_fullwidth(ch)
+                && maps::general_category().get(ch) == GeneralCategory::OpenPunctuation))
+}
+
+/// Blink `unicode::MaybeHanKerningClose`：不看字体时可能属于 `kClose` / `kCloseQuote` 的字符。
+/// 句读点、冒号、分号属于 `kDot` / `kColon` / `kSemicolon`，不在其内。
+pub(crate) fn maybe_han_kerning_close(ch: char) -> bool {
+    maybe_han_kerning_open_or_close_fast(ch)
+        && (matches!(ch, '\u{2019}' | '\u{201D}')
+            || (is_cjk_symbols_or_fullwidth(ch)
+                && maps::general_category().get(ch) == GeneralCategory::ClosePunctuation))
+}
+
+/// Blink `unicode::MaybeHanKerningMiddle`：U+3000、U+00B7、U+2027、U+30FB。
+pub(crate) fn maybe_han_kerning_middle(ch: char) -> bool {
+    matches!(ch, '\u{3000}' | '\u{00B7}' | '\u{2027}' | '\u{30FB}')
+}
+
+/// Blink `CanTrimHanKerningOpen`（`ruby_utils.cc`）：开标点可去掉前半个字宽。
+/// `full_width` 为该字形前进宽度是否大于字号的 0.9 倍（`IsFullWidthGlyph`）；`prev` 为段落
+/// 文本里的前一字符（`None` 表示段首）；`space_all` 为 `text-spacing-trim: space-all`。
+pub(crate) fn can_trim_han_kerning_open(
+    ch: char,
+    prev: Option<char>,
+    full_width: bool,
+    data: &HanKerningFontData,
+    space_all: bool,
+) -> bool {
+    if !maybe_han_kerning_open(ch) || !full_width {
+        return false;
+    }
+    let Some(prev) = prev else {
+        return true;
+    };
+    space_all || !should_kern_open(classify_han_punct(ch, data), classify_han_punct(prev, data))
+}
+
+/// Blink `CanTrimHanKerningClose`（`ruby_utils.cc`）：闭标点可去掉后半个字宽。
+/// `next` 为段落文本里的后一字符（`None` 表示段末），其余参数同 [`can_trim_han_kerning_open`]。
+pub(crate) fn can_trim_han_kerning_close(
+    ch: char,
+    next: Option<char>,
+    full_width: bool,
+    data: &HanKerningFontData,
+    space_all: bool,
+) -> bool {
+    if !maybe_han_kerning_close(ch) || !full_width {
+        return false;
+    }
+    let Some(next) = next else {
+        return true;
+    };
+    space_all || !should_kern_close(classify_han_punct(next, data), classify_han_punct(ch, data))
+}
+
 /// 为行内 CJK 标点计算 Blink `HanKerning`（CSS Text 4 `text-spacing-trim: normal`）对应的
 /// OpenType `halt` / `vhal` 特性范围列表。
 fn compute_han_kerning_features(

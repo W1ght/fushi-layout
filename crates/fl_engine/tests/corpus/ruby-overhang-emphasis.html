@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>相邻文本带着重号且与注音同侧时 ruby 不向其探出</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-japanese); font-size: 16px; }
+p { margin: 0 0 8px; }
+.h rt { font-size: 100%; }
+.em { text-emphasis: filled dot; }
+.emu { text-emphasis: filled sesame; text-emphasis-position: under right; }
+.under ruby { ruby-position: under; }
+.st ruby { ruby-align: start; }
+</style>
+</head>
+<body>
+<!-- 着重号在上、注音在上：两侧都不探出。 -->
+<p class="h"><span class="em">雨</span><ruby>傘<rt>からかさ</rt></ruby><span class="em">雪</span></p>
+<!-- 着重号在下、注音在上：照常探出。 -->
+<p class="h"><span class="emu">雨</span><ruby>傘<rt>からかさ</rt></ruby><span class="emu">雪</span></p>
+<!-- 注音在下：着重号在下时不探出，在上时探出。 -->
+<p class="h under"><span class="emu">雨</span><ruby>傘<rt>からかさ</rt></ruby><span class="emu">雪</span></p>
+<p class="h under"><span class="em">雨</span><ruby>傘<rt>からかさ</rt></ruby><span class="em">雪</span></p>
+<!-- 只有一侧带着重号：另一侧仍探出。 -->
+<p class="h">風<ruby>傘<rt>からかさ</rt></ruby><span class="em">雪</span></p>
+<p class="h"><span class="em">雨</span><ruby>傘<rt>からかさ</rt></ruby>風</p>
+<!-- start 对齐只在末端探出，末端文本带同侧着重号时不探出。 -->
+<p class="h st">風<ruby>傘<rt>からかさ</rt></ruby><span class="em">雪</span></p>
+<!-- 默认半字号注音同样适用。 -->
+<p><span class="em">雨</span><ruby>傘<rt>からかさのほね</rt></ruby><span class="em">雪</span></p>
+</body>
+</html>

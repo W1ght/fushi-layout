@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>基文没有 em 盒时注音贴行盒顶边；line-height 为 0 的 ruby</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-japanese); font-size: 16px; line-height: 3; }
+p { margin: 0 0 8px; }
+rt { font-size: 100%; }
+.lh0 ruby { line-height: 0; }
+.z rb { font-size: 0; }
+rb > div { width: 120px; }
+.st ruby { ruby-align: start; }
+.ce ruby { ruby-align: center; }
+.sb ruby { ruby-align: space-between; }
+</style>
+</head>
+<body>
+<!-- 基文只有块级内容：基文没有 em 盒，注音以行盒度量为基准。 -->
+<p class="st"><ruby><rb><div></div></rb><rt>そら にじ</rt></ruby></p>
+<p class="ce"><ruby><rb><div></div></rb><rt>そら にじ</rt></ruby></p>
+<p class="sb"><ruby><rb><div></div></rb><rt>そら にじ</rt></ruby></p>
+<!-- 基文字号为 0。 -->
+<p class="z"><ruby><rb>空</rb><rt>そら</rt></ruby></p>
+<!-- ruby 的 line-height 为 0：注音仍按 em 盒贴基文。 -->
+<p class="lh0"><ruby>虹<rt>にじ</rt></ruby>の橋</p>
+<p class="lh0 z"><ruby><rb><div></div></rb><rt>そら にじ</rt></ruby><br><ruby><rb><div></div></rb><rt>くも</rt></ruby></p>
+</body>
+</html>
