@@ -23,6 +23,11 @@ pub(crate) mod tiles;
 #[path = "windows_marks.rs"]
 mod windows_marks;
 
+// 点线、虚线、双线边框按 Blink BoxBorderPainter 展开为现有填充命令，帧格式不变。
+#[path = "border_line.rs"]
+mod border_line;
+pub use border_line::BorderLine;
+
 pub const SCHEMA: &str = "fl-display/1";
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
@@ -165,12 +170,14 @@ impl Scene {
     }
 
     /// 同色边框保持一条命令。分色时只细分相邻边交界处，避免半透明角被画两遍。
+    /// 非实线线型先交给 border_line 按 Blink 的画法展开。
     pub fn border_item(
         &mut self,
         rect: Rect,
         radii: Radii,
         widths: [f64; 4],
         colors: [[u8; 4]; 4],
+        lines: [BorderLine; 4],
         transformed: bool,
     ) {
         // 变换已作用在局部 CSS 像素网格上，不能将映射后的半像素边缘再次取整。
@@ -192,6 +199,9 @@ impl Scene {
         let Some(first) = widths.iter().position(|w| *w > 0.) else {
             return;
         };
+        if self.styled_border(rect, radii, widths, colors, lines) {
+            return;
+        }
         if (0..4).all(|i| widths[i] <= 0. || colors[i] == colors[first]) {
             self.box_item(rect, radii, Some(widths), colors[first]);
             return;

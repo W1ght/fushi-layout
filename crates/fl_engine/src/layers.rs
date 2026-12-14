@@ -5,6 +5,73 @@ use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Transfo
 type Bounds = [f64; 4];
 type Radii = [[f64; 2]; 4];
 
+/// Skia `SkConic::chop`（Chrome 158）：在 t=1/2 分割有理二次曲线，切点先乘权重再缩放。
+/// 返回两段的控制点、公共中点和新权重。
+fn chop_conic(p: [[f32; 2]; 3], weight: f32) -> ([f32; 2], [f32; 2], [f32; 2], f32) {
+    let scale = 1. / (1. + weight);
+    let at = |k: usize| {
+        let wp1 = p[1][k] * weight;
+        (
+            (p[0][k] + wp1) * scale,
+            (p[0][k] + 2. * wp1 + p[2][k]) * scale * 0.5,
+            (wp1 + p[2][k]) * scale,
+        )
+    };
+    let (x0, xm, x1) = at(0);
+    let (y0, ym, y1) = at(1);
+    let new_weight = (0.5 + weight * 0.5).sqrt();
+    ([x0, y0], [xm, ym], [x1, y1], new_weight)
+}
+
+/// Skia `subdivide`（SkGeometry.cpp）：递归切分到指定层数，逐级保持 y 单调，
+/// 否则扫描转换得到的边会与 Skia 不同。
+fn subdivide_conic(path: &mut PathBuilder, p: [[f32; 2]; 3], weight: f32, level: u32) {
+    if level == 0 {
+        path.quad_to(p[1][0], p[1][1], p[2][0], p[2][1]);
+        return;
+    }
+    let (mut c0, mut mid, mut c1, w) = chop_conic(p, weight);
+    let between = |a: f32, b: f32, c: f32| (a - b) * (c - b) <= 0.;
+    let (start_y, end_y) = (p[0][1], p[2][1]);
+    if between(start_y, p[1][1], end_y) {
+        // 输入单调而输出不单调时，把中点拉回较近的端点。
+        if !between(start_y, mid[1], end_y) {
+            mid[1] = if (mid[1] - start_y).abs() < (mid[1] - end_y).abs() {
+                start_y
+            } else {
+                end_y
+            };
+        }
+        if !between(start_y, c0[1], mid[1]) {
+            c0[1] = start_y;
+        }
+        if !between(mid[1], c1[1], end_y) {
+            c1[1] = end_y;
+        }
+    }
+    subdivide_conic(path, [p[0], c0, mid], w, level - 1);
+    subdivide_conic(path, [mid, c1, p[2]], w, level - 1);
+}
+
+/// SkRRect 的路径用权重 √2/2 的圆锥画每个角；SkEdgeBuilder 扫描前按 1/4 设备像素的
+/// 容差（`SkConic::computeQuadPOW2`，最多 2^5 段）拆成二次曲线。三次贝塞尔近似会让
+/// 弧线偏离 Skia 的扫描边，圆角裁剪与填充的边缘覆盖率随之不同。
+fn conic_corner(path: &mut PathBuilder, start: [f32; 2], control: [f32; 2], end: [f32; 2]) {
+    const WEIGHT: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const TOLERANCE: f32 = 0.25;
+    let a = WEIGHT - 1.;
+    let k = a / (4. * (2. + a));
+    let x = k * (start[0] - 2. * control[0] + end[0]);
+    let y = k * (start[1] - 2. * control[1] + end[1]);
+    let mut error = (x * x + y * y).sqrt();
+    let mut level = 0;
+    while level < 5 && error > TOLERANCE {
+        error *= 0.25;
+        level += 1;
+    }
+    subdivide_conic(path, [start, control, end], WEIGHT, level);
+}
+
 /// 边沿在生成帧时已对齐，映射到设备时保留抗锯齿所需的亚像素。
 /// 用同一条曲线构造背景、边框环和裁剪蒙版。
 fn contour(path: &mut PathBuilder, dpr: f64, [x, y, w, h]: Bounds, radii: Radii) -> bool {
@@ -13,8 +80,7 @@ fn contour(path: &mut PathBuilder, dpr: f64, [x, y, w, h]: Bounds, radii: Radii)
     if ![l, t, r, b].iter().all(|n| n.is_finite()) || l >= r || t >= b {
         return false;
     }
-    // 三次贝塞尔曲线近似四分之一椭圆。控制点在端点切线上，距离为 4/3*tan(π/8) 倍半径。
-    const K: f32 = 0.552_284_8;
+    // 每个角是以外框角点为控制点的四分之一椭圆圆锥，与 Skia SkRRect 的路径相同。
     let [[lx, ly], [rx, ry], [bx, by], [ax, ay]] = radii.map(|[u, v]| {
         if u > 0. && v > 0. {
             [((u * dpr) as f32).min(r - l), ((v * dpr) as f32).min(b - t)]
@@ -25,19 +91,19 @@ fn contour(path: &mut PathBuilder, dpr: f64, [x, y, w, h]: Bounds, radii: Radii)
     path.move_to(l + lx, t);
     path.line_to(r - rx, t);
     if rx > 0. {
-        path.cubic_to(r - rx + K * rx, t, r, t + ry - K * ry, r, t + ry);
+        conic_corner(path, [r - rx, t], [r, t], [r, t + ry]);
     }
     path.line_to(r, b - by);
     if bx > 0. {
-        path.cubic_to(r, b - by + K * by, r - bx + K * bx, b, r - bx, b);
+        conic_corner(path, [r, b - by], [r, b], [r - bx, b]);
     }
     path.line_to(l + ax, b);
     if ax > 0. {
-        path.cubic_to(l + ax - K * ax, b, l, b - ay + K * ay, l, b - ay);
+        conic_corner(path, [l + ax, b], [l, b], [l, b - ay]);
     }
     path.line_to(l, t + ly);
     if lx > 0. {
-        path.cubic_to(l, t + ly - K * ly, l + lx - K * lx, t, l + lx, t);
+        conic_corner(path, [l, t + ly], [l, t], [l + lx, t]);
     }
     path.close();
     true

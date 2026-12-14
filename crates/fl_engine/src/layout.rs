@@ -3845,6 +3845,7 @@ impl<'a> LayoutContext<'a> {
                     radii,
                     widths,
                     scale.edges(style.border_colors()),
+                    scale.edges(style.border_lines()),
                     scale.active,
                 );
             }
@@ -3922,6 +3923,7 @@ impl<'a> LayoutContext<'a> {
                 radii,
                 scaled_widths,
                 scale.edges(colors),
+                scale.edges(style.border_lines()),
                 transformed,
             );
         }

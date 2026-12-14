@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>双线边框：外条 round(w/3)、内条自 round(2w/3) 起，圆角按内缩量收半径</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.grid > div { box-sizing: border-box; color: #6b3fa0; width: 70px; height: 34px; }
+.w2 { border: 2px double; }
+.w3 { border: 3px double; }
+.w5 { border: 5px double; }
+.w7 { border: 7px double; }
+.w8 { border: 8px double; }
+.mix { border-style: double; border-width: 3px 5px 7px 4px; }
+.round5 { border: 5px double; border-radius: 12px; }
+.round7 { border: 7px double; border-radius: 6px 18px; }
+.top { border-top: 6px double; }
+.colors { border: 6px double; border-color: #6b3fa0 #2a8f4d; }
+.alpha { border: 6px double rgba(30, 30, 160, 0.6); }
+.solidmix { border: 6px solid; border-left-style: double; border-right-style: double; }
+</style>
+</head>
+<body>
+<div class="grid">
+<div class="w2"></div><div class="w3"></div><div class="w5"></div><div class="w7"></div>
+<div class="w8"></div><div class="mix"></div><div class="round5"></div><div class="round7"></div>
+<div class="top"></div><div class="colors"></div><div class="alpha"></div><div class="solidmix"></div>
+</div>
+</body>
+</html>

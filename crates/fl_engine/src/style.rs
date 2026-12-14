@@ -47,6 +47,7 @@ use crate::data_url::{
 };
 use crate::dom::{DomTree, NodeId, NodeKind, StyleSource};
 use crate::fonts::FontRegistry;
+use crate::frame::BorderLine;
 #[path = "font_units.rs"]
 mod font_units;
 use font_units::FontUnits;
@@ -471,6 +472,8 @@ pub struct ComputedStyle {
     border_style_visible: [bool; 4],
     /// 各边 inset / outset 的明暗方向，绘制时由 border_colors() 改色。
     border_bevel: [Bevel; 4],
+    /// 各边的线型（实线 / 点线 / 虚线 / 双线），由绘制端按 Blink BoxBorderPainter 展开。
+    border_line: [BorderLine; 4],
     /// 兼容旧调用方，取首条可见边的颜色。绘制多色边框请用 border_colors()。
     pub border_color: [u8; 4],
     border_paint: [CascadedColor; 4],
@@ -589,6 +592,7 @@ impl ComputedStyle {
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
             border_bevel: [Bevel::Flat; 4],
+            border_line: [BorderLine::Solid; 4],
             border_color: [0, 0, 0, 255],
             gap: 0.0,
             row_gap: 0.0,
@@ -705,6 +709,7 @@ impl ComputedStyle {
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
             border_bevel: [Bevel::Flat; 4],
+            border_line: [BorderLine::Solid; 4],
             border_color: parent.color,
             gap: 0.0,
             row_gap: 0.0,
@@ -2215,6 +2220,11 @@ impl ComputedStyle {
         })
     }
 
+    /// 每条边的线型，依次为上、右、下、左。
+    pub fn border_lines(&self) -> [BorderLine; 4] {
+        self.border_line
+    }
+
     /// 不计 inset / outset 明暗的边框颜色。合并边框模型里 inset / outset 按 ridge / groove
     /// 绘制（CSS 2.2 §17.6.2.1），引擎尚未实现这两种线型，仍按指定颜色画实线。
     pub(crate) fn border_flat_colors(&self) -> [[u8; 4]; 4] {
@@ -2549,7 +2559,7 @@ fn border_sides(name: &str, style: &ComputedStyle) -> Option<([usize; 4], usize)
 #[derive(Clone, Copy, Default)]
 struct Border {
     width: Option<f64>,
-    visible: Option<(bool, Bevel)>,
+    visible: Option<(bool, Bevel, BorderLine)>,
     color: Option<CascadedColor>,
 }
 
@@ -2573,7 +2583,8 @@ impl Border {
         }
         // 简写必须把未出现的子属性重置为初始值。
         edge.width.get_or_insert(3.);
-        edge.visible.get_or_insert((false, Bevel::Flat));
+        edge.visible
+            .get_or_insert((false, Bevel::Flat, BorderLine::Solid));
         edge.color.get_or_insert(CascadedColor::Current);
         Some(edge)
     }
@@ -2617,6 +2628,11 @@ fn apply_border_declaration(
                     parent.border_bevel[side]
                 } else {
                     Bevel::Flat
+                };
+                style.border_line[side] = if inherit {
+                    parent.border_line[side]
+                } else {
+                    BorderLine::Solid
                 };
             }
             if kind == "color" || kind == "all" {
@@ -2676,9 +2692,10 @@ fn apply_border_declaration(
         if let Some(w) = edge.width {
             style.border_raw_width[i] = w;
         }
-        if let Some((v, bevel)) = edge.visible {
+        if let Some((v, bevel, line)) = edge.visible {
             style.border_style_visible[i] = v;
             style.border_bevel[i] = bevel;
+            style.border_line[i] = line;
         }
         if let Some(c) = edge.color {
             style.border_paint[i] = c;
@@ -2870,13 +2887,18 @@ fn parse_border_width_token(tok: &str, ctx: LengthContext) -> Option<f64> {
     }
 }
 
-/// 线型记号：是否绘制，以及 inset / outset 的明暗方向。其余可见线型仍按实线绘制。
-fn parse_border_style(tok: &str) -> Option<(bool, Bevel)> {
+/// 线型记号：是否绘制、inset / outset 的明暗方向，以及点线 / 虚线 / 双线。
+/// groove / ridge 尚未实现，仍按实线绘制。
+fn parse_border_style(tok: &str) -> Option<(bool, Bevel, BorderLine)> {
+    let flat = |line| Some((true, Bevel::Flat, line));
     match tok.to_ascii_lowercase().as_str() {
-        "none" | "hidden" => Some((false, Bevel::Flat)),
-        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" => Some((true, Bevel::Flat)),
-        "inset" => Some((true, Bevel::Inset)),
-        "outset" => Some((true, Bevel::Outset)),
+        "none" | "hidden" => Some((false, Bevel::Flat, BorderLine::Solid)),
+        "solid" | "groove" | "ridge" => flat(BorderLine::Solid),
+        "dotted" => flat(BorderLine::Dotted),
+        "dashed" => flat(BorderLine::Dashed),
+        "double" => flat(BorderLine::Double),
+        "inset" => Some((true, Bevel::Inset, BorderLine::Solid)),
+        "outset" => Some((true, Bevel::Outset, BorderLine::Solid)),
         _ => None,
     }
 }
