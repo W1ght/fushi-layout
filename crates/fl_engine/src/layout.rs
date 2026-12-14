@@ -53,14 +53,20 @@ mod table_algo;
 mod table_anon;
 #[path = "table_borders.rs"]
 mod table_borders;
+#[path = "table_columns.rs"]
+mod table_columns;
 #[path = "table_grid.rs"]
 mod table_grid;
 #[path = "table_layout.rs"]
 mod table_layout;
 #[path = "table_paint.rs"]
 mod table_paint;
+#[path = "table_rows.rs"]
+mod table_rows;
 #[path = "table_vertical.rs"]
 mod table_vertical;
+#[path = "vertical_baseline.rs"]
+mod vertical_baseline;
 use crate::style::FloatSide;
 use crate::style::{
     AlignItems, BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens,
@@ -275,6 +281,10 @@ struct LayoutContext<'a> {
     vertical_annotation_space: f64,
     /// 竖排中与 [`Self::horizontal_annotation_end`] 对应的块轴结束侧注解空白。
     vertical_annotation_end: f64,
+    /// 竖排盒的 (首, 末) central 基线：距边框盒块起点（rl 右缘 / lr 左缘）的物理 x 距离。
+    /// 竖排行内排版先写入相对内容块起点的值，`layout_vertical_block` 收尾时换算到边框盒；
+    /// 查询见 `vertical_baseline.rs`。
+    vertical_baselines: BTreeMap<NodeId, (f64, f64)>,
     /// 即将排版的匿名块之前已有流内兄弟（块排版设置，行内排版开始时取走）。匿名块自身
     /// 没有内边距与边框，此时首行只能借用前一兄弟留下的空白，父盒起始内边距与祖先外边距
     /// 都已被前一兄弟占据。
@@ -531,6 +541,7 @@ pub(crate) fn layout_scene(
         horizontal_annotation_end: 0.0,
         vertical_annotation_space: 0.0,
         vertical_annotation_end: 0.0,
+        vertical_baselines: BTreeMap::new(),
         anonymous_after_sibling: false,
         text_clusters: BTreeMap::new(),
         display_items: PaintRuns::default(),
@@ -2961,6 +2972,10 @@ impl<'a> LayoutContext<'a> {
         let saved_height = self.height_override.insert(id, avail_content_h);
         let content_x = origin_x + bl + pl;
 
+        // 本盒自身的竖排基线由行内排版或竖排弹性布局写入；块级子盒分支在查询时递归求取。
+        self.vertical_baselines.remove(&id);
+        let is_vertical_flex =
+            matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active;
         let (resolved_content_w, natural_content_w, eff_mr, eff_ml) =
             if matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active {
                 // 竖排弹性容器：外边距不与项目折叠（独立格式化上下文）。
@@ -3045,6 +3060,20 @@ impl<'a> LayoutContext<'a> {
             height: border_height,
         };
         self.box_rects.insert(id, rect);
+        // 基线从内容块起点换算到边框盒块起点；块级子盒分支里匿名行写入的值不代表本盒。
+        if is_vertical_flex || !has_block_child {
+            let start_bp = if effective_wm == WritingMode::VerticalLr {
+                bl + pl
+            } else {
+                br + pr
+            };
+            if let Some(b) = self.vertical_baselines.get_mut(&id) {
+                b.0 += start_bp;
+                b.1 += start_bp;
+            }
+        } else {
+            self.vertical_baselines.remove(&id);
+        }
 
         VerticalBlockResult {
             border_width,
@@ -5011,6 +5040,9 @@ impl<'a> LayoutContext<'a> {
         let natural_w = column_widths.iter().sum::<f64>()
             + annotations.iter().map(|a| a.gap_before).sum::<f64>();
         let total_w = explicit_width.unwrap_or(natural_w);
+        // 首 / 末列的 central 基线（Blink 竖排 `GetFontBaseline` 为 central）：列内 em 盒中线，
+        // 记为距内容块起点（rl 为右缘、lr 为左缘）的物理距离。
+        let mut column_baselines: Option<(f64, f64)> = None;
 
         let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
         for (col_idx, line) in lines.iter().enumerate() {
@@ -5030,6 +5062,14 @@ impl<'a> LayoutContext<'a> {
             if col_items.is_empty() {
                 continue;
             }
+            let central_x = col_x + left_half_leading + font_box_width / 2.0;
+            let central = if is_lr {
+                central_x - content_x
+            } else {
+                content_x + total_w - central_x
+            };
+            let first = column_baselines.map_or(central, |(f, _)| f);
+            column_baselines = Some((first, central));
             // 竖排的行内方向沿 y 轴。强制换列前一列和末列都按 text-align-last 处理。
             let is_last = col_idx + 1 == col_count
                 || col_items.last().is_some_and(InlineItem::is_forced_break);
@@ -5081,6 +5121,14 @@ impl<'a> LayoutContext<'a> {
         }
 
         self.emit_vertical_space_rects(&items);
+        match column_baselines {
+            Some(b) => {
+                self.vertical_baselines.insert(container_id, b);
+            }
+            None => {
+                self.vertical_baselines.remove(&container_id);
+            }
+        }
         natural_w
     }
 

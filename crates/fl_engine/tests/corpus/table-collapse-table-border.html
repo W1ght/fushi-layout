@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>合并边框：表格自身边框取外缘最宽一段的一半，按 LayoutUnit 整除（Blink TableBorders::UpdateTableBorder）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { border-collapse: collapse; margin-bottom: 12px; }
+td { padding: 2px; border: 1px solid #555; }
+</style>
+</head>
+<body>
+<!-- 表格边框 7px 比单元格宽：外缘半宽 3.5px，内容区相应内缩。 -->
+<table style="border: 7px solid #246">
+  <tr><td>one</td><td>two</td></tr>
+</table>
+<!-- 单元格边框比表格宽：外缘取单元格的一半；每条边沿全长取最宽者。 -->
+<table style="border: 2px solid #246">
+  <tr><td style="border-left: 9px solid #a33">wide left</td><td>b</td></tr>
+  <tr><td>c</td><td style="border-bottom: 5px solid #3a3">wide bottom</td></tr>
+</table>
+<!-- hidden 的外缘为 0，none 不参与竞争。 -->
+<table style="border: 6px hidden">
+  <tr><td style="border: 4px solid #333">hidden outer</td></tr>
+</table>
+<!-- 竖排表格：逻辑块起点在右侧。 -->
+<table style="writing-mode: vertical-rl; border: 5px solid #246">
+  <tr><td>vertical</td><td>edge</td></tr>
+</table>
+</body>
+</html>

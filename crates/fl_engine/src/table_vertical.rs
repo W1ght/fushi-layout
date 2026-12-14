@@ -5,10 +5,13 @@
 //! 合并边框与行高算法与横排共用（table_layout.rs），这里只做逻辑到物理坐标的映射，
 //! 单元格内容交给竖排块布局。
 //!
-//! 竖排单元格暂无中央基线信息，`vertical-align: baseline` 按 `top`（块起点）对齐。
+//! `vertical-align: baseline`：竖排行内容的首行基线按 Blink 取 central 基线
+//! （`ComputedStyle::GetFontBaseline`），由 vertical_baseline.rs 求得，相对单元格边框盒的
+//! 块起点（`vertical-rl` 为右缘、`vertical-lr` 为左缘）；与表格书写模式不同（正交）的单元格
+//! 没有可用基线时，与横排一样以内容盒块终点为基线（`FinalizeTableCellLayout`）。
 
 use super::table_borders::{BLOCK_END, BLOCK_START, INLINE_END, INLINE_START};
-use super::table_layout::MeasuredCell;
+use super::table_layout::{cell_block_size, has_content, MeasuredCell};
 use super::{Direction, LayoutContext, NodeId, Rect, VerticalBlockResult};
 use crate::style::{LengthOrAuto, WritingMode};
 
@@ -31,6 +34,8 @@ impl LayoutContext<'_> {
         let style = self.style(id).clone();
         let wm = style.writing_mode;
         let lr = wm == WritingMode::VerticalLr;
+        // 本表格的竖排基线在排完行后重写，先清掉上一次排版留下的值。
+        self.vertical_baselines.remove(&id);
         let plan = self.table_plan(id);
         let caption_min = self.caption_min(&plan);
         let margins = style.margin[0] + style.margin[2];
@@ -104,18 +109,33 @@ impl LayoutContext<'_> {
             let block_size = border_width - cs.border_width[side_bs] - cs.border_width[side_be]
                 + logical[BLOCK_START]
                 + logical[BLOCK_END];
+            // 单元格以自身边框排版；换到解决后的边框盒块起点要加上两者之差。
+            let lift = logical[BLOCK_START] - cs.border_width[side_bs];
+            let baseline = if has_content(self, cell.id) {
+                Some(
+                    self.vertical_first_baseline(cell.id, wm)
+                        .map_or(block_size - logical[BLOCK_END] - cs.padding[side_be], |b| {
+                            b + lift
+                        }),
+                )
+            } else {
+                None
+            };
+            let block_bp = logical[BLOCK_START]
+                + logical[BLOCK_END]
+                + cs.padding[side_bs]
+                + cs.padding[side_be];
+            let (css_block, percent) = cell_block_size(cs.width, block_bp, cs.box_sizing);
             measured.push(MeasuredCell {
                 cell,
                 inline_start: start,
                 inline_size: w,
                 block_size,
-                // 竖排暂不做基线对齐（见文件头）。
-                baseline: None,
-                align: match cs.table.align {
-                    crate::style::CellAlign::Baseline => crate::style::CellAlign::Top,
-                    other => other,
-                },
+                baseline,
+                align: cs.table.align,
                 constrained: matches!(cs.width, LengthOrAuto::Px(_)),
+                css_block,
+                percent,
             });
             laid.push((
                 border_width,
@@ -129,13 +149,13 @@ impl LayoutContext<'_> {
             .resolve_length_raw(style.width, None)
             .map(|w| Self::to_content_size(w, block_edges, style.box_sizing));
         if let Some(size) = target {
-            self.grow_table_rows(&plan, &mut rows, size);
+            self.distribute_table_block(&plan, &mut rows, size);
         }
         let row_offsets = rows.offsets(gb);
         let grid_block = if plan.grid.rows.is_empty() {
             target.unwrap_or(0.)
         } else {
-            row_offsets[rows.sizes.len()] + gb
+            (row_offsets[rows.sizes.len()] + gb).max(target.unwrap_or(0.))
         };
         let after_grid = block + plan.edges[BLOCK_START] + grid_block + plan.edges[BLOCK_END];
         let mut total = after_grid;
@@ -207,6 +227,28 @@ impl LayoutContext<'_> {
                     height: track,
                 },
             );
+        }
+        // 列与列组的矩形（table_columns.rs）：行内取列位置，块轴取全部行组的并集。
+        let (sections_start, sections_size) = if plan.grid.rows.is_empty() {
+            (0., 0.)
+        } else {
+            (first_row, row_offsets[rows.sizes.len()] - gb)
+        };
+        self.place_table_columns(&plan, &offsets, (origin_x, box_y), &|start, size| Rect {
+            x: physical_x(sections_start, sections_size),
+            y: physical_y(start, size),
+            width: sections_size,
+            height: size,
+        });
+        // 表格自身的首末基线：首个 / 最后一个有基线的行（相对表格边框盒块起点）。
+        let row_baselines: Vec<f64> = rows
+            .baselines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.map(|b| first_row + row_offsets[i] + b))
+            .collect();
+        if let (Some(&first), Some(&last)) = (row_baselines.first(), row_baselines.last()) {
+            self.vertical_baselines.insert(id, (first, last));
         }
         for (c, offset, size) in placed_captions.into_iter().chain(bottom_placed) {
             let current = self.box_rects.get(&c).map_or(0., |r| r.x);

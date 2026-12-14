@@ -135,3 +135,70 @@ fn vertical_row_flex_grows_along_the_inline_axis() {
     assert_eq!(v.children[1].rect.y - v.rect.y, 50.0);
     assert_eq!(v.children[0].rect.x, v.children[1].rect.x);
 }
+
+#[test]
+fn vertical_row_baseline_aligns_central_baselines() {
+    // 竖排 row 是平行对齐上下文：项目读自身的 central 基线（Ahem 单列中线距块起点 5px），
+    // 右内边距 6px 的项目基线距右缘 11px，另一项目须右移 6px 让两条基线重合。
+    let out = render(
+        ".v{writing-mode:vertical-rl;display:flex;height:100px;align-items:baseline}\
+         .p{padding-right:6px}",
+        r#"<div class="v"><div>X</div><div class="p">X</div></div>"#,
+    );
+    let v = &out.layout_dump.root.children[1].children[0];
+    assert_eq!(v.rect.width, 16.0);
+    assert_eq!(v.children[0].rect.x, v.rect.x);
+    assert_eq!(v.children[0].rect.width, 10.0);
+    assert_eq!(v.children[1].rect.x, v.rect.x);
+}
+
+#[test]
+fn vertical_column_baseline_synthesizes_from_inline_size_center() {
+    // 竖排 column 是非平行上下文：基线书写模式为 horizontal-tb，竖排项目按容器的 central
+    // 字体基线从物理高度中线合成（20px 项目为 10，40px 项目为 20）。
+    let out = render(
+        ".v{writing-mode:vertical-rl;display:flex;flex-direction:column;height:100px;align-items:baseline}\
+         .a{height:20px}.b{height:40px}",
+        r#"<div class="v"><div class="a">X</div><div class="b">X</div></div>"#,
+    );
+    let v = &out.layout_dump.root.children[1].children[0];
+    assert_eq!(v.children[0].rect.y - v.rect.y, 10.0);
+    assert_eq!(v.children[1].rect.y - v.rect.y, 0.0);
+}
+
+#[test]
+fn vertical_row_intrinsic_inline_size_uses_hypothetical_of_rigid_items() {
+    // 确定基准 30px 且不能伸缩的项目，对竖排容器行内方向内在尺寸的贡献取假设主尺寸而非内容 50px。
+    let out = render(
+        ".v{writing-mode:vertical-rl;display:flex}.i{flex:0 0 30px;min-height:0}",
+        r#"<div class="v"><div class="i">XXXXX</div></div>"#,
+    );
+    let v = &out.layout_dump.root.children[1].children[0];
+    assert_eq!(v.rect.height, 30.0);
+}
+
+#[test]
+fn vertical_column_wrap_stretches_anonymous_items() {
+    // 多行容器的行交叉尺寸拉伸到 100px，匿名文本项目随之以 100px 行内尺寸重排，居中后起于 30px。
+    let out = render(
+        ".v{writing-mode:vertical-rl;display:flex;flex-flow:column wrap;height:100px;text-align:center}",
+        r#"<div class="v">XXXX<div>YYYYYYYY</div></div>"#,
+    );
+    let v = &out.layout_dump.root.children[1].children[0];
+    let x = &v.texts[0].clusters[0].rects[0];
+    assert_eq!(x.y - v.rect.y, 30.0);
+}
+
+#[test]
+fn wrapping_container_shrink_to_fit_does_not_prebreak_lines() {
+    // Blink 只在 `max-content-sizing: shrink-to-fit`（branch 8127 为 test 状态特性）下按约束宽度
+    // 预先分行；默认 max-content 为单行之和 120px，收缩适应结果取可用宽度 100px，再在布局时折行。
+    let out = render(
+        ".w{width:100px}.ib{display:inline-block}.f{display:flex;flex-wrap:wrap}.f>div{width:60px}",
+        r#"<div class="w"><div class="ib"><div class="f"><div>X</div><div>X</div></div></div></div>"#,
+    );
+    let ib = &out.layout_dump.root.children[1].children[0].children[0];
+    assert_eq!(ib.rect.width, 100.0);
+    let f = &ib.children[0];
+    assert_eq!(f.children[1].rect.y - f.rect.y, 10.0);
+}

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>列百分比按 float 运算（Blink 中 percent 为 float，LayoutUnit * float 结果为 float）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 10px; border-spacing: 1px; }
+td { border: 1px solid #333; padding: 0; }
+</style>
+</head>
+<body>
+<!-- 不能整除的百分比：ResolvePercentInlineSize 的截断。 -->
+<table style="width: 333px">
+  <tr><td style="width: 33.3%">a</td><td style="width: 12.7%">b</td><td>c</td></tr>
+</table>
+<!-- auto 表格的最大宽度由百分比反推：100 / p * max。 -->
+<table>
+  <tr><td style="width: 37%">percent column</td><td>other text</td></tr>
+</table>
+<!-- 只剩百分比列且超出：按百分比比例增长。 -->
+<table style="width: 401px">
+  <tr><td style="width: 17.5%">x</td><td style="width: 41.3%">y</td></tr>
+</table>
+<!-- 跨列单元格的百分比余量按最大宽度比例分给非百分比列。 -->
+<table style="width: 350px">
+  <tr><td colspan="2" style="width: 61.7%">spanning percent</td><td>z</td></tr>
+  <tr><td>short</td><td>a little longer</td><td>z</td></tr>
+</table>
+<!-- 百分比总和超过 100%：auto 表格逐列截到剩余百分比。 -->
+<table style="width: 300px">
+  <tr><td style="width: 66.6%">p</td><td style="width: 55.5%">q</td><td>r</td></tr>
+</table>
+</body>
+</html>

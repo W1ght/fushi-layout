@@ -435,11 +435,24 @@ fn baseline_ascent(
     margin_start: f64,
     margin_end: f64,
 ) -> (bool, f64) {
-    let mut b = if last { last_b } else { first_b };
-    if wrap_reverse != last {
-        b = size - b;
-    }
-    let major = wrap_reverse == last;
+    let b = if last { last_b } else { first_b };
+    baseline_ascent_dir(last, wrap_reverse, true, b, size, margin_start, margin_end)
+}
+
+/// Blink `DetermineBaselineGroup` + `BaselineAscent` 的一般形式：`same_dir` 表示基线书写模式的
+/// 块起点与容器交叉起点同侧（平行上下文中为「与容器同一书写模式」，非平行上下文中为 LTR）；
+/// 不同侧时主 / 次组再交换一次。`b` 是在基线书写模式中从项目块起始边框边量起的基线。
+fn baseline_ascent_dir(
+    last: bool,
+    wrap_reverse: bool,
+    same_dir: bool,
+    b: f64,
+    size: f64,
+    margin_start: f64,
+    margin_end: f64,
+) -> (bool, f64) {
+    let b = if wrap_reverse != last { size - b } else { b };
+    let major = (wrap_reverse == last) == same_dir;
     (major, if major { margin_start } else { margin_end } + b)
 }
 
@@ -1100,6 +1113,19 @@ impl LayoutContext<'_> {
                     if let Some(r) = self.box_rects.get_mut(&c) {
                         r.height = snap_layout_unit(items[idx].target + vp);
                     }
+                } else if align == CrossAlign::Stretch {
+                    // 匿名项目的交叉尺寸总是 auto（无外边距、边框），同样以行交叉尺寸重排。
+                    let w = cross.max(0.0);
+                    if (w - items[idx].cross_content).abs() > 1e-6 {
+                        self.display_items.discard(items[idx].paint_range.clone());
+                        items[idx].cross_content = w;
+                        let it = items[idx].clone();
+                        let (h, first, last) =
+                            self.layout_flex_item_measured(id, &it, content_x, content_y, w);
+                        items[idx].border_cross = h;
+                        items[idx].baseline = first;
+                        items[idx].last_baseline = last;
+                    }
                 }
                 let it = &items[idx];
                 let w = it.cross_content + hp;
@@ -1337,7 +1363,7 @@ impl LayoutContext<'_> {
             let (m, _, _, _) = self.flex_item_mbp(item);
             let margins = m[1] + m[3];
             let fixed = match item.kind {
-                FlexItemKind::Element(c) => self.row_definite_hypothetical(c),
+                FlexItemKind::Element(c) => self.row_definite_hypothetical(c, false),
                 FlexItemKind::Anonymous(_) => None,
             };
             let pick = |c: f64| match fixed {
@@ -1363,28 +1389,54 @@ impl LayoutContext<'_> {
     }
 
     /// 行方向项目在内在尺寸阶段的确定弹性基准尺寸：返回 (基准边框盒尺寸, 假设边框盒尺寸, grow, shrink)；
-    /// 基准尺寸取决于内容（`content`、`auto` 且宽度 `auto`、无法解析的百分比）时返回 `None`。
-    fn row_definite_hypothetical(&mut self, c: NodeId) -> Option<(f64, f64, f64, f64)> {
+    /// 基准尺寸取决于内容（`content`、`auto` 且主尺寸 `auto`、无法解析的百分比）时返回 `None`。
+    /// `vertical` 为竖排容器的 row：主轴是物理高度，主尺寸属性取 `height / min-height / max-height`，
+    /// 内容最小尺寸取项目行内方向（物理高度）的 min-content。
+    fn row_definite_hypothetical(
+        &mut self,
+        c: NodeId,
+        vertical: bool,
+    ) -> Option<(f64, f64, f64, f64)> {
         let s = self.style(c).clone();
         if s.flex_ext.basis_content {
             return None;
         }
-        let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
+        let (main_size, min_size, max_size, hp) = if vertical {
+            (
+                s.height,
+                s.min_height,
+                s.max_height,
+                s.padding[0] + s.padding[2] + s.border_width[0] + s.border_width[2],
+            )
+        } else {
+            (
+                s.width,
+                s.min_width,
+                s.max_width,
+                s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3],
+            )
+        };
         let basis = match s.flex_basis {
-            LengthOrAuto::Auto => s.width,
+            LengthOrAuto::Auto => main_size,
             b => b,
         };
         let base = Self::to_content_size(self.resolve_length_raw(basis, None)?, hp, s.box_sizing);
         let specified = self
-            .resolve_length_raw(s.width, None)
+            .resolve_length_raw(main_size, None)
             .map(|v| Self::to_content_size(v, hp, s.box_sizing));
         let max_w = self
-            .resolve_max_size_content(s.max_width, None, hp, s.box_sizing, None)
+            .resolve_max_size_content(max_size, None, hp, s.box_sizing, None)
             .unwrap_or(f64::INFINITY);
-        let min_w = match s.min_width {
+        let min_w = match min_size {
             MinSize::Auto if s.overflow_scroll_or_clip => 0.0,
             MinSize::Auto => {
-                let content = self.intrinsic_widths(c).0;
+                let content = if !vertical {
+                    self.intrinsic_widths(c).0
+                } else if s.writing_mode == WritingMode::HorizontalTb {
+                    (self.measure_orthogonal_block(c).height - hp).max(0.0)
+                } else {
+                    self.vertical_intrinsic_heights(c).0
+                };
                 let mut auto_min = specified.map_or(content, |sp| sp.min(content));
                 if max_w.is_finite() {
                     auto_min = auto_min.min(max_w);
@@ -1490,13 +1542,26 @@ fn vertical_logical<T: Copy>(v: [T; 4], ltr: bool, lr: bool) -> [T; 4] {
     [is, ie, bs, be]
 }
 
+/// 竖排弹性项目的一次排版结果：物理边框盒尺寸与首末基线。基线在项目自身书写模式中从边框盒
+/// 块起点量起：竖排项目为距块起始边（rl 右缘 / lr 左缘）的物理 x 距离，横排项目为距上边框的 y 距离。
+#[derive(Debug, Clone, Copy)]
+struct VItemBox {
+    w: f64,
+    h: f64,
+    first: Option<f64>,
+    last: Option<f64>,
+}
+
 impl LayoutContext<'_> {
     /// 竖排（`vertical-rl` / `vertical-lr`）弹性容器。弹性算法与横排相同，只是轴映射不同：
     /// 行内轴沿物理 y（LTR 自上而下），块轴沿物理 x（rl 自右向左、lr 自左向右）；
     /// `row` 的主轴是行内轴，`column` 的主轴是块轴。先在逻辑空间求偏移，最后按容器最终块尺寸
     /// 映射到物理坐标。返回 (内容区块尺寸 = 物理宽度, 自然块尺寸)。
     ///
-    /// 基线对齐在竖排中按起点处理（竖排项目的中央基线尚未从行盒传出）。
+    /// 基线对齐按 Blink `DetermineBaselineWritingMode`：`row` 是平行对齐上下文（交叉轴为块轴），
+    /// 竖排项目读自身的 central 基线、横排项目按容器书写模式合成；`column` 是非平行上下文
+    /// （交叉轴为行内轴），基线书写模式恒为 horizontal-tb，横排项目读自身字母基线、竖排项目合成。
+    /// 容器自身的首末基线写入 `vertical_baselines`（相对内容块起点）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_vertical_flex(
         &mut self,
@@ -1533,30 +1598,19 @@ impl LayoutContext<'_> {
         } else {
             (inline_gap, block_gap)
         };
+        // 交叉轴逻辑起止边在 `vertical_logical` 结果中的下标。
+        let (cs, ce) = if is_column { (0, 1) } else { (2, 3) };
 
         // 1. 交叉尺寸先定（column：行内尺寸），排版求自然尺寸，再求弹性基准尺寸与假设主尺寸。
         let mut aligns: Vec<(CrossAlign, bool)> = Vec::with_capacity(items.len());
-        // 每个项目的物理 (宽, 高) 边框盒。
+        // 每个项目的物理 (宽, 高) 边框盒与首末基线。
         let mut sizes: Vec<(f64, f64)> = Vec::with_capacity(items.len());
+        let mut vbase: Vec<(Option<f64>, Option<f64>)> = Vec::with_capacity(items.len());
         for it in items.iter_mut() {
             let (m, ma, hp, vp) = self.flex_item_mbp(it);
             let lm = vertical_logical(m, ltr, lr);
             let la = vertical_logical(ma, ltr, lr);
-            let (align, safe) = self.flex_cross_align(
-                style,
-                it,
-                if is_column {
-                    la[0] || la[1]
-                } else {
-                    la[2] || la[3]
-                },
-            );
-            // 竖排中的基线对齐按起点 / 终点处理。
-            let align = match align {
-                CrossAlign::Baseline { last: false } => CrossAlign::Start,
-                CrossAlign::Baseline { last: true } => CrossAlign::End,
-                a => a,
-            };
+            let (align, safe) = self.flex_cross_align(style, it, la[cs] || la[ce]);
             aligns.push((align, safe));
             let (min_i, max_i) = self.vflex_inline_intrinsic(id, it);
             let s = match it.kind {
@@ -1583,11 +1637,12 @@ impl LayoutContext<'_> {
                     self.clamp_content_height(raw, s, Some(inline_size), vp)
                 });
                 let paint_start = self.display_items.len();
-                let (bw, bh) = self.vflex_layout_item(id, it, specified_w, h, inline_size, wm);
+                let r = self.vflex_layout_item(id, it, specified_w, h, inline_size, wm);
                 it.paint_range = paint_start..self.display_items.len();
-                sizes.push((bw, bh));
+                sizes.push((r.w, r.h));
+                vbase.push((r.first, r.last));
                 it.cross_content = h;
-                let natural = (bw - hp).max(0.0);
+                let natural = (r.w - hp).max(0.0);
                 it.main_mbp = lm[2] + lm[3] + hp;
                 match &s {
                     Some(s) => {
@@ -1671,6 +1726,7 @@ impl LayoutContext<'_> {
                     }
                 }
                 sizes.push((0.0, 0.0));
+                vbase.push((None, None));
             }
             it.hypothetical = it.base.clamp(it.min_main, it.max_main.max(it.min_main));
         }
@@ -1704,7 +1760,8 @@ impl LayoutContext<'_> {
             }
         }
 
-        // 3. 按最终主尺寸排版（row：首次排版；column：主尺寸变化时重排），求行交叉尺寸。
+        // 3. 按最终主尺寸排版（row：首次排版；column：主尺寸变化时以新块尺寸重排，
+        //    匿名项目同样按新主尺寸重排），求行交叉尺寸。
         for idx in 0..items.len() {
             let (_, _, hp, _) = self.flex_item_mbp(&items[idx]);
             let it = items[idx].clone();
@@ -1712,7 +1769,7 @@ impl LayoutContext<'_> {
                 if (sizes[idx].0 - hp - it.target).abs() > 1e-6 {
                     self.display_items.discard(it.paint_range.clone());
                     let paint_start = self.display_items.len();
-                    sizes[idx] = self.vflex_layout_item(
+                    let r = self.vflex_layout_item(
                         id,
                         &it,
                         Some(it.target),
@@ -1720,6 +1777,8 @@ impl LayoutContext<'_> {
                         inline_size,
                         wm,
                     );
+                    sizes[idx] = (r.w, r.h);
+                    vbase[idx] = (r.first, r.last);
                     items[idx].paint_range = paint_start..self.display_items.len();
                 }
             } else {
@@ -1732,29 +1791,55 @@ impl LayoutContext<'_> {
                     FlexItemKind::Anonymous(_) => None,
                 };
                 let paint_start = self.display_items.len();
-                sizes[idx] =
-                    self.vflex_layout_item(id, &it, specified_w, it.target, inline_size, wm);
+                let r = self.vflex_layout_item(id, &it, specified_w, it.target, inline_size, wm);
+                sizes[idx] = (r.w, r.h);
+                vbase[idx] = (r.first, r.last);
                 items[idx].paint_range = paint_start..self.display_items.len();
-                items[idx].cross_content = (sizes[idx].0 - hp).max(0.0);
+                items[idx].cross_content = (r.w - hp).max(0.0);
             }
         }
-        let mut line_cross: Vec<f64> = lines
-            .iter()
-            .map(|(range, _)| {
-                range
-                    .clone()
-                    .map(|idx| {
-                        let (m, _, _, _) = self.flex_item_mbp(&items[idx]);
-                        let lm = vertical_logical(m, ltr, lr);
-                        if is_column {
-                            sizes[idx].1 + lm[0] + lm[1]
-                        } else {
-                            sizes[idx].0 + lm[2] + lm[3]
-                        }
-                    })
-                    .fold(0.0, f64::max)
-            })
-            .collect();
+        // 行交叉尺寸：普通项目取外交叉尺寸，基线对齐项目按主 / 次基线共享组取上下段之和。
+        let mut line_cross: Vec<f64> = Vec::with_capacity(lines.len());
+        let mut groups: Vec<BaselineGroups> = Vec::with_capacity(lines.len());
+        for (range, _) in &lines {
+            let mut cross: f64 = 0.0;
+            let mut g: BaselineGroups = [None, None];
+            for idx in range.clone() {
+                let (m, _, _, _) = self.flex_item_mbp(&items[idx]);
+                let lm = vertical_logical(m, ltr, lr);
+                let size = if is_column {
+                    sizes[idx].1
+                } else {
+                    sizes[idx].0
+                };
+                let outer = size + lm[cs] + lm[ce];
+                if let CrossAlign::Baseline { last } = aligns[idx].0 {
+                    let (major, ascent) = self.vflex_baseline_ascent(
+                        &items[idx],
+                        last,
+                        is_column,
+                        wm,
+                        ltr,
+                        wrap_reverse,
+                        sizes[idx],
+                        vbase[idx],
+                        (lm[cs], lm[ce]),
+                    );
+                    let span = VExtent {
+                        ascent,
+                        descent: outer - ascent,
+                    };
+                    unite_group(&mut g, major, span);
+                } else {
+                    cross = cross.max(outer);
+                }
+            }
+            for e in g.iter().flatten() {
+                cross = cross.max(e.ascent + e.descent);
+            }
+            line_cross.push(cross);
+            groups.push(g);
+        }
         let natural_cross =
             line_cross.iter().sum::<f64>() + line_gap * lines.len().saturating_sub(1) as f64;
         let content_cross = if is_column {
@@ -1765,8 +1850,9 @@ impl LayoutContext<'_> {
         let line_offsets = align_lines(style, &mut line_cross, content_cross, line_gap, multi);
         let block_size = if is_column { inner_main } else { content_cross };
 
-        // 4. 逐行放置。
+        // 4. 逐行放置。`block_pos` 记录各项目边框盒块起点距容器内容块起点的逻辑距离。
         let justify = ContentAlign::justify(style, is_column);
+        let mut block_pos: Vec<f64> = vec![0.0; items.len()];
         for (li, (range, _)) in lines.iter().enumerate() {
             let cross = line_cross[li];
             let slots: Vec<MainSlot> = range
@@ -1790,23 +1876,32 @@ impl LayoutContext<'_> {
             for (k, idx) in range.clone().enumerate() {
                 let (m, ma, hp, vp) = self.flex_item_mbp(&items[idx]);
                 let (lm, la) = (vertical_logical(m, ltr, lr), vertical_logical(ma, ltr, lr));
-                let (cs, ce) = if is_column { (0, 1) } else { (2, 3) };
                 let (align, safe) = aligns[idx];
-                // 拉伸：交叉尺寸属性为 auto 时以行交叉尺寸减外边距重排。
-                if let (CrossAlign::Stretch, FlexItemKind::Element(c)) = (align, &items[idx].kind) {
-                    let c = *c;
-                    let s = self.style(c).clone();
+                // 拉伸：交叉尺寸属性为 auto 时以行交叉尺寸减外边距重排；匿名项目的交叉尺寸
+                // 总是 auto，同样拉伸（Blink 中匿名块项目的 `align-self` 随容器为 normal）。
+                if align == CrossAlign::Stretch {
+                    let (auto_cross, s) = match items[idx].kind {
+                        FlexItemKind::Element(c) => {
+                            let s = self.style(c).clone();
+                            let auto = if is_column {
+                                matches!(s.height, LengthOrAuto::Auto)
+                            } else {
+                                matches!(s.width, LengthOrAuto::Auto)
+                            };
+                            (auto, Some(s))
+                        }
+                        FlexItemKind::Anonymous(_) => (true, None),
+                    };
                     let it = items[idx].clone();
-                    if is_column && matches!(s.height, LengthOrAuto::Auto) {
-                        let h = self.clamp_content_height(
-                            (cross - lm[0] - lm[1] - vp).max(0.0),
-                            &s,
-                            Some(inline_size),
-                            vp,
-                        );
+                    if auto_cross && is_column {
+                        let raw = (cross - lm[0] - lm[1] - vp).max(0.0);
+                        let h = s.as_ref().map_or(raw, |s| {
+                            self.clamp_content_height(raw, s, Some(inline_size), vp)
+                        });
                         if (sizes[idx].1 - vp - h).abs() > 1e-6 {
                             self.display_items.discard(it.paint_range.clone());
-                            sizes[idx] = self.vflex_layout_item(
+                            let paint_start = self.display_items.len();
+                            let r = self.vflex_layout_item(
                                 id,
                                 &it,
                                 Some(it.target),
@@ -1814,17 +1909,19 @@ impl LayoutContext<'_> {
                                 inline_size,
                                 wm,
                             );
+                            sizes[idx] = (r.w, r.h);
+                            vbase[idx] = (r.first, r.last);
+                            items[idx].paint_range = paint_start..self.display_items.len();
                         }
-                    } else if !is_column && matches!(s.width, LengthOrAuto::Auto) {
-                        let w = self.clamp_content_width(
-                            (cross - lm[2] - lm[3] - hp).max(0.0),
-                            &s,
-                            content_cross,
-                            hp,
-                        );
+                    } else if auto_cross {
+                        let raw = (cross - lm[2] - lm[3] - hp).max(0.0);
+                        let w = s
+                            .as_ref()
+                            .map_or(raw, |s| self.clamp_content_width(raw, s, content_cross, hp));
                         if (sizes[idx].0 - hp - w).abs() > 1e-6 {
                             self.display_items.discard(it.paint_range.clone());
-                            sizes[idx] = self.vflex_layout_item(
+                            let paint_start = self.display_items.len();
+                            let r = self.vflex_layout_item(
                                 id,
                                 &it,
                                 Some(w),
@@ -1832,6 +1929,9 @@ impl LayoutContext<'_> {
                                 inline_size,
                                 wm,
                             );
+                            sizes[idx] = (r.w, r.h);
+                            vbase[idx] = (r.first, r.last);
+                            items[idx].paint_range = paint_start..self.display_items.len();
                         }
                     }
                 }
@@ -1847,10 +1947,30 @@ impl LayoutContext<'_> {
                     line_offsets[li] + start
                 } else {
                     let space = cross - cross_size - lm[cs] - lm[ce];
+                    let baseline = match align {
+                        CrossAlign::Baseline { last } => {
+                            let (major, ascent) = self.vflex_baseline_ascent(
+                                &items[idx],
+                                last,
+                                is_column,
+                                wm,
+                                ltr,
+                                wrap_reverse,
+                                sizes[idx],
+                                vbase[idx],
+                                (lm[cs], lm[ce]),
+                            );
+                            let max_ascent =
+                                groups[li][usize::from(!major)].map_or(ascent, |g| g.ascent);
+                            (major, max_ascent - ascent)
+                        }
+                        _ => (true, 0.0),
+                    };
                     line_offsets[li]
-                        + cross_offset(align, space, safe, wrap_reverse, (true, 0.0))
+                        + cross_offset(align, space, safe, wrap_reverse, baseline)
                         + lm[cs]
                 };
+                block_pos[idx] = if is_column { offs[k] } else { cross_logical };
                 // 逻辑偏移 → 物理坐标。
                 let (inline_off, inline_len, block_off, block_len) = if is_column {
                     (cross_logical, bh, offs[k], bw)
@@ -1872,7 +1992,111 @@ impl LayoutContext<'_> {
                 self.shift_nodes(&nodes, x - cur_x, y - cur_y);
             }
         }
+
+        // 容器首末基线（容器书写模式，Blink `BaselineAccumulator`）：row 先取首 / 末行的基线共享组，
+        // 都没有时与 column 一样取首行第一个 / 末行最后一个放置的项目；项目与容器书写模式不同或
+        // 没有行盒时按 central 从块尺寸中线合成。
+        let own: Vec<(f64, f64)> = (0..items.len())
+            .map(|idx| {
+                let same = match items[idx].kind {
+                    FlexItemKind::Element(c) => self.style(c).writing_mode == wm,
+                    FlexItemKind::Anonymous(_) => true,
+                };
+                let synth = lu_div(sizes[idx].0, 2);
+                if same {
+                    (vbase[idx].0.unwrap_or(synth), vbase[idx].1.unwrap_or(synth))
+                } else {
+                    (synth, synth)
+                }
+            })
+            .collect();
+        let n_lines = lines.len();
+        let line_order: Vec<usize> = if wrap_reverse {
+            (0..n_lines).rev().collect()
+        } else {
+            (0..n_lines).collect()
+        };
+        let placed_first = |r: &Range<usize>| if flex_reverse { r.end - 1 } else { r.start };
+        let placed_last = |r: &Range<usize>| if flex_reverse { r.start } else { r.end - 1 };
+        let first_fallback = line_order.first().map(|&l| {
+            let i = placed_first(&lines[l].0);
+            block_pos[i] + own[i].0
+        });
+        let last_fallback = line_order.last().map(|&l| {
+            let i = placed_last(&lines[l].0);
+            block_pos[i] + own[i].1
+        });
+        let (first_baseline, last_baseline) = if is_column {
+            (first_fallback, last_fallback)
+        } else {
+            container_baselines(
+                &line_order,
+                &groups,
+                &line_offsets,
+                &line_cross,
+                first_fallback,
+                last_fallback,
+            )
+        };
+        match first_baseline {
+            Some(f) => {
+                self.vertical_baselines
+                    .insert(id, (f, last_baseline.unwrap_or(f)));
+            }
+            None => {
+                self.vertical_baselines.remove(&id);
+            }
+        }
         (block_size, if is_column { max_sum } else { natural_cross })
+    }
+
+    /// 竖排弹性项目的基线上段（Blink `BaselineAscent` / `SynthesizedBaselineAscent`）。
+    /// `size` 为物理边框盒 (宽, 高)，`base` 为 `VItemBox` 的首末基线，`margins` 为交叉轴逻辑起止外边距。
+    #[allow(clippy::too_many_arguments)]
+    fn vflex_baseline_ascent(
+        &self,
+        it: &FlexItem,
+        last: bool,
+        is_column: bool,
+        wm: WritingMode,
+        ltr: bool,
+        wrap_reverse: bool,
+        size: (f64, f64),
+        base: (Option<f64>, Option<f64>),
+        margins: (f64, f64),
+    ) -> (bool, f64) {
+        let item_wm = match it.kind {
+            FlexItemKind::Element(c) => self.style(c).writing_mode,
+            FlexItemKind::Anonymous(_) => wm,
+        };
+        let (same_dir, block_size, real) = if is_column {
+            // 非平行上下文：基线书写模式为 horizontal-tb，主组随容器方向（LTR 为交叉起点）；
+            // 只有横排项目能直接读出基线。
+            let real = if item_wm == WritingMode::HorizontalTb {
+                base
+            } else {
+                (None, None)
+            };
+            (ltr, size.1, real)
+        } else if item_wm.is_vertical() {
+            // 平行上下文、平行项目：读项目自身书写模式的基线；块起点与容器不同侧时归次组。
+            (item_wm == wm, size.0, base)
+        } else {
+            // 平行上下文、正交项目：按容器书写模式读取，书写模式不同只能合成。
+            (true, size.0, (None, None))
+        };
+        // 竖排容器的字体基线是 central：合成基线位于块尺寸中线（LayoutUnit 截断除法）。
+        let synthesized = lu_div(block_size, 2);
+        let b = (if last { real.1 } else { real.0 }).unwrap_or(synthesized);
+        baseline_ascent_dir(
+            last,
+            wrap_reverse,
+            same_dir,
+            b,
+            block_size,
+            margins.0,
+            margins.1,
+        )
     }
 
     /// 竖排弹性项目内容区的行内（物理高度）(min-content, max-content)。
@@ -1897,7 +2121,8 @@ impl LayoutContext<'_> {
         }
     }
 
-    /// 以给定内容区物理宽（`None` 为按内容）与高把竖排弹性项目排在原点，返回物理边框盒 (宽, 高)。
+    /// 以给定内容区物理宽（`None` 为按内容）与高把竖排弹性项目排在原点，返回物理边框盒与首末基线。
+    /// 匿名项目同样服从给定宽度（块尺寸），主尺寸变化后按新尺寸重排其中的列。
     fn vflex_layout_item(
         &mut self,
         container: NodeId,
@@ -1906,21 +2131,23 @@ impl LayoutContext<'_> {
         phys_h: f64,
         inline_size: f64,
         wm: WritingMode,
-    ) -> (f64, f64) {
+    ) -> VItemBox {
         match &it.kind {
             FlexItemKind::Element(c) => {
                 let c = *c;
                 let cs = self.style(c).clone();
                 let hp = cs.padding[1] + cs.padding[3] + cs.border_width[1] + cs.border_width[3];
-                if cs.writing_mode == WritingMode::HorizontalTb {
+                let (first, last) = if cs.writing_mode == WritingMode::HorizontalTb {
                     let w = phys_w.unwrap_or_else(|| {
                         self.resolve_orthogonal_horizontal_content_width(c, &cs)
                     });
                     self.width_override.insert(c, w);
                     self.height_override.insert(c, phys_h);
-                    self.layout_block(c, 0.0, 0.0, w + hp + cs.margin[1] + cs.margin[3], true);
+                    let res =
+                        self.layout_block(c, 0.0, 0.0, w + hp + cs.margin[1] + cs.margin[3], true);
                     self.height_override.remove(&c);
                     self.width_override.remove(&c);
+                    (res.first_baseline, res.last_baseline)
                 } else {
                     if let Some(w) = phys_w {
                         self.width_override.insert(c, w);
@@ -1938,15 +2165,33 @@ impl LayoutContext<'_> {
                     if phys_w.is_some() {
                         self.width_override.remove(&c);
                     }
-                }
+                    (
+                        self.vertical_first_baseline(c, cs.writing_mode),
+                        self.vertical_last_baseline(c, cs.writing_mode),
+                    )
+                };
                 let r = self.box_rects.get(&c).copied().unwrap_or_default();
-                (r.width, r.height)
+                VItemBox {
+                    w: r.width,
+                    h: r.height,
+                    first,
+                    last,
+                }
             }
             FlexItemKind::Anonymous(nodes) => {
                 let nodes = nodes.clone();
+                // 行内排版把基线记在容器名下（相对内容块起点；匿名项目在原点、无边框，即边框盒块起点），
+                // 读出后立即移除，容器自身的基线在弹性布局结束时另行写入。
+                self.vertical_baselines.remove(&container);
                 let w = self
-                    .layout_inline_vertical_nodes(container, &nodes, 0.0, 0.0, phys_h, None, wm);
-                (w, phys_h)
+                    .layout_inline_vertical_nodes(container, &nodes, 0.0, 0.0, phys_h, phys_w, wm);
+                let b = self.vertical_baselines.remove(&container);
+                VItemBox {
+                    w: phys_w.unwrap_or(w),
+                    h: phys_h,
+                    first: b.map(|b| b.0),
+                    last: b.map(|b| b.1),
+                }
             }
         }
     }
@@ -1960,7 +2205,9 @@ impl LayoutContext<'_> {
     }
 
     /// 竖排弹性容器内容区的行内（物理高度）(min-content, max-content)：
-    /// `row` 主轴是行内轴，单行时累加、多行时 min 取最大单项；`column` 取各项最大值。
+    /// `column` 取各项最大值；`row` 主轴是行内轴，与横排行容器同一机制（Blink
+    /// `ComputeMinMaxSizeOfRowContainer`）：单行时累加、多行时 min 取最大单项，弹性基准尺寸确定
+    /// 且无法朝内容贡献方向伸缩的项目贡献其假设主尺寸。
     pub(super) fn vertical_flex_intrinsic_heights(
         &mut self,
         id: NodeId,
@@ -1987,12 +2234,35 @@ impl LayoutContext<'_> {
             return (largest_min, largest_max.max(largest_min));
         }
         let gaps = style.gap * items.len().saturating_sub(1) as f64;
-        let max = contrib.iter().map(|c| c.1).sum::<f64>() + gaps;
+        let mut min_sum = 0.0;
+        let mut max_sum = 0.0;
+        for (item, &(mn, mx)) in items.iter().zip(&contrib) {
+            let (m, _, _, _) = self.flex_item_mbp(item);
+            // 竖排 row 的主轴外边距是上下外边距。
+            let margins = m[0] + m[2];
+            let fixed = match item.kind {
+                FlexItemKind::Element(c) => self.row_definite_hypothetical(c, true),
+                FlexItemKind::Anonymous(_) => None,
+            };
+            let pick = |c: f64| match fixed {
+                Some((base, hyp, grow, shrink))
+                    if (c > base && grow == 0.0) || (c < base && shrink == 0.0) =>
+                {
+                    hyp
+                }
+                _ => c,
+            };
+            if !style.flex_wrap {
+                min_sum += pick(mn - margins) + margins;
+            }
+            max_sum += pick(mx - margins) + margins;
+        }
         let min = if style.flex_wrap {
             largest_min
         } else {
-            contrib.iter().map(|c| c.0).sum::<f64>() + gaps
+            min_sum + gaps
         };
-        (min, max.max(min))
+        let max = (max_sum + gaps).max(min);
+        (min.max(0.0), max.max(0.0))
     }
 }

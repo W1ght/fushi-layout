@@ -148,15 +148,19 @@ impl Collapsed {
                 .map(|r| Self::width(self.inline_line(c, r)))
                 .fold(0., f64::max)
         };
+        // Blink `GetCellBorders`：边宽先取 `LayoutUnit(width)`，再按 LayoutUnit 整除 2
+        // （奇数个 1/64 px 时向零截断，两半之和比原宽少 1/64 px）。
+        let half = |w: f64| super::table_algo::px(super::table_algo::lu(w) / 2);
         [
-            along_block(row) * 0.5,
-            along_inline(column + span) * 0.5,
-            along_block(row + rows) * 0.5,
-            along_inline(column) * 0.5,
+            half(along_block(row)),
+            half(along_inline(column + span)),
+            half(along_block(row + rows)),
+            half(along_inline(column)),
         ]
     }
 
-    /// 表格外缘的一半边宽（逻辑序），用作合并模型下表格自身的边框。
+    /// 表格外缘的一半边宽（逻辑序），用作合并模型下表格自身的边框（`UpdateTableBorder`：
+    /// 对整张网格调用 `GetCellBorders(0, 0, 行数, 列数)`，每条外缘取沿边最宽的一段再整除 2）。
     pub fn table_half(&self) -> [f64; 4] {
         if self.rows == 0 || self.columns == 0 {
             return [0.; 4];

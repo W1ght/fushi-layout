@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>单元格最小宽度：固定 width 不抬高 min，max-width 同时压低 min 与 max（Blink CreateCellInlineConstraint）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 10px; border-spacing: 2px; }
+td { border: 1px solid #333; padding: 2px; }
+.narrow { width: 120px; }
+</style>
+</head>
+<body>
+<!-- 指定宽度 10px 小于内容最小宽度：列宽取内容最小宽度，而不是 10px。 -->
+<table>
+  <tr><td style="width: 10px">lantern</td><td>ok</td></tr>
+</table>
+<!-- 表格太窄：两个固定宽度列都回落到各自的内容最小宽度。 -->
+<table class="narrow">
+  <tr><td style="width: 200px">pebble harbor</td><td style="width: 200px">quiet orchard</td></tr>
+</table>
+<!-- max-width 小于内容最小宽度：最小宽度被 max-width 压低，内容溢出单元格。 -->
+<table class="narrow">
+  <tr><td style="max-width: 20px">windmill</td><td>meadow path</td></tr>
+</table>
+<!-- border-box 的指定宽度不小于边框加内边距。 -->
+<table>
+  <tr><td style="width: 3px; padding: 0 6px; box-sizing: border-box"></td><td style="width: 30px">x</td></tr>
+</table>
+<!-- min-width 抬高最小宽度，width 不抬高。 -->
+<table class="narrow">
+  <tr><td style="min-width: 70px">a</td><td style="width: 90px">b</td><td>c</td></tr>
+</table>
+</body>
+</html>
