@@ -203,4 +203,4 @@ features = ["line-break"]
 [scripts.emoji]
 name = "Emoji"
 tier = 1
-features = ["zwj-sequences", "variation-selectors", "font-fallback"]
+features = ["zwj-sequences", "variation-selectors", "font-fallback", "bitmap-glyphs"]
