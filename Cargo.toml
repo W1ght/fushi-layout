@@ -25,7 +25,8 @@ html5ever = "0.29"
 icu_properties = "1.5"
 icu_segmenter = "1.5"
 png = "0.17"
-rustybuzz = "0.20"
+# 关掉默认的 `std` 特性：否则 ttf-parser 也开 std，COLR 变换的 cos / sin / tan 走平台 libm（见 third_party/dependency_audit.json）。
+rustybuzz = { version = "0.20", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 encoding_rs = "0.8"
