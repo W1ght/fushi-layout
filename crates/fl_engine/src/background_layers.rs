@@ -33,9 +33,7 @@ pub(crate) enum BgSize {
     Explicit(SizeAxis, SizeAxis),
 }
 
-/// `background-repeat` 的单轴关键字（与 CSS 关键字同名）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(clippy::enum_variant_names)]
 pub(crate) enum Repeat {
     Repeat,
     Space,

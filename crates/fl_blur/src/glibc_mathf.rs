@@ -469,10 +469,8 @@ pub fn log2f(x: f32) -> f32 {
             return x;
         }
         if (ix & 0x8000_0000) != 0 || ix.wrapping_mul(2) >= 0xff00_0000 {
-            // __math_invalidf(x)：(x - x) / (x - x)，有意产生 NaN（负数）或传播 NaN 载荷。
-            #[allow(clippy::eq_op)]
-            let invalid = (x - x) / (x - x);
-            return invalid;
+            // __math_invalidf(x)：(x - x) / (x - x)。
+            return (x - x) / (x - x);
         }
         // 次正规数先规格化。
         ix = (x * f32::from_bits(0x4b00_0000)).to_bits();

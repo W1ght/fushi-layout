@@ -102,11 +102,7 @@ fn approx_pow2(x: f32) -> f32 {
     let mut approx = nmad(f, 1.490129070, x + 121.274057500);
     approx += 27.728023300 / (4.84252568 - f);
     approx *= (1u32 << 23) as f32;
-    // 不能换成 `clamp`：NaN 经 `max` 得 0（`clamp` 会保留 NaN）。
-    #[allow(clippy::manual_clamp)]
-    {
-        approx = approx.max(0.).min(INFINITY_BITS);
-    }
+    approx = approx.max(0.).min(INFINITY_BITS);
     f32::from_bits(approx.round_ties_even() as u32)
 }
 
