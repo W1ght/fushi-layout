@@ -67,7 +67,8 @@ enum Shape {
     Inset {
         /// 上、右、下、左。
         sides: [LengthPercentage; 4],
-        radii: Option<[[LengthPercentage; 2]; 4]>,
+        /// 装箱：八个圆角分量使该变体远大于其余变体（clippy::large_enum_variant）。
+        radii: Option<Box<[[LengthPercentage; 2]; 4]>>,
     },
     Circle {
         radius: ShapeRadius,
@@ -270,7 +271,7 @@ fn parse_inset(args: &str, ctx: LengthContext) -> Option<Shape> {
     };
     Some(Shape::Inset {
         sides: order.map(|i| values[i].clone()),
-        radii,
+        radii: radii.map(Box::new),
     })
 }
 
@@ -832,7 +833,7 @@ mod svg_path {
             last_cubic = cubic;
             last_quad = quad;
             // 同一命令可以重复跟多组参数；Z 之后必须是新命令。
-            if command.to_ascii_uppercase() != b'Z' && lx.at_number() {
+            if !command.eq_ignore_ascii_case(&b'Z') && lx.at_number() {
                 continue;
             }
             lx.skip();

@@ -576,10 +576,6 @@ impl Scene {
             });
         self.commands.push(Command::Image { resource, rect });
     }
-    pub fn text(&mut self, runs: &mut PaintRuns, id: NodeId) {
-        self.text_shadowed(runs, id, &[]);
-    }
-
     /// 带 `text-shadow` 的文字。与 Blink 逐个文字片段开带投影滤镜的图层一致，
     /// 每个字形段和装饰线各占一个 `push_shadow` 图层；没有产出命令的图层不保留。
     pub fn text_shadowed(&mut self, runs: &mut PaintRuns, id: NodeId, shadows: &[DropShadow]) {
@@ -1111,7 +1107,7 @@ mod ink_tests {
         ));
         // 模拟弹性布局中的最终平移。遮挡区的左界投到 20，而线起点在 19.96875。
         runs.translate_lines(0..1, 20. - 2. / 64., 4.);
-        scene.text(&mut runs, 0);
+        scene.text_shadowed(&mut runs, 0, &[]);
         assert!(scene.legacy.is_empty());
         let [Command::Box { rect, .. }] = scene.commands.as_slice() else {
             panic!("应保留裁剪处的首像素")
