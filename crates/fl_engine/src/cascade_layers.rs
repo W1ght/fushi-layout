@@ -13,7 +13,6 @@ use super::UNLAYERED;
 #[derive(Debug, Clone)]
 struct Layer {
     name: Option<String>,
-    parent: u32,
     children: Vec<u32>,
 }
 
@@ -37,7 +36,6 @@ impl LayerTree {
         let id = self.nodes.len() as u32;
         self.nodes.push(Layer {
             name,
-            parent,
             children: Vec::new(),
         });
         if parent == UNLAYERED {
@@ -109,9 +107,11 @@ impl LayerTree {
         let mut parts = Vec::new();
         let mut cur = id;
         while cur != UNLAYERED {
-            let n = &self.nodes[cur as usize];
-            parts.push(n.name.clone().unwrap_or_default());
-            cur = n.parent;
+            parts.push(self.nodes[cur as usize].name.clone().unwrap_or_default());
+            // 层树不存父指针：在各层的子表里找到 `cur` 的父层，找不到即为根下的顶层。
+            cur = (0..self.nodes.len() as u32)
+                .find(|&p| self.nodes[p as usize].children.contains(&cur))
+                .unwrap_or(UNLAYERED);
         }
         parts.reverse();
         parts.join(".")

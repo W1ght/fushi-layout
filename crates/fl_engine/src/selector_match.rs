@@ -54,7 +54,10 @@ pub(super) struct MatchEnv {
 
 /// 解析样式规则的选择器列表（`nest_parent` 为 CSS 嵌套的父规则选择器）。非法时返回 `None`，
 /// 调用方应丢弃整条规则。
-pub(super) fn parse_rule_selectors(text: &str, nest_parent: Option<&[Complex]>) -> Option<Vec<Complex>> {
+pub(super) fn parse_rule_selectors(
+    text: &str,
+    nest_parent: Option<&[Complex]>,
+) -> Option<Vec<Complex>> {
     fl_selectors::parse_selector_list(
         text,
         &ParseOptions {
@@ -93,7 +96,9 @@ fn matches_chain(
     }
     let comb = parts[idx].0;
     let prev = &parts[idx - 1].1;
-    let step = |n: NodeId| matches_compound(dom, n, prev, env) && matches_chain(dom, n, parts, idx - 1, env);
+    let step = |n: NodeId| {
+        matches_compound(dom, n, prev, env) && matches_chain(dom, n, parts, idx - 1, env)
+    };
     match comb {
         Combinator::Child => dom.parent_element(cur).is_some_and(step),
         Combinator::Descendant => {

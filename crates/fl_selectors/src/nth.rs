@@ -64,7 +64,10 @@ impl Nth {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let b: i32 = digits.parse::<i64>().ok()?.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let b: i32 = digits
+            .parse::<i64>()
+            .ok()?
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         Some(Nth {
             a,
             b: b.saturating_mul(sign),

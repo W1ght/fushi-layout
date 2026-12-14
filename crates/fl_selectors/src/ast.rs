@@ -6,27 +6,34 @@ use crate::nth::Nth;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
 pub struct Specificity(pub u32, pub u32, pub u32);
 
-impl Specificity {
-    pub const ZERO: Specificity = Specificity(0, 0, 0);
-    pub const ID: Specificity = Specificity(1, 0, 0);
-    pub const CLASS: Specificity = Specificity(0, 1, 0);
-    pub const TYPE: Specificity = Specificity(0, 0, 1);
+/// 分量各自饱和相加。
+impl std::ops::Add for Specificity {
+    type Output = Specificity;
 
-    /// 分量各自饱和相加。
-    pub fn add(self, other: Specificity) -> Specificity {
+    fn add(self, other: Specificity) -> Specificity {
         Specificity(
             self.0.saturating_add(other.0),
             self.1.saturating_add(other.1),
             self.2.saturating_add(other.2),
         )
     }
+}
+
+impl std::ops::AddAssign for Specificity {
+    fn add_assign(&mut self, other: Specificity) {
+        *self = *self + other;
+    }
+}
+
+impl Specificity {
+    pub const ZERO: Specificity = Specificity(0, 0, 0);
+    pub const ID: Specificity = Specificity(1, 0, 0);
+    pub const CLASS: Specificity = Specificity(0, 1, 0);
+    pub const TYPE: Specificity = Specificity(0, 0, 1);
 
     /// 选择器列表里最高的特异性（空列表为零）。
     pub fn max_of(list: &[Complex]) -> Specificity {
-        list.iter()
-            .map(|c| c.specificity)
-            .max()
-            .unwrap_or_default()
+        list.iter().map(|c| c.specificity).max().unwrap_or_default()
     }
 }
 
@@ -368,25 +375,25 @@ impl Compound {
     pub fn specificity(&self) -> Specificity {
         let mut sp = Specificity::ZERO;
         if self.tag.is_some() {
-            sp = sp.add(Specificity::TYPE);
+            sp += Specificity::TYPE;
         }
         for _ in &self.ids {
-            sp = sp.add(Specificity::ID);
+            sp += Specificity::ID;
         }
         for _ in 0..self.classes.len() + self.attrs.len() {
-            sp = sp.add(Specificity::CLASS);
+            sp += Specificity::CLASS;
         }
         for p in &self.pseudos {
-            sp = sp.add(match p {
+            sp += match p {
                 PseudoClass::Where(_) => Specificity::ZERO,
                 PseudoClass::Is(list) | PseudoClass::Not(list) | PseudoClass::Has(list) => {
                     Specificity::max_of(list)
                 }
                 PseudoClass::Nth { of: Some(list), .. } => {
-                    Specificity::CLASS.add(Specificity::max_of(list))
+                    Specificity::CLASS + Specificity::max_of(list)
                 }
                 _ => Specificity::CLASS,
-            });
+            };
         }
         sp
     }
@@ -432,10 +439,10 @@ impl Complex {
     pub fn compute_specificity(&mut self) {
         let mut sp = Specificity::ZERO;
         for (_, c) in &self.parts {
-            sp = sp.add(c.specificity());
+            sp += c.specificity();
         }
         if self.pseudo_element.is_some() {
-            sp = sp.add(Specificity::TYPE);
+            sp += Specificity::TYPE;
         }
         self.specificity = sp;
     }

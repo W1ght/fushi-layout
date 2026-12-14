@@ -11,6 +11,7 @@
 //!   `:where(:scope) { … }`；
 //! - 级联时，作用域接近度（元素到作用域根的代数，越近越优先）排在层之后、特异性之前。
 
+use fl_selectors::tree::Tree;
 use fl_selectors::{Combinator, Complex, Compound, PseudoClass};
 
 use super::selector_match::{matches_selector, parse_rule_selectors, MatchEnv};
@@ -59,9 +60,9 @@ impl ScopeRule {
         };
         let (start, end) = match tokens.as_slice() {
             [] => (None, None),
-            [s] => (Some(inner(*s)?), None),
-            [to, e] if to.eq_ignore_ascii_case("to") => (None, Some(inner(*e)?)),
-            [s, to, e] if to.eq_ignore_ascii_case("to") => (Some(inner(*s)?), Some(inner(*e)?)),
+            [s] => (Some(inner(s)?), None),
+            [to, e] if to.eq_ignore_ascii_case("to") => (None, Some(inner(e)?)),
+            [s, to, e] if to.eq_ignore_ascii_case("to") => (Some(inner(s)?), Some(inner(e)?)),
             _ => return None,
         };
         let start = match start {

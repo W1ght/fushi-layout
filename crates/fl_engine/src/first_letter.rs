@@ -226,10 +226,16 @@ fn flat<T: Tree>(t: &T, n: T::N) -> Vec<T::N> {
 }
 
 fn collapsible_blank<T: Tree>(t: &T, parent: T::N, text: &str) -> bool {
-    let preserve = t
-        .style(parent)
-        .is_some_and(|s| !matches!(s.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine));
-    !preserve && text.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
+    let preserve = t.style(parent).is_some_and(|s| {
+        !matches!(
+            s.white_space,
+            WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine
+        )
+    });
+    !preserve
+        && text
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
 }
 
 enum Step<N> {
@@ -398,7 +404,11 @@ impl Cascade<'_> {
             self.out.get(&id)
         }
     }
-    fn generated(&self, host: NodeId, before: bool) -> Option<&(super::Pseudo, super::generated::Text, ComputedStyle)> {
+    fn generated(
+        &self,
+        host: NodeId,
+        before: bool,
+    ) -> Option<&(super::Pseudo, super::generated::Text, ComputedStyle)> {
         let kind = if before {
             super::Pseudo::Before
         } else {
@@ -610,7 +620,13 @@ mod tests {
 
     #[test]
     fn preserved_newline_blocks_the_letter() {
-        assert_eq!(first_letter_length("\nA", true, &mut Leading::NotStarted), 0);
-        assert_eq!(first_letter_length("\nA", false, &mut Leading::NotStarted), 2);
+        assert_eq!(
+            first_letter_length("\nA", true, &mut Leading::NotStarted),
+            0
+        );
+        assert_eq!(
+            first_letter_length("\nA", false, &mut Leading::NotStarted),
+            2
+        );
     }
 }

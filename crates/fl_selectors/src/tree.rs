@@ -98,7 +98,10 @@ pub fn legacy_case_insensitive_attr(name: &str) -> bool {
 }
 
 fn element_children<'a, T: Tree>(t: &'a T, id: T::Id) -> impl Iterator<Item = T::Id> + 'a {
-    t.children(id).iter().copied().filter(move |&c| t.is_element(c))
+    t.children(id)
+        .iter()
+        .copied()
+        .filter(move |&c| t.is_element(c))
 }
 
 /// 元素在元素兄弟中的 `(1 起序号, 元素兄弟总数)`；按 `kind` 只计同类型、从后往前或带 `of S` 过滤。
@@ -381,8 +384,7 @@ fn disabled_by_fieldset<T: Tree>(t: &T, id: T::Id) -> bool {
     let mut cur = t.parent_element(id);
     while let Some(p) = cur {
         if t.local_name(p) == Some("fieldset") && t.attr(p, "disabled").is_some() {
-            let first_legend =
-                element_children(t, p).find(|&c| t.local_name(c) == Some("legend"));
+            let first_legend = element_children(t, p).find(|&c| t.local_name(c) == Some("legend"));
             if first_legend != Some(child) {
                 return true;
             }
@@ -689,9 +691,16 @@ fn numeric_range<T: Tree>(t: &T, id: T::Id) -> Option<(Option<f64>, Option<f64>,
         return None;
     }
     let ty = input_type(t, id);
-    let num = |s: Option<&str>| s.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+    let num = |s: Option<&str>| {
+        s.and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    };
     match ty.as_str() {
-        "number" => Some((num(t.attr(id, "value")), num(t.attr(id, "min")), num(t.attr(id, "max")))),
+        "number" => Some((
+            num(t.attr(id, "value")),
+            num(t.attr(id, "min")),
+            num(t.attr(id, "max")),
+        )),
         // range 有默认范围 [0, 100]，值被钳制在范围内，因此永不越界。
         "range" => Some((None, Some(0.0), Some(100.0))),
         _ => None,
@@ -789,9 +798,7 @@ pub fn sizzle_form_pseudo<T: Tree>(t: &T, id: T::Id, p: &PseudoClass) -> Option<
     Some(match p {
         PseudoClass::Header => matches!(tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"),
         PseudoClass::Input => matches!(tag.as_str(), "input" | "select" | "textarea" | "button"),
-        PseudoClass::Button => {
-            tag == "button" || (tag == "input" && input_type(t, id) == "button")
-        }
+        PseudoClass::Button => tag == "button" || (tag == "input" && input_type(t, id) == "button"),
         PseudoClass::InputType(want) => {
             tag == "input"
                 && input_type(t, id) == *want
@@ -886,12 +893,7 @@ pub fn structural<T: Tree>(
 }
 
 /// 复合选择器里与环境无关的部分（类型、id、class、属性）是否匹配。伪类由调用方逐个判定。
-pub fn compound_basics_match<T: Tree>(
-    t: &T,
-    id: T::Id,
-    c: &Compound,
-    quirks_mode: bool,
-) -> bool {
+pub fn compound_basics_match<T: Tree>(t: &T, id: T::Id, c: &Compound, quirks_mode: bool) -> bool {
     let Some(local) = t.local_name(id) else {
         return false;
     };
@@ -931,15 +933,13 @@ pub fn compound_basics_match<T: Tree>(
             return false;
         };
         let ok = c.classes.iter().all(|want| {
-            actual
-                .split(|ch: char| matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r'))
-                .any(|tok| {
-                    if quirks_mode {
-                        tok.eq_ignore_ascii_case(want)
-                    } else {
-                        tok == want
-                    }
-                })
+            actual.split([' ', '\t', '\n', '\x0C', '\r']).any(|tok| {
+                if quirks_mode {
+                    tok.eq_ignore_ascii_case(want)
+                } else {
+                    tok == want
+                }
+            })
         });
         if !ok {
             return false;

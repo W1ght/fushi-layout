@@ -407,10 +407,9 @@ impl Parser<'_> {
                 } else if self.opts.dialect == Dialect::Sizzle {
                     // Sizzle 的 identifier 正则允许以数字开头（`[data-x=1]`）。
                     let start = cur.pos;
-                    while cur
-                        .peek()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
-                    {
+                    while cur.peek().is_some_and(|c| {
+                        c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii()
+                    }) {
                         cur.bump();
                     }
                     if cur.pos == start {
@@ -522,12 +521,30 @@ impl Parser<'_> {
             "out-of-range" => P::OutOfRange,
             "defined" => P::Defined,
             // Chrome 158 支持、但静态排版里没有对应状态的伪类。
-            "autofill" | "-webkit-autofill" | "fullscreen" | "-webkit-full-screen"
-            | "-webkit-full-screen-document" | "-webkit-full-screen-ancestor" | "modal"
-            | "popover-open" | "user-valid" | "user-invalid" | "playing" | "paused"
-            | "seeking" | "buffering" | "stalled" | "muted" | "volume-locked"
-            | "picture-in-picture" | "xr-overlay" | "host" | "target-current"
-            | "active-view-transition" | "has-slotted" | "-webkit-drag" => P::Never,
+            "autofill"
+            | "-webkit-autofill"
+            | "fullscreen"
+            | "-webkit-full-screen"
+            | "-webkit-full-screen-document"
+            | "-webkit-full-screen-ancestor"
+            | "modal"
+            | "popover-open"
+            | "user-valid"
+            | "user-invalid"
+            | "playing"
+            | "paused"
+            | "seeking"
+            | "buffering"
+            | "stalled"
+            | "muted"
+            | "volume-locked"
+            | "picture-in-picture"
+            | "xr-overlay"
+            | "host"
+            | "target-current"
+            | "active-view-transition"
+            | "has-slotted"
+            | "-webkit-drag" => P::Never,
             _ if self.opts.dialect == Dialect::Sizzle => match name {
                 "visible" => P::Visible,
                 "hidden" => P::Hidden,
@@ -593,7 +610,8 @@ impl Parser<'_> {
                     _ => NthKind::LastOfType,
                 };
                 let (expr, of) = split_nth_of(arg);
-                let nth = Nth::parse(expr).ok_or_else(|| ParseError(format!("无效 An+B：{arg}")))?;
+                let nth =
+                    Nth::parse(expr).ok_or_else(|| ParseError(format!("无效 An+B：{arg}")))?;
                 let of = match of {
                     Some(sel) => {
                         if matches!(kind, NthKind::OfType | NthKind::LastOfType) {
@@ -687,9 +705,16 @@ fn pseudo_element(name: &str, arg: Option<&str>) -> PResult<PseudoElement> {
     use PseudoElement as E;
     if let Some(a) = arg {
         return match name {
-            "slotted" | "part" | "highlight" | "cue" | "picker" | "scroll-button"
-            | "view-transition-group" | "view-transition-image-pair"
-            | "view-transition-old" | "view-transition-new" => {
+            "slotted"
+            | "part"
+            | "highlight"
+            | "cue"
+            | "picker"
+            | "scroll-button"
+            | "view-transition-group"
+            | "view-transition-image-pair"
+            | "view-transition-old"
+            | "view-transition-new" => {
                 let _ = a;
                 Ok(E::Other(name.to_owned()))
             }
@@ -706,9 +731,18 @@ fn pseudo_element(name: &str, arg: Option<&str>) -> PResult<PseudoElement> {
         "selection" => E::Selection,
         "backdrop" => E::Backdrop,
         "file-selector-button" | "-webkit-file-upload-button" => E::FileSelectorButton,
-        "target-text" | "spelling-error" | "grammar-error" | "cue" | "details-content"
-        | "scroll-marker" | "scroll-marker-group" | "checkmark" | "picker-icon"
-        | "search-text" | "column" | "view-transition" => E::Other(name.to_owned()),
+        "target-text"
+        | "spelling-error"
+        | "grammar-error"
+        | "cue"
+        | "details-content"
+        | "scroll-marker"
+        | "scroll-marker-group"
+        | "checkmark"
+        | "picker-icon"
+        | "search-text"
+        | "column"
+        | "view-transition" => E::Other(name.to_owned()),
         // Blink 把未知的 `::-webkit-` 伪元素当作合法的自定义伪元素（永不匹配）。
         _ if name.starts_with("-webkit-") => E::Other(name.to_owned()),
         _ => return err(format!("不支持的伪元素：::{name}")),

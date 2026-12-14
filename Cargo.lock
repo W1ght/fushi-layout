@@ -309,6 +309,7 @@ dependencies = [
  "brotli-decompressor",
  "fl_conformance",
  "fl_script",
+ "fl_selectors",
  "fl_tree",
  "html5ever",
  "icu_collections",
@@ -333,10 +334,18 @@ dependencies = [
 name = "fl_script"
 version = "0.1.0"
 dependencies = [
+ "fl_selectors",
  "html5ever",
  "rquickjs",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "fl_selectors"
+version = "0.1.0"
+dependencies = [
+ "unicode-bidi",
 ]
 
 [[package]]

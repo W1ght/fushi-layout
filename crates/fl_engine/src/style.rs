@@ -27,12 +27,12 @@ pub(crate) mod gradient;
 pub(crate) mod grid_style;
 #[path = "media.rs"]
 mod media;
-#[path = "selector_match.rs"]
-mod selector_match;
 #[path = "position_style.rs"]
 mod position_style;
 #[path = "quirks.rs"]
 mod quirks;
+#[path = "selector_match.rs"]
+mod selector_match;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
 #[path = "svg_color.rs"]
@@ -56,10 +56,10 @@ use css_colors::parse_color;
 pub(crate) mod decoration;
 #[path = "emphasis_style.rs"]
 mod emphasis_style;
-#[path = "generated.rs"]
-pub(crate) mod generated;
 #[path = "first_letter.rs"]
 pub(crate) mod first_letter;
+#[path = "generated.rs"]
+pub(crate) mod generated;
 #[path = "pseudo_style.rs"]
 mod pseudo_style;
 pub(crate) use pseudo_style::InitialLetter;
@@ -83,6 +83,7 @@ mod query_cond;
 #[path = "stylesheet.rs"]
 mod stylesheet;
 pub(crate) use container_query::measure as measure_containers;
+use fl_selectors::tree::Tree;
 use fl_selectors::Complex;
 use generated::Pseudo;
 pub use media::MediaEnv;
@@ -1488,7 +1489,10 @@ impl StyleEngine {
                     style.initial_letter = value;
                 }
             }
-            let text = if !matches!(pseudo, Some(Pseudo::Before | Pseudo::After | Pseudo::Marker)) {
+            let text = if !matches!(
+                pseudo,
+                Some(Pseudo::Before | Pseudo::After | Pseudo::Marker)
+            ) {
                 // 只有 ::before / ::after / ::marker 带内容；其余伪元素的 content 不适用。
                 generated::Text::default()
             } else if pseudo == Some(Pseudo::Marker) {

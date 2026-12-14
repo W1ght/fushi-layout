@@ -602,7 +602,7 @@ impl Scene {
                 // ::first-line 的首行盒背景（Blink `LineBoxFragmentPainter`）随行内容记录。
                 DisplayItem::FillRect { rect, color } => {
                     self.commands.push(Command::Box {
-                        rect: *rect,
+                        rect: (*rect).into(),
                         radii: [[0.; 2]; 4],
                         widths: None,
                         color: *color,

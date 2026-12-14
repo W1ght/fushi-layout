@@ -41,12 +41,12 @@ use crate::ruby::{
 mod emphasis;
 #[path = "floats.rs"]
 mod floats;
+#[path = "grid.rs"]
+mod grid;
 #[path = "initial_letter.rs"]
 mod initial_letter;
 #[path = "inline_lines.rs"]
 mod inline_lines;
-#[path = "grid.rs"]
-mod grid;
 #[path = "marker.rs"]
 mod marker;
 #[path = "table_layout.rs"]
@@ -4545,8 +4545,7 @@ impl<'a> LayoutContext<'a> {
                 continue;
             }
             // 行与浮动 / 首字下沉重叠时只用让开后的区间（inline_lines.rs 的逐行规划）。
-            let (slot_offset, slot_width) =
-                slots.get(line_idx).copied().unwrap_or((0., max_width));
+            let (slot_offset, slot_width) = slots.get(line_idx).copied().unwrap_or((0., max_width));
             let line_left = origin_x + slot_offset;
             let content_left = line_left;
             let content_right = line_left + slot_width;

@@ -46,12 +46,12 @@ pub(super) fn parse_initial_letter(raw: &str) -> Option<Option<InitialLetter>> {
     };
     let tokens: Vec<&str> = lower.split_ascii_whitespace().collect();
     let (size, sink) = match tokens.as_slice() {
-        [n] => (number(*n)?, None),
+        [n] => (number(n)?, None),
         [k @ ("drop" | "raise"), n] | [n, k @ ("drop" | "raise")] => {
-            let size = number(*n)?;
+            let size = number(n)?;
             (size, (*k == "raise").then_some(1))
         }
-        [n, s] => (number(*n)?, Some(integer(*s)?)),
+        [n, s] => (number(n)?, Some(integer(s)?)),
         _ => return None,
     };
     if size < 1. {
@@ -64,19 +64,39 @@ pub(super) fn parse_initial_letter(raw: &str) -> Option<Option<InitialLetter>> {
 /// 简写 → 是否展开出至少一个可用长写（只列本引擎会处理的简写）。
 fn shorthand_of(key: &str) -> &'static [&'static str] {
     match key {
-        "font" => &["font-family", "font-size", "font-weight", "font-style", "line-height"],
+        "font" => &[
+            "font-family",
+            "font-size",
+            "font-weight",
+            "font-style",
+            "line-height",
+        ],
         "font-variant" => &["font-variant-caps", "font-variant-numeric"],
         "font-synthesis" => &["font-synthesis-weight", "font-synthesis-style"],
         "background" | "background-position" => &["background-color", "background-image"],
         "text-decoration" => &["text-decoration-line", "text-decoration-color"],
         "margin" | "margin-inline" | "margin-block" => &["margin-top"],
         "padding" => &["padding-top"],
-        "border" | "border-top" | "border-right" | "border-bottom" | "border-left"
-        | "border-width" | "border-style" | "border-color" | "border-inline"
-        | "border-block" | "border-inline-start" | "border-inline-end"
-        | "border-block-start" | "border-block-end" | "border-inline-width"
-        | "border-inline-style" | "border-inline-color" | "border-block-width"
-        | "border-block-style" | "border-block-color" => &["border-top-width"],
+        "border"
+        | "border-top"
+        | "border-right"
+        | "border-bottom"
+        | "border-left"
+        | "border-width"
+        | "border-style"
+        | "border-color"
+        | "border-inline"
+        | "border-block"
+        | "border-inline-start"
+        | "border-inline-end"
+        | "border-block-start"
+        | "border-block-end"
+        | "border-inline-width"
+        | "border-inline-style"
+        | "border-inline-color"
+        | "border-block-width"
+        | "border-block-style"
+        | "border-block-color" => &["border-top-width"],
         "border-radius" => &["border-top-left-radius"],
         "border-image" => &["border-image-source"],
         "white-space" | "text-wrap" => &["white-space-collapse", "text-wrap-mode"],
@@ -333,14 +353,6 @@ impl ComputedStyle {
         s.ruby_position = line.ruby_position;
         s
     }
-
-    /// 首行盒自身是否带有要单独绘制的背景或装饰线。
-    pub(crate) fn paints_first_line_box(&self) -> bool {
-        self.background_color[3] != 0
-            || self.text_underline
-            || self.text_overline
-            || self.text_line_through
-    }
 }
 
 /// `::first-line` / `::first-letter` 只适用于块容器；Blink 对 `::first-letter` 浮动或首字下沉时
@@ -402,9 +414,11 @@ impl StyleEngine {
                 if placeholder.display != Display::None {
                     placeholder.display = Display::Block;
                 }
-                style
-                    .generated
-                    .push((Pseudo::Placeholder, generated::Text::default(), placeholder));
+                style.generated.push((
+                    Pseudo::Placeholder,
+                    generated::Text::default(),
+                    placeholder,
+                ));
             }
         }
         if !super::first_letter::can_have_first_line_or_letter(style, tag) {
@@ -481,7 +495,11 @@ impl StyleEngine {
                 }
             }
             Virtual::Gen(host, before) | Virtual::GenText(host, before) => {
-                let kind = if before { Pseudo::Before } else { Pseudo::After };
+                let kind = if before {
+                    Pseudo::Before
+                } else {
+                    Pseudo::After
+                };
                 let host_style = if host == id {
                     style.clone()
                 } else {
@@ -524,8 +542,14 @@ mod tests {
         assert_eq!(il("3"), Some(Some(InitialLetter { size: 3., sink: 3 })));
         assert_eq!(il("3.5"), Some(Some(InitialLetter { size: 3.5, sink: 3 })));
         assert_eq!(il("3 2"), Some(Some(InitialLetter { size: 3., sink: 2 })));
-        assert_eq!(il("3 raise"), Some(Some(InitialLetter { size: 3., sink: 1 })));
-        assert_eq!(il("drop 2"), Some(Some(InitialLetter { size: 2., sink: 2 })));
+        assert_eq!(
+            il("3 raise"),
+            Some(Some(InitialLetter { size: 3., sink: 1 }))
+        );
+        assert_eq!(
+            il("drop 2"),
+            Some(Some(InitialLetter { size: 2., sink: 2 }))
+        );
         assert_eq!(il("0.5"), None);
         assert_eq!(il("3 0"), None);
         assert_eq!(il("3 1.5"), None);

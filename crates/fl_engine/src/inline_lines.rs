@@ -127,7 +127,8 @@ impl Collected {
             })
             .map(|m| {
                 let mut m = *m;
-                set_mark_after(&mut m, mark_after(&m).map(|a| a - k));
+                let after = mark_after(&m).map(|a| a - k);
+                set_mark_after(&mut m, after);
                 m
             })
             .collect();
@@ -142,7 +143,10 @@ impl Collected {
     fn append(&mut self, part: &Collected, end: usize) {
         let offset = self.items.len();
         let shift = self.buf.len();
-        let end_byte = part.items.get(end).map_or(part.buf.len(), |it| it.buf_start);
+        let end_byte = part
+            .items
+            .get(end)
+            .map_or(part.buf.len(), |it| it.buf_start);
         self.buf.push_str(&part.buf[..end_byte]);
         for it in &part.items[..end] {
             let mut it = it.clone();
@@ -202,7 +206,8 @@ impl LayoutContext<'_> {
             &mut buf,
             &mut prev_was_space,
         );
-        let mut collapsed = std::mem::replace(&mut self.collapse_log, saved_log).unwrap_or_default();
+        let mut collapsed =
+            std::mem::replace(&mut self.collapse_log, saved_log).unwrap_or_default();
         // 块尾空白折叠。
         while items.last().is_some_and(InlineItem::is_space) {
             if let Some(popped) = items.pop() {
@@ -414,7 +419,11 @@ impl LayoutContext<'_> {
                 None => (0., max_width),
             }
         };
-        let below_floats = |y: f64| floats.as_ref().is_none_or(|f| f.top + y >= f.floats.lowest());
+        let below_floats = |y: f64| {
+            floats
+                .as_ref()
+                .is_none_or(|f| f.top + y >= f.floats.lowest())
+        };
         let strut = {
             let style = self.style(container_id).clone();
             self.resolve_line_height(&style)
@@ -448,7 +457,8 @@ impl LayoutContext<'_> {
             };
             let mut first = collect(self);
             let (_, width) = band(y, strut);
-            let mut line0 = self.break_one(container_id, &mut first, width, true, Some(overlay.clone()));
+            let mut line0 =
+                self.break_one(container_id, &mut first, width, true, Some(overlay.clone()));
             if let Some(line) = line0.clone() {
                 let height = self.with_overlay(overlay.clone(), |ctx| {
                     ctx.planned_height(container_id, &first, &line)
@@ -456,7 +466,13 @@ impl LayoutContext<'_> {
                 let (_, width2) = band(y, height);
                 if (width2 - width).abs() > 1e-9 {
                     first = collect(self);
-                    line0 = self.break_one(container_id, &mut first, width2, true, Some(overlay.clone()));
+                    line0 = self.break_one(
+                        container_id,
+                        &mut first,
+                        width2,
+                        true,
+                        Some(overlay.clone()),
+                    );
                 }
             }
             match line0 {
@@ -589,7 +605,8 @@ impl LayoutContext<'_> {
                     y: baseline - metrics.ascent,
                     width,
                     height: metrics.ascent + metrics.descent,
-                },
+                }
+                .into(),
                 color,
             },
         ));

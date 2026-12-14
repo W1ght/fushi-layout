@@ -39,7 +39,7 @@ impl LayoutContext<'_> {
                             .and_then(|g| face.glyph_bounding_box(g))
                             .map(|b| i32::from(b.y_max))
                     })?;
-                Some(units as f32 * size / f32::from(face.units_per_em()))
+                Some(units as f32 * size / face.units_per_em() as f32)
             })
             .unwrap_or(size * 0.7)
     }
@@ -182,7 +182,10 @@ impl LayoutContext<'_> {
         let (adjust, sink_end) = if letter.size < sink {
             (0., Some(line_height * f64::from(sink)))
         } else {
-            (layout_unit(line_height * f64::from(letter.size - sink)), None)
+            (
+                layout_unit(line_height * f64::from(letter.size - sink)),
+                None,
+            )
         };
         // 段落字体高度加半行距后的 descent（Blink `CalculateLeadingSpace`）。
         let pm = self.resolve_font_metrics(&para);
@@ -261,7 +264,7 @@ impl LayoutContext<'_> {
                 .zip(&pens)
                 .map(|(g, &gx)| (g.cluster_byte + skipped, pen_x + gx))
                 .collect();
-            starts.sort_by(|a, b| a.0.cmp(&b.0));
+            starts.sort_by_key(|a| a.0);
             let edge = |byte: usize| {
                 starts
                     .iter()

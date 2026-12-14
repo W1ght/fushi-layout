@@ -44,7 +44,7 @@ fn body(out: &LayoutOutput) -> &BoxNode {
 
 /// 第 `i` 个块子盒首个文本节点里第 `c` 个字素簇的首个矩形。
 fn cluster(out: &LayoutOutput, i: usize, c: usize) -> Rect {
-    body(out).children[i].texts[0].clusters[c].rects[0].clone()
+    body(out).children[i].texts[0].clusters[c].rects[0]
 }
 
 #[test]

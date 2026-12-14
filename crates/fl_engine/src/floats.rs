@@ -23,7 +23,10 @@ impl Floats {
 
     /// 所有排除区的最低底边；没有时为负无穷。
     pub(super) fn lowest(&self) -> f64 {
-        self.0.iter().map(|a| a.bottom).fold(f64::NEG_INFINITY, f64::max)
+        self.0
+            .iter()
+            .map(|a| a.bottom)
+            .fold(f64::NEG_INFINITY, f64::max)
     }
 
     /// 首字下沉盒的底边（Blink `InitialLetterClearanceOffset`）。
@@ -54,7 +57,13 @@ impl Floats {
     }
 
     /// 登记首字下沉盒的外边距盒。
-    pub(super) fn push_initial_letter(&mut self, side: FloatSide, edge: f64, top: f64, bottom: f64) {
+    pub(super) fn push_initial_letter(
+        &mut self,
+        side: FloatSide,
+        edge: f64,
+        top: f64,
+        bottom: f64,
+    ) {
         self.0.push(Exclusion {
             side,
             edge,
