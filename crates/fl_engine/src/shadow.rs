@@ -192,7 +192,8 @@ struct Tile {
     hole: Shape,
     cast: Shape,
     bounds: [f64; 4],
-    diameter: usize,
+    /// 采样区在输出四周多取的像素：不小于模糊核的单侧影响范围，区域外按透明处理不影响输出。
+    halo: usize,
     /// 设备像素中的标准差（Blink `BlurRadiusToStdDev`：模糊半径的一半）。
     sigma: f64,
     inset: bool,
@@ -327,7 +328,7 @@ impl Tile {
             return Ok(None);
         }
         let (width, height) = ((r - x) as u32, (b - y) as u32);
-        let halo = 3 * (self.diameter / 2);
+        let halo = self.halo;
         let w = width as usize + 2 * halo;
         let h = height as usize + 2 * halo;
         if w.checked_mul(h)
@@ -366,10 +367,33 @@ impl Tile {
                 return Ok(visible.then_some((rect, image)));
             }
         }
-        let mut mask = self.cast.mask([x - halo as f64, y - halo as f64], w, h);
-        // 与文字投影、CSS blur() 共用 frame::drop_shadow 的 SkBlurEngine 整数滑窗：
-        // 三次盒式合成一趟、不逐次取整，先横向后纵向。
-        crate::frame::drop_shadow::blur_planes(&mut mask, w, h, 1, [self.sigma; 2]);
+        // Blink 用 DrawLooper 给填充设置 SkMaskFilter::MakeBlur，CPU 光栅走 SkBlurMaskFilterImpl：
+        // 外阴影是单个矩形（FillRect）且满足九宫格条件时走 filterRectsToNine：对缩小后的矩形生成
+        // SkBlurMask::BlurRect 解析蒙版，再由 draw_nine 拉伸（四角原样、四边重复中心行列、中间填满）；
+        // 其余（圆角、内阴影的「外框减投射形状」、相对模糊太小的矩形）把抗锯齿形状画进 A8
+        // 蒙版再交给 SkMaskBlurFilter。两者都在 fl_blur::mask，与图像模糊（文字投影、blur()）
+        // 的阈值和取整都不同。
+        let sigma = self.sigma as f32;
+        let [cl, ct, cr, cb] = self.cast.bounds.map(|v| v as f32);
+        let cast = [cl, ct, cr, cb];
+        let analytic = if !self.inset && self.cast.radii == [[0.; 2]; 4] {
+            fl_blur::mask::NinePatch::new(sigma, cast)
+        } else {
+            None
+        };
+        let mut mask = Vec::new();
+        let mut blurred = None;
+        if analytic.is_none() {
+            mask = self.cast.mask([x - halo as f64, y - halo as f64], w, h);
+            if self.inset {
+                // 内阴影画的是外框减去投射形状（FillRectWithContouredHole），模糊的是取反后的覆盖率。
+                for v in &mut mask {
+                    *v = 255 - *v;
+                }
+            }
+            // σ 太小（hasNoBlur）时 Skia 改画未模糊的形状。
+            blurred = fl_blur::mask::blur(&mask, w, h, sigma);
+        }
         let clip = self.hole.mask([x, y], width as usize, height as usize);
         // 先将阴影色预乘，再用相同的覆盖率缩放四个通道。先量化 alpha 后
         // 重新乘颜色会使深色背景上的极淡阴影反而出现亮边。
@@ -381,13 +405,16 @@ impl Tile {
         for (i, p) in image.data_mut().chunks_exact_mut(4).enumerate() {
             let row = i / width as usize;
             let col = i % width as usize;
-            let a = u32::from(mask[(row + halo) * w + halo + col]);
-            let c = u32::from(clip[i]);
-            let coverage = if self.inset {
-                (255 - a) * c
+            let a = u32::from(if let Some(rect) = &analytic {
+                rect.at(x as i64 + col as i64, y as i64 + row as i64)
+            } else if let Some(b) = &blurred {
+                let [bx, by] = b.border;
+                b.pixels[(row + halo + by) * b.width + halo + bx + col]
             } else {
-                a * (255 - c)
-            };
+                mask[(row + halo) * w + halo + col]
+            });
+            let c = u32::from(clip[i]);
+            let coverage = if self.inset { a * c } else { a * (255 - c) };
             let weight = (coverage + 127) / 255 + 1;
             for (dst, channel) in p.iter_mut().zip(premul) {
                 *dst = ((weight * u32::from(channel)) >> 8) as u8;
@@ -409,6 +436,12 @@ impl Shadow {
         mode: RasterMode,
     ) -> Result<Option<(Rect, Pixmap)>, String> {
         let [ox, oy, blur, spread] = self.lengths.map(|v| v * dpr);
+        // Blink ShadowData::BlurAsSigma：σ = 模糊半径 · 0.5（f32，CSS 像素，与投影图层共用
+        // drop_shadow::blur_radius_to_std_dev）；DrawLooper 以 kShadowRespectsTransforms 建
+        // SkMaskFilter，设备 σ 是 CTM 的 mapRadius，均匀缩放下即 f32 的 σ · dpr（sqrt(x·x) = |x|）。
+        // 按同样的 f32 顺序算，避免 f64 先乘后截的末位差。
+        let sigma =
+            crate::frame::drop_shadow::blur_radius_to_std_dev(self.lengths[2] as f32) * dpr as f32;
         // 三次均值卷积的等效窗口约为 3·sqrt(2π)·σ / 4。
         let diameter = (blur * 0.5 * (3. * std::f64::consts::TAU.sqrt() / 4.)).round();
         if ![ox, oy, spread, diameter].iter().all(|v| v.is_finite()) || diameter > 1024. {
@@ -420,7 +453,12 @@ impl Shadow {
         };
         let cast = hole.source([ox, oy], if self.inset { -spread } else { spread });
         let halo = match mode {
-            RasterMode::Portable => 3. * (diameter / 2.).floor(),
+            // 蒙版模糊的单侧外扩（SkMaskBlurFilter 的 margin）与 BlurRect 的轮廓半宽 ceil(6σ)/2
+            // 取大者，再多留一格给轮廓边界的四舍五入。
+            RasterMode::Portable => {
+                let border = fl_blur::mask::border(sigma) as f64;
+                border.max(((3. * blur).ceil() / 2.).floor() + 1.)
+            }
             #[cfg(all(windows, feature = "windows-skia"))]
             RasterMode::Windows => (3. * (diameter / 2.).floor()).max((1.5 * blur).ceil()),
         };
@@ -462,8 +500,8 @@ impl Shadow {
             hole,
             cast,
             bounds,
-            diameter: diameter as usize,
-            sigma: blur / 2.,
+            halo: halo as usize,
+            sigma: f64::from(sigma),
             inset: self.inset,
             color,
         }

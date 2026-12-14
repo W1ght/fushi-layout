@@ -76,6 +76,10 @@ path = "examples/minimal.rs"
 [dependencies.libm]
 version = "0.2.16"
 
+# fushi-layout 补丁 P3（PATCHES.md）：feGaussianBlur / feDropShadow 的模糊核用 fl_blur（SkBlurEngine 移植）。
+[dependencies.fl_blur]
+path = "../../crates/fl_blur"
+
 [dependencies.gif]
 version = "0.13"
 optional = true

@@ -1,14 +1,18 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index db5e8aaca1299496bd025884c4fe58a1400055f8..b6130eb6fb62596d69be464b99a5a28413567739 100644
+index db5e8aaca1299496bd025884c4fe58a1400055f8..388aa8c4f1d838deb58c8b45c940549883821920 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -72,6 +72,10 @@ path = "examples/draw_bboxes.rs"
+@@ -72,6 +72,14 @@ path = "examples/draw_bboxes.rs"
  name = "minimal"
  path = "examples/minimal.rs"
  
 +# fushi-layout 补丁（PATCHES.md）：确定性浮点函数用纯 Rust 的 libm。
 +[dependencies.libm]
 +version = "0.2.16"
++
++# fushi-layout 补丁 P3（PATCHES.md）：feGaussianBlur / feDropShadow 的模糊核用 fl_blur（SkBlurEngine 移植）。
++[dependencies.fl_blur]
++path = "../../crates/fl_blur"
 +
  [dependencies.gif]
  version = "0.13"
@@ -206,6 +210,364 @@ index 0000000000000000000000000000000000000000..b5dabb1f55c260784fb97f76a070df6d
 +    f32, sinf, cosf, tanf, asinf, acosf, atanf, atan2f, sinhf, coshf, tanhf, asinhf, acoshf,
 +    atanhf, expf, exp2f, expm1f, logf, log1pf, log2f, log10f, powf, cbrtf, hypotf, fmaf
 +);
+diff --git a/src/filter/box_blur.rs a/src/filter/box_blur.rs
+deleted file mode 100644
+index b5768dbae30e34477185f948c6a17a7da3a2912d..0000000000000000000000000000000000000000
+--- a/src/filter/box_blur.rs
++++ /dev/null
+@@ -1,352 +0,0 @@
+-// Copyright 2020 the Resvg Authors
+-// SPDX-License-Identifier: Apache-2.0 OR MIT
+-
+-// Based on https://github.com/fschutt/fastblur
+-
+-#![allow(clippy::needless_range_loop)]
+-
+-use super::ImageRefMut;
+-use rgb::RGBA8;
+-use std::cmp;
+-
+-const STEPS: usize = 5;
+-
+-/// Applies a box blur.
+-///
+-/// Input image pixels should have a **premultiplied alpha**.
+-///
+-/// A negative or zero `sigma_x`/`sigma_y` will disable the blur along that axis.
+-///
+-/// # Allocations
+-///
+-/// This method will allocate a copy of the `src` image as a back buffer.
+-pub fn apply(sigma_x: f64, sigma_y: f64, mut src: ImageRefMut) {
+-    let boxes_horz = create_box_gauss(sigma_x as f32);
+-    let boxes_vert = create_box_gauss(sigma_y as f32);
+-    let mut backbuf = src.data.to_vec();
+-    let mut backbuf = ImageRefMut::new(src.width, src.height, &mut backbuf);
+-
+-    for (box_size_horz, box_size_vert) in boxes_horz.iter().zip(boxes_vert.iter()) {
+-        let radius_horz = ((box_size_horz - 1) / 2) as usize;
+-        let radius_vert = ((box_size_vert - 1) / 2) as usize;
+-        box_blur_impl(radius_horz, radius_vert, &mut backbuf, &mut src);
+-    }
+-}
+-
+-#[inline(never)]
+-fn create_box_gauss(sigma: f32) -> [i32; STEPS] {
+-    if sigma > 0.0 {
+-        let n_float = STEPS as f32;
+-
+-        // Ideal averaging filter width
+-        let w_ideal = (12.0 * sigma * sigma / n_float).sqrt() + 1.0;
+-        let mut wl = w_ideal.floor() as i32;
+-        if wl % 2 == 0 {
+-            wl -= 1;
+-        }
+-
+-        let wu = wl + 2;
+-
+-        let wl_float = wl as f32;
+-        let m_ideal = (12.0 * sigma * sigma
+-            - n_float * wl_float * wl_float
+-            - 4.0 * n_float * wl_float
+-            - 3.0 * n_float)
+-            / (-4.0 * wl_float - 4.0);
+-        let m = m_ideal.round() as usize;
+-
+-        let mut sizes = [0; STEPS];
+-        for i in 0..STEPS {
+-            if i < m {
+-                sizes[i] = wl;
+-            } else {
+-                sizes[i] = wu;
+-            }
+-        }
+-
+-        sizes
+-    } else {
+-        [1; STEPS]
+-    }
+-}
+-
+-#[inline]
+-fn box_blur_impl(
+-    blur_radius_horz: usize,
+-    blur_radius_vert: usize,
+-    backbuf: &mut ImageRefMut,
+-    frontbuf: &mut ImageRefMut,
+-) {
+-    box_blur_vert(blur_radius_vert, frontbuf, backbuf);
+-    box_blur_horz(blur_radius_horz, backbuf, frontbuf);
+-}
+-
+-#[inline]
+-fn box_blur_vert(blur_radius: usize, backbuf: &ImageRefMut, frontbuf: &mut ImageRefMut) {
+-    if blur_radius == 0 {
+-        frontbuf.data.copy_from_slice(backbuf.data);
+-        return;
+-    }
+-
+-    let width = backbuf.width as usize;
+-    let height = backbuf.height as usize;
+-
+-    let iarr = 1.0 / (blur_radius + blur_radius + 1) as f32;
+-    let blur_radius_prev = blur_radius as isize - height as isize;
+-    let blur_radius_next = blur_radius as isize + 1;
+-
+-    for i in 0..width {
+-        let col_start = i; //inclusive
+-        let col_end = i + width * (height - 1); //inclusive
+-        let mut ti = i;
+-        let mut li = ti;
+-        let mut ri = ti + blur_radius * width;
+-
+-        let fv = RGBA8::default();
+-        let lv = RGBA8::default();
+-
+-        let mut val_r = blur_radius_next * (fv.r as isize);
+-        let mut val_g = blur_radius_next * (fv.g as isize);
+-        let mut val_b = blur_radius_next * (fv.b as isize);
+-        let mut val_a = blur_radius_next * (fv.a as isize);
+-
+-        // Get the pixel at the specified index, or the first pixel of the column
+-        // if the index is beyond the top edge of the image
+-        let get_top = |i| {
+-            if i < col_start {
+-                fv
+-            } else {
+-                backbuf.data[i]
+-            }
+-        };
+-
+-        // Get the pixel at the specified index, or the last pixel of the column
+-        // if the index is beyond the bottom edge of the image
+-        let get_bottom = |i| {
+-            if i > col_end {
+-                lv
+-            } else {
+-                backbuf.data[i]
+-            }
+-        };
+-
+-        for j in 0..cmp::min(blur_radius, height) {
+-            let bb = backbuf.data[ti + j * width];
+-            val_r += bb.r as isize;
+-            val_g += bb.g as isize;
+-            val_b += bb.b as isize;
+-            val_a += bb.a as isize;
+-        }
+-        if blur_radius > height {
+-            val_r += blur_radius_prev * (lv.r as isize);
+-            val_g += blur_radius_prev * (lv.g as isize);
+-            val_b += blur_radius_prev * (lv.b as isize);
+-            val_a += blur_radius_prev * (lv.a as isize);
+-        }
+-
+-        for _ in 0..cmp::min(height, blur_radius + 1) {
+-            let bb = get_bottom(ri);
+-            ri += width;
+-            val_r += sub(bb.r, fv.r);
+-            val_g += sub(bb.g, fv.g);
+-            val_b += sub(bb.b, fv.b);
+-            val_a += sub(bb.a, fv.a);
+-
+-            frontbuf.data[ti] = RGBA8 {
+-                r: round(val_r as f32 * iarr) as u8,
+-                g: round(val_g as f32 * iarr) as u8,
+-                b: round(val_b as f32 * iarr) as u8,
+-                a: round(val_a as f32 * iarr) as u8,
+-            };
+-            ti += width;
+-        }
+-
+-        if height <= blur_radius {
+-            // otherwise `(height - blur_radius)` will underflow
+-            continue;
+-        }
+-
+-        for _ in (blur_radius + 1)..(height - blur_radius) {
+-            let bb1 = backbuf.data[ri];
+-            ri += width;
+-            let bb2 = backbuf.data[li];
+-            li += width;
+-
+-            val_r += sub(bb1.r, bb2.r);
+-            val_g += sub(bb1.g, bb2.g);
+-            val_b += sub(bb1.b, bb2.b);
+-            val_a += sub(bb1.a, bb2.a);
+-
+-            frontbuf.data[ti] = RGBA8 {
+-                r: round(val_r as f32 * iarr) as u8,
+-                g: round(val_g as f32 * iarr) as u8,
+-                b: round(val_b as f32 * iarr) as u8,
+-                a: round(val_a as f32 * iarr) as u8,
+-            };
+-            ti += width;
+-        }
+-
+-        for _ in 0..cmp::min(height - blur_radius - 1, blur_radius) {
+-            let bb = get_top(li);
+-            li += width;
+-
+-            val_r += sub(lv.r, bb.r);
+-            val_g += sub(lv.g, bb.g);
+-            val_b += sub(lv.b, bb.b);
+-            val_a += sub(lv.a, bb.a);
+-
+-            frontbuf.data[ti] = RGBA8 {
+-                r: round(val_r as f32 * iarr) as u8,
+-                g: round(val_g as f32 * iarr) as u8,
+-                b: round(val_b as f32 * iarr) as u8,
+-                a: round(val_a as f32 * iarr) as u8,
+-            };
+-            ti += width;
+-        }
+-    }
+-}
+-
+-#[inline]
+-fn box_blur_horz(blur_radius: usize, backbuf: &ImageRefMut, frontbuf: &mut ImageRefMut) {
+-    if blur_radius == 0 {
+-        frontbuf.data.copy_from_slice(backbuf.data);
+-        return;
+-    }
+-
+-    let width = backbuf.width as usize;
+-    let height = backbuf.height as usize;
+-
+-    let iarr = 1.0 / (blur_radius + blur_radius + 1) as f32;
+-    let blur_radius_prev = blur_radius as isize - width as isize;
+-    let blur_radius_next = blur_radius as isize + 1;
+-
+-    for i in 0..height {
+-        let row_start = i * width; // inclusive
+-        let row_end = (i + 1) * width - 1; // inclusive
+-        let mut ti = i * width; // VERTICAL: $i;
+-        let mut li = ti;
+-        let mut ri = ti + blur_radius;
+-
+-        let fv = RGBA8::default();
+-        let lv = RGBA8::default();
+-
+-        let mut val_r = blur_radius_next * (fv.r as isize);
+-        let mut val_g = blur_radius_next * (fv.g as isize);
+-        let mut val_b = blur_radius_next * (fv.b as isize);
+-        let mut val_a = blur_radius_next * (fv.a as isize);
+-
+-        // Get the pixel at the specified index, or the first pixel of the row
+-        // if the index is beyond the left edge of the image
+-        let get_left = |i| {
+-            if i < row_start {
+-                fv
+-            } else {
+-                backbuf.data[i]
+-            }
+-        };
+-
+-        // Get the pixel at the specified index, or the last pixel of the row
+-        // if the index is beyond the right edge of the image
+-        let get_right = |i| {
+-            if i > row_end {
+-                lv
+-            } else {
+-                backbuf.data[i]
+-            }
+-        };
+-
+-        for j in 0..cmp::min(blur_radius, width) {
+-            let bb = backbuf.data[ti + j]; // VERTICAL: ti + j * width
+-            val_r += bb.r as isize;
+-            val_g += bb.g as isize;
+-            val_b += bb.b as isize;
+-            val_a += bb.a as isize;
+-        }
+-        if blur_radius > width {
+-            val_r += blur_radius_prev * (lv.r as isize);
+-            val_g += blur_radius_prev * (lv.g as isize);
+-            val_b += blur_radius_prev * (lv.b as isize);
+-            val_a += blur_radius_prev * (lv.a as isize);
+-        }
+-
+-        // Process the left side where we need pixels from beyond the left edge
+-        for _ in 0..cmp::min(width, blur_radius + 1) {
+-            let bb = get_right(ri);
+-            ri += 1;
+-            val_r += sub(bb.r, fv.r);
+-            val_g += sub(bb.g, fv.g);
+-            val_b += sub(bb.b, fv.b);
+-            val_a += sub(bb.a, fv.a);
+-
+-            frontbuf.data[ti] = RGBA8 {
+-                r: round(val_r as f32 * iarr) as u8,
+-                g: round(val_g as f32 * iarr) as u8,
+-                b: round(val_b as f32 * iarr) as u8,
+-                a: round(val_a as f32 * iarr) as u8,
+-            };
+-            ti += 1; // VERTICAL : ti += width, same with the other areas
+-        }
+-
+-        if width <= blur_radius {
+-            // otherwise `(width - blur_radius)` will underflow
+-            continue;
+-        }
+-
+-        // Process the middle where we know we won't bump into borders
+-        // without the extra indirection of get_left/get_right. This is faster.
+-        for _ in (blur_radius + 1)..(width - blur_radius) {
+-            let bb1 = backbuf.data[ri];
+-            ri += 1;
+-            let bb2 = backbuf.data[li];
+-            li += 1;
+-
+-            val_r += sub(bb1.r, bb2.r);
+-            val_g += sub(bb1.g, bb2.g);
+-            val_b += sub(bb1.b, bb2.b);
+-            val_a += sub(bb1.a, bb2.a);
+-
+-            frontbuf.data[ti] = RGBA8 {
+-                r: round(val_r as f32 * iarr) as u8,
+-                g: round(val_g as f32 * iarr) as u8,
+-                b: round(val_b as f32 * iarr) as u8,
+-                a: round(val_a as f32 * iarr) as u8,
+-            };
+-            ti += 1;
+-        }
+-
+-        // Process the right side where we need pixels from beyond the right edge
+-        for _ in 0..cmp::min(width - blur_radius - 1, blur_radius) {
+-            let bb = get_left(li);
+-            li += 1;
+-
+-            val_r += sub(lv.r, bb.r);
+-            val_g += sub(lv.g, bb.g);
+-            val_b += sub(lv.b, bb.b);
+-            val_a += sub(lv.a, bb.a);
+-
+-            frontbuf.data[ti] = RGBA8 {
+-                r: round(val_r as f32 * iarr) as u8,
+-                g: round(val_g as f32 * iarr) as u8,
+-                b: round(val_b as f32 * iarr) as u8,
+-                a: round(val_a as f32 * iarr) as u8,
+-            };
+-            ti += 1;
+-        }
+-    }
+-}
+-
+-/// Fast rounding for x <= 2^23.
+-/// This is orders of magnitude faster than built-in rounding intrinsic.
+-///
+-/// Source: https://stackoverflow.com/a/42386149/585725
+-#[inline]
+-fn round(mut x: f32) -> f32 {
+-    x += 12582912.0;
+-    x -= 12582912.0;
+-    x
+-}
+-
+-#[inline]
+-fn sub(c1: u8, c2: u8) -> isize {
+-    c1 as isize - c2 as isize
+-}
 diff --git a/src/filter/color_matrix.rs b/src/filter/color_matrix.rs
 index 7d6ff12d2f109c4127487f0bc23beed70df0ce4e..dadaa7b17082505f7e5c19549675e0d5be081402 100644
 --- a/src/filter/color_matrix.rs
@@ -250,27 +612,159 @@ index f9136ca58d4c6d88715fadea8456b21aede11354..2bc78a8e65b375bb02751530adc86e4c
      };
  
      (f32_bound(0.0, c, 1.0) * 255.0) as u8
-diff --git a/src/filter/iir_blur.rs b/src/filter/iir_blur.rs
-index 5af7009b8efcd707b7929bdaf4071696fd506200..15d733acae1b18a0577f89d177ed88dc71f07cde 100644
+diff --git a/src/filter/iir_blur.rs a/src/filter/iir_blur.rs
+deleted file mode 100644
+index 5af7009b8efcd707b7929bdaf4071696fd506200..0000000000000000000000000000000000000000
 --- a/src/filter/iir_blur.rs
-+++ b/src/filter/iir_blur.rs
-@@ -25,6 +25,7 @@
- 
- // TODO: Blurs right and bottom sides twice for some reason.
- 
-+use crate::det_math::DetMath;
- use super::ImageRefMut;
- use rgb::ComponentSlice;
- 
-@@ -136,7 +137,7 @@ fn gaussianiir2d(d: &BlurData, buf: &mut [f64]) {
-     };
- 
-     let post_scale =
++++ /dev/null
+@@ -1,147 +0,0 @@
+-// Copyright 2020 the Resvg Authors
+-// SPDX-License-Identifier: Apache-2.0 OR MIT
+-
+-// An IIR blur.
+-//
+-// Based on http://www.getreuer.info/home/gaussianiir
+-//
+-// Licensed under 'Simplified BSD License'.
+-//
+-//
+-// Implements the fast Gaussian convolution algorithm of Alvarez and Mazorra,
+-// where the Gaussian is approximated by a cascade of first-order infinite
+-// impulsive response (IIR) filters.  Boundaries are handled with half-sample
+-// symmetric extension.
+-//
+-// Gaussian convolution is approached as approximating the heat equation and
+-// each timestep is performed with an efficient recursive computation.  Using
+-// more steps yields a more accurate approximation of the Gaussian.  A
+-// reasonable default value for `numsteps` is 4.
+-//
+-// Reference:
+-// Alvarez, Mazorra, "Signal and Image Restoration using Shock Filters and
+-// Anisotropic Diffusion," SIAM J. on Numerical Analysis, vol. 31, no. 2,
+-// pp. 590-605, 1994.
+-
+-// TODO: Blurs right and bottom sides twice for some reason.
+-
+-use super::ImageRefMut;
+-use rgb::ComponentSlice;
+-
+-struct BlurData {
+-    width: usize,
+-    height: usize,
+-    sigma_x: f64,
+-    sigma_y: f64,
+-    steps: usize,
+-}
+-
+-/// Applies an IIR blur.
+-///
+-/// Input image pixels should have a **premultiplied alpha**.
+-///
+-/// A negative or zero `sigma_x`/`sigma_y` will disable the blur along that axis.
+-///
+-/// # Allocations
+-///
+-/// This method will allocate a 2x `src` buffer.
+-pub fn apply(sigma_x: f64, sigma_y: f64, src: ImageRefMut) {
+-    let buf_size = (src.width * src.height) as usize;
+-    let mut buf = vec![0.0; buf_size];
+-    let buf = &mut buf;
+-
+-    let d = BlurData {
+-        width: src.width as usize,
+-        height: src.height as usize,
+-        sigma_x,
+-        sigma_y,
+-        steps: 4,
+-    };
+-
+-    let data = src.data.as_mut_slice();
+-    gaussian_channel(data, &d, 0, buf);
+-    gaussian_channel(data, &d, 1, buf);
+-    gaussian_channel(data, &d, 2, buf);
+-    gaussian_channel(data, &d, 3, buf);
+-}
+-
+-fn gaussian_channel(data: &mut [u8], d: &BlurData, channel: usize, buf: &mut [f64]) {
+-    for i in 0..data.len() / 4 {
+-        buf[i] = data[i * 4 + channel] as f64 / 255.0;
+-    }
+-
+-    gaussianiir2d(d, buf);
+-
+-    for i in 0..data.len() / 4 {
+-        data[i * 4 + channel] = (buf[i] * 255.0) as u8;
+-    }
+-}
+-
+-fn gaussianiir2d(d: &BlurData, buf: &mut [f64]) {
+-    // Filter horizontally along each row.
+-    let (lambda_x, dnu_x) = if d.sigma_x > 0.0 {
+-        let (lambda, dnu) = gen_coefficients(d.sigma_x, d.steps);
+-
+-        for y in 0..d.height {
+-            for _ in 0..d.steps {
+-                let idx = d.width * y;
+-
+-                // Filter rightwards.
+-                for x in 1..d.width {
+-                    buf[idx + x] += dnu * buf[idx + x - 1];
+-                }
+-
+-                let mut x = d.width - 1;
+-
+-                // Filter leftwards.
+-                while x > 0 {
+-                    buf[idx + x - 1] += dnu * buf[idx + x];
+-                    x -= 1;
+-                }
+-            }
+-        }
+-
+-        (lambda, dnu)
+-    } else {
+-        (1.0, 1.0)
+-    };
+-
+-    // Filter vertically along each column.
+-    let (lambda_y, dnu_y) = if d.sigma_y > 0.0 {
+-        let (lambda, dnu) = gen_coefficients(d.sigma_y, d.steps);
+-        for x in 0..d.width {
+-            for _ in 0..d.steps {
+-                let idx = x;
+-
+-                // Filter downwards.
+-                let mut y = d.width;
+-                while y < buf.len() {
+-                    buf[idx + y] += dnu * buf[idx + y - d.width];
+-                    y += d.width;
+-                }
+-
+-                y = buf.len() - d.width;
+-
+-                // Filter upwards.
+-                while y > 0 {
+-                    buf[idx + y - d.width] += dnu * buf[idx + y];
+-                    y -= d.width;
+-                }
+-            }
+-        }
+-
+-        (lambda, dnu)
+-    } else {
+-        (1.0, 1.0)
+-    };
+-
+-    let post_scale =
 -        ((dnu_x * dnu_y).sqrt() / (lambda_x * lambda_y).sqrt()).powi(2 * d.steps as i32);
-+        ((dnu_x * dnu_y).sqrt() / (lambda_x * lambda_y).sqrt()).det_powi(2 * d.steps as i32);
-     buf.iter_mut().for_each(|v| *v *= post_scale);
- }
- 
+-    buf.iter_mut().for_each(|v| *v *= post_scale);
+-}
+-
+-fn gen_coefficients(sigma: f64, steps: usize) -> (f64, f64) {
+-    let lambda = (sigma * sigma) / (2.0 * steps as f64);
+-    let dnu = (1.0 + 2.0 * lambda - (1.0 + 4.0 * lambda).sqrt()) / (2.0 * lambda);
+-    (lambda, dnu)
+-}
 diff --git a/src/filter/lighting.rs b/src/filter/lighting.rs
 index 55106744cc15ccfb9dc0785af320293876cc14ae..9084affb95eaa4729ea9a7ec681b51e5a9850cff 100644
 --- a/src/filter/lighting.rs
@@ -329,6 +823,521 @@ index 55106744cc15ccfb9dc0785af320293876cc14ae..9084affb95eaa4729ea9a7ec681b51e5
              let compute = |x| (f32_bound(0.0, x as f32 * factor, 255.0) + 0.5) as u8;
  
              Color::new_rgb(
+diff --git a/src/filter/mod.rs b/src/filter/mod.rs
+index c70001a364c186e8b9402563e39ccd319bdecc4f..1c410646e514d6584a2610ef0b66752c842530c7 100644
+--- a/src/filter/mod.rs
++++ b/src/filter/mod.rs
+@@ -7,15 +7,14 @@ use rgb::{FromSlice, RGBA8};
+ use tiny_skia::IntRect;
+ use usvg::{ApproxEqUlps, ApproxZeroUlps};
+ 
+-mod box_blur;
+ mod color_matrix;
+ mod component_transfer;
+ mod composite;
+ mod convolve_matrix;
+ mod displacement_map;
+-mod iir_blur;
+ mod lighting;
+ mod morphology;
++mod skia_color;
+ mod turbulence;
+ 
+ // TODO: apply single primitive filters in-place
+@@ -112,16 +111,14 @@ impl PixmapExt for tiny_skia::Pixmap {
+         self.fill(tiny_skia::Color::TRANSPARENT);
+     }
+ 
++    // fushi-layout P4：按 Chromium（SkColorFilters::LinearToSRGBGamma / SRGBToLinearGamma）
++    // 在预乘像素上逐像素做 unpremul → skcms 传递函数 → premul，见 skia_color.rs。
+     fn into_srgb(&mut self) {
+-        demultiply_alpha(self.data_mut().as_rgba_mut());
+-        from_linear_rgb(self.data_mut().as_rgba_mut());
+-        multiply_alpha(self.data_mut().as_rgba_mut());
++        skia_color::linear_to_srgb(self.data_mut());
+     }
+ 
+     fn into_linear_rgb(&mut self) {
+-        demultiply_alpha(self.data_mut().as_rgba_mut());
+-        into_linear_rgb(self.data_mut().as_rgba_mut());
+-        multiply_alpha(self.data_mut().as_rgba_mut());
++        skia_color::srgb_to_linear(self.data_mut());
+     }
+ }
+ 
+@@ -145,98 +142,6 @@ fn demultiply_alpha(data: &mut [RGBA8]) {
+     }
+ }
+ 
+-/// Precomputed sRGB to LinearRGB table.
+-///
+-/// Since we are storing the result in `u8`, there is no need to compute those
+-/// values each time. Mainly because it's very expensive.
+-///
+-/// ```text
+-/// if (C_srgb <= 0.04045)
+-///     C_lin = C_srgb / 12.92;
+-///  else
+-///     C_lin = pow((C_srgb + 0.055) / 1.055, 2.4);
+-/// ```
+-///
+-/// Thanks to librsvg for the idea.
+-#[rustfmt::skip]
+-const SRGB_TO_LINEAR_RGB_TABLE: &[u8; 256] = &[
+-    0,   0,   0,   0,   0,   0,  0,    1,   1,   1,   1,   1,   1,   1,   1,   1,
+-    1,   1,   2,   2,   2,   2,  2,    2,   2,   2,   3,   3,   3,   3,   3,   3,
+-    4,   4,   4,   4,   4,   5,  5,    5,   5,   6,   6,   6,   6,   7,   7,   7,
+-    8,   8,   8,   8,   9,   9,  9,   10,  10,  10,  11,  11,  12,  12,  12,  13,
+-    13,  13,  14,  14,  15,  15,  16,  16,  17,  17,  17,  18,  18,  19,  19,  20,
+-    20,  21,  22,  22,  23,  23,  24,  24,  25,  25,  26,  27,  27,  28,  29,  29,
+-    30,  30,  31,  32,  32,  33,  34,  35,  35,  36,  37,  37,  38,  39,  40,  41,
+-    41,  42,  43,  44,  45,  45,  46,  47,  48,  49,  50,  51,  51,  52,  53,  54,
+-    55,  56,  57,  58,  59,  60,  61,  62,  63,  64,  65,  66,  67,  68,  69,  70,
+-    71,  72,  73,  74,  76,  77,  78,  79,  80,  81,  82,  84,  85,  86,  87,  88,
+-    90,  91,  92,  93,  95,  96,  97,  99, 100, 101, 103, 104, 105, 107, 108, 109,
+-    111, 112, 114, 115, 116, 118, 119, 121, 122, 124, 125, 127, 128, 130, 131, 133,
+-    134, 136, 138, 139, 141, 142, 144, 146, 147, 149, 151, 152, 154, 156, 157, 159,
+-    161, 163, 164, 166, 168, 170, 171, 173, 175, 177, 179, 181, 183, 184, 186, 188,
+-    190, 192, 194, 196, 198, 200, 202, 204, 206, 208, 210, 212, 214, 216, 218, 220,
+-    222, 224, 226, 229, 231, 233, 235, 237, 239, 242, 244, 246, 248, 250, 253, 255,
+-];
+-
+-/// Precomputed LinearRGB to sRGB table.
+-///
+-/// Since we are storing the result in `u8`, there is no need to compute those
+-/// values each time. Mainly because it's very expensive.
+-///
+-/// ```text
+-/// if (C_lin <= 0.0031308)
+-///     C_srgb = C_lin * 12.92;
+-/// else
+-///     C_srgb = 1.055 * pow(C_lin, 1.0 / 2.4) - 0.055;
+-/// ```
+-///
+-/// Thanks to librsvg for the idea.
+-#[rustfmt::skip]
+-const LINEAR_RGB_TO_SRGB_TABLE: &[u8; 256] = &[
+-    0,  13,  22,  28,  34,  38,  42,  46,  50,  53,  56,  59,  61,  64,  66,  69,
+-    71,  73,  75,  77,  79,  81,  83,  85,  86,  88,  90,  92,  93,  95,  96,  98,
+-    99, 101, 102, 104, 105, 106, 108, 109, 110, 112, 113, 114, 115, 117, 118, 119,
+-    120, 121, 122, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
+-    137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 148, 149, 150, 151,
+-    152, 153, 154, 155, 155, 156, 157, 158, 159, 159, 160, 161, 162, 163, 163, 164,
+-    165, 166, 167, 167, 168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 175, 176,
+-    177, 178, 178, 179, 180, 180, 181, 182, 182, 183, 184, 185, 185, 186, 187, 187,
+-    188, 189, 189, 190, 190, 191, 192, 192, 193, 194, 194, 195, 196, 196, 197, 197,
+-    198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205, 206, 206, 207,
+-    208, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215, 215, 216,
+-    216, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 222, 223, 223, 224, 224,
+-    225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232, 232, 233,
+-    233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238, 238, 239, 239, 240, 240,
+-    241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 246, 247, 247, 248,
+-    248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255,
+-];
+-
+-/// Converts input pixel from sRGB into LinearRGB.
+-///
+-/// Provided pixels should have an **unpremultiplied alpha**.
+-///
+-/// RGB channels order of the input image doesn't matter, but alpha channel must be the last one.
+-fn into_linear_rgb(data: &mut [RGBA8]) {
+-    for p in data {
+-        p.r = SRGB_TO_LINEAR_RGB_TABLE[p.r as usize];
+-        p.g = SRGB_TO_LINEAR_RGB_TABLE[p.g as usize];
+-        p.b = SRGB_TO_LINEAR_RGB_TABLE[p.b as usize];
+-    }
+-}
+-
+-/// Converts input pixel from LinearRGB into sRGB.
+-///
+-/// Provided pixels should have an **unpremultiplied alpha**.
+-///
+-/// RGB channels order of the input image doesn't matter, but alpha channel must be the last one.
+-fn from_linear_rgb(data: &mut [RGBA8]) {
+-    for p in data {
+-        p.r = LINEAR_RGB_TO_SRGB_TABLE[p.r as usize];
+-        p.g = LINEAR_RGB_TO_SRGB_TABLE[p.g as usize];
+-        p.b = LINEAR_RGB_TO_SRGB_TABLE[p.b as usize];
+-    }
+-}
+-
+ // TODO: https://github.com/rust-lang/rust/issues/44095
+ #[inline]
+ fn f32_bound(min: f32, val: f32, max: f32) -> f32 {
+@@ -586,14 +491,9 @@ fn apply_drop_shadow(
+     let input_pixmap = input.into_color_space(cs)?.take()?;
+     let mut shadow_pixmap = input_pixmap.clone();
+ 
+-    if let Some((std_dx, std_dy, use_box_blur)) =
+-        resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts)
++    if let Some((std_dx, std_dy)) = resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts)
+     {
+-        if use_box_blur {
+-            box_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut());
+-        } else {
+-            iir_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut());
+-        }
++        blur_pixmap(&mut shadow_pixmap, std_dx, std_dy);
+     }
+ 
+     // flood
+@@ -641,23 +541,26 @@ fn apply_blur(
+     ts: usvg::Transform,
+     input: Image,
+ ) -> Result<Image, Error> {
+-    let (std_dx, std_dy, use_box_blur) =
+-        match resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts) {
+-            Some(v) => v,
+-            None => return Ok(input),
+-        };
++    let (std_dx, std_dy) = match resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts)
++    {
++        Some(v) => v,
++        None => return Ok(input),
++    };
+ 
+     let mut pixmap = input.into_color_space(cs)?.take()?;
+-
+-    if use_box_blur {
+-        box_blur::apply(std_dx, std_dy, pixmap.as_image_ref_mut());
+-    } else {
+-        iir_blur::apply(std_dx, std_dy, pixmap.as_image_ref_mut());
+-    }
++    blur_pixmap(&mut pixmap, std_dx, std_dy);
+ 
+     Ok(Image::from_image(pixmap, cs))
+ }
+ 
++/// fushi-layout P3：Blink 的 `FEGaussianBlur` / `FEDropShadow` 生成 `SkImageFilters::Blur`
++/// （decal 边缘），CPU 上由 SkBlurEngine 的 `Raster8888BlurAlgorithm` 执行；用 fl_blur 的同一份移植，
++/// 与 CSS `blur()` / `drop-shadow()` 逐位一致。滤镜区域外按透明处理，正是 decal。
++fn blur_pixmap(pixmap: &mut tiny_skia::Pixmap, std_dx: f32, std_dy: f32) {
++    let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
++    fl_blur::image::blur(pixmap.data_mut(), width, height, 4, [std_dx, std_dy]);
++}
++
+ fn apply_offset(
+     fe: &usvg::filter::Offset,
+     ts: usvg::Transform,
+@@ -1108,9 +1011,10 @@ fn apply_to_canvas(input: Image, pixmap: &mut tiny_skia::Pixmap) -> Result<(), E
+ 
+ /// Calculates Gaussian blur sigmas for the current world transform.
+ ///
+-/// If the last flag is set, then a box blur should be used. Or IIR otherwise.
+-fn resolve_std_dev(std_dx: f32, std_dy: f32, ts: usvg::Transform) -> Option<(f64, f64, bool)> {
+-    let (mut std_dx, mut std_dy) = scale_coordinates(std_dx, std_dy, ts)?;
++/// fushi-layout P3：只换算到设备像素。窗口为 1 的轴（σ ≲ 0.8）由模糊核自己当作恒等，
++/// 与 Skia 一致，不再把小 σ 归零、也不再在盒式与 IIR 之间切换。
++fn resolve_std_dev(std_dx: f32, std_dy: f32, ts: usvg::Transform) -> Option<(f32, f32)> {
++    let (std_dx, std_dy) = scale_coordinates(std_dx, std_dy, ts)?;
+ 
+     // 'A negative value or a value of zero disables the effect of the given filter primitive
+     // (i.e., the result is the filter input image).'
+@@ -1118,20 +1022,7 @@ fn resolve_std_dev(std_dx: f32, std_dy: f32, ts: usvg::Transform) -> Option<(f64
+         return None;
+     }
+ 
+-    // Ignore tiny sigmas. In case of IIR blur it can lead to a transparent image.
+-    if std_dx < 0.05 {
+-        std_dx = 0.0;
+-    }
+-
+-    if std_dy < 0.05 {
+-        std_dy = 0.0;
+-    }
+-
+-    const BLUR_SIGMA_THRESHOLD: f32 = 2.0;
+-    // Check that the current feGaussianBlur filter can be applied using a box blur.
+-    let box_blur = std_dx >= BLUR_SIGMA_THRESHOLD || std_dy >= BLUR_SIGMA_THRESHOLD;
+-
+-    Some((std_dx as f64, std_dy as f64, box_blur))
++    Some((std_dx, std_dy))
+ }
+ 
+ fn scale_coordinates(x: f32, y: f32, ts: usvg::Transform) -> Option<(f32, f32)> {
+diff --git b/src/filter/skia_color.rs b/src/filter/skia_color.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..50bc595efc44c358b1cc88241f0b55804c165226
+--- /dev/null
++++ b/src/filter/skia_color.rs
+@@ -0,0 +1,277 @@
++// fushi-layout 补丁 P4 新增的文件（见 PATCHES.md）。算法逐位移植自 Skia：skcms.cc（Copyright 2018
++// Google Inc.）与 SkRasterPipeline_opts.h（Copyright 2018 Google LLC），BSD-3-Clause，许可全文见仓库
++// crates/fl_blur/LICENSE-SKIA，并登记在 THIRD_PARTY_NOTICES。
++//
++// 补丁 P4：`color-interpolation-filters` 的颜色空间转换按 Chromium 的做法。
++// Blink `InterpolationSpaceUtilities::CreateInterpolationSpaceFilter` 用
++// `SkColorFilters::SRGBToLinearGamma()` / `LinearToSRGBGamma()`（SkColorSpaceXformColorFilter）：
++// 在光栅流水线里逐像素做 load_8888 → unpremul → parametric（skcms 传递函数）→ premul → store_8888。
++// 这里逐位移植这些阶段（Skia chrome/m158 的 SkRasterPipeline_opts.h 与 modules/skcms/skcms.cc）。
++//
++// 浮点约定：
++// - 光栅流水线的指令集档位按全仓统一的 `fl_blur::pipeline::RASTER_PIPELINE_TIER`（参考机器的
++//   HSW / SKX 阶段，依据见该模块文档与 docs/conformance.md）：`mad` / `nmad` 是融合乘加，
++//   `to_unorm` 的 `round` 是向最近偶数取整（`_mm256_cvtps_epi32`），都取自 `fl_blur::pipeline`。
++// - skcms 本体在各档位数值相同（Chromium 全局 `-ffp-contract=off`、源码无显式 FMA）：逆传递函数的
++//   推导用普通四则运算。
++// 全部走纯 Rust 的 libm，不经平台 C 库，各平台逐字节一致。
++
++/// skcms 的参数化传递函数：`x < d ? c·x + f : (a·x + b)^g + e`。
++#[derive(Clone, Copy, Debug)]
++struct TransferFn {
++    g: f32,
++    a: f32,
++    b: f32,
++    c: f32,
++    d: f32,
++    e: f32,
++    f: f32,
++}
++
++/// `skcms_sRGB_TransferFunction()`。
++const SRGB: TransferFn = TransferFn {
++    g: 2.4,
++    a: (1.0 / 1.055) as f32,
++    b: (0.055 / 1.055) as f32,
++    c: (1.0 / 12.92) as f32,
++    d: 0.04045,
++    e: 0.0,
++    f: 0.0,
++};
++
++/// `skcms_sRGB_Inverse_TransferFunction()`：`skcms_TransferFunction_invert` 失败时
++/// `SkColorSpace::computeLazyDstFields` 的后备值（sRGB 不会失败，只作兜底）。
++const SRGB_INVERSE_FALLBACK: TransferFn = TransferFn {
++    g: 0.416666657,
++    a: 1.137283325,
++    b: -0.0,
++    c: 12.920000076,
++    d: 0.003130805,
++    e: -0.054969788,
++    f: -0.0,
++};
++
++// ---- skcms.cc 的近似函数（基线编译，无乘加合并）----
++
++/// skcms `floorf_`。
++fn skcms_floorf(x: f32) -> f32 {
++    let roundtrip = (x as i32) as f32;
++    if roundtrip > x {
++        roundtrip - 1.0
++    } else {
++        roundtrip
++    }
++}
++
++/// skcms `log2f_`。
++fn skcms_log2f(x: f32) -> f32 {
++    let bits = x.to_bits() as i32;
++    let e = bits as f32 * (1.0 / 8_388_608.0);
++    let m = f32::from_bits(((bits & 0x007f_ffff) | 0x3f00_0000) as u32);
++    e - 124.225_514_990 - 1.498_030_302 * m - 1.725_879_990 / (0.352_088_706_8 + m)
++}
++
++/// skcms `exp2f_`。
++fn skcms_exp2f(x: f32) -> f32 {
++    if x > 128.0 {
++        return f32::INFINITY;
++    } else if x < -127.0 {
++        return 0.0;
++    }
++    let fract = x - skcms_floorf(x);
++    let fbits = 8_388_608.0
++        * (x + 121.274_057_500 - 1.490_129_070 * fract + 27.728_023_300 / (4.842_525_68 - fract));
++    // (float)INT_MAX 舍入为 2³¹。
++    if fbits >= 2_147_483_648.0 {
++        return f32::INFINITY;
++    } else if fbits < 0.0 {
++        return 0.0;
++    }
++    f32::from_bits((fbits as i32) as u32)
++}
++
++/// skcms `powf_`。
++fn skcms_powf(x: f32, y: f32) -> f32 {
++    if x <= 0.0 {
++        return 0.0;
++    }
++    if x == 1.0 {
++        return 1.0;
++    }
++    skcms_exp2f(skcms_log2f(x) * y)
++}
++
++/// `skcms_TransferFunction_eval`（sRGBish 分支）。
++fn skcms_eval(tf: &TransferFn, x: f32) -> f32 {
++    let sign = if x < 0.0 { -1.0 } else { 1.0 };
++    let x = x * sign;
++    sign * if x < tf.d {
++        tf.c * x + tf.f
++    } else {
++        skcms_powf(tf.a * x + tf.b, tf.g) + tf.e
++    }
++}
++
++/// `skcms_TransferFunction_invert`（sRGBish）。`SkColorSpace::MakeSRGB()` 作目标色彩空间时，
++/// 流水线用的是这样算出来的逆函数，而不是 `skcms_sRGB_Inverse_TransferFunction` 的常量。
++fn skcms_invert(src: &TransferFn) -> Option<TransferFn> {
++    let d_l = src.c * src.d + src.f;
++    let d_r = skcms_powf(src.a * src.d + src.b, src.g) + src.e;
++    let diff = d_l - d_r;
++    if (if diff < 0.0 { -diff } else { diff }) > 1.0 / 512.0 {
++        return None;
++    }
++    let mut inv = TransferFn {
++        g: 0.0,
++        a: 0.0,
++        b: 0.0,
++        c: 0.0,
++        d: d_l,
++        e: 0.0,
++        f: 0.0,
++    };
++    if inv.d > 0.0 {
++        inv.c = 1.0 / src.c;
++        inv.f = -src.f / src.c;
++    }
++    let k = skcms_powf(src.a, -src.g);
++    inv.g = 1.0 / src.g;
++    inv.a = k;
++    inv.b = -k * src.e;
++    inv.e = -src.b / src.a;
++    if inv.a < 0.0 {
++        return None;
++    }
++    if inv.a * inv.d + inv.b < 0.0 {
++        inv.b = -inv.a * inv.d;
++    }
++    // 保持 inv(src(1)) == 1：按 src(1) 落在哪一段微调 e 或 f。
++    let s = skcms_eval(src, 1.0);
++    if !s.is_finite() {
++        return None;
++    }
++    let sign = if s < 0.0 { -1.0 } else { 1.0 };
++    let s = s * sign;
++    if s < inv.d {
++        inv.f = 1.0 - sign * inv.c * s;
++    } else {
++        inv.e = 1.0 - sign * skcms_powf(inv.a * s + inv.b, inv.g);
++    }
++    let sane = [inv.g, inv.a, inv.b, inv.c, inv.d, inv.e, inv.f]
++        .iter()
++        .all(|v| v.is_finite())
++        && inv.a >= 0.0
++        && inv.c >= 0.0
++        && inv.d >= 0.0
++        && inv.g >= 0.0
++        && inv.a * inv.d + inv.b >= 0.0;
++    sane.then_some(inv)
++}
++
++// ---- SkRasterPipeline_opts.h 的 highp 阶段（档位见 fl_blur::pipeline）----
++
++use fl_blur::pipeline::{mad, nmad, to_unorm};
++
++/// `approx_log2`。
++fn approx_log2(x: f32) -> f32 {
++    let bits = x.to_bits();
++    let e = (bits as i32) as f32 * (1.0 / 8_388_608.0);
++    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f00_0000);
++    nmad(m, 1.498_030_302, e - 124.225_514_990) - 1.725_879_990 / (0.352_088_706_8 + m)
++}
++
++/// `approx_pow2`。
++fn approx_pow2(x: f32) -> f32 {
++    const INFINITY_BITS: f32 = 2_139_095_040.0;
++    let f = x - libm::floorf(x);
++    let mut approx = nmad(f, 1.490_129_070, x + 121.274_057_500);
++    approx += 27.728_023_300 / (4.842_525_68 - f);
++    approx *= 8_388_608.0;
++    // max(approx, 0) / min(…, kInfinityBits)：maxps / minps 遇 NaN 取第二个操作数。
++    approx = if approx > 0.0 { approx } else { 0.0 };
++    approx = if approx < INFINITY_BITS {
++        approx
++    } else {
++        INFINITY_BITS
++    };
++    f32::from_bits(libm::rintf(approx) as i32 as u32)
++}
++
++/// `approx_powf`。
++fn approx_powf(x: f32, y: f32) -> f32 {
++    if x == 0.0 || x == 1.0 {
++        x
++    } else {
++        approx_pow2(approx_log2(x) * y)
++    }
++}
++
++/// `parametric` 阶段：剥去符号位后按分段函数计算，再还原符号。
++fn parametric(tf: &TransferFn, v: f32) -> f32 {
++    let sign = v.to_bits() & 0x8000_0000;
++    let v = f32::from_bits(v.to_bits() ^ sign);
++    let r = if v <= tf.d {
++        mad(tf.c, v, tf.f)
++    } else {
++        approx_powf(mad(tf.a, v, tf.b), tf.g) + tf.e
++    };
++    f32::from_bits(sign | r.to_bits())
++}
++
++/// 对预乘 RGBA8 逐像素运行 load_8888 → unpremul → parametric → premul → store_8888。
++fn apply(data: &mut [u8], tf: &TransferFn) {
++    for px in data.chunks_exact_mut(4) {
++        let a = f32::from(px[3]) * (1.0 / 255.0);
++        let inv = 1.0 / a;
++        let scale = if inv < f32::INFINITY { inv } else { 0.0 };
++        for c in &mut px[..3] {
++            let v = f32::from(*c) * (1.0 / 255.0) * scale;
++            *c = to_unorm(parametric(tf, v) * a);
++        }
++        px[3] = to_unorm(a);
++    }
++}
++
++/// `SkColorFilters::SRGBToLinearGamma()`：sRGB → linearRGB。`data` 为预乘 RGBA8。
++pub(crate) fn srgb_to_linear(data: &mut [u8]) {
++    apply(data, &SRGB);
++}
++
++/// `SkColorFilters::LinearToSRGBGamma()`：linearRGB → sRGB。`data` 为预乘 RGBA8。
++pub(crate) fn linear_to_srgb(data: &mut [u8]) {
++    let inverse = skcms_invert(&SRGB).unwrap_or(SRGB_INVERSE_FALLBACK);
++    apply(data, &inverse);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn endpoints_and_opaque_round_trip_stay_close() {
++        let mut px = [0u8, 255, 128, 255];
++        srgb_to_linear(&mut px);
++        assert_eq!(px[0], 0);
++        assert_eq!(px[1], 255);
++        assert!((50..=60).contains(&px[2]), "sRGB 128 → {}", px[2]);
++        linear_to_srgb(&mut px);
++        assert_eq!(px[1], 255);
++        assert!((126..=130).contains(&px[2]), "往返后 {}", px[2]);
++        assert_eq!(px[3], 255);
++    }
++
++    #[test]
++    fn inverse_matches_skcms_constants_closely() {
++        let inv = skcms_invert(&SRGB).unwrap();
++        assert!((inv.g - SRGB_INVERSE_FALLBACK.g).abs() < 1e-6);
++        assert!((inv.c - SRGB_INVERSE_FALLBACK.c).abs() < 1e-3);
++        assert!((inv.d - SRGB_INVERSE_FALLBACK.d).abs() < 1e-5);
++    }
++
++    #[test]
++    fn transparent_pixels_become_zero() {
++        let mut px = [7u8, 7, 7, 0];
++        srgb_to_linear(&mut px);
++        assert_eq!(px, [0, 0, 0, 0]);
++    }
++}
 diff --git a/src/lib.rs b/src/lib.rs
 index 45a4d9d6c5f1c9b4464d34521da94bfd71bbc367..b3dbeeb8a33df4358e2180b8c24633733cb01891 100644
 --- a/src/lib.rs

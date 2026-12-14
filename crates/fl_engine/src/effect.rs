@@ -163,6 +163,9 @@ fn blur_region(pixels: &mut [u8], width: usize, region: [usize; 4], sigma: [f64;
             buf[d..d + 4].copy_from_slice(&pixels[s..s + 4]);
         }
     }
+    // σ > 135 时 fl_blur 按 Skia 先缩小再模糊再放大，并以整个缓冲区为输入图层：Decal 下缓冲区就是
+    // 滤镜区域，与 Skia 一致；Mirror（backdrop-filter）下 Skia 把周期平铺推迟到缩小之后
+    // （FilterResult::rescale 的 deferPeriodicTiling），这里仍先镜像延拓再缩放，尚未移植。
     drop_shadow::blur_planes(&mut buf, bw, bh, 4, sigma);
     for y in 0..rh {
         let s = ((y + pad[1]) * bw + pad[0]) * 4;

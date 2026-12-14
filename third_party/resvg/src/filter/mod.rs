@@ -7,15 +7,14 @@ use rgb::{FromSlice, RGBA8};
 use tiny_skia::IntRect;
 use usvg::{ApproxEqUlps, ApproxZeroUlps};
 
-mod box_blur;
 mod color_matrix;
 mod component_transfer;
 mod composite;
 mod convolve_matrix;
 mod displacement_map;
-mod iir_blur;
 mod lighting;
 mod morphology;
+mod skia_color;
 mod turbulence;
 
 // TODO: apply single primitive filters in-place
@@ -112,16 +111,14 @@ impl PixmapExt for tiny_skia::Pixmap {
         self.fill(tiny_skia::Color::TRANSPARENT);
     }
 
+    // fushi-layout P4：按 Chromium（SkColorFilters::LinearToSRGBGamma / SRGBToLinearGamma）
+    // 在预乘像素上逐像素做 unpremul → skcms 传递函数 → premul，见 skia_color.rs。
     fn into_srgb(&mut self) {
-        demultiply_alpha(self.data_mut().as_rgba_mut());
-        from_linear_rgb(self.data_mut().as_rgba_mut());
-        multiply_alpha(self.data_mut().as_rgba_mut());
+        skia_color::linear_to_srgb(self.data_mut());
     }
 
     fn into_linear_rgb(&mut self) {
-        demultiply_alpha(self.data_mut().as_rgba_mut());
-        into_linear_rgb(self.data_mut().as_rgba_mut());
-        multiply_alpha(self.data_mut().as_rgba_mut());
+        skia_color::srgb_to_linear(self.data_mut());
     }
 }
 
@@ -142,98 +139,6 @@ fn demultiply_alpha(data: &mut [RGBA8]) {
         p.b = (p.b as f32 / a + 0.5) as u8;
         p.g = (p.g as f32 / a + 0.5) as u8;
         p.r = (p.r as f32 / a + 0.5) as u8;
-    }
-}
-
-/// Precomputed sRGB to LinearRGB table.
-///
-/// Since we are storing the result in `u8`, there is no need to compute those
-/// values each time. Mainly because it's very expensive.
-///
-/// ```text
-/// if (C_srgb <= 0.04045)
-///     C_lin = C_srgb / 12.92;
-///  else
-///     C_lin = pow((C_srgb + 0.055) / 1.055, 2.4);
-/// ```
-///
-/// Thanks to librsvg for the idea.
-#[rustfmt::skip]
-const SRGB_TO_LINEAR_RGB_TABLE: &[u8; 256] = &[
-    0,   0,   0,   0,   0,   0,  0,    1,   1,   1,   1,   1,   1,   1,   1,   1,
-    1,   1,   2,   2,   2,   2,  2,    2,   2,   2,   3,   3,   3,   3,   3,   3,
-    4,   4,   4,   4,   4,   5,  5,    5,   5,   6,   6,   6,   6,   7,   7,   7,
-    8,   8,   8,   8,   9,   9,  9,   10,  10,  10,  11,  11,  12,  12,  12,  13,
-    13,  13,  14,  14,  15,  15,  16,  16,  17,  17,  17,  18,  18,  19,  19,  20,
-    20,  21,  22,  22,  23,  23,  24,  24,  25,  25,  26,  27,  27,  28,  29,  29,
-    30,  30,  31,  32,  32,  33,  34,  35,  35,  36,  37,  37,  38,  39,  40,  41,
-    41,  42,  43,  44,  45,  45,  46,  47,  48,  49,  50,  51,  51,  52,  53,  54,
-    55,  56,  57,  58,  59,  60,  61,  62,  63,  64,  65,  66,  67,  68,  69,  70,
-    71,  72,  73,  74,  76,  77,  78,  79,  80,  81,  82,  84,  85,  86,  87,  88,
-    90,  91,  92,  93,  95,  96,  97,  99, 100, 101, 103, 104, 105, 107, 108, 109,
-    111, 112, 114, 115, 116, 118, 119, 121, 122, 124, 125, 127, 128, 130, 131, 133,
-    134, 136, 138, 139, 141, 142, 144, 146, 147, 149, 151, 152, 154, 156, 157, 159,
-    161, 163, 164, 166, 168, 170, 171, 173, 175, 177, 179, 181, 183, 184, 186, 188,
-    190, 192, 194, 196, 198, 200, 202, 204, 206, 208, 210, 212, 214, 216, 218, 220,
-    222, 224, 226, 229, 231, 233, 235, 237, 239, 242, 244, 246, 248, 250, 253, 255,
-];
-
-/// Precomputed LinearRGB to sRGB table.
-///
-/// Since we are storing the result in `u8`, there is no need to compute those
-/// values each time. Mainly because it's very expensive.
-///
-/// ```text
-/// if (C_lin <= 0.0031308)
-///     C_srgb = C_lin * 12.92;
-/// else
-///     C_srgb = 1.055 * pow(C_lin, 1.0 / 2.4) - 0.055;
-/// ```
-///
-/// Thanks to librsvg for the idea.
-#[rustfmt::skip]
-const LINEAR_RGB_TO_SRGB_TABLE: &[u8; 256] = &[
-    0,  13,  22,  28,  34,  38,  42,  46,  50,  53,  56,  59,  61,  64,  66,  69,
-    71,  73,  75,  77,  79,  81,  83,  85,  86,  88,  90,  92,  93,  95,  96,  98,
-    99, 101, 102, 104, 105, 106, 108, 109, 110, 112, 113, 114, 115, 117, 118, 119,
-    120, 121, 122, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
-    137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 148, 149, 150, 151,
-    152, 153, 154, 155, 155, 156, 157, 158, 159, 159, 160, 161, 162, 163, 163, 164,
-    165, 166, 167, 167, 168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 175, 176,
-    177, 178, 178, 179, 180, 180, 181, 182, 182, 183, 184, 185, 185, 186, 187, 187,
-    188, 189, 189, 190, 190, 191, 192, 192, 193, 194, 194, 195, 196, 196, 197, 197,
-    198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205, 206, 206, 207,
-    208, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215, 215, 216,
-    216, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 222, 223, 223, 224, 224,
-    225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232, 232, 233,
-    233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238, 238, 239, 239, 240, 240,
-    241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 246, 247, 247, 248,
-    248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255,
-];
-
-/// Converts input pixel from sRGB into LinearRGB.
-///
-/// Provided pixels should have an **unpremultiplied alpha**.
-///
-/// RGB channels order of the input image doesn't matter, but alpha channel must be the last one.
-fn into_linear_rgb(data: &mut [RGBA8]) {
-    for p in data {
-        p.r = SRGB_TO_LINEAR_RGB_TABLE[p.r as usize];
-        p.g = SRGB_TO_LINEAR_RGB_TABLE[p.g as usize];
-        p.b = SRGB_TO_LINEAR_RGB_TABLE[p.b as usize];
-    }
-}
-
-/// Converts input pixel from LinearRGB into sRGB.
-///
-/// Provided pixels should have an **unpremultiplied alpha**.
-///
-/// RGB channels order of the input image doesn't matter, but alpha channel must be the last one.
-fn from_linear_rgb(data: &mut [RGBA8]) {
-    for p in data {
-        p.r = LINEAR_RGB_TO_SRGB_TABLE[p.r as usize];
-        p.g = LINEAR_RGB_TO_SRGB_TABLE[p.g as usize];
-        p.b = LINEAR_RGB_TO_SRGB_TABLE[p.b as usize];
     }
 }
 
@@ -586,14 +491,9 @@ fn apply_drop_shadow(
     let input_pixmap = input.into_color_space(cs)?.take()?;
     let mut shadow_pixmap = input_pixmap.clone();
 
-    if let Some((std_dx, std_dy, use_box_blur)) =
-        resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts)
+    if let Some((std_dx, std_dy)) = resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts)
     {
-        if use_box_blur {
-            box_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut());
-        } else {
-            iir_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut());
-        }
+        blur_pixmap(&mut shadow_pixmap, std_dx, std_dy);
     }
 
     // flood
@@ -641,21 +541,24 @@ fn apply_blur(
     ts: usvg::Transform,
     input: Image,
 ) -> Result<Image, Error> {
-    let (std_dx, std_dy, use_box_blur) =
-        match resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts) {
-            Some(v) => v,
-            None => return Ok(input),
-        };
+    let (std_dx, std_dy) = match resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts)
+    {
+        Some(v) => v,
+        None => return Ok(input),
+    };
 
     let mut pixmap = input.into_color_space(cs)?.take()?;
-
-    if use_box_blur {
-        box_blur::apply(std_dx, std_dy, pixmap.as_image_ref_mut());
-    } else {
-        iir_blur::apply(std_dx, std_dy, pixmap.as_image_ref_mut());
-    }
+    blur_pixmap(&mut pixmap, std_dx, std_dy);
 
     Ok(Image::from_image(pixmap, cs))
+}
+
+/// fushi-layout P3：Blink 的 `FEGaussianBlur` / `FEDropShadow` 生成 `SkImageFilters::Blur`
+/// （decal 边缘），CPU 上由 SkBlurEngine 的 `Raster8888BlurAlgorithm` 执行；用 fl_blur 的同一份移植，
+/// 与 CSS `blur()` / `drop-shadow()` 逐位一致。滤镜区域外按透明处理，正是 decal。
+fn blur_pixmap(pixmap: &mut tiny_skia::Pixmap, std_dx: f32, std_dy: f32) {
+    let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
+    fl_blur::image::blur(pixmap.data_mut(), width, height, 4, [std_dx, std_dy]);
 }
 
 fn apply_offset(
@@ -1108,9 +1011,10 @@ fn apply_to_canvas(input: Image, pixmap: &mut tiny_skia::Pixmap) -> Result<(), E
 
 /// Calculates Gaussian blur sigmas for the current world transform.
 ///
-/// If the last flag is set, then a box blur should be used. Or IIR otherwise.
-fn resolve_std_dev(std_dx: f32, std_dy: f32, ts: usvg::Transform) -> Option<(f64, f64, bool)> {
-    let (mut std_dx, mut std_dy) = scale_coordinates(std_dx, std_dy, ts)?;
+/// fushi-layout P3：只换算到设备像素。窗口为 1 的轴（σ ≲ 0.8）由模糊核自己当作恒等，
+/// 与 Skia 一致，不再把小 σ 归零、也不再在盒式与 IIR 之间切换。
+fn resolve_std_dev(std_dx: f32, std_dy: f32, ts: usvg::Transform) -> Option<(f32, f32)> {
+    let (std_dx, std_dy) = scale_coordinates(std_dx, std_dy, ts)?;
 
     // 'A negative value or a value of zero disables the effect of the given filter primitive
     // (i.e., the result is the filter input image).'
@@ -1118,20 +1022,7 @@ fn resolve_std_dev(std_dx: f32, std_dy: f32, ts: usvg::Transform) -> Option<(f64
         return None;
     }
 
-    // Ignore tiny sigmas. In case of IIR blur it can lead to a transparent image.
-    if std_dx < 0.05 {
-        std_dx = 0.0;
-    }
-
-    if std_dy < 0.05 {
-        std_dy = 0.0;
-    }
-
-    const BLUR_SIGMA_THRESHOLD: f32 = 2.0;
-    // Check that the current feGaussianBlur filter can be applied using a box blur.
-    let box_blur = std_dx >= BLUR_SIGMA_THRESHOLD || std_dy >= BLUR_SIGMA_THRESHOLD;
-
-    Some((std_dx as f64, std_dy as f64, box_blur))
+    Some((std_dx, std_dy))
 }
 
 fn scale_coordinates(x: f32, y: f32, ts: usvg::Transform) -> Option<(f32, f32)> {

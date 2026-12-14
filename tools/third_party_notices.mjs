@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 生成仓库根目录的 THIRD_PARTY_NOTICES：汇总引擎二进制（fl_engine 及其 normal 依赖）中
-// 全部第三方 crate 的名字、版本、SPDX 许可、版权行与许可证全文，外加内置代码里的额外声明
-// （QuickJS-ng、V8、Sun fdlibm）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
+// 全部第三方 crate 的名字、版本、SPDX 许可、版权行与许可证全文，外加内置与移植代码里的额外声明
+// （QuickJS-ng、V8、Sun fdlibm、Skia 模糊核与颜色转换移植）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
 //
 // 用法（在仓库根目录或任意位置）：
 //   node tools/third_party_notices.mjs            # 重写 THIRD_PARTY_NOTICES
@@ -408,6 +408,20 @@ const extras = [
     note: "glibc s_tanh.c / s_expm1.c 头部的 fdlibm 原声明",
     id: addText(SUN_FDLIBM, "Sun-fdlibm", "Sun fdlibm（glibc s_tanh.c / s_expm1.c）"),
   },
+  {
+    name: "Skia 模糊核与颜色空间转换移植（Skia chrome/m158 提交 70d936b61657a20bd03fe696c77e463d37eedb7d：crates/fl_blur 移植 src/core/SkBlurEngine.cpp、SkMaskBlurFilter.cpp、SkGaussFilter.cpp、SkBlurMask.cpp；third_party/resvg/src/filter/skia_color.rs 移植 src/opts/SkRasterPipeline_opts.h 与 modules/skcms/skcms.cc）",
+    spdx: "BSD-3-Clause",
+    copyrights: [
+      "Copyright (c) 2011 Google Inc. All rights reserved.",
+      "Copyright 2006 The Android Open Source Project",
+      "Copyright 2017 Google LLC",
+      "Copyright 2018 Google Inc.",
+      "Copyright 2018 Google LLC",
+      "Copyright 2024 Google LLC",
+    ],
+    note: "全文取自 crates/fl_blur/LICENSE-SKIA（Skia 上游 LICENSE 原文）",
+    id: addText(readText(join(ROOT, "crates", "fl_blur", "LICENSE-SKIA")), "BSD-3-Clause", "Skia（fl_blur 与 resvg 补丁 P4 的移植代码）"),
+  },
 ];
 
 const skiaNote = addText(
@@ -496,7 +510,7 @@ for (const s of sections) {
 }
 
 L.push(rule);
-L.push("4. 内置代码中的额外声明（third_party/rquickjs-sys）");
+L.push("4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、third_party/resvg）");
 L.push(rule);
 L.push("");
 for (const e of extras) {

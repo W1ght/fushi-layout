@@ -1,6 +1,9 @@
 {
-  "comment": "Cargo.lock 里全部 crates.io 依赖的审计登记（不在 third_party 内置的那些）。check_vendor.mjs 校验：Cargo.lock 的每个外部包都在这里登记（名字、版本、checksum），范围与 cargo metadata 实际算出的一致；scope 为 engine 的包从 crates.io 原包（按 checksum 校验）重新扫描禁用调用与平台 cfg，命中汇总（文件 → 类别 → 行数）须与 hits 完全一致，verdict 只有 clean / allowed 通过。新增依赖或升级版本必须先按同一套规则审计、在这里登记。",
+  "comment": "Cargo.lock 里全部 crates.io 依赖的审计登记（不在 third_party 内置的那些），以及 workspace 里移植第三方算法、编进引擎二进制的工作区 crate（同样核对范围并重新扫描源码）。check_vendor.mjs 校验：Cargo.lock 的每个外部包都在这里登记（名字、版本、checksum），范围与 cargo metadata 实际算出的一致；scope 为 engine 的包从 crates.io 原包（按 checksum 校验）重新扫描禁用调用与平台 cfg，命中汇总（文件 → 类别 → 行数）须与 hits 完全一致，verdict 只有 clean / allowed 通过。新增依赖或升级版本必须先按同一套规则审计、在这里登记。",
   "root": "fl_engine",
+  "workspace": [
+    {"name":"fl_blur","path":"crates/fl_blur","scope":"engine","verdict":"clean","hits":{},"note":"工作区 crate，逐位移植 Skia（chrome/m158）的 SkBlurEngine（Raster8888 三次盒式 / Tent）、SkMaskBlurFilter（SkGaussFilter 整数高斯核与 PlanGauss）与 SkBlurMask::BlurRect，BSD-3-Clause 声明见 crates/fl_blur/LICENSE-SKIA 与 THIRD_PARTY_NOTICES。fl_engine 直接依赖，内置 resvg 经补丁 P3 依赖。卷积全为整数运算；参数推导的 floor / ceil / round / sqrt / exp 走 libm crate，no_std、无 unsafe、无平台 cfg。"}
+  ],
   "scopes": {
     "engine": "从 fl_engine 沿 normal 依赖（任一目标平台、按实际启用的特性）可达且不经 proc-macro：编进引擎二进制，须扫描并写结论。",
     "build": "只经 build-dependencies 或 proc-macro 可达：在宿主上编译期运行，不进二进制。",

@@ -1,0 +1,17 @@
+[package]
+name = "fl_blur"
+description = "fushi-layout 的模糊核：按 Chromium 锁定的 Skia 移植 SkBlurEngine（图像模糊）、SkMaskBlurFilter 与 SkBlurMask::BlurRect（蒙版模糊），整数卷积、no_std、无 unsafe。"
+version.workspace = true
+edition.workspace = true
+# 移植自 Skia（BSD-3-Clause，版权声明见 LICENSE-SKIA），本仓的修改以 MPL-2.0 发布。
+license = "MPL-2.0 AND BSD-3-Clause"
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# 参数推导里的 floor / ceil / round / sqrt / exp 用纯 Rust 的 libm（no_std 可用，全平台同一份实现）。
+libm = "0.2.16"
+
+[lints]
+workspace = true
