@@ -5,12 +5,13 @@
 //! 渐变层按层栅格化（gradient.rs），图片层输出 `image_rect` / `image_pattern`（见 [`paint_image`]）。
 //! https://www.w3.org/TR/css-backgrounds-3/#backgrounds
 //! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/third_party/blink/renderer/core/paint/background_image_geometry.cc
+use super::super::css_position::{self, Edge, Keyword, Position, Syntax};
 use super::super::{
     image_style::{parse_image, ImageValue},
     parse_length_percentage, split_top_level, split_top_level_ws, CascadedColor, LengthContext,
     LengthPercentage,
 };
-use super::syntax::{position, Edge, Gradient, Position};
+use super::syntax::Gradient;
 use crate::{
     fragments::Rect,
     frame::{Clip, Command, Interpolation, Radii, Scene},
@@ -219,10 +220,7 @@ fn attachment(token: &str) -> Option<Attachment> {
 }
 
 fn position_like(token: &str, ctx: LengthContext) -> bool {
-    matches!(
-        token.to_ascii_lowercase().as_str(),
-        "left" | "right" | "top" | "bottom" | "center"
-    ) || parse_length_percentage(token, ctx).is_some()
+    Keyword::parse(token).is_some() || parse_length_percentage(token, ctx).is_some()
 }
 
 #[derive(Default)]
@@ -255,7 +253,7 @@ fn shorthand_layer(layer: &str, last: bool, ctx: LengthContext) -> Option<Shorth
             while end < toks.len() && end - i < 4 && position_like(toks[end], ctx) {
                 end += 1;
             }
-            out.position = Some(position(&toks[i..end], ctx)?);
+            out.position = Some(css_position::parse(&toks[i..end], Syntax::BgPosition, ctx)?);
             i = end;
             if toks.get(i) == Some(&"/") {
                 let mut end = i + 1;
@@ -409,7 +407,8 @@ pub(crate) fn apply_longhand(
             let mut xs = Vec::new();
             let mut ys = Vec::new();
             for s in &items {
-                let Some(p) = position(&split_top_level_ws(s), ctx) else {
+                let Some(p) = css_position::parse(&split_top_level_ws(s), Syntax::BgPosition, ctx)
+                else {
                     return false;
                 };
                 xs.push(p.x);
@@ -476,26 +475,27 @@ pub(crate) fn apply_longhand(
 }
 
 fn axis_position(tokens: &[&str], horizontal: bool, ctx: LengthContext) -> Option<Edge> {
-    let (start, end) = if horizontal {
-        ("left", "right")
-    } else {
-        ("top", "bottom")
+    // `[ center | [ <边关键字> <length-percentage>? ] | <length-percentage> ]`：
+    // 关键字的计算值与偏移的量法同 `<position>`（Blink `ConsumePositionLonghand`）。
+    let side = |t: &str| {
+        Keyword::parse(t).filter(|k| match k {
+            Keyword::Center => true,
+            Keyword::Left | Keyword::Right => horizontal,
+            Keyword::Top | Keyword::Bottom => !horizontal,
+        })
     };
-    let lp = |t: &str| parse_length_percentage(t, ctx);
     match tokens {
-        [one] if one.eq_ignore_ascii_case("center") => Some(Edge::center()),
-        [one] if one.eq_ignore_ascii_case(start) || one.eq_ignore_ascii_case(end) => Some(Edge {
-            from_end: one.eq_ignore_ascii_case(end),
-            offset: LengthPercentage::Percent(0.),
-        }),
-        [one] => Some(Edge {
-            from_end: false,
-            offset: lp(one)?,
-        }),
-        [k, v] if k.eq_ignore_ascii_case(start) || k.eq_ignore_ascii_case(end) => Some(Edge {
-            from_end: k.eq_ignore_ascii_case(end),
-            offset: lp(v)?,
-        }),
+        [one] => match Keyword::parse(one) {
+            Some(_) => side(one).map(Keyword::edge),
+            None => Some(Edge {
+                from_end: false,
+                offset: parse_length_percentage(one, ctx)?,
+            }),
+        },
+        [k, v] => match side(k)? {
+            Keyword::Center => None,
+            k => Some(k.edge_with(parse_length_percentage(v, ctx)?)),
+        },
         _ => None,
     }
 }

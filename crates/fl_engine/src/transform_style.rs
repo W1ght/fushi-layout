@@ -4,6 +4,7 @@
 //!
 //! 只含 2D 平移与缩放的 `transform` 仍走原有的轴对齐路径（`ComputedStyle::transforms`），
 //! 其余组合由这里求出 4×4 矩阵，在布局端作为一般变换处理（见 `transform_layout.rs`）。
+use super::css_position::{self, Position, Syntax};
 use super::{
     parse_length_percentage, parse_scale_factor, split_top_level, split_top_level_ws,
     ComputedStyle, LengthContext, LengthPercentage,
@@ -48,7 +49,7 @@ pub(crate) struct Transform3d {
     pub origin_z: f64,
     pub transform_box: TransformBox,
     pub perspective: Option<f64>,
-    pub perspective_origin: [LengthPercentage; 2],
+    pub perspective_origin: Position,
     pub preserve_3d: bool,
     pub backface_hidden: bool,
 }
@@ -63,10 +64,7 @@ impl Default for Transform3d {
             origin_z: 0.,
             transform_box: TransformBox::ViewBox,
             perspective: None,
-            perspective_origin: [
-                LengthPercentage::Percent(50.),
-                LengthPercentage::Percent(50.),
-            ],
+            perspective_origin: Position::center(),
             preserve_3d: false,
             backface_hidden: false,
         }
@@ -197,8 +195,8 @@ impl Transform3d {
     /// `po` 相对容器边框盒（Blink `LayoutObject::GetTransformFromContainer`）。
     pub fn child_perspective(&self, border: Rect) -> Option<Matrix4> {
         let d = self.perspective?;
-        let px = border.x + self.perspective_origin[0].resolve(Some(border.width));
-        let py = border.y + self.perspective_origin[1].resolve(Some(border.height));
+        let px = border.x + self.perspective_origin.x.resolve(border.width);
+        let py = border.y + self.perspective_origin.y.resolve(border.height);
         Some(Matrix4::about(&Matrix4::perspective(Some(d)), [px, py, 0.]))
     }
 }
@@ -581,20 +579,9 @@ pub(crate) fn apply(
             props(style).perspective = v;
         }
         "perspective-origin" => {
-            // 语法与 transform-origin 的二维部分相同：借原解析器求值，用哨兵区分非法声明。
-            let saved = std::mem::replace(
-                &mut style.transform_origin,
-                [
-                    LengthPercentage::Px(f64::NAN),
-                    LengthPercentage::Px(f64::NAN),
-                ],
-            );
-            if split_top_level_ws(val).len() <= 2 {
-                super::apply_transform_origin(style, val, ctx);
-            }
-            let parsed = std::mem::replace(&mut style.transform_origin, saved);
-            if !matches!(parsed[0], LengthPercentage::Px(v) if v.is_nan()) {
-                props(style).perspective_origin = parsed;
+            // `<position>`（Blink `ConsumePosition`，不含三值写法）；非法声明保留原值。
+            if let Some(p) = css_position::parse(&split_top_level_ws(val), Syntax::Position, ctx) {
+                props(style).perspective_origin = p;
             }
         }
         "transform-style" => {
@@ -672,6 +659,38 @@ mod tests {
         // translate(10px) · rotate(90deg) · translateX(5px)：局部 x 轴已转到 y 方向。
         let p = m.map_homogeneous(0., 0.);
         assert_eq!([p[0], p[1]], [10., 5.]);
+    }
+
+    #[test]
+    fn perspective_origin_is_a_position() {
+        let parent = ComputedStyle::root_default(16., super::super::LineHeight::Normal);
+        let mut style = parent.clone();
+        let origin = |s: &ComputedStyle| {
+            let p = &s.transform3d().unwrap().perspective_origin;
+            (p.x.resolve(100.), p.y.resolve(50.))
+        };
+        // CfT 158：四值写法合法（computed `754px -5px` 即 `right 10px bottom 5px`）。
+        apply(
+            &mut style,
+            &parent,
+            "perspective-origin",
+            "right 10px bottom 5px",
+            ctx(),
+        );
+        assert_eq!(origin(&style), (90., 45.));
+        // CfT 158 拒绝 `top 10px`、`10px left` 与三值写法；非法声明保留原值。
+        for v in ["top 10px", "10px left", "left 10px top"] {
+            apply(&mut style, &parent, "perspective-origin", v, ctx());
+            assert_eq!(origin(&style), (90., 45.), "{v}");
+        }
+        apply(
+            &mut style,
+            &parent,
+            "perspective-origin",
+            "bottom left",
+            ctx(),
+        );
+        assert_eq!(origin(&style), (0., 50.));
     }
 
     #[test]

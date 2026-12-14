@@ -7,6 +7,7 @@
 //! CSS Sizing 4 §5（aspect-ratio）、CSS Backgrounds 3 §6（border-image）、
 //! CSS Images 4 §2.2（image-set）。无效声明整条丢弃，保留之前的级联值。
 
+use super::css_position::{self, Position, Syntax};
 use super::gradient::layers::{repeat_keyword, RepeatStyle};
 use super::{
     parse_length_percentage, split_top_level, split_top_level_ws, ComputedStyle, LengthContext,
@@ -23,32 +24,6 @@ pub(crate) enum ObjectFit {
     Cover,
     None,
     ScaleDown,
-}
-
-/// `<position>` 的一个分量：相对起始边（左 / 上）或末端边（右 / 下）的偏移。
-/// 百分比相对「容器尺寸 − 对象尺寸」。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Offset {
-    pub far: bool,
-    pub value: LengthPercentage,
-}
-
-impl Offset {
-    fn start(value: LengthPercentage) -> Self {
-        Self { far: false, value }
-    }
-    fn percent(p: f64) -> Self {
-        Self::start(LengthPercentage::Percent(p))
-    }
-    /// `room` = 容器尺寸 − 对象尺寸，返回对象起点相对容器起点的偏移。
-    pub(crate) fn resolve(&self, room: f64) -> f64 {
-        let v = self.value.resolve(Some(room));
-        if self.far {
-            room - v
-        } else {
-            v
-        }
-    }
 }
 
 /// `aspect-ratio`：初始值 `auto`。
@@ -172,7 +147,7 @@ impl Default for BorderImage {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ImageStyle {
     pub fit: ObjectFit,
-    pub position: Option<[Offset; 2]>,
+    pub position: Option<Position>,
     pub rendering: Interpolation,
     pub aspect: AspectRatio,
     pub border_image: BorderImage,
@@ -186,11 +161,9 @@ impl ImageStyle {
         }
     }
 
-    /// `object-position` 的计算值，初始为 `50% 50%`。
-    pub(crate) fn object_position(&self) -> [Offset; 2] {
-        self.position
-            .clone()
-            .unwrap_or_else(|| [Offset::percent(50.), Offset::percent(50.)])
+    /// `object-position` 的计算值，初始为 `50% 50%`。百分比相对「容器尺寸 − 对象尺寸」。
+    pub(crate) fn object_position(&self) -> Position {
+        self.position.clone().unwrap_or_else(Position::center)
     }
 }
 
@@ -308,115 +281,6 @@ fn parse_length(t: &str, ctx: LengthContext) -> Option<f64> {
         return None;
     }
     eval_length_px(t, ctx)
-}
-
-// ---------------------------------------------------------------- <position>
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Axis {
-    X,
-    Y,
-    Either,
-}
-
-fn keyword(t: &str) -> Option<(Axis, f64)> {
-    match lower(t).as_str() {
-        "left" => Some((Axis::X, 0.)),
-        "right" => Some((Axis::X, 100.)),
-        "top" => Some((Axis::Y, 0.)),
-        "bottom" => Some((Axis::Y, 100.)),
-        "center" => Some((Axis::Either, 50.)),
-        _ => None,
-    }
-}
-
-/// CSS Values 4 `<position>`（1 到 4 个分量）。返回 [x, y]。
-fn parse_position(parts: &[&str], ctx: LengthContext) -> Option<[Offset; 2]> {
-    let kw = |t: &str| keyword(t);
-    let lp = |t: &str| {
-        if keyword(t).is_some() {
-            None
-        } else {
-            parse_length_percentage(t, ctx)
-        }
-    };
-    let from_kw = |(_, p): (Axis, f64)| Offset::percent(p);
-    match parts {
-        [a] => {
-            if let Some(k) = kw(a) {
-                return Some(match k.0 {
-                    Axis::Y => [Offset::percent(50.), from_kw(k)],
-                    _ => [from_kw(k), Offset::percent(50.)],
-                });
-            }
-            Some([Offset::start(lp(a)?), Offset::percent(50.)])
-        }
-        [a, b] => {
-            let (ka, kb) = (kw(a), kw(b));
-            match (ka, kb) {
-                (Some(x), Some(y)) => {
-                    // 两个关键字可交换次序，但不能同轴。
-                    let (x, y) = if x.0 == Axis::Y || y.0 == Axis::X {
-                        (y, x)
-                    } else {
-                        (x, y)
-                    };
-                    if x.0 == Axis::Y || y.0 == Axis::X {
-                        return None;
-                    }
-                    Some([from_kw(x), from_kw(y)])
-                }
-                (Some(x), None) => {
-                    if x.0 == Axis::Y {
-                        return None;
-                    }
-                    Some([from_kw(x), Offset::start(lp(b)?)])
-                }
-                (None, Some(y)) => {
-                    if y.0 == Axis::X {
-                        return None;
-                    }
-                    Some([Offset::start(lp(a)?), from_kw(y)])
-                }
-                (None, None) => Some([Offset::start(lp(a)?), Offset::start(lp(b)?)]),
-            }
-        }
-        [_, _, _] | [_, _, _, _] => {
-            // 关键字后可跟偏移；center 不能带偏移。
-            let mut i = 0;
-            let mut found: Vec<(Axis, Offset)> = Vec::new();
-            while i < parts.len() {
-                let (axis, base) = kw(parts[i])?;
-                let lower_kw = lower(parts[i]);
-                let offset = parts.get(i + 1).and_then(|t| lp(t));
-                let entry = match offset {
-                    Some(v) if lower_kw != "center" => {
-                        i += 2;
-                        Offset {
-                            far: base == 100.,
-                            value: v,
-                        }
-                    }
-                    _ => {
-                        i += 1;
-                        Offset::percent(base)
-                    }
-                };
-                found.push((axis, entry));
-            }
-            if found.len() != 2 {
-                return None;
-            }
-            let (a, b) = (found.remove(0), found.remove(0));
-            let ordered = match (a.0, b.0) {
-                (Axis::X, Axis::Y | Axis::Either) | (Axis::Either, Axis::Y) => [a.1, b.1],
-                (Axis::Y, Axis::X | Axis::Either) | (Axis::Either, Axis::X) => [b.1, a.1],
-                _ => return None,
-            };
-            Some(ordered)
-        }
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------- border-image
@@ -622,7 +486,9 @@ pub(super) fn apply(
                 img.position = None;
             } else if inherit {
                 img.position.clone_from(&parent.image.position);
-            } else if let Some(p) = parse_position(&split_top_level_ws(val), ctx) {
+            } else if let Some(p) =
+                css_position::parse(&split_top_level_ws(val), Syntax::Position, ctx)
+            {
                 img.position = Some(p);
             }
         }
@@ -774,17 +640,33 @@ mod tests {
     }
 
     #[test]
-    fn positions() {
-        let p = parse_position(&["right", "10px", "bottom", "20%"], ctx()).unwrap();
-        assert!(p[0].far && p[1].far);
-        assert_eq!(p[0].resolve(100.), 90.);
-        assert_eq!(p[1].resolve(100.), 80.);
-        let p = parse_position(&["top"], ctx()).unwrap();
-        assert_eq!(p[0].resolve(10.), 5.);
-        assert_eq!(p[1].resolve(10.), 0.);
-        assert!(parse_position(&["left", "right"], ctx()).is_none());
-        let p = parse_position(&["bottom", "left"], ctx()).unwrap();
-        assert_eq!((p[0].resolve(10.), p[1].resolve(10.)), (0., 10.));
+    fn object_position_uses_the_shared_position_grammar() {
+        let parent = ComputedStyle::root_default(16., super::super::LineHeight::Normal);
+        let mut style = parent.clone();
+        apply(
+            &mut style,
+            &parent,
+            "object-position",
+            "right 10px bottom 20%",
+            ctx(),
+        );
+        let p = style.image.object_position();
+        assert!(p.x.from_end && p.y.from_end);
+        assert_eq!((p.x.resolve(100.), p.y.resolve(100.)), (90., 80.));
+        apply(&mut style, &parent, "object-position", "bottom left", ctx());
+        let p = style.image.object_position();
+        assert_eq!((p.x.resolve(10.), p.y.resolve(10.)), (0., 10.));
+        // CfT 158：object-position 不接受 `<bg-position>` 的三值写法，非法声明保留原值。
+        apply(
+            &mut style,
+            &parent,
+            "object-position",
+            "right 10px bottom",
+            ctx(),
+        );
+        apply(&mut style, &parent, "object-position", "left right", ctx());
+        let p = style.image.object_position();
+        assert_eq!((p.x.resolve(10.), p.y.resolve(10.)), (0., 10.));
     }
 
     #[test]

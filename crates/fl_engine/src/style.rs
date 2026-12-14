@@ -25,6 +25,8 @@ pub(crate) mod clip_path;
 mod columns;
 #[path = "counters.rs"]
 mod counters;
+#[path = "css_position.rs"]
+pub(crate) mod css_position;
 #[path = "effects.rs"]
 mod effects;
 #[path = "flex_style.rs"]
