@@ -23,7 +23,7 @@ fn render(decoration: &str) -> fl_engine::layout::LayoutOutput {
     let html = format!(
         r#"<!doctype html><style>
       @font-face{{font-family:Test;src:url(assets/ahem.woff)}}
-      body {{ margin: 0; font: 10px/20px Test }}
+      body {{ margin: 0; font-family: Test; font-size: 10px; line-height: 20px }}
       div {{ width: 120px }}
       span {{ padding: 0 8px; border: 2px solid rgb(0, 0, 255); {decoration} }}
     </style><div><span>XXXX XXXX XXXX</span></div>"#
@@ -107,7 +107,7 @@ fn clone_start_edge_takes_space_when_breaking_lines() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let html = r#"<!doctype html><style>
       @font-face{font-family:Test;src:url(assets/ahem.woff)}
-      body { margin: 0; font: 10px/20px Test }
+      body { margin: 0; font-family: Test; font-size: 10px; line-height: 20px }
       div { width: 95px }
       span { padding: 0 8px; border: 2px solid; box-decoration-break: clone }
     </style><div><span>XXXX XXXX XXXX XXXX</span></div>"#;

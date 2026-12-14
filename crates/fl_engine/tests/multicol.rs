@@ -445,7 +445,12 @@ fn empty_blocks_with_height_split_across_columns() {
     let second = &section.children[1];
     // 第 0 栏 y 100..140，第 1 栏 y 0..60：并集覆盖两栏。
     assert_eq!(
-        (second.rect.x, second.rect.y, second.rect.width, second.rect.height),
+        (
+            second.rect.x,
+            second.rect.y,
+            second.rect.width,
+            second.rect.height
+        ),
         (0., 0., 320., 140.)
     );
     assert_eq!(
@@ -468,7 +473,10 @@ fn floats_do_not_stop_their_container_from_fragmenting() {
         "<div style='height:100px'></div><div><div style='float:left;width:10px;height:10px'></div><div style='height:100px'></div></div><div style='height:10px'></div>",
     );
     let outer = &section.children[1];
-    assert_eq!((outer.children[0].rect.x, outer.children[0].rect.y), (0., 100.));
+    assert_eq!(
+        (outer.children[0].rect.x, outer.children[0].rect.y),
+        (0., 100.)
+    );
     assert_eq!((outer.rect.x, outer.rect.width), (0., 320.));
     assert_eq!(
         (section.children[2].rect.x, section.children[2].rect.y),

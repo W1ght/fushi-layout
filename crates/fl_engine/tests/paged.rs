@@ -297,7 +297,7 @@ fn paragraphs_resume_at_the_break_offset_with_the_new_width() {
         r#"<!doctype html><style>
       @font-face{{font-family:Test;src:url(assets/ahem.woff)}}
       @page {{ size: 200px 100px }} @page :first {{ margin-left: 100px }}
-      body {{ margin: 0; font: 10px/10px Test }}
+      body {{ margin: 0; font-family: Test; font-size: 10px; line-height: 10px }}
     </style><div>{words}</div>"#
     );
     let out = render_html_paged(&html, &base, &options(), &PageOptions::default()).unwrap();

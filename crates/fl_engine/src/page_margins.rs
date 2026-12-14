@@ -123,7 +123,10 @@ impl MarginSlot {
     pub(crate) fn edge(self) -> Option<(Edge, Place)> {
         for edge in [Edge::Top, Edge::Right, Edge::Bottom, Edge::Left] {
             let slots = edge.slots();
-            for (slot, place) in slots.into_iter().zip([Place::Start, Place::Center, Place::End]) {
+            for (slot, place) in slots
+                .into_iter()
+                .zip([Place::Start, Place::Center, Place::End])
+            {
                 if slot == self {
                     return Some((edge, place));
                 }
@@ -285,7 +288,9 @@ pub(crate) fn resolve_edge_sizes(available: f64, boxes: [Option<Preferred>; 3]) 
             // 规范的假想 AC 盒：起始与结束分别加倍，各算一次，取较小的居中尺寸。
             let (c1, _) = resolve_two([p[1], Preferred::default(), p[0].doubled()], available);
             let (c2, _) = resolve_two([p[1], Preferred::default(), p[2].doubled()], available);
-            sizes[1] = libm::fmin(c1, c2);
+            // Blink 在 LayoutUnit 上求居中盒尺寸，两侧的剩余空间也由量化后的居中尺寸算出，
+            // 否则两侧各自量化会不对称。
+            sizes[1] = floor_layout_unit(libm::fmin(c1, c2));
         }
         let side = available - sizes[1];
         let half = libm::trunc(side * 32.) / 64.;
@@ -394,11 +399,12 @@ mod tests {
         // 只有居中盒：占满整条边，起始与结束盒不生成。
         assert_eq!(resolve_edge_sizes(300., [None, auto(60.), None])[1], 300.);
         // 起始 40、居中 60、结束 20：AC 分别取两倍的起始（80）与结束（40），
-        // 居中 = min(60 + 160 × 60 / 140, 60 + 200 × 60 / 100)；两侧平分剩余空间，保持居中。
+        // 居中 = min(60 + 160 × 60 / 140, 60 + 200 × 60 / 100)，量化到 1/64 为 128.5625；
+        // 两侧平分剩余的 171.4375（10972/64），各 5486/64 = 85.71875，保持居中。
         let sizes = resolve_edge_sizes(300., [auto(40.), auto(60.), auto(20.)]);
         assert_eq!(sizes[1], floor_layout_unit(60. + 160. * 60. / 140.));
-        assert_eq!(sizes[0], 85.703125);
-        assert_eq!(sizes[2], 85.703125);
+        assert_eq!(sizes[0], 85.71875);
+        assert_eq!(sizes[2], 85.71875);
     }
 
     #[test]
@@ -412,7 +418,10 @@ mod tests {
             margin_sum: 0.,
             auto: false,
         });
-        assert_eq!(resolve_edge_sizes(300., [fixed, None, auto(10.)]), [80., 0., 220.]);
+        assert_eq!(
+            resolve_edge_sizes(300., [fixed, None, auto(10.)]),
+            [80., 0., 220.]
+        );
     }
 
     #[test]

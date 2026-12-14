@@ -230,7 +230,8 @@ const PREAMBLE_OFFSET: f64 = 8_388_608.;
 /// 接续排版：从真实页序号 `first`（k ≥ 1）起，按第 k 页的行内尺寸重排后碎片化。
 pub(super) struct Resume {
     pub first: usize,
-    /// 之前的排版已经确定的页（真实序号 0..k），接续胶片带位置与页名。
+    /// 之前的排版已经确定的页（真实序号 0..=k），接续胶片带位置与页名。第 k 页也沿用：它是参照
+    /// 碎片容器，定位时先于内容被取用；页名取自起点处的内容，与行内尺寸无关，上一段已求得。
     pub frames: Vec<PageFrame>,
     /// 第 k 页的起点。
     pub at: ResumeAt,
@@ -980,10 +981,12 @@ impl LayoutContext<'_> {
             .iter()
             .map(|(&column, &at)| (chain.real(column), at))
             .collect();
+        // 先取出各页框：`borrow()` 的临时 `Ref` 若留在尾表达式里，会活得比 `chain` 更久。
+        let frames = chain.frames.borrow().clone();
         Some(PagedFragments {
             pages: chain.pages(pass.end.column),
             origin: chain.translate(chain.reference()),
-            frames: chain.frames.borrow().clone(),
+            frames,
             starts,
             inline_size: match flow {
                 Flow::Down => area.width,

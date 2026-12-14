@@ -114,7 +114,7 @@ pub(super) fn layout_pages(
         let k = page.index;
         let resume = Resume {
             first: k,
-            frames: paged.frames[..k].to_vec(),
+            frames: paged.frames[..=k].to_vec(),
             at: paged.starts[&k].expect("已筛选出可接续的起点"),
         };
         let viewport = [page.page_area.width, page.page_area.height];

@@ -215,16 +215,16 @@ impl PageSetup {
                         }
                     }
                 }
-                side @ ("margin-top" | "margin-right" | "margin-bottom" | "margin-left") => {
-                    if valid_margin(value, font_size) {
-                        let i = match side {
-                            "margin-top" => 0,
-                            "margin-right" => 1,
-                            "margin-bottom" => 2,
-                            _ => 3,
-                        };
-                        raw[i] = Some(value.to_owned());
-                    }
+                side @ ("margin-top" | "margin-right" | "margin-bottom" | "margin-left")
+                    if valid_margin(value, font_size) =>
+                {
+                    let i = match side {
+                        "margin-top" => 0,
+                        "margin-right" => 1,
+                        "margin-bottom" => 2,
+                        _ => 3,
+                    };
+                    raw[i] = Some(value.to_owned());
                 }
                 _ => {}
             }
