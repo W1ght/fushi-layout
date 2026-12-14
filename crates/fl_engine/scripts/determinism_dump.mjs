@@ -5,16 +5,18 @@
 //   node crates/fl_engine/scripts/determinism_dump.mjs compare <目录A> <目录B> [...]
 //
 // dump：对 conformance/corpus 与 crates/fl_engine/tests/corpus 的全部用例（词典用例含每个交互步）×
-// matrix.toml 的核心组合，分别用默认字形度量后端（不传参数）与 directwrite 输出 L1 转储、显示列表与
-// fl-display/1 帧，写入 <目录>/<后端>/<组合>/<语料>/<用例>.{l1,dl,frame}.json。引擎需事先以 release 构建。
+// matrix.toml 的核心组合，分别用默认字形度量后端（不传参数）与 directwrite 输出 L1 转储、显示列表、
+// fl-display/1 帧与 CPU 绘制的 PNG，写入 <目录>/<后端>/<组合>/<语料>/<用例>.{l1.json,dl.json,frame.json,png}。
+// 引擎需事先以 release 构建。请求里的用例与产物路径都相对仓库根、用 `/` 分隔（引擎以仓库根为工作目录），
+// 所以 --engine 也可以是把同一批请求转发到 Android 设备上的包装程序（android_engine.mjs）。
 // compare：以第一份目录为基准逐字节比较，列出缺失、多余与首处差异。
 // 退出码 0 一致（或全部渲染成功），1 不一致或有用例渲染失败，2 工具错误。
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareDirs, listHtml, renderRequest } from './determinism.mjs';
+import { compareDirs, joinPath, listHtml, renderRequest } from './determinism.mjs';
 import { parseBatch } from './ordered_jobs.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -23,9 +25,15 @@ const release = resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release
 /** 后端组：null 表示不传 --glyph-metrics（检验默认值与平台无关）。 */
 const BACKENDS = [null, 'directwrite'];
 const SUITES = [
-  { suite: 'corpus', root: join(repo, 'conformance', 'corpus') },
-  { suite: 'regression', root: join(repo, 'crates', 'fl_engine', 'tests', 'corpus') },
+  { suite: 'corpus', root: 'conformance/corpus' },
+  { suite: 'regression', root: 'crates/fl_engine/tests/corpus' },
 ];
+
+/** 仓库内的路径改写成相对仓库根的 POSIX 路径，仓库外的保持绝对路径。 @param {string} abs */
+function repoPath(abs) {
+  const rel = relative(repo, abs);
+  return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel.split(sep).join('/') : abs;
+}
 
 /** @param {string} msg @returns {never} */
 function fail(msg) {
@@ -76,6 +84,11 @@ function normalizeError(text) {
   return text.split(repo).join('<repo>').replaceAll('\\', '/');
 }
 
+/** Windows 上省略了 `.exe` 的可执行文件路径补上扩展名（同一条 CI 命令在各平台通用）。 @param {string} p */
+function withExe(p) {
+  return exe && !p.toLowerCase().endsWith(exe) && !existsSync(p) && existsSync(p + exe) ? p + exe : p;
+}
+
 /**
  * @param {string[]} argv
  * @returns {{ out: string, engine: string, differ: string, jobs: number }}
@@ -87,8 +100,8 @@ function parseDumpArgs(argv) {
     const a = argv[i];
     const next = () => argv[++i] ?? fail(`${a} 缺参数`);
     if (a === '--out') opt.out = resolve(next());
-    else if (a === '--engine') opt.engine = resolve(next());
-    else if (a === '--differ') opt.differ = resolve(next());
+    else if (a === '--engine') opt.engine = withExe(resolve(next()));
+    else if (a === '--differ') opt.differ = withExe(resolve(next()));
     else if (a === '--jobs') opt.jobs = Number(next());
     else fail(`未知参数 ${a}`);
   }
@@ -120,7 +133,7 @@ function coreVariants(differ) {
  * @returns {Promise<Map<string, number>>}
  */
 async function stepCounts(opt, scripted) {
-  const counts = await parallelBatch(opt.engine, scripted.map((c) => [join(c.root, c.id), '--scripts', '--step-count']), opt.jobs);
+  const counts = await parallelBatch(opt.engine, scripted.map((c) => [joinPath(c.root, c.id), '--scripts', '--step-count']), opt.jobs);
   return new Map(scripted.map((c, i) => {
     const { status, count, error } = counts[i];
     if (status !== 0 || !Number.isSafeInteger(count) || /** @type {number} */ (count) < 0) fail(`${c.id} 交互步数读取失败 ${error ?? ''}`);
@@ -133,7 +146,7 @@ async function dump(argv) {
   const opt = parseDumpArgs(argv);
   if (process.env.FL_GLYPH_METRICS) fail('FL_GLYPH_METRICS 会改变默认后端组的含义，运行前请清除');
   const variants = coreVariants(opt.differ);
-  const cases = SUITES.flatMap(({ suite, root }) => listHtml(root).map((id) => ({
+  const cases = SUITES.flatMap(({ suite, root }) => listHtml(join(repo, root)).map((id) => ({
     suite, root, id, scripts: suite === 'corpus' && id.startsWith('dict/'),
   })));
   if (!cases.length) fail('没有用例');
@@ -142,7 +155,7 @@ async function dump(argv) {
   rmSync(opt.out, { recursive: true, force: true });
   const requests = BACKENDS.flatMap((backend) => variants.flatMap((variant) => cases.flatMap((c) =>
     Array.from({ length: (steps.get(c.id) ?? 0) + 1 }, (_, step) =>
-      renderRequest({ ...c, step, variant, backend, outDir: opt.out })))));
+      renderRequest({ ...c, step, variant, backend, outDir: repoPath(opt.out) })))));
   for (const r of requests) mkdirSync(dirname(join(opt.out, r.stem)), { recursive: true });
   const started = Date.now();
   const rows = await parallelBatch(opt.engine, requests.map((r) => r.argv), opt.jobs);

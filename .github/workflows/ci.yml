@@ -15,6 +15,7 @@ concurrency:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -24,6 +25,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # 内置第三方 crate：与 crates.io 原包的差异只能是登记的补丁，编译源码里不得出现平台 libm 与架构相关调用
+      # （third_party/vendor.json、各目录 PATCHES.md；docs/conformance.md「跨平台确定性」）。
+      - name: 内置第三方 crate 守卫
+        run: |
+          node --test third_party/check_vendor.test.mjs
+          node third_party/check_vendor.mjs
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
       - run: cargo test
       - name: 覆盖守卫 CLI 自检
@@ -33,27 +40,48 @@ jobs:
 
   windows-painter:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Windows 原生绘制端 clippy
+        run: cargo clippy --locked --all-targets --features fl_engine/windows-skia -- -D warnings
       - name: Windows 原生绘制与字体轴测试
         run: |
           node conformance/fonts/fetch_fonts.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine -- --include-ignored
 
-  # 跨平台确定性：同一输入、同一选项在三个平台上的 L1 转储、显示列表与 fl-display/1 帧必须逐字节相同
-  # （docs/conformance.md「跨平台确定性」）。macos-latest 是 arm64，同时覆盖 FMA 硬件与 Apple libm。
+  # 跨平台确定性：同一输入、同一选项在各平台、各架构、32 / 64 位构建上的 L1 转储、显示列表、fl-display/1 帧与
+  # CPU 绘制的 PNG 必须逐字节相同（docs/conformance.md「跨平台确定性」）。每一路都是必需检查（见 PR 说明）。
+  # macos-latest 与 ubuntu-24.04-arm 是 arm64（FMA 硬件、Apple libm / aarch64 glibc）；i686 覆盖 32 位
+  # usize 与 32 位 x86 的 C 编译；windows-skia 一路检验 Windows 原生绘制特性不改变可移植输出。
   determinism:
-    name: determinism (${{ matrix.os }})
+    name: determinism (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: '', features: '' }
+          - { name: linux-i686, os: ubuntu-latest, target: i686-unknown-linux-gnu, features: '' }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: '', features: '' }
+          - { name: windows-x86_64, os: windows-latest, target: '', features: '' }
+          - { name: windows-i686, os: windows-latest, target: i686-pc-windows-msvc, features: '' }
+          - { name: windows-x86_64-skia, os: windows-latest, target: '', features: fl_engine/windows-skia }
+          - { name: macos-arm64, os: macos-latest, target: '', features: '' }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET_ARGS: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+      FEATURE_ARGS: ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+      BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -62,25 +90,106 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
+      - name: 32 位 Linux 的 C 工具链
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      - run: cargo build --locked --release -p fl_engine -p fl_conformance
+      - name: QuickJS 确定性数学（本平台实测）
+        run: cargo test --locked --release $TARGET_ARGS -p fl_script math_functions_use_deterministic_libm
+      - run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
       - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
-        run: node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
+        run: >-
+          node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
+          --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: determinism-${{ runner.os }}
+          name: determinism-${{ matrix.name }}
+          path: determinism-out
+          if-no-files-found: error
+          retention-days: 7
+
+  # Android（bionic）：NDK 交叉编译 aarch64 与 x86_64，x86_64 在模拟器里实测（GitHub 托管的 arm64 runner
+  # 不支持嵌套虚拟化，arm64 实测由上面的 linux-aarch64 / macos-arm64 覆盖）。
+  determinism-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      ANDROID_API: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: android
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+      - name: NDK 工具链
+        run: |
+          set -euo pipefail
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/clang"
+          for t in aarch64 x86_64; do
+            up=$(echo "$t" | tr a-z A-Z)
+            {
+              echo "CC_${t}_linux_android=$bin/${t}-linux-android${ANDROID_API}-clang"
+              echo "AR_${t}_linux_android=$bin/llvm-ar"
+              echo "CARGO_TARGET_${up}_LINUX_ANDROID_LINKER=$bin/${t}-linux-android${ANDROID_API}-clang"
+            } >> "$GITHUB_ENV"
+          done
+      - name: 交叉编译 aarch64 与 x86_64 Android 引擎、主机 fl-conformance、Android 测试程序
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-linux-android -p fl_engine
+          cargo build --locked --release --target x86_64-linux-android -p fl_engine
+          cargo build --locked --release -p fl_conformance
+          exe=$(cargo test --locked --release --target x86_64-linux-android -p fl_script --test script_tests --no-run \
+            --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)
+          test -n "$exe"
+          echo "SCRIPT_TESTS=$exe" >> "$GITHUB_ENV"
+          file target/aarch64-linux-android/release/fl-engine target/x86_64-linux-android/release/fl-engine
+      - name: 启用 KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: 模拟器里实测（x86_64 Android 14）
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disk-size: 6G
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash crates/fl_engine/scripts/android_determinism.sh target/x86_64-linux-android/release/fl-engine "$SCRIPT_TESTS" target/release/fl-conformance determinism-out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: determinism-android-x86_64
           path: determinism-out
           if-no-files-found: error
           retention-days: 7
 
   determinism-compare:
-    needs: determinism
+    needs: [determinism, determinism-android]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -90,13 +199,16 @@ jobs:
         with:
           pattern: determinism-*
           path: determinism
-      - name: 三个平台的输出逐字节相同
+      - name: 全部平台的输出逐字节相同
         run: >-
           node crates/fl_engine/scripts/determinism_dump.mjs compare
-          determinism/determinism-Linux determinism/determinism-Windows determinism/determinism-macOS
+          determinism/determinism-linux-x86_64 determinism/determinism-linux-i686 determinism/determinism-linux-aarch64
+          determinism/determinism-windows-x86_64 determinism/determinism-windows-i686 determinism/determinism-windows-x86_64-skia
+          determinism/determinism-macos-arm64 determinism/determinism-android-x86_64
 
   reference:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

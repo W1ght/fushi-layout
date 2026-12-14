@@ -47,5 +47,17 @@ test('渲染请求：默认后端组不传 --glyph-metrics，产物路径按后�
   assert.equal(dw.stem, 'directwrite/w360-step2/corpus/dict/mdx/a');
   assert.deepEqual(dw.argv.slice(dw.argv.indexOf('--step'), dw.argv.indexOf('--step') + 2), ['--step', '2']);
   assert.equal(dw.argv[dw.argv.indexOf('--glyph-metrics') + 1], 'directwrite');
-  for (const flag of ['--out', '--display-list-out', '--frame-out']) assert.ok(dw.argv.includes(flag));
+  for (const flag of ['--out', '--display-list-out', '--frame-out', '--png-out']) assert.ok(dw.argv.includes(flag));
+});
+
+test('相对仓库根的路径一律用 / 拼接，绝对路径保持原样', () => {
+  const variant = { id: 'w360', args: [] };
+  const rel = renderRequest({ suite: 'regression', root: 'crates/fl_engine/tests/corpus', id: 'a/b.html', scripts: false,
+    step: 0, variant, backend: null, outDir: 'determinism-out' });
+  assert.equal(rel.argv[0], 'crates/fl_engine/tests/corpus/a/b.html');
+  assert.equal(rel.argv[rel.argv.indexOf('--png-out') + 1], 'determinism-out/default/w360/regression/a/b.png');
+  const abs = renderRequest({ suite: 'corpus', root: 'C:\\r\\', id: 'x.html', scripts: false, step: 0, variant,
+    backend: null, outDir: '/o' });
+  assert.equal(abs.argv[0], 'C:\\r\\x.html');
+  assert.equal(abs.argv[abs.argv.indexOf('--out') + 1], '/o/default/w360/corpus/x.l1.json');
 });

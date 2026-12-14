@@ -3,12 +3,29 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
-/** 每个用例 × 组合输出的三种产物：L1 转储、旧显示列表、fl-display/1 帧。 */
+/**
+ * 每个用例 × 组合输出的四种产物：L1 转储、旧显示列表、fl-display/1 帧，以及可移植 CPU 绘制端（tiny-skia）
+ * 画出的 PNG。帧里的 SVG 图片按矢量原样转交，滤镜与光栅化只在 CPU 绘制里发生，所以 PNG 也要逐字节相同。
+ */
 export const ARTIFACTS = Object.freeze([
   { flag: '--out', ext: '.l1.json' },
   { flag: '--display-list-out', ext: '.dl.json' },
   { flag: '--frame-out', ext: '.frame.json' },
+  { flag: '--png-out', ext: '.png' },
 ]);
+
+/**
+ * 拼接引擎参数里的路径。相对路径一律用 `/`，让同一份请求能在任何平台（含经 adb 转发到 Android 设备）上
+ * 按仓库根解析；绝对路径保持原样。
+ * @param {string} dir
+ * @param {string} rel POSIX 相对路径
+ */
+export function joinPath(dir, rel) {
+  return /[\\/]$/.test(dir) ? dir + rel : `${dir}/${rel}`;
+}
+
+/** 引擎输出参数（产物路径）的旗标。 */
+export const OUTPUT_FLAGS = Object.freeze(ARTIFACTS.map((a) => a.flag));
 
 /**
  * 按 UTF-16 码元排序（与 locale 无关，各平台顺序相同）。
@@ -54,12 +71,12 @@ export function renderRequest({ suite, root, id, scripts, step, variant, backend
   const label = backend ?? 'default';
   const variantId = step ? `${variant.id}-step${step}` : variant.id;
   const stem = [label, variantId, suite, id.slice(0, -'.html'.length)].join('/');
-  const argv = [join(root, id), '--case-id', id, ...variant.args, '--matrix-injection', 'layer'];
+  const argv = [joinPath(root, id), '--case-id', id, ...variant.args, '--matrix-injection', 'layer'];
   if (scripts) argv.push('--scripts');
   if (step) argv.push('--step', String(step));
   // 默认后端组不传参数，检验的正是「不指定时」的结果与平台无关。
   if (backend) argv.push('--glyph-metrics', backend);
-  for (const { flag, ext } of ARTIFACTS) argv.push(flag, join(outDir, stem + ext));
+  for (const { flag, ext } of ARTIFACTS) argv.push(flag, joinPath(outDir, stem + ext));
   return { argv, stem };
 }
 
