@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/vertical,japanese/punctuation-trim">
+<title>Japanese vertical punctuation spacing and kerning across inline element boundaries and column starts</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.v { writing-mode: vertical-rl; height: 12em; display: inline-block; vertical-align: top; margin-left: 1em; text-spacing-trim: normal; }
+.short { height: 6em; }
+.c { color: #1d4e89; }
+.e { text-emphasis: filled sesame; }
+.u { text-decoration: underline; }
+.pad { padding-top: 0.5em; background: #eef2e0; }
+.m { margin-bottom: 0.5em; }
+</style>
+</head>
+<body>
+<!-- 相邻约物被只改颜色 / 装饰的元素切开：竖排合并整形后约物对仍按一对挤压 -->
+<div class="v">夜<span class="c">」「</span>朝。<span class="c">」</span>（灯）<span class="u">、「</span>窓』<span class="c">『</span>風』</div>
+<div class="v">「雨<span class="c">」</span><span class="u">「</span>雪」、<span class="e">（</span>霧）<span class="c">。</span>」</div>
+<!-- 竖排侧转拉丁字母的字偶距跨元素边界 -->
+<div class="v">記号A<span class="c">V</span>A To<span class="u">y</span>o W<span class="c">a</span>Ve</div>
+<!-- 行内方向有 padding / margin 的边界不合并，只靠段外前后文 -->
+<div class="v">夜<span class="pad">」「</span>朝<span class="m">」</span>「森」</div>
+<!-- 约物对跨列：列首的约物要看到上一列末尾 -->
+<div class="v short">ここは静かな町」「その先の丘』『遠い海」</div>
+</body>
+</html>

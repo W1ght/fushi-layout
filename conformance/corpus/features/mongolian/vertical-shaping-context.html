@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="mn-Mong">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="mongolian/vertical,mongolian/joining">
+<title>Mongolian vertical merged shaping across inline boxes and joining across column starts</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-mongolian); }
+.v { writing-mode: vertical-lr; height: 10em; margin-right: 1.5em; display: inline-block; vertical-align: top; }
+.rl { writing-mode: vertical-rl; }
+.tight { height: 4.2em; word-break: break-all; }
+.wrap { height: 3.6em; overflow-wrap: anywhere; }
+.c { color: #1d4e89; }
+.d { color: #7a3a8c; }
+.o { text-decoration: overline; }
+.pad { padding-top: 0.4em; background: #f1e6c8; }
+.mb { margin-bottom: 0.5em; }
+</style>
+</head>
+<body>
+<!-- 只改颜色 / 装饰的元素边界：竖排也按整段合并整形 -->
+<div class="v">ᠮᠣ<span class="c">ᠩᠭ</span>ᠣᠯ ᠪᠢ<span class="d">ᠴᠢ</span>ᠭ ᠬᠡ<span class="o">ᠯ</span>ᠡ ᠰ<span class="c">ᠠ</span><span class="d">ᠢ</span>ᠬᠠᠨ ᠤ<span class="c"><span class="o">ᠰ</span></span>ᠤ</div>
+<div class="v rl">ᠲᠠ<span class="c">ᠯ</span>᠎ᠠ ᠳᠡ<span class="d">ᠭᠡ</span>ᠷ᠎ᠡ ᠡ<span class="c">ᠳ</span>ᠦᠷ ᠪᠦ<span class="o">ᠷ</span>ᠢ ᠮᠣ<span class="d">ᠷ</span>ᠢ<span class="c">᠋</span></div>
+<!-- 行内方向上有 padding / margin 的边界不合并整形，连写只靠段外前后文 -->
+<div class="v">ᠨᠠ<span class="pad">ᠷᠠ</span>ᠨ ᠰᠠ<span class="pad">ᠷ</span>ᠠ ᠭᠡ<span class="mb">ᠷ</span>ᠡ ᠬᠦ<span class="pad">ᠮᠦ</span>ᠨ</div>
+<!-- 词内断列：列首的字要看到上一列末尾的字符，列末的字要看到下一列开头 -->
+<div class="v tight">ᠮᠣᠩᠭᠣᠯᠪᠢᠴᠢᠭᠰᠠᠢᠬᠠᠨᠲᠠᠯ᠎ᠠᠳᠤ</div>
+<div class="v tight">ᠬᠡ<span class="c">ᠯᠡᠨ</span>ᠦᠭᠡ<span class="d">ᠰ</span>ᠦᠷᠦᠭᠡᠳᠡᠭᠡᠷ</div>
+<div class="v wrap">ᠰᠤᠷᠭᠠᠭᠤᠯᠢᠳᠤᠷᠠᠭᠤᠯᠬᠤ ᠨᠣᠮ</div>
+</body>
+</html>

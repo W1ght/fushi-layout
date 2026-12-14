@@ -3242,7 +3242,11 @@ impl<'a> LayoutContext<'a> {
             let mut h: f64 = 0.0;
             for line in &lines {
                 let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
-                let lh = self.measure_line_inline_size(&items[line.range.start..end], true);
+                let lh = self.measure_line_inline_size(
+                    &items[line.range.start..end],
+                    true,
+                    ParagraphContext::around(&items, line.range.start, end),
+                );
                 h = h.max(lh);
             }
             h
@@ -4534,6 +4538,7 @@ impl<'a> LayoutContext<'a> {
             {
                 self.place_single_line_with_ruby(
                     line_items,
+                    ParagraphContext::around(&items, line.range.start, trim_end),
                     &container_style,
                     origin_x,
                     geoms[line_idx],
@@ -4543,6 +4548,7 @@ impl<'a> LayoutContext<'a> {
             } else {
                 self.place_single_line(
                     line_items,
+                    ParagraphContext::around(&items, line.range.start, trim_end),
                     items.get(line.range.end),
                     container_id,
                     &container_style,
@@ -5367,7 +5373,11 @@ impl<'a> LayoutContext<'a> {
             let mut w: f64 = 0.0;
             for line in &lines {
                 let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
-                let mut lw = ctx.measure_line_inline_size(&items[line.range.start..end], false);
+                let mut lw = ctx.measure_line_inline_size(
+                    &items[line.range.start..end],
+                    false,
+                    ParagraphContext::around(&items, line.range.start, end),
+                );
                 lw += line_indent(&container_style, limit, line.range.start == 0);
                 if let Some(o) = line.hyphen_owner {
                     lw += ctx.hyphen_advance(o);
@@ -5517,7 +5527,11 @@ impl<'a> LayoutContext<'a> {
             {
                 content_y
             } else {
-                let height = ceil_layout_unit(self.measure_line_inline_size(col_items, true));
+                let height = ceil_layout_unit(self.measure_line_inline_size(
+                    col_items,
+                    true,
+                    ParagraphContext::around(&items, range.start, trim_end),
+                ));
                 snap_layout_unit(compute_horizontal_start_x(
                     content_y,
                     max_height,
@@ -5529,6 +5543,7 @@ impl<'a> LayoutContext<'a> {
             let paint_start = self.display_items.len();
             self.place_single_vertical_column(
                 col_items,
+                ParagraphContext::around(&items, range.start, trim_end),
                 &container_style,
                 col_x,
                 col_y,
@@ -5850,8 +5865,11 @@ impl<'a> LayoutContext<'a> {
                             fit_end -= 1;
                         }
                     }
-                    let mut w =
-                        self.measure_line_inline_size(&items[line_start..fit_end], vertical);
+                    let mut w = self.measure_line_inline_size(
+                        &items[line_start..fit_end],
+                        vertical,
+                        ParagraphContext::around(items, line_start, fit_end),
+                    );
                     if let Some(owner) = hyphen {
                         w += self.hyphen_advance(owner);
                     }
@@ -5859,7 +5877,12 @@ impl<'a> LayoutContext<'a> {
                         || (!vertical
                             && !for_min_content
                             && hyphen.is_none()
-                            && self.end_trim(&items[line_start..fit_end], Some(w), max_inline_size))
+                            && self.end_trim(
+                                &items[line_start..fit_end],
+                                ParagraphContext::around(items, line_start, fit_end),
+                                Some(w),
+                                max_inline_size,
+                            ))
                     {
                         best = Some((next_idx, hyphen));
                         if forced {
@@ -5916,8 +5939,11 @@ impl<'a> LayoutContext<'a> {
                     if allow_midword && legal_end > line_start + 1 {
                         let mut fit_end = line_start + 1;
                         while fit_end < legal_end {
-                            let w = self
-                                .measure_line_inline_size(&items[line_start..=fit_end], vertical);
+                            let w = self.measure_line_inline_size(
+                                &items[line_start..=fit_end],
+                                vertical,
+                                ParagraphContext::around(items, line_start, fit_end + 1),
+                            );
                             if fits(w) {
                                 fit_end += 1;
                             } else {
@@ -6818,7 +6844,11 @@ impl<'a> LayoutContext<'a> {
             // 行首 ruby 柱：自身比整行宽，或其后不可断开的内容使本行溢出。
             if is_ruby(&items[line.start]) {
                 let end = trim_trailing_spaces(items, line.start, line.end);
-                let used = self.measure_line_inline_size(&items[line.start..end], false);
+                let used = self.measure_line_inline_size(
+                    &items[line.start..end],
+                    false,
+                    ParagraphContext::around(items, line.start, end),
+                );
                 split = self
                     .split_ruby_column(&items[line.start], available, 0.0, used > available, true)
                     .map(|(left, right)| (line.start, left, right));
@@ -6833,8 +6863,12 @@ impl<'a> LayoutContext<'a> {
                 && !items[line.end - 1].ends_line_in_ruby()
             {
                 // Blink `RemainingAvailableWidth()`：行内已有内容（含其后的空格）之后的剩余宽度。
-                let remaining =
-                    available - self.measure_line_inline_size(&items[line.clone()], false);
+                let remaining = available
+                    - self.measure_line_inline_size(
+                        &items[line.clone()],
+                        false,
+                        ParagraphContext::around(items, line.start, line.end),
+                    );
                 if remaining > 0.0 {
                     let pair = [items[line.end - 1].clone(), items[line.end].clone()];
                     let start_overhang = self.measure_ruby_column(&pair, 1, false).start_overhang;
@@ -7430,7 +7464,12 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 整形测量单行（或单列）候选切片的总行进尺寸（水平为宽，竖排为高）。
-    fn measure_line_inline_size(&self, line_items: &[InlineItem], vertical: bool) -> f64 {
+    fn measure_line_inline_size(
+        &self,
+        line_items: &[InlineItem],
+        vertical: bool,
+        para: ParagraphContext<'_>,
+    ) -> f64 {
         if line_items.is_empty() {
             return 0.0;
         }
@@ -7461,12 +7500,14 @@ impl<'a> LayoutContext<'a> {
                         // 的直接邻字，不能把整段首尾的上下文套到每一个子段。
                         let first = sub.item_indices[0];
                         let end = sub.item_indices.last().expect("子段非空") + 1;
+                        let (before, after) = line_shape_context(line_items, first, end, para);
                         let shaped = self.measure_subrun(
                             &sub,
                             vertical,
                             prev_line_char(line_items, first),
                             next_line_char(line_items, end),
                             &line_items[sub.item_indices[0]],
+                            (before.as_str(), after.as_str()),
                         );
                         if vertical {
                             owner = Some(sub.owner_elem);
@@ -7555,7 +7596,13 @@ impl<'a> LayoutContext<'a> {
 
     /// CSS Text 的行末标点压缩。使用当前字体实际提供的 halt 调整量，
     /// 不用固定的半个 em 猜测，也不在普通全宽标点放得下时触发。
-    fn end_trim(&self, items: &[InlineItem], measured: Option<f64>, available: f64) -> bool {
+    fn end_trim(
+        &self,
+        items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        measured: Option<f64>,
+        available: f64,
+    ) -> bool {
         let Some(last) = items.last() else {
             return false;
         };
@@ -7597,7 +7644,7 @@ impl<'a> LayoutContext<'a> {
         if !crate::text::allows_end_trim(ch, font, opts) {
             return false;
         }
-        let width = measured.unwrap_or_else(|| self.measure_line_inline_size(items, false));
+        let width = measured.unwrap_or_else(|| self.measure_line_inline_size(items, false, para));
         if width <= available + 1. / 64. || width > available + style.font_size {
             return false;
         }
@@ -7626,6 +7673,7 @@ impl<'a> LayoutContext<'a> {
         prev_char: Option<char>,
         next_char: Option<char>,
         first: &InlineItem,
+        context: (&str, &str),
     ) -> crate::text::ShapedRun {
         let style = self.style(sub.owner_elem);
         let Some(font) = self.fonts.get(&sub.font_family) else {
@@ -7637,7 +7685,7 @@ impl<'a> LayoutContext<'a> {
         };
         let lang = self.dom.effective_lang(sub.owner_elem);
         let shape_vert = vertical && sub.upright;
-        crate::text::shape_context_run(
+        crate::text::shape_context_run_within(
             &sub.text,
             font,
             ShapeOptions {
@@ -7659,6 +7707,8 @@ impl<'a> LayoutContext<'a> {
             } else {
                 self.script_context(first)
             },
+            context.0,
+            context.1,
         )
     }
 
@@ -7838,6 +7888,7 @@ impl<'a> LayoutContext<'a> {
     fn place_single_line(
         &mut self,
         line_items: &[InlineItem],
+        para: ParagraphContext<'_>,
         next_item: Option<&InlineItem>,
         container_id: NodeId,
         container_style: &ComputedStyle,
@@ -7892,7 +7943,7 @@ impl<'a> LayoutContext<'a> {
             total_advance: f64,
         }
 
-        let compress_end = self.end_trim(line_items, None, max_width);
+        let compress_end = self.end_trim(line_items, para, None, max_width);
         let mut pieces: Vec<(bool, bool, PlacedVisualPiece)> = Vec::new();
         let mut line_width: f64 = 0.0;
         let mut space_count: usize = 0;
@@ -7943,7 +7994,9 @@ impl<'a> LayoutContext<'a> {
                         } else {
                             None
                         };
-                        let shaped = crate::text::shape_context_run(
+                        let (before, after) =
+                            line_shape_context(line_items, first_li, last_li + 1, para);
+                        let shaped = crate::text::shape_context_run_within(
                             &sub.text,
                             font,
                             ShapeOptions {
@@ -7960,6 +8013,8 @@ impl<'a> LayoutContext<'a> {
                                 extra_features: feature.as_slice(),
                             },
                             ctx.script_context(&line_items[first_li]),
+                            &before,
+                            &after,
                         );
                         let item_advs = distribute_glyph_advances(
                             &shaped.glyphs,
@@ -8290,7 +8345,7 @@ impl<'a> LayoutContext<'a> {
                         // 字体回退造成的分段则沿用精确笔尖，不能对每个回退段重新取整。
                         && previous_face != face
                         && a.text_emphasis == b.text_emphasis
-                        && self.can_shape_across(prev, owner)
+                        && self.can_shape_across(prev, owner, false)
                 })
                 .map_or(
                     (piece_start_x + paint_dx, piece_start_x + paint_dx),
@@ -8680,13 +8735,14 @@ impl<'a> LayoutContext<'a> {
     fn place_single_line_with_ruby(
         &mut self,
         line_items: &[InlineItem],
+        para: ParagraphContext<'_>,
         container_style: &ComputedStyle,
         origin_x: f64,
         geom: LineGeom,
         max_width: f64,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
-        let line_width = self.measure_line_inline_size(line_items, false);
+        let line_width = self.measure_line_inline_size(line_items, false, para);
         let start_x = compute_horizontal_start_x(
             origin_x,
             max_width,
@@ -8837,14 +8893,7 @@ impl<'a> LayoutContext<'a> {
 
         for (sub, shaped) in &run.shaped {
             if vertical {
-                self.paint_vertical_run(
-                    sub.owner_elem,
-                    sub,
-                    shaped,
-                    baseline,
-                    start,
-                    Some(&origins),
-                );
+                self.paint_vertical_run(items, sub, shaped, baseline, start, Some(&origins));
                 continue;
             }
             let mut glyphs = Vec::with_capacity(shaped.glyphs.len());
@@ -9086,6 +9135,7 @@ impl<'a> LayoutContext<'a> {
     fn place_single_vertical_column(
         &mut self,
         col_items: &[InlineItem],
+        para: ParagraphContext<'_>,
         container_style: &ComputedStyle,
         col_x: f64,
         origin_y: f64,
@@ -9107,6 +9157,7 @@ impl<'a> LayoutContext<'a> {
                     }
                     cursor_y = self.place_vertical_text_slice(
                         col_items,
+                        para,
                         start,
                         i,
                         text_x,
@@ -9177,6 +9228,7 @@ impl<'a> LayoutContext<'a> {
     fn place_vertical_text_slice(
         &mut self,
         col_items: &[InlineItem],
+        para: ParagraphContext<'_>,
         start: usize,
         end: usize,
         text_x: f64,
@@ -9190,12 +9242,6 @@ impl<'a> LayoutContext<'a> {
         let mut prev_owner: Option<NodeId> = None;
 
         for sub in subruns {
-            // 不同 DOM 元素片段边界按 LayoutUnit 向上对齐，同一元素内保持浮点累计（对齐 Blink NGTextFragment）。
-            if prev_owner.is_some_and(|p| p != sub.owner_elem) {
-                local_y = ceil_layout_unit(local_y);
-            }
-            prev_owner = Some(sub.owner_elem);
-
             let style = self.style(sub.owner_elem).clone();
             let Some(font) = self.fonts.get(&sub.font_family) else {
                 continue;
@@ -9204,7 +9250,9 @@ impl<'a> LayoutContext<'a> {
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
             let shape_vert = sub.upright;
-            let shaped = shape_run(
+            // 子段只是整形单位；不能合并的边界两侧和行首尾仍靠段外前后文维持连写。
+            let (before, after) = line_shape_context(col_items, first_li, last_li + 1, para);
+            let shaped = crate::text::shape_context_run_within(
                 &sub.text,
                 font,
                 ShapeOptions {
@@ -9220,11 +9268,20 @@ impl<'a> LayoutContext<'a> {
                     next_char: next_line_char(col_items, last_li + 1),
                     extra_features: &[],
                 },
+                None,
+                &before,
+                &after,
             );
             let advs =
                 distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, false, shape_vert);
+            // 不同 DOM 元素片段边界按 LayoutUnit 向上对齐，同一元素内保持浮点累计（对齐 Blink
+            // NGTextFragment）。子段可以跨元素合并整形，所以边界可能落在子段内部：子段起点在此
+            // 取整，内部边界由簇矩形循环与 `paint_vertical_run` 按同一规则取整。
+            if prev_owner.is_some_and(|p| p != col_items[first_li].owner_elem) {
+                local_y = ceil_layout_unit(local_y);
+            }
             self.paint_vertical_run(
-                col_items[first_li].paint_owner(),
+                col_items,
                 &sub,
                 &shaped,
                 text_x + box_w / 2.0,
@@ -9233,6 +9290,10 @@ impl<'a> LayoutContext<'a> {
             );
             for (&li, adv) in sub.item_indices.iter().zip(advs) {
                 let it = &col_items[li];
+                if prev_owner.is_some_and(|p| p != it.owner_elem) {
+                    local_y = ceil_layout_unit(local_y);
+                }
+                prev_owner = Some(it.owner_elem);
                 if let InlinePayload::Text {
                     text_node_id,
                     cluster_idx,
@@ -9263,9 +9324,13 @@ impl<'a> LayoutContext<'a> {
 
     /// 正文、基文和注音共享竖排字形原点。分散对齐的 ruby 在字素边界重设笔位置，
     /// 字素内仍按整形结果累进；侧转拉丁文字的坐标与轮廓同向旋转。
+    ///
+    /// `sub` 可以跨无边距的行内元素合并整形（`items` 为其下标所指的项）。整形只做一次，
+    /// 绘制命令仍按各自文本节点拆开，颜色与变换取各自元素；没有 `origins` 时，跨进另一
+    /// 元素的笔位置按 LayoutUnit 向上取整，与簇矩形的片段边界一致。
     fn paint_vertical_run(
         &mut self,
-        owner: NodeId,
+        items: &[InlineItem],
         sub: &StyledFontSubrun,
         shaped: &crate::text::ShapedRun,
         center_x: f64,
@@ -9294,17 +9359,33 @@ impl<'a> LayoutContext<'a> {
             .then(|| font.rustybuzz_face(style.font_weight))
             .flatten()
             .filter(|face| face.tables().vmtx.is_some() && face.tables().vorg.is_none());
+        let mut fragment = sub.item_indices[0];
         for g in &shaped.glyphs {
-            if let Some(offsets) = origins {
-                if previous != Some(g.cluster_byte) {
-                    let i = sub
-                        .local_ranges
-                        .partition_point(|&(_, end)| end <= g.cluster_byte);
-                    if let Some(&idx) = sub.item_indices.get(i) {
+            if previous != Some(g.cluster_byte) {
+                let i = sub
+                    .local_ranges
+                    .partition_point(|&(_, end)| end <= g.cluster_byte);
+                if let Some(&idx) = sub.item_indices.get(i) {
+                    if items[idx].paint_owner() != items[fragment].paint_owner() {
+                        let glyphs = std::mem::take(&mut abs_glyphs);
+                        self.emit_vertical_glyphs(
+                            &items[fragment],
+                            &shaped.font_family,
+                            shape_vert,
+                            baseline_x,
+                            glyphs,
+                        );
+                        if origins.is_none() && items[idx].owner_elem != items[fragment].owner_elem
+                        {
+                            gy = ceil_layout_unit(gy);
+                        }
+                        fragment = idx;
+                    }
+                    if let Some(offsets) = origins {
                         gy = offsets[idx];
                     }
-                    previous = Some(g.cluster_byte);
                 }
+                previous = Some(g.cluster_byte);
             }
             let adv = g.inline_advance(shape_vert);
             let vertical_origin = vertical_face
@@ -9337,24 +9418,40 @@ impl<'a> LayoutContext<'a> {
             });
             gy += adv;
         }
-        if !abs_glyphs.is_empty() {
-            self.display_items.push_linear(
-                owner,
-                self.glyph_transform(
-                    &style,
-                    &shaped.font_family,
-                    if shape_vert { IDENTITY } else { SIDEWAYS },
-                ),
-                DisplayItem::GlyphRun {
-                    font_family: shaped.font_family.clone(),
-                    font_size: style.font_size,
-                    font_weight: style.font_weight,
-                    color: style.glyph_color(),
-                    baseline_y: baseline_x,
-                    glyphs: abs_glyphs,
-                },
-            );
+        self.emit_vertical_glyphs(
+            &items[fragment],
+            &shaped.font_family,
+            shape_vert,
+            baseline_x,
+            abs_glyphs,
+        );
+    }
+
+    /// 竖排字形按实际文本节点归属绘制命令，颜色与变换取该节点所属元素的样式。
+    fn emit_vertical_glyphs(
+        &mut self,
+        item: &InlineItem,
+        family: &str,
+        upright: bool,
+        baseline_x: f64,
+        glyphs: Vec<PositionedGlyph>,
+    ) {
+        if glyphs.is_empty() {
+            return;
         }
+        let style = self.style(item.owner_elem).clone();
+        self.display_items.push_linear(
+            item.paint_owner(),
+            self.glyph_transform(&style, family, if upright { IDENTITY } else { SIDEWAYS }),
+            DisplayItem::GlyphRun {
+                font_family: family.to_owned(),
+                font_size: style.font_size,
+                font_weight: style.font_weight,
+                color: style.glyph_color(),
+                baseline_y: baseline_x,
+                glyphs,
+            },
+        );
     }
 
     /// 视口固定层不参与文档初始滚动。文字命令可以挂在文本或元素节点上。
@@ -9611,9 +9708,20 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// CSS Text §7.3：只改颜色和装饰的行内边界不应中止字偶距与连字。
-    fn can_shape_across(&self, left: NodeId, right: NodeId) -> bool {
+    ///
+    /// 对齐 Blink：样式相同、只是被元素切开的文本在 InlineItemsBuilder / ShapeResult 里
+    /// 按整段整形，只有行内方向上的 margin / border / padding 会中止整形。边按逻辑方向取：
+    /// 横排看左右，竖排看上下（`direction: rtl` 时首尾互换）。
+    fn can_shape_across(&self, left: NodeId, right: NodeId, vertical: bool) -> bool {
         let a = self.style(left);
         let b = self.style(right);
+        // 物理边下标 0 上 1 右 2 下 3 左：左项取行内结束边，右项取行内开始边。
+        let (end, start) = match (vertical, a.direction == Direction::Rtl) {
+            (false, false) => (1, 3),
+            (false, true) => (3, 1),
+            (true, false) => (2, 0),
+            (true, true) => (0, 2),
+        };
         a.font_size == b.font_size
             && a.font_weight == b.font_weight
             && a.font_skew == b.font_skew
@@ -9623,12 +9731,12 @@ impl<'a> LayoutContext<'a> {
             && a.word_spacing == b.word_spacing
             && a.text_spacing_trim == b.text_spacing_trim
             && a.writing_mode == b.writing_mode
-            && a.padding[1] == 0.0
-            && a.border_width[1] == 0.0
-            && a.margin[1] == 0.0
-            && b.padding[3] == 0.0
-            && b.border_width[3] == 0.0
-            && b.margin[3] == 0.0
+            && a.padding[end] == 0.0
+            && a.border_width[end] == 0.0
+            && a.margin[end] == 0.0
+            && b.padding[start] == 0.0
+            && b.border_width[start] == 0.0
+            && b.margin[start] == 0.0
             && self.dom.effective_lang(left) == self.dom.effective_lang(right)
     }
 
@@ -9676,7 +9784,7 @@ impl<'a> LayoutContext<'a> {
                     && line_items[*prev.item_indices.last().expect("非空子段")].edge_width(1) == 0.0
                     && it.edge_width(3) == 0.0
                     && (left == it.owner_elem
-                        || (!vertical && self.can_shape_across(left, it.owner_elem)))
+                        || self.can_shape_across(left, it.owner_elem, vertical))
             });
             if can_merge {
                 let last = out.last_mut().expect("非空");
@@ -10018,6 +10126,87 @@ fn prev_line_char(items: &[InlineItem], idx: usize) -> Option<char> {
 
 fn next_line_char(items: &[InlineItem], next_idx: usize) -> Option<char> {
     items.get(next_idx)?.shaped_text.chars().next()
+}
+
+/// HarfBuzz 缓冲区前后文各最多保留 5 个字符（`hb_buffer_t::CONTEXT_LENGTH`）。
+const SHAPE_CONTEXT_CHARS: usize = 5;
+
+/// 非文本项在 Blink 文本内容里的占位字符：`<br>` 为换行，其余原子项为 U+FFFC。
+fn context_placeholder(item: &InlineItem) -> char {
+    match item.payload {
+        InlinePayload::ForcedBreak { .. } => '\n',
+        _ => '\u{FFFC}',
+    }
+}
+
+/// 一行（或一列、断行候选切片）在整段行内项里的两侧：行首之前与行尾之后的项。
+///
+/// Blink 先按整段文本内容整形再断行，断行后重整形的行（`ShapingLineBreaker::ShapeLine`）
+/// 也只是取整段文本的 `[start, end)`，行外字符仍是 HarfBuzz 的 pre/post context。
+/// 所以行首的字能看到上一行末尾的字符，行尾的字也能看到下一行开头的字符。
+#[derive(Debug, Clone, Copy)]
+struct ParagraphContext<'a> {
+    /// 行首之前的整段项（逻辑顺序）。
+    before: &'a [InlineItem],
+    /// 行尾之后的整段项（含行尾被裁掉的空格）。
+    after: &'a [InlineItem],
+}
+
+impl<'a> ParagraphContext<'a> {
+    /// 整段 `items` 中切片 `[start, end)` 的两侧。
+    fn around(items: &'a [InlineItem], start: usize, end: usize) -> Self {
+        let start = start.min(items.len());
+        Self {
+            before: &items[..start],
+            after: items.get(end.max(start)..).unwrap_or(&[]),
+        }
+    }
+}
+
+/// 子段 `items[first..end]` 两侧相邻项的文本，作 HarfBuzz 整形前后文。
+///
+/// 对齐 Blink：`HarfBuzzShaper` 持有整个行内格式化上下文的文本内容，分段整形时段外字符
+/// 仍是 pre/post context，所以连写文字在不能合并整形的元素边界两侧照常取连接形。
+/// 行内项取完后接着取 `para` 里行外的项，行首 / 行尾因此与段中位置一致。
+/// 遇到非文本项时只放入它在文本内容里的占位字符并停止（占位字符不参与连写）。
+fn line_shape_context(
+    items: &[InlineItem],
+    first: usize,
+    end: usize,
+    para: ParagraphContext<'_>,
+) -> (String, String) {
+    let mut before: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
+    let line_before = items[..first.min(items.len())].iter().rev();
+    'before: for item in line_before.chain(para.before.iter().rev()) {
+        if !item.is_plain_text() {
+            before.push(context_placeholder(item));
+            break;
+        }
+        for ch in item.shaped_text.chars().rev() {
+            if before.len() >= SHAPE_CONTEXT_CHARS {
+                break 'before;
+            }
+            before.push(ch);
+        }
+    }
+    before.truncate(SHAPE_CONTEXT_CHARS);
+    before.reverse();
+    let mut after: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
+    let line_after = items.get(end..).unwrap_or(&[]).iter();
+    'after: for item in line_after.chain(para.after.iter()) {
+        if !item.is_plain_text() {
+            after.push(context_placeholder(item));
+            break;
+        }
+        for ch in item.shaped_text.chars() {
+            if after.len() >= SHAPE_CONTEXT_CHARS {
+                break 'after;
+            }
+            after.push(ch);
+        }
+    }
+    after.truncate(SHAPE_CONTEXT_CHARS);
+    (before.into_iter().collect(), after.into_iter().collect())
 }
 
 /// 将 HarfBuzz 整形字形的前进宽度按 cluster 映射到子段内的每个字素簇；

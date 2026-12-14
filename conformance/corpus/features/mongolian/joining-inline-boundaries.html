@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="mn-Mong">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="mongolian/joining">
+<title>Mongolian horizontal joining across inline element boundaries and FVS</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-mongolian); }
+.col { width: 16em; }
+.c { color: #a03028; }
+.big { font-size: 1.3em; }
+.ls { letter-spacing: 0.1em; }
+</style>
+</head>
+<body>
+<p class="col">ᠮᠣ<span class="c">ᠷᠢ</span> ᠨᠠ<span class="big">ᠷᠠ</span> ᠰᠠ<span class="big">ᠷ</span>ᠠ ᠬᠦ<span class="ls">ᠮᠦ</span>ᠨ</p>
+<p class="col">ᠭ᠋ᠠ ᠭ᠌ᠠ ᠭ᠍ᠠ ᠭ᠏ᠠ ᠠ᠋ ᠠ᠌ ᠡ᠋ ᠣ᠋ ᠤ᠋ ᠶ᠋ ᠲ᠋ᠠ ᠳ᠋ᠠ</p>
+<p class="col">ᠨ<span class="big">᠋ᠠ</span> ᠲᠠᠯ<span class="big">᠎ᠠ</span> ᠭᠡᠷ<span class="big"> ᠲᠦ</span> ᠭ‍<span class="c">ᠠ</span></p>
+</body>
+</html>
