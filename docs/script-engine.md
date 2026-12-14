@@ -96,11 +96,18 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 6. **样式与几何查询**：`window.getComputedStyle`（UA 默认显示值 + 文档 `<style>` + 行内 `style`，按「普通 < 行内 < 样式表 `!important` < 行内 `!important`」分层、层内按选择器特异性再按书写顺序级联）、`getBoundingClientRect` / `getClientRects` / `offsetWidth` / `offsetHeight`（未挂树或祖先 `display: none` 返回 0×0，满足 jQuery `:visible` / `.toggle()`）。
 7. **确定性**：`setTimeout` / `setInterval` / `requestAnimationFrame` 走虚拟时钟，由 `ScriptSession::settle_timers()` 推进、零真实睡眠。QuickJS 没有宿主时钟 / 时区钩子，垫片把全局 `Date` 换成包装构造器：`Date.now()` / `new Date()` / `Date()` 取 Rust 侧虚拟时钟（私有原生桥 `now`），`getHours` 等本地时间读写、`getTimezoneOffset`（恒为 0）、`toString` / `toLocale*String`、多参数构造、`setYear` 与不带时区的 `Date.parse` 一律按 UTC，结果与宿主机时区无关。`Date.parse` 在垫片里逐字移植 QuickJS-ng 的解析语法（ISO 与 `toString` / `toUTCString` 等格式、`PST` / `EST` / `CEST` 等时区缩写表），只把「不带时区」解释为 UTC，不调用读宿主时区的原生实现（Windows 上 QuickJS-ng 不认 `TZ` 环境变量）。不注册 QuickJS 的 `Performance` 内建（它读真实时钟），由垫片提供 `performance.now()`（虚拟时钟起点以来的毫秒数）与 `performance.timeOrigin`（虚拟起点）；`event.timeStamp`、`requestAnimationFrame` 回调参数都取它；`requestIdleCallback` 为 0 ms 一次性定时器（`timeRemaining()` 恒为 50）。`Math.random` 为固定种子（`ScriptConfig::random_seed`）的 mulberry32（纯 32 位整数运算加一次除以 2³²，各平台逐位相同）。动态外链脚本不计入 `settle_max_steps`（与 Chrome 一致），单次结算最多执行 `settle_max_scripts`（默认 256）个，超出记错误并停止本次结算；解析期间与 `DOMContentLoaded` 里插入的外链脚本在 `DOMContentLoaded` 之后、`load` 之前执行，执行后派发 `load` / `error`。`requestAnimationFrame` / `requestIdleCallback` 的回调不是函数时抛 `TypeError`。参考端用同一时间模型（`conformance/reference/script_clock.mjs`，见 [interaction-steps.md](interaction-steps.md#脚本时间模型)），改这里的结算语义或上限要同步改它。
 
+8. **Web API 补全**（`crates/fl_script/src/web_shim.js`，在 `dom_shim.js` 末尾、任何词典脚本运行前由 `installWebApis` 安装；对照能力 `dict-mdx/dom-api`）：
+   - **同步布局**：垫片包装所有改树的原生调用，前后各推进一次「布局代」；几何 / 计算样式查询把当前代交给 Rust（`runtime/web_api.rs`），`LayoutCache` 代不变就复用，否则序列化文档交给 `ScriptConfig::layout_provider`（`fl_script::LayoutProvider`）重排。`fl_engine` 的实现是 `script_layout::EngineLayout`：按渲染同一套矩阵参数排版，按 `fl-tree/1` 元素路径对回脚本 DOM。没有提供者时保持第一阶段的近似几何（渲染中 100×20、否则 0×0，视口 360×640）。
+   - **几何**：`getBoundingClientRect` / `getClientRects`（`DOMRect`）、`offsetParent` / `offset*`（Blink 的整数取整：`round(位置+尺寸) − round(位置)`）、`client*`（行内盒为 0，根元素返回视口）、`scroll*`、`scrollTop` / `scrollLeft`（只对滚动容器按可滚动范围夹取，不改变画面）、`scrollTo` / `scrollBy` / `scrollIntoView`、`innerWidth` / `innerHeight` / `devicePixelRatio` / `screen`、`matchMedia`（宽高、方向、`prefers-color-scheme: light`）。
+   - **样式**：活的只读 `getComputedStyle`（引擎已解析值覆盖简化级联；写入抛 `NoModificationAllowedError`）；行内 `style` 为 `CSSStyleDeclaration`（`cssText`、`setProperty` 优先级、`length` / `item`、厂商前缀与 `cssFloat`，按 Chromium 序列化成 `name: value;`）；`classList` 为有序集合（`SyntaxError` / `InvalidCharacterError` 校验、`replace`、`value`、迭代）；`dataset` 按 HTML 规范的名字转换（`data-float` 不再被当成 `cssFloat`）。
+   - **事件**：window 监听器参与元素事件的捕获 / 冒泡（修正：此前路径上压入的是 `global` 而监听器登记在内部对象上）；`passive`、`signal`（`AbortController` / `AbortSignal.timeout` 走虚拟时钟）、派发中移除的监听器不再被调用；`composedPath`、`cancelBubble`、`returnValue`、`initEvent`、`document.createEvent`；`UIEvent` / `MouseEvent` / `PointerEvent` / `KeyboardEvent` / `FocusEvent` / `InputEvent` 等子类；`on*` 内容属性与 IDL 处理器（`return false` 取消，`<body onload>` 反射到 window）；`click()` 合成 `PointerEvent` 并执行激活行为（复选框 / 单选组切换并派发 `input` / `change`、取消时还原，`<summary>` 切换 `<details>`，`<label>` 转发给控件，禁用控件不派发）。
+   - **其余**：内存版 `localStorage` / `sessionStorage`（5 MiB 配额、按插入顺序）、`MutationObserver`（childList / attributes / characterData / subtree / oldValue / attributeFilter，微任务投递）、`DOMParser`（`text/html`，XML 类型同样按 HTML 解析）、`XMLSerializer`、`template.content`、`insertAdjacent*`、`append` / `prepend` / `before` / `after` / `replaceWith` / `replaceChildren`、属性反射、表单控件 `value` / `checked` / `selectedIndex`、`TextEncoder` / `TextDecoder`（UTF-8 / UTF-16）、`atob` / `btoa`、`Intl` 子集（`NumberFormat`、`DateTimeFormat`（UTC 与固定偏移时区）、`Collator`、`PluralRules`、`RelativeTimeFormat`、`ListFormat`，以及 `toLocaleString` / `localeCompare`），全部纯 JS、与宿主区域设置无关。
+
 ### 第二阶段（与排版引擎联调）
 
-1. 将 `getBoundingClientRect` / `getClientRects` / `offsetWidth` / `offsetHeight` 桥接到 `fl_engine` 真实布局结果，支持依赖精确几何尺寸的词典图表脚本（如 NLT 频度条形图）。
-2. 扩展 `getComputedStyle` 接入完整级联引擎（含 `var(--*)` 与 `@media` / 主题类、继承）。
-3. 补齐表单控件动态状态（`<input>` / `<select>` / `change` 事件，用于 OALDPE 等词典设置面板）。
+1. ~~将几何查询桥接到 `fl_engine` 真实布局结果~~（已由第一阶段第 8 条实现）；剩余：行内盒的多片段 `getClientRects`（目前只给 border box 一片）、滚动偏移影响绘制。
+2. 扩展 `getComputedStyle`：引擎已解析值目前覆盖盒模型、颜色、字体、显示、溢出、定位与自定义属性；简写展开与其余长属性仍回退简化级联。
+3. 补齐 `<select>` 的用户选择步骤与文本输入的编辑语义。
 
 ## 4. 安全边界（与实现一一对应）
 
@@ -143,6 +150,8 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 - **执行步不是指令条数**：按 QuickJS 的中断轮询点计数（1000 粒度），空循环与正则回溯每步极便宜、函数体里的循环每步较贵，同一预算对应的 CPU 时间随负载在约 0.3～3 s 之间变化（§2.1）。
 - **残留的单次操作延迟**：P1 / P5～P8 之后，延后计费的路径上中断间隔的下限是「一次不含询问点的原生操作」本身的耗时，受 JS 堆上限约束：最慢的是约 3000 万位数字串的数字解析（约 130～170 ms）、千万字节级的正则编译（约 0.2 s）、`JSON.parse` 巨大输入（由垫片在调用前检查，单次不再细分）；P6 即时计费的循环不受单次耗时影响。`Array#indexOf` / `Map` 查找等 C 循环内部的字符串比较不计费，由垫片的「C 内建长循环防护」负责。宿主侧丢弃线程的兜底与被丢弃线程数上限保留。
 - **防护包装的代价**：超长 / 稀疏数组经 Proxy 逐元素访问、长字符串的 KMP 与 JS 比较器排序都比 C 实现慢一到两个数量级（例如 2^18 长度串上的 KMP 约 0.1 s），只在超过阈值时启用；转发 Proxy 路径上回调的第三个参数是 Proxy 而不是原对象。
+- **`Intl` 是 CLDR 的小子集**：只内置 en / ja / zh / ko / de / fr 等少数区域的数字分隔符、日期模式与复数规则，未知区域回退 `en-US`；`DateTimeFormat` 只接受 UTC 与固定偏移的东亚时区，其余 `timeZone` 抛 `RangeError`。`Collator` 是近似的 UCA（去重音比较 + 大小写次级），不是完整排序表。
+- **`TextDecoder` 不支持 `stream`**，编码只有 UTF-8 / UTF-16LE / UTF-16BE。
 - **`Date` 只认 UTC**：不带时区的日期时间串按 UTC 解释（不是宿主本地时间），与 §3 第 7 条的确定性设计一致。
 
 ## 5. 构建与许可证

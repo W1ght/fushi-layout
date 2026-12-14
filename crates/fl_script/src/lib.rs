@@ -15,8 +15,10 @@
 
 pub mod dom;
 mod interrupt;
+pub mod layout_bridge;
 pub mod runtime;
 pub mod selector;
 mod steps;
 
+pub use layout_bridge::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot};
 pub use runtime::{HostAction, ScriptConfig, ScriptReport, ScriptSession};

@@ -262,12 +262,12 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let html = fs::read_to_string(path)
         .map_err(|e| format!("读不到 HTML 文件 {}：{e}", path.display()))?;
     if count_steps {
-        return scripted::step_count(&html, path).map(Some);
+        return scripted::step_count(&html, path, &opts).map(Some);
     }
     let html = if let Some(n) = step {
-        scripted::snapshot_step(&html, path, n)?
+        scripted::snapshot_step(&html, path, n, &opts)?
     } else if scripts {
-        scripted::snapshot(&html, path)?
+        scripted::snapshot(&html, path, &opts)?
     } else {
         html
     };

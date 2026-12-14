@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：词条设置面板。<label> 包着复选框（点击标签执行激活行为：切换 checked、派发 input / change），
+  change 里把开关写进 localStorage 并切换 classList；面板用事件委托 + preventDefault 拦住链接，
+  dataset 记录点击次数，style.setProperty 写自定义属性。开头先 clear()，保证每步重放都从空存储开始。
+-->
+<title>MDX entry: settings panel</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; --accent: #c9d6e4 }
+label { display: block; height: 20px }
+.entry .tr { display: none; color: #1d4e89 }
+.entry.show-tr .tr { display: inline }
+.entry.big { font-size: 18px }
+#tabs a { display: inline-block; width: 50px; height: 16px; background: var(--accent); color: inherit }
+#tabs a.on { background: #1d4e89 }
+#log { height: 4px; background: #5a6470 }
+</style>
+</head>
+<body>
+<div id="panel">
+  <label id="l-tr"><input type="checkbox" id="opt-tr"> translation</label>
+  <label id="l-big"><input type="checkbox" id="opt-big"> large text</label>
+</div>
+<div class="entry" id="entry">
+  <p>light <span class="tr">光</span></p>
+  <p>lamp <span class="tr">灯</span></p>
+</div>
+<div id="tabs"><a href="entry://one" id="t1" class="on">one</a><a href="entry://two" id="t2">two</a></div>
+<div id="log"></div>
+<script>
+(function () {
+  localStorage.clear();
+  var entry = document.getElementById('entry');
+  var options = { 'opt-tr': 'show-tr', 'opt-big': 'big' };
+  document.getElementById('panel').addEventListener('change', function (e) {
+    var cls = options[e.target.id];
+    if (!cls) return;
+    localStorage.setItem(e.target.id, e.target.checked ? '1' : '0');
+    entry.classList.toggle(cls, e.target.checked);
+    var on = Object.keys(options).filter(function (k) { return localStorage.getItem(k) === '1'; });
+    document.getElementById('log').style.width = (on.length * 40 + localStorage.length * 5) + 'px';
+  });
+  document.getElementById('tabs').addEventListener('click', function (e) {
+    var a = e.target.closest('a');
+    if (!a) return;
+    e.preventDefault();
+    var tabs = this.querySelectorAll('a');
+    for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle('on', tabs[i] === a);
+    a.dataset.clicks = String(Number(a.dataset.clicks || 0) + 1);
+    document.body.style.setProperty('--accent', a.dataset.clicks === '2' ? '#f2c94c' : '#c9d6e4');
+  });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#l-tr" },
+  { "click": "#opt-big" },
+  { "click": "#t2" },
+  { "click": "#t2" }
+]
+</script>
+</body>
+</html>

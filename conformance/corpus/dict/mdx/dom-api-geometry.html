@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：频度条形图。脚本读轨道的 clientWidth（同步布局）按比例设置条宽，再用
+  getBoundingClientRect / offsetLeft / getComputedStyle 回读几何与计算样式，把读数写成色块宽度，
+  这样几何读数是否与 Chromium 一致直接体现在版面上。点击「展开」后轨道变宽，读数随重排更新。
+-->
+<title>MDX entry: frequency bars</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px }
+.freq { width: 220px; border: 3px solid #c9d6e4; padding: 4px 6px; position: relative }
+.freq.wide { width: 300px }
+.row { display: flex; align-items: center; height: 18px; margin: 2px 0 }
+.row b { width: 48px; font-weight: normal }
+.track { flex: 1; height: 10px; background: #eef2f6 }
+.bar { height: 10px; background: #1d4e89 }
+.probe { height: 4px; margin-top: 3px; background: #5a6470 }
+#more { display: block; margin-top: 6px; width: 60px; height: 20px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<div class="freq" id="freq">
+  <div class="row" data-count="812"><b>spoken</b><div class="track"><div class="bar"></div></div></div>
+  <div class="row" data-count="305"><b>written</b><div class="track"><div class="bar"></div></div></div>
+  <div class="row" data-count="57"><b>academic</b><div class="track"><div class="bar"></div></div></div>
+  <div class="probe" id="p-rect"></div>
+  <div class="probe" id="p-offset"></div>
+  <div class="probe" id="p-style"></div>
+</div>
+<button id="more" type="button"></button>
+<script>
+(function () {
+  var freq = document.getElementById('freq');
+  function draw() {
+    var rows = freq.querySelectorAll('.row');
+    var max = 0;
+    for (var i = 0; i < rows.length; i++) max = Math.max(max, Number(rows[i].dataset.count));
+    for (var j = 0; j < rows.length; j++) {
+      var track = rows[j].querySelector('.track');
+      var w = Math.round(track.clientWidth * Number(rows[j].dataset.count) / max);
+      track.firstElementChild.style.width = w + 'px';
+    }
+    var r = freq.getBoundingClientRect();
+    document.getElementById('p-rect').style.width = Math.round(r.width / 2) + 'px';
+    document.getElementById('p-offset').style.width =
+      (rows[1].querySelector('.track').offsetLeft + freq.clientLeft * 10) + 'px';
+    var cs = getComputedStyle(freq);
+    document.getElementById('p-style').style.width =
+      (parseFloat(cs.width) / 4 + parseFloat(cs.borderTopWidth) * 10) + 'px';
+  }
+  draw();
+  document.getElementById('more').addEventListener('click', function () {
+    freq.classList.toggle('wide');
+    draw();
+  });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#more" }
+]
+</script>
+</body>
+</html>

@@ -1,0 +1,418 @@
+//! Web API 补全（`web_shim.js`、`layout_bridge.rs`）的回归：几何与同步布局、style / classList /
+//! dataset、事件模型（激活行为、on* 处理器、passive / signal）、存储、MutationObserver、
+//! DOMParser / template、TextEncoder、Intl 子集。期望值按 Chromium 的行为手写（原创用例）。
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use fl_script::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot, ScriptConfig, ScriptSession};
+
+fn session(html: &str) -> ScriptSession {
+    ScriptSession::new(html, ScriptConfig::default()).unwrap()
+}
+
+fn eval(sess: &mut ScriptSession, code: &str) -> String {
+    sess.eval_script(code).unwrap()
+}
+
+/// 固定布局：按元素路径给出盒子，并记录被调用的次数（检验「DOM 没变就不重排」）。
+#[derive(Debug)]
+struct FakeLayout {
+    calls: Arc<AtomicUsize>,
+}
+
+impl LayoutProvider for FakeLayout {
+    fn layout(&self, html: &str) -> Result<LayoutSnapshot, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut elements = HashMap::new();
+        let mut boxed = |path: &str, x: f64, y: f64, w: f64, h: f64, border: f64, style: &[(&str, &str)]| {
+            let mut m = BTreeMap::new();
+            for (k, v) in style {
+                m.insert((*k).to_owned(), (*v).to_owned());
+            }
+            elements.insert(
+                path.to_owned(),
+                ElementLayout {
+                    has_box: true,
+                    border_box: LayoutRect { x, y, width: w, height: h },
+                    fragments: Vec::new(),
+                    border: [border; 4],
+                    scroll_size: [w - 2.0 * border, h - 2.0 * border + 40.0],
+                    style: m,
+                },
+            );
+        };
+        // html / body / #bar（body 的第 1 个元素子节点）/ #pos（第 2 个，定位元素）/ #pos > span
+        boxed("", 0.0, 0.0, 320.0, 200.0, 0.0, &[("display", "block")]);
+        boxed("1", 8.0, 8.0, 304.0, 184.0, 0.0, &[("display", "block")]);
+        boxed("1/0", 8.0, 8.0, 120.5, 20.25, 2.0, &[("display", "block"), ("width", "116.5px"), ("overflow-y", "auto"), ("overflow-x", "hidden")]);
+        boxed("1/1", 18.0, 40.0, 100.0, 50.0, 1.0, &[("display", "block"), ("position", "relative")]);
+        boxed("1/1/0", 30.0, 52.0, 10.0, 10.0, 0.0, &[("display", "inline")]);
+        // 文档里有 data-wide 时把 #bar 变宽（模拟 DOM 变化后的重排）。
+        if html.contains("data-wide") {
+            boxed("1/0", 8.0, 8.0, 240.0, 20.25, 2.0, &[("display", "block")]);
+        }
+        Ok(LayoutSnapshot { viewport: [320.0, 480.0], elements })
+    }
+}
+
+fn layout_session(html: &str) -> (ScriptSession, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cfg = ScriptConfig {
+        layout_provider: Some(Arc::new(FakeLayout { calls: Arc::clone(&calls) })),
+        ..ScriptConfig::default()
+    };
+    (ScriptSession::new(html, cfg).unwrap(), calls)
+}
+
+const GEOMETRY_DOC: &str = "<!DOCTYPE html><html><head></head><body>\
+    <div id=bar></div><div id=pos><span id=s>x</span></div><p id=gone style=\"display:none\"></p>\
+    </body></html>";
+
+#[test]
+fn geometry_comes_from_layout_provider() {
+    let (mut s, calls) = layout_session(GEOMETRY_DOC);
+    let out = eval(
+        &mut s,
+        r#"
+        var bar = document.getElementById('bar');
+        var span = document.getElementById('s');
+        var r = bar.getBoundingClientRect();
+        [r.x, r.width, r.right, bar.offsetWidth, bar.offsetHeight, bar.clientWidth, bar.clientTop,
+         bar.offsetTop, span.offsetParent.id, span.offsetLeft, span.offsetTop, span.clientWidth,
+         innerWidth, document.documentElement.clientWidth, getComputedStyle(bar).width,
+         document.getElementById('gone').getClientRects().length,
+         document.getElementById('gone').offsetParent].join()
+        "#,
+    );
+    // offsetLeft / offsetTop 相对 offsetParent（#pos）的 padding 边：30 - (18 + 1)、52 - (40 + 1)；
+    // 行内元素 clientWidth 为 0；body 未定位时偏移相对文档。
+    assert_eq!(out, "8,120.5,128.5,121,20,116,2,8,pos,11,11,0,320,320,116.5px,0,");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "DOM 没变只排一次版");
+    // 改树后下一次几何查询同步重排。
+    let out = eval(&mut s, "bar.setAttribute('data-wide', ''); bar.offsetWidth");
+    assert_eq!(out, "240");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn scroll_offsets_clamp_to_scrollable_range() {
+    let (mut s, _) = layout_session(GEOMETRY_DOC);
+    let out = eval(
+        &mut s,
+        r#"
+        var bar = document.getElementById('bar');
+        bar.scrollTop = 1000;
+        bar.scrollLeft = 50;
+        var pos = document.getElementById('pos');
+        pos.scrollTop = 10;
+        [bar.scrollTop, bar.scrollLeft, bar.scrollHeight, pos.scrollTop].join()
+        "#,
+    );
+    // #bar：overflow-y auto，可滚动高度 (20.25 - 4 + 40) - 16.25 = 40；overflow-x hidden 但内容不溢出。
+    assert_eq!(out, "40,0,56,0");
+}
+
+#[test]
+fn approximate_geometry_without_provider_is_unchanged() {
+    let mut s = session(GEOMETRY_DOC);
+    let out = eval(
+        &mut s,
+        "var b = document.getElementById('bar'); [b.offsetWidth, b.offsetHeight, \
+         document.getElementById('gone').offsetWidth, innerWidth].join()",
+    );
+    assert_eq!(out, "100,20,0,360");
+}
+
+#[test]
+fn inline_style_declaration_keeps_priority_and_order() {
+    let mut s = session("<div id=d style=\"color: red; margin: 0 !important\"></div>");
+    let out = eval(
+        &mut s,
+        r#"
+        var st = document.getElementById('d').style;
+        st.setProperty('color', 'blue');
+        st.setProperty('--gap', ' 4px ', 'important');
+        st.webkitTransform = 'none';
+        st.cssFloat = 'left';
+        var r = [st.length, st[0], st.getPropertyPriority('margin'), st.getPropertyValue('--gap'),
+                 st.color, document.getElementById('d').getAttribute('style')];
+        st.removeProperty('color');
+        st.cssText = '';
+        r.push(document.getElementById('d').getAttribute('style'));
+        r.join('|')
+        "#,
+    );
+    assert_eq!(
+        out,
+        "5|color|important|4px|blue|color: blue; margin: 0 !important; --gap: 4px !important; \
+         -webkit-transform: none; float: left;|"
+    );
+}
+
+#[test]
+fn class_list_follows_ordered_set_rules() {
+    let mut s = session("<div id=a class=\"x  y x\"></div><div id=b></div>");
+    let out = eval(
+        &mut s,
+        r#"
+        function name(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }
+        var a = document.getElementById('a'), b = document.getElementById('b');
+        var r = [a.classList.length, a.classList.value];
+        a.classList.add('z');
+        r.push(a.className);
+        r.push(a.classList.toggle('x'), a.classList.toggle('w', false), a.classList.replace('y', 'z'));
+        r.push(a.className);
+        b.classList.remove('nothing');
+        r.push(b.hasAttribute('class'));
+        r.push(name(function () { a.classList.add(''); }), name(function () { a.classList.add('a b'); }));
+        var seen = []; a.classList.forEach(function (t) { seen.push(t); });
+        r.push(seen.join('+'), Array.from(a.classList).length);
+        r.join()
+        "#,
+    );
+    assert_eq!(
+        out,
+        "2,x  y x,x y z,false,false,true,z,false,SyntaxError,InvalidCharacterError,z,1"
+    );
+}
+
+#[test]
+fn dataset_uses_html_name_conversion() {
+    let mut s = session("<div id=d data-float=\"1\" data-foo-bar=\"2\" data-x-Y=\"3\"></div>");
+    let out = eval(
+        &mut s,
+        r#"
+        var d = document.getElementById('d');
+        var r = [d.dataset.float, d.dataset.fooBar, 'fooBar' in d.dataset, d.dataset['foo-bar']];
+        d.dataset.newKey = 7;
+        delete d.dataset.float;
+        var err; try { d.dataset['bad-name'] = 1; } catch (e) { err = e.name; }
+        r.push(d.getAttribute('data-new-key'), d.hasAttribute('data-float'), err, Object.keys(d.dataset).join('+'));
+        r.join()
+        "#,
+    );
+    assert_eq!(out, "1,2,true,,7,false,SyntaxError,fooBar+xY+newKey");
+}
+
+#[test]
+fn checkbox_activation_toggles_and_can_be_cancelled() {
+    let mut s = session(
+        "<label id=l><input id=c type=checkbox> CN</label><input id=c2 type=checkbox>\
+         <details id=dt><summary id=sm>more</summary>body</details>",
+    );
+    let out = eval(
+        &mut s,
+        r#"
+        var log = [];
+        var c = document.getElementById('c'), c2 = document.getElementById('c2');
+        c.addEventListener('change', function () { log.push('change:' + c.checked); });
+        c.addEventListener('input', function () { log.push('input'); });
+        document.getElementById('l').click();
+        c2.addEventListener('click', function (e) { log.push('during:' + c2.checked); e.preventDefault(); });
+        c2.click();
+        log.push('after:' + c2.checked);
+        document.getElementById('sm').click();
+        log.push('open:' + document.getElementById('dt').open);
+        log.join()
+        "#,
+    );
+    assert_eq!(out, "input,change:true,during:true,after:false,open:true");
+}
+
+#[test]
+fn window_listeners_see_bubbling_events_and_handlers_work() {
+    let mut s = session(
+        "<body onload=\"window.loaded = (window.loaded || 0) + 1\">\
+         <a id=a href=\"#\" onclick=\"window.order.push('attr:' + this.id); return false\">x</a></body>",
+    );
+    let out = eval(
+        &mut s,
+        r#"
+        window.order = [];
+        var a = document.getElementById('a');
+        a.addEventListener('click', function () { order.push('listener'); });
+        window.addEventListener('click', function (e) { order.push('window:' + (e.currentTarget === window) + ':' + e.defaultPrevented); });
+        document.addEventListener('click', function (e) { order.push('delegated:' + e.target.id); }, true);
+        a.click();
+        a.onclick = function () { order.push('idl'); };
+        a.click();
+        order.push(typeof a.onclick, document.body.onload === null);
+        order.join()
+        "#,
+    );
+    assert_eq!(
+        out,
+        "delegated:a,attr:a,listener,window:true:true,delegated:a,idl,listener,window:true:false,function,false"
+    );
+    s.run_document_scripts().unwrap();
+    assert_eq!(eval(&mut s, "String(window.loaded)"), "1");
+}
+
+#[test]
+fn passive_signal_and_removed_listeners() {
+    let mut s = session("<div id=d></div>");
+    let out = eval(
+        &mut s,
+        r#"
+        var d = document.getElementById('d'), log = [];
+        var ac = new AbortController();
+        d.addEventListener('x', function () { log.push('signal'); }, { signal: ac.signal });
+        d.addEventListener('x', function (e) { e.preventDefault(); log.push('passive:' + e.defaultPrevented); }, { passive: true });
+        function later() { log.push('removed-ran'); }
+        d.addEventListener('x', function () { d.removeEventListener('x', later); });
+        d.addEventListener('x', later);
+        var ev = new Event('x', { cancelable: true });
+        d.dispatchEvent(ev);
+        ac.abort();
+        d.dispatchEvent(new Event('x'));
+        log.push(ac.signal.aborted, ac.signal.reason.name, ev.composedPath().length);
+        log.join()
+        "#,
+    );
+    assert_eq!(out, "signal,passive:false,passive:false,true,AbortError,0");
+}
+
+#[test]
+fn abort_signal_timeout_uses_virtual_clock() {
+    let mut s = session("<div></div>");
+    eval(
+        &mut s,
+        "window.t = AbortSignal.timeout(500); t.addEventListener('abort', function () { window.when = performance.now(); });",
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "t.reason.name + ':' + when"), "TimeoutError:500");
+}
+
+#[test]
+fn local_storage_is_in_memory_and_named_access_works() {
+    let mut s = session("<div></div>");
+    let out = eval(
+        &mut s,
+        r#"
+        localStorage.setItem('a', 1);
+        localStorage.b = 'two';
+        var r = [localStorage.length, localStorage.getItem('a'), localStorage.b, localStorage.key(1),
+                 'a' in localStorage, Object.keys(localStorage).join('+'), sessionStorage.length];
+        delete localStorage.a;
+        localStorage.removeItem('missing');
+        r.push(localStorage.length, localStorage.getItem('a'));
+        localStorage.clear();
+        r.push(localStorage.length);
+        r.join()
+        "#,
+    );
+    assert_eq!(out, "2,1,two,b,true,a+b,0,1,,0");
+}
+
+#[test]
+fn mutation_observer_delivers_records_in_a_microtask() {
+    let mut s = session("<div id=root><p id=p class=a>t</p></div>");
+    let out = eval(
+        &mut s,
+        r#"
+        var root = document.getElementById('root'), p = document.getElementById('p');
+        window.log = [];
+        var mo = new MutationObserver(function (records, obs) {
+          records.forEach(function (r) {
+            log.push(r.type + ':' + (r.attributeName || '') + ':' + (r.oldValue === null ? '-' : r.oldValue) +
+                     ':' + r.addedNodes.length + '/' + r.removedNodes.length);
+          });
+          log.push(obs === mo);
+        });
+        mo.observe(root, { subtree: true, childList: true, attributeOldValue: true, characterData: true });
+        p.className = 'b';
+        root.appendChild(document.createElement('i'));
+        p.firstChild.data = 'u';
+        p.textContent = 'v';
+        log.push('sync:' + log.length);
+        'ok'
+        "#,
+    );
+    assert_eq!(out, "ok");
+    assert_eq!(
+        eval(&mut s, "log.join()"),
+        "sync:0,attributes:class:a:0/0,childList::-:1/0,characterData::-:0/0,childList::-:1/1,true"
+    );
+    assert_eq!(eval(&mut s, "mo.disconnect(); p.id = 'q'; mo.takeRecords().length"), "0");
+}
+
+#[test]
+fn dom_parser_template_and_insert_adjacent() {
+    let mut s = session("<div id=host></div><template id=t><li class=row>a</li><li>b</li></template>");
+    let out = eval(
+        &mut s,
+        r#"
+        var doc = new DOMParser().parseFromString('<title>T</title><p id=x>hi<script>window.ran = 1<\/script>', 'text/html');
+        var host = document.getElementById('host');
+        var tpl = document.getElementById('t');
+        var frag = document.importNode(tpl.content, true);
+        host.appendChild(frag);
+        host.insertAdjacentHTML('afterbegin', '<b>0</b>');
+        host.append('!', document.createElement('hr'));
+        [doc.title, doc.getElementById('x').textContent, typeof window.ran, doc.body.parentNode.nodeName,
+         tpl.content.childNodes.length, host.innerHTML, doc.ownerDocument === null,
+         doc.getElementById('x').ownerDocument === doc].join('|')
+        "#,
+    );
+    assert_eq!(
+        out,
+        "T|hi|undefined|HTML|2|<b>0</b><li class=\"row\">a</li><li>b</li>!<hr>|true|true"
+    );
+}
+
+#[test]
+fn text_encoding_and_base64() {
+    let mut s = session("<div></div>");
+    let out = eval(
+        &mut s,
+        r#"
+        var bytes = new TextEncoder().encode('aé中😀\ud800');
+        var round = new TextDecoder().decode(bytes);
+        var bad; try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([0xc3])); } catch (e) { bad = e.name; }
+        [Array.prototype.join.call(bytes, ' '), round === 'aé中😀�',
+         new TextDecoder().decode(new Uint8Array([0xe4, 0xb8])), bad, btoa('hi!'), atob('aGkh')].join('|')
+        "#,
+    );
+    assert_eq!(
+        out,
+        "97 195 169 228 184 173 240 159 152 128 239 191 189|true|\u{fffd}|TypeError|aGkh|hi!"
+    );
+}
+
+#[test]
+fn intl_subset_formats_deterministically() {
+    let mut s = session("<div></div>");
+    let out = eval(
+        &mut s,
+        r#"
+        var d = new Date(Date.UTC(2026, 11, 14, 15, 4, 5));
+        [new Intl.NumberFormat('en-US').format(1234567.891),
+         (1234.5).toLocaleString('de-DE'),
+         new Intl.NumberFormat('en', { style: 'percent' }).format(0.256),
+         new Intl.NumberFormat('en', { minimumFractionDigits: 2 }).format(-0.005),
+         new Intl.NumberFormat('en', { style: 'currency', currency: 'USD' }).format(1234.5),
+         new Intl.NumberFormat('ja', { style: 'currency', currency: 'JPY' }).format(1234.5),
+         new Intl.NumberFormat('en', { notation: 'compact' }).format(12345),
+         new Intl.NumberFormat('en', { maximumSignificantDigits: 3 }).format(0.0012345),
+         new Intl.DateTimeFormat('en-US').format(d),
+         new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }).format(d),
+         new Intl.DateTimeFormat('ja-JP', { dateStyle: 'full' }).format(d),
+         new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }).format(d),
+         d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }),
+         new Intl.PluralRules('en', { type: 'ordinal' }).select(22),
+         new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-1, 'day'),
+         new Intl.RelativeTimeFormat('en').format(3, 'hours'),
+         new Intl.ListFormat('en').format(['a', 'b', 'c']),
+         ['b', 'a', 'B', 'á'].sort(new Intl.Collator('en').compare).join(''),
+         ['x10', 'x9'].sort(new Intl.Collator('en', { numeric: true }).compare).join(''),
+         new Intl.DateTimeFormat('fr-FR').resolvedOptions().locale].join('|')
+        "#,
+    );
+    assert_eq!(
+        out,
+        "1,234,567.891|1.234,5|26%|-0.01|$1,234.50|￥1,235|12K|0.00123|12/14/2026|Dec 14, 2026, 3:04 PM|\
+         2026年12月14日月曜日|2026年12月14日|Monday, December 14|few|yesterday|in 3 hours|a, b, and c|\
+         abáB|x9x10|en-US"
+    );
+}

@@ -21,6 +21,7 @@ mod incb_data;
 mod inline_svg;
 pub mod layout;
 pub mod pipeline;
+pub mod script_layout;
 mod rotated_surface;
 pub mod ruby;
 pub mod style;

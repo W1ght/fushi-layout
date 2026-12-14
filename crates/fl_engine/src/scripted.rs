@@ -1,7 +1,10 @@
 //! 只用于仓库的离线词典对照。JS 外链按内存资源表解析，宿主动作不会在此执行。
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use fl_engine::dom::{DomTree, NodeKind, StyleSource};
+use fl_engine::script_layout::EngineLayout;
+use fl_engine::RenderOptions;
 use fl_script::{ScriptConfig, ScriptSession};
 
 const JQUERY: &str =
@@ -202,13 +205,16 @@ fn check_resources(html: &str, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load(html: &str, path: &Path) -> Result<ScriptSession, String> {
+fn load(html: &str, path: &Path, opts: &RenderOptions) -> Result<ScriptSession, String> {
     validate_path(path)?;
     if std::fs::read_to_string(path).map_err(|e| e.to_string())? != html {
         return Err("输入与词典语料内容不一致".into());
     }
+    // 脚本读几何 / 计算样式时按渲染同一套矩阵参数同步排版（见 script_layout.rs）。
+    let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let cfg = ScriptConfig {
         script_sources: Some([("vendor/jquery-3.7.1.min.js".to_owned(), JQUERY.to_owned())].into()),
+        layout_provider: Some(Arc::new(EngineLayout::new(base, opts.clone()))),
         ..ScriptConfig::default()
     };
     let mut session = ScriptSession::new(html, cfg)?;
@@ -222,16 +228,21 @@ fn load(html: &str, path: &Path) -> Result<ScriptSession, String> {
     Ok(session)
 }
 
-pub(crate) fn step_count(html: &str, path: &Path) -> Result<usize, String> {
-    load(html, path)?.step_count()
+pub(crate) fn step_count(html: &str, path: &Path, opts: &RenderOptions) -> Result<usize, String> {
+    load(html, path, opts)?.step_count()
 }
 
-pub(crate) fn snapshot(html: &str, path: &Path) -> Result<String, String> {
-    snapshot_step(html, path, 0)
+pub(crate) fn snapshot(html: &str, path: &Path, opts: &RenderOptions) -> Result<String, String> {
+    snapshot_step(html, path, 0, opts)
 }
 
-pub(crate) fn snapshot_step(html: &str, path: &Path, step: usize) -> Result<String, String> {
-    let mut session = load(html, path)?;
+pub(crate) fn snapshot_step(
+    html: &str,
+    path: &Path,
+    step: usize,
+    opts: &RenderOptions,
+) -> Result<String, String> {
+    let mut session = load(html, path, opts)?;
     session.run_steps(step)?;
     let out = session.serialize_html()?;
     check_resources(&out, path)?;

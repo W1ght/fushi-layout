@@ -84,7 +84,8 @@ fn mdx_styled_entry_script_matches_dom_and_click_toggle() {
         assert_eq!(dom.attr(lis[2], "data-n"), Some("3"));
 
         let badge = dom.query_selector(dom.document, ".badge").unwrap().unwrap();
-        assert_eq!(dom.attr(badge, "style"), Some("margin-left: 4px"));
+        // CSSOM 写回 style 属性按 Chromium 的序列化：每条声明以分号结尾。
+        assert_eq!(dom.attr(badge, "style"), Some("margin-left: 4px;"));
     })
     .unwrap();
 
@@ -1160,7 +1161,7 @@ fn real_jquery_3_7_1_runs_in_quickjs_dom_subset() {
             let btn = dom.get_element_by_id(dom.document, "btn").unwrap();
             assert_eq!(dom.attr(btn, "class"), Some("ready"));
             assert_eq!(dom.attr(btn, "data-wired"), Some("1"));
-            assert_eq!(dom.attr(btn, "style"), Some("padding-left: 6px"));
+            assert_eq!(dom.attr(btn, "style"), Some("padding-left: 6px;"));
         })
         .unwrap();
 
@@ -1896,7 +1897,7 @@ fn rewritten_builtins_never_reach_shim_internals() {
     assert_eq!(
         out,
         "0 | TypeError | TypeError | \
-         <span class=\"p q r\" style=\"color: red\" data-foo-bar=\"1\">t</span> | \
+         <span class=\"p q r\" style=\"color: red;\" data-foo-bar=\"1\">t</span> | \
          true/true/red | 1/1/3 | 1 | 2 | seen="
     );
     assert_string_bytes_consistent(&mut sess);

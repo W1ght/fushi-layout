@@ -51,8 +51,18 @@ use crate::dom::{DomError, DomLimits, NodeHandle, NodeId, ScriptDom};
 use crate::interrupt;
 use crate::steps::Step;
 
-// 以函数表达式求值，初始化函数的名字不会写入词典脚本的全局作用域。
-const DOM_SHIM_JS: &str = concat!("(", include_str!("dom_shim.js"), "\n)");
+// 与排版引擎联动的几何 / 计算样式与 DOMParser（原生桥扩展，见 web_api.rs 与 web_shim.js）。
+mod web_api;
+
+// 以函数表达式求值，初始化函数的名字不会写入词典脚本的全局作用域。`web_shim.js` 定义的
+// `installWebApis` 与垫片初始化函数处在同一个外层闭包里，只有垫片能调用它。
+const DOM_SHIM_JS: &str = concat!(
+    "(function () {\n",
+    include_str!("web_shim.js"),
+    "\nreturn (",
+    include_str!("dom_shim.js"),
+    "\n);\n})()"
+);
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
 /// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`，内置补丁 P8 从上游的 1 万
@@ -197,6 +207,10 @@ pub struct ScriptConfig {
     pub settle_max_scripts: usize,
     /// `Math.random` 的固定种子（确定性）。
     pub random_seed: u32,
+    /// 同步布局提供者（排版引擎）：设置后 `getBoundingClientRect` / `offset*` / `client*` /
+    /// `scroll*` / `getComputedStyle` 读引擎的真实排版结果（DOM 变过才重排），见
+    /// [`crate::layout_bridge`]；`None` 时退回近似几何与简化级联。
+    pub layout_provider: Option<Arc<dyn crate::layout_bridge::LayoutProvider>>,
 }
 
 impl Default for ScriptConfig {
@@ -224,6 +238,7 @@ impl Default for ScriptConfig {
             settle_max_steps: 256,
             settle_max_scripts: 256,
             random_seed: 0x5eed_f1a5,
+            layout_provider: None,
         }
     }
 }
@@ -1727,6 +1742,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         .with_name(name)?;
         bridge.set(name, func)?;
     }
+    web_api::extend_bridge(ctx, shared, &bridge)?;
     Ok(bridge)
 }
 
