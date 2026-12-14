@@ -153,13 +153,40 @@ pub enum RubyAlign {
     SpaceAround,
 }
 
-/// `ruby-overhang`（CSS Ruby 1）。Blink 分支 8127 的 `GetOverhang` 只区分 `spaces`
-/// 与其余值，`none` 在探出计算里与 `auto` 相同。
+/// `ruby-overhang`（CSS Ruby 1）。`none` 是 `spaces` 的旧值别名：Blink
+/// `RubyOverhang::ParseSingleValue` 把 `none` 解析为 `spaces`，计算值里没有 `none`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RubyOverhang {
     Auto,
-    None,
     Spaces,
+}
+
+/// `tab-size` 的计算值，对齐 Blink `TabSize`：`spaces` 为真时 `value` 是空格宽度的倍数，
+/// 否则是 CSS 像素长度。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TabSize {
+    pub value: f64,
+    pub spaces: bool,
+}
+
+impl Default for TabSize {
+    fn default() -> Self {
+        Self {
+            value: 8.0,
+            spaces: true,
+        }
+    }
+}
+
+impl TabSize {
+    /// Blink `TabSize::GetPixelSize`。
+    pub fn pixel_size(&self, space_width: f64, letter_spacing: f64, word_spacing: f64) -> f64 {
+        if self.spaces {
+            self.value * (space_width + letter_spacing + word_spacing)
+        } else {
+            self.value
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +495,8 @@ pub struct ComputedStyle {
     pub(crate) text_indent: LengthPercentage,
     pub letter_spacing: f64,
     pub word_spacing: f64,
+    /// `tab-size`（CSS Text 3 §4.2，继承）。
+    pub tab_size: TabSize,
     pub color: [u8; 4],
     dark_scheme: bool,
     pub(crate) button: Option<button::Button>,
@@ -586,6 +615,7 @@ impl ComputedStyle {
             text_indent: LengthPercentage::ZERO,
             letter_spacing: 0.0,
             word_spacing: 0.0,
+            tab_size: TabSize::default(),
             color: [0, 0, 0, 255],
             dark_scheme: false,
             button: None,
@@ -704,6 +734,7 @@ impl ComputedStyle {
             text_indent: parent.text_indent.clone(),
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
+            tab_size: parent.tab_size,
             color: parent.color,
             dark_scheme: parent.dark_scheme,
             button: None,
@@ -2152,8 +2183,7 @@ fn apply_text_declaration(
         "ruby-overhang" => {
             style.ruby_overhang = match val.trim().to_ascii_lowercase().as_str() {
                 "auto" | "initial" => RubyOverhang::Auto,
-                "none" => RubyOverhang::None,
-                "spaces" => RubyOverhang::Spaces,
+                "none" | "spaces" => RubyOverhang::Spaces,
                 "inherit" | "unset" => parent.ruby_overhang,
                 _ => style.ruby_overhang,
             };
@@ -2204,6 +2234,29 @@ fn apply_text_declaration(
                 style.text_indent = parent.text_indent.clone();
             } else if let Some(indent) = parse_length_percentage(val, ctx) {
                 style.text_indent = indent;
+            }
+        }
+        "tab-size" => {
+            let lower = val.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "initial" => style.tab_size = TabSize::default(),
+                "inherit" | "unset" => style.tab_size = parent.tab_size,
+                v => {
+                    // 非负 `<number>` 为空格宽度的倍数，否则为非负 `<length>`；负值整条作废。
+                    if let Ok(n) = v.parse::<f64>() {
+                        if n >= 0.0 {
+                            style.tab_size = TabSize {
+                                value: n,
+                                spaces: true,
+                            };
+                        }
+                    } else if let Some(px) = eval_length_px(v, ctx).filter(|px| *px >= 0.0) {
+                        style.tab_size = TabSize {
+                            value: px,
+                            spaces: false,
+                        };
+                    }
+                }
             }
         }
         "letter-spacing" => {

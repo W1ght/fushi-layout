@@ -502,11 +502,12 @@ impl LoadedFont {
             ),
         };
 
-        // Blink `FontMetrics::Ascent/Descent/LineSpacing` 对 ascent、descent、line_gap 分别取整。
+        // Blink `FontMetrics::Ascent/Descent/LineSpacing` 对 ascent、descent、line_gap 分别取整；
+        // 字号为 0 时三者都是 0，`line-height: normal` 与文本片段高度也是 0。
         let ascent = (raw_asc * scale).round();
         let descent = (raw_desc * scale).round();
         let line_gap = (raw_gap * scale).round();
-        let line_height_normal = (ascent + descent + line_gap).max(1.0);
+        let line_height_normal = ascent + descent + line_gap;
 
         // 字体缓存先按 1/100 px 截断字号。Blink 的 SimpleFontData 把两段 typo
         // 度量按比例归一化到 1 em，再对总高和升部分别取最近的 LayoutUnit。

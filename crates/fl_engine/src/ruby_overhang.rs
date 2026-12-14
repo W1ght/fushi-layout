@@ -7,12 +7,13 @@
 //! Blink 的相邻「项」是整段同样式文本（`kText`）或控制字符（`kControl`，制表符与零宽空格）。本引擎
 //! 的行内项按字素簇切分，这里把同一元素的连续文本字素簇合并为一个 `kText` 项。
 
+use super::tab_stops::is_preserved_tab;
 use super::{
     ceil_layout_unit, floor_layout_unit, InlineItem, InlinePayload, LayoutContext, NodeId,
     ParagraphContext, RubyPosition,
 };
 use crate::ruby::{compute_ruby_overhang, css_pixel_size, ruby_expansion_gap};
-use crate::style::{ComputedStyle, RubyAlign, RubyOverhang, TextSpacingTrim};
+use crate::style::{ComputedStyle, Direction, RubyAlign, RubyOverhang, TextSpacingTrim};
 use crate::text::{
     can_trim_han_kerning_close, can_trim_han_kerning_open, is_space_for_ruby_overhang,
     maybe_han_kerning_middle,
@@ -105,7 +106,7 @@ impl LayoutContext<'_> {
         let (start, end) = if spaces {
             self.spaces_overhang_limits(q, inset)
         } else {
-            // `auto` 与 `none`：start 只在末端探出，其余对齐首尾各取 min(基文内缩, 注音半字宽)。
+            // `auto`：start 只在末端探出，其余对齐首尾各取 min(基文内缩, 注音半字宽)。
             compute_ruby_overhang(q.align, q.space, inset.unwrap_or(0.0), q.rt_font_size)
         };
         let start = if q.with_start {
@@ -226,7 +227,8 @@ impl LayoutContext<'_> {
         }
 
         // 从前一项起向前累加：控制字符整项计入；文本项只计末尾的空格分隔符，整项都是空格时
-        // 继续看更前一项。`sum` 为途经各项的行内尺寸之和（含停下的那一项）。
+        // 继续看更前一项。`sum` 为途经各项的行内尺寸之和（含停下的那一项）。Blink 的项序列里
+        // 元素边界是开闭标签项：除紧挨 ruby 柱的标签外，越过空格遇到标签即停，只计标签的行内尺寸。
         let mut space_overhang = 0.0;
         let mut sum = 0.0;
         let mut kerning = 0.0;
@@ -236,14 +238,25 @@ impl LayoutContext<'_> {
             while let Some(end) = cursor {
                 let it = &items[end];
                 if is_control(it) {
-                    let width = ceil_layout_unit(
-                        self.shape_ruby_run(std::slice::from_ref(it), q.vertical)
-                            .advances
-                            .iter()
-                            .sum(),
-                    );
+                    let width = if !q.vertical && is_preserved_tab(it) {
+                        self.tab_advance_in_line(items, end)
+                    } else {
+                        ceil_layout_unit(
+                            self.shape_ruby_run(std::slice::from_ref(it), q.vertical)
+                                .advances
+                                .iter()
+                                .sum(),
+                        )
+                    };
                     sum += width;
                     space_overhang += width;
+                    if let Some(tag) = end
+                        .checked_sub(1)
+                        .and_then(|p| self.tag_between(items, p, end))
+                    {
+                        sum += tag;
+                        break;
+                    }
                     cursor = end.checked_sub(1);
                     continue;
                 }
@@ -267,6 +280,13 @@ impl LayoutContext<'_> {
                 if k == 0 {
                     // 整项都是空格。
                     space_overhang += width;
+                    if let Some(tag) = begin
+                        .checked_sub(1)
+                        .and_then(|p| self.tag_between(items, p, begin))
+                    {
+                        sum += tag;
+                        break;
+                    }
                     cursor = begin.checked_sub(1);
                     continue;
                 }
@@ -309,6 +329,40 @@ impl LayoutContext<'_> {
             0.0
         };
         (start, inset)
+    }
+
+    /// `items[prev]` 与 `items[next]` 之间的开闭标签（Blink `kOpenTag` / `kCloseTag`）：两者所属
+    /// 元素不同即有标签，返回紧挨 `items[next]` 之前那个标签的行内尺寸（外边距、边框与内边距）。
+    /// 该标签是 `items[next]` 所属元素的开标签；若它是 `items[prev]` 所属元素的祖先，则是
+    /// `items[prev]` 一侧最外层的闭标签。
+    fn tag_between(&self, items: &[InlineItem], prev: usize, next: usize) -> Option<f64> {
+        let (a, b) = (&items[prev], &items[next]);
+        if a.owner_elem == b.owner_elem {
+            return None;
+        }
+        // `items[prev]` 所属元素的祖先链（含自身）里，`items[next]` 所属元素的直接子元素。
+        let mut closing = None;
+        let mut cur = Some(a.owner_elem);
+        while let Some(id) = cur {
+            let parent = self.dom.node(id).parent;
+            if parent == Some(b.owner_elem) {
+                closing = Some(id);
+                break;
+            }
+            cur = parent;
+        }
+        let (item, elem, start_side) = match closing {
+            Some(elem) => (a, elem, false),
+            None => (b, b.owner_elem, true),
+        };
+        let ltr = self.style(elem).direction == Direction::Ltr;
+        Some(
+            item.edges
+                .iter()
+                .filter(|e| e.elem == elem && ((e.side == 3) == ltr) == start_side)
+                .map(|e| e.advance)
+                .sum(),
+        )
     }
 
     /// Blink `FindPreviousRubyIndex`：越过文本与控制项找前一个 ruby 柱，取其在 `spaces` 模式下
@@ -387,7 +441,7 @@ impl LayoutContext<'_> {
             && !emphasis_on_ruby_side(ruby_style, text_style)
     }
 
-    /// Blink `CommitPendingEndOverhang`（`auto` / `none`）：只由紧随其后的文本项提交，
+    /// Blink `CommitPendingEndOverhang`（`auto`）：只由紧随其后的文本项提交，
     /// 探出量不超过该文本项宽度的一半；控制字符不提交。
     fn commit_end_overhang_auto(&self, q: &RubyOverhangQuery<'_>, pending: f64) -> f64 {
         if pending <= 0.0 || !q.is_last_in_ruby {
@@ -438,12 +492,22 @@ impl LayoutContext<'_> {
                     prev_char = it.shaped_text.chars().next_back();
                     continue;
                 }
-                let width = floor_layout_unit(
+                // 制表符的宽度取决于它在行内的位置：本行内按 `tab_stops` 求，折到下一行的按行首求。
+                // `after[k - 1]`（`k` 已前进）即 `line_items[idx + k]`。
+                let line_index = q.idx + k;
+                let advance = if !q.vertical && is_preserved_tab(it) {
+                    if line_index < q.line_items.len() {
+                        self.tab_distance_in_line(q.line_items, line_index)
+                    } else {
+                        self.tab_distance(it, 0.0)
+                    }
+                } else {
                     self.shape_ruby_run(std::slice::from_ref(it), q.vertical)
                         .advances
                         .iter()
-                        .sum(),
-                );
+                        .sum()
+                };
+                let width = floor_layout_unit(advance);
                 let overhang = width.min(pending);
                 pending -= overhang;
                 total += overhang;
