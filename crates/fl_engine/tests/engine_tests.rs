@@ -336,6 +336,28 @@ fn orthogonal_flow_max_inline_size_uses_inline_axis_containing_size() {
     assert_eq!(node(&dump, "1/3/1").rect.height, 60.0);
 }
 
+/// 百分比块尺寸以包含块的内容盒为基准（Blink `ComputeDefiniteBlockSize` /
+/// `ResolvePercentageHeight`）：`box-sizing: border-box` 的父盒要扣掉内边距与边框。块子盒、
+/// 弹性容器子盒与正交流子盒走同一个 `containing_block_definite_height`。
+/// CfT 158 实测：父盒 200px（内边距 20、边框 5）里 `height: 50%` 为 75；父盒 100px 里正交流
+/// `height: 50%` 为 25。
+#[test]
+fn percentage_block_size_resolves_against_border_box_parent_content_box() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; font-size: 16px; line-height: 20px }
+        .p { box-sizing: border-box; width: 200px; padding: 20px; border: 5px solid }
+        </style><body>
+        <div class="p" style="height: 200px"><div style="height: 50%"></div></div>
+        <div class="p" style="height: 200px"><div style="display: flex; height: 50%"></div></div>
+        <div class="p" style="height: 100px"><div style="writing-mode: vertical-rl; height: 50%"></div></div>
+        </body>"#,
+    );
+    assert_eq!(node(&dump, "1/0/0").rect.height, 75.0);
+    assert_eq!(node(&dump, "1/1/0").rect.height, 75.0);
+    assert_eq!(node(&dump, "1/2/0").rect.height, 25.0);
+}
+
 /// 审查项 4：块容器里文本与块兄弟并列时包进匿名块盒（CSS 2 §9.2.1.1），文本不丢、占行高。
 #[test]
 fn anonymous_block_boxes_keep_text_around_block_siblings() {

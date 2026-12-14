@@ -1916,31 +1916,10 @@ impl StyleEngine {
             }
         }
 
-        style.compute_overflow();
-        style.finish_overflow_extras(parent_style);
-
-        // CSS Backgrounds 3 §3.3：border-style 为 none/hidden 时 border-width 计算值为 0；
-        // 对齐 Blink `LayoutUnit(float)`：盒模型确定长度按 1/64 CSS px 截断量化。
-        let quantize = |v: f64| (v * 64.0).trunc() / 64.0;
-        for edge in &mut style.margin {
-            *edge = quantize(*edge);
-        }
-        for edge in &mut style.padding {
-            *edge = quantize(*edge);
-        }
-        for i in 0..4 {
-            let w = if style.border_style_visible[i] {
-                clamp_line_width(style.border_raw_width[i])
-            } else {
-                0.0
-            };
-            style.border_width[i] = quantize(w);
-        }
+        style.finish_box_values(parent_style);
         // LayoutTheme::AdjustStyle：控件的显示类型、内边距 / 边框重置与行高锁定。
         forms::adjust(&mut style);
-        let first = style.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
-        style.border_color = style.used(style.border_paint[first]);
-        style.background_color = style.used(style.background_paint);
+        style.resolve_box_colors();
         // CSS Display §2.7：绝对/固定定位会把行内外部显示类型块化。这里在级联
         // 结束后统一处理，伪元素和普通元素的 transform 判定才与实际定位盒一致。
         style.original_display_inline = matches!(
@@ -3044,6 +3023,36 @@ impl ComputedStyle {
     }
 
     /// 以全精度 currentColor 求一个颜色属性的使用值，量化为直通 RGBA8。
+    /// 级联末尾的盒值收尾：溢出计算值，以及外边距 / 内边距 / 边框宽度的计算值。
+    /// CSS Backgrounds 3 §3.3：border-style 为 none/hidden 时 border-width 计算值为 0；
+    /// 对齐 Blink `LayoutUnit(float)`：盒模型确定长度按 1/64 CSS px 截断量化。
+    /// 元素级联与表单控件 UA 影子元素的合成样式（forms_widgets.rs）共用这一处。
+    pub(crate) fn finish_box_values(&mut self, parent: &ComputedStyle) {
+        self.compute_overflow();
+        self.finish_overflow_extras(parent);
+        for edge in &mut self.margin {
+            *edge = quantize(*edge);
+        }
+        for edge in &mut self.padding {
+            *edge = quantize(*edge);
+        }
+        for i in 0..4 {
+            let w = if self.border_style_visible[i] {
+                clamp_line_width(self.border_raw_width[i])
+            } else {
+                0.0
+            };
+            self.border_width[i] = quantize(w);
+        }
+    }
+
+    /// 边框色（首条非零宽边框的颜色）与背景色的使用值。
+    pub(crate) fn resolve_box_colors(&mut self) {
+        let first = self.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
+        self.border_color = self.used(self.border_paint[first]);
+        self.background_color = self.used(self.background_paint);
+    }
+
     fn used(&self, c: CascadedColor) -> [u8; 4] {
         match c {
             CascadedColor::Absolute(rgba) => rgba,
@@ -3788,6 +3797,11 @@ fn apply_margin_side(style: &mut ComputedStyle, side: usize, raw: &str, ctx: Len
 /// 边框线宽的计算值，对齐 Blink `StyleBuilderConverter::ClampLineWidth`：
 /// 大于 0 且小于 1px 的取 1px，其余向下取整到整数 CSS px。`ch` 等字体相对单位
 /// 解析出的小数宽度（如 Linux 上 Ahem 20px 的 `1ch` = 19.984375px）同样取整。
+/// 对齐 Blink `LayoutUnit(float)`：确定长度按 1/64 CSS px 向零截断量化。
+fn quantize(v: f64) -> f64 {
+    (v * 64.0).trunc() / 64.0
+}
+
 fn clamp_line_width(width: f64) -> f64 {
     if width > 0.0 && width < 1.0 {
         1.0

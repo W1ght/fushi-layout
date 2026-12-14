@@ -1079,12 +1079,15 @@ pub(crate) fn intrinsic_inline(
                 .filter(|v| *v > 0)
                 .unwrap_or(20);
             let (avg, _) = char_widths(fonts, style);
-            // overflow-y 为 auto / scroll 时预留滚动条（Linux 经典滚动条 15px）。
+            // overflow-y 为 auto / scroll 时预留滚动条，厚度随 scrollbar-width（经典主题
+            // auto 15 / thin 10 / none 0，与滚动容器共用 ScrollbarWidth::classic_thickness）。
+            // CfT 158 实测（参考端同样带 --hide-scrollbars）：同一 textarea 依次为 182 / 177 / 167，
+            // overflow: hidden 为 167。
             let scrollbar = if matches!(
                 style.overflow_y,
                 super::Overflow::Auto | super::Overflow::Scroll
             ) {
-                15.
+                style.overflow_ext.scrollbar_width.classic_thickness()
             } else {
                 0.
             };
@@ -1242,10 +1245,7 @@ pub(crate) fn scrolls_block(style: &ComputedStyle) -> bool {
     } else {
         style.overflow_y
     };
-    matches!(
-        block,
-        super::Overflow::Hidden | super::Overflow::Scroll | super::Overflow::Auto
-    )
+    block.scrollable()
 }
 
 // ---------------------------------------------------------------------------

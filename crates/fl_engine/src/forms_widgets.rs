@@ -20,8 +20,8 @@ use crate::frame::Scene;
 /// `width` 与 `min-width`）。
 pub(super) const SPIN_BUTTON_WIDTH: f64 = 15.;
 
-/// 按 CSS 声明合成影子元素的样式：继承 `parent`，逐条应用声明，再做级联末尾的
-/// 溢出计算、边框宽度量化与颜色解析（与 style.rs 级联收尾一致）。
+/// 按 CSS 声明合成影子元素的样式：继承 `parent`，逐条应用声明，再走与元素级联相同的收尾
+/// （`ComputedStyle::finish_box_values` / `resolve_box_colors`）。
 fn synth(parent: &ComputedStyle, decls: &[(&str, &str)]) -> ComputedStyle {
     let mut s = ComputedStyle::inherit_from(parent);
     let ctx = LengthContext {
@@ -34,19 +34,8 @@ fn synth(parent: &ComputedStyle, decls: &[(&str, &str)]) -> ComputedStyle {
     for (key, value) in decls {
         apply_declaration(&mut s, parent, key, value, ctx);
     }
-    s.compute_overflow();
-    let quantize = |v: f64| (v * 64.0).trunc() / 64.0;
-    for i in 0..4 {
-        let w = if s.border_style_visible[i] {
-            s.border_raw_width[i].max(0.)
-        } else {
-            0.
-        };
-        s.border_width[i] = quantize(w);
-    }
-    let first = s.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
-    s.border_color = s.border_paint[first].resolve(s.color);
-    s.background_color = s.background_paint.resolve(s.color);
+    s.finish_box_values(parent);
+    s.resolve_box_colors();
     s
 }
 

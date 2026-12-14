@@ -193,11 +193,6 @@ fn clamp_into(requested: [f64; 2], range: ScrollRange) -> [f64; 2] {
     [c(requested[0], range[0]), c(requested[1], range[1])]
 }
 
-/// 某一轴是否可滚动（`hidden` 也能被脚本滚动；`visible` / `clip` 不能）。
-fn axis_scrollable(o: Overflow) -> bool {
-    matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
-}
-
 /// 后代是否随容器滚动：`fixed` 不随；绝对定位只在容器内已有包含块（`positioned`）时随。
 fn scrolls_with(s: &ComputedStyle, positioned: bool) -> bool {
     match s.position {
@@ -397,7 +392,7 @@ impl LayoutContext<'_> {
             if s.display == Display::None {
                 continue;
             }
-            if (axis_scrollable(s.overflow_x) || axis_scrollable(s.overflow_y))
+            if (s.overflow_x.scrollable() || s.overflow_y.scrollable())
                 && !self.propagates_to_viewport(id, root)
             {
                 out.push(id);
@@ -413,10 +408,7 @@ impl LayoutContext<'_> {
         if matches!(style.display, Display::None | Display::Contents) {
             return None;
         }
-        let axes = [
-            axis_scrollable(style.overflow_x),
-            axis_scrollable(style.overflow_y),
-        ];
+        let axes = [style.overflow_x.scrollable(), style.overflow_y.scrollable()];
         if !axes[0] && !axes[1] {
             return None;
         }

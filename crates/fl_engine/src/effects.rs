@@ -20,7 +20,9 @@ impl Overflow {
         self != Self::Visible
     }
 
-    fn scrollable(self) -> bool {
+    /// `ComputedStyle::IsOverflowValueScrollable*`：hidden / scroll / auto 可滚动（hidden 也能被
+    /// 脚本滚动），visible / clip 不能。全仓判定滚动容器都经这里。
+    pub(crate) fn scrollable(self) -> bool {
         matches!(self, Self::Hidden | Self::Scroll | Self::Auto)
     }
 

@@ -3974,8 +3974,9 @@ impl<'a> LayoutContext<'a> {
         let resolved_content_h = match self.resolve_length_raw(style.height, definite_cb_h) {
             Some(h) => Self::to_content_size(h, bt + bb + pt + pb, style.box_sizing),
             None => {
-                // 正交盒可用空间受父盒的 min/max 和盒模型约束。父盒高度不确定时，
-                // max-height 只约束 fit-content 的可用空间，不能用作百分比高度的基准。
+                // 正交盒可用空间受父盒的 min/max 约束。父盒高度不确定时，max-height 只约束
+                // fit-content 的可用空间，不能用作百分比高度的基准。确定时
+                // containing_block_definite_height 已给出父盒内容盒高度（border-box 已扣边框与内边距）。
                 let mut avail_space = definite_cb_h.unwrap_or(self.viewport_height);
                 if let Some(parent) = self.dom.node(id).parent {
                     if !self.height_override.contains_key(&parent) {
@@ -3984,10 +3985,6 @@ impl<'a> LayoutContext<'a> {
                             + parent_style.padding[2]
                             + parent_style.border_width[0]
                             + parent_style.border_width[2];
-                        if definite_cb_h.is_some() {
-                            avail_space =
-                                Self::to_content_size(avail_space, vp, parent_style.box_sizing);
-                        }
                         avail_space = self.clamp_content_height(
                             avail_space,
                             parent_style,

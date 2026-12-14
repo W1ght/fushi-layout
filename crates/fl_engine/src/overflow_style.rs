@@ -45,6 +45,22 @@ pub(crate) enum ScrollbarWidth {
     None,
 }
 
+/// Blink `ScrollbarThemeAura` 读取的原生轨道宽度（`NativeThemeBase::scrollbar_width_`）。
+const CLASSIC_THICKNESS: f64 = 15.;
+
+impl ScrollbarWidth {
+    /// 经典（非覆盖式）主题的滚动条厚度，全仓唯一定义：`ScrollbarThemeAura::ScrollbarThickness`
+    /// 把轨道宽度乘比例后截断为整数——auto 15、thin 10（`kScrollbarThinScale` 2/3）、none 0。
+    /// `scrollbar-gutter` 稳定槽、真实滚动条与 textarea 默认宽度里的滚动条都取这里。
+    pub(crate) fn classic_thickness(self) -> f64 {
+        match self {
+            Self::None => 0.,
+            Self::Thin => (CLASSIC_THICKNESS * 2. / 3.).trunc(),
+            Self::Auto => CLASSIC_THICKNESS,
+        }
+    }
+}
+
 /// `overflow-clip-margin` 的参照盒（Blink `StyleOverflowClipMargin::ReferenceBox`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipBox {

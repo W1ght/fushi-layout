@@ -79,6 +79,22 @@ fn block_controls_keep_their_intrinsic_width() {
     assert_eq!(rects(&root, "p")[0].width, 300.);
 }
 
+/// textarea 默认宽度里的滚动条随 `scrollbar-width` 取经典主题厚度（auto 15 / thin 10 /
+/// none 0），`overflow: hidden` 不留。CfT 158 实测（--hide-scrollbars 与否相同）：同一 textarea
+/// 依次为 182 / 177 / 167，`overflow: hidden` 为 167。
+#[test]
+fn textarea_scrollbar_follows_scrollbar_width() {
+    let (root, _) = render(
+        "",
+        r#"<textarea></textarea><textarea style="scrollbar-width:thin"></textarea>
+           <textarea style="scrollbar-width:none"></textarea><textarea style="overflow:hidden"></textarea>"#,
+    );
+    let r = rects(&root, "textarea");
+    assert_eq!(r[0].width - r[1].width, 5.);
+    assert_eq!(r[0].width - r[2].width, 15.);
+    assert_eq!(r[3].width, r[2].width);
+}
+
 #[test]
 fn block_control_in_flex_container_is_not_affected() {
     let (root, _) = render(

@@ -332,14 +332,6 @@ impl<'a> Axes<'a> {
     }
 }
 
-/// `ComputedStyle::IsOverflowValueScrollableInline / Block`：hidden / scroll / auto。
-fn scrollable(overflow: Overflow) -> bool {
-    matches!(
-        overflow,
-        Overflow::Hidden | Overflow::Scroll | Overflow::Auto
-    )
-}
-
 /// 一个盒的比例参数，逻辑轴（行内, 块）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Aspect {
@@ -789,7 +781,7 @@ impl LayoutContext<'_> {
                 AutoLength::Stretch
             };
             let allowed =
-                may_apply && length == AutoLength::FitContent && !scrollable(ax.overflow_inline());
+                may_apply && length == AutoLength::FitContent && !ax.overflow_inline().scrollable();
             (length, allowed)
         };
         let (start, end) = if ax.vertical { (0, 2) } else { (3, 1) };
@@ -878,7 +870,7 @@ impl LayoutContext<'_> {
         content_block: f64,
     ) -> f64 {
         let ratio_block = (asp.block_from_inline(border_inline) - asp.bp).max(0.);
-        let auto_min = ax.min_block() == MinSize::Auto && !scrollable(ax.overflow_block());
+        let auto_min = ax.min_block() == MinSize::Auto && !ax.overflow_block().scrollable();
         if auto_min {
             ratio_block.max(content_block)
         } else {
@@ -941,7 +933,7 @@ impl LayoutContext<'_> {
         let ax = Axes::of(&style);
         let block = self.aspect_definite_block(id, ax, &asp);
         let c = self.aspect_content_sizes(id, ax, &asp, block);
-        let auto_min = if c.applied && !scrollable(ax.overflow_inline()) {
+        let auto_min = if c.applied && !ax.overflow_inline().scrollable() {
             Some(self.aspect_min_intrinsic(id, ax, &asp))
         } else {
             None
