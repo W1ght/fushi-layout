@@ -6,7 +6,7 @@ use crate::{
     frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
     layout::{layout_scene_paged, LayoutConfig, LayoutOutput},
-    paged::{Page, PageOptions, PageSetup, PagedOutput},
+    paged::{Page, PageOptions, PagedOutput},
     style::{load_document_styles, AdoptedSheet, MatrixInjection},
     RenderOptions,
 };
@@ -244,19 +244,37 @@ fn layout_with_pages(
     let mut style_engine =
         load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
     style_engine.quirks = mode == QuirksMode::Quirks;
-    // 分页时视口是页面区域（css-page-3 §3.2）。页盒先按调用方的视口求出 `@page` 的尺寸与页边距。
-    let setup = page.map(|options| {
-        PageSetup::resolve(
-            &style_engine.page_declarations(opts.viewport_width, opts.viewport_height),
+    // 分页时视口是首页的页面区域（css-page-3 §3.2；Blink 的初始包含块按首页求）。各页的页盒与
+    // 页边距由页面选择器决定，先用调用方视口求一次样式，得到根元素样式、用到的页名与首页页名。
+    let mut styles =
+        style_engine.compute_tree_with_viewport(&dom, opts.viewport_width, opts.viewport_height);
+    let model = page.and_then(|options| {
+        let root = dom.document_element()?;
+        let root_style = styles.get(&root)?;
+        let names: std::collections::BTreeSet<String> = styles
+            .values()
+            .filter_map(|s| s.columns.page.clone())
+            .collect();
+        Some(style_engine.page_model(
+            root_style,
+            &names,
             [opts.viewport_width, opts.viewport_height],
             opts.font_size_px * axes.scale,
             options,
-        )
+            opts.viewport_width,
+            opts.viewport_height,
+        ))
     });
-    let [viewport_width, viewport_height] = setup
-        .as_ref()
-        .map_or([opts.viewport_width, opts.viewport_height], PageSetup::area);
-    let styles = style_engine.compute_tree_with_viewport(&dom, viewport_width, viewport_height);
+    let [viewport_width, viewport_height] = match (&model, dom.document_element()) {
+        (Some(model), Some(root)) => {
+            let key = crate::paged::first_page_key(&dom, &styles, root);
+            model.setup(&key).area()
+        }
+        _ => [opts.viewport_width, opts.viewport_height],
+    };
+    if [viewport_width, viewport_height] != [opts.viewport_width, opts.viewport_height] {
+        styles = style_engine.compute_tree_with_viewport(&dom, viewport_width, viewport_height);
+    }
     let hyphenation = match &opts.hyphen_data_dir {
         Some(dir) => HyphenationRegistry::from_dir(dir)?,
         None => HyphenationRegistry::empty(),
@@ -275,7 +293,7 @@ fn layout_with_pages(
         &hyphenation,
         &cfg,
         raster,
-        setup.as_ref(),
+        model.as_ref(),
     )?;
     Ok((output, font_registry, scene, pages))
 }

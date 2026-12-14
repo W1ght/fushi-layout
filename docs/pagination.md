@@ -19,6 +19,8 @@
 - **碎片容器**（fragmentainer）在分栏里是一个栏盒，在分页里是一个页面区域（页盒减去页边距）。阅读器的一页对应一个碎片容器。
 - **推进方向**：分栏的碎片容器沿行内方向依次排列：横排向右（`direction: rtl` 时向左），竖排向下（`rtl` 时向上）。分页的页面沿页面推进方向排开：横排按 `direction`，竖排沿块流方向（`vertical-rl` 向左、`vertical-lr` 向右）。EPUB 的 `page-progression-direction` 只决定翻页顺序的呈现，不改变碎片化本身。
 - **块轴抽象**：引擎用逻辑块坐标描述碎片化（`column_layout.rs` 的 `Flow`）：横排沿 y 向下，`vertical-rl` 沿 x 向左（逻辑坐标取物理右边沿的相反数），`vertical-lr` 沿 x 向右。断点算法只看逻辑坐标，横排与竖排共用一套代码。
+- **主书写模式**（CSS Writing Modes 3 §8）：根元素为 `horizontal-tb` 而 body 为竖排时，body 的书写模式与 `direction` 传播到视口，作为页面的主书写模式：根元素按它参与分页（整体断开，不再当作正交的不可分盒只拆子盒），页面沿它的块流方向推进（`column_layout.rs::principal_writing_mode`）。
+- **浮动**：浮动不参与块级兄弟的断点，含浮动的块容器照常断开。浮动按它的块起点所在的碎片容器整体放置（`column_layout.rs::place_floats` → `fragment_float`）。浮动内部的断开由 swarm/floats2 接手：它只需替换 `fragment_float` 的实现，输入是浮动的节点与块起点所在的碎片容器（`Offset`），可以用 `Columns::end_at` / `origin` 读取碎片容器的范围并在 `Tracks::fragments` 里登记逐段矩形。
 - **分段**：跨碎片容器的盒在每个碎片容器里各有一段。L1 目前只导出各段的并集，逐段矩形依赖 [#43](https://github.com/hajisensai/fushi-layout/issues/43)，见下文「跨页元素」。
 
 ## 断点
@@ -103,7 +105,10 @@ CSS Fragmentation 3 §4 的三类断点，引擎都在块流里实现：
 
 - **布局**：`clone` 的盒在每段都重复块轴两端的边框与内边距，其内容在每个碎片容器里可用的块向范围相应缩小（首段之后从碎片容器顶部让出起始侧，每段末尾让出结束侧）。断开的盒在中间各段延伸到碎片容器末端。
 - **绘制**（`paint_block_fragments`）：`slice` 把各段在块轴上接回一个未断开的整盒，背景色、渐变与圆角按整盒求值后裁剪到本段；首段之外去掉起始侧边框与对应圆角，末段之外去掉结束侧边框与对应圆角。`clone` 每段各按完整的盒绘制背景、渐变、圆角、边框与阴影。竖排时块轴两端是左右两侧。
-- 已知简化：`slice` 的外阴影按段绘制，没有按整盒切开；行内盒的 `clone`（每行重复行内方向两端的边框与内边距并占用行内空间）尚未实现，行内盒仍按 `slice` 绘制。
+- **`slice` 的盒阴影**（`shadow.rs::enqueue_sides`）：照 Blink `PaintNormalBoxShadow` / `PaintInsetBoxShadow` 的 `sides_to_include`，断开处的边不属于本段：该边两端的圆角去掉；投影形状越过断开的边延伸（`AdjustRectForSideClipping`：外阴影在起始侧延伸 max(偏移, 0) + 模糊半径，结束侧延伸模糊半径 − min(偏移, 0)），断口处看不到阴影的边缘与衰减；外阴影再裁到「属于本段的边向外留足阴影范围、断开的边贴着盒边」的矩形（`ClipToSides`），内阴影裁到本段的内边距盒。`clone` 每段各是完整的盒，阴影不裁。
+- **只有高度、没有内容的块**照 Blink 的 consumed block size 按块向尺寸拆开：块的子盒排完后，若块没有内容或块向尺寸不是 `auto`，剩余的块向尺寸像一串可断开的空间逐个碎片容器消耗（断点吸引力按 `break-inside` 计）。`break-inside: avoid` 的空块放不下时整体移到下一个碎片容器。
+- **竖排的行内盒**按列（竖排的行）逐段记录片段：跨栏的行内元素每一列各是一段，碎片化时各段跟随自己那一列移动，并集取移动后各段之和（`layout.rs::layout_inline_vertical`、`column_layout.rs::move_inline_fragments`）。绘制时各段在行内轴（y）上接回一条连续的装饰盒再按本段裁剪，首段保留行内起始侧（上侧，`direction: rtl` 时下侧）的边框与圆角，末段保留结束侧（`paint_vertical_inline_surface`）。
+- 已知简化：行内盒的 `clone`（每行重复行内方向两端的边框与内边距并占用行内空间）尚未实现，行内盒仍按 `slice` 绘制。
 
 **依赖 #43**：逐段矩形属于公共契约（`fl-tree/2` 的 `BoxNode.fragments`），由 swarm/displist 一线负责，接口尚未发布。本线只消费该接口，不自行扩展 `fl_tree`。引擎内部已经保存逐段矩形（`column_layout.rs` 的 `Tracks::fragments`）。接口发布后由导出层填写，比对器逐段比较。逐段比较至少需要以下信息，具体字段以 #43 定稿为准：
 
@@ -128,9 +133,9 @@ CSS Fragmentation 3 §4 的三类断点，引擎都在块流里实现：
 | `fl_engine::pipeline::render_paged(..., &Axes, &PageOptions)` | 同上，带书写模式 / 主题 / 缩放轴 |
 | `fl_engine::paged::PageOptions { page_gap, margin }` | 页间距（缺省 0，页盒首尾相接）；`margin: Some([上, 右, 下, 左])` 覆盖 `@page` 的页边距 |
 | `fl_engine::paged::PagedOutput { output, pages }` | `output` 与 `render_html` 的输出格式相同（显示列表 + `fl-tree/1`），`pages` 是各页信息 |
-| `fl_engine::paged::Page { index, side, blank, page_box, page_area }` | 页序号、左右页、是否为左右页插入的空白页、页盒与页面区域矩形 |
+| `fl_engine::paged::Page { index, side, blank, name, page_box, page_area }` | 页序号、左右页、是否为左右页插入的空白页、页名（命名页）、页盒与页面区域矩形 |
 
-坐标约定：所有页排成一条胶片带。第 0 页的页盒左上角在原点；第 *i* 页的页盒沿页面推进方向偏移 *i* ×（页盒宽 + 页间距），横排 LTR 与 `vertical-lr` 向右，横排 RTL 与 `vertical-rl` 向左（x 为负）。页面区域在页盒内按页边距偏移。于是第 *i* 页的内容与「页面区域等大、栏距 = 页盒宽 − 页面区域宽 + 页间距」的分栏容器第 *i* 栏只差一个固定平移，下文的对照方式直接适用。
+坐标约定：所有页排成一条胶片带。第 0 页的页盒左上角在原点；第 *i* 页的页盒沿页面推进方向紧接前一页（偏移前面各页的页盒宽 + 页间距之和；各页同宽时即 *i* ×（页盒宽 + 页间距）），横排 LTR 与 `vertical-lr` 向右，横排 RTL 与 `vertical-rl` 向左（x 为负）。页面区域在页盒内按页边距偏移。于是第 *i* 页的内容与「页面区域等大、栏距 = 页盒宽 − 页面区域宽 + 页间距」的分栏容器第 *i* 栏只差一个固定平移，下文的对照方式直接适用。
 
 实现：根元素是 `FragmentationKind::Page` 的碎片化根（`column_layout.rs::fragment_pages`），与分栏共用断点、提前断点与孤行寡行规则。`page` / `left` / `right` / `recto` / `verso` 强制断开，`column` 不强制；左右页要求与下一页不符时空出一页并在 `Page::blank` 里记下（css-page-3 §3.3：推进方向为 ltr 时首页是右页，rtl 时首页是左页）。
 
@@ -140,8 +145,36 @@ CSS Fragmentation 3 §4 的三类断点，引擎都在块流里实现：
 
 - `size`：`auto`（取调用方视口）、一或两个正长度、具名尺寸 `A5` / `A4` / `A3` / `B5` / `B4` / `JIS-B5` / `JIS-B4` / `letter` / `legal` / `ledger`，可加 `portrait` / `landscape`；非法值整条忽略（css-page-3 §7.1）。
 - `margin` 与 `margin-top` / `-right` / `-bottom` / `-left`：长度、百分比（左右相对页盒宽度、上下相对页盒高度）或 `auto`（按 0）。文档没有声明时页边距为 0，阅读器的版心边距通常由宿主样式或 `PageOptions::margin` 提供。
-- 页边距盒（`@top-center` 等嵌套规则）不影响页面区域，解析时跳过。
-- 已知简化：带页面选择器的规则（`:first` / `:left` / `:right` / `:blank`、具名页）解析后保留但不参与计算。它们会让各页的页面区域不同，而碎片容器目前尺寸统一（Blink 对这种情况逐页重排）。
+
+#### 页面选择器与命名页（`page_style.rs`）
+
+照 Blink `PageRuleCollector` 求每一页的页面上下文：
+
+1. 页的键是（页名，是否首页，左 / 右页，是否空白页）（`paged.rs::PageKey`）。首页是序号 0 的页；左右页同上文「左右页」。
+2. 规则的选择器列表里任一项匹配即命中，特异性取命中项中最高者。一项的特异性按 Blink `SpecificityForPage`：页名 4（`kTagSpecificity`），`:first` 与 `:blank` 2，`:left` / `:right` 1，可以叠加（如 `chapter:first:left` 为 7）。
+3. 命中的规则按（层，特异性，出现顺序）排序后按来源与 `!important` 层叠（与元素样式相同的层叠顺序）。
+4. 页面上下文从根元素的计算样式继承（Blink `StyleForPage`），页盒的 `size` / `margin` 由此求出；不同的页可以有不同的页盒与页面区域。
+5. **命名页**（css-page-3 §4.2）：`page` 属性（`auto | <custom-ident>`，继承同 Blink 的实现：按值传给子盒）。块级兄弟之间页名改变时强制分页（`column_layout.rs::page_name_changes`）；页的名字取该页上第一个内容的页名（`Columns::claim`），空白页取紧随其后的内容的页名。
+6. 选择器非法（未知伪类、`auto` 作页名、伪类后接页名等）时整条规则无效。
+
+与 Blink 的分歧（规范明确，按规范实现，交 Maintainer 登记进 `divergences.toml`）：
+
+- Blink 不支持 `:blank`（`UpdatePseudoPage` 不认，整条规则丢弃）；本引擎按 css-page-3 §3.1 匹配插入的空白页。
+- Blink 只按第一项匹配选择器列表；本引擎按任一项匹配。
+- Blink 判断左右页只看根元素的 `direction`；本引擎按 css-page-3 §3.3 的页面推进方向（`vertical-rl` 推进方向为 rtl）。
+
+已知简化：各页的页面区域可以不同，但内容只按**首页**页面区域的行内尺寸排一次，各页沿块轴按自己页面区域的块向尺寸切开，并按行内起始边对齐（`column_layout.rs::PageChain`）。行内尺寸不同的页之间，Blink 逐页重排（每页的行盒按本页宽度重新断行），本引擎不重排。
+
+#### 页边距盒（`page_margins.rs`、`page_margin_layout.rs`）
+
+16 个页边距盒照 Blink `PageContainerLayoutAlgorithm::LayoutAllMarginBoxes`：
+
+1. 只有 `content` 不为 `none` / `normal` 时生成盒（`CreateBlockNodeIfNeeded`）；`counter(page)` 是页序号（从 1 起，空白页也计数），`counter(pages)` 是总页数。
+2. 盒的样式继承页面上下文；UA 样式（Blink `html.css` 的 `@page` 部分）给各位置的 `text-align` 与 `vertical-align` 缺省值。
+3. 角上的盒填满页边距的角区。每条边上的三个盒按 css-page-3 §5.3.2 / Blink `CalculateEdgeMarginBoxSizes` 分配主轴尺寸：有居中盒时它居中、两侧盒对称（`ResolveTwoEdgeMarginBoxLengths` 与「假想的 AC 盒」），没有居中盒时两侧按 max-content 比例或 min-content 分配；交叉轴 `auto` 拉伸到边距区（`kStretchImplicit`）。
+4. 只有与页边相邻的轴解析 `auto` 外边距（Blink `ResolveMargins`），过约束时调整背离页中心一侧的外边距。
+5. `vertical-align`（`top` / `middle` / `bottom`）让内容在盒内沿块轴对齐。
+6. 页边距盒画在页面内容之后，顺序从左上角起顺时针（Blink 的排版顺序）。页边距盒只进入绘制，不进入 L1 的 `fl-tree`（`fl_tree` 是公共契约，不扩展）。
 
 ## 对照方式
 
@@ -181,5 +214,11 @@ CSS Fragmentation 3 §4 的三类断点，引擎都在块流里实现：
 | 列平衡（`column-fill: balance`、无约束块向尺寸） | 本次 | `column_layout.rs::balance_columns` |
 | `box-decoration-break`（slice / clone）、跨段边框与背景 | 本次（块盒） | `columns.rs`、`column_layout.rs::fragment_block`、`layout.rs::paint_block_fragments` |
 | 原生分页入口、`@page` size / margin、左右页空白页 | 本次（新增 API，待 Maintainer 评审） | `paged.rs`、`pipeline.rs::render_paged`、`column_layout.rs::fragment_pages`、`style.rs::page_declarations` |
-| `@page` 页面选择器（`:first` 等）、逐页不同的页面区域 | 未做 | |
+| `@page` 页面选择器（`:first` / `:left` / `:right` / `:blank`、命名页）、逐页不同的页面区域 | 本次 | `page_style.rs`、`paged.rs::PageModel`、`column_layout.rs::PageChain` |
+| 页边距盒（16 个位置） | 本次 | `page_margins.rs`、`page_margin_layout.rs` |
+| 根元素与 body 书写模式不同：主书写模式传播并整体分页 | 本次 | `column_layout.rs::principal_writing_mode`、`fragment_pages` |
+| 只有高度的空块按块向尺寸拆开 | 本次 | `column_layout.rs::fragment_block` |
+| 竖排行内盒逐列片段 | 本次 | `layout.rs::layout_inline_vertical`、`paint_vertical_inline_surface` |
+| `slice` 盒阴影按断开的边裁切 | 本次 | `shadow.rs::enqueue_sides` |
+| 含浮动的块照常断开；浮动的碎片化接口 | 本次（接口，浮动本身由 swarm/floats2 负责） | `column_layout.rs::place_floats`、`fragment_float` |
 | 逐段 L1 导出 | 未做 | 等 #43 |

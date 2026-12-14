@@ -67,6 +67,11 @@ pub(super) fn text(
     parse_text(value, Some((dom, id)), read)
 }
 
+/// 页边距盒的 `content`：字符串与 `counter()`（`page`、`pages` 等由 `read` 给值）。非法时为 `None`。
+pub(crate) fn evaluate(value: &str, read: impl Fn(&str) -> i32) -> Option<String> {
+    parse_text(value, None, read).map(|t| t.value)
+}
+
 pub(super) fn literal(value: &str) -> Option<String> {
     parse_text(value, None, |_| 0).map(|s| s.value)
 }

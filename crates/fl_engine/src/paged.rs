@@ -11,6 +11,10 @@
 use crate::css_math::{eval_length_px, LengthContext};
 use crate::fragments::Rect;
 use crate::layout::LayoutOutput;
+use crate::page_margins::MarginSlot;
+use crate::dom::{DomTree, NodeId};
+use crate::style::{ComputedStyle, Direction, Display, WritingMode};
+use std::collections::BTreeMap;
 
 /// 原生分页的调用选项。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -42,12 +46,129 @@ pub struct Page {
     pub page_box: Rect,
     /// 页面区域（页盒减去页边距），即碎片容器。
     pub page_area: Rect,
+    /// 页名（css-page-3 §4：页内第一个内容的起始页名，`page: auto` 时为 `None`）。
+    pub name: Option<String>,
 }
 
 /// 原生分页的输出：与 [`crate::render_html`] 相同的显示列表与布局树，外加各页信息。
 pub struct PagedOutput {
     pub output: LayoutOutput,
     pub pages: Vec<Page>,
+}
+
+/// 页面选择器匹配所需的页面上下文（Blink `PageRuleCollector` 的输入，另加规范的 `:blank`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PageKey {
+    /// 页名；`None` 为无名页，只匹配不带页名的选择器。
+    pub name: Option<String>,
+    /// 第 0 页（`:first`）。与 Blink 相同，按页序号判断，空白页也计数。
+    pub first: bool,
+    /// 左页（`:left`），否则为右页（`:right`）。
+    pub left: bool,
+    /// 为满足左右页插入的空白页（`:blank`）。
+    pub blank: bool,
+}
+
+/// 一个页边距盒：位置、层叠后的样式与 `content` 原文（排版时按页码求值）。
+#[derive(Debug, Clone)]
+pub(crate) struct MarginBoxSpec {
+    pub slot: MarginSlot,
+    pub style: ComputedStyle,
+    pub content: String,
+    /// `vertical-align`（top / middle / bottom）给出的内容块轴对齐比例：0、0.5、1。
+    pub align: f64,
+}
+
+/// 一种页面上下文的层叠结果。
+#[derive(Debug, Clone)]
+pub(crate) struct PageEntry {
+    pub setup: PageSetup,
+    pub margins: Vec<MarginBoxSpec>,
+}
+
+/// 文档里可能出现的全部页面上下文（各页名 × `:first` × 左右 × `:blank`）预先层叠的结果。
+/// 碎片化逐页确定页名与左右后查表，排版阶段不再需要样式引擎。
+#[derive(Debug, Clone)]
+pub(crate) struct PageModel {
+    pub(crate) entries: BTreeMap<PageKey, PageEntry>,
+    /// 查不到时使用的页盒（无名、非首页、右页、非空白页）。
+    pub(crate) fallback: PageSetup,
+}
+
+impl PageModel {
+    pub(crate) fn setup(&self, key: &PageKey) -> PageSetup {
+        self.entries.get(key).map_or(self.fallback, |e| e.setup)
+    }
+
+    pub(crate) fn margins(&self, key: &PageKey) -> &[MarginBoxSpec] {
+        self.entries.get(key).map_or(&[], |e| e.margins.as_slice())
+    }
+
+    /// 是否有任何页边距盒需要排版。
+    pub(crate) fn has_margin_boxes(&self) -> bool {
+        self.entries.values().any(|e| !e.margins.is_empty())
+    }
+}
+
+/// 排版前估计首页的页面上下文，用来确定排版视口（首页页面区域）。页名取根元素的起始页名
+/// （首个流内块子盒链上的 `page` 使用值），左右按主书写模式的页面推进方向。碎片化时首页的页名
+/// 由实际放进首页的内容确定（`column_layout.rs::PageChain`），一般与这里相同。
+pub(crate) fn first_page_key(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> PageKey {
+    let root_style = &styles[&root];
+    let body = dom.node(root).children.iter().copied().find_map(|c| {
+        if dom.tag_name(c) == Some("body") {
+            styles.get(&c)
+        } else {
+            None
+        }
+    });
+    let (wm, direction) = match (root_style.writing_mode, body) {
+        (WritingMode::HorizontalTb, Some(b)) if b.writing_mode != WritingMode::HorizontalTb => {
+            (b.writing_mode, b.direction)
+        }
+        (wm, _) => (wm, root_style.direction),
+    };
+    let rtl = match wm {
+        WritingMode::HorizontalTb => direction == Direction::Rtl,
+        WritingMode::VerticalRl => true,
+        WritingMode::VerticalLr => false,
+    };
+    PageKey {
+        name: start_page(dom, styles, root),
+        first: true,
+        // 推进方向为 rtl 时首页是左页。
+        left: rtl,
+        blank: false,
+    }
+}
+
+fn used_page(dom: &DomTree, styles: &BTreeMap<NodeId, ComputedStyle>, id: NodeId) -> Option<String> {
+    let mut current = Some(id);
+    while let Some(n) = current {
+        if let Some(name) = styles.get(&n).and_then(|s| s.columns.page.clone()) {
+            return Some(name);
+        }
+        current = dom.node(n).parent;
+    }
+    None
+}
+
+fn start_page(dom: &DomTree, styles: &BTreeMap<NodeId, ComputedStyle>, id: NodeId) -> Option<String> {
+    let first = dom.node(id).children.iter().copied().find(|c| {
+        styles.get(c).is_some_and(|s| {
+            matches!(s.display, Display::Block | Display::ListItem | Display::Flex)
+                && s.float == crate::style::FloatSide::None
+                && !s.position.out_of_flow()
+        })
+    });
+    match first {
+        Some(c) => start_page(dom, styles, c),
+        None => used_page(dom, styles, id),
+    }
 }
 
 /// 解析后的页盒：尺寸、页边距与页间距（CSS px）。

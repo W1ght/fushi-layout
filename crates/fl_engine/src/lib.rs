@@ -20,6 +20,7 @@ pub mod images;
 mod incb_data;
 mod inline_svg;
 pub mod layout;
+mod page_margins;
 pub mod paged;
 pub mod pipeline;
 mod rotated_surface;

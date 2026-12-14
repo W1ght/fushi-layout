@@ -434,3 +434,75 @@ fn vertical_columns_break_along_the_block_axis() {
         (0., 50.)
     );
 }
+
+#[test]
+fn empty_blocks_with_height_split_across_columns() {
+    // 只有高度的空块按块向尺寸拆开（Blink consumed block size），不整块挪到下一栏。
+    let section = layout(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div style='height:100px'></div><div style='height:10px'></div>",
+    );
+    let second = &section.children[1];
+    // 第 0 栏 y 100..140，第 1 栏 y 0..60：并集覆盖两栏。
+    assert_eq!(
+        (second.rect.x, second.rect.y, second.rect.width, second.rect.height),
+        (0., 0., 320., 140.)
+    );
+    assert_eq!(
+        (section.children[2].rect.x, section.children[2].rect.y),
+        (170., 60.)
+    );
+    // break-inside: avoid 的空块放不下时仍整体移到下一栏。
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div style='height:60px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[1], (170., 0.));
+}
+
+#[test]
+fn floats_do_not_stop_their_container_from_fragmenting() {
+    // 含浮动的块容器照常按块级子盒断开；浮动按块起点所在的栏放置。
+    let section = layout(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div><div style='float:left;width:10px;height:10px'></div><div style='height:100px'></div></div><div style='height:10px'></div>",
+    );
+    let outer = &section.children[1];
+    assert_eq!((outer.children[0].rect.x, outer.children[0].rect.y), (0., 100.));
+    assert_eq!((outer.rect.x, outer.rect.width), (0., 320.));
+    assert_eq!(
+        (section.children[2].rect.x, section.children[2].rect.y),
+        (170., 60.)
+    );
+}
+
+#[test]
+fn vertical_inline_boxes_follow_their_own_lines_across_columns() {
+    // 竖排多栏：块向尺寸 40px 每栏四行（Ahem 10px），行内方向 4 字一行。span 占第 4、5 行，
+    // 分属两栏；各行片段跟随自己那一行，并集覆盖两栏。
+    let opts = RenderOptions {
+        case_id: "unit/columns-vertical-inline.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let html = r#"<!doctype html><style>
+      @font-face{font-family:Test;src:url(assets/ahem.woff)}
+      body{margin:0}
+      section{writing-mode:vertical-rl;columns:2;column-gap:10px;column-fill:auto;width:40px;height:90px}
+      p{font-family:Test;font-size:10px;line-height:10px;word-break:break-all;margin:0}
+      span{background:#123}
+    </style><section><p>XXXXXXXXXXXX<span>XXXXXXXX</span>XXXX</p></section>"#;
+    let out = render_html(html, &base, &opts).unwrap();
+    let section = &out.layout_dump.root.children[1].children[0];
+    let span = &section.children[0].children[0];
+    assert_eq!(
+        (span.rect.x, span.rect.y, span.rect.width, span.rect.height),
+        (0., 0., 40., 90.)
+    );
+}

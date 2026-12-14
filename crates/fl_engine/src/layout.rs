@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "column_layout.rs"]
 mod column_layout;
+#[path = "page_margin_layout.rs"]
+mod page_margin_layout;
 #[path = "transform_paint.rs"]
 mod transform_paint;
 use transform_paint::BoxScale;
@@ -502,7 +504,7 @@ pub(crate) fn layout_scene_paged(
     hyphenation: &HyphenationRegistry,
     cfg: &LayoutConfig,
     mode: crate::frame::RasterMode,
-    page: Option<&crate::paged::PageSetup>,
+    page: Option<&crate::paged::PageModel>,
 ) -> Result<(LayoutOutput, Scene, Vec<crate::paged::Page>), String> {
     let root_id = source_dom
         .document_element()
@@ -513,58 +515,24 @@ pub(crate) fn layout_scene_paged(
     let (dom, styles) = generated
         .as_ref()
         .map_or((source_dom, source_styles), |(d, s)| (d, s));
-    let mut ctx = LayoutContext {
-        ink: decoration_paint::InkSource::new(mode),
+    // 分栏（顺序填充或平衡）与原生分页都要记录行盒，供碎片化按行断开。
+    let mut ctx = LayoutContext::new(
         dom,
         styles,
         fonts,
         hyphenation,
-        viewport_width: cfg.viewport_width,
-        viewport_height: cfg.viewport_height,
-        container_inline_width: cfg.viewport_width,
-        box_rects: BTreeMap::new(),
-        paint_boxes: BTreeMap::new(),
-        marker_edges: BTreeMap::new(),
-        vector_images: BTreeMap::new(),
-        rotated: BTreeMap::new(),
-        split_inlines: BTreeSet::new(),
-        atomic_boxes: BTreeMap::new(),
-        width_override: BTreeMap::new(),
-        size_intrinsic: BTreeMap::new(),
-        height_override: BTreeMap::new(),
-        collapse_log: None,
-        cluster_caret_end: BTreeMap::new(),
-        horizontal_annotation_space: 0.0,
-        horizontal_annotation_end: 0.0,
-        vertical_annotation_space: 0.0,
-        vertical_annotation_end: 0.0,
-        anonymous_after_sibling: false,
-        text_clusters: BTreeMap::new(),
-        display_items: PaintRuns::default(),
-        tracks: column_layout::Tracks {
-            // 分栏（顺序填充或平衡）与原生分页都要记录行盒，供碎片化按行断开。
-            enabled: page.is_some() || styles.values().any(|s| s.columns.active()),
-            ..Default::default()
-        },
-    };
+        [cfg.viewport_width, cfg.viewport_height],
+        mode,
+        page.is_some() || styles.values().any(|s| s.columns.active()),
+    );
 
     // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
     // fl-tree/1 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
     ctx.init_text_clusters(root_id, false);
 
     // CSS Writing Modes §8：若 <html> 为默认 horizontal-tb 而 <body> 为竖排，则将 <body> 的
-    // 书写方向传播到初始包含块（<html>）。
-    let body_wm = dom.node(root_id).children.iter().copied().find_map(|c| {
-        if dom.tag_name(c) == Some("body") {
-            styles.get(&c).map(|s| s.writing_mode)
-        } else {
-            None
-        }
-    });
-    let root_wm = match styles[&root_id].writing_mode {
-        WritingMode::HorizontalTb => body_wm.unwrap_or(WritingMode::HorizontalTb),
-        other => other,
-    };
+    // 书写方向传播到初始包含块（<html>）。分页时根元素按同一个使用值参与碎片化。
+    let root_wm = column_layout::principal_writing_mode(dom, styles, root_id).0;
 
     let (doc_width, doc_height) = if root_wm.is_vertical() {
         let res = ctx.layout_vertical_block(
@@ -597,16 +565,16 @@ pub(crate) fn layout_scene_paged(
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
     ctx.fragment_columns();
-    let pages = match page {
-        Some(setup) => ctx.fragment_pages(root_id, root_wm, setup),
-        None => Vec::new(),
+    let (pages, origin) = match page {
+        Some(model) => ctx.fragment_pages(root_id, model),
+        None => (Vec::new(), (0., 0.)),
     };
     ctx.resolve_split_inlines();
     ctx.position_descendants(root_id);
-    if let Some(setup) = page {
-        // 页面区域在页盒内按页边距偏移（css-page-3 §3.2）。碎片化与定位都在页面区域坐标里完成，
-        // 最后整体平移一次。
-        let [top, _, _, left] = setup.margin;
+    if page.is_some() {
+        // 页面区域在页盒内按页边距偏移（css-page-3 §3.2）。碎片化与定位都在首页页面区域的坐标里
+        // 完成（后面各页相对首页的平移已在碎片化时施加），最后整体平移一次。
+        let (left, top) = origin;
         if left != 0. {
             ctx.shift_subtree_x(root_id, left);
         }
@@ -630,6 +598,18 @@ pub(crate) fn layout_scene_paged(
     }
 
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, cfg.device_pixel_ratio, mode);
+    if let Some(model) = page {
+        // 页边距盒在页面内容之后绘制（Blink 的页容器先排页盒边框盒，再排页边距盒）。
+        page_margin_layout::paint_margin_boxes(
+            model,
+            &pages,
+            &styles[&root_id],
+            fonts,
+            hyphenation,
+            mode,
+            &mut scene,
+        );
+    }
     let display_list = DisplayList {
         width: doc_width,
         height: doc_height,
@@ -656,6 +636,51 @@ pub(crate) fn layout_scene_paged(
 }
 
 impl<'a> LayoutContext<'a> {
+    /// 新的排版上下文。`tracks` 为是否记录行盒供碎片化使用。
+    fn new(
+        dom: &'a DomTree,
+        styles: &'a BTreeMap<NodeId, ComputedStyle>,
+        fonts: &'a FontRegistry,
+        hyphenation: &'a HyphenationRegistry,
+        viewport: [f64; 2],
+        mode: crate::frame::RasterMode,
+        tracks: bool,
+    ) -> Self {
+        LayoutContext {
+            ink: decoration_paint::InkSource::new(mode),
+            dom,
+            styles,
+            fonts,
+            hyphenation,
+            viewport_width: viewport[0],
+            viewport_height: viewport[1],
+            container_inline_width: viewport[0],
+            box_rects: BTreeMap::new(),
+            paint_boxes: BTreeMap::new(),
+            marker_edges: BTreeMap::new(),
+            vector_images: BTreeMap::new(),
+            rotated: BTreeMap::new(),
+            split_inlines: BTreeSet::new(),
+            atomic_boxes: BTreeMap::new(),
+            width_override: BTreeMap::new(),
+            size_intrinsic: BTreeMap::new(),
+            height_override: BTreeMap::new(),
+            collapse_log: None,
+            cluster_caret_end: BTreeMap::new(),
+            horizontal_annotation_space: 0.0,
+            horizontal_annotation_end: 0.0,
+            vertical_annotation_space: 0.0,
+            vertical_annotation_end: 0.0,
+            anonymous_after_sibling: false,
+            text_clusters: BTreeMap::new(),
+            display_items: PaintRuns::default(),
+            tracks: column_layout::Tracks {
+                enabled: tracks,
+                ..Default::default()
+            },
+        }
+    }
+
     fn style(&self, id: NodeId) -> &ComputedStyle {
         &self.styles[&id]
     }
@@ -3859,6 +3884,98 @@ impl<'a> LayoutContext<'a> {
         })
     }
 
+    /// 竖排行内盒逐列片段的 slice 绘制：与横排相同，只是行内轴沿 y。各片段在 y 上接回一条连续的
+    /// 装饰盒再按本列裁剪；首片段保留行内起始侧（`direction: rtl` 时为下侧）的边框与圆角，
+    /// 末片段保留结束侧。
+    fn paint_vertical_inline_surface(
+        style: &ComputedStyle,
+        scene: &mut Scene,
+        scale: BoxScale,
+        parts: &[Rect],
+    ) {
+        let height: f64 = parts.iter().map(|part| part.height).sum();
+        let from_bottom = style.direction == Direction::Rtl;
+        let mut advance = 0.;
+        for (i, &part) in parts.iter().enumerate() {
+            let offset = if from_bottom {
+                height - advance - part.height
+            } else {
+                advance
+            };
+            advance += part.height;
+            let ribbon = Rect {
+                y: part.y - offset,
+                height,
+                ..part
+            };
+            let mut radii = scale.radii(style, ribbon);
+            crate::style::shadow::enqueue(scene, style, part, false);
+            let color = style.background_color;
+            let snap = |r| {
+                if scale.active {
+                    r
+                } else {
+                    crate::frame::snapped(r, 1.)
+                }
+            };
+            if style.gradient.is_some() || (color[3] != 0 && radii != [[0.; 2]; 4]) {
+                let clip = snap(part);
+                scene.commands.push(Command::Push {
+                    opacity: 1.,
+                    clip: Some(Clip {
+                        rect: clip,
+                        radii: [[0.; 2]; 4],
+                    }),
+                });
+                if color[3] != 0 {
+                    scene.commands.push(Command::Box {
+                        rect: snap(ribbon),
+                        radii,
+                        widths: None,
+                        color,
+                    });
+                    // 旧协议没有裁剪指令，只导出本片段的填充矩形。
+                    scene.legacy.push(DisplayItem::FillRect {
+                        rect: clip.into(),
+                        color,
+                    });
+                }
+                crate::style::gradient::enqueue(scene, style, ribbon, radii, scale.active);
+                scene.commands.push(Command::Pop);
+            } else if color[3] != 0 {
+                scene.background_item(part, radii, color, scale.active);
+            }
+            crate::style::shadow::enqueue(scene, style, part, true);
+            let first = i == 0;
+            let last = i + 1 == parts.len();
+            let (top, bottom) = if from_bottom {
+                (last, first)
+            } else {
+                (first, last)
+            };
+            let mut widths = scale.widths(style.border_width);
+            if !top {
+                radii[0] = [0.; 2];
+                radii[1] = [0.; 2];
+                widths[0] = 0.;
+            }
+            if !bottom {
+                radii[2] = [0.; 2];
+                radii[3] = [0.; 2];
+                widths[2] = 0.;
+            }
+            if widths.iter().any(|&v| v > 0.) {
+                scene.border_item(
+                    part,
+                    radii,
+                    widths,
+                    scale.edges(style.border_colors()),
+                    scale.active,
+                );
+            }
+        }
+    }
+
     /// CSS Fragmentation 的默认 slice 语义。行内起止边的 padding 已在
     /// record_inline_ancestors 计入；断行的切口不再额外绘制边框和圆角。
     fn paint_inline_surface(
@@ -3867,6 +3984,11 @@ impl<'a> LayoutContext<'a> {
         scale: BoxScale,
         parts: &[Rect],
     ) {
+        // 单段时两种书写模式的绘制相同，只有跨列的竖排片段需要沿 y 接回。
+        if style.writing_mode.is_vertical() && parts.len() > 1 {
+            Self::paint_vertical_inline_surface(style, scene, scale, parts);
+            return;
+        }
         let width = parts.iter().map(|part| part.width).sum();
         let rtl = style.direction == Direction::Rtl;
         let from_right = scale.edges([false, rtl, false, !rtl])[1];
@@ -3978,7 +4100,15 @@ impl<'a> LayoutContext<'a> {
             };
             consumed += flow.size(part);
             let mut radii = scale.radii(style, whole);
-            crate::style::shadow::enqueue(scene, style, part, false);
+            // slice：断开处的一侧不画阴影，阴影在那里按盒边裁齐并延伸过断口（Blink
+            // `PaintNormalBoxShadow` 的 sides_to_include、`ClipToSides`、`AdjustRectForSideClipping`）。
+            // clone：每段各是完整的盒。
+            let mut include = [true; 4];
+            if !clone {
+                include[start_side] = i == 0;
+                include[end_side] = i + 1 == parts.len();
+            }
+            crate::style::shadow::enqueue_sides(scene, style, part, false, include);
             let painted = fill && color[3] != 0;
             if !clone && (style.gradient.is_some() || (painted && radii != [[0.; 2]; 4])) {
                 let snap = |r| {
@@ -4017,7 +4147,7 @@ impl<'a> LayoutContext<'a> {
                 }
                 crate::style::gradient::enqueue(scene, style, part, radii, scale.active);
             }
-            crate::style::shadow::enqueue(scene, style, part, true);
+            crate::style::shadow::enqueue_sides(scene, style, part, true, include);
             let mut widths = scale.widths(style.border_width);
             if !clone {
                 for (side, kept) in [(start_side, i == 0), (end_side, i + 1 == parts.len())] {
@@ -5673,6 +5803,9 @@ impl<'a> LayoutContext<'a> {
         let total_w = explicit_width.unwrap_or(natural_w);
 
         let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
+        // CSS Fragmentation §5.4：与横排相同，跨列的行内盒逐列记录片段，碎片化时各片段跟随
+        // 自己那一列移动（而不是整盒跟随中线所在的栏）。
+        let mut fragments: BTreeMap<NodeId, Vec<Rect>> = BTreeMap::new();
         // 与横排相同，记录每个行盒的逻辑块起点（相对块起始侧的内容边）和首个绘制项，
         // 供竖排分栏按行盒断开。
         let mut track = Vec::new();
@@ -5727,6 +5860,7 @@ impl<'a> LayoutContext<'a> {
                 ))
             };
             let paint_start = self.display_items.len();
+            let mut column_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
             self.place_single_vertical_column(
                 col_items,
                 &container_style,
@@ -5734,10 +5868,14 @@ impl<'a> LayoutContext<'a> {
                 col_y,
                 font_box_width,
                 left_half_leading,
-                &mut inline_elem_bounds,
+                &mut column_bounds,
             );
             self.display_items
                 .record_vertical_column(paint_start, col_y);
+            for (elem_id, rect) in column_bounds {
+                record_inline_bound(&mut inline_elem_bounds, elem_id, rect);
+                fragments.entry(elem_id).or_default().push(rect);
+            }
         }
         if !track.is_empty() {
             track.push((natural_w, self.display_items.len()));
@@ -5747,6 +5885,19 @@ impl<'a> LayoutContext<'a> {
         for (elem_id, rect) in inline_elem_bounds {
             if elem_id != container_id {
                 self.box_rects.insert(elem_id, rect);
+            }
+        }
+        // 逐列片段只在碎片化上下文里登记（分栏、原生分页）：绘制按列分段，碎片化按列移动。
+        if self.tracks.enabled {
+            for (id, parts) in fragments {
+                if id == container_id || self.style(id).display != Display::Inline {
+                    continue;
+                }
+                if parts.len() > 1 {
+                    self.tracks.fragments.insert(id, parts);
+                } else {
+                    self.tracks.fragments.remove(&id);
+                }
             }
         }
 

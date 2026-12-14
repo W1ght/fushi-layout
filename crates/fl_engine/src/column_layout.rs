@@ -1,4 +1,4 @@
-//! 分栏与原生分页的碎片化（CSS Fragmentation 3、CSS Multi-column Layout 1）。
+//! 分栏与原生分页的碎片化（CSS Fragmentation 3、CSS Multi-column Layout 1、CSS Paged Media 3）。
 //! 先得到实际行盒和块流，再按合法断点规划各段，最后按段移动。
 //! 碎片容器的行内尺寸不随序号变化，跨栏、跨页都无需重做整形。
 //!
@@ -9,17 +9,24 @@
 //! - **列平衡**：对齐 Blink `ColumnBalancer`。先只按强制断点切出内容段，把隐式断点分给最高的段
 //!   得到初始栏高；放不进给定栏数时逐次加上最小空间缺口（MinimumSpaceShortage）。
 //! - **书写模式**：块轴与碎片容器的推进方向由 `Flow` 抽象；竖排分栏沿物理 x 轴断开，
-//!   各栏沿行内方向（物理 y 轴）排开。
+//!   各栏沿行内方向（物理 y 轴）排开。根元素按主书写模式（body 传播来的值）参与分页。
 //! - **`box-decoration-break: clone`**：每段重复块轴两端的边框与内边距，占用碎片容器空间。
+//! - **逐页的页面区域**（`PageChain`）：`@page :first` / `:left` / `:right` / `:blank` 与具名页
+//!   让各页的页盒与页边距不同。某页的页名由第一个放进该页的盒决定，该页的块向尺寸与位置随之确定。
+//! - **按块向尺寸拆开**：只有高度、没有内容的块，以及显式块向尺寸超出内容的块，剩余的块向
+//!   尺寸继续占用后面的碎片容器（Blink 的 consumed block size），而不是整块挪走。
+//! - **浮动**：浮动不参与块流断点，按块起点所在的碎片容器放置（`fragment_float`，
+//!   浮动内部的断开由浮动排版一侧接入）。
 //!
 //! 碎片化种类做成参数，原生分页（`fragment_pages`）复用同一套规则。
 use super::{
-    union_rect, ComputedStyle, Direction, Display, FloatSide, LayoutContext, NodeId, NodeKind,
-    Rect, WritingMode,
+    union_rect, ComputedStyle, Direction, Display, DomTree, FloatSide, LayoutContext, LengthOrAuto,
+    NodeId, NodeKind, Rect, WritingMode,
 };
-use crate::paged::{Page, PageSetup, PageSide};
+use crate::paged::{Page, PageKey, PageModel, PageSetup, PageSide};
 use crate::style::{BoxDecorationBreak, BreakBetween, FragmentationKind};
 use crate::text::ceil_layout_unit;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 空间缺口小于它时视为没有缺口，吸收 1/64 px 网格上的舍入误差。
@@ -48,6 +55,30 @@ impl Tracks {
             self.lines
                 .retain(|_, lines| lines.last().is_some_and(|&(_, end)| end <= retained));
         }
+    }
+}
+
+/// 文档的主书写模式与方向（CSS Writing Modes 3 §8）。根元素为初始值 `horizontal-tb` 而 body
+/// 竖排时取 body 的书写模式与方向；根元素自身声明了竖排时取根元素的。分页与根元素的排版都用它，
+/// 根元素按这个**使用值**参与碎片化（不因计算值与 body 不同而成为正交的不可分盒）。
+pub(super) fn principal_writing_mode(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> (WritingMode, Direction) {
+    let root_style = &styles[&root];
+    let body = dom.node(root).children.iter().copied().find_map(|c| {
+        if dom.tag_name(c) == Some("body") {
+            styles.get(&c)
+        } else {
+            None
+        }
+    });
+    match (root_style.writing_mode, body) {
+        (WritingMode::HorizontalTb, Some(b)) if b.writing_mode != WritingMode::HorizontalTb => {
+            (b.writing_mode, b.direction)
+        }
+        (wm, _) => (wm, root_style.direction),
     }
 }
 
@@ -146,25 +177,201 @@ impl Flow {
         let side = self.end_side();
         style.border_width[side] + style.padding[side]
     }
+
+    /// 盒的块向尺寸属性是否为 `auto`。
+    fn block_size_auto(self, style: &ComputedStyle) -> bool {
+        let size = match self {
+            Self::Down => &style.height,
+            Self::Left | Self::Right => &style.width,
+        };
+        matches!(size, LengthOrAuto::Auto)
+    }
+}
+
+/// 原生分页的一页（碎片化过程中逐页确定）。
+#[derive(Clone)]
+struct PageFrame {
+    name: Option<String>,
+    blank: bool,
+    setup: PageSetup,
+    /// 页盒左边沿的物理 x。
+    box_x: f64,
+}
+
+impl PageFrame {
+    /// 页面区域在胶片带坐标里的矩形。
+    fn area(&self) -> Rect {
+        let [w, h] = self.setup.area();
+        Rect {
+            x: self.box_x + self.setup.margin[3],
+            y: self.setup.margin[0],
+            width: w,
+            height: h,
+        }
+    }
+}
+
+/// 原生分页的页序列（css-page-3 §3、§4）。每页按页面选择器（Blink `PageRuleCollector`：
+/// `:first`、`:left` / `:right`、具名页，另有规范的 `:blank`）求得页盒与页边距，所以各页的
+/// 碎片容器块向尺寸与位置可以不同。某页在碎片化第一次往里放内容时确定，页名取该内容的起始页名
+/// （Blink 同样按页内第一个内容的页名为整页求样式）。
+///
+/// 内容只按首页页面区域的行内尺寸排版一次；后面的页行内尺寸不同时内容不重排，按行内起始边对齐
+/// （Blink 逐页按各自的页面区域排版，见 docs/pagination.md「已知简化」）。
+pub(super) struct PageChain<'m> {
+    model: &'m PageModel,
+    flow: Flow,
+    /// 页面推进方向为 rtl（横排 RTL、`vertical-rl`）。
+    rtl: bool,
+    /// 主方向为 rtl：横排的行内起始边在右，竖排在下。
+    inline_rtl: bool,
+    /// 排版视口（首页页面区域）尺寸，内容按它排版。
+    layout_area: [f64; 2],
+    frames: RefCell<Vec<PageFrame>>,
+}
+
+impl PageChain<'_> {
+    fn reset(&self) {
+        self.frames.borrow_mut().clear();
+    }
+
+    fn make(&self, index: usize, name: Option<String>, blank: bool, prev: Option<&PageFrame>) -> PageFrame {
+        let key = PageKey {
+            name,
+            first: index == 0,
+            left: !page_is_right(index, self.rtl),
+            blank,
+        };
+        let setup = self.model.setup(&key);
+        let box_x = match prev {
+            None => 0.,
+            Some(p) if self.rtl => p.box_x - setup.size[0] - setup.gap,
+            Some(p) => p.box_x + p.setup.size[0] + p.setup.gap,
+        };
+        PageFrame {
+            name: key.name,
+            blank,
+            setup,
+            box_x,
+        }
+    }
+
+    /// 确定第 `index` 页。之前还没确定的页沿用前一页的页名。已确定的页不变。
+    fn open(&self, index: usize, name: Option<&str>, blank: bool) {
+        let mut frames = self.frames.borrow_mut();
+        while frames.len() <= index {
+            let i = frames.len();
+            let (n, b) = if i == index {
+                (name.map(str::to_owned), blank)
+            } else {
+                (
+                    frames
+                        .last()
+                        .map_or_else(|| name.map(str::to_owned), |f| f.name.clone()),
+                    false,
+                )
+            };
+            let frame = self.make(i, n, b, frames.last());
+            frames.push(frame);
+        }
+    }
+
+    fn frame(&self, index: usize) -> PageFrame {
+        if self.frames.borrow().len() <= index {
+            let last = self.frames.borrow().last().and_then(|f| f.name.clone());
+            self.open(index, last.as_deref(), false);
+        }
+        self.frames.borrow()[index].clone()
+    }
+
+    /// 碎片容器 `index` 的块向尺寸。
+    fn block_size(&self, index: usize) -> f64 {
+        let area = self.frame(index).area();
+        match self.flow {
+            Flow::Down => area.height,
+            Flow::Left | Flow::Right => area.width,
+        }
+    }
+
+    /// 把排版坐标（首页页面区域、原点在左上）映射到第 `index` 页的平移：块起始边对齐页面区域的
+    /// 块起始边，行内起始边对齐页面区域的行内起始边。
+    fn translate(&self, index: usize) -> (f64, f64) {
+        let a = self.frame(index).area();
+        let [w0, h0] = self.layout_area;
+        let inline_y = if self.inline_rtl {
+            a.y + a.height - h0
+        } else {
+            a.y
+        };
+        match self.flow {
+            Flow::Down => (
+                if self.inline_rtl {
+                    a.x + a.width - w0
+                } else {
+                    a.x
+                },
+                a.y,
+            ),
+            Flow::Left => (a.x + a.width - w0, inline_y),
+            Flow::Right => (a.x, inline_y),
+        }
+    }
+
+    /// 第 `index` 页相对首页的平移。首页的平移在定位完成后整体施加（`layout_scene_paged`）。
+    fn delta(&self, index: usize) -> (f64, f64) {
+        let (x0, y0) = self.translate(0);
+        let (x, y) = self.translate(index);
+        (x - x0, y - y0)
+    }
+
+    fn pages(&self, last: usize) -> Vec<Page> {
+        (0..=last)
+            .map(|index| {
+                let frame = self.frame(index);
+                Page {
+                    index,
+                    side: if page_is_right(index, self.rtl) {
+                        PageSide::Right
+                    } else {
+                        PageSide::Left
+                    },
+                    blank: frame.blank,
+                    page_box: Rect {
+                        x: frame.box_x,
+                        y: 0.,
+                        width: frame.setup.size[0],
+                        height: frame.setup.size[1],
+                    },
+                    page_area: frame.area(),
+                    name: frame.name.clone(),
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy)]
-struct Columns {
-    /// 碎片容器内容区的逻辑块起点与块向尺寸。
+struct Columns<'p> {
+    /// 碎片容器内容区的逻辑块起点与块向尺寸（逐页尺寸不同时由 `pages` 给出）。
     top: f64,
     height: f64,
-    /// 相邻碎片容器之间的物理位移：分栏沿行内轴，分页沿页面推进方向。
+    /// `box-decoration-break: clone` 在每段两端让出的块向尺寸之和。
+    shrink: f64,
+    /// 相邻碎片容器之间的物理位移（只用于分栏；分页由 `pages` 逐页给出）。
     stride: (f64, f64),
     /// 碎片化上下文种类，决定哪些 `break-*` 取值构成强制断点或避免断开。
     kind: FragmentationKind,
     flow: Flow,
     /// 碎片化上下文的书写模式。与它正交的盒不可分。
     wm: WritingMode,
+    pages: Option<&'p PageChain<'p>>,
 }
 
-impl Columns {
-    fn end(self) -> f64 {
-        self.top + self.height
+impl Columns<'_> {
+    /// 碎片容器 `index` 的逻辑块终点。
+    fn end_at(self, index: usize) -> f64 {
+        let height = self.pages.map_or(self.height, |p| p.block_size(index));
+        self.top + libm::fmax(height - self.shrink, 0.)
     }
 
     /// `box-decoration-break: clone` 的盒在每段重复块轴两端的边框与内边距，
@@ -172,30 +379,55 @@ impl Columns {
     fn inset(self, start: f64, end: f64) -> Self {
         Self {
             top: self.top + start,
-            height: libm::fmax(self.height - start - end, 0.),
+            shrink: self.shrink + start + end,
             ..self
+        }
+    }
+
+    /// 碎片容器 `index` 相对第 0 个碎片容器的物理位移。
+    fn origin(self, index: usize) -> (f64, f64) {
+        match self.pages {
+            Some(p) => p.delta(index),
+            None => {
+                let n = index as f64;
+                (n * self.stride.0, n * self.stride.1)
+            }
+        }
+    }
+
+    /// 页面推进方向是否为 rtl（决定左右页）。
+    fn rtl_progression(self) -> bool {
+        self.pages.map_or(self.stride.0 < 0., |p| p.rtl)
+    }
+
+    /// 内容放进碎片容器 `index`：分页时若该页尚未确定，按内容的页名确定它。
+    fn claim(self, index: usize, name: Option<&str>) {
+        if let Some(p) = self.pages {
+            if p.frames.borrow().len() <= index {
+                p.open(index, name, false);
+            }
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Offset {
+pub(super) struct Offset {
     column: usize,
     dy: f64,
 }
 
 impl Offset {
     /// 推进到下一个碎片容器，使源位置 `source` 落在其块起点。
-    fn advance(&mut self, source: f64, cols: Columns) {
+    fn advance(&mut self, source: f64, cols: Columns<'_>) {
         self.column += 1;
         self.dy = cols.top - source;
     }
 
-    /// 物理位移：碎片容器序号乘以步长，加上逻辑块轴平移。
-    fn delta(self, cols: Columns) -> (f64, f64) {
+    /// 物理位移：碎片容器的位移加上逻辑块轴平移。
+    fn delta(self, cols: Columns<'_>) -> (f64, f64) {
         let (bx, by) = cols.flow.block_delta(self.dy);
-        let n = self.column as f64;
-        (n * cols.stride.0 + bx, n * cols.stride.1 + by)
+        let (ox, oy) = cols.origin(self.column);
+        (ox + bx, oy + by)
     }
 }
 
@@ -238,7 +470,7 @@ struct Probe {
 }
 
 /// 一次碎片化排版的状态。试排（`dry`）只做判断与统计，不移动任何几何。
-struct Pass {
+pub(super) struct Pass {
     dry: bool,
     /// 是否允许因更好的断点而中止重排。正式排版与放弃回退后的兜底试排都不允许。
     rewindable: bool,
@@ -246,12 +478,12 @@ struct Pass {
     levels: Vec<Level>,
     rewind: Option<BreakAt>,
     probe: Probe,
-    /// 分页时为满足左右页而空出的页序号。
-    blanks: Vec<usize>,
     /// 碎片化根的逻辑块起点。
     origin: f64,
     /// 排完后的位置（最后一段所在的碎片容器）。
     end: Offset,
+    /// 每次换到下一个碎片容器时的（源位置，位置），按源位置递增。浮动按它查块起点所在的碎片容器。
+    segments: Vec<(f64, Offset)>,
 }
 
 impl Pass {
@@ -266,9 +498,9 @@ impl Pass {
             }],
             rewind: None,
             probe: Probe::default(),
-            blanks: Vec::new(),
             origin,
             end: Offset::default(),
+            segments: Vec::new(),
         }
     }
 
@@ -353,6 +585,16 @@ impl Pass {
         let extent = &mut self.probe.extents[column];
         *extent = libm::fmax(*extent, bottom - self.origin);
     }
+
+    /// 源位置 `source` 所在的碎片容器与平移。
+    fn offset_at(&self, source: f64) -> Offset {
+        let i = self.segments.partition_point(|&(s, _)| s <= source);
+        if i == 0 {
+            Offset::default()
+        } else {
+            self.segments[i - 1].1
+        }
+    }
 }
 
 /// 碎片化根。
@@ -398,7 +640,7 @@ fn distribute_implicit_breaks(runs: &[f64], count: usize) -> f64 {
 }
 
 /// 第 `index` 页（从 0 起）是否为右页。推进方向为 ltr 时首页是右页，rtl 时首页是左页。
-fn page_is_right(index: usize, rtl_progression: bool) -> bool {
+pub(crate) fn page_is_right(index: usize, rtl_progression: bool) -> bool {
     (index % 2 == 0) != rtl_progression
 }
 
@@ -424,11 +666,11 @@ impl LayoutContext<'_> {
             let (inline_size, block_auto) = match flow {
                 Flow::Down => (
                     r.width - edge(1) - edge(3),
-                    matches!(style.height, super::LengthOrAuto::Auto),
+                    matches!(style.height, LengthOrAuto::Auto),
                 ),
                 Flow::Left | Flow::Right => (
                     r.height - edge(0) - edge(2),
-                    matches!(style.width, super::LengthOrAuto::Auto),
+                    matches!(style.width, LengthOrAuto::Auto),
                 ),
             };
             let content = flow.size(r) - edge(flow.start_side()) - edge(flow.end_side());
@@ -460,7 +702,7 @@ impl LayoutContext<'_> {
         available: f64,
         top: f64,
         height: f64,
-    ) -> Columns {
+    ) -> Columns<'static> {
         let width = style.columns.inline_size(available, style.font_size);
         let step = (width + style.columns.gap_size(available, style.font_size))
             * if style.direction == Direction::Rtl {
@@ -472,6 +714,7 @@ impl LayoutContext<'_> {
         Columns {
             top,
             height,
+            shrink: 0.,
             stride: match flow {
                 Flow::Down => (step, 0.),
                 Flow::Left | Flow::Right => (0., step),
@@ -479,6 +722,7 @@ impl LayoutContext<'_> {
             kind: FragmentationKind::Column,
             flow,
             wm,
+            pages: None,
         }
     }
 
@@ -540,76 +784,55 @@ impl LayoutContext<'_> {
     }
 
     /// 原生分页：根元素是 `FragmentationKind::Page` 的碎片化根，页面区域就是碎片容器。
-    /// 第 i 页的页盒位于 i 倍步长处（横排按 `direction`，竖排按块流方向推进）。
-    /// 返回各页信息；页边距由调用方在定位完成后整体平移（页面区域在页盒内的偏移）。
+    /// 各页的页盒与页边距由 `model` 按页面选择器给出；页面沿页面推进方向排成一条胶片带
+    /// （横排按 `direction`，竖排按块流方向）。内容按首页页面区域（排版视口）排版，碎片化把
+    /// 第 i 页的内容平移到第 i 页的页面区域；首页的页边距由调用方在定位完成后整体平移。
+    /// 返回各页，以及首页的平移（排版坐标原点在首页页面区域里的位置，由调用方整体施加）。
     pub(super) fn fragment_pages(
         &mut self,
         root: NodeId,
-        wm: WritingMode,
-        setup: &PageSetup,
-    ) -> Vec<Page> {
+        model: &PageModel,
+    ) -> (Vec<Page>, (f64, f64)) {
+        let (wm, direction) = principal_writing_mode(self.dom, self.styles, root);
         let flow = Flow::of(wm);
-        let [area_w, area_h] = setup.area();
-        let [box_w, box_h] = setup.size;
-        let [mt, _, _, ml] = setup.margin;
         let area = Rect {
             x: 0.,
             y: 0.,
-            width: area_w,
-            height: area_h,
+            width: self.viewport_width,
+            height: self.viewport_height,
         };
         let rtl = match flow {
-            Flow::Down => self.style(root).direction == Direction::Rtl,
+            Flow::Down => direction == Direction::Rtl,
             Flow::Left => true,
             Flow::Right => false,
         };
-        let advance = box_w + setup.gap;
+        let chain = PageChain {
+            model,
+            flow,
+            rtl,
+            inline_rtl: direction == Direction::Rtl,
+            layout_area: [area.width, area.height],
+            frames: RefCell::new(Vec::new()),
+        };
         let cols = Columns {
             top: flow.start(area),
             height: flow.size(area),
-            stride: (if rtl { -advance } else { advance }, 0.),
+            shrink: 0.,
+            stride: (0., 0.),
             kind: FragmentationKind::Page,
             flow,
             wm,
+            pages: Some(&chain),
         };
-        // 根元素与传播到视口的书写模式不同（只有 body 竖排）时，根元素自身不可分，只分它的子盒。
-        let target = if self.style(root).writing_mode == wm {
-            Root::Block(root)
-        } else {
-            Root::Children(root)
-        };
+        // 根元素按主书写模式参与碎片化（`used_writing_mode`），与 body 竖排时同样整体分页。
+        let target = Root::Block(root);
         let settled = self.settle(target, cols);
         let pass = self.run_pass(target, cols, false, false, settled.early);
-        (0..=pass.end.column)
-            .map(|index| {
-                let x = cols.stride.0 * index as f64;
-                Page {
-                    index,
-                    side: if page_is_right(index, rtl) {
-                        PageSide::Right
-                    } else {
-                        PageSide::Left
-                    },
-                    blank: pass.blanks.contains(&index),
-                    page_box: Rect {
-                        x,
-                        y: 0.,
-                        width: box_w,
-                        height: box_h,
-                    },
-                    page_area: Rect {
-                        x: x + ml,
-                        y: mt,
-                        width: area_w,
-                        height: area_h,
-                    },
-                }
-            })
-            .collect()
+        (chain.pages(pass.end.column), chain.translate(0))
     }
 
     /// 反复试排，直到不再需要回退到更早的断点。返回最后一次完整试排（含提前断点集合与统计）。
-    fn settle(&mut self, root: Root, cols: Columns) -> Pass {
+    fn settle(&mut self, root: Root, cols: Columns<'_>) -> Pass {
         let mut early = BTreeSet::new();
         let mut shortage: Option<f64> = None;
         for _ in 0..MAX_REWINDS {
@@ -638,11 +861,15 @@ impl LayoutContext<'_> {
     fn run_pass(
         &mut self,
         root: Root,
-        cols: Columns,
+        cols: Columns<'_>,
         dry: bool,
         rewindable: bool,
         early: BTreeSet<BreakAt>,
     ) -> Pass {
+        // 每次排版重新确定各页：提前断点改变了页首内容，页名与页面区域随之可能不同。
+        if let Some(p) = cols.pages {
+            p.reset();
+        }
         let mut pass = Pass::new(dry, rewindable, early, cols.top);
         let mut pos = Offset::default();
         match root {
@@ -650,9 +877,15 @@ impl LayoutContext<'_> {
                 if let Some(blocks) = self.column_blocks(id) {
                     self.fragment_siblings(&blocks, cols, &mut pos, Appeal::Perfect, &mut pass);
                 }
+                if !pass.aborted() {
+                    self.place_floats(id, cols, &mut pass);
+                }
             }
             Root::Lines(id) => {
                 self.fragment_lines(id, cols.top, cols, &mut pos, Appeal::Perfect, &mut pass);
+                if !pass.aborted() {
+                    self.place_floats(id, cols, &mut pass);
+                }
             }
             Root::Block(id) => {
                 self.fragment_block(id, cols, &mut pos, false, Appeal::Perfect, &mut pass);
@@ -662,7 +895,14 @@ impl LayoutContext<'_> {
         pass
     }
 
-    // 混合匿名块、浮动及独立格式化上下文不拆开，避免以 DOM 顺序替代实际阅读顺序。
+    /// 换到下一个碎片容器，并记下换栏处的源位置。
+    fn step(pos: &mut Offset, source: f64, cols: Columns<'_>, pass: &mut Pass) {
+        pos.advance(source, cols);
+        pass.segments.push((source, *pos));
+    }
+
+    // 混合匿名块与独立格式化上下文不拆开，避免以 DOM 顺序替代实际阅读顺序。
+    // 浮动不在块流里，另由 `place_floats` 放置。
     fn column_blocks(&self, id: NodeId) -> Option<Vec<NodeId>> {
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         let mut blocks = Vec::new();
@@ -670,9 +910,7 @@ impl LayoutContext<'_> {
         for child in children {
             match &self.dom.node(child).kind {
                 NodeKind::Element { .. } if self.style(child).display == Display::None => {}
-                NodeKind::Element { .. } if self.style(child).float != FloatSide::None => {
-                    return None
-                }
+                NodeKind::Element { .. } if self.is_float(child) => {}
                 NodeKind::Element { .. } if self.is_block_level(child) => blocks.push(child),
                 NodeKind::Element { .. } => inline = true,
                 NodeKind::Text(t) if !t.trim().is_empty() => inline = true,
@@ -686,16 +924,81 @@ impl LayoutContext<'_> {
         }
     }
 
+    fn is_float(&self, id: NodeId) -> bool {
+        let style = self.style(id);
+        style.float != FloatSide::None
+            && !style.position.out_of_flow()
+            && !matches!(style.display, Display::None | Display::Contents)
+    }
+
+    /// 以 `id` 为包含块的浮动：直接子盒，以及经过行内盒（不建立新块容器）的后代。
+    fn float_children(&self, id: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for child in self.flatten_display_contents_readonly(&self.dom.node(id).children) {
+            if !matches!(self.dom.node(child).kind, NodeKind::Element { .. }) {
+                continue;
+            }
+            if self.is_float(child) {
+                out.push(child);
+            } else if self.style(child).display == Display::Inline {
+                out.extend(self.float_children(child));
+            }
+        }
+        out
+    }
+
+    /// 盒的书写模式使用值：根元素取主书写模式（CSS Writing Modes 3 §8 的传播），其余取计算值。
+    fn used_writing_mode(&self, id: NodeId) -> WritingMode {
+        if self.dom.document_element() == Some(id) {
+            principal_writing_mode(self.dom, self.styles, id).0
+        } else {
+            self.style(id).writing_mode
+        }
+    }
+
     /// 不可在内部断开的盒：嵌套碎片化上下文、与碎片化上下文正交的书写模式、非块容器、网格、
     /// 替换元素与表格。断点值也不跨过它们向上传播。
     fn is_monolithic(&self, id: NodeId, wm: WritingMode) -> bool {
         let style = self.style(id);
         style.columns.active()
-            || style.writing_mode != wm
+            || self.used_writing_mode(id) != wm
             || !matches!(style.display, Display::Block | Display::ListItem)
             || style.grid.active
             || crate::images::is_replaced(self.dom.tag_name(id))
             || self.dom.tag_name(id) == Some("table")
+    }
+
+    /// `page` 属性的使用值（css-page-3 §4.1）：`auto` 取父盒的使用值，根元素的 `auto` 为无名页。
+    fn used_page(&self, id: NodeId) -> Option<String> {
+        let mut current = Some(id);
+        while let Some(n) = current {
+            if let Some(name) = self.styles.get(&n).and_then(|s| s.columns.page.clone()) {
+                return Some(name);
+            }
+            current = self.dom.node(n).parent;
+        }
+        None
+    }
+
+    /// 起始页名：首个流内块子盒的起始页名，没有时取自身的使用值（css-page-3 §4.2）。
+    fn start_page(&self, id: NodeId) -> Option<String> {
+        match self.column_blocks(id).and_then(|b| b.first().copied()) {
+            Some(first) => self.start_page(first),
+            None => self.used_page(id),
+        }
+    }
+
+    /// 结束页名：末个流内块子盒的结束页名，没有时取自身的使用值。
+    fn end_page(&self, id: NodeId) -> Option<String> {
+        match self.column_blocks(id).and_then(|b| b.last().copied()) {
+            Some(last) => self.end_page(last),
+            None => self.used_page(id),
+        }
+    }
+
+    /// 兄弟之间页名改变构成强制分页（css-page-3 §4.2；Blink 在分页时比较子盒与当前页的页名）。
+    fn page_name_changes(&self, prev: NodeId, next: NodeId, kind: FragmentationKind) -> bool {
+        kind == FragmentationKind::Page && self.end_page(prev) != self.start_page(next)
     }
 
     /// 盒前方断点的有效取值：首个流内块子盒的 `break-before` 传播到父盒（§4.1），
@@ -723,8 +1026,8 @@ impl LayoutContext<'_> {
         }
     }
 
-    /// 子树内部的兄弟之间是否有强制断点。有则即使整盒放得下也必须逐个子盒排。
-    fn has_forced_break(&self, id: NodeId, cols: Columns) -> bool {
+    /// 子树内部的兄弟之间是否有强制断点（含分页时的页名改变）。有则即使整盒放得下也必须逐个子盒排。
+    fn has_forced_break(&self, id: NodeId, cols: Columns<'_>) -> bool {
         if self.is_monolithic(id, cols.wm) {
             return false;
         }
@@ -735,6 +1038,7 @@ impl LayoutContext<'_> {
             self.break_after(w[0], cols.wm)
                 .join(self.break_before(w[1], cols.wm))
                 .forces(cols.kind)
+                || self.page_name_changes(w[0], w[1], cols.kind)
         }) || children.iter().any(|&c| self.has_forced_break(c, cols))
     }
 
@@ -757,10 +1061,10 @@ impl LayoutContext<'_> {
         false
     }
 
-    /// 盒在逻辑块位置 `y` 起排时，首个不可分片段在当前碎片容器里放不下。
+    /// 盒在碎片容器 `column` 的逻辑块位置 `y` 起排时，首个不可分片段在当前碎片容器里放不下。
     /// 只做判断，不移动任何东西。
-    fn starts_in_next(&self, id: NodeId, y: f64, cols: Columns) -> bool {
-        let end = cols.end();
+    fn starts_in_next(&self, id: NodeId, y: f64, cols: Columns<'_>, column: usize) -> bool {
+        let end = cols.end_at(column);
         if y >= end {
             return true;
         }
@@ -781,21 +1085,24 @@ impl LayoutContext<'_> {
         };
         if let Some(&first) = children.first() {
             return match self.box_rects.get(&first) {
-                Some(&c) => self.starts_in_next(first, y + flow.start(c) - flow.start(r), cols),
+                Some(&c) => {
+                    self.starts_in_next(first, y + flow.start(c) - flow.start(r), cols, column)
+                }
                 None => false,
             };
         }
-        // 没有行盒也没有块级子盒的盒（如只有高度的空块）整体移动。
+        // 没有行盒也没有块级子盒的盒（如只有高度的空块）可在块向尺寸内任意处断开（Blink 拆开它），
+        // 只要块起始侧的边框与内边距放得下就从这里开始。
         let Some(lines) = self.tracks.lines.get(&id) else {
-            return true;
+            return y + flow.start_inset(style) > end;
         };
         y + flow.start_inset(style) + lines[1].0 > end
     }
 
     /// 盒在逻辑块位置 `y` 起排时，第一个越过碎片容器末端的不可分片段超出多少，
     /// 即再多多少空间就能把它放下（Blink `PropagateSpaceShortage`）。
-    fn first_overflow(&self, id: NodeId, y: f64, cols: Columns) -> Option<f64> {
-        let end = cols.end();
+    fn first_overflow(&self, id: NodeId, y: f64, cols: Columns<'_>, column: usize) -> Option<f64> {
+        let end = cols.end_at(column);
         let &r = self.box_rects.get(&id)?;
         let flow = cols.flow;
         let size = flow.size(r);
@@ -809,21 +1116,27 @@ impl LayoutContext<'_> {
                         let Some(&cr) = self.box_rects.get(&c) else {
                             continue;
                         };
-                        let shortage =
-                            self.first_overflow(c, y + flow.start(cr) - flow.start(r), cols);
+                        let shortage = self.first_overflow(
+                            c,
+                            y + flow.start(cr) - flow.start(r),
+                            cols,
+                            column,
+                        );
                         if shortage.is_some() {
                             return shortage;
                         }
                     }
                 }
-                Some(_) => {
-                    if let Some(lines) = self.tracks.lines.get(&id) {
+                Some(_) => match self.tracks.lines.get(&id) {
+                    Some(lines) => {
                         let text_top = y + flow.start_inset(self.style(id));
                         if let Some(w) = lines.windows(2).find(|w| text_top + w[1].0 > end) {
                             return Some(text_top + w[1].0 - end);
                         }
                     }
-                }
+                    // 空块按块向尺寸断开，没有不可分片段。
+                    None => return None,
+                },
                 None => {}
             }
         }
@@ -838,6 +1151,7 @@ impl LayoutContext<'_> {
                 .column_blocks(id)
                 .unwrap_or_default()
                 .iter()
+                .chain(self.float_children(id).iter())
                 .map(|&c| self.unbreakable_in(c, wm))
                 .fold(0., libm::fmax),
             Root::Lines(id) => self.tallest_line(id).unwrap_or(0.),
@@ -850,17 +1164,24 @@ impl LayoutContext<'_> {
             .box_rects
             .get(&id)
             .map_or(0., |&r| Flow::of(wm).size(r));
-        if self.is_monolithic(id, wm) {
+        if self.is_monolithic(id, wm) || self.is_float(id) {
             return size;
         }
-        match self.column_blocks(id) {
+        let floats = self
+            .float_children(id)
+            .iter()
+            .map(|&f| self.unbreakable_in(f, wm))
+            .fold(0., libm::fmax);
+        let own = match self.column_blocks(id) {
             None => size,
             Some(children) if !children.is_empty() => children
                 .iter()
                 .map(|&c| self.unbreakable_in(c, wm))
                 .fold(0., libm::fmax),
-            Some(_) => self.tallest_line(id).unwrap_or(size),
-        }
+            // 没有行盒的空块按块向尺寸断开。
+            Some(_) => self.tallest_line(id).unwrap_or(0.),
+        };
+        libm::fmax(own, floats)
     }
 
     fn tallest_line(&self, id: NodeId) -> Option<f64> {
@@ -875,7 +1196,14 @@ impl LayoutContext<'_> {
 
     /// 整块放下的盒内部也有可选断点（Blink 排完子盒后上报其 EarlyBreak）。按出现顺序登记，
     /// 供后面的自然断点回退；不在碎片容器顶部的断点才可用。
-    fn offer_inside(&self, id: NodeId, dy: f64, cols: Columns, column: usize, pass: &mut Pass) {
+    fn offer_inside(
+        &self,
+        id: NodeId,
+        dy: f64,
+        cols: Columns<'_>,
+        column: usize,
+        pass: &mut Pass,
+    ) {
         if self.is_monolithic(id, cols.wm) {
             return;
         }
@@ -928,7 +1256,7 @@ impl LayoutContext<'_> {
     fn fragment_siblings(
         &mut self,
         children: &[NodeId],
-        cols: Columns,
+        cols: Columns<'_>,
         pos: &mut Offset,
         entry: Appeal,
         pass: &mut Pass,
@@ -942,11 +1270,12 @@ impl LayoutContext<'_> {
                 self.break_after(p, cols.wm)
                     .join(self.break_before(child, cols.wm))
             });
+            let renamed = prev.is_some_and(|p| self.page_name_changes(p, child, cols.kind));
             prev = Some(child);
             let Some(&r) = self.box_rects.get(&child) else {
                 continue;
             };
-            let forced = index > 0 && junction.forces(cols.kind);
+            let forced = index > 0 && (junction.forces(cols.kind) || renamed);
             let appeal = if index == 0 {
                 entry
             } else if junction.avoids(cols.kind) {
@@ -956,7 +1285,8 @@ impl LayoutContext<'_> {
             };
             if forced {
                 if cols.kind == FragmentationKind::Page {
-                    Self::skip_to_page_side(junction, cols, pos, pass);
+                    let name = self.start_page(child);
+                    Self::skip_to_page_side(junction, cols, pos, name.as_deref());
                 }
             } else if index > 0 && cols.flow.start(r) + pos.dy > cols.top {
                 pass.offer(BreakAt::Before(child), appeal, pos.column);
@@ -966,14 +1296,22 @@ impl LayoutContext<'_> {
     }
 
     /// 左右页（css-page-3 §3.3）：强制断点要求的那一侧与下一页不符时，先空出一页。
-    fn skip_to_page_side(junction: BreakBetween, cols: Columns, pos: &mut Offset, pass: &mut Pass) {
-        let rtl = cols.stride.0 < 0.;
+    /// 空白页取其后内容的页名，并匹配 `:blank`（css-page-3 §4.4）。
+    fn skip_to_page_side(
+        junction: BreakBetween,
+        cols: Columns<'_>,
+        pos: &mut Offset,
+        name: Option<&str>,
+    ) {
+        let rtl = cols.rtl_progression();
         let Some(right) = junction.page_side(rtl) else {
             return;
         };
         let next = pos.column + 1;
         if page_is_right(next, rtl) != right {
-            pass.blanks.push(next);
+            if let Some(p) = cols.pages {
+                p.open(next, name, true);
+            }
             pos.column += 1;
         }
     }
@@ -982,7 +1320,7 @@ impl LayoutContext<'_> {
     fn fragment_block(
         &mut self,
         id: NodeId,
-        cols: Columns,
+        cols: Columns<'_>,
         pos: &mut Offset,
         forced: bool,
         entry: Appeal,
@@ -997,30 +1335,35 @@ impl LayoutContext<'_> {
         let (start, size) = (flow.start(r), flow.size(r));
         let atom = self.is_monolithic(id, cols.wm);
         let avoid = style.columns.inside.avoids(cols.kind);
-        let end = cols.end();
+        let name = self.start_page(id);
+        cols.claim(pos.column, name.as_deref());
         let mut y = start + pos.dy;
         if forced {
             // §5.2：强制断点之前的外边距截断，之后的外边距保留。
-            pos.advance(start - style.margin[flow.start_side()], cols);
+            Self::step(pos, start - style.margin[flow.start_side()], cols, pass);
+            cols.claim(pos.column, name.as_deref());
             y = start + pos.dy;
         } else if y > cols.top {
             let early = pass.early.contains(&BreakAt::Before(id));
-            let fits = y + size <= end;
-            if early || (!fits && (avoid || atom || self.starts_in_next(id, y, cols))) {
+            let fits = y + size <= cols.end_at(pos.column);
+            if early
+                || (!fits && (avoid || atom || self.starts_in_next(id, y, cols, pos.column)))
+            {
                 if !early {
                     // 首段放不下：这是在本盒之前的自然断点。
-                    let shortage = self.first_overflow(id, y, cols);
+                    let shortage = self.first_overflow(id, y, cols, pos.column);
                     if pass.natural_break(entry, pos.column, shortage) {
                         return;
                     }
                 }
                 // 移到下一个碎片容器；avoid 盒若独占一个碎片容器仍放不下，允许在内部断开。
-                pos.advance(start, cols);
+                Self::step(pos, start, cols, pass);
+                cols.claim(pos.column, name.as_deref());
                 y = cols.top;
             }
         }
         let split = !atom
-            && (y + size > end
+            && (y + size > cols.end_at(pos.column)
                 || self.has_forced_break(id, cols)
                 || pass.early.iter().any(|&at| self.early_within(id, at)));
         let children = if split { self.column_blocks(id) } else { None };
@@ -1034,14 +1377,7 @@ impl LayoutContext<'_> {
             }
             return;
         };
-        if children.is_empty() && !self.tracks.lines.contains_key(&id) {
-            // 没有行盒也没有块级子盒：只能整体放置（不在顶部时已在上面移到下一个碎片容器）。
-            pass.note_extent(pos.column, y + size);
-            if !pass.dry {
-                self.move_column_box(id, *pos, cols);
-            }
-            return;
-        }
+        let has_lines = self.tracks.lines.contains_key(&id);
         // clone 的盒在每段重复块轴两端的边框与内边距，内容可用范围缩小（§5.4）。
         let inner = if style.columns.decoration == BoxDecorationBreak::Clone {
             cols.inset(flow.start_inset(style), flow.end_inset(style))
@@ -1050,18 +1386,44 @@ impl LayoutContext<'_> {
         };
         let mut first = *pos;
         pass.enter(avoid);
-        if children.is_empty() {
+        if !children.is_empty() {
+            self.fragment_siblings(&children, inner, pos, entry, pass);
+        } else if has_lines {
             let text_top = start + flow.start_inset(style);
             first = self.fragment_lines(id, text_top, inner, pos, entry, pass);
-        } else {
-            self.fragment_siblings(&children, inner, pos, entry, pass);
         }
         pass.leave();
         if pass.aborted() {
             return;
         }
-        let bottom = start + size + pos.dy;
+        // 盒自身的块向尺寸超出内容时（只有高度的空块、显式块向尺寸），剩余的块向尺寸继续占用
+        // 后面的碎片容器（Blink 的 consumed block size）。内容排完后越出碎片容器的部分是溢出，
+        // 不再拆开。
+        let sized = (children.is_empty() && !has_lines) || !flow.block_size_auto(style);
+        let mut bottom = start + size + pos.dy;
+        if sized {
+            let used = self.used_page(id);
+            loop {
+                let end = cols.end_at(pos.column);
+                // 碎片容器没有块向空间时不再推进，避免死循环。
+                if bottom <= end + EPSILON || end - cols.top <= EPSILON {
+                    break;
+                }
+                let appeal = if avoid {
+                    Appeal::ViolatingAvoid
+                } else {
+                    Appeal::Perfect
+                };
+                if pass.natural_break(appeal, pos.column, None) {
+                    return;
+                }
+                Self::step(pos, end - pos.dy, cols, pass);
+                cols.claim(pos.column, used.as_deref());
+                bottom = start + size + pos.dy;
+            }
+        }
         pass.note_extent(pos.column, bottom);
+        self.place_floats(id, cols, pass);
         if pass.dry {
             return;
         }
@@ -1073,12 +1435,16 @@ impl LayoutContext<'_> {
             } else {
                 cols.top
             };
-            let bottom = if index == pos.column { bottom } else { end };
+            let bottom = if index == pos.column {
+                bottom
+            } else {
+                cols.end_at(index)
+            };
             let rect = flow.with_range(r, top, bottom);
-            let n = index as f64;
+            let (ox, oy) = cols.origin(index);
             fragments.push(Rect {
-                x: rect.x + cols.stride.0 * n,
-                y: rect.y + cols.stride.1 * n,
+                x: rect.x + ox,
+                y: rect.y + oy,
                 ..rect
             });
         }
@@ -1086,10 +1452,12 @@ impl LayoutContext<'_> {
             .insert(id, fragments.iter().copied().reduce(union_rect).unwrap());
         if fragments.len() > 1 {
             self.tracks.fragments.insert(id, fragments);
+        } else {
+            self.tracks.fragments.remove(&id);
         }
     }
 
-    fn move_column_box(&mut self, id: NodeId, pos: Offset, cols: Columns) {
+    fn move_column_box(&mut self, id: NodeId, pos: Offset, cols: Columns<'_>) {
         let (dx, dy) = pos.delta(cols);
         if dx != 0. {
             self.shift_subtree_x(id, dx);
@@ -1099,12 +1467,41 @@ impl LayoutContext<'_> {
         }
     }
 
+    /// 以 `id` 为包含块、在本次碎片化里还没随祖先整体移动的浮动：按块起点查到所在的碎片容器。
+    fn place_floats(&mut self, id: NodeId, cols: Columns<'_>, pass: &mut Pass) {
+        for float in self.float_children(id) {
+            let Some(&r) = self.box_rects.get(&float) else {
+                continue;
+            };
+            let at = pass.offset_at(cols.flow.start(r));
+            self.fragment_float(float, cols, at, pass);
+        }
+    }
+
+    /// 碎片化一侧给浮动排版的接口（浮动本身的断开由 swarm/floats2 实现）。
+    ///
+    /// - `at` 是浮动块起点所在的碎片容器及其块轴平移（`Pass::offset_at` 按源位置查得）；
+    /// - 该碎片容器的块向范围是 `[cols.top, cols.end_at(at.column)]`，可用 `Self::step`
+    ///   换到下一个碎片容器，并在 `tracks.fragments` 里登记逐段矩形。
+    ///
+    /// 缺省把浮动当作不可分盒，整体放进块起点所在的碎片容器（越过末端的部分溢出）。
+    fn fragment_float(&mut self, id: NodeId, cols: Columns<'_>, at: Offset, pass: &mut Pass) {
+        let Some(&r) = self.box_rects.get(&id) else {
+            return;
+        };
+        let flow = cols.flow;
+        pass.note_extent(at.column, flow.start(r) + flow.size(r) + at.dy);
+        if !pass.dry {
+            self.move_column_box(id, at, cols);
+        }
+    }
+
     /// 按行盒断开段落（B 类断点）。返回首行所在的位置。
     fn fragment_lines(
         &mut self,
         id: NodeId,
         top: f64,
-        cols: Columns,
+        cols: Columns<'_>,
         pos: &mut Offset,
         entry: Appeal,
         pass: &mut Pass,
@@ -1120,13 +1517,14 @@ impl LayoutContext<'_> {
         let count = lines.len() - 1;
         let style = self.style(id);
         let (orphans, widows) = (style.orphans as usize, style.widows as usize);
-        let end = cols.end();
+        let used = self.used_page(id);
         let mut start = 0;
         let mut shifts: Vec<Offset> = Vec::with_capacity(count);
         while start < count {
             if pass.aborted() {
                 return *pos;
             }
+            let end = cols.end_at(pos.column);
             let mut stop = start;
             let mut early = false;
             while stop < count && top + lines[stop + 1].0 + pos.dy <= end {
@@ -1149,7 +1547,8 @@ impl LayoutContext<'_> {
                         if pass.natural_break(entry, pos.column, Some(shortage)) {
                             return *pos;
                         }
-                        pos.advance(top + lines[start].0, cols);
+                        Self::step(pos, top + lines[start].0, cols, pass);
+                        cols.claim(pos.column, used.as_deref());
                         continue;
                     }
                     // 碎片容器顶部至少放一行，保证推进。
@@ -1171,7 +1570,8 @@ impl LayoutContext<'_> {
             shifts.resize(stop, *pos);
             start = stop;
             if start < count {
-                pos.advance(top + lines[start].0, cols);
+                Self::step(pos, top + lines[start].0, cols, pass);
+                cols.claim(pos.column, used.as_deref());
             }
         }
         if shifts.is_empty() {
@@ -1190,11 +1590,22 @@ impl LayoutContext<'_> {
         shifts[0]
     }
 
-    fn move_inline_fragments(&mut self, id: NodeId, cols: Columns, shift: &impl Fn(f64) -> Offset) {
+    /// 行内内容按所在行盒移动。跨行的行内盒逐行登记了片段（横排与竖排都在行内排版时记录），
+    /// 各片段跟随自己那一行，盒的并集由移动后的片段重新求得。
+    fn move_inline_fragments(
+        &mut self,
+        id: NodeId,
+        cols: Columns<'_>,
+        shift: &impl Fn(f64) -> Offset,
+    ) {
         let flow = cols.flow;
         let middle = move |r: Rect| flow.start(r) + flow.size(r) / 2.;
         for child in self.dom.node(id).children.clone() {
-            if self.is_out_of_flow(child) {
+            // 浮动由 `place_floats` 按块起点放置，不跟随行盒。
+            if self.is_out_of_flow(child)
+                || (matches!(self.dom.node(child).kind, NodeKind::Element { .. })
+                    && self.is_float(child))
+            {
                 continue;
             }
             match self.dom.node(child).kind {
@@ -1218,22 +1629,26 @@ impl LayoutContext<'_> {
                             continue;
                         }
                         // 跨行的行内盒可以落在不同的栏，不能整盒跟随中线所在的栏。
-                        if let Some(parts) = self.tracks.fragments.get_mut(&child) {
-                            for part in parts {
+                        let moved = self.tracks.fragments.get_mut(&child).map(|parts| {
+                            for part in parts.iter_mut() {
                                 let (dx, dy) = shift(middle(*part)).delta(cols);
                                 part.x += dx;
                                 part.y += dy;
                             }
-                        }
-                        let (dx, dy) = pos.delta(cols);
-                        self.box_rects.insert(
-                            child,
-                            Rect {
-                                x: r.x + dx,
-                                y: r.y + dy,
-                                ..r
-                            },
-                        );
+                            parts.iter().copied().reduce(union_rect)
+                        });
+                        let bounds = match moved.flatten() {
+                            Some(b) => b,
+                            None => {
+                                let (dx, dy) = pos.delta(cols);
+                                Rect {
+                                    x: r.x + dx,
+                                    y: r.y + dy,
+                                    ..r
+                                }
+                            }
+                        };
+                        self.box_rects.insert(child, bounds);
                     }
                     self.move_inline_fragments(child, cols, shift);
                 }

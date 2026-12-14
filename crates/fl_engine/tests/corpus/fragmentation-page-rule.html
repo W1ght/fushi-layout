@@ -2,12 +2,12 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>@page 的 size 与 margin、左右页空白页；非分页渲染时 @page 不影响布局</title>
+<title>@page 的 size 与 margin、:first 页、左右页空白页与页边距盒；非分页渲染时 @page 不影响布局</title>
 <link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
 <style>
 @page { size: 360px 240px; margin: 20px 30px; }
 @page :first { margin-top: 60px; }
-@page { @top-center { content: "ignored margin box"; } }
+@page { @top-center { content: "Patient Gardens, page " counter(page); font-size: 11px; } }
 body { margin: 0; font-family: var(--fl-font-latin); font-size: 15px; line-height: 20px; }
 h1 { font-size: 20px; line-height: 28px; margin: 0 0 8px; }
 h2 { font-size: 16px; line-height: 24px; margin: 0 0 6px; break-before: right; break-after: avoid; }

@@ -20,6 +20,8 @@ pub(crate) struct Columns {
     pub(crate) after: BreakBetween,
     /// `box-decoration-break`（含 `-webkit-` 前缀）。不继承。
     pub(crate) decoration: BoxDecorationBreak,
+    /// `page`（css-page-3 §4.1）：`None` 为 `auto`（使用值取父盒的）。不继承。
+    pub(crate) page: Option<String>,
     width: Option<f64>,
     // normal 在多栏中为 1em，在 flex 中为 0。
     gap: Option<LengthPercentage>,
@@ -233,6 +235,21 @@ impl Columns {
     }
 }
 
+/// `<custom-ident>`：不以数字开头，只含字母、数字、`-`、`_` 与非 ASCII 字符，且不是 CSS 全局关键字。
+fn is_page_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let ident = |c: char| c.is_alphanumeric() || c == '-' || c == '_' || !c.is_ascii();
+    (first.is_alphabetic() || first == '-' || first == '_' || !first.is_ascii())
+        && chars.all(ident)
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "auto" | "initial" | "inherit" | "unset" | "revert" | "default"
+        )
+}
+
 fn width(value: &str, ctx: LengthContext) -> Option<f64> {
     // 非零的无单位数不能当成长度，简写里它只能表示列数。
     if value.parse::<f64>().is_ok_and(|v| v != 0.) {
@@ -294,6 +311,17 @@ pub(super) fn apply(
             "inherit" => cols.fill_auto = parent.columns.fill_auto,
             _ => {}
         },
+        "page" => {
+            let v = value.trim();
+            if v.eq_ignore_ascii_case("inherit") {
+                cols.page.clone_from(&parent.columns.page);
+            } else if auto {
+                cols.page = None;
+            } else if is_page_name(v) {
+                // 页名是区分大小写的自定义标识符。
+                cols.page = Some(v.to_owned());
+            }
+        }
         "box-decoration-break" => match value.to_ascii_lowercase().as_str() {
             "slice" | "initial" | "unset" => cols.decoration = BoxDecorationBreak::Slice,
             "clone" => cols.decoration = BoxDecorationBreak::Clone,
