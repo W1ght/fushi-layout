@@ -8,6 +8,7 @@
 //! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
 
 mod khmer;
+mod lao;
 mod line_start;
 pub(crate) use line_start::joins_initial_hyphen;
 
@@ -730,7 +731,12 @@ fn boundary_needs_rule_override(
         return false;
     }
 
-    left.raw_lb == UaxLb::Quotation
+    // SA 词典段的边缘：ICU4X 词典在段尾额外报告边界，而 ICU4C 的
+    // `DictionaryBreakEngine` 丢弃段尾断点（dictbe.cpp「Don't return a break for the end of
+    // the dictionary range」），段边缘只由规则决定（LB1 把 SA 归为 AL / CM）。
+    let sa_edge = (left.raw_lb == UaxLb::ComplexContext) != (right.raw_lb == UaxLb::ComplexContext);
+    sa_edge
+        || left.raw_lb == UaxLb::Quotation
         || right.raw_lb == UaxLb::Quotation
         || left.profile_reclassified
         || right.profile_reclassified
@@ -1585,6 +1591,7 @@ pub fn line_break_opportunities_with_white_space(
     if word_break != WordBreak::BreakAll {
         thai_dictionary_breaks(text, &mut breaks);
         khmer::dictionary_breaks(text, &mut breaks);
+        lao::dictionary_breaks(text, &mut breaks);
     }
     let units = collect_lb_units(text, profile, word_break);
     for i in 1..units.len() {
@@ -1681,6 +1688,28 @@ pub fn line_break_opportunities_with_white_space(
         }
     }
     breaks
+}
+
+/// 新行从 `line_start` 开始时，按 Blink 的行首上下文修正其后的词典断点。
+///
+/// Blink `LineBreaker` 在每行开头调用 `LazyLineBreakIterator::SetStartOffset`（min-content 的
+/// `HandleTextForFastMinContent` 也在每个断点处这样做），ICU 断行器只看到行首之后的文本，
+/// 行首所在的词典段因此从行首重新切分。目前老挝文按 ICU `LaoBreakEngine` 精确建模；
+/// `line-break: anywhere` 与 `word-break: break-all` 不走词典，保持不变。
+pub fn resegment_dictionary_at_line_start(
+    text: &str,
+    line_start: usize,
+    line_break: LineBreak,
+    word_break: WordBreak,
+    lang: Option<&str>,
+    breaks: &mut BTreeSet<usize>,
+) {
+    if word_break == WordBreak::BreakAll
+        || resolve_line_break_profile(line_break, lang) == LineBreakProfile::Anywhere
+    {
+        return;
+    }
+    lao::resegment_from(text, line_start, breaks);
 }
 
 /// 单个整形后的字形及其归属的字符字节偏移。
