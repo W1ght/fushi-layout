@@ -259,8 +259,15 @@ fn draw_image(
 mod windows_face;
 use windows_face::weighted;
 
-/// 仅校准直立竖排。布局中通过字形轮廓估算的整数像素顶边，在 Windows 下应换成
-/// DirectWrite 对 CSS 字号的实际墨迹边界。vmtx 边距已计入布局，这里不再添加。
+#[path = "skia_glyphs.rs"]
+mod skia_glyphs;
+
+/// 仅校准直立竖排。Blink 的竖排原点（无 VORG 时）取 `SkFontGetBoundsForGlyph` 的顶边：
+/// CSS 字号下 `SkGlyph` 的整数边界。布局只能按设计轮廓 yMax 估计（`ceil(yMax · 字号 / upem)`），
+/// 这里换成 DirectWrite 的实际顶边。与 `glyph_mask` 的 Fontations 字体同一公式：
+/// 差值是字形局部 y 向的 CSS px，经字形变换的线性部分 `(c, d)` 映射到视口，再乘 DPR。
+/// vmtx 边距已计入布局，这里不再添加。
+#[allow(clippy::too_many_arguments)]
 fn align_vertical_ink(
     face: &Typeface,
     source: &fl_engine::fonts::LoadedFont,
@@ -269,6 +276,7 @@ fn align_vertical_ink(
     ids: &[u16],
     positions: &mut [Point],
     dpr: f64,
+    linear: Linear,
 ) {
     let Some(design) = source.rustybuzz_face(weight) else {
         return;
@@ -292,7 +300,10 @@ fn align_vertical_ink(
         }
         if let Some(bbox) = design.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(id)) {
             let estimated = (f64::from(bbox.y_max) * scale).ceil();
-            point.y += ((-f64::from(ink.top) - estimated) * dpr) as f32;
+            let [sx, sy] =
+                crate::glyph_mask::shift_in_viewport(linear, -f64::from(ink.top) - estimated);
+            point.x += (sx * dpr) as f32;
+            point.y += (sy * dpr) as f32;
         }
     }
 }
@@ -369,12 +380,18 @@ fn draw_glyphs(
     }
     let [a, b, c, d] = linear.map(|k| k as f32);
     // 竖排直立 run 经 TTB 整形，水平前进量为零。侧转的拉丁文字仍是横排整形。
-    if b == 0.
-        && d == 1.
-        && glyphs.iter().all(|g| g.x_advance == 0.)
-        && glyphs.iter().any(|g| g.y_advance < 0.)
-    {
-        align_vertical_ink(face, source, weight, size, &ids, &mut positions, dpr);
+    // 竖排原点在布局（CSS 字号、变换之前）确定，变换只作用于结果，所以任何变换下都要校准。
+    if glyphs.iter().all(|g| g.x_advance == 0.) && glyphs.iter().any(|g| g.y_advance < 0.) {
+        align_vertical_ink(
+            face,
+            source,
+            weight,
+            size,
+            &ids,
+            &mut positions,
+            dpr,
+            linear,
+        );
     }
     let save = canvas.save();
     if b == 0. && c == 0. && d == 1. && a > 0. && a < 1. {
@@ -437,9 +454,22 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 .ok_or_else(|| format!("Skia 无法读取字体 {}", key.family))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // Blink 在 Windows 上把 CBDT、COLRv1、sbix、CFF2、avar2 网页字体交给 Fontations，其余走 DirectWrite。
+    let fontations = frame
+        .fonts
+        .iter()
+        .map(|key| {
+            fonts
+                .get(&key.family)
+                .is_some_and(|f| skia_glyphs::fontations_routed(f.data.as_slice()))
+        })
+        .collect::<Vec<_>>();
+    let mut text = crate::glyph_mask::Cache::new(crate::glyph_mask::Platform::Windows);
     let mut patterns = skia_svg::PatternCache::default();
     let mut instances = BTreeMap::new();
     let mut saves = Vec::new();
+    // 与 `saves` 平行：该层是否开了透明图层。Skia 在透明图层里不出 LCD 文字。
+    let mut layered: Vec<bool> = Vec::new();
     let mut consumed = None;
     let mut next_index = 0;
     for (index, command) in commands.iter().enumerate() {
@@ -459,12 +489,15 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 if let Some(c) = clip {
                     canvas.clip_rrect(shape(c.rect, c.radii, dpr), None, true);
                 }
-                if *opacity < 1. || clip.is_none() {
+                let layer = *opacity < 1. || clip.is_none();
+                if layer {
                     canvas.save_layer_alpha_f(None, opacity.clamp(0., 1.) as f32);
                 }
+                layered.push(layer);
             }
             Command::Pop => {
                 canvas.restore_to_count(saves.pop().ok_or("图层栈下溢")?);
+                layered.pop();
             }
             Command::Box {
                 rect,
@@ -603,6 +636,24 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 linear,
             } => {
                 use std::collections::btree_map::Entry;
+                let source = fonts.get(&frame.fonts[*font].family).ok_or("字体缺失")?;
+                if fontations.get(*font).copied().unwrap_or(false) && color[3] != 0 {
+                    let run = crate::glyph_mask::Run {
+                        font: source,
+                        font_index: *font,
+                        font_weight: *font_weight,
+                        font_size: *font_size,
+                        dpr,
+                        linear: *linear,
+                        glyphs,
+                        color: *color,
+                        opaque_target: !layered.contains(&true),
+                    };
+                    let mut sink = skia_glyphs::SkiaSink { canvas };
+                    if crate::glyph_mask::draw_into(&mut sink, &mut text, &run)? {
+                        continue;
+                    }
+                }
                 let face = match instances.entry((*font, *font_weight)) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => {
@@ -610,7 +661,6 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                         e.insert(weighted(base, frame.fonts[*font].face_index, *font_weight)?)
                     }
                 };
-                let source = fonts.get(&frame.fonts[*font].family).ok_or("字体缺失")?;
                 draw_glyphs(
                     canvas,
                     dpr,

@@ -47,6 +47,8 @@ node crates/fl_engine/scripts/conformance.mjs --chrome "$env:CHROME" --full --pa
 
 Windows 上本轮提取的参考来自 Windows Chrome，脚本据此给引擎传 `--glyph-metrics directwrite`；第二条 `--skip-extract` 命令复用的同样是 Windows 参考，需加 `--glyph-metrics directwrite`（或设 `FL_GLYPH_METRICS=directwrite`）。`windows-skia` 额外依赖固定版本的 skia-safe。需要兼容的 Windows Rust 工具链与对应的预编译包，缺包时构建失败，不在本机编译整个 Skia。批量工具会启用所选 feature，单独调用可执行程序时需同时给 `--png-out` 和 `--painter windows-skia`。两个后端的结果分别写入各自的目录，切换时不能混用旧帧。词典宿主工具的 `--painter` 也会启用像素对照。真实词典仅供本机验证。
 
+`windows-skia` 按 Windows Chrome 的字体后端分流（Blink `WebFontTypefaceFactory`）：CBDT/CBLC、COLRv1、sbix、CFF2、avar2 网页字体在 Chrome 里走 Skia 的 Fontations 后端，绘制端同样改走 `src/glyph_mask.rs` 的 skrifa 管线（Windows 参数：SkFont 默认 `kNormal` hinting，`SK_GAMMA_SRGB` 与对比度 1.0），位图字形按 Fontations 的 strike 选取与 `drawImage` 线性缩放出图（`src/skia_glyphs.rs`）；其余字体（含 COLRv0 与可变字体）仍由 Skia 的 DirectWrite 后端绘制。直立竖排的原点修正在两条路径上用同一公式：CSS 字号下 `SkGlyph` 整数顶边替换布局的 `ceil(yMax)` 估计，差值按字形变换映射到视口。
+
 报告中的整页通过数与失败像素总数分别衡量通过门槛和剩余差异规模。WPT 两页不等时，用[双端采集工具](../../conformance/corpus/wpt/collect_evidence.md)检查两页各自的几何和浏览器自比。
 
 ### Windows 对照记录（2026-12-12）

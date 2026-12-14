@@ -15,6 +15,7 @@ use skrifa::color::{Brush, ColorPainter, ColorStop, CompositeMode, Extend, Trans
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection};
 use skrifa::raw::types::BoundingBox;
+use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::Pixmap;
 
@@ -56,14 +57,21 @@ pub(crate) fn ink_top(
     Some(libm::floorf(-b.y_max))
 }
 
-/// 画一枚彩色字形；字形没有彩色版本或绘制失败时返回 `false`。
-pub(crate) fn draw(surface: &mut Pixmap, run: &ColorGlyphRun<'_>) -> bool {
-    let Some(color_glyph) = run.font.color_glyphs().get(run.glyph) else {
-        return false;
-    };
+/// 一张 ARGB 字形图：预乘 RGBA8，左上角在设备坐标 `(left, top)`。
+pub(crate) struct ColorImage {
+    pub(crate) left: i64,
+    pub(crate) top: i64,
+    pub(crate) width: usize,
+    pub(crate) pixels: Vec<u8>,
+}
+
+/// 生成彩色字形图（`generateImage` 的 COLR 分支），不贴进画布。
+/// 外层 `None`：没有彩色版本或绘制失败；`Some(None)`：字形图为空。
+pub(crate) fn render(run: &ColorGlyphRun<'_>) -> Option<Option<ColorImage>> {
+    let color_glyph = run.font.color_glyphs().get(run.glyph)?;
     let upem = run.font.head().map(|h| h.units_per_em()).unwrap_or(0);
     if upem == 0 {
-        return false;
+        return None;
     }
     let [m0, m1, m2, m3] = run.remaining;
     let remaining = tiny_skia::Transform::from_row(m0, m1, m2, m3, 0., 0.);
@@ -91,14 +99,14 @@ pub(crate) fn draw(surface: &mut Pixmap, run: &ColorGlyphRun<'_>) -> bool {
         }
     };
     let Some(bounds) = bounds else {
-        return true;
+        return Some(None);
     };
     let left = libm::floorf(bounds.left()) as i32;
     let top = libm::floorf(bounds.top()) as i32;
     let right = libm::ceilf(bounds.right()) as i32;
     let bottom = libm::ceilf(bounds.bottom()) as i32;
     if left >= right || top >= bottom {
-        return true;
+        return Some(None);
     }
     let width = (right - left) as usize;
     let height = (bottom - top) as usize;
@@ -127,19 +135,14 @@ pub(crate) fn draw(surface: &mut Pixmap, run: &ColorGlyphRun<'_>) -> bool {
         layers: Vec::new(),
     };
     if color_glyph.paint(run.coords, &mut canvas).is_err() {
-        return false;
+        return None;
     }
-    blit_argb(
-        surface,
-        &canvas.pixels,
+    Some(Some(ColorImage {
+        left: run.origin[0] + i64::from(left),
+        top: run.origin[1] + i64::from(top),
         width,
-        [
-            run.origin[0] + i64::from(left),
-            run.origin[1] + i64::from(top),
-        ],
-        run.color[3],
-    );
-    true
+        pixels: canvas.pixels,
+    }))
 }
 
 /// `SkMatrix::mapRect`：四角映射后取轴对齐包围盒。
@@ -1012,7 +1015,13 @@ fn non_separable(mode: CompositeMode, s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
 }
 
 /// 把预乘字形图按 SrcOver 贴进画布（`S32A_Opaque_BlitRow32` / `S32A_Blend_BlitRow32`）。
-fn blit_argb(surface: &mut Pixmap, image: &[u8], width: usize, at: [i64; 2], paint_alpha: u8) {
+pub(crate) fn blit_argb(
+    surface: &mut Pixmap,
+    image: &[u8],
+    width: usize,
+    at: [i64; 2],
+    paint_alpha: u8,
+) {
     let sw = i64::from(surface.width());
     let sh = i64::from(surface.height());
     let height = image.len() / 4 / width.max(1);
