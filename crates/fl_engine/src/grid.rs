@@ -1365,9 +1365,11 @@ impl LayoutContext<'_> {
                     self.grid_subgrid_set_tracks(style, c, &map, false, &heights[r0..r1]);
                 }
                 let pct = self.grid_percent_height_dependent(c, stretch);
-                // subgrid 在沿用的轴上总是填满网格区域。
+                // subgrid 在沿用的轴上总是填满网格区域。拉伸项目的块尺寸就是区域尺寸
+                // （Blink `GridLayoutAlgorithm` 给拉伸项目固定块尺寸，内容放不下时溢出，
+                // 不回退到内容高度），所以区域比内容矮时同样要收缩。
                 let fill = row_sub || stretch;
-                if row_sub || (stretch && rem > 0.) || pct {
+                if row_sub || (stretch && rem.abs() > 1e-9) || pct {
                     let target = self.clamp_content_height(
                         (area_h - m[0] - m[2] - vp_item).max(0.),
                         &cs,
@@ -1860,7 +1862,7 @@ impl LayoutContext<'_> {
                 && !ma[3]
                 && matches!(cs.width, LengthOrAuto::Auto)
                 && !crate::images::is_replaced(self.dom.tag_name(c));
-            if row_sub || (stretch && area_w - m[1] - m[3] > w) {
+            if row_sub || (stretch && (area_w - m[1] - m[3] - w).abs() > 1e-9) {
                 let target = self.clamp_content_width(
                     (area_w - m[1] - m[3] - hp_item).max(0.),
                     &cs,
@@ -2011,7 +2013,10 @@ impl LayoutContext<'_> {
                         .get(&n)
                         .and_then(|tc| tc.rects.iter().flatten().next())
                     {
-                        return Some(r.x + r.width / 2.);
+                        // Blink `FontMetrics::Ascent/Descent(kCentralBaseline)`：整数字体高度 H
+                        // 的下半取 H / 2（整除），上半取 H - H / 2；竖排行的 over 侧在右，
+                        // 所以中央基线在字形格左缘右侧 floor(H / 2) 处。
+                        return Some(r.x + (r.width / 2.).floor());
                     }
                 }
                 NodeKind::Element { .. } => {

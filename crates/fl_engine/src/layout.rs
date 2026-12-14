@@ -330,6 +330,9 @@ struct LayoutContext<'a> {
     width_override: BTreeMap<NodeId, f64>,
     /// 由父级（flex 交叉轴拉伸 / 主轴尺寸）指定的内容区高度。
     height_override: BTreeMap<NodeId, f64>,
+    /// 块盒最近一次排版的内在块尺寸（内容区，不受 `height` / min / max 影响；Blink
+    /// `LayoutResult::IntrinsicBlockSize` 去掉边框内边距）。列方向 `flex-basis: content` 用它。
+    intrinsic_content_heights: BTreeMap<NodeId, f64>,
     /// 父网格交给 subgrid 子网格的轨道与回传的行贡献（见 `grid::Subgrid`）。
     grid_subgrid: BTreeMap<NodeId, grid::Subgrid>,
     /// 网格项目的包含块（网格区域）物理高度，供项目自身与后代解析百分比高度（见 grid.rs）。
@@ -737,6 +740,7 @@ fn layout_scene_pass(
         width_override: BTreeMap::new(),
         size_intrinsic: BTreeMap::new(),
         height_override: BTreeMap::new(),
+        intrinsic_content_heights: BTreeMap::new(),
         grid_subgrid: BTreeMap::new(),
         grid_area_heights: BTreeMap::new(),
         grid_oof_areas: BTreeMap::new(),
@@ -1797,6 +1801,8 @@ impl<'a> LayoutContext<'a> {
         };
 
         self.container_inline_width = saved_container_w;
+        self.intrinsic_content_heights
+            .insert(id, flow.content_height);
 
         let raw_content_h = explicit_height.unwrap_or_else(|| {
             // quirks：`height: auto` 的 html / body 至少填满可用块尺寸（quirky_sizing.rs）。
@@ -1810,7 +1816,15 @@ impl<'a> LayoutContext<'a> {
                 flow.margin_bottom,
             )
         });
-        let resolved_content_h = self.clamp_content_height(raw_content_h, &style, None, vp);
+        // min / max-height 的百分比按包含块的确定块尺寸解析（Blink `ComputeMinMaxBlockSizes`
+        // 经 `ResolveMinBlockLength` / `ResolveMaxBlockLength` 取 `PercentageResolutionBlockSize`），
+        // 不确定时按 auto / none。
+        let resolved_content_h = self.clamp_content_height(
+            raw_content_h,
+            &style,
+            self.containing_block_definite_height(id),
+            vp,
+        );
 
         // 本盒块轴结束侧：边框隔断；显式或受限高度在流内内容之后留下的内容区余量、
         // 以及结束侧内边距，都并入留给后继兄弟的注解空白。内容溢出内容区时余量为负，
@@ -2672,7 +2686,7 @@ impl<'a> LayoutContext<'a> {
 
         // 自动高度把横向滚动条计入；min / max 约束作用在含滚动条的尺寸上。
         let raw_h = outer_explicit_height.unwrap_or(content_height + scrollbar_block);
-        let resolved_h = self.clamp_content_height(raw_h, &style, None, vp);
+        let resolved_h = self.clamp_content_height(raw_h, &style, cb_h, vp);
         let border_width = content_width + scrollbar_inline + pl + pr + bl + br;
         let border_height = snap_layout_unit(resolved_h + vp);
         let rect = Rect {
@@ -2988,7 +3002,12 @@ impl<'a> LayoutContext<'a> {
         let [mt, mr, _, ml] = style.margin;
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
-        let content_w = self.resolve_orthogonal_horizontal_content_width(id, style);
+        // 父级（网格 / 弹性的拉伸）已给出行内尺寸时照用：Blink 以拉伸尺寸作固定行内尺寸
+        // 建约束空间，不再按 fit-content 收缩。
+        let content_w = match self.width_override.get(&id) {
+            Some(&w) => w,
+            None => self.resolve_orthogonal_horizontal_content_width(id, style),
+        };
         let prev_override = self.width_override.insert(id, content_w);
         let _ = self.layout_block(id, origin_x, avail_y + mt, content_w + hp + ml + mr, true);
         match prev_override {
@@ -5420,7 +5439,17 @@ impl<'a> LayoutContext<'a> {
             let x_height = self.x_height(parent);
             floor_layout_unit((margin_height + x_height) * 0.5)
         } else {
-            res.last_baseline.map_or(margin_height, |b| mt + b) + style.baseline_shift
+            // CSS Inline 3 `baseline-source: auto`：inline-block 取末基线，其余原子行内盒
+            // （inline-flex / inline-grid）取首基线（Blink
+            // `PhysicalBoxFragment::UseLastBaselineForInlineBaseline` 只对块容器为真）。
+            let flex_or_grid =
+                style.grid.active || matches!(style.display, Display::InlineFlex | Display::Flex);
+            let inline_baseline = if flex_or_grid {
+                res.first_baseline
+            } else {
+                res.last_baseline
+            };
+            inline_baseline.map_or(margin_height, |b| mt + b) + style.baseline_shift
         };
         self.atomic_boxes.insert(
             elem,
@@ -8405,7 +8434,7 @@ impl<'a> LayoutContext<'a> {
             ShapeOptions {
                 font_size: style.font_size,
                 font_weight: style.font_weight,
-                rtl: !vertical && style.direction == Direction::Rtl,
+                rtl: !vertical && crate::text::measure_run_is_rtl(&sub.text, style.direction),
                 vertical: shape_vert,
                 lang: lang.as_deref(),
                 letter_spacing: style.letter_spacing,

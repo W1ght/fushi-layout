@@ -945,6 +945,9 @@ impl LayoutContext<'_> {
             };
             it.cross_content = content_w;
             let paint_start = self.display_items.len();
+            if let FlexItemKind::Element(c) = it.kind {
+                self.intrinsic_content_heights.remove(&c);
+            }
             let (h, first, last) =
                 self.layout_flex_item_measured(id, it, content_x, content_y, content_w);
             it.paint_range = paint_start..self.display_items.len();
@@ -955,6 +958,13 @@ impl LayoutContext<'_> {
             match it.kind {
                 FlexItemKind::Element(c) => {
                     let s = self.style(c).clone();
+                    // 内容尺寸取内在块尺寸（Blink `IntrinsicBlockSize`：不受项目自身
+                    // `height` / min / max 影响），供 `flex-basis: content` 与内容尺寸建议使用。
+                    let natural = self
+                        .intrinsic_content_heights
+                        .get(&c)
+                        .copied()
+                        .unwrap_or(natural);
                     let specified = self
                         .resolve_length_raw(s.height, explicit_height)
                         .map(|v| Self::to_content_size(v, vp, s.box_sizing));
