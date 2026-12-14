@@ -375,7 +375,7 @@ struct LayoutContext<'a> {
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     /// Blink 文本片段项：每个文本节点按片段顺序记录组成各项的字素簇矩形下标 `(簇, 第几个矩形)`。
     /// 只存下标，取用时再求并集，平移、分栏与变换对字素簇矩形的修改自动生效。
-    text_items: BTreeMap<NodeId, Vec<Vec<(usize, usize)>>>,
+    text_items: BTreeMap<NodeId, Vec<client_rects::TextItem>>,
     /// 块包在行内时，匿名块（以首个子节点为键）各行属于外层行内盒的片段。
     split_lines: BTreeMap<NodeId, Vec<client_rects::LineAnchor>>,
     display_items: PaintRuns,
@@ -2530,15 +2530,32 @@ impl<'a> LayoutContext<'a> {
         self.flex_items_from_flat(&flat)
     }
 
+    /// 未被块化时是行内级的流内元素（行内、行内块、行内弹性、ruby）。
+    fn is_inline_level_in_flow(&self, id: NodeId) -> bool {
+        let s = self.style(id);
+        matches!(
+            s.display,
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::Ruby
+        ) && s.float == crate::style::FloatSide::None
+            && !s.position.out_of_flow()
+    }
+
     /// 内在尺寸试算与实际布局必须生成相同的匿名项目，试算不写盒矩形。
     fn flex_items_from_flat(&self, flat: &[NodeId]) -> Vec<FlexItem> {
         let mut out: Vec<FlexItem> = Vec::new();
         let mut run: Vec<NodeId> = Vec::new();
+        // `display: -webkit-box` 不块化子元素（Blink `ComputedStyle::BlockifiesChildren` 只认
+        // flex / grid 等标准显示类型），行内级子元素与相邻文本一起进入匿名块项目。
+        let legacy = flat
+            .first()
+            .and_then(|&c| self.dom.node(c).parent)
+            .is_some_and(|p| self.style(p).overflow_ext.legacy_flex);
         let flush = |run: &mut Vec<NodeId>, out: &mut Vec<FlexItem>, dom: &DomTree| {
             let has_text = run.iter().any(|&n| match &dom.node(n).kind {
                 NodeKind::Text(t) => t
                     .chars()
                     .any(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')),
+                NodeKind::Element { .. } => true,
                 _ => false,
             });
             if has_text {
@@ -2552,6 +2569,9 @@ impl<'a> LayoutContext<'a> {
         };
         for &c in flat {
             match self.dom.node(c).kind {
+                NodeKind::Element { .. } if legacy && self.is_inline_level_in_flow(c) => {
+                    run.push(c);
+                }
                 NodeKind::Element { .. } => {
                     flush(&mut run, &mut out, self.dom);
                     if self.style(c).display != Display::None {
@@ -4737,20 +4757,6 @@ impl<'a> LayoutContext<'a> {
                 self.marker_edges
                     .insert(container_id, (delta, geoms[0].baseline - origin_y));
             }
-            // text-overflow 与 -webkit-line-clamp 的截断（只影响绘制，不改行盒几何）。
-            self.finish_line_overflow(overflow_layout::LineOverflow {
-                container_id,
-                style: container_style,
-                paint_start: line_paint_start,
-                line_left: origin_x,
-                line_width: max_width,
-                edges,
-                line_items,
-                more_lines: !is_last_line,
-                last_child: children.last().copied(),
-                block_end: geoms[line_idx].bottom,
-                axis: overflow_layout::LineAxis::Horizontal(geoms[line_idx]),
-            });
             if has_ruby {
                 for (elem_id, rect) in inline_elem_bounds {
                     if elem_id != container_id {
@@ -4775,6 +4781,21 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
+            // text-overflow 与 -webkit-line-clamp 的截断（只影响绘制，不改行盒几何）。
+            // 放在本行文本片段项写入之后：截断副本与省略号片段项排在原片段项之后。
+            self.finish_line_overflow(overflow_layout::LineOverflow {
+                container_id,
+                style: container_style,
+                paint_start: line_paint_start,
+                line_left: origin_x,
+                line_width: max_width,
+                edges,
+                line_items,
+                more_lines: !is_last_line,
+                last_child: children.last().copied(),
+                block_end: geoms[line_idx].bottom,
+                axis: overflow_layout::LineAxis::Horizontal(geoms[line_idx]),
+            });
             // 块包在行内：容器本身是行内盒，匿名块里的每行也是它的一个片段。
             if container_style.display == Display::Inline {
                 let m = self.resolve_font_metrics(container_style);
@@ -6928,6 +6949,17 @@ impl<'a> LayoutContext<'a> {
             let next = items
                 .get(lines[line_idx + 1].range.start)
                 .and_then(text_node);
+            let next_first =
+                items
+                    .get(lines[line_idx + 1].range.start)
+                    .and_then(|it| match it.payload {
+                        InlinePayload::Text {
+                            text_node_id,
+                            cluster_idx,
+                            ..
+                        } => Some((text_node_id, cluster_idx)),
+                        _ => None,
+                    });
             for ws in &items[trim_end..range.end] {
                 if let InlinePayload::Text {
                     text_node_id,
@@ -6973,12 +7005,20 @@ impl<'a> LayoutContext<'a> {
                             });
                         }
                         if next == Some(text_node_id) {
-                            tc.rects[cluster_idx].push(Rect {
+                            let rect = Rect {
                                 x: next_start_x,
                                 y: snap_layout_unit(geoms[line_idx + 1].baseline - m.ascent),
                                 width: 0.0,
                                 height,
-                            });
+                            };
+                            tc.rects[cluster_idx].push(rect);
+                            // 下一行首个文字子项被省略号截断时另有一份截断副本片段，
+                            // 它同样从这个位置开始（见 `copy_truncated_child_rects`）。
+                            if next_first
+                                .is_some_and(|k| self.overflow.truncated_copy_starts.contains(&k))
+                            {
+                                tc.rects[cluster_idx].push(rect);
+                            }
                         }
                     }
                 }

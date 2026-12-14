@@ -85,6 +85,11 @@ struct Clamp {
     bottom: Option<Anchor>,
     /// 截断行的基线（仅横排）。
     baseline: Option<Anchor>,
+    /// 截断之后才开始排版的块里第一个流内片段（行或子块）的块轴结束位置与基线：
+    /// Blink `LineClampData::UpdateAfterLayout` 在 `IsPastClampPoint()` 时把第一个子片段之后的
+    /// 流内位置记为 `previous_inflow_position_when_clamped`，旧式行为下该块的自动块尺寸就
+    /// 取这个位置（`BlockLayoutAlgorithm::FinishLayout`），所以截断之后的每个块只保留首个片段的尺寸。
+    first_end: Option<(Anchor, Option<Anchor>)>,
 }
 
 /// 行内截断的最小单元：同一 HarfBuzz 簇的全部字形（Blink 的「字形序列」）。
@@ -150,6 +155,9 @@ pub(super) struct OverflowState {
     auto_scrollbar: BTreeSet<NodeId>,
     /// 文字字形绘制项（显示项下标）的截断单元，行放置完成后由截断逻辑取走。
     glyph_units: BTreeMap<usize, Vec<GlyphUnit>>,
+    /// 被省略号截断、因而另有一份截断副本片段的文字子项的首个字素簇 `(文本节点, 簇下标)`
+    /// （Blink `LineTruncator::TruncateLine` 隐藏原片段并插入截断副本）。
+    pub(super) truncated_copy_starts: BTreeSet<(NodeId, usize)>,
 }
 
 impl OverflowState {
@@ -333,6 +341,7 @@ impl LayoutContext<'_> {
                 lines_until_clamp: i64::from(clamp_lines),
                 bottom: None,
                 baseline: None,
+                first_end: None,
             }))
         } else if independent {
             Some(self.overflow.clamp.take())
@@ -340,6 +349,7 @@ impl LayoutContext<'_> {
             None
         };
         let clamped_before = self.overflow.clamp.is_some_and(|c| c.bottom.is_some());
+        let outer_first = self.enter_past_clamp(clamped_before);
         let paint_start = self.display_items.len();
         let locked = self.enter_display_lock(id);
 
@@ -364,6 +374,11 @@ impl LayoutContext<'_> {
         }
         if !clamped_before {
             self.apply_clamp_size(id, &mut result);
+        } else {
+            if let Some((end, baseline)) = self.take_first_fragment_end() {
+                self.clamp_block_size_at(id, &mut result, end, baseline, false);
+            }
+            self.leave_past_clamp(id, outer_first, false);
         }
         if let Some(saved) = saved_clamp {
             self.overflow.clamp = saved;
@@ -403,6 +418,7 @@ impl LayoutContext<'_> {
                 lines_until_clamp: i64::from(clamp_lines),
                 bottom: None,
                 baseline: None,
+                first_end: None,
             }))
         } else if independent {
             Some(self.overflow.clamp.take())
@@ -410,6 +426,7 @@ impl LayoutContext<'_> {
             None
         };
         let clamped_before = self.overflow.clamp.is_some_and(|c| c.bottom.is_some());
+        let outer_first = self.enter_past_clamp(clamped_before);
         let mut result = if table {
             self.layout_vertical_table(
                 id,
@@ -433,6 +450,11 @@ impl LayoutContext<'_> {
         };
         if !clamped_before && vertical {
             self.apply_vertical_clamp_size(id, &mut result);
+        } else if clamped_before {
+            if let Some((end, _)) = self.take_first_fragment_end().filter(|_| vertical) {
+                self.clamp_vertical_block_size_at(id, &mut result, end, false);
+            }
+            self.leave_past_clamp(id, outer_first, vertical);
         }
         if let Some(saved) = saved_clamp {
             self.overflow.clamp = saved;
@@ -449,7 +471,21 @@ impl LayoutContext<'_> {
         if !clamp.vertical {
             return;
         }
-        let Some(end) = clamp.bottom.and_then(|a| self.anchor_pos(a, true)) else {
+        let Some(end) = clamp.bottom else {
+            return;
+        };
+        self.clamp_vertical_block_size_at(id, result, end, true);
+    }
+
+    /// 截断链上（或截断之后）的竖排块：自动宽度截到 `end` 所指的块轴位置。
+    fn clamp_vertical_block_size_at(
+        &mut self,
+        id: NodeId,
+        result: &mut VerticalBlockResult,
+        end: Anchor,
+        chain: bool,
+    ) {
+        let Some(end) = self.anchor_pos(end, true) else {
             return;
         };
         let style = self.style(id).clone();
@@ -492,11 +528,14 @@ impl LayoutContext<'_> {
         } else {
             result.margin_left = style.margin[3];
         }
-        if let Some(c) = self.overflow.clamp.as_mut() {
-            c.bottom = Some(Anchor::Box {
-                id,
-                d: if lr { width } else { 0. },
-            });
+        // 截断链上的块：外层块的截断位置改为本块的块轴结束边。
+        if chain {
+            if let Some(c) = self.overflow.clamp.as_mut() {
+                c.bottom = Some(Anchor::Box {
+                    id,
+                    d: if lr { width } else { 0. },
+                });
+            }
         }
     }
 
@@ -623,7 +662,22 @@ impl LayoutContext<'_> {
         if clamp.vertical {
             return;
         }
-        let Some(bottom) = clamp.bottom.and_then(|a| self.anchor_pos(a, false)) else {
+        let Some(bottom) = clamp.bottom else {
+            return;
+        };
+        self.clamp_block_size_at(id, result, bottom, clamp.baseline, true);
+    }
+
+    /// 截断链上（或截断之后）的横排块：自动高度取 `bottom` 所指的流内位置。
+    fn clamp_block_size_at(
+        &mut self,
+        id: NodeId,
+        result: &mut BlockResult,
+        bottom: Anchor,
+        baseline: Option<Anchor>,
+        chain: bool,
+    ) {
+        let Some(bottom) = self.anchor_pos(bottom, false) else {
             return;
         };
         let style = self.style(id).clone();
@@ -648,12 +702,50 @@ impl LayoutContext<'_> {
         result.border_height = height;
         result.margin_bottom = MarginStrut::from_margin(style.margin[2]);
         result.collapsed_through = false;
-        if let Some(b) = clamp.baseline.and_then(|a| self.anchor_pos(a, false)) {
+        if let Some(b) = baseline.and_then(|a| self.anchor_pos(a, false)) {
             result.last_baseline = Some(b - rect.y);
         }
-        if let Some(c) = self.overflow.clamp.as_mut() {
-            c.bottom = Some(Anchor::Box { id, d: height });
+        // 截断链上的块：外层块的截断位置改为本块的边框盒底边。
+        if chain {
+            if let Some(c) = self.overflow.clamp.as_mut() {
+                c.bottom = Some(Anchor::Box { id, d: height });
+            }
         }
+    }
+
+    /// 进入截断之后才开始排版的块：清空首个片段记录，返回外层块的记录以便退出时恢复。
+    fn enter_past_clamp(&mut self, past: bool) -> Option<(Anchor, Option<Anchor>)> {
+        let c = self.overflow.clamp.as_mut().filter(|_| past)?;
+        c.first_end.take()
+    }
+
+    /// 截断之后的块排完：取出本块首个片段的结束位置与基线。
+    fn take_first_fragment_end(&mut self) -> Option<(Anchor, Option<Anchor>)> {
+        self.overflow.clamp.as_mut()?.first_end.take()
+    }
+
+    /// 退出截断之后的块（已按首个片段截好尺寸）：外层块若还没有首个片段，本块就是。
+    fn leave_past_clamp(
+        &mut self,
+        id: NodeId,
+        outer: Option<(Anchor, Option<Anchor>)>,
+        vertical: bool,
+    ) {
+        let lr = self.style(id).writing_mode == WritingMode::VerticalLr;
+        let rect = self.box_rects.get(&id).copied();
+        let Some(c) = self.overflow.clamp.as_mut() else {
+            return;
+        };
+        c.first_end = outer.or_else(|| {
+            rect.map(|r| {
+                let d = match (vertical, lr) {
+                    (false, _) => r.height,
+                    (true, true) => r.width,
+                    (true, false) => 0.,
+                };
+                (Anchor::Box { id, d }, None)
+            })
+        });
     }
 
     /// `contain: size`、`content-visibility: hidden`，以及首帧不与视口相交的 `auto`。
@@ -789,6 +881,17 @@ impl LayoutContext<'_> {
         let vertical = matches!(line.axis, LineAxis::Vertical { .. });
         let mut clamp_here = false;
         if let Some(mut c) = self.overflow.clamp {
+            // 截断之后的行：所在块若还没有首个片段，这一行就是。
+            if c.bottom.is_some() && c.first_end.is_none() {
+                let end = self.line_anchor(line.line_items, line.block_end, vertical);
+                let baseline = match line.axis {
+                    LineAxis::Horizontal(geom) => {
+                        Some(self.line_anchor(line.line_items, geom.baseline, false))
+                    }
+                    LineAxis::Vertical { .. } => None,
+                };
+                c.first_end = Some((end, baseline));
+            }
             if c.lines_until_clamp == 1 {
                 let more = line.more_lines || self.content_follows(c.root, line.last_child);
                 if more {
@@ -899,7 +1002,10 @@ impl LayoutContext<'_> {
         } else {
             line.edges.1 <= limit + ellipsis_eps()
         };
+        // 省略号片段项挂在哪个文字子项上（截断副本或紧邻省略号的末个子项）。
+        let ellipsis_owner;
         let anchor = if content_fits {
+            ellipsis_owner = self.last_text_anchor(line.line_items);
             // 内容放得下省略号（只会出现在 line-clamp 截断行）：省略号紧随内容末端。
             if rtl {
                 line.edges.0
@@ -973,15 +1079,23 @@ impl LayoutContext<'_> {
                 kept =
                     Some(kept.map_or(edge, |k: f64| if rtl { k.min(edge) } else { k.max(edge) }));
             };
+            // 保留下来的单元区间与强制保留的首个单元区间，供截断副本的几何使用。
+            let mut kept_spans: Vec<(f64, f64)> = Vec::new();
+            let mut forced_span: Option<(f64, f64)> = None;
             // 按单元决定每个字形的去留：同一簇的字形（连字、基字与组合附标）同进同退。
             let mut keep_glyphs: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
             for (index, run_units) in &runs {
                 let mut keep = Vec::new();
                 for (ui, u) in run_units.iter().enumerate() {
-                    let ok =
-                        unit_fits(u.start, u.end, limit, rtl) || forced_unit == Some((*index, ui));
+                    let forced = forced_unit == Some((*index, ui));
+                    let ok = unit_fits(u.start, u.end, limit, rtl) || forced;
                     if ok {
                         keep_edge(u.start, u.end);
+                    }
+                    if forced {
+                        forced_span = Some((u.start, u.end));
+                    } else if ok {
+                        kept_spans.push((u.start, u.end));
                     }
                     if keep.len() < u.glyphs.end {
                         keep.resize(u.glyphs.end, false);
@@ -1017,9 +1131,22 @@ impl LayoutContext<'_> {
                     self.overflow.truncated.insert(elem);
                 }
             }
-            let Some(edge) = kept else {
+            let copy = self.copy_truncated_child_rects(
+                line.line_items,
+                &kept_spans,
+                forced_span,
+                vertical,
+            );
+            ellipsis_owner = copy.map(|c| c.0);
+            let Some(mut edge) = kept else {
                 return;
             };
+            // 截断副本的行内尺寸是 `ShapeResult::SnappedWidth()`（向上取整到 LayoutUnit），
+            // 省略号紧接在副本之后（`PlaceEllipsisNextTo`）。
+            if let Some((_, (s, e))) = copy {
+                let w = ceil_layout_unit(e - s);
+                edge = if rtl { e - w } else { s + w };
+            }
             // 装饰线截到剩余内容的末端（竖排的装饰线不在这条路径上生成）。
             if !vertical {
                 for (_, item) in self.display_items.items_mut(range.clone()) {
@@ -1047,6 +1174,28 @@ impl LayoutContext<'_> {
             edge
         };
         let start = if rtl { anchor - width } else { anchor };
+        if let Some((node, cluster, idx)) = ellipsis_owner {
+            if let Some(at) = self
+                .text_clusters
+                .get(&node)
+                .and_then(|tc| tc.rects.get(cluster)?.get(idx).copied())
+            {
+                let rect = if vertical {
+                    Rect {
+                        y: start,
+                        height: width,
+                        ..at
+                    }
+                } else {
+                    Rect {
+                        x: start,
+                        width,
+                        ..at
+                    }
+                };
+                self.push_ellipsis_item(node, cluster, idx, rect);
+            }
+        }
         match line.axis {
             LineAxis::Horizontal(geom) => self.paint_horizontal_ellipsis(line, &run, start, geom),
             LineAxis::Vertical { center_x } => {
@@ -1062,6 +1211,146 @@ impl LayoutContext<'_> {
                 self.paint_vertical_run(&[], &sub, &run, center_x, start, None);
             }
         }
+    }
+
+    /// Blink `LineTruncator::TruncateLine`：被截断的文字子项（`TruncateChild` 成功的那个）原片段
+    /// 只是隐藏（`HideChild`，几何仍在），另插入一份只含保留部分的截断副本片段，
+    /// 所以 `Range::getClientRects()` 对副本覆盖的每个字素簇多给一个同样的矩形。
+    /// 整个放得下的子项（`EllipsizeChild` 直接返回）与整个被隐藏的子项都没有副本。
+    ///
+    /// 文字子项按行内项里连续的同一文本节点划分；字素簇是否保留按它在本行的矩形中点
+    /// 是否落在某个保留的字形单元内判断（连字内的各字素簇随连字同进同退）。
+    /// `forced` 是放不下任何单元时强制保留的首个单元：`TruncateChild` 对首个子项只保留
+    /// 首个字素簇，即使它与后续字素簇同属一个连字。
+    fn copy_truncated_child_rects(
+        &mut self,
+        items: &[InlineItem],
+        kept: &[(f64, f64)],
+        forced: Option<(f64, f64)>,
+        vertical: bool,
+    ) -> Option<((NodeId, usize, usize), (f64, f64))> {
+        let eps = ellipsis_eps();
+        let center = |r: &Rect| {
+            if vertical {
+                r.y + r.height / 2.
+            } else {
+                r.x + r.width / 2.
+            }
+        };
+        let inside = |c: f64, (s, e): (f64, f64)| c >= s - eps && c <= e + eps;
+        // (文本节点, 簇下标, 本行矩形, 是否保留)
+        let mut infos: Vec<Option<(NodeId, usize, Rect, bool)>> = items
+            .iter()
+            .map(|it| {
+                let InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } = it.payload
+                else {
+                    return None;
+                };
+                let r = *self
+                    .text_clusters
+                    .get(&text_node_id)?
+                    .rects
+                    .get(cluster_idx)?
+                    .last()?;
+                let c = center(&r);
+                Some((
+                    text_node_id,
+                    cluster_idx,
+                    r,
+                    kept.iter().any(|&k| inside(c, k)),
+                ))
+            })
+            .collect();
+        // 截断副本里每个字素簇的矩形；强制保留的首个字素簇单独记录：副本只含它一个字素簇，
+        // 而截断位置落在字形中间时副本仍保留整个字形（`ShapeResult::SubRange` 不拆字形），
+        // 所以它的矩形覆盖整个字形单元。
+        let mut forced_rect: Option<(NodeId, usize, Rect)> = None;
+        if let Some(f) = forced {
+            if let Some(first) = infos.iter_mut().flatten().find(|x| inside(center(&x.2), f)) {
+                first.3 = true;
+                let mut r = first.2;
+                if vertical {
+                    r.y = f.0;
+                    r.height = f.1 - f.0;
+                } else {
+                    r.x = f.0;
+                    r.width = f.1 - f.0;
+                }
+                forced_rect = Some((first.0, first.1, r));
+            }
+        }
+        let mut anchor = None;
+        let mut i = 0;
+        while i < infos.len() {
+            let Some((node, first_cluster, ..)) = infos[i] else {
+                i += 1;
+                continue;
+            };
+            let mut j = i + 1;
+            while infos.get(j).is_some_and(|x| x.is_some_and(|x| x.0 == node)) {
+                j += 1;
+            }
+            let group = &infos[i..j];
+            let any_kept = group.iter().flatten().any(|x| x.3);
+            let all_kept = group.iter().flatten().all(|x| x.3);
+            if any_kept && !all_kept {
+                self.overflow
+                    .truncated_copy_starts
+                    .insert((node, first_cluster));
+                let mut ids = Vec::new();
+                let mut span: Option<(f64, f64)> = None;
+                if let Some(tc) = self.text_clusters.get_mut(&node) {
+                    for &(_, cluster, rect, _) in group.iter().flatten().filter(|x| x.3) {
+                        let rect = match forced_rect {
+                            Some((n, c, r)) if n == node && c == cluster => r,
+                            _ => rect,
+                        };
+                        let (s, e) = if vertical {
+                            (rect.y, rect.y + rect.height)
+                        } else {
+                            (rect.x, rect.x + rect.width)
+                        };
+                        span = Some(span.map_or((s, e), |(a, b)| (a.min(s), b.max(e))));
+                        ids.push((cluster, tc.rects[cluster].len()));
+                        tc.rects[cluster].push(rect);
+                    }
+                }
+                if let (Some(&(cluster, idx)), Some(span)) = (ids.first(), span) {
+                    anchor = Some(((node, cluster, idx), span));
+                }
+                self.push_text_item(node, ids);
+            }
+            i = j;
+        }
+        anchor
+    }
+
+    /// 省略号紧随整个放得下的末个子项（只会出现在 line-clamp 截断行）时，省略号片段挂在
+    /// 逻辑上最后一个文字子项上；返回它最后一个字素簇在本行的矩形下标。
+    fn last_text_anchor(&self, items: &[InlineItem]) -> Option<(NodeId, usize, usize)> {
+        let last = items
+            .iter()
+            .rev()
+            .find(|it| !matches!(it.payload, InlinePayload::Text { is_space: true, .. }))?;
+        let InlinePayload::Text {
+            text_node_id,
+            cluster_idx,
+            ..
+        } = last.payload
+        else {
+            return None;
+        };
+        let n = self
+            .text_clusters
+            .get(&text_node_id)?
+            .rects
+            .get(cluster_idx)?
+            .len();
+        (n > 0).then(|| (text_node_id, cluster_idx, n - 1))
     }
 
     /// 横排省略号：放在行盒基线上，从 `start` 起笔。
