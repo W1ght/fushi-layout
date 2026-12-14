@@ -312,7 +312,7 @@ fn s2_native_bridge_is_private_and_forged_ids_never_panic() {
             var a = document.getElementById('a');
             var textGetter = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get;
             [
-              typeof __fl_dom, typeof __fl_internal,
+              typeof __fl_dom, typeof __fl_internal, typeof installDom,
               attempt(function () { a.appendChild({ _id: 1e9 }); }),
               attempt(function () { a.appendChild({ _id: 1 }); }),
               attempt(function () { 'use strict'; a._id = 99999999; }),
@@ -328,7 +328,7 @@ fn s2_native_bridge_is_private_and_forged_ids_never_panic() {
     // 句柄交给原生桥。
     assert_eq!(
         out,
-        "undefined,undefined,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"
+        "undefined,undefined,undefined,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"
     );
     // 会话仍然健康。
     assert_eq!(

@@ -92,6 +92,27 @@ jobs:
       - name: ratchet 守卫（引擎接入前用基线自检格式）
         run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
 
+  # 脚本引擎选型基准是独立 workspace（自带 Cargo.lock），根目录的 fmt / clippy / test 覆盖不到。
+  # 它直接读入 fl_script 的垫片并为 Boa 自建原生桥，fl_script 改桥或垫片后容易漂移，
+  # 所以这里跑格式、lint 和一次两引擎的 jQuery 端到端冒烟（debug，不跑耗时的计时轮）。
+  script-engine-bench:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/script-engine-bench
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/script-engine-bench -> target
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
   windows-painter:
     runs-on: windows-latest
     timeout-minutes: 60
@@ -506,8 +527,9 @@ jobs:
           node --check conformance/reference/matrix_inject.mjs
           node --check conformance/reference/common.mjs
           node --check conformance/reference/steps.mjs
+          node --check conformance/reference/proc.mjs
           node --check conformance/reference/script_clock.mjs
-          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/script_clock.test.mjs
+          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/proc.test.mjs conformance/reference/script_clock.test.mjs
           node --test conformance/reference/batch.test.mjs
           for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/fushi/classify.test.mjs

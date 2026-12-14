@@ -4,7 +4,7 @@
 // 本文件求值结果是一个函数，由 Rust 以 (globalThis, native, options) 调用一次：
 // - `native` 是 Rust 原生桥，只存在于本闭包内，词典脚本无法取得；
 // - 返回值是宿主入口（生命周期事件、点击、定时器），由 Rust 持有引用，不挂到任何全局对象上。
-(function (global, native, options) {
+function installDom(global, native, options) {
   'use strict';
 
   // ---------- 初始化时捕获的内建 ----------
@@ -2460,4 +2460,4 @@
       return new DOMException(message, 'InvalidStateError');
     },
   };
-});
+}
