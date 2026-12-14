@@ -1584,8 +1584,12 @@ impl LayoutContext<'_> {
             let used = self.used_page(id);
             loop {
                 let end = cols.end_at(pos.column);
+                // clone 的盒在每段两端重复块轴的边框与内边距：断在 `inner` 的末端（让出结束侧），
+                // 下一段的内容从 `inner` 的起点（让出起始侧）续上，消耗的块向尺寸只算内容部分
+                // （Blink `BlockLayoutAlgorithm` 对 clone 的 `consumed_block_size` 不计重复的盒边）。
+                let cut = inner.end_at(pos.column);
                 // 碎片容器没有块向空间时不再推进，避免死循环。
-                if bottom <= end + EPSILON || end - cols.top <= EPSILON {
+                if bottom <= end + EPSILON || cut - inner.top <= EPSILON {
                     break;
                 }
                 let appeal = if avoid {
@@ -1596,7 +1600,7 @@ impl LayoutContext<'_> {
                 if pass.natural_break(appeal, pos.column, None) {
                     return;
                 }
-                Self::step(pos, end - pos.dy, cols, pass);
+                Self::step(pos, cut - pos.dy, inner, pass);
                 // 断在盒自身的块向尺寸里（Blink 的 consumed block size），没有可带走的记号。
                 pass.mark_start(pos.column, None);
                 cols.claim(pos.column, used.as_deref());
