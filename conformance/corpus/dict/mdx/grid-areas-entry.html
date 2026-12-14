@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/grid,dict-mdx/custom-properties">
+<title>MDX entry laid out with named grid areas, auto-fill chips and a subgrid sense list</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+:root {
+  --ink: #20262e;
+  --brand: #3a5a40;
+  --soft: #eef3ec;
+  --line: #c9d4c5;
+}
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+  color: var(--ink);
+}
+.entry {
+  display: grid;
+  grid-template-columns: [edge-start] minmax(0, 1fr) [aside-start] max-content [edge-end];
+  grid-template-areas:
+    "word  freq"
+    "pron  freq"
+    "body  body";
+  column-gap: 12px;
+  row-gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+}
+.word { grid-area: word; margin: 0; font-size: 1.45em; color: var(--brand); }
+.pron { grid-area: pron; font-style: italic; }
+.freq {
+  grid-area: freq;
+  align-self: center;
+  justify-self: end;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: var(--soft);
+  font-size: 0.8em;
+}
+.body { grid-area: body; }
+.tags {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+  gap: 4px;
+  margin: 6px 0;
+}
+.tags span {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  text-align: center;
+  font-size: 0.85em;
+}
+.senses {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 8px;
+}
+.sense {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+.sense .num { font-weight: 700; color: var(--brand); justify-self: end; }
+.sense.wide .num { grid-row: span 2; align-self: center; }
+.ex { grid-column: 2; font-size: 0.9em; color: #556; }
+.related {
+  display: grid;
+  grid-auto-flow: column dense;
+  grid-template-rows: repeat(2, auto);
+  justify-content: start;
+  column-gap: 14px;
+  margin-top: 6px;
+  font-size: 0.9em;
+}
+.related .lead { grid-row: span 2; font-weight: 700; }
+</style>
+</head>
+<body>
+<article class="entry">
+  <h1 class="word">lanternfish</h1>
+  <div class="pron">/ˈlan-tərn-ˌfish/</div>
+  <div class="freq">rare</div>
+  <div class="body">
+    <div class="tags"><span>noun</span><span>zoology</span><span>marine</span><span>countable</span><span>plural same</span></div>
+    <div class="senses">
+      <div class="sense"><span class="num">1</span><span>a small deep-sea fish whose sides carry rows of light-producing spots</span></div>
+      <div class="sense wide"><span class="num">2</span><span>(informal) a person who works through the night</span><span class="ex">the newsroom was staffed by lanternfish until dawn</span></div>
+      <div class="sense"><span class="num">10</span><span>a glowing toy shaped like a fish</span></div>
+    </div>
+    <div class="related"><span class="lead">see also</span><span>hatchetfish</span><span>glowfin</span><span>dragonet</span><span>night heron</span></div>
+  </div>
+</article>
+</body>
+</html>

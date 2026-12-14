@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：项目的 min-content 贡献、自动最小尺寸、收缩适应容器中的网格</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; margin-bottom: 10px; border: 1px solid; }
+.g > div { border: 1px solid; }
+.narrow { width: 120px; grid-template-columns: 1fr 1fr; }
+.zero { width: 120px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.clip { width: 120px; grid-template-columns: 1fr 1fr; }
+.clip > div { overflow: hidden; }
+.minw { width: 120px; grid-template-columns: 1fr 1fr; }
+.minw > div { min-width: 20px; }
+.float { float: left; clear: left; grid-template-columns: auto 1fr; }
+.ib { display: inline-block; vertical-align: top; border: 1px dashed; margin-bottom: 10px; }
+.ib .g { grid-template-columns: repeat(2, minmax(min-content, max-content)); }
+.fixed { width: 200px; grid-template-columns: 50px 50px; }
+.fixed .both { grid-column: span 2; }
+.pad > div { padding: 0 6px; margin: 0 3px; }
+</style>
+</head>
+<body>
+<div class="g narrow"><div>incomprehensibilities</div><div>b</div></div>
+<div class="g zero"><div>incomprehensibilities</div><div>b</div></div>
+<div class="g clip"><div>incomprehensibilities</div><div>b</div></div>
+<div class="g minw"><div>c</div><div>d</div></div>
+<div class="g float pad"><div>label</div><div>value text here</div></div>
+<div style="clear: both"></div>
+<div class="ib"><div class="g"><div>first cell words</div><div>second</div></div></div>
+<div class="ib"><div class="g pad"><div>x</div><div>yy zz</div></div></div>
+<div class="g fixed"><div class="both">extraordinarily</div></div>
+</body>
+</html>

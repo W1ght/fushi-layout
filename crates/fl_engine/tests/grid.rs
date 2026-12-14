@@ -63,6 +63,50 @@ fn rtl_tracks_respect_order_bounds_and_invalid_declarations() {
 }
 
 #[test]
+fn template_areas_place_items_out_of_source_order() {
+    let css = r#"section{grid-template-columns:50px 100px;grid-template-areas:"a b" "c c"}"#;
+    let out = render(
+        css,
+        "<div style='grid-area:c'>X</div><div style='grid-area:b'>X</div><div style='grid-area:a'>X</div>",
+        360.,
+    );
+    let grid = &out.layout_dump.root.children[1].children[0];
+    let c = &grid.children[0].rect;
+    let b = &grid.children[1].rect;
+    let a = &grid.children[2].rect;
+    assert_eq!((c.x, c.y, c.width), (0., 10., 150.));
+    assert_eq!((b.x, b.y, b.width), (50., 0., 100.));
+    assert_eq!((a.x, a.y, a.width), (0., 0., 50.));
+}
+
+#[test]
+fn auto_fill_and_dense_backfill() {
+    let css = "section{grid-template-columns:repeat(auto-fill,100px);grid-auto-flow:row dense}.w{grid-column:span 2}";
+    let out = render(
+        css,
+        "<div class=w>X</div><div class=w>X</div><div>X</div>",
+        360.,
+    );
+    let grid = &out.layout_dump.root.children[1].children[0];
+    // 360px 放得下 3 条 100px 轨道；第二个两格项目换行，dense 把第三项回填到第一行。
+    assert_eq!(grid.children[1].rect.y, 10.);
+    assert_eq!(grid.children[1].rect.x, 0.);
+    assert_eq!((grid.children[2].rect.x, grid.children[2].rect.y), (200., 0.));
+}
+
+#[test]
+fn negative_line_creates_leading_implicit_column() {
+    let css = "section{grid-template-columns:40px 40px;grid-auto-columns:15px}div{grid-row:1}.p{grid-column:1}.n{grid-column:-4}";
+    let out = render(css, "<div class=p>X</div><div class=n>X</div>", 360.);
+    let grid = &out.layout_dump.root.children[1].children[0];
+    // 第 -4 条线在显式网格之前，生成一条 15px 的隐式列，显式网格整体后移。
+    assert_eq!(grid.children[1].rect.x, 0.);
+    assert_eq!(grid.children[1].rect.width, 15.);
+    assert_eq!((grid.children[0].rect.x, grid.children[0].rect.width), (15., 40.));
+    assert_eq!(grid.children[0].rect.y, grid.children[1].rect.y);
+}
+
+#[test]
 fn counter_scope_skips_hidden_and_restores_outer_value() {
     let out = render(
         r#"

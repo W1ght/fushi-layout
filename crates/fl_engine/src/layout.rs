@@ -245,6 +245,8 @@ struct LayoutContext<'a> {
     width_override: BTreeMap<NodeId, f64>,
     /// 由父级（flex 交叉轴拉伸 / 主轴尺寸）指定的内容区高度。
     height_override: BTreeMap<NodeId, f64>,
+    /// 父网格交给 subgrid 子网格的轨道与回传的行贡献（见 `grid::Subgrid`）。
+    grid_subgrid: BTreeMap<NodeId, grid::Subgrid>,
     /// 行内轴 min / max 尺寸使用固有尺寸关键字的元素，其内容区 `(min-content, max-content)`
     /// 行内尺寸（横排为宽度，竖排为高度）。排版前由 [`Self::prepare_size_keywords`] 求得。
     size_intrinsic: BTreeMap<NodeId, (f64, f64)>,
@@ -510,6 +512,7 @@ pub(crate) fn layout_scene(
         width_override: BTreeMap::new(),
         size_intrinsic: BTreeMap::new(),
         height_override: BTreeMap::new(),
+        grid_subgrid: BTreeMap::new(),
         collapse_log: None,
         cluster_caret_end: BTreeMap::new(),
         horizontal_annotation_space: 0.0,
@@ -3130,6 +3133,9 @@ impl<'a> LayoutContext<'a> {
         if style.display == Display::None {
             return (0.0, 0.0);
         }
+        if style.grid.active && self.grid_vertical_supported(id) {
+            return self.vertical_intrinsic_grid(id, &style);
+        }
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         let has_block_child = children.iter().any(|&c| {
             matches!(self.dom.node(c).kind, NodeKind::Element { .. })
@@ -3454,7 +3460,20 @@ impl<'a> LayoutContext<'a> {
         let saved_height = self.height_override.insert(id, avail_content_h);
         let content_x = origin_x + bl + pl;
 
-        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) = if has_block_child {
+        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) = if style.grid.active
+            && self.grid_vertical_supported(id)
+        {
+            // 竖排网格容器：行内轴为物理竖直方向（见 grid.rs）。
+            let natural_w = self.layout_vertical_grid(
+                id,
+                &style,
+                content_x,
+                content_y,
+                avail_content_h,
+                explicit_w,
+            );
+            (explicit_w.unwrap_or(natural_w), natural_w, mr, ml)
+        } else if has_block_child {
             self.layout_vertical_block_children(
                 id,
                 &children,

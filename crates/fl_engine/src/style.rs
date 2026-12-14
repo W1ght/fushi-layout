@@ -1705,6 +1705,7 @@ fn apply_declaration(
         || apply_margin_padding_declaration(style, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
         || counters::apply(style, key, val)
+        || grid_style::apply(style, parent, key, val, ctx)
         || columns::apply(style, parent, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
@@ -2695,11 +2696,6 @@ fn apply_flex_declaration(
     ctx: LengthContext,
 ) -> bool {
     match key {
-        "grid-template-columns" => {
-            if let Some(columns) = grid_style::parse(val, ctx) {
-                style.grid.columns = columns;
-            }
-        }
         "row-gap" => {
             if let Some(px) = eval_length_px(val, ctx) {
                 style.row_gap = px.max(0.0);

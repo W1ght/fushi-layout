@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：subgrid（列 / 行 / 双轴沿用父网格轨道，子项目贡献父轨道尺寸）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; width: 340px; gap: 6px; margin-bottom: 10px; border: 1px solid; }
+.g div { border: 1px solid; }
+.cols { grid-template-columns: auto auto 1fr; }
+.cols .sub { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; padding: 0 4px; }
+.rows { grid-template-columns: 1fr 1fr; grid-template-rows: auto auto auto; }
+.rows .card { display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: 0; }
+.both { grid-template-columns: 60px 1fr 60px; grid-template-rows: 20px auto; }
+.both .sub { display: grid; grid-column: 2 / 4; grid-row: 1 / 3; grid-template: subgrid / subgrid; }
+.named { grid-template-columns: [a] 80px [b] 1fr [c]; }
+.named .sub { display: grid; grid-column: 1 / 3; grid-template-columns: subgrid [x] [y] [z]; }
+.named .sub .k { grid-column: y / z; }
+</style>
+</head>
+<body>
+<div class="g cols"><div>term</div><div>pos</div><div>gloss</div>
+  <div class="sub"><div>a longer term</div><div>n.</div><div>meaning text</div></div></div>
+<div class="g rows">
+  <div class="card"><div>Title one</div><div>Body text that is a little longer and wraps.</div><div>foot</div></div>
+  <div class="card"><div>Title two which wraps onto lines</div><div>Short.</div><div>foot</div></div></div>
+<div class="g both"><div>side</div><div class="sub"><div>p</div><div>q</div><div>r with more</div><div>s</div></div></div>
+<div class="g named"><div class="sub"><div class="k">k</div></div></div>
+</body>
+</html>

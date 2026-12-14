@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：fr、minmax、repeat 整数次、auto-fill 与 auto-fit（空轨道折叠）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; width: 330px; gap: 10px; margin-bottom: 10px; border: 1px solid; }
+.g > div { border: 1px solid; }
+.fr { grid-template-columns: 1fr 2fr 1.5fr; }
+.mm { grid-template-columns: minmax(100px, 1fr) minmax(0, 2fr) minmax(min-content, 60px); }
+.rep { grid-template-columns: 40px repeat(2, [col] 1fr) 40px; }
+.fill { grid-template-columns: repeat(auto-fill, 70px); }
+.fit { grid-template-columns: repeat(auto-fit, minmax(70px, 1fr)); }
+.fit-span { grid-template-columns: repeat(auto-fit, 50px) 30px; justify-content: end; }
+.small-fr { grid-template-columns: 0.25fr 0.25fr; }
+.wide { grid-template-columns: 1fr 1fr; }
+.wide .long { white-space: nowrap; }
+</style>
+</head>
+<body>
+<div class="g fr"><div>a</div><div>b</div><div>c</div></div>
+<div class="g mm"><div>a</div><div>b</div><div>unbreakable</div></div>
+<div class="g rep"><div>l</div><div>m</div><div>n</div><div>r</div></div>
+<div class="g fill"><div>1</div><div>2</div></div>
+<div class="g fit"><div>1</div><div>2</div></div>
+<div class="g fit-span"><div>1</div></div>
+<div class="g small-fr"><div>q</div><div>w</div></div>
+<div class="g wide"><div class="long">a deliberately long line of text</div><div>b</div></div>
+</body>
+</html>
