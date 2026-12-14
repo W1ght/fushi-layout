@@ -2071,7 +2071,72 @@ fn mark_fraction(
     None
 }
 
+/// [`shape_script`] 结果缓存的键：整形结果依赖的全部输入（字体由缓存所挂的字体数据区分）。
+///
+/// 对齐 Blink `ShapeCache`：整形结果按字体缓存，键含文本、方向与影响字形选择 / 定位的
+/// 字体描述（字号、字重、语言、间距、OpenType 特性）。前后文与相邻字符参与上下文整形
+/// 与标点挤压判定，也计入键。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ShapeKey {
+    text: String,
+    before: String,
+    after: String,
+    previous: Option<char>,
+    font_size: u64,
+    font_weight: u16,
+    rtl: bool,
+    vertical: bool,
+    lang: Option<String>,
+    letter_spacing: u64,
+    word_spacing: u64,
+    han_kerning: bool,
+    prev_char: Option<char>,
+    next_char: Option<char>,
+    features: Vec<(u32, u32, u32, u32)>,
+    /// 字形度量后端是否为 FreeType（线程级设置，决定前进量的取法）。
+    freetype: bool,
+}
+
 fn shape_script(
+    text: &str,
+    font: &LoadedFont,
+    opts: ShapeOptions<'_>,
+    previous: Option<char>,
+    before: &str,
+    after: &str,
+) -> ShapedRun {
+    let key = ShapeKey {
+        text: text.to_owned(),
+        before: before.to_owned(),
+        after: after.to_owned(),
+        previous,
+        font_size: opts.font_size.to_bits(),
+        font_weight: opts.font_weight,
+        rtl: opts.rtl,
+        vertical: opts.vertical,
+        lang: opts.lang.map(str::to_owned),
+        letter_spacing: opts.letter_spacing.to_bits(),
+        word_spacing: opts.word_spacing.to_bits(),
+        han_kerning: opts.han_kerning,
+        prev_char: opts.prev_char,
+        next_char: opts.next_char,
+        features: opts
+            .extra_features
+            .iter()
+            .map(|f| (f.tag.0, f.value, f.start, f.end))
+            .collect(),
+        freetype: crate::glyph_metrics::backend()
+            == crate::glyph_metrics::GlyphMetricsBackend::FreeType,
+    };
+    if let Some(hit) = font.cached_shape(&key) {
+        return hit;
+    }
+    let run = shape_script_uncached(text, font, opts, previous, before, after);
+    font.store_shape(key, &run);
+    run
+}
+
+fn shape_script_uncached(
     text: &str,
     font: &LoadedFont,
     opts: ShapeOptions<'_>,

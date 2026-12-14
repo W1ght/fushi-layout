@@ -43,6 +43,7 @@ pub(super) fn extend_bridge<'js>(
         ("setScrollOffset", native_set_scroll_offset),
         ("viewportScrollJson", native_viewport_scroll_json),
         ("setViewportScroll", native_set_viewport_scroll),
+        ("specifiedValue", native_specified_value),
     ];
     for &(name, f) in functions {
         let sh = Rc::clone(shared);
@@ -238,6 +239,19 @@ fn native_parse_html_document<'js>(
         }
         Ok(doc)
     })
+}
+
+/// `specifiedValue(name, value)`：行内样式声明值按 CSSOM 的序列化（颜色写成 `rgb()` /
+/// `rgba()`，见 [`crate::shorthand::specified_value`]）。
+fn native_specified_value<'js>(
+    ctx: &Ctx<'js>,
+    _sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let name = arg_str(ctx, args, 0)?;
+    let value = arg_str(ctx, args, 1)?;
+    js_string(ctx, &crate::shorthand::specified_value(&name, &value))
 }
 
 /// `templateContent(handle)`：`<template>` 的模板内容片段句柄（独立的 `DocumentFragment`，

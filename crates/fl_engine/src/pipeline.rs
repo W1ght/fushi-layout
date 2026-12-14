@@ -1,15 +1,16 @@
 //! 库与命令行共用渲染入口。绘制时保留这一帧整形用的字体，避免按文件名重新猜测。
 use crate::dom::ParsedDocument;
 use crate::{
-    dom::DomTree,
+    dom::{DomTree, NodeId},
     fonts::FontRegistry,
     frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
     layout::{layout_scene, LayoutConfig, LayoutOutput},
-    style::{load_document_styles, AdoptedSheet, MatrixInjection},
+    style::{load_document_styles, AdoptedSheet, ComputedStyle, MatrixInjection},
     RenderOptions,
 };
 use html5ever::interface::QuirksMode;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, PartialEq)]
@@ -170,6 +171,26 @@ fn valid_line_height(value: &str) -> bool {
         && n.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.)
 }
 
+/// 层叠完成、尚未排版的文档：注入矩阵样式后的 DOM、各节点计算样式与样式表加载的字体。
+struct Styled {
+    dom: DomTree,
+    styles: BTreeMap<NodeId, ComputedStyle>,
+    fonts: FontRegistry,
+}
+
+/// 脚本同步布局（`script_layout.rs`）的入口：按默认矩阵轴排版，并交回排版所用的 DOM 与
+/// 计算样式，供 `getComputedStyle` 等查询直接取用，不必再单独层叠一遍。
+pub(crate) fn layout_for_script(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
+    let axes = Axes::default();
+    let styled = cascade(document, base_dir, opts, &axes)?;
+    let (output, _scene) = layout_styled(&styled, opts, &axes, RasterMode::Portable)?;
+    Ok((output, styled.dom, styled.styles))
+}
+
 fn layout(
     document: ParsedDocument,
     base_dir: &Path,
@@ -177,6 +198,18 @@ fn layout(
     axes: &Axes<'_>,
     raster: RasterMode,
 ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+    let styled = cascade(document, base_dir, opts, axes)?;
+    let (output, scene) = layout_styled(&styled, opts, axes, raster)?;
+    Ok((output, styled.fonts, scene))
+}
+
+/// 校验矩阵参数、按注入方式准备 DOM 与采纳样式表，再加载样式表并层叠。
+fn cascade(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+) -> Result<Styled, String> {
     if !valid_line_height(&opts.line_height)
         || axes.short_mode().is_none()
         || !matches!(axes.theme, "light" | "dark" | "sepia")
@@ -213,6 +246,19 @@ fn layout(
     style_engine.quirks = mode == QuirksMode::Quirks;
     let styles =
         style_engine.compute_tree_with_viewport(&dom, opts.viewport_width, opts.viewport_height);
+    Ok(Styled {
+        dom,
+        styles,
+        fonts: font_registry,
+    })
+}
+
+fn layout_styled(
+    styled: &Styled,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    raster: RasterMode,
+) -> Result<(LayoutOutput, Scene), String> {
     let hyphenation = match &opts.hyphen_data_dir {
         Some(dir) => HyphenationRegistry::from_dir(dir)?,
         None => HyphenationRegistry::empty(),
@@ -224,6 +270,12 @@ fn layout(
         viewport_height: opts.viewport_height,
         device_pixel_ratio: opts.device_pixel_ratio,
     };
-    let (output, scene) = layout_scene(&dom, &styles, &font_registry, &hyphenation, &cfg, raster)?;
-    Ok((output, font_registry, scene))
+    layout_scene(
+        &styled.dom,
+        &styled.styles,
+        &styled.fonts,
+        &hyphenation,
+        &cfg,
+        raster,
+    )
 }

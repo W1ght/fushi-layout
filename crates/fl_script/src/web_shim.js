@@ -1320,6 +1320,7 @@ function installWebApis(api) {
         important = true;
       }
       if (name === '' || value === '') continue;
+      value = native.specifiedValue(name, value);
       const prev = mapGet(decls, name);
       if (prev !== undefined && prev.important && !important) continue;
       if (prev !== undefined) mapDelete(decls, name);
@@ -1370,7 +1371,9 @@ function installWebApis(api) {
         mapDelete(decls, key);
       } else {
         // 已有的属性原位更新（Chromium 的 MutableCSSPropertyValueSet 保持原有顺序）。
-        mapSet(decls, key, { __proto__: null, value: v, important: prio === 'important' });
+        // 值按声明块的序列化保存（颜色写成 rgb() / rgba()，见 shorthand.rs 的 specified_value）。
+        const value = native.specifiedValue(key, v);
+        mapSet(decls, key, { __proto__: null, value, important: prio === 'important' });
       }
       write(decls);
     }

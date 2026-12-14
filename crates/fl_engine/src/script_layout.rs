@@ -3,12 +3,12 @@
 //!
 //! 每次布局：按渲染同一套矩阵参数（视口、字号、注入方式）排一遍版，取 `fl-tree/1` 转储里的
 //! border box、引擎的脚本几何补充（行内盒逐行片段、夹取后的滚动偏移，[`ScriptGeometry`]）；
-//! 再按同一份 DOM 做一次层叠，取边框宽度与 `getComputedStyle` 的已解析长属性（简写由
-//! `fl_script::shorthand` 从长属性拼出）。结果按元素路径（`fl_tree::BoxNode::path` 口径）交给
-//! `fl_script`，与脚本 DOM 的节点一一对应。
+//! 边框宽度与 `getComputedStyle` 的已解析长属性直接取排版时那次层叠的计算样式（简写由
+//! `fl_script::shorthand` 从长属性拼出），不另外层叠。结果按元素路径（`fl_tree::BoxNode::path`
+//! 口径）交给 `fl_script`，与脚本 DOM 的节点一一对应。
 //!
-//! 层叠用的 DOM 与排版用的 DOM 由同一份文档做同样的注入得到，节点编号一致，所以
-//! [`ScriptGeometry`] 的键（源 DOM 节点）可以直接按元素路径查到。
+//! 计算样式与 [`ScriptGeometry`] 都以排版所用、已做矩阵注入的同一棵 DOM 为准，所以几何的键
+//! （源 DOM 节点）可以直接按元素路径查到。
 //!
 //! 只依赖输入 HTML 与构造时给定的参数：同一份文档在各平台得到逐字节相同的结果。
 
@@ -18,17 +18,14 @@ use std::sync::{Arc, Mutex};
 
 use fl_script::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot};
 use fl_tree::BoxNode;
-use html5ever::interface::QuirksMode;
 
-use crate::dom::{DomTree, NodeId, NodeKind, ParsedDocument};
+use crate::dom::{DomTree, NodeId, NodeKind};
 use crate::export::ScriptGeometry;
-use crate::fonts::FontRegistry;
-use crate::pipeline::{render_parsed_dom, Axes};
+use crate::pipeline::layout_for_script;
 use crate::style::{
-    load_document_styles, AdoptedSheet, BoxSizing, ComputedStyle, Direction, Display,
-    FlexDirection, Hyphens, LengthOrAuto, LengthPercentage, LineBreak, LineHeight,
-    ListStylePosition, ListStyleType, MatrixInjection, MaxSize, MinSize, Overflow, OverflowWrap,
-    Position, TextAlign, TextTransform, WhiteSpace, WordBreak, WritingMode,
+    BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens, LengthOrAuto,
+    LengthPercentage, LineBreak, LineHeight, ListStylePosition, ListStyleType, MaxSize, MinSize,
+    Overflow, OverflowWrap, Position, TextAlign, TextTransform, WhiteSpace, WordBreak, WritingMode,
 };
 use crate::RenderOptions;
 
@@ -58,9 +55,7 @@ impl EngineLayout {
 
     fn compute(&self, html: &str) -> Result<LayoutSnapshot, String> {
         let document = DomTree::parse_document(html);
-        let (styled_dom, styles) = cascade(&document, &self.base_dir, &self.opts)?;
-        let (output, _fonts) =
-            render_parsed_dom(document, &self.base_dir, &self.opts, &Axes::default())?;
+        let (output, styled_dom, styles) = layout_for_script(document, &self.base_dir, &self.opts)?;
         let paths = element_paths(&styled_dom);
         let mut elements = HashMap::new();
         collect(
@@ -99,30 +94,6 @@ impl LayoutProvider for EngineLayout {
         }
         Ok(snapshot)
     }
-}
-
-/// 与 `pipeline::layout` 相同的层叠准备（注入方式、采纳样式表、怪异模式），只算样式不排版。
-fn cascade(
-    document: &ParsedDocument,
-    base_dir: &std::path::Path,
-    opts: &RenderOptions,
-) -> Result<(DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
-    let mut dom = document.dom.clone();
-    let injection = opts.matrix_injection;
-    if let Some(css) = injection.head_style_element(opts.font_size_px, &opts.line_height) {
-        dom.prepend_style_to_head(&css)
-            .ok_or_else(|| "文档没有 <head>，无法按 style-element 方式注入矩阵样式".to_owned())?;
-    }
-    let axes = Axes::default();
-    let adopted = (injection == MatrixInjection::Layer).then(|| AdoptedSheet {
-        css: axes.css(opts.font_size_px, &opts.line_height),
-        predeclared_layer: Some(MatrixInjection::LAYER_NAME),
-    });
-    let mut fonts = FontRegistry::new();
-    let mut engine = load_document_styles(&dom, base_dir, adopted.as_ref(), &mut fonts)?;
-    engine.quirks = document.mode == QuirksMode::Quirks;
-    let styles = engine.compute_tree_with_viewport(&dom, opts.viewport_width, opts.viewport_height);
-    Ok((dom, styles))
 }
 
 /// 元素路径 → 节点（从 `<html>` 起，每层取「在父元素的元素子节点里的下标」）。

@@ -1368,11 +1368,103 @@ fn color(s: &str) -> String {
     } else {
         named_color(&lower)
     };
-    match rgba {
-        Some([r, g, b, 255]) => format!("rgb({r}, {g}, {b})"),
-        Some([r, g, b, a]) => format!("rgba({r}, {g}, {b}, {})", alpha(a)),
-        None => t.to_owned(),
+    rgba.map_or_else(|| t.to_owned(), serialize_rgba)
+}
+
+/// Blink `Color::SerializeAsCSSColor` 的传统 sRGB 形式：不透明写 `rgb(r, g, b)`，
+/// 带透明度写 `rgba(r, g, b, a)`（alpha 见 [`alpha`]）。
+fn serialize_rgba([r, g, b, a]: [u8; 4]) -> String {
+    if a == 255 {
+        format!("rgb({r}, {g}, {b})")
+    } else {
+        format!("rgba({r}, {g}, {b}, {})", alpha(a))
     }
+}
+
+/// 行内样式声明块（`el.style`、`style` 属性经 CSSOM 改写后）里单个声明值的序列化。
+///
+/// 对齐 Blink：解析后颜色值以 `CSSColor` 保存，序列化时一律走 [`serialize_rgba`]——
+/// `#rgb` / `#rrggbb` / `#rgba` / `#rrggbbaa` 与 `rgb()` / `rgba()` 函数都写成 `rgb()`（不透明）或
+/// `rgba()`（带透明度）；颜色名、`currentcolor`、`transparent` 等关键字以 `CSSIdentifierValue`
+/// 保存，按原样写回。识别不了的值也原样保留。
+pub fn specified_value(name: &str, value: &str) -> String {
+    if name == "color" || name.ends_with("-color") {
+        let lower = value.trim().to_ascii_lowercase();
+        let rgba = match lower.strip_prefix('#') {
+            Some(hex) => parse_hex(hex),
+            None => parse_rgb_function(&lower),
+        };
+        if let Some(rgba) = rgba {
+            return serialize_rgba(rgba);
+        }
+    }
+    value.to_owned()
+}
+
+/// 解析 `rgb()` / `rgba()`（CSS Color 4 §5.1）：逗号分隔的传统语法要求三个通道同为数字或同为
+/// 百分比；空格分隔的现代语法允许混用，alpha 在 `/` 之后。通道夹到 0～255 后四舍五入，
+/// alpha 夹到 0～1 后量化到 8 位（Blink 的 `Color` 按 8 位通道序列化）。
+/// 含 `none`、`calc()` 等暂不支持的写法返回 `None`（调用方原样保留）。
+fn parse_rgb_function(s: &str) -> Option<[u8; 4]> {
+    let inner = s
+        .strip_prefix("rgba(")
+        .or_else(|| s.strip_prefix("rgb("))?
+        .strip_suffix(')')?;
+    let (channels, alpha_part): (Vec<&str>, Option<&str>) = if inner.contains(',') {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        match parts.as_slice() {
+            [r, g, b] => (vec![*r, *g, *b], None),
+            [r, g, b, a] => (vec![*r, *g, *b], Some(*a)),
+            _ => return None,
+        }
+    } else {
+        let (rgb, a) = match inner.split_once('/') {
+            Some((rgb, a)) => (rgb, Some(a.trim())),
+            None => (inner, None),
+        };
+        (rgb.split_ascii_whitespace().collect(), a)
+    };
+    if channels.len() != 3 {
+        return None;
+    }
+    if inner.contains(',') {
+        let percents = channels.iter().filter(|c| c.ends_with('%')).count();
+        if percents != 0 && percents != 3 {
+            return None;
+        }
+    }
+    let channel = |c: &str| -> Option<u8> {
+        let v = match c.strip_suffix('%') {
+            Some(p) => css_number(p)? / 100.0 * 255.0,
+            None => css_number(c)?,
+        };
+        Some(v.clamp(0.0, 255.0).round() as u8)
+    };
+    let a = match alpha_part {
+        None => 255,
+        Some(a) => {
+            let v = match a.strip_suffix('%') {
+                Some(p) => css_number(p)? / 100.0,
+                None => css_number(a)?,
+            };
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        }
+    };
+    Some([
+        channel(channels[0])?,
+        channel(channels[1])?,
+        channel(channels[2])?,
+        a,
+    ])
+}
+
+/// CSS `<number>`：可带符号、小数与指数，不接受 `inf` / `nan` 等非 CSS 写法。
+fn css_number(s: &str) -> Option<f64> {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// alpha 取能经 8 位往返的最短两位小数，否则三位（Blink 的颜色序列化）。
@@ -1433,6 +1525,30 @@ fn named_color(name: &str) -> Option<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specified_colors_serialize_like_blink_cssom() {
+        let v = |name: &str, value: &str| specified_value(name, value);
+        assert_eq!(v("background-color", "#eef"), "rgb(238, 238, 255)");
+        assert_eq!(v("color", "#1D4E89"), "rgb(29, 78, 137)");
+        assert_eq!(v("border-top-color", "#00000080"), "rgba(0, 0, 0, 0.5)");
+        assert_eq!(v("color", "#f008"), "rgba(255, 0, 0, 0.533)");
+        assert_eq!(v("color", "rgb(1,2,3)"), "rgb(1, 2, 3)");
+        assert_eq!(v("color", "rgba(1, 2, 3, 1)"), "rgb(1, 2, 3)");
+        assert_eq!(v("color", "rgba(1, 2, 3, 0.25)"), "rgba(1, 2, 3, 0.25)");
+        assert_eq!(
+            v("color", "rgb(300 -4 12.6 / 50%)"),
+            "rgba(255, 0, 13, 0.5)"
+        );
+        assert_eq!(v("color", "rgb(100%, 50%, 0%)"), "rgb(255, 128, 0)");
+        // 关键字与识别不了的值原样保留；非颜色属性不动。
+        assert_eq!(v("color", "red"), "red");
+        assert_eq!(v("color", "currentcolor"), "currentcolor");
+        assert_eq!(v("background-color", "transparent"), "transparent");
+        assert_eq!(v("color", "rgb(1, 2%, 3)"), "rgb(1, 2%, 3)");
+        assert_eq!(v("color", "rgb(none 2 3)"), "rgb(none 2 3)");
+        assert_eq!(v("width", "#eef"), "#eef");
+    }
 
     fn cascade(decls: &[(&str, &str)]) -> BTreeMap<String, String> {
         let mut m = BTreeMap::new();

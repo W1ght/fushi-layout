@@ -1,10 +1,11 @@
 //! 锁定字体加载器、度量计算（对齐 Blink `line-height: normal`）与字体回退栈。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use rustybuzz::ttf_parser;
 use rustybuzz::{Direction as HbDirection, Face, Language, UnicodeBuffer};
@@ -48,9 +49,70 @@ pub struct LoadedFont {
     pub family: String,
     pub data: Arc<Vec<u8>>,
     pub face_index: u32,
-    han_kerning_cache: Arc<Mutex<BTreeMap<(bool, String), HanKerningFontData>>>,
+    /// 只依赖字体字节的派生数据，与同一份字体数据的所有注册共享（见 [`FaceCaches`]）。
+    caches: Arc<FaceCaches>,
+}
+
+/// 整形缓存的容量上限：超过即整表清空（同 Blink `ShapeCache::kMaxSize` 的处理）。
+const SHAPE_CACHE_MAX_ENTRIES: usize = 10_000;
+
+/// 只依赖字体文件字节的派生数据。
+///
+/// 对齐 Blink：`FontCache` 按平台字体数据共享 `SimpleFontData`，字形覆盖、字体特征探测与
+/// `ShapeCache`（按字体挂载的整形结果缓存）都随字体对象跨文档复用，不在每次排版时重建。
+/// 这些结果都是字体字节与输入的纯函数，共享不改变任何排版结果。
+#[derive(Debug, Default)]
+struct FaceCaches {
+    han_kerning: Mutex<BTreeMap<(bool, String), HanKerningFontData>>,
     /// 见 [`LoadedFont::advance_probe_face`]：`None` 表示字体没有 GPOS 连笔附着。
-    advance_probe: Arc<OnceLock<Option<Vec<u8>>>>,
+    advance_probe: OnceLock<Option<Vec<u8>>>,
+    /// cmap 是否含某字符。
+    glyphs: Mutex<HashMap<char, bool>>,
+    /// 预组字符能否由同一字体的基字与附加符号整形得到（见 [`can_shape_decomposition`]）。
+    decompositions: Mutex<BTreeMap<char, bool>>,
+    /// 整形结果（`ShapedRun::font_family` 取用时按注册名改写）。
+    shapes: Mutex<HashMap<crate::text::ShapeKey, crate::text::ShapedRun>>,
+}
+
+/// 进程内已读入的字体文件：同一路径、同一长度与修改时间只读取、解码一次。
+///
+/// 对齐 Blink `FontCache`：同一字体文件在各文档、各次排版之间共享一份解码后的数据和
+/// [`FaceCaches`]。脚本同步布局每次读几何都要按新文档完整排一遍，若每次都重新读入
+/// 数十 MB 的锁定字体并丢掉整形缓存，单次排版的大半时间都耗在重复工作上。
+type FileKey = (PathBuf, u64, Option<SystemTime>);
+
+/// 一个字体文件解码后的数据与其派生缓存。
+type SharedFile = (Arc<Vec<u8>>, Arc<FaceCaches>);
+
+fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
+    static FILES: OnceLock<Mutex<HashMap<FileKey, SharedFile>>> = OnceLock::new();
+    let meta = fs::metadata(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+    let key: FileKey = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    let files = FILES.get_or_init(Mutex::default);
+    if let Some(hit) = files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(hit.clone());
+    }
+    let bytes = fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+    let bytes =
+        decode_checked(bytes).map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))?;
+    let entry = (Arc::new(bytes), Arc::new(FaceCaches::default()));
+    let mut files = files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 同一文件的旧版本（长度或修改时间已变）不再可能命中，移除以免常驻。
+    files.retain(|(p, _, _), _| p != path);
+    Ok(files.entry(key).or_insert(entry).clone())
+}
+
+/// 解开 WOFF 容器并确认是可整形的 TrueType / OpenType 数据。
+fn decode_checked(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let bytes = crate::woff::decode_font_container(bytes)?;
+    Face::from_slice(&bytes, 0).ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+    Ok(bytes)
 }
 
 /// 从字体表按指定字号算出的垂直度量（CSS px）。
@@ -101,23 +163,24 @@ pub struct FontRegistry {
 #[derive(Debug, Clone)]
 struct RegisteredFace {
     font: LoadedFont,
-    decompositions: Arc<Mutex<BTreeMap<char, bool>>>,
     /// 空表示未声明范围，即 U+0-10FFFF。
     ranges: Vec<(u32, u32)>,
 }
 
 impl RegisteredFace {
     fn supports(&self, ch: char) -> bool {
-        let Ok(face) = ttf_parser::Face::parse(&self.font.data, self.font.face_index) else {
-            return false;
-        };
-        if face.glyph_index(ch).is_some() {
+        if self.font.has_glyph(ch) {
             return true;
         }
         if icu_properties::sets::nfd_inert().contains(ch) {
             return false;
         }
+        let Ok(face) = ttf_parser::Face::parse(&self.font.data, self.font.face_index) else {
+            return false;
+        };
         let mut cache = self
+            .font
+            .caches
             .decompositions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -155,10 +218,9 @@ impl FontRegistry {
         path: &Path,
         ranges: &[(u32, u32)],
     ) -> Result<(), String> {
-        let bytes =
-            fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
-        self.load_bytes_with_ranges(family, bytes, ranges)
-            .map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))
+        let (data, caches) = shared_font_file(path)?;
+        self.register(family, data, caches, ranges);
+        Ok(())
     }
 
     /// 从原始字节注册一个 @font-face 字体（供本地文件与 data: URL 共用）。
@@ -172,9 +234,18 @@ impl FontRegistry {
         bytes: Vec<u8>,
         ranges: &[(u32, u32)],
     ) -> Result<(), String> {
-        let bytes = crate::woff::decode_font_container(bytes)?;
-        Face::from_slice(&bytes, 0)
-            .ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+        let bytes = decode_checked(bytes)?;
+        self.register(family, Arc::new(bytes), Arc::default(), ranges);
+        Ok(())
+    }
+
+    fn register(
+        &mut self,
+        family: &str,
+        data: Arc<Vec<u8>>,
+        caches: Arc<FaceCaches>,
+        ranges: &[(u32, u32)],
+    ) {
         let faces = self.faces.entry(normalize_family(family)).or_default();
         // 字形 ID 只在对应字体内有意义。多分片时为每个分片保留独立的帧内键，
         // 使整形、度量和显示列表回查到同一个文件。CSS 输入的 NUL 不是合法族名字符。
@@ -189,15 +260,12 @@ impl FontRegistry {
         faces.push(RegisteredFace {
             font: LoadedFont {
                 family: name,
-                data: Arc::new(bytes),
+                data,
                 face_index: 0,
-                han_kerning_cache: Arc::new(Mutex::default()),
-                advance_probe: Arc::default(),
+                caches,
             },
             ranges: ranges.to_vec(),
-            decompositions: Default::default(),
         });
-        Ok(())
     }
 
     /// 按字体族或分片键查找已加载字体。
@@ -319,6 +387,7 @@ impl LoadedFont {
     /// 再整形一次，前进量没有随之加 1 的字形就是被改写的字形。
     pub fn advance_probe_face(&self, weight: u16) -> Option<Face<'_>> {
         let data = self
+            .caches
             .advance_probe
             .get_or_init(|| advance_probe_data(&self.data, self.face_index))
             .as_ref()?;
@@ -405,8 +474,43 @@ impl LoadedFont {
 
     /// 字体 cmap 是否含字符 `ch`。
     pub fn has_glyph(&self, ch: char) -> bool {
-        ttf_parser::Face::parse(&self.data, self.face_index)
-            .is_ok_and(|face| face.glyph_index(ch).is_some())
+        let mut glyphs = self
+            .caches
+            .glyphs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *glyphs.entry(ch).or_insert_with(|| {
+            ttf_parser::Face::parse(&self.data, self.face_index)
+                .is_ok_and(|face| face.glyph_index(ch).is_some())
+        })
+    }
+
+    /// 取缓存的整形结果（字体族名改写为本次注册的名字）。
+    pub(crate) fn cached_shape(
+        &self,
+        key: &crate::text::ShapeKey,
+    ) -> Option<crate::text::ShapedRun> {
+        let shapes = self
+            .caches
+            .shapes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut run = shapes.get(key)?.clone();
+        run.font_family.clone_from(&self.family);
+        Some(run)
+    }
+
+    /// 记下整形结果；条目数到上限时先整表清空。
+    pub(crate) fn store_shape(&self, key: crate::text::ShapeKey, run: &crate::text::ShapedRun) {
+        let mut shapes = self
+            .caches
+            .shapes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shapes.len() >= SHAPE_CACHE_MAX_ENTRIES {
+            shapes.clear();
+        }
+        shapes.insert(key, run.clone());
     }
 
     /// 字符 `ch` 的 cmap 字形是否为彩色字形：`COLR` 图层或绘制图、`SVG ` 文档、
@@ -432,7 +536,8 @@ impl LoadedFont {
     ) -> HanKerningFontData {
         let key = (vertical, lang.unwrap_or("").to_ascii_lowercase());
         if let Some(&cached) = self
-            .han_kerning_cache
+            .caches
+            .han_kerning
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
@@ -440,7 +545,8 @@ impl LoadedFont {
             return cached;
         }
         let computed = compute_han_kerning_font_data(&self.data, self.face_index, vertical, lang);
-        self.han_kerning_cache
+        self.caches
+            .han_kerning
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, computed);
