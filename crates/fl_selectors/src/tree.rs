@@ -896,8 +896,20 @@ pub fn compound_basics_match<T: Tree>(
     let Some(local) = t.local_name(id) else {
         return false;
     };
-    let html = t.is_html_element(id);
-    if !c.tag_matches(local, html) {
+    // 命名空间判定要沿祖先走，只在大小写会影响结果时才求（惰性缓存）。
+    let mut html_cache: Option<bool> = None;
+    let mut html = || *html_cache.get_or_insert_with(|| t.is_html_element(id));
+    if let (Some(lower), Some(raw)) = (&c.tag, &c.raw_tag) {
+        let ok = if lower == raw {
+            // 书写全小写：外来元素的本地名若含大写（`foreignObject`）只能按原样比。
+            local == lower
+        } else {
+            c.tag_matches(local, html())
+        };
+        if !ok {
+            return false;
+        }
+    } else if c.no_namespace {
         return false;
     }
     if !c.ids.is_empty() {
@@ -934,9 +946,12 @@ pub fn compound_basics_match<T: Tree>(
             return false;
         }
     }
-    c.attrs
-        .iter()
-        .all(|a| a.matches(t.attr(id, a.lookup_name(html)), html))
+    c.attrs.iter().all(|a| {
+        let needs_ns = a.name != a.raw_name
+            || (a.case == crate::ast::AttrCase::Default && legacy_case_insensitive_attr(&a.name));
+        let h = if needs_ns { html() } else { true };
+        a.matches(t.attr(id, a.lookup_name(h)), h)
+    })
 }
 
 #[cfg(test)]

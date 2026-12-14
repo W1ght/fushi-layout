@@ -11,26 +11,15 @@ pub(super) enum Pseudo {
 }
 
 impl Pseudo {
-    pub(super) fn split(selector: &str) -> (&str, Option<Self>) {
-        for (suffix, pseudo) in [
-            ("::marker", Self::Marker),
-            ("::before", Self::Before),
-            ("::after", Self::After),
-            (":before", Self::Before),
-            (":after", Self::After),
-        ] {
-            let Some(at) = selector.len().checked_sub(suffix.len()) else {
-                continue;
-            };
-            if selector
-                .get(at..)
-                .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
-            {
-                let base = &selector[..at];
-                return (if base.is_empty() { "*" } else { base }, Some(pseudo));
-            }
+    /// 共用解析器的伪元素映射到本引擎会生成样式的伪元素；其余返回 `None`。
+    pub(super) fn from_element(pe: &fl_selectors::PseudoElement) -> Option<Self> {
+        use fl_selectors::PseudoElement as E;
+        match pe {
+            E::Before => Some(Self::Before),
+            E::After => Some(Self::After),
+            E::Marker => Some(Self::Marker),
+            _ => None,
         }
-        (selector, None)
     }
 }
 

@@ -28,8 +28,8 @@ pub(crate) mod gradient;
 pub(crate) mod grid_style;
 #[path = "media.rs"]
 mod media;
-#[path = "nth.rs"]
-mod nth;
+#[path = "selector_match.rs"]
+mod selector_match;
 #[path = "position_style.rs"]
 mod position_style;
 #[path = "quirks.rs"]
@@ -61,7 +61,9 @@ mod emphasis_style;
 pub(crate) mod generated;
 #[path = "supports.rs"]
 mod supports;
+use fl_selectors::Complex;
 use generated::Pseudo;
+use selector_match::{matches_selector, parse_rule_selectors, MatchEnv};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
@@ -767,68 +769,9 @@ struct StyleRule {
     /// 级联层序号（按层名首次出现顺序递增；未分层为 [`UNLAYERED`]）。
     layer: u32,
     order: usize,
-    selector: Selector,
+    /// 共用解析器给出的复杂选择器（含伪元素与特异性）。
+    selector: Complex,
     decls: Vec<Declaration>,
-}
-
-#[derive(Debug, Clone)]
-struct Selector {
-    /// 复合选择器链（从左到右；相邻关系为后代、直接子代或兄弟）。
-    parts: Vec<(Combinator, SimpleSelector)>,
-    specificity: (u32, u32, u32),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Combinator {
-    None,
-    Descendant,
-    Child,
-    NextSibling,
-    SubsequentSibling,
-}
-
-#[derive(Debug, Clone)]
-enum AttrMatch {
-    Exists,
-    Equals(String),
-    Includes(String),
-    DashMatch(String),
-    Prefix(String),
-    Suffix(String),
-    Substring(String),
-}
-
-#[derive(Debug, Clone)]
-enum PseudoClass {
-    Link,
-    Nth(nth::Nth),
-    Focus,
-    Root,
-    FirstChild,
-    LastChild,
-    OnlyChild,
-    FirstOfType,
-    LastOfType,
-    Empty,
-    Disabled,
-    Enabled,
-    Lang(String),
-    Where(Vec<Selector>),
-    Is(Vec<Selector>),
-    Not(Vec<Selector>),
-    Has(Vec<Selector>),
-    /// 静态无交互渲染下恒为假的交互状态伪类（`:hover` / `:active` / `:focus-within` 等）。
-    Never,
-}
-
-#[derive(Debug, Clone, Default)]
-struct SimpleSelector {
-    tag: Option<String>,
-    id: Option<String>,
-    classes: Vec<String>,
-    attrs: Vec<(String, AttrMatch)>,
-    pseudos: Vec<PseudoClass>,
-    unsupported: bool,
 }
 
 /// 一次级联计算里整棵树共用的输入（文档与求值 `vw` / `vh` 用的视口尺寸）。
@@ -1020,25 +963,19 @@ impl StyleEngine {
             if decls.is_empty() {
                 continue;
             }
-            for sel_str in split_top_level(header, b',') {
-                let trimmed = sel_str.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let (base, pseudo) = Pseudo::split(trimmed);
-                let selector =
-                    if pseudo.is_some() && base.ends_with([' ', '\t', '\n', '>', '+', '~']) {
-                        format!("{base}*")
-                    } else {
-                        base.to_string()
-                    };
-                let mut sel = parse_selector(&selector);
-                if pseudo.is_some() {
-                    sel.specificity.2 += 1;
-                }
-                if sel.parts.is_empty() || sel.parts.iter().any(|(_, s)| s.unsupported) {
-                    continue;
-                }
+            // Selectors 4 §3.1：列表中任一选择器非法，整条规则失效（与 Blink 一致）。
+            let Some(list) = parse_rule_selectors(header, None) else {
+                continue;
+            };
+            for sel in list {
+                let pseudo = match &sel.pseudo_element {
+                    None => None,
+                    Some(pe) => match Pseudo::from_element(pe) {
+                        Some(p) => Some(p),
+                        // 合法但本引擎不生成盒的伪元素：规则保留语义上的合法性，但无处可用。
+                        None => continue,
+                    },
+                };
                 let order = self.next_order;
                 self.next_order += 1;
                 self.rules.push(StyleRule {
@@ -1146,6 +1083,10 @@ impl StyleEngine {
         // CSS Cascade 5 §6：每条声明独立按 (priority_band, layer_rank, specificity, order, decl_idx) 排序。
         // priority_band：0=UA普通, 1=作者普通, 2=行内普通, 3=作者!important, 4=行内!important, 5=UA!important。
         type DeclKey = (u8, u32, (u32, u32, u32), usize, usize);
+        let env = MatchEnv {
+            scope: None,
+            quirks: self.quirks,
+        };
         let mut decl_stream: Vec<(DeclKey, &str, &str)> = Vec::new();
         for rule in &self.rules {
             if rule.pseudo == pseudo
@@ -1153,8 +1094,9 @@ impl StyleEngine {
                     .media
                     .iter()
                     .all(|q| media::matches(q, viewport_w, viewport_h))
-                && matches_selector(dom, id, &rule.selector)
+                && matches_selector(dom, id, &rule.selector, &env)
             {
+                let sp = rule.selector.specificity;
                 for (di, d) in rule.decls.iter().enumerate() {
                     let (band, layer_rank) = match (rule.origin, d.important) {
                         (Origin::Ua, false) => (0u8, rule.layer),
@@ -1163,7 +1105,7 @@ impl StyleEngine {
                         (Origin::Ua, true) => (5u8, u32::MAX - rule.layer),
                     };
                     decl_stream.push((
-                        (band, layer_rank, rule.selector.specificity, rule.order, di),
+                        (band, layer_rank, (sp.0, sp.1, sp.2), rule.order, di),
                         d.key.as_str(),
                         d.value.as_str(),
                     ));
@@ -1428,7 +1370,7 @@ impl StyleEngine {
                     if self
                         .rules
                         .iter()
-                        .any(|r| r.pseudo == Some(kind) && matches_selector(dom, id, &r.selector))
+                        .any(|r| r.pseudo == Some(kind) && matches_selector(dom, id, &r.selector, &env))
                     {
                         if let Some((text, computed)) =
                             self.compute_node(tree, id, &style, cur_root_fs, out, Some(kind))
@@ -3444,616 +3386,9 @@ fn strip_important(raw: &str) -> (&str, bool) {
     (trimmed, false)
 }
 
-/// 解析复杂选择器（支持 ` `、`>`、`+`、`~` 组合器，不拆开括号 / 方括号 / 引号内部）。
-fn parse_selector(raw: &str) -> Selector {
-    let mut parts: Vec<(Combinator, SimpleSelector)> = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut i: usize = 0;
-    let mut next_comb = Combinator::None;
-
-    while i < bytes.len() {
-        let mut saw_ws = false;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            saw_ws = true;
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        match bytes[i] {
-            b'>' => {
-                next_comb = Combinator::Child;
-                i += 1;
-                continue;
-            }
-            b'+' => {
-                next_comb = Combinator::NextSibling;
-                i += 1;
-                continue;
-            }
-            b'~' => {
-                next_comb = Combinator::SubsequentSibling;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if !parts.is_empty() && next_comb == Combinator::None && saw_ws {
-            next_comb = Combinator::Descendant;
-        }
-        let start = i;
-        let mut paren_depth: usize = 0;
-        let mut bracket_depth: usize = 0;
-        let mut quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'(' => paren_depth += 1,
-                b')' => paren_depth = paren_depth.saturating_sub(1),
-                b'[' => bracket_depth += 1,
-                b']' => bracket_depth = bracket_depth.saturating_sub(1),
-                b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'+' | b'~'
-                    if paren_depth == 0 && bracket_depth == 0 =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        let token = &raw[start..i];
-        if !token.is_empty() {
-            let simple = parse_simple_selector(token);
-            let comb = if parts.is_empty() {
-                Combinator::None
-            } else if next_comb == Combinator::None {
-                Combinator::Descendant
-            } else {
-                next_comb
-            };
-            parts.push((comb, simple));
-            next_comb = Combinator::None;
-        }
-    }
-
-    let specificity = compute_selector_specificity(&parts);
-    Selector { parts, specificity }
-}
-
-fn compute_selector_specificity(parts: &[(Combinator, SimpleSelector)]) -> (u32, u32, u32) {
-    let mut id_cnt: u32 = 0;
-    let mut cls_cnt: u32 = 0;
-    let mut tag_cnt: u32 = 0;
-    for (_, s) in parts {
-        if s.id.is_some() {
-            id_cnt += 1;
-        }
-        cls_cnt += s.classes.len() as u32 + s.attrs.len() as u32;
-        if s.tag.is_some() {
-            tag_cnt += 1;
-        }
-        for p in &s.pseudos {
-            match p {
-                PseudoClass::Where(_) => {}
-                PseudoClass::Nth(nth) => {
-                    let (i, c, t) = nth
-                        .filter
-                        .iter()
-                        .map(|s| s.specificity)
-                        .max()
-                        .unwrap_or_default();
-                    id_cnt += i;
-                    cls_cnt += 1 + c;
-                    tag_cnt += t;
-                }
-                PseudoClass::Is(list) | PseudoClass::Not(list) | PseudoClass::Has(list) => {
-                    if let Some(max_sp) = list.iter().map(|sel| sel.specificity).max() {
-                        id_cnt += max_sp.0;
-                        cls_cnt += max_sp.1;
-                        tag_cnt += max_sp.2;
-                    }
-                }
-                _ => cls_cnt += 1,
-            }
-        }
-    }
-    (id_cnt, cls_cnt, tag_cnt)
-}
-
-fn parse_simple_selector(token: &str) -> SimpleSelector {
-    let mut s = SimpleSelector::default();
-    if token == "*" {
-        return s;
-    }
-    let bytes = token.as_bytes();
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'*' => {
-                i += 1;
-            }
-            b'#' => {
-                i += 1;
-                let start = i;
-                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
-                    i += 1;
-                }
-                s.id = Some(token[start..i].to_owned());
-            }
-            b'.' => {
-                i += 1;
-                let start = i;
-                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
-                    i += 1;
-                }
-                s.classes.push(token[start..i].to_owned());
-            }
-            b'[' => {
-                i += 1;
-                if let Some(rel_end) = find_top_level_byte(&token[i..], b']') {
-                    let inside = token[i..i + rel_end].trim();
-                    if let Some(parsed) = parse_attr_selector(inside) {
-                        s.attrs.push(parsed);
-                    } else {
-                        s.unsupported = true;
-                    }
-                    i += rel_end + 1;
-                } else {
-                    s.unsupported = true;
-                    break;
-                }
-            }
-            b':' => {
-                // `::` 伪元素选择器不匹配普通 DOM 元素。
-                if bytes.get(i + 1) == Some(&b':') {
-                    s.unsupported = true;
-                    break;
-                }
-                i += 1;
-                let name_start = i;
-                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(') {
-                    i += 1;
-                }
-                let name = token[name_start..i].to_ascii_lowercase();
-                if bytes.get(i) == Some(&b'(') {
-                    let open = i + 1;
-                    let Some(rel_close) = find_matching_paren(&token[open..]) else {
-                        s.unsupported = true;
-                        break;
-                    };
-                    let inner = &token[open..open + rel_close];
-                    i = open + rel_close + 1;
-                    match name.as_str() {
-                        "where" => {
-                            let alts = parse_selector_list_forgiving(inner);
-                            s.pseudos.push(PseudoClass::Where(alts));
-                        }
-                        "is" => {
-                            let alts = parse_selector_list_forgiving(inner);
-                            s.pseudos.push(PseudoClass::Is(alts));
-                        }
-                        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
-                            if let Some(expr) = nth::Nth::parse(&name, inner) {
-                                s.pseudos.push(PseudoClass::Nth(expr));
-                            } else {
-                                s.unsupported = true;
-                            }
-                        }
-                        "not" | "has" => {
-                            let mut alts: Vec<Selector> = Vec::new();
-                            let mut bad = false;
-                            for part in split_top_level(inner, b',') {
-                                let t = part.trim();
-                                if t.is_empty() {
-                                    bad = true;
-                                    break;
-                                }
-                                let mut sel = parse_selector(t);
-                                if name == "has" {
-                                    if t.ends_with(['>', '+', '~']) || contains_has(&sel) {
-                                        bad = true;
-                                        break;
-                                    }
-                                    // 首个组合器表示当前元素到第一个候选节点的关系。
-                                    if let Some((relation, _)) = sel.parts.first_mut() {
-                                        *relation = match t.as_bytes()[0] {
-                                            b'>' => Combinator::Child,
-                                            b'+' => Combinator::NextSibling,
-                                            b'~' => Combinator::SubsequentSibling,
-                                            _ => Combinator::Descendant,
-                                        };
-                                    }
-                                }
-                                if sel.parts.is_empty()
-                                    || sel.parts.iter().any(|(_, sp)| sp.unsupported)
-                                {
-                                    bad = true;
-                                    break;
-                                }
-                                alts.push(sel);
-                            }
-                            if bad || alts.is_empty() {
-                                s.unsupported = true;
-                            } else {
-                                s.pseudos.push(if name == "has" {
-                                    PseudoClass::Has(alts)
-                                } else {
-                                    PseudoClass::Not(alts)
-                                });
-                            }
-                        }
-                        "lang" => {
-                            let tag = unquote(inner).to_ascii_lowercase();
-                            if tag.is_empty() {
-                                s.unsupported = true;
-                            } else {
-                                s.pseudos.push(PseudoClass::Lang(tag));
-                            }
-                        }
-                        _ => s.unsupported = true,
-                    }
-                } else {
-                    match name.as_str() {
-                        "link" | "any-link" | "-webkit-any-link" => {
-                            s.pseudos.push(PseudoClass::Link)
-                        }
-                        "root" => s.pseudos.push(PseudoClass::Root),
-                        "first-child" => s.pseudos.push(PseudoClass::FirstChild),
-                        "last-child" => s.pseudos.push(PseudoClass::LastChild),
-                        "only-child" => s.pseudos.push(PseudoClass::OnlyChild),
-                        "first-of-type" => s.pseudos.push(PseudoClass::FirstOfType),
-                        "last-of-type" => s.pseudos.push(PseudoClass::LastOfType),
-                        "empty" => s.pseudos.push(PseudoClass::Empty),
-                        "disabled" => s.pseudos.push(PseudoClass::Disabled),
-                        "enabled" => s.pseudos.push(PseudoClass::Enabled),
-                        "focus" | "focus-visible" => s.pseudos.push(PseudoClass::Focus),
-                        "hover" | "active" | "focus-within" | "visited" | "target" => {
-                            s.pseudos.push(PseudoClass::Never)
-                        }
-                        _ => s.unsupported = true,
-                    }
-                }
-            }
-            _ => {
-                let start = i;
-                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
-                    i += 1;
-                }
-                s.tag = Some(token[start..i].to_ascii_lowercase());
-            }
-        }
-    }
-    s
-}
-
-/// Selectors 4 §4.1 容错选择器列表（`:is()` / `:where()` 忽略列表中的无效项而非整条失效）。
-fn parse_selector_list_forgiving(inner: &str) -> Vec<Selector> {
-    let mut out: Vec<Selector> = Vec::new();
-    for part in split_top_level(inner, b',') {
-        let t = part.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let sel = parse_selector(t);
-        if !sel.parts.is_empty() && sel.parts.iter().all(|(_, sp)| !sp.unsupported) {
-            out.push(sel);
-        }
-    }
-    out
-}
-
-fn parse_attr_selector(inside: &str) -> Option<(String, AttrMatch)> {
-    let eq_pos = inside.find('=');
-    let Some(eq) = eq_pos else {
-        let k = inside.trim().to_ascii_lowercase();
-        return if k.is_empty() {
-            None
-        } else {
-            Some((k, AttrMatch::Exists))
-        };
-    };
-    let (key_part, op) = if eq > 0 {
-        match inside.as_bytes()[eq - 1] {
-            b'~' => (&inside[..eq - 1], '~'),
-            b'|' => (&inside[..eq - 1], '|'),
-            b'^' => (&inside[..eq - 1], '^'),
-            b'$' => (&inside[..eq - 1], '$'),
-            b'*' => (&inside[..eq - 1], '*'),
-            _ => (&inside[..eq], '='),
-        }
-    } else {
-        return None;
-    };
-    let key = key_part.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return None;
-    }
-    let val = unquote(&inside[eq + 1..]).to_owned();
-    let m = match op {
-        '~' => AttrMatch::Includes(val),
-        '|' => AttrMatch::DashMatch(val),
-        '^' => AttrMatch::Prefix(val),
-        '$' => AttrMatch::Suffix(val),
-        '*' => AttrMatch::Substring(val),
-        _ => AttrMatch::Equals(val),
-    };
-    Some((key, m))
-}
-
-// Selectors 4 禁止嵌套 :has()，包括经 :not() 等函数间接嵌套。
-fn contains_has(sel: &Selector) -> bool {
-    sel.parts.iter().any(|(_, simple)| {
-        simple.pseudos.iter().any(|pseudo| match pseudo {
-            PseudoClass::Nth(nth) => nth.filter.iter().any(contains_has),
-            PseudoClass::Has(_) => true,
-            PseudoClass::Not(alts) | PseudoClass::Is(alts) | PseudoClass::Where(alts) => {
-                alts.iter().any(contains_has)
-            }
-            _ => false,
-        })
-    })
-}
-
-/// 相对选择器以锚元素为起点向前匹配，不允许从锚点以外的祖先开始匹配。
-/// 每一步只访问一次候选元素，避免深层后代组合重复枚举相同子树。
-fn matches_relative(dom: &DomTree, anchor: NodeId, sel: &Selector) -> bool {
-    let mut sources = vec![anchor];
-    for (i, (relation, simple)) in sel.parts.iter().enumerate() {
-        let mut pending = Vec::new();
-        for source in sources.drain(..) {
-            match relation {
-                Combinator::Child | Combinator::Descendant => {
-                    pending.extend_from_slice(&dom.node(source).children)
-                }
-                Combinator::NextSibling => pending.extend(next_element_sibling(dom, source)),
-                Combinator::SubsequentSibling => {
-                    if let Some(parent) = dom.node(source).parent {
-                        let siblings = &dom.node(parent).children;
-                        if let Some(index) = siblings.iter().position(|&sib| sib == source) {
-                            pending.extend_from_slice(&siblings[index + 1..]);
-                        }
-                    }
-                }
-                Combinator::None => return false,
-            }
-        }
-        let mut visited = std::collections::BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if dom.tag_name(id).is_none() || !visited.insert(id) {
-                continue;
-            }
-            if matches_simple(dom, id, simple) {
-                if i + 1 == sel.parts.len() {
-                    return true;
-                }
-                sources.push(id);
-            }
-            if *relation == Combinator::Descendant {
-                pending.extend_from_slice(&dom.node(id).children);
-            }
-        }
-        if sources.is_empty() {
-            return false;
-        }
-    }
-    false
-}
-
 fn is_hyperlink(dom: &DomTree, id: NodeId) -> bool {
     // 离线布局没有浏览历史；仅判断 HTML 元素和属性，不请求链接目标。
-    matches!(dom.tag_name(id), Some("a" | "area" | "link")) && dom.attr(id, "href").is_some()
-}
-
-fn matches_selector(dom: &DomTree, id: NodeId, sel: &Selector) -> bool {
-    let Some((_, last)) = sel.parts.last() else {
-        return false;
-    };
-    if !matches_simple(dom, id, last) {
-        return false;
-    }
-    matches_chain(dom, id, &sel.parts, sel.parts.len() - 1)
-}
-
-fn matches_chain(
-    dom: &DomTree,
-    cur_id: NodeId,
-    parts: &[(Combinator, SimpleSelector)],
-    idx: usize,
-) -> bool {
-    if idx == 0 {
-        return true;
-    }
-    let comb = parts[idx].0;
-    let prev_simple = &parts[idx - 1].1;
-    match comb {
-        Combinator::Child => {
-            let Some(p) = dom.node(cur_id).parent else {
-                return false;
-            };
-            matches_simple(dom, p, prev_simple) && matches_chain(dom, p, parts, idx - 1)
-        }
-        Combinator::Descendant => {
-            let mut ancestor = dom.node(cur_id).parent;
-            while let Some(a) = ancestor {
-                if matches_simple(dom, a, prev_simple) && matches_chain(dom, a, parts, idx - 1) {
-                    return true;
-                }
-                ancestor = dom.node(a).parent;
-            }
-            false
-        }
-        Combinator::NextSibling => {
-            let Some(prev) = prev_element_sibling(dom, cur_id) else {
-                return false;
-            };
-            matches_simple(dom, prev, prev_simple) && matches_chain(dom, prev, parts, idx - 1)
-        }
-        Combinator::SubsequentSibling => {
-            let mut cur = prev_element_sibling(dom, cur_id);
-            while let Some(sib) = cur {
-                if matches_simple(dom, sib, prev_simple) && matches_chain(dom, sib, parts, idx - 1)
-                {
-                    return true;
-                }
-                cur = prev_element_sibling(dom, sib);
-            }
-            false
-        }
-        Combinator::None => true,
-    }
-}
-
-fn prev_element_sibling(dom: &DomTree, id: NodeId) -> Option<NodeId> {
-    let parent = dom.node(id).parent?;
-    let siblings = &dom.node(parent).children;
-    let pos = siblings.iter().position(|&c| c == id)?;
-    siblings[..pos]
-        .iter()
-        .rev()
-        .copied()
-        .find(|&c| matches!(dom.node(c).kind, NodeKind::Element { .. }))
-}
-
-fn next_element_sibling(dom: &DomTree, id: NodeId) -> Option<NodeId> {
-    let parent = dom.node(id).parent?;
-    let siblings = &dom.node(parent).children;
-    let pos = siblings.iter().position(|&c| c == id)?;
-    siblings[pos + 1..]
-        .iter()
-        .copied()
-        .find(|&c| matches!(dom.node(c).kind, NodeKind::Element { .. }))
-}
-
-fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
-    if s.unsupported {
-        return false;
-    }
-    let NodeKind::Element { tag, attrs } = &dom.node(id).kind else {
-        return false;
-    };
-    if let Some(ref want_tag) = s.tag {
-        if tag != want_tag {
-            return false;
-        }
-    }
-    if let Some(ref want_id) = s.id {
-        if attrs.get("id").map(String::as_str) != Some(want_id.as_str()) {
-            return false;
-        }
-    }
-    for cls in &s.classes {
-        if !dom.has_class(id, cls) {
-            return false;
-        }
-    }
-    for (k, matcher) in &s.attrs {
-        let Some(actual) = attrs.get(k) else {
-            return false;
-        };
-        let ok = match matcher {
-            AttrMatch::Exists => true,
-            AttrMatch::Equals(v) => actual == v,
-            AttrMatch::Includes(v) => {
-                !v.is_empty() && actual.split_ascii_whitespace().any(|t| t == v)
-            }
-            AttrMatch::DashMatch(v) => {
-                actual == v
-                    || (actual.starts_with(v.as_str())
-                        && actual.as_bytes().get(v.len()) == Some(&b'-'))
-            }
-            AttrMatch::Prefix(v) => !v.is_empty() && actual.starts_with(v.as_str()),
-            AttrMatch::Suffix(v) => !v.is_empty() && actual.ends_with(v.as_str()),
-            AttrMatch::Substring(v) => !v.is_empty() && actual.contains(v.as_str()),
-        };
-        if !ok {
-            return false;
-        }
-    }
-    for pseudo in &s.pseudos {
-        let ok = match pseudo {
-            PseudoClass::Link => is_hyperlink(dom, id),
-            PseudoClass::Root => dom.document_element() == Some(id),
-            PseudoClass::Nth(expr) => expr.matches(dom, id),
-            PseudoClass::FirstChild => prev_element_sibling(dom, id).is_none(),
-            PseudoClass::LastChild => next_element_sibling(dom, id).is_none(),
-            PseudoClass::OnlyChild => {
-                prev_element_sibling(dom, id).is_none() && next_element_sibling(dom, id).is_none()
-            }
-            PseudoClass::FirstOfType => {
-                let mut prev = prev_element_sibling(dom, id);
-                let mut has_same = false;
-                while let Some(sib) = prev {
-                    if dom.tag_name(sib) == Some(tag.as_str()) {
-                        has_same = true;
-                        break;
-                    }
-                    prev = prev_element_sibling(dom, sib);
-                }
-                !has_same
-            }
-            PseudoClass::LastOfType => {
-                let mut next = next_element_sibling(dom, id);
-                let mut has_same = false;
-                while let Some(sib) = next {
-                    if dom.tag_name(sib) == Some(tag.as_str()) {
-                        has_same = true;
-                        break;
-                    }
-                    next = next_element_sibling(dom, sib);
-                }
-                !has_same
-            }
-            PseudoClass::Empty => dom
-                .node(id)
-                .children
-                .iter()
-                .all(|&c| match &dom.node(c).kind {
-                    NodeKind::Comment => true,
-                    NodeKind::Text(t) => t.is_empty(),
-                    _ => false,
-                }),
-            PseudoClass::Focus => button::autofocus(dom, id),
-            PseudoClass::Disabled => {
-                matches!(
-                    tag.as_str(),
-                    "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
-                ) && button::disabled(dom, id)
-            }
-            PseudoClass::Enabled => {
-                matches!(
-                    tag.as_str(),
-                    "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
-                ) && !button::disabled(dom, id)
-            }
-            PseudoClass::Lang(want) => dom.effective_lang(id).is_some_and(|actual| {
-                actual == *want
-                    || (actual.starts_with(want.as_str())
-                        && actual.as_bytes().get(want.len()) == Some(&b'-'))
-            }),
-            PseudoClass::Where(alts) | PseudoClass::Is(alts) => {
-                alts.iter().any(|alt| matches_selector(dom, id, alt))
-            }
-            PseudoClass::Not(alts) => !alts.iter().any(|alt| matches_selector(dom, id, alt)),
-            PseudoClass::Has(alts) => alts.iter().any(|sel| matches_relative(dom, id, sel)),
-            PseudoClass::Never => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
+    fl_selectors::tree::is_link(dom, id)
 }
 
 /// 将相对路径或 `file://` URL 解析为本地文件路径（去除 `?query` / `#fragment` 并解码 `%HH`）。
