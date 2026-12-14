@@ -341,6 +341,9 @@ struct LayoutContext<'a> {
     viewport_height: f64,
     /// 设备像素比。Blink 以 zoom-for-DSF 排版，少数按设备像素取整的量（如日期 / 时间编辑区宽度）需要它。
     dpr: f64,
+    /// 正在为行内块求基线（Blink `BaselineAlgorithmType::kInlineBlock`）：行内块的块流后代沿用，
+    /// 弹性 / 网格 / 表格容器为其内部恢复默认。
+    inline_block_baseline: bool,
     /// 当前最近的 `container-type: inline-size` 容器内联宽度（供 `cqw` 单位解析）。
     container_inline_width: f64,
     box_rects: BTreeMap<NodeId, Rect>,
@@ -1076,6 +1079,7 @@ impl<'a> LayoutContext<'a> {
             viewport_width: viewport[0],
             viewport_height: viewport[1],
             dpr: env.dpr,
+            inline_block_baseline: false,
             container_inline_width: viewport[0],
             box_rects: BTreeMap::new(),
             paint_boxes: BTreeMap::new(),
@@ -1957,10 +1961,25 @@ impl<'a> LayoutContext<'a> {
             return result;
         }
         if style.table.role == crate::style::TableRole::Table {
-            return self.layout_table(id, avail_x, avail_y, containing_width, is_bfc_root);
+            // 表格单元格按默认基线算法排版（kInlineBlock 不传进单元格）。
+            let inline_block = std::mem::replace(&mut self.inline_block_baseline, false);
+            let result = self.layout_table(id, avail_x, avail_y, containing_width, is_bfc_root);
+            self.inline_block_baseline = inline_block;
+            return result;
         }
         if style.grid.active || matches!(style.display, Display::Flex | Display::InlineFlex) {
-            return self.layout_flex_container(id, avail_x, avail_y, containing_width, is_bfc_root);
+            // Blink `BlockLayoutAlgorithm::PropagateBaselineFromBlockChild`：求行内块基线
+            // （kInlineBlock）时，块流容器从子盒取的「末基线」是子盒的行内基线——块容器取末基线，
+            // 弹性 / 网格容器取首基线（`PhysicalBoxFragment::UseLastBaselineForInlineBaseline`
+            // 只对块容器为真）。项目按默认基线算法排版。
+            let inline_block = std::mem::replace(&mut self.inline_block_baseline, false);
+            let mut result =
+                self.layout_flex_container(id, avail_x, avail_y, containing_width, is_bfc_root);
+            self.inline_block_baseline = inline_block;
+            if inline_block {
+                result.last_baseline = result.first_baseline;
+            }
+            return result;
         }
 
         let [mt, _, mb, _] = style.margin;
@@ -6925,7 +6944,10 @@ impl<'a> LayoutContext<'a> {
             } else {
                 content_w + hp + ml + mr
             };
+            // 行内块的基线按 kInlineBlock 算法求（见 layout_block 的弹性 / 网格分支）。
+            let saved_inline_block = std::mem::replace(&mut self.inline_block_baseline, true);
             let res = self.layout_block(elem, 0., mt, containing, true);
+            self.inline_block_baseline = saved_inline_block;
             if set_width_override {
                 self.width_override.remove(&elem);
             }
