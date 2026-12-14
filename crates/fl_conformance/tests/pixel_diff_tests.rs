@@ -44,6 +44,7 @@ fn dump_with_cluster(dpr: f64, viewport: f64, rect: Rect) -> LayoutDump {
                 width: 40.0,
                 height: 40.0,
             },
+            fragments: vec![],
             texts: vec![],
             children: vec![BoxNode {
                 path: "0".to_owned(),
@@ -54,6 +55,7 @@ fn dump_with_cluster(dpr: f64, viewport: f64, rect: Rect) -> LayoutDump {
                     width: 40.0,
                     height: 40.0,
                 },
+                fragments: vec![],
                 texts: vec![TextRun {
                     node_index: 0,
                     clusters: vec![Cluster {

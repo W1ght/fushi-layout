@@ -256,7 +256,7 @@ const child = {
 };
 if (eng && has('MODE_CHILD')) child.children = [{ path: '1/0', tag: 'x-secretword', rect: { x: 0, y: 0, width: 1, height: 1 } }];
 writeFileSync(out, JSON.stringify({
-  schema: 'fl-tree/1',
+  schema: 'fl-tree/2',
   meta: { engine: role, case_id: eng && has('MODE_META') ? caseId + '-SECRET_META' : caseId,
           variant: variant ?? 'w360-h640-dpr2-f16-lhnormal', viewport: { width: 360, height: 640 }, device_pixel_ratio: 2 },
   root: { path: '', tag: 'html', rect: { x: 0, y: 0, width: 360, height: 640 }, children: [child] },

@@ -1,6 +1,6 @@
 # 绘制帧 fl-display/1
 
-`fl_engine::pipeline::render_frame` 一次返回旧版布局输出、这一帧使用的字体注册表和版本化的 `Frame`。调用方传入解析后的 DOM、基准目录、原有 `RenderOptions` 和书写方向、主题、缩放参数 `Axes`。无须绘制资源时可以用 `pipeline::render` 或旧版 `render_html` / `render_file`。对照用的 `fl-tree/1` 没有变更。
+`fl_engine::pipeline::render_frame` 一次返回旧版布局输出、这一帧使用的字体注册表和版本化的 `Frame`。调用方传入解析后的 DOM、基准目录、原有 `RenderOptions` 和书写方向、主题、缩放参数 `Axes`。无须绘制资源时可以用 `pipeline::render` 或旧版 `render_html` / `render_file`。帧与对照用的 `fl-tree/2` 相互独立，`fl-tree` 升版本不影响帧格式，反之亦然。
 
 ```sh
 cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5 --theme dark --writing-mode vertical-rl --out target/page.json --frame-out target/frame.json --png-out target/page.png
@@ -32,6 +32,23 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 阴影和渐变复用图片资源表。Windows 原生端可直接处理受限的圆角线性渐变和装饰线图案，避免透明边缘经过两次预乘和舍入。其他渐变与模糊阴影在需要帧时才栅格化。先在设备坐标中计算位置与覆盖，再沿整数设备像素切片，以免接缝重置颜色停止点、抖动相位或阴影模糊。单资源和整帧预算仍单独检查。横排装饰以字形轮廓和装饰带的交点判断避让。Windows 原生端在一帧内复用波浪线蒙版，通用绘制端保留独立的静态图元。
 
 横排文字在行内保留整形精度，按实际行框与基线分量完成定位。双向文字以视觉段确定起点和绘制顺序，注释和脱流元素不会打断连续文字的笔尖。普通定位盒、负层级、透明组和变换盒依层叠顺序绘制，裁剪边界内的定位后代保留局部裁剪。滚动合成层可独立使用灰阶抗锯齿。
+
+## 与对照格式解耦（Issue #58）
+
+布局只产出引擎自己的片段树 `fl_engine::fragments::FragmentTree`：元素 border box、被分段元素的逐段矩形与字素簇矩形，全部用 DOM 节点编号索引、用引擎自己的 `fragments::Rect`。由它分两条路导出：
+
+- 对照导出 `export.rs`：路径、文本下标、转储元数据都只在这里算，是 fl_engine 里唯一依赖 `fl_tree` 的模块；
+- 绘制导出 `frame.rs`（本格式）与旧版 `display_list.rs`：都不引用 `fl_tree` 的类型。旧版显示列表的矩形改用 `fragments::Rect` 后 JSON 字段不变，`--display-list-out` 输出逐字节相同。
+
+Issue #58 的三个开放问题按最小且完整的方案定下，理由如下：
+
+| 问题 | 结论 | 理由 |
+|---|---|---|
+| 片段树还是复用盒树 | 不另建一棵带子节点的片段树，沿用按 DOM 节点编号索引的扁平表（`FragmentTree`） | 两种输出都只需要「某节点的最终矩形 / 逐段矩形 / 字素簇矩形」，层级关系由 DOM 给出；另建一棵树只会多一次整树复制，且平移、变换、分栏都要同步两份 |
+| 扁平列表 push/pop 还是图层树 | 扁平 `commands`，`push` / `pop` 成对 | 宿主（Impeller、tiny-skia、Skia）的保存 / 恢复图层 API 都是栈式的，扁平列表可以流式绘制、按下标定位差异；栈不平衡判为错误 |
+| 图片跨 FFI 怎么引用 | 帧内资源表 `images`（内嵌 data URL），命令按下标引用，同内容复用同一编号 | 帧自包含，绘制端不需要再访问文件系统或网络；宿主若要零拷贝，可在 FFI 层把资源表换成句柄表，命令格式不变 |
+
+变换不单设命令：引擎把轴对齐的缩放与平移直接作用到所有坐标（盒、字形原点、装饰线），字形自身的倾斜 / 竖排旋转进入 `glyph_run.linear`；目前支持的非轴对齐情形（无子内容的纯色盒旋转，`rotated_surface.rs`）在引擎内转成矢量图片资源。这样绘制端只需实现矩形、字形和图片三类图元，不需要变换栈，也就不会出现两端矩阵乘法顺序或舍入不同的问题。带内容的任意变换尚未覆盖（见下「验证边界」），真正需要时再以新版本 `fl-display/2` 增加变换命令，不在 `/1` 里预留未实现的语义。参考绘制端是 `fl-engine` 命令行里的 `painter.rs`（tiny-skia，标量实现、超越函数走 libm），只按帧绘制、不再排版，CI 的引擎核心矩阵用它出 L2 帧。
 
 ## 验证边界
 

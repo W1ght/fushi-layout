@@ -241,7 +241,7 @@ impl Scene {
                 });
                 self.commands.push(Command::Pop);
                 self.legacy.push(DisplayItem::FillRect {
-                    rect: band.into(),
+                    rect: band,
                     color: colors[i],
                 });
             }
@@ -353,12 +353,9 @@ impl Scene {
             color,
         });
         self.legacy.push(match widths {
-            None => DisplayItem::FillRect {
-                rect: rect.into(),
-                color,
-            },
+            None => DisplayItem::FillRect { rect, color },
             Some(widths) => DisplayItem::BorderRect {
-                rect: rect.into(),
+                rect,
                 widths,
                 color,
             },

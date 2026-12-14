@@ -133,6 +133,16 @@ fn tall_avoid_paragraph_splits_at_real_lines_with_paint_and_following_box() {
         }
     }
     assert_eq!(backgrounds, vec![40., 40.]);
+    // fl-tree/2（Issue #43）：跨两栏的段落按栏序导出两段，与按段绘制的背景一致。
+    let parts: Vec<(f64, f64)> = p.fragments.iter().map(|r| (r.x, r.width)).collect();
+    assert_eq!(parts, [(0., 40.), (50., 40.)]);
+    let bottom = p
+        .fragments
+        .iter()
+        .map(|r| r.y + r.height)
+        .fold(f64::MIN, f64::max);
+    assert_eq!(bottom, p.rect.y + p.rect.height);
+    assert!(section.fragments.is_empty());
     assert_eq!(glyphs.len(), 16);
     assert_eq!(glyphs[8].x, 50.);
     assert_eq!(glyphs[8].y, glyphs[0].y);

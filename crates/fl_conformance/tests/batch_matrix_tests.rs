@@ -28,6 +28,7 @@ fn sample_dump(engine: &str, case_id: &str, variant: &str, x: f64) -> LayoutDump
                 width: 360.0,
                 height: 640.0,
             },
+            fragments: vec![],
             texts: vec![],
             children: vec![BoxNode {
                 path: "1".to_owned(),
@@ -38,6 +39,7 @@ fn sample_dump(engine: &str, case_id: &str, variant: &str, x: f64) -> LayoutDump
                     width: 344.0,
                     height: 20.0,
                 },
+                fragments: vec![],
                 texts: vec![TextRun {
                     node_index: 0,
                     clusters: vec![Cluster {

@@ -125,6 +125,9 @@ impl LayoutContext<'_> {
         let Some(&r) = self.box_rects.get(&id) else {
             return;
         };
+        // 逐段记录只由本轮分栏决定：重新分栏（例如列高平衡的多轮试排）后落在一栏里的块
+        // 不能沿用上一轮的段，否则绘制与 fl-tree/2 导出会拿到过期的段。
+        self.tracks.fragments.remove(&id);
         let style = self.style(id);
         let atom = style.columns.active()
             || style.writing_mode != WritingMode::HorizontalTb

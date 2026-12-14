@@ -34,6 +34,7 @@ import {
   navigateAndWaitLoad,
   resolveCaseId,
 } from '../../reference/extract.mjs';
+import { SCHEMA } from '../../reference/common.mjs';
 import { LAYER_ORDER_ATTR, MATRIX_DEFAULTS, buildMatrixInjectScript, formatVariantId } from '../../reference/matrix_inject.mjs';
 import { OFFLINE_POLICY, isOfflineSnapshot } from './offline.mjs';
 export { isOfflineSnapshot };
@@ -781,7 +782,7 @@ async function renderOne(cdp, job) {
     writeFileSync(job.outSnapshot, html);
     const variant = variantOf(host.viewport);
     const dump = {
-      schema: 'fl-tree/1',
+      schema: SCHEMA,
       meta: { engine: 'live-host', case_id: resolveCaseId(job.outSnapshot), variant, viewport: { width: vw, height: vh }, device_pixel_ratio: MATRIX.dpr },
       root: JSON.parse(tree),
     };

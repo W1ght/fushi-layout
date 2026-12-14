@@ -1,10 +1,12 @@
-//! 兼容输出与 fl-tree/1 适配层。只有导出时才计算元素路径、文本下标和转储元数据。
+//! 兼容输出与 fl-tree/2 适配层。只有导出时才计算元素路径、文本下标和转储元数据。
+//!
+//! 这是 fl_engine 里唯一依赖 `fl_tree` 的模块（Issue #58）：布局只产出引擎自己的
+//! [`FragmentTree`]，对照格式的类型与版本号都只在这里出现。
 
 use crate::display_list::DisplayList;
 use crate::dom::{NodeId, NodeKind};
 use crate::fragments::{FragmentTree, Rect};
 use crate::layout::LayoutConfig;
-pub(crate) use fl_tree::Rect as LegacyRect;
 use fl_tree::{BoxNode, Cluster, DumpMeta, LayoutDump, Size, TextRun, SCHEMA};
 
 /// 排版引擎完整输出：显示列表 + L1 布局树转储。
@@ -97,10 +99,16 @@ fn build_box_node(tree: &mut FragmentTree<'_>, id: NodeId, path: String) -> BoxN
             _ => {}
         }
     }
+    // 逐段矩形（Issue #43）：两段及以上才输出，与参考端 `getClientRects().length > 1` 的规则一致。
+    let fragments = match tree.box_fragments.remove(&id) {
+        Some(parts) if parts.len() >= 2 => parts.into_iter().map(Into::into).collect(),
+        _ => Vec::new(),
+    };
     BoxNode {
         path,
         tag: dom.tag_name(id).unwrap_or_default().to_owned(),
         rect: tree.box_rects.get(&id).copied().unwrap_or_default().into(),
+        fragments,
         texts,
         children,
     }
@@ -139,6 +147,7 @@ mod tests {
             dom: &dom,
             root,
             box_rects: BTreeMap::from([(p, first)]),
+            box_fragments: BTreeMap::new(),
             text_clusters: BTreeMap::from([(
                 text,
                 TextNodeClusters {
@@ -177,5 +186,62 @@ mod tests {
         assert_eq!(clusters[1].offset, 2);
         assert_eq!(clusters[1].text, "e\u{301}");
         assert_eq!(clusters[1].rects, [first.into(), second.into()]);
+    }
+
+    #[test]
+    fn exports_box_fragments_only_when_split() {
+        let dom = DomTree::parse("<html><body><span>a</span><b>b</b></body></html>");
+        let root = dom.document_element().unwrap();
+        let body = dom.node(root).children[1];
+        let span = dom.node(body).children[0];
+        let bold = dom.node(body).children[1];
+        let line1 = Rect {
+            x: 100.0,
+            y: 0.0,
+            width: 20.0,
+            height: 18.0,
+        };
+        let line2 = Rect {
+            x: 0.0,
+            y: 18.0,
+            width: 40.0,
+            height: 18.0,
+        };
+        let union = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 120.0,
+            height: 36.0,
+        };
+        let tree = FragmentTree {
+            dom: &dom,
+            root,
+            box_rects: BTreeMap::from([(span, union), (bold, line1)]),
+            box_fragments: BTreeMap::from([(span, vec![line1, line2]), (bold, vec![line1])]),
+            text_clusters: BTreeMap::new(),
+        };
+        let cfg = LayoutConfig {
+            case_id: "fragments.html".to_owned(),
+            variant: "w360-h640-dpr2-f16-lhnormal-hor-light-s1".to_owned(),
+            viewport_width: 360.0,
+            viewport_height: 640.0,
+            device_pixel_ratio: 2.0,
+        };
+        let exported = dump(&cfg, tree);
+        let json = exported.to_json();
+        let parsed = LayoutDump::from_json(&json).unwrap();
+        let body = &parsed.root.children[1];
+        // 行序保留：第一段在第一行行尾，第二段在下一行行首。
+        assert_eq!(
+            body.children[0].fragments,
+            [fl_tree::Rect::from(line1), fl_tree::Rect::from(line2)]
+        );
+        assert_eq!(Rect::from(body.children[0].rect), union);
+        // 只有一段时省略，读回后仍视为 rect 这一段。
+        assert!(body.children[1].fragments.is_empty());
+        assert_eq!(
+            body.children[1].fragment_rects(),
+            [fl_tree::Rect::from(line1)]
+        );
     }
 }

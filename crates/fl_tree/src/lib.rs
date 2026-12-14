@@ -1,15 +1,20 @@
-//! L1 布局树转储格式（`fl-tree/1`）。
+//! L1 布局树转储格式（`fl-tree/2`）。
 //!
 //! 参考端（`conformance/reference/extract.mjs` 驱动的 Chromium / WebKit）和被测端
 //! （fushi-layout 引擎）都导出这个格式，`fl_conformance` 只比较这个格式。
 //! 改这里就是改公共契约：必须同时改 `extract.mjs`、升 [`SCHEMA`]，并在 PR 里说明。
 //!
 //! 坐标一律是 CSS px（f64），原点在视口左上角，与 `getBoundingClientRect` 一致。
+//!
+//! 版本沿革（迁移说明见 `docs/conformance.md`「fl-tree/2 迁移」）：
+//! - `fl-tree/1`：每个元素只有一个 border box（`getBoundingClientRect()`，各段的并集框）。
+//! - `fl-tree/2`（Issue #43）：[`BoxNode::fragments`] 记录被分段元素（跨行的行内盒、跨栏 /
+//!   跨页的块）的逐段 border box（`getClientRects()`），其余字段与 `fl-tree/1` 相同。
 
 use serde::{Deserialize, Serialize};
 
 /// 格式版本号；两端不一致时对照直接判失败，不做兼容猜测。
-pub const SCHEMA: &str = "fl-tree/1";
+pub const SCHEMA: &str = "fl-tree/2";
 
 /// 一次渲染（一个用例 × 一个矩阵组合）的完整转储。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,13 +68,31 @@ pub struct BoxNode {
     pub path: String,
     /// 小写标签名。
     pub tag: String,
-    /// border box。
+    /// border box：各段的并集框（`getBoundingClientRect()`）。
     pub rect: Rect,
+    /// 逐段 border box（`getClientRects()`），按片段顺序：跨行的行内盒按行序，跨栏 / 跨页的块
+    /// 按栏序 / 页序。**只有两段及以上时才输出**；未分段（一段）或不生成盒（零段，如
+    /// `display: none` / `contents`）时省略，此时把 [`BoxNode::rect`] 视为唯一一段，见
+    /// [`BoxNode::fragment_rects`]。段的并集应等于 `rect`。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fragments: Vec<Rect>,
     /// 按文档顺序排列的直接文本子节点。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texts: Vec<TextRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<BoxNode>,
+}
+
+impl BoxNode {
+    /// 逐段矩形的规范视图：省略 `fragments`（零段或一段）时视为只有 `rect` 这一段。
+    /// 两端比对段数与逐段位置都按这个视图，避免「省略」与「只写一段」两种写法被当成差异。
+    pub fn fragment_rects(&self) -> &[Rect] {
+        if self.fragments.len() >= 2 {
+            &self.fragments
+        } else {
+            std::slice::from_ref(&self.rect)
+        }
+    }
 }
 
 /// 一个 DOM 文本节点里每个字素簇的位置。断行、字距、bidi 重排、ruby 对齐的错误
@@ -99,7 +122,8 @@ impl LayoutDump {
             serde_json::from_str(text).map_err(|e| format!("转储 JSON 无法解析：{e}"))?;
         if dump.schema != SCHEMA {
             return Err(format!(
-                "转储格式版本 {} 与本工具的 {SCHEMA} 不一致",
+                "转储格式版本 {} 与本工具的 {SCHEMA} 不一致（旧转储须用当前提取器 / 引擎重新生成，\
+                 见 docs/conformance.md「fl-tree/2 迁移」）",
                 dump.schema
             ));
         }
@@ -108,5 +132,56 @@ impl LayoutDump {
 
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("LayoutDump 序列化不会失败")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width: 10.0,
+            height: 20.0,
+        }
+    }
+
+    fn node(fragments: Vec<Rect>) -> BoxNode {
+        BoxNode {
+            path: String::new(),
+            tag: "span".to_owned(),
+            rect: rect(0.0, 0.0),
+            fragments,
+            texts: vec![],
+            children: vec![],
+        }
+    }
+
+    #[test]
+    fn single_fragment_is_omitted_and_reads_back_as_rect() {
+        let n = node(vec![]);
+        let json = serde_json::to_string(&n).unwrap();
+        assert!(!json.contains("fragments"));
+        let back: BoxNode = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.fragment_rects(), &[rect(0.0, 0.0)]);
+    }
+
+    #[test]
+    fn multiple_fragments_round_trip_in_order() {
+        let n = node(vec![rect(0.0, 0.0), rect(100.0, 0.0)]);
+        let back: BoxNode = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(back.fragment_rects(), &[rect(0.0, 0.0), rect(100.0, 0.0)]);
+    }
+
+    #[test]
+    fn old_schema_is_rejected() {
+        let old = r#"{"schema":"fl-tree/1","meta":{"engine":"e","case_id":"c","variant":"v",
+            "viewport":{"width":1,"height":1},"device_pixel_ratio":1},
+            "root":{"path":"","tag":"html","rect":{"x":0,"y":0,"width":1,"height":1}}}"#;
+        assert!(LayoutDump::from_json(old)
+            .unwrap_err()
+            .contains("fl-tree/2"));
     }
 }

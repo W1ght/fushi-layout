@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 第二参考端提取器（WebKit，Issue #4）。
-// 输出与 Chromium 参考端（extract.mjs）同构的 fl-tree/1 L1 JSON 与 L2 PNG，供 compare_refs.mjs
+// 输出与 Chromium 参考端（extract.mjs）同构的 fl-tree/2 L1 JSON 与 L2 PNG，供 compare_refs.mjs
 // 找出双参考引擎分歧，交 conformance/divergences.toml 按 GOVERNANCE.md 裁定。
 // 命令行、矩阵注入、用例收集、case_id、fl-tree 提取脚本与输出写出都复用 common.mjs /
 // matrix_inject.mjs，页面脚本跑在与 Chromium 端同一个虚拟时钟上（script_clock.mjs），交互步骤同 steps.mjs。

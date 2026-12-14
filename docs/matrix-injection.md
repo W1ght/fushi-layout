@@ -42,4 +42,4 @@ variant id **始终包含全部 7 个维度**，未指定的维度取默认值�
 w<宽>-h<高>-dpr<dpr>-f<字号>-lh<行高>-<hor|vrl|vlr>-<theme>-s<ui_scale>
 ```
 
-例如 `w360-h640-dpr2-f16-lhnormal-hor-light-s1`、`w390-h844-dpr3-f20-lh1.5-vrl-dark-s1`。数值按 JavaScript `String(Number)` 输出（`2.0` 写作 `2`）。`fl-tree/1` 的 `meta.variant` 与输出文件名都用它。
+例如 `w360-h640-dpr2-f16-lhnormal-hor-light-s1`、`w390-h844-dpr3-f20-lh1.5-vrl-dark-s1`。数值按 JavaScript `String(Number)` 输出（`2.0` 写作 `2`）。`fl-tree/2` 的 `meta.variant` 与输出文件名都用它。

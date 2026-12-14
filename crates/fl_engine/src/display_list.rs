@@ -1,8 +1,11 @@
 //! 平台无关显示列表（供 Fushi Flutter / Impeller 侧绘制）。
 //!
 //! 引擎不依赖任何 GPU 或窗口系统；布局结束后产出粗粒度显示列表，跨 FFI 一次交付给绘制层。
+//!
+//! 几何类型用引擎自己的 [`crate::fragments::Rect`]，不再借用对照格式 `fl_tree::Rect`（Issue #58）：
+//! 两者 JSON 字段相同（`x` / `y` / `width` / `height`），旧版 `--display-list-out` 输出逐字节不变。
 
-use crate::export::LegacyRect as Rect;
+use crate::fragments::Rect;
 use serde::{Deserialize, Serialize};
 
 /// 单个整形后的字形定位（相对 run 原点或视口坐标，单位 CSS px）。

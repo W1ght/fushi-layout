@@ -1,4 +1,4 @@
-//! 块格式化上下文、行内格式化上下文、显示列表生成与 `fl-tree/1` 转储导出。
+//! 块格式化上下文、行内格式化上下文、显示列表生成与 `fl-tree/2` 转储导出。
 //!
 //! 实现特性：
 //! - 块级布局：CSS 2.1 垂直外边距折叠（相邻兄弟、父子首尾外边距折叠、根元素 BFC 隔离）、
@@ -7,7 +7,7 @@
 //! - 行内布局：CSS Text 3 空白折叠、跨行内元素（`<span>` / `<u>` / `<s>` 等）连续断行、
 //!   ICU4X 词典断行、UAX #9 双向视觉重排、按字素簇字体回退栈 + `rustybuzz` HarfBuzz 整形、
 //!   `text-align: start / end / left / right / center / justify`、`letter-spacing`、`word-spacing`；
-//! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/1`）。
+//! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/2`）。
 
 #[path = "decoration_paint.rs"]
 pub(crate) mod decoration_paint;
@@ -455,7 +455,7 @@ struct VerticalBlockResult {
     margin_left: f64,
 }
 
-/// 对已解析与计算样式的 DOM 树执行布局并导出显示列表与 `fl-tree/1`。
+/// 对已解析与计算样式的 DOM 树执行布局并导出显示列表与 `fl-tree/2`。
 pub fn layout_document(
     dom: &DomTree,
     styles: &BTreeMap<NodeId, ComputedStyle>,
@@ -526,7 +526,7 @@ pub(crate) fn layout_scene(
     };
 
     // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
-    // fl-tree/1 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
+    // fl-tree/2 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
     ctx.init_text_clusters(root_id, false);
 
     // CSS Writing Modes §8：若 <html> 为默认 horizontal-tb 而 <body> 为竖排，则将 <body> 的
@@ -604,6 +604,7 @@ pub(crate) fn layout_scene(
             dom: source_dom,
             root: root_id,
             box_rects: ctx.box_rects,
+            box_fragments: ctx.tracks.fragments,
             text_clusters: ctx.text_clusters,
         },
     );
@@ -3810,10 +3811,9 @@ impl<'a> LayoutContext<'a> {
                         color,
                     });
                     // 旧协议没有裁剪指令，只导出本片段的填充矩形。
-                    scene.legacy.push(DisplayItem::FillRect {
-                        rect: clip.into(),
-                        color,
-                    });
+                    scene
+                        .legacy
+                        .push(DisplayItem::FillRect { rect: clip, color });
                 }
                 crate::style::gradient::enqueue(scene, style, ribbon, radii, scale.active);
                 scene.commands.push(Command::Pop);

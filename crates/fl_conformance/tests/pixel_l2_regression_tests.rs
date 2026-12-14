@@ -52,11 +52,13 @@ fn dump_24() -> LayoutDump {
             path: String::new(),
             tag: "html".to_owned(),
             rect: full,
+            fragments: vec![],
             texts: vec![],
             children: vec![BoxNode {
                 path: "0".to_owned(),
                 tag: "body".to_owned(),
                 rect: full,
+                fragments: vec![],
                 texts: vec![TextRun {
                     node_index: 0,
                     clusters: vec![Cluster {

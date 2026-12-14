@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, rmSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 
-import { Cdp, createPageTarget, launch } from './extract.mjs';
+import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launch, navigateAndWaitLoad } from './extract.mjs';
 import { SETTLE_JS } from './steps.mjs';
 
 const chrome = process.env.CHROME ?? '';
@@ -77,5 +77,39 @@ test('并发创建的用例页面都可见，SETTLE_JS（等两帧）都能完�
     assert.deepEqual(settled, Array(PAGES).fill(true));
   } finally {
     await Promise.all(targetIds.map((targetId) => c.send('Target.closeTarget', { targetId }).catch(() => {})));
+  }
+});
+
+test('EXTRACT_JS 输出 fl-tree/2 逐段矩形：跨栏的块与跨行的行内盒有 fragments，未分段的省略', { skip }, async () => {
+  const c = /** @type {Cdp} */ (cdp);
+  const html =
+    '<body style="margin:0">' +
+    '<div style="columns:2;column-gap:0;column-fill:auto;width:200px;height:40px"><p style="margin:0;height:80px"></p></div>' +
+    '<div style="width:60px;font:20px monospace"><span>aaa bbb ccc</span></div>' +
+    '</body>';
+  const targetId = await createPageTarget(c);
+  try {
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+    const sid = /** @type {string} */ (sessionId);
+    await c.send('Page.enable', {}, sid);
+    await navigateAndWaitLoad(c, sid, `data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    const root = JSON.parse(await evaluateString(c, sid, EXTRACT_JS));
+    const body = root.children[1];
+    const [cols, wrap] = body.children;
+    // 跨两栏的块：两段等高，第二段在第二栏。
+    const p = cols.children[0];
+    assert.equal(p.fragments.length, 2);
+    assert.equal(p.fragments[0].height, 40);
+    assert.equal(p.fragments[1].x - p.fragments[0].x, 100);
+    // 多栏容器本身与普通块不分段，fragments 省略。
+    assert.equal(cols.fragments, undefined);
+    assert.equal(wrap.fragments, undefined);
+    // 跨三行的行内盒：按行序逐段，并集即 rect。
+    const span = wrap.children[0];
+    assert.equal(span.fragments.length, 3);
+    assert.ok(span.fragments[0].y < span.fragments[1].y && span.fragments[1].y < span.fragments[2].y);
+    assert.deepEqual(Object.keys(span), ['path', 'tag', 'rect', 'fragments', 'texts']);
+  } finally {
+    await c.send('Target.closeTarget', { targetId }).catch(() => {});
   }
 });

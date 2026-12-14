@@ -1,7 +1,7 @@
 //! WHATWG HTML5 解析与紧凑 Arena DOM 树。
 //!
 //! 直接使用 `html5ever` 解析 HTML，保证隐式 `<html>`/`<head>`/`<body>` 补全、自闭合标签、
-//! 字符实体（如 `&shy;`）及子节点顺序与 Chromium DOM 完全一致，从而天然对齐 `fl-tree/1` 的
+//! 字符实体（如 `&shy;`）及子节点顺序与 Chromium DOM 完全一致，从而天然对齐 `fl-tree/2` 的
 //! 元素 `path` 与文本 `node_index`。
 
 use std::borrow::Cow;

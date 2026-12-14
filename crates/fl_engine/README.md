@@ -1,6 +1,6 @@
 # fl_engine
 
-从 HTML、样式、字体和视口生成排版片段。对照端使用 `fl-tree/1`，宿主绘制可以使用 [fl-display/1](../../docs/display.md)。旧版 `render_html`、`render_file`、`--display-list-out` 仍可用。
+从 HTML、样式、字体和视口生成排版片段。对照端使用 `fl-tree/2`，宿主绘制可以使用 [fl-display/1](../../docs/display.md)。旧版 `render_html`、`render_file`、`--display-list-out` 仍可用。
 
 ## 复现对照
 

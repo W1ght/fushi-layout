@@ -1,4 +1,4 @@
-//! 验证生成的列表标记只参与排版和绘制，不改变 fl-tree/1 的 DOM 路径和文本。
+//! 验证生成的列表标记只参与排版和绘制，不改变 fl-tree/2 的 DOM 路径和文本。
 use fl_engine::{
     dom::DomTree,
     frame::{Command, Frame},

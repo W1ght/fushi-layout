@@ -127,3 +127,25 @@ fn inline_backgrounds_follow_their_own_column() {
         ]
     );
 }
+
+#[test]
+fn dump_exports_per_line_fragments_matching_painted_slices() {
+    // fl-tree/2（Issue #43）：导出的逐段矩形与按段绘制的背景是同一份数据，并集即 rect。
+    let (out, _) = render(
+        "section{margin-top:20px}span{padding:0 3px;border-radius:3px}",
+        "XX<span>XX XX</span>XX",
+    );
+    let span = &out.layout_dump.root.children[1].children[0].children[0];
+    let parts: Vec<[f64; 4]> = span
+        .fragments
+        .iter()
+        .map(|r| [r.x, r.y, r.width, r.height])
+        .collect();
+    assert_eq!(parts, backgrounds(&out));
+    assert_eq!(parts, [[20., 20., 23., 10.], [0., 30., 23., 10.]]);
+    // 单行的行内盒不输出 fragments。
+    let (out, _) = render("", "<span>XX</span>");
+    let span = &out.layout_dump.root.children[1].children[0].children[0];
+    assert!(span.fragments.is_empty());
+    assert_eq!(span.fragment_rects().len(), 1);
+}
