@@ -298,12 +298,20 @@ fn auto_height_columns_balance_blocks_and_take_the_balanced_height() {
         .map(|c| (c.rect.x, c.rect.y))
         .collect();
     assert_eq!(p, vec![(0., 0.), (0., 30.), (170., 0.), (170., 30.)]);
-    // column-fill: auto 在块向尺寸不受限时同样平衡（Blink ColumnLayoutAlgorithm）。
+    // column-fill: auto（初始值）在块向尺寸不确定、外层也不分片时不平衡：内容依次排进第一栏，
+    // 多栏容器取内容高度（Blink ColumnLayoutAlgorithm：balance_columns 只在 column-fill:
+    // balance 或外层分片且分片容器块向尺寸未知时为真；CfT 158 实测同构用例一栏、高 90）。
     let section = layout(
         "columns:2;column-gap:20px;height:auto",
         &"<div style='height:30px'></div>".repeat(4),
     );
-    assert_eq!(section.rect.height, 60.);
+    assert_eq!(section.rect.height, 120.);
+    let p: Vec<_> = section
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect();
+    assert_eq!(p, vec![(0., 0.), (0., 30.), (0., 60.), (0., 90.)]);
 }
 
 #[test]
