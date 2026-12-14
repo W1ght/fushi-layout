@@ -22,6 +22,8 @@ use transform_paint::BoxScale;
 
 #[path = "position_layout.rs"]
 mod position_layout;
+#[path = "form_layout.rs"]
+mod form_layout;
 
 use crate::export;
 pub use crate::export::LayoutOutput;
@@ -658,6 +660,8 @@ impl<'a> LayoutContext<'a> {
             || style.writing_mode != parent_wm
             || crate::images::is_replaced(self.dom.tag_name(id))
             || self.dom.tag_name(id) == Some("button")
+            // 表单控件按部件排版（Blink `IsLaidOutAsWidget`），始终自成格式化上下文。
+            || style.control.is_some()
     }
 
     /// 元素是否为块级盒（参与块格式化，而不是并入匿名块盒做行内格式化）。
@@ -1319,7 +1323,9 @@ impl<'a> LayoutContext<'a> {
             Some(ov) => Some(ov),
             None => self
                 .resolve_length_raw(style.height, self.containing_block_definite_height(id))
-                .map(|v| Self::to_content_size(v, vp, style.box_sizing)),
+                .map(|v| Self::to_content_size(v, vp, style.box_sizing))
+                // 表单控件 height: auto 时取控件的默认内容高度。
+                .or_else(|| self.control_block_size(id, &style)),
         };
         let has_min_h = !matches!(style.min_height, MinSize::Auto);
         let no_top_edge = pt == 0.0 && bt == 0.0;
@@ -1370,7 +1376,8 @@ impl<'a> LayoutContext<'a> {
         };
 
         let is_details = self.dom.tag_name(id) == Some("details");
-        let is_button = self.dom.tag_name(id) == Some("button");
+        let is_button = self.dom.tag_name(id) == Some("button")
+            || crate::style::forms::centers_content(&style);
         let raw_children = self.dom.node(id).children.clone();
         let children = self.flatten_display_contents(&raw_children);
 
@@ -3870,7 +3877,9 @@ impl<'a> LayoutContext<'a> {
         let scaled_widths = scale.widths(style.border_width);
         crate::style::shadow::enqueue(scene, style, rect, false);
         let radii = scale.radii(style, rect);
-        let native_button = style.button.is_some_and(|b| b.native());
+        // 原生主题接手背景与边框的按钮和表单控件不再绘制 CSS 背景与边框。
+        let native_button = style.button.is_some_and(|b| b.native())
+            || style.control.is_some_and(|c| c.themed());
         if !native_button && id != canvas && style.background_color[3] > 0 {
             if matches!(
                 style.table.role,
@@ -3927,6 +3936,9 @@ impl<'a> LayoutContext<'a> {
         }
         if let Some(button) = style.button {
             button.paint(scene, rect);
+        }
+        if let Some(control) = style.control {
+            control.paint(scene, rect, style);
         }
     }
 
@@ -5129,7 +5141,11 @@ impl<'a> LayoutContext<'a> {
             let x_height = self.x_height(parent);
             floor_layout_unit((margin_height + x_height) * 0.5)
         } else {
-            res.last_baseline.map_or(margin_height, |b| mt + b) + style.baseline_shift
+            // 表单控件的基线规则（边框盒底、外边距盒底或合成的空行）。
+            self.control_baseline(&style, rect, mt, res.last_baseline)
+                .unwrap_or_else(|| {
+                    res.last_baseline.map_or(margin_height, |b| mt + b) + style.baseline_shift
+                })
         };
         self.atomic_boxes.insert(
             elem,
@@ -5147,6 +5163,10 @@ impl<'a> LayoutContext<'a> {
             return self.table_intrinsic(id);
         }
         let style = self.style(id).clone();
+        // 表单控件的默认内容宽度（文本框按字宽、下拉框按最宽选项等）。
+        if let Some(w) = self.control_inline_size(id) {
+            return (w, w);
+        }
         if crate::images::is_replaced(self.dom.tag_name(id)) {
             let w = self
                 .replaced_content_size(id, &style, self.viewport_width)

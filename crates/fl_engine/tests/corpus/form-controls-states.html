@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>表单控件的勾选、禁用与深色配色外观（:checked、:disabled、color-scheme）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+input, select, textarea, button, progress, meter {
+  font-family: var(--fl-font-latin);
+}
+.panel {
+  padding: 4px;
+  margin: 0 0 6px;
+}
+.dark {
+  color-scheme: dark;
+  background: #202020;
+  color: #eee;
+}
+/* :checked 选中的标签文字加粗，验证伪类匹配与属性状态一致。 */
+input:checked + span {
+  font-weight: 700;
+}
+</style>
+</head>
+<body>
+<div class="panel">
+  <input type="checkbox" checked><span>bold when checked</span>
+  <input type="checkbox"><span>plain</span>
+  <input type="checkbox" checked disabled><span>disabled checked</span>
+  <input type="radio" name="a" checked><span>one</span>
+  <input type="radio" name="a" disabled><span>two</span>
+</div>
+<div class="panel">
+  <input value="enabled"> <input value="disabled" disabled>
+  <select disabled><option>Off</option></select>
+  <textarea disabled>locked</textarea>
+  <input type="button" value="Apply" disabled>
+  <input type="range" value="80" disabled>
+</div>
+<fieldset class="panel" disabled>
+  <legend><input type="checkbox" checked> legend stays enabled</legend>
+  <input type="checkbox" checked> inherited disabled
+</fieldset>
+<div class="panel dark">
+  <input type="checkbox" checked> <input type="radio" checked>
+  <input value="dark field"> <select><option>Night</option></select>
+  <input type="range" value="25"> <progress value="0.7"></progress>
+  <meter value="0.9" low="0.3" high="0.6" optimum="0.1"></meter>
+</div>
+</body>
+</html>

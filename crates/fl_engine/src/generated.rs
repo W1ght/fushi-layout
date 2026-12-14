@@ -157,11 +157,12 @@ type Styles = BTreeMap<NodeId, ComputedStyle>;
 
 /// 只在命中生成内容时分配副本，避免改变源 DOM、:empty 和子节点索引。
 pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)> {
-    if !styles.values().any(|s| {
+    let pseudos = styles.values().any(|s| {
         s.generated
             .iter()
             .any(|(kind, _, _)| *kind != Pseudo::Marker)
-    }) {
+    });
+    if !pseudos && !super::forms::needs_shadow(styles) {
         return None;
     }
     let mut tree = dom.clone();
@@ -204,6 +205,8 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
             }
         }
     }
+    // 表单控件的 UA 影子内容（内部编辑区、隐藏的真实子节点）。
+    super::forms::expand(&mut tree, &mut computed, styles);
     Some((tree, computed))
 }
 

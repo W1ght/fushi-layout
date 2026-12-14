@@ -16,6 +16,8 @@ mod table_style;
 pub use table_style::{Role as TableRole, TableStyle};
 #[path = "button.rs"]
 mod button;
+#[path = "forms.rs"]
+pub(crate) mod forms;
 #[path = "columns.rs"]
 mod columns;
 #[path = "counters.rs"]
@@ -450,6 +452,8 @@ pub struct ComputedStyle {
     pub color: [u8; 4],
     dark_scheme: bool,
     pub(crate) button: Option<button::Button>,
+    /// 表单控件的种类与状态（`forms.rs`）。
+    pub(crate) control: Option<forms::Control>,
     pub background_color: [u8; 4],
     pub(crate) gradient: Option<gradient::Gradient>,
     pub(crate) decoration: decoration::Decoration,
@@ -566,6 +570,7 @@ impl ComputedStyle {
             color: [0, 0, 0, 255],
             dark_scheme: false,
             button: None,
+            control: None,
             background_color: [0, 0, 0, 0],
             gradient: None,
             background_paint: CascadedColor::Absolute([0; 4]),
@@ -682,6 +687,7 @@ impl ComputedStyle {
             color: parent.color,
             dark_scheme: parent.dark_scheme,
             button: None,
+            control: None,
             background_color: [0, 0, 0, 0],
             gradient: None,
             background_paint: CascadedColor::Absolute([0; 4]),
@@ -812,6 +818,8 @@ enum PseudoClass {
     Empty,
     Disabled,
     Enabled,
+    /// `:checked`：勾选的复选框 / 单选框与被选中的 option。
+    Checked,
     Lang(String),
     Where(Vec<Selector>),
     Is(Vec<Selector>),
@@ -1241,7 +1249,37 @@ impl StyleEngine {
                 [0, 0, 238, 255]
             };
         }
-        if pseudo.is_none() && dom.tag_name(id) == Some("button") {
+        // 表单控件：按类型与状态注入 UA 声明（html.css / linux.css 中带属性选择器的规则），
+        // 排在 UA 标签规则之后、作者声明之前，再记录外观是否被作者样式接手。
+        let control = if pseudo.is_none() {
+            forms::Kind::of(dom, id)
+        } else {
+            None
+        };
+        if let Some(kind) = control {
+            let disabled = button::disabled(dom, id);
+            for (i, (important, key, value)) in
+                forms::ua_declarations(kind, style.dark_scheme, disabled)
+                    .into_iter()
+                    .enumerate()
+            {
+                let band = if important { 5u8 } else { 0u8 };
+                decl_stream.push(((band, UNLAYERED, (0, 1, 1), usize::MAX - 1, i), key, value));
+            }
+            decl_stream.sort_by_key(|&(key, _, _)| key);
+            forms::init(
+                &mut style,
+                dom,
+                id,
+                kind,
+                decl_stream.iter().filter_map(|&((band, ..), key, val)| {
+                    matches!(band, 1..=4).then_some((key, val))
+                }),
+            );
+        }
+        if pseudo.is_none()
+            && (dom.tag_name(id) == Some("button") || control == Some(forms::Kind::InputButton))
+        {
             button::Button::init(
                 &mut style,
                 dom,
@@ -1371,6 +1409,8 @@ impl StyleEngine {
             };
             style.border_width[i] = quantize(w);
         }
+        // LayoutTheme::AdjustStyle：控件的显示类型、内边距 / 边框重置与行高锁定。
+        forms::adjust(&mut style);
         let first = style.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
         style.border_color = style.border_paint[first].resolve(style.color);
         style.background_color = style.background_paint.resolve(style.color);
@@ -1622,6 +1662,7 @@ details > summary:first-of-type { display: list-item; list-style-type: disclosur
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* HTML §15.3.10 Form controls 与 Chromium html.css：表单控件把 letter-spacing / word-spacing /
    text-transform / text-indent 重置为初始值，不从祖先继承。 */
+input, select, textarea { display: inline-block; margin: 0; font-size: 13.333333px; font-weight: 400; font-style: normal; line-height: normal; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-align: start; }
 button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; font-size: 13.333333px; font-weight: 400; line-height: normal; }
 body { margin: 8px; }
 p { margin-block-start: 1em; margin-block-end: 1em; }
@@ -3718,6 +3759,7 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
                         "empty" => s.pseudos.push(PseudoClass::Empty),
                         "disabled" => s.pseudos.push(PseudoClass::Disabled),
                         "enabled" => s.pseudos.push(PseudoClass::Enabled),
+                        "checked" => s.pseudos.push(PseudoClass::Checked),
                         "focus" | "focus-visible" => s.pseudos.push(PseudoClass::Focus),
                         "hover" | "active" | "focus-within" | "visited" | "target" => {
                             s.pseudos.push(PseudoClass::Never)
@@ -4047,6 +4089,7 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
             }
             PseudoClass::Not(alts) => !alts.iter().any(|alt| matches_selector(dom, id, alt)),
             PseudoClass::Has(alts) => alts.iter().any(|sel| matches_relative(dom, id, sel)),
+            PseudoClass::Checked => forms::matches_checked(dom, id),
             PseudoClass::Never => false,
         };
         if !ok {

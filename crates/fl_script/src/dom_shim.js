@@ -883,19 +883,50 @@ function installDom(global, native, options) {
       native.setAttr(thisId(this), 'type', intrinsicString(val));
     }
     get value() {
-      const v = native.getAttr(thisId(this), 'value');
-      return v === null ? '' : v;
+      return readValue(thisId(this));
     }
     set value(val) {
-      native.setAttr(thisId(this), 'value', intrinsicString(val));
+      writeValue(thisId(this), intrinsicString(val));
     }
     get checked() {
       return native.hasAttr(thisId(this), 'checked');
     }
     set checked(val) {
+      setChecked(thisId(this), Boolean(val));
+    }
+    get selected() {
       const id = thisId(this);
-      if (val) native.setAttr(id, 'checked', '');
-      else native.removeAttr(id, 'checked');
+      if (tagOf(id) !== 'OPTION') return undefined;
+      const select = optionSelect(id);
+      return select === null ? native.hasAttr(id, 'selected') : selectedOption(select) === id;
+    }
+    set selected(val) {
+      const id = thisId(this);
+      if (tagOf(id) !== 'OPTION') {
+        defineData(this, 'selected', val);
+        return;
+      }
+      setSelected(id, Boolean(val));
+    }
+    get selectedIndex() {
+      const id = thisId(this);
+      if (tagOf(id) !== 'SELECT') return undefined;
+      const list = selectOptions(id);
+      const current = selectedOption(id);
+      return current === null ? -1 : listIndexOf(list, current);
+    }
+    set selectedIndex(val) {
+      const id = thisId(this);
+      if (tagOf(id) !== 'SELECT') {
+        defineData(this, 'selectedIndex', val);
+        return;
+      }
+      const list = selectOptions(id);
+      const index = intrinsicNumber(val);
+      for (let i = 0; i < list.length; i++) {
+        if (i === index) native.setAttr(list[i], 'selected', '');
+        else native.removeAttr(list[i], 'selected');
+      }
     }
     get disabled() {
       return native.hasAttr(thisId(this), 'disabled');
@@ -984,9 +1015,7 @@ function installDom(global, native, options) {
       return null;
     }
     click() {
-      thisId(this);
-      const ev = new Event('click', { bubbles: true, cancelable: true });
-      this.dispatchEvent(ev);
+      activate(this);
     }
     getBoundingClientRect() {
       return jsonParse(native.getRectJson(thisId(this)));
@@ -1016,6 +1045,242 @@ function installDom(global, native, options) {
     get offsetParent() {
       return this.parentElement;
     }
+  }
+
+  // —— 表单控件 ——
+  // 快照把控件的当前状态写成属性（checked、option 的 selected、value、textarea 的文本），
+  // 排版引擎按属性画出与浏览器实时状态相同的外观。
+  // 直接读宿主节点信息，脚本改写包装对象的 tagName 不影响控件判定。
+  function tagOf(id) {
+    const info = jsonParse(native.getNodeInfoJson(id));
+    return info.nodeType === 1 ? stringToUpperCase(info.tag) : '';
+  }
+  function inputType(id) {
+    const t = native.getAttr(id, 'type');
+    return t === null ? '' : stringToLowerCase(stringTrim(t));
+  }
+  function isCheckable(id) {
+    if (tagOf(id) !== 'INPUT') return false;
+    const t = inputType(id);
+    return t === 'checkbox' || t === 'radio';
+  }
+  function parentElementId(id) {
+    const p = native.getParent(id);
+    if (p == null || tagOf(p) === '') return null;
+    return p;
+  }
+  function closestTag(id, tag) {
+    for (let cur = parentElementId(id); cur !== null; cur = parentElementId(cur)) {
+      if (tagOf(cur) === tag) return cur;
+    }
+    return null;
+  }
+  function firstChildTag(id, tag) {
+    const kids = jsonParse(native.getChildrenJson(id));
+    for (let i = 0; i < kids.length; i++) {
+      if (tagOf(kids[i]) === tag) return kids[i];
+    }
+    return null;
+  }
+  // HTML「actually disabled」：自身 disabled，或位于 disabled 的 fieldset 内且不在其第一个 legend 里。
+  function isDisabledControl(id) {
+    const tag = tagOf(id);
+    if (tag !== 'INPUT' && tag !== 'BUTTON' && tag !== 'SELECT' && tag !== 'TEXTAREA') return false;
+    if (native.hasAttr(id, 'disabled')) return true;
+    let child = id;
+    for (let cur = parentElementId(id); cur !== null; cur = parentElementId(cur)) {
+      if (tagOf(cur) === 'FIELDSET' && native.hasAttr(cur, 'disabled') && firstChildTag(cur, 'LEGEND') !== child) {
+        return true;
+      }
+      child = cur;
+    }
+    return false;
+  }
+  // 同一单选组：同名、同表单属主的其它 radio。
+  function radioGroup(id) {
+    const out = newList();
+    const name = native.getAttr(id, 'name');
+    if (name === null || name === '') return out;
+    const form = closestTag(id, 'FORM');
+    const all = jsonParse(native.queryAllJson(documentHandle, 'input'));
+    for (let i = 0; i < all.length; i++) {
+      const other = all[i];
+      if (other !== id && inputType(other) === 'radio' && native.getAttr(other, 'name') === name &&
+          closestTag(other, 'FORM') === form) {
+        listPush(out, other);
+      }
+    }
+    return out;
+  }
+  function setChecked(id, flag) {
+    if (flag) native.setAttr(id, 'checked', '');
+    else native.removeAttr(id, 'checked');
+    if (flag && tagOf(id) === 'INPUT' && inputType(id) === 'radio') {
+      const group = radioGroup(id);
+      for (let i = 0; i < group.length; i++) native.removeAttr(group[i], 'checked');
+    }
+  }
+  // 去除并折叠 ASCII 空白。
+  function collapseSpace(raw) {
+    const parts = splitTokens(raw);
+    let out = '';
+    for (let i = 0; i < parts.length; i++) out += (i ? ' ' : '') + parts[i];
+    return out;
+  }
+  // select 的选项列表：子 option 与子 optgroup 下的 option。
+  function selectOptions(select) {
+    const out = newList();
+    const kids = jsonParse(native.getChildrenJson(select));
+    for (let i = 0; i < kids.length; i++) {
+      const tag = tagOf(kids[i]);
+      if (tag === 'OPTION') listPush(out, kids[i]);
+      else if (tag === 'OPTGROUP') {
+        const inner = jsonParse(native.getChildrenJson(kids[i]));
+        for (let j = 0; j < inner.length; j++) {
+          if (tagOf(inner[j]) === 'OPTION') listPush(out, inner[j]);
+        }
+      }
+    }
+    return out;
+  }
+  function optionSelect(option) {
+    let p = parentElementId(option);
+    if (p !== null && tagOf(p) === 'OPTGROUP') p = parentElementId(p);
+    return p !== null && tagOf(p) === 'SELECT' ? p : null;
+  }
+  function optionDisabled(option) {
+    if (native.hasAttr(option, 'disabled')) return true;
+    const p = parentElementId(option);
+    return p !== null && tagOf(p) === 'OPTGROUP' && native.hasAttr(p, 'disabled');
+  }
+  // 单选下拉框的选中项：最后一个带 selected 的选项，否则第一个未禁用的选项。
+  function selectedOption(select) {
+    if (select === null) return null;
+    const list = selectOptions(select);
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (native.hasAttr(list[i], 'selected')) return list[i];
+    }
+    if (native.hasAttr(select, 'multiple')) return null;
+    for (let i = 0; i < list.length; i++) {
+      if (!optionDisabled(list[i])) return list[i];
+    }
+    return null;
+  }
+  function optionValue(option) {
+    const v = native.getAttr(option, 'value');
+    return v === null ? collapseSpace(native.getText(option)) : v;
+  }
+  function setSelected(option, flag) {
+    const select = optionSelect(option);
+    if (flag && select !== null && !native.hasAttr(select, 'multiple')) {
+      const list = selectOptions(select);
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] !== option) native.removeAttr(list[i], 'selected');
+      }
+    }
+    if (flag) native.setAttr(option, 'selected', '');
+    else native.removeAttr(option, 'selected');
+  }
+  function readValue(id) {
+    const tag = tagOf(id);
+    if (tag === 'SELECT') {
+      const option = selectedOption(id);
+      return option === null ? '' : optionValue(option);
+    }
+    if (tag === 'TEXTAREA') return native.getText(id);
+    if (tag === 'OPTION') return optionValue(id);
+    const v = native.getAttr(id, 'value');
+    if (v === null) return isCheckable(id) ? 'on' : '';
+    return v;
+  }
+  function writeValue(id, val) {
+    const tag = tagOf(id);
+    if (tag === 'SELECT') {
+      const list = selectOptions(id);
+      let found = false;
+      for (let i = 0; i < list.length; i++) {
+        if (!found && optionValue(list[i]) === val) {
+          native.setAttr(list[i], 'selected', '');
+          found = true;
+        } else {
+          native.removeAttr(list[i], 'selected');
+        }
+      }
+      return;
+    }
+    if (tag === 'TEXTAREA') {
+      domResult(native.setText(id, val));
+      return;
+    }
+    native.setAttr(id, 'value', val);
+  }
+  function isLabelable(id) {
+    const tag = tagOf(id);
+    if (tag === 'INPUT') return inputType(id) !== 'hidden';
+    return tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'METER' ||
+      tag === 'PROGRESS';
+  }
+  function labeledControl(label) {
+    const forId = native.getAttr(label, 'for');
+    if (forId !== null) {
+      const target = native.getById(documentHandle, forId);
+      return target != null && isLabelable(target) ? target : null;
+    }
+    const all = jsonParse(native.queryAllJson(label, 'input, button, select, textarea, meter, progress'));
+    for (let i = 0; i < all.length; i++) {
+      if (isLabelable(all[i])) return all[i];
+    }
+    return null;
+  }
+  // label 的激活行为：单击落在 label 内（且不在其中的交互内容上）时，转交给关联控件。
+  function activateLabel(id) {
+    for (let cur = id; cur !== null; cur = parentElementId(cur)) {
+      const tag = tagOf(cur);
+      if (tag === 'LABEL') {
+        const control = labeledControl(cur);
+        if (control !== null && control !== id) activate(wrapNode(control));
+        return;
+      }
+      if (tag === 'A' || tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
+        return;
+      }
+    }
+  }
+  // 单击：禁用控件不派发；复选框 / 单选框先切换勾选（HTML legacy-pre-activation behavior），
+  // 事件被取消则恢复，否则依次派发 input、change；其余目标按 label 规则转发。
+  function activate(target) {
+    const id = thisId(target);
+    if (isDisabledControl(id)) return;
+    let checkable = false;
+    let was = false;
+    let previous = newList();
+    if (isCheckable(id)) {
+      was = native.hasAttr(id, 'checked');
+      if (inputType(id) === 'checkbox') {
+        checkable = true;
+        setChecked(id, !was);
+      } else if (!was) {
+        checkable = true;
+        const group = radioGroup(id);
+        for (let i = 0; i < group.length; i++) {
+          if (native.hasAttr(group[i], 'checked')) listPush(previous, group[i]);
+        }
+        setChecked(id, true);
+      }
+    }
+    const ev = new Event('click', { bubbles: true, cancelable: true });
+    reflectApply(originalDispatch, target, [ev]);
+    if (checkable) {
+      if (ev.defaultPrevented) {
+        setChecked(id, was);
+        for (let i = 0; i < previous.length; i++) native.setAttr(previous[i], 'checked', '');
+      } else {
+        emit(target, 'input', true);
+        emit(target, 'change', true);
+      }
+      return;
+    }
+    if (!ev.defaultPrevented && !isCheckable(id)) activateLabel(id);
   }
 
   let activeElement = null;
@@ -2422,9 +2687,7 @@ function installDom(global, native, options) {
       reflectApply(originalDispatch, wrapNode(id), [ev]);
     },
     dispatchClick(id) {
-      const target = wrapNode(id);
-      const ev = new Event('click', { bubbles: true, cancelable: true });
-      reflectApply(originalDispatch, target, [ev]);
+      activate(wrapNode(id));
     },
     dispatchFocus(id) {
       focusElement(wrapNode(id));
@@ -2434,7 +2697,7 @@ function installDom(global, native, options) {
     },
     dispatchValue(id, value) {
       const target = wrapNode(id);
-      native.setAttr(id, 'value', value);
+      writeValue(id, intrinsicString(value));
       emit(target, 'input', true);
       emit(target, 'change', true);
     },
