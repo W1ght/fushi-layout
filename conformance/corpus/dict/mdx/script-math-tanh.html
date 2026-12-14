@@ -3,42 +3,48 @@
 <head>
 <meta charset="utf-8">
 <meta name="fl-features" content="dict-mdx/scripts,dict-mdx/custom-properties,dict-mdx/box-decoration,dict-mdx/block-inline">
-<title>MDX entry sized by Math.tanh</title>
+<title>MDX frequency gauges eased by Math.tanh</title>
 <link rel="stylesheet" href="../../../fonts/fonts.css">
 <style>
-body { margin: 8px; font-family: var(--fl-font-latin); }
-:root { --bar: #2b6cb0; }
-.entry { border: 1px solid var(--bar); border-radius: 6px; padding: 8px; }
-.row { display: block; margin: 4px 0; }
-.bar { display: inline-block; height: 12px; background: var(--bar); vertical-align: middle; }
-.val { margin-left: 6px; font-size: 13px; }
+body { margin: 10px; font-family: var(--fl-font-latin); }
+:root { --gauge: #8a4b08; --track: #f3e3cf; }
+article { border-left: 3px solid var(--gauge); padding: 4px 10px; background: var(--track); }
+h1 { font-size: 18px; margin: 0 0 6px; }
+dl { margin: 0; }
+dt { font-weight: bold; font-size: 14px; }
+dd { margin: 2px 0 6px 12px; }
+.gauge { display: inline-block; height: 10px; border-radius: 3px; background: var(--gauge); }
+.num { display: block; font-size: 12px; color: #4a2a05; }
 </style>
 </head>
 <body>
-<div class="entry" id="e">
-<b>swell</b> <i>verb</i>
-<div class="row"><span class="bar"></span><span class="val"></span></div>
-<div class="row"><span class="bar"></span><span class="val"></span></div>
-<div class="row"><span class="bar"></span><span class="val"></span></div>
-<div class="row"><span class="bar"></span><span class="val"></span></div>
-</div>
+<article>
+<h1>swell</h1>
+<dl id="senses">
+<dt>verb</dt><dd data-k="0.7"></dd>
+<dt>noun</dt><dd data-k="1.29"></dd>
+<dt>adjective</dt><dd data-k="-0.51"></dd>
+<dt>idiom</dt><dd data-k="2.23"></dd>
+</dl>
+</article>
 <script>
-// 词典脚本用 Math.tanh 做缓动或压缩曲线时，结果直接进入样式。所选输入上，参考端 Chrome 158 调用的
-// glibc tanh（fdlibm 算法）与正确舍入的结果不同（-0.51 差两个 ulp）：把结果的最低 6 位二进制尾数映射成
-// 条宽，再写出完整十进制，任何一位不同都会改变 L1。
-(function () {
-  var view = new DataView(new ArrayBuffer(8));
-  function lowBits(x) {
-    view.setFloat64(0, x);
-    return view.getUint8(7) & 63;
-  }
-  var values = [Math.tanh(0.7), Math.tanh(1.29), Math.tanh(-0.51), Math.tanh(2.23)];
-  var rows = document.querySelectorAll('#e .row');
-  for (var i = 0; i < rows.length; i++) {
-    rows[i].querySelector('.bar').style.width = (16 + lowBits(values[i])) + 'px';
-    rows[i].querySelector('.val').textContent = String(values[i]);
-  }
-})();
+// 词条按使用频率画刻度条，频率经 Math.tanh 压缩。这些输入上，参考端 Chrome 158 调用的 glibc tanh
+// 与正确舍入结果差 1～2 ulp（-0.51 差两个）。结果最低 6 位尾数决定刻度条宽度，完整数值写在下面，
+// 任何一位不同都会改变 L1。
+var senses = document.querySelectorAll('#senses dd');
+for (var i = 0; i < senses.length; i++) {
+  var dd = senses[i];
+  var v = Math.tanh(Number(dd.getAttribute('data-k')));
+  var bytes = new Uint8Array(new Float64Array([v]).buffer);
+  var gauge = document.createElement('span');
+  gauge.className = 'gauge';
+  gauge.style.width = (20 + (bytes[0] & 63)) + 'px';
+  var num = document.createElement('span');
+  num.className = 'num';
+  num.textContent = 'tanh = ' + v;
+  dd.appendChild(gauge);
+  dd.appendChild(num);
+}
 </script>
 </body>
 </html>
