@@ -334,6 +334,39 @@ export const PAGE_FONT_REPORT_JS = String.raw`(() => {
     'lower-alpha': 'abcdefghijklmnopqrstuvwxyz.', 'lower-latin': 'abcdefghijklmnopqrstuvwxyz.',
     'upper-alpha': 'ABCDEFGHIJKLMNOPQRSTUVWXYZ.', 'upper-latin': 'ABCDEFGHIJKLMNOPQRSTUVWXYZ.',
     'lower-roman': 'ivxlcdm.', 'upper-roman': 'IVXLCDM.',
+    'lower-greek': 'αβγδεζηθικλμνξοπρστυφχψω.',
+    // CJK 计数器样式：符号 + 后缀 + 负号 + 回退样式（cjk-decimal）的字符，见 fl_engine counter_style.rs。
+    'cjk-decimal': '〇一二三四五六七八九、',
+    hiragana: 'あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん、',
+    katakana: 'アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン、',
+    'hiragana-iroha': 'いろはにほへとちりぬるをわかよたれそつねならむうゐのおくやまけふこえてあさきゆめみしゑひもせす、',
+    'katakana-iroha': 'イロハニホヘトチリヌルヲワカヨタレソツネナラムウヰノオクヤマケフコエテアサキユメミシヱヒモセス、',
+    'cjk-earthly-branch': '子丑寅卯辰巳午未申酉戌亥、〇一二三四五六七八九',
+    'cjk-heavenly-stem': '甲乙丙丁戊己庚辛壬癸、〇一二三四五六七八九',
+    'simp-chinese-informal': '零一二三四五六七八九十百千负、〇',
+    'simp-chinese-formal': '零壹贰叁肆伍陆柒捌玖拾佰仟负、〇一二三四五六七八九',
+    'trad-chinese-informal': '零一二三四五六七八九十百千負、〇',
+    'cjk-ideographic': '零一二三四五六七八九十百千負、〇',
+    'trad-chinese-formal': '零壹貳參肆伍陸柒捌玖拾佰仟負、〇一二三四五六七八九',
+    'japanese-informal': '〇一二三四五六七八九十百千マイナス、',
+    'japanese-formal': '零壱弐参四伍六七八九拾百阡マイナス、〇一二三四五六七八九',
+    'korean-hangul-formal': '영일이삼사오육칠팔구십백천마이너스, 〇一二三四五六七八九',
+    'korean-hanja-informal': '零一二三四五六七八九十百千마이너스, 〇',
+    'korean-hanja-formal': '零壹貳參四五六七八九拾百仟마이너스, 〇',
+  };
+  // quotes: auto 的 CLDR 引号（与 fl_engine quotes.rs 同表的子集），逐段截断语言标签查表。
+  const QUOTES = {
+    ja: '「」『』', zh: '“”‘’', zh_hant: '「」『』', ko: '“”‘’', en: '“”‘’',
+    fr: '«»«»', de: '„“‚‘', de_ch: '«»‹›', ru: '«»„“', es: '«»“”', it: '«»“”',
+  };
+  const autoQuotes = (lang) => {
+    let key = (lang || '').replace(/-/g, '_').toLowerCase();
+    while (key) {
+      if (QUOTES[key]) return QUOTES[key];
+      const at = key.lastIndexOf('_');
+      key = at < 0 ? '' : key.slice(0, at);
+    }
+    return '“”‘’';
   };
   const unescapeCss = (s) => s.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g, (_, hex, ch) => hex ? String.fromCodePoint(parseInt(hex, 16)) : ch);
   const langOf = (el) => (el.closest('[lang]')?.getAttribute('lang')) || undefined;
@@ -370,13 +403,20 @@ export const PAGE_FONT_REPORT_JS = String.raw`(() => {
     const c = cs.content;
     if (!c || c === 'none' || c === 'normal') return null;
     let s = '';
-    const re = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|attr\(\s*([^)\s]+)\s*\)|(open-quote|close-quote)|(counters?\()|(url\(|image-set\(|-webkit-image-set\(|(?:linear|radial|conic)-gradient\()/g;
+    const re = /(counters?)\(\s*[^,)\s]+\s*(?:,\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*)?(?:,\s*([\w-]+)\s*)?\)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|attr\(\s*([^)\s]+)\s*\)|(open-quote|close-quote)|(counters?\()|(url\(|image-set\(|-webkit-image-set\(|(?:linear|radial|conic)-gradient\()/g;
     let m;
     while ((m = re.exec(c))) {
-      if (m[1] !== undefined || m[2] !== undefined) s += unescapeCss(m[1] ?? m[2]);
-      else if (m[3]) s += el.getAttribute(m[3]) ?? '';
-      else if (m[4]) s += cs.quotes && cs.quotes !== 'auto' && cs.quotes !== 'none' ? (cs.quotes.match(/"((?:[^"\\]|\\.)*)"/g) || []).map((x) => unescapeCss(x.slice(1, -1))).join('') : '“”‘’';
-      else if (m[5]) s += '0123456789.';
+      if (m[1]) {
+        // counter(name, style) / counters(name, "sep", style)：按计数器样式取可能出现的字符。
+        const style = m[3] || 'decimal';
+        const t = style === 'none' ? '' : MARKERS[style];
+        if (t === undefined) unknown.push(where(el) + label + ' counter style: ' + style);
+        else s += t;
+        if (m[2]) s += unescapeCss(m[2].slice(1, -1));
+      } else if (m[4] !== undefined || m[5] !== undefined) s += unescapeCss(m[4] ?? m[5]);
+      else if (m[6]) s += el.getAttribute(m[6]) ?? '';
+      else if (m[7]) s += cs.quotes && cs.quotes !== 'auto' && cs.quotes !== 'none' ? (cs.quotes.match(/"((?:[^"\\]|\\.)*)"/g) || []).map((x) => unescapeCss(x.slice(1, -1))).join('') : (cs.quotes === 'none' ? '' : autoQuotes(langOf(el)));
+      else if (m[8]) s += '0123456789.';
     }
     if (s === '' && !/url\(|gradient|image-set/.test(c)) unknown.push(where(el) + label + ' content: ' + c);
     return s;

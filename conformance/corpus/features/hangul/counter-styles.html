@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="hangul/horizontal,hangul/counter-styles">
+<title>한국어 계수기 양식: 한글 정식, 한자 정식·약식, 음수와 범위 밖 대체</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-hangul), var(--fl-font-han-traditional); }
+ol { margin: 0 0 6px; padding-left: 8em; }
+.hangul { list-style-type: korean-hangul-formal; }
+.hanja { list-style-type: korean-hanja-informal; }
+.hanja-formal { list-style-type: korean-hanja-formal; }
+</style>
+</head>
+<body>
+<ol class="hangul" start="-1"><li>마이너스 일</li><li>영</li><li>일</li></ol>
+<ol class="hangul" start="110"><li>일백일십</li><li>일백일십일</li></ol>
+<ol class="hanja" start="10"><li>十</li><li>十一</li></ol>
+<ol class="hanja" start="1111"><li>千百十一</li></ol>
+<ol class="hanja-formal" start="21"><li>貳拾壹</li></ol>
+<ol class="hangul" start="9999"><li>구천구백구십구</li><li>범위 밖</li></ol>
+<p>사전 <q>뜻풀이 <q>예문</q></q></p>
+</body>
+</html>

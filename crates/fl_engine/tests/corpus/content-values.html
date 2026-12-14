@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>content 全部取值：attr()（含后备）、quotes 与 open/close-quote（按语言默认引号）、图片、替代文字</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin), var(--fl-font-japanese); font-size: 16px; }
+p { margin: 0 0 4px; }
+.attr::before { content: "[" attr(data-label) "] "; }
+.attr-fb::after { content: " <" attr(data-missing, "fallback") ">"; }
+.custom { quotes: "<<" ">>" "<" ">"; }
+.none { quotes: none; }
+.manual::before { content: open-quote "manual" close-quote " "; }
+.skip::before { content: no-open-quote; }
+.extra::after { content: close-quote close-quote "!"; }
+.img::before { content: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI4IiBoZWlnaHQ9IjgiPjxyZWN0IHdpZHRoPSI4IiBoZWlnaHQ9IjgiIGZpbGw9IiNjMDAiLz48L3N2Zz4=") " " / "red square"; }
+.alt::after { content: "★" / ""; }
+.mixed::before { content: "(" url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMiIgaGVpZ2h0PSI2Ij48cGF0aCBkPSJNMCAwSDEyTDYgNloiIGZpbGw9IiMzODMiLz48L3N2Zz4=") ")"; }
+</style>
+</head>
+<body>
+<p class="attr" data-label="tag">attr()</p>
+<p class="attr-fb">attr() with fallback</p>
+<p>English: <q>outer <q>inner <q>third</q></q></q></p>
+<p lang="ja">日本語：<q>外側<q>内側</q></q></p>
+<p lang="zh-Hans">简体：<q>外<q>内</q></q></p>
+<p lang="zh-Hant">繁體：<q>外<q>內</q></q></p>
+<p lang="zh-TW">zh-TW 截断到 zh：<q>外</q></p>
+<p lang="ko">한국어: <q>바깥<q>안</q></q></p>
+<p lang="fr">Français : <q>dehors <q>dedans</q></q></p>
+<p lang="de">Deutsch: <q>außen <q>innen</q></q></p>
+<p lang="de-CH">Schweiz: <q>aussen <q>innen</q></q></p>
+<p lang="ru">Русский: <q>внешний <q>внутренний</q></q></p>
+<p class="custom">custom: <q>a <q>b <q>c</q></q></q></p>
+<p class="none">none: <q>no marks</q></p>
+<p class="manual">open-quote/close-quote on ::before</p>
+<p><span class="skip">no-open-quote raises depth </span><q>second level</q></p>
+<p class="extra">close at depth 0</p>
+<p class="img">image in ::before with alt text</p>
+<p class="alt">alt text is not rendered</p>
+<p class="mixed">image between strings</p>
+</body>
+</html>

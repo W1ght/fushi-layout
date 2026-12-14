@@ -260,6 +260,10 @@
       "pass": 6,
       "total": 6
     },
+    "han-simplified/counter-styles": {
+      "pass": 0,
+      "total": 6
+    },
     "han-simplified/font-fallback": {
       "pass": 6,
       "total": 6
@@ -284,6 +288,10 @@
       "pass": 6,
       "total": 6
     },
+    "han-traditional/counter-styles": {
+      "pass": 0,
+      "total": 6
+    },
     "han-traditional/font-fallback": {
       "pass": 6,
       "total": 6
@@ -306,6 +314,10 @@
     },
     "han-traditional/vertical": {
       "pass": 6,
+      "total": 6
+    },
+    "hangul/counter-styles": {
+      "pass": 0,
       "total": 6
     },
     "hangul/font-fallback": {
@@ -338,6 +350,10 @@
     },
     "hebrew/marks": {
       "pass": 6,
+      "total": 6
+    },
+    "japanese/counter-styles": {
+      "pass": 0,
       "total": 6
     },
     "japanese/emphasis-marks": {

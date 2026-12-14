@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>CJK 计数器样式（CSS Counter Styles 3 §7.1 复杂算法）：边界值、负数与范围外回退</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese), var(--fl-font-hangul); font-size: 14px; }
+div { margin: 0 0 4px; }
+b { font-weight: 400; margin-right: 6px; }
+ol { margin: 0 0 4px; padding-left: 7em; }
+.in { list-style-position: inside; }
+.s0 b::after { content: counter(v, cjk-ideographic); }
+.s1 b::after { content: counter(v, simp-chinese-informal); }
+.s2 b::after { content: counter(v, simp-chinese-formal); }
+.s3 b::after { content: counter(v, trad-chinese-informal); }
+.s4 b::after { content: counter(v, trad-chinese-formal); }
+.s5 b::after { content: counter(v, japanese-informal); }
+.s6 b::after { content: counter(v, japanese-formal); }
+.s7 b::after { content: counter(v, korean-hangul-formal); }
+.s8 b::after { content: counter(v, korean-hanja-informal); }
+.s9 b::after { content: counter(v, korean-hanja-formal); }
+.s10 b::after { content: counter(v, cjk-decimal); }
+.s11 b::after { content: counter(v, cjk-earthly-branch); }
+.s12 b::after { content: counter(v, cjk-heavenly-stem); }
+</style>
+</head>
+<body>
+<div class="s0">cjk-ideographic: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s1">simp-chinese-informal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s2">simp-chinese-formal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s3">trad-chinese-informal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s4">trad-chinese-formal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s5">japanese-informal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s6">japanese-formal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s7">korean-hangul-formal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s8">korean-hanja-informal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s9">korean-hanja-formal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s10">cjk-decimal: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s11">cjk-earthly-branch: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<div class="s12">cjk-heavenly-stem: <b style="counter-reset: v 0">0=</b><b style="counter-reset: v 1">1=</b><b style="counter-reset: v 10">10=</b><b style="counter-reset: v 11">11=</b><b style="counter-reset: v 19">19=</b><b style="counter-reset: v 20">20=</b><b style="counter-reset: v 101">101=</b><b style="counter-reset: v 110">110=</b><b style="counter-reset: v 1001">1001=</b><b style="counter-reset: v 1010">1010=</b><b style="counter-reset: v 2026">2026=</b><b style="counter-reset: v 9999">9999=</b><b style="counter-reset: v 10000">10000=</b><b style="counter-reset: v -7">-7=</b><b style="counter-reset: v -10000">-10000=</b></div>
+<ol style="list-style-type: simp-chinese-informal" start="9"><li>九</li><li>十</li><li>十一</li></ol>
+<ol style="list-style-type: simp-chinese-informal" start="-1" class="in"><li>負</li><li>零</li></ol>
+<ol style="list-style-type: trad-chinese-formal" start="9"><li>九</li><li>十</li><li>十一</li></ol>
+<ol style="list-style-type: trad-chinese-formal" start="-1" class="in"><li>負</li><li>零</li></ol>
+<ol style="list-style-type: japanese-formal" start="9"><li>九</li><li>十</li><li>十一</li></ol>
+<ol style="list-style-type: japanese-formal" start="-1" class="in"><li>負</li><li>零</li></ol>
+<ol style="list-style-type: korean-hangul-formal" start="9"><li>九</li><li>十</li><li>十一</li></ol>
+<ol style="list-style-type: korean-hangul-formal" start="-1" class="in"><li>負</li><li>零</li></ol>
+<ol style="list-style-type: korean-hanja-informal" start="9"><li>九</li><li>十</li><li>十一</li></ol>
+<ol style="list-style-type: korean-hanja-informal" start="-1" class="in"><li>負</li><li>零</li></ol>
+</body>
+</html>

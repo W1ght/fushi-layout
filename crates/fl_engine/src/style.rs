@@ -26,6 +26,8 @@ mod effects;
 pub(crate) mod gradient;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
+#[path = "list_ordinal.rs"]
+mod list_ordinal;
 #[path = "media.rs"]
 mod media;
 #[path = "nth.rs"]
@@ -34,6 +36,8 @@ mod nth;
 mod position_style;
 #[path = "quirks.rs"]
 mod quirks;
+#[path = "quotes.rs"]
+pub(crate) mod quotes;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
 #[path = "svg_color.rs"]
@@ -83,7 +87,7 @@ pub enum BoxSizing {
     BorderBox,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListStyleType {
     Disc,
     None,
@@ -91,8 +95,9 @@ pub enum ListStyleType {
     DisclosureOpen,
     Circle,
     Square,
-    /// 文字型计数器标记（decimal、lower-alpha、cjk-decimal 等预定义计数器样式）。
-    Counter(crate::counter_style::CounterStyle),
+    /// 文字型计数器标记：预定义或 `@counter-style` 样式名，或 `symbols()` 匿名样式的原文。
+    /// 文字在级联结束后由 [`crate::counter_style::CounterStyleMap`] 生成（见 `marker_counter`）。
+    Counter(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +413,12 @@ pub struct ComputedStyle {
     pub(crate) marker_string: Option<String>,
     pub(crate) marker_ordinal: i32,
     marker_override: bool,
+    /// `list-style-image` 的图片地址（继承属性）。
+    pub(crate) list_style_image: Option<std::sync::Arc<str>>,
+    /// 计数器标记文字 (prefix + 表示, suffix)，级联后按列表项序号生成；不继承。
+    pub(crate) marker_counter: Option<(String, String)>,
+    /// `quotes`（继承属性）。
+    pub(crate) quotes: quotes::Quotes,
     pub white_space: WhiteSpace,
     pub(crate) baseline_shift: f64,
     pub(crate) align_middle: bool,
@@ -528,6 +539,9 @@ impl ComputedStyle {
             marker_string: None,
             marker_ordinal: 1,
             marker_override: false,
+            list_style_image: None,
+            marker_counter: None,
+            quotes: quotes::Quotes::Auto,
             white_space: WhiteSpace::Normal,
             baseline_shift: 0.,
             align_middle: false,
@@ -640,11 +654,14 @@ impl ComputedStyle {
             table: parent.table.inherited(),
             box_sizing: BoxSizing::ContentBox,
             object_fit_contain: false,
-            list_style_type: parent.list_style_type,
+            list_style_type: parent.list_style_type.clone(),
             list_style_position: parent.list_style_position,
             marker_string: parent.marker_string.clone(),
             marker_ordinal: 1,
             marker_override: false,
+            list_style_image: parent.list_style_image.clone(),
+            marker_counter: None,
+            quotes: parent.quotes.clone(),
             white_space: parent.white_space,
             baseline_shift: 0.,
             align_middle: false,
@@ -851,6 +868,8 @@ pub struct StyleEngine {
     fonts: FontRegistry,
     next_order: usize,
     layer_names: Vec<String>,
+    /// `@counter-style` 规则：(媒体条件, 层, 规则)，按出现顺序。
+    counter_styles: Vec<(Vec<String>, u32, crate::counter_style::CounterStyleRule)>,
 }
 
 /// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
@@ -870,6 +889,7 @@ pub fn load_document_styles(
         fonts: FontRegistry::new(),
         next_order: 0,
         layer_names: Vec::new(),
+        counter_styles: Vec::new(),
     };
 
     // 1. UA 默认样式表（对齐 Chromium html.css 核心块/行内/外边距/details/button 规则）。
@@ -990,6 +1010,21 @@ impl StyleEngine {
                 load_font_face_rule(body, css_dir, fonts);
                 continue;
             }
+            if let Some(name) = strip_prefix_ci(header, "@counter-style") {
+                // CSS Counter Styles 3 §3：名字非法或符号不满足 system 要求时整条规则无效。
+                if origin == Origin::Author && name.starts_with(char::is_whitespace) {
+                    let descriptors: Vec<(String, String)> = parse_declarations(body)
+                        .into_iter()
+                        .map(|d| (d.key, d.value))
+                        .collect();
+                    if let Some(rule) =
+                        crate::counter_style::CounterStyleRule::parse(name, &descriptors)
+                    {
+                        self.counter_styles.push((Vec::new(), layer, rule));
+                    }
+                }
+                continue;
+            }
             if let Some(layer_name) = strip_prefix_ci(header, "@layer") {
                 // 块式 `@layer name { ... }`：内部规则归入该层（每个匿名层各自独立）。
                 let name = layer_name.trim();
@@ -1005,9 +1040,13 @@ impl StyleEngine {
             if let Some(condition) = strip_prefix_ci(header, "@media") {
                 // 视口在 compute_tree_with_viewport 时才确定；保留规则原始顺序与层。
                 let start = self.rules.len();
+                let counter_start = self.counter_styles.len();
                 self.parse_stylesheet(body, origin, layer, css_dir, fonts);
                 for rule in &mut self.rules[start..] {
                     rule.media.push(condition.to_ascii_lowercase());
+                }
+                for (media, _, _) in &mut self.counter_styles[counter_start..] {
+                    media.push(condition.to_ascii_lowercase());
                 }
                 continue;
             }
@@ -1085,16 +1124,48 @@ impl StyleEngine {
                 &mut styles,
                 None,
             );
-            generated::number_items(dom, &mut styles);
+            list_ordinal::number_items(dom, &mut styles);
+            let map = self.counter_style_map(viewport_w, viewport_h);
             if styles.values().any(|s| {
                 s.generated
                     .iter()
                     .any(|(_, _, v)| v.counter_content.is_some())
             }) {
-                counters::resolve(dom, root, &mut styles);
+                counters::resolve(dom, root, &mut styles, &map);
+            }
+            // 计数器标记文字：列表项序号按其 list-style-type 的计数器样式生成。
+            for style in styles.values_mut() {
+                if style.display != Display::ListItem {
+                    continue;
+                }
+                if let ListStyleType::Counter(name) = &style.list_style_type {
+                    style.marker_counter = Some(map.marker_text(name, style.marker_ordinal));
+                }
             }
         }
         styles
+    }
+
+    /// 当前视口下生效的 `@counter-style` 规则组成的样式表。同名规则按
+    /// (层, 出现顺序) 取胜者：未分层规则排在全部具名层之后（CSS Cascade 5 §6.4）。
+    fn counter_style_map(
+        &self,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> crate::counter_style::CounterStyleMap {
+        let mut active: Vec<(u32, usize, &crate::counter_style::CounterStyleRule)> = self
+            .counter_styles
+            .iter()
+            .enumerate()
+            .filter(|(_, (media, _, _))| {
+                media
+                    .iter()
+                    .all(|q| media::matches(q, viewport_w, viewport_h))
+            })
+            .map(|(order, (_, layer, rule))| (*layer, order, rule))
+            .collect();
+        active.sort_by_key(|&(layer, order, _)| (layer, order));
+        crate::counter_style::CounterStyleMap::with_rules(active.into_iter().map(|(_, _, r)| r))
     }
 
     fn compute_node(
@@ -1471,15 +1542,15 @@ impl StyleEngine {
                         generated::Text::default()
                     }
                     _ => {
-                        let content = generated::text(&raw, dom, id, |_| 0)?;
+                        let content = generated::text(&raw, dom, id, &mut generated::Pending)?;
                         style.marker_override = true;
                         content
                     }
                 }
             } else {
-                generated::text(&raw, dom, id, |_| 0)?
+                generated::text(&raw, dom, id, &mut generated::Pending)?
             };
-            if raw.to_ascii_lowercase().contains("counter(") {
+            if generated::needs_resolution(&raw) {
                 style.counter_content = Some(raw);
             }
             return Some((text, style));
@@ -1610,11 +1681,15 @@ const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 const UA_STYLESHEET: &str = r#"
 head, title, meta, link, style, script, template, noscript, rp { display: none; }
 html, body, div, p, ul, ol, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre, details, summary, hr, figure, figcaption, dl, dt, dd, nav, aside { display: block; }
-ul, ol { margin-block-start: 1em; margin-block-end: 1em; padding-inline-start: 40px; }
-ul { list-style-type: disc; }
+ul, ol, menu, dir { display: block; margin-block-start: 1em; margin-block-end: 1em; padding-inline-start: 40px; }
+ul, menu, dir { list-style-type: disc; }
 ol { list-style-type: decimal; }
-ul ul, ol ul, ul ol, ol ol { margin-block-start: 0; margin-block-end: 0; }
+:is(dir, dl, menu, ol, ul) dir, :is(dir, dl, menu, ol, ul) dl, :is(dir, dl, menu, ol, ul) menu, :is(dir, dl, menu, ol, ul) ol, :is(dir, dl, menu, ol, ul) ul { margin-block-start: 0; margin-block-end: 0; }
+:is(dir, menu, ol, ul) dir, :is(dir, menu, ol, ul) menu, :is(dir, menu, ol, ul) ul { list-style-type: circle; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) dir, :is(dir, menu, ol, ul) :is(dir, menu, ol, ul) menu, :is(dir, menu, ol, ul) :is(dir, menu, ol, ul) ul { list-style-type: square; }
 li { display: list-item; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
 table { display: table; border-spacing: 2px; box-sizing: border-box; }
 caption { display: table-caption; text-align: center; }
 thead { display: table-header-group; }
@@ -1710,6 +1785,7 @@ fn apply_declaration(
         || apply_margin_padding_declaration(style, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
         || counters::apply(style, key, val)
+        || quotes::apply(style, parent, key, val)
         || columns::apply(style, parent, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
@@ -1794,14 +1870,34 @@ fn apply_display_declaration(
             };
         }
         "list-style" | "list-style-type" => {
-            if val.eq_ignore_ascii_case("inherit") {
-                style.list_style_type = parent.list_style_type;
+            if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
+                style.list_style_type = parent.list_style_type.clone();
                 style.marker_string.clone_from(&parent.marker_string);
                 if key == "list-style" {
                     style.list_style_position = parent.list_style_position;
+                    style.list_style_image.clone_from(&parent.list_style_image);
                 }
             } else {
+                if key == "list-style" {
+                    // 简写把未出现的子属性重置为初始值（disc / outside / none）。
+                    style.list_style_type = ListStyleType::Disc;
+                    style.marker_string = None;
+                    style.list_style_position = ListStylePosition::Outside;
+                    style.list_style_image = None;
+                }
                 for token in split_top_level_ws(val) {
+                    if key == "list-style" {
+                        if let Some(p) = parse_list_style_position(token) {
+                            style.list_style_position = p;
+                            continue;
+                        }
+                        if !token.eq_ignore_ascii_case("none") {
+                            if let Some(url) = parse_list_style_image(token) {
+                                style.list_style_image = url;
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(t) = parse_list_style_type(token) {
                         style.list_style_type = t;
                         style.marker_string = None;
@@ -1810,12 +1906,17 @@ fn apply_display_declaration(
                             style.marker_string = Some(text);
                             style.list_style_type = ListStyleType::None;
                         }
-                    } else if key == "list-style" {
-                        if let Some(p) = parse_list_style_position(token) {
-                            style.list_style_position = p;
-                        }
                     }
                 }
+            }
+        }
+        "list-style-image" => {
+            if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
+                style.list_style_image.clone_from(&parent.list_style_image);
+            } else if val.eq_ignore_ascii_case("initial") {
+                style.list_style_image = None;
+            } else if let Some(url) = parse_list_style_image(val) {
+                style.list_style_image = url;
             }
         }
         "list-style-position" => {
@@ -3105,15 +3206,35 @@ fn apply_transform_origin(style: &mut ComputedStyle, val: &str, ctx: LengthConte
 }
 
 fn parse_list_style_type(val: &str) -> Option<ListStyleType> {
-    match val.trim().to_ascii_lowercase().as_str() {
+    let val = val.trim();
+    match val.to_ascii_lowercase().as_str() {
         "none" => Some(ListStyleType::None),
         "disc" => Some(ListStyleType::Disc),
         "circle" => Some(ListStyleType::Circle),
         "square" => Some(ListStyleType::Square),
         "disclosure-closed" => Some(ListStyleType::DisclosureClosed),
         "disclosure-open" => Some(ListStyleType::DisclosureOpen),
-        other => crate::counter_style::CounterStyle::parse(other).map(ListStyleType::Counter),
+        "initial" => Some(ListStyleType::Disc),
+        // `symbols()` 匿名样式与任意 `<counter-style-name>`；未定义的名字在生成时按 decimal。
+        lower if lower.starts_with("symbols(") => {
+            crate::counter_style::anonymous(val).map(|_| ListStyleType::Counter(val.to_owned()))
+        }
+        _ if crate::counter_style::is_custom_ident(val) => Some(ListStyleType::Counter(
+            crate::counter_style::normalize_name(val).into_owned(),
+        )),
+        _ => None,
     }
+}
+
+/// `list-style-image`：`none` 或 `url()`。返回 `Some(None)` 表示 none。
+fn parse_list_style_image(val: &str) -> Option<Option<std::sync::Arc<str>>> {
+    let val = val.trim();
+    if val.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    let inner = strip_prefix_ci(val, "url(")?.strip_suffix(')')?.trim();
+    let url = unquote(inner);
+    (!url.is_empty()).then(|| Some(std::sync::Arc::from(url)))
 }
 
 fn parse_list_style_position(val: &str) -> Option<ListStylePosition> {

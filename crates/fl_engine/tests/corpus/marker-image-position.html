@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>::marker 样式与定位：list-style-position、list-style-image（有 / 无固有尺寸）、::marker content</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+ul, ol { width: 300px; margin: 0 0 6px; padding-left: 3em; }
+.sq { list-style-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI4IiBoZWlnaHQ9IjgiPjxyZWN0IHdpZHRoPSI4IiBoZWlnaHQ9IjgiIGZpbGw9IiNjMDAiLz48L3N2Zz4="); }
+.ratio { list-style-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMCAxMCI+PHJlY3Qgd2lkdGg9IjIwIiBoZWlnaHQ9IjEwIiBmaWxsPSIjMDZjIi8+PC9zdmc+"); }
+.short { list-style: inside url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMiIgaGVpZ2h0PSI2Ij48cGF0aCBkPSJNMCAwSDEyTDYgNloiIGZpbGw9IiMzODMiLz48L3N2Zz4=") square; }
+.broken { list-style-image: url("missing-marker.png"); list-style-type: lower-alpha; }
+.reset { list-style: lower-roman; }
+.in { list-style-position: inside; }
+.rtl { direction: rtl; }
+.big::marker { font-size: 24px; color: #b00; }
+.styled li::marker { color: #06c; font-weight: 700; letter-spacing: 2px; }
+.text li::marker { content: "→ "; }
+.img li::marker { content: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI4IiBoZWlnaHQ9IjgiPjxyZWN0IHdpZHRoPSI4IiBoZWlnaHQ9IjgiIGZpbGw9IiNjMDAiLz48L3N2Zz4="); }
+.none li::marker { content: none; }
+</style>
+</head>
+<body>
+<ul class="sq"><li>outside image</li><li class="big">bigger marker font</li></ul>
+<ul class="sq in"><li>inside image</li></ul>
+<ul class="ratio"><li>ratio-only image, default size</li></ul>
+<ul class="short"><li>shorthand inside + image</li></ul>
+<ul class="short reset"><li>shorthand resets image</li></ul>
+<ol class="broken"><li>undecodable image falls back to type</li></ol>
+<ul class="sq rtl"><li>rtl outside image</li></ul>
+<ul class="sq rtl in"><li>rtl inside image</li></ul>
+<ol class="styled"><li>styled ::marker</li><li>styled ::marker</li></ol>
+<ol class="text"><li>string ::marker</li></ol>
+<ol class="img"><li>image ::marker content</li></ol>
+<ol class="none"><li>content: none</li></ol>
+<ol class="rtl" style="list-style-type: upper-roman"><li>rtl roman</li><li>rtl roman</li></ol>
+</body>
+</html>

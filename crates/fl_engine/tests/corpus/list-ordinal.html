@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>列表序号：ol 的 reversed / start、li 的 value、counter-set / counter-increment list-item、列表所有者与嵌套样式</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+ol, ul, menu { margin: 0 0 4px; }
+.step li { counter-increment: list-item 3; }
+.set li:nth-child(3) { counter-set: list-item 40; }
+.item { display: list-item; list-style-type: decimal; margin-left: 2em; }
+.content li::before { content: "(" counter(list-item) ") "; }
+.marker li::marker { content: counter(list-item, lower-roman) " → "; }
+</style>
+</head>
+<body>
+<ol reversed><li>3</li><li>2</li><li>1</li></ol>
+<ol reversed start="10"><li>10</li><li value="4">4</li><li>3</li></ol>
+<ol start=" -2x"><li>-2</li><li>-1</li><li>0</li></ol>
+<ol start="abc"><li>start ignored</li><li>2</li></ol>
+<ol><li value="7">7</li><li>8</li><li value="+2">2</li><li value="oops">3</li></ol>
+<ol class="step"><li>3</li><li>6</li><li value="1">1</li><li>4</li></ol>
+<ol class="set"><li>1</li><li>2</li><li>40</li><li>41</li></ol>
+<ol reversed><li>five items</li><li style="display:none">hidden</li><li>b<ol><li>nested 1</li></ol></li><li style="list-style-position: inside">c<div><span style="display:list-item; list-style-position: inside">d (list-item in div)</span></div></li><li>e</li></ol>
+<ul><li>disc<ul><li>circle<ul><li>square<ol><li>decimal<ul><li>square</li></ul></li></ol></li></ul></li></ul></li></ul>
+<menu><li>menu is a list owner</li><li>2</li></menu>
+<div><p class="item">no owner 1</p><p class="item">no owner 2</p><section><p class="item">new parent 1</p></section></div>
+<ol class="content"><li>content</li><li value="9">content</li></ol>
+<ol class="marker" start="3"><li>marker</li><li>marker</li></ol>
+</body>
+</html>
