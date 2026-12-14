@@ -139,6 +139,7 @@ mod tests {
                     color: [239, 239, 239, 255],
                     bleed: None,
                     transformed: false,
+                    source: None,
                 },
                 Command::Box {
                     rect: outer,
@@ -147,6 +148,7 @@ mod tests {
                     color: [118, 118, 118, 255],
                     bleed: None,
                     transformed: false,
+                    source: None,
                 },
             ]
         };

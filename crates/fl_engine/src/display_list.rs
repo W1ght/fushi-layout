@@ -38,6 +38,9 @@ pub enum DisplayItem {
         color: [u8; 4],
         baseline_y: f64,
         glyphs: Vec<PositionedGlyph>,
+        /// 光栅流水线源色（见 fl-display/2 `glyph_run.source`）；旧版显示列表 JSON 不输出。
+        #[serde(skip)]
+        source: Option<[f32; 4]>,
     },
     /// 文本装饰线（下划线 / 删除线）。
     TextDecoration {
@@ -46,6 +49,9 @@ pub enum DisplayItem {
         width: f64,
         thickness: f64,
         color: [u8; 4],
+        /// 光栅流水线源色（见 fl-display/2 `box.source`）；旧版显示列表 JSON 不输出。
+        #[serde(skip)]
+        source: Option<[f32; 4]>,
     },
 }
 

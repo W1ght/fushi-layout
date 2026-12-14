@@ -613,6 +613,7 @@ impl Scene {
                     color,
                     dash,
                     round_cap,
+                    source,
                 } => {
                     // 描边线宽与虚线段长是标量：只在两轴等比的轴对齐仿射下能精确表达，
                     // 其余仿射下不绘制（与图片相同，见模块说明）。
@@ -625,6 +626,7 @@ impl Scene {
                             color: *color,
                             dash: dash.map(|d| d.map(|v| v * k)),
                             round_cap: *round_cap,
+                            source: *source,
                         });
                     }
                 }
@@ -635,6 +637,7 @@ impl Scene {
                     color,
                     bleed,
                     transformed,
+                    source,
                 } => {
                     if axis {
                         // 渗色规避原样带过，内缩宽度同边框宽度一样映射；ClipLayer 的命令数不变
@@ -655,6 +658,7 @@ impl Scene {
                             color: *color,
                             bleed,
                             transformed: *transformed || scaled,
+                            source: *source,
                         });
                     } else {
                         run.add_box(&m, rect, radii, *widths, *color);
@@ -669,6 +673,42 @@ impl Scene {
                         self.image(src, axis_rect(&m, rect));
                     }
                 }
+                // 源矩形在图片自然坐标里，不随嵌入变换；目标矩形、图块与间隔按轴映射。
+                Command::ImageRect {
+                    resource,
+                    rect,
+                    source,
+                    interpolation,
+                } => {
+                    let Some(src) = child.frame.images.get(*resource) else {
+                        continue;
+                    };
+                    if axis && ma > 0. && md > 0. {
+                        self.image_rect(src, axis_rect(&m, rect), *source, *interpolation);
+                    }
+                }
+                Command::ImagePattern {
+                    resource,
+                    area,
+                    tile,
+                    gap,
+                    source,
+                    interpolation,
+                } => {
+                    let Some(src) = child.frame.images.get(*resource) else {
+                        continue;
+                    };
+                    if axis && ma > 0. && md > 0. {
+                        self.image_pattern(
+                            src,
+                            axis_rect(&m, area),
+                            axis_rect(&m, tile),
+                            [gap[0] * ma, gap[1] * md],
+                            *source,
+                            *interpolation,
+                        );
+                    }
+                }
                 Command::GlyphRun {
                     font,
                     font_size,
@@ -676,6 +716,7 @@ impl Scene {
                     color,
                     linear,
                     glyphs,
+                    source,
                 } => {
                     run.flush(self, &m);
                     let Some(&font) = fonts.get(*font) else {
@@ -689,6 +730,7 @@ impl Scene {
                         color: *color,
                         linear,
                         glyphs,
+                        source: *source,
                     });
                 }
                 // 笔宽在字形线性变换之前给出，随复合后的 linear 一起变换，原样保留。
@@ -700,6 +742,7 @@ impl Scene {
                     width,
                     linear,
                     glyphs,
+                    source,
                 } => {
                     run.flush(self, &m);
                     let Some(&font) = fonts.get(*font) else {
@@ -714,6 +757,7 @@ impl Scene {
                         width: *width,
                         linear,
                         glyphs,
+                        source: *source,
                     });
                 }
             }
@@ -803,6 +847,7 @@ impl Scene {
                     color,
                     baseline_y,
                     glyphs,
+                    source,
                 } => {
                     let Some((_, font)) = child.legacy_fonts.iter().find(|(f, _)| f == font_family)
                     else {
@@ -830,6 +875,7 @@ impl Scene {
                         color: *color,
                         baseline_y: m[5] + baseline_y * m[3],
                         glyphs,
+                        source: *source,
                     });
                 }
                 DisplayItem::TextDecoration {
@@ -838,6 +884,7 @@ impl Scene {
                     width,
                     thickness,
                     color,
+                    source,
                 } => {
                     let line = axis_rect(
                         m,
@@ -855,6 +902,7 @@ impl Scene {
                             width: r.width,
                             thickness: r.height,
                             color: *color,
+                            source: *source,
                         });
                     }
                 }

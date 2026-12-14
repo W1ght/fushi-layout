@@ -89,9 +89,15 @@ impl Default for TextStroke {
 
 impl TextStroke {
     /// 描边的使用值：宽度为正时返回 `(宽度, 颜色)`。
+    #[cfg(test)]
     pub(crate) fn resolve(self, current: [u8; 4]) -> Option<(f64, [u8; 4])> {
-        (self.width > 0. && self.width.is_finite())
-            .then(|| (self.width, self.color.resolve(current)))
+        self.cascaded()
+            .map(|(width, color)| (width, color.resolve(current)))
+    }
+
+    /// 宽度为正时返回 `(宽度, 颜色的级联值)`。
+    pub(crate) fn cascaded(self) -> Option<(f64, CascadedColor)> {
+        (self.width > 0. && self.width.is_finite()).then_some((self.width, self.color))
     }
 }
 
@@ -120,8 +126,9 @@ impl Decoration {
         }
     }
 
-    pub fn color(self, color: [u8; 4]) -> [u8; 4] {
-        self.color.unwrap_or(CascadedColor::Current).resolve(color)
+    /// `text-decoration-color` 的级联值（缺省为 currentColor）。
+    pub(crate) fn cascaded_color(self) -> CascadedColor {
+        self.color.unwrap_or(CascadedColor::Current)
     }
 
     /// Blink `TextDecorationThickness::Resolve` 加 `TextDecorationInfo::ComputeThickness`：

@@ -270,9 +270,10 @@ fn content_bounds(commands: &[Command]) -> Option<[f64; 4]> {
             continue;
         }
         match cmd {
-            Command::Box { rect, .. } | Command::Image { rect, .. } => {
-                union(&mut acc, rect_box(rect))
-            }
+            Command::Box { rect, .. }
+            | Command::Image { rect, .. }
+            | Command::ImageRect { rect, .. }
+            | Command::ImagePattern { area: rect, .. } => union(&mut acc, rect_box(rect)),
             Command::GlyphRun {
                 font_size, glyphs, ..
             } => {
@@ -409,6 +410,7 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             color,
             bleed,
             transformed,
+            source,
         } => Command::Box {
             rect: rect(r),
             radii: radii(k),
@@ -426,10 +428,38 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
                 other => other,
             }),
             transformed: *transformed,
+            source: *source,
         },
         Command::Image { resource, rect: r } => Command::Image {
             resource: *resource,
             rect: rect(r),
+        },
+        // 源矩形在图片自然坐标里，不随绘制空间缩放；图块间隔按轴缩放。
+        Command::ImageRect {
+            resource,
+            rect: r,
+            source,
+            interpolation,
+        } => Command::ImageRect {
+            resource: *resource,
+            rect: rect(r),
+            source: *source,
+            interpolation: *interpolation,
+        },
+        Command::ImagePattern {
+            resource,
+            area,
+            tile,
+            gap,
+            source,
+            interpolation,
+        } => Command::ImagePattern {
+            resource: *resource,
+            area: rect(area),
+            tile: rect(tile),
+            gap: [gap[0] * sx, gap[1] * sy],
+            source: *source,
+            interpolation: *interpolation,
         },
         // 字形描边的笔宽在字形线性变换之前给出，随 linear 一起缩放（同绘制端）。
         Command::GlyphStroke {
@@ -440,7 +470,9 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             width,
             linear: [a, b, c, d],
             glyphs,
+            source,
         } => Command::GlyphStroke {
+            source: *source,
             font: *font,
             font_size: *font_size,
             font_weight: *font_weight,
@@ -466,7 +498,9 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             color,
             linear: [a, b, c, d],
             glyphs,
+            source,
         } => Command::GlyphRun {
+            source: *source,
             font: *font,
             font_size: *font_size,
             font_weight: *font_weight,
@@ -552,9 +586,11 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             color,
             dash,
             round_cap,
+            source,
         } => {
             let scale = (sx * sy).sqrt();
             Command::Stroke {
+                source: *source,
                 rect: rect(r),
                 radii: radii(k),
                 width: width * scale,
@@ -611,29 +647,6 @@ fn raster_scale(device: &Projective, dpr: f64) -> f64 {
     } else {
         dpr
     }
-}
-
-/// Skia `SkFilterMode::kLinear` 的双线性采样，纹理坐标夹取到边缘（瓦片纹理 clamp）。
-fn sample(src: &Pixmap, u: f64, v: f64) -> [f64; 4] {
-    let (w, h) = (i64::from(src.width()), i64::from(src.height()));
-    let (u, v) = (u - 0.5, v - 0.5);
-    let (x0, y0) = (u.floor(), v.floor());
-    let (fx, fy) = (u - x0, v - y0);
-    let (x0, y0) = (x0 as i64, y0 as i64);
-    let data = src.data();
-    let texel = |x: i64, y: i64| -> [f64; 4] {
-        let (x, y) = (x.clamp(0, w - 1), y.clamp(0, h - 1));
-        let i = ((y * w + x) * 4) as usize;
-        [0, 1, 2, 3].map(|c| f64::from(data[i + c]))
-    };
-    let (a, b, c, d) = (
-        texel(x0, y0),
-        texel(x0 + 1, y0),
-        texel(x0, y0 + 1),
-        texel(x0 + 1, y0 + 1),
-    );
-    [0, 1, 2, 3]
-        .map(|k| (a[k] * (1. - fx) + b[k] * fx) * (1. - fy) + (c[k] * (1. - fx) + d[k] * fx) * fy)
 }
 
 /// 四边形边缘的解析抗锯齿：像素中心到每条边的有符号距离 `d`，覆盖率取
@@ -773,7 +786,8 @@ pub(crate) fn composite_group(
             if coverage <= 0. {
                 continue;
             }
-            let s = sample(&layer, u, v).map(|c| c * coverage);
+            // 双线性与图片平铺共用 images::sampling::bilinear（瓦片纹理夹边）。
+            let s = fl_engine::images::sampling::bilinear_clamp(&layer, u, v).map(|c| c * coverage);
             let alpha = s[3];
             if alpha <= 0. {
                 continue;
@@ -818,6 +832,7 @@ mod tests {
             color: [0, 0, 0, 255],
             bleed: None,
             transformed: false,
+            source: None,
         }
     }
 
@@ -929,6 +944,7 @@ mod tests {
                 color: [0; 4],
                 bleed: None,
                 transformed: false,
+                source: None,
             },
             [2., 3., 5., 7.],
         );

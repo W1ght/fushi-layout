@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS Color 5：color-mix() 各插值空间与色相方法、相对颜色语法、alpha()、含 currentColor 的推迟求值</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; color: #3a2f6b; }
+.row { display: flex; gap: 4px; margin-bottom: 4px; }
+.row div { width: 40px; height: 24px; }
+.m1 { background: color-mix(in srgb, #d04a2f, #2f7fd0); }
+.m2 { background: color-mix(in srgb-linear, #d04a2f 30%, #2f7fd0); }
+.m3 { background: color-mix(in oklab, #f6c344, #1b3a5c 65%); }
+.m4 { background: color-mix(in oklch, #f6c344, #1b3a5c); }
+.m5 { background: color-mix(in oklch longer hue, #f6c344, #1b3a5c); }
+.m6 { background: color-mix(in lch increasing hue, crimson, teal); }
+.m7 { background: color-mix(in hsl decreasing hue, crimson, teal); }
+.m8 { background: color-mix(in hwb, #8bd17c 20%, #613b8f 20%); }
+.m9 { background: color-mix(in lab, rgb(255 0 0 / 0.4), oklch(60% 0.15 250)); }
+.m10 { background: color-mix(in xyz-d50, #e1e1d8, #0a4d3c 42.5%); }
+.m11 { background: color-mix(in display-p3, color(display-p3 1 0 0), white); }
+.m12 { background: color-mix(#7c2f9e, #c9e35a); }
+.m13 { background: color-mix(in oklch, oklch(70% 0 0), oklch(50% 0.2 30)); }
+.m14 { background: color-mix(in srgb, transparent, #1d6b5e); }
+.r1 { background: rgb(from #4f8a3d b g r); }
+.r2 { background: hsl(from #4f8a3d calc(h + 150) s calc(l + 15)); }
+.r3 { background: oklch(from #c0392b calc(l * 0.8) c h / 0.7); }
+.r4 { background: lab(from teal l calc(a * -1) b); }
+.r5 { background: color(from #6d4c9f srgb calc(r + 0.2) g b); }
+.r6 { background: hwb(from orange h calc(w + 20) b); }
+.r7 { background: lch(from color-mix(in oklab, gold, navy) l c calc(h + 90)); }
+.r8 { background: rgb(from oklch(65% 0.2 140) r g b / calc(alpha / 2)); }
+.a1 { background: alpha(from #2c7a7b / 0.35); }
+.c1 { color: #b5462a; background: color-mix(in srgb, currentColor 40%, white); }
+.c2 { color: #1f5fa8; background: rgb(from currentColor g b r); }
+.c3 { color: #6a9a2b; border: 4px solid color-mix(in oklch, currentColor, #fff 30%); width: 32px; height: 16px; }
+.inherit { color: #9c3f74; }
+.inherit p { color: color-mix(in oklab, currentColor 50%, #0a7d4f); margin: 4px 0 0; }
+.shadow { margin-top: 6px; width: 60px; height: 20px; background: #f4efe6; box-shadow: 3px 3px 0 color-mix(in oklch, #2f5d8a 70%, transparent); }
+</style>
+</head>
+<body>
+<div class="row"><div class="m1"></div><div class="m2"></div><div class="m3"></div><div class="m4"></div><div class="m5"></div><div class="m6"></div><div class="m7"></div></div>
+<div class="row"><div class="m8"></div><div class="m9"></div><div class="m10"></div><div class="m11"></div><div class="m12"></div><div class="m13"></div><div class="m14"></div></div>
+<div class="row"><div class="r1"></div><div class="r2"></div><div class="r3"></div><div class="r4"></div><div class="r5"></div><div class="r6"></div><div class="r7"></div><div class="r8"></div></div>
+<div class="row"><div class="a1"></div><div class="c1"></div><div class="c2"></div><div class="c3"></div></div>
+<div class="inherit">Lanterns along the canal<p>flickered as the barges passed.</p></div>
+<div class="shadow"></div>
+</body>
+</html>

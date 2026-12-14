@@ -95,6 +95,7 @@ impl LayoutContext<'_> {
                             x_advance: 0.,
                             y_advance: 0.,
                         }],
+                        source: None,
                     };
                     #[cfg(all(windows, feature = "windows-skia"))]
                     self.display_items.register_vertical_mark([ink_x, -ink_y]);
@@ -154,6 +155,7 @@ impl LayoutContext<'_> {
             color: style.emphasis_color.unwrap_or(style.color),
             baseline_y,
             glyphs,
+            source: None,
         };
         self.display_items.push((item.paint_owner(), run));
     }

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aspect-ratio：min / max 尺寸经比例在两轴之间转移，并被本轴约束夹住</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; }
+.cb { width: 240px; border: 1px solid #456; margin-bottom: 6px; }
+.r { background: #cde; margin-bottom: 4px; }
+.ib { display: inline-block; background: #edc; vertical-align: top; margin: 0 4px 4px 0; }
+</style>
+</head>
+<body>
+<div class="cb">
+  <!-- width auto 按 stretch 取满，但 max-height 经比例转为 max-width：宽 60、高 30。 -->
+  <div class="r" style="aspect-ratio: 2; max-height: 30px"></div>
+  <!-- min-height 转为 min-width：stretch 宽 240 已大于 80，不受影响，高度由宽度换算后不低于 40。 -->
+  <div class="r" style="aspect-ratio: 2; min-height: 40px"></div>
+  <!-- 转移来的 max 只能收紧：本轴 max-width 50 比转移的 60 更紧。 -->
+  <div class="r" style="aspect-ratio: 2; max-height: 30px; max-width: 50px"></div>
+  <!-- 转移来的 min 先被本轴 max-width 夹住：min-height 50 -> 100，但 max-width 70 胜出。 -->
+  <div class="r" style="aspect-ratio: 2; min-height: 50px; max-width: 70px; height: 10px"></div>
+  <!-- 高度确定时 auto 宽度为比例值，本轴 min-width 优先于 max-width。 -->
+  <div class="r" style="aspect-ratio: 1; height: 20px; min-width: 40px; max-width: 30px"></div>
+  <!-- 宽度确定、高度 auto：比例换算的高度被 max-height 夹住。 -->
+  <div class="r" style="width: 200px; aspect-ratio: 2; max-height: 50px"></div>
+  <!-- 宽度确定、高度 auto：比例换算的高度不低于 min-height。 -->
+  <div class="r" style="width: 40px; aspect-ratio: 4; min-height: 25px"></div>
+  <!-- border-box：转移按边框盒计算。 -->
+  <div class="r" style="aspect-ratio: 3; max-height: 30px; box-sizing: border-box; padding: 4px; border: 2px solid #89a"></div>
+  <div class="r" style="aspect-ratio: 3; max-height: 30px; padding: 4px; border: 2px solid #89a"></div>
+</div>
+<div class="cb">
+  <!-- 收缩适应：内容 max-content 被 max-height 转移的 max-width 截住。 -->
+  <span class="ib" style="aspect-ratio: 1; max-height: 24px">wide wide content</span>
+  <!-- 收缩适应：空盒的内容宽 0 被 min-height 转移的 min-width 撑开。 -->
+  <span class="ib" style="aspect-ratio: 3 / 2; min-height: 20px"></span>
+</div>
+</body>
+</html>

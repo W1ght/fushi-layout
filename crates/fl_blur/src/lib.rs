@@ -26,6 +26,7 @@ extern crate alloc;
 
 mod boxes;
 mod gauss;
+pub mod glibc_mathf;
 pub mod image;
 pub mod mask;
 pub mod pipeline;

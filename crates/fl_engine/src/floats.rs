@@ -7,7 +7,7 @@
 //! 子盒在临时位置排版，最终位置要等外边距折叠后由父盒平移；每个浮动记下放置时所在
 //! 坐标系尚待施加的平移量（`float_shift`），比较时换算到同一坐标系。
 
-use super::{LayoutContext, NodeId};
+use super::{InlineSpace, LayoutContext, NodeId};
 use crate::style::FloatSide;
 
 #[derive(Debug, Clone, Copy)]
@@ -155,10 +155,13 @@ impl LayoutContext<'_> {
             None if self.is_orthogonal_vertical_auto_width(id) => {
                 (self.measure_orthogonal_block(id).width - hp).max(0.0)
             }
-            None => {
-                let (min, max) = self.intrinsic_widths(id);
-                (width - ml - mr - hp).max(min).min(max)
-            }
+            None => match self.aspect_auto_width(id, &s, InlineSpace::fit_content(width)) {
+                Some(w) => w,
+                None => {
+                    let (min, max) = self.intrinsic_widths(id);
+                    (width - ml - mr - hp).max(min).min(max)
+                }
+            },
         };
         let content = self.clamp_content_width(natural, &s, width, hp);
         let outer = ml + content + hp + mr;

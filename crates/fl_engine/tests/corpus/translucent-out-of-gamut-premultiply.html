@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en" data-fl-theme="fixed">
+<head>
+<meta charset="utf-8">
+<title>半透明颜色的预乘：色域内颜色走 Skia 旧式绘制器（先量化直通色再预乘），越出 [0, 1] 的颜色走光栅流水线（先预乘再量化，负分量截 0 后进低精度；大于 1 的分量进高精度）。背景与文字各一组</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 10px; font-family: var(--fl-font-latin); font-size: 16px; background: #d9c7a3; }
+.bar { height: 16px; margin: 3px 0; }
+.in-gamut { background: rgb(77 128 200 / 0.5); }
+.neg-lowp { background: oklch(62% 0.21 265 / 0.47); }
+.neg-lowp2 { background: lab(55 -60 40 / 0.33); }
+.wide-highp { background: color(display-p3 1 0.1 0.05 / 0.6); }
+.wide-opaque { background: color(display-p3 0.1 0.95 0.2); }
+.mixed { background: color-mix(in oklch, #00c8ff 50%, rgb(255 42 109 / 0.7)); }
+.text1 { color: oklch(58% 0.19 300 / 0.61); }
+.text2 { color: color(rec2020 0.9 0.2 0.1 / 0.45); }
+</style>
+</head>
+<body>
+<div class="bar in-gamut"></div>
+<div class="bar neg-lowp"></div>
+<div class="bar neg-lowp2"></div>
+<div class="bar wide-highp"></div>
+<div class="bar wide-opaque"></div>
+<div class="bar mixed"></div>
+<p class="text1">Lanterns sway above the canal.</p>
+<p class="text2">Cinder and saffron at the market.</p>
+</body>
+</html>

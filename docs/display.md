@@ -8,11 +8,30 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 ## 资源与坐标
 
-- `schema` 必须为 `fl-display/2`。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。
+- `schema` 必须为 `fl-display/2`（绘制端同时接受 `fl-display/1` 的旧帧：第 2 版对第 1 版只做加法）。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。CSS Color 4 / 5 的颜色（`oklch()`、`lab()`、`color()`、`color-mix()`、相对颜色、`contrast-color()` 等）在引擎内按 Blink 与 skcms 的单精度运算转到 sRGB，不做色域映射，再按 Skia `Sk4f_toL32` 截到 [0, 255]，绘制端不需要再做颜色空间转换。颜色路径里 Blink 调 C 库的 `powf` / `cosf` / `sinf` / `atan2f` 按参考端 glibc 2.43 的实现逐位移植（`crates/fl_blur/src/glibc_mathf.rs`）。
+- 纯色的预乘见下节「半透明颜色的预乘」：`box`、`stroke`、`glyph_run` 与 `glyph_stroke` 可带可选的 `source`。
 - `fonts` 的数组下标是帧内编号。`sha256` 对加载到整形器的字体字节计算，WOFF 容器已解码。`face_index` 是文件内的字体索引，`family` 用于在本次注册表内查找。外部绘制端应以摘要与索引校验实际字体。帧只携带字体标识，跨进程时宿主仍需提供相同的文件。
 - 字体条目可带 `variations`（`[{tag, value}]`，可变字体实例的设计坐标，已按轴去重）与 `synthetic_bold`。两者都是 fl-display/2 新增的可选字段，省略时分别为空和 `false`。`variations` 非空时按其中的坐标实例化字体并忽略 `glyph_run.font_weight`，为空时按字重设置 `wght`（fl-display/1 行为）。`synthetic_bold` 为真时与 Skia `SkFont::setEmbolden` 一致：在只施加字号的字形空间里对轮廓描边并填充，描边宽度为字号乘以按字号在 9px 与 36px 之间线性插值的 1/24 至 1/32，前进量不变。字号指 CSS px，不乘 DPR。
 - `images` 是内嵌图像资源表。相同内容复用同一编号。绘制端仅解码支持的内嵌格式，不能因资源引用而主动访问外网或文件系统。
 - 帧与引擎的字素矩形来自同一次布局。最终位置已包含匿名块平移、边距折叠、元素定位和变换。无需再根据 DOM 重新排版。
+
+## 半透明颜色的预乘（`source`）
+
+Chrome 把 CSS 颜色以单精度直通色（`SkColor4f`，扩展 sRGB）交给 Skia，CPU 栅格化按 `SkBlitter::Choose` 走两条路（Skia `70d936b6`，见 `crates/fl_engine/src/paint_color.rs`）：
+
+| 条件 | 绘制器 | 源色 | src-over 与覆盖率 |
+|---|---|---|---|
+| 四个分量都在 [0, 1]（`fitsInBytes`），src-over、不抖动 | 旧式 `SkARGB32_Blitter` | 先 `Sk4f_toL32` 量化直通色，再 `SkPreMultiplyColor` 预乘 | 旧式整数混合 |
+| 某分量越出 [0, 1] | `SkRasterPipelineBlitter` | 先单精度预乘 `c*a`，常量折叠只 `clamp_01`；三个分量都在 [0, a] 时进低精度（`(p*255+0.5)` 截断），否则进高精度保持浮点 | 低精度：`s + div255_accurate(d*(255-sa))`，覆盖率 `div255(d*(255-c) + v*c)`，`div255 = (v+255)>>8`；高精度：`fma(d, 1-sa, s)`、`fma(v-d, c, d)`，目标按 `u8*(1/255.0f)` 读入，写回 `cvtps` 就近舍入到偶数；不透明时 src-over 降为 src |
+
+色域内的颜色只用 `color`，与 /1 相同。越界的颜色（`lab()` / `oklch()` / `color(display-p3 …)` / `color-mix()` 常见）在 `box`、`stroke`、`glyph_run` 与 `glyph_stroke` 上额外带 `source: [r, g, b, a]`：交给 Skia 的直通浮点色，引擎已预先做掉 `clamp_01`（负分量取 0；`c*a > 1` 的分量取一个使 `s*a` 舍入为 1 的值；不透明时截到 1），所以 Skia 自己的 `premul()` 恰好得到 Chrome 折叠后的预乘值。`color` 仍是 `Sk4f_toL32` 的直通值，不认识 `source` 的读取方按 /1 绘制，只差预乘的舍入。
+
+- Windows 原生端把 `source` 交给 `SkPaint::setColor4f`，并压入不透明白色的着色器裁剪强制走光栅流水线（本端画布没有色彩空间，否则 Skia 会因 `cs == nullptr` 跳过越界检查而用旧式绘制器）；白色裁剪的覆盖率在低精度 `div255(x*255)` 与高精度 `x*1.0` 下都原样返回。
+- tiny-skia 端只接受 [0, 1] 的颜色、低精度混合用近似 `div255`，因此先用不透明白色把同一图元画到透明画布取覆盖率，再按上表逐像素混合（`paint_color::Source::blend`）。
+- 带 `source` 的图元：背景色（`background-color`）、文字填色、`-webkit-text-stroke`、实线与双线的文字装饰线（横排与竖排），以及边框——各可见边同色时（Blink `BoxBorderPainter` 的快速路径以带透明度的浮点色直接 `FillDRRect`）整条边框展开出的盒与描边都带；各边不同色时 Blink 走 `PaintOpacityGroup`（半透明的边在透明图层里用不透明颜色画，图层再乘透明度），只有不透明的边带。立体线型（inset / outset / groove / ridge）的明暗在 8 位分量上计算，不带。
+- 仍只有 `color`：点线 / 虚线 / 波浪线的装饰线（矢量图样或栅格图块）、`box-shadow` 与 `text-shadow`（引擎栅格化的投影图块与投影图层合成），以及列表标记以外的生成图像。
+
+/2 只在 /1 上做了加法：去掉 `source` 字段、把 `schema` 改回 `fl-display/1` 即得到等价的 /1 帧。
 
 ## 顺序与嵌套
 
@@ -32,6 +51,8 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 | `glyph_run` | 使用给定 `font`、`font_size`、`font_weight` 和字形编号。每个字形原点是绝对坐标。将字体轮廓换算为 y 向下的 CSS 坐标，再按 `linear=[a,b,c,d]` 计算相对原点的 `(a*x+c*y,b*x+d*y)`。前进量仅供检查，不能二次累加。 |
 | `image` | 将 `resource` 对应图像绘制在内容矩形，按内嵌格式解析固有比例。 |
 | `glyph_stroke` | `-webkit-text-stroke`。字段与 `glyph_run` 相同，另有 `width`（CSS px 笔宽）。沿字形轮廓描边，轮廓两侧各占一半笔宽；尖角连接、斜接上限 4、平头端点；笔画与轮廓一起按 `linear` 变换。紧跟在同一组字形的 `glyph_run` 之后，先填充后描边。 |
+| `image_rect` | 第 2 版。把图像的 `source` 部分（图像自然坐标；缺省为整幅）画到 `rect`，按 `interpolation` 采样。不做抗锯齿，填充范围按 Skia `SkRect::round` 取整，对应 Skia 的 `drawImageRect` 快速源矩形约束。`url()` / `image-set()` 背景层与渐变层共用同一套层几何（`BackgroundImageGeometry`）：整幅一块（no-repeat 且图块盖住绘制区）时输出 `image_rect`，否则输出 `image_pattern`。 |
+| `image_pattern` | 第 2 版。以 `tile` 为一块（其位置决定平铺相位）向两个方向重复，块之间留 `gap`（缺省为 0），结果裁剪到 `area`。给出 `source` 时先截出该部分的整数像素子图，再整块平铺，块边缘只在子图内回绕。 |
 
 ## 绘制判断字段
 
@@ -97,7 +118,14 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 - 新增绘制命令 `glyph_stroke`（`-webkit-text-stroke`），紧跟同一组字形的 `glyph_run`。笔宽在字形线性变换之前给出，与轮廓一起按 `linear` 及所在变换分组的矩阵变换。tiny-skia 端用 `Stroke`，Windows Skia 端用描边画笔绘制字形。
 - 新增变换分组 `push_transform`，同样由 `pop` 结束，但不建立透明图层，只改变分组内命令的坐标系，详见「变换」。
 - 原有命令的字段与语义没有变化。不含投影、路径裁剪、效果属性、变换、文字描边和非实线边框的页面，除版本号外与 fl-display/1 帧逐字节相同。实线边框的命令不变。含点线、虚线、双线、groove、ridge 边框的页面会改用上述命令。
+- 新增绘制命令 `image_rect`（按源矩形与插值质量绘制）与 `image_pattern`（平铺），见上表与「图像格式与采样」。
 - 旧版 `--display-list-out` 不输出投影、路径裁剪、圆角外裁剪、效果图层、描边、字形描边和变换分组。
+
+## 图像格式与采样
+
+- 内嵌位图按文件签名识别：PNG、GIF（第一帧）、基线 / 扩展顺序 / 渐进式 JPEG 与 WebP（有损 VP8、无损 VP8L、alpha、动画取第一帧），与 MIME 无关；SVG 按 `image/svg+xml` 识别。JPEG 的整数 IDCT、2:1 三角形上采样、YCbCr 定点转换与渐进式的块平滑（`do_block_smoothing`）逐位对应 libjpeg-turbo 默认路径；WebP 对应 Chromium 所用 libwebp 的默认解码（fancy upsampling）。图像的自然坐标：位图为像素，SVG 为根元素的 `width` / `height`（缺失时依次取 `viewBox` 与 300×150）。
+- `interpolation` 取 `default`（缺省，对应 `image-rendering: auto`）、`low`（`-webkit-optimize-contrast`）或 `none`（`pixelated` 与 `crisp-edges`）。两个绘制端用同一规则换算实际采样（`images::sampling::plan`），对应 Chromium 软件光栅的 cc `SoftwareImageDecodeCache`：`none` 用原图最近邻；自然尺寸绘制（整数平移）退化为最近邻；其余（含放大与 `low`）一律双线性——缩小时先按 `MipMapUtil::GetLevelForSize` 选层（目标尺寸四舍五入、层尺寸向上取整），把整数源子图以 kMedium（双线性 + 最近 Skia mip 层）`scalePixels` 到该层尺寸，再双线性绘制。
+- 预缩放两端共用一份实现（`images::sampling::scale_pixels`）：按 Chromium 的 Skia 配置（定义 `SK_ENABLE_LEGACY_SHADERCONTEXT`）逐位移植 `scalePixels`——最近 mip 层（`SkMipmapHQDownSampler`）加 `SkBitmapProcState` 定点双线性，与位图字形缩放共用 `images::skia_bitmap`。Windows Skia 端把预缩放图交给 Skia 采样，采样选项与 Chromium 软件光栅相同。可移植端无平铺的双线性绘制同样逐位移植 `SkBitmapDevice::drawImageRect`（精灵 / drawBitmap / 子图着色器三条路径与旧式 source-over）；平铺与最近邻按像素中心映射取样，是确定性近似。skia-safe 预编译包未定义上述宏、位图着色走光栅管线 lowp，单测（windows-skia）以同一份代码的光栅管线档位与它逐位对比。SVG 先按目标倍率栅格化，再以接近 1:1 的比例采样。
 
 ## 字形与生成资源
 
@@ -105,7 +133,7 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 
 字体样式匹配按 CSS Fonts 4 §5.2 与 Blink `FontSelectionAlgorithm` 进行：同一族的 `@font-face` 按 `font-stretch`、`font-style`、`font-weight` 描述符范围分组，依次比较宽度、倾斜、字重选出一组，组内仍按 `unicode-range` 逆序分片。整组的字重上限低于 600 而请求达到 600 时请求合成粗体，倾斜上限低于 14 度而请求达到 14 度时请求合成斜体，再由 `font-synthesis` 控制。可变字体按请求和描述符映射 `wght`、`wdth`、`slnt` 与 `ital`（只有 `italic` 关键字取 1），描述符为 `auto` 或省略时改用字体自身的轴范围，此时轴能覆盖请求就不再合成。随后依次追加 `font-variation-settings`，未显式给出 `opsz` 时由 `font-optical-sizing: auto` 取 CSS 字号。文件本身已是粗体或斜体时不再合成。实现见 `crates/fl_engine/src/font_match.rs`。行尾断字使用测量时选中的字体和字符，只有实际断行时才生成可见字形。
 
-阴影和渐变复用图片资源表。Windows 原生端可直接处理受限的圆角线性渐变和装饰线图案，避免透明边缘经过两次预乘和舍入。其他渐变与模糊阴影在需要帧时才栅格化。先在设备坐标中计算位置与覆盖，再沿整数设备像素切片，以免接缝重置颜色停止点、抖动相位或阴影模糊。单资源和整帧预算仍单独检查。装饰线的位置、粗细取整、双线间距、波浪参数和虚线间隔按 Chromium 158 的 `TextDecorationInfo`、`DecorationGeometry` 计算：实线是 `box`，虚线、圆点和波浪线是内嵌 SVG 图片。装饰以字形轮廓和装饰带的交点判断避让。竖排文字的装饰线沿 y 方向延伸，同样输出为 `box` 或 SVG 图片，不需要新的操作。Windows 原生端在一帧内复用波浪线蒙版，通用绘制端保留独立的静态图元。
+阴影和渐变复用图片资源表。Windows 原生端可直接处理受限的圆角线性渐变和装饰线图案，避免透明边缘经过两次预乘和舍入。渐变背景（linear / radial / conic 及 repeating，含颜色提示、双位置色标与 `in <色彩空间>` 插值）按层栅格化，不新增命令：每个背景层按 background-size / position / repeat / origin / clip 求出图块与绘制区后生成一张图片资源。取色按 Skia 渐变着色器的流程（单精度 `t * F + B`、插值空间换算、8×8 有序抖动、就近偶数舍入），通用端在引擎内逐像素实现，Windows 原生端把同一组色标、几何与插值方式交给 Skia 着色器；两端产物都以图片资源进入帧。其他渐变与模糊阴影在需要帧时才栅格化。先在设备坐标中计算位置与覆盖，再沿整数设备像素切片，以免接缝重置颜色停止点、抖动相位或阴影模糊。单资源和整帧预算仍单独检查。装饰线的位置、粗细取整、双线间距、波浪参数和虚线间隔按 Chromium 158 的 `TextDecorationInfo`、`DecorationGeometry` 计算：实线是 `box`，虚线、圆点和波浪线是内嵌 SVG 图片。装饰以字形轮廓和装饰带的交点判断避让。竖排文字的装饰线沿 y 方向延伸，同样输出为 `box` 或 SVG 图片，不需要新的操作。Windows 原生端在一帧内复用波浪线蒙版，通用绘制端保留独立的静态图元。
 
 横排文字在行内保留整形精度，按实际行框与基线分量完成定位。双向文字以视觉段确定起点和绘制顺序，注释和脱流元素不会打断连续文字的笔尖。层叠顺序按 CSS 2.2 附录 E 生成命令：上下文根的背景与边框 → 负层级 → 全部流内块级后代的背景（树序，跨层级）→ 非定位浮动（逐个原子绘制）→ 行内内容与行内块 → 0 层与 `z-index: auto` 定位盒 → 正层级，同一层级保持树序。建立层叠上下文的条件对照 Blink `ComputedStyle`：根元素、`fixed` / `sticky`、定位盒或弹性 / 网格项目的非 `auto` 层级、`opacity < 1`、`filter`、`backdrop-filter`、`clip-path`、遮罩、`mix-blend-mode`、`isolation: isolate`、`will-change` 中会建立上下文的属性、`transform` 与独立变换属性、`perspective`、`transform-style: preserve-3d`、`offset-path`、`contain: layout | paint | strict | content`、`content-visibility: auto | hidden`、尺寸容器、`view-transition-name`。后三组变换与包含条件对非原子行内盒无效。溢出裁剪本身不是层叠上下文：层级子项在所属上下文中排序，绘制时按包含块链重放祖先的溢出裁剪，包含块在裁剪盒之外的绝对、固定定位后代不受其裁剪。这些规则只改变命令顺序与 `push` 的嵌套，协议本身不变。
 
@@ -148,4 +176,12 @@ Issue #58 的三个开放问题按最小且完整的方案定下，理由如下�
 
 命令行默认使用 tiny-skia 和整形时的字形轮廓。可选的 Windows Skia 端通过本机字体栅格器绘制相同字形，两者均独立于浏览器。与 Chromium 的图片对照按 [L2](conformance.md) 执行。L3 始终用同一绘制端对 WPT 的两页作直接比较。CPU 结果不能代替 Flutter / Impeller 的最终截图。
 
-`clip-path` 的 `url()` 引用与行内框的 clip-path 尚未覆盖。效果图层尚未覆盖：`backdrop-filter` 的 Backdrop Root 只取最近一层父图层、`filter` 对视口外内容的取样；变换分组与子框架内 `url()` 滤镜只映射用户空间原点，滤镜图不随旋转、缩放变形；`blur()` 在旋转、斜切下按面积等效的各向同性标准差近似。也尚未覆盖 3D 上下文内的深度排序、彩色字体图层、复杂 SVG 和所有渐变语法。字体样式匹配尚未覆盖 `@font-face` 的 `font-variation-settings` 描述符、`local()` 源与 `font` 简写。变换分组内投影的各向异性模糊只按面积等效半径近似。旧版 `--display-list-out` 仍输出简化命令，不描述新图层与资源；子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
+`clip-path` 的 `url()` 引用与行内框的 clip-path 尚未覆盖。效果图层尚未覆盖：`backdrop-filter` 的 Backdrop Root 只取最近一层父图层、`filter` 对视口外内容的取样；变换分组与子框架内 `url()` 滤镜只映射用户空间原点，滤镜图不随旋转、缩放变形；`blur()` 在旋转、斜切下按面积等效的各向同性标准差近似。也尚未覆盖 `background-clip: text`、3D 上下文内的深度排序、彩色字体图层、复杂 SVG 和所有渐变语法。字体样式匹配尚未覆盖 `@font-face` 的 `font-variation-settings` 描述符、`local()` 源与 `font` 简写。变换分组内投影的各向异性模糊只按面积等效半径近似。旧版 `--display-list-out`（已废弃，见下节）里子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
+
+## 旧版显示列表的废弃
+
+旧版 `--display-list-out`（`LayoutOutput::display_list` 的 JSON）只有矩形、边框、字形和图片引用，没有图层栈、裁剪、透明度和资源表，也不带版本号。它和帧描述同一份绘制结果，补齐图层与资源就等于重做一遍 fl-display，所以不再扩展，按下面的流程废弃。宿主绘制一律使用 fl-display 帧（`--frame-out` / `pipeline::render_frame`），协议版本以集成后的 fl-display 为准。
+
+1. **标记**（本阶段）：命令行用法不再列出该参数，使用时向标准错误输出一次警告，输出内容不变；本文、[引擎说明](../crates/fl_engine/README.md)与[确定性检查](conformance.md#跨平台确定性)同步改写。
+2. **迁移**：仓库内调用方改用帧。跨平台确定性检查（`determinism.mjs`）已不再生成和比较 `.dl.json`，只比较 L1 转储、帧与 PNG。仓库外调用方在下一次 fl-display 协议升版前完成迁移。
+3. **移除**：下一次 fl-display 协议升版时删除命令行参数与 JSON 输出。`LayoutOutput::display_list` 仍作为引擎内部的测试数据保留，不属于对外协议。

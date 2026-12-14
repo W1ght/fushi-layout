@@ -1,7 +1,7 @@
 //! CSS Conditional Rules：只承认确有对应解析和排版行为的声明。
 //! 限制递归深度；无效的条件和不支持的语法不会激活规则块。
 
-use super::{find_matching_paren, parse_color, parse_text_align, split_top_level_ws};
+use super::{find_matching_paren, parse_text_align, split_top_level_ws};
 
 pub(super) fn enabled(input: &str) -> bool {
     condition(input, 0).unwrap_or(false)
@@ -73,9 +73,10 @@ fn term(group: &str, depth: usize) -> Option<bool> {
                 | "none"
                 | "contents"
         ),
-        "color" | "background-color" | "border-color" => {
-            value == "currentcolor" || parse_color(value).is_some()
-        }
+        "color" | "background-color" | "border-color" => super::css_colors::is_color(value),
+        "accent-color" => value == "auto" || super::css_colors::is_color(value),
+        "color-scheme" => super::color_scheme::parse(value).is_some(),
+        "forced-color-adjust" => matches!(value, "auto" | "none" | "preserve-parent-color"),
         "text-align" => parse_text_align(value).is_some(),
         "word-break" => matches!(value, "normal" | "keep-all" | "break-all" | "break-word"),
         "overflow-wrap" | "word-wrap" => matches!(value, "normal" | "break-word" | "anywhere"),
@@ -127,5 +128,11 @@ mod tests {
         assert!(!enabled("(font-feature-settings: \"lig\")"));
         assert!(!enabled("(font-kerning: bogus)"));
         assert!(!enabled("(bogus: bogus)"));
+        assert!(enabled("(color: color-mix(in oklch, currentColor, red))"));
+        assert!(enabled(
+            "(color: oklch(70% 0.1 200)) and (accent-color: auto)"
+        ));
+        assert!(enabled("(color-scheme: light dark)"));
+        assert!(!enabled("(color: oklch(70% 0.1 200%))"));
     }
 }

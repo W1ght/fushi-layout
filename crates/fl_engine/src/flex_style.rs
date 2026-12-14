@@ -1,4 +1,6 @@
-//! 弹性布局专用计算值（CSS Flexbox 1、CSS Box Alignment 3）。
+//! 弹性布局专用计算值（CSS Flexbox 1、CSS Box Alignment 3），以及弹性与网格共用的项目自身对齐
+//! （`align-items / align-self` 写入 [`ComputedStyle`]，`justify-*` 由 grid_style 写入网格字段，
+//! 两者用同一个 [`parse_self_alignment`]）。
 //!
 //! 基础字段（`flex_direction`、`flex_grow` 等）仍在 [`ComputedStyle`] 上；这里补齐 Blink
 //! `FlexLayoutAlgorithm` 读取、而旧字段表达不了的部分：
@@ -95,12 +97,14 @@ fn parse_align_content(val: &str) -> Option<(AlignContent, bool)> {
     Some((a, safe))
 }
 
-/// `align-items` / `align-self` 的取值，返回 (对齐, 是否 safe)。
-pub(super) fn parse_align_item(val: &str) -> Option<(AlignItems, bool)> {
+/// 项目自身对齐 `align-* / justify-*` 的取值（CSS Box Alignment 3 §6.1），返回 (对齐, 是否 safe)。
+/// `left / right` 只对 `justify-*` 合法，由调用方按轴过滤；`legacy` 由 `justify-items` 自行处理。
+pub(crate) fn parse_self_alignment(val: &str) -> Option<(AlignItems, bool)> {
     let (safe, rest) = strip_overflow(val);
     let a = match rest.as_str() {
         "auto" => AlignItems::Auto,
-        "stretch" | "normal" => AlignItems::Stretch,
+        "normal" => AlignItems::Normal,
+        "stretch" => AlignItems::Stretch,
         "flex-start" => AlignItems::FlexStart,
         "flex-end" => AlignItems::FlexEnd,
         // 项目与容器书写模式相同时 self-start / self-end 等同 start / end。
@@ -109,9 +113,16 @@ pub(super) fn parse_align_item(val: &str) -> Option<(AlignItems, bool)> {
         "center" => AlignItems::Center,
         "baseline" | "first baseline" => AlignItems::Baseline,
         "last baseline" => AlignItems::LastBaseline,
+        "left" => AlignItems::Left,
+        "right" => AlignItems::Right,
         _ => return None,
     };
     Some((a, safe))
+}
+
+/// `align-*` 轴的取值：不接受 `left / right`。
+fn parse_align_item(val: &str) -> Option<(AlignItems, bool)> {
+    parse_self_alignment(val).filter(|(a, _)| !matches!(a, AlignItems::Left | AlignItems::Right))
 }
 
 fn set_wrap(style: &mut ComputedStyle, tok: &str) -> bool {
@@ -152,8 +163,17 @@ pub(super) fn parse_row_gap(val: &str, ctx: LengthContext) -> Option<Option<Leng
 }
 
 /// 处理本模块接管的声明，返回 `key` 是否属于本类。
-pub(super) fn apply(style: &mut ComputedStyle, key: &str, val: &str, ctx: LengthContext) -> bool {
+pub(super) fn apply(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
     let lower = val.trim().to_ascii_lowercase();
+    // 非继承属性的 CSS 全局关键字：inherit 取父值，其余取初始值（items 为 normal，self 为 auto）。
+    let inherit = lower == "inherit";
+    let initial = matches!(lower.as_str(), "initial" | "unset" | "revert");
     match key {
         "flex-wrap" => {
             set_wrap(style, &lower);
@@ -210,7 +230,14 @@ pub(super) fn apply(style: &mut ComputedStyle, key: &str, val: &str, ctx: Length
             }
         }
         "align-items" => {
-            if let Some((a, safe)) = parse_align_item(&lower) {
+            if inherit || initial {
+                style.align_items = if inherit {
+                    parent.align_items
+                } else {
+                    AlignItems::Normal
+                };
+                style.flex_ext.align_items_safe = inherit && parent.flex_ext.align_items_safe;
+            } else if let Some((a, safe)) = parse_align_item(&lower) {
                 if a != AlignItems::Auto {
                     style.align_items = a;
                     style.flex_ext.align_items_safe = safe;
@@ -218,7 +245,14 @@ pub(super) fn apply(style: &mut ComputedStyle, key: &str, val: &str, ctx: Length
             }
         }
         "align-self" => {
-            if let Some((a, safe)) = parse_align_item(&lower) {
+            if inherit || initial {
+                style.align_self = if inherit {
+                    parent.align_self
+                } else {
+                    AlignItems::Auto
+                };
+                style.flex_ext.align_self_safe = inherit && parent.flex_ext.align_self_safe;
+            } else if let Some((a, safe)) = parse_align_item(&lower) {
                 style.align_self = a;
                 style.flex_ext.align_self_safe = safe;
             }

@@ -1,5 +1,8 @@
 //! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址，
-//! 字体匹配得到的可变轴坐标与合成粗体随字体条目给出。
+//! 字体匹配得到的可变轴坐标与合成粗体随字体条目给出；`box` 与 `glyph_run` 可带可选的
+//! 光栅流水线源色 `source`（缺省时不写出，旧帧逐字节兼容）。
+//! 第 2 版对第 1 版只做加法（含按源矩形与插值质量绘制的 `image_rect` 和平铺的
+//! `image_pattern`），第 1 版的帧仍可原样绘制（见 [`ACCEPTED_SCHEMAS`]）。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -51,6 +54,27 @@ pub use effect::{BlendMode, FilterOp};
 /// 可选合成层标记）、`push_effect`（滤镜、背景滤镜与混合模式图层）与 `glyph_stroke`
 /// （`-webkit-text-stroke` 字形描边），以及 `push` 裁剪的可选仿射，迁移说明见 docs/display.md。
 pub const SCHEMA: &str = "fl-display/2";
+/// 绘制端接受的协议版本。第 2 版只新增命令，第 1 版的帧语义不变。
+pub const ACCEPTED_SCHEMAS: [&str; 2] = ["fl-display/1", SCHEMA];
+
+/// 图片插值质量，对应 `image-rendering` 的计算值与 Blink `InterpolationQuality`：
+/// `auto` 在桌面平台为 kInterpolationHigh（Android 为 Low），`-webkit-optimize-contrast`
+/// 为 Low，`pixelated` 为 None。绘制端再按 cc 的解码缓存规则换算为实际采样方式，
+/// 见 `images::sampling::plan`。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Interpolation {
+    #[default]
+    Default,
+    Low,
+    None,
+}
+
+impl Interpolation {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
@@ -244,6 +268,10 @@ pub enum Command {
         /// （缺省 `false`、为 `false` 时不写出）。
         #[serde(default, skip_serializing_if = "is_false")]
         transformed: bool,
+        /// Chrome 在这里走 Skia 光栅流水线（颜色越出 [0, 1]）时交给 Skia 的直通浮点色，
+        /// 绘制端按它先预乘再量化；走旧式绘制器时省略，按 `color` 绘制。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
     Image {
         resource: usize,
@@ -264,6 +292,32 @@ pub enum Command {
         color: [u8; 4],
         dash: Option<[f64; 2]>,
         round_cap: bool,
+        /// 同 `Box::source`（边框的点线、虚线）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
+    },
+    /// fl-display/2：把图片的 `source` 部分（图片自然坐标，缺省为整幅）绘制到 `rect`。
+    /// 对应 Skia `drawImageRect` 的快速源矩形约束：不做抗锯齿，像素中心落在 `rect` 内才绘制。
+    ImageRect {
+        resource: usize,
+        rect: Rect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Interpolation::is_default")]
+        interpolation: Interpolation,
+    },
+    /// fl-display/2：以 `tile` 为一个图块（位置决定平铺相位）在两个方向重复，图块之间
+    /// 留出 `gap`，结果裁剪到 `area`。`source` 先从图片中截出子图，再整块平铺。
+    ImagePattern {
+        resource: usize,
+        area: Rect,
+        tile: Rect,
+        #[serde(default, skip_serializing_if = "is_zero_gap")]
+        gap: [f64; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Interpolation::is_default")]
+        interpolation: Interpolation,
     },
     // 每个字形的原点已在视口坐标系中；线性变换只作用于相对原点的字形轮廓。
     GlyphRun {
@@ -273,6 +327,9 @@ pub enum Command {
         color: [u8; 4],
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
+        /// 同 `Box::source`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
     /// 字形轮廓描边（`-webkit-text-stroke`），紧跟在同一组字形的 `glyph_run` 之后绘制。
     /// 字段与 `glyph_run` 相同；`width` 为 CSS px 笔宽，轮廓两侧各占一半，
@@ -285,6 +342,9 @@ pub enum Command {
         width: f64,
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
+        /// 同 `Box::source`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
 }
 
@@ -303,6 +363,10 @@ fn antialias_default() -> bool {
 
 fn is_antialias_default(antialias: &bool) -> bool {
     *antialias
+}
+
+fn is_zero_gap(gap: &[f64; 2]) -> bool {
+    *gap == [0.; 2]
 }
 
 type RasterResult = Result<Option<(Rect, tiny_skia::Pixmap)>, String>;
@@ -391,6 +455,11 @@ impl Scene {
         opaque || self.dpr >= 1.5
     }
 
+    /// 本帧的设备像素比，供按 DPR 选图与设备像素对齐使用。
+    pub(crate) fn dpr(&self) -> f64 {
+        self.dpr
+    }
+
     pub fn new(dpr: f64, mode: RasterMode) -> Self {
         Self {
             dpr,
@@ -458,8 +527,46 @@ impl Scene {
     }
 
     pub fn background_item(&mut self, rect: Rect, radii: Radii, color: [u8; 4], transformed: bool) {
+        self.background_item_source(rect, radii, color, None, transformed);
+    }
+
+    /// 给 `start` 之后录下、尚无源色的盒与描边补上光栅流水线源色：颜色等于表中某个量化色时
+    /// 取对应的源色（见 docs/display.md「光栅流水线源色」）。边框按 Blink 展开成多条盒、分色带与
+    /// 点线描边，这些图元都用同一条边的颜色，Chrome 对它们一样按 `SkPaint` 的浮点色选绘制器；
+    /// 量化色只在本元素这一步的作用域内对应源色，不会误配别的元素。
+    pub(crate) fn fill_paint_sources(&mut self, start: usize, table: &[([u8; 4], [f32; 4])]) {
+        if table.is_empty() {
+            return;
+        }
+        let lookup = |color: &[u8; 4]| table.iter().find(|(c, _)| c == color).map(|(_, s)| *s);
+        for command in self.commands.iter_mut().skip(start) {
+            match command {
+                Command::Box { color, source, .. } | Command::Stroke { color, source, .. }
+                    if source.is_none() =>
+                {
+                    *source = lookup(color);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 同 [`Scene::background_item`]，并附上光栅流水线源色（`source`，见 docs/display.md）。
+    pub(crate) fn background_item_source(
+        &mut self,
+        rect: Rect,
+        radii: Radii,
+        color: [u8; 4],
+        source: Option<[f32; 4]>,
+        transformed: bool,
+    ) {
         let rect = if transformed { rect } else { snapped(rect, 1.) };
         self.box_item(rect, radii, None, color);
+        if let (Some(source), Some(Command::Box { source: slot, .. })) =
+            (source, self.commands.last_mut())
+        {
+            *slot = Some(source);
+        }
     }
 
     /// 同色边框保持一条命令。分色时只细分相邻边交界处，避免半透明角被画两遍。
@@ -531,6 +638,7 @@ impl Scene {
                     color: colors[i],
                     bleed: None,
                     transformed: false,
+                    source: None,
                 });
                 self.commands.push(Command::Pop);
                 self.legacy.push(DisplayItem::FillRect {
@@ -646,6 +754,7 @@ impl Scene {
             color,
             bleed: None,
             transformed: false,
+            source: None,
         });
         self.legacy.push(match widths {
             None => DisplayItem::FillRect { rect, color },
@@ -798,15 +907,65 @@ impl Scene {
     }
 
     pub fn image(&mut self, src: &str, rect: Rect) {
-        let resource = self
-            .images
+        let resource = self.resource(src);
+        self.commands.push(Command::Image { resource, rect });
+    }
+
+    /// 相同内容复用同一资源编号。
+    pub(crate) fn resource(&mut self, src: &str) -> usize {
+        self.images
             .iter()
             .position(|s| s == src)
             .unwrap_or_else(|| {
                 self.images.push(src.to_owned());
                 self.images.len() - 1
-            });
-        self.commands.push(Command::Image { resource, rect });
+            })
+    }
+
+    /// drawImageRect：按源矩形和插值质量绘制，见 [`Command::ImageRect`]。
+    pub(crate) fn image_rect(
+        &mut self,
+        src: &str,
+        rect: Rect,
+        source: Option<Rect>,
+        interpolation: Interpolation,
+    ) {
+        if !(rect.width > 0. && rect.height > 0.) {
+            return;
+        }
+        let resource = self.resource(src);
+        self.commands.push(Command::ImageRect {
+            resource,
+            rect,
+            source,
+            interpolation,
+        });
+    }
+
+    /// 平铺图片，见 [`Command::ImagePattern`]。
+    pub(crate) fn image_pattern(
+        &mut self,
+        src: &str,
+        area: Rect,
+        tile: Rect,
+        gap: [f64; 2],
+        source: Option<Rect>,
+        interpolation: Interpolation,
+    ) {
+        if !(area.width > 0. && area.height > 0. && tile.width > 0. && tile.height > 0.)
+            || gap.iter().any(|g| !g.is_finite() || *g < 0.)
+        {
+            return;
+        }
+        let resource = self.resource(src);
+        self.commands.push(Command::ImagePattern {
+            resource,
+            area,
+            tile,
+            gap,
+            source,
+            interpolation,
+        });
     }
     /// 带 `text-shadow` 的文字。与 Blink 逐个文字片段开带投影滤镜的图层一致，
     /// 每个字形段和装饰线各占一个 `push_shadow` 图层；没有产出命令的图层不保留。
@@ -879,6 +1038,7 @@ impl Scene {
                 font_weight,
                 color,
                 glyphs,
+                source,
                 ..
             } => {
                 let font = self
@@ -916,9 +1076,10 @@ impl Scene {
                     color: *color,
                     linear: *linear,
                     glyphs: glyphs.clone(),
+                    source: *source,
                 });
                 // Blink 先填充后描边（`kFillStroke`）。
-                if let Some(&(width, stroke)) = runs.glyph_strokes.get(&index) {
+                if let Some(&(width, stroke, stroke_source)) = runs.glyph_strokes.get(&index) {
                     self.commands.push(Command::GlyphStroke {
                         font,
                         font_size: *font_size,
@@ -927,6 +1088,7 @@ impl Scene {
                         width,
                         linear: *linear,
                         glyphs: glyphs.clone(),
+                        source: stroke_source,
                     });
                 }
             }
@@ -936,6 +1098,7 @@ impl Scene {
                 width,
                 thickness,
                 color,
+                source,
             } => {
                 if runs.vertical_rules.contains_key(&index) {
                     // 竖排的线沿 y 延伸，线框的物理 x 等同横排的块向 y，按 CSS 像素吸附。
@@ -955,6 +1118,7 @@ impl Scene {
                         color: *color,
                         bleed: None,
                         transformed: false,
+                        source: *source,
                     });
                     self.legacy.push(item);
                     return;
@@ -991,6 +1155,7 @@ impl Scene {
                         color: *color,
                         bleed: None,
                         transformed: false,
+                        source: *source,
                     });
                 }
                 if matches!(clip, Some(InkClip::Leading(_))) {
@@ -1024,6 +1189,7 @@ impl Scene {
             // 半像素边框与文字的覆盖率都需要经历这一轮预乘颜色舍入。
             let backdrop = matches!(self.commands.first(),Some(Command::Box {
                 rect,color:[_,_,_,255],widths:None,radii,
+                source: None,
                 ..
             }) if rect.x==0. && rect.y==0. && rect.width>=viewport[0]
                 && rect.height>=viewport[1] && *radii==[[0.;2];4]);
@@ -1095,7 +1261,7 @@ pub(crate) struct PaintRuns {
     ink_clips: BTreeMap<usize, InkClip>,
     decoration_paths: BTreeMap<usize, crate::layout::decoration_paint::Vector>,
     /// 字形 run 的描边宽度与颜色（`-webkit-text-stroke`）。
-    glyph_strokes: BTreeMap<usize, (f64, [u8; 4])>,
+    glyph_strokes: BTreeMap<usize, GlyphStrokePaint>,
     /// 竖排装饰线；值为它跟随的字形 run，列原点吸附时一起平移。
     vertical_rules: BTreeMap<usize, Option<usize>>,
     vertical_paths: BTreeMap<usize, VerticalPath>,
@@ -1108,6 +1274,9 @@ pub(crate) struct PaintRuns {
     entries: Vec<(NodeId, Linear, Option<DisplayItem>)>,
     indices: BTreeMap<NodeId, Vec<usize>>,
 }
+/// 字形描边的宽度、量化色与光栅流水线源色。
+type GlyphStrokePaint = (f64, [u8; 4], Option<[f32; 4]>);
+
 /// 排版时的视觉顺序和两套输出中对应的槽位。不能跨越绘制层、延迟图片或行边界。
 struct EmittedGlyphs {
     line: usize,
@@ -1123,8 +1292,14 @@ impl PaintRuns {
         self.vertical_marks.insert(self.entries.len(), center);
     }
 
-    pub(crate) fn record_glyph_stroke(&mut self, index: usize, width: f64, color: [u8; 4]) {
-        self.glyph_strokes.insert(index, (width, color));
+    pub(crate) fn record_glyph_stroke(
+        &mut self,
+        index: usize,
+        width: f64,
+        color: [u8; 4],
+        source: Option<[f32; 4]>,
+    ) {
+        self.glyph_strokes.insert(index, (width, color, source));
     }
     /// 逐个列出字形 run 的槽位与所有者，供描边等按样式补登记。
     pub(crate) fn glyph_runs(&self) -> Vec<(usize, NodeId)> {
@@ -1499,6 +1674,7 @@ mod ink_tests {
                 width: 0.,
                 thickness: 1.,
                 color: [0, 0, 0, 255],
+                source: None,
             },
         ));
         // 模拟弹性布局中的最终平移。遮挡区的左界投到 20，而线起点在 19.96875。

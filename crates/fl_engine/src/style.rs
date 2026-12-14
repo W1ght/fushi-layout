@@ -38,6 +38,8 @@ pub use flex_style::AlignContent;
 mod font_size;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
+#[path = "image_style.rs"]
+pub(crate) mod image_style;
 #[path = "list_ordinal.rs"]
 mod list_ordinal;
 #[path = "media.rs"]
@@ -90,14 +92,26 @@ use font_units::FontUnits;
 #[path = "css_colors.rs"]
 mod css_colors;
 use css_colors::parse_color;
+#[path = "color_parse.rs"]
+mod color_parse;
+#[path = "color_scheme.rs"]
+mod color_scheme;
+#[path = "color_space.rs"]
+pub(crate) mod color_space;
+#[path = "contrast_color.rs"]
+mod contrast_color;
 #[path = "decoration.rs"]
 pub(crate) mod decoration;
 #[path = "emphasis_style.rs"]
 pub(crate) mod emphasis_style;
 #[path = "generated.rs"]
 pub(crate) mod generated;
+// 复现 Chrome / Skia 运算的 glibc 单精度函数，全仓共用 fl_blur 里的一份。
+pub(crate) use fl_blur::glibc_mathf;
 #[path = "hyphenate_style.rs"]
 pub(crate) mod hyphenate_style;
+#[path = "paint_color.rs"]
+pub mod paint_color;
 #[path = "supports.rs"]
 mod supports;
 use generated::Pseudo;
@@ -307,11 +321,19 @@ pub enum JustifyContent {
     SpaceEvenly,
 }
 
-/// CSS Flexbox `align-items` / `align-self`（`Auto` 只用于 `align-self`）。
-/// `FlexStart / FlexEnd` 随 `wrap-reverse` 互换，`Start / End` 不随之互换。
+/// 项目自身对齐 `align-items / align-self / justify-items / justify-self` 的计算值
+/// （CSS Box Alignment 3 §6），弹性与网格共用同一个枚举与同一份解析（`flex_style::parse_self_alignment`）。
+///
+/// - `Auto` 只用于 `*-self`，取容器的 `*-items`；
+/// - `Normal`：弹性布局按 `stretch`（Blink `FlexLayoutAlgorithm::ResolvedAlignSelf`）；网格按各轴的自动
+///   尺寸行为，非替换元素隐式拉伸、替换元素按 start（Blink `AxisEdgeFromItemPosition`，见
+///   `aspect_ratio::AutoSize`）；
+/// - `FlexStart / FlexEnd` 在弹性布局随 `wrap-reverse` 互换，在网格等同 `Start / End`；
+/// - `Left / Right` 只出现在 `justify-*`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlignItems {
     Auto,
+    Normal,
     Baseline,
     LastBaseline,
     Start,
@@ -320,6 +342,27 @@ pub enum AlignItems {
     FlexStart,
     FlexEnd,
     Center,
+    Left,
+    Right,
+}
+
+impl AlignItems {
+    /// `*-self: auto` 取容器的 `*-items`。
+    pub(crate) fn or_items(self, items: AlignItems) -> AlignItems {
+        if self == AlignItems::Auto {
+            items
+        } else {
+            self
+        }
+    }
+
+    /// 弹性项目在交叉轴上是否按 stretch 对齐（`normal` 在弹性布局里就是 stretch）。
+    pub(crate) fn flex_stretches(self) -> bool {
+        matches!(
+            self,
+            AlignItems::Stretch | AlignItems::Normal | AlignItems::Auto
+        )
+    }
 }
 
 /// 矩阵基准字号 / 行高注入方式：必须与生成参考答案的提取器一致。
@@ -520,7 +563,6 @@ pub struct ComputedStyle {
     /// `visibility`（继承），见 visibility.rs。
     pub visibility: Visibility,
     pub box_sizing: BoxSizing,
-    pub(crate) object_fit_contain: bool,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
     pub(crate) marker_string: Option<String>,
@@ -599,7 +641,10 @@ pub struct ComputedStyle {
     dark_scheme: bool,
     pub(crate) button: Option<button::Button>,
     pub background_color: [u8; 4],
-    pub(crate) gradient: Option<gradient::Gradient>,
+    /// 多层背景（渐变层与 url 图片层，及各背景属性的列表值，见 background_layers.rs）；全为初始值时为 None。
+    pub(crate) backgrounds: Option<Box<gradient::Backgrounds>>,
+    /// object-fit / object-position / image-rendering / aspect-ratio 与 border-image。
+    pub(crate) image: image_style::ImageStyle,
     pub(crate) decoration: decoration::Decoration,
     pub text_underline: bool,
     pub text_overline: bool,
@@ -629,6 +674,14 @@ pub struct ComputedStyle {
     border_paint: [CascadedColor; 4],
     background_paint: CascadedColor,
     text_fill: CascadedColor,
+    /// `color` 的全精度计算值，连同它量化出的 8 位值。Blink 的 `ComputedStyle::Color()` 保存
+    /// `blink::Color`（单精度分量与颜色空间），`currentColor` 参与 `color-mix()` / 相对颜色 /
+    /// `contrast-color()` 时用的是它，而不是 8 位值。只有 `color` 声明写入；其它地方直接改
+    /// 8 位 `color`（呈现提示、UA 链接色等，本来就是 8 位精确值）时标签不再相符，
+    /// [`ComputedStyle::current_color`] 退回 8 位值。
+    color_exact: Option<(color_space::Color, [u8; 4])>,
+    /// `accent-color`（CSS UI 4，继承）：`None` 为 `auto`。
+    accent_color: Option<CascadedColor>,
     pub gap: f64,
     pub row_gap: f64,
     pub(crate) grid: grid_style::Grid,
@@ -692,7 +745,6 @@ impl ComputedStyle {
             table: TableStyle::default(),
             visibility: Visibility::Visible,
             box_sizing: BoxSizing::ContentBox,
-            object_fit_contain: false,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
             marker_string: None,
@@ -756,9 +808,12 @@ impl ComputedStyle {
             dark_scheme: false,
             button: None,
             background_color: [0, 0, 0, 0],
-            gradient: None,
+            backgrounds: None,
+            image: image_style::ImageStyle::default(),
             background_paint: CascadedColor::Absolute([0; 4]),
             text_fill: CascadedColor::Current,
+            color_exact: None,
+            accent_color: None,
             border_paint: [CascadedColor::Current; 4],
             decoration: decoration::Decoration::default(),
             text_underline: false,
@@ -792,7 +847,7 @@ impl ComputedStyle {
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
             justify_content: JustifyContent::FlexStart,
-            align_items: AlignItems::Stretch,
+            align_items: AlignItems::Normal,
             align_self: AlignItems::Auto,
             flex_grow: 0.0,
             flex_shrink: 1.0,
@@ -842,7 +897,6 @@ impl ComputedStyle {
             table: parent.table.inherited(),
             visibility: parent.visibility,
             box_sizing: BoxSizing::ContentBox,
-            object_fit_contain: false,
             list_style_type: parent.list_style_type.clone(),
             list_style_position: parent.list_style_position,
             marker_string: parent.marker_string.clone(),
@@ -906,9 +960,12 @@ impl ComputedStyle {
             dark_scheme: parent.dark_scheme,
             button: None,
             background_color: [0, 0, 0, 0],
-            gradient: None,
+            backgrounds: None,
+            image: image_style::ImageStyle::inherit(&parent.image),
             background_paint: CascadedColor::Absolute([0; 4]),
             text_fill: parent.text_fill,
+            color_exact: parent.color_exact,
+            accent_color: parent.accent_color,
             border_paint: [CascadedColor::Current; 4],
             decoration: parent.decoration.inherited(),
             text_underline: false,
@@ -942,7 +999,7 @@ impl ComputedStyle {
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
             justify_content: JustifyContent::FlexStart,
-            align_items: AlignItems::Stretch,
+            align_items: AlignItems::Normal,
             align_self: AlignItems::Auto,
             flex_grow: 0.0,
             flex_shrink: 1.0,
@@ -1071,6 +1128,8 @@ struct CascadeTree<'a> {
     dom: &'a DomTree,
     viewport_w: f64,
     viewport_h: f64,
+    /// 页面配色（`<meta name="color-scheme">`），`color-scheme: normal` 取它。
+    page_scheme: color_scheme::Flags,
 }
 
 /// 已解析的样式表集合（含收集到的 `@font-face` 与规则列表）。
@@ -1330,11 +1389,17 @@ impl StyleEngine {
     ) -> BTreeMap<NodeId, ComputedStyle> {
         let mut styles: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         if let Some(root) = dom.document_element() {
-            let root_style = ComputedStyle::root_default(INITIAL_FONT_SIZE_PX, LineHeight::Normal);
+            let mut root_style =
+                ComputedStyle::root_default(INITIAL_FONT_SIZE_PX, LineHeight::Normal);
+            // 初始样式的使用配色取页面配色（Blink `InitialStyleBuilderForElement`），
+            // 根元素未写 color-scheme 时由此继承。
+            let page_scheme = color_scheme::page_flags(dom);
+            root_style.dark_scheme = page_scheme.used_dark();
             let tree = CascadeTree {
                 dom,
                 viewport_w,
                 viewport_h,
+                page_scheme,
             };
             self.compute_node(
                 &tree,
@@ -1411,6 +1476,7 @@ impl StyleEngine {
             dom,
             viewport_w,
             viewport_h,
+            page_scheme,
         } = *tree;
         let is_root = pseudo.is_none() && dom.document_element() == Some(id);
         let mut style = if is_root {
@@ -1436,7 +1502,7 @@ impl StyleEngine {
         // HTML §15.4.3：img / iframe 的 width、height 属性映射为 CSS 尺寸提示；
         // canvas 的同名属性是位图固有尺寸，在 images.rs 里读取。最外层 svg 的同名属性是
         // SVG 呈现属性（可带单位与 em），随下面的呈现属性声明进入层叠，见 svg_style.rs。
-        if matches!(dom.tag_name(id), Some("img" | "iframe")) {
+        if matches!(dom.tag_name(id), Some("img" | "iframe" | "video")) {
             for (name, dimension) in [("width", &mut style.width), ("height", &mut style.height)] {
                 if let Some(value) = dom.attr(id, name).and_then(crate::images::hint) {
                     *dimension = value;
@@ -1585,13 +1651,22 @@ impl StyleEngine {
         // 主题属性先于 UA 控件颜色求值，普通作者色仍按原有级联顺序处理。
         for &(_, key, raw) in &decl_stream {
             if key == "color-scheme" {
-                if let Some(dark) = button::scheme(
+                if let Some(dark) = color_scheme::used_dark(
                     &resolve_vars(raw, &style.custom_props),
                     parent_style.dark_scheme,
+                    page_scheme,
                 ) {
                     style.dark_scheme = dark;
                 }
             }
+        }
+        // light-dark() 与系统颜色按本元素的使用配色解析（Blink `UsedColorScheme()`）。
+        color_parse::set_dark_scheme(style.dark_scheme);
+        // 根元素的 color 初值随配色变化（Blink `DocumentElementUserAgentDeclarations` 的
+        // `CSSInitialColorValue`，`InitialColorForColorScheme`），优先级低于一切样式表。
+        if is_root {
+            style.color = initial_color(style.dark_scheme);
+            style.color_exact = None;
         }
         // HTML 链接默认颜色跟随元素的 color-scheme，作者显式颜色仍按后续正常级联覆盖。
         if pseudo.is_none() && is_hyperlink(dom, id) {
@@ -1762,8 +1837,8 @@ impl StyleEngine {
             style.border_width[i] = quantize(w);
         }
         let first = style.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
-        style.border_color = style.border_paint[first].resolve(style.color);
-        style.background_color = style.background_paint.resolve(style.color);
+        style.border_color = style.used(style.border_paint[first]);
+        style.background_color = style.used(style.background_paint);
         // CSS Display §2.7：绝对/固定定位会把行内外部显示类型块化。这里在级联
         // 结束后统一处理，伪元素和普通元素的 transform 判定才与实际定位盒一致。
         style.original_display_inline = matches!(
@@ -2056,6 +2131,7 @@ ruby, table { text-indent: 0; }
 ruby { display: ruby; }
 ruby > rt { display: ruby-text; font-size: 50%; }
 iframe { border: 2px inset; }
+video { object-fit: contain; }
 "#;
 
 fn block_start_idx(wm: WritingMode) -> usize {
@@ -2139,7 +2215,9 @@ fn apply_declaration(
     ctx: LengthContext,
 ) -> bool {
     let val = value.trim();
-    table_style::apply(style, parent, key, val, ctx)
+    // 图片属性先于 display 类：object-fit 的完整取值在这里解析。
+    image_style::apply(style, parent, key, val, ctx)
+        || table_style::apply(style, parent, key, val, ctx)
         || visibility::apply(style, parent, key, val)
         || apply_display_declaration(style, parent, key, val)
         || crate::font_features::apply(&mut style.font_variant, &parent.font_variant, key, val)
@@ -2158,7 +2236,7 @@ fn apply_declaration(
         || grid_style::apply(style, parent, key, val, ctx)
         || columns::apply(style, parent, key, val, ctx)
         || hyphenate_style::apply(style, parent, key, val)
-        || flex_style::apply(style, key, val, ctx)
+        || flex_style::apply(style, parent, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
         || svg_style::apply(style, parent, key, val, ctx)
@@ -2234,14 +2312,6 @@ fn apply_display_declaration(
                 val.to_ascii_lowercase().as_str(),
                 "grid" | "inline-grid" | "block grid" | "inline grid"
             );
-        }
-        "object-fit" => {
-            style.object_fit_contain = match val.to_ascii_lowercase().as_str() {
-                "contain" => true,
-                "inherit" => parent.object_fit_contain,
-                "fill" | "initial" | "unset" => false,
-                _ => style.object_fit_contain,
-            };
         }
         "box-sizing" => {
             style.box_sizing = match val.to_ascii_lowercase().as_str() {
@@ -2778,24 +2848,59 @@ fn apply_text_declaration(
 
 /// CSS Color 4：currentColor 在使用值阶段才解析。显式继承时把关键字传给子元素。
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum CascadedColor {
+pub(crate) enum CascadedColor {
     Current,
     Absolute([u8; 4]),
+    /// 含 currentColor 的颜色函数（`color-mix()`、相对颜色等），使用值阶段按 color 求值。
+    Deferred(color_parse::DeferredId),
+    /// 已求值的 CSS Color 4 / 5 颜色，保留全精度（量化只在取 8 位值时发生）。
+    Exact(color_space::Color),
 }
 
 impl CascadedColor {
     fn parse(token: &str) -> Option<Self> {
         if token.eq_ignore_ascii_case("currentcolor") {
             Some(Self::Current)
+        } else if let Some(c) = css_colors::named_color(token) {
+            // 只有命名颜色与十六进制颜色本身就是 8 位值；颜色函数交给 color_parse 保留全精度
+            // （`parse_color` 会把它们量化成 8 位，使 `Exact` 分支永远走不到）。
+            Some(Self::Absolute(c))
         } else {
-            parse_color(token).map(Self::Absolute)
+            match color_parse::parse(token)? {
+                color_parse::Parsed::Color(c) => Some(Self::Exact(c)),
+                color_parse::Parsed::Current => Some(Self::Current),
+                color_parse::Parsed::Deferred(id) => Some(Self::Deferred(id)),
+            }
         }
     }
+    /// 只知道 8 位 currentColor 时的使用值（装饰线、阴影等尚未接入全精度 color 的调用方）。
     fn resolve(self, current: [u8; 4]) -> [u8; 4] {
         match self {
             Self::Current => current,
             Self::Absolute(c) => c,
+            _ => self
+                .resolve_exact(color_space::Color::from_rgba8(current))
+                .to_rgba8(),
         }
+    }
+
+    /// 以全精度 currentColor 求值。
+    fn resolve_exact(self, current: color_space::Color) -> color_space::Color {
+        match self {
+            Self::Current => current,
+            Self::Absolute(c) => color_space::Color::from_rgba8(c),
+            Self::Deferred(id) => color_parse::resolve_deferred(id, current),
+            Self::Exact(c) => c,
+        }
+    }
+}
+
+/// `color` 的初值：深色配色为白色，否则黑色（Blink `InitialColorForColorScheme`）。
+fn initial_color(dark: bool) -> [u8; 4] {
+    if dark {
+        [255, 255, 255, 255]
+    } else {
+        [0, 0, 0, 255]
     }
 }
 
@@ -2808,9 +2913,100 @@ impl ComputedStyle {
             && !self.position.out_of_flow()
     }
 
+    /// `color` 的全精度值（`currentColor`）。8 位 `color` 被别处改写过时退回 8 位值。
+    pub(crate) fn current_color(&self) -> color_space::Color {
+        match self.color_exact {
+            Some((exact, quantized)) if quantized == self.color => exact,
+            _ => color_space::Color::from_rgba8(self.color),
+        }
+    }
+
+    /// 以全精度 currentColor 求一个颜色属性的使用值（全精度）。
+    fn used_exact(&self, c: CascadedColor) -> color_space::Color {
+        c.resolve_exact(self.current_color())
+    }
+
+    /// 以全精度 currentColor 求一个颜色属性的使用值，量化为直通 RGBA8。
+    fn used(&self, c: CascadedColor) -> [u8; 4] {
+        match c {
+            CascadedColor::Absolute(rgba) => rgba,
+            CascadedColor::Current => self.color,
+            _ => self.used_exact(c).to_rgba8(),
+        }
+    }
+
     /// 文字填色独立于 color；透明字形仍参与排版，后代和伪元素的 currentColor 也不变。
     pub(crate) fn glyph_color(&self) -> [u8; 4] {
-        self.text_fill.resolve(self.color)
+        self.used(self.text_fill)
+    }
+
+    /// 文字填色的绘制源（见 [`paint_color`]）。
+    pub(crate) fn glyph_paint(&self) -> paint_color::PaintColor {
+        paint_color::PaintColor::from_color(self.used_exact(self.text_fill))
+    }
+
+    /// 背景色的绘制源（见 [`paint_color`]）。
+    pub(crate) fn background_paint_color(&self) -> paint_color::PaintColor {
+        paint_color::PaintColor::from_color(self.used_exact(self.background_paint))
+    }
+
+    /// 文字装饰线的颜色（量化值与光栅流水线源色），currentColor 取全精度。
+    pub(crate) fn decoration_paint(&self) -> ([u8; 4], Option<[f32; 4]>) {
+        let c = self.decoration.cascaded_color();
+        (
+            self.used(c),
+            paint_color::PaintColor::from_color(self.used_exact(c)).source,
+        )
+    }
+
+    /// `-webkit-text-stroke` 的宽度、颜色与光栅流水线源色；宽度不为正时为 `None`。
+    pub(crate) fn text_stroke_paint(&self) -> Option<(f64, [u8; 4], Option<[f32; 4]>)> {
+        let (width, c) = self.decoration.stroke.cascaded()?;
+        Some((
+            width,
+            self.used(c),
+            paint_color::PaintColor::from_color(self.used_exact(c)).source,
+        ))
+    }
+
+    /// 各边边框颜色的「量化色 → 光栅流水线源色」表，供 [`crate::frame::Scene::fill_paint_sources`]
+    /// 给边框展开出的盒与描边补源色。
+    ///
+    /// - 立体线型（inset / outset / groove / ridge）的明暗按 Blink `Color::Dark` / `Light` 在 8 位
+    ///   分量上计算，结果总在色域内，不进表。
+    /// - 各可见边同色时，Blink `BoxBorderPainter` 的快速路径以该色（含透明度）直接
+    ///   `FillDRRect`，进表。
+    /// - 各边不同色时，Blink 走 `PaintOpacityGroup`：半透明的边在透明图层里用不透明的颜色画，
+    ///   图层再乘透明度，引擎的分色带与之在旧式绘制器下结果相同，只有不透明的颜色进表
+    ///   （不透明时光栅流水线与旧式绘制器的量化相同）。
+    pub(crate) fn border_source_table(&self) -> Vec<([u8; 4], [f32; 4])> {
+        let visible: Vec<usize> = (0..4)
+            .filter(|&i| self.border_width[i] > 0. && self.border_style_visible[i])
+            .collect();
+        let uniform = visible
+            .iter()
+            .all(|&i| self.border_paint[i] == self.border_paint[visible[0]]);
+        visible
+            .into_iter()
+            .filter(|&i| !self.border_line[i].three_d())
+            .filter_map(|i| {
+                let c = self.border_paint[i];
+                let source = paint_color::PaintColor::from_color(self.used_exact(c)).source?;
+                (uniform || source[3] >= 1.).then(|| (self.used(c), source))
+            })
+            .collect()
+    }
+
+    /// 元素的使用配色是否为深色（`color-scheme`）。
+    pub(crate) fn dark_color_scheme(&self) -> bool {
+        self.dark_scheme
+    }
+
+    /// `accent-color` 的使用值；`auto` 返回 `None`，由控件绘制取平台默认强调色。
+    /// 引擎尚未绘制表单控件，目前只有样式层使用它。
+    #[allow(dead_code)]
+    pub(crate) fn used_accent_color(&self) -> Option<[u8; 4]> {
+        self.accent_color.map(|c| self.used(c))
     }
 
     /// 每条边最终用于绘制的颜色，依次为上、右、下、左。inset / outset 按 Blink
@@ -2824,7 +3020,7 @@ impl ComputedStyle {
                 button::shade(self.border_paint[i].resolve(BEVEL_CURRENT_COLOR), shadow)
             };
             match self.border_bevel[i] {
-                Bevel::Flat => self.border_paint[i].resolve(self.color),
+                Bevel::Flat => self.used(self.border_paint[i]),
                 Bevel::Inset => bevel(top_left),
                 Bevel::Outset => bevel(!top_left),
             }
@@ -2839,13 +3035,14 @@ impl ComputedStyle {
     pub fn border_edges(&self) -> [BorderEdge; 4] {
         std::array::from_fn(|i| {
             let line = self.border_line[i];
-            let base = if line.three_d() {
-                BEVEL_CURRENT_COLOR
+            // 非立体线型的 currentColor 取全精度（与背景、文字一致）；立体线型以 rgb(238,238,238) 为基色。
+            let color = if line.three_d() {
+                self.border_paint[i].resolve(BEVEL_CURRENT_COLOR)
             } else {
-                self.color
+                self.used(self.border_paint[i])
             };
             BorderEdge {
-                color: self.border_paint[i].resolve(base),
+                color,
                 line,
                 top_left: i == 0 || i == 3,
             }
@@ -2893,7 +3090,7 @@ impl ComputedStyle {
     /// 不计 inset / outset 明暗的边框颜色。合并边框模型里 inset / outset 按 ridge / groove
     /// 绘制（CSS 2.2 §17.6.2.1），合并边框尚未接入这两种线型，仍按指定颜色画实线。
     pub(crate) fn border_flat_colors(&self) -> [[u8; 4]; 4] {
-        self.border_paint.map(|color| color.resolve(self.color))
+        self.border_paint.map(|color| self.used(color))
     }
 }
 
@@ -2911,16 +3108,30 @@ fn apply_color_declaration(
                 "inherit" | "currentcolor" | "unset"
             ) {
                 style.color = parent.color;
-            } else if val.eq_ignore_ascii_case("LinkText") {
-                style.color = if style.dark_scheme {
-                    [158, 158, 255, 255]
-                } else {
-                    [0, 102, 204, 255]
-                };
-            } else if let Some(c) = parse_color(val) {
-                style.color = c;
+                style.color_exact = parent.color_exact;
+            } else if val.eq_ignore_ascii_case("initial") {
+                style.color = initial_color(style.dark_scheme);
+                style.color_exact = None;
+            } else if let Some(c) = CascadedColor::parse(val) {
+                // color 里的 currentColor（含颜色函数内的）指父元素的 color，计算值阶段即可求出，
+                // 并且用父元素的全精度值。系统颜色（如 LinkText）与 light-dark() 已在解析时按
+                // 本元素配色代入。
+                let exact = c.resolve_exact(parent.current_color());
+                style.color = exact.to_rgba8();
+                style.color_exact = Some((exact, style.color));
             }
         }
+        "accent-color" => match val.to_ascii_lowercase().as_str() {
+            "auto" | "initial" => style.accent_color = None,
+            "inherit" | "unset" => style.accent_color = parent.accent_color,
+            _ => {
+                if let Some(c) = CascadedColor::parse(val) {
+                    style.accent_color = Some(c);
+                }
+            }
+        },
+        // 参考端不在强制颜色模式下，forced-color-adjust 没有可见效果。
+        "forced-color-adjust" => {}
         "-webkit-text-fill-color" => {
             let value = match val.to_ascii_lowercase().as_str() {
                 "initial" => Some(CascadedColor::Current),

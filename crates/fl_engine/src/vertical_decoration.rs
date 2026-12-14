@@ -101,7 +101,7 @@ fn rule(
     line_over: f64,
     top: f64,
     bottom: f64,
-    color: [u8; 4],
+    (color, source): ([u8; 4], Option<[f32; 4]>),
     gaps: &[(f64, f64)],
 ) -> Vec<Piece> {
     let mut pieces = Vec::new();
@@ -125,6 +125,7 @@ fn rule(
                             width: h,
                             thickness: b - a,
                             color,
+                            source,
                         }],
                         path: None,
                     });
@@ -174,6 +175,7 @@ fn rule(
                         width: 2. * r,
                         thickness: 2. * r,
                         color,
+                        source,
                     });
                     dots.push_str(&format!(
                         "M{} {}a{r} {r} 0 1 0 0 {}a{r} {r} 0 1 0 0 {}Z",
@@ -191,6 +193,7 @@ fn rule(
                         width: pen,
                         thickness: e - s,
                         color,
+                        source,
                     });
                     strokes.push_str(&format!("M{half} {}V{}", s - y0, e - y0));
                 }
@@ -278,6 +281,7 @@ fn rule(
                         width: span,
                         thickness: step.min(b - s),
                         color,
+                        source,
                     });
                     s += step;
                 }
@@ -343,14 +347,14 @@ impl LayoutContext<'_> {
                 source.text_overline,
                 source.text_line_through,
             );
-            let color = source.decoration.color(source.color);
+            let paint = source.decoration_paint();
             for line in &lines {
                 let gaps = if line.kind != LineKind::LineThrough && skip != SkipInk::None {
                     self.vertical_ink_gaps(span, line, line_over, skip)
                 } else {
                     Vec::new()
                 };
-                let pieces = rule(line, line_over, span.top, span.bottom, color, &gaps);
+                let pieces = rule(line, line_over, span.top, span.bottom, paint, &gaps);
                 if line.kind == LineKind::LineThrough {
                     out.above.extend(pieces);
                 } else {

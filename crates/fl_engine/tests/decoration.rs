@@ -39,6 +39,7 @@ fn marks(css: &str, text: &str) -> Vec<Mark> {
                 width,
                 thickness,
                 color,
+                ..
             } => marks.push(Mark {
                 x,
                 y,

@@ -1,6 +1,30 @@
 //! CSS Color 常用颜色与 sRGB 表示。解析失败时整条声明失效，不把无效分量静默丢弃。
+//! 命名颜色、十六进制与 `rgb()` 走这里的快速路径，其余 CSS Color 4 / 5 语法交给
+//! [`super::color_parse`]。
 
+/// 解析一个可直接求值的 `<color>`，量化为直通 RGBA8。含 `currentColor` 的颜色函数要到使用值
+/// 阶段才能求值，这里返回 `None`；需要它们的属性改用 `CascadedColor::parse`。
 pub(super) fn parse_color(raw: &str) -> Option<[u8; 4]> {
+    parse_basic(raw).or_else(|| match super::color_parse::parse(raw)? {
+        super::color_parse::Parsed::Color(c) => Some(c.to_rgba8()),
+        _ => None,
+    })
+}
+
+/// 值是否为语法有效的 `<color>`（含 `currentColor` 与依赖它的函数），供 `@supports` 使用。
+pub(super) fn is_color(raw: &str) -> bool {
+    parse_basic(raw).is_some() || super::color_parse::parse(raw).is_some()
+}
+
+/// 命名颜色、`transparent` 与十六进制颜色；不接受函数。
+pub(super) fn named_color(name: &str) -> Option<[u8; 4]> {
+    if name.contains('(') {
+        return None;
+    }
+    parse_basic(name)
+}
+
+fn parse_basic(raw: &str) -> Option<[u8; 4]> {
     let lower = raw.trim().to_ascii_lowercase();
     let rgb: u32 = match lower.as_str() {
         "transparent" => return Some([0, 0, 0, 0]),

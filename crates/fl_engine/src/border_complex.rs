@@ -824,6 +824,7 @@ impl ComplexBorder {
             color,
             dash: dash.map(|d| [scale(d.on), scale(d.off)]),
             round_cap,
+            source: None,
         });
     }
 

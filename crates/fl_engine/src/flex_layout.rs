@@ -565,9 +565,12 @@ impl LayoutContext<'_> {
             AlignItems::FlexEnd if wrap_reverse => CrossAlign::Start,
             AlignItems::FlexEnd | AlignItems::End => CrossAlign::End,
             AlignItems::Center => CrossAlign::Center,
-            AlignItems::Stretch | AlignItems::Auto => CrossAlign::Stretch,
+            // `normal` 在弹性布局里就是 stretch。
+            AlignItems::Stretch | AlignItems::Normal | AlignItems::Auto => CrossAlign::Stretch,
             AlignItems::Baseline => CrossAlign::Baseline { last: false },
             AlignItems::LastBaseline => CrossAlign::Baseline { last: true },
+            // `left / right` 不是 `align-*` 的合法值，解析时已拒绝。
+            AlignItems::Left | AlignItems::Right => CrossAlign::Start,
         };
         (kind, safe)
     }
@@ -930,10 +933,18 @@ impl LayoutContext<'_> {
                     let raw = match self.resolve_length_raw(s.width, Some(inner_cross)) {
                         Some(v) => Self::to_content_size(v, hp, s.box_sizing),
                         None if fills => avail,
-                        None => {
-                            let (mn, mx) = self.flex_item_intrinsic(id, it);
-                            mx.min(avail.max(mn))
-                        }
+                        // aspect-ratio：不拉伸时由确定高度反推宽度，并受转移的 min/max 约束。
+                        None => match self.aspect_auto_width(
+                            c,
+                            &s,
+                            InlineSpace::fit_content(inner_cross),
+                        ) {
+                            Some(w) => w,
+                            None => {
+                                let (mn, mx) = self.flex_item_intrinsic(id, it);
+                                mx.min(avail.max(mn))
+                            }
+                        },
                     };
                     self.clamp_content_width(raw, &s, inner_cross, hp)
                 }
@@ -982,7 +993,13 @@ impl LayoutContext<'_> {
                             if s.overflow_scroll_or_clip {
                                 0.0
                             } else {
-                                specified.map_or(natural, |h| h.min(natural)).min(max_h)
+                                // 内容尺寸建议：比例盒取比例换算高度与内容高度的较大者。
+                                let suggestion = self.aspect_flex_column_content_suggestion(
+                                    c, &s, content_w, natural,
+                                );
+                                specified
+                                    .map_or(suggestion, |h| h.min(suggestion))
+                                    .min(max_h)
                             }
                         }
                         other => self
@@ -995,7 +1012,11 @@ impl LayoutContext<'_> {
                             )
                             .unwrap_or(0.0),
                     };
-                    it.base = self.flex_base_size(&s, s.height, explicit_height, vp, natural);
+                    // 比例盒的内容基准尺寸是由交叉尺寸换算的高度，不含内容撑高。
+                    let content_based = self
+                        .aspect_height_from_width(c, &s, content_w)
+                        .unwrap_or(natural);
+                    it.base = self.flex_base_size(&s, s.height, explicit_height, vp, content_based);
                     it.min_main = min_h.max(0.0);
                     it.max_main = max_h;
                     it.hypothetical = it.base.clamp(it.min_main, it.max_main.max(it.min_main));
@@ -1286,7 +1307,9 @@ impl LayoutContext<'_> {
         let cross_edge = match align {
             AlignItems::FlexStart if wrap_reverse => Edge::End,
             AlignItems::FlexEnd if wrap_reverse => Edge::Start,
-            AlignItems::Stretch | AlignItems::Auto if wrap_reverse => Edge::End,
+            AlignItems::Stretch | AlignItems::Normal | AlignItems::Auto if wrap_reverse => {
+                Edge::End
+            }
             AlignItems::FlexEnd | AlignItems::End | AlignItems::LastBaseline => Edge::End,
             AlignItems::Center => Edge::Center,
             _ => Edge::Start,

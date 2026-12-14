@@ -119,16 +119,20 @@ pub(super) fn solve_cubic_poly(coeff: &[f32; 4], t: &mut [f32; 3]) -> usize {
     let adiv3 = a / 3.;
     if r2_minus_q3 < 0. {
         // 三个实根
-        let theta = libm::acosf(tpin(r / q3.sqrt(), -1., 1.));
+        let theta = fl_blur::glibc_mathf::acosf(tpin(r / q3.sqrt(), -1., 1.));
         let neg2_root_q = -2. * q.sqrt();
-        t[0] = tpin(neg2_root_q * libm::cosf(theta / 3.) - adiv3, 0., 1.);
+        t[0] = tpin(
+            neg2_root_q * fl_blur::glibc_mathf::cosf(theta / 3.) - adiv3,
+            0.,
+            1.,
+        );
         t[1] = tpin(
-            neg2_root_q * libm::cosf((theta + 2. * SCALAR_PI) / 3.) - adiv3,
+            neg2_root_q * fl_blur::glibc_mathf::cosf((theta + 2. * SCALAR_PI) / 3.) - adiv3,
             0.,
             1.,
         );
         t[2] = tpin(
-            neg2_root_q * libm::cosf((theta - 2. * SCALAR_PI) / 3.) - adiv3,
+            neg2_root_q * fl_blur::glibc_mathf::cosf((theta - 2. * SCALAR_PI) / 3.) - adiv3,
             0.,
             1.,
         );
@@ -138,7 +142,7 @@ pub(super) fn solve_cubic_poly(coeff: &[f32; 4], t: &mut [f32; 3]) -> usize {
         // 一个实根
         let mut big_a = r.abs() + r2_minus_q3.sqrt();
         // SkScalarCubeRoot：SkScalarPow(x, 0.3333333f)。
-        big_a = libm::powf(big_a, 0.333_333_3);
+        big_a = fl_blur::glibc_mathf::powf(big_a, 0.333_333_3);
         if r > 0. {
             big_a = -big_a;
         }

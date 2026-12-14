@@ -306,6 +306,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 name = "fl_aaa"
 version = "0.1.0"
 dependencies = [
+ "fl_blur",
  "libm",
  "skia-safe",
  "tiny-skia-path",
@@ -316,6 +317,7 @@ name = "fl_blur"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "pxfm",
 ]
 
 [[package]]

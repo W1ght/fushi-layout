@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS Images 4 / CSS Color 4 渐变插值色彩空间与色相插值方法回归用例</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 16px; font-family: var(--fl-font-latin); }
+div { width: 300px; height: 18px; margin: 3px 0; }
+/* 不写 in：旧式颜色用 srgb（预乘），出现新式颜色时默认 oklab。 */
+.d1 { background: linear-gradient(to right, #00f, #ff0); }
+.d2 { background: linear-gradient(to right, #00f, oklch(0.9 0.18 100)); }
+/* 矩形空间。 */
+.s1 { background: linear-gradient(to right in srgb, #00f, #ff0); }
+.s2 { background: linear-gradient(to right in srgb-linear, #00f, #ff0); }
+.s3 { background: linear-gradient(to right in oklab, #00f, #ff0); }
+.s4 { background: linear-gradient(to right in lab, #00f, #ff0); }
+.s5 { background: linear-gradient(to right in xyz, #00f, #ff0); }
+.s6 { background: linear-gradient(to right in display-p3, #00f, #ff0); }
+.s7 { background: linear-gradient(to right in rec2020, #00f, #ff0); }
+/* 极坐标空间与四种色相方法。 */
+.p1 { background: linear-gradient(to right in oklch, #00f, #ff0); }
+.p2 { background: linear-gradient(to right in oklch longer hue, #00f, #ff0); }
+.p3 { background: linear-gradient(to right in lch increasing hue, #00f, #ff0); }
+.p4 { background: linear-gradient(to right in hsl decreasing hue, #00f, #ff0); }
+.p5 { background: linear-gradient(to right in hwb, #f00, #0f0, #00f); }
+/* 无彩色端点：色相取另一端；none 分量取另一端的值。 */
+.n1 { background: linear-gradient(to right in oklch, white, #0a5); }
+.n2 { background: linear-gradient(to right in lch, lch(60 60 none), lch(60 60 250)); }
+/* 半透明端点在插值空间中预乘。 */
+.a1 { background: #fff linear-gradient(to right in oklab, rgb(255 0 0 / 0), blue); }
+/* 颜色提示在插值空间中混色。 */
+.h1 { background: linear-gradient(to right in oklch, #f0f, 25%, #0ff); }
+/* 新式颜色函数作为色标。 */
+.f1 { background: linear-gradient(to right, lab(50 60 -40), color(display-p3 0.2 0.8 0.3), oklab(0.6 -0.1 0.1)); }
+/* 径向与圆锥同样支持插值方法。 */
+.r1 { height: 60px; background: radial-gradient(in hsl longer hue, red, red); }
+.c1 { height: 60px; background: conic-gradient(in oklch longer hue, #e00, #e00); }
+</style>
+</head>
+<body>
+<div class="d1"></div><div class="d2"></div>
+<div class="s1"></div><div class="s2"></div><div class="s3"></div><div class="s4"></div>
+<div class="s5"></div><div class="s6"></div><div class="s7"></div>
+<div class="p1"></div><div class="p2"></div><div class="p3"></div><div class="p4"></div><div class="p5"></div>
+<div class="n1"></div><div class="n2"></div><div class="a1"></div><div class="h1"></div><div class="f1"></div>
+<div class="r1"></div><div class="c1"></div>
+</body>
+</html>
