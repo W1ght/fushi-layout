@@ -24,11 +24,11 @@ node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --full --jobs 4 
 在同一提交上复用已生成的参考时，给每轮指定独立目录。比如已经准备好两套参考和同版断字词典时，可依次执行
 
 ```sh
-node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conformance/out/ref-linux --output-dir conformance/out/run-linux --hyphen-data "$FL_HYPHEN_DATA"
-node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conformance/out/ref-win --output-dir conformance/out/run-win --hyphen-data "$FL_HYPHEN_DATA"
+node crates/fl_engine/scripts/conformance.mjs --skip-extract --glyph-metrics freetype --reference conformance/out/ref-linux --output-dir conformance/out/run-linux --hyphen-data "$FL_HYPHEN_DATA"
+node crates/fl_engine/scripts/conformance.mjs --skip-extract --glyph-metrics directwrite --reference conformance/out/ref-win --output-dir conformance/out/run-win --hyphen-data "$FL_HYPHEN_DATA"
 ```
 
-两轮用的是同一个引擎二进制，字形前进宽度的后端却随参考平台而变（Linux 参考是 FreeType，Windows 参考是 DirectWrite，见 `src/glyph_metrics.rs`）。引擎默认按编译目标选后端：在 Windows 上对照 `ref-linux` 时须先设 `FL_GLYPH_METRICS=freetype`（单次渲染也可给 `fl-engine` 传 `--glyph-metrics freetype`），在 Linux 上对照 `ref-win` 时同理设 `FL_GLYPH_METRICS=directwrite`。否则拉丁等非整数前进的字体会出现亚像素级的假差异。
+两轮用的是同一个引擎二进制，字形前进宽度的后端却随参考平台而变（Linux 参考是 FreeType，Windows 参考是 DirectWrite，见 `src/glyph_metrics.rs`）。引擎默认后端固定为 `freetype`，与编译平台无关，同一输入在任何平台的构建上排版相同。复用参考（`--skip-extract`）时脚本无从得知参考来自哪个平台，必须用 `--glyph-metrics` 指明，上例应分别加 `--glyph-metrics freetype` 与 `--glyph-metrics directwrite`；本轮自行提取参考时按本机平台推断（Windows 为 `directwrite`）。单次渲染给 `fl-engine` 传 `--glyph-metrics`，或设环境变量 `FL_GLYPH_METRICS`。选错后端时拉丁等非整数前进的字体会出现亚像素级的假差异。
 
 每个目录各有 `engine/`、`engine-regression/`、`engine-results.json`、`engine-checks.json`、`engine-summary.md` 和 `engine-batch-report.json`。
 未指定 `--reference` 时也在该目录的 `reference/` 写入或读取参考。显式 `--results` 只覆盖格子结果路径。
@@ -42,10 +42,10 @@ node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conform
 ```powershell
 cargo build --locked --release -p fl_engine -p fl_conformance --features fl_engine/windows-skia
 node crates/fl_engine/scripts/conformance.mjs --chrome "$env:CHROME" --full --painter windows-skia --jobs 3 --results conformance/out/windows/results.json
-node crates/fl_engine/scripts/conformance.mjs --chrome "$env:CHROME" --full --painter tiny-skia --skip-extract --jobs 3 --results conformance/out/portable/results.json
+node crates/fl_engine/scripts/conformance.mjs --chrome "$env:CHROME" --full --painter tiny-skia --skip-extract --glyph-metrics directwrite --jobs 3 --results conformance/out/portable/results.json
 ```
 
-`windows-skia` 额外依赖固定版本的 skia-safe。需要兼容的 Windows Rust 工具链与对应的预编译包，缺包时构建失败，不在本机编译整个 Skia。批量工具会启用所选 feature，单独调用可执行程序时需同时给 `--png-out` 和 `--painter windows-skia`。两个后端的结果分别写入各自的目录，切换时不能混用旧帧。词典宿主工具的 `--painter` 也会启用像素对照。真实词典仅供本机验证。
+Windows 上本轮提取的参考来自 Windows Chrome，脚本据此给引擎传 `--glyph-metrics directwrite`；第二条 `--skip-extract` 命令复用的同样是 Windows 参考，需加 `--glyph-metrics directwrite`（或设 `FL_GLYPH_METRICS=directwrite`）。`windows-skia` 额外依赖固定版本的 skia-safe。需要兼容的 Windows Rust 工具链与对应的预编译包，缺包时构建失败，不在本机编译整个 Skia。批量工具会启用所选 feature，单独调用可执行程序时需同时给 `--png-out` 和 `--painter windows-skia`。两个后端的结果分别写入各自的目录，切换时不能混用旧帧。词典宿主工具的 `--painter` 也会启用像素对照。真实词典仅供本机验证。
 
 报告中的整页通过数与失败像素总数分别衡量通过门槛和剩余差异规模。WPT 两页不等时，用[双端采集工具](../../conformance/corpus/wpt/collect_evidence.md)检查两页各自的几何和浏览器自比。
 

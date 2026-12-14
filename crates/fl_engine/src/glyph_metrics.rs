@@ -20,15 +20,20 @@
 //! `OpenTypeVerticalData::AdvanceHeight`（`vmtx` × 字号 / upem 的单精度值），两个平台一致。
 //! GPOS 字距、锚点偏移由 HarfBuzz 按自身的 16.16 字号缩放，也与字体后端无关。
 //!
+//! 后端的语义是「对齐哪个平台的 Chromium 生成的参考答案」，与引擎自身的编译平台无关：同一输入、
+//! 同一选项在 Linux / Windows / macOS / Android 构建上产出逐字节相同的 L1 转储与显示列表。
+//! 默认值固定为 FreeType（[`GlyphMetricsBackend::DEFAULT`]）：CI 权威参考端是 Linux Chrome，
+//! Fushi 的主要宿主 Android WebView 也经 Skia 的 FreeType 后端取前进宽度。对照 Windows Chrome
+//! 生成的参考答案时必须显式选 DirectWrite；macOS / iOS 的 CoreText 没有建模，两种模型都只是近似。
+//!
 //! 后端是线程内的环境设置。初值取环境变量 `FL_GLYPH_METRICS`（`directwrite` / `freetype`），
-//! 未设置时按编译目标选择（Linux 与 Android 为 FreeType，其余为 DirectWrite；macOS / iOS 的 CoreText
-//! 未建模，按 DirectWrite 近似，见 [`GlyphMetricsBackend::platform_default`]）；命令行 `--glyph-metrics`
-//! 与 [`with_backend`] 可以再覆盖。排版本身单线程，测试线程之间互不影响。
+//! 未设置时取 [`GlyphMetricsBackend::DEFAULT`]；命令行 `--glyph-metrics` 与 [`with_backend`] 可以再覆盖。
+//! 排版本身单线程，测试线程之间互不影响。
 
 use std::cell::Cell;
 use std::sync::OnceLock;
 
-/// 生成参考答案的 Chromium 所用字形度量后端。
+/// 生成参考答案的 Chromium 所用字形度量后端（按参考端平台选，不按引擎编译平台选）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlyphMetricsBackend {
     /// Windows DirectWrite：设计单位按单精度线性缩放。
@@ -38,18 +43,17 @@ pub enum GlyphMetricsBackend {
 }
 
 impl GlyphMetricsBackend {
-    /// 当前编译目标上 Chromium 使用的后端。
+    /// 未显式选择时的后端，不随编译目标变化。
     ///
-    /// Android 上的 Chromium / WebView 与 Linux 一样经 Skia 的 FreeType 后端取字形前进。
-    /// macOS / iOS 经 CoreText（`SkScalerContext_Mac`），本模块没有建模；这里归入 DirectWrite 的
-    /// 单精度线性缩放只是近似，与这两个平台的参考端可能有亚像素差异。
-    /// 嵌入方要对齐某个特定宿主时，应显式设置后端，不依赖编译目标。
+    /// 取 FreeType：CI 权威参考端是 Linux Chrome；Android 上的 Chromium / WebView 与 Linux 一样经
+    /// Skia 的 FreeType 后端取字形前进。对照 Windows Chrome 的参考答案时显式选 [`Self::DirectWrite`]。
+    pub const DEFAULT: Self = Self::FreeType;
+
+    /// 旧接口：曾按编译目标选择后端，导致同一输入在不同平台构建上排版不同。现在恒等于
+    /// [`Self::DEFAULT`]。
+    #[deprecated(note = "后端与编译平台无关，改用 GlyphMetricsBackend::DEFAULT")]
     pub const fn platform_default() -> Self {
-        if cfg!(any(target_os = "linux", target_os = "android")) {
-            Self::FreeType
-        } else {
-            Self::DirectWrite
-        }
+        Self::DEFAULT
     }
 
     /// 解析命令行取值 `directwrite` / `freetype`。
@@ -70,15 +74,15 @@ impl GlyphMetricsBackend {
     }
 }
 
-/// 新线程的初始后端：`FL_GLYPH_METRICS` 优先，未设置时取编译目标默认值。非法取值返回错误，
-/// 避免静默按平台默认值对照；命令行入口据此报错并以非零码退出。
+/// 新线程的初始后端：`FL_GLYPH_METRICS` 优先，未设置时取 [`GlyphMetricsBackend::DEFAULT`]。
+/// 非法取值返回错误，避免静默按默认值对照；命令行入口据此报错并以非零码退出。
 pub fn try_initial_backend() -> Result<GlyphMetricsBackend, String> {
     static INITIAL: OnceLock<Result<GlyphMetricsBackend, String>> = OnceLock::new();
     INITIAL
         .get_or_init(|| match std::env::var("FL_GLYPH_METRICS") {
             Ok(raw) => GlyphMetricsBackend::parse(&raw)
                 .ok_or_else(|| format!("FL_GLYPH_METRICS 只接受 directwrite / freetype：{raw}")),
-            Err(_) => Ok(GlyphMetricsBackend::platform_default()),
+            Err(_) => Ok(GlyphMetricsBackend::DEFAULT),
         })
         .clone()
 }
@@ -227,6 +231,12 @@ mod tests {
             freetype_linear_advance(-1000, 1000, 12.0),
             -freetype_linear_advance(1000, 1000, 12.0)
         );
+    }
+
+    #[test]
+    fn default_does_not_depend_on_target() {
+        // 默认后端是常量，任何编译目标上都相同，跨平台转储才能逐字节一致。
+        assert_eq!(GlyphMetricsBackend::DEFAULT, GlyphMetricsBackend::FreeType);
     }
 
     #[test]
