@@ -164,6 +164,20 @@ fn classify_infers_later_registered_features_from_css() {
         "opentype-features"
     ));
 
+    // 绘制分支后来登记的 latin 特性同样按 CSS 推断。
+    let latin = page(
+        "latin",
+        ".a { text-underline-offset: 2px; -webkit-text-stroke: 1px red; font-stretch: 75%; }",
+        "<p class=a>word</p>",
+    );
+    for feat in ["text-decoration-geometry", "text-stroke", "font-matching"] {
+        assert!(has(&latin, feat), "{feat}");
+    }
+    let plain = page("latin", "", "<p>word</p>");
+    for feat in ["text-decoration-geometry", "text-stroke", "font-matching"] {
+        assert!(!has(&plain, feat), "{feat}");
+    }
+
     let arabic = page("arabic", "", "<p>نص <bdi>abc</bdi></p>");
     assert!(has(&arabic, "unicode-bidi"));
     assert!(has(
@@ -187,6 +201,22 @@ fn classify_infers_later_registered_features_from_css() {
     ] {
         assert!(has(&ja, feat), "{feat}");
     }
+    let ja_deco = page(
+        "japanese",
+        ".v { writing-mode: vertical-rl; text-decoration: underline; text-emphasis-style: open dot; }",
+        "<div class=v><p>かな</p></div>",
+    );
+    for feat in ["vertical-decoration", "emphasis-styles"] {
+        assert!(has(&ja_deco, feat), "{feat}");
+    }
+    assert!(!has(
+        &page(
+            "japanese",
+            "p { text-decoration: underline; }",
+            "<p>かな</p>"
+        ),
+        "vertical-decoration"
+    ));
     // 日文没有登记横排的 max-inline-size 格子；竖排时才单列正交格子。
     assert!(!has(&ja, "max-inline-size"));
     assert!(!has(

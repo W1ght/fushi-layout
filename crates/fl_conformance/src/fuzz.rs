@@ -860,12 +860,15 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "combining-marks",
             "text-transform",
             "text-decoration",
+            "text-decoration-geometry",
+            "text-stroke",
             "letter-word-spacing",
             "text-align-justify",
             "text-wrap-balance",
             "text-wrap-pretty",
             "max-inline-size",
             "opentype-features",
+            "font-matching",
         ],
     ),
     (
@@ -906,6 +909,8 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "text-orientation",
             "sideways-writing-mode",
             "emphasis-marks",
+            "emphasis-styles",
+            "vertical-decoration",
             "font-fallback",
             "text-wrap-balance",
             "text-wrap-pretty",
@@ -1065,6 +1070,29 @@ pub fn classify_html(html: &str) -> (String, Vec<String>) {
     if css_has(&css, "text-emphasis", "") {
         features.insert("emphasis-marks");
     }
+    // 着重号的形状 / 填充 / 字符串与位置组合由两个长写属性给出。
+    if css_has(&css, "text-emphasis-style", "") || css_has(&css, "text-emphasis-position", "") {
+        features.insert("emphasis-styles");
+    }
+    // 字体匹配的输入（CSS Fonts 4 §5.2 的字重、宽度、倾斜请求与可变轴、光学尺寸、合成开关）。
+    if [
+        "font-weight",
+        "font-stretch",
+        "font-style",
+        "font-variation-settings",
+        "font-optical-sizing",
+        "font-synthesis",
+        "font-synthesis-weight",
+        "font-synthesis-style",
+    ]
+    .iter()
+    .any(|p| css_has(&css, p, ""))
+    {
+        features.insert("font-matching");
+    }
+    if css_has(&css, "-webkit-text-stroke", "") || css_has(&css, "-webkit-text-stroke-width", "") {
+        features.insert("text-stroke");
+    }
     if has(|c| c.is_ascii_alphanumeric()) {
         features.insert("font-fallback");
     }
@@ -1086,6 +1114,22 @@ pub fn classify_html(html: &str) -> (String, Vec<String>) {
             .any(|t| contains_open_tag(body, t))
     {
         features.insert("text-decoration");
+        // 竖排里的装饰线（over / under 互换、left / right）只在登记了竖排装饰格子的文字上单列。
+        if vertical {
+            features.insert("vertical-decoration");
+        }
+    }
+    // 装饰几何：粗细、偏移、线型与 skip-ink 的长写属性（Blink DecorationGeometry）。
+    if [
+        "text-decoration-thickness",
+        "text-underline-offset",
+        "text-decoration-style",
+        "text-decoration-skip-ink",
+    ]
+    .iter()
+    .any(|p| css_has(&css, p, ""))
+    {
+        features.insert("text-decoration-geometry");
     }
     if css_has(&css, "letter-spacing", "") || css_has(&css, "word-spacing", "") {
         features.insert("letter-word-spacing");
