@@ -7557,6 +7557,24 @@ impl<'a> LayoutContext<'a> {
                     } else {
                         rect
                     };
+                    // 竖排行内盒的块轴（物理左右）边框与内边距计入盒片段，与横排盒片段的块向
+                    // 尺寸包含上下边框与内边距同理（Blink `InlineBoxState` 的盒片段块向尺寸 =
+                    // 文字度量 + 块轴两侧的边框与内边距，书写模式无关）。外边距不计入。
+                    let rect = match self.styles.get(&elem_id) {
+                        Some(style)
+                            if style.display == Display::Inline
+                                && !crate::images::is_replaced(self.dom.tag_name(elem_id)) =>
+                        {
+                            let left = style.padding[3] + style.border_width[3];
+                            let right = style.padding[1] + style.border_width[1];
+                            Rect {
+                                x: snap_layout_unit(rect.x - left),
+                                width: snap_layout_unit(rect.width + left + right),
+                                ..rect
+                            }
+                        }
+                        _ => rect,
+                    };
                     column_parts.entry(elem_id).or_default().push(rect);
                 }
             }
