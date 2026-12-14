@@ -202,6 +202,10 @@ export async function launch(chrome, timeoutMs) {
       '--hide-scrollbars',
       '--font-render-hinting=none',
       '--allow-file-access-from-files',
+      // Windows 上以管理员身份运行时，完整版 Chrome 会经 Shell「降权」重新启动自己（RunDeElevated），
+      // 新进程不继承 fd 3 / 4，--remote-debugging-pipe 管道断开、启动进程立即以 0 退出。
+      // chrome-headless-shell 不降权；其它平台不认识这个开关，忽略。
+      '--do-not-de-elevate',
       'about:blank',
     ],
     { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] },
