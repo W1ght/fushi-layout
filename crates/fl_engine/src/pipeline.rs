@@ -211,8 +211,10 @@ fn layout(
     let mut style_engine =
         load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
     style_engine.quirks = mode == QuirksMode::Quirks;
-    let styles =
+    let mut styles =
         style_engine.compute_tree_with_viewport(&dom, opts.viewport_width, opts.viewport_height);
+    // CSS Fonts 4 §5.2：按描述符选面并登记可变轴 / 合成实例，族栈改写为实例族。
+    crate::fonts::font_match::bind_styles(&mut styles, &mut font_registry);
     let hyphenation = match &opts.hyphen_data_dir {
         Some(dir) => HyphenationRegistry::from_dir(dir)?,
         None => HyphenationRegistry::empty(),

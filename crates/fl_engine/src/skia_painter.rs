@@ -257,7 +257,7 @@ fn draw_image(
 
 #[path = "windows_face.rs"]
 mod windows_face;
-use windows_face::weighted;
+use windows_face::{instanced, weighted};
 
 /// 仅校准直立竖排。布局中通过字形轮廓估算的整数像素顶边，在 Windows 下应换成
 /// DirectWrite 对 CSS 字号的实际墨迹边界。vmtx 边距已计入布局，这里不再添加。
@@ -312,6 +312,7 @@ fn draw_glyphs(
     color: [u8; 4],
     source: &fl_engine::fonts::LoadedFont,
     weight: u16,
+    embolden: bool,
 ) -> Result<(), String> {
     if glyphs.is_empty() || color[3] == 0 || size == 0. {
         return Ok(());
@@ -360,7 +361,19 @@ fn draw_glyphs(
         align_vertical_ink(face, source, weight, size, &ids, &mut positions, dpr);
     }
     let save = canvas.save();
-    if b == 0. && c == 0. && d == 1. && a > 0. && a < 1. {
+    let compressed = b == 0. && c == 0. && d == 1. && a > 0. && a < 1.;
+    // 合成粗体：Blink 的 SkFont 字号是 CSS px，DPR 由画布矩阵施加，Skia 按 SkFont 字号
+    // 插值伪粗体的描边宽度。字号里已乘 DPR 时描边会按设备字号插值，因此改在 CSS 坐标里画。
+    font.set_embolden(embolden);
+    if embolden && !compressed {
+        font.set_size(size as f32);
+        for p in &mut positions {
+            p.x /= dpr as f32;
+            p.y /= dpr as f32;
+        }
+        canvas.scale((dpr as f32, dpr as f32));
+    }
+    if compressed {
         // 横向压缩在 CSS 坐标中进行，再整体映射到设备像素。把 DPR 提前
         // 乘进字号会改变 DirectWrite 对纵中横缩放字形的栅格化。
         font.set_size(size as f32);
@@ -586,13 +599,25 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 linear,
             } => {
                 use std::collections::btree_map::Entry;
+                let key = frame.fonts.get(*font).ok_or("字体索引越界")?;
                 let face = match instances.entry((*font, *font_weight)) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => {
                         let base = faces.get(*font).ok_or("字体索引越界")?;
-                        e.insert(weighted(base, frame.fonts[*font].face_index, *font_weight)?)
+                        // fl-display/2：字体条目带实例坐标时按坐标实例化，否则按字重设 wght。
+                        e.insert(if key.variations.is_empty() {
+                            weighted(base, key.face_index, *font_weight)?
+                        } else {
+                            let coords: Vec<([u8; 4], f32)> = key
+                                .variations
+                                .iter()
+                                .filter_map(|v| Some((v.tag_bytes()?, v.value)))
+                                .collect();
+                            instanced(base, key.face_index, &coords)?
+                        })
                     }
                 };
+                let embolden = key.synthetic_bold;
                 let source = fonts.get(&frame.fonts[*font].family).ok_or("字体缺失")?;
                 draw_glyphs(
                     canvas,
@@ -604,6 +629,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     *color,
                     source,
                     *font_weight,
+                    embolden,
                 )?;
             }
         }

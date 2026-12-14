@@ -1,4 +1,5 @@
-//! fl-display/1：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
+//! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址，
+//! 字体匹配得到的可变轴坐标与合成粗体随字体条目给出。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -23,7 +24,7 @@ pub(crate) mod tiles;
 #[path = "windows_marks.rs"]
 mod windows_marks;
 
-pub const SCHEMA: &str = "fl-display/1";
+pub const SCHEMA: &str = "fl-display/2";
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
@@ -44,6 +45,30 @@ pub struct FontKey {
     pub family: String,
     pub sha256: String,
     pub face_index: u32,
+    /// fl-display/2：可变字体实例的设计坐标，按轴去重、保持首次出现顺序。
+    /// 为空时由绘制端按 `glyph_run.font_weight` 设 `wght`（fl-display/1 行为）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variations: Vec<FontVariation>,
+    /// fl-display/2：合成粗体（Skia `SkFont::setEmbolden`）。前进量不变，轮廓按
+    /// `font_match::fake_bold_scale` 描边加粗。合成斜体已并入 `glyph_run.linear`。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic_bold: bool,
+}
+
+/// 单个变体轴的设计坐标（OpenType `fvar` 单位）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FontVariation {
+    /// 四字符轴标签，如 `wght`。
+    pub tag: String,
+    pub value: f32,
+}
+
+impl FontVariation {
+    /// 轴标签的四个字节；标签不是四个 ASCII 字符时返回 `None`。
+    pub fn tag_bytes(&self) -> Option<[u8; 4]> {
+        let bytes = self.tag.as_bytes();
+        (bytes.len() == 4).then(|| [bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
 }
 
 impl FontKey {
@@ -643,10 +668,26 @@ impl Scene {
                 let font = registry
                     .get(&family)
                     .ok_or_else(|| format!("字体未注册 {family}"))?;
+                let variations = font
+                    .instance
+                    .as_ref()
+                    .map(|instance| {
+                        instance
+                            .resolved_variations()
+                            .into_iter()
+                            .map(|(tag, value)| FontVariation {
+                                tag: String::from_utf8_lossy(&tag).into_owned(),
+                                value,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Ok::<_, String>(FontKey {
                     family,
                     face_index: font.face_index,
                     sha256: FontKey::digest(font),
+                    variations,
+                    synthetic_bold: font.synthetic_bold(),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;

@@ -7,7 +7,7 @@ use fl_engine::{
     images::Image,
 };
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 #[derive(Default)]
 struct Outline(PathBuilder);
@@ -239,6 +239,17 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     .ok_or("未注册的字体")?;
                 let scale = (*font_size * dpr / f64::from(face.units_per_em())) as f32;
                 let brush = paint(*color);
+                // 合成粗体：Skia 在只含字号的字形空间里描边并填充（`kStrokeAndFill_Style`），
+                // 描边宽度 = 字号 × fake_bold_scale(字号)；换算到字体单位即 upem × 比例。
+                // 之后再施加切变、压缩与 DPR，所以描边放在轮廓的局部坐标中。
+                let embolden = frame.fonts.get(*font).is_some_and(|key| key.synthetic_bold);
+                let stroke = embolden.then(|| Stroke {
+                    width: f32::from(face.units_per_em())
+                        * fl_engine::fonts::font_match::fake_bold_scale(
+                            fl_engine::fonts::cached_font_size(*font_size) as f32,
+                        ),
+                    ..Stroke::default()
+                });
                 let [a, b, c, d] = linear.map(|k| k as f32 * scale);
                 for glyph in glyphs {
                     let gid = GlyphId(glyph.glyph_id);
@@ -257,6 +268,9 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                             (glyph.y * dpr) as f32,
                         );
                         surface.fill_path(&path, &brush, FillRule::Winding, transform, None);
+                        if let Some(stroke) = &stroke {
+                            surface.stroke_path(&path, &brush, stroke, transform, None);
+                        }
                     }
                 }
             }

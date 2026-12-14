@@ -40,6 +40,7 @@ features = [
   "text-decoration",     # 下划线 / 删除线 / text-underline-position
   "letter-word-spacing",
   "text-align-justify",
+  "font-matching",       # @font-face 描述符匹配、合成粗斜体、可变轴与光学尺寸
 ]
 owners = []
 

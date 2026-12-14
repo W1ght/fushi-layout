@@ -396,6 +396,10 @@
       "pass": 6,
       "total": 6
     },
+    "latin/font-matching": {
+      "pass": 0,
+      "total": 6
+    },
     "latin/hyphens": {
       "pass": 9,
       "total": 9

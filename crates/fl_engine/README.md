@@ -37,7 +37,7 @@ node crates/fl_engine/scripts/conformance.mjs --skip-extract --glyph-metrics dir
 
 ### Windows 字形与像素对照
 
-默认绘制端是跨平台的 `tiny-skia`。在 Windows 上还可以显式选择 `windows-skia`。它按 `fl-display/1` 提供的字形编号与坐标绘制，使用同一份字体、变体轴和 DPR，不重新排版。两个绘制端都要用同一套 L2 标准。原始矩阵成绩与 [WPT 隔离复核](../../conformance/corpus/wpt/isolate_reftests.md) 分开报告，着重号的处理见[字号裁定](../../docs/wpt-emphasis-decision.md)。
+默认绘制端是跨平台的 `tiny-skia`。在 Windows 上还可以显式选择 `windows-skia`。它按 `fl-display/2` 提供的字形编号与坐标绘制，使用同一份字体、变体轴、合成粗体和 DPR，不重新排版。两个绘制端都要用同一套 L2 标准。原始矩阵成绩与 [WPT 隔离复核](../../conformance/corpus/wpt/isolate_reftests.md) 分开报告，着重号的处理见[字号裁定](../../docs/wpt-emphasis-decision.md)。
 
 ```powershell
 cargo build --locked --release -p fl_engine -p fl_conformance --features fl_engine/windows-skia

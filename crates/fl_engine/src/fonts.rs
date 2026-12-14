@@ -9,6 +9,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rustybuzz::ttf_parser;
 use rustybuzz::{Direction as HbDirection, Face, Language, UnicodeBuffer};
 
+/// CSS Fonts 4 字体样式匹配与合成（族内按描述符选面、可变轴映射、合成粗斜体）。
+#[path = "font_match.rs"]
+pub mod font_match;
+use font_match::{FontCapabilities, FontInstance};
+
 /// Blink `HanKerning::CharType` 解析后的标点挤压类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HanPunctClass {
@@ -51,6 +56,8 @@ pub struct LoadedFont {
     han_kerning_cache: Arc<Mutex<BTreeMap<(bool, String), HanKerningFontData>>>,
     /// 见 [`LoadedFont::advance_probe_face`]：`None` 表示字体没有 GPOS 连笔附着。
     advance_probe: Arc<OnceLock<Option<Vec<u8>>>>,
+    /// 字体匹配得到的实例（变体轴坐标与合成标记）；`None` 时沿用按字重设 `wght` 的旧行为。
+    pub instance: Option<Arc<FontInstance>>,
 }
 
 /// 从字体表按指定字号算出的垂直度量（CSS px）。
@@ -104,6 +111,8 @@ struct RegisteredFace {
     decompositions: Arc<Mutex<BTreeMap<char, bool>>>,
     /// 空表示未声明范围，即 U+0-10FFFF。
     ranges: Vec<(u32, u32)>,
+    /// `@font-face` 的 font-weight / font-stretch / font-style 描述符范围。
+    caps: FontCapabilities,
 }
 
 impl RegisteredFace {
@@ -172,6 +181,31 @@ impl FontRegistry {
         bytes: Vec<u8>,
         ranges: &[(u32, u32)],
     ) -> Result<(), String> {
+        self.load_bytes_with_capabilities(family, bytes, ranges, FontCapabilities::default())
+    }
+
+    /// 同 [`Self::load_file_with_ranges`]，并登记 `@font-face` 的样式描述符范围。
+    pub(crate) fn load_file_with_capabilities(
+        &mut self,
+        family: &str,
+        path: &Path,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) -> Result<(), String> {
+        let bytes =
+            fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+        self.load_bytes_with_capabilities(family, bytes, ranges, caps)
+            .map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))
+    }
+
+    /// 同 [`Self::load_bytes_with_ranges`]，并登记 `@font-face` 的样式描述符范围。
+    pub(crate) fn load_bytes_with_capabilities(
+        &mut self,
+        family: &str,
+        bytes: Vec<u8>,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) -> Result<(), String> {
         let bytes = crate::woff::decode_font_container(bytes)?;
         Face::from_slice(&bytes, 0)
             .ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
@@ -193,9 +227,11 @@ impl FontRegistry {
                 face_index: 0,
                 han_kerning_cache: Arc::new(Mutex::default()),
                 advance_probe: Arc::default(),
+                instance: None,
             },
             ranges: ranges.to_vec(),
             decompositions: Default::default(),
+            caps,
         });
         Ok(())
     }
@@ -303,12 +339,33 @@ impl FontRegistry {
 
 impl LoadedFont {
     /// 构建指定字重（可变字体 `wght` 轴）的 `rustybuzz::Face`。
+    /// 匹配得到的实例自带完整的轴坐标，此时忽略 `weight`。
     pub fn rustybuzz_face(&self, weight: u16) -> Option<Face<'_>> {
         let mut face = Face::from_slice(&self.data, self.face_index)?;
-        if face.is_variable() {
-            let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
-        }
+        self.apply_variations(&mut face, weight);
         Some(face)
+    }
+
+    fn apply_variations(&self, face: &mut Face<'_>, weight: u16) {
+        if !face.is_variable() {
+            return;
+        }
+        match &self.instance {
+            Some(instance) => instance.apply(face),
+            None => {
+                let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+            }
+        }
+    }
+
+    /// 匹配实例要求的合成粗体（Skia `setEmbolden`）。
+    pub fn synthetic_bold(&self) -> bool {
+        self.instance.as_ref().is_some_and(|i| i.synthetic_bold)
+    }
+
+    /// 匹配实例要求的合成斜体（Skia `setSkewX(-1/4)`）。
+    pub fn synthetic_italic(&self) -> bool {
+        self.instance.as_ref().is_some_and(|i| i.synthetic_italic)
     }
 
     /// 把每个 `hmtx` 标称前进加 1 设计单位的探测字体，只在字体含 GPOS 连笔附着
@@ -323,9 +380,7 @@ impl LoadedFont {
             .get_or_init(|| advance_probe_data(&self.data, self.face_index))
             .as_ref()?;
         let mut face = Face::from_slice(data, self.face_index)?;
-        if face.is_variable() {
-            let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
-        }
+        self.apply_variations(&mut face, weight);
         Some(face)
     }
 

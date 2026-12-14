@@ -425,6 +425,8 @@ pub struct ComputedStyle {
     /// 合成斜体在字形局部坐标系中的切变系数。单独继承，避免把合成开关当作样式。
     pub(crate) font_skew: f64,
     pub(crate) synthesize_style: bool,
+    /// 字体匹配的请求与合成开关（CSS Fonts 4 §5.2），见 [`crate::fonts::font_match`]。
+    pub(crate) font_match: crate::fonts::font_match::FontMatchStyle,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     font_size_adjust: Option<f64>,
     weight_axis: Option<u16>,
@@ -542,6 +544,7 @@ impl ComputedStyle {
             font_weight: 400,
             font_skew: 0.,
             synthesize_style: true,
+            font_match: Default::default(),
             font_size_adjust: None,
             weight_axis: None,
             legacy_break_word: false,
@@ -624,6 +627,11 @@ impl ComputedStyle {
         }
     }
 
+    /// 伪元素（::before / ::after / ::marker 等）各自的计算样式，供字体匹配逐个改写族栈。
+    pub(crate) fn pseudo_styles_mut(&mut self) -> impl Iterator<Item = &mut ComputedStyle> {
+        self.generated.iter_mut().map(|(_, _, style)| style)
+    }
+
     fn inherit_from(parent: &ComputedStyle) -> Self {
         Self {
             display: Display::Inline,
@@ -658,6 +666,7 @@ impl ComputedStyle {
             font_weight: parent.font_weight,
             font_skew: parent.font_skew,
             synthesize_style: parent.synthesize_style,
+            font_match: parent.font_match.clone(),
             font_size_adjust: parent.font_size_adjust,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
@@ -1533,8 +1542,14 @@ fn load_font_face_rule(body: &str, css_dir: &Path, fonts: &mut FontRegistry) {
     let mut family: Option<String> = None;
     let mut src_val: Option<String> = None;
     let mut ranges = Vec::new();
+    let mut descriptors: [Option<String>; 3] = [None, None, None];
     for d in decls {
-        if d.key == "font-family" {
+        if let Some(slot) = ["font-weight", "font-stretch", "font-style"]
+            .iter()
+            .position(|k| d.key == *k)
+        {
+            descriptors[slot] = Some(d.value);
+        } else if d.key == "font-family" {
             let unq = unquote(&d.value);
             if !unq.is_empty() {
                 family = Some(unq.to_owned());
@@ -1550,11 +1565,17 @@ fn load_font_face_rule(body: &str, css_dir: &Path, fonts: &mut FontRegistry) {
     let (Some(fam), Some(src)) = (family, src_val) else {
         return;
     };
+    let [weight, stretch, font_style] = &descriptors;
+    let caps = crate::fonts::font_match::FontCapabilities::from_descriptors(
+        weight.as_deref(),
+        stretch.as_deref(),
+        font_style.as_deref(),
+    );
     for url in extract_src_urls(&src) {
         if is_data_url(&url) {
             if let Ok(data) = parse_data_url(&url) {
                 if fonts
-                    .load_bytes_with_ranges(&fam, data.bytes, &ranges)
+                    .load_bytes_with_capabilities(&fam, data.bytes, &ranges, caps)
                     .is_ok()
                 {
                     return;
@@ -1567,7 +1588,7 @@ fn load_font_face_rule(body: &str, css_dir: &Path, fonts: &mut FontRegistry) {
         }
         let font_path = resolve_local_path(css_dir, &url);
         if fonts
-            .load_file_with_ranges(&fam, &font_path, &ranges)
+            .load_file_with_capabilities(&fam, &font_path, &ranges, caps)
             .is_ok()
         {
             return;
@@ -1865,6 +1886,14 @@ fn apply_writing_and_font_declaration(
     val: &str,
     ctx: LengthContext,
 ) -> bool {
+    if crate::fonts::font_match::apply_declaration(
+        &mut style.font_match,
+        &parent.font_match,
+        key,
+        val,
+    ) {
+        return true;
+    }
     match key {
         "direction" => {
             if val.eq_ignore_ascii_case("rtl") {
@@ -1931,14 +1960,13 @@ fn apply_writing_and_font_declaration(
         "font-weight" => {
             if val.eq_ignore_ascii_case("inherit") {
                 style.font_weight = parent.font_weight;
-            } else if val.eq_ignore_ascii_case("bold") {
-                style.font_weight = 700;
-            } else if val.eq_ignore_ascii_case("normal") {
-                style.font_weight = 400;
-            } else if let Ok(n) = val.parse::<f64>() {
-                if (1.0..=1000.0).contains(&n) {
-                    style.font_weight = n.round() as u16;
-                }
+                style.font_match.weight = parent.font_match.weight;
+            } else if let Some(weight) =
+                crate::fonts::font_match::computed_weight(val, parent.font_match.weight)
+            {
+                // bolder / lighter 相对父元素的计算值（不含 'wght' 覆盖）。
+                style.font_match.weight = weight;
+                style.font_weight = (weight.round() as u16).clamp(1, 1000);
             }
         }
         "font-variation-settings" => {
