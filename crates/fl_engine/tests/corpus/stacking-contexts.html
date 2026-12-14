@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>层叠上下文与附录 E 绘制阶段：建立上下文的属性不改变布局几何，层级与裁剪只影响绘制</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.row { width: 240px; margin-bottom: 6px; }
+.cell { width: 40px; height: 24px; }
+.clip { overflow: hidden; height: 30px; }
+.lift { position: relative; z-index: 3; }
+.sink { position: absolute; z-index: -1; top: 4px; left: 4px; }
+</style>
+</head>
+<body>
+<div class="row" style="isolation: isolate">
+  <div class="cell sink" style="background: #c33"></div>
+  <div class="cell" style="background: #39c">isolated</div>
+</div>
+<div class="row" style="mix-blend-mode: multiply"><div class="cell lift" style="background: #fc3">blend</div></div>
+<div class="row" style="will-change: opacity"><div class="cell lift">hint</div></div>
+<div class="row" style="contain: paint"><div class="cell lift">paint</div></div>
+<div class="row" style="filter: blur(0px)"><div class="cell lift">filter</div></div>
+<div class="row clip">
+  <div class="cell lift" style="height: 50px; background: #9c6">clipped layer</div>
+</div>
+<div class="row clip">
+  <div class="cell" style="position: absolute; left: 260px; background: #66c">escapes</div>
+  <div style="position: relative"><div class="cell" style="position: absolute; top: 12px">held</div></div>
+</div>
+<div class="row">
+  <div class="cell" style="float: left; background: #c6c">float</div>
+  <div style="background: #eee; margin-left: -10px">flow text beside the float</div>
+  <span class="cell" style="display: inline-block; background: #6cc">atom</span>
+</div>
+<div class="row" style="display: flex">
+  <div class="cell" style="z-index: 2; margin-right: -10px; background: #c96">first</div>
+  <div class="cell" style="z-index: 1; background: #69c">second</div>
+</div>
+</body>
+</html>

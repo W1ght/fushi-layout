@@ -24,6 +24,8 @@ use transform_paint::BoxScale;
 
 #[path = "position_layout.rs"]
 mod position_layout;
+#[path = "stacking.rs"]
+mod stacking;
 
 #[path = "client_rects.rs"]
 mod client_rects;
@@ -3934,7 +3936,7 @@ impl<'a> LayoutContext<'a> {
                 && !s.has_clip_path()
                 && s.table.role == crate::style::TableRole::Other
                 && s.button.is_none()
-        })
+        }) && !self.is_stacking_context(child)
     }
 
     /// CSS Fragmentation 的默认 slice 语义。行内起止边的 padding 已在
@@ -4103,55 +4105,6 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// CSS 2.2 附录 E。定位元素、变换和透明组按层级绘制，同一层级保持树序。
-    /// z-index 对静态普通流不生效，弹性项目和网格项目除外。
-    fn paint_level(&self, id: NodeId) -> Option<i32> {
-        let style = self.style(id);
-        if matches!(style.display, Display::None | Display::Contents) {
-            return None;
-        }
-        let positioned = style.position != crate::style::Position::Static;
-        if let Some(level) = style.z_index {
-            if positioned
-                || self
-                    .dom
-                    .node(id)
-                    .parent
-                    .and_then(|n| self.styles.get(&n))
-                    .is_some_and(|parent| {
-                        matches!(parent.display, Display::Flex | Display::InlineFlex)
-                            || parent.grid.active
-                    })
-            {
-                return Some(level);
-            }
-        }
-        (positioned
-            || style.opacity < 1.
-            || style.has_clip_path()
-            || !style.color_filters.is_empty()
-            || ((!matches!(style.display, Display::Inline)
-                || crate::images::is_replaced(self.dom.tag_name(id)))
-                && self.has_transform_group(id, style)))
-        .then_some(0)
-    }
-
-    fn forms_paint_group(&self, id: NodeId) -> bool {
-        let s = self.style(id);
-        self.dom.document_element() == Some(id)
-            || s.overflow_x.clips()
-            || s.overflow_y.clips()
-            || s.opacity < 1.
-            || s.has_clip_path()
-            || !s.color_filters.is_empty()
-            || matches!(
-                s.position,
-                crate::style::Position::Fixed | crate::style::Position::Sticky
-            )
-            || (s.z_index.is_some() && self.paint_level(id).is_some())
-            || (self.transformable(id) && self.has_transform_group(id, s))
-    }
-
     fn collect_paint_layers(&self, root: NodeId, out: &mut Vec<(i32, NodeId)>) {
         if self.vector_images.contains_key(&root) {
             return;
@@ -4213,6 +4166,10 @@ impl<'a> LayoutContext<'a> {
         if in_flow && self.paint_level(id).is_some() {
             return;
         }
+        // 非定位浮动已在所属块的浮动阶段原子绘制。
+        if in_flow && self.painted_as_float(id) {
+            return;
+        }
         let filter_start = scene.commands.len();
         let transformable = self.transformable(id);
         if let Some(surface) = self.rotated.get(&id) {
@@ -4240,7 +4197,6 @@ impl<'a> LayoutContext<'a> {
             transform_layout::GroupState::Skip => return,
             state => state,
         };
-        let scaled_widths = scale.widths(style.border_width);
         let translucent = style.opacity < 1.;
         if translucent {
             scene.commands.push(Command::Push {
@@ -4248,8 +4204,17 @@ impl<'a> LayoutContext<'a> {
                 clip: None,
             });
         }
-        // clip-path 在透明组之内、背景与盒阴影之前生效，裁剪整个子树。
+        // clip-path 在透明组之内、背景与盒阴影之前生效，裁剪整个层叠上下文（含层级子项）。
         let shaped = style.has_clip_path() && self.push_clip_path(id, style, scale, scene);
+        // 附录 E：负层级在根背景之后、块背景之前；0 层与正层级在全部流内内容之后。
+        let mut layers = Vec::new();
+        if self.forms_paint_group(id) {
+            self.collect_paint_layers(id, &mut layers);
+            layers.sort_by_key(|&(level, _)| level);
+        }
+        let first_normal = layers.partition_point(|&(level, _)| level < 0);
+        let mut negatives_done = false;
+        let mut phases_done = background_done;
         let mut clipped = false;
         if let Some(&rect) = self
             .paint_boxes
@@ -4260,21 +4225,21 @@ impl<'a> LayoutContext<'a> {
             if !background_done {
                 self.paint_box_surface(id, canvas, scene, scale, rect);
             }
-            let [t, r, b, l] = scaled_widths;
-            let radii = scale.radii(style, rect);
-            let inner = Rect {
-                x: rect.x + l,
-                y: rect.y + t,
-                width: (rect.width - l - r).max(0.),
-                height: (rect.height - t - b).max(0.),
-            };
-            let (cx, cy) = (style.overflow_x.clips(), style.overflow_y.clips());
+            self.paint_layers(&layers[..first_normal], id, canvas, runs, scene, scale);
+            negatives_done = true;
             #[cfg(all(windows, feature = "windows-skia"))]
             if !style.position.out_of_flow() && !transformed && !scene.isolate_scroll {
                 use crate::style::Overflow::{Auto, Scroll};
                 let scroll_x = matches!(style.overflow_x, Auto | Scroll);
                 let scroll_y = matches!(style.overflow_y, Auto | Scroll);
                 if scroll_x || scroll_y {
+                    let [t, r, b, l] = scale.widths(style.border_width);
+                    let inner = Rect {
+                        x: rect.x + l,
+                        y: rect.y + t,
+                        width: (rect.width - l - r).max(0.),
+                        height: (rect.height - t - b).max(0.),
+                    };
                     let right = if scroll_x {
                         (inner.x + inner.width).round()
                     } else {
@@ -4290,39 +4255,30 @@ impl<'a> LayoutContext<'a> {
                         && self.scrolls_past(id, [right, bottom]);
                 }
             }
-            if cx || cy {
-                let mut bounds = inner;
-                if !cx {
-                    bounds.x = 0.;
-                    bounds.width = self.viewport_width;
-                }
-                if !cy {
-                    bounds.y = 0.;
-                    bounds.height = self.viewport_height;
-                }
-                let radii = if cx && cy {
-                    crate::style::inset_radii(radii, scaled_widths)
-                } else {
-                    [[0.; 2]; 4]
-                };
-                // 无变换、无圆角的矩形溢出裁剪与背景在同一 CSS 像素边界对齐。
-                // 分数裁剪会令 Skia 切换到掩码合成，连远离裁边的图标也会受影响。
-                if !transformed && radii == [[0.; 2]; 4] {
-                    bounds = crate::frame::snapped(bounds, 1.);
-                }
+            if let Some(clip) = self.overflow_clip(id, scale) {
                 scene.commands.push(Command::Push {
                     opacity: 1.,
-                    clip: Some(Clip {
-                        rect: bounds,
-                        radii,
-                        transform: None,
-                    }),
+                    clip: Some(clip),
                 });
                 clipped = true;
+            }
+            // 附录 E 第 4、5 步：流内块级后代背景，再到非定位浮动，均早于行内内容。
+            if !phases_done {
+                self.paint_block_backgrounds(id, canvas, scene, scale);
+                self.paint_floats(id, canvas, runs, scene, scale);
+                phases_done = true;
             }
             self.paint_marker(id, rect, scene);
             if let Some(frame) = self.subframes.get(&id) {
                 // 内容盒：边框与内边距都按当前缩放换算；未变换时与排版时一样对齐到 CSS 像素网格。
+                let [t, r, b, l] = scale.widths(style.border_width);
+                let radii = scale.radii(style, rect);
+                let inner = Rect {
+                    x: rect.x + l,
+                    y: rect.y + t,
+                    width: (rect.width - l - r).max(0.),
+                    height: (rect.height - t - b).max(0.),
+                };
                 let [pt, pr, pb, pl] = scale.widths(style.padding);
                 let mut content = Rect {
                     x: inner.x + pl,
@@ -4405,22 +4361,12 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        let mut layers = Vec::new();
-        if self.forms_paint_group(id) {
-            self.collect_paint_layers(id, &mut layers);
-            layers.sort_by_key(|&(level, _)| level);
+        if !negatives_done {
+            self.paint_layers(&layers[..first_normal], id, canvas, runs, scene, scale);
         }
-        let first_normal = layers.partition_point(|&(level, _)| level < 0);
-        for &(_, child) in &layers[..first_normal] {
-            self.paint_node(
-                child,
-                canvas,
-                runs,
-                scene,
-                transformed.then_some(scale),
-                false,
-                false,
-            );
+        if !phases_done {
+            self.paint_block_backgrounds(id, canvas, scene, scale);
+            self.paint_floats(id, canvas, runs, scene, scale);
         }
         scene.text_shadowed(runs, id, &style.used_text_shadows());
         let children = &self.dom.node(id).children;
@@ -4441,17 +4387,7 @@ impl<'a> LayoutContext<'a> {
             }
         } else if !self.vector_images.contains_key(&id) {
             // 内联 SVG 的图形由同一张图片绘制，不能重复作为 HTML 盒绘制。
-            for &child in children {
-                if self.prepaint_background(style, child) {
-                    if let Some(&rect) = self
-                        .paint_boxes
-                        .get(&child)
-                        .or_else(|| self.box_rects.get(&child))
-                    {
-                        self.paint_box_surface(child, canvas, scene, scale, rect);
-                    }
-                }
-            }
+            // 块级后代背景与浮动已在上面的阶段绘制，这里只剩前景。
             for &child in children {
                 self.paint_node(
                     child,
@@ -4470,20 +4406,11 @@ impl<'a> LayoutContext<'a> {
         {
             self.paint_table_grid(id, scene);
         }
-        for &(_, child) in &layers[first_normal..] {
-            self.paint_node(
-                child,
-                canvas,
-                runs,
-                scene,
-                transformed.then_some(scale),
-                false,
-                false,
-            );
-        }
+        // 图层不在本元素的裁剪图层内绘制，各自按包含块链重放裁剪。
         if clipped {
             scene.commands.push(Command::Pop);
         }
+        self.paint_layers(&layers[first_normal..], id, canvas, runs, scene, scale);
         if shaped {
             scene.commands.push(Command::Pop);
         }

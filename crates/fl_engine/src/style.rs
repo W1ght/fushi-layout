@@ -42,6 +42,8 @@ mod quirks;
 pub(crate) mod quotes;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
+#[path = "stacking_style.rs"]
+pub(crate) mod stacking_style;
 #[path = "svg_color.rs"]
 pub(crate) mod svg_color;
 #[path = "svg_style.rs"]
@@ -569,6 +571,8 @@ pub struct ComputedStyle {
     pub(crate) rotated_surface: Option<Box<crate::rotated_surface::Sequence>>,
     /// CSS Transforms 1/2 的完整计算值（一般矩阵、独立属性与 3D 属性）。全部不继承。
     pub(crate) transform3d: Option<Box<transform_style::Transform3d>>,
+    /// 其余会建立层叠上下文的属性（非继承）。
+    pub(crate) stacking: stacking_style::Triggers,
     pub custom_props: BTreeMap<String, String>,
 }
 
@@ -700,6 +704,7 @@ impl ComputedStyle {
             transforms: Vec::new(),
             rotated_surface: None,
             transform3d: None,
+            stacking: stacking_style::Triggers::default(),
             custom_props: BTreeMap::new(),
         }
     }
@@ -831,6 +836,7 @@ impl ComputedStyle {
             transforms: Vec::new(),
             rotated_surface: None,
             transform3d: None,
+            stacking: stacking_style::Triggers::default(),
             custom_props: parent.custom_props.clone(),
         }
     }
@@ -1915,6 +1921,7 @@ fn apply_declaration(
         || gradient::apply(style, parent, key, val, ctx)
         || apply_color_declaration(style, parent, key, val)
         || position_style::apply(style, parent, key, val, ctx)
+        || stacking_style::apply(style, parent, key, val)
         || apply_sizing_declaration(style, key, val, ctx)
         || apply_margin_padding_declaration(style, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
