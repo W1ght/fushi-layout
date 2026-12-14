@@ -324,6 +324,8 @@ fn run_cli(fx: &Fixture, engine_role: &str, md_out: &Path, list: &Path) -> std::
         fx.sides.display()
     );
     Command::new(bin)
+        // --ref-cmd 自定义参考时必须显式给后端（见 pair_run::PairRunner::run_engine）。
+        .env("FL_GLYPH_METRICS", "freetype")
         .args([
             "local-dict",
             fx.entries.to_str().unwrap(),

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/scripts,dict-mdx/custom-properties,dict-mdx/box-decoration,dict-mdx/block-inline">
+<title>MDX frequency gauges eased by Math.tanh</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 10px; font-family: var(--fl-font-latin); }
+:root { --gauge: #8a4b08; --track: #f3e3cf; }
+article { border-left: 3px solid var(--gauge); padding: 4px 10px; background: var(--track); }
+h1 { font-size: 18px; margin: 0 0 6px; }
+dl { margin: 0; }
+dt { font-weight: bold; font-size: 14px; }
+dd { margin: 2px 0 6px 12px; }
+.gauge { display: inline-block; height: 10px; border-radius: 3px; background: var(--gauge); }
+.num { display: block; font-size: 12px; color: #4a2a05; }
+</style>
+</head>
+<body>
+<article>
+<h1>swell</h1>
+<dl id="senses">
+<dt>verb</dt><dd data-k="0.7"></dd>
+<dt>noun</dt><dd data-k="1.29"></dd>
+<dt>adjective</dt><dd data-k="-0.51"></dd>
+<dt>idiom</dt><dd data-k="2.23"></dd>
+</dl>
+</article>
+<script>
+// 词条按使用频率画刻度条，频率经 Math.tanh 压缩。这些输入上，参考端 Chrome 158 调用的 glibc tanh
+// 与正确舍入结果差 1～2 ulp（-0.51 差两个）。结果最低 6 位尾数决定刻度条宽度，完整数值写在下面，
+// 任何一位不同都会改变 L1。
+var senses = document.querySelectorAll('#senses dd');
+for (var i = 0; i < senses.length; i++) {
+  var dd = senses[i];
+  var v = Math.tanh(Number(dd.getAttribute('data-k')));
+  var bytes = new Uint8Array(new Float64Array([v]).buffer);
+  var gauge = document.createElement('span');
+  gauge.className = 'gauge';
+  gauge.style.width = (20 + (bytes[0] & 63)) + 'px';
+  var num = document.createElement('span');
+  num.className = 'num';
+  num.textContent = 'tanh = ' + v;
+  dd.appendChild(gauge);
+  dd.appendChild(num);
+}
+</script>
+</body>
+</html>

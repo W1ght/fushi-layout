@@ -6,6 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
+import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
 import { painterFeatures } from '../../../crates/fl_engine/scripts/painter.mjs';
 import { formatVariantId } from '../../reference/matrix_inject.mjs';
 import { defaultManifest, loadCases, parseStringArray, wptDir } from './wpt_manifest.mjs';
@@ -217,6 +218,8 @@ function main(args) {
   const variants = JSON.parse(run(differ, ['matrix', matrix, '--json']).stdout);
   requireValue(variants.length && new Set(variants.map(v => v.id)).size === variants.length, '空矩阵或重复组合');
   const hyphens = join(dirname(chrome), 'hyphen-data');
+  // 参考端由本机 Chrome 提取，引擎按本机平台对应的字形度量后端对齐。
+  const glyphMetrics = resolveGlyphMetrics({ env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
   const inputs = {
     painter, platform: process.platform, arch: process.arch, node: process.version,
     chrome: run(chrome, ['--version']).stdout.trim(), cases, variants,
@@ -237,7 +240,7 @@ function main(args) {
       const caseId = 'wpt/' + page;
       const stem = caseId.slice(0, -5);
       const paths = { chrome: join(chromeRoot, stem, id), engine: join(out, 'engine', stem, id) };
-      const args = [join(wptDir, page), '--case-id', caseId, ...flags,
+      const args = [join(wptDir, page), '--case-id', caseId, ...flags, '--glyph-metrics', glyphMetrics,
         '--out', paths.engine + '.json', '--painter', painter, '--png-out', paths.engine + '.png'];
       if (existsSync(hyphens)) args.push('--hyphen-data', hyphens);
       run(engine, args);

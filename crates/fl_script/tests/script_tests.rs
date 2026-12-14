@@ -2432,3 +2432,446 @@ fn p8_charged_paths_results_unchanged() {
         assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
     }
 }
+
+/// QuickJS 的超越函数与 `**` 不走平台 C 库，与参考端 Chrome 的 V8 按位相同（PATCHES.md P10），
+/// 词典脚本算出的数值因此在各平台上逐字节一致，也与参考答案一致。
+#[test]
+fn math_functions_use_deterministic_libm() {
+    let mut sess = body_session();
+    sess.eval_script(
+        "var fl_dv = new DataView(new ArrayBuffer(8)); \
+         function fl_bits(v) { if (v !== v) return 'nan'; fl_dv.setFloat64(0, v); \
+           return fl_dv.getUint32(0).toString(16) + ':' + fl_dv.getUint32(4).toString(16); } ''",
+    )
+    .unwrap();
+    // 期望位模式由高精度计算离线得出，不取自任何 C 库：
+    // - V8 走 LLVM libc 的函数（acos … cbrt、pow、atan2）：mpmath 400 位精度求值后
+    //   按最近偶数舍入到 binary64，即正确舍入结果；
+    // - tanh：CI 锁定的 Chrome 158 在参考机器（Ubuntu 26.04，glibc 2.43）上实测输出的位模式
+    //   （PATCHES.md P10；其中 0.7、1.29、-0.51、2.23 与正确舍入结果不同）；
+    // - V8 自带 fdlibm 移植的 acosh / asinh / atanh / cosh / sinh：按 V8 的算法逐步用 binary64
+    //   计算，其中的 log / log1p / exp / expm1 取正确舍入结果；
+    // - hypot：V8 MathHypot 的算法（除以最大值后平方求和，三个以上参数用 Kahan 补偿）。
+    // NaN 的载荷不可观察（JS 会规范化），只比「是 NaN」。
+    for (code, want) in [
+        ("Math.acos(0.3)", "3ff441f5:ecbeef59"),
+        ("Math.acos(0.7)", "3fe973e8:3f5d5c9b"),
+        ("Math.acos(1.7)", "nan"),
+        ("Math.acos(-2.3)", "nan"),
+        ("Math.acos(10.25)", "nan"),
+        ("Math.acos(123.456)", "nan"),
+        ("Math.acos(1e-7)", "3ff921fb:396c3a7e"),
+        ("Math.asin(0.3)", "3fd38015:9e14f6ff"),
+        ("Math.asin(0.7)", "3fe8d00e:692afd95"),
+        ("Math.asin(1.7)", "nan"),
+        ("Math.asin(-2.3)", "nan"),
+        ("Math.asin(10.25)", "nan"),
+        ("Math.asin(123.456)", "nan"),
+        ("Math.asin(1e-7)", "3e7ad7f2:9abcaf55"),
+        ("Math.atan(0.3)", "3fd2a73a:661eaf06"),
+        ("Math.atan(0.7)", "3fe38b11:2d7bd4ad"),
+        ("Math.atan(1.7)", "3ff0a00a:3bce369f"),
+        ("Math.atan(-2.3)", "bff29219:a49709a1"),
+        ("Math.atan(10.25)", "3ff793a1:f5a56d14"),
+        ("Math.atan(123.456)", "3ff900cd:feb560b4"),
+        ("Math.atan(1e-7)", "3e7ad7f2:9abcaf2f"),
+        ("Math.cos(0.3)", "3fee921d:d42f09ba"),
+        ("Math.cos(0.7)", "3fe87996:529f9d93"),
+        ("Math.cos(1.7)", "bfc07df9:f4a26c86"),
+        ("Math.cos(-2.3)", "bfe55222:17302fe1"),
+        ("Math.cos(10.25)", "bfe5b567:532f73b"),
+        ("Math.cos(123.456)", "bfe307e5:980a1558"),
+        ("Math.cos(1e-7)", "3fefffff:ffffffd3"),
+        ("Math.exp(0.3)", "3ff59905:8c8c1a96"),
+        ("Math.exp(0.7)", "40001c2a:61268987"),
+        ("Math.exp(1.7)", "4015e552:770df8a7"),
+        ("Math.exp(-2.3)", "3fb9aa90:46ec997c"),
+        ("Math.exp(10.25)", "40db9ea2:aed2a0f1"),
+        ("Math.exp(123.456)", "4b11428e:1cbc0143"),
+        ("Math.exp(1e-7)", "3ff00000:1ad7f2b1"),
+        ("Math.log(0.3)", "bff34378:fcbda721"),
+        ("Math.log(0.7)", "bfd6d3c3:24e13f50"),
+        ("Math.log(1.7)", "3fe0fae8:1914a991"),
+        ("Math.log(-2.3)", "nan"),
+        ("Math.log(10.25)", "40029e43:c6118f56"),
+        ("Math.log(123.456)", "40134377:4f3e2362"),
+        ("Math.log(1e-7)", "c0301e3b:843eaa73"),
+        ("Math.sin(0.3)", "3fd2e9cd:95baba33"),
+        ("Math.sin(0.7)", "3fe49d6e:694619b8"),
+        ("Math.sin(1.7)", "3fefbbb7:d72f98b6"),
+        ("Math.sin(-2.3)", "bfe7dcd1:2d582f24"),
+        ("Math.sin(10.25)", "bfe782a6:48605b2a"),
+        ("Math.sin(123.456)", "bfe9b9da:dc41aeb6"),
+        ("Math.sin(1e-7)", "3e7ad7f2:9abcaf3b"),
+        ("Math.tan(0.3)", "3fd3cc2a:44e29998"),
+        ("Math.tan(0.7)", "3feaf406:c2fc78ae"),
+        ("Math.tan(1.7)", "c01ec952:123d33f2"),
+        ("Math.tan(-2.3)", "3ff1e84c:9047c337"),
+        ("Math.tan(10.25)", "3ff153f4:8c125ae1"),
+        ("Math.tan(123.456)", "3ff5a0fe:5da94891"),
+        ("Math.tan(1e-7)", "3e7ad7f2:9abcaf61"),
+        ("Math.tanh(0.3)", "3fd2a4dd:a7d914fa"),
+        ("Math.tanh(0.7)", "3fe356fb:17af2e92"),
+        ("Math.tanh(1.7)", "3fedeedf:d3e7f5"),
+        ("Math.tanh(-2.3)", "bfef5cf3:1e1c8103"),
+        ("Math.tanh(10.25)", "3fefffff:fea85c50"),
+        ("Math.tanh(123.456)", "3ff00000:0"),
+        ("Math.tanh(1e-7)", "3e7ad7f2:9abcaf2e"),
+        ("Math.tanh(2.23)", "3fef44ba:40d8a6a6"),
+        ("Math.tanh(-0.51)", "bfde1395:7151856"),
+        ("Math.tanh(1.29)", "3feb7df6:f0183464"),
+        ("Math.expm1(0.3)", "3fd66416:32306a56"),
+        ("Math.expm1(0.7)", "3ff03854:c24d130d"),
+        ("Math.expm1(1.7)", "4011e552:770df8a7"),
+        ("Math.expm1(-2.3)", "bfeccaad:f7226cd0"),
+        ("Math.expm1(10.25)", "40db9e62:aed2a0f1"),
+        ("Math.expm1(123.456)", "4b11428e:1cbc0143"),
+        ("Math.expm1(1e-7)", "3e7ad7f2:b1414adb"),
+        ("Math.log1p(0.3)", "3fd0ca93:7be1b9dc"),
+        ("Math.log1p(0.7)", "3fe0fae8:1914a991"),
+        ("Math.log1p(1.7)", "3fefc8b7:f138bde9"),
+        ("Math.log1p(-2.3)", "nan"),
+        ("Math.log1p(10.25)", "40035ce9:f726acad"),
+        ("Math.log1p(123.456)", "40134bba:22cd5df5"),
+        ("Math.log1p(1e-7)", "3e7ad7f2:843813db"),
+        ("Math.log2(0.3)", "bffbca9c:6f53897b"),
+        ("Math.log2(0.7)", "bfe07762:28967d13"),
+        ("Math.log2(1.7)", "3fe87f42:b972949d"),
+        ("Math.log2(-2.3)", "nan"),
+        ("Math.log2(10.25)", "400adc44:39b3a19c"),
+        ("Math.log2(123.456)", "401bca9a:3b1083a"),
+        ("Math.log2(1e-7)", "c03740e5:284a6f03"),
+        ("Math.log10(0.3)", "bfe0bb6c:34d81502"),
+        ("Math.log10(0.7)", "bfc3d3d3:d21ccf04"),
+        ("Math.log10(1.7)", "3fcd7f59:aa5becb9"),
+        ("Math.log10(-2.3)", "nan"),
+        ("Math.log10(10.25)", "3ff02bec:c9b24f59"),
+        ("Math.log10(123.456)", "4000bb6a:bfc968ef"),
+        ("Math.log10(1e-7)", "c01c0000:0"),
+        ("Math.cbrt(0.3)", "3fe56bfe:a66ef78d"),
+        ("Math.cbrt(0.7)", "3fec69b5:a72f1a99"),
+        ("Math.cbrt(1.7)", "3ff31881:d4da7529"),
+        ("Math.cbrt(-2.3)", "bff51ebe:bd3a21bc"),
+        ("Math.cbrt(10.25)", "400160bf:c12dd091"),
+        ("Math.cbrt(123.456)", "4013ead4:f488ee35"),
+        ("Math.cbrt(1e-7)", "3f73030f:3de9991"),
+        ("Math.acosh(0.3)", "nan"),
+        ("Math.acosh(0.7)", "nan"),
+        ("Math.acosh(1.7)", "3ff1f8c1:d010fe6"),
+        ("Math.acosh(-2.3)", "nan"),
+        ("Math.acosh(10.25)", "400824f0:7be21238"),
+        ("Math.acosh(123.456)", "4016093b:62521257"),
+        ("Math.acosh(1e-7)", "nan"),
+        ("Math.asinh(0.3)", "3fd2ec4e:a565fcc1"),
+        ("Math.asinh(0.7)", "3fe4e2a4:fe9085dd"),
+        ("Math.asinh(1.7)", "3ff4d029:1473fd4a"),
+        ("Math.asinh(-2.3)", "bff91fdc:64de0e50"),
+        ("Math.asinh(10.25)", "40082eaf:a7c49fd7"),
+        ("Math.asinh(123.456)", "40160943:fbdae50b"),
+        ("Math.asinh(1e-7)", "3e7ad7f2:9abcaf3c"),
+        ("Math.atanh(0.3)", "3fd3cf2b:50617c96"),
+        ("Math.atanh(0.7)", "3febc0ed:947fbe9"),
+        ("Math.atanh(1.7)", "nan"),
+        ("Math.atanh(-2.3)", "nan"),
+        ("Math.atanh(10.25)", "nan"),
+        ("Math.atanh(123.456)", "nan"),
+        ("Math.atanh(1e-7)", "3e7ad7f2:9abcaf61"),
+        ("Math.cosh(0.3)", "3ff0b9b4:e0b6ec4c"),
+        ("Math.cosh(0.7)", "3ff4152c:1862342f"),
+        ("Math.cosh(1.7)", "4006a063:dad344f7"),
+        ("Math.cosh(-2.3)", "4014261d:2b7d6180"),
+        ("Math.cosh(10.25)", "40cb9ea2:af66edc5"),
+        ("Math.cosh(123.456)", "4b01428e:1cbc0143"),
+        ("Math.cosh(1e-7)", "3ff00000:17"),
+        ("Math.sinh(0.3)", "3fd37d42:af54b926"),
+        ("Math.sinh(0.7)", "3fe84651:53d5bdbc"),
+        ("Math.sinh(1.7)", "40052a41:1348ac57"),
+        ("Math.sinh(-2.3)", "c013bf72:ea61af1a"),
+        ("Math.sinh(10.25)", "40cb9ea2:ae3e541d"),
+        ("Math.sinh(123.456)", "4b01428e:1cbc0143"),
+        ("Math.sinh(1e-7)", "3e7ad7f2:9abcaf54"),
+        ("Math.atan2(1.7, 2.3)", "3fe45e46:7a4e39d8"),
+        ("Math.hypot(1.7, 2.3)", "4006e16c:57d20326"),
+        ("Math.pow(1.7, 2.3)", "400b1c0c:46dcb4ea"),
+        ("(1.7) ** (2.3)", "400b1c0c:46dcb4ea"),
+        ("Math.atan2(-2.3, 0.7)", "bff467db:286d36c3"),
+        ("Math.hypot(-2.3, 0.7)", "40033bb9:d71f593a"),
+        ("Math.pow(-2.3, 0.7)", "nan"),
+        ("(-2.3) ** (0.7)", "nan"),
+        ("Math.atan2(10.25, -3)", "3ffdb03c:d55e44cd"),
+        ("Math.hypot(10.25, -3)", "40255c29:92d999cc"),
+        ("Math.pow(10.25, -3)", "3f4e6da8:ced1523"),
+        ("(10.25) ** (-3)", "3f4e6da8:ced1523"),
+        ("Math.atan2(0.3, 123.456)", "3f63e81a:19065298"),
+        ("Math.hypot(0.3, 123.456)", "405edd35:137490df"),
+        ("Math.pow(0.3, 123.456)", "32879b87:860e52ad"),
+        ("(0.3) ** (123.456)", "32879b87:860e52ad"),
+        ("Math.hypot(0.3, 1.7, -2.3)", "4007018e:dcacb1f5"),
+        (
+            "Math.hypot(0.3, 1.7, -2.3, 10.25, 1e-7)",
+            "40254aa2:dd5f9b54",
+        ),
+    ] {
+        assert_eq!(
+            sess.eval_script(&format!("fl_bits({code})")).unwrap(),
+            want,
+            "{code}"
+        );
+    }
+    // `Math.pow(±1, ±Infinity)` 仍按 ECMAScript 返回 NaN，不是 C 的 1。
+    assert_eq!(
+        sess.eval_script("String(Math.pow(1, Infinity)) + (1 ** -Infinity)")
+            .unwrap(),
+        "NaNNaN"
+    );
+
+    // ECMAScript 与 C99 语义不同（或容易被实现搞错）的边界：期望值按 ECMAScript
+    // Number::exponentiate / Math.* 的规范条款写，不取自任何 C 库。
+    for (code, want) in [
+        // C 的 pow(1, NaN) 为 1，pow(-1, ±Inf) 为 1；ECMAScript 都是 NaN。
+        ("Math.pow(1, NaN)", "nan"),
+        ("1 ** NaN", "nan"),
+        ("Math.pow(-1, Infinity)", "nan"),
+        ("(-1) ** Infinity", "nan"),
+        ("(-1) ** -Infinity", "nan"),
+        ("Math.pow(-1, NaN)", "nan"),
+        // 指数为 ±0 时底数是 NaN 也得 1。
+        ("Math.pow(NaN, 0)", "3ff00000:0"),
+        ("NaN ** -0", "3ff00000:0"),
+        ("Math.pow(NaN, 1)", "nan"),
+        // 负零底数与奇数负指数保留符号。
+        ("Math.pow(-0, -3)", "fff00000:0"),
+        ("Math.pow(-0, -2)", "7ff00000:0"),
+        ("Math.pow(-0, 3)", "80000000:0"),
+        ("Math.pow(-Infinity, 3)", "fff00000:0"),
+        ("Math.pow(-Infinity, -3)", "80000000:0"),
+        ("Math.pow(-8, 1 / 3)", "nan"),
+        ("Math.pow(0.5, -Infinity)", "7ff00000:0"),
+        ("Math.pow(2, Infinity)", "7ff00000:0"),
+        // hypot：任一参数为 ±Infinity 时结果为 Infinity，即使另有 NaN。
+        ("Math.hypot(NaN, Infinity)", "7ff00000:0"),
+        ("Math.hypot(Infinity, NaN)", "7ff00000:0"),
+        ("Math.hypot(NaN, 1, -Infinity)", "7ff00000:0"),
+        ("Math.hypot(NaN, 1)", "nan"),
+        ("Math.hypot(-0, -0)", "0:0"),
+        ("Math.hypot()", "0:0"),
+        // atan2 的符号零象限。
+        ("Math.atan2(-0, -0)", "c00921fb:54442d18"),
+        ("Math.atan2(0, -0)", "400921fb:54442d18"),
+        ("Math.atan2(-0, 0)", "80000000:0"),
+        // 奇函数保留负零，定义域外为 NaN。
+        ("Math.expm1(-0)", "80000000:0"),
+        ("Math.sin(-0)", "80000000:0"),
+        ("Math.cbrt(-0)", "80000000:0"),
+        ("Math.log(-0)", "fff00000:0"),
+        ("Math.log(-1)", "nan"),
+        ("Math.atanh(1)", "7ff00000:0"),
+        ("Math.acosh(0.5)", "nan"),
+    ] {
+        assert_eq!(
+            sess.eval_script(&format!("fl_bits({code})")).unwrap(),
+            want,
+            "{code}"
+        );
+    }
+
+    // 词典语料 script-math-sizes.html 用到的输入：Rust `libm` crate（musl / fdlibm 系）、
+    // Windows UCRT 与正确舍入结果彼此可能差一个 ulp。补丁前 QuickJS 走平台 C 库，曾按平台得到
+    // 不同的位模式；`libm` crate 给出 0xbff467db286d36c4 / 0x3f4e6da80ced1524，与 Chrome 不同。
+    for (code, want) in [
+        ("Math.expm1(0.7)", "3ff03854:c24d130d"),
+        ("Math.atan2(-2.3, 0.7)", "bff467db:286d36c3"),
+        ("Math.pow(10.25, -3)", "3f4e6da8:ced1523"),
+        ("10.25 ** -3", "3f4e6da8:ced1523"),
+        // V8 的 JS 层捷径：`x ** 2` 即 `x * x`，`x ** 0.5` 即 `sqrt(x + 0)`（-0 得 +0、-Infinity 得 Infinity）。
+        ("Math.pow(-0, 0.5)", "0:0"),
+        ("Math.pow(-Infinity, 0.5)", "7ff00000:0"),
+        ("1.1 ** 2", "3ff35c28:f5c28f5d"),
+    ] {
+        assert_eq!(
+            sess.eval_script(&format!("fl_bits({code})")).unwrap(),
+            want,
+            "{code}"
+        );
+    }
+}
+
+/// `JSON.parse` 的数字走 QuickJS 自带的 `js_atod`，不走 C 库 `strtod`
+/// （third_party/rquickjs-sys/PATCHES.md P11）：结果与区域设置、平台 libc 无关，
+/// 与同一串字符作为 JS 数字字面量 / `Number()` 的结果逐位相同。
+#[test]
+fn json_parse_numbers_are_platform_independent() {
+    let mut sess = body_session();
+    sess.eval_script(
+        "var fl_dv = new DataView(new ArrayBuffer(8)); \
+         function fl_bits(v) { if (v !== v) return 'nan'; fl_dv.setFloat64(0, v); \
+           return fl_dv.getUint32(0).toString(16) + ':' + fl_dv.getUint32(4).toString(16); } ''",
+    )
+    .unwrap();
+    // 9007199254740993 = 2^53 + 1，恰在 2^53 与 2^53 + 2 正中间。
+    let tie_then_tail = format!("9007199254740993.{}1", "0".repeat(45));
+    let long_zero_tail = format!("1.{}1", "0".repeat(800));
+    let huge_digits = format!("1{}", "0".repeat(400));
+    let tiny_digits = format!("0.{}1", "0".repeat(400));
+    let cases: Vec<(String, &str)> = vec![
+        // 0.1 + 0.2 式的舍入边界：两者是相邻的两个 double。
+        ("0.3".into(), "3fd33333:33333333"),
+        ("0.30000000000000004".into(), "3fd33333:33333334"),
+        ("0.1".into(), "3fb99999:9999999a"),
+        // 0.1 的 double 的精确十进制展开（55 位有效数字）。
+        (
+            "0.1000000000000000055511151231257827021181583404541015625".into(),
+            "3fb99999:9999999a",
+        ),
+        // 舍入到偶数：2^53 + 1 → 2^53，2^53 + 3 → 2^53 + 4。
+        ("9007199254740993".into(), "43400000:0"),
+        ("9007199254740995".into(), "43400000:2"),
+        // 超过 38 位有效数字的尾数：js_atod 只取前 38 位有效数字、其余截断，
+        // 即 ECMAScript RoundMVResult 允许的「第 20 位之后补零」一侧（option1），
+        // 于是仍是正中间、舍入到偶数得 2^53。正确舍入的 strtod（glibc / UCRT）
+        // 会得 2^53 + 2（43400000:1）——这一条也确认了 JSON.parse 不再走 strtod。
+        (tie_then_tail.clone(), "43400000:0"),
+        (long_zero_tail.clone(), "3ff00000:0"),
+        // 溢出与下溢。
+        ("1e400".into(), "7ff00000:0"),
+        ("-1e400".into(), "fff00000:0"),
+        (huge_digits.clone(), "7ff00000:0"),
+        ("1e-400".into(), "0:0"),
+        ("-1e-400".into(), "80000000:0"),
+        (tiny_digits.clone(), "0:0"),
+        ("1.7976931348623157e308".into(), "7fefffff:ffffffff"),
+        ("1.7976931348623158e308".into(), "7fefffff:ffffffff"),
+        ("1.7976931348623159e308".into(), "7ff00000:0"),
+        // 负零。
+        ("-0".into(), "80000000:0"),
+        ("-0.0e5".into(), "80000000:0"),
+        ("0".into(), "0:0"),
+        // 次正规数与正规数边界。
+        ("5e-324".into(), "0:1"),
+        ("4.9406564584124654e-324".into(), "0:1"),
+        // 最小次正规数的一半是 2.4703282292062327208...e-324：略大于它进位，略小于它归零。
+        ("2.4703282292062328e-324".into(), "0:1"),
+        ("2.4703282292062327e-324".into(), "0:0"),
+        ("2.2250738585072011e-308".into(), "fffff:ffffffff"),
+        ("2.2250738585072012e-308".into(), "100000:0"),
+        ("2.2250738585072014e-308".into(), "100000:0"),
+        ("4.4501477170144023e-308".into(), "1fffff:ffffffff"),
+        ("1E2".into(), "40590000:0"),
+        ("1e+2".into(), "40590000:0"),
+        ("-12.5e-1".into(), "bff40000:0"),
+    ];
+    for (num, want) in &cases {
+        let got = sess
+            .eval_script(&format!("fl_bits(JSON.parse('{num}'))"))
+            .unwrap();
+        assert_eq!(&got, want, "JSON.parse({num})");
+        // 嵌在数组 / 对象里（数字后紧跟 `,` / `]` / `}`）结果相同。
+        let got = sess
+            .eval_script(&format!(
+                "var fl_j = JSON.parse('[{num},{{\"k\":{num}}}]'); \
+                 fl_bits(fl_j[0]) + '|' + fl_bits(fl_j[1].k)"
+            ))
+            .unwrap();
+        assert_eq!(got, format!("{want}|{want}"), "JSON.parse([{num}])");
+        // 与 Number() / 数字字面量一致（三者都走 js_atod）。
+        let got = sess
+            .eval_script(&format!("fl_bits(Number('{num}')) + '|' + fl_bits({num})"))
+            .unwrap();
+        assert_eq!(got, format!("{want}|{want}"), "Number / literal {num}");
+    }
+    // Object.is 区分 ±0；字符串化（Number#toString 走 js_dtoa）也与平台无关。
+    assert_eq!(
+        sess.eval_script(
+            "[Object.is(JSON.parse('-0'), -0), Object.is(JSON.parse('0'), 0), \
+              JSON.parse('0.30000000000000004'), JSON.parse('5e-324'), \
+              JSON.parse('1e400'), JSON.stringify(JSON.parse('[-0, 1e21, 1e-7]'))].join()"
+        )
+        .unwrap(),
+        "true,true,0.30000000000000004,5e-324,Infinity,[0,1e+21,1e-7]"
+    );
+    // JSON 语法仍然严格：js_atod 能接受、JSON 不能接受的写法照旧报错。
+    for bad in [
+        "0x10", "1_000", "+1", ".5", "1.", "01", "Infinity", "1e", "-",
+    ] {
+        let got = sess
+            .eval_script(&format!(
+                "try {{ JSON.parse('{bad}'); 'ok' }} catch (e) {{ e.name }}"
+            ))
+            .unwrap();
+        assert_eq!(got, "SyntaxError", "JSON.parse({bad})");
+    }
+}
+
+/// Math.tanh 持续比对（PATCHES.md P10）：`FL_TANH_PAIRS` 指向 `tests/tanh_glibc/tanh_ref.c` 在参考机器上
+/// 输出的「输入 glibc 结果」位模式对，逐个与 QuickJS 的 Math.tanh 比较。CI 的 reference job 运行；
+/// 没设环境变量或文件为空时判红，不会以「比较了 0 个」通过。
+#[test]
+#[ignore = "需要参考机器上 glibc 的输出（FL_TANH_PAIRS），由 CI reference job 运行"]
+fn tanh_matches_reference_glibc() {
+    let path = std::env::var("FL_TANH_PAIRS").expect("FL_TANH_PAIRS 未设置");
+    let text = std::fs::read_to_string(&path).expect("读不到 FL_TANH_PAIRS");
+    let pairs: Vec<(&str, &str)> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let mut it = l.split_whitespace();
+            (it.next().unwrap(), it.next().expect("缺结果列"))
+        })
+        .collect();
+    assert!(pairs.len() >= 10_000, "输入太少：{}", pairs.len());
+    let mut sess = body_session();
+    sess.eval_script(
+        "var fl_dv = new DataView(new ArrayBuffer(8)); \
+         function fl_tanh_hex(h) { fl_dv.setUint32(0, parseInt(h.slice(0, 8), 16)); \
+           fl_dv.setUint32(4, parseInt(h.slice(8), 16)); var y = Math.tanh(fl_dv.getFloat64(0)); \
+           if (y !== y) return 'nan'; fl_dv.setFloat64(0, y); \
+           return ('0000000' + fl_dv.getUint32(0).toString(16)).slice(-8) + \
+             ('0000000' + fl_dv.getUint32(4).toString(16)).slice(-8); } ''",
+    )
+    .unwrap();
+    let mut mismatches = Vec::new();
+    for chunk in pairs.chunks(2000) {
+        let list = chunk
+            .iter()
+            .map(|(x, _)| format!("'{x}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let got = sess
+            .eval_script(&format!("[{list}].map(fl_tanh_hex).join(' ')"))
+            .unwrap();
+        for ((x, want), got) in chunk.iter().zip(got.split(' ')) {
+            let want_nan = u64::from_str_radix(want, 16).is_ok_and(|b| f64::from_bits(b).is_nan());
+            let ok = if want_nan { got == "nan" } else { got == *want };
+            if !ok {
+                mismatches.push(format!("x={x} glibc={want} quickjs={got}"));
+            }
+        }
+    }
+    eprintln!(
+        "tanh：比较了 {} 个输入，{} 个不一致",
+        pairs.len(),
+        mismatches.len()
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} 个不一致，前 20 个：\n{}",
+        mismatches.len(),
+        mismatches[..mismatches.len().min(20)].join("\n")
+    );
+}
+
+/// rquickjs-sys P12：JSValue 在所有指针宽度上都不做 NaN-boxing，NaN 的载荷经 JS 值传递后保持不变
+/// （上游 32 位构建会把它规范化成同一个位模式，i686 / armv7 与 64 位的输出字节因此不同）。
+#[test]
+fn nan_payload_survives_float64array_roundtrip() {
+    let mut sess = body_session();
+    let got = sess
+        .eval_script(
+            "var src = new Uint8Array([1, 0, 0, 0, 0, 0, 0xf8, 0x7f]); \
+             var x = new Float64Array(src.buffer)[0]; \
+             var out = new Float64Array(1); out[0] = x; \
+             Array.from(new Uint8Array(out.buffer)).join(',')",
+        )
+        .unwrap();
+    assert_eq!(got, "1,0,0,0,0,0,248,127");
+}

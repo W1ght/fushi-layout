@@ -49,17 +49,29 @@
 #include "libregexp.h"
 #include "dtoa.h"
 
+/* fushi-layout patch (PATCHES.md P9): 32-bit x86 must do double arithmetic in
+   SSE2. x87 keeps intermediates in 80-bit registers (wider exponent range), which
+   double-rounds near subnormals, so a 32-bit build would differ from a 64-bit one.
+   build.rs passes -msse2 -mfpmath=sse (GCC/Clang) or /arch:SSE2 (MSVC); this
+   catches external CFLAGS that override it. */
+#if defined(_M_IX86) && (!defined(_M_IX86_FP) || _M_IX86_FP < 2)
+#error "fushi-layout: 32-bit x86 MSVC build needs /arch:SSE2 (PATCHES.md P9)"
+#endif
+#if defined(__i386__) && !defined(_MSC_VER) && !defined(__SSE2_MATH__)
+#error "fushi-layout: 32-bit x86 build needs -msse2 -mfpmath=sse (PATCHES.md P9)"
+#endif
+
 #if defined(EMSCRIPTEN) || defined(_MSC_VER)
 #define DIRECT_DISPATCH  0
 #else
 #define DIRECT_DISPATCH  1
 #endif
 
-#if defined(__APPLE__)
-#define MALLOC_OVERHEAD  0
-#else
+/* fushi-layout patch (PATCHES.md P12): upstream used 0 on Apple and 8 elsewhere. The value is
+   added to every allocation in the memory accounting that drives the memory limit and the
+   automatic GC threshold, so GC timing (observable through WeakRef / FinalizationRegistry)
+   and the point where the memory limit throws differed between macOS and other platforms. */
 #define MALLOC_OVERHEAD  8
-#endif
 
 #if defined(__NEWLIB__)
 #define NO_TM_GMTOFF
@@ -13767,6 +13779,32 @@ static int js_is_array(JSContext *ctx, JSValueConst val)
     }
 }
 
+/* fushi-layout patch (PATCHES.md P10): transcendental functions come from Rust
+   (rquickjs-sys src/det_math.rs: correctly rounded pxfm functions and V8's fdlibm
+   ports) instead of the platform C library, whose last-bit results differ between
+   glibc, the MSVC CRT, Apple libm and bionic. */
+extern double fl_det_acos(double);
+extern double fl_det_asin(double);
+extern double fl_det_atan(double);
+extern double fl_det_atan2(double, double);
+extern double fl_det_cos(double);
+extern double fl_det_exp(double);
+extern double fl_det_log(double);
+extern double fl_det_sin(double);
+extern double fl_det_tan(double);
+extern double fl_det_cosh(double);
+extern double fl_det_sinh(double);
+extern double fl_det_tanh(double);
+extern double fl_det_acosh(double);
+extern double fl_det_asinh(double);
+extern double fl_det_atanh(double);
+extern double fl_det_expm1(double);
+extern double fl_det_log1p(double);
+extern double fl_det_log2(double);
+extern double fl_det_log10(double);
+extern double fl_det_cbrt(double);
+extern double fl_det_pow(double, double);
+
 static double js_math_pow(double a, double b)
 {
     double d;
@@ -13776,7 +13814,8 @@ static double js_math_pow(double a, double b)
         d = NAN;
     } else {
         JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-        d = pow(a, b);
+        /* fushi-layout patch (PATCHES.md P10): deterministic pow, also used by `**` */
+        d = fl_det_pow(a, b);
         JS_X87_FPCW_RESTORE(fpcw);
     }
     return d;
@@ -21871,7 +21910,18 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
             p++;
     }
     s->token.val = TOK_NUMBER;
-    s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
+    /* fushi-layout patch (PATCHES.md P11): was strtod(). The C library strtod
+       depends on LC_NUMERIC (a locale whose decimal point is not '.' stops at
+       the '.') and its rounding differs between libc implementations. Use
+       QuickJS's own js_atod(), the same conversion as numeric literals and
+       Number(). [p_start, p) has been validated against the JSON grammar
+       above; radix 10 (no 0x prefix) and flags 0 (no separators, no
+       Infinity) make js_atod consume exactly the same characters. */
+    {
+        JSATODTempMem atod_mem;
+        s->token.u.num.val = js_float64(js_atod((const char *)p_start, NULL, 10,
+                                                0, &atod_mem));
+    }
     *pp = p;
     return 0;
 }
@@ -45290,28 +45340,126 @@ static double js_math_round(double a)
     return u.d;
 }
 
+/* fushi-layout patch (PATCHES.md P10): same algorithm as V8's MathHypot builtin
+   (src/builtins/math.tq): divide by the largest magnitude, then sum the squares
+   (Kahan-compensated), instead of chaining C hypot(). Only IEEE 754 basic operations
+   and sqrt, so the result is the same on every platform and matches Chrome.
+
+   js_math_hypot is translated from V8 src/builtins/math.tq
+   (commit b601a2347f005e8bfadd32f285df97ffba5cf1bd), which carries:
+
+     Copyright 2019 the V8 project authors. All rights reserved. Use of this
+     source code is governed by a BSD-style license that can be found in the
+     LICENSE file.
+
+   V8's LICENSE:
+
+     Copyright 2014, the V8 project authors. All rights reserved.
+     Redistribution and use in source and binary forms, with or without
+     modification, are permitted provided that the following conditions are
+     met:
+
+         * Redistributions of source code must retain the above copyright
+           notice, this list of conditions and the following disclaimer.
+         * Redistributions in binary form must reproduce the above
+           copyright notice, this list of conditions and the following
+           disclaimer in the documentation and/or other materials provided
+           with the distribution.
+         * Neither the name of Google Inc. nor the names of its
+           contributors may be used to endorse or promote products derived
+           from this software without specific prior written permission.
+
+     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+     "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+     LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+     A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+     OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+     SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+     LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+     DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+     THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+     (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. */
 static JSValue js_math_hypot(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
-    double r, a;
-    int i;
+    double a, b, c, max, pa, pb, pc, comp, sum, n, summand, prelim;
+    double small[3], *vals;
+    int i, nan_arg;
 
-    r = 0;
-    if (argc > 0) {
-        if (JS_ToFloat64(ctx, &r, argv[0]))
+    if (argc == 0)
+        return js_float64(0);
+    if (argc <= 3) {
+        /* FastMathHypot: the arguments are converted in order, then combined */
+        for (i = 0; i < argc; i++) {
+            if (JS_ToFloat64(ctx, &small[i], argv[i]))
+                return JS_EXCEPTION;
+            small[i] = fabs(small[i]);
+        }
+        a = small[0];
+        if (argc == 1)
+            return js_float64(a);
+        b = small[1];
+        if (argc == 2) {
+            if (a == INFINITY || b == INFINITY)
+                return js_float64(INFINITY);
+            if (isnan(a) || isnan(b))
+                return js_float64(NAN);
+            max = a > b ? a : b;
+            if (max == 0)
+                return js_float64(0);
+            return js_float64(sqrt((a / max) * (a / max) + (b / max) * (b / max)) * max);
+        }
+        c = small[2];
+        if (a == INFINITY || b == INFINITY || c == INFINITY)
+            return js_float64(INFINITY);
+        if (isnan(a) || isnan(b) || isnan(c))
+            return js_float64(NAN);
+        max = a > b ? a : b;
+        max = max > c ? max : c;
+        if (max == 0)
+            return js_float64(0);
+        pa = (a / max) * (a / max);
+        pb = (b / max) * (b / max);
+        comp = (pa + pb) - pa - pb;
+        pc = (c / max) * (c / max) - comp;
+        return js_float64(sqrt(pa + pb + pc) * max);
+    }
+    /* slow path: more than three arguments */
+    vals = js_malloc(ctx, sizeof(double) * argc);
+    if (!vals)
+        return JS_EXCEPTION;
+    nan_arg = 0;
+    max = 0;
+    for (i = 0; i < argc; i++) {
+        if (JS_ToFloat64(ctx, &a, argv[i])) {
+            js_free(ctx, vals);
             return JS_EXCEPTION;
-        if (argc == 1) {
-            r = fabs(r);
+        }
+        if (isnan(a)) {
+            nan_arg = 1;
+            vals[i] = 0;
         } else {
-            /* use the built-in function to minimize precision loss */
-            for (i = 1; i < argc; i++) {
-                if (JS_ToFloat64(ctx, &a, argv[i]))
-                    return JS_EXCEPTION;
-                r = hypot(r, a);
-            }
+            vals[i] = fabs(a);
+            if (vals[i] > max)
+                max = vals[i];
         }
     }
-    return js_float64(r);
+    if (max == INFINITY || nan_arg || max == 0) {
+        js_free(ctx, vals);
+        return js_float64(max == INFINITY ? INFINITY : nan_arg ? NAN : 0);
+    }
+    sum = 0;
+    comp = 0;
+    for (i = 0; i < argc; i++) {
+        n = vals[i] / max;
+        summand = n * n - comp;
+        prelim = sum + summand;
+        comp = (prelim - sum) - summand;
+        sum = prelim;
+    }
+    js_free(ctx, vals);
+    return js_float64(sqrt(sum) * max);
 }
 
 static double js_math_f16round(double a)
@@ -45641,27 +45789,27 @@ static double js_math_fabs(double d) { return fabs(d); }
 static double js_math_floor(double d) { return floor(d); }
 static double js_math_ceil(double d) { return ceil(d); }
 static double js_math_sqrt(double d) { return sqrt(d); }
-static double js_math_acos(double d) { return acos(d); }
-static double js_math_asin(double d) { return asin(d); }
-static double js_math_atan(double d) { return atan(d); }
-static double js_math_atan2(double a, double b) { return atan2(a, b); }
-static double js_math_cos(double d) { return cos(d); }
-static double js_math_exp(double d) { return exp(d); }
-static double js_math_log(double d) { return log(d); }
-static double js_math_sin(double d) { return sin(d); }
-static double js_math_tan(double d) { return tan(d); }
+static double js_math_acos(double d) { return fl_det_acos(d); }
+static double js_math_asin(double d) { return fl_det_asin(d); }
+static double js_math_atan(double d) { return fl_det_atan(d); }
+static double js_math_atan2(double a, double b) { return fl_det_atan2(a, b); }
+static double js_math_cos(double d) { return fl_det_cos(d); }
+static double js_math_exp(double d) { return fl_det_exp(d); }
+static double js_math_log(double d) { return fl_det_log(d); }
+static double js_math_sin(double d) { return fl_det_sin(d); }
+static double js_math_tan(double d) { return fl_det_tan(d); }
 static double js_math_trunc(double d) { return trunc(d); }
-static double js_math_cosh(double d) { return cosh(d); }
-static double js_math_sinh(double d) { return sinh(d); }
-static double js_math_tanh(double d) { return tanh(d); }
-static double js_math_acosh(double d) { return acosh(d); }
-static double js_math_asinh(double d) { return asinh(d); }
-static double js_math_atanh(double d) { return atanh(d); }
-static double js_math_expm1(double d) { return expm1(d); }
-static double js_math_log1p(double d) { return log1p(d); }
-static double js_math_log2(double d) { return log2(d); }
-static double js_math_log10(double d) { return log10(d); }
-static double js_math_cbrt(double d) { return cbrt(d); }
+static double js_math_cosh(double d) { return fl_det_cosh(d); }
+static double js_math_sinh(double d) { return fl_det_sinh(d); }
+static double js_math_tanh(double d) { return fl_det_tanh(d); }
+static double js_math_acosh(double d) { return fl_det_acosh(d); }
+static double js_math_asinh(double d) { return fl_det_asinh(d); }
+static double js_math_atanh(double d) { return fl_det_atanh(d); }
+static double js_math_expm1(double d) { return fl_det_expm1(d); }
+static double js_math_log1p(double d) { return fl_det_log1p(d); }
+static double js_math_log2(double d) { return fl_det_log2(d); }
+static double js_math_log10(double d) { return fl_det_log10(d); }
+static double js_math_cbrt(double d) { return fl_det_cbrt(d); }
 
 static const JSCFunctionListEntry js_math_funcs[] = {
     JS_CFUNC_MAGIC_DEF("min", 2, js_math_min_max, 0 ),

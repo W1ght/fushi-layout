@@ -16,7 +16,7 @@
 //   node conformance/hosts/reader/host.mjs render  [--out <目录>] --chrome <chrome-headless-shell>
 //        [--concurrency 4] [--timeout 30000] [--only <caseId 子串>]
 //   node conformance/hosts/reader/host.mjs baseline [--out <目录>] --engine <fl-engine> --differ <fl-conformance>
-//        [--hyphen-data <chrome 目录>/hyphen-data]
+//        [--hyphen-data <chrome 目录>/hyphen-data] [--glyph-metrics directwrite|freetype（默认按本机即参考端平台）]
 //   node conformance/hosts/reader/host.mjs classify [--out <目录>]   # 不重跑引擎，按已存 diff 重新归类
 //   node conformance/hosts/reader/host.mjs summary [--out <目录>]
 //   node conformance/hosts/reader/host.mjs verify [--out <目录>]  # 六种主对照组合均须实测通过
@@ -65,6 +65,7 @@ import {
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
 import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
+import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
@@ -1021,7 +1022,7 @@ export function isEngineError(r) {
 
 /**
  * 引擎渲染 [input]，与参考端 L1（[refName].json）比对并按机制归类。
- * @param {{ engineBin: string, differ: string, hyphen: string | undefined }} tools
+ * @param {{ engineBin: string, differ: string, hyphen: string | undefined, glyphMetrics: string }} tools
  * @param {import('./profiles.mjs').Profile} p
  * @param {{ caseId: string, input: string, dir: string, refName: string, featuresName: string, fontFaceConfirmed: boolean }} c
  * @returns {Record<string, unknown>}
@@ -1030,7 +1031,8 @@ function engineVsReference(tools, p, c) {
   const actual = join(c.dir, `engine.${c.refName}.json`);
   const args = [
     c.input, '--case-id', c.caseId, '--viewport', `${p.width}x${p.height}`, '--dpr', String(p.dpr),
-    '--font-size', '16', '--line-height', 'normal', '--matrix-injection', 'none', '--out', actual,
+    '--font-size', '16', '--line-height', 'normal', '--matrix-injection', 'none',
+    '--glyph-metrics', tools.glyphMetrics, '--out', actual,
   ];
   if (tools.hyphen) args.push('--hyphen-data', tools.hyphen);
   const e = run(tools.engineBin, args);
@@ -1050,6 +1052,7 @@ function baseline(argv) {
     engine: '',
     differ: '',
     hyphen: /** @type {string | undefined} */ (undefined),
+    glyphMetrics: /** @type {string | null} */ (null),
     inputs: /** @type {string[]} */ ([]),
   };
   parseArgs(argv, o, {
@@ -1065,11 +1068,16 @@ function baseline(argv) {
     '--hyphen-data': (v) => {
       o.hyphen = v;
     },
+    '--glyph-metrics': (v) => {
+      o.glyphMetrics = v;
+    },
   });
   const out = outDir(o.out);
   if (!o.engine) usage('需要 --engine <fl-engine>');
   if (!o.differ) usage('需要 --differ <fl-conformance>');
-  const tools = { engineBin: o.engine, differ: o.differ, hyphen: o.hyphen };
+  // render 步骤在本机用 Chrome 生成参考答案，默认按本机平台的字体后端对齐；在别处生成的参考须显式指定。
+  const glyphMetrics = resolveGlyphMetrics({ explicit: o.glyphMetrics, env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
+  const tools = { engineBin: o.engine, differ: o.differ, hyphen: o.hyphen, glyphMetrics };
   const manifest = loadPrepared(out);
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
   let n = 0;

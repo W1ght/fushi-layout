@@ -1,0 +1,1212 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 8d1e64bf5d96a2299cc31a09877c511897704a93..344a91fd90305ebe0d32197c939298792420ff37 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -42,10 +42,8 @@ targets = []
+ [features]
+ default = ["std"]
+ euclid = ["dep:euclid"]
+-libm = [
+-    "dep:libm",
+-    "euclid?/libm",
+-]
++# fushi-layout 补丁（PATCHES.md）：libm 已是必选依赖，这个特性只剩转发给 euclid。
++libm = ["euclid?/libm"]
+ mint = ["dep:mint"]
+ schemars = [
+     "schemars/smallvec",
+@@ -102,9 +100,9 @@ version = "0.22"
+ optional = true
+ default-features = false
+ 
++# fushi-layout 补丁（PATCHES.md）：确定性浮点函数用纯 Rust 的 libm，改为必选依赖。
+ [dependencies.libm]
+-version = "0.2.15"
+-optional = true
++version = "0.2.16"
+ 
+ [dependencies.mint]
+ version = "0.5.9"
+diff --git a/src/affine.rs b/src/affine.rs
+index 6c8640d1c8009fdacbae36b15230f6894565fff3..642a33cb5c4d74719e7291be7f8ddfa7e2aa8587 100644
+--- a/src/affine.rs
++++ b/src/affine.rs
+@@ -3,6 +3,7 @@
+ 
+ //! Affine transforms.
+ 
++use crate::det_math::DetMath;
+ use core::ops::{Mul, MulAssign};
+ 
+ use crate::{Point, Rect, Vec2};
+@@ -86,7 +87,7 @@ impl Affine {
+     /// The angle, `th`, is expressed in radians.
+     #[inline]
+     pub fn rotate(th: f64) -> Affine {
+-        let (s, c) = th.sin_cos();
++        let (s, c) = th.det_sin_cos();
+         Affine([c, s, -s, c, 0.0, 0.0])
+     }
+ 
+@@ -402,9 +403,9 @@ impl Affine {
+         let d2 = d * d;
+         let ab = a * b;
+         let cd = c * d;
+-        let angle = 0.5 * (2.0 * (ab + cd)).atan2(a2 - b2 + c2 - d2);
++        let angle = 0.5 * (2.0 * (ab + cd)).det_atan2(a2 - b2 + c2 - d2);
+         let s1 = a2 + b2 + c2 + d2;
+-        let s2 = ((a2 - b2 + c2 - d2).powi(2) + 4.0 * (ab + cd).powi(2)).sqrt();
++        let s2 = ((a2 - b2 + c2 - d2).det_powi(2) + 4.0 * (ab + cd).det_powi(2)).sqrt();
+         (
+             Vec2 {
+                 x: (0.5 * (s1 + s2)).sqrt(),
+diff --git a/src/arc.rs b/src/arc.rs
+index 33b656bc756beaab3203de190fc432fdb9613321..d7eb86bc48c7267cfca8abb8a6cff6aaed8ae184 100644
+--- a/src/arc.rs
++++ b/src/arc.rs
+@@ -3,6 +3,7 @@
+ 
+ //! An ellipse arc.
+ 
++use crate::det_math::DetMath;
+ use crate::{Affine, Ellipse, PathEl, Point, Rect, Shape, Vec2};
+ use core::{
+     f64::consts::{FRAC_PI_2, PI},
+@@ -74,11 +75,11 @@ impl Arc {
+         let scaled_err = self.radii.x.max(self.radii.y) / tolerance;
+         // Number of subdivisions per ellipse based on error tolerance.
+         // Note: this may slightly underestimate the error for quadrants.
+-        let n_err = (1.1163 * scaled_err).powf(1.0 / 6.0).max(3.999_999);
++        let n_err = (1.1163 * scaled_err).det_powf(1.0 / 6.0).max(3.999_999);
+         let n = (n_err * self.sweep_angle.abs() * (1.0 / (2.0 * PI))).ceil();
+         let angle_step = self.sweep_angle / n;
+         let n = n as usize;
+-        let arm_len = (4.0 / 3.0) * (0.25 * angle_step).abs().tan() * sign;
++        let arm_len = (4.0 / 3.0) * (0.25 * angle_step).abs().det_tan() * sign;
+         let angle0 = self.start_angle;
+         let p0 = sample_ellipse(self.radii, self.x_rotation, angle0);
+ 
+@@ -157,7 +158,7 @@ impl Iterator for ArcAppendIter {
+ /// Take the ellipse radii, how the radii are rotated, and the sweep angle, and return a point on
+ /// the ellipse.
+ fn sample_ellipse(radii: Vec2, x_rotation: f64, angle: f64) -> Vec2 {
+-    let (angle_sin, angle_cos) = angle.sin_cos();
++    let (angle_sin, angle_cos) = angle.det_sin_cos();
+     let u = radii.x * angle_cos;
+     let v = radii.y * angle_sin;
+     rotate_pt(Vec2::new(u, v), x_rotation)
+@@ -165,7 +166,7 @@ fn sample_ellipse(radii: Vec2, x_rotation: f64, angle: f64) -> Vec2 {
+ 
+ /// Rotate `pt` about the origin by `angle` radians.
+ fn rotate_pt(pt: Vec2, angle: f64) -> Vec2 {
+-    let (angle_sin, angle_cos) = angle.sin_cos();
++    let (angle_sin, angle_cos) = angle.det_sin_cos();
+     Vec2::new(
+         pt.x * angle_cos - pt.y * angle_sin,
+         pt.x * angle_sin + pt.y * angle_cos,
+diff --git a/src/circle.rs b/src/circle.rs
+index 0ba4bc73d8b759929106c9777ad6192959e894cb..51a1974fd24e259777b8f4edeb7040fb58729a12 100644
+--- a/src/circle.rs
++++ b/src/circle.rs
+@@ -3,6 +3,7 @@
+ 
+ //! Implementation of circle shape.
+ 
++use crate::det_math::DetMath;
+ use core::{
+     f64::consts::{FRAC_PI_2, PI},
+     iter,
+@@ -114,10 +115,10 @@ impl Shape for Circle {
+             (4, 0.551915024494)
+         } else {
+             // This is empirically determined to fall within error tolerance.
+-            let n = (1.1163 * scaled_err).powf(1.0 / 6.0).ceil() as usize;
++            let n = (1.1163 * scaled_err).det_powf(1.0 / 6.0).ceil() as usize;
+             // Note: this isn't minimum error, but it is simple and we can easily
+             // estimate the error.
+-            let arm_len = (4.0 / 3.0) * (FRAC_PI_2 / (n as f64)).tan();
++            let arm_len = (4.0 / 3.0) * (FRAC_PI_2 / (n as f64)).det_tan();
+             (n, arm_len)
+         };
+         CirclePathIter {
+@@ -131,7 +132,7 @@ impl Shape for Circle {
+ 
+     #[inline]
+     fn area(&self) -> f64 {
+-        PI * self.radius.powi(2)
++        PI * self.radius.det_powi(2)
+     }
+ 
+     #[inline]
+@@ -140,7 +141,7 @@ impl Shape for Circle {
+     }
+ 
+     fn winding(&self, pt: Point) -> i32 {
+-        if (pt - self.center).hypot2() < self.radius.powi(2) {
++        if (pt - self.center).hypot2() < self.radius.det_powi(2) {
+             1
+         } else {
+             0
+@@ -174,11 +175,11 @@ impl Iterator for CirclePathIter {
+         } else if ix <= self.n {
+             let th1 = self.delta_th * (ix as f64);
+             let th0 = th1 - self.delta_th;
+-            let (s0, c0) = th0.sin_cos();
++            let (s0, c0) = th0.det_sin_cos();
+             let (s1, c1) = if ix == self.n {
+                 (0.0, 1.0)
+             } else {
+-                th1.sin_cos()
++                th1.det_sin_cos()
+             };
+             Some(PathEl::CurveTo(
+                 Point::new(x + r * (c0 - a * s0), y + r * (s0 + a * c0)),
+@@ -349,7 +350,7 @@ impl Shape for CircleSegment {
+ 
+     #[inline]
+     fn area(&self) -> f64 {
+-        0.5 * (self.outer_radius.powi(2) - self.inner_radius.powi(2)).abs() * self.sweep_angle
++        0.5 * (self.outer_radius.det_powi(2) - self.inner_radius.det_powi(2)).abs() * self.sweep_angle
+     }
+ 
+     #[inline]
+@@ -364,9 +365,9 @@ impl Shape for CircleSegment {
+             return 0;
+         }
+         let dist2 = (pt - self.center).hypot2();
+-        if (dist2 < self.outer_radius.powi(2) && dist2 > self.inner_radius.powi(2)) ||
++        if (dist2 < self.outer_radius.det_powi(2) && dist2 > self.inner_radius.det_powi(2)) ||
+             // case where outer_radius < inner_radius
+-            (dist2 < self.inner_radius.powi(2) && dist2 > self.outer_radius.powi(2))
++            (dist2 < self.inner_radius.det_powi(2) && dist2 > self.outer_radius.det_powi(2))
+         {
+             1
+         } else {
+@@ -385,7 +386,7 @@ impl Shape for CircleSegment {
+ 
+ #[inline]
+ fn point_on_circle(center: Point, radius: f64, angle: f64) -> Point {
+-    let (angle_sin, angle_cos) = angle.sin_cos();
++    let (angle_sin, angle_cos) = angle.det_sin_cos();
+     center
+         + Vec2 {
+             x: angle_cos * radius,
+diff --git a/src/common.rs b/src/common.rs
+index c6f8bd1776a06f0c3b662f6bbfe02c453b740249..9d16918e6750565923e771245955f241a30a8d00 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -5,6 +5,7 @@
+ 
+ #![allow(missing_docs)]
+ 
++use crate::det_math::DetMath;
+ #[cfg(not(feature = "std"))]
+ mod sealed {
+     /// A [sealed trait](https://predr.ag/blog/definitive-guide-to-sealed-traits-in-rust/)
+@@ -200,36 +201,36 @@ pub fn solve_cubic(c0: f64, c1: f64, c2: f64, c3: f64) -> ArrayVec<f64, 3> {
+     }
+     let (c0, c1, c2) = (scaled_c0, scaled_c1, scaled_c2);
+     // (d0, d1, d2) is called "Delta" in article
+-    let d0 = (-c2).mul_add(c2, c1);
+-    let d1 = (-c1).mul_add(c2, c0);
++    let d0 = (-c2).det_mul_add(c2, c1);
++    let d1 = (-c1).det_mul_add(c2, c0);
+     let d2 = c2 * c0 - c1 * c1;
+     // d is called "Discriminant"
+     let d = 4.0 * d0 * d2 - d1 * d1;
+     // de is called "Depressed.x", Depressed.y = d0
+-    let de = (-2.0 * c2).mul_add(d0, d1);
++    let de = (-2.0 * c2).det_mul_add(d0, d1);
+     // TODO: handle the cases where these intermediate results overflow.
+     if d < 0.0 {
+         let sq = (-0.25 * d).sqrt();
+         let r = -0.5 * de;
+-        let t1 = (r + sq).cbrt() + (r - sq).cbrt();
++        let t1 = (r + sq).det_cbrt() + (r - sq).det_cbrt();
+         result.push(t1 - c2);
+     } else if d == 0.0 {
+         let t1 = (-d0).sqrt().copysign(de);
+         result.push(t1 - c2);
+         result.push(-2.0 * t1 - c2);
+     } else {
+-        let th = d.sqrt().atan2(-de) * ONETHIRD;
++        let th = d.sqrt().det_atan2(-de) * ONETHIRD;
+         // (th_cos, th_sin) is called "CubicRoot"
+-        let (th_sin, th_cos) = th.sin_cos();
++        let (th_sin, th_cos) = th.det_sin_cos();
+         // (r0, r1, r2) is called "Root"
+         let r0 = th_cos;
+         let ss3 = th_sin * 3.0f64.sqrt();
+         let r1 = 0.5 * (-th_cos + ss3);
+         let r2 = 0.5 * (-th_cos - ss3);
+         let t = 2.0 * (-d0).sqrt();
+-        result.push(t.mul_add(r0, -c2));
+-        result.push(t.mul_add(r1, -c2));
+-        result.push(t.mul_add(r2, -c2));
++        result.push(t.det_mul_add(r0, -c2));
++        result.push(t.det_mul_add(r1, -c2));
++        result.push(t.det_mul_add(r2, -c2));
+     }
+     result
+ }
+@@ -330,9 +331,9 @@ pub fn solve_quartic(c0: f64, c1: f64, c2: f64, c3: f64, c4: f64) -> ArrayVec<f6
+     for rescale in [false, true] {
+         if let Some(result) = solve_quartic_inner(
+             a / K_Q,
+-            b / K_Q.powi(2),
+-            c / K_Q.powi(3),
+-            d / K_Q.powi(4),
++            b / K_Q.det_powi(2),
++            c / K_Q.det_powi(3),
++            d / K_Q.det_powi(4),
+             rescale,
+         ) {
+             return result.iter().map(|x| x * K_Q).collect();
+@@ -391,18 +392,18 @@ pub fn factor_quartic_inner(
+         let b_prime_s = b_prime / K_C;
+         let c_prime_s = c_prime / K_C;
+         let d_prime_s = d_prime / K_C;
+-        g_prime = a_prime_s * c_prime_s - (4. / K_C) * d_prime_s - (1. / 3.) * b_prime_s.powi(2);
+-        h_prime = (a_prime_s * c_prime_s + (8. / K_C) * d_prime_s - (2. / 9.) * b_prime_s.powi(2))
++        g_prime = a_prime_s * c_prime_s - (4. / K_C) * d_prime_s - (1. / 3.) * b_prime_s.det_powi(2);
++        h_prime = (a_prime_s * c_prime_s + (8. / K_C) * d_prime_s - (2. / 9.) * b_prime_s.det_powi(2))
+             * (1. / 3.)
+             * b_prime_s
+             - c_prime_s * (c_prime_s / K_C)
+-            - a_prime_s.powi(2) * d_prime_s;
++            - a_prime_s.det_powi(2) * d_prime_s;
+     } else {
+-        g_prime = a_prime * c_prime - 4. * d_prime - (1. / 3.) * b_prime.powi(2);
++        g_prime = a_prime * c_prime - 4. * d_prime - (1. / 3.) * b_prime.det_powi(2);
+         h_prime =
+-            (a_prime * c_prime + 8. * d_prime - (2. / 9.) * b_prime.powi(2)) * (1. / 3.) * b_prime
+-                - c_prime.powi(2)
+-                - a_prime.powi(2) * d_prime;
++            (a_prime * c_prime + 8. * d_prime - (2. / 9.) * b_prime.det_powi(2)) * (1. / 3.) * b_prime
++                - c_prime.det_powi(2)
++                - a_prime.det_powi(2) * d_prime;
+     }
+     if !(g_prime.is_finite() && h_prime.is_finite()) {
+         return None;
+@@ -571,9 +572,9 @@ fn depressed_cubic_dominant(g: f64, h: f64) -> f64 {
+     let k = if q.abs() < 1e102 && r.abs() < 1e154 {
+         None
+     } else if q.abs() < r.abs() {
+-        Some(1. - q * (q / r).powi(2))
++        Some(1. - q * (q / r).det_powi(2))
+     } else {
+-        Some(q.signum() * ((r / q).powi(2) / q - 1.0))
++        Some(q.signum() * ((r / q).det_powi(2) / q - 1.0))
+     };
+     if k.is_some() && r == 0.0 {
+         if g > 0.0 {
+@@ -581,13 +582,13 @@ fn depressed_cubic_dominant(g: f64, h: f64) -> f64 {
+         } else {
+             phi_0 = (-g).sqrt();
+         }
+-    } else if k.map(|k| k < 0.0).unwrap_or_else(|| r * r < q.powi(3)) {
++    } else if k.map(|k| k < 0.0).unwrap_or_else(|| r * r < q.det_powi(3)) {
+         let t = if k.is_some() {
+             r / q / q.sqrt()
+         } else {
+-            r / q.powi(3).sqrt()
++            r / q.det_powi(3).sqrt()
+         };
+-        phi_0 = -2. * q.sqrt() * (t.abs().acos() * (1. / 3.)).cos().copysign(t);
++        phi_0 = -2. * q.sqrt() * (t.abs().det_acos() * (1. / 3.)).det_cos().copysign(t);
+     } else {
+         let a = if let Some(k) = k {
+             if q.abs() < r.abs() {
+@@ -596,9 +597,9 @@ fn depressed_cubic_dominant(g: f64, h: f64) -> f64 {
+                 -r - (q.abs().sqrt() * q * k.sqrt()).copysign(r)
+             }
+         } else {
+-            -r - (r * r - q.powi(3)).sqrt().copysign(r)
++            -r - (r * r - q.det_powi(3)).sqrt().copysign(r)
+         }
+-        .cbrt();
++        .det_cbrt();
+         let b = if a == 0.0 { 0.0 } else { q / a };
+         phi_0 = a + b;
+     }
+@@ -607,7 +608,7 @@ fn depressed_cubic_dominant(g: f64, h: f64) -> f64 {
+     let mut f = (x * x + g) * x + h;
+     //println!("g = {:e}, h = {:e}, x = {:e}, f = {:e}", g, h, x, f);
+     const EPS_M: f64 = 2.22045e-16;
+-    if f.abs() < EPS_M * x.powi(3).max(g * x).max(h) {
++    if f.abs() < EPS_M * x.det_powi(3).max(g * x).max(h) {
+         return x;
+     }
+     for _ in 0..8 {
+@@ -683,7 +684,7 @@ pub fn solve_itp(
+     mut ya: f64,
+     mut yb: f64,
+ ) -> f64 {
+-    let n1_2 = (((b - a) / epsilon).log2().ceil() - 1.0).max(0.0) as usize;
++    let n1_2 = (((b - a) / epsilon).det_log2().ceil() - 1.0).max(0.0) as usize;
+     let nmax = n0 + n1_2;
+     let mut scaled_epsilon = epsilon * (1u64 << nmax) as f64;
+     while b - a > 2.0 * epsilon {
+@@ -692,7 +693,7 @@ pub fn solve_itp(
+         let xf = (yb * a - ya * b) / (yb - ya);
+         let sigma = x1_2 - xf;
+         // This has k2 = 2 hardwired for efficiency.
+-        let delta = k1 * (b - a).powi(2);
++        let delta = k1 * (b - a).det_powi(2);
+         let xt = if delta <= (x1_2 - xf).abs() {
+             xf + delta.copysign(sigma)
+         } else {
+@@ -733,7 +734,7 @@ pub(crate) fn solve_itp_fallible<E>(
+     mut ya: f64,
+     mut yb: f64,
+ ) -> Result<(f64, f64), E> {
+-    let n1_2 = (((b - a) / epsilon).log2().ceil() - 1.0).max(0.0) as usize;
++    let n1_2 = (((b - a) / epsilon).det_log2().ceil() - 1.0).max(0.0) as usize;
+     let nmax = n0 + n1_2;
+     let mut scaled_epsilon = epsilon * (1u64 << nmax) as f64;
+     while b - a > 2.0 * epsilon {
+@@ -742,7 +743,7 @@ pub(crate) fn solve_itp_fallible<E>(
+         let xf = (yb * a - ya * b) / (yb - ya);
+         let sigma = x1_2 - xf;
+         // This has k2 = 2 hardwired for efficiency.
+-        let delta = k1 * (b - a).powi(2);
++        let delta = k1 * (b - a).det_powi(2);
+         let xt = if delta <= (x1_2 - xf).abs() {
+             xf + delta.copysign(sigma)
+         } else {
+@@ -998,7 +999,7 @@ mod tests {
+ 
+     #[test]
+     fn test_solve_cubic() {
+-        verify(solve_cubic(-5.0, 0.0, 0.0, 1.0), &[5.0f64.cbrt()]);
++        verify(solve_cubic(-5.0, 0.0, 0.0, 1.0), &[5.0f64.det_cbrt()]);
+         verify(solve_cubic(-5.0, -1.0, 0.0, 1.0), &[1.90416085913492]);
+         verify(solve_cubic(0.0, -1.0, 0.0, 1.0), &[-1.0, 0.0, 1.0]);
+         verify(solve_cubic(-2.0, -3.0, 0.0, 1.0), &[-1.0, 2.0]);
+@@ -1117,7 +1118,7 @@ mod tests {
+ 
+     #[test]
+     fn test_solve_itp() {
+-        let f = |x: f64| x.powi(3) - x - 2.0;
++        let f = |x: f64| x.det_powi(3) - x - 2.0;
+         let x = solve_itp(f, 1., 2., 1e-12, 0, 0.2, f(1.), f(2.));
+         assert!(f(x).abs() < 6e-12);
+     }
+diff --git a/src/cubicbez.rs b/src/cubicbez.rs
+index 80b28a4b334232b656c291ce7c6e785ec50c9e4d..464c24fc6dae10483b61e9b2853a5fc3faca5912 100644
+--- a/src/cubicbez.rs
++++ b/src/cubicbez.rs
+@@ -3,6 +3,7 @@
+ 
+ //! Cubic Bézier segments.
+ 
++use crate::det_math::DetMath;
+ use alloc::vec;
+ use alloc::vec::Vec;
+ use core::ops::{Mul, Range};
+@@ -91,7 +92,7 @@ impl CubicBez {
+         let p1x2 = 3.0 * self.p1.to_vec2() - self.p0.to_vec2();
+         let p2x2 = 3.0 * self.p2.to_vec2() - self.p3.to_vec2();
+         let err = (p2x2 - p1x2).hypot2();
+-        let n = ((err / max_hypot2).powf(1. / 6.0).ceil() as usize).max(1);
++        let n = ((err / max_hypot2).det_powf(1. / 6.0).ceil() as usize).max(1);
+ 
+         ToQuads { c: *self, n, i: 0 }
+     }
+@@ -458,7 +459,7 @@ impl CubicBez {
+             let d = q.eval(nearest.t);
+             let d2 = q.deriv().eval(nearest.t);
+             let cross = d.to_vec2().cross(d2.to_vec2());
+-            if nearest.distance_sq.powi(3) <= (cross * dimension).powi(2) {
++            if nearest.distance_sq.det_powi(3) <= (cross * dimension).det_powi(2) {
+                 let a = 3. * det_012 + det_023 - 2. * det_013;
+                 let b = -3. * det_012 + det_013;
+                 let c = det_012;
+@@ -629,15 +630,15 @@ fn arclen_rec(c: &CubicBez, accuracy: f64, depth: usize) -> f64 {
+             }
+         })
+         .sum::<f64>();
+-    let est_gauss8_error = (est.powi(3) * 2.5e-6).min(3e-2) * lp_lc;
++    let est_gauss8_error = (est.det_powi(3) * 2.5e-6).min(3e-2) * lp_lc;
+     if est_gauss8_error < accuracy {
+         return arclen_quadrature_core(GAUSS_LEGENDRE_COEFFS_8_HALF, dm, dm1, dm2);
+     }
+-    let est_gauss16_error = (est.powi(6) * 1.5e-11).min(9e-3) * lp_lc;
++    let est_gauss16_error = (est.det_powi(6) * 1.5e-11).min(9e-3) * lp_lc;
+     if est_gauss16_error < accuracy {
+         return arclen_quadrature_core(GAUSS_LEGENDRE_COEFFS_16_HALF, dm, dm1, dm2);
+     }
+-    let est_gauss24_error = (est.powi(9) * 3.5e-16).min(3.5e-3) * lp_lc;
++    let est_gauss24_error = (est.det_powi(9) * 3.5e-16).min(3.5e-3) * lp_lc;
+     if est_gauss24_error < accuracy || depth >= 20 {
+         return arclen_quadrature_core(GAUSS_LEGENDRE_COEFFS_24_HALF, dm, dm1, dm2);
+     }
+@@ -819,9 +820,9 @@ mod tests {
+             (2.0 / 3.0, 1.0 / 3.0),
+             (1.0, 1.0),
+         );
+-        let true_arclen = 0.5 * 5.0f64.sqrt() + 0.25 * (2.0 + 5.0f64.sqrt()).ln();
++        let true_arclen = 0.5 * 5.0f64.sqrt() + 0.25 * (2.0 + 5.0f64.sqrt()).det_ln();
+         for i in 0..12 {
+-            let accuracy = 0.1f64.powi(i);
++            let accuracy = 0.1f64.det_powi(i);
+             let error = c.arclen(accuracy) - true_arclen;
+             assert!(error.abs() < accuracy);
+         }
+@@ -836,9 +837,9 @@ mod tests {
+             (200.0 / 3.0, 100.0 / 3.0),
+             (100.0, 100.0),
+         );
+-        let true_arclen = 100.0 * (0.5 * 5.0f64.sqrt() + 0.25 * (2.0 + 5.0f64.sqrt()).ln());
++        let true_arclen = 100.0 * (0.5 * 5.0f64.sqrt() + 0.25 * (2.0 + 5.0f64.sqrt()).det_ln());
+         for i in 0..12 {
+-            let accuracy = 0.1f64.powi(i);
++            let accuracy = 0.1f64.det_powi(i);
+             let n = 10;
+             for j in 0..=n {
+                 let arc = (j as f64) * ((n as f64).recip() * true_arclen);
+@@ -866,7 +867,7 @@ mod tests {
+         let c = CubicBez::new((0.2, 0.73), (0.35, 1.08), (0.85, 1.08), (1.0, 0.73));
+         let true_t = c.inv_arclen(0.5, 1e-12);
+         for i in 1..12 {
+-            let accuracy = (0.1f64).powi(i);
++            let accuracy = (0.1f64).det_powi(i);
+             let approx_t = c.inv_arclen(0.5, accuracy);
+             assert!((approx_t - true_t).abs() <= accuracy);
+         }
+@@ -952,7 +953,7 @@ mod tests {
+         // y = x^3
+         let c = CubicBez::new((0.0, 0.0), (1.0 / 3.0, 0.0), (2.0 / 3.0, 0.0), (1.0, 1.0));
+         for i in 0..10 {
+-            let accuracy = 0.1f64.powi(i);
++            let accuracy = 0.1f64.det_powi(i);
+             let mut worst: f64 = 0.0;
+             for (t0, t1, q) in c.to_quads(accuracy) {
+                 let epsilon = 1e-12;
+@@ -962,7 +963,7 @@ mod tests {
+                 for j in 0..=n {
+                     let t = (j as f64) * (n as f64).recip();
+                     let p = q.eval(t);
+-                    let err = (p.y - p.x.powi(3)).abs();
++                    let err = (p.y - p.x.det_powi(3)).abs();
+                     worst = worst.max(err);
+                     assert!(err < accuracy, "got {err} wanted {accuracy}");
+                 }
+diff --git b/src/det_math.rs b/src/det_math.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5dabb1f55c260784fb97f76a070df6dfeebc984
+--- /dev/null
++++ b/src/det_math.rs
+@@ -0,0 +1,187 @@
++// fushi-layout 补丁（见本 crate 的 PATCHES.md）：本文件随所在 crate 的许可证发布。
++//
++//! 确定性浮点函数：超越函数、整数次幂与乘加一律走纯 Rust 的 `libm` crate，不调用平台 C 库
++//! （glibc / MSVC CRT / Apple libm / bionic 的末位结果可能不同），保证同一输入在各平台上逐位相同。
++//! 原来的 `x.sin()` 写作 `x.det_sin()`，其余同理。
++
++#![allow(dead_code)]
++
++/// 与标准库同名方法语义相同，只是实现固定为 `libm`。
++pub(crate) trait DetMath: Sized + Copy {
++    fn det_sin(self) -> Self;
++    fn det_cos(self) -> Self;
++    fn det_tan(self) -> Self;
++    fn det_asin(self) -> Self;
++    fn det_acos(self) -> Self;
++    fn det_atan(self) -> Self;
++    fn det_atan2(self, other: Self) -> Self;
++    fn det_sin_cos(self) -> (Self, Self);
++    fn det_sinh(self) -> Self;
++    fn det_cosh(self) -> Self;
++    fn det_tanh(self) -> Self;
++    fn det_asinh(self) -> Self;
++    fn det_acosh(self) -> Self;
++    fn det_atanh(self) -> Self;
++    fn det_exp(self) -> Self;
++    fn det_exp2(self) -> Self;
++    fn det_exp_m1(self) -> Self;
++    fn det_ln(self) -> Self;
++    fn det_ln_1p(self) -> Self;
++    fn det_log(self, base: Self) -> Self;
++    fn det_log2(self) -> Self;
++    fn det_log10(self) -> Self;
++    fn det_powf(self, n: Self) -> Self;
++    fn det_powi(self, n: i32) -> Self;
++    fn det_cbrt(self) -> Self;
++    fn det_hypot(self, other: Self) -> Self;
++    fn det_mul_add(self, a: Self, b: Self) -> Self;
++}
++
++macro_rules! impl_det_math {
++    ($t:ty, $sin:ident, $cos:ident, $tan:ident, $asin:ident, $acos:ident, $atan:ident, $atan2:ident,
++     $sinh:ident, $cosh:ident, $tanh:ident, $asinh:ident, $acosh:ident, $atanh:ident, $exp:ident,
++     $exp2:ident, $expm1:ident, $log:ident, $log1p:ident, $log2:ident, $log10:ident, $pow:ident,
++     $cbrt:ident, $hypot:ident, $fma:ident) => {
++        impl DetMath for $t {
++            #[inline]
++            fn det_sin(self) -> Self {
++                libm::$sin(self)
++            }
++            #[inline]
++            fn det_cos(self) -> Self {
++                libm::$cos(self)
++            }
++            #[inline]
++            fn det_tan(self) -> Self {
++                libm::$tan(self)
++            }
++            #[inline]
++            fn det_asin(self) -> Self {
++                libm::$asin(self)
++            }
++            #[inline]
++            fn det_acos(self) -> Self {
++                libm::$acos(self)
++            }
++            #[inline]
++            fn det_atan(self) -> Self {
++                libm::$atan(self)
++            }
++            #[inline]
++            fn det_atan2(self, other: Self) -> Self {
++                libm::$atan2(self, other)
++            }
++            #[inline]
++            fn det_sin_cos(self) -> (Self, Self) {
++                (libm::$sin(self), libm::$cos(self))
++            }
++            #[inline]
++            fn det_sinh(self) -> Self {
++                libm::$sinh(self)
++            }
++            #[inline]
++            fn det_cosh(self) -> Self {
++                libm::$cosh(self)
++            }
++            #[inline]
++            fn det_tanh(self) -> Self {
++                libm::$tanh(self)
++            }
++            #[inline]
++            fn det_asinh(self) -> Self {
++                libm::$asinh(self)
++            }
++            #[inline]
++            fn det_acosh(self) -> Self {
++                libm::$acosh(self)
++            }
++            #[inline]
++            fn det_atanh(self) -> Self {
++                libm::$atanh(self)
++            }
++            #[inline]
++            fn det_exp(self) -> Self {
++                libm::$exp(self)
++            }
++            #[inline]
++            fn det_exp2(self) -> Self {
++                libm::$exp2(self)
++            }
++            #[inline]
++            fn det_exp_m1(self) -> Self {
++                libm::$expm1(self)
++            }
++            #[inline]
++            fn det_ln(self) -> Self {
++                libm::$log(self)
++            }
++            #[inline]
++            fn det_ln_1p(self) -> Self {
++                libm::$log1p(self)
++            }
++            #[inline]
++            fn det_log(self, base: Self) -> Self {
++                // 与标准库 `log` 相同：ln(self) / ln(base)。
++                libm::$log(self) / libm::$log(base)
++            }
++            #[inline]
++            fn det_log2(self) -> Self {
++                libm::$log2(self)
++            }
++            #[inline]
++            fn det_log10(self) -> Self {
++                libm::$log10(self)
++            }
++            #[inline]
++            fn det_powf(self, n: Self) -> Self {
++                libm::$pow(self, n)
++            }
++            #[inline]
++            fn det_powi(self, n: i32) -> Self {
++                // 与 compiler-rt `__powidf2` / `__powisf2` 相同的二进制幂算法：只用乘法与一次倒数，
++                // 每一步都是正确舍入的四则运算。
++                let recip = n < 0;
++                let mut n = n;
++                let mut base = self;
++                let mut r: Self = 1.0;
++                loop {
++                    if n & 1 != 0 {
++                        r *= base;
++                    }
++                    n /= 2;
++                    if n == 0 {
++                        break;
++                    }
++                    base *= base;
++                }
++                if recip {
++                    1.0 / r
++                } else {
++                    r
++                }
++            }
++            #[inline]
++            fn det_cbrt(self) -> Self {
++                libm::$cbrt(self)
++            }
++            #[inline]
++            fn det_hypot(self, other: Self) -> Self {
++                libm::$hypot(self, other)
++            }
++            #[inline]
++            fn det_mul_add(self, a: Self, b: Self) -> Self {
++                // 没有 FMA 指令的目标上，标准库的 `mul_add` 会调用平台 C 库的 `fma`。
++                libm::$fma(self, a, b)
++            }
++        }
++    };
++}
++
++impl_det_math!(
++    f64, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, exp, exp2,
++    expm1, log, log1p, log2, log10, pow, cbrt, hypot, fma
++);
++impl_det_math!(
++    f32, sinf, cosf, tanf, asinf, acosf, atanf, atan2f, sinhf, coshf, tanhf, asinhf, acoshf,
++    atanhf, expf, exp2f, expm1f, logf, log1pf, log2f, log10f, powf, cbrtf, hypotf, fmaf
++);
+diff --git a/src/ellipse.rs b/src/ellipse.rs
+index 8fc86c201471f84105037b85aae6797c3f8ad92b..ad08068dc6939f806c9076d8a03dc60b52d88589 100644
+--- a/src/ellipse.rs
++++ b/src/ellipse.rs
+@@ -3,6 +3,7 @@
+ 
+ //! Implementation of ellipse shape.
+ 
++use crate::det_math::DetMath;
+ use core::f64::consts::PI;
+ use core::{
+     iter,
+@@ -321,7 +322,7 @@ impl Shape for Ellipse {
+ #[inline]
+ fn kummer_elliptic_perimeter(radii: Vec2) -> f64 {
+     let Vec2 { x, y } = radii;
+-    let h = ((x - y) / (x + y)).powi(2);
++    let h = ((x - y) / (x + y)).det_powi(2);
+     let h2 = h * h;
+     let h3 = h2 * h;
+     let h4 = h3 * h;
+@@ -357,12 +358,12 @@ fn kummer_elliptic_perimeter(radii: Vec2) -> f64 {
+ #[inline]
+ fn kummer_elliptic_perimeter_range(radii: Vec2) -> f64 {
+     let Vec2 { x, y } = radii;
+-    let h = ((x - y) / (x + y)).powi(2);
++    let h = ((x - y) / (x + y)).det_powi(2);
+ 
+     const BINOM_SQUARED_REMAINDER: f64 = 0.00101416479131503;
+     // = 4. / PI - (1. + 1. / 4. + 1. / 64. + 1. / 256. + 25. / 16384. + 49. / 65536. + 441. / 1048576.)
+ 
+-    PI * BINOM_SQUARED_REMAINDER * h.powi(7) * (x + y)
++    PI * BINOM_SQUARED_REMAINDER * h.det_powi(7) * (x + y)
+ }
+ 
+ /// Calculates circumference C of an ellipse with radii (x, y) using the arithmetic-geometric mean,
+@@ -380,11 +381,11 @@ fn agm_elliptic_perimeter(accuracy: f64, radii: Vec2) -> f64 {
+     let mut sum = 1.;
+     let mut a = 1.;
+     let mut g = y / x;
+-    let mut c = (1. - g.powi(2)).sqrt();
++    let mut c = (1. - g.det_powi(2)).sqrt();
+     let mut mul = 0.5;
+ 
+     loop {
+-        let c2 = c.powi(2);
++        let c2 = c.det_powi(2);
+         // term = 2^(n-1) c_n^2
+         let term = mul * c2;
+         sum -= term;
+diff --git a/src/fit.rs b/src/fit.rs
+index 9c09918f4935d0666686ed8f4256b06ad5896125..d96358afe59527097ea09aacce0c2a447d46e8a1 100644
+--- a/src/fit.rs
++++ b/src/fit.rs
+@@ -4,6 +4,7 @@
+ //! An implementation of cubic Bézier curve fitting based on a quartic
+ //! solver making signed area and moment match the source curve.
+ 
++use crate::det_math::DetMath;
+ use core::ops::Range;
+ 
+ use alloc::vec::Vec;
+@@ -429,7 +430,7 @@ pub fn fit_to_cubic(
+ 
+     let chord2_inv = chord2.recip();
+     let unit_area = area * chord2_inv;
+-    let mx = moment * chord2_inv.powi(2);
++    let mx = moment * chord2_inv.det_powi(2);
+     // `unit_area` is signed area scaled to unit chord; `mx` is scaled x moment
+ 
+     let chord = chord2.sqrt();
+@@ -443,7 +444,7 @@ pub fn fit_to_cubic(
+             fn scale_f(d: f64) -> f64 {
+                 1.0 + (d - D_PENALTY_ELBOW).max(0.0) * D_PENALTY_SLOPE
+             }
+-            let scale = scale_f(d0).max(scale_f(d1)).powi(2);
++            let scale = scale_f(d0).max(scale_f(d1)).det_powi(2);
+             let err2 = err2 * scale;
+             if err2 < acc2 && best_err2.map(|best| err2 < best).unwrap_or(true) {
+                 best_c = Some(c);
+@@ -461,8 +462,8 @@ pub fn fit_to_cubic(
+ fn cubic_fit(th0: f64, th1: f64, area: f64, mx: f64) -> ArrayVec<(CubicBez, f64, f64), 4> {
+     // Note: maybe we want to take unit vectors instead of angle? Shouldn't
+     // matter much either way though.
+-    let (s0, c0) = th0.sin_cos();
+-    let (s1, c1) = th1.sin_cos();
++    let (s0, c0) = th0.det_sin_cos();
++    let (s1, c1) = th1.det_sin_cos();
+     let a4 = -9.
+         * c0
+         * (((2. * s1 * c1 * c0 + s0 * (2. * c1 * c1 - 1.)) * c0 - 2. * s1 * c1) * c0
+diff --git a/src/lib.rs b/src/lib.rs
+index ac3b78df01186b224559a8f176944b7a953cb8be..7eb0548a60b94f3afb61f01336f908d8484f58cc 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -114,6 +114,8 @@ use libm as _;
+ 
+ extern crate alloc;
+ 
++// fushi-layout 补丁：确定性浮点函数（PATCHES.md）。
++mod det_math;
+ mod affine;
+ mod arc;
+ mod bezpath;
+diff --git a/src/mindist.rs b/src/mindist.rs
+index 3e667cd1c301d921fb16f53f8db1986856d98234..2390d9a13bcf7dcfaf93eb9243e355aefb7d05b9 100644
+--- a/src/mindist.rs
++++ b/src/mindist.rs
+@@ -7,6 +7,7 @@
+ //! two Bézier curves", Chen et al., *Journal of Computational and Applied
+ //! Mathematics* 229(2009), 294-301
+ 
++use crate::det_math::DetMath;
+ use crate::Vec2;
+ use core::cmp::Ordering;
+ 
+@@ -212,7 +213,7 @@ fn D_rk(r: usize, k: usize, bez1: &[Vec2], bez2: &[Vec2]) -> f64 {
+ 
+ // Bezier basis function
+ fn basis_function(n: usize, i: usize, u: f64) -> f64 {
+-    choose(n, i) as f64 * (1.0 - u).powi((n - i) as i32) * u.powi(i as i32)
++    choose(n, i) as f64 * (1.0 - u).det_powi((n - i) as i32) * u.det_powi(i as i32)
+ }
+ 
+ // Binomial co-efficient, but returning zeros for values outside of domain
+diff --git a/src/moments.rs b/src/moments.rs
+index c54fe71a7b1ad4ed6b4de42c631f39104f0557ae..3ab25eec40e3dd676cc6c19cbbef38557bafe2d0 100644
+--- a/src/moments.rs
++++ b/src/moments.rs
+@@ -1,6 +1,7 @@
+ // Copyright 2025 the Kurbo Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
++use crate::det_math::DetMath;
+ use crate::{PathEl, Point};
+ 
+ #[cfg(not(feature = "std"))]
+@@ -51,22 +52,22 @@ impl Moments {
+         let (x1, y1) = (p1.x, p1.y);
+         let r0 = x1 * y0;
+         let r1 = x1 * y1;
+-        let r2 = x1.powi(2);
++        let r2 = x1.det_powi(2);
+         let r3 = r2 * y1;
+         let r4 = y0 - y1;
+         let r5 = r4 * x0;
+-        let r6 = x0.powi(2);
++        let r6 = x0.det_powi(2);
+         let r7 = 2.0 * y0;
+-        let r8 = y0.powi(2);
+-        let r9 = y1.powi(2);
+-        let r10 = x1.powi(3);
+-        let r11 = y0.powi(3);
+-        let r12 = y1.powi(3);
++        let r8 = y0.det_powi(2);
++        let r9 = y1.det_powi(2);
++        let r10 = x1.det_powi(3);
++        let r11 = y0.det_powi(3);
++        let r12 = y1.det_powi(3);
+         self.moment_x += -r2 * y0 / 6.0 - r3 / 3.0 - r5 * x1 / 6.0 + r6 * (r7 + y1) / 6.0;
+         self.moment_y +=
+             -r0 * y1 / 6.0 - r8 * x1 / 6.0 - r9 * x1 / 6.0 + x0 * (r8 + r9 + y0 * y1) / 6.0;
+         self.moment_xx += -r10 * y0 / 12.0 - r10 * y1 / 4.0 - r2 * r5 / 12.0 - r4 * r6 * x1 / 12.0
+-            + x0.powi(3) * (3.0 * y0 + y1) / 12.0;
++            + x0.det_powi(3) * (3.0 * y0 + y1) / 12.0;
+         self.moment_xy += -r2 * r8 / 24.0 - r2 * r9 / 8.0 - r3 * r7 / 24.0
+             + r6 * (r7 * y1 + 3.0 * r8 + r9) / 24.0
+             - x0 * x1 * (r8 - r9) / 12.0;
+@@ -87,29 +88,29 @@ impl Moments {
+         let r3 = 3.0 * r2;
+         let r4 = 2.0 * x1;
+         let r5 = 3.0 * y0;
+-        let r6 = x1.powi(2);
+-        let r7 = x2.powi(2);
++        let r6 = x1.det_powi(2);
++        let r7 = x2.det_powi(2);
+         let r8 = 4.0 * y1;
+         let r9 = 10.0 * y2;
+         let r10 = 2.0 * y2;
+         let r11 = r4 * x2;
+-        let r12 = x0.powi(2);
++        let r12 = x0.det_powi(2);
+         let r13 = 10.0 * y0;
+         let r14 = r4 * y2;
+         let r15 = x2 * y0;
+         let r16 = 4.0 * x1;
+         let r17 = r0 * x1 + r2;
+         let r18 = r2 * r8;
+-        let r19 = y1.powi(2);
++        let r19 = y1.det_powi(2);
+         let r20 = 2.0 * r19;
+-        let r21 = y2.powi(2);
++        let r21 = y2.det_powi(2);
+         let r22 = r21 * x2;
+         let r23 = 5.0 * r22;
+-        let r24 = y0.powi(2);
++        let r24 = y0.det_powi(2);
+         let r25 = y0 * y2;
+         let r26 = 5.0 * r24;
+-        let r27 = x1.powi(3);
+-        let r28 = x2.powi(3);
++        let r27 = x1.det_powi(3);
++        let r28 = x2.det_powi(3);
+         let r29 = 30.0 * y1;
+         let r30 = 6.0 * y1;
+         let r31 = 10.0 * r7 * x1;
+@@ -130,9 +131,9 @@ impl Moments {
+         let r46 = 12.0 * y2;
+         let r47 = 6.0 * x1;
+         let r48 = 8.0 * r19 * x1 + r23;
+-        let r49 = 8.0 * y1.powi(3);
+-        let r50 = y2.powi(3);
+-        let r51 = y0.powi(3);
++        let r49 = 8.0 * y1.det_powi(3);
++        let r50 = y2.det_powi(3);
++        let r51 = y0.det_powi(3);
+         let r52 = 10.0 * y1;
+         let r53 = 12.0 * y1;
+         self.moment_x += -r11 * (-r10 + y1) / 30.0 + r12 * (r13 + r8 + y2) / 30.0 + r6 * y2 / 15.0
+@@ -150,7 +151,7 @@ impl Moments {
+             - r28 * y2 / 4.0
+             - r31 * (r0 - 3.0 * y2) / 420.0
+             - r6 * x2 * (r0 - r32) / 105.0
+-            + x0.powi(3) * (r30 + 21.0 * y0 + y2) / 84.0
++            + x0.det_powi(3) * (r30 + 21.0 * y0 + y2) / 84.0
+             - x0 * (r0 * r7 + r15 * r37 - r2 * r37 - r33 * y2 + r38 * y0 - r39 - r40 + r5 * r7)
+                 / 420.0
+             - y0 * (8.0 * r27 + 5.0 * r28 + r31 + r33 * x2) / 420.0;
+@@ -208,18 +209,18 @@ impl Moments {
+         let r6 = 3.0 * x2;
+         let r7 = 6.0 * y1;
+         let r8 = 3.0 * y2;
+-        let r9 = x2.powi(2);
++        let r9 = x2.det_powi(2);
+         let r10 = 45.0 * r9;
+         let r11 = r10 * y3;
+-        let r12 = x3.powi(2);
++        let r12 = x3.det_powi(2);
+         let r13 = r12 * y2;
+         let r14 = r12 * y3;
+         let r15 = 7.0 * y3;
+         let r16 = 15.0 * x3;
+         let r17 = r16 * x2;
+-        let r18 = x1.powi(2);
++        let r18 = x1.det_powi(2);
+         let r19 = 9.0 * r18;
+-        let r20 = x0.powi(2);
++        let r20 = x0.det_powi(2);
+         let r21 = 21.0 * y1;
+         let r22 = 9.0 * r9;
+         let r23 = r7 * x3;
+@@ -247,14 +248,14 @@ impl Moments {
+         let r45 = r41 + r43 + r44 * x1;
+         let r46 = y2 * y3;
+         let r47 = r46 * x3;
+-        let r48 = y2.powi(2);
++        let r48 = y2.det_powi(2);
+         let r49 = 45.0 * r48;
+         let r50 = r49 * x3;
+-        let r51 = y3.powi(2);
++        let r51 = y3.det_powi(2);
+         let r52 = r51 * x3;
+-        let r53 = y1.powi(2);
++        let r53 = y1.det_powi(2);
+         let r54 = 9.0 * r53;
+-        let r55 = y0.powi(2);
++        let r55 = y0.det_powi(2);
+         let r56 = 21.0 * x1;
+         let r57 = 6.0 * x2;
+         let r58 = r16 * y2;
+@@ -266,11 +267,11 @@ impl Moments {
+         let r64 = y1 * y3;
+         let r65 = 45.0 * r53;
+         let r66 = 5.0 * r51;
+-        let r67 = x2.powi(3);
+-        let r68 = x3.powi(3);
++        let r67 = x2.det_powi(3);
++        let r68 = x3.det_powi(3);
+         let r69 = 630.0 * y2;
+         let r70 = 126.0 * x3;
+-        let r71 = x1.powi(3);
++        let r71 = x1.det_powi(3);
+         let r72 = 126.0 * x2;
+         let r73 = 63.0 * r9;
+         let r74 = r73 * x3;
+@@ -324,10 +325,10 @@ impl Moments {
+         let r122 = r64 * x1;
+         let r123 = r81 * y3;
+         let r124 = 30.0 * r27 * y1 + r49 * x2 + 14.0 * r52 + 126.0 * r53 * x1;
+-        let r125 = y2.powi(3);
+-        let r126 = y3.powi(3);
+-        let r127 = y1.powi(3);
+-        let r128 = y0.powi(3);
++        let r125 = y2.det_powi(3);
++        let r126 = y3.det_powi(3);
++        let r127 = y1.det_powi(3);
++        let r128 = y0.det_powi(3);
+         let r129 = r51 * y2;
+         let r130 = r112 * y3 + r21 * r51;
+         let r131 = 189.0 * r53;
+@@ -383,7 +384,7 @@ impl Moments {
+             - r68 * y3 / 4.0
+             - r70 * r9 * (-r62 + y2) / 9240.0
+             + 3.0 * r71 * (r24 + r40) / 3080.0
+-            + x0.powi(3) * (r24 + r44 + 165.0 * y0 + y3) / 660.0
++            + x0.det_powi(3) * (r24 + r44 + 165.0 * y0 + y3) / 660.0
+             + x0 * (r100 * r27 + 162.0 * r101 + r102 + r11 + 63.0 * r18 * y3 + r27 * r91
+                 - r33 * y0
+                 - r37 * x3
+diff --git a/src/param_curve.rs b/src/param_curve.rs
+index 9f5ad99b337c83f678f418e4840586551bd58a65..5dd61acd24134738a7bcdc6d004eb9d54c53d228 100644
+--- a/src/param_curve.rs
++++ b/src/param_curve.rs
+@@ -3,6 +3,7 @@
+ 
+ //! A trait for curves parameterized by a scalar.
+ 
++use crate::det_math::DetMath;
+ use core::ops::Range;
+ 
+ use arrayvec::ArrayVec;
+@@ -106,7 +107,7 @@ pub trait ParamCurveArclen: ParamCurve {
+         let mut t_last = 0.0;
+         let mut arclen_last = 0.0;
+         let epsilon = accuracy / total_arclen;
+-        let n = 1.0 - epsilon.log2().ceil().min(0.0);
++        let n = 1.0 - epsilon.det_log2().ceil().min(0.0);
+         let inner_accuracy = accuracy / n;
+         let f = |t: f64| {
+             let (range, dir) = if t > t_last {
+@@ -177,7 +178,7 @@ where
+         let d2 = deriv2.eval(t).to_vec2();
+         // TODO: What's the convention for sign? I think it should match signed
+         // area - a positive area curve should have positive curvature.
+-        d2.cross(d) * d.hypot2().powf(-1.5)
++        d2.cross(d) * d.hypot2().det_powf(-1.5)
+     }
+ }
+ 
+diff --git a/src/quadbez.rs b/src/quadbez.rs
+index 11b047c08331a2e561e061b5bf8373c1a4075409..caff15ca9f8f67f55cf13894b2599a9836bb6bcd 100644
+--- a/src/quadbez.rs
++++ b/src/quadbez.rs
+@@ -3,6 +3,7 @@
+ 
+ //! Quadratic Bézier segments.
+ 
++use crate::det_math::DetMath;
+ use core::ops::{Mul, Range};
+ 
+ use arrayvec::ArrayVec;
+@@ -172,7 +173,7 @@ pub(crate) struct FlattenParams {
+ /// This is used for flattening curves.
+ fn approx_parabola_integral(x: f64) -> f64 {
+     const D: f64 = 0.67;
+-    x / (1.0 - D + (D.powi(4) + 0.25 * x * x).sqrt().sqrt())
++    x / (1.0 - D + (D.det_powi(4) + 0.25 * x * x).sqrt().sqrt())
+ }
+ 
+ /// An approximation to the inverse parabola integral.
+@@ -266,8 +267,8 @@ impl ParamCurveArclen for QuadBez {
+         let b = 2.0 * d2.dot(d1);
+ 
+         let sabc = (a + b + c).sqrt();
+-        let a2 = a.powf(-0.5);
+-        let a32 = a2.powi(3);
++        let a2 = a.det_powf(-0.5);
++        let a32 = a2.det_powi(3);
+         let c2 = 2.0 * c.sqrt();
+         let ba_c2 = b * a2 + c2;
+ 
+@@ -280,7 +281,7 @@ impl ParamCurveArclen for QuadBez {
+             v0 + 0.25
+                 * a32
+                 * (4.0 * c * a - b * b)
+-                * (((2.0 * a + b) * a2 + 2.0 * sabc) / ba_c2).ln()
++                * (((2.0 * a + b) * a2 + 2.0 * sabc) / ba_c2).det_ln()
+         }
+     }
+ }
+@@ -417,9 +418,9 @@ mod tests {
+     #[test]
+     fn quadbez_arclen() {
+         let q = QuadBez::new((0.0, 0.0), (0.0, 0.5), (1.0, 1.0));
+-        let true_arclen = 0.5 * 5.0f64.sqrt() + 0.25 * (2.0 + 5.0f64.sqrt()).ln();
++        let true_arclen = 0.5 * 5.0f64.sqrt() + 0.25 * (2.0 + 5.0f64.sqrt()).det_ln();
+         for i in 0..12 {
+-            let accuracy = 0.1f64.powi(i);
++            let accuracy = 0.1f64.det_powi(i);
+             let est = q.arclen(accuracy);
+             let error = est - true_arclen;
+             assert!(error.abs() < accuracy, "{est} != {true_arclen}");
+diff --git a/src/simplify.rs b/src/simplify.rs
+index 9de24b43e27d187d6b2792d18400c69c2c1e246b..08e9a8e19bb33cbcca44bf9fe3e5cc31a96d4fde 100644
+--- a/src/simplify.rs
++++ b/src/simplify.rs
+@@ -30,6 +30,7 @@
+ //! [`fit_to_bezpath`]: crate::fit_to_bezpath
+ //! [`fit_to_bezpath_opt`]: crate::fit_to_bezpath_opt
+ 
++use crate::det_math::DetMath;
+ use alloc::vec::Vec;
+ 
+ use core::ops::Range;
+@@ -107,15 +108,15 @@ pub fn moment_integrals(c: CubicBez) -> (f64, f64, f64) {
+     let r12 = 45. * x3;
+     let r13 = x2 * y1;
+     let r14 = 45. * r3;
+-    let r15 = x1.powi(2);
++    let r15 = x1.det_powi(2);
+     let r16 = 18. * y3;
+-    let r17 = x2.powi(2);
++    let r17 = x2.det_powi(2);
+     let r18 = 45. * y3;
+-    let r19 = x3.powi(2);
++    let r19 = x3.det_powi(2);
+     let r20 = 30. * y1;
+-    let r21 = y2.powi(2);
+-    let r22 = y3.powi(2);
+-    let r23 = y1.powi(2);
++    let r21 = y2.det_powi(2);
++    let r22 = y3.det_powi(2);
++    let r23 = y1.det_powi(2);
+     let a = -r0 * y2 - r0 * y3 + r1 * x2 + r1 * x3 - 6. * r2 + 6. * r3 + 10. * r4;
+ 
+     // Scale and add chord
+diff --git a/src/stroke.rs b/src/stroke.rs
+index cbdb94255a9eb2cb31bae99149b0af6b1ed40569..f8e8889da31f713c2f37c88051a3db8d1a86bba4 100644
+--- a/src/stroke.rs
++++ b/src/stroke.rs
+@@ -1,6 +1,7 @@
+ // Copyright 2023 the Kurbo Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
++use crate::det_math::DetMath;
+ use core::{borrow::Borrow, f64::consts::PI};
+ 
+ use alloc::vec::Vec;
+@@ -377,7 +378,7 @@ impl StrokeCtx {
+             let cd = tan0;
+             let cross = ab.cross(cd);
+             let dot = ab.dot(cd);
+-            let hypot = cross.hypot(dot);
++            let hypot = cross.det_hypot(dot);
+             // possible TODO: a minor speedup could be squaring both sides
+             if dot <= 0.0 || cross.abs() >= hypot * self.join_thresh {
+                 match style.join {
+@@ -386,7 +387,7 @@ impl StrokeCtx {
+                         self.backward_path.line_to(p0 + norm);
+                     }
+                     Join::Miter => {
+-                        if 2.0 * hypot < (hypot + dot) * style.miter_limit.powi(2) {
++                        if 2.0 * hypot < (hypot + dot) * style.miter_limit.det_powi(2) {
+                             // TODO: maybe better to store last_norm or derive from path?
+                             let last_scale = 0.5 * style.width / ab.hypot();
+                             let last_norm = last_scale * Vec2::new(-ab.y, ab.x);
+@@ -408,7 +409,7 @@ impl StrokeCtx {
+                         self.backward_path.line_to(p0 + norm);
+                     }
+                     Join::Round => {
+-                        let angle = cross.atan2(dot);
++                        let angle = cross.det_atan2(dot);
+                         if angle > 0.0 {
+                             self.backward_path.line_to(p0 + norm);
+                             round_join(&mut self.forward_path, tolerance, p0, norm, angle);
+@@ -463,7 +464,7 @@ impl StrokeCtx {
+             let x01 = d01.cross(chord_ref);
+             let x23 = d23.cross(chord_ref);
+             let x03 = chord.cross(chord_ref);
+-            let thresh = tolerance.powi(2) * chord_ref_hypot2;
++            let thresh = tolerance.det_powi(2) * chord_ref_hypot2;
+             if x01 * x01 < thresh && x23 * x23 < thresh && x03 * x03 < thresh {
+                 // control points are nearly co-linear
+                 let midpoint = c.p0.midpoint(c.p3);
+diff --git a/src/svg.rs b/src/svg.rs
+index 5befd3b7a2a86ce4aacce69cadc96532a60df7e9..94b75379bb3c2b5ff11edaa9993bed5eb56f725a 100644
+--- a/src/svg.rs
++++ b/src/svg.rs
+@@ -3,6 +3,7 @@
+ 
+ //! SVG path representation.
+ 
++use crate::det_math::DetMath;
+ use alloc::vec::Vec;
+ use core::f64::consts::PI;
+ use core::fmt::{self, Display, Formatter};
+@@ -433,7 +434,7 @@ impl Arc {
+         let mut ry = arc.radii.y.abs();
+ 
+         let xr = arc.x_rotation % (2.0 * PI);
+-        let (sin_phi, cos_phi) = xr.sin_cos();
++        let (sin_phi, cos_phi) = xr.det_sin_cos();
+         let hd_x = (arc.from.x - arc.to.x) * 0.5;
+         let hd_y = (arc.from.y - arc.to.y) * 0.5;
+         let hs_x = (arc.from.x + arc.to.x) * 0.5;
+diff --git a/src/vec2.rs b/src/vec2.rs
+index 984672c3b4da67d5fec1535e9d10b0fa47d0a3c5..8f8233f61960014504c9a54b6e2480b9b93a9b36 100644
+--- a/src/vec2.rs
++++ b/src/vec2.rs
+@@ -3,6 +3,7 @@
+ 
+ //! A simple 2D vector.
+ 
++use crate::det_math::DetMath;
+ use core::fmt;
+ use core::iter::Sum;
+ use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+@@ -132,7 +133,7 @@ impl Vec2 {
+     /// The angle is expressed in radians.
+     #[inline]
+     pub fn atan2(self) -> f64 {
+-        self.y.atan2(self.x)
++        self.y.det_atan2(self.x)
+     }
+ 
+     /// Find the angle in radians between this vector and the vector `Vec2 { x: 1.0, y: 0.0 }`
+@@ -158,7 +159,7 @@ impl Vec2 {
+     /// [`Affine::rotate`]: crate::Affine::rotate
+     #[inline]
+     pub fn from_angle(th: f64) -> Vec2 {
+-        let (th_sin, th_cos) = th.sin_cos();
++        let (th_sin, th_cos) = th.det_sin_cos();
+         Vec2 {
+             x: th_cos,
+             y: th_sin,

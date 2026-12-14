@@ -210,9 +210,45 @@ impl PairRunner {
                 ("variant", variant),
             ],
         );
-        let output =
-            run_shell(&line).map_err(|e| ToolError::new("被测端命令启动失败", e.to_string()))?;
+        let mut command = shell_command(&line)
+            .map_err(|e| ToolError::new("被测端命令启动失败", e.to_string()))?;
+        if std::env::var_os(GLYPH_METRICS_ENV).is_none() {
+            match &self.reference {
+                // 参考答案由本机 Chrome（extract.mjs）在本轮生成，参考端平台就是本机。
+                Reference::Extract { .. } => {
+                    command.env(GLYPH_METRICS_ENV, local_reference_glyph_metrics());
+                }
+                // 自定义参考命令可能在别处生成参考答案，不按本机平台猜。
+                Reference::Command(_) => {
+                    return Err(ToolError::new(
+                        "参考端是 --ref-cmd 自定义命令，无法推断被测端的字形度量后端",
+                        "请设置环境变量 FL_GLYPH_METRICS=directwrite|freetype（Linux / Android 参考为 freetype，Windows 参考为 directwrite）",
+                    ));
+                }
+            }
+        }
+        let output = command
+            .output()
+            .map_err(|e| ToolError::new("被测端命令启动失败", e.to_string()))?;
         side_from_exit(&output, &out, "被测端")
+    }
+}
+
+/// fl-engine 读取的字形度量后端环境变量（见 `fl_engine::glyph_metrics`）。
+const GLYPH_METRICS_ENV: &str = "FL_GLYPH_METRICS";
+
+/// 本机 Chrome 生成的参考答案对应的字形度量后端。
+///
+/// 引擎默认后端与编译平台无关（固定为 FreeType）；而成对提取的参考端默认是本机的 `extract.mjs`，
+/// 它的字体后端随本机平台变化：Windows 为 DirectWrite，Linux / Android 为 FreeType，macOS 的 CoreText
+/// 未建模、沿用 DirectWrite 近似。只在参考端是本机 `extract.mjs` 时使用；调用方已设置 `FL_GLYPH_METRICS`
+/// 时不覆盖，`--ref-cmd` 自定义参考且未设置时报错（见 [`PairRunner::run_engine`]）。这里按平台分支选的是
+/// 「参考端」的后端，引擎自身的排版不随平台变化。
+pub fn local_reference_glyph_metrics() -> &'static str {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        "freetype"
+    } else {
+        "directwrite"
     }
 }
 
@@ -260,23 +296,29 @@ pub fn fill_template(template: &str, vars: &[(&str, &str)]) -> String {
 }
 
 /// 用平台 shell 执行一行命令，捕获输出（不直接打到终端，避免泄漏用例路径）。
-#[cfg(windows)]
 pub fn run_shell(command_line: &str) -> std::io::Result<Output> {
+    shell_command(command_line)?.output()
+}
+
+/// 用平台 shell 执行一行命令的 [`Command`]，调用方可再追加环境变量。
+#[cfg(windows)]
+fn shell_command(command_line: &str) -> std::io::Result<Command> {
     use std::os::windows::process::CommandExt;
-    Command::new(tool_path::shell().map_err(std::io::Error::other)?)
+    let mut command = Command::new(tool_path::shell().map_err(std::io::Error::other)?);
+    command
         .arg("/D")
         .arg("/S")
         .arg("/C")
-        .raw_arg(format!("\"{command_line}\""))
-        .output()
+        .raw_arg(format!("\"{command_line}\""));
+    Ok(command)
 }
 
-/// 用平台 shell 执行一行命令，捕获输出（不直接打到终端，避免泄漏用例路径）。
+/// 用平台 shell 执行一行命令的 [`Command`]，调用方可再追加环境变量。
 #[cfg(not(windows))]
-pub fn run_shell(command_line: &str) -> std::io::Result<Output> {
-    Command::new(tool_path::shell().map_err(std::io::Error::other)?)
-        .args(["-c", command_line])
-        .output()
+fn shell_command(command_line: &str) -> std::io::Result<Command> {
+    let mut command = Command::new(tool_path::shell().map_err(std::io::Error::other)?);
+    command.args(["-c", command_line]);
+    Ok(command)
 }
 
 /// 子进程的 stdout + stderr，用于工具错误的诊断细节。
