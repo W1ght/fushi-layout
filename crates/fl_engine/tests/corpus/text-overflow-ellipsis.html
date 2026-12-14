@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>text-overflow：省略号、自定义字符串、RTL、原子行内盒、首字符保留、未裁剪时不截断</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.t { width: 150px; white-space: nowrap; overflow: hidden; border: 1px solid #999; margin-bottom: 4px; }
+.e { text-overflow: ellipsis; }
+</style>
+</head>
+<body>
+<div class="t e">definition text that does not fit</div>
+<div class="t e"><u>underlined words that keep going</u></div>
+<div class="t" style="text-overflow:'~!'">custom marker string here</div>
+<div class="t e" dir="rtl">right to left overflowing words</div>
+<div class="t e">icon <span style="display:inline-block;width:30px;height:10px;background:#c33"></span> and more words after it</div>
+<div class="t e" style="width:8px">Wide</div>
+<div class="t e" style="padding:0 10px">padded box with long words</div>
+<div class="t e" style="overflow:visible">visible overflow is not truncated</div>
+<div class="t e" style="text-indent:20px">indented line also truncates</div>
+<div class="e" style="width:150px;overflow:hidden">wrapping lines only truncate when one word is longer: Pneumonoultramicroscopic</div>
+</body>
+</html>

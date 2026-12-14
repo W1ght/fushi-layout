@@ -20,8 +20,11 @@ mod column_layout;
 mod transform_paint;
 use transform_paint::BoxScale;
 
+#[path = "overflow_layout.rs"]
+mod overflow_layout;
 #[path = "position_layout.rs"]
 mod position_layout;
+pub use overflow_layout::ScrollbarTheme;
 
 use crate::export;
 pub use crate::export::LayoutOutput;
@@ -78,6 +81,8 @@ pub struct LayoutConfig {
     pub viewport_width: f64,
     pub viewport_height: f64,
     pub device_pixel_ratio: f64,
+    /// 滚动条主题。参考端为经典主题加 `--hide-scrollbars`（默认值）。
+    pub scrollbar_theme: ScrollbarTheme,
 }
 
 /// 逻辑行内格式化流里的单个项的载体。
@@ -270,6 +275,8 @@ struct LayoutContext<'a> {
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     display_items: PaintRuns,
     tracks: column_layout::Tracks,
+    /// 溢出、截断与包含的排版状态（见 `overflow_layout`）。
+    overflow: overflow_layout::OverflowState,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -521,6 +528,10 @@ pub(crate) fn layout_scene(
         display_items: PaintRuns::default(),
         tracks: column_layout::Tracks {
             enabled: styles.values().any(|s| s.columns.sequential()),
+            ..Default::default()
+        },
+        overflow: overflow_layout::OverflowState {
+            theme: cfg.scrollbar_theme,
             ..Default::default()
         },
     };
@@ -1194,7 +1205,8 @@ impl<'a> LayoutContext<'a> {
         result
     }
 
-    fn layout_block_box(
+    /// 块盒的流式排版本体；入口为 `overflow_layout` 中的 `layout_block_box`。
+    fn layout_block_box_flow(
         &mut self,
         id: NodeId,
         avail_x: f64,
@@ -1296,6 +1308,9 @@ impl<'a> LayoutContext<'a> {
         let (content_width, eff_ml, eff_mr) =
             self.resolve_block_width_and_margins(id, &style, containing_width);
         let border_width = content_width + bl + br + pl + pr;
+        // 滚动条与 scrollbar-gutter 占用边框与内边距之间的空间，从内容盒中扣除。
+        let scrollbar = self.scrollbar_strut(id, &style);
+        let content_width = (content_width - scrollbar[1] - scrollbar[3]).max(0.);
 
         // RTL 容器下显式宽度的块盒靠右对齐（对齐 Chromium dir="rtl"）。
         let parent_dir = self
@@ -1340,7 +1355,7 @@ impl<'a> LayoutContext<'a> {
             || explicit_height.is_some()
             || has_min_h;
 
-        let content_x = box_x + bl + pl;
+        let content_x = box_x + bl + pl + scrollbar[3];
 
         let saved_container_w = self.container_inline_width;
         if style.container_inline_size {
@@ -1455,7 +1470,13 @@ impl<'a> LayoutContext<'a> {
             }
         }
 
-        let border_height = snap_layout_unit(resolved_content_h + vp);
+        // 自动高度把横向滚动条计入边框盒；显式高度时滚动条占用内容盒。
+        let scrollbar_block = if explicit_height.is_none() {
+            scrollbar[0] + scrollbar[2]
+        } else {
+            0.
+        };
+        let border_height = snap_layout_unit(resolved_content_h + vp + scrollbar_block);
         let rect = Rect {
             x: snap_layout_unit(box_x),
             y: snap_layout_unit(flow.box_y),
@@ -3953,9 +3974,12 @@ impl<'a> LayoutContext<'a> {
                 return Some(level);
             }
         }
+        // CSS Contain 2：layout / paint 包含建立层叠上下文。
         (positioned
             || style.opacity < 1.
             || !style.color_filters.is_empty()
+            || style.contains_layout()
+            || style.contains_paint()
             || (!matches!(style.display, Display::Inline)
                 && (!style.transforms.is_empty() || self.rotated.contains_key(&id))))
         .then_some(0)
@@ -3966,6 +3990,8 @@ impl<'a> LayoutContext<'a> {
         self.dom.document_element() == Some(id)
             || s.overflow_x.clips()
             || s.overflow_y.clips()
+            || s.contains_layout()
+            || s.contains_paint()
             || s.opacity < 1.
             || !s.color_filters.is_empty()
             || matches!(
@@ -3978,7 +4004,7 @@ impl<'a> LayoutContext<'a> {
     }
 
     fn collect_paint_layers(&self, root: NodeId, out: &mut Vec<(i32, NodeId)>) {
-        if self.vector_images.contains_key(&root) {
+        if self.vector_images.contains_key(&root) || self.skips_contents(root) {
             return;
         }
         let closed =
@@ -4024,7 +4050,7 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let style = self.style(id);
-        if style.display == Display::None {
+        if style.display == Display::None || self.overflow.truncated.contains(&id) {
             return;
         }
         if in_flow && self.paint_level(id).is_some() {
@@ -4073,7 +4099,7 @@ impl<'a> LayoutContext<'a> {
                 width: (rect.width - l - r).max(0.),
                 height: (rect.height - t - b).max(0.),
             };
-            let (cx, cy) = (style.overflow_x.clips(), style.overflow_y.clips());
+            let (cx, cy) = self.clip_axes(style);
             #[cfg(all(windows, feature = "windows-skia"))]
             if !style.position.out_of_flow() && !transformed && !scene.isolate_scroll {
                 use crate::style::Overflow::{Auto, Scroll};
@@ -4105,11 +4131,21 @@ impl<'a> LayoutContext<'a> {
                     bounds.y = 0.;
                     bounds.height = self.viewport_height;
                 }
-                let radii = if cx && cy {
+                let mut radii = if cx && cy {
                     crate::style::inset_radii(radii, scaled_widths)
                 } else {
                     [[0.; 2]; 4]
                 };
+                if let Some((margin_bounds, margin_radii)) = self.overflow_clip_margin(
+                    style,
+                    rect,
+                    scaled_widths,
+                    scale.widths(style.padding),
+                    scale.radii(style, rect),
+                ) {
+                    bounds = margin_bounds;
+                    radii = margin_radii;
+                }
                 // 无变换、无圆角的矩形溢出裁剪与背景在同一 CSS 像素边界对齐。
                 // 分数裁剪会令 Skia 切换到掩码合成，连远离裁边的图标也会受影响。
                 if !transformed && radii == [[0.; 2]; 4] {
@@ -4208,7 +4244,7 @@ impl<'a> LayoutContext<'a> {
                     false,
                 );
             }
-        } else if !self.vector_images.contains_key(&id) {
+        } else if !self.vector_images.contains_key(&id) && !self.skips_contents(id) {
             // 内联 SVG 的图形由同一张图片绘制，不能重复作为 HTML 盒绘制。
             for &child in children {
                 if self.prepaint_background(style, child) {
@@ -4528,6 +4564,7 @@ impl<'a> LayoutContext<'a> {
             };
             let max_width = (max_width - indent).max(0.);
             let mut inline_elem_bounds = BTreeMap::new();
+            let line_paint_start = self.display_items.len();
             let edges = if line_items
                 .iter()
                 .any(|it| matches!(it.payload, InlinePayload::RubyColumn { .. }))
@@ -4563,6 +4600,19 @@ impl<'a> LayoutContext<'a> {
                 self.marker_edges
                     .insert(container_id, (delta, geoms[0].baseline - origin_y));
             }
+            // text-overflow 与 -webkit-line-clamp 的截断（只影响绘制，不改行盒几何）。
+            self.finish_line_overflow(overflow_layout::LineOverflow {
+                container_id,
+                style: &container_style,
+                paint_start: line_paint_start,
+                line_left: origin_x,
+                line_width: max_width,
+                geom: geoms[line_idx],
+                edges,
+                line_items,
+                more_lines: !is_last_line,
+                last_child: children.last().copied(),
+            });
             for (elem_id, rect) in inline_elem_bounds {
                 if elem_id != container_id {
                     fragments.entry(elem_id).or_default().push(rect);
@@ -5142,7 +5192,8 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 元素内容区的 (min-content, max-content) 宽度（CSS Sizing 3 §5）。
-    fn intrinsic_widths(&mut self, id: NodeId) -> (f64, f64) {
+    /// 内在宽度本体；入口为 `overflow_layout` 中的 `intrinsic_widths`（尺寸包含、滚动条占位）。
+    fn intrinsic_widths_flow(&mut self, id: NodeId) -> (f64, f64) {
         if self.style(id).table.role == crate::style::TableRole::Table {
             return self.table_intrinsic(id);
         }

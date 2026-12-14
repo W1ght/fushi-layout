@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>绝对定位的 inset 解析：auto 宽度、过约束、auto 外边距（含负剩余空间）、RTL 包含块</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.cb { position: relative; width: 300px; height: 120px; margin-bottom: 10px; border: 1px solid #888; }
+.a { position: absolute; height: 20px; background: #9c9; }
+</style>
+</head>
+<body>
+<div class="cb">
+  <div class="a" style="left:10px; right:20px">stretched</div>
+  <div class="a" style="left:10px; right:20px; width:100px; top:24px">ignores right</div>
+  <div class="a" style="left:10px; right:20px; width:100px; margin:0 auto; top:48px">centered</div>
+  <div class="a" style="left:10px; right:20px; width:400px; margin:0 auto; top:72px">negative free space</div>
+  <div class="a" style="top:10px; bottom:10px; height:150px; margin:auto 0; left:200px; width:40px">v</div>
+</div>
+<div class="cb" dir="rtl">
+  <div class="a" style="left:10px; right:20px; width:100px">ignores left</div>
+  <div class="a" style="left:10px; right:20px; width:400px; margin:0 auto; top:30px">rtl negative</div>
+  <div class="a" style="right:0; width:auto; top:60px">shrink to fit</div>
+</div>
+</body>
+</html>

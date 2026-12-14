@@ -30,6 +30,8 @@ pub(crate) mod grid_style;
 mod media;
 #[path = "nth.rs"]
 mod nth;
+#[path = "overflow_style.rs"]
+pub(crate) mod overflow_style;
 #[path = "position_style.rs"]
 mod position_style;
 #[path = "quirks.rs"]
@@ -504,6 +506,8 @@ pub struct ComputedStyle {
     pub transform_origin: [LengthPercentage; 2],
     pub transforms: Vec<TransformOp>,
     pub(crate) rotated_surface: Option<Box<crate::rotated_surface::Sequence>>,
+    /// 溢出、包含与旧式弹性盒等不继承的计算值（见 `overflow_style`）。
+    pub(crate) overflow_ext: overflow_style::Extras,
     pub custom_props: BTreeMap<String, String>,
 }
 
@@ -620,6 +624,7 @@ impl ComputedStyle {
             ],
             transforms: Vec::new(),
             rotated_surface: None,
+            overflow_ext: Default::default(),
             custom_props: BTreeMap::new(),
         }
     }
@@ -736,6 +741,7 @@ impl ComputedStyle {
             ],
             transforms: Vec::new(),
             rotated_surface: None,
+            overflow_ext: Default::default(),
             custom_props: parent.custom_props.clone(),
         }
     }
@@ -1353,6 +1359,7 @@ impl StyleEngine {
         }
 
         style.compute_overflow();
+        style.finish_overflow_extras(parent_style);
 
         // CSS Backgrounds 3 §3.3：border-style 为 none/hidden 时 border-width 计算值为 0；
         // 对齐 Blink `LayoutUnit(float)`：盒模型确定长度按 1/64 CSS px 截断量化。
@@ -1701,6 +1708,7 @@ fn apply_declaration(
         || gradient::apply(style, parent, key, val, ctx)
         || apply_color_declaration(style, parent, key, val)
         || position_style::apply(style, parent, key, val, ctx)
+        || overflow_style::apply(style, parent, key, val, ctx)
         || apply_sizing_declaration(style, key, val, ctx)
         || apply_margin_padding_declaration(style, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
@@ -1753,6 +1761,8 @@ fn apply_display_declaration(
         }
         "display" => {
             style.flow_root = val.eq_ignore_ascii_case("flow-root");
+            style.overflow_ext.webkit_box = val.eq_ignore_ascii_case("-webkit-box")
+                || val.eq_ignore_ascii_case("-webkit-inline-box");
             style.display = match val.to_ascii_lowercase().as_str() {
                 "none" => Display::None,
                 "block" | "flow-root" => Display::Block,
@@ -1761,6 +1771,9 @@ fn apply_display_declaration(
                 "inline-block" => Display::InlineBlock,
                 "flex" => Display::Flex,
                 "inline-flex" => Display::InlineFlex,
+                // 旧式弹性盒：级联结束后再按 -webkit-box-orient / -webkit-line-clamp 调整。
+                "-webkit-box" => Display::Flex,
+                "-webkit-inline-box" => Display::InlineFlex,
                 "grid" | "block grid" => Display::Block,
                 "inline-grid" | "inline grid" => Display::InlineBlock,
                 "contents" => Display::Contents,
