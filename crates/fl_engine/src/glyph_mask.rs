@@ -930,11 +930,14 @@ mod tests {
 
     #[test]
     fn lcd_fir_spreads_a_full_sample_block() {
-        // 一个像素宽的满覆盖（4 个采样）经三组 FIR 后，中间像素三通道都饱和，两侧只剩边缘。
+        // 一个像素宽的满覆盖（4 个采样）经三组 FIR 后向两侧扩散。12 抽头的核横跨三个像素，
+        // 中间像素只取到第 4–7 抽头：R、B 为 0x40+0x39+0x24+0x10 = 173，G 为 0x2b+0x3d+0x3d+0x2b
+        // = 208，各乘 255 再除以 256 得 172、207，不会饱和（每组系数合计 256，要相邻像素也满覆盖才饱和）。
         let samples = [255_u8; 4];
         let out = pack_4x(&samples, 4);
         assert_eq!(out.len(), 3);
-        assert_eq!(out[1], [255, 255, 255]);
+        assert_eq!(out[1], [172, 207, 172]);
+        assert_eq!(pack_4x(&[255_u8; 12], 12)[2], [255, 255, 255]);
         assert!(out[0][2] > out[0][0] && out[2][0] > out[2][2]);
     }
 }

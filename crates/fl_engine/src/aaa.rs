@@ -1252,7 +1252,7 @@ impl Path {
             verbs,
             pts,
             weights: Vec::new(),
-            last_move: 0,
+            last_move,
         }
     }
 
@@ -4256,8 +4256,10 @@ mod tests {
         assert_eq!(a(4, 4), 0);
     }
 
+    /// 圆锥圆的中心全覆盖、角落为零。Skia 的 AAA 不保证左右镜像逐位对称（圆锥按 y 极值拆分、
+    /// 定点前向差分的舍入与方向有关），逐像素结果见 `aaa_conic_clip_matches_skia` 对真实 Skia 的对照。
     #[test]
-    fn aaa_conic_circle_is_symmetric() {
+    fn aaa_conic_circle_covers_center_only() {
         let w = std::f32::consts::FRAC_1_SQRT_2;
         let mut p = Path::new();
         p.move_to(8., 2.);
@@ -4269,11 +4271,41 @@ mod tests {
         let cov = clip_coverage(&p, FillType::WINDING, 16, 16);
         assert_eq!(cov[8 * 16 + 8], 255);
         assert_eq!(cov[0], 0);
-        for y in 0..16 {
-            for x in 0..16 {
-                assert_eq!(cov[y * 16 + x], cov[y * 16 + (15 - x)]);
-            }
+        assert_eq!(cov[15], 0);
+        assert_eq!(cov[15 * 16], 0);
+        assert_eq!(cov[15 * 16 + 15], 0);
+    }
+
+    /// 与真实 Skia 对照：`clipPath(AA)` 后 `drawPaint` 到 A8 画布，像素即 `SkAAClip` 的覆盖率。
+    #[cfg(all(windows, feature = "windows-skia"))]
+    #[test]
+    fn aaa_conic_clip_matches_skia() {
+        use skia_safe::{surfaces, AlphaType, ColorType, ImageInfo, Paint, PathBuilder, Point};
+        let w = std::f32::consts::FRAC_1_SQRT_2;
+        let mut p = Path::new();
+        let mut sk = PathBuilder::new();
+        p.move_to(8., 2.);
+        sk.move_to((8., 2.));
+        for [x1, y1, x, y] in [
+            [14., 2., 14., 8.],
+            [14., 14., 8., 14.],
+            [2., 14., 2., 8.],
+            [2., 2., 8., 2.],
+        ] {
+            p.conic_to(x1, y1, x, y, w);
+            sk.conic_to(Point::new(x1, y1), Point::new(x, y), w);
         }
+        p.close();
+        sk.close();
+        let ours = clip_coverage(&p, FillType::WINDING, 16, 16);
+        let info = ImageInfo::new((16, 16), ColorType::Alpha8, AlphaType::Premul, None);
+        let mut surface = surfaces::raster(&info, None, None).unwrap();
+        let canvas = surface.canvas();
+        canvas.clip_path(&sk.detach(), None, true);
+        canvas.draw_paint(&Paint::default());
+        let mut skia = vec![0_u8; 256];
+        assert!(canvas.read_pixels(&info, &mut skia, 16, (0, 0)));
+        assert_eq!(ours, skia);
     }
 
     #[test]

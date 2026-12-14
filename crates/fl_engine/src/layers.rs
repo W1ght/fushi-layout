@@ -510,7 +510,44 @@ mod tests {
         assert_eq!(channel(10, 4), 135);
         assert_eq!(channel(11, 4), 255);
         assert_eq!(channel(4, 1), 135);
-        assert_eq!(channel(4, 10), 136);
+        // 四条内沿同为半像素覆盖，结果相同；整幅与真实 Skia 的对照见 `fractional_dpr_ring_matches_skia`。
+        assert_eq!(channel(4, 10), 135);
+    }
+
+    /// 与真实 Skia 的 `drawDRRect`（奇偶环、抗锯齿）逐像素对照。
+    #[cfg(all(windows, feature = "windows-skia"))]
+    #[test]
+    fn fractional_dpr_ring_matches_skia() {
+        use skia_safe::{surfaces, AlphaType, Color, ColorType, ImageInfo, Paint, RRect, Rect};
+        let mut canvas = Pixmap::new(12, 12).unwrap();
+        canvas.fill(tiny_skia::Color::WHITE);
+        round_rect(
+            &mut canvas,
+            1.5,
+            [0., 0., 7., 8.],
+            [[0.; 2]; 4],
+            Some([1.; 4]),
+            [17, 17, 17, 255],
+        );
+        // 画布必须是 N32（Windows 上为 BGRA）：Skia 只在 N32 目标上选 `SkARGB32_*_Blitter`，
+        // 其他颜色类型走光栅管线，混合舍入不同。读回时再转成 RGBA。
+        let n32 = ImageInfo::new_n32((12, 12), AlphaType::Premul, None);
+        let mut surface = surfaces::raster(&n32, None, None).unwrap();
+        let info = ImageInfo::new((12, 12), ColorType::RGBA8888, AlphaType::Premul, None);
+        let sk = surface.canvas();
+        sk.clear(Color::WHITE);
+        let mut paint = Paint::default();
+        paint
+            .set_anti_alias(true)
+            .set_color(Color::from_rgb(17, 17, 17));
+        sk.draw_drrect(
+            RRect::new_rect(Rect::new(0., 0., 10.5, 12.)),
+            RRect::new_rect(Rect::new(1.5, 1.5, 9., 10.5)),
+            &paint,
+        );
+        let mut skia = vec![0_u8; 12 * 12 * 4];
+        assert!(sk.read_pixels(&info, &mut skia, 48, (0, 0)));
+        assert_eq!(canvas.data(), &skia[..]);
     }
 
     #[test]
