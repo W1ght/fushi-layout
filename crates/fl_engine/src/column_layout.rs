@@ -93,9 +93,7 @@ impl LayoutContext<'_> {
             let mut offset = Offset::default();
             match self.column_content(id) {
                 Some(ColumnContent::Blocks(blocks)) if !blocks.is_empty() => {
-                    for child in blocks {
-                        self.fragment_block(child, cols, &mut offset);
-                    }
+                    self.fragment_blocks(&blocks, cols, &mut offset);
                 }
                 Some(ColumnContent::Blocks(_)) => {
                     self.fragment_lines(id, cols.top, cols, &mut offset, &[]);
@@ -115,6 +113,7 @@ impl LayoutContext<'_> {
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         let mut blocks = Vec::new();
         let mut floats = Vec::new();
+        let mut nested = Vec::new();
         let mut inline_runs = 0;
         let mut in_run = false;
         for child in children {
@@ -132,6 +131,8 @@ impl LayoutContext<'_> {
                 NodeKind::Element { .. } => {
                     inline_runs += usize::from(!in_run);
                     in_run = true;
+                    // 行内元素里的浮动同样是这段行内内容的浮动（行内浮动不拆开行内元素）。
+                    self.collect_nested_floats(child, &mut nested);
                 }
                 NodeKind::Text(t) if !t.trim().is_empty() => {
                     inline_runs += usize::from(!in_run);
@@ -148,9 +149,51 @@ impl LayoutContext<'_> {
             });
             Some(ColumnContent::Blocks(blocks))
         } else if inline_runs == 1 && blocks.len() == floats.len() {
+            floats.extend(nested);
             Some(ColumnContent::Lines { floats })
         } else {
             None
+        }
+    }
+
+    /// 不可在内部断开的盒子（Blink `IsMonolithic` 的对应子集）：替换元素、嵌套分栏、正交流、
+    /// 弹性 / 网格 / 表格等本引擎不做内部分片的格式化上下文。浮动本身可以拆分。
+    pub(super) fn is_monolithic(&self, id: NodeId) -> bool {
+        let style = self.style(id);
+        style.columns.active()
+            || style.writing_mode != WritingMode::HorizontalTb
+            || !matches!(style.display, Display::Block | Display::ListItem)
+            || style.grid.active
+            || crate::images::is_replaced(self.dom.tag_name(id))
+            || self.dom.tag_name(id) == Some("table")
+    }
+
+    /// 依次分片一组块级子盒。浮动是平行流（Blink 的 parallel flow）：它从自己的位置起
+    /// 单独分片，不推进其后普通流内容的栏号，旁边的块仍留在原栏。
+    fn fragment_blocks(&mut self, blocks: &[NodeId], cols: Columns, pos: &mut Offset) {
+        for &child in blocks {
+            if self.style(child).float != FloatSide::None {
+                let mut parallel = *pos;
+                self.fragment_block(child, cols, &mut parallel);
+            } else {
+                self.fragment_block(child, cols, pos);
+            }
+        }
+    }
+
+    /// 行内元素后代中的浮动（不进入块级子盒与其他浮动内部）。
+    fn collect_nested_floats(&self, id: NodeId, out: &mut Vec<NodeId>) {
+        for &child in &self.dom.node(id).children {
+            if !matches!(self.dom.node(child).kind, NodeKind::Element { .. })
+                || self.is_out_of_flow(child)
+            {
+                continue;
+            }
+            if self.is_float_box(child) {
+                out.push(child);
+            } else if self.style(child).display == Display::Inline {
+                self.collect_nested_floats(child, out);
+            }
         }
     }
 
@@ -158,16 +201,11 @@ impl LayoutContext<'_> {
         let Some(&r) = self.box_rects.get(&id) else {
             return;
         };
+        // 不可拆分的盒子（含不可拆分的浮动）放不下时整体移到下一栏；可拆分的浮动与普通块
+        // 一样在内部断开，续到下一栏的栏顶（Blink 对浮动的块分片）。浮动在排版期已按栏
+        // 断在不可拆分浮动之前（见 floats.rs 的 `place_float_in_flow`），旁边的行按全宽排版。
+        let atom = self.is_monolithic(id);
         let style = self.style(id);
-        // 浮动按不可拆分的整体分片：放不下时连同其旁的内容一起移到下一栏
-        // （Blink 对单体浮动的处理；可拆分浮动的内部断开尚未实现）。
-        let atom = style.float != FloatSide::None
-            || style.columns.active()
-            || style.writing_mode != WritingMode::HorizontalTb
-            || !matches!(style.display, Display::Block | Display::ListItem)
-            || style.grid.active
-            || crate::images::is_replaced(self.dom.tag_name(id))
-            || self.dom.tag_name(id) == Some("table");
         let mut y = r.y + pos.dy;
         let end = cols.top + cols.height;
         // avoid 优先移到下一列；若独占一列仍放不下，允许在内部断开。
@@ -199,9 +237,7 @@ impl LayoutContext<'_> {
             }
             first = self.fragment_lines(id, text_top, cols, pos, &floats);
         } else {
-            for child in children {
-                self.fragment_block(child, cols, pos);
-            }
+            self.fragment_blocks(&children, cols, pos);
         }
         let mut fragments = Vec::new();
         for index in first.column..=pos.column {
@@ -254,13 +290,15 @@ impl LayoutContext<'_> {
             return *pos;
         };
         let count = lines.len() - 1;
-        // (浮动, 锚定行, 顶边, 底边)
-        let anchored: Vec<(NodeId, usize, f64, f64)> = floats
+        // (浮动, 锚定行, 顶边, 底边, 不可拆分)
+        let anchored: Vec<(NodeId, usize, f64, f64, bool)> = floats
             .iter()
             .filter_map(|&f| self.box_rects.get(&f).map(|r| (f, r.y, r.y + r.height)))
             .map(|(f, ft, fb)| {
-                let k = lines.partition_point(|(v, _)| top + v < ft - 1e-6).min(count);
-                (f, k, ft, fb)
+                let k = lines
+                    .partition_point(|(v, _)| top + v < ft - 1e-6)
+                    .min(count);
+                (f, k, ft, fb, self.is_monolithic(f))
             })
             .collect();
         let mut start = 0;
@@ -272,14 +310,18 @@ impl LayoutContext<'_> {
             while stop < count && top + lines[stop + 1].0 + pos.dy <= cols.top + cols.height {
                 stop += 1;
             }
-            // 锚定在本段内、却在本栏放不下的浮动：在它的锚定行之前断开。
+            // 锚定在本段内、却在本栏放不下的不可拆分浮动：在它的锚定行之前断开。
+            // 可拆分的浮动不强制断开，它在内部断到下一栏。
             let end = cols.top + cols.height;
             if let Some(k) = anchored
                 .iter()
-                .filter(|&&(_, k, ft, fb)| {
-                    k >= start && k < stop && fb + pos.dy > end && ft + pos.dy > cols.top + 1e-5
+                .filter(|&&(_, k, ft, fb, mono)| {
+                    mono && k >= start
+                        && k < stop
+                        && fb + pos.dy > end
+                        && ft + pos.dy > cols.top + 1e-5
                 })
-                .map(|&(_, k, _, _)| k)
+                .map(|&(_, k, _, _, _)| k)
                 .min()
             {
                 if k > start {
@@ -313,7 +355,8 @@ impl LayoutContext<'_> {
         }
         if shifts.is_empty() {
             for &f in floats {
-                self.move_column_box(f, *pos, cols);
+                let mut parallel = *pos;
+                self.fragment_block(f, cols, &mut parallel);
             }
             return *pos;
         }
@@ -325,10 +368,11 @@ impl LayoutContext<'_> {
             shifts[i]
         };
         self.move_inline_fragments(id, cols, &shift_at);
-        // 浮动随锚定行所在的栏移动；锚定在末行之后的浮动跟随最后一栏。
-        for &(f, k, _, _) in &anchored {
-            let offset = shifts.get(k).copied().unwrap_or(*pos);
-            self.move_column_box(f, offset, cols);
+        // 浮动随锚定行所在的栏移动；锚定在末行之后的浮动跟随最后一栏。可拆分的浮动
+        // 从那里起作为平行流单独分片，越过栏底的部分续到下一栏。
+        for &(f, k, _, _, _) in &anchored {
+            let mut offset = shifts.get(k).copied().unwrap_or(*pos);
+            self.fragment_block(f, cols, &mut offset);
         }
         shifts[0]
     }
@@ -336,7 +380,7 @@ impl LayoutContext<'_> {
     fn move_inline_fragments(&mut self, id: NodeId, cols: Columns, shift: &impl Fn(f64) -> Offset) {
         for child in self.dom.node(id).children.clone() {
             // 浮动由 fragment_lines 按锚定行整体移动。
-            if self.is_out_of_flow(child) || self.style(child).float != FloatSide::None {
+            if self.is_out_of_flow(child) || self.is_float_box(child) {
                 continue;
             }
             match self.dom.node(child).kind {

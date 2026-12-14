@@ -11,10 +11,14 @@
 //! - 行盒的逐行可用区间通过 [`LineSlot`] 交给断行：`LayoutContext::line_slots` 在断行期间
 //!   给出第 i 行的偏移与宽度，`line_width_at` 是断行代码读取它的唯一入口。
 //!   其他需要逐行宽度的断行策略（如 `text-wrap: balance / pretty`）应复用同一入口。
+//! - 行内内容中间的浮动不拆开行内格式化上下文：收集行内项时只记下锚点，断行时逐行放置
+//!   （Blink `LineBreaker::HandleFloat`，见 [`LayoutContext::break_lines_around_floats`]）。
+//! - 顺序填充的分栏里，不可拆分的浮动放不下当前栏时在排版期断在它之前
+//!   （[`LayoutContext::place_float_in_flow`]），竖排的浮动见 vertical_floats.rs。
 
 use super::shapes::ShapeExclusion;
 use super::{
-    trim_trailing_spaces, rejoin_cluster_fragments, BlockResult, CollapsedMark, InlineItem,
+    rejoin_cluster_fragments, trim_trailing_spaces, BlockResult, CollapsedMark, InlineItem,
     LayoutContext, LineInfo, NodeId,
 };
 use crate::style::FloatSide;
@@ -137,18 +141,35 @@ impl ExclusionSpace {
         self.clearance_offset(FloatSide::Both)
     }
 
+    /// 登记一个没有形状的矩形排除区：`inline` 为行内向 [起, 止)，`block` 为块向 [起, 止)。
+    /// 竖排的浮动用逻辑坐标登记在独立的排除区里（见 vertical_floats.rs）。
+    pub(super) fn push_box(
+        &mut self,
+        node: NodeId,
+        side: FloatSide,
+        inline: (f64, f64),
+        block: (f64, f64),
+    ) {
+        self.list.push(Exclusion {
+            node,
+            side,
+            left: inline.0,
+            right: inline.1.max(inline.0),
+            top: block.0,
+            bottom: block.1.max(block.0),
+            shape: None,
+        });
+    }
+
     /// CSS 2.1 §9.5.1 规则 5：浮动的顶边不能高于此前任何浮动的顶边。
-    fn last_float_top(&self) -> Option<f64> {
+    pub(super) fn last_float_top(&self) -> Option<f64> {
         self.list.iter().map(|a| a.top).reduce(f64::max)
     }
 
     /// 前 `count` 个浮动中是否有底边低于 `y` 的。为真时，在 `y` 之下排好的内容若事后
     /// 平移，就会与这些（不随之平移的）浮动错位，需要重排。
     pub(super) fn reaches_below(&self, count: usize, y: f64) -> bool {
-        self.list
-            .iter()
-            .take(count)
-            .any(|a| a.bottom > y + EPS)
+        self.list.iter().take(count).any(|a| a.bottom > y + EPS)
     }
 
     /// 浮动所在子树平移时同步平移其排除区。
@@ -326,14 +347,11 @@ impl LayoutContext<'_> {
             .map_or(width, |s| s.width)
     }
 
-    /// CSS 2.1 §9.5.1：放置一个浮动并登记其排除区。
-    ///
-    /// `cb_left` / `cb_width` 为包含块内容区（绝对坐标），`top` 为浮动外边距盒可以开始的最高位置
-    /// （当前行或块的位置）。规则 5 与 `clear` 再把它往下推，然后自上而下找第一个放得下
-    /// 外边距盒宽度的机会；放不下的过宽浮动停在不再有浮动阻挡的位置。
-    pub(super) fn place_float(&mut self, id: NodeId, cb_left: f64, cb_width: f64, top: f64) {
+    /// 浮动的内容宽度与外边距盒行内尺寸（CSS 2.1 §10.3.5 收缩包裹；Blink
+    /// `ComputeMarginBoxInlineSizeForUnpositionedFloat`）。
+    fn float_inline_sizes(&mut self, id: NodeId, cb_width: f64) -> (f64, f64) {
         let s = self.style(id).clone();
-        let [mt, mr, mb, ml] = s.margin;
+        let [_, mr, _, ml] = s.margin;
         let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
         let natural = match self.resolve_length_raw(s.width, Some(cb_width)) {
             Some(v) => Self::to_content_size(v, hp, s.box_sizing),
@@ -343,7 +361,34 @@ impl LayoutContext<'_> {
             }
         };
         let content = self.clamp_content_width(natural, &s, cb_width, hp);
-        let outer = ml + content + hp + mr;
+        (content, ml + content + hp + mr)
+    }
+
+    /// CSS 2.1 §9.5.1：放置一个浮动并登记其排除区。
+    ///
+    /// `cb_left` / `cb_width` 为包含块内容区（绝对坐标），`top` 为浮动外边距盒可以开始的最高位置
+    /// （当前行或块的位置）。规则 5 与 `clear` 再把它往下推，然后自上而下找第一个放得下
+    /// 外边距盒宽度的机会；放不下的过宽浮动停在不再有浮动阻挡的位置。
+    pub(super) fn place_float(&mut self, id: NodeId, cb_left: f64, cb_width: f64, top: f64) {
+        self.place_float_in_flow(id, cb_left, cb_width, top, &|boundary| boundary);
+    }
+
+    /// 同 [`Self::place_float`]，并处理分栏（Blink `PositionFloat` 在块分片中的行为）：
+    /// 不可拆分的浮动在当前栏放不下、且不在栏顶时断在它之前（break-before），整体移到下一栏
+    /// 的栏顶。排版期整段内容排在一条连续的长条上（见 column_layout.rs），下一栏的栏顶就是
+    /// 下一条栏界；`column_start` 把栏界换成下一栏实际开始的位置（行内浮动取跨过栏界的那一行
+    /// 的顶边，块级浮动就是栏界本身）。浮动让到下一栏后，原栏里它旁边的行与块自然按全宽排版。
+    pub(super) fn place_float_in_flow(
+        &mut self,
+        id: NodeId,
+        cb_left: f64,
+        cb_width: f64,
+        top: f64,
+        column_start: &dyn Fn(f64) -> f64,
+    ) {
+        let s = self.style(id).clone();
+        let [mt, _, mb, _] = s.margin;
+        let (content, outer) = self.float_inline_sizes(id, cb_width);
         let mut top = top;
         if let Some(t) = self.exclusions.last_float_top() {
             top = top.max(t);
@@ -351,33 +396,61 @@ impl LayoutContext<'_> {
         if let Some(c) = self.exclusions.clearance_offset(s.clear) {
             top = top.max(c);
         }
-        let opp = self
-            .exclusions
-            .find_opportunity(top, cb_left, cb_left + cb_width, outer, 0.);
-        let x = if s.float == FloatSide::Left {
-            opp.left
-        } else {
-            opp.right - outer
-        };
-        let saved = self.width_override.insert(id, content);
-        let res: BlockResult = self.layout_block(id, x, opp.top + mt, content, true);
-        if let Some(w) = saved {
-            self.width_override.insert(id, w);
-        } else {
-            self.width_override.remove(&id);
+        let monolithic = self.is_monolithic(id);
+        let mut pushed = false;
+        loop {
+            let opp = self
+                .exclusions
+                .find_opportunity(top, cb_left, cb_left + cb_width, outer, 0.);
+            let x = if s.float == FloatSide::Left {
+                opp.left
+            } else {
+                opp.right - outer
+            };
+            let checkpoint = self.flow_checkpoint();
+            let saved = self.width_override.insert(id, content);
+            let res: BlockResult = self.layout_block(id, x, opp.top + mt, content, true);
+            if let Some(w) = saved {
+                self.width_override.insert(id, w);
+            } else {
+                self.width_override.remove(&id);
+            }
+            // 按实际边框盒登记高度。空宽浮动不占据行内空间，仍可由 clear 清除。
+            let height = (mt + res.border_height + mb).max(0.);
+            if !pushed && monolithic {
+                if let Some(next) = self.column_break_before(opp.top, height) {
+                    // 断在浮动之前：撤销这次排版，从下一栏的栏顶重新放置。
+                    self.restore_flow(checkpoint);
+                    top = top.max(column_start(next));
+                    pushed = true;
+                    continue;
+                }
+            }
+            let shape = self.float_shape(id, &s, (outer.max(0.), height), cb_width);
+            self.exclusions.list.push(Exclusion {
+                node: id,
+                side: s.float,
+                left: x,
+                right: x + outer.max(0.),
+                top: opp.top,
+                bottom: opp.top + height,
+                shape,
+            });
+            return;
         }
-        // 按实际边框盒登记高度。空宽浮动不占据行内空间，仍可由 clear 清除。
-        let height = (mt + res.border_height + mb).max(0.);
-        let shape = self.float_shape(id, &s, (outer.max(0.), height));
-        self.exclusions.list.push(Exclusion {
-            node: id,
-            side: s.float,
-            left: x,
-            right: x + outer.max(0.),
-            top: opp.top,
-            bottom: opp.top + height,
-            shape,
-        });
+    }
+
+    /// 在分栏长条上，从 `top` 起高 `height` 的不可拆分内容若越过所在栏的底边、且不在栏顶，
+    /// 返回下一栏的栏界（Blink：单体内容放不下时断在其前；已在栏顶时只能溢出）。
+    fn column_break_before(&self, top: f64, height: f64) -> Option<f64> {
+        let frag = self.fragmentainer?;
+        if frag.height <= 0. {
+            return None;
+        }
+        let index = libm::floor((top - frag.top) / frag.height + EPS).max(0.);
+        let start = frag.top + index * frag.height;
+        let end = start + frag.height;
+        (top > start + 1e-6 && top + height > end + 1e-6).then_some(end)
     }
 
     /// CSS 2.1 §9.5 / Blink `LayoutNewFormattingContext`：建立独立格式化上下文的流内块，
@@ -435,9 +508,9 @@ impl LayoutContext<'_> {
             // 放不下：至少要在整个高度内容下这次的边框盒宽度。同一顶边处更窄的区间
             // （下方有浮动从侧面伸入）也是新的机会，自动宽度的盒子会随之收窄。
             min_width = min_width.max(rect.width.min(content_width));
-            let next = self
-                .exclusions
-                .find_opportunity(opp.top, content_x, right_limit, min_width, h);
+            let next =
+                self.exclusions
+                    .find_opportunity(opp.top, content_x, right_limit, min_width, h);
             if next == opp {
                 // 已没有浮动可以让开：就地放下（溢出）。
                 break;
@@ -451,6 +524,19 @@ impl LayoutContext<'_> {
     /// 与浮动相交的一段行内内容：逐行求可用区间，再按区间宽度断行。行高决定下一行的
     /// 位置，下一行的位置又决定它的区间，因此反复「断行 → 求行高 → 求区间」直到区间不变。
     /// 返回断行结果与断行所用的逐行区间（二者一致）。
+    ///
+    /// `anchors` 是行内内容中间的浮动（Blink 的 `InlineItem::kFloating`），按文档顺序给出
+    /// 浮动与它之前的行内项数。每一轮都撤销上一轮放下的这些浮动，再逐行重新放置：
+    /// - 行内项之前的浮动是前导浮动，在首行之前放在 `origin_y`（Blink `PositionLeadingFloats`）；
+    /// - 其余浮动属于它所在的行（恰在行界上的属于下一行，与断行回退到浮动之前一致）。
+    ///   本行已有内容宽度加上浮动外边距盒宽度放得进本行区间、本行还没有推迟的浮动、且规则 5
+    ///   与 `clear` 都不会把它推到行顶之下时，放在本行顶边，并按放下后的区间收窄本行
+    ///   （Blink `LineBreaker::HandleFloat` + `UpdateLineOpportunity`）；否则推迟到本行之后，
+    ///   以下一行的顶边为起点放置（`ShouldPushFloatAfterLine` 与 `CreateLine` 中的
+    ///   unpositioned float）。
+    ///
+    /// 浮动只是零宽的锚点，不进入行内项，因此前后文字留在同一个行内格式化上下文里，
+    /// 不会凭空多出一次换行。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn break_lines_around_floats(
         &mut self,
@@ -463,15 +549,24 @@ impl LayoutContext<'_> {
         collapsed: &mut Vec<CollapsedMark>,
         marker_width: Option<f64>,
         after_sibling: bool,
+        anchors: &[(NodeId, usize)],
     ) -> (Vec<LineInfo>, Vec<LineSlot>) {
         let style = self.style(container).clone();
         let (left, right) = (origin_x, origin_x + max_width);
         let default_height = self.resolve_line_height(&style).max(1. / 64.);
-        let floats_end = self.exclusions.max_bottom().unwrap_or(origin_y);
         let base_items = items.clone();
         let base_collapsed = collapsed.clone();
+        // 本段行内内容开始前的状态：每一轮从这里重新放置段内的浮动。
+        let start = self.flow_checkpoint();
+        let leading = anchors.iter().take_while(|a| a.1 == 0).count();
+        for &(f, _) in &anchors[..leading] {
+            self.place_float(f, left, max_width, origin_y);
+        }
+        let floats_end = |this: &Self| this.exclusions.max_bottom().unwrap_or(origin_y);
         // 初始假设：每行都是支柱行高，从 origin_y 依次排下。
-        let mut slots = self.extrapolate_slots(Vec::new(), origin_y, default_height, floats_end, left, right);
+        let end = floats_end(self);
+        let mut slots =
+            self.extrapolate_slots(Vec::new(), origin_y, default_height, end, left, right);
         let mut result = Vec::new();
         for round in 0..MAX_LINE_ROUNDS {
             if round > 0 {
@@ -491,19 +586,80 @@ impl LayoutContext<'_> {
                 after_sibling,
                 &slots,
             );
-            // 按本轮实际行高与行宽重新求每行区间：先去掉本行上一轮的下移量得到「不下移时」的顶边。
+            // 撤销上一轮放下的段内浮动，按本轮的行重新放置。
+            if anchors.len() > leading {
+                self.restore_flow(start);
+                for &(f, _) in &anchors[..leading] {
+                    self.place_float(f, left, max_width, origin_y);
+                }
+            }
+            // 按本轮实际行高与行宽重新求每行区间：先去掉本行上一轮的下移量得到「不下移时」的顶边，
+            // 再加上前面各行下移量的变化。
+            let boxes: Vec<(f64, f64)> = geoms.iter().map(|g| (g.top, g.bottom)).collect();
             let mut next = Vec::with_capacity(slots.len());
+            let mut shift = 0.;
+            let mut a = leading;
             for (i, line) in lines.iter().enumerate() {
                 let old_skip = slots.get(i).map_or(0., |s| s.skip);
-                let top = geoms[i].top - old_skip;
+                let top = geoms[i].top - old_skip + shift;
                 let height = geoms[i].bottom - geoms[i].top;
-                let trim_end = trim_trailing_spaces(items, line.range.start, line.range.end);
-                let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
-                let mut used = self.measure_line_inline_size(merged.as_ref(), false);
-                used += super::line_indent(&style, max_width, i == 0);
-                next.push(self.exclusions.line_slot(top, height, left, right, Some(used)));
+                let indent = super::line_indent(&style, max_width, i == 0);
+                let used =
+                    self.line_content_width(items, line.range.start, line.range.end) + indent;
+                let mut slot = self
+                    .exclusions
+                    .line_slot(top, height, left, right, Some(used));
+                let line_top = top + slot.skip;
+                let is_last = i + 1 == lines.len();
+                let mut deferred = Vec::new();
+                while a < anchors.len() && (anchors[a].1 < line.range.end || is_last) {
+                    let (f, k) = anchors[a];
+                    a += 1;
+                    let k = k.clamp(line.range.start, line.range.end);
+                    let before = self.line_content_width(items, line.range.start, k) + indent;
+                    let (_, outer) = self.float_inline_sizes(f, max_width);
+                    let clear = self.style(f).clear;
+                    let fits = deferred.is_empty()
+                        && before + outer <= slot.width + 1. / 64.
+                        && self
+                            .exclusions
+                            .last_float_top()
+                            .is_none_or(|t| t <= line_top + EPS)
+                        && self
+                            .exclusions
+                            .clearance_offset(clear)
+                            .is_none_or(|c| c <= line_top + EPS);
+                    if fits {
+                        let delta = line_top - geoms[i].top;
+                        let column_start = |b: f64| next_line_top(&boxes, delta, b);
+                        self.place_float_in_flow(f, left, max_width, line_top, &column_start);
+                        let narrowed = self
+                            .exclusions
+                            .line_slot(line_top, height, left, right, None);
+                        slot = LineSlot {
+                            skip: slot.skip,
+                            ..narrowed
+                        };
+                    } else {
+                        deferred.push(f);
+                    }
+                }
+                shift += slot.skip - old_skip;
+                next.push(slot);
+                // 推迟的浮动以下一行的顶边（本行底边）为起点（Blink `CreateLine`）。
+                let bottom = line_top + height;
+                let delta = line_top - geoms[i].top;
+                for f in deferred {
+                    let column_start = |b: f64| next_line_top(&boxes, delta, b);
+                    self.place_float_in_flow(f, left, max_width, bottom, &column_start);
+                }
             }
-            let next = self.extrapolate_slots(next, end_y, default_height, floats_end, left, right);
+            let tail_y = end_y + shift;
+            for &(f, _) in &anchors[a.min(anchors.len())..] {
+                self.place_float(f, left, max_width, tail_y);
+            }
+            let end = floats_end(self);
+            let next = self.extrapolate_slots(next, tail_y, default_height, end, left, right);
             let converged = next == slots;
             result = lines;
             if converged {
@@ -516,6 +672,17 @@ impl LayoutContext<'_> {
             slots = next;
         }
         (result, slots)
+    }
+
+    /// 行内项 [start, end) 去掉行尾可折叠空格后的行内尺寸（Blink `LineBreaker::position_`
+    /// 扣除 `TrailingCollapsibleSpaceWidth`）。
+    fn line_content_width(&self, items: &[InlineItem], start: usize, end: usize) -> f64 {
+        if end <= start {
+            return 0.;
+        }
+        let trim_end = trim_trailing_spaces(items, start, end);
+        let merged = rejoin_cluster_fragments(&items[start..trim_end]);
+        self.measure_line_inline_size(merged.as_ref(), false)
     }
 
     /// 在已有逐行区间后补上假设行高的行，直到越过所有浮动（其后各行不受影响，取整宽）。
@@ -535,6 +702,25 @@ impl LayoutContext<'_> {
         }
         slots
     }
+}
+
+/// 分栏长条上越过栏界 `boundary` 的第一行的顶边：这一行是下一栏的首行，断在其前的
+/// 不可拆分浮动随它进入下一栏的栏顶。`boxes` 是本轮各行的（顶, 底），`delta` 是本轮
+/// 至今的行下移量；没有这样的行时就是栏界本身。
+fn next_line_top(boxes: &[(f64, f64)], delta: f64, boundary: f64) -> f64 {
+    boxes
+        .iter()
+        .map(|&(t, b)| (t + delta, b + delta))
+        .find(|&(_, b)| b > boundary + 1e-6)
+        .map_or(boundary, |(t, _)| t.min(boundary))
+}
+
+/// 分栏容器的一栏：排版期整段内容排在一条连续的长条上，第 k 栏对应长条上
+/// [top + k·height, top + (k + 1)·height)（见 column_layout.rs 的事后分片）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Fragmentainer {
+    pub(super) top: f64,
+    pub(super) height: f64,
 }
 
 #[cfg(test)]
@@ -590,9 +776,23 @@ mod tests {
             list: vec![rect(FloatSide::Left, 0., 60., 0., 30.)],
         };
         let fits = space.line_slot(0., 10., 0., 100., Some(35.));
-        assert_eq!(fits, LineSlot { offset: 60., width: 40., skip: 0. });
+        assert_eq!(
+            fits,
+            LineSlot {
+                offset: 60.,
+                width: 40.,
+                skip: 0.
+            }
+        );
         let pushed = space.line_slot(0., 10., 0., 100., Some(55.));
-        assert_eq!(pushed, LineSlot { offset: 0., width: 100., skip: 30. });
+        assert_eq!(
+            pushed,
+            LineSlot {
+                offset: 0.,
+                width: 100.,
+                skip: 30.
+            }
+        );
         // 浮动在行中间结束：整行都受影响。
         let partial = space.line_slot(25., 10., 0., 100., None);
         assert_eq!(partial.offset, 60.);

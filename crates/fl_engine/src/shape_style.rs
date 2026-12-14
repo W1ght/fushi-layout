@@ -3,8 +3,8 @@
 //! 这里只解析并保存未解析的长度 / 百分比；参照盒尺寸要等浮动排版后才知道，
 //! 几何求值与逐行排除区间见 layout/shapes.rs（对应 Blink `ShapeOutsideInfo` 与 `Shape`）。
 
-use super::{parse_length_percentage, split_top_level, split_top_level_ws, ComputedStyle};
 use super::LengthPercentage;
+use super::{parse_length_percentage, split_top_level, split_top_level_ws, ComputedStyle};
 use crate::css_math::LengthContext;
 
 /// `<shape-box>`：形状的参照盒。缺省（只写基本形状时）为外边距盒。
@@ -17,12 +17,36 @@ pub(crate) enum ShapeBox {
     Content,
 }
 
-/// `<shape-radius>`。
+/// `<shape-radius>`。`closest-corner` / `farthest-corner` 取圆心到参照盒角的距离
+/// （Blink `BasicShapeRadius::kClosestCorner` / `kFarthestCorner`）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ShapeRadius {
     Length(LengthPercentage),
     ClosestSide,
     FarthestSide,
+    ClosestCorner,
+    FarthestCorner,
+}
+
+/// inset 的一条边距。`rect()` / `xywh()` 按 CSS Shapes 1 §4.2「计算为等价的 inset()」：
+/// 右、下两边是 `calc(100% − …)`（Blink `SubtractFromOneHundredPercent`）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum InsetLength {
+    Plain(LengthPercentage),
+    /// 参照边长减去各项之和。
+    Complement(Vec<LengthPercentage>),
+}
+
+impl InsetLength {
+    /// 在长度为 `size` 的参照边上求值。
+    pub(crate) fn resolve(&self, size: f64) -> f64 {
+        match self {
+            Self::Plain(v) => v.resolve(Some(size)),
+            Self::Complement(parts) => {
+                size - parts.iter().map(|p| p.resolve(Some(size))).sum::<f64>()
+            }
+        }
+    }
 }
 
 /// `<position>` 的一个轴：从起始边（左 / 上）或结束边（右 / 下）量起的偏移。
@@ -63,20 +87,29 @@ pub(crate) enum BasicShape {
         center: [PositionAxis; 2],
     },
     /// 上、右、下、左四个内缩量，以及左上、右上、右下、左下角的（水平, 垂直）半径。
+    /// `rect()` 与 `xywh()` 在解析时就化成这一形式（Blink `BasicShapeInset`）。
     Inset {
-        insets: [LengthPercentage; 4],
+        insets: [InsetLength; 4],
         radii: [[LengthPercentage; 2]; 4],
     },
     /// 顶点列表。排除区间只取边的投影，填充规则不影响结果。
     Polygon { points: Vec<[LengthPercentage; 2]> },
+    /// `path([<fill-rule>,]? <string>)`：SVG 路径数据，坐标是参照盒内的 CSS px。
+    /// Blink 把路径栅格化后按像素行取区间（`Shape::CreateRasterShapeFromPath`）。
+    Path { evenodd: bool, data: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ShapeOutside {
-    Basic { shape: BasicShape, reference: ShapeBox },
+    Basic {
+        shape: BasicShape,
+        reference: ShapeBox,
+    },
     Box(ShapeBox),
     /// `url(...)`：只接受 data: URL，按 alpha 通道与阈值取形状。
     Image(String),
+    /// 生成图片（渐变）：以内容盒为默认对象尺寸，按 alpha 与阈值取形状。
+    Gradient(Box<super::gradient::Gradient>),
 }
 
 /// 三个 shape 属性的计算值（均不继承）。
@@ -201,6 +234,9 @@ fn parse_shape_outside(val: &str, ctx: LengthContext) -> Option<ShapeOutside> {
         if let Some(url) = parse_url(tokens[0]) {
             return Some(ShapeOutside::Image(url));
         }
+        if let Some(gradient) = super::gradient::Gradient::parse_image(tokens[0], ctx) {
+            return Some(ShapeOutside::Gradient(Box::new(gradient)));
+        }
     }
     if tokens.is_empty() || tokens.len() > 2 {
         return None;
@@ -211,7 +247,10 @@ fn parse_shape_outside(val: &str, ctx: LengthContext) -> Option<ShapeOutside> {
         if let Some(b) = shape_box(token) {
             reference.replace(b).is_none().then_some(())?;
         } else {
-            shape.replace(parse_basic_shape(token, ctx)?).is_none().then_some(())?;
+            shape
+                .replace(parse_basic_shape(token, ctx)?)
+                .is_none()
+                .then_some(())?;
         }
     }
     Some(match shape {
@@ -247,6 +286,15 @@ fn parse_basic_shape(token: &str, ctx: LengthContext) -> Option<BasicShape> {
     }
     if let Some(args) = function_args(token, "inset") {
         return parse_inset(args, ctx);
+    }
+    if let Some(args) = function_args(token, "rect") {
+        return parse_rect(args, ctx);
+    }
+    if let Some(args) = function_args(token, "xywh") {
+        return parse_xywh(args, ctx);
+    }
+    if let Some(args) = function_args(token, "path") {
+        return parse_path(args);
     }
     if let Some(args) = function_args(token, "polygon") {
         let mut parts = split_top_level(args, b',');
@@ -290,6 +338,8 @@ fn radii_and_center(
         radii.push(match t.to_ascii_lowercase().as_str() {
             "closest-side" => ShapeRadius::ClosestSide,
             "farthest-side" => ShapeRadius::FarthestSide,
+            "closest-corner" => ShapeRadius::ClosestCorner,
+            "farthest-corner" => ShapeRadius::FarthestCorner,
             _ => ShapeRadius::Length(non_negative(t, ctx)?),
         });
     }
@@ -451,20 +501,111 @@ fn split_slash(tokens: &[&str]) -> Vec<String> {
     out
 }
 
-/// `inset( <length-percentage>{1,4} [round <border-radius>]? )`。
-fn parse_inset(args: &str, ctx: LengthContext) -> Option<BasicShape> {
+/// 拆开 `<值…> [round <border-radius>]?`，返回值记号与四角半径。
+fn split_round<'a>(
+    args: &'a str,
+    ctx: LengthContext,
+) -> Option<(Vec<&'a str>, [[LengthPercentage; 2]; 4])> {
     let tokens = split_top_level_ws(args);
     let round = tokens.iter().position(|t| t.eq_ignore_ascii_case("round"));
-    let (inset_tokens, radius_tokens) = match round {
+    let (value_tokens, radius_tokens) = match round {
         Some(i) => (&tokens[..i], &tokens[i + 1..]),
         None => (&tokens[..], &tokens[..0]),
     };
-    let insets: Vec<LengthPercentage> = inset_tokens
+    let radii = parse_round_radii(round.is_some(), radius_tokens, ctx)?;
+    Some((value_tokens.to_vec(), radii))
+}
+
+/// `inset( <length-percentage>{1,4} [round <border-radius>]? )`。
+fn parse_inset(args: &str, ctx: LengthContext) -> Option<BasicShape> {
+    let (inset_tokens, radii) = split_round(args, ctx)?;
+    let insets: Vec<InsetLength> = inset_tokens
         .iter()
-        .map(|t| parse_length_percentage(t, ctx))
+        .map(|t| parse_length_percentage(t, ctx).map(InsetLength::Plain))
         .collect::<Option<_>>()?;
     let insets = expand_four(&insets)?;
-    let radii = if round.is_some() {
+    Some(BasicShape::Inset { insets, radii })
+}
+
+/// `rect( [<length-percentage> | auto]{4} [round <border-radius>]? )`，计算为
+/// `inset(t calc(100% − r) calc(100% − b) l)`；`auto` 与参照盒对应边重合，内缩为 0
+/// （Blink `BasicShapeForValue` 的 `CSSBasicShapeRectValue` 分支）。
+fn parse_rect(args: &str, ctx: LengthContext) -> Option<BasicShape> {
+    let (tokens, radii) = split_round(args, ctx)?;
+    let [t, r, b, l] = <[&str; 4]>::try_from(tokens).ok()?;
+    let edge = |token: &str, far: bool| -> Option<InsetLength> {
+        if token.eq_ignore_ascii_case("auto") {
+            return Some(InsetLength::Plain(LengthPercentage::Percent(0.)));
+        }
+        let v = parse_length_percentage(token, ctx)?;
+        Some(if far {
+            InsetLength::Complement(vec![v])
+        } else {
+            InsetLength::Plain(v)
+        })
+    };
+    Some(BasicShape::Inset {
+        insets: [
+            edge(t, false)?,
+            edge(r, true)?,
+            edge(b, true)?,
+            edge(l, false)?,
+        ],
+        radii,
+    })
+}
+
+/// `xywh( <length-percentage>{2} <length-percentage [0,∞]>{2} [round <border-radius>]? )`，
+/// 计算为 `inset(y calc(100% − x − w) calc(100% − y − h) x)`。
+fn parse_xywh(args: &str, ctx: LengthContext) -> Option<BasicShape> {
+    let (tokens, radii) = split_round(args, ctx)?;
+    let [x, y, w, h] = <[&str; 4]>::try_from(tokens).ok()?;
+    let x = parse_length_percentage(x, ctx)?;
+    let y = parse_length_percentage(y, ctx)?;
+    let w = non_negative(w, ctx)?;
+    let h = non_negative(h, ctx)?;
+    Some(BasicShape::Inset {
+        insets: [
+            InsetLength::Plain(y.clone()),
+            InsetLength::Complement(vec![x.clone(), w]),
+            InsetLength::Complement(vec![y, h]),
+            InsetLength::Plain(x),
+        ],
+        radii,
+    })
+}
+
+/// `path( [<fill-rule>,]? <string> )`。路径数据只做非空校验，语法错误在栅格化时
+/// 产生空形状（Blink 对无法解析的路径同样不产生排除区）。
+fn parse_path(args: &str) -> Option<BasicShape> {
+    let parts = split_top_level(args, b',');
+    let (evenodd, data) = match parts.as_slice() {
+        [data] => (false, *data),
+        [rule, data] => match rule.trim().to_ascii_lowercase().as_str() {
+            "nonzero" => (false, *data),
+            "evenodd" => (true, *data),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let data = data.trim();
+    let inner = data
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| data.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+    (!inner.trim().is_empty()).then(|| BasicShape::Path {
+        evenodd,
+        data: inner.to_owned(),
+    })
+}
+
+/// `round` 之后的 `<border-radius>`；没有 `round` 时四角为 0。
+fn parse_round_radii(
+    has_round: bool,
+    radius_tokens: &[&str],
+    ctx: LengthContext,
+) -> Option<[[LengthPercentage; 2]; 4]> {
+    let radii = if has_round {
         let parts = split_slash(radius_tokens);
         let slash = parts.iter().position(|p| p == "/");
         let (h, v) = match slash {
@@ -486,7 +627,7 @@ fn parse_inset(args: &str, ctx: LengthContext) -> Option<BasicShape> {
     } else {
         [const { [LengthPercentage::ZERO; 2] }; 4]
     };
-    Some(BasicShape::Inset { insets, radii })
+    Some(radii)
 }
 
 #[cfg(test)]
@@ -541,8 +682,14 @@ mod tests {
         else {
             panic!("应为 inset")
         };
-        assert_eq!(insets[1], LengthPercentage::Percent(20.));
-        assert_eq!(insets[3], LengthPercentage::Percent(20.));
+        assert_eq!(
+            insets[1],
+            InsetLength::Plain(LengthPercentage::Percent(20.))
+        );
+        assert_eq!(
+            insets[3],
+            InsetLength::Plain(LengthPercentage::Percent(20.))
+        );
         assert_eq!(radii[1][0], LengthPercentage::Px(6.));
         assert_eq!(radii[1][1], LengthPercentage::Px(7.));
         let Some(BasicShape::Polygon { points }) =
@@ -552,5 +699,51 @@ mod tests {
         };
         assert_eq!(points.len(), 3);
         assert_eq!(parse_alpha("50%"), Some(0.5));
+    }
+
+    #[test]
+    fn rect_and_xywh_compute_to_inset() {
+        // rect(t r b l)：右、下边按 100% 减去坐标；auto 内缩为 0。
+        let Some(BasicShape::Inset { insets, .. }) =
+            parse_basic_shape("rect(10px 70% auto 5px round 4px)", ctx())
+        else {
+            panic!("应为 inset")
+        };
+        let at = |i: usize, size: f64| insets[i].resolve(size);
+        assert_eq!(
+            (at(0, 100.), at(1, 200.), at(2, 100.), at(3, 200.)),
+            (10., 60., 0., 5.)
+        );
+        // xywh(x y w h)：右 = 100% − x − w，下 = 100% − y − h。
+        let Some(BasicShape::Inset { insets, radii }) =
+            parse_basic_shape("xywh(10px 20% 30px 40%)", ctx())
+        else {
+            panic!("应为 inset")
+        };
+        assert_eq!(insets[1].resolve(100.), 60.);
+        assert_eq!(insets[2].resolve(50.), 20.);
+        assert_eq!(radii[0][0], LengthPercentage::ZERO);
+        assert!(parse_basic_shape("xywh(0 0 -1px 2px)", ctx()).is_none());
+        assert!(parse_basic_shape("rect(1px 2px 3px)", ctx()).is_none());
+    }
+
+    #[test]
+    fn path_keeps_fill_rule_and_data() {
+        let Some(BasicShape::Path { evenodd, data }) =
+            parse_basic_shape("path(evenodd, \"M0,0 L10,0 L0,10 Z\")", ctx())
+        else {
+            panic!("应为 path")
+        };
+        assert!(evenodd);
+        assert_eq!(data, "M0,0 L10,0 L0,10 Z");
+        assert!(parse_basic_shape("path(\"\")", ctx()).is_none());
+        assert!(matches!(
+            parse_shape_outside("linear-gradient(red, transparent)", ctx()),
+            Some(ShapeOutside::Gradient(_))
+        ));
+        assert!(matches!(
+            radii_and_center("farthest-corner at 0 0", ctx()).map(|(r, _)| r),
+            Some(ref r) if r == &[ShapeRadius::FarthestCorner]
+        ));
     }
 }

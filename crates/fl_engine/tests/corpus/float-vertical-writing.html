@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>竖排书写模式中的浮动：float:left 在上、块起始在右（rl）或左（lr），列在浮动旁缩短，clear 越过浮动，BFC 根包含浮动（CSS Writing Modes 3 §7）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; }
+.v { writing-mode: vertical-rl; height: 180px; line-height: 24px; border: 1px solid; margin: 0 0 10px; display: inline-block; vertical-align: top; }
+.lr { writing-mode: vertical-lr; }
+.f { float: left; width: 48px; height: 64px; background: #cde; }
+.g { float: right; width: 30px; height: 90px; background: #edc; }
+.k { clear: both; width: 24px; height: 40px; background: #dce; }
+</style>
+</head>
+<body>
+<div class="v"><span class="f"></span>山の上に小さな茶屋があり、旅人は湯気の立つ椀を手に遠くの海を眺めていた。</div>
+<div class="v lr"><span class="g"></span>朝の市場では魚屋が声を張り上げ、籠いっぱいの野菜が次々と運ばれていく。</div>
+<div class="v"><div class="f"></div><div class="g"></div><div class="k"></div><p style="margin:0">橋のたもとで猫が昼寝をしている。</p></div>
+<div class="v">雨上がりの道に<span class="f"></span>水たまりが光り、子どもたちが長靴で跳ねていった。</div>
+</body>
+</html>

@@ -552,6 +552,31 @@ impl Intrinsic {
         }
     }
 
+    /// 内嵌图片 URL 的固有尺寸；无法解码时返回 `None`。
+    pub(crate) fn of_url(src: &str) -> Option<Self> {
+        Self::from_data(src).ok()
+    }
+
+    /// CSS Images 3 §5.3 默认尺寸算法（没有指定尺寸）：有两个固有尺寸时取固有尺寸；
+    /// 只有一个且有比例时按比例补齐；只有比例时按 contain 放进默认对象尺寸；
+    /// 其余缺失的维度取默认对象尺寸（Blink `StyleImage::ImageSize`）。
+    pub(crate) fn default_sized(&self, default: (f64, f64)) -> (f64, f64) {
+        match (self.width, self.height, self.ratio) {
+            (Some(w), Some(h), _) => (w, h),
+            (Some(w), None, Some(r)) if r > 0. => (w, w / r),
+            (None, Some(h), Some(r)) => (h * r, h),
+            (None, None, Some(r)) if r > 0. => {
+                let (dw, dh) = default;
+                if dw / r <= dh {
+                    (dw, dw / r)
+                } else {
+                    (dh * r, dh)
+                }
+            }
+            (w, h, _) => (w.unwrap_or(default.0), h.unwrap_or(default.1)),
+        }
+    }
+
     /// CSS Images 3 §4.3。只有比例而没有固有宽高时，用包含块的可用宽度。
     pub fn resolve(&self, w: Option<f64>, h: Option<f64>, available: f64) -> (f64, f64) {
         match (w, h, self.ratio) {

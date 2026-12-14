@@ -41,16 +41,18 @@ use crate::ruby::{
 mod emphasis;
 #[path = "floats.rs"]
 mod floats;
-#[path = "shapes.rs"]
-mod shapes;
 #[path = "grid.rs"]
 mod grid;
 #[path = "marker.rs"]
 mod marker;
+#[path = "shapes.rs"]
+mod shapes;
 #[path = "table_layout.rs"]
 mod table_layout;
 #[path = "table_paint.rs"]
 mod table_paint;
+#[path = "vertical_floats.rs"]
+mod vertical_floats;
 use crate::style::FloatSide;
 use crate::style::{
     AlignItems, BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens,
@@ -279,6 +281,18 @@ struct LayoutContext<'a> {
     line_slots: Option<Vec<floats::LineSlot>>,
     /// 有浮动时块流重排的本盒外边距预估与已重排次数（由重排方设置，块流入口取走）。
     flow_guess: Option<(f64, u8)>,
+    /// 收集行内项期间遇到的浮动（浮动, 它之前的行内项数）；只在行内排版收集时存在，
+    /// 其余收集（内在尺寸测量等）为 `None`，浮动直接跳过（见 floats.rs 的行内浮动）。
+    inline_float_anchors: Option<Vec<(NodeId, usize)>>,
+    /// 正在排版的顺序填充分栏容器的栏（排版期长条坐标），供不可拆分浮动断在栏前。
+    fragmentainer: Option<floats::Fragmentainer>,
+    /// 分栏容器交给块流入口的栏高（块流入口取走，并以自己的临时原点为长条顶边）。
+    pending_column_height: Option<f64>,
+    /// 竖排块格式化上下文的浮动排除区（逻辑坐标：块向为距 BFC 根内容区块起始边的距离，
+    /// 行内向为距内容区顶边的距离；见 vertical_floats.rs）。
+    vertical_exclusions: floats::ExclusionSpace,
+    /// 当前竖排容器内容区块起始边在所属竖排 BFC 中的块向偏移。
+    vertical_flow_base: f64,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -535,6 +549,11 @@ pub(crate) fn layout_scene(
         exclusions: floats::ExclusionSpace::default(),
         line_slots: None,
         flow_guess: None,
+        inline_float_anchors: None,
+        fragmentainer: None,
+        pending_column_height: None,
+        vertical_exclusions: floats::ExclusionSpace::default(),
+        vertical_flow_base: 0.,
     };
 
     // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
@@ -695,6 +714,11 @@ impl<'a> LayoutContext<'a> {
         let mut has_inline = false;
         for &c in &self.dom.node(id).children {
             if !self.participates_in_flow(c) {
+                continue;
+            }
+            // 行内元素里的浮动不拆开行内元素（Blink `LayoutInline::AddChild` 照常加入浮动），
+            // 它作为行内浮动留在行内格式化上下文里。
+            if self.is_float_box(c) {
                 continue;
             }
             if self.is_block_level(c) {
@@ -1423,8 +1447,20 @@ impl<'a> LayoutContext<'a> {
                 is_bfc_root,
             )
         } else {
-            let has_block_child = children.iter().any(|&c| self.is_block_level(c));
+            let joins = self.floats_joining_inline(&children);
+            let has_block_child = children
+                .iter()
+                .enumerate()
+                .any(|(i, &c)| self.is_block_level(c) && !joins[i]);
+            // 顺序填充、定高的分栏：交给块流 / 行内排版当前栏的高度（不可拆分浮动断在栏前）。
+            let column_height = (style.columns.sequential()
+                && style.writing_mode == WritingMode::HorizontalTb
+                && !matches!(style.height, LengthOrAuto::Auto))
+            .then_some(explicit_height)
+            .flatten()
+            .filter(|h| *h > 0.);
             if has_block_child {
+                self.pending_column_height = column_height;
                 self.layout_block_children(
                     id,
                     &children,
@@ -1442,6 +1478,12 @@ impl<'a> LayoutContext<'a> {
                 let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
                 let content_y = box_y + bt + pt;
                 let marker_w = self.inside_marker_width(id);
+                let saved_frag = column_height.map(|height| {
+                    self.fragmentainer.replace(floats::Fragmentainer {
+                        top: content_y,
+                        height,
+                    })
+                });
                 let r = self.layout_inline_children_with_marker(
                     id,
                     &children,
@@ -1450,6 +1492,9 @@ impl<'a> LayoutContext<'a> {
                     content_width,
                     marker_w,
                 );
+                if let Some(saved) = saved_frag {
+                    self.fragmentainer = saved;
+                }
                 FlowResult {
                     box_y,
                     content_height: r.height,
@@ -1797,11 +1842,48 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 把子节点切分成流内条目：块级子元素各占一条，其余相邻内容合成匿名块盒。
+    /// 生成盒的浮动（`float` 非 none 且不是 display: none / contents）。
+    fn is_float_box(&self, id: NodeId) -> bool {
+        matches!(self.dom.node(id).kind, NodeKind::Element { .. })
+            && !self.is_out_of_flow(id)
+            && self.style(id).float != FloatSide::None
+            && !matches!(self.style(id).display, Display::None | Display::Contents)
+    }
+
+    /// 各子节点是否为并入行内内容的浮动（Blink `LayoutBlockFlow::GetInlineRun`）：
+    /// 被流内块级盒隔开的每一段「行内内容 + 浮动」里，只要有真正参与排版的行内内容，
+    /// 整段（连同其中的浮动）就是一个匿名块，浮动成为行内格式化上下文里的浮动；
+    /// 只有浮动的段不包进匿名块，浮动仍按块级处理。
+    fn floats_joining_inline(&self, children: &[NodeId]) -> Vec<bool> {
+        let mut out = vec![false; children.len()];
+        let mut run_start = 0;
+        for i in 0..=children.len() {
+            let boundary = children
+                .get(i)
+                .is_none_or(|&c| self.is_block_level(c) && !self.is_float_box(c));
+            if !boundary {
+                continue;
+            }
+            let run = &children[run_start..i];
+            let has_inline = run.iter().any(|&c| {
+                !self.is_float_box(c) && !self.is_block_level(c) && self.participates_in_flow(c)
+            });
+            if has_inline {
+                for (j, &c) in run.iter().enumerate() {
+                    out[run_start + j] = self.is_float_box(c);
+                }
+            }
+            run_start = i + 1;
+        }
+        out
+    }
+
     fn flow_entries(&self, children: &[NodeId]) -> Vec<FlowEntry> {
         let mut entries: Vec<FlowEntry> = Vec::new();
         let mut run: Vec<NodeId> = Vec::new();
-        for &c in children {
-            if self.is_block_level(c) {
+        let joins = self.floats_joining_inline(children);
+        for (i, &c) in children.iter().enumerate() {
+            if self.is_block_level(c) && !joins[i] {
                 if !run.is_empty() {
                     entries.push(FlowEntry::Anonymous(std::mem::take(&mut run)));
                 }
@@ -1856,6 +1938,14 @@ impl<'a> LayoutContext<'a> {
         };
         // 先在临时原点排版，最后再整体平移到本盒最终的内容区顶边。
         let temp_origin_y = avail_y + guess + top_inset;
+        // 分栏容器交来的栏高：以临时原点为长条顶边（事后平移不改变相对位置）。
+        let column_height = self.pending_column_height.take();
+        let saved_fragmentainer = column_height.map(|height| {
+            self.fragmentainer.replace(floats::Fragmentainer {
+                top: temp_origin_y,
+                height,
+            })
+        });
         let mut strut = MarginStrut::default();
         let mut top_strut = MarginStrut::default();
         let mut leading = true;
@@ -1978,7 +2068,8 @@ impl<'a> LayoutContext<'a> {
                 None if self.exclusions.is_empty() => temp_origin_y + cursor,
                 None if collapses_with_self => temp_origin_y - child_mt,
                 None => {
-                    temp_origin_y + cursor
+                    temp_origin_y
+                        + cursor
                         + strut.joined(MarginStrut::from_margin(child_mt)).value()
                         - child_mt
                 }
@@ -2097,6 +2188,10 @@ impl<'a> LayoutContext<'a> {
                 {
                     self.restore_flow(entry_checkpoint);
                     self.flow_guess = Some((settled, restarts + 1));
+                    if let Some(saved) = saved_fragmentainer {
+                        self.fragmentainer = saved;
+                        self.pending_column_height = column_height;
+                    }
                     return self.layout_block_children(
                         container_id,
                         children,
@@ -2160,6 +2255,9 @@ impl<'a> LayoutContext<'a> {
         let shift_y = (box_y + top_inset) - temp_origin_y;
         if shift_y.abs() > 1e-9 {
             self.shift_nodes_y(&placed_nodes, shift_y);
+        }
+        if let Some(saved) = saved_fragmentainer {
+            self.fragmentainer = saved;
         }
 
         FlowResult {
@@ -3593,13 +3691,18 @@ impl<'a> LayoutContext<'a> {
         let has_left_barrier = is_bfc_root || pl > 0.0 || bl > 0.0;
 
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
+        // 浮动不算块级子盒：只有浮动与行内内容时仍按行内列排版，浮动由断列逐列放置。
         let has_block_child = children.iter().any(|&c| {
             matches!(self.dom.node(c).kind, NodeKind::Element { .. })
+                && !self.is_float_box(c)
                 && matches!(
                     self.style(c).display,
                     Display::Block | Display::ListItem | Display::Flex
                 )
         });
+        // 建立独立格式化上下文的竖排盒子使用自己的浮动排除区（vertical_floats.rs）。
+        let owns_vertical_space = is_bfc_root || self.establishes_independent_fc(id);
+        let saved_vertical_space = self.enter_vertical_bfc(owns_vertical_space);
 
         let hp = bl + br + pl + pr;
         let width_base = if is_root_html {
@@ -3628,7 +3731,7 @@ impl<'a> LayoutContext<'a> {
         let saved_height = self.height_override.insert(id, avail_content_h);
         let content_x = origin_x + bl + pl;
 
-        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) = if has_block_child {
+        let (mut resolved_content_w, mut natural_content_w, eff_mr, eff_ml) = if has_block_child {
             self.layout_vertical_block_children(
                 id,
                 &children,
@@ -3653,6 +3756,19 @@ impl<'a> LayoutContext<'a> {
             );
             (explicit_w.unwrap_or(natural_w), natural_w, mr, ml)
         };
+        // 竖排 BFC 根的自动块尺寸包含其中全部浮动；rl 的块起始在右缘，内容随右缘右移。
+        if owns_vertical_space && explicit_w.is_none() {
+            if let Some(extent) = self.vertical_floats_extent() {
+                if extent > natural_content_w {
+                    let grow = extent - resolved_content_w;
+                    natural_content_w = extent;
+                    resolved_content_w = extent;
+                    if grow > 0. && effective_wm != WritingMode::VerticalLr {
+                        self.shift_subtree_x(id, grow);
+                    }
+                }
+            }
+        }
         // 本盒块轴结束侧（rl 为左、lr 为右）：边框隔断；显式或受限宽度在流内内容之后
         // 留下的内容区余量与结束侧内边距并入留给后继兄弟的注解空白（同横排）。
         let (end_pad, end_border) = if effective_wm == WritingMode::VerticalLr {
@@ -3697,6 +3813,7 @@ impl<'a> LayoutContext<'a> {
             height: border_height,
         };
         self.box_rects.insert(id, rect);
+        self.leave_vertical_bfc(saved_vertical_space);
 
         VerticalBlockResult {
             border_width,
@@ -3732,12 +3849,62 @@ impl<'a> LayoutContext<'a> {
         let mut prev_end: f64 = 0.0;
         let mut cursor_b: f64 = 0.0;
         let mut placed: Vec<(NodeId, f64, f64)> = Vec::new();
+        // 本容器内容区块起始边在竖排 BFC 中的偏移，以及这里放下的浮动（平行流，不推进 cursor）。
+        let base = self.vertical_flow_base;
+        let mut floats_placed: Vec<(NodeId, f64, f64)> = Vec::new();
 
         for &child in children {
             if !matches!(self.dom.node(child).kind, NodeKind::Element { .. }) {
                 continue;
             }
+            if self.is_float_box(child) {
+                // 浮动的外边距盒从下一条边框边（已有内容之后加上待折叠的外边距）开始
+                // （Blink `HandleFloat` 的 `NextBorderEdge`）。
+                let rel = if placed.is_empty() {
+                    0.
+                } else {
+                    cursor_b + prev_end
+                };
+                let (start, size) = self.place_vertical_float(
+                    child,
+                    base + rel,
+                    content_y,
+                    content_height,
+                    writing_mode,
+                );
+                floats_placed.push((child, start - base, size));
+                continue;
+            }
             let is_none = self.style(child).display == Display::None;
+            // 子盒的预期块向位置（排版前）：供其内部浮动与列在 BFC 坐标中求交，并处理 clear。
+            let (expected, cleared) = if is_none {
+                (cursor_b, false)
+            } else {
+                let cs = self.style(child);
+                let (child_start, _) = order_vertical_sides(is_lr, cs.margin[1], cs.margin[3]);
+                let start_bp = if is_lr {
+                    cs.border_width[3] + cs.padding[3]
+                } else {
+                    cs.border_width[1] + cs.padding[1]
+                };
+                let offset = if placed.is_empty() {
+                    if has_start_barrier {
+                        child_start
+                    } else {
+                        0.0
+                    }
+                } else {
+                    cursor_b + collapse_margins(prev_end, child_start)
+                };
+                // CSS 2.1 §9.5.2：边框盒块起始低于被清除浮动的块结束边时产生清除间隙。
+                let clearance = self
+                    .vertical_clearance(child)
+                    .map(|c| c - base)
+                    .filter(|&c| c > offset + 1e-9);
+                let offset = clearance.unwrap_or(offset);
+                self.vertical_flow_base = base + offset + start_bp;
+                (offset, clearance.is_some())
+            };
             // 前一兄弟留下的块轴结束侧空白加上二者之间的折叠外边距，只供本子块自身的
             // 首列借用；首个子块的空白来自祖先外边距（见 `line_annotations`）。
             let saved_end = self.vertical_annotation_end;
@@ -3772,6 +3939,7 @@ impl<'a> LayoutContext<'a> {
             if self.establishes_independent_fc(child) {
                 self.vertical_annotation_end = 0.0;
             }
+            self.vertical_flow_base = base;
             let (child_start, child_end) =
                 order_vertical_sides(is_lr, res.margin_right, res.margin_left);
             let offset = if placed.is_empty() {
@@ -3783,6 +3951,12 @@ impl<'a> LayoutContext<'a> {
                 }
             } else {
                 cursor_b + collapse_margins(prev_end, child_start)
+            };
+            // 有清除间隙时边框盒块起始固定在被清除浮动之后。
+            let offset = if cleared {
+                offset.max(expected)
+            } else {
+                offset
             };
             cursor_b = offset + res.border_width;
             prev_end = child_end;
@@ -3819,6 +3993,7 @@ impl<'a> LayoutContext<'a> {
             }
         }
         self.align_vertical_block_children(&placed, content_x, resolved_w, is_lr);
+        self.align_vertical_block_children(&floats_placed, content_x, resolved_w, is_lr);
 
         let (eff_mr, eff_ml) = order_vertical_sides(is_lr, eff_start, eff_end);
         (resolved_w, natural_w, eff_mr, eff_ml)
@@ -4560,6 +4735,7 @@ impl<'a> LayoutContext<'a> {
         }
 
         let saved_log = self.collapse_log.replace(Vec::new());
+        let saved_anchors = self.inline_float_anchors.replace(Vec::new());
         self.collect_inline_children(
             container_id,
             children,
@@ -4568,6 +4744,8 @@ impl<'a> LayoutContext<'a> {
             &mut logical_buf,
             &mut prev_was_space,
         );
+        let mut float_anchors =
+            std::mem::replace(&mut self.inline_float_anchors, saved_anchors).unwrap_or_default();
         let mut collapsed =
             std::mem::replace(&mut self.collapse_log, saved_log).unwrap_or_default();
 
@@ -4590,7 +4768,15 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
+        // 块尾空白折叠后，锚点不能越过最后一个行内项。
+        for anchor in &mut float_anchors {
+            anchor.1 = anchor.1.min(items.len());
+        }
         if items.is_empty() {
+            // 没有行盒：段内浮动都是前导浮动，放在本段的起点（Blink `PositionLeadingFloats`）。
+            for &(f, _) in &float_anchors {
+                self.place_float(f, origin_x, max_width, origin_y);
+            }
             // 空白折叠使匿名行完全消失，空行内片段仍保留其流内位置。
             for mark in &collapsed {
                 if let CollapsedMark::EmptyInline { elem, .. } = mark {
@@ -4615,10 +4801,11 @@ impl<'a> LayoutContext<'a> {
         self.measure_atomics(&items, max_width);
         // 与 BFC 内的浮动相交时逐行求可用区间（Blink `LineLayoutOpportunity`），否则整段同宽。
         let (lines, slots) = if max_width.is_finite()
-            && self
-                .exclusions
-                .max_bottom()
-                .is_some_and(|bottom| bottom > origin_y)
+            && (!float_anchors.is_empty()
+                || self
+                    .exclusions
+                    .max_bottom()
+                    .is_some_and(|bottom| bottom > origin_y))
         {
             self.break_lines_around_floats(
                 container_id,
@@ -4630,6 +4817,7 @@ impl<'a> LayoutContext<'a> {
                 &mut collapsed,
                 marker_width,
                 anonymous_after_sibling,
+                &float_anchors,
             )
         } else {
             let lines = self.break_ruby_lines(
@@ -4806,12 +4994,8 @@ impl<'a> LayoutContext<'a> {
             let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
             let line_items = merged.as_ref();
             // 注音行同样需要合并祖先行内盒。基文可以继承与段落不同的字号。
-            let mut ext = self.line_extent(
-                line_items,
-                container,
-                container_style,
-                line.hyphen_owner,
-            );
+            let mut ext =
+                self.line_extent(line_items, container, container_style, line.hyphen_owner);
             // 行内标记参与首行行盒。外置标记仅在自身基线更低时向下推开内容，
             // 标记基线以下的部分不扩大列表项的首行行距。
             if idx == 0 && container_style.display == Display::ListItem {
@@ -5497,7 +5681,16 @@ impl<'a> LayoutContext<'a> {
                     max_w = max_w.max(float_left + float_right);
                     float_left = 0.;
                     float_right = 0.;
-                    self.inline_intrinsic_with_marker(id, &nodes, first_marker.take())
+                    let (mut mn, mut mx) =
+                        self.inline_intrinsic_with_marker(id, &nodes, first_marker.take());
+                    // 并入行内内容的浮动（Blink `InlineNode::ComputeMinMaxSizes`）：max-content 下
+                    // 与行内容排在同一行、宽度相加，min-content 取各自的 min-content。
+                    for &f in nodes.iter().filter(|&&n| self.is_float_box(n)) {
+                        let (fmn, fmx) = self.outer_intrinsic_contribution(f);
+                        mn = mn.max(fmn);
+                        mx += fmx.max(0.);
+                    }
+                    (mn, mx)
                 }
             };
             min_w = min_w.max(mn);
@@ -5663,6 +5856,7 @@ impl<'a> LayoutContext<'a> {
         let mut logical_buf = String::new();
         let mut prev_was_space = true;
 
+        let saved_anchors = self.inline_float_anchors.replace(Vec::new());
         self.collect_inline_items(
             container_id,
             true,
@@ -5670,13 +5864,30 @@ impl<'a> LayoutContext<'a> {
             &mut logical_buf,
             &mut prev_was_space,
         );
+        let mut float_anchors =
+            std::mem::replace(&mut self.inline_float_anchors, saved_anchors).unwrap_or_default();
 
         while items.last().is_some_and(InlineItem::is_space) {
             if let Some(popped) = items.pop() {
                 logical_buf.truncate(popped.buf_start);
             }
         }
+        for anchor in &mut float_anchors {
+            anchor.1 = anchor.1.min(items.len());
+        }
+        let is_lr = writing_mode == WritingMode::VerticalLr;
         if items.is_empty() {
+            // 只有浮动：都是前导浮动，从本容器的块起始边放置。
+            let base = self.vertical_flow_base;
+            let mut floats = Vec::new();
+            for &(f, _) in &float_anchors {
+                let (start, size) =
+                    self.place_vertical_float(f, base, content_y, max_height, writing_mode);
+                floats.push((f, start - base, size));
+            }
+            // 自然宽度为 0；建立 BFC 的容器随后按浮动范围加宽（见 `layout_vertical_block`）。
+            let total = explicit_width.unwrap_or(0.0);
+            self.align_vertical_block_children(&floats, content_x, total, is_lr);
             return 0.0;
         }
 
@@ -5710,17 +5921,53 @@ impl<'a> LayoutContext<'a> {
         let leading = line_height - font_box_width;
         let left_half_leading = leading - (leading / 2.0).floor();
 
-        let lines = self.compute_line_breaks(
-            container_id,
-            &items,
-            &logical_buf,
-            &container_style,
-            max_height,
-            true,
-            false,
-        );
+        // 与竖排 BFC 中的浮动相交，或行内内容中间有浮动时，逐列求可用高度断列。
+        let base = self.vertical_flow_base;
+        let (lines, slots, column_floats) = if max_height.is_finite()
+            && (!float_anchors.is_empty()
+                || self.vertical_floats_extent().is_some_and(|end| end > base))
+        {
+            let widths = |this: &Self, lines: &[LineInfo]| -> Vec<(f64, f64)> {
+                let (annotations, _) =
+                    this.line_annotations(container_id, lines, &items, true, is_lr, false);
+                this.vertical_column_widths(lines, &items, line_height)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, w)| (annotations.get(i).map_or(0., |a| a.gap_before), w))
+                    .collect()
+            };
+            self.break_columns_around_floats(
+                container_id,
+                &items,
+                &logical_buf,
+                &container_style,
+                content_y,
+                max_height,
+                line_height,
+                writing_mode,
+                &float_anchors,
+                &widths,
+            )
+        } else {
+            let lines = self.compute_line_breaks(
+                container_id,
+                &items,
+                &logical_buf,
+                &container_style,
+                max_height,
+                true,
+                false,
+            );
+            // 行内向尺寸不定时没有逐列区间可言：段内浮动都从本容器的块起始边放置。
+            let mut floats = Vec::new();
+            for &(f, _) in &float_anchors {
+                let (start, size) =
+                    self.place_vertical_float(f, base, content_y, max_height, writing_mode);
+                floats.push((f, start - base, size));
+            }
+            (lines, Vec::new(), floats)
+        };
         let col_count = lines.len();
-        let is_lr = writing_mode == WritingMode::VerticalLr;
         let (annotations, annot_end) =
             self.line_annotations(container_id, &lines, &items, true, is_lr, false);
         self.vertical_annotation_end = annot_end;
@@ -5739,15 +5986,18 @@ impl<'a> LayoutContext<'a> {
                     .fold(line_height, f64::max)
             })
             .collect();
+        // 浮动逐列区间：列被推过浮动时的块向下移量也计入自然宽度。
         let natural_w = column_widths.iter().sum::<f64>()
-            + annotations.iter().map(|a| a.gap_before).sum::<f64>();
+            + annotations.iter().map(|a| a.gap_before).sum::<f64>()
+            + slots.iter().take(col_count).map(|s| s.skip).sum::<f64>();
         let total_w = explicit_width.unwrap_or(natural_w);
 
         let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
         for (col_idx, line) in lines.iter().enumerate() {
             let range = &line.range;
             let width = column_widths[col_idx];
-            extra += annotations[col_idx].gap_before + width;
+            let slot = slots.get(col_idx).copied();
+            extra += annotations[col_idx].gap_before + width + slot.map_or(0., |s| s.skip);
             // rl 从右侧累计列宽；lr 从左侧累计。
             let col_offset = if is_lr {
                 extra - width
@@ -5772,6 +6022,11 @@ impl<'a> LayoutContext<'a> {
                 container_style.text_align
             };
             let indent = line_indent(&container_style, max_height, col_idx == 0);
+            // 浮动逐列排除区：本列在自己的可用高度内对齐。
+            let (content_y, max_height) = match slot {
+                Some(s) => (content_y + s.offset, s.width),
+                None => (content_y, max_height),
+            };
             let content_y = if container_style.direction == Direction::Ltr {
                 content_y + indent
             } else {
@@ -5810,6 +6065,8 @@ impl<'a> LayoutContext<'a> {
                 self.box_rects.insert(elem_id, rect);
             }
         }
+        // 段内浮动的块向位置在总宽确定后换算成物理 x（与块级子盒同一公式）。
+        self.align_vertical_block_children(&column_floats, content_x, total_w, is_lr);
 
         self.emit_vertical_space_rects(&items);
         natural_w
@@ -6067,9 +6324,10 @@ impl<'a> LayoutContext<'a> {
 
             let indent = line_indent(container_style, max_inline_size, lines.is_empty());
             // 浮动逐行排除区给出的本行宽度（缩进百分比仍相对整个内容宽度）。
-            let line_size = if vertical || for_min_content {
+            let line_size = if for_min_content {
                 max_inline_size
             } else {
+                // 竖排同样经由逐行区间读取本列的可用高度（vertical_floats.rs）。
                 self.line_width_at(lines.len(), max_inline_size)
             };
             let max_inline_size = (line_size - indent).max(0.);
@@ -6619,6 +6877,14 @@ impl<'a> LayoutContext<'a> {
             if self.is_out_of_flow(child) {
                 continue;
             }
+            // 行内内容中间的浮动：记下它之前的行内项数，由断行逐行放置（floats.rs）。
+            // 浮动对空白折叠透明，前后的空格照常折叠。
+            if self.is_float_box(child) {
+                if let Some(anchors) = self.inline_float_anchors.as_mut() {
+                    anchors.push((child, items.len()));
+                }
+                continue;
+            }
             match &self.dom.node(child).kind {
                 NodeKind::Element { tag, .. } => {
                     let is_br = tag == "br";
@@ -6930,8 +7196,9 @@ impl<'a> LayoutContext<'a> {
         while i < lines.len() {
             let line = lines[i].range.clone();
             // Blink `AvailableWidthToFit()`：可用宽度另加 1 个 LayoutUnit 的容差。
-            let available = (self.line_width_at(i, width) - line_indent(style, width, line.start == 0))
-                .max(0.0)
+            let available = (self.line_width_at(i, width)
+                - line_indent(style, width, line.start == 0))
+            .max(0.0)
                 + 1.0 / 64.0;
             let mut split: Option<(usize, InlineItem, InlineItem)> = None;
             // 行首 ruby 柱：自身比整行宽，或其后不可断开的内容使本行溢出。

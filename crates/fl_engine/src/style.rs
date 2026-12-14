@@ -18,8 +18,6 @@ pub use table_style::{Role as TableRole, TableStyle};
 mod button;
 #[path = "columns.rs"]
 mod columns;
-#[path = "shape_style.rs"]
-pub(crate) mod shape_style;
 #[path = "counters.rs"]
 mod counters;
 #[path = "effects.rs"]
@@ -38,6 +36,8 @@ mod position_style;
 mod quirks;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
+#[path = "shape_style.rs"]
+pub(crate) mod shape_style;
 #[path = "svg_color.rs"]
 pub(crate) mod svg_color;
 pub use effects::{inset_radii, Overflow};
