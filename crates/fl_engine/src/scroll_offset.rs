@@ -18,7 +18,12 @@
 //!    块末）加上容器自身的内边距（LayoutNG 的 scrollable overflow 规则）。嵌套的裁剪容器只贡献
 //!    自身边框盒。每个滚动容器的范围都记下来（[`ScrollOutcome::ranges`]），脚本据此夹取写入值、
 //!    得出 `scrollWidth` / `scrollHeight`；
-//! 2. 夹取。`ClampScrollOffsetAfterLayout` 把偏移限制在上面的范围内；
+//!    滚动条与稳定槽（`scrollbar-gutter`）位于原点一侧之前时计入滚动原点（Blink
+//!    `UpdateScrollOrigin` 的 `OriginAdjustmentForScrollbars`），而最大偏移按「溢出尺寸 − 可见
+//!    尺寸」求、可见尺寸不扣稳定槽（`ComputeScrollableSize`），所以 RTL 横排带槽时 `scrollLeft` 的
+//!    上限是负的（见 [`scroll_extent`]）；
+//! 2. 夹取。`ClampScrollOffsetAfterLayout` 把偏移限制在上面的范围内。没写过偏移的容器按初始偏移
+//!    0 夹取（RTL 带槽的容器因此初始就停在负的 `scrollLeft` 上，内容随之平移）；
 //! 3. 平移。Blink 的 ScrollTranslation 节点位于容器自身的 transform 之内、后代的 paint offset
 //!    之上。这里在定位完成之后、视觉变换之前，把被滚动的后代（盒、行内片段、文本字素簇、
 //!    显示项、旋转面）整体平移 `(−x, −y)`。这样 `fl-tree/2` 转储（即 `getBoundingClientRect` /
@@ -106,35 +111,74 @@ pub fn scroll_origin(wm: WritingMode, dir: Direction) -> ScrollOrigin {
     }
 }
 
-/// 由滚动视口、可滚动溢出边界 `[左, 上, 右, 下]` 与原点得出每轴的取值区间。
-fn range_for(client: Rect, extent: [f64; 4], origin: ScrollOrigin, axes: [bool; 2]) -> ScrollRange {
-    let axis = |on: bool, end: bool, lo: f64, hi: f64, c0: f64, c1: f64| -> [f64; 2] {
-        if !on {
-            [0.0, 0.0]
-        } else if end {
-            [(lo - c0).min(0.0), 0.0]
+/// 一个滚动容器的几何（坐标与边框盒相同，未滚动）。
+#[derive(Debug, Clone, Copy)]
+struct Scrollport {
+    /// 客户区：内边距盒扣掉滚动条与稳定槽（Blink `LayoutContentRect(kExcludeScrollbars)`）。
+    client: Rect,
+    /// 每轴的可见尺寸：内边距盒只扣真实滚动条，不扣稳定槽（Blink `ComputeScrollableSize` 的
+    /// `OverflowClipRect(...).size`，`ExcludeScrollbars(..., kExcludeScrollbarGutter)`）。
+    visible: [f64; 2],
+}
+
+/// 一个滚动容器的取值区间与可滚动溢出尺寸（`scrollWidth` / `scrollHeight`）。
+#[derive(Debug, Clone, Copy)]
+struct ScrollExtent {
+    range: ScrollRange,
+    size: [f64; 2],
+}
+
+/// 由滚动视口、可滚动溢出边界 `[左, 上, 右, 下]`（已并上客户区）与原点得出每轴的取值区间
+/// 与可滚动溢出尺寸，对齐 Blink `PaintLayerScrollableArea`：
+/// - 可滚动溢出 `overflow_rect_` 是内容与客户区的并集，原点一侧之外（与原点相对一侧的起始边外）
+///   的溢出不可达、不计入；
+/// - `UpdateScrollOrigin`：滚动原点 = −(溢出起点 − 内边距盒起点) + `OriginAdjustmentForScrollbars`
+///   （原点一侧之前的滚动条与稳定槽，即左 / 上的槽宽），最小滚动偏移为它的相反数，等于
+///   「溢出起点 − 客户区起点」；
+/// - 最大滚动偏移 = 最小值 + max(0, 溢出尺寸 − 可见尺寸)。可见尺寸不扣稳定槽，所以有槽时
+///   原点在右 / 下侧的轴最大值是 max(最小值, −槽宽之和)，不再是 0（初始偏移 0 被夹到它）。
+fn scroll_extent(
+    port: Scrollport,
+    extent: [f64; 4],
+    origin: ScrollOrigin,
+    axes: [bool; 2],
+) -> ScrollExtent {
+    let c = port.client;
+    let axis = |on: bool, end: bool, lo: f64, hi: f64, c0: f64, c1: f64, visible: f64| {
+        let (o0, o1) = if end {
+            (lo.min(c0), c1)
         } else {
-            [0.0, (hi - c1).max(0.0)]
+            (c0, hi.max(c1))
+        };
+        let size = o1 - o0;
+        if !on {
+            return ([0.0, 0.0], size);
         }
+        let min = o0 - c0;
+        ([min, min + (size - visible).max(0.0)], size)
     };
-    [
-        axis(
-            axes[0],
-            origin.x_end,
-            extent[0],
-            extent[2],
-            client.x,
-            client.x + client.width,
-        ),
-        axis(
-            axes[1],
-            origin.y_end,
-            extent[1],
-            extent[3],
-            client.y,
-            client.y + client.height,
-        ),
-    ]
+    let (x, w) = axis(
+        axes[0],
+        origin.x_end,
+        extent[0],
+        extent[2],
+        c.x,
+        c.x + c.width,
+        port.visible[0],
+    );
+    let (y, h) = axis(
+        axes[1],
+        origin.y_end,
+        extent[1],
+        extent[3],
+        c.y,
+        c.y + c.height,
+        port.visible[1],
+    );
+    ScrollExtent {
+        range: [x, y],
+        size: [w, h],
+    }
 }
 
 /// 把请求的滚动位置夹进区间（非有限值按 0）。
@@ -171,10 +215,14 @@ fn establishes_containing_block(s: &ComputedStyle) -> bool {
 /// 一次布局里滚动相关的结果（键为节点，含生成内容；导出时只保留源 DOM 节点）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ScrollOutcome {
-    /// 各滚动容器实际采用的偏移（夹取后，含 0）。只列出排版快照里带了偏移的容器。
+    /// 各滚动容器实际采用的偏移（夹取后，含 0）。列出排版快照里带了偏移的容器，以及初始偏移 0
+    /// 落在区间外、被夹成非零值的容器（稳定槽让原点在右 / 下侧的轴最大值为负）。
     pub offsets: BTreeMap<NodeId, [f64; 2]>,
     /// 各滚动容器的滚动位置取值区间（所有生成盒子的滚动容器）。
     pub ranges: BTreeMap<NodeId, ScrollRange>,
+    /// 各滚动容器的可滚动溢出尺寸（Blink `PaintLayerScrollableArea::ScrollWidth` /
+    /// `ScrollHeight`，即 `overflow_rect_` 的尺寸）。
+    pub sizes: BTreeMap<NodeId, [f64; 2]>,
     /// 视口实际采用的滚动位置。
     pub viewport_offset: [f64; 2],
     /// 视口的滚动位置取值区间。
@@ -197,15 +245,18 @@ impl LayoutContext<'_> {
         let mut out = ScrollOutcome::default();
         self.apply_viewport_scroll(root, root_wm, viewport, &mut out);
         for id in self.collect_scroll_containers(root) {
-            let Some(range) = self.scroll_range(id) else {
+            let Some(ScrollExtent { range, size }) = self.scroll_range(id) else {
                 continue;
             };
             out.ranges.insert(id, range);
-            let Some(requested) = self.dom.attr(id, SCROLL_OFFSET_ATTR).and_then(parse_offset)
-            else {
+            out.sizes.insert(id, size);
+            // 没写过偏移的容器停在初始偏移 0 夹进区间后的位置（Blink 布局后
+            // `ClampScrollOffset(GetScrollOffset())`）。
+            let requested = self.dom.attr(id, SCROLL_OFFSET_ATTR).and_then(parse_offset);
+            let offset = clamp_into(requested.unwrap_or([0.0, 0.0]), range);
+            if requested.is_none() && offset == [0.0, 0.0] {
                 continue;
-            };
-            let offset = clamp_into(requested, range);
+            }
             if offset != [0.0, 0.0] {
                 self.restick(Some(id), offset);
                 let positioned = establishes_containing_block(self.style(id));
@@ -251,7 +302,12 @@ impl LayoutContext<'_> {
         if let Some(content) = self.content_extent(vec![(root, true, true)], origin) {
             extent = union(extent, content);
         }
-        let range = range_for(client, extent, origin, [true, true]);
+        // 视口自身不预留滚动条与稳定槽（传播来的 scrollbar-gutter 未建模），可见尺寸即视口尺寸。
+        let port = Scrollport {
+            client,
+            visible: [client.width, client.height],
+        };
+        let range = scroll_extent(port, extent, origin, [true, true]).range;
         out.viewport_range = range;
         let Some(requested) = self
             .dom
@@ -344,8 +400,8 @@ impl LayoutContext<'_> {
         out
     }
 
-    /// 滚动容器的取值区间；不是滚动容器或没有盒子时为 `None`。
-    fn scroll_range(&self, id: NodeId) -> Option<ScrollRange> {
+    /// 滚动容器的取值区间与可滚动溢出尺寸；不是滚动容器或没有盒子时为 `None`。
+    fn scroll_range(&self, id: NodeId) -> Option<ScrollExtent> {
         let style = self.style(id);
         if matches!(style.display, Display::None | Display::Contents) {
             return None;
@@ -359,11 +415,25 @@ impl LayoutContext<'_> {
         }
         let rect = *self.box_rects.get(&id)?;
         let [bt, br, bb, bl] = style.border_width;
+        let padding_box = [
+            (rect.width - bl - br).max(0.0),
+            (rect.height - bt - bb).max(0.0),
+        ];
+        // 客户区扣掉滚动条与稳定槽（物理上、右、下、左）；可见尺寸只扣真实滚动条。
+        let [st, sr, sb, sl] = self.scrollbar_strut(id, style);
+        let [bar_w, bar_h] = self.scrollbar_bars(id, style);
         let client = Rect {
-            x: rect.x + bl,
-            y: rect.y + bt,
-            width: (rect.width - bl - br).max(0.0),
-            height: (rect.height - bt - bb).max(0.0),
+            x: rect.x + bl + sl,
+            y: rect.y + bt + st,
+            width: (padding_box[0] - sl - sr).max(0.0),
+            height: (padding_box[1] - st - sb).max(0.0),
+        };
+        let port = Scrollport {
+            client,
+            visible: [
+                (padding_box[0] - bar_w).max(0.0),
+                (padding_box[1] - bar_h).max(0.0),
+            ],
         };
         let origin = scroll_origin(style.writing_mode, style.direction);
         let mut extent = [
@@ -394,7 +464,7 @@ impl LayoutContext<'_> {
             }
             extent = union(extent, content);
         }
-        Some(range_for(client, extent, origin, axes))
+        Some(scroll_extent(port, extent, origin, axes))
     }
 
     /// 被滚动内容（未平移时的坐标）的边界 `[左, 上, 右, 下]`；没有内容时为 `None`。
@@ -576,17 +646,23 @@ mod tests {
             x_end: true,
             y_end: false,
         };
+        // 没有滚动条与稳定槽：可见尺寸即客户区尺寸。
+        let port = Scrollport {
+            client,
+            visible: [100.0, 50.0],
+        };
+        let range = |origin, axes| scroll_extent(port, extent, origin, axes).range;
+        assert_eq!(range(ltr, [true, true]), [[0.0, 0.0], [0.0, 30.0]]);
+        assert_eq!(range(rtl, [true, true]), [[-40.0, 0.0], [0.0, 30.0]]);
+        assert_eq!(range(rtl, [false, true]), [[0.0, 0.0], [0.0, 30.0]]);
+        // 可滚动溢出：原点一侧之外的溢出不计入（LTR 左侧的 40 不可达）。
         assert_eq!(
-            range_for(client, extent, ltr, [true, true]),
-            [[0.0, 0.0], [0.0, 30.0]]
+            scroll_extent(port, extent, ltr, [true, true]).size,
+            [100.0, 80.0]
         );
         assert_eq!(
-            range_for(client, extent, rtl, [true, true]),
-            [[-40.0, 0.0], [0.0, 30.0]]
-        );
-        assert_eq!(
-            range_for(client, extent, rtl, [false, true]),
-            [[0.0, 0.0], [0.0, 30.0]]
+            scroll_extent(port, extent, rtl, [true, true]).size,
+            [140.0, 80.0]
         );
         assert_eq!(
             clamp_into([5.0, 99.0], [[-40.0, 0.0], [0.0, 30.0]]),
@@ -596,5 +672,48 @@ mod tests {
             clamp_into([-55.0, -1.0], [[-40.0, 0.0], [0.0, 30.0]]),
             [-40.0, 0.0]
         );
+    }
+
+    #[test]
+    fn stable_gutters_shift_the_scroll_origin() {
+        // 横排 RTL、`scrollbar-gutter: stable`（左侧槽 15）：内边距盒 [5, 205]，客户区 [20, 205]，
+        // 可见尺寸 200（不扣槽）。CfT 158 实测（--hide-scrollbars）：内容 190 宽时 scrollLeft 恒为 −5，
+        // 250 宽时取 [−65, −15]，初始 −15。
+        let rtl = ScrollOrigin {
+            x_end: true,
+            y_end: false,
+        };
+        let port = Scrollport {
+            client: Rect {
+                x: 20.0,
+                y: 5.0,
+                width: 185.0,
+                height: 10.0,
+            },
+            visible: [200.0, 10.0],
+        };
+        let fits = scroll_extent(port, [15.0, 5.0, 205.0, 15.0], rtl, [true, true]);
+        assert_eq!(fits.range, [[-5.0, -5.0], [0.0, 0.0]]);
+        assert_eq!(fits.size, [190.0, 10.0]);
+        let wide = scroll_extent(port, [-45.0, 5.0, 205.0, 15.0], rtl, [true, true]);
+        assert_eq!(wide.range, [[-65.0, -15.0], [0.0, 0.0]]);
+        assert_eq!(clamp_into([0.0, 0.0], wide.range), [-15.0, 0.0]);
+        // 横排 LTR、`stable both-edges`（两侧各 15）：客户区 [20, 190]；内容 250 宽时取 [0, 50]。
+        let ltr = ScrollOrigin {
+            x_end: false,
+            y_end: false,
+        };
+        let both = Scrollport {
+            client: Rect {
+                x: 20.0,
+                y: 5.0,
+                width: 170.0,
+                height: 10.0,
+            },
+            visible: [200.0, 10.0],
+        };
+        let ltr_wide = scroll_extent(both, [20.0, 5.0, 270.0, 15.0], ltr, [true, true]);
+        assert_eq!(ltr_wide.range, [[0.0, 50.0], [0.0, 0.0]]);
+        assert_eq!(ltr_wide.size, [250.0, 10.0]);
     }
 }
