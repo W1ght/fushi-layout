@@ -3786,7 +3786,7 @@ impl<'a> LayoutContext<'a> {
             let mut radii = scale.radii(style, ribbon);
             crate::style::shadow::enqueue(scene, style, part, false);
             let color = style.background_color;
-            if style.gradient.is_some() || (color[3] != 0 && radii != [[0.; 2]; 4]) {
+            if crate::style::gradient::has_image(style) || (color[3] != 0 && radii != [[0.; 2]; 4]) {
                 let snap = |r| {
                     if scale.active {
                         r
@@ -3884,6 +3884,11 @@ impl<'a> LayoutContext<'a> {
                 for &part in parts {
                     scene.background_item(part, radii, style.background_color, transformed);
                 }
+            } else if let Some((area, inner)) =
+                crate::style::gradient::color_area(style, rect, radii, transformed)
+            {
+                // background-clip 为 padding-box / content-box 时底色只铺到对应的盒。
+                scene.background_item(area, inner, style.background_color, transformed);
             } else {
                 scene.background_item(rect, radii, style.background_color, transformed);
             }

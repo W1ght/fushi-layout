@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS Images 3/4 径向与圆锥渐变（含 repeating、结束形状尺寸关键字、位置与退化情形）回归用例</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 16px; font-family: var(--fl-font-latin); }
+div { display: inline-block; width: 100px; height: 64px; margin: 4px; vertical-align: top; }
+/* 结束形状：默认 farthest-corner 椭圆，四个尺寸关键字，圆与椭圆的显式尺寸。 */
+.e1 { background: radial-gradient(#ffb703, #023047); }
+.e2 { background: radial-gradient(closest-side at 30% 40%, #ffb703, #023047); }
+.e3 { background: radial-gradient(circle farthest-side at left 10px top 20px, #e76f51, #264653); }
+.e4 { background: radial-gradient(circle closest-corner at 70% 30%, #e76f51 0 30%, #2a9d8f); }
+.e5 { background: radial-gradient(ellipse farthest-corner at 20px 50%, white, 40%, black); }
+.e6 { background: radial-gradient(circle 24px, #fff 0 50%, #6a4c93 50%); }
+.e7 { background: radial-gradient(40px 20% at right bottom, #ff595e, #1982c4); }
+/* 退化：半径为 0 取末色；pad 模式下负偏移在 0 处插值。 */
+.e8 { background: radial-gradient(circle 0px, red, blue); }
+.e9 { background: radial-gradient(circle 40px, red -20px, yellow 20px, green); }
+/* repeating 径向：同心双圆与负起点平移。 */
+.p1 { background: repeating-radial-gradient(circle at 30% 50%, #222 0 4px, #f4f1de 4px 9px); }
+.p2 { background: repeating-radial-gradient(ellipse, #3d405b -5px, #81b29a 10px); }
+/* 圆锥：起始角、中心位置、角度与百分比色标、硬切换的色轮。 */
+.c1 { background: conic-gradient(red, yellow, lime, aqua, blue, magenta, red); }
+.c2 { background: conic-gradient(from 45deg at 30% 60%, #f94144, #90be6d 0.4turn, #577590); }
+.c3 { background: conic-gradient(#f3722c 0 25%, #f9c74f 0 50%, #43aa8b 0 75%, #277da1 0); }
+.c4 { background: conic-gradient(from -90deg, black, 30%, white); }
+.c5 { background: conic-gradient(red -90deg, blue 450deg); }
+/* repeating 圆锥与重合色标的纯色。 */
+.q1 { background: repeating-conic-gradient(#222 0 15deg, #eee 15deg 30deg); }
+.q2 { background: repeating-conic-gradient(from 10deg at 25% 25%, #06d6a0 10%, #118ab2 22%); }
+.q3 { background: repeating-conic-gradient(red 30deg, blue 30deg); }
+</style>
+</head>
+<body>
+<div class="e1"></div><div class="e2"></div><div class="e3"></div><div class="e4"></div>
+<div class="e5"></div><div class="e6"></div><div class="e7"></div><div class="e8"></div><div class="e9"></div>
+<div class="p1"></div><div class="p2"></div>
+<div class="c1"></div><div class="c2"></div><div class="c3"></div><div class="c4"></div><div class="c5"></div>
+<div class="q1"></div><div class="q2"></div><div class="q3"></div>
+</body>
+</html>

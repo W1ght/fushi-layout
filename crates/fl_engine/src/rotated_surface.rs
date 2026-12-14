@@ -129,7 +129,7 @@ impl Sequence {
                     | "details"
                     | "summary"
             )
-        ) || style.gradient.is_some()
+        ) || crate::style::gradient::has_image(style)
             || !style.shadows.is_empty()
             || style.button.is_some()
             || style.display == crate::style::Display::ListItem

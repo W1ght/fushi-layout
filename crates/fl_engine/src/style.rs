@@ -451,7 +451,8 @@ pub struct ComputedStyle {
     dark_scheme: bool,
     pub(crate) button: Option<button::Button>,
     pub background_color: [u8; 4],
-    pub(crate) gradient: Option<gradient::Gradient>,
+    /// 多层背景（渐变层与各背景属性的列表值）；全为初始值时为 None。
+    pub(crate) gradient: Option<Box<gradient::Backgrounds>>,
     pub(crate) decoration: decoration::Decoration,
     pub text_underline: bool,
     pub text_overline: bool,
