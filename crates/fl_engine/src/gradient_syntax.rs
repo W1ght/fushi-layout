@@ -3,6 +3,7 @@
 //! 另含 Blink 仍支持的 `-webkit-linear-gradient()` 旧语法（起始边与数学角度）。
 //! https://www.w3.org/TR/css-images-4/#gradients
 //! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/third_party/blink/renderer/core/css/properties/css_parsing_utils.cc
+use super::super::color_parse;
 use super::super::{
     parse_length_percentage, split_top_level, split_top_level_ws, LengthContext, LengthPercentage,
 };
@@ -77,13 +78,6 @@ impl Position {
             y: Edge::center(),
         }
     }
-
-    pub(crate) fn origin() -> Self {
-        Self {
-            x: Edge::start(),
-            y: Edge::start(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,31 +107,19 @@ pub(crate) enum Item {
     Hint(StopPos),
 }
 
+/// `in <色彩空间> [<色相方法> hue]`。
+pub(crate) type Interpolation = (Space, HueMethod);
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Gradient {
     pub(crate) kind: Kind,
     pub(crate) repeating: bool,
     pub(crate) items: Vec<Item>,
-    pub(crate) interpolation: Option<(Space, HueMethod)>,
+    /// `in <色彩空间> [<色相方法> hue]`；`None` 即 Blink 的 `kNone`（未写）。
+    pub(crate) interpolation: Option<Interpolation>,
 }
 
 impl Gradient {
-    /// 未写 `in` 时：色标全为旧式颜色用 srgb-legacy，否则用 oklab（CSS Images 4 §3.1、Blink）。
-    pub(crate) fn interpolation(&self) -> (Space, HueMethod) {
-        self.interpolation.unwrap_or_else(|| {
-            let legacy = self.items.iter().all(|item| match item {
-                Item::Stop(c, _) => c.legacy(),
-                Item::Hint(_) => true,
-            });
-            let space = if legacy {
-                Space::SrgbLegacy
-            } else {
-                Space::Oklab
-            };
-            (space, HueMethod::Shorter)
-        })
-    }
-
     pub(crate) fn parse(raw: &str, ctx: LengthContext) -> Option<Self> {
         let raw = raw.trim();
         let (name, rest) = raw.split_once('(')?;
@@ -216,25 +198,17 @@ pub(crate) fn angle(token: &str, zero: bool) -> Option<f64> {
 }
 
 /// 取出 `in <space> [<hue-method> hue]`，返回其余记号。
-fn take_interpolation(tokens: Vec<&str>) -> Option<(Vec<&str>, Option<(Space, HueMethod)>)> {
+fn take_interpolation(tokens: Vec<&str>) -> Option<(Vec<&str>, Option<Interpolation>)> {
     let Some(at) = tokens.iter().position(|t| t.eq_ignore_ascii_case("in")) else {
         return Some((tokens, None));
     };
-    let space = Space::parse(tokens.get(at + 1)?)?;
+    let space = color_parse::interpolation_space(&tokens.get(at + 1)?.to_ascii_lowercase())?;
     let mut end = at + 2;
     let mut hue = HueMethod::Shorter;
     if let (Some(m), Some(h)) = (tokens.get(at + 2), tokens.get(at + 3)) {
         if h.eq_ignore_ascii_case("hue") {
-            hue = match m.to_ascii_lowercase().as_str() {
-                "shorter" => HueMethod::Shorter,
-                "longer" => HueMethod::Longer,
-                "increasing" => HueMethod::Increasing,
-                "decreasing" => HueMethod::Decreasing,
-                _ => return None,
-            };
-            if space.hue_index().is_none() {
-                return None;
-            }
+            hue = color_parse::hue_method(&m.to_ascii_lowercase())?;
+            space.hue_index()?;
             end = at + 4;
         }
     }
@@ -247,11 +221,7 @@ fn take_interpolation(tokens: Vec<&str>) -> Option<(Vec<&str>, Option<(Space, Hu
     Some((rest, Some((space, hue))))
 }
 
-fn preamble(
-    base: &str,
-    part: &str,
-    ctx: LengthContext,
-) -> Option<(Kind, Option<(Space, HueMethod)>)> {
+fn preamble(base: &str, part: &str, ctx: LengthContext) -> Option<(Kind, Option<Interpolation>)> {
     let (rest, interp) = take_interpolation(split_top_level_ws(part))?;
     let kind = match base {
         "linear-gradient" => linear(&rest),
@@ -569,6 +539,7 @@ fn stops(parts: &[&str], conic: bool, ctx: LengthContext) -> Option<Vec<Item>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::color::{shader_interpolation, Color};
     use super::*;
 
     fn ctx() -> LengthContext {
@@ -631,18 +602,25 @@ mod tests {
 
     #[test]
     fn default_interpolation_depends_on_stop_colors() {
+        // 未写 `in`：语法上是 Blink 的 `kNone`，着色器用的空间由求值后的色标颜色决定
+        // （`Gradient::ResolveSkInterpolation`：全为旧式颜色时是 `kSRGB`，否则 `kOklab`）。
+        let space = |css: &str| {
+            let g = parse(css).unwrap();
+            assert_eq!(g.interpolation, None);
+            let black = Color::from_rgba8([0, 0, 0, 255]);
+            let colors: Vec<Color> = g
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Stop(c, _) => Some(c.resolve_exact(black)),
+                    Item::Hint(_) => None,
+                })
+                .collect();
+            shader_interpolation(g.interpolation, &colors).0
+        };
+        assert_eq!(space("linear-gradient(red, blue)"), Space::Srgb);
         assert_eq!(
-            parse("linear-gradient(red, blue)")
-                .unwrap()
-                .interpolation()
-                .0,
-            Space::SrgbLegacy
-        );
-        assert_eq!(
-            parse("linear-gradient(red, oklch(0.5 0.1 20))")
-                .unwrap()
-                .interpolation()
-                .0,
+            space("linear-gradient(red, oklch(0.5 0.1 20))"),
             Space::Oklab
         );
     }

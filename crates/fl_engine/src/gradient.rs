@@ -1,6 +1,6 @@
 //! CSS 渐变背景：语法（gradient_syntax.rs）、Blink 色标求值（gradient_resolve.rs）、
-//! Skia 着色器取色与抖动（gradient_ramp.rs）、颜色空间（gradient_color.rs）、
-//! 多层背景几何（background_layers.rs）。
+//! Skia 着色器取色与抖动（gradient_ramp.rs）、色标颜色交给着色器前的准备（gradient_color.rs；
+//! 颜色模型与运算用 color_space / color_parse）、多层背景几何（background_layers.rs）。
 //!
 //! 每个渐变层在最终定位后按设备像素栅格化，沿用 fl-display 的内嵌图片资源，
 //! 不改变显示列表协议。通用绘制端在这里逐像素着色；Windows 原生端
@@ -274,7 +274,10 @@ fn vector_gradient(
     if p0 != [0., 0.]
         || p1 != [0., h1 as f32]
         || stops.repeat
-        || stops.space != ramp::SkSpace::Destination
+        || !matches!(
+            stops.space,
+            ramp::SkSpace::Destination | ramp::SkSpace::Srgb
+        )
         || stops.pos.len() > 256
         || stops.pos.iter().any(|t| !(0. ..=1.).contains(t))
         || stops.pos.windows(2).any(|p| p[0] >= p[1])
@@ -323,7 +326,7 @@ pub(crate) fn enqueue(
         return;
     }
     let input = box_input(style, rect, radii, transformed);
-    let current = style.color;
+    let current = style.current_color();
     let count = bg.images.len();
     // 第一层在最上面：从列表末项开始绘制。
     for i in (0..count).rev() {

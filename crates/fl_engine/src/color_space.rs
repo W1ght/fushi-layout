@@ -54,6 +54,11 @@ impl Space {
         }
     }
 
+    /// Blink `Color::IsLegacyColorSpace`：`rgb()` / 十六进制 / 命名颜色、`hsl()`、`hwb()`。
+    pub(crate) fn is_legacy(self) -> bool {
+        matches!(self, Space::SrgbLegacy | Space::Hsl | Space::Hwb)
+    }
+
     fn lightness_first(self) -> bool {
         matches!(self, Space::Lab | Space::Oklab | Space::Lch | Space::Oklch)
     }
@@ -100,14 +105,14 @@ pub(crate) enum HueMethod {
 
 /// `skcms_TransferFunction`：sRGB 型分段函数。
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Tf {
-    g: f32,
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    e: f32,
-    f: f32,
+pub(crate) struct Tf {
+    pub(crate) g: f32,
+    pub(crate) a: f32,
+    pub(crate) b: f32,
+    pub(crate) c: f32,
+    pub(crate) d: f32,
+    pub(crate) e: f32,
+    pub(crate) f: f32,
 }
 
 const fn tf(g: f32, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Tf {
@@ -123,7 +128,7 @@ const fn tf(g: f32, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Tf {
 }
 
 /// `SkNamedTransferFn::kSRGB`：`(float)(1/1.055)` 等按双精度求值后截成单精度。
-const TF_SRGB: Tf = tf(
+pub(crate) const TF_SRGB: Tf = tf(
     2.4,
     (1.0f64 / 1.055) as f32,
     (0.055f64 / 1.055) as f32,
@@ -133,11 +138,11 @@ const TF_SRGB: Tf = tf(
     0.0,
 );
 const TF_LINEAR: Tf = tf(1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-const TF_2DOT2: Tf = tf(2.2, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-const TF_REC2020: Tf = tf(2.22222, 0.909672, 0.0903276, 0.222222, 0.0812429, 0.0, 0.0);
-const TF_PROPHOTO: Tf = tf(1.8, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+pub(crate) const TF_2DOT2: Tf = tf(2.2, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+pub(crate) const TF_REC2020: Tf = tf(2.22222, 0.909672, 0.0903276, 0.222222, 0.0812429, 0.0, 0.0);
+pub(crate) const TF_PROPHOTO: Tf = tf(1.8, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 
-const IDENTITY: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+pub(crate) const IDENTITY: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 /// `SkFixedToFloat`：16.16 定点除以 2^16，结果精确。
 fn fixed(x: i32) -> f32 {
@@ -145,7 +150,7 @@ fn fixed(x: i32) -> f32 {
 }
 
 /// `SkNamedGamut::kSRGB`（ICC 16.16 定点值）。
-fn gamut_srgb() -> M3 {
+pub(crate) fn gamut_srgb() -> M3 {
     [
         [fixed(0x6FA2), fixed(0x6299), fixed(0x24A0)],
         [fixed(0x38F5), fixed(0xB785), fixed(0x0F84)],
@@ -154,7 +159,7 @@ fn gamut_srgb() -> M3 {
 }
 
 /// `SkNamedGamut::kAdobeRGB`。
-fn gamut_a98() -> M3 {
+pub(crate) fn gamut_a98() -> M3 {
     [
         [fixed(0x9c18), fixed(0x348d), fixed(0x2631)],
         [fixed(0x4fa5), fixed(0xa02c), fixed(0x102f)],
@@ -162,13 +167,13 @@ fn gamut_a98() -> M3 {
     ]
 }
 
-const GAMUT_DISPLAY_P3: M3 = [
+pub(crate) const GAMUT_DISPLAY_P3: M3 = [
     [0.515102, 0.291965, 0.157153],
     [0.241182, 0.692236, 0.0665819],
     [-0.00104941, 0.0418818, 0.784378],
 ];
 
-const GAMUT_REC2020: M3 = [
+pub(crate) const GAMUT_REC2020: M3 = [
     [0.673459, 0.165661, 0.125100],
     [0.279033, 0.675338, 0.0456288],
     [-0.00193139, 0.0299794, 0.797162],
@@ -184,7 +189,7 @@ fn mat_apply(m: &M3, v: V3) -> V3 {
 }
 
 /// `skcms_Matrix3x3_concat(A, B)` = A·B。
-fn mat_concat(a: &M3, b: &M3) -> M3 {
+pub(crate) fn mat_concat(a: &M3, b: &M3) -> M3 {
     let mut m = [[0.0f32; 3]; 3];
     for (r, row) in m.iter_mut().enumerate() {
         for (c, cell) in row.iter_mut().enumerate() {
@@ -195,7 +200,7 @@ fn mat_concat(a: &M3, b: &M3) -> M3 {
 }
 
 /// `skcms_Matrix3x3_invert`：内部用双精度，结果截回单精度。
-fn mat_invert(src: &M3) -> Option<M3> {
+pub(crate) fn mat_invert(src: &M3) -> Option<M3> {
     let a00 = f64::from(src[0][0]);
     let a01 = f64::from(src[1][0]);
     let a02 = f64::from(src[2][0]);
@@ -320,7 +325,7 @@ fn d65_to_d50() -> M3 {
 }
 
 /// `SkNamedPrimaries::kProPhotoRGB.toXYZD50`。
-fn gamut_prophoto() -> M3 {
+pub(crate) fn gamut_prophoto() -> M3 {
     primaries_to_xyzd50(
         0.7347, 0.2653, 0.1596, 0.8404, 0.0366, 0.0001, 0.34567, 0.35850,
     )
@@ -473,7 +478,7 @@ fn tf_eval_skcms(t: &Tf, x: f32) -> f32 {
 }
 
 /// `skcms_TransferFunction_invert`（C 版）的 sRGB 型分支。
-fn tf_invert_skcms(src: &Tf) -> Option<Tf> {
+pub(crate) fn tf_invert_skcms(src: &Tf) -> Option<Tf> {
     if !srgbish(src) {
         return None;
     }
@@ -894,6 +899,25 @@ impl Color {
         }
     }
 
+    /// Blink `Color::HasNoneParams`：任一分量或 alpha 为 `none`。
+    pub(crate) fn has_none(&self) -> bool {
+        self.none.contains(&true) || self.alpha_none
+    }
+
+    /// Blink `Color::IsLegacy`：旧式颜色空间且没有 `none` 分量。
+    pub(crate) fn is_legacy(&self) -> bool {
+        self.space.is_legacy() && !self.has_none()
+    }
+
+    /// Blink `Color::GetColorInterpolationSpace`：旧式颜色在 srgb-legacy 中插值，其余用 oklab。
+    pub(crate) fn interpolation_space(&self) -> Space {
+        if self.is_legacy() {
+            Space::SrgbLegacy
+        } else {
+            Space::Oklab
+        }
+    }
+
     /// Blink `Color::FromColorSpace`：钳制 alpha、亮度与色度。
     pub(crate) fn from_space(space: Space, p: [Option<f32>; 3], alpha: Option<f32>) -> Self {
         let mut c = Color {
@@ -1223,6 +1247,13 @@ impl Color {
         let mut result = Color::interpolate(space, hue, c1, c2, percentage);
         result.alpha *= alpha_multiplier;
         result
+    }
+
+    /// Blink `Color::ToGradientStopSkColor4f`：不做色域映射的扩展 sRGB 直通色（色域映射留给 Skia
+    /// 逐像素处理），alpha 原样。
+    pub(crate) fn to_gradient_stop(self) -> [f32; 4] {
+        let [r, g, b] = self.to_srgb(false);
+        [r, g, b, self.alpha]
     }
 
     /// `toSkColor4f()`（不做色域映射）后按 Skia `Sk4f_toL32` 量化为直通 RGBA8：

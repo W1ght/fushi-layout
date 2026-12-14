@@ -8,11 +8,16 @@
 //!
 //! https://github.com/google/skia/blob/main/src/shaders/gradients/SkGradientBaseShader.cpp
 //! https://github.com/google/skia/blob/main/src/opts/SkRasterPipeline_opts.h
+use super::super::color_space::{
+    gamut_a98, gamut_prophoto, gamut_srgb, mat_concat, mat_invert, tf_invert_skcms, Tf,
+    GAMUT_DISPLAY_P3, GAMUT_REC2020, IDENTITY, M3, TF_2DOT2, TF_PROPHOTO, TF_REC2020, TF_SRGB,
+};
 use super::color::{HueMethod, Space};
 use fl_blur::pipeline::{mad, nmad};
 
-/// Skia `SkGradient::Interpolation::ColorSpace`。Blink 把 xyz 系映射为 srgb-linear，
-/// 旧式 sRGB 映射为 Destination（直接在目标空间里按预乘插值）。
+/// Skia `SkGradient::Interpolation::ColorSpace`。Blink（`Gradient::ResolveSkInterpolation`）把
+/// xyz 系与 display-p3-linear 映射为 srgb-linear，srgb 与 srgb-legacy 都映射为 srgb；
+/// `Destination` 只在着色器内部（单色）与单测中使用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SkSpace {
     Destination,
@@ -33,12 +38,13 @@ pub(crate) enum SkSpace {
 impl SkSpace {
     pub(crate) fn from_css(space: Space) -> Self {
         match space {
-            Space::SrgbLegacy => Self::Destination,
-            Space::Srgb => Self::Srgb,
-            Space::SrgbLinear | Space::XyzD50 | Space::XyzD65 => Self::SrgbLinear,
+            Space::SrgbLegacy | Space::Srgb => Self::Srgb,
+            Space::SrgbLinear | Space::DisplayP3Linear | Space::XyzD50 | Space::XyzD65 => {
+                Self::SrgbLinear
+            }
             Space::DisplayP3 => Self::DisplayP3,
             Space::A98Rgb => Self::A98Rgb,
-            Space::ProphotoRgb => Self::ProphotoRgb,
+            Space::ProPhotoRgb => Self::ProphotoRgb,
             Space::Rec2020 => Self::Rec2020,
             Space::Lab => Self::Lab,
             Space::Oklab => Self::Oklab,
@@ -65,113 +71,19 @@ pub(crate) struct Stops {
 }
 
 // ---------------- 参数化传递函数（skcms_TransferFunction） ----------------
+// 传递函数与色域矩阵的参数、求逆（`skcms_TransferFunction_invert` / `skcms_Matrix3x3_invert`）
+// 和矩阵乘（`skcms_Matrix3x3_concat`）都用 color_space 里的 skcms 移植，这里只有流水线阶段。
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Tf {
-    g: f32,
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    e: f32,
-    f: f32,
-}
-
-const SRGB_TF: Tf = Tf {
-    g: 2.4,
-    a: (1. / 1.055) as f32,
-    b: (0.055 / 1.055) as f32,
-    c: (1. / 12.92) as f32,
-    d: 0.04045,
-    e: 0.,
-    f: 0.,
-};
-const REC2020_TF: Tf = Tf {
-    g: 2.22222,
-    a: 0.909672,
-    b: 0.0903276,
-    c: 0.222222,
-    d: 0.0812429,
-    e: 0.,
-    f: 0.,
-};
-const PROPHOTO_TF: Tf = Tf {
-    g: 1.8,
-    a: 1.,
-    b: 0.,
-    c: 0.,
-    d: 0.,
-    e: 0.,
-    f: 0.,
-};
-const GAMMA22_TF: Tf = Tf {
-    g: 2.2,
-    a: 1.,
-    b: 0.,
-    c: 0.,
-    d: 0.,
-    e: 0.,
-    f: 0.,
-};
-
-impl Tf {
-    fn eval64(&self, x: f64) -> f64 {
-        let [g, a, b, c, d, e, f] =
-            [self.g, self.a, self.b, self.c, self.d, self.e, self.f].map(f64::from);
-        if x < d {
-            c * x + f
-        } else {
-            libm::pow(a * x + b, g) + e
-        }
-    }
-
-    /// `skcms_TransferFunction_invert`，并按原实现微调 e / f 使 inv(src(1)) == 1。
-    fn invert(&self) -> Self {
-        let [g, a, b, c, d, e, f] =
-            [self.g, self.a, self.b, self.c, self.d, self.e, self.f].map(f64::from);
-        let mut inv = [0f64; 7]; // g a b c d e f
-        inv[4] = c * d + f;
-        if inv[4] > 0. {
-            inv[3] = 1. / c;
-            inv[6] = -f / c;
-        }
-        let k = libm::pow(a, -g);
-        inv[0] = 1. / g;
-        inv[1] = k;
-        inv[2] = -k * e;
-        inv[5] = -b / a;
-        if inv[1] * inv[4] + inv[2] < 0. {
-            inv[2] = -inv[1] * inv[4];
-        }
-        let s = self.eval64(1.);
-        if s < inv[4] {
-            inv[6] = 1. - inv[3] * s;
-        } else {
-            inv[5] = 1. - libm::pow(inv[1] * s + inv[2], inv[0]);
-        }
-        let v = inv.map(|x| x as f32);
-        Self {
-            g: v[0],
-            a: v[1],
-            b: v[2],
-            c: v[3],
-            d: v[4],
-            e: v[5],
-            f: v[6],
-        }
-    }
-
-    /// 光栅管线的 `parametric` 级（`strip_sign` / `apply_sign` 按位处理符号），幂函数用近似 pow。
-    fn apply(&self, v: f32) -> f32 {
-        let sign = v.to_bits() & 0x8000_0000;
-        let x = f32::from_bits(v.to_bits() ^ sign);
-        let r = if x <= self.d {
-            mad(self.c, x, self.f)
-        } else {
-            approx_powf(mad(self.a, x, self.b), self.g) + self.e
-        };
-        f32::from_bits(sign | r.to_bits())
-    }
+/// 光栅管线的 `parametric` 级（`strip_sign` / `apply_sign` 按位处理符号），幂函数用近似 pow。
+fn parametric(tf: &Tf, v: f32) -> f32 {
+    let sign = v.to_bits() & 0x8000_0000;
+    let x = f32::from_bits(v.to_bits() ^ sign);
+    let r = if x <= tf.d {
+        mad(tf.c, x, tf.f)
+    } else {
+        approx_powf(mad(tf.a, x, tf.b), tf.g) + tf.e
+    };
+    f32::from_bits(sign | r.to_bits())
 }
 
 // 光栅流水线的近似 log2 / pow2（`SkRasterPipeline_opts.h`），`nmad` 按全仓统一的指令集档位。
@@ -203,58 +115,28 @@ fn approx_powf(x: f32, y: f32) -> f32 {
     }
 }
 
-// ---------------- 色域矩阵（toXYZD50，skcms / SkNamedGamut） ----------------
+// ---------------- 中间色彩空间（SkGradientBaseShader `intermediate_color_space`） ----------------
 
-type M3 = [[f64; 3]; 3];
-const G_SRGB: M3 = [
-    [0.436065674, 0.385147095, 0.143066406],
-    [0.222488403, 0.716873169, 0.060607910],
-    [0.013916016, 0.097076416, 0.714096069],
-];
-const G_ADOBE: M3 = [
-    [0.60974, 0.20528, 0.14919],
-    [0.31111, 0.62567, 0.06322],
-    [0.01947, 0.06087, 0.74457],
-];
-const G_P3: M3 = [
-    [0.515102, 0.291965, 0.157153],
-    [0.241182, 0.692236, 0.0665819],
-    [-0.00104941, 0.0418818, 0.784378],
-];
-const G_REC2020: M3 = [
-    [0.673459, 0.165661, 0.125100],
-    [0.279033, 0.675338, 0.0456288],
-    [-0.00193139, 0.0299794, 0.797162],
-];
-const G_PROPHOTO: M3 = [
-    [0.7976749, 0.1351917, 0.0313534],
-    [0.2880402, 0.7118741, 0.0000857],
-    [0.0, 0.0, 0.8252100],
-];
-const G_XYZ: M3 = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
-
-fn concat(a: &M3, b: &M3) -> M3 {
-    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
-}
-
-/// 中间色彩空间：插值前色标换入的空间，插值后再换回目标 sRGB。
+/// 中间色彩空间：插值前色标换入的空间，插值后再换回目标 sRGB。`tf` 为 `None` 即线性。
 #[derive(Clone, Copy)]
 struct Intermediate {
     tf: Option<Tf>,
-    gamut: &'static M3,
+    gamut: M3,
 }
 
 fn intermediate(space: SkSpace) -> Intermediate {
     let (tf, gamut) = match space {
         SkSpace::Destination | SkSpace::Srgb | SkSpace::Hsl | SkSpace::Hwb => {
-            (Some(SRGB_TF), &G_SRGB)
+            (Some(TF_SRGB), gamut_srgb())
         }
-        SkSpace::SrgbLinear | SkSpace::Oklab | SkSpace::Oklch => (None, &G_SRGB),
-        SkSpace::Lab | SkSpace::Lch => (None, &G_XYZ),
-        SkSpace::DisplayP3 => (Some(SRGB_TF), &G_P3),
-        SkSpace::Rec2020 => (Some(REC2020_TF), &G_REC2020),
-        SkSpace::ProphotoRgb => (Some(PROPHOTO_TF), &G_PROPHOTO),
-        SkSpace::A98Rgb => (Some(GAMMA22_TF), &G_ADOBE),
+        SkSpace::SrgbLinear | SkSpace::Oklab | SkSpace::Oklch => (None, gamut_srgb()),
+        // `SkNamedGamut::kXYZ`。
+        SkSpace::Lab | SkSpace::Lch => (None, IDENTITY),
+        SkSpace::DisplayP3 => (Some(TF_SRGB), GAMUT_DISPLAY_P3),
+        SkSpace::Rec2020 => (Some(TF_REC2020), GAMUT_REC2020),
+        // `SkNamedPrimaries::kProPhotoRGB.toXYZD50`（skcms_PrimariesToXYZD50）。
+        SkSpace::ProphotoRgb => (Some(TF_PROPHOTO), gamut_prophoto()),
+        SkSpace::A98Rgb => (Some(TF_2DOT2), gamut_a98()),
     };
     Intermediate { tf, gamut }
 }
@@ -262,13 +144,13 @@ fn intermediate(space: SkSpace) -> Intermediate {
 /// `SkColorSpaceXformSteps`：线性化、色域矩阵、编码，相同的部分跳过。
 struct Xform {
     linearize: Option<Tf>,
-    gamut: Option<[[f32; 3]; 3]>,
+    gamut: Option<M3>,
     encode: Option<Tf>,
 }
 
 impl Xform {
     fn new(src: Intermediate, dst: Intermediate) -> Self {
-        let same_gamut = std::ptr::eq(src.gamut, dst.gamut) || src.gamut == dst.gamut;
+        let same_gamut = src.gamut == dst.gamut;
         if same_gamut && src.tf == dst.tf {
             return Self {
                 linearize: None,
@@ -276,28 +158,37 @@ impl Xform {
                 encode: None,
             };
         }
+        // `SkColorSpace::gamutTransformTo`：`concat(dst.fFromXYZD50, src.fToXYZD50)`，逆矩阵与
+        // 逆传递函数由 `computeLazyDstFields` 求得，失败时退回 sRGB 的。
         let gamut = (!same_gamut).then(|| {
-            let m = concat(&super::color::invert(dst.gamut), src.gamut);
-            m.map(|row| row.map(|v| v as f32))
+            let from_xyz = mat_invert(&dst.gamut)
+                .or_else(|| mat_invert(&gamut_srgb()))
+                .unwrap_or(IDENTITY);
+            mat_concat(&from_xyz, &src.gamut)
+        });
+        let encode = dst.tf.map(|tf| {
+            tf_invert_skcms(&tf)
+                .or_else(|| tf_invert_skcms(&TF_SRGB))
+                .unwrap_or(tf)
         });
         Self {
             linearize: src.tf,
             gamut,
-            encode: dst.tf.map(|tf| tf.invert()),
+            encode,
         }
     }
 
     fn apply(&self, c: [f32; 3]) -> [f32; 3] {
         let mut v = c;
         if let Some(tf) = &self.linearize {
-            v = v.map(|x| tf.apply(x));
+            v = v.map(|x| parametric(tf, x));
         }
         if let Some(m) = &self.gamut {
             // matrix_3x3 级：`mad(r, m0, mad(g, m3, b * m6))`，最内层是 b 项。
             v = std::array::from_fn(|i| mad(v[0], m[i][0], mad(v[1], m[i][1], v[2] * m[i][2])));
         }
         if let Some(tf) = &self.encode {
-            v = v.map(|x| tf.apply(x));
+            v = v.map(|x| parametric(tf, x));
         }
         v
     }
@@ -469,7 +360,10 @@ fn css_hsl_to_srgb([h, s, l]: [f32; 3]) -> [f32; 3] {
     [0f32, 8., 4.].map(|n| {
         let x = n + h * 12.;
         let k = x - libm::floorf(x * (1. / 12.)) * 12.;
-        l - a * (k - 3.).min(9. - k).min(1.).max(-1.)
+        // 不能换成 `clamp`：NaN 经 `min` / `max` 得界值（`clamp` 会保留 NaN）。
+        #[allow(clippy::manual_clamp)]
+        let t = (k - 3.).min(9. - k).min(1.).max(-1.);
+        l - a * t
     })
 }
 
@@ -547,6 +441,52 @@ fn sub(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|i| a[i] - b[i])
 }
 
+/// `SkColor4fXformer` 第 4 步：按色相方法逐个调整后一个色标的色相，并把调整量累加到之后的
+/// 色标上（单精度，与 Skia 相同）。
+fn fix_hues(hues: &mut [f32], method: HueMethod, first_implicit: bool, last_implicit: bool) {
+    let count = hues.len();
+    let mut delta = 0f32;
+    for i in 0..count.saturating_sub(1) {
+        let h1 = hues[i];
+        let mut h2 = hues[i + 1] + delta;
+        match method {
+            HueMethod::Shorter => {
+                if h2 - h1 > 180. {
+                    h2 -= 360.;
+                    delta -= 360.;
+                } else if h2 - h1 < -180. {
+                    h2 += 360.;
+                    delta += 360.;
+                }
+            }
+            HueMethod::Longer => {
+                if (i == 0 && first_implicit) || (i == count - 2 && last_implicit) {
+                    // 隐式补的首尾色标不引入整圈（skbug.com/40044215）。
+                } else if 0. < h2 - h1 && h2 - h1 < 180. {
+                    h2 -= 360.;
+                    delta -= 360.;
+                } else if -180. < h2 - h1 && h2 - h1 <= 0. {
+                    h2 += 360.;
+                    delta += 360.;
+                }
+            }
+            HueMethod::Increasing => {
+                if h2 < h1 {
+                    h2 += 360.;
+                    delta += 360.;
+                }
+            }
+            HueMethod::Decreasing => {
+                if h1 < h2 {
+                    h2 -= 360.;
+                    delta -= 360.;
+                }
+            }
+        }
+        hues[i + 1] = h2;
+    }
+}
+
 impl Shader {
     pub(crate) fn new(stops: &Stops) -> Option<Self> {
         let n = stops.colors.len();
@@ -574,11 +514,19 @@ impl Shader {
         let count = n + usize::from(needs_last);
         let step = stops.pos[start.min(n - 1)] - prev;
         let mut uniform = true;
+        // Skia `fFirstStopIsImplicit` / `fLastStopIsImplicit`（色相方法 longer 用到）：末色标之前
+        // 已被钉到 1 时，末尾补的色标不再算隐式。
+        let first_implicit = needs_first;
+        let mut last_implicit = needs_last;
         for i in start..count {
             let curr = if i == n {
                 1.
             } else {
-                stops.pos[i].clamp(prev, 1.)
+                let curr = stops.pos[i].clamp(prev, 1.);
+                if curr == 1. {
+                    last_implicit = false;
+                }
+                curr
             };
             uniform &= (step - (curr - prev)).abs() <= 1. / 4096.;
             pos.push(curr);
@@ -627,10 +575,10 @@ impl Shader {
             positions = Some(out_pos);
         }
         if space.polar() {
-            for i in 1..xformed.len() {
-                let h1 = f64::from(xformed[i - 1][0]);
-                let h2 = f64::from(xformed[i][0]);
-                xformed[i][0] = super::color::fix_hues(h1, h2, stops.hue).1 as f32;
+            let mut hues: Vec<f32> = xformed.iter().map(|c| c[0]).collect();
+            fix_hues(&mut hues, stops.hue, first_implicit, last_implicit);
+            for (c, h) in xformed.iter_mut().zip(hues) {
+                c[0] = h;
             }
         }
         let prepared: Vec<[f32; 4]> = xformed.iter().map(|c| premul(*c, space.polar())).collect();
@@ -746,7 +694,9 @@ impl Shader {
             }
         };
         let c: [f32; 4] = std::array::from_fn(|i| mad(t, f[i], b[i]));
-        if self.space == SkSpace::Destination {
+        // srgb 的中间空间就是目标 sRGB：`AppendInterpolatedToDstStages` 不为它加 `unpremul`，
+        // `SkColorSpaceXformSteps` 没有线性化 / 色域 / 编码步骤，预乘与去预乘也随之省去。
+        if matches!(self.space, SkSpace::Destination | SkSpace::Srgb) {
             return c;
         }
         // 去预乘（极坐标空间跳过色相）、换回 sRGB、再预乘。
@@ -820,6 +770,23 @@ mod tests {
         .unwrap();
         assert_eq!(s.shade(0.499)[0], 1.);
         assert_eq!(s.shade(0.5)[2], 1.);
+    }
+
+    #[test]
+    fn hue_methods_follow_css_color_4() {
+        let fixed = |h1: f32, h2: f32, method| {
+            let mut h = [h1, h2];
+            fix_hues(&mut h, method, false, false);
+            (h[0], h[1])
+        };
+        assert_eq!(fixed(10., 350., HueMethod::Shorter), (10., -10.));
+        assert_eq!(fixed(10., 350., HueMethod::Longer), (10., 350.));
+        assert_eq!(fixed(350., 10., HueMethod::Increasing), (350., 370.));
+        assert_eq!(fixed(10., 350., HueMethod::Decreasing), (10., -10.));
+        // 调整量累加到之后的色标；隐式补的首色标不为 longer 引入整圈。
+        let mut h = [0., 90., 180.];
+        fix_hues(&mut h, HueMethod::Longer, true, false);
+        assert_eq!(h, [0., 90., -180.]);
     }
 
     #[test]
