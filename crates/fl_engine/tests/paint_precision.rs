@@ -49,11 +49,18 @@ fn pair_adjustment_rounds_separately_from_the_nominal_advance() {
     let dom = DomTree::parse(
         r#"<!doctype html><style>@font-face{font-family:test;src:url(../../conformance/fonts/files/NotoSerif.ttf)}body{margin:0;font-family:test}</style><body>Fo</body>"#,
     );
-    let (_, _, frame) = render_frame(
-        dom,
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        &options(),
-        &Axes::default(),
+    // 期望值按 DirectWrite 的标称前进（单精度缩放后截断到 16.16）推导；FreeType 模型见
+    // tests/glyph_metrics.rs。
+    let (_, _, frame) = fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+        || {
+            render_frame(
+                dom,
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                &options(),
+                &Axes::default(),
+            )
+        },
     )
     .unwrap();
     let pos = frame

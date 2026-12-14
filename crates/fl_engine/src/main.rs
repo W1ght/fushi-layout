@@ -147,7 +147,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut line_height = "normal".to_owned();
     let mut matrix_injection = MatrixInjection::Layer;
     let mut hyphen_data_dir: Option<std::path::PathBuf> = None;
-    let mut glyph_metrics = fl_engine::glyph_metrics::initial_backend();
+    // 环境变量非法时报错退出，而不是在首次排版初始化线程后端时 panic。
+    let mut glyph_metrics = fl_engine::glyph_metrics::try_initial_backend()?;
 
     let mut i: usize = 0;
     while i < argv.len() {

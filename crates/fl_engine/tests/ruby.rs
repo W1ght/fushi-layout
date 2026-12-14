@@ -186,10 +186,16 @@ fn ruby_layout_unit_remainder_does_not_widen_last_glyph() {
     let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
       <style>body{font-family:var(--fl-font-japanese);font-size:25px;margin:0}</style>
       <body><ruby>漢字<rt>かんじ</rt></ruby></body>"#;
-    let frame = render_html(
-        html,
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts"),
-        &options(),
+    // 期望值按 DirectWrite 的整数前进宽度推导；FreeType 模型见 tests/glyph_metrics.rs。
+    let frame = fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+        || {
+            render_html(
+                html,
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts"),
+                &options(),
+            )
+        },
     )
     .unwrap();
     let ruby = &frame.layout_dump.root.children[1].children[0];

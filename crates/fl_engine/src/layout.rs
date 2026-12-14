@@ -248,6 +248,10 @@ struct LayoutContext<'a> {
     vertical_annotation_space: f64,
     /// 竖排中与 [`Self::horizontal_annotation_end`] 对应的块轴结束侧注解空白。
     vertical_annotation_end: f64,
+    /// 即将排版的匿名块之前已有流内兄弟（块排版设置，行内排版开始时取走）。匿名块自身
+    /// 没有内边距与边框，此时首行只能借用前一兄弟留下的空白，父盒起始内边距与祖先外边距
+    /// 都已被前一兄弟占据。
+    anonymous_after_sibling: bool,
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     display_items: PaintRuns,
     tracks: column_layout::Tracks,
@@ -497,6 +501,7 @@ pub(crate) fn layout_scene(
         horizontal_annotation_end: 0.0,
         vertical_annotation_space: 0.0,
         vertical_annotation_end: 0.0,
+        anonymous_after_sibling: false,
         text_clusters: BTreeMap::new(),
         display_items: PaintRuns::default(),
         tracks: column_layout::Tracks {
@@ -1412,16 +1417,20 @@ impl<'a> LayoutContext<'a> {
             }
         };
 
-        // 本盒块轴结束侧：边框隔断，内边距并入留给后继兄弟的注解空白。
-        self.horizontal_annotation_end = if multicol || scroll_container || bb > 0.0 {
-            0.0
-        } else {
-            self.horizontal_annotation_end + pb
-        };
         self.container_inline_width = saved_container_w;
 
         let raw_content_h = explicit_height.unwrap_or(flow.content_height);
         let resolved_content_h = self.clamp_content_height(raw_content_h, &style, None, vp);
+
+        // 本盒块轴结束侧：边框隔断；显式或受限高度在流内内容之后留下的内容区余量、
+        // 以及结束侧内边距，都并入留给后继兄弟的注解空白。内容溢出内容区时余量为负，
+        // 抵扣末行留下的空白但不低于零。
+        self.horizontal_annotation_end = if multicol || scroll_container || bb > 0.0 {
+            0.0
+        } else {
+            (self.horizontal_annotation_end + resolved_content_h - flow.content_height).max(0.0)
+                + pb
+        };
 
         // HTML Living Standard §15.5.4 / Blink `LayoutButton`：`<button>` 内部流内容在内容区垂直居中。
         let mut first_baseline = flow.first_baseline;
@@ -1882,6 +1891,7 @@ impl<'a> LayoutContext<'a> {
             };
             let prev_annot_end = std::mem::take(&mut self.horizontal_annotation_end);
             let anonymous = matches!(entry, FlowEntry::Anonymous(_));
+            self.anonymous_after_sibling = anonymous && !leading;
             let start_guess = temp_origin_y + cursor;
             let (res, actual_top, nodes) = match entry {
                 FlowEntry::Block(child) => {
@@ -3432,7 +3442,7 @@ impl<'a> LayoutContext<'a> {
         let saved_height = self.height_override.insert(id, avail_content_h);
         let content_x = origin_x + bl + pl;
 
-        let (resolved_content_w, eff_mr, eff_ml) = if has_block_child {
+        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) = if has_block_child {
             self.layout_vertical_block_children(
                 id,
                 &children,
@@ -3455,9 +3465,10 @@ impl<'a> LayoutContext<'a> {
                 explicit_w,
                 effective_wm,
             );
-            (explicit_w.unwrap_or(natural_w), mr, ml)
+            (explicit_w.unwrap_or(natural_w), natural_w, mr, ml)
         };
-        // 本盒块轴结束侧（rl 为左、lr 为右）：边框隔断，内边距并入留给后继兄弟的注解空白。
+        // 本盒块轴结束侧（rl 为左、lr 为右）：边框隔断；显式或受限宽度在流内内容之后
+        // 留下的内容区余量与结束侧内边距并入留给后继兄弟的注解空白（同横排）。
         let (end_pad, end_border) = if effective_wm == WritingMode::VerticalLr {
             (pr, br)
         } else {
@@ -3466,7 +3477,9 @@ impl<'a> LayoutContext<'a> {
         self.vertical_annotation_end = if end_border > 0.0 {
             0.0
         } else {
-            self.vertical_annotation_end + end_pad
+            (self.vertical_annotation_end + constrain(resolved_content_w) - natural_content_w)
+                .max(0.0)
+                + end_pad
         };
         if let Some(prev) = saved_v_annot {
             (self.vertical_annotation_space, self.vertical_annotation_end) = prev;
@@ -3506,6 +3519,7 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 排竖排块级子盒，返回（解析后的内容宽度、子盒自然撑开的内容宽度、右外边距、左外边距）。
     #[allow(clippy::too_many_arguments)]
     fn layout_vertical_block_children(
         &mut self,
@@ -3520,7 +3534,7 @@ impl<'a> LayoutContext<'a> {
         has_right_barrier: bool,
         has_left_barrier: bool,
         writing_mode: WritingMode,
-    ) -> (f64, f64, f64) {
+    ) -> (f64, f64, f64, f64) {
         // `vertical-rl` 块轴从右向左推进，`vertical-lr` 从左向右；按块轴起、止两侧统一处理外边距折叠。
         let is_lr = writing_mode == WritingMode::VerticalLr;
         let rtl = self.style(parent).direction == Direction::Rtl;
@@ -3545,7 +3559,10 @@ impl<'a> LayoutContext<'a> {
                 let child_style = self.style(child);
                 let (child_start, _) =
                     order_vertical_sides(is_lr, child_style.margin[1], child_style.margin[3]);
-                self.vertical_annotation_space = if placed.is_empty() {
+                // 独立格式化上下文同样不借用外部空白（同横排 `layout_block_children`）。
+                self.vertical_annotation_space = if placed.is_empty()
+                    || self.establishes_independent_fc(child)
+                {
                     0.0
                 } else {
                     self.vertical_annotation_end + collapse_margins(prev_end, child_start).max(0.0)
@@ -3618,7 +3635,7 @@ impl<'a> LayoutContext<'a> {
         self.align_vertical_block_children(&placed, content_x, resolved_w, is_lr);
 
         let (eff_mr, eff_ml) = order_vertical_sides(is_lr, eff_start, eff_end);
-        (resolved_w, eff_mr, eff_ml)
+        (resolved_w, natural_w, eff_mr, eff_ml)
     }
 
     fn align_vertical_block_children(
@@ -4334,6 +4351,8 @@ impl<'a> LayoutContext<'a> {
         max_width: f64,
         marker_width: Option<f64>,
     ) -> InlineResult {
+        // 只属于这一层行内内容；须在原子行内盒等嵌套排版之前取走。
+        let anonymous_after_sibling = std::mem::take(&mut self.anonymous_after_sibling);
         let container_style = self.style(container_id).clone();
         let mut items: Vec<InlineItem> = Vec::new();
         let mut logical_buf = String::new();
@@ -4416,8 +4435,14 @@ impl<'a> LayoutContext<'a> {
 
         // 1. 逐行求行盒高度与基线。
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
-        let (annotations, annot_end) =
-            self.line_annotations(container_id, &lines, &items, false, false);
+        let (annotations, annot_end) = self.line_annotations(
+            container_id,
+            &lines,
+            &items,
+            false,
+            false,
+            anonymous_after_sibling,
+        );
         self.horizontal_annotation_end = annot_end;
         let mut y = origin_y;
         for (idx, line) in lines.iter().enumerate() {
@@ -5421,7 +5446,7 @@ impl<'a> LayoutContext<'a> {
         let col_count = lines.len();
         let is_lr = writing_mode == WritingMode::VerticalLr;
         let (annotations, annot_end) =
-            self.line_annotations(container_id, &lines, &items, true, is_lr);
+            self.line_annotations(container_id, &lines, &items, true, is_lr, false);
         self.vertical_annotation_end = annot_end;
         let mut extra = 0.0;
         let column_widths: Vec<f64> = lines
@@ -6638,6 +6663,8 @@ impl<'a> LayoutContext<'a> {
     /// 返回每行之前的附加间距和末行之后的附加间距，以及末行在块轴结束侧留下、可供
     /// 后继兄弟块首行借用的空白（不含本盒内边距，由块盒排版并入）。空注音不参与避让。
     /// `lr` 表示 `vertical-lr`：块轴从物理左侧（line-under）推进到右侧（line-over）。
+    /// 求各行之间为注解（注音、着重号）留出的间距与末行留给后继的空白。
+    /// `after_sibling` 表示这些行属于前面已有流内兄弟的匿名块（`container` 是其父盒）。
     fn line_annotations(
         &self,
         container: NodeId,
@@ -6645,6 +6672,7 @@ impl<'a> LayoutContext<'a> {
         items: &[InlineItem],
         vertical: bool,
         lr: bool,
+        after_sibling: bool,
     ) -> (Vec<LineAnnotations>, f64) {
         let mut rows = vec![LineAnnotations::default(); lines.len() + 1];
         let style = self.style(container);
@@ -6681,37 +6709,6 @@ impl<'a> LayoutContext<'a> {
             (true, false) => 1,
             (true, true) => 3,
         };
-        // 首行可用包含块起始边的折叠外边距；末行则需要把注音计入自身高度。
-        let mut previous = style.padding[edge] + style.margin[edge].max(0.0);
-        let mut cur = container;
-        while let Some(parent) = self.dom.node(cur).parent {
-            if self.dom.tag_name(parent).is_none() {
-                break;
-            }
-            // 只有首个流内子盒能借用祖先的起始外边距，后续兄弟不能跨过已有内容。
-            if self
-                .dom
-                .node(parent)
-                .children
-                .iter()
-                .take_while(|&&id| id != cur)
-                .any(|&id| match &self.dom.node(id).kind {
-                    NodeKind::Text(text) => !text.trim().is_empty(),
-                    NodeKind::Element { .. } => {
-                        self.style(id).display != Display::None && !self.is_out_of_flow(id)
-                    }
-                    _ => false,
-                })
-            {
-                break;
-            }
-            let parent_style = self.style(parent);
-            if parent_style.padding[edge] > 0.0 || parent_style.border_width[edge] > 0.0 {
-                break;
-            }
-            previous = previous.max(style.padding[edge] + parent_style.margin[edge]);
-            cur = parent;
-        }
         // 前一流内兄弟末行下侧的富余、其结束侧内边距与二者之间的折叠外边距相加后
         // 也可借用（块排版传入）；本盒起始边有边框时隔断。
         let carried = if vertical {
@@ -6719,9 +6716,47 @@ impl<'a> LayoutContext<'a> {
         } else {
             self.horizontal_annotation_space
         };
-        if style.border_width[edge] == 0.0 {
-            previous = previous.max(carried + style.padding[edge]);
-        }
+        // 匿名块没有自己的内边距与边框：前面已有兄弟时首行只借用传入的空白，父盒的
+        // 起始内边距、外边距与边框都在前一兄弟之前，不再计入也不隔断。
+        let mut previous = if after_sibling {
+            carried
+        } else {
+            // 首行可用包含块起始边的折叠外边距；末行则需要把注音计入自身高度。
+            let mut previous = style.padding[edge] + style.margin[edge].max(0.0);
+            let mut cur = container;
+            while let Some(parent) = self.dom.node(cur).parent {
+                if self.dom.tag_name(parent).is_none() {
+                    break;
+                }
+                // 只有首个流内子盒能借用祖先的起始外边距，后续兄弟不能跨过已有内容。
+                if self
+                    .dom
+                    .node(parent)
+                    .children
+                    .iter()
+                    .take_while(|&&id| id != cur)
+                    .any(|&id| match &self.dom.node(id).kind {
+                        NodeKind::Text(text) => !text.trim().is_empty(),
+                        NodeKind::Element { .. } => {
+                            self.style(id).display != Display::None && !self.is_out_of_flow(id)
+                        }
+                        _ => false,
+                    })
+                {
+                    break;
+                }
+                let parent_style = self.style(parent);
+                if parent_style.padding[edge] > 0.0 || parent_style.border_width[edge] > 0.0 {
+                    break;
+                }
+                previous = previous.max(style.padding[edge] + parent_style.margin[edge]);
+                cur = parent;
+            }
+            if style.border_width[edge] == 0.0 {
+                previous = previous.max(carried + style.padding[edge]);
+            }
+            previous
+        };
         let mut prev_has_under = false;
         for (i, line) in lines.iter().enumerate() {
             let extent = (!vertical).then(|| {

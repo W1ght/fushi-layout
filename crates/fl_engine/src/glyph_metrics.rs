@@ -21,7 +21,8 @@
 //! GPOS 字距、锚点偏移由 HarfBuzz 按自身的 16.16 字号缩放，也与字体后端无关。
 //!
 //! 后端是线程内的环境设置。初值取环境变量 `FL_GLYPH_METRICS`（`directwrite` / `freetype`），
-//! 未设置时按编译目标选择（Linux 为 FreeType，其余为 DirectWrite）；命令行 `--glyph-metrics`
+//! 未设置时按编译目标选择（Linux 为 FreeType，其余为 DirectWrite；macOS 的 CoreText 未建模，
+//! 按 DirectWrite 近似，见 [`GlyphMetricsBackend::platform_default`]）；命令行 `--glyph-metrics`
 //! 与 [`with_backend`] 可以再覆盖。排版本身单线程，测试线程之间互不影响。
 
 use std::cell::Cell;
@@ -38,6 +39,9 @@ pub enum GlyphMetricsBackend {
 
 impl GlyphMetricsBackend {
     /// 当前编译目标上 Chromium 使用的后端。
+    ///
+    /// macOS 上的 Chromium 经 CoreText 取字形前进（`SkScalerContext_Mac`），本模块没有建模；
+    /// 这里归入 DirectWrite 的单精度线性缩放只是近似，与 macOS 参考端可能有亚像素差异。
     pub const fn platform_default() -> Self {
         if cfg!(target_os = "linux") {
             Self::FreeType
@@ -64,14 +68,23 @@ impl GlyphMetricsBackend {
     }
 }
 
-/// 新线程的初始后端：`FL_GLYPH_METRICS` 优先，非法取值直接报错，避免静默按平台默认值对照。
+/// 新线程的初始后端：`FL_GLYPH_METRICS` 优先，未设置时取编译目标默认值。非法取值返回错误，
+/// 避免静默按平台默认值对照；命令行入口据此报错并以非零码退出。
+pub fn try_initial_backend() -> Result<GlyphMetricsBackend, String> {
+    static INITIAL: OnceLock<Result<GlyphMetricsBackend, String>> = OnceLock::new();
+    INITIAL
+        .get_or_init(|| match std::env::var("FL_GLYPH_METRICS") {
+            Ok(raw) => GlyphMetricsBackend::parse(&raw)
+                .ok_or_else(|| format!("FL_GLYPH_METRICS 只接受 directwrite / freetype：{raw}")),
+            Err(_) => Ok(GlyphMetricsBackend::platform_default()),
+        })
+        .clone()
+}
+
+/// 同 [`try_initial_backend`]，供无法返回错误的库内线程初值使用：非法取值时 panic。
+/// 命令行入口应先调用 [`try_initial_backend`] 报告错误。
 pub fn initial_backend() -> GlyphMetricsBackend {
-    static INITIAL: OnceLock<GlyphMetricsBackend> = OnceLock::new();
-    *INITIAL.get_or_init(|| match std::env::var("FL_GLYPH_METRICS") {
-        Ok(raw) => GlyphMetricsBackend::parse(&raw)
-            .unwrap_or_else(|| panic!("FL_GLYPH_METRICS 只接受 directwrite / freetype：{raw}")),
-        Err(_) => GlyphMetricsBackend::platform_default(),
-    })
+    try_initial_backend().unwrap_or_else(|msg| panic!("{msg}"))
 }
 
 thread_local! {

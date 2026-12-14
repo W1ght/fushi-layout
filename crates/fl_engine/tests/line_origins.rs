@@ -1,5 +1,6 @@
 //! 物理行框与文字片段的绘制原点回归。绘制吸附不改变 DOM 选择范围。
 use fl_engine::display_list::DisplayItem;
+use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
 use fl_engine::style::MatrixInjection;
 use fl_engine::{render_html, RenderOptions};
 use std::path::Path;
@@ -64,23 +65,34 @@ fn horizontal_advance_is_cast_relative_to_fragment_origin() {
     let html = r#"<!doctype html><html lang="ko"><link rel="stylesheet" href="fonts.css">
         <style>body{font-family:var(--fl-font-hangul);font-size:25px;margin:8px;}</style>
         <body>한글 주 글꼴(KR) + 일본어 국자(JP)</body>"#;
-    let page = render_html(
-        html,
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts"),
-        &options(),
-    )
-    .unwrap();
-    let glyphs = page
-        .display_list
-        .items
-        .iter()
-        .find_map(|op| match op {
-            DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs),
-            _ => None,
+    // 返回（倒数第二个字形的绘制 x，按片段原点 + 单精度累计前进推得的 x）。
+    let pen = |backend: GlyphMetricsBackend| -> (f64, f64) {
+        with_backend(backend, || {
+            let page = render_html(
+                html,
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts"),
+                &options(),
+            )
+            .unwrap();
+            let glyphs = page
+                .display_list
+                .items
+                .iter()
+                .find_map(|op| match op {
+                    DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            let idx = glyphs.len() - 2;
+            let advance = glyphs[..idx].iter().map(|g| g.x_advance).sum::<f64>();
+            (glyphs[idx].x, 8.0 + f64::from(advance as f32))
         })
-        .unwrap();
-    let idx = glyphs.len() - 2;
-    let advance = glyphs[..idx].iter().map(|g| g.x_advance).sum::<f64>();
-    assert_eq!(glyphs[idx].x, 8.0 + f64::from(advance as f32));
-    assert_eq!(glyphs[idx].x, 357.625);
+    };
+    // 期望值按 DirectWrite 的整数前进宽度推导；FreeType 模型见 tests/glyph_metrics.rs。
+    let (x, cast) = pen(GlyphMetricsBackend::DirectWrite);
+    assert_eq!(x, cast);
+    assert_eq!(x, 357.625);
+    // 相对片段原点转单精度的机制与字形度量后端无关：FreeType 的非整数前进下同样成立。
+    let (x, cast) = pen(GlyphMetricsBackend::FreeType);
+    assert_eq!(x, cast);
 }

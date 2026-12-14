@@ -28,6 +28,8 @@ node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conform
 node crates/fl_engine/scripts/conformance.mjs --skip-extract --reference conformance/out/ref-win --output-dir conformance/out/run-win --hyphen-data "$FL_HYPHEN_DATA"
 ```
 
+两轮用的是同一个引擎二进制，字形前进宽度的后端却随参考平台而变（Linux 参考是 FreeType，Windows 参考是 DirectWrite，见 `src/glyph_metrics.rs`）。引擎默认按编译目标选后端：在 Windows 上对照 `ref-linux` 时须先设 `FL_GLYPH_METRICS=freetype`（单次渲染也可给 `fl-engine` 传 `--glyph-metrics freetype`），在 Linux 上对照 `ref-win` 时同理设 `FL_GLYPH_METRICS=directwrite`。否则拉丁等非整数前进的字体会出现亚像素级的假差异。
+
 每个目录各有 `engine/`、`engine-regression/`、`engine-results.json`、`engine-checks.json`、`engine-summary.md` 和 `engine-batch-report.json`。
 未指定 `--reference` 时也在该目录的 `reference/` 写入或读取参考。显式 `--results` 只覆盖格子结果路径。
 不传 `--output-dir` 时产物放在 `--results` 的父目录。重跑会替换当前用例和变体的旧转储与差异，保留其他变体；被测输出与参考答案指向同一文件时直接报错。
