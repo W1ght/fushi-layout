@@ -8,7 +8,7 @@
 //!
 //! 运算一律按 C++ 原式的单 / 双精度提升顺序书写（`float * double` 先升双精度再截回单精度），
 //! Rust 不做浮点收缩，与 Chrome x86-64 基线（无 FMA）一致。Blink 调 C 库的 `powf` / `cosf` / `sinf` /
-//! `atan2f` 走 [`super::glibc_mathf`]（参考端 glibc 2.43 的算法逐位移植），其余超越函数走 `libm`，各平台逐位相同。
+//! `atan2f` 走 [`fl_blur::glibc_mathf`]（参考端 glibc 2.43 的算法逐位移植），其余超越函数走 `libm`，各平台逐位相同。
 //!
 //! 色域映射：Blink 的 `kBakedGamutMapping` 在锁定版本默认关闭，`toSkColor4f()` 不做 CSS Color 4
 //! 色域映射，越界分量留到绘制时由 Skia `Sk4f_toL32` 截断。这里照此实现（[`Color::to_rgba8`]）；

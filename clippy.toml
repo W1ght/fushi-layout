@@ -1,6 +1,10 @@
 # 跨平台确定性（docs/conformance.md「跨平台确定性」）：标准库的这些浮点方法调用平台 libm
 # （glibc / MSVC CRT / Apple libm），末位结果可能不同，会让同一输入在不同平台上排版或绘制不同。
 # 一律改用纯 Rust 的 `libm` crate（如 `libm::sin`、`libm::sincos`、`libm::hypot`）；整数次幂写成乘法。
+# 例外：复现 Chrome / Skia 在参考端调 C 库单精度函数的运算（Blink 颜色转换、Skia 渐变与几何、mip 层级）
+# 用 `fl_blur::glibc_mathf`（参考机器 glibc 2.43 的纯 Rust 逐行移植，全部 2^32 个输入与 glibc 逐位相同；
+# libm crate 的 expf / sinf / cosf 分别有约 1900 万 / 2900 万 / 2800 万个输入与 glibc 差一个末位，
+# 例如 color2 的 color-transcendental-boundaries.html 里 Chrome 取的是 glibc 的值），其余照旧用 libm crate。
 # `mul_add` 在没有 FMA 指令的目标（x86_64 基线、i686）上调用平台 C 库的 `fma`，同样改用 `libm::fma` / `libm::fmaf`。
 # sqrt、四则运算由 IEEE 754 规定为正确舍入，不在此列。
 # 内置的第三方 crate 不跑本仓 clippy，由 third_party/check_vendor.mjs 查同一批调用。
