@@ -1709,7 +1709,8 @@ fn feed_in_chunks(
         if let Some(e) = status.overflow.take() {
             return Err(e);
         }
-        if poll && interrupt::should_abort() {
+        // 每块按字节数计入执行步预算（确定性），再询问墙钟 / 取消。
+        if poll && interrupt::charge_and_check(end as u64) {
             return Err(DomError::Interrupted);
         }
     }
@@ -2133,7 +2134,7 @@ mod tests {
         let body = dom.body().unwrap();
         let a = dom.get_element_by_id(dom.document, "a").unwrap();
         dom.nodes[a].children.push(body); // body → div → body
-        interrupt::install(Some(Rc::new(|| true)));
+        interrupt::install(Some(Rc::new(|_| true)));
         let html = dom.outer_html(body);
         let inner = dom.inner_html(a);
         let text = dom.text_content(body);
