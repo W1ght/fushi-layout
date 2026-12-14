@@ -54,8 +54,9 @@ impl Ring {
         } = *rect;
         if w <= l + r
             || h <= t + b
-            || widths.iter().any(|&v| v <= 0.)
-            || radii.iter().flatten().any(|&v| v <= 0.)
+            || widths.iter().any(|&v| v < 0.)
+            || (*radii != [[0.; 2]; 4]
+                && (widths.iter().any(|&v| v <= 0.) || radii.iter().flatten().any(|&v| v <= 0.)))
         {
             return None;
         }
@@ -91,7 +92,7 @@ impl Ring {
                 || rect != bounds
                 || radii != corners
                 || widths != sides
-                || color[3] != 255
+                || (color[3] != 255 && *radii != [[0.; 2]; 4])
             {
                 return None;
             }
@@ -106,6 +107,9 @@ impl Ring {
     }
 
     fn draw(&self, canvas: &Canvas, dpr: f64) -> Result<(), String> {
+        if self.radii == [[0.; 2]; 4] {
+            return self.draw_straight(canvas, dpr);
+        }
         let [t, r, b, l] = self.widths;
         let Bounds {
             x,
@@ -145,6 +149,114 @@ impl Ring {
             }
             canvas.restore_to_count(save);
         })
+    }
+
+    /// 直角多色边框（Blink BoxBorderPainter 对直角边逐边画多边形）。
+    /// - 不透明的上、下边整条画满（含四个角），左、右边按外角到内角的斜接画成梯形，用 Skia
+    ///   的抗锯齿路径填充叠在上面：斜接像素只混合一次（不透出背景），覆盖率与 Chromium 用
+    ///   Skia 栅格化边多边形一致。
+    /// - 与相邻边同色的角不斜接（Blink 的 kHardMiter）：侧边在该端直角延伸到外沿，不留抗锯齿边。
+    /// - 半透明的侧边不能叠在上、下边上：该角两条边都按斜接收进，各自抗锯齿。
+    /// - 宽度为零的边不画，相邻边在该角也就没有斜接。
+    fn draw_straight(&self, canvas: &Canvas, dpr: f64) -> Result<(), String> {
+        let [t, r, b, l] = self.widths;
+        let Bounds {
+            x,
+            y,
+            width: w,
+            height: h,
+        } = self.rect;
+        let save = canvas.save();
+        canvas.scale((dpr as f32, dpr as f32));
+        let fill = |canvas: &Canvas, points: [(f64, f64); 4], color: Color, aa: bool| {
+            let mut path = PathBuilder::new();
+            path.move_to((points[0].0 as f32, points[0].1 as f32));
+            for p in &points[1..] {
+                path.line_to((p.0 as f32, p.1 as f32));
+            }
+            path.close();
+            let mut brush = ink(color);
+            brush.set_anti_alias(aa);
+            canvas.draw_path(&path.detach(), &brush);
+        };
+        let [top, right, bottom, left] = self.colors;
+        let opaque = |c: Color| c[3] == 255;
+        // 上、下边先画，默认整条画满（含角），由后画的不透明侧边在角上斜接覆盖；
+        // 侧边半透明时不能叠在上 / 下边上，两条边在该角都按斜接收进、各自抗锯齿。
+        let shrink_left = l > 0. && !opaque(left);
+        let shrink_right = r > 0. && !opaque(right);
+        if t > 0. {
+            let (l0, r0) = (
+                if shrink_left { l } else { 0. },
+                if shrink_right { r } else { 0. },
+            );
+            fill(
+                canvas,
+                [(x, y), (x + w, y), (x + w - r0, y + t), (x + l0, y + t)],
+                top,
+                shrink_left || shrink_right,
+            );
+        }
+        if b > 0. {
+            let (l0, r0) = (
+                if shrink_left { l } else { 0. },
+                if shrink_right { r } else { 0. },
+            );
+            fill(
+                canvas,
+                [
+                    (x + l0, y + h - b),
+                    (x + w - r0, y + h - b),
+                    (x + w, y + h),
+                    (x, y + h),
+                ],
+                bottom,
+                shrink_left || shrink_right,
+            );
+        }
+        // 侧边在与上 / 下边同色且该边不透明的一端直角延伸（硬斜接）；上 / 下边宽为零时也直角到外沿。
+        let inner_top = |c: Color| {
+            if t <= 0. || (c == top && opaque(top)) {
+                y
+            } else {
+                y + t
+            }
+        };
+        let inner_bottom = |c: Color| {
+            if b <= 0. || (c == bottom && opaque(bottom)) {
+                y + h
+            } else {
+                y + h - b
+            }
+        };
+        if r > 0. {
+            fill(
+                canvas,
+                [
+                    (x + w, y),
+                    (x + w, y + h),
+                    (x + w - r, inner_bottom(right)),
+                    (x + w - r, inner_top(right)),
+                ],
+                right,
+                true,
+            );
+        }
+        if l > 0. {
+            fill(
+                canvas,
+                [
+                    (x, y),
+                    (x + l, inner_top(left)),
+                    (x + l, inner_bottom(left)),
+                    (x, y + h),
+                ],
+                left,
+                true,
+            );
+        }
+        canvas.restore_to_count(save);
+        Ok(())
     }
 
     fn clip_side(&self, canvas: &Canvas, side: usize, inner: Radii) {
