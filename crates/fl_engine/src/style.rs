@@ -7,8 +7,7 @@
 //! 对照矩阵的基准字号 / 行高不在引擎里写死优先级：调用方按参考端提取器实际的注入方式
 //! （[`MatrixInjection`]）把同一段 CSS 交给本模块，由层叠规则自然决定谁覆盖谁。
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[path = "table_style.rs"]
@@ -59,11 +58,35 @@ pub(crate) mod decoration;
 mod emphasis_style;
 #[path = "generated.rs"]
 pub(crate) mod generated;
+#[path = "first_letter.rs"]
+pub(crate) mod first_letter;
+#[path = "pseudo_style.rs"]
+mod pseudo_style;
+pub(crate) use pseudo_style::InitialLetter;
 #[path = "supports.rs"]
 mod supports;
+// 样式表结构与条件规则：嵌套、@media / @supports / @container / @layer / @import / @scope /
+// @property 与 var() 计算期语义。
+#[path = "cascade_fixup.rs"]
+mod cascade_fixup;
+#[path = "cascade_layers.rs"]
+mod cascade_layers;
+#[path = "container_query.rs"]
+mod container_query;
+pub use container_query::ContainerSizes;
+#[path = "css_scope.rs"]
+mod css_scope;
+#[path = "custom_props.rs"]
+mod custom_props;
+#[path = "query_cond.rs"]
+mod query_cond;
+#[path = "stylesheet.rs"]
+mod stylesheet;
+pub(crate) use container_query::measure as measure_containers;
 use fl_selectors::Complex;
 use generated::Pseudo;
-use selector_match::{matches_selector, parse_rule_selectors, MatchEnv};
+pub use media::MediaEnv;
+use selector_match::{matches_selector, MatchEnv};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
@@ -417,6 +440,8 @@ pub struct ComputedStyle {
     pub(crate) align_text_bottom: bool,
     pub(crate) vertical_padding: [Option<LengthPercentage>; 2],
     generated: Vec<(Pseudo, generated::Text, ComputedStyle)>,
+    /// `::first-letter` 的 `initial-letter`（非继承，见 pseudo_style.rs）。
+    pub(crate) initial_letter: Option<InitialLetter>,
     counters: counters::Counters,
     counter_content: Option<String>,
     pub direction: Direction,
@@ -503,6 +528,8 @@ pub struct ComputedStyle {
     /// 用于 flex 自动最小尺寸。绘制裁剪请分别查询 overflow_x 和 overflow_y。
     pub overflow_scroll_or_clip: bool,
     pub container_inline_size: bool,
+    /// `container-type` / `container-name`（不继承，见 container_query.rs）。
+    pub(crate) container: container_query::Container,
     pub transform_origin: [LengthPercentage; 2],
     pub transforms: Vec<TransformOp>,
     pub(crate) rotated_surface: Option<Box<crate::rotated_surface::Sequence>>,
@@ -535,6 +562,7 @@ impl ComputedStyle {
             align_text_bottom: false,
             vertical_padding: [None, None],
             generated: Vec::new(),
+            initial_letter: None,
             counters: Default::default(),
             counter_content: None,
             direction: Direction::Ltr,
@@ -616,6 +644,7 @@ impl ComputedStyle {
             overflow_y: Overflow::Visible,
             overflow_scroll_or_clip: false,
             container_inline_size: false,
+            container: Default::default(),
             transform_origin: [
                 LengthPercentage::Percent(50.0),
                 LengthPercentage::Percent(50.0),
@@ -651,6 +680,7 @@ impl ComputedStyle {
             align_text_bottom: false,
             vertical_padding: [None, None],
             generated: Vec::new(),
+            initial_letter: None,
             counters: Default::default(),
             counter_content: None,
             direction: parent.direction,
@@ -732,6 +762,7 @@ impl ComputedStyle {
             overflow_y: Overflow::Visible,
             overflow_scroll_or_clip: false,
             container_inline_size: false,
+            container: Default::default(),
             transform_origin: [
                 LengthPercentage::Percent(50.0),
                 LengthPercentage::Percent(50.0),
@@ -763,10 +794,13 @@ struct Declaration {
 
 #[derive(Debug, Clone)]
 struct StyleRule {
-    media: Vec<String>,
+    /// 外层条件规则（`@media`、`@container`）在 [`StyleEngine::conditions`] 里的编号，全部成立才生效。
+    conds: Vec<usize>,
+    /// 所在 `@scope`（[`StyleEngine::scopes`] 下标）。
+    scope: Option<usize>,
     pseudo: Option<Pseudo>,
     origin: Origin,
-    /// 级联层序号（按层名首次出现顺序递增；未分层为 [`UNLAYERED`]）。
+    /// 级联层 id（[`cascade_layers::LayerTree`]；未分层为 [`UNLAYERED`]），级联时换成层序。
     layer: u32,
     order: usize,
     /// 共用解析器给出的复杂选择器（含伪元素与特异性）。
@@ -780,6 +814,12 @@ struct CascadeTree<'a> {
     dom: &'a DomTree,
     viewport_w: f64,
     viewport_h: f64,
+    /// 每个条件编号的媒体查询结果（容器条件恒为真，逐元素另判）。
+    media_ok: &'a [bool],
+    /// 层 id → 层序。
+    layer_ranks: &'a [u32],
+    /// 容器查询的祖先栈与上一轮排版测得的容器尺寸。
+    containers: &'a container_query::CascadeContainers<'a>,
 }
 
 /// 已解析的样式表集合（含收集到的 `@font-face` 与规则列表）。
@@ -788,7 +828,16 @@ pub struct StyleEngine {
     rules: Vec<StyleRule>,
     fonts: FontRegistry,
     next_order: usize,
-    layer_names: Vec<String>,
+    /// 级联层树（含点号子层、嵌套层与匿名层）。
+    layers: cascade_layers::LayerTree,
+    /// 规则引用的条件（`@media`、`@container`、`@import` 媒体列表、`<style media>`）。
+    conditions: Vec<stylesheet::RuleCondition>,
+    /// 全部 `@scope` 规则。
+    scopes: Vec<css_scope::ScopeRule>,
+    /// `@property` 注册表。
+    registry: custom_props::PropertyRegistry,
+    /// 最近一次级联是否用到了容器查询或容器单位（排版后需要再算一轮）。
+    container_dependent: std::cell::Cell<bool>,
 }
 
 /// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
@@ -807,7 +856,11 @@ pub fn load_document_styles(
         rules: Vec::new(),
         fonts: FontRegistry::new(),
         next_order: 0,
-        layer_names: Vec::new(),
+        layers: cascade_layers::LayerTree::default(),
+        conditions: Vec::new(),
+        scopes: Vec::new(),
+        registry: custom_props::PropertyRegistry::default(),
+        container_dependent: std::cell::Cell::new(false),
     };
 
     // 1. UA 默认样式表（对齐 Chromium html.css 核心块/行内/外边距/details/button 规则）。
@@ -819,39 +872,26 @@ pub fn load_document_styles(
     }
 
     // 2. 文档样式表，严格按文档顺序（含 style-element 方式插入到 <head> 最前的 <style>）。
-    for source in dom.stylesheet_sources() {
-        match source {
-            StyleSource::Link(href) => {
-                if is_data_url(&href) {
-                    // RFC 2397 + HTML Living Standard §4.2.4：解码 data: 样式表（标准模式需 text/css）。
-                    if let Ok(data) = parse_data_url(&href) {
-                        if data.media_type == "text/css" {
-                            let css_text = data.decode_text();
-                            engine.parse_stylesheet(
-                                &css_text,
-                                Origin::Author,
-                                UNLAYERED,
-                                base_dir,
-                                fonts,
-                            );
-                        }
-                    }
-                    continue;
-                }
-                if is_remote_or_unsupported_scheme(&href) {
-                    // 离线确定性：不发起网络请求，按 HTML §4.2.4 视为加载失败跳过。
-                    continue;
-                }
-                let css_path = resolve_local_path(base_dir, &href);
-                if let Ok(css_text) = fs::read_to_string(&css_path) {
-                    let css_dir = css_path.parent().unwrap_or(base_dir);
-                    engine.parse_stylesheet(&css_text, Origin::Author, UNLAYERED, css_dir, fonts);
-                }
-            }
-            StyleSource::Inline(css_text) => {
-                engine.parse_stylesheet(&css_text, Origin::Author, UNLAYERED, base_dir, fonts);
-            }
+    for (owner, source) in dom.stylesheet_owners() {
+        let (css_text, css_dir) = match source {
+            // RFC 2397 + HTML Living Standard §4.2.4：data: 样式表需 text/css；远程地址按离线
+            // 确定性视为加载失败跳过。
+            StyleSource::Link(href) => match stylesheet::fetch_stylesheet(&href, base_dir) {
+                Some(loaded) => loaded,
+                None => continue,
+            },
+            StyleSource::Inline(css_text) => (css_text, base_dir.to_path_buf()),
+        };
+        let mut ctx = stylesheet::SheetCtx::new(Origin::Author, UNLAYERED, &css_dir);
+        // 无前导 `@scope` 的作用域根：所属元素的父元素。
+        ctx.implicit_scope_root = dom.parent_element(owner);
+        // HTML §4.2.4 / §4.2.6：`media` 属性是整张样式表的媒体查询列表。
+        if let Some(media) = dom.attr(owner, "media") {
+            let list = media::MediaQueryList::parse(media);
+            ctx.conds
+                .push(engine.add_condition(stylesheet::RuleCondition::Media(list)));
         }
+        engine.parse_sheet(&css_text, &ctx, fonts);
     }
 
     // 3. adoptedStyleSheets（排在文档样式表之后）。
@@ -865,15 +905,12 @@ pub fn load_document_styles(
 }
 
 impl StyleEngine {
-    /// 取（必要时登记）具名级联层的序号。
+    /// 取（必要时登记）顶层具名级联层的 id（名字可带点号）。
     fn layer_index(&mut self, name: &str) -> u32 {
-        if let Some(pos) = self.layer_names.iter().position(|n| n == name) {
-            return pos as u32;
-        }
-        self.layer_names.push(name.to_owned());
-        (self.layer_names.len() - 1) as u32
+        self.layers.declare(UNLAYERED, name).unwrap_or(UNLAYERED)
     }
 
+    /// 以给定来源与层解析一张样式表（结构解析见 stylesheet.rs）。
     fn parse_stylesheet(
         &mut self,
         css: &str,
@@ -882,113 +919,91 @@ impl StyleEngine {
         css_dir: &Path,
         fonts: &mut FontRegistry,
     ) {
-        let cleaned = strip_css_comments(css);
-        let mut i: usize = 0;
-        let bytes = cleaned.as_bytes();
+        let ctx = stylesheet::SheetCtx::new(origin, layer, css_dir);
+        self.parse_sheet(css, &ctx, fonts);
+    }
 
-        while i < bytes.len() {
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            // 语句式 at 规则（`@layer a, b;`、`@import ...;`、`@charset ...;`）：以顶层 `;` 结束、没有块。
-            if bytes[i] == b'@' {
-                let semi = find_top_level_byte(&cleaned[i..], b';');
-                let brace = find_top_level_byte(&cleaned[i..], b'{');
-                if let Some(semi_pos) = semi {
-                    if brace.is_none_or(|b| semi_pos < b) {
-                        let stmt = cleaned[i..i + semi_pos].trim();
-                        if let Some(names) = strip_prefix_ci(stmt, "@layer") {
-                            for name in names.split(',') {
-                                let n = name.trim();
-                                if !n.is_empty() {
-                                    self.layer_index(n);
-                                }
-                            }
-                        }
-                        i += semi_pos + 1;
-                        continue;
-                    }
-                }
-            }
-            let Some(open) = find_top_level_byte(&cleaned[i..], b'{') else {
-                break;
+    /// 登记一条样式规则：选择器列表逐项成规则，继承上下文的来源、层、条件与作用域。
+    fn push_style_rule(
+        &mut self,
+        list: Vec<Complex>,
+        decls: Vec<Declaration>,
+        ctx: &stylesheet::SheetCtx<'_>,
+    ) {
+        if decls.is_empty() {
+            return;
+        }
+        for sel in list {
+            let pseudo = match &sel.pseudo_element {
+                None => None,
+                Some(pe) => match Pseudo::from_element(pe) {
+                    Some(p) => Some(p),
+                    // 合法但本引擎不生成盒的伪元素：规则保留语义上的合法性，但无处可用。
+                    None => continue,
+                },
             };
-            let header = cleaned[i..i + open].trim();
-            let body_start = i + open + 1;
-            let Some(body_len) = find_matching_brace(&cleaned[body_start..]) else {
-                break;
-            };
-            let body = cleaned[body_start..body_start + body_len].trim();
-            i = body_start + body_len + 1;
+            let order = self.next_order;
+            self.next_order += 1;
+            self.rules.push(StyleRule {
+                conds: ctx.conds.clone(),
+                scope: ctx.scope,
+                pseudo,
+                origin: ctx.origin,
+                layer: ctx.layer,
+                order,
+                selector: sel,
+                decls: decls.clone(),
+            });
+        }
+    }
 
-            if header.eq_ignore_ascii_case("@font-face") {
-                load_font_face_rule(body, css_dir, fonts);
-                continue;
-            }
-            if let Some(layer_name) = strip_prefix_ci(header, "@layer") {
-                // 块式 `@layer name { ... }`：内部规则归入该层（每个匿名层各自独立）。
-                let name = layer_name.trim();
-                let idx = if name.is_empty() {
-                    let anon = format!("__anon_{}", self.layer_names.len());
-                    self.layer_index(&anon)
-                } else {
-                    self.layer_index(name)
+    /// 规则是否作用于元素（伪元素规则由调用方按 `pseudo` 分流）。命中时返回作用域接近度键：
+    /// 不在 `@scope` 里为 0，在 `@scope` 里为 `u32::MAX - 到作用域根的代数`（越近越大、越优先）。
+    /// `parent_props` 是父元素（伪元素为宿主）的自定义属性，供样式容器查询使用。
+    fn rule_applies(
+        &self,
+        tree: &CascadeTree<'_>,
+        id: NodeId,
+        rule: &StyleRule,
+        parent_props: &BTreeMap<String, String>,
+    ) -> Option<u32> {
+        if rule.conds.iter().any(|&c| !tree.media_ok[c]) {
+            return None;
+        }
+        let proximity = match rule.scope {
+            None => {
+                let env = MatchEnv {
+                    scope: None,
+                    quirks: self.quirks,
                 };
-                self.parse_stylesheet(body, origin, idx, css_dir, fonts);
-                continue;
+                matches_selector(tree.dom, id, &rule.selector, &env).then_some(0)?
             }
-            if let Some(condition) = strip_prefix_ci(header, "@media") {
-                // 视口在 compute_tree_with_viewport 时才确定；保留规则原始顺序与层。
-                let start = self.rules.len();
-                self.parse_stylesheet(body, origin, layer, css_dir, fonts);
-                for rule in &mut self.rules[start..] {
-                    rule.media.push(condition.to_ascii_lowercase());
+            Some(sid) => {
+                let hops = css_scope::match_scoped(
+                    tree.dom,
+                    &self.scopes,
+                    sid,
+                    id,
+                    &rule.selector,
+                    self.quirks,
+                )?;
+                u32::MAX - hops.min(u32::MAX - 1)
+            }
+        };
+        // 容器条件最后判定：只有选择器命中时才查容器（也只在这时记下「用到了容器」）。
+        for &c in &rule.conds {
+            if let stylesheet::RuleCondition::Container(q) = &self.conditions[c] {
+                if !tree.containers.matches(q, parent_props) {
+                    return None;
                 }
-                continue;
-            }
-            if let Some(condition) = strip_prefix_ci(header, "@supports") {
-                if supports::enabled(condition) {
-                    self.parse_stylesheet(body, origin, layer, css_dir, fonts);
-                }
-                continue;
-            }
-            if header.starts_with('@') {
-                continue;
-            }
-
-            let decls = parse_declarations(body);
-            if decls.is_empty() {
-                continue;
-            }
-            // Selectors 4 §3.1：列表中任一选择器非法，整条规则失效（与 Blink 一致）。
-            let Some(list) = parse_rule_selectors(header, None) else {
-                continue;
-            };
-            for sel in list {
-                let pseudo = match &sel.pseudo_element {
-                    None => None,
-                    Some(pe) => match Pseudo::from_element(pe) {
-                        Some(p) => Some(p),
-                        // 合法但本引擎不生成盒的伪元素：规则保留语义上的合法性，但无处可用。
-                        None => continue,
-                    },
-                };
-                let order = self.next_order;
-                self.next_order += 1;
-                self.rules.push(StyleRule {
-                    media: Vec::new(),
-                    pseudo,
-                    origin,
-                    layer,
-                    order,
-                    selector: sel,
-                    decls: decls.clone(),
-                });
             }
         }
+        Some(proximity)
+    }
+
+    /// 最近一次 [`Self::compute_tree_with_env`] 是否用到了容器查询或容器单位。
+    pub fn container_dependent(&self) -> bool {
+        self.container_dependent.get()
     }
 
     /// 为整棵 DOM 树计算所有元素节点的 `ComputedStyle`（传入视口尺寸以求值 `vw` / `vh` / `clamp()`）。
@@ -1001,6 +1016,33 @@ impl StyleEngine {
         viewport_w: f64,
         viewport_h: f64,
     ) -> BTreeMap<NodeId, ComputedStyle> {
+        self.compute_tree_with_env(
+            dom,
+            &MediaEnv::reference(viewport_w, viewport_h, 1.0),
+            &ContainerSizes::new(),
+        )
+    }
+
+    /// 同 [`Self::compute_tree_with_viewport`]，但媒体查询按完整的 [`MediaEnv`] 求值，容器查询与
+    /// 容器单位按上一轮排版测得的 `containers` 求值（首轮传空表）。调用后用
+    /// [`Self::container_dependent`] 判断是否需要排版后再算一轮。
+    pub fn compute_tree_with_env(
+        &self,
+        dom: &DomTree,
+        env: &MediaEnv,
+        containers: &ContainerSizes,
+    ) -> BTreeMap<NodeId, ComputedStyle> {
+        let (viewport_w, viewport_h) = (env.width, env.height);
+        let media_ok: Vec<bool> = self
+            .conditions
+            .iter()
+            .map(|c| match c {
+                stylesheet::RuleCondition::Media(list) => list.matches(env),
+                stylesheet::RuleCondition::Container(_) => true,
+            })
+            .collect();
+        let layer_ranks = self.layers.ranks();
+        let cq = container_query::CascadeContainers::new(containers, viewport_w, viewport_h);
         let mut styles: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         if let Some(root) = dom.document_element() {
             let root_style = ComputedStyle::root_default(INITIAL_FONT_SIZE_PX, LineHeight::Normal);
@@ -1008,6 +1050,9 @@ impl StyleEngine {
                 dom,
                 viewport_w,
                 viewport_h,
+                media_ok: &media_ok,
+                layer_ranks: &layer_ranks,
+                containers: &cq,
             };
             self.compute_node(
                 &tree,
@@ -1026,6 +1071,7 @@ impl StyleEngine {
                 counters::resolve(dom, root, &mut styles);
             }
         }
+        self.container_dependent.set(cq.used.get());
         styles
     }
 
@@ -1042,6 +1088,7 @@ impl StyleEngine {
             dom,
             viewport_w,
             viewport_h,
+            ..
         } = *tree;
         let is_root = pseudo.is_none() && dom.document_element() == Some(id);
         let mut style = if is_root {
@@ -1080,32 +1127,35 @@ impl StyleEngine {
             }
         }
 
-        // CSS Cascade 5 §6：每条声明独立按 (priority_band, layer_rank, specificity, order, decl_idx) 排序。
+        // CSS Cascade 5/6 §6：每条声明独立按
+        // (priority_band, layer_rank, scope_proximity, specificity, order, decl_idx) 排序。
         // priority_band：0=UA普通, 1=作者普通, 2=行内普通, 3=作者!important, 4=行内!important, 5=UA!important。
-        type DeclKey = (u8, u32, (u32, u32, u32), usize, usize);
-        let env = MatchEnv {
-            scope: None,
-            quirks: self.quirks,
-        };
+        // scope_proximity：不在 @scope 里为 0，否则离作用域根越近越大（见 rule_applies）。
+        type DeclKey = (u8, u32, u32, (u32, u32, u32), usize, usize);
         let mut decl_stream: Vec<(DeclKey, &str, &str)> = Vec::new();
         for rule in &self.rules {
-            if rule.pseudo == pseudo
-                && rule
-                    .media
-                    .iter()
-                    .all(|q| media::matches(q, viewport_w, viewport_h))
-                && matches_selector(dom, id, &rule.selector, &env)
-            {
+            if rule.pseudo != pseudo {
+                continue;
+            }
+            if let Some(proximity) = self.rule_applies(tree, id, rule, &parent_style.custom_props) {
                 let sp = rule.selector.specificity;
+                let rank = cascade_layers::LayerTree::rank_of(tree.layer_ranks, rule.layer);
                 for (di, d) in rule.decls.iter().enumerate() {
                     let (band, layer_rank) = match (rule.origin, d.important) {
-                        (Origin::Ua, false) => (0u8, rule.layer),
-                        (Origin::Author, false) => (1u8, rule.layer),
-                        (Origin::Author, true) => (3u8, u32::MAX - rule.layer),
-                        (Origin::Ua, true) => (5u8, u32::MAX - rule.layer),
+                        (Origin::Ua, false) => (0u8, rank),
+                        (Origin::Author, false) => (1u8, rank),
+                        (Origin::Author, true) => (3u8, u32::MAX - rank),
+                        (Origin::Ua, true) => (5u8, u32::MAX - rank),
                     };
                     decl_stream.push((
-                        (band, layer_rank, (sp.0, sp.1, sp.2), rule.order, di),
+                        (
+                            band,
+                            layer_rank,
+                            proximity,
+                            (sp.0, sp.1, sp.2),
+                            rule.order,
+                            di,
+                        ),
                         d.key.as_str(),
                         d.value.as_str(),
                     ));
@@ -1120,7 +1170,7 @@ impl StyleEngine {
         for (di, d) in inline_decls.iter().enumerate() {
             let band = if d.important { 4u8 } else { 2u8 };
             decl_stream.push((
-                (band, UNLAYERED, (0, 0, 0), usize::MAX, di),
+                (band, UNLAYERED, 0, (0, 0, 0), usize::MAX, di),
                 d.key.as_str(),
                 d.value.as_str(),
             ));
@@ -1128,7 +1178,7 @@ impl StyleEngine {
         if self.quirks && pseudo.is_none() {
             let (start, end) = quirks::margins(dom, id);
             // 排在 UA 普通声明末尾，优先级低于所有作者层，包括同值的显式 1em。
-            let key: DeclKey = (0, UNLAYERED, (0, 0, 2), usize::MAX, 0);
+            let key: DeclKey = (0, UNLAYERED, 0, (0, 0, 2), usize::MAX, 0);
             if start {
                 decl_stream.push((key, "margin-block-start", "0"));
             }
@@ -1137,31 +1187,35 @@ impl StyleEngine {
             }
         }
         decl_stream.sort_by_key(|&(key, _, _)| key);
+        // Blink `ValidPropertyFilter`：::first-line / ::first-letter / ::marker / ::selection
+        // 规则只保留各自可用的属性子集（pseudo_style.rs）。
+        if let Some(kind) = pseudo {
+            decl_stream.retain(|&(_, key, _)| pseudo_style::allows(kind, key));
+        }
 
-        // 第一遍：收集本节点声明的自定义属性 `--*`，按 CSS Variables 1 §2 递归解析相互引用。
-        let mut own_raw_vars: BTreeMap<String, String> = BTreeMap::new();
-        for &(_, k, v) in &decl_stream {
-            if k.starts_with("--") {
-                own_raw_vars.insert(k.to_owned(), v.to_owned());
-            }
-        }
-        if !own_raw_vars.is_empty() {
-            let inherited_vars = style.custom_props.clone();
-            let mut resolved_cache: BTreeMap<String, String> = BTreeMap::new();
-            let keys: Vec<String> = own_raw_vars.keys().cloned().collect();
-            for key in keys {
-                let mut visiting: BTreeSet<String> = BTreeSet::new();
-                if let Some(val) = resolve_custom_prop(
-                    &key,
-                    &own_raw_vars,
-                    &inherited_vars,
-                    &mut resolved_cache,
-                    &mut visiting,
-                ) {
-                    style.custom_props.insert(key, val);
-                }
-            }
-        }
+        // 第一遍：自定义属性 `--*` 的级联（关键字、回滚、`@property` 注册、成环与计算期无效，
+        // 见 custom_props.rs）。
+        let custom_decls: Vec<custom_props::CustomDecl<'_>> = decl_stream
+            .iter()
+            .filter(|(_, k, _)| k.starts_with("--"))
+            .map(|&((band, layer_rank, ..), k, v)| (band, layer_rank, k, v))
+            .collect();
+        let registered_lengths = custom_props::cascade(
+            &custom_decls,
+            &parent_style.custom_props,
+            &self.registry,
+            &mut style.custom_props,
+        );
+        // 普通属性的 `var()` 在计算期替换；`revert` / `revert-layer` 与计算期无效（按 unset）
+        // 在这里回滚（cascade_fixup.rs）。后续各遍拿到的都是替换后的值。
+        let mut substituted: Vec<String> = Vec::new();
+        let decl_stream = cascade_fixup::finalize(
+            &decl_stream,
+            &style.custom_props,
+            &self.registry,
+            &mut substituted,
+            |k: &DeclKey| (k.0, k.1),
+        );
 
         // 第二遍：先应用 `font-size`、`writing-mode`、`direction`，使后续 `em` 与逻辑属性基于最终值计算。
         // 主题属性先于 UA 控件颜色求值，普通作者色仍按原有级联顺序处理。
@@ -1210,6 +1264,9 @@ impl StyleEngine {
                     } else {
                         resolved
                     };
+                    let resolved = tree
+                        .containers
+                        .resolve_units(&resolved, !parent_style.writing_mode.is_vertical());
                     let t = resolved.trim();
                     if t.eq_ignore_ascii_case("inherit") {
                         style.font_size = parent_fs;
@@ -1264,6 +1321,13 @@ impl StyleEngine {
             viewport_h,
             percent_base: None,
         };
+        // 注册为长度类语法的自定义属性：字号确定后把相对长度换成 px 计算值，再向下继承。
+        custom_props::absolutize(
+            &mut style.custom_props,
+            &registered_lengths,
+            &self.registry,
+            len_ctx,
+        );
 
         // 第三遍：先用字体度量换算 ch/ex，再求值边距、宽度和数学表达式。
         let mut units = None;
@@ -1285,6 +1349,10 @@ impl StyleEngine {
                     let metrics = units.get_or_insert_with(|| FontUnits::new(&style, &self.fonts));
                     resolved = metrics.resolve(&resolved);
                 }
+                // 容器查询单位按最近的合格容器换成 px（container_query.rs）。
+                resolved = tree
+                    .containers
+                    .resolve_units(&resolved, !style.writing_mode.is_vertical());
                 apply_declaration(&mut style, parent_style, k, &resolved, len_ctx);
                 if band == 0 && k == "border" {
                     if let Some(button) = style.button {
@@ -1350,6 +1418,8 @@ impl StyleEngine {
         style.row_gap = quantize(style.row_gap);
 
         if pseudo.is_none() {
+            // 本元素是容器时压栈：子孙与本元素的伪元素以它为查询容器。
+            let pushed_container = tree.containers.push(id, &style, is_root);
             for &child in &dom.node(id).children {
                 if matches!(dom.node(child).kind, NodeKind::Element { .. }) {
                     self.compute_node(tree, child, &style, cur_root_fs, out, None);
@@ -1367,11 +1437,12 @@ impl StyleEngine {
                     if kind == Pseudo::Marker && style.display != Display::ListItem {
                         continue;
                     }
-                    if self
-                        .rules
-                        .iter()
-                        .any(|r| r.pseudo == Some(kind) && matches_selector(dom, id, &r.selector, &env))
-                    {
+                    if self.rules.iter().any(|r| {
+                        r.pseudo == Some(kind)
+                            && self
+                                .rule_applies(tree, id, r, &style.custom_props)
+                                .is_some()
+                    }) {
                         if let Some((text, computed)) =
                             self.compute_node(tree, id, &style, cur_root_fs, out, Some(kind))
                         {
@@ -1379,6 +1450,11 @@ impl StyleEngine {
                         }
                     }
                 }
+            }
+            // ::placeholder、::first-line（含首行派生样式）与 ::first-letter。
+            self.compute_line_pseudos(tree, id, &mut style, cur_root_fs, out);
+            if pushed_container {
+                tree.containers.pop();
             }
         }
         // 实际字号与计算值分离，不能把校正后的尺寸再应用给后代或 em。
@@ -1400,7 +1476,22 @@ impl StyleEngine {
                 .find(|(_, k, _)| *k == "content")
                 .map(|(_, _, v)| *v);
             let raw = resolve_vars(value.unwrap_or("normal"), &style.custom_props);
-            let text = if pseudo == Some(Pseudo::Marker) {
+            if pseudo == Some(Pseudo::FirstLetter) {
+                if let Some(value) = decl_stream
+                    .iter()
+                    .rev()
+                    .find(|(_, k, _)| *k == "initial-letter")
+                    .and_then(|(_, _, v)| {
+                        pseudo_style::parse_initial_letter(&resolve_vars(v, &style.custom_props))
+                    })
+                {
+                    style.initial_letter = value;
+                }
+            }
+            let text = if !matches!(pseudo, Some(Pseudo::Before | Pseudo::After | Pseudo::Marker)) {
+                // 只有 ::before / ::after / ::marker 带内容；其余伪元素的 content 不适用。
+                generated::Text::default()
+            } else if pseudo == Some(Pseudo::Marker) {
                 match raw.trim().to_ascii_lowercase().as_str() {
                     "normal" | "initial" | "unset" => generated::Text::default(),
                     "none" => {
@@ -1582,6 +1673,11 @@ ruby, table { text-indent: 0; }
 ruby { display: ruby; }
 ruby > rt { display: ruby-text; font-size: 50%; }
 iframe { border: 2px inset; }
+/* Blink marker.css：标记不随列表项做大小写变换（其余声明本引擎尚未解析或不在 ::marker 可用子集）。 */
+::marker { text-transform: none; }
+/* Chrome html.css：::-webkit-input-placeholder（即 ::placeholder）。line-height: initial 即 normal。 */
+::placeholder { color: #757575; direction: inherit !important; writing-mode: inherit !important; }
+input::placeholder { text-overflow: inherit; line-height: normal !important; white-space: pre; overflow-wrap: normal; overflow: hidden; }
 "#;
 
 fn block_start_idx(wm: WritingMode) -> usize {
@@ -2775,9 +2871,8 @@ fn apply_transform_declaration(
     ctx: LengthContext,
 ) -> bool {
     match key {
-        "container-type" => {
-            let lower = val.to_ascii_lowercase();
-            style.container_inline_size = lower.contains("inline-size") || lower == "size";
+        "container-type" | "container-name" | "container" => {
+            container_query::apply(style, key, val);
         }
         "transform" => {
             apply_transform(style, val, ctx);
@@ -3248,40 +3343,6 @@ fn parse_margin_edges(raw: &str, ctx: LengthContext) -> Option<([f64; 4], [bool;
     ))
 }
 
-/// 递归解析本节点声明的自定义属性（支持同节点自定义属性互相引用及带嵌套回退的 `var()`）。
-fn resolve_custom_prop(
-    name: &str,
-    own_raw: &BTreeMap<String, String>,
-    inherited: &BTreeMap<String, String>,
-    cache: &mut BTreeMap<String, String>,
-    visiting: &mut BTreeSet<String>,
-) -> Option<String> {
-    if let Some(v) = cache.get(name) {
-        return Some(v.clone());
-    }
-    let Some(raw) = own_raw.get(name) else {
-        return inherited.get(name).cloned();
-    };
-    if !visiting.insert(name.to_owned()) {
-        return None;
-    }
-    let mut cur = raw.clone();
-    for _depth in 0..16 {
-        let Some((start, open, close)) = first_var(&cur) else {
-            break;
-        };
-        let inside = &cur[open..close];
-        let (var_name, fallback) = split_var_args(inside);
-        let replacement = resolve_custom_prop(var_name, own_raw, inherited, cache, visiting)
-            .or_else(|| fallback.map(str::to_owned))
-            .unwrap_or_default();
-        cur = format!("{}{replacement}{}", &cur[..start], &cur[close + 1..]);
-    }
-    visiting.remove(name);
-    cache.insert(name.to_owned(), cur.clone());
-    Some(cur)
-}
-
 /// 按配对的括号展开 `var(--name, fallback)`（支持任意嵌套如 `var(--a, var(--b, 12px))`）。
 fn resolve_vars(value: &str, custom_props: &BTreeMap<String, String>) -> String {
     let mut cur = value.to_owned();
@@ -3340,38 +3401,10 @@ fn split_var_args(inside: &str) -> (&str, Option<&str>) {
 }
 
 /// 解析声明块：尊重引号与括号内的分号（例如 `url("data:font/woff;base64,...")`），
-/// 同时提取并剥离声明末尾的 `!important`（CSS Cascade 5 §6.1）。
+/// 跳过嵌套规则块（CSS Nesting），同时提取并剥离声明末尾的 `!important`（CSS Cascade 5 §6.1）。
+/// 自定义属性允许空值（`--x:;`）。
 fn parse_declarations(body: &str) -> Vec<Declaration> {
-    let mut out: Vec<Declaration> = Vec::new();
-    for part in split_top_level(body, b';') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some(colon) = find_top_level_byte(trimmed, b':') else {
-            continue;
-        };
-        let key = trimmed[..colon].trim();
-        let raw_val = trimmed[colon + 1..].trim();
-        if key.is_empty() || raw_val.is_empty() {
-            continue;
-        }
-        let (val, important) = strip_important(raw_val);
-        if val.is_empty() {
-            continue;
-        }
-        let norm_key = if key.starts_with("--") {
-            key.to_owned()
-        } else {
-            key.to_ascii_lowercase()
-        };
-        out.push(Declaration {
-            key: norm_key,
-            value: val.to_owned(),
-            important,
-        });
-    }
-    out
+    stylesheet::declarations(body)
 }
 
 fn strip_important(raw: &str) -> (&str, bool) {

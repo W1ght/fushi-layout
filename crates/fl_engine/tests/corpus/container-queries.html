@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>容器查询：inline-size / size 容器、具名容器、范围语法、嵌套容器逐层收敛、style() 与容器单位</title>
+<style>
+body { margin: 0; }
+.box { height: 8px; margin-bottom: 2px; width: 1px; background: #888; }
+.outer { container-type: inline-size; width: 300px; }
+.inner { container: card / inline-size; width: 50%; }
+.sized { container-type: size; width: 120px; height: 40px; }
+.styled { --theme: dark; }
+
+/* 最近的 inline-size 容器是 .outer（300px）。 */
+@container (min-width: 200px) { .q1 { width: 10px; } }
+@container (width > 400px) { .q2 { width: 999px; } }
+/* 嵌套容器：.inner 的内容宽度 150px 取决于 .outer 先排好。 */
+@container card (150px <= inline-size < 151px) { .q3 { width: 30px; } }
+@container card (min-width: 200px) { .q4 { width: 999px; } }
+/* 只回答宽度的 inline-size 容器不能回答高度：跳到能回答的祖先（这里没有），查询不成立。 */
+@container (min-height: 1px) { .q5 { width: 999px; } }
+/* size 容器能回答高度与宽高比、方向。 */
+@container (height = 40px) and (aspect-ratio = 3) and (orientation: landscape) { .q6 { width: 60px; } }
+@container not (width < 100px) { .q7 { width: 70px; } }
+/* 样式查询：最近祖先的自定义属性。 */
+@container style(--theme: dark) { .q8 { width: 80px; } }
+@container style(--theme: light) { .q9 { width: 999px; } }
+/* 容器单位：按最近的合格容器求值。 */
+.u1 { width: 10cqw; }
+.u2 { width: calc(20cqi + 1px); }
+.u3 { width: 50cqh; }
+.u4 { width: 10cqmax; }
+</style>
+</head>
+<body>
+<div class="outer">
+  <div class="box q1"></div>
+  <div class="box q2"></div>
+  <div class="box q5"></div>
+  <div class="box u1"></div>
+  <div class="inner">
+    <div class="box q3"></div>
+    <div class="box q4"></div>
+    <div class="box u2"></div>
+  </div>
+</div>
+<div class="sized">
+  <div class="box q6"></div>
+  <div class="box q7"></div>
+  <div class="box u3"></div>
+  <div class="box u4"></div>
+</div>
+<div class="styled"><div class="box q8"></div><div class="box q9"></div></div>
+</body>
+</html>

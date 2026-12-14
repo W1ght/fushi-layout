@@ -6,7 +6,10 @@ use crate::{
     frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
     layout::{layout_scene, LayoutConfig, LayoutOutput},
-    style::{load_document_styles, AdoptedSheet, MatrixInjection},
+    style::{
+        load_document_styles, measure_containers, AdoptedSheet, ContainerSizes, MatrixInjection,
+        MediaEnv,
+    },
     RenderOptions,
 };
 use html5ever::interface::QuirksMode;
@@ -211,8 +214,14 @@ fn layout(
     let mut style_engine =
         load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
     style_engine.quirks = mode == QuirksMode::Quirks;
-    let styles =
-        style_engine.compute_tree_with_viewport(&dom, opts.viewport_width, opts.viewport_height);
+    // 媒体环境与参考端的仿真设置一致（见 MediaEnv::reference）。
+    let media_env = MediaEnv::reference(
+        opts.viewport_width,
+        opts.viewport_height,
+        opts.device_pixel_ratio,
+    );
+    let mut container_sizes = ContainerSizes::new();
+    let mut styles = style_engine.compute_tree_with_env(&dom, &media_env, &container_sizes);
     let hyphenation = match &opts.hyphen_data_dir {
         Some(dir) => HyphenationRegistry::from_dir(dir)?,
         None => HyphenationRegistry::empty(),
@@ -224,6 +233,24 @@ fn layout(
         viewport_height: opts.viewport_height,
         device_pixel_ratio: opts.device_pixel_ratio,
     };
-    let (output, scene) = layout_scene(&dom, &styles, &font_registry, &hyphenation, &cfg, raster)?;
+    let (mut output, mut scene) =
+        layout_scene(&dom, &styles, &font_registry, &hyphenation, &cfg, raster)?;
+    // 容器查询与容器单位需要容器的排版尺寸：排版后量出各容器内容盒，带着尺寸重新级联并排版。
+    // 尺寸包含让容器尺寸只取决于祖先，每轮至少确定一层嵌套容器；尺寸不再变化即收敛。
+    for _ in 0..MAX_CONTAINER_PASSES {
+        if !style_engine.container_dependent() {
+            break;
+        }
+        let measured = measure_containers(&dom, &styles, &output.layout_dump.root);
+        if measured == container_sizes {
+            break;
+        }
+        container_sizes = measured;
+        styles = style_engine.compute_tree_with_env(&dom, &media_env, &container_sizes);
+        (output, scene) = layout_scene(&dom, &styles, &font_registry, &hyphenation, &cfg, raster)?;
+    }
     Ok((output, font_registry, scene))
 }
+
+/// 容器查询的最多重排轮数（嵌套容器每层一轮；超过时以最后一轮为准）。
+const MAX_CONTAINER_PASSES: usize = 8;

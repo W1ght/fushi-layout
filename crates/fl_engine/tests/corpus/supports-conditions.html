@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>@supports：and / or / not、selector()、font-format()、等于初始值的合法声明与非法值</title>
+<style>
+body { margin: 0; }
+div { height: 8px; margin-bottom: 2px; width: 1px; background: #888; }
+@supports (display: block) { .s1 { width: 10px; } }
+@supports (float: none) and (margin: 0) { .s2 { width: 20px; } }
+@supports (width: banana) { .s3 { width: 999px; } }
+@supports not (width: banana) { .s4 { width: 40px; } }
+@supports (color: inherit) and (width: var(--x)) { .s5 { width: 50px; } }
+@supports (--anything: [ 1 2 ]) { .s6 { width: 60px; } }
+@supports selector(.a > .b:has(+ .c)) { .s7 { width: 70px; } }
+@supports selector(:no-such-pseudo) { .s8 { width: 999px; } }
+@supports not selector(:no-such-pseudo) { .s9 { width: 90px; } }
+@supports font-format(woff2) { .s10 { width: 100px; } }
+@supports unknown-function(1) { .s11 { width: 999px; } }
+@supports not unknown-function(1) { .s12 { width: 120px; } }
+@supports (display: flex) and (display: grid) or (display: block) { .s13 { width: 999px; } }
+</style>
+</head>
+<body>
+<div class="s1"></div><div class="s2"></div><div class="s3"></div><div class="s4"></div><div class="s5"></div>
+<div class="s6"></div><div class="s7"></div><div class="s8"></div><div class="s9"></div><div class="s10"></div>
+<div class="s11"></div><div class="s12"></div><div class="s13"></div>
+</body>
+</html>

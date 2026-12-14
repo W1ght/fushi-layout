@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>@import：layer() / supports() / 媒体查询条件、嵌套导入的子层、只允许出现在样式表开头</title>
+<style>
+@charset "utf-8";
+@layer base;
+@import url("assets/import-layered.css") layer(base);
+@import url("data:text/css,.i2%7Bwidth:20px%7D") supports(display: grid) (min-width: 1px);
+@import url("data:text/css,.i3%7Bwidth:999px%7D") supports(not (display: grid));
+@import url("data:text/css,.i6%7Bwidth:999px%7D") print;
+body { margin: 0; }
+div { height: 8px; margin-bottom: 2px; width: 1px; background: #888; }
+/* 未分层规则高于 base 层里的导入。 */
+.i4 { width: 40px; }
+/* 出现在普通规则之后的 @import 无效。 */
+@import url("data:text/css,.i7%7Bwidth:999px%7D");
+</style>
+<style media="print">.m1 { width: 999px; }</style>
+<style media="screen and (min-width: 1px)">.m2 { width: 80px; }</style>
+</head>
+<body>
+<div class="i1"></div><div class="i2"></div><div class="i3"></div><div class="i4"></div>
+<div class="i5"></div><div class="i6"></div><div class="i7"></div><div class="m1"></div><div class="m2"></div>
+</body>
+</html>

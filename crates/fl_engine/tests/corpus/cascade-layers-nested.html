@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>级联层：点号子层与嵌套层排在父层之前、匿名层、!important 反序与 revert-layer</title>
+<style>
+body { margin: 0; }
+div { height: 8px; margin-bottom: 2px; width: 1px; background: #888; }
+@layer base, theme;
+/* 子层 base.reset 后声明，仍排在 base 自身规则之前。 */
+@layer base { .k1 { width: 10px; } }
+@layer base.reset { .k1 { width: 999px; } }
+/* 嵌套块与点号写法是同一个层。 */
+@layer theme { @layer accent { .k2 { width: 999px; } } }
+@layer theme.accent { .k2 { width: 20px; } }
+@layer theme { .k2b { width: 21px; } }
+@layer theme.accent { .k2b { width: 999px; } }
+/* 匿名层彼此独立，后出现的高于先出现的。 */
+@layer { .k3 { width: 999px; } }
+@layer { .k3 { width: 30px; } }
+/* !important 反序：先声明的层（base）胜出，子层 base.reset 又胜过 base。 */
+@layer theme { .k4 { width: 999px !important; } }
+@layer base { .k4 { width: 999px !important; } }
+@layer base.reset { .k4 { width: 40px !important; } }
+/* revert-layer：回到更低层的值。 */
+@layer base { .k5 { width: 50px; } }
+@layer theme { .k5 { width: 999px; width: revert-layer; } }
+.k6 { width: revert-layer; }
+@layer theme { .k6 { width: 60px; } }
+/* revert：回到 UA 来源（div 的 display: block）。 */
+.k7 { display: inline-block; width: 70px; }
+.k7.k7 { display: revert; }
+</style>
+</head>
+<body>
+<div class="k1"></div><div class="k2"></div><div class="k2b"></div><div class="k3"></div>
+<div class="k4"></div><div class="k5"></div><div class="k6"></div><div class="k7"></div>
+</body>
+</html>

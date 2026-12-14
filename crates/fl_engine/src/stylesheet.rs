@@ -1,0 +1,694 @@
+//! 样式表结构解析（CSS Syntax 3 §5、CSS Nesting 1、CSS Cascade 5/6、CSS Conditional 3/5）。
+//!
+//! 把样式表文本拆成规则并登记到 [`StyleEngine`]：
+//! - 顶层：`@charset`、`@import`（只能出现在其它规则之前，`@layer` 语句之后）、`@layer`
+//!   语句与块、`@media`、`@supports`、`@container`、`@scope`、`@font-face`、`@property`、
+//!   样式规则；其余 at 规则忽略；
+//! - CSS 嵌套：样式规则块里声明与嵌套规则可交错。对齐 Chrome 158 的 `CSSNestedDeclarations`：
+//!   第一条嵌套规则之前的声明属于父规则本身，之后每一段连续声明各自成为一条与父规则同选择器、
+//!   同特异性的规则，按出现顺序排在前面的嵌套规则之后；嵌套的 `@media` / `@supports` /
+//!   `@container` / `@layer` / `@scope` 里直接写的声明同样按父选择器生效；
+//! - 条件规则不在解析时求值（`@supports` 除外）：规则记下条件编号，级联时按环境判定。
+
+use std::path::{Path, PathBuf};
+
+use fl_selectors::Complex;
+
+use super::container_query::ContainerQuery;
+use super::css_scope::{self, ScopeRule};
+use super::media::MediaQueryList;
+use super::selector_match::parse_rule_selectors;
+use super::{
+    find_matching_brace, find_matching_paren, load_font_face_rule, resolve_local_path,
+    split_top_level_ws, strip_css_comments, strip_important, strip_prefix_ci, supports,
+    Declaration, Origin, StyleEngine,
+};
+use crate::data_url::{is_data_url, is_remote_or_unsupported_scheme, parse_data_url};
+use crate::dom::NodeId;
+use crate::fonts::FontRegistry;
+
+/// `@import` 的最大嵌套层数（防止循环或过深的导入）。
+const MAX_IMPORT_DEPTH: usize = 16;
+/// 规则块最大嵌套层数。
+const MAX_NESTING: usize = 64;
+
+/// 规则在级联时要满足的条件。
+#[derive(Debug, Clone)]
+pub(super) enum RuleCondition {
+    Media(MediaQueryList),
+    Container(ContainerQuery),
+}
+
+/// 解析一段规则时继承的上下文。
+#[derive(Debug, Clone)]
+pub(super) struct SheetCtx<'a> {
+    pub(super) origin: Origin,
+    /// 当前层 id（[`super::UNLAYERED`] 为不分层）。
+    pub(super) layer: u32,
+    /// 外层条件编号（`@media`、`@container`）。
+    pub(super) conds: Vec<usize>,
+    /// 外层 `@scope` 编号。
+    pub(super) scope: Option<usize>,
+    pub(super) css_dir: &'a Path,
+    /// 样式表所属元素的父元素（无前导 `@scope` 的作用域根）。
+    pub(super) implicit_scope_root: Option<NodeId>,
+    /// 正在导入的文件链（检测循环导入）。
+    pub(super) import_chain: Vec<PathBuf>,
+    depth: usize,
+}
+
+impl<'a> SheetCtx<'a> {
+    pub(super) fn new(origin: Origin, layer: u32, css_dir: &'a Path) -> Self {
+        SheetCtx {
+            origin,
+            layer,
+            conds: Vec::new(),
+            scope: None,
+            css_dir,
+            implicit_scope_root: None,
+            import_chain: Vec::new(),
+            depth: 0,
+        }
+    }
+}
+
+/// 规则块内的一项。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Item<'t> {
+    /// 声明（不含结尾分号）。
+    Decl(&'t str),
+    /// 无块的 at 规则（不含结尾分号）。
+    Statement(&'t str),
+    /// 带块的规则：前导与块内文本。
+    Block(&'t str, &'t str),
+}
+
+/// 规则块的上下文：决定声明能否出现、样式规则的选择器怎么解析。
+#[derive(Debug, Clone, Copy)]
+enum Mode<'p> {
+    /// 顶层或条件规则里的规则列表：不接受声明。
+    RuleList,
+    /// 样式规则体或其中的嵌套条件规则：声明按父选择器生效，样式规则相对父选择器解析。
+    Nested(&'p [Complex]),
+    /// `@scope` 体：声明等于 `:where(:scope)`，样式规则隐式加 `:where(:scope)` 前缀。
+    Scoped,
+}
+
+/// 在 `text[from..]` 里找下一个顶层的 `;` 或 `{`（跳过字符串、括号；`stop_semicolon` 为假时
+/// 只找 `{`）。`brace_in_value` 为真时 `{…}` 视为值的一部分（自定义属性值），只找 `;`。
+fn scan(text: &str, from: usize, stop_semicolon: bool, brace_in_value: bool) -> (usize, u8) {
+    let b = text.as_bytes();
+    let mut i = from;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'"' | b'\'' => {
+                i += 1;
+                while i < b.len() && b[i] != c {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' if brace_in_value => brace += 1,
+            b'}' if brace_in_value => {
+                if brace == 0 {
+                    // 块外多余的右花括号：当作值结束。
+                    return (i, b';');
+                }
+                brace -= 1;
+            }
+            b'{' if paren == 0 && bracket == 0 => return (i, b'{'),
+            b';' if stop_semicolon && paren == 0 && bracket == 0 && brace == 0 => return (i, b';'),
+            _ => {}
+        }
+        i += 1;
+    }
+    (b.len(), 0)
+}
+
+/// 把规则块拆成若干项。`decls_allowed` 为假时（规则列表）非 at 规则一律读到 `{` 为止。
+fn items(text: &str, decls_allowed: bool) -> Vec<Item<'_>> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b';') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        let rest = &text[start..];
+        let custom = decls_allowed && rest.starts_with("--");
+        let at = b[i] == b'@';
+        let (end, stop) = scan(text, start, at || decls_allowed, custom);
+        if stop == b'{' {
+            let body_start = end + 1;
+            let Some(len) = find_matching_brace(&text[body_start..]) else {
+                // 未闭合的块：按 CSS 语法吞到文末。
+                out.push(Item::Block(
+                    text[start..end].trim(),
+                    text[body_start..].trim(),
+                ));
+                break;
+            };
+            out.push(Item::Block(
+                text[start..end].trim(),
+                text[body_start..body_start + len].trim(),
+            ));
+            i = body_start + len + 1;
+            continue;
+        }
+        let piece = text[start..end].trim();
+        if at {
+            out.push(Item::Statement(piece));
+        } else if decls_allowed {
+            out.push(Item::Decl(piece));
+        }
+        // 规则列表里不成规则的残片直接丢弃。
+        i = end + 1;
+    }
+    out
+}
+
+/// 解析单条声明。非法（无冒号、属性名含空白、普通属性值为空）时返回 `None`。
+fn declaration(text: &str) -> Option<Declaration> {
+    let colon = super::find_top_level_byte(text, b':')?;
+    let key = text[..colon].trim();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    let (val, important) = strip_important(text[colon + 1..].trim());
+    let custom = key.starts_with("--");
+    if val.is_empty() && !custom {
+        return None;
+    }
+    Some(Declaration {
+        key: if custom {
+            key.to_owned()
+        } else {
+            key.to_ascii_lowercase()
+        },
+        value: val.trim().to_owned(),
+        important,
+    })
+}
+
+/// 声明块里的全部声明（嵌套规则跳过）：内联 `style`、`@font-face`、`@property` 等用。
+pub(super) fn declarations(body: &str) -> Vec<Declaration> {
+    items(body, true)
+        .into_iter()
+        .filter_map(|it| match it {
+            Item::Decl(d) => declaration(d),
+            _ => None,
+        })
+        .collect()
+}
+
+/// at 规则名与其余前导：`@media screen` → `("media", "screen")`。
+fn at_name(prelude: &str) -> (String, &str) {
+    let p = prelude.trim_start_matches('@');
+    let end = p
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(p.len());
+    (p[..end].to_ascii_lowercase(), p[end..].trim())
+}
+
+/// 取 `url(...)` 或字符串形式的地址。
+fn import_url(token: &str) -> Option<String> {
+    let t = token.trim();
+    if let Some(inner) = strip_prefix_ci(t, "url(") {
+        let close = find_matching_paren(inner)?;
+        return Some(super::unquote(&inner[..close]).to_owned());
+    }
+    if (t.starts_with('"') && t.ends_with('"') || t.starts_with('\'') && t.ends_with('\''))
+        && t.len() >= 2
+    {
+        return Some(t[1..t.len() - 1].to_owned());
+    }
+    None
+}
+
+/// 按 `<link>` 的离线规则取样式表文本：`data:` 需为 `text/css`，远程地址视为加载失败，
+/// 本地文件相对 `base_dir` 解析。返回文本与它所在目录（解析其中相对地址用）。
+pub(super) fn fetch_stylesheet(href: &str, base_dir: &Path) -> Option<(String, PathBuf)> {
+    if is_data_url(href) {
+        let data = parse_data_url(href).ok()?;
+        return (data.media_type == "text/css")
+            .then(|| (data.decode_text(), base_dir.to_path_buf()));
+    }
+    if is_remote_or_unsupported_scheme(href) {
+        return None;
+    }
+    let path = resolve_local_path(base_dir, href);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let dir = path.parent().unwrap_or(base_dir).to_path_buf();
+    Some((text, dir))
+}
+
+impl StyleEngine {
+    /// 解析一整张样式表。
+    pub(super) fn parse_sheet(&mut self, css: &str, ctx: &SheetCtx<'_>, fonts: &mut FontRegistry) {
+        let cleaned = strip_css_comments(css);
+        let mut imports_allowed = true;
+        for item in items(&cleaned, false) {
+            if let Item::Statement(s) = item {
+                let (name, rest) = at_name(s);
+                match name.as_str() {
+                    "charset" => continue,
+                    "import" => {
+                        if imports_allowed {
+                            self.import(rest, ctx, fonts);
+                        }
+                        continue;
+                    }
+                    "layer" => {
+                        self.layer_statement(rest, ctx.layer);
+                        continue;
+                    }
+                    // `@namespace` 只能在 `@import` 之后、其它规则之前；本引擎只有 HTML 命名空间。
+                    "namespace" => {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            imports_allowed = false;
+            self.item(item, Mode::RuleList, ctx, fonts);
+        }
+    }
+
+    fn layer_statement(&mut self, names: &str, parent: u32) {
+        for name in names.split(',') {
+            let n = name.trim();
+            if !n.is_empty() {
+                self.layers.declare(parent, n);
+            }
+        }
+    }
+
+    fn import(&mut self, prelude: &str, ctx: &SheetCtx<'_>, fonts: &mut FontRegistry) {
+        if ctx.depth >= MAX_IMPORT_DEPTH {
+            return;
+        }
+        let tokens = split_top_level_ws(prelude);
+        let Some(url) = tokens.first().and_then(|t| import_url(t)) else {
+            return;
+        };
+        let mut rest = &tokens[1..];
+        let mut layer = ctx.layer;
+        if let Some(t) = rest.first() {
+            if t.eq_ignore_ascii_case("layer") {
+                layer = self.layers.anonymous(ctx.layer);
+                rest = &rest[1..];
+            } else if let Some(inner) =
+                strip_prefix_ci(t, "layer(").and_then(|s| s.strip_suffix(')'))
+            {
+                let Some(id) = self.layers.declare(ctx.layer, inner) else {
+                    return;
+                };
+                layer = id;
+                rest = &rest[1..];
+            }
+        }
+        if let Some(t) = rest.first() {
+            if let Some(inner) = strip_prefix_ci(t, "supports(").and_then(|s| s.strip_suffix(')')) {
+                // `supports()` 里可以是条件，也可以是单条声明。
+                let ok = supports::enabled(inner) || supports::enabled(&format!("({inner})"));
+                if !ok {
+                    return;
+                }
+                rest = &rest[1..];
+            }
+        }
+        let media = rest.join(" ");
+        let Some((text, dir)) = fetch_stylesheet(&url, ctx.css_dir) else {
+            return;
+        };
+        let canonical = dir.join(url.rsplit('/').next().unwrap_or(&url));
+        if !is_data_url(&url) && ctx.import_chain.contains(&canonical) {
+            return;
+        }
+        let mut sub = SheetCtx {
+            layer,
+            css_dir: &dir,
+            depth: ctx.depth + 1,
+            ..ctx.clone()
+        };
+        sub.import_chain.push(canonical);
+        if !media.trim().is_empty() {
+            sub.conds
+                .push(self.add_condition(RuleCondition::Media(MediaQueryList::parse(&media))));
+        }
+        self.parse_sheet(&text, &sub, fonts);
+    }
+
+    pub(super) fn add_condition(&mut self, c: RuleCondition) -> usize {
+        self.conditions.push(c);
+        self.conditions.len() - 1
+    }
+
+    /// 处理规则块里的一项。
+    fn item(
+        &mut self,
+        item: Item<'_>,
+        mode: Mode<'_>,
+        ctx: &SheetCtx<'_>,
+        fonts: &mut FontRegistry,
+    ) {
+        if ctx.depth > MAX_NESTING * 2 {
+            return;
+        }
+        match item {
+            Item::Decl(_) => {}
+            Item::Statement(s) => {
+                let (name, rest) = at_name(s);
+                if name == "layer" {
+                    self.layer_statement(rest, ctx.layer);
+                }
+            }
+            Item::Block(prelude, body) => {
+                if prelude.starts_with('@') {
+                    self.at_block(prelude, body, mode, ctx, fonts);
+                } else {
+                    self.style_rule(prelude, body, mode, ctx, fonts);
+                }
+            }
+        }
+    }
+
+    fn deeper<'a>(ctx: &SheetCtx<'a>) -> SheetCtx<'a> {
+        SheetCtx {
+            depth: ctx.depth + 1,
+            ..ctx.clone()
+        }
+    }
+
+    fn at_block(
+        &mut self,
+        prelude: &str,
+        body: &str,
+        mode: Mode<'_>,
+        ctx: &SheetCtx<'_>,
+        fonts: &mut FontRegistry,
+    ) {
+        let (name, rest) = at_name(prelude);
+        let nested = matches!(mode, Mode::Nested(_));
+        match name.as_str() {
+            "media" => {
+                let mut sub = Self::deeper(ctx);
+                sub.conds
+                    .push(self.add_condition(RuleCondition::Media(MediaQueryList::parse(rest))));
+                self.body(body, mode, &sub, fonts);
+            }
+            "supports" => {
+                if supports::enabled(rest) {
+                    self.body(body, mode, &Self::deeper(ctx), fonts);
+                }
+            }
+            "container" => {
+                let Some(q) = ContainerQuery::parse(rest) else {
+                    return;
+                };
+                let mut sub = Self::deeper(ctx);
+                sub.conds
+                    .push(self.add_condition(RuleCondition::Container(q)));
+                self.body(body, mode, &sub, fonts);
+            }
+            "layer" => {
+                if rest.contains(',') {
+                    return;
+                }
+                let id = if rest.is_empty() {
+                    self.layers.anonymous(ctx.layer)
+                } else {
+                    match self.layers.declare(ctx.layer, rest) {
+                        Some(id) => id,
+                        None => return,
+                    }
+                };
+                let mut sub = Self::deeper(ctx);
+                sub.layer = id;
+                self.body(body, mode, &sub, fonts);
+            }
+            "scope" => {
+                let parent_sel = match mode {
+                    Mode::Nested(p) => Some(p),
+                    _ => None,
+                };
+                let Some(rule) =
+                    ScopeRule::parse(rest, parent_sel, ctx.implicit_scope_root, ctx.scope)
+                else {
+                    return;
+                };
+                self.scopes.push(rule);
+                let mut sub = Self::deeper(ctx);
+                sub.scope = Some(self.scopes.len() - 1);
+                self.body(body, Mode::Scoped, &sub, fonts);
+            }
+            "font-face" if !nested => load_font_face_rule(body, ctx.css_dir, fonts),
+            "property" if !nested => self.registry.register(rest, body),
+            // `@keyframes`、`@page`、`@counter-style`、`@starting-style` 等：本引擎不产生静态效果。
+            _ => {}
+        }
+    }
+
+    /// 处理条件规则 / 层 / 作用域的块体：按所在上下文决定声明与样式规则的含义。
+    fn body(&mut self, body: &str, mode: Mode<'_>, ctx: &SheetCtx<'_>, fonts: &mut FontRegistry) {
+        match mode {
+            Mode::RuleList => {
+                for it in items(body, false) {
+                    self.item(it, Mode::RuleList, ctx, fonts);
+                }
+            }
+            Mode::Nested(parent) => self.nested_body(parent, body, ctx, fonts),
+            Mode::Scoped => {
+                let anchor = css_scope::bare_declarations_selector();
+                let mut pending: Vec<Declaration> = Vec::new();
+                for it in items(body, true) {
+                    match it {
+                        Item::Decl(d) => pending.extend(declaration(d)),
+                        other => {
+                            if !pending.is_empty() {
+                                self.push_style_rule(
+                                    anchor.clone(),
+                                    std::mem::take(&mut pending),
+                                    ctx,
+                                );
+                            }
+                            self.item(other, Mode::Scoped, ctx, fonts);
+                        }
+                    }
+                }
+                if !pending.is_empty() {
+                    self.push_style_rule(anchor, pending, ctx);
+                }
+            }
+        }
+    }
+
+    fn style_rule(
+        &mut self,
+        prelude: &str,
+        body: &str,
+        mode: Mode<'_>,
+        ctx: &SheetCtx<'_>,
+        fonts: &mut FontRegistry,
+    ) {
+        // Selectors 4 §3.1：列表中任一选择器非法，整条规则失效（与 Blink 一致）。
+        let list = match mode {
+            Mode::RuleList => parse_rule_selectors(prelude, None),
+            Mode::Nested(parent) => parse_rule_selectors(prelude, Some(parent)),
+            Mode::Scoped => css_scope::parse_scoped_selectors(prelude),
+        };
+        let Some(list) = list else {
+            return;
+        };
+        self.nested_body(&list, body, &Self::deeper(ctx), fonts);
+    }
+
+    /// 样式规则体（或其中嵌套条件规则的块体）：声明与嵌套规则交错时，每段连续声明各自成规则。
+    fn nested_body(
+        &mut self,
+        parent: &[Complex],
+        body: &str,
+        ctx: &SheetCtx<'_>,
+        fonts: &mut FontRegistry,
+    ) {
+        let mut pending: Vec<Declaration> = Vec::new();
+        for it in items(body, true) {
+            match it {
+                Item::Decl(d) => pending.extend(declaration(d)),
+                other => {
+                    if !pending.is_empty() {
+                        self.push_style_rule(parent.to_vec(), std::mem::take(&mut pending), ctx);
+                    }
+                    self.item(other, Mode::Nested(parent), ctx, fonts);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            self.push_style_rule(parent.to_vec(), pending, ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn items_split_declarations_and_nested_rules() {
+        let body = "color: red; & .a { x: 1 } --v: {a;b}; @media (x) { y: 2 } width: 1px";
+        let its = items(body, true);
+        assert_eq!(
+            its,
+            vec![
+                Item::Decl("color: red"),
+                Item::Block("& .a", "x: 1"),
+                Item::Decl("--v: {a;b}"),
+                Item::Block("@media (x)", "y: 2"),
+                Item::Decl("width: 1px"),
+            ]
+        );
+        let top = items(
+            "@import 'a.css'; @layer a, b; a { } junk; b { c: d }",
+            false,
+        );
+        assert_eq!(
+            top,
+            vec![
+                Item::Statement("@import 'a.css'"),
+                Item::Statement("@layer a, b"),
+                Item::Block("a", ""),
+                Item::Block("junk; b", "c: d"),
+            ]
+        );
+    }
+
+    #[test]
+    fn declarations_skip_nested_blocks_and_keep_empty_custom_values() {
+        let d =
+            declarations("color: red; .x { color: blue; } --e:; margin:; width: 2px !important");
+        let keys: Vec<(&str, &str, bool)> = d
+            .iter()
+            .map(|d| (d.key.as_str(), d.value.as_str(), d.important))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("color", "red", false),
+                ("--e", "", false),
+                ("width", "2px", true)
+            ]
+        );
+    }
+
+    /// 端到端：解析文档样式并取各 `id` 元素的计算宽度（px；`auto` 记为 -1）。
+    fn widths(html: &str, ids: &[&str]) -> Vec<f64> {
+        use crate::dom::DomTree;
+        use crate::style::{load_document_styles, LengthOrAuto};
+        let dom = DomTree::parse(html);
+        let styles = load_document_styles(&dom, Path::new("."), None, &mut FontRegistry::new())
+            .unwrap()
+            .compute_tree_with_viewport(&dom, 800.0, 600.0);
+        ids.iter()
+            .map(|want| {
+                let id = styles
+                    .keys()
+                    .copied()
+                    .find(|&n| dom.attr(n, "id") == Some(want))
+                    .unwrap();
+                match styles[&id].width {
+                    LengthOrAuto::Px(v) => v,
+                    _ => -1.,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nested_declarations_keep_source_order() {
+        let w = widths(
+            r#"<style>
+            .d { & { width: 70px; } width: 80px; }
+            .e { width: 1px; @media (min-width: 1px) { width: 90px; } }
+            .g { width: 120px; @layer x { width: 5px; } }
+            .p { width: 1px; > .c { width: 30px; } }
+            </style>
+            <div class="d" id="d"></div><div class="e" id="e"></div><div class="g" id="g"></div>
+            <div class="p"><div class="c" id="c"></div></div>"#,
+            &["d", "e", "g", "c"],
+        );
+        assert_eq!(w, vec![80., 90., 120., 30.]);
+    }
+
+    #[test]
+    fn layers_scope_and_revert() {
+        let w = widths(
+            r#"<style>
+            @layer base, theme;
+            @layer base { #a { width: 10px; } }
+            @layer base.reset { #a { width: 99px; } }
+            @layer base { #b { width: 50px; } }
+            @layer theme { #b { width: 99px; width: revert-layer; } }
+            @scope (.card) to (.content) { .t { width: 20px; } }
+            @scope (.card) { div.p.p { width: 99px; } }
+            @scope (.alt) { .p { width: 30px; } }
+            </style>
+            <div id="a"></div><div id="b"></div>
+            <div class="card"><div class="t" id="in"></div>
+              <div class="content"><div class="t" id="out"></div></div>
+              <div class="alt"><div class="p" id="p"></div></div></div>"#,
+            &["a", "b", "in", "out", "p"],
+        );
+        assert_eq!(w, vec![10., 50., 20., -1., 30.]);
+    }
+
+    #[test]
+    fn media_supports_and_vars() {
+        let w = widths(
+            r#"<style>
+            @media (400px <= width < 801px) { #m { width: 10px; } }
+            @media not (bogus: 1) { #u { width: 99px; } }
+            @supports (float: none) and (not (width: banana)) { #s { width: 20px; } }
+            #v { width: 99px; width: var(--missing); }
+            #c { --a: var(--b, 1px); --b: var(--a, 2px); width: var(--a, 40px); }
+            </style>
+            <div id="m"></div><div id="u"></div><div id="s"></div><div id="v"></div><div id="c"></div>"#,
+            &["m", "u", "s", "v", "c"],
+        );
+        assert_eq!(w, vec![10., -1., 20., -1., 40.]);
+    }
+
+    #[test]
+    fn property_registration_controls_inheritance() {
+        let w = widths(
+            r#"<style>
+            @property --n { syntax: "<length>"; inherits: false; initial-value: 15px; }
+            @property --s { syntax: "<length>"; inherits: true; initial-value: 0px; }
+            .p { --n: 99px; font-size: 20px; --s: 2em; }
+            .p > div { font-size: 10px; }
+            #n { width: var(--n); }
+            #s { width: var(--s); }
+            </style>
+            <div class="p"><div id="n"></div><div id="s"></div></div>"#,
+            &["n", "s"],
+        );
+        assert_eq!(w, vec![15., 40.]);
+    }
+}
