@@ -14,3 +14,11 @@
 影响面（都进入 `fl-display/1` 帧里的 SVG 图片像素）：`src/filter/color_matrix.rs` 的 `hueRotate`（`cos`、`sin`）、`src/filter/component_transfer.rs` 的 `gamma` 传递函数（`powf`）、`src/filter/lighting.rs` 的镜面指数、远光源方位角与聚光灯锥角（`powf`、`sin`、`cos`）、`src/filter/iir_blur.rs` 的 IIR 高斯模糊系数（`powi`）。
 
 涉及文件：`Cargo.toml`、`src/lib.rs`、`src/det_math.rs`、`src/filter/color_matrix.rs`、`src/filter/component_transfer.rs`、`src/filter/iir_blur.rs`、`src/filter/lighting.rs`。
+
+## P2 公开滤镜入口 `apply_filter`
+
+`src/lib.rs` 增加 `pub use filter::apply as apply_filter;`，除此之外不改任何算法。
+
+原因：CSS `filter: url(#id)` 可以引用 HTML 文档里内联 SVG 的 `<filter>`，作用对象是已经栅格化的元素图层，而不是 SVG 图形。fushi-layout 的 `push_effect` 图层（`crates/fl_engine/src/effect.rs`）用 usvg 解析只含该滤镜的文档，再对图层像素调用同一套滤镜图，使 SVG 图片、内联 SVG 与 CSS 引用三处滤镜共用一份实现。
+
+涉及文件：`src/lib.rs`。

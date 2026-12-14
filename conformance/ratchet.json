@@ -84,6 +84,10 @@
       "pass": 6,
       "total": 6
     },
+    "dict-mdx/blend-modes": {
+      "pass": 0,
+      "total": 0
+    },
     "dict-mdx/block-inline": {
       "pass": 15,
       "total": 15
@@ -103,6 +107,10 @@
     "dict-mdx/entry-links": {
       "pass": 15,
       "total": 15
+    },
+    "dict-mdx/filter-effects": {
+      "pass": 0,
+      "total": 0
     },
     "dict-mdx/flex": {
       "pass": 12,
@@ -159,6 +167,10 @@
     "dict-mdx/sound-links": {
       "pass": 12,
       "total": 12
+    },
+    "dict-mdx/svg-effects": {
+      "pass": 0,
+      "total": 0
     },
     "dict-mdx/table": {
       "pass": 6,

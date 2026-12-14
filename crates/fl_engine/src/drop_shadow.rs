@@ -143,6 +143,62 @@ impl Pass {
     }
 }
 
+/// 交错存放的多通道平面（预乘 RGBA8 为 4 通道，蒙版为 1 通道）的两轴模糊，
+/// 供 `push_effect` 的 `blur()`、`backdrop-filter` 与盒阴影共用本文件的同一个核。
+/// Skia 8888 的 GaussPass 用四路向量同时处理四个通道，各路互不影响，
+/// 这里逐通道运行同一滑窗，结果相同。先横向后纵向，每一轴单独取窗口
+/// （SVG `stdDeviation` 与背景滤镜两轴可以不同），中间结果量化为 8 位。
+/// σ 为设备像素；区域外按透明（0）处理，输出与输入逐格对齐。
+pub fn blur_planes(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    sigma: [f64; 2],
+) {
+    if width == 0 || height == 0 || channels == 0 || pixels.len() != width * height * channels {
+        return;
+    }
+    let [horizontal, vertical] = sigma.map(Pass::new);
+    let mut src = vec![0u8; width.max(height)];
+    let mut dst = vec![0u8; width.max(height)];
+    if let Some(pass) = &horizontal {
+        let mut buffers = vec![Vec::new(); pass.sizes.len()];
+        for row in pixels.chunks_exact_mut(width * channels) {
+            for c in 0..channels {
+                for (x, v) in src[..width].iter_mut().enumerate() {
+                    *v = row[x * channels + c];
+                }
+                pass.line(&src[..width], &mut dst[..width], &mut buffers);
+                for (x, v) in dst[..width].iter().enumerate() {
+                    row[x * channels + c] = *v;
+                }
+            }
+        }
+    }
+    if let Some(pass) = &vertical {
+        let mut buffers = vec![Vec::new(); pass.sizes.len()];
+        let stride = width * channels;
+        for x in 0..width {
+            for c in 0..channels {
+                for (y, v) in src[..height].iter_mut().enumerate() {
+                    *v = pixels[y * stride + x * channels + c];
+                }
+                pass.line(&src[..height], &mut dst[..height], &mut buffers);
+                for (y, v) in dst[..height].iter().enumerate() {
+                    pixels[y * stride + x * channels + c] = *v;
+                }
+            }
+        }
+    }
+}
+
+/// 模糊核单侧影响的像素数（Skia 的 border）。σ 不产生模糊时为 0。
+/// 背景滤镜按它决定镜像延拓的宽度。
+pub fn blur_border(sigma: f64) -> usize {
+    Pass::new(sigma).map_or(0, |p| p.border)
+}
+
 /// 合成结果：画布上的整数像素区域及其预乘 RGBA8。
 pub struct Composite {
     pub x: usize,

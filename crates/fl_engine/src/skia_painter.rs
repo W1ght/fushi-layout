@@ -5,7 +5,12 @@ use fl_engine::{
     display_list::PositionedGlyph,
     fonts::FontRegistry,
     fragments::Rect as Bounds,
-    frame::{drop_shadow, Command, DropShadow, FillRule, Frame, Linear, PathVerb, Radii, SCHEMA},
+    frame::{
+        drop_shadow,
+        effect::{self, Edge},
+        BlendMode, Clip, Command, DropShadow, FillRule, FilterOp, Frame, Linear, PathVerb, Radii,
+        SCHEMA,
+    },
     images::Image,
     style::inset_radii,
 };
@@ -392,6 +397,113 @@ fn draw_glyphs(
 enum Saved<'a> {
     Save(usize),
     Shadow(&'a [DropShadow]),
+    /// fl-display/2 `push_effect`：独立透明表面，出栈时滤镜后按透明度与混合模式合成。
+    Effect(f64, BlendMode, &'a [FilterOp]),
+}
+
+/// 直接使用 Skia 的混合模式，与 Chromium 合成效果层时相同。
+fn sk_blend(mode: BlendMode) -> skia_safe::BlendMode {
+    use skia_safe::BlendMode as B;
+    match mode {
+        BlendMode::Normal => B::SrcOver,
+        BlendMode::Multiply => B::Multiply,
+        BlendMode::Screen => B::Screen,
+        BlendMode::Overlay => B::Overlay,
+        BlendMode::Darken => B::Darken,
+        BlendMode::Lighten => B::Lighten,
+        BlendMode::ColorDodge => B::ColorDodge,
+        BlendMode::ColorBurn => B::ColorBurn,
+        BlendMode::HardLight => B::HardLight,
+        BlendMode::SoftLight => B::SoftLight,
+        BlendMode::Difference => B::Difference,
+        BlendMode::Exclusion => B::Exclusion,
+        BlendMode::Hue => B::Hue,
+        BlendMode::Saturation => B::Saturation,
+        BlendMode::Color => B::Color,
+        BlendMode::Luminosity => B::Luminosity,
+        BlendMode::PlusLighter => B::Plus,
+    }
+}
+
+/// 把画布读回为预乘 RGBA8，供两端共用的滤镜运算使用。
+fn read_rgba(canvas: &Canvas, dims: (i32, i32)) -> Result<Vec<u8>, String> {
+    let rgba = ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None);
+    let mut pixels = vec![0u8; dims.0 as usize * dims.1 as usize * 4];
+    if !canvas.read_pixels(&rgba, &mut pixels, rgba.min_row_bytes(), (0, 0)) {
+        return Err("无法读回效果图层".into());
+    }
+    Ok(pixels)
+}
+
+fn rgba_image(pixels: &[u8], dims: (i32, i32)) -> Result<skia_safe::Image, String> {
+    let info = ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None);
+    images::raster_from_data(&info, Data::new_copy(pixels), info.min_row_bytes())
+        .ok_or_else(|| "Skia 无法创建效果图像".to_owned())
+}
+
+/// `push_effect` 入栈：读取父层像素，运行背景滤镜，按边框盒圆角裁剪画入新表面底部。
+fn backdrop_layer(
+    parent: &Canvas,
+    layer: &mut skia_safe::Surface,
+    dims: (i32, i32),
+    frame: &Frame,
+    backdrop: &[FilterOp],
+    clip: Option<&Clip>,
+) -> Result<(), String> {
+    let Some(clip) = clip.filter(|_| !backdrop.is_empty()) else {
+        return Ok(());
+    };
+    let (w, h) = (dims.0 as usize, dims.1 as usize);
+    let mut pixels = read_rgba(parent, dims)?;
+    let region = effect::device_region(&clip.rect, frame.dpr, w, h);
+    effect::apply(
+        &mut pixels,
+        w,
+        h,
+        frame.dpr,
+        backdrop,
+        &frame.images,
+        region,
+        Edge::Mirror,
+    );
+    let image = rgba_image(&pixels, dims)?;
+    let canvas = layer.canvas();
+    let save = canvas.save();
+    canvas.clip_rrect(shape(clip.rect, clip.radii, frame.dpr), None, true);
+    canvas.draw_image(image, (0., 0.), None);
+    canvas.restore_to_count(save);
+    Ok(())
+}
+
+/// `push_effect` 出栈：读回图层运行滤镜链，再以 Skia 原生的透明度与混合模式画到父层。
+fn composite_effect(
+    parent: &Canvas,
+    layer: &mut skia_safe::Surface,
+    dims: (i32, i32),
+    frame: &Frame,
+    (opacity, blend, filter): (f64, BlendMode, &[FilterOp]),
+) -> Result<(), String> {
+    if !opacity.is_finite() || opacity <= 0. {
+        return Ok(());
+    }
+    let (w, h) = (dims.0 as usize, dims.1 as usize);
+    let mut pixels = read_rgba(layer.canvas(), dims)?;
+    effect::apply(
+        &mut pixels,
+        w,
+        h,
+        frame.dpr,
+        filter,
+        &frame.images,
+        [0, 0, w, h],
+        Edge::Decal,
+    );
+    let image = rgba_image(&pixels, dims)?;
+    let mut paint = Paint::default();
+    paint.set_alpha_f(opacity.clamp(0., 1.) as f32);
+    paint.set_blend_mode(sk_blend(blend));
+    parent.draw_image(image, (0., 0.), Some(&paint));
+    Ok(())
 }
 
 /// fl-display/2 `push_path`：视口 CSS px 路径映射到设备像素。
@@ -531,6 +643,23 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 saves.push(Saved::Shadow(shadows));
                 layers.push(layer);
             }
+            Command::PushEffect {
+                opacity,
+                blend,
+                filter,
+                backdrop,
+                clip,
+            } => {
+                if pixels * (saves.len() as u64 + 3) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                let transparent = ImageInfo::new_n32(dims, AlphaType::Premul, None);
+                let mut layer =
+                    surfaces::raster(&transparent, None, None).ok_or("Skia 无法创建效果图层")?;
+                backdrop_layer(canvas, &mut layer, dims, frame, backdrop, clip.as_ref())?;
+                saves.push(Saved::Effect(*opacity, *blend, filter));
+                layers.push(layer);
+            }
             Command::PushPath { fill_rule, path } => {
                 if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
@@ -547,6 +676,14 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                         None => surface.canvas(),
                     };
                     composite_shadow(parent, &mut layer, dims, dpr, shadows)?;
+                }
+                Saved::Effect(opacity, blend, filter) => {
+                    let mut layer = layers.pop().ok_or("图层栈下溢")?;
+                    let parent = match layers.last_mut() {
+                        Some(layer) => layer.canvas(),
+                        None => surface.canvas(),
+                    };
+                    composite_effect(parent, &mut layer, dims, frame, (opacity, blend, filter))?;
                 }
             },
             Command::Box {

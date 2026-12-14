@@ -25,9 +25,13 @@ mod windows_marks;
 // push_shadow 图层的出栈合成。两个绘制端共用同一份整数实现，结果全平台逐字节一致。
 #[path = "drop_shadow.rs"]
 pub mod drop_shadow;
+// push_effect 图层：filter / backdrop-filter / mix-blend-mode，两个绘制端共用滤镜运算。
+#[path = "effect.rs"]
+pub mod effect;
+pub use effect::{BlendMode, FilterOp};
 
-/// fl-display/2 新增 `push_shadow`（文字投影图层）与 `push_path`（路径裁剪图层），
-/// 迁移说明见 docs/display.md。
+/// fl-display/2 新增 `push_shadow`（文字投影图层）、`push_path`（路径裁剪图层）
+/// 与 `push_effect`（滤镜、背景滤镜与混合模式图层），迁移说明见 docs/display.md。
 pub const SCHEMA: &str = "fl-display/2";
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
@@ -111,6 +115,16 @@ pub enum Command {
     PushPath {
         fill_rule: FillRule,
         path: Vec<PathVerb>,
+    },
+    /// 新透明图层（fl-display/2）。入栈时若 `backdrop` 非空，先读取父层当前像素中
+    /// `clip` 外包的区域，按镜像延拓运行背景滤镜，再以 `clip` 的圆角矩形裁剪画入本层底部。
+    /// 出栈时对整层依次运行 `filter`，乘 `opacity`，再按 `blend` 合成到父层。
+    PushEffect {
+        opacity: f64,
+        blend: BlendMode,
+        filter: Vec<FilterOp>,
+        backdrop: Vec<FilterOp>,
+        clip: Option<Clip>,
     },
     Box {
         rect: Rect,

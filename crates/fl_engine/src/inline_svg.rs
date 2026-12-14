@@ -210,7 +210,7 @@ fn path_string(path: &usvg::tiny_skia_path::Path) -> String {
 }
 
 /// HTML 解析器把属性名与标签名转成了小写；按 SVG 2 的大小写还原（HTML §13.2.6.1 的调整表）。
-fn svg_tag(tag: &str) -> Option<&'static str> {
+pub(crate) fn svg_tag(tag: &str) -> Option<&'static str> {
     Some(match tag {
         "svg" => "svg",
         // SVG 的 `a` 按容器绘制（Blink LayoutSVGTransformableContainer）。
@@ -230,16 +230,59 @@ fn svg_tag(tag: &str) -> Option<&'static str> {
         "lineargradient" => "linearGradient",
         "radialgradient" => "radialGradient",
         "stop" => "stop",
+        // 滤镜、遮罩与裁剪路径（Filter Effects 1、CSS Masking 1）由 usvg / resvg 解析与绘制。
+        // feImage 可以引用外部资源，与不放行 <image> 的边界一致，不收录。
+        "filter" => "filter",
+        "mask" => "mask",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
         _ => return None,
     })
+}
+
+/// 滤镜图元及其子元素（光源、传递函数、合并节点）。
+pub(crate) fn is_filter_primitive(tag: &str) -> bool {
+    tag.starts_with("fe") && svg_tag(tag).is_some()
 }
 
 /// 这些元素只在被引用时绘制，`display` 不作用于它们（SVG 2 §11.6.2、§14.2、§13.3）。
 fn referenced_only(tag: &str) -> bool {
     matches!(
         tag,
-        "defs" | "symbol" | "marker" | "pattern" | "lineargradient" | "radialgradient" | "stop"
-    )
+        "defs"
+            | "symbol"
+            | "marker"
+            | "pattern"
+            | "lineargradient"
+            | "radialgradient"
+            | "stop"
+            | "filter"
+            | "mask"
+            | "clippath"
+    ) || is_filter_primitive(tag)
 }
 
 fn is_shape(tag: &str) -> bool {
@@ -250,7 +293,7 @@ fn is_shape(tag: &str) -> bool {
 }
 
 /// 转交给 usvg 的几何 / 结构属性（不含呈现属性：它们已进入级联，从计算值写出）。
-fn attribute(name: &str, root: bool) -> Option<&'static str> {
+pub(crate) fn attribute(name: &str, root: bool) -> Option<&'static str> {
     Some(match name {
         "viewbox" => "viewBox",
         "preserveaspectratio" => "preserveAspectRatio",
@@ -290,6 +333,60 @@ fn attribute(name: &str, root: bool) -> Option<&'static str> {
         "spreadmethod" => "spreadMethod",
         "offset" => "offset",
         "href" => "href",
+        // 资源元素的坐标系（Filter Effects 1 §5、CSS Masking 1 §6 / §7）。
+        "filterunits" => "filterUnits",
+        "primitiveunits" => "primitiveUnits",
+        "maskunits" => "maskUnits",
+        "maskcontentunits" => "maskContentUnits",
+        "clippathunits" => "clipPathUnits",
+        // 滤镜图元属性（Filter Effects 1 §9–§15）。
+        "in" => "in",
+        "in2" => "in2",
+        "result" => "result",
+        "z" => "z",
+        "stddeviation" => "stdDeviation",
+        "dx" => "dx",
+        "dy" => "dy",
+        "values" => "values",
+        "type" => "type",
+        "mode" => "mode",
+        "operator" => "operator",
+        "k1" => "k1",
+        "k2" => "k2",
+        "k3" => "k3",
+        "k4" => "k4",
+        "basefrequency" => "baseFrequency",
+        "numoctaves" => "numOctaves",
+        "seed" => "seed",
+        "stitchtiles" => "stitchTiles",
+        "radius" => "radius",
+        "tablevalues" => "tableValues",
+        "slope" => "slope",
+        "intercept" => "intercept",
+        "amplitude" => "amplitude",
+        "exponent" => "exponent",
+        "kernelmatrix" => "kernelMatrix",
+        "order" => "order",
+        "divisor" => "divisor",
+        "bias" => "bias",
+        "targetx" => "targetX",
+        "targety" => "targetY",
+        "edgemode" => "edgeMode",
+        "preservealpha" => "preserveAlpha",
+        "kernelunitlength" => "kernelUnitLength",
+        "surfacescale" => "surfaceScale",
+        "diffuseconstant" => "diffuseConstant",
+        "specularconstant" => "specularConstant",
+        "specularexponent" => "specularExponent",
+        "azimuth" => "azimuth",
+        "elevation" => "elevation",
+        "pointsatx" => "pointsAtX",
+        "pointsaty" => "pointsAtY",
+        "pointsatz" => "pointsAtZ",
+        "limitingconeangle" => "limitingConeAngle",
+        "scale" => "scale",
+        "xchannelselector" => "xChannelSelector",
+        "ychannelselector" => "yChannelSelector",
         _ => return None,
     })
 }
@@ -433,9 +530,12 @@ impl<'a> Serializer<'a> {
         // 绘制属性：最外层写全部有效值，内层只写本元素的声明。
         let mut props: BTreeMap<&str, String> = BTreeMap::new();
         let values: Vec<(&str, String)> = if depth == 0 {
+            // 最外层 svg 的 filter / mask / clip-path 作用于 HTML 盒，由效果图层与裁剪图层处理，
+            // 不能在 SVG 内部再应用一次。
             style
                 .svg
                 .effective()
+                .filter(|(k, _)| !crate::style::svg_style::SHARED.contains(k))
                 .map(|(k, v)| (k, v.to_owned()))
                 .collect()
         } else {

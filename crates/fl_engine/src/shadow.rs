@@ -178,44 +178,6 @@ impl Shape {
     }
 }
 
-/// 三次盒式卷积近似高斯模糊，标准差为 CSS blur 的一半。偶数窗口左右交错，
-/// 第三次补为奇数以免阴影中心漂移。滑窗加减使耗时与像素数量成正比。
-fn blur(mask: &mut [u8], w: usize, h: usize, diameter: usize) {
-    if diameter <= 1 {
-        return;
-    }
-    let k = diameter / 2;
-    let windows = if diameter % 2 == 0 {
-        [(k, k - 1), (k - 1, k), (k, k)]
-    } else {
-        [(k, k); 3]
-    };
-    let mut temp = vec![0; mask.len()];
-    for (left, right) in windows {
-        for (src, dst) in mask.chunks_exact(w).zip(temp.chunks_exact_mut(w)) {
-            filter_line(src, dst, 1, w, left, right);
-        }
-        for x in 0..w {
-            filter_line(&temp[x..], &mut mask[x..], w, h, left, right);
-        }
-    }
-}
-fn filter_line(src: &[u8], dst: &mut [u8], step: usize, n: usize, left: usize, right: usize) {
-    let count = (left + right + 1) as u32;
-    let mut sum: u32 = (0..n.min(right + 1))
-        .map(|i| u32::from(src[i * step]))
-        .sum();
-    for i in 0..n {
-        dst[i * step] = ((sum + count / 2) / count) as u8;
-        if i >= left {
-            sum -= u32::from(src[(i - left) * step]);
-        }
-        if i + right + 1 < n {
-            sum += u32::from(src[(i + right + 1) * step]);
-        }
-    }
-}
-
 /// 从外阴影中移除肯定完全透明的大块中心。四个带互不重叠，在滤波前各自补足采样区。
 #[derive(Clone, Copy)]
 enum Band {
@@ -231,7 +193,7 @@ struct Tile {
     cast: Shape,
     bounds: [f64; 4],
     diameter: usize,
-    #[cfg(all(windows, feature = "windows-skia"))]
+    /// 设备像素中的标准差（Blink `BlurRadiusToStdDev`：模糊半径的一半）。
     sigma: f64,
     inset: bool,
     color: [u8; 4],
@@ -405,7 +367,9 @@ impl Tile {
             }
         }
         let mut mask = self.cast.mask([x - halo as f64, y - halo as f64], w, h);
-        blur(&mut mask, w, h, self.diameter);
+        // 与文字投影、CSS blur() 共用 frame::drop_shadow 的 SkBlurEngine 整数滑窗：
+        // 三次盒式合成一趟、不逐次取整，先横向后纵向。
+        crate::frame::drop_shadow::blur_planes(&mut mask, w, h, 1, [self.sigma; 2]);
         let clip = self.hole.mask([x, y], width as usize, height as usize);
         // 先将阴影色预乘，再用相同的覆盖率缩放四个通道。先量化 alpha 后
         // 重新乘颜色会使深色背景上的极淡阴影反而出现亮边。
@@ -499,7 +463,6 @@ impl Shadow {
             cast,
             bounds,
             diameter: diameter as usize,
-            #[cfg(all(windows, feature = "windows-skia"))]
             sigma: blur / 2.,
             inset: self.inset,
             color,
