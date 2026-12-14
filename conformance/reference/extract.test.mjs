@@ -15,6 +15,7 @@ import {
   assertNoBlockedRequests,
   caseIdFor,
   createPageTarget,
+  repaintWholeView,
   evaluateString,
   launch,
   navigateAndWaitLoad,
@@ -234,17 +235,22 @@ test('createPageTarget：每个用例单独开窗口（newWindow），避免并�
   assert.deepEqual(calls, [{ method: 'Target.createTarget', params: { url: 'about:blank', newWindow: true } }]);
 });
 
-test('createPageTarget：给出视口时按矩阵视口建窗口（#41）', async () => {
+test('createPageTarget：给出视口时按矩阵视口定内容区，而不只是窗口外框（#41）', async () => {
   /** @type {Array<{ method: string, params: any }>} */
   const calls = [];
   const cdp = {
     send: async (/** @type {string} */ method, /** @type {any} */ params) => {
       calls.push({ method, params });
-      return { targetId: 't1' };
+      return method === 'Browser.getWindowForTarget' ? { windowId: 7 } : { targetId: 't1' };
     },
   };
-  await createPageTarget(cdp, { width: 390, height: 844 });
-  assert.deepEqual(calls[0].params, { url: 'about:blank', newWindow: true, width: 390, height: 844 });
+  assert.equal(await createPageTarget(cdp, { width: 390, height: 844 }), 't1');
+  assert.deepEqual(calls, [
+    { method: 'Target.createTarget', params: { url: 'about:blank', newWindow: true, width: 390, height: 844 } },
+    { method: 'Browser.getWindowForTarget', params: { targetId: 't1' } },
+    // createTarget 的宽高在完整版 Chrome 上是含标签栏 / 工具栏的窗口外框，内容区要另行定尺寸。
+    { method: 'Browser.setContentsSize', params: { windowId: 7, width: 390, height: 844 } },
+  ]);
 });
 
 test('assertNativeMetrics：原生度量与矩阵不一致时判失败，一致时放行（#41）', async () => {
@@ -253,6 +259,50 @@ test('assertNativeMetrics：原生度量与矩阵不一致时判失败，一致�
   await assertNativeMetrics(cdpWith([3, 390, 844]), 's', want);
   await assert.rejects(assertNativeMetrics(cdpWith([1, 390, 844]), 's', want), /原生度量与矩阵不一致/);
   await assert.rejects(assertNativeMetrics(cdpWith([3, 800, 600]), 's', want), /原生度量与矩阵不一致/);
+});
+
+test('assertNativeMetrics：先在页面里等视口送达再比较，等待有上限（#41）', async () => {
+  /** @type {any[]} */
+  const calls = [];
+  const cdp = {
+    send: async (/** @type {string} */ method, /** @type {any} */ params, /** @type {string} */ sid) => {
+      calls.push({ method, params, sid });
+      return { result: { value: [2, 360, 640] } };
+    },
+  };
+  await assertNativeMetrics(cdp, 's1', { vw: 360, vh: 640, dpr: 2 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'Runtime.evaluate');
+  assert.equal(calls[0].sid, 's1');
+  assert.equal(calls[0].params.awaitPromise, true);
+  // 等的是矩阵视口本身（resize 事件驱动），超时后照常读出当前值交给比较。
+  assert.match(calls[0].params.expression, /innerWidth === 360 && innerHeight === 640/);
+  assert.match(calls[0].params.expression, /addEventListener\('resize'/);
+  assert.match(calls[0].params.expression, /setTimeout\(finish, \d+\)/);
+});
+
+test('repaintWholeView：先让视图背景整体失效再恢复默认，然后在隔离世界里等帧', async () => {
+  /** @type {any[]} */
+  const calls = [];
+  const cdp = {
+    send: async (/** @type {string} */ method, /** @type {any} */ params, /** @type {string} */ sid) => {
+      calls.push({ method, params, sid });
+      return { result: { value: true } };
+    },
+  };
+  await repaintWholeView(cdp, 's1', 9);
+  assert.deepEqual(calls.map((c) => [c.method, c.sid]), [
+    ['Emulation.setDefaultBackgroundColorOverride', 's1'],
+    ['Emulation.setDefaultBackgroundColorOverride', 's1'],
+    ['Runtime.evaluate', 's1'],
+  ]);
+  // 第一次改成与默认不同的颜色才会失效；第二次不带 color，撤销覆盖、回到默认背景。
+  assert.deepEqual(calls[0].params, { color: { r: 0, g: 0, b: 0, a: 0 } });
+  assert.deepEqual(calls[1].params, {});
+  assert.equal(calls[2].params.contextId, 9);
+  assert.equal(calls[2].params.awaitPromise, true);
+  const failing = { send: async (/** @type {string} */ m) => (m === 'Runtime.evaluate' ? { exceptionDetails: { text: 'x' } } : {}) };
+  await assert.rejects(repaintWholeView(failing, 's1', 9), /等待整页重绘失败/);
 });
 
 test('launch：deviceScaleFactor 非法时直接报错', async () => {
