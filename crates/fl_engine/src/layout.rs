@@ -2915,8 +2915,13 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// CSS Flexbox §9.7：解析可伸缩长度（冻结迭代 + 最小 / 最大尺寸违例修正）。返回各项目内容区主尺寸。
+    /// 按 Blink `LineFlexer`：每轮重算未冻结项目的伸缩系数和与剩余空间（不做减法累计），
+    /// 各项目记下「自身系数 / 截至自身的系数和」；分配时从最后一个项目倒序，每个项目取
+    /// 当前剩余空间乘该比例（取整到 LayoutUnit）后从剩余空间扣除，首个项目拿走余数，
+    /// 舍入误差不会累积到行尾。
     fn resolve_flexible_lengths(items: &mut [FlexItem], inner_main: f64, gaps: f64) {
         let outer = |it: &FlexItem, size: f64| size + it.main_mbp;
+        let round_lu = |v: f64| (v * 64.).round() / 64.;
         let used: f64 = items
             .iter()
             .map(|it| outer(it, it.hypothetical))
@@ -2924,100 +2929,93 @@ impl<'a> LayoutContext<'a> {
             + gaps;
         let growing = used < inner_main;
         for it in items.iter_mut() {
-            it.frozen = false;
             it.target = it.hypothetical;
+            it.violation = 0.0;
             let factor = if growing { it.grow } else { it.shrink };
-            if factor == 0.0
+            it.frozen = factor == 0.0
                 || (growing && it.base > it.hypothetical)
-                || (!growing && it.base < it.hypothetical)
-            {
-                it.frozen = true;
-            }
+                || (!growing && it.base < it.hypothetical);
         }
-        let initial_free: f64 = inner_main
-            - gaps
-            - items
-                .iter()
-                .map(|it| {
-                    if it.frozen {
-                        outer(it, it.target)
-                    } else {
-                        outer(it, it.base)
-                    }
-                })
-                .sum::<f64>();
+        // `FreezeItems`：返回 (剩余空间, 系数和)，并写入各未冻结项目的分配比例。
+        let recompute = |items: &mut [FlexItem], fractions: &mut Vec<f64>| -> (f64, f64) {
+            let mut total_factor = 0.0_f64;
+            let mut total_weighted = 0.0_f64;
+            let mut free = inner_main - gaps;
+            fractions.clear();
+            for it in items.iter_mut() {
+                if it.frozen {
+                    free -= outer(it, it.target);
+                    fractions.push(0.0);
+                    continue;
+                }
+                it.target = it.hypothetical;
+                let factor = if growing { it.grow } else { it.shrink };
+                total_factor += factor;
+                let fraction = if growing {
+                    factor / total_factor
+                } else {
+                    let weighted = factor * it.base;
+                    total_weighted += weighted;
+                    weighted / total_weighted
+                };
+                fractions.push(fraction);
+                free -= outer(it, it.base);
+            }
+            (free, total_factor)
+        };
+        let mut fractions: Vec<f64> = Vec::with_capacity(items.len());
+        let (initial_free, _) = recompute(items, &mut fractions);
         for _ in 0..(items.len() + 1) {
-            if items.iter().all(|it| it.frozen) {
+            let (mut free, total_factor) = recompute(items, &mut fractions);
+            if total_factor > 0.0 && total_factor < 1.0 {
+                // LayoutUnit(double) 向零截断。
+                let fractional = (initial_free * total_factor * 64.).trunc() / 64.;
+                if fractional.abs() < free.abs() {
+                    free = fractional;
+                }
+            }
+            if (growing && free <= 0.0) || (!growing && free >= 0.0) {
                 break;
             }
-            let mut remaining: f64 = inner_main
-                - gaps
-                - items
-                    .iter()
-                    .map(|it| {
-                        if it.frozen {
-                            outer(it, it.target)
-                        } else {
-                            outer(it, it.base)
-                        }
-                    })
-                    .sum::<f64>();
-            let sum_factors: f64 = items
-                .iter()
-                .filter(|it| !it.frozen)
-                .map(|it| if growing { it.grow } else { it.shrink })
-                .sum();
-            if sum_factors < 1.0 {
-                let scaled = initial_free * sum_factors;
-                if scaled.abs() < remaining.abs() {
-                    remaining = scaled;
+            let mut total_violation = 0.0_f64;
+            for (it, &fraction) in items.iter_mut().zip(fractions.iter()).rev() {
+                if it.frozen {
+                    continue;
                 }
-            }
-            if growing {
-                for it in items.iter_mut().filter(|it| !it.frozen) {
-                    it.target = if sum_factors > 0.0 {
-                        it.base + remaining * it.grow / sum_factors
+                let extra = if fraction == 1.0 {
+                    free
+                } else {
+                    let e = free * fraction;
+                    if e.is_finite() {
+                        round_lu(e)
                     } else {
-                        it.base
-                    };
-                }
-            } else {
-                let sum_scaled: f64 = items
-                    .iter()
-                    .filter(|it| !it.frozen)
-                    .map(|it| it.shrink * it.base)
-                    .sum();
-                for it in items.iter_mut().filter(|it| !it.frozen) {
-                    it.target = if sum_scaled > 0.0 {
-                        it.base - remaining.abs() * (it.shrink * it.base) / sum_scaled
-                    } else {
-                        it.base
-                    };
-                }
-            }
-            // 最小 / 最大尺寸违例：钳到 [min_main, max_main]，按总违例方向冻结。
-            let mut total_violation: f64 = 0.0;
-            for it in items.iter_mut().filter(|it| !it.frozen) {
+                        0.0
+                    }
+                };
+                free -= extra;
+                let size = it.base + extra;
                 let upper = it.max_main.max(it.min_main);
-                // 弹性长度在冻结前就转成 LayoutUnit。否则盒矩形取整而后代仍按
-                // 未取整的主轴偏移平移，缩放后会落入相邻的字形缓存相位。
-                it.target = snap_layout_unit(it.target);
-                let clamped = it.target.clamp(it.min_main, upper).max(0.0);
-                it.violation = clamped - it.target;
-                total_violation += it.violation;
+                let clamped = size.clamp(it.min_main, upper).max(0.0);
                 it.target = clamped;
+                it.violation = clamped - size;
+                total_violation += it.violation;
             }
             if total_violation.abs() < 1e-9 {
-                items.iter_mut().for_each(|it| it.frozen = true);
-            } else {
-                for it in items.iter_mut().filter(|it| !it.frozen) {
-                    if (total_violation > 0.0 && it.violation > 0.0)
-                        || (total_violation < 0.0 && it.violation < 0.0)
-                    {
-                        it.frozen = true;
-                    }
+                break;
+            }
+            for it in items.iter_mut().filter(|it| !it.frozen) {
+                if (total_violation > 0.0 && it.violation > 0.0)
+                    || (total_violation < 0.0 && it.violation < 0.0)
+                {
+                    it.frozen = true;
                 }
             }
+        }
+        for it in items.iter_mut() {
+            // 弹性长度在冻结前就转成 LayoutUnit。否则盒矩形取整而后代仍按
+            // 未取整的主轴偏移平移，缩放后会落入相邻的字形缓存相位。
+            it.target = snap_layout_unit(it.target);
+            it.frozen = true;
         }
     }
 
