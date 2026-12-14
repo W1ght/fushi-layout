@@ -6025,12 +6025,20 @@ impl<'a> LayoutContext<'a> {
         for sub in &subruns {
             let first_idx = sub.item_indices[0];
             let end_idx = sub.item_indices.last().map_or(first_idx, |&last| last) + 1;
+            // `items` 是整段行内项：段内两侧的文字就是整形前后文（与断行测量同一机制）。
+            let (before, after) = line_shape_context(
+                items,
+                first_idx,
+                end_idx,
+                ParagraphContext::around(items, 0, items.len()),
+            );
             let shaped = self.measure_subrun(
                 sub,
                 false,
                 prev_line_char(items, first_idx),
                 next_line_char(items, end_idx),
                 &items[first_idx],
+                (before.as_str(), after.as_str()),
             );
             let starts: Vec<usize> = sub.text.char_indices().map(|(at, _)| at).collect();
             let mut xs = vec![0.0_f64; starts.len()];
