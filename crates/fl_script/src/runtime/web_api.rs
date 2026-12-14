@@ -18,11 +18,12 @@ use super::{
 };
 use crate::dom::{NodeId, ScriptDom};
 use crate::layout_bridge::{
-    approximate_geometry, computed_style_from_snapshot, geometry_from_snapshot, LayoutCache,
-    LayoutSnapshot, Refresh,
+    approximate_geometry, computed_style_from_snapshot, geometry_from_snapshot,
+    viewport_scroll_reply, LayoutCache, LayoutSnapshot, Refresh,
 };
 
-type WebFn = for<'js> fn(&Ctx<'js>, &Shared, &RefCell<LayoutCache>, &[Value<'js>]) -> JsResult<Value<'js>>;
+type WebFn =
+    for<'js> fn(&Ctx<'js>, &Shared, &RefCell<LayoutCache>, &[Value<'js>]) -> JsResult<Value<'js>>;
 
 /// 往原生桥上追加 Web API 扩展函数。同名函数覆盖 `build_native_bridge` 里的旧实现
 /// （`getComputedStyleJson` / `getRectJson` 由这里的布局联动版本取代）。
@@ -40,6 +41,8 @@ pub(super) fn extend_bridge<'js>(
         ("parseHtmlDocument", native_parse_html_document),
         ("templateContent", native_template_content),
         ("setScrollOffset", native_set_scroll_offset),
+        ("viewportScrollJson", native_viewport_scroll_json),
+        ("setViewportScroll", native_set_viewport_scroll),
     ];
     for &(name, f) in functions {
         let sh = Rc::clone(shared);
@@ -56,11 +59,13 @@ pub(super) fn extend_bridge<'js>(
 /// 读布局代参数（垫片传入的非负整数；缺省或非法时按 0，即「从未变过」）。
 fn arg_epoch<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<u64> {
     let n = arg_num(ctx, args, idx)?;
-    Ok(if n.is_finite() && n >= 0.0 && n <= super::MAX_SAFE_INTEGER {
-        n as u64
-    } else {
-        0
-    })
+    Ok(
+        if n.is_finite() && n >= 0.0 && n <= super::MAX_SAFE_INTEGER {
+            n as u64
+        } else {
+            0
+        },
+    )
 }
 
 /// 在宿主状态上取 `epoch` 代的布局快照并计算结果。没有提供者时 `f` 收到 `None`。
@@ -83,7 +88,13 @@ fn with_layout<R>(
     let max = inner.config.max_sync_layouts;
     let mut cache = cache.borrow_mut();
     let had_error = cache.last_error.is_some();
-    let outcome = cache.refresh(epoch, guard.deadline.get(), max, provider.as_ref(), &inner.dom);
+    let outcome = cache.refresh(
+        epoch,
+        guard.deadline.get(),
+        max,
+        provider.as_ref(),
+        &inner.dom,
+    );
     match outcome {
         Refresh::Laid => {
             guard.expired();
@@ -112,10 +123,16 @@ fn native_layout_geometry_json<'js>(
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
     let reply = with_node(ctx, sh, h, |inner, id| {
-        with_layout(inner, &sh.guard, cache, epoch, |snapshot, dom| match snapshot {
-            Some(s) => geometry_from_snapshot(s, dom, id),
-            None => approximate_geometry(dom, id),
-        })
+        with_layout(
+            inner,
+            &sh.guard,
+            cache,
+            epoch,
+            |snapshot, dom| match snapshot {
+                Some(s) => geometry_from_snapshot(s, dom, id),
+                None => approximate_geometry(dom, id),
+            },
+        )
     })?;
     json_value(ctx, &reply, "{}")
 }
@@ -148,10 +165,16 @@ fn native_rect_json<'js>(
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
     let r = with_node(ctx, sh, h, |inner, id: NodeId| {
-        with_layout(inner, &sh.guard, cache, epoch, |snapshot, dom| match snapshot {
-            Some(s) => geometry_from_snapshot(s, dom, id).rect,
-            None => approximate_geometry(dom, id).rect,
-        })
+        with_layout(
+            inner,
+            &sh.guard,
+            cache,
+            epoch,
+            |snapshot, dom| match snapshot {
+                Some(s) => geometry_from_snapshot(s, dom, id).rect,
+                None => approximate_geometry(dom, id).rect,
+            },
+        )
     })?;
     let json = serde_json::json!({
         "x": r.x, "y": r.y, "top": r.y, "left": r.x,
@@ -228,7 +251,8 @@ fn native_template_content<'js>(
     let h = arg_node(ctx, args, 0)?;
     let r = with_node(ctx, sh, h, |inner, id| {
         let dom = &mut inner.dom;
-        dom.template_content(id).map(|c| c.map(|c| dom.handle_of(c)))
+        dom.template_content(id)
+            .map(|c| c.map(|c| dom.handle_of(c)))
     })?;
     match r {
         Ok(Some(handle)) => Ok(handle_value(ctx, handle)),
@@ -249,6 +273,38 @@ fn native_set_scroll_offset<'js>(
     let h = arg_node(ctx, args, 0)?;
     let x = arg_num(ctx, args, 1)?;
     let y = arg_num(ctx, args, 2)?;
-    with_node(ctx, sh, h, |inner, id| inner.dom.set_scroll_offset(id, [x, y]))?;
+    with_node(ctx, sh, h, |inner, id| {
+        inner.dom.set_scroll_offset(id, [x, y])
+    })?;
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// `viewportScrollJson(epoch)`：视口滚动状态 `{scroll: [x, y], range: [[x_min, x_max], [y_min, y_max]]}`
+/// （`window.scrollX` / `scrollY`、根元素的 `scrollTop` / `scrollLeft`，以及写入时的夹取区间）。
+fn native_viewport_scroll_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let epoch = arg_epoch(ctx, args, 0)?;
+    let reply = with_inner(ctx, sh, |inner| {
+        with_layout(inner, &sh.guard, cache, epoch, viewport_scroll_reply)
+    })?;
+    json_value(ctx, &reply, "{\"scroll\":[0,0],\"range\":[[0,0],[0,0]]}")
+}
+
+/// `setViewportScroll(x, y)`：记录视口滚动位置（垫片已按区间夹取）。之后序列化的排版快照在
+/// 根元素上带 `data-fl-viewport-scroll`，引擎据此平移除 `fixed` 子树外的全部内容
+/// （`fl_engine` 的 `scroll_offset.rs`）。
+fn native_set_viewport_scroll<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let x = arg_num(ctx, args, 0)?;
+    let y = arg_num(ctx, args, 1)?;
+    with_inner(ctx, sh, |inner| inner.dom.set_viewport_scroll([x, y]))?;
     Ok(Value::new_undefined(ctx.clone()))
 }

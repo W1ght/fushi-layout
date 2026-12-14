@@ -32,7 +32,7 @@ use crate::dom::{NodeId, NodeKind, ScriptDom};
 /// 排版引擎标记层序的注入元素带这个属性，不计入元素路径（与 `fl_engine::export` 一致）。
 pub const MATRIX_LAYER_MARKER: &str = "data-fl-matrix-layer-order";
 
-/// 一个矩形（CSS 像素，视口坐标；文档不滚动，所以也等于文档坐标）。
+/// 一个矩形（CSS 像素，视口坐标；视口滚动后与文档坐标相差 `LayoutSnapshot::viewport_scroll`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct LayoutRect {
     pub x: f64,
@@ -62,6 +62,10 @@ pub struct ElementLayout {
     pub style: BTreeMap<String, String>,
     /// 引擎实际采用的滚动偏移（写入值经可滚动范围夹取后的结果；不是滚动容器时为 0）。
     pub scroll_offset: [f64; 2],
+    /// 滚动位置的取值区间 `[[x_min, x_max], [y_min, y_max]]`（Blink 的 scroll origin 语义：
+    /// 滚动原点在右侧的轴——横排 RTL、`vertical-rl`——`scrollLeft` 取 `[−溢出, 0]`；竖排 RTL 的
+    /// `scrollTop` 取 `[−溢出, 0]`；其余取 `[0, 溢出]`）。不是滚动容器时全为 0（不能滚动）。
+    pub scroll_range: [[f64; 2]; 2],
 }
 
 /// 一次布局的结果。
@@ -71,6 +75,11 @@ pub struct LayoutSnapshot {
     pub viewport: [f64; 2],
     /// 元素路径 → 布局结果。
     pub elements: HashMap<String, ElementLayout>,
+    /// 视口实际采用的滚动位置（`window.scrollX` / `scrollY`，夹取后）。
+    pub viewport_scroll: [f64; 2],
+    /// 视口滚动位置的取值区间（同 [`ElementLayout::scroll_range`]，原点由根元素的书写模式与
+    /// `<body>` 的方向决定）。
+    pub viewport_scroll_range: [[f64; 2]; 2],
 }
 
 /// 由宿主（排版引擎）实现的同步布局。
@@ -220,6 +229,8 @@ pub(crate) struct GeometryReply {
     pub overflow: [String; 2],
     /// 当前滚动偏移（`scrollLeft`、`scrollTop`）：有引擎时取引擎夹取后的值，否则取记录值。
     pub scroll_offset: [f64; 2],
+    /// 滚动位置的取值区间（见 [`ElementLayout::scroll_range`]）。
+    pub scroll_range: [[f64; 2]; 2],
     /// 是否由引擎排版得出（`false` 为无提供者时的近似）。
     pub exact: bool,
 }
@@ -242,10 +253,18 @@ pub(crate) fn approximate_geometry(dom: &ScriptDom, id: NodeId) -> GeometryReply
         scroll_width: w,
         scroll_height: h,
         viewport: [360.0, 640.0],
-        position: style.get("position").cloned().unwrap_or_else(|| "static".into()),
-        display: style.get("display").cloned().unwrap_or_else(|| "inline".into()),
+        position: style
+            .get("position")
+            .cloned()
+            .unwrap_or_else(|| "static".into()),
+        display: style
+            .get("display")
+            .cloned()
+            .unwrap_or_else(|| "inline".into()),
         overflow: overflow_pair(&style),
         scroll_offset: dom.scroll_offset(id),
+        // 近似几何的内容恰好填满盒子，没有可滚动的溢出。
+        scroll_range: [[0.0; 2]; 2],
         exact: false,
     }
 }
@@ -286,6 +305,7 @@ pub(crate) fn geometry_from_snapshot(
             display,
             overflow,
             scroll_offset: e.scroll_offset,
+            scroll_range: e.scroll_range,
             exact: true,
         },
         _ => GeometryReply {
@@ -299,9 +319,38 @@ pub(crate) fn geometry_from_snapshot(
     }
 }
 
+/// 交给垫片的视口滚动状态（JSON）：`window.scrollX` / `scrollY` 与 `window.scrollTo` 的夹取区间。
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct ViewportScrollReply {
+    /// 当前滚动位置：有引擎时取引擎夹取后的值，否则取记录值。
+    pub scroll: [f64; 2],
+    /// 取值区间（无提供者时全为 0：近似几何里文档恰好填满视口）。
+    pub range: [[f64; 2]; 2],
+}
+
+/// 视口滚动状态：有布局快照时取引擎结果，否则取 `ScriptDom` 里的记录值。
+pub(crate) fn viewport_scroll_reply(
+    snapshot: Option<&LayoutSnapshot>,
+    dom: &ScriptDom,
+) -> ViewportScrollReply {
+    match snapshot {
+        Some(s) => ViewportScrollReply {
+            scroll: s.viewport_scroll,
+            range: s.viewport_scroll_range,
+        },
+        None => ViewportScrollReply {
+            scroll: dom.viewport_scroll(),
+            range: [[0.0; 2]; 2],
+        },
+    }
+}
+
 /// 简化级联里的 `overflow-x` / `overflow-y`（缺省时由 `overflow` 简写给出，再缺省为 `visible`）。
 fn overflow_pair(style: &BTreeMap<String, String>) -> [String; 2] {
-    let short = style.get("overflow").map(String::as_str).unwrap_or("visible");
+    let short = style
+        .get("overflow")
+        .map(String::as_str)
+        .unwrap_or("visible");
     let mut parts = short.split_ascii_whitespace();
     let x = parts.next().unwrap_or("visible").to_owned();
     let y = parts.next().map_or_else(|| x.clone(), str::to_owned);

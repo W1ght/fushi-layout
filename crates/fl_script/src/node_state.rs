@@ -11,6 +11,10 @@
 //!   [`SCROLL_OFFSET_ATTR`]。引擎读到这个属性后夹取偏移、平移被滚动的内容，并在该容器的裁剪内
 //!   绘制（`fl_engine` 的 `scroll_offset.rs`）。脚本可见的序列化（`innerHTML` / `outerHTML`）
 //!   不带这个属性。节点脱离父节点时（移除或移动）偏移归零，与 Blink 销毁布局盒时丢弃滚动位置一致。
+//!   偏移是 CSSOM 的滚动位置：滚动原点在右 / 下侧的容器（RTL、竖排）取非正值，引擎按书写模式夹取。
+//! - **视口滚动**（`window.scrollTo`、`scrollX` / `scrollY`、`document.scrollingElement`）：Blink 存在
+//!   `LayoutView` 的滚动区域上。这里以文档节点为键存在同一张表里，序列化排版快照时写在根元素的
+//!   保留属性 [`VIEWPORT_SCROLL_ATTR`] 上（文档节点没有开始标签）。
 
 use crate::dom::{DomError, NodeId, NodeKind, ScriptDom};
 use crate::interrupt::Poller;
@@ -18,6 +22,10 @@ use crate::interrupt::Poller;
 /// 排版快照里携带滚动偏移的保留属性（值为 `"x y"`，CSS 像素）。须与 `fl_engine` 的
 /// `scroll_offset::SCROLL_OFFSET_ATTR` 一致。
 pub const SCROLL_OFFSET_ATTR: &str = "data-fl-scroll-offset";
+
+/// 排版快照里携带视口滚动位置的保留属性（写在根元素上，值为 `"x y"`）。须与 `fl_engine` 的
+/// `scroll_offset::VIEWPORT_SCROLL_ATTR` 一致。
+pub const VIEWPORT_SCROLL_ATTR: &str = "data-fl-viewport-scroll";
 
 impl ScriptDom {
     /// `<template>` 的模板内容片段；元素不是模板时为 `None`，模板还没有内容片段时现建一个
@@ -115,9 +123,39 @@ impl ScriptDom {
         let clean = offset.map(|v| if v.is_finite() { v } else { 0.0 });
         if clean == [0.0, 0.0] {
             self.scroll_offsets.remove(&id);
-        } else if matches!(self.nodes.get(id).map(|n| &n.kind), Some(NodeKind::Element { .. })) {
+        } else if matches!(
+            self.nodes.get(id).map(|n| &n.kind),
+            Some(NodeKind::Element { .. })
+        ) {
             self.scroll_offsets.insert(id, clean);
         }
+    }
+
+    /// 视口当前的滚动位置（没有记录时为 0）。
+    pub fn viewport_scroll(&self) -> [f64; 2] {
+        self.scroll_offsets
+            .get(&self.document)
+            .copied()
+            .unwrap_or([0.0, 0.0])
+    }
+
+    /// 记录视口滚动位置（非有限值按 0）。两轴都为 0 时删掉记录。
+    pub fn set_viewport_scroll(&mut self, offset: [f64; 2]) {
+        let clean = offset.map(|v| if v.is_finite() { v } else { 0.0 });
+        if clean == [0.0, 0.0] {
+            self.scroll_offsets.remove(&self.document);
+        } else {
+            self.scroll_offsets.insert(self.document, clean);
+        }
+    }
+
+    /// 序列化排版快照时根元素开始标签里追加的视口滚动属性（只给主文档的根元素、位置非零时）。
+    pub(crate) fn viewport_scroll_attr(&self, id: NodeId) -> Option<String> {
+        let [x, y] = self.scroll_offsets.get(&self.document).copied()?;
+        if self.document_element() != Some(id) {
+            return None;
+        }
+        Some(format!("{} {}", css_number(x), css_number(y)))
     }
 
     /// 子树脱离父节点：子树里所有元素的滚动偏移归零（Blink 移除 / 移动元素时重建布局盒，滚动

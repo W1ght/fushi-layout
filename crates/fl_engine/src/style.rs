@@ -36,8 +36,13 @@ mod position_style;
 mod quirks;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
+#[path = "style_keywords.rs"]
+pub(crate) mod style_keywords;
 #[path = "svg_color.rs"]
 pub(crate) mod svg_color;
+pub use style_keywords::{BorderLineStyle, FontStyleKeyword};
+#[path = "font_shorthand.rs"]
+mod font_shorthand;
 pub use effects::{inset_radii, Overflow};
 pub use position_style::Position;
 
@@ -425,10 +430,12 @@ pub struct ComputedStyle {
     /// 合成斜体在字形局部坐标系中的切变系数。单独继承，避免把合成开关当作样式。
     pub(crate) font_skew: f64,
     pub(crate) synthesize_style: bool,
+    /// `font-style` 关键字（只供 CSSOM 序列化；字形看 font_skew）。
+    pub font_style: FontStyleKeyword,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     font_size_adjust: Option<f64>,
     weight_axis: Option<u16>,
-    legacy_break_word: bool,
+    pub(crate) legacy_break_word: bool,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub text_align_last: Option<TextAlign>,
@@ -469,6 +476,8 @@ pub struct ComputedStyle {
     pub border_width: [f64; 4], // top, right, bottom, left（量化后的计算宽度）
     border_raw_width: [f64; 4], // 未受 border-style:none 归零前的声明宽度
     border_style_visible: [bool; 4],
+    /// 各边线型关键字（只供 CSSOM 序列化；绘制看 border_style_visible / border_bevel）。
+    pub border_line: [BorderLineStyle; 4],
     /// 各边 inset / outset 的明暗方向，绘制时由 border_colors() 改色。
     border_bevel: [Bevel; 4],
     /// 兼容旧调用方，取首条可见边的颜色。绘制多色边框请用 border_colors()。
@@ -542,6 +551,7 @@ impl ComputedStyle {
             font_weight: 400,
             font_skew: 0.,
             synthesize_style: true,
+            font_style: FontStyleKeyword::Normal,
             font_size_adjust: None,
             weight_axis: None,
             legacy_break_word: false,
@@ -588,6 +598,7 @@ impl ComputedStyle {
             border_width: [0.0; 4],
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
+            border_line: [BorderLineStyle::None; 4],
             border_bevel: [Bevel::Flat; 4],
             border_color: [0, 0, 0, 255],
             gap: 0.0,
@@ -658,6 +669,7 @@ impl ComputedStyle {
             font_weight: parent.font_weight,
             font_skew: parent.font_skew,
             synthesize_style: parent.synthesize_style,
+            font_style: parent.font_style,
             font_size_adjust: parent.font_size_adjust,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
@@ -704,6 +716,7 @@ impl ComputedStyle {
             border_width: [0.0; 4],
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
+            border_line: [BorderLineStyle::None; 4],
             border_bevel: [Bevel::Flat; 4],
             border_color: parent.color,
             gap: 0.0,
@@ -1219,6 +1232,26 @@ impl StyleEngine {
                     style.custom_props.insert(key, val);
                 }
             }
+        }
+
+        // CSS Fonts 4 §2.8：含 `var()` 的 `font` 简写是 pending-substitution 值，解析期没有展开
+        // （font_shorthand.rs）；自定义属性已就绪，这里代入后再展开成长属性，沿用简写的层叠位置。
+        let font_expanded: Vec<(DeclKey, &'static str, String)> = decl_stream
+            .iter()
+            .filter(|&&(_, k, _)| k == "font")
+            .filter_map(|&(key, _, raw)| {
+                font_shorthand::expand(&resolve_vars(raw, &style.custom_props)).map(|l| (key, l))
+            })
+            .flat_map(|(key, l)| l.into_iter().map(move |(k, v)| (key, k, v)))
+            .collect();
+        if decl_stream.iter().any(|&(_, k, _)| k == "font") {
+            decl_stream.retain(|&(_, k, _)| k != "font");
+            decl_stream.extend(
+                font_expanded
+                    .iter()
+                    .map(|(key, k, v)| (*key, *k, v.as_str())),
+            );
+            decl_stream.sort_by_key(|&(key, _, _)| key);
         }
 
         // 第二遍：先应用 `font-size`、`writing-mode`、`direction`，使后续 `em` 与逻辑属性基于最终值计算。
@@ -1901,6 +1934,9 @@ fn apply_writing_and_font_declaration(
             if let Some(skew) = parse_font_skew(val, parent.font_skew) {
                 style.font_skew = skew;
             }
+            if let Some(kw) = FontStyleKeyword::parse(val, parent.font_style) {
+                style.font_style = kw;
+            }
         }
         "font-synthesis-style" => {
             style.synthesize_style = match val.to_ascii_lowercase().as_str() {
@@ -2550,6 +2586,8 @@ fn border_sides(name: &str, style: &ComputedStyle) -> Option<([usize; 4], usize)
 struct Border {
     width: Option<f64>,
     visible: Option<(bool, Bevel)>,
+    /// 线型关键字，与 `visible` 同时写入。
+    line: Option<BorderLineStyle>,
     color: Option<CascadedColor>,
 }
 
@@ -2563,6 +2601,7 @@ impl Border {
         for tok in tokens {
             if let Some(visible) = parse_border_style(tok) {
                 edge.visible.replace(visible).is_none().then_some(())?;
+                edge.line = BorderLineStyle::parse(tok);
             } else if let Some(width) = parse_border_width_token(tok, ctx) {
                 edge.width.replace(width).is_none().then_some(())?;
             } else {
@@ -2574,6 +2613,7 @@ impl Border {
         // 简写必须把未出现的子属性重置为初始值。
         edge.width.get_or_insert(3.);
         edge.visible.get_or_insert((false, Bevel::Flat));
+        edge.line.get_or_insert(BorderLineStyle::None);
         edge.color.get_or_insert(CascadedColor::Current);
         Some(edge)
     }
@@ -2613,6 +2653,11 @@ fn apply_border_declaration(
             }
             if kind == "style" || kind == "all" {
                 style.border_style_visible[side] = inherit && parent.border_style_visible[side];
+                style.border_line[side] = if inherit {
+                    parent.border_line[side]
+                } else {
+                    BorderLineStyle::None
+                };
                 style.border_bevel[side] = if inherit {
                     parent.border_bevel[side]
                 } else {
@@ -2654,6 +2699,7 @@ fn apply_border_declaration(
                         return true;
                     };
                     edge.visible = Some(vis);
+                    edge.line = BorderLineStyle::parse(tok);
                 }
                 _ => {
                     let Some(color) = CascadedColor::parse(tok) else {
@@ -2679,6 +2725,9 @@ fn apply_border_declaration(
         if let Some((v, bevel)) = edge.visible {
             style.border_style_visible[i] = v;
             style.border_bevel[i] = bevel;
+        }
+        if let Some(line) = edge.line {
+            style.border_line[i] = line;
         }
         if let Some(c) = edge.color {
             style.border_paint[i] = c;
@@ -3423,6 +3472,17 @@ fn parse_declarations(body: &str) -> Vec<Declaration> {
         } else {
             key.to_ascii_lowercase()
         };
+        // CSS Fonts 4 §2.8：`font` 简写在解析期展开成长属性（同 Blink），长属性沿用简写的位置。
+        if norm_key == "font" {
+            if let Some(longhands) = font_shorthand::expand(val) {
+                out.extend(longhands.into_iter().map(|(k, v)| Declaration {
+                    key: k.to_owned(),
+                    value: v,
+                    important,
+                }));
+                continue;
+            }
+        }
         out.push(Declaration {
             key: norm_key,
             value: val.to_owned(),

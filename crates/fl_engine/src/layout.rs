@@ -580,7 +580,8 @@ pub(crate) fn layout_scene(
     ctx.position_descendants(root_id);
     // CSSOM View：脚本写入的元素滚动偏移（scroll_offset.rs）。在视觉变换之前平移被滚动的内容，
     // 与 Blink 的 ScrollTranslation 位于容器 transform 之内、后代 paint offset 之上一致。
-    let scroll_offsets = ctx.apply_scroll_offsets(root_id);
+    let scroll =
+        ctx.apply_scroll_offsets(root_id, root_wm, [cfg.viewport_width, cfg.viewport_height]);
     // 替换元素的实际内容盒已确定，先把图形放回 CSS 坐标系，再让外层变换作用于整棵子树。
     ctx.vector_images = crate::inline_svg::layout(dom, styles, &mut ctx.box_rects);
     ctx.display_items.snap_line_origins();
@@ -604,10 +605,18 @@ pub(crate) fn layout_scene(
             .into_iter()
             .filter(|(id, _)| *id < source_len)
             .collect(),
-        scroll_offsets: scroll_offsets
+        scroll_offsets: scroll
+            .offsets
             .into_iter()
             .filter(|(id, _)| *id < source_len)
             .collect(),
+        scroll_ranges: scroll
+            .ranges
+            .into_iter()
+            .filter(|(id, _)| *id < source_len)
+            .collect(),
+        viewport_scroll: scroll.viewport_offset,
+        viewport_scroll_range: scroll.viewport_range,
     };
     let display_list = DisplayList {
         width: doc_width,

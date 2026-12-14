@@ -441,18 +441,19 @@ function installWebApis(api) {
   };
 
   // 替换全部子节点（textContent / innerHTML 写入）：一条 childList 记录。被替换的旧子节点先包装
-  // （标记为已暴露），Rust 侧就不会把它们回收，记录里的引用始终有效。
-  function replaceAll(rawFn, id, value) {
-    touch(id);
+  // （标记为已暴露），Rust 侧就不会把它们回收，记录里的引用始终有效。`target` 是子节点真正被替换的
+  // 节点：通常就是 id；对 <template> 写 innerHTML 时是它的模板内容（见 setInnerHtml）。
+  function replaceAll(rawFn, id, value, target) {
+    touch(target);
     let removed = null;
-    if (registrationCount > 0 && anyInterest(id, 'childList')) {
-      removed = wrapHandles(childHandles(id));
+    if (registrationCount > 0 && anyInterest(target, 'childList')) {
+      removed = wrapHandles(childHandles(target));
     }
     const r = reflectApply(rawFn, native, [id, value]);
     if (removed !== null && !failed(r)) {
-      const added = wrapHandles(childHandles(id));
+      const added = wrapHandles(childHandles(target));
       if (added.length > 0 || removed.length > 0) {
-        queueRecord('childList', id, null, null, added, removed, null, null);
+        queueRecord('childList', target, null, null, added, removed, null, null);
       }
     }
     return r;
@@ -474,11 +475,20 @@ function installWebApis(api) {
         throw err;
       }
     }
-    return replaceAll(raw.setText, id, value);
+    return replaceAll(raw.setText, id, value, id);
   };
 
+  // HTML §4.12.3 / DOM Parsing：对 <template> 写 innerHTML 时，「替换全部」作用在模板内容
+  // （template.content）上，所以 MutationObserver 记录的 target 是模板内容片段，不是模板本身
+  // （Blink `Element::setInnerHTML` → `ReplaceChildrenWithFragment(content())`）。观察模板本身
+  // （哪怕带 subtree）收不到记录：模板内容不是模板的后代。
   native.setInnerHtml = function setInnerHtml(id, html) {
-    return replaceAll(raw.setInnerHtml, id, html);
+    let target = id;
+    if (registrationCount > 0 && nodeTypeOf(id) === 1 && tagOf(wrapNode(id)) === 'template') {
+      const content = domResult(native.templateContent(id));
+      if (content >= 0) target = content;
+    }
+    return replaceAll(raw.setInnerHtml, id, html, target);
   };
 
   function insertWith(rawFn, args, parentId, childId) {
@@ -738,6 +748,11 @@ function installWebApis(api) {
       const pg = geometryOf(parent);
       left -= pg.rect.x + pg.border[3];
       top -= pg.rect.y + pg.border[0];
+    } else if (g.position !== 'fixed') {
+      // 相对文档（offsetParent 为 null 或未定位的 body）：几何是视口坐标，加回视口滚动位置。
+      const vs = viewportScroll().scroll;
+      left += vs[0];
+      top += vs[1];
     }
     return { __proto__: null, g, parent, left, top };
   }
@@ -795,38 +810,99 @@ function installWebApis(api) {
     if (!g.has_box || isInlineBox(g)) return 0;
     return snap(g.rect.height - g.border[0] - g.border[2], g.rect.y + g.border[0]);
   });
+  // 滚动元素（document.scrollingElement）的 scrollWidth / scrollHeight 是视口的可滚动溢出：
+  // 视口尺寸加上视口滚动区间的跨度（与 window.scrollTo 的夹取同一口径）。
   defineAccessor(elementProto, 'scrollWidth', function () {
+    if (isViewportScroller(this)) {
+      const r = viewportScroll().range[0];
+      return mathRound(viewport()[0] + r[1] - r[0]);
+    }
     const g = geometryOf(this);
     if (!g.has_box) return 0;
     const w = snap(g.scroll_width, g.rect.x + g.border[3]);
     return isRootElement(this) ? mathMax(w, viewport()[0]) : w;
   });
   defineAccessor(elementProto, 'scrollHeight', function () {
+    if (isViewportScroller(this)) {
+      const r = viewportScroll().range[1];
+      return mathRound(viewport()[1] + r[1] - r[0]);
+    }
     const g = geometryOf(this);
     if (!g.has_box) return 0;
     const h = snap(g.scroll_height, g.rect.y + g.border[0]);
     return isRootElement(this) ? mathMax(h, viewport()[1]) : h;
   });
 
-  // 元素滚动位置（CSSOM View §7）：偏移记在 Rust 侧的 DOM 上（ScriptDom::set_scroll_offset），
-  // 序列化进排版快照，引擎据此平移被滚动的内容并在容器的裁剪内绘制（fl_engine scroll_offset.rs），
-  // 所以写入会影响画面，也影响后代的 getBoundingClientRect。读取取引擎夹取后的值（内容变短后
-  // 偏移随之收回，同 Blink ClampScrollOffsetAfterLayout）。不是滚动容器（overflow 为
-  // visible / clip）时恒为 0、写入无效；根元素与 body 对应视口滚动，文档本身不滚动，恒为 0。
+  // 元素与视口的滚动位置（CSSOM View §7）。偏移记在 Rust 侧的 DOM 上（ScriptDom::set_scroll_offset /
+  // set_viewport_scroll），序列化进排版快照，引擎据此平移被滚动的内容并在容器的裁剪内绘制
+  // （fl_engine scroll_offset.rs），所以写入会影响画面，也影响后代的 getBoundingClientRect。
+  // 读取取引擎夹取后的值（内容变短后偏移随之收回，同 Blink ClampScrollOffsetAfterLayout）。
+  //
+  // 取值区间按 Blink 的 scroll origin 语义由引擎给出（g.scroll_range / 视口的 range）：滚动原点在
+  // 右侧的容器（横排 RTL、vertical-rl）scrollLeft 取 [−溢出, 0]，竖排 RTL 的 scrollTop 取 [−溢出, 0]，
+  // 其余取 [0, 溢出]。不是滚动容器（overflow 为 visible / clip，或 overflow 已传播给视口的根元素 /
+  // body）时区间为 0，写入无效。
+  //
+  // 视口：document.scrollingElement（标准模式为根元素；怪异模式为 body）的 scrollTop / scrollLeft
+  // 就是视口滚动位置，与 window.scrollX / scrollY / scrollTo 同一份状态。
   function isScrollContainer(g, axis) {
     const v = g.overflow[axis];
     return v === 'hidden' || v === 'scroll' || v === 'auto';
   }
-  function clampScroll(g, axis, value) {
-    if (!g.has_box || !isScrollContainer(g, axis)) return 0;
-    const client = axis === 0
-      ? g.rect.width - g.border[1] - g.border[3]
-      : g.rect.height - g.border[0] - g.border[2];
-    const extent = axis === 0 ? g.scroll_width : g.scroll_height;
+  function clampToRange(range, value) {
     const v = +value;
     if (v !== v) return 0;
-    return mathMax(0, mathMin(v, mathMax(0, extent - client)));
+    return mathMax(range[0], mathMin(v, range[1]));
   }
+  function clampScroll(g, axis, value) {
+    if (!g.has_box || !isScrollContainer(g, axis)) return 0;
+    return clampToRange(g.scroll_range[axis], value);
+  }
+  function viewportScroll() {
+    return jsonParse(native.viewportScrollJson(currentEpoch()));
+  }
+
+  // ---- scroll 事件（HTML「更新渲染」的 run the scroll steps）----
+  // 滚动位置真正改变时，把目标（元素，或视口滚动时的 Document）记进待派发列表（同一目标只记一次）；
+  // 下一帧在 requestAnimationFrame 回调之前派发：元素上的 scroll 不冒泡，Document 上的冒泡到 window。
+  // 虚拟时钟里「下一帧」是最早到期的 rAF 回调（dom_shim.js 的 invokeTimer 在触发 rAF 回调前调用
+  // runScrollSteps）；没有待触发的 rAF 时，由 16 ms 后的一次帧任务派发（与 rAF 的帧间隔一致）。
+  // 派发前先取出整张列表：监听器里再滚动，事件留到再下一帧。
+  const pendingScrollTargets = list();
+  let scrollFrameTimer = 0;
+  const shimSetTimeout = global.setTimeout;
+  const shimClearTimeout = global.clearTimeout;
+  function queueScrollEvent(target) {
+    for (let i = 0; i < pendingScrollTargets.length; i++) {
+      if (pendingScrollTargets[i] === target) return;
+    }
+    listPush(pendingScrollTargets, target);
+    if (scrollFrameTimer === 0) {
+      scrollFrameTimer = reflectApply(shimSetTimeout, global, [function scrollFrame() {
+        scrollFrameTimer = 0;
+        runScrollSteps();
+      }, 16]);
+    }
+  }
+  function runScrollSteps() {
+    if (scrollFrameTimer !== 0) {
+      reflectApply(shimClearTimeout, global, [scrollFrameTimer]);
+      scrollFrameTimer = 0;
+    }
+    if (pendingScrollTargets.length === 0) return;
+    const targets = toArray(pendingScrollTargets);
+    pendingScrollTargets.length = 0;
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i];
+      const ev = new Event('scroll', { bubbles: target === documentNode });
+      try {
+        reflectApply(originalDispatch, target, [ev]);
+      } catch (err) {
+        reportError(err);
+      }
+    }
+  }
+
   function setScroll(el, axis, value) {
     const g = geometryOf(el);
     const next = clampScroll(g, axis, value);
@@ -835,63 +911,126 @@ function installWebApis(api) {
     const y = axis === 1 ? next : g.scroll_offset[1];
     native.setScrollOffset(thisId(el), x, y);
     invalidateLayout();
+    queueScrollEvent(el);
   }
+  // 视口滚动：缺省的轴保持原值（window.scrollTo({ top }) 不动 scrollX）。
+  function setViewportScroll(x, y) {
+    const vs = viewportScroll();
+    const nx = x === undefined ? vs.scroll[0] : clampToRange(vs.range[0], x);
+    const ny = y === undefined ? vs.scroll[1] : clampToRange(vs.range[1], y);
+    if (nx === vs.scroll[0] && ny === vs.scroll[1]) return;
+    native.setViewportScroll(nx, ny);
+    invalidateLayout();
+    queueScrollEvent(documentNode);
+  }
+
+  // Blink Document::scrollingElement：标准模式为根元素；怪异模式为 body（body 自身可滚动时为 null）。
+  function scrollingElementOf(doc) {
+    if (doc !== documentNode) return doc.documentElement;
+    if (doc.compatMode !== 'BackCompat') return doc.documentElement;
+    const body = doc.body;
+    if (body === null) return null;
+    const g = geometryOf(body);
+    return isScrollContainer(g, 0) || isScrollContainer(g, 1) ? null : body;
+  }
+  function isViewportScroller(el) {
+    return el === scrollingElementOf(documentNode);
+  }
+
   defineAccessor(elementProto, 'scrollLeft', function () {
     thisId(this);
-    if (isRootElement(this) || isBodyElement(this)) return 0;
+    if (isViewportScroller(this)) return viewportScroll().scroll[0];
     return geometryOf(this).scroll_offset[0];
   }, function (v) {
     thisId(this);
-    if (isRootElement(this) || isBodyElement(this)) return;
+    if (isViewportScroller(this)) {
+      setViewportScroll(v, undefined);
+      return;
+    }
     setScroll(this, 0, v);
   });
   defineAccessor(elementProto, 'scrollTop', function () {
     thisId(this);
-    if (isRootElement(this) || isBodyElement(this)) return 0;
+    if (isViewportScroller(this)) return viewportScroll().scroll[1];
     return geometryOf(this).scroll_offset[1];
   }, function (v) {
     thisId(this);
-    if (isRootElement(this) || isBodyElement(this)) return;
+    if (isViewportScroller(this)) {
+      setViewportScroll(undefined, v);
+      return;
+    }
     setScroll(this, 1, v);
   });
-  function elementScrollTo(x, y) {
-    let left = x;
-    let top = y;
-    if (x !== null && typeof x === 'object') {
-      left = x.left;
-      top = x.top;
+  // CSSOM View：scrollTo / scroll 的参数是坐标对或 ScrollToOptions；非有限值按 0（normalize non-finite）。
+  function finiteOr0(v) {
+    const n = +v;
+    return numberIsFinite(n) ? n : 0;
+  }
+  function scrollArgs(x, y, nargs) {
+    // 一个参数时按 ScrollToOptions 字典转换（undefined / null 是空字典），两个参数时是坐标对。
+    if (nargs === 0 || (nargs === 1 && (x === undefined || x === null))) {
+      return { __proto__: null, left: undefined, top: undefined };
     }
-    if (left !== undefined) this.scrollLeft = left;
-    if (top !== undefined) this.scrollTop = top;
+    if (nargs === 1 && (typeof x === 'object' || typeof x === 'function')) {
+      return {
+        __proto__: null,
+        left: x.left === undefined ? undefined : finiteOr0(x.left),
+        top: x.top === undefined ? undefined : finiteOr0(x.top),
+      };
+    }
+    if (nargs === 1) {
+      throw new NativeTypeError("Failed to execute 'scrollTo': parameter 1 ('options') is not an object.");
+    }
+    return { __proto__: null, left: finiteOr0(x), top: finiteOr0(y) };
+  }
+  function elementScrollTo(x, y) {
+    const a = scrollArgs(x, y, arguments.length);
+    if (a.left !== undefined) this.scrollLeft = a.left;
+    if (a.top !== undefined) this.scrollTop = a.top;
   }
   defineMethod(elementProto, 'scrollTo', elementScrollTo);
   defineMethod(elementProto, 'scroll', elementScrollTo);
   defineMethod(elementProto, 'scrollBy', function scrollBy(x, y) {
-    let dx = x;
-    let dy = y;
-    if (x !== null && typeof x === 'object') {
-      dx = x.left;
-      dy = x.top;
-    }
-    if (dx !== undefined) this.scrollLeft = this.scrollLeft + (+dx || 0);
-    if (dy !== undefined) this.scrollTop = this.scrollTop + (+dy || 0);
+    const a = scrollArgs(x, y, arguments.length);
+    if (a.left !== undefined) this.scrollLeft = this.scrollLeft + a.left;
+    if (a.top !== undefined) this.scrollTop = this.scrollTop + a.top;
   });
   defineMethod(elementProto, 'scrollIntoView', function scrollIntoView() {
     thisId(this);
   });
 
-  // 视口：取布局提供者的视口；文档本身不滚动（scrollX / scrollY 恒为 0）。
+  // 视口：尺寸取布局提供者的视口，滚动位置取引擎夹取后的视口滚动（window.scrollX / scrollY）。
   defineAccessor(global, 'innerWidth', () => viewport()[0], undefined);
   defineAccessor(global, 'innerHeight', () => viewport()[1], undefined);
   defineAccessor(global, 'outerWidth', () => viewport()[0], undefined);
   defineAccessor(global, 'outerHeight', () => viewport()[1], undefined);
-  for (const name of ['scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'screenX', 'screenY', 'screenLeft', 'screenTop']) {
+  for (const name of ['scrollX', 'pageXOffset']) {
+    defineAccessor(global, name, () => viewportScroll().scroll[0], undefined);
+  }
+  for (const name of ['scrollY', 'pageYOffset']) {
+    defineAccessor(global, name, () => viewportScroll().scroll[1], undefined);
+  }
+  for (const name of ['screenX', 'screenY', 'screenLeft', 'screenTop']) {
     defineAccessor(global, name, () => 0, undefined);
   }
   defineGlobal('devicePixelRatio', 1);
-  defineGlobal('scrollTo', function scrollTo() {});
-  defineGlobal('scroll', function scroll() {});
-  defineGlobal('scrollBy', function scrollBy() {});
+  function windowScrollTo(x, y) {
+    const a = scrollArgs(x, y, arguments.length);
+    if (a.left === undefined && a.top === undefined) return;
+    setViewportScroll(a.left, a.top);
+  }
+  defineGlobal('scrollTo', windowScrollTo);
+  defineGlobal('scroll', function scroll(x, y) {
+    return reflectApply(windowScrollTo, this, arguments);
+  });
+  defineGlobal('scrollBy', function scrollBy(x, y) {
+    const a = scrollArgs(x, y, arguments.length);
+    const vs = viewportScroll();
+    setViewportScroll(
+      a.left === undefined ? undefined : vs.scroll[0] + a.left,
+      a.top === undefined ? undefined : vs.scroll[1] + a.top,
+    );
+  });
   defineGlobal('screen', {
     get width() { return viewport()[0]; },
     get height() { return viewport()[1]; },
@@ -2255,7 +2394,8 @@ function installWebApis(api) {
     if (root !== null) root.dir = v;
   });
   defineAccessor(documentProto, 'scrollingElement', function () {
-    return this.documentElement;
+    thisId(this);
+    return scrollingElementOf(this);
   });
   defineMethod(documentProto, 'hasFocus', function hasFocus() {
     return true;
@@ -4465,5 +4605,6 @@ function installWebApis(api) {
     clickElement,
     onAbort,
     epoch: currentEpoch,
+    runScrollSteps,
   };
 }

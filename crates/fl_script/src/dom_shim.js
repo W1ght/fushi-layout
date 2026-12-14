@@ -2331,6 +2331,8 @@ function installDom(global, native, options) {
       if (!entry.repeat) mapDelete(timerCallbacks, id);
       // 与浏览器一致：setTimeout / setInterval 只收注册时的附加参数，requestAnimationFrame 收时间戳。
       const args = entry.frame ? [perfNow()] : entry.args;
+      // HTML「更新渲染」：本帧的 scroll 事件先于 requestAnimationFrame 回调派发（web_shim.js）。
+      if (entry.frame && webHooks !== null) webHooks.runScrollSteps();
       try {
         reflectApply(entry.fn, global, args);
       } catch (err) {

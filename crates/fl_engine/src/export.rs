@@ -25,6 +25,13 @@ pub struct ScriptGeometry {
     pub fragments: std::collections::BTreeMap<NodeId, Vec<Rect>>,
     /// 滚动容器实际采用的滚动偏移（夹取后），见 `scroll_offset.rs`。
     pub scroll_offsets: std::collections::BTreeMap<NodeId, [f64; 2]>,
+    /// 各滚动容器的滚动位置取值区间 `[[x_min, x_max], [y_min, y_max]]`（滚动原点在右 / 下侧的
+    /// 轴取非正值，见 `scroll_offset::scroll_origin`）。
+    pub scroll_ranges: std::collections::BTreeMap<NodeId, [[f64; 2]; 2]>,
+    /// 视口实际采用的滚动位置（`window.scrollX` / `scrollY`）。
+    pub viewport_scroll: [f64; 2],
+    /// 视口的滚动位置取值区间。
+    pub viewport_scroll_range: [[f64; 2]; 2],
 }
 
 impl From<Rect> for fl_tree::Rect {

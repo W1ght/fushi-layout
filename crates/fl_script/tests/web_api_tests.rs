@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use fl_script::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot, ScriptConfig, ScriptSession};
+use fl_script::{
+    ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot, ScriptConfig, ScriptSession,
+};
 
 fn session(html: &str) -> ScriptSession {
     ScriptSession::new(html, ScriptConfig::default()).unwrap()
@@ -25,30 +27,67 @@ impl LayoutProvider for FakeLayout {
     fn layout(&self, html: &str) -> Result<LayoutSnapshot, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut elements = HashMap::new();
-        let mut boxed = |path: &str, x: f64, y: f64, w: f64, h: f64, border: f64, style: &[(&str, &str)]| {
-            let mut m = BTreeMap::new();
-            for (k, v) in style {
-                m.insert((*k).to_owned(), (*v).to_owned());
-            }
-            elements.insert(
-                path.to_owned(),
-                ElementLayout {
-                    has_box: true,
-                    border_box: LayoutRect { x, y, width: w, height: h },
-                    fragments: Vec::new(),
-                    border: [border; 4],
-                    scroll_size: [w - 2.0 * border, h - 2.0 * border + 40.0],
-                    style: m,
-                    scroll_offset: [0.0, 0.0],
-                },
-            );
-        };
+        let mut boxed =
+            |path: &str, x: f64, y: f64, w: f64, h: f64, border: f64, style: &[(&str, &str)]| {
+                let mut m = BTreeMap::new();
+                for (k, v) in style {
+                    m.insert((*k).to_owned(), (*v).to_owned());
+                }
+                elements.insert(
+                    path.to_owned(),
+                    ElementLayout {
+                        has_box: true,
+                        border_box: LayoutRect {
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                        },
+                        fragments: Vec::new(),
+                        border: [border; 4],
+                        scroll_size: [w - 2.0 * border, h - 2.0 * border + 40.0],
+                        style: m,
+                        scroll_offset: [0.0, 0.0],
+                        // 与 scroll_size 一致：竖向溢出 40，横向不溢出（只有滚动容器才用得上）。
+                        scroll_range: [[0.0, 0.0], [0.0, 40.0]],
+                    },
+                );
+            };
         // html / body / #bar（body 的第 1 个元素子节点）/ #pos（第 2 个，定位元素）/ #pos > span
         boxed("", 0.0, 0.0, 320.0, 200.0, 0.0, &[("display", "block")]);
         boxed("1", 8.0, 8.0, 304.0, 184.0, 0.0, &[("display", "block")]);
-        boxed("1/0", 8.0, 8.0, 120.5, 20.25, 2.0, &[("display", "block"), ("width", "116.5px"), ("overflow-y", "auto"), ("overflow-x", "hidden")]);
-        boxed("1/1", 18.0, 40.0, 100.0, 50.0, 1.0, &[("display", "block"), ("position", "relative")]);
-        boxed("1/1/0", 30.0, 52.0, 10.0, 10.0, 0.0, &[("display", "inline")]);
+        boxed(
+            "1/0",
+            8.0,
+            8.0,
+            120.5,
+            20.25,
+            2.0,
+            &[
+                ("display", "block"),
+                ("width", "116.5px"),
+                ("overflow-y", "auto"),
+                ("overflow-x", "hidden"),
+            ],
+        );
+        boxed(
+            "1/1",
+            18.0,
+            40.0,
+            100.0,
+            50.0,
+            1.0,
+            &[("display", "block"), ("position", "relative")],
+        );
+        boxed(
+            "1/1/0",
+            30.0,
+            52.0,
+            10.0,
+            10.0,
+            0.0,
+            &[("display", "inline")],
+        );
         // 文档里有 data-wide 时把 #bar 变宽（模拟 DOM 变化后的重排）。
         if html.contains("data-wide") {
             boxed("1/0", 8.0, 8.0, 240.0, 20.25, 2.0, &[("display", "block")]);
@@ -56,8 +95,18 @@ impl LayoutProvider for FakeLayout {
         // #s 是折成两行的行内盒：两个行盒片段（border box 保持上面的值，旧用例的偏移不变）。
         if let Some(span) = elements.get_mut("1/1/0") {
             span.fragments = vec![
-                LayoutRect { x: 60.0, y: 52.0, width: 40.0, height: 16.0 },
-                LayoutRect { x: 20.0, y: 72.0, width: 30.0, height: 16.0 },
+                LayoutRect {
+                    x: 60.0,
+                    y: 52.0,
+                    width: 40.0,
+                    height: 16.0,
+                },
+                LayoutRect {
+                    x: 20.0,
+                    y: 72.0,
+                    width: 30.0,
+                    height: 16.0,
+                },
             ];
         }
         // 排版快照里的滚动偏移（引擎会再夹取一次；这里原样采用，只给 #bar）。
@@ -70,7 +119,31 @@ impl LayoutProvider for FakeLayout {
                 bar.scroll_offset = offset;
             }
         }
-        Ok(LayoutSnapshot { viewport: [320.0, 480.0], elements })
+        // RTL 滚动容器：文档里有 data-rtl 时 #bar 的滚动原点在右侧，scrollLeft 取 [−60, 0]。
+        if html.contains("data-rtl") {
+            if let Some(bar) = elements.get_mut("1/0") {
+                bar.style.insert("overflow-x".to_owned(), "auto".to_owned());
+                bar.scroll_range = [[-60.0, 0.0], [0.0, 0.0]];
+            }
+        }
+        // 视口：文档高 780（视口 480），可滚动 [0, 300]。按快照里的滚动位置把所有盒子上移。
+        let viewport_scroll_range = [[0.0, 0.0], [0.0, 300.0]];
+        let mut viewport_scroll = [0.0, 0.0];
+        if let Some(at) = html.find("data-fl-viewport-scroll=\"") {
+            let rest = &html[at + "data-fl-viewport-scroll=\"".len()..];
+            let raw = &rest[..rest.find('"').unwrap()];
+            let mut it = raw.split(' ').map(|v| v.parse::<f64>().unwrap());
+            viewport_scroll = [it.next().unwrap(), it.next().unwrap()];
+            for e in elements.values_mut() {
+                e.border_box.y -= viewport_scroll[1];
+            }
+        }
+        Ok(LayoutSnapshot {
+            viewport: [320.0, 480.0],
+            elements,
+            viewport_scroll,
+            viewport_scroll_range,
+        })
     }
 }
 
@@ -81,7 +154,9 @@ fn layout_session(html: &str) -> (ScriptSession, Arc<AtomicUsize>) {
 fn layout_session_with(html: &str, base: ScriptConfig) -> (ScriptSession, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let cfg = ScriptConfig {
-        layout_provider: Some(Arc::new(FakeLayout { calls: Arc::clone(&calls) })),
+        layout_provider: Some(Arc::new(FakeLayout {
+            calls: Arc::clone(&calls),
+        })),
         ..base
     };
     (ScriptSession::new(html, cfg).unwrap(), calls)
@@ -109,7 +184,10 @@ fn geometry_comes_from_layout_provider() {
     );
     // offsetLeft / offsetTop 相对 offsetParent（#pos）的 padding 边：30 - (18 + 1)、52 - (40 + 1)；
     // 行内元素 clientWidth 为 0；body 未定位时偏移相对文档。
-    assert_eq!(out, "8,120.5,128.5,121,20,116,2,8,pos,11,11,0,320,320,116.5px,0,");
+    assert_eq!(
+        out,
+        "8,120.5,128.5,121,20,116,2,8,pos,11,11,0,320,320,116.5px,0,"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1, "DOM 没变只排一次版");
     // 改树后下一次几何查询同步重排。
     let out = eval(&mut s, "bar.setAttribute('data-wide', ''); bar.offsetWidth");
@@ -303,7 +381,10 @@ fn abort_signal_timeout_uses_virtual_clock() {
         "window.t = AbortSignal.timeout(500); t.addEventListener('abort', function () { window.when = performance.now(); });",
     );
     s.settle_timers().unwrap();
-    assert_eq!(eval(&mut s, "t.reason.name + ':' + when"), "TimeoutError:500");
+    assert_eq!(
+        eval(&mut s, "t.reason.name + ':' + when"),
+        "TimeoutError:500"
+    );
 }
 
 #[test]
@@ -356,12 +437,19 @@ fn mutation_observer_delivers_records_in_a_microtask() {
         eval(&mut s, "log.join()"),
         "sync:0,attributes:class:a:0/0,childList::-:1/0,characterData::-:0/0,childList::-:1/1,true"
     );
-    assert_eq!(eval(&mut s, "mo.disconnect(); p.id = 'q'; mo.takeRecords().length"), "0");
+    assert_eq!(
+        eval(
+            &mut s,
+            "mo.disconnect(); p.id = 'q'; mo.takeRecords().length"
+        ),
+        "0"
+    );
 }
 
 #[test]
 fn dom_parser_template_and_insert_adjacent() {
-    let mut s = session("<div id=host></div><template id=t><li class=row>a</li><li>b</li></template>");
+    let mut s =
+        session("<div id=host></div><template id=t><li class=row>a</li><li>b</li></template>");
     let out = eval(
         &mut s,
         r#"
@@ -514,7 +602,10 @@ fn template_content_is_a_separate_fragment() {
          <template id=\"t\"><tr><td>x</td></tr></template>"
     );
     let html = s.serialize_html().unwrap();
-    assert!(html.contains("<template id=\"t\"><tr><td>x</td></tr></template>"), "{html}");
+    assert!(
+        html.contains("<template id=\"t\"><tr><td>x</td></tr></template>"),
+        "{html}"
+    );
 }
 
 #[test]
@@ -529,9 +620,16 @@ fn scroll_offsets_enter_the_layout_snapshot() {
         "#,
     );
     assert_eq!(out, "25,-1", "脚本可见的序列化不带保留属性");
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "写入后读取按新快照重排一次");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "写入后读取按新快照重排一次"
+    );
     let html = s.serialize_html().unwrap();
-    assert!(html.contains("<div id=\"bar\" data-fl-scroll-offset=\"0 25\">"), "{html}");
+    assert!(
+        html.contains("<div id=\"bar\" data-fl-scroll-offset=\"0 25\">"),
+        "{html}"
+    );
     // 移走再放回：布局盒重建，偏移归零（同 Blink）。
     let out = eval(
         &mut s,
@@ -539,7 +637,10 @@ fn scroll_offsets_enter_the_layout_snapshot() {
          document.body.insertBefore(bar, document.body.firstChild); bar.scrollTop",
     );
     assert_eq!(out, "0");
-    assert!(!s.serialize_html().unwrap().contains("data-fl-scroll-offset"));
+    assert!(!s
+        .serialize_html()
+        .unwrap()
+        .contains("data-fl-scroll-offset"));
 }
 
 #[test]
@@ -586,4 +687,108 @@ fn sync_layouts_per_task_are_capped_deterministically() {
     // 下一个任务重新计数，读到最新文档。
     eval(&mut s, "document.getElementById('bar').offsetWidth");
     assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn rtl_scroll_containers_use_negative_scroll_left() {
+    let (mut s, _) = layout_session(
+        "<!DOCTYPE html><html><head></head><body data-rtl>\
+         <div id=bar></div><div id=pos><span id=s>x</span></div></body></html>",
+    );
+    let out = eval(
+        &mut s,
+        r#"
+        var bar = document.getElementById('bar');
+        var r = [];
+        bar.scrollLeft = 20; r.push(bar.scrollLeft);
+        bar.scrollLeft = -25; r.push(bar.scrollLeft);
+        bar.scrollLeft = -1000; r.push(bar.scrollLeft);
+        bar.scrollBy(10, 0); r.push(bar.scrollLeft);
+        r.join()
+        "#,
+    );
+    // Blink 的 scroll origin：原点在右侧，滚动位置只能取 [−溢出, 0]。
+    assert_eq!(out, "0,-25,-60,-50");
+    let html = s.serialize_html().unwrap();
+    assert!(html.contains("data-fl-scroll-offset=\"-50 0\""), "{html}");
+}
+
+#[test]
+fn viewport_scroll_and_scroll_events_run_before_animation_frames() {
+    let (mut s, _) = layout_session(GEOMETRY_DOC);
+    let out = eval(
+        &mut s,
+        r#"
+        window.log = [];
+        var bar = document.getElementById('bar');
+        window.addEventListener('scroll', function (e) {
+          log.push('win:' + (e.target === document) + ':' + e.bubbles + ':' + scrollY);
+        });
+        document.addEventListener('scroll', function () { log.push('doc'); });
+        bar.addEventListener('scroll', function (e) { log.push('bar:' + e.bubbles + ':' + e.target.scrollTop); });
+        requestAnimationFrame(function () { log.push('raf'); });
+        window.scrollTo(0, 120);
+        bar.scrollTop = 30;
+        log.push('sync:' + scrollY + ':' + pageYOffset + ':' + document.documentElement.scrollTop + ':' +
+                 (document.scrollingElement === document.documentElement) + ':' + bar.getBoundingClientRect().y +
+                 ':' + bar.offsetTop);
+        window.scrollBy({ top: 1000 });
+        log.push('clamped:' + scrollY + ':' + document.documentElement.scrollHeight);
+        window.scrollTo({ left: 5 });
+        log.push('x:' + scrollX);
+        'ok'
+        "#,
+    );
+    assert_eq!(out, "ok");
+    assert_eq!(
+        eval(&mut s, "log.join('|')"),
+        "sync:120:120:120:true:-112:8|clamped:300:780|x:0",
+        "事件不同步派发"
+    );
+    let html = s.serialize_html().unwrap();
+    assert!(
+        html.contains("<html data-fl-viewport-scroll=\"0 300\">"),
+        "{html}"
+    );
+    s.settle_timers().unwrap();
+    // 同一目标一帧只派发一次；元素上的 scroll 不冒泡，Document 上的冒泡到 window；都在 rAF 回调之前。
+    assert_eq!(
+        eval(&mut s, "log.slice(3).join('|')"),
+        "doc|win:true:true:300|bar:false:30|raf"
+    );
+    // 监听器之外再次滚动：下一帧（16 ms 后的帧任务）派发。
+    eval(
+        &mut s,
+        "log = []; window.scrollTo(0, 0); log.push('now:' + scrollY)",
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "log.join('|')"), "now:0|doc|win:true:true:0");
+}
+
+#[test]
+fn template_inner_html_records_target_the_content_fragment() {
+    let mut s = session("<template id=t><b>old</b></template>");
+    eval(
+        &mut s,
+        r#"
+        window.log = [];
+        var t = document.getElementById('t');
+        var cb = function (name) {
+          return function (records) {
+            records.forEach(function (r) {
+              log.push(name + ':' + r.type + ':' + (r.target === t.content) + ':' + (r.target === t) + ':' +
+                       r.addedNodes.length + '/' + r.removedNodes.length);
+            });
+          };
+        };
+        new MutationObserver(cb('content')).observe(t.content, { childList: true });
+        new MutationObserver(cb('tpl')).observe(t, { childList: true, subtree: true });
+        t.innerHTML = '<i>a</i><i>b</i>';
+        "#,
+    );
+    // 记录的 target 是模板内容；观察模板本身（含 subtree）收不到：模板内容不是模板的后代。
+    assert_eq!(
+        eval(&mut s, "log.join('|')"),
+        "content:childList:true:false:2/1"
+    );
 }

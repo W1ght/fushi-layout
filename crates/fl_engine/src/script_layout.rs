@@ -26,8 +26,9 @@ use crate::fonts::FontRegistry;
 use crate::pipeline::{render_parsed_dom, Axes};
 use crate::style::{
     load_document_styles, AdoptedSheet, BoxSizing, ComputedStyle, Direction, Display,
-    FlexDirection, LengthOrAuto, LengthPercentage, LineHeight, ListStylePosition, ListStyleType,
-    MatrixInjection, Overflow, Position, TextAlign, WhiteSpace, WritingMode,
+    FlexDirection, Hyphens, LengthOrAuto, LengthPercentage, LineBreak, LineHeight,
+    ListStylePosition, ListStyleType, MatrixInjection, MaxSize, MinSize, Overflow, OverflowWrap,
+    Position, TextAlign, TextTransform, WhiteSpace, WordBreak, WritingMode,
 };
 use crate::RenderOptions;
 
@@ -76,6 +77,8 @@ impl EngineLayout {
         Ok(LayoutSnapshot {
             viewport: [self.opts.viewport_width, self.opts.viewport_height],
             elements,
+            viewport_scroll: output.script_geometry.viewport_scroll,
+            viewport_scroll_range: output.script_geometry.viewport_scroll_range,
         })
     }
 }
@@ -238,18 +241,19 @@ fn collect(
         .and_then(|id| inp.geometry.scroll_offsets.get(&id))
         .copied()
         .unwrap_or([0.0, 0.0]);
-    // 滚动容器的可滚动溢出包含行末 / 块末内边距（LayoutNG，与 scroll_offset.rs 的夹取一致）。
-    let end_padding = match style {
-        Some(s) if s.overflow_x.clips() || s.overflow_y.clips() => [s.padding[1], s.padding[2]],
-        _ => [0.0, 0.0],
-    };
-    let scroll_size = if has_box {
-        [
-            padding_w.max(cr - origin_x + scroll_offset[0] + end_padding[0]),
-            padding_h.max(cb - origin_y + scroll_offset[1] + end_padding[1]),
-        ]
-    } else {
-        [0.0, 0.0]
+    // 滚动容器的取值区间由引擎按滚动原点算好（scroll_offset.rs）：可滚动溢出 = 滚动视口 + 区间
+    // 跨度，与夹取同一口径（含末端内边距、RTL / 竖排向负方向的溢出）。
+    let scroll_range = id
+        .and_then(|id| inp.geometry.scroll_ranges.get(&id))
+        .copied()
+        .filter(|_| has_box);
+    let scroll_size = match scroll_range {
+        Some([rx, ry]) => [padding_w + (rx[1] - rx[0]), padding_h + (ry[1] - ry[0])],
+        None if has_box => [
+            padding_w.max(cr - origin_x + scroll_offset[0]),
+            padding_h.max(cb - origin_y + scroll_offset[1]),
+        ],
+        None => [0.0, 0.0],
     };
     let fragments = match id.and_then(|id| inp.geometry.fragments.get(&id)) {
         Some(parts) if has_box && parts.len() > 1 => parts
@@ -281,6 +285,7 @@ fn collect(
             scroll_size,
             style: style_map,
             scroll_offset: if has_box { scroll_offset } else { [0.0, 0.0] },
+            scroll_range: scroll_range.unwrap_or_default(),
         },
     );
     for child in &node.children {
@@ -422,8 +427,7 @@ fn font_family(families: &[String]) -> String {
         .map(|f| {
             let ident = !f.is_empty()
                 && !f.starts_with(|c: char| c.is_ascii_digit())
-                && f
-                    .chars()
+                && f.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii());
             if GENERIC.contains(&f.as_str()) || ident {
                 f.clone()
@@ -435,7 +439,32 @@ fn font_family(families: &[String]) -> String {
         .join(", ")
 }
 
-/// `getComputedStyle` 的已解析值（只列本引擎能精确给出的属性；其余由 `fl_script` 的简化级联补）。
+fn min_size(v: MinSize) -> String {
+    match v {
+        MinSize::Auto => "auto".to_owned(),
+        MinSize::Px(p) => px(p),
+        MinSize::Percent(p) => format!("{}%", css_number(p)),
+        MinSize::Cqw(p) => format!("{}cqw", css_number(p)),
+        MinSize::MinContent => "min-content".to_owned(),
+        MinSize::MaxContent => "max-content".to_owned(),
+    }
+}
+
+fn max_size(v: MaxSize) -> String {
+    match v {
+        MaxSize::None => "none".to_owned(),
+        MaxSize::Px(p) => px(p),
+        MaxSize::Percent(p) => format!("{}%", css_number(p)),
+        MaxSize::Cqw(p) => format!("{}cqw", css_number(p)),
+        MaxSize::MinContent => "min-content".to_owned(),
+        MaxSize::MaxContent => "max-content".to_owned(),
+        MaxSize::FitContent => "fit-content".to_owned(),
+    }
+}
+
+/// `getComputedStyle` 的已解析值，全部取自引擎的真实级联（含继承、`var()` 代入、`!important`
+/// 与层叠层）。只列本引擎能精确给出计算值的属性；引擎不保存、或保存的是使用值而不能还原计算值的
+/// 属性（见 docs/script-engine.md「计算样式来源」）由 `fl_script` 的简化级联补。
 fn resolved_style(
     s: &ComputedStyle,
     dom: &DomTree,
@@ -460,15 +489,79 @@ fn resolved_style(
         .to_owned(),
     );
     put("float", format!("{:?}", s.float).to_ascii_lowercase());
-    put("box-sizing", match s.box_sizing {
-        BoxSizing::ContentBox => "content-box",
-        BoxSizing::BorderBox => "border-box",
-    }
-    .to_owned());
+    put(
+        "box-sizing",
+        match s.box_sizing {
+            BoxSizing::ContentBox => "content-box",
+            BoxSizing::BorderBox => "border-box",
+        }
+        .to_owned(),
+    );
     put("color", css_color(s.color));
     put("background-color", css_color(s.background_color));
     put("font-size", px(s.font_size));
     put("font-weight", s.font_weight.to_string());
+    put("font-style", s.font_style.serialize(css_number));
+    put("clear", format!("{:?}", s.clear).to_ascii_lowercase());
+    put("order", s.order.to_string());
+    put("min-width", min_size(s.min_width));
+    put("min-height", min_size(s.min_height));
+    put("max-width", max_size(s.max_width));
+    put("max-height", max_size(s.max_height));
+    put("text-indent", length_percentage(&s.text_indent));
+    put(
+        "text-transform",
+        match s.text_transform {
+            TextTransform::None => "none",
+            TextTransform::Uppercase => "uppercase",
+            TextTransform::Lowercase => "lowercase",
+            TextTransform::Capitalize => "capitalize",
+        }
+        .to_owned(),
+    );
+    // 旧式 `word-break: break-word` 的计算值仍是 break-word；引擎为它把 overflow-wrap 改成
+    // 使用值 anywhere，这时 overflow-wrap 的计算值无法还原，交给简化级联。
+    put(
+        "word-break",
+        match (s.legacy_break_word, s.word_break) {
+            (true, _) => "break-word",
+            (false, WordBreak::Normal) => "normal",
+            (false, WordBreak::KeepAll) => "keep-all",
+            (false, WordBreak::BreakAll) => "break-all",
+        }
+        .to_owned(),
+    );
+    if !s.legacy_break_word {
+        put(
+            "overflow-wrap",
+            match s.overflow_wrap {
+                OverflowWrap::Normal => "normal",
+                OverflowWrap::BreakWord => "break-word",
+                OverflowWrap::Anywhere => "anywhere",
+            }
+            .to_owned(),
+        );
+    }
+    put(
+        "line-break",
+        match s.line_break {
+            LineBreak::Auto => "auto",
+            LineBreak::Loose => "loose",
+            LineBreak::Normal => "normal",
+            LineBreak::Strict => "strict",
+            LineBreak::Anywhere => "anywhere",
+        }
+        .to_owned(),
+    );
+    put(
+        "hyphens",
+        match s.hyphens {
+            Hyphens::None => "none",
+            Hyphens::Manual => "manual",
+            Hyphens::Auto => "auto",
+        }
+        .to_owned(),
+    );
     if !s.font_family.is_empty() {
         put("font-family", font_family(&s.font_family));
     }
@@ -532,8 +625,12 @@ fn resolved_style(
     for (i, side) in SIDES.iter().enumerate() {
         put(&format!("padding-{side}"), px(s.padding[i]));
         put(&format!("border-{side}-width"), px(s.border_width[i]));
-        // 边框颜色的计算值（currentcolor 已解析）；边框样式关键字引擎不保存，由简化级联给出。
+        // 边框颜色的计算值（currentcolor 已解析）与线型关键字（style_keywords.rs）。
         put(&format!("border-{side}-color"), css_color(border_colors[i]));
+        put(
+            &format!("border-{side}-style"),
+            s.border_line[i].keyword().to_owned(),
+        );
         if !s.margin_auto[i] {
             put(&format!("margin-{side}"), px(s.margin[i]));
         }
@@ -563,7 +660,10 @@ fn resolved_style(
         }
         .to_owned(),
     );
-    put("flex-wrap", if s.flex_wrap { "wrap" } else { "nowrap" }.to_owned());
+    put(
+        "flex-wrap",
+        if s.flex_wrap { "wrap" } else { "nowrap" }.to_owned(),
+    );
     // 间距 0 与 normal 在引擎里不可区分：只给非零值，其余由简化级联（初始 normal）给出。
     if s.row_gap > 0.0 {
         put("row-gap", px(s.row_gap));
@@ -594,7 +694,8 @@ fn resolved_style(
     );
     put(
         "z-index",
-        s.z_index.map_or_else(|| "auto".to_owned(), |z| z.to_string()),
+        s.z_index
+            .map_or_else(|| "auto".to_owned(), |z| z.to_string()),
     );
     // width / height 的已解析值：生成盒子的非行内元素取使用值（按 box-sizing 取内容盒或边框盒），
     // 否则取计算值（CSSOM §9 resolved value）。
@@ -644,7 +745,8 @@ mod tests {
 
     #[test]
     fn element_paths_skip_marker_elements() {
-        let dom = DomTree::parse("<html><head></head><body><p></p><div><i></i></div></body></html>");
+        let dom =
+            DomTree::parse("<html><head></head><body><p></p><div><i></i></div></body></html>");
         let paths = element_paths(&dom);
         assert_eq!(dom.tag_name(paths["1/1/0"]), Some("i"));
         assert_eq!(dom.tag_name(paths[""]), Some("html"));

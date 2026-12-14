@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：词典主题检查器。脚本读取几个卡片的 getComputedStyle(el).background / outline 简写与
+  background-position，原样写进卡片下方。Blink 由长属性现拼简写（ComputedStyleUtils）：background
+  每层「[颜色] 图像 平铺 附着 x y / 尺寸 origin clip」，颜色只在最后一层；outline 是「颜色 样式 宽度」，
+  样式为 none 时宽度计算为 0。覆盖：全默认、单层带位置 / 尺寸 / 盒子、两层、只写长属性、outline 缺省
+  颜色取 currentcolor、outline-style 被后写的长属性改回 none。
+-->
+<title>MDX entry: background and outline shorthands</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; line-height: 16px }
+.card { margin: 4px 0; padding: 4px 6px; min-height: 12px }
+#a { }
+#b { background: #fde68a no-repeat center / 20px 10px content-box }
+#c { background: linear-gradient(#fff, #eee) repeat-x, #dbeafe right top / auto 50% }
+#d { background-color: #e0f2fe; background-repeat: repeat no-repeat; background-position: left bottom }
+#e { color: #1d4e89; outline: dashed 2px }
+#f { outline: thick solid #b91c1c; outline-style: none }
+.out { color: #5a6470; word-break: break-all; margin-bottom: 4px }
+</style>
+</head>
+<body>
+<div class="card" id="a">plain</div><div class="out"></div>
+<div class="card" id="b">one layer</div><div class="out"></div>
+<div class="card" id="c">two layers</div><div class="out"></div>
+<div class="card" id="d">longhands</div><div class="out"></div>
+<div class="card" id="e">outline</div><div class="out"></div>
+<div class="card" id="f">outline none</div><div class="out"></div>
+<script>
+(function () {
+  var cards = document.querySelectorAll('.card');
+  for (var i = 0; i < cards.length; i++) {
+    var cs = getComputedStyle(cards[i]);
+    cards[i].nextElementSibling.textContent =
+      'bg: ' + cs.background + ' | pos: ' + cs.backgroundPosition + ' | outline: ' + cs.outline +
+      ' | width: ' + cs.outlineWidth;
+  }
+})();
+</script>
+</body>
+</html>

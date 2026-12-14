@@ -23,5 +23,5 @@ pub mod shorthand;
 mod steps;
 
 pub use layout_bridge::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot};
-pub use node_state::SCROLL_OFFSET_ATTR;
+pub use node_state::{SCROLL_OFFSET_ATTR, VIEWPORT_SCROLL_ATTR};
 pub use runtime::{HostAction, ScriptConfig, ScriptReport, ScriptSession};

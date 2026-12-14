@@ -24,7 +24,7 @@ const BORDER_STYLES: [&str; 10] = [
 const CURRENT_COLOR: &str = "currentcolor";
 
 /// 本模块能序列化的简写名（Blink `shorthands` 里词典脚本常读的那些）。
-const SHORTHANDS: [&str; 22] = [
+const SHORTHANDS: [&str; 23] = [
     "margin",
     "padding",
     "inset",
@@ -46,6 +46,7 @@ const SHORTHANDS: [&str; 22] = [
     "list-style",
     "text-decoration",
     "background",
+    "background-position",
     "outline",
 ];
 
@@ -60,7 +61,10 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
     let lower = value.to_ascii_lowercase();
     // CSS 全局关键字：`initial` / `unset` / `revert` 把整组长属性复位到初始值；`inherit`
     // 需要父元素的值，简化级联没有继承，保持原值不动。
-    let wide = matches!(lower.as_str(), "initial" | "unset" | "revert" | "revert-layer");
+    let wide = matches!(
+        lower.as_str(),
+        "initial" | "unset" | "revert" | "revert-layer"
+    );
     if lower == "inherit" && longhands_of(name).is_some() {
         return;
     }
@@ -85,8 +89,16 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
     let expanded = match name {
         "margin" | "padding" => expand_quad(value, |i| format!("{name}-{}", SIDES[i]), length),
         "inset" => expand_quad(value, |i| SIDES[i].to_owned(), length),
-        "border-width" => expand_quad(value, |i| format!("border-{}-width", SIDES[i]), border_width),
-        "border-style" => expand_quad(value, |i| format!("border-{}-style", SIDES[i]), str::to_owned),
+        "border-width" => expand_quad(
+            value,
+            |i| format!("border-{}-width", SIDES[i]),
+            border_width,
+        ),
+        "border-style" => expand_quad(
+            value,
+            |i| format!("border-{}-style", SIDES[i]),
+            str::to_owned,
+        ),
         "border-color" => expand_quad(value, |i| format!("border-{}-color", SIDES[i]), color),
         "border" => expand_border(value, &SIDES),
         "border-top" | "border-right" | "border-bottom" | "border-left" => {
@@ -105,6 +117,9 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
         "font" => expand_font(value),
         "list-style" => expand_list_style(value),
         "text-decoration" => expand_text_decoration(value),
+        "background" => expand_background(value),
+        "background-position" => expand_background_position(value),
+        "outline" => expand_outline(value),
         _ => {
             let normalized = normalize_longhand(name, value);
             map.insert(name.to_owned(), normalized);
@@ -141,6 +156,15 @@ pub fn add_initial_longhands(map: &mut BTreeMap<String, String>) {
         if style == "none" || style == "hidden" {
             map.insert(format!("border-{side}-width"), "0px".to_owned());
         }
+    }
+    // CSS UI 4：outline-style 为 none 时 outline-width 的计算值为 0。
+    if map
+        .get("outline-style")
+        .map(String::as_str)
+        .unwrap_or("none")
+        == "none"
+    {
+        map.insert("outline-width".to_owned(), "0px".to_owned());
     }
 }
 
@@ -184,7 +208,11 @@ pub fn serialize_shorthands(map: &mut BTreeMap<String, String>) {
         if let Some(v) = quad(&|i| SIDES[i].to_owned()) {
             out.push(("inset", v));
         }
-        for (short, part) in [("border-width", "width"), ("border-style", "style"), ("border-color", "color")] {
+        for (short, part) in [
+            ("border-width", "width"),
+            ("border-style", "style"),
+            ("border-color", "color"),
+        ] {
             if let Some(v) = quad(&|i| format!("border-{}-{part}", SIDES[i])) {
                 out.push((short, v));
             }
@@ -210,20 +238,47 @@ pub fn serialize_shorthands(map: &mut BTreeMap<String, String>) {
             out.push(("border-radius", v));
         }
         if let (Some(x), Some(y)) = (get("overflow-x"), get("overflow-y")) {
-            out.push(("overflow", if x == y { x.to_owned() } else { format!("{x} {y}") }));
+            out.push((
+                "overflow",
+                if x == y {
+                    x.to_owned()
+                } else {
+                    format!("{x} {y}")
+                },
+            ));
         }
         if let (Some(r), Some(c)) = (get("row-gap"), get("column-gap")) {
-            let v = if r == c { r.to_owned() } else { format!("{r} {c}") };
+            let v = if r == c {
+                r.to_owned()
+            } else {
+                format!("{r} {c}")
+            };
             out.push(("gap", v.clone()));
             out.push(("grid-gap", v));
         }
-        if let (Some(g), Some(s), Some(b)) = (get("flex-grow"), get("flex-shrink"), get("flex-basis")) {
+        if let (Some(g), Some(s), Some(b)) =
+            (get("flex-grow"), get("flex-shrink"), get("flex-basis"))
+        {
             out.push(("flex", format!("{g} {s} {b}")));
         }
         if let (Some(d), Some(w)) = (get("flex-direction"), get("flex-wrap")) {
             out.push(("flex-flow", format!("{d} {w}")));
         }
         out.push(("font", serialize_font(&get).unwrap_or_default()));
+        if let Some(v) = serialize_background_position(&get) {
+            out.push(("background-position", v));
+        }
+        if let Some(v) = serialize_background(&get) {
+            out.push(("background", v));
+        }
+        // Blink `outlineShorthand` 的长属性顺序：颜色、样式、宽度。
+        if let (Some(c), Some(s), Some(w)) = (
+            get("outline-color"),
+            get("outline-style"),
+            get("outline-width"),
+        ) {
+            out.push(("outline", format!("{c} {s} {w}")));
+        }
         if let (Some(p), Some(i), Some(t)) = (
             get("list-style-position"),
             get("list-style-image"),
@@ -337,6 +392,69 @@ fn serialize_font<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> Option<String> {
     Some(parts.join(" "))
 }
 
+/// 背景各长属性（逗号分隔的层列表），层数由 `background-image` 决定，其余列表按层循环取值
+/// （CSS Backgrounds 3 §2.3「重复列表直到层数」）。
+const BACKGROUND_LISTS: [&str; 8] = [
+    "background-image",
+    "background-repeat",
+    "background-attachment",
+    "background-position-x",
+    "background-position-y",
+    "background-size",
+    "background-origin",
+    "background-clip",
+];
+
+/// Blink `ComputedStyleUtils::ValuesForBackgroundShorthand`：每层
+/// `[颜色] 图像 平铺 附着 x y / 尺寸 origin clip`，颜色只出现在最后一层（排在最前），层间以逗号分隔。
+fn serialize_background<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let color = get("background-color")?;
+    let mut lists: Vec<Vec<String>> = Vec::with_capacity(BACKGROUND_LISTS.len());
+    for name in BACKGROUND_LISTS {
+        lists.push(split_commas(get(name)?));
+    }
+    let layers = lists[0].len().max(1);
+    let pick = |list: &[String], i: usize| -> String {
+        if list.is_empty() {
+            String::new()
+        } else {
+            list[i % list.len()].clone()
+        }
+    };
+    let mut out = Vec::with_capacity(layers);
+    for i in 0..layers {
+        let mut parts: Vec<String> = Vec::new();
+        if i + 1 == layers {
+            parts.push(color.to_owned());
+        }
+        parts.push(pick(&lists[0], i));
+        parts.push(pick(&lists[1], i));
+        parts.push(pick(&lists[2], i));
+        parts.push(pick(&lists[3], i));
+        parts.push(pick(&lists[4], i));
+        parts.push("/".to_owned());
+        parts.push(pick(&lists[5], i));
+        parts.push(pick(&lists[6], i));
+        parts.push(pick(&lists[7], i));
+        out.push(parts.join(" "));
+    }
+    Some(out.join(", "))
+}
+
+/// `background-position`：逐层「x y」（层数取 x、y 列表里较长的一个）。
+fn serialize_background_position<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let xs = split_commas(get("background-position-x")?);
+    let ys = split_commas(get("background-position-y")?);
+    if xs.is_empty() || ys.is_empty() {
+        return None;
+    }
+    let n = xs.len().max(ys.len());
+    let layers: Vec<String> = (0..n)
+        .map(|i| format!("{} {}", xs[i % xs.len()], ys[i % ys.len()]))
+        .collect();
+    Some(layers.join(", "))
+}
+
 /// `font-stretch` 计算值（百分比）对应的关键字（Blink `ValueForFontStretchAsKeyword`）。
 fn stretch_keyword(v: &str) -> Option<&'static str> {
     Some(match v {
@@ -355,7 +473,8 @@ fn stretch_keyword(v: &str) -> Option<&'static str> {
 
 /// 简写包含的长属性（序列化与复位用）。
 fn longhands_of(name: &str) -> Option<Vec<String>> {
-    let sides = |f: &dyn Fn(&str) -> String| -> Vec<String> { SIDES.iter().map(|s| f(s)).collect() };
+    let sides =
+        |f: &dyn Fn(&str) -> String| -> Vec<String> { SIDES.iter().map(|s| f(s)).collect() };
     Some(match name {
         "margin" | "padding" => sides(&|s| format!("{name}-{s}")),
         "inset" => sides(&|s| s.to_owned()),
@@ -367,12 +486,22 @@ fn longhands_of(name: &str) -> Option<Vec<String>> {
             .flat_map(|s| ["width", "style", "color"].map(|p| format!("border-{s}-{p}")))
             .collect(),
         "border-top" | "border-right" | "border-bottom" | "border-left" => {
-            ["width", "style", "color"].iter().map(|p| format!("{name}-{p}")).collect()
+            ["width", "style", "color"]
+                .iter()
+                .map(|p| format!("{name}-{p}"))
+                .collect()
         }
-        "border-radius" => CORNERS.iter().map(|c| format!("border-{c}-radius")).collect(),
+        "border-radius" => CORNERS
+            .iter()
+            .map(|c| format!("border-{c}-radius"))
+            .collect(),
         "overflow" => vec!["overflow-x".into(), "overflow-y".into()],
         "gap" | "grid-gap" => vec!["row-gap".into(), "column-gap".into()],
-        "flex" => vec!["flex-grow".into(), "flex-shrink".into(), "flex-basis".into()],
+        "flex" => vec![
+            "flex-grow".into(),
+            "flex-shrink".into(),
+            "flex-basis".into(),
+        ],
         "flex-flow" => vec!["flex-direction".into(), "flex-wrap".into()],
         "font" => vec![
             "font-style".into(),
@@ -393,6 +522,20 @@ fn longhands_of(name: &str) -> Option<Vec<String>> {
             "text-decoration-thickness".into(),
             "text-decoration-style".into(),
             "text-decoration-color".into(),
+        ],
+        "background" => {
+            let mut v: Vec<String> = vec!["background-color".into()];
+            v.extend(BACKGROUND_LISTS.iter().map(|s| (*s).to_owned()));
+            v
+        }
+        "background-position" => vec![
+            "background-position-x".into(),
+            "background-position-y".into(),
+        ],
+        "outline" => vec![
+            "outline-color".into(),
+            "outline-style".into(),
+            "outline-width".into(),
         ],
         _ => return None,
     })
@@ -436,6 +579,17 @@ fn initial_value(name: &str) -> Option<&'static str> {
         "text-decoration-style" => "solid",
         "text-decoration-color" => CURRENT_COLOR,
         "text-decoration-thickness" => "auto",
+        "background-color" => "rgba(0, 0, 0, 0)",
+        "background-image" => "none",
+        "background-repeat" => "repeat",
+        "background-attachment" => "scroll",
+        "background-position-x" | "background-position-y" => "0%",
+        "background-size" => "auto",
+        "background-origin" => "padding-box",
+        "background-clip" => "border-box",
+        "outline-color" => CURRENT_COLOR,
+        "outline-style" => "none",
+        "outline-width" => "3px",
         _ => return None,
     })
 }
@@ -580,7 +734,12 @@ fn expand_radius(value: &str) -> Option<Vec<(String, String)>> {
 fn expand_flex(value: &str) -> Option<Vec<(String, String)>> {
     let t = tokens(value);
     let lower: Vec<String> = t.iter().map(|x| x.to_ascii_lowercase()).collect();
-    let (g, s, b) = match lower.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    let (g, s, b) = match lower
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["none"] => ("0".to_owned(), "0".to_owned(), "auto".to_owned()),
         ["auto"] => ("1".to_owned(), "1".to_owned(), "auto".to_owned()),
         [one] if is_number(one) => (number(one), "1".to_owned(), "0%".to_owned()),
@@ -608,8 +767,14 @@ fn expand_flex_flow(value: &str) -> Option<Vec<(String, String)>> {
         }
     }
     Some(vec![
-        ("flex-direction".to_owned(), dir.unwrap_or_else(|| "row".to_owned())),
-        ("flex-wrap".to_owned(), wrap.unwrap_or_else(|| "nowrap".to_owned())),
+        (
+            "flex-direction".to_owned(),
+            dir.unwrap_or_else(|| "row".to_owned()),
+        ),
+        (
+            "flex-wrap".to_owned(),
+            wrap.unwrap_or_else(|| "nowrap".to_owned()),
+        ),
     ])
 }
 
@@ -639,7 +804,10 @@ fn expand_font(value: &str) -> Option<Vec<(String, String)>> {
         Some((s, lh)) if !lh.is_empty() => (s.to_owned(), Some(lh.to_owned())),
         Some((s, _)) => {
             i += 1;
-            (s.to_owned(), t.get(i).map(|x| x.trim_start_matches('/').to_owned()))
+            (
+                s.to_owned(),
+                t.get(i).map(|x| x.trim_start_matches('/').to_owned()),
+            )
         }
         None => match t.get(i + 1) {
             Some(next) if next.starts_with('/') => {
@@ -660,10 +828,22 @@ fn expand_font(value: &str) -> Option<Vec<(String, String)>> {
         return None;
     }
     Some(vec![
-        ("font-style".to_owned(), style.unwrap_or_else(|| "normal".to_owned())),
-        ("font-variant-caps".to_owned(), caps.unwrap_or_else(|| "normal".to_owned())),
-        ("font-weight".to_owned(), weight.unwrap_or_else(|| "400".to_owned())),
-        ("font-stretch".to_owned(), stretch.unwrap_or_else(|| "100%".to_owned())),
+        (
+            "font-style".to_owned(),
+            style.unwrap_or_else(|| "normal".to_owned()),
+        ),
+        (
+            "font-variant-caps".to_owned(),
+            caps.unwrap_or_else(|| "normal".to_owned()),
+        ),
+        (
+            "font-weight".to_owned(),
+            weight.unwrap_or_else(|| "400".to_owned()),
+        ),
+        (
+            "font-stretch".to_owned(),
+            stretch.unwrap_or_else(|| "100%".to_owned()),
+        ),
         ("font-size".to_owned(), length(&size)),
         (
             "line-height".to_owned(),
@@ -715,9 +895,18 @@ fn expand_list_style(value: &str) -> Option<Vec<(String, String)>> {
         }
     }
     Some(vec![
-        ("list-style-position".to_owned(), pos.unwrap_or_else(|| "outside".to_owned())),
-        ("list-style-image".to_owned(), image.unwrap_or_else(|| "none".to_owned())),
-        ("list-style-type".to_owned(), kind.unwrap_or_else(|| "disc".to_owned())),
+        (
+            "list-style-position".to_owned(),
+            pos.unwrap_or_else(|| "outside".to_owned()),
+        ),
+        (
+            "list-style-image".to_owned(),
+            image.unwrap_or_else(|| "none".to_owned()),
+        ),
+        (
+            "list-style-type".to_owned(),
+            kind.unwrap_or_else(|| "disc".to_owned()),
+        ),
     ])
 }
 
@@ -743,9 +932,329 @@ fn expand_text_decoration(value: &str) -> Option<Vec<(String, String)>> {
     };
     Some(vec![
         ("text-decoration-line".to_owned(), line),
-        ("text-decoration-thickness".to_owned(), thickness.unwrap_or_else(|| "auto".to_owned())),
-        ("text-decoration-style".to_owned(), style.unwrap_or_else(|| "solid".to_owned())),
-        ("text-decoration-color".to_owned(), col.unwrap_or_else(|| CURRENT_COLOR.to_owned())),
+        (
+            "text-decoration-thickness".to_owned(),
+            thickness.unwrap_or_else(|| "auto".to_owned()),
+        ),
+        (
+            "text-decoration-style".to_owned(),
+            style.unwrap_or_else(|| "solid".to_owned()),
+        ),
+        (
+            "text-decoration-color".to_owned(),
+            col.unwrap_or_else(|| CURRENT_COLOR.to_owned()),
+        ),
+    ])
+}
+
+/// 按顶层逗号切分（括号与引号内的逗号不切），去掉各项首尾空白。
+fn split_commas(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for c in value.chars() {
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(c);
+            }
+            ',' if depth == 0 => out.push(std::mem::take(&mut cur).trim().to_owned()),
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur.trim().to_owned());
+    out
+}
+
+/// 顶层的 `/` 两侧补空白，使它成为独立记号（`center/cover` → `center / cover`）。
+fn space_slashes(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 4);
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for c in value.chars() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            '(' => {
+                depth += 1;
+                out.push(c);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                out.push(c);
+            }
+            '/' if depth == 0 => out.push_str(" / "),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_image(l: &str) -> bool {
+    l == "none"
+        || [
+            "url(",
+            "image-set(",
+            "-webkit-image-set(",
+            "cross-fade(",
+            "image(",
+        ]
+        .iter()
+        .any(|p| l.starts_with(p))
+        || (l.contains("gradient(") && l.ends_with(')'))
+}
+
+fn is_position_token(l: &str) -> bool {
+    matches!(l, "left" | "right" | "top" | "bottom" | "center") || is_length(l)
+}
+
+/// 背景位置关键字 / 长度的计算值（关键字换成百分比）。
+fn position_component(l: &str) -> String {
+    match l {
+        "left" | "top" => "0%".to_owned(),
+        "center" => "50%".to_owned(),
+        "right" | "bottom" => "100%".to_owned(),
+        other => length(other),
+    }
+}
+
+/// 1～2 个值的 `<bg-position>` → (x, y) 计算值。3～4 个值（带偏移的边关键字）不展开。
+fn position_value(t: &[String]) -> Option<(String, String)> {
+    match t {
+        [a] => {
+            if a == "top" || a == "bottom" {
+                Some(("50%".to_owned(), position_component(a)))
+            } else {
+                Some((position_component(a), "50%".to_owned()))
+            }
+        }
+        [a, b] => {
+            let swap = a == "top" || a == "bottom" || b == "left" || b == "right";
+            let (x, y) = if swap { (b, a) } else { (a, b) };
+            Some((position_component(x), position_component(y)))
+        }
+        _ => None,
+    }
+}
+
+/// `<repeat-style>` 的计算值：两值相同折成一个，`repeat no-repeat` 写成 `repeat-x`（反之 `repeat-y`）。
+fn repeat_value(t: &[String]) -> Option<String> {
+    const ONE: [&str; 4] = ["repeat", "space", "round", "no-repeat"];
+    match t {
+        [a] if a == "repeat-x" || a == "repeat-y" || ONE.contains(&a.as_str()) => Some(a.clone()),
+        [a, b] if ONE.contains(&a.as_str()) && ONE.contains(&b.as_str()) => Some(if a == b {
+            a.clone()
+        } else if a == "repeat" && b == "no-repeat" {
+            "repeat-x".to_owned()
+        } else if a == "no-repeat" && b == "repeat" {
+            "repeat-y".to_owned()
+        } else {
+            format!("{a} {b}")
+        }),
+        _ => None,
+    }
+}
+
+/// `<bg-size>` 的计算值：`auto auto` 与「长度 auto」省去末尾的 auto。
+fn size_value(t: &[String]) -> Option<String> {
+    let ok = |s: &str| s == "auto" || is_length(s);
+    match t {
+        [a] if a == "cover" || a == "contain" || ok(a) => Some(length_or_keyword(a)),
+        [a, b] if ok(a) && ok(b) => Some(if b == "auto" {
+            length_or_keyword(a)
+        } else {
+            format!("{} {}", length_or_keyword(a), length_or_keyword(b))
+        }),
+        _ => None,
+    }
+}
+
+fn length_or_keyword(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphabetic() || c == '-') {
+        s.to_owned()
+    } else {
+        length(s)
+    }
+}
+
+/// `background`（CSS Backgrounds 3 §3.10）：逐层解析图像、位置 [/ 尺寸]、平铺、附着、盒子，
+/// 颜色只允许出现在最后一层；缺省项复位为初始值。层列表写进各长属性（逗号分隔）。
+fn expand_background(value: &str) -> Option<Vec<(String, String)>> {
+    let layers = split_commas(value);
+    let n = layers.len();
+    let mut cols: Vec<Vec<String>> = vec![Vec::with_capacity(n); BACKGROUND_LISTS.len()];
+    let mut bg_color: Option<String> = None;
+    for (li, layer) in layers.iter().enumerate() {
+        let raw: Vec<String> = tokens(&space_slashes(layer));
+        if raw.is_empty() {
+            return None;
+        }
+        let low: Vec<String> = raw.iter().map(|x| x.to_ascii_lowercase()).collect();
+        let (mut image, mut repeat, mut attach) = (None, None, None);
+        let (mut pos, mut size): (Option<(String, String)>, Option<String>) = (None, None);
+        let mut boxes: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < low.len() {
+            let l = low[i].as_str();
+            if image.is_none() && is_image(l) {
+                image = Some(raw[i].clone());
+                i += 1;
+            } else if pos.is_none() && is_position_token(l) {
+                let start = i;
+                while i < low.len() && i - start < 4 && is_position_token(&low[i]) {
+                    i += 1;
+                }
+                pos = Some(position_value(&low[start..i])?);
+                if low.get(i).map(String::as_str) == Some("/") {
+                    let s0 = i + 1;
+                    let mut j = s0;
+                    while j < low.len()
+                        && j - s0 < 2
+                        && (low[j] == "auto"
+                            || low[j] == "cover"
+                            || low[j] == "contain"
+                            || is_length(&low[j]))
+                    {
+                        j += 1;
+                    }
+                    size = Some(size_value(&low[s0..j])?);
+                    i = j;
+                }
+            } else if repeat.is_none()
+                && matches!(
+                    l,
+                    "repeat-x" | "repeat-y" | "repeat" | "space" | "round" | "no-repeat"
+                )
+            {
+                let start = i;
+                i += 1;
+                if !matches!(l, "repeat-x" | "repeat-y")
+                    && low.get(i).is_some_and(|next| {
+                        matches!(next.as_str(), "repeat" | "space" | "round" | "no-repeat")
+                    })
+                {
+                    i += 1;
+                }
+                repeat = Some(repeat_value(&low[start..i])?);
+            } else if attach.is_none() && matches!(l, "scroll" | "fixed" | "local") {
+                attach = Some(l.to_owned());
+                i += 1;
+            } else if boxes.len() < 2
+                && matches!(l, "border-box" | "padding-box" | "content-box" | "text")
+            {
+                boxes.push(l.to_owned());
+                i += 1;
+            } else if li + 1 == n && bg_color.is_none() {
+                bg_color = Some(color(&raw[i]));
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+        let (origin, clip) = match boxes.as_slice() {
+            [] => ("padding-box".to_owned(), "border-box".to_owned()),
+            [one] => (one.clone(), one.clone()),
+            [o, c, ..] => (o.clone(), c.clone()),
+        };
+        let (px, py) = pos.unwrap_or_else(|| ("0%".to_owned(), "0%".to_owned()));
+        let values = [
+            image.unwrap_or_else(|| "none".to_owned()),
+            repeat.unwrap_or_else(|| "repeat".to_owned()),
+            attach.unwrap_or_else(|| "scroll".to_owned()),
+            px,
+            py,
+            size.unwrap_or_else(|| "auto".to_owned()),
+            origin,
+            clip,
+        ];
+        for (col, v) in cols.iter_mut().zip(values) {
+            col.push(v);
+        }
+    }
+    let mut out = vec![(
+        "background-color".to_owned(),
+        bg_color.unwrap_or_else(|| "rgba(0, 0, 0, 0)".to_owned()),
+    )];
+    for (name, col) in BACKGROUND_LISTS.iter().zip(cols) {
+        out.push(((*name).to_owned(), col.join(", ")));
+    }
+    Some(out)
+}
+
+/// `background-position` 长写形式（层列表）→ `background-position-x` / `-y`。
+fn expand_background_position(value: &str) -> Option<Vec<(String, String)>> {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for layer in split_commas(value) {
+        let t: Vec<String> = tokens(&layer)
+            .iter()
+            .map(|x| x.to_ascii_lowercase())
+            .collect();
+        let (x, y) = position_value(&t)?;
+        xs.push(x);
+        ys.push(y);
+    }
+    Some(vec![
+        ("background-position-x".to_owned(), xs.join(", ")),
+        ("background-position-y".to_owned(), ys.join(", ")),
+    ])
+}
+
+/// `outline`：颜色、样式（含 `auto`，不含 `hidden`）、宽度任意顺序，缺省项复位为初始值。
+fn expand_outline(value: &str) -> Option<Vec<(String, String)>> {
+    let (mut width, mut style, mut col) = (None, None, None);
+    for t in tokens(value) {
+        let lower = t.to_ascii_lowercase();
+        if style.is_none()
+            && (lower == "auto" || (lower != "hidden" && BORDER_STYLES.contains(&lower.as_str())))
+        {
+            style = Some(lower);
+        } else if width.is_none() && is_border_width(&lower) {
+            width = Some(border_width(&lower));
+        } else if col.is_none() {
+            col = Some(color(&t));
+        } else {
+            return None;
+        }
+    }
+    Some(vec![
+        (
+            "outline-color".to_owned(),
+            col.unwrap_or_else(|| CURRENT_COLOR.to_owned()),
+        ),
+        (
+            "outline-style".to_owned(),
+            style.unwrap_or_else(|| "none".to_owned()),
+        ),
+        (
+            "outline-width".to_owned(),
+            width.unwrap_or_else(|| "3px".to_owned()),
+        ),
     ])
 }
 
@@ -754,8 +1263,25 @@ fn normalize_longhand(name: &str, value: &str) -> String {
     if name == "color" || name.ends_with("-color") {
         return color(value);
     }
-    if name.starts_with("border-") && name.ends_with("-width") {
+    if (name.starts_with("border-") || name == "outline-width") && name.ends_with("-width") {
         return border_width(&value.to_ascii_lowercase());
+    }
+    if name == "background-repeat" || name == "background-size" {
+        let layers: Vec<String> = split_commas(value)
+            .iter()
+            .map(|layer| {
+                let t: Vec<String> = tokens(layer)
+                    .iter()
+                    .map(|x| x.to_ascii_lowercase())
+                    .collect();
+                if name == "background-repeat" {
+                    repeat_value(&t).unwrap_or_else(|| layer.trim().to_owned())
+                } else {
+                    size_value(&t).unwrap_or_else(|| layer.trim().to_owned())
+                }
+            })
+            .collect();
+        return layers.join(", ");
     }
     if name.starts_with("margin-") || name.starts_with("padding-") || name.ends_with("-radius") {
         return length(value);
@@ -789,8 +1315,21 @@ fn is_length(s: &str) -> bool {
     }
     matches!(
         unit,
-        "px" | "em" | "rem" | "ex" | "ch" | "vw" | "vh" | "vmin" | "vmax" | "pt" | "pc" | "cm"
-            | "mm" | "in" | "q" | "%"
+        "px" | "em"
+            | "rem"
+            | "ex"
+            | "ch"
+            | "vw"
+            | "vh"
+            | "vmin"
+            | "vmax"
+            | "pt"
+            | "pc"
+            | "cm"
+            | "mm"
+            | "in"
+            | "q"
+            | "%"
     )
 }
 
@@ -910,7 +1449,11 @@ mod tests {
 
     #[test]
     fn sides_collapse_like_blink_quads() {
-        let m = cascade(&[("margin", "0 4px"), ("margin-left", "2px"), ("padding", "1px")]);
+        let m = cascade(&[
+            ("margin", "0 4px"),
+            ("margin-left", "2px"),
+            ("padding", "1px"),
+        ]);
         assert_eq!(m["margin-top"], "0px");
         assert_eq!(m["margin"], "0px 4px 0px 2px");
         assert_eq!(m["padding"], "1px");
@@ -948,5 +1491,38 @@ mod tests {
         assert_eq!(m["overflow"], "hidden auto");
         assert_eq!(m["gap"], "4px");
         assert!(is_shorthand("margin") && !is_shorthand("margin-top"));
+    }
+
+    #[test]
+    fn background_and_outline_serialize_like_blink() {
+        let m = cascade(&[]);
+        assert_eq!(
+            m["background"],
+            "rgba(0, 0, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box"
+        );
+        assert_eq!(m["outline"], "rgb(0, 0, 0) none 0px");
+        let m = cascade(&[(
+            "background",
+            "#f00 url(a.png) no-repeat center / 10px content-box",
+        )]);
+        assert_eq!(
+            m["background"],
+            "rgb(255, 0, 0) url(a.png) no-repeat scroll 50% 50% / 10px content-box content-box"
+        );
+        assert_eq!(m["background-position"], "50% 50%");
+        let m = cascade(&[(
+            "background",
+            "url(a.png) repeat-x, url(b.png) right top blue",
+        )]);
+        assert_eq!(
+            m["background"],
+            "url(a.png) repeat-x scroll 0% 0% / auto padding-box border-box, \
+             rgb(0, 0, 255) url(b.png) repeat scroll 100% 0% / auto padding-box border-box"
+        );
+        let m = cascade(&[("color", "#123"), ("outline", "dashed 2px")]);
+        assert_eq!(m["outline"], "rgb(17, 34, 51) dashed 2px");
+        let m = cascade(&[("outline", "thick solid red"), ("outline-style", "none")]);
+        assert_eq!(m["outline-width"], "0px");
+        assert!(is_shorthand("background-position") && !is_shorthand("background-position-x"));
     }
 }

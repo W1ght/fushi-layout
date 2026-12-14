@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="he">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：右起与竖排的滚动条带。希伯来语词形条是 direction: rtl 的横向滚动盒，日语例句框是
+  writing-mode: vertical-rl 的滚动盒；两者的内容都向左溢出，滚动原点在右侧（Blink scroll origin）。
+  脚本按 scrollLeft 的取值区间 [−溢出, 0] 把当前词形 / 当前例句滚进视野：写正值被夹到 0，写负值
+  才会向左滚。竖排框再加一个 direction: rtl、不折行的变体，它的行内方向自下而上，长句向上溢出，scrollTop 取 [−溢出, 0]。
+  读数（scrollLeft / scrollTop、scrollWidth − clientWidth）写进状态行，画面上被滚走的内容不可见。
+-->
+<title>MDX entry: right-origin scrollers</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px }
+#forms { direction: rtl; width: 180px; overflow: hidden; white-space: nowrap; border: 1px solid #c9d6e4;
+  font-family: var(--fl-font-hebrew), var(--fl-font-latin) }
+#forms span { display: inline-block; width: 64px; background: #eef2f6; margin-left: 4px; text-align: center }
+#forms span.cur { background: #1d4e89; color: #fff }
+.tate { writing-mode: vertical-rl; height: 120px; width: 90px; overflow: hidden; margin-top: 6px;
+  border: 1px solid #c9d6e4; font-family: var(--fl-font-japanese); line-height: 24px; display: inline-block }
+.tate p { margin: 0 0 0 4px; padding: 0 2px; background: #f3f6fa }
+.tate p.cur { background: #1d4e89; color: #fff }
+#up { direction: rtl; white-space: nowrap }
+#state { margin-top: 4px; font-size: 12px; color: #5a6470 }
+#next { display: block; width: 40px; height: 18px; padding: 0; border: 0; background: #c9d6e4; margin-top: 4px }
+</style>
+</head>
+<body>
+<div id="forms"><span>כתב</span><span>כותב</span><span>כתבה</span><span>כתבו</span><span>יכתוב</span></div>
+<div class="tate" id="ex"><p>雨が降る。</p><p>雨が上がる。</p><p>雨に濡れる。</p><p>雨宿りする。</p><p>雨脚が強い。</p></div>
+<div class="tate" id="up"><p>長雨が続いて川の水かさが増す。</p><p>夕立のあとで虹が出る。</p></div>
+<div id="state"></div>
+<button id="next" type="button"></button>
+<script>
+(function () {
+  var forms = document.getElementById('forms');
+  var ex = document.getElementById('ex');
+  var up = document.getElementById('up');
+  var n = 0;
+  function mark(list, i) {
+    for (var k = 0; k < list.length; k++) list[k].className = k === i ? 'cur' : '';
+    return list[i];
+  }
+  function show() {
+    var spans = forms.querySelectorAll('span');
+    var cur = mark(spans, Math.min(n + 1, spans.length - 1));
+    // 正值越界：原点在右侧，只能取 [−溢出, 0]，被夹到 0。
+    forms.scrollLeft = 50;
+    var positive = forms.scrollLeft;
+    // 让当前词形的右边贴着滚动视口的右边（内容边）。
+    var box = forms.getBoundingClientRect();
+    forms.scrollLeft = forms.scrollLeft - ((box.right - forms.clientLeft) - cur.getBoundingClientRect().right);
+    var ps = ex.querySelectorAll('p');
+    var p = mark(ps, Math.min(n + 2, ps.length - 1));
+    var exBox = ex.getBoundingClientRect();
+    ex.scrollLeft = ex.scrollLeft - ((exBox.right - ex.clientLeft) - p.getBoundingClientRect().right);
+    up.scrollTop = -1000;
+    document.getElementById('state').textContent =
+      'forms ' + positive + ' / ' + forms.scrollLeft + ' of ' + (forms.scrollWidth - forms.clientWidth) +
+      '; ex ' + ex.scrollLeft + ' of ' + (ex.scrollWidth - ex.clientWidth) +
+      '; up ' + up.scrollTop + ' of ' + (up.scrollHeight - up.clientHeight) + ', ' + up.scrollLeft;
+  }
+  show();
+  document.getElementById('next').addEventListener('click', function () { n += 2; show(); });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#next" }
+]
+</script>
+</body>
+</html>

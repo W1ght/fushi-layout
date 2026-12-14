@@ -1,26 +1,40 @@
-//! 元素滚动偏移：脚本写入 `scrollTop` / `scrollLeft` 之后的排版与绘制（CSSOM View §7）。
+//! 滚动偏移：脚本写入 `scrollTop` / `scrollLeft` / `window.scrollTo` 之后的排版与绘制（CSSOM View §7）。
 //!
 //! **数据来源**：脚本会话把滚动偏移存在节点的内部状态里（`fl_script::node_state`），交给引擎的
-//! 排版快照（序列化文档）在滚动容器上带保留属性 [`SCROLL_OFFSET_ATTR`]，值为 `"x y"`（CSS 像素）。
-//! 同步布局（`script_layout.rs`）和最终渲染读的是同一份快照，所以脚本读到的几何与画面一致。
+//! 排版快照（序列化文档）在滚动容器上带保留属性 [`SCROLL_OFFSET_ATTR`]、在根元素上带视口滚动
+//! [`VIEWPORT_SCROLL_ATTR`]，值都是 `"x y"`（CSS 像素，CSSOM 的滚动位置）。同步布局
+//! （`script_layout.rs`）和最终渲染读的是同一份快照，所以脚本读到的几何与画面一致。
+//!
+//! **滚动原点**（Blink `ScrollableArea::ScrollOrigin`）：滚动位置 0 对应「内容起始边贴着滚动
+//! 视口起始边」。横排 LTR 的原点在左上，滚动位置取 `[0, 溢出]`；内容向左溢出的容器（横排 RTL、
+//! `vertical-rl`）原点在右侧，`scrollLeft` 取 `[−溢出, 0]`；竖排且 `direction: rtl` 时行内方向
+//! 自下而上，原点在底部，`scrollTop` 取 `[−溢出, 0]`（[`scroll_origin`]）。排版本身已经把这类
+//! 容器的溢出内容放在起始边之外（负方向），所以不论原点在哪一侧，滚动位置为 `(x, y)` 时都是把
+//! 被滚动的内容平移 `(−x, −y)`。
 //!
 //! **机制**（对齐 Blink `PaintLayerScrollableArea`）：
-//! 1. 夹取。`ClampScrollOffsetAfterLayout` 把偏移限制在 `[0, 可滚动溢出 − 滚动视口]` 内。滚动
-//!    视口是 padding box。可滚动溢出是 padding box 与以下几项的并集：被滚动后代的边框盒（流内
-//!    直接子盒带上块末 / 行末外边距），以及文本，最后再加上容器自身的行末 / 块末内边距（LayoutNG
-//!    的 scrollable overflow 规则）。嵌套的裁剪容器只贡献自身边框盒；
-//! 2. 平移。Blink 的 ScrollTranslation 节点位于容器自身的 transform 之内、后代的 paint offset
+//! 1. 范围。滚动视口是 padding box。可滚动溢出是 padding box 与以下几项的并集：被滚动后代的
+//!    边框盒（流内直接子盒带上末端外边距），以及文本，最后再在末端（与原点相对的一侧，即行末 /
+//!    块末）加上容器自身的内边距（LayoutNG 的 scrollable overflow 规则）。嵌套的裁剪容器只贡献
+//!    自身边框盒。每个滚动容器的范围都记下来（[`ScrollOutcome::ranges`]），脚本据此夹取写入值、
+//!    得出 `scrollWidth` / `scrollHeight`；
+//! 2. 夹取。`ClampScrollOffsetAfterLayout` 把偏移限制在上面的范围内；
+//! 3. 平移。Blink 的 ScrollTranslation 节点位于容器自身的 transform 之内、后代的 paint offset
 //!    之上。这里在定位完成之后、视觉变换之前，把被滚动的后代（盒、行内片段、文本字素簇、
 //!    显示项、旋转面）整体平移 `(−x, −y)`。这样 `fl-tree/1` 转储（即 `getBoundingClientRect`）
 //!    与绘制都反映滚动位置；
-//! 3. 裁剪。沿用已有的 overflow 裁剪（`finish_paint` 按 padding box 推入 Clip），被滚走的内容
+//! 4. 裁剪。沿用已有的 overflow 裁剪（`finish_paint` 按 padding box 推入 Clip），被滚走的内容
 //!    在容器外不可见。
 //!
 //! 哪些后代随容器滚动：包含块链经过容器的后代。`position: fixed` 的后代不滚动；容器内没有定位
 //! 祖先（容器自身也未定位、无变换）的绝对定位后代，其包含块在容器之外，也不滚动。
 //!
-//! 只处理横排、LTR 的滚动容器（滚动原点在左上）。RTL 与竖排容器的滚动原点在右侧，
-//! `scrollLeft` 取负值，暂不接入，偏移被忽略。
+//! **视口**（Blink 的 `LayoutView` 滚动区域）：滚动视口是 `(0, 0, 视口宽, 视口高)`，可滚动溢出是
+//! 根元素（带末端外边距）及其所有非 `fixed` 后代的并集；根元素与 `<body>` 的 `overflow` 传播给
+//! 视口，所以它们自身不作为滚动容器（[`propagates_to_viewport`]）。原点由视口的书写模式决定：
+//! 书写模式与排版一致（根元素，根元素为横排时取 `<body>` 的），方向按 CSS Writing Modes §8 取
+//! `<body>` 的（没有 `<body>` 时取根元素的）。视口滚动时除 `fixed` 子树外的所有内容（含根元素
+//! 自身的盒）一起平移，绝对定位元素的初始包含块随文档滚动。视口先于元素滚动容器处理。
 
 use std::collections::BTreeMap;
 
@@ -30,8 +44,16 @@ use crate::fragments::Rect;
 use crate::style::{ComputedStyle, Direction, Display, Overflow, Position, WritingMode};
 use crate::text::snap_layout_unit;
 
-/// 排版快照里携带滚动偏移的保留属性。须与 `fl_script::SCROLL_OFFSET_ATTR` 一致。
+/// 排版快照里携带元素滚动偏移的保留属性。须与 `fl_script::SCROLL_OFFSET_ATTR` 一致。
 pub const SCROLL_OFFSET_ATTR: &str = "data-fl-scroll-offset";
+
+/// 排版快照里携带视口滚动偏移的保留属性（写在根元素上）。须与
+/// `fl_script::VIEWPORT_SCROLL_ATTR` 一致。
+pub const VIEWPORT_SCROLL_ATTR: &str = "data-fl-viewport-scroll";
+
+/// 每轴滚动位置的取值区间 `[[x_min, x_max], [y_min, y_max]]`（CSSOM 滚动位置，原点在右 / 下侧
+/// 的轴取非正值）。
+pub type ScrollRange = [[f64; 2]; 2];
 
 /// 解析保留属性的值 `"x y"`；格式不对或不是有限数时为 `None`。
 pub(crate) fn parse_offset(raw: &str) -> Option<[f64; 2]> {
@@ -42,6 +64,79 @@ pub(crate) fn parse_offset(raw: &str) -> Option<[f64; 2]> {
         return None;
     }
     Some([x, y])
+}
+
+/// 滚动原点在每轴的哪一侧：`x_end` 为真表示在右侧，`y_end` 为真表示在底部。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollOrigin {
+    pub x_end: bool,
+    pub y_end: bool,
+}
+
+/// 书写模式与方向决定的滚动原点（Blink `LayoutBox::ScrollOrigin` 的物理映射）：块流方向与
+/// 行内方向的起点分别落在哪条物理边上。
+pub fn scroll_origin(wm: WritingMode, dir: Direction) -> ScrollOrigin {
+    let rtl = dir == Direction::Rtl;
+    match wm {
+        // 行内方向水平：RTL 自右向左；块流自上而下。
+        WritingMode::HorizontalTb => ScrollOrigin {
+            x_end: rtl,
+            y_end: false,
+        },
+        // 块流自右向左；行内方向竖直，RTL 自下而上。
+        WritingMode::VerticalRl => ScrollOrigin {
+            x_end: true,
+            y_end: rtl,
+        },
+        // 块流自左向右；行内方向竖直，RTL 自下而上。
+        WritingMode::VerticalLr => ScrollOrigin {
+            x_end: false,
+            y_end: rtl,
+        },
+    }
+}
+
+/// 由滚动视口、可滚动溢出边界 `[左, 上, 右, 下]` 与原点得出每轴的取值区间。
+fn range_for(client: Rect, extent: [f64; 4], origin: ScrollOrigin, axes: [bool; 2]) -> ScrollRange {
+    let axis = |on: bool, end: bool, lo: f64, hi: f64, c0: f64, c1: f64| -> [f64; 2] {
+        if !on {
+            [0.0, 0.0]
+        } else if end {
+            [(lo - c0).min(0.0), 0.0]
+        } else {
+            [0.0, (hi - c1).max(0.0)]
+        }
+    };
+    [
+        axis(
+            axes[0],
+            origin.x_end,
+            extent[0],
+            extent[2],
+            client.x,
+            client.x + client.width,
+        ),
+        axis(
+            axes[1],
+            origin.y_end,
+            extent[1],
+            extent[3],
+            client.y,
+            client.y + client.height,
+        ),
+    ]
+}
+
+/// 把请求的滚动位置夹进区间（非有限值按 0）。
+fn clamp_into(requested: [f64; 2], range: ScrollRange) -> [f64; 2] {
+    let c = |v: f64, r: [f64; 2]| {
+        if v.is_finite() {
+            v.max(r[0]).min(r[1])
+        } else {
+            0.0
+        }
+    };
+    [c(requested[0], range[0]), c(requested[1], range[1])]
 }
 
 /// 某一轴是否可滚动（`hidden` 也能被脚本滚动；`visible` / `clip` 不能）。
@@ -63,26 +158,128 @@ fn establishes_containing_block(s: &ComputedStyle) -> bool {
     s.position != Position::Static || !s.transforms.is_empty()
 }
 
+/// 一次布局里滚动相关的结果（键为节点，含生成内容；导出时只保留源 DOM 节点）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScrollOutcome {
+    /// 各滚动容器实际采用的偏移（夹取后，含 0）。只列出排版快照里带了偏移的容器。
+    pub offsets: BTreeMap<NodeId, [f64; 2]>,
+    /// 各滚动容器的滚动位置取值区间（所有生成盒子的滚动容器）。
+    pub ranges: BTreeMap<NodeId, ScrollRange>,
+    /// 视口实际采用的滚动位置。
+    pub viewport_offset: [f64; 2],
+    /// 视口的滚动位置取值区间。
+    pub viewport_range: ScrollRange,
+}
+
+/// 在可滚动溢出计算里，一个起点节点：(节点, 容器内是否已有包含块, 是否为流内直接子盒)。
+type ExtentSeed = (NodeId, bool, bool);
+
 impl LayoutContext<'_> {
-    /// 按文档先序（外层容器先）应用所有滚动偏移，返回各容器实际采用的偏移（夹取后，含 0）。
-    /// 外层先平移时内层容器与其内容一起移动，内层再相对自身平移，嵌套滚动自然叠加。
-    pub(super) fn apply_scroll_offsets(&mut self, root: NodeId) -> BTreeMap<NodeId, [f64; 2]> {
-        let mut applied = BTreeMap::new();
-        for (id, requested) in self.collect_scrollers(root) {
-            let Some(offset) = self.clamp_scroll_offset(id, requested) else {
+    /// 先视口、再按文档先序（外层容器先）应用所有滚动偏移。外层先平移时内层容器与其内容一起
+    /// 移动，内层再相对自身平移，嵌套滚动自然叠加；范围按相对位置计算，不受外层平移影响。
+    /// `root_wm` 是排版采用的视口书写模式（`layout_scene` 已按 `<body>` 传播算好）。
+    pub(super) fn apply_scroll_offsets(
+        &mut self,
+        root: NodeId,
+        root_wm: WritingMode,
+        viewport: [f64; 2],
+    ) -> ScrollOutcome {
+        let mut out = ScrollOutcome::default();
+        self.apply_viewport_scroll(root, root_wm, viewport, &mut out);
+        for id in self.collect_scroll_containers(root) {
+            let Some(range) = self.scroll_range(id) else {
                 continue;
             };
+            out.ranges.insert(id, range);
+            let Some(requested) = self.dom.attr(id, SCROLL_OFFSET_ATTR).and_then(parse_offset)
+            else {
+                continue;
+            };
+            let offset = clamp_into(requested, range);
             if offset != [0.0, 0.0] {
                 let positioned = establishes_containing_block(self.style(id));
-                self.scroll_children(id, -offset[0], -offset[1], positioned);
+                let seeds = self.child_seeds(id, positioned);
+                self.shift_nodes(seeds, -offset[0], -offset[1]);
             }
-            applied.insert(id, offset);
+            out.offsets.insert(id, offset);
         }
-        applied
+        out
     }
 
-    /// 带保留属性的元素（先序；跳过 `display: none` 子树）。
-    fn collect_scrollers(&self, root: NodeId) -> Vec<(NodeId, [f64; 2])> {
+    /// 视口滚动：范围是根元素及其非 `fixed` 后代的并集超出视口的部分。
+    fn apply_viewport_scroll(
+        &mut self,
+        root: NodeId,
+        root_wm: WritingMode,
+        viewport: [f64; 2],
+        out: &mut ScrollOutcome,
+    ) {
+        if !matches!(self.dom.node(root).kind, NodeKind::Element { .. })
+            || self.styles.get(&root).is_none()
+        {
+            return;
+        }
+        let direction = self
+            .body_of(root)
+            .and_then(|b| self.styles.get(&b))
+            .unwrap_or_else(|| self.style(root))
+            .direction;
+        let origin = scroll_origin(root_wm, direction);
+        let client = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: viewport[0].max(0.0),
+            height: viewport[1].max(0.0),
+        };
+        let mut extent = [
+            client.x,
+            client.y,
+            client.x + client.width,
+            client.y + client.height,
+        ];
+        if let Some(content) = self.content_extent(vec![(root, true, true)], origin) {
+            extent = union(extent, content);
+        }
+        let range = range_for(client, extent, origin, [true, true]);
+        out.viewport_range = range;
+        let Some(requested) = self
+            .dom
+            .attr(root, VIEWPORT_SCROLL_ATTR)
+            .and_then(parse_offset)
+        else {
+            return;
+        };
+        let offset = clamp_into(requested, range);
+        if offset != [0.0, 0.0] {
+            self.shift_nodes(vec![(root, true)], -offset[0], -offset[1]);
+        }
+        out.viewport_offset = offset;
+    }
+
+    /// 根元素的 `<body>` 子元素。
+    fn body_of(&self, root: NodeId) -> Option<NodeId> {
+        self.dom
+            .node(root)
+            .children
+            .iter()
+            .copied()
+            .find(|&c| self.dom.tag_name(c) == Some("body"))
+    }
+
+    /// `overflow` 传播给视口的元素（CSS Overflow 3 §3.3）：根元素总是；根元素 `overflow` 为
+    /// `visible` 时还有 `<body>`。它们自身不是滚动容器。
+    fn propagates_to_viewport(&self, id: NodeId, root: NodeId) -> bool {
+        if id == root {
+            return true;
+        }
+        let root_visible = self.styles.get(&root).is_some_and(|s| {
+            s.overflow_x == Overflow::Visible && s.overflow_y == Overflow::Visible
+        });
+        root_visible && self.body_of(root) == Some(id)
+    }
+
+    /// 文档先序的滚动容器（跳过 `display: none` 子树；不含把 overflow 传给视口的元素）。
+    fn collect_scroll_containers(&self, root: NodeId) -> Vec<NodeId> {
         let dom = self.dom;
         let styles = self.styles;
         let mut out = Vec::new();
@@ -91,31 +288,33 @@ impl LayoutContext<'_> {
             if !matches!(dom.node(id).kind, NodeKind::Element { .. }) {
                 continue;
             }
-            if styles.get(&id).map_or(true, |s| s.display == Display::None) {
+            let Some(s) = styles.get(&id) else {
+                continue;
+            };
+            if s.display == Display::None {
                 continue;
             }
-            if let Some(offset) = dom.attr(id, SCROLL_OFFSET_ATTR).and_then(parse_offset) {
-                out.push((id, offset));
+            if (axis_scrollable(s.overflow_x) || axis_scrollable(s.overflow_y))
+                && !self.propagates_to_viewport(id, root)
+            {
+                out.push(id);
             }
             stack.extend(dom.node(id).children.iter().rev().copied());
         }
         out
     }
 
-    /// 夹取到可滚动范围；不是滚动容器、没有盒子或不是横排 LTR 时为 `None`。
-    fn clamp_scroll_offset(&self, id: NodeId, requested: [f64; 2]) -> Option<[f64; 2]> {
+    /// 滚动容器的取值区间；不是滚动容器或没有盒子时为 `None`。
+    fn scroll_range(&self, id: NodeId) -> Option<ScrollRange> {
         let style = self.style(id);
-        if matches!(style.display, Display::None | Display::Contents)
-            || style.direction != Direction::Ltr
-            || style.writing_mode != WritingMode::HorizontalTb
-        {
+        if matches!(style.display, Display::None | Display::Contents) {
             return None;
         }
-        let (sx, sy) = (
+        let axes = [
             axis_scrollable(style.overflow_x),
             axis_scrollable(style.overflow_y),
-        );
-        if !sx && !sy {
+        ];
+        if !axes[0] && !axes[1] {
             return None;
         }
         let rect = *self.box_rects.get(&id)?;
@@ -126,39 +325,57 @@ impl LayoutContext<'_> {
             width: (rect.width - bl - br).max(0.0),
             height: (rect.height - bt - bb).max(0.0),
         };
-        let (right, bottom) = self.scrollable_extent(id, client);
-        let max_x = (right - (client.x + client.width)).max(0.0);
-        let max_y = (bottom - (client.y + client.height)).max(0.0);
-        let clamp = |v: f64, max: f64, on: bool| if on { v.max(0.0).min(max) } else { 0.0 };
-        Some([
-            clamp(requested[0], max_x, sx),
-            clamp(requested[1], max_y, sy),
-        ])
-    }
-
-    /// 可滚动溢出的右、下边（未滚动时的坐标；至少是 padding box）。
-    fn scrollable_extent(&self, id: NodeId, client: Rect) -> (f64, f64) {
-        let dom = self.dom;
-        let styles = self.styles;
-        let style = &styles[&id];
-        let mut content_r = f64::NEG_INFINITY;
-        let mut content_b = f64::NEG_INFINITY;
+        let origin = scroll_origin(style.writing_mode, style.direction);
+        let mut extent = [
+            client.x,
+            client.y,
+            client.x + client.width,
+            client.y + client.height,
+        ];
         let positioned = establishes_containing_block(style);
-        // (节点, 容器内是否已有包含块, 是否为流内直接子盒)
-        let mut stack: Vec<(NodeId, bool, bool)> = dom
+        let seeds: Vec<ExtentSeed> = self
+            .dom
             .node(id)
             .children
             .iter()
-            .rev()
             .map(|&c| (c, positioned, true))
             .collect();
+        if let Some(mut content) = self.content_extent(seeds, origin) {
+            // 末端（与原点相对的一侧）补上容器自身的内边距。
+            if origin.x_end {
+                content[0] -= style.padding[3];
+            } else {
+                content[2] += style.padding[1];
+            }
+            if origin.y_end {
+                content[1] -= style.padding[0];
+            } else {
+                content[3] += style.padding[2];
+            }
+            extent = union(extent, content);
+        }
+        Some(range_for(client, extent, origin, axes))
+    }
+
+    /// 被滚动内容（未平移时的坐标）的边界 `[左, 上, 右, 下]`；没有内容时为 `None`。
+    /// 流内直接子盒带上末端外边距；嵌套的裁剪容器只贡献自身边框盒。
+    fn content_extent(&self, seeds: Vec<ExtentSeed>, origin: ScrollOrigin) -> Option<[f64; 4]> {
+        let dom = self.dom;
+        let styles = self.styles;
+        let mut acc: Option<[f64; 4]> = None;
+        let mut add = |r: [f64; 4]| {
+            acc = Some(match acc {
+                Some(a) => union(a, r),
+                None => r,
+            });
+        };
+        let mut stack: Vec<ExtentSeed> = seeds.into_iter().rev().collect();
         while let Some((n, positioned, direct)) = stack.pop() {
             match &dom.node(n).kind {
                 NodeKind::Text(_) => {
                     if let Some(tc) = self.text_clusters.get(&n) {
                         for r in tc.rects.iter().flatten() {
-                            content_r = content_r.max(r.x + r.width);
-                            content_b = content_b.max(r.y + r.height);
+                            add([r.x, r.y, r.x + r.width, r.y + r.height]);
                         }
                     }
                 }
@@ -171,13 +388,21 @@ impl LayoutContext<'_> {
                     }
                     if s.display != Display::Contents {
                         if let Some(r) = self.box_rects.get(&n) {
-                            let (mr, mb) = if direct && !s.position.out_of_flow() {
-                                (s.margin[1].max(0.0), s.margin[2].max(0.0))
-                            } else {
-                                (0.0, 0.0)
-                            };
-                            content_r = content_r.max(r.x + r.width + mr);
-                            content_b = content_b.max(r.y + r.height + mb);
+                            let mut b = [r.x, r.y, r.x + r.width, r.y + r.height];
+                            if direct && !s.position.out_of_flow() {
+                                // [上, 右, 下, 左]：只在末端加外边距（负外边距不收缩溢出）。
+                                if origin.x_end {
+                                    b[0] -= s.margin[3].max(0.0);
+                                } else {
+                                    b[2] += s.margin[1].max(0.0);
+                                }
+                                if origin.y_end {
+                                    b[1] -= s.margin[0].max(0.0);
+                                } else {
+                                    b[3] += s.margin[2].max(0.0);
+                                }
+                            }
+                            add(b);
                         }
                         // 嵌套的裁剪容器只贡献自身边框盒。
                         if s.overflow_x.clips() || s.overflow_y.clips() {
@@ -191,28 +416,25 @@ impl LayoutContext<'_> {
                 _ => {}
             }
         }
-        let mut right = client.x + client.width;
-        let mut bottom = client.y + client.height;
-        if content_r.is_finite() {
-            right = right.max(content_r + style.padding[1]);
-        }
-        if content_b.is_finite() {
-            bottom = bottom.max(content_b + style.padding[2]);
-        }
-        (right, bottom)
+        acc
     }
 
-    /// 把随容器滚动的后代平移 `(dx, dy)`（只动后代，容器自身的盒、背景与边框不动）。
-    fn scroll_children(&mut self, id: NodeId, dx: f64, dy: f64, positioned: bool) {
-        let dom = self.dom;
-        let styles = self.styles;
-        let mut stack: Vec<(NodeId, bool)> = dom
+    /// 容器子节点作为平移起点。
+    fn child_seeds(&self, id: NodeId, positioned: bool) -> Vec<(NodeId, bool)> {
+        self.dom
             .node(id)
             .children
             .iter()
-            .rev()
             .map(|&c| (c, positioned))
-            .collect();
+            .collect()
+    }
+
+    /// 把起点节点及其随之滚动的后代平移 `(dx, dy)`。元素滚动容器以子节点为起点（容器自身的
+    /// 盒、背景与边框不动）；视口以根元素为起点（根元素的盒一起移动）。
+    fn shift_nodes(&mut self, seeds: Vec<(NodeId, bool)>, dx: f64, dy: f64) {
+        let dom = self.dom;
+        let styles = self.styles;
+        let mut stack: Vec<(NodeId, bool)> = seeds.into_iter().rev().collect();
         while let Some((n, positioned)) = stack.pop() {
             match &dom.node(n).kind {
                 NodeKind::Text(_) => {
@@ -259,6 +481,16 @@ impl LayoutContext<'_> {
     }
 }
 
+/// 两个边界 `[左, 上, 右, 下]` 的并集。
+fn union(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,8 +499,62 @@ mod tests {
     fn offsets_parse_strictly() {
         assert_eq!(parse_offset("0 40"), Some([0.0, 40.0]));
         assert_eq!(parse_offset("12.5 3"), Some([12.5, 3.0]));
+        assert_eq!(parse_offset("-30 0"), Some([-30.0, 0.0]));
         assert_eq!(parse_offset("1"), None);
         assert_eq!(parse_offset("1 2 3"), None);
         assert_eq!(parse_offset("NaN 2"), None);
+    }
+
+    #[test]
+    fn origins_follow_writing_mode() {
+        use Direction::{Ltr, Rtl};
+        use WritingMode::{HorizontalTb, VerticalLr, VerticalRl};
+        let o = |x_end, y_end| ScrollOrigin { x_end, y_end };
+        assert_eq!(scroll_origin(HorizontalTb, Ltr), o(false, false));
+        assert_eq!(scroll_origin(HorizontalTb, Rtl), o(true, false));
+        assert_eq!(scroll_origin(VerticalRl, Ltr), o(true, false));
+        assert_eq!(scroll_origin(VerticalRl, Rtl), o(true, true));
+        assert_eq!(scroll_origin(VerticalLr, Ltr), o(false, false));
+        assert_eq!(scroll_origin(VerticalLr, Rtl), o(false, true));
+    }
+
+    #[test]
+    fn ranges_extend_away_from_the_origin() {
+        let client = Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        // 内容向左溢出 40、向下溢出 30。
+        let extent = [-30.0, 10.0, 110.0, 90.0];
+        let ltr = ScrollOrigin {
+            x_end: false,
+            y_end: false,
+        };
+        let rtl = ScrollOrigin {
+            x_end: true,
+            y_end: false,
+        };
+        assert_eq!(
+            range_for(client, extent, ltr, [true, true]),
+            [[0.0, 0.0], [0.0, 30.0]]
+        );
+        assert_eq!(
+            range_for(client, extent, rtl, [true, true]),
+            [[-40.0, 0.0], [0.0, 30.0]]
+        );
+        assert_eq!(
+            range_for(client, extent, rtl, [false, true]),
+            [[0.0, 0.0], [0.0, 30.0]]
+        );
+        assert_eq!(
+            clamp_into([5.0, 99.0], [[-40.0, 0.0], [0.0, 30.0]]),
+            [0.0, 30.0]
+        );
+        assert_eq!(
+            clamp_into([-55.0, -1.0], [[-40.0, 0.0], [0.0, 30.0]]),
+            [-40.0, 0.0]
+        );
     }
 }

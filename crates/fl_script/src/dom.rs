@@ -1186,8 +1186,9 @@ impl ScriptDom {
     }
 
     /// 序列化完整文档 HTML（带 `<!DOCTYPE html>`），即交给排版引擎的排版快照：连入文档、
-    /// 滚动偏移非零的元素带保留属性 [`crate::node_state::SCROLL_OFFSET_ATTR`]（脚本可见的
-    /// `innerHTML` / `outerHTML` 不带）。
+    /// 滚动偏移非零的元素带保留属性 [`crate::node_state::SCROLL_OFFSET_ATTR`]，视口滚动位置
+    /// 非零时根元素带 [`crate::node_state::VIEWPORT_SCROLL_ATTR`]（脚本可见的 `innerHTML` /
+    /// `outerHTML` 不带）。
     pub fn serialize_document(&self) -> String {
         let mut out = String::from("<!DOCTYPE html>");
         for &c in &self.nodes[self.document].children {
@@ -1258,12 +1259,24 @@ impl ScriptDom {
                         out.push('"');
                     }
                     if snapshot {
-                        if let Some(offset) = self.scroll_offset_attr(id) {
-                            out.push(' ');
-                            out.push_str(crate::node_state::SCROLL_OFFSET_ATTR);
-                            out.push_str("=\"");
-                            out.push_str(&offset);
-                            out.push('"');
+                        let reserved = [
+                            (
+                                crate::node_state::SCROLL_OFFSET_ATTR,
+                                self.scroll_offset_attr(id),
+                            ),
+                            (
+                                crate::node_state::VIEWPORT_SCROLL_ATTR,
+                                self.viewport_scroll_attr(id),
+                            ),
+                        ];
+                        for (name, value) in reserved {
+                            if let Some(value) = value {
+                                out.push(' ');
+                                out.push_str(name);
+                                out.push_str("=\"");
+                                out.push_str(&value);
+                                out.push('"');
+                            }
                         }
                     }
                     out.push('>');
