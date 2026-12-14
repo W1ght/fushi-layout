@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="thai/marks">
+<title>Thai break-all inside mark clusters follows shaped glyph clusters</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-thai); }
+.ba { word-break: break-all; }
+.zero { width: 0; }
+.w1 { width: 1.2em; }
+.w2 { width: 2.4em; }
+</style>
+</head>
+<body>
+<!-- break-all 下每个 SA 标量前都是断行机会；窄行溢出时只在行首所在字形簇的最后一个字符之后找断点 -->
+<p class="ba zero">น้ำใสกิ้งก่าปู่ย่าที่นี่ศักดิ์สิทธิ์</p>
+<p class="ba w1">น้ำใสกิ้งก่าปู่ย่าที่นี่ศักดิ์สิทธิ์</p>
+<p class="ba w2">ฟื้นฟูซึ่งกันกั๊บแก๊บป้ำเป๋อ</p>
+</body>
+</html>

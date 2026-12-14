@@ -1,10 +1,25 @@
 use fl_engine::style::{LineBreak, WordBreak};
-use fl_engine::text::line_break_opportunities_for_lang;
+use fl_engine::text::{apply_overflow_cluster_floor, line_break_opportunities_for_lang};
 
 /// 返回包括行尾在内的可断片段，保留原文用于检查 UTF-8 偏移。
 fn fragments(text: &str, word: WordBreak) -> Vec<&str> {
     let mut start = 0;
     line_break_opportunities_for_lang(text, LineBreak::Auto, word, None)
+        .into_iter()
+        .map(|end| {
+            let part = &text[start..end];
+            start = end;
+            part
+        })
+        .collect()
+}
+
+/// 同 [`fragments`]，但按每一行都溢出（`width: 0`）时 Blink 实际取用的断点切分。
+fn zero_width_fragments(text: &str, word: WordBreak) -> Vec<&str> {
+    let mut breaks = line_break_opportunities_for_lang(text, LineBreak::Auto, word, None);
+    apply_overflow_cluster_floor(text, &mut breaks);
+    let mut start = 0;
+    breaks
         .into_iter()
         .map(|end| {
             let part = &text[start..end];
@@ -29,6 +44,10 @@ fn dictionary_uses_lookahead_and_preserves_surrounding_text() {
 fn break_all_protects_conjuncts_and_handles_sa_clusters() {
     assert_eq!(
         fragments("น้ำใจดี", WordBreak::BreakAll),
+        ["น", "้", "ำ", "ใ", "จ", "ด", "ี"]
+    );
+    assert_eq!(
+        zero_width_fragments("น้ำใจดี", WordBreak::BreakAll),
         ["น้", "ำ", "ใ", "จ", "ด", "ี"]
     );
     assert_eq!(fragments("नमस्ते", WordBreak::BreakAll), ["न", "म", "स्ते"]);
@@ -150,13 +169,16 @@ fn khmer_dictionary_resynchronizes_at_independent_letters() {
 
 #[test]
 fn consecutive_complex_marks_across_graphemes_allow_only_a_final_split() {
-    assert_eq!(fragments("တေ", WordBreak::BreakAll), ["တ", "ေ"]);
-    assert_eq!(fragments("တော", WordBreak::BreakAll), ["တေ", "ာ"]);
-    assert_eq!(fragments("တော်", WordBreak::BreakAll), ["တော", "်"]);
+    let wb = WordBreak::BreakAll;
+    assert_eq!(zero_width_fragments("တေ", wb), ["တ", "ေ"]);
+    assert_eq!(zero_width_fragments("တော", wb), ["တေ", "ာ"]);
+    assert_eq!(zero_width_fragments("တော်", wb), ["တော", "်"]);
     assert_eq!(
-        fragments("ကျွန်တော်", WordBreak::BreakAll),
+        zero_width_fragments("ကျွန်တော်", wb),
         ["ကျ", "ွ", "န", "်", "တော", "်"]
     );
+    // 整段断行机会里每个 SA 标量前都可断，取舍交给字形簇。
+    assert_eq!(fragments("တော", wb), ["တ", "ေ", "ာ"]);
 }
 
 #[test]

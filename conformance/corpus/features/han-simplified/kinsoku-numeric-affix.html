@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-simplified/kinsoku">
+<title>Ideographic comma before a numeric prefix follows the Unicode 15.1 LB25 expression</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+.zero { width: 0; }
+.narrow { width: 6em; border-left: 2px solid #999; padding-left: 4px; }
+.loose { line-break: loose; }
+</style>
+</head>
+<body>
+<!-- 、（CL）后的 + / $（PR）：前面不是数字时可断，NU、+ 中的 、 前是数字主体则不断 -->
+<p class="zero">甲、+乙 丙、$丁 第3、+4 共12、$5 注）+正 （7）+正</p>
+<p class="zero loose">甲、+乙 第3、+4 注）＋正</p>
+<p class="narrow">今天的读数是甲、+乙、$丁，再看第3、+4项与（7）+正。</p>
+</body>
+</html>
