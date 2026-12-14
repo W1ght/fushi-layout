@@ -34,6 +34,8 @@ pub(crate) mod fx_style;
 #[path = "gradient.rs"]
 pub(crate) mod gradient;
 pub use flex_style::AlignContent;
+#[path = "font_size.rs"]
+mod font_size;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
 #[path = "list_ordinal.rs"]
@@ -518,7 +520,11 @@ pub struct ComputedStyle {
     /// CSS Writing Modes 4 `unicode-bidi`（不继承）。
     pub unicode_bidi: crate::writing_modes::UnicodeBidi,
     pub font_family: Vec<String>,
+    /// `font-family` 恰为单个 `monospace` 通用族（决定关键字字号的中号，见 [`font_size`]）。
+    pub(crate) font_monospace: bool,
     pub font_size: f64,
+    /// 计算字号的来历：是否来自绝对尺寸关键字、是否与祖先字号无关。
+    pub(crate) font_size_origin: font_size::SizeOrigin,
     pub font_weight: u16,
     /// 合成斜体在字形局部坐标系中的切变系数。单独继承，避免把合成开关当作样式。
     pub(crate) font_skew: f64,
@@ -682,6 +688,8 @@ impl ComputedStyle {
             font_variant: crate::font_features::FontVariantStyle::NORMAL,
             font_match: Default::default(),
             font_size_adjust: None,
+            font_monospace: false,
+            font_size_origin: font_size::SizeOrigin::INITIAL,
             weight_axis: None,
             legacy_break_word: false,
             line_height: base_line_height,
@@ -821,7 +829,9 @@ impl ComputedStyle {
             text_orientation: parent.text_orientation,
             unicode_bidi: crate::writing_modes::UnicodeBidi::Normal,
             font_family: parent.font_family.clone(),
+            font_monospace: parent.font_monospace,
             font_size: parent.font_size,
+            font_size_origin: parent.font_size_origin,
             font_weight: parent.font_weight,
             font_skew: parent.font_skew,
             synthesize_style: parent.synthesize_style,
@@ -1370,9 +1380,12 @@ impl StyleEngine {
 
         // HTML 旧式 font 呈现提示优先级低于作者样式。字号按 UA 中号计算，
         // 与根元素或祖先的 CSS 字号无关。伪元素只通过继承获得宿主的最终值。
+        // 字号提示是关键字（size=3 即 medium），按层叠后的族查表，见下方字号求值。
+        let mut declared_keyword = false;
         if pseudo.is_none() && dom.tag_name(id) == Some("font") {
-            if let Some(px) = dom.attr(id, "size").and_then(legacy_font_size) {
-                style.font_size = px;
+            if let Some(keyword) = dom.attr(id, "size").and_then(legacy_font_size) {
+                style.font_size_origin = font_size::SizeOrigin::keyword(keyword);
+                declared_keyword = true;
             }
             if let Some(color) = dom.attr(id, "color").and_then(parse_color) {
                 style.color = color;
@@ -1555,12 +1568,30 @@ impl StyleEngine {
                         resolved
                     };
                     let t = resolved.trim();
-                    if t.eq_ignore_ascii_case("inherit") {
+                    if t.eq_ignore_ascii_case("inherit") || t.eq_ignore_ascii_case("unset") {
                         style.font_size = parent_fs;
+                        style.font_size_origin = parent_style.font_size_origin;
+                        declared_keyword = false;
+                    } else if let Some(keyword) = font_size::Keyword::parse(t).or_else(|| {
+                        t.eq_ignore_ascii_case("initial")
+                            .then_some(font_size::Keyword::MEDIUM)
+                    }) {
+                        style.font_size_origin = font_size::SizeOrigin::keyword(keyword);
+                        declared_keyword = true;
                     } else if let Some(px) = parse_font_size(t, parent_fs, early_ctx) {
                         // Blink 在计算字号时保存为 float。先收敛到同一精度，避免
                         // 25px × 1.15em 的双精度尾差把后续边距向下截到 28.734375px。
                         style.font_size = f64::from(px as f32);
+                        // ch / ex 已换算成 px，「是否跟随父字号」按换算前的写法判断。
+                        let source = resolve_vars(raw_v, &style.custom_props);
+                        let relative = font_size::is_font_relative_length(&source)
+                            || source.trim().ends_with('%')
+                            || ["larger", "smaller"]
+                                .iter()
+                                .any(|k| source.trim().eq_ignore_ascii_case(k));
+                        style.font_size_origin =
+                            font_size::SizeOrigin::derived(parent_style.font_size_origin, relative);
+                        declared_keyword = false;
                     }
                 }
                 "font-family"
@@ -1597,6 +1628,15 @@ impl StyleEngine {
                 _ => {}
             }
         }
+
+        style.font_size = f64::from(font_size::resolve(
+            style.font_size as f32,
+            style.font_size_origin,
+            declared_keyword,
+            style.font_monospace,
+            parent_style.font_monospace,
+            self.quirks,
+        ));
 
         let cur_root_fs = if is_root {
             style.font_size
@@ -1941,6 +1981,8 @@ small { font-size: smaller; }
 sup { font-size: smaller; vertical-align: super; }
 sub { font-size: smaller; vertical-align: sub; }
 pre { white-space: pre; }
+/* Chromium html.css：这些元素取 monospace 通用族，字号随之按 13/16 重缩放（见 font_size.rs）。 */
+pre, xmp, plaintext, listing, tt, code, kbd, samp { font-family: monospace; }
 a:any-link, u { text-decoration: underline; }
 s, del { text-decoration: line-through; }
 ruby, table { text-indent: 0; }
@@ -2280,15 +2322,18 @@ fn apply_writing_and_font_declaration(
         "font-family" => {
             if val.eq_ignore_ascii_case("inherit") {
                 style.font_family = parent.font_family.clone();
+                style.font_monospace = parent.font_monospace;
                 return true;
             }
-            let stack: Vec<String> = split_top_level(val, b',')
-                .into_iter()
+            let tokens = split_top_level(val, b',');
+            let stack: Vec<String> = tokens
+                .iter()
                 .map(|s| unquote(s).to_owned())
                 .filter(|s| !s.is_empty())
                 .collect();
             if !stack.is_empty() {
                 style.font_family = stack;
+                style.font_monospace = font_size::is_monospace(&tokens);
             }
         }
         "font-style" => {
@@ -3697,7 +3742,7 @@ fn has_metric_unit(value: &str) -> bool {
     })
 }
 
-fn legacy_font_size(raw: &str) -> Option<f64> {
+fn legacy_font_size(raw: &str) -> Option<font_size::Keyword> {
     let value = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
     let mut chars = digits.bytes().take_while(u8::is_ascii_digit).peekable();
@@ -3709,17 +3754,12 @@ fn legacy_font_size(raw: &str) -> Option<f64> {
         _ => size,
     }
     .clamp(1, 7);
-    Some([10., 13., 16., 18., 24., 32., 48.][index as usize - 1])
+    Some(font_size::Keyword::from_legacy(index as u8))
 }
 
 fn parse_font_size(raw: &str, parent_fs: f64, ctx: LengthContext) -> Option<f64> {
+    // 绝对尺寸关键字由调用方按族查表（见 [`font_size`]），这里只处理相对父字号与长度。
     let val = raw.trim();
-    // 绝对尺寸关键字 `medium` 即默认字号（Blink `FontSizeFunctions::FontSizeForKeyword`，
-    // 默认设置 16px）。quirks.css 的 `table { font-size: medium }` 依赖它。
-    // 注意：Blink 对通用族恰为 monospace 的字体取 13px，本引擎尚未区分。
-    if val.eq_ignore_ascii_case("medium") {
-        return Some(16.0);
-    }
     if val.eq_ignore_ascii_case("smaller") {
         return Some(parent_fs / 1.2);
     }
