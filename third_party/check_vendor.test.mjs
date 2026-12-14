@@ -14,8 +14,26 @@ test('Rust：按参数个数区分标准库超越函数与自定义无参方法'
     'let s = "x.cos()";',
     'let f = t.mul_add(a, b);',
     'use core::arch::x86_64::*;',
+    'let g = backend.mul_add(a, b, c);', // 自定义类型的三参数方法
+    'let h = t.mul_add(',
+    '    f(a, b),',
+    '    c,',
+    ');',
+    'let i = f64::mul_add(a, b, c);',
   ].join('\n'), 'rust');
-  assert.deepEqual(hits.map((h) => h.line), [1, 2, 5, 8, 9]);
+  assert.deepEqual(hits.map((h) => h.line), [1, 2, 5, 8, 9, 11, 15]);
+});
+
+test('Rust：#[cfg(test)] 标注的测试代码不查', () => {
+  const hits = bannedCalls([
+    'fn f(x: f64) -> f64 { x }',
+    '#[cfg(test)]',
+    'mod tests {',
+    '    fn t() { assert!((f(5.0) - 5f64.ln()).abs() < 1e-8); }',
+    '}',
+    'fn g(x: f64) -> f64 { x.exp() }',
+  ].join('\n'), 'rust');
+  assert.deepEqual(hits.map((h) => h.line), [6]);
 });
 
 test('C：#if 0 块与注释里的调用不算，fl_det_* 与成员名不算', () => {

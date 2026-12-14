@@ -4,6 +4,7 @@ members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crate
 # 内置的第三方 crate 只经下方 [patch] 使用，不作为工作区成员（不跑本仓的 fmt / clippy / lints）。
 exclude = [
     "third_party/kurbo",
+    "third_party/pxfm",
     "third_party/resvg",
     "third_party/rquickjs-sys",
     "third_party/svgtypes",
@@ -49,6 +50,7 @@ all = { level = "warn", priority = -1 }
 #   tiny-skia 只保留标量实现（跨平台确定性，见 docs/conformance.md「跨平台确定性」）。
 [patch.crates-io]
 kurbo = { path = "third_party/kurbo" }
+pxfm = { path = "third_party/pxfm" }
 resvg = { path = "third_party/resvg" }
 rquickjs-sys = { path = "third_party/rquickjs-sys" }
 svgtypes = { path = "third_party/svgtypes" }

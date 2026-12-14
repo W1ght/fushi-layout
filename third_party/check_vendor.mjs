@@ -26,11 +26,11 @@ const manifest = JSON.parse(readFileSync(join(here, 'vendor.json'), 'utf8'));
 const UNARY = ['sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sin_cos', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh',
   'atanh', 'exp', 'exp2', 'exp_m1', 'ln', 'ln_1p', 'log2', 'log10', 'cbrt', 'gamma', 'ln_gamma'];
 /** 带参数的：`x.powf(y)`。`Vec2::atan2()` 这类无参自定义方法按参数个数区分开。 */
-const BINARY = ['atan2', 'log', 'powf', 'powi', 'hypot', 'mul_add'];
+const BINARY = ['atan2', 'log', 'powf', 'powi', 'hypot'];
 const RUST_BANNED = [
   { re: new RegExp(String.raw`\.(?:${UNARY.join('|')})\(\s*\)`), why: '标准库超越函数走平台 libm，改用 det_math（libm crate）' },
-  { re: new RegExp(String.raw`\.(?:${BINARY.join('|')})\(\s*[^)\s]`), why: '标准库超越函数 / powi / mul_add 走平台 libm，改用 det_math（libm crate）' },
-  { re: new RegExp(String.raw`\b(?:f32|f64)::(?:${[...UNARY, ...BINARY].join('|')})\b`), why: '标准库超越函数走平台 libm' },
+  { re: new RegExp(String.raw`\.(?:${BINARY.join('|')})\(\s*[^)\s]`), why: '标准库超越函数 / powi 走平台 libm，改用 det_math（libm crate）' },
+  { re: new RegExp(String.raw`\b(?:f32|f64)::(?:${[...UNARY, ...BINARY, 'mul_add'].join('|')})\b`), why: '标准库超越函数 / mul_add 走平台 libm' },
   { re: /\b(?:core|std)::arch\b|\btarget_feature\b|is_[a-z0-9_]+_feature_detected!/, why: '架构相关 SIMD 路径，各架构结果可能不同' },
 ];
 /** C 源码：libm 的超越函数（含 f / l 后缀）。QuickJS 的 Math 走 P10 的 fl_det_*。 */
@@ -109,11 +109,83 @@ export function stripIfZero(text) {
  * @returns {{ line: number, text: string, why: string }[]}
  */
 export function bannedCalls(text, lang) {
-  const code = lang === 'c' ? stripCode(stripIfZero(text), 'c') : stripCode(text, 'rust');
+  const code = lang === 'c' ? stripCode(stripIfZero(text), 'c') : stripCfgTest(stripCode(text, 'rust'));
   const rules = lang === 'c' ? C_BANNED : RUST_BANNED;
   const src = text.split('\n');
-  return code.split('\n').flatMap((line, i) => rules.filter((r) => r.re.test(line))
+  const hits = code.split('\n').flatMap((line, i) => rules.filter((r) => r.re.test(line))
     .map((r) => ({ line: i + 1, text: src[i].trim(), why: r.why })));
+  if (lang === 'rust') {
+    for (const line of floatMulAddLines(code)) {
+      hits.push({ line, text: src[line - 1].trim(), why: 'f32 / f64 的 mul_add 在无 FMA 指令的目标上调平台 fma，改用 libm::fma' });
+    }
+    hits.sort((a, b) => a.line - b.line);
+  }
+  return hits;
+}
+
+/**
+ * 找出 `x.mul_add(a, b)`（两个参数，即 f32 / f64 的标准库方法）所在行；
+ * 自定义类型的三参数 `backend.mul_add(a, b, c)` 不算。调用可以跨行。
+ * @param {string} code 已去掉注释与字符串的 Rust 源码
+ * @returns {number[]}
+ */
+function floatMulAddLines(code) {
+  const lines = [];
+  for (const m of code.matchAll(/\.mul_add\(/g)) {
+    const start = m.index + m[0].length;
+    let depth = 1;
+    let i = start;
+    for (; i < code.length && depth > 0; i++) {
+      if ('([{'.includes(code[i])) depth++;
+      else if (')]}'.includes(code[i])) depth--;
+    }
+    // 允许尾随逗号：`x.mul_add(a, b,)`
+    const args = code.slice(start, i - 1).trim().replace(/,$/, '');
+    const n = args === '' ? 0 : countTopCommas(args) + 1;
+    if (n === 2) lines.push(code.slice(0, m.index).split('\n').length);
+  }
+  return lines;
+}
+
+/** @param {string} s @returns {number} 顶层逗号个数 */
+function countTopCommas(s) {
+  let depth = 0;
+  let n = 0;
+  for (const c of s) {
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c)) depth--;
+    else if (c === ',' && depth === 0) n++;
+  }
+  return n;
+}
+
+/**
+ * 把 `#[cfg(test)]` 标注的条目（测试模块、测试函数）换成空白、保留换行：
+ * 测试代码不编译进产物，其中拿标准库函数作对照不算禁用调用。
+ * @param {string} code 已去掉注释与字符串的 Rust 源码
+ */
+export function stripCfgTest(code) {
+  let out = '';
+  let i = 0;
+  const re = /#\[cfg\(test\)\]/g;
+  for (let m = re.exec(code); m; m = re.exec(code)) {
+    if (m.index < i) continue;
+    out += code.slice(i, m.index);
+    let j = m.index + m[0].length;
+    let depth = 0;
+    for (; j < code.length; j++) {
+      const c = code[j];
+      if ('([{'.includes(c)) depth++;
+      else if (')]}'.includes(c)) {
+        depth--;
+        if (depth === 0 && c === '}') { j++; break; }
+      } else if (c === ';' && depth === 0) { j++; break; }
+    }
+    out += code.slice(m.index, j).replace(/[^\n]/g, ' ');
+    i = j;
+    re.lastIndex = j;
+  }
+  return out + code.slice(i);
 }
 
 // ---- 原包 ----

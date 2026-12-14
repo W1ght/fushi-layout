@@ -55,7 +55,11 @@ update-bindings = ["bindgen"]
 name = "rquickjs_sys"
 path = "src/lib.rs"
 
-# fushi-layout patch (PATCHES.md P10): pure-Rust math for deterministic Math.* / `**`.
+# fushi-layout patch (PATCHES.md P10): correctly rounded pure-Rust math (vendored pxfm) so that
+# Math.* / `**` match V8 bit for bit on every platform; libm only for exact sqrt / fabs.
+[dependencies.pxfm]
+version = "0.1.30"
+
 [dependencies.libm]
 version = "0.2.16"
 

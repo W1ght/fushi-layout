@@ -13780,8 +13780,9 @@ static int js_is_array(JSContext *ctx, JSValueConst val)
 }
 
 /* fushi-layout patch (PATCHES.md P10): transcendental functions come from Rust
-   (rquickjs-sys src/det_math.rs, pure-Rust `libm` crate) instead of the platform
-   C library, whose last-bit results differ between glibc, the MSVC CRT and Apple libm. */
+   (rquickjs-sys src/det_math.rs: correctly rounded pxfm functions and V8's fdlibm
+   ports) instead of the platform C library, whose last-bit results differ between
+   glibc, the MSVC CRT, Apple libm and bionic. */
 extern double fl_det_acos(double);
 extern double fl_det_asin(double);
 extern double fl_det_atan(double);
@@ -13803,7 +13804,6 @@ extern double fl_det_log2(double);
 extern double fl_det_log10(double);
 extern double fl_det_cbrt(double);
 extern double fl_det_pow(double, double);
-extern double fl_det_hypot(double, double);
 
 static double js_math_pow(double a, double b)
 {
@@ -45340,28 +45340,90 @@ static double js_math_round(double a)
     return u.d;
 }
 
+/* fushi-layout patch (PATCHES.md P10): same algorithm as V8's MathHypot builtin
+   (src/builtins/math.tq): divide by the largest magnitude, then sum the squares
+   (Kahan-compensated), instead of chaining C hypot(). Only IEEE 754 basic operations
+   and sqrt, so the result is the same on every platform and matches Chrome. */
 static JSValue js_math_hypot(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
-    double r, a;
-    int i;
+    double a, b, c, max, pa, pb, pc, comp, sum, n, summand, prelim;
+    double small[3], *vals;
+    int i, nan_arg;
 
-    r = 0;
-    if (argc > 0) {
-        if (JS_ToFloat64(ctx, &r, argv[0]))
+    if (argc == 0)
+        return js_float64(0);
+    if (argc <= 3) {
+        /* FastMathHypot: the arguments are converted in order, then combined */
+        for (i = 0; i < argc; i++) {
+            if (JS_ToFloat64(ctx, &small[i], argv[i]))
+                return JS_EXCEPTION;
+            small[i] = fabs(small[i]);
+        }
+        a = small[0];
+        if (argc == 1)
+            return js_float64(a);
+        b = small[1];
+        if (argc == 2) {
+            if (a == INFINITY || b == INFINITY)
+                return js_float64(INFINITY);
+            if (isnan(a) || isnan(b))
+                return js_float64(NAN);
+            max = a > b ? a : b;
+            if (max == 0)
+                return js_float64(0);
+            return js_float64(sqrt((a / max) * (a / max) + (b / max) * (b / max)) * max);
+        }
+        c = small[2];
+        if (a == INFINITY || b == INFINITY || c == INFINITY)
+            return js_float64(INFINITY);
+        if (isnan(a) || isnan(b) || isnan(c))
+            return js_float64(NAN);
+        max = a > b ? a : b;
+        max = max > c ? max : c;
+        if (max == 0)
+            return js_float64(0);
+        pa = (a / max) * (a / max);
+        pb = (b / max) * (b / max);
+        comp = (pa + pb) - pa - pb;
+        pc = (c / max) * (c / max) - comp;
+        return js_float64(sqrt(pa + pb + pc) * max);
+    }
+    /* slow path: more than three arguments */
+    vals = js_malloc(ctx, sizeof(double) * argc);
+    if (!vals)
+        return JS_EXCEPTION;
+    nan_arg = 0;
+    max = 0;
+    for (i = 0; i < argc; i++) {
+        if (JS_ToFloat64(ctx, &a, argv[i])) {
+            js_free(ctx, vals);
             return JS_EXCEPTION;
-        if (argc == 1) {
-            r = fabs(r);
+        }
+        if (isnan(a)) {
+            nan_arg = 1;
+            vals[i] = 0;
         } else {
-            /* use the built-in function to minimize precision loss */
-            for (i = 1; i < argc; i++) {
-                if (JS_ToFloat64(ctx, &a, argv[i]))
-                    return JS_EXCEPTION;
-                r = fl_det_hypot(r, a); /* fushi-layout patch (PATCHES.md P10) */
-            }
+            vals[i] = fabs(a);
+            if (vals[i] > max)
+                max = vals[i];
         }
     }
-    return js_float64(r);
+    if (max == INFINITY || nan_arg || max == 0) {
+        js_free(ctx, vals);
+        return js_float64(max == INFINITY ? INFINITY : nan_arg ? NAN : 0);
+    }
+    sum = 0;
+    comp = 0;
+    for (i = 0; i < argc; i++) {
+        n = vals[i] / max;
+        summand = n * n - comp;
+        prelim = sum + summand;
+        comp = (prelim - sum) - summand;
+        sum = prelim;
+    }
+    js_free(ctx, vals);
+    return js_float64(sqrt(sum) * max);
 }
 
 static double js_math_f16round(double a)

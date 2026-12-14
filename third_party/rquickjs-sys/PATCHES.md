@@ -16,7 +16,7 @@
 
 | 文件 | 补丁 |
 |---|---|
-| `Cargo.toml` | P10（`libm` 依赖） |
+| `Cargo.toml` | P10（`pxfm`、`libm` 依赖） |
 | `LICENSE` | 新增（rquickjs 仓库的 MIT 许可证） |
 | `build.rs` | P0、P9 |
 | `quickjs/cutils.c`、`quickjs/cutils.h` | P7、P8 |
@@ -288,17 +288,27 @@
 - clang-cl：`/clang:` 透传选项自 clang 9 起可用。本机 clang-cl 22.1.6 验证：`/O2 /arch:AVX2 /fp:precise` 生成 FMA；加强制包含头或 `/clang:-ffp-contract=off` 任一项后都不再生成（后者会报 `-Woverriding-option` 警告，无害）。
 - GCC / Clang：`-ffp-contract=off` 在 GCC ≥ 4.6、Clang ≥ 3.x 可用；`-msse2 -mfpmath=sse` 两者都支持。本机 clang 22 验证 `--target=i686-unknown-linux-gnu -m32 -march=i686` 不定义 `__SSE2_MATH__`（即用 x87），加 `-msse2 -mfpmath=sse` 后定义；NDK r28 的 `i686-linux-android` 默认就有 SSE2。`CC_ENABLE_DEBUG_OUTPUT=1` 核对的实际命令行：`i686-pc-windows-msvc` 为 `cl.exe … /fp:precise /FI…\fl_fp_contract_off.h /arch:SSE2 …`，NDK `aarch64-linux-android` 为 `clang --target=aarch64-linux-android21 … -ffp-contract=off …`，NDK `i686-linux-android` 为 `… -m32 … -ffp-contract=off -msse2 -mfpmath=sse …`。
 
-## P10 `quickjs/quickjs.c`、`src/det_math.rs`、`src/lib.rs`、`Cargo.toml`：超越函数不走平台 C 库
+## P10 `quickjs/quickjs.c`、`src/det_math.rs`、`src/lib.rs`、`Cargo.toml`：超越函数不走平台 C 库，与参考端 V8 按位相同
 
-**问题**：`Math.sin` / `Math.pow` / `**` 等直接调用平台 C 库（glibc / MSVC CRT / Apple libm），各家的末位结果不同（例如 jQuery 的 `swing` 缓动用 `Math.cos`），同一词典脚本在不同平台上写出的内联样式会差一个 ulp，进而改变排版。
+**问题**：`Math.sin` / `Math.pow` / `**` 等直接调用平台 C 库（glibc / MSVC CRT / Apple libm / bionic），各家的末位结果不同（例如 jQuery 的 `swing` 缓动用 `Math.cos`），同一词典脚本在不同平台上写出的内联样式会差一个 ulp，进而改变排版。只做到「各平台一致」还不够：参考答案由 Chrome 生成，脚本算出的数值也要与 Chrome 的 V8 相同，否则 L1 与参考答案不一致（`conformance/corpus/dict/mdx/script-math-sizes.html` 曾因 musl 系 `libm` crate 的 `atan2` / `pow` 与 V8 差一个 ulp 而 L1 失败）。
+
+**参考端的实现**（CI 锁定的 Chrome 158.0.8127.88，V8 `b601a2347f005e8bfadd32f285df97ffba5cf1bd`，`src/base/ieee754.cc`、`src/numbers/ieee754.cc`、`src/builtins/math.tq`）：
+
+- `acos` `asin` `atan` `atan2` `cos` `exp` `expm1` `log` `log1p` `log2` `log10` `cbrt` `sin` `tan` `pow` 调 LLVM libc，结果正确舍入；
+- `acosh` `asinh` `atanh` `cosh` `sinh` 是 V8 自带的 fdlibm 移植，内部调用上面那些正确舍入的 `log` / `log1p` / `exp` / `expm1`；
+- `tanh` 在这一版调 `std::tanh`（参考端 Linux 上即 glibc），V8 随后（`71a27db3fb`）改为 LLVM libc 的正确舍入实现；
+- `Math.pow` / `**` 先按 ECMAScript 处理 NaN 指数与 `(±1) ** ±Infinity`，再把 `x ** 2` 算成 `x * x`、`x ** 0.5` 算成 `sqrt(x + 0)`（`-Infinity` 得 `Infinity`），其余调 LLVM libc；
+- `Math.hypot` 是 Torque 内建：三个及以下参数除以最大值后平方求和（三个参数时带一次补偿），更多参数用 Kahan 求和，最后 `sqrt(sum) * max`。
 
 **修改**：
 
-- `quickjs.c`：在 `js_math_pow()` 前声明 `fl_det_*` 外部函数；`js_math_acos` … `js_math_cbrt` 共 19 个单参数包装、`js_math_atan2()`、`js_math_pow()`（`Math.pow` 与 `**` 运算符共用）和 `js_math_hypot()` 里的 `hypot` 改调对应的 `fl_det_*`。`sqrt`、`floor`、`ceil`、`trunc`、`fabs`、`fround`、`round` 由 IEEE 754 规定为精确结果，保持不变。
-- `src/det_math.rs`（`src/lib.rs` 里 `mod det_math;`）：用 `#[no_mangle] extern "C"` 导出这 22 个函数，实现直接转发纯 Rust 的 `libm` crate（musl libm 移植，只在 `sqrt` / `fma` / `rint` 这类精确运算上用硬件指令）。
-- `Cargo.toml`：增加依赖 `libm = "0.2.16"`（`no_std`，与本 crate 一致）。`Cargo.toml.orig` 是发布包原样，不改。
+- `quickjs.c`：在 `js_math_pow()` 前声明 `fl_det_*` 外部函数；`js_math_acos` … `js_math_cbrt` 共 19 个单参数包装、`js_math_atan2()`、`js_math_pow()`（`Math.pow` 与 `**` 运算符共用）改调对应的 `fl_det_*`；`js_math_hypot()` 改为上面 V8 `MathHypot` 的算法（只用四则运算与 `sqrt`，参数按顺序转换，多于三个参数时临时分配数组）。`sqrt`、`floor`、`ceil`、`trunc`、`fabs`、`fround`、`round` 由 IEEE 754 规定为精确结果，保持不变。
+- `src/det_math.rs`（`src/lib.rs` 里 `mod det_math;`）：用 `#[no_mangle] extern "C"` 导出 21 个函数。V8 走 LLVM libc 的 15 个与 `tanh` 转发内置的 `pxfm` crate（`third_party/pxfm`，CORE-MATH 一系的正确舍入实现，架构分支已折叠为同一条路径、FMA 用 `libm::fma`，见该目录 PATCHES.md）；`acosh` `asinh` `atanh` `cosh` `sinh` 逐行移植 V8 的 fdlibm 代码；`fl_det_pow` 带上 V8 的 JS 层捷径，以及 C 语义的 `pow(x, ±0) = 1`（pxfm 对 NaN 底数返回 NaN）。
+- `Cargo.toml`：增加依赖 `pxfm = "0.1.30"`（由仓库根 `[patch.crates-io]` 指向内置副本）与 `libm = "0.2.16"`（只用 `sqrt` / `fabs` 这类精确运算）。`Cargo.toml.orig` 是发布包原样，不改。
 
-**取舍**：musl 的算法与 glibc 在极少数输入上末位不同，Linux 上 `Math.*` 的结果因此可能比补丁前差一个 ulp；换来的是所有平台逐字节一致。回归测试 `fl_script` 的 `math_functions_use_deterministic_libm` 逐个函数核对与 `libm` crate 的结果按位相同。
+**与参考端仍可能不同的地方**：`tanh` 取正确舍入结果，与新版 V8 一致；参考端这一版的 glibc `tanh` 不保证正确舍入，个别输入可能差一个 ulp。升级 Chrome 到包含 `71a27db3fb` 的版本后两者一致。
+
+回归测试 `fl_script` 的 `math_functions_use_deterministic_libm` 用 mpmath 高精度离线算出的期望位模式逐个核对（正确舍入函数取最近偶数舍入的真值，fdlibm 移植的五个函数按 V8 的算法逐步计算），并覆盖 ECMAScript 与 C 语义不同的边界。
 
 ## P11 `quickjs/quickjs.c`：`JSON.parse` 的数字不走 C 库 `strtod`
 

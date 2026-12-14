@@ -1,12 +1,16 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 5019dfd0f832d094fd6404ec2f5035a84b4c480f..ede9ea981ff48bcf4b43ff4de526ca3fdc3ed5aa 100644
+index 5019dfd0f832d094fd6404ec2f5035a84b4c480f..23a3450a62fa0e9632479da25d075269c702da34 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -55,6 +55,10 @@ update-bindings = ["bindgen"]
+@@ -55,6 +55,14 @@ update-bindings = ["bindgen"]
  name = "rquickjs_sys"
  path = "src/lib.rs"
  
-+# fushi-layout patch (PATCHES.md P10): pure-Rust math for deterministic Math.* / `**`.
++# fushi-layout patch (PATCHES.md P10): correctly rounded pure-Rust math (vendored pxfm) so that
++# Math.* / `**` match V8 bit for bit on every platform; libm only for exact sqrt / fabs.
++[dependencies.pxfm]
++version = "0.1.30"
++
 +[dependencies.libm]
 +version = "0.2.16"
 +
@@ -356,7 +360,7 @@ index 898e9a7a30a68726cf5ecc35d2461e29bd600dc7..2452f1160bc362c4dc5c0506a2dc7866
  
  /* JS identifier test */
 diff --git a/quickjs/quickjs.c b/quickjs/quickjs.c
-index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb6224bbe6 100644
+index 62f43814749f299f768905711020be971178c6e9..ab2fb3d4c1e2329d49eafb09b22de37bcb544faf 100644
 --- a/quickjs/quickjs.c
 +++ b/quickjs/quickjs.c
 @@ -49,6 +49,18 @@
@@ -943,8 +947,9 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
  }
  
 +/* fushi-layout patch (PATCHES.md P10): transcendental functions come from Rust
-+   (rquickjs-sys src/det_math.rs, pure-Rust `libm` crate) instead of the platform
-+   C library, whose last-bit results differ between glibc, the MSVC CRT and Apple libm. */
++   (rquickjs-sys src/det_math.rs: correctly rounded pxfm functions and V8's fdlibm
++   ports) instead of the platform C library, whose last-bit results differ between
++   glibc, the MSVC CRT, Apple libm and bionic. */
 +extern double fl_det_acos(double);
 +extern double fl_det_asin(double);
 +extern double fl_det_atan(double);
@@ -966,7 +971,6 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
 +extern double fl_det_log10(double);
 +extern double fl_det_cbrt(double);
 +extern double fl_det_pow(double, double);
-+extern double fl_det_hypot(double, double);
 +
  static double js_math_pow(double a, double b)
  {
@@ -1291,16 +1295,112 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
          if (i < n - 1 && i + 1 < argc) {
              if (string_buffer_concat_value(b, argv[i + 1]))
                  goto exception;
-@@ -44940,7 +45357,7 @@ static JSValue js_math_hypot(JSContext *ctx, JSValueConst this_val,
-             for (i = 1; i < argc; i++) {
-                 if (JS_ToFloat64(ctx, &a, argv[i]))
-                     return JS_EXCEPTION;
+@@ -44923,28 +45340,90 @@ static double js_math_round(double a)
+     return u.d;
+ }
+ 
++/* fushi-layout patch (PATCHES.md P10): same algorithm as V8's MathHypot builtin
++   (src/builtins/math.tq): divide by the largest magnitude, then sum the squares
++   (Kahan-compensated), instead of chaining C hypot(). Only IEEE 754 basic operations
++   and sqrt, so the result is the same on every platform and matches Chrome. */
+ static JSValue js_math_hypot(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+ {
+-    double r, a;
+-    int i;
++    double a, b, c, max, pa, pb, pc, comp, sum, n, summand, prelim;
++    double small[3], *vals;
++    int i, nan_arg;
+ 
+-    r = 0;
+-    if (argc > 0) {
+-        if (JS_ToFloat64(ctx, &r, argv[0]))
++    if (argc == 0)
++        return js_float64(0);
++    if (argc <= 3) {
++        /* FastMathHypot: the arguments are converted in order, then combined */
++        for (i = 0; i < argc; i++) {
++            if (JS_ToFloat64(ctx, &small[i], argv[i]))
++                return JS_EXCEPTION;
++            small[i] = fabs(small[i]);
++        }
++        a = small[0];
++        if (argc == 1)
++            return js_float64(a);
++        b = small[1];
++        if (argc == 2) {
++            if (a == INFINITY || b == INFINITY)
++                return js_float64(INFINITY);
++            if (isnan(a) || isnan(b))
++                return js_float64(NAN);
++            max = a > b ? a : b;
++            if (max == 0)
++                return js_float64(0);
++            return js_float64(sqrt((a / max) * (a / max) + (b / max) * (b / max)) * max);
++        }
++        c = small[2];
++        if (a == INFINITY || b == INFINITY || c == INFINITY)
++            return js_float64(INFINITY);
++        if (isnan(a) || isnan(b) || isnan(c))
++            return js_float64(NAN);
++        max = a > b ? a : b;
++        max = max > c ? max : c;
++        if (max == 0)
++            return js_float64(0);
++        pa = (a / max) * (a / max);
++        pb = (b / max) * (b / max);
++        comp = (pa + pb) - pa - pb;
++        pc = (c / max) * (c / max) - comp;
++        return js_float64(sqrt(pa + pb + pc) * max);
++    }
++    /* slow path: more than three arguments */
++    vals = js_malloc(ctx, sizeof(double) * argc);
++    if (!vals)
++        return JS_EXCEPTION;
++    nan_arg = 0;
++    max = 0;
++    for (i = 0; i < argc; i++) {
++        if (JS_ToFloat64(ctx, &a, argv[i])) {
++            js_free(ctx, vals);
+             return JS_EXCEPTION;
+-        if (argc == 1) {
+-            r = fabs(r);
++        }
++        if (isnan(a)) {
++            nan_arg = 1;
++            vals[i] = 0;
+         } else {
+-            /* use the built-in function to minimize precision loss */
+-            for (i = 1; i < argc; i++) {
+-                if (JS_ToFloat64(ctx, &a, argv[i]))
+-                    return JS_EXCEPTION;
 -                r = hypot(r, a);
-+                r = fl_det_hypot(r, a); /* fushi-layout patch (PATCHES.md P10) */
-             }
+-            }
++            vals[i] = fabs(a);
++            if (vals[i] > max)
++                max = vals[i];
          }
      }
-@@ -45274,27 +45691,27 @@ static double js_math_fabs(double d) { return fabs(d); }
+-    return js_float64(r);
++    if (max == INFINITY || nan_arg || max == 0) {
++        js_free(ctx, vals);
++        return js_float64(max == INFINITY ? INFINITY : nan_arg ? NAN : 0);
++    }
++    sum = 0;
++    comp = 0;
++    for (i = 0; i < argc; i++) {
++        n = vals[i] / max;
++        summand = n * n - comp;
++        prelim = sum + summand;
++        comp = (prelim - sum) - summand;
++        sum = prelim;
++    }
++    js_free(ctx, vals);
++    return js_float64(sqrt(sum) * max);
+ }
+ 
+ static double js_math_f16round(double a)
+@@ -45274,27 +45753,27 @@ static double js_math_fabs(double d) { return fabs(d); }
  static double js_math_floor(double d) { return floor(d); }
  static double js_math_ceil(double d) { return ceil(d); }
  static double js_math_sqrt(double d) { return sqrt(d); }
@@ -1348,7 +1448,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
  
  static const JSCFunctionListEntry js_math_funcs[] = {
      JS_CFUNC_MAGIC_DEF("min", 2, js_math_min_max, 0 ),
-@@ -45482,8 +45899,15 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+@@ -45482,8 +45961,15 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
          return JS_EXCEPTION;
      re_bytecode_buf = lre_compile(&re_bytecode_len, error_msg,
                                    sizeof(error_msg), str, len, re_flags, ctx);
@@ -1364,7 +1464,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
          JS_ThrowSyntaxError(ctx, "%s", error_msg);
          return JS_EXCEPTION;
      }
-@@ -45703,40 +46127,50 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
+@@ -45703,40 +46189,50 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
      /* Escape '/' and newline sequences as needed */
      bra = 0;
      for (i = 0, n = p->len; i < n;) {
@@ -1419,12 +1519,12 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
 +                }
 +                break;
 +            case '\n':
-                 c = '\\';
--                c2 = '/';
++                c = '\\';
 +                c2 = 'n';
 +                break;
 +            case '\r':
-+                c = '\\';
+                 c = '\\';
+-                c2 = '/';
 +                c2 = 'r';
 +                break;
 +            case '/':
@@ -1445,7 +1545,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
      }
      return string_buffer_end(b);
  }
-@@ -45856,6 +46290,22 @@ int lre_check_timeout(void *opaque)
+@@ -45856,6 +46352,22 @@ int lre_check_timeout(void *opaque)
              rt->interrupt_handler(rt, rt->interrupt_opaque));
  }
  
@@ -1468,7 +1568,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
  void *lre_realloc(void *opaque, void *ptr, size_t size)
  {
      JSContext *ctx = opaque;
-@@ -45875,36 +46325,46 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
+@@ -45875,36 +46387,46 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
          return JS_ThrowTypeError(ctx, "not a string");
      p = JS_VALUE_GET_STRING(argv[0]);
      string_buffer_init2(ctx, b, 0, p->is_wide_char);
@@ -1543,7 +1643,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
          }
      }
      return string_buffer_end(b);
-@@ -46180,6 +46640,12 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+@@ -46180,6 +46702,12 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
          }
          start = (capture[0] - str_buf) >> shift;
          end = (capture[1] - str_buf) >> shift;
@@ -1556,7 +1656,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
          last_index = end;
          if (next_src_pos < start) {
              if (string_buffer_concat(b, str, next_src_pos, start))
-@@ -47270,6 +47736,7 @@ typedef struct JSONStringifyContext {
+@@ -47270,6 +47798,7 @@ typedef struct JSONStringifyContext {
      JSValue gap;
      JSValue empty;
      StringBuffer *b;
@@ -1564,7 +1664,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
  } JSONStringifyContext;
  
  static JSValue JS_ToQuotedStringFree(JSContext *ctx, JSValue val) {
-@@ -47354,6 +47821,13 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -47354,6 +47883,13 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
          JS_ThrowStackOverflow(ctx);
          goto exception;
      }
@@ -1578,7 +1678,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
  
      if (JS_IsObject(val)) {
          p = JS_VALUE_GET_OBJ(val);
-@@ -47535,6 +48009,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
+@@ -47535,6 +48071,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
      jsc->property_list = JS_UNDEFINED;
      jsc->gap = JS_UNDEFINED;
      jsc->b = &b_s;
@@ -1586,7 +1686,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
      jsc->empty = js_empty_string(ctx->rt);
      ret = JS_UNDEFINED;
      wrapper = JS_UNDEFINED;
-@@ -52001,56 +52476,64 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
+@@ -52001,56 +52538,64 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
  
      p = JS_VALUE_GET_STRING(str);
      for (k = 0; k < p->len;) {
@@ -1695,7 +1795,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
      }
      JS_FreeValue(ctx, str);
      return string_buffer_end(b);
-@@ -52112,43 +52595,51 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
+@@ -52112,43 +52657,51 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
      p = JS_VALUE_GET_STRING(str);
      string_buffer_init(ctx, b, p->len);
      for (k = 0; k < p->len;) {
@@ -1778,7 +1878,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
              }
          }
      }
-@@ -52175,16 +52666,28 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
+@@ -52175,16 +52728,28 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
  
      p = JS_VALUE_GET_STRING(str);
      string_buffer_init(ctx, b, p->len);
@@ -1813,7 +1913,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
  }
  
  static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
-@@ -52201,22 +52704,33 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
+@@ -52201,22 +52766,33 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
  
      string_buffer_init(ctx, b, 0);
      p = JS_VALUE_GET_STRING(str);
@@ -1861,7 +1961,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
      }
      JS_FreeValue(ctx, str);
      return string_buffer_end(b);
-@@ -54748,7 +55262,12 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
+@@ -54748,7 +55324,12 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
              goto fail;
          }
      }
@@ -1874,7 +1974,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
          val = JS_GetPropertyUint32(ctx, src_obj, i);
          if (JS_IsException(val))
              goto fail;
-@@ -55945,6 +56464,95 @@ struct TA_sort_context {
+@@ -55945,6 +56526,95 @@ struct TA_sort_context {
      int elt_size;
  };
  
@@ -1970,7 +2070,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
  static int js_TA_cmp_generic(const void *a, const void *b, void *opaque) {
      struct TA_sort_context *psc = opaque;
      JSContext *ctx = psc->ctx;
-@@ -56131,8 +56739,18 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
+@@ -56131,8 +56801,18 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
              js_free(ctx, array_tmp);
          done:
              js_free(ctx, array_idx);
@@ -1990,7 +2090,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
              if (tsc.exception)
                  return JS_EXCEPTION;
          }
-@@ -56321,6 +56939,10 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
+@@ -56321,6 +57001,10 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
          goto fail;
  
      for(i = 0; i < len; i++) {
@@ -2001,7 +2101,7 @@ index 62f43814749f299f768905711020be971178c6e9..fea398ffa3f2e769b52837538e35a3eb
          val = JS_GetPropertyUint32(ctx, arr, i);
          if (JS_IsException(val))
              goto fail;
-@@ -56375,10 +56997,16 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
+@@ -56375,10 +57059,16 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
          goto fail;
      if (p->class_id == classid) {
          /* same type: copy the content */
@@ -8706,16 +8806,32 @@ index 0000000000000000000000000000000000000000..334b71060e2f1bff29b6616a5f31c536
 +pub type _bindgen_ty_2 = ::core::ffi::c_uint;
 diff --git b/src/det_math.rs b/src/det_math.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..505548359f06f3fd10d9e2a866cd189a94aff987
+index 0000000000000000000000000000000000000000..1a14ea92444ffadc747df247d0a9e60c467a9f34
 --- /dev/null
 +++ b/src/det_math.rs
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,238 @@
 +//! fushi-layout patch (PATCHES.md P10): deterministic transcendental functions for QuickJS.
 +//!
-+//! `quickjs.c` calls these instead of the platform C library (glibc / MSVC CRT / Apple libm),
-+//! whose last-bit results differ between platforms. They are backed by the pure-Rust `libm`
-+//! crate, so `Math.*` and the `**` operator give bit-identical results on every target.
++//! `quickjs.c` calls these instead of the platform C library (glibc / MSVC CRT / Apple libm /
++//! bionic), whose last-bit results differ between platforms. Each function follows what the
++//! reference engine (V8 in the pinned Chrome, see PATCHES.md P10) computes for the same
++//! `Math.*` call, so dictionary scripts write the same numbers into styles as Chrome does:
++//!
++//! - V8 calls LLVM libc for `acos` `asin` `atan` `atan2` `cos` `exp` `expm1` `log` `log1p`
++//!   `log2` `log10` `cbrt` `sin` `tan` `pow`; LLVM libc rounds these correctly, so any
++//!   correctly rounded implementation gives the same bits. They come from the vendored
++//!   `pxfm` crate (CORE-MATH style algorithms), whose CPU-feature dispatch is folded to the
++//!   single FMA path with a software-exact `libm::fma` (third_party/pxfm/PATCHES.md), so the
++//!   result does not depend on the CPU either.
++//! - `tanh` is correctly rounded as well (V8 switched it to LLVM libc; see PATCHES.md P10).
++//! - V8 keeps its own fdlibm ports for `acosh` `asinh` `atanh` `cosh` `sinh`; they are
++//!   ported below line by line and call the correctly rounded `log` / `log1p` / `exp` /
++//!   `expm1` exactly where V8 does.
++//! - `pow` also applies V8's JS-level shortcuts (`x ** 2 == x * x`, `x ** 0.5 == sqrt(x + 0)`).
++//!
++//! Only IEEE 754 basic operations and `sqrt` are used, so the bits are the same on every target.
 +
++/// Correctly rounded functions (V8: LLVM libc).
 +macro_rules! unary {
 +    ($($name:ident => $f:path),* $(,)?) => {
 +        $(
@@ -8727,43 +8843,210 @@ index 0000000000000000000000000000000000000000..505548359f06f3fd10d9e2a866cd189a
 +    };
 +}
 +
-+macro_rules! binary {
-+    ($($name:ident => $f:path),* $(,)?) => {
-+        $(
-+            #[no_mangle]
-+            pub extern "C" fn $name(x: f64, y: f64) -> f64 {
-+                $f(x, y)
-+            }
-+        )*
-+    };
-+}
-+
 +unary! {
-+    fl_det_acos => libm::acos,
-+    fl_det_asin => libm::asin,
-+    fl_det_atan => libm::atan,
-+    fl_det_cos => libm::cos,
-+    fl_det_exp => libm::exp,
-+    fl_det_log => libm::log,
-+    fl_det_sin => libm::sin,
-+    fl_det_tan => libm::tan,
-+    fl_det_cosh => libm::cosh,
-+    fl_det_sinh => libm::sinh,
-+    fl_det_tanh => libm::tanh,
-+    fl_det_acosh => libm::acosh,
-+    fl_det_asinh => libm::asinh,
-+    fl_det_atanh => libm::atanh,
-+    fl_det_expm1 => libm::expm1,
-+    fl_det_log1p => libm::log1p,
-+    fl_det_log2 => libm::log2,
-+    fl_det_log10 => libm::log10,
-+    fl_det_cbrt => libm::cbrt,
++    fl_det_acos => pxfm::f_acos,
++    fl_det_asin => pxfm::f_asin,
++    fl_det_atan => pxfm::f_atan,
++    fl_det_cos => pxfm::f_cos,
++    fl_det_exp => pxfm::f_exp,
++    fl_det_log => pxfm::f_log,
++    fl_det_sin => pxfm::f_sin,
++    fl_det_tan => pxfm::f_tan,
++    fl_det_tanh => pxfm::f_tanh,
++    fl_det_expm1 => pxfm::f_expm1,
++    fl_det_log1p => pxfm::f_log1p,
++    fl_det_log2 => pxfm::f_log2,
++    fl_det_log10 => pxfm::f_log10,
++    fl_det_cbrt => pxfm::f_cbrt,
 +}
 +
-+binary! {
-+    fl_det_atan2 => libm::atan2,
-+    fl_det_pow => libm::pow,
-+    fl_det_hypot => libm::hypot,
++#[no_mangle]
++pub extern "C" fn fl_det_atan2(y: f64, x: f64) -> f64 {
++    pxfm::f_atan2(y, x)
++}
++
++/// V8 `math::pow` (src/numbers/ieee754.cc). `(±1) ** ±Infinity` is handled in `js_math_pow()`.
++#[no_mangle]
++pub extern "C" fn fl_det_pow(x: f64, y: f64) -> f64 {
++    if y.is_nan() {
++        return f64::NAN;
++    }
++    // C / LLVM libc: pow(x, ±0) = 1 for every x, NaN included (pxfm returns NaN for NaN).
++    if y == 0.0 {
++        return 1.0;
++    }
++    if y == 2.0 {
++        return x * x;
++    }
++    if y == 0.5 {
++        if x.is_infinite() {
++            return f64::INFINITY;
++        }
++        // `+ 0.0` turns -0 into +0, as in V8.
++        return libm::sqrt(x + 0.0);
++    }
++    pxfm::f_pow(x, y)
++}
++
++const LN2: f64 = 6.93147180559945286227e-01; // 0x3FE62E42, 0xFEFA39EF
++
++fn high_word(x: f64) -> i32 {
++    (x.to_bits() >> 32) as i32
++}
++
++/// V8 `base::ieee754::acosh` (fdlibm e_acosh.c).
++#[no_mangle]
++pub extern "C" fn fl_det_acosh(x: f64) -> f64 {
++    let hx = high_word(x);
++    let lx = x.to_bits() as u32;
++    if hx < 0x3FF0_0000 {
++        // x < 1
++        f64::NAN
++    } else if hx >= 0x41B0_0000 {
++        // x > 2**28
++        if hx >= 0x7FF0_0000 {
++            x + x
++        } else {
++            pxfm::f_log(x) + LN2
++        }
++    } else if ((hx - 0x3FF0_0000) as u32 | lx) == 0 {
++        0.0
++    } else if hx > 0x4000_0000 {
++        // 2**28 > x > 2
++        let t = x * x;
++        pxfm::f_log(2.0 * x - 1.0 / (x + libm::sqrt(t - 1.0)))
++    } else {
++        // 1 < x < 2
++        let t = x - 1.0;
++        pxfm::f_log1p(t + libm::sqrt(2.0 * t + t * t))
++    }
++}
++
++/// V8 `base::ieee754::asinh` (fdlibm s_asinh.c).
++#[no_mangle]
++pub extern "C" fn fl_det_asinh(x: f64) -> f64 {
++    const HUGE: f64 = 1.0e300;
++    let hx = high_word(x);
++    let ix = hx & 0x7FFF_FFFF;
++    if ix >= 0x7FF0_0000 {
++        return x + x; // inf or NaN
++    }
++    if ix < 0x3E30_0000 && HUGE + x > 1.0 {
++        return x; // |x| < 2**-28
++    }
++    let w = if ix > 0x41B0_0000 {
++        // |x| > 2**28
++        pxfm::f_log(libm::fabs(x)) + LN2
++    } else if ix > 0x4000_0000 {
++        // 2**28 > |x| > 2
++        let t = libm::fabs(x);
++        pxfm::f_log(2.0 * t + 1.0 / (libm::sqrt(x * x + 1.0) + t))
++    } else {
++        // 2 > |x| > 2**-28
++        let t = x * x;
++        pxfm::f_log1p(libm::fabs(x) + t / (1.0 + libm::sqrt(1.0 + t)))
++    };
++    if hx > 0 { w } else { -w }
++}
++
++/// V8 `base::ieee754::atanh` (fdlibm e_atanh.c).
++#[no_mangle]
++pub extern "C" fn fl_det_atanh(x: f64) -> f64 {
++    const HUGE: f64 = 1e300;
++    let hx = high_word(x);
++    let lx = x.to_bits() as u32;
++    let ix = hx & 0x7FFF_FFFF;
++    if (ix as u32 | ((lx | lx.wrapping_neg()) >> 31)) > 0x3FF0_0000 {
++        // |x| > 1 (or NaN)
++        return if x.is_nan() { x } else { f64::NAN };
++    }
++    if ix == 0x3FF0_0000 {
++        return if x > 0.0 { f64::INFINITY } else { f64::NEG_INFINITY };
++    }
++    if ix < 0x3E30_0000 && (HUGE + x) > 0.0 {
++        return x; // x < 2**-28
++    }
++    let ax = f64::from_bits((x.to_bits() & 0x0000_0000_FFFF_FFFF) | ((ix as u64) << 32));
++    let t = if ix < 0x3FE0_0000 {
++        // x < 0.5
++        let t = ax + ax;
++        0.5 * pxfm::f_log1p(t + t * ax / (1.0 - ax))
++    } else {
++        0.5 * pxfm::f_log1p((ax + ax) / (1.0 - ax))
++    };
++    if hx >= 0 { t } else { -t }
++}
++
++/// V8 `base::ieee754::cosh` (fdlibm e_cosh.c, V8 variant).
++#[no_mangle]
++pub extern "C" fn fl_det_cosh(x: f64) -> f64 {
++    const KCOSH_OVERFLOW: f64 = 710.4758600739439;
++    let ix = high_word(x) & 0x7FFF_FFFF;
++    let ax = libm::fabs(x);
++    // |x| in [0, 0.5*log2]: 1 + expm1(|x|)^2 / (2*exp(|x|))
++    if ix < 0x3FD6_2E43 {
++        let t = pxfm::f_expm1(ax);
++        let w = 1.0 + t;
++        // |x| < 2^-55: cosh(x) = 1
++        if ix < 0x3C80_0000 {
++            return w;
++        }
++        return 1.0 + (t * t) / (w + w);
++    }
++    // |x| in [0.5*log2, 22]: (exp(|x|) + 1/exp(|x|)) / 2
++    if ix < 0x4036_0000 {
++        let t = pxfm::f_exp(ax);
++        return 0.5 * t + 0.5 / t;
++    }
++    // |x| in [22, log(maxdouble)]: exp(|x|) / 2
++    if ix < 0x4086_2E42 {
++        return 0.5 * pxfm::f_exp(ax);
++    }
++    // |x| in [log(maxdouble), overflow threshold]
++    if ax <= KCOSH_OVERFLOW {
++        let w = pxfm::f_exp(0.5 * ax);
++        let t = 0.5 * w;
++        return t * w;
++    }
++    // inf or NaN
++    if ix >= 0x7FF0_0000 {
++        return x * x;
++    }
++    f64::INFINITY
++}
++
++/// V8 `base::ieee754::sinh` (fdlibm e_sinh.c, V8 variant).
++#[no_mangle]
++pub extern "C" fn fl_det_sinh(x: f64) -> f64 {
++    const KSINH_OVERFLOW: f64 = 710.4758600739439;
++    const TWO_M28: f64 = 3.725290298461914e-9; // 2^-28
++    const LOG_MAXD: f64 = 709.7822265625; // 0x40862E42 00000000
++    const SHUGE: f64 = 1.0e307;
++    let h = if x < 0.0 { -0.5 } else { 0.5 };
++    let ax = libm::fabs(x);
++    // |x| in [0, 22]: sign(x) * 0.5 * (E + E / (E + 1))
++    if ax < 22.0 {
++        if ax < TWO_M28 {
++            return x;
++        }
++        let t = pxfm::f_expm1(ax);
++        if ax < 1.0 {
++            return h * (2.0 * t - t * t / (t + 1.0));
++        }
++        return h * (t + t / (t + 1.0));
++    }
++    // |x| in [22, log(maxdouble)]: 0.5 * exp(|x|)
++    if ax < LOG_MAXD {
++        return h * pxfm::f_exp(ax);
++    }
++    // |x| in [log(maxdouble), overflow threshold]
++    if ax <= KSINH_OVERFLOW {
++        let w = pxfm::f_exp(0.5 * ax);
++        let t = h * w;
++        return t * w;
++    }
++    // overflow or NaN
++    x * SHUGE
 +}
 diff --git a/src/lib.rs b/src/lib.rs
 index 357c5e61ef79056b805bd9e75825493e08101940..5ce4e2682b05c0ddd5ba7ada34f21aef51601772 100644

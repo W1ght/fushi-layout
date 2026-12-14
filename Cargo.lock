@@ -334,7 +334,6 @@ name = "fl_script"
 version = "0.1.0"
 dependencies = [
  "html5ever",
- "libm",
  "rquickjs",
  "serde",
  "serde_json",
@@ -835,6 +834,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pxfm"
+version = "0.1.30"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -959,6 +965,7 @@ version = "0.11.0"
 dependencies = [
  "cc",
  "libm",
+ "pxfm",
 ]
 
 [[package]]
