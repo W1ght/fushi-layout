@@ -2012,6 +2012,8 @@ small { font-size: smaller; }
 sup { font-size: smaller; vertical-align: super; }
 sub { font-size: smaller; vertical-align: sub; }
 pre { white-space: pre; }
+/* Chromium html.css：`pre, xmp, plaintext, listing { margin: 1__qem 0 }`（标准模式下即 1em）。 */
+pre, xmp, plaintext, listing { margin-top: 1em; margin-bottom: 1em; }
 /* Chromium html.css：这些元素取 monospace 通用族，字号随之按 13/16 重缩放（见 font_size.rs）。 */
 pre, xmp, plaintext, listing, tt, code, kbd, samp { font-family: monospace; }
 a:any-link, u { text-decoration: underline; }
