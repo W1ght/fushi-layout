@@ -52,7 +52,7 @@ import {
   parseCli,
   usage,
 } from '../../reference/common.mjs';
-import { assertNativeMetrics, Cdp, createPageTarget, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
+import { waitEmulatedMetrics, Cdp, createPageTarget, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
 import {
   collectEmbedded,
   supplementalFamilies,
@@ -578,15 +578,11 @@ export function referenceProblems(s) {
  */
 async function renderPage(cdp, job) {
   const p = job.profile;
-  // #41：窗口按档位视口创建、浏览器以档位 DPR 启动（见 render），原生度量从第一帧起就是档位取值。
-  const targetId = await createPageTarget(cdp, { width: p.width, height: p.height });
+  const targetId = await createPageTarget(cdp);
   /** @type {() => void} */
   let offFetch = () => {};
   try {
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    // #41：设备模拟对导航后的新文档异步补发；原生度量与档位不同则首次布局之后才落地、引出样式重算。
-    // 先确认原生度量已等于档位取值，下面的设备模拟才不改变设备像素比与视口。
-    await assertNativeMetrics(cdp, sid, { vw: p.width, vh: p.height, dpr: p.dpr });
     await Promise.all([
       cdp.send('Page.enable', {}, sid),
       cdp.send('DOM.enable', {}, sid),
@@ -601,6 +597,8 @@ async function renderPage(cdp, job) {
       ),
       cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: BRIDGE_STUB }, sid),
     ]);
+    // #41：模拟必须先于导航后文档的首次布局落地（见 extract.mjs 的 waitEmulatedMetrics）。
+    await waitEmulatedMetrics(cdp, sid, { vw: p.width, vh: p.height, dpr: p.dpr, mobile: p.mobile });
     // 外网拦截与 extract.mjs 同一口径（ALLOWED_LOCAL_SCHEMES 之外一律拦截、记下）。
     /** @type {string[]} */
     const blocked = [];
@@ -773,8 +771,8 @@ async function render(argv) {
     }
   }
   if (jobs.length === 0) usage('没有匹配的用例');
-  // #41：设备模拟对导航后的新文档异步补发，原生设备像素比与档位不同时，首次布局之后才落地、引出样式重算。
-  // 设备像素比是整个浏览器的启动参数（--force-device-scale-factor），所以按档位 DPR 分组，每组单独启动浏览器。
+  // 按档位 DPR 分组，每组单独启动一个浏览器。设备像素比由逐页的设备模拟给出（见 renderPage），
+  // 分组只决定浏览器进程怎样复用，不影响渲染结果。
   /** @type {Map<number, typeof jobs>} */
   const byDpr = new Map();
   for (const j of jobs) {
@@ -787,7 +785,7 @@ async function render(argv) {
   let done = 0;
   for (const [dpr, group] of byDpr) {
     // 参考端走 --remote-debugging-pipe：单条 CDP 消息没有上限，大章节的 L1 一次取回。
-    const { proc, transport, profile: userDir } = await launch(o.chrome, o.timeout, { deviceScaleFactor: dpr });
+    const { proc, transport, profile: userDir } = await launch(o.chrome, o.timeout);
     const off = onInterrupt(() => {
       proc.kill();
       rmSync(userDir, { recursive: true, force: true });
