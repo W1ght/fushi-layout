@@ -513,9 +513,14 @@ impl Intrinsic {
                 let text = url.decode_text();
                 let doc = svg_document(&text)?;
                 let root = doc.root_element();
+                // SVG 图片文档里 em 相对根元素的初始字号 medium（16px）。
+                let length = |name| {
+                    root.attribute(name)
+                        .and_then(|v| crate::inline_svg::intrinsic_length(v, 16.))
+                };
                 Ok(Self::new(
-                    root.attribute("width").and_then(dimension),
-                    root.attribute("height").and_then(dimension),
+                    length("width"),
+                    length("height"),
                     root.attribute("viewBox"),
                 ))
             }
@@ -543,13 +548,20 @@ impl Intrinsic {
             // 嵌套浏览上下文没有固有尺寸与比例（HTML §15.4.3），按默认对象尺寸 300×150 解析；
             // `width` / `height` 属性是映射到 CSS 的尺寸提示，不是固有尺寸，见 style.rs。
             Some("iframe") => Self::default(),
-            Some("svg") => Self::new(
-                dom.attr(id, "width").and_then(dimension),
-                dom.attr(id, "height").and_then(dimension),
-                dom.attr(id, "viewbox"),
-            ),
+            Some("svg") => Self::svg_root(dom, id, 16.),
             _ => Self::default(),
         }
+    }
+
+    /// 内联最外层 svg 的固有尺寸与比例（Blink `LayoutSVGRoot::UnscaledIntrinsicSizingInfo`）：
+    /// `width` / `height` 属性是非百分比长度时给出固有尺寸，em 相对元素字号；两者都非空时
+    /// 比例取宽高比，否则取 viewBox 比例。
+    pub(crate) fn svg_root(dom: &DomTree, id: NodeId, font_size: f64) -> Self {
+        let length = |name| {
+            dom.attr(id, name)
+                .and_then(|v| crate::inline_svg::intrinsic_length(v, font_size))
+        };
+        Self::new(length("width"), length("height"), dom.attr(id, "viewbox"))
     }
 
     /// CSS Images 3 §4.3。只有比例而没有固有宽高时，用包含块的可用宽度。

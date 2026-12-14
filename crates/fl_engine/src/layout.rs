@@ -1111,7 +1111,11 @@ impl<'a> LayoutContext<'a> {
             self.resolve_length_raw(style.height, cb_h)
                 .map(|h| Self::to_content_size(h, vp, style.box_sizing))
         });
-        let natural = crate::images::Intrinsic::of(self.dom, id);
+        let natural = if self.dom.tag_name(id) == Some("svg") {
+            crate::images::Intrinsic::svg_root(self.dom, id, style.font_size)
+        } else {
+            crate::images::Intrinsic::of(self.dom, id)
+        };
         let available = (containing - hp - style.margin[1] - style.margin[3]).max(0.);
         let (w, h) = natural.resolve(width, height, available);
         let clamp_w = |v| self.clamp_content_width(v, style, containing, hp);
