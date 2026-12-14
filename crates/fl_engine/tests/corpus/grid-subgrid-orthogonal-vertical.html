@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>网格：正交书写模式的 subgrid、竖排 subgrid 与反向轴</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 15px; }
+.g { display: grid; gap: 6px; margin-bottom: 12px; border: 1px solid; }
+.g div { border: 1px solid; }
+.h-parent { width: 320px; grid-template-columns: 60px 1fr 90px; }
+.h-parent .sub { display: grid; grid-column: 1 / -1; writing-mode: vertical-lr; grid-template-rows: subgrid; height: 120px; }
+.h-parent .sub-rl { display: grid; grid-column: 1 / -1; writing-mode: vertical-rl; grid-template-rows: subgrid; height: 120px; }
+.v-parent { writing-mode: vertical-rl; height: 220px; grid-template-columns: 50px 1fr 70px; display: inline-grid; }
+.v-parent .sub { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; padding: 4px; }
+.v-parent .cross { display: grid; grid-column: 1 / 3; writing-mode: horizontal-tb; grid-template-rows: subgrid; }
+.rtl-parent { width: 300px; grid-template-columns: 50px 100px 1fr; }
+.rtl-parent .sub { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; direction: rtl; }
+</style>
+</head>
+<body>
+<div class="g h-parent"><div>甲</div><div>乙</div><div>丙</div>
+  <div class="sub"><div>一列目</div><div>二列目の長い説明</div><div>三</div></div>
+  <div class="sub-rl"><div>右から</div><div>中</div><div>左端</div></div></div>
+<div class="g v-parent"><div>上</div><div>中段</div><div>下</div>
+  <div class="sub"><div>竖一</div><div>竖二の内容</div><div>竖三</div></div>
+  <div class="cross"><div>Row A</div><div>Row B wider</div></div></div>
+<div class="g rtl-parent"><div>a</div><div>b</div><div>c</div>
+  <div class="sub"><div>first</div><div>second</div><div>third</div></div></div>
+</body>
+</html>

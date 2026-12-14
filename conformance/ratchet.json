@@ -106,7 +106,7 @@
     },
     "dict-mdx/custom-properties": {
       "pass": 18,
-      "total": 18
+      "total": 21
     },
     "dict-mdx/entry-links": {
       "pass": 15,
@@ -122,7 +122,7 @@
     },
     "dict-mdx/grid": {
       "pass": 6,
-      "total": 6
+      "total": 9
     },
     "dict-mdx/iframe-content": {
       "pass": 42,

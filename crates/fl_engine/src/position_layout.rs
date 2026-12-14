@@ -261,12 +261,19 @@ impl LayoutContext<'_> {
     }
 
     fn place_absolute(&mut self, id: NodeId, parent: NodeId, container: Option<NodeId>) {
-        let cb = container.map(|c| self.padding_box(c)).unwrap_or(Rect {
-            x: 0.,
-            y: 0.,
-            width: self.viewport_width,
-            height: self.viewport_height,
-        });
+        // 包含块就是网格容器时，以子元素的网格区域为包含块（CSS Grid 1 §9.2，见 grid_oof.rs）。
+        let grid_area = container
+            .and_then(|c| self.grid_oof_areas.get(&id).filter(|a| a.grid == c))
+            .copied();
+        let cb = match grid_area {
+            Some(area) => area.containing_rect(self.padding_box(area.grid)),
+            None => container.map(|c| self.padding_box(c)).unwrap_or(Rect {
+                x: 0.,
+                y: 0.,
+                width: self.viewport_width,
+                height: self.viewport_height,
+            }),
+        };
         let (rx, ry) = container
             .map(|c| axis_start(self.style(c).writing_mode, self.style(c).direction))
             .unwrap_or_default();
@@ -327,7 +334,10 @@ impl LayoutContext<'_> {
         let Some(rect) = self.box_rects.get(&id).copied() else {
             return;
         };
-        let (x, y) = self.static_origin(id, parent, rect);
+        let (x, y) = match grid_area {
+            Some(area) => area.static_position(cb, (rect.width, rect.height), s.margin),
+            None => self.static_origin(id, parent, rect),
+        };
         let left = Axis {
             origin: cb.x,
             available: cb.width,

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：命名线、grid-template-areas、区域隐式线名、grid-area 简写与 grid-template 简写</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; width: 320px; margin-bottom: 10px; border: 1px solid; }
+.g > * { border: 1px solid; }
+.layout {
+  grid-template-columns: [full-start] 70px [main-start] 1fr [main-end] 70px [full-end];
+  grid-template-areas: "head head head" "side body note" "foot foot foot";
+}
+.layout header { grid-area: head; }
+.layout nav { grid-area: side; }
+.layout main { grid-area: body; }
+.layout aside { grid-column: main-end / full-end; grid-row: note; }
+.layout footer { grid-area: foot-start / full-start / foot-end / main-end; }
+.lines { grid-template-columns: [a] 40px [b a] 60px [a] 80px [c]; }
+.lines .i1 { grid-column: a 2 / c; }
+.lines .i2 { grid-column: span a / b; grid-row: 2; }
+.lines .i3 { grid-column: -1 a / span 2 c; grid-row: 3; }
+.tpl { grid-template: [top] "x y" 30px [mid] "z z" auto [bottom] / 1fr 2fr; }
+.tpl .x { grid-area: x; } .tpl .y { grid-area: y; } .tpl .z { grid-row: mid / bottom; grid-column: 1 / -1; }
+</style>
+</head>
+<body>
+<div class="g layout"><header>Headword</header><nav>pos</nav><main>A short definition that wraps in the main column.</main><aside>note</aside><footer>footer</footer></div>
+<div class="g lines"><div class="i1">one</div><div class="i2">two</div><div class="i3">three</div></div>
+<div class="g tpl"><div class="z">zed</div><div class="y">why</div><div class="x">ex</div></div>
+</body>
+</html>

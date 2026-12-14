@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：项目内的百分比高度以网格区域为基准</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; width: 320px; height: 260px; gap: 6px; margin-bottom: 12px; border: 1px solid;
+     grid-template-columns: 1fr 1fr 1fr; grid-template-rows: 100px 1fr; }
+.g div { border: 1px solid; box-sizing: border-box; }
+.half { height: 50%; }
+.minp { min-height: 80%; align-self: start; }
+.maxp { max-height: 30%; height: 400px; }
+.stretched > .inner { height: 60%; }
+.start { align-self: start; }
+.start > .inner { height: 60%; }
+.flex { display: flex; height: 75%; }
+.span { grid-row: 1 / 3; }
+.span > .inner { height: 25%; }
+</style>
+</head>
+<body>
+<div class="g"><div class="half">half of 100</div><div class="minp">min 80%</div><div class="maxp">max 30%</div>
+  <div class="stretched"><div class="inner">60% of stretched</div></div>
+  <div class="start"><div class="inner">auto parent</div></div>
+  <div class="flex"><span>flex</span></div></div>
+<div class="g"><div class="span"><div class="inner">quarter of both rows</div></div><div>b</div><div>c</div></div>
+</body>
+</html>

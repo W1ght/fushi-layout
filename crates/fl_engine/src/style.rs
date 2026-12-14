@@ -2041,6 +2041,7 @@ fn apply_declaration(
         || apply_border_declaration(style, parent, key, val, ctx)
         || counters::apply(style, key, val)
         || quotes::apply(style, parent, key, val)
+        || grid_style::apply(style, parent, key, val, ctx)
         || columns::apply(style, parent, key, val, ctx)
         || hyphenate_style::apply(style, parent, key, val)
         || flex_style::apply(style, key, val, ctx)
@@ -3193,11 +3194,6 @@ fn apply_flex_declaration(
     ctx: LengthContext,
 ) -> bool {
     match key {
-        "grid-template-columns" => {
-            if let Some(columns) = grid_style::parse(val, ctx) {
-                style.grid.columns = columns;
-            }
-        }
         "row-gap" => {
             if let Some(g) = flex_style::parse_row_gap(val, ctx) {
                 style.row_gap = g.as_ref().map_or(0., |g| g.resolve(None).max(0.));

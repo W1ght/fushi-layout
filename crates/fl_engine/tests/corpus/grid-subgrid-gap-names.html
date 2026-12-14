@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：subgrid 自身间距、继承父网格线名与名字列表里的 repeat(auto-fill)</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; width: 360px; column-gap: 10px; row-gap: 4px; margin-bottom: 12px; border: 1px solid; }
+.g div { border: 1px solid; }
+.gap { grid-template-columns: repeat(4, 1fr); }
+.gap .sub { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; column-gap: 24px; }
+.gap .tight { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; column-gap: 0; }
+.names { grid-template-columns: [lead] 70px [word-start] 1fr [word-end note] 80px [tail]; grid-template-areas: "a b c"; }
+.names .sub { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; }
+.names .w { grid-column: word; }
+.names .n { grid-column: note / tail; }
+.names .c { grid-column: c; }
+.fill { grid-template-columns: repeat(5, 1fr); }
+.fill .sub { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid [s] repeat(auto-fill, [p] [q]) [e]; }
+.fill .k { grid-column: p 2 / q 2; }
+.fill .m { grid-column: s / p; }
+.rows { grid-template-columns: 1fr 1fr; grid-template-rows: auto auto auto; row-gap: 10px; }
+.rows .card { display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: 2px; }
+</style>
+</head>
+<body>
+<div class="g gap"><div>1</div><div>2</div><div>3</div><div>4</div>
+  <div class="sub"><div>wide</div><div>gap</div><div>in</div><div>sub</div></div>
+  <div class="tight"><div>no</div><div>gap</div><div>at</div><div>all</div></div></div>
+<div class="g names"><div>head</div><div>word</div><div>note</div>
+  <div class="sub"><div class="n">note col</div><div class="w">word col</div><div class="c">area c</div></div></div>
+<div class="g fill"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div>
+  <div class="sub"><div class="k">second p..q</div><div class="m">s..p</div></div></div>
+<div class="g rows">
+  <div class="card"><div>Title</div><div>Body that wraps across a couple of lines here.</div><div>foot</div></div>
+  <div class="card"><div>Another title that wraps</div><div>Short.</div><div>foot</div></div></div>
+</body>
+</html>

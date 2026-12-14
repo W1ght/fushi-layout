@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：justify / align 的 items、self、content，place-* 简写，auto 外边距与基线对齐</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; width: 300px; height: 90px; grid-template-columns: 90px 90px; grid-template-rows: 30px 30px; margin-bottom: 10px; border: 1px solid; }
+.g > div { border: 1px solid; }
+.items { justify-items: center; align-items: end; }
+.items .s1 { justify-self: start; align-self: start; }
+.items .s2 { justify-self: end; align-self: center; }
+.items .s3 { justify-self: stretch; align-self: stretch; }
+.c1 { justify-content: space-between; align-content: center; }
+.c2 { justify-content: space-around; align-content: space-evenly; }
+.c3 { justify-content: end; align-content: end; }
+.c4 { place-content: center end; }
+.c5 { justify-content: space-evenly; align-content: space-between; }
+.pl { place-items: center end; }
+.pl .ps { place-self: start center; }
+.m .auto-l { margin-left: auto; } .m .auto-v { margin: auto 0; } .m .auto-all { margin: auto; }
+.base { height: auto; grid-template-rows: auto; align-items: baseline; grid-template-columns: repeat(3, 1fr); }
+.base .big { font-size: 26px; } .base .pad { padding-top: 12px; }
+.rtl { direction: rtl; justify-items: start; justify-content: start; }
+.rtl .l { justify-self: left; } .rtl .r { justify-self: right; }
+img { width: 20px; height: 20px; background: #888; }
+</style>
+</head>
+<body>
+<div class="g items"><div class="s1">s1</div><div class="s2">s2</div><div class="s3">s3</div><div>d</div></div>
+<div class="g c1"><div>a</div><div>b</div><div>c</div></div>
+<div class="g c2"><div>a</div><div>b</div><div>c</div></div>
+<div class="g c3"><div>a</div><div>b</div></div>
+<div class="g c4"><div>a</div><div>b</div></div>
+<div class="g c5"><div>a</div><div>b</div><div>c</div></div>
+<div class="g pl"><div>a</div><div class="ps">b</div><div>c</div></div>
+<div class="g m"><div class="auto-l">l</div><div class="auto-v">v</div><div class="auto-all">all</div></div>
+<div class="g base"><div class="big">Big</div><div>small</div><div class="pad">padded</div></div>
+<div class="g rtl"><div>a</div><div class="l">l</div><div class="r">r</div></div>
+<div class="g"><img alt=""><div>text</div></div>
+</body>
+</html>
