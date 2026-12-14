@@ -22,7 +22,8 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -30,9 +31,22 @@ const OUT = join(ROOT, "THIRD_PARTY_NOTICES");
 const ENGINE = "fl_engine";
 const SKIA_FEATURE = "windows-skia";
 
+/**
+ * cargo 的绝对路径：优先 `CARGO`（经 cargo 调用时由它设置），否则 `$CARGO_HOME/bin`（默认 ~/.cargo/bin）。
+ * 不按 PATH 查找，避免执行到 PATH 里可写目录中的同名程序。
+ * @returns {string}
+ */
+function cargoPath() {
+  const exe = process.platform === "win32" ? "cargo.exe" : "cargo";
+  const candidates = [process.env.CARGO, join(process.env.CARGO_HOME || join(homedir(), ".cargo"), "bin", exe)];
+  const found = candidates.find((p) => p && isAbsolute(p) && existsSync(p));
+  if (!found) throw new Error(`找不到 cargo（试过：${candidates.filter(Boolean).join("、")}），请设置 CARGO 或 CARGO_HOME`);
+  return found;
+}
+
 /** @param {string[]} args @returns {string} */
 function cargo(args) {
-  return execFileSync("cargo", args, { cwd: ROOT, encoding: "utf8", maxBuffer: 256 << 20 });
+  return execFileSync(cargoPath(), args, { cwd: ROOT, encoding: "utf8", maxBuffer: 256 << 20 });
 }
 
 /**
