@@ -9,6 +9,7 @@ pub mod data_url;
 pub mod display_list;
 pub mod dom;
 mod export;
+pub mod font_features;
 pub mod fonts;
 pub mod fragments;
 pub mod frame;

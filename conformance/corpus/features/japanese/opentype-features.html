@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/opentype-features">
+<title>Japanese east-asian variants and width features</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+p { margin: 0 0 4px; width: 22em; }
+.jis78 { font-variant-east-asian: jis78; }
+.jis83 { font-variant-east-asian: jis83; }
+.jis90 { font-variant-east-asian: jis90; }
+.jis04 { font-variant-east-asian: jis04; }
+.simp { font-variant-east-asian: simplified; }
+.trad { font-variant-east-asian: traditional; }
+.full { font-variant-east-asian: full-width; }
+.prop { font-variant-east-asian: proportional-width; }
+.ruby-forms { font-variant-east-asian: ruby; font-size: 10px; }
+.palt { font-feature-settings: "palt"; }
+.halt { font-feature-settings: "halt" 1; }
+.chws-off { font-feature-settings: "chws" 0; }
+.space-all { text-spacing-trim: space-all; }
+.kern-none { font-kerning: none; }
+.mixed { font-variant-east-asian: jis83 full-width; }
+</style>
+</head>
+<body>
+<p>標準：辻と葛と飴と叱る、ＡＢＣ１２３、「括弧」と（丸）。</p>
+<p class="jis78">JIS78：辻と葛と飴と叱る、鴎と祇園。</p>
+<p class="jis83">JIS83：辻と葛と飴と叱る、鴎と祇園。</p>
+<p class="jis90">JIS90：辻と葛と飴と叱る、鴎と祇園。</p>
+<p class="jis04">JIS04：辻と葛と飴と叱る、鴎と祇園。</p>
+<p class="simp">簡体字形：圖書館と學校の傳統。</p>
+<p class="trad">旧字体：図書館と学校の伝統。</p>
+<p class="full">全角形：ABC abc 123 かなカナ。</p>
+<p class="prop">プロポーショナル：かなカナ、ひらがな。</p>
+<p>ルビ用字形：<span class="ruby-forms">ぁぃぅぇぉっゃゅょ</span>。</p>
+<p class="palt">プロポーショナル詰め：「ことば」、（かっこ）。</p>
+<p class="halt">半角詰め：「ことば」、（かっこ）。</p>
+<p class="chws-off">文脈詰めを切る：「ことば」、（かっこ）。」「</p>
+<p class="space-all">詰めなし：「ことば」、（かっこ）。」「</p>
+<p class="kern-none">カーニング無効：トウキョウ、AVATAR Wave。</p>
+<p class="mixed">組み合わせ：辻と葛、ABC 123。</p>
+</body>
+</html>

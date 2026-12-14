@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/opentype-features">
+<title>Vertical OpenType feature selection: vert, vkrn, vpal, vchw</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.v { writing-mode: vertical-rl; height: 14em; margin: 0 0 0 4px; float: left; }
+.kern-none { font-kerning: none; }
+.vpal { font-feature-settings: "vpal"; }
+.vhal { font-feature-settings: "vhal" 1; }
+.vrt2 { font-feature-settings: "vrt2"; }
+.vert-off { font-feature-settings: "vert" 0; }
+.palt { font-feature-settings: "palt"; }
+.jis78 { font-variant-east-asian: jis78; }
+.caps { font-variant-caps: small-caps; }
+</style>
+</head>
+<body>
+<p class="v">既定：「縦書き」、ー〜（括弧）。AVATAR</p>
+<p class="v kern-none">カーニング無効：「縦」、AVATAR Wave</p>
+<p class="v vpal">縦プロポーショナル：「縦」、（括弧）。</p>
+<p class="v vhal">縦半角：「縦」、（括弧）。</p>
+<p class="v vrt2">回転代替：ー〜（括弧）abc</p>
+<p class="v vert-off">縦形無効：「縦」、ー〜。</p>
+<p class="v palt">横用の詰め指定：「縦」、（括弧）。</p>
+<p class="v jis78">縦のJIS78：辻と葛と飴。</p>
+<p class="v caps">縦の小型大写：Small Caps</p>
+</body>
+</html>

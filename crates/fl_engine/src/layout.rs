@@ -6107,6 +6107,7 @@ impl<'a> LayoutContext<'a> {
                 prev_char: None,
                 next_char: None,
                 extra_features: &[],
+                font: crate::font_features::FontContext::new(style, self.fonts),
             },
         ))
     }
@@ -7440,6 +7441,7 @@ impl<'a> LayoutContext<'a> {
             prev_char: None,
             next_char: None,
             extra_features: &[],
+            font: crate::font_features::FontContext::new(style, self.fonts),
         };
         if !crate::text::allows_end_trim(ch, font, opts) {
             return false;
@@ -7500,6 +7502,7 @@ impl<'a> LayoutContext<'a> {
                 prev_char,
                 next_char,
                 extra_features: &[],
+                font: crate::font_features::FontContext::new(style, self.fonts),
             },
             if vertical {
                 None
@@ -7543,6 +7546,7 @@ impl<'a> LayoutContext<'a> {
                     prev_char: None,
                     next_char: None,
                     extra_features: &[],
+                    font: crate::font_features::FontContext::new(style, self.fonts),
                 },
             );
             let advs =
@@ -7726,6 +7730,8 @@ impl<'a> LayoutContext<'a> {
                 font_weight: u16,
                 color: [u8; 4],
                 glyphs: Vec<(PositionedGlyph, char)>,
+                /// 与 `glyphs` 一一对应：合成小型大写字形的绘制字号（`None` 用 `font_size`）。
+                glyph_sizes: Vec<Option<f64>>,
             },
             Atomic(NodeId, usize),
             Break(NodeId, NodeId, Option<usize>),
@@ -7805,6 +7811,7 @@ impl<'a> LayoutContext<'a> {
                                 prev_char: prev_line_char(line_items, first_li),
                                 next_char: next_line_char(line_items, last_li + 1),
                                 extra_features: feature.as_slice(),
+                                font: crate::font_features::FontContext::new(&style, ctx.fonts),
                             },
                             ctx.script_context(&line_items[first_li]),
                         );
@@ -7837,8 +7844,10 @@ impl<'a> LayoutContext<'a> {
                                 .zip(item_advs[start..end].iter().copied())
                                 .collect();
                             let mut painted = Vec::new();
+                            let mut glyph_sizes = Vec::new();
                             let byte_end = sub.local_ranges[end - 1].1;
                             while let Some(g) = glyphs.next_if(|g| g.cluster_byte < byte_end) {
+                                glyph_sizes.push(g.synthetic_size);
                                 let ch = sub
                                     .text
                                     .get(g.cluster_byte..)
@@ -7858,6 +7867,7 @@ impl<'a> LayoutContext<'a> {
                             if bidi_run.rtl {
                                 cluster_advances.reverse();
                                 painted.reverse();
+                                glyph_sizes.reverse();
                             }
                             let paint_style = ctx.style(owner);
                             let mut edges = [0.0; 2];
@@ -7874,6 +7884,7 @@ impl<'a> LayoutContext<'a> {
                                     font_weight: style.font_weight,
                                     color: paint_style.glyph_color(),
                                     glyphs: painted,
+                                    glyph_sizes,
                                 },
                                 cluster_advances,
                                 total_advance: item_advs[start..end].iter().sum(),
@@ -8078,6 +8089,7 @@ impl<'a> LayoutContext<'a> {
                 font_weight,
                 color,
                 glyphs,
+                glyph_sizes,
             } = piece.kind
             else {
                 continue;
@@ -8313,17 +8325,20 @@ impl<'a> LayoutContext<'a> {
             decorations
                 .below
                 .enqueue(&mut self.display_items, paint_owner);
-            if !abs_glyphs.is_empty() {
+            // 合成小型大写的字形以缩小字号绘制，按字号把同一片段拆成相邻的字形 run。
+            for (run_size, run_glyphs) in
+                crate::font_features::group_by_size(abs_glyphs, &glyph_sizes, font_size)
+            {
                 self.display_items.push_linear(
                     paint_owner,
                     self.glyph_transform(self.style(owner), &font_family, IDENTITY),
                     DisplayItem::GlyphRun {
-                        font_family,
-                        font_size,
+                        font_family: font_family.clone(),
+                        font_size: run_size,
                         font_weight,
                         color,
                         baseline_y,
-                        glyphs: abs_glyphs,
+                        glyphs: run_glyphs,
                     },
                 );
             }
@@ -9066,6 +9081,7 @@ impl<'a> LayoutContext<'a> {
                     prev_char: prev_line_char(col_items, first_li),
                     next_char: next_line_char(col_items, last_li + 1),
                     extra_features: &[],
+                    font: crate::font_features::FontContext::new(&style, self.fonts),
                 },
             );
             let advs =
@@ -9154,13 +9170,15 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             let adv = g.inline_advance(shape_vert);
+            // 合成小型大写的字形按缩小后的字号计算竖排原点。
+            let glyph_size = g.synthetic_size.unwrap_or(size);
             let vertical_origin = vertical_face
                 .as_ref()
                 .and_then(|face| {
                     let id = rustybuzz::ttf_parser::GlyphId(g.glyph_id);
                     let design = face.tables().glyf?.bbox(id)?;
                     let instance = face.glyph_bounding_box(id)?;
-                    let scale = size / f64::from(face.units_per_em());
+                    let scale = glyph_size / f64::from(face.units_per_em());
                     // 在字体设计单位中先扣掉原始顶边，避免 16.16 的截断误差
                     // 使恰好半个像素的上边距在最终绘制时落入相邻像素。
                     let offset = (-g.y_offset / scale).round() - f64::from(design.y_max);
@@ -9184,7 +9202,11 @@ impl<'a> LayoutContext<'a> {
             });
             gy += adv;
         }
-        if !abs_glyphs.is_empty() {
+        let glyph_sizes: Vec<Option<f64>> =
+            shaped.glyphs.iter().map(|g| g.synthetic_size).collect();
+        for (run_size, run_glyphs) in
+            crate::font_features::group_by_size(abs_glyphs, &glyph_sizes, style.font_size)
+        {
             self.display_items.push_linear(
                 owner,
                 self.glyph_transform(
@@ -9194,11 +9216,11 @@ impl<'a> LayoutContext<'a> {
                 ),
                 DisplayItem::GlyphRun {
                     font_family: shaped.font_family.clone(),
-                    font_size: style.font_size,
+                    font_size: run_size,
                     font_weight: style.font_weight,
                     color: style.glyph_color(),
                     baseline_y: baseline_x,
-                    glyphs: abs_glyphs,
+                    glyphs: run_glyphs,
                 },
             );
         }
@@ -9470,6 +9492,8 @@ impl<'a> LayoutContext<'a> {
             && a.word_spacing == b.word_spacing
             && a.text_spacing_trim == b.text_spacing_trim
             && a.writing_mode == b.writing_mode
+            // 字体特性不同（FontDescription 不同）的行内边界必须分开整形。
+            && a.font_variant == b.font_variant
             && a.padding[1] == 0.0
             && a.border_width[1] == 0.0
             && a.margin[1] == 0.0

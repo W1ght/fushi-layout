@@ -40,6 +40,7 @@ features = [
   "text-decoration",     # 下划线 / 删除线 / text-underline-position
   "letter-word-spacing",
   "text-align-justify",
+  "opentype-features",   # font-kerning / font-variant-* / font-feature-settings / 合成小型大写
 ]
 owners = []
 
@@ -85,6 +86,7 @@ features = [
   "tate-chu-yoko",       # 纵中横 text-combine-upright
   "emphasis-marks",      # 着重号 text-emphasis
   "font-fallback",
+  "opentype-features",   # font-variant-east-asian、palt/vpal、竖排 vkrn / vert
 ]
 owners = []
 

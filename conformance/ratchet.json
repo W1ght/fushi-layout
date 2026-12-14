@@ -356,6 +356,10 @@
       "pass": 12,
       "total": 12
     },
+    "japanese/opentype-features": {
+      "pass": 0,
+      "total": 6
+    },
     "japanese/punctuation-trim": {
       "pass": 12,
       "total": 12
@@ -407,6 +411,10 @@
     "latin/line-break": {
       "pass": 12,
       "total": 12
+    },
+    "latin/opentype-features": {
+      "pass": 0,
+      "total": 6
     },
     "latin/text-align-justify": {
       "pass": 6,

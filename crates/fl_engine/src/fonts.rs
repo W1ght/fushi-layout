@@ -28,6 +28,8 @@ pub(crate) struct HanKerningFontData {
     pub type_for_dot: HanPunctClass,
     pub type_for_colon: HanPunctClass,
     pub type_for_semicolon: HanPunctClass,
+    /// 字体 GPOS 是否提供 `chws`（竖排 `vchw`）：有时段内交给该特性，HanKerning 只处理段的两端。
+    pub has_contextual_spacing: bool,
 }
 
 impl Default for HanKerningFontData {
@@ -38,6 +40,7 @@ impl Default for HanKerningFontData {
             type_for_dot: HanPunctClass::Other,
             type_for_colon: HanPunctClass::Other,
             type_for_semicolon: HanPunctClass::Other,
+            has_contextual_spacing: false,
         }
     }
 }
@@ -96,6 +99,8 @@ impl EmojiPresentation {
 pub struct FontRegistry {
     /// 同一族可以按 Unicode 分片，重叠的范围按样式表逆序匹配。
     faces: BTreeMap<String, Vec<RegisteredFace>>,
+    /// `@font-feature-values` 按小写字族名登记的命名值。
+    feature_values: crate::font_features::FeatureValuesMap,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +143,16 @@ impl RegisteredFace {
 impl FontRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 合并一条 `@font-feature-values` 规则。
+    pub(crate) fn add_feature_values(&mut self, prelude: &str, body: &str) {
+        crate::font_features::parse_feature_values_rule(prelude, body, &mut self.feature_values);
+    }
+
+    /// 当前登记的全部 `@font-feature-values`。
+    pub(crate) fn feature_values(&self) -> &crate::font_features::FeatureValuesMap {
+        &self.feature_values
     }
 
     /// 注册一个 @font-face 字体文件（TrueType / OpenType / WOFF / WOFF2）。
@@ -503,6 +518,16 @@ fn compute_han_kerning_font_data(
     if !has_alternate_spacing {
         return HanKerningFontData::default();
     }
+    // Blink `HanKerning::FontData`：字体有 `chws`（竖排 `vchw`）时，段内的挤压交给该特性。
+    let chws_tag = if vertical {
+        ttf_parser::Tag::from_bytes(b"vchw")
+    } else {
+        ttf_parser::Tag::from_bytes(b"chws")
+    };
+    let has_contextual_spacing = face
+        .tables()
+        .gpos
+        .is_some_and(|gpos| gpos.features.index(chws_tag).is_some());
 
     // 与 Blink `HanKerning::FontData` 相同的 10 个探测字符：
     // 0..4 句读（、。，．）、4 冒号（：）、5 分号（；）、6..8 开弯引号（“‘）、8..10 闭弯引号（”’）。
@@ -564,6 +589,7 @@ fn compute_han_kerning_font_data(
 
     HanKerningFontData {
         has_alternate_spacing: true,
+        has_contextual_spacing,
         is_quote_fullwidth,
         type_for_dot,
         type_for_colon,

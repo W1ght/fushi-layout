@@ -52,11 +52,10 @@ fn term(group: &str, depth: usize) -> Option<bool> {
     }
     let (name, value) = inner.split_once(':')?;
     let name = name.trim().to_ascii_lowercase();
+    let raw_value = value;
     let value = value.trim().to_ascii_lowercase();
     let value = value.as_str();
     Some(match name.as_str() {
-        // Rustybuzz 默认按字体提供的 kerning 数据整形；尚未实现关闭 kerning。
-        "font-kerning" => matches!(value, "auto" | "normal"),
         "font-size-adjust" => {
             value == "none" || value.parse::<f64>().is_ok_and(|x| x.is_finite() && x >= 0.)
         }
@@ -83,7 +82,9 @@ fn term(group: &str, depth: usize) -> Option<bool> {
         "writing-mode" => matches!(value, "horizontal-tb" | "vertical-rl"),
         "box-sizing" => matches!(value, "content-box" | "border-box"),
         "direction" => matches!(value, "rtl" | "ltr"),
-        _ => false,
+        // font-kerning、font-variant-*、font-feature-settings 等由 font_features 模块解析。
+        // 名称已小写；值保留原大小写，避免改动字符串里的特性标签。
+        _ => crate::font_features::supports(&name, raw_value.trim()).unwrap_or(false),
     })
 }
 
@@ -100,7 +101,11 @@ mod tests {
         ));
         assert!(!enabled("(display: flex) and"));
         assert!(!enabled("not nonsense"));
-        assert!(!enabled("(font-kerning: none)"));
+        assert!(enabled("(font-kerning: none)"));
+        assert!(enabled("(font-variant-caps: all-small-caps)"));
+        assert!(enabled("(font-feature-settings: \"liga\" 0)"));
+        assert!(!enabled("(font-feature-settings: \"lig\")"));
+        assert!(!enabled("(font-kerning: bogus)"));
         assert!(!enabled("(bogus: bogus)"));
     }
 }
