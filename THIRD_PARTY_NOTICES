@@ -1028,7 +1028,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
         第三方许可再核对一次。
 
 ==============================================================================
-4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、third_party/resvg）
+4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、crates/fl_aaa、third_party/resvg）
 ==============================================================================
 
 --- QuickJS-ng（third_party/rquickjs-sys/quickjs/，编译进 rquickjs-sys）
@@ -1079,6 +1079,21 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright 2018 Google LLC
       Copyright 2024 Google LLC
     许可证全文：[T23]（全文取自 crates/fl_blur/LICENSE-SKIA（Skia 上游 LICENSE 原文））
+
+--- Skia 路径光栅化移植（Chrome 158 DEPS 钉的 Skia 提交 3279352fdf1fbbd01a6dd024a52d3f178a6d5f07：crates/fl_aaa 移植 src/core/SkScan_AAAPath.cpp、SkScan_AntiPath.cpp、SkScan_Path.cpp、SkScan_Antihair.cpp、SkScan_Hairline.cpp、SkAnalyticEdge.cpp、SkEdgeBuilder.cpp、SkEdgeClipper.cpp、SkLineClipper.cpp、SkBlitter.cpp、SkBlitter_ARGB32.cpp、SkRasterClip.cpp、SkAAClip.cpp、SkDraw.cpp、SkStroke.cpp、SkGeometry.cpp、SkRRect.cpp、SkContourMeasure.cpp 与 src/utils/SkDashPath.cpp；内置 tiny-skia 经补丁 P3、P4 调用）
+    许可：BSD-3-Clause
+    版权：
+      Copyright 2006 The Android Open Source Project
+      Copyright 2008 The Android Open Source Project
+      Copyright 2009 The Android Open Source Project
+      Copyright 2010 Google Inc.
+      Copyright 2011 Google Inc.
+      Copyright 2011 The Android Open Source Project
+      Copyright 2012 Google Inc.
+      Copyright 2014 Google Inc.
+      Copyright 2016 The Android Open Source Project
+      Copyright 2018 Google Inc.
+    许可证全文：[T23]（全文取自 crates/fl_aaa/LICENSE-SKIA（Skia 上游 LICENSE 原文））
 
 ==============================================================================
 5. 编入二进制的数据文件（crates/fl_engine/data/*，按各目录 LICENSE / LICENSE.*）
@@ -2911,7 +2926,7 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 option.
 
 [T23] BSD-3-Clause
-适用于：tiny-skia-path 0.11.4、tiny-skia 0.11.4、Skia（fl_blur 与 resvg 补丁 P4 的移植代码）
+适用于：tiny-skia-path 0.11.4、tiny-skia 0.11.4、Skia（fl_blur 与 resvg 补丁 P4 的移植代码）、Skia（fl_aaa 的移植代码）
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
 <版权行：见引用本文本的各条目>

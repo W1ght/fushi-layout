@@ -330,7 +330,7 @@ impl Canvas<'_> {
 
     /// 抗锯齿填充路径（设备坐标经当前矩阵）得到的覆盖率。
     fn coverage(&self, path: &tiny_skia::Path, transform: tiny_skia::Transform) -> Vec<u8> {
-        crate::aaa::fill_path(path, transform, self.width as u32, self.height as u32)
+        fl_aaa::fill_path(path, transform, self.width as u32, self.height as u32)
     }
 
     /// `clipPath(path, AA)` 的交集：新覆盖率与旧裁剪逐像素 `SkMulDiv255Round`。

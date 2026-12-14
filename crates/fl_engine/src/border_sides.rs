@@ -25,11 +25,11 @@
 //! 的整数端点都在设备像素上取整，因此本模块把 CSS px 的输入乘 DPR 后在设备像素里构造全部几何，
 //! CTM 为单位矩阵。边宽按 `StyleBuilderConverter::ConvertBorderWidth` 的设备像素吸附：
 //! (0, 1) 取 1，其余向下取整。
-use crate::aaa::{
+use crate::layers;
+use fl_aaa::{
     draw::{self, ClipOp, Paint, RasterClip},
     FillType, Path, RRect,
 };
-use crate::layers;
 use tiny_skia::{Pixmap, Transform};
 
 type Bounds = [f64; 4];
@@ -271,7 +271,13 @@ impl Ctx<'_> {
     /// `GraphicsContext::FillRect(gfx::Rect, color)`。
     fn fill_rect(&mut self, r: IRect, color: [u8; 4]) {
         let paint = Paint::solid(color, None);
-        draw::draw_rect(self.target, &self.clip, r.as_f32(), &paint, self.ts);
+        draw::draw_rect(
+            self.target.data_mut(),
+            &self.clip,
+            r.as_f32(),
+            &paint,
+            self.ts,
+        );
     }
 
     /// `FillQuad`：四点 `moveTo` / `lineTo` 的路径，抗锯齿填充。
@@ -283,7 +289,7 @@ impl Ctx<'_> {
         }
         let paint = Paint::solid(color, None);
         draw::draw_path(
-            self.target,
+            self.target.data_mut(),
             &self.clip,
             &path,
             FillType::WINDING,

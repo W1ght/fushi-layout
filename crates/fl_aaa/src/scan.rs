@@ -1,7 +1,7 @@
 //! Skia 非抗锯齿路径扫描（`SkScan::FillPath`）的纯 Rust 逐位移植。
 //!
-//! `SkScan::AntiFillPath` 在「路径包围盒 ∩ 裁剪」左移 2 位放不进 16 位时改走这里（`aaa.rs` 的
-//! `anti_fill_path`）。对照源码同 `aaa.rs`（Chrome 158 钉的 Skia `3279352f`，
+//! `SkScan::AntiFillPath` 在「路径包围盒 ∩ 裁剪」左移 2 位放不进 16 位时改走这里（`lib.rs` 的
+//! `anti_fill_path`）。对照源码同 `lib.rs`（Chrome 158 钉的 Skia `3279352f`，
 //! `SK_RASTERIZE_EVEN_ROUNDING` 未定义）：
 //! - `src/core/SkScan_Path.cpp`：`SkScan::FillPath`（`clip_to_limit`、`conservative_round_to_int`、
 //!   `SkScanClipper`、反向填充的上下补齐）、`sk_fill_path`、`walk_edges`、`walk_simple_edges`、
@@ -9,7 +9,7 @@
 //! - `src/core/SkEdge.cpp` / `SkEdge.h`：`SkEdge::setLine`、`updateLine`、`SkQuadraticEdge`、
 //!   `SkCubicEdge` 的定点前向差分；
 //! - `src/core/SkEdgeBuilder.cpp`：`SkBasicEdgeBuilder`（`combineVertical`、`addLine` / `addQuad` /
-//!   `addCubic`），路径遍历与几何裁剪与解析式建边共用（`aaa.rs` 的 `build_poly` / `build`）；
+//!   `addCubic`），路径遍历与几何裁剪与解析式建边共用（`lib.rs` 的 `build_poly` / `build`）；
 //! - `src/core/SkScanPriv.h`：边链表操作。
 //!
 //! 此版本的 `SkScan_Path.cpp` 只有 `walk_edges` 与 `walk_simple_edges`（凸路径且非反向时用后者），

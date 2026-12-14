@@ -422,7 +422,7 @@ fn coverage(path: &DevicePath, scale_x: i32) -> (Vec<u8>, usize) {
         -t as f32,
     );
     (
-        crate::aaa::fill_path(&path.path, transform, width, height),
+        fl_aaa::fill_path(&path.path, transform, width, height),
         width as usize,
     )
 }

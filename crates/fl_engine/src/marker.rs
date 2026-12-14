@@ -1,12 +1,23 @@
 //! CSS Lists 3。列表符号位置由首行基线、标记字体和书写方向决定，不把宿主生成的标签导出到 L1。
 //! https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/layout/list/list_marker.cc
 //! https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/paint/text_fragment_painter.cc
+use std::ops::Range;
+
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::{
     ceil_layout_unit, floor_layout_unit, pick_font_for_cluster, shape_run, ComputedStyle,
-    Direction, Display, DisplayItem, LayoutContext, ListStylePosition, ListStyleType, NodeId,
-    PaintRuns, PositionedGlyph, Rect, Scene, ShapeOptions, WritingMode,
+    Direction, Display, DisplayItem, LayoutContext, LineHeight, ListStylePosition, ListStyleType,
+    LoadedFont, NodeId, PaintRuns, PositionedGlyph, Rect, Scene, ShapeOptions, VExtent,
+    WritingMode,
 };
 use crate::text::ShapedRun;
+
+/// 标记文字按字体分段整形的结果。`runs` 按视觉次序（从左到右）排列。
+struct MarkerRuns {
+    runs: Vec<ShapedRun>,
+    total_advance: f64,
+}
 
 fn disclosure_size(style: &ComputedStyle) -> f64 {
     floor_layout_unit(style.font_size * 0.66)
@@ -18,43 +29,109 @@ fn bullet_size(ascent: f64) -> f64 {
 const MARKER_PADDING: f64 = 7.;
 
 impl LayoutContext<'_> {
-    fn marker_shape(&self, id: NodeId, style: &ComputedStyle, text: &str) -> Option<ShapedRun> {
-        let font = pick_font_for_cluster(self.fonts, &style.font_family, text)?;
-        let lang = self.dom.effective_lang(id);
-        Some(shape_run(
-            text,
-            font,
-            ShapeOptions {
-                font_size: style.font_size,
-                font_weight: style.font_weight,
-                rtl: style.direction == Direction::Rtl,
-                vertical: false,
-                lang: lang.as_deref(),
-                letter_spacing: style.letter_spacing,
-                word_spacing: style.word_spacing,
-                han_kerning: false,
-                prev_char: None,
-                next_char: None,
-                extra_features: &[],
-                font: crate::font_features::FontContext::new(style, self.fonts),
-            },
-        ))
+    /// 标记文字的字体分段：与正文一样逐个字素簇沿 `font-family` 回退栈取字体
+    /// （Blink 对 ::marker 的文字走普通的 `FontFallbackIterator`），相邻同字体的簇合并。
+    /// 例如「甲甲. 」里的汉字取日文字体，后缀的句点与空格仍取首个拉丁字体。
+    fn marker_segments(
+        &self,
+        style: &ComputedStyle,
+        text: &str,
+    ) -> Vec<(Range<usize>, &LoadedFont)> {
+        let mut out: Vec<(Range<usize>, &LoadedFont)> = Vec::new();
+        for (start, cluster) in text.grapheme_indices(true) {
+            let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, cluster) else {
+                continue;
+            };
+            let end = start + cluster.len();
+            match out.last_mut() {
+                Some((range, f)) if std::ptr::eq(*f, font) && range.end == start => range.end = end,
+                _ => out.push((start..end, font)),
+            }
+        }
+        out
     }
-    fn marker_run(&self, id: NodeId, style: &ComputedStyle) -> Option<ShapedRun> {
+
+    fn marker_shape(&self, id: NodeId, style: &ComputedStyle, text: &str) -> Option<MarkerRuns> {
+        let lang = self.dom.effective_lang(id);
+        let rtl = style.direction == Direction::Rtl;
+        let mut runs: Vec<ShapedRun> = self
+            .marker_segments(style, text)
+            .into_iter()
+            .map(|(range, font)| {
+                shape_run(
+                    &text[range.clone()],
+                    font,
+                    ShapeOptions {
+                        font_size: style.font_size,
+                        font_weight: style.font_weight,
+                        rtl,
+                        vertical: false,
+                        lang: lang.as_deref(),
+                        letter_spacing: style.letter_spacing,
+                        word_spacing: style.word_spacing,
+                        han_kerning: false,
+                        prev_char: text[..range.start].chars().next_back(),
+                        next_char: text[range.end..].chars().next(),
+                        extra_features: &[],
+                        font: crate::font_features::FontContext::new(style, self.fonts),
+                    },
+                )
+            })
+            .collect();
+        if runs.is_empty() {
+            return None;
+        }
+        // 从右到左整形时每段的字形已是视觉次序，段与段之间也要倒过来。
+        if rtl {
+            runs.reverse();
+        }
+        let total_advance = runs.iter().map(|r| r.total_advance).sum();
+        Some(MarkerRuns {
+            runs,
+            total_advance,
+        })
+    }
+
+    /// 标记文字（`::marker` 的 content 字符串或计数器表示 + 后缀）。
+    fn marker_text(style: &ComputedStyle) -> Option<String> {
         let (marker, text) = style.marker_content();
         if let Some(value) = text {
-            return self.marker_shape(id, marker, value);
+            return Some(value.to_owned());
         }
-        if let Some((body, suffix)) = &style.marker_counter {
-            // Blink `ListMarker::MarkerText`：prefix + 表示 + suffix；从右到左时 suffix 落在视觉左侧。
-            let value = if marker.direction == Direction::Rtl {
-                format!("{}{body}", suffix.chars().rev().collect::<String>())
-            } else {
-                format!("{body}{suffix}")
-            };
-            return self.marker_shape(id, marker, &value);
+        let (body, suffix) = style.marker_counter.as_ref()?;
+        // Blink `ListMarker::MarkerText`：prefix + 表示 + suffix；从右到左时 suffix 落在视觉左侧。
+        Some(if marker.direction == Direction::Rtl {
+            format!("{}{body}", suffix.chars().rev().collect::<String>())
+        } else {
+            format!("{body}{suffix}")
+        })
+    }
+
+    fn marker_run(&self, id: NodeId, style: &ComputedStyle) -> Option<MarkerRuns> {
+        let (marker, _) = style.marker_content();
+        self.marker_shape(id, marker, &Self::marker_text(style)?)
+    }
+
+    /// 文字标记的行盒度量。Blink `InlineBoxState::AccumulateUsedFonts`：`line-height: normal`
+    /// 时标记文字实际用到的回退字体按各自的正常行距撑开标记所在的行（外置标记是独立的行内
+    /// 格式化上下文，同样累积）。图片与 disc / circle / square 等图形标记只用主字体。
+    pub(super) fn marker_line_extent(&self, id: NodeId) -> VExtent {
+        let style = self.style(id);
+        let (marker, _) = style.marker_content();
+        let mut ext = self.box_extent(marker);
+        if marker.line_height != LineHeight::Normal || self.marker_image(style).is_some() {
+            return ext;
         }
-        None
+        let Some(text) = Self::marker_text(style) else {
+            return ext;
+        };
+        let primary = self.fonts.primary_font(&marker.font_family);
+        for (_, font) in self.marker_segments(marker, &text) {
+            if !primary.is_some_and(|p| std::ptr::eq(p, font)) {
+                ext.unite(Self::used_font_extent(font, marker.font_size));
+            }
+        }
+        ext
     }
 
     /// 图片标记的地址与尺寸。Blink `LayoutListMarkerImage`：有固有尺寸时取固有尺寸，
@@ -184,9 +261,9 @@ impl LayoutContext<'_> {
             return;
         }
         if !implicit && (text.is_some() || style.marker_counter.is_some()) {
-            if let Some(run) = self.marker_run(id, style) {
-                let x = start(ceil_layout_unit(run.total_advance));
-                paint_run(id, marker, run, x, baseline, scene);
+            if let Some(runs) = self.marker_run(id, style) {
+                let x = start(ceil_layout_unit(runs.total_advance));
+                paint_runs(id, marker, runs, x, baseline, scene);
             }
             return;
         }
@@ -217,11 +294,11 @@ impl LayoutContext<'_> {
                     marker.color,
                 );
                 if implicit {
-                    if let Some(run) = self.marker_shape(id, marker, "Details") {
+                    if let Some(runs) = self.marker_shape(id, marker, "Details") {
                         let gap = size + floor_layout_unit(marker.font_size * 0.4);
-                        let x = start(ceil_layout_unit(run.total_advance))
+                        let x = start(ceil_layout_unit(runs.total_advance))
                             + if rtl { -gap } else { gap };
-                        paint_run(id, marker, run, x, baseline, scene);
+                        paint_runs(id, marker, runs, x, baseline, scene);
                     }
                 }
             }
@@ -262,47 +339,55 @@ impl LayoutContext<'_> {
     }
 }
 
-fn paint_run(
+/// 按视觉次序逐段绘制标记文字，每段一个字形串（各用自己的字体）。
+fn paint_runs(
     id: NodeId,
     style: &ComputedStyle,
-    run: ShapedRun,
+    shaped: MarkerRuns,
     mut x: f64,
     baseline: f64,
     scene: &mut Scene,
 ) {
-    if run.glyphs.is_empty() {
-        return;
-    }
     // 与正文一致，先把行基线对齐到 CSS 像素，再应用字形偏移及视口 DPR。
     // 否则半像素行高和折叠外边距会使较高倍率下的序号与首行错开。
     let baseline = (baseline + 0.5).floor();
-    let glyphs = run
-        .glyphs
-        .iter()
-        .map(|g| {
-            let glyph = PositionedGlyph {
-                glyph_id: g.glyph_id,
-                x: x + g.x_offset,
-                y: baseline - g.y_offset,
-                x_advance: g.x_advance,
-                y_advance: g.y_advance,
-            };
-            x += g.x_advance;
-            glyph
-        })
-        .collect();
     let mut runs = PaintRuns::default();
-    runs.push((
-        id,
-        DisplayItem::GlyphRun {
-            font_family: run.font_family,
-            font_size: style.font_size,
-            font_weight: style.font_weight,
-            color: style.color,
-            baseline_y: baseline,
-            glyphs,
-        },
-    ));
+    let mut any = false;
+    for run in shaped.runs {
+        if run.glyphs.is_empty() {
+            continue;
+        }
+        let glyphs = run
+            .glyphs
+            .iter()
+            .map(|g| {
+                let glyph = PositionedGlyph {
+                    glyph_id: g.glyph_id,
+                    x: x + g.x_offset,
+                    y: baseline - g.y_offset,
+                    x_advance: g.x_advance,
+                    y_advance: g.y_advance,
+                };
+                x += g.x_advance;
+                glyph
+            })
+            .collect();
+        runs.push((
+            id,
+            DisplayItem::GlyphRun {
+                font_family: run.font_family,
+                font_size: style.font_size,
+                font_weight: style.font_weight,
+                color: style.color,
+                baseline_y: baseline,
+                glyphs,
+            },
+        ));
+        any = true;
+    }
+    if !any {
+        return;
+    }
     // ::marker 继承列表项的 text-shadow。
     scene.text_shadowed(&mut runs, id, &style.used_text_shadows());
 }

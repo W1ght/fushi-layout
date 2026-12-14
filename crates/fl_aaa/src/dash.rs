@@ -21,7 +21,7 @@ use super::geom::distance;
 use super::measure::PathMeasure;
 use super::stroke::{Cap, Join, RecStyle};
 use super::{rect_contour, Path, Pt, Verb};
-use tiny_skia::Transform;
+use tiny_skia_path::Transform;
 
 /// `SkDashPath::kMaxDashCount`。
 const MAX_DASH_COUNT: f32 = 1_000_000.;
@@ -48,13 +48,13 @@ fn is_even(x: usize) -> bool {
 
 /// `SkStrokeRec`：路径效果与描边共用的描边描述。`width` 按 Skia 约定：填充为 −1、hairline 为 0。
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct StrokeRec {
-    pub(crate) style: RecStyle,
-    pub(crate) width: f32,
-    pub(crate) cap: Cap,
-    pub(crate) join: Join,
-    pub(crate) miter: f32,
-    pub(crate) res_scale: f32,
+pub struct StrokeRec {
+    pub style: RecStyle,
+    pub width: f32,
+    pub cap: Cap,
+    pub join: Join,
+    pub miter: f32,
+    pub res_scale: f32,
 }
 
 impl StrokeRec {
@@ -67,7 +67,7 @@ impl StrokeRec {
 
 /// `SkDashImpl`：间隔表与由相位推出的起始参数。
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Dash {
+pub struct Dash {
     intervals: Vec<f32>,
     phase: f32,
     initial_dash_length: f32,
@@ -77,16 +77,16 @@ pub(crate) struct Dash {
 
 /// `SkPathEffectBase::PointData`：`asPoints` 的结果。
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PointData {
+pub struct PointData {
     /// `fSize`：每个点所代表矩形的半宽 / 半高。
-    pub(crate) size: Pt,
+    pub size: Pt,
     /// `fPoints`：完整实段的中点。
-    pub(crate) points: Vec<Pt>,
+    pub points: Vec<Pt>,
     /// `fFirst` / `fLast`：首尾不完整的实段（`SkPath::Rect`），为空时 `None`。
-    pub(crate) first: Option<[f32; 4]>,
-    pub(crate) last: Option<[f32; 4]>,
+    pub first: Option<[f32; 4]>,
+    pub last: Option<[f32; 4]>,
     /// `kCircles_PointFlag`（`onAsPoints` 要求平头，实际恒为 false）。
-    pub(crate) circles: bool,
+    pub circles: bool,
 }
 
 /// `find_first_interval`。
@@ -367,7 +367,7 @@ impl SpecialLineRec {
 
 impl Dash {
     /// `SkDashPathEffect::Make(intervals, phase)`：间隔无效时没有效果。
-    pub(crate) fn new(intervals: &[f32], phase: f32) -> Option<Dash> {
+    pub fn new(intervals: &[f32], phase: f32) -> Option<Dash> {
         if !valid_dash_path(phase, intervals) {
             return None;
         }
@@ -402,7 +402,7 @@ impl Dash {
 
     /// `SkDashImpl::onFilterPath` → `SkDashPath::InternalFilter`（允许改写 `rec`）。
     /// 返回 `None` 表示效果没有接管（调用方改用原路径）；`Some` 为虚线化后的路径。
-    pub(crate) fn filter_path(
+    pub fn filter_path(
         &self,
         src: &Path,
         rec: &mut StrokeRec,
@@ -521,7 +521,7 @@ impl Dash {
 
     /// `SkDashImpl::onAsPoints`：把一条水平 / 竖直的平头虚线拆成等大的点（矩形）与首尾不完整段。
     /// `cull` 为设备空间的裁剪包围盒。
-    pub(crate) fn as_points(
+    pub fn as_points(
         &self,
         src: [Pt; 2],
         rec: &StrokeRec,

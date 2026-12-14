@@ -1,5 +1,5 @@
 //! Skia 路径测量的纯 Rust 逐位移植：`SkContourMeasureIter` / `SkContourMeasure` 与
-//! `SkPathMeasure`，供虚线路径效果（`aaa_dash.rs`）按弧长切段。
+//! `SkPathMeasure`，供虚线路径效果（`dash.rs`）按弧长切段。
 //!
 //! 对照源码：Chrome 158 DEPS 钉的 Skia 提交 `3279352fdf1fbbd01a6dd024a52d3f178a6d5f07`：
 //! - `src/core/SkContourMeasure.cpp`：`tValue2Scalar`（`kMaxTValue = 0x3FFFFFFF`）、

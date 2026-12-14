@@ -55,6 +55,10 @@ optional = true
 version = "0.11.4"
 default-features = false
 
+# fushi-layout 补丁 P3（PATCHES.md）：抗锯齿路径填充的覆盖率用 fl_aaa（Skia AAA 扫描器移植）。
+[dependencies.fl_aaa]
+path = "../../crates/fl_aaa"
+
 [features]
 default = [
     "std",

@@ -9,7 +9,7 @@
 //!   `HLine_` / `Horish_` / `VLine_` / `Vertish_SkAntiHairBlitter`、矩形裁剪）；
 //! - `src/core/SkLineClipper.cpp`：`SkLineClipper::IntersectLine`；
 //! - `src/core/SkGeometry.cpp`：`SkChopCubicAtMaxCurvature` 与 `solve_cubic_poly` 等与描边共用，
-//!   只在 `aaa_geom.rs` 保留一份。
+//!   只在 `geom.rs` 保留一份。
 //!
 //! 语义对应 `skcpu::Draw::drawDevPath` 中 `doFill == false`、paint 抗锯齿的分支，
 //! `SkRasterClip` 为矩形 BW 裁剪。定点运算按 C++ 语义写成 `wrapping_*`（Skia 显式饱和处照抄饱和），
@@ -701,7 +701,7 @@ fn fixed_ceil_to_int(x: i32) -> i32 {
 }
 
 /// `SkScan::AntiHairRect` 的点列：左上、右上、右下、左下，再回到左上的闭合折线，
-/// 交给 `SkScan::AntiHairLine`（裁剪分派在 `aaa_draw.rs` 的 `anti_hair_lines`）。
+/// 交给 `SkScan::AntiHairLine`（裁剪分派在 `draw.rs` 的 `anti_hair_lines`）。
 pub(super) fn rect_polyline(r: [f32; 4]) -> [Pt; 5] {
     let p0 = pt(r[0], r[1]);
     [p0, pt(r[2], r[1]), pt(r[2], r[3]), pt(r[0], r[3]), p0]
@@ -1162,7 +1162,7 @@ mod tests {
     use super::super::blit::MaskRef;
     use super::super::{FillType, Path, RRect};
     use super::*;
-    use tiny_skia::Transform;
+    use tiny_skia_path::Transform;
 
     /// 只记录覆盖率的 sink：每次写像素按调用顺序记成 (x, y, alpha)（`blitAntiV2` / `blitAntiH2`
     /// 经默认实现展开成单像素 `blitAntiH`）。

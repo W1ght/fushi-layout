@@ -9,6 +9,8 @@ body { margin: 8px; font-family: var(--fl-font-hebrew); }
 div { width: 14em; margin: 6px 0; border: 1px solid #555; unicode-bidi: plaintext; }
 .end { direction: rtl; text-align: end; }
 .indent { text-indent: 2em; }
+/* UA 给 pre 的是通用族 monospace，会落到系统等宽字体；改回锁定的希伯来文栈。 */
+pre { font-family: var(--fl-font-hebrew); }
 </style>
 </head>
 <body>

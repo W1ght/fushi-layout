@@ -2,7 +2,7 @@
 //! N32 目标上的纯色 `SkARGB32_Blitter` / `SkARGB32_Opaque_Blitter` / `SkARGB32_Black_Blitter`，
 //! 以及矩形专用扫描器 `SkScan::AntiFillRect`。
 //!
-//! 对照源码同 `aaa.rs`（Chrome 158 钉的 Skia `3279352f`）：
+//! 对照源码同 `lib.rs`（Chrome 158 钉的 Skia `3279352f`）：
 //! - `src/core/SkBlitter.cpp`、`src/core/SkBlitter.h`（`blitAntiRect`、`blitFatAntiRect`、`blitAntiH2`、
 //!   `SkRectClipBlitter`）；
 //! - `src/core/SkBlitter_ARGB32.cpp`、`src/core/SkColorData.h`、`src/opts/SkBlitRow_opts.h`
@@ -16,15 +16,16 @@
 use super::{floor2int, IRect};
 
 /// `MaskAdditiveBlitter` 的掩码：像素 `(x, y)` 位于 `buf[1 + (y - top)·row_bytes + (x - left)]`。
-pub(super) struct MaskRef<'a> {
-    pub(super) buf: &'a [u8],
-    pub(super) left: i32,
-    pub(super) top: i32,
-    pub(super) row_bytes: i32,
+pub struct MaskRef<'a> {
+    pub buf: &'a [u8],
+    pub left: i32,
+    pub top: i32,
+    pub row_bytes: i32,
 }
 
 impl MaskRef<'_> {
-    pub(super) fn get(&self, x: i32, y: i32) -> u8 {
+    /// 像素 `(x, y)` 的覆盖率；越出掩码缓冲区时为 0。
+    pub fn get(&self, x: i32, y: i32) -> u8 {
         let idx = 1_i64
             + i64::from(y.wrapping_sub(self.top)) * i64::from(self.row_bytes)
             + i64::from(x.wrapping_sub(self.left));
@@ -36,7 +37,7 @@ impl MaskRef<'_> {
 }
 
 /// `SkBlitter` 的虚函数接口。`blit_anti_h` 的游程按像素展开（所有实现都逐像素同样处理一个游程）。
-pub(super) trait Sink {
+pub trait Sink {
     fn blit_h(&mut self, x: i32, y: i32, width: i32);
     fn blit_anti_h(&mut self, x: i32, y: i32, aa: &[u8]);
     fn blit_v(&mut self, x: i32, y: i32, height: i32, alpha: u8);
