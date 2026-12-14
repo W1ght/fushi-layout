@@ -2154,6 +2154,201 @@ function installDom(global, native, options) {
     return proxy;
   }
 
+  // ---------- HTMLCollection / HTMLFormControlsCollection（DOM §4.2.10.2、HTML §2.7.3） ----------
+  // form.elements 是活的 HTMLFormControlsCollection：成员是表单所有者为该表单的列出元素（不含
+  // type=image 的 input），在表单根树里按树序（含 form 属性关联的外部控件）；fieldset.elements 是
+  // 活的 HTMLCollection，成员是 fieldset 的列出元素后代（含 type=image）。同一个表单 / fieldset
+  // 返回同一个对象。length、下标、item()、namedItem() 与命名属性每次按当前 DOM 求值。
+  // namedItem：HTMLCollection 取第一个 id 或 name 等于该名的成员；HTMLFormControlsCollection
+  // 恰好一个时返回它，多个时返回表单的 RadioNodeList（与表单命名属性同一个对象，
+  // Blink `HTMLFormElement::GetRadioNodeList`），不查过去名称映射。
+  // 命名属性（CfT 158 实测）：支持的名字按成员顺序先 id 后 name、去重；原型链上已有的名字
+  // （item、length 等）与自有属性优先；命名属性与下标属性都只读、可枚举、可配置，不能写入、
+  // 定义或删除。
+  const collectionState = new NativeWeakMap();
+  const controlCollections = new NativeMap();
+
+  function collectionOf(self) {
+    const st = self !== null && typeof self === 'object' ? weakMapGet(collectionState, self) : undefined;
+    if (st === undefined) throw new intrinsicTypeError('Illegal invocation');
+    return st;
+  }
+
+  function requireArgs(count, method, iface) {
+    if (count < 1) {
+      throw new intrinsicTypeError(
+        "Failed to execute '" + method + "' on '" + iface + "': 1 argument required, but only 0 present.");
+    }
+  }
+
+  // 集合的成员（节点 id，树序）。
+  function collectionMembers(st) {
+    const out = newList();
+    if (st.fieldset) {
+      const found = jsonParse(native.queryAllJson(st.ownerId, LISTED_SELECTOR));
+      for (let i = 0; i < found.length; i++) listPush(out, found[i]);
+      return out;
+    }
+    const listed = treeQuery(treeRoot(st.ownerId), LISTED_SELECTOR);
+    for (let i = 0; i < listed.length; i++) {
+      if (!isImageInput(listed[i]) && listedFormOwner(listed[i]) === st.ownerId) listPush(out, listed[i]);
+    }
+    return out;
+  }
+
+  // 成员里 id 或 name 等于 name 的，树序。
+  function collectionNamed(members, name) {
+    const hits = newList();
+    for (let i = 0; i < members.length; i++) {
+      const id = members[i];
+      if (native.getAttr(id, 'id') === name || native.getAttr(id, 'name') === name) listPush(hits, id);
+    }
+    return hits;
+  }
+
+  // 支持的属性名（DOM §4.2.10.2）：按成员顺序先 id 后 name，跳过空串与重复。
+  function collectionNames(members) {
+    const names = newList();
+    const seen = new NativeMap();
+    for (let i = 0; i < members.length; i++) {
+      const pair = [native.getAttr(members[i], 'id'), native.getAttr(members[i], 'name')];
+      for (let j = 0; j < 2; j++) {
+        const n = pair[j];
+        if (n === null || n === '' || mapGet(seen, n) !== undefined) continue;
+        mapSet(seen, n, true);
+        listPush(names, n);
+      }
+    }
+    return names;
+  }
+
+  // 命名属性的取值：没有成员时为 undefined。
+  function collectionNamedValue(st, name) {
+    if (name === '') return undefined;
+    const hits = collectionNamed(collectionMembers(st), name);
+    if (hits.length === 0) return undefined;
+    if (hits.length > 1 && !st.fieldset) return radioNodeList(st.ownerId, name, false);
+    return wrapNode(hits[0]);
+  }
+
+  class HTMLCollection {
+    constructor(token) {
+      if (token !== nodeListToken) throw new intrinsicTypeError('Illegal constructor');
+    }
+    get length() {
+      return collectionMembers(collectionOf(this)).length;
+    }
+    item(index) {
+      const st = collectionOf(this);
+      requireArgs(arguments.length, 'item', 'HTMLCollection');
+      const members = collectionMembers(st);
+      const i = intrinsicNumber(index) >>> 0;
+      return i < members.length ? wrapNode(members[i]) : null;
+    }
+    namedItem(name) {
+      const st = collectionOf(this);
+      requireArgs(arguments.length, 'namedItem', 'HTMLCollection');
+      const v = collectionNamedValue(st, intrinsicString(name));
+      return v === undefined ? null : v;
+    }
+  }
+  class HTMLFormControlsCollection extends HTMLCollection {
+    constructor(token) {
+      super(token);
+    }
+    namedItem(name) {
+      const st = collectionOf(this);
+      requireArgs(arguments.length, 'namedItem', 'HTMLFormControlsCollection');
+      const v = collectionNamedValue(st, intrinsicString(name));
+      return v === undefined ? null : v;
+    }
+  }
+  // 遗留可迭代：迭代器就是 Array.prototype.values（按 length 与下标逐个读，活的）。
+  objectDefineProperty(HTMLCollection.prototype, intrinsicSymbol.iterator, {
+    __proto__: null, value: intrinsicArray.prototype.values, writable: true, enumerable: false, configurable: true,
+  });
+  for (const ctor of [HTMLCollection, HTMLFormControlsCollection]) {
+    objectDefineProperty(ctor.prototype, intrinsicSymbol.toStringTag, {
+      __proto__: null, value: ctor.name, writable: false, enumerable: false, configurable: true,
+    });
+    objectDefineProperty(global, ctor.name, {
+      __proto__: null, value: ctor, writable: true, enumerable: false, configurable: true,
+    });
+  }
+
+  // ownerId 的 elements 集合（fieldset 为 true 时是 fieldset.elements）。
+  function controlCollection(ownerId, fieldset) {
+    const cached = mapGet(controlCollections, ownerId);
+    if (cached !== undefined) return cached;
+    const st = { __proto__: null, ownerId, fieldset };
+    const inst = fieldset ? new HTMLCollection(nodeListToken) : new HTMLFormControlsCollection(nodeListToken);
+    // 命名属性可见：是支持的名字，且对象自身与原型链上都没有这个属性（WebIDL「命名属性可见性」）。
+    const namedVisible = (target, key) =>
+      typeof key === 'string' && key !== '' && !reflectHasOwn(target, key) &&
+      collectionNamed(collectionMembers(st), key).length > 0;
+    const supported = (key) =>
+      typeof key === 'string' && key !== '' && collectionNamed(collectionMembers(st), key).length > 0;
+    const proxy = new NativeProxy(inst, {
+      __proto__: null,
+      get(target, key, receiver) {
+        const i = arrayIndexOf(key);
+        if (i >= 0) {
+          const members = collectionMembers(st);
+          return i < members.length ? wrapNode(members[i]) : undefined;
+        }
+        if (namedVisible(target, key)) return collectionNamedValue(st, key);
+        return reflectGet(target, key, receiver);
+      },
+      has(target, key) {
+        const i = arrayIndexOf(key);
+        if (i >= 0) return i < collectionMembers(st).length;
+        return reflectHasOwn(target, key) || supported(key);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        const i = arrayIndexOf(key);
+        if (i >= 0) {
+          const members = collectionMembers(st);
+          if (i >= members.length) return undefined;
+          return { __proto__: null, value: wrapNode(members[i]), writable: false, enumerable: true, configurable: true };
+        }
+        const own = objectGetOwnPropertyDescriptor(target, key);
+        if (own !== undefined) return own;
+        if (!namedVisible(target, key)) return undefined;
+        return { __proto__: null, value: collectionNamedValue(st, key), writable: false, enumerable: true, configurable: true };
+      },
+      ownKeys(target) {
+        const members = collectionMembers(st);
+        const names = collectionNames(members);
+        const own = reflectOwnKeys(target);
+        const out = newList();
+        for (let i = 0; i < members.length; i++) listPush(out, intrinsicString(i));
+        for (let i = 0; i < names.length; i++) {
+          if (namedVisible(target, names[i])) listPush(out, names[i]);
+        }
+        for (let i = 0; i < own.length; i++) listPush(out, own[i]);
+        return toScriptArray(out);
+      },
+      set(target, key, value, receiver) {
+        if (arrayIndexOf(key) >= 0 || namedVisible(target, key)) return false;
+        return reflectSet(target, key, value, receiver);
+      },
+      defineProperty(target, key, desc) {
+        if (arrayIndexOf(key) >= 0) return false;
+        if (supported(key) && !objectHasOwn(target, key)) return false;
+        return reflectDefineProperty(target, key, desc);
+      },
+      deleteProperty(target, key) {
+        const i = arrayIndexOf(key);
+        if (i >= 0) return i >= collectionMembers(st).length;
+        if (namedVisible(target, key)) return false;
+        return reflectDeleteProperty(target, key);
+      },
+    });
+    weakMapSet(collectionState, proxy, st);
+    mapSet(controlCollections, ownerId, proxy);
+    return proxy;
+  }
+
   // HTML §4.10.3 HTMLFormElement 的 named getter：候选先取 elements 集合里的同名元素，没有时取 img；
   // 没有候选时查过去名称映射；多个候选返回 RadioNodeList；恰好一个时记进过去名称映射再返回它。
   function formNamedItem(formId, name) {
@@ -2850,6 +3045,7 @@ function installDom(global, native, options) {
     pastNamesDetaching,
     pastNamesDetachingChildren,
     pastNamesRecheck,
+    controlCollection,
   });
 
   // ---------- 调用栈不暴露垫片函数 ----------

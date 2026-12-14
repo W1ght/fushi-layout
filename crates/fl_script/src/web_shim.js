@@ -30,6 +30,8 @@ function installWebApis(api) {
     devicePixelRatio,
     // 表单过去名称映射的维护（dom_shim.js）：摘下节点之前、树或属性变更之后各调一次。
     pastNamesDetaching, pastNamesDetachingChildren, pastNamesRecheck,
+    // form.elements / fieldset.elements 的活集合（dom_shim.js）。
+    controlCollection,
   } = api;
 
   // ---------- 捕获内建 ----------
@@ -1970,9 +1972,12 @@ function installWebApis(api) {
     const f = this.parentElement === null ? null : this.parentElement.closest('form');
     return f;
   });
+  // HTML §4.10.3 / §4.10.15：form.elements 是 HTMLFormControlsCollection，fieldset.elements 是
+  // HTMLCollection，都是活的且每次返回同一个对象（dom_shim.js 的 controlCollection）。
   defineAccessor(htmlProto, 'elements', function () {
-    if (tagOf(this) !== 'form' && tagOf(this) !== 'fieldset') return undefined;
-    return this.querySelectorAll('input, select, textarea, button, fieldset, output, object');
+    const t = tagOf(this);
+    if (t !== 'form' && t !== 'fieldset') return undefined;
+    return controlCollection(thisId(this), t === 'fieldset');
   });
   defineMethod(htmlProto, 'submit', function submit() {
     thisId(this);

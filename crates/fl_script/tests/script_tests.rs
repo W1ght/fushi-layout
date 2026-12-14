@@ -3776,3 +3776,96 @@ fn form_past_names_map_follows_form_owner_changes() {
     ];
     assert_eq!(got.lines().collect::<Vec<_>>(), want);
 }
+
+/// form.elements 是活的 HTMLFormControlsCollection（HTML §4.10.3、§2.7.3）：列出元素（不含 type=image
+/// 的 input，含 form 属性关联的外部控件）按树序，同一个对象；namedItem 多个候选时返回表单的
+/// RadioNodeList（与 f.r 同一个对象），没有候选时为 null（不查过去名称映射，不含 img）；命名属性
+/// 按先 id 后 name 列出。fieldset.elements 是 HTMLCollection。期望值全部取自 CfT 158 实测。
+#[test]
+fn form_elements_is_a_live_html_form_controls_collection() {
+    let mut sess = session(
+        r#"<html><body><form id="f"><input type="radio" name="r" value="a"><input type="radio" name="r" value="b"><input type="radio" id="r"><fieldset name="fs"><input type="text" name="t" id="t1" value="t1"><output name="o"></output></fieldset><input type="text" name="t" value="t2"><input type="image" name="im"><img name="p"><object name="ob"></object><select name="s"><option>x</option></select><textarea name="ta"></textarea><button name="bt">b</button><input type="text" id="dual" name="dn"><label name="lab">l</label></form><input type="radio" name="r" value="z" form="f"><form id="g"><input type="radio" name="r" value="g1" checked></form><input type="radio" name="r" value="nf1"><input type="radio" name="r" value="nf2" checked><input type="radio" name="R" value="nf3" checked></body></html>"#,
+    );
+    let got = sess
+        .eval_script(
+            r#"(() => { const L = [];
+const log = (k, v) => L.push(k + '=' + (typeof v === 'string' ? JSON.stringify(v) : String(v)));
+const f = document.getElementById('f'); const e = f.elements;
+log('tag', Object.prototype.toString.call(e)); log('ctor', e.constructor.name);
+log('isHC', e instanceof HTMLCollection); log('proto', Object.getPrototypeOf(HTMLFormControlsCollection.prototype) === HTMLCollection.prototype);
+log('same', f.elements === f.elements); log('len', e.length);
+log('list', Array.from(e, x => x.tagName.toLowerCase() + ':' + (x.name || x.id)).join());
+log('item0', e.item(0) === e[0]); log('item99', e.item(99)); log('idx99', e[99]); log('itemNeg', e.item(-1)); log('itemStr', e.item('1') === e[1]);
+log('nR', Object.prototype.toString.call(e.namedItem('r'))); log('nRsame', e.namedItem('r') === f.r); log('nRlen', e.namedItem('r').length);
+log('nRprop', e.r === f.r); log('nT', Object.prototype.toString.call(e.t)); log('nT1', e.namedItem('t1') === document.getElementById('t1'));
+log('nNone', e.namedItem('zz')); log('nNoneProp', e.zz); log('nEmpty', e.namedItem('')); log('nIm', e.namedItem('im')); log('nP', e.namedItem('p')); log('nLab', e.namedItem('lab'));
+log('nDual', e.namedItem('dual') === e.namedItem('dn')); log('nFs', e.fs && e.fs.tagName);
+log('keys', Object.keys(e).join()); log('own', Object.getOwnPropertyNames(e).join());
+log('inR', 'r' in e); log('in0', '0' in e); log('inZZ', 'zz' in e);
+log('desc0', JSON.stringify(Object.getOwnPropertyDescriptor(e, '0') && Object.getOwnPropertyDescriptor(e, '0').writable));
+log('descR', JSON.stringify(Object.getOwnPropertyDescriptor(e, 'dn') && [Object.getOwnPropertyDescriptor(e, 'dn').enumerable, Object.getOwnPropertyDescriptor(e, 'dn').writable]));
+try { e[0] = 1; log('set0', e[0].tagName); } catch (x) { log('set0', x.constructor.name); }
+e.foo = 1; log('expando', e.foo);
+e.item = 5; log('shadowItem', typeof e.item);
+const n = document.createElement('input'); n.name = 'nn'; f.appendChild(n); log('liveLen', e.length); log('liveNamed', e.nn === n);
+n.remove(); log('liveRm', e.length);
+log('fsEl', Object.prototype.toString.call(f.querySelector('fieldset').elements)); log('fsLen', f.querySelector('fieldset').elements.length);
+log('fsNamed', f.querySelector('fieldset').elements.namedItem('t').tagName);
+try { new HTMLFormControlsCollection(); } catch (x) { log('ctorCall', x.constructor.name); }
+log('iter', typeof e[Symbol.iterator]); log('forEach', typeof e.forEach);
+log('nItemNamed', e.namedItem.length + '/' + e.item.length);
+log('hcGlobal', typeof HTMLCollection);
+return L.join('\n'); })()"#,
+        )
+        .unwrap();
+    let want = [
+        r#"tag="[object HTMLFormControlsCollection]""#,
+        r#"ctor="HTMLFormControlsCollection""#,
+        r#"isHC=true"#,
+        r#"proto=true"#,
+        r#"same=true"#,
+        r#"len=13"#,
+        r#"list="input:r,input:r,input:r,fieldset:fs,input:t,output:o,input:t,object:ob,select:s,textarea:ta,button:bt,input:dn,input:r""#,
+        r#"item0=true"#,
+        r#"item99=null"#,
+        r#"idx99=undefined"#,
+        r#"itemNeg=null"#,
+        r#"itemStr=true"#,
+        r#"nR="[object RadioNodeList]""#,
+        r#"nRsame=true"#,
+        r#"nRlen=4"#,
+        r#"nRprop=true"#,
+        r#"nT="[object RadioNodeList]""#,
+        r#"nT1=true"#,
+        r#"nNone=null"#,
+        r#"nNoneProp=undefined"#,
+        r#"nEmpty=null"#,
+        r#"nIm=null"#,
+        r#"nP=null"#,
+        r#"nLab=null"#,
+        r#"nDual=true"#,
+        r#"nFs="FIELDSET""#,
+        r#"keys="0,1,2,3,4,5,6,7,8,9,10,11,12,r,fs,t1,t,o,ob,s,ta,bt,dual,dn""#,
+        r#"own="0,1,2,3,4,5,6,7,8,9,10,11,12,r,fs,t1,t,o,ob,s,ta,bt,dual,dn""#,
+        r#"inR=true"#,
+        r#"in0=true"#,
+        r#"inZZ=false"#,
+        r#"desc0="false""#,
+        r#"descR="[true,false]""#,
+        r#"set0="INPUT""#,
+        r#"expando=1"#,
+        r#"shadowItem="number""#,
+        r#"liveLen=14"#,
+        r#"liveNamed=true"#,
+        r#"liveRm=13"#,
+        r#"fsEl="[object HTMLCollection]""#,
+        r#"fsLen=2"#,
+        r#"fsNamed="INPUT""#,
+        r#"ctorCall="TypeError""#,
+        r#"iter="function""#,
+        r#"forEach="undefined""#,
+        r#"nItemNamed="1/undefined""#,
+        r#"hcGlobal="function""#,
+    ];
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
+}
