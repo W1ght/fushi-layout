@@ -16,9 +16,9 @@ use fl_engine::ruby::{
 };
 use fl_engine::style::{LineBreak, MatrixInjection, TextTransform, WhiteSpace, WordBreak};
 use fl_engine::text::{
-    apply_text_transform, is_vertical_upright, is_word_separator, line_break_opportunities,
-    line_break_opportunities_for_lang, line_break_opportunities_with_white_space,
-    segment_graphemes,
+    apply_overflow_cluster_floor, apply_text_transform, is_vertical_upright, is_word_separator,
+    line_break_opportunities, line_break_opportunities_for_lang,
+    line_break_opportunities_with_white_space, segment_graphemes,
 };
 use fl_engine::vertical_orientation::{vertical_orientation, VerticalOrientation};
 use fl_engine::{render_html, RenderOptions};
@@ -919,6 +919,23 @@ fn join_breaks(
     lang: Option<&str>,
 ) -> String {
     let breaks = line_break_opportunities_for_lang(text, line_break, word_break, lang);
+    join_at(text, breaks)
+}
+
+/// 同 [`join_breaks`]，但按每一行都溢出（`width: 0`）时 Blink 实际取用的断点拼接：
+/// 字形簇内只剩最后一个标量前可断（见 `apply_overflow_cluster_floor`）。
+fn join_zero_width_breaks(
+    text: &str,
+    line_break: LineBreak,
+    word_break: WordBreak,
+    lang: Option<&str>,
+) -> String {
+    let mut breaks = line_break_opportunities_for_lang(text, line_break, word_break, lang);
+    apply_overflow_cluster_floor(text, &mut breaks);
+    join_at(text, breaks)
+}
+
+fn join_at(text: &str, breaks: std::collections::BTreeSet<usize>) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let mut prev: usize = 0;
     for pos in breaks {
@@ -1425,26 +1442,27 @@ fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
         "co-|operate"
     );
     assert_eq!(
-        join_breaks("น้ำใจดีมาก", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        join_zero_width_breaks("น้ำใจดีมาก", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
         "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
     );
     assert_eq!(
-        join_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        join_zero_width_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
         "กิ|้"
     );
-    // SA 簇末标量单独换行（Chrome 160 width:0 实测）：老挝、缅文与 Chrome 一致。
+    // SA 簇末标量单独换行（Chrome 160 width:0 实测）：老挝、缅文与 Chrome 一致。width:0 时每行都
+    // 溢出，Blink 只在行首所在字形簇的最后一个字符之后找断点。
     assert_eq!(
-        join_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
+        join_zero_width_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
         "မ|ြ|န|်|မ|ာ"
     );
     assert_eq!(
-        join_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
+        join_zero_width_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
         "ນ້|ຳ|ໃ|ຈ"
     );
     // 高棉 coeng（隐形叠加符）前不断，下一行不会以孤立的 U+17D2 开头。按 Unicode 17.0 GB9c，
     // coeng 与后一个辅音同簇，结果与 Chrome 160 width:0 实测一致。
     assert_eq!(
-        join_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
+        join_zero_width_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
         "ក្|ក|ខ្ម|ែ|រ"
     );
     assert_eq!(

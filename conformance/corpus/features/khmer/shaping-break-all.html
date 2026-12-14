@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="km">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="khmer/shaping">
+<title>Khmer break-all around coeng subscripts follows shaped glyph clusters</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-khmer); }
+.ba { word-break: break-all; }
+.zero { width: 0; }
+.w1 { width: 1.4em; }
+</style>
+</head>
+<body>
+<!-- coeng 把后一个辅音接成下标、前置元音重排，同一字形簇内的断行机会只剩最后一个 -->
+<p class="ba zero">ក្កខ្មែរស្ត្រីកញ្ញាព្រះអាទិត្យ</p>
+<p class="ba w1">ក្កខ្មែរស្ត្រីកញ្ញាព្រះអាទិត្យ</p>
+</body>
+</html>

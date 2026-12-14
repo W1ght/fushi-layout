@@ -71,7 +71,7 @@ Third-party code and data keep their original licenses:
 
 - The crates vendored under `third_party/*` keep their upstream licenses; the `LICENSE*` files and `Cargo.toml` in each directory are authoritative. kurbo, resvg, svgtypes and usvg are MIT OR Apache-2.0; pxfm is BSD-3-Clause OR Apache-2.0; tiny-skia and tiny-skia-path are BSD-3-Clause; rquickjs-sys is MIT.
 - rquickjs-sys bundles QuickJS-ng (MIT, `third_party/rquickjs-sys/quickjs/LICENSE`). Its `src/det_math.rs` ports math code from V8's `src/base/ieee754.cc` (V8 BSD-3-Clause, plus the Sun fdlibm notice that file carries). Its `src/glibc_tanh.rs` ports fdlibm `s_tanh.c` / `s_expm1.c` as shipped in glibc 2.43, under the Sun fdlibm notice, including Naohiko Shimizu's 1997 modification.
-- Dictionary data embedded in the engine, such as `crates/fl_engine/data/lao` and `crates/fl_engine/data/khmer`, is covered by the `LICENSE` file in each directory (Unicode-3.0 / ICU).
+- Dictionary data embedded in the engine, such as `crates/fl_engine/data/thai`, `crates/fl_engine/data/lao`, `crates/fl_engine/data/burmese` and `crates/fl_engine/data/khmer`, is covered by the `LICENSE` file in each directory (Unicode-3.0 / ICU).
 
 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) lists every crate linked into the engine binary, including the extra crates of the optional `windows-skia` feature, with its version, SPDX license, copyright lines and full license text. Regenerate it with `node tools/third_party_notices.mjs` after dependency changes. The test fonts are under OFL-1.1. They are downloaded by script, are not stored in the repo, and are not part of the binary.
 

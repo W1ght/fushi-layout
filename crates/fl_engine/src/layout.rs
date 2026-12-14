@@ -5805,6 +5805,17 @@ impl<'a> LayoutContext<'a> {
             let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
             let mut best: Option<(usize, Option<NodeId>)> = None;
             let mut first_overflow: Option<(usize, Option<NodeId>)> = None;
+            // 行内项 `idx` 之后是否为（未被连字符推迟的）断行机会。
+            let soft_break_after = |idx: usize| {
+                break_bytes.contains(&items[idx].buf_end)
+                    && !(idx == line_start
+                        && self.style(items[idx].owner_elem).word_break == WordBreak::BreakAll
+                        && container_style.line_break != crate::style::LineBreak::Anywhere
+                        && crate::text::joins_initial_hyphen(
+                            &items[idx].shaped_text,
+                            &logical_buf[items[idx].buf_end..],
+                        ))
+            };
             let mut idx = line_start;
             while idx < items.len() {
                 let next_idx = idx + 1;
@@ -5821,16 +5832,7 @@ impl<'a> LayoutContext<'a> {
                 let is_break_after = next_idx == items.len()
                     || forced
                     || atomic_break(&items[idx], &items[next_idx])
-                    || (!defer_to_hyphen
-                        && break_bytes.contains(&items[idx].buf_end)
-                        && !(idx == line_start
-                            && self.style(items[idx].owner_elem).word_break
-                                == WordBreak::BreakAll
-                            && container_style.line_break != crate::style::LineBreak::Anywhere
-                            && crate::text::joins_initial_hyphen(
-                                &items[idx].shaped_text,
-                                &logical_buf[items[idx].buf_end..],
-                            )))
+                    || (!defer_to_hyphen && soft_break_after(idx))
                     || hyphen.is_some();
                 if is_break_after {
                     let mut fit_end =
@@ -5883,7 +5885,34 @@ impl<'a> LayoutContext<'a> {
                         OverflowWrap::BreakWord => !for_min_content,
                         OverflowWrap::Normal => false,
                     };
-                    let (legal_end, legal_hyphen) = first_overflow.unwrap_or((items.len(), None));
+                    // Blink `ShapingLineBreaker::ShapeLine`：溢出时从候选断点
+                    // `max(candidate_break, start + 1)` 起找下一个断行机会，候选断点之前（与行首
+                    // 同在一个字形簇里）的机会被跳过。min-content 走 Blink
+                    // `HandleTextForFastMinContent`，逐个断行机会量词宽，不经过这一步。
+                    let (legal_end, legal_hyphen) = match first_overflow {
+                        Some((end, hyphen)) if !vertical && !for_min_content => {
+                            let floor =
+                                self.overflow_break_floor(items, line_start, end, max_inline_size);
+                            if end > floor {
+                                (end, hyphen)
+                            } else {
+                                (floor..items.len())
+                                    .find_map(|idx| {
+                                        let next_idx = idx + 1;
+                                        let hyphen = hyphen_after(line_start, idx);
+                                        (next_idx == items.len()
+                                            || items[idx].is_forced_break()
+                                            || items[idx].ends_line_in_ruby()
+                                            || atomic_break(&items[idx], &items[next_idx])
+                                            || soft_break_after(idx)
+                                            || hyphen.is_some())
+                                        .then_some((next_idx, hyphen))
+                                    })
+                                    .unwrap_or((items.len(), None))
+                            }
+                        }
+                        other => other.unwrap_or((items.len(), None)),
+                    };
                     if allow_midword && legal_end > line_start + 1 {
                         let mut fit_end = line_start + 1;
                         while fit_end < legal_end {
@@ -5913,6 +5942,127 @@ impl<'a> LayoutContext<'a> {
             line_start = end;
         }
         lines
+    }
+
+    /// Blink `ShapingLineBreaker::ShapeLine` 溢出时的断点下限：返回允许在其后断行的最小行内项下标。
+    ///
+    /// Blink 先取候选断点 `candidate_break = ShapeResult::CachedOffsetForPosition(行首 x + 可用宽度)`，
+    /// 即 x 位置不超过该值的最后一个字符；首个合法断点放不下（溢出）时改从
+    /// `max(candidate_break, start + 1)` 起找下一个断行机会。字符的 x 位置按
+    /// `ShapeResult::ComputePositionData`：同一字形簇（HarfBuzz cluster）的字符共用簇首 x，
+    /// 没有自己字形的字符沿用前一个字形的 x，均取 LayoutUnit 上取整。于是可用宽度很小时，与行首
+    /// 同在一个字形簇里（或其后紧跟零宽字形）的字符都不超过阈值，簇内更早的断行机会被跳过；行从
+    /// 簇中间开始时行首 x 仍是簇首 x。break-all 下 SA 字素簇内每个标量前都是断行机会，窄行里
+    /// 实际取用哪一个由此决定，结果取决于字体的整形。
+    ///
+    /// x 位置取自与行首同元素、不含空格的连续文本（Blink 的 `ShapeResult` 覆盖整个文本项，字形簇
+    /// 不会跨过空格）：向前最多回溯 [`OVERFLOW_CLUSTER_WINDOW`] 项找到簇首，向后整形到首个溢出断点
+    /// 之后同样多项。`overflow_end` 是首个溢出的合法断点（断在 `overflow_end - 1` 之后）。从右到左
+    /// 的文字与竖排不在此建模，返回 `line_start`（不加限制）。
+    fn overflow_break_floor(
+        &self,
+        items: &[InlineItem],
+        line_start: usize,
+        overflow_end: usize,
+        available: f64,
+    ) -> usize {
+        let first = &items[line_start];
+        if !first.is_plain_text() || first.is_space() {
+            return line_start;
+        }
+        let owner = first.owner_elem;
+        if self.style(owner).direction == Direction::Rtl {
+            return line_start;
+        }
+        let same_text = |item: &InlineItem| {
+            item.is_plain_text() && !item.is_space() && item.owner_elem == owner
+        };
+        let mut window_start = line_start;
+        while window_start > 0
+            && line_start - window_start < OVERFLOW_CLUSTER_WINDOW
+            && same_text(&items[window_start - 1])
+        {
+            window_start -= 1;
+        }
+        let limit = (overflow_end + OVERFLOW_CLUSTER_WINDOW).min(items.len());
+        let mut window_end = line_start + 1;
+        while window_end < limit && same_text(&items[window_end]) {
+            window_end += 1;
+        }
+        let indices: Vec<usize> = (window_start..window_end).collect();
+        let subruns = self.split_indexed_style_font_runs(items, &indices, false);
+
+        // (行内项下标, 字符在行内项文本中的字节偏移, x 位置)，按逻辑顺序。
+        let mut chars: Vec<(usize, usize, f64)> = Vec::new();
+        let mut total = 0.0_f64;
+        let mut last_x = 0.0_f64;
+        for sub in &subruns {
+            let first_idx = sub.item_indices[0];
+            let end_idx = sub.item_indices.last().map_or(first_idx, |&last| last) + 1;
+            let shaped = self.measure_subrun(
+                sub,
+                false,
+                prev_line_char(items, first_idx),
+                next_line_char(items, end_idx),
+                &items[first_idx],
+            );
+            let starts: Vec<usize> = sub.text.char_indices().map(|(at, _)| at).collect();
+            let mut xs = vec![0.0_f64; starts.len()];
+            let mut next = 0usize;
+            for glyph in &shaped.glyphs {
+                let ci = starts.partition_point(|&at| at < glyph.cluster_byte);
+                if ci >= starts.len() {
+                    continue;
+                }
+                // 字形簇顺序倒退（双向重排等）时不按从左到右的位置表求值。
+                if ci + 1 < next {
+                    return line_start;
+                }
+                if next <= ci {
+                    for x in &mut xs[next..ci] {
+                        *x = last_x;
+                    }
+                    last_x = ceil_layout_unit(total);
+                    xs[ci] = last_x;
+                }
+                total += glyph.x_advance;
+                next = ci + 1;
+            }
+            for x in xs.iter_mut().skip(next) {
+                *x = last_x;
+            }
+            for (&at, &x) in starts.iter().zip(&xs) {
+                let local = sub.local_ranges.partition_point(|&(_, end)| end <= at);
+                if let (Some(&item), Some(&(item_start, _))) =
+                    (sub.item_indices.get(local), sub.local_ranges.get(local))
+                {
+                    chars.push((item, at - item_start, x));
+                }
+            }
+        }
+        let Some(start_x) = chars
+            .iter()
+            .find(|&&(item, _, _)| item == line_start)
+            .map(|&(_, _, x)| x)
+        else {
+            return line_start;
+        };
+        // Blink `AvailableWidthToFit()` 另加 1 个 LayoutUnit 的容差。
+        let threshold = start_x + available + 1.0 / 64.0;
+        // 整个窗口都放得下时不是字形簇造成的溢出，不加限制。
+        if threshold >= total {
+            return line_start;
+        }
+        let Some(&(item, offset, _)) = chars.iter().rev().find(|&&(_, _, x)| x <= threshold) else {
+            return line_start;
+        };
+        // 候选断点是字符 `offset` 之前的位置：它是行内项首字符时可断在前一项之后。
+        let floor = if offset == 0 {
+            item.saturating_sub(1)
+        } else {
+            item
+        };
+        floor.max(line_start)
     }
 
     /// 按各行内元素的样式过滤整段断点底稿，结果写入 `out` 在 `span` 内的部分。
@@ -6591,13 +6741,16 @@ impl<'a> LayoutContext<'a> {
                         } else {
                             std::mem::take(&mut mapped[cluster_idx])
                         };
+                        // break-all 下 SA 字素簇内每个标量前都是断行机会（Blink 类对表）。
+                        // 拆成多个行内项，同一行上的片段仍合并整形；窄行里取用哪一个由
+                        // `overflow_break_floor` 按字形簇判定。
                         let split = if !vertical
                             && style.word_break == crate::style::WordBreak::BreakAll
                             && style.line_break != crate::style::LineBreak::Anywhere
                         {
-                            crate::text::complex_break_tail(&transformed)
+                            crate::text::complex_break_offsets(&transformed)
                         } else {
-                            None
+                            Vec::new()
                         };
                         let text = if is_shy { "" } else { &transformed };
                         let mut from = 0;
@@ -9851,6 +10004,10 @@ fn record_inline_bound(bounds: &mut BTreeMap<NodeId, Rect>, elem: NodeId, rect: 
         .and_modify(|b| *b = union_rect(*b, rect))
         .or_insert(rect);
 }
+
+/// [`LayoutContext::overflow_break_floor`] 在行首前后整形的行内项数上限。字形簇（含音节重排合并的
+/// 缅、高棉文簇）远短于此，限制只用于避免长串无空格文本在每次溢出时整段重新整形。
+const OVERFLOW_CLUSTER_WINDOW: usize = 16;
 
 fn prev_line_char(items: &[InlineItem], idx: usize) -> Option<char> {
     if idx == 0 {

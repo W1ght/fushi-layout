@@ -1019,6 +1019,29 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
 5. 编入二进制的数据文件（crates/fl_engine/data/*，按各目录 LICENSE）
 ==============================================================================
 
+--- crates/fl_engine/data/burmese
+    许可证全文：[T33]（crates/fl_engine/data/burmese/LICENSE 原文）
+    版权：
+      Copyright © 2016-2025 Unicode, Inc.
+      Copyright (c) 1995-2016 International Business Machines Corporation and others
+      Copyright (C) 2006-2008, Google Inc.
+      Copyright (c) 1999 TaBE Project.
+      Copyright (c) 1999 Pai-Hsiang Hsiao.
+      Copyright (c) 1999 Computer Systems and Communication Lab,
+      Copyright 1996 Chih-Hao Tsai @ Beckman Institute,
+      Copyright 2000, 2001, 2002, 2003 Nara Institute of Science
+      Copyright (C) 2016 and later: Unicode, Inc. and others.
+      Copyright (c) 2015 International Business Machines Corporation
+      Copyright (C) 2013 Brian Eugene Wilson, Robert Martin Campbell.
+      Copyright (c) 2014 International Business Machines Corporation
+      Copyright (c) 2013, LeRoy Benjamin Sharon
+      Copyright 2006-2011, the V8 project authors. All rights reserved.
+      Copyright (c) 2013-2022 Niels Lohmann
+      Copyright © 2004 Scott James Remnant <scott@netsplit.com>.
+      Copyright © 2012-2015 Dan Nicholson <dbn.lists@gmail.com>
+      Copyright 1991 by the Massachusetts Institute of Technology
+      Copyright (c) 1997-date Stuart Langridge
+
 --- crates/fl_engine/data/khmer
     许可证全文：[T33]（crates/fl_engine/data/khmer/LICENSE 原文）
     版权：
@@ -1044,6 +1067,29 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
 
 --- crates/fl_engine/data/lao
     许可证全文：[T33]（crates/fl_engine/data/lao/LICENSE 原文）
+    版权：
+      Copyright © 2016-2025 Unicode, Inc.
+      Copyright (c) 1995-2016 International Business Machines Corporation and others
+      Copyright (C) 2006-2008, Google Inc.
+      Copyright (c) 1999 TaBE Project.
+      Copyright (c) 1999 Pai-Hsiang Hsiao.
+      Copyright (c) 1999 Computer Systems and Communication Lab,
+      Copyright 1996 Chih-Hao Tsai @ Beckman Institute,
+      Copyright 2000, 2001, 2002, 2003 Nara Institute of Science
+      Copyright (C) 2016 and later: Unicode, Inc. and others.
+      Copyright (c) 2015 International Business Machines Corporation
+      Copyright (C) 2013 Brian Eugene Wilson, Robert Martin Campbell.
+      Copyright (c) 2014 International Business Machines Corporation
+      Copyright (c) 2013, LeRoy Benjamin Sharon
+      Copyright 2006-2011, the V8 project authors. All rights reserved.
+      Copyright (c) 2013-2022 Niels Lohmann
+      Copyright © 2004 Scott James Remnant <scott@netsplit.com>.
+      Copyright © 2012-2015 Dan Nicholson <dbn.lists@gmail.com>
+      Copyright 1991 by the Massachusetts Institute of Technology
+      Copyright (c) 1997-date Stuart Langridge
+
+--- crates/fl_engine/data/thai
+    许可证全文：[T33]（crates/fl_engine/data/thai/LICENSE 原文）
     版权：
       Copyright © 2016-2025 Unicode, Inc.
       Copyright (c) 1995-2016 International Business Machines Corporation and others
@@ -2931,7 +2977,7 @@ software is freely granted, provided that this notice
 is preserved.
 
 [T33] Unicode-3.0
-适用于：crates/fl_engine/data/khmer、crates/fl_engine/data/lao
+适用于：crates/fl_engine/data/burmese、crates/fl_engine/data/khmer、crates/fl_engine/data/lao、crates/fl_engine/data/thai
 ------------------------------------------------------------------------------
 UNICODE LICENSE V3
 

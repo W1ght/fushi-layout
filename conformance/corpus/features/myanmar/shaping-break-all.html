@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="my">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="myanmar/shaping">
+<title>Myanmar break-all inside syllables follows shaped glyph clusters</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-myanmar); }
+.ba { word-break: break-all; }
+.zero { width: 0; }
+.w1 { width: 1.4em; }
+</style>
+</head>
+<body>
+<!-- 重排（前置元音、kinzi、叠写辅音）会把整个音节并成一个字形簇，簇内更早的机会被跳过 -->
+<p class="ba zero">ကျွန်တော်ပေါင်းမြန်မာအင်္ဂလိပ်သင်္ချိုင်းပစ္စည်းမန္တလေး</p>
+<p class="ba w1">ကျွန်တော်ပေါင်းမြန်မာအင်္ဂလိပ်သင်္ချိုင်းပစ္စည်းမန္တလေး</p>
+</body>
+</html>

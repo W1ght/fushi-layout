@@ -25,7 +25,8 @@ use fl_engine::glyph_metrics::GlyphMetricsBackend;
 use fl_engine::pipeline;
 use fl_engine::style::{LineBreak, MatrixInjection, WhiteSpace, WordBreak};
 use fl_engine::text::{
-    line_break_opportunities_with_white_space, resegment_dictionary_at_line_start,
+    apply_overflow_cluster_floor, line_break_opportunities_with_white_space,
+    resegment_dictionary_at_line_start,
 };
 use fl_engine::RenderOptions;
 mod layers;
@@ -476,6 +477,9 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
         }
         if zero_width && !matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre) {
             apply_zero_width_dictionary_line_starts(text, lb, wb, lang, &mut breaks);
+            // 每一行都溢出：Blink 只在行首所在字形簇的最后一个字符之后找断点。探针不整形，
+            // 字形簇按不依赖字体的近似（见 fallback_glyph_cluster_ends）。
+            apply_overflow_cluster_floor(text, &mut breaks);
         }
         let indices: Vec<String> = breaks
             .into_iter()

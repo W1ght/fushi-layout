@@ -1,0 +1,10 @@
+# 泰文断行词典
+
+对照环境为 Chrome for Testing 158.0.8127.88。[Chromium DEPS](https://chromium.googlesource.com/chromium/src/+/refs/tags/158.0.8127.88/DEPS) 锁定 ICU 提交 `c670d124c9b6aa92c0b492cf543808300e0e6103`（ICU 78.2）。
+
+- [thaidict.txt 原文件](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/data/brkitr/dictionaries/thaidict.txt) 按原始 UTF-8 字节整体压缩为 `thaidict.txt.zlib`，保留原文件内的版权声明。解压后为 493054 字节，SHA-256 为 `3166abde40c0f44ab91c28f5ce96d7d1472cb7882e1c0bda0a72f8f69dba4274`。单测 `matches_chromium_dictionary` 校验该值。
+- [上游许可与第三方声明](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/LICENSE) 原样保留在 [LICENSE](LICENSE)，与 [../lao/LICENSE](../lao/LICENSE) 相同。
+- Chromium 的 [README.chromium](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/README.chromium) 未改动泰文词表；[patches/lstm.patch](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/patches/lstm.patch) 从 `brkitr/root.txt` 删掉了泰文与缅文的 LSTM 模型，[root.txt](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/data/brkitr/root.txt) 只剩 `Thai:process(dependency){"thaidict.dict"}`，所以断行走 `ThaiBreakEngine` 词典引擎。数据构建参数见 [BUILDRULES.py](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/data/BUILDRULES.py)：`--bytes --transform offset-0x0e00`。
+- 切分算法移植自同一提交的 [dictbe.cpp](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/common/dictbe.cpp)（`ThaiBreakEngine`，含 ฯ、ๆ 后缀处理）与 [dictionarydata.cpp](https://chromium.googlesource.com/chromium/deps/icu/+/c670d124c9b6aa92c0b492cf543808300e0e6103/source/common/dictionarydata.cpp)（`BytesDictionaryMatcher::matches`），实现见 `src/text/dictbe.rs` 与 `src/text/thai.rs`。ICU4X 内置的是另一份词表，切分结果与 Chromium 不同。
+
+更新浏览器时核对新版本 DEPS、README.chromium、lstm.patch 与 root.txt、dictbe.cpp 的泰文参数与许可。下载原文件后使用 Python 的 `zlib.compress(raw, 9)` 压缩字节，按未压缩文件计算并更新校验值。
