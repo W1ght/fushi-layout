@@ -636,8 +636,35 @@ async function snapshot(cdp, sid, caseId, variant, ctx) {
   await assertLockedFonts(cdp, sid);
   const tree = await evaluateString(cdp, sid, EXTRACT_JS);
   const dump = buildDump({ ...ctx, caseId, variant }, JSON.parse(tree));
+  await repaintWholeView(cdp, sid, contextId);
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
   return { dump, png: Buffer.from(shot.data, 'base64') };
+}
+
+/**
+ * 截图前让整个视图重新绘制一遍，使 L2 只取决于最终的 DOM，与此前经过了哪些帧无关。
+ *
+ * 合成器按失效区域增量光栅化：没有失效的图块沿用旧像素。字形墨迹会略微伸出行盒，脚本陆续插入、
+ * 挪动文本行时，失效区域不一定盖住旧墨迹，旧帧的抗锯齿残点（单个像素差几级灰度）就留在图块里。
+ * 原生设备像素比为 2（#41 之后用 --force-device-scale-factor 启动）时实测会出现：
+ * 同一个带脚本的用例（dict/mdx/script-clock-time-model）重复提取，L1 相同而 PNG 在几行文字边缘差 4 个像素，
+ * 取决于真实时间里渲染了哪些中间帧。多等几帧无济于事（旧像素不会自己失效）。
+ * 这里把默认背景色改成透明再撤销覆盖：视图背景变化让根视图整体失效、所有图块重新光栅化，
+ * 不引起样式重算与布局；最终背景回到默认值，再等两帧（SETTLE_JS）让重绘落到合成帧上。L1 已在此前导出。
+ * @param {Pick<Cdp, 'send'>} cdp
+ * @param {string} sid
+ * @param {number} contextId 等帧用的隔离世界（见 isolatedContext）
+ * @returns {Promise<void>}
+ */
+export async function repaintWholeView(cdp, sid, contextId) {
+  await cdp.send('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } }, sid);
+  await cdp.send('Emulation.setDefaultBackgroundColorOverride', {}, sid);
+  const settled = await cdp.send(
+    'Runtime.evaluate',
+    { expression: SETTLE_JS, awaitPromise: true, returnByValue: true, contextId },
+    sid,
+  );
+  if (settled.exceptionDetails) throw new Error(`等待整页重绘失败：${settled.exceptionDetails.text}`);
 }
 
 /**
@@ -645,7 +672,15 @@ async function snapshot(cdp, sid, caseId, variant, ctx) {
  * 提取是并发的（--concurrency），若都开成同一窗口里的标签页，只有最后创建 / 激活的那个在前台，
  * 其余标签页 document.visibilityState 为 hidden：hidden 文档不跑 requestAnimationFrame，
  * SETTLE_JS（等两帧）就一直挂到 CDP 超时。单独开窗口后每个页面都是 visible，互不抢前台。
- * 给出 viewport 时窗口按该尺寸（CSS 像素）创建，使原生视口从第一帧起就是矩阵视口（#41）。
+ * 给出 viewport 时把页面内容区（CSS 像素）定成该尺寸，使导航后的文档从首次布局起就是矩阵视口（#41）。
+ *
+ * Target.createTarget 的 width / height 定的是「窗口」外框，不是内容区：chrome-headless-shell 没有浏览器界面，
+ * 两者相同；完整版 Chrome 的 --headless=new 与有界面时走同一套浏览器窗口（标签栏、工具栏、窗框），
+ * 内容区要扣掉这部分界面（实测 Linux CfT 158 高度少 143，360x640 得到 360x497）。
+ * 所以建窗口后再用 Browser.setContentsSize 直接定内容区大小，由浏览器按自身界面尺寸反推窗口外框，
+ * 与具体平台的界面高度无关。此时页面还是 about:blank，用例文档尚未导航，尺寸变化不落在用例的布局上。
+ * 窗口有最小宽度的平台（Windows 完整版 Chrome 约 500）内容区仍可能达不到矩阵宽度，交给
+ * assertNativeMetrics 判失败，不放过。
  * @param {Pick<Cdp, 'send'>} cdp
  * @param {{ width: number, height: number }} [viewport]
  * @returns {Promise<string>} targetId
@@ -653,8 +688,15 @@ async function snapshot(cdp, sid, caseId, variant, ctx) {
 export async function createPageTarget(cdp, viewport) {
   const size = viewport ? { width: viewport.width, height: viewport.height } : {};
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true, ...size });
+  if (viewport) {
+    const { windowId } = await cdp.send('Browser.getWindowForTarget', { targetId });
+    await cdp.send('Browser.setContentsSize', { windowId, ...size });
+  }
   return targetId;
 }
+
+/** assertNativeMetrics 等待渲染进程收到新视口的上限（毫秒）；只限定等待，不放宽比较。 */
+const NATIVE_METRICS_WAIT_MS = 5000;
 
 /**
  * 原生度量守卫（#41）：设备模拟生效之前，页面的设备像素比与视口必须已经等于矩阵取值。
@@ -665,17 +707,27 @@ export async function createPageTarget(cdp, viewport) {
  * 媒体查询与视口单位的结果。这次首次布局之后的样式重算让 Chromium 丢掉纵中横在行内的居中偏移
  * （#41 评论里的对照实验），于是参考答案取决于并发时的到达先后。原生度量与模拟值相同时模拟是空操作，
  * 首次布局之后不再有度量变化，结果与时序无关。度量不符直接抛错，不产出参考答案。
+ *
+ * createPageTarget 的 Browser.setContentsSize 在浏览器端同步改尺寸，但新尺寸经渲染进程的视觉属性消息
+ * 异步送达，紧接着的求值可能还读到旧视口（Linux CfT 158 上并发提取偶发 360x497）。所以读取前先在页面里
+ * 等到视口等于矩阵取值（由 resize 事件驱动，不轮询），至多 NATIVE_METRICS_WAIT_MS；仍不相等就照常判失败。
+ * 等待发生在 about:blank 上、用例文档导航之前，不影响用例的首次布局。
  * @param {Pick<Cdp, 'send'>} cdp
  * @param {string} sid
  * @param {{ vw: number, vh: number, dpr: number }} want
  * @returns {Promise<void>}
  */
 export async function assertNativeMetrics(cdp, sid, want) {
-  const r = await cdp.send(
-    'Runtime.evaluate',
-    { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true },
-    sid,
-  );
+  const expression = `new Promise((ok) => {
+    const read = () => [devicePixelRatio, innerWidth, innerHeight];
+    const hit = () => innerWidth === ${want.vw} && innerHeight === ${want.vh};
+    if (hit()) return ok(read());
+    const finish = () => { clearTimeout(timer); removeEventListener('resize', onResize); ok(read()); };
+    const onResize = () => { if (hit()) finish(); };
+    const timer = setTimeout(finish, ${NATIVE_METRICS_WAIT_MS});
+    addEventListener('resize', onResize);
+  })`;
+  const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sid);
   if (r.exceptionDetails) throw new Error(`原生度量查询异常：${r.exceptionDetails.text}`);
   const [dpr, vw, vh] = /** @type {number[]} */ (r.result?.value ?? []);
   if (dpr !== want.dpr || vw !== want.vw || vh !== want.vh) {
