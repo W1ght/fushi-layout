@@ -388,8 +388,8 @@ fn try_vector(
         width: outer.width - top,
         height: outer.height - top,
     };
-    let needs_pattern = (input.border_box.width > outer.width && top > 0.)
-        || (input.border_box.height > outer.height && top > 0.);
+    let needs_pattern = top > 0.
+        && (input.border_box.width > outer.width || input.border_box.height > outer.height);
     let Some(uri) = vector_gradient(resolved, middle, geo.radii, top / 2., needs_pattern) else {
         return false;
     };
