@@ -18,9 +18,10 @@
 //!   半透明）只能走高精度流水线 `unbounded_uniform_color`，源色保持浮点。混合也随之不同：
 //!   低精度 src-over 是 `s + div255_accurate(d*(255-sa))`（Chrome 没有定义
 //!   `SK_USE_INACCURATE_DIV255_IN_BLEND`），覆盖率用 `lerp`（`div255` 为 `(v+255)>>8`）；高精度是
-//!   `mad(d, 1-sa, s)`、`lerp = mad(to-from, t, from)`，参考机器（x86-64，AVX2 / AVX-512）选的
-//!   HSW / SKX 实现里 `mad` 是 FMA、`round` 是 `cvtps`（就近舍入到偶数），目标像素按
-//!   `u8 * (1/255.0f)` 读入。不透明源（a = 1）的 src-over 被降为 src。
+//!   `mad(d, 1-sa, s)`、`lerp = mad(to-from, t, from)`，乘加按全仓统一的指令集档位走
+//!   `fl_blur::pipeline::mad`（`RASTER_PIPELINE_TIER = Hsw`：融合乘加），`store_8888` 走同一模块的
+//!   `to_unorm`（`cvtps` 就近舍入到偶数），目标像素按 `u8 * (1/255.0f)` 读入。不透明源（a = 1）的
+//!   src-over 被降为 src。
 //!
 //! 引擎在帧里给走光栅流水线的颜色附上 [`PaintColor::source`]（见 `docs/display.md`）：
 //! 一组「交给 Skia 的直通浮点色」，由 [`skia_source`] 预先做掉 `clamp_01`，使 Skia 自己的
@@ -29,6 +30,7 @@
 //! 逐像素按上面的运算混合。
 
 use super::color_space::Color;
+use fl_blur::pipeline::{mad, to_unorm};
 
 /// 一个纯色的绘制信息。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,17 +155,15 @@ impl Source {
                 let mut out = [0u8; 4];
                 for i in 0..4 {
                     let d = f32::from(dst[i]) * (1.0 / 255.0);
-                    let blended = libm::fmaf(d, inv, s[i]);
+                    // srcover：`mad(d, 1-sa, s)`；覆盖率：`lerp = mad(to-from, t, from)`。
+                    let blended = mad(d, inv, s[i]);
                     let v = if coverage == 255 {
                         blended
                     } else {
-                        libm::fmaf(blended - d, c, d)
+                        mad(blended - d, c, d)
                     };
-                    // store_8888：to_unorm = round(min(max(0, v*255), 255))，cvtps 就近舍入到偶数。
-                    let v = libm::fmaf(v, 255.0, 0.0);
-                    let v = if v > 0.0 { v } else { 0.0 };
-                    let v = if v < 255.0 { v } else { 255.0 };
-                    out[i] = v.round_ties_even() as u8;
+                    // store_8888：`to_unorm(v, 255)`，cvtps 就近舍入到偶数。
+                    out[i] = to_unorm(v);
                 }
                 out
             }

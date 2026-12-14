@@ -5,8 +5,11 @@
 //! - 颜色提示换成 9 个普通色标（Blink `ReplaceColorHintsWithColorStops`）；
 //! - repeating 与越界色标的归一化，径向 pad 模式下截断负偏移；
 //! - 退化情形（零半径、零跨度）按 Skia 的规则取末色或平均色。
+//!
 //! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/third_party/blink/renderer/core/css/css_gradient_value.cc
-use super::color::{Color, HueMethod, Space};
+use super::color::{
+    css_interpolation, fill_skia_stops, shader_interpolation, Color, HueMethod, Space,
+};
 use super::ramp::{SkSpace, Stops};
 use super::syntax::{Extent, Gradient, Item, Kind, LinearDir, RadialSize, StopPos};
 
@@ -183,7 +186,8 @@ fn near(a: f32, b: f32) -> bool {
 }
 
 /// Blink `ReplaceColorHintsWithColorStops`：每个提示换成 9 个色标，颜色按
-/// `pow(相对位置, log(0.5) / log(提示相对位置))` 在插值空间中混合。
+/// `powf(相对位置, logf(0.5) / logf(提示相对位置))` 在插值空间中混合（`Color::InterpolateColors`）。
+/// 权重非有限时 Blink 跳过该色标的混色，保留 `GradientStop` 默认的透明黑。
 fn replace_hints(entries: &mut Vec<Entry>, space: Space, hue: HueMethod) {
     let mut x = 1;
     while x + 1 < entries.len() {
@@ -229,20 +233,23 @@ fn replace_hints(entries: &mut Vec<Entry>, space: Space, hue: HueMethod) {
                 offsets[y + 2] = offset + right_dist * (y as f32 / 13.);
             }
         }
-        let exponent = libm::logf(0.5) / libm::logf(left_dist / total_dist);
+        let hint_relative = left_dist / total_dist;
         let new: Vec<Entry> = offsets
             .iter()
             .map(|&o| {
                 let relative = (o - offset_left) / total_dist;
-                let multiplier = libm::powf(relative, exponent);
+                // C 库调用：powf 走 glibc 移植；logf 不在移植范围内，走 libm。
+                let weighting = super::super::glibc_mathf::powf(
+                    relative,
+                    libm::logf(0.5) / libm::logf(hint_relative),
+                );
+                let color = if weighting.is_finite() {
+                    Color::interpolate(space, Some(hue), left, right, weighting)
+                } else {
+                    Color::from_rgba8([0; 4])
+                };
                 Entry {
-                    color: Some(Color::interpolate(
-                        &left,
-                        &right,
-                        space,
-                        hue,
-                        f64::from(multiplier),
-                    )),
+                    color: Some(color),
                     offset: o,
                 }
             })
@@ -261,8 +268,7 @@ fn clamp_negative(entries: &mut [Entry], space: Space, hue: HueMethod) {
             if i > 0 {
                 let ratio = -last_negative / (current - last_negative);
                 if let (Some(a), Some(b)) = (entries[i - 1].color, entries[i].color) {
-                    entries[i - 1].color =
-                        Some(Color::interpolate(&a, &b, space, hue, f64::from(ratio)));
+                    entries[i - 1].color = Some(Color::interpolate(space, Some(hue), a, b, ratio));
                 }
             }
             break;
@@ -273,10 +279,12 @@ fn clamp_negative(entries: &mut [Entry], space: Space, hue: HueMethod) {
 }
 
 impl Gradient {
-    /// 在 `size`（图块尺寸，CSS px）中求值。`current` 为元素的 color。
-    pub(crate) fn resolve(&self, size: [f64; 2], current: [u8; 4]) -> Resolved {
+    /// 在 `size`（图块尺寸，CSS px）中求值。`current` 为元素 color 的全精度值（currentColor）。
+    pub(crate) fn resolve(&self, size: [f64; 2], current: Color) -> Resolved {
         let [w, h] = size.map(|v| v as f32);
-        let (space, hue) = self.interpolation();
+        // 提示与负偏移截断用 CSS 层的空间（未写 `in` 时 srgb-legacy）；着色器的空间在色标
+        // 定下来之后按 Blink `Gradient::ResolveSkInterpolation` 另求。
+        let (space, hue) = css_interpolation(self.interpolation);
         let repeat = self.repeating;
         // 渐变线长度（线性）、横向半径（径向）；圆锥以整圈为 1。
         let mut geometry;
@@ -301,7 +309,9 @@ impl Gradient {
                     at.y.resolve(f64::from(h)) as f32,
                 ];
                 let [rx, ry] = radii(*circle, size, center, w, h);
-                let degenerate = !(rx > 0.) || !(ry > 0.);
+                // `!(r > 0)`：NaN 也算退化。
+                let positive = |r: f32| r.partial_cmp(&0.) == Some(std::cmp::Ordering::Greater);
+                let degenerate = !positive(rx) || !positive(ry);
                 length = if degenerate { 0. } else { rx };
                 geometry = Geometry::Radial {
                     center,
@@ -338,7 +348,7 @@ impl Gradient {
             let (color, pos) = match item {
                 Item::Stop(c, p) => {
                     seen_colors += 1;
-                    (Some(c.resolve(current)), p.as_ref())
+                    (Some(c.resolve_exact(current)), p.as_ref())
                 }
                 Item::Hint(p) => (None, Some(p)),
             };
@@ -383,39 +393,64 @@ impl Gradient {
             while !specified[end] {
                 end += 1;
             }
+            // Blink：`delta = (next - last) / (run 长度 + 1)`，第 m 个为 `last + m * delta`。
             let (a, b) = (entries[start].offset, entries[end].offset);
-            let n = (end - start) as f32;
-            for k in i..end {
-                entries[k].offset = a + (b - a) * ((k - start) as f32 / n);
+            let delta = (b - a) / (end - start) as f32;
+            for (k, e) in entries.iter_mut().enumerate().take(end).skip(i) {
+                e.offset = a + (k - start) as f32 * delta;
             }
             i = end;
         }
         replace_hints(&mut entries, space, hue);
         let mut entries: Vec<Entry> = entries.into_iter().filter(|e| e.color.is_some()).collect();
 
-        let sk_space = SkSpace::from_css(space);
-        let finish = |geometry: Geometry, list: &[Entry]| Resolved {
-            geometry,
-            stops: Stops {
-                pos: list.iter().map(|e| e.offset).collect(),
-                colors: list
-                    .iter()
-                    .map(|e| e.color.map_or([0.; 4], |c| c.to_srgb_f32()))
-                    .collect(),
-                space: sk_space,
+        let interpolation = |list: &[Entry]| {
+            shader_interpolation(
+                self.interpolation,
+                list.iter().filter_map(|e| e.color.as_ref()),
+            )
+        };
+        // Blink `Gradient::FillSkiaStops`：换到着色器的插值空间并补齐 `none` 分量。
+        let skia_stops = |list: &[Entry], repeat: bool| -> Stops {
+            let (space, hue) = interpolation(list);
+            let stops: Vec<(f32, Color)> = list
+                .iter()
+                .filter_map(|e| e.color.map(|c| (e.offset, c)))
+                .collect();
+            let (pos, colors) = fill_skia_stops(&stops, space);
+            Stops {
+                pos,
+                colors,
+                space: SkSpace::from_css(space),
                 hue,
                 repeat,
-            },
+            }
         };
-        let solid = |c: [f32; 4]| Resolved {
-            geometry: Geometry::Solid,
-            stops: Stops {
-                pos: vec![0.],
-                colors: vec![c],
-                space: sk_space,
-                hue,
-                repeat: false,
-            },
+        let finish = |geometry: Geometry, list: &[Entry]| Resolved {
+            geometry,
+            stops: skia_stops(list, repeat),
+        };
+        // 单色：`use_average` 为真取 Skia 的平均色（repeat），否则取末色。
+        let solid = |list: &[Entry], use_average: bool| {
+            let stops = skia_stops(list, false);
+            let pairs: Vec<(f32, [f32; 4])> = stops
+                .pos
+                .iter()
+                .copied()
+                .zip(stops.colors.iter().copied())
+                .collect();
+            Resolved {
+                geometry: Geometry::Solid,
+                stops: Stops {
+                    pos: vec![0.],
+                    colors: vec![if use_average {
+                        average(&pairs)
+                    } else {
+                        pairs.last().map_or([0.; 4], |p| p.1)
+                    }],
+                    ..stops
+                },
+            }
         };
 
         if matches!(geometry, Geometry::Radial { .. }) && !repeat {
@@ -441,8 +476,7 @@ impl Gradient {
                     ..*entries.last().unwrap()
                 });
                 if repeat {
-                    let c = list[0].color.map_or([0.; 4], |c| c.to_srgb_f32());
-                    return solid(c);
+                    return solid(&list, false);
                 }
                 return finish(geometry, &list);
             }
@@ -480,15 +514,13 @@ impl Gradient {
         // Skia 的退化渐变：clamp 取末色，repeat 取平均色。
         let degenerate = match &geometry {
             Geometry::Linear { p0, p1 } => p0 == p1,
-            Geometry::Radial { r0, r1, .. } => !(*r1 - *r0 > 0.),
+            Geometry::Radial { r0, r1, .. } => {
+                (*r1 - *r0).partial_cmp(&0.) != Some(std::cmp::Ordering::Greater)
+            }
             Geometry::Conic { start, end, .. } => (end - start).abs() <= 1. / 4096.,
             Geometry::Solid => true,
         };
         if degenerate {
-            let list: Vec<(f32, [f32; 4])> = entries
-                .iter()
-                .map(|e| (e.offset, e.color.map_or([0.; 4], |c| c.to_srgb_f32())))
-                .collect();
             if let (
                 Geometry::Conic {
                     end,
@@ -501,8 +533,11 @@ impl Gradient {
             {
                 // 起止角重合且为正：0 到该角取首色，之后硬切换为末色。
                 if *end > 1. / 4096. {
+                    let Stops {
+                        colors, space, hue, ..
+                    } = skia_stops(&entries, false);
                     let s = (*end / 360.).clamp(0., 1.);
-                    let (c0, c1) = (list[0].1, list[list.len() - 1].1);
+                    let (c0, c1) = (colors[0], colors[colors.len() - 1]);
                     return Resolved {
                         geometry: Geometry::Conic {
                             center: *center,
@@ -513,18 +548,14 @@ impl Gradient {
                         stops: Stops {
                             pos: vec![0., s, s, 1.],
                             colors: vec![c0, c0, c1, c1],
-                            space: sk_space,
+                            space,
                             hue,
                             repeat: false,
                         },
                     };
                 }
             }
-            return solid(if repeat {
-                average(&list)
-            } else {
-                list.last().map_or([0.; 4], |e| e.1)
-            });
+            return solid(&entries, repeat);
         }
         finish(geometry, &entries)
     }
@@ -607,6 +638,10 @@ mod tests {
     use super::*;
     use crate::style::LengthContext;
 
+    fn transparent() -> Color {
+        Color::from_rgba8([0; 4])
+    }
+
     fn g(css: &str) -> Gradient {
         Gradient::parse(
             css,
@@ -624,7 +659,7 @@ mod tests {
     #[test]
     fn missing_positions_are_spread_and_clamped() {
         let r = g("linear-gradient(to right, red 10px, green, blue 70%, black 50%)")
-            .resolve([100., 50.], [0; 4]);
+            .resolve([100., 50.], transparent());
         let expected = [0.1, 0.4, 0.7, 0.7];
         assert_eq!(r.stops.pos.len(), 4);
         for (a, b) in r.stops.pos.iter().zip(expected) {
@@ -634,14 +669,44 @@ mod tests {
     }
 
     #[test]
+    fn current_color_decides_the_default_space_with_its_full_value() {
+        let grad = g("linear-gradient(currentColor, red)");
+        let blue = Color::from_rgba8([0, 0, 255, 255]);
+        assert_eq!(grad.resolve([10., 100.], blue).stops.space, SkSpace::Srgb);
+        let oklch = Color::from_space(Space::Oklch, [Some(0.5), Some(0.1), Some(20.)], Some(1.));
+        assert_eq!(grad.resolve([10., 100.], oklch).stops.space, SkSpace::Oklab);
+    }
+
+    #[test]
+    fn hints_without_in_mix_in_srgb_legacy() {
+        // Blink：提示的混色在 `kNone` 时用 srgb-legacy；色标仍有现代颜色，着色器用 oklab。
+        let r =
+            g("linear-gradient(oklab(0.5 0.1 0), 25%, red)").resolve([10., 100.], transparent());
+        assert_eq!(r.stops.pos.len(), 11);
+        assert_eq!(r.stops.space, SkSpace::Oklab);
+        let a = Color::from_space(Space::Oklab, [Some(0.5), Some(0.1), Some(0.)], Some(1.));
+        let b = Color::from_rgba8([255, 0, 0, 255]);
+        let hint = |space| {
+            let o = r.stops.pos[1];
+            let w = crate::style::glibc_mathf::powf(o, libm::logf(0.5) / libm::logf(0.25));
+            Color::interpolate(space, Some(HueMethod::Shorter), a, b, w)
+        };
+        let mut expected = hint(Space::SrgbLegacy);
+        expected.convert_for_interpolation(Space::Oklab);
+        assert_eq!(r.stops.colors[1], expected.to_gradient_stop());
+        assert_ne!(hint(Space::Oklab).to_gradient_stop(), r.stops.colors[1]);
+    }
+
+    #[test]
     fn hint_becomes_nine_stops() {
-        let r = g("linear-gradient(red, 25%, blue)").resolve([10., 100.], [0; 4]);
+        let r = g("linear-gradient(red, 25%, blue)").resolve([10., 100.], transparent());
         assert_eq!(r.stops.pos.len(), 11);
     }
 
     #[test]
     fn repeating_linear_normalizes_the_gradient_line() {
-        let r = g("repeating-linear-gradient(red 10px, blue 30px)").resolve([10., 100.], [0; 4]);
+        let r =
+            g("repeating-linear-gradient(red 10px, blue 30px)").resolve([10., 100.], transparent());
         assert_eq!(r.stops.pos, vec![0., 1.]);
         let Geometry::Linear { p0, p1 } = r.geometry else {
             panic!()
@@ -659,7 +724,7 @@ mod tests {
 
     #[test]
     fn conic_starts_upwards_and_turns_clockwise() {
-        let r = g("conic-gradient(red, blue)").resolve([100., 100.], [0; 4]);
+        let r = g("conic-gradient(red, blue)").resolve([100., 100.], transparent());
         assert!(r.geometry.t(50., 0.).abs() < 1e-3);
         assert!((r.geometry.t(100., 50.) - 0.25).abs() < 1e-3);
         assert!((r.geometry.t(50., 100.) - 0.5).abs() < 1e-3);
@@ -667,9 +732,9 @@ mod tests {
 
     #[test]
     fn radial_farthest_corner_reaches_the_corner() {
-        let r = g("radial-gradient(circle, red, blue)").resolve([60., 80.], [0; 4]);
+        let r = g("radial-gradient(circle, red, blue)").resolve([60., 80.], transparent());
         assert!((r.geometry.t(0., 0.) - 1.).abs() < 1e-5);
-        let zero = g("radial-gradient(circle 0px, red, blue)").resolve([60., 80.], [0; 4]);
+        let zero = g("radial-gradient(circle 0px, red, blue)").resolve([60., 80.], transparent());
         assert_eq!(zero.geometry, Geometry::Solid);
         assert_eq!(zero.stops.colors[0], [0., 0., 1., 1.]);
     }

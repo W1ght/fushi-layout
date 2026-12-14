@@ -702,34 +702,11 @@ impl Parser<'_> {
             let Some(Tok::Ident(name)) = self.peek().cloned() else {
                 return None;
             };
-            space = match name.as_str() {
-                "xyz" | "xyz-d65" => Space::XyzD65,
-                "xyz-d50" => Space::XyzD50,
-                "srgb-linear" => Space::SrgbLinear,
-                "display-p3" => Space::DisplayP3,
-                "display-p3-linear" => Space::DisplayP3Linear,
-                "a98-rgb" => Space::A98Rgb,
-                "prophoto-rgb" => Space::ProPhotoRgb,
-                "rec2020" => Space::Rec2020,
-                "lab" => Space::Lab,
-                "oklab" => Space::Oklab,
-                "lch" => Space::Lch,
-                "oklch" => Space::Oklch,
-                "srgb" => Space::Srgb,
-                "hsl" => Space::Hsl,
-                "hwb" => Space::Hwb,
-                _ => return None,
-            };
+            space = interpolation_space(&name)?;
             self.i += 1;
             if space.hue_index().is_some() {
                 let method = match self.peek() {
-                    Some(Tok::Ident(m)) => match m.as_str() {
-                        "shorter" => Some(HueMethod::Shorter),
-                        "longer" => Some(HueMethod::Longer),
-                        "increasing" => Some(HueMethod::Increasing),
-                        "decreasing" => Some(HueMethod::Decreasing),
-                        _ => None,
-                    },
+                    Some(Tok::Ident(m)) => hue_method(m),
                     _ => None,
                 };
                 if let Some(m) = method {
@@ -1137,6 +1114,40 @@ impl Parser<'_> {
             _ => None,
         }
     }
+}
+
+/// `<color-space>`（Blink `ConsumeColorInterpolationSpace` 接受的关键字，小写）。
+/// `color-mix()` 与渐变的 `in <color-space>` 共用。
+pub(super) fn interpolation_space(name: &str) -> Option<Space> {
+    Some(match name {
+        "xyz" | "xyz-d65" => Space::XyzD65,
+        "xyz-d50" => Space::XyzD50,
+        "srgb-linear" => Space::SrgbLinear,
+        "display-p3" => Space::DisplayP3,
+        "display-p3-linear" => Space::DisplayP3Linear,
+        "a98-rgb" => Space::A98Rgb,
+        "prophoto-rgb" => Space::ProPhotoRgb,
+        "rec2020" => Space::Rec2020,
+        "lab" => Space::Lab,
+        "oklab" => Space::Oklab,
+        "lch" => Space::Lch,
+        "oklch" => Space::Oklch,
+        "srgb" => Space::Srgb,
+        "hsl" => Space::Hsl,
+        "hwb" => Space::Hwb,
+        _ => return None,
+    })
+}
+
+/// `<hue-interpolation-method>` 的方法关键字（小写，不含其后的 `hue`）。
+pub(super) fn hue_method(name: &str) -> Option<HueMethod> {
+    Some(match name {
+        "shorter" => HueMethod::Shorter,
+        "longer" => HueMethod::Longer,
+        "increasing" => HueMethod::Increasing,
+        "decreasing" => HueMethod::Decreasing,
+        _ => return None,
+    })
 }
 
 fn is_math_function(name: &str) -> bool {

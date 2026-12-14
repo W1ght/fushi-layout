@@ -396,7 +396,11 @@ mod tests {
             FxFn::DropShadow {
                 offset: [1., 2.],
                 blur: 3.,
-                color: Some(CascadedColor::Absolute([10, 20, 30, 255])),
+                // `rgb()` 与 Blink 一样以单精度 srgb-legacy 分量保留（`ColorFunctionParser` 经
+                // `Color::FromColorSpace(kSRGBLegacy, …)` 构造），不先量化成 8 位。
+                color: Some(CascadedColor::Exact(
+                    super::super::color_space::Color::from_rgba8([10, 20, 30, 255])
+                )),
             }
         );
         assert!(matches!(list[2], FxFn::Matrix(_)));
