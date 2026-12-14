@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/line-break">
+<title>行尾只剩折叠空白的行内盒片段，以及零宽片段</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+p { width: 9em; margin: 0 0 6px; }
+.pad { padding: 0 4px; border-left: 2px solid #8a6d3b; background: #faf3e3; }
+.bg { background: #e4f0e4; }
+.gap { margin-left: 6px; }
+</style>
+</head>
+<body>
+<!-- 起始标签与一个空格落在第一行行尾：生成盒片段的盒在第一行留下起始边片段。 -->
+<p>Lanterns glow<span class="pad"> along the old canal path</span> tonight.</p>
+<!-- 同样位置，被剔除的盒：第一行没有文本片段项。 -->
+<p>Lanterns glow<span> along the old canal path</span> tonight.</p>
+<!-- 只有背景、没有边：宽度为零的片段。 -->
+<p>Pebbles skipped<span class="bg"> twice across still water</span> at dusk.</p>
+<!-- 带外边距：外边距推开片段，但不计入片段宽度。 -->
+<p>Gulls circled<span class="gap bg"> above the harbour wall</span> slowly.</p>
+<!-- 嵌套：外盒与内盒都在行尾空白处打开。 -->
+<p>Rain tapped<span class="pad"><span class="bg"> on tin roofs all evening long</span></span> again.</p>
+<!-- 空行内盒：只含可折叠空白，生成零宽片段。 -->
+<p>Quiet <span class="bg"> </span>words <span></span>between lines of a longer sentence here.</p>
+</body>
+</html>

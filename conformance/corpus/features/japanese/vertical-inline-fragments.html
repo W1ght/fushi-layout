@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/vertical">
+<title>竖排中跨列的行内盒：每列一个片段</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.v { writing-mode: vertical-rl; height: 8em; margin: 0 0 8px; }
+.vl { writing-mode: vertical-lr; height: 7em; margin: 0 0 8px; }
+.tint { background: #fdf0e0; }
+</style>
+</head>
+<body>
+<p class="v">朝の市場で<span class="tint">青い器と古い木箱を並べる人</span>がいた。</p>
+<p class="v">川沿いの<span>小道を<b>ゆっくり</b>歩いて橋の向こうへ</span>行く。</p>
+<p class="vl">窓辺には<span class="tint">白い花瓶と小さな鈴が静かに置かれて</span>いる。</p>
+</body>
+</html>

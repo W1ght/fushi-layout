@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="hebrew/bidi">
+<title>双向重排把同一行内盒切成多个视觉段：每段一个片段</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-hebrew); }
+.col { width: 22em; margin: 0 0 6px; }
+.box { background: #e8eef8; }
+.pad { padding: 0 3px; border: 1px solid #6a7a90; }
+</style>
+</head>
+<body>
+<!-- 生成盒片段的行内盒，内容跨越两个双向层级，被盒外的文字隔开。 -->
+<p class="col">הספרייה <span class="box">פתוחה from nine</span> עד הערב.</p>
+<!-- 同上，盒带起止边：起始边留在逻辑首段，结束边落在视觉末段。 -->
+<p class="col">הקורא <span class="pad">שאל about chapter 4 בשקט</span> וחיכה.</p>
+<!-- 被剔除的行内盒：逐个列出文本片段项，层级变化处断开。 -->
+<p class="col">המדף <span>השמאלי holds old maps ושני</span> ספרים.</p>
+<!-- 嵌套：外盒被剔除，内盒生成片段。 -->
+<p class="col">בפינה <span>קטנה <b class="box">quiet desk</b> ליד</span> החלון.</p>
+<!-- 左到右段落中嵌入右到左内容，盒被重排切开后跨行。 -->
+<p class="col" dir="ltr" lang="en">The card says <span class="box">read slowly ספר ישן and return it</span> before the bell rings again today.</p>
+<!-- 跨行且每行都被切开。 -->
+<p class="col">המפה <span class="pad">מראה river bend ואת הגשר הישן near the mill ושביל</span> אל הגבעה הירוקה מעבר לנהר.</p>
+</body>
+</html>

@@ -105,6 +105,19 @@ impl Sequence {
         m
     }
 
+    /// 把页面坐标矩形 `rect` 经作用在边框盒 `border` 上的完整变换映射，返回轴对齐包围盒
+    /// （CSSOM View：`getClientRects()` 对每个片段的 quad 取包围盒）。
+    pub(crate) fn map_rect(&self, style: &ComputedStyle, border: Rect, rect: Rect) -> Option<Rect> {
+        let m = self.matrix(style, border);
+        let (lx, ly) = (rect.x - border.x, rect.y - border.y);
+        Affine {
+            x: m.x + m.a * lx + m.c * ly,
+            y: m.y + m.b * lx + m.d * ly,
+            ..m
+        }
+        .bounds(rect.width, rect.height)
+    }
+
     pub(crate) fn resolve(
         &self,
         dom: &DomTree,
