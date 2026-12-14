@@ -8,7 +8,7 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 ## 资源与坐标
 
-- `schema` 必须为 `fl-display/2`。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。CSS Color 4 / 5 的颜色（`oklch()`、`lab()`、`color()`、`color-mix()`、相对颜色、`contrast-color()` 等）在引擎内按 Blink 与 skcms 的单精度运算转到 sRGB，不做色域映射，再按 Skia `Sk4f_toL32` 截到 [0, 255]，绘制端不需要再做颜色空间转换。颜色路径里 Blink 调 C 库的 `powf` / `cosf` / `sinf` / `atan2f` 按参考端 glibc 2.43 的实现逐位移植（`crates/fl_engine/src/glibc_mathf.rs`）。
+- `schema` 必须为 `fl-display/2`（绘制端同时接受 `fl-display/1` 的旧帧：第 2 版对第 1 版只做加法）。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。CSS Color 4 / 5 的颜色（`oklch()`、`lab()`、`color()`、`color-mix()`、相对颜色、`contrast-color()` 等）在引擎内按 Blink 与 skcms 的单精度运算转到 sRGB，不做色域映射，再按 Skia `Sk4f_toL32` 截到 [0, 255]，绘制端不需要再做颜色空间转换。颜色路径里 Blink 调 C 库的 `powf` / `cosf` / `sinf` / `atan2f` 按参考端 glibc 2.43 的实现逐位移植（`crates/fl_engine/src/glibc_mathf.rs`）。
 - 纯色的预乘见下节「半透明颜色的预乘」：`box` 与 `glyph_run` 可带可选的 `source`。
 - `fonts` 的数组下标是帧内编号。`sha256` 对加载到整形器的字体字节计算，WOFF 容器已解码。`face_index` 是文件内的字体索引，`family` 用于在本次注册表内查找。外部绘制端应以摘要与索引校验实际字体。帧只携带字体标识，跨进程时宿主仍需提供相同的文件。
 - 字体条目可带 `variations`（`[{tag, value}]`，可变字体实例的设计坐标，已按轴去重）与 `synthetic_bold`。两者都是 fl-display/2 新增的可选字段，省略时分别为空和 `false`。`variations` 非空时按其中的坐标实例化字体并忽略 `glyph_run.font_weight`，为空时按字重设置 `wght`（fl-display/1 行为）。`synthetic_bold` 为真时与 Skia `SkFont::setEmbolden` 一致：在只施加字号的字形空间里对轮廓描边并填充，描边宽度为字号乘以按字号在 9px 与 36px 之间线性插值的 1/24 至 1/32，前进量不变。字号指 CSS px，不乘 DPR。
@@ -50,6 +50,8 @@ Chrome 把 CSS 颜色以单精度直通色（`SkColor4f`，扩展 sRGB）交给 
 | `glyph_run` | 使用给定 `font`、`font_size`、`font_weight` 和字形编号。每个字形原点是绝对坐标。将字体轮廓换算为 y 向下的 CSS 坐标，再按 `linear=[a,b,c,d]` 计算相对原点的 `(a*x+c*y,b*x+d*y)`。前进量仅供检查，不能二次累加。 |
 | `image` | 将 `resource` 对应图像绘制在内容矩形，按内嵌格式解析固有比例。 |
 | `glyph_stroke` | `-webkit-text-stroke`。字段与 `glyph_run` 相同，另有 `width`（CSS px 笔宽）。沿字形轮廓描边，轮廓两侧各占一半笔宽；尖角连接、斜接上限 4、平头端点；笔画与轮廓一起按 `linear` 变换。紧跟在同一组字形的 `glyph_run` 之后，先填充后描边。 |
+| `image_rect` | 第 2 版。把图像的 `source` 部分（图像自然坐标；缺省为整幅）画到 `rect`，按 `interpolation` 采样。不做抗锯齿，像素中心落在 `rect` 内才绘制，对应 Skia 的 `drawImageRect` 快速源矩形约束。 |
+| `image_pattern` | 第 2 版。以 `tile` 为一块（其位置决定平铺相位）向两个方向重复，块之间留 `gap`（缺省为 0），结果裁剪到 `area`。给出 `source` 时先截出该部分的整数像素子图，再整块平铺，块边缘只在子图内回绕。 |
 
 ## 绘制判断字段
 
@@ -115,7 +117,14 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 - 新增绘制命令 `glyph_stroke`（`-webkit-text-stroke`），紧跟同一组字形的 `glyph_run`。笔宽在字形线性变换之前给出，与轮廓一起按 `linear` 及所在变换分组的矩阵变换。tiny-skia 端用 `Stroke`，Windows Skia 端用描边画笔绘制字形。
 - 新增变换分组 `push_transform`，同样由 `pop` 结束，但不建立透明图层，只改变分组内命令的坐标系，详见「变换」。
 - 原有命令的字段与语义没有变化。不含投影、路径裁剪、效果属性、变换、文字描边和非实线边框的页面，除版本号外与 fl-display/1 帧逐字节相同。实线边框的命令不变。含点线、虚线、双线、groove、ridge 边框的页面会改用上述命令。
+- 新增绘制命令 `image_rect`（按源矩形与插值质量绘制）与 `image_pattern`（平铺），见上表与「图像格式与采样」。
 - 旧版 `--display-list-out` 不输出投影、路径裁剪、圆角外裁剪、效果图层、描边、字形描边和变换分组。
+
+## 图像格式与采样
+
+- 内嵌位图按文件签名识别：PNG、GIF（第一帧）、基线 / 扩展顺序 / 渐进式 JPEG 与 WebP（有损 VP8、无损 VP8L、alpha、动画取第一帧），与 MIME 无关；SVG 按 `image/svg+xml` 识别。JPEG 的整数 IDCT、2:1 三角形上采样、YCbCr 定点转换与渐进式的块平滑（`do_block_smoothing`）逐位对应 libjpeg-turbo 默认路径；WebP 对应 Chromium 所用 libwebp 的默认解码（fancy upsampling）。图像的自然坐标：位图为像素，SVG 为根元素的 `width` / `height`（缺失时依次取 `viewBox` 与 300×150）。
+- `interpolation` 取 `default`（缺省，对应 `image-rendering: auto`）、`low`（`-webkit-optimize-contrast`）或 `none`（`pixelated` 与 `crisp-edges`）。两个绘制端用同一规则换算实际采样（`images::sampling::plan`），对应 Chromium 软件光栅的 cc `SoftwareImageDecodeCache`：`none` 用原图最近邻；自然尺寸绘制（整数平移）退化为最近邻；其余（含放大与 `low`）一律双线性——缩小时先按 `MipMapUtil::GetLevelForSize` 选层（目标尺寸四舍五入、层尺寸向上取整），把整数源子图以 kMedium（双线性 + 最近 Skia mip 层）`scalePixels` 到该层尺寸，再双线性绘制。
+- Windows Skia 端用真实 Skia `scalePixels` 生成同一预缩放图并交给 Skia 采样，采样选项与 Chromium 软件光栅相同；可移植端用纯整数与 IEEE 基本运算实现同样的滤镜，跨平台逐字节一致，但不保证与 Skia 光栅管线逐位相同。SVG 先按目标倍率栅格化，再以接近 1:1 的比例采样。
 
 ## 字形与生成资源
 

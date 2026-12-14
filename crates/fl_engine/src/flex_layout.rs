@@ -930,10 +930,21 @@ impl LayoutContext<'_> {
                     let raw = match self.resolve_length_raw(s.width, Some(inner_cross)) {
                         Some(v) => Self::to_content_size(v, hp, s.box_sizing),
                         None if fills => avail,
-                        None => {
-                            let (mn, mx) = self.flex_item_intrinsic(id, it);
-                            mx.min(avail.max(mn))
-                        }
+                        // aspect-ratio：不拉伸时由确定高度反推宽度，并受转移的 min/max 约束。
+                        None => match self.aspect_auto_width(
+                            c,
+                            &s,
+                            inner_cross,
+                            inner_cross,
+                            false,
+                            None,
+                        ) {
+                            Some(w) => w,
+                            None => {
+                                let (mn, mx) = self.flex_item_intrinsic(id, it);
+                                mx.min(avail.max(mn))
+                            }
+                        },
                     };
                     self.clamp_content_width(raw, &s, inner_cross, hp)
                 }
@@ -995,7 +1006,11 @@ impl LayoutContext<'_> {
                             )
                             .unwrap_or(0.0),
                     };
-                    it.base = self.flex_base_size(&s, s.height, explicit_height, vp, natural);
+                    // 比例盒的内容基准尺寸是由交叉尺寸换算的高度，不含内容撑高。
+                    let content_based = self
+                        .aspect_height_from_width(c, &s, content_w)
+                        .unwrap_or(natural);
+                    it.base = self.flex_base_size(&s, s.height, explicit_height, vp, content_based);
                     it.min_main = min_h.max(0.0);
                     it.max_main = max_h;
                     it.hypothetical = it.base.clamp(it.min_main, it.max_main.max(it.min_main));

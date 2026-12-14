@@ -671,6 +671,42 @@ impl Scene {
                         self.image(src, axis_rect(&m, rect));
                     }
                 }
+                // 源矩形在图片自然坐标里，不随嵌入变换；目标矩形、图块与间隔按轴映射。
+                Command::ImageRect {
+                    resource,
+                    rect,
+                    source,
+                    interpolation,
+                } => {
+                    let Some(src) = child.frame.images.get(*resource) else {
+                        continue;
+                    };
+                    if axis && ma > 0. && md > 0. {
+                        self.image_rect(src, axis_rect(&m, rect), *source, *interpolation);
+                    }
+                }
+                Command::ImagePattern {
+                    resource,
+                    area,
+                    tile,
+                    gap,
+                    source,
+                    interpolation,
+                } => {
+                    let Some(src) = child.frame.images.get(*resource) else {
+                        continue;
+                    };
+                    if axis && ma > 0. && md > 0. {
+                        self.image_pattern(
+                            src,
+                            axis_rect(&m, area),
+                            axis_rect(&m, tile),
+                            [gap[0] * ma, gap[1] * md],
+                            *source,
+                            *interpolation,
+                        );
+                    }
+                }
                 Command::GlyphRun {
                     font,
                     font_size,

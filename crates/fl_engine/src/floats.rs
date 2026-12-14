@@ -56,10 +56,13 @@ impl LayoutContext<'_> {
         let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
         let natural = match self.resolve_length_raw(s.width, Some(width)) {
             Some(v) => Self::to_content_size(v, hp, s.box_sizing),
-            None => {
-                let (min, max) = self.intrinsic_widths(id);
-                (width - ml - mr - hp).max(min).min(max)
-            }
+            None => match self.aspect_auto_width(id, &s, width, width, false, None) {
+                Some(w) => w,
+                None => {
+                    let (min, max) = self.intrinsic_widths(id);
+                    (width - ml - mr - hp).max(min).min(max)
+                }
+            },
         };
         let content = self.clamp_content_width(natural, &s, width, hp);
         let outer = ml + content + hp + mr;

@@ -270,9 +270,10 @@ fn content_bounds(commands: &[Command]) -> Option<[f64; 4]> {
             continue;
         }
         match cmd {
-            Command::Box { rect, .. } | Command::Image { rect, .. } => {
-                union(&mut acc, rect_box(rect))
-            }
+            Command::Box { rect, .. }
+            | Command::Image { rect, .. }
+            | Command::ImageRect { rect, .. }
+            | Command::ImagePattern { area: rect, .. } => union(&mut acc, rect_box(rect)),
             Command::GlyphRun {
                 font_size, glyphs, ..
             } => {
@@ -432,6 +433,33 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
         Command::Image { resource, rect: r } => Command::Image {
             resource: *resource,
             rect: rect(r),
+        },
+        // 源矩形在图片自然坐标里，不随绘制空间缩放；图块间隔按轴缩放。
+        Command::ImageRect {
+            resource,
+            rect: r,
+            source,
+            interpolation,
+        } => Command::ImageRect {
+            resource: *resource,
+            rect: rect(r),
+            source: *source,
+            interpolation: *interpolation,
+        },
+        Command::ImagePattern {
+            resource,
+            area,
+            tile,
+            gap,
+            source,
+            interpolation,
+        } => Command::ImagePattern {
+            resource: *resource,
+            area: rect(area),
+            tile: rect(tile),
+            gap: [gap[0] * sx, gap[1] * sy],
+            source: *source,
+            interpolation: *interpolation,
         },
         // 字形描边的笔宽在字形线性变换之前给出，随 linear 一起缩放（同绘制端）。
         Command::GlyphStroke {

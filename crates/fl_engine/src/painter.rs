@@ -11,9 +11,9 @@ use fl_engine::{
         drop_shadow,
         effect::{self, Edge},
         Affine, BlendMode, BoxBleed, Clip, Command, DropShadow, FillRule, FilterOp, Frame, Linear,
-        PathVerb, SCHEMA,
+        PathVerb, ACCEPTED_SCHEMAS,
     },
-    images::Image,
+    images::{sampling, Image},
     style::paint_color::Source,
     transform3d::projective_mul,
 };
@@ -492,7 +492,7 @@ fn draw_on(
     fonts: &FontRegistry,
     background: Option<Color>,
 ) -> Result<Pixmap, String> {
-    if frame.schema != SCHEMA {
+    if !ACCEPTED_SCHEMAS.contains(&frame.schema.as_str()) {
         return Err("未知绘制协议".into());
     }
     let faces = frame
@@ -921,6 +921,52 @@ pub(crate) fn render(
                     );
                 }
             }
+            Command::ImageRect {
+                resource,
+                rect: r,
+                source,
+                interpolation,
+            } => {
+                let src = target.images.get(*resource).ok_or("图片索引越界")?;
+                let image = Image::from_data_url(src)?;
+                if !xf.is_identity() {
+                    // 旋转、斜切下的整幅绘制按普通图片的变换路径；带源矩形的子图尚未覆盖。
+                    if source.is_none() {
+                        transformed_image(&mut surface, dpr, r, &image, xf)?;
+                    }
+                    continue;
+                }
+                let prepared = sampling::prepare(&image, dpr, *r, *source, None, *interpolation)?;
+                if let Some(p) = prepared {
+                    sampling::draw(&mut surface, &p.bitmap, p.source, p.dst, p.filter, None);
+                }
+            }
+            Command::ImagePattern {
+                resource,
+                area,
+                tile,
+                gap,
+                source,
+                interpolation,
+            } => {
+                // 旋转、斜切下的平铺尚未覆盖（images2 的采样只实现了轴对齐的设备空间）。
+                if !xf.is_identity() {
+                    continue;
+                }
+                let src = target.images.get(*resource).ok_or("图片索引越界")?;
+                let image = Image::from_data_url(src)?;
+                let prepared = sampling::prepare(
+                    &image,
+                    dpr,
+                    *area,
+                    *source,
+                    Some((*tile, *gap)),
+                    *interpolation,
+                )?;
+                if let Some(p) = prepared {
+                    sampling::draw(&mut surface, &p.bitmap, p.source, p.dst, p.filter, p.tiling);
+                }
+            }
             Command::GlyphRun {
                 font,
                 font_size,
@@ -1165,6 +1211,7 @@ fn glyph_position_rounding(linear: Linear, device_size: f64) -> GlyphRounding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fl_engine::frame::SCHEMA;
 
     #[test]
     fn glyph_origins_follow_skia_cache_rounding() {

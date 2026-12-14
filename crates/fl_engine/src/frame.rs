@@ -1,6 +1,8 @@
 //! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址，
 //! 字体匹配得到的可变轴坐标与合成粗体随字体条目给出；`box` 与 `glyph_run` 可带可选的
 //! 光栅流水线源色 `source`（缺省时不写出，旧帧逐字节兼容）。
+//! 第 2 版对第 1 版只做加法（含按源矩形与插值质量绘制的 `image_rect` 和平铺的
+//! `image_pattern`），第 1 版的帧仍可原样绘制（见 [`ACCEPTED_SCHEMAS`]）。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -52,6 +54,27 @@ pub use effect::{BlendMode, FilterOp};
 /// 可选合成层标记）、`push_effect`（滤镜、背景滤镜与混合模式图层）与 `glyph_stroke`
 /// （`-webkit-text-stroke` 字形描边），以及 `push` 裁剪的可选仿射，迁移说明见 docs/display.md。
 pub const SCHEMA: &str = "fl-display/2";
+/// 绘制端接受的协议版本。第 2 版只新增命令，第 1 版的帧语义不变。
+pub const ACCEPTED_SCHEMAS: [&str; 2] = ["fl-display/1", SCHEMA];
+
+/// 图片插值质量，对应 `image-rendering` 的计算值与 Blink `InterpolationQuality`：
+/// `auto` 在桌面平台为 kInterpolationHigh（Android 为 Low），`-webkit-optimize-contrast`
+/// 为 Low，`pixelated` 为 None。绘制端再按 cc 的解码缓存规则换算为实际采样方式，
+/// 见 `images::sampling::plan`。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Interpolation {
+    #[default]
+    Default,
+    Low,
+    None,
+}
+
+impl Interpolation {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
@@ -270,6 +293,29 @@ pub enum Command {
         dash: Option<[f64; 2]>,
         round_cap: bool,
     },
+    /// fl-display/2：把图片的 `source` 部分（图片自然坐标，缺省为整幅）绘制到 `rect`。
+    /// 对应 Skia `drawImageRect` 的快速源矩形约束：不做抗锯齿，像素中心落在 `rect` 内才绘制。
+    ImageRect {
+        resource: usize,
+        rect: Rect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Interpolation::is_default")]
+        interpolation: Interpolation,
+    },
+    /// fl-display/2：以 `tile` 为一个图块（位置决定平铺相位）在两个方向重复，图块之间
+    /// 留出 `gap`，结果裁剪到 `area`。`source` 先从图片中截出子图，再整块平铺。
+    ImagePattern {
+        resource: usize,
+        area: Rect,
+        tile: Rect,
+        #[serde(default, skip_serializing_if = "is_zero_gap")]
+        gap: [f64; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Interpolation::is_default")]
+        interpolation: Interpolation,
+    },
     // 每个字形的原点已在视口坐标系中；线性变换只作用于相对原点的字形轮廓。
     GlyphRun {
         font: usize,
@@ -311,6 +357,10 @@ fn antialias_default() -> bool {
 
 fn is_antialias_default(antialias: &bool) -> bool {
     *antialias
+}
+
+fn is_zero_gap(gap: &[f64; 2]) -> bool {
+    *gap == [0.; 2]
 }
 
 type RasterResult = Result<Option<(Rect, tiny_skia::Pixmap)>, String>;
@@ -397,6 +447,11 @@ impl Scene {
     #[cfg(all(windows, feature = "windows-skia"))]
     pub fn can_composite_scroll(&self, opaque: bool) -> bool {
         opaque || self.dpr >= 1.5
+    }
+
+    /// 本帧的设备像素比，供按 DPR 选图与设备像素对齐使用。
+    pub(crate) fn dpr(&self) -> f64 {
+        self.dpr
     }
 
     pub fn new(dpr: f64, mode: RasterMode) -> Self {
@@ -825,15 +880,65 @@ impl Scene {
     }
 
     pub fn image(&mut self, src: &str, rect: Rect) {
-        let resource = self
-            .images
+        let resource = self.resource(src);
+        self.commands.push(Command::Image { resource, rect });
+    }
+
+    /// 相同内容复用同一资源编号。
+    pub(crate) fn resource(&mut self, src: &str) -> usize {
+        self.images
             .iter()
             .position(|s| s == src)
             .unwrap_or_else(|| {
                 self.images.push(src.to_owned());
                 self.images.len() - 1
-            });
-        self.commands.push(Command::Image { resource, rect });
+            })
+    }
+
+    /// drawImageRect：按源矩形和插值质量绘制，见 [`Command::ImageRect`]。
+    pub(crate) fn image_rect(
+        &mut self,
+        src: &str,
+        rect: Rect,
+        source: Option<Rect>,
+        interpolation: Interpolation,
+    ) {
+        if !(rect.width > 0. && rect.height > 0.) {
+            return;
+        }
+        let resource = self.resource(src);
+        self.commands.push(Command::ImageRect {
+            resource,
+            rect,
+            source,
+            interpolation,
+        });
+    }
+
+    /// 平铺图片，见 [`Command::ImagePattern`]。
+    pub(crate) fn image_pattern(
+        &mut self,
+        src: &str,
+        area: Rect,
+        tile: Rect,
+        gap: [f64; 2],
+        source: Option<Rect>,
+        interpolation: Interpolation,
+    ) {
+        if !(area.width > 0. && area.height > 0. && tile.width > 0. && tile.height > 0.)
+            || gap.iter().any(|g| !g.is_finite() || *g < 0.)
+        {
+            return;
+        }
+        let resource = self.resource(src);
+        self.commands.push(Command::ImagePattern {
+            resource,
+            area,
+            tile,
+            gap,
+            source,
+            interpolation,
+        });
     }
     /// 带 `text-shadow` 的文字。与 Blink 逐个文字片段开带投影滤镜的图层一致，
     /// 每个字形段和装饰线各占一个 `push_shadow` 图层；没有产出命令的图层不保留。

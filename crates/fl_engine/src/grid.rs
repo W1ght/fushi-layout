@@ -999,14 +999,17 @@ impl LayoutContext<'_> {
     ) -> SelfAlign {
         let (own, replaced) = match item.kind {
             FlexItemKind::Element(c) => {
-                let s = &self.style(c).grid;
+                let style = self.style(c);
+                let s = &style.grid;
                 (
                     if inline_axis {
                         s.justify_self
                     } else {
                         s.align_self
                     },
-                    crate::images::is_replaced(self.dom.tag_name(c)),
+                    // 带 aspect-ratio 的非替换项目同样有首选宽高比（CSS Grid 1 §6.2 normal）。
+                    crate::images::is_replaced(self.dom.tag_name(c))
+                        || self.aspect_applies(c, style),
                 )
             }
             FlexItemKind::Anonymous(_) => (SelfAlign::Auto, false),
@@ -1017,7 +1020,8 @@ impl LayoutContext<'_> {
             other => other,
         };
         match v {
-            // 有固有宽高比的替换元素，normal 按 start 处理（Blink `ItemAlignment`）。
+            // 有首选宽高比的项目（替换元素、带 aspect-ratio 的盒），normal 按 start 处理
+            // （Blink `ItemAlignment`）。
             SelfAlign::Normal | SelfAlign::Auto if replaced => SelfAlign::Start,
             SelfAlign::Normal | SelfAlign::Auto => SelfAlign::Stretch,
             other => other,
@@ -1040,6 +1044,11 @@ impl LayoutContext<'_> {
         let align = self.grid_self_align(container, item, true);
         let mut size = if let Some(px) = self.resolve_length_raw(cs.width, Some(area_w)) {
             Self::to_content_size(px, hp, cs.box_sizing)
+        } else if let Some(w) =
+            self.aspect_auto_width(c, &cs, area_w, area_w, align == SelfAlign::Stretch, None)
+        {
+            // aspect-ratio：高度确定时按比例取宽，否则按对齐拉伸或收缩适应，并受转移范围约束。
+            w
         } else if align == SelfAlign::Stretch && !ma[1] && !ma[3] {
             (area_w - m[1] - m[3] - hp).max(0.)
         } else {

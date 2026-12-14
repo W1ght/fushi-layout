@@ -304,6 +304,25 @@ impl LayoutContext<'_> {
                     return Some(self.intrinsic_widths(id).1);
                 }
                 let avail = (cb.width - ml - mr - hp - l.unwrap_or(0.) - r.unwrap_or(0.)).max(0.);
+                // aspect-ratio（Blink ComputeOofInlineDimensions）：块尺寸确定时按 fit-content 取比例
+                // 换算值；上下偏移都给定时，单侧行内偏移的 fit-content 以拉伸后的高度换算。
+                let inset_block = match (t, b, s.height) {
+                    (Some(t), Some(b), crate::style::LengthOrAuto::Auto) => {
+                        let border = (cb.height - t - b - mt - mb).max(vp);
+                        Some(self.clamp_content_height(border - vp, &s, Some(cb.height), vp) + vp)
+                    }
+                    _ => None,
+                };
+                if let Some(w) = self.aspect_auto_width(
+                    id,
+                    &s,
+                    cb.width,
+                    cb.width - l.unwrap_or(0.) - r.unwrap_or(0.),
+                    !table && l.is_some() && r.is_some(),
+                    inset_block,
+                ) {
+                    return Some(w);
+                }
                 if !table && l.is_some() && r.is_some() {
                     return Some(avail);
                 }
@@ -317,7 +336,8 @@ impl LayoutContext<'_> {
             .resolve_length_raw(s.height, Some(cb.height))
             .map(|h| Self::to_content_size(h, vp, s.box_sizing))
             .or_else(|| {
-                if replaced || table {
+                // 有比例的盒在 height: auto 时由宽度换算，不随上下偏移拉伸。
+                if replaced || table || self.aspect_applies(id, &s) {
                     None
                 } else {
                     Some((cb.height - mt - mb - vp - t? - b?).max(0.))
