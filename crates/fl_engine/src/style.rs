@@ -2225,7 +2225,9 @@ impl CascadedColor {
     fn parse(token: &str) -> Option<Self> {
         if token.eq_ignore_ascii_case("currentcolor") {
             Some(Self::Current)
-        } else if let Some(c) = parse_color(token) {
+        } else if let Some(c) = css_colors::named_color(token) {
+            // 只有命名颜色与十六进制颜色本身就是 8 位值；颜色函数交给 color_parse 保留全精度
+            // （`parse_color` 会把它们量化成 8 位，使 `Exact` 分支永远走不到）。
             Some(Self::Absolute(c))
         } else {
             match color_parse::parse(token)? {

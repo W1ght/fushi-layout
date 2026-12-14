@@ -918,7 +918,7 @@ impl Color {
     }
 
     /// Blink `Color::ToSRGB(gamut_map)`。
-    pub(crate) fn to_srgb(&self, gamut_map: bool) -> V3 {
+    pub(crate) fn to_srgb(self, gamut_map: bool) -> V3 {
         let [p0, p1, p2] = self.p;
         match self.space {
             Space::Srgb => self.p,
@@ -940,7 +940,7 @@ impl Color {
     }
 
     /// Blink `Color::ToXYZD50(gamut_map)`。
-    pub(crate) fn to_xyzd50(&self, gamut_map: bool) -> V3 {
+    pub(crate) fn to_xyzd50(self, gamut_map: bool) -> V3 {
         let [p0, p1, p2] = self.p;
         match self.space {
             Space::SrgbLegacy => srgb_to_xyzd50(srgb_legacy_to_srgb(self.p)),
@@ -1227,7 +1227,7 @@ impl Color {
 
     /// `toSkColor4f()`（不做色域映射）后按 Skia `Sk4f_toL32` 量化为直通 RGBA8：
     /// `pin(x * 255 + 0.5, 0, 255)` 后截断（src/core/SkSwizzlePriv.h）。
-    pub(crate) fn to_rgba8(&self) -> [u8; 4] {
+    pub(crate) fn to_rgba8(self) -> [u8; 4] {
         let [r, g, b] = self.to_srgb(false);
         let q = |x: f32| -> u8 {
             let v = x * 255.0 + 0.5;

@@ -168,6 +168,11 @@ fn zeroinfnan(ix: u32) -> bool {
     (2u32.wrapping_mul(ix)).wrapping_sub(1) >= 2u32.wrapping_mul(0x7f80_0000).wrapping_sub(1)
 }
 
+/// `issignalingf_inline`（`IEEE_754_2008_SNAN`）：安静位为 0 的 NaN。
+fn is_signaling(ix: u32) -> bool {
+    2u32.wrapping_mul(ix ^ 0x0040_0000) > 2u32.wrapping_mul(0x7fc0_0000)
+}
+
 fn signed(sign_bias: u32, v: f32) -> f32 {
     if sign_bias != 0 {
         -v
@@ -184,11 +189,12 @@ pub(crate) fn powf(x: f32, y: f32) -> f32 {
     if ix.wrapping_sub(0x0080_0000) >= 0x7f80_0000 - 0x0080_0000 || zeroinfnan(iy) {
         // x 是次正规数、0、无穷或 NaN，或者 y 是 0、无穷或 NaN。
         if zeroinfnan(iy) {
+            // powf.c 用 `issignalingf_inline`：只有信号 NaN 才返回 x + y，安静 NaN 也得 1。
             if 2u32.wrapping_mul(iy) == 0 {
-                return if x.is_nan() { x + y } else { 1.0 };
+                return if is_signaling(ix) { x + y } else { 1.0 };
             }
             if ix == 0x3f80_0000 {
-                return if y.is_nan() { x + y } else { 1.0 };
+                return if is_signaling(iy) { x + y } else { 1.0 };
             }
             if 2u32.wrapping_mul(ix) > 2u32.wrapping_mul(0x7f80_0000)
                 || 2u32.wrapping_mul(iy) > 2u32.wrapping_mul(0x7f80_0000)
@@ -413,7 +419,8 @@ mod tests {
         for i in 1..=255u32 {
             let x = (i as f32 / 255.0 + 0.055) / 1.055;
             let got = powf(x, 2.4);
-            let want = libm::pow(f64::from(x), 2.4) as f32;
+            // 参考值的指数要用与被测调用相同的单精度 2.4（0x1.333334p+1），不是双精度 2.4。
+            let want = libm::pow(f64::from(x), f64::from(2.4f32)) as f32;
             let ulps = (got.to_bits() as i64 - want.to_bits() as i64).abs();
             assert!(ulps <= 1, "x={x} got={got} want={want}");
         }
