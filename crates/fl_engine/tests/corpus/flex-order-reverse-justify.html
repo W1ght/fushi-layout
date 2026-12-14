@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>order、row-reverse / column-reverse 与 justify-content 的 start / end / left / right（CSS Flexbox 1 §5.4 / §8.2）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.row { display: flex; width: 260px; border: 1px solid; margin-bottom: 6px; gap: 4px; }
+.row > div { border: 1px solid; padding: 0 3px; }
+.rr { flex-direction: row-reverse; }
+.col { display: flex; flex-direction: column-reverse; height: 120px; width: 120px; border: 1px solid; margin-bottom: 6px; }
+.col > div { border: 1px solid; }
+.o1 { order: 1; } .o-1 { order: -1; } .o2 { order: 2; }
+.js { justify-content: start; } .je { justify-content: end; } .jfs { justify-content: flex-start; } .jfe { justify-content: flex-end; }
+.jl { justify-content: left; } .jr { justify-content: right; }
+.jc { justify-content: center; } .jsb { justify-content: space-between; } .jsa { justify-content: space-around; } .jse { justify-content: space-evenly; }
+.rtl { direction: rtl; }
+.narrow { width: 60px; } .safe { justify-content: safe center; } .unsafe { justify-content: unsafe center; }
+</style>
+</head>
+<body>
+<div class="row"><div class="o2">alpha</div><div>beta</div><div class="o-1">gamma</div><div class="o1">delta</div></div>
+<div class="row rr"><div class="o2">alpha</div><div>beta</div><div class="o-1">gamma</div><div class="o1">delta</div></div>
+<div class="row rr js"><div>alpha</div><div>beta</div></div>
+<div class="row rr je"><div>alpha</div><div>beta</div></div>
+<div class="row rr jfs"><div>alpha</div><div>beta</div></div>
+<div class="row rr jfe"><div>alpha</div><div>beta</div></div>
+<div class="row rr jl"><div>alpha</div><div>beta</div></div>
+<div class="row rr jr"><div>alpha</div><div>beta</div></div>
+<div class="row rtl jl"><div>alpha</div><div>beta</div></div>
+<div class="row rtl rr jr"><div>alpha</div><div>beta</div></div>
+<div class="row rr jc"><div>alpha</div><div>beta</div><div>gamma</div></div>
+<div class="row rr jsb"><div>alpha</div><div>beta</div><div>gamma</div></div>
+<div class="row rr jsa"><div>alpha</div><div>beta</div><div>gamma</div></div>
+<div class="row jse"><div>alpha</div><div>beta</div><div>gamma</div></div>
+<div class="row narrow safe"><div>overflowing</div></div>
+<div class="row narrow unsafe"><div>overflowing</div></div>
+<div class="row narrow jsa"><div>overflowing</div></div>
+<div class="col"><div class="o1">first</div><div>second</div><div class="o-1">third</div></div>
+<div class="col js"><div>first</div><div>second</div></div>
+<div class="col jfs"><div>first</div><div>second</div></div>
+<div class="col jl"><div>first</div><div>second</div></div>
+</body>
+</html>

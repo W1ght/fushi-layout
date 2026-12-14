@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>弹性容器中绝对定位子盒的静态位置（CSS Flexbox 1 §4.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.box { display: flex; position: relative; width: 220px; height: 70px; border: 1px solid; padding: 4px; margin-bottom: 6px; }
+.box > div { border: 1px solid; }
+.abs { position: absolute; width: 40px; height: 20px; background: #ccc; margin: 2px 5px; }
+.jc { justify-content: center; } .je { justify-content: flex-end; } .jsa { justify-content: space-around; } .jsb { justify-content: space-between; }
+.ac { align-items: center; } .ae { align-items: flex-end; } .self-end { align-self: end; } .self-c { align-self: center; }
+.rr { flex-direction: row-reverse; } .col { flex-direction: column; } .cr { flex-direction: column-reverse; }
+.wr { flex-wrap: wrap-reverse; }
+.rtl { direction: rtl; }
+.left { left: 10px; } .bottom { bottom: 3px; }
+</style>
+</head>
+<body>
+<div class="box"><div>in-flow</div><div class="abs"></div><div>after</div></div>
+<div class="box jc ac"><div>in-flow</div><div class="abs"></div></div>
+<div class="box je ae"><div class="abs"></div><div>in-flow</div></div>
+<div class="box jsa"><div class="abs self-end"></div></div>
+<div class="box jsb"><div class="abs self-c"></div></div>
+<div class="box rr"><div class="abs"></div><div>flow</div></div>
+<div class="box col jc"><div class="abs"></div></div>
+<div class="box cr"><div class="abs"></div></div>
+<div class="box wr"><div class="abs"></div></div>
+<div class="box rtl"><div class="abs"></div></div>
+<div class="box jc ac"><div class="abs left"></div><div class="abs bottom"></div></div>
+</body>
+</html>

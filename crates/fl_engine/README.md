@@ -125,6 +125,7 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 - 矩阵入口 `conformance/reference/batch.mjs` 默认串行提取，CI 采集参考时显式指定单并发；单独调用 `extract.mjs` 的默认并发度不变。
 - 字素簇在 ICU4X 切分后按 Unicode 17.0 GB9c 合并连写，高棉 coeng、缅文 virama 等与后一辅音同簇。高棉文在 normal / keep-all / anywhere 下仍有词典切词差异，泰文个别词界与 Chromium（ICU4C 词典）不同，见 `scripts/layout_probe.mjs`。
 - 文字与盒布局覆盖部分 CSS；多栏支持固定高度的横排等宽列，顺序填充时依据实际行高、孤行、寡行和避免断开规则分片。默认栏平衡、竖向分栏、含浮动的分片和逐页导出仍有缺口。
+- 弹性布局（`flex_layout.rs`，按 Blink `FlexLayoutAlgorithm`）覆盖多行与 `wrap-reverse`、`align-content`、`order`、first / last baseline、主 / 交叉轴 `margin: auto`、自动最小尺寸、`flex-basis: auto / content / 百分比`、`column wrap`、`*-reverse`、百分比 `gap`、脱流子盒的静态位置、嵌套容器的内在宽度与竖排书写模式。竖排弹性容器中的基线对齐暂按起点 / 终点处理，竖排容器的内在尺寸未做「不能伸缩时取假设主尺寸」修正。
 - 字体栅格化、复杂 SVG、动画和完整层叠上下文等仍需分别核验。L1 通过不能替代 L2 与 L3。
 
 ## 实现来源

@@ -24,6 +24,10 @@ impl Columns {
     pub(crate) fn sequential(&self) -> bool {
         self.active() && self.fill_auto
     }
+    /// 声明的 `column-gap`（`normal` 为 `None`），供弹性布局按容器内容盒行内尺寸求百分比。
+    pub(crate) fn gap_value(&self) -> Option<&LengthPercentage> {
+        self.gap.as_ref()
+    }
     pub(crate) fn gap_size(&self, available: f64, em: f64) -> f64 {
         floor_layout_unit(
             self.gap
@@ -172,6 +176,7 @@ pub(super) fn apply(
                 style.gap = parent.gap;
                 if k == "gap" {
                     style.row_gap = parent.row_gap;
+                    style.flex_ext.row_gap.clone_from(&parent.flex_ext.row_gap);
                 }
                 return true;
             }
@@ -183,7 +188,8 @@ pub(super) fn apply(
             };
             if let (Some(r), Some(c)) = (parse_gap(row, ctx), parse_gap(col, ctx)) {
                 if k == "gap" {
-                    style.row_gap = r.map_or(0., |g| g.resolve(None).max(0.));
+                    style.row_gap = r.as_ref().map_or(0., |g| g.resolve(None).max(0.));
+                    style.flex_ext.row_gap = r;
                 }
                 style.gap = c.as_ref().map_or(0., |g| g.resolve(None).max(0.));
                 cols.gap = c;

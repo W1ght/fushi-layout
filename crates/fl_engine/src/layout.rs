@@ -39,6 +39,8 @@ use crate::ruby::{
 };
 #[path = "emphasis.rs"]
 mod emphasis;
+#[path = "flex_layout.rs"]
+mod flex_layout;
 #[path = "floats.rs"]
 mod floats;
 #[path = "grid.rs"]
@@ -2218,21 +2220,20 @@ impl<'a> LayoutContext<'a> {
             style.flex_direction,
             FlexDirection::Row | FlexDirection::RowReverse
         );
-        // §5.1：横向主轴的起点由 direction 与 row-reverse 共同决定。
-        // 项目已按 order 排序，镜像主轴坐标时不能再反转遍历顺序。
-        let reverse = matches!(
-            style.flex_direction,
-            FlexDirection::RowReverse | FlexDirection::ColumnReverse
-        ) ^ (is_row && style.direction == Direction::Rtl);
-        let (content_height, baseline) = if style.grid.active {
-            self.layout_grid(
+        let outcome = if style.grid.active {
+            let (size, baseline) = self.layout_grid(
                 id,
                 &style,
                 &mut items,
                 (content_x, content_y),
                 content_width,
                 explicit_height,
-            )
+            );
+            flex_layout::FlexOutcome {
+                size,
+                first_baseline: baseline,
+                last_baseline: baseline,
+            }
         } else if is_row {
             self.layout_flex_row(
                 id,
@@ -2244,7 +2245,6 @@ impl<'a> LayoutContext<'a> {
                 explicit_height,
                 min_content_h,
                 max_content_h,
-                reverse,
             )
         } else {
             self.layout_flex_column(
@@ -2257,9 +2257,9 @@ impl<'a> LayoutContext<'a> {
                 explicit_height,
                 min_content_h,
                 max_content_h,
-                reverse,
             )
         };
+        let content_height = outcome.size;
 
         self.container_inline_width = saved_container_w;
 
@@ -2280,9 +2280,9 @@ impl<'a> LayoutContext<'a> {
             margin_top: MarginStrut::from_margin(mt),
             margin_bottom: MarginStrut::from_margin(mb),
             collapsed_through: false,
-            // CSS Flexbox §8.5：向父级暴露首行的共享基线，或首个项目的基线。
-            first_baseline: baseline.map(|b| bt + pt + b),
-            last_baseline: baseline.map(|b| bt + pt + b),
+            // CSS Flexbox §8.5：向父级暴露首 / 末行的共享基线，或首个 / 末个项目的基线。
+            first_baseline: outcome.first_baseline.map(|b| bt + pt + b),
+            last_baseline: outcome.last_baseline.map(|b| bt + pt + b),
         }
     }
 
@@ -2326,22 +2326,8 @@ impl<'a> LayoutContext<'a> {
         y: f64,
         content_w: f64,
     ) -> (f64, Option<f64>) {
-        match &item.kind {
-            FlexItemKind::Element(c) => {
-                let c = *c;
-                let (m, _, hp, _) = self.flex_item_mbp(item);
-                self.width_override.insert(c, content_w);
-                // 弹性项目建立独立格式化上下文：外边距不与子盒折叠。
-                let res = self.layout_block(c, x, y + m[0], content_w + hp + m[1] + m[3], true);
-                self.width_override.remove(&c);
-                (res.border_height, res.first_baseline)
-            }
-            FlexItemKind::Anonymous(nodes) => {
-                let nodes = nodes.clone();
-                let r = self.layout_inline_children(container_id, &nodes, x, y, content_w);
-                (r.height, r.first_baseline.map(|b| b - y))
-            }
-        }
+        let (h, first, _) = self.layout_flex_item_measured(container_id, item, x, y, content_w);
+        (h, first)
     }
 
     /// CSS Flexbox §9.7：解析可伸缩长度（冻结迭代 + 最小 / 最大尺寸违例修正）。返回各项目内容区主尺寸。
@@ -2451,531 +2437,22 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 主轴剩余空间按 `justify-content` 分配：返回 (起始偏移, 项目间额外间距)。
-    fn justify_offsets(justify: JustifyContent, free: f64, count: usize) -> (f64, f64) {
-        let n = count as f64;
-        // 主轴居中是 LayoutUnit 的有符号整数除法，奇数个最小单位时余数留在末端。
-        let center = (free * 32.).trunc() / 64.;
-        match justify {
-            JustifyContent::FlexStart => (0.0, 0.0),
-            JustifyContent::FlexEnd => (free, 0.0),
-            JustifyContent::Center => (center, 0.0),
-            JustifyContent::SpaceBetween => {
-                if free <= 0.0 || count < 2 {
-                    (0.0, 0.0)
-                } else {
-                    (0.0, free / (n - 1.0))
-                }
-            }
-            JustifyContent::SpaceAround => {
-                if free <= 0.0 {
-                    (center, 0.0)
-                } else {
-                    (free / n / 2.0, free / n)
-                }
-            }
-            JustifyContent::SpaceEvenly => {
-                if free <= 0.0 {
-                    (center, 0.0)
-                } else {
-                    (free / (n + 1.0), free / (n + 1.0))
-                }
-            }
-        }
-    }
-
+    /// 网格项目的对齐（网格不区分 flex-start 与 start，`last baseline` 暂按终点）。
     fn item_align(&self, container: &ComputedStyle, item: &FlexItem) -> AlignItems {
-        match item.kind {
+        let align = match item.kind {
             FlexItemKind::Element(c) => match self.style(c).align_self {
                 AlignItems::Auto => container.align_items,
                 a => a,
             },
             FlexItemKind::Anonymous(_) => container.align_items,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn layout_flex_row(
-        &mut self,
-        id: NodeId,
-        style: &ComputedStyle,
-        items: &mut [FlexItem],
-        content_x: f64,
-        content_y: f64,
-        inner_main: f64,
-        explicit_height: Option<f64>,
-        min_content_h: Option<f64>,
-        max_content_h: Option<f64>,
-        reverse: bool,
-    ) -> (f64, Option<f64>) {
-        // 1. 弹性基准尺寸、自动 / 显式最小与最大尺寸、假设主尺寸（CSS Flexbox 1 §4.5 / §9.2）。
-        for it in items.iter_mut() {
-            let (m, _, hp, _) = self.flex_item_mbp(it);
-            it.main_mbp = m[1] + m[3] + hp;
-            let (min_c, max_c) = self.flex_item_intrinsic(id, it);
-            match it.kind {
-                FlexItemKind::Element(c) => {
-                    let s = self.style(c).clone();
-                    let specified = self
-                        .resolve_length_raw(s.width, Some(inner_main))
-                        .map(|v| Self::to_content_size(v, hp, s.box_sizing));
-                    let max_w = self
-                        .resolve_max_size_content(
-                            s.max_width,
-                            Some(inner_main),
-                            hp,
-                            s.box_sizing,
-                            Some((min_c, max_c)),
-                        )
-                        .unwrap_or(f64::INFINITY);
-                    let min_w = match s.min_width {
-                        MinSize::Auto => {
-                            if s.overflow_scroll_or_clip {
-                                0.0
-                            } else {
-                                let mut auto_min = min_c;
-                                if let Some(sp) = specified {
-                                    auto_min = auto_min.min(sp);
-                                }
-                                if max_w.is_finite() {
-                                    auto_min = auto_min.min(max_w);
-                                }
-                                auto_min
-                            }
-                        }
-                        other => self
-                            .resolve_min_size_content(
-                                other,
-                                Some(inner_main),
-                                hp,
-                                s.box_sizing,
-                                Some((min_c, max_c)),
-                            )
-                            .unwrap_or(0.0),
-                    };
-                    it.base = match self.resolve_length_raw(s.flex_basis, Some(inner_main)) {
-                        Some(b) => Self::to_content_size(b, hp, s.box_sizing),
-                        None => specified.unwrap_or(max_c),
-                    };
-                    it.min_main = min_w.max(0.0);
-                    it.max_main = max_w;
-                    it.hypothetical = it.base.clamp(it.min_main, it.max_main.max(it.min_main));
-                    it.grow = s.flex_grow;
-                    it.shrink = s.flex_shrink;
-                }
-                FlexItemKind::Anonymous(_) => {
-                    it.base = max_c;
-                    it.min_main = min_c;
-                    it.max_main = f64::INFINITY;
-                    it.hypothetical = max_c.max(min_c);
-                    it.grow = 0.0;
-                    it.shrink = 1.0;
-                }
-            }
-        }
-
-        // 2. 分行（`flex-wrap: wrap` 时按假设外尺寸贪心断行）。
-        let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
-        if style.flex_wrap {
-            let mut start = 0usize;
-            while start < items.len() {
-                let mut end = start + 1;
-                let mut used = items[start].hypothetical + items[start].main_mbp;
-                while end < items.len() {
-                    let next = items[end].hypothetical + items[end].main_mbp + style.gap;
-                    if used + next > inner_main + 1e-9 {
-                        break;
-                    }
-                    used += next;
-                    end += 1;
-                }
-                lines.push(start..end);
-                start = end;
-            }
-        } else if !items.is_empty() {
-            lines.push(0..items.len());
-        }
-
-        // 3. 每行先解析可伸缩长度、排版并求自然行交叉尺寸。
-        let mut row_baselines = Vec::with_capacity(lines.len());
-        let mut row_crosses: Vec<f64> = Vec::with_capacity(lines.len());
-        for range in &lines {
-            let line_items = &mut items[range.clone()];
-            let gaps = style.gap * line_items.len().saturating_sub(1) as f64;
-            Self::resolve_flexible_lengths(line_items, inner_main, gaps);
-
-            // CSS Flexbox §9.4：共享基线的项目分别取外边距盒上、下两段的最大值。
-            // 两段可以来自不同项目，交叉轴有 auto 外边距的项目不参与分组。
-            let mut cross: f64 = 0.0;
-            let mut baseline_group: Option<VExtent> = None;
-            for it in line_items.iter_mut() {
-                let (m, ma, _, _) = self.flex_item_mbp(it);
-                let paint_start = self.display_items.len();
-                let (h, baseline) =
-                    self.layout_flex_item_at(id, it, content_x, content_y, it.target);
-                it.paint_range = paint_start..self.display_items.len();
-                it.border_cross = h;
-                it.baseline = baseline;
-                if self.item_align(style, it) == AlignItems::Baseline && !ma[0] && !ma[2] {
-                    let b = baseline.unwrap_or(h);
-                    let span = VExtent {
-                        ascent: m[0] + b,
-                        descent: h - b + m[2],
-                    };
-                    baseline_group.get_or_insert(span).unite(span);
-                } else {
-                    cross = cross.max(h + m[0] + m[2]);
-                }
-            }
-            if let Some(group) = baseline_group {
-                cross = cross.max(group.ascent + group.descent);
-            }
-            row_baselines.push(baseline_group.map(|g| g.ascent));
-            row_crosses.push(cross);
-        }
-
-        // 4. CSS Flexbox 1 §9.4：容器确定高度 / min-height / max-height 与默认 `align-content: stretch`。
-        let total_row_gaps = style.row_gap * lines.len().saturating_sub(1) as f64;
-        let natural_total_h = row_crosses.iter().sum::<f64>() + total_row_gaps;
-        let mut target_total_h = explicit_height.unwrap_or(natural_total_h);
-        if let Some(mx) = max_content_h {
-            target_total_h = target_total_h.min(mx);
-        }
-        if let Some(mn) = min_content_h {
-            target_total_h = target_total_h.max(mn);
-        }
-        if !lines.is_empty() {
-            if lines.len() == 1 && !style.flex_wrap {
-                row_crosses[0] = target_total_h;
-            } else if target_total_h > natural_total_h + 1e-9 {
-                let extra = (target_total_h - natural_total_h) / (lines.len() as f64);
-                for c in &mut row_crosses {
-                    *c += extra;
-                }
-            }
-        }
-
-        // 5. 逐行主轴分配（含 `margin: auto`）与交叉轴对齐 / 拉伸。
-        let mut first_baseline = row_baselines.first().copied().flatten();
-        let mut cursor_y = content_y;
-        for (li, range) in lines.iter().enumerate() {
-            if li > 0 {
-                cursor_y += style.row_gap;
-            }
-            let cross = row_crosses[li];
-            let line_items = &mut items[range.clone()];
-            let gaps = style.gap * line_items.len().saturating_sub(1) as f64;
-
-            let used: f64 = line_items
-                .iter()
-                .map(|it| it.target + it.main_mbp)
-                .sum::<f64>()
-                + gaps;
-            let free = inner_main - used;
-            let main_auto_count: usize = line_items
-                .iter()
-                .map(|it| {
-                    let (_, ma, _, _) = self.flex_item_mbp(it);
-                    usize::from(ma[3]) + usize::from(ma[1])
-                })
-                .sum();
-            let (auto_share, start_off, between) = if free > 0.0 && main_auto_count > 0 {
-                (free / (main_auto_count as f64), 0.0, 0.0)
-            } else {
-                let (s, b) = Self::justify_offsets(style.justify_content, free, line_items.len());
-                (0.0, s, b)
-            };
-
-            let mut main_cursor = start_off;
-            for (i, it) in line_items.iter().enumerate() {
-                let (m, ma, _, vp) = self.flex_item_mbp(it);
-                let start_auto = if reverse { ma[1] } else { ma[3] };
-                let end_auto = if reverse { ma[3] } else { ma[1] };
-                if start_auto {
-                    main_cursor += auto_share;
-                }
-                let outer_w = it.target + it.main_mbp;
-                let margin_x = if reverse {
-                    content_x + inner_main - main_cursor - outer_w
-                } else {
-                    content_x + main_cursor
-                };
-
-                let align = self.item_align(style, it);
-                let outer_h = it.border_cross + m[0] + m[2];
-                let mut dy = if ma[0] || ma[2] {
-                    let rem = (cross - outer_h).max(0.0);
-                    match (ma[0], ma[2]) {
-                        (true, true) => rem / 2.0,
-                        (true, false) => rem,
-                        _ => 0.0,
-                    }
-                } else {
-                    match align {
-                        AlignItems::Baseline => {
-                            row_baselines[li].expect("本行有基线项目")
-                                - m[0]
-                                - it.baseline.unwrap_or(it.border_cross)
-                        }
-                        AlignItems::FlexEnd => cross - outer_h,
-                        AlignItems::Center => floor_layout_unit((cross - outer_h) / 2.0),
-                        _ => 0.0,
-                    }
-                };
-
-                let mut effective_baseline = it.baseline.unwrap_or(it.border_cross);
-                let mut already_placed = false;
-                if let FlexItemKind::Element(c) = it.kind {
-                    let cs = self.style(c).clone();
-                    let auto_height = matches!(cs.height, LengthOrAuto::Auto);
-                    if !ma[0]
-                        && !ma[2]
-                        && matches!(align, AlignItems::Stretch | AlignItems::Auto)
-                        && auto_height
-                    {
-                        // CSS Flexbox 1 §9.4 第 11 步：拉伸后的交叉尺寸就是行交叉尺寸减外边距，
-                        // 单行且容器交叉尺寸确定时行可以比项目矮，项目随之变矮、内容溢出。
-                        let target_border_h = snap_layout_unit((cross - m[0] - m[2]).max(0.));
-                        let target_content_h = self.clamp_content_height(
-                            (target_border_h - vp).max(0.0),
-                            &cs,
-                            None,
-                            vp,
-                        );
-                        let final_border_h = snap_layout_unit(target_content_h + vp);
-                        // 拉伸改变 `<button>` 或嵌套 flex 容器高度时，以新高度重排以保持内部居中/对齐。
-                        if (final_border_h - it.border_cross).abs() > 1e-6
-                            && (self.dom.tag_name(c) == Some("button")
-                                || matches!(cs.display, Display::Flex | Display::InlineFlex))
-                        {
-                            self.display_items.discard(it.paint_range.clone());
-                            self.height_override.insert(c, target_content_h);
-                            let (height, baseline) =
-                                self.layout_flex_item_at(id, it, margin_x, cursor_y, it.target);
-                            effective_baseline = baseline.unwrap_or(height);
-                            self.height_override.remove(&c);
-                            already_placed = true;
-                        } else if let Some(r) = self.box_rects.get_mut(&c) {
-                            r.height = final_border_h;
-                            effective_baseline = it.baseline.unwrap_or(final_border_h);
-                        }
-                        dy = 0.0;
-                    }
-                }
-                if li == 0 && i == 0 {
-                    first_baseline.get_or_insert(dy + m[0] + effective_baseline);
-                }
-                if !already_placed {
-                    let nodes = it.nodes();
-                    let dx = margin_x - content_x;
-                    let total_dy = (cursor_y - content_y) + dy;
-                    self.shift_nodes(&nodes, dx, total_dy);
-                }
-                main_cursor += outer_w + style.gap;
-                if end_auto {
-                    main_cursor += auto_share;
-                }
-                if i + 1 < line_items.len() {
-                    main_cursor += between;
-                }
-            }
-            cursor_y += cross;
-        }
-        ((cursor_y - content_y).max(0.0), first_baseline)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn layout_flex_column(
-        &mut self,
-        id: NodeId,
-        style: &ComputedStyle,
-        items: &mut [FlexItem],
-        content_x: f64,
-        content_y: f64,
-        inner_cross: f64,
-        explicit_height: Option<f64>,
-        min_content_h: Option<f64>,
-        max_content_h: Option<f64>,
-        reverse: bool,
-    ) -> (f64, Option<f64>) {
-        // 1. 交叉轴（宽度）先定：拉伸取满，其余收缩适应；随后按该宽度排版得到内容高度。
-        for it in items.iter_mut() {
-            let (m, ma, hp, vp) = self.flex_item_mbp(it);
-            it.main_mbp = m[0] + m[2] + vp;
-            let align = self.item_align(style, it);
-            let avail = (inner_cross - m[1] - m[3] - hp).max(0.0);
-            let content_w = match it.kind {
-                FlexItemKind::Element(c) => {
-                    let s = self.style(c).clone();
-                    let raw = match self.resolve_length_raw(s.width, Some(inner_cross)) {
-                        Some(v) => Self::to_content_size(v, hp, s.box_sizing),
-                        None => {
-                            if !ma[1]
-                                && !ma[3]
-                                && matches!(align, AlignItems::Stretch | AlignItems::Auto)
-                            {
-                                avail
-                            } else {
-                                let (mn, mx) = self.flex_item_intrinsic(id, it);
-                                mx.min(avail.max(mn))
-                            }
-                        }
-                    };
-                    self.clamp_content_width(raw, &s, inner_cross, hp)
-                }
-                FlexItemKind::Anonymous(_) => avail,
-            };
-            it.cross_content = content_w;
-            let (h, baseline) = self.layout_flex_item_at(id, it, content_x, content_y, content_w);
-            it.baseline = baseline;
-            it.border_cross = h;
-            let natural = (h - vp).max(0.0);
-            match it.kind {
-                FlexItemKind::Element(c) => {
-                    let s = self.style(c).clone();
-                    let specified = self
-                        .resolve_length_raw(s.height, explicit_height)
-                        .map(|v| Self::to_content_size(v, vp, s.box_sizing));
-                    let max_h = self
-                        .resolve_max_size_content(
-                            s.max_height,
-                            explicit_height,
-                            vp,
-                            s.box_sizing,
-                            None,
-                        )
-                        .unwrap_or(f64::INFINITY);
-                    let min_h = match s.min_height {
-                        MinSize::Auto => {
-                            if s.overflow_scroll_or_clip {
-                                0.0
-                            } else {
-                                specified.map_or(natural, |h| h.min(natural)).min(max_h)
-                            }
-                        }
-                        other => self
-                            .resolve_min_size_content(
-                                other,
-                                explicit_height,
-                                vp,
-                                s.box_sizing,
-                                None,
-                            )
-                            .unwrap_or(0.0),
-                    };
-                    it.base = match self.resolve_length_raw(s.flex_basis, explicit_height) {
-                        Some(b) => Self::to_content_size(b, vp, s.box_sizing),
-                        None => specified.unwrap_or(natural),
-                    };
-                    it.min_main = min_h.max(0.0);
-                    it.max_main = max_h;
-                    it.hypothetical = it.base.clamp(it.min_main, it.max_main.max(it.min_main));
-                    it.grow = s.flex_grow;
-                    it.shrink = s.flex_shrink;
-                }
-                FlexItemKind::Anonymous(_) => {
-                    it.base = natural;
-                    it.min_main = natural;
-                    it.max_main = f64::INFINITY;
-                    it.hypothetical = natural;
-                    it.grow = 0.0;
-                    it.shrink = 1.0;
-                }
-            }
-        }
-
-        let gaps = style.row_gap * items.len().saturating_sub(1) as f64;
-        let natural_main = items
-            .iter()
-            .map(|it| it.hypothetical + it.main_mbp)
-            .sum::<f64>()
-            + gaps;
-        let mut target_main = explicit_height.unwrap_or(natural_main);
-        if let Some(mx) = max_content_h {
-            target_main = target_main.min(mx);
-        }
-        if let Some(mn) = min_content_h {
-            target_main = target_main.max(mn);
-        }
-        let inner_main = if explicit_height.is_some() || (target_main - natural_main).abs() > 1e-9 {
-            Self::resolve_flexible_lengths(items, target_main, gaps);
-            target_main
-        } else {
-            for it in items.iter_mut() {
-                it.target = it.hypothetical;
-            }
-            natural_main
         };
-
-        let used: f64 = items.iter().map(|it| it.target + it.main_mbp).sum::<f64>() + gaps;
-        let free = inner_main - used;
-        let main_auto_count: usize = items
-            .iter()
-            .map(|it| {
-                let (_, ma, _, _) = self.flex_item_mbp(it);
-                usize::from(ma[0]) + usize::from(ma[2])
-            })
-            .sum();
-        let (auto_share, start_off, between) = if free > 0.0 && main_auto_count > 0 {
-            (free / (main_auto_count as f64), 0.0, 0.0)
-        } else {
-            let (s, b) = Self::justify_offsets(style.justify_content, free, items.len());
-            (0.0, s, b)
-        };
-        let mut first_baseline = None;
-        let mut main_cursor = start_off;
-        for (i, it) in items.iter().enumerate() {
-            let (m, ma, hp, vp) = self.flex_item_mbp(it);
-            let start_auto = if reverse { ma[2] } else { ma[0] };
-            let end_auto = if reverse { ma[0] } else { ma[2] };
-            if start_auto {
-                main_cursor += auto_share;
-            }
-            let outer_h = it.target + it.main_mbp;
-            let margin_y = if reverse {
-                content_y + inner_main - main_cursor - outer_h
-            } else {
-                content_y + main_cursor
-            };
-            if let FlexItemKind::Element(c) = it.kind {
-                if let Some(r) = self.box_rects.get_mut(&c) {
-                    r.height = snap_layout_unit(it.target + vp);
-                }
-            }
-            if i == 0 {
-                first_baseline =
-                    Some(margin_y - content_y + m[0] + it.baseline.unwrap_or(it.target + vp));
-            }
-            let align = self.item_align(style, it);
-            let outer_w = it.cross_content + hp + m[1] + m[3];
-            let dx = if ma[3] || ma[1] {
-                let rem = (inner_cross - outer_w).max(0.0);
-                match (ma[3], ma[1]) {
-                    (true, true) => rem / 2.0,
-                    (true, false) => rem,
-                    _ => 0.0,
-                }
-            } else {
-                match align {
-                    AlignItems::Center => floor_layout_unit((inner_cross - outer_w) / 2.0),
-                    AlignItems::FlexEnd if style.direction == Direction::Rtl => 0.0,
-                    AlignItems::FlexEnd => inner_cross - outer_w,
-                    _ if style.direction == Direction::Rtl => inner_cross - outer_w,
-                    _ => 0.0,
-                }
-            };
-            let nodes = it.nodes();
-            self.shift_nodes(&nodes, dx, margin_y - content_y);
-            main_cursor += outer_h + style.row_gap;
-            if end_auto {
-                main_cursor += auto_share;
-            }
-            if i + 1 < items.len() {
-                main_cursor += between;
-            }
+        match align {
+            AlignItems::Start => AlignItems::FlexStart,
+            AlignItems::End | AlignItems::LastBaseline => AlignItems::FlexEnd,
+            a => a,
         }
-        (inner_main, first_baseline)
     }
+
     /// 查询包含块是否具有确定内容高度（CSS Writing Modes 3 §7.3.1）。
     fn containing_block_definite_height(&self, id: NodeId) -> Option<f64> {
         let parent = self.dom.node(id).parent?;
@@ -3131,6 +2608,9 @@ impl<'a> LayoutContext<'a> {
             return (0.0, 0.0);
         }
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
+        if matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active {
+            return self.vertical_flex_intrinsic_heights(id, &style, &children);
+        }
         let has_block_child = children.iter().any(|&c| {
             matches!(self.dom.node(c).kind, NodeKind::Element { .. })
                 && matches!(self.style(c).display, Display::Block | Display::Flex)
@@ -3454,31 +2934,46 @@ impl<'a> LayoutContext<'a> {
         let saved_height = self.height_override.insert(id, avail_content_h);
         let content_x = origin_x + bl + pl;
 
-        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) = if has_block_child {
-            self.layout_vertical_block_children(
-                id,
-                &children,
-                content_x,
-                content_y,
-                avail_content_h,
-                explicit_w,
-                mr,
-                ml,
-                has_right_barrier,
-                has_left_barrier,
-                effective_wm,
-            )
-        } else {
-            let natural_w = self.layout_inline_vertical(
-                id,
-                content_x,
-                content_y,
-                avail_content_h,
-                explicit_w,
-                effective_wm,
-            );
-            (explicit_w.unwrap_or(natural_w), natural_w, mr, ml)
-        };
+        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) =
+            if matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active {
+                // 竖排弹性容器：外边距不与项目折叠（独立格式化上下文）。
+                let (w, natural) = self.layout_vertical_flex(
+                    id,
+                    &style,
+                    content_x,
+                    content_y,
+                    avail_content_h,
+                    explicit_w,
+                    min_w,
+                    max_w,
+                    effective_wm,
+                );
+                (w, natural, mr, ml)
+            } else if has_block_child {
+                self.layout_vertical_block_children(
+                    id,
+                    &children,
+                    content_x,
+                    content_y,
+                    avail_content_h,
+                    explicit_w,
+                    mr,
+                    ml,
+                    has_right_barrier,
+                    has_left_barrier,
+                    effective_wm,
+                )
+            } else {
+                let natural_w = self.layout_inline_vertical(
+                    id,
+                    content_x,
+                    content_y,
+                    avail_content_h,
+                    explicit_w,
+                    effective_wm,
+                );
+                (explicit_w.unwrap_or(natural_w), natural_w, mr, ml)
+            };
         // 本盒块轴结束侧（rl 为左、lr 为右）：边框隔断；显式或受限宽度在流内内容之后
         // 留下的内容区余量与结束侧内边距并入留给后继兄弟的注解空白（同横排）。
         let (end_pad, end_border) = if effective_wm == WritingMode::VerticalLr {
@@ -5190,32 +4685,7 @@ impl<'a> LayoutContext<'a> {
             return self.intrinsic_grid(id, &style, &children);
         }
         if matches!(style.display, Display::Flex | Display::InlineFlex) {
-            let mut min_sum: f64 = 0.0;
-            let mut max_sum: f64 = 0.0;
-            let mut min_max: f64 = 0.0;
-            let mut max_max: f64 = 0.0;
-            let items = self.flex_items_from_flat(&children);
-            for item in &items {
-                let (mn, mx) = match &item.kind {
-                    FlexItemKind::Element(c) => self.outer_intrinsic_contribution(*c),
-                    FlexItemKind::Anonymous(nodes) => self.inline_intrinsic(id, nodes),
-                };
-                min_sum += mn;
-                max_sum += mx;
-                min_max = min_max.max(mn);
-                max_max = max_max.max(mx);
-            }
-            let gaps = style.gap * items.len().saturating_sub(1) as f64;
-            return match style.flex_direction {
-                FlexDirection::Row | FlexDirection::RowReverse => {
-                    if style.flex_wrap {
-                        (min_max, max_sum + gaps)
-                    } else {
-                        (min_sum + gaps, max_sum + gaps)
-                    }
-                }
-                _ => (min_max, max_max),
-            };
+            return self.flex_intrinsic_widths(id, &style, &children);
         }
         let has_block_child = children.iter().any(|&c| self.is_block_level(c));
         let marker_w = self.inside_marker_width(id);
@@ -5393,13 +4863,42 @@ impl<'a> LayoutContext<'a> {
         explicit_width: Option<f64>,
         writing_mode: WritingMode,
     ) -> f64 {
+        if self.style(container_id).display == Display::None {
+            self.box_rects.insert(container_id, zero_rect());
+            return 0.0;
+        }
+        let children = self.dom.node(container_id).children.clone();
+        self.layout_inline_vertical_nodes(
+            container_id,
+            &children,
+            content_x,
+            content_y,
+            max_height,
+            explicit_width,
+            writing_mode,
+        )
+    }
+
+    /// 竖排行内格式化上下文：排版 `container_id` 的一组子节点（整个块容器或竖排弹性容器的一个匿名项目）。
+    #[allow(clippy::too_many_arguments)]
+    fn layout_inline_vertical_nodes(
+        &mut self,
+        container_id: NodeId,
+        children: &[NodeId],
+        content_x: f64,
+        content_y: f64,
+        max_height: f64,
+        explicit_width: Option<f64>,
+        writing_mode: WritingMode,
+    ) -> f64 {
         let container_style = self.style(container_id).clone();
         let mut items: Vec<InlineItem> = Vec::new();
         let mut logical_buf = String::new();
         let mut prev_was_space = true;
 
-        self.collect_inline_items(
+        self.collect_inline_children(
             container_id,
+            children,
             true,
             &mut items,
             &mut logical_buf,
@@ -9750,6 +9249,8 @@ struct FlexItem {
     paint_range: std::ops::Range<usize>,
     /// 首行基线距项目上边框的距离；没有行盒时从下边框合成。
     baseline: Option<f64>,
+    /// 末行基线距项目上边框的距离（`last baseline` 对齐与容器末基线）。
+    last_baseline: Option<f64>,
     /// 列方向时的内容区宽度。
     cross_content: f64,
 }
@@ -9772,6 +9273,7 @@ impl FlexItem {
             border_cross: 0.0,
             paint_range: 0..0,
             baseline: None,
+            last_baseline: None,
             cross_content: 0.0,
         }
     }

@@ -22,8 +22,11 @@ mod columns;
 mod counters;
 #[path = "effects.rs"]
 mod effects;
+#[path = "flex_style.rs"]
+pub(crate) mod flex_style;
 #[path = "gradient.rs"]
 pub(crate) mod gradient;
+pub use flex_style::AlignContent;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
 #[path = "media.rs"]
@@ -204,22 +207,31 @@ pub enum FlexDirection {
     ColumnReverse,
 }
 
-/// CSS Flexbox `justify-content`（基础子集）。
+/// CSS Flexbox `justify-content`。`normal` / `stretch` 解析为 `FlexStart`；
+/// `Start / End / Left / Right` 按容器书写方向解析，不随 `*-reverse` 翻转。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JustifyContent {
     FlexStart,
     FlexEnd,
+    Start,
+    End,
+    Left,
+    Right,
     Center,
     SpaceBetween,
     SpaceAround,
     SpaceEvenly,
 }
 
-/// CSS Flexbox `align-items` / `align-self`（基础子集；`Auto` 只用于 `align-self`）。
+/// CSS Flexbox `align-items` / `align-self`（`Auto` 只用于 `align-self`）。
+/// `FlexStart / FlexEnd` 随 `wrap-reverse` 互换，`Start / End` 不随之互换。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlignItems {
     Auto,
     Baseline,
+    LastBaseline,
+    Start,
+    End,
     Stretch,
     FlexStart,
     FlexEnd,
@@ -492,6 +504,8 @@ pub struct ComputedStyle {
     pub flex_shrink: f64,
     pub flex_basis: LengthOrAuto,
     pub order: i32,
+    /// 弹性布局扩展计算值（wrap-reverse、align-content、last baseline、flex-basis: content 等）。
+    pub(crate) flex_ext: flex_style::FlexExt,
     pub opacity: f64,
     pub(crate) shadows: Vec<shadow::Shadow>,
     pub(crate) color_filters: Vec<svg_color::Matrix>,
@@ -606,6 +620,7 @@ impl ComputedStyle {
             flex_shrink: 1.0,
             flex_basis: LengthOrAuto::Auto,
             order: 0,
+            flex_ext: flex_style::FlexExt::default(),
             opacity: 1.0,
             shadows: Vec::new(),
             color_filters: Vec::new(),
@@ -722,6 +737,7 @@ impl ComputedStyle {
             flex_shrink: 1.0,
             flex_basis: LengthOrAuto::Auto,
             order: 0,
+            flex_ext: flex_style::FlexExt::default(),
             opacity: 1.0,
             shadows: Vec::new(),
             color_filters: Vec::new(),
@@ -1706,6 +1722,7 @@ fn apply_declaration(
         || apply_border_declaration(style, parent, key, val, ctx)
         || counters::apply(style, key, val)
         || columns::apply(style, parent, key, val, ctx)
+        || flex_style::apply(style, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
         || svg_color::apply(style, parent, key, val)
@@ -2701,8 +2718,9 @@ fn apply_flex_declaration(
             }
         }
         "row-gap" => {
-            if let Some(px) = eval_length_px(val, ctx) {
-                style.row_gap = px.max(0.0);
+            if let Some(g) = flex_style::parse_row_gap(val, ctx) {
+                style.row_gap = g.as_ref().map_or(0., |g| g.resolve(None).max(0.));
+                style.flex_ext.row_gap = g;
             }
         }
         "flex-direction" => {
@@ -2713,47 +2731,6 @@ fn apply_flex_declaration(
                 "column-reverse" => FlexDirection::ColumnReverse,
                 _ => style.flex_direction,
             };
-        }
-        "flex-wrap" => match val.to_ascii_lowercase().as_str() {
-            "nowrap" => style.flex_wrap = false,
-            "wrap" => style.flex_wrap = true,
-            _ => {}
-        },
-        "flex-flow" => {
-            for tok in split_top_level_ws(val) {
-                match tok.to_ascii_lowercase().as_str() {
-                    "row" => style.flex_direction = FlexDirection::Row,
-                    "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
-                    "column" => style.flex_direction = FlexDirection::Column,
-                    "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
-                    "nowrap" => style.flex_wrap = false,
-                    "wrap" => style.flex_wrap = true,
-                    _ => {}
-                }
-            }
-        }
-        "justify-content" => {
-            style.justify_content = match val.to_ascii_lowercase().as_str() {
-                "flex-start" | "start" | "normal" | "left" => JustifyContent::FlexStart,
-                "flex-end" | "end" | "right" => JustifyContent::FlexEnd,
-                "center" => JustifyContent::Center,
-                "space-between" => JustifyContent::SpaceBetween,
-                "space-around" => JustifyContent::SpaceAround,
-                "space-evenly" => JustifyContent::SpaceEvenly,
-                _ => style.justify_content,
-            };
-        }
-        "align-items" => {
-            if let Some(a) = parse_align(val) {
-                if a != AlignItems::Auto {
-                    style.align_items = a;
-                }
-            }
-        }
-        "align-self" => {
-            if let Some(a) = parse_align(val) {
-                style.align_self = a;
-            }
         }
         "flex-grow" => {
             if let Ok(n) = val.parse::<f64>() {
@@ -2766,52 +2743,6 @@ fn apply_flex_declaration(
             if let Ok(n) = val.parse::<f64>() {
                 if n.is_finite() && n >= 0.0 {
                     style.flex_shrink = n;
-                }
-            }
-        }
-        "flex-basis" => {
-            if let Some(l) = parse_length_or_auto(val, ctx) {
-                style.flex_basis = l;
-            }
-        }
-        "flex" => {
-            // CSS Flexbox §7.1.1：`none` = 0 0 auto，`auto` = 1 1 auto，
-            // 单个数字 = <n> 1 0%，其余按 <grow> <shrink>? <basis>? 解析。
-            let lower = val.to_ascii_lowercase();
-            match lower.as_str() {
-                "none" => {
-                    style.flex_grow = 0.0;
-                    style.flex_shrink = 0.0;
-                    style.flex_basis = LengthOrAuto::Auto;
-                }
-                "auto" => {
-                    style.flex_grow = 1.0;
-                    style.flex_shrink = 1.0;
-                    style.flex_basis = LengthOrAuto::Auto;
-                }
-                "initial" => {
-                    style.flex_grow = 0.0;
-                    style.flex_shrink = 1.0;
-                    style.flex_basis = LengthOrAuto::Auto;
-                }
-                _ => {
-                    let mut nums: Vec<f64> = Vec::new();
-                    let mut basis: Option<LengthOrAuto> = None;
-                    for tok in split_top_level_ws(&lower) {
-                        match tok.parse::<f64>() {
-                            Ok(n) if nums.len() < 2 && basis.is_none() => nums.push(n),
-                            _ => basis = parse_length_or_auto(tok, ctx),
-                        }
-                    }
-                    if let Some(&g) = nums.first() {
-                        style.flex_grow = g;
-                        style.flex_shrink = nums.get(1).copied().unwrap_or(1.0);
-                        style.flex_basis = basis.unwrap_or(LengthOrAuto::Percent(0.0));
-                    } else if let Some(b) = basis {
-                        style.flex_grow = 1.0;
-                        style.flex_shrink = 1.0;
-                        style.flex_basis = b;
-                    }
                 }
             }
         }
@@ -3115,18 +3046,6 @@ fn parse_list_style_position(val: &str) -> Option<ListStylePosition> {
     match val.trim().to_ascii_lowercase().as_str() {
         "outside" => Some(ListStylePosition::Outside),
         "inside" => Some(ListStylePosition::Inside),
-        _ => None,
-    }
-}
-
-fn parse_align(val: &str) -> Option<AlignItems> {
-    match val.to_ascii_lowercase().as_str() {
-        "auto" => Some(AlignItems::Auto),
-        "stretch" | "normal" => Some(AlignItems::Stretch),
-        "flex-start" | "start" | "self-start" => Some(AlignItems::FlexStart),
-        "flex-end" | "end" | "self-end" => Some(AlignItems::FlexEnd),
-        "center" => Some(AlignItems::Center),
-        "baseline" | "first baseline" => Some(AlignItems::Baseline),
         _ => None,
     }
 }
