@@ -482,6 +482,28 @@ pub(crate) fn layout_scene(
     cfg: &LayoutConfig,
     mode: crate::frame::RasterMode,
 ) -> Result<(LayoutOutput, Scene), String> {
+    layout_scene_paged(
+        source_dom,
+        source_styles,
+        fonts,
+        hyphenation,
+        cfg,
+        mode,
+        None,
+    )
+    .map(|(output, scene, _)| (output, scene))
+}
+
+/// 同 [`layout_scene`]；给出 `page` 时按原生分页排版（视口即页面区域），并返回各页信息。
+pub(crate) fn layout_scene_paged(
+    source_dom: &DomTree,
+    source_styles: &BTreeMap<NodeId, ComputedStyle>,
+    fonts: &FontRegistry,
+    hyphenation: &HyphenationRegistry,
+    cfg: &LayoutConfig,
+    mode: crate::frame::RasterMode,
+    page: Option<&crate::paged::PageSetup>,
+) -> Result<(LayoutOutput, Scene, Vec<crate::paged::Page>), String> {
     let root_id = source_dom
         .document_element()
         .ok_or_else(|| "文档缺少 <html> 根元素".to_owned())?;
@@ -520,7 +542,8 @@ pub(crate) fn layout_scene(
         text_clusters: BTreeMap::new(),
         display_items: PaintRuns::default(),
         tracks: column_layout::Tracks {
-            enabled: styles.values().any(|s| s.columns.sequential()),
+            // 分栏（顺序填充或平衡）与原生分页都要记录行盒，供碎片化按行断开。
+            enabled: page.is_some() || styles.values().any(|s| s.columns.active()),
             ..Default::default()
         },
     };
@@ -574,8 +597,23 @@ pub(crate) fn layout_scene(
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
     ctx.fragment_columns();
+    let pages = match page {
+        Some(setup) => ctx.fragment_pages(root_id, root_wm, setup),
+        None => Vec::new(),
+    };
     ctx.resolve_split_inlines();
     ctx.position_descendants(root_id);
+    if let Some(setup) = page {
+        // 页面区域在页盒内按页边距偏移（css-page-3 §3.2）。碎片化与定位都在页面区域坐标里完成，
+        // 最后整体平移一次。
+        let [top, _, _, left] = setup.margin;
+        if left != 0. {
+            ctx.shift_subtree_x(root_id, left);
+        }
+        if top != 0. {
+            ctx.shift_subtree_y(root_id, top);
+        }
+    }
     // 替换元素的实际内容盒已确定，先把图形放回 CSS 坐标系，再让外层变换作用于整棵子树。
     ctx.vector_images = crate::inline_svg::layout(dom, styles, &mut ctx.box_rects);
     ctx.display_items.snap_line_origins();
@@ -613,6 +651,7 @@ pub(crate) fn layout_scene(
             layout_dump,
         },
         scene,
+        pages,
     ))
 }
 
@@ -1348,6 +1387,7 @@ impl<'a> LayoutContext<'a> {
         }
 
         // 非定位内容的包含块是列盒。此处只切换排版的起点和可用宽度，外框和查询容器仍取全宽。
+        let mut column_available = 0.;
         let (content_x, content_width) = if multicol {
             let inner = (snap_layout_unit(border_width)
                 - floor_layout_unit(pl)
@@ -1355,6 +1395,7 @@ impl<'a> LayoutContext<'a> {
                 - bl
                 - br)
                 .max(0.);
+            column_available = inner;
             let width = style.columns.inline_size(inner, style.font_size);
             let offset = if style.direction == Direction::Rtl {
                 inner - width
@@ -1430,7 +1471,28 @@ impl<'a> LayoutContext<'a> {
 
         self.container_inline_width = saved_container_w;
 
-        let raw_content_h = explicit_height.unwrap_or(flow.content_height);
+        let mut raw_content_h = explicit_height.unwrap_or(flow.content_height);
+        // CSS Multi-column Layout 1 §7.1：`column-fill: balance`，或块向尺寸不受限时，
+        // 按列平衡求栏高；自动高度的多栏容器取平衡后的栏高。碎片化阶段按同一栏高切栏。
+        if multicol && self.tracks.enabled && style.columns.balances(explicit_height.is_none()) {
+            let top = flow.box_y + bt + pt;
+            let cap = explicit_height.unwrap_or_else(|| {
+                self.resolve_max_size_content(style.max_height, None, vp, style.box_sizing, None)
+                    .unwrap_or(f64::INFINITY)
+            });
+            let height = self.balance_columns(
+                id,
+                WritingMode::HorizontalTb,
+                column_available,
+                top,
+                top + flow.content_height,
+                cap,
+            );
+            self.tracks.balanced.insert(id, height);
+            if explicit_height.is_none() {
+                raw_content_h = height;
+            }
+        }
         let resolved_content_h = self.clamp_content_height(raw_content_h, &style, None, vp);
 
         // 本盒块轴结束侧：边框隔断；显式或受限高度在流内内容之后留下的内容区余量、
@@ -3415,8 +3477,23 @@ impl<'a> LayoutContext<'a> {
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_y = box_y + bt + pt;
 
-        let has_right_barrier = is_bfc_root || pr > 0.0 || br > 0.0;
-        let has_left_barrier = is_bfc_root || pl > 0.0 || bl > 0.0;
+        // CSS Multi-column Layout 1 §2：流内内容以列盒为包含块。竖排的列盒行内尺寸是物理高度，
+        // 各栏沿行内方向排开（向下；`direction: rtl` 时首栏贴内容区底边）。外边距不穿过列盒折叠。
+        let multicol = style.columns.active();
+        let (flow_y, flow_h) = if multicol {
+            let column = style.columns.inline_size(avail_content_h, style.font_size);
+            let offset = if style.direction == Direction::Rtl {
+                avail_content_h - column
+            } else {
+                0.
+            };
+            (content_y + offset, column)
+        } else {
+            (content_y, avail_content_h)
+        };
+
+        let has_right_barrier = is_bfc_root || multicol || pr > 0.0 || br > 0.0;
+        let has_left_barrier = is_bfc_root || multicol || pl > 0.0 || bl > 0.0;
 
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         let has_block_child = children.iter().any(|&c| {
@@ -3451,16 +3528,16 @@ impl<'a> LayoutContext<'a> {
             .map(constrain);
         // 供后代解析百分比：使用已扣除边框和内边距的确定尺寸，不把 auto 块轴当作确定值。
         let saved_width = explicit_w.and_then(|w| self.width_override.insert(id, w));
-        let saved_height = self.height_override.insert(id, avail_content_h);
+        let saved_height = self.height_override.insert(id, flow_h);
         let content_x = origin_x + bl + pl;
 
-        let (resolved_content_w, natural_content_w, eff_mr, eff_ml) = if has_block_child {
+        let (mut resolved_content_w, natural_content_w, eff_mr, eff_ml) = if has_block_child {
             self.layout_vertical_block_children(
                 id,
                 &children,
                 content_x,
-                content_y,
-                avail_content_h,
+                flow_y,
+                flow_h,
                 explicit_w,
                 mr,
                 ml,
@@ -3472,13 +3549,38 @@ impl<'a> LayoutContext<'a> {
             let natural_w = self.layout_inline_vertical(
                 id,
                 content_x,
-                content_y,
-                avail_content_h,
+                flow_y,
+                flow_h,
                 explicit_w,
                 effective_wm,
             );
             (explicit_w.unwrap_or(natural_w), natural_w, mr, ml)
         };
+        // 竖排多栏的列平衡（同横排 `layout_block_box`）：块向尺寸是物理宽度。
+        if multicol && self.tracks.enabled && style.columns.balances(explicit_w.is_none()) {
+            let laid = explicit_w.unwrap_or(natural_content_w);
+            let block_start = if effective_wm == WritingMode::VerticalLr {
+                content_x
+            } else {
+                -(content_x + laid)
+            };
+            let height = self.balance_columns(
+                id,
+                effective_wm,
+                avail_content_h,
+                block_start,
+                block_start + natural_content_w,
+                explicit_w.unwrap_or(max_w),
+            );
+            self.tracks.balanced.insert(id, height);
+            if explicit_w.is_none() {
+                if effective_wm != WritingMode::VerticalLr && height != natural_content_w {
+                    // rl 的块起点在右侧：内容按自然宽度贴右排好，换成平衡后的栏高时整体平移。
+                    self.shift_subtree_x(id, height - natural_content_w);
+                }
+                resolved_content_w = height;
+            }
+        }
         // 本盒块轴结束侧（rl 为左、lr 为右）：边框隔断；显式或受限宽度在流内内容之后
         // 留下的内容区余量与结束侧内边距并入留给后继兄弟的注解空白（同横排）。
         let (end_pad, end_border) = if effective_wm == WritingMode::VerticalLr {
@@ -3851,6 +3953,93 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// CSS Fragmentation 3 §5.4：跨碎片容器的块盒逐段绘制。`slice` 先把各段在块轴上接回
+    /// 未断开的整盒（背景、渐变与圆角按整盒求值），再按本段裁剪，断开处没有边框与圆角；
+    /// `clone` 的每段各是一个完整的盒。`fill` 为 false 时不画背景色（根元素的背景已画到画布）。
+    fn paint_block_fragments(
+        style: &ComputedStyle,
+        scene: &mut Scene,
+        scale: BoxScale,
+        parts: &[Rect],
+        fill: bool,
+    ) {
+        let flow = column_layout::Flow::of(style.writing_mode);
+        let clone = style.columns.decoration == crate::style::BoxDecorationBreak::Clone;
+        let total: f64 = parts.iter().map(|&part| flow.size(part)).sum();
+        let (start_side, end_side) = (flow.start_side(), flow.end_side());
+        let color = style.background_color;
+        let mut consumed = 0.;
+        for (i, &part) in parts.iter().enumerate() {
+            let whole = if clone {
+                part
+            } else {
+                let start = flow.start(part) - consumed;
+                flow.with_range(part, start, start + total)
+            };
+            consumed += flow.size(part);
+            let mut radii = scale.radii(style, whole);
+            crate::style::shadow::enqueue(scene, style, part, false);
+            let painted = fill && color[3] != 0;
+            if !clone && (style.gradient.is_some() || (painted && radii != [[0.; 2]; 4])) {
+                let snap = |r| {
+                    if scale.active {
+                        r
+                    } else {
+                        crate::frame::snapped(r, 1.)
+                    }
+                };
+                let clip = snap(part);
+                scene.commands.push(Command::Push {
+                    opacity: 1.,
+                    clip: Some(Clip {
+                        rect: clip,
+                        radii: [[0.; 2]; 4],
+                    }),
+                });
+                if painted {
+                    scene.commands.push(Command::Box {
+                        rect: snap(whole),
+                        radii,
+                        widths: None,
+                        color,
+                    });
+                    // 旧协议没有裁剪指令，只导出本段的填充矩形。
+                    scene.legacy.push(DisplayItem::FillRect {
+                        rect: clip.into(),
+                        color,
+                    });
+                }
+                crate::style::gradient::enqueue(scene, style, whole, radii, scale.active);
+                scene.commands.push(Command::Pop);
+            } else {
+                if painted {
+                    scene.background_item(part, radii, color, scale.active);
+                }
+                crate::style::gradient::enqueue(scene, style, part, radii, scale.active);
+            }
+            crate::style::shadow::enqueue(scene, style, part, true);
+            let mut widths = scale.widths(style.border_width);
+            if !clone {
+                for (side, kept) in [(start_side, i == 0), (end_side, i + 1 == parts.len())] {
+                    if !kept {
+                        widths[side] = 0.;
+                        radii[side] = [0.; 2];
+                        radii[(side + 1) % 4] = [0.; 2];
+                    }
+                }
+            }
+            if widths.iter().any(|&v| v > 0.) {
+                scene.border_item(
+                    part,
+                    radii,
+                    widths,
+                    scale.edges(style.border_colors()),
+                    scale.active,
+                );
+            }
+        }
+    }
+
     fn paint_box_surface(
         &self,
         id: NodeId,
@@ -3863,6 +4052,11 @@ impl<'a> LayoutContext<'a> {
         if style.display == Display::Inline {
             if let Some(parts) = self.tracks.fragments.get(&id) {
                 Self::paint_inline_surface(style, scene, scale, parts);
+                return;
+            }
+        } else if style.button.is_none() && style.table.role == crate::style::TableRole::Other {
+            if let Some(parts) = self.tracks.fragments.get(&id) {
+                Self::paint_block_fragments(style, scene, scale, parts, id != canvas);
                 return;
             }
         }
@@ -5479,10 +5673,16 @@ impl<'a> LayoutContext<'a> {
         let total_w = explicit_width.unwrap_or(natural_w);
 
         let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
+        // 与横排相同，记录每个行盒的逻辑块起点（相对块起始侧的内容边）和首个绘制项，
+        // 供竖排分栏按行盒断开。
+        let mut track = Vec::new();
         for (col_idx, line) in lines.iter().enumerate() {
             let range = &line.range;
             let width = column_widths[col_idx];
             extra += annotations[col_idx].gap_before + width;
+            if self.tracks.enabled {
+                track.push((extra - width, self.display_items.len()));
+            }
             // rl 从右侧累计列宽；lr 从左侧累计。
             let col_offset = if is_lr {
                 extra - width
@@ -5538,6 +5738,10 @@ impl<'a> LayoutContext<'a> {
             );
             self.display_items
                 .record_vertical_column(paint_start, col_y);
+        }
+        if !track.is_empty() {
+            track.push((natural_w, self.display_items.len()));
+            self.tracks.lines.insert(container_id, track);
         }
 
         for (elem_id, rect) in inline_elem_bounds {

@@ -5,7 +5,8 @@ use crate::{
     fonts::FontRegistry,
     frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
-    layout::{layout_scene, LayoutConfig, LayoutOutput},
+    layout::{layout_scene_paged, LayoutConfig, LayoutOutput},
+    paged::{Page, PageOptions, PageSetup, PagedOutput},
     style::{load_document_styles, AdoptedSheet, MatrixInjection},
     RenderOptions,
 };
@@ -170,6 +171,26 @@ fn valid_line_height(value: &str) -> bool {
         && n.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.)
 }
 
+/// 原生分页（**新增 API，需 Maintainer 评审**，见 docs/pagination.md）。`opts` 的视口尺寸是
+/// `@page { size: auto }` 时的页盒尺寸；排版用的视口是页面区域（页盒减去页边距）。
+pub fn render_paged(
+    html: &str,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    page: &PageOptions,
+) -> Result<PagedOutput, String> {
+    layout_with_pages(
+        DomTree::parse_document(html),
+        base_dir,
+        opts,
+        axes,
+        RasterMode::Portable,
+        Some(page),
+    )
+    .map(|(output, _, _, pages)| PagedOutput { output, pages })
+}
+
 fn layout(
     document: ParsedDocument,
     base_dir: &Path,
@@ -177,6 +198,18 @@ fn layout(
     axes: &Axes<'_>,
     raster: RasterMode,
 ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+    layout_with_pages(document, base_dir, opts, axes, raster, None)
+        .map(|(output, fonts, scene, _)| (output, fonts, scene))
+}
+
+fn layout_with_pages(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    raster: RasterMode,
+    page: Option<&PageOptions>,
+) -> Result<(LayoutOutput, FontRegistry, Scene, Vec<Page>), String> {
     if !valid_line_height(&opts.line_height)
         || axes.short_mode().is_none()
         || !matches!(axes.theme, "light" | "dark" | "sepia")
@@ -211,8 +244,19 @@ fn layout(
     let mut style_engine =
         load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
     style_engine.quirks = mode == QuirksMode::Quirks;
-    let styles =
-        style_engine.compute_tree_with_viewport(&dom, opts.viewport_width, opts.viewport_height);
+    // 分页时视口是页面区域（css-page-3 §3.2）。页盒先按调用方的视口求出 `@page` 的尺寸与页边距。
+    let setup = page.map(|options| {
+        PageSetup::resolve(
+            &style_engine.page_declarations(opts.viewport_width, opts.viewport_height),
+            [opts.viewport_width, opts.viewport_height],
+            opts.font_size_px * axes.scale,
+            options,
+        )
+    });
+    let [viewport_width, viewport_height] = setup
+        .as_ref()
+        .map_or([opts.viewport_width, opts.viewport_height], PageSetup::area);
+    let styles = style_engine.compute_tree_with_viewport(&dom, viewport_width, viewport_height);
     let hyphenation = match &opts.hyphen_data_dir {
         Some(dir) => HyphenationRegistry::from_dir(dir)?,
         None => HyphenationRegistry::empty(),
@@ -220,10 +264,18 @@ fn layout(
     let cfg = LayoutConfig {
         case_id: opts.case_id.clone(),
         variant: axes.id(opts),
-        viewport_width: opts.viewport_width,
-        viewport_height: opts.viewport_height,
+        viewport_width,
+        viewport_height,
         device_pixel_ratio: opts.device_pixel_ratio,
     };
-    let (output, scene) = layout_scene(&dom, &styles, &font_registry, &hyphenation, &cfg, raster)?;
-    Ok((output, font_registry, scene))
+    let (output, scene, pages) = layout_scene_paged(
+        &dom,
+        &styles,
+        &font_registry,
+        &hyphenation,
+        &cfg,
+        raster,
+        setup.as_ref(),
+    )?;
+    Ok((output, font_registry, scene, pages))
 }

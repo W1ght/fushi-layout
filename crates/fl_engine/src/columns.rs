@@ -1,5 +1,5 @@
 //! CSS Multi-column Layout 1 §3。列数和列宽在得到容器的内容尺寸后才能确定。
-//! 顺序分栏见 column_layout.rs；尚未进行列平衡。
+//! 顺序分栏与列平衡见 column_layout.rs。
 //! 断点属性按 CSS Fragmentation 3 §3 解析，取值与旧别名映射对齐 Blink
 //! （`MapFromPageBreakBetween` / `MapFromColumnBreakBetween`）。规范见 docs/pagination.md。
 use super::{
@@ -18,9 +18,21 @@ pub(crate) struct Columns {
     pub(crate) before: BreakBetween,
     /// `break-after`（含两种旧别名）。不继承。
     pub(crate) after: BreakBetween,
+    /// `box-decoration-break`（含 `-webkit-` 前缀）。不继承。
+    pub(crate) decoration: BoxDecorationBreak,
     width: Option<f64>,
     // normal 在多栏中为 1em，在 flex 中为 0。
     gap: Option<LengthPercentage>,
+}
+
+/// 跨碎片容器的盒怎样绘制块轴两端的边框、内边距与背景（CSS Fragmentation 3 §5.4）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BoxDecorationBreak {
+    /// 按未断开的整盒绘制再切开：中间断开处没有边框与内边距。
+    #[default]
+    Slice,
+    /// 每段都有完整的边框、内边距与背景，并占用每个碎片容器的空间。
+    Clone,
 }
 
 /// 碎片化上下文的种类（CSS Fragmentation 3 §1.1）。分栏只响应 `column`，
@@ -127,6 +139,18 @@ impl BreakBetween {
             _ => false,
         }
     }
+
+    /// 分页里的强制断点要求下一页落在哪一侧：`Some(true)` 为右页，`Some(false)` 为左页。
+    /// recto / verso 按页面推进方向换算（css-page-3 §3.3）：推进方向为 rtl 时 recto 是左页。
+    pub(crate) fn page_side(self, rtl_progression: bool) -> Option<bool> {
+        match self {
+            Self::Left => Some(false),
+            Self::Right => Some(true),
+            Self::Recto => Some(!rtl_progression),
+            Self::Verso => Some(rtl_progression),
+            _ => None,
+        }
+    }
 }
 
 /// 盒内（C 类以外的断点）的 `break-inside` 取值，CSS Fragmentation 3 §3.2。
@@ -169,6 +193,30 @@ impl Columns {
     pub(crate) fn sequential(&self) -> bool {
         self.active() && self.fill_auto
     }
+
+    /// 是否需要列平衡（CSS Multi-column Layout 1 §7.1）：`column-fill: balance`，
+    /// 或块向尺寸不受限（没有确定的 height）时即使 `column-fill: auto` 也要平衡，
+    /// 与 Blink `ColumnLayoutAlgorithm` 对无约束块向尺寸的处理一致。
+    pub(crate) fn balances(&self, block_size_auto: bool) -> bool {
+        self.active() && (!self.fill_auto || block_size_auto)
+    }
+
+    /// 使用的列数（§3.4 伪算法），与 `inline_size` 的计算共用。
+    pub(crate) fn used_count(&self, available: f64, em: f64) -> usize {
+        self.count_for(available, self.gap_size(available, em)) as usize
+    }
+
+    fn count_for(&self, available: f64, gap: f64) -> f64 {
+        let count = self.count.map(f64::from);
+        if let Some(width) = self.width {
+            let fit = ((available + gap) / (floor_layout_unit(width).max(1.) + gap))
+                .floor()
+                .max(1.);
+            count.map_or(fit, |n| n.min(fit))
+        } else {
+            count.unwrap_or(1.)
+        }
+    }
     pub(crate) fn gap_size(&self, available: f64, em: f64) -> f64 {
         floor_layout_unit(
             self.gap
@@ -180,15 +228,7 @@ impl Columns {
     /// 返回一个列盒的可用行内尺寸。容器本身和绝对定位子盒的包含块不受影响。
     pub(crate) fn inline_size(&self, available: f64, em: f64) -> f64 {
         let gap = self.gap_size(available, em);
-        let count = self.count.map(f64::from);
-        let n = if let Some(width) = self.width {
-            let fit = ((available + gap) / (floor_layout_unit(width).max(1.) + gap))
-                .floor()
-                .max(1.);
-            count.map_or(fit, |n| n.min(fit))
-        } else {
-            count.unwrap_or(1.)
-        };
+        let n = self.count_for(available, gap);
         floor_layout_unit(((available + gap) / n - gap).max(0.))
     }
 }
@@ -252,6 +292,12 @@ pub(super) fn apply(
             "auto" => cols.fill_auto = true,
             "balance" | "balance-all" | "initial" | "unset" => cols.fill_auto = false,
             "inherit" => cols.fill_auto = parent.columns.fill_auto,
+            _ => {}
+        },
+        "box-decoration-break" => match value.to_ascii_lowercase().as_str() {
+            "slice" | "initial" | "unset" => cols.decoration = BoxDecorationBreak::Slice,
+            "clone" => cols.decoration = BoxDecorationBreak::Clone,
+            "inherit" => cols.decoration = parent.columns.decoration,
             _ => {}
         },
         k @ ("column-break-inside" | "page-break-inside" | "break-inside") => {

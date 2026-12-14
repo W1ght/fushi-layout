@@ -251,3 +251,186 @@ fn avoid_after_heading_moves_it_with_the_following_box() {
     assert_eq!(p[1], (0., 100.));
     assert_eq!(p[2], (170., 0.));
 }
+
+/// Ahem 10px、行高 10px、栏宽 40px（4 个字符一行）的段落排版，返回多栏容器。
+fn ahem_columns(section: &str, body: &str) -> BoxNode {
+    let opts = RenderOptions {
+        case_id: "unit/columns-ahem.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let html = format!(
+        r#"<!doctype html><style>
+      @font-face{{font-family:Test;src:url(assets/ahem.woff)}}
+      body{{margin:0}}
+      section{{columns:2;column-gap:10px;width:90px;{section}}}
+      p{{font-family:Test;font-size:10px;line-height:10px;word-break:break-all;margin:0}}
+    </style><section>{body}</section>"#
+    );
+    let out = render_html(&html, &base, &opts).unwrap();
+    out.layout_dump.root.children[1].children[0].clone()
+}
+
+#[test]
+fn auto_height_columns_balance_blocks_and_take_the_balanced_height() {
+    let balanced = "columns:2;column-gap:20px;height:auto;column-fill:balance";
+    let section = layout(balanced, &"<div style='height:30px'></div>".repeat(4));
+    assert_eq!(section.rect.height, 60.);
+    let p: Vec<_> = section
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect();
+    assert_eq!(p, vec![(0., 0.), (0., 30.), (170., 0.), (170., 30.)]);
+    // column-fill: auto 在块向尺寸不受限时同样平衡（Blink ColumnLayoutAlgorithm）。
+    let section = layout(
+        "columns:2;column-gap:20px;height:auto",
+        &"<div style='height:30px'></div>".repeat(4),
+    );
+    assert_eq!(section.rect.height, 60.);
+}
+
+#[test]
+fn balancing_stretches_by_the_minimum_space_shortage() {
+    // 初始栏高取最高的不可分盒 50px；第三个盒落到第三栏，按最小缺口 10px 加高到 60px。
+    let section = layout(
+        "columns:2;column-gap:20px;height:auto;column-fill:balance",
+        "<div style='height:10px'></div><svg style='display:block' width='10' height='50'></svg><div style='height:10px'></div>",
+    );
+    assert_eq!(section.rect.height, 60.);
+    assert_eq!(
+        (section.children[1].rect.x, section.children[1].rect.y),
+        (0., 10.)
+    );
+    assert_eq!(
+        (section.children[2].rect.x, section.children[2].rect.y),
+        (170., 0.)
+    );
+}
+
+#[test]
+fn forced_breaks_split_content_runs_before_balancing() {
+    let section = layout(
+        "columns:2;column-gap:20px;height:auto;column-fill:balance",
+        "<div style='height:40px'></div><div style='height:20px;break-before:column'></div><div style='height:20px'></div><div style='height:20px'></div>",
+    );
+    // 两个内容段 40px 与 60px，没有剩余的隐式断点，栏高取较高的段。
+    assert_eq!(section.rect.height, 60.);
+    let p: Vec<_> = section
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect();
+    assert_eq!(p, vec![(0., 0.), (170., 0.), (170., 20.), (170., 40.)]);
+}
+
+#[test]
+fn explicit_height_balances_without_changing_the_container() {
+    // column-fill: balance 且 height 确定：栏高取平衡值，容器高度不变。
+    let section = layout(
+        "columns:2;column-gap:20px;column-fill:balance",
+        &"<div style='height:30px'></div>".repeat(4),
+    );
+    assert_eq!(section.rect.height, 140.);
+    assert_eq!(
+        (section.children[2].rect.x, section.children[2].rect.y),
+        (170., 0.)
+    );
+}
+
+#[test]
+fn balanced_lines_respect_widows_through_an_early_break() {
+    // 9 行：初始栏高 45px 放不下，加高到 50px；第一栏 5 行会让第二栏只剩 4 行（widows:5），
+    // 回退到第 4 行之前断开。
+    let section = ahem_columns("", &format!("<p style='widows:5'>{}</p>", "X".repeat(36)));
+    assert_eq!(section.rect.height, 50.);
+    let clusters = &section.children[0].texts[0].clusters;
+    assert_eq!(clusters[12].rects[0].x, 0.);
+    assert_eq!(clusters[16].rects[0].x, 50.);
+    assert_eq!(clusters[16].rects[0].y, clusters[0].rects[0].y);
+}
+
+#[test]
+fn avoid_after_a_split_paragraph_moves_its_last_lines() {
+    // 第二栏：p1 的末两行、标题（前后都 avoid）、p2 首行放不下第二行。最佳断点在 p1 的
+    // 末两行之间（orphans / widows 为 1），p1 末行与标题、p2 一起移到第三栏。
+    let section = ahem_columns(
+        "column-fill:auto;height:40px",
+        &format!(
+            "<p style='orphans:1;widows:1'>{}</p><div style='height:10px;break-before:avoid;break-after:avoid'></div><p>{}</p>",
+            "X".repeat(24),
+            "X".repeat(8)
+        ),
+    );
+    let p1 = &section.children[0];
+    let clusters = &p1.texts[0].clusters;
+    assert_eq!(
+        (clusters[16].rects[0].x, clusters[16].rects[0].y),
+        (50., 0.)
+    );
+    assert_eq!(
+        (clusters[20].rects[0].x, clusters[20].rects[0].y),
+        (100., 0.)
+    );
+    let heading = &section.children[1];
+    assert_eq!((heading.rect.x, heading.rect.y), (100., 10.));
+    let p2 = &section.children[2];
+    assert_eq!((p2.rect.x, p2.rect.y), (100., 20.));
+}
+
+#[test]
+fn cloned_decorations_take_space_in_every_column() {
+    let body = format!(
+        "<div style='box-decoration-break:clone;border-top:5px solid;padding-bottom:10px'><p>{}</p></div>",
+        "X".repeat(24)
+    );
+    // clone：每栏顶部重复 5px 边框、底部保留 10px 内边距，每栏只放两行。
+    let section = ahem_columns("column-fill:auto;height:40px", &body);
+    let clusters = &section.children[0].children[0].texts[0].clusters;
+    assert_eq!((clusters[8].rects[0].x, clusters[8].rects[0].y), (50., 5.));
+    assert_eq!(
+        (clusters[16].rects[0].x, clusters[16].rects[0].y),
+        (100., 5.)
+    );
+    // slice：只有首段有上边框，中间断开处不留内边距，第一栏放三行。
+    let section = ahem_columns(
+        "column-fill:auto;height:40px",
+        &body.replace("clone", "slice"),
+    );
+    let clusters = &section.children[0].children[0].texts[0].clusters;
+    assert_eq!((clusters[8].rects[0].x, clusters[8].rects[0].y), (0., 25.));
+    assert_eq!(
+        (clusters[12].rects[0].x, clusters[12].rects[0].y),
+        (50., 0.)
+    );
+}
+
+#[test]
+fn vertical_columns_break_along_the_block_axis() {
+    // vertical-rl：块轴向左，各栏沿行内方向（向下）排开。栏高（块向尺寸）30px，栏宽 40px。
+    let section = layout(
+        "writing-mode:vertical-rl;width:30px;height:90px;columns:2;column-gap:10px",
+        &"<div style='width:10px'></div>".repeat(4),
+    );
+    let p: Vec<_> = section
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect();
+    assert_eq!(p, vec![(20., 0.), (10., 0.), (0., 0.), (20., 50.)]);
+    // vertical-lr 的块轴向右。
+    let section = layout(
+        "writing-mode:vertical-lr;width:30px;height:90px;columns:2;column-gap:10px",
+        &"<div style='width:10px'></div>".repeat(4),
+    );
+    assert_eq!(
+        (section.children[3].rect.x, section.children[3].rect.y),
+        (0., 50.)
+    );
+}

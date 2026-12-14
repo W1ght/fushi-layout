@@ -18,7 +18,7 @@ pub use table_style::{Role as TableRole, TableStyle};
 mod button;
 #[path = "columns.rs"]
 mod columns;
-pub(crate) use columns::{BreakBetween, FragmentationKind};
+pub(crate) use columns::{BoxDecorationBreak, BreakBetween, FragmentationKind};
 #[path = "counters.rs"]
 mod counters;
 #[path = "effects.rs"]
@@ -760,6 +760,48 @@ struct Declaration {
     important: bool,
 }
 
+/// 一条 `@page` 规则。`selector` 是 `@page` 之后的页面选择器原文（小写），空串表示所有页。
+#[derive(Debug, Clone)]
+struct PageRule {
+    media: Vec<String>,
+    selector: String,
+    origin: Origin,
+    layer: u32,
+    order: usize,
+    decls: Vec<Declaration>,
+}
+
+/// 去掉声明块里嵌套的 `{ ... }` 块及其前导（如 `@top-center { ... }`），只留顶层声明。
+fn strip_nested_blocks(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut depth = 0usize;
+    let mut statement = 0usize;
+    for ch in body.chars() {
+        match ch {
+            '{' => {
+                if depth == 0 {
+                    out.truncate(statement);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    statement = out.len();
+                }
+            }
+            _ if depth == 0 => {
+                out.push(ch);
+                if ch == ';' {
+                    statement = out.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 struct StyleRule {
     media: Vec<String>,
@@ -844,6 +886,8 @@ struct CascadeTree<'a> {
 pub struct StyleEngine {
     pub(crate) quirks: bool,
     rules: Vec<StyleRule>,
+    /// `@page` 规则（css-page-3）。只在原生分页时用来求页盒尺寸与页边距。
+    page_rules: Vec<PageRule>,
     fonts: FontRegistry,
     next_order: usize,
     layer_names: Vec<String>,
@@ -863,6 +907,7 @@ pub fn load_document_styles(
     let mut engine = StyleEngine {
         quirks: false,
         rules: Vec::new(),
+        page_rules: Vec::new(),
         fonts: FontRegistry::new(),
         next_order: 0,
         layer_names: Vec::new(),
@@ -923,6 +968,41 @@ pub fn load_document_styles(
 }
 
 impl StyleEngine {
+    /// 页面上下文的声明（css-page-3 §2），按层叠优先级从低到高排列，后者覆盖前者。
+    /// 只取不带页面选择器的 `@page` 规则：`:first` / `:left` / `:right` / `:blank` 与具名页会让
+    /// 各页的页面区域不同，引擎的碎片容器目前尺寸统一，这些规则解析后保留但不参与计算。
+    pub(crate) fn page_declarations(
+        &self,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> Vec<(String, String)> {
+        let mut stream: Vec<((u8, u32, usize, usize), &Declaration)> = Vec::new();
+        for rule in &self.page_rules {
+            if !rule.selector.is_empty()
+                || !rule
+                    .media
+                    .iter()
+                    .all(|q| media::matches(q, viewport_w, viewport_h))
+            {
+                continue;
+            }
+            for (i, d) in rule.decls.iter().enumerate() {
+                let (band, layer_rank) = match (rule.origin, d.important) {
+                    (Origin::Ua, false) => (0u8, rule.layer),
+                    (Origin::Author, false) => (1u8, rule.layer),
+                    (Origin::Author, true) => (3u8, u32::MAX - rule.layer),
+                    (Origin::Ua, true) => (5u8, u32::MAX - rule.layer),
+                };
+                stream.push(((band, layer_rank, rule.order, i), d));
+            }
+        }
+        stream.sort_by_key(|(key, _)| *key);
+        stream
+            .into_iter()
+            .map(|(_, d)| (d.key.clone(), d.value.clone()))
+            .collect()
+    }
+
     /// 取（必要时登记）具名级联层的序号。
     fn layer_index(&mut self, name: &str) -> u32 {
         if let Some(pos) = self.layer_names.iter().position(|n| n == name) {
@@ -1001,10 +1081,29 @@ impl StyleEngine {
             if let Some(condition) = strip_prefix_ci(header, "@media") {
                 // 视口在 compute_tree_with_viewport 时才确定；保留规则原始顺序与层。
                 let start = self.rules.len();
+                let page_start = self.page_rules.len();
                 self.parse_stylesheet(body, origin, layer, css_dir, fonts);
                 for rule in &mut self.rules[start..] {
                     rule.media.push(condition.to_ascii_lowercase());
                 }
+                for rule in &mut self.page_rules[page_start..] {
+                    rule.media.push(condition.to_ascii_lowercase());
+                }
+                continue;
+            }
+            if let Some(selector) = strip_prefix_ci(header, "@page") {
+                // css-page-3 §2：页边距盒（`@top-left` 等嵌套 at 规则）不影响页面区域，只取顶层声明。
+                let decls = parse_declarations(&strip_nested_blocks(body));
+                let order = self.next_order;
+                self.next_order += 1;
+                self.page_rules.push(PageRule {
+                    media: Vec::new(),
+                    selector: selector.trim().to_ascii_lowercase(),
+                    origin,
+                    layer,
+                    order,
+                    decls,
+                });
                 continue;
             }
             if let Some(condition) = strip_prefix_ci(header, "@supports") {
