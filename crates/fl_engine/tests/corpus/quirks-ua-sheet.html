@@ -1,0 +1,22 @@
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>quirks.css：表格重置字号等继承属性、孤立 li 标记在内、form 下外边距、浮动图片外边距</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 22px; line-height: 30px; font-weight: bold; font-style: italic; white-space: nowrap; text-align: center; color: #234; }
+table { width: 90px; }
+td { border: 1px solid #333; }
+img { width: 20px; height: 20px; background: #6a6; }
+</style>
+</head>
+<body>
+<p>outer words keep body text</p>
+<table><tr><td>inner words in a table</td></tr></table>
+<li>lonely item outside any list</li>
+<ul><li>listed item<ol><li>nested item</li></ol></li></ul>
+<form><span>form field row</span></form>
+<p>after the form</p>
+<div style="width: 200px; white-space: normal; text-align: left"><img align="left" alt=""><img align="RIGHT" alt="">wrapped text beside two floating squares keeps going</div>
+</body>
+</html>

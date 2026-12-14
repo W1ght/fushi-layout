@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>百分比高度 quirk：auto 高度的块把父级的百分比解析高度传给子盒（no-quirks）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+.outer { width: 200px; background: #eee; }
+.half { height: 25%; width: 40px; background: #c63; }
+.cell-child { height: 50%; width: 30px; background: #369; }
+.fixed { height: 200px; }
+.flex { display: flex; }
+</style>
+</head>
+<body>
+<!-- 两层 auto 高度的块：quirk 下按视口（body 的默认高度）解析。 -->
+<div class="outer"><div><div class="half"></div></div></div>
+<!-- 固定高度祖先之下的 auto 块：quirk 下穿透到 200px。 -->
+<div class="outer fixed"><div><div class="half"></div></div></div>
+<!-- 弹性容器不传递。 -->
+<div class="outer"><div class="flex"><div class="half"></div></div></div>
+<!-- 表格单元格的子盒不适用。 -->
+<table style="border-spacing: 0"><tr><td style="padding: 0"><div class="cell-child"></div>tide</td></tr></table>
+</body>
+</html>

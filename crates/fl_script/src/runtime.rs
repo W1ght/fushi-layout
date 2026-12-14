@@ -1683,6 +1683,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("setAttr", native_set_attr),
         ("removeAttr", native_remove_attr),
         ("hasAttr", native_has_attr),
+        ("getCompatMode", native_get_compat_mode),
         ("getAttrsJson", native_get_attrs_json),
         ("getText", native_get_text),
         ("setText", native_set_text),
@@ -1839,6 +1840,20 @@ fn native_has_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsR
     let name = arg_str(ctx, args, 1)?;
     let has = read_node(ctx, sh, h, |dom, id| dom.has_attr(id, &name))?;
     Ok(Value::new_bool(ctx.clone(), has))
+}
+
+/// `document.compatMode`（DOM §4.5）：主文档处于完整 quirks 模式时为 `BackCompat`，
+/// 其余（no-quirks、limited-quirks、`createHTMLDocument` 建的子文档）为 `CSS1Compat`。
+fn native_get_compat_mode<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let h = arg_node(ctx, args, 0)?;
+    let back = read_node(ctx, sh, h, |dom, id| {
+        id == dom.document && dom.in_quirks_mode()
+    })?;
+    js_string(ctx, if back { "BackCompat" } else { "CSS1Compat" })
 }
 
 fn native_get_attrs_json<'js>(

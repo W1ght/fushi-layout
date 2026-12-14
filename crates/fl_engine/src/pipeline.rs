@@ -223,6 +223,7 @@ fn layout(
         viewport_width: opts.viewport_width,
         viewport_height: opts.viewport_height,
         device_pixel_ratio: opts.device_pixel_ratio,
+        mode: mode.into(),
     };
     let (output, scene) = layout_scene(&dom, &styles, &font_registry, &hyphenation, &cfg, raster)?;
     Ok((output, font_registry, scene))

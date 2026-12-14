@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod column_layout;
 #[path = "transform_paint.rs"]
 mod transform_paint;
+use line_height_quirk::StrutSource;
 use transform_paint::BoxScale;
 
 #[path = "position_layout.rs"]
@@ -45,14 +46,22 @@ mod flex_layout;
 mod floats;
 #[path = "grid.rs"]
 mod grid;
+#[path = "line_height_quirk.rs"]
+mod line_height_quirk;
 #[path = "marker.rs"]
 mod marker;
+#[path = "quirky_sizing.rs"]
+mod quirky_sizing;
+#[path = "sticky_images.rs"]
+mod sticky_images;
 #[path = "table_algo.rs"]
 mod table_algo;
 #[path = "table_anon.rs"]
 mod table_anon;
 #[path = "table_borders.rs"]
 mod table_borders;
+#[path = "table_collapse.rs"]
+mod table_collapse;
 #[path = "table_columns.rs"]
 mod table_columns;
 #[path = "table_grid.rs"]
@@ -67,6 +76,8 @@ mod table_rows;
 mod table_vertical;
 #[path = "vertical_baseline.rs"]
 mod vertical_baseline;
+#[path = "visibility_paint.rs"]
+mod visibility_paint;
 use crate::style::FloatSide;
 use crate::style::{
     AlignItems, BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens,
@@ -96,6 +107,8 @@ pub struct LayoutConfig {
     pub viewport_width: f64,
     pub viewport_height: f64,
     pub device_pixel_ratio: f64,
+    /// 文档模式（HTML DOCTYPE 判定），决定表格、行高等 quirk 是否生效。
+    pub mode: crate::document_mode::DocumentMode,
 }
 
 /// 逻辑行内格式化流里的单个项的载体。
@@ -292,6 +305,11 @@ struct LayoutContext<'a> {
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     display_items: PaintRuns,
     tracks: column_layout::Tracks,
+    /// 文档模式（见 document_mode.rs）。
+    mode: crate::document_mode::DocumentMode,
+    /// 因排版而隐藏、不绘制的盒（Blink `IsHiddenDueToLayout`）：`visibility: collapse` 的行
+    /// 与行组，以及所跨列全部折叠的单元格。见 table_collapse.rs。
+    hidden_by_layout: BTreeSet<NodeId>,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -549,6 +567,8 @@ pub(crate) fn layout_scene(
             enabled: styles.values().any(|s| s.columns.sequential()),
             ..Default::default()
         },
+        mode: cfg.mode,
+        hidden_by_layout: BTreeSet::new(),
     };
 
     // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
@@ -1043,7 +1063,9 @@ impl<'a> LayoutContext<'a> {
         let available = (containing - hp - style.margin[1] - style.margin[3]).max(0.);
         let (w, h) = natural.resolve(width, height, available);
         let clamp_w = |v| self.clamp_content_width(v, style, containing, hp);
-        let clamp_h = |v| self.clamp_content_height(v, style, cb_h, vp);
+        // quirks：替换元素的 min / max-height 百分比按可用块尺寸解析（quirky_sizing.rs）。
+        let min_max_h = self.replaced_min_max_percentage_base(id, cb_h);
+        let clamp_h = |v| self.clamp_content_height(v, style, min_max_h, vp);
         if width.is_none() && height.is_none() && natural.ratio.is_some() && w > 0. && h > 0. {
             let min_scale = (clamp_w(0.) / w).max(clamp_h(0.) / h);
             let max_scale = (clamp_w(f64::INFINITY) / w).min(clamp_h(f64::INFINITY) / h);
@@ -1456,7 +1478,18 @@ impl<'a> LayoutContext<'a> {
 
         self.container_inline_width = saved_container_w;
 
-        let raw_content_h = explicit_height.unwrap_or(flow.content_height);
+        let raw_content_h = explicit_height.unwrap_or_else(|| {
+            // quirks：`height: auto` 的 html / body 至少填满可用块尺寸（quirky_sizing.rs）。
+            self.quirky_fill_viewport_content_height(
+                id,
+                flow.content_height,
+                vp,
+                is_bfc_root,
+                flow.box_y,
+                avail_y,
+                flow.margin_bottom,
+            )
+        });
         let resolved_content_h = self.clamp_content_height(raw_content_h, &style, None, vp);
 
         // 本盒块轴结束侧：边框隔断；显式或受限高度在流内内容之后留下的内容区余量、
@@ -1516,6 +1549,8 @@ impl<'a> LayoutContext<'a> {
             && no_bottom_edge
             && explicit_height.is_none_or(|h| h == 0.0)
             && !has_min_h
+            // quirks 下填满视口的空 body 有块尺寸，不再穿透折叠。
+            && resolved_content_h == 0.0
             && flow.content_collapsible;
 
         BlockResult {
@@ -2491,6 +2526,8 @@ impl<'a> LayoutContext<'a> {
             LengthOrAuto::Percent(p) => self
                 .containing_block_definite_height(parent)
                 .map(|ph| ph * p / 100.0),
+            // quirks：填满视口的 html / body 与百分比高度穿透（quirky_sizing.rs）。
+            LengthOrAuto::Auto => self.quirky_auto_height_percentage_base(parent),
             length => self.resolve_length_raw(length, None),
         }
     }
@@ -3412,7 +3449,8 @@ impl<'a> LayoutContext<'a> {
     ) {
         let style = self.style(id);
         // CSS 2.2 §17.6.1.1：`empty-cells: hide` 的空单元格不绘制背景与边框。
-        if self.hides_empty_cell(id) {
+        // `visibility` 不是 visible 的盒、因排版隐藏的盒也不绘制自身（visibility_paint.rs）。
+        if self.hides_empty_cell(id) || !self.surface_paints(id) {
             return;
         }
         if style.display == Display::Inline {
@@ -3576,16 +3614,19 @@ impl<'a> LayoutContext<'a> {
         background_done: bool,
     ) {
         if matches!(self.dom.node(id).kind, NodeKind::Text(_)) {
-            scene.text(runs, id);
+            if self.text_paints(id) {
+                scene.text(runs, id);
+            }
             return;
         }
         if self.dom.tag_name(id).is_none() {
             return;
         }
         let style = self.style(id);
-        if style.display == Display::None {
+        if style.display == Display::None || self.hidden_by_layout.contains(&id) {
             return;
         }
+        let paints_self = style.visibility.paints();
         if in_flow && self.paint_level(id).is_some() {
             return;
         }
@@ -3683,8 +3724,10 @@ impl<'a> LayoutContext<'a> {
                 });
                 clipped = true;
             }
-            self.paint_marker(id, rect, scene);
-            let image = match self.dom.tag_name(id) {
+            if paints_self {
+                self.paint_marker(id, rect, scene);
+            }
+            let image = match self.dom.tag_name(id).filter(|_| paints_self) {
                 Some("img") => self.dom.attr(id, "src").filter(|v| {
                     v.get(..11)
                         .is_some_and(|p| p.eq_ignore_ascii_case("data:image/"))
@@ -3750,7 +3793,9 @@ impl<'a> LayoutContext<'a> {
                 false,
             );
         }
-        scene.text(runs, id);
+        if paints_self {
+            scene.text(runs, id);
+        }
         let children = &self.dom.node(id).children;
         if self.dom.tag_name(id) == Some("details") && self.dom.attr(id, "open").is_none() {
             if let Some(&summary) = children
@@ -4515,13 +4560,39 @@ impl<'a> LayoutContext<'a> {
         container_style: &ComputedStyle,
         hyphen_owner: Option<NodeId>,
     ) -> VExtent {
-        let mut ext = self.box_extent(container_style);
+        // 行高 quirk（quirks / limited-quirks）下根盒与空行内盒不预放支柱，见 line_height_quirk.rs。
+        let mut struts =
+            line_height_quirk::LineStruts::new(self.mode.in_line_height_quirks(), line_items);
+        let mut ext = self.initial_line_extent(&mut struts, container_id, container_style);
         let mut top_height: f64 = 0.;
         let mut bottom_height: f64 = 0.;
-        let mut seen: BTreeSet<NodeId> = BTreeSet::new();
         let mut used: BTreeSet<(NodeId, String)> = BTreeSet::new();
         for it in line_items {
-            self.unite_inline_ancestors(it.owner_elem, container_id, &mut seen, &mut ext);
+            let source = match &it.payload {
+                // Ruby 列的文字在 `<ruby>` 盒内，由下面的基文循环计入。
+                InlinePayload::Atomic { .. } | InlinePayload::RubyColumn { .. } => {
+                    StrutSource::Atomic
+                }
+                InlinePayload::ForcedBreak { .. } => StrutSource::Control,
+                _ => StrutSource::Text,
+            };
+            if let InlinePayload::Atomic { elem_id } = &it.payload {
+                // quirk 下空行内盒（只有外边距）的占位项是 `IsEmptyItem`，不参与行高。
+                if self.is_quirky_empty_inline(&struts, *elem_id) {
+                    continue;
+                }
+            }
+            if let InlinePayload::ListMarker { .. } = &it.payload {
+                self.unite_root_strut(&mut struts, container_id, container_style, &mut ext);
+            }
+            self.unite_item_struts(
+                &mut struts,
+                it.owner_elem,
+                container_id,
+                container_style,
+                source,
+                &mut ext,
+            );
             match &it.payload {
                 InlinePayload::RubyColumn {
                     ruby_elem,
@@ -4530,10 +4601,12 @@ impl<'a> LayoutContext<'a> {
                 } => {
                     // 基文中的大字号行内盒也参与本行高度。rt 使用独立的注音基线。
                     for base in base_items {
-                        self.unite_inline_ancestors(
+                        self.unite_item_struts(
+                            &mut struts,
                             base.owner_elem,
                             *ruby_elem,
-                            &mut seen,
+                            self.style(*ruby_elem),
+                            StrutSource::Text,
                             &mut ext,
                         );
                     }
@@ -4576,8 +4649,16 @@ impl<'a> LayoutContext<'a> {
             }
         }
         if let Some(owner) = hyphen_owner {
-            self.unite_inline_ancestors(owner, container_id, &mut seen, &mut ext);
+            self.unite_item_struts(
+                &mut struts,
+                owner,
+                container_id,
+                container_style,
+                StrutSource::Text,
+                &mut ext,
+            );
         }
+        let mut ext = Self::finish_line_extent(ext);
         ext.descent = ext.descent.max(top_height - ext.ascent);
         ext.ascent = ext.ascent.max(bottom_height - ext.descent);
         ext
@@ -5034,7 +5115,15 @@ impl<'a> LayoutContext<'a> {
                         }
                         _ => None,
                     })
-                    .fold(line_height, f64::max)
+                    // 行高 quirk：只含原子盒的列不放根盒支柱（line_height_quirk.rs）。
+                    .fold(
+                        self.vertical_column_strut(
+                            &items[line.range.clone()],
+                            &container_style,
+                            line_height,
+                        ),
+                        f64::max,
+                    )
             })
             .collect();
         let natural_w = column_widths.iter().sum::<f64>()
@@ -5235,6 +5324,12 @@ impl<'a> LayoutContext<'a> {
         for_min_content: bool,
     ) -> Vec<LineInfo> {
         let lang = self.dom.effective_lang(container_id);
+        // quirks 下 auto 宽单元格求内容尺寸时图片与相邻文字粘连（sticky_images.rs）。
+        let sticky_images =
+            for_min_content && self.is_sticky_images_quirk_for_content_size(container_id);
+        let sticky_text =
+            sticky_images.then(|| self.text_content_for_sticky_images(items, logical_buf));
+        let logical_buf: &str = sticky_text.as_deref().unwrap_or(logical_buf);
         // CSS Text 的 word-break 适用于行内内容。保留整个段落的字符上下文，每种用到的取值
         // 各求一份整段断点底稿（逐元素过滤之前，容器取值排第一），再按各行内元素的样式
         // 过滤。行首重切词典段时只改底稿，再对受影响的区间重新过滤，过滤规则只有一处。
@@ -5340,6 +5435,11 @@ impl<'a> LayoutContext<'a> {
             })
         };
         let atomic_break = |left: &InlineItem, right: &InlineItem| {
+            if sticky_images {
+                if let Some(can) = self.sticky_atomic_break(left, right, atomic) {
+                    return can;
+                }
+            }
             (atomic(left) && !glue(right.shaped_text.chars().next()))
                 || (atomic(right) && !glue(left.shaped_text.chars().next_back()))
         };

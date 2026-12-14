@@ -11,9 +11,22 @@
 //! 没有可用基线时，与横排一样以内容盒块终点为基线（`FinalizeTableCellLayout`）。
 
 use super::table_borders::{BLOCK_END, BLOCK_START, INLINE_END, INLINE_START};
-use super::table_layout::{cell_block_size, has_content, MeasuredCell};
+use super::table_grid::GridCell;
+use super::table_layout::{cell_block_size, has_content, table_sections, MeasuredCell, Plan};
 use super::{Direction, LayoutContext, NodeId, Rect, VerticalBlockResult};
-use crate::style::{LengthOrAuto, WritingMode};
+use crate::style::{ComputedStyle, LengthOrAuto, WritingMode};
+
+/// 竖排单元格一次排版的结果。
+struct VerticalCell {
+    /// 单元格自身边框下的物理宽度（块尺寸）。
+    border_width: f64,
+    /// 按解决后的边框换算的逻辑块尺寸。
+    block_size: f64,
+    baseline: Option<f64>,
+    /// 自身边框与解决后边框在块起点的差。
+    lift: f64,
+    painted: std::ops::Range<usize>,
+}
 
 impl LayoutContext<'_> {
     pub(super) fn table_vertical_intrinsic(&mut self, id: NodeId) -> (f64, f64) {
@@ -49,9 +62,21 @@ impl LayoutContext<'_> {
             }
             None => containing_height,
         };
-        let height = self.table_inline_size(&plan, &style, available, None, caption_min);
-        let widths = plan.column_widths(height);
-        let offsets = plan.column_offsets(&widths);
+        let assigned = self.table_inline_size(&plan, &style, available, None, caption_min);
+        let widths = plan.column_widths(assigned);
+        // 求行高用折叠前的列位置；有折叠列时单元格最终按折叠后的列位置排版（table_collapse.rs）。
+        let measure_offsets = plan.column_offsets(&widths);
+        let columns_collapsed = plan.has_collapsed_columns();
+        let offsets = if columns_collapsed {
+            plan.collapsed_column_offsets(&widths)
+        } else {
+            measure_offsets.clone()
+        };
+        let height = if columns_collapsed && content_height_override.is_none() {
+            plan.collapsed_inline_size(&offsets, caption_min)
+        } else {
+            assigned
+        };
         let box_y = if is_bfc_root {
             avail_y
         } else {
@@ -89,69 +114,59 @@ impl LayoutContext<'_> {
         let mut laid = Vec::with_capacity(plan.grid.cells.len());
         for cell in plan.grid.cells.clone() {
             let cs = self.style(cell.id).clone();
-            let (start, w) = plan.cell_extent(&offsets, &cell);
+            let (start, w) = plan.cell_extent(&measure_offsets, &cell);
             let logical = plan.cell_border(&cell, &cs);
-            let res = plan.to_physical(logical);
-            let content = (w - cs.padding[0] - cs.padding[2] - res[0] - res[2]).max(0.);
             let y = physical_y(start, w);
-            let border_width = self
-                .layout_vertical_block(
-                    cell.id,
-                    0.,
-                    y + res[0] - cs.border_width[0],
-                    w,
-                    true,
-                    false,
-                    Some(content),
-                    wm,
-                )
-                .border_width;
-            let block_size = border_width - cs.border_width[side_bs] - cs.border_width[side_be]
-                + logical[BLOCK_START]
-                + logical[BLOCK_END];
-            // 单元格以自身边框排版；换到解决后的边框盒块起点要加上两者之差。
-            let lift = logical[BLOCK_START] - cs.border_width[side_bs];
-            let baseline = if has_content(self, cell.id) {
-                Some(
-                    self.vertical_first_baseline(cell.id, wm)
-                        .map_or(block_size - logical[BLOCK_END] - cs.padding[side_be], |b| {
-                            b + lift
-                        }),
-                )
-            } else {
-                None
-            };
+            let laid_cell = self.layout_vertical_table_cell(&plan, &cell, &cs, y, w, wm);
             let block_bp = logical[BLOCK_START]
                 + logical[BLOCK_END]
                 + cs.padding[side_bs]
                 + cs.padding[side_be];
-            let (css_block, percent) = cell_block_size(cs.width, block_bp, cs.box_sizing);
+            let (css_block, percent) =
+                cell_block_size(cs.width, block_bp, cs.box_sizing, self.mode.in_quirks());
             measured.push(MeasuredCell {
                 cell,
                 inline_start: start,
                 inline_size: w,
-                block_size,
-                baseline,
+                block_size: laid_cell.block_size,
+                baseline: laid_cell.baseline,
                 align: cs.table.align,
                 constrained: matches!(cs.width, LengthOrAuto::Px(_)),
                 css_block,
                 percent,
             });
-            laid.push((
-                border_width,
-                logical[BLOCK_START] - cs.border_width[side_bs],
-                y,
-            ));
+            laid.push((laid_cell.border_width, laid_cell.lift, y, laid_cell.painted));
         }
         let mut rows = self.table_rows(&plan, &measured, true);
         let block_edges = plan.edges[BLOCK_START] + plan.edges[BLOCK_END];
-        let target = self
+        let mut target = self
             .resolve_length_raw(style.width, None)
             .map(|w| Self::to_content_size(w, block_edges, style.box_sizing));
+        // 完整 quirks 模式下没有行组的空表格忽略指定的块尺寸。
+        if self.mode.in_quirks() && table_sections(&plan).is_empty() {
+            target = None;
+        }
         if let Some(size) = target {
             self.distribute_table_block(&plan, &mut rows, size);
         }
-        let row_offsets = rows.offsets(gb);
+        rows.collapse_rows(&mut target, block_edges, gb);
+        self.hide_collapsed(&plan, &rows, columns_collapsed);
+        let row_offsets = rows.offsets(&plan, gb);
+        // 有折叠列时按折叠后的列位置重排单元格，行高沿用折叠前测得的值。
+        if columns_collapsed {
+            for (m, entry) in measured.iter_mut().zip(laid.iter_mut()) {
+                let (start, w) = plan.cell_extent(&offsets, &m.cell);
+                let cs = self.style(m.cell.id).clone();
+                self.display_items.discard(entry.3.clone());
+                let y = physical_y(start, w);
+                let laid_cell = self.layout_vertical_table_cell(&plan, &m.cell, &cs, y, w, wm);
+                m.inline_start = start;
+                m.inline_size = w;
+                m.block_size = laid_cell.block_size;
+                m.baseline = laid_cell.baseline;
+                *entry = (laid_cell.border_width, laid_cell.lift, y, laid_cell.painted);
+            }
+        }
         let grid_block = if plan.grid.rows.is_empty() {
             target.unwrap_or(0.)
         } else {
@@ -174,8 +189,8 @@ impl LayoutContext<'_> {
             }
         };
 
-        for (m, &(border_width, lift, y)) in measured.iter().zip(&laid) {
-            let cell_block = rows.cell_block(&row_offsets, &m.cell, gb);
+        for (m, &(border_width, lift, y, _)) in measured.iter().zip(&laid) {
+            let cell_block = rows.cell_block(&m.cell, gb);
             let shift = rows.align_shift(m, cell_block);
             let cell_start = first_row + row_offsets[m.cell.row];
             // 单元格以 x=0 排版，内容的块起点在自身边框之内；把它挪到解决后的边框之内并加上对齐偏移。
@@ -217,7 +232,7 @@ impl LayoutContext<'_> {
                 continue;
             }
             let start = first_row + row_offsets[group.start];
-            let size = row_offsets[group.end] - gb - row_offsets[group.start];
+            let size = rows.span_size(&row_offsets, group.start, group.end);
             self.box_rects.insert(
                 group.id,
                 Rect {
@@ -270,6 +285,58 @@ impl LayoutContext<'_> {
             border_width: total,
             margin_right: style.margin[1],
             margin_left: style.margin[3],
+        }
+    }
+
+    /// 竖排单元格按物理上缘 `y`、行内尺寸 `w` 排版（块轴先放在 x=0，之后整体平移）。
+    fn layout_vertical_table_cell(
+        &mut self,
+        plan: &Plan,
+        cell: &GridCell,
+        cs: &ComputedStyle,
+        y: f64,
+        w: f64,
+        wm: WritingMode,
+    ) -> VerticalCell {
+        let paint_start = self.display_items.len();
+        let side_bs = plan.side(BLOCK_START);
+        let side_be = plan.side(BLOCK_END);
+        let logical = plan.cell_border(cell, cs);
+        let res = plan.to_physical(logical);
+        let content = (w - cs.padding[0] - cs.padding[2] - res[0] - res[2]).max(0.);
+        let border_width = self
+            .layout_vertical_block(
+                cell.id,
+                0.,
+                y + res[0] - cs.border_width[0],
+                w,
+                true,
+                false,
+                Some(content),
+                wm,
+            )
+            .border_width;
+        let block_size = border_width - cs.border_width[side_bs] - cs.border_width[side_be]
+            + logical[BLOCK_START]
+            + logical[BLOCK_END];
+        // 单元格以自身边框排版；换到解决后的边框盒块起点要加上两者之差。
+        let lift = logical[BLOCK_START] - cs.border_width[side_bs];
+        let baseline = if has_content(self, cell.id) {
+            Some(
+                self.vertical_first_baseline(cell.id, wm)
+                    .map_or(block_size - logical[BLOCK_END] - cs.padding[side_be], |b| {
+                        b + lift
+                    }),
+            )
+        } else {
+            None
+        };
+        VerticalCell {
+            border_width,
+            block_size,
+            baseline,
+            lift,
+            painted: paint_start..self.display_items.len(),
         }
     }
 

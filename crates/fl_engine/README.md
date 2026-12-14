@@ -126,7 +126,8 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 - 字素簇在 ICU4X 切分后按 Unicode 17.0 GB9c 合并连写，高棉 coeng、缅文 virama 等与后一辅音同簇。高棉文在 normal / keep-all / anywhere 下仍有词典切词差异，泰文个别词界与 Chromium（ICU4C 词典）不同，见 `scripts/layout_probe.mjs`。
 - 文字与盒布局覆盖部分 CSS；多栏支持固定高度的横排等宽列，顺序填充时依据实际行高、孤行、寡行和避免断开规则分片。默认栏平衡、竖向分栏、含浮动的分片和逐页导出仍有缺口。
 - 弹性布局（`flex_layout.rs`，按 Blink `FlexLayoutAlgorithm`）覆盖多行与 `wrap-reverse`、`align-content`、`order`、first / last baseline、主 / 交叉轴 `margin: auto`、自动最小尺寸、`flex-basis: auto / content / 百分比`、`column wrap`、`*-reverse`、百分比 `gap`、脱流子盒的静态位置、嵌套容器的内在宽度与竖排书写模式。竖排容器的基线对齐按 Blink `DetermineBaselineWritingMode` 区分平行（row，读项目 central 基线）与非平行（column，按 horizontal-tb 读取或合成）上下文，竖排盒的 central 基线由 `vertical_baseline.rs` 查询；竖排 row 容器的内在尺寸同样采用「确定基准且不能伸缩时取假设主尺寸」。多行容器的内在尺寸不按约束宽度预先分行（Blink 只在 test 状态的 `max-content-sizing: shrink-to-fit` 下这样做）。
-- 表格布局（`table_*.rs`，按 Blink LayoutNG `TableLayoutAlgorithm`）：列宽按 `table_layout_utils.cc` 以 LayoutUnit 与 float 百分比复现（自动 / 固定布局、跨列、可合并列）；行高按 `DistributeExcessBlockSizeToRows` 与 `DistributeTableBlockSizeToSections` 分配；`<col>` / `<colgroup>` 导出 Chrome 合成的矩形；竖排表格按 central 基线做 `vertical-align: baseline`。不支持 `visibility: collapse` 与怪异模式的表格规则。
+- 表格布局（`table_*.rs`，按 Blink LayoutNG `TableLayoutAlgorithm`）：列宽按 `table_layout_utils.cc` 以 LayoutUnit 与 float 百分比复现（自动 / 固定布局、跨列、可合并列）；行高按 `DistributeExcessBlockSizeToRows` 与 `DistributeTableBlockSizeToSections` 分配；`<col>` / `<colgroup>` 导出 Chrome 合成的矩形；竖排表格按 central 基线做 `vertical-align: baseline`。行、行组、列的 `visibility: collapse` 见 `table_collapse.rs`；`width: max-content` 的表格不用列百分比推算宽度。
+- 文档模式（`document_mode.rs`）：html5ever 按 HTML DOCTYPE 规则判定 quirks / limited-quirks / no-quirks。完整 quirks 模式下追加 Blink `quirks.css` 的 UA 规则（`quirks_sheet.rs`：表格重置字号等继承属性、孤立 `li` 标记在内、`form` 下外边距等），并启用表格的 quirk：带 `nowrap` 属性的单元格最小宽度不小于指定宽度、单元格指定高度按 border-box、没有行组的空表格忽略指定高度。`visibility: hidden / collapse` 的盒不绘制自身（`visibility_paint.rs`）。
 - 字体栅格化、复杂 SVG、动画和完整层叠上下文等仍需分别核验。L1 通过不能替代 L2 与 L3。
 
 ## 实现来源

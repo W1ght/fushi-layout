@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>visibility: collapse 的行、行组与列（Blink ComputeRows / ComputeLocationsFromColumns）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 10px; border-spacing: 3px; }
+td { border: 1px solid #333; padding: 2px; background: #eef; }
+.gone { visibility: collapse; }
+</style>
+</head>
+<body>
+<!-- 折叠的行不占高度，行组内它前面不再加间距；跨行单元格跳过折叠行。 -->
+<table>
+  <tr><td>amber field</td><td rowspan="3">tall reed</td></tr>
+  <tr class="gone"><td>hidden lantern</td></tr>
+  <tr><td>copper kettle</td></tr>
+</table>
+<!-- 折叠的行组：其中写了 visibility: visible 的行仍被折叠。 -->
+<table>
+  <tbody><tr><td>north gate</td><td>stone path</td></tr></tbody>
+  <tbody class="gone"><tr style="visibility: visible"><td>secret garden</td><td>ivy wall</td></tr></tbody>
+  <tbody><tr><td>south gate</td><td>open meadow</td></tr></tbody>
+</table>
+<!-- 折叠的列：列宽照常分配，之后收缩为 0，表格随之变窄；跨列单元格保留未折叠的列。 -->
+<table>
+  <colgroup><col><col class="gone"><col></colgroup>
+  <tr><td>left wing</td><td>middle hall</td><td>right wing</td></tr>
+  <tr><td colspan="2">wide banner over two</td><td>flag</td></tr>
+</table>
+<!-- 指定宽度的表格折叠列后同样收缩到列总宽。 -->
+<table style="width: 300px">
+  <col class="gone"><col><col>
+  <tr><td>first post</td><td>second post</td><td>third post</td></tr>
+</table>
+<!-- 指定高度的表格：分配后折叠行清零，表格高度扣除该行。 -->
+<table style="height: 120px">
+  <tr><td>upper deck</td></tr>
+  <tr class="gone"><td>cargo hold</td></tr>
+  <tr><td>lower deck</td></tr>
+</table>
+</body>
+</html>

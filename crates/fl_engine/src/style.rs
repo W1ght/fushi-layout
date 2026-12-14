@@ -40,6 +40,11 @@ mod nth;
 mod position_style;
 #[path = "quirks.rs"]
 mod quirks;
+#[path = "quirks_sheet.rs"]
+mod quirks_sheet;
+#[path = "visibility.rs"]
+mod visibility;
+pub use visibility::Visibility;
 #[path = "shadow.rs"]
 pub(crate) mod shadow;
 #[path = "svg_color.rs"]
@@ -415,6 +420,8 @@ pub struct ComputedStyle {
     /// 物理上、右、下、左，None 表示 auto。
     pub inset: [Option<LengthPercentage>; 4],
     pub table: TableStyle,
+    /// `visibility`（继承），见 visibility.rs。
+    pub visibility: Visibility,
     pub box_sizing: BoxSizing,
     pub(crate) object_fit_contain: bool,
     pub list_style_type: ListStyleType,
@@ -535,6 +542,7 @@ impl ComputedStyle {
             z_index: None,
             inset: [const { None }; 4],
             table: TableStyle::default(),
+            visibility: Visibility::Visible,
             box_sizing: BoxSizing::ContentBox,
             object_fit_contain: false,
             list_style_type: ListStyleType::Disc,
@@ -652,6 +660,7 @@ impl ComputedStyle {
             z_index: None,
             inset: [const { None }; 4],
             table: parent.table.inherited(),
+            visibility: parent.visibility,
             box_sizing: BoxSizing::ContentBox,
             object_fit_contain: false,
             list_style_type: parent.list_style_type,
@@ -1221,6 +1230,12 @@ impl StyleEngine {
             if end {
                 decl_stream.push((key, "margin-block-end", "0"));
             }
+            // quirks.css 追加在 html.css 之后：UA 普通声明，顺序在全部 html.css 规则之后。
+            for (di, (specificity, rule, k, v)) in
+                quirks_sheet::declarations(dom, id).into_iter().enumerate()
+            {
+                decl_stream.push(((0, UNLAYERED, specificity, usize::MAX / 2 + rule, di), k, v));
+            }
         }
         decl_stream.sort_by_key(|&(key, _, _)| key);
 
@@ -1725,6 +1740,7 @@ fn apply_declaration(
 ) -> bool {
     let val = value.trim();
     table_style::apply(style, parent, key, val, ctx)
+        || visibility::apply(style, parent, key, val)
         || apply_display_declaration(style, parent, key, val)
         || apply_writing_and_font_declaration(style, parent, key, val, ctx)
         || apply_text_declaration(style, parent, key, val, ctx)
@@ -3118,6 +3134,12 @@ fn legacy_font_size(raw: &str) -> Option<f64> {
 
 fn parse_font_size(raw: &str, parent_fs: f64, ctx: LengthContext) -> Option<f64> {
     let val = raw.trim();
+    // 绝对尺寸关键字 `medium` 即默认字号（Blink `FontSizeFunctions::FontSizeForKeyword`，
+    // 默认设置 16px）。quirks.css 的 `table { font-size: medium }` 依赖它。
+    // 注意：Blink 对通用族恰为 monospace 的字体取 13px，本引擎尚未区分。
+    if val.eq_ignore_ascii_case("medium") {
+        return Some(16.0);
+    }
     if val.eq_ignore_ascii_case("smaller") {
         return Some(parent_fs / 1.2);
     }

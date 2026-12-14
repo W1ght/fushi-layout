@@ -153,6 +153,7 @@ mod tests {
             viewport_width: 360.0,
             viewport_height: 640.0,
             device_pixel_ratio: 2.0,
+            mode: crate::document_mode::DocumentMode::NoQuirks,
         };
         let exported = dump(&cfg, tree);
         let parsed = LayoutDump::from_json(&exported.to_json()).unwrap();
