@@ -1,0 +1,15 @@
+[package]
+name = "fl_selectors"
+description = "样式系统（fl_engine）与脚本 DOM（fl_script）共用的 CSS 选择器解析器、AST 与与树无关的匹配谓词。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+unicode-bidi.workspace = true
+
+[lints]
+workspace = true
