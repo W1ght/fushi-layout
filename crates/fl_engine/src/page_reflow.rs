@@ -9,7 +9,7 @@
 //!
 //! 1. 首段按首页页面区域排版并碎片化，同时记下每页起点的断点记号（`ResumeAt`：块级盒之前，或
 //!    段落里某个行首的逻辑缓冲区位置；它们与行内尺寸无关）。
-//! 2. 找到当前段里第一张行内尺寸与本段排版尺寸不同的非空白页 k，以第 k 页的页面区域为视口重排
+//! 2. 找到当前段里第一张行内尺寸与本段排版尺寸不同的页 k，以第 k 页的页面区域为视口重排
 //!    整份文档：段落在记号处强制断行（Blink 从文本偏移续排），碎片化时第 k 页起点之前的内容全部进入
 //!    胶片带外的前导区，从记号处断开（`column_layout::Resume`）。第 k 页起的页面接在已有页之后。
 //!    第 k 页之前各页的断点在上一段里已经确定（Blink 也是先排完前一页才续排），不受重排影响。
@@ -110,7 +110,6 @@ pub(super) fn layout_pages(
         let paged = last.paged();
         let Some(page) = paged.pages.iter().find(|p| {
             p.index >= from.max(last.first + 1)
-                && !p.blank
                 && (inline_size(p, paged.vertical) - paged.inline_size).abs() > SAME_SIZE
                 && matches!(paged.starts.get(&p.index), Some(Some(_)))
         }) else {

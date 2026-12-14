@@ -68,7 +68,7 @@ pub(super) fn paint_margin_boxes(
     for page in pages {
         let number = page.index as i32 + 1;
         for spec in model.margins(&page_key(page)) {
-            // counter(page) 是页序号（从 1 起，空白页也计数）；counter(pages) 是总页数。
+            // counter(page) 是页序号（从 1 起）；counter(pages) 是总页数。
             let Some(text) = crate::style::generated::evaluate(&spec.content, |name| match name {
                 "page" => number,
                 "pages" => total,

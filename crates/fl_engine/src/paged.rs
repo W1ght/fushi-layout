@@ -41,8 +41,6 @@ pub struct Page {
     /// 左页或右页。照 Blink `PageRuleCollector::IsLeftPage` 只看根元素的 `direction`：
     /// ltr 时首页是右页，rtl 时首页是左页（与书写模式无关）。
     pub side: PageSide,
-    /// 为满足 `break-*: left | right | recto | verso` 插入的空白页。
-    pub blank: bool,
     /// 页盒（含页边距）。
     pub page_box: Rect,
     /// 页面区域（页盒减去页边距），即碎片容器。
@@ -57,13 +55,12 @@ pub struct PagedOutput {
     pub pages: Vec<Page>,
 }
 
-/// 页面选择器匹配所需的页面上下文（Blink `PageRuleCollector` 的输入）。Blink 不认 `:blank`，
-/// 插入的空白页与普通页按同样的键匹配。
+/// 页面选择器匹配所需的页面上下文（Blink `PageRuleCollector` 的输入）。Blink 不认 `:blank`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PageKey {
     /// 页名；`None` 为无名页，只匹配不带页名的选择器。
     pub name: Option<String>,
-    /// 第 0 页（`:first`）。与 Blink 相同，按页序号判断，空白页也计数。
+    /// 第 0 页（`:first`）。与 Blink 相同，按页序号判断。
     pub first: bool,
     /// 左页（`:left`），否则为右页（`:right`）。
     pub left: bool,
@@ -116,7 +113,7 @@ pub(crate) fn first_page_left(root_style: &ComputedStyle) -> bool {
     root_style.direction == Direction::Rtl
 }
 
-/// 第 `index` 页（从 0 起，空白页也计数）是否为左页：`(index + 首页为左页) % 2`。
+/// 第 `index` 页（从 0 起）是否为左页：`(index + 首页为左页) % 2`。
 pub(crate) fn is_left_page(index: usize, first_left: bool) -> bool {
     (index + usize::from(first_left)) % 2 == 1
 }

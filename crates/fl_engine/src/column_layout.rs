@@ -208,7 +208,6 @@ impl Flow {
 #[derive(Clone, Debug)]
 pub(super) struct PageFrame {
     name: Option<String>,
-    blank: bool,
     setup: PageSetup,
     /// 页盒左边沿的物理 x。
     box_x: f64,
@@ -308,13 +307,7 @@ impl PageChain<'_> {
         self.frames.borrow_mut().truncate(self.seed);
     }
 
-    fn make(
-        &self,
-        real: usize,
-        name: Option<String>,
-        blank: bool,
-        prev: Option<&PageFrame>,
-    ) -> PageFrame {
+    fn make(&self, real: usize, name: Option<String>, prev: Option<&PageFrame>) -> PageFrame {
         let key = PageKey {
             name,
             first: real == 0,
@@ -328,29 +321,25 @@ impl PageChain<'_> {
         };
         PageFrame {
             name: key.name,
-            blank,
             setup,
             box_x,
         }
     }
 
     /// 确定碎片容器 `column` 所在的页。之前还没确定的页沿用前一页的页名。已确定的页不变。
-    fn open(&self, column: usize, name: Option<&str>, blank: bool) {
+    fn open(&self, column: usize, name: Option<&str>) {
         let target = self.real(column);
         let mut frames = self.frames.borrow_mut();
         while frames.len() <= target {
             let i = frames.len();
-            let (n, b) = if i == target {
-                (name.map(str::to_owned), blank)
+            let n = if i == target {
+                name.map(str::to_owned)
             } else {
-                (
-                    frames
-                        .last()
-                        .map_or_else(|| name.map(str::to_owned), |f| f.name.clone()),
-                    false,
-                )
+                frames
+                    .last()
+                    .map_or_else(|| name.map(str::to_owned), |f| f.name.clone())
             };
-            let frame = self.make(i, n, b, frames.last());
+            let frame = self.make(i, n, frames.last());
             frames.push(frame);
         }
     }
@@ -363,7 +352,7 @@ impl PageChain<'_> {
         let real = self.real(column);
         if self.frames.borrow().len() <= real {
             let last = self.frames.borrow().last().and_then(|f| f.name.clone());
-            self.open(column, last.as_deref(), false);
+            self.open(column, last.as_deref());
         }
         self.frames.borrow()[real].clone()
     }
@@ -378,11 +367,6 @@ impl PageChain<'_> {
             Flow::Down => area.height,
             Flow::Left | Flow::Right => area.width,
         }
-    }
-
-    /// 第 `column` 个碎片容器是否为左页。
-    fn is_left(&self, column: usize) -> bool {
-        is_left_page(self.real(column), self.first_left)
     }
 
     /// 把排版坐标（排版视口、原点在左上）映射到碎片容器 `column` 所在页的平移：块起始边对齐页面
@@ -450,7 +434,6 @@ impl PageChain<'_> {
                     } else {
                         PageSide::Right
                     },
-                    blank: frame.blank,
                     page_box: Rect {
                         x: frame.box_x,
                         y: 0.,
@@ -512,16 +495,6 @@ impl Columns<'_> {
         }
     }
 
-    /// 首页是否为左页（只用于分页；Blink `IsLeftPage` 只看根元素的 `direction`）。
-    fn first_left(self) -> bool {
-        self.pages.is_some_and(|p| p.first_left)
-    }
-
-    /// 碎片容器 `index` 是否为左页（只用于分页）。
-    fn is_left(self, index: usize) -> bool {
-        self.pages.is_some_and(|p| p.is_left(index))
-    }
-
     /// 是否为接续排版的前导区：其中只在接续的起点断开，强制断点不生效。
     fn in_preamble(self, index: usize) -> bool {
         self.pages.is_some_and(|p| p.is_preamble(index))
@@ -531,7 +504,7 @@ impl Columns<'_> {
     fn claim(self, index: usize, name: Option<&str>) {
         if let Some(p) = self.pages {
             if p.frames.borrow().len() <= p.real(index) {
-                p.open(index, name, false);
+                p.open(index, name);
             }
         }
     }
@@ -1490,34 +1463,13 @@ impl LayoutContext<'_> {
                 Appeal::Perfect
             };
             if forced {
-                if cols.kind == FragmentationKind::Page {
-                    let name = self.start_page(child);
-                    Self::skip_to_page_side(junction, cols, pos, name.as_deref());
-                }
+                // left / right / recto / verso 与 page 一样只是强制分页，不插入空白页：
+                // Blink `IsForcedBreakValue` 把它们都当作分页断点，`PaginatedRootLayoutAlgorithm`
+                // 没有空白页（branch-heads/8127）。
             } else if index > 0 && cols.flow.start(r) + pos.dy > cols.top {
                 pass.offer(BreakAt::Before(child), appeal, pos.column);
             }
             self.fragment_block(child, cols, pos, forced, appeal, pass);
-        }
-    }
-
-    /// 左右页（css-page-3 §3.3）：强制断点要求的那一侧与下一页不符时，先空出一页。
-    /// 空白页取其后内容的页名；左右按 Blink `IsLeftPage`（根元素的 `direction`）判断。
-    fn skip_to_page_side(
-        junction: BreakBetween,
-        cols: Columns<'_>,
-        pos: &mut Offset,
-        name: Option<&str>,
-    ) {
-        let Some(right) = junction.page_side(cols.first_left()) else {
-            return;
-        };
-        let next = pos.column + 1;
-        if cols.is_left(next) == right {
-            if let Some(p) = cols.pages {
-                p.open(next, name, true);
-            }
-            pos.column += 1;
         }
     }
 
