@@ -313,6 +313,7 @@ pub(crate) fn composite_path(
     dpr: f64,
     rule: fl_engine::frame::FillRule,
     path: &[fl_engine::frame::PathVerb],
+    antialias: bool,
 ) {
     use fl_engine::frame::{FillRule as Rule, PathVerb};
     let px = |[x, y]: [f64; 2]| ((x * dpr) as f32, (y * dpr) as f32);
@@ -346,7 +347,7 @@ pub(crate) fn composite_path(
         Rule::Nonzero => FillRule::Winding,
         Rule::Evenodd => FillRule::EvenOdd,
     };
-    mask.fill_path(&path, fill, true, Transform::identity());
+    mask.fill_path(&path, fill, antialias, Transform::identity());
     surface.draw_pixmap(
         0,
         0,
@@ -355,6 +356,84 @@ pub(crate) fn composite_path(
         Transform::identity(),
         Some(&mask),
     );
+}
+
+/// fl-display/2 `push_outside`：只保留圆角矩形之外的部分（Skia `ClipOp::kDifference`，抗锯齿）。
+/// 圆角矩形为空时不裁剪。
+pub(crate) fn composite_outside(
+    surface: &mut Pixmap,
+    child: &Pixmap,
+    dpr: f64,
+    bounds: Bounds,
+    radii: Radii,
+) {
+    let mut builder = PathBuilder::new();
+    let mask = if contour(&mut builder, dpr, bounds, radii) {
+        builder.finish().and_then(|path| {
+            let mut mask = Mask::new(surface.width(), surface.height())?;
+            mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+            mask.invert();
+            Some(mask)
+        })
+    } else {
+        None
+    };
+    surface.draw_pixmap(
+        0,
+        0,
+        child.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        mask.as_ref(),
+    );
+}
+
+/// fl-display/2 `stroke`：沿圆角矩形轮廓描边。轮廓与 `contour` 相同，从左上角圆弧之后的
+/// 上沿起点顺时针一周（Skia `addRRect(rrect, kCW, 0)`），虚线从起点按相位 0 展开。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stroke_round_rect(
+    surface: &mut Pixmap,
+    dpr: f64,
+    bounds: Bounds,
+    radii: Radii,
+    width: f64,
+    color: [u8; 4],
+    dash: Option<[f64; 2]>,
+    round_cap: bool,
+) {
+    if color[3] == 0 || !width.is_finite() || width <= 0. {
+        return;
+    }
+    let mut builder = PathBuilder::new();
+    if !contour(&mut builder, dpr, bounds, radii) {
+        return;
+    }
+    let Some(mut path) = builder.finish() else {
+        return;
+    };
+    if let Some([on, off]) = dash {
+        let intervals = vec![(on * dpr) as f32, (off * dpr) as f32];
+        let Some(effect) = tiny_skia::StrokeDash::new(intervals, 0.) else {
+            return;
+        };
+        let Some(dashed) = path.dash(&effect, 1.) else {
+            return;
+        };
+        path = dashed;
+    }
+    let stroke = tiny_skia::Stroke {
+        width: (width * dpr) as f32,
+        line_cap: if round_cap {
+            tiny_skia::LineCap::Round
+        } else {
+            tiny_skia::LineCap::Butt
+        },
+        ..Default::default()
+    };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+    paint.anti_alias = true;
+    surface.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
 #[cfg(test)]

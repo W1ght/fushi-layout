@@ -424,6 +424,46 @@ fn clip_path(rule: FillRule, verbs: &[PathVerb], dpr: f64) -> skia_safe::Path {
     path.detach()
 }
 
+/// fl-display/2 `stroke`：路径与 Blink `Path::AddRoundedRect` 相同，即
+/// `addRRect(rrect, kCW, 0)`，虚线效果从起点按相位 0 展开。
+#[allow(clippy::too_many_arguments)]
+fn stroke_round_rect(
+    canvas: &Canvas,
+    dpr: f64,
+    rect: Bounds,
+    radii: Radii,
+    width: f64,
+    color: [u8; 4],
+    dash: Option<[f64; 2]>,
+    round_cap: bool,
+) {
+    let outline = shape(rect, radii, dpr);
+    if color[3] == 0 || outline.is_empty() || !width.is_finite() || width <= 0. {
+        return;
+    }
+    let mut builder = skia_safe::PathBuilder::new();
+    builder.add_rrect(outline, skia_safe::PathDirection::CW, 0);
+    let path = builder.detach();
+    let mut paint = ink(color);
+    paint
+        .set_anti_alias(true)
+        .set_style(skia_safe::paint::Style::Stroke)
+        .set_stroke_width((width * dpr) as f32)
+        .set_stroke_cap(if round_cap {
+            skia_safe::paint::Cap::Round
+        } else {
+            skia_safe::paint::Cap::Butt
+        });
+    if let Some([on, off]) = dash {
+        let intervals = [(on * dpr) as f32, (off * dpr) as f32];
+        let Some(effect) = skia_safe::PathEffect::dash(&intervals, 0.) else {
+            return;
+        };
+        paint.set_path_effect(effect);
+    }
+    canvas.draw_path(&path, &paint);
+}
+
 /// 读回投影图层，用两端共用的整数实现合成后画到父画布。
 /// 图层表面没有 LCD 像素排列，与 Chromium 透明滤镜层里的文字一样走灰阶抗锯齿。
 fn composite_shadow(
@@ -531,13 +571,37 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 saves.push(Saved::Shadow(shadows));
                 layers.push(layer);
             }
-            Command::PushPath { fill_rule, path } => {
+            Command::PushPath {
+                fill_rule,
+                path,
+                antialias,
+            } => {
                 if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
                 }
                 saves.push(Saved::Save(canvas.save()));
-                canvas.clip_path(&clip_path(*fill_rule, path, dpr), None, true);
+                canvas.clip_path(&clip_path(*fill_rule, path, dpr), None, *antialias);
             }
+            Command::PushOutside { clip } => {
+                if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                saves.push(Saved::Save(canvas.save()));
+                let hole = shape(clip.rect, clip.radii, dpr);
+                if !hole.is_empty() {
+                    canvas.clip_rrect(hole, skia_safe::ClipOp::Difference, true);
+                }
+            }
+            Command::Stroke {
+                rect,
+                radii,
+                width,
+                color,
+                dash,
+                round_cap,
+            } => stroke_round_rect(
+                canvas, dpr, *rect, *radii, *width, *color, *dash, *round_cap,
+            ),
             Command::Pop => match saves.pop().ok_or("图层栈下溢")? {
                 Saved::Save(count) => canvas.restore_to_count(count),
                 Saved::Shadow(shadows) => {

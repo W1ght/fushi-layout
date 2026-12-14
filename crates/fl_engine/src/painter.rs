@@ -118,8 +118,10 @@ fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
 enum Layer<'a> {
     /// 整体透明度与可选的圆角矩形裁剪。
     Group(f64, Option<&'a Clip>),
-    /// 抗锯齿路径蒙版裁剪（fl-display/2 `push_path`）。
-    Path(FillRule, &'a [PathVerb]),
+    /// 路径蒙版裁剪（fl-display/2 `push_path`），第三项为是否抗锯齿。
+    Path(FillRule, &'a [PathVerb], bool),
+    /// 圆角矩形之外的裁剪（fl-display/2 `push_outside`）。
+    Outside(&'a Clip),
     /// 文字投影（fl-display/2 `push_shadow`）。
     Shadow(&'a [DropShadow]),
 }
@@ -187,15 +189,45 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     Layer::Shadow(shadows),
                 ));
             }
-            Command::PushPath { fill_rule, path } => {
+            Command::PushPath {
+                fill_rule,
+                path,
+                antialias,
+            } => {
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
                 }
                 stack.push((
                     std::mem::replace(&mut surface, blank()?),
-                    Layer::Path(*fill_rule, path),
+                    Layer::Path(*fill_rule, path, *antialias),
                 ));
             }
+            Command::PushOutside { clip } => {
+                if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
+                    return Err("图层内存预算不足".into());
+                }
+                stack.push((
+                    std::mem::replace(&mut surface, blank()?),
+                    Layer::Outside(clip),
+                ));
+            }
+            Command::Stroke {
+                rect: r,
+                radii,
+                width,
+                color,
+                dash,
+                round_cap,
+            } => layers::stroke_round_rect(
+                &mut surface,
+                dpr,
+                bounds(r),
+                *radii,
+                *width,
+                *color,
+                *dash,
+                *round_cap,
+            ),
             Command::Pop => {
                 let (mut parent, layer) = stack.pop().ok_or("图层栈下溢")?;
                 match layer {
@@ -206,9 +238,16 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                         opacity,
                         clip.map(|c| (bounds(&c.rect), c.radii)),
                     ),
-                    Layer::Path(rule, path) => {
-                        layers::composite_path(&mut parent, &surface, dpr, rule, path)
+                    Layer::Path(rule, path, antialias) => {
+                        layers::composite_path(&mut parent, &surface, dpr, rule, path, antialias)
                     }
+                    Layer::Outside(clip) => layers::composite_outside(
+                        &mut parent,
+                        &surface,
+                        dpr,
+                        bounds(&clip.rect),
+                        clip.radii,
+                    ),
                     Layer::Shadow(shadows) => composite_shadow(&mut parent, &surface, dpr, shadows),
                 }
                 surface = parent;

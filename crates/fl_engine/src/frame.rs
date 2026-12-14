@@ -26,13 +26,18 @@ mod windows_marks;
 #[path = "drop_shadow.rs"]
 pub mod drop_shadow;
 
-// 点线、虚线、双线边框按 Blink BoxBorderPainter 展开为现有填充命令，帧格式不变。
+// 非实线边框按 Blink BoxBorderPainter 展开：直边的点线、虚线、双线、groove / ridge 落成填充，
+// 圆角与斜接用 fl-display/2 的多边形裁剪、圆角外裁剪和描边命令。
 #[path = "border_line.rs"]
 mod border_line;
-pub use border_line::BorderLine;
+pub use border_line::{BorderEdge, BorderLine};
+#[path = "border_complex.rs"]
+mod border_complex;
+#[path = "border_measure.rs"]
+mod border_measure;
 
-/// fl-display/2 新增 `push_shadow`（文字投影图层）与 `push_path`（路径裁剪图层），
-/// 迁移说明见 docs/display.md。
+/// fl-display/2 新增 `push_shadow`（文字投影图层）、`push_path`（路径裁剪图层，可选非抗锯齿）、
+/// `push_outside`（圆角矩形外裁剪图层）与 `stroke`（圆角矩形描边），迁移说明见 docs/display.md。
 pub const SCHEMA: &str = "fl-display/2";
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
@@ -112,10 +117,17 @@ pub enum Command {
     PushShadow {
         shadows: Vec<DropShadow>,
     },
-    /// 新透明图层（fl-display/2）。出栈时以抗锯齿路径蒙版裁剪，再覆盖到父层。
+    /// 新透明图层（fl-display/2）。出栈时以路径蒙版裁剪，再覆盖到父层。
+    /// `antialias` 为 false 时蒙版按像素中心取舍、不抗锯齿（边框斜接的 Blink `ClipQuad`
+    /// 硬斜接用）；缺省为 true，序列化时省略。
     PushPath {
         fill_rule: FillRule,
         path: Vec<PathVerb>,
+        #[serde(
+            default = "antialias_default",
+            skip_serializing_if = "is_antialias_default"
+        )]
+        antialias: bool,
     },
     Box {
         rect: Rect,
@@ -127,6 +139,22 @@ pub enum Command {
         resource: usize,
         rect: Rect,
     },
+    /// 新透明图层，`pop` 时只保留圆角矩形之外的部分（抗锯齿），对应 Skia `ClipOp::kDifference`。
+    PushOutside {
+        clip: Clip,
+    },
+    /// 沿圆角矩形轮廓描边。路径与 Skia `SkPath::addRRect(rrect, kCW, 0)` 相同：从左上角圆弧
+    /// 之后的上沿起点出发顺时针一周并闭合，每个角是权重 √2/2 的圆锥。`width` 为线宽；
+    /// `dash` 为从起点、相位 0 开始的一对实段与空段长度，缺省时画整条；`round_cap` 为圆头端点
+    /// （零长度实段画成直径等于线宽的圆点），否则为平头。长度均为 CSS px。
+    Stroke {
+        rect: Rect,
+        radii: Radii,
+        width: f64,
+        color: [u8; 4],
+        dash: Option<[f64; 2]>,
+        round_cap: bool,
+    },
     // 每个字形的原点已在视口坐标系中；线性变换只作用于相对原点的字形轮廓。
     GlyphRun {
         font: usize,
@@ -136,6 +164,14 @@ pub enum Command {
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
     },
+}
+
+fn antialias_default() -> bool {
+    true
+}
+
+fn is_antialias_default(antialias: &bool) -> bool {
+    *antialias
 }
 
 type RasterResult = Result<Option<(Rect, tiny_skia::Pixmap)>, String>;
@@ -213,14 +249,14 @@ impl Scene {
     }
 
     /// 同色边框保持一条命令。分色时只细分相邻边交界处，避免半透明角被画两遍。
-    /// 非实线线型先交给 border_line 按 Blink 的画法展开。
+    /// 含点线、虚线、双线、groove、ridge 的边框先交给 border_line 按 Blink 的画法展开；
+    /// 只剩实线 / inset / outset 时按各边明暗后的颜色走实线路径。
     pub fn border_item(
         &mut self,
         rect: Rect,
         radii: Radii,
         widths: [f64; 4],
-        colors: [[u8; 4]; 4],
-        lines: [BorderLine; 4],
+        edges: [BorderEdge; 4],
         transformed: bool,
     ) {
         // 变换已作用在局部 CSS 像素网格上，不能将映射后的半像素边缘再次取整。
@@ -242,9 +278,9 @@ impl Scene {
         let Some(first) = widths.iter().position(|w| *w > 0.) else {
             return;
         };
-        if self.styled_border(rect, radii, widths, colors, lines) {
+        let Some(colors) = self.styled_border(rect, radii, widths, edges) else {
             return;
-        }
+        };
         if (0..4).all(|i| widths[i] <= 0. || colors[i] == colors[first]) {
             self.box_item(rect, radii, Some(widths), colors[first]);
             return;

@@ -1,15 +1,16 @@
-//! 点线、虚线、双线边框。按 Blink BoxBorderPainter 的画法展开为 fl-display/1 已有的
-//! 填充命令（矩形、圆点、实线环），两个绘制端共用同一组命令，帧格式不变。
+//! 非实线边框。按 Blink BoxBorderPainter 展开：直边的点线、虚线、双线、groove / ridge 落成
+//! 填充命令；斜接、圆角与沿圆角中线的虚线由 border_complex 用 fl-display/2 的裁剪与描边命令表达。
 //!
 //! Blink 在 zoom-for-DSF 下用设备像素整数坐标画边框：外框、各边宽度、虚线段长与端点
 //! 修正都以设备像素为单位。这里先把已对齐的 CSS 几何换算为设备像素整数，按 Blink
 //! 的整数算式求出每段的位置，再除以 DPR 写回帧坐标。
 //! https://chromium.googlesource.com/chromium/src/+/158.0.8127.88/third_party/blink/renderer/core/paint/box_border_painter.cc
 //! https://chromium.googlesource.com/chromium/src/+/158.0.8127.88/third_party/blink/renderer/platform/graphics/styled_stroke_data.cc
-use super::{Command, Radii, Scene};
+use super::border_complex::ComplexBorder;
+use super::{BorderEdge as Edge, Command, Radii, Scene};
 use crate::fragments::Rect;
 
-/// 一条边的线型。groove / ridge / inset / outset 由颜色区分，线型仍是实线。
+/// 一条边的线型（CSS `border-style` 的可见取值）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BorderLine {
     #[default]
@@ -17,51 +18,111 @@ pub enum BorderLine {
     Dotted,
     Dashed,
     Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
 }
 
 impl BorderLine {
-    /// Blink `BorderEdge::EffectiveStyle`：设备宽度不足 3 的 double 画不出两条线，按实线画。
-    fn effective(self, device_width: i64) -> Self {
-        if self == Self::Double && device_width < 3 {
-            Self::Solid
-        } else {
-            self
+    /// Blink `BorderEdge::EffectiveStyle`：设备宽度不足 3 的 double 画不出两条线、不足 2 的
+    /// groove / ridge 分不出两半，都按实线画。
+    pub(super) fn effective(self, device_width: i64) -> Self {
+        match self {
+            Self::Double if device_width < 3 => Self::Solid,
+            Self::Groove | Self::Ridge if device_width < 2 => Self::Solid,
+            _ => self,
         }
     }
 
     /// 用描边加虚线效果绘制的线型（Blink `StyleRequiresClipPolygon`）。
-    fn stroked(self) -> bool {
+    pub(super) fn stroked(self) -> bool {
         matches!(self, Self::Dotted | Self::Dashed)
     }
 
-    /// Blink `kStylePriority`：点线、虚线、双线先画，实线最后画，靠覆盖形成斜接。
-    fn priority(self) -> u8 {
+    /// Blink `kStylePriority`：点线、虚线最先画，双线与立体线型其次，实线最后，靠覆盖形成斜接。
+    pub(super) fn priority(self) -> u8 {
         match self {
+            Self::Dotted | Self::Dashed => 1,
+            Self::Double | Self::Groove | Self::Ridge | Self::Inset | Self::Outset => 2,
             Self::Solid => 3,
-            Self::Dotted | Self::Dashed | Self::Double => 1,
+        }
+    }
+
+    /// Blink `BorderStyleFillsBorderArea`：点线、虚线、双线不铺满边带，不能靠覆盖相邻边形成斜接。
+    pub(super) fn fills_area(self) -> bool {
+        !matches!(self, Self::Dotted | Self::Dashed | Self::Double)
+    }
+
+    /// 只需单色铺满的线型（实线与 inset / outset），由 frame 的实线路径绘制。
+    fn plain(self) -> bool {
+        matches!(self, Self::Solid | Self::Inset | Self::Outset)
+    }
+
+    /// inset / outset / groove / ridge：颜色由明暗决定，currentColor 的基色另取。
+    pub fn three_d(self) -> bool {
+        matches!(
+            self,
+            Self::Groove | Self::Ridge | Self::Inset | Self::Outset
+        )
+    }
+}
+
+/// 交给帧的一条边：未计明暗的颜色（Blink `BorderEdge::GetColor`）、线型，以及该边在元素
+/// 局部坐标里是否为上边或左边。镜像变换会交换帧里的边序，明暗仍按局部的边取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorderEdge {
+    pub color: [u8; 4],
+    pub line: BorderLine,
+    pub top_left: bool,
+}
+
+impl BorderEdge {
+    /// 已定好颜色的实线边。
+    pub fn solid(color: [u8; 4]) -> Self {
+        Self {
+            color,
+            line: BorderLine::Solid,
+            top_left: true,
+        }
+    }
+
+    /// Blink `CalculateBorderStyleColor`：按 `line` 给本边的 `color` 取明暗。inset 的上、左边与
+    /// outset 的右、下边取暗色，另一侧取亮色；其余线型不改色。`color` 的透明度可能已被
+    /// 透明图层调整过，所以单独传入。
+    pub(super) fn shade(self, line: BorderLine, color: [u8; 4]) -> [u8; 4] {
+        match line {
+            BorderLine::Inset => crate::style::border_shade(color, self.top_left),
+            BorderLine::Outset => crate::style::border_shade(color, !self.top_left),
+            _ => color,
         }
     }
 }
 
 /// 边的序号依次为上、右、下、左；Blink `kSidePriority` 按上、下、右、左的顺序绘制同类边。
-const SIDE_PRIORITY: [u8; 4] = [0, 2, 1, 3];
+pub(super) const SIDE_PRIORITY: [u8; 4] = [0, 2, 1, 3];
 
 /// Skia 虚线效果的一对间隔。`round` 为圆头端点：零长度的实段画成直径等于线宽的圆点。
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Dash {
-    on: f32,
-    off: f32,
-    round: bool,
+pub(super) struct Dash {
+    pub(super) on: f32,
+    pub(super) off: f32,
+    pub(super) round: bool,
 }
 
 /// Blink `SelectBestDashGap`：取使间隔最接近期望值的段数，再按段数均分剩余长度。
-fn best_dash_gap(stroke_length: f32, dash_length: f32, gap_length: f32) -> f32 {
-    // 边框的每条边是开放路径。
-    let available_length = stroke_length + gap_length;
+/// 闭合路径（沿圆角中线的整圈）首末段相邻，间隔数等于段数。
+fn best_dash_gap(stroke_length: f32, dash_length: f32, gap_length: f32, closed: bool) -> f32 {
+    let available_length = if closed {
+        stroke_length
+    } else {
+        stroke_length + gap_length
+    };
     let min_num_dashes = (available_length / (dash_length + gap_length)).floor();
     let max_num_dashes = min_num_dashes + 1.;
-    let min_num_gaps = min_num_dashes - 1.;
-    let max_num_gaps = max_num_dashes - 1.;
+    let gaps = |dashes: f32| if closed { dashes } else { dashes - 1. };
+    let min_num_gaps = gaps(min_num_dashes);
+    let max_num_gaps = gaps(max_num_dashes);
     let min_gap = (stroke_length - min_num_dashes * dash_length) / min_num_gaps;
     let max_gap = (stroke_length - max_num_dashes * dash_length) / max_num_gaps;
     if max_gap <= 0. || (min_gap - gap_length).abs() < (max_gap - gap_length).abs() {
@@ -72,12 +133,18 @@ fn best_dash_gap(stroke_length: f32, dash_length: f32, gap_length: f32) -> f32 {
 }
 
 /// Blink `StyledStrokeData::StrokeIsDashed`：虚线，以及线宽不超过 3 的点线，用方头短段画。
-fn stroke_is_dashed(width: f32, line: BorderLine) -> bool {
+pub(super) fn stroke_is_dashed(width: f32, line: BorderLine) -> bool {
     line == BorderLine::Dashed || (line == BorderLine::Dotted && width <= 3.)
 }
 
-/// Blink `DashEffectFromStrokeStyle`。`None` 表示不加虚线效果，整段实画。
-fn dash_effect(line: BorderLine, width: f32, path_length: f32) -> Option<Dash> {
+/// Blink `DashEffectFromStrokeStyle`。`width` 为决定段长的线宽（`dash_thickness`），`closed`
+/// 为闭合路径。`None` 表示不加虚线效果，整段实画。
+pub(super) fn dash_effect(
+    line: BorderLine,
+    width: f32,
+    path_length: f32,
+    closed: bool,
+) -> Option<Dash> {
     if stroke_is_dashed(width, line) {
         let mut dash_length = width;
         let mut gap_length = dash_length;
@@ -89,7 +156,10 @@ fn dash_effect(line: BorderLine, width: f32, path_length: f32) -> Option<Dash> {
             // 放不下两段，画成实线。
             return None;
         }
-        let two_dashes_with_gap_length = 2. * dash_length + gap_length;
+        let mut two_dashes_with_gap_length = 2. * dash_length + gap_length;
+        if closed {
+            two_dashes_with_gap_length += gap_length;
+        }
         if path_length <= two_dashes_with_gap_length {
             // 恰好两段，按比例缩放段长与间隔。
             let multiplier = path_length / two_dashes_with_gap_length;
@@ -100,7 +170,7 @@ fn dash_effect(line: BorderLine, width: f32, path_length: f32) -> Option<Dash> {
             });
         }
         let gap = if line == BorderLine::Dashed {
-            best_dash_gap(path_length, dash_length, gap_length)
+            best_dash_gap(path_length, dash_length, gap_length, closed)
         } else {
             gap_length
         };
@@ -122,7 +192,7 @@ fn dash_effect(line: BorderLine, width: f32, path_length: f32) -> Option<Dash> {
         }
         // Blink 的 kEpsilon 保证末端圆点不因沿线累加的舍入被丢掉。
         const EPSILON: f32 = 1.0e-2;
-        let gap = best_dash_gap(path_length, width, width);
+        let gap = best_dash_gap(path_length, width, width, closed);
         return Some(Dash {
             on: 0.,
             off: gap + width - EPSILON,
@@ -221,19 +291,18 @@ fn enforce_dots_at_endpoints(
 }
 
 impl Scene {
-    /// 含非实线线型的边框按 Blink 展开并返回 true；全部是实线时返回 false，
-    /// 由调用方沿用实线路径。`rect` 与 `widths` 已对齐。
+    /// 含点线、虚线、双线、groove、ridge 的边框按 Blink 展开并返回 `None`。只剩实线类线型时
+    /// 返回各边明暗后的颜色，由调用方沿用实线路径。`rect` 与 `widths` 已对齐。
     pub(super) fn styled_border(
         &mut self,
         rect: Rect,
         radii: Radii,
         widths: [f64; 4],
-        colors: [[u8; 4]; 4],
-        lines: [BorderLine; 4],
-    ) -> bool {
-        if lines.iter().all(|&line| line == BorderLine::Solid) {
-            return false;
-        }
+        edges: [Edge; 4],
+    ) -> Option<[[u8; 4]; 4]> {
+        let plain = |lines: [BorderLine; 4]| -> [[u8; 4]; 4] {
+            std::array::from_fn(|i| edges[i].shade(lines[i], edges[i].color))
+        };
         let scale = if self.dpr > 0. && self.dpr.is_finite() {
             self.dpr
         } else {
@@ -254,7 +323,7 @@ impl Scene {
         ];
         let (outer_width, outer_height) = (outer[2] - outer[0], outer[3] - outer[1]);
         if outer_width <= 0 || outer_height <= 0 {
-            return false;
+            return Some(plain(edges.map(|e| e.line)));
         }
         // Blink `InitFromEdges`：边宽不超过外框（ClampWidth），收窄后重新求有效线型。
         let raw = [
@@ -272,78 +341,62 @@ impl Scene {
         };
         let device_widths: [i64; 4] = std::array::from_fn(|i| raw[i].clamp(0, max(i)));
         let effective: [BorderLine; 4] =
-            std::array::from_fn(|i| lines[i].effective(device_widths[i]));
+            std::array::from_fn(|i| edges[i].line.effective(device_widths[i]));
         // Blink `BorderEdge::ShouldRender`：有宽度且颜色不全透明。
-        let visible: [bool; 4] = std::array::from_fn(|i| device_widths[i] > 0 && colors[i][3] > 0);
-        if !(0..4).any(|i| visible[i] && effective[i] != BorderLine::Solid) {
-            return false;
+        let visible: [bool; 4] =
+            std::array::from_fn(|i| device_widths[i] > 0 && edges[i].color[3] > 0);
+        if !(0..4).any(|i| visible[i] && !effective[i].plain()) {
+            return Some(plain(effective));
         }
-        let device_rect = Rect {
-            x: outer[0] as f64 / scale,
-            y: outer[1] as f64 / scale,
-            width: outer_width as f64 / scale,
-            height: outer_height as f64 / scale,
+        let edges: [Edge; 4] = std::array::from_fn(|i| Edge {
+            line: effective[i],
+            ..edges[i]
+        });
+        let border = ComplexBorder {
+            outer,
+            widths: device_widths,
+            edges,
+            visible,
+            radii: radii.map(|corner| corner.map(|v| v * scale)),
+            scale,
         };
-        if (0..4).any(|i| visible[i] && effective[i].stroked()) {
-            if radii != [[0.; 2]; 4] {
-                // Blink 沿圆角中线描虚线（DrawCurvedDashedDottedBoxSide），fl-display/1
-                // 没有描边路径命令，圆角点线与虚线仍按实线画。
-                return false;
-            }
-            self.stroked_border(
-                device_rect,
-                outer,
-                device_widths,
-                colors,
-                effective,
-                visible,
-                scale,
-            );
-            return true;
+        // Blink `PaintBorderFastPath`：四边同色、同为 double 且内轮廓可绘时画两个实线环。
+        let first = edges[0];
+        if visible.iter().all(|&v| v)
+            && edges
+                .iter()
+                .all(|e| e.line == BorderLine::Double && e.color == first.color)
+            && border.inner_renderable()
+        {
+            let device_rect = Rect {
+                x: outer[0] as f64 / scale,
+                y: outer[1] as f64 / scale,
+                width: outer_width as f64 / scale,
+                height: outer_height as f64 / scale,
+            };
+            self.double_border(device_rect, radii, device_widths, first.color, scale);
+            return None;
         }
-        self.double_border(device_rect, radii, device_widths, colors, effective, scale);
-        true
+        border.paint(self);
+        None
     }
 
     /// Blink `DrawDoubleBorder`（四边同色同为 double 的快速路径）：外三分之一和内三分之一
     /// 各画一个实线环，中间留空。外条宽 `round(w/3)`，内条从 `round(2w/3)` 起到内沿。
-    /// 与实线混排时实线边的两条重合为整条边宽。
     fn double_border(
         &mut self,
         rect: Rect,
         radii: Radii,
         widths: [i64; 4],
-        colors: [[u8; 4]; 4],
-        lines: [BorderLine; 4],
+        color: [u8; 4],
         scale: f64,
     ) {
-        let double = |i: usize| lines[i] == BorderLine::Double;
         // Blink `BorderEdge::GetDoubleBorderStripeWidth` 的 roundf。
-        let outer_stripe: [f64; 4] = std::array::from_fn(|i| {
-            let w = widths[i] as f64;
-            if double(i) {
-                (w / 3.).round()
-            } else {
-                w
-            }
-        });
-        let inner_start: [f64; 4] = std::array::from_fn(|i| {
-            let w = widths[i] as f64;
-            if double(i) {
-                (w * 2. / 3.).round()
-            } else {
-                w
-            }
-        });
+        let outer_stripe: [f64; 4] = widths.map(|w| f64::from((w as f32 / 3.).round()));
+        let inner_start: [f64; 4] = widths.map(|w| f64::from((w as f32 * 2. / 3.).round()));
         let css = |v: [f64; 4]| v.map(|w| w / scale);
-        self.border_item(
-            rect,
-            radii,
-            css(outer_stripe),
-            colors,
-            [BorderLine::Solid; 4],
-            true,
-        );
+        let solid = [Edge::solid(color); 4];
+        self.border_item(rect, radii, css(outer_stripe), solid, true);
         let [t, r, b, l] = css(inner_start);
         let stripe_rect = Rect {
             x: rect.x + l,
@@ -359,125 +412,37 @@ impl Scene {
         {
             return;
         }
-        // 内条的外沿曲线与 Blink `PixelSnappedContouredBorderWithOutsets` 一致，按内缩量收半径。
+        // 内条的外沿曲线与 Blink `PixelSnappedRoundedBorderWithOutsets` 一致，按内缩量收半径。
         let stripe_radii = crate::style::inset_radii(radii, [t, r, b, l]);
-        self.border_item(
-            stripe_rect,
-            stripe_radii,
-            css(inner_widths),
-            colors,
-            [BorderLine::Solid; 4],
-            true,
-        );
-    }
-
-    /// Blink `PaintOpacityGroup` / `PaintSide` 的直角路径。同色同线型的点线、虚线边互不需要斜接
-    /// （`ComputeMiter` 得 kNoMiter），每条边沿整个外框长度画，角上同色重叠；半透明时
-    /// 整组进透明图层，用不透明画笔叠画。与实线混排或颜色不同时，Blink 用多边形裁剪做斜接，
-    /// fl-display/1 没有多边形裁剪：点线、虚线边按 Blink 的绘制顺序先画、不裁剪，实线边随后
-    /// 由实线路径画，其斜接按点线虚线一侧透明处理。
-    #[allow(clippy::too_many_arguments)]
-    fn stroked_border(
-        &mut self,
-        rect: Rect,
-        outer: [i64; 4],
-        widths: [i64; 4],
-        colors: [[u8; 4]; 4],
-        lines: [BorderLine; 4],
-        visible: [bool; 4],
-        scale: f64,
-    ) {
-        let mut sides: Vec<usize> = (0..4).filter(|&i| visible[i]).collect();
-        sides.sort_by_key(|&i| (colors[i][3], lines[i].priority(), SIDE_PRIORITY[i]));
-        let first = sides[0];
-        let uniform = sides
-            .iter()
-            .all(|&i| colors[i] == colors[first] && lines[i] == lines[first]);
-        if uniform {
-            let color = colors[first];
-            let horizontal = sides.iter().any(|&i| i % 2 == 0);
-            let vertical = sides.iter().any(|&i| i % 2 == 1);
-            // Blink 只在组内有相邻边、可能互相覆盖时才开透明图层。
-            let layer = color[3] != 255 && horizontal && vertical;
-            let paint = if layer {
-                self.commands.push(Command::Push {
-                    opacity: f64::from(color[3]) / 255.,
-                    clip: None,
-                });
-                [color[0], color[1], color[2], 255]
-            } else {
-                color
-            };
-            for &side in &sides {
-                self.stroked_side(side, outer, widths[side], lines[side], paint, scale);
-            }
-            if layer {
-                self.commands.push(Command::Pop);
-            }
-            return;
-        }
-        for &side in &sides {
-            if lines[side].stroked() {
-                self.stroked_side(side, outer, widths[side], lines[side], colors[side], scale);
-            }
-        }
-        if (0..4).any(|i| visible[i] && !lines[i].stroked()) {
-            let solid_colors: [[u8; 4]; 4] = std::array::from_fn(|i| {
-                if lines[i].stroked() {
-                    [0; 4]
-                } else {
-                    colors[i]
-                }
-            });
-            let css_widths = widths.map(|w| w as f64 / scale);
-            self.border_item(
-                rect,
-                [[0.; 2]; 4],
-                css_widths,
-                solid_colors,
-                lines.map(|line| {
-                    if line.stroked() {
-                        BorderLine::Solid
-                    } else {
-                        line
-                    }
-                }),
-                true,
-            );
-        }
+        self.border_item(stripe_rect, stripe_radii, css(inner_widths), solid, true);
     }
 
     /// Blink `DrawDashedOrDottedBoxSide` + `DrawLineWithStyle`：沿边的中线画一条带虚线效果的
-    /// 描边。`outer` 为设备像素外框，`width` 为该边设备像素宽度。
-    fn stroked_side(
+    /// 描边，落成填充。`[x1, y1, x2, y2]` 为该边的设备像素矩形，宽度取垂直于边的尺寸。
+    pub(super) fn stroked_side(
         &mut self,
         side: usize,
-        outer: [i64; 4],
-        width: i64,
+        [x1, y1, x2, y2]: [i64; 4],
         line: BorderLine,
         color: [u8; 4],
         scale: f64,
     ) {
-        let [x0, y0, x1, y1] = outer;
-        // PaintSide 的 side_rect：上下边横跨整个外框宽，左右边纵跨整个外框高。
-        let (start, end, across) = match side {
-            0 => (x0, x1, y0),
-            1 => (y0, y1, x1 - width),
-            2 => (x0, x1, y1 - width),
-            _ => (y0, y1, x0),
+        let horizontal = side % 2 == 0;
+        let (start, end, across, width) = if horizontal {
+            (x1, x2, y1, y2 - y1)
+        } else {
+            (y1, y2, x1, x2 - x1)
         };
         let length = end - start;
         if length <= 0 || width <= 0 {
             return;
         }
-        let axis = SideAxis {
-            horizontal: side % 2 == 0,
-            scale,
-        };
-        // 描边宽度覆盖 [across, across + width]：奇数宽度时 Blink 给整数中线加 0.5。
+        let axis = SideAxis { horizontal, scale };
+        // 描边宽度覆盖 [across, across + width]：Blink 取中线 `y1 + thickness / 2`，
+        // 奇数宽度时再给整数中线加 0.5，覆盖范围仍是整条边带。
         let band = [across as f64, (across + width) as f64];
         let thickness = width as f32;
-        let dash = dash_effect(line, thickness, length as f32);
+        let dash = dash_effect(line, thickness, length as f32, false);
         let (mut p1, mut p2) = (start as f32, end as f32);
         if line == BorderLine::Dotted {
             if stroke_is_dashed(thickness, line) {
@@ -527,16 +492,29 @@ impl Scene {
             distance += period;
         }
     }
+
+    /// 结束一层图层（与 `push` / `push_path` / `push_outside` 配对）。
+    pub(super) fn pop_layer(&mut self) {
+        self.commands.push(Command::Pop);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn dashed(line: BorderLine) -> Edge {
+        Edge {
+            color: [0, 0, 0, 255],
+            line,
+            top_left: true,
+        }
+    }
+
     #[test]
     fn thin_dashes_use_three_to_two_ratio_and_best_gap() {
         // 1px 虚线：段长 3、间隔 2，100 像素长时按 Blink 取最接近 2 的间隔。
-        let dash = dash_effect(BorderLine::Dashed, 1., 100.).unwrap();
+        let dash = dash_effect(BorderLine::Dashed, 1., 100., false).unwrap();
         assert_eq!(dash.on, 3.);
         assert!(!dash.round);
         let count = ((100. + dash.off) / (dash.on + dash.off)).round();
@@ -545,12 +523,12 @@ mod tests {
 
     #[test]
     fn short_dashed_line_is_solid() {
-        assert_eq!(dash_effect(BorderLine::Dashed, 3., 12.), None);
+        assert_eq!(dash_effect(BorderLine::Dashed, 3., 12., false), None);
     }
 
     #[test]
     fn thick_dots_are_round() {
-        let dash = dash_effect(BorderLine::Dotted, 4., 40.).unwrap();
+        let dash = dash_effect(BorderLine::Dotted, 4., 40., false).unwrap();
         assert!(dash.round);
         assert_eq!(dash.on, 0.);
     }
@@ -566,6 +544,17 @@ mod tests {
     fn double_needs_three_device_pixels() {
         assert_eq!(BorderLine::Double.effective(2), BorderLine::Solid);
         assert_eq!(BorderLine::Double.effective(3), BorderLine::Double);
+        assert_eq!(BorderLine::Groove.effective(1), BorderLine::Solid);
+        assert_eq!(BorderLine::Ridge.effective(2), BorderLine::Ridge);
+    }
+
+    #[test]
+    fn closed_path_counts_one_gap_per_dash() {
+        // 闭合 100 像素、段长 6 间隔 3：开放路径 11 段 10 隔，闭合路径段数与间隔数相等。
+        let open = best_dash_gap(100., 6., 3., false);
+        let closed = best_dash_gap(100., 6., 3., true);
+        assert!((open - 3.4).abs() < 1e-4);
+        assert!((closed - (100. - 11. * 6.) / 11.).abs() < 1e-4);
     }
 
     #[test]
@@ -580,8 +569,7 @@ mod tests {
             },
             [[0.; 2]; 4],
             [1.; 4],
-            [[0, 0, 0, 255]; 4],
-            [BorderLine::Dashed; 4],
+            [dashed(BorderLine::Dashed); 4],
             false,
         );
         assert!(scene.commands.len() > 4);
@@ -603,8 +591,7 @@ mod tests {
             },
             [[0.; 2]; 4],
             [5.; 4],
-            [[0, 0, 0, 255]; 4],
-            [BorderLine::Double; 4],
+            [dashed(BorderLine::Double); 4],
             false,
         );
         let rings: Vec<_> = scene

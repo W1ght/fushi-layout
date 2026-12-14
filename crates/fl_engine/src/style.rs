@@ -51,7 +51,7 @@ use crate::data_url::{
 };
 use crate::dom::{DomTree, NodeId, NodeKind, StyleSource};
 use crate::fonts::FontRegistry;
-use crate::frame::BorderLine;
+use crate::frame::{BorderEdge, BorderLine};
 #[path = "font_units.rs"]
 mod font_units;
 use font_units::FontUnits;
@@ -476,7 +476,7 @@ pub struct ComputedStyle {
     border_style_visible: [bool; 4],
     /// 各边 inset / outset 的明暗方向，绘制时由 border_colors() 改色。
     border_bevel: [Bevel; 4],
-    /// 各边的线型（实线 / 点线 / 虚线 / 双线），由绘制端按 Blink BoxBorderPainter 展开。
+    /// 各边的线型（含 groove / ridge / inset / outset），由帧按 Blink BoxBorderPainter 展开。
     border_line: [BorderLine; 4],
     /// 兼容旧调用方，取首条可见边的颜色。绘制多色边框请用 border_colors()。
     pub border_color: [u8; 4],
@@ -2234,13 +2234,29 @@ impl ComputedStyle {
         })
     }
 
-    /// 每条边的线型，依次为上、右、下、左。
-    pub fn border_lines(&self) -> [BorderLine; 4] {
-        self.border_line
+    /// 每条边交给帧的绘制参数，依次为上、右、下、左：未计明暗的颜色、线型，以及该边在局部
+    /// 坐标里是否为上边或左边。明暗由帧按 Blink `CalculateBorderStyleColor` 逐段计算，因为
+    /// groove / ridge 的一条边内外两半分别取暗色和亮色。立体线型（inset / outset / groove /
+    /// ridge）的颜色是 currentColor 时，Blink `ComputedStyleUtils::BorderSideColor` 以
+    /// rgb(238, 238, 238) 为基色。
+    pub fn border_edges(&self) -> [BorderEdge; 4] {
+        std::array::from_fn(|i| {
+            let line = self.border_line[i];
+            let base = if line.three_d() {
+                BEVEL_CURRENT_COLOR
+            } else {
+                self.color
+            };
+            BorderEdge {
+                color: self.border_paint[i].resolve(base),
+                line,
+                top_left: i == 0 || i == 3,
+            }
+        })
     }
 
     /// 不计 inset / outset 明暗的边框颜色。合并边框模型里 inset / outset 按 ridge / groove
-    /// 绘制（CSS 2.2 §17.6.2.1），引擎尚未实现这两种线型，仍按指定颜色画实线。
+    /// 绘制（CSS 2.2 §17.6.2.1），合并边框尚未接入这两种线型，仍按指定颜色画实线。
     pub(crate) fn border_flat_colors(&self) -> [[u8; 4]; 4] {
         self.border_paint.map(|color| color.resolve(self.color))
     }
@@ -2901,24 +2917,31 @@ fn parse_border_width_token(tok: &str, ctx: LengthContext) -> Option<f64> {
     }
 }
 
-/// 线型记号：是否绘制、inset / outset 的明暗方向，以及点线 / 虚线 / 双线。
-/// groove / ridge 尚未实现，仍按实线绘制。
+/// 线型记号：是否绘制、inset / outset 的明暗方向（供 border_colors 的其他调用方），以及线型。
 fn parse_border_style(tok: &str) -> Option<(bool, Bevel, BorderLine)> {
     let flat = |line| Some((true, Bevel::Flat, line));
     match tok.to_ascii_lowercase().as_str() {
         "none" | "hidden" => Some((false, Bevel::Flat, BorderLine::Solid)),
-        "solid" | "groove" | "ridge" => flat(BorderLine::Solid),
+        "solid" => flat(BorderLine::Solid),
+        "groove" => flat(BorderLine::Groove),
+        "ridge" => flat(BorderLine::Ridge),
         "dotted" => flat(BorderLine::Dotted),
         "dashed" => flat(BorderLine::Dashed),
         "double" => flat(BorderLine::Double),
-        "inset" => Some((true, Bevel::Inset, BorderLine::Solid)),
-        "outset" => Some((true, Bevel::Outset, BorderLine::Solid)),
+        "inset" => Some((true, Bevel::Inset, BorderLine::Inset)),
+        "outset" => Some((true, Bevel::Outset, BorderLine::Outset)),
         _ => None,
     }
 }
 
-/// inset / outset 边框颜色为 currentColor 时的基色（Blink `BorderSideColor`）。
+/// 立体边框颜色为 currentColor 时的基色（Blink `BorderSideColor`）。
 const BEVEL_CURRENT_COLOR: [u8; 4] = [238, 238, 238, 255];
+
+/// Blink `CalculateBorderStyleColor` 的取色：`dark` 为暗面（inset 的上、左边，outset 的右、下边），
+/// 否则为亮面。供帧在绘制 inset / outset / groove / ridge 的每一段时调用。
+pub(crate) fn border_shade(color: [u8; 4], dark: bool) -> [u8; 4] {
+    button::shade(color, dark)
+}
 
 /// CSS Backgrounds 3 §4.2 的 inset / outset：一侧取暗色、另一侧取亮色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

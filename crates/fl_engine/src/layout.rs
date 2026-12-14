@@ -3845,8 +3845,7 @@ impl<'a> LayoutContext<'a> {
                     part,
                     radii,
                     widths,
-                    scale.edges(style.border_colors()),
-                    scale.edges(style.border_lines()),
+                    scale.edges(style.border_edges()),
                     scale.active,
                 );
             }
@@ -3915,18 +3914,10 @@ impl<'a> LayoutContext<'a> {
             } else {
                 rect
             };
-            let colors = style.border_colors();
-            let colors = style
+            let edges = style
                 .button
-                .map_or(colors, |button| button.edge_colors(style));
-            scene.border_item(
-                outer,
-                radii,
-                scaled_widths,
-                scale.edges(colors),
-                scale.edges(style.border_lines()),
-                transformed,
-            );
+                .map_or_else(|| style.border_edges(), |button| button.edges(style));
+            scene.border_item(outer, radii, scaled_widths, scale.edges(edges), transformed);
         }
         if let Some(button) = style.button {
             button.paint(scene, rect);
@@ -4357,6 +4348,7 @@ impl<'a> LayoutContext<'a> {
                 scene.commands.push(Command::PushPath {
                     fill_rule: rule,
                     path,
+                    antialias: true,
                 });
             }
         }
