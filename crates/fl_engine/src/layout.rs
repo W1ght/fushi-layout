@@ -4627,7 +4627,7 @@ impl<'a> LayoutContext<'a> {
                     |s| !s.is_empty(),
                 );
                 if visible && marker.font_size > 0. {
-                    let metrics = self.box_extent(marker);
+                    let metrics = self.marker_line_extent(container_id);
                     if marker_width.is_some() {
                         ext.unite(metrics);
                     } else if container_style.list_style_position == ListStylePosition::Outside {
@@ -8764,6 +8764,29 @@ impl<'a> LayoutContext<'a> {
             });
         }
         let line_str_len = line_str.len();
+        // UAX #9 L1：行尾的 `<br>`（Blink 文本内容里的换行符，段落分隔符）重置为段落嵌入层级，
+        // 自成一段落在基础方向的视觉行尾；不能并入行尾那个逻辑段（例如 RTL 段落末尾的拉丁文）。
+        let trailing_break = (line_str_len > 0)
+            .then(|| line_items.len().checked_sub(1))
+            .flatten()
+            .filter(|&last| {
+                line_items[last].is_forced_break() && item_byte_ranges[last].0 == line_str_len
+            });
+        let break_run = trailing_break.map(|_| {
+            let rtl = container_style.direction == Direction::Rtl;
+            let run = crate::text::VisualBidiRun {
+                byte_start: line_str_len,
+                byte_end: line_str_len,
+                rtl,
+            };
+            if rtl {
+                bidi_runs.insert(0, run);
+                0
+            } else {
+                bidi_runs.push(run);
+                bidi_runs.len() - 1
+            }
+        });
 
         // 3. 按视觉段 × 样式/字体分段并整形，得到每个可见项的前进宽度与字形。
         enum PieceKind {
@@ -8803,10 +8826,14 @@ impl<'a> LayoutContext<'a> {
         let mut pieces: Vec<(bool, bool, PlacedVisualPiece)> = Vec::new();
         let mut line_width: f64 = 0.0;
 
-        for bidi_run in bidi_runs {
+        for (run_idx, bidi_run) in bidi_runs.into_iter().enumerate() {
             let mut run_indices: Vec<usize> = Vec::new();
             for (idx, &(bs, be)) in item_byte_ranges.iter().enumerate() {
-                let in_range = if bs < be {
+                let in_range = if trailing_break == Some(idx) {
+                    Some(run_idx) == break_run
+                } else if Some(run_idx) == break_run {
+                    false
+                } else if bs < be {
                     bs >= bidi_run.byte_start && be <= bidi_run.byte_end
                 } else {
                     // 零长度项（`<br>` 等）归入其逻辑位置所在的段；位于行尾时归入以行尾结束的段。
