@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS Images 3/4 线性渐变：方向、色标修正、双位置色标、颜色提示与 repeating 回归用例</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 16px; font-family: var(--fl-font-latin); }
+div { display: inline-block; width: 90px; height: 60px; margin: 4px; vertical-align: top; }
+/* 方向：角度、四边、四角（四角按「50% 线穿过另两角」求角度）。 */
+.a1 { background: linear-gradient(30deg, #c33, #36c); }
+.a2 { background: linear-gradient(to top left, #ffd400, #0a7f5a); }
+.a3 { background: linear-gradient(-0.3turn, #222, #eee); }
+.a4 { background: linear-gradient(100grad, teal, orange); }
+/* 色标修正：未定位的等距分布、比前面小的位置被抬高、长度单位。 */
+.s1 { background: linear-gradient(to right, navy 10px, gold, crimson 70%, white 40%); }
+/* 双位置色标与硬切换。 */
+.s2 { background: linear-gradient(90deg, #e63946 0 25%, #f1faee 25% 50%, #457b9d 50% 75%, #1d3557 75%); }
+/* 颜色提示：提示两侧的过渡按指数曲线。 */
+.h1 { background: linear-gradient(to right, black, 20%, white); }
+.h2 { background: linear-gradient(to bottom, #fff 10%, 80%, #0b3d91 90%); }
+.h3 { background: linear-gradient(to right, red, 50%, blue); }
+/* 半透明色标按预乘插值。 */
+.t1 { background: #ffe9a8 linear-gradient(to right, rgba(200, 0, 0, 0), rgb(0 0 200 / 80%)); }
+/* repeating：任意起点、重合色标的纯色、负偏移。 */
+.r1 { background: repeating-linear-gradient(45deg, #333 0 6px, #ddd 6px 12px); }
+.r2 { background: repeating-linear-gradient(to right, red -10px, blue 15px); }
+.r3 { background: repeating-linear-gradient(to right, red 20px, blue 20px); }
+.r4 { background: repeating-linear-gradient(-75deg, #8ecae6 10%, 25%, #023047 40%); }
+/* 越界色标：首色标小于 0、末色标大于 1。 */
+.o1 { background: linear-gradient(to bottom, #fb8500 -50%, #219ebc 150%); }
+/* 旧前缀语法：起始边与数学角度。 */
+.w1 { background: -webkit-linear-gradient(top, #f72585, #4cc9f0); }
+.w2 { background: -webkit-linear-gradient(45deg, #f72585, #4cc9f0); }
+</style>
+</head>
+<body>
+<div class="a1"></div><div class="a2"></div><div class="a3"></div><div class="a4"></div>
+<div class="s1"></div><div class="s2"></div>
+<div class="h1"></div><div class="h2"></div><div class="h3"></div><div class="t1"></div>
+<div class="r1"></div><div class="r2"></div><div class="r3"></div><div class="r4"></div>
+<div class="o1"></div><div class="w1"></div><div class="w2"></div>
+</body>
+</html>

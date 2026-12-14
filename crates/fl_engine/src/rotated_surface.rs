@@ -174,7 +174,7 @@ impl Sequence {
                     | "details"
                     | "summary"
             )
-        ) || style.gradient.is_some()
+        ) || crate::style::gradient::has_image(style)
             || !style.shadows.is_empty()
             // 滤镜、背景滤镜与混合模式要作用在整组像素上，矢量表面无法携带 push_effect。
             || style.has_effect_layer()

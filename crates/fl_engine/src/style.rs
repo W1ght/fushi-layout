@@ -609,7 +609,8 @@ pub struct ComputedStyle {
     dark_scheme: bool,
     pub(crate) button: Option<button::Button>,
     pub background_color: [u8; 4],
-    pub(crate) gradient: Option<gradient::Gradient>,
+    /// 多层背景（渐变层与各背景属性的列表值）；全为初始值时为 None。
+    pub(crate) gradient: Option<Box<gradient::Backgrounds>>,
     /// object-fit / object-position / image-rendering / aspect-ratio、url 背景层与 border-image。
     pub(crate) image: image_style::ImageStyle,
     pub(crate) decoration: decoration::Decoration,

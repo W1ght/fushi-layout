@@ -3864,7 +3864,8 @@ impl<'a> LayoutContext<'a> {
             let mut radii = scale.radii(style, ribbon);
             crate::style::shadow::enqueue(scene, style, part, false);
             let color = style.background_color;
-            if style.gradient.is_some() || (color[3] != 0 && radii != [[0.; 2]; 4]) {
+            if crate::style::gradient::has_image(style) || (color[3] != 0 && radii != [[0.; 2]; 4])
+            {
                 let snap = |r| {
                     if scale.active {
                         r
@@ -3977,14 +3978,18 @@ impl<'a> LayoutContext<'a> {
                 let index = scene.command_count();
                 // 走 Skia 光栅流水线的背景色附带浮点源色（paint_color）。
                 let source = style.background_paint_color().source;
+                // background-clip 为 padding-box / content-box 时底色只铺到对应的盒；
+                // 渗色规避只针对铺到边框盒的背景。
+                let clipped = crate::style::gradient::color_area(style, rect, radii, transformed);
+                let (area, inner) = clipped.unwrap_or((rect, radii));
                 scene.background_item_source(
-                    rect,
-                    radii,
+                    area,
+                    inner,
                     style.background_color,
                     source,
                     transformed,
                 );
-                if scene.command_count() > index {
+                if clipped.is_none() && scene.command_count() > index {
                     background = Some(index);
                 }
             }
