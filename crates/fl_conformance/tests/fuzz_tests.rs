@@ -142,6 +142,67 @@ body { font-family: var(--fl-font-japanese); }
     assert!(f2.contains(&"font-fallback".to_owned()));
 }
 
+/// scripts.toml 后来登记的特性也由内容推断，且只落在登记了它的文字上。
+#[test]
+fn classify_infers_later_registered_features_from_css() {
+    let page = |font: &str, css: &str, body: &str| {
+        format!(
+            "<html><head><style>body {{ font-family: var(--fl-font-{font}); }} {css}</style></head><body>{body}</body></html>"
+        )
+    };
+    let has = |html: &str, feat: &str| fuzz::classify_html(html).1.contains(&feat.to_owned());
+
+    let latin = page(
+        "latin",
+        ".a { max-inline-size: 5em; font-variant-caps: small-caps; }",
+        "<p class=a>word</p>",
+    );
+    assert!(has(&latin, "max-inline-size"));
+    assert!(has(&latin, "opentype-features"));
+    assert!(has(
+        &page("latin", ".a { font-kerning: normal; }", "<p>x</p>"),
+        "opentype-features"
+    ));
+
+    let arabic = page("arabic", "", "<p>نص <bdi>abc</bdi></p>");
+    assert!(has(&arabic, "unicode-bidi"));
+    assert!(has(
+        &page("arabic", "b { unicode-bidi: isolate; }", "<p>نص</p>"),
+        "unicode-bidi"
+    ));
+
+    let ja = page(
+        "japanese",
+        ".v { writing-mode: sideways-rl; text-orientation: upright; max-inline-size: 50%; } \
+         ol { list-style-type: cjk-decimal; } p { text-spacing-trim: trim-start; text-autospace: normal; }",
+        "<div class=v><p>かな</p></div><ol><li>一</li></ol>",
+    );
+    for feat in [
+        "sideways-writing-mode",
+        "text-orientation",
+        "orthogonal-max-inline-size",
+        "counter-styles",
+        "line-edge-trim",
+        "text-autospace",
+    ] {
+        assert!(has(&ja, feat), "{feat}");
+    }
+    // 日文没有登记横排的 max-inline-size 格子；竖排时才单列正交格子。
+    assert!(!has(&ja, "max-inline-size"));
+    assert!(!has(
+        &page("japanese", "p { max-inline-size: 5em; }", "<p>かな</p>"),
+        "orthogonal-max-inline-size"
+    ));
+    // 未登记的文字不会输出这些特性。
+    let cyr = page(
+        "cyrillic",
+        "p { font-feature-settings: 'liga' 0; list-style-type: decimal; }",
+        "<p>слово</p>",
+    );
+    assert!(!has(&cyr, "opentype-features"));
+    assert!(!has(&cyr, "counter-styles"));
+}
+
 #[test]
 fn reduce_html_shrinks_blocks_css_rules_declarations_and_text() {
     let full = r#"<!DOCTYPE html>
