@@ -4057,7 +4057,7 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
 }
 
 /// 将相对路径或 `file://` URL 解析为本地文件路径（去除 `?query` / `#fragment` 并解码 `%HH`）。
-fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
+pub(crate) fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
     let trimmed = href.trim();
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
     if let Some(rest) = strip_prefix_ci(without_query, "file:///") {

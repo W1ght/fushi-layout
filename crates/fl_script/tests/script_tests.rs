@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use fl_script::dom::ScriptDom;
-use fl_script::{HostAction, ScriptConfig, ScriptSession};
+use fl_script::{
+    settle_frames, FrameSet, HostAction, PendingScript, ScriptConfig, ScriptSession, SharedClock,
+};
 
 fn session(html: &str) -> ScriptSession {
     ScriptSession::new(html, ScriptConfig::default()).unwrap()
@@ -3095,4 +3097,95 @@ fn nan_payload_survives_float64array_roundtrip() {
         )
         .unwrap();
     assert_eq!(got, "1,0,0,0,0,0,248,127");
+}
+
+/// 共用一个时钟的若干框架（测试用宿主）。
+struct Frames(Vec<ScriptSession>);
+
+impl FrameSet for Frames {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn session(&mut self, index: usize) -> &mut ScriptSession {
+        &mut self.0[index]
+    }
+    fn after_task(&mut self, _: usize) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn frames_sharing_a_clock_interleave_timers_and_random_numbers() {
+    let clock = SharedClock::new(ScriptConfig::default().random_seed);
+    let config = || ScriptConfig {
+        clock: Some(clock.clone()),
+        host_driven: true,
+        ..ScriptConfig::default()
+    };
+    let page = |label: &str, delays: &str| {
+        format!(
+            "<!DOCTYPE html><body><p id=log></p><script>\
+             var log = document.getElementById('log');\
+             log.textContent = '{label}' + Math.floor(Math.random() * 1000) + '@' + performance.now();\
+             [{delays}].forEach(function (d) {{ setTimeout(function () {{\
+               log.textContent += ' {label}' + d + '=' + (Date.now() - 1700000000000) + '/' + Math.floor(Math.random() * 10);\
+             }}, d); }});\
+             </script></body>"
+        )
+    };
+    let reference = || {
+        let mut single = session(
+            "<!DOCTYPE html><body><script>var r = [];for (var i = 0; i < 5; i++) r.push(Math.random());\
+             document.body.textContent = r.map(function (x) { return Math.floor(x * 1000) + ':' + Math.floor(x * 10); }).join(' ');</script></body>"
+        );
+        single.run_document_scripts().unwrap();
+        single.serialize_html().unwrap()
+    };
+    let mut main = ScriptSession::new(&page("m", "10, 30"), config()).unwrap();
+    main.run_document_scripts().unwrap();
+    let mut child = ScriptSession::new(&page("c", "20"), config()).unwrap();
+    child.run_document_scripts().unwrap();
+    // 宿主驱动：load 与定时器都不自行触发。
+    assert_eq!(clock.now_ms(), 1_700_000_000_000);
+    child.fire_load().unwrap();
+    main.fire_load().unwrap();
+    let mut frames = Frames(vec![main, child]);
+    assert_eq!(
+        settle_frames(&mut frames, &clock, &ScriptConfig::default()),
+        Ok(3)
+    );
+    assert_eq!(clock.now_ms(), 1_700_000_000_030);
+    let [main, child] = &mut frames.0[..] else {
+        unreachable!()
+    };
+    let main_html = main.serialize_html().unwrap();
+    let child_html = child.serialize_html().unwrap();
+    // 同一个 mulberry32 序列按调用先后分给两个框架：m、c 的脚本取第 1、2 个，
+    // 10 / 20 / 30 ms 的定时器跨框架按到期先后取第 3、4、5 个。
+    let seq = reference();
+    let seq: Vec<&str> = seq
+        .split("<body>")
+        .nth(1)
+        .and_then(|s| s.split("</body>").next())
+        .unwrap()
+        .split(' ')
+        .collect();
+    let part = |i: usize, k: usize| seq[i].split(':').nth(k).unwrap();
+    assert!(
+        main_html.contains(&format!(
+            "m{}@0 m10=10/{} m30=30/{}",
+            part(0, 0),
+            part(2, 1),
+            part(4, 1)
+        )),
+        "{main_html}"
+    );
+    assert!(
+        child_html.contains(&format!("c{}@0 c20=20/{}", part(1, 0), part(3, 1))),
+        "{child_html}"
+    );
+    assert_eq!(
+        frames.0[0].run_pending_external(false).unwrap(),
+        PendingScript::None
+    );
 }

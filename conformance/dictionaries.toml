@@ -33,6 +33,7 @@ capabilities = [
   "ruby",
   "vertical",
   "iframes",               # 内嵌 <iframe>（视频 / 地图等）：替换元素盒与 UA inset 边框
+  "iframe-content",        # iframe 子文档（srcdoc / 同源本地 src / 嵌套 / 带脚本）：独立排版、绘进内容盒并裁剪（L1 只取主文档，子文档靠 L2）
 ]
 
 [formats.yomitan]

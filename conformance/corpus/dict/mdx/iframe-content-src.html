@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/iframes">
+<!--
+  原创用例：src 指向同目录词条的子框架（本地文件，与主框架同源），不同尺寸下子文档按各自视口重新排版；
+  子文档里还有 srcdoc 子框架（三层嵌套）。另有 srcdoc 里嵌 srcdoc、显式 about:blank（只有注入的主题背景）与视口内的
+  loading=lazy 子框架。
+-->
+<title>MDX entry embedding sibling entries</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 340px; }
+iframe { vertical-align: top; margin: 0 4px 4px 0; }
+.wide { width: 300px; height: 110px; }
+.narrow { width: 140px; height: 120px; border: 3px inset #7a4b1e; }
+.nest { width: 200px; height: 70px; }
+.blank { width: 60px; height: 30px; padding: 4px; background: #f3e9d2; }
+.box { width: 120px; height: 40px; }
+</style>
+</head>
+<body>
+<iframe class="wide" src="iframe-content-child.html" title="wide"></iframe>
+<iframe class="narrow" src="iframe-content-child.html" title="narrow"></iframe>
+<iframe class="nest" title="nest" srcdoc="<style>body{margin:5px;background:#c9d6e4}iframe{width:120px;height:30px;border:2px solid #1d4e89}</style><iframe srcdoc='&lt;style&gt;body{margin:0;background:#c1121f}div{margin:4px;height:6px;background:#fff}&lt;/style&gt;&lt;div&gt;&lt;/div&gt;'></iframe>"></iframe>
+<iframe class="blank" src="about:blank" title="blank"></iframe>
+<iframe class="box" loading="lazy" title="lazy" srcdoc="<style>body{margin:0;background:#5a6470}div{margin:6px 30px;height:10px;background:#c9d6e4}</style><div></div>"></iframe>
+</body>
+</html>

@@ -844,6 +844,7 @@ mod tests {
                 Path::new("."),
                 &opts,
                 &pipeline::Axes::default(),
+                None,
             )
             .unwrap();
             let output = paint(&frame, &fonts).unwrap();
@@ -887,6 +888,7 @@ mod tests {
                 Path::new("."),
                 &opts,
                 &pipeline::Axes::default(),
+                None,
             )
             .unwrap();
             paint(&frame, &fonts).unwrap()

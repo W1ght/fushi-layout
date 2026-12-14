@@ -24,6 +24,7 @@ pub mod pipeline;
 mod rotated_surface;
 pub mod ruby;
 pub mod style;
+pub mod subframe;
 pub mod text;
 pub mod vertical_orientation;
 #[cfg(all(windows, feature = "windows-skia"))]

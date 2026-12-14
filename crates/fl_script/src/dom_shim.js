@@ -876,6 +876,13 @@
     set src(val) {
       native.setAttr(thisId(this), 'src', intrinsicString(val));
     }
+    // iframe 的 srcdoc 反射 content attribute（设置即替换子文档，由宿主按属性加载）。
+    get srcdoc() {
+      return native.getAttr(thisId(this), 'srcdoc') || '';
+    }
+    set srcdoc(val) {
+      native.setAttr(thisId(this), 'srcdoc', intrinsicString(val));
+    }
     get type() {
       return native.getAttr(thisId(this), 'type') || '';
     }
@@ -1680,14 +1687,11 @@
   defineHidden(nativeDateProto, 'toLocaleTimeString', formatter(localeTime));
   global.Date = FlDate;
 
-  // Math.random 使用固定种子的 mulberry32（种子来自 ScriptConfig::random_seed）。
-  let randomState = intrinsicNumber(options.randomSeed) >>> 0;
+  // Math.random 是虚拟时钟里固定种子的 mulberry32（种子来自 ScriptConfig::random_seed）。序列放在 Rust 侧
+  // 的时钟里，同一页面里共用时钟的同源框架取同一个序列（与参考端 script_clock.mjs 一致）。
+  const nativeRandom = native.random;
   intrinsicMath.random = function random() {
-    randomState = (randomState + 0x6d2b79f5) >>> 0;
-    let t = randomState;
-    t = mathImul(t ^ (t >>> 15), t | 1);
-    t ^= t + mathImul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    return nativeRandom();
   };
 
   // frame 为真时（requestAnimationFrame）回调参数是触发时的 performance.now()；其余按注册时的附加参数调用。

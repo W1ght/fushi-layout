@@ -34,7 +34,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -194,8 +194,17 @@ pub struct ScriptConfig {
     /// 单次结算（以及 load 前那一轮）最多执行的动态外链脚本数。外链脚本不计入 `settle_max_steps`，
     /// 互相插入的脚本链靠它确定地截停（超出即记一条错误并停止本次结算），不依赖墙钟。
     pub settle_max_scripts: usize,
-    /// `Math.random` 的固定种子（确定性）。
+    /// `Math.random` 的固定种子（确定性）。加入共享时钟（[`Self::clock`]）时不使用，序列取自时钟。
     pub random_seed: u32,
+    /// 与同一页面里其它同源框架共用的虚拟时钟（同一条定时器队列、同一个 `Math.random` 序列）。
+    /// `None` 时会话自带一个以 `random_seed` 为种子的时钟。`performance.now()` 从会话创建时
+    /// 的时钟读数算起（子框架的文档创建时刻）。
+    pub clock: Option<SharedClock>,
+    /// 由宿主驱动 `load` 与结算（嵌套浏览上下文）：[`ScriptSession::run_document_scripts`] 只执行
+    /// 文档脚本、`DOMContentLoaded` 与之前插入的外链脚本，交互步骤也不自行结算；`load` 由宿主在
+    /// 子框架加载完之后经 [`ScriptSession::fire_load`] 派发，定时器由 [`settle_frames`] 在共用时钟的
+    /// 全部框架之间统一结算。
+    pub host_driven: bool,
 }
 
 impl Default for ScriptConfig {
@@ -223,8 +232,154 @@ impl Default for ScriptConfig {
             settle_max_steps: 256,
             settle_max_scripts: 256,
             random_seed: 0x5eed_f1a5,
+            clock: None,
+            host_driven: false,
         }
     }
+}
+
+/// 虚拟时钟（见 `docs/interaction-steps.md`「脚本时间模型」）：当前时刻、定时器注册序号与
+/// `Math.random` 状态。同一页面里同源的各框架共用一个（HTML 事件循环：同源框架共用一个事件循环），
+/// 定时器按（到期时刻, 全局注册序号）在这些框架之间交错触发。
+#[derive(Debug, Clone)]
+pub struct SharedClock(Arc<Mutex<ClockState>>);
+
+#[derive(Debug)]
+struct ClockState {
+    /// 当前虚拟时刻（毫秒，`Date.now()` 的取值）。
+    now_ms: u64,
+    /// 下一个定时器的全局注册序号（也是脚本看到的定时器 id）。
+    next_timer_id: u64,
+    /// mulberry32 状态。
+    random_state: u32,
+}
+
+impl SharedClock {
+    /// 从虚拟起点开始的新时钟；`Math.random` 以 `random_seed` 为种子。
+    pub fn new(random_seed: u32) -> Self {
+        Self(Arc::new(Mutex::new(ClockState {
+            now_ms: VIRTUAL_EPOCH_MS,
+            next_timer_id: 1,
+            random_state: random_seed,
+        })))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut ClockState) -> R) -> R {
+        // 持锁期间不调用脚本，不会因脚本异常而中毒；中毒也只可能来自宿主自身的 panic。
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut state)
+    }
+
+    /// 当前虚拟时刻（毫秒）。
+    pub fn now_ms(&self) -> u64 {
+        self.with(|c| c.now_ms)
+    }
+
+    /// 时钟只前进不后退。
+    fn advance_to(&self, ms: u64) {
+        self.with(|c| c.now_ms = c.now_ms.max(ms));
+    }
+
+    fn take_timer_id(&self) -> u64 {
+        self.with(|c| {
+            let id = c.next_timer_id;
+            c.next_timer_id += 1;
+            id
+        })
+    }
+
+    /// mulberry32（纯 32 位整数运算加一次除以 2³²，各平台逐位相同）。
+    fn next_random(&self) -> f64 {
+        self.with(|c| {
+            c.random_state = c.random_state.wrapping_add(0x6d2b_79f5);
+            let mut t = c.random_state;
+            t = (t ^ (t >> 15)).wrapping_mul(t | 1);
+            t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
+            f64::from(t ^ (t >> 14)) / 4_294_967_296.0
+        })
+    }
+}
+
+/// 文档里一个连入文档的 `<iframe>` 元素（按树序列出，供宿主创建子框架）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameElement {
+    /// 节点句柄（[`ScriptSession::dispatch_load`] 用它在元素上派发 `load`）。
+    pub handle: u64,
+    pub srcdoc: Option<String>,
+    pub src: Option<String>,
+    pub sandbox: Option<String>,
+}
+
+/// [`ScriptSession::run_pending_external`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingScript {
+    /// 没有排队的动态外链脚本。
+    None,
+    /// 执行了一个。
+    Ran,
+    /// 有排队的脚本，但本次结算的外链脚本数已到上限：记一条错误，结算停止。
+    Blocked,
+}
+
+/// 共用一个时钟的一组框架（[`settle_frames`] 的宿主）。
+pub trait FrameSet {
+    /// 框架数（结算过程中可以增加：定时器回调插入的子框架加载后加入）。
+    fn len(&self) -> usize;
+    /// 是否没有框架。
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// 第 `index` 个框架的会话。
+    fn session(&mut self, index: usize) -> &mut ScriptSession;
+    /// 第 `index` 个框架执行完一个任务（定时器回调或外链脚本）之后调用：宿主据此加载新插入的子框架。
+    fn after_task(&mut self, index: usize) -> Result<(), String>;
+}
+
+/// 在共用 `clock` 的全部框架之间结算一次定时器，语义与单个会话的 `settle_timers` 相同
+/// （`docs/interaction-steps.md`「结算」）：先执行各框架排队的动态外链脚本；再按（到期时刻, 全局注册序号）
+/// 逐个触发到期时刻不晚于「本次结算起点 + `settle_max_ms`」的定时器，时钟跳到该时刻；没有这样的定时器、
+/// 或已触发 `settle_max_steps` 个即停止。上限对整组框架计数。返回触发的回调数。
+pub fn settle_frames(
+    frames: &mut dyn FrameSet,
+    clock: &SharedClock,
+    config: &ScriptConfig,
+) -> Result<usize, String> {
+    let deadline = clock.now_ms().saturating_add(config.settle_max_ms);
+    let mut fired = 0usize;
+    let mut scripts = 0usize;
+    'settle: loop {
+        for index in 0..frames.len() {
+            let allowed = scripts < config.settle_max_scripts;
+            match frames.session(index).run_pending_external(allowed)? {
+                PendingScript::None => {}
+                PendingScript::Ran => {
+                    scripts += 1;
+                    frames.after_task(index)?;
+                    continue 'settle;
+                }
+                PendingScript::Blocked => break 'settle,
+            }
+        }
+        if fired >= config.settle_max_steps {
+            break;
+        }
+        let mut earliest: Option<(u64, u64, usize)> = None;
+        for index in 0..frames.len() {
+            if let Some((at, id)) = frames.session(index).next_timer(deadline)? {
+                if earliest.is_none_or(|(a, i, _)| (at, id) < (a, i)) {
+                    earliest = Some((at, id, index));
+                }
+            }
+        }
+        let Some((at, id, index)) = earliest else {
+            break;
+        };
+        clock.advance_to(at);
+        frames.session(index).fire_timer(id)?;
+        fired += 1;
+        frames.after_task(index)?;
+    }
+    Ok(fired)
 }
 
 /// 一次文档脚本运行的结果：脚本 / 监听器 / 定时器报出的错误（不中断后续脚本，与浏览器一致）。
@@ -355,6 +510,64 @@ impl ScriptSession {
     pub fn run_steps(&mut self, count: usize) -> Result<(), String> {
         match self.call(Request::Steps(count))? {
             Reply::Bool(result) => result.map(|_| ()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 执行第 `index` 步（从 0 起）声明的交互，不结算（[`ScriptConfig::host_driven`]）。
+    /// 选择器未命中、元素类型不符等步骤错误以内层 `Err` 返回。
+    pub fn run_step(&mut self, index: usize) -> Result<Result<(), String>, String> {
+        match self.call(Request::Step(index))? {
+            Reply::Bool(result) => Ok(result.map(|_| ())),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 派发 window 的 `load`（[`ScriptConfig::host_driven`]：子框架都加载完之后由宿主调用）。
+    pub fn fire_load(&mut self) -> Result<(), String> {
+        match self.call(Request::FireLoad)? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 按树序列出连入文档的 `<iframe>` 元素。
+    pub fn frame_elements(&mut self) -> Result<Vec<FrameElement>, String> {
+        match self.call(Request::Frames)? {
+            Reply::Frames(frames) => Ok(frames),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 在句柄所指的元素上派发不冒泡的 `load`（子框架加载完成）。句柄已失效时什么都不做。
+    pub fn dispatch_load(&mut self, handle: u64) -> Result<(), String> {
+        match self.call(Request::DispatchLoad(handle))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 到期时刻不晚于 `deadline_ms` 的最早定时器（到期时刻, 全局注册序号）。
+    pub fn next_timer(&mut self, deadline_ms: u64) -> Result<Option<(u64, u64)>, String> {
+        match self.call(Request::NextTimer(deadline_ms))? {
+            Reply::Timer(t) => Ok(t),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 触发一个定时器（时钟已由宿主推进到它的到期时刻）：一次性的移出队列，周期性的按当前时刻重排。
+    pub fn fire_timer(&mut self, id: u64) -> Result<(), String> {
+        match self.call(Request::FireTimer(id))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 执行一个排队的动态外链脚本；`allowed` 为假（本次结算已达上限）且有排队脚本时记错误并返回
+    /// [`PendingScript::Blocked`]。
+    pub fn run_pending_external(&mut self, allowed: bool) -> Result<PendingScript, String> {
+        match self.call(Request::PendingExternal(allowed))? {
+            Reply::Pending(p) => Ok(p),
             _ => Err("脚本工作线程返回了意外结果".to_owned()),
         }
     }
@@ -490,8 +703,15 @@ enum Request {
     RunDocumentScripts,
     Click(String),
     Steps(usize),
+    Step(usize),
     StepCount,
     Settle,
+    FireLoad,
+    Frames,
+    DispatchLoad(u64),
+    NextTimer(u64),
+    FireTimer(u64),
+    PendingExternal(bool),
     Serialize,
     Snapshot,
     HostActions {
@@ -513,6 +733,9 @@ enum Reply {
     Dom(Box<ScriptDom>),
     Actions(Vec<HostAction>),
     Errors(Vec<String>),
+    Frames(Vec<FrameElement>),
+    Timer(Option<(u64, u64)>),
+    Pending(PendingScript),
 }
 
 /// 请求与其应答通道；应答 `Err` 表示会话级致命错误（工作线程随即退出）。
@@ -535,8 +758,7 @@ struct HostInner {
     error_bytes: usize,
     /// 因 `max_errors` / `max_error_bytes` 被丢弃、尚未报告的错误条数。
     errors_dropped: usize,
-    virtual_now_ms: u64,
-    next_timer_id: u64,
+    clock: SharedClock,
     timers: BTreeMap<u64, TimerEntry>,
     /// 已开始执行（或按规范不应再执行）的 `<script>` 元素。
     started_scripts: HashSet<NodeId>,
@@ -582,6 +804,18 @@ impl HostInner {
     }
 
     /// 清空并返回错误列表（含丢弃汇总），额度随之恢复。
+    /// 从队列取出将要触发的定时器：一次性的移除，周期性的从当前时刻起按周期重排。
+    fn dequeue_timer(&mut self, id: u64, entry: &TimerEntry) {
+        if entry.repeat {
+            let now = self.clock.now_ms();
+            if let Some(slot) = self.timers.get_mut(&id) {
+                slot.fire_at_ms = now.saturating_add(entry.interval_ms);
+            }
+        } else {
+            self.timers.remove(&id);
+        }
+    }
+
     fn take_errors(&mut self) -> Vec<String> {
         let mut out = std::mem::take(&mut self.errors);
         out.extend(Self::dropped_note(std::mem::take(&mut self.errors_dropped)));
@@ -774,7 +1008,12 @@ impl Worker {
         runtime.set_memory_limit(config.memory_limit);
         runtime.set_max_stack_size(config.max_stack_size);
 
-        let random_seed = config.random_seed;
+        let clock = config
+            .clock
+            .clone()
+            .unwrap_or_else(|| SharedClock::new(config.random_seed));
+        // performance.now() / timeOrigin：文档创建时刻（独立会话即虚拟起点）。
+        let time_origin = clock.now_ms();
         let max_error_bytes = config.max_error_bytes;
         let shared = Rc::new(Shared {
             guard,
@@ -786,8 +1025,7 @@ impl Worker {
                 errors: Vec::new(),
                 error_bytes: 0,
                 errors_dropped: 0,
-                virtual_now_ms: VIRTUAL_EPOCH_MS,
-                next_timer_id: 1,
+                clock,
                 timers: BTreeMap::new(),
                 started_scripts,
                 pending_external: VecDeque::new(),
@@ -817,7 +1055,7 @@ impl Worker {
 
         let entry = context
             .with(
-                |ctx| match install_shim(&ctx, &shared, random_seed, max_error_bytes) {
+                |ctx| match install_shim(&ctx, &shared, time_origin, max_error_bytes) {
                     Ok(entry) => Ok(entry),
                     Err(e) if e.is_exception() => {
                         let exc = ctx.catch();
@@ -847,6 +1085,81 @@ impl Worker {
                 .interact(&Step::Click { click: selector }, true)
                 .map(Reply::Bool),
             Request::Steps(count) => self.run_steps(count).map(Reply::Bool),
+            Request::Step(index) => self.run_step(index).map(Reply::Bool),
+            Request::FireLoad => {
+                let load = self.entry.fire_load.clone();
+                self.call_entry(&load, &[]).map(|()| Reply::Count(0))
+            }
+            Request::Frames => {
+                let inner = self.shared.state.borrow();
+                let dom = &inner.dom;
+                let frames = dom
+                    .get_elements_by_tag_name(dom.document, "iframe")
+                    .into_iter()
+                    .map(|id| FrameElement {
+                        handle: dom.handle_of(id),
+                        srcdoc: dom.attr(id, "srcdoc").map(str::to_owned),
+                        src: dom.attr(id, "src").map(str::to_owned),
+                        sandbox: dom.attr(id, "sandbox").map(str::to_owned),
+                    })
+                    .collect();
+                Ok(Reply::Frames(frames))
+            }
+            Request::DispatchLoad(handle) => {
+                let live = {
+                    let inner = self.shared.state.borrow();
+                    inner
+                        .dom
+                        .resolve(handle)
+                        .is_ok_and(|id| inner.dom.is_connected(id))
+                };
+                if live {
+                    let func = self.entry.dispatch_script_event.clone();
+                    self.call_entry(&func, &[handle as f64, 1.0])?;
+                }
+                Ok(Reply::Count(0))
+            }
+            Request::NextTimer(deadline) => {
+                let inner = self.shared.state.borrow();
+                Ok(Reply::Timer(
+                    inner
+                        .timers
+                        .iter()
+                        .filter(|(_, t)| t.fire_at_ms <= deadline)
+                        .map(|(&id, t)| (t.fire_at_ms, id))
+                        .min(),
+                ))
+            }
+            Request::FireTimer(id) => {
+                let due = {
+                    let mut inner = self.shared.state.borrow_mut();
+                    let entry = inner.timers.get(&id).cloned();
+                    if let Some(entry) = &entry {
+                        inner.dequeue_timer(id, entry);
+                    }
+                    entry.is_some()
+                };
+                if due {
+                    let func = self.entry.invoke_timer.clone();
+                    self.call_entry(&func, &[id as f64])?;
+                }
+                Ok(Reply::Count(0))
+            }
+            Request::PendingExternal(allowed) => {
+                let pending = self.shared.state.borrow_mut().pending_external.pop_front();
+                let Some(script_id) = pending else {
+                    return Ok(Reply::Pending(PendingScript::None));
+                };
+                if !allowed {
+                    let mut inner = self.shared.state.borrow_mut();
+                    inner.pending_external.push_front(script_id);
+                    let max = inner.config.settle_max_scripts;
+                    inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max}"));
+                    return Ok(Reply::Pending(PendingScript::Blocked));
+                }
+                self.run_external(script_id)?;
+                Ok(Reply::Pending(PendingScript::Ran))
+            }
             Request::StepCount => Ok(Reply::StepCount(
                 crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
             )),
@@ -990,9 +1303,11 @@ impl Worker {
         // 与 Chromium 一致（实测 chrome-headless-shell 160：解析期间与 DOMContentLoaded 里动态插入的
         // 外链脚本都在 DOMContentLoaded 之后、load 之前执行，它们推迟 load 事件）。
         self.run_pending_external()?;
-        let load = self.entry.fire_load.clone();
-        self.call_entry(&load, &[])?;
-        self.settle_timers()?;
+        if !self.shared.state.borrow().config.host_driven {
+            let load = self.entry.fire_load.clone();
+            self.call_entry(&load, &[])?;
+            self.settle_timers()?;
+        }
         let mut errors = {
             let inner = self.shared.state.borrow();
             inner.errors[errors_before.min(inner.errors.len())..].to_vec()
@@ -1049,6 +1364,25 @@ impl Worker {
         Ok(Ok(true))
     }
 
+    fn run_step(&mut self, index: usize) -> Result<Result<bool, String>, String> {
+        let steps = match crate::steps::read(&self.shared.state.borrow().dom) {
+            Ok(steps) => steps,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(step) = steps.get(index) else {
+            return Ok(Err(format!(
+                "请求第 {} 步，只有 {} 步",
+                index + 1,
+                steps.len()
+            )));
+        };
+        Ok(match self.interact(step, false)? {
+            Ok(true) => Ok(true),
+            Ok(false) => Err(format!("第 {} 步未匹配元素", index + 1)),
+            Err(e) => Err(format!("第 {} 步失败：{e}", index + 1)),
+        })
+    }
+
     fn interact(&mut self, step: &Step, user_click: bool) -> Result<Result<bool, String>, String> {
         // 选择器和元素类型由宿主持有的 DOM 判断，脚本无法通过改写全局查询方法绕过校验。
         let (id, func, value) = {
@@ -1086,7 +1420,9 @@ impl Worker {
         let outcome = self.call_entry_with_value(&func, &[handle as f64], value);
         self.shared.state.borrow_mut().activation = None;
         outcome?;
-        self.settle_timers()?;
+        if !self.shared.state.borrow().config.host_driven {
+            self.settle_timers()?;
+        }
         Ok(Ok(true))
     }
 
@@ -1134,7 +1470,7 @@ impl Worker {
         let (start_ms, max_ms, max_steps) = {
             let inner = self.shared.state.borrow();
             (
-                inner.virtual_now_ms,
+                inner.clock.now_ms(),
                 inner.config.settle_max_ms,
                 inner.config.settle_max_steps,
             )
@@ -1178,17 +1514,8 @@ impl Worker {
                 let Some((id, entry)) = earliest else {
                     break;
                 };
-                if entry.fire_at_ms > inner.virtual_now_ms {
-                    inner.virtual_now_ms = entry.fire_at_ms;
-                }
-                let current_now = inner.virtual_now_ms;
-                if entry.repeat {
-                    if let Some(slot) = inner.timers.get_mut(&id) {
-                        slot.fire_at_ms = current_now.saturating_add(entry.interval_ms);
-                    }
-                } else {
-                    inner.timers.remove(&id);
-                }
+                inner.clock.advance_to(entry.fire_at_ms);
+                inner.dequeue_timer(id, &entry);
                 id
             };
 
@@ -1631,14 +1958,13 @@ fn unit_or_dom_error<'js, T>(ctx: &Ctx<'js>, r: Result<T, DomError>) -> JsResult
 fn install_shim<'js>(
     ctx: &Ctx<'js>,
     shared: &Rc<Shared>,
-    random_seed: u32,
+    time_origin: u64,
     max_error_bytes: usize,
 ) -> JsResult<HostEntry> {
     let bridge = build_native_bridge(ctx, shared)?;
     let init: Function = ctx.eval_with_options(DOM_SHIM_JS, script_eval_options())?;
     let options = Object::new(ctx.clone())?;
-    options.set("randomSeed", f64::from(random_seed))?;
-    options.set("virtualEpoch", VIRTUAL_EPOCH_MS as f64)?;
+    options.set("virtualEpoch", time_origin as f64)?;
     // 垫片上报错误前先按这个 UTF-16 长度截断，避免把超大异常文本整份复制进 Rust。
     options.set("maxErrorChars", max_error_bytes as f64)?;
     let document = {
@@ -1714,6 +2040,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("scheduleTimer", native_schedule_timer),
         ("cancelTimer", native_cancel_timer),
         ("now", native_now),
+        ("random", native_random),
         ("arrayLength", native_array_length),
         ("checkpoint", native_checkpoint),
     ];
@@ -2285,9 +2612,8 @@ fn native_schedule_timer<'js>(
         if inner.timers.len() >= inner.config.max_timers {
             return None;
         }
-        let id = inner.next_timer_id;
-        inner.next_timer_id += 1;
-        let fire_at_ms = inner.virtual_now_ms.saturating_add(delay_ms);
+        let id = inner.clock.take_timer_id();
+        let fire_at_ms = inner.clock.now_ms().saturating_add(delay_ms);
         inner.timers.insert(
             id,
             TimerEntry {
@@ -2324,8 +2650,14 @@ fn native_cancel_timer<'js>(
 
 /// 虚拟时钟当前毫秒数（`Date.now()` / `new Date()` 的唯一时间来源）。
 fn native_now<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let now = with_inner(ctx, sh, |inner| inner.virtual_now_ms)?;
+    let now = with_inner(ctx, sh, |inner| inner.clock.now_ms())?;
     Ok(Value::new_number(ctx.clone(), now as f64))
+}
+
+/// `Math.random()`：时钟里的 mulberry32 序列（同一时钟的各框架共用一个序列）。
+fn native_random<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let value = with_inner(ctx, sh, |inner| inner.clock.next_random())?;
+    Ok(Value::new_number(ctx.clone(), value))
 }
 
 /// 真正的 JS 数组（`Array.isArray` 为真且不是 Proxy）返回其 `length`，其他值返回 -1。
