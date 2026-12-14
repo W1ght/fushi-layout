@@ -3,7 +3,7 @@ use crate::layers;
 use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
-    frame::{Clip, Command, Frame, SCHEMA},
+    frame::{Clip, Command, Frame, Linear, SCHEMA},
     images::Image,
 };
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
@@ -240,6 +240,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 let scale = (*font_size * dpr / f64::from(face.units_per_em())) as f32;
                 let brush = paint(*color);
                 let [a, b, c, d] = linear.map(|k| k as f32 * scale);
+                let rounding = glyph_position_rounding(*linear, *font_size * dpr);
                 for glyph in glyphs {
                     let gid = GlyphId(glyph.glyph_id);
                     if gid.0 >= face.number_of_glyphs() {
@@ -248,14 +249,8 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                     let mut outline = Outline::default();
                     face.outline_glyph(gid, &mut outline);
                     if let Some(path) = outline.0.finish() {
-                        let transform = Transform::from_row(
-                            a,
-                            b,
-                            -c,
-                            -d,
-                            (glyph.x * dpr) as f32,
-                            (glyph.y * dpr) as f32,
-                        );
+                        let (x, y) = rounding.apply(glyph.x * dpr, glyph.y * dpr);
+                        let transform = Transform::from_row(a, b, -c, -d, x, y);
                         surface.fill_path(&path, &brush, FillRule::Winding, transform, None);
                     }
                 }
@@ -268,9 +263,75 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     Ok(surface)
 }
 
+/// Skia 字形缓存按轴对齐方式决定的字形原点取整（`SkGlyphPositionRoundingSpec`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GlyphRounding {
+    /// 字形 x 轴映射到设备 x 轴：x 量化到 1/4 设备像素相位，y 取整到设备像素。
+    AxisX,
+    /// 字形 x 轴映射到设备 y 轴（侧转）：y 量化到 1/4 相位，x 取整。
+    AxisY,
+    /// 任意变换或按路径绘制的大字形：原点不取整。
+    Exact,
+}
+
+impl GlyphRounding {
+    fn apply(self, x: f64, y: f64) -> (f32, f32) {
+        // 在 f64 中先取整，再收窄到 f32，避免远离原点时 f32 尾数把临界点推到下一相位。
+        let pixel = |v: f64| (v + 0.5).floor() as f32;
+        match self {
+            Self::AxisX => (subpixel_phase(x), pixel(y)),
+            Self::AxisY => (pixel(x), subpixel_phase(y)),
+            Self::Exact => (x as f32, y as f32),
+        }
+    }
+}
+
+/// Skia 以 2 位亚像素缓存字形：加 1/8 后向下截到 1/4 设备像素（`kSubpixelRounding`）。
+fn subpixel_phase(v: f64) -> f32 {
+    ((4. * v + 0.5).floor() * 0.25) as f32
+}
+
+/// 参考端 Chromium 经 Skia 光栅化文字：字形先按缓存相位落位，同一相位的字形覆盖率相同，
+/// 所以排版上相差不到 1/8 设备像素的两段文字画出的像素完全一致。规则取自
+/// `SkScalerContext::computeAxisAlignmentForHText`（只看字形 x 轴的像），
+/// 超过 `SkStrikeCommon::kSkSideTooBigForAtlas`（256 设备像素）的字形按路径绘制、原点不取整。
+fn glyph_position_rounding(linear: Linear, device_size: f64) -> GlyphRounding {
+    let [a, b, c, d] = linear;
+    let extent = a.abs().max(b.abs()).max(c.abs()).max(d.abs()) * device_size;
+    if extent > 256. {
+        GlyphRounding::Exact
+    } else if b == 0. && a != 0. {
+        GlyphRounding::AxisX
+    } else if a == 0. && b != 0. {
+        GlyphRounding::AxisY
+    } else {
+        GlyphRounding::Exact
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyph_origins_follow_skia_cache_rounding() {
+        // 横排：x 取 1/4 相位（1/8 处向正方向进位），y 取整到设备像素。
+        let r = glyph_position_rounding([1., 0., 0., 1.], 32.);
+        assert_eq!(r, GlyphRounding::AxisX);
+        assert_eq!(r.apply(64.124, 10.49), (64.0, 10.0));
+        assert_eq!(r.apply(64.125, 10.5), (64.25, 11.0));
+        // 侧转：两轴互换。
+        let r = glyph_position_rounding([0., 1., -1., 0.], 32.);
+        assert_eq!(r, GlyphRounding::AxisY);
+        assert_eq!(r.apply(10.5, 64.3), (11.0, 64.25));
+        // 斜向变换与超过缓存上限的字形保持原位。
+        let r = glyph_position_rounding([0.8, 0.6, -0.6, 0.8], 32.);
+        assert_eq!(r.apply(1.3, 2.7), (1.3, 2.7));
+        assert_eq!(
+            glyph_position_rounding([1., 0., 0., 1.], 300.),
+            GlyphRounding::Exact
+        );
+    }
 
     fn sample(commands: Vec<Command>) -> Pixmap {
         let frame = Frame {

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ruby 的裁剪行内盒、探出条件与 start 对齐末端探出</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-japanese); font-size: 16px; }
+p { margin: 0 0 8px; }
+.h rt { font-size: 100%; }
+.st ruby { ruby-align: start; }
+.ce ruby { ruby-align: center; }
+.big { font-size: 24px; }
+.sm { font-size: 12px; }
+.bg ruby { background: #eee; }
+.tc { font-family: var(--fl-font-han-traditional); }
+</style>
+</head>
+<body>
+<!-- rt 与 ruby 字体高度相同：ruby 不生成盒片段，矩形是基文片段的并集。 -->
+<p class="h">あ<ruby>漢<rt>かんじは</rt></ruby></p>
+<p class="h"><ruby>漢<rt>かんじは</rt></ruby>あ</p>
+<p class="h">あ<ruby>漢<rt>かんじは</rt></ruby>あ</p>
+<p class="h">あ<ruby>漢字<rt>かんじはひと</rt></ruby>あ</p>
+<!-- 有背景或 rt 字号不同：ruby 有盒片段，首尾扣除探出量。 -->
+<p class="h bg">あ<ruby>漢<rt>かんじは</rt></ruby>あ</p>
+<p>あ<ruby>漢<rt>かんじはひ</rt></ruby>あ</p>
+<!-- start 对齐只在末端探出；center 按均分内缩探出。 -->
+<p class="h st">あ<ruby>漢<rt>かんじは</rt></ruby>あ</p>
+<p class="h ce">あ<ruby>漢<rt>かんじは</rt></ruby>あ</p>
+<!-- 相邻文本字号大于 ruby 时不探出；小于时探出量不超过相邻文本项宽度的一半。 -->
+<p class="h"><span class="big">あ</span><ruby>漢<rt>かんじは</rt></ruby><span class="big">あ</span></p>
+<p><span class="sm">あ</span><ruby>漢<rt>かんじはひ</rt></ruby><span class="sm">あ</span></p>
+<p class="h">a<ruby>漢<rt>かんじは</rt></ruby>i</p>
+<!-- 行末 ruby 之后的文本折到下一行，末端探出仍已提交。 -->
+<p class="tc" style="width: 9em">測試：<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>好</p>
+</body>
+</html>

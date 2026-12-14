@@ -34,8 +34,8 @@ use crate::fonts::{FontMetrics, FontRegistry, LoadedFont};
 use crate::frame::{Clip, Command, PaintRuns, Scene, IDENTITY, SIDEWAYS};
 use crate::hyphenation::HyphenationRegistry;
 use crate::ruby::{
-    compute_ruby_overhang, horizontal_rt_vertical_span, ruby_expansion_gap, shape_combined_glyphs,
-    vertical_rl_rt_horizontal_span,
+    compute_ruby_overhang, css_pixel_size, horizontal_rt_vertical_span, ruby_expansion_gap,
+    shape_combined_glyphs, vertical_rl_rt_horizontal_span,
 };
 #[path = "emphasis.rs"]
 mod emphasis;
@@ -4534,6 +4534,7 @@ impl<'a> LayoutContext<'a> {
             {
                 self.place_single_line_with_ruby(
                     line_items,
+                    &items[trim_end..],
                     &container_style,
                     origin_x,
                     geoms[line_idx],
@@ -5517,7 +5518,11 @@ impl<'a> LayoutContext<'a> {
             {
                 content_y
             } else {
-                let height = ceil_layout_unit(self.measure_line_inline_size(col_items, true));
+                let height = ceil_layout_unit(self.measure_line_inline_size_followed(
+                    col_items,
+                    true,
+                    &items[trim_end..],
+                ));
                 snap_layout_unit(compute_horizontal_start_x(
                     content_y,
                     max_height,
@@ -5529,6 +5534,7 @@ impl<'a> LayoutContext<'a> {
             let paint_start = self.display_items.len();
             self.place_single_vertical_column(
                 col_items,
+                &items[trim_end..],
                 &container_style,
                 col_x,
                 col_y,
@@ -6684,7 +6690,9 @@ impl<'a> LayoutContext<'a> {
                     available - self.measure_line_inline_size(&items[line.clone()], false);
                 if remaining > 0.0 {
                     let pair = [items[line.end - 1].clone(), items[line.end].clone()];
-                    let start_overhang = self.measure_ruby_column(&pair, 1, false).start_overhang;
+                    let start_overhang = self
+                        .measure_ruby_column(&pair, 1, false, &[])
+                        .start_overhang;
                     split = self
                         .split_ruby_column(&items[line.end], remaining, start_overhang, true, false)
                         .map(|(left, right)| (line.end, left, right));
@@ -7278,6 +7286,16 @@ impl<'a> LayoutContext<'a> {
 
     /// 整形测量单行（或单列）候选切片的总行进尺寸（水平为宽，竖排为高）。
     fn measure_line_inline_size(&self, line_items: &[InlineItem], vertical: bool) -> f64 {
+        self.measure_line_inline_size_followed(line_items, vertical, &[])
+    }
+
+    /// 同 [`Self::measure_line_inline_size`]，`following` 为本行之后的段落内容（见 ruby 末端探出）。
+    fn measure_line_inline_size_followed(
+        &self,
+        line_items: &[InlineItem],
+        vertical: bool,
+        following: &[InlineItem],
+    ) -> f64 {
         if line_items.is_empty() {
             return 0.0;
         }
@@ -7343,7 +7361,7 @@ impl<'a> LayoutContext<'a> {
                     };
                 }
                 InlinePayload::RubyColumn { .. } => {
-                    let m = self.measure_ruby_column(line_items, i, vertical);
+                    let m = self.measure_ruby_column(line_items, i, vertical, following);
                     total += m.advance;
                     i += 1;
                 }
@@ -7556,11 +7574,16 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 测量 `line_items[idx]` 对应的 `RubyColumn` 的基文/注音宽度、space-around 分配与探出量。
+    ///
+    /// `following` 是本行之后的段落内容（含行尾被裁掉的空格）。Blink 处理 ruby 柱之后的
+    /// 第一个文本项时就提交末端探出（`CommitPendingEndOverhang`），即使该文本随后折到下一行，
+    /// 所以位于行末的 ruby 柱仍按其后的文本计算末端探出。
     fn measure_ruby_column(
         &self,
         line_items: &[InlineItem],
         idx: usize,
         vertical: bool,
+        following: &[InlineItem],
     ) -> MeasuredRuby {
         let InlinePayload::RubyColumn {
             ruby_elem,
@@ -7643,16 +7666,50 @@ impl<'a> LayoutContext<'a> {
         let base_fs = self.style(*ruby_elem).font_size;
         let rt_fs = rt_elem.map_or(base_fs * 0.5, |id| self.style(id).font_size);
 
-        let can_start = *is_first_in_ruby
-            && idx > 0
-            && line_items[idx - 1].is_plain_text()
-            && self.style(line_items[idx - 1].owner_elem).font_size >= rt_fs;
-        let can_end = *is_last_in_ruby
-            && idx + 1 < line_items.len()
-            && line_items[idx + 1].is_plain_text()
-            && self.style(line_items[idx + 1].owner_elem).font_size >= rt_fs;
         let (start_overhang, end_overhang) = if rt_nat > base_nat {
-            compute_ruby_overhang(base.inset, rt_fs, can_start, can_end)
+            let (start, end) = compute_ruby_overhang(
+                align,
+                col_size - ceil_layout_unit(base_nat),
+                base.inset,
+                rt_fs,
+            );
+            // Blink `CanApplyStartOverhang` / `CommitPendingEndOverhang`：相邻文本的整数像素字号
+            // 不得大于 ruby 自身的字号；探出量不超过相邻文本项宽度的一半。
+            let ruby_px = css_pixel_size(base_fs);
+            let fits = |it: &InlineItem| {
+                it.is_plain_text() && css_pixel_size(self.style(it.owner_elem).font_size) <= ruby_px
+            };
+            let start = if *is_first_in_ruby && idx > 0 && fits(&line_items[idx - 1]) {
+                let owner = line_items[idx - 1].owner_elem;
+                let first = line_items[..idx]
+                    .iter()
+                    .rposition(|it| !it.is_plain_text() || it.owner_elem != owner)
+                    .map_or(0, |k| k + 1);
+                let prev = self.shape_ruby_run(&line_items[first..idx], vertical);
+                let prev_size = ceil_layout_unit(prev.advances.iter().sum());
+                start.min(floor_layout_unit(prev_size / 2.0))
+            } else {
+                0.0
+            };
+            let after = line_items[idx + 1..].iter().chain(following);
+            let next: Vec<InlineItem> = match line_items[idx + 1..].first().or(following.first()) {
+                Some(first) if *is_last_in_ruby && fits(first) => after
+                    .take_while(|it| it.is_plain_text() && it.owner_elem == first.owner_elem)
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let end = if next.is_empty() {
+                0.0
+            } else {
+                let next_size = self
+                    .shape_ruby_run(&next, vertical)
+                    .advances
+                    .iter()
+                    .sum::<f64>();
+                end.min(floor_layout_unit(floor_layout_unit(next_size) / 2.0))
+            };
+            (start, end)
         } else {
             (0.0, 0.0)
         };
@@ -8527,13 +8584,14 @@ impl<'a> LayoutContext<'a> {
     fn place_single_line_with_ruby(
         &mut self,
         line_items: &[InlineItem],
+        following: &[InlineItem],
         container_style: &ComputedStyle,
         origin_x: f64,
         geom: LineGeom,
         max_width: f64,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
-        let line_width = self.measure_line_inline_size(line_items, false);
+        let line_width = self.measure_line_inline_size_followed(line_items, false, following);
         let start_x = compute_horizontal_start_x(
             origin_x,
             max_width,
@@ -8564,7 +8622,7 @@ impl<'a> LayoutContext<'a> {
                     cursor_x = ceil_layout_unit(end);
                 }
                 InlinePayload::RubyColumn { .. } => {
-                    let m = self.measure_ruby_column(line_items, i, false);
+                    let m = self.measure_ruby_column(line_items, i, false, following);
                     let metrics = self.resolve_font_metrics(self.style(line_items[i].owner_elem));
                     self.place_ruby_column_horizontal(
                         &line_items[i],
@@ -8589,6 +8647,60 @@ impl<'a> LayoutContext<'a> {
             }
         }
         (start_x, cursor_x)
+    }
+
+    /// `<ruby>` 在本柱内的行内起点与尺寸（`cursor` 为扣除探出前的柱起点）。
+    ///
+    /// Blink 只在需要时为行内盒生成盒片段；被裁剪（culled）的行内盒的 `getClientRects`
+    /// 是其后代片段的并集，注音不在其中，于是取基文片段（含均分内缩、探出后的位置）。
+    /// 有盒片段时，起止由首尾 `RubyLinePlaceholder` 的探出边距决定，即扣除首尾探出量。
+    fn ruby_inline_span(&self, ruby: NodeId, cursor: f64, m: &MeasuredRuby) -> (f64, f64) {
+        if m.base.advances.is_empty() || self.ruby_has_box_fragment(ruby) {
+            (cursor, m.advance)
+        } else {
+            (
+                cursor - m.start_overhang,
+                m.base.advances.iter().sum::<f64>(),
+            )
+        }
+    }
+
+    /// `<ruby>` 是否生成自己的盒片段，对齐 Blink `LayoutInline::ComputeInitialShouldCreateBoxFragment`
+    /// 与 `InlineItemsBuilder::BoxInfo::ShouldCreateBoxFragmentForChild`：自身有背景、边框、
+    /// 内外边距或定位 / 变换时生成；子行内盒（`rt`、`rb` 等）有外边距或字体高度
+    /// （主字体 ascent + descent）与 ruby 不同时，父盒同样生成；直接含原子行内盒时也生成。
+    /// 默认样式下 `rt` 是 50% 字号，字体高度不同，所以通常都有盒片段；`rt { font-size: 100% }`
+    /// 且字体相同的 ruby 被裁剪。
+    fn ruby_has_box_fragment(&self, ruby: NodeId) -> bool {
+        let style = self.style(ruby);
+        let any = |v: &[f64; 4]| v.iter().any(|x| *x != 0.0);
+        if style.background_color[3] != 0
+            || any(&style.border_width)
+            || any(&style.padding)
+            || any(&style.margin)
+            || style.position != crate::style::Position::Static
+            || !style.transforms.is_empty()
+        {
+            return true;
+        }
+        let height = |s: &ComputedStyle| {
+            let metrics = self.resolve_font_metrics(s);
+            (metrics.ascent, metrics.descent)
+        };
+        let own = height(style);
+        self.dom.node(ruby).children.iter().any(|&child| {
+            if self.dom.tag_name(child).is_none() || self.is_out_of_flow(child) {
+                return false;
+            }
+            let cs = self.style(child);
+            match cs.display {
+                Display::None | Display::Contents => false,
+                Display::Inline | Display::Ruby | Display::RubyText => {
+                    any(&cs.margin) || height(cs) != own
+                }
+                _ => true,
+            }
+        })
     }
 
     /// 仅向上传递到当前 ruby 层。rt 的行外矩形不能并入基文或 ruby 外层的 span。
@@ -8794,9 +8906,11 @@ impl<'a> LayoutContext<'a> {
             false,
             inline_elem_bounds,
         );
-        // 记录 `<ruby>` 元素的行内占用框（扣除 overhang 后的行内前进跨度）。
-        let ruby_x0 = snap_layout_unit(cursor_x);
-        let ruby_x1 = snap_layout_unit(cursor_x + m.advance);
+        // 记录 `<ruby>` 元素的行内占用框：有盒片段时为扣除 overhang 后的行内前进跨度，
+        // 被裁剪时为基文片段的并集（见 `ruby_inline_span`）。
+        let (ruby_start, ruby_size) = self.ruby_inline_span(*ruby_elem, cursor_x, m);
+        let ruby_x0 = snap_layout_unit(ruby_start);
+        let ruby_x1 = snap_layout_unit(ruby_start + ruby_size);
         let ruby_rect = Rect {
             x: ruby_x0,
             y: text_top_y,
@@ -8933,6 +9047,7 @@ impl<'a> LayoutContext<'a> {
     fn place_single_vertical_column(
         &mut self,
         col_items: &[InlineItem],
+        following: &[InlineItem],
         container_style: &ComputedStyle,
         col_x: f64,
         origin_y: f64,
@@ -8974,7 +9089,7 @@ impl<'a> LayoutContext<'a> {
                     i += 1;
                 }
                 InlinePayload::RubyColumn { .. } => {
-                    let m = self.measure_ruby_column(col_items, i, true);
+                    let m = self.measure_ruby_column(col_items, i, true, following);
                     self.place_ruby_column_vertical(
                         &col_items[i],
                         &m,
@@ -9387,11 +9502,12 @@ impl<'a> LayoutContext<'a> {
         );
         self.display_items
             .record_vertical_column(first_run, base_origin);
+        let (ruby_start, ruby_size) = self.ruby_inline_span(*ruby_elem, cursor_y, m);
         let ruby_rect = Rect {
             x: text_x,
-            y: snap_layout_unit(cursor_y),
+            y: snap_layout_unit(ruby_start),
             width: box_w,
-            height: snap_layout_unit(m.advance),
+            height: snap_layout_unit(ruby_size),
         };
         record_inline_bound(inline_elem_bounds, *ruby_elem, ruby_rect);
         if let Some(parent) = self.dom.node(*ruby_elem).parent {
@@ -9621,7 +9737,14 @@ impl RubyRun {
             return;
         }
         let extra = size - ceil_layout_unit(self.advances.iter().sum());
-        if extra <= 0.0 || align == RubyAlign::Start {
+        if extra <= 0.0 {
+            return;
+        }
+        if align == RubyAlign::Start {
+            // Blink `ApplyRubyAlign`：start 把全部余量放在行尾一侧，
+            // 由逻辑顺序的末项承担，首侧内缩为零。
+            let last = items.len() - 1;
+            self.advances[last] += extra;
             return;
         }
         let gaps: Vec<_> = items

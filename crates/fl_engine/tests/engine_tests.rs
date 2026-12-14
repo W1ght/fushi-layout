@@ -133,10 +133,11 @@ fn ruby_space_around_overhang_and_rt_cross_axis_metrics() {
     assert!((latin_advs[0] - 8.8).abs() < 1e-6);
     assert!((latin_advs[1] - 7.2).abs() < 1e-6);
 
-    // 「東京」配「とうきょう」(40px > 32px)：base_inset = 2.0，首侧可探出 2.0，尾侧无邻接为 0。
-    let (start_oh, end_oh) = compute_ruby_overhang(2.0, 8.0, true, false);
+    // 「東京」配「とうきょう」(40px > 32px)：base_inset = 2.0，首尾上限各 2.0（是否探出由相邻文本决定）。
+    let (start_oh, end_oh) =
+        compute_ruby_overhang(fl_engine::style::RubyAlign::SpaceAround, 8.0, 2.0, 8.0);
     assert!((start_oh - 2.0).abs() < 1e-6);
-    assert!((end_oh - 0.0).abs() < 1e-6);
+    assert!((end_oh - 2.0).abs() < 1e-6);
 
     // 水平与竖排 <rt> 交叉轴定位（含空 <rt></rt> 基线高度为 0）。
     let base_m = FontMetrics {
