@@ -108,6 +108,20 @@ pub(crate) fn validate_path(path: &Path) -> Result<(), String> {
 #[path = "css_comments.rs"]
 mod css_comments;
 
+/// 快照内联样式允许的 at-rule（`@font-face` 另按锁定字体逐条校验）。这些规则只组织或条件化
+/// 样式（媒体 / 容器 / 特性查询、级联层与作用域、动画关键帧、自定义属性注册、计数器样式），
+/// 本身不引入外部资源；只放宽规则种类，规则内的 `url()` 仍按下面的锁定字体清单校验。
+const SNAPSHOT_AT_RULES: [&str; 8] = [
+    "media",
+    "keyframes",
+    "container",
+    "scope",
+    "layer",
+    "property",
+    "supports",
+    "counter-style",
+];
+
 /// 快照允许为锁定字体注册别名和码位分段。先与样式解析器按同一规则移除注释，
 /// 再检查所有候选，不能只验证第一个 src，也不接受脚本给出的任意相对路径。
 fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
@@ -120,9 +134,18 @@ fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
             .is_some_and(|rest| rest.trim_start().starts_with('{'))
         {
             has_font = true;
-        } else if !rule.starts_with("media ") && !rule.starts_with("layer ") {
-            // `@layer` 只声明 / 包裹级联层，不引入外部资源；层内的 @font-face 仍按上面逐条检查。
-            return Err("对照快照的内联样式只允许 @media、@layer 与锁定的 @font-face".into());
+        } else {
+            // 规则名：`@` 之后的标识符（`@supports(` / `@media(` 这类紧跟括号的写法同样取到名字）。
+            let name: String = rule
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            if !SNAPSHOT_AT_RULES.contains(&name.as_str()) {
+                return Err(format!(
+                    "对照快照的内联样式只允许 {} 与锁定的 @font-face",
+                    SNAPSHOT_AT_RULES.map(|r| format!("@{r}")).join("、")
+                ));
+            }
         }
     }
     if !has_font {
