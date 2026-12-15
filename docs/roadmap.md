@@ -28,17 +28,19 @@
 
 加载任意网站的界面继续用 WebView：内置浏览器、Web 视频、各类登录与过验证页、无头抓取（网页小说、网页漫画扫描、Apple Music 桥、LNReader 运行时）。Lapis 样式编辑器涉及富文本编辑，本路线图不覆盖。
 
-## 2. 现状
+## 2. 提案基线与实施记录
+
+以下现状以起草时的 `a8425c9` 为准。后续工作见[宿主接口草案](host-api.md)、[Flutter 离屏试验](display.md)、[旧宿主测试](host-inventory/baseline.md)与[文档级统计](../conformance/hosts/corpus/README.md)。工具和原型不计入切换交付。
 
 - 2026-12-11 至 12-15 共 605 个提交，约 21 万行。交付进度 0/4 类内容，Flutter 接入未开始，Fushi 仓库里没有任何对本引擎的引用。
 - 引擎已有：HTML 解析、自研级联、块 / 行内 / 弹性 / 网格 / 表格 / 浮动 / 定位 / 多栏 / 原生分页、竖排、ruby、[fl-display/2 帧](display.md)、CPU 绘制、[QuickJS 脚本会话](script-engine.md)。主线 L1 为 1619/1713。
-- 引擎没有：宿主会话接口（现在只有一次性的 `render_html` / `render_html_paged`）、命中测试、选区、C ABI、Flutter 绘制端、设备字体回退、实时时钟下的动画、性能基准。
+- 当时缺少宿主会话、面向宿主的文本命中查询（引擎已有元素 HitMap）、选区、C ABI、Flutter 绘制端、设备字体回退、实时时钟下的动画、性能基准。
 - 累计新增行数里，绘制 / 像素 / 图片解码约 8.4 万，文本 / 字体约 2.4 万。前者主要用于和 Chrome 逐像素一致。
 - 外部轮子（2026-12-15 核实）：Blitz、Parley、Servo 都没有 ruby，竖排都只到盒级或草案阶段，Parley 的标点挤压是未合并的 PR。所以**不整体迁移到 Blitz 栈**，文本与东亚排版继续自研。rustybuzz 已归档，官方建议迁到 HarfRust。
 
 ## 3. 待裁定事项
 
-每项给出建议值。Maintainer 裁定后由 G1 落到 [GOVERNANCE.md](../GOVERNANCE.md)、README、[conformance.md](conformance.md)。
+每项给出建议值，拟议条文见[治理变更草案](roadmap-governance.md)。Maintainer 裁定后由 G1 落到 [GOVERNANCE.md](../GOVERNANCE.md)、README、[conformance.md](conformance.md)。
 
 | 编号 | 事项 | 建议 |
 |---|---|---|
@@ -46,7 +48,7 @@
 | D2 | 过渡期开关 | 延续按类切换。允许达标后保留一个发布周期的整类回退开关。混排弹窗按第 4 节整窗处理，禁止按语言分流 |
 | D3 | 绘制与规范回归 | 全量 Chrome 像素对照和 WPT 用于诊断，保留关键 L2 / L3 回归阻断，新增最终画面 Q3。停止以复刻全部像素为目标的移植 |
 | D4 | 结构层容差 | 新增一层「结构一致 + 几何 ≤ 1 CSS px」作为切换判据。现有 1/64 px 的 L1 判据和 ratchet 原样保留，只升不降 |
-| D5 | C ABI 的 `unsafe` 边界 | 先开 issue 评审，再仅在 `fl_ffi` 的必要边界允许 `unsafe`，记录指针、长度、所有权与释放约束。其余 crate 继续 `deny` |
+| D5 | C ABI 的 [`unsafe` 边界 #145](https://github.com/hajisensai/fushi-layout/issues/145) | 先开 issue 评审，再仅在 `fl_ffi` 的必要边界允许 `unsafe`，记录指针、长度、所有权与释放约束。其余 crate 继续 `deny` |
 | D6 | Dart 包放哪 | 放本仓库 `bindings/flutter/`，和 fl-display 版本一起演进；动态库加载沿用 Fushi 的 `packages/fushi_ffi_view` |
 | D7 | 「绝大多数」的阈值 | 建议每类及其每个必测分组 Q0 为 100%、Q1 ≥95%，严重缺陷零容忍。样本与分组须在测试前确定 |
 
@@ -130,7 +132,7 @@ Fushi (Dart)                        fushi-layout (Rust)
 | 编号 | 做什么 | 文件 | 依赖 | 完成判据 | 代理 |
 |---|---|---|---|---|---|
 | H0 | **上屏方式验证**。Flutter 的 Canvas 没有公开的「按字形编号绘制」接口，须先确认走哪条路：(a) 引擎 CPU 绘制整页或分块位图，Flutter 当图片贴；(b) 引擎出字形图集，Flutter 用 `drawAtlas`；(c) 字形转路径，Flutter `drawPath`。用仓库里现成的 `--frame-out` / `--png-out` 做三种原型，测 1080p × DPR 3 的首帧时间、滚动帧时间、内存、清晰度 | 新增 `bindings/flutter/spike/` | 可先做 | 一份带数字的结论，选定方案并写进 `docs/display.md` | architect |
-| H1 | `fl_host` 会话接口设计（公共契约，先开 issue）。覆盖：加载文档与资源回调、设置视口 / 字号 / 主题 / 书写方向、取帧、内容尺寸、H2–H4 的查询、脚本事件、错误模型 | 新增 `docs/host-api.md`、issue | 可先做草案，定稿依赖 C0-1 至 C0-4 | 接口表经 Maintainer 评审；C0-1 至 C0-4 的功能清单每一项都能映射到接口 | architect |
+| H1 | `fl_host` 会话接口设计（公共契约，[#144](https://github.com/hajisensai/fushi-layout/issues/144)）。覆盖：加载文档与资源回调、设置视口 / 字号 / 主题 / 书写方向、取帧、内容尺寸、H2–H4 的查询、脚本事件、错误模型 | 新增 `docs/host-api.md`、issue | 可先做草案，定稿依赖 C0-1 至 C0-4 | 接口表经 Maintainer 评审；C0-1 至 C0-4 的功能清单每一项都能映射到接口 | architect |
 | H1a | 实现会话主体，管理文档加载、复用、重排、帧快照、事件队列、错误与销毁 | 新增 `crates/fl_host/`、工作区清单 | H1 | 同一会话加载、改字号、取帧、替换文档、销毁全程可测，旧句柄失效，多会话互不干扰 | architect |
 | H2 | 命中测试与几何查询：点 → 元素路径 + 文本节点 + 字素偏移 + 所在链接 / 图片；范围 → 矩形列表；插入点位置。横排、竖排、ruby、跨栏都要对 | 新增 `crates/fl_host/src/hit_test.rs`，读 `fl_engine/src/fragments.rs` | H1a | 用参考端 `caretPositionFromPoint` / `Range.getClientRects` 做对照用例，日文竖排 ruby 用例通过 | architect |
 | H3 | 文本模型：整篇纯文本 + 文本偏移与 DOM 位置的双向映射；取某点所在的句子、段落；ruby 的基文与注音分开。供查词、朗读同步、搜索 | `crates/fl_host/src/text_model.rs` | H1a | 单测：含 ruby、`<br>`、隐藏元素的页面，偏移往返一致 | general |
