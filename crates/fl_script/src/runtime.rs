@@ -34,7 +34,7 @@
 //! 机器上得到同样的结果，供需要逐字节可复现的场景（对照、测试）使用。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -299,7 +299,7 @@ impl Default for ScriptConfig {
 
 /// 虚拟时钟（见 `docs/interaction-steps.md`「脚本时间模型」）：当前时刻、定时器注册序号与
 /// `Math.random` 状态。同一页面里同源的各框架共用一个（HTML 事件循环：同源框架共用一个事件循环），
-/// 定时器按（到期时刻, 全局注册序号）在这些框架之间交错触发。
+/// 定时器按（到期时刻, 全局排队序号）在这些框架之间交错触发。
 #[derive(Debug, Clone)]
 pub struct SharedClock(Arc<Mutex<ClockState>>);
 
@@ -307,8 +307,12 @@ pub struct SharedClock(Arc<Mutex<ClockState>>);
 struct ClockState {
     /// 当前虚拟时刻（毫秒，`Date.now()` 的取值）。
     now_ms: u64,
-    /// 下一个定时器的全局注册序号（也是脚本看到的定时器 id）。
+    /// 下一个脚本可见的定时器 id（`setTimeout` / `setInterval` 的返回值，只由定时器消耗）。
     next_timer_id: u64,
+    /// 下一个任务的全局排队序号（定时器注册与 `postMessage` 发送都消耗；同刻任务按它排先后）。
+    /// 与定时器 id 分开计数：发送消息不改变页面看到的定时器 id（参考端在发送时刻无从同步得知
+    /// 一次调用，只能从目标窗口消息队列里的先后还原排队顺序，见「脚本时间模型」postMessage）。
+    next_seq: u64,
     /// mulberry32 状态。
     random_state: u32,
 }
@@ -319,6 +323,7 @@ impl SharedClock {
         Self(Arc::new(Mutex::new(ClockState {
             now_ms: VIRTUAL_EPOCH_MS,
             next_timer_id: 1,
+            next_seq: 1,
             random_state: random_seed,
         })))
     }
@@ -339,11 +344,23 @@ impl SharedClock {
         self.with(|c| c.now_ms = c.now_ms.max(ms));
     }
 
-    fn take_timer_id(&self) -> u64 {
+    /// 注册一个定时器：取（脚本可见的定时器 id, 全局排队序号）。
+    fn take_timer_id(&self) -> (u64, u64) {
         self.with(|c| {
             let id = c.next_timer_id;
             c.next_timer_id += 1;
-            id
+            let seq = c.next_seq;
+            c.next_seq += 1;
+            (id, seq)
+        })
+    }
+
+    /// 排一个非定时器任务（`postMessage` 的消息任务）：只取全局排队序号。
+    fn take_seq(&self) -> u64 {
+        self.with(|c| {
+            let seq = c.next_seq;
+            c.next_seq += 1;
+            seq
         })
     }
 
@@ -397,7 +414,7 @@ pub trait FrameSet {
 }
 
 /// 在共用 `clock` 的全部框架之间结算一次，语义与单个会话的 `settle_timers` 相同（同一个 [`settle`]，
-/// `docs/interaction-steps.md`「结算」）：先执行各框架排队的动态外链脚本；再按（到期时刻, 全局注册序号）
+/// `docs/interaction-steps.md`「结算」）：先执行各框架排队的动态外链脚本；再按（到期时刻, 全局排队序号）
 /// 逐个触发到期时刻不晚于「本次结算起点 + `settle_max_ms`」的定时器，时钟跳到该时刻；没有这样的定时器、
 /// 或已触发 `settle_max_steps` 个即进入静止阶段。上限对整组框架、整次结算的各轮累计。返回触发的回调数。
 pub fn settle_frames(
@@ -453,7 +470,7 @@ trait TaskHost {
         index: usize,
         allowed: bool,
     ) -> Result<PendingScript, String>;
-    /// 第 `index` 个框架里到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局注册序号）。
+    /// 第 `index` 个框架里到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局排队序号）。
     fn next_timer(&mut self, index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String>;
     /// 把时钟推进到 `at` 并触发第 `index` 个框架的定时器 `id`。
     fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String>;
@@ -552,7 +569,7 @@ fn rest_phase(host: &mut dyn TaskHost, deadline: u64, capped: bool) -> Result<bo
     Ok(changed)
 }
 
-/// 按（到期时刻, 全局注册序号）触发截止前到期的定时器，直到没有到期的或达到次数上限。
+/// 按（到期时刻, 全局排队序号）触发截止前到期的定时器，直到没有到期的或达到次数上限。
 /// 动态插入的外链脚本按「异步脚本」语义在下一个任务执行，先于推进虚拟时钟；与浏览器一致，脚本加载执行
 /// 不是定时器回调，不计入 `settle_max_steps`，达到上限后也照常执行。互相插入的脚本链由
 /// `settle_max_scripts` 确定地截停：超出即记错误并返回 `true`（本次结算终止）。
@@ -872,7 +889,7 @@ impl ScriptSession {
         }
     }
 
-    /// 到期时刻不晚于 `deadline_ms` 的最早定时器（到期时刻, 全局注册序号）。
+    /// 到期时刻不晚于 `deadline_ms` 的最早定时器（到期时刻, 全局排队序号）。
     pub fn next_timer(&mut self, deadline_ms: u64) -> Result<Option<(u64, u64)>, String> {
         match self.call(Request::NextTimer(deadline_ms))? {
             Reply::Timer(t) => Ok(t),
@@ -1131,11 +1148,13 @@ type Envelope = (usize, Request, mpsc::Sender<Result<Reply, String>>);
 
 #[derive(Debug, Clone)]
 struct TimerEntry {
+    /// 脚本可见的定时器 id（消息任务为 0，`clearTimeout` 取消不到）。
+    handle: u64,
     fire_at_ms: u64,
     interval_ms: u64,
     repeat: bool,
     /// `postMessage` 排进目标窗口事件循环的消息任务（不是定时器回调）：与定时器同一条队列，
-    /// 按（到期时刻, 全局注册序号）交错，到期时刻是发送那一刻的虚拟时间。
+    /// 按（到期时刻, 全局排队序号）交错，到期时刻是发送那一刻的虚拟时间。
     message: Option<MessageTask>,
 }
 
@@ -1221,6 +1240,35 @@ impl AgentState {
         realm
     }
 
+    /// 框架的文档是否完全活跃（HTML「fully active」）：顶层框架总是；子框架要求承载它的 iframe 仍在
+    /// 父文档里，且父框架完全活跃。父文档状态正被借用（重入）时按活跃处理。
+    fn fully_active(&self, mut realm: usize) -> bool {
+        loop {
+            let (parent, owner) = {
+                let realms = self.realms.borrow();
+                match realms.get(realm) {
+                    Some(link) => (link.parent, link.owner),
+                    None => return false,
+                }
+            };
+            let Some(parent) = parent else {
+                return true;
+            };
+            let Some(owner) = owner else {
+                return false;
+            };
+            let Some(parent_shared) = self.shared(parent) else {
+                return false;
+            };
+            if let Ok(inner) = parent_shared.state.try_borrow() {
+                if !inner.dom.is_connected(owner) {
+                    return false;
+                }
+            }
+            realm = parent;
+        }
+    }
+
     fn shared(&self, realm: usize) -> Option<Rc<Shared>> {
         self.realms
             .borrow()
@@ -1271,7 +1319,10 @@ struct HostInner {
     /// 因 `max_errors` / `max_error_bytes` 被丢弃、尚未报告的错误条数。
     errors_dropped: usize,
     clock: SharedClock,
+    /// 待执行任务，按全局排队序号索引。
     timers: BTreeMap<u64, TimerEntry>,
+    /// 定时器 id → 排队序号（`clearTimeout` / `clearInterval` 按 id 取消）。
+    timer_handles: HashMap<u64, u64>,
     /// 已开始执行（或按规范不应再执行）的 `<script>` 元素。
     started_scripts: HashSet<NodeId>,
     /// 动态插入、待异步执行的外链 `<script src>`。
@@ -1319,14 +1370,30 @@ impl HostInner {
 
     /// 清空并返回错误列表（含丢弃汇总），额度随之恢复。
     /// 从队列取出将要触发的定时器：一次性的移除，周期性的从当前时刻起按周期重排。
-    fn dequeue_timer(&mut self, id: u64, entry: &TimerEntry) {
+    fn dequeue_timer(&mut self, seq: u64, entry: &TimerEntry) {
         if entry.repeat {
             let now = self.clock.now_ms();
-            if let Some(slot) = self.timers.get_mut(&id) {
+            if let Some(slot) = self.timers.get_mut(&seq) {
                 slot.fire_at_ms = now.saturating_add(entry.interval_ms);
             }
         } else {
-            self.timers.remove(&id);
+            self.remove_task(seq);
+        }
+    }
+
+    /// 移出一个任务（连同它的定时器 id 登记）。
+    fn remove_task(&mut self, seq: u64) {
+        if let Some(entry) = self.timers.remove(&seq) {
+            if entry.message.is_none() {
+                self.timer_handles.remove(&entry.handle);
+            }
+        }
+    }
+
+    /// 按脚本可见的定时器 id 取消定时器（消息任务没有 id，取消不到）。
+    fn cancel_timer(&mut self, handle: u64) {
+        if let Some(seq) = self.timer_handles.remove(&handle) {
+            self.timers.remove(&seq);
         }
     }
 
@@ -1740,6 +1807,7 @@ impl Worker {
                 errors_dropped: 0,
                 clock,
                 timers: BTreeMap::new(),
+                timer_handles: HashMap::new(),
                 started_scripts,
                 pending_external: VecDeque::new(),
                 activation: None,
@@ -2008,11 +2076,11 @@ impl Worker {
     }
 
     /// 定时器队列里到期的一项：定时器回调，或 `postMessage` 排队的消息任务。
-    fn run_task(&mut self, id: u64, message: Option<MessageTask>) -> Result<(), String> {
+    fn run_task(&mut self, handle: u64, message: Option<MessageTask>) -> Result<(), String> {
         match message {
             None => {
                 let func = self.entry.invoke_timer.clone();
-                self.call_entry(&func, &[id as f64])
+                self.call_entry(&func, &[handle as f64])
             }
             Some(task) => {
                 let func = self.entry.deliver_message.clone();
@@ -2286,31 +2354,39 @@ impl Worker {
         Ok(PendingScript::Ran)
     }
 
-    /// 本 realm 到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局注册序号）。
+    /// 本 realm 到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局排队序号）。
     fn earliest_timer(&self, deadline: u64) -> Option<(u64, u64)> {
+        // 不再完全活跃的文档（承载它的 iframe 已移出文档）不再执行任务：定时器与消息都丢弃
+        // （HTML 事件循环只执行完全活跃文档的任务；参考端的 `alive()`）。
+        if !self.shared.agent.fully_active(self.shared.realm) {
+            let mut inner = self.shared.state.borrow_mut();
+            inner.timers.clear();
+            inner.timer_handles.clear();
+            return None;
+        }
         self.shared
             .state
             .borrow()
             .timers
             .iter()
             .filter(|(_, t)| t.fire_at_ms <= deadline)
-            .map(|(&id, t)| (t.fire_at_ms, id))
+            .map(|(&seq, t)| (t.fire_at_ms, seq))
             .min()
     }
 
     /// 触发一个定时器（时钟已推进到它的到期时刻）：一次性的移出队列，周期性的按当前时刻重排。
     /// 已被取消的什么都不做。
-    fn fire_queued_timer(&mut self, id: u64) -> Result<(), String> {
+    fn fire_queued_timer(&mut self, seq: u64) -> Result<(), String> {
         let due = {
             let mut inner = self.shared.state.borrow_mut();
-            let entry = inner.timers.get(&id).cloned();
+            let entry = inner.timers.get(&seq).cloned();
             if let Some(entry) = &entry {
-                inner.dequeue_timer(id, entry);
+                inner.dequeue_timer(seq, entry);
             }
             entry
         };
         match due {
-            Some(entry) => self.run_task(id, entry.message),
+            Some(entry) => self.run_task(entry.handle, entry.message),
             None => Ok(()),
         }
     }
@@ -3698,11 +3774,13 @@ fn native_schedule_timer<'js>(
         if inner.timers.len() >= inner.config.max_timers {
             return None;
         }
-        let id = inner.clock.take_timer_id();
+        let (id, seq) = inner.clock.take_timer_id();
         let fire_at_ms = inner.clock.now_ms().saturating_add(delay_ms);
+        inner.timer_handles.insert(id, seq);
         inner.timers.insert(
-            id,
+            seq,
             TimerEntry {
+                handle: id,
                 fire_at_ms,
                 interval_ms: delay_ms.max(16),
                 repeat,
@@ -3730,7 +3808,7 @@ fn native_cancel_timer<'js>(
 ) -> JsResult<Value<'js>> {
     let id = arg_num(ctx, args, 0)?;
     if id.is_finite() && id >= 1.0 {
-        with_inner(ctx, sh, |inner| inner.timers.remove(&(id as u64)))?;
+        with_inner(ctx, sh, |inner| inner.cancel_timer(id as u64))?;
     }
     Ok(Value::new_undefined(ctx.clone()))
 }
@@ -3975,6 +4053,11 @@ fn native_post_message<'js>(
     if !deliver {
         return Ok(Value::new_undefined(ctx.clone()));
     }
+    // 目标文档已不再完全活跃（承载它的 iframe 已移出文档）：消息不投递，也不抛异常（HTML
+    // `window.postMessage` 的任务排给不再完全活跃的文档，永不执行）。
+    if !sh.agent.fully_active(target) {
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
     let Some(dst) = sh.agent.shared(target) else {
         return Ok(Value::new_undefined(ctx.clone()));
     };
@@ -3986,11 +4069,12 @@ fn native_post_message<'js>(
         if inner.timers.len() >= inner.config.max_timers {
             Err(inner.config.max_timers)
         } else {
-            let id = inner.clock.take_timer_id();
+            let seq = inner.clock.take_seq();
             let at = inner.clock.now_ms();
             inner.timers.insert(
-                id,
+                seq,
                 TimerEntry {
+                    handle: 0,
                     fire_at_ms: at,
                     interval_ms: 0,
                     repeat: false,

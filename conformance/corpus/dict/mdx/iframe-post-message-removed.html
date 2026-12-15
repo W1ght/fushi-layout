@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/scripts,dict-mdx/script-clock">
+<!--
+  原创用例：给随即被移除的子框架发消息。load 后主框架先给子框架发消息、在同一个任务里把 iframe 移出文档，
+  再在一个定时器里经事先留下的窗口引用发第二条：子框架的文档不再活跃，两条消息都不投递、也不抛异常，
+  子框架解析时注册的 5 ms 定时器同样不再触发。子框架若收到消息或定时器触发，会经事先留下的主框架引用
+  往日志里写一项。另一个子框架留在文档里，照常收到消息并回信。
+-->
+<title>MDX entry: messages to a removed frame</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; font-size: 14px; }
+p { margin: 0 0 4px; }
+iframe { display: block; width: 300px; height: 40px; margin: 0 0 4px; }
+#slot { min-height: 4px; }
+</style>
+</head>
+<body>
+<p id="order">waiting</p>
+<div id="slot"><iframe id="gone" title="gone" srcdoc="<script>var host = parent;window.addEventListener('message', function (e) { host.log('gone-got:' + e.data); });setTimeout(function () { host.log('gone-timer'); }, 5);</script>"></iframe></div>
+<iframe id="kept" title="kept" srcdoc="<script>window.addEventListener('message', function (e) { e.source.postMessage('kept-re:' + e.data, '*'); });</script>"></iframe>
+<script>
+var order = [];
+function log(what) {
+  order.push(what);
+  document.getElementById('order').textContent = order.join(' ');
+}
+window.addEventListener('message', function (e) { log(e.data); });
+window.addEventListener('load', function () {
+  var frame = document.getElementById('gone');
+  var win = frame.contentWindow;
+  var kept = document.getElementById('kept').contentWindow;
+  setTimeout(function () { log('t1'); }, 0);
+  win.postMessage('first', '*');
+  kept.postMessage('first', '*');
+  frame.remove();
+  setTimeout(function () {
+    var thrown = 'none';
+    try {
+      win.postMessage('second', '*');
+    } catch (e) {
+      thrown = e.name;
+    }
+    log('t2:' + thrown);
+  }, 10);
+  setTimeout(function () { log('t3'); }, 20);
+});
+</script>
+</body>
+</html>

@@ -47,7 +47,7 @@ after(() => rmSync(dir, { recursive: true, force: true }));
  * @property {(out: string, files: string[]) => Promise<{ status: number | null, stderr: string }>} extract
  * @property {(out: string, files: string[]) => Promise<{ status: number | null, stderr: string }>} extractParallel
  *   同时提取多个文件（Chromium：同一浏览器里多页并发；WebKit：每个文件一个提取进程同时跑）
- * @property {(file: string) => Promise<string>} runPage 结算一次后返回页面全局 log
+ * @property {(file: string, expr?: string) => Promise<string>} runPage 结算一次后返回 expr 的值（默认页面全局 log）
  */
 
 /**
@@ -81,7 +81,7 @@ const backends = [
     extract: (out, files) => runNode([join(here, 'extract.mjs'), '--chrome', chrome, '--out', out, ...files]),
     extractParallel: (out, files) =>
       runNode([join(here, 'extract.mjs'), '--chrome', chrome, '--out', out, '--concurrency', String(files.length), ...files]),
-    runPage: (file) => runChromiumPage(file),
+    runPage: (file, expr) => runChromiumPage(file, expr),
   },
   {
     name: 'WebKit',
@@ -92,7 +92,7 @@ const backends = [
       const rs = await Promise.all(files.map((f) => runNode(webkitArgs(out, [f]))));
       return rs.find((r) => r.status !== 0) ?? rs[0];
     },
-    runPage: (file) => runWebKitPage(file),
+    runPage: (file, expr) => runWebKitPage(file, expr),
   },
 ];
 
@@ -129,11 +129,12 @@ function diff(a, b) {
 }
 
 /**
- * 经 CDP 跑一页：注入时钟、导航、load 后结算一次。返回页面全局 log。
+ * 经 CDP 跑一页：注入时钟、导航、load 后结算一次。返回 expr 的值（默认页面全局 log）。
  * @param {string} file
+ * @param {string} [expr]
  * @returns {Promise<string>}
  */
-async function runChromiumPage(file) {
+async function runChromiumPage(file, expr = LOG_JS) {
   const { proc, transport, profile } = await launch(chrome, 30000);
   try {
     const cdp = await Cdp.connect(transport, 30000);
@@ -149,7 +150,7 @@ async function runChromiumPage(file) {
     };
     await navigateAndWaitLoad(cdp, sid, pathToFileURL(file).href);
     await settleScriptClock(evaluate);
-    const log = await evaluate(LOG_JS);
+    const log = await evaluate(expr);
     cdp.ws.close();
     return String(log);
   } finally {
@@ -164,18 +165,19 @@ async function runChromiumPage(file) {
 }
 
 /**
- * 经 WKWebView 宿主跑一页：时钟随页面注册、导航、load 后结算一次。返回页面全局 log。
+ * 经 WKWebView 宿主跑一页：时钟随页面注册、导航、load 后结算一次。返回 expr 的值（默认页面全局 log）。
  * @param {string} file
+ * @param {string} [expr]
  * @returns {Promise<string>}
  */
-async function runWebKitPage(file) {
+async function runWebKitPage(file, expr = LOG_JS) {
   const driver = await wkwebviewDriver(wkHost, 30000);
   try {
     const page = await driver.newPage({ vw: 360, vh: 640, dpr: wkDpr, timeout: 30000, scripts: [buildScriptClockInjectScript()] });
     await page.goto(pathToFileURL(file).href);
     const evaluate = (/** @type {string} */ expression) => page.evaluate(expression);
     await settleScriptClock(evaluate);
-    const log = await evaluate(LOG_JS);
+    const log = await evaluate(expr);
     await page.close();
     return String(log);
   } finally {
@@ -238,10 +240,10 @@ addEventListener('load', function () {
 var late = [];
 </script></body></html>`;
 
-// postMessage 的来源与预留：浏览器按调用时的 incumbent realm 定 event.source，包装层不能把来源改成目标窗口
-// 自己（子框架回信 e.source.postMessage 须回到主框架）。没有投递的发送（targetOrigin 不匹配被丢弃、序列化
-// 抛 DataCloneError）撤销预留，不拖住结算、不错位后面消息的序号：主框架的两个 0 ms 定时器夹着这些发送，
-// 投递的那条排在 t1、t2 之间，子框架的回信在回信那一刻取序号、排在 t2 之后。
+// postMessage 的来源与排队位置：浏览器按调用时的 incumbent realm 定 event.source，参考端不包装 postMessage，
+// 来源不会变成目标窗口自己（子框架回信 e.source.postMessage 须回到主框架）。没有投递的发送（targetOrigin
+// 不匹配被丢弃、序列化抛 DataCloneError）不占排队位置、不拖住结算：主框架的两个 0 ms 定时器夹着这些发送，
+// 投递的那条排在 t1、t2 之间，子框架的回信排在它发送之前最近注册的定时器（t2）之后。
 const MESSAGE_CASE = `<!DOCTYPE html><html><body><script>var log = [];
 addEventListener('message', function (e) { log.push('main:' + e.data + ':' + (e.source === frames[0])); });</script>
 <iframe srcdoc="<script>addEventListener('message', function (e) { parent.log.push('child:' + e.data + ':' + (e.source === parent)); e.source.postMessage('re-' + e.data, '*'); })</script>"></iframe>
@@ -254,6 +256,14 @@ addEventListener('load', function () {
   setTimeout(function () { log.push('t2'); }, 0);
 });
 </script></body></html>`;
+
+/** postMessage 排队语料与结算后 #order 的内容。 */
+const POST_MESSAGE_CASES = [
+  ['script-clock-post-message-held.html', 't1 m1 t2 m2 t3 t4 m3 t5'],
+  ['script-clock-post-message-argument-timer.html', 'arg1 m1#1 after1#2 arg2 s#3 after2'],
+  ['script-clock-post-message-read-only.html', 'load:7:1,2 a#1:7 b#2 c#3'],
+  ['iframe-post-message-removed.html', 't1 kept-re:first t2:none t3'],
+];
 
 for (const b of backends) {
   // 每个参考端各用一个目录，同一台机器上两个都跑时互不覆盖。
@@ -330,12 +340,21 @@ for (const b of backends) {
     for (let i = 0; i < 3; i++) assert.equal(await b.runPage(file), expected, `第 ${i + 1} 次`);
   });
 
-  test(`${b.name}：postMessage 的来源是调用方窗口，没有投递的发送撤销预留`, { skip: b.skip }, async () => {
+  test(`${b.name}：postMessage 的来源是调用方窗口，没有投递的发送不占排队位置`, { skip: b.skip }, async () => {
     const file = join(bdir, 'messages.html');
     writeFileSync(file, MESSAGE_CASE);
     const expected = 'throw:DataCloneError|t1|child:m:true|t2|main:re-m:true';
     for (let i = 0; i < 3; i++) assert.equal(await b.runPage(file), expected, `第 ${i + 1} 次`);
   });
+
+  // 先取出后调用、实参里注册定时器、只读不调、发给随即移除的子框架：与引擎同一排队顺序与定时器 id
+  // （期望值即语料的引擎语义；这里在两个参考端上各跑一遍，WebKit 没有「引擎对参考端」对照）。
+  for (const [name, expected] of POST_MESSAGE_CASES) {
+    test(`${b.name}：postMessage 排队顺序（${name}）`, { skip: b.skip }, async () => {
+      const file = join(corpusRoot, 'dict', 'mdx', name);
+      for (let i = 0; i < 2; i++) assert.equal(await b.runPage(file, "order.join(' ')"), expected, `第 ${i + 1} 次`);
+    });
+  }
 
   test(`${b.name}：一次结算里动态外链脚本超过上限判失败（不靠墙钟兜底）`, { skip: b.skip }, async () => {
     const sub = join(bdir, 'chain');
