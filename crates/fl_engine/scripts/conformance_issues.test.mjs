@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { CLOSE_AFTER, github, MAX_WRITES, sync } from './conformance_issues.mjs';
-import { buildReport, caseIds, checkBatch, diffCounts, validate } from './conformance_report.mjs';
+import { buildReport, caseIds, checkBatch, diffCounts, kinds, validate } from './conformance_report.mjs';
 
 const run = { id: '50', sha: 'a'.repeat(40) };
 const bot = { login: 'github-actions[bot]' };
@@ -180,7 +180,7 @@ test('拒绝不完整、重复、错配的结果，整轮不写入', async () =>
 
 test('最坏情况（所有页面、所有差异类型）的写入数也不超过上限，每单至多一次写入', async () => {
   const { report, issues, own, writes, api } = fixture();
-  const all = { box_rect: 1, cluster_rect: 1, path: 1, tag: 1, missing_child: 1, extra_child: 1, text_nodes: 1, clusters: 1, cluster_offset: 1 };
+  const all = Object.fromEntries([...kinds.keys()].map((k) => [k, 1]));
   for (const page of report.pages) page.results = [{ ...all }, { ...all }, { ...all }];
   const plan = await sync(api, report, run);
   assert.equal(plan.length, MAX_WRITES);
@@ -298,4 +298,18 @@ test('只允许主线写入，分页拉取，写入限速，主线前进后不�
     async (url, init) => { assert.equal(init.headers.Authorization, undefined); return Response.json([]); }, { dryRun: true });
   assert.deepEqual(await dry.list('/issues'), []);
   await assert.rejects(dry.write('POST', '/issues', {}), /演练模式/);
+});
+
+test('报告认识 fl-conformance 的全部差异类型（与 diff.rs 的 Mismatch 枚举一致）', () => {
+  const src = readFileSync(new URL('../../fl_conformance/src/diff.rs', import.meta.url), 'utf8');
+  const body = src.slice(src.indexOf('pub enum Mismatch {'));
+  const variants = [];
+  let depth = 0;
+  for (const line of body.split('\n').slice(1)) {
+    const m = depth === 0 && /^\s{4}([A-Z]\w*)\s*[{,(]/.exec(line);
+    if (m) variants.push(m[1].replace(/(?<!^)[A-Z]/g, (c) => '_' + c).toLowerCase());
+    depth += (line.match(/{/g) ?? []).length - (line.match(/}/g) ?? []).length;
+    if (depth < 0) break;
+  }
+  assert.deepEqual(variants.filter((v) => v !== 'meta').sort(), [...kinds.keys()].sort());
 });

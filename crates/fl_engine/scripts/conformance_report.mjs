@@ -22,9 +22,10 @@ const VARIANT = /^w\d+-h\d+-dpr[\d.]+-f\d+-lh[\w.]+-[a-z]+-[a-z]+-s[\d.]+$/;
 /** 页面编号：语料或回归用例的相对路径，交互步追加 #stepN。只允许这几个字符，保证写进 Markdown 不会被解释。 */
 export const PAGE = /^(smoke|features|dict|regression)\/(?!.*\.\.)[\w./-]+\.html(#step[1-9]\d*)?$/;
 
-/** fl-conformance diff 的差异类型（Mismatch 的 kind）。meta 表示两端环境不同，不在此列。 */
+/** fl-conformance diff 的差异类型（crates/fl_conformance/src/diff.rs 的 Mismatch，snake_case）。meta 表示两端环境不同，不在此列；
+ * 与 Rust 枚举的一致性由 conformance_issues.test.mjs 守卫。 */
 export const kinds = new Map([
-  ['box_rect', '元素矩形'], ['cluster_rect', '字素簇矩形'],
+  ['box_rect', '元素矩形'], ['fragment_count', '元素分段数'], ['fragment_rect', '元素分段矩形'], ['cluster_rect', '字素簇矩形'],
   ['path', '元素路径'], ['tag', '元素标签'], ['missing_child', '缺少子元素'], ['extra_child', '多出子元素'],
   ['text_nodes', '文本节点'], ['clusters', '字素簇切分'], ['cluster_offset', '字素簇偏移'],
 ]);
