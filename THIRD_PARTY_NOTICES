@@ -1028,7 +1028,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
         第三方许可再核对一次。
 
 ==============================================================================
-4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、crates/fl_aaa、third_party/resvg）
+4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、crates/fl_aaa、crates/fl_engine、third_party/resvg）
 ==============================================================================
 
 --- QuickJS-ng（third_party/rquickjs-sys/quickjs/，编译进 rquickjs-sys）
@@ -1080,7 +1080,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright 2024 Google LLC
     许可证全文：[T23]（全文取自 crates/fl_blur/LICENSE-SKIA（Skia 上游 LICENSE 原文））
 
---- Skia 路径光栅化移植（Chrome 158 DEPS 钉的 Skia 提交 3279352fdf1fbbd01a6dd024a52d3f178a6d5f07：crates/fl_aaa 移植 src/core/SkScan_AAAPath.cpp、SkScan_AntiPath.cpp、SkScan_Path.cpp、SkScan_Antihair.cpp、SkScan_Hairline.cpp、SkAnalyticEdge.cpp、SkEdgeBuilder.cpp、SkEdgeClipper.cpp、SkLineClipper.cpp、SkBlitter.cpp、SkBlitter_ARGB32.cpp、SkRasterClip.cpp、SkAAClip.cpp、SkDraw.cpp、SkStroke.cpp、SkGeometry.cpp、SkRRect.cpp、SkContourMeasure.cpp 与 src/utils/SkDashPath.cpp；内置 tiny-skia 经补丁 P3、P4 调用）
+--- Skia 路径光栅化与绘制移植（Chrome 158 DEPS 钉的 Skia 提交 3279352fdf1fbbd01a6dd024a52d3f178a6d5f07：crates/fl_aaa 移植 src/core/SkScan_AAAPath.cpp、SkScan_AntiPath.cpp、SkScan_Path.cpp、SkScan_Antihair.cpp、SkScan_Hairline.cpp、SkAnalyticEdge.cpp、SkEdgeBuilder.cpp、SkEdgeClipper.cpp、SkLineClipper.cpp、SkBlitter.cpp、SkBlitter_ARGB32.cpp、SkRasterClip.cpp、SkAAClip.cpp、SkDraw.cpp、SkStroke.cpp、SkGeometry.cpp、SkRRect.cpp、SkContourMeasure.cpp 与 src/utils/SkDashPath.cpp，内置 tiny-skia 经补丁 P3、P4 调用；crates/fl_engine 移植 src/core/SkBitmapProcState.cpp、SkMipmap.cpp、SkBitmapDevice.cpp、SkDraw.cpp、SkPixmap.cpp、SkCanvas.cpp、SkBlitRow_D32.cpp、SkColorData.h、SkSwizzlePriv.h、SkFDot6.h、SkGeometry.cpp、SkContourMeasure.cpp、src/opts/SkRasterPipeline_opts.h、SkBlitRow_opts.h、src/shaders/gradients/SkGradientBaseShader.cpp、src/shaders/SkPictureShader.cpp、src/ports/SkTypeface_fontations.cpp 与 modules/skcms/skcms.cc）
     许可：BSD-3-Clause
     版权：
       Copyright 2006 The Android Open Source Project
@@ -1091,9 +1091,47 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright 2011 The Android Open Source Project
       Copyright 2012 Google Inc.
       Copyright 2014 Google Inc.
+      Copyright 2013 Google Inc.
+      Copyright 2014 Google Inc.
+      Copyright 2015 Google Inc.
+      Copyright 2016 Google Inc.
       Copyright 2016 The Android Open Source Project
       Copyright 2018 Google Inc.
-    许可证全文：[T23]（全文取自 crates/fl_aaa/LICENSE-SKIA（Skia 上游 LICENSE 原文））
+      Copyright 2018 Google LLC
+      Copyright 2022 Google LLC
+      Copyright 2023 Google LLC
+    许可证全文：[T23]（全文取自 crates/fl_aaa/LICENSE-SKIA 与 crates/fl_engine/LICENSE-SKIA（同一份 Skia 上游 LICENSE 原文））
+
+--- Chromium / Blink 移植（Chromium 分支 refs/branch-heads/8127，即 Chrome 158：crates/fl_engine 移植或逐项对照实现 ui/gfx/color_conversions.cc、ui/gfx/color_utils.cc、ui/gfx/geometry/cubic_bezier.cc、ui/gfx/geometry/line_f.h、skia/ext/skcms_ext.cc、cc/paint/paint_flags.cc、cc/paint/paint_op.cc、cc/paint/paint_op_buffer.cc、cc/paint/path_effect.cc、cc/tiles/mipmap_util.cc、cc/tiles/software_image_decode_cache.cc、cc/tiles/software_image_decode_cache_utils.cc，以及 third_party/blink/renderer/ 下 core/css/properties/css_color_function_parser.cc、core/css/properties/css_parsing_utils.cc、core/css/style_color.cc、core/css/css_color_mix_value.cc、core/paint/box_painter_base.cc、core/paint/box_decoration_data.cc、core/paint/box_border_painter.cc、core/paint/rounded_inner_rect_clipper.cc、core/paint/contoured_border_geometry.cc、core/style/border_edge.cc、core/layout/geometry/physical_rect.h；文件头另有声明的 platform/graphics/color.cc、platform/graphics/graphics_context.cc、platform/graphics/gradient.cc、platform/graphics/styled_stroke_data.cc、platform/geometry/float_rounded_rect.cc、platform/geometry/layout_unit.h、core/css/css_gradient_value.cc、core/css/resolver/style_builder_converter.cc、core/html/parser/html_srcset_parser.cc 见下一条）
+    许可：BSD-3-Clause
+    版权：
+      Copyright 2015 The Chromium Authors（Chromium LICENSE）
+      Copyright 2012 The Chromium Authors
+      Copyright 2014 The Chromium Authors
+      Copyright 2015 The Chromium Authors
+      Copyright 2016 The Chromium Authors
+      Copyright 2017 The Chromium Authors
+      Copyright 2018 The Chromium Authors
+      Copyright 2020 The Chromium Authors
+      Copyright 2022 The Chromium Authors
+      Copyright 2023 The Chromium Authors
+      Copyright 2024 The Chromium Authors
+      Copyright 2025 The Chromium Authors
+    许可证全文：[T34]（全文取自 crates/fl_engine/LICENSE-CHROMIUM（Chromium 分支 8127 的 LICENSE 原文，去掉注释符号））
+
+--- Blink 中文件头另有声明的上游文件（Chromium 分支 refs/branch-heads/8127，经上条移植进 crates/fl_engine）
+    许可：BSD-2-Clause（Apple、Adobe 声明）与 BSD-3-Clause（Google 声明），逐文件见全文
+    版权：
+      platform/graphics/color.cc：Copyright (C) 2003, 2004, 2005, 2006, 2008 Apple Inc. All rights reserved.
+      platform/graphics/graphics_context.cc：Copyright (C) 2003, 2004, 2005, 2006, 2009 Apple Inc. All rights reserved.；Copyright (C) 2013 Google Inc. All rights reserved.
+      platform/graphics/gradient.cc：Copyright (C) 2006, 2007, 2008, 2010 Apple Inc. All rights reserved.；Copyright (C) 2007 Alp Toker <alp@atoker.com>；Copyright (C) 2013 Google Inc. All rights reserved.
+      core/css/css_gradient_value.cc：Copyright (C) 2008 Apple Inc. All rights reserved.；Copyright (C) 2015 Google Inc. All rights reserved.
+      core/html/parser/html_srcset_parser.cc：Copyright (C) 2013 Apple Inc. All rights reserved.；Copyright (C) 2013 Google Inc. All rights reserved.
+      platform/geometry/float_rounded_rect.cc：Copyright (C) 2013 Adobe Systems Incorporated. All rights reserved.
+      platform/geometry/layout_unit.h：Copyright (c) 2012, Google Inc. All rights reserved.
+      core/css/resolver/style_builder_converter.cc：Copyright (C) 2013 Google Inc. All rights reserved.
+      platform/graphics/styled_stroke_data.cc：Copyright (C) 2013 Google Inc. All rights reserved.
+    许可证全文：[T35]（逐文件照录的文件头声明，取自 crates/fl_engine/LICENSE-BLINK-FILE-HEADERS）
 
 --- Arm optimized-routines 单精度数学函数移植（https://github.com/ARM-software/optimized-routines 提交 38b7e2becbc24c8818186f66497bbe3578e8162c：crates/fl_blur/src/glibc_mathf.rs 的 powf / sinf / cosf / expf / log2f 移植自 math/scalar/ha/powf.c、powf_log2_data.c、exp2f_data.c、expf.c、log2f.c、log2f_data.c、sinf.c、cosf.c 与 math/scalar/sincosf.h、sincosf_data.c）
     许可：MIT OR Apache-2.0 WITH LLVM-exception（按 MIT 使用）
@@ -1101,14 +1139,14 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (c) 2017-2026, Arm Limited.
       Copyright (c) 2018-2026, Arm Limited.
       Copyright (c) 1999-2022, Arm Limited.
-    许可证全文：[T34]（全文取自 crates/fl_blur/LICENSE-ARM-OPTIMIZED-ROUTINES（上游同一提交的 LICENSE 原文，含 MIT 与 Apache-2.0 WITH LLVM-exception 两段））
+    许可证全文：[T36]（全文取自 crates/fl_blur/LICENSE-ARM-OPTIMIZED-ROUTINES（上游同一提交的 LICENSE 原文，含 MIT 与 Apache-2.0 WITH LLVM-exception 两段））
 
 ==============================================================================
 5. 编入二进制的数据文件（crates/fl_engine/data/*，按各目录 LICENSE / LICENSE.*）
 ==============================================================================
 
 --- crates/fl_engine/data/burmese
-    许可证全文：[T35]（crates/fl_engine/data/burmese/LICENSE 原文）
+    许可证全文：[T37]（crates/fl_engine/data/burmese/LICENSE 原文）
     版权：
       Copyright © 2016-2025 Unicode, Inc.
       Copyright (c) 1995-2016 International Business Machines Corporation and others
@@ -1131,23 +1169,23 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (c) 1997-date Stuart Langridge
 
 --- crates/fl_engine/data/hyphenation/LICENSE.de-1996
-    许可证全文：[T36]（crates/fl_engine/data/hyphenation/LICENSE.de-1996 原文）
+    许可证全文：[T38]（crates/fl_engine/data/hyphenation/LICENSE.de-1996 原文）
     版权：
       Copyright (c) 2013-2017
 
 --- crates/fl_engine/data/hyphenation/LICENSE.en-gb
-    许可证全文：[T37]（crates/fl_engine/data/hyphenation/LICENSE.en-gb 原文）
+    许可证全文：[T39]（crates/fl_engine/data/hyphenation/LICENSE.en-gb 原文）
     版权：
       Copyright (c) 1996 Dominik Wujastyk.
 
 --- crates/fl_engine/data/hyphenation/LICENSE.en-us
-    许可证全文：[T38]（crates/fl_engine/data/hyphenation/LICENSE.en-us 原文）
+    许可证全文：[T40]（crates/fl_engine/data/hyphenation/LICENSE.en-us 原文）
     版权：
       Copyright 2008 TeX Users Group.
       Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken.
 
 --- crates/fl_engine/data/hyphenation/LICENSE.es
-    许可证全文：[T39]（crates/fl_engine/data/hyphenation/LICENSE.es 原文）
+    许可证全文：[T41]（crates/fl_engine/data/hyphenation/LICENSE.es 原文）
     版权：
       Copyright (c) 1993, 1997 Javier Bezos
       Copyright (c) 2001-2015 Javier Bezos and CervanTeX
@@ -1158,28 +1196,28 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (C) 1994-2002 Daniel Flipo, Bernard Gaulle.
 
 --- crates/fl_engine/data/hyphenation/LICENSE.it
-    许可证全文：[T40]（crates/fl_engine/data/hyphenation/LICENSE.it 原文）
+    许可证全文：[T42]（crates/fl_engine/data/hyphenation/LICENSE.it 原文）
     版权：
       Copyright (C) 2008-2011 Claudio Beccari
 
 --- crates/fl_engine/data/hyphenation/LICENSE.nl
-    许可证全文：[T41]（crates/fl_engine/data/hyphenation/LICENSE.nl 原文）
+    许可证全文：[T43]（crates/fl_engine/data/hyphenation/LICENSE.nl 原文）
     版权：
       Copyright (c) 2020, OpenTaal
 
 --- crates/fl_engine/data/hyphenation/LICENSE.pt
-    许可证全文：[T42]（crates/fl_engine/data/hyphenation/LICENSE.pt 原文）
+    许可证全文：[T44]（crates/fl_engine/data/hyphenation/LICENSE.pt 原文）
     版权：
       Copyright (c) 1987, Pedro J. de Rezende (rezende@ic.unicamp.br) and J.Joao Dias Almeida (jj@di.uminho.pt)
 
 --- crates/fl_engine/data/hyphenation-ru
     仅在启用 cargo feature `hyphenation-lgpl` 时编入（默认不编入）
-    许可证全文：[T43]（crates/fl_engine/data/hyphenation-ru/LICENSE 原文）
+    许可证全文：[T45]（crates/fl_engine/data/hyphenation-ru/LICENSE 原文）
     版权：
       Copyright (C) 1991, 1999 Free Software Foundation, Inc.
 
 --- crates/fl_engine/data/khmer
-    许可证全文：[T35]（crates/fl_engine/data/khmer/LICENSE 原文）
+    许可证全文：[T37]（crates/fl_engine/data/khmer/LICENSE 原文）
     版权：
       Copyright © 2016-2025 Unicode, Inc.
       Copyright (c) 1995-2016 International Business Machines Corporation and others
@@ -1202,7 +1240,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (c) 1997-date Stuart Langridge
 
 --- crates/fl_engine/data/lao
-    许可证全文：[T35]（crates/fl_engine/data/lao/LICENSE 原文）
+    许可证全文：[T37]（crates/fl_engine/data/lao/LICENSE 原文）
     版权：
       Copyright © 2016-2025 Unicode, Inc.
       Copyright (c) 1995-2016 International Business Machines Corporation and others
@@ -1225,7 +1263,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (c) 1997-date Stuart Langridge
 
 --- crates/fl_engine/data/thai
-    许可证全文：[T35]（crates/fl_engine/data/thai/LICENSE 原文）
+    许可证全文：[T37]（crates/fl_engine/data/thai/LICENSE 原文）
     版权：
       Copyright © 2016-2025 Unicode, Inc.
       Copyright (c) 1995-2016 International Business Machines Corporation and others
@@ -3183,7 +3221,303 @@ Permission to use, copy, modify, and distribute this
 software is freely granted, provided that this notice
 is preserved.
 
-[T34] MIT OR Apache-2.0 WITH LLVM-exception
+[T34] BSD-3-Clause
+适用于：Chromium（fl_engine 的移植代码）
+------------------------------------------------------------------------------
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+[T35] BSD-2-Clause / BSD-3-Clause（逐文件）
+适用于：Blink 文件头声明（fl_engine 的移植代码）
+------------------------------------------------------------------------------
+Chromium（分支 refs/branch-heads/8127）中文件头另有声明、不是「The Chromium Authors」BSD 声明的上游文件，
+fushi-layout 的 crates/fl_engine 按下列文件移植或对照实现了部分逻辑。以下逐个照录其文件头声明原文（去掉注释符号）。
+
+==============================================================================
+third_party/blink/renderer/platform/graphics/color.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE COMPUTER, INC. ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE COMPUTER, INC. OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/graphics/graphics_context.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/graphics/gradient.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE COMPUTER, INC. ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE COMPUTER, INC. OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/core/css/css_gradient_value.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE COMPUTER, INC. ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE COMPUTER, INC. OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/core/html/parser/html_srcset_parser.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+    * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/geometry/float_rounded_rect.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above
+   copyright notice, this list of conditions and the following
+   disclaimer.
+2. Redistributions in binary form must reproduce the above
+   copyright notice, this list of conditions and the following
+   disclaimer in the documentation and/or other materials
+   provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/geometry/layout_unit.h
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+    * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/core/css/resolver/style_builder_converter.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+    * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/graphics/styled_stroke_data.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+[T36] MIT OR Apache-2.0 WITH LLVM-exception
 适用于：Arm optimized-routines（fl_blur glibc_mathf 的移植代码）
 ------------------------------------------------------------------------------
 MIT OR Apache-2.0 WITH LLVM-exception
@@ -3436,7 +3770,7 @@ prospectively choose to deem waived or otherwise exclude such Section(s) of
 the License, but only in their entirety and only with respect to the Combined
 Software.
 
-[T35] Unicode-3.0
+[T37] Unicode-3.0
 适用于：crates/fl_engine/data/burmese、crates/fl_engine/data/khmer、crates/fl_engine/data/lao、crates/fl_engine/data/thai
 ------------------------------------------------------------------------------
 UNICODE LICENSE V3
@@ -4008,7 +4342,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-[T36] MIT
+[T38] MIT
 适用于：crates/fl_engine/data/hyphenation/LICENSE.de-1996
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
@@ -4033,7 +4367,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-[T37] Unicode-DFS-2015
+[T39] Unicode-DFS-2015
 适用于：crates/fl_engine/data/hyphenation/LICENSE.en-gb
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
@@ -4072,7 +4406,7 @@ shall not be used in advertising or otherwise to promote the sale,
 use or other dealings in these Data Files or Software without prior
 written authorization of the copyright holder.
 
-[T38] FSFAP
+[T40] FSFAP
 适用于：crates/fl_engine/data/hyphenation/LICENSE.en-us
 ------------------------------------------------------------------------------
 For ushyphex.tex, which is also added to the end of hyph-en-us.hyp.txt:
@@ -4085,7 +4419,7 @@ For other files:
 % are permitted in any medium without royalty provided the copyright
 % notice and this notice are preserved.
 
-[T39] MIT
+[T41] MIT
 适用于：crates/fl_engine/data/hyphenation/LICENSE.es
 ------------------------------------------------------------------------------
 % License: MIT/X11
@@ -4119,7 +4453,7 @@ For other files:
 % to steal parts of his work without restrictions. For his
 % patterns, (c) by Francesc Carmona
 
-[T40] MIT
+[T42] MIT
 适用于：crates/fl_engine/data/hyphenation/LICENSE.it
 ------------------------------------------------------------------------------
 copyright: <版权行：见引用本文本的各条目>
@@ -4142,7 +4476,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 
-[T41] BSD-3-Clause OR CC-BY-3.0
+[T43] BSD-3-Clause OR CC-BY-3.0
 适用于：crates/fl_engine/data/hyphenation/LICENSE.nl
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
@@ -4496,7 +4830,7 @@ Creative Commons Notice
 
     Creative Commons may be contacted at https://creativecommons.org/.
 
-[T42] BSD-3-Clause
+[T44] BSD-3-Clause
 适用于：crates/fl_engine/data/hyphenation/LICENSE.pt
 ------------------------------------------------------------------------------
 % The copyright statement of this file is thus:
@@ -4530,7 +4864,7 @@ Creative Commons Notice
 % LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
 % OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-[T43] LGPL-2.1
+[T45] LGPL-2.1
 适用于：crates/fl_engine/data/hyphenation-ru
 ------------------------------------------------------------------------------
 Hyphenation dictionary

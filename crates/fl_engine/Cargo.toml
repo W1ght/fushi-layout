@@ -3,7 +3,10 @@ name = "fl_engine"
 description = "fushi-layout 排版核心：HTML5 解析、CSS 级联、ICU4X 切分、HarfBuzz 系整形、块/行内布局、显示列表与 fl-tree/2 转储。"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# 部分绘制、颜色与几何代码移植自 Chromium / Blink（BSD-3-Clause，见 LICENSE-CHROMIUM；个别 Blink 文件的
+# Apple / Adobe BSD-2-Clause 与 Google BSD-3-Clause 文件头见 LICENSE-BLINK-FILE-HEADERS）与 Skia
+# （BSD-3-Clause，见 LICENSE-SKIA）；本仓的代码与修改以 MPL-2.0 发布。登记见仓库根 THIRD_PARTY_NOTICES 第 4 节。
+license = "MPL-2.0 AND BSD-3-Clause AND BSD-2-Clause"
 repository.workspace = true
 rust-version.workspace = true
 publish = false

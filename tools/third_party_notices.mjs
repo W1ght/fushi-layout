@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // 生成仓库根目录的 THIRD_PARTY_NOTICES：汇总引擎二进制（fl_engine 及其 normal 依赖）中
 // 全部第三方 crate 的名字、版本、SPDX 许可、版权行与许可证全文，外加内置与移植代码里的额外声明
-// （QuickJS-ng、V8、Sun fdlibm、Skia 模糊核与颜色转换移植、Skia 路径光栅化移植、Arm optimized-routines 单精度数学函数移植）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
+// （QuickJS-ng、V8、Sun fdlibm、Skia 模糊核与颜色转换移植、Skia 路径光栅化与绘制移植、Chromium / Blink 移植、
+// Arm optimized-routines 单精度数学函数移植）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
 //
 // 用法（在仓库根目录或任意位置）：
 //   node tools/third_party_notices.mjs            # 重写 THIRD_PARTY_NOTICES
@@ -423,7 +424,7 @@ const extras = [
     id: addText(readText(join(ROOT, "crates", "fl_blur", "LICENSE-SKIA")), "BSD-3-Clause", "Skia（fl_blur 与 resvg 补丁 P4 的移植代码）"),
   },
   {
-    name: "Skia 路径光栅化移植（Chrome 158 DEPS 钉的 Skia 提交 3279352fdf1fbbd01a6dd024a52d3f178a6d5f07：crates/fl_aaa 移植 src/core/SkScan_AAAPath.cpp、SkScan_AntiPath.cpp、SkScan_Path.cpp、SkScan_Antihair.cpp、SkScan_Hairline.cpp、SkAnalyticEdge.cpp、SkEdgeBuilder.cpp、SkEdgeClipper.cpp、SkLineClipper.cpp、SkBlitter.cpp、SkBlitter_ARGB32.cpp、SkRasterClip.cpp、SkAAClip.cpp、SkDraw.cpp、SkStroke.cpp、SkGeometry.cpp、SkRRect.cpp、SkContourMeasure.cpp 与 src/utils/SkDashPath.cpp；内置 tiny-skia 经补丁 P3、P4 调用）",
+    name: "Skia 路径光栅化与绘制移植（Chrome 158 DEPS 钉的 Skia 提交 3279352fdf1fbbd01a6dd024a52d3f178a6d5f07：crates/fl_aaa 移植 src/core/SkScan_AAAPath.cpp、SkScan_AntiPath.cpp、SkScan_Path.cpp、SkScan_Antihair.cpp、SkScan_Hairline.cpp、SkAnalyticEdge.cpp、SkEdgeBuilder.cpp、SkEdgeClipper.cpp、SkLineClipper.cpp、SkBlitter.cpp、SkBlitter_ARGB32.cpp、SkRasterClip.cpp、SkAAClip.cpp、SkDraw.cpp、SkStroke.cpp、SkGeometry.cpp、SkRRect.cpp、SkContourMeasure.cpp 与 src/utils/SkDashPath.cpp，内置 tiny-skia 经补丁 P3、P4 调用；crates/fl_engine 移植 src/core/SkBitmapProcState.cpp、SkMipmap.cpp、SkBitmapDevice.cpp、SkDraw.cpp、SkPixmap.cpp、SkCanvas.cpp、SkBlitRow_D32.cpp、SkColorData.h、SkSwizzlePriv.h、SkFDot6.h、SkGeometry.cpp、SkContourMeasure.cpp、src/opts/SkRasterPipeline_opts.h、SkBlitRow_opts.h、src/shaders/gradients/SkGradientBaseShader.cpp、src/shaders/SkPictureShader.cpp、src/ports/SkTypeface_fontations.cpp 与 modules/skcms/skcms.cc）",
     spdx: "BSD-3-Clause",
     copyrights: [
       "Copyright 2006 The Android Open Source Project",
@@ -434,11 +435,55 @@ const extras = [
       "Copyright 2011 The Android Open Source Project",
       "Copyright 2012 Google Inc.",
       "Copyright 2014 Google Inc.",
+      "Copyright 2013 Google Inc.",
+      "Copyright 2014 Google Inc.",
+      "Copyright 2015 Google Inc.",
+      "Copyright 2016 Google Inc.",
       "Copyright 2016 The Android Open Source Project",
       "Copyright 2018 Google Inc.",
+      "Copyright 2018 Google LLC",
+      "Copyright 2022 Google LLC",
+      "Copyright 2023 Google LLC",
     ],
-    note: "全文取自 crates/fl_aaa/LICENSE-SKIA（Skia 上游 LICENSE 原文）",
+    note: "全文取自 crates/fl_aaa/LICENSE-SKIA 与 crates/fl_engine/LICENSE-SKIA（同一份 Skia 上游 LICENSE 原文）",
     id: addText(readText(join(ROOT, "crates", "fl_aaa", "LICENSE-SKIA")), "BSD-3-Clause", "Skia（fl_aaa 的移植代码）"),
+  },
+  {
+    name: "Chromium / Blink 移植（Chromium 分支 refs/branch-heads/8127，即 Chrome 158：crates/fl_engine 移植或逐项对照实现 ui/gfx/color_conversions.cc、ui/gfx/color_utils.cc、ui/gfx/geometry/cubic_bezier.cc、ui/gfx/geometry/line_f.h、skia/ext/skcms_ext.cc、cc/paint/paint_flags.cc、cc/paint/paint_op.cc、cc/paint/paint_op_buffer.cc、cc/paint/path_effect.cc、cc/tiles/mipmap_util.cc、cc/tiles/software_image_decode_cache.cc、cc/tiles/software_image_decode_cache_utils.cc，以及 third_party/blink/renderer/ 下 core/css/properties/css_color_function_parser.cc、core/css/properties/css_parsing_utils.cc、core/css/style_color.cc、core/css/css_color_mix_value.cc、core/paint/box_painter_base.cc、core/paint/box_decoration_data.cc、core/paint/box_border_painter.cc、core/paint/rounded_inner_rect_clipper.cc、core/paint/contoured_border_geometry.cc、core/style/border_edge.cc、core/layout/geometry/physical_rect.h；文件头另有声明的 platform/graphics/color.cc、platform/graphics/graphics_context.cc、platform/graphics/gradient.cc、platform/graphics/styled_stroke_data.cc、platform/geometry/float_rounded_rect.cc、platform/geometry/layout_unit.h、core/css/css_gradient_value.cc、core/css/resolver/style_builder_converter.cc、core/html/parser/html_srcset_parser.cc 见下一条）",
+    spdx: "BSD-3-Clause",
+    copyrights: [
+      "Copyright 2015 The Chromium Authors（Chromium LICENSE）",
+      "Copyright 2012 The Chromium Authors",
+      "Copyright 2014 The Chromium Authors",
+      "Copyright 2015 The Chromium Authors",
+      "Copyright 2016 The Chromium Authors",
+      "Copyright 2017 The Chromium Authors",
+      "Copyright 2018 The Chromium Authors",
+      "Copyright 2020 The Chromium Authors",
+      "Copyright 2022 The Chromium Authors",
+      "Copyright 2023 The Chromium Authors",
+      "Copyright 2024 The Chromium Authors",
+      "Copyright 2025 The Chromium Authors",
+    ],
+    note: "全文取自 crates/fl_engine/LICENSE-CHROMIUM（Chromium 分支 8127 的 LICENSE 原文，去掉注释符号）",
+    id: addText(readText(join(ROOT, "crates", ENGINE, "LICENSE-CHROMIUM")), "BSD-3-Clause", "Chromium（fl_engine 的移植代码）"),
+  },
+  {
+    name: "Blink 中文件头另有声明的上游文件（Chromium 分支 refs/branch-heads/8127，经上条移植进 crates/fl_engine）",
+    spdx: "BSD-2-Clause（Apple、Adobe 声明）与 BSD-3-Clause（Google 声明），逐文件见全文",
+    copyrights: [
+      "platform/graphics/color.cc：Copyright (C) 2003, 2004, 2005, 2006, 2008 Apple Inc. All rights reserved.",
+      "platform/graphics/graphics_context.cc：Copyright (C) 2003, 2004, 2005, 2006, 2009 Apple Inc. All rights reserved.；Copyright (C) 2013 Google Inc. All rights reserved.",
+      "platform/graphics/gradient.cc：Copyright (C) 2006, 2007, 2008, 2010 Apple Inc. All rights reserved.；Copyright (C) 2007 Alp Toker <alp@atoker.com>；Copyright (C) 2013 Google Inc. All rights reserved.",
+      "core/css/css_gradient_value.cc：Copyright (C) 2008 Apple Inc. All rights reserved.；Copyright (C) 2015 Google Inc. All rights reserved.",
+      "core/html/parser/html_srcset_parser.cc：Copyright (C) 2013 Apple Inc. All rights reserved.；Copyright (C) 2013 Google Inc. All rights reserved.",
+      "platform/geometry/float_rounded_rect.cc：Copyright (C) 2013 Adobe Systems Incorporated. All rights reserved.",
+      "platform/geometry/layout_unit.h：Copyright (c) 2012, Google Inc. All rights reserved.",
+      "core/css/resolver/style_builder_converter.cc：Copyright (C) 2013 Google Inc. All rights reserved.",
+      "platform/graphics/styled_stroke_data.cc：Copyright (C) 2013 Google Inc. All rights reserved.",
+    ],
+    note: "逐文件照录的文件头声明，取自 crates/fl_engine/LICENSE-BLINK-FILE-HEADERS",
+    id: addText(readText(join(ROOT, "crates", ENGINE, "LICENSE-BLINK-FILE-HEADERS")), "BSD-2-Clause / BSD-3-Clause（逐文件）", "Blink 文件头声明（fl_engine 的移植代码）"),
   },
   {
     name: "Arm optimized-routines 单精度数学函数移植（https://github.com/ARM-software/optimized-routines 提交 38b7e2becbc24c8818186f66497bbe3578e8162c：crates/fl_blur/src/glibc_mathf.rs 的 powf / sinf / cosf / expf / log2f 移植自 math/scalar/ha/powf.c、powf_log2_data.c、exp2f_data.c、expf.c、log2f.c、log2f_data.c、sinf.c、cosf.c 与 math/scalar/sincosf.h、sincosf_data.c）",
@@ -539,7 +584,7 @@ for (const s of sections) {
 }
 
 L.push(rule);
-L.push("4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、crates/fl_aaa、third_party/resvg）");
+L.push("4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、crates/fl_aaa、crates/fl_engine、third_party/resvg）");
 L.push(rule);
 L.push("");
 for (const e of extras) {
