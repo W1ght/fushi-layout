@@ -406,41 +406,144 @@ pub fn settle_frames(
     config: &ScriptConfig,
 ) -> Result<usize, String> {
     let deadline = clock.now_ms().saturating_add(config.settle_max_ms);
-    let mut fired = 0usize;
-    let mut scripts = 0usize;
+    let mut counts = SettleCounts::default();
+    fire_due_timers(
+        &mut FrameTasks { frames, clock },
+        deadline,
+        SettleLimits::of(config),
+        &mut counts,
+    )?;
+    Ok(counts.fired)
+}
+
+/// 一次结算的次数上限（取自 [`ScriptConfig`]）。
+#[derive(Debug, Clone, Copy)]
+struct SettleLimits {
+    /// `settle_max_steps`：定时器回调数。
+    max_steps: usize,
+    /// `settle_max_scripts`：动态外链脚本数。
+    max_scripts: usize,
+}
+
+impl SettleLimits {
+    fn of(config: &ScriptConfig) -> Self {
+        Self {
+            max_steps: config.settle_max_steps,
+            max_scripts: config.settle_max_scripts,
+        }
+    }
+}
+
+/// 一次结算里已触发的定时器回调数与已执行的动态外链脚本数（分别对照 `settle_max_steps` /
+/// `settle_max_scripts`）。
+#[derive(Debug, Default, Clone, Copy)]
+struct SettleCounts {
+    fired: usize,
+    scripts: usize,
+}
+
+/// 结算时执行任务的一方：单个会话的工作线程（[`Worker`]，`ScriptSession::settle_timers`）或共用时钟的
+/// 一组框架（[`settle_frames`]）。两者走同一个 [`fire_due_timers`]，只在「怎样执行一个任务」上不同。
+/// `index` 是框架下标；单个会话只有下标 0。
+trait TaskHost {
+    /// 框架数（结算中可以增加）。
+    fn frame_count(&self) -> usize;
+    /// 会话是否已作废（墙钟 / 执行步耗尽）；作废时返回致命错误。
+    fn check_live(&self) -> Result<(), String>;
+    /// 执行第 `index` 个框架排队的一个动态外链脚本（`allowed` 为假时只记错误、不执行）。
+    fn run_pending_external(
+        &mut self,
+        index: usize,
+        allowed: bool,
+    ) -> Result<PendingScript, String>;
+    /// 第 `index` 个框架里到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局注册序号）。
+    fn next_timer(&mut self, index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String>;
+    /// 把时钟推进到 `at` 并触发第 `index` 个框架的定时器 `id`。
+    fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String>;
+    /// 第 `index` 个框架执行完一个任务之后（宿主据此加载新插入的子框架）。
+    fn after_task(&mut self, index: usize) -> Result<(), String>;
+}
+
+/// [`settle_frames`] 的 [`TaskHost`]：每个框架经自己的会话执行任务，时钟由宿主推进。
+struct FrameTasks<'a> {
+    frames: &'a mut dyn FrameSet,
+    clock: &'a SharedClock,
+}
+
+impl TaskHost for FrameTasks<'_> {
+    fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn check_live(&self) -> Result<(), String> {
+        // 每个会话调用自己检查工作线程是否作废（`ScriptSession::call`）。
+        Ok(())
+    }
+
+    fn run_pending_external(
+        &mut self,
+        index: usize,
+        allowed: bool,
+    ) -> Result<PendingScript, String> {
+        self.frames.session(index).run_pending_external(allowed)
+    }
+
+    fn next_timer(&mut self, index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String> {
+        self.frames.session(index).next_timer(deadline)
+    }
+
+    fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String> {
+        self.clock.advance_to(at);
+        self.frames.session(index).fire_timer(id)
+    }
+
+    fn after_task(&mut self, index: usize) -> Result<(), String> {
+        self.frames.after_task(index)
+    }
+}
+
+/// 按（到期时刻, 全局注册序号）触发截止前到期的定时器，直到没有到期的或达到次数上限。
+/// 动态插入的外链脚本按「异步脚本」语义在下一个任务执行，先于推进虚拟时钟；与浏览器一致，脚本加载执行
+/// 不是定时器回调，不计入 `settle_max_steps`，达到上限后也照常执行。互相插入的脚本链由
+/// `settle_max_scripts` 确定地截停：超出即记错误并返回 `true`（本次结算终止）。
+fn fire_due_timers(
+    host: &mut dyn TaskHost,
+    deadline: u64,
+    limits: SettleLimits,
+    counts: &mut SettleCounts,
+) -> Result<bool, String> {
     'settle: loop {
-        for index in 0..frames.len() {
-            let allowed = scripts < config.settle_max_scripts;
-            match frames.session(index).run_pending_external(allowed)? {
+        host.check_live()?;
+        for index in 0..host.frame_count() {
+            let allowed = counts.scripts < limits.max_scripts;
+            match host.run_pending_external(index, allowed)? {
                 PendingScript::None => {}
                 PendingScript::Ran => {
-                    scripts += 1;
-                    frames.after_task(index)?;
+                    counts.scripts += 1;
+                    host.after_task(index)?;
                     continue 'settle;
                 }
-                PendingScript::Blocked => break 'settle,
+                PendingScript::Blocked => return Ok(true),
             }
         }
-        if fired >= config.settle_max_steps {
-            break;
+        if counts.fired >= limits.max_steps {
+            return Ok(false);
         }
         let mut earliest: Option<(u64, u64, usize)> = None;
-        for index in 0..frames.len() {
-            if let Some((at, id)) = frames.session(index).next_timer(deadline)? {
+        for index in 0..host.frame_count() {
+            if let Some((at, id)) = host.next_timer(index, deadline)? {
                 if earliest.is_none_or(|(a, i, _)| (at, id) < (a, i)) {
                     earliest = Some((at, id, index));
                 }
             }
         }
         let Some((at, id, index)) = earliest else {
-            break;
+            return Ok(false);
         };
-        clock.advance_to(at);
-        frames.session(index).fire_timer(id)?;
-        fired += 1;
-        frames.after_task(index)?;
+        host.fire_timer(index, at, id)?;
+        counts.fired += 1;
+        host.after_task(index)?;
     }
-    Ok(fired)
 }
 
 /// 一次文档脚本运行的结果：脚本 / 监听器 / 定时器报出的错误（不中断后续脚本，与浏览器一致）。
@@ -1713,48 +1816,13 @@ impl Worker {
                 }
                 Ok(Reply::Count(0))
             }
-            Request::NextTimer(deadline) => {
-                let inner = self.shared.state.borrow();
-                Ok(Reply::Timer(
-                    inner
-                        .timers
-                        .iter()
-                        .filter(|(_, t)| t.fire_at_ms <= deadline)
-                        .map(|(&id, t)| (t.fire_at_ms, id))
-                        .min(),
-                ))
-            }
-            Request::FireTimer(id) => {
-                let due = {
-                    let mut inner = self.shared.state.borrow_mut();
-                    let entry = inner.timers.get(&id).cloned();
-                    if let Some(entry) = &entry {
-                        inner.dequeue_timer(id, entry);
-                    }
-                    entry
-                };
-                if let Some(entry) = due {
-                    self.run_task(id, entry.message)?;
-                }
-                Ok(Reply::Count(0))
-            }
+            Request::NextTimer(deadline) => Ok(Reply::Timer(self.earliest_timer(deadline))),
+            Request::FireTimer(id) => self.fire_queued_timer(id).map(|()| Reply::Count(0)),
             Request::OpenRealm { .. } | Request::Shutdown => {
                 Err("脚本工作线程收到了错位的请求".to_owned())
             }
             Request::PendingExternal(allowed) => {
-                let pending = self.shared.state.borrow_mut().pending_external.pop_front();
-                let Some(script_id) = pending else {
-                    return Ok(Reply::Pending(PendingScript::None));
-                };
-                if !allowed {
-                    let mut inner = self.shared.state.borrow_mut();
-                    inner.pending_external.push_front(script_id);
-                    let max = inner.config.settle_max_scripts;
-                    inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max}"));
-                    return Ok(Reply::Pending(PendingScript::Blocked));
-                }
-                self.run_external(script_id)?;
-                Ok(Reply::Pending(PendingScript::Ran))
+                self.pending_external_step(allowed).map(Reply::Pending)
             }
             Request::StepCount => Ok(Reply::StepCount(
                 crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
@@ -1881,18 +1949,30 @@ impl Worker {
         args: &[f64],
         strings: &[&str],
     ) -> Result<(), String> {
-        self.invoke_entry(func, args, strings)?;
+        self.invoke_entry::<()>(func, args, strings)?;
         let sync = self.entry.animations_sync.clone();
-        self.invoke_entry(&sync, &[], &[])
+        self.invoke_entry::<()>(&sync, &[], &[]).map(drop)
     }
 
-    /// 调用宿主入口：先传数值参数，再传字符串参数。
-    fn invoke_entry(
+    /// 调用一个无参宿主入口并取回字符串结果（不做样式变更事件）；脚本异常记错误后返回空串。
+    fn call_entry_text(&mut self, func: &Persistent<Function<'static>>) -> Result<String, String> {
+        Ok(self
+            .invoke_entry::<Coerced<String>>(func, &[], &[])?
+            .map(|text| text.0)
+            .unwrap_or_default())
+    }
+
+    /// 调用宿主入口（先传数值参数，再传字符串参数），之后跑完微任务。所有宿主入口调用都经过这里。
+    /// 脚本异常（入口或微任务里）记进错误列表：入口抛出时返回 `Ok(None)`；会话作废时返回 `Err`。
+    fn invoke_entry<R>(
         &mut self,
         func: &Persistent<Function<'static>>,
         args: &[f64],
         strings: &[&str],
-    ) -> Result<(), String> {
+    ) -> Result<Option<R>, String>
+    where
+        R: for<'js> FromJs<'js>,
+    {
         let shared = Rc::clone(&self.shared);
         let outcome = self.context.with(|ctx| {
             let result = func.clone().restore(&ctx).and_then(|f| {
@@ -1903,53 +1983,24 @@ impl Worker {
                 for value in strings {
                     args.push(js_string(&ctx, value)?);
                 }
-                f.call::<_, ()>((Rest(args),))
+                f.call::<_, R>((Rest(args),))
             });
             result.map_err(|e| classify(&ctx, &shared, e))
         });
-        let outcome = match outcome {
-            Ok(()) => Ok(()),
+        let value = match outcome {
+            Ok(value) => Some(value),
             Err(ExecError::Script(msg)) => {
                 self.push_error(msg);
-                Ok(())
-            }
-            Err(ExecError::Fatal(msg)) => Err(msg),
-        };
-        outcome?;
-        match self.run_jobs() {
-            Ok(()) => Ok(()),
-            Err(ExecError::Fatal(msg)) => Err(msg),
-            Err(ExecError::Script(msg)) => {
-                self.push_error(msg);
-                Ok(())
-            }
-        }
-    }
-
-    /// 调用一个无参宿主入口并取回字符串结果；脚本异常记错误后返回空串。
-    fn call_entry_text(&mut self, func: &Persistent<Function<'static>>) -> Result<String, String> {
-        let shared = Rc::clone(&self.shared);
-        let outcome = self.context.with(|ctx| {
-            let result = func
-                .clone()
-                .restore(&ctx)
-                .and_then(|f| f.call::<_, Coerced<String>>(()));
-            result.map(|c| c.0).map_err(|e| classify(&ctx, &shared, e))
-        });
-        let text = match outcome {
-            Ok(text) => text,
-            Err(ExecError::Script(msg)) => {
-                self.push_error(msg);
-                String::new()
+                None
             }
             Err(ExecError::Fatal(msg)) => return Err(msg),
         };
         match self.run_jobs() {
-            Ok(()) => Ok(text),
+            Ok(()) => Ok(value),
             Err(ExecError::Fatal(msg)) => Err(msg),
             Err(ExecError::Script(msg)) => {
                 self.push_error(msg);
-                Ok(text)
+                Ok(value)
             }
         }
     }
@@ -2138,21 +2189,57 @@ impl Worker {
         let max_scripts = self.shared.state.borrow().config.settle_max_scripts;
         let mut ran = 0usize;
         loop {
-            if self.shared.guard.expired() {
-                return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
+            self.check_live()?;
+            match self.pending_external_step(ran < max_scripts)? {
+                PendingScript::Ran => ran += 1,
+                PendingScript::None | PendingScript::Blocked => return Ok(()),
             }
-            let pending = self.shared.state.borrow_mut().pending_external.pop_front();
-            let Some(script_id) = pending else {
-                return Ok(());
-            };
-            if ran >= max_scripts {
-                let mut inner = self.shared.state.borrow_mut();
-                inner.pending_external.push_front(script_id);
-                inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max_scripts}"));
-                return Ok(());
+        }
+    }
+
+    /// 取出一个排队的动态外链脚本执行；`allowed` 为假（已到上限）时放回队首、记一条错误。
+    fn pending_external_step(&mut self, allowed: bool) -> Result<PendingScript, String> {
+        let pending = self.shared.state.borrow_mut().pending_external.pop_front();
+        let Some(script_id) = pending else {
+            return Ok(PendingScript::None);
+        };
+        if !allowed {
+            let mut inner = self.shared.state.borrow_mut();
+            inner.pending_external.push_front(script_id);
+            let max = inner.config.settle_max_scripts;
+            inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max}"));
+            return Ok(PendingScript::Blocked);
+        }
+        self.run_external(script_id)?;
+        Ok(PendingScript::Ran)
+    }
+
+    /// 本 realm 到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局注册序号）。
+    fn earliest_timer(&self, deadline: u64) -> Option<(u64, u64)> {
+        self.shared
+            .state
+            .borrow()
+            .timers
+            .iter()
+            .filter(|(_, t)| t.fire_at_ms <= deadline)
+            .map(|(&id, t)| (t.fire_at_ms, id))
+            .min()
+    }
+
+    /// 触发一个定时器（时钟已推进到它的到期时刻）：一次性的移出队列，周期性的按当前时刻重排。
+    /// 已被取消的什么都不做。
+    fn fire_queued_timer(&mut self, id: u64) -> Result<(), String> {
+        let due = {
+            let mut inner = self.shared.state.borrow_mut();
+            let entry = inner.timers.get(&id).cloned();
+            if let Some(entry) = &entry {
+                inner.dequeue_timer(id, entry);
             }
-            self.run_external(script_id)?;
-            ran += 1;
+            entry
+        };
+        match due {
+            Some(entry) => self.run_task(id, entry.message),
+            None => Ok(()),
         }
     }
 
@@ -2175,86 +2262,66 @@ impl Worker {
     /// 一次结算：触发到期定时器，再进入静止阶段（动画播完、事件派发）；静止阶段里页面有变化就再来一轮，
     /// 最多 [`crate::anim::REST_MAX_ROUNDS`] 轮（与参考端 `settleScriptClock` 一致）。
     fn settle_timers(&mut self) -> Result<usize, String> {
-        let (start_ms, max_ms, max_steps) = {
+        let (deadline, limits) = {
             let inner = self.shared.state.borrow();
             (
-                inner.clock.now_ms(),
-                inner.config.settle_max_ms,
-                inner.config.settle_max_steps,
+                inner
+                    .clock
+                    .now_ms()
+                    .saturating_add(inner.config.settle_max_ms),
+                SettleLimits::of(&inner.config),
             )
         };
-        let deadline = start_ms.saturating_add(max_ms);
-        let mut fired = 0usize;
-        let mut scripts = 0usize;
+        let mut counts = SettleCounts::default();
         for _ in 0..crate::anim::REST_MAX_ROUNDS {
-            if self.fire_due_timers(deadline, max_steps, &mut fired, &mut scripts)? {
+            if fire_due_timers(self, deadline, limits, &mut counts)? {
                 // 外链脚本超过上限：本次结算到此为止（与参考端判失败一致，不再进入静止阶段）。
-                return Ok(fired);
+                return Ok(counts.fired);
             }
-            if !self.animations_rest(deadline, fired >= max_steps)? {
-                return Ok(fired);
+            if !self.animations_rest(deadline, counts.fired >= limits.max_steps)? {
+                return Ok(counts.fired);
             }
         }
         self.push_error(format!(
             "结算后页面在 {} 轮内仍未静止（动画结束事件等持续改动页面）",
             crate::anim::REST_MAX_ROUNDS
         ));
-        Ok(fired)
+        Ok(counts.fired)
+    }
+}
+
+/// 单个会话的结算：只有本 realm 一个框架，时钟是本会话的（可能与其它框架共用）。
+impl TaskHost for Worker {
+    fn frame_count(&self) -> usize {
+        1
     }
 
-    /// 按（到期时刻, id）顺序触发截止前到期的定时器，直到没有到期的或达到次数上限。
-    /// 外链脚本超过上限时返回 `true`（结算终止）。
-    fn fire_due_timers(
-        &mut self,
-        deadline: u64,
-        max_steps: usize,
-        fired: &mut usize,
-        scripts: &mut usize,
-    ) -> Result<bool, String> {
-        let max_scripts = self.shared.state.borrow().config.settle_max_scripts;
-        loop {
-            if self.shared.guard.expired() {
-                return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
-            }
-            // 动态插入的外链脚本按「异步脚本」语义在下一个任务执行，先于推进虚拟时钟。
-            // 与浏览器一致：脚本加载执行不是定时器回调，不计入 settle_max_steps，达到上限后也照常执行
-            // （浏览器不会因为定时器多而不执行已插入的脚本）。互相插入的脚本链由 settle_max_scripts
-            // 确定地截停：超出即记错误并结束本次结算。
-            let pending = self.shared.state.borrow_mut().pending_external.pop_front();
-            if let Some(script_id) = pending {
-                if *scripts >= max_scripts {
-                    let mut inner = self.shared.state.borrow_mut();
-                    inner.pending_external.push_front(script_id);
-                    inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max_scripts}"));
-                    return Ok(true);
-                }
-                self.run_external(script_id)?;
-                *scripts += 1;
-                continue;
-            }
-            if *fired >= max_steps {
-                break;
-            }
-            let next = {
-                let mut inner = self.shared.state.borrow_mut();
-                let earliest = inner
-                    .timers
-                    .iter()
-                    .filter(|(_, t)| t.fire_at_ms <= deadline)
-                    .min_by_key(|(&id, t)| (t.fire_at_ms, id))
-                    .map(|(&id, t)| (id, t.clone()));
-                let Some((id, entry)) = earliest else {
-                    break;
-                };
-                inner.clock.advance_to(entry.fire_at_ms);
-                inner.dequeue_timer(id, &entry);
-                (id, entry.message)
-            };
-
-            self.run_task(next.0, next.1)?;
-            *fired += 1;
+    fn check_live(&self) -> Result<(), String> {
+        if self.shared.guard.expired() {
+            return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
         }
-        Ok(false)
+        Ok(())
+    }
+
+    fn run_pending_external(
+        &mut self,
+        _index: usize,
+        allowed: bool,
+    ) -> Result<PendingScript, String> {
+        self.pending_external_step(allowed)
+    }
+
+    fn next_timer(&mut self, _index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String> {
+        Ok(self.earliest_timer(deadline))
+    }
+
+    fn fire_timer(&mut self, _index: usize, at: u64, id: u64) -> Result<(), String> {
+        self.shared.state.borrow().clock.advance_to(at);
+        self.fire_queued_timer(id)
+    }
+
+    fn after_task(&mut self, _index: usize) -> Result<(), String> {
+        Ok(())
     }
 }
 
