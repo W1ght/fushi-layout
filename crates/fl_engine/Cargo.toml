@@ -32,7 +32,7 @@ resvg = { version = "0.45", default-features = false }
 brotli-decompressor.workspace = true
 fl_tree = { path = "../fl_tree" }
 # 模糊核（SkBlurEngine / SkMaskBlurFilter 移植），vendored resvg 的 feGaussianBlur 也经补丁用它。
-fl_blur = { path = "../fl_blur" }
+fl_blur = { path = "../fl_blur", features = ["correctly-rounded"] }
 # 路径光栅化（Skia AAA 扫描器、裁剪栈、描边与虚线移植）；vendored tiny-skia 的抗锯齿填充也经补丁用它。
 fl_aaa = { path = "../fl_aaa" }
 # 超越函数用纯 Rust 实现，不走平台 libm（glibc / MSVC CRT / Apple libm 末位可能不同），保证跨平台逐字节一致。

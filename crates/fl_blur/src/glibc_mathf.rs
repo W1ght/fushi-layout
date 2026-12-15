@@ -391,6 +391,7 @@ pub fn cosf(y: f32) -> f32 {
 }
 
 /// glibc 2.43 `atan2f`（CORE-MATH，正确舍入）。
+#[cfg(feature = "correctly-rounded")]
 pub fn atan2f(y: f32, x: f32) -> f32 {
     pxfm::f_atan2f(y, x)
 }
@@ -496,11 +497,13 @@ pub fn log2f(x: f32) -> f32 {
 }
 
 /// glibc 2.43 `acosf`（CORE-MATH，正确舍入）。
+#[cfg(feature = "correctly-rounded")]
 pub fn acosf(x: f32) -> f32 {
     pxfm::f_acosf(x)
 }
 
 /// glibc 2.43 `cbrtf`（CORE-MATH，正确舍入）。
+#[cfg(feature = "correctly-rounded")]
 pub fn cbrtf(x: f32) -> f32 {
     pxfm::f_cbrtf(x)
 }
@@ -593,6 +596,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "correctly-rounded")]
     fn atan2f_quadrants() {
         assert_eq!(atan2f(0.0, 1.0), 0.0);
         assert_eq!(atan2f(1.0, 0.0), std::f32::consts::FRAC_PI_2);

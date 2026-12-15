@@ -13,8 +13,13 @@ publish = false
 # 参数推导里的 floor / ceil / round / sqrt / exp 用纯 Rust 的 libm（no_std 可用，全平台同一份实现）。
 libm = "0.2.16"
 # glibc 2.43 用 CORE-MATH 正确舍入实现的单精度函数（atan2f / acosf / cbrtf），与之逐位相同；
-# 仓库根 [patch.crates-io] 指向内置副本。
-pxfm = "0.1.30"
+# 仓库根 [patch.crates-io] 指向内置副本。pxfm 需要 std，所以放在可选 feature 后面，
+# 模糊核本身仍是 no_std（CI 在 thumbv7em-none-eabihf 上单独编一次）。
+pxfm = { version = "0.1.30", optional = true }
+
+[features]
+# glibc_mathf 的 atan2f / acosf / cbrtf（经 pxfm），需要 std。
+correctly-rounded = ["dep:pxfm"]
 
 [lints]
 workspace = true

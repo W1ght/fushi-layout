@@ -17,7 +17,7 @@ tiny-skia-path = "0.11"
 libm = "0.2.16"
 # Skia 直接调用 C 库的单精度 acosf / cosf / powf（SkGeometry 的三次方程求根）：用 fl_blur 里
 # 与参考端 glibc 2.43 逐位相同的纯 Rust 移植（全仓共用一份）。
-fl_blur = { path = "../fl_blur" }
+fl_blur = { path = "../fl_blur", features = ["correctly-rounded"] }
 
 # 与真实 Skia 逐像素对照的单元测试（只在 Windows 带 windows-skia 特性时编译）。
 [target.'cfg(windows)'.dependencies]
