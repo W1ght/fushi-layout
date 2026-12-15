@@ -350,6 +350,8 @@ pub struct FontRegistry {
     faces: BTreeMap<String, Vec<RegisteredFace>>,
     /// `@font-feature-values` 按小写字族名登记的命名值。
     feature_values: crate::font_features::FeatureValuesMap,
+    /// 字体匹配登记过的实例族（见 [`font_match::FontBindings`]）；登记新字体时清空。
+    bindings: font_match::FontBindings,
 }
 
 #[derive(Debug, Clone)]
@@ -404,6 +406,7 @@ impl FontRegistry {
             faces: BTreeMap::new(),
             // `@font-feature-values` 与字体族一样按文档作用域，子文档从空表开始。
             feature_values: Default::default(),
+            bindings: Default::default(),
         }
     }
 
@@ -428,6 +431,7 @@ impl FontRegistry {
         debug_assert!(!key.contains('\0'));
         let mut font = font.clone();
         font.family = key.to_owned();
+        self.bindings = font_match::FontBindings::default();
         self.faces
             .entry(normalize_family(key))
             .or_default()
@@ -516,6 +520,7 @@ impl FontRegistry {
         ranges: &[(u32, u32)],
         caps: FontCapabilities,
     ) {
+        self.bindings = font_match::FontBindings::default();
         let faces = self.faces.entry(normalize_family(family)).or_default();
         // 字形 ID 只在对应字体内有意义。多分片时为每个分片保留独立的帧内键，
         // 使整形、度量和显示列表回查到同一个文件。CSS 输入的 NUL 不是合法族名字符。

@@ -158,7 +158,6 @@ fn host_supplemental_stack_routes_symbols_like_blink_fallback_priority() {
 mod matching {
     use super::registry;
     use fl_engine::fonts::font_match::{FontQuery, FontSelectionRequest, FontSelectionValue};
-    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     fn query(weight: f64, slope: f64) -> FontQuery {
@@ -186,16 +185,16 @@ mod matching {
             @font-face {font-family: pair;src:url("ahem.woff2");font-weight:700}
             "#,
         );
-        let mut cache = BTreeMap::new();
-        let light = fonts
-            .bind_family("pair", &query(400., 0.), &mut cache)
-            .unwrap();
-        let heavy = fonts
-            .bind_family("pair", &query(600., 0.), &mut cache)
-            .unwrap();
-        // 同一请求复用同一实例族。
+        let light = fonts.bind_family("pair", &query(400., 0.)).unwrap();
+        let heavy = fonts.bind_family("pair", &query(600., 0.)).unwrap();
+        // 同一请求复用同一实例族；缓存挂在注册表上，跨调用（settle 的每一轮）键不变，
+        // 不重复登记实例。
         assert_eq!(
-            fonts.bind_family("PAIR", &query(400., 0.), &mut cache),
+            fonts.bind_family("pair", &query(600., 0.)),
+            Some(heavy.clone())
+        );
+        assert_eq!(
+            fonts.bind_family("PAIR", &query(400., 0.)),
             Some(light.clone())
         );
         let same = |key: &str, shard: &str| {
@@ -217,26 +216,15 @@ mod matching {
     #[test]
     fn regular_only_family_synthesizes_bold_and_italic() {
         let mut fonts = registry(r#"@font-face {font-family: solo;src:url("ahem.woff")}"#);
-        let mut cache = BTreeMap::new();
         // 普通请求与旧行为等价，沿用原族名。
-        assert_eq!(
-            fonts.bind_family("solo", &query(400., 0.), &mut cache),
-            None
-        );
-        let bold = fonts
-            .bind_family("solo", &query(700., 0.), &mut cache)
-            .unwrap();
+        assert_eq!(fonts.bind_family("solo", &query(400., 0.)), None);
+        let bold = fonts.bind_family("solo", &query(700., 0.)).unwrap();
         assert!(fonts.get(&bold).unwrap().synthetic_bold());
         assert!(!fonts.get(&bold).unwrap().synthetic_italic());
-        let italic = fonts
-            .bind_family("solo", &query(400., 14.), &mut cache)
-            .unwrap();
+        let italic = fonts.bind_family("solo", &query(400., 14.)).unwrap();
         assert!(fonts.get(&italic).unwrap().synthetic_italic());
         // 低于 600 的字重与低于 14 度的倾斜不合成。
-        assert_eq!(
-            fonts.bind_family("solo", &query(599., 13.), &mut cache),
-            None
-        );
+        assert_eq!(fonts.bind_family("solo", &query(599., 13.)), None);
     }
 
     #[test]
@@ -247,10 +235,7 @@ mod matching {
             @font-face {font-family: duo;src:url("ahem.woff2");font-weight:bold;font-style:italic}
             "#,
         );
-        let mut cache = BTreeMap::new();
-        let key = fonts
-            .bind_family("duo", &query(700., 14.), &mut cache)
-            .unwrap();
+        let key = fonts.bind_family("duo", &query(700., 14.)).unwrap();
         let font = fonts.get(&key).unwrap();
         assert!(!font.synthetic_bold() && !font.synthetic_italic());
     }

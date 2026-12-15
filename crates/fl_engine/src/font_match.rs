@@ -842,6 +842,19 @@ fn equivalent_to_legacy(font: &LoadedFont, instance: &FontInstance, legacy_weigh
     a.variation_coordinates() == b.variation_coordinates()
 }
 
+/// 字体匹配的结果缓存，挂在 [`FontRegistry`] 上，跨 `bind_styles` 调用保留。
+///
+/// 容器查询的 settle 循环每轮都重新绑定样式：缓存若随每次调用新建，同样的实例每轮再登记
+/// 一次，注册表逐轮膨胀，实例族键（含登记序号）也随轮次变化。
+#[derive(Debug, Default, Clone)]
+pub(super) struct FontBindings {
+    /// `(规范化族名, 匹配输入)` → 实例族键；`None` 表示与旧行为等价、沿用原族名。
+    /// 命中时连分组与实例求值都省掉。
+    by_query: BTreeMap<String, Option<String>>,
+    /// 实例内容签名 → 实例族键：不同输入得到同样的实例时只登记一次。
+    by_instance: BTreeMap<String, String>,
+}
+
 impl FontRegistry {
     /// 把某族的 `@font-face` 按能力分组（`FontFaceCache::CapabilitiesSet`），
     /// 返回每组的能力与组内面的下标（声明顺序）。
@@ -858,18 +871,28 @@ impl FontRegistry {
     }
 
     /// 为一个族名求出匹配后的实例族键；实例与旧行为等价时返回 `None`（沿用原族名）。
-    /// `cache` 按实例内容去重，同样的实例只登记一次。
-    pub fn bind_family(
-        &mut self,
-        family: &str,
-        query: &FontQuery,
-        cache: &mut BTreeMap<String, String>,
-    ) -> Option<String> {
+    /// 结果缓存在注册表上（[`FontBindings`]），同样的输入与同样的实例都只求、只登记一次。
+    pub fn bind_family(&mut self, family: &str, query: &FontQuery) -> Option<String> {
         let normalized = normalize_family(family);
         if normalized.contains('\u{1}') {
             return None;
         }
-        let faces = self.faces.get(&normalized)?;
+        let query_key = format!("{normalized}\u{1}{query:?}");
+        if let Some(hit) = self.bindings.by_query.get(&query_key) {
+            return hit.clone();
+        }
+        let bound = self.bind_family_uncached(family, &normalized, query);
+        self.bindings.by_query.insert(query_key, bound.clone());
+        bound
+    }
+
+    fn bind_family_uncached(
+        &mut self,
+        family: &str,
+        normalized: &str,
+        query: &FontQuery,
+    ) -> Option<String> {
+        let faces = self.faces.get(normalized)?;
         let groups = Self::capability_groups(faces);
         let caps: Vec<FontCapabilities> = groups.iter().map(|(c, _)| *c).collect();
         let chosen = select_group(query.request, &caps)?;
@@ -904,10 +927,10 @@ impl FontRegistry {
             return None;
         }
         let signature = format!("{normalized}\u{1}{chosen}\u{1}{instances:?}");
-        if let Some(key) = cache.get(&signature) {
+        if let Some(key) = self.bindings.by_instance.get(&signature) {
             return Some(key.clone());
         }
-        let base = family.trim().trim_matches('"').trim_matches('\'').trim();
+        let base = super::unquote_family(family);
         let key = format!("{base}\u{1}{}", self.faces.len());
         let several = instances.len() > 1;
         let registered: Vec<RegisteredFace> = instances
@@ -935,7 +958,7 @@ impl FontRegistry {
             })
             .collect();
         self.faces.insert(normalize_family(&key), registered);
-        cache.insert(signature, key.clone());
+        self.bindings.by_instance.insert(signature, key.clone());
         Some(key)
     }
 }
@@ -945,20 +968,15 @@ pub fn bind_styles(
     styles: &mut BTreeMap<crate::dom::NodeId, crate::style::ComputedStyle>,
     fonts: &mut FontRegistry,
 ) {
-    let mut cache = BTreeMap::new();
     for style in styles.values_mut() {
-        bind_style(style, fonts, &mut cache);
+        bind_style(style, fonts);
         for pseudo in style.pseudo_styles_mut() {
-            bind_style(pseudo, fonts, &mut cache);
+            bind_style(pseudo, fonts);
         }
     }
 }
 
-fn bind_style(
-    style: &mut crate::style::ComputedStyle,
-    fonts: &mut FontRegistry,
-    cache: &mut BTreeMap<String, String>,
-) {
+fn bind_style(style: &mut crate::style::ComputedStyle, fonts: &mut FontRegistry) {
     if style.font_match.bound {
         return;
     }
@@ -968,7 +986,7 @@ fn bind_style(
         .iter()
         .map(|family| {
             fonts
-                .bind_family(family, &query, cache)
+                .bind_family(family, &query)
                 .unwrap_or_else(|| family.clone())
         })
         .collect();
