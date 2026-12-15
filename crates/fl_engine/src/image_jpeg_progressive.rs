@@ -29,8 +29,6 @@ fn natural(k: usize) -> usize {
 
 /// libjpeg `coef_bits` 只为平滑保存前 10 个系数（`SAVED_COEFS`）。
 const SAVED_COEFS: usize = 10;
-/// Chromium `ProgressMonitor`：扫描数达到 100 时中止解码。
-const MAX_SCANS: usize = 100;
 
 /// 整幅图的渐进解码状态：每个分量的系数平面与进度表。
 pub(super) struct Progressive {
@@ -88,11 +86,8 @@ impl Progressive {
         restart: usize,
     ) -> Result<usize, String> {
         let ScanParams { ss, se, ah, al } = params;
-        // jdmarker.c get_sos：每个 SOS 计数一次。
+        // jdmarker.c get_sos：每个 SOS 计数一次（扫描数上限 MAX_SCANS 由调用方统一检查）。
         self.scans += 1;
-        if self.scans >= MAX_SCANS {
-            return Err("渐进式 JPEG 扫描数过多".into());
-        }
         // start_pass_phuff_decoder 的参数校验（JERR_BAD_PROGRESSION 为致命错误）。
         let is_dc = ss == 0;
         let mut bad = if is_dc {
@@ -108,6 +103,18 @@ impl Progressive {
         }
         if bad {
             return Err("渐进式 JPEG 扫描参数非法".into());
+        }
+        // jdphuff.c start_pass_phuff_decoder：DC 首扫建 DC 派生表，AC 扫描（首扫与细化）
+        // 建 AC 派生表，DC 细化不用表。
+        for &ci in order {
+            let (table, is_dc_table) = match (is_dc, ah == 0) {
+                (true, true) => (dc.get(comps[ci].td), true),
+                (true, false) => continue,
+                (false, _) => (ac.get(comps[ci].ta), false),
+            };
+            table
+                .ok_or("JPEG 引用了未定义的哈夫曼表")?
+                .validate(is_dc_table)?;
         }
         // latch_quant_tables：分量首次出现时锁定量化表。
         for &ci in order {
@@ -315,10 +322,8 @@ fn decode_block(
     match (ss == 0, ah == 0) {
         // decode_mcu_DC_first
         (true, true) => {
+            // DC 表已在扫描开始时校验，符号 ≤ 15。
             let t = u32::from(bits.decode(&dc[comp.td])?);
-            if t > 16 {
-                return Err("JPEG 直流码长非法".into());
-            }
             let diff = if t > 0 { extend(bits.bits(t), t) } else { 0 };
             let s = comp.pred.checked_add(diff).ok_or("JPEG 直流系数溢出")?;
             comp.pred = s;

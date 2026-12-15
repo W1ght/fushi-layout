@@ -340,12 +340,18 @@ pub(super) struct Huffman {
     max: [i32; 18],
     offset: [i32; 17],
     values: Vec<u8>,
+    /// DHT 原始码长计数（`htbl->bits[1..=16]`），供扫描开始时校验。
+    counts: [u8; 16],
+    /// 是否由 DHT 定义过（libjpeg 中 `*_huff_tbl_ptrs[n] != NULL`）。
+    defined: bool,
 }
 
 impl Huffman {
     fn new(counts: &[u8; 16], values: Vec<u8>) -> Self {
         let mut h = Self {
             values,
+            counts: *counts,
+            defined: true,
             ..Self::default()
         };
         let mut code = 0i32;
@@ -361,6 +367,34 @@ impl Huffman {
         }
         h.max[17] = i32::MAX;
         h
+    }
+
+    /// 扫描开始时对用到的表做的校验，对应 libjpeg-turbo jdhuff.c `jpeg_make_d_derived_tbl`：
+    /// 表必须已定义（`JERR_NO_HUFF_TABLE`）、符号总数不超过 256、码字不溢出码长
+    /// （不允许全 1 码，`JERR_BAD_HUFF_TABLE`），DC 表的符号只能是 0..=15（有损模式）。
+    /// 未被扫描引用的表不校验，与上游一致。
+    pub(super) fn validate(&self, is_dc: bool) -> Result<(), String> {
+        if !self.defined {
+            return Err("JPEG 引用了未定义的哈夫曼表".into());
+        }
+        let mut total = 0usize;
+        let mut code = 0u32;
+        for (l, &n) in self.counts.iter().enumerate() {
+            total += usize::from(n);
+            if total > 256 {
+                return Err("JPEG 哈夫曼表非法".into());
+            }
+            code += u32::from(n);
+            // Figure C.2：当前码长 si = l + 1 的码用完后仍须能放进 si 位。
+            if n > 0 && code >= 1 << (l + 1) {
+                return Err("JPEG 哈夫曼表非法".into());
+            }
+            code <<= 1;
+        }
+        if is_dc && self.values.iter().any(|&v| v > 15) {
+            return Err("JPEG 直流哈夫曼符号非法".into());
+        }
+        Ok(())
     }
 }
 
@@ -487,6 +521,17 @@ impl Bits<'_> {
     }
 }
 
+/// Chromium `ProgressMonitor` 的扫描数上限（jpeg_image_decoder.cc：`scan >= 100` 即中止）。
+const MAX_SCANS: usize = 100;
+
+/// 基线 DC 预测累加，对应 libjpeg-turbo jdhuff.c `decode_mcu_slow` / `decode_mcu_fast`：
+/// `s += last_dc_val[ci]` 以 int 回绕（上游注释说明这是已知无害的溢出），系数按
+/// `(JCOEF)s` 截成 16 位。渐进式的 `decode_mcu_DC_first` 则在溢出时报错，见 jpeg_progressive。
+fn accumulate_dc(pred: &mut i32, diff: i32) -> i32 {
+    *pred = pred.wrapping_add(diff);
+    i32::from(*pred as i16)
+}
+
 pub(super) fn extend(v: i32, n: u32) -> i32 {
     if n == 0 {
         0
@@ -509,6 +554,10 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
     let mut adobe_rgb = false;
     let mut progressive: Option<bool> = None;
     let mut prog: Option<super::jpeg_progressive::Progressive> = None;
+    // `cinfo->quant_tbl_ptrs[n] != NULL`：latch_quant_tables 要求扫描用到的量化表已定义。
+    let mut quant_defined = [false; 4];
+    // `cinfo->input_scan_number`：每个 SOS 加一。
+    let mut scans = 0usize;
     while i + 4 <= bytes.len() {
         if bytes[i] != 0xFF {
             return Err("JPEG 标记错位".into());
@@ -527,8 +576,14 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
             0xDB => {
                 let mut p = 0;
                 while p < seg.len() {
+                    // jdmarker.c get_dqt：高 4 位非 0 即 16 位精度；表号 ≥ NUM_QUANT_TBLS 为
+                    // JERR_DQT_INDEX。量化值 0 上游不拒绝（平滑判定 smoothing_ok 另行处理）。
                     let pq = seg[p] >> 4;
-                    let tq = usize::from(seg[p] & 3);
+                    let tq = usize::from(seg[p] & 15);
+                    if tq >= 4 {
+                        return Err("JPEG 量化表号非法".into());
+                    }
+                    quant_defined[tq] = true;
                     p += 1;
                     for k in 0..64 {
                         let v = if pq == 0 {
@@ -543,24 +598,35 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                 }
             }
             0xC4 => {
+                // jdmarker.c get_dht：0x10 位选 AC 表，其余位是表号（≥ NUM_HUFF_TBLS 为
+                // JERR_DHT_INDEX）；符号数超过 256 或超出段长为 JERR_BAD_HUFF_TABLE；
+                // 段内剩余字节不为 0 为 JERR_BAD_LENGTH。码字溢出与 DC 符号范围在扫描开始时
+                // 由 `Huffman::validate` 检查（jdhuff.c jpeg_make_d_derived_tbl）。
                 let mut p = 0;
-                while p + 17 <= seg.len() {
-                    let class = seg[p] >> 4;
-                    let th = usize::from(seg[p] & 3);
+                while seg.len() - p > 16 {
+                    let index = seg[p];
+                    let is_ac = index & 0x10 != 0;
+                    let th = usize::from(index & !0x10);
+                    if th >= 4 {
+                        return Err("JPEG 哈夫曼表号非法".into());
+                    }
                     let mut counts = [0u8; 16];
                     counts.copy_from_slice(&seg[p + 1..p + 17]);
                     let n: usize = counts.iter().map(|&c| usize::from(c)).sum();
-                    let values = seg
-                        .get(p + 17..p + 17 + n)
-                        .ok_or("JPEG 哈夫曼表截断")?
-                        .to_vec();
+                    if n > 256 || n > seg.len() - p - 17 {
+                        return Err("JPEG 哈夫曼表非法".into());
+                    }
+                    let values = seg[p + 17..p + 17 + n].to_vec();
                     let table = Huffman::new(&counts, values);
-                    if class == 0 {
-                        dc[th] = table;
-                    } else {
+                    if is_ac {
                         ac[th] = table;
+                    } else {
+                        dc[th] = table;
                     }
                     p += 17 + n;
+                }
+                if p != seg.len() {
+                    return Err("JPEG 哈夫曼段长度非法".into());
                 }
             }
             0xDD => {
@@ -592,7 +658,8 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                         id: c[0],
                         h,
                         v,
-                        tq: usize::from(c[2] & 3),
+                        // 表号原样保存，扫描开始时按 latch_quant_tables 校验。
+                        tq: usize::from(c[2]),
                         td: 0,
                         ta: 0,
                         bw: 0,
@@ -615,6 +682,12 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                 if comps.is_empty() {
                     return Err("JPEG 扫描先于帧头".into());
                 }
+                // Blink jpeg_image_decoder.cc `ProgressMonitor`：input_scan_number 达到 100
+                // 即中止，基线与渐进式一视同仁（每个 SOS 都会重解整幅扫描，须有总量上限）。
+                scans += 1;
+                if scans >= MAX_SCANS {
+                    return Err("JPEG 扫描数过多".into());
+                }
                 let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
                 let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
                 let mcux = width.div_ceil(8 * hmax);
@@ -623,6 +696,11 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                     if adobe_rgb && comps.len() == 3 {
                         return Err("不支持未做颜色变换的 Adobe JPEG".into());
                     }
+                    // jdsample.c jinit_upsampler：每个分量的输出组须是输入组的整数倍，
+                    // 否则 JERR_FRACT_SAMPLE_NOTIMPL。
+                    if comps.iter().any(|c| hmax % c.h != 0 || vmax % c.v != 0) {
+                        return Err("JPEG 采样比非整数".into());
+                    }
                     for c in &mut comps {
                         c.bw = mcux * c.h;
                         c.bh = mcuy * c.v;
@@ -630,16 +708,37 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                     }
                 }
                 let ns = usize::from(*seg.first().ok_or("JPEG 扫描头截断")?);
+                // jdmarker.c get_sos：length == n * 2 + 6 且 1 ≤ n ≤ MAX_COMPS_IN_SCAN。
+                if !(1..=4).contains(&ns) || seg.len() != 2 * ns + 4 {
+                    return Err("JPEG 扫描头长度非法".into());
+                }
                 let mut order = Vec::new();
                 for k in 0..ns {
-                    let s = seg.get(1 + 2 * k..3 + 2 * k).ok_or("JPEG 扫描头截断")?;
+                    let s = &seg[1 + 2 * k..3 + 2 * k];
                     let idx = comps
                         .iter()
                         .position(|c| c.id == s[0])
                         .ok_or("JPEG 扫描分量未知")?;
-                    comps[idx].td = usize::from(s[1] >> 4) & 3;
-                    comps[idx].ta = usize::from(s[1] & 15) & 3;
+                    // 表号原样保存（`(c >> 4) & 15`、`c & 15`），越界由 Huffman 校验报错。
+                    comps[idx].td = usize::from(s[1] >> 4);
+                    comps[idx].ta = usize::from(s[1] & 15);
                     order.push(idx);
+                }
+                // jdinput.c per_scan_setup：交错扫描每 MCU 的块数不超过 D_MAX_BLOCKS_IN_MCU。
+                if ns > 1
+                    && order
+                        .iter()
+                        .map(|&k| comps[k].h * comps[k].v)
+                        .sum::<usize>()
+                        > 10
+                {
+                    return Err("JPEG 每 MCU 块数过多".into());
+                }
+                // jdinput.c latch_quant_tables：表号越界或未定义为 JERR_NO_QUANT_TABLE。
+                for &k in &order {
+                    if !quant_defined.get(comps[k].tq).copied().unwrap_or(false) {
+                        return Err("JPEG 引用了未定义的量化表".into());
+                    }
                 }
                 let start = i + 2 + len;
                 let data = &bytes[start..];
@@ -666,6 +765,15 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
                         restart,
                     )?
                 } else {
+                    // jdhuff.c start_pass_huff_decoder：本扫描各分量的 DC、AC 表都要建派生表。
+                    for &k in &order {
+                        dc.get(comps[k].td)
+                            .ok_or("JPEG 引用了未定义的哈夫曼表")?
+                            .validate(true)?;
+                        ac.get(comps[k].ta)
+                            .ok_or("JPEG 引用了未定义的哈夫曼表")?
+                            .validate(false)?;
+                    }
                     scan(
                         data,
                         &mut comps,
@@ -738,14 +846,10 @@ fn scan(
     let decode_block =
         |bits: &mut Bits<'_>, c: &mut Component, bx: usize, by: usize| -> Result<(), String> {
             let mut block = [0i32; 64];
-            let t = bits.decode(&dc[c.td])?;
-            let n = u32::from(t);
-            if n > 16 {
-                return Err("JPEG 直流码长非法".into());
-            }
+            // DC 表已在扫描开始时校验，符号 ≤ 15。
+            let n = u32::from(bits.decode(&dc[c.td])?);
             let diff = extend(bits.bits(n), n);
-            c.pred += diff;
-            block[0] = c.pred;
+            block[0] = accumulate_dc(&mut c.pred, diff);
             let mut k = 1;
             while k < 64 {
                 let rs = bits.decode(&ac[c.ta])?;
@@ -1086,5 +1190,198 @@ mod tests {
         assert_eq!(ycc_to_rgb(128, 128, 128), [128, 128, 128]);
         assert_eq!(range_limit(-300), 0);
         assert_eq!(range_limit(300), 255);
+    }
+
+    // ---- 构造最小 JPEG：8×8、全 1 量化表、DC / AC 表各只有一个 1 位码（符号 0），
+    // 熵编码数据一个 0 字节 = DC 差 0 + EOB，解出全 128 灰。
+
+    fn seg(marker: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![0xFF, marker];
+        v.extend(u16::try_from(body.len() + 2).unwrap().to_be_bytes());
+        v.extend(body);
+        v
+    }
+
+    fn dqt(index: u8) -> Vec<u8> {
+        let mut body = vec![index];
+        body.extend([1u8; 64]);
+        seg(0xDB, &body)
+    }
+
+    fn dht(index: u8, counts: [u8; 16], values: &[u8]) -> Vec<u8> {
+        let mut body = vec![index];
+        body.extend(counts);
+        body.extend(values);
+        seg(0xC4, &body)
+    }
+
+    fn one_code() -> [u8; 16] {
+        let mut c = [0u8; 16];
+        c[0] = 1;
+        c
+    }
+
+    fn sof(comps: &[[u8; 3]]) -> Vec<u8> {
+        let mut body = vec![8, 0, 8, 0, 8, u8::try_from(comps.len()).unwrap()];
+        for c in comps {
+            body.extend(c);
+        }
+        seg(0xC0, &body)
+    }
+
+    fn sos(comps: &[[u8; 2]]) -> Vec<u8> {
+        let mut body = vec![u8::try_from(comps.len()).unwrap()];
+        for c in comps {
+            body.extend(c);
+        }
+        body.extend([0, 63, 0]);
+        let mut v = seg(0xDA, &body);
+        v.push(0);
+        v
+    }
+
+    fn jpeg(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = vec![0xFF, 0xD8];
+        for p in parts {
+            v.extend(p);
+        }
+        v.extend([0xFF, 0xD9]);
+        v
+    }
+
+    fn gray(dc_table: Vec<u8>) -> Vec<u8> {
+        jpeg(&[
+            dqt(0),
+            sof(&[[1, 0x11, 0]]),
+            dc_table,
+            dht(0x10, one_code(), &[0]),
+            sos(&[[1, 0x00]]),
+        ])
+    }
+
+    fn err(bytes: &[u8]) -> Option<String> {
+        decode(Kind::Jpeg, bytes).err()
+    }
+
+    #[test]
+    fn minimal_baseline_jpeg_decodes() {
+        let image = decode(Kind::Jpeg, &gray(dht(0x00, one_code(), &[0]))).unwrap();
+        assert!(image.data().chunks(4).all(|p| p == [128, 128, 128, 255]));
+    }
+
+    #[test]
+    fn baseline_dc_prediction_wraps_like_libjpeg() {
+        // jdhuff.c：last_dc_val 以 int 回绕，输出系数截成 JCOEF（16 位）。
+        let mut pred = i32::MAX;
+        assert_eq!(accumulate_dc(&mut pred, 1), 0);
+        assert_eq!(pred, i32::MIN);
+        let mut pred = 32767;
+        assert_eq!(accumulate_dc(&mut pred, 1), -32768);
+        assert_eq!(pred, 32768);
+    }
+
+    #[test]
+    fn dc_huffman_symbol_above_15_is_rejected() {
+        assert_eq!(
+            err(&gray(dht(0x00, one_code(), &[16]))).as_deref(),
+            Some("JPEG 直流哈夫曼符号非法")
+        );
+        // 上游只在扫描引用时校验：未被引用的 DC 表 1 里有非法符号不影响解码。
+        let mut bytes = gray(dht(0x00, one_code(), &[0]));
+        let extra = dht(0x01, one_code(), &[16]);
+        bytes.splice(2..2, extra);
+        assert!(decode(Kind::Jpeg, &bytes).is_ok());
+    }
+
+    #[test]
+    fn malformed_huffman_tables_are_rejected() {
+        // 3 个 1 位码：码字溢出（jpeg_make_d_derived_tbl JERR_BAD_HUFF_TABLE）。
+        let mut over = [0u8; 16];
+        over[0] = 3;
+        assert_eq!(
+            err(&gray(dht(0x00, over, &[0, 1, 2]))).as_deref(),
+            Some("JPEG 哈夫曼表非法")
+        );
+        // 符号总数 257 > 256（get_dht）。
+        let mut many = [0u8; 16];
+        many[14] = 2;
+        many[15] = 255;
+        assert_eq!(
+            err(&gray(dht(0x00, many, &[0; 257]))).as_deref(),
+            Some("JPEG 哈夫曼表非法")
+        );
+        // 表号 4（index 0x04）超出 NUM_HUFF_TBLS。
+        assert_eq!(
+            err(&gray(dht(0x04, one_code(), &[0]))).as_deref(),
+            Some("JPEG 哈夫曼表号非法")
+        );
+        // 段尾多出不足一张表的字节（JERR_BAD_LENGTH）。
+        let mut body = vec![0x00];
+        body.extend(one_code());
+        body.extend([0, 0xAA]);
+        assert_eq!(
+            err(&gray(seg(0xC4, &body))).as_deref(),
+            Some("JPEG 哈夫曼段长度非法")
+        );
+    }
+
+    #[test]
+    fn quant_table_index_must_be_defined_and_in_range() {
+        // DQT 表号 5 不再被掩成 1。
+        let mut bytes = gray(dht(0x00, one_code(), &[0]));
+        bytes.splice(2..2, dqt(0x05));
+        assert_eq!(err(&bytes).as_deref(), Some("JPEG 量化表号非法"));
+        // 分量引用未定义的量化表 1。
+        let bytes = jpeg(&[
+            dqt(0),
+            sof(&[[1, 0x11, 1]]),
+            dht(0x00, one_code(), &[0]),
+            dht(0x10, one_code(), &[0]),
+            sos(&[[1, 0x00]]),
+        ]);
+        assert_eq!(err(&bytes).as_deref(), Some("JPEG 引用了未定义的量化表"));
+    }
+
+    #[test]
+    fn baseline_scan_count_is_capped() {
+        // Blink ProgressMonitor：第 100 个 SOS 中止；99 个照常解码。
+        let with_scans = |n: usize| {
+            let mut parts = vec![
+                dqt(0),
+                sof(&[[1, 0x11, 0]]),
+                dht(0x00, one_code(), &[0]),
+                dht(0x10, one_code(), &[0]),
+            ];
+            parts.extend(std::iter::repeat_n(sos(&[[1, 0x00]]), n));
+            jpeg(&parts)
+        };
+        assert!(decode(Kind::Jpeg, &with_scans(99)).is_ok());
+        assert_eq!(err(&with_scans(100)).as_deref(), Some("JPEG 扫描数过多"));
+    }
+
+    #[test]
+    fn sampling_factors_and_mcu_size_are_checked() {
+        let tables = || {
+            vec![
+                dqt(0),
+                dht(0x00, one_code(), &[0]),
+                dht(0x10, one_code(), &[0]),
+            ]
+        };
+        // 3:2:1 横向采样：2 不整除 3（jdsample.c JERR_FRACT_SAMPLE_NOTIMPL）。
+        let mut parts = tables();
+        parts.push(sof(&[[1, 0x31, 0], [2, 0x21, 0], [3, 0x11, 0]]));
+        parts.push(sos(&[[1, 0], [2, 0], [3, 0]]));
+        assert_eq!(err(&jpeg(&parts)).as_deref(), Some("JPEG 采样比非整数"));
+        // 三个 2×2 分量交错：每 MCU 12 块 > D_MAX_BLOCKS_IN_MCU。
+        let mut parts = tables();
+        parts.push(sof(&[[1, 0x22, 0], [2, 0x22, 0], [3, 0x22, 0]]));
+        parts.push(sos(&[[1, 0], [2, 0], [3, 0]]));
+        assert_eq!(err(&jpeg(&parts)).as_deref(), Some("JPEG 每 MCU 块数过多"));
+        // 扫描头分量数为 0（get_sos JERR_BAD_LENGTH）。
+        let mut parts = tables();
+        parts.push(sof(&[[1, 0x11, 0]]));
+        parts.push(seg(0xDA, &[0, 0, 63, 0]));
+        assert_eq!(err(&jpeg(&parts)).as_deref(), Some("JPEG 扫描头长度非法"));
     }
 }
