@@ -302,11 +302,6 @@ pub enum EmojiPresentation {
 }
 
 impl EmojiPresentation {
-    /// 取簇内第一个 VS15 / VS16 决定呈现方式；没有变体选择符时返回 `None`。
-    pub fn of_cluster(cluster: &str) -> Option<Self> {
-        cluster.chars().find_map(Self::of_selector)
-    }
-
     /// U+FE0E / U+FE0F 对应的呈现方式，其他字符返回 `None`。
     fn of_selector(c: char) -> Option<Self> {
         match c {
@@ -855,20 +850,6 @@ impl LoadedFont {
         shapes.bytes += bytes;
     }
 
-    /// 字符 `ch` 的 cmap 字形是否为彩色字形：`COLR` 图层或绘制图、`SVG ` 文档、
-    /// 或 `sbix` / `CBDT` 等位图。同一彩色字体里的空格等普通轮廓字形不算彩色。
-    pub fn has_color_glyph(&self, ch: char) -> bool {
-        let Ok(face) = ttf_parser::Face::parse(&self.data, self.face_index) else {
-            return false;
-        };
-        let Some(glyph) = face.glyph_index(ch) else {
-            return false;
-        };
-        face.is_color_glyph(glyph)
-            || face.glyph_svg_image(glyph).is_some()
-            || face.glyph_raster_image(glyph, u16::MAX).is_some()
-    }
-
     /// 字体是否带 Skia 支持的彩色表，对齐 Blink
     /// `ColorTableLookup::TypefaceHasAnySupportedColorTable`：含 `sbix`，或成对含
     /// `COLR`+`CPAL`、`CBDT`+`CBLC`。只看整字体的表，不看单个字形，也不把 `SVG ` 算作彩色。
@@ -1278,23 +1259,6 @@ mod tests {
     }
 
     #[test]
-    fn emoji_presentation_reads_the_first_variation_selector() {
-        assert_eq!(EmojiPresentation::of_cluster("\u{263A}"), None);
-        assert_eq!(
-            EmojiPresentation::of_cluster("\u{263A}\u{FE0E}"),
-            Some(EmojiPresentation::Text)
-        );
-        assert_eq!(
-            EmojiPresentation::of_cluster("\u{2764}\u{FE0F}\u{200D}\u{1F525}"),
-            Some(EmojiPresentation::Emoji)
-        );
-        assert_eq!(
-            EmojiPresentation::of_cluster("#\u{FE0F}\u{20E3}"),
-            Some(EmojiPresentation::Emoji)
-        );
-    }
-
-    #[test]
     fn emoji_variation_sequences_need_an_emoji_base() {
         use EmojiPresentation::{Emoji, Text};
         assert!(EmojiPresentation::sequences_of_cluster("\u{263A}").is_empty());
@@ -1330,9 +1294,6 @@ mod tests {
         fonts.load_file("mono", &dir.join("NotoEmoji.ttf")).unwrap();
         let color = fonts.get("color").unwrap();
         let mono = fonts.get("mono").unwrap();
-        // 彩色字体里的空格是普通字形，不算彩色。
-        assert!(color.has_color_glyph('\u{263A}') && !color.has_color_glyph(' '));
-        assert!(!mono.has_color_glyph('\u{263A}'));
         // Blink 只看整字体有无彩色表：COLRv1 字体按彩色字体处理，单色字体没有彩色表。
         assert!(color.has_color_table() && !mono.has_color_table());
         // cmap format 14 只收录 VS16；VS15 序列靠「有基字且整字体无彩色表」匹配。
