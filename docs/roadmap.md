@@ -17,10 +17,10 @@
 
 | 内容 | Fushi 侧入口（相对 `fushi/lib/`） | 现在的实现 |
 |---|---|---|
-| 查词弹窗、全局查词 | `src/pages/implementations/dictionary_popup_webview.dart`、`src/lookup/global_lookup_*` | `assets/popup/*.js` 是一个 JS 应用，约 46 个桥接 handler |
-| 歌词 / 有声书 | `reader_fushi/lyrics.part.dart`、`src/media/audiobook/lyrics_mode_html.dart` | Dart 拼 HTML |
-| EPUB / 小说阅读器 | `reader_fushi/webview.part.dart`、`src/reader/*` | `assets/reader_engine/*.js` + CSS 多栏分页，宿主约 100 处注入脚本 |
-| Anki / SRS 卡面 | `src/pages/implementations/srs/srs_card_face.dart` | 用户的 Anki 模板 HTML + JS，约 16 个 handler |
+| 查词弹窗、全局查词 | `src/pages/implementations/dictionary_popup_webview.dart`、`src/lookup/global_lookup_*` | `assets/popup/*.js` 是一个 JS 应用，应用内直接注册 42 个，另有通用菜单桥。全局查词有 42 个消息与异步接口，两端合计去重 58 个名称 |
+| 歌词 / 有声书 | `src/pages/implementations/reader_fushi/lyrics.part.dart`、`src/media/audiobook/lyrics_mode_html.dart` | Dart 拼 HTML |
+| EPUB / 小说阅读器 | `src/pages/implementations/reader_fushi/webview.part.dart`、`src/reader/*` | `assets/reader_engine/*.js` + CSS 多栏分页，正文使用 32 种逻辑事件，脚本求值匹配 92 行（含歌词） |
+| Anki / SRS 卡面 | `src/pages/implementations/srs/srs_card_face.dart` | 用户的 Anki 模板 HTML + JS，16 个桥接注册点 |
 | 漫画阅读器的叠加层 | `src/media/manga/reader/manga_fushi_page.dart` | Dart 拼 HTML，图片 + OCR 气泡 |
 | 小工具页 | 词典样式预览、Anki 字段预览、Anki 视频模板、有声书剪辑渲染 | Dart 拼 HTML |
 
@@ -189,11 +189,11 @@ T0 先拆模块。T1 先独立评估，T2、T4、T5 不等库迁移。T3 跟随�
 
 ### C 泳道：内容类型切换
 
-C0-1 至 C0-4 为并行盘点，C0-5、C0-6 为工具与回归实现。C1 至 C8 的依赖列给出专项前置条件，生产切换还须满足第 4 节的共同条件。Fushi 侧改动在 Fushi 仓库提交。
+Fushi `9cf9cf28` 的静态盘点已完成，详见[弹窗](host-inventory/popup.md)、[阅读器](host-inventory/reader.md)、[卡面](host-inventory/srs.md)、[漫画、歌词与小工具](host-inventory/manga-lyrics.md)。C0-1 至 C0-4 为并行盘点，C0-5、C0-6 为工具与回归实现。C1 至 C8 的依赖列给出专项前置条件，生产切换还须满足第 4 节的共同条件。Fushi 侧改动在 Fushi 仓库提交。
 
 | 编号 | 做什么 | 依赖 | 完成判据 | 代理 |
 |---|---|---|---|---|
-| C0-1 | 盘点弹窗：`assets/popup/*.js` 的功能与 46 个 handler，列成「功能 → 需要的 `fl_host` 接口 / 纯 Dart 逻辑」对照表 | 可先做 | 表入库 `docs/host-inventory/popup.md` | scout |
+| C0-1 | 盘点弹窗：`assets/popup/*.js` 的功能与 58 个去重桥接名称，列成「功能 → 需要的 `fl_host` 接口 / 纯 Dart 逻辑」对照表 | 可先做 | 表入库 `docs/host-inventory/popup.md` | scout |
 | C0-2 | 盘点阅读器：`assets/reader_engine/*.js`、`src/reader/reader_js_event.dart`、`reader_*_scripts.dart`，同样列表。重点：分页、无缝换章、选区、长按拖选、ruby 吸附、逐词步进、定位恢复 | 可先做 | `docs/host-inventory/reader.md` | scout |
 | C0-3 | 盘点 SRS 卡面：16 个 handler、卡面外壳、媒体与输入答案 | 可先做 | `docs/host-inventory/srs.md` | scout |
 | C0-4 | 盘点漫画叠加层、歌词页与全部小工具入口 | 可先做 | `docs/host-inventory/manga-lyrics.md` | scout |
@@ -300,7 +300,7 @@ H0、H6 可先做原型。原型结果不能替代真库、真机或真实语料
 | 风险 | 影响 | 应对 |
 |---|---|---|
 | Flutter 没有按字形编号绘制的公开接口 | 「显示列表交给 Impeller 画」的原设想可能走不通 | H0 最先做，三种方案实测后定 |
-| 第一方交互逻辑的重写量大（弹窗 46 个 handler、阅读器约 100 处脚本） | C1、C3 的工期主要在 Fushi 侧，不在引擎 | C0 先盘点，拆成「需要引擎接口」和「纯 Dart」两类，后者不等引擎 |
+| 第一方交互逻辑的重写量大（弹窗 58 个去重桥接名称、阅读器正文 32 种逻辑事件） | C1、C3 的工期主要在 Fushi 侧，不在引擎 | C0 先盘点，拆成「需要引擎接口」和「纯 Dart」两类，后者不等引擎 |
 | Anki 模板依赖 MathJax、canvas 等重型能力 | C5 范围膨胀 | S1 先量化，S5 单独评估，必要时把这部分模板排在最后一批 |
 | 设备字体回退与锁定字体的结果不同 | 对照全绿但真机上难看 | H8 单列，C0-5 的并排对比在真机上走查 |
 | 阅读位置存档与新分页不兼容 | 用户升级后丢进度 | C3b 的完成判据包含旧存档恢复 |
