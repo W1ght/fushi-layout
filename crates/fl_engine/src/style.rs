@@ -2166,6 +2166,15 @@ impl StyleEngine {
                 other => other,
             };
         }
+        let parent_blockifies =
+            (matches!(parent_style.display, Display::Flex | Display::InlineFlex)
+                && !parent_style.overflow_ext.legacy_flex)
+                || parent_style.grid.active;
+        style.table.blockified = !matches!(style.table.role, TableRole::Other | TableRole::Table)
+            && (style.float != FloatSide::None
+                || style.position.out_of_flow()
+                || is_root
+                || parent_blockifies);
         if let LengthOrAuto::Px(ref mut v) = style.width {
             *v = quantize(*v);
         }
@@ -3521,10 +3530,11 @@ impl ComputedStyle {
     /// 立体线型（inset / outset / groove / ridge）一条边的基色，明暗之前。Blink
     /// `ComputedStyleUtils::BorderSideColor`：颜色含 currentColor 时，表格类盒（`display:
     /// table` / `inline-table` 与各内部表格盒、标题）按 color 属性求值；其余盒以
-    /// rgb(238, 238, 238) 代替 currentColor。非 currentColor 的颜色两者相同。
+    /// rgb(238, 238, 238) 代替 currentColor。非 currentColor 的颜色两者相同。被块化的内部表格盒
+    /// （`TableStyle::blockified`）不再算表格类盒。
     fn bevel_base(&self, side: usize) -> [u8; 4] {
         let paint = self.border_paint[side];
-        if self.table.role == TableRole::Other {
+        if self.table.role == TableRole::Other || self.table.blockified {
             paint.resolve(BEVEL_CURRENT_COLOR)
         } else {
             self.used(paint)
@@ -5255,6 +5265,39 @@ mod tests {
             styles[&by_id("g")].border_colors(),
             [dark, light, light, dark]
         );
+    }
+
+    /// 浮动、绝对定位、弹性 / 网格项目与根元素的内部表格盒被块化后不再是表格类盒，立体边框的
+    /// currentColor 回到 rgb(238, 238, 238)；表格与行内表格块化后仍按 color（CfT 158 实测）。
+    #[test]
+    fn blockified_internal_table_boxes_use_default_bevel_base() {
+        let dom = DomTree::parse(
+            r#"<!doctype html><body style="color:#b03a2e"><div id="cell" style="display:table-cell;border:2px inset"></div><div id="table" style="display:table;float:left;border:2px inset"></div><div id="itable" style="display:inline-table;position:absolute;border:2px inset"></div><div id="fcell" style="display:table-cell;float:left;border:2px inset"></div><div id="arow" style="display:table-row;position:absolute;border:2px inset"></div><div style="display:flex"><div id="flex" style="display:table-cell;border:2px inset"></div></div><div style="display:grid"><div id="grid" style="display:table-caption;border:2px inset"></div></div><div style="display:-webkit-box"><div id="wbox" style="display:table-cell;border:2px inset"></div></div></body>"#,
+        );
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 360.0, 640.0);
+        let by_id = |id: &str| {
+            dom.nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap()
+                .id
+        };
+        let inset = |base: [u8; 4]| {
+            let (dark, light) = (button::shade(base, true), button::shade(base, false));
+            [dark, light, light, dark]
+        };
+        let current = inset([0xb0, 0x3a, 0x2e, 255]);
+        let default = inset(BEVEL_CURRENT_COLOR);
+        for id in ["cell", "table", "itable", "wbox"] {
+            assert_eq!(styles[&by_id(id)].border_colors(), current, "{id}");
+        }
+        for id in ["fcell", "arow", "flex", "grid"] {
+            assert_eq!(styles[&by_id(id)].border_colors(), default, "{id}");
+        }
+        // 块化不改变表格布局所用的角色。
+        assert_eq!(styles[&by_id("fcell")].table.role, TableRole::Cell);
     }
 
     #[test]

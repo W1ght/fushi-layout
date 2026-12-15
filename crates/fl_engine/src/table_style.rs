@@ -108,6 +108,11 @@ pub struct TableStyle {
     pub align: CellAlign,
     /// 各物理边（上、右、下、左）的 `border-style`，供合并边框解决冲突（不继承）。
     pub border_kind: [BorderKind; 4],
+    /// 内部表格盒（行组、行、列、单元格、标题等）被块化：浮动、绝对 / 固定定位、弹性或网格
+    /// 项目、根元素（Blink `StyleAdjuster` 把它们的 display 换成 block，表格与行内表格块化后
+    /// 仍是表格）。表格布局仍按 `role` 处理，此标记只决定是否还算表格类盒（立体边框的
+    /// currentColor 基色，见 `ComputedStyle::bevel_base`）。不继承。
+    pub(crate) blockified: bool,
 }
 
 impl TableStyle {
@@ -118,6 +123,7 @@ impl TableStyle {
             inline: false,
             align: CellAlign::Baseline,
             border_kind: [BorderKind::None; 4],
+            blockified: false,
             ..self
         }
     }

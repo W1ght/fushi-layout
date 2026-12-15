@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>立体边框的 currentColor 基色：表格类盒取 color，被块化的内部表格盒回到 rgb(238, 238, 238)</title>
+<style>
+body { margin: 8px; color: #b03a2e; }
+.row { position: relative; height: 44px; }
+.b { border: 8px inset; width: 48px; height: 16px; margin: 0; }
+.o { border-style: outset; }
+.g { border-style: groove; }
+</style>
+</head>
+<body>
+<!-- 表格类盒：基色随 color -->
+<div class="row"><div class="b" style="display: table-cell"></div></div>
+<div class="row"><div class="b o" style="display: table; float: left"></div></div>
+<div class="row"><div class="b g" style="display: inline-table; position: absolute; top: 0; left: 0"></div></div>
+<!-- 浮动、绝对 / 固定定位、弹性与网格项目里的内部表格盒被块化：基色为 238 -->
+<div class="row"><div class="b" style="display: table-cell; float: left"></div></div>
+<div class="row"><div class="b o" style="display: table-row; position: absolute; top: 0; left: 0"></div></div>
+<div class="row" style="display: flex"><div class="b g" style="display: table-cell"></div></div>
+<div class="row" style="display: grid"><div class="b" style="display: table-caption; color: #1f6f8b"></div></div>
+<div class="row"><div class="b o" style="display: table-cell; color: #1f6f8b"></div></div>
+</body>
+</html>
