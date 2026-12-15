@@ -50,8 +50,8 @@ pub(crate) enum Platform {
     /// fontconfig 默认 hintslight；`SK_GAMMA_EXPONENT=1.2`、`SK_GAMMA_CONTRAST=0.2`。
     Linux,
     /// SkFont 默认 `kNormal` hinting；`SK_GAMMA_SRGB`、`SK_GAMMA_CONTRAST=1.0`。
-    /// 只有 windows-skia 绘制端构造。
-    #[allow(dead_code)]
+    /// 只有 windows-skia 绘制端构造，所以只在该 feature 下编译。
+    #[cfg(feature = "windows-skia")]
     Windows,
 }
 
@@ -59,6 +59,7 @@ pub(crate) enum Platform {
 #[derive(Clone, Copy)]
 enum Luminance {
     Power(f32),
+    #[cfg(feature = "windows-skia")]
     Srgb,
 }
 
@@ -66,6 +67,7 @@ impl Luminance {
     fn to_luma(self, v: f32) -> f32 {
         match self {
             Luminance::Power(g) => libm::powf(v, g),
+            #[cfg(feature = "windows-skia")]
             Luminance::Srgb => {
                 if v <= 0.04045 {
                     v / 12.92
@@ -79,6 +81,7 @@ impl Luminance {
     fn luma_inverse(self, v: f32) -> f32 {
         match self {
             Luminance::Power(g) => libm::powf(v, 1. / g),
+            #[cfg(feature = "windows-skia")]
             Luminance::Srgb => {
                 if v <= 0.0031308 {
                     v * 12.92
@@ -93,6 +96,7 @@ impl Luminance {
 /// `SkTMaskGamma<3,3,3>`：8 张按亮度分档的校正表（`SkTMaskGamma_build_correcting_lut`）。
 fn mask_gamma(platform: Platform) -> &'static [[u8; 256]; 8] {
     static LINUX: OnceLock<[[u8; 256]; 8]> = OnceLock::new();
+    #[cfg(feature = "windows-skia")]
     static WINDOWS: OnceLock<[[u8; 256]; 8]> = OnceLock::new();
     // SkScalerContextRec 以内部定点保存：gamma 取 floor(g × 64) / 64（0 仍是 0，即 sRGB），
     // 对比度取 round(c × 255) / 255。
@@ -102,6 +106,7 @@ fn mask_gamma(platform: Platform) -> &'static [[u8; 256]; 8] {
             let gamma = ((1.2_f32 * 64.) as u8) as f32 / 64.;
             build_mask_gamma(Luminance::Power(gamma), contrast_of(0.2))
         }),
+        #[cfg(feature = "windows-skia")]
         Platform::Windows => {
             WINDOWS.get_or_init(|| build_mask_gamma(Luminance::Srgb, contrast_of(1.0)))
         }
@@ -339,6 +344,7 @@ impl<'a> FaceState<'a> {
                         },
                         SmoothMode::Light,
                     ),
+                    #[cfg(feature = "windows-skia")]
                     Platform::Windows => (Engine::AutoFallback, SmoothMode::Normal),
                 };
                 let options = HintingOptions {
@@ -384,6 +390,19 @@ const LCD_FIR: [[u32; 12]; 3] = [
     ],
 ];
 
+/// Skia `SkStrikeSpec::ShouldDrawAsPath`：字形矩阵（字号 × 剩余线性部分）任一列的长度超过
+/// `memoryLimit`（256 设备像素，即 [`crate::transform_raster::GLYPH_PATH_THRESHOLD`]）时不进
+/// 字形缓存，改由 `SkFont::setupForAsPaths`（关 hinting、关 LCD）取路径绘制。
+/// `remaining` 按 `x' = m0·x + m2·y`、`y' = m1·x + m3·y` 作用，两列分别是 (m0, m1) 与 (m2, m3)。
+fn draws_as_path(ppem: f32, [m0, m1, m2, m3]: [f32; 4]) -> bool {
+    let limit = crate::transform_raster::GLYPH_PATH_THRESHOLD;
+    let column = |p: f32, q: f32| {
+        let (p, q) = (f64::from(p * ppem), f64::from(q * ppem));
+        p * p + q * q
+    };
+    column(m0, m1) > limit * limit || column(m2, m3) > limit * limit
+}
+
 /// 字形路径（设备像素，y 轴向下，相对整数原点）及其 `roundOut` 后的整数包围盒。
 struct DevicePath {
     path: tiny_skia::Path,
@@ -404,23 +423,31 @@ fn device_path(path: tiny_skia::Path) -> Option<DevicePath> {
     Some(DevicePath { path, bounds })
 }
 
+/// Skia `SkGlyph::kMaxGlyphWidth`。
+const MAX_GLYPH_WIDTH: i64 = 1 << 13;
+
 /// Skia 以抗锯齿填充路径得到的 A8 覆盖率（`skcpu::Draw::drawPath` + `SkA8Blitter`）。
 /// `scale_x` 为 LCD 时的横向采样倍数。返回行优先的覆盖率与宽度。
 fn coverage(path: &DevicePath, scale_x: i32) -> (Vec<u8>, usize) {
-    let [l, t, r, b] = path.bounds;
-    let width = ((r - l) * scale_x) as u32;
-    let height = (b - t) as u32;
+    let [l, t, r, b] = path.bounds.map(i64::from);
+    let scale = i64::from(scale_x);
+    // `SkGlyph::imageTooLarge`：蒙版宽（LCD16 左右各外扩 1 像素）达到 `kMaxGlyphWidth`（1 << 13）
+    // 的字形 `imageSize()` 为 0，不画。宽高与横向采样倍数在 i64 里求，不会溢出。
+    let mask_width = r - l + if scale_x > 1 { 2 } else { 0 };
+    if mask_width >= MAX_GLYPH_WIDTH {
+        return (Vec::new(), 0);
+    }
+    let (Ok(width), Ok(height)) = (u32::try_from((r - l) * scale), u32::try_from(b - t)) else {
+        return (Vec::new(), 0);
+    };
     if width == 0 || height == 0 {
         return (Vec::new(), 0);
     }
-    let transform = tiny_skia::Transform::from_row(
-        scale_x as f32,
-        0.,
-        0.,
-        1.,
-        -(l * scale_x) as f32,
-        -t as f32,
-    );
+    let Some(left) = l.checked_mul(scale).and_then(|v| i32::try_from(v).ok()) else {
+        return (Vec::new(), 0);
+    };
+    let transform =
+        tiny_skia::Transform::from_row(scale_x as f32, 0., 0., 1., -left as f32, -t as f32);
     (
         fl_aaa::fill_path(&path.path, transform, width, height),
         width as usize,
@@ -626,13 +653,23 @@ impl MaskSink for Pixmap {
     }
 }
 
-/// 按 Chrome Linux 的管线把一段字形画进 tiny-skia 画布。返回 `Ok(false)` 表示该字体或变换不在
-/// 本管线覆盖范围内，调用方应改用通用路径。
+/// 字形蒙版管线对一段字形的处理结果。
+#[derive(Debug, PartialEq)]
+pub(crate) enum Outcome {
+    /// 全部画完。
+    Drawn,
+    /// 该字体或变换不在本管线覆盖范围内，调用方应整段改用通用路径。
+    Unsupported,
+    /// 彩色与位图字形已画；这些轮廓字形在设备中过大（[`draws_as_path`]），由调用方按路径绘制。
+    Paths(Vec<PositionedGlyph>),
+}
+
+/// 按 Chrome Linux 的管线把一段字形画进 tiny-skia 画布。
 pub(crate) fn draw<'a>(
     surface: &mut Pixmap,
     cache: &mut Cache<'a>,
     run: &Run<'a, '_>,
-) -> Result<bool, String> {
+) -> Result<Outcome, String> {
     draw_into(surface, cache, run)
 }
 
@@ -641,7 +678,7 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     sink: &mut S,
     cache: &mut Cache<'a>,
     run: &Run<'a, '_>,
-) -> Result<bool, String> {
+) -> Result<Outcome, String> {
     let platform = cache.platform;
     let [a, b, c, d] = run.linear;
     let horizontal = b == 0. && run.glyphs.iter().all(|g| g.y_advance == 0.);
@@ -659,7 +696,7 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     } else if a == 0. && d == 0. && b > 0. && b == -c {
         (b as f32, [0., 1., -1., 0.], Axis::Y)
     } else {
-        return Ok(false);
+        return Ok(Outcome::Unsupported);
     };
     let Some(state) = cache
         .faces
@@ -673,7 +710,7 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
             )
         })
     else {
-        return Ok(false);
+        return Ok(Outcome::Unsupported);
     };
     let font =
         FontRef::from_index(&run.font.data, run.font.face_index).map_err(|e| e.to_string())?;
@@ -686,8 +723,13 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
         .is_some();
     let ppem = size * dpr * sy;
     if ppem <= 0. {
-        return Ok(true);
+        return Ok(Outcome::Drawn);
     }
+    // 字形在设备中过大时 Skia（`SkGlyphRunListPainterCPU::drawForBitmapDevice`）把能取路径的
+    // 轮廓字形改画路径（`prepare_for_path_drawing`：不 hinting、原点不量化、无 LCD），不再按整张
+    // 蒙版分配内存；彩色与位图字形被路径拒收，仍走下面的字形图。
+    let as_path = draws_as_path(ppem, remaining);
+    let mut paths = Vec::new();
     let lcd = run.opaque_target && (ppem * remaining[0]) * ppem <= 48. * 48.;
     let color = run.color;
     let tables = mask_gamma(platform);
@@ -794,6 +836,10 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
         let Some(outline) = state.outlines.get(glyph_id) else {
             return Err("字形编号越界".into());
         };
+        if as_path {
+            paths.push(glyph.clone());
+            continue;
+        }
         let coords = state.coords.clone();
         let settings = match state.instance(ppem, platform) {
             Some(instance) => DrawSettings::hinted(instance, false),
@@ -866,7 +912,11 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
             sink.a8(ox + i64::from(l), oy + i64::from(top), cols, &cover, color)?;
         }
     }
-    Ok(true)
+    Ok(if paths.is_empty() {
+        Outcome::Drawn
+    } else {
+        Outcome::Paths(paths)
+    })
 }
 
 /// `blend_lcd16_opaque` / `blend_lcd16`：目标为预乘 RGBA8。
@@ -927,6 +977,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn oversized_glyphs_draw_as_paths_like_skia() {
+        // font-size 4000px、DPR 3：每列 12000 设备像素，远超 256，不分配蒙版。
+        assert!(draws_as_path(12000., [1., 0., 0., 1.]));
+        // 恰为 256 仍进缓存（Skia 比较的是严格大于）。
+        assert!(!draws_as_path(256., [1., 0., 0., 1.]));
+        // 斜切让 y 列变长：200 × √(0.9² + 1) ≈ 269 > 256。
+        assert!(draws_as_path(200., [1., 0., 0.9, 1.]));
+        // 侧转：两列长度不变。
+        assert!(!draws_as_path(200., [0., 1., -1., 0.]));
+    }
+
+    #[test]
+    fn coverage_skips_masks_wider_than_skia_allows() {
+        let rect = |w: f32| {
+            let path = tiny_skia::PathBuilder::from_rect(
+                tiny_skia::Rect::from_xywh(0., 0., w, 1.).unwrap(),
+            );
+            device_path(path).unwrap()
+        };
+        // 宽 8191 的 A8 蒙版照常生成；8192 达到 kMaxGlyphWidth，不分配。
+        assert_eq!(coverage(&rect(8191.), 1).1, 8191);
+        assert_eq!(coverage(&rect(8192.), 1), (Vec::new(), 0));
+        // LCD16 左右各外扩 1 像素：设备宽 8190 已到上限。
+        assert_eq!(coverage(&rect(8190.), 4), (Vec::new(), 0));
+        // 远超 i32 乘法范围的包围盒不会溢出。
+        assert_eq!(coverage(&rect(1.0e9), 4), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn gamma_tables_keep_endpoints_for_linux() {
+        for table in mask_gamma(Platform::Linux) {
+            assert_eq!(table[0], 0);
+            assert_eq!(table[255], 255);
+        }
+    }
+
+    #[cfg(feature = "windows-skia")]
     #[test]
     fn gamma_tables_keep_endpoints_for_both_platforms() {
         for platform in [Platform::Linux, Platform::Windows] {

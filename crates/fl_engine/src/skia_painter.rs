@@ -1517,6 +1517,9 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 let _raster_pipeline = RasterPipelineSource::enter(canvas, command);
                 let key = frame.fonts.get(*font).ok_or("字体索引越界")?;
                 let source = fonts.get(&frame.fonts[*font].family).ok_or("字体缺失")?;
+                // 字形蒙版管线没画的字形（整段不支持，或过大改画路径的轮廓字形）交给 Skia。
+                let mut rest: &[PositionedGlyph] = glyphs;
+                let paths;
                 // glyph_mask 以设备像素整数平移贴蒙版，不经画布矩阵；变换分组里交给 Skia 绘制字形。
                 // 字形蒙版管线不做合成粗体（setEmbolden），加粗的字形交给 Skia。
                 // 字形蒙版管线按 8 位颜色贴图，带光栅流水线源色的字形交给 Skia。
@@ -1538,8 +1541,13 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                         opaque_target: opaque && !layered.contains(&true),
                     };
                     let mut sink = skia_glyphs::SkiaSink { canvas };
-                    if crate::glyph_mask::draw_into(&mut sink, &mut text, &run)? {
-                        continue;
+                    match crate::glyph_mask::draw_into(&mut sink, &mut text, &run)? {
+                        crate::glyph_mask::Outcome::Drawn => continue,
+                        crate::glyph_mask::Outcome::Unsupported => {}
+                        crate::glyph_mask::Outcome::Paths(outlines) => {
+                            paths = outlines;
+                            rest = &paths;
+                        }
                     }
                 }
                 let face = instance_face(&mut instances, &faces, key, *font, *font_weight)?;
@@ -1550,7 +1558,7 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                     face,
                     *font_size,
                     *linear,
-                    glyphs,
+                    rest,
                     *color,
                     source,
                     *font_weight,

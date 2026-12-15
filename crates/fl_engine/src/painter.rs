@@ -1103,11 +1103,18 @@ pub(crate) fn render(
                         && !stack.iter().any(|e| matches!(e, Entry::Layer(..))),
                 };
                 // 字形蒙版管线不做合成粗体，加粗的字形改走轮廓。
-                if !embolden && glyph_mask::draw(&mut surface, &mut text, &run)? {
-                    continue;
-                }
+                let outcome = if embolden {
+                    glyph_mask::Outcome::Unsupported
+                } else {
+                    glyph_mask::draw(&mut surface, &mut text, &run)?
+                };
+                let outlines = match &outcome {
+                    glyph_mask::Outcome::Drawn => continue,
+                    glyph_mask::Outcome::Unsupported => glyphs.as_slice(),
+                    glyph_mask::Outcome::Paths(rest) => rest.as_slice(),
+                };
                 let rounding = glyph_position_rounding(*linear, *font_size * dpr);
-                for glyph in glyphs {
+                for glyph in outlines {
                     let gid = GlyphId(glyph.glyph_id);
                     if gid.0 >= face.number_of_glyphs() {
                         return Err("字形编号越界".into());
@@ -1227,11 +1234,13 @@ fn subpixel_phase(v: f64) -> f32 {
 /// 参考端 Chromium 经 Skia 光栅化文字：字形先按缓存相位落位，同一相位的字形覆盖率相同，
 /// 所以排版上相差不到 1/8 设备像素的两段文字画出的像素完全一致。规则取自
 /// `SkScalerContext::computeAxisAlignmentForHText`（只看字形 x 轴的像），
-/// 超过 `SkStrikeCommon::kSkSideTooBigForAtlas`（256 设备像素）的字形按路径绘制、原点不取整。
+/// 字形矩阵任一列超过 256 设备像素时 `SkStrikeSpec::ShouldDrawAsPath` 按路径绘制、原点不取整
+/// （与 `glyph_mask` 退回轮廓路径的判定相同）。
 fn glyph_position_rounding(linear: Linear, device_size: f64) -> GlyphRounding {
     let [a, b, c, d] = linear;
-    let extent = a.abs().max(b.abs()).max(c.abs()).max(d.abs()) * device_size;
-    if extent > 256. {
+    let limit = transform_raster::GLYPH_PATH_THRESHOLD;
+    let too_big = |p: f64, q: f64| (p * p + q * q) * device_size * device_size > limit * limit;
+    if too_big(a, b) || too_big(c, d) {
         GlyphRounding::Exact
     } else if b == 0. && a != 0. {
         GlyphRounding::AxisX
@@ -1261,6 +1270,11 @@ mod tests {
         // 斜向变换与超过缓存上限的字形保持原位。
         let r = glyph_position_rounding([0.8, 0.6, -0.6, 0.8], 32.);
         assert_eq!(r.apply(1.3, 2.7), (1.3, 2.7));
+        // 斜切让字形 y 列变长：200 × √(0.9² + 1) ≈ 269 > 256，与字形蒙版退回路径的判定一致。
+        assert_eq!(
+            glyph_position_rounding([1., 0., 0.9, 1.], 200.),
+            GlyphRounding::Exact
+        );
         assert_eq!(
             glyph_position_rounding([1., 0., 0., 1.], 300.),
             GlyphRounding::Exact
