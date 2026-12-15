@@ -7,7 +7,7 @@
 //!   若 DOM 自上次布局以来变过（垫片在每个会改树的原生调用上推进「布局代」），就把当前文档
 //!   序列化交给提供者排一次版，结果按代缓存；没变就直接读缓存。这与 Blink 的
 //!   `Document::UpdateStyleAndLayout`（读几何前若样式 / 布局脏则同步重排）是同一个机制。
-//! - 引擎结果按 `fl-tree/1` 的元素路径（从 `<html>` 起每层取「在父元素的元素子节点里的下标」）
+//! - 引擎结果按 `fl-tree/2` 的元素路径（从 `<html>` 起每层取「在父元素的元素子节点里的下标」）
 //!   对回脚本 DOM 的节点：两端解析同一份序列化 HTML，路径天然一致，与 `fl_tree::BoxNode::path`
 //!   同一口径，不依赖 id / class。
 //! - 没有提供者时（单独使用 `fl_script`、单元测试）退回旧的近似：渲染中的元素 100×20、
@@ -108,7 +108,7 @@ pub trait LayoutProvider: Send + Sync + Debug {
     fn match_media(&self, query: &str) -> bool;
 }
 
-/// 节点在主文档里的元素路径（`fl-tree/1` 口径）；不是元素或未连入主文档时为 `None`。
+/// 节点在主文档里的元素路径（`fl-tree/2` 口径）；不是元素或未连入主文档时为 `None`。
 pub fn element_path(dom: &ScriptDom, id: NodeId) -> Option<String> {
     let mut segments: Vec<usize> = Vec::new();
     let mut cur = id;

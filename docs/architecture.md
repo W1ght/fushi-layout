@@ -1,15 +1,18 @@
 # 架构（草案）
 
-当前实现由五个 crate 组成。fl_engine 负责解析与排版，fl_tree 定义对照格式，fl_conformance 负责矩阵、差异与覆盖，fl_script 在单独的 QuickJS 运行时处理离线词典脚本，fl_blur 是从 Skia 移植的模糊核（no_std，图像模糊与蒙版模糊两套，内置 resvg 的 SVG 滤镜也经补丁使用它）。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
+当前实现由七个 crate 组成。fl_engine 负责解析与排版，fl_tree 定义对照格式，fl_conformance 负责矩阵、差异与覆盖，fl_script 在单独的 QuickJS 运行时处理离线词典脚本，fl_selectors 是样式系统与脚本 DOM 共用的 CSS 选择器解析与匹配，fl_blur 是从 Skia 移植的模糊核（no_std，图像模糊与蒙版模糊两套，内置 resvg 的 SVG 滤镜也经补丁使用它；另含复现参考端 C 库单精度超越函数的 `glibc_mathf`），fl_aaa 是从 Skia 移植的路径光栅化（解析式抗锯齿扫描器、裁剪栈、描边与虚线，内置 tiny-skia 也经补丁使用它）。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
 
 ## Crate 划分与依赖（Issue #8）
 
 | crate | 职责 | 主要依赖 |
 |---|---|---|
-| `fl_tree` | 对照格式 `fl-tree/1`（公共契约，改动须同步参考端 `extract.mjs` 并升 `SCHEMA`） | serde、serde_json |
+| `fl_tree` | 对照格式 `fl-tree/2`（公共契约，改动须同步参考端 `extract.mjs` 并升 `SCHEMA`） | serde、serde_json |
 | `fl_engine` | HTML 解析、样式级联与计算值、盒树、块 / 行内 / 弹性 / 网格 / 表格 / 定位 / 浮动布局、文本切分与整形、显示列表、CPU 绘制 | html5ever、ICU4X（`icu_segmenter` / `icu_properties`）、unicode-bidi、rustybuzz、tiny-skia、resvg、libm |
 | `fl_conformance` | 矩阵展开、L1 差异、L2 像素判据、ratchet 与覆盖守卫、fuzz 缩减 | fl_tree、png、toml、encoding_rs |
 | `fl_script` | 词典脚本的 QuickJS 沙箱与 DOM 子集（选型见[脚本引擎](script-engine.md)） | rquickjs、html5ever |
+| `fl_selectors` | 样式系统与脚本 DOM 共用的 CSS 选择器解析器、AST 与与树无关的匹配谓词 | unicode-bidi |
+| `fl_blur` | 移植自 Skia 的模糊核（no_std）；`glibc_mathf`：复现参考端 C 库单精度超越函数（Arm optimized-routines 同源算法） | libm、pxfm（可选） |
+| `fl_aaa` | 移植自 Skia 的路径光栅化：解析式抗锯齿扫描器、裁剪栈、描边、虚线与路径测量 | tiny-skia-path、libm、fl_blur |
 
 依赖取舍（相对于 issue 中列出的候选）：
 
@@ -47,7 +50,7 @@ HTML 解析 → 样式（级联 / 计算值）→ 盒树 → 布局（块 / 行�
 |---|---|
 | `table_style.rs` | 表格角色（含 `inline-table`、`table-column(-group)`）、`border-collapse`、`border-spacing`、`caption-side`、`empty-cells`、`table-layout`、单元格 `vertical-align`、合并边框用的线型 |
 | `table_hints.rs` | HTML 呈现属性：`border`、`cellpadding`、`cellspacing`、`width`、`height`、`bgcolor`、`align`、`valign`、`nowrap`、`span` |
-| `table_anon.rs` | 匿名表格、行、单元格（CSS 2.2 §17.2.1），只进排版树，不出现在 `fl-tree/1` |
+| `table_anon.rs` | 匿名表格、行、单元格（CSS 2.2 §17.2.1），只进排版树，不出现在 `fl-tree/2` |
 | `table_grid.rs` | 行组次序（首个 thead / tfoot）、`colspan` / `rowspan`、列与列组、可合并列 |
 | `table_algo.rs` | LayoutUnit 整数运算的列宽分配（auto 五档猜测、fixed）、跨列分配、网格 min / max、行高多余量分配 |
 | `table_borders.rs` | 合并边框冲突解决：hidden、宽度、线型、来源（单元格 > 行 > 行组 > 列 > 列组 > 表格） |

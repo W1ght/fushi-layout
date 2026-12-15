@@ -8,7 +8,7 @@
 
 ## 声明格式
 
-在用例 HTML 的 `<head>` 或 `<body>` 中放置 `type="application/fl-steps"` 的 `<script>`（浏览器不会把它当 JS 执行；`fl-tree/1` 本来就不导出 `<script>` 内的文本）：
+在用例 HTML 的 `<head>` 或 `<body>` 中放置 `type="application/fl-steps"` 的 `<script>`（浏览器不会把它当 JS 执行；`fl-tree/2` 本来就不导出 `<script>` 内的文本）：
 
 ```html
 <script type="application/fl-steps">

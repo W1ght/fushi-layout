@@ -1,7 +1,7 @@
 //! 匿名表格对象（CSS 2.2 §17.2.1，Blink `LayoutTable` 系列的 `AddChild` 修补）。
 //!
 //! 与生成内容一样，修补只作用于排版树：新盒追加在 DOM 数组末尾，源 DOM 的节点编号不变，
-//! FragmentTree 仍按源 DOM 导出，所以匿名盒不出现在 `fl-tree/1` 里。
+//! FragmentTree 仍按源 DOM 导出，所以匿名盒不出现在 `fl-tree/2` 里。
 //!
 //! 规则按规范的三步执行：
 //! 1. 表格、行组、行里可折叠的纯空白文字不生成盒（排版时 `table_children` 只看元素，自然略过）。

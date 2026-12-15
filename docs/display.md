@@ -110,7 +110,6 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 ### 从 fl-display/1 迁移
 
 - `schema` 从 `fl-display/1` 改为 `fl-display/2`，旧版绘制端看到新版本号就应报错，不能忽略未知命令。
-- `schema` 从 `fl-display/1` 改为 `fl-display/2`，旧版绘制端看到新版本号就应报错，不能忽略未知命令。
 - 新增 `push_shadow`、`push_path`、`push_outside` 和 `push_effect` 四种入栈命令。它们和 `push` 共用同一个图层栈，都由 `pop` 结束。绘制端需要记录每层的种类，才能在出栈时选择合成方式。
 - `push_path` 有可选字段 `antialias`。缺省为 `true`，序列化时省略。边框的硬斜接会写 `false`，绘制端必须据此关闭蒙版抗锯齿。
 - 新增绘制命令 `stroke`。绘制端要按上文的起点、方向和相位构造路径，再套虚线效果描边。通用 CPU 端用移植的 Skia `SkStroke` / `SkDashPathEffect`（`styled_stroke::stroke_rrect`），Windows Skia 端用 `SkDashPathEffect`。
