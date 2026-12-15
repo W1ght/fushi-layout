@@ -297,6 +297,8 @@ impl LayoutContext<'_> {
                 .get(&child)
                 .or_else(|| self.box_rects.get(&child))
             {
+                // 命中区域代表整个块盒，跟随背景登记。等前景阶段才登记会盖住宿主块里的浮动。
+                scene.paint_order.push(child);
                 self.paint_box_surface(child, canvas, scene, scale, rect);
             }
             let clip = self.overflow_clip(child, scale);

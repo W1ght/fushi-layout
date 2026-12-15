@@ -836,8 +836,8 @@ impl<'a> LayoutContext<'a> {
             .get(&id)
             .or_else(|| self.box_rects.get(&id))
         {
-            scene.paint_order.push(id);
             if !background_done {
+                scene.paint_order.push(id);
                 self.paint_box_surface(id, canvas, scene, scale, rect);
             }
             self.paint_layers(&layers[..first_normal], id, canvas, runs, scene, scale);

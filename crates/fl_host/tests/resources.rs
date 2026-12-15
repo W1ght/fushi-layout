@@ -167,3 +167,19 @@ fn host_fallback_rescues_missing_families_without_overriding_author_fonts() {
         render("Unavailable, sans-serif", Arc::new(Package(vec![]))).1
     );
 }
+
+#[test]
+fn a_float_is_above_in_flow_block_backgrounds_but_below_positioned_content() {
+    let mut s = Session::default();
+    let v = s
+        .load_package(
+            include_str!("float_hit.html"),
+            Arc::new(Book::default()),
+            View::default(),
+        )
+        .unwrap();
+    let hit = |x, y| s.hit(v, x, y).unwrap().unwrap().path.to_owned();
+    assert_eq!(hit(165., 25.), "1/0/0");
+    assert_eq!(hit(140., 12.), "1/0/2");
+    assert_eq!(hit(50., 30.), "1/0/1");
+}

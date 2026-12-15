@@ -102,3 +102,57 @@ fn browser_caret_and_ranges() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+#[ignore = "需提供 FL_CHROME"]
+fn browser_float_hit_order() {
+    let chrome = std::env::var_os("FL_CHROME").expect("请设置 FL_CHROME");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("conformance/out/hit-order")
+        .join(std::process::id().to_string());
+    fs::create_dir_all(&root).unwrap();
+    let sample = root.join("float.html");
+    let html = include_str!("float_hit.html");
+    let probe = r#"<script>
+      const rows=[];
+      for(let y=3;y<120;y+=10)for(let x=3;x<200;x+=10){
+        const path=[];
+        let el=document.elementFromPoint(x,y);
+        while(el && el.parentElement){
+          path.unshift(Array.from(el.parentElement.children).indexOf(el));
+          el=el.parentElement;
+        }
+        rows.push([x,y,path.join('/')]);
+      }
+      document.body.textContent=JSON.stringify(rows);
+    </script>"#;
+    fs::write(&sample, format!("{html}{probe}")).unwrap();
+    let result = Command::new(chrome)
+        .args(["--headless", "--dump-dom", "--window-size=360,640"])
+        .arg(&sample)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let output = String::from_utf8(result.stdout).unwrap();
+    let rows: Vec<(u32, u32, String)> = serde_json::from_str(
+        output
+            .split_once("<body>")
+            .unwrap()
+            .1
+            .split_once("</body>")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 240);
+    let mut host = Session::default();
+    let v = host.load(html, &root, View::default()).unwrap();
+    for (x, y, path) in rows {
+        let hit = host.hit(v, f64::from(x), f64::from(y)).unwrap().unwrap();
+        assert_eq!(hit.path, path, "({x},{y})");
+    }
+}
