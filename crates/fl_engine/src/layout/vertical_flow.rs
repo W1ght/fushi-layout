@@ -1,0 +1,534 @@
+//! 竖排行布局与空白矩形。
+use super::*;
+
+impl<'a> LayoutContext<'a> {
+    /// 在 `vertical-rl` 行内格式化上下文中排版元素 `container_id` 的所有列，返回自然总宽度。
+    /// 竖排（`vertical-rl` / `vertical-lr`）行内格式化上下文排版，返回内容自然总宽度。
+    pub(super) fn layout_inline_vertical(
+        &mut self,
+        container_id: NodeId,
+        content_x: f64,
+        content_y: f64,
+        max_height: f64,
+        explicit_width: Option<f64>,
+        writing_mode: WritingMode,
+    ) -> f64 {
+        if self.style(container_id).display == Display::None {
+            self.box_rects.insert(container_id, zero_rect());
+            return 0.0;
+        }
+        let children = self.dom.node(container_id).children.clone();
+        self.layout_inline_vertical_nodes(
+            container_id,
+            &children,
+            content_x,
+            content_y,
+            max_height,
+            explicit_width,
+            writing_mode,
+        )
+    }
+
+    /// 竖排行内格式化上下文：排版 `container_id` 的一组子节点（整个块容器或竖排弹性容器的一个匿名项目）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn layout_inline_vertical_nodes(
+        &mut self,
+        container_id: NodeId,
+        children: &[NodeId],
+        content_x: f64,
+        content_y: f64,
+        max_height: f64,
+        explicit_width: Option<f64>,
+        writing_mode: WritingMode,
+    ) -> f64 {
+        let container_style = self.style(container_id).clone();
+        let mut items: Vec<InlineItem> = Vec::new();
+        let mut logical_buf = String::new();
+        let mut prev_was_space = true;
+
+        let saved_anchors = self.inline_float_anchors.replace(Vec::new());
+        self.collect_inline_children(
+            container_id,
+            children,
+            true,
+            &mut items,
+            &mut logical_buf,
+            &mut prev_was_space,
+        );
+        let mut float_anchors =
+            std::mem::replace(&mut self.inline_float_anchors, saved_anchors).unwrap_or_default();
+
+        while items.last().is_some_and(InlineItem::is_space) {
+            if let Some(popped) = items.pop() {
+                logical_buf.truncate(popped.buf_start);
+            }
+        }
+        for anchor in &mut float_anchors {
+            anchor.1 = anchor.1.min(items.len());
+        }
+        let is_lr = writing_mode == WritingMode::VerticalLr;
+        if items.is_empty() {
+            // 只有浮动：都是前导浮动，从本容器的块起始边放置。
+            let base = self.vertical_flow_base;
+            let mut floats = Vec::new();
+            for &(f, _) in &float_anchors {
+                let (start, size) =
+                    self.place_vertical_float(f, base, content_y, max_height, writing_mode);
+                floats.push((f, start - base, size));
+            }
+            // 自然宽度为 0；建立 BFC 的容器随后按浮动范围加宽（见 `layout_vertical_block`）。
+            let total = explicit_width.unwrap_or(0.0);
+            self.align_vertical_block_children(&floats, content_x, total, is_lr);
+            return 0.0;
+        }
+
+        // 实际布局前以确定的可用高度排版原子子树。断行和最终定位共享这次排版结果。
+        for item in &items {
+            if let InlinePayload::Atomic { elem_id } = item.payload {
+                let style = self.style(elem_id).clone();
+                let [mt, mr, mb, ml] = style.margin;
+                if style.writing_mode == WritingMode::HorizontalTb {
+                    self.layout_orthogonal_horizontal_block(elem_id, 0., 0., &style);
+                } else {
+                    self.layout_orthogonal_vertical_block(elem_id, 0., 0., &style, false);
+                }
+                let rect = self.box_rects[&elem_id];
+                self.atomic_boxes.insert(
+                    elem_id,
+                    AtomicBox {
+                        margin_width: ml + rect.width + mr,
+                        margin_height: mt + rect.height + mb,
+                        baseline: 0.,
+                    },
+                );
+            }
+        }
+
+        let line_height = self.resolve_line_height(&container_style);
+        let font_metrics = self.resolve_font_metrics(&container_style);
+        let font_box_width = font_metrics.line_height_normal;
+        // 行距按 `CalculateLeadingSpace` 分配：over 侧取向下取整的半行距，余数（包括不足
+        // 1px 的部分）给 under 侧。over 侧通常在右（左侧是 under 半行距）；`sideways-lr` 的
+        // over 侧在左。
+        let leading = line_height - font_box_width;
+        let left_half_leading = if crate::writing_modes::sideways_over_is_right(&container_style) {
+            leading - (leading / 2.0).floor()
+        } else {
+            (leading / 2.0).floor()
+        };
+
+        // 与竖排 BFC 中的浮动相交，或行内内容中间有浮动时，逐列求可用高度断列。
+        let base = self.vertical_flow_base;
+        let (lines, slots, column_floats) = if max_height.is_finite()
+            && (!float_anchors.is_empty()
+                || self.vertical_floats_extent().is_some_and(|end| end > base))
+        {
+            let widths = |this: &Self, lines: &[LineInfo]| -> Vec<(f64, f64)> {
+                let (annotations, _) =
+                    this.line_annotations(container_id, lines, &items, true, is_lr, false);
+                this.vertical_column_widths(lines, &items, line_height)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, w)| (annotations.get(i).map_or(0., |a| a.gap_before), w))
+                    .collect()
+            };
+            self.break_columns_around_floats(
+                container_id,
+                &items,
+                &logical_buf,
+                &container_style,
+                content_y,
+                max_height,
+                line_height,
+                writing_mode,
+                &float_anchors,
+                &widths,
+            )
+        } else {
+            // 竖排与横排共用同一套断行：贪心断行、Blink `HandleRuby` 的 ruby 柱跨行拆分与
+            // `text-wrap-style` 重排。竖排没有折叠空白标记。
+            let lines = self.wrap_inline_lines(
+                container_id,
+                &mut items,
+                &logical_buf,
+                max_height,
+                true,
+                &mut [],
+                None,
+            );
+            // 行内向尺寸不定时没有逐列区间可言：段内浮动都从本容器的块起始边放置。
+            let mut floats = Vec::new();
+            for &(f, _) in &float_anchors {
+                let (start, size) =
+                    self.place_vertical_float(f, base, content_y, max_height, writing_mode);
+                floats.push((f, start - base, size));
+            }
+            (lines, Vec::new(), floats)
+        };
+        let col_count = lines.len();
+        let (annotations, annot_end) =
+            self.line_annotations(container_id, &lines, &items, true, is_lr, false);
+        self.vertical_annotation_end = annot_end;
+        let mut extra = 0.0;
+        // 每列的行盒伸展（Blink `InlineBoxState` 行盒度量，见 vertical_line_box.rs）：
+        // 主基线 central 或 alphabetic，计入各层行内盒的字号与行高、`line-height: normal`
+        // 时实际用到的字体，以及原子行内盒。
+        let ifc_baseline = crate::writing_modes::font_baseline(&container_style);
+        let over_is_right = crate::writing_modes::sideways_over_is_right(&container_style);
+        let column_extents: Vec<vertical_line_box::ColumnExtent> = lines
+            .iter()
+            .map(|line| {
+                // 行高 quirk：只含原子盒的列不放根盒支柱（line_height_quirk.rs）。
+                let strut_size = self.vertical_column_strut(
+                    &items[line.range.clone()],
+                    &container_style,
+                    line_height,
+                );
+                self.vertical_column_extent(
+                    &items[line.range.clone()],
+                    container_id,
+                    &container_style,
+                    strut_size > 0.0,
+                )
+            })
+            .collect();
+        let column_widths: Vec<f64> = column_extents.iter().map(|e| e.width()).collect();
+        // 容器自身（根行内盒）的伸展：列内容以它的行高盒为参照定位（`col_x`）。
+        let (root_over, root_under) = self.vertical_box_height(&container_style, ifc_baseline);
+        // `sideways-lr` 的行内方向自下而上：先按自上而下排，最后整体沿 y 轴镜像。
+        let reversed = crate::writing_modes::is_inline_reversed(&container_style);
+        let mirror_sum = 2.0 * content_y + max_height;
+        let mirror_start = self.display_items.len();
+        let mirror_snapshot = if reversed {
+            let mut nodes = BTreeSet::new();
+            collect_item_text_nodes(&items, &mut nodes);
+            nodes
+                .into_iter()
+                .filter_map(|n| {
+                    self.text_clusters
+                        .get(&n)
+                        .map(|tc| (n, tc.rects.iter().map(Vec::len).collect::<Vec<usize>>()))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        // 浮动逐列区间：列被推过浮动时的块向下移量也计入自然宽度。
+        let natural_w = column_widths.iter().sum::<f64>()
+            + annotations.iter().map(|a| a.gap_before).sum::<f64>()
+            + slots.iter().take(col_count).map(|s| s.skip).sum::<f64>();
+        let total_w = explicit_width.unwrap_or(natural_w);
+        // 首 / 末列的 central 基线（Blink 竖排 `GetFontBaseline` 为 central）：列内 em 盒中线，
+        // 记为距内容块起点（rl 为右缘、lr 为左缘）的物理距离。
+        let mut column_baselines: Option<(f64, f64)> = None;
+
+        // 竖排每列各是一个行盒：跨列的行内盒每列一个片段（与横排跨行相同）。
+        let mut column_parts: BTreeMap<NodeId, Vec<Rect>> = BTreeMap::new();
+        self.reset_text_items(&items);
+        // 与横排相同，记录每个行盒的逻辑块起点（相对块起始侧的内容边）和首个绘制项，
+        // 供竖排分栏按行盒断开。
+        let mut track = Vec::new();
+        let mut track_starts = Vec::new();
+        for (col_idx, line) in lines.iter().enumerate() {
+            let range = &line.range;
+            let width = column_widths[col_idx];
+            let slot = slots.get(col_idx).copied();
+            extra += annotations[col_idx].gap_before + width + slot.map_or(0., |s| s.skip);
+            if self.tracks.enabled {
+                track.push((extra - width, self.display_items.len()));
+                track_starts.push(line_start_offset(&items, range.start));
+            }
+            // rl 从右侧累计列宽；lr 从左侧累计。
+            let col_offset = if is_lr {
+                extra - width
+            } else {
+                total_w - extra
+            };
+            // 列主基线距 over 侧为本列 over 伸展；`col_x` 是根行内盒行高盒的左边。
+            let extent = column_extents[col_idx];
+            let col_x = if over_is_right {
+                content_x + col_offset + extent.under - root_under
+            } else {
+                content_x + col_offset + extent.over - root_over
+            };
+            let trim_end = trim_trailing_spaces(&items, range.start, range.end);
+            let merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
+            let col_items = merged.as_ref();
+            if col_items.is_empty() {
+                continue;
+            }
+            let central_x = col_x + left_half_leading + font_box_width / 2.0;
+            let central = if is_lr {
+                central_x - content_x
+            } else {
+                content_x + total_w - central_x
+            };
+            let first = column_baselines.map_or(central, |(f, _)| f);
+            column_baselines = Some((first, central));
+            // 竖排的行内方向沿 y 轴。强制换列前一列和末列都按 text-align-last 处理。
+            let is_last = col_idx + 1 == col_count
+                || col_items.last().is_some_and(InlineItem::is_forced_break);
+            let align = if is_last {
+                container_style
+                    .text_align_last
+                    .unwrap_or(container_style.text_align)
+            } else {
+                container_style.text_align
+            };
+            let indent = line_indent(&container_style, max_height, col_idx == 0);
+            // 浮动逐列排除区：本列在自己的可用高度内对齐。
+            let (content_y, max_height) = match slot {
+                Some(s) => (content_y + s.offset, s.width),
+                None => (content_y, max_height),
+            };
+            let content_y = if container_style.direction == Direction::Ltr {
+                content_y + indent
+            } else {
+                content_y
+            };
+            let max_height = (max_height - indent).max(0.);
+            // 列内各项按 UAX #9 重排后的视觉顺序沿列摆放（与横排 `place_single_line` 同一重排）。
+            let visual = self.line_visual_runs(col_items, container_id, &container_style);
+            let relocated = self.place_vertical_edges_visually(
+                col_items,
+                &visual,
+                container_id,
+                vertical_pass_sides(&container_style)[0],
+            );
+            let col_items = relocated.as_ref();
+            // 竖排同样两端对齐：扩展机会与横排共用 `JustificationContext`，按逻辑顺序求出，
+            // 与横排一样按视觉顺序领取余数。
+            let should_justify = align == TextAlign::Justify
+                && (!is_last || container_style.text_align_last == Some(TextAlign::Justify));
+            let justify_slots = if should_justify {
+                self.justification_slots(col_items, false)
+            } else {
+                Vec::new()
+            };
+            let col_para = ParagraphContext::around(&items, range.start, trim_end);
+            let col_height =
+                self.measure_line_inline_size_at(col_items, true, col_para, line.trim_start);
+            let compress_end =
+                self.end_trim(col_items, col_para, Some(col_height), max_height, true);
+            let justify_extra = if !justify_slots.is_empty() && max_height > col_height {
+                max_height - col_height
+            } else {
+                0.0
+            };
+            let mut visual_rank = vec![0_usize; col_items.len()];
+            for (rank, (li, _)) in visual.visual_items().into_iter().enumerate() {
+                visual_rank[li] = rank;
+            }
+            let justify_space = cjk_spacing_layout::spread_justification(
+                &justify_slots,
+                justify_extra,
+                col_items.len(),
+                &|li| visual_rank[li],
+            );
+            let col_y = if align == TextAlign::Start && container_style.direction == Direction::Ltr
+            {
+                content_y
+            } else {
+                let height = ceil_layout_unit(col_height + justify_extra);
+                snap_layout_unit(compute_horizontal_start_x(
+                    content_y,
+                    max_height,
+                    height,
+                    align,
+                    container_style.direction,
+                ))
+            };
+            let paint_start = self.display_items.len();
+            let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
+            let before = self.cluster_rect_counts(col_items);
+            let col_end = self.place_single_vertical_column(
+                col_items,
+                ParagraphContext::around(&items, range.start, trim_end),
+                &container_style,
+                col_x,
+                col_y,
+                font_box_width,
+                left_half_leading,
+                line.trim_start,
+                compress_end,
+                &justify_space,
+                &visual,
+                &mut inline_elem_bounds,
+            );
+            if visual.has_rtl {
+                self.display_items.record_visual_line(paint_start);
+            }
+            self.record_texts_since(col_items, &before);
+            // text-overflow 与 -webkit-line-clamp 的截断：竖排的行内轴为 y，块轴结束侧
+            // 在 rl 为列的左缘、lr 为列的右缘。
+            let col_left = content_x + col_offset;
+            self.finish_line_overflow(overflow_layout::LineOverflow {
+                container_id,
+                style: &container_style,
+                paint_start,
+                line_left: content_y,
+                line_width: max_height,
+                edges: (col_y, col_end),
+                line_items: col_items,
+                more_lines: col_idx + 1 < col_count,
+                last_child: self.dom.node(container_id).children.last().copied(),
+                block_end: if is_lr { col_left + width } else { col_left },
+                axis: overflow_layout::LineAxis::Vertical {
+                    center_x: snap_layout_unit(col_x + left_half_leading)
+                        + snap_layout_unit(font_box_width) / 2.0,
+                },
+            });
+            // 自下而上的列在镜像后起点在底边，不按列顶吸附基线。
+            if !reversed {
+                self.display_items
+                    .record_vertical_column(paint_start, col_y);
+            }
+            for (elem_id, rect) in inline_elem_bounds {
+                if elem_id != container_id {
+                    // 行内方向自下而上时，片段沿列方向镜像（与绘制项的 mirror_inline_axis 同一镜像和）。
+                    let rect = if reversed {
+                        Rect {
+                            y: snap_layout_unit(mirror_sum - (rect.y + rect.height)),
+                            ..rect
+                        }
+                    } else {
+                        rect
+                    };
+                    // 竖排行内盒的块轴（物理左右）边框与内边距计入盒片段，与横排盒片段的块向
+                    // 尺寸包含上下边框与内边距同理（Blink `InlineBoxState` 的盒片段块向尺寸 =
+                    // 文字度量 + 块轴两侧的边框与内边距，书写模式无关）。外边距不计入。
+                    let rect = match self.styles.get(&elem_id) {
+                        Some(style)
+                            if style.display == Display::Inline
+                                && !crate::images::is_replaced(self.dom.tag_name(elem_id)) =>
+                        {
+                            let left = style.padding[3] + style.border_width[3];
+                            let right = style.padding[1] + style.border_width[1];
+                            Rect {
+                                x: snap_layout_unit(rect.x - left),
+                                width: snap_layout_unit(rect.width + left + right),
+                                ..rect
+                            }
+                        }
+                        _ => rect,
+                    };
+                    column_parts.entry(elem_id).or_default().push(rect);
+                }
+            }
+        }
+        if !track.is_empty() {
+            track.push((natural_w, self.display_items.len()));
+            self.tracks.lines.insert(container_id, track);
+            self.tracks.line_starts.insert(container_id, track_starts);
+        }
+
+        for (elem_id, parts) in column_parts {
+            let bounds = parts
+                .iter()
+                .copied()
+                .reduce(union_rect)
+                .expect("竖排行内片段非空");
+            self.box_rects.insert(elem_id, bounds);
+            if matches!(
+                self.style(elem_id).display,
+                Display::Inline | Display::Ruby | Display::RubyText
+            ) {
+                if parts.len() > 1 {
+                    self.tracks.fragments.insert(elem_id, parts);
+                } else {
+                    self.tracks.fragments.remove(&elem_id);
+                }
+            }
+        }
+        // 段内浮动的块向位置在总宽确定后换算成物理 x（与块级子盒同一公式）。
+        self.align_vertical_block_children(&column_floats, content_x, total_w, is_lr);
+
+        self.emit_vertical_space_rects(&items);
+        if reversed {
+            self.mirror_inline_axis(mirror_start, mirror_sum, &mirror_snapshot, &items);
+        }
+        match column_baselines {
+            Some(b) => {
+                self.vertical_baselines.insert(container_id, b);
+            }
+            None => {
+                self.vertical_baselines.remove(&container_id);
+            }
+        }
+        natural_w
+    }
+
+    /// 折叠空白仍有 DOM Range。列内折叠到相邻光标，换列处跨越两个文本片段，
+    /// 只有属于同一 DOM 文本节点的列末、列首才能产生对应的零高度矩形。
+    pub(super) fn emit_vertical_space_rects(&mut self, items: &[InlineItem]) {
+        let text_nodes: BTreeSet<_> = items
+            .iter()
+            .filter_map(|item| match item.payload {
+                InlinePayload::Text { text_node_id, .. } => Some(text_node_id),
+                _ => None,
+            })
+            .collect();
+        for node in text_nodes {
+            let Some(tc) = self.text_clusters.get_mut(&node) else {
+                continue;
+            };
+            let mut start = 0;
+            while start < tc.rects.len() {
+                if !tc.rects[start].is_empty() {
+                    start += 1;
+                    continue;
+                }
+                let mut end = start + 1;
+                while end < tc.rects.len() && tc.rects[end].is_empty() {
+                    end += 1;
+                }
+                let before = start.checked_sub(1).and_then(|i| {
+                    let r = *tc.rects[i].last()?;
+                    let y = self
+                        .cluster_caret_end
+                        .get(&(node, i))
+                        .copied()
+                        .unwrap_or(r.y + r.height);
+                    Some(Rect {
+                        y: floor_layout_unit(y),
+                        height: 0.0,
+                        ..r
+                    })
+                });
+                let after = tc.rects.get(end).and_then(|rs| rs.first()).map(|&r| {
+                    let y = self
+                        .vertical_caret_start
+                        .get(&(node, end))
+                        .copied()
+                        .unwrap_or(r.y);
+                    Rect {
+                        y: floor_layout_unit(y),
+                        height: 0.0,
+                        ..r
+                    }
+                });
+                for i in start..end {
+                    if !tc.slices[i]
+                        .text
+                        .chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+                    {
+                        continue;
+                    }
+                    // 连续空白只有首个占据换列断点；其余已折叠到下一列的起点。
+                    if let Some(r) = before.filter(|previous| {
+                        i == start || after.is_none_or(|next| previous.x == next.x)
+                    }) {
+                        tc.rects[i].push(r);
+                    }
+                    if let Some(r) = after {
+                        if before.is_none_or(|prev| prev.x != r.x) {
+                            tc.rects[i].push(r);
+                        }
+                    }
+                }
+                start = end;
+            }
+        }
+    }
+}

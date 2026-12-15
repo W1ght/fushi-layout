@@ -1,0 +1,820 @@
+//! 上下文初始化、盒树分类、尺寸约束与视觉变换。
+use super::*;
+
+impl<'a> LayoutContext<'a> {
+    /// 新的排版上下文。`tracks` 为是否记录行盒供碎片化使用。
+    pub(super) fn new(env: &RunEnv<'a>, viewport: [f64; 2], tracks: bool) -> Self {
+        let (dom, cfg) = (env.dom, env.cfg);
+        LayoutContext {
+            ink: decoration_paint::InkSource::new(env.mode),
+            dom,
+            styles: env.styles,
+            fonts: env.fonts,
+            hyphenation: env.hyphenation,
+            viewport_width: viewport[0],
+            viewport_height: viewport[1],
+            dpr: env.dpr,
+            inline_block_baseline: false,
+            container_inline_width: viewport[0],
+            box_rects: BTreeMap::new(),
+            paint_boxes: BTreeMap::new(),
+            marker_edges: BTreeMap::new(),
+            vector_images: BTreeMap::new(),
+            subframes: BTreeMap::new(),
+            image_sources: crate::images::srcset::select_all(
+                dom,
+                crate::images::srcset::Env {
+                    dpr: cfg.device_pixel_ratio,
+                    viewport,
+                },
+            ),
+            rotated: BTreeMap::new(),
+            general: BTreeMap::new(),
+            split_inlines: BTreeSet::new(),
+            atomic_boxes: BTreeMap::new(),
+            width_override: BTreeMap::new(),
+            size_intrinsic: BTreeMap::new(),
+            height_override: BTreeMap::new(),
+            intrinsic_content_heights: BTreeMap::new(),
+            grid_subgrid: BTreeMap::new(),
+            grid_area_heights: BTreeMap::new(),
+            grid_oof_areas: BTreeMap::new(),
+            collapse_log: None,
+            oof_static: BTreeMap::new(),
+            ruby_base_depth: 0,
+            cluster_caret_end: BTreeMap::new(),
+            vertical_caret_start: BTreeMap::new(),
+            horizontal_annotation_space: 0.0,
+            horizontal_annotation_end: 0.0,
+            vertical_annotation_space: 0.0,
+            vertical_annotation_end: 0.0,
+            vertical_alphabetic_baseline: None,
+            vertical_baselines: BTreeMap::new(),
+            anonymous_after_sibling: false,
+            text_clusters: BTreeMap::new(),
+            text_items: BTreeMap::new(),
+            split_lines: BTreeMap::new(),
+            display_items: PaintRuns::default(),
+            tracks: column_layout::Tracks {
+                enabled: tracks,
+                ..Default::default()
+            },
+            overflow: overflow_layout::OverflowState::new(
+                cfg.scrollbar_theme,
+                env.inputs.cv_unlocked.clone(),
+            ),
+            mode: cfg.mode,
+            hidden_by_layout: BTreeSet::new(),
+            sticky_applied: Vec::new(),
+            exclusions: floats::ExclusionSpace::default(),
+            line_slots: None,
+            flow_guess: None,
+            inline_float_anchors: None,
+            fragmentainer: None,
+            pending_column_height: None,
+            vertical_exclusions: floats::ExclusionSpace::default(),
+            vertical_flow_base: 0.,
+            reflow: None,
+            lines: Default::default(),
+        }
+    }
+
+    pub(super) fn style(&self, id: NodeId) -> &ComputedStyle {
+        // 排版首行时，首行上的节点换用首行样式（inline_lines.rs）。
+        self.lines
+            .overlay
+            .get(&id)
+            .unwrap_or_else(|| &self.styles[&id])
+    }
+
+    /// 按树序逐个处理 `<iframe>`：Blink `LayoutEmbeddedContent::UpdateGeometry` 把子框架的
+    /// 视口设为内容盒对齐像素后的尺寸（`ToPixelSnappedRect`）。参考端以 CSS 像素排版、再按
+    /// 设备像素比整体放大，像素对齐发生在 CSS 像素网格上（与其它替换元素的内容区相同）。没有盒或内容盒为空的 iframe
+    /// 不绘制子文档，但仍占用树序下标，使下标与脚本侧按 DOM 树序登记的子文档一一对应。
+    pub(super) fn layout_subframes(
+        &self,
+        embed: &mut dyn FnMut(
+            crate::subframe::FrameRequest<'_>,
+        ) -> Result<Option<crate::subframe::Subframe>, String>,
+    ) -> Result<BTreeMap<NodeId, crate::subframe::Subframe>, String> {
+        let mut out = BTreeMap::new();
+        let mut ordinal = 0;
+        let mut stack = vec![self.dom.document];
+        while let Some(id) = stack.pop() {
+            stack.extend(self.dom.node(id).children.iter().rev().copied());
+            if self.dom.tag_name(id) != Some("iframe") {
+                continue;
+            }
+            let index = ordinal;
+            ordinal += 1;
+            let (Some(style), Some(&rect)) = (self.styles.get(&id), self.box_rects.get(&id)) else {
+                continue;
+            };
+            if style.display == Display::None {
+                continue;
+            }
+            let content = crate::frame::snapped(crate::inline_svg::content_box(rect, style), 1.);
+            if !(content.width > 0. && content.height > 0.) {
+                continue;
+            }
+            let request = crate::subframe::FrameRequest {
+                ordinal: index,
+                srcdoc: self.dom.attr(id, "srcdoc"),
+                src: self.dom.attr(id, "src"),
+                sandbox: self.dom.attr(id, "sandbox"),
+                loading: self.dom.attr(id, "loading"),
+                viewport: [content.width, content.height],
+            };
+            if let Some(frame) = embed(request)? {
+                out.insert(id, frame);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn init_text_clusters(&mut self, id: NodeId, skip_text: bool) {
+        let tag = self.dom.tag_name(id).unwrap_or("");
+        // 启用脚本的文档里 noscript 的内容是原始文本、不生成盒（层叠后计算值为 display: none）；
+        // 禁用脚本的文档（沙箱子框架）里它是普通元素，内容照常排版。
+        let hidden_noscript = tag == "noscript"
+            && self
+                .styles
+                .get(&id)
+                .is_none_or(|style| style.display == Display::None);
+        let skip = skip_text || is_skip_text_tag(tag) || hidden_noscript;
+        let children = self.dom.node(id).children.clone();
+        for c in children {
+            match &self.dom.node(c).kind {
+                NodeKind::Text(data) if !skip && !data.is_empty() => {
+                    let slices = segment_graphemes(data);
+                    let rects = vec![Vec::new(); slices.len()];
+                    self.text_clusters
+                        .insert(c, TextNodeClusters { slices, rects });
+                }
+                // 分页接续排版里本段可能不排的块，等真正排版时再切分（page_reflow.rs）。
+                NodeKind::Element { .. } if self.reflow_defers(id, c) => {}
+                NodeKind::Element { .. } => self.init_text_clusters(c, skip),
+                _ => {}
+            }
+        }
+    }
+
+    /// 块级子盒是否自成独立格式化上下文（弹性 / 网格 / 表格 / 多列 / 滚动容器 /
+    /// `flow-root` / 替换元素 / 正交书写模式）。其内部行盒的注解空白不外泄给兄弟。
+    pub(super) fn establishes_independent_fc(&self, id: NodeId) -> bool {
+        let style = self.style(id);
+        let parent_wm = self
+            .dom
+            .node(id)
+            .parent
+            .and_then(|p| self.styles.get(&p))
+            .map_or(style.writing_mode, |p| p.writing_mode);
+        matches!(style.display, Display::Flex | Display::InlineFlex)
+            || style.grid.active
+            || style.table.role == crate::style::TableRole::Table
+            || style.columns.active()
+            || style.flow_root
+            || style.overflow_scroll_or_clip
+            || style.writing_mode != parent_wm
+            // LayoutFieldset 与其匿名内容盒都建立独立格式化上下文。
+            || self.is_fieldset_container(id)
+            || crate::images::is_replaced(self.dom.tag_name(id))
+            || self.dom.tag_name(id) == Some("button")
+            // 表单控件按部件排版（Blink `IsLaidOutAsWidget`），始终自成格式化上下文。
+            || style.control.is_some()
+    }
+
+    /// 元素是否为块级盒（参与块格式化，而不是并入匿名块盒做行内格式化）。
+    /// 自身是流内块盒（`display: block` / `list-item` / `flex`，不浮动）。
+    pub(super) fn is_block_box(&self, id: NodeId) -> bool {
+        let style = self.style(id);
+        matches!(
+            style.display,
+            Display::Block | Display::ListItem | Display::Flex
+        ) && style.float == FloatSide::None
+    }
+
+    pub(super) fn is_block_level(&self, id: NodeId) -> bool {
+        if !matches!(self.dom.node(id).kind, NodeKind::Element { .. }) {
+            return false;
+        }
+        let style = self.style(id);
+        if matches!(
+            style.display,
+            Display::Block | Display::ListItem | Display::Flex
+        ) || (style.float != FloatSide::None
+            && !matches!(style.display, Display::None | Display::Contents))
+        {
+            return true;
+        }
+        // CSS 2 §9.2.1.1：行内后代中的流内块中断上下文。只包裹块的情形，
+        // 或整段都在同一行内容器里时，可直接复用匿名块分组，不拆散文字与它的样式。
+        if style.display != Display::Inline || crate::images::is_replaced(self.dom.tag_name(id)) {
+            return false;
+        }
+        let mut has_block = false;
+        let mut has_inline = false;
+        for &c in &self.dom.node(id).children {
+            if !self.participates_in_flow(c) {
+                continue;
+            }
+            // 行内元素里的浮动不拆开行内元素（Blink `LayoutInline::AddChild` 照常加入浮动），
+            // 它作为行内浮动留在行内格式化上下文里。
+            if self.is_float_box(c) {
+                continue;
+            }
+            if self.is_block_level(c) {
+                has_block = true;
+            } else if !self.is_empty_inline(c) {
+                has_inline = true;
+            }
+        }
+        if !has_block || !has_inline {
+            return has_block;
+        }
+        self.dom.node(id).parent.is_some_and(|parent| {
+            self.dom
+                .node(parent)
+                .children
+                .iter()
+                .all(|&sibling| sibling == id || !self.participates_in_flow(sibling))
+        })
+    }
+
+    /// 行内元素跨越块边界时，文字行上下多余行距不计入 getBoundingClientRect。
+    /// 先处理后代，父级取可见行内片段与流内块的并集，不对已布置的内容再次平移。
+    pub(super) fn resolve_split_inlines(&mut self) {
+        let split: Vec<NodeId> = self.split_inlines.iter().rev().copied().collect();
+        for id in split {
+            // 块包在行内的行内盒生成盒片段（Blink `AppendBlockInInline` 取消剔除）：
+            // 各匿名块的行与块所在的行依流顺序各是一段。此时盒矩形仍是按块排版的整宽矩形。
+            if let Some(&own) = self.box_rects.get(&id) {
+                let parts = self.block_in_inline_parts(id, own);
+                if parts.len() > 1 {
+                    self.tracks.fragments.insert(id, parts);
+                } else {
+                    self.tracks.fragments.remove(&id);
+                }
+            }
+            let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
+            let mut bounds: Option<Rect> = None;
+            let mut add = |r| bounds = Some(bounds.map_or(r, |b| union_rect(b, r)));
+            for child in children {
+                if !self.participates_in_flow(child) {
+                    continue;
+                }
+                if let Some(text) = self.text_clusters.get(&child) {
+                    text.rects.iter().flatten().copied().for_each(&mut add);
+                } else if let Some(&rect) = self.box_rects.get(&child) {
+                    add(rect);
+                }
+            }
+            if let Some(rect) = bounds {
+                self.box_rects.insert(id, rect);
+            }
+        }
+    }
+
+    /// Blink `InlineItem::IsEmptyItem`：行内盒的起止标签在没有行内方向起止边（外边距、边框、
+    /// 内边距）时是空项（`InlineItemsBuilder::AppendOpenTag` / `AppendCloseTag`），盒内也只有
+    /// 空项（可折叠空白、不生成盒的子节点、同样为空的行内盒）时整个盒不产生行内内容，
+    /// 所在行仍是空行（`LineInfo::IsEmptyLine`，没有行高）。块包在行内时，块前后只放着
+    /// 这类盒（如 `<picture>` 里的 `<source>`）的行与只放起止标签的行一样是零尺寸的空行。
+    pub(super) fn is_empty_inline(&self, id: NodeId) -> bool {
+        if !matches!(self.dom.node(id).kind, NodeKind::Element { .. }) {
+            return false;
+        }
+        let tag = self.dom.tag_name(id);
+        let style = self.style(id);
+        if style.display != Display::Inline
+            || crate::images::is_replaced(tag)
+            || matches!(tag, Some("br" | "wbr"))
+        {
+            return false;
+        }
+        let inline_sides = if style.writing_mode == WritingMode::HorizontalTb {
+            [1, 3]
+        } else {
+            [0, 2]
+        };
+        if inline_sides.iter().any(|&s| {
+            style.margin[s] != 0.
+                || style.margin_auto[s]
+                || style.padding[s] != 0.
+                || style.border_width[s] > 0.
+        }) {
+            return false;
+        }
+        self.dom
+            .node(id)
+            .children
+            .iter()
+            .all(|&c| !self.participates_in_flow(c) || self.is_empty_inline(c))
+    }
+
+    pub(super) fn participates_in_flow(&self, id: NodeId) -> bool {
+        match &self.dom.node(id).kind {
+            NodeKind::Element { .. } => {
+                self.style(id).display != Display::None && !self.is_out_of_flow(id)
+            }
+            NodeKind::Text(t) => t
+                .chars()
+                .any(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C')),
+            _ => false,
+        }
+    }
+
+    /// 展平 `display: contents` 子元素（CSS Display 3 §2.1：自身不生成盒，子节点直接参与父级流）。
+    pub(super) fn flatten_display_contents(&mut self, children: &[NodeId]) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::with_capacity(children.len());
+        for &c in children {
+            if self.is_out_of_flow(c) {
+                continue;
+            }
+            if matches!(self.dom.node(c).kind, NodeKind::Element { .. })
+                && self.style(c).display == Display::Contents
+            {
+                self.box_rects.insert(c, zero_rect());
+                let grand = self.dom.node(c).children.clone();
+                out.extend(self.flatten_display_contents(&grand));
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// 把与行内内容相邻的脱流兄弟放回到行内序列中（Blink `GetInlineRun`：紧挨行内内容的
+    /// 浮动与定位对象归入同一匿名块），供行内收集记下它们的静态位置。
+    pub(super) fn with_adjacent_oof(&self, children: &[NodeId]) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::with_capacity(children.len());
+        let siblings_oof = |id: NodeId, forward: bool| -> Vec<NodeId> {
+            let Some(parent) = self.dom.node(id).parent else {
+                return Vec::new();
+            };
+            let sibs = &self.dom.node(parent).children;
+            let Some(at) = sibs.iter().position(|&c| c == id) else {
+                return Vec::new();
+            };
+            let mut found: Vec<NodeId> = Vec::new();
+            if forward {
+                for &c in &sibs[at + 1..] {
+                    if !self.is_out_of_flow(c) {
+                        break;
+                    }
+                    found.push(c);
+                }
+            } else {
+                for &c in sibs[..at].iter().rev() {
+                    if !self.is_out_of_flow(c) {
+                        break;
+                    }
+                    found.push(c);
+                }
+                found.reverse();
+            }
+            found
+        };
+        for &c in children {
+            for o in siblings_oof(c, false) {
+                if !out.contains(&o) {
+                    out.push(o);
+                }
+            }
+            out.push(c);
+        }
+        if let Some(&last) = children.last() {
+            out.extend(siblings_oof(last, true));
+        }
+        out
+    }
+
+    /// 只读版 `display: contents` 展平（用于不修改 `box_rects` 的场景）。
+    pub(super) fn flatten_display_contents_readonly(&self, children: &[NodeId]) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::with_capacity(children.len());
+        for &c in children {
+            if self.is_out_of_flow(c) {
+                continue;
+            }
+            if matches!(self.dom.node(c).kind, NodeKind::Element { .. })
+                && self.style(c).display == Display::Contents
+            {
+                let grand = &self.dom.node(c).children;
+                out.extend(self.flatten_display_contents_readonly(grand));
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// 按 `box-sizing` 将指定轴尺寸转换为内容区尺寸（CSS Box Sizing 3 §4.1）。
+    pub(super) fn to_content_size(val: f64, padding_border: f64, box_sizing: BoxSizing) -> f64 {
+        match box_sizing {
+            BoxSizing::ContentBox => val.max(0.0),
+            BoxSizing::BorderBox => (val - padding_border).max(0.0),
+        }
+    }
+
+    /// 解析 `LengthOrAuto` 为像素值（尚未扣除 border-box 的 padding+border）。
+    pub(super) fn resolve_length_raw(
+        &self,
+        len: LengthOrAuto,
+        percent_base: Option<f64>,
+    ) -> Option<f64> {
+        match len {
+            LengthOrAuto::Auto => None,
+            LengthOrAuto::Px(v) => Some(v),
+            LengthOrAuto::Percent(p) => percent_base.map(|b| b * p / 100.0),
+            LengthOrAuto::Cqw(q) => Some(self.container_inline_width * q / 100.0),
+        }
+    }
+
+    /// 解析 `min-width` / `min-height` 对应内容区下限（不含 intrinsic 关键字时）。
+    pub(super) fn resolve_min_size_content(
+        &self,
+        min_s: MinSize,
+        percent_base: Option<f64>,
+        pb: f64,
+        box_sizing: BoxSizing,
+        intrinsic: Option<(f64, f64)>,
+    ) -> Option<f64> {
+        let raw = match min_s {
+            MinSize::Auto => return None,
+            MinSize::Px(v) => Some(v),
+            MinSize::Percent(p) => percent_base.map(|b| b * p / 100.0),
+            MinSize::Cqw(q) => Some(self.container_inline_width * q / 100.0),
+            MinSize::MinContent => return intrinsic.map(|(mn, _)| mn),
+            MinSize::MaxContent => return intrinsic.map(|(_, mx)| mx),
+        };
+        raw.map(|v| Self::to_content_size(v, pb, box_sizing))
+    }
+
+    /// 解析 `max-width` / `max-height` 对应内容区上限。
+    pub(super) fn resolve_max_size_content(
+        &self,
+        max_s: MaxSize,
+        percent_base: Option<f64>,
+        pb: f64,
+        box_sizing: BoxSizing,
+        intrinsic: Option<(f64, f64)>,
+    ) -> Option<f64> {
+        let raw = match max_s {
+            MaxSize::None => return None,
+            MaxSize::Px(v) => Some(v),
+            MaxSize::Percent(p) => percent_base.map(|b| b * p / 100.0),
+            MaxSize::Cqw(q) => Some(self.container_inline_width * q / 100.0),
+            MaxSize::MinContent => return intrinsic.map(|(mn, _)| mn),
+            MaxSize::MaxContent => return intrinsic.map(|(_, mx)| mx),
+            // 可用空间取包含块扣除边框与内边距后的内容区；未知时按 max-content。
+            MaxSize::FitContent => {
+                return intrinsic
+                    .map(|(mn, mx)| percent_base.map_or(mx, |b| mx.min(mn.max((b - pb).max(0.0)))))
+            }
+        };
+        raw.map(|v| Self::to_content_size(v, pb, box_sizing))
+    }
+
+    /// CSS Sizing 3 §3.2：行内轴 min / max 尺寸的固有尺寸关键字按元素自身内容区的
+    /// min-content / max-content 解析。排版前先求一次并缓存，避免约束阶段再次排版。
+    pub(super) fn prepare_size_keywords(&mut self, id: NodeId) {
+        if self.size_intrinsic.contains_key(&id) {
+            return;
+        }
+        let style = self.style(id);
+        let keyword_max = |m: MaxSize| {
+            matches!(
+                m,
+                MaxSize::MinContent | MaxSize::MaxContent | MaxSize::FitContent
+            )
+        };
+        let keyword_min = |m: MinSize| matches!(m, MinSize::MinContent | MinSize::MaxContent);
+        let vertical = style.writing_mode.is_vertical();
+        let (max_s, min_s) = if vertical {
+            (style.max_height, style.min_height)
+        } else {
+            (style.max_width, style.min_width)
+        };
+        // 块容器里 `width: auto` 的表单控件按 fit-content 取宽，同样需要内容的固有宽度。
+        if !keyword_max(max_s) && !keyword_min(min_s) && !self.control_fits_content(id) {
+            return;
+        }
+        let sizes = if vertical {
+            self.vertical_intrinsic_heights(id)
+        } else {
+            self.intrinsic_widths(id)
+        };
+        self.size_intrinsic.insert(id, sizes);
+    }
+
+    /// 将内容区宽度应用 `max-width` 与 `min-width` 约束（CSS 2.1 §10.4：min 优先于 max）。
+    pub(super) fn clamp_content_width(
+        &self,
+        w: f64,
+        style: &ComputedStyle,
+        containing: f64,
+        hp: f64,
+    ) -> f64 {
+        self.clamp_content_width_with(w, style, containing, hp, None)
+    }
+
+    /// 同 [`Self::clamp_content_width`]；`intrinsic` 为元素内容区的 `(min-content, max-content)`
+    /// 宽度，供 `min-content` / `max-content` / `fit-content` 关键字解析。
+    pub(super) fn clamp_content_width_with(
+        &self,
+        mut w: f64,
+        style: &ComputedStyle,
+        containing: f64,
+        hp: f64,
+        intrinsic: Option<(f64, f64)>,
+    ) -> f64 {
+        if let Some(max_w) = self.resolve_max_size_content(
+            style.max_width,
+            Some(containing),
+            hp,
+            style.box_sizing,
+            intrinsic,
+        ) {
+            w = w.min(max_w);
+        }
+        if let Some(min_w) = self.resolve_min_size_content(
+            style.min_width,
+            Some(containing),
+            hp,
+            style.box_sizing,
+            intrinsic,
+        ) {
+            w = w.max(min_w);
+        }
+        w.max(0.0)
+    }
+
+    /// 将内容区高度应用 `max-height` 与 `min-height` 约束（CSS 2.1 §10.7：min 优先于 max）。
+    pub(super) fn clamp_content_height(
+        &self,
+        h: f64,
+        style: &ComputedStyle,
+        containing_h: Option<f64>,
+        vp: f64,
+    ) -> f64 {
+        self.clamp_content_height_with(h, style, containing_h, vp, None)
+    }
+
+    /// 同 [`Self::clamp_content_height`]；`intrinsic` 为竖排元素内容区的固有高度。
+    pub(super) fn clamp_content_height_with(
+        &self,
+        mut h: f64,
+        style: &ComputedStyle,
+        containing_h: Option<f64>,
+        vp: f64,
+        intrinsic: Option<(f64, f64)>,
+    ) -> f64 {
+        if let Some(max_h) = self.resolve_max_size_content(
+            style.max_height,
+            containing_h,
+            vp,
+            style.box_sizing,
+            intrinsic,
+        ) {
+            h = h.min(max_h);
+        }
+        if let Some(min_h) = self.resolve_min_size_content(
+            style.min_height,
+            containing_h,
+            vp,
+            style.box_sizing,
+            intrinsic,
+        ) {
+            h = h.max(min_h);
+        }
+        h.max(0.0)
+    }
+
+    /// 按 CSS 2.1 §10.3.3 与 §10.4 求块盒内容区宽度，并返回解析后的左右外边距（处理 `margin: auto`）。
+    pub(super) fn resolve_block_width_and_margins(
+        &self,
+        id: NodeId,
+        style: &ComputedStyle,
+        containing: f64,
+    ) -> (f64, f64, f64) {
+        let hp =
+            style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
+        if let Some(&w) = self.width_override.get(&id) {
+            return (w, style.margin[3], style.margin[1]);
+        }
+        let ml = if style.margin_auto[3] {
+            0.0
+        } else {
+            style.margin[3]
+        };
+        let mr = if style.margin_auto[1] {
+            0.0
+        } else {
+            style.margin[1]
+        };
+        let intrinsic = self.size_intrinsic.get(&id).copied();
+        let raw_w = match self.resolve_length_raw(style.width, Some(containing)) {
+            Some(v) => Self::to_content_size(v, hp, style.box_sizing),
+            None => {
+                let stretch = (containing - ml - mr - hp).max(0.0);
+                // Blink `ShouldBlockContainerChildStretchAutoInlineSize`：表单控件不拉伸，
+                // 取 fit-content = min(max-content, max(min-content, 可用宽度))。
+                match intrinsic.filter(|_| self.control_fits_content(id)) {
+                    Some((min, max)) => max.min(min.max(stretch)),
+                    None => stretch,
+                }
+            }
+        };
+        let content_w = self.clamp_content_width_with(raw_w, style, containing, hp, intrinsic);
+        let border_w = content_w + hp;
+
+        // CSS 2.1 §10.3.3：宽度确定（或被 max-width 收缩）后，左右 `margin: auto` 平分剩余空间。
+        let (eff_ml, eff_mr) = if style.margin_auto[3] || style.margin_auto[1] {
+            let rem = (containing - border_w - ml - mr).max(0.0);
+            match (style.margin_auto[3], style.margin_auto[1]) {
+                (true, true) => (rem / 2.0, rem / 2.0),
+                (true, false) => (rem, mr),
+                (false, true) => (ml, rem),
+                (false, false) => (ml, mr),
+            }
+        } else {
+            (ml, mr)
+        };
+        (content_w, eff_ml, eff_mr)
+    }
+
+    /// CSS Transforms 1 §2：可变换元素是块级盒与原子行内级盒。非原子行内盒（非替换元素的
+    /// `display: inline`）与 `display: contents` 不受 transform 影响；行内的替换元素
+    /// （img / svg / canvas / iframe）是原子行内盒，照常变换。
+    pub(super) fn transformable(&self, id: NodeId) -> bool {
+        match self.style(id).display {
+            Display::Contents => false,
+            Display::Inline => crate::images::is_replaced(self.dom.tag_name(id)),
+            _ => true,
+        }
+    }
+
+    /// CSS Transforms 1（§4 transform、§5 transform-origin、§6 参照盒、§9.1 2D 变换函数）：布局结束后，
+    /// 按后序遍历对可变换元素的可见子树应用 2D 仿射变换
+    /// （百分比 `translate` 相对自身 border box、`scale()` 与 `transform-origin`）。
+    pub(super) fn apply_visual_transforms(&mut self, id: NodeId) {
+        if self.reflow_absent(id) {
+            return;
+        }
+        let display = self.style(id).display;
+        if display == Display::None {
+            return;
+        }
+        let children = self.dom.node(id).children.clone();
+        for c in children {
+            if matches!(self.dom.node(c).kind, NodeKind::Element { .. }) {
+                self.apply_visual_transforms(c);
+            }
+        }
+        if !self.transformable(id) {
+            return;
+        }
+        // 先看有没有变换再复制计算值：绝大多数元素没有变换，逐个复制整份样式很费。
+        let style = self.style(id);
+        if style.transforms.is_empty()
+            && style.rotated_surface.is_none()
+            && !style.has_general_transform()
+        {
+            return;
+        }
+        let style = style.clone();
+        let Some(border_rect) = self.box_rects.get(&id).copied() else {
+            return;
+        };
+        // 一般变换（旋转、斜切、矩阵、独立属性、3D）按 Blink 的变换属性节点整组 `push_transform`
+        // 就地绘制，L1 几何（含逐段矩形）在绘制后由 `map_general_geometry` 逐段映射。
+        if self.record_general_transform(id, &style, border_rect) {
+            return;
+        }
+        // 一般变换表示不了时，退回旧的旋转矢量表面（只描述 transform 列表与边框参照盒）。
+        let surface_ok = !matches!(style.transform3d(), Some(t) if !t.surface_compatible());
+        if let Some(sequence) = style.rotated_surface.as_deref().filter(|_| surface_ok) {
+            if let Some((bounds, surface)) = sequence.resolve(self.dom, id, &style, border_rect) {
+                self.box_rects.insert(id, bounds);
+                self.rotated.insert(id, surface);
+                return;
+            }
+            // 仍无法绘制时只映射几何：CSSOM View `getClientRects()` 把每段边框盒、
+            // 每个字素簇矩形分别映射成 quad 再取包围盒，跨行行内盒与跨栏块的每一段各自映射。
+            let map = |r: Rect| sequence.map_rect(&style, border_rect, r);
+            self.map_subtree_geometry(id, &map);
+            return;
+        }
+        let mut sx: f64 = 1.0;
+        let mut sy: f64 = 1.0;
+        let mut tx: f64 = 0.0;
+        let mut ty: f64 = 0.0;
+        for op in &style.transforms {
+            match op {
+                TransformOp::Translate(lx, ly) => {
+                    let dx = lx.resolve(Some(border_rect.width));
+                    let dy = ly.resolve(Some(border_rect.height));
+                    tx += sx * dx;
+                    ty += sy * dy;
+                }
+                TransformOp::Scale(fx, fy) => {
+                    sx *= *fx;
+                    sy *= *fy;
+                }
+            }
+        }
+        let is_identity = (sx - 1.0).abs() <= 1e-9
+            && (sy - 1.0).abs() <= 1e-9
+            && tx.abs() <= 1e-9
+            && ty.abs() <= 1e-9;
+        if is_identity {
+            return;
+        }
+        let ox = border_rect.x + style.transform_origin[0].resolve(Some(border_rect.width));
+        let oy = border_rect.y + style.transform_origin[1].resolve(Some(border_rect.height));
+        let page_tx = ox * (1.0 - sx) + tx;
+        let page_ty = oy * (1.0 - sy) + ty;
+        // 变换层的绘制原点对齐至 CSS 像素。文字的 x 仍含行内定位余数，
+        // 而 baseline_y 在进入本遍之前已对齐，故 y 只需补偿缩放中心的差。
+        // 不把这份绘制偏移写入 getBoundingClientRect 与字素簇几何。
+        // 纯平移时层内笔尖的分数部分可直接跨过变换边界，不引入额外取整。
+        let dx = if sx == 1. && sy == 1. {
+            0.
+        } else {
+            (border_rect.x + 0.5).floor() - border_rect.x
+        };
+        let dy = (border_rect.y + 0.5).floor() - border_rect.y;
+        self.transform_subtree(id, sx, sy, page_tx, page_ty, [dx, (1. - sy) * dy]);
+    }
+
+    /// 对整棵可见子树的 `box_rects` 与 `text_clusters` 应用轴对齐仿射变换 `(x' = sx*x + tx, y' = sy*y + ty)`。
+    pub(super) fn transform_subtree(
+        &mut self,
+        root: NodeId,
+        sx: f64,
+        sy: f64,
+        tx: f64,
+        ty: f64,
+        paint_delta: [f64; 2],
+    ) {
+        // 一般变换子树保持局部坐标，外层仿射并进它的矩阵。
+        if self.fold_into_general(root, (sx, sy, tx, ty), paint_delta) {
+            return;
+        }
+        self.display_items
+            .transform(root, sx, sy, tx + paint_delta[0], ty + paint_delta[1]);
+        let display = self.style(root).display;
+        if display == Display::None {
+            return;
+        }
+        if display != Display::Contents {
+            if let Some(surface) = self.rotated.get_mut(&root) {
+                surface.transform(sx, sy, tx + (1. - sx) * paint_delta[0], ty + paint_delta[1]);
+            }
+            if let Some(parts) = self.tracks.fragments.get_mut(&root) {
+                for part in parts {
+                    apply_affine_to_rect(part, sx, sy, tx, ty);
+                }
+            }
+            if let Some(rect) = self.box_rects.get_mut(&root) {
+                // 在局部坐标先对齐四边，再围绕同样对齐过的变换原点映射。
+                // 嵌套变换沿用子级映射结果，不再把中间坐标强行舍入。
+                let paint = self
+                    .paint_boxes
+                    .entry(root)
+                    .or_insert_with(|| crate::frame::snapped(*rect, 1.));
+                apply_affine_to_rect(
+                    paint,
+                    sx,
+                    sy,
+                    tx + (1. - sx) * paint_delta[0],
+                    ty + paint_delta[1],
+                );
+                apply_affine_to_rect(rect, sx, sy, tx, ty);
+            }
+        }
+        let children = self.dom.node(root).children.clone();
+        for c in children {
+            match self.dom.node(c).kind {
+                NodeKind::Element { .. } => self.transform_subtree(c, sx, sy, tx, ty, paint_delta),
+                NodeKind::Text(_) => {
+                    self.display_items.transform(
+                        c,
+                        sx,
+                        sy,
+                        tx + paint_delta[0],
+                        ty + paint_delta[1],
+                    );
+                    if let Some(tc) = self.text_clusters.get_mut(&c) {
+                        for rect_list in &mut tc.rects {
+                            for r in rect_list {
+                                apply_affine_to_rect(r, sx, sy, tx, ty);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
