@@ -33,12 +33,15 @@ pub(super) fn extend_bridge<'js>(
     shared: &Rc<Shared>,
     bridge: &Object<'js>,
 ) -> JsResult<()> {
-    let cache = Rc::new(RefCell::new(LayoutCache::default()));
     let functions: &[(&str, WebFn)] = &[
         ("layoutGeometryJson", native_layout_geometry_json),
         ("getComputedStyleJson", native_computed_style_json),
         ("getRectJson", native_rect_json),
         ("viewportJson", native_viewport_json),
+        ("pixelRatio", |ctx, sh, _, _| {
+            let dpr = with_inner(ctx, sh, |inner| inner.config.device_pixel_ratio)?;
+            Ok(Value::new_number(ctx.clone(), dpr))
+        }),
         ("parseHtmlDocument", native_parse_html_document),
         ("templateContent", native_template_content),
         ("setScrollOffset", native_set_scroll_offset),
@@ -48,10 +51,12 @@ pub(super) fn extend_bridge<'js>(
         ("matchMedia", native_match_media),
     ];
     for &(name, f) in functions {
+        if name == "pixelRatio" && !shared.state.borrow().config.live_viewport {
+            continue;
+        }
         let sh = Rc::clone(shared);
-        let cache = Rc::clone(&cache);
         let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-            f(&ctx, &sh, &cache, &args.0)
+            f(&ctx, &sh, &sh.layout_cache, &args.0)
         })?
         .with_name(name)?;
         bridge.set(name, func)?;

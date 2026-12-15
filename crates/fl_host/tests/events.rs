@@ -306,3 +306,112 @@ fn user_selection_respects_disabled_and_atomic_groups_without_losing_search() {
     assert!(has_text(&mut host, &page, "CdEf"));
     assert!(page.metadata["semantics"].to_string().contains("CdEf"));
 }
+
+/// 调整视口后先读取几何再改变 DOM，保证不会靠 DOM 变动碰巧刷新布局。
+#[test]
+fn scripts_measure_the_package_stylesheet_and_latest_view() {
+    struct Sheet;
+    impl ResourceProvider for Sheet {
+        fn read(&self, kind: ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+            match (kind,key) {
+                (ResourceKind::Stylesheet,"css/layout.css")=>Some(b"@font-face{font-family:A;src:url(../a.woff)}body{margin:0;font:12px A}#tap{width:50%;height:40px}#inner{width:50%;height:10px}".to_vec()),
+                (ResourceKind::Font,"a.woff")=>Some(include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec()),
+                _=>panic!("unregistered resource"),
+            }
+        }
+    }
+    let mut host = Endpoint::interactive(Arc::new(Sheet));
+    let html = r#"<!doctype html><link rel=stylesheet href="css/layout.css"><body><div id=tap><div id=inner></div></div><p id=out></p><script>
+    const tap=document.getElementById('tap'),inner=document.getElementById('inner'),out=document.getElementById('out');
+    const wide=matchMedia('(min-width: 350px)');
+    function measure(){
+      const width=inner.getBoundingClientRect().width;
+      out.textContent=[width,tap.offsetWidth,getComputedStyle(inner).width,wide.matches,window.innerWidth,devicePixelRatio].join('/');
+    }
+    measure();
+    tap.onclick=measure;
+    </script>"#;
+    let page = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":view(300)}),
+    )
+    .unwrap();
+    assert_eq!(
+        page.metadata["semantics"][0]["label"],
+        "75/150/75px/false/300/1"
+    );
+    let mut larger = view(400);
+    larger["dpr"] = json!(2);
+    let wide = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&page),"view":larger}),
+    )
+    .unwrap();
+    let clicked = call(
+        &mut host,
+        json!({"op":"activate","version":version(&wide),"x":20,"y":20}),
+    )
+    .unwrap();
+    assert_eq!(
+        clicked.metadata["semantics"][0]["label"],
+        "100/200/100px/true/400/2"
+    );
+}
+
+#[test]
+fn script_measurement_after_dom_writes_keeps_the_same_package_boundary() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let html = r#"<!doctype html><style>@font-face{font-family:A;src:url(a.woff)}body{margin:0;font:12px A}#outer{width:50%}#child{width:50%}</style>
+    <div id=outer><div id=child>word</div></div><p id=out></p>
+    <script>const child=document.getElementById('child');
+    const before=child.offsetWidth;
+    document.getElementById('outer').style.width='80%';
+    const after=child.offsetWidth;
+    document.getElementById('out').textContent=before+' to '+after;
+    </script>"#;
+    let page = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":view(300)}),
+    )
+    .unwrap();
+    assert!(has_text(&mut host, &page, "75 to 120"));
+}
+
+#[test]
+fn synchronous_layout_and_paint_share_fonts_only_for_one_command() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Counter(AtomicUsize);
+    impl ResourceProvider for Counter {
+        fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Assets.read(kind, key, limit)
+        }
+    }
+    let source = Arc::new(Counter::default());
+    let mut host = Endpoint::interactive(source.clone());
+    let html = r#"<!doctype html><style>@font-face{font-family:A;src:url(a.woff)}body{margin:0;font:16px A}</style><div id=box style="height:50px">text</div><script>
+    const box=document.getElementById('box');
+    function measure(){box.style.width='50%'; const n=box.offsetWidth;box.style.width='75%';box.textContent=n+'/'+box.offsetWidth}
+    measure();box.onclick=measure;
+    </script>"#;
+    let page = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":view(300)}),
+    )
+    .unwrap();
+    assert_eq!(page.metadata["semantics"][0]["label"], "150/225");
+    assert_eq!(source.0.load(Ordering::Relaxed), 1);
+    let next = call(
+        &mut host,
+        json!({"op":"activate","version":version(&page),"x":6,"y":6}),
+    )
+    .unwrap();
+    assert_eq!(source.0.load(Ordering::Relaxed), 2);
+    call(
+        &mut host,
+        json!({"op":"reflow","version":version(&next),"view":view(320)}),
+    )
+    .unwrap();
+    assert_eq!(source.0.load(Ordering::Relaxed), 3);
+}

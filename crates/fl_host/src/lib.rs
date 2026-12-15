@@ -8,7 +8,7 @@ use fl_engine::{
     fonts::FontRegistry,
     frame::Frame,
     layout::LayoutOutput,
-    local_resource::ResourceRoot,
+    local_resource::{ResourceRoot, ScriptReads},
     pipeline::{render_host_tree, Axes, HostFrame},
     style::MatrixInjection,
     RenderOptions,
@@ -153,6 +153,29 @@ struct Document {
     snapshot: Snapshot,
 }
 
+impl View {
+    fn layout_options(&self, document: u64) -> (RenderOptions, Axes<'_>) {
+        let opts = RenderOptions {
+            case_id: format!("host/{document}"),
+            viewport_width: self.width,
+            viewport_height: self.height,
+            device_pixel_ratio: self.dpr,
+            font_size_px: self.font_size,
+            line_height: self.line_height.clone(),
+            matrix_injection: MatrixInjection::Layer,
+            hyphen_data_dir: None,
+            resource_root: None,
+        };
+        let axes = Axes {
+            writing_mode: &self.writing_mode,
+            theme: &self.theme,
+            scale: self.scale,
+        };
+
+        (opts, axes)
+    }
+}
+
 fn render(
     parsed: &ParsedDocument,
     root: &Resources,
@@ -160,23 +183,9 @@ fn render(
     version: Version,
     scroll: [f64; 2],
     rasters: fl_engine::RasterCache,
+    reads: Option<&ScriptReads>,
 ) -> Result<Snapshot, Error> {
-    let opts = RenderOptions {
-        case_id: format!("host/{}", version.document),
-        viewport_width: view.width,
-        viewport_height: view.height,
-        device_pixel_ratio: view.dpr,
-        font_size_px: view.font_size,
-        line_height: view.line_height.clone(),
-        matrix_injection: MatrixInjection::Layer,
-        hyphen_data_dir: None,
-        resource_root: None,
-    };
-    let axes = Axes {
-        writing_mode: &view.writing_mode,
-        theme: &view.theme,
-        scale: view.scale,
-    };
+    let (opts, axes) = view.layout_options(version.document);
     let mut document = parsed.clone();
     if scroll != [0., 0.] {
         document
@@ -194,7 +203,7 @@ fn render(
         &root.dir,
         &opts,
         &axes,
-        root.source.clone(),
+        reads.map_or(&root.source, ScriptReads::root).clone(),
         root.frames.as_deref(),
     )
     .map_err(Error::Render)?;
@@ -278,6 +287,7 @@ impl Session {
         self.load_parsed(
             DomTree::parse_document_scripting(html, false),
             root,
+            None,
             view,
             prepare,
         )
@@ -287,6 +297,7 @@ impl Session {
         &mut self,
         parsed: ParsedDocument,
         root: Resources,
+        reads: Option<&ScriptReads>,
         view: View,
         prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -298,7 +309,15 @@ impl Session {
             document,
             revision: 0,
         };
-        let snapshot = render(&parsed, &root, view, version, [0., 0.], Default::default())?;
+        let snapshot = render(
+            &parsed,
+            &root,
+            view,
+            version,
+            [0., 0.],
+            Default::default(),
+            reads,
+        )?;
         let reply = prepare(&snapshot)?;
         self.document = Some(Document {
             parsed,
@@ -398,6 +417,7 @@ impl Session {
                 next,
                 scroll,
                 doc.snapshot.rasters.clone(),
+                None,
             )?,
         };
         let reply = prepare(&snapshot)?;
@@ -593,6 +613,7 @@ mod tests {
                 v,
                 offset,
                 Default::default(),
+                None,
             )
             .unwrap();
             let fast = s.snapshot(v).unwrap();

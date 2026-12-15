@@ -460,9 +460,13 @@ pub(crate) fn layout_for_script(
     base_dir: &Path,
     opts: &RenderOptions,
     axes: &Axes<'_>,
+    package: Option<&crate::local_resource::ResourceRoot>,
 ) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
     check_matrix(opts, axes)?;
-    let env = FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?;
+    let env = match package {
+        Some(root) => FrameEnv::with_root(axes, RasterMode::Portable, opts, root.clone())?,
+        None => FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?,
+    };
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
     let computed = styled.styles.clone();
     let (output, _scene, _) =

@@ -78,7 +78,7 @@ Set-Location bindings/flutter/example
 flutter test --no-pub tool/diagnostics_test.dart
 ```
 
-另设 `FL_TEST_MDX_REFERENCE` 后，[整组首帧对照](example/tool/mdx_comparison.dart)读取该目录下 dict/mdx 的 360 × 640、DPR 2 横排浅色参考 JSON 与 PNG。测试还会执行本仓库 release 版 fl-engine，逐页记录宿主相对命令行的不同像素数。只运行受版本控制的原创语料，测试用的包键清单不应用于真实词典。
+另设 `FL_TEST_MDX_REFERENCE` 后，[整组首帧对照](example/tool/mdx_comparison.dart)读取该目录下 dict/mdx 的 360 × 640、DPR 2 横排浅色参考 JSON 与 PNG。测试还会执行本仓库 release 版 fl-engine。要求所有首帧和 7 页的 8 次点击与命令行逐像素相同。测试包使用锁定的 Noto Serif、Noto Sans SC、Noto Sans JP 和 Noto Sans Hebrew。与 Chrome 的像素差异另计。只运行受版本控制的原创语料，测试用的包键清单不应用于真实词典。
 
 ```powershell
 # 仓库根目录

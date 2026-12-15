@@ -208,7 +208,12 @@ void main() {
     final fonts =
         Platform.environment['FL_TEST_FONTS'] ?? '$root/conformance/fonts';
     final files = <(String, String), Uint8List>{};
-    for (final name in ['NotoSerif.ttf', 'NotoSansSC.ttf', 'NotoSansJP.ttf']) {
+    for (final name in [
+      'NotoSerif.ttf',
+      'NotoSansSC.ttf',
+      'NotoSansJP.ttf',
+      'NotoSansHebrew.ttf'
+    ]) {
       files[('font', 'files/$name')] =
           await File('$fonts/files/$name').readAsBytes();
     }
@@ -219,6 +224,7 @@ void main() {
             files.keys.any((k) => line.contains(k.$2)))
         .join('\n'));
     const jquery = 'vendor/jquery-3.7.1.min.js';
+    final fontReads = <String>[];
     files[('script', jquery)] =
         await File('${corpus.path}/$jquery').readAsBytes();
     final host = await PreviewTransport.start(
@@ -226,6 +232,7 @@ void main() {
             '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
         interactive: true,
         read: (kind, key, limit) async {
+          if (kind == 'font') fontReads.add(key);
           final bytes = files[(kind, key)];
           return bytes != null && bytes.length <= limit ? bytes : null;
         });
@@ -283,6 +290,7 @@ void main() {
             }
           });
       if (comparison != null) {
+        fontReads.clear();
         final probe = await host.send({
           'protocol': 1,
           'request': {
@@ -294,11 +302,13 @@ void main() {
             'view': const FlSettings(size: ui.Size(360, 640), dpr: 2).toJson()
           }
         });
+        expect(fontReads, isNotEmpty, reason: name);
+        expect(fontReads.toSet().length, fontReads.length, reason: name);
         final stats =
             FlDiagnostics.fromJson(probe['diagnostics'], scripts: true);
         expect(stats.staticFallback, isFalse, reason: name);
         expect(stats.resourceErrors + stats.permissionDenied, 0, reason: name);
-        await comparison.check(file, probe);
+        await comparison.check(file, probe, host);
       }
       final page = await load('load_resilient');
       expect(page['png'], isA<String>().having((v) => v.isNotEmpty, '非空', true),

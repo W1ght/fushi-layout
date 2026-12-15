@@ -269,6 +269,8 @@ pub struct ScriptConfig {
     pub scripting: bool,
     /// 仅允许在宿主激活期间请求离线音频。默认不安装媒体接口，保持现有对照环境。
     pub media_requests: bool,
+    /// 主文档可以在保留脚本会话的同时更新设备像素比。
+    pub live_viewport: bool,
     /// 每个会话独立的 pycmd 精确白名单。空集不安装入口。
     pub card_commands: std::collections::BTreeSet<String>,
     /// 同步布局提供者（排版引擎）：设置后 `getBoundingClientRect` / `offset*` / `client*` /
@@ -320,6 +322,7 @@ impl Default for ScriptConfig {
             realtime: false,
             scripting: true,
             media_requests: false,
+            live_viewport: false,
             card_commands: Default::default(),
             layout_provider: None,
             max_sync_layouts: 64,
@@ -888,6 +891,21 @@ impl ScriptSession {
         }
     }
 
+    /// 在下次脚本任务前更新宿主布局环境，避免纯视口变化复用旧 DOM 代的几何。
+    pub fn sync_layout(
+        &mut self,
+        provider: Arc<dyn crate::layout_bridge::LayoutProvider>,
+        dpr: f64,
+    ) -> Result<(), String> {
+        if !dpr.is_finite() || dpr <= 0. {
+            return Err("像素比无效".into());
+        }
+        match self.call(Request::SyncLayout(provider, dpr))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
     /// 同步已绘制视口。供没有同步排版提供者的宿主使用，不产生滚动事件。
     pub fn sync_viewport(
         &mut self,
@@ -1170,6 +1188,7 @@ enum Request {
     RunDocumentScripts,
     Click(String),
     SetValue(String, String),
+    SyncLayout(Arc<dyn crate::layout_bridge::LayoutProvider>, f64),
     SyncViewport {
         size: [f64; 2],
         range: [[f64; 2]; 2],
@@ -1616,6 +1635,7 @@ impl Guard {
 
 /// 工作线程内原生桥与 Rust 宿主共享的状态。
 struct Shared {
+    layout_cache: RefCell<crate::layout_bridge::LayoutCache>,
     state: RefCell<HostInner>,
     guard: Rc<Guard>,
     /// 垫片交出的 `(message) => new DOMException(message, 'InvalidStateError')`，原生函数遇到
@@ -1996,6 +2016,7 @@ impl Worker {
         let time_origin = clock.now_ms();
         let max_error_bytes = config.max_error_bytes;
         let shared = Rc::new(Shared {
+            layout_cache: Default::default(),
             guard,
             invalid_node_error: RefCell::new(None),
             agent: Rc::clone(agent),
@@ -2136,6 +2157,13 @@ impl Worker {
             Request::SetValue(set_value, value) => self
                 .interact(&Step::SetValue { set_value, value }, false)
                 .map(Reply::Bool),
+            Request::SyncLayout(provider, dpr) => {
+                let mut inner = self.shared.state.borrow_mut();
+                inner.config.layout_provider = Some(provider);
+                inner.config.device_pixel_ratio = dpr;
+                self.shared.layout_cache.replace(Default::default());
+                Ok(Reply::Count(0))
+            }
             Request::SyncViewport {
                 size,
                 range,
@@ -3353,6 +3381,12 @@ fn install_shim<'js>(
     let bridge = build_native_bridge(ctx, shared)?;
     let mut source = dom_shim_source(&shared.state.borrow().config);
     // 只组合编译时内置的代码。未启用的会话不分配新增类、闭包或原生桥。
+    if shared.state.borrow().config.live_viewport {
+        source = std::borrow::Cow::Owned(source.replace(
+            "/* HOST_VIEWPORT */",
+            "defineAccessor(global, 'devicePixelRatio', () => native.pixelRatio(), undefined);",
+        ));
+    }
     if shared.state.borrow().config.media_requests {
         source = std::borrow::Cow::Owned(
             source

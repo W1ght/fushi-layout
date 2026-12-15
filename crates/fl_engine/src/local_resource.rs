@@ -57,21 +57,39 @@ struct FontBytes {
 struct TreeProvider {
     source: std::sync::Arc<dyn ResourceProvider>,
     fonts: std::sync::Mutex<FontBytes>,
+    active: std::sync::Mutex<bool>,
+    fallback: Vec<crate::fonts::LoadedFont>,
+}
+
+impl TreeProvider {
+    fn new(source: std::sync::Arc<dyn ResourceProvider>) -> Self {
+        Self {
+            fallback: source.fallback_fonts().to_vec(),
+            source,
+            fonts: Default::default(),
+            active: std::sync::Mutex::new(true),
+        }
+    }
 }
 
 impl ResourceProvider for TreeProvider {
     fn fallback_fonts(&self) -> &[crate::fonts::LoadedFont] {
-        self.source.fallback_fonts()
+        &self.fallback
     }
 
     fn read(&self, kind: ResourceKind, key: &str, max: u64) -> Option<Vec<u8>> {
+        // 限时脚本可能在宿主放弃等待后才结束。关掉本次回调前先等已发出的读取返回。
+        let active = self.active.lock().ok()?;
+        if !*active {
+            return None;
+        }
         if kind != ResourceKind::Font {
             return self.source.read(kind, key, max);
         }
         if let Some(data) = self.fonts.lock().ok()?.entries.get(key) {
             return (data.len() as u64 <= max).then(|| data.clone());
         }
-        // 调用包提供方时不持有锁。容量只限制缓存，超出时仍按原规则读取。
+        // 调用包提供方时不持有字体缓存锁。容量只限制缓存，超出时仍按原规则读取。
         let data = self.source.read(kind, key, max)?;
         let mut fonts = self.fonts.lock().ok()?;
         if !data.is_empty()
@@ -87,6 +105,29 @@ impl ResourceProvider for TreeProvider {
     }
 }
 
+/// 仅由发起脚本调用的宿主持有。释放后，超时退出中的脚本不能再读取包。
+#[must_use]
+pub struct ScriptReads {
+    provider: std::sync::Arc<TreeProvider>,
+    root: ResourceRoot,
+}
+impl ScriptReads {
+    /// 最终绘制沿用当前命令已加载的字体，不得把此根存入后续文档状态。
+    pub fn root(&self) -> &ResourceRoot {
+        &self.root
+    }
+}
+impl Drop for ScriptReads {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.provider.active.lock() {
+            *active = false;
+            if let Ok(mut cache) = self.provider.fonts.lock() {
+                *cache = FontBytes::default();
+            }
+        }
+    }
+}
+
 /// 文件根与宿主包互斥。包内资源不可交给文件系统。
 #[derive(Clone)]
 pub struct ResourceRoot {
@@ -94,6 +135,7 @@ pub struct ResourceRoot {
     provider: Option<std::sync::Arc<dyn ResourceProvider>>,
     images: bool,
     validate_images: bool,
+    tree_cache: bool,
 }
 
 impl std::fmt::Debug for ResourceRoot {
@@ -116,6 +158,7 @@ impl ResourceRoot {
             provider: None,
             images: false,
             validate_images: false,
+            tree_cache: false,
         }
     }
 
@@ -132,6 +175,7 @@ impl ResourceRoot {
             provider: Some(provider),
             images: true,
             validate_images: false,
+            tree_cache: false,
         }
     }
 
@@ -155,12 +199,23 @@ impl ResourceRoot {
         true
     }
 
+    /// 只在脚本调用期间提供当前包，不允许切换到目录读取。
+    pub(crate) fn script_resources(&self) -> Option<(Self, ScriptReads)> {
+        let source = self.provider.clone()?;
+        let provider = std::sync::Arc::new(TreeProvider::new(source));
+        let mut root = self.clone();
+        root.provider = Some(provider.clone());
+        root.tree_cache = true;
+        Some((root.clone(), ScriptReads { root, provider }))
+    }
+
     pub(crate) fn share_tree_fonts(mut self) -> Self {
+        if self.tree_cache {
+            return self;
+        }
+        self.tree_cache = true;
         self.provider = self.provider.map(|source| {
-            std::sync::Arc::new(TreeProvider {
-                source,
-                fonts: Default::default(),
-            }) as std::sync::Arc<dyn ResourceProvider>
+            std::sync::Arc::new(TreeProvider::new(source)) as std::sync::Arc<dyn ResourceProvider>
         });
         self
     }
@@ -348,6 +403,38 @@ fn is_plain_local(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_access_ends_with_the_host_call_even_for_cached_fonts() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        #[derive(Default)]
+        struct Pack(AtomicUsize);
+        impl ResourceProvider for Pack {
+            fn read(&self, _: ResourceKind, _: &str, _: u64) -> Option<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(vec![1, 2])
+            }
+        }
+        let pkg = Arc::new(Pack::default());
+        let root = ResourceRoot::package(pkg.clone());
+        let (worker, reads) = root.script_resources().unwrap();
+        let file = Path::new("a.ttf");
+        assert!(worker.bytes(ResourceKind::Font, file, 10).is_some());
+        assert!(worker.bytes(ResourceKind::Font, file, 1).is_none());
+        drop(reads);
+        assert!(worker.bytes(ResourceKind::Font, file, 10).is_none());
+        assert!(worker
+            .bytes(ResourceKind::Stylesheet, Path::new("b.css"), 10)
+            .is_none());
+        assert_eq!(pkg.0.load(Ordering::Relaxed), 1);
+        assert!(root.bytes(ResourceKind::Font, file, 10).is_some());
+        assert!(ResourceRoot::new(Path::new("."))
+            .script_resources()
+            .is_none());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir =

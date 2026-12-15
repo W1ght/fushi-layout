@@ -51,6 +51,7 @@ pub struct EngineLayout {
     /// 会话的工作线程里同步调用，那里只有初始后端；不带过去，脚本读到的几何会按另一种前进宽度
     /// 断行，与渲染不一致（`--glyph-metrics freetype` 时实测断行不同）。
     glyph_metrics: GlyphMetricsBackend,
+    package: Option<crate::local_resource::ResourceRoot>,
     memo: Arc<Mutex<Vec<(String, LayoutSnapshot)>>>,
 }
 
@@ -69,8 +70,22 @@ impl EngineLayout {
             theme: axes.theme.to_owned(),
             scale: axes.scale,
             glyph_metrics: glyph_metrics::backend(),
+            package: None,
             memo: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// 交互主文档只按宿主给出的包读取资源。保留返回的读权限直到本次调用完成。
+    pub fn for_package(
+        base_dir: PathBuf,
+        opts: RenderOptions,
+        axes: &Axes<'_>,
+        root: &crate::local_resource::ResourceRoot,
+    ) -> Option<(Self, crate::local_resource::ScriptReads)> {
+        let (package, reads) = root.script_resources()?;
+        let mut layout = Self::with_axes(base_dir, opts, axes);
+        layout.package = Some(package);
+        Some((layout, reads))
     }
 
     fn compute(&self, html: &str) -> Result<LayoutSnapshot, String> {
@@ -81,7 +96,13 @@ impl EngineLayout {
             scale: self.scale,
         };
         let (output, styled_dom, styles) = glyph_metrics::with_backend(self.glyph_metrics, || {
-            layout_for_script(document, &self.base_dir, &self.opts, &axes)
+            layout_for_script(
+                document,
+                &self.base_dir,
+                &self.opts,
+                &axes,
+                self.package.as_ref(),
+            )
         })?;
         let paths = element_paths(&styled_dom);
         let mut elements = HashMap::new();
@@ -107,6 +128,13 @@ impl EngineLayout {
 
 impl LayoutProvider for EngineLayout {
     fn layout(&self, html: &str) -> Result<LayoutSnapshot, String> {
+        if self.package.is_some() {
+            // 宿主会话只保留脚本桥的最近一次快照，避免积累 32 份动态页面。
+            if html.len() > 4 * 1024 * 1024 {
+                return Err("同步排版文档超限".into());
+            }
+            return self.compute(html);
+        }
         if let Ok(memo) = self.memo.lock() {
             if let Some((_, hit)) = memo.iter().find(|(k, _)| k == html) {
                 return Ok(hit.clone());

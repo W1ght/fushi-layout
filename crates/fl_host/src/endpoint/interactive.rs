@@ -3,6 +3,7 @@ use super::{frames::Page, Endpoint, Reply};
 use crate::{Error, Session, Version, View};
 use fl_engine::{
     dom::{DomTree, ParsedDocument},
+    local_resource::ScriptReads,
     style::unsupported,
 };
 use fl_script::{HostAction, ScriptConfig, ScriptSession};
@@ -39,6 +40,26 @@ pub(super) fn failed(_: String) -> Error {
     Error::Render("脚本会话失败".into())
 }
 
+/// 只有主文档启用同步布局。每次事件按当前已发布视图更新，不向脚本暴露目录。
+fn sync_layout(
+    js: &mut ScriptSession,
+    root: &crate::Resources,
+    view: &View,
+    document: u64,
+) -> Result<ScriptReads, Error> {
+    let (opts, axes) = view.layout_options(document);
+    let (layout, reads) = fl_engine::script_layout::EngineLayout::for_package(
+        root.dir.clone(),
+        opts,
+        &axes,
+        &root.source,
+    )
+    .ok_or(Error::InvalidRoot)?;
+    js.sync_layout(std::sync::Arc::new(layout), view.dpr)
+        .map_err(failed)?;
+    Ok(reads)
+}
+
 impl Endpoint {
     /// 同一个资源包上允许显式请求运行脚本。常规 load 仍关闭脚本。
     pub fn interactive(provider: std::sync::Arc<dyn crate::ResourceProvider>) -> Self {
@@ -66,9 +87,11 @@ impl Endpoint {
         frames: Option<String>,
     ) -> Result<Reply, Error> {
         let mut root = self.root.clone();
-        let (parsed, scripts) =
+        let (parsed, scripts, reads) =
             self.prepare_interactive(html, &view, realtime, preloads, frames, &mut root)?;
-        let reply = self.session.load_parsed(parsed, root, view, Self::frame)?;
+        let reply = self
+            .session
+            .load_parsed(parsed, root, Some(&reads), view, Self::frame)?;
         self.scripts = scripts;
         Ok(reply)
     }
@@ -91,8 +114,14 @@ impl Endpoint {
         let (result, report) = unsupported::collect(|| {
             if scripts {
                 match self.prepare_interactive(html, &view, false, preloads, frames, &mut root) {
-                    Ok((parsed, running)) => {
-                        let reply = self.session.load_parsed(parsed, root, view, Self::frame)?;
+                    Ok((parsed, running, reads)) => {
+                        let reply = self.session.load_parsed(
+                            parsed,
+                            root,
+                            Some(&reads),
+                            view,
+                            Self::frame,
+                        )?;
                         self.scripts = running;
                         return Ok(reply);
                     }
@@ -126,7 +155,7 @@ impl Endpoint {
         preloads: &[String],
         frames: Option<String>,
         root: &mut crate::Resources,
-    ) -> Result<(ParsedDocument, Scripts), Error> {
+    ) -> Result<(ParsedDocument, Scripts, ScriptReads), Error> {
         if self.session.closed {
             return Err(Error::Closed);
         }
@@ -186,12 +215,14 @@ impl Endpoint {
             script_sources: Some(sources),
             realtime,
             media_requests: true,
+            live_viewport: true,
             card_commands: self.card_commands.clone(),
             device_pixel_ratio: view.dpr,
             ..ScriptConfig::default()
         };
         let mut page = Page::new(html, config, root, key).map_err(failed)?;
         let js = page.main();
+        let reads = sync_layout(js, root, view, 0)?;
         js.sync_viewport([view.width, view.height], [[0.; 2]; 2], [0.; 2])
             .map_err(failed)?;
         page.load().map_err(failed)?;
@@ -209,7 +240,7 @@ impl Endpoint {
             None
         };
         let parsed = page.snapshot(root)?;
-        Ok((parsed, Scripts::Running(Box::new(page), timeline)))
+        Ok((parsed, Scripts::Running(Box::new(page), timeline), reads))
     }
 
     pub(super) fn tick(&mut self, version: Version, elapsed_ms: u64) -> Result<Reply, Error> {
@@ -319,6 +350,12 @@ impl Endpoint {
             unreachable!()
         };
         let js = page.main();
+        let reads = sync_layout(
+            js,
+            &self.session.current(version)?.root,
+            &current.view,
+            version.document,
+        )?;
         js.sync_viewport(
             [current.view.width, current.view.height],
             g.viewport_scroll_range,
@@ -337,7 +374,7 @@ impl Endpoint {
         if !activated && !actions.is_empty() {
             return Err(Error::InvalidRequest);
         }
-        let mut reply = publish(&mut self.session, version, &mut page)?;
+        let mut reply = publish(&mut self.session, version, &mut page, &reads)?;
         if let Some(action) = actions.first() {
             reply.metadata["action"] = match action {
                 HostAction::PlaySound(key) => json!({"kind":"sound","target":key}),
@@ -350,7 +387,12 @@ impl Endpoint {
     }
 }
 
-fn publish(session: &mut Session, version: Version, page: &mut Page) -> Result<Reply, Error> {
+fn publish(
+    session: &mut Session,
+    version: Version,
+    page: &mut Page,
+    reads: &ScriptReads,
+) -> Result<Reply, Error> {
     let doc = session.current(version)?;
     let next = Version {
         revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
@@ -370,6 +412,7 @@ fn publish(session: &mut Session, version: Version, page: &mut Page) -> Result<R
         next,
         [0., 0.],
         doc.snapshot.rasters.clone(),
+        Some(reads),
     )?;
     // 当帧使用脚本序列化的滚动值。后续重排从最新快照取偏移，防止旧属性覆盖零位置。
     parsed

@@ -35,7 +35,7 @@ try {
     Copy-Item -LiteralPath 'conformance/fonts/fonts.css' -Destination "$pack/fonts"
     Copy-Item -LiteralPath 'conformance/corpus/dict/mdx/styled-entry.html' -Destination $pack
     $manifest = Get-Content conformance/fonts/fonts.json -Raw -Encoding utf8 | ConvertFrom-Json
-    $required = @('NotoSansJP.ttf', 'NotoSansSC.ttf', 'NotoSerif.ttf')
+    $required = @('NotoSansJP.ttf', 'NotoSansSC.ttf', 'NotoSerif.ttf', 'NotoSansHebrew.ttf')
     foreach ($name in $required) {
         $record = @($manifest.files | Where-Object { $_.file -eq $name })
         $file = "conformance/fonts/files/$name"
