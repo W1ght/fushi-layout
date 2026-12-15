@@ -24,7 +24,8 @@ final class PreviewTransport implements FlTransport {
       {String? executable,
       String? resourceRoot,
       ReadResource? read,
-      bool interactive = false}) async {
+      bool interactive = false,
+      bool cardDemo = false}) async {
     final String base = File(Platform.resolvedExecutable).parent.path;
     final String exe = executable ?? '$base/fl_view_host.exe';
     final String fonts = resourceRoot ?? '$base/fonts';
@@ -32,11 +33,14 @@ final class PreviewTransport implements FlTransport {
       throw ArgumentError('预览需要绝对路径');
     if (read != null && resourceRoot != null) throw ArgumentError('资源根与包回调互斥');
     if (interactive && read == null) throw ArgumentError('交互预览必须使用包回调');
-    final source = interactive
-        ? '--interactive'
-        : read == null
-            ? fonts
-            : '--package';
+    if (cardDemo && !interactive) throw ArgumentError('卡面演示需要交互端点');
+    final source = cardDemo
+        ? '--card-demo'
+        : interactive
+            ? '--interactive'
+            : read == null
+                ? fonts
+                : '--package';
     return PreviewTransport._(await Process.start(exe, [source]), read);
   }
 

@@ -5,7 +5,7 @@ import 'dart:ui' as ui;
 import 'fushi_layout.dart';
 
 /// 动作始终只是请求。应用须核对目标是否属于当前包，不能将它交给系统直接打开。
-enum FlActionKind { sound, entry }
+enum FlActionKind { sound, entry, pycmd }
 
 typedef FlAction = ({FlActionKind kind, String target});
 
@@ -211,11 +211,8 @@ final class FlSession {
       if (raw case {'kind': String kind, 'target': String target}) {
         if (target.isNotEmpty &&
             utf8.encode(target).length <= 4096 &&
-            (kind == 'sound' || kind == 'entry')) {
-          action = (
-            kind: kind == 'sound' ? FlActionKind.sound : FlActionKind.entry,
-            target: target
-          );
+            (kind == 'sound' || kind == 'entry' || kind == 'pycmd')) {
+          action = (kind: FlActionKind.values.byName(kind), target: target);
           return;
         }
       }
@@ -223,6 +220,22 @@ final class FlSession {
     });
     return (page: page, action: action);
   }
+
+  /// 在当前帧内的表单控件提交最终值。宿主负责输入法预编辑，不将预编辑文本发给页面。
+  Future<FlRaster> setValue(FlVersion v, ui.Offset point, String value) =>
+      _render({
+        'op': 'set_value',
+        'version': _version(v),
+        'x': point.dx,
+        'y': point.dy,
+        'value': value
+      }, validate: (page, data) {
+        if (page.version.document != v.document ||
+            page.version.revision != v.revision + 1 ||
+            data.containsKey('action')) {
+          throw const FormatException('控件回复版本或动作无效');
+        }
+      });
 
   Future<FlRaster> reflow(FlVersion v, FlSettings view) =>
       _render({'op': 'reflow', 'version': _version(v), 'view': view.toJson()});
@@ -238,7 +251,8 @@ final class FlSession {
         return FlMark(
             FlOverlay.fromCommands(version, data['overlay'] as List<dynamic>),
             data['matches'] as int,
-            data['caret']?['offset'] as int?);
+            data['caret']?['offset'] as int?,
+            data['field'] as String?);
       });
 
   Future<FlMark> hit(FlVersion v, ui.Offset point) =>
@@ -267,7 +281,8 @@ final class FlSession {
 }
 
 class FlMark {
-  const FlMark(this.overlay, this.matches, this.offset);
+  const FlMark(this.overlay, this.matches, this.offset, [this.field]);
+  final String? field;
   final FlOverlay overlay;
   final int matches;
   final int? offset;

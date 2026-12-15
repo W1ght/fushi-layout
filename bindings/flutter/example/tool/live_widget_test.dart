@@ -9,6 +9,66 @@ import 'package:fl_view_example/preview_transport.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 
 void main() {
+  testWidgets('练习卡输入、显示答案和脚本滚动反馈串起同一会话', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(940, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final base = Directory.current.parent.parent.parent.path;
+    final exe = Platform.environment['FL_TEST_EXE'] ??
+        '$base/target/release/examples/fl_view_host${Platform.isWindows ? '.exe' : ''}';
+    final actions = <FlAction>[];
+    await tester.pumpWidget(MaterialApp(
+        home: DictionaryPage(
+      executable: exe,
+      fonts: Platform.environment['FL_TEST_FONTS'] ?? '$base/conformance/fonts',
+      practice: true,
+      onAction: actions.add,
+    )));
+    final view = find.byType(FlView);
+    FlRaster page() => tester.widget<FlView>(view).raster;
+    Future<void> until(bool Function() ready) async {
+      final elapsed = Stopwatch()..start();
+      while (!ready()) {
+        if (elapsed.elapsed > const Duration(seconds: 15)) {
+          fail(
+              '等待卡面超时 ${tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).join(" ")} ${view.evaluate().isEmpty ? "" : page().semantics.map((s) => s.label).join(" ")}');
+        }
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)));
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+    }
+
+    await until(() => view.evaluate().isNotEmpty);
+    final front = page().version;
+    Rect bounds(String label) => page()
+        .semantics
+        .firstWhere((node) => node.label.contains(label))
+        .bounds;
+    final origin = tester.getTopLeft(view);
+    await tester
+        .tapAt(origin + bounds('点按输入框作答').topLeft + const Offset(10, -32));
+    await until(() => find.byType(TextField).evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'はる');
+    await tester.tap(find.text('提交'));
+    await until(() => page().version != front);
+    expect(page().semantics.any((s) => s.label.contains('はる')), isTrue);
+    expect(actions, isEmpty);
+    await tester.pumpAndSettle();
+    await tester.tapAt(origin + bounds('显示答案').center);
+    await until(() => page().version.document != front.document);
+    expect(find.text('回答正确'), findsOneWidget);
+    expect(actions, [(kind: FlActionKind.pycmd, target: 'showAnswer')]);
+    await tester.sendEventToBinding(PointerScrollEvent(
+        position: tester.getCenter(view), scrollDelta: const Offset(0, 36)));
+    await until(() => page().offset.dy > 0);
+    expect(page().semantics.any((s) => s.label.contains('已滚动 36 px')), isTrue);
+    expect(actions.length, 1);
+    await tester.pumpWidget(const SizedBox());
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)));
+    await tester.pump();
+  });
   testWidgets('词典切换译文并把跳转和发音请求交给宿主', (tester) async {
     await tester.binding.setSurfaceSize(const Size(940, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));

@@ -10,6 +10,51 @@ import 'package:fushi_layout/session.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('交互页面按最后一次提交更新输入和视口，拒绝旧事件', () async {
+    final base = Directory.current.parent.parent.parent.path;
+    final exe = Platform.environment['FL_TEST_EXE'] ??
+        '$base/target/release/examples/fl_view_host${Platform.isWindows ? '.exe' : ''}';
+    final fonts =
+        Platform.environment['FL_TEST_FONTS'] ?? '$base/conformance/fonts';
+    final session = FlSession(await PreviewTransport.start(
+        executable: exe,
+        interactive: true,
+        read: (kind, key, limit) async {
+          if (kind != 'font' || key != 'font.ttf') return null;
+          return File('$fonts/files/NotoSansJP.ttf').readAsBytes();
+        }));
+    addTearDown(session.close);
+    const html = '''<!doctype html><style>
+    @font-face{font-family:A;src:url(font.ttf)}
+    body{height:1000px;margin:0;font-family:A}
+    input{display:block;height:36px;font-family:A}
+    </style><body><input id="a"><div id="log"></div>
+    <script>
+      const a=document.getElementById("a"),log=document.getElementById("log");
+      a.oninput=()=>log.textContent="输入"+a.value;
+      a.onchange=()=>{log.textContent+="完成";location.href="entry://denied"};
+      window.addEventListener("scroll",()=>log.textContent="位置"+window.scrollY);
+    </script>''';
+    final start = await session.loadInteractive(
+        html, const FlSettings(size: ui.Size(360, 240)));
+    addTearDown(start.image.dispose);
+    const point = ui.Offset(12, 14);
+    final changed = await session.setValue(start.version, point, "春の朝");
+    addTearDown(changed.image.dispose);
+    expect((await session.search(changed.version, '输入春の朝完成')).matches, 1);
+    await expectLater(
+        session.setValue(start.version, point, 'stale'), throwsStateError);
+    final moved =
+        await session.scrollTo(changed.version, const ui.Offset(0, 24));
+    addTearDown(moved.image.dispose);
+    expect(moved.offset, const ui.Offset(0, 24));
+    expect((await session.search(moved.version, '位置24')).matches, 1);
+    final back = await session.scrollTo(moved.version, ui.Offset.zero);
+    addTearDown(back.image.dispose);
+    expect(back.offset, ui.Offset.zero);
+    expect((await session.search(back.version, '位置0')).matches, 1);
+  });
+
   test('交互词条超限后保留旧帧，隔离文件、网络与过期点击', () async {
     final base = Directory.current.parent.parent.parent.path;
     final exe = Platform.environment['FL_TEST_EXE'] ??

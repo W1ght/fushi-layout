@@ -300,6 +300,12 @@ class _LivePageState extends State<LivePage> {
                     onTap: (FlVersion v, Offset pos) => _mark(pos))));
     return Scaffold(
         appBar: AppBar(title: const Text('Fushi 实时排版'), actions: [
+          IconButton(
+              tooltip: '练习卡',
+              icon: const Icon(Icons.style_outlined),
+              onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                      builder: (_) => const DictionaryPage(practice: true)))),
           TextButton.icon(
               icon: const Icon(Icons.menu_book_outlined),
               label: const Text('词典交互'),
