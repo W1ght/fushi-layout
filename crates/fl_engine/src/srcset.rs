@@ -444,150 +444,20 @@ fn calc(inner: &str, env: Env) -> Option<f64> {
     Some(sum + sign * term?)
 }
 
-/// `<source media>`：媒体查询列表，逗号取并集。
+/// `<source media>`：媒体查询列表，逗号取并集。与 `@media` 同一份解析与求值（media.rs），
+/// 环境取参考端的视口与设备像素比。
 fn media_matches(query: &str, env: Env) -> bool {
-    let q = query.trim();
-    if q.is_empty() || q.eq_ignore_ascii_case("all") {
-        return true;
-    }
-    split_commas(q)
-        .iter()
-        .any(|part| media_query(part.trim(), env))
+    crate::style::media::MediaQueryList::parse(query).matches(&media_env(env))
 }
 
-fn media_query(q: &str, env: Env) -> bool {
-    let lower = q.to_ascii_lowercase();
-    let mut rest = lower.as_str();
-    let mut negate = false;
-    if let Some(r) = rest.strip_prefix("not ") {
-        negate = true;
-        rest = r.trim_start();
-    } else if let Some(r) = rest.strip_prefix("only ") {
-        rest = r.trim_start();
-    }
-    let result = if rest.starts_with('(') {
-        media_condition(rest, env)
-    } else {
-        let (ty, cond) = match rest.split_once(" and ") {
-            Some((t, c)) => (t.trim(), Some(c)),
-            None => (rest.trim(), None),
-        };
-        matches!(ty, "all" | "screen") && cond.is_none_or(|c| media_condition(c, env))
-    };
-    result != negate
-}
-
-/// 媒体条件：`(特性)`、`not`、`and`、`or` 组合。
+/// `sizes` 的 `<media-condition>`（HTML「parse a sizes attribute」）：同样交给 media.rs 求值。
 fn media_condition(cond: &str, env: Env) -> bool {
-    let lower = cond.trim().to_ascii_lowercase();
-    let c = lower.as_str();
-    if let Some(rest) = c.strip_prefix("not ") {
-        return !media_condition(rest, env);
-    }
-    let parts = split_top_level_words(c);
-    if parts.len() == 1 {
-        let p = parts[0];
-        let inner = p.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
-        return match inner {
-            Some(inner)
-                if inner.trim_start().starts_with('(')
-                    || inner.contains(" and ")
-                    || inner.contains(" or ")
-                    || inner.trim_start().starts_with("not ") =>
-            {
-                media_condition(inner, env)
-            }
-            Some(inner) => media_feature(inner, env),
-            None => false,
-        };
-    }
-    // 交替的 条件 / 连接词。
-    let mut result = media_condition(parts[0], env);
-    let mut i = 1;
-    while i + 1 < parts.len() {
-        let rhs = media_condition(parts[i + 1], env);
-        result = match parts[i] {
-            "and" => result && rhs,
-            "or" => result || rhs,
-            _ => return false,
-        };
-        i += 2;
-    }
-    result
+    crate::style::media::MediaQueryList::parse(cond).matches(&media_env(env))
 }
 
-fn split_top_level_words(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut depth, mut start) = (0i32, None);
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => {
-                if depth == 0 && start.is_none() {
-                    start = Some(i);
-                }
-                depth += 1;
-            }
-            ')' => depth -= 1,
-            c if c.is_ascii_whitespace() && depth == 0 => {
-                if let Some(st) = start.take() {
-                    out.push(&s[st..i]);
-                }
-            }
-            _ => {
-                if start.is_none() {
-                    start = Some(i);
-                }
-            }
-        }
-    }
-    if let Some(st) = start {
-        out.push(&s[st..]);
-    }
-    out
-}
-
-/// 单个媒体特性：宽高、方向与分辨率（`resolution` / `-webkit-device-pixel-ratio`）。
-fn media_feature(feature: &str, env: Env) -> bool {
+fn media_env(env: Env) -> crate::style::media::MediaEnv {
     let [w, h] = env.viewport;
-    let Some((name, value)) = feature.split_once(':') else {
-        return matches!(feature.trim(), "color" | "width" | "height" | "resolution");
-    };
-    let (name, value) = (name.trim(), value.trim());
-    let resolution = || -> Option<f64> {
-        if let Some(n) = value
-            .strip_suffix("dppx")
-            .or_else(|| value.strip_suffix('x'))
-        {
-            n.trim().parse().ok()
-        } else if let Some(n) = value.strip_suffix("dpi") {
-            n.trim().parse::<f64>().ok().map(|v| v / 96.)
-        } else if let Some(n) = value.strip_suffix("dpcm") {
-            n.trim().parse::<f64>().ok().map(|v| v * 2.54 / 96.)
-        } else {
-            None
-        }
-    };
-    let ratio = || value.parse::<f64>().ok();
-    match name {
-        "min-width" => parse_length(value, env).is_some_and(|v| w >= v),
-        "max-width" => parse_length(value, env).is_some_and(|v| w <= v),
-        "width" => parse_length(value, env).is_some_and(|v| w == v),
-        "min-height" => parse_length(value, env).is_some_and(|v| h >= v),
-        "max-height" => parse_length(value, env).is_some_and(|v| h <= v),
-        "height" => parse_length(value, env).is_some_and(|v| h == v),
-        "orientation" => match value {
-            "portrait" => h >= w,
-            "landscape" => w > h,
-            _ => false,
-        },
-        "min-resolution" => resolution().is_some_and(|v| env.dpr >= v),
-        "max-resolution" => resolution().is_some_and(|v| env.dpr <= v),
-        "resolution" => resolution().is_some_and(|v| env.dpr == v),
-        "-webkit-min-device-pixel-ratio" => ratio().is_some_and(|v| env.dpr >= v),
-        "-webkit-max-device-pixel-ratio" => ratio().is_some_and(|v| env.dpr <= v),
-        "-webkit-device-pixel-ratio" => ratio().is_some_and(|v| env.dpr == v),
-        _ => false,
-    }
+    crate::style::media::MediaEnv::reference(w, h, env.dpr)
 }
 
 #[cfg(test)]
