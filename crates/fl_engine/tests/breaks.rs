@@ -292,6 +292,19 @@ fn hyphen_after_a_break_joins_the_following_letter() {
     );
 }
 
+/// ICU 78 `line_normal.txt` 的 LB20a 另两条：`OP SP+` 之后（空格后一律视为连字符前有断点，
+/// 自然覆盖）与 `CB $CM* ZWJ` 之后（LB8a 不在 ZWJ 后断，ICU 单列）的连字符同样不与字母分开。
+#[test]
+fn word_initial_hyphen_after_open_space_or_cb_zwj() {
+    assert_eq!(fragments("x( ‐абв", WordBreak::Normal), ["x( ", "‐абв"]);
+    let cb_zwj = "\u{FFFC}\u{200D}‐абв";
+    assert!(
+        !fragments(cb_zwj, WordBreak::Normal).contains(&"абв"),
+        "{:?}",
+        fragments(cb_zwj, WordBreak::Normal)
+    );
+}
+
 /// Blink `kAfterSpaceRun`：可断空格串之后无条件可断，不受 LB14 / LB15 约束。
 #[test]
 fn space_run_always_ends_with_a_break() {

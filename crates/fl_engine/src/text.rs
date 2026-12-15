@@ -1994,8 +1994,10 @@ pub fn line_break_opportunities_with_white_space(
     }
 
     // UAX #14 LB20a（ICU 78 `line_normal.txt`：`^($HY | $HH) $CM* ($ALPlus | $HL)` 及 GL、
-    // `OP SP+` 之后的同类规则，ICU4X 1.5 未实现）：ICU 在连字符前给出断点（段首、空格、ZW、
-    // 强制换行之后）或连字符前是 GL 时，连字符不与后面的字母分开。break-all 下由 Blink 类对表
+    // `CB $CM* ZWJ`、`OP SP+`、LB15a 引号后空格之后的同类规则，ICU4X 1.5 未实现）：ICU 在连字符
+    // 前给出断点（段首、空格、ZW、强制换行之后）或连字符前是 GL、`CB ZWJ` 时，连字符不与后面的
+    // 字母分开。ICU 另列 `OP SP+` 与 LB15a 两条，是因为那里空格后不断行、`^` 不成立；这里凡空格
+    // 都已按「连字符前有断点」计入，两条规则自然被覆盖，不必再判。break-all 下由 Blink 类对表
     // 额外给出的连字符前断点不经 ICU，ICU 只在它自己的文本起点（即行首）对这类连字符应用此规则，
     // 由排版在行首单独处理（见 `joins_initial_hyphen`）。
     for i in 0..units.len().saturating_sub(1) {
@@ -2011,14 +2013,10 @@ pub fn line_break_opportunities_with_white_space(
                     | UaxLb::NextLine
             )
             || (word_break != WordBreak::BreakAll && breaks.contains(&hyphen.byte_start));
+        // `CB $CM* ZWJ`：LB8a 不在 ZWJ 后断行，ICU 单列此条（CM / ZWJ 已按 LB9 并入前一单元）。
         let preceded = icu_break_before
             || units[i - 1].raw_lb == UaxLb::Glue
-            || (units[i - 1].raw_lb == UaxLb::Space
-                && units[..i]
-                    .iter()
-                    .rev()
-                    .find(|unit| unit.raw_lb != UaxLb::Space)
-                    .is_some_and(|unit| unit.raw_lb == UaxLb::OpenPunctuation));
+            || (units[i - 1].raw_lb == UaxLb::ContingentBreak && units[i - 1].ends_with_zwj);
         let after = units[i + 1].byte_start;
         if preceded && joins_initial_hyphen(&text[hyphen.byte_start..], &text[after..]) {
             breaks.remove(&after);
