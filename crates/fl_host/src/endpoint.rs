@@ -73,6 +73,12 @@ enum Request {
         x: f64,
         y: f64,
     },
+    SetValue {
+        version: Version,
+        x: f64,
+        y: f64,
+        value: String,
+    },
     Reflow {
         version: Version,
         view: Settings,
@@ -145,6 +151,7 @@ impl Snapshot {
 
 pub struct Endpoint {
     scripts: Scripts,
+    card_commands: std::collections::BTreeSet<String>,
     session: Session,
     root: crate::Resources,
 }
@@ -154,6 +161,7 @@ impl Endpoint {
         let root = crate::Resources::directory(root)?;
         Ok(Self {
             scripts: Scripts::Disabled,
+            card_commands: Default::default(),
             session: Session::default(),
             root,
         })
@@ -163,6 +171,7 @@ impl Endpoint {
     pub fn package(provider: std::sync::Arc<dyn crate::ResourceProvider>) -> Self {
         Self {
             scripts: Scripts::Disabled,
+            card_commands: Default::default(),
             session: Session::default(),
             root: crate::Resources::package(provider),
         }
@@ -188,7 +197,13 @@ impl Endpoint {
             Request::LoadInteractive { html, view } => {
                 self.load_interactive(&html, view.checked()?)
             }
-            Request::Activate { version, x, y } => self.activate(version, x, y),
+            Request::Activate { version, x, y } => self.interact(version, x, y, None),
+            Request::SetValue {
+                version,
+                x,
+                y,
+                value,
+            } => self.interact(version, x, y, Some(value)),
             Request::Reflow { version, view } => {
                 self.session
                     .reflow_with(version, view.checked()?, Self::frame)
@@ -198,9 +213,15 @@ impl Endpoint {
                 x,
                 y,
                 retained,
-            } => self.session.scroll_with(version, [x, y], |snapshot| {
-                Self::scrolled(snapshot, retained.as_ref())
-            }),
+            } => {
+                if matches!(self.scripts, Scripts::Running(_)) {
+                    self.scroll_interactive(version, [x, y])
+                } else {
+                    self.session.scroll_with(version, [x, y], |snapshot| {
+                        Self::scrolled(snapshot, retained.as_ref())
+                    })
+                }
+            }
             Request::Frame { version } => Self::frame(self.session.snapshot(version)?),
             Request::Hit { version, x, y } => {
                 let hit = self.session.hit(version, x, y)?;
@@ -227,6 +248,17 @@ impl Endpoint {
                 )?;
                 if let Some(h) = hit {
                     result.metadata["path"] = json!(h.path);
+                    if matches!(self.scripts, Scripts::Running(_)) {
+                        let doc = self.session.current(version)?;
+                        if let Some(kind) = s
+                            .layout
+                            .hit_map
+                            .hit_test(x, y)
+                            .and_then(|id| interactive::field_kind(&doc.parsed.dom, id))
+                        {
+                            result.metadata["field"] = json!(kind);
+                        }
+                    }
                     if let Some(caret) = h.caret {
                         result.metadata["caret"] = json!({"path":caret.path,"node_index":caret.node_index,"offset":caret.offset});
                     }

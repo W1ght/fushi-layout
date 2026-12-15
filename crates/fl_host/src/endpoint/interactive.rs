@@ -40,6 +40,16 @@ impl Endpoint {
         host
     }
 
+    /// 仅在卡面专用端点为该包登记允许的动作，文档请求不能更改白名单。
+    pub fn interactive_card(
+        provider: std::sync::Arc<dyn crate::ResourceProvider>,
+        commands: std::collections::BTreeSet<String>,
+    ) -> Self {
+        let mut host = Self::interactive(provider);
+        host.card_commands = commands;
+        host
+    }
+
     pub(super) fn load_interactive(&mut self, html: &str, view: View) -> Result<Reply, Error> {
         if self.session.closed {
             return Err(Error::Closed);
@@ -83,10 +93,13 @@ impl Endpoint {
         let config = ScriptConfig {
             script_sources: Some(sources),
             media_requests: true,
+            card_commands: self.card_commands.clone(),
             device_pixel_ratio: view.dpr,
             ..ScriptConfig::default()
         };
         let mut js = ScriptSession::new(html, config).map_err(failed)?;
+        js.sync_viewport([view.width, view.height], [[0.; 2]; 2], [0.; 2])
+            .map_err(failed)?;
         let report = js.run_document_scripts().map_err(failed)?;
         if !report.errors.is_empty() {
             return Err(Error::Render("页面脚本加载失败".into()));
@@ -99,7 +112,32 @@ impl Endpoint {
         Ok(reply)
     }
 
-    pub(super) fn activate(&mut self, version: Version, x: f64, y: f64) -> Result<Reply, Error> {
+    pub(super) fn scroll_interactive(
+        &mut self,
+        version: Version,
+        mut offset: [f64; 2],
+    ) -> Result<Reply, Error> {
+        let current = self.session.snapshot(version)?;
+        let g = &current.layout.script_geometry;
+        for (value, [min, max]) in offset.iter_mut().zip(g.viewport_scroll_range) {
+            if !value.is_finite() {
+                return Err(Error::InvalidPoint);
+            }
+            *value = value.clamp(min, max);
+        }
+        if offset == g.viewport_scroll {
+            return Self::frame(current);
+        }
+        self.event(version, false, |js| js.scroll_to(offset).map(|_| true))
+    }
+
+    pub(super) fn interact(
+        &mut self,
+        version: Version,
+        x: f64,
+        y: f64,
+        value: Option<String>,
+    ) -> Result<Reply, Error> {
         let path = self
             .session
             .hit(version, x, y)?
@@ -119,6 +157,9 @@ impl Endpoint {
             .hit_test(x, y)
             .ok_or(Error::InvalidPoint)?;
         let dom = &doc.parsed.dom;
+        if value.is_some() && field_kind(dom, hit).is_none() {
+            return Err(Error::InvalidRequest);
+        }
         // 脚本快照经 HTML5 重解析，树形可能变化。元素类型、标识和链接也必须与画面一致。
         let verified = js
             .with_dom(|live| {
@@ -139,21 +180,43 @@ impl Endpoint {
         if verified.as_deref() != Some(path.as_str()) {
             return Err(Error::InvalidPoint);
         }
-        // 点击之后若绘制失败，旧快照仍可用，已发生变更的脚本会话不可继续接收点击。
+        self.event(version, value.is_none(), |js| match value {
+            Some(value) => js.set_value(&selector, &value),
+            None => js.click(&selector),
+        })
+    }
+
+    fn event(
+        &mut self,
+        version: Version,
+        activated: bool,
+        run: impl FnOnce(&mut ScriptSession) -> Result<bool, String>,
+    ) -> Result<Reply, Error> {
+        let current = self.session.snapshot(version)?;
+        let g = &current.layout.script_geometry;
+        // 脚本执行后若绘制失败，保留旧快照并停用已发生变更的脚本会话。
         let Scripts::Running(mut js) = std::mem::replace(&mut self.scripts, Scripts::Ready) else {
             unreachable!()
         };
-        if !js.click(&selector).map_err(failed)?
-            || !js.take_script_errors().map_err(failed)?.is_empty()
-        {
-            return Err(Error::Render("脚本点击未完成".into()));
+        js.sync_viewport(
+            [current.view.width, current.view.height],
+            g.viewport_scroll_range,
+            g.viewport_scroll,
+        )
+        .map_err(failed)?;
+        if !run(&mut js).map_err(failed)? || !js.take_script_errors().map_err(failed)?.is_empty() {
+            return Err(Error::Render("脚本事件未完成".into()));
         }
         let actions = js.take_host_actions().map_err(failed)?;
+        if !activated && !actions.is_empty() {
+            return Err(Error::InvalidRequest);
+        }
         let mut reply = publish(&mut self.session, version, &snapshot(&mut js)?)?;
         if let Some(action) = actions.first() {
             reply.metadata["action"] = match action {
                 HostAction::PlaySound(key) => json!({"kind":"sound","target":key}),
                 HostAction::OpenEntry(key) => json!({"kind":"entry","target":key}),
+                HostAction::CardCommand(key) => json!({"kind":"pycmd","target":key}),
             };
         }
         self.scripts = Scripts::Running(js);
@@ -167,14 +230,18 @@ fn publish(session: &mut Session, version: Version, html: &str) -> Result<Reply,
         revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
         ..version
     };
-    let parsed = DomTree::parse_document_scripting(html, true);
+    let mut parsed = DomTree::parse_document_scripting(html, true);
     let snapshot = crate::render(
         &parsed,
         &doc.root,
         doc.snapshot.view.clone(),
         next,
-        doc.snapshot.layout.script_geometry.viewport_scroll,
+        [0., 0.],
     )?;
+    // 当帧使用脚本序列化的滚动值。后续重排从最新快照取偏移，防止旧属性覆盖零位置。
+    parsed
+        .set_viewport_scroll([0., 0.])
+        .map_err(Error::Render)?;
     let reply = Endpoint::frame(&snapshot)?;
     let current = session.document.as_mut().ok_or(Error::Empty)?;
     current.parsed = parsed;
@@ -196,4 +263,25 @@ fn selector(path: &str) -> Result<String, Error> {
         }
     }
     Ok(selector)
+}
+
+/// 只有能接受提交值的控件才向宿主声明编辑能力。密码框不进入普通文本输入界面。
+pub(super) fn field_kind(dom: &DomTree, id: usize) -> Option<&'static str> {
+    if dom.attr(id, "disabled").is_some() || dom.attr(id, "readonly").is_some() {
+        return None;
+    }
+    match dom.tag_name(id)? {
+        "textarea" => Some("multiline"),
+        "select" => Some("select"),
+        "input" => match dom
+            .attr(id, "type")
+            .unwrap_or("text")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "text" | "search" | "email" | "tel" | "url" | "number" | "" => Some("text"),
+            _ => None,
+        },
+        _ => None,
+    }
 }

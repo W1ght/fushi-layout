@@ -966,6 +966,7 @@ function installDom(global, native, options) {
     set open(flag) { setOpen(this._id, Boolean(flag)); }
   }
 
+  /* HOST_CARD_COMMAND */
   /* HOST_MEDIA_INTERFACES */
   class Document extends Node {
     constructor(id) {

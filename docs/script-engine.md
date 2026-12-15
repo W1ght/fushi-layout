@@ -199,6 +199,12 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 - iframe 子框架（多 realm）新增：`ScriptSession::open_frame(owner, html, config, origin)` 在主框架的工作线程与 QuickJS `Runtime` 里为子框架开一个新 realm（新 `Context`、独立 DOM 与垫片），返回共享该线程的子会话句柄；`OriginPolicy`（`Inherit` / `File` / `Opaque`）决定 realm 的源。同一页的全部 realm 共用一个中断守卫，每次宿主调用按目标 realm 的 `call_time_limit` 设截止；子句柄析构只放下自己的发送端，主句柄析构关闭整个线程（先释放各 realm 登记的 `Persistent`，再从后往前销毁 realm）。`ScriptConfig::scripting`（默认 `true`）为假时文档按「脚本禁用」解析（`<noscript>` 内容是标记，序列化时其文本按普通文本转义）、`<script>` 不执行、内联事件处理器不编译。`FrameElement` 增加 `loading`。跨 realm 的原生桥（`frameRealm` / `parentRealm` / `topRealm` / `childRealmsJson` / `realmWindow` / `realmOrigin` / `frameElement` / `postMessage`）只在私有 native 对象上，参数校验同其余桥。语义见 [interaction-steps.md](interaction-steps.md) 子框架一节。
 - `ScriptDom` 序列化按 HTML 片段序列化算法：`script` / `style` / `xmp` / `iframe` / `noembed` / `noframes` / `plaintext` 的文本子节点原样输出，`noscript` 只在文档启用脚本时原样输出；新增 `ScriptDom::parse_document_limited_scripting`。
 
+## 宿主输入、滚动和卡片命令
+
+`ScriptSession::set_value` 经现有控件入口写入最终值，派发 input 和 change。未装同步排版提供者时，宿主用 sync_viewport 更新上次发布的尺寸、可滚范围和位置，再用 scroll_to 发起移动。脚本自己覆盖 window.scrollTo 不会替换宿主持有的函数。默认脚本对照仍通过原有布局提供者得到实际几何。
+
+`ScriptConfig.card_commands` 非空时才安装 pycmd。脚本只能申请已登记的命令，不能修改白名单。宿主通过 HostAction::CardCommand 取得请求，本层不实现评分、数据写入或任意代码执行。见[交互端点](host-api.md)和[限制](script-sandbox.md)。
+
 ## 宿主可选的离线媒体请求（S2）
 
 设置 `ScriptConfig.media_requests` 才安装媒体元素接口和内部桥。默认会话保留既有接口和分配序列，原有 P14 内存计费和 GC 时机断言继续生效。卡面复测与独立 HTML 探针启用该能力，仓库词典对照保持原配置。

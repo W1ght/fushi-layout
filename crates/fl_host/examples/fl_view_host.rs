@@ -87,7 +87,12 @@ fn main() -> io::Result<()> {
     let root = std::env::args_os()
         .nth(1)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut host = if root == "--interactive" {
+    let mut host = if root == "--card-demo" {
+        Endpoint::interactive_card(
+            std::sync::Arc::new(Package),
+            ["showAnswer".to_owned()].into(),
+        )
+    } else if root == "--interactive" {
         Endpoint::interactive(std::sync::Arc::new(Package))
     } else if root == "--package" {
         Endpoint::package(std::sync::Arc::new(Package))

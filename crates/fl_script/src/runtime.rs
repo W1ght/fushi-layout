@@ -171,6 +171,8 @@ pub enum HostAction {
     OpenEntry(String),
     /// 点击或跳转 `sound://...` 词典发音资源。
     PlaySound(String),
+    /// 由宿主预先登记的卡面命令。仅传回请求，不执行命令。
+    CardCommand(String),
 }
 
 /// 沙箱脚本执行配置。
@@ -263,6 +265,8 @@ pub struct ScriptConfig {
     pub scripting: bool,
     /// 仅允许在宿主激活期间请求离线音频。默认不安装媒体接口，保持现有对照环境。
     pub media_requests: bool,
+    /// 每个会话独立的 pycmd 精确白名单。空集不安装入口。
+    pub card_commands: std::collections::BTreeSet<String>,
     /// 同步布局提供者（排版引擎）：设置后 `getBoundingClientRect` / `offset*` / `client*` /
     /// `scroll*` / `getComputedStyle` 读引擎的真实排版结果（DOM 变过才重排），见
     /// [`crate::layout_bridge`]；`None` 时退回近似几何与简化级联。
@@ -311,6 +315,7 @@ impl Default for ScriptConfig {
             host_driven: false,
             scripting: true,
             media_requests: false,
+            card_commands: Default::default(),
             layout_provider: None,
             max_sync_layouts: 64,
             device_pixel_ratio: 1.0,
@@ -867,6 +872,50 @@ impl ScriptSession {
         }
     }
 
+    /// 提交控件最终值，派发 input 和 change。输入不授予用户点击权限。
+    pub fn set_value(&mut self, selector: &str, value: &str) -> Result<bool, String> {
+        match self.call(Request::SetValue(selector.to_owned(), value.to_owned()))? {
+            Reply::Bool(result) => result,
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 同步已绘制视口。供没有同步排版提供者的宿主使用，不产生滚动事件。
+    pub fn sync_viewport(
+        &mut self,
+        size: [f64; 2],
+        range: [[f64; 2]; 2],
+        offset: [f64; 2],
+    ) -> Result<(), String> {
+        if !size.iter().all(|s| s.is_finite() && *s > 0.)
+            || !range
+                .iter()
+                .zip(offset)
+                .all(|([min, max], v)| min.is_finite() && max.is_finite() && *min <= v && v <= *max)
+        {
+            return Err("视口参数无效".into());
+        }
+        match self.call(Request::SyncViewport {
+            size,
+            range,
+            offset,
+        })? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 由宿主驱动视口滚动。复用 CSSOM 的夹取、失效与滚动事件调度。
+    pub fn scroll_to(&mut self, offset: [f64; 2]) -> Result<(), String> {
+        if !offset.iter().all(|v| v.is_finite()) {
+            return Err("滚动坐标无效".into());
+        }
+        match self.call(Request::ScrollTo(offset))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
     /// 读取并验证加载后 DOM 里的交互声明。使用同一解析器计算预期步数和回放动作。
     pub fn step_count(&mut self) -> Result<usize, String> {
         match self.call(Request::StepCount)? {
@@ -1104,6 +1153,13 @@ enum Request {
     Eval(String),
     RunDocumentScripts,
     Click(String),
+    SetValue(String, String),
+    SyncViewport {
+        size: [f64; 2],
+        range: [[f64; 2]; 2],
+        offset: [f64; 2],
+    },
+    ScrollTo([f64; 2]),
     Steps(usize),
     Step(usize),
     StepCount,
@@ -1380,6 +1436,8 @@ struct HostInner {
     pending_external: VecDeque<NodeId>,
     /// 当前用户激活剩余可产生的宿主动作数；`None` 表示不在用户点击中。
     activation: Option<usize>,
+    viewport_size: [f64; 2],
+    viewport_range: [[f64; 2]; 2],
     media_denied: usize,
     /// 样式变更事件之间保存的动画 / 过渡状态。
     anim: crate::anim::AnimState,
@@ -1562,6 +1620,7 @@ struct HostEntry {
     dispatch_focus: Persistent<Function<'static>>,
     dispatch_details: Persistent<Function<'static>>,
     dispatch_value: Persistent<Function<'static>>,
+    scroll_to: Persistent<Function<'static>>,
     invoke_timer: Persistent<Function<'static>>,
     dispatch_script_event: Persistent<Function<'static>>,
     /// 投递一条 `message` 事件（`postMessage` 排队的任务到期）。
@@ -1936,6 +1995,8 @@ impl Worker {
                 started_scripts,
                 pending_external: VecDeque::new(),
                 activation: None,
+                viewport_size: [360., 640.],
+                viewport_range: [[0.; 2]; 2],
                 media_denied: 0,
                 anim: crate::anim::AnimState::default(),
             }),
@@ -2053,6 +2114,28 @@ impl Worker {
             Request::Click(selector) => self
                 .interact(&Step::Click { click: selector }, true)
                 .map(Reply::Bool),
+            Request::SetValue(set_value, value) => self
+                .interact(&Step::SetValue { set_value, value }, false)
+                .map(Reply::Bool),
+            Request::SyncViewport {
+                size,
+                range,
+                offset,
+            } => {
+                let mut inner = self.shared.state.borrow_mut();
+                inner.viewport_size = size;
+                inner.viewport_range = range;
+                inner.dom.set_viewport_scroll(offset);
+                Ok(Reply::Count(0))
+            }
+            Request::ScrollTo(offset) => {
+                let scroll = self.entry.scroll_to.clone();
+                self.call_entry(&scroll, &offset)?;
+                if !self.shared.state.borrow().config.host_driven {
+                    self.settle_timers()?;
+                }
+                Ok(Reply::Count(0))
+            }
             Request::Steps(count) => self.run_steps(count).map(Reply::Bool),
             Request::Step(index) => self.run_step(index).map(Reply::Bool),
             Request::FireLoad => {
@@ -3224,6 +3307,16 @@ fn install_shim<'js>(
                 ),
         );
     }
+    if !shared.state.borrow().config.card_commands.is_empty() {
+        source = std::borrow::Cow::Owned(source.replace(
+            "/* HOST_CARD_COMMAND */",
+            r#"
+          global.pycmd = function pycmd(command) {
+            if (typeof command === 'string') native.cardCommand(command);
+          };
+        "#,
+        ));
+    }
     let init: Function = ctx.eval_with_options(&*source, shim_eval_options())?;
     drop(source);
     let options = Object::new(ctx.clone())?;
@@ -3264,6 +3357,8 @@ fn install_shim<'js>(
         dispatch_focus: get_fn("dispatchFocus")?,
         dispatch_details: get_fn("dispatchDetails")?,
         dispatch_value: get_fn("dispatchValue")?,
+        // 在页面脚本运行前保存原始 scrollTo，页面重写全局绑定不能改变宿主操作。
+        scroll_to: Persistent::save(ctx, ctx.globals().get::<_, Function>("scrollTo")?),
         invoke_timer: get_fn("invokeTimer")?,
         dispatch_script_event: get_fn("dispatchScriptEvent")?,
         deliver_message: get_fn("deliverMessage")?,
@@ -3348,7 +3443,9 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         .config
         .media_requests
         .then_some(("playMedia", native_play_media as NativeFn));
-    for (name, f) in functions.iter().copied().chain(media) {
+    let card = (!shared.state.borrow().config.card_commands.is_empty())
+        .then_some(("cardCommand", native_card_command as NativeFn));
+    for (name, f) in functions.iter().copied().chain(media).chain(card) {
         let sh = Rc::clone(shared);
         let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             f(&ctx, &sh, &args.0)
@@ -3951,6 +4048,23 @@ fn media_action(inner: &HostInner, id: NodeId) -> Option<HostAction> {
         }
         _ => None,
     }
+}
+
+fn native_card_command<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let command = arg_str(ctx, args, 0)?;
+    with_inner(ctx, sh, |inner| {
+        if !command.is_empty()
+            && command.len() <= inner.config.max_host_action_bytes
+            && inner.config.card_commands.contains(&command)
+        {
+            queue_action(inner, HostAction::CardCommand(command));
+        }
+    })?;
+    Ok(Value::new_undefined(ctx.clone()))
 }
 
 fn native_navigate<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {

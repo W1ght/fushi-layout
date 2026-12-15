@@ -216,12 +216,13 @@ fn native_viewport_json<'js>(
     let epoch = arg_epoch(ctx, args, 0)?;
     let animations = arg_animations(args, 1);
     let viewport = with_inner(ctx, sh, |inner| {
+        let size = inner.viewport_size;
         with_layout(
             inner,
             &sh.guard,
             cache,
             (epoch, &animations),
-            |snapshot, _| snapshot.map_or([360.0, 640.0], |s| s.viewport),
+            |snapshot, _| snapshot.map_or(size, |s| s.viewport),
         )
     })?;
     json_value(ctx, &viewport, "[360,640]")
@@ -328,12 +329,13 @@ fn native_viewport_scroll_json<'js>(
     let epoch = arg_epoch(ctx, args, 0)?;
     let animations = arg_animations(args, 1);
     let reply = with_inner(ctx, sh, |inner| {
+        let range = inner.viewport_range;
         with_layout(
             inner,
             &sh.guard,
             cache,
             (epoch, &animations),
-            viewport_scroll_reply,
+            |snapshot, dom| viewport_scroll_reply(snapshot, dom, range),
         )
     })?;
     json_value(ctx, &reply, "{\"scroll\":[0,0],\"range\":[[0,0],[0,0]]}")

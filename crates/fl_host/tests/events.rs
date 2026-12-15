@@ -1,0 +1,240 @@
+use fl_host::{
+    endpoint::{Endpoint, Reply, PROTOCOL},
+    Error, ResourceKind, ResourceProvider, View,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+struct Assets;
+impl ResourceProvider for Assets {
+    fn read(&self, kind: ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+        if kind == ResourceKind::Font && key == "a.woff" {
+            return Some(include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec());
+        }
+        None
+    }
+}
+
+fn call(host: &mut Endpoint, request: Value) -> Result<Reply, Error> {
+    host.dispatch(PROTOCOL, &serde_json::to_vec(&request).unwrap())
+}
+
+fn view(width: usize) -> Value {
+    json!({"width":width,"height":200,"dpr":1,"font_size":16,"writing_mode":"horizontal-tb","theme":"light"})
+}
+
+fn load(host: &mut Endpoint) -> Reply {
+    let html = r#"<!doctype html><style>
+    @font-face{font-family:A;src:url(a.woff)}
+    body {margin:0;font:16px A;height:1200px}
+    input{display:block;width:120px;height:32px;font-family:A}
+    </style><body>
+    <input id="edit"><input readonly><output id="out"></output>
+    <script>
+    const edit=document.getElementById('edit'), out=document.getElementById('out');
+    let n=0;
+    edit.oninput=()=>{out.textContent='input';location.href='sound://blocked'};
+    edit.onchange=()=>{out.textContent+=' change '+edit.value;location.href='entry://blocked'};
+    window.addEventListener('scroll',()=>{
+      out.textContent='scroll '+(++n)+' '+window.innerWidth+' '+window.scrollY;
+      location.href='entry://blocked';
+    });
+    window.scrollTo=()=>{throw Error('page override')};
+    </script>"#;
+    call(
+        host,
+        json!({"op":"load_interactive","html":html,"view":view(300)}),
+    )
+    .unwrap()
+}
+
+fn version(r: &Reply) -> Value {
+    json!({"document":r.metadata["document"],"revision":r.metadata["revision"]})
+}
+
+fn has_text(host: &mut Endpoint, r: &Reply, text: &str) -> bool {
+    let reply = call(
+        host,
+        json!({"op":"search","version":version(r),"query":text}),
+    )
+    .unwrap();
+    reply.metadata["matches"].as_u64().unwrap() > 0
+}
+
+#[test]
+fn committed_value_is_literal_ordered_and_unprivileged() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let page = load(&mut host);
+    let hit = |host: &mut Endpoint, y| {
+        call(
+            host,
+            json!({"op":"hit","version":version(&page),"x":10,"y":y}),
+        )
+        .unwrap()
+        .metadata
+    };
+    assert_eq!(hit(&mut host, 12)["field"], "text");
+    assert!(hit(&mut host, 50).get("field").is_none());
+    let value = "test'<>\"\\";
+    let invalid = json!({"op":"set_value","version":version(&page),"x":10,"y":50,"value":value});
+    assert!(matches!(
+        call(&mut host, invalid),
+        Err(Error::InvalidRequest)
+    ));
+    let input = json!({"op":"set_value","version":version(&page),"x":10,"y":12,"value":value});
+    let edited = call(&mut host, input.clone()).unwrap();
+    assert!(has_text(
+        &mut host,
+        &edited,
+        &format!("input change {value}")
+    ));
+    assert_ne!(edited.png, page.png);
+    assert!(edited.metadata.get("action").is_none());
+    assert!(matches!(call(&mut host, input), Err(Error::Stale)));
+}
+
+#[test]
+fn scroll_events_use_clamped_offsets_and_latest_view() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let page = load(&mut host);
+    let scroll = |r: &Reply, y: f64| json!({"op":"scroll","version":version(r),"x":0,"y":y});
+    let down = call(&mut host, scroll(&page, 42.)).unwrap();
+    assert_eq!(down.metadata["scroll"], json!([0., 42.]));
+    assert!(has_text(&mut host, &down, "scroll 1 300 42"));
+    assert!(down.metadata.get("action").is_none());
+    let same = call(&mut host, scroll(&down, 42.)).unwrap();
+    assert_eq!(version(&same), version(&down));
+    let wide = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&down),"view":view(350)}),
+    )
+    .unwrap();
+    let back = call(&mut host, scroll(&wide, -500.)).unwrap();
+    assert_eq!(back.metadata["scroll"], json!([0., 0.]));
+    assert!(has_text(&mut host, &back, "scroll 2 350 0"));
+    assert!(matches!(
+        call(&mut host, scroll(&down, 0.)),
+        Err(Error::Stale)
+    ));
+}
+
+#[test]
+fn generated_boxes_keep_their_source_targets_and_clips() {
+    let mut s = fl_host::Session::default();
+    let html = include_str!("form_hit.html");
+    let v = s
+        .load_package(html, Arc::new(Assets), View::default())
+        .unwrap();
+    for (idx, y) in [(0, 20.), (1, 60.), (2, 100.)] {
+        for x in [3., 12., 64., 130.] {
+            let hit = s.hit(v, x, y).unwrap().unwrap();
+            assert_eq!(hit.path, format!("1/{idx}"), "{x},{y}");
+        }
+    }
+    assert_eq!(
+        s.hit(v, 20., 135.).unwrap().unwrap().href,
+        Some("entry://x")
+    );
+    assert_ne!(
+        s.hit(v, 95., 135.).unwrap().and_then(|h| h.href),
+        Some("entry://x")
+    );
+}
+
+#[test]
+fn textarea_and_select_commit_to_live_controls() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let html = r#"<!doctype html><style>
+    @font-face{font-family:A;src:url(a.woff)}
+    body{margin:0;font:14px A}select,textarea{display:block;width:180px;height:40px;margin:0}
+    </style><textarea></textarea><select><option value="a">A</option><option value="b">B</option></select>
+    <div id="out"></div><script>
+    document.addEventListener('change',e=>document.getElementById('out').textContent='result '+e.target.value);
+    </script>"#;
+    let page = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":view(300)}),
+    )
+    .unwrap();
+    let mut update = |r: &Reply, y: u32, value: &str| {
+        let reply = call(
+            &mut host,
+            json!({"op":"set_value","version":version(r),"x":12,"y":y,"value":value}),
+        )
+        .unwrap();
+        assert!(has_text(&mut host, &reply, &format!("result {value}")));
+        reply
+    };
+    let first = update(&page, 20, "word");
+    update(&first, 62, "b");
+}
+
+#[test]
+fn vertical_scroll_clamps_left_and_reports_the_same_position() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let mut settings = view(300);
+    settings["writing_mode"] = json!("vertical-rl");
+    let html = r#"<!doctype html><style>
+    @font-face{font-family:A;src:url(a.woff)}
+    html{writing-mode:vertical-rl} body{margin:0;width:1200px;font:14px A}
+    </style><body><div id="out"></div><script>
+    window.addEventListener('scroll',()=>document.getElementById('out').textContent='left '+scrollX);
+    </script>"#;
+    let page = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":settings}),
+    )
+    .unwrap();
+    let left = page.metadata["limits"][0][0].as_f64().unwrap();
+    assert!(left < 0.);
+    let reply = call(
+        &mut host,
+        json!({"op":"scroll","version":version(&page),"x":-10000,"y":0}),
+    )
+    .unwrap();
+    assert_eq!(reply.metadata["scroll"], json!([left, 0.]));
+    assert!(has_text(&mut host, &reply, &format!("left {left}")));
+}
+
+#[test]
+fn card_commands_require_explicit_scope_and_real_click() {
+    let html = r#"<!doctype html><style>body{margin:0;height:1200px}input,div{display:block;width:140px;height:32px}</style>
+    <input id='edit'><div id='a'>a</div><script>
+    pycmd('showAnswer');
+    const a=document.getElementById('a');
+    a.onclick=()=>{pycmd('showAnswer-extra');pycmd('showAnswer');location.href='sound://denied'};
+    a.click();
+    document.getElementById('edit').oninput=()=>pycmd('showAnswer');
+    window.addEventListener('scroll',()=>pycmd('showAnswer'));
+    </script>"#;
+    let load = json!({"op":"load_interactive","html":html,"view":view(300)});
+    let mut ordinary = Endpoint::interactive(Arc::new(Assets));
+    assert!(matches!(
+        call(&mut ordinary, load.clone()),
+        Err(Error::Render(_))
+    ));
+    let mut host = Endpoint::interactive_card(Arc::new(Assets), ["showAnswer".to_owned()].into());
+    let page = call(&mut host, load).unwrap();
+    assert!(page.metadata.get("action").is_none());
+    let edited = call(
+        &mut host,
+        json!({"op":"set_value","version":version(&page),"x":8,"y":12,"value":"word"}),
+    )
+    .unwrap();
+    assert!(edited.metadata.get("action").is_none());
+    let moved = call(
+        &mut host,
+        json!({"op":"scroll","version":version(&edited),"x":0,"y":10}),
+    )
+    .unwrap();
+    assert!(moved.metadata.get("action").is_none());
+    let click = call(
+        &mut host,
+        json!({"op":"activate","version":version(&moved),"x":8,"y":40}),
+    )
+    .unwrap();
+    assert_eq!(
+        click.metadata["action"],
+        json!({"kind":"pycmd","target":"showAnswer"})
+    );
+}
