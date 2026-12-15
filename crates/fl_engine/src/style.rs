@@ -3518,16 +3518,26 @@ impl ComputedStyle {
         self.dark_scheme
     }
 
+    /// 立体线型（inset / outset / groove / ridge）一条边的基色，明暗之前。Blink
+    /// `ComputedStyleUtils::BorderSideColor`：颜色含 currentColor 时，表格类盒（`display:
+    /// table` / `inline-table` 与各内部表格盒、标题）按 color 属性求值；其余盒以
+    /// rgb(238, 238, 238) 代替 currentColor。非 currentColor 的颜色两者相同。
+    fn bevel_base(&self, side: usize) -> [u8; 4] {
+        let paint = self.border_paint[side];
+        if self.table.role == TableRole::Other {
+            paint.resolve(BEVEL_CURRENT_COLOR)
+        } else {
+            self.used(paint)
+        }
+    }
+
     /// 每条边最终用于绘制的颜色，依次为上、右、下、左。inset / outset 按 Blink
-    /// `CalculateBorderStyleColor` 改色：inset 的上、左边与 outset 的右、下边取暗色，其余取亮色。
-    /// 这两种线型的颜色是 currentColor 时，Blink `ComputedStyleUtils::BorderSideColor`
-    /// 以 rgb(238, 238, 238) 为基色，而不是 color 属性。
+    /// `CalculateInsetOutsetColor` 改色：inset 的上、左边与 outset 的右、下边取暗色，其余取亮色；
+    /// 基色见 [`Self::bevel_base`]。
     pub fn border_colors(&self) -> [[u8; 4]; 4] {
         std::array::from_fn(|i| {
             let top_left = i == 0 || i == 3;
-            let bevel = |shadow: bool| {
-                button::shade(self.border_paint[i].resolve(BEVEL_CURRENT_COLOR), shadow)
-            };
+            let bevel = |shadow: bool| button::shade(self.bevel_base(i), shadow);
             match self.border_bevel[i] {
                 Bevel::Flat => self.used(self.border_paint[i]),
                 Bevel::Inset => bevel(top_left),
@@ -3538,15 +3548,13 @@ impl ComputedStyle {
 
     /// 每条边交给帧的绘制参数，依次为上、右、下、左：未计明暗的颜色、线型，以及该边在局部
     /// 坐标里是否为上边或左边。明暗由帧按 Blink `CalculateBorderStyleColor` 逐段计算，因为
-    /// groove / ridge 的一条边内外两半分别取暗色和亮色。立体线型（inset / outset / groove /
-    /// ridge）的颜色是 currentColor 时，Blink `ComputedStyleUtils::BorderSideColor` 以
-    /// rgb(238, 238, 238) 为基色。
+    /// groove / ridge 的一条边内外两半分别取暗色和亮色。立体线型的基色见 [`Self::bevel_base`]。
     pub fn border_edges(&self) -> [BorderEdge; 4] {
         std::array::from_fn(|i| {
             let line = self.border_line[i];
-            // 非立体线型的 currentColor 取全精度（与背景、文字一致）；立体线型以 rgb(238,238,238) 为基色。
+            // 非立体线型的 currentColor 取全精度（与背景、文字一致）；立体线型按 `bevel_base`。
             let color = if line.three_d() {
-                self.border_paint[i].resolve(BEVEL_CURRENT_COLOR)
+                self.bevel_base(i)
             } else {
                 self.used(self.border_paint[i])
             };
@@ -4221,7 +4229,7 @@ fn parse_border_style(tok: &str) -> Option<(bool, Bevel, BorderLine, bool)> {
     }
 }
 
-/// 立体边框颜色为 currentColor 时的基色（Blink `BorderSideColor`）。
+/// 非表格类盒的立体边框颜色为 currentColor 时的基色（Blink `BorderSideColor`，见 `bevel_base`）。
 const BEVEL_CURRENT_COLOR: [u8; 4] = [238, 238, 238, 255];
 
 /// Blink `CalculateBorderStyleColor` 的取色：`dark` 为暗面（inset 的上、左边，outset 的右、下边），
@@ -5206,6 +5214,46 @@ mod tests {
         assert_eq!(
             styles[&by_id("t")].border_flat_colors(),
             [[0, 0, 0, 255]; 4]
+        );
+    }
+
+    /// 表格类盒的立体边框以 color 属性为 currentColor 的基色，其余盒用 rgb(238, 238, 238)
+    /// （Blink `BorderSideColor`）。基色 #111111 很暗，暗面取 Light()、亮面取 Light().Light()；
+    /// #eaeaea 不够亮，暗面取 Dark()、亮面取 Light()（CfT 158 参考像素一致）。
+    #[test]
+    fn table_boxes_shade_bevel_borders_from_current_color() {
+        let dom = DomTree::parse(
+            r#"<!doctype html><body style="color:#111111"><table id="t" border="1"><tr><td id="c">x</td></tr></table><div id="d" style="border:1px outset"></div><div id="g" style="display:table-cell;border:1px inset;color:#eaeaea"></div></body>"#,
+        );
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 360.0, 640.0);
+        let by_id = |id: &str| {
+            dom.nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap()
+                .id
+        };
+        let (dark, light) = ([101, 101, 101, 255], [185, 185, 185, 255]);
+        // outset：上、左亮；inset：上、左暗。
+        assert_eq!(
+            styles[&by_id("t")].border_colors(),
+            [light, dark, dark, light]
+        );
+        assert_eq!(
+            styles[&by_id("c")].border_colors(),
+            [dark, light, light, dark]
+        );
+        let (d238, l238) = ([154, 154, 154, 255], [238, 238, 238, 255]);
+        assert_eq!(
+            styles[&by_id("d")].border_colors(),
+            [l238, d238, d238, l238]
+        );
+        let (dark, light) = ([150, 150, 150, 255], [255, 255, 255, 255]);
+        assert_eq!(
+            styles[&by_id("g")].border_colors(),
+            [dark, light, light, dark]
         );
     }
 
