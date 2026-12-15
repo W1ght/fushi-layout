@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/scripts,dict-mdx/script-clock">
+<!--
+  原创用例：postMessage 的实参里注册定时器。实参先求值、再发送，所以实参里的 0 ms 定时器先排队、
+  消息后排队，同一到期时刻定时器先执行；消息之后注册的定时器排在消息之后。消息数据带上实参里拿到的
+  定时器 id，id 只由定时器消耗（发送消息不占 id）。第二组把定时器 id 嵌在字符串实参里。
+-->
+<title>MDX entry: timer created inside postMessage arguments</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; font-size: 14px; }
+p { margin: 0 0 4px; }
+</style>
+</head>
+<body>
+<p id="order">waiting</p>
+<script>
+var order = [];
+function log(what) {
+  order.push(what);
+  document.getElementById('order').textContent = order.join(' ');
+}
+window.addEventListener('message', function (e) {
+  log(typeof e.data === 'string' ? e.data : 'm' + e.data.round + '#' + e.data.handle);
+});
+window.addEventListener('load', function () {
+  window.postMessage({ round: 1, handle: setTimeout(function () { log('arg1'); }, 0) }, '*');
+  var after = setTimeout(function () { log('after1#' + after); }, 0);
+  window.postMessage('s#' + setTimeout(function () { log('arg2'); }, 0), '*');
+  setTimeout(function () { log('after2'); }, 0);
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/vertical-ruby,japanese/vertical">
+<title>Japanese vertical ruby columns split across lines (long, group, nowrap, vertical-lr)</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.rl { writing-mode: vertical-rl; }
+.lr { writing-mode: vertical-lr; }
+p { height: 7em; margin: 0 0.5em; }
+.narrow { height: 4.5em; }
+.keep { white-space: nowrap; }
+.under { ruby-position: under; }
+</style>
+</head>
+<body>
+<div class="rl">
+<p>山あいの<ruby>停車場前郵便局<rt>ていしゃばまえゆうびんきょく</rt></ruby>で手紙を出した。</p>
+<p class="narrow"><ruby>星降谷渡辺商店<rt>ほしふりだにわたなべしょうてん</rt></ruby>の看板が見えた。</p>
+<p>朝の<ruby>五月雨式会議<rt>さみだれしきかいぎ</rt></ruby>は長引いた。</p>
+<p>夕方に<ruby class="keep">古書肆青嵐堂本店<rt>こしょしせいらんどうほんてん</rt></ruby>へ寄る。</p>
+<p class="under">川辺の<ruby>菜の花畑遊歩道<rt>なのはなばたけゆうほどう</rt></ruby>を歩いた。</p>
+<p>注音が<ruby>短<rt>みじか</rt>い<rt></rt>語<rt>ご</rt>句<rt>く</rt></ruby>と<ruby>Tokyo<rt>とうきょう</rt></ruby>の混在。</p>
+</div>
+<div class="lr">
+<p>左から<ruby>灯台守見習記録<rt>とうだいもりみならいきろく</rt></ruby>を読む。</p>
+<p class="narrow"><ruby>雪解水路管理組合<rt>ゆきげすいろかんりくみあい</rt></ruby>の会合。</p>
+</div>
+</body>
+</html>

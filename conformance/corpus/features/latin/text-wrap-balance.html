@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/text-wrap-balance,latin/line-break">
+<title>Latin text-wrap: balance (score breaker, bisection fallback, indent, justify, br, float, limits)</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.b { text-wrap: balance; }
+.s { text-wrap-style: balance; }
+.w10 { width: 10em; } .w14 { width: 14em; } .w20 { width: 20em; } .w28 { width: 28em; }
+.indent { text-indent: 3em; }
+.pct { text-indent: 15%; }
+.just { text-align: justify; }
+.center { text-align: center; }
+.float { float: left; width: 5em; height: 3em; margin-right: 0.5em; background: #ccc; }
+.nw { white-space: nowrap; }
+</style>
+</head>
+<body>
+<p class="b w14" style="font-size: 1.4em">Balanced headings avoid a single word dangling below</p>
+<p class="b w10">Two short lines of words</p>
+<p class="s w20">The longhand property text-wrap-style turns balancing on without touching the wrap mode of this block.</p>
+<p class="b w14 indent">An indented first line still counts toward the balanced width of every line here.</p>
+<p class="b w14 pct">Percentage indents resolve against the original available inline size of the block.</p>
+<p class="b w20 just">Justified balanced text stretches its spaces after the break points have been chosen evenly.</p>
+<p class="b w20 center">Centered balanced captions look tidy when every line has about the same length.</p>
+<p class="b w14">Forced breaks split paragraphs;<br>only the first one is balanced by the score line breaker in this engine.</p>
+<p class="b w10">Supercalifragilisticexpialidocious overflows so balancing stops.</p>
+<p class="b w14">A <span class="nw">phrase kept together</span> still lets the remaining words move between lines.</p>
+<p class="b w28">This paragraph is long enough that it needs more than six lines at this width, so the balancing limit of the browser leaves it with the ordinary greedy line breaks instead. It keeps going with more ordinary words, adding sentence after sentence about nothing in particular, until it clearly exceeds the six line limit that applies to balanced text.</p>
+<div class="w20"><div class="float"></div><p class="b">Text next to a float is narrowed, which disables the bisection fallback but keeps scoring.</p></div>
+<p class="b w14" lang="en" style="hyphens: auto">Hyphenation candidates participate in the balanced score computation too.</p>
+<p class="b w20"><span style="letter-spacing: 0.1em">Spaced</span> and <span style="word-spacing: 0.5em">widely spaced</span> runs with <span style="font-size: 1.3em">larger</span> words change the widths of candidates.</p>
+</body>
+</html>

@@ -10,19 +10,51 @@ on:
 permissions:
   contents: read
 
+env:
+  # 自托管 runner 每个 job 的并行度上限：自托管的「持久 target 目录」步骤把它写进 CARGO_BUILD_JOBS、
+  # RUST_TEST_THREADS 与 FL_JOBS（conformance.mjs / determinism_dump.mjs 的 --jobs），托管 runner 不受影响。
+  # 依据：两台 Linux runner（fl-main 的 WSL 与 fl-ref）在同一个 WSL2 虚拟机的两个发行版里（.wslconfig：12 核、
+  # 18 GB、swap 4 GB），各自一次只跑一个 job，但两边可能同时满载编译；cargo 默认按 nproc 开 12 个 rustc，
+  # 两边合计 24 个，CPU 满载且 release 编译与链接的内存峰值可能超出 18 GB，虚拟机卡死时 runner 报
+  # 「lost communication」（曾在 fl-main 的 WSL 跑 rust、fl-ref 同时编译 reference 组时发生）。每台 4 个合计 8 个，给 runner 进程、Chrome 提取与系统留出约 4 核和内存余量。
+  # Windows runner 在宿主上（16 线程，其中 12 给了虚拟机），同样取 4。改机器配置时按「两台同时满载不超出虚拟机」重算。
+  FL_LOCAL_JOBS: '4'
+
 # 同一个 PR 的新提交取消旧运行（PR 的 ref 是 refs/pull/<n>/merge）；主仓库 main 上的 push 不取消，每个合并提交都跑完。
 # fork 上同一个镜像分支的新 push 取消旧运行。
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.repository != 'hajisensai/fushi-layout' }}
 
+# 本机自托管 runner（都带标签 fl-local；注册到主仓库的另带 fl-main，与 ubuntu-latest 对齐的那台 Linux 另带 fl-ref）。
+# - 主仓库：只有 push（只推 main / pr-*，须有写权限）与本仓库分支发起的 PR 用自托管，各 job 的 runs-on 里条件为
+#     github.repository == 'hajisensai/fushi-layout'
+#     && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+#     && vars.FL_SELF_HOSTED != 'false'
+#     && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
+#   fork 来的 PR 的 head 仓库是 fork（fork 已删除时为空），条件不成立，用 GitHub 托管 runner。
+#   dependabot 的 PR 虽是本仓库分支，内容（新版第三方 action 等）没人看过，同样走托管：actor 与 PR 作者都要排除，
+#   因为有人往 dependabot 分支追加提交或重跑时 actor 会变成那个人，PR 作者仍是 dependabot[bot]。
+#   注意：runs-on 表达式本身不是安全边界——它写在工作流里，PR 作者改了工作流，改后的版本就会生效。真正的边界是
+#   （1）只有有写权限的成员能在本仓库开分支；（2）仓库设置要求所有外部贡献者的 fork PR 经维护者审批才运行，
+#   且维护者审批前必须先看这个 PR 是否改了 .github/（GOVERNANCE.md「维护流程」）。
+#   runner 离线、job 一直排队时，把主仓库的仓库变量 FL_SELF_HOSTED 设为 'false' 即全部回到托管 runner。
+#   有写权限令牌的 job（determinism-compare 的 actions: write、sync-l1-issues 的 issues: write）固定用托管 runner，
+#   不与跑过 PR 代码的本机共用工作区与用户目录。
+#   Linux 普通 job → fl-main 的 Linux；Chrome 参考端、提取、glibc 哨兵等须与 ubuntu-latest 对齐的 job → fl-ref；
+#   Windows job → fl-main 的 Windows；macOS、arm64、Android 等本机没有的平台仍用托管 runner。
+# - W1ght fork：只有 determinism 矩阵在 push 且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管（见该 job）。
+# 自托管上工作区与工具链跨 job 保留、每台一次只跑一个 job：checkout 清掉未跟踪文件，cargo 的 target 放到工作区之外
+# 按「事件 / 缓存键」持久保留（fl-target/<push|pull_request>/<键>），不用 rust-cache（runner.environment == 'self-hosted'
+# 的步骤）；runner 用户没有 sudo。按事件分开只防 PR 的构建产物被之后 main 的 push 复用（意外污染），不防恶意代码：
+# 同一台机器上 PR 与 push 的 job 是同一个系统用户，rustup 工具链（~/.rustup、~/.cargo）与用户目录仍共用。
 jobs:
   # 是否需要跑跨平台确定性矩阵：只看本 PR 改了哪些路径（crates/fl_engine/scripts/determinism_paths.mjs）。
   # main 上的 push 始终跑；拿不到差异也按「要跑」处理。
   # 主仓库的 PR 不跑跨平台矩阵与 webkit-host（Actions 并发名额按仓库所有者计，主仓库排队是瓶颈）：
   # 维护者把 PR head 推到 fork 的 pr-<编号> 分支，在 fork 的名额里跑（tools/ci_offload.mjs、docs/conformance.md）。
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       engine: ${{ steps.paths.outputs.engine == 'true' && steps.route.outputs.full == 'true' }}
@@ -61,17 +93,29 @@ jobs:
           fi
 
   rust:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/rust" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # fl_blur（模糊核）承诺 no_std：只依赖 core / alloc / libm——前提是不开 correctly-rounded feature
+      # （它引入的 pxfm 依赖 std）。在无 std 的目标上按默认 feature 单独编一次，防止误引 std。
+      - name: fl_blur 的 no_std 构建
+        run: |
+          rustup target add thumbv7em-none-eabihf
+          cargo build --locked -p fl_blur --target thumbv7em-none-eabihf
       # 内置第三方 crate：与 crates.io 原包的差异只能是登记的补丁，编译源码里不得出现平台 libm 与架构相关调用
       # （third_party/vendor.json、各目录 PATCHES.md；docs/conformance.md「跨平台确定性」）；Cargo.lock 里的
       # 外部 crate 必须在 third_party/dependency_audit.json 审计登记，平台条件只允许 platform_allow.json 里的条目。
@@ -82,9 +126,18 @@ jobs:
           node third_party/check_vendor.mjs
       # 引擎二进制的第三方许可汇总（THIRD_PARTY_NOTICES）须与 Cargo.lock 和各包的许可证文件一致。
       - name: 第三方许可声明与依赖一致
-        run: node tools/third_party_notices.mjs --check
+        run: |
+          node --test tools/spdx.test.mjs
+          node tools/third_party_notices.mjs --check
       - name: CI 分流脚本单测
         run: node --test tools/ci_offload.test.mjs
+      # fl_engine 的 cargo 级回归（如 cascade-important 的 Ahem 断言）读锁定字体，字体文件不入库。
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
       - run: cargo test
       - name: 覆盖守卫 CLI 自检
@@ -96,17 +149,23 @@ jobs:
   # 它直接读入 fl_script 的垫片并为 Boa 自建原生桥，fl_script 改桥或垫片后容易漂移，
   # 所以这里跑格式、lint 和一次两引擎的 jQuery 端到端冒烟（debug，不跑耗时的计时轮）。
   script-engine-bench:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: tools/script-engine-bench
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/script-engine-bench" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
         with:
           workspaces: tools/script-engine-bench -> target
       - run: cargo fmt --check
@@ -114,15 +173,21 @@ jobs:
       - run: cargo test --locked
 
   windows-painter:
-    runs-on: windows-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Windows","X64","fl-main"]') || 'windows-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: |
+          "CARGO_TARGET_DIR=$(Split-Path $env:RUNNER_WORKSPACE)\fl-target\$env:GITHUB_EVENT_NAME\windows-painter" >> $env:GITHUB_ENV
+          "CARGO_BUILD_JOBS=$env:FL_LOCAL_JOBS", "RUST_TEST_THREADS=$env:FL_LOCAL_JOBS", "FL_JOBS=$env:FL_LOCAL_JOBS" >> $env:GITHUB_ENV
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
       - name: Windows 原生绘制端 clippy
         run: cargo clippy --locked --all-targets --features fl_engine/windows-skia -- -D warnings
       - name: Windows 原生绘制与字体轴测试
@@ -147,6 +212,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       - name: 编译 WKWebView 宿主
         run: swiftc -O conformance/reference/wkwebview_host.swift -o "$RUNNER_TEMP/wkhost"
       - name: 参考端虚拟时钟真浏览器测试（WebKit）
@@ -166,7 +232,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # local：维护者 fork 上 push 时可改用本机自托管 runner 的系统标签（Windows / Linux），见下面的 runs-on。
+        # local：可改用本机自托管 runner 时的系统标签（Windows / Linux），见下面的 runs-on。
         include:
           - { name: linux-x86_64, os: ubuntu-latest, local: Linux, target: '', features: '' }
           - { name: linux-i686, os: ubuntu-latest, local: Linux, target: i686-unknown-linux-gnu, features: '' }
@@ -175,15 +241,15 @@ jobs:
           - { name: windows-i686, os: windows-latest, local: Windows, target: i686-pc-windows-msvc, features: '' }
           - { name: windows-x86_64-skia, os: windows-latest, local: Windows, target: '', features: fl_engine/windows-skia }
           - { name: macos-arm64, os: macos-latest, local: '', target: '', features: '' }
-    # 只在 W1ght fork 的 push、且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管 runner（标签 fl-local）；
-    # runner 不在线、job 一直排队时把变量改掉即回到 GitHub 托管 runner。pull_request 事件一律不用自托管。
-    runs-on: ${{ (matrix.local != '' && github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') && fromJSON(format('["self-hosted","{0}","X64","fl-local"]', matrix.local)) || matrix.os }}
+    # W1ght fork 只在 push、且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管 runner（标签 fl-local），其 pull_request 事件一律不用；
+    # runner 不在线、job 一直排队时把变量改掉即回到 GitHub 托管 runner。主仓库按文件头的条件（本 job 在主仓库只随 main 的 push 运行）。
+    runs-on: ${{ (matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'))) && fromJSON(format('["self-hosted","{0}","X64","fl-local"]', matrix.local)) || matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
-      FL_LOCAL: ${{ matrix.local != '' && github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true' }}
+      FL_LOCAL: ${{ matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]')) }}
       TARGET_ARGS: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
       FEATURE_ARGS: ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
       BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
@@ -200,10 +266,11 @@ jobs:
           TRIPLE: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          dir=$(node -e 'console.log(require("node:path").resolve(process.argv[1], "..", "fl-target", process.argv[2]))' "$RUNNER_WORKSPACE" "$NAME")
+          dir=$(node -e 'console.log(require("node:path").resolve(process.argv[1], "..", "fl-target", process.argv[2], process.argv[3]))' "$RUNNER_WORKSPACE" "$GITHUB_EVENT_NAME" "$NAME")
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
           echo "BIN_DIR=$dir/${TRIPLE:+$TRIPLE/}release" >> "$GITHUB_ENV"
           echo "target 目录：$dir"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -222,24 +289,57 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      - name: QuickJS 确定性数学（本平台实测；必须真的执行了这一个测试）
+        timeout-minutes: 10
+      # 32 位两路跑 fl_script 的全部脚本测试（含 P12 的 NaN 载荷、确定性数学），其余平台只跑数学测试；
+      # 两种情况都核对实际执行数，过滤后 0 个也不会显示绿。
+      - name: QuickJS 脚本测试（32 位全量，其余平台确定性数学；核对执行数）
         run: |
           set -euo pipefail
-          cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests math_functions_use_deterministic_libm \
-            -- --exact 2>&1 | tee "$RUNNER_TEMP/math.log"
-          grep -Eq 'test result: ok\. 1 passed' "$RUNNER_TEMP/math.log"
+          if [[ "${{ matrix.target }}" == i686-* ]]; then
+            cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests 2>&1 | tee "$RUNNER_TEMP/script.log"
+            grep -q 'test nan_payload_survives_float64array_roundtrip ... ok' "$RUNNER_TEMP/script.log"
+            grep -q 'test math_functions_use_deterministic_libm ... ok' "$RUNNER_TEMP/script.log"
+            grep -Eq 'test result: ok\. [1-9][0-9]+ passed; 0 failed' "$RUNNER_TEMP/script.log"
+          else
+            cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests math_functions_use_deterministic_libm \
+              -- --exact 2>&1 | tee "$RUNNER_TEMP/script.log"
+            grep -Eq 'test result: ok\. 1 passed' "$RUNNER_TEMP/script.log"
+          fi
       - run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
+      # 链接结果层面的守卫：引擎二进制不得从平台 C 库导入超越函数与 fma（scripts/check_imports.mjs）。
+      # windows-skia 构建另给出 Skia 静态库：Skia 自身对 CRT 数学函数的引用归属原生绘制端（只在
+      # --painter windows-skia 下执行，比较的产物不经过它），其余禁用导入照样判红（check_imports.mjs 头注释）。
+      - name: 引擎导入表不含平台数学函数
+        env:
+          SKIA: ${{ contains(matrix.features, 'windows-skia') }}
+        run: |
+          set -euo pipefail
+          engine="$BIN_DIR/fl-engine"
+          [ -f "$engine.exe" ] && engine="$engine.exe"
+          native=()
+          if [ "$SKIA" = true ]; then
+            shopt -s nullglob
+            # cargo 1.100 起 build 目录改为 build/<包名>/<哈希>/，旧版是 build/<包名>-<哈希>/，两种都认。
+            for lib in "$BIN_DIR"/build/skia-bindings-*/out/skia/*.lib "$BIN_DIR"/build/skia-bindings/*/out/skia/*.lib; do native+=(--native-lib "$lib"); done
+            [ ${#native[@]} -gt 0 ] || { echo "找不到 skia-bindings 的静态库" >&2; exit 2; }
+          fi
+          # macOS 自带 bash 3.2 在 set -u 下展开空数组会报 unbound variable，用 ${a[@]+...} 写法。
+          node crates/fl_engine/scripts/check_imports.mjs "$engine" ${native[@]+"${native[@]}"}
       - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
         run: >-
           node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
-          --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance"
+          --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance" ${FL_JOBS:+--jobs "$FL_JOBS"}
       # 先只上传摘要；全量产物暂存进本次运行专用的缓存，只有摘要不一致时 determinism-compare 才取回。
+      # 缓存键带上摘要的哈希（不用 run_attempt）：只重跑某一路时，内容不变就是同一个键，内容变了就是新键；
+      # determinism-compare 由摘要算出同样的键取回。
       - name: 输出摘要与全量暂存
+        id: stash
         run: |
           set -euo pipefail
           node crates/fl_engine/scripts/determinism_dump.mjs manifest determinism-out "determinism-hash/${{ matrix.name }}.json"
           mkdir -p determinism-full
           mv determinism-out "determinism-full/${{ matrix.name }}"
+          echo "digest=$(node crates/fl_engine/scripts/determinism_dump.mjs digest "determinism-hash/${{ matrix.name }}.json")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: determinism-hash-${{ matrix.name }}
@@ -249,7 +349,7 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: determinism-full/${{ matrix.name }}
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+          key: determinism-full-${{ github.run_id }}-${{ matrix.name }}-${{ steps.stash.outputs.digest }}
           enableCrossOsArchive: true
 
   # Android（bionic）：NDK 交叉编译 aarch64 与 x86_64，x86_64 在模拟器里实测（GitHub 托管的 arm64 runner
@@ -278,6 +378,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       - name: NDK 工具链
         run: |
           set -euo pipefail
@@ -317,6 +418,7 @@ jobs:
           for t in aarch64-linux-android x86_64-linux-android i686-linux-android armv7-linux-androideabi; do
             cargo build --locked --release --target "$t" -p fl_engine
             file "$CARGO_TARGET_DIR/$t/release/fl-engine"
+            node crates/fl_engine/scripts/check_imports.mjs "$CARGO_TARGET_DIR/$t/release/fl-engine"
           done
           cargo build --locked --release -p fl_conformance
           exe=$(cargo test --locked --release --target x86_64-linux-android -p fl_script --test script_tests --no-run \
@@ -340,11 +442,13 @@ jobs:
           working-directory: /data/local/tmp/fl
           script: bash crates/fl_engine/scripts/android_determinism.sh "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine" "$SCRIPT_TESTS" "$CARGO_TARGET_DIR/release/fl-conformance" determinism-out
       - name: 输出摘要与全量暂存
+        id: stash
         run: |
           set -euo pipefail
           node crates/fl_engine/scripts/determinism_dump.mjs manifest /data/local/tmp/fl/determinism-out determinism-hash/android-x86_64.json
           mkdir -p determinism-full
           mv /data/local/tmp/fl/determinism-out determinism-full/android-x86_64
+          echo "digest=$(node crates/fl_engine/scripts/determinism_dump.mjs digest determinism-hash/android-x86_64.json)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: determinism-hash-android-x86_64
@@ -354,7 +458,7 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: determinism-full/android-x86_64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-android-x86_64
+          key: determinism-full-${{ github.run_id }}-android-x86_64-${{ steps.stash.outputs.digest }}
           enableCrossOsArchive: true
 
   # 上游任何一路没成功也要运行并显式判红，不能因为被跳过而不出结论；整个运行被取消时不运行。
@@ -363,6 +467,7 @@ jobs:
   determinism-compare:
     needs: [changes, determinism, determinism-android]
     if: ${{ !cancelled() }}
+    # 持有 actions: write（删缓存），固定用托管 runner，见文件头。
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -410,6 +515,32 @@ jobs:
           pattern: determinism-hash-*
           path: determinism-hash
           merge-multiple: true
+      # 某一路的摘要缺失时不在这里失败（否则后面的诊断全被跳过）：跳过它、写出缺了哪一路，
+      # 由下一步摘要比较判红；取回全量与清理缓存只处理有键的平台。
+      - name: 各平台全量缓存的键（由摘要算出）
+        id: keys
+        if: steps.gate.outputs.run == 'true'
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          missing=()
+          all=()
+          for n in linux-x86_64 linux-i686 linux-aarch64 windows-x86_64 windows-i686 windows-x86_64-skia macos-arm64 android-x86_64; do
+            f="determinism-hash/$n.json"
+            if [ -f "$f" ] && digest="$(node crates/fl_engine/scripts/determinism_dump.mjs digest "$f")"; then
+              key="determinism-full-$RUN_ID-$n-$digest"
+              echo "$n=$key" >> "$GITHUB_OUTPUT"
+              all+=("$key")
+            else
+              missing+=("$n")
+            fi
+          done
+          echo "all=${all[*]}" >> "$GITHUB_OUTPUT"
+          echo "missing=${missing[*]}" >> "$GITHUB_OUTPUT"
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::缺少以下平台的输出摘要（determinism-hash/<平台>.json）：${missing[*]}；摘要比较将判红"
+          fi
       - name: 先比各平台输出摘要
         id: hash
         if: steps.gate.outputs.run == 'true'
@@ -417,66 +548,77 @@ jobs:
           FL_DIFFERING=differing.txt node crates/fl_engine/scripts/determinism_dump.mjs compare-manifests
           determinism-hash/linux-x86_64.json determinism-hash/linux-i686.json determinism-hash/linux-aarch64.json determinism-hash/windows-x86_64.json determinism-hash/windows-i686.json determinism-hash/windows-x86_64-skia.json determinism-hash/macos-arm64.json determinism-hash/android-x86_64.json
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.linux-x86_64 != ''
         with:
           path: determinism-full/linux-x86_64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-linux-x86_64
+          key: ${{ steps.keys.outputs.linux-x86_64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.linux-i686 != ''
         with:
           path: determinism-full/linux-i686
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-linux-i686
+          key: ${{ steps.keys.outputs.linux-i686 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.linux-aarch64 != ''
         with:
           path: determinism-full/linux-aarch64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-linux-aarch64
+          key: ${{ steps.keys.outputs.linux-aarch64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.windows-x86_64 != ''
         with:
           path: determinism-full/windows-x86_64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-windows-x86_64
+          key: ${{ steps.keys.outputs.windows-x86_64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.windows-i686 != ''
         with:
           path: determinism-full/windows-i686
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-windows-i686
+          key: ${{ steps.keys.outputs.windows-i686 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.windows-x86_64-skia != ''
         with:
           path: determinism-full/windows-x86_64-skia
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-windows-x86_64-skia
+          key: ${{ steps.keys.outputs.windows-x86_64-skia }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.macos-arm64 != ''
         with:
           path: determinism-full/macos-arm64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-macos-arm64
+          key: ${{ steps.keys.outputs.macos-arm64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.android-x86_64 != ''
         with:
           path: determinism-full/android-x86_64
-          key: determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-android-x86_64
+          key: ${{ steps.keys.outputs.android-x86_64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - name: 摘要不一致：取回全量逐字节比较，列出首处差异
         if: failure() && steps.hash.outcome == 'failure'
+        env:
+          MISSING: ${{ steps.keys.outputs.missing }}
         run: |
           set -uo pipefail
-          node crates/fl_engine/scripts/determinism_dump.mjs compare determinism-full/linux-x86_64 determinism-full/linux-i686 determinism-full/linux-aarch64 determinism-full/windows-x86_64 determinism-full/windows-i686 determinism-full/windows-x86_64-skia determinism-full/macos-arm64 determinism-full/android-x86_64
+          [ -z "$MISSING" ] || echo "::error::以下平台没有摘要、也没有全量可比，不参与逐字节比较：$MISSING"
+          dirs=()
+          for n in linux-x86_64 linux-i686 linux-aarch64 windows-x86_64 windows-i686 windows-x86_64-skia macos-arm64 android-x86_64; do
+            if [ -d "determinism-full/$n" ]; then dirs+=("determinism-full/$n"); fi
+          done
+          if [ "${#dirs[@]}" -ge 2 ]; then
+            node crates/fl_engine/scripts/determinism_dump.mjs compare "${dirs[@]}"
+          else
+            echo "::error::取回的全量不足两份（${dirs[*]:-无}），无法逐字节比较"
+          fi
           mkdir -p determinism-diff
           for d in determinism-full/*; do
             while IFS= read -r f; do
@@ -490,23 +632,48 @@ jobs:
           name: determinism-differing
           path: determinism-diff
           retention-days: 7
+      # 来自 fork 的 PR 拿到的令牌没有 actions: write，删不了缓存：明确跳过（缓存按 LRU 自然淘汰）。
+      # 同仓库时删除失败记为警告，不影响比较结论。
       - name: 删除本次运行暂存的全量产物缓存
-        if: always() && steps.gate.outputs.run == 'true'
-        continue-on-error: true
+        if: ${{ !cancelled() && steps.keys.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          FROM_FORK: ${{ github.event.pull_request.head.repo.fork || false }}
+          KEYS: ${{ steps.keys.outputs.all }}
         run: |
-          for n in linux-x86_64 linux-i686 linux-aarch64 windows-x86_64 windows-i686 windows-x86_64-skia macos-arm64 android-x86_64; do
-            gh cache delete "determinism-full-${{ github.run_id }}-${{ github.run_attempt }}-$n" -R "$GITHUB_REPOSITORY" || true
+          if [ "$FROM_FORK" = true ]; then
+            echo "::notice::来自 fork 的 PR 没有删除缓存的权限，跳过清理"
+            exit 0
+          fi
+          for key in $KEYS; do
+            if ! out=$(gh cache delete "$key" -R "$GITHUB_REPOSITORY" 2>&1); then
+              case "$out" in
+                *"not found"*|*"Could not find"*|*"No caches"*) ;;
+                *) echo "::warning::删除缓存 $key 失败：$out" ;;
+              esac
+            fi
           done
 
-  reference:
-    outputs:
-      l1_report: ${{ steps.l1.outputs.report }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+  # reference 原是一个约 11 分钟的串行 job，按「互不依赖、各自独占一台 runner」拆成下面几个并行 job，
+  # 最后由必需检查 reference 汇总判定。各步骤的命令、参数与语料不变；浏览器提取在每台机器上仍是单浏览器、
+  # --concurrency 1，不与编译或其它提取争 CPU（#41：并发时序可能影响参考答案）。
+  # 前置 job 共用 shared-key 为 reference 的 rust-cache（与拆分前同一个缓存键），只有 engine-build 写回缓存。
+# 自托管时这一组都派到 fl-ref（只有一台、依次运行），共用同一个持久 target 目录（fl-target/<事件>/reference）代替 rust-cache；
+# 每个 job 检出后先跑 .github/actions/reference-host：自托管时 glibc 版本与 CPU 指令集须与登记的参考机器等价，不符判红；
+# engine-build 不打包上传构建产物，reference 直接在该目录里由 cargo 按源码时间戳增量构建（不改检出文件的时间戳）。
+
+  # JS 与真浏览器单测、虚拟时钟确定性（原 reference 中提取语料之前的步骤，Math.tanh 移到 engine-build）。
+  reference-tests:
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -514,6 +681,10 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
+        with:
+          shared-key: reference
+          save-if: false
       - name: 第二参考端（WebKit）与双端比对工具单测
         run: |
           node --check conformance/reference/extract_webkit.mjs
@@ -535,6 +706,179 @@ jobs:
           node --test conformance/hosts/fushi/classify.test.mjs
           for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done
           node --test conformance/hosts/reader/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/reference/extract.stress.test.mjs
+          node --check conformance/corpus/epub/fetch_epub_tests.mjs
+          node --test conformance/corpus/epub/fetch_epub_tests.test.mjs
+      - uses: ./.github/actions/chrome-for-testing
+      - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
+        run: node --test conformance/reference/matrix_inject.browser.test.mjs
+      - name: 交互步骤真浏览器测试（逐步输出、原生 toggle、类型校验）
+        run: node --test conformance/reference/steps.browser.test.mjs
+      - name: 提取器并发页面真浏览器测试（每个页面可见、能出帧）
+        run: node --test conformance/reference/extract.browser.test.mjs
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
+      - name: 字体覆盖与宿主快照测试
+        run: node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
+      # 用到词典语料（锁定字体），放在取字体之后。
+      - name: 参考端虚拟时钟真浏览器测试（确定性、动画静止状态、子框架共用时钟、脚本链上限、外网与导航守卫）
+        run: node --test conformance/reference/script_clock.browser.test.mjs
+      - name: 带脚本词典用例重复并发提取逐字节一致（虚拟时钟确定性）
+        run: >-
+          node conformance/reference/extract.stress.mjs --chrome "$CHROME" --rounds 8 --concurrency 4
+          --writing-mode vertical-rl --theme dark
+          conformance/corpus/dict/mdx/jquery-entry.html conformance/corpus/dict/mdx/styled-entry.html
+          conformance/corpus/dict/mdx/script-clock-timers.html conformance/corpus/dict/mdx/script-clock-time-model.html
+          conformance/corpus/dict/mdx/script-clock-cap.html conformance/corpus/dict/mdx/script-clock-order.html
+
+  # 参考端自检：全部语料的两组提取各占一台 runner。两片的截图由 reference 合并成原来的 reference-smoke-wpt。
+  reference-extract:
+    name: reference-extract (${{ matrix.part }})
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    strategy:
+      # 一片失败时另一片照常跑完并上传截图，便于看差异图。
+      fail-fast: false
+      matrix:
+        part: [horizontal-wpt, vertical-dark]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: ./.github/actions/chrome-for-testing
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
+      - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
+        if: matrix.part == 'horizontal-wpt'
+        # #41：基线提取单并发，独立的 extract.browser.test.mjs 仍验证并发窗口。
+        run: node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 conformance/corpus
+      - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
+        if: matrix.part == 'horizontal-wpt'
+        run: |
+          node --check conformance/fonts/fetch_fonts.mjs
+          node --test conformance/corpus/wpt/collect_evidence.test.mjs conformance/corpus/wpt/isolate_reftests.test.mjs
+          node --check conformance/corpus/wpt/wpt_manifest.mjs
+          node --check conformance/corpus/wpt/verify_reftests.mjs
+          node --check conformance/corpus/wpt/check_upstream.mjs
+          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w360-h640-dpr2-f16-lhnormal-hor-light-s1
+          node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 --viewport 800x600 --dpr 1 conformance/corpus/wpt
+          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal-hor-light-s1
+      - name: 参考端提取语料（竖排 / 深色 core 组合，覆盖 data-fl-flow="neutral" 用例）
+        if: matrix.part == 'vertical-dark'
+        run: >-
+          node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1
+          --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5
+          --writing-mode vertical-rl --theme dark --ui-scale 1 conformance/corpus
+      # 失败时也上传截图；reference 把两片合并为 reference-smoke-wpt（保留 14 天）。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: reference-smoke-wpt-${{ matrix.part }}
+          path: conformance/out/reference
+          retention-days: 1
+
+  # 引擎对照用的串行参考帧：核心矩阵按组合分片（conformance.mjs --extract-only --shard i/n），每片一台 runner。
+  # 片数取自 strategy.job-total；各片提取参数与不分片时逐项相同，并起来恰为全部组合。
+  engine-extract:
+    name: engine-extract (${{ matrix.shard }})
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
+        with:
+          shared-key: reference
+          save-if: false
+      - uses: ./.github/actions/chrome-for-testing
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
+      # 光栅流水线的指令集档位（docs/conformance.md「参考端光栅流水线的指令集档位」）：Skia 按 CPU 选
+      # 基线 / ML3（HSW）/ ML4（SKX）阶段，引擎按 fl_blur::pipeline::RASTER_PIPELINE_TIER 对齐。参考帧在本 job 提取：
+      # 记录这台 runner 的型号、指令集标志与 glibc；自托管（fl-ref）时 glibc 与登记值不符、或缺 HSW 档指令集即判红。
+      - uses: ./.github/actions/reference-host
+      - name: 提取引擎对照的串行参考帧（核心矩阵分片）
+        env:
+          SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
+        run: >-
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1
+          --extract-only --shard "$SHARD" --reference conformance/out/engine-reference
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-reference-${{ matrix.shard }}
+          path: conformance/out/engine-reference
+          if-no-files-found: error
+          retention-days: 1
+
+  # 引擎 release 构建与 Math.tanh 哨兵。构建命令与 reference 里 conformance.mjs、cargo test 的完全一致，
+  # 打包 target 交给 reference 复用；只有本 job 写回 rust-cache，缓存覆盖全部前置 job 的依赖。
+  engine-build:
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
+        with:
+          shared-key: reference
+      - name: 构建引擎对照用的 release 二进制与测试
+        run: |
+          cargo build --locked --release -q -p fl_engine -p fl_conformance
+          cargo test --release --locked -p fl_engine --no-run
+      # tar 保留构建时的时间戳，reference 里 cargo 据此判为最新、不再编译。自托管时 reference 直接用持久 target 目录。
+      - name: 打包 release 构建产物
+        if: runner.environment != 'self-hosted'
+        run: |
+          set -euo pipefail
+          tar -C "$GITHUB_WORKSPACE" --exclude=target/debug -cf - target | zstd -T0 -3 -q -o "$RUNNER_TEMP/engine-target.tar.zst"
+          ls -l "$RUNNER_TEMP/engine-target.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.environment != 'self-hosted'
+        with:
+          name: engine-target
+          path: ${{ runner.temp }}/engine-target.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      # compare_refs 单测在 reference-tests 里构建 debug 版 fl-conformance：一并编译，写回的缓存才包含它的依赖。
+      - name: 补齐 rust-cache 的 debug 依赖
+        run: cargo build --locked -q -p fl_conformance
       # Math.tanh 与参考端一致性哨兵（third_party/rquickjs-sys/PATCHES.md P10）：Chrome 158 的 Math.tanh 是本机
       # glibc 的 tanh。在这台与生成参考答案同种的 runner 上，用 C 程序调用 glibc tanh 输出约 4.9 万个输入
       # （含 expm1 归约 k 的取整边界）的位模式，与引擎 QuickJS 的移植实现逐位比较；runner 的 glibc 一变就判红。
@@ -550,93 +894,96 @@ jobs:
             echo "== $sym @0x$addr size 0x$size"
             objdump -d --no-show-raw-insn --start-address="0x$addr" --stop-address="$(printf '0x%x' $((0x$addr + 0x$size)))" "$libm"
           done
-          gcc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
+          # -fno-builtin：不让 GCC 在编译期常量折叠或内联 tanh，结果必须来自运行时动态链接的 glibc。
+          gcc -O2 -fno-builtin -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
+          nm -D "$RUNNER_TEMP/tanh_ref" | grep -E '^ +U tanh(@|$)' || { echo "tanh_ref 没有动态导入 glibc 的 tanh" >&2; exit 1; }
           "$RUNNER_TEMP/tanh_ref" > "$RUNNER_TEMP/tanh_pairs.txt"
           FL_TANH_PAIRS="$RUNNER_TEMP/tanh_pairs.txt" cargo test --locked --release -p fl_script --test script_tests \
             tanh_matches_reference_glibc -- --ignored --exact --nocapture
-      - name: 安装锁定版本的 Chrome for Testing
+
+  # 必需检查：汇总上面的前置 job，并在一处对全部组合跑引擎核心矩阵 L1 / CPU L2 / 引擎 WPT L3。
+  # 用 !cancelled() 而不是默认条件：前置失败时本 job 仍运行并判红。默认条件下本 job 会被跳过，
+  # 而被跳过的必需检查按通过计。
+  reference:
+    needs: [reference-tests, reference-extract, engine-extract, engine-build]
+    if: ${{ !cancelled() }}
+    outputs:
+      l1_report: ${{ steps.l1.outputs.report }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - name: 前置 job 全部成功
         env:
-          CHROME_VERSION: '158.0.8127.88'
-          CHROME_SHA256: '59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e'
+          NEEDS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
-          install_dir="$(mktemp -d "$RUNNER_TEMP/chrome-for-testing.XXXXXX")"
-          archive="$install_dir/chrome-linux64.zip"
-          trap 'rm -f -- "$archive"' EXIT
-          url="https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip"
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
-          printf '%s  %s\n' "$CHROME_SHA256" "$archive" | sha256sum --check --strict
-          unzip -q "$archive" -d "$install_dir"
-          chrome="$install_dir/chrome-linux64/chrome"
-          # Ubuntu 的 AppArmor 配置只覆盖系统 Chrome，使用同包的沙箱辅助程序。
-          sandbox=/usr/local/libexec/fushi-layout-chrome-sandbox
-          sudo install -D -o root -g root -m 4755 "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"
-          version="$("$chrome" --version)"
-          printf '%s\n' "$version"
-          # `--version` 的输出末尾带空格，按空白切词取最后一个字段。
-          read -r -a version_words <<< "$version"
-          if [[ "${version_words[-1]}" != "$CHROME_VERSION" ]]; then
-            printf 'Chrome 版本不符，预期 %s\n' "$CHROME_VERSION" >&2
+          bad="$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"' <<< "$NEEDS")"
+          if [[ -n "$bad" ]]; then
+            printf '::error::前置 job 未全部成功：%s\n' "$(paste -sd ' ' <<< "$bad")"
             exit 1
           fi
-          printf 'CHROME=%s\nCHROME_DEVEL_SANDBOX=%s\n' "$chrome" "$sandbox" >> "$GITHUB_ENV"
-      - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
-        run: node --test conformance/reference/matrix_inject.browser.test.mjs
-      - name: 交互步骤真浏览器测试（逐步输出、原生 toggle、类型校验）
-        run: node --test conformance/reference/steps.browser.test.mjs
-      - name: 提取器并发页面真浏览器测试（每个页面可见、能出帧）
-        run: node --test conformance/reference/extract.browser.test.mjs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
+        with:
+          shared-key: reference
+          save-if: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: runner.environment != 'self-hosted'
+        with:
+          name: engine-target
+          path: ${{ runner.temp }}/engine-target
+      # 产物保留 engine-build 的时间戳；检出文件的时间戳改为提交时间（早于构建），cargo 按时间戳判定源码未变。
+      # 两边是同一提交、同一工具链；若判定不成立，cargo 只会照常重新编译，结果不变。
+      # 自托管不走这一步：持久 target 目录里可能是别的提交的产物，改时间戳会让 cargo 误判为最新。
+      - name: 复用 engine-build 的 release 构建产物
+        if: runner.environment != 'self-hosted'
+        run: |
+          set -euo pipefail
+          zstd -dc "$RUNNER_TEMP/engine-target/engine-target.tar.zst" | tar -C "$GITHUB_WORKSPACE" -xf -
+          git ls-files -z | xargs -0 touch -m -d "@$(git log -1 --format=%ct)"
+          rm -rf -- "$RUNNER_TEMP/engine-target"
+      - uses: ./.github/actions/chrome-for-testing
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-      - name: 字体覆盖与宿主快照测试
-        run: node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
-      # 用到词典语料（锁定字体），放在取字体之后。
-      - name: 参考端虚拟时钟真浏览器测试（确定性、动画静止状态、子框架共用时钟、脚本链上限、外网与导航守卫）
-        run: node --test conformance/reference/script_clock.browser.test.mjs
-      - name: 带脚本词典用例重复并发提取逐字节一致（虚拟时钟确定性）
-        run: >-
-          node conformance/reference/extract.stress.mjs --chrome "$CHROME" --rounds 8 --concurrency 4
-          --writing-mode vertical-rl --theme dark
-          conformance/corpus/dict/mdx/jquery-entry.html conformance/corpus/dict/mdx/styled-entry.html
-          conformance/corpus/dict/mdx/script-clock-timers.html conformance/corpus/dict/mdx/script-clock-time-model.html
-          conformance/corpus/dict/mdx/script-clock-cap.html conformance/corpus/dict/mdx/script-clock-order.html
-      - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
-        # #41：基线提取单并发，独立的 extract.browser.test.mjs 仍验证并发窗口。
-        run: node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 conformance/corpus
-      - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
-        run: |
-          node --check conformance/fonts/fetch_fonts.mjs
-          node --test conformance/corpus/wpt/collect_evidence.test.mjs conformance/corpus/wpt/isolate_reftests.test.mjs
-          node --check conformance/corpus/wpt/wpt_manifest.mjs
-          node --check conformance/corpus/wpt/verify_reftests.mjs
-          node --check conformance/corpus/wpt/check_upstream.mjs
-          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w360-h640-dpr2-f16-lhnormal-hor-light-s1
-          node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 --viewport 800x600 --dpr 1 conformance/corpus/wpt
-          node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal-hor-light-s1
-      - name: 参考端提取语料（竖排 / 深色 core 组合，覆盖 data-fl-flow="neutral" 用例）
-        run: >-
-          node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1
-          --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5
-          --writing-mode vertical-rl --theme dark --ui-scale 1 conformance/corpus
+        timeout-minutes: 10
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: engine-reference-*
+          merge-multiple: true
+          path: conformance/out/engine-reference
       - name: 引擎核心矩阵 L1、CPU L2 与引擎 WPT L3
         run: |
-          # 独立目录保留引擎所用的串行参考帧，避免覆写上面的参考端自检产物。
+          # 独立目录保留引擎所用的串行参考帧（engine-extract 各片在 ubuntu-latest 上用同一 Chrome 提取，
+          # 故字形度量后端为 freetype，与本机提取时按 Linux 推断的相同），不与参考端自检产物混用。
           status=0
-          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1 --jobs 2 \
-            --reference conformance/out/engine-reference || status=$?
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --glyph-metrics freetype \
+            --jobs "${FL_JOBS:-$(nproc)}" --reference conformance/out/engine-reference || status=$?
           case "$status" in
             0) ;;
             1) echo '::warning::三层对照尚未全过，不能切换宿主。详见 engine-checks.json' ;;
             *) exit "$status" ;;
           esac
           cat conformance/out/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
-          FL_ENGINE="$PWD/target/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
+          FL_ENGINE="${CARGO_TARGET_DIR:-$PWD/target}/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
           FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
             cargo test --release --locked -p fl_engine -- --ignored
-          target/release/fl-conformance ratchet check conformance/ratchet.json conformance/out/engine-results.json
+          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json
       - name: L1 差异摘要（供主线建单，PR 上演练）
         id: l1
         run: |
@@ -655,19 +1002,19 @@ jobs:
             conformance/out/engine*/**/*.diff
             conformance/out/engine*/**/*.pixel.json
           retention-days: 14
-      # 失败时也上传截图，便于看差异图。
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # 参考端自检两片的截图合并为原来的 reference-smoke-wpt；失败时也合并，便于看差异图。
+      - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: reference-smoke-wpt
-          path: conformance/out/reference
+          pattern: reference-smoke-wpt-*
           retention-days: 14
 
   # PR 上用同一份摘要演练建单逻辑：只读现有工单，打印将要执行的操作，不写入。
   l1-issues-dry-run:
     needs: [reference]
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -685,10 +1032,11 @@ jobs:
           L1_REPORT: ${{ needs.reference.outputs.l1_report }}
         run: node crates/fl_engine/scripts/conformance_issues.mjs --dry-run
 
-  # 唯一有写权限的 job：只在本仓库 main 的推送上、两个只读 job 都成功后运行；fork 与 PR 不运行。
+  # 唯一有写入工单权限的 job：只在本仓库 main 的推送上、两个只读 job 都成功后运行；fork 与 PR 不运行。
   sync-l1-issues:
     needs: [rust, reference]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'hajisensai/fushi-layout'
+    # 持有 issues: write，固定用托管 runner：不与跑过 PR 代码的本机共用工作区、用户目录与工具链（见文件头）。
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # 多次主线推送的同步串行执行，不中途取消；排队中的旧结果由脚本写前的主线提交检查拦下。

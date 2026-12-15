@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>固定布局：跨列单元格平分、列元素优先、无 auto 列时按比例放大（Blink DistributeColspanCellToColumnsFixed / SynchronizeAssignableTableInlineSizeAndColumnsFixed）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { table-layout: fixed; margin-bottom: 10px; border-spacing: 3px; }
+td { border: 1px solid #333; padding: 1px; overflow: hidden; }
+</style>
+</head>
+<body>
+<!-- 跨三列的 100px 单元格：减去内部间距后平分（float 除法后截断，余量给最后一列）。 -->
+<table style="width: 300px">
+  <tr><td colspan="3" style="width: 100px">span three</td><td>rest</td></tr>
+  <tr><td>a</td><td>b</td><td>c</td><td>d</td></tr>
+</table>
+<!-- 列元素指定了宽度时忽略首行单元格的宽度。 -->
+<table style="width: 260px">
+  <col style="width: 50px"><col>
+  <tr><td style="width: 150px">cell wants wide</td><td>auto</td></tr>
+</table>
+<!-- 没有 auto 列：固定列按比例放大到表格宽度。 -->
+<table style="width: 250px">
+  <tr><td style="width: 20px">x</td><td style="width: 60px">y</td></tr>
+</table>
+<!-- 固定列总和超过表格：按比例缩小，表格不变宽。 -->
+<table style="width: 120px">
+  <tr><td style="width: 100px">p</td><td style="width: 100px">q</td></tr>
+</table>
+<!-- 百分比总和超过 100%：按比例缩放到 100%。 -->
+<table style="width: 300px">
+  <tr><td style="width: 70%">left</td><td style="width: 50%">right</td></tr>
+</table>
+<!-- 跨列单元格的百分比平分给尚无宽度的列；宽度为 0 的列当作 auto。 -->
+<table style="width: 280px">
+  <tr><td colspan="2" style="width: 40%">pct span</td><td style="width: 0">zero</td><td>auto</td></tr>
+</table>
+</body>
+</html>

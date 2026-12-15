@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>浮动旁的行：text-align 与两端对齐在每行自己的可用区间内进行，放不下长词的行下移到浮动下方</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+.f { float: left; width: 80px; height: 36px; background: #cde; }
+.g { float: right; width: 120px; height: 36px; background: #edc; }
+p { width: 240px; margin: 0 0 8px; line-height: 18px; }
+</style>
+</head>
+<body>
+<p style="text-align:center"><span class="f"></span>Centered lines sit in the middle of the space left beside the float.</p>
+<p style="text-align:justify"><span class="g"></span>Justified lines stretch only across the narrowed width next to the right float and return to full width below.</p>
+<p><span class="f"></span><span class="g"></span>Extraordinarily long words skip the narrow gap.</p>
+</body>
+</html>

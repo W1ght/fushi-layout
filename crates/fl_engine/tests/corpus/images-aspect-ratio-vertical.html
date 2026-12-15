@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aspect-ratio：竖排盒的比例在逻辑轴上换算（行内轴为高度、块轴为宽度）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; }
+.v { writing-mode: vertical-rl; height: 300px; border: 1px solid #456; margin-bottom: 6px; }
+.lr { writing-mode: vertical-lr; }
+.v > div { background: #cde; margin-left: 4px; }
+.v > div:nth-child(even) { background: #edc; }
+</style>
+</head>
+<body>
+<div class="v">
+<!-- 行内尺寸（高度）确定：块尺寸（宽度）由比例换算，120 / 2 = 60。 -->
+<div style="height: 120px; aspect-ratio: 1 / 2"></div>
+<!-- 块尺寸（宽度）确定、高度 auto：行内尺寸由比例换算为 80，不再拉伸到容器高度。 -->
+<div style="width: 40px; aspect-ratio: 1 / 2"></div>
+<!-- 宽高都 auto：高度隐式拉伸到 300，宽度由比例换算为 75。 -->
+<div style="aspect-ratio: 1 / 4"></div>
+<!-- 内容比比例宽度更宽时，块轴自动最小尺寸让盒子随内容撑宽。 -->
+<div style="height: 40px; aspect-ratio: 1 / 4">ab cd ef gh</div>
+<!-- overflow: hidden 取消自动最小尺寸，宽度保持比例值 10。 -->
+<div style="height: 40px; aspect-ratio: 1 / 4; overflow: hidden">ab cd ef gh</div>
+<!-- border-box：比例作用于边框盒。 -->
+<div style="height: 100px; aspect-ratio: 1 / 2; padding: 5px; box-sizing: border-box"></div>
+<!-- auto && <ratio>：非替换元素按 content-box。 -->
+<div style="height: 100px; aspect-ratio: auto 1 / 2; padding: 5px; box-sizing: border-box"></div>
+<!-- 宽度确定、max-height 夹住比例换算的高度。 -->
+<div style="width: 60px; aspect-ratio: 1 / 2; max-height: 100px"></div>
+<!-- 块轴 min-width 经比例转移为行内轴最小值，拉伸的高度不受影响（300 > 200）。 -->
+<div style="min-width: 100px; aspect-ratio: 1 / 2"></div>
+<!-- 块轴 max-width 经比例转移为行内轴最大值：高度 auto 拉伸被夹到 2 * 50 = 100。 -->
+<div style="max-width: 50px; aspect-ratio: 1 / 2"></div>
+</div>
+<div class="v lr">
+<div style="height: 90px; aspect-ratio: 2 / 3"></div>
+<div style="width: 30px; aspect-ratio: 3 / 1"></div>
+<div style="height: 50px; aspect-ratio: 16 / 9"></div>
+</div>
+</body>
+</html>

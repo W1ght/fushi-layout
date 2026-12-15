@@ -1,10 +1,18 @@
 /* 宿主附加字体。普通语料只加载 fonts.css，避免读入大字库或改变原有回退次序。
  * 两个 emoji 族的 @font-face 在 fonts.css（emoji 语料只链接 fonts.css），宿主栈仍按下列次序使用：
- * 默认使用单色轮廓字形，显式要求彩色呈现的变体序列可选择 COLRv1。遍黑体仅开放扩展 B–F/I，避免私用区字形遮住宿主图标。 */
-@font-face { font-family: "FL Noto Sans Math"; src: url("files/NotoSansMath.ttf"); }
-@font-face { font-family: "FL Noto Sans Symbols 2"; src: url("files/NotoSansSymbols2.ttf"); }
+ * 默认使用单色轮廓字形，显式要求彩色呈现的变体序列可选择 COLRv1。遍黑体仅开放扩展 B–F/I，避免私用区字形遮住宿主图标。
+ *
+ * 次序对齐 Blink 的回退优先级（symbols_iterator.cc / font_fallback_iterator.cc）：没有变体选择符的
+ * 默认文本呈现符号（Emoji_Presentation=No，如 ↔ ☺ ♠ ✔ ☊）按 kText 走文字字体，所以数学与符号字体排在
+ * emoji 字体之前；默认 emoji 呈现的字符（Emoji_Presentation=Yes，如 ⌚ ⭐ ⚽）按 kEmojiEmoji 走 emoji 字体。
+ * font-family 列表里的网络字体只按列表次序逐个尝试，不看回退优先级，所以三个符号字体用 unicode-range
+ * 去掉各自 cmap 中 Emoji_Presentation=Yes 的码位，让这些字符越过它们落到 emoji 字体。
+ * 范围是「全码位 − (cmap ∩ Emoji_Presentation)」的补集，由 conformance/hosts/fushi/fonts.test.mjs 校验。 */
+@font-face { font-family: "FL Noto Sans Math"; src: url("files/NotoSansMath.ttf"); unicode-range: U+0-25FC, U+25FF-26A9, U+26AC-2B1A, U+2B1D-2B4F, U+2B51-10FFFF; }
+@font-face { font-family: "FL Noto Sans Symbols 2"; src: url("files/NotoSansSymbols2.ttf"); unicode-range: U+0-2319, U+231C-23E8, U+23EB-23F2, U+23F4-25FC, U+25FF-2613, U+2616-267E, U+2680-26A0, U+26A2-26A9, U+26AC-26BC, U+26BF-26C3, U+26C6-26D3, U+26D5-270A, U+270C-2752, U+2754-2756, U+2758-2B1A, U+2B1D-2B4F, U+2B51-2B54, U+2B56-1F003, U+1F005-1F0CE, U+1F0D0-1F30C, U+1F310-1F314, U+1F316-1F31B, U+1F31D-1F377, U+1F379-1F392, U+1F394-1F3A6, U+1F3A8-1F3AB, U+1F3AF-1F3C1, U+1F3C3, U+1F3C5, U+1F3C7-1F3C9, U+1F3CB-1F3DF, U+1F3E1-1F3EC, U+1F3EE-1F407, U+1F409-1F414, U+1F416-1F41E, U+1F420-1F425, U+1F427-1F441, U+1F443-1F445, U+1F44A-1F44B, U+1F44F-1F452, U+1F454-1F469, U+1F46B-1F47C, U+1F47E-1F4A2, U+1F4A4-1F4AF, U+1F4B1-1F4B2, U+1F4B4-1F4B8, U+1F4BA, U+1F4BC-1F4BE, U+1F4C0-1F4C7, U+1F4CC-1F4D9, U+1F4DB-1F4DE, U+1F4E0-1F4E3, U+1F4E7-1F4E9, U+1F4EE-1F4F6, U+1F4F8, U+1F4FC-1F502, U+1F504-1F506, U+1F50B-1F50C, U+1F50E-1F511, U+1F514-1F54F, U+1F568-1F686, U+1F688-1F68C, U+1F68E-1F690, U+1F692-1F693, U+1F695-1F697, U+1F699-1F6AC, U+1F6AE-1F6B1, U+1F6B3-1F6B8, U+1F6BB, U+1F6BD-1F6D4, U+1F6D8-1F6F6, U+1F6FD-1F7DF, U+1F7EC-1FA6F, U+1FA75-1FA77, U+1FA7B-1FA7F, U+1FA87-1FA8F, U+1FAA9-1FAAF, U+1FAB7-1FABF, U+1FAC3-1FACF, U+1FAD7-10FFFF; }
+@font-face { font-family: "FL Noto Sans Symbols"; src: url("files/NotoSansSymbols.ttf"); font-weight: 100 900; unicode-range: U+0-2647, U+2654-2692, U+2694-26CD, U+26CF-26E9, U+26EB-26F1, U+26F4, U+26F6-26F9, U+26FB-26FC, U+26FE-1F18D, U+1F18F-1F60F, U+1F611-10FFFF; }
 @font-face { font-family: "FL Plangothic P1"; src: url("files/PlangothicP1.ttf"); unicode-range: U+20000-2A6DF, U+2A700-2B73F, U+2B740-2B81E, U+2B820-2CEAD, U+2CEB0-2EBE0, U+2EBF0-2EE5D; }
 
 :root {
-  --fl-font-supplemental: "FL Noto Emoji", "FL Noto Color Emoji", "FL Noto Sans Math", "FL Noto Sans Symbols 2", "FL Plangothic P1";
+  --fl-font-supplemental: "FL Noto Sans Math", "FL Noto Sans Symbols 2", "FL Noto Sans Symbols", "FL Noto Emoji", "FL Noto Color Emoji", "FL Plangothic P1";
 }

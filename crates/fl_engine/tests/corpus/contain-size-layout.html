@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>contain：size / inline-size 的内在尺寸、contain-intrinsic-size、layout 包含阻断外边距折叠、paint 裁剪</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.k { background: #eef; margin: 10px 0; }
+</style>
+</head>
+<body>
+<div class="k" style="contain:size; display:inline-block; contain-intrinsic-size:60px 30px">sized by intrinsic size only</div>
+<div class="k" style="contain:size; float:left">empty float</div>
+<div class="k" style="contain:inline-size; display:inline-block">inline size zero, block size from content</div>
+<div class="k" style="contain:size; height:40px; contain-intrinsic-height:10px">explicit height wins</div>
+<div class="k" style="contain:size; min-height:25px">min height</div>
+<div class="k" style="contain:layout"><p style="margin:20px 0">margins stay inside</p></div>
+<div class="k" style="contain:paint; height:20px"><div style="height:50px; background:#c99">clipped by paint containment</div></div>
+<span class="k" style="contain:size">inline is not eligible</span>
+<table class="k" style="contain:size"><tr><td>table ignores size containment</td></tr></table>
+</body>
+</html>

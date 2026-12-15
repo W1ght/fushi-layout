@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>图片：border-image 的 source / slice / fill / width / outset / repeat（stretch、repeat、round、space）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; }
+div { display: inline-block; width: 64px; height: 40px; margin: 6px 8px 8px 6px; vertical-align: top; color: #888; background: #fafafa; }
+</style>
+</head>
+<body>
+<div style="border: 10px solid; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=) 10"></div>
+<div style="border: 10px solid; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=) 10 fill"></div>
+<div style="border: 10px solid; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=) 10 round"></div>
+<div style="border: 10px solid; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=) 10 repeat"></div>
+<div style="border: 10px solid; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=) 10 space"></div>
+<div style="border: 10px solid; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=) 10 fill / 6px / 4px stretch round"></div>
+<div style="border: 6px solid; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=) 33% / 2 / 0 space repeat"></div>
+<div style="border: 8px solid; border-image-source: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=); border-image-slice: 10 8 12 6 fill; border-image-width: auto; border-image-repeat: round"></div>
+<div style="border: 8px solid; border-image-source: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=); border-image-slice: 10; border-image-width: 20% 1 auto 4px; border-image-outset: 3px 0.5"></div>
+<div style="border: 12px solid; border-image: url(data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Crect width='24' height='24' fill='%23394'/%3E%3Crect x='8' y='8' width='8' height='8' fill='%23fe8'/%3E%3Cpath d='M0 0L8 8M24 0L16 8M0 24L8 16M24 24L16 16' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E) 8 fill round"></div>
+<div style="border: 12px solid; border-image: url(data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Crect width='24' height='24' fill='%23394'/%3E%3Crect x='8' y='8' width='8' height='8' fill='%23fe8'/%3E%3Cpath d='M0 0L8 8M24 0L16 8M0 24L8 16M24 24L16 16' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E) 33.3% / 1 / 2px stretch"></div>
+<div style="border: 10px solid; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=) 10 fill; image-rendering: pixelated"></div>
+<div style="border: 10px none; border-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAAiUlEQVR4nGM84Wb0n4EIkKBRQYwyhgU3OohSx8QwQIBp1OJBF9QLkBINMWyqWUxtwDTiLGYcqAKEUSNv1X9CmkGWnmiyIcpAi7ojWC1PQHM4CyW+wwWI0c/EMECABZsgtqAmBYwGNTYwGtTDP6gZB32ba8FofUwhYBpxFjMO+lRNbcBEdRMHu8UA51FIf1IBoaIAAAAASUVORK5CYII=) 10"></div>
+</body>
+</html>

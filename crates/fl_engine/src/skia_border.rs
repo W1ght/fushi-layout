@@ -71,16 +71,20 @@ impl Ring {
             let [Command::Push {
                 opacity,
                 clip: Some(clip),
+                ..
             }, Command::Box {
                 rect: bounds,
                 radii: corners,
                 widths: Some(sides),
                 color,
+                source: None,
+                ..
             }, Command::Pop] = commands.get(i * 3..i * 3 + 3)?
             else {
                 return None;
             };
             if *opacity != 1.
+                || clip.transform.is_some()
                 || clip.radii != [[0.; 2]; 4]
                 || clip.rect
                     != (Bounds {

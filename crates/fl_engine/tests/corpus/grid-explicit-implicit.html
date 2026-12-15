@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：显式与隐式网格、grid-auto-rows / columns 循环、负线号产生的前置隐式轨道</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; width: 300px; margin-bottom: 10px; border: 1px solid; }
+.g > div { border: 1px solid; }
+.a { grid-template-columns: 80px 120px; grid-auto-rows: 20px 34px; }
+.b { grid-template-columns: 60px; grid-auto-columns: 40px 70px; grid-auto-flow: column; }
+.c { grid-template-columns: 50px 50px; grid-auto-columns: 30px; grid-template-rows: 24px; }
+.c .neg { grid-column: -4 / -3; }
+.c .far { grid-column: 5; grid-row: 3; }
+.d { grid-template-rows: repeat(2, 18px); grid-template-columns: 1fr 1fr; }
+.d .late { grid-row: span 2 / 5; }
+</style>
+</head>
+<body>
+<div class="g a"><div>one</div><div>two</div><div>three</div><div>four</div><div>five</div><div>six</div></div>
+<div class="g b"><div>p</div><div>q</div><div>r</div><div>s</div></div>
+<div class="g c"><div>x</div><div class="neg">neg</div><div class="far">far</div><div>y</div></div>
+<div class="g d"><div>alpha</div><div class="late">late</div><div>beta</div></div>
+</body>
+</html>

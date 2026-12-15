@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/line-break">
+<title>Numeric prefix and postfix breaks follow the Unicode 15.1 LB25 expression</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.zero { width: 0; }
+.narrow { width: 5em; border-left: 2px solid #999; padding-left: 4px; }
+</style>
+</head>
+<body>
+<!-- 一侧在 U+0080..U+00FF 的字符对走 Blink 快速断行表（逐对单独问 ICU，不看上下文）：°( 与 £( 都可断 -->
+<p class="zero">kiln°(hot) kiln°(9) cost£(net) cost£(7) range±(wide)</p>
+<!-- 表外字符按 ICU 78 正则式 LB25：PR 后的 ( 只有接上数字才粘住；) . 后的 € 只有前面是数字才粘住 -->
+<p class="zero">fee€(net) fee€(12) note)€ 40)€ mark.€ 3.€</p>
+<p class="narrow">Paid fee€(net) and 40)€ plus note)€ then kiln°(hot) kiln°(9).</p>
+</body>
+</html>

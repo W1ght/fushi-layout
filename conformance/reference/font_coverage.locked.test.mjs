@@ -12,7 +12,7 @@ import { findFontProblems, loadLockedCoverage } from './font_coverage.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fonts = resolve(here, '../fonts');
-const sample = '😀 👍🏾 ☀️ ❤️ 👨‍👩‍👧 👩🏽‍💻 🇯🇵 ☑️ ❄️ ⚠️ 🔊 📖 ⛳ 🔍 𝔸 ∠ ⋂ ⧉ ⠁ 𠀀 𪛟 𫜴 𫠞 𬺭 𮯠 𮹝';
+const sample = '😀 👍🏾 ☀️ ❤️ 👨‍👩‍👧 👩🏽‍💻 🇯🇵 ☑️ ❄️ ⚠️ 🔊 📖 ⛳ 🔍 𝔸 ∠ ⋂ ⧉ ⠁ ♃ ☊ ⚢ 🜀 𠀀 𪛟 𫜴 𫠞 𬺭 𮯠 𮹝';
 
 test('锁定字体覆盖词典常见标记、emoji 和扩展 B 全段及 C–F/I', () => {
   const coverage = loadLockedCoverage(join(fonts, 'fonts.css'));
@@ -21,6 +21,7 @@ test('锁定字体覆盖词典常见标记、emoji 和扩展 B 全段及 C–F/I
     ['fl noto color emoji', '☀️❤️☑️❄️⚠️'],
     ['fl noto sans math', '𝐀⧉'],
     ['fl noto sans symbols 2', '⠁'],
+    ['fl noto sans symbols', '♃☊⚢🜀'],
     ['fl plangothic p1', '𠀀𪛟𫜴𫠞𬺭𮯠𮹝'],
   ]);
   for (const [family, text] of required) {

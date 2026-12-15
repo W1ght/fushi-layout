@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：词条样式检查面板。脚本用 getComputedStyle 读几个盒子的简写属性（margin、padding、
+  border、border-radius、flex、overflow、font、list-style），把读数原样写进右侧表格。简写要由
+  长属性的计算值按 Chromium 的规则拼出：四边相同折叠成一个值，四边不同的 border 为空串。
+  点击「紧凑」后类名切换，读数随之更新。
+-->
+<title>MDX entry: computed shorthands</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 13px; line-height: 18px }
+.card { margin: 4px 10px; padding: 6px; border: 2px solid #3a6ea5; border-radius: 6px / 3px; overflow: hidden auto }
+.card.compact { margin: 2px; padding: 2px 4px; border-left-color: #a53a3a; border-radius: 0 }
+.row { display: flex; gap: 6px }
+.row span { flex: 1; background: #eef2f6 }
+.row span + span { flex: 2 1 40px }
+ol { list-style: square inside; margin: 0; padding: 0 }
+.word { font-style: italic; font-weight: bold; font-size: 15px; line-height: 20px }
+table { border-collapse: collapse; margin-top: 6px }
+td { border: 1px solid #c9d6e4; padding: 1px 4px; white-space: nowrap }
+#toggle { display: block; margin-top: 6px; width: 70px; height: 20px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<div class="card" id="card">
+  <div class="word" id="word">serendipity</div>
+  <div class="row" id="row"><span id="a">n.</span><span id="b">luck</span></div>
+  <ol id="senses"><li>a happy accident</li></ol>
+</div>
+<table><tbody id="out"></tbody></table>
+<button id="toggle" type="button"></button>
+<script>
+(function () {
+  var probes = [
+    ['card', 'margin'], ['card', 'padding'], ['card', 'border'], ['card', 'borderColor'],
+    ['card', 'borderRadius'], ['card', 'overflow'], ['row', 'gap'], ['b', 'flex'],
+    ['senses', 'listStyle'], ['word', 'fontStyle'], ['word', 'fontWeight'], ['word', 'lineHeight']
+  ];
+  function render() {
+    var out = document.getElementById('out');
+    out.textContent = '';
+    for (var i = 0; i < probes.length; i++) {
+      var el = document.getElementById(probes[i][0]);
+      var value = getComputedStyle(el)[probes[i][1]];
+      var tr = document.createElement('tr');
+      var k = document.createElement('td');
+      var v = document.createElement('td');
+      k.textContent = probes[i][0] + '.' + probes[i][1];
+      v.textContent = value === '' ? '(empty)' : value;
+      tr.appendChild(k);
+      tr.appendChild(v);
+      out.appendChild(tr);
+    }
+  }
+  render();
+  document.getElementById('toggle').addEventListener('click', function () {
+    document.getElementById('card').classList.toggle('compact');
+    render();
+  });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#toggle" }
+]
+</script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+[package]
+name = "fl_aaa"
+description = "fushi-layout 的路径光栅化：逐位移植 Chromium 158 锁定的 Skia 解析式抗锯齿扫描器（SkScan::AAAFillPath）、裁剪栈、描边、虚线与 hairline 的绘制分派。"
+version.workspace = true
+edition.workspace = true
+# 移植自 Skia（BSD-3-Clause，版权声明见 LICENSE-SKIA），本仓的修改以 MPL-2.0 发布。
+license = "MPL-2.0 AND BSD-3-Clause"
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# 只取路径与仿射矩阵类型（tiny-skia 的 `Path` / `Transform` 定义在这里）。不依赖 tiny-skia 本体：
+# 内置的 tiny-skia 反过来经补丁依赖本 crate 的扫描器（third_party/tiny-skia/PATCHES.md）。
+tiny-skia-path = "0.11"
+# 取整与超越函数用纯 Rust 的 libm（全平台同一份实现，不走平台 C 库）。
+libm = "0.2.16"
+# Skia 直接调用 C 库的单精度 acosf / cosf / powf（SkGeometry 的三次方程求根）：用 fl_blur 里
+# 与参考端 glibc 2.43 逐位相同的纯 Rust 移植（全仓共用一份）。
+fl_blur = { path = "../fl_blur", features = ["correctly-rounded"] }
+
+# 与真实 Skia 逐像素对照的单元测试（只在 Windows 带 windows-skia 特性时编译）。
+[target.'cfg(windows)'.dependencies]
+skia-safe = { version = "=0.158.0", features = ["no-compile"], optional = true }
+
+[features]
+windows-skia = ["dep:skia-safe"]
+
+[lints]
+workspace = true

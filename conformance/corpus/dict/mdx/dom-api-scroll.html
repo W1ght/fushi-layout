@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：义项导航。义项列表放在固定高度、overflow: hidden 的盒子里（脚本可以滚动它，但它不画
+  滚动条）。点击导航时，脚本把 scrollTop 设成目标义项的 offsetTop，于是画面上列表滚到该义项；
+  横向的词形条用 scrollLeft 滚到当前词形。超出范围的写入按可滚动范围夹取，读数写进状态行。
+  脚本写入的滚动偏移必须影响绘制：被滚走的内容在盒子外不可见。
+-->
+<title>MDX entry: scrolled senses</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px }
+#box { position: relative; height: 64px; width: 220px; overflow: hidden; border: 2px solid #3a6ea5; padding: 0 4px }
+.sense { height: 24px; margin: 0; border-bottom: 1px solid #c9d6e4 }
+#forms { width: 160px; overflow: hidden; white-space: nowrap; margin-top: 6px; border: 1px solid #c9d6e4 }
+#forms span { display: inline-block; width: 60px; background: #eef2f6; margin-right: 4px }
+#forms span.cur { background: #1d4e89; color: #fff }
+#state { margin-top: 4px; font-size: 12px; color: #5a6470 }
+nav button { width: 40px; height: 18px; padding: 0; border: 0; background: #c9d6e4; margin-right: 4px }
+</style>
+</head>
+<body>
+<nav><button id="go3" type="button"></button><button id="go9" type="button"></button></nav>
+<div id="box">
+  <p class="sense">1. to run quickly</p>
+  <p class="sense">2. to hurry away</p>
+  <p class="sense">3. to move swiftly</p>
+  <p class="sense">4. to rush at</p>
+  <p class="sense">5. to dart about</p>
+  <p class="sense">6. to flee</p>
+</div>
+<div id="forms"><span>dash</span><span>dashes</span><span>dashed</span><span>dashing</span></div>
+<div id="state"></div>
+<script>
+(function () {
+  var box = document.getElementById('box');
+  var forms = document.getElementById('forms');
+  function show(n) {
+    var senses = box.querySelectorAll('.sense');
+    var target = senses[Math.min(n, senses.length) - 1];
+    box.scrollTop = n > senses.length ? 100000 : target.offsetTop;
+    var spans = forms.querySelectorAll('span');
+    var cur = spans[Math.min(n, spans.length) - 1];
+    for (var i = 0; i < spans.length; i++) spans[i].className = spans[i] === cur ? 'cur' : '';
+    forms.scrollLeft = cur.offsetLeft - forms.clientLeft;
+    document.getElementById('state').textContent =
+      'top ' + box.scrollTop + ' of ' + (box.scrollHeight - box.clientHeight) +
+      ', left ' + forms.scrollLeft + ', first visible y ' +
+      Math.round(senses[0].getBoundingClientRect().top - box.getBoundingClientRect().top);
+  }
+  show(2);
+  document.getElementById('go3').addEventListener('click', function () { show(3); });
+  document.getElementById('go9').addEventListener('click', function () { show(9); });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#go3" },
+  { "click": "#go9" }
+]
+</script>
+</body>
+</html>

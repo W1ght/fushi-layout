@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
 import {
   applyPlatformAllow, backtickSpans, bannedCalls, checkLock, classifyPackages, depSourceLang, mentionsToken, parseCargoLock,
-  patchedPaths, stripCode, stripIfZero, summarizeHits, untar, checkFeatures,
+  patchedPaths, stripCode, stripIfZero, summarizeHits, untar, checkFeatures, checkWorkspace,
 } from './check_vendor.mjs';
 
 test('Rust：按参数个数区分标准库超越函数与自定义无参方法', () => {
@@ -360,6 +360,31 @@ test('外部 crate：只扫参与编译的源码，命中按文件与类别汇�
     ['src/clean.rs', Buffer.from('fn g(x: f64) -> f64 { x.sqrt() }\n')],
   ]);
   assert.deepEqual(summarizeHits(files), { 'src/lib.rs': { platform: 1, libm: 1 } });
+});
+
+test('工作区移植 crate：要在 Cargo.lock 里、范围一致、重新扫描的命中与登记一致', () => {
+  /** @type {any[]} */
+  const lock = [
+    { name: 'fl_blur', version: '0.1.0', source: null, checksum: null },
+    { name: 'fl_dirty', version: '0.1.0', source: null, checksum: null },
+  ];
+  /** @type {any[]} */
+  const entries = [
+    { name: 'fl_blur', path: 'crates/fl_blur', scope: 'engine', verdict: 'clean', hits: {} },
+    { name: 'fl_dirty', path: 'crates/fl_dirty', scope: 'tooling', verdict: 'clean', hits: {} },
+    { name: 'fl_gone', path: 'crates/fl_gone', scope: 'engine', verdict: 'clean', hits: {} },
+  ];
+  const scopes = new Map([['fl_blur@0.1.0', 'engine'], ['fl_dirty@0.1.0', 'engine']]);
+  /** @param {string} path */
+  const read = (path) => new Map([
+    ['src/lib.rs', Buffer.from(path.endsWith('fl_dirty') ? 'fn f(x: f32) -> f32 { x.exp() }\n' : 'fn f(x: f32) -> f32 { libm::expf(x) }\n')],
+  ]);
+  const problems = checkWorkspace(lock, entries, /** @type {any} */ (scopes), read);
+  const has = (/** @type {string} */ s) => problems.some((p) => p.includes(s));
+  assert.ok(!has('fl_blur'));
+  assert.ok(has('fl_dirty 登记为 tooling，按 cargo metadata 实际是 engine'));
+  assert.ok(has('fl_dirty（crates/fl_dirty）的命中汇总与登记不一致'));
+  assert.ok(has('fl_gone 已不在 Cargo.lock 里'));
 });
 
 test('特性守卫：登记 forbidFeatures 的包启用了禁止的特性、或不在解析图里都报错', () => {

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/scripts,dict-mdx/script-clock">
+<!--
+  原创用例：先取出、以后再调用的 postMessage。解析期间把 window.postMessage 绑定成 send、另存一份 held；
+  load 后三个 0 ms 定时器夹着两次发送。消息在发送那一刻排队（与定时器共用排队顺序），所以顺序是
+  t1 m1 t2 m2 t3——与取出 postMessage 的时刻无关，也不会因为没有在调用处读属性而退到所有定时器之后。
+  load 后的 15 ms 定时器里再用同一个 send 发一轮，消息排在它之后注册的 0 ms 定时器之前。
+-->
+<title>MDX entry: held postMessage reference</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; font-size: 14px; }
+p { margin: 0 0 4px; }
+</style>
+</head>
+<body>
+<p id="order">waiting</p>
+<script>
+var order = [];
+var send = window.postMessage.bind(window);
+var held = window.postMessage;
+function log(what) {
+  order.push(what);
+  document.getElementById('order').textContent = order.join(' ');
+}
+window.addEventListener('message', function (e) { log(e.data); });
+window.addEventListener('load', function () {
+  setTimeout(function () { log('t1'); }, 0);
+  send('m1', '*');
+  setTimeout(function () { log('t2'); }, 0);
+  held.call(window, 'm2', '*');
+  setTimeout(function () { log('t3'); }, 0);
+  setTimeout(function () {
+    log('t4');
+    send('m3', '*');
+    setTimeout(function () { log('t5'); }, 0);
+  }, 15);
+});
+</script>
+</body>
+</html>

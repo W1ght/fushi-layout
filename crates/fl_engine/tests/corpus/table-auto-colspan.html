@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>表格 auto 布局：列约束、跨列分配、百分比与可合并列（CSS Tables 3 §3.9.3）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 10px; }
+td { padding: 2px 4px; border: 1px solid #567; }
+.w200 { width: 200px; }
+.narrow { width: 120px; }
+.pct { width: 30%; }
+.fix { width: 60px; }
+</style>
+</head>
+<body>
+<table>
+  <tr><td colspan="3">headword spanning three columns of a learner entry</td></tr>
+  <tr><td>noun</td><td>verb</td><td>adjective</td></tr>
+</table>
+<table class="w200">
+  <tr><td class="fix">fixed</td><td>auto grows with the rest</td><td class="pct">pct</td></tr>
+  <tr><td colspan="2">two columns wide sense note</td><td>x</td></tr>
+</table>
+<table class="narrow">
+  <tr><td>supercalifragilistic</td><td class="fix">sixty</td></tr>
+</table>
+<table>
+  <tr><td colspan="4">only spanned columns merge</td><td>tail</td></tr>
+  <tr><td>a</td><td colspan="4">b spans to the end</td></tr>
+</table>
+<table>
+  <tr><td colspan="2" class="pct">percent across two</td><td>plain</td></tr>
+  <tr><td>p</td><td>q</td><td>r</td></tr>
+</table>
+</body>
+</html>

@@ -7,6 +7,10 @@
 //!
 //! 检查函数按线程保存：每个会话独占一个工作线程，不同会话互不影响；没有安装检查函数的线程
 //! （例如直接使用 [`crate::dom::ScriptDom`] 的宿主代码与单元测试）永不中断。
+//!
+//! 询问时同时报告自上次询问以来走过的步数，运行时把它计入会话的执行步预算（issue #70）：
+//! Rust 侧的长操作与 JS 一样受确定性的预算约束，不只受墙钟约束。于是同一输入在任何机器上
+//! 消耗同样多的执行步，关闭墙钟（`ScriptConfig::enforce_call_time_limit = false`）的会话仍然有界。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,8 +18,8 @@ use std::rc::Rc;
 /// 每走这么多步询问一次检查函数（一次询问是一次 `Instant::now()` 与一次原子读）。
 const POLL_INTERVAL: u32 = 1024;
 
-/// 中断检查函数：返回 `true` 表示应立即停止。
-pub(crate) type AbortCheck = Rc<dyn Fn() -> bool>;
+/// 中断检查函数：参数是自上次询问以来新走过的步数（计入执行步预算），返回 `true` 表示应立即停止。
+pub(crate) type AbortCheck = Rc<dyn Fn(u64) -> bool>;
 
 thread_local! {
     static CHECK: RefCell<Option<AbortCheck>> = const { RefCell::new(None) };
@@ -26,9 +30,9 @@ pub(crate) fn install(check: Option<AbortCheck>) {
     CHECK.with(|slot| *slot.borrow_mut() = check);
 }
 
-/// 立即询问一次当前线程的检查函数。
-pub(crate) fn should_abort() -> bool {
-    CHECK.with(|slot| slot.borrow().as_ref().is_some_and(|check| check()))
+/// 把 `steps` 步工作计入执行步预算并询问一次检查函数。
+pub(crate) fn charge_and_check(steps: u64) -> bool {
+    CHECK.with(|slot| slot.borrow().as_ref().is_some_and(|check| check(steps)))
 }
 
 /// 长循环用的计步器：每 [`POLL_INTERVAL`] 步询问一次，中断后保持中断状态。
@@ -51,7 +55,7 @@ impl Poller {
         self.steps += 1;
         if self.steps >= POLL_INTERVAL {
             self.steps = 0;
-            self.aborted = should_abort();
+            self.aborted = charge_and_check(u64::from(POLL_INTERVAL));
         }
         self.aborted
     }

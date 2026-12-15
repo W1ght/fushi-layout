@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/scripts,dict-mdx/script-clock">
+<!--
+  原创用例：带脚本的子框架。子框架照常执行脚本，与主框架共用虚拟时钟：同一条定时器队列、同一个 Math.random
+  序列（主框架先取第一个数，子框架取到第二个），performance.now() 从子文档创建时刻算起。iframe 加载完在元素上
+  派发 load（监听器给主框架对应色块上色）。load 后由主框架定时器插入的子框架在结算里加载完再取样；点击步骤
+  插入的子框架同样在该步的结算里加载完。
+-->
+<title>MDX entry with scripted frames</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 340px; font-size: 14px; }
+p { margin: 0 0 4px; }
+iframe { display: block; width: 220px; height: 44px; margin: 0 0 4px; }
+.marks span { display: inline-block; width: 30px; height: 8px; margin-right: 4px; background: #d0d7de; vertical-align: top; }
+.marks span.on { background: #2a6f62; }
+#add { display: block; width: 24px; height: 14px; padding: 0; border: 0; background: #1d4e89; }
+</style>
+<script>
+var firstRandom = Math.floor(Math.random() * 1000);
+function mark(id) { document.getElementById(id).className = 'on'; }
+</script>
+</head>
+<body>
+<p id="r"></p>
+<div class="marks"><span id="ma"></span><span id="mb"></span><span id="mc"></span><span id="md"></span></div>
+<iframe id="a" title="a" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px}.late{background:#c9d6e4}</style><p id='t' style='margin:0'>random</p><script>document.getElementById('t').textContent = 'random ' + Math.floor(Math.random() * 1000) + ' perf ' + performance.now();setTimeout(function () { document.body.className = 'late'; document.getElementById('t').textContent += ' / ' + (Date.now() - 1700000000000); }, 30);</script>"></iframe>
+<iframe id="b" title="b" src="iframe-content-script-child.html"></iframe>
+<button id="add" type="button"></button>
+<script type="application/fl-steps">[{"click": "#add"}]</script>
+<script>
+document.getElementById('a').addEventListener('load', function () { mark('ma'); });
+document.getElementById('b').addEventListener('load', function () { mark('mb'); });
+document.getElementById('r').textContent = 'main ' + firstRandom;
+setTimeout(function () {
+  var c = document.createElement('iframe');
+  c.addEventListener('load', function () { mark('mc'); });
+  c.srcdoc = "<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px;background:#f3e9d2}</style><p id='t' style='margin:0'></p><script>document.getElementById('t').textContent = (Date.now() - 1700000000000) + ' / ' + performance.now();setTimeout(function () { document.getElementById('t').textContent += ' then ' + performance.now(); }, 10);<\/script>";
+  document.body.appendChild(c);
+}, 40);
+document.getElementById('add').addEventListener('click', function () {
+  var d = document.createElement('iframe');
+  d.addEventListener('load', function () { mark('md'); });
+  d.srcdoc = "<style>body{margin:0;background:#5a6470}div{margin:6px;height:10px;width:0;background:#f4ecd8}</style><div id='w'></div><script>setTimeout(function () { document.getElementById('w').style.width = '120px'; }, 20);<\/script>";
+  document.body.appendChild(d);
+});
+</script>
+</body>
+</html>

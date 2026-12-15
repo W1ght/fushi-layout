@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>网格：竖排网格的中央基线对齐与横排项目的拉伸</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; }
+.box { display: inline-block; vertical-align: top; margin-right: 12px; }
+.g { display: grid; height: 200px; gap: 6px; border: 1px solid; }
+.g > div { border: 1px solid; }
+.base { writing-mode: vertical-rl; grid-template-columns: repeat(3, 1fr); align-items: baseline; }
+.base .pad { padding-right: 14px; }
+.base .big { font-size: 26px; }
+.base-lr { writing-mode: vertical-lr; grid-template-columns: 1fr 1fr; align-items: baseline; }
+.base-lr .pad { padding-left: 10px; }
+.ortho { writing-mode: vertical-rl; grid-template-columns: 80px 1fr; grid-template-rows: 120px; }
+.ortho .h { writing-mode: horizontal-tb; }
+.ortho .start { justify-self: start; }
+</style>
+</head>
+<body>
+<div class="box"><div class="g base"><div class="pad">語</div><div class="big">大きい字</div><div>小</div></div></div>
+<div class="box"><div class="g base-lr"><div class="pad">左寄り</div><div>右</div></div></div>
+<div class="box"><div class="g ortho"><div class="h">Latin label</div><div class="h start">start only</div></div></div>
+</body>
+</html>

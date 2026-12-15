@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：例句里的搭配高亮。高亮的 <mark> 是行内元素，在窄栏里折成多行。脚本读它的
+  getClientRects()，给每个行盒片段放一条绝对定位的下划线，并把片段数写在标题旁。若只返回一片
+  border box，下划线会变成横跨两行的一整块。点击「收窄」后栏宽变小，片段数随重排增加。
+-->
+<title>MDX entry: collocation fragments</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 22px }
+.ex { width: 210px; position: relative; padding: 4px; border: 1px solid #c9d6e4 }
+.ex.narrow { width: 130px }
+mark { background: none; padding: 0 2px; border-left: 2px solid #1d4e89 }
+.under { position: absolute; height: 3px; background: #1d4e89 }
+h4 { margin: 0 0 4px; font-size: 13px }
+#narrow { display: block; margin-top: 6px; width: 60px; height: 20px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<h4>collocations <span id="count"></span></h4>
+<div class="ex" id="ex">She tried to <mark id="hl">make a long story short and get to the point</mark> before the bell rang.</div>
+<button id="narrow" type="button"></button>
+<script>
+(function () {
+  var ex = document.getElementById('ex');
+  function draw() {
+    var old = ex.querySelectorAll('.under');
+    for (var i = 0; i < old.length; i++) old[i].remove();
+    var base = ex.getBoundingClientRect();
+    var rects = document.getElementById('hl').getClientRects();
+    for (var j = 0; j < rects.length; j++) {
+      var r = rects[j];
+      var u = document.createElement('div');
+      u.className = 'under';
+      u.style.left = (r.left - base.left - ex.clientLeft) + 'px';
+      u.style.top = (r.bottom - base.top - ex.clientTop) + 'px';
+      u.style.width = r.width + 'px';
+      ex.appendChild(u);
+    }
+    document.getElementById('count').textContent = '(' + rects.length + ' line boxes)';
+  }
+  draw();
+  document.getElementById('narrow').addEventListener('click', function () {
+    ex.classList.add('narrow');
+    draw();
+  });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#narrow" }
+]
+</script>
+</body>
+</html>

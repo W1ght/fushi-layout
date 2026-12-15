@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     fragments::Rect,
-    frame::{Radii, RasterMode, Scene},
+    frame::{Clip, Command, Radii, RasterMode, Scene},
     images::MAX_PIXELS,
 };
 use tiny_skia::Pixmap;
@@ -178,44 +178,6 @@ impl Shape {
     }
 }
 
-/// 三次盒式卷积近似高斯模糊，标准差为 CSS blur 的一半。偶数窗口左右交错，
-/// 第三次补为奇数以免阴影中心漂移。滑窗加减使耗时与像素数量成正比。
-fn blur(mask: &mut [u8], w: usize, h: usize, diameter: usize) {
-    if diameter <= 1 {
-        return;
-    }
-    let k = diameter / 2;
-    let windows = if diameter % 2 == 0 {
-        [(k, k - 1), (k - 1, k), (k, k)]
-    } else {
-        [(k, k); 3]
-    };
-    let mut temp = vec![0; mask.len()];
-    for (left, right) in windows {
-        for (src, dst) in mask.chunks_exact(w).zip(temp.chunks_exact_mut(w)) {
-            filter_line(src, dst, 1, w, left, right);
-        }
-        for x in 0..w {
-            filter_line(&temp[x..], &mut mask[x..], w, h, left, right);
-        }
-    }
-}
-fn filter_line(src: &[u8], dst: &mut [u8], step: usize, n: usize, left: usize, right: usize) {
-    let count = (left + right + 1) as u32;
-    let mut sum: u32 = (0..n.min(right + 1))
-        .map(|i| u32::from(src[i * step]))
-        .sum();
-    for i in 0..n {
-        dst[i * step] = ((sum + count / 2) / count) as u8;
-        if i >= left {
-            sum -= u32::from(src[(i - left) * step]);
-        }
-        if i + right + 1 < n {
-            sum += u32::from(src[(i + right + 1) * step]);
-        }
-    }
-}
-
 /// 从外阴影中移除肯定完全透明的大块中心。四个带互不重叠，在滤波前各自补足采样区。
 #[derive(Clone, Copy)]
 enum Band {
@@ -230,8 +192,9 @@ struct Tile {
     hole: Shape,
     cast: Shape,
     bounds: [f64; 4],
-    diameter: usize,
-    #[cfg(all(windows, feature = "windows-skia"))]
+    /// 采样区在输出四周多取的像素：不小于模糊核的单侧影响范围，区域外按透明处理不影响输出。
+    halo: usize,
+    /// 设备像素中的标准差（Blink `BlurRadiusToStdDev`：模糊半径的一半）。
     sigma: f64,
     inset: bool,
     color: [u8; 4],
@@ -365,7 +328,7 @@ impl Tile {
             return Ok(None);
         }
         let (width, height) = ((r - x) as u32, (b - y) as u32);
-        let halo = 3 * (self.diameter / 2);
+        let halo = self.halo;
         let w = width as usize + 2 * halo;
         let h = height as usize + 2 * halo;
         if w.checked_mul(h)
@@ -404,8 +367,33 @@ impl Tile {
                 return Ok(visible.then_some((rect, image)));
             }
         }
-        let mut mask = self.cast.mask([x - halo as f64, y - halo as f64], w, h);
-        blur(&mut mask, w, h, self.diameter);
+        // Blink 用 DrawLooper 给填充设置 SkMaskFilter::MakeBlur，CPU 光栅走 SkBlurMaskFilterImpl：
+        // 外阴影是单个矩形（FillRect）且满足九宫格条件时走 filterRectsToNine：对缩小后的矩形生成
+        // SkBlurMask::BlurRect 解析蒙版，再由 draw_nine 拉伸（四角原样、四边重复中心行列、中间填满）；
+        // 其余（圆角、内阴影的「外框减投射形状」、相对模糊太小的矩形）把抗锯齿形状画进 A8
+        // 蒙版再交给 SkMaskBlurFilter。两者都在 fl_blur::mask，与图像模糊（文字投影、blur()）
+        // 的阈值和取整都不同。
+        let sigma = self.sigma as f32;
+        let [cl, ct, cr, cb] = self.cast.bounds.map(|v| v as f32);
+        let cast = [cl, ct, cr, cb];
+        let analytic = if !self.inset && self.cast.radii == [[0.; 2]; 4] {
+            fl_blur::mask::NinePatch::new(sigma, cast)
+        } else {
+            None
+        };
+        let mut mask = Vec::new();
+        let mut blurred = None;
+        if analytic.is_none() {
+            mask = self.cast.mask([x - halo as f64, y - halo as f64], w, h);
+            if self.inset {
+                // 内阴影画的是外框减去投射形状（FillRectWithContouredHole），模糊的是取反后的覆盖率。
+                for v in &mut mask {
+                    *v = 255 - *v;
+                }
+            }
+            // σ 太小（hasNoBlur）时 Skia 改画未模糊的形状。
+            blurred = fl_blur::mask::blur(&mask, w, h, sigma);
+        }
         let clip = self.hole.mask([x, y], width as usize, height as usize);
         // 先将阴影色预乘，再用相同的覆盖率缩放四个通道。先量化 alpha 后
         // 重新乘颜色会使深色背景上的极淡阴影反而出现亮边。
@@ -417,13 +405,16 @@ impl Tile {
         for (i, p) in image.data_mut().chunks_exact_mut(4).enumerate() {
             let row = i / width as usize;
             let col = i % width as usize;
-            let a = u32::from(mask[(row + halo) * w + halo + col]);
-            let c = u32::from(clip[i]);
-            let coverage = if self.inset {
-                (255 - a) * c
+            let a = u32::from(if let Some(rect) = &analytic {
+                rect.at(x as i64 + col as i64, y as i64 + row as i64)
+            } else if let Some(b) = &blurred {
+                let [bx, by] = b.border;
+                b.pixels[(row + halo + by) * b.width + halo + bx + col]
             } else {
-                a * (255 - c)
-            };
+                mask[(row + halo) * w + halo + col]
+            });
+            let c = u32::from(clip[i]);
+            let coverage = if self.inset { a * c } else { a * (255 - c) };
             let weight = (coverage + 127) / 255 + 1;
             for (dst, channel) in p.iter_mut().zip(premul) {
                 *dst = ((weight * u32::from(channel)) >> 8) as u8;
@@ -445,6 +436,12 @@ impl Shadow {
         mode: RasterMode,
     ) -> Result<Option<(Rect, Pixmap)>, String> {
         let [ox, oy, blur, spread] = self.lengths.map(|v| v * dpr);
+        // Blink ShadowData::BlurAsSigma：σ = 模糊半径 · 0.5（f32，CSS 像素，与投影图层共用
+        // drop_shadow::blur_radius_to_std_dev）；DrawLooper 以 kShadowRespectsTransforms 建
+        // SkMaskFilter，设备 σ 是 CTM 的 mapRadius，均匀缩放下即 f32 的 σ · dpr（sqrt(x·x) = |x|）。
+        // 按同样的 f32 顺序算，避免 f64 先乘后截的末位差。
+        let sigma =
+            crate::frame::drop_shadow::blur_radius_to_std_dev(self.lengths[2] as f32) * dpr as f32;
         // 三次均值卷积的等效窗口约为 3·sqrt(2π)·σ / 4。
         let diameter = (blur * 0.5 * (3. * std::f64::consts::TAU.sqrt() / 4.)).round();
         if ![ox, oy, spread, diameter].iter().all(|v| v.is_finite()) || diameter > 1024. {
@@ -456,7 +453,12 @@ impl Shadow {
         };
         let cast = hole.source([ox, oy], if self.inset { -spread } else { spread });
         let halo = match mode {
-            RasterMode::Portable => 3. * (diameter / 2.).floor(),
+            // 蒙版模糊的单侧外扩（SkMaskBlurFilter 的 margin）与 BlurRect 的轮廓半宽 ceil(6σ)/2
+            // 取大者，再多留一格给轮廓边界的四舍五入。
+            RasterMode::Portable => {
+                let border = fl_blur::mask::border(sigma) as f64;
+                border.max(((3. * blur).ceil() / 2.).floor() + 1.)
+            }
             #[cfg(all(windows, feature = "windows-skia"))]
             RasterMode::Windows => (3. * (diameter / 2.).floor()).max((1.5 * blur).ceil()),
         };
@@ -498,9 +500,8 @@ impl Shadow {
             hole,
             cast,
             bounds,
-            diameter: diameter as usize,
-            #[cfg(all(windows, feature = "windows-skia"))]
-            sigma: blur / 2.,
+            halo: halo as usize,
+            sigma: f64::from(sigma),
             inset: self.inset,
             color,
         }
@@ -544,6 +545,115 @@ pub(crate) fn enqueue(scene: &mut Scene, style: &ComputedStyle, rect: Rect, inse
     }
 }
 
+/// 断开的盒（`box-decoration-break: slice`）的一段：`include` 为 `[上, 右, 下, 左]` 各边是否属于本段
+/// （断开处的边不属于）。对齐 Blink `PaintNormalBoxShadow` / `PaintInsetBoxShadow` 的
+/// `sides_to_include`：
+/// - 不属于本段的边两端没有圆角；
+/// - 投影形状越过断开的边延伸（`AdjustRectForSideClipping`：外阴影延伸 max(偏移, 0) + 模糊半径），
+///   使断口处看不到阴影的边缘与模糊衰减；
+/// - 外阴影裁到「各属于本段的边向外留足阴影范围、断开的边贴着盒边」的矩形（`ClipToSides`），
+///   内阴影裁到本段的内边距盒。
+pub(crate) fn enqueue_sides(
+    scene: &mut Scene,
+    style: &ComputedStyle,
+    rect: Rect,
+    inset: bool,
+    include: [bool; 4],
+) {
+    if include == [true; 4] {
+        enqueue(scene, style, rect, inset);
+        return;
+    }
+    if style.shadows.is_empty() || rect.width <= 0. || rect.height <= 0. {
+        return;
+    }
+    let [t, r, b, l] = if inset { style.border_width } else { [0.; 4] };
+    let mut radii = if inset {
+        style.resolved_padding_radii(rect.width, rect.height)
+    } else {
+        style.resolved_border_radii(rect.width, rect.height)
+    };
+    // 圆角顺序 [左上, 右上, 右下, 左下]；一条边不属于本段时，它两端的圆角都去掉。
+    for (side, corners) in [(0, [0, 1]), (1, [1, 2]), (2, [2, 3]), (3, [3, 0])] {
+        if !include[side] {
+            for c in corners {
+                radii[c] = [0.; 2];
+            }
+        }
+    }
+    let bounds = [
+        rect.x + l,
+        rect.y + t,
+        rect.x + rect.width - r,
+        rect.y + rect.height - b,
+    ]
+    .map(|v| (v + 0.5).floor());
+    let bands: &[Band] = if inset {
+        &[Band::Whole]
+    } else {
+        &[Band::Top, Band::Bottom, Band::Left, Band::Right]
+    };
+    for &shadow in style.shadows.iter().rev().filter(|s| s.inset == inset) {
+        let color = shadow.color.resolve(style.color);
+        if color[3] == 0 {
+            continue;
+        }
+        let [ox, oy, blur, spread] = shadow.lengths;
+        let mut extended = bounds;
+        if !include[3] {
+            extended[0] -= libm::fmax(ox, 0.) + blur;
+        }
+        if !include[0] {
+            extended[1] -= libm::fmax(oy, 0.) + blur;
+        }
+        if !include[1] {
+            extended[2] += blur - libm::fmin(ox, 0.);
+        }
+        if !include[2] {
+            extended[3] += blur - libm::fmin(oy, 0.);
+        }
+        let keep = if inset {
+            let [x0, y0, x1, y1] = bounds;
+            Rect {
+                x: x0,
+                y: y0,
+                width: x1 - x0,
+                height: y1 - y0,
+            }
+        } else {
+            // 「伪无穷」的外扩量：足以容下偏移、扩张与模糊。
+            let reach = 2. * blur + ox.abs() + oy.abs() + spread.abs() + 1.;
+            let out = |side: usize| if include[side] { reach } else { 0. };
+            Rect {
+                x: rect.x - out(3),
+                y: rect.y - out(0),
+                width: rect.width + out(3) + out(1),
+                height: rect.height + out(0) + out(2),
+            }
+        };
+        scene.commands.push(Command::Push {
+            opacity: 1.,
+            clip: Some(Clip {
+                rect: keep,
+                radii: [[0.; 2]; 4],
+                transform: None,
+            }),
+            fold: false,
+            transformed: false,
+        });
+        let hole = Shape {
+            bounds: extended,
+            radii,
+        };
+        for &band in bands {
+            scene.raster_with_mode(move |dpr, viewport, mode| {
+                shadow.tile(hole, band, color, dpr, viewport, mode)
+            });
+        }
+        scene.commands.push(Command::Pop);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -567,6 +677,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         }
     }
 
@@ -742,5 +856,38 @@ mod tests {
             .unwrap()
             .images
             .is_empty());
+    }
+
+    #[test]
+    fn sliced_fragments_clip_the_shadow_at_the_break() {
+        // slice：第 0 段（y 20..70）在下边断开，第 1 段（y 20..50）在上边断开。
+        // 阴影裁剪矩形在断开的一侧贴着段的边，其余三侧向外留出阴影范围（Blink ClipToSides）。
+        let html = "<!doctype html><style>body{margin:20px}
+            section{columns:2;column-gap:20px;column-fill:auto;width:200px;height:50px}
+            div{height:80px;box-shadow:0 0 0 4px red}</style><section><div></div></section>";
+        let frame = render_parsed_frame(
+            DomTree::parse_document(html),
+            Path::new("."),
+            &opts(1.),
+            &Axes::default(),
+        )
+        .map(|(_, _, f)| f)
+        .unwrap();
+        let clips: Vec<_> = frame
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Push {
+                    clip: Some(clip), ..
+                } => Some(clip.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(clips
+            .iter()
+            .any(|r| r.y < 20. && (r.y + r.height - 70.).abs() < 1e-9 && r.x < 20.));
+        assert!(clips
+            .iter()
+            .any(|r| r.y == 20. && r.y + r.height > 50. && r.x < 130.));
     }
 }

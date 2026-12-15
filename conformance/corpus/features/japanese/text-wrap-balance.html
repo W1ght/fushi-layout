@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/text-wrap-balance,japanese/horizontal,japanese/vertical">
+<title>Japanese text-wrap: balance (horizontal, vertical, ruby bisection, emphasis, kinsoku, mixed Latin)</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.b { text-wrap: balance; }
+.w8 { width: 8em; } .w11 { width: 11.5em; } .w15 { width: 15em; } .w20 { width: 20em; }
+.indent { text-indent: 1em; }
+.em { text-emphasis: filled sesame; }
+.strict { line-break: strict; }
+.vrl { writing-mode: vertical-rl; }
+.vlr { writing-mode: vertical-lr; }
+.v { height: 11em; margin: 0 0.5em; }
+.v9 { height: 9em; margin: 0 0.5em; }
+</style>
+</head>
+<body>
+<p class="b w11" style="font-size: 1.3em">春の夜の夢のごとく、見出しは短く二行に。</p>
+<p class="b w15">句読点「、」や括弧「」の前後でも、行頭行末の禁則を守ったまま行の長さをそろえる。</p>
+<p class="b w15 strict">小さな「ぁ」「ッ」や長音「ー」は、厳格な禁則ではちょっと行頭に置けません。</p>
+<p class="b w15 indent">字下げのある段落でも、一行目の幅を差し引いて均等に割り付けます。</p>
+<p class="b w20">日本語とEnglish wordsが混ざった見出しでも、Balanced lineの幅はほぼ同じになる。</p>
+<p class="b w15">ルビ付きの<ruby>見出<rt>みだし</rt></ruby>は<ruby>二分探索<rt>にぶんたんさく</rt></ruby>で幅を決め、<ruby>打点<rt>だてん</rt></ruby>方式は使わない。</p>
+<p class="b w11"><span class="em">傍点を打った語句</span>も、行の長さの計算には影響しない。</p>
+<p class="b w8">一行目。<br>改行のあとの段落は均等化されない。</p>
+<div class="vrl">
+<p class="b v">縦書きの見出しも、列の長さが均等になるように折り返す。</p>
+<p class="b v">縦書きで<ruby>振仮名<rt>ふりがな</rt></ruby>を付けた<ruby>見出語<rt>みだしご</rt></ruby>も均等にする。</p>
+</div>
+<div class="vlr">
+<p class="b v9">左から右へ進む縦書きでも同じ割り付け。</p>
+</div>
+</body>
+</html>

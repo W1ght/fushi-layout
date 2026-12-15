@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：长词条的视口滚动与 scroll 事件。词条比视口高，脚本用 window.scrollTo 跳到「习语」小节，
+  再把义项盒 scrollTop 滚到第 4 义项。scroll 事件不同步派发：HTML「更新渲染」在下一帧先跑滚动步骤，
+  再跑 requestAnimationFrame 回调；同一目标一帧只派发一次；元素上的 scroll 不冒泡，Document 上的
+  冒泡到 window。事件与 rAF 的先后顺序、scrollY / pageYOffset / scrollingElement.scrollTop 的读数都
+  写进固定定位的状态条（它不随视口滚动）。点击「回顶」：scrollBy 越界夹取到 0，下一帧再报一次。
+-->
+<title>MDX entry: viewport scroll and scroll events</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px }
+section { margin: 0 0 8px; padding: 4px 6px; background: #f3f6fa; border-left: 3px solid #3a6ea5 }
+section.tall { height: 260px }
+#senses { height: 48px; overflow: auto; border: 1px solid #c9d6e4 }
+#senses p { margin: 0; height: 24px }
+#bar { position: fixed; left: 0; right: 0; bottom: 0; height: 40px; padding: 2px 8px; background: #1d4e89;
+  color: #fff; font-size: 11px; line-height: 13px }
+#top { position: fixed; right: 8px; top: 8px; width: 40px; height: 18px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<section class="tall"><b>dash</b> /dæʃ/ verb</section>
+<section><div id="senses"><p>1. to run</p><p>2. to hurry</p><p>3. to strike</p><p>4. to ruin</p><p>5. to write fast</p></div></section>
+<section class="tall" id="idioms"><b>Idioms</b>: dash off; cut a dash</section>
+<section class="tall">Derived forms: dasher, dashing</section>
+<div id="bar"></div>
+<button id="top" type="button"></button>
+<script>
+(function () {
+  var log = [];
+  var bar = document.getElementById('bar');
+  var senses = document.getElementById('senses');
+  function render() {
+    bar.textContent = log.join(' · ');
+  }
+  window.addEventListener('scroll', function (e) {
+    log.push('win(' + (e.target === document) + ',' + e.bubbles + ',' + Math.round(window.scrollY) + ')');
+    render();
+  });
+  document.addEventListener('scroll', function () { log.push('doc'); });
+  senses.addEventListener('scroll', function (e) {
+    log.push('senses(' + e.bubbles + ',' + senses.scrollTop + ')');
+    render();
+  });
+  requestAnimationFrame(function () { log.push('raf'); render(); });
+  var idioms = document.getElementById('idioms');
+  window.scrollTo(0, idioms.getBoundingClientRect().top + window.scrollY - 8);
+  senses.scrollTop = senses.querySelectorAll('p')[3].offsetTop - senses.offsetTop;
+  senses.scrollTop = senses.scrollTop + 0;
+  log.push('sync y=' + Math.round(window.scrollY) + ' p=' + Math.round(window.pageYOffset) +
+    ' se=' + Math.round(document.scrollingElement.scrollTop) +
+    ' max=' + (document.scrollingElement.scrollHeight - window.innerHeight));
+  render();
+  document.getElementById('top').addEventListener('click', function () {
+    log = [];
+    window.scrollBy(0, -100000);
+    log.push('click y=' + window.scrollY + ' top=' + Math.round(idioms.getBoundingClientRect().top));
+    render();
+  });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#top" }
+]
+</script>
+</body>
+</html>

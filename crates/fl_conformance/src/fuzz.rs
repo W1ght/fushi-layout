@@ -860,8 +860,21 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "combining-marks",
             "text-transform",
             "text-decoration",
+            "text-decoration-geometry",
+            "text-stroke",
             "letter-word-spacing",
             "text-align-justify",
+            "text-wrap-balance",
+            "text-wrap-pretty",
+            "max-inline-size",
+            "opentype-features",
+            "font-matching",
+            "positioning",
+            "overflow-clip",
+            "scrollbar-gutter",
+            "text-overflow",
+            "line-clamp",
+            "containment",
         ],
     ),
     (
@@ -882,6 +895,7 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "line-break",
             "text-align-justify",
             "numerals",
+            "unicode-bidi",
         ],
     ),
     (
@@ -898,8 +912,22 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "kinsoku",
             "punctuation-trim",
             "tate-chu-yoko",
+            "text-orientation",
+            "sideways-writing-mode",
             "emphasis-marks",
+            "emphasis-styles",
+            "vertical-decoration",
             "font-fallback",
+            "text-wrap-balance",
+            "text-wrap-pretty",
+            "orthogonal-max-inline-size",
+            "counter-styles",
+            "line-edge-trim",
+            "text-autospace",
+            "text-align-justify",
+            "opentype-features",
+            "text-overflow",
+            "line-clamp",
         ],
     ),
     (
@@ -911,6 +939,10 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "kinsoku",
             "punctuation-trim",
             "font-fallback",
+            "counter-styles",
+            "line-edge-trim",
+            "text-autospace",
+            "text-align-justify",
         ],
     ),
     (
@@ -922,6 +954,10 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "ruby",
             "kinsoku",
             "font-fallback",
+            "counter-styles",
+            "line-edge-trim",
+            "text-autospace",
+            "text-align-justify",
         ],
     ),
     (
@@ -932,6 +968,7 @@ pub const T0_FEATURES: [(&str, &[&str]); 8] = [
             "word-break-keep-all",
             "line-break",
             "font-fallback",
+            "counter-styles",
         ],
     ),
 ];
@@ -984,11 +1021,85 @@ pub fn classify_html(html: &str) -> (String, Vec<String>) {
         features.insert("punctuation-trim");
         features.insert("punctuation-centered");
     }
+    if css_has(&css, "writing-mode", "sideways") {
+        features.insert("sideways-writing-mode");
+    }
+    if css_has(&css, "text-orientation", "") {
+        features.insert("text-orientation");
+    }
+    if css_has(&css, "max-inline-size", "") {
+        // 竖排里块的行内轴与水平包含块正交：只在登记了 orthogonal-max-inline-size 的文字上单列。
+        features.insert(
+            if vertical && registered.contains(&"orthogonal-max-inline-size") {
+                "orthogonal-max-inline-size"
+            } else {
+                "max-inline-size"
+            },
+        );
+    }
+    if css_has(&css, "font-kerning", "")
+        || css_has(&css, "font-feature-settings", "")
+        || css_has(&css, "font-variant", "")
+        || [
+            "caps",
+            "ligatures",
+            "numeric",
+            "east-asian",
+            "position",
+            "alternates",
+        ]
+        .iter()
+        .any(|p| css_has(&css, &format!("font-variant-{p}"), ""))
+    {
+        features.insert("opentype-features");
+    }
+    if css_has(&css, "unicode-bidi", "")
+        || ["bdi", "bdo"].iter().any(|t| contains_open_tag(body, t))
+    {
+        features.insert("unicode-bidi");
+    }
+    if css_has(&css, "list-style-type", "")
+        || css_has(&css, "list-style", "")
+        || css.contains("counter(")
+        || css.contains("counters(")
+        || css.contains("@counter-style")
+    {
+        features.insert("counter-styles");
+    }
+    if css_has(&css, "text-spacing-trim", "") || css_has(&css, "text-spacing", "") {
+        features.insert("line-edge-trim");
+    }
+    if css_has(&css, "text-autospace", "") || css_has(&css, "text-spacing", "") {
+        features.insert("text-autospace");
+    }
     if css_has(&css, "text-combine-upright", "") {
         features.insert("tate-chu-yoko");
     }
     if css_has(&css, "text-emphasis", "") {
         features.insert("emphasis-marks");
+    }
+    // 着重号的形状 / 填充 / 字符串与位置组合由两个长写属性给出。
+    if css_has(&css, "text-emphasis-style", "") || css_has(&css, "text-emphasis-position", "") {
+        features.insert("emphasis-styles");
+    }
+    // 字体匹配的输入（CSS Fonts 4 §5.2 的字重、宽度、倾斜请求与可变轴、光学尺寸、合成开关）。
+    if [
+        "font-weight",
+        "font-stretch",
+        "font-style",
+        "font-variation-settings",
+        "font-optical-sizing",
+        "font-synthesis",
+        "font-synthesis-weight",
+        "font-synthesis-style",
+    ]
+    .iter()
+    .any(|p| css_has(&css, p, ""))
+    {
+        features.insert("font-matching");
+    }
+    if css_has(&css, "-webkit-text-stroke", "") || css_has(&css, "-webkit-text-stroke-width", "") {
+        features.insert("text-stroke");
     }
     if has(|c| c.is_ascii_alphanumeric()) {
         features.insert("font-fallback");
@@ -1011,12 +1122,67 @@ pub fn classify_html(html: &str) -> (String, Vec<String>) {
             .any(|t| contains_open_tag(body, t))
     {
         features.insert("text-decoration");
+        // 竖排里的装饰线（over / under 互换、left / right）只在登记了竖排装饰格子的文字上单列。
+        if vertical {
+            features.insert("vertical-decoration");
+        }
+    }
+    // 装饰几何：粗细、偏移、线型与 skip-ink 的长写属性（Blink DecorationGeometry）。
+    if [
+        "text-decoration-thickness",
+        "text-underline-offset",
+        "text-decoration-style",
+        "text-decoration-skip-ink",
+    ]
+    .iter()
+    .any(|p| css_has(&css, p, ""))
+    {
+        features.insert("text-decoration-geometry");
     }
     if css_has(&css, "letter-spacing", "") || css_has(&css, "word-spacing", "") {
         features.insert("letter-word-spacing");
     }
     if css_has(&css, "text-align", "justify") {
         features.insert("text-align-justify");
+    }
+    if css_has(&css, "text-wrap", "balance") || css_has(&css, "text-wrap-style", "balance") {
+        features.insert("text-wrap-balance");
+    }
+    if css_has(&css, "text-wrap", "pretty") || css_has(&css, "text-wrap-style", "pretty") {
+        features.insert("text-wrap-pretty");
+    }
+    // 定位与溢出（positioning 分支登记的特性）：按 CSS 声明推断。
+    if ["relative", "absolute", "fixed", "sticky"]
+        .iter()
+        .any(|v| css_has(&css, "position", v))
+    {
+        features.insert("positioning");
+    }
+    if ["overflow", "overflow-x", "overflow-y"]
+        .iter()
+        .any(|p| css_has(&css, p, "clip") || css_has(&css, p, "hidden"))
+        || css_has(&css, "overflow-clip-margin", "")
+    {
+        features.insert("overflow-clip");
+    }
+    if css_has(&css, "scrollbar-gutter", "stable") || css_has(&css, "scrollbar-width", "") {
+        features.insert("scrollbar-gutter");
+    }
+    if css_has(&css, "text-overflow", "ellipsis")
+        || css_has(&css, "text-overflow", "\"")
+        || css_has(&css, "text-overflow", "'")
+    {
+        features.insert("text-overflow");
+    }
+    if css_has(&css, "-webkit-line-clamp", "") {
+        features.insert("line-clamp");
+    }
+    if css_has(&css, "contain", "")
+        || css_has(&css, "content-visibility", "auto")
+        || css_has(&css, "content-visibility", "hidden")
+        || css_has(&css, "contain-intrinsic-size", "")
+    {
+        features.insert("containment");
     }
     if has(is_arabic_letter) {
         features.insert("joining");

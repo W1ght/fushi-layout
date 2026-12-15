@@ -28,12 +28,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   Cdp,
   EXTRACT_JS,
+  waitEmulatedMetrics,
   createPageTarget,
   evaluateString,
   launch,
   navigateAndWaitLoad,
   resolveCaseId,
 } from '../../reference/extract.mjs';
+import { SCHEMA } from '../../reference/common.mjs';
 import { LAYER_ORDER_ATTR, MATRIX_DEFAULTS, buildMatrixInjectScript, formatVariantId } from '../../reference/matrix_inject.mjs';
 import { OFFLINE_POLICY, isOfflineSnapshot } from './offline.mjs';
 export { isOfflineSnapshot };
@@ -682,9 +684,13 @@ async function renderOne(cdp, job) {
       cdp.send('DOM.enable', {}, sid),
       cdp.send('Runtime.enable', {}, sid),
       cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*://*' }] }, sid),
+      // #41：并发时别的页面开关窗口会改变本窗口的激活 / 焦点状态；焦点模拟让每个页面始终聚焦且激活。
+      cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sid),
       cdp.send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: MATRIX.dpr, mobile: false }, sid),
       cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: buildMatrixInjectScript(MATRIX) }, sid),
     ]);
+    // #41：模拟必须先于导航后文档的首次布局落地（见 extract.mjs 的 waitEmulatedMetrics）。
+    await waitEmulatedMetrics(cdp, sid, { vw, vh, dpr: MATRIX.dpr });
     if (job.offline) {
       await cdp.send('Network.enable', {}, sid);
       await cdp.send('Network.emulateNetworkConditions', {
@@ -781,7 +787,7 @@ async function renderOne(cdp, job) {
     writeFileSync(job.outSnapshot, html);
     const variant = variantOf(host.viewport);
     const dump = {
-      schema: 'fl-tree/1',
+      schema: SCHEMA,
       meta: { engine: 'live-host', case_id: resolveCaseId(job.outSnapshot), variant, viewport: { width: vw, height: vh }, device_pixel_ratio: MATRIX.dpr },
       root: JSON.parse(tree),
     };

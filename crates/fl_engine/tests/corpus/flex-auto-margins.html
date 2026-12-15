@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>主轴与交叉轴的 margin: auto（CSS Flexbox 1 §8.1）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.row { display: flex; width: 280px; height: 70px; border: 1px solid; margin-bottom: 6px; }
+.row > div { border: 1px solid; }
+.ml { margin-left: auto; } .mr { margin-right: auto; } .mx { margin: 0 auto; } .my { margin: auto 0; } .mt { margin-top: auto; } .mb { margin-bottom: auto; } .all { margin: auto; }
+.wrap { flex-wrap: wrap; width: 150px; height: 110px; } .wrap > div { width: 60px; }
+.over { width: 90px; } .over > div { flex-shrink: 0; width: 70px; }
+.col { display: flex; flex-direction: column; width: 160px; height: 120px; border: 1px solid; margin-bottom: 6px; }
+.col > div { border: 1px solid; }
+.rtl { direction: rtl; }
+.jc { justify-content: center; }
+</style>
+</head>
+<body>
+<div class="row"><div>left</div><div class="ml">pushed</div><div>tail</div></div>
+<div class="row jc"><div class="mx">centred</div><div class="mr">free</div></div>
+<div class="row"><div class="my">middle</div><div class="mt">bottom</div><div class="mb">top</div><div class="all">both</div></div>
+<div class="row wrap"><div class="ml">a</div><div>b</div><div class="mx">c</div><div class="mt">d</div></div>
+<div class="row over jc"><div class="ml">x</div><div class="mr">y</div></div>
+<div class="row rtl"><div>start</div><div class="ml">auto-left</div></div>
+<div class="col"><div class="mx">mid</div><div class="mt">low</div><div class="ml">right</div></div>
+<div class="col rtl"><div class="mr">left</div><div class="mb">gap</div><div>end</div></div>
+</body>
+</html>

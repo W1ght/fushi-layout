@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>initial-letter 在 13/17/20px 行高下的字号与块向位置：float 大写高度比较逐次减 1px、上半行距向下取整、首字片段按放大字号的 ascent 定位（Blink ComputeInitialLetterFont / ComputeInitialLetterBoxBlockOffset / AdjustInitialLetterInTextPosition）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face { font-family: "Ahem"; src: url("assets/ahem.woff") format("woff"); }
+body { margin: 0; font: 10px/15px "Ahem"; }
+section { display: flow-root; margin: 0 0 6px; }
+p { margin: 0; width: 230px; }
+.lh13 { line-height: 13px; }
+.lh17 { line-height: 17px; }
+.lh20 { line-height: 20px; }
+.lh22 { line-height: 22px; }
+.s2::first-letter { initial-letter: 2; }
+.s5::first-letter { initial-letter: 5; color: #036; }
+.s25::first-letter { initial-letter: 2.5; }
+.s15::first-letter { initial-letter: 1.5; }
+.s35::first-letter { initial-letter: 3.5; }
+.s225::first-letter { initial-letter: 2.25; }
+.s3::first-letter { initial-letter: 3; }
+</style>
+</head>
+<body>
+<section><p class="lh13 s2">Begin each tale with a letter two lines tall at a thirteen pixel line height.</p></section>
+<section><p class="lh17 s2">Count the lines beside the letter when the line height is seventeen pixels wide.</p></section>
+<section><p class="lh20 s2">Wide twenty pixel lines leave room for a short letter that sinks two lines down.</p></section>
+<section><p class="lh13 s5">Five tight lines of thirteen pixels set the cap height for a large letter here, with enough words to wrap past the letter and back to the start of the line below it.</p></section>
+<section><p class="lh13 s25">Fractional sizes shift the first line down by half a line at thirteen pixels.</p></section>
+<section><p class="lh17 s15">One and a half lines tall at seventeen pixels with the text pushed down a little.</p></section>
+<section><p class="lh17 s35">Three and a half lines tall at seventeen pixels, which wraps more words beside it.</p></section>
+<section><p class="lh17 s225">Two and a quarter lines at seventeen pixels moves the text by a quarter of a line.</p></section>
+<section><p class="lh22 s2">Two lines at twenty two pixels lands exactly on a cap height that needs one step down.</p></section>
+<section><p class="lh13 s3">Three lines at thirteen pixels for a final check of the integer drop case.</p></section>
+</body>
+</html>

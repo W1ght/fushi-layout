@@ -1,5 +1,6 @@
-// #41：首次布局若用了回退字体，Chromium 在 web font 到达后可能保留旧的行内定位。
-// 仅在锁定的外链样式表放行前预热其文件。既不注册新字体，也不改 DOM、CSS 或视口。
+// 锁定字体预热：仅在锁定的外链样式表放行前预热其文件，让首次布局尽量直接用上锁定字体。
+// 这不是 #41 的修复：#41 的根因是设备模拟在首次布局后才落地引出的样式重算，见 extract.mjs 的 waitEmulatedMetrics；
+// 网页字体到达引起的重排不会丢掉纵中横的居中偏移（#41 评论的对照实验）。既不注册新字体，也不改 DOM、CSS 或视口。
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 

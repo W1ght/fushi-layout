@@ -5,16 +5,18 @@
 //   node crates/fl_engine/scripts/determinism_dump.mjs compare <目录A> <目录B> [...]
 //   node crates/fl_engine/scripts/determinism_dump.mjs manifest <目录> <摘要.json>
 //   node crates/fl_engine/scripts/determinism_dump.mjs compare-manifests <摘要A.json> <摘要B.json> [...]
+//   node crates/fl_engine/scripts/determinism_dump.mjs digest <摘要.json>
 //
 // dump：对 conformance/corpus 与 crates/fl_engine/tests/corpus 的全部用例（词典用例含每个交互步）×
-// matrix.toml 的核心组合，分别用默认字形度量后端（不传参数）与 directwrite 输出 L1 转储、显示列表、
-// fl-display/1 帧与 CPU 绘制的 PNG，写入 <目录>/<后端>/<组合>/<语料>/<用例>.{l1.json,dl.json,frame.json,png}。
+// matrix.toml 的核心组合，分别用默认字形度量后端（不传参数）与 directwrite 输出 L1 转储、
+// fl-display/2 帧与 CPU 绘制的 PNG，写入 <目录>/<后端>/<组合>/<语料>/<用例>.{l1.json,frame.json,png}。
 // 引擎需事先以 release 构建。请求里的用例与产物路径都相对仓库根、用 `/` 分隔（引擎以仓库根为工作目录），
 // 所以 --engine 也可以是把同一批请求转发到 Android 设备上的包装程序（android_engine.mjs）。
 // compare：以第一份目录为基准逐字节比较，列出缺失、多余与首处差异。
 // manifest / compare-manifests：CI 先只交换各平台的 SHA-256 摘要；摘要不一致时才取回全量产物逐字节比较。
 // 退出码 0 一致（或全部渲染成功），1 不一致或有用例渲染失败，2 工具错误。
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -214,6 +216,11 @@ try {
   else if (cmd === 'compare') process.exitCode = compare(rest);
   else if (cmd === 'manifest') process.exitCode = manifest(rest);
   else if (cmd === 'compare-manifests') process.exitCode = compareHashes(rest);
+  else if (cmd === 'digest') {
+    // 摘要文件内容的 SHA-256 前 16 位，用作暂存缓存键的一部分。
+    if (rest.length !== 1) fail('用法：determinism_dump.mjs digest <摘要.json>');
+    console.log(createHash('sha256').update(readFileSync(rest[0])).digest('hex').slice(0, 16));
+  }
   else fail('用法：determinism_dump.mjs dump [选项] | compare <目录A> <目录B> [...] | manifest <目录> <摘要> | compare-manifests <摘要A> <摘要B> [...]');
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));

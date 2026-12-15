@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>竖排表格的 vertical-align: baseline：按竖排 central 基线对齐（Blink RowBaselineTabulator）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; line-height: 1.5; }
+table { margin: 0 0 12px 12px; border-spacing: 3px; }
+td { border: 1px solid #333; padding: 2px; vertical-align: baseline; }
+.big { font-size: 28px; }
+.pad { padding-right: 14px; }
+</style>
+</head>
+<body>
+<!-- 字号不同的单元格：各自首列的中线对齐。 -->
+<table style="writing-mode: vertical-rl">
+  <tr><td>小さな字</td><td class="big">大字</td><td>中</td></tr>
+</table>
+<!-- 块起点侧内边距不同：基线随内容一起推移。 -->
+<table style="writing-mode: vertical-rl">
+  <tr><td class="pad">右に余白</td><td>余白なし</td></tr>
+</table>
+<!-- 空单元格不参与基线；跨行单元格只贡献上部。 -->
+<table style="writing-mode: vertical-rl">
+  <tr><td rowspan="2" class="big">二行分</td><td>春</td><td></td></tr>
+  <tr><td>夏</td><td>秋</td></tr>
+</table>
+<!-- vertical-lr：块起点在左侧。 -->
+<table style="writing-mode: vertical-lr">
+  <tr><td>左から</td><td class="big">基準</td></tr>
+</table>
+<!-- 竖排行内表格以首行基线参与行内对齐。 -->
+<div style="writing-mode: vertical-rl; height: 200px">前文<table style="display: inline-table"><tr><td class="big">表</td><td>枠</td></tr></table>後文</div>
+</body>
+</html>

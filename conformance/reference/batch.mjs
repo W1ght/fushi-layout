@@ -63,7 +63,7 @@ export function parseArgs(argv) {
     matrix: join(conformanceDir, 'matrix.toml'),
     coreOnly: false,
     chrome: process.env.CHROME ?? '',
-    // 与引擎对照脚本一致，避免并发时纵中横的偶发位置漂移（#41）。
+    // 与引擎对照脚本的默认值一致。#41（并发时纵中横偶发漂移）已按机制修复，可显式传 --concurrency 开并发。
     concurrency: 1,
     out: join(conformanceDir, 'out', 'reference'),
     actual: '',

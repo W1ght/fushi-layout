@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>body / html 填满视口 quirk（Blink IsQuirkyAndFillsViewport）（no-quirks）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+html { background: #f4f4f4; }
+body { margin: 10px 8px 14px; background: #cde; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+.first { margin-top: 24px; height: 30px; background: #9ab; }
+.last { margin-bottom: 18px; height: 20px; background: #79a; }
+</style>
+</head>
+<body>
+<!-- body 与首末子盒的外边距折叠后，body 仍然恰好填到视口底部。 -->
+<div class="first">cedar</div>
+<div class="last">willow</div>
+</body>
+</html>

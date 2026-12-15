@@ -1,0 +1,372 @@
+//! 一般变换（旋转、斜切、矩阵、3D、透视、独立属性）的布局端：
+//!
+//! 1. 后序遍历时（`apply_visual_transforms`）记录元素自身的 4×4 矩阵，含容器 `perspective`；
+//!    子树的几何与文字保持变换前的局部坐标，绘制时整组包进 `push_transform`。
+//!    外层的轴对齐变换（原有路径）遇到一般变换元素不再改写其子树，而是把自身仿射并进它的矩阵。
+//! 2. 绘制前自顶向下累积矩阵，按 Blink 的展平规则求每个分组相对上一层分组的射影矩阵、
+//!    背面可见性与可逆性（`prepare_general_paint`）。
+//! 3. 绘制后自顶向下把 L1 几何（getBoundingClientRect）与字素簇映射为变换后四边形的包围盒，
+//!    同时生成按绘制顺序排列的命中区域（`map_general_geometry`）。
+//!
+//! 展平规则（Blink `TransformState` / cc `TransformTree`）：从父元素进入子元素时，
+//! 父元素的 `transform-style` 用值不是 `preserve-3d`，则把累积矩阵展平到 z = 0 平面再继续。
+//! 同一 3D 渲染上下文内的平面按树序绘制，不做 cc 的 BSP 深度排序与平面切分。
+use super::LayoutContext;
+use crate::{
+    dom::{NodeId, NodeKind},
+    fragments::Rect,
+    frame::{Command, Scene},
+    style::{ComputedStyle, Display},
+    transform3d::{projective_inverse, projective_mul, HitMap, Matrix4, Projective},
+};
+use std::collections::BTreeMap;
+
+/// 一个一般变换元素。矩阵把它的局部（变换前页面）坐标映射到父分组的坐标。
+#[derive(Clone, Debug)]
+pub(super) struct General {
+    /// L1 几何用：精确的布局坐标。
+    geometry: Matrix4,
+    /// 绘制用：与 Blink 一样把带变换元素的绘制偏移取整到 CSS 像素。
+    paint: Matrix4,
+    /// 由 `prepare_general_paint` 求得：相对上一层变换分组的射影矩阵；`None` 表示不绘制
+    /// （不可逆或背面隐藏）。
+    group: Option<Projective>,
+    /// 由 `prepare_general_paint` 求得：Blink 为这个元素建立独立合成层（见 `composited`）。
+    layer: bool,
+}
+
+fn affine(sx: f64, sy: f64, tx: f64, ty: f64) -> Matrix4 {
+    Matrix4::affine(sx, 0., 0., sy, tx, ty)
+}
+
+/// `paint_node` 对一般变换元素的处理结果。
+pub(super) enum GroupState {
+    /// 没有一般变换。
+    None,
+    /// 已压入 `push_transform`，结束时要弹出。
+    Pushed,
+    /// 不绘制整棵子树（不可逆或背面隐藏）。
+    Skip,
+}
+
+/// Blink `CompositingReasonFinder::DirectReasonsForPaintProperties` 中与变换有关的直接合成原因。
+/// 有合成层的元素由 cc 单独栅格化再交给合成器采样；没有的在所属图层里按变换矢量绘制。
+///
+/// - `k3DTransform` / `k3DTranslate` / `k3DRotate` / `k3DScale`：自身带 3D 变换函数或独立属性。
+/// - `kTransform3DSceneLeaf`：父元素 `preserve-3d`（用值）而自身不是。
+/// - `kPerspectiveWith3DDescendants` / `kPreserve3DWith3DDescendants`：`perspective`
+///   （属性或 `perspective()` 函数）或 `preserve-3d` 容器的后代里有 3D 变换。
+///
+/// 只有 2D 旋转、斜切与 `opacity` 都不是直接原因：它们在所属图层里按变换绘制，
+/// `opacity` 用设备空间的 `saveLayerAlpha`。`will-change` 与动画引擎尚不支持，不在此列。
+fn composited(
+    style: &ComputedStyle,
+    parent_preserves: bool,
+    preserves: bool,
+    descendants_3d: bool,
+) -> bool {
+    let Some(t) = style.transform3d() else {
+        return false;
+    };
+    t.has_3d_operation()
+        || (parent_preserves && !preserves)
+        || (descendants_3d && (t.has_perspective() || preserves))
+}
+
+/// 每个节点的 L1 矩形、累积矩阵与祖先裁剪链（命中测试用）。
+type GeometryRegions = BTreeMap<NodeId, (Rect, Projective, Vec<(Projective, Rect)>)>;
+
+impl LayoutContext<'_> {
+    /// 最近的非 `display: contents` 祖先元素。容器 `perspective` 由它提供。
+    fn transform_container(&self, id: NodeId) -> Option<NodeId> {
+        let mut cur = self.dom.node(id).parent;
+        while let Some(p) = cur {
+            match self.styles.get(&p) {
+                Some(s) if s.display != Display::Contents => return Some(p),
+                _ => cur = self.dom.node(p).parent,
+            }
+        }
+        None
+    }
+
+    /// 后序遍历中记录一般变换。返回 `true` 表示已接管，原有轴对齐路径不再处理本元素。
+    pub(super) fn record_general_transform(
+        &mut self,
+        id: NodeId,
+        style: &ComputedStyle,
+        border: Rect,
+    ) -> bool {
+        let Some(spec) = style.transform3d().filter(|t| t.is_general()) else {
+            return false;
+        };
+        let content = crate::inline_svg::content_box(border, style);
+        let mut geometry = spec.matrix(&style.transform_origin, border, content);
+        // 容器尚未被外层变换改写（后序遍历），它的边框盒仍是同一局部坐标。
+        if let Some(container) = self.transform_container(id) {
+            let perspective = self.styles[&container].transform3d().and_then(|t| {
+                self.box_rects
+                    .get(&container)
+                    .and_then(|r| t.child_perspective(*r))
+            });
+            if let Some(p) = perspective {
+                geometry.post_concat(&p);
+            }
+        }
+        // Blink PaintPropertyTreeBuilder：带非平移变换的元素丢弃绘制偏移的小数部分，
+        // 内容在取整后的位置绘制，变换原点随之移动。
+        let dx = (border.x + 0.5).floor() - border.x;
+        let dy = (border.y + 0.5).floor() - border.y;
+        let shift = Matrix4::translation(dx, dy, 0.);
+        // 盒的背景与文字在绘制时已经对齐到 CSS 像素，只需把变换原点移到取整后的盒上：
+        // T(d)·M·T(-d)。
+        let paint = shift
+            .mul(&geometry)
+            .mul(&Matrix4::translation(-dx, -dy, 0.));
+        self.general.insert(
+            id,
+            General {
+                geometry,
+                paint,
+                group: None,
+                layer: false,
+            },
+        );
+        true
+    }
+
+    /// 外层轴对齐变换遇到一般变换元素时，把仿射并进它的矩阵，子树保持局部坐标。
+    pub(super) fn fold_into_general(
+        &mut self,
+        id: NodeId,
+        (sx, sy, tx, ty): (f64, f64, f64, f64),
+        paint_delta: [f64; 2],
+    ) -> bool {
+        let Some(g) = self.general.get_mut(&id) else {
+            return false;
+        };
+        g.geometry.post_concat(&affine(sx, sy, tx, ty));
+        g.paint.post_concat(&affine(
+            sx,
+            sy,
+            tx + (1. - sx) * paint_delta[0],
+            ty + paint_delta[1],
+        ));
+        true
+    }
+
+    pub(super) fn has_transform_group(&self, id: NodeId, style: &ComputedStyle) -> bool {
+        !style.transforms.is_empty()
+            || self.rotated.contains_key(&id)
+            || self.general.contains_key(&id)
+            || style.transform_creates_group()
+    }
+
+    /// 绘制前自顶向下求各分组相对上一层分组的射影矩阵。
+    pub(super) fn prepare_general_paint(&mut self, root: NodeId) {
+        if self.general.is_empty() {
+            return;
+        }
+        let mut out = BTreeMap::new();
+        let _ = self.walk_paint(
+            root,
+            Matrix4::IDENTITY,
+            false,
+            crate::transform3d::PROJECTIVE_IDENTITY,
+            &mut out,
+        );
+        for (id, (group, layer)) in out {
+            if let Some(g) = self.general.get_mut(&id) {
+                g.group = group;
+                g.layer = layer;
+            }
+        }
+    }
+
+    /// 返回子树（含自身）里是否有带 3D 变换的元素，对应 Blink `PaintLayer::Has3DTransformedDescendant`。
+    fn walk_paint(
+        &self,
+        id: NodeId,
+        parent: Matrix4,
+        parent_preserves: bool,
+        group_screen: Projective,
+        out: &mut BTreeMap<NodeId, (Option<Projective>, bool)>,
+    ) -> bool {
+        let Some(style) = self.styles.get(&id) else {
+            return false;
+        };
+        if style.display == Display::None {
+            return false;
+        }
+        let inherited = if parent_preserves {
+            parent
+        } else {
+            parent.flatten()
+        };
+        let mut acc = inherited;
+        let mut screen = group_screen;
+        let mut visible = None;
+        if let Some(g) = self.general.get(&id) {
+            acc = inherited.mul(&g.paint);
+            screen = acc.projective();
+            let relative =
+                projective_inverse(&group_screen).map(|inv| projective_mul(&inv, &screen));
+            // CSS Transforms 2 §7：背面朝向观察者且 backface-visibility: hidden 时不绘制。
+            let hidden = style.backface_hidden() && acc.is_back_face_visible();
+            visible = relative.filter(|r| !hidden && projective_inverse(r).is_some());
+        }
+        let preserves = style.used_preserve_3d()
+            && !matches!(style.display, Display::Inline | Display::Contents);
+        // display: contents 不生成盒，3D 上下文穿过它延续到子元素。
+        let preserves = preserves || (style.display == Display::Contents && parent_preserves);
+        let mut descendants_3d = false;
+        for &c in &self.dom.node(id).children {
+            if matches!(self.dom.node(c).kind, NodeKind::Element { .. }) {
+                descendants_3d |= self.walk_paint(c, acc, preserves, screen, out);
+            }
+        }
+        if self.general.contains_key(&id) {
+            let layer = composited(style, parent_preserves, preserves, descendants_3d);
+            out.insert(id, (visible, layer));
+        }
+        // Blink `PaintLayer::Has3DTransform` 只看元素自己的变换（不含容器的 perspective），
+        // 后代的 3D 标记只穿过 preserve-3d 的子元素向上传递。
+        let own_3d = self.general.contains_key(&id)
+            && style
+                .transform3d()
+                .is_some_and(|t| t.has_3d_operation() || t.has_perspective_function());
+        own_3d || (preserves && descendants_3d)
+    }
+
+    /// `paint_node` 在绘制元素之前调用。
+    pub(super) fn begin_general_group(&self, id: NodeId, scene: &mut Scene) -> GroupState {
+        let Some(g) = self.general.get(&id) else {
+            return GroupState::None;
+        };
+        let Some(matrix) = g.group else {
+            return GroupState::Skip;
+        };
+        scene.commands.push(Command::PushTransform {
+            matrix,
+            layer: g.layer,
+        });
+        GroupState::Pushed
+    }
+
+    /// 绘制结束后把 L1 几何映射为变换后的包围盒，并生成命中区域。
+    pub(super) fn map_general_geometry(&mut self, root: NodeId, paint_order: &[NodeId]) -> HitMap {
+        let mut regions: GeometryRegions = BTreeMap::new();
+        let mut clips = Vec::new();
+        self.walk_geometry(root, Matrix4::IDENTITY, false, &mut clips, &mut regions);
+        let mut map = HitMap::default();
+        for id in paint_order {
+            if let Some((rect, m, clips)) = regions.remove(id) {
+                map.push(*id, rect, &m, &clips);
+            }
+        }
+        map
+    }
+
+    fn walk_geometry(
+        &mut self,
+        id: NodeId,
+        parent: Matrix4,
+        parent_preserves: bool,
+        clips: &mut Vec<(Projective, Rect)>,
+        regions: &mut GeometryRegions,
+    ) {
+        // 样式表与 DOM 是外部借用，取出引用后可以同时改写本上下文的几何表。
+        let (styles, dom) = (self.styles, self.dom);
+        let Some(style) = styles.get(&id) else {
+            return;
+        };
+        if style.display == Display::None {
+            return;
+        }
+        let inherited = if parent_preserves {
+            parent
+        } else {
+            parent.flatten()
+        };
+        let acc = match self.general.get(&id) {
+            Some(g) => inherited.mul(&g.geometry),
+            None => inherited,
+        };
+        let screen = acc.projective();
+        let identity = acc.is_identity();
+        let mut pushed_clip = false;
+        if let Some(local) = self.box_rects.get(&id).copied() {
+            // 旋转矢量表面的 L1 已是包围盒，命中改用表面自己的局部矩形与仿射。
+            let region = match self.rotated.get(&id) {
+                Some(surface) => {
+                    let (rect, m) = surface.hit_shape();
+                    (rect, projective_mul(&screen, &m))
+                }
+                None => (local, screen),
+            };
+            regions.insert(id, (region.0, region.1, clips.clone()));
+            if !identity {
+                // 整个平面都在投影中心后方时，与 Blink 一样返回空矩形。
+                let mapped = acc.map_rect_bounds(local).unwrap_or(Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 0.,
+                    height: 0.,
+                });
+                self.box_rects.insert(id, mapped);
+                // getClientRects 的逐段矩形（跨行行内盒、跨栏块、剔除的行内盒）各自映射，不先合并。
+                if let Some(parts) = self.tracks.fragments.get_mut(&id) {
+                    for part in parts {
+                        if let Some(mapped) = acc.map_rect_bounds(*part) {
+                            *part = mapped;
+                        }
+                    }
+                }
+            }
+            let (cx, cy) = (style.overflow_x.clips(), style.overflow_y.clips());
+            if cx || cy {
+                let mut pad = crate::inline_svg::content_box(local, style);
+                let [pt, pr, pb, pl] = style.padding;
+                pad.x -= pl;
+                pad.y -= pt;
+                pad.width += pl + pr;
+                pad.height += pt + pb;
+                // 只裁一个轴时另一轴不受限。
+                if !cx {
+                    pad.x = -1e9;
+                    pad.width = 2e9;
+                }
+                if !cy {
+                    pad.y = -1e9;
+                    pad.height = 2e9;
+                }
+                clips.push((screen, pad));
+                pushed_clip = true;
+            }
+        }
+        let preserves = style.used_preserve_3d()
+            && !matches!(style.display, Display::Inline | Display::Contents);
+        let preserves = preserves || (style.display == Display::Contents && parent_preserves);
+        for &c in &dom.node(id).children {
+            match dom.node(c).kind {
+                NodeKind::Element { .. } => {
+                    self.walk_geometry(c, acc, preserves, clips, regions);
+                }
+                NodeKind::Text(_) if !identity => {
+                    if let Some(tc) = self.text_clusters.get_mut(&c) {
+                        for list in &mut tc.rects {
+                            for r in list {
+                                if let Some(mapped) = acc.map_rect_bounds(*r) {
+                                    *r = mapped;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pushed_clip {
+            clips.pop();
+        }
+    }
+}

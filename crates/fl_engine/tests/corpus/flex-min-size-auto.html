@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>弹性项目的自动最小尺寸 min-width / min-height: auto（CSS Flexbox 1 §4.5）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.row { display: flex; width: 150px; border: 1px solid; margin-bottom: 6px; }
+.row > div { border: 1px solid; flex: 1 1 0; }
+.hidden { overflow: hidden; } .zero { min-width: 0; } .spec { width: 40px; } .capped { max-width: 50px; }
+.col { display: flex; flex-direction: column; width: 120px; height: 60px; border: 1px solid; margin-bottom: 6px; }
+.col > div { border: 1px solid; flex: 1 1 0; }
+.col .clip { overflow: auto; } .col .h { height: 10px; }
+</style>
+</head>
+<body>
+<div class="row"><div>Supercalifragilistic</div><div>short</div></div>
+<div class="row"><div class="hidden">Supercalifragilistic</div><div>short</div></div>
+<div class="row"><div class="zero">Supercalifragilistic</div><div>short</div></div>
+<div class="row"><div class="spec">Supercalifragilistic</div><div>short</div></div>
+<div class="row"><div class="capped">Supercalifragilistic</div><div>short</div></div>
+<div class="col"><div>one<br>two<br>three</div><div>four</div></div>
+<div class="col"><div class="clip">one<br>two<br>three</div><div>four</div></div>
+<div class="col"><div class="h">one<br>two<br>three</div><div>four</div></div>
+</body>
+</html>

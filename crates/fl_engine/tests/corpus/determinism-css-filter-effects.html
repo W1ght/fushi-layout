@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>跨平台确定性：CSS filter 的模糊 / 投影 / 颜色矩阵、backdrop-filter、mix-blend-mode 与 SVG 滤镜引用（push_effect 进入绘制）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.box { display: inline-block; width: 70px; height: 40px; margin: 6px; background: #3a6ea5; color: #fff; }
+.a { filter: blur(2.7px); }
+.b { filter: drop-shadow(3px 2px 5px rgba(20, 30, 40, 0.6)) hue-rotate(41.7deg); }
+.c { filter: sepia(0.37) saturate(2.3) contrast(0.83) invert(0.11); }
+.stage { position: relative; height: 70px; background: repeating-linear-gradient(45deg, #d98c3f 0 7px, #8fd16a 7px 14px); }
+.glass { position: absolute; left: 10px; top: 10px; width: 110px; height: 46px; border-radius: 9px; backdrop-filter: blur(3.3px) brightness(1.2); }
+.blend { position: absolute; left: 140px; top: 10px; width: 60px; height: 46px; background: #3a6ea5; mix-blend-mode: soft-light; }
+.ref { filter: url(#f); }
+</style>
+</head>
+<body>
+<span class="box a">blur</span><span class="box b">shadow</span><span class="box c">matrix</span>
+<div class="stage"><div class="glass"></div><div class="blend"></div></div>
+<svg width="0" height="0"><filter id="f" color-interpolation-filters="linearRGB"><feGaussianBlur stdDeviation="1.9"/><feColorMatrix type="hueRotate" values="23.3"/></filter></svg>
+<span class="box ref">svg ref</span>
+</body>
+</html>

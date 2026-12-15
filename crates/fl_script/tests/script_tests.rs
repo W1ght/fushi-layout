@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use fl_script::dom::ScriptDom;
-use fl_script::{HostAction, ScriptConfig, ScriptSession};
+use fl_script::{
+    settle_frames, FrameSet, HostAction, OriginPolicy, PendingScript, ScriptConfig, ScriptSession,
+    SharedClock,
+};
 
 fn session(html: &str) -> ScriptSession {
     ScriptSession::new(html, ScriptConfig::default()).unwrap()
@@ -84,7 +87,8 @@ fn mdx_styled_entry_script_matches_dom_and_click_toggle() {
         assert_eq!(dom.attr(lis[2], "data-n"), Some("3"));
 
         let badge = dom.query_selector(dom.document, ".badge").unwrap().unwrap();
-        assert_eq!(dom.attr(badge, "style"), Some("margin-left: 4px"));
+        // CSSOM 写回 style 属性按 Chromium 的序列化：每条声明以分号结尾。
+        assert_eq!(dom.attr(badge, "style"), Some("margin-left: 4px;"));
     })
     .unwrap();
 
@@ -111,6 +115,34 @@ fn mdx_styled_entry_script_matches_dom_and_click_toggle() {
             HostAction::OpenEntry("lamp".to_owned()),
             HostAction::PlaySound("lantern_uk.mp3".to_owned()),
         ]
+    );
+}
+
+#[test]
+fn document_title_reads_child_text_and_collapses_ascii_whitespace() {
+    // HTML §3.1.3：取第一个 title 元素的直接子文本，去首尾 ASCII 空白、内部折叠为单个空格；
+    // U+00A0 不是 ASCII 空白，原样保留。
+    let mut sess = session(
+        "<!DOCTYPE html><html><head><title>\n  Moon\t\u{a0}and \r\n tide  </title><title>second</title></head><body></body></html>",
+    );
+    assert_eq!(
+        sess.eval_script("document.title").unwrap(),
+        "Moon \u{a0}and tide"
+    );
+    // 设置：替换子节点；没有 title 元素时在 head 里新建。
+    assert_eq!(
+        sess.eval_script("document.title = ' Ebb '; document.title + '|' + document.getElementsByTagName('title')[0].childNodes.length")
+            .unwrap(),
+        "Ebb|1"
+    );
+    let mut bare = session("<!DOCTYPE html><html><head></head><body></body></html>");
+    assert_eq!(bare.eval_script("document.title").unwrap(), "");
+    assert_eq!(
+        bare.eval_script(
+            "document.title = 'Shore'; document.head.lastChild.tagName + ' ' + document.title"
+        )
+        .unwrap(),
+        "TITLE Shore"
     );
 }
 
@@ -167,7 +199,12 @@ document.getElementById('blocked').addEventListener('click', function (ev) {
             vec![
                 ("data-k".to_owned(), "b".to_owned()),
                 ("data-done".to_owned(), "yes".to_owned()),
-                ("style".to_owned(), "background-color: #eef".to_owned()),
+                // Chrome 158 实测：style 属性写回为 `background-color: rgb(238, 238, 255);`
+                // （声明以分号结尾，颜色按 CSSOM 序列化成 rgb()）。
+                (
+                    "style".to_owned(),
+                    "background-color: rgb(238, 238, 255);".to_owned()
+                ),
             ]
         );
         let all_lis = dom.query_selector_all(dom.document, "#box li").unwrap();
@@ -257,6 +294,54 @@ fn security_sandbox_blocks_network_traversal_and_infinite_loops() {
         .with_dom(|dom| assert_eq!(dom.attr(dom.body().unwrap(), "data-escape"), None))
         .unwrap();
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 建一个目录链接（Unix 符号链接；Windows 目录联接，不需要创建符号链接的特权）。
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J 失败");
+    }
+}
+
+/// 根目录以下的路径段是符号链接 / 目录联接时一律拒绝，即使它指回根目录之内：脚本先打开、
+/// 再校验打开的句柄（issue #70 TOCTOU），两个平台对同一份词典给出相同的加载结果。
+#[test]
+fn local_script_links_below_root_are_rejected() {
+    let tmp = std::env::temp_dir().join(format!("fl_script_link_{}", std::process::id()));
+    let sub = tmp.join("sub");
+    let real = sub.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(
+        real.join("ok.js"),
+        "document.body.setAttribute('data-loaded', '1');",
+    )
+    .unwrap();
+    link_dir(&real, &sub.join("alias"));
+    let config = ScriptConfig {
+        base_dir: Some(sub.clone()),
+        allowed_script_root: Some(sub.clone()),
+        ..ScriptConfig::default()
+    };
+    let html = r#"<!DOCTYPE html><html><body><script src="real/ok.js"></script><script src="alias/ok.js"></script></body></html>"#;
+    let mut sess = ScriptSession::new(html, config).unwrap();
+    let report = sess.run_document_scripts().unwrap();
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.errors[0].contains("符号链接"), "{:?}", report.errors);
+    sess.with_dom(|dom| assert_eq!(dom.attr(dom.body().unwrap(), "data-loaded"), Some("1")))
+        .unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -575,6 +660,24 @@ document.getElementById('b').addEventListener('click', function () {
     );
 }
 
+/// `<area href>` 与 `<a href>` 同是超链接（HTML §4.6.1）：用户点击产生宿主动作；没有 `href` 的不产生。
+#[test]
+fn h2_area_hyperlinks_activate_like_anchors() {
+    let html = r##"<!DOCTYPE html><html><body>
+<img src="x.png" usemap="#m" width="10" height="10">
+<map name="m"><area id="ar" shape="rect" coords="0,0,10,10" href="entry://atlas"><area id="nohref" shape="rect" coords="0,0,1,1"></map>
+</body></html>"##;
+    let mut sess = session(html);
+    sess.run_document_scripts().unwrap();
+    assert!(sess.click("#nohref").unwrap());
+    assert!(sess.take_host_actions().unwrap().is_empty());
+    assert!(sess.click("#ar").unwrap());
+    assert_eq!(
+        sess.take_host_actions().unwrap(),
+        vec![HostAction::OpenEntry("atlas".to_owned())]
+    );
+}
+
 // ---------- H3：宿主入口不可篡改 ----------
 
 #[test]
@@ -644,7 +747,9 @@ fn c2_invalid_selector_inside_not_throws() {
             "#,
         )
         .unwrap();
-    assert_eq!(out, "SyntaxError,SyntaxError,SyntaxError,1,1,SyntaxError");
+    // `:hover` 是 Chrome 认识的标准伪类（静态 DOM 里恒不匹配），`li:not(:hover)` 合法并匹配全部 li；
+    // jQuery 扩展 `:visible` 仍是 SyntaxError（含在 `:not()` 里时）。
+    assert_eq!(out, "SyntaxError,SyntaxError,2,1,1,SyntaxError");
 }
 
 // ---------- C3：getComputedStyle 按特异性 / !important 级联 ----------
@@ -1032,6 +1137,170 @@ fn q1_deep_nesting_reports_error_instead_of_crashing() {
     assert_eq!(sess.eval_script("1 + 1").unwrap(), "2");
 }
 
+// ---------- 递归深度按确定性预算计（PATCHES.md P13） ----------
+
+/// 在全新会话的顶层用二分法找出 `build`（以 `m` 为层数）不抛 RangeError 的最大层数。
+/// 正则嵌套过深报的是 `SyntaxError: stack overflow`，同样视为触顶。
+fn max_recursion_depth(build: &str, hi: u32) -> u32 {
+    let mut sess = ScriptSession::new(
+        "<html><body></body></html>",
+        ScriptConfig {
+            call_time_limit: Duration::from_secs(60),
+            ..ScriptConfig::default()
+        },
+    )
+    .unwrap();
+    let src = format!(
+        "var lo = 1, hi = {hi}; \
+         while (lo < hi) {{ \
+           var m = (lo + hi + 1) >> 1; \
+           try {{ {build} lo = m; }} \
+           catch (e) {{ \
+             if (!(e instanceof RangeError) && String(e).indexOf('stack overflow') < 0) throw e; \
+             hi = m - 1; \
+           }} \
+         }} lo"
+    );
+    sess.eval_script(&src).unwrap().parse().unwrap()
+}
+
+/// 递归到第几层抛 RangeError 只取决于脚本，与指针宽度、编译器、优化级别无关：每层递归按固定的
+/// 规范字节数计费（JS 帧另按 16 字节 / 槽位），预算 = `max_stack_size / 8`。修改前同一批脚本在
+/// x64 / i686 release 上分别是 305 / 357（JS 递归）、4027 / 11241（JSON.parse）、879 / 1749
+/// （数组字面量）、9291 / 28962（`!` 链），x64 debug 下 JS 递归只有 79 层。
+#[test]
+fn p13_recursion_depth_is_deterministic() {
+    let cases: [(&str, &str, u32, u32); 12] = [
+        ("JS 调用", "var d = 0; function f() { d++; if (d < m) f(); } f();", 1015, 4000),
+        ("JSON.parse", "JSON.parse('['.repeat(m) + ']'.repeat(m));", 8159, 20000),
+        ("数组字面量", "eval('['.repeat(m) + ']'.repeat(m));", 2727, 20000),
+        ("一元运算链", "eval('!'.repeat(m) + '0');", 8179, 20000),
+        ("块语句", "eval('{'.repeat(m) + '}'.repeat(m));", 8183, 20000),
+        ("JSON.stringify", "var a = []; for (var i = 0; i < m; i++) a = [a]; JSON.stringify(a);", 4078, 20000),
+        ("嵌套数组转字符串", "var a = []; for (var i = 0; i < m; i++) a = [a]; String(a);", 251, 4000),
+        ("正则分组", "new RegExp('(?:'.repeat(m) + ')'.repeat(m));", 8180, 20000),
+        ("Proxy 链", "var p = {x: 1}; for (var i = 0; i < m; i++) p = new Proxy(p, {}); p.x;", 4091, 20000),
+        ("Array.prototype.flat", "var a = [1]; for (var i = 0; i < m; i++) a = [a]; a.flat(Infinity);", 976, 4000),
+        ("JSON reviver", "JSON.parse('['.repeat(m) + ']'.repeat(m), function (k, v) { return v; });", 4075, 20000),
+        ("事件派发", "var el = document.createElement('div'); var n = 0; \
+                      el.addEventListener('x', function () { if (++n < m) el.dispatchEvent(new Event('x')); }); \
+                      el.dispatchEvent(new Event('x')); if (n < m) throw new RangeError('x');", 247, 4000),
+    ];
+    let got: Vec<(&str, u32)> = cases
+        .iter()
+        .map(|(name, build, _, hi)| (*name, max_recursion_depth(build, *hi)))
+        .collect();
+    let want: Vec<(&str, u32)> = cases.iter().map(|(name, _, d, _)| (*name, *d)).collect();
+    assert_eq!(got, want);
+}
+
+/// 上游没有任何栈检查的递归（`instanceof` 沿绑定函数链、原型为 null 时不经 JS 调用）现在受同一预算
+/// 约束：每层 1024 规范字节，4 MiB 预算在第 4096 层前抛 RangeError，而不是耗尽原生栈
+/// （原型换成没有 `Symbol.hasInstance` 的对象，`instanceof` 才走这条递归；`name` 清空，免得
+/// 「bound bound …」随层数平方增长先耗尽堆）。
+#[test]
+fn p13_unchecked_native_recursion_is_bounded() {
+    let mut sess = session("<html><body></body></html>");
+    let out = sess
+        .eval_script(
+            "var np = Object.create(null); \
+             function chain(n) { var B = Function.prototype.bind, f = function () {}; \
+               for (var i = 0; i < n; i++) { f = B.call(f, null); \
+                 Object.defineProperty(f, 'name', {value: ''}); Object.setPrototypeOf(f, np); } \
+               return f; } \
+             function probe(n) { var f = chain(n); \
+               try { return String(({}) instanceof f); } catch (e) { return e.name; } } \
+             probe(1000) + ',' + probe(6000)",
+        )
+        .unwrap();
+    assert_eq!(out, "false,RangeError");
+    assert!(!sess.is_dead());
+}
+
+// ---------- 内存计费按规范大小（PATCHES.md P14） ----------
+
+/// GC 时机只取决于脚本：内存计费按规范大小累计（小于 128 字节的分配一律按 128 计，可能更大的
+/// 分配按所有目标中最大的结构体大小申请），自动 GC 的触发点因此在所有目标上相同，经 WeakRef /
+/// FinalizationRegistry 观察到的回收时刻也相同。修改前同一脚本在 x64 / i686 上分别在第 1402 /
+/// 1785 次保留分配后看到 WeakRef 被清空。
+///
+/// 期望值与垫片源码文本无关（P16：垫片不保留源码与行号表，见单元测试
+/// `gc_schedule_does_not_depend_on_shim_source_text`），只随垫片的代码与安装时的分配序列变化。
+#[test]
+fn p14_gc_timing_is_deterministic() {
+    let mut sess = session("<html><body></body></html>");
+    let out = sess
+        .eval_script(
+            "function cleared(make) { \
+               var wr; (function () { var o = {}; o.self = o; wr = new WeakRef(o); })(); \
+               var keep = [], i = 0; \
+               while (wr.deref() !== undefined && i < 100000) { keep.push(make(i)); i++; } \
+               keep = null; return i; } \
+             [cleared(function (i) { return {}; }), \
+              cleared(function (i) { return {s: 'k' + i}; }), \
+              cleared(function (i) { return [i, i + 1, i + 2]; }), \
+              cleared(function (i) { var m = new Map(); m.set(i, i); return m; }), \
+              cleared(function (i) { return function () { return i; }; })].join(',')",
+        )
+        .unwrap();
+    assert_eq!(out, "2590,5311,10529,11252,22870");
+    // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
+    let out = sess
+        .eval_script(
+            "var fired = []; var fr = new FinalizationRegistry(function (h) { fired.push(h); }); \
+             var wr2; (function () { var o = {}; o.self = o; fr.register(o, 'a'); wr2 = new WeakRef(o); })(); \
+             var keep2 = [], n = 0; \
+             while (wr2.deref() !== undefined && n < 1000000) { keep2.push({}); n++; } \
+             keep2 = null; n + ':' + fired.length",
+        )
+        .unwrap();
+    assert_eq!(out, "69676:0");
+    assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
+}
+
+/// 触及内存上限的那一次分配只取决于脚本：上限按规范大小比较。修改前 64 MiB 下 `push({})`
+/// 在 x64 / i686 上分别到 462450 / 578465 个才抛 out of memory。
+#[test]
+fn p14_memory_limit_trip_point_is_deterministic() {
+    let count = |make: &str| -> String {
+        let mut sess = ScriptSession::new(
+            "<html><body></body></html>",
+            ScriptConfig {
+                memory_limit: 16 * 1024 * 1024,
+                call_time_limit: Duration::from_secs(20),
+                ..ScriptConfig::default()
+            },
+        )
+        .unwrap();
+        sess.eval_script(&format!(
+            "var a = []; try {{ for (var i = 0; ; i++) a.push({make}); }} \
+             catch (e) {{ var n = a.length; a = null; n + ':' + (e === null ? 'null' : e.message); }}"
+        ))
+        .unwrap()
+    };
+    let got = [
+        count("{x: i}"),
+        count("'s' + i"),
+        count("new Array(64).fill(i)"),
+        count("new Map([[i, i]])"),
+        count("function () { return i; }"),
+        count("new Uint8Array(1000)"),
+    ];
+    // 前五种每步分配都很小，触顶时连 InternalError 对象也分配不出来，QuickJS 抛出 null（上游行为）；
+    // 最后一种每步分配约 1 KiB，触顶时还能分配出错误对象。
+    assert_eq!(
+        got,
+        [
+            "49916:null",
+            "92171:out of memory",
+            "8088:null",
+            "20768:null",
+            "49915:null",
+            "7911:out of memory"
+        ]
+    );
+}
+
 #[test]
 fn q2_large_allocations_hit_memory_limit() {
     // Boa 0.20 没有堆上限，'x'.repeat(2**28) 会真的分配约 512 MiB；QuickJS 受 `memory_limit` 约束。
@@ -1160,7 +1429,7 @@ fn real_jquery_3_7_1_runs_in_quickjs_dom_subset() {
             let btn = dom.get_element_by_id(dom.document, "btn").unwrap();
             assert_eq!(dom.attr(btn, "class"), Some("ready"));
             assert_eq!(dom.attr(btn, "data-wired"), Some("1"));
-            assert_eq!(dom.attr(btn, "style"), Some("padding-left: 6px"));
+            assert_eq!(dom.attr(btn, "style"), Some("padding-left: 6px;"));
         })
         .unwrap();
 
@@ -1204,6 +1473,23 @@ fn quick_config(ms: u64) -> ScriptConfig {
     }
 }
 
+/// 不执行墙钟、只受确定性执行步预算约束的配置（issue #70）。测的是配额、结果或工作量而不是
+/// 耗时的用例用它：墙钟是唯一与机器快慢有关的约束，debug 构建、并行负载下它会让这些用例
+/// 「超时作废」而误报；关掉墙钟后结果只取决于输入，失控仍由预算（JS 与 Rust 侧长操作共用）截停。
+fn untimed_config() -> ScriptConfig {
+    ScriptConfig {
+        enforce_call_time_limit: false,
+        ..ScriptConfig::default()
+    }
+}
+
+/// 在关闭墙钟的会话里执行 `code`，返回结果与这次调用消耗的执行步（确定性，与机器无关）。
+fn eval_counting_steps(sess: &mut ScriptSession, code: &str) -> (String, u64) {
+    let before = sess.steps_used().unwrap();
+    let r = sess.eval_script(code).unwrap();
+    (r, sess.steps_used().unwrap() - before)
+}
+
 /// 宿主丢弃 / 作废会话并 drop 之后，工作线程必须在 `within` 内退出（不再空转）。
 fn assert_worker_exits(sess: ScriptSession, within: Duration) {
     let monitor = sess.worker_monitor();
@@ -1221,10 +1507,10 @@ fn assert_worker_exits(sess: ScriptSession, within: Duration) {
 #[test]
 fn quota_set_attribute_bytes_is_catchable() {
     // 原探针：40 × 16 MiB 属性值，修复前 Rust 侧持有 640 MiB。
-    // 造 16 MiB 字符串在 debug 构建、并行负载下可能超过默认 2 s 墙钟：放宽墙钟（本测试不测时间）。
+    // 测配额而不是耗时：不执行墙钟，结果与机器快慢无关。
     let mut sess = ScriptSession::new(
         "<!DOCTYPE html><html><body><div id=a></div></body></html>",
-        quick_config(60_000),
+        untimed_config(),
     )
     .unwrap();
     let r = sess
@@ -1251,8 +1537,8 @@ fn quota_set_attribute_bytes_is_catchable() {
 
 #[test]
 fn quota_attribute_count_is_catchable() {
-    // 20 万次原生调用：debug 构建较慢，放宽墙钟（本测试不测时间）。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(60_000)).unwrap();
+    // 20 万次原生调用：测配额而不是耗时，不执行墙钟。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
     let r = sess
         .eval_script(
             "var r = 'ok'; try { for (var i = 0; i < 3000; i++) {\
@@ -1299,7 +1585,7 @@ fn listener_errors_are_bounded_in_rust() {
         for (var i = 0; i < 64; i++) b.addEventListener('click', function () { throw 'x'.repeat(16 << 20); });\
         b.addEventListener('click', function () { document.body.setAttribute('data-last', 'ran'); });\
         </script></body></html>";
-    let mut sess = ScriptSession::new(html, quick_config(20_000)).unwrap();
+    let mut sess = ScriptSession::new(html, untimed_config()).unwrap();
     sess.run_document_scripts().unwrap();
     assert!(sess.click("#b").unwrap());
     let errors = sess.take_script_errors().unwrap();
@@ -1327,10 +1613,10 @@ fn listener_errors_are_bounded_in_rust() {
 
 #[test]
 fn quota_pending_timers_is_catchable() {
-    // 2 万次原生调用：debug 构建、并行负载下可能超过默认 2 s 墙钟，放宽墙钟（本测试不测时间）。
+    // 2 万次原生调用：测配额而不是耗时，不执行墙钟。
     let mut sess = ScriptSession::new(
         "<!DOCTYPE html><html><body><div id=a></div></body></html>",
-        quick_config(60_000),
+        untimed_config(),
     )
     .unwrap();
     let r = sess
@@ -1350,7 +1636,7 @@ fn replaced_text_nodes_are_reclaimed() {
     // 原探针：反复写 textContent，修复前每次新建文本节点不回收，20 万次后撞节点配额。
     let mut sess = ScriptSession::new(
         "<html><body><div id=c></div></body></html>",
-        quick_config(60_000),
+        untimed_config(),
     )
     .unwrap();
     let before = sess.with_dom(|d| d.nodes.len()).unwrap();
@@ -1419,53 +1705,46 @@ fn backtracking_selector_is_polynomial() {
         "<div>".repeat(200),
         "</div>".repeat(200)
     );
-    // 只测「多项式」：无记忆回溯要试 C(200, 25) 级的组合，任何秒级上限都区分得开。墙钟给宽，
-    // 免得 CI 负载高时 debug 构建在 300 ms 的调用上限内跑不完而误报。
-    let mut sess = ScriptSession::new(&html, quick_config(10_000)).unwrap();
-    let start = Instant::now();
-    let r = sess
-        .eval_script(
-            "[document.querySelectorAll('q ' + 'div '.repeat(25) + 'p').length,\
-              document.querySelectorAll('div '.repeat(25) + 'p').length,\
-              document.querySelectorAll('div ~ '.repeat(10) + 'p').length,\
-              document.querySelector('body > ' + 'div > '.repeat(200) + 'p').tagName].join()",
-        )
-        .unwrap();
-    assert_eq!(r, "0,1,0,P");
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        start.elapsed()
+    // 只测「多项式」：按执行步（选择器匹配每次尝试计 1 步，确定性）而不是墙钟衡量。记忆化后
+    // 每个（选择器部分, 节点）状态至多沿 200 层祖先链走一遍，四个查询合计百万步量级；无记忆回溯
+    // 要试 C(200, 25) ≈ 10^31 级的组合，会先耗尽 2 亿步的默认预算（调用报错），5000 万步的
+    // 上界把两者分得很开。
+    let mut sess = ScriptSession::new(&html, untimed_config()).unwrap();
+    let (r, steps) = eval_counting_steps(
+        &mut sess,
+        "[document.querySelectorAll('q ' + 'div '.repeat(25) + 'p').length,\
+          document.querySelectorAll('div '.repeat(25) + 'p').length,\
+          document.querySelectorAll('div ~ '.repeat(10) + 'p').length,\
+          document.querySelector('body > ' + 'div > '.repeat(200) + 'p').tagName].join()",
     );
+    assert_eq!(r, "0,1,0,P");
+    assert!(steps < 50_000_000, "选择器匹配用了 {steps} 步");
     assert_worker_exits(sess, Duration::from_secs(2));
 }
 
 #[test]
 fn inner_html_limits_apply_while_parsing() {
     // 原探针：10 万层未闭合标签，修复前 html5ever 先整棵建完才检查深度。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(300)).unwrap();
-    let start = Instant::now();
-    let r = sess
-        .eval_script(
-            "try { document.body.innerHTML = '<div>'.repeat(100000); 'ok' }\
-             catch (e) { e.name + ':' + document.body.childNodes.length }",
-        )
-        .unwrap();
-    assert_eq!(r, "QuotaExceededError:0");
-    assert!(
-        start.elapsed() < Duration::from_millis(300),
-        "{:?}",
-        start.elapsed()
+    // 「解析途中截停」按执行步（HTML 解析每字节计 1 步，确定性）衡量而不是墙钟：
+    // 50 万字节的输入在第 3 个 1 KiB 块就超过 512 层，整篇解析至少要 50 万步。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
+    let (r, steps) = eval_counting_steps(
+        &mut sess,
+        "try { document.body.innerHTML = '<div>'.repeat(100000); 'ok' }\
+         catch (e) { e.name + ':' + document.body.childNodes.length }",
     );
-    // 节点数超限同样在解析途中截停，不先建出整棵树。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(5000)).unwrap();
-    let r = sess
-        .eval_script(
-            "try { document.body.innerHTML = '<i></i>'.repeat(1000000); 'ok' }\
-             catch (e) { e.name + ':' + document.body.childNodes.length }",
-        )
-        .unwrap();
     assert_eq!(r, "QuotaExceededError:0");
+    assert!(steps < 100_000, "深度超限后仍解析了 {steps} 步");
+    // 节点数超限同样在解析途中截停，不先建出整棵树：700 万字节的输入在约 20 万个节点（约
+    // 140 万字节）处超限，整篇解析至少要 700 万步。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
+    let (r, steps) = eval_counting_steps(
+        &mut sess,
+        "try { document.body.innerHTML = '<i></i>'.repeat(1000000); 'ok' }\
+         catch (e) { e.name + ':' + document.body.childNodes.length }",
+    );
+    assert_eq!(r, "QuotaExceededError:0");
+    assert!(steps < 3_500_000, "节点数超限后仍解析了 {steps} 步");
     // 深度上限按插入点的实际深度计：body 之下可用的层数相应减少。
     let max = ScriptConfig::default().max_dom_depth;
     let r = sess
@@ -1484,7 +1763,8 @@ fn inner_html_limits_apply_while_parsing() {
 
 #[test]
 fn guarded_builtins_keep_semantics() {
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(30_000)).unwrap();
+    // 只比结果，不执行墙钟。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
     let checks: Vec<(&str, &str)> = vec![
         // 类数组对象走转发 Proxy，结果与原生一致。
         (
@@ -1896,7 +2176,7 @@ fn rewritten_builtins_never_reach_shim_internals() {
     assert_eq!(
         out,
         "0 | TypeError | TypeError | \
-         <span class=\"p q r\" style=\"color: red\" data-foo-bar=\"1\">t</span> | \
+         <span class=\"p q r\" style=\"color: red;\" data-foo-bar=\"1\">t</span> | \
          true/true/red | 1/1/3 | 1 | 2 | seen="
     );
     assert_string_bytes_consistent(&mut sess);
@@ -2203,9 +2483,8 @@ fn string_raw_out_of_memory_throws() {
     let mut sess = ScriptSession::new(
         "<html><body></body></html>",
         ScriptConfig {
-            call_time_limit: Duration::from_secs(20),
             memory_limit: 16 << 20,
-            ..ScriptConfig::default()
+            ..untimed_config()
         },
     )
     .unwrap();
@@ -2509,8 +2788,8 @@ fn p7_charged_paths_results_unchanged() {
 /// 小数组走快排，按实际比较次数计费，不会把预算耗在空桶上。
 #[test]
 fn many_small_typed_array_sorts_do_not_exhaust_budget() {
-    // 只测预算是否被误耗尽，墙钟放宽到 60 s（不测时间）。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(60_000)).unwrap();
+    // 只测预算是否被误耗尽，不执行墙钟（预算是确定性的，墙钟不是）。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
     let checks = [
         (
             "var n = 0; for (var k = 0; k < 4000; k++) { var s = new Int16Array(64); \
@@ -2607,8 +2886,8 @@ fn error_stack_construction_is_interrupted_in_engine() {
 /// 计费不改变结果：长计数排序、原生构造器、长循环 / 生成器、原型链、正则编译、错误栈。
 #[test]
 fn p8_charged_paths_results_unchanged() {
-    // 只比结果，墙钟放宽到 60 s（debug 构建下这些循环较慢）。
-    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(60_000)).unwrap();
+    // 只比结果，不执行墙钟（debug 构建下这些循环较慢）。
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
     let checks = [
         (
             "var t = new Int16Array(40000); for (var i = 0; i < t.length; i++) t[i] = Math.imul(i, 2654435761) >> 16; \
@@ -3060,7 +3339,9 @@ fn tanh_matches_reference_glibc() {
         let got = sess
             .eval_script(&format!("[{list}].map(fl_tanh_hex).join(' ')"))
             .unwrap();
-        for ((x, want), got) in chunk.iter().zip(got.split(' ')) {
+        let got: Vec<&str> = got.split(' ').collect();
+        assert_eq!(got.len(), chunk.len(), "QuickJS 返回的结果条数与输入不符");
+        for ((x, want), got) in chunk.iter().zip(got) {
             let want_nan = u64::from_str_radix(want, 16).is_ok_and(|b| f64::from_bits(b).is_nan());
             let ok = if want_nan { got == "nan" } else { got == *want };
             if !ok {
@@ -3095,4 +3376,708 @@ fn nan_payload_survives_float64array_roundtrip() {
         )
         .unwrap();
     assert_eq!(got, "1,0,0,0,0,0,248,127");
+}
+
+// ---- PATCHES.md P15 ----
+
+/// `JSON.parse` 整次解析原先只在调用入口算一个轮询点，单次调用内部不询问中断。P15 让每个 JSON
+/// 词法单元成为轮询点、长字符串字面量与空白按块即时计费：一次调用内部就会耗尽预算。
+/// 用确定性的执行步预算（不执行墙钟）检验，结果与机器快慢无关；补丁前这三种输入都在一次
+/// 调用内解析完（预算只在调用入口扣一次），不会报预算耗尽。
+#[test]
+fn json_parse_is_interrupted_in_engine() {
+    let cases = [
+        // 60 万个词法单元，每个 1 步。
+        (
+            "var s = '[' + '0,'.repeat(3e5) + '0]';",
+            "JSON.parse(s).length",
+        ),
+        // 800 万字符的字符串字面量，每字符 1/4 步，约 200 万步。
+        (
+            "var s = '\"' + 'a'.repeat(8e6) + '\"';",
+            "JSON.parse(s).length",
+        ),
+        // 3200 万字节空白，每 64 字节 1 步，约 50 万步。
+        ("var s = ' '.repeat(3.2e7) + '0';", "JSON.parse(s)"),
+    ];
+    for (setup, op) in cases {
+        let mut sess = ScriptSession::new(
+            "<html><body></body></html>",
+            ScriptConfig {
+                instruction_budget: 200_000,
+                memory_limit: 256 << 20,
+                ..untimed_config()
+            },
+        )
+        .unwrap();
+        sess.eval_script(setup)
+            .unwrap_or_else(|e| panic!("{setup}：{e}"));
+        let err = sess.eval_script(op).unwrap_err();
+        assert_eq!(err, "脚本耗尽会话指令预算，会话已作废", "{setup} {op}");
+        assert_worker_exits(sess, Duration::from_secs(1));
+    }
+}
+
+/// P15 只改变计费：跨越计费块（4096 字节）的字符串、转义、空白、数字与语法错误的解析结果不变。
+#[test]
+fn p15_json_parse_results_unchanged() {
+    let mut sess = ScriptSession::new("<html><body></body></html>", untimed_config()).unwrap();
+    let checks = [
+        (
+            "var t = 'ab\\u00e9\\u4e2d'.repeat(3000); JSON.parse(JSON.stringify(t)) === t",
+            "true",
+        ),
+        (
+            "JSON.parse('\"' + '\\\\n\\\\t\\\\u0041\\\\\"'.repeat(2000) + '\"') === '\\n\\tA\"'.repeat(2000)",
+            "true",
+        ),
+        (
+            "JSON.parse(' '.repeat(10000) + '[1,' + '\\r\\n\\t '.repeat(5000) + '2]').join()",
+            "1,2",
+        ),
+        (
+            "JSON.parse('[' + '1.5e3,'.repeat(3000) + '-0.25]').reduce(function (a, b) { return a + b; })",
+            "4499999.75",
+        ),
+        (
+            "JSON.stringify(JSON.parse(' {\"k\" : [true, false, null, {\"x\": \"' + 'y'.repeat(9000) + '\"}]} ')).length",
+            "9032",
+        ),
+        (
+            "try { JSON.parse(' '.repeat(5000) + '{'); 'ok' } catch (e) { e.name }",
+            "SyntaxError",
+        ),
+        (
+            "try { JSON.parse('\"' + 'a'.repeat(9000)); 'ok' } catch (e) { e.name }",
+            "SyntaxError",
+        ),
+        (
+            "try { JSON.parse('\"' + 'a'.repeat(9000) + '\\u0001\"'); 'ok' } catch (e) { e.name }",
+            "SyntaxError",
+        ),
+    ];
+    for (code, want) in checks {
+        assert_eq!(sess.eval_script(code).unwrap(), want, "{code}");
+    }
+}
+
+/// 共用一个时钟的若干框架（测试用宿主）。
+struct Frames(Vec<ScriptSession>);
+
+impl FrameSet for Frames {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn session(&mut self, index: usize) -> &mut ScriptSession {
+        &mut self.0[index]
+    }
+    fn after_task(&mut self, _: usize) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn frames_sharing_a_clock_interleave_timers_and_random_numbers() {
+    let clock = SharedClock::new(ScriptConfig::default().random_seed);
+    let config = || ScriptConfig {
+        clock: Some(clock.clone()),
+        host_driven: true,
+        ..ScriptConfig::default()
+    };
+    let page = |label: &str, delays: &str| {
+        format!(
+            "<!DOCTYPE html><body><p id=log></p><script>\
+             var log = document.getElementById('log');\
+             log.textContent = '{label}' + Math.floor(Math.random() * 1000) + '@' + performance.now();\
+             [{delays}].forEach(function (d) {{ setTimeout(function () {{\
+               log.textContent += ' {label}' + d + '=' + (Date.now() - 1700000000000) + '/' + Math.floor(Math.random() * 10);\
+             }}, d); }});\
+             </script></body>"
+        )
+    };
+    let reference = || {
+        let mut single = session(
+            "<!DOCTYPE html><body><script>var r = [];for (var i = 0; i < 5; i++) r.push(Math.random());\
+             document.body.textContent = r.map(function (x) { return Math.floor(x * 1000) + ':' + Math.floor(x * 10); }).join(' ');</script></body>"
+        );
+        single.run_document_scripts().unwrap();
+        single.serialize_html().unwrap()
+    };
+    let mut main = ScriptSession::new(&page("m", "10, 30"), config()).unwrap();
+    main.run_document_scripts().unwrap();
+    let mut child = ScriptSession::new(&page("c", "20"), config()).unwrap();
+    child.run_document_scripts().unwrap();
+    // 宿主驱动：load 与定时器都不自行触发。
+    assert_eq!(clock.now_ms(), 1_700_000_000_000);
+    child.fire_load().unwrap();
+    main.fire_load().unwrap();
+    let mut frames = Frames(vec![main, child]);
+    assert_eq!(
+        settle_frames(&mut frames, &clock, &ScriptConfig::default()),
+        Ok(3)
+    );
+    assert_eq!(clock.now_ms(), 1_700_000_000_030);
+    let [main, child] = &mut frames.0[..] else {
+        unreachable!()
+    };
+    let main_html = main.serialize_html().unwrap();
+    let child_html = child.serialize_html().unwrap();
+    // 同一个 mulberry32 序列按调用先后分给两个框架：m、c 的脚本取第 1、2 个，
+    // 10 / 20 / 30 ms 的定时器跨框架按到期先后取第 3、4、5 个。
+    let seq = reference();
+    let seq: Vec<&str> = seq
+        .split("<body>")
+        .nth(1)
+        .and_then(|s| s.split("</body>").next())
+        .unwrap()
+        .split(' ')
+        .collect();
+    let part = |i: usize, k: usize| seq[i].split(':').nth(k).unwrap();
+    assert!(
+        main_html.contains(&format!(
+            "m{}@0 m10=10/{} m30=30/{}",
+            part(0, 0),
+            part(2, 1),
+            part(4, 1)
+        )),
+        "{main_html}"
+    );
+    assert!(
+        child_html.contains(&format!("c{}@0 c20=20/{}", part(1, 0), part(3, 1))),
+        "{child_html}"
+    );
+    assert_eq!(
+        frames.0[0].run_pending_external(false).unwrap(),
+        PendingScript::None
+    );
+}
+
+/// 文档模式贯穿快照：DOCTYPE 按原样写回（没有就不写），`document.compatMode` 反映真实模式。
+/// 排版端重新解析快照必须得到与 Chrome 加载原始页面相同的模式。
+#[test]
+fn doctype_and_compat_mode_survive_snapshot() {
+    let mut quirks = session("<p>無</p>");
+    assert_eq!(
+        quirks.eval_script("document.compatMode").unwrap(),
+        "BackCompat"
+    );
+    let html = quirks.serialize_html().unwrap();
+    assert!(!html.to_ascii_lowercase().contains("<!doctype"), "{html}");
+
+    let mut standards = session("<!DOCTYPE html><p>有</p>");
+    assert_eq!(
+        standards.eval_script("document.compatMode").unwrap(),
+        "CSS1Compat"
+    );
+    assert!(standards
+        .serialize_html()
+        .unwrap()
+        .starts_with("<!DOCTYPE html>"));
+
+    // HTML 4.01 Transitional 没有系统标识符：quirks；序列化后仍是同一 DOCTYPE。
+    let legacy = r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><p>旧</p>"#;
+    let mut old = session(legacy);
+    assert_eq!(
+        old.eval_script("document.compatMode").unwrap(),
+        "BackCompat"
+    );
+    assert!(old
+        .serialize_html()
+        .unwrap()
+        .starts_with(r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">"#));
+
+    // 有系统标识符：limited-quirks，compatMode 仍为 CSS1Compat，两个标识符都写回。
+    let limited = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><p>限</p>"#;
+    let mut lim = session(limited);
+    assert_eq!(
+        lim.eval_script("document.compatMode").unwrap(),
+        "CSS1Compat"
+    );
+    assert!(lim
+        .serialize_html()
+        .unwrap()
+        .starts_with(limited.split("<p>").next().unwrap()));
+
+    // createHTMLDocument 建的子文档总是标准模式。
+    assert_eq!(
+        quirks
+            .eval_script("document.implementation.createHTMLDocument().compatMode")
+            .unwrap(),
+        "CSS1Compat"
+    );
+}
+
+/// HTMLFormElement 的命名属性（HTML §4.10.3）与事件处理器内容属性的作用域链（§8.1.8.1：
+/// document → 表单所有者 → 元素）。期望值为 Chrome（CfT 158）实测：同一段脚本输出
+/// `object,ember,q,ext,IMG,undefined,2,true,-1,shadow,true` 与 `ember|ext|FORM|b`。
+#[test]
+fn form_named_properties_and_handler_scope_chain() {
+    let mut sess = session(
+        "<html><body><form id=\"f\"><input name=\"word\" value=\"ember\"><input id=\"q\">\
+         <img name=\"pic\"><input type=\"image\" name=\"imgbtn\"><input type=\"radio\" name=\"r\">\
+         <input type=\"radio\" name=\"r\"><input name=\"id\" value=\"shadow\">\
+         <button id=\"b\" type=\"button\" onclick=\"window.scoped = [word.value, ext.name, \
+         getElementById('f').tagName, this.id].join('|')\"></button></form>\
+         <input form=\"f\" name=\"ext\"></body></html>",
+    );
+    let got = sess
+        .eval_script(
+            "var f = document.getElementById('f');\
+             [typeof f.word, f.word.value, f.q.id, f.ext.name, f.pic.tagName, String(f.imgbtn), \
+              f.r.length, 'word' in f, Object.keys(f).indexOf('word'), f.id.value, f.nope === undefined].join(',')",
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        "object,ember,q,ext,IMG,undefined,2,true,-1,shadow,true"
+    );
+    let scoped = sess
+        .eval_script("document.getElementById('b').click(); window.scoped")
+        .unwrap();
+    assert_eq!(scoped, "ember|ext|FORM|b");
+}
+
+/// 表单命名属性有多个候选时返回活的 RadioNodeList（HTML §4.10.3 named getter、§2.7.4
+/// RadioNodeList：继承 NodeList，`value` 读首个选中的单选按钮的值、写入选中值匹配的第一个单选按钮）。
+/// 期望值全部取自 CfT 158（Linux，headless）对同一段脚本的实测输出。
+#[test]
+fn form_named_properties_return_a_live_radio_node_list() {
+    let mut sess = session(
+        "<html><body><form id=\"f\">\
+         <input type=\"radio\" name=\"r\" value=\"a\"><input type=\"radio\" name=\"r\" value=\"b\">\
+         <input type=\"radio\" id=\"r\">\
+         <input type=\"text\" name=\"t\" value=\"t1\"><input type=\"text\" name=\"t\" value=\"t2\">\
+         <img name=\"p\"><img name=\"p\">\
+         <input type=\"checkbox\" name=\"c\" value=\"x\"><input type=\"radio\" name=\"c\" value=\"y\">\
+         </form><input type=\"radio\" name=\"r\" value=\"z\" form=\"f\"></body></html>",
+    );
+    let got = sess
+        .eval_script(
+            r#"const L = [];
+            const log = (k, v) => L.push(k + '=' + (typeof v === 'string' ? JSON.stringify(v) : String(v)));
+            const f = document.getElementById('f');
+            const r = f.r;
+            log('ctor', r.constructor.name); log('tag', Object.prototype.toString.call(r));
+            log('isRNL', r instanceof RadioNodeList); log('isNL', r instanceof NodeList);
+            log('protoChain', Object.getPrototypeOf(RadioNodeList.prototype) === NodeList.prototype);
+            log('same', f.r === f.r);
+            log('len', r.length); log('val0', r.value);
+            log('items', Array.from(r, e => e.value || e.id).join());
+            log('idx0', r[0] === r.item(0)); log('item9', r.item(9)); log('idx9', r[9]);
+            log('keys', Object.keys(r).join()); log('ownNames', Object.getOwnPropertyNames(r).join());
+            log('has1', '1' in r); log('has9', '9' in r);
+            r[1].checked = true; log('val1', r.value);
+            f.querySelector('#r').checked = true; log('valOn', r.value);
+            r.value = 'a'; log('afterSetA', [...r].map(e => e.checked).join());
+            r.value = 'nomatch'; log('afterSetNo', [...r].map(e => e.checked).join());
+            r.value = 'on'; log('afterSetOn', [...r].map(e => e.checked).join());
+            r.value = 'z'; log('afterSetZ', [...r].map(e => e.checked).join());
+            const n = document.createElement('input'); n.type = 'radio'; n.name = 'r'; n.value = 'new'; f.appendChild(n);
+            log('liveAdd', r.length);
+            f.querySelectorAll('[name=r]').forEach((e, i) => { if (i < 3) e.remove(); });
+            document.querySelector('input[value=z]').remove();
+            log('liveRemove', r.length); log('nowGetter', (f.r instanceof RadioNodeList) + '/' + f.r.tagName); log('nowId', f.r && f.r.id);
+            f.querySelector('#r').remove(); log('afterAll', r.length + '/' + Object.prototype.toString.call(f.r));
+            const t = f.t; log('tval', t.value); t.value = 't1'; log('tchk', t[0].value);
+            log('pImg', Object.prototype.toString.call(f.p) + '/' + (f.p && f.p.length));
+            const c = f.c; log('cval', c.value); c.value = 'x'; log('cx', c[0].checked); c[1].checked = true; log('cy', c.value);
+            log('forEach', typeof r.forEach); log('entries', typeof r.entries); log('iter', typeof r[Symbol.iterator]);
+            log('valDesc', Object.getOwnPropertyDescriptor(RadioNodeList.prototype, 'value') ? 'proto' : 'none');
+            try { new RadioNodeList(); log('ctorCall', 'ok'); } catch (e) { log('ctorCall', e.constructor.name); }
+            L.join('\n')"#,
+        )
+        .unwrap();
+    let want = [
+        r#"ctor="RadioNodeList""#,
+        r#"tag="[object RadioNodeList]""#,
+        "isRNL=true",
+        "isNL=true",
+        "protoChain=true",
+        "same=true",
+        "len=4",
+        r#"val0="""#,
+        r#"items="a,b,on,z""#,
+        "idx0=true",
+        "item9=null",
+        "idx9=undefined",
+        r#"keys="0,1,2,3""#,
+        r#"ownNames="0,1,2,3""#,
+        "has1=true",
+        "has9=false",
+        r#"val1="b""#,
+        r#"valOn="b""#,
+        r#"afterSetA="true,false,true,false""#,
+        r#"afterSetNo="true,false,true,false""#,
+        r#"afterSetOn="true,false,true,false""#,
+        r#"afterSetZ="false,false,true,true""#,
+        "liveAdd=5",
+        "liveRemove=1",
+        r#"nowGetter="false/INPUT""#,
+        r#"nowId="r""#,
+        r#"afterAll="0/[object Undefined]""#,
+        r#"tval="""#,
+        r#"tchk="t1""#,
+        r#"pImg="[object RadioNodeList]/2""#,
+        r#"cval="""#,
+        "cx=false",
+        r#"cy="y""#,
+        r#"forEach="function""#,
+        r#"entries="function""#,
+        r#"iter="function""#,
+        r#"valDesc="proto""#,
+        r#"ctorCall="TypeError""#,
+    ];
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
+}
+
+/// HTMLFormElement 的「过去名称映射」（HTML §4.10.3 named getter 第 4 步与「改变表单所有者」）：
+/// 只有一个候选时记下 名字 → 元素，之后找不到候选时返回它；元素的表单所有者一旦改变（含移出再插回
+/// 原表单）就删项。期望值全部取自 CfT 158 实测。
+#[test]
+fn form_past_names_map_follows_form_owner_changes() {
+    let mut sess = session(
+        "<html><body><form id=\"f\"><div id=\"d\"></div><input name=\"single\" value=\"s\">\
+         <input name=\"a\"><input name=\"b\"><input name=\"c\"><input name=\"e\" form=\"f\">\
+         <input name=\"g\"><input name=\"h\"><input name=\"k\" id=\"kk\"></form>\
+         <form id=\"f2\"></form></body></html>",
+    );
+    let got = sess
+        .eval_script(
+            r#"const L = [];
+            const log = (k, v) => L.push(k + '=' + String(v));
+            const f = document.getElementById('f');
+            const s = f.single; s.name = 'renamed';
+            log('pastOld', f.single === s); log('pastIn', 'single' in f); log('renamed', f.renamed === s);
+            s.name = 'again'; log('pastOld2', f.single === s);
+            document.body.appendChild(s); log('afterMove', f.single); log('afterMoveIn', 'single' in f);
+            f.appendChild(s); log('afterBack', f.single);
+            const u = document.createElement('input'); u.name = 'uu'; f.appendChild(u); u.name = 'vv'; log('neverAccessed', f.uu);
+            const a = f.a; a.name = 'a2'; f.appendChild(a); log('moveWithin', f.a === a);
+            const b = f.b; b.name = 'b2'; document.getElementById('d').appendChild(b); log('moveIntoDiv', f.b === b);
+            const c = f.c; c.name = 'c2'; c.setAttribute('form', 'f'); log('formAttrSame', f.c === c);
+            const e = f.e; e.name = 'e2'; e.removeAttribute('form'); log('formAttrRemovedStillInside', f.e === e);
+            const g = f.g; g.name = 'g2'; f.remove(); log('formDetached', f.g === g); document.body.prepend(f); log('formBack', f.g === g);
+            const h = f.h; h.name = 'h2'; h.setAttribute('form', 'f2'); log('toF2', f.h); h.removeAttribute('form'); log('backFromF2', f.h);
+            const k = f.k; k.name = 'k2'; log('byId', f.kk === k); log('pastK', f.k === k);
+            const n = document.createElement('input'); n.name = 'k'; f.appendChild(n); log('newCandidateWins', f.k === n);
+            n.remove(); log('pastAfterCandidateGone', f.k === k);
+            const x1 = document.createElement('input'); x1.name = 'x'; const x2 = document.createElement('input'); x2.name = 'x';
+            f.append(x1, x2);
+            const lst = f.x; x2.remove(); log('singleAfterList', f.x === x1); x1.name = 'y'; log('pastX', f.x === x1);
+            const w = document.createElement('input'); w.name = 'w'; f.appendChild(w); f.w; w.name = 'w2';
+            document.getElementById('d').innerHTML = '<i></i>'; log('innerHTMLElsewhere', f.w === w);
+            const im = document.createElement('input'); im.name = 'im'; f.appendChild(im); f.im; im.type = 'image'; log('typeImage', f.im === im);
+            log('ownNamesHasK', Object.getOwnPropertyNames(f).includes('k'));
+            L.join('\n')"#,
+        )
+        .unwrap();
+    let want = [
+        "pastOld=true",
+        "pastIn=true",
+        "renamed=true",
+        "pastOld2=true",
+        "afterMove=undefined",
+        "afterMoveIn=false",
+        "afterBack=undefined",
+        "neverAccessed=undefined",
+        "moveWithin=false",
+        "moveIntoDiv=false",
+        "formAttrSame=true",
+        "formAttrRemovedStillInside=true",
+        "formDetached=true",
+        "formBack=true",
+        "toF2=undefined",
+        "backFromF2=undefined",
+        "byId=true",
+        "pastK=true",
+        "newCandidateWins=true",
+        "pastAfterCandidateGone=false",
+        "singleAfterList=true",
+        "pastX=true",
+        "innerHTMLElsewhere=true",
+        "typeImage=true",
+        "ownNamesHasK=false",
+    ];
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
+}
+
+/// form.elements 是活的 HTMLFormControlsCollection（HTML §4.10.3、§2.7.3）：列出元素（不含 type=image
+/// 的 input，含 form 属性关联的外部控件）按树序，同一个对象；namedItem 多个候选时返回表单的
+/// RadioNodeList（与 f.r 同一个对象），没有候选时为 null（不查过去名称映射，不含 img）；命名属性
+/// 按先 id 后 name 列出。fieldset.elements 是 HTMLCollection。期望值全部取自 CfT 158 实测。
+#[test]
+fn form_elements_is_a_live_html_form_controls_collection() {
+    let mut sess = session(
+        r#"<html><body><form id="f"><input type="radio" name="r" value="a"><input type="radio" name="r" value="b"><input type="radio" id="r"><fieldset name="fs"><input type="text" name="t" id="t1" value="t1"><output name="o"></output></fieldset><input type="text" name="t" value="t2"><input type="image" name="im"><img name="p"><object name="ob"></object><select name="s"><option>x</option></select><textarea name="ta"></textarea><button name="bt">b</button><input type="text" id="dual" name="dn"><label name="lab">l</label></form><input type="radio" name="r" value="z" form="f"><form id="g"><input type="radio" name="r" value="g1" checked></form><input type="radio" name="r" value="nf1"><input type="radio" name="r" value="nf2" checked><input type="radio" name="R" value="nf3" checked></body></html>"#,
+    );
+    let got = sess
+        .eval_script(
+            r#"(() => { const L = [];
+const log = (k, v) => L.push(k + '=' + (typeof v === 'string' ? JSON.stringify(v) : String(v)));
+const f = document.getElementById('f'); const e = f.elements;
+log('tag', Object.prototype.toString.call(e)); log('ctor', e.constructor.name);
+log('isHC', e instanceof HTMLCollection); log('proto', Object.getPrototypeOf(HTMLFormControlsCollection.prototype) === HTMLCollection.prototype);
+log('same', f.elements === f.elements); log('len', e.length);
+log('list', Array.from(e, x => x.tagName.toLowerCase() + ':' + (x.name || x.id)).join());
+log('item0', e.item(0) === e[0]); log('item99', e.item(99)); log('idx99', e[99]); log('itemNeg', e.item(-1)); log('itemStr', e.item('1') === e[1]);
+log('nR', Object.prototype.toString.call(e.namedItem('r'))); log('nRsame', e.namedItem('r') === f.r); log('nRlen', e.namedItem('r').length);
+log('nRprop', e.r === f.r); log('nT', Object.prototype.toString.call(e.t)); log('nT1', e.namedItem('t1') === document.getElementById('t1'));
+log('nNone', e.namedItem('zz')); log('nNoneProp', e.zz); log('nEmpty', e.namedItem('')); log('nIm', e.namedItem('im')); log('nP', e.namedItem('p')); log('nLab', e.namedItem('lab'));
+log('nDual', e.namedItem('dual') === e.namedItem('dn')); log('nFs', e.fs && e.fs.tagName);
+log('keys', Object.keys(e).join()); log('own', Object.getOwnPropertyNames(e).join());
+log('inR', 'r' in e); log('in0', '0' in e); log('inZZ', 'zz' in e);
+log('desc0', JSON.stringify(Object.getOwnPropertyDescriptor(e, '0') && Object.getOwnPropertyDescriptor(e, '0').writable));
+log('descR', JSON.stringify(Object.getOwnPropertyDescriptor(e, 'dn') && [Object.getOwnPropertyDescriptor(e, 'dn').enumerable, Object.getOwnPropertyDescriptor(e, 'dn').writable]));
+try { e[0] = 1; log('set0', e[0].tagName); } catch (x) { log('set0', x.constructor.name); }
+e.foo = 1; log('expando', e.foo);
+e.item = 5; log('shadowItem', typeof e.item);
+const n = document.createElement('input'); n.name = 'nn'; f.appendChild(n); log('liveLen', e.length); log('liveNamed', e.nn === n);
+n.remove(); log('liveRm', e.length);
+log('fsEl', Object.prototype.toString.call(f.querySelector('fieldset').elements)); log('fsLen', f.querySelector('fieldset').elements.length);
+log('fsNamed', f.querySelector('fieldset').elements.namedItem('t').tagName);
+try { new HTMLFormControlsCollection(); } catch (x) { log('ctorCall', x.constructor.name); }
+log('iter', typeof e[Symbol.iterator]); log('forEach', typeof e.forEach);
+log('nItemNamed', e.namedItem.length + '/' + e.item.length);
+log('hcGlobal', typeof HTMLCollection);
+return L.join('\n'); })()"#,
+        )
+        .unwrap();
+    let want = [
+        r#"tag="[object HTMLFormControlsCollection]""#,
+        r#"ctor="HTMLFormControlsCollection""#,
+        r#"isHC=true"#,
+        r#"proto=true"#,
+        r#"same=true"#,
+        r#"len=13"#,
+        r#"list="input:r,input:r,input:r,fieldset:fs,input:t,output:o,input:t,object:ob,select:s,textarea:ta,button:bt,input:dn,input:r""#,
+        r#"item0=true"#,
+        r#"item99=null"#,
+        r#"idx99=undefined"#,
+        r#"itemNeg=null"#,
+        r#"itemStr=true"#,
+        r#"nR="[object RadioNodeList]""#,
+        r#"nRsame=true"#,
+        r#"nRlen=4"#,
+        r#"nRprop=true"#,
+        r#"nT="[object RadioNodeList]""#,
+        r#"nT1=true"#,
+        r#"nNone=null"#,
+        r#"nNoneProp=undefined"#,
+        r#"nEmpty=null"#,
+        r#"nIm=null"#,
+        r#"nP=null"#,
+        r#"nLab=null"#,
+        r#"nDual=true"#,
+        r#"nFs="FIELDSET""#,
+        r#"keys="0,1,2,3,4,5,6,7,8,9,10,11,12,r,fs,t1,t,o,ob,s,ta,bt,dual,dn""#,
+        r#"own="0,1,2,3,4,5,6,7,8,9,10,11,12,r,fs,t1,t,o,ob,s,ta,bt,dual,dn""#,
+        r#"inR=true"#,
+        r#"in0=true"#,
+        r#"inZZ=false"#,
+        r#"desc0="false""#,
+        r#"descR="[true,false]""#,
+        r#"set0="INPUT""#,
+        r#"expando=1"#,
+        r#"shadowItem="number""#,
+        r#"liveLen=14"#,
+        r#"liveNamed=true"#,
+        r#"liveRm=13"#,
+        r#"fsEl="[object HTMLCollection]""#,
+        r#"fsLen=2"#,
+        r#"fsNamed="INPUT""#,
+        r#"ctorCall="TypeError""#,
+        r#"iter="function""#,
+        r#"forEach="undefined""#,
+        r#"nItemNamed="1/undefined""#,
+        r#"hcGlobal="function""#,
+    ];
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
+}
+
+/// IDL `checked = true` 按单选按钮组规则（HTML §4.10.5.1.15 / §4.10.5.1.18）取消同组其它单选按钮：
+/// 同一棵树、type=radio、name 非空且相同（区分大小写）、表单所有者相同（form 属性关联的外部控件与
+/// 表单内的同组，没有表单所有者的另成一组）。click() 激活、取消后的恢复与 RadioNodeList.value 写入
+/// 走同一个入口。期望值全部取自 CfT 158 实测。
+#[test]
+fn setting_checked_unchecks_the_rest_of_the_radio_group() {
+    let mut sess = session(
+        r#"<html><body><form id="f"><input type="radio" name="r" value="a"><input type="radio" name="r" value="b"><input type="radio" id="r"><fieldset name="fs"><input type="text" name="t" id="t1" value="t1"><output name="o"></output></fieldset><input type="text" name="t" value="t2"><input type="image" name="im"><img name="p"><object name="ob"></object><select name="s"><option>x</option></select><textarea name="ta"></textarea><button name="bt">b</button><input type="text" id="dual" name="dn"><label name="lab">l</label></form><input type="radio" name="r" value="z" form="f"><form id="g"><input type="radio" name="r" value="g1" checked></form><input type="radio" name="r" value="nf1"><input type="radio" name="r" value="nf2" checked><input type="radio" name="R" value="nf3" checked></body></html>"#,
+    );
+    let got = sess
+        .eval_script(
+            r#"(() => { const L = [];
+const log = (k, v) => L.push(k + '=' + (typeof v === 'string' ? JSON.stringify(v) : String(v)));
+const q = s => document.querySelector(s); const st = () => Array.from(document.querySelectorAll('input[type=radio]'), x => (x.value) + ':' + (x.checked ? 1 : 0)).join();
+log('init', st());
+q('[value=a]').checked = true; log('setA', st());
+q('[value=z]').checked = true; log('setZ', st());
+q('[value=nf1]').checked = true; log('setNf1', st());
+q('[value=g1]').checked = false; log('unsetG1', st());
+q('[value=b]').checked = true; q('[value=b]').checked = true; log('setBtwice', st());
+q('#r').checked = true; log('noName', st());
+q('[value=nf3]').checked = true; q('[value=nf1]').checked = true; log('caseSensitive', st());
+const d = document.createElement('div'); d.innerHTML = '<input type=radio name=r value=d1 checked><input type=radio name=r value=d2>';
+d.lastChild.checked = true; log('detached', Array.from(d.children, x => x.checked ? 1 : 0).join() + '/' + st());
+q('[value=a]').click(); log('clickA', st());
+q('[value=z]').addEventListener('click', e => e.preventDefault(), { once: true });
+q('[value=z]').click(); log('clickZcanceled', st());
+q('[value=z]').click(); log('clickZ', st());
+const cb = document.createElement('input'); cb.type = 'checkbox'; cb.name = 'r'; document.body.appendChild(cb); cb.checked = true; log('checkbox', cb.checked + '/' + st());
+const f = document.getElementById('f'); f.elements.namedItem('r').value = 'b'; log('rnlValue', st());
+return L.join('\n'); })()"#,
+        )
+        .unwrap();
+    let want = [
+        r#"init="a:0,b:0,on:0,z:0,g1:1,nf1:0,nf2:1,nf3:1""#,
+        r#"setA="a:1,b:0,on:0,z:0,g1:1,nf1:0,nf2:1,nf3:1""#,
+        r#"setZ="a:0,b:0,on:0,z:1,g1:1,nf1:0,nf2:1,nf3:1""#,
+        r#"setNf1="a:0,b:0,on:0,z:1,g1:1,nf1:1,nf2:0,nf3:1""#,
+        r#"unsetG1="a:0,b:0,on:0,z:1,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"setBtwice="a:0,b:1,on:0,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"noName="a:0,b:1,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"caseSensitive="a:0,b:1,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"detached="0,1/a:0,b:1,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"clickA="a:1,b:0,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"clickZcanceled="a:1,b:0,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"clickZ="a:0,b:0,on:1,z:1,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"checkbox="true/a:0,b:0,on:1,z:1,g1:0,nf1:1,nf2:0,nf3:1""#,
+        r#"rnlValue="a:0,b:1,on:1,z:0,g1:0,nf1:1,nf2:0,nf3:1""#,
+    ];
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
+}
+
+// ---------- 表单控件：激活行为把状态写回属性，供排版引擎绘制 ----------
+
+#[test]
+fn form_activation_writes_checked_selected_and_value_state() {
+    let html = r#"<!DOCTYPE html><html><body>
+<label id="l1"><input type="checkbox" id="c"> dark</label>
+<input type="radio" name="g" id="r1" checked><input type="radio" name="g" id="r2">
+<input type="checkbox" id="d" disabled>
+<input type="checkbox" id="p">
+<select id="s"><option value="a">A</option><option value="b">B</option></select>
+<textarea id="t">old</textarea>
+<script>
+var log = [];
+document.getElementById('c').addEventListener('input', function () { log.push('input'); });
+document.getElementById('c').addEventListener('change', function () { log.push('change'); });
+document.getElementById('d').addEventListener('click', function () { log.push('disabled-click'); });
+document.getElementById('p').addEventListener('click', function (e) { e.preventDefault(); });
+</script></body></html>"#;
+    let mut sess = session(html);
+    sess.run_document_scripts().unwrap();
+    // 点击 label 转交给其中的复选框。
+    assert!(sess.click("#l1").unwrap());
+    assert!(sess.click("#r2").unwrap());
+    assert!(sess.click("#d").unwrap());
+    assert!(sess.click("#p").unwrap());
+    sess.eval_script(
+        "document.getElementById('s').value = 'b'; document.getElementById('t').value = 'new';",
+    )
+    .unwrap();
+    assert_eq!(sess.eval_script("log.join(',')").unwrap(), "input,change");
+    assert_eq!(
+        sess.eval_script(
+            "document.getElementById('s').selectedIndex + ':' + document.getElementById('t').value"
+        )
+        .unwrap(),
+        "1:new"
+    );
+    sess.with_dom(|dom| {
+        let has = |sel: &str, attr: &str| {
+            let id = dom.query_selector(dom.document, sel).unwrap().unwrap();
+            dom.has_attr(id, attr)
+        };
+        assert!(has("#c", "checked"));
+        assert!(!has("#r1", "checked"));
+        assert!(has("#r2", "checked"));
+        assert!(!has("#d", "checked"));
+        assert!(!has("#p", "checked"));
+        assert!(has("option[value=b]", "selected"));
+        assert!(!has("option[value=a]", "selected"));
+        let t = dom.query_selector(dom.document, "#t").unwrap().unwrap();
+        assert_eq!(dom.text_content(t), "new");
+    })
+    .unwrap();
+}
+
+/// 排队待投递的 `postMessage` 消息受页面级字节配额约束：超限抛 `DataCloneError`（Chrome 序列化器
+/// 分配失败时的同一异常），投递后额度归还，可以再发。
+#[test]
+fn pending_post_messages_are_byte_capped_and_released_on_delivery() {
+    let config = ScriptConfig {
+        max_message_bytes: 4096,
+        ..ScriptConfig::default()
+    };
+    let mut s = ScriptSession::new("<!DOCTYPE html><html><body></body></html>", config).unwrap();
+    let first = s
+        .eval_script(
+            "window.got = 0; window.addEventListener('message', function (e) { got += e.data.length; });\
+             var big = 'x'.repeat(1500); var r = [];\
+             for (var i = 0; i < 4; i++) {\
+               try { postMessage(big, '*'); r.push('ok'); } catch (e) { r.push(e.name + ':' + (e instanceof DOMException)); }\
+             }\
+             r.join()",
+        )
+        .unwrap();
+    assert_eq!(first, "ok,ok,DataCloneError:true,DataCloneError:true");
+    s.settle_timers().unwrap();
+    assert_eq!(s.eval_script("String(got)").unwrap(), "3000");
+    // 投递后额度归还。
+    let again = s
+        .eval_script(
+            "try { postMessage(big, '*'); postMessage(big, '*'); 'ok' } catch (e) { e.name }",
+        )
+        .unwrap();
+    assert_eq!(again, "ok");
+}
+
+/// 子框架不各拿一整份 DOM 配额：节点 / 字节 / 属性上限按整个页面（全部框架的文档合计）计；
+/// 子框架的垫片安装消耗从页面执行步预算扣除。
+#[test]
+fn subframes_share_the_page_dom_quota_and_step_budget() {
+    let config = ScriptConfig {
+        max_dom_nodes: 60,
+        ..ScriptConfig::default()
+    };
+    let mut page = ScriptSession::new(
+        "<!DOCTYPE html><html><body><iframe></iframe><iframe></iframe></body></html>",
+        config.clone(),
+    )
+    .unwrap();
+    page.run_document_scripts().unwrap();
+    let owner = page.frame_elements().unwrap()[0].handle;
+    let before = page.steps_used().unwrap();
+    // 子框架文档 40 个节点：单独看放得下，加上主文档也放得下。
+    let small: String = (0..36).map(|_| "<i></i>").collect();
+    let mut child = page
+        .open_frame(
+            owner,
+            &format!("<html><body>{small}</body></html>"),
+            config.clone(),
+            OriginPolicy::Inherit,
+        )
+        .unwrap();
+    assert!(
+        page.steps_used().unwrap() - before > 10_000,
+        "子框架垫片的安装消耗计入页面预算"
+    );
+    // 页面合计已近上限：任一框架再建节点都超限。
+    let err = child
+        .eval_script("try { for (var i = 0; i < 30; i++) document.body.appendChild(document.createElement('b')); 'ok' } catch (e) { e.name }")
+        .unwrap();
+    assert_eq!(err, "QuotaExceededError");
+    let err = page
+        .eval_script("try { for (var i = 0; i < 30; i++) document.body.appendChild(document.createElement('b')); 'ok' } catch (e) { e.name }")
+        .unwrap();
+    assert_eq!(err, "QuotaExceededError");
+    // 第二个子框架的文档放不进剩余额度。
+    let owner2 = page.frame_elements().unwrap()[1].handle;
+    let r = page.open_frame(
+        owner2,
+        &format!("<html><body>{small}</body></html>"),
+        config,
+        OriginPolicy::Inherit,
+    );
+    assert!(r.is_err(), "超出页面配额的子框架文档应被拒绝");
 }

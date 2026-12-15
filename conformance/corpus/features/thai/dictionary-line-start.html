@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="thai/dictionary-line-break">
+<title>Thai dictionary segmentation restarts at every line start</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-thai); }
+.zero { width: 0; }
+.narrow { width: 6em; }
+.ba { word-break: break-all; }
+</style>
+</head>
+<body>
+<p class="zero">วันนี้อากาศดีมากเราจึงไปเดินเล่นที่สวนสาธารณะ ฟังออกอ</p>
+<p class="narrow">เด็กๆชอบกินขนมหวานฯลฯ แม่ซื้อผลไม้มาฝากทุกวัน</p>
+<p class="zero">-ภาษาไทย –ภาษาไทย (‐ภาษาไทย)</p>
+<p class="zero ba">ภาษาไทย.ภาษาไทย:ภาษาไทย%ภาษาไทย</p>
+</body>
+</html>

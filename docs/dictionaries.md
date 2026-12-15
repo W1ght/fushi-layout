@@ -25,7 +25,7 @@
 | `display: block / inline-block / none / inline` | 269 | | `table` 系 / `grid` / `contents` | 10 |
 | `background-image` | 72 | | `writing-mode` / `ruby-position` | 3 |
 
-结论：完整的级联、选择器与自定义属性是基本盘，自研 CSS 子集撑不住——样式层应当直接采用成熟的 CSS 引擎（候选 Stylo），布局层要覆盖 block / inline / flex / table / grid / 定位 / 浮动。
+结论：完整的级联、选择器与自定义属性是基本盘，样式层必须完整覆盖它们——当前由 fl_engine 自研的样式层实现：作者样式、UA 样式和矩阵基准层共同决定计算值（见[架构](architecture.md)「数据流」），未引入外部 CSS 引擎；布局层要覆盖 block / inline / flex / table / grid / 定位 / 浮动。
 
 **本机库没有原生 MDX 的日文辞书**，MDX 的真实覆盖需要贡献者用自己的 MDX 词典补充 `[[targets]]` 并回报本地对照结果。
 

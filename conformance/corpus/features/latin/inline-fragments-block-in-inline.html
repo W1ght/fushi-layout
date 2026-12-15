@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/line-break">
+<title>行内盒里包着块：块所在的匿名块行也是该行内盒的一个片段</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.wrap { width: 16em; margin: 0 0 8px; }
+.tint { background: #f3ead7; }
+div.inner { margin: 4px 0; }
+div.narrow { width: 6em; }
+</style>
+</head>
+<body>
+<div class="wrap"><span class="tint">Before the note <div class="inner">a quiet block of text</div> after the note.</span></div>
+<div class="wrap"><span>plain wrapper <div class="inner">first block</div><div class="inner">second block</div> tail words</span></div>
+<div class="wrap"><span class="tint">lead words that wrap onto another line here <div class="inner narrow">narrow box</div> end</span></div>
+<div class="wrap"><em>outer <span class="tint">inner start <div class="inner">deep block</div> inner end</span> outer end</em></div>
+</body>
+</html>

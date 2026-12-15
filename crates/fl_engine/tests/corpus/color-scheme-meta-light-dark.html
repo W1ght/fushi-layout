@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en" data-fl-theme="fixed">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>meta color-scheme: light dark：参考端首选浅色，使用配色仍为浅色；画布白色、light-dark() 取第一个值。body 内另一个 dark 的 meta 排在后面，不生效</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 10px; font-family: var(--fl-font-latin); font-size: 15px; }
+.tile { padding: 6px; background: light-dark(#e9f3ff, #102030); color: light-dark(#203040, #d0e0f0); }
+</style>
+</head>
+<body>
+<meta name="color-scheme" content="dark">
+<div class="tile">Morning light through the paper screen.</div>
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>表单控件的 UA 默认尺寸、内边距与基线（HTML §15.5 Form controls；Chromium html.css 与 LayoutTheme）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+  font-size: 16px;
+}
+/* 控件的 UA 字族（Arial / monospace）不在锁定字体里，这里统一指定；字号、行高、边框、
+ * 内边距与固有尺寸都取 UA 默认值。 */
+input, select, textarea, button, progress, meter {
+  font-family: var(--fl-font-latin);
+}
+.row {
+  margin: 0 0 6px;
+  border-bottom: 1px solid #ccc;
+}
+</style>
+</head>
+<body>
+<p class="row">Name <input value="Lantern"> after</p>
+<p class="row">Hint <input placeholder="type a headword"> secret <input type="password" value="abc"></p>
+<p class="row">Short <input size="5" value="12345"> wide <input type="search" size="30"></p>
+<p class="row">Theme <select><option>Light</option><option selected>Sepia paper</option><option>Dark</option></select> next</p>
+<p class="row">Empty <select></select> and <select><option label="Labelled">ignored text</option></select></p>
+<p class="row">Note <textarea>first line
+second line</textarea> tail</p>
+<p class="row">Grid <textarea rows="3" cols="10"></textarea></p>
+<p class="row">Go <input type="button" value="Search"> <input type="submit"> <input type="reset"> <button>Close</button></p>
+<p class="row"><input type="checkbox"> show phonetics <input type="radio" name="voice"> UK <input type="radio" name="voice"> US</p>
+<p class="row">Speed <input type="range"> slow <input type="range" min="0" max="10" value="2"></p>
+<p class="row">Loading <progress value="30" max="100"></progress> unknown <progress></progress></p>
+<p class="row">Level <meter value="0.6"></meter> low <meter min="0" max="100" low="30" high="70" optimum="80" value="20"></meter></p>
+<p class="row">Hidden <input type="hidden" value="x">here</p>
+</body>
+</html>

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- 上游来源：web-platform-tests/wpt (css/css-fonts/font-face-unicode-range-2-ref.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 设置锁定字体 var(--fl-font-latin)；@font-face base 的 src 由 support/fonts/LigatureSymbolsWithSpaces.woff 换成锁定 NotoSerif.ttf，swoosh 由 support/fonts/Rochester.otf 换成锁定 NotoSansJP.ttf（两者 & 字形不同，unicode-range 语义不变），参考页收归至 reference/。 -->
+<!-- 上游来源：web-platform-tests/wpt (css/css-fonts/font-face-unicode-range-2-ref.html) @ ad629d27cb65939098a0f994681e44c0c07f28d2；改编：为 html/body 设置锁定字体 var(--fl-font-latin)；@font-face base 的 src 由 support/fonts/LigatureSymbolsWithSpaces.woff 换成锁定 NotoSerif.ttf，swoosh 由 support/fonts/Rochester.otf 换成锁定 NotoSansJP.ttf（两者 & 字形不同，unicode-range 语义不变）；两页的 div 固定 line-height: normal（上游在默认行高下运行；矩阵注入数值行高时，参考页 span 的首选字体是 swoosh、测试页 span 的首选字体是 base，半行距不同会把行盒撑成不同高度）；测试页把 & 包进不设任何样式的 span，与参考页同为「独立行内盒」结构（字体仍完全由 unicode-range 选择：span 继承 swoosh, base，T/h/i/s/a 不在范围内必须落到 base；不包时 Chrome 把行内盒宽度取整到 LayoutUnit 而同一文本串内不取整，& 之后的字形有亚像素错位），参考页收归至 reference/。 -->
 <meta charset="utf-8">
 <link rel="stylesheet" href="../../../../fonts/fonts.css">
 <style>
@@ -23,6 +23,7 @@ html, body { font-family: var(--fl-font-latin); }
   }
   div {
 	  font-size: 5em;
+	  line-height: normal;
   }
 </style>
 <body>

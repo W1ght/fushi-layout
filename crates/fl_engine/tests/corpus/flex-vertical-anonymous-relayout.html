@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>弹性容器中的匿名文本项目随最终尺寸重排（拉伸后的交叉尺寸与伸缩后的主尺寸，竖排与横排 column）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; }
+.v { writing-mode: vertical-rl; display: flex; border: 1px solid; margin-bottom: 8px; height: 180px; }
+.v > div { border: 1px solid; }
+.col { flex-direction: column; }
+.wrap { flex-wrap: wrap; }
+.wr { flex-wrap: wrap-reverse; width: 120px; }
+.center { text-align: center; }
+.end { text-align: end; }
+.h { display: flex; flex-flow: column wrap; width: 260px; border: 1px solid; margin-bottom: 8px; text-align: center; font-family: var(--fl-font-latin); }
+.h > div { border: 1px solid; }
+</style>
+</head>
+<body>
+<div class="v col wrap center">匿名の文字<div>要素の長い文章です</div></div>
+<div class="v col wrap end">終端揃え<div>要素の文章が続きます</div>後ろの文字</div>
+<div class="v wr">逆向きの匿名項目<div>要素</div></div>
+<div class="v col center">単一行の匿名<div>要素</div></div>
+<div class="h">loose words<div>an element with longer text</div></div>
+</body>
+</html>

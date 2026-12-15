@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/text-align-justify">
+<title>Japanese text-justify and CJK inter-character justification</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+p { margin: 0 0 8px; }
+.j { text-align: justify; width: 12.5em; }
+.ic { text-justify: inter-character; }
+.iw { text-justify: inter-word; }
+.none { text-justify: none; }
+.dist { text-justify: distribute; }
+.last { text-align-last: justify; }
+.as { text-autospace: normal; }
+.v { writing-mode: vertical-rl; height: 12.5em; text-align: justify; margin-bottom: 8px; }
+.tcy { text-combine-upright: all; }
+</style>
+</head>
+<body>
+<p class="j ">均等割りの確認用に、全角文字だけで十分な長さの段落を用意して行末を揃える。二行目以降も同じ規則で配分する。</p>
+<p class="j ">日本語の中に English words が入ると空白と漢字の両方に配分される、Mixed text の例。</p>
+<p class="j ic">均等割りの確認用に、全角文字だけで十分な長さの段落を用意して行末を揃える。二行目以降も同じ規則で配分する。</p>
+<p class="j ic">日本語の中に English words が入ると空白と漢字の両方に配分される、Mixed text の例。</p>
+<p class="j iw">均等割りの確認用に、全角文字だけで十分な長さの段落を用意して行末を揃える。二行目以降も同じ規則で配分する。</p>
+<p class="j iw">日本語の中に English words が入ると空白と漢字の両方に配分される、Mixed text の例。</p>
+<p class="j none">均等割りの確認用に、全角文字だけで十分な長さの段落を用意して行末を揃える。二行目以降も同じ規則で配分する。</p>
+<p class="j none">日本語の中に English words が入ると空白と漢字の両方に配分される、Mixed text の例。</p>
+<p class="j dist">均等割りの確認用に、全角文字だけで十分な長さの段落を用意して行末を揃える。二行目以降も同じ規則で配分する。</p>
+<p class="j dist">日本語の中に English words が入ると空白と漢字の両方に配分される、Mixed text の例。</p>
+<p class="j">仮名と漢字と句読点、それに「括弧」が混ざる行でも字間を均等に広げて端を揃える。</p>
+<p class="j last">仮名と漢字と句読点、それに「括弧」が混ざる行でも字間を均等に広げて端を揃える。</p>
+<p class="j as">日本語の中に English words が入ると空白と漢字の両方に配分される、Mixed text の例。</p>
+<p class="j ic"><span class="iw">均等割りの確認用に、全角</span>文字だけで十分な長さの段落を用意して行末を揃える。二行目以降も同じ規則で配分する。</p>
+<div class="v"><p>縦書きの両端揃えでは、字間に余白を配分して列の下端を揃える。次の列も同様。</p></div>
+<div class="v ic"><p>日本語の中に English words が入ると空白と漢字の両方に配分される、Mixed text の例。</p></div>
+<div class="v"><p>令和<span class="tcy">12</span>年の記録、第<span class="tcy">34</span>回の会合を縦組みで揃える。</p></div>
+</body>
+</html>

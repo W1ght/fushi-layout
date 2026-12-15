@@ -1,0 +1,27 @@
+[package]
+name = "fl_blur"
+description = "fushi-layout 的模糊核：按 Chromium 锁定的 Skia 移植 SkBlurEngine（图像模糊）、SkMaskBlurFilter 与 SkBlurMask::BlurRect（蒙版模糊），整数卷积、无 unsafe；不开 correctly-rounded feature 时 no_std。"
+version.workspace = true
+edition.workspace = true
+# 模糊核移植自 Skia（BSD-3-Clause，版权声明见 LICENSE-SKIA）；glibc_mathf 的 powf / sinf / cosf /
+# expf / log2f 移植自 Arm optimized-routines（不取 glibc 源码）（MIT OR Apache-2.0 WITH LLVM-exception，按 MIT 使用，
+# 全文见 LICENSE-ARM-OPTIMIZED-ROUTINES）。本仓的修改以 MPL-2.0 发布。
+license = "MPL-2.0 AND BSD-3-Clause AND MIT"
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# 参数推导里的 floor / ceil / round / sqrt / exp 用纯 Rust 的 libm（no_std 可用，全平台同一份实现）。
+libm = "0.2.16"
+# glibc 2.43 用 CORE-MATH 正确舍入实现的单精度函数（atan2f / acosf / cbrtf），与之逐位相同；
+# 仓库根 [patch.crates-io] 指向内置副本。pxfm 需要 std，所以放在可选 feature 后面，
+# 模糊核本身仍是 no_std（CI 在 thumbv7em-none-eabihf 上单独编一次）。
+pxfm = { version = "0.1.30", optional = true }
+
+[features]
+# glibc_mathf 的 atan2f / acosf / cbrtf（经 pxfm），需要 std。
+correctly-rounded = ["dep:pxfm"]
+
+[lints]
+workspace = true

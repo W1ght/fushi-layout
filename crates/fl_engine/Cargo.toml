@@ -1,9 +1,13 @@
 [package]
 name = "fl_engine"
-description = "fushi-layout 排版核心：HTML5 解析、CSS 级联、ICU4X 切分、HarfBuzz 系整形、块/行内布局、显示列表与 fl-tree/1 转储。"
+description = "fushi-layout 排版核心：HTML5 解析、CSS 级联、ICU4X 切分、HarfBuzz 系整形、块/行内布局、显示列表与 fl-tree/2 转储。"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# 部分绘制、颜色与几何代码移植自 Chromium / Blink（BSD-3-Clause，见 LICENSE-CHROMIUM；个别 Blink 文件的
+# Apple / Adobe BSD-2-Clause 与 Google BSD-3-Clause 文件头见 LICENSE-BLINK-FILE-HEADERS）与 Skia
+# （BSD-3-Clause，见 LICENSE-SKIA）；JPEG 解码移植自 libjpeg-turbo（IJG 许可，见 LICENSE-IJG），WebP 解码移植自
+# libwebp（BSD-3-Clause，见 LICENSE-LIBWEBP）。本仓的代码与修改以 MPL-2.0 发布。登记见仓库根 THIRD_PARTY_NOTICES 第 4 节。
+license = "MPL-2.0 AND BSD-3-Clause AND BSD-2-Clause AND IJG"
 repository.workspace = true
 rust-version.workspace = true
 publish = false
@@ -13,7 +17,10 @@ name = "fl-engine"
 path = "src/main.rs"
 
 [features]
-windows-skia = ["dep:skia-safe"]
+windows-skia = ["dep:skia-safe", "fl_aaa/windows-skia"]
+# 把 LGPL-2.1 的俄语断字词典（data/hyphenation-ru）编进二进制。默认关闭：开启后分发者需履行
+# LGPL-2.1 对该数据文件的义务；不开启时可在运行时用 --hyphen-data 提供同一文件。
+hyphenation-lgpl = []
 
 # 独立可选的 Windows 对照后端。禁止找不到预编译库时隐式编译整个 Skia。
 [target.'cfg(windows)'.dependencies]
@@ -23,17 +30,20 @@ skia-safe = { version = "=0.158.0", features = ["no-compile"], optional = true }
 base64 = "0.22"
 sha2 = "0.10"
 fl_script = { path = "../fl_script" }
+fl_selectors = { path = "../fl_selectors" }
 tiny-skia = "0.11"
 resvg = { version = "0.45", default-features = false }
 brotli-decompressor.workspace = true
 fl_tree = { path = "../fl_tree" }
+# 模糊核（SkBlurEngine / SkMaskBlurFilter 移植），vendored resvg 的 feGaussianBlur 也经补丁用它。
+fl_blur = { path = "../fl_blur", features = ["correctly-rounded"] }
+# 路径光栅化（Skia AAA 扫描器、裁剪栈、描边与虚线移植）；vendored tiny-skia 的抗锯齿填充也经补丁用它。
+fl_aaa = { path = "../fl_aaa" }
 # 超越函数用纯 Rust 实现，不走平台 libm（glibc / MSVC CRT / Apple libm 末位可能不同），保证跨平台逐字节一致。
 libm = "0.2.16"
 html5ever.workspace = true
 icu_properties.workspace = true
 icu_segmenter.workspace = true
-icu_collections = "1.5"
-icu_provider = "1.5"
 miniz_oxide.workspace = true
 rustybuzz.workspace = true
 serde.workspace = true
@@ -41,6 +51,7 @@ serde_json.workspace = true
 unicode-bidi.workspace = true
 unicode-ccc.workspace = true
 unicode-segmentation.workspace = true
+skrifa = { version = "=0.48.0", default-features = false, features = ["libm"] }
 
 [dev-dependencies]
 fl_conformance = { path = "../fl_conformance" }

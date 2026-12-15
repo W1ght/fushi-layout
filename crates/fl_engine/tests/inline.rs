@@ -28,6 +28,10 @@ fn render(css: &str, body: &str) -> LayoutOutput {
                     line_height: "normal".into(),
                     matrix_injection: MatrixInjection::Layer,
                     hyphen_data_dir: None,
+                    resource_root: Some(std::path::PathBuf::from(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../.."
+                    ))),
                 },
             )
             .unwrap()
@@ -407,4 +411,83 @@ fn variation_mark_anchor_precision_is_retained_without_changing_advance() {
         assert!((local_units - local_units.round()).abs() > 0.2);
         assert_eq!(glyphs[1].x_advance, 0.);
     }
+}
+
+/// 各字形的绘制横坐标（制表符不绘制字形，只剩 `X`）。
+fn glyph_xs(frame: LayoutOutput) -> Vec<f64> {
+    let mut xs = Vec::new();
+    for item in frame.display_list.items {
+        if let DisplayItem::GlyphRun { glyphs, .. } = item {
+            xs.extend(glyphs.into_iter().map(|g| g.x));
+        }
+    }
+    xs
+}
+
+#[test]
+fn many_tabs_in_a_line_advance_left_to_right_in_linear_time() {
+    // Ahem 16px：空格宽 16，`tab-size: 8` 的制表位间距 128。旧实现为每个制表符重测其前
+    // 整行（而前缀里的制表符又各自重测），40 个制表符时指数级展开、无法完成。
+    let body = format!("<pre>{}</pre>", "X\t".repeat(40));
+    let xs = glyph_xs(render("pre{margin:0; font:16px/1 test}", &body));
+    assert_eq!(xs.len(), 40);
+    for (k, x) in xs.iter().enumerate() {
+        assert_eq!(*x, 128.0 * k as f64, "第 {k} 个 X");
+    }
+}
+
+#[test]
+fn tab_stops_count_from_text_indent_and_float_offset() {
+    let css = "pre{margin:0; font:16px/1 test}";
+    // Blink `position_` 从 text-indent 起算：40 + 16 = 56，下一制表位 128。
+    let xs = glyph_xs(render(
+        &format!("{css} pre{{text-indent:40px}}"),
+        "<pre>X\tX</pre>",
+    ));
+    assert_eq!(xs, [40.0, 128.0]);
+    // 负缩进：行首位置 -20 + 16 = -4，`fmodf` 为负时加一个间距得 124，距下一制表位 4，
+    // 不足半个空格再跳一格（Blink `Font::TabWidth`）。
+    let xs = glyph_xs(render(
+        &format!("{css} pre{{text-indent:-20px}}"),
+        "<pre>X\tX</pre>",
+    ));
+    assert_eq!(xs, [-20.0, 128.0]);
+    // 浮动让出的 50px 计入制表位（`ComputeFloatOffset`）：50 + 16 = 66，下一制表位 128。
+    let xs = glyph_xs(render(
+        css,
+        "<div style=\"float:left;width:50px;height:20px\"></div><pre>X\tX</pre>",
+    ));
+    assert_eq!(xs, [50.0, 128.0]);
+}
+
+#[test]
+fn plaintext_paragraph_direction_holds_across_wrapped_lines() {
+    // unicode-bidi: plaintext 每段按首个强字符定方向，段内折出的各行沿用同一方向
+    // （按段缓存后仍须如此）。宽 40px 时每行只放得下一个 16px 的 X：
+    // 第一段以 RLM 开头 → RTL，4 行都靠右（x = 24）；第二段 LTR 靠左；第三段又是 RTL。
+    let body = "<div style=\"width:40px;unicode-bidi:plaintext\">\u{200F}X X X X<br>X X<br>\u{200F}X</div>";
+    let xs = glyph_xs(render("", body));
+    // RLM 是零宽字形，在 RTL 行里落在视觉右端（x = 40）。
+    assert_eq!(xs, [24., 40., 24., 24., 24., 0., 0., 24., 40.]);
+}
+
+#[test]
+fn ruby_overhang_into_a_following_tab_terminates() {
+    // ruby-overhang: spaces 的末端探出要量紧随其后的制表符；制表符的位置又要量此前的
+    // ruby。量制表符位置只看它之前的项，二者不能互相回调（曾无穷递归、栈溢出）。
+    let css = "pre{margin:0; font:16px/1 test} ruby{ruby-overhang:spaces}";
+    let xs = glyph_xs(render(css, "<pre>X<ruby>X<rt>XXXXXX</rt></ruby>\tX</pre>"));
+    // 期望值取自本机 Chrome 对同一页面的提取（制表符后的 X 在 112）。
+    assert_eq!(xs.last().copied(), Some(112.0), "{xs:?}");
+}
+
+#[test]
+fn tab_position_excludes_ruby_end_overhang_into_the_tab() {
+    // Blink 量到制表符时，前面 ruby 探入它的末端探出尚未提交：制表位按 ruby 列的全宽
+    // 起算，探出只在视觉上让制表符左移。期望值取自本机 Chrome 对同一页面的提取。
+    let css = "pre{margin:0; font:16px/1 test} ruby{ruby-overhang:spaces}";
+    let body =
+        "<pre><span style=\"font-size:12px\">XXXXXXX</span><ruby>X<rt>XXXXX</rt></ruby>\tX</pre>";
+    let xs = glyph_xs(render(css, body));
+    assert_eq!(xs.last().copied(), Some(244.0), "{xs:?}");
 }

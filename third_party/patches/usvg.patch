@@ -219,6 +219,24 @@ index b608319802b7f787def5c382abe7e7534422399f..32c35ea90e7e5ac4838a7d1f3cd79abe
  mod parser;
  #[cfg(feature = "text")]
  mod text;
+diff --git a/src/parser/converter.rs b/src/parser/converter.rs
+index abd41c89605cedc6928a9bc5ddea25ac5038a928..0f53f3df2908270eb51392a55214edf150d8c7f6 100644
+--- a/src/parser/converter.rs
++++ b/src/parser/converter.rs
+@@ -926,10 +926,12 @@ fn convert_path(
+         path_transform,
+     );
+ 
+-    let path = match path {
++    let mut path = match path {
+         Some(v) => v,
+         None => return,
+     };
++    // fushi-layout P2：记下圆 / 椭圆的几何，绘制端按 Skia `addOval` 在设备坐标里重建填充轮廓。
++    path.oval = super::shapes::oval(node, state);
+ 
+     match (raw_paint_order.order, marker) {
+         ([PaintOrderKind::Markers, _, _], Some(markers_node)) => {
 diff --git a/src/parser/marker.rs b/src/parser/marker.rs
 index d577ae0907f2b9d09efff1d331cbb56d05f6ab4a..65ccc8d98acc3ecfe3e170bcae7f6e396bac0a6f 100644
 --- a/src/parser/marker.rs
@@ -240,6 +258,32 @@ index d577ae0907f2b9d09efff1d331cbb56d05f6ab4a..65ccc8d98acc3ecfe3e170bcae7f6e39
          if rad.is_nan() {
              0.0
          } else {
+diff --git a/src/parser/shapes.rs b/src/parser/shapes.rs
+index 6cfbfb3051070e08827ceb17d9688f220095b20d..09fa345a27431e6aef9de4946ac970039f79dfe1 100644
+--- a/src/parser/shapes.rs
++++ b/src/parser/shapes.rs
+@@ -259,6 +259,21 @@ fn convert_ellipse(node: SvgNode, state: &converter::State) -> Option<Arc<Path>>
+     ellipse_to_path(cx, cy, rx, ry)
+ }
+ 
++/// fushi-layout P2：`<circle>` / `<ellipse>` 的 `(cx, cy, rx, ry)`；其他元素或尺寸无效时为 `None`。
++pub(crate) fn oval(node: SvgNode, state: &converter::State) -> Option<[f32; 4]> {
++    let cx = node.convert_user_length(AId::Cx, state, Length::zero());
++    let cy = node.convert_user_length(AId::Cy, state, Length::zero());
++    let (rx, ry) = match node.tag_name()? {
++        EId::Circle => {
++            let r = node.convert_user_length(AId::R, state, Length::zero());
++            (r, r)
++        }
++        EId::Ellipse => resolve_rx_ry(node, state),
++        _ => return None,
++    };
++    (rx.is_valid_length() && ry.is_valid_length()).then_some([cx, cy, rx, ry])
++}
++
+ fn ellipse_to_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Arc<Path>> {
+     let mut builder = tiny_skia_path::PathBuilder::new();
+     builder.move_to(cx + rx, cy);
 diff --git a/src/parser/units.rs b/src/parser/units.rs
 index ce2c7dd247382d20e6e78e68e1acf12ecbefede9..2b6ebb6e66735c178cffe13c3894e702a4dc6e3c 100644
 --- a/src/parser/units.rs
@@ -268,3 +312,37 @@ index ce2c7dd247382d20e6e78e68e1acf12ecbefede9..2b6ebb6e66735c178cffe13c3894e702
 -    parent_font_size * 1.2f32.powi(factor)
 +    parent_font_size * 1.2f32.det_powi(factor)
  }
+diff --git a/src/tree/mod.rs b/src/tree/mod.rs
+index f9203dda58a4cd801b0eb6c70579ad2bf830ab84..900807f43176369e73eee486ce02e2df3efc827e 100644
+--- a/src/tree/mod.rs
++++ b/src/tree/mod.rs
+@@ -1252,6 +1252,8 @@ pub struct Path {
+     pub(crate) abs_bounding_box: Rect,
+     pub(crate) stroke_bounding_box: Rect,
+     pub(crate) abs_stroke_bounding_box: Rect,
++    /// fushi-layout P2：`<circle>` / `<ellipse>` 的 `(cx, cy, rx, ry)`（用户坐标）。
++    pub(crate) oval: Option<[f32; 4]>,
+ }
+ 
+ impl Path {
+@@ -1310,6 +1312,7 @@ impl Path {
+             abs_bounding_box,
+             stroke_bounding_box,
+             abs_stroke_bounding_box,
++            oval: None,
+         })
+     }
+ 
+@@ -1362,6 +1365,12 @@ impl Path {
+         self.data.as_ref()
+     }
+ 
++    /// fushi-layout P2：路径来自 `<circle>` / `<ellipse>` 时为 `(cx, cy, rx, ry)`（用户坐标），
++    /// 绘制端据此按 Skia `SkPath::addOval` 在设备坐标里重建填充轮廓。
++    pub fn oval(&self) -> Option<[f32; 4]> {
++        self.oval
++    }
++
+     /// Element's absolute transform.
+     ///
+     /// Contains all ancestors transforms including elements's transform.

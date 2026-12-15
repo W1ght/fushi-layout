@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>writing-mode sideways-rl and sideways-lr as orthogonal flows inside a horizontal page</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin), var(--fl-font-japanese); }
+div { height: 150px; margin: 6px 0; border: 1px solid #333; }
+.srl { writing-mode: sideways-rl; }
+.slr { writing-mode: sideways-lr; }
+.tcy { text-combine-upright: all; }
+.edges { margin-inline-start: 20px; padding-inline-end: 6px; background: #ddd; }
+.upright { text-orientation: upright; }
+</style>
+</head>
+<body>
+<div class="srl">Sideways from right to left: every line is a column. 和文も横倒し。</div>
+<div class="slr">Sideways from left to right: columns advance rightward. 和文も横倒し。</div>
+<div class="slr" dir="rtl">Right-to-left direction puts the inline start at the top.</div>
+<div class="srl">No combining here: <span class="tcy">12</span> stays sideways.</div>
+<div class="slr"><span class="edges">logical edges</span> map to the bottom and the top.</div>
+<div class="srl upright">Orientation is ignored in sideways modes.</div>
+</body>
+</html>

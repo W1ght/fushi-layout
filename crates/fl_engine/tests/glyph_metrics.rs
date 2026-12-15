@@ -19,6 +19,10 @@ fn body(backend: GlyphMetricsBackend, css: &str, html: &str) -> BoxNode {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     with_backend(backend, || {
         render_html(&html, Path::new(env!("CARGO_MANIFEST_DIR")), &opts)
@@ -61,4 +65,55 @@ fn line_fit_rounds_each_inline_item_up() {
     assert_eq!(ft.children[0].rect.height, 30.);
     let dw = body(GlyphMetricsBackend::DirectWrite, css, html);
     assert_eq!(dw.children[0].rect.height, 15.);
+}
+
+/// 普通正文（font-family / font-size / line-height 分开写）在显示列表里的字形笔位。
+fn pen_xs(backend: GlyphMetricsBackend) -> Vec<f64> {
+    let html = r#"<!DOCTYPE html><style>@font-face{font-family:Probe;src:url(tests/corpus/assets/ahem.woff)}
+        body{margin:0}p{margin:0;font-family:Probe;font-size:10px;line-height:10px}</style><p>XXXX</p>"#;
+    let opts = RenderOptions {
+        case_id: "glyph-metrics.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
+    };
+    let out = with_backend(backend, || {
+        render_html(html, Path::new(env!("CARGO_MANIFEST_DIR")), &opts)
+    })
+    .unwrap();
+    out.display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            fl_engine::display_list::DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs),
+            _ => None,
+        })
+        .flatten()
+        .map(|g| g.x)
+        .collect()
+}
+
+#[test]
+fn glyph_pen_accumulates_the_backend_fixed_point_advance() {
+    // Blink（branch-heads/8127）：SkFontGetGlyphWidthForHarfBuzz 把 Skia 的单精度前进
+    // ×65536 截断成 16.16（SkiaScalarToHarfBuzzPosition），ShapeResult 以 TextRunLayoutUnit
+    // （1/65536 px）存每字前进、InlineLayoutUnit 累加笔位，中间不再舍入。
+    // FreeType（Linux 参考端）：Ahem 10px 的 linearHoriAdvance = FT_MulDiv(1000, 41943, 64)
+    // = 655359，即每字 10 − 2^-16，第 k 字的笔位恰为 k × 655359 / 65536。
+    let ft = pen_xs(GlyphMetricsBackend::FreeType);
+    let expected: Vec<f64> = (0..4).map(|k| f64::from(k * 655_359) / 65536.).collect();
+    assert_eq!(ft, expected);
+    // DirectWrite（Windows 参考端）：1000 × 10 / 1000 单精度缩放恰为 10，笔位是整数。
+    assert_eq!(
+        pen_xs(GlyphMetricsBackend::DirectWrite),
+        vec![0., 10., 20., 30.]
+    );
 }

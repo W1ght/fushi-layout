@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/animations">
+<!--
+  原创用例：动画进行中，脚本同步读计算样式与几何（getComputedStyle、getBoundingClientRect、offset*）。
+  Blink 读布局前先做样式重算，动画效果在这次重算里算进计算样式，所以读到的是当前时刻的动画值。
+  参考端的动画时间线按真实帧推进，取样时刻只有这几种是确定的，用例只用它们：
+  - #c1：加类名建立 CSS 动画，`paused` 加负延迟 −250ms：停在本地时间 0、活动时间 250ms（进度 25%）；
+    之后一直暂停在起点（参考端认可的静止状态），快照同样取 25% 处；
+  - #t1：先读一次 offsetWidth 建立变更前样式，再加类名触发过渡（负延迟 −400ms）并在同一任务里立即读：
+    新过渡尚未开始推进，当前时间 0、活动时间 400ms（进度 40%）；结算后过渡播完，快照取终值；
+  - #w1：element.animate() 后立即设 currentTime = 500（一半）；结算后播完（无 fill，回到声明值）；
+  - #r1：transform 旋转动画，currentTime = 250（22.5°），读 transform 的矩阵；
+  - #k1：200ms 定时器里建立动画并设 currentTime = 300（虚拟时钟推进之后同样确定）。
+  每次读到的值写进 #out 的一行，供 L1 对照。
+-->
+<title>MDX entry: script reads during animations</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 12px; line-height: 16px }
+.box { height: 10px; width: 20px; margin: 2px 0; background-color: #1d4e89 }
+@keyframes grow {
+  from { width: 20px; transform: translateX(0px); opacity: 1 }
+  to { width: 220px; transform: translateX(100px); opacity: 0.2 }
+}
+#c1.on { animation: grow 1000ms linear -250ms paused }
+#t1 { transition: width 1000ms linear -400ms, opacity 1000ms linear -400ms }
+#t1.on { width: 220px; opacity: 0.2 }
+#out { margin: 4px 0; padding: 0; list-style: none }
+</style>
+</head>
+<body>
+<div id="c1" class="box"></div>
+<div id="t1" class="box"></div>
+<div id="w1" class="box"></div>
+<div id="r1" class="box"></div>
+<div id="k1" class="box"></div>
+<ol id="out"></ol>
+<script>
+var $ = function (id) { return document.getElementById(id); };
+function report(label, el) {
+  var cs = getComputedStyle(el);
+  var r = el.getBoundingClientRect();
+  var li = document.createElement('li');
+  li.textContent = label + ': width ' + cs.width + ' / transform ' + cs.transform + ' / opacity ' + cs.opacity +
+    ' / rect ' + r.left + ',' + r.top + ',' + r.width + ',' + r.height +
+    ' / offset ' + el.offsetLeft + ',' + el.offsetTop + ',' + el.offsetWidth + ',' + el.offsetHeight;
+  $('out').appendChild(li);
+}
+
+// CSS 动画：暂停在活动时间 250ms。
+$('c1').classList.add('on');
+report('c1', $('c1'));
+
+// CSS 过渡：先读一次建立变更前样式，再触发并立即读。
+$('t1').offsetWidth;
+$('t1').classList.add('on');
+report('t1', $('t1'));
+
+// Web Animations：currentTime 设到一半。
+var w1 = $('w1').animate([
+  { width: '40px', transform: 'translateX(0px)', opacity: 1 },
+  { width: '240px', transform: 'translateX(60px)', opacity: 0 }
+], { duration: 1000 });
+w1.currentTime = 500;
+report('w1', $('w1'));
+
+// 旋转：22.5° 的矩阵。
+var r1 = $('r1').animate([{ transform: 'rotate(0deg)' }, { transform: 'rotate(90deg)' }], { duration: 1000 });
+r1.currentTime = 250;
+report('r1', $('r1'));
+
+// 虚拟时钟推进后的定时器里。
+setTimeout(function () {
+  var k1 = $('k1').animate([{ width: '20px', opacity: 1 }, { width: '120px', opacity: 0.6 }], { duration: 400 });
+  k1.currentTime = 300;
+  report('k1', $('k1'));
+}, 200);
+</script>
+</body>
+</html>

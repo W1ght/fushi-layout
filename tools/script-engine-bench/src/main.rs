@@ -2,9 +2,19 @@
 //! （`fl_script::dom::ScriptDom`）、同一段 jQuery 3.7.1 与同一组操作，分别跑在
 //! - QuickJS（rquickjs 0.11 / QuickJS-ng）：直接用 `fl_script::ScriptSession`（已选定的生产实现，
 //!   含工作线程、中断回调、内存 / 栈上限等全部沙箱开销）；
-//! - Boa 0.20：本文件内实现同名原生桥（线程局部状态 + 函数指针，不含沙箱预算），垫片与操作完全相同。
+//! - Boa 0.21：本文件内实现同名原生桥（线程局部状态 + 函数指针，不含沙箱预算），垫片与操作完全相同。
+//!   `docs/script-engine.md` §2 的数字是用 Boa 0.20 测的；0.20 的 boa_gc 在弱引用标记阶段
+//!   （ephemeron 值、WeakMap）出队时不查也不置标记位，WeakMap 的值带环（任何对象经原型 ↔ constructor
+//!   都成环）时标记队列无限增长直至内存耗尽，而 fl_script 的 web_shim.js 以对象作 WeakMap 值，
+//!   0.20 已无法跑完当前垫片，故升到修复了该缺陷的 0.21（`Tracer::trace_until_empty` 先查标记）。
 //!
 //! 内存用计数型全局分配器统计（`fl_script` 让 QuickJS 经 `RustAllocator` 走 Rust 分配器，两边口径一致）。
+//!
+//! **一次性选型基准**（issue #70）：引擎已裁定为 QuickJS，这里只为复现 `docs/script-engine.md` §2
+//! 的数字而保留，不随 fl_script 演进补测新功能，计时结果也不作为任何门槛。CI 的
+//! `script-engine-bench` job 只保证它仍能编译（fmt / clippy）并跑通一次两引擎的 jQuery 冒烟，
+//! 防止 fl_script 改桥 / 垫片后漂移到无法复现；Boa 与 `peak_alloc` 依赖只用于这里，
+//! 锁文件不随主工作区升级。
 //!
 //! 用法：
 //! - `cargo run --release --manifest-path tools/script-engine-bench/Cargo.toml -- <jquery.js> [轮数]`
@@ -41,10 +51,19 @@ fn reset_peak() -> usize {
     GLOBAL.current_usage()
 }
 
-// 与 fl_script 运行时一致：垫片文件是函数声明，包成函数表达式求值才得到初始化函数，且不写入全局作用域。
+// 与 fl_script 运行时（`runtime.rs` 的 `DOM_SHIM_JS`）一致：web_shim.js 定义的 `installWebApis` 与
+// 垫片初始化函数处在同一个外层闭包里；整体以函数表达式求值，不写入全局作用域。
 const DOM_SHIM_JS: &str = concat!(
-    "(",
+    "(function () {\n",
+    include_str!("../../../crates/fl_script/src/web_shim.js"),
+    "\nreturn (",
     include_str!("../../../crates/fl_script/src/dom_shim.js"),
+    "\n);\n})()"
+);
+// 与 fl_script 运行时（`runtime.rs` 的 `ANIM_SHIM_JS`）一致：在 DOM 垫片之后、任何页面脚本之前初始化。
+const ANIM_SHIM_JS: &str = concat!(
+    "(",
+    include_str!("../../../crates/fl_script/src/anim_shim.js"),
     "\n)"
 );
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
@@ -146,6 +165,7 @@ struct BoaState {
 
 thread_local! {
     static BOA_STATE: RefCell<Option<Rc<RefCell<BoaState>>>> = const { RefCell::new(None) };
+    static BOA_RANDOM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn st() -> Rc<RefCell<BoaState>> {
@@ -394,9 +414,97 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
             let m = fl_script::selector::matches_selector_list(&s.borrow().dom, id, &sel);
             m.map(JsValue::from).map_err(syntax_err)
         }),
+        // 与 fl_script 无布局提供者时（`layout_bridge::computed_style_from_snapshot(None, ..)`）相同：
+        // `{values, longhands}`，简化级联的长属性打底，解析 `currentcolor`，再由长属性序列化简写。
         ("getComputedStyleJson", |_, a, c| {
             let id = a_node(a, 0, c)?;
-            Ok(json_val(&st().borrow().dom.computed_style_map(id)))
+            let mut values = st().borrow().dom.computed_longhand_map(id);
+            fl_script::shorthand::resolve_current_color(&mut values);
+            let longhands: Vec<String> = values
+                .keys()
+                .filter(|k| !fl_script::shorthand::is_shorthand(k))
+                .cloned()
+                .collect();
+            fl_script::shorthand::serialize_shorthands(&mut values);
+            Ok(json_val(
+                &serde_json::json!({ "values": values, "longhands": longhands }),
+            ))
+        }),
+        // 无布局提供者时的近似几何（`layout_bridge::approximate_geometry`）：渲染中 100×20，否则 0×0。
+        ("layoutGeometryJson", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let s = st();
+            let dom = &s.borrow().dom;
+            let rendered = dom.is_rendered(id);
+            let (w, h) = if rendered { (100.0, 20.0) } else { (0.0, 0.0) };
+            let style = dom.computed_style_map(id);
+            let pick = |k: &str, d: &str| style.get(k).cloned().unwrap_or_else(|| d.to_owned());
+            let rect = serde_json::json!({ "x": 0.0, "y": 0.0, "width": w, "height": h });
+            Ok(json_val(&serde_json::json!({
+                "has_box": rendered,
+                "rect": rect,
+                "client_rect": rect,
+                "fragments": [],
+                "border": [0.0, 0.0, 0.0, 0.0],
+                "scrollbar": [0.0, 0.0, 0.0, 0.0],
+                "scroll_width": w,
+                "scroll_height": h,
+                "viewport": [360.0, 640.0],
+                "position": pick("position", "static"),
+                "display": pick("display", "inline"),
+                "overflow": overflow_pair(&style),
+                "scroll_offset": dom.scroll_offset(id),
+                "scroll_range": [[0.0, 0.0], [0.0, 0.0]],
+                "exact": false,
+            })))
+        }),
+        // 无布局提供者时视口固定为 360×640（fl_script `native_viewport_json`）。
+        ("viewportJson", |_, _, _| Ok(s_val("[360,640]"))),
+        // 无布局提供者时取 `ScriptDom` 记录的视口滚动位置，夹取区间全为 0（`viewport_scroll_reply(None, ..)`）。
+        ("viewportScrollJson", |_, _, _| {
+            let scroll = st().borrow().dom.viewport_scroll();
+            Ok(json_val(
+                &serde_json::json!({ "scroll": scroll, "range": [[0.0, 0.0], [0.0, 0.0]] }),
+            ))
+        }),
+        ("setScrollOffset", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let (x, y) = (a_num(a, 1, c)?, a_num(a, 2, c)?);
+            st().borrow_mut().dom.set_scroll_offset(id, [x, y]);
+            Ok(JsValue::undefined())
+        }),
+        ("setViewportScroll", |_, a, c| {
+            let (x, y) = (a_num(a, 0, c)?, a_num(a, 1, c)?);
+            st().borrow_mut().dom.set_viewport_scroll([x, y]);
+            Ok(JsValue::undefined())
+        }),
+        // 无布局提供者时没有媒体环境，一律不命中（fl_script `native_match_media`）。
+        ("matchMedia", |_, _, _| Ok(JsValue::from(false))),
+        ("specifiedValue", |_, a, c| {
+            let (name, value) = (a_str(a, 0, c)?, a_str(a, 1, c)?);
+            Ok(s_val(&fl_script::shorthand::specified_value(&name, &value)))
+        }),
+        // `<template>` 的模板内容片段；不是模板时为 -1。
+        ("templateContent", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let r = st().borrow_mut().dom.template_content(id);
+            Ok(r.map_or_else(|e| dom_err(&e), opt_id))
+        }),
+        // `DOMParser.parseFromString(html, 'text/html')`：与 fl_script `native_parse_html_document` 相同，
+        // 新建不连入主文档的子文档，以 `<html>` 为上下文按片段算法解析，缺 head / body 时补空的。
+        ("parseHtmlDocument", |_, a, c| {
+            let html = a_str(a, 0, c)?;
+            Ok(id_or_err(parse_html_document(
+                &mut st().borrow_mut().dom,
+                &html,
+            )))
+        }),
+        // 样式变更事件。`anim` 模块在 fl_script 内部不公开；本基准的 HTML 不声明任何 CSS 动画 / 过渡，
+        // 级联结果恒为「没有动画、没有新过渡、没有需取消的过渡」，直接回空报告。
+        ("animSyncJson", |_, _, _| {
+            Ok(s_val(
+                r#"{"unchanged":false,"elements":[],"transitions":[],"hidden":[]}"#,
+            ))
         }),
         ("getRectJson", |_, a, c| {
             let id = a_node(a, 0, c)?;
@@ -458,6 +566,36 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
         }),
         // fl_script 侧是墙钟超时 / 宿主取消检查点；本基准的 Boa 侧没有墙钟预算，空操作。
         ("checkpoint", |_, _, _| Ok(JsValue::undefined())),
+        // `document.compatMode`：与 fl_script 相同，只有主文档处于 quirks 模式时为 BackCompat。
+        ("getCompatMode", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let s = st();
+            let dom = &s.borrow().dom;
+            let back = id == dom.document && dom.in_quirks_mode();
+            Ok(s_val(if back { "BackCompat" } else { "CSS1Compat" }))
+        }),
+        // `Math.random()`：与 fl_script 同一个 mulberry32 序列（种子取 `ScriptConfig::random_seed`，
+        // 每个会话在 `bench_boa` 里重设）。
+        ("random", |_, _, _| {
+            BOA_RANDOM.with(|state| {
+                let mut t = state.get().wrapping_add(0x6d2b_79f5);
+                state.set(t);
+                t = (t ^ (t >> 15)).wrapping_mul(t | 1);
+                t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
+                Ok(JsValue::from(f64::from(t ^ (t >> 14)) / 4_294_967_296.0))
+            })
+        }),
+        // 本基准只有一个顶层框架（realm 0），没有 iframe：以下按单框架回答。
+        ("selfRealm", |_, _, _| Ok(JsValue::from(0))),
+        ("parentRealm", |_, _, _| Ok(JsValue::from(0))),
+        ("topRealm", |_, _, _| Ok(JsValue::from(0))),
+        ("frameRealm", |_, _, _| Ok(JsValue::from(-1))),
+        ("childRealmsJson", |_, _, _| Ok(s_val("[]"))),
+        ("realmWindow", |_, _, c| Ok(c.global_object().into())),
+        ("realmOrigin", |_, _, _| Ok(s_val("null"))),
+        ("frameElement", |_, _, _| Ok(JsValue::null())),
+        // 单框架下没有跨框架投递；jQuery 端到端流程不调用 postMessage，这里不排任务。
+        ("postMessage", |_, _, _| Ok(JsValue::undefined())),
     ];
     // 垫片对原生桥的调用是惰性的，缺函数只会在某个被包装的内建第一次被调用时报
     // 「not a callable function」。这里在建桥时对照垫片源码里出现的每个 `native.<名字>`，
@@ -477,22 +615,65 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
     init.build()
 }
 
-/// 垫片源码中以 `native.<标识符>` 形式引用的原生桥函数名（去重）。
+/// 简化级联里的 `overflow-x` / `overflow-y`（与 fl_script `layout_bridge::overflow_pair` 相同：
+/// 缺省时由 `overflow` 简写给出，再缺省为 `visible`）。
+fn overflow_pair(style: &BTreeMap<String, String>) -> [String; 2] {
+    let short = style
+        .get("overflow")
+        .map(String::as_str)
+        .unwrap_or("visible");
+    let mut parts = short.split_ascii_whitespace();
+    let x = parts.next().unwrap_or("visible").to_owned();
+    let y = parts.next().map_or_else(|| x.clone(), str::to_owned);
+    [
+        style.get("overflow-x").cloned().unwrap_or(x),
+        style.get("overflow-y").cloned().unwrap_or(y),
+    ]
+}
+
+/// `DOMParser` 产出的文档（同 fl_script `native_parse_html_document`）。
+fn parse_html_document(dom: &mut ScriptDom, html: &str) -> Result<NodeId, DomError> {
+    let doc = dom.alloc(fl_script::dom::NodeKind::Document)?;
+    let root = dom.create_element("html")?;
+    dom.append_child(doc, root)?;
+    dom.set_inner_html(root, html)?;
+    if dom.special_node(doc, "head").is_none() {
+        let head = dom.create_element("head")?;
+        let first = dom.node(root).and_then(|n| n.children.first().copied());
+        match first {
+            Some(f) => {
+                dom.insert_before(root, head, Some(f))?;
+            }
+            None => {
+                dom.append_child(root, head)?;
+            }
+        }
+    }
+    if dom.special_node(doc, "body").is_none() {
+        let body = dom.create_element("body")?;
+        dom.append_child(root, body)?;
+    }
+    Ok(doc)
+}
+
+/// 垫片源码（DOM 垫片与动画垫片）中以 `native.<标识符>` 形式引用的原生桥函数名（去重）。
 fn shim_native_names() -> Vec<&'static str> {
     let mut names = Vec::new();
-    for (pos, _) in DOM_SHIM_JS.match_indices("native.") {
-        // 前一个字符是标识符字符时不是 `native` 这个变量（如 `isNative.`）。
-        let prev = DOM_SHIM_JS[..pos].chars().next_back();
-        if prev.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$') {
-            continue;
-        }
-        let rest = &DOM_SHIM_JS[pos + "native.".len()..];
-        let end = rest
-            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .unwrap_or(rest.len());
-        let name = &rest[..end];
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
+    for src in [DOM_SHIM_JS, ANIM_SHIM_JS] {
+        for (pos, _) in src.match_indices("native.") {
+            // 前一个字符是标识符字符时不是 `native` 这个变量（如 `isNative.`）。
+            let prev = src[..pos].chars().next_back();
+            if prev.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$') {
+                continue;
+            }
+            let rest = &src[pos + "native.".len()..];
+            let end = rest
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
         }
     }
     names
@@ -503,10 +684,9 @@ fn boa_call(entry: &JsObject, name: &str, args: &[JsValue], ctx: &mut Context) {
         .get(js_string!(name), ctx)
         .expect("入口")
         .as_callable()
-        .cloned()
         .expect("入口函数");
     f.call(&JsValue::undefined(), args, ctx).expect(name);
-    ctx.run_jobs();
+    ctx.run_jobs().expect("Boa 微任务");
 }
 
 fn boa_settle(entry: &JsObject, ctx: &mut Context) {
@@ -558,29 +738,57 @@ fn bench_boa(jq: &str) -> Sample {
     let init = ctx
         .eval(Source::from_bytes(DOM_SHIM_JS.as_bytes()))
         .expect("Boa 垫片");
-    let init = init.as_callable().cloned().expect("垫片初始化函数");
+    let init = init.as_callable().expect("垫片初始化函数");
+    // 选项与 fl_script `install_shim` 相同（取 `ScriptConfig` 默认值）。
+    let config = ScriptConfig::default();
+    BOA_RANDOM.with(|r| r.set(config.random_seed));
+    let document = state.borrow().dom.document;
+    let attr = boa_engine::property::Attribute::all();
     let options = ObjectInitializer::new(&mut ctx)
+        .property(js_string!("virtualEpoch"), VIRTUAL_EPOCH_MS as f64, attr)
         .property(
-            js_string!("randomSeed"),
-            1,
-            boa_engine::property::Attribute::all(),
+            js_string!("maxErrorChars"),
+            config.max_error_bytes as f64,
+            attr,
+        )
+        .property(js_string!("documentHandle"), id_val(document), attr)
+        .property(js_string!("scripting"), config.scripting, attr)
+        .property(
+            js_string!("devicePixelRatio"),
+            config.device_pixel_ratio,
+            attr,
         )
         .build();
     let global = ctx.global_object();
     let entry = init
         .call(
             &JsValue::undefined(),
-            &[global.into(), bridge.into(), options.into()],
+            &[global.clone().into(), bridge.clone().into(), options.into()],
             &mut ctx,
         )
         .expect("Boa 垫片初始化");
-    let entry = entry.as_object().cloned().expect("宿主入口");
+    let entry = entry.as_object().expect("宿主入口");
+    // 动画垫片：以 (globalThis, 原生桥, DOM 垫片交出的 animationHooks) 初始化（fl_script 的顺序）。
+    let hooks = entry
+        .get(js_string!("animationHooks"), &mut ctx)
+        .expect("animationHooks");
+    let anim_init = ctx
+        .eval(Source::from_bytes(ANIM_SHIM_JS.as_bytes()))
+        .expect("Boa 动画垫片");
+    let anim_init = anim_init.as_callable().expect("动画垫片初始化函数");
+    anim_init
+        .call(
+            &JsValue::undefined(),
+            &[global.into(), bridge.into(), hooks],
+            &mut ctx,
+        )
+        .expect("Boa 动画垫片初始化");
     s.init = t.elapsed();
 
     let t = Instant::now();
     ctx.eval(Source::from_bytes(jq.as_bytes()))
         .expect("Boa 加载 jQuery");
-    ctx.run_jobs();
+    ctx.run_jobs().expect("Boa 微任务");
     s.load_jq = t.elapsed();
 
     let t = Instant::now();
@@ -646,34 +854,25 @@ fn report(name: &str, samples: &[Sample]) {
     );
 }
 
-/// 二分出 jQuery 加载 + ready + 点击所需的最小 QuickJS 执行步预算（校准 `instruction_budget` 默认值）。
+/// jQuery 加载 + ready + 点击消耗的 QuickJS 执行步（校准 `instruction_budget` 默认值）。
+/// 不执行墙钟，执行步只取决于输入（`ScriptSession::steps_used`），一次运行即得确定的结果，
+/// 不再按预算二分；JS 侧按 1000 步、Rust 侧按 1024 步的粒度结算。
 fn qjs_step_need(jq: &str) -> u64 {
-    let run = |budget: u64| -> bool {
-        let config = ScriptConfig {
-            instruction_budget: budget,
-            ..bench_config()
-        };
-        let Ok(mut sess) = ScriptSession::new(HTML, config) else {
-            return false;
-        };
-        sess.eval_script(jq).is_ok()
-            && sess.eval_script(READY_JS).is_ok()
-            && sess.run_document_scripts().is_ok()
-            && sess.click("#btn").unwrap_or(false)
+    let config = ScriptConfig {
+        enforce_call_time_limit: false,
+        ..ScriptConfig::default()
     };
-    let (mut lo, mut hi) = (10_000u64, ScriptConfig::default().instruction_budget);
-    if !run(hi) {
+    let Ok(mut sess) = ScriptSession::new(HTML, config) else {
+        return u64::MAX;
+    };
+    let ok = sess.eval_script(jq).is_ok()
+        && sess.eval_script(READY_JS).is_ok()
+        && sess.run_document_scripts().is_ok()
+        && sess.click("#btn").unwrap_or(false);
+    if !ok {
         return u64::MAX;
     }
-    while hi - lo > 10_000 {
-        let mid = lo + (hi - lo) / 2;
-        if run(mid) {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    hi
+    sess.steps_used().unwrap_or(u64::MAX)
 }
 
 /// 沙箱能力探针：每个探针在独立子进程里跑，栈溢出等进程级崩溃也能被记录。
@@ -725,7 +924,7 @@ fn probe_child(engine: &str, idx: usize) {
             Err(e) => format!("报错：{}", short(e.lines().next().unwrap_or(""), 80)),
         }
     } else {
-        // Boa 0.20 按 PR #33 的 fl_script 配置：64 MiB 栈的专属线程、循环上限 500 万、递归上限 512；
+        // Boa 0.21 按 PR #33 的 fl_script 配置：64 MiB 栈的专属线程、循环上限 500 万、递归上限 512；
         // Boa 没有中断回调，宿主等 2 s 后放弃（失控线程在后台继续跑）。
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -757,7 +956,7 @@ fn probe_child(engine: &str, idx: usize) {
 
 fn probe_parent() {
     let exe = std::env::current_exe().expect("exe");
-    println!("| 探针 | Boa 0.20（64 MiB 栈线程，循环 / 递归上限，宿主 2 s 放弃） | QuickJS（fl_script 默认配置） |");
+    println!("| 探针 | Boa 0.21（64 MiB 栈线程，循环 / 递归上限，宿主 2 s 放弃） | QuickJS（fl_script 默认配置） |");
     println!("|---|---|---|");
     for (idx, (name, _)) in PROBES.iter().enumerate() {
         let mut cells = Vec::new();
@@ -821,10 +1020,10 @@ fn main() {
     }
     println!("| 引擎 | 裸引擎冷启动 ms | 引擎+DOM 垫片初始化 ms | 加载 jQuery ms | ready+生命周期 ms | 点击 .toggle() ms | 峰值堆 MiB | 常驻堆 MiB |");
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");
-    report("Boa 0.20（最小原生桥）", &boa);
+    report("Boa 0.21（最小原生桥）", &boa);
     report("QuickJS（fl_script 会话）", &qjs);
     println!(
-        "QuickJS 跑完 jQuery 加载 + ready + 点击所需最小执行步预算 ≈ {}",
+        "QuickJS 跑完 jQuery 加载 + ready + 点击消耗执行步 {}",
         qjs_step_need(&jq)
     );
 

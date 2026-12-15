@@ -10,7 +10,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
 测试字体（OFL-1.1）不进二进制，不在此列。
 
 ==============================================================================
-1. 链接进引擎二进制的 crate（默认 features） — 共 103 个
+1. 链接进引擎二进制的 crate（默认 features） — 共 108 个
 （cargo tree -e normal,no-proc-macro -p fl_engine --target all）
 ==============================================================================
 
@@ -184,6 +184,14 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (c) 2024 Orson Peters
     许可证全文：[T11] Zlib（LICENSE）
 
+--- font-types 0.12.6
+    许可（SPDX）：MIT OR Apache-2.0
+    来源：crates.io
+    版权：
+      Copyright 2019 Fontations Developers
+      Copyright (c) 2019 Fontations Developers
+    许可证全文：[T14] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
+
 --- futf 0.1.5
     许可（SPDX）：MIT / Apache-2.0
     来源：crates.io
@@ -218,7 +226,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- icu_locid_transform_data 1.5.1
     许可（SPDX）：Unicode-3.0
@@ -226,7 +234,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- icu_locid_transform 1.5.0
     许可（SPDX）：Unicode-3.0
@@ -234,7 +242,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- icu_locid 1.5.0
     许可（SPDX）：Unicode-3.0
@@ -242,7 +250,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- icu_properties_data 1.5.1
     许可（SPDX）：Unicode-3.0
@@ -250,7 +258,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- icu_properties 1.5.1
     许可（SPDX）：Unicode-3.0
@@ -258,7 +266,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- icu_provider 1.5.0
     许可（SPDX）：Unicode-3.0
@@ -266,7 +274,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- icu_segmenter_data 1.5.1
     许可（SPDX）：Unicode-3.0
@@ -274,7 +282,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- icu_segmenter 1.5.0
     许可（SPDX）：Unicode-3.0
@@ -282,7 +290,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- imagesize 0.13.0
     许可（SPDX）：MIT
@@ -303,6 +311,14 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：内置于 third_party/kurbo/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright (c) 2018 Raph Levien
+      Copyright 2018 the Kurbo Authors
+      Copyright 2019 the Kurbo Authors
+      Copyright 2020 the Kurbo Authors
+      Copyright 2022 the Kurbo Authors
+      Copyright 2025 the Kurbo Authors
+      Copyright 2021 the Kurbo Authors
+      Copyright 2023 the Kurbo Authors
+      Copyright 2024 the Kurbo Authors
     许可证全文：[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- libc 0.2.191
@@ -324,7 +340,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright © 2003-2009 Bruce D. Evans or
       Copyright © 2008 Stephen L. Moshier or
       Copyright © 2017-2018 Arm Limited
-    许可证全文：[T15] Apache-2.0（LICENSE.txt）
+    许可证全文：[T16] Apache-2.0（LICENSE.txt）
 
 --- litemap 0.7.5
     许可（SPDX）：Unicode-3.0
@@ -332,7 +348,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- lock_api 0.4.14
     许可（SPDX）：MIT OR Apache-2.0
@@ -353,7 +369,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：crates.io
     版权（许可证文件未含版权行，按 Cargo.toml authors 填写）：
       Copyright (c) Jonathan Reem
-    许可证全文：[T16] MIT（SPDX MIT 标准文本）
+    许可证全文：[T17] MIT（SPDX MIT 标准文本）
     注：crate 包内没有许可证文件，按 Cargo.toml 的 license = "MIT/Apache-2.0" 采用 SPDX MIT 标准文本（多选一许可，此处选 MIT）
 
 --- markup5ever 0.14.1
@@ -368,7 +384,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：crates.io
     版权：
       Copyright (c) 2015 Andrew Gallant
-    许可证全文：[T17] 许可说明（COPYING）；[T9] MIT（LICENSE-MIT）；[T18] Unlicense（UNLICENSE）
+    许可证全文：[T18] 许可说明（COPYING）；[T9] MIT（LICENSE-MIT）；[T19] Unlicense（UNLICENSE）
 
 --- miniz_oxide 0.8.9
     许可（SPDX）：MIT OR Zlib OR Apache-2.0
@@ -398,6 +414,13 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright (c) 2015 Jonathan Reem
     许可证全文：[T3] MIT（LICENSE-MIT）
+
+--- once_cell 1.21.4
+    许可（SPDX）：MIT OR Apache-2.0
+    来源：crates.io
+    版权（许可证文件未含版权行，按 Cargo.toml authors 填写）：
+      Copyright (c) Aleksey Kladov
+    许可证全文：[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- parking_lot_core 0.9.12
     许可（SPDX）：MIT OR Apache-2.0
@@ -454,7 +477,20 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright 2024 Radzivon Bartoshyk
       Copyright (c) Radzivon Bartoshyk. All rights reserved.
-    许可证全文：[T19] Apache-2.0（LICENSE-APACHE.md）；[T20] BSD-3-Clause（LICENSE.md）
+      Copyright (c) Radzivon Bartoshyk 6/2025. All rights reserved.
+      Copyright (c) Radzivon Bartoshyk 8/2025. All rights reserved.
+      Copyright (c) Radzivon Bartoshyk 9/2025. All rights reserved.
+      Copyright (c) Radzivon Bartoshyk 7/2025. All rights reserved.
+      Copyright (c) Radzivon Bartoshyk 4/2025. All rights reserved.
+    许可证全文：[T20] Apache-2.0（LICENSE-APACHE.md）；[T21] BSD-3-Clause（LICENSE.md）
+
+--- read-fonts 0.45.0
+    许可（SPDX）：MIT OR Apache-2.0
+    来源：crates.io
+    版权：
+      Copyright 2019 Fontations Developers
+      Copyright (c) 2019 Fontations Developers
+    许可证全文：[T14] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- redox_syscall 0.5.18
     许可（SPDX）：MIT
@@ -468,6 +504,10 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：内置于 third_party/resvg/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright 2017 the Resvg Authors
+      Copyright 2019 the Resvg Authors
+      Copyright 2020 the Resvg Authors
+      Copyright 2018 the Resvg Authors
+      Copyright 2023 the Resvg Authors
     许可证全文：[T6] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- rgb 0.8.53
@@ -489,7 +529,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：crates.io
     版权（许可证文件未含版权行，按 Cargo.toml authors 填写）：
       Copyright (c) Mees Delzenne, K.
-    许可证全文：[T16] MIT（SPDX MIT 标准文本）
+    许可证全文：[T17] MIT（SPDX MIT 标准文本）
     注：crate 包内没有许可证文件，按 Cargo.toml 的 license = "MIT" 采用 SPDX MIT 标准文本
 
 --- rquickjs-sys 0.11.0
@@ -497,6 +537,21 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：内置于 third_party/rquickjs-sys/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright (c) 2020 Mees Delzenne
+      Copyright (c) 2017 Fabrice Bellard
+      Copyright (c) 2018 Charlie Gordon
+      Copyright (c) 2024 Fabrice Bellard
+      Copyright (c) 2017-2018 Fabrice Bellard
+      Copyright (c) 2016-2017 Fabrice Bellard
+      Copyright (c) 2023 Marcin Kolny
+      Copyright (c) 2017-2025 Fabrice Bellard
+      Copyright (c) 2017-2025 Charlie Gordon
+      Copyright (c) 2023-2025 Ben Noordhuis
+      Copyright (c) 2023-2025 Saúl Ibarra Corretgé
+      Copyright (c) 2017-2024 Fabrice Bellard
+      Copyright (c) 2017-2024 Charlie Gordon
+      Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+      Copyright 2016 the V8 project authors. All rights reserved.
+      Copyright 2014, the V8 project authors. All rights reserved.
     许可证全文：[T12] MIT（LICENSE）
 
 --- rquickjs 0.11.0
@@ -571,7 +626,15 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright 2012-2016 The Rust Project Developers.
       Copyright 2016-2026 Frank Denis.
-    许可证全文：[T21] 许可说明（COPYING）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
+    许可证全文：[T22] 许可说明（COPYING）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
+
+--- skrifa 0.48.0
+    许可（SPDX）：MIT OR Apache-2.0
+    来源：crates.io
+    版权：
+      Copyright 2019 Fontations Developers
+      Copyright (c) 2019 Fontations Developers
+    许可证全文：[T14] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- smallvec 1.16.6
     许可（SPDX）：MIT OR Apache-2.0
@@ -606,6 +669,11 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：内置于 third_party/svgtypes/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright (c) 2018 Yevhenii Reizner
+      Copyright 2018 the SVG Types Authors
+      Copyright 2021 the SVG Types Authors
+      Copyright 2023 the SVG Types Authors
+      Copyright 2024 the SVG Types Authors
+      Copyright 2022 the SVG Types Authors
     许可证全文：[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- tendril 0.4.3
@@ -621,7 +689,11 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright (c) 2011 Google Inc. All rights reserved.
       Copyright (c) 2020 Yevhenii Reizner All rights reserved.
-    许可证全文：[T22] BSD-3-Clause（LICENSE）
+      Copyright 2014 Google Inc.
+      Copyright 2020 Yevhenii Reizner
+      Copyright 2006 The Android Open Source Project
+      Copyright 2008 The Android Open Source Project
+    许可证全文：[T23] BSD-3-Clause（LICENSE）
 
 --- tiny-skia 0.11.4
     许可（SPDX）：BSD-3-Clause
@@ -629,7 +701,15 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright (c) 2011 Google Inc. All rights reserved.
       Copyright (c) 2020 Yevhenii Reizner All rights reserved.
-    许可证全文：[T22] BSD-3-Clause（LICENSE）
+      Copyright 2006 The Android Open Source Project
+      Copyright 2020 Yevhenii Reizner
+      Copyright 2011 Google Inc.
+      Copyright 2009 The Android Open Source Project
+      Copyright 2012 Google Inc.
+      Copyright 2016 Google Inc.
+      Copyright 2018 Google Inc.
+      Copyright 2011 The Android Open Source Project
+    许可证全文：[T23] BSD-3-Clause（LICENSE）
 
 --- tinystr 0.7.6
     许可（SPDX）：Unicode-3.0
@@ -637,7 +717,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- ttf-parser 0.25.1
     许可（SPDX）：MIT OR Apache-2.0
@@ -652,7 +732,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright 2014 Paho Lurie-Gregg
       Copyright (c) 2014 Paho Lurie-Gregg
-    许可证全文：[T23] 许可说明（LICENSE）；[T19] Apache-2.0（LICENSE-APACHE）；[T9] MIT（LICENSE-MIT）
+    许可证全文：[T24] 许可说明（LICENSE）；[T20] Apache-2.0（LICENSE-APACHE）；[T9] MIT（LICENSE-MIT）
 
 --- unicode-bidi-mirroring 0.4.0
     许可（SPDX）：MIT/Apache-2.0
@@ -666,7 +746,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：crates.io
     版权：
       Copyright (c) 2015 The Rust Project Developers
-    许可证全文：[T24] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
+    许可证全文：[T25] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- unicode-ccc 0.4.0
     许可（SPDX）：MIT/Apache-2.0
@@ -681,7 +761,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright (c) 2015 The Rust Project Developers
       Copyright © 1991-2026 Unicode, Inc.
-    许可证全文：[T25] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）；[T26] Unicode-3.0（LICENSE-UNICODE）
+    许可证全文：[T26] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）；[T27] Unicode-3.0（LICENSE-UNICODE）
 
 --- unicode-script 0.5.9
     许可（SPDX）：MIT OR Apache-2.0
@@ -689,20 +769,26 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright 2021 The Unicode-rs Developers
       Copyright (c) 2019 Manish Goregaokar
-    许可证全文：[T19] Apache-2.0（LICENSE-APACHE）；[T12] MIT（LICENSE-MIT）
+    许可证全文：[T20] Apache-2.0（LICENSE-APACHE）；[T12] MIT（LICENSE-MIT）
 
 --- unicode-segmentation 1.13.3
     许可（SPDX）：MIT OR Apache-2.0
     来源：crates.io
     版权：
       Copyright (c) 2015 The Rust Project Developers
-    许可证全文：[T25] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
+    许可证全文：[T26] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- usvg 0.45.1
     许可（SPDX）：Apache-2.0 OR MIT
     来源：内置于 third_party/usvg/（经 [patch.crates-io] 替换 crates.io 原包，本仓补丁见该目录 PATCHES.md）
     版权：
       Copyright 2017 the Resvg Authors
+      Copyright 2018 the Resvg Authors
+      Copyright 2022 the Resvg Authors
+      Copyright 2021 the Resvg Authors
+      Copyright 2019 the Resvg Authors
+      Copyright 2024 the Resvg Authors
+      Copyright 2023 the Resvg Authors
     许可证全文：[T6] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- utf_types 1.0.0
@@ -710,7 +796,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：crates.io
     版权：
       Copyright Mozilla Foundation
-    许可证全文：[T27] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
+    许可证全文：[T28] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- utf-8 0.7.6
     许可（SPDX）：MIT OR Apache-2.0
@@ -724,14 +810,14 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：crates.io
     版权：
       Copyright Mozilla Foundation
-    许可证全文：[T28] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
+    许可证全文：[T29] 许可说明（COPYRIGHT）；[T8] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）
 
 --- windows-link 0.2.1
     许可（SPDX）：MIT OR Apache-2.0
     来源：crates.io
     版权：
       Copyright (c) Microsoft Corporation.
-    许可证全文：[T19] Apache-2.0（license-apache-2.0）；[T29] MIT（license-mit）
+    许可证全文：[T20] Apache-2.0（license-apache-2.0）；[T30] MIT（license-mit）
 
 --- writeable 0.5.5
     许可（SPDX）：Unicode-3.0
@@ -739,7 +825,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- xmlwriter 0.1.0
     许可（SPDX）：MIT
@@ -754,7 +840,15 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
+
+--- yoke 0.8.4
+    许可（SPDX）：Unicode-3.0
+    来源：crates.io
+    版权：
+      Copyright © 2020-2024 Unicode, Inc.
+      ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- zerofrom 0.1.8
     许可（SPDX）：Unicode-3.0
@@ -762,7 +856,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- zerovec 0.10.4
     许可（SPDX）：Unicode-3.0
@@ -770,7 +864,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- zmij 1.0.23
     许可（SPDX）：MIT
@@ -780,9 +874,16 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     许可证全文：[T3] MIT（LICENSE-MIT）
 
 ==============================================================================
-2. 仅编译期运行的 crate（过程宏及其独占依赖） — 共 14 个
+2. 仅编译期运行的 crate（过程宏及其独占依赖） — 共 16 个
 （不链接进二进制，但其生成的代码会进入二进制，出于完整性列出）
 ==============================================================================
+
+--- bytemuck_derive 1.12.1
+    许可（SPDX）：Zlib OR Apache-2.0 OR MIT
+    来源：crates.io
+    版权：
+      Copyright (c) 2019 Daniel "Lokathor" Gee.
+    许可证全文：[T8] Apache-2.0（LICENSE-APACHE）；[T10] MIT（LICENSE-MIT）；[T11] Zlib（LICENSE-ZLIB）
 
 --- displaydoc 0.2.7
     许可（SPDX）：MIT OR Apache-2.0
@@ -797,14 +898,14 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- match_token 0.1.0
     许可（SPDX）：MIT OR Apache-2.0
     来源：crates.io
     版权（许可证文件未含版权行，按 Cargo.toml repository 填写）：
       Copyright (c) the match_token authors（https://github.com/servo/html5ever）
-    许可证全文：[T16] MIT（SPDX MIT 标准文本）
+    许可证全文：[T17] MIT（SPDX MIT 标准文本）
     注：crate 包内没有许可证文件，按 Cargo.toml 的 license = "MIT OR Apache-2.0" 采用 SPDX MIT 标准文本（多选一许可，此处选 MIT）
 
 --- proc-macro2 1.0.107
@@ -861,7 +962,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：crates.io
     版权：
       Copyright © 1991-2023 Unicode, Inc.
-    许可证全文：[T6] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）；[T26] Unicode-3.0（LICENSE-UNICODE）
+    许可证全文：[T6] Apache-2.0（LICENSE-APACHE）；[T3] MIT（LICENSE-MIT）；[T27] Unicode-3.0（LICENSE-UNICODE）
 
 --- yoke-derive 0.7.5
     许可（SPDX）：Unicode-3.0
@@ -869,7 +970,15 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
+
+--- yoke-derive 0.8.4
+    许可（SPDX）：Unicode-3.0
+    来源：crates.io
+    版权：
+      Copyright © 2020-2024 Unicode, Inc.
+      ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- zerofrom-derive 0.1.8
     许可（SPDX）：Unicode-3.0
@@ -877,7 +986,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 --- zerovec-derive 0.10.4
     许可（SPDX）：Unicode-3.0
@@ -885,7 +994,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     版权：
       Copyright © 2020-2024 Unicode, Inc.
       ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-    许可证全文：[T14] Unicode-3.0（LICENSE）
+    许可证全文：[T15] Unicode-3.0（LICENSE）
 
 ==============================================================================
 3. 启用 feature `windows-skia`（仅 Windows）时额外链接的 crate — 共 2 个
@@ -897,7 +1006,7 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：crates.io
     版权（许可证文件未含版权行，按 Cargo.toml authors 填写）：
       Copyright (c) LongYinan, Armin Sander
-    许可证全文：[T16] MIT（SPDX MIT 标准文本）
+    许可证全文：[T17] MIT（SPDX MIT 标准文本）
     注：crate 包内没有许可证文件，按 Cargo.toml 的 license = "MIT" 采用 SPDX MIT 标准文本
 
 --- skia-safe 0.158.0
@@ -905,21 +1014,21 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
     来源：crates.io
     版权（许可证文件未含版权行，按 Cargo.toml authors 填写）：
       Copyright (c) Armin Sander
-    许可证全文：[T16] MIT（SPDX MIT 标准文本）
+    许可证全文：[T17] MIT（SPDX MIT 标准文本）
     注：crate 包内没有许可证文件，按 Cargo.toml 的 license = "MIT" 采用 SPDX MIT 标准文本
 
 --- Skia（skia-bindings 下载的预编译静态库，非 crate）
     许可（SPDX）：BSD-3-Clause
     版权：
       Copyright (c) 2011 Google Inc. All rights reserved.
-    许可证全文：[T20] BSD-3-Clause（SPDX 标准文本）
+    许可证全文：[T21] BSD-3-Clause（SPDX 标准文本）
     注：预编译包不在 cargo 缓存中，按 Skia 上游 LICENSE 的 BSD-3-Clause 与 SPDX 标准文本填写；
         skia-safe 默认 features（embed-icudtl、pdf）会把 ICU 数据（Unicode-3.0，见附录 Unicode 全文）
         及 Skia 自带的第三方库编入该静态库，分发 windows-skia 构建时需按所用预编译包的
         第三方许可再核对一次。
 
 ==============================================================================
-4. 内置代码中的额外声明（third_party/rquickjs-sys）
+4. 内置与移植代码中的额外声明（third_party/rquickjs-sys、crates/fl_blur、crates/fl_aaa、crates/fl_engine、third_party/resvg）
 ==============================================================================
 
 --- QuickJS-ng（third_party/rquickjs-sys/quickjs/，编译进 rquickjs-sys）
@@ -929,7 +1038,15 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (c) 2017-2024 Charlie Gordon
       Copyright (c) 2023-2025 Ben Noordhuis
       Copyright (c) 2023-2025 Saúl Ibarra Corretgé
-    许可证全文：[T9]（全文取自 third_party/rquickjs-sys/quickjs/LICENSE）
+      Copyright (c) 2017 Fabrice Bellard
+      Copyright (c) 2018 Charlie Gordon
+      Copyright (c) 2024 Fabrice Bellard
+      Copyright (c) 2017-2018 Fabrice Bellard
+      Copyright (c) 2016-2017 Fabrice Bellard
+      Copyright (c) 2023 Marcin Kolny
+      Copyright (c) 2017-2025 Fabrice Bellard
+      Copyright (c) 2017-2025 Charlie Gordon
+    许可证全文：[T9]（全文取自 third_party/rquickjs-sys/quickjs/LICENSE；版权行另并入 vendor.json 所列编译源文件的文件头）
 
 --- V8 数学函数移植（V8 提交 b601a2347f005e8bfadd32f285df97ffba5cf1bd：third_party/rquickjs-sys/src/det_math.rs 的 acosh / asinh / atanh / cosh / sinh 移植自 src/base/ieee754.cc；quickjs/quickjs.c 的 js_math_hypot 移植自 src/builtins/math.tq）
     许可：BSD-3-Clause
@@ -937,27 +1054,207 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright 2014, the V8 project authors. All rights reserved.
       Copyright 2016 the V8 project authors. All rights reserved.
       Copyright 2019 the V8 project authors. All rights reserved.
-    许可证全文：[T30]（V8 LICENSE 中 BSD-3-Clause 段原文；ieee754.cc 的 fdlibm 部分同时适用下方 Sun fdlibm（SunSoft）声明）
+    许可证全文：[T31]（V8 LICENSE 中 BSD-3-Clause 段原文；ieee754.cc 的 fdlibm 部分同时适用下方 Sun fdlibm（SunSoft）声明）
 
 --- Sun fdlibm（V8 src/base/ieee754.cc 中的 fdlibm 代码，经上条移植进 det_math.rs）
     许可：LicenseRef-Sun-fdlibm（SunSoft 声明）
     版权：
       Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
-    许可证全文：[T31]（V8 ieee754.cc 头部的 fdlibm 原声明）
+    许可证全文：[T32]（V8 ieee754.cc 头部的 fdlibm 原声明）
 
 --- Sun fdlibm（third_party/rquickjs-sys/src/glibc_tanh.rs：glibc 2.43 的 fdlibm s_tanh.c / s_expm1.c，s_expm1.c 含 Naohiko Shimizu/Tokai University 1997 年的修改）
     许可：LicenseRef-Sun-fdlibm（SunPro 声明）
     版权：
       Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
       Modified by Naohiko Shimizu/Tokai University, Japan 1997/08/25, for performance improvement on pipelined processors.
-    许可证全文：[T32]（glibc s_tanh.c / s_expm1.c 头部的 fdlibm 原声明）
+    许可证全文：[T33]（glibc s_tanh.c / s_expm1.c 头部的 fdlibm 原声明）
+
+--- Skia 模糊核与颜色空间转换移植（Skia chrome/m158 提交 70d936b61657a20bd03fe696c77e463d37eedb7d：crates/fl_blur 移植 src/core/SkBlurEngine.cpp、SkMaskBlurFilter.cpp、SkGaussFilter.cpp、SkBlurMask.cpp；third_party/resvg/src/filter/skia_color.rs 移植 src/opts/SkRasterPipeline_opts.h 与 modules/skcms/skcms.cc）
+    许可：BSD-3-Clause
+    版权：
+      Copyright (c) 2011 Google Inc. All rights reserved.
+      Copyright 2006 The Android Open Source Project
+      Copyright 2017 Google LLC
+      Copyright 2018 Google Inc.
+      Copyright 2018 Google LLC
+      Copyright 2024 Google LLC
+    许可证全文：[T23]（全文取自 crates/fl_blur/LICENSE-SKIA（Skia 上游 LICENSE 原文））
+
+--- Skia 路径光栅化与绘制移植（Chrome 158 DEPS 钉的 Skia 提交 3279352fdf1fbbd01a6dd024a52d3f178a6d5f07：crates/fl_aaa 移植 src/core/SkScan_AAAPath.cpp、SkScan_AntiPath.cpp、SkScan_Path.cpp、SkScan_Antihair.cpp、SkScan_Hairline.cpp、SkAnalyticEdge.cpp、SkEdgeBuilder.cpp、SkEdgeClipper.cpp、SkLineClipper.cpp、SkBlitter.cpp、SkBlitter_ARGB32.cpp、SkRasterClip.cpp、SkAAClip.cpp、SkDraw.cpp、SkStroke.cpp、SkGeometry.cpp、SkRRect.cpp、SkContourMeasure.cpp 与 src/utils/SkDashPath.cpp，内置 tiny-skia 经补丁 P3、P4 调用；crates/fl_engine 移植 src/core/SkBitmapProcState.cpp、SkMipmap.cpp、SkBitmapDevice.cpp、SkDraw.cpp、SkPixmap.cpp、SkCanvas.cpp、SkBlitRow_D32.cpp、SkColorData.h、SkSwizzlePriv.h、SkFDot6.h、SkGeometry.cpp、SkContourMeasure.cpp、src/opts/SkRasterPipeline_opts.h、SkBlitRow_opts.h、src/shaders/gradients/SkGradientBaseShader.cpp、src/shaders/SkPictureShader.cpp、src/ports/SkTypeface_fontations.cpp 与 modules/skcms/skcms.cc）
+    许可：BSD-3-Clause
+    版权：
+      Copyright 2006 The Android Open Source Project
+      Copyright 2008 The Android Open Source Project
+      Copyright 2009 The Android Open Source Project
+      Copyright 2010 Google Inc.
+      Copyright 2011 Google Inc.
+      Copyright 2011 The Android Open Source Project
+      Copyright 2012 Google Inc.
+      Copyright 2014 Google Inc.
+      Copyright 2013 Google Inc.
+      Copyright 2014 Google Inc.
+      Copyright 2015 Google Inc.
+      Copyright 2016 Google Inc.
+      Copyright 2016 The Android Open Source Project
+      Copyright 2018 Google Inc.
+      Copyright 2018 Google LLC
+      Copyright 2022 Google LLC
+      Copyright 2023 Google LLC
+    许可证全文：[T23]（全文取自 crates/fl_aaa/LICENSE-SKIA 与 crates/fl_engine/LICENSE-SKIA（同一份 Skia 上游 LICENSE 原文））
+
+--- Chromium / Blink 移植（Chromium 分支 refs/branch-heads/8127，即 Chrome 158：crates/fl_engine 移植或逐项对照实现 ui/gfx/color_conversions.cc、ui/gfx/color_utils.cc、ui/gfx/geometry/cubic_bezier.cc、ui/gfx/geometry/line_f.h、skia/ext/skcms_ext.cc、cc/paint/paint_flags.cc、cc/paint/paint_op.cc、cc/paint/paint_op_buffer.cc、cc/paint/path_effect.cc、cc/tiles/mipmap_util.cc、cc/tiles/software_image_decode_cache.cc、cc/tiles/software_image_decode_cache_utils.cc，以及 third_party/blink/renderer/ 下 core/css/properties/css_color_function_parser.cc、core/css/properties/css_parsing_utils.cc、core/css/style_color.cc、core/css/css_color_mix_value.cc、core/paint/box_painter_base.cc、core/paint/box_decoration_data.cc、core/paint/box_border_painter.cc、core/paint/rounded_inner_rect_clipper.cc、core/paint/contoured_border_geometry.cc、core/style/border_edge.cc、core/layout/geometry/physical_rect.h；文件头另有声明的 platform/graphics/color.cc、platform/graphics/graphics_context.cc、platform/graphics/gradient.cc、platform/graphics/styled_stroke_data.cc、platform/geometry/float_rounded_rect.cc、platform/geometry/layout_unit.h、core/css/css_gradient_value.cc、core/css/resolver/style_builder_converter.cc、core/html/parser/html_srcset_parser.cc 见下一条）
+    许可：BSD-3-Clause
+    版权：
+      Copyright 2015 The Chromium Authors（Chromium LICENSE）
+      Copyright 2012 The Chromium Authors
+      Copyright 2014 The Chromium Authors
+      Copyright 2015 The Chromium Authors
+      Copyright 2016 The Chromium Authors
+      Copyright 2017 The Chromium Authors
+      Copyright 2018 The Chromium Authors
+      Copyright 2020 The Chromium Authors
+      Copyright 2022 The Chromium Authors
+      Copyright 2023 The Chromium Authors
+      Copyright 2024 The Chromium Authors
+      Copyright 2025 The Chromium Authors
+    许可证全文：[T34]（全文取自 crates/fl_engine/LICENSE-CHROMIUM（Chromium 分支 8127 的 LICENSE 原文，去掉注释符号））
+
+--- Blink 中文件头另有声明的上游文件（Chromium 分支 refs/branch-heads/8127，经上条移植进 crates/fl_engine）
+    许可：BSD-2-Clause（Apple、Adobe 声明）与 BSD-3-Clause（Google 声明），逐文件见全文
+    版权：
+      platform/graphics/color.cc：Copyright (C) 2003, 2004, 2005, 2006, 2008 Apple Inc. All rights reserved.
+      platform/graphics/graphics_context.cc：Copyright (C) 2003, 2004, 2005, 2006, 2009 Apple Inc. All rights reserved.；Copyright (C) 2013 Google Inc. All rights reserved.
+      platform/graphics/gradient.cc：Copyright (C) 2006, 2007, 2008, 2010 Apple Inc. All rights reserved.；Copyright (C) 2007 Alp Toker <alp@atoker.com>；Copyright (C) 2013 Google Inc. All rights reserved.
+      core/css/css_gradient_value.cc：Copyright (C) 2008 Apple Inc. All rights reserved.；Copyright (C) 2015 Google Inc. All rights reserved.
+      core/html/parser/html_srcset_parser.cc：Copyright (C) 2013 Apple Inc. All rights reserved.；Copyright (C) 2013 Google Inc. All rights reserved.
+      platform/geometry/float_rounded_rect.cc：Copyright (C) 2013 Adobe Systems Incorporated. All rights reserved.
+      platform/geometry/layout_unit.h：Copyright (c) 2012, Google Inc. All rights reserved.
+      core/css/resolver/style_builder_converter.cc：Copyright (C) 2013 Google Inc. All rights reserved.
+      platform/graphics/styled_stroke_data.cc：Copyright (C) 2013 Google Inc. All rights reserved.
+    许可证全文：[T35]（逐文件照录的文件头声明，取自 crates/fl_engine/LICENSE-BLINK-FILE-HEADERS）
+
+--- Arm optimized-routines 单精度数学函数移植（https://github.com/ARM-software/optimized-routines 提交 38b7e2becbc24c8818186f66497bbe3578e8162c：crates/fl_blur/src/glibc_mathf.rs 的 powf / sinf / cosf / expf / log2f 移植自 math/scalar/ha/powf.c、powf_log2_data.c、exp2f_data.c、expf.c、log2f.c、log2f_data.c、sinf.c、cosf.c，math/scalar/sincosf.h、sincosf_data.c 与 math/powf_common.h、math/math_config.h）
+    许可：MIT OR Apache-2.0 WITH LLVM-exception（按 MIT 使用）
+    版权：
+      Copyright (c) 2017-2026, Arm Limited.
+      Copyright (c) 2018-2026, Arm Limited.
+      Copyright (c) 1999-2022, Arm Limited.
+    许可证全文：[T36]（全文取自 crates/fl_blur/LICENSE-ARM-OPTIMIZED-ROUTINES（上游同一提交的 LICENSE 原文，含 MIT 与 Apache-2.0 WITH LLVM-exception 两段））
+
+--- libjpeg-turbo 解码移植（Chromium 分支 8127 的 DEPS 钉的 chromium/deps/libjpeg_turbo 提交 640f254ad0fa03f6b1f29f89b7dd9366f2f6e533：crates/fl_engine/src/image_decode.rs 移植 src/jidctint.c、jdsample.c、jdcolor.c、jdmaster.c；crates/fl_engine/src/image_jpeg_progressive.rs 移植 src/jdphuff.c、jdinput.c、jdcoefct.c）。This software is based in part on the work of the Independent JPEG Group.
+    许可：IJG
+    版权：
+      jidctint.c：Copyright (C) 1991-1998, Thomas G. Lane.；Modification developed 2002-2018 by Guido Vollbeding.；libjpeg-turbo Modifications: Copyright (C) 2015, 2020, 2022, D. R. Commander.
+      jdsample.c：Copyright (C) 1991-1996, Thomas G. Lane.；libjpeg-turbo Modifications: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB；Copyright (C) 2010, 2015-2016, 2022, 2024, D. R. Commander.；Copyright (C) 2014, MIPS Technologies, Inc., California.；Copyright (C) 2015, Google, Inc.；Copyright (C) 2019-2020, Arm Limited.
+      jdcolor.c：Copyright (C) 1991-1997, Thomas G. Lane.；Modified 2011 by Guido Vollbeding.；libjpeg-turbo Modifications: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB；Copyright (C) 2009, 2011-2012, 2014-2015, 2022, 2024, D. R. Commander.；Copyright (C) 2013, Linaro Limited.
+      jdmaster.c：Copyright (C) 1991-1997, Thomas G. Lane.；Modified 2002-2009 by Guido Vollbeding.；Lossless JPEG Modifications: Copyright (C) 1999, Ken Murchison.；libjpeg-turbo Modifications: Copyright (C) 2009-2011, 2016, 2019, 2022-2024, D. R. Commander.；Copyright (C) 2013, Linaro Limited.；Copyright (C) 2015, Google, Inc.
+      jdphuff.c：Copyright (C) 1995-1997, Thomas G. Lane.；Lossless JPEG Modifications: Copyright (C) 1999, Ken Murchison.；libjpeg-turbo Modifications: Copyright (C) 2015-2016, 2018-2022, D. R. Commander.
+      jdinput.c：Copyright (C) 1991-1997, Thomas G. Lane.；Lossless JPEG Modifications: Copyright (C) 1999, Ken Murchison.；libjpeg-turbo Modifications: Copyright (C) 2010, 2016, 2018, 2022, 2024, D. R. Commander.；Copyright (C) 2015, Google, Inc.
+      jdcoefct.c：Copyright (C) 1994-1997, Thomas G. Lane.；libjpeg-turbo Modifications: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB；Copyright (C) 2010, 2015-2016, 2019-2020, 2022-2023, D. R. Commander.；Copyright (C) 2015, 2020, Google, Inc.
+    许可证全文：[T37]（全文取自 crates/fl_engine/LICENSE-IJG（上游同一提交的 README.ijg 原文，IJG 许可要求随源码附带）；移植是用 Rust 重写，对原文件的改动即上述逐文件对应）
+
+--- libwebp 解码移植（Chromium 分支 8127 的 DEPS 钉的 webm/libwebp 提交 68dd1c3040d500f56fe7ffb754b1813fb64b5887：crates/fl_engine/src/image_webp.rs 移植 src/demux/demux.c、src/dec/vp8_dec.c、tree_dec.c、quant_dec.c、frame_dec.c、vp8l_dec.c、alpha_dec.c，src/dsp/dec.c、upsampling.c、yuv.h、lossless.c、filters.c、alpha_processing.c 与 src/utils/huffman_utils.c）
+    许可：BSD-3-Clause
+    版权：
+      Copyright (c) 2010, Google Inc. All rights reserved.
+      Copyright 2010 Google Inc. All Rights Reserved.
+      Copyright 2011 Google Inc. All Rights Reserved.
+      Copyright 2012 Google Inc. All Rights Reserved.
+      Copyright 2013 Google Inc. All Rights Reserved.
+    许可证全文：[T38]（全文取自 crates/fl_engine/LICENSE-LIBWEBP（上游同一提交的 COPYING 原文））
+
+--- QuickJS-ng 日期串解析移植（crates/fl_script/src/dom_shim.js 的日期串解析移植自 QuickJS-ng 0.11 quickjs.c 的 js_Date_parse 及其时区缩写表）
+    许可：MIT
+    版权：
+      Copyright (c) 2017-2024 Fabrice Bellard
+      Copyright (c) 2017-2024 Charlie Gordon
+      Copyright (c) 2023-2025 Ben Noordhuis
+      Copyright (c) 2023-2025 Saúl Ibarra Corretgé
+    许可证全文：[T9]（全文取自 third_party/rquickjs-sys/quickjs/LICENSE（与上文 QuickJS-ng 条目同一份））
+
+--- WHATWG HTML Living Standard §15 Rendering 的建议样式（https://html.spec.whatwg.org/multipage/rendering.html：crates/fl_engine/src/style.rs 的 UA_STYLESHEET 以其列表、表格、表单控件与 select 等规则为底，crates/fl_engine/src/quirks_sheet.rs 按其 quirks 模式规则实现）
+    许可：CC-BY-4.0（规范文本）；并入源代码的部分按 WHATWG 声明改用 BSD-3-Clause
+    版权：
+      Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
+    许可证全文：[T21]（规范页脚声明：本作品以 Creative Commons Attribution 4.0 International License（https://creativecommons.org/licenses/by/4.0/）发布，并入源代码的部分改按 BSD 3-Clause License；此处附 BSD-3-Clause 全文，署名行取规范页脚）
 
 ==============================================================================
-5. 编入二进制的数据文件（crates/fl_engine/data/*，按各目录 LICENSE）
+5. 编入二进制的数据文件（crates/fl_engine/data/*，按各目录 LICENSE / LICENSE.*）
 ==============================================================================
+
+--- crates/fl_engine/data/burmese
+    许可证全文：[T39]（crates/fl_engine/data/burmese/LICENSE 原文）
+    版权：
+      Copyright © 2016-2025 Unicode, Inc.
+      Copyright (c) 1995-2016 International Business Machines Corporation and others
+      Copyright (C) 2006-2008, Google Inc.
+      Copyright (c) 1999 TaBE Project.
+      Copyright (c) 1999 Pai-Hsiang Hsiao.
+      Copyright (c) 1999 Computer Systems and Communication Lab,
+      Copyright 1996 Chih-Hao Tsai @ Beckman Institute,
+      Copyright 2000, 2001, 2002, 2003 Nara Institute of Science
+      Copyright (C) 2016 and later: Unicode, Inc. and others.
+      Copyright (c) 2015 International Business Machines Corporation
+      Copyright (C) 2013 Brian Eugene Wilson, Robert Martin Campbell.
+      Copyright (c) 2014 International Business Machines Corporation
+      Copyright (c) 2013, LeRoy Benjamin Sharon
+      Copyright 2006-2011, the V8 project authors. All rights reserved.
+      Copyright (c) 2013-2022 Niels Lohmann
+      Copyright © 2004 Scott James Remnant <scott@netsplit.com>.
+      Copyright © 2012-2015 Dan Nicholson <dbn.lists@gmail.com>
+      Copyright 1991 by the Massachusetts Institute of Technology
+      Copyright (c) 1997-date Stuart Langridge
+
+--- crates/fl_engine/data/hyphenation/LICENSE.de-1996
+    许可证全文：[T40]（crates/fl_engine/data/hyphenation/LICENSE.de-1996 原文）
+    版权：
+      Copyright (c) 2013-2017
+
+--- crates/fl_engine/data/hyphenation/LICENSE.en-gb
+    许可证全文：[T41]（crates/fl_engine/data/hyphenation/LICENSE.en-gb 原文）
+    版权：
+      Copyright (c) 1996 Dominik Wujastyk.
+
+--- crates/fl_engine/data/hyphenation/LICENSE.en-us
+    许可证全文：[T42]（crates/fl_engine/data/hyphenation/LICENSE.en-us 原文）
+    版权：
+      Copyright 2008 TeX Users Group.
+      Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken.
+
+--- crates/fl_engine/data/hyphenation/LICENSE.es
+    许可证全文：[T43]（crates/fl_engine/data/hyphenation/LICENSE.es 原文）
+    版权：
+      Copyright (c) 1993, 1997 Javier Bezos
+      Copyright (c) 2001-2015 Javier Bezos and CervanTeX
+
+--- crates/fl_engine/data/hyphenation/LICENSE.fr
+    许可证全文：[T3]（crates/fl_engine/data/hyphenation/LICENSE.fr 原文）
+    版权：
+      Copyright (C) 1994-2002 Daniel Flipo, Bernard Gaulle.
+
+--- crates/fl_engine/data/hyphenation/LICENSE.it
+    许可证全文：[T44]（crates/fl_engine/data/hyphenation/LICENSE.it 原文）
+    版权：
+      Copyright (C) 2008-2011 Claudio Beccari
+
+--- crates/fl_engine/data/hyphenation/LICENSE.nl
+    许可证全文：[T45]（crates/fl_engine/data/hyphenation/LICENSE.nl 原文）
+    版权：
+      Copyright (c) 2020, OpenTaal
+
+--- crates/fl_engine/data/hyphenation/LICENSE.pt
+    许可证全文：[T46]（crates/fl_engine/data/hyphenation/LICENSE.pt 原文）
+    版权：
+      Copyright (c) 1987, Pedro J. de Rezende (rezende@ic.unicamp.br) and J.Joao Dias Almeida (jj@di.uminho.pt)
+
+--- crates/fl_engine/data/hyphenation-ru
+    仅在启用 cargo feature `hyphenation-lgpl` 时编入（默认不编入）
+    许可证全文：[T47]（crates/fl_engine/data/hyphenation-ru/LICENSE 原文）
+    版权：
+      Copyright (C) 1991, 1999 Free Software Foundation, Inc.
 
 --- crates/fl_engine/data/khmer
-    许可证全文：[T33]（crates/fl_engine/data/khmer/LICENSE 原文）
+    许可证全文：[T39]（crates/fl_engine/data/khmer/LICENSE 原文）
     版权：
       Copyright © 2016-2025 Unicode, Inc.
       Copyright (c) 1995-2016 International Business Machines Corporation and others
@@ -980,7 +1277,30 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (c) 1997-date Stuart Langridge
 
 --- crates/fl_engine/data/lao
-    许可证全文：[T33]（crates/fl_engine/data/lao/LICENSE 原文）
+    许可证全文：[T39]（crates/fl_engine/data/lao/LICENSE 原文）
+    版权：
+      Copyright © 2016-2025 Unicode, Inc.
+      Copyright (c) 1995-2016 International Business Machines Corporation and others
+      Copyright (C) 2006-2008, Google Inc.
+      Copyright (c) 1999 TaBE Project.
+      Copyright (c) 1999 Pai-Hsiang Hsiao.
+      Copyright (c) 1999 Computer Systems and Communication Lab,
+      Copyright 1996 Chih-Hao Tsai @ Beckman Institute,
+      Copyright 2000, 2001, 2002, 2003 Nara Institute of Science
+      Copyright (C) 2016 and later: Unicode, Inc. and others.
+      Copyright (c) 2015 International Business Machines Corporation
+      Copyright (C) 2013 Brian Eugene Wilson, Robert Martin Campbell.
+      Copyright (c) 2014 International Business Machines Corporation
+      Copyright (c) 2013, LeRoy Benjamin Sharon
+      Copyright 2006-2011, the V8 project authors. All rights reserved.
+      Copyright (c) 2013-2022 Niels Lohmann
+      Copyright © 2004 Scott James Remnant <scott@netsplit.com>.
+      Copyright © 2012-2015 Dan Nicholson <dbn.lists@gmail.com>
+      Copyright 1991 by the Massachusetts Institute of Technology
+      Copyright (c) 1997-date Stuart Langridge
+
+--- crates/fl_engine/data/thai
+    许可证全文：[T39]（crates/fl_engine/data/thai/LICENSE 原文）
     版权：
       Copyright © 2016-2025 Unicode, Inc.
       Copyright (c) 1995-2016 International Business Machines Corporation and others
@@ -1228,7 +1548,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 [T3] MIT
-适用于：adler2 2.0.1、allocator-api2 0.2.22、arrayvec 0.7.9、bitflags 1.3.2、bitflags 2.13.2、block-buffer 0.10.4、cfg-if 1.0.5、cpufeatures 0.2.17、crypto-common 0.1.7、data-url 0.3.2、digest 0.10.7、equivalent 1.0.3、flate2 1.1.11、float-cmp 0.9.0、futf 0.1.5、hashbrown 0.16.1、html5ever 0.29.1、itoa 1.0.19、kurbo 0.11.3、libc 0.2.191、lock_api 0.4.14、log 0.4.35、markup5ever 0.14.1、new_debug_unreachable 1.0.6、parking_lot_core 0.9.12、parking_lot 0.12.5、pico-args 0.5.0、png 0.17.16、resvg 0.45.1、scopeguard 1.2.0、serde_core 1.0.230、serde_json 1.0.157、serde 1.0.230、sha2 0.10.9、siphasher 1.0.5、smallvec 1.16.6、stable_deref_trait 1.2.1、strict-num 0.1.1、string_cache 0.8.9、svgtypes 0.15.3、tendril 0.4.3、ttf-parser 0.25.1、unicode-bidi 0.3.18、unicode-properties 0.1.5、unicode-segmentation 1.13.3、usvg 0.45.1、utf_types 1.0.0、utf-8 0.7.6、utf8_iter 1.1.0、zmij 1.0.23、displaydoc 0.2.7、proc-macro2 1.0.107、quote 1.0.47、serde_derive 1.0.230、syn 2.0.119、syn 3.0.10、synstructure 0.13.2、synstructure 0.14.0、unicode-ident 1.0.27
+适用于：adler2 2.0.1、allocator-api2 0.2.22、arrayvec 0.7.9、bitflags 1.3.2、bitflags 2.13.2、block-buffer 0.10.4、cfg-if 1.0.5、cpufeatures 0.2.17、crypto-common 0.1.7、data-url 0.3.2、digest 0.10.7、equivalent 1.0.3、flate2 1.1.11、float-cmp 0.9.0、font-types 0.12.6、futf 0.1.5、hashbrown 0.16.1、html5ever 0.29.1、itoa 1.0.19、kurbo 0.11.3、libc 0.2.191、lock_api 0.4.14、log 0.4.35、markup5ever 0.14.1、new_debug_unreachable 1.0.6、once_cell 1.21.4、parking_lot_core 0.9.12、parking_lot 0.12.5、pico-args 0.5.0、png 0.17.16、read-fonts 0.45.0、resvg 0.45.1、scopeguard 1.2.0、serde_core 1.0.230、serde_json 1.0.157、serde 1.0.230、sha2 0.10.9、siphasher 1.0.5、skrifa 0.48.0、smallvec 1.16.6、stable_deref_trait 1.2.1、strict-num 0.1.1、string_cache 0.8.9、svgtypes 0.15.3、tendril 0.4.3、ttf-parser 0.25.1、unicode-bidi 0.3.18、unicode-properties 0.1.5、unicode-segmentation 1.13.3、usvg 0.45.1、utf_types 1.0.0、utf-8 0.7.6、utf8_iter 1.1.0、zmij 1.0.23、displaydoc 0.2.7、proc-macro2 1.0.107、quote 1.0.47、serde_derive 1.0.230、syn 2.0.119、syn 3.0.10、synstructure 0.13.2、synstructure 0.14.0、unicode-ident 1.0.27、crates/fl_engine/data/hyphenation/LICENSE.fr
 ------------------------------------------------------------------------------
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1512,7 +1832,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 [T8] Apache-2.0
-适用于：arrayvec 0.7.9、base64 0.22.1、bitflags 1.3.2、bitflags 2.13.2、block-buffer 0.10.4、bytemuck 1.25.2、cfg-if 1.0.5、cpufeatures 0.2.17、crypto-common 0.1.7、data-url 0.3.2、digest 0.10.7、equivalent 1.0.3、flate2 1.1.11、futf 0.1.5、hashbrown 0.16.1、html5ever 0.29.1、kurbo 0.11.3、lock_api 0.4.14、log 0.4.35、markup5ever 0.14.1、parking_lot_core 0.9.12、parking_lot 0.12.5、png 0.17.16、roxmltree 0.20.0、scopeguard 1.2.0、sha2 0.10.9、simplecss 0.2.2、siphasher 1.0.5、smallvec 1.16.6、stable_deref_trait 1.2.1、string_cache 0.8.9、svgtypes 0.15.3、tendril 0.4.3、ttf-parser 0.25.1、unicode-bidi-mirroring 0.4.0、unicode-bidi 0.3.18、unicode-ccc 0.4.0、unicode-properties 0.1.5、unicode-segmentation 1.13.3、utf_types 1.0.0、utf8_iter 1.1.0、displaydoc 0.2.7
+适用于：arrayvec 0.7.9、base64 0.22.1、bitflags 1.3.2、bitflags 2.13.2、block-buffer 0.10.4、bytemuck 1.25.2、cfg-if 1.0.5、cpufeatures 0.2.17、crypto-common 0.1.7、data-url 0.3.2、digest 0.10.7、equivalent 1.0.3、flate2 1.1.11、futf 0.1.5、hashbrown 0.16.1、html5ever 0.29.1、kurbo 0.11.3、lock_api 0.4.14、log 0.4.35、markup5ever 0.14.1、once_cell 1.21.4、parking_lot_core 0.9.12、parking_lot 0.12.5、png 0.17.16、roxmltree 0.20.0、scopeguard 1.2.0、sha2 0.10.9、simplecss 0.2.2、siphasher 1.0.5、smallvec 1.16.6、stable_deref_trait 1.2.1、string_cache 0.8.9、svgtypes 0.15.3、tendril 0.4.3、ttf-parser 0.25.1、unicode-bidi-mirroring 0.4.0、unicode-bidi 0.3.18、unicode-ccc 0.4.0、unicode-properties 0.1.5、unicode-segmentation 1.13.3、utf_types 1.0.0、utf8_iter 1.1.0、bytemuck_derive 1.12.1、displaydoc 0.2.7
 ------------------------------------------------------------------------------
                               Apache License
                         Version 2.0, January 2004
@@ -1717,7 +2037,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 [T9] MIT
-适用于：base64 0.22.1、generic-array 0.14.7、memchr 2.8.4、phf_shared 0.11.3、phf 0.11.3、roxmltree 0.20.0、rustybuzz 0.20.1、simplecss 0.2.2、typenum 1.20.1、unicode-bidi-mirroring 0.4.0、unicode-ccc 0.4.0、xmlwriter 0.1.0、QuickJS-ng
+适用于：base64 0.22.1、generic-array 0.14.7、memchr 2.8.4、phf_shared 0.11.3、phf 0.11.3、roxmltree 0.20.0、rustybuzz 0.20.1、simplecss 0.2.2、typenum 1.20.1、unicode-bidi-mirroring 0.4.0、unicode-ccc 0.4.0、xmlwriter 0.1.0、QuickJS-ng、QuickJS-ng（fl_script dom_shim.js 的移植代码）
 ------------------------------------------------------------------------------
 The MIT License (MIT)
 
@@ -1742,7 +2062,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 [T10] MIT
-适用于：bytemuck 1.25.2
+适用于：bytemuck 1.25.2、bytemuck_derive 1.12.1
 ------------------------------------------------------------------------------
 MIT License
 
@@ -1755,7 +2075,7 @@ The above copyright notice and this permission notice (including the next paragr
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 [T11] Zlib
-适用于：bytemuck 1.25.2、foldhash 0.2.0、miniz_oxide 0.8.9、miniz_oxide 0.9.1
+适用于：bytemuck 1.25.2、foldhash 0.2.0、miniz_oxide 0.8.9、miniz_oxide 0.9.1、bytemuck_derive 1.12.1
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
 
@@ -1999,8 +2319,79 @@ SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
-[T14] Unicode-3.0
-适用于：icu_collections 1.5.0、icu_locid_transform_data 1.5.1、icu_locid_transform 1.5.0、icu_locid 1.5.0、icu_properties_data 1.5.1、icu_properties 1.5.1、icu_provider 1.5.0、icu_segmenter_data 1.5.1、icu_segmenter 1.5.0、litemap 0.7.5、tinystr 0.7.6、writeable 0.5.5、yoke 0.7.5、zerofrom 0.1.8、zerovec 0.10.4、icu_provider_macros 1.5.0、yoke-derive 0.7.5、zerofrom-derive 0.1.8、zerovec-derive 0.10.4
+[T14] Apache-2.0
+适用于：font-types 0.12.6、read-fonts 0.45.0、skrifa 0.48.0
+------------------------------------------------------------------------------
+Apache License
+
+Version 2.0, January 2004
+
+http://www.apache.org/licenses/
+
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+1. Definitions.
+
+"License" shall mean the terms and conditions for use, reproduction, and distribution as defined by Sections 1 through 9 of this document.
+
+"Licensor" shall mean the copyright owner or entity authorized by the copyright owner that is granting the License.
+
+"Legal Entity" shall mean the union of the acting entity and all other entities that control, are controlled by, or are under common control with that entity. For the purposes of this definition, "control" means (i) the power, direct or indirect, to cause the direction or management of such entity, whether by contract or otherwise, or (ii) ownership of fifty percent (50%) or more of the outstanding shares, or (iii) beneficial ownership of such entity.
+
+"You" (or "Your") shall mean an individual or Legal Entity exercising permissions granted by this License.
+
+"Source" form shall mean the preferred form for making modifications, including but not limited to software source code, documentation source, and configuration files.
+
+"Object" form shall mean any form resulting from mechanical transformation or translation of a Source form, including but not limited to compiled object code, generated documentation, and conversions to other media types.
+
+"Work" shall mean the work of authorship, whether in Source or Object form, made available under the License, as indicated by a copyright notice that is included in or attached to the work (an example is provided in the Appendix below).
+
+"Derivative Works" shall mean any work, whether in Source or Object form, that is based on (or derived from) the Work and for which the editorial revisions, annotations, elaborations, or other modifications represent, as a whole, an original work of authorship. For the purposes of this License, Derivative Works shall not include works that remain separable from, or merely link (or bind by name) to the interfaces of, the Work and Derivative Works thereof.
+
+"Contribution" shall mean any work of authorship, including the original version of the Work and any modifications or additions to that Work or Derivative Works thereof, that is intentionally submitted to Licensor for inclusion in the Work by the copyright owner or by an individual or Legal Entity authorized to submit on behalf of the copyright owner. For the purposes of this definition, "submitted" means any form of electronic, verbal, or written communication sent to the Licensor or its representatives, including but not limited to communication on electronic mailing lists, source code control systems, and issue tracking systems that are managed by, or on behalf of, the Licensor for the purpose of discussing and improving the Work, but excluding communication that is conspicuously marked or otherwise designated in writing by the copyright owner as "Not a Contribution."
+
+"Contributor" shall mean Licensor and any individual or Legal Entity on behalf of whom a Contribution has been received by Licensor and subsequently incorporated within the Work.
+
+2. Grant of Copyright License. Subject to the terms and conditions of this License, each Contributor hereby grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare Derivative Works of, publicly display, publicly perform, sublicense, and distribute the Work and such Derivative Works in Source or Object form.
+
+3. Grant of Patent License. Subject to the terms and conditions of this License, each Contributor hereby grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable (except as stated in this section) patent license to make, have made, use, offer to sell, sell, import, and otherwise transfer the Work, where such license applies only to those patent claims licensable by such Contributor that are necessarily infringed by their Contribution(s) alone or by combination of their Contribution(s) with the Work to which such Contribution(s) was submitted. If You institute patent litigation against any entity (including a cross-claim or counterclaim in a lawsuit) alleging that the Work or a Contribution incorporated within the Work constitutes direct or contributory patent infringement, then any patent licenses granted to You under this License for that Work shall terminate as of the date such litigation is filed.
+
+4. Redistribution. You may reproduce and distribute copies of the Work or Derivative Works thereof in any medium, with or without modifications, and in Source or Object form, provided that You meet the following conditions:
+
+You must give any other recipients of the Work or Derivative Works a copy of this License; and
+You must cause any modified files to carry prominent notices stating that You changed the files; and
+You must retain, in the Source form of any Derivative Works that You distribute, all copyright, patent, trademark, and attribution notices from the Source form of the Work, excluding those notices that do not pertain to any part of the Derivative Works; and
+If the Work includes a "NOTICE" text file as part of its distribution, then any Derivative Works that You distribute must include a readable copy of the attribution notices contained within such NOTICE file, excluding those notices that do not pertain to any part of the Derivative Works, in at least one of the following places: within a NOTICE text file distributed as part of the Derivative Works; within the Source form or documentation, if provided along with the Derivative Works; or, within a display generated by the Derivative Works, if and wherever such third-party notices normally appear. The contents of the NOTICE file are for informational purposes only and do not modify the License. You may add Your own attribution notices within Derivative Works that You distribute, alongside or as an addendum to the NOTICE text from the Work, provided that such additional attribution notices cannot be construed as modifying the License.
+
+You may add Your own copyright statement to Your modifications and may provide additional or different license terms and conditions for use, reproduction, or distribution of Your modifications, or for any such Derivative Works as a whole, provided Your use, reproduction, and distribution of the Work otherwise complies with the conditions stated in this License.
+5. Submission of Contributions. Unless You explicitly state otherwise, any Contribution intentionally submitted for inclusion in the Work by You to the Licensor shall be under the terms and conditions of this License, without any additional terms or conditions. Notwithstanding the above, nothing herein shall supersede or modify the terms of any separate license agreement you may have executed with Licensor regarding such Contributions.
+
+6. Trademarks. This License does not grant permission to use the trade names, trademarks, service marks, or product names of the Licensor, except as required for reasonable and customary use in describing the origin of the Work and reproducing the content of the NOTICE file.
+
+7. Disclaimer of Warranty. Unless required by applicable law or agreed to in writing, Licensor provides the Work (and each Contributor provides its Contributions) on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied, including, without limitation, any warranties or conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A PARTICULAR PURPOSE. You are solely responsible for determining the appropriateness of using or redistributing the Work and assume any risks associated with Your exercise of permissions under this License.
+
+8. Limitation of Liability. In no event and under no legal theory, whether in tort (including negligence), contract, or otherwise, unless required by applicable law (such as deliberate and grossly negligent acts) or agreed to in writing, shall any Contributor be liable to You for damages, including any direct, indirect, special, incidental, or consequential damages of any character arising as a result of this License or out of the use or inability to use the Work (including but not limited to damages for loss of goodwill, work stoppage, computer failure or malfunction, or any and all other commercial damages or losses), even if such Contributor has been advised of the possibility of such damages.
+
+9. Accepting Warranty or Additional Liability. While redistributing the Work or Derivative Works thereof, You may choose to offer, and charge a fee for, acceptance of support, warranty, indemnity, or other liability obligations and/or rights consistent with this License. However, in accepting such obligations, You may act only on Your own behalf and on Your sole responsibility, not on behalf of any other Contributor, and only if You agree to indemnify, defend, and hold each Contributor harmless for any liability incurred by, or claims asserted against, such Contributor by reason of your accepting any such warranty or additional liability.
+
+END OF TERMS AND CONDITIONS
+
+<版权行：见引用本文本的各条目>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+[T15] Unicode-3.0
+适用于：icu_collections 1.5.0、icu_locid_transform_data 1.5.1、icu_locid_transform 1.5.0、icu_locid 1.5.0、icu_properties_data 1.5.1、icu_properties 1.5.1、icu_provider 1.5.0、icu_segmenter_data 1.5.1、icu_segmenter 1.5.0、litemap 0.7.5、tinystr 0.7.6、writeable 0.5.5、yoke 0.7.5、yoke 0.8.4、zerofrom 0.1.8、zerovec 0.10.4、icu_provider_macros 1.5.0、yoke-derive 0.7.5、yoke-derive 0.8.4、zerofrom-derive 0.1.8、zerovec-derive 0.10.4
 ------------------------------------------------------------------------------
 UNICODE LICENSE V3
 
@@ -2049,7 +2440,7 @@ SPDX-License-Identifier: Unicode-3.0
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 <版权行：见引用本文本的各条目>
 
-[T15] Apache-2.0
+[T16] Apache-2.0
 适用于：libm 0.2.16
 ------------------------------------------------------------------------------
 rust-lang/libm as a whole is available for use under the MIT license:
@@ -2311,7 +2702,7 @@ have been licensed under extremely permissive terms.
 
 Copyright notices are retained in src/* files where relevant.
 
-[T16] MIT
+[T17] MIT
 适用于：mac 0.1.1、rquickjs-core 0.11.0、match_token 0.1.0、skia-bindings 0.158.0、skia-safe 0.158.0
 ------------------------------------------------------------------------------
 MIT License
@@ -2336,14 +2727,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-[T17] 许可说明
+[T18] 许可说明
 适用于：memchr 2.8.4
 ------------------------------------------------------------------------------
 This project is dual-licensed under the Unlicense and MIT licenses.
 
 You may use this code under the terms of either license.
 
-[T18] Unlicense
+[T19] Unlicense
 适用于：memchr 2.8.4
 ------------------------------------------------------------------------------
 This is free and unencumbered software released into the public domain.
@@ -2371,7 +2762,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 For more information, please refer to <http://unlicense.org/>
 
-[T19] Apache-2.0
+[T20] Apache-2.0
 适用于：pxfm 0.1.30、typenum 1.20.1、unicode-script 0.5.9、windows-link 0.2.1
 ------------------------------------------------------------------------------
                                  Apache License
@@ -2576,8 +2967,8 @@ For more information, please refer to <http://unlicense.org/>
    See the License for the specific language governing permissions and
    limitations under the License.
 
-[T20] BSD-3-Clause
-适用于：pxfm 0.1.30、Skia（windows-skia 预编译库）
+[T21] BSD-3-Clause
+适用于：pxfm 0.1.30、WHATWG HTML 规范（fl_engine UA 样式表）、Skia（windows-skia 预编译库）
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
 
@@ -2606,7 +2997,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-[T21] 许可说明
+[T22] 许可说明
 适用于：siphasher 1.0.5
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
@@ -2617,8 +3008,8 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 option.
 
-[T22] BSD-3-Clause
-适用于：tiny-skia-path 0.11.4、tiny-skia 0.11.4
+[T23] BSD-3-Clause
+适用于：tiny-skia-path 0.11.4、tiny-skia 0.11.4、Skia（fl_blur 与 resvg 补丁 P4 的移植代码）、Skia（fl_aaa 的移植代码）
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
 <版权行：见引用本文本的各条目>
@@ -2651,12 +3042,12 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-[T23] 许可说明
+[T24] 许可说明
 适用于：typenum 1.20.1
 ------------------------------------------------------------------------------
 MIT OR Apache-2.0
 
-[T24] 许可说明
+[T25] 许可说明
 适用于：unicode-bidi 0.3.18
 ------------------------------------------------------------------------------
 This project is copyright 2015, The Servo Project Developers (given in the
@@ -2668,7 +3059,7 @@ http://opensource.org/licenses/MIT>, at your option. All files in the project
 carrying such notice may not be copied, modified, or distributed except
 according to those terms.
 
-[T25] 许可说明
+[T26] 许可说明
 适用于：unicode-properties 0.1.5、unicode-segmentation 1.13.3
 ------------------------------------------------------------------------------
 Licensed under the Apache License, Version 2.0
@@ -2679,7 +3070,7 @@ at your option. All files in the project carrying such
 notice may not be copied, modified, or distributed except
 according to those terms.
 
-[T26] Unicode-3.0
+[T27] Unicode-3.0
 适用于：unicode-properties 0.1.5、unicode-ident 1.0.27
 ------------------------------------------------------------------------------
 UNICODE LICENSE V3
@@ -2722,7 +3113,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
-[T27] 许可说明
+[T28] 许可说明
 适用于：utf_types 1.0.0
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
@@ -2746,7 +3137,7 @@ limitations under the Licenses.
 Test code is dedicated to the Public Domain when so designated (see
 the individual files for PD/CC0-dedicated sections).
 
-[T28] 许可说明
+[T29] 许可说明
 适用于：utf8_iter 1.1.0
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
@@ -2792,7 +3183,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
-[T29] MIT
+[T30] MIT
 适用于：windows-link 0.2.1
 ------------------------------------------------------------------------------
     MIT License
@@ -2817,7 +3208,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
-[T30] BSD-3-Clause
+[T31] BSD-3-Clause
 适用于：V8
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
@@ -2847,7 +3238,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-[T31] Sun-fdlibm
+[T32] Sun-fdlibm
 适用于：Sun fdlibm（V8 ieee754.cc）
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
@@ -2857,7 +3248,7 @@ Permission to use, copy, modify, and distribute this
 software is freely granted, provided that this notice
 is preserved.
 
-[T32] Sun-fdlibm
+[T33] Sun-fdlibm
 适用于：Sun fdlibm（glibc s_tanh.c / s_expm1.c）
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
@@ -2867,8 +3258,854 @@ Permission to use, copy, modify, and distribute this
 software is freely granted, provided that this notice
 is preserved.
 
-[T33] Unicode-3.0
-适用于：crates/fl_engine/data/khmer、crates/fl_engine/data/lao
+[T34] BSD-3-Clause
+适用于：Chromium（fl_engine 的移植代码）
+------------------------------------------------------------------------------
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+[T35] BSD-2-Clause / BSD-3-Clause（逐文件）
+适用于：Blink 文件头声明（fl_engine 的移植代码）
+------------------------------------------------------------------------------
+Chromium（分支 refs/branch-heads/8127）中文件头另有声明、不是「The Chromium Authors」BSD 声明的上游文件，
+fushi-layout 的 crates/fl_engine 按下列文件移植或对照实现了部分逻辑。以下逐个照录其文件头声明原文（去掉注释符号）。
+
+==============================================================================
+third_party/blink/renderer/platform/graphics/color.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE COMPUTER, INC. ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE COMPUTER, INC. OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/graphics/graphics_context.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/graphics/gradient.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE COMPUTER, INC. ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE COMPUTER, INC. OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/core/css/css_gradient_value.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE COMPUTER, INC. ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE COMPUTER, INC. OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/core/html/parser/html_srcset_parser.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+    * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/geometry/float_rounded_rect.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above
+   copyright notice, this list of conditions and the following
+   disclaimer.
+2. Redistributions in binary form must reproduce the above
+   copyright notice, this list of conditions and the following
+   disclaimer in the documentation and/or other materials
+   provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/geometry/layout_unit.h
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+    * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/core/css/resolver/style_builder_converter.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+    * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+third_party/blink/renderer/platform/graphics/styled_stroke_data.cc
+==============================================================================
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+[T36] MIT OR Apache-2.0 WITH LLVM-exception
+适用于：Arm optimized-routines（fl_blur glibc_mathf 的移植代码）
+------------------------------------------------------------------------------
+MIT OR Apache-2.0 WITH LLVM-exception
+=====================================
+
+
+MIT License
+-----------
+
+<版权行：见引用本文本的各条目>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+Apache-2.0 WITH LLVM-exception
+------------------------------
+
+                                Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+    TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+    1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+    2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+    3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+    4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+    5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+    6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+    7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+    8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+    9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+    END OF TERMS AND CONDITIONS
+
+    APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+    Copyright [yyyy] [name of copyright owner]
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+
+--- LLVM Exceptions to the Apache 2.0 License ----
+
+As an exception, if, as a result of your compiling your source code, portions
+of this Software are embedded into an Object form of such source code, you
+may redistribute such embedded portions in such Object form without complying
+with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
+
+In addition, if you combine or link compiled forms of this Software with
+software that is licensed under the GPLv2 ("Combined Software") and if a
+court of competent jurisdiction determines that the patent provision (Section
+3), the indemnity provision (Section 9) or other Section of the License
+conflicts with the conditions of the GPLv2, you may retroactively and
+prospectively choose to deem waived or otherwise exclude such Section(s) of
+the License, but only in their entirety and only with respect to the Combined
+Software.
+
+[T37] IJG
+适用于：libjpeg-turbo（fl_engine JPEG 解码的移植代码）
+------------------------------------------------------------------------------
+libjpeg-turbo note:  This file has been modified by The libjpeg-turbo Project
+to include only information relevant to libjpeg-turbo, to wordsmith certain
+sections, and to remove impolitic language that existed in the libjpeg v8
+README.  It is included only for reference.  Please see README.md for
+information specific to libjpeg-turbo.
+
+
+The Independent JPEG Group's JPEG software
+==========================================
+
+This distribution contains a release of the Independent JPEG Group's free JPEG
+software.  You are welcome to redistribute this software and to use it for any
+purpose, subject to the conditions under LEGAL ISSUES, below.
+
+This software is the work of Tom Lane, Guido Vollbeding, Philip Gladstone,
+Bill Allombert, Jim Boucher, Lee Crocker, Bob Friesenhahn, Ben Jackson,
+Julian Minguillon, Luis Ortiz, George Phillips, Davide Rossi, Ge' Weijers,
+and other members of the Independent JPEG Group.
+
+IJG is not affiliated with the ISO/IEC JTC1/SC29/WG1 standards committee
+(also known as JPEG, together with ITU-T SG16).
+
+
+DOCUMENTATION ROADMAP
+=====================
+
+This file contains the following sections:
+
+OVERVIEW            General description of JPEG and the IJG software.
+LEGAL ISSUES        Copyright, lack of warranty, terms of distribution.
+REFERENCES          Where to learn more about JPEG.
+ARCHIVE LOCATIONS   Where to find newer versions of this software.
+FILE FORMAT WARS    Software *not* to get.
+TO DO               Plans for future IJG releases.
+
+Other documentation files in the distribution are:
+
+User documentation:
+  doc/usage.txt         Usage instructions for cjpeg, djpeg, jpegtran,
+                        rdjpgcom, and wrjpgcom.
+  doc/*.1               Unix-style man pages for programs (same info as
+                        usage.txt).
+  doc/wizard.txt        Advanced usage instructions for JPEG wizards only.
+  doc/change.log        Version-to-version change highlights.
+Programmer and internal documentation:
+  doc/libjpeg.txt       How to use the JPEG library in your own programs.
+  src/example.c         Sample code for calling the JPEG library.
+  doc/structure.txt     Overview of the JPEG library's internal structure.
+  doc/coderules.txt     Coding style rules --- please read if you contribute
+                        code.
+
+Please read at least usage.txt.  Some information can also be found in the JPEG
+FAQ (Frequently Asked Questions) article.  See ARCHIVE LOCATIONS below to find
+out where to obtain the FAQ article.
+
+If you want to understand how the JPEG code works, we suggest reading one or
+more of the REFERENCES, then looking at the documentation files (in roughly
+the order listed) before diving into the code.
+
+
+OVERVIEW
+========
+
+This package contains C software to implement JPEG image encoding, decoding,
+and transcoding.  JPEG (pronounced "jay-peg") is a standardized compression
+method for full-color and grayscale images.  JPEG's strong suit is compressing
+photographic images or other types of images that have smooth color and
+brightness transitions between neighboring pixels.  Images with sharp lines or
+other abrupt features may not compress well with JPEG, and a higher JPEG
+quality may have to be used to avoid visible compression artifacts with such
+images.
+
+JPEG is normally lossy, meaning that the output pixels are not necessarily
+identical to the input pixels.  However, on photographic content and other
+"smooth" images, very good compression ratios can be obtained with no visible
+compression artifacts, and extremely high compression ratios are possible if
+you are willing to sacrifice image quality (by reducing the "quality" setting
+in the compressor.)
+
+This software implements JPEG baseline, extended-sequential, progressive, and
+lossless compression processes.  Provision is made for supporting all variants
+of these processes, although some uncommon parameter settings aren't
+implemented yet.  We have made no provision for supporting the hierarchical
+processes defined in the standard.
+
+We provide a set of library routines for reading and writing JPEG image files,
+plus two sample applications "cjpeg" and "djpeg", which use the library to
+perform conversion between JPEG and some other popular image file formats.
+The library is intended to be reused in other applications.
+
+In order to support file conversion and viewing software, we have included
+considerable functionality beyond the bare JPEG coding/decoding capability;
+for example, the color quantization modules are not strictly part of JPEG
+decoding, but they are essential for output to colormapped file formats.  These
+extra functions can be compiled out of the library if not required for a
+particular application.
+
+We have also included "jpegtran", a utility for lossless transcoding between
+different JPEG processes, and "rdjpgcom" and "wrjpgcom", two simple
+applications for inserting and extracting textual comments in JFIF files.
+
+The emphasis in designing this software has been on achieving portability and
+flexibility, while also making it fast enough to be useful.  In particular,
+the software is not intended to be read as a tutorial on JPEG.  (See the
+REFERENCES section for introductory material.)  Rather, it is intended to
+be reliable, portable, industrial-strength code.  We do not claim to have
+achieved that goal in every aspect of the software, but we strive for it.
+
+We welcome the use of this software as a component of commercial products.
+No royalty is required, but we do ask for an acknowledgement in product
+documentation, as described under LEGAL ISSUES.
+
+
+LEGAL ISSUES
+============
+
+In plain English:
+
+1. We don't promise that this software works.  (But if you find any bugs,
+   please let us know!)
+2. You can use this software for whatever you want.  You don't have to pay us.
+3. You may not pretend that you wrote this software.  If you use it in a
+   program, you must acknowledge somewhere in your documentation that
+   you've used the IJG code.
+
+In legalese:
+
+The authors make NO WARRANTY or representation, either express or implied,
+with respect to this software, its quality, accuracy, merchantability, or
+fitness for a particular purpose.  This software is provided "AS IS", and you,
+its user, assume the entire risk as to its quality and accuracy.
+
+This software is copyright (C) 1991-2020, Thomas G. Lane, Guido Vollbeding.
+All Rights Reserved except as specified below.
+
+Permission is hereby granted to use, copy, modify, and distribute this
+software (or portions thereof) for any purpose, without fee, subject to these
+conditions:
+(1) If any part of the source code for this software is distributed, then this
+README file must be included, with this copyright and no-warranty notice
+unaltered; and any additions, deletions, or changes to the original files
+must be clearly indicated in accompanying documentation.
+(2) If only executable code is distributed, then the accompanying
+documentation must state that "this software is based in part on the work of
+the Independent JPEG Group".
+(3) Permission for use of this software is granted only if the user accepts
+full responsibility for any undesirable consequences; the authors accept
+NO LIABILITY for damages of any kind.
+
+These conditions apply to any software derived from or based on the IJG code,
+not just to the unmodified library.  If you use our work, you ought to
+acknowledge us.
+
+Permission is NOT granted for the use of any IJG author's name or company name
+in advertising or publicity relating to this software or products derived from
+it.  This software may be referred to only as "the Independent JPEG Group's
+software".
+
+We specifically permit and encourage the use of this software as the basis of
+commercial products, provided that all warranty or liability claims are
+assumed by the product vendor.
+
+
+REFERENCES
+==========
+
+We recommend reading one or more of these references before trying to
+understand the innards of the JPEG software.
+
+The best short technical introduction to the JPEG compression algorithm is
+        Wallace, Gregory K.  "The JPEG Still Picture Compression Standard",
+        Communications of the ACM, April 1991 (vol. 34 no. 4), pp. 30-44.
+(Adjacent articles in that issue discuss MPEG motion picture compression,
+applications of JPEG, and related topics.)  If you don't have the CACM issue
+handy, a PDF file containing a revised version of Wallace's article is
+available at http://www.ijg.org/files/Wallace.JPEG.pdf.  The file (actually
+a preprint for an article that appeared in IEEE Trans. Consumer Electronics)
+omits the sample images that appeared in CACM, but it includes corrections
+and some added material.  Note: the Wallace article is copyright ACM and IEEE,
+and it may not be used for commercial purposes.
+
+A somewhat less technical, more leisurely introduction to JPEG can be found in
+"The Data Compression Book" by Mark Nelson and Jean-loup Gailly, published by
+M&T Books (New York), 2nd ed. 1996, ISBN 1-55851-434-1.  This book provides
+good explanations and example C code for a multitude of compression methods
+including JPEG.  It is an excellent source if you are comfortable reading C
+code but don't know much about data compression in general.  The book's JPEG
+sample code is far from industrial-strength, but when you are ready to look
+at a full implementation, you've got one here...
+
+The best currently available description of JPEG is the textbook "JPEG Still
+Image Data Compression Standard" by William B. Pennebaker and Joan L.
+Mitchell, published by Van Nostrand Reinhold, 1993, ISBN 0-442-01272-1.
+Price US$59.95, 638 pp.  The book includes the complete text of the ISO JPEG
+standards (DIS 10918-1 and draft DIS 10918-2).
+
+The original JPEG standard is divided into two parts, Part 1 being the actual
+specification, while Part 2 covers compliance testing methods.  Part 1 is
+titled "Digital Compression and Coding of Continuous-tone Still Images,
+Part 1: Requirements and guidelines" and has document numbers ISO/IEC IS
+10918-1, ITU-T T.81.  Part 2 is titled "Digital Compression and Coding of
+Continuous-tone Still Images, Part 2: Compliance testing" and has document
+numbers ISO/IEC IS 10918-2, ITU-T T.83.
+
+The JPEG standard does not specify all details of an interchangeable file
+format.  For the omitted details, we follow the "JFIF" conventions, revision
+1.02.  JFIF version 1 has been adopted as ISO/IEC 10918-5 (05/2013) and
+Recommendation ITU-T T.871 (05/2011): Information technology - Digital
+compression and coding of continuous-tone still images: JPEG File Interchange
+Format (JFIF).  It is available as a free download in PDF file format from
+https://www.iso.org/standard/54989.html and http://www.itu.int/rec/T-REC-T.871.
+A PDF file of the older JFIF 1.02 specification is available at
+http://www.w3.org/Graphics/JPEG/jfif3.pdf.
+
+The TIFF 6.0 file format specification can be obtained from
+http://mirrors.ctan.org/graphics/tiff/TIFF6.ps.gz.  The JPEG incorporation
+scheme found in the TIFF 6.0 spec of 3-June-92 has a number of serious
+problems.  IJG does not recommend use of the TIFF 6.0 design (TIFF Compression
+tag 6).  Instead, we recommend the JPEG design proposed by TIFF Technical Note
+#2 (Compression tag 7).  Copies of this Note can be obtained from
+http://www.ijg.org/files/.  It is expected that the next revision
+of the TIFF spec will replace the 6.0 JPEG design with the Note's design.
+Although IJG's own code does not support TIFF/JPEG, the free libtiff library
+uses our library to implement TIFF/JPEG per the Note.
+
+
+ARCHIVE LOCATIONS
+=================
+
+The "official" archive site for this software is www.ijg.org.
+The most recent released version can always be found there in
+directory "files".
+
+The JPEG FAQ (Frequently Asked Questions) article is a source of some
+general information about JPEG.  It is available at
+http://www.faqs.org/faqs/jpeg-faq.
+
+
+FILE FORMAT COMPATIBILITY
+=========================
+
+This software implements ITU T.81 | ISO/IEC 10918 with some extensions from
+ITU T.871 | ISO/IEC 10918-5 (JPEG File Interchange Format-- see REFERENCES).
+Informally, the term "JPEG image" or "JPEG file" most often refers to JFIF or
+a subset thereof, but there are other formats containing the name "JPEG" that
+are incompatible with the original JPEG standard or with JFIF (for instance,
+JPEG 2000 and JPEG XR).  This software therefore does not support these
+formats.  Indeed, one of the original reasons for developing this free software
+was to help force convergence on a common, interoperable format standard for
+JPEG files.
+
+JFIF is a minimal or "low end" representation.  TIFF/JPEG (TIFF revision 6.0 as
+modified by TIFF Technical Note #2) can be used for "high end" applications
+that need to record a lot of additional data about an image.
+
+
+TO DO
+=====
+
+Please send bug reports, offers of help, etc. to jpeg-info@jpegclub.org.
+
+[T38] BSD-3-Clause
+适用于：libwebp（fl_engine WebP 解码的移植代码）
+------------------------------------------------------------------------------
+<版权行：见引用本文本的各条目>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in
+    the documentation and/or other materials provided with the
+    distribution.
+
+  * Neither the name of Google nor the names of its contributors may
+    be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+[T39] Unicode-3.0
+适用于：crates/fl_engine/data/burmese、crates/fl_engine/data/khmer、crates/fl_engine/data/lao、crates/fl_engine/data/thai
 ------------------------------------------------------------------------------
 UNICODE LICENSE V3
 
@@ -3438,3 +4675,1047 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+[T40] MIT
+适用于：crates/fl_engine/data/hyphenation/LICENSE.de-1996
+------------------------------------------------------------------------------
+<版权行：见引用本文本的各条目>
+Stephan Hennig, Werner Lemberg, Guenter Milde, Sander van Geloven,
+Georg Pfeiffer, Gisbert W. Selke, Tobias Wendorf
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+[T41] Unicode-DFS-2015
+适用于：crates/fl_engine/data/hyphenation/LICENSE.en-gb
+------------------------------------------------------------------------------
+<版权行：见引用本文本的各条目>
+Distributed under the Terms of Use in
+http://www.unicode.org/copyright.html.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Unicode data files and any associated documentation
+(the "Data Files") or Unicode software and any associated documentation
+(the "Software") to deal in the Data Files or Software
+without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, and/or sell copies of
+the Data Files or Software, and to permit persons to whom the Data Files
+or Software are furnished to do so, provided that
+(a) this copyright and permission notice appear with all copies
+of the Data Files or Software,
+(b) this copyright and permission notice appear in associated
+documentation, and
+(c) there is clear notice in each modified Data File or in the Software
+as well as in the documentation associated with the Data File(s) or
+Software that the data or software has been modified.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT OF THIRD PARTY RIGHTS.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS
+NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL
+DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE,
+DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THE DATA FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder
+shall not be used in advertising or otherwise to promote the sale,
+use or other dealings in these Data Files or Software without prior
+written authorization of the copyright holder.
+
+[T42] FSFAP
+适用于：crates/fl_engine/data/hyphenation/LICENSE.en-us
+------------------------------------------------------------------------------
+For ushyphex.tex, which is also added to the end of hyph-en-us.hyp.txt:
+% <版权行：见引用本文本的各条目>
+% You may freely use, modify and/or distribute this file.
+
+For other files:
+% <版权行：见引用本文本的各条目>
+% Copying and distribution of this file, with or without modification,
+% are permitted in any medium without royalty provided the copyright
+% notice and this notice are preserved.
+
+[T43] MIT
+适用于：crates/fl_engine/data/hyphenation/LICENSE.es
+------------------------------------------------------------------------------
+% License: MIT/X11
+%
+% <版权行：见引用本文本的各条目>
+% <版权行：见引用本文本的各条目>
+%
+% Permission is hereby granted, free of charge, to any person obtaining a copy
+% of this software and associated documentation files (the "Software"), to deal
+% in the Software without restriction, including without limitation the rights
+% to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+% copies of the Software, and to permit persons to whom the Software is
+% furnished to do so, subject to the following conditions:
+%
+% The above copyright notice and this permission notice shall be included in
+% all copies or substantial portions of the Software.
+%
+% THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+% IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+% FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+% AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+% LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+% OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+% SOFTWARE.
+%
+% For further info, bug reports and comments:
+%
+%       http://www.tex-tipografia.com/spanish_hyphen.html
+%
+% I would like to thanks Francesc Carmona for his permission
+% to steal parts of his work without restrictions. For his
+% patterns, (c) by Francesc Carmona
+
+[T44] MIT
+适用于：crates/fl_engine/data/hyphenation/LICENSE.it
+------------------------------------------------------------------------------
+copyright: <版权行：见引用本文本的各条目>
+
+This file is available under the terms of the MIT licence.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the “Software”), to deal
+in the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+
+[T45] BSD-3-Clause OR CC-BY-3.0
+适用于：crates/fl_engine/data/hyphenation/LICENSE.nl
+------------------------------------------------------------------------------
+<版权行：见引用本文本的各条目>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+# Creative Commons, Attribution 3.0 Unported (CC BY 3.0)
+
+Creative Commons Legal Code
+
+Attribution 3.0 Unported
+
+    CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
+    LEGAL SERVICES. DISTRIBUTION OF THIS LICENSE DOES NOT CREATE AN
+    ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
+    INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
+    REGARDING THE INFORMATION PROVIDED, AND DISCLAIMS LIABILITY FOR
+    DAMAGES RESULTING FROM ITS USE.
+
+License
+
+THE WORK (AS DEFINED BELOW) IS PROVIDED UNDER THE TERMS OF THIS CREATIVE
+COMMONS PUBLIC LICENSE ("CCPL" OR "LICENSE"). THE WORK IS PROTECTED BY
+COPYRIGHT AND/OR OTHER APPLICABLE LAW. ANY USE OF THE WORK OTHER THAN AS
+AUTHORIZED UNDER THIS LICENSE OR COPYRIGHT LAW IS PROHIBITED.
+
+BY EXERCISING ANY RIGHTS TO THE WORK PROVIDED HERE, YOU ACCEPT AND AGREE
+TO BE BOUND BY THE TERMS OF THIS LICENSE. TO THE EXTENT THIS LICENSE MAY
+BE CONSIDERED TO BE A CONTRACT, THE LICENSOR GRANTS YOU THE RIGHTS
+CONTAINED HERE IN CONSIDERATION OF YOUR ACCEPTANCE OF SUCH TERMS AND
+CONDITIONS.
+
+1. Definitions
+
+ a. "Adaptation" means a work based upon the Work, or upon the Work and
+    other pre-existing works, such as a translation, adaptation,
+    derivative work, arrangement of music or other alterations of a
+    literary or artistic work, or phonogram or performance and includes
+    cinematographic adaptations or any other form in which the Work may be
+    recast, transformed, or adapted including in any form recognizably
+    derived from the original, except that a work that constitutes a
+    Collection will not be considered an Adaptation for the purpose of
+    this License. For the avoidance of doubt, where the Work is a musical
+    work, performance or phonogram, the synchronization of the Work in
+    timed-relation with a moving image ("synching") will be considered an
+    Adaptation for the purpose of this License.
+ b. "Collection" means a collection of literary or artistic works, such as
+    encyclopedias and anthologies, or performances, phonograms or
+    broadcasts, or other works or subject matter other than works listed
+    in Section 1(f) below, which, by reason of the selection and
+    arrangement of their contents, constitute intellectual creations, in
+    which the Work is included in its entirety in unmodified form along
+    with one or more other contributions, each constituting separate and
+    independent works in themselves, which together are assembled into a
+    collective whole. A work that constitutes a Collection will not be
+    considered an Adaptation (as defined above) for the purposes of this
+    License.
+ c. "Distribute" means to make available to the public the original and
+    copies of the Work or Adaptation, as appropriate, through sale or
+    other transfer of ownership.
+ d. "Licensor" means the individual, individuals, entity or entities that
+    offer(s) the Work under the terms of this License.
+ e. "Original Author" means, in the case of a literary or artistic work,
+    the individual, individuals, entity or entities who created the Work
+    or if no individual or entity can be identified, the publisher; and in
+    addition (i) in the case of a performance the actors, singers,
+    musicians, dancers, and other persons who act, sing, deliver, declaim,
+    play in, interpret or otherwise perform literary or artistic works or
+    expressions of folklore; (ii) in the case of a phonogram the producer
+    being the person or legal entity who first fixes the sounds of a
+    performance or other sounds; and, (iii) in the case of broadcasts, the
+    organization that transmits the broadcast.
+ f. "Work" means the literary and/or artistic work offered under the terms
+    of this License including without limitation any production in the
+    literary, scientific and artistic domain, whatever may be the mode or
+    form of its expression including digital form, such as a book,
+    pamphlet and other writing; a lecture, address, sermon or other work
+    of the same nature; a dramatic or dramatico-musical work; a
+    choreographic work or entertainment in dumb show; a musical
+    composition with or without words; a cinematographic work to which are
+    assimilated works expressed by a process analogous to cinematography;
+    a work of drawing, painting, architecture, sculpture, engraving or
+    lithography; a photographic work to which are assimilated works
+    expressed by a process analogous to photography; a work of applied
+    art; an illustration, map, plan, sketch or three-dimensional work
+    relative to geography, topography, architecture or science; a
+    performance; a broadcast; a phonogram; a compilation of data to the
+    extent it is protected as a copyrightable work; or a work performed by
+    a variety or circus performer to the extent it is not otherwise
+    considered a literary or artistic work.
+ g. "You" means an individual or entity exercising rights under this
+    License who has not previously violated the terms of this License with
+    respect to the Work, or who has received express permission from the
+    Licensor to exercise rights under this License despite a previous
+    violation.
+ h. "Publicly Perform" means to perform public recitations of the Work and
+    to communicate to the public those public recitations, by any means or
+    process, including by wire or wireless means or public digital
+    performances; to make available to the public Works in such a way that
+    members of the public may access these Works from a place and at a
+    place individually chosen by them; to perform the Work to the public
+    by any means or process and the communication to the public of the
+    performances of the Work, including by public digital performance; to
+    broadcast and rebroadcast the Work by any means including signs,
+    sounds or images.
+ i. "Reproduce" means to make copies of the Work by any means including
+    without limitation by sound or visual recordings and the right of
+    fixation and reproducing fixations of the Work, including storage of a
+    protected performance or phonogram in digital form or other electronic
+    medium.
+
+2. Fair Dealing Rights. Nothing in this License is intended to reduce,
+limit, or restrict any uses free from copyright or rights arising from
+limitations or exceptions that are provided for in connection with the
+copyright protection under copyright law or other applicable laws.
+
+3. License Grant. Subject to the terms and conditions of this License,
+Licensor hereby grants You a worldwide, royalty-free, non-exclusive,
+perpetual (for the duration of the applicable copyright) license to
+exercise the rights in the Work as stated below:
+
+ a. to Reproduce the Work, to incorporate the Work into one or more
+    Collections, and to Reproduce the Work as incorporated in the
+    Collections;
+ b. to create and Reproduce Adaptations provided that any such Adaptation,
+    including any translation in any medium, takes reasonable steps to
+    clearly label, demarcate or otherwise identify that changes were made
+    to the original Work. For example, a translation could be marked "The
+    original work was translated from English to Spanish," or a
+    modification could indicate "The original work has been modified.";
+ c. to Distribute and Publicly Perform the Work including as incorporated
+    in Collections; and,
+ d. to Distribute and Publicly Perform Adaptations.
+ e. For the avoidance of doubt:
+
+     i. Non-waivable Compulsory License Schemes. In those jurisdictions in
+        which the right to collect royalties through any statutory or
+        compulsory licensing scheme cannot be waived, the Licensor
+        reserves the exclusive right to collect such royalties for any
+        exercise by You of the rights granted under this License;
+    ii. Waivable Compulsory License Schemes. In those jurisdictions in
+        which the right to collect royalties through any statutory or
+        compulsory licensing scheme can be waived, the Licensor waives the
+        exclusive right to collect such royalties for any exercise by You
+        of the rights granted under this License; and,
+   iii. Voluntary License Schemes. The Licensor waives the right to
+        collect royalties, whether individually or, in the event that the
+        Licensor is a member of a collecting society that administers
+        voluntary licensing schemes, via that society, from any exercise
+        by You of the rights granted under this License.
+
+The above rights may be exercised in all media and formats whether now
+known or hereafter devised. The above rights include the right to make
+such modifications as are technically necessary to exercise the rights in
+other media and formats. Subject to Section 8(f), all rights not expressly
+granted by Licensor are hereby reserved.
+
+4. Restrictions. The license granted in Section 3 above is expressly made
+subject to and limited by the following restrictions:
+
+ a. You may Distribute or Publicly Perform the Work only under the terms
+    of this License. You must include a copy of, or the Uniform Resource
+    Identifier (URI) for, this License with every copy of the Work You
+    Distribute or Publicly Perform. You may not offer or impose any terms
+    on the Work that restrict the terms of this License or the ability of
+    the recipient of the Work to exercise the rights granted to that
+    recipient under the terms of the License. You may not sublicense the
+    Work. You must keep intact all notices that refer to this License and
+    to the disclaimer of warranties with every copy of the Work You
+    Distribute or Publicly Perform. When You Distribute or Publicly
+    Perform the Work, You may not impose any effective technological
+    measures on the Work that restrict the ability of a recipient of the
+    Work from You to exercise the rights granted to that recipient under
+    the terms of the License. This Section 4(a) applies to the Work as
+    incorporated in a Collection, but this does not require the Collection
+    apart from the Work itself to be made subject to the terms of this
+    License. If You create a Collection, upon notice from any Licensor You
+    must, to the extent practicable, remove from the Collection any credit
+    as required by Section 4(b), as requested. If You create an
+    Adaptation, upon notice from any Licensor You must, to the extent
+    practicable, remove from the Adaptation any credit as required by
+    Section 4(b), as requested.
+ b. If You Distribute, or Publicly Perform the Work or any Adaptations or
+    Collections, You must, unless a request has been made pursuant to
+    Section 4(a), keep intact all copyright notices for the Work and
+    provide, reasonable to the medium or means You are utilizing: (i) the
+    name of the Original Author (or pseudonym, if applicable) if supplied,
+    and/or if the Original Author and/or Licensor designate another party
+    or parties (e.g., a sponsor institute, publishing entity, journal) for
+    attribution ("Attribution Parties") in Licensor's copyright notice,
+    terms of service or by other reasonable means, the name of such party
+    or parties; (ii) the title of the Work if supplied; (iii) to the
+    extent reasonably practicable, the URI, if any, that Licensor
+    specifies to be associated with the Work, unless such URI does not
+    refer to the copyright notice or licensing information for the Work;
+    and (iv) , consistent with Section 3(b), in the case of an Adaptation,
+    a credit identifying the use of the Work in the Adaptation (e.g.,
+    "French translation of the Work by Original Author," or "Screenplay
+    based on original Work by Original Author"). The credit required by
+    this Section 4 (b) may be implemented in any reasonable manner;
+    provided, however, that in the case of a Adaptation or Collection, at
+    a minimum such credit will appear, if a credit for all contributing
+    authors of the Adaptation or Collection appears, then as part of these
+    credits and in a manner at least as prominent as the credits for the
+    other contributing authors. For the avoidance of doubt, You may only
+    use the credit required by this Section for the purpose of attribution
+    in the manner set out above and, by exercising Your rights under this
+    License, You may not implicitly or explicitly assert or imply any
+    connection with, sponsorship or endorsement by the Original Author,
+    Licensor and/or Attribution Parties, as appropriate, of You or Your
+    use of the Work, without the separate, express prior written
+    permission of the Original Author, Licensor and/or Attribution
+    Parties.
+ c. Except as otherwise agreed in writing by the Licensor or as may be
+    otherwise permitted by applicable law, if You Reproduce, Distribute or
+    Publicly Perform the Work either by itself or as part of any
+    Adaptations or Collections, You must not distort, mutilate, modify or
+    take other derogatory action in relation to the Work which would be
+    prejudicial to the Original Author's honor or reputation. Licensor
+    agrees that in those jurisdictions (e.g. Japan), in which any exercise
+    of the right granted in Section 3(b) of this License (the right to
+    make Adaptations) would be deemed to be a distortion, mutilation,
+    modification or other derogatory action prejudicial to the Original
+    Author's honor and reputation, the Licensor will waive or not assert,
+    as appropriate, this Section, to the fullest extent permitted by the
+    applicable national law, to enable You to reasonably exercise Your
+    right under Section 3(b) of this License (right to make Adaptations)
+    but not otherwise.
+
+5. Representations, Warranties and Disclaimer
+
+UNLESS OTHERWISE MUTUALLY AGREED TO BY THE PARTIES IN WRITING, LICENSOR
+OFFERS THE WORK AS-IS AND MAKES NO REPRESENTATIONS OR WARRANTIES OF ANY
+KIND CONCERNING THE WORK, EXPRESS, IMPLIED, STATUTORY OR OTHERWISE,
+INCLUDING, WITHOUT LIMITATION, WARRANTIES OF TITLE, MERCHANTIBILITY,
+FITNESS FOR A PARTICULAR PURPOSE, NONINFRINGEMENT, OR THE ABSENCE OF
+LATENT OR OTHER DEFECTS, ACCURACY, OR THE PRESENCE OF ABSENCE OF ERRORS,
+WHETHER OR NOT DISCOVERABLE. SOME JURISDICTIONS DO NOT ALLOW THE EXCLUSION
+OF IMPLIED WARRANTIES, SO SUCH EXCLUSION MAY NOT APPLY TO YOU.
+
+6. Limitation on Liability. EXCEPT TO THE EXTENT REQUIRED BY APPLICABLE
+LAW, IN NO EVENT WILL LICENSOR BE LIABLE TO YOU ON ANY LEGAL THEORY FOR
+ANY SPECIAL, INCIDENTAL, CONSEQUENTIAL, PUNITIVE OR EXEMPLARY DAMAGES
+ARISING OUT OF THIS LICENSE OR THE USE OF THE WORK, EVEN IF LICENSOR HAS
+BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+7. Termination
+
+ a. This License and the rights granted hereunder will terminate
+    automatically upon any breach by You of the terms of this License.
+    Individuals or entities who have received Adaptations or Collections
+    from You under this License, however, will not have their licenses
+    terminated provided such individuals or entities remain in full
+    compliance with those licenses. Sections 1, 2, 5, 6, 7, and 8 will
+    survive any termination of this License.
+ b. Subject to the above terms and conditions, the license granted here is
+    perpetual (for the duration of the applicable copyright in the Work).
+    Notwithstanding the above, Licensor reserves the right to release the
+    Work under different license terms or to stop distributing the Work at
+    any time; provided, however that any such election will not serve to
+    withdraw this License (or any other license that has been, or is
+    required to be, granted under the terms of this License), and this
+    License will continue in full force and effect unless terminated as
+    stated above.
+
+8. Miscellaneous
+
+ a. Each time You Distribute or Publicly Perform the Work or a Collection,
+    the Licensor offers to the recipient a license to the Work on the same
+    terms and conditions as the license granted to You under this License.
+ b. Each time You Distribute or Publicly Perform an Adaptation, Licensor
+    offers to the recipient a license to the original Work on the same
+    terms and conditions as the license granted to You under this License.
+ c. If any provision of this License is invalid or unenforceable under
+    applicable law, it shall not affect the validity or enforceability of
+    the remainder of the terms of this License, and without further action
+    by the parties to this agreement, such provision shall be reformed to
+    the minimum extent necessary to make such provision valid and
+    enforceable.
+ d. No term or provision of this License shall be deemed waived and no
+    breach consented to unless such waiver or consent shall be in writing
+    and signed by the party to be charged with such waiver or consent.
+ e. This License constitutes the entire agreement between the parties with
+    respect to the Work licensed here. There are no understandings,
+    agreements or representations with respect to the Work not specified
+    here. Licensor shall not be bound by any additional provisions that
+    may appear in any communication from You. This License may not be
+    modified without the mutual written agreement of the Licensor and You.
+ f. The rights granted under, and the subject matter referenced, in this
+    License were drafted utilizing the terminology of the Berne Convention
+    for the Protection of Literary and Artistic Works (as amended on
+    September 28, 1979), the Rome Convention of 1961, the WIPO Copyright
+    Treaty of 1996, the WIPO Performances and Phonograms Treaty of 1996
+    and the Universal Copyright Convention (as revised on July 24, 1971).
+    These rights and subject matter take effect in the relevant
+    jurisdiction in which the License terms are sought to be enforced
+    according to the corresponding provisions of the implementation of
+    those treaty provisions in the applicable national law. If the
+    standard suite of rights granted under applicable copyright law
+    includes additional rights not granted under this License, such
+    additional rights are deemed to be included in the License; this
+    License is not intended to restrict the license of any rights under
+    applicable law.
+
+
+Creative Commons Notice
+
+    Creative Commons is not a party to this License, and makes no warranty
+    whatsoever in connection with the Work. Creative Commons will not be
+    liable to You or any party on any legal theory for any damages
+    whatsoever, including without limitation any general, special,
+    incidental or consequential damages arising in connection to this
+    license. Notwithstanding the foregoing two (2) sentences, if Creative
+    Commons has expressly identified itself as the Licensor hereunder, it
+    shall have all rights and obligations of Licensor.
+
+    Except for the limited purpose of indicating to the public that the
+    Work is licensed under the CCPL, Creative Commons does not authorize
+    the use by either party of the trademark "Creative Commons" or any
+    related trademark or logo of Creative Commons without the prior
+    written consent of Creative Commons. Any permitted use will be in
+    compliance with Creative Commons' then-current trademark usage
+    guidelines, as may be published on its website or otherwise made
+    available upon request from time to time. For the avoidance of doubt,
+    this trademark restriction does not form part of this License.
+
+    Creative Commons may be contacted at https://creativecommons.org/.
+
+[T46] BSD-3-Clause
+适用于：crates/fl_engine/data/hyphenation/LICENSE.pt
+------------------------------------------------------------------------------
+% The copyright statement of this file is thus:
+%
+% BSD 3-Clause License (https://opensource.org/licenses/BSD-3-Clause):
+%
+% <版权行：见引用本文本的各条目>
+%
+% All rights reserved.
+%
+% Redistribution and use in source and binary forms, with or without
+% modification, are permitted provided that the following conditions are met:
+%     * Redistributions of source code must retain the above copyright
+%       notice, this list of conditions and the following disclaimer.
+%     * Redistributions in binary form must reproduce the above copyright
+%       notice, this list of conditions and the following disclaimer in the
+%       documentation and/or other materials provided with the distribution.
+%     * Neither the name of the University of Campinas, of the University of
+%       Minho nor the names of its contributors may be used to endorse or
+%       promote products derived from this software without specific prior
+%       written permission.
+%
+% THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+% ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+% WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+% DISCLAIMED. IN NO EVENT SHALL PEDRO J. DE REZENDE OR J.JOAO DIAS ALMEIDA BE
+% LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+% CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+% GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+% HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+% LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+% OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+[T47] LGPL-2.1
+适用于：crates/fl_engine/data/hyphenation-ru
+------------------------------------------------------------------------------
+Hyphenation dictionary
+----------------------
+
+Language: Russian (ru RU).
+Origin:   Based on the TeX hyphenation tables
+License:  GNU LGPL license.
+Author:   conversion author is Peter Novodvorsky <nidd@altlinux.ru>
+
+This hyphenation dictionary is based on syllable matching patterns and
+should be usable under other variations of Russian
+
+HYPH ru RU hyph_ru_RU
+
+---------------------
+                  GNU LESSER GENERAL PUBLIC LICENSE
+                       Version 2.1, February 1999
+
+ <版权行：见引用本文本的各条目>
+ 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+(This is the first released version of the Lesser GPL.  It also counts
+ as the successor of the GNU Library Public License, version 2, hence
+ the version number 2.1.)
+
+                            Preamble
+
+  The licenses for most software are designed to take away your
+freedom to share and change it.  By contrast, the GNU General Public
+Licenses are intended to guarantee your freedom to share and change
+free software--to make sure the software is free for all its users.
+
+  This license, the Lesser General Public License, applies to some
+specially designated software packages--typically libraries--of the
+Free Software Foundation and other authors who decide to use it.  You
+can use it too, but we suggest you first think carefully about whether
+this license or the ordinary General Public License is the better
+strategy to use in any particular case, based on the explanations below.
+
+  When we speak of free software, we are referring to freedom of use,
+not price.  Our General Public Licenses are designed to make sure that
+you have the freedom to distribute copies of free software (and charge
+for this service if you wish); that you receive source code or can get
+it if you want it; that you can change the software and use pieces of
+it in new free programs; and that you are informed that you can do
+these things.
+
+  To protect your rights, we need to make restrictions that forbid
+distributors to deny you these rights or to ask you to surrender these
+rights.  These restrictions translate to certain responsibilities for
+you if you distribute copies of the library or if you modify it.
+
+  For example, if you distribute copies of the library, whether gratis
+or for a fee, you must give the recipients all the rights that we gave
+you.  You must make sure that they, too, receive or can get the source
+code.  If you link other code with the library, you must provide
+complete object files to the recipients, so that they can relink them
+with the library after making changes to the library and recompiling
+it.  And you must show them these terms so they know their rights.
+
+  We protect your rights with a two-step method: (1) we copyright the
+library, and (2) we offer you this license, which gives you legal
+permission to copy, distribute and/or modify the library.
+
+  To protect each distributor, we want to make it very clear that
+there is no warranty for the free library.  Also, if the library is
+modified by someone else and passed on, the recipients should know
+that what they have is not the original version, so that the original
+author's reputation will not be affected by problems that might be
+introduced by others.
+
+  Finally, software patents pose a constant threat to the existence of
+any free program.  We wish to make sure that a company cannot
+effectively restrict the users of a free program by obtaining a
+restrictive license from a patent holder.  Therefore, we insist that
+any patent license obtained for a version of the library must be
+consistent with the full freedom of use specified in this license.
+
+  Most GNU software, including some libraries, is covered by the
+ordinary GNU General Public License.  This license, the GNU Lesser
+General Public License, applies to certain designated libraries, and
+is quite different from the ordinary General Public License.  We use
+this license for certain libraries in order to permit linking those
+libraries into non-free programs.
+
+  When a program is linked with a library, whether statically or using
+a shared library, the combination of the two is legally speaking a
+combined work, a derivative of the original library.  The ordinary
+General Public License therefore permits such linking only if the
+entire combination fits its criteria of freedom.  The Lesser General
+Public License permits more lax criteria for linking other code with
+the library.
+
+  We call this license the "Lesser" General Public License because it
+does Less to protect the user's freedom than the ordinary General
+Public License.  It also provides other free software developers Less
+of an advantage over competing non-free programs.  These disadvantages
+are the reason we use the ordinary General Public License for many
+libraries.  However, the Lesser license provides advantages in certain
+special circumstances.
+
+  For example, on rare occasions, there may be a special need to
+encourage the widest possible use of a certain library, so that it becomes
+a de-facto standard.  To achieve this, non-free programs must be
+allowed to use the library.  A more frequent case is that a free
+library does the same job as widely used non-free libraries.  In this
+case, there is little to gain by limiting the free library to free
+software only, so we use the Lesser General Public License.
+
+  In other cases, permission to use a particular library in non-free
+programs enables a greater number of people to use a large body of
+free software.  For example, permission to use the GNU C Library in
+non-free programs enables many more people to use the whole GNU
+operating system, as well as its variant, the GNU/Linux operating
+system.
+
+  Although the Lesser General Public License is Less protective of the
+users' freedom, it does ensure that the user of a program that is
+linked with the Library has the freedom and the wherewithal to run
+that program using a modified version of the Library.
+
+  The precise terms and conditions for copying, distribution and
+modification follow.  Pay close attention to the difference between a
+"work based on the library" and a "work that uses the library".  The
+former contains code derived from the library, whereas the latter must
+be combined with the library in order to run.
+
+                  GNU LESSER GENERAL PUBLIC LICENSE
+   TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
+
+  0. This License Agreement applies to any software library or other
+program which contains a notice placed by the copyright holder or
+other authorized party saying it may be distributed under the terms of
+this Lesser General Public License (also called "this License").
+Each licensee is addressed as "you".
+
+  A "library" means a collection of software functions and/or data
+prepared so as to be conveniently linked with application programs
+(which use some of those functions and data) to form executables.
+
+  The "Library", below, refers to any such software library or work
+which has been distributed under these terms.  A "work based on the
+Library" means either the Library or any derivative work under
+copyright law: that is to say, a work containing the Library or a
+portion of it, either verbatim or with modifications and/or translated
+straightforwardly into another language.  (Hereinafter, translation is
+included without limitation in the term "modification".)
+
+  "Source code" for a work means the preferred form of the work for
+making modifications to it.  For a library, complete source code means
+all the source code for all modules it contains, plus any associated
+interface definition files, plus the scripts used to control compilation
+and installation of the library.
+
+  Activities other than copying, distribution and modification are not
+covered by this License; they are outside its scope.  The act of
+running a program using the Library is not restricted, and output from
+such a program is covered only if its contents constitute a work based
+on the Library (independent of the use of the Library in a tool for
+writing it).  Whether that is true depends on what the Library does
+and what the program that uses the Library does.
+
+  1. You may copy and distribute verbatim copies of the Library's
+complete source code as you receive it, in any medium, provided that
+you conspicuously and appropriately publish on each copy an
+appropriate copyright notice and disclaimer of warranty; keep intact
+all the notices that refer to this License and to the absence of any
+warranty; and distribute a copy of this License along with the
+Library.
+
+  You may charge a fee for the physical act of transferring a copy,
+and you may at your option offer warranty protection in exchange for a
+fee.
+
+  2. You may modify your copy or copies of the Library or any portion
+of it, thus forming a work based on the Library, and copy and
+distribute such modifications or work under the terms of Section 1
+above, provided that you also meet all of these conditions:
+
+    a) The modified work must itself be a software library.
+
+    b) You must cause the files modified to carry prominent notices
+    stating that you changed the files and the date of any change.
+
+    c) You must cause the whole of the work to be licensed at no
+    charge to all third parties under the terms of this License.
+
+    d) If a facility in the modified Library refers to a function or a
+    table of data to be supplied by an application program that uses
+    the facility, other than as an argument passed when the facility
+    is invoked, then you must make a good faith effort to ensure that,
+    in the event an application does not supply such function or
+    table, the facility still operates, and performs whatever part of
+    its purpose remains meaningful.
+
+    (For example, a function in a library to compute square roots has
+    a purpose that is entirely well-defined independent of the
+    application.  Therefore, Subsection 2d requires that any
+    application-supplied function or table used by this function must
+    be optional: if the application does not supply it, the square
+    root function must still compute square roots.)
+
+These requirements apply to the modified work as a whole.  If
+identifiable sections of that work are not derived from the Library,
+and can be reasonably considered independent and separate works in
+themselves, then this License, and its terms, do not apply to those
+sections when you distribute them as separate works.  But when you
+distribute the same sections as part of a whole which is a work based
+on the Library, the distribution of the whole must be on the terms of
+this License, whose permissions for other licensees extend to the
+entire whole, and thus to each and every part regardless of who wrote
+it.
+
+Thus, it is not the intent of this section to claim rights or contest
+your rights to work written entirely by you; rather, the intent is to
+exercise the right to control the distribution of derivative or
+collective works based on the Library.
+
+In addition, mere aggregation of another work not based on the Library
+with the Library (or with a work based on the Library) on a volume of
+a storage or distribution medium does not bring the other work under
+the scope of this License.
+
+  3. You may opt to apply the terms of the ordinary GNU General Public
+License instead of this License to a given copy of the Library.  To do
+this, you must alter all the notices that refer to this License, so
+that they refer to the ordinary GNU General Public License, version 2,
+instead of to this License.  (If a newer version than version 2 of the
+ordinary GNU General Public License has appeared, then you can specify
+that version instead if you wish.)  Do not make any other change in
+these notices.
+
+  Once this change is made in a given copy, it is irreversible for
+that copy, so the ordinary GNU General Public License applies to all
+subsequent copies and derivative works made from that copy.
+
+  This option is useful when you wish to copy part of the code of
+the Library into a program that is not a library.
+
+  4. You may copy and distribute the Library (or a portion or
+derivative of it, under Section 2) in object code or executable form
+under the terms of Sections 1 and 2 above provided that you accompany
+it with the complete corresponding machine-readable source code, which
+must be distributed under the terms of Sections 1 and 2 above on a
+medium customarily used for software interchange.
+
+  If distribution of object code is made by offering access to copy
+from a designated place, then offering equivalent access to copy the
+source code from the same place satisfies the requirement to
+distribute the source code, even though third parties are not
+compelled to copy the source along with the object code.
+
+  5. A program that contains no derivative of any portion of the
+Library, but is designed to work with the Library by being compiled or
+linked with it, is called a "work that uses the Library".  Such a
+work, in isolation, is not a derivative work of the Library, and
+therefore falls outside the scope of this License.
+
+  However, linking a "work that uses the Library" with the Library
+creates an executable that is a derivative of the Library (because it
+contains portions of the Library), rather than a "work that uses the
+library".  The executable is therefore covered by this License.
+Section 6 states terms for distribution of such executables.
+
+  When a "work that uses the Library" uses material from a header file
+that is part of the Library, the object code for the work may be a
+derivative work of the Library even though the source code is not.
+Whether this is true is especially significant if the work can be
+linked without the Library, or if the work is itself a library.  The
+threshold for this to be true is not precisely defined by law.
+
+  If such an object file uses only numerical parameters, data
+structure layouts and accessors, and small macros and small inline
+functions (ten lines or less in length), then the use of the object
+file is unrestricted, regardless of whether it is legally a derivative
+work.  (Executables containing this object code plus portions of the
+Library will still fall under Section 6.)
+
+  Otherwise, if the work is a derivative of the Library, you may
+distribute the object code for the work under the terms of Section 6.
+Any executables containing that work also fall under Section 6,
+whether or not they are linked directly with the Library itself.
+
+  6. As an exception to the Sections above, you may also combine or
+link a "work that uses the Library" with the Library to produce a
+work containing portions of the Library, and distribute that work
+under terms of your choice, provided that the terms permit
+modification of the work for the customer's own use and reverse
+engineering for debugging such modifications.
+
+  You must give prominent notice with each copy of the work that the
+Library is used in it and that the Library and its use are covered by
+this License.  You must supply a copy of this License.  If the work
+during execution displays copyright notices, you must include the
+copyright notice for the Library among them, as well as a reference
+directing the user to the copy of this License.  Also, you must do one
+of these things:
+
+    a) Accompany the work with the complete corresponding
+    machine-readable source code for the Library including whatever
+    changes were used in the work (which must be distributed under
+    Sections 1 and 2 above); and, if the work is an executable linked
+    with the Library, with the complete machine-readable "work that
+    uses the Library", as object code and/or source code, so that the
+    user can modify the Library and then relink to produce a modified
+    executable containing the modified Library.  (It is understood
+    that the user who changes the contents of definitions files in the
+    Library will not necessarily be able to recompile the application
+    to use the modified definitions.)
+
+    b) Use a suitable shared library mechanism for linking with the
+    Library.  A suitable mechanism is one that (1) uses at run time a
+    copy of the library already present on the user's computer system,
+    rather than copying library functions into the executable, and (2)
+    will operate properly with a modified version of the library, if
+    the user installs one, as long as the modified version is
+    interface-compatible with the version that the work was made with.
+
+    c) Accompany the work with a written offer, valid for at
+    least three years, to give the same user the materials
+    specified in Subsection 6a, above, for a charge no more
+    than the cost of performing this distribution.
+
+    d) If distribution of the work is made by offering access to copy
+    from a designated place, offer equivalent access to copy the above
+    specified materials from the same place.
+
+    e) Verify that the user has already received a copy of these
+    materials or that you have already sent this user a copy.
+
+  For an executable, the required form of the "work that uses the
+Library" must include any data and utility programs needed for
+reproducing the executable from it.  However, as a special exception,
+the materials to be distributed need not include anything that is
+normally distributed (in either source or binary form) with the major
+components (compiler, kernel, and so on) of the operating system on
+which the executable runs, unless that component itself accompanies
+the executable.
+
+  It may happen that this requirement contradicts the license
+restrictions of other proprietary libraries that do not normally
+accompany the operating system.  Such a contradiction means you cannot
+use both them and the Library together in an executable that you
+distribute.
+
+  7. You may place library facilities that are a work based on the
+Library side-by-side in a single library together with other library
+facilities not covered by this License, and distribute such a combined
+library, provided that the separate distribution of the work based on
+the Library and of the other library facilities is otherwise
+permitted, and provided that you do these two things:
+
+    a) Accompany the combined library with a copy of the same work
+    based on the Library, uncombined with any other library
+    facilities.  This must be distributed under the terms of the
+    Sections above.
+
+    b) Give prominent notice with the combined library of the fact
+    that part of it is a work based on the Library, and explaining
+    where to find the accompanying uncombined form of the same work.
+
+  8. You may not copy, modify, sublicense, link with, or distribute
+the Library except as expressly provided under this License.  Any
+attempt otherwise to copy, modify, sublicense, link with, or
+distribute the Library is void, and will automatically terminate your
+rights under this License.  However, parties who have received copies,
+or rights, from you under this License will not have their licenses
+terminated so long as such parties remain in full compliance.
+
+  9. You are not required to accept this License, since you have not
+signed it.  However, nothing else grants you permission to modify or
+distribute the Library or its derivative works.  These actions are
+prohibited by law if you do not accept this License.  Therefore, by
+modifying or distributing the Library (or any work based on the
+Library), you indicate your acceptance of this License to do so, and
+all its terms and conditions for copying, distributing or modifying
+the Library or works based on it.
+
+  10. Each time you redistribute the Library (or any work based on the
+Library), the recipient automatically receives a license from the
+original licensor to copy, distribute, link with or modify the Library
+subject to these terms and conditions.  You may not impose any further
+restrictions on the recipients' exercise of the rights granted herein.
+You are not responsible for enforcing compliance by third parties with
+this License.
+
+  11. If, as a consequence of a court judgment or allegation of patent
+infringement or for any other reason (not limited to patent issues),
+conditions are imposed on you (whether by court order, agreement or
+otherwise) that contradict the conditions of this License, they do not
+excuse you from the conditions of this License.  If you cannot
+distribute so as to satisfy simultaneously your obligations under this
+License and any other pertinent obligations, then as a consequence you
+may not distribute the Library at all.  For example, if a patent
+license would not permit royalty-free redistribution of the Library by
+all those who receive copies directly or indirectly through you, then
+the only way you could satisfy both it and this License would be to
+refrain entirely from distribution of the Library.
+
+If any portion of this section is held invalid or unenforceable under any
+particular circumstance, the balance of the section is intended to apply,
+and the section as a whole is intended to apply in other circumstances.
+
+It is not the purpose of this section to induce you to infringe any
+patents or other property right claims or to contest validity of any
+such claims; this section has the sole purpose of protecting the
+integrity of the free software distribution system which is
+implemented by public license practices.  Many people have made
+generous contributions to the wide range of software distributed
+through that system in reliance on consistent application of that
+system; it is up to the author/donor to decide if he or she is willing
+to distribute software through any other system and a licensee cannot
+impose that choice.
+
+This section is intended to make thoroughly clear what is believed to
+be a consequence of the rest of this License.
+
+  12. If the distribution and/or use of the Library is restricted in
+certain countries either by patents or by copyrighted interfaces, the
+original copyright holder who places the Library under this License may add
+an explicit geographical distribution limitation excluding those countries,
+so that distribution is permitted only in or among countries not thus
+excluded.  In such case, this License incorporates the limitation as if
+written in the body of this License.
+
+  13. The Free Software Foundation may publish revised and/or new
+versions of the Lesser General Public License from time to time.
+Such new versions will be similar in spirit to the present version,
+but may differ in detail to address new problems or concerns.
+
+Each version is given a distinguishing version number.  If the Library
+specifies a version number of this License which applies to it and
+"any later version", you have the option of following the terms and
+conditions either of that version or of any later version published by
+the Free Software Foundation.  If the Library does not specify a
+license version number, you may choose any version ever published by
+the Free Software Foundation.
+
+  14. If you wish to incorporate parts of the Library into other free
+programs whose distribution conditions are incompatible with these,
+write to the author to ask for permission.  For software which is
+copyrighted by the Free Software Foundation, write to the Free
+Software Foundation; we sometimes make exceptions for this.  Our
+decision will be guided by the two goals of preserving the free status
+of all derivatives of our free software and of promoting the sharing
+and reuse of software generally.
+
+                            NO WARRANTY
+
+  15. BECAUSE THE LIBRARY IS LICENSED FREE OF CHARGE, THERE IS NO
+WARRANTY FOR THE LIBRARY, TO THE EXTENT PERMITTED BY APPLICABLE LAW.
+EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT HOLDERS AND/OR
+OTHER PARTIES PROVIDE THE LIBRARY "AS IS" WITHOUT WARRANTY OF ANY
+KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE.  THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE
+LIBRARY IS WITH YOU.  SHOULD THE LIBRARY PROVE DEFECTIVE, YOU ASSUME
+THE COST OF ALL NECESSARY SERVICING, REPAIR OR CORRECTION.
+
+  16. IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN
+WRITING WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MAY MODIFY
+AND/OR REDISTRIBUTE THE LIBRARY AS PERMITTED ABOVE, BE LIABLE TO YOU
+FOR DAMAGES, INCLUDING ANY GENERAL, SPECIAL, INCIDENTAL OR
+CONSEQUENTIAL DAMAGES ARISING OUT OF THE USE OR INABILITY TO USE THE
+LIBRARY (INCLUDING BUT NOT LIMITED TO LOSS OF DATA OR DATA BEING
+RENDERED INACCURATE OR LOSSES SUSTAINED BY YOU OR THIRD PARTIES OR A
+FAILURE OF THE LIBRARY TO OPERATE WITH ANY OTHER SOFTWARE), EVEN IF
+SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGES.
+
+                     END OF TERMS AND CONDITIONS
+
+           How to Apply These Terms to Your New Libraries
+
+  If you develop a new library, and you want it to be of the greatest
+possible use to the public, we recommend making it free software that
+everyone can redistribute and change.  You can do so by permitting
+redistribution under these terms (or, alternatively, under the terms of the
+ordinary General Public License).
+
+  To apply these terms, attach the following notices to the library.  It is
+safest to attach them to the start of each source file to most effectively
+convey the exclusion of warranty; and each file should have at least the
+"copyright" line and a pointer to where the full notice is found.
+
+    {description}
+    Copyright (C) {year} {fullname}
+
+    This library is free software; you can redistribute it and/or
+    modify it under the terms of the GNU Lesser General Public
+    License as published by the Free Software Foundation; either
+    version 2.1 of the License, or (at your option) any later version.
+
+    This library is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+    Lesser General Public License for more details.
+
+    You should have received a copy of the GNU Lesser General Public
+    License along with this library; if not, write to the Free Software
+    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301
+    USA
+
+Also add information on how to contact you by electronic and paper mail.
+
+You should also get your employer (if you work as a programmer) or your
+school, if any, to sign a "copyright disclaimer" for the library, if
+necessary.  Here is a sample; alter the names:
+
+  Yoyodyne, Inc., hereby disclaims all copyright interest in the
+  library `Frob' (a library for tweaking knobs) written by James Random
+  Hacker.
+
+  {signature of Ty Coon}, 1 April 1990
+  Ty Coon, President of Vice
+
+That's all there is to it!

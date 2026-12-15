@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="japanese/text-autospace">
+<title>Japanese text-autospace between ideographs and Latin letters or digits</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+p { margin: 0 0 8px; }
+.as { text-autospace: normal; }
+.no { text-autospace: no-autospace; }
+.w8 { width: 8em; }
+.v { writing-mode: vertical-rl; height: 14em; margin-bottom: 8px; }
+.strict { line-break: strict; }
+.loose { line-break: loose; }
+</style>
+</head>
+<body>
+<p class="as">日本語とEnglishの間、西暦2026年、全角ＡＢＣは対象外。</p>
+<p class="as">東京の塔は333mの高さ。iPhoneやWi-Fiも混ぜて書く。</p>
+<p>既定値では間隔なし：漢字abc漢字。</p>
+<p class="as">漢字<span>abc</span>漢字<span class="no">def</span>漢字<b>123</b>漢字</p>
+<p class="as">結合文字のe&#x301;と漢字、café日本のように並べる。</p>
+<p class="as">感嘆符!と疑問符?の前後には入らない。</p>
+<p class="as w8">折り返し位置のABCDE間隔を確かめる長めの文章xyz</p>
+<p class="as w8 strict">折り返し位置のABCDE間隔を確かめる長めの文章xyz</p>
+<p class="as w8 loose">折り返し位置のABCDE間隔を確かめる長めの文章xyz</p>
+<p class="as" lang="en">東京の塔は333mの高さ。iPhoneやWi-Fiも混ぜて書く。</p>
+<div class="v as"><p>縦書きでもABCと123は横倒しで間隔が入る。</p><p>日本語とEnglishの間、西暦2026年、全角ＡＢＣは対象外。</p></div>
+</body>
+</html>

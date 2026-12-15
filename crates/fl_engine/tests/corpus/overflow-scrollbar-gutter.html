@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>scrollbar-gutter / scrollbar-width：参考端隐藏滚动条但稳定槽按经典主题预留；绝对定位包含块扣除槽宽</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.s { width: 220px; height: 60px; margin-bottom: 6px; border: 2px solid #777; padding: 3px; }
+.s > div { background: #def; }
+</style>
+</head>
+<body>
+<div class="s" style="overflow:auto"><div>auto, no gutter</div></div>
+<div class="s" style="overflow:auto; scrollbar-gutter:stable"><div>stable gutter</div></div>
+<div class="s" style="overflow:hidden; scrollbar-gutter:stable both-edges"><div>both edges</div></div>
+<div class="s" style="overflow:scroll; scrollbar-gutter:stable; scrollbar-width:thin"><div>thin gutter</div></div>
+<div class="s" style="overflow:auto; scrollbar-gutter:stable; scrollbar-width:none"><div>no scrollbar width</div></div>
+<div class="s" style="overflow:visible; scrollbar-gutter:stable"><div>visible ignores gutter</div></div>
+<div class="s" style="overflow:clip; scrollbar-gutter:stable"><div>clip ignores gutter</div></div>
+<div class="s" dir="rtl" style="overflow:auto; scrollbar-gutter:stable"><div>rtl gutter on the left</div></div>
+<div class="s" style="overflow:auto; scrollbar-gutter:stable; position:relative"><div style="position:absolute; right:0; top:0; width:40px; height:10px"></div></div>
+<div style="float:left; overflow:auto; scrollbar-gutter:stable; border:1px solid">shrink</div>
+</body>
+</html>

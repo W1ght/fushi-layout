@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aspect-ratio：弹性项目与网格项目的基准尺寸、拉伸与自动最小尺寸的转移</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; }
+.row { display: flex; width: 300px; border: 1px solid #456; margin-bottom: 6px; }
+.col { display: flex; flex-direction: column; width: 200px; border: 1px solid #456; margin-bottom: 6px; }
+.grid { display: grid; grid-template-columns: auto auto 1fr; width: 300px; border: 1px solid #456; margin-bottom: 6px; align-items: start; }
+.i { background: #cde; }
+.j { background: #edc; }
+</style>
+</head>
+<body>
+<!-- 单行、容器高度确定、stretch：项目按拉伸后的高度 40 换算宽度作为弹性基准尺寸。 -->
+<div class="row" style="height: 40px"><div class="i" style="aspect-ratio: 2"></div><div class="j">tail</div></div>
+<!-- 项目高度确定：基准尺寸为比例宽度，align-items: flex-start 不拉伸。 -->
+<div class="row" style="align-items: flex-start"><div class="i" style="height: 30px; aspect-ratio: 3 / 2"></div><div class="j">tail</div></div>
+<!-- 容器高度不确定：基准尺寸按内容 max-content，高度再由弹性后的宽度换算。 -->
+<div class="row" style="align-items: flex-start"><div class="i" style="aspect-ratio: 4">abc</div><div class="j">tail</div></div>
+<!-- 自动最小尺寸：空间不足时比例宽度（30 * 4 = 120）就是内容尺寸建议，项目不再收缩到它以下。 -->
+<div class="row" style="width: 150px; align-items: flex-start"><div class="i" style="height: 30px; aspect-ratio: 4"></div><div class="j" style="width: 100px; flex-shrink: 0">fixed</div></div>
+<!-- min-width: 0 取消自动最小尺寸，项目按 flex-shrink 收缩，高度仍是 30。 -->
+<div class="row" style="width: 150px; align-items: flex-start"><div class="i" style="height: 30px; aspect-ratio: 4; min-width: 0"></div><div class="j" style="width: 100px; flex-shrink: 0">fixed</div></div>
+<!-- 内容 min-content 大于比例宽度时，内容尺寸建议取较大者。 -->
+<div class="row" style="width: 120px; align-items: flex-start"><div class="i" style="height: 14px; aspect-ratio: 1">Unbreakable</div><div class="j" style="width: 100px">fixed</div></div>
+<!-- flex-grow：在比例基准尺寸上增长，高度保持确定值。 -->
+<div class="row" style="align-items: flex-start"><div class="i" style="height: 20px; aspect-ratio: 2; flex-grow: 1"></div><div class="j" style="flex-grow: 1">grow</div></div>
+<!-- 列方向：交叉轴 stretch 宽 200，主轴基准尺寸由宽度换算为 50。 -->
+<div class="col"><div class="i" style="aspect-ratio: 4"></div><div class="j">tail</div></div>
+<!-- 列方向、交叉轴不拉伸：高度确定时宽度取比例值。 -->
+<div class="col" style="align-items: flex-start"><div class="i" style="height: 25px; aspect-ratio: 2"></div><div class="j">tail</div></div>
+<!-- 列方向、容器高度确定且 flex-shrink：比例基准尺寸参与收缩，自动最小尺寸为比例高度。 -->
+<div class="col" style="height: 60px"><div class="i" style="aspect-ratio: 4"></div><div class="j" style="height: 40px; flex-shrink: 0">fixed</div></div>
+<!-- 网格：项目高度确定时宽度取比例值（不拉伸到列宽），auto 列宽取它的贡献。 -->
+<div class="grid"><div class="i" style="height: 20px; aspect-ratio: 3"></div><div class="j">mid</div><div class="i">fr</div></div>
+<!-- 网格：项目宽高都 auto 时拉伸到列宽，高度由宽度换算。 -->
+<div class="grid" style="grid-template-columns: 60px 80px 1fr"><div class="i" style="aspect-ratio: 2"></div><div class="j" style="aspect-ratio: 4"></div><div class="i">fr</div></div>
+<!-- 网格：auto 列取比例宽度与内容 min-content 中的较大者。 -->
+<div class="grid"><div class="i" style="height: 12px; aspect-ratio: 1">Unbreakable</div><div class="j">mid</div><div class="i">fr</div></div>
+</body>
+</html>

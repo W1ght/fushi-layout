@@ -1,4 +1,4 @@
-//! 验证生成的列表标记只参与排版和绘制，不改变 fl-tree/1 的 DOM 路径和文本。
+//! 验证生成的列表标记只参与排版和绘制，不改变 fl-tree/2 的 DOM 路径和文本。
 use fl_engine::{
     dom::DomTree,
     frame::{Command, Frame},
@@ -26,6 +26,10 @@ fn page(content: &str) -> (LayoutOutput, Frame) {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (out, _, frame) = render_frame(
         DomTree::parse(&html),

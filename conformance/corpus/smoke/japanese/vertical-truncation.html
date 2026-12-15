@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="vertical,text-overflow,line-clamp">
+<title>Japanese vertical truncation smoke</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); }
+.v { writing-mode: vertical-rl; height: 8em; float: left; margin-right: 8px; border: 1px solid #999; }
+.ell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.lr { writing-mode: vertical-lr; }
+</style>
+</head>
+<body>
+<div class="v ell">朝の川べりを歩いていると、小さな舟がゆっくりと流れていった。</div>
+<div class="v ell lr">窓の外では風が木の葉をそっと揺らしている。</div>
+<div class="v clamp">雨上がりの坂道に、街灯の光が長く伸びていた。三行目は省略記号で切られる。</div>
+</body>
+</html>

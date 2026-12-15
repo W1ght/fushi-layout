@@ -7,6 +7,7 @@
 // - requestAnimationFrame 就是 16 ms 后到期的一次性定时器，回调参数是触发时的 performance.now()；
 //   setInterval 周期不小于 16 ms；requestIdleCallback 是 0 ms 定时器（timeRemaining() 恒 50，didTimeout 恒 false）；
 //   rAF / rIC 的回调不是函数时抛 TypeError；待触发定时器超过 max_timers 个时抛 QuotaExceededError；
+// - scroll 事件：脚本改变滚动位置后排进「下一帧」（最早触发的 rAF 之前，或 16 ms 帧任务），原生异步派发的 scroll 截下不给页面；
 // - performance.now() / event.timeStamp 取「文档创建以来」的虚拟毫秒数，performance.timeOrigin 为虚拟起点；
 // - Math.random 是固定种子（ScriptConfig::random_seed）的 mulberry32；
 // - 动态外链脚本在推进虚拟时钟前执行完，不计入 settle_max_steps；单次结算执行超过 settle_max_scripts 个即判失败。
@@ -20,8 +21,8 @@
 //   就再结算一轮，直到一轮里什么都没变；REST_MAX_ROUNDS 轮仍未静止即判失败；
 // - 子框架（iframe）照常加载、渲染并执行脚本，load 后插入的子框架也等它加载完；与主框架共用同一个虚拟时钟（同一条定时器队列、同一个
 //   Math.random 序列）。取不到主框架时钟的跨源 / 不透明源子框架（data: URL、沙箱）用一个永不推进的独立时钟：
-//   脚本照常同步执行，时间停在起点，定时器不触发。引擎把 iframe 排成替换元素（300×150、2px inset 边框），
-//   但没有嵌套浏览上下文，子框架内容的差异照实标红。
+//   脚本照常同步执行，时间停在起点，定时器不触发。引擎同样为 srcdoc / 空白 / 同源本地文件子框架建立嵌套浏览上下文，
+//   按同一语义执行脚本、共用虚拟时钟（crates/fl_engine/src/scripted.rs）。
 //
 // 参考端不能直接用 CDP 虚拟时间（Emulation.setVirtualTimePolicy）对齐上述语义（2026-12 在 Chromium 160 chrome-headless-shell 上实测）：
 // - pause 会冻结加载任务：导航前暂停则 load 永不到来；导航前给 budget，页面空闲时预算瞬间耗尽，同样卡住 load；
@@ -100,8 +101,33 @@ function installScriptClock(cfg) {
       inflight: 0,
       /** 等外链脚本落定的回调。 */
       scriptWaiters: [],
+      /** 已排进队列的 postMessage 消息数（同一排队位置上的到达先后）。 */
+      arrivals: 0,
+      /** 各同源窗口安装时钟时取下的原生 postMessage（发位置标记与冲刷标记用）。 */
+      posts: new Map(),
+      /** 已确认能收到标记（安装时发给自己的问候标记已到达）的窗口；冲刷只等这些窗口。 */
+      receiving: new Set(),
+      /** 正在进行的冲刷收到某窗口的冲刷标记时调用。 */
+      flushAck: null,
+      flushToken: 0,
     };
   };
+
+  /** postMessage 位置标记与冲刷标记的数据键。 */
+  const marker = `${cfg.key}:post-message`;
+  /** 给每个同源窗口发一个位置标记：此刻注册了 id 为 seq 的定时器（见 installWindow 的 postMessage 一节）。 */
+  const broadcastSeq = (core, seq) => {
+    for (const [win, post] of core.posts) {
+      if (win.closed) continue;
+      try {
+        reflectApply(post, win, [{ [marker]: 'seq', seq }, '*']);
+      } catch {
+        // 窗口正在销毁：它的消息不会再被投递。
+      }
+    }
+  };
+  /** 先比到期时刻，再比排队位置（定时器 id / 消息前面最近的位置标记），再比到达序（定时器为 0）。 */
+  const earlier = (a, b) => a.due !== b.due ? a.due < b.due : a.seq !== b.seq ? a.seq < b.seq : a.order < b.order;
 
   /** 前进虚拟时钟：先等真实时钟（含浏览器的精度粗化）走过一格，保证前后创建的事件分在两个区间。 */
   const advance = (core, to) => {
@@ -155,7 +181,8 @@ function installScriptClock(cfg) {
       const doc = w.document;
       // 子框架被移除或导航走之后，它的定时器不再触发（与浏览器一致）。
       const alive = () => !w.closed && w.document === doc;
-      core.timers.set(id, { due: core.elapsed + d, interval: Math.max(d, cfg.frameMs), repeat, run, alive });
+      core.timers.set(id, { due: core.elapsed + d, seq: id, order: 0, interval: Math.max(d, cfg.frameMs), repeat, run, alive });
+      broadcastSeq(core, id);
       return id;
     };
     /** 定时器入队；回调不是函数（字符串代码等）时与引擎一样不排队、返回 0（参考端不动态求值字符串）。 */
@@ -176,9 +203,95 @@ function installScriptClock(cfg) {
     );
     w.clearTimeout = wrap(w.clearTimeout, cancel);
     w.clearInterval = wrap(w.clearInterval, cancel);
+    // scroll 事件（HTML「更新渲染」的 run the scroll steps）纳入虚拟时钟，与引擎（web_shim.js 的
+    // queueScrollEvent / runScrollSteps）同语义：脚本经 scrollTop / scrollLeft / scrollTo / scroll / scrollBy
+    // 让滚动位置真正改变时，把目标（元素，或视口滚动时的 Document）记进待派发列表（同一目标只记一次）；
+    // 「下一帧」是最早触发的 requestAnimationFrame 回调（触发前先派发），没有待触发的 rAF 时由 16 ms 后的
+    // 一次帧任务派发。元素上的 scroll 不冒泡，Document 上的冒泡到 window。浏览器按真实帧异步派发的原生
+    // scroll 事件在 window 的捕获阶段截下（本监听器先于页面脚本安装），页面只看到虚拟时钟里派发的事件。
+    const pendingScroll = [];
+    let scrollFrame = 0;
+    const runScrollSteps = () => {
+      if (scrollFrame !== 0) {
+        cancel(scrollFrame);
+        scrollFrame = 0;
+      }
+      const targets = pendingScroll.splice(0);
+      for (const target of targets) {
+        target.dispatchEvent(new w.Event('scroll', { bubbles: target === w.document }));
+      }
+    };
+    const queueScroll = (target) => {
+      if (pendingScroll.includes(target)) return;
+      pendingScroll.push(target);
+      if (scrollFrame === 0) {
+        scrollFrame = schedule(
+          () => {
+            scrollFrame = 0;
+            runScrollSteps();
+          },
+          cfg.frameMs,
+          false,
+        );
+      }
+    };
+    w.addEventListener(
+      'scroll',
+      (e) => {
+        if (e.isTrusted) e.stopImmediatePropagation();
+      },
+      true,
+    );
+    const elementProto = w.Element.prototype;
+    const getter = (name) => Object.getOwnPropertyDescriptor(elementProto, name).get;
+    const nativeScrollLeft = getter('scrollLeft');
+    const nativeScrollTop = getter('scrollTop');
+    const scrollingElement = Object.getOwnPropertyDescriptor(w.Document.prototype, 'scrollingElement').get;
+    /** 滚动位置的观察对象：文档的滚动元素即视口（目标为 Document），其余是元素自身。 */
+    const scrollTarget = (el) => (el === reflectApply(scrollingElement, w.document, []) ? w.document : el);
+    const positionOf = (target) =>
+      target === w.document
+        ? [w.scrollX, w.scrollY]
+        : [reflectApply(nativeScrollLeft, target, []), reflectApply(nativeScrollTop, target, [])];
+    /** 执行一次原生滚动调用；位置真正改变时记下目标。 */
+    const tracked = (target, call) => {
+      const before = positionOf(target);
+      const result = call();
+      const after = positionOf(target);
+      if (before[0] !== after[0] || before[1] !== after[1]) queueScroll(target);
+      return result;
+    };
+    for (const name of ['scrollLeft', 'scrollTop']) {
+      const desc = Object.getOwnPropertyDescriptor(elementProto, name);
+      Object.defineProperty(elementProto, name, {
+        ...desc,
+        set: new Proxy(desc.set, {
+          apply: (target, self, args) =>
+            self instanceof w.Element ? tracked(scrollTarget(self), () => reflectApply(target, self, args)) : reflectApply(target, self, args),
+        }),
+      });
+    }
+    for (const name of ['scrollTo', 'scroll', 'scrollBy']) {
+      elementProto[name] = new Proxy(elementProto[name], {
+        apply: (target, self, args) =>
+          self instanceof w.Element ? tracked(scrollTarget(self), () => reflectApply(target, self, args)) : reflectApply(target, self, args),
+      });
+      w[name] = new Proxy(w[name], {
+        apply: (target, self, args) => tracked(w.document, () => reflectApply(target, self, args)),
+      });
+    }
     w.requestAnimationFrame = wrap(nativeRaf, (fn) => {
       requireFunction(fn, 'requestAnimationFrame');
-      return schedule(() => reflectApply(fn, w, [perfNow()]), cfg.frameMs, false);
+      // 与引擎一致：帧回调触发前先跑本帧的滚动步骤。
+      return schedule(
+        () => {
+          const now = perfNow();
+          runScrollSteps();
+          reflectApply(fn, w, [now]);
+        },
+        cfg.frameMs,
+        false,
+      );
     });
     w.cancelAnimationFrame = wrap(w.cancelAnimationFrame, cancel);
     // 空闲回调：0 ms 定时器；没有原生实现（WebKit）时补上同名函数。
@@ -281,6 +394,82 @@ function installScriptClock(cfg) {
           }
         },
       });
+    }
+
+    // postMessage（HTML §9.3.3）：消息是目标窗口事件循环里的任务，纳入虚拟时钟——与引擎一样按（到期时刻, 排队序号）
+    // 与定时器交错，到期时刻是发送那一刻的虚拟时间，load 前不投递。
+    // - postMessage 保持原生、不包装：浏览器按调用那一刻的 incumbent realm（HTML「incumbent settings object」）
+    //   定 event.source——V8 取栈顶 JS 帧的 realm，JSC（WebKit callerGlobalObject）取原生 postMessage 下面紧挨的
+    //   那一帧。调用方与原生函数之间夹任何属于目标窗口的帧（包装函数、Proxy 陷阱、JSC 里 JS 实现的
+    //   Reflect.apply）来源都会变成目标窗口自己；实例访问器虽然不留帧，但只能在属性读取时（实参求值之前）
+    //   做事，先取出后调用、只读不调都会错位。所以参考端完全不碰发送一侧，只在目标窗口的消息队列里还原顺序。
+    // - 排队位置：同一事件循环的 posted message 任务按入队顺序送达（HTML：同一任务源进同一任务队列）。
+    //   每注册一个定时器（setTimeout / setInterval / requestAnimationFrame / 内部帧任务），就同步给每个同源窗口
+    //   发一个位置标记（携带该定时器的 id）；目标窗口记下最近到达的标记。页面发来的消息排在它前面最近的那个
+    //   标记之后、下一个标记之前：键为（到达那一刻的虚拟时间, 最近标记的 id, 到达序）。定时器的键为
+    //   （到期时刻, id, 0）。这与引擎「发送时取全局排队序号、定时器 id 只由定时器消耗」给出同一个全序：
+    //   消息在实参里注册的定时器之后、调用之后注册的定时器之前；读取 / typeof / 先取出后调用都不影响顺序，
+    //   也不消耗页面看到的定时器 id。发往不同目标、中间没有注册定时器的两条消息按到达先后（同一事件循环
+    //   跨框架同样先进先出）。到期时刻取到达那一刻的虚拟时间：驱动每次选下一个任务前都先冲刷（见下），
+    //   同一任务里发出的消息在时钟前进之前全部到达，到达时刻的虚拟时间就是发送时刻的。
+    // - 冲刷：给每个同源窗口发一个冲刷标记，等它们各自到达（先进先出：在此之前发出的消息都已排进队列）。
+    //   只等已确认能收到标记的窗口（见下面的问候标记）。
+    //   目标窗口已不再活跃（iframe 被移除、导航走）时标记永远到不了，冲刷不等它（逐帧复查）；发给这种窗口的
+    //   消息浏览器同样不投递、不抛异常，引擎亦然（`fully_active`）。
+    // - 接收方：捕获阶段第一个监听器截下浏览器投递的 message（数据已按结构化克隆复制），停止传播；标记只用来
+    //   记位置 / 应答冲刷，其余排进定时器队列，到期时向 window 重新派发一个同样字段的 MessageEvent。
+    //   跨源发送方（不透明源子框架）的消息同样按位置标记排队。
+    let lastSeq = core.nextId - 1;
+    let redispatching = false;
+    core.posts.set(w, w.postMessage);
+    const markerOf = (data) => {
+      try {
+        return data !== null && typeof data === 'object' && Object.hasOwn(data, marker) ? data : null;
+      } catch {
+        return null;
+      }
+    };
+    w.addEventListener(
+      'message',
+      (e) => {
+        if (redispatching || e.target !== w) return;
+        e.stopImmediatePropagation();
+        const mark = markerOf(e.data);
+        if (mark) {
+          if (mark[marker] === 'seq') lastSeq = Math.max(lastSeq, mark.seq);
+          else if (mark[marker] === 'flush') core.flushAck?.(w, mark.token);
+          else if (mark[marker] === 'hello') core.receiving.add(w);
+          return;
+        }
+        const doc = w.document;
+        const init = { data: e.data, origin: e.origin, lastEventId: e.lastEventId, source: e.source, ports: [...e.ports] };
+        core.arrivals++;
+        core.timers.set(`message:${core.arrivals}`, {
+          due: core.elapsed,
+          seq: lastSeq,
+          order: core.arrivals,
+          interval: 0,
+          repeat: false,
+          alive: () => !w.closed && w.document === doc,
+          run: () => {
+            redispatching = true;
+            try {
+              w.dispatchEvent(new w.MessageEvent('message', init));
+            } finally {
+              redispatching = false;
+            }
+          },
+        });
+      },
+      true,
+    );
+    // 问候标记：到达后冲刷才等这个窗口。禁用脚本的文档（不带 allow-scripts 的同源沙箱，由父框架经
+    // contentDocument 补装时钟）不执行任何监听器，标记永远收不到，冲刷不能等它；页面发给它的消息同样
+    // 不会被处理。还没到达时发给它的消息排在问候标记之后（同一事件循环先进先出），不会被冲刷漏掉。
+    try {
+      reflectApply(w.postMessage, w, [{ [marker]: 'hello' }, '*']);
+    } catch {
+      // 窗口正在销毁。
     }
 
     // 主框架里取 contentWindow / contentDocument 时，给还没装时钟的同源子框架（初始 about:blank）补装。
@@ -395,7 +584,53 @@ function installScriptClock(cfg) {
         const step = (left) => (left > 0 ? reflectApply(nativeRaf, w, [() => step(left - 1)]) : resolve(true));
         step(n);
       });
-    /** 取到期时刻最早（同刻按 id）且不晚于截止时刻的定时器，触发它。没有则返回 false。 */
+    /**
+     * 冲刷 postMessage：给每个同源窗口发一个冲刷标记，等它们都到达（先进先出：之前发出的消息都已排进队列）。
+     * 不再活跃的窗口（iframe 已移除、已导航走）收不到标记，逐帧复查后不再等它。
+     * @returns {Promise<void>}
+     */
+    const flush = () =>
+      new Promise((resolve) => {
+        const token = ++core.flushToken;
+        /** @type {Map<any, any>} 窗口 → 发冲刷标记时的文档 */
+        const waiting = new Map();
+        const done = () => {
+          for (const [win, doc] of waiting) {
+            let gone = true;
+            try {
+              gone = win.closed || win.document !== doc;
+            } catch {
+              gone = true;
+            }
+            if (gone) waiting.delete(win);
+          }
+          if (waiting.size > 0) return false;
+          if (core.flushToken === token) core.flushAck = null;
+          resolve();
+          return true;
+        };
+        core.flushAck = (win, t) => {
+          if (t !== token) return;
+          waiting.delete(win);
+          done();
+        };
+        for (const [win, post] of core.posts) {
+          try {
+            if (win.closed || !core.receiving.has(win)) continue;
+            const doc = win.document;
+            reflectApply(post, win, [{ [marker]: 'flush', token }, '*']);
+            waiting.set(win, doc);
+          } catch {
+            // 窗口正在销毁：不等它。
+          }
+        }
+        if (done()) return;
+        const poll = () => {
+          if (core.flushToken === token && !done()) reflectApply(nativeRaf, w, [poll]);
+        };
+        reflectApply(nativeRaf, w, [poll]);
+      });
+    /** 取（到期时刻, 排队位置, 到达序）最早且不晚于截止时刻的任务（定时器或消息），触发它。没有则返回 false。 */
     const fireNext = () => {
       let bestId = 0;
       let best = null;
@@ -404,7 +639,7 @@ function installScriptClock(cfg) {
           core.timers.delete(id);
           continue;
         }
-        if (t.due <= core.deadline && (best === null || t.due < best.due)) {
+        if (t.due <= core.deadline && (best === null || earlier(t, best))) {
           bestId = id;
           best = t;
         }
@@ -462,6 +697,8 @@ function installScriptClock(cfg) {
         while (pendingScripts() > 0 && core.scriptsRun <= cfg.maxScripts) {
           await new Promise((resolve) => core.scriptWaiters.push(resolve));
         }
+        // 上一个任务（及其间的真实时间回调）发出的消息先全部排进队列，再选下一个任务。
+        await flush();
         if (core.scriptCapped || core.scriptsRun > cfg.maxScripts) return 'script-cap';
         if (core.fired >= maxSteps) return 'cap';
         if (!fireNext()) return 'idle';
@@ -484,6 +721,7 @@ function installScriptClock(cfg) {
             continue;
           }
           await frames(2);
+          await flush();
           if (!unsettled()) break;
         }
         const due = !capped && [...core.timers.values()].some((t) => t.alive() && t.due <= core.deadline);

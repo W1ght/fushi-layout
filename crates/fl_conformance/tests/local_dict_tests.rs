@@ -124,6 +124,17 @@ fn redaction_whitelist_covers_every_mismatch_variant() {
             reference: 3,
             actual: 6,
         },
+        Mismatch::FragmentCount {
+            path: s(),
+            reference: 2,
+            actual: 1,
+        },
+        Mismatch::FragmentRect {
+            path: s(),
+            index: 1,
+            reference: rect(0.0),
+            actual: rect(0.25),
+        },
     ];
     // 每个变体都必须出现在上面的哨兵清单里：新增变体时这里的穷举匹配编译失败，逼着补哨兵。
     let mut covered = std::collections::BTreeSet::new();
@@ -139,9 +150,11 @@ fn redaction_whitelist_covers_every_mismatch_variant() {
             Mismatch::Clusters { .. } => "clusters",
             Mismatch::ClusterOffset { .. } => "cluster_offset",
             Mismatch::ClusterRect { .. } => "cluster_rect",
+            Mismatch::FragmentCount { .. } => "fragment_count",
+            Mismatch::FragmentRect { .. } => "fragment_rect",
         });
     }
-    assert_eq!(covered.len(), 10, "哨兵清单漏了变体：{covered:?}");
+    assert_eq!(covered.len(), 12, "哨兵清单漏了变体：{covered:?}");
     for m in &all {
         let r = local_dict::redact_mismatch(m);
         assert_no_secret(&r);
@@ -256,7 +269,7 @@ const child = {
 };
 if (eng && has('MODE_CHILD')) child.children = [{ path: '1/0', tag: 'x-secretword', rect: { x: 0, y: 0, width: 1, height: 1 } }];
 writeFileSync(out, JSON.stringify({
-  schema: 'fl-tree/1',
+  schema: 'fl-tree/2',
   meta: { engine: role, case_id: eng && has('MODE_META') ? caseId + '-SECRET_META' : caseId,
           variant: variant ?? 'w360-h640-dpr2-f16-lhnormal', viewport: { width: 360, height: 640 }, device_pixel_ratio: 2 },
   root: { path: '', tag: 'html', rect: { x: 0, y: 0, width: 360, height: 640 }, children: [child] },

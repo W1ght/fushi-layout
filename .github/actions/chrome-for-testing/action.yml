@@ -1,0 +1,46 @@
+name: 安装锁定版本的 Chrome for Testing
+description: >-
+  下载锁定版本的 Linux x64 Chrome for Testing，校验 SHA-256 与实际版本后，
+  向后续步骤导出 CHROME 与 CHROME_DEVEL_SANDBOX。reference 拆出的各 job 共用这一份版本与校验值。
+runs:
+  using: composite
+  steps:
+    - name: 安装锁定版本的 Chrome for Testing
+      shell: bash
+      env:
+        CHROME_VERSION: '158.0.8127.88'
+        CHROME_SHA256: '59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e'
+        RUNNER_ENV: ${{ runner.environment }}
+      run: |
+        set -euo pipefail
+        install_dir="$(mktemp -d "$RUNNER_TEMP/chrome-for-testing.XXXXXX")"
+        archive="$install_dir/chrome-linux64.zip"
+        trap 'rm -f -- "$archive"' EXIT
+        url="https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip"
+        curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
+        printf '%s  %s\n' "$CHROME_SHA256" "$archive" | sha256sum --check --strict
+        unzip -q "$archive" -d "$install_dir"
+        chrome="$install_dir/chrome-linux64/chrome"
+        # Ubuntu 的 AppArmor 配置只覆盖系统 Chrome，使用同包的沙箱辅助程序。
+        sandbox=/usr/local/libexec/fushi-layout-chrome-sandbox
+        # 自托管 runner（fl-ref）的 runner 用户没有 sudo，沙箱由 root 预装：已是 root 所有的 setuid 且与本包逐字节相同时沿用。
+        # -u、cmp 都跟随符号链接，stat 也用 -L 看链接指向的文件。
+        if [[ -u "$sandbox" && "$(stat -L -c %u "$sandbox")" == 0 ]] && cmp -s "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"; then
+          printf '沿用已安装的沙箱 %s\n' "$sandbox"
+        elif [[ "$RUNNER_ENV" == self-hosted ]]; then
+          # 升级 CHROME_VERSION 后预装的沙箱与新包不一致：runner 用户无法自行替换，给出由 root 执行的重装命令。
+          printf '::error::%s 缺失、不是 root 所有的 setuid，或与 Chrome for Testing %s 的 chrome_sandbox 不一致；自托管 runner 没有 sudo，需 root 重装 chrome-sandbox：\n' "$sandbox" "$CHROME_VERSION"
+          printf '  sudo bash -c '\''set -euo pipefail; d=$(mktemp -d); curl -fsSL -o "$d/c.zip" %s && echo "%s  $d/c.zip" | sha256sum -c --strict && unzip -p "$d/c.zip" chrome-linux64/chrome_sandbox > "$d/chrome_sandbox" && install -D -o root -g root -m 4755 "$d/chrome_sandbox" %s; rm -rf "$d"'\''\n' "$url" "$CHROME_SHA256" "$sandbox"
+          exit 1
+        else
+          sudo install -D -o root -g root -m 4755 "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"
+        fi
+        version="$("$chrome" --version)"
+        printf '%s\n' "$version"
+        # `--version` 的输出末尾带空格，按空白切词取最后一个字段。
+        read -r -a version_words <<< "$version"
+        if [[ "${version_words[-1]}" != "$CHROME_VERSION" ]]; then
+          printf 'Chrome 版本不符，预期 %s\n' "$CHROME_VERSION" >&2
+          exit 1
+        fi
+        printf 'CHROME=%s\nCHROME_DEVEL_SANDBOX=%s\n' "$chrome" "$sandbox" >> "$GITHUB_ENV"

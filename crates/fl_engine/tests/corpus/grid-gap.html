@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：gap / row-gap / column-gap、百分比间距与旧别名 grid-gap</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; width: 300px; grid-template-columns: repeat(3, 1fr); margin-bottom: 10px; border: 1px solid; }
+.g > div { border: 1px solid; }
+.a { gap: 12px 6px; }
+.b { row-gap: 3px; column-gap: 1em; }
+.c { gap: 10%; height: 100px; grid-template-rows: 1fr 1fr; }
+.d { grid-gap: 7px 15px; }
+.e { grid-column-gap: 9px; grid-row-gap: 4px; }
+.f { gap: 20px; grid-template-columns: repeat(auto-fit, 60px); }
+</style>
+</head>
+<body>
+<div class="g a"><div>1</div><div>2</div><div>3</div><div>4</div></div>
+<div class="g b"><div>1</div><div>2</div><div>3</div><div>4</div></div>
+<div class="g c"><div>1</div><div>2</div><div>3</div><div>4</div></div>
+<div class="g d"><div>1</div><div>2</div><div>3</div><div>4</div></div>
+<div class="g e"><div>1</div><div>2</div><div>3</div><div>4</div></div>
+<div class="g f"><div>1</div><div>2</div></div>
+</body>
+</html>

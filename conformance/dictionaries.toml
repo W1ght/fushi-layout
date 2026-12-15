@@ -21,6 +21,10 @@ capabilities = [
   "positioning",           # relative / absolute / float
   "box-decoration",        # border-radius、box-shadow、background-image、渐变
   "transforms-transitions",# transform、transition、animation、filter
+  "filter-effects",        # filter 的模糊 / 投影 / 颜色函数与 url(#svg滤镜)、backdrop-filter、box-shadow 模糊
+  "blend-modes",           # mix-blend-mode、isolation
+  "svg-effects",           # 内联 SVG 的 <filter> 图元、<mask>、<clipPath>
+  "animations",            # @keyframes 动画、脚本触发的过渡、element.animate()：按参考端 finish() 后的静止状态取值
   "web-fonts",             # @font-face，字体文件来自 MDD
   "media-queries",
   "images",                # MDD 里的 png/jpg/gif/svg
@@ -30,9 +34,11 @@ capabilities = [
   "script-src",            # <script src>，源码从 MDD 取
   "script-clock",          # 定时器 / requestAnimationFrame / Date / performance / Math.random 等脚本时间模型（虚拟时钟）
   "jquery",                # 抽样里最常见的脚本依赖
+  "dom-api",               # 同步布局几何、getComputedStyle、style/classList/dataset、激活行为与事件委托、localStorage、MutationObserver、DOMParser/template、TextEncoder、Intl
   "ruby",
   "vertical",
   "iframes",               # 内嵌 <iframe>（视频 / 地图等）：替换元素盒与 UA inset 边框
+  "iframe-content",        # iframe 子文档（srcdoc / 同源本地 src / 嵌套 / 带脚本 / 跨框架访问与 postMessage / 内联事件处理器 / sandbox / lazy / 变换祖先）：独立排版、绘进内容盒并裁剪（L1 只取主文档，子文档靠 L2）
 ]
 
 [formats.yomitan]
@@ -45,6 +51,8 @@ capabilities = [
   "ruby",
   "pitch-accent",          # 音调图（SVG / 带 class 的下划线标注）
   "frequency-tags",        # 频度 / 标签徽章
+  "text-shadow",           # styles.css 给词头 / 标签加的文字投影（多重、偏移、模糊）
+  "clip-path",             # styles.css 用基本形状、参照盒与 path() 裁出的徽章和标注
 ]
 
 [formats.dsl]

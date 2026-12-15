@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>网格：竖排中的网格（vertical-rl / vertical-lr，列沿物理竖直，行沿块方向推进）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; }
+.g { display: grid; height: 240px; gap: 6px 10px; margin: 0 0 0 10px; border: 1px solid; }
+.g > div { border: 1px solid; }
+.rl { writing-mode: vertical-rl; grid-template-columns: 60px 1fr; }
+.lr { writing-mode: vertical-lr; grid-template-columns: repeat(3, 1fr); align-items: start; }
+.rl .span { grid-column: 1 / -1; }
+.areas { writing-mode: vertical-rl; grid-template-areas: "h h" "a b"; grid-template-rows: 40px auto; justify-items: center; }
+.areas .h { grid-area: h; } .areas .b { grid-area: b; }
+.box { display: inline-block; }
+</style>
+</head>
+<body>
+<div class="box"><div class="g rl"><div>見出し</div><div>本文の説明です。</div><div class="span">全幅の行</div></div></div>
+<div class="box"><div class="g lr"><div>一</div><div>二つ目</div><div>三</div><div>四番目の項目</div></div></div>
+<div class="box"><div class="g areas"><div class="h">見出し語</div><div>読み</div><div class="b">意味の説明</div></div></div>
+</body>
+</html>

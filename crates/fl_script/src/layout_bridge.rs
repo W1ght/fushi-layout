@@ -1,0 +1,432 @@
+//! 脚本几何 / 计算样式查询与排版引擎之间的桥（CSSOM View「强制同步布局」）。
+//!
+//! `fl_script` 不依赖排版引擎（依赖方向是 `fl_engine → fl_script`），所以几何来源以
+//! [`LayoutProvider`] 注入（[`crate::ScriptConfig::layout_provider`]）：
+//!
+//! - 脚本读 `getBoundingClientRect` / `offset*` / `client*` / `scroll*` / `getComputedStyle` 时，
+//!   若 DOM 自上次布局以来变过（垫片在每个会改树的原生调用上推进「布局代」），就把当前文档
+//!   序列化交给提供者排一次版，结果按代缓存；没变就直接读缓存。这与 Blink 的
+//!   `Document::UpdateStyleAndLayout`（读几何前若样式 / 布局脏则同步重排）是同一个机制。
+//! - 引擎结果按 `fl-tree/2` 的元素路径（从 `<html>` 起每层取「在父元素的元素子节点里的下标」）
+//!   对回脚本 DOM 的节点：两端解析同一份序列化 HTML，路径天然一致，与 `fl_tree::BoxNode::path`
+//!   同一口径，不依赖 id / class。
+//! - 没有提供者时（单独使用 `fl_script`、单元测试）退回旧的近似：渲染中的元素 100×20、
+//!   未渲染的 0×0，计算样式只有 `ScriptDom::computed_longhand_map` 的简化级联。
+//!
+//! **布局代与脏标记**（Blink `Document::UpdateStyleAndLayout` 只在布局脏时重排）：垫片只在
+//! 影响已连入文档的节点的变更上置脏（改游离子树、模板内容、`DOMParser` 文档不置脏），
+//! 下一次几何读取才把代加一。所以一次脚本任务里「改多处、读多次」只排一次版。Rust 侧再按
+//! 排版快照（序列化文档）去重：代变了但快照与上次相同（同值写入、加了又删的类名）时直接复用。
+//! 同一次宿主调用（一个脚本任务）里真正排版的次数有确定的上限（`ScriptConfig::max_sync_layouts`）。
+//! 排版本身是原生代码，期间 QuickJS 不会轮询墙钟，超过上限后的读取沿用最近一次布局并记一条错误，
+//! 「改一次读一次」的循环因此不会把墙钟预算耗在反复整页重排上。
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Debug;
+
+use serde::Serialize;
+
+use crate::dom::{NodeId, NodeKind, ScriptDom};
+
+/// 排版引擎标记层序的注入元素带这个属性，不计入元素路径（与 `fl_engine::export` 一致）。
+pub const MATRIX_LAYER_MARKER: &str = "data-fl-matrix-layer-order";
+
+/// 一个矩形（CSS 像素，视口坐标；视口滚动后与文档坐标相差 `LayoutSnapshot::viewport_scroll`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct LayoutRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 单个元素的布局结果。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ElementLayout {
+    /// 是否生成盒子（自身与祖先都不是 `display: none`，自身不是 `display: contents`）。
+    /// 不生成盒子的元素 `getClientRects()` 为空、`offsetParent` 为 `null`、几何全为 0。
+    pub has_box: bool,
+    /// border box（视觉变换之后的包围盒，`getBoundingClientRect` 的取值）。
+    pub border_box: LayoutRect,
+    /// 视觉变换之前的 border box（布局盒）：`offset*` / `client*` / `scroll*` 的依据（CSS Transforms 1
+    /// §1：变换不影响布局，Blink 的这些属性取 `LayoutBox` 几何）。`None` 表示与 `border_box` 相同
+    /// （元素不在变换子树里）。
+    pub layout_box: Option<LayoutRect>,
+    /// 各片段的 border box（行内元素跨行时每行一个、跨列的块每列一个，供 `getClientRects`）；
+    /// 空时只用 `border_box`。
+    pub fragments: Vec<LayoutRect>,
+    /// 上、右、下、左边框宽度（`clientTop` / `clientLeft` 与 `client*` 的扣减量）。
+    pub border: [f64; 4],
+    /// 可滚动溢出区域尺寸（`scrollWidth` / `scrollHeight`；至少为 padding box 尺寸）。
+    pub scroll_size: [f64; 2],
+    /// 已解析的计算样式（`getComputedStyle` 的取值，键为小写长属性名，含 `--*` 自定义属性）。
+    /// 未列出的属性由 `ScriptDom::computed_longhand_map` 的简化级联补齐；简写由
+    /// [`crate::shorthand`] 从长属性拼出。
+    pub style: BTreeMap<String, String>,
+    /// 引擎实际采用的滚动偏移（写入值经可滚动范围夹取后的结果；不是滚动容器时为 0）。
+    pub scroll_offset: [f64; 2],
+    /// 滚动位置的取值区间 `[[x_min, x_max], [y_min, y_max]]`（Blink 的 scroll origin 语义：
+    /// 滚动原点在右侧的轴——横排 RTL、`vertical-rl`——`scrollLeft` 取 `[−溢出, 0]`；竖排 RTL 的
+    /// `scrollTop` 取 `[−溢出, 0]`；其余取 `[0, 溢出]`）。不是滚动容器时全为 0（不能滚动）。
+    pub scroll_range: [[f64; 2]; 2],
+    /// 边框与内边距之间的滚动条与 `scrollbar-gutter` 稳定槽（物理上、右、下、左；Blink
+    /// `LayoutBox::ComputeScrollbarsInternal`）。`clientWidth` / `clientHeight` 是内边距盒扣掉它
+    /// （`LayoutBox::ClientWidth` / `ClientHeight`）。不是滚动容器时全为 0。
+    pub scrollbar: [f64; 4],
+}
+
+/// 一次布局的结果。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LayoutSnapshot {
+    /// 视口宽高（`innerWidth` / `innerHeight`，根元素的 `clientWidth` / `clientHeight`）。
+    pub viewport: [f64; 2],
+    /// 元素路径 → 布局结果。
+    pub elements: HashMap<String, ElementLayout>,
+    /// 视口实际采用的滚动位置（`window.scrollX` / `scrollY`，夹取后）。
+    pub viewport_scroll: [f64; 2],
+    /// 视口滚动位置的取值区间（同 [`ElementLayout::scroll_range`]，原点由根元素的书写模式与
+    /// `<body>` 的方向决定）。
+    pub viewport_scroll_range: [[f64; 2]; 2],
+}
+
+/// 由宿主（排版引擎）实现的脚本↔布局接口：同步布局与媒体查询求值。
+///
+/// 在会话的工作线程里同步调用，期间不经过 QuickJS 轮询点：实现应当只做有界的排版工作。
+/// 结果必须只由参数与构造时给定的环境决定（全平台逐字节一致），不得读真实时间或宿主环境。
+pub trait LayoutProvider: Send + Sync + Debug {
+    /// 排版一份完整文档。`html` 与渲染快照同一形式（`anim::document_with_marker`）：
+    /// 序列化的文档，脚本侧有仍有效果的动画时 `<head>` 末尾带 `<meta name="fushi-layout-animations">`
+    /// 标记（当前虚拟时间与各动画的当前时间）。实现须在样式重算时把这些动画效果算进计算样式
+    /// （Blink `Document::UpdateStyleAndLayout` → `StyleResolver::ApplyAnimatedStyle`），
+    /// `getComputedStyle` 与几何读取因此反映当前时刻的动画值。
+    fn layout(&self, html: &str) -> Result<LayoutSnapshot, String>;
+
+    /// 媒体查询列表求值（`window.matchMedia(query).matches`，Blink `MediaQueryMatcher::Evaluate`）。
+    /// 求值环境（视口、设备像素比、`prefers-color-scheme`、`forced-colors` 等）必须与 [`Self::layout`]
+    /// 样式级联用的是同一份。
+    fn match_media(&self, query: &str) -> bool;
+}
+
+/// 节点在主文档里的元素路径（`fl-tree/2` 口径）；不是元素或未连入主文档时为 `None`。
+pub fn element_path(dom: &ScriptDom, id: NodeId) -> Option<String> {
+    let mut segments: Vec<usize> = Vec::new();
+    let mut cur = id;
+    loop {
+        let node = dom.node(cur)?;
+        if !matches!(node.kind, NodeKind::Element { .. }) {
+            return None;
+        }
+        let parent = node.parent?;
+        let parent_node = dom.node(parent)?;
+        if matches!(parent_node.kind, NodeKind::Document) {
+            // 到了根元素：必须是主文档的 `<html>`。
+            if parent != dom.document || dom.document_element() != Some(cur) {
+                return None;
+            }
+            break;
+        }
+        let mut index = 0usize;
+        let mut found = false;
+        for &sibling in &parent_node.children {
+            if sibling == cur {
+                found = true;
+                break;
+            }
+            if dom.tag_name(sibling).is_some() && dom.attr(sibling, MATRIX_LAYER_MARKER).is_none() {
+                index += 1;
+            }
+        }
+        if !found {
+            return None;
+        }
+        segments.push(index);
+        cur = parent;
+    }
+    segments.reverse();
+    let parts: Vec<String> = segments.iter().map(usize::to_string).collect();
+    Some(parts.join("/"))
+}
+
+/// 一次 [`LayoutCache::refresh`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refresh {
+    /// 代没变，或快照与上次相同：复用缓存。
+    Reused,
+    /// 调用了提供者。
+    Laid,
+    /// 本任务的排版次数已到上限，沿用最近一次布局（`true` 表示本任务里第一次撞上限）。
+    Capped(bool),
+}
+
+/// 会话内的布局缓存：按垫片推进的「布局代」失效，按排版快照去重。
+#[derive(Debug, Default)]
+pub(crate) struct LayoutCache {
+    epoch: Option<u64>,
+    /// 与 `epoch` 同时记下的动画状态（垫片导出的 JSON）：DOM 没变而虚拟时钟推进时动画值也会变。
+    animations: String,
+    /// 最近一次交给提供者的排版快照（序列化文档）。
+    html: Option<String>,
+    snapshot: Option<LayoutSnapshot>,
+    /// 最近一次布局失败的原因（失败时退回近似几何，原因只上报一次）。
+    pub(crate) last_error: Option<String>,
+    /// 当前任务的标识（工作线程每处理一个宿主请求加一的单调序号）与本任务里已排版的次数。
+    task: Option<u64>,
+    layouts_in_task: usize,
+    capped_in_task: bool,
+}
+
+impl LayoutCache {
+    /// 确保缓存是 `epoch` 代、动画状态为 `animations` 的布局：两者都没变直接复用；变了先序列化
+    /// （带动画标记，与渲染快照同一形式），快照与上次相同也复用，否则同步调用提供者重排
+    /// （受每任务 `max_layouts` 次的上限约束）。
+    pub(crate) fn refresh(
+        &mut self,
+        epoch: u64,
+        animations: &str,
+        task: u64,
+        max_layouts: usize,
+        provider: &dyn LayoutProvider,
+        dom: &ScriptDom,
+    ) -> Refresh {
+        if self.task != Some(task) {
+            self.task = Some(task);
+            self.layouts_in_task = 0;
+            self.capped_in_task = false;
+        }
+        if self.epoch == Some(epoch) && self.animations == animations {
+            return Refresh::Reused;
+        }
+        let html = crate::anim::document_with_marker(dom, animations);
+        if self.html.as_deref() == Some(html.as_str()) {
+            self.epoch = Some(epoch);
+            animations.clone_into(&mut self.animations);
+            return Refresh::Reused;
+        }
+        if self.layouts_in_task >= max_layouts && self.html.is_some() {
+            // 不更新代：下一个任务里第一次读取仍会按最新文档重排。
+            let first = !self.capped_in_task;
+            self.capped_in_task = true;
+            return Refresh::Capped(first);
+        }
+        self.layouts_in_task += 1;
+        self.epoch = Some(epoch);
+        animations.clone_into(&mut self.animations);
+        match provider.layout(&html) {
+            Ok(snapshot) => {
+                self.snapshot = Some(snapshot);
+                self.last_error = None;
+            }
+            Err(e) => {
+                self.snapshot = None;
+                self.last_error = Some(e);
+            }
+        }
+        self.html = Some(html);
+        Refresh::Laid
+    }
+
+    /// 当前缓存的布局（最近一次布局失败时为 `None`）。
+    pub(crate) fn current(&self) -> Option<&LayoutSnapshot> {
+        self.snapshot.as_ref()
+    }
+}
+
+/// 交给垫片的单个元素几何（JSON）。坐标都相对视口。
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct GeometryReply {
+    /// 是否生成盒子。
+    pub has_box: bool,
+    /// 布局盒（变换之前），供 `offset*` / `client*` / `scroll*`。
+    pub rect: LayoutRect,
+    /// 变换之后的包围盒，供 `getBoundingClientRect`（`getClientRects` 无片段时同样用它）。
+    pub client_rect: LayoutRect,
+    pub fragments: Vec<LayoutRect>,
+    /// 上、右、下、左边框宽度。
+    pub border: [f64; 4],
+    /// 上、右、下、左的滚动条与稳定槽（见 [`ElementLayout::scrollbar`]）。
+    pub scrollbar: [f64; 4],
+    pub scroll_width: f64,
+    pub scroll_height: f64,
+    /// 视口宽高。
+    pub viewport: [f64; 2],
+    /// 计算样式里决定 `offsetParent` 的两项（`position`、`display`）。
+    pub position: String,
+    pub display: String,
+    /// `overflow-x` / `overflow-y`（决定元素是否为滚动容器，`scrollTop` 能否设置）。
+    pub overflow: [String; 2],
+    /// 当前滚动偏移（`scrollLeft`、`scrollTop`）：有引擎时取引擎夹取后的值，否则取记录值。
+    pub scroll_offset: [f64; 2],
+    /// 滚动位置的取值区间（见 [`ElementLayout::scroll_range`]）。
+    pub scroll_range: [[f64; 2]; 2],
+    /// 是否由引擎排版得出（`false` 为无提供者时的近似）。
+    pub exact: bool,
+}
+
+/// 无提供者时的近似几何（保持引入提供者之前的行为：渲染中 100×20，否则 0×0）。
+pub(crate) fn approximate_geometry(dom: &ScriptDom, id: NodeId) -> GeometryReply {
+    let rendered = dom.is_rendered(id);
+    let (w, h) = if rendered { (100.0, 20.0) } else { (0.0, 0.0) };
+    let style = dom.computed_style_map(id);
+    let rect = LayoutRect {
+        x: 0.0,
+        y: 0.0,
+        width: w,
+        height: h,
+    };
+    GeometryReply {
+        has_box: rendered,
+        rect,
+        client_rect: rect,
+        fragments: Vec::new(),
+        border: [0.0; 4],
+        scrollbar: [0.0; 4],
+        scroll_width: w,
+        scroll_height: h,
+        viewport: [360.0, 640.0],
+        position: style
+            .get("position")
+            .cloned()
+            .unwrap_or_else(|| "static".into()),
+        display: style
+            .get("display")
+            .cloned()
+            .unwrap_or_else(|| "inline".into()),
+        overflow: overflow_pair(&style),
+        scroll_offset: dom.scroll_offset(id),
+        // 近似几何的内容恰好填满盒子，没有可滚动的溢出。
+        scroll_range: [[0.0; 2]; 2],
+        exact: false,
+    }
+}
+
+/// 从布局快照取一个元素的几何；元素不在快照里（未连入主文档、子文档里的节点）时按无盒处理。
+pub(crate) fn geometry_from_snapshot(
+    snapshot: &LayoutSnapshot,
+    dom: &ScriptDom,
+    id: NodeId,
+) -> GeometryReply {
+    let fallback_style = dom.computed_style_map(id);
+    let entry = element_path(dom, id).and_then(|p| snapshot.elements.get(&p));
+    let pick = |key: &str, default: &str| -> String {
+        entry
+            .and_then(|e| e.style.get(key))
+            .or_else(|| fallback_style.get(key))
+            .cloned()
+            .unwrap_or_else(|| default.to_owned())
+    };
+    let position = pick("position", "static");
+    let display = pick("display", "inline");
+    let overflow = [pick("overflow-x", ""), pick("overflow-y", "")];
+    let overflow = if overflow[0].is_empty() && overflow[1].is_empty() {
+        overflow_pair(&fallback_style)
+    } else {
+        overflow
+    };
+    match entry {
+        Some(e) if e.has_box => GeometryReply {
+            has_box: true,
+            rect: e.layout_box.unwrap_or(e.border_box),
+            client_rect: e.border_box,
+            fragments: e.fragments.clone(),
+            border: e.border,
+            scrollbar: e.scrollbar,
+            scroll_width: e.scroll_size[0],
+            scroll_height: e.scroll_size[1],
+            viewport: snapshot.viewport,
+            position,
+            display,
+            overflow,
+            scroll_offset: e.scroll_offset,
+            scroll_range: e.scroll_range,
+            exact: true,
+        },
+        _ => GeometryReply {
+            viewport: snapshot.viewport,
+            position,
+            display,
+            overflow,
+            exact: true,
+            ..GeometryReply::default()
+        },
+    }
+}
+
+/// 交给垫片的视口滚动状态（JSON）：`window.scrollX` / `scrollY` 与 `window.scrollTo` 的夹取区间。
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct ViewportScrollReply {
+    /// 当前滚动位置：有引擎时取引擎夹取后的值，否则取记录值。
+    pub scroll: [f64; 2],
+    /// 取值区间（无提供者时全为 0：近似几何里文档恰好填满视口）。
+    pub range: [[f64; 2]; 2],
+}
+
+/// 视口滚动状态：有布局快照时取引擎结果，否则取 `ScriptDom` 里的记录值。
+pub(crate) fn viewport_scroll_reply(
+    snapshot: Option<&LayoutSnapshot>,
+    dom: &ScriptDom,
+) -> ViewportScrollReply {
+    match snapshot {
+        Some(s) => ViewportScrollReply {
+            scroll: s.viewport_scroll,
+            range: s.viewport_scroll_range,
+        },
+        None => ViewportScrollReply {
+            scroll: dom.viewport_scroll(),
+            range: [[0.0; 2]; 2],
+        },
+    }
+}
+
+/// 简化级联里的 `overflow-x` / `overflow-y`（缺省时由 `overflow` 简写给出，再缺省为 `visible`）。
+fn overflow_pair(style: &BTreeMap<String, String>) -> [String; 2] {
+    let short = style
+        .get("overflow")
+        .map(String::as_str)
+        .unwrap_or("visible");
+    let mut parts = short.split_ascii_whitespace();
+    let x = parts.next().unwrap_or("visible").to_owned();
+    let y = parts.next().map_or_else(|| x.clone(), str::to_owned);
+    [
+        style.get("overflow-x").cloned().unwrap_or(x),
+        style.get("overflow-y").cloned().unwrap_or(y),
+    ]
+}
+
+/// 交给垫片的计算样式：`values` 含长属性与由它们序列化出的简写，`longhands` 是枚举顺序
+/// （`length` / `item` 只列长属性，与 Chromium 一致）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct ComputedStyleReply {
+    pub values: BTreeMap<String, String>,
+    pub longhands: Vec<String>,
+}
+
+/// `getComputedStyle` 的取值：简化级联（简写已展开成长属性）打底，引擎的已解析长属性覆盖其上，
+/// 再解析 `currentcolor`、由长属性序列化简写（Blink `ComputedStyleUtils::ValuesFor*Shorthand`）。
+pub(crate) fn computed_style_from_snapshot(
+    snapshot: Option<&LayoutSnapshot>,
+    dom: &ScriptDom,
+    id: NodeId,
+) -> ComputedStyleReply {
+    let mut map = dom.computed_longhand_map(id);
+    if let Some(entry) = snapshot
+        .zip(element_path(dom, id))
+        .and_then(|(s, p)| s.elements.get(&p))
+    {
+        for (k, v) in &entry.style {
+            if !crate::shorthand::is_shorthand(k) {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    crate::shorthand::resolve_current_color(&mut map);
+    let longhands: Vec<String> = map
+        .keys()
+        .filter(|k| !crate::shorthand::is_shorthand(k))
+        .cloned()
+        .collect();
+    crate::shorthand::serialize_shorthands(&mut map);
+    ComputedStyleReply {
+        values: map,
+        longhands,
+    }
+}

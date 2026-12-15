@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>::first-letter 的取字范围：前导空白与前后标点、字素簇、::before 生成内容、嵌套行内与首个块子盒、列表标记不计、原子行内盒与 br 阻断（CSS Pseudo 4 §2.3 / Blink FirstLetterPseudoElement）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face { font-family: "Ahem"; src: url("assets/ahem.woff") format("woff"); }
+body { margin: 0; font: 10px/14px "Ahem"; }
+div, p, li { margin: 0 0 4px; width: 300px; }
+ul { margin: 0; padding: 0 0 0 30px; }
+/* 首字母字号翻倍、加宽字距：取到的字符数直接体现在后续文字的起点上。 */
+.fl::first-letter { font-size: 20px; letter-spacing: 3px; color: #c00; }
+.gen::before { content: "\201C" "Q"; }
+.blocked span { display: inline-block; }
+.nested::first-letter { font-size: 30px; }
+.pre { white-space: pre; }
+</style>
+</head>
+<body>
+<p class="fl">   Abc def</p>
+<p class="fl">"(A).) bc</p>
+<p class="fl">A .b</p>
+<p class="fl">A(b c</p>
+<p class="fl">A-b c</p>
+<p class="fl">e&#x301;tude x</p>
+<p class="fl">&#x300C;<span>B</span>&#x300D; cd</p>
+<p class="fl"><span style="font-size:6px">Xy</span> z</p>
+<p class="fl gen">ab</p>
+<div class="fl"><p>Inner block first</p><p>second</p></div>
+<div class="fl">   <div><span>Deep</span> chain</div></div>
+<ul><li class="fl">List item</li></ul>
+<p class="fl blocked"><span>ib</span> no letter</p>
+<p class="fl"><br>after br</p>
+<p class="fl pre">
+Pre newline</p>
+<div class="fl"><div class="nested">Inner wins</div></div>
+<p class="fl" style="display:flex">flex none</p>
+</body>
+</html>

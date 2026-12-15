@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>根元素横排、body 竖排：主书写模式从 body 传播到页面，页面向左推进，根元素整体参与分页</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@page { size: 300px 240px; margin: 20px; }
+body { margin: 0; writing-mode: vertical-rl; font-family: var(--fl-font-japanese); font-size: 16px; line-height: 28px; }
+h1 { font-size: 20px; line-height: 32px; margin: 0 0 0 12px; }
+p { margin: 0 0 0 8px; }
+aside { width: 80px; border-right: 3px solid #468; padding-right: 6px; break-inside: avoid; }
+</style>
+</head>
+<body>
+<h1>町の時計屋さん</h1>
+<p>角の時計屋さんは、毎朝すべての時計を少しずつ違う時刻に合わせる。どれが正しいかを決めるのは、店に来たお客さんの仕事だと言う。</p>
+<p>雨の日には振り子の音がよく響く。店主はその音を数えながら、お茶が冷めるまでの時間を当てる遊びをしている。</p>
+<aside>注：一番古い鳩時計は、鳩が出てくるのを恥ずかしがるので、正午にだけ小さく鳴く。</aside>
+<p>夕方になると、店じゅうの時計が一斉に鳴り始める。近所の猫はそれを合図に、ちょうど同じ塀の上へ集まってくる。</p>
+<p>閉店のあと、店主は時計たちに今日の出来事を話して聞かせる。返事はいつも、規則正しい音だけである。</p>
+</body>
+</html>

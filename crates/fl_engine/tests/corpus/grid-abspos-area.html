@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：绝对定位子元素以 grid-area 为包含块（CSS Grid 1 §9.2）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; position: relative; width: 300px; padding: 10px 14px; gap: 8px 12px; margin-bottom: 14px; border: 2px solid;
+     grid-template-columns: 60px [mid] 1fr 70px; grid-template-rows: 40px 50px; }
+.g > div { border: 1px solid; }
+.o { position: absolute; background: rgba(0, 0, 0, 0.2); }
+.fill { grid-column: mid / -1; grid-row: 2; inset: 0; }
+.corner { grid-column: 3; grid-row: 1; right: 0; bottom: 0; width: 20px; height: 12px; }
+.auto-end { grid-column: 2 / auto; grid-row: auto / 2; inset: 0; }
+.outside { grid-column: 1 / 9; grid-row: 1; inset: 0; }
+.static { grid-column: 2; grid-row: 2; width: 30px; height: 10px; }
+.static-end { grid-column: 2; grid-row: 1; width: 30px; height: 10px; justify-self: end; align-self: center; }
+.rtl { direction: rtl; }
+.vert { writing-mode: vertical-rl; display: inline-grid; height: 200px; width: auto; grid-template-rows: 60px 80px; }
+</style>
+</head>
+<body>
+<div class="g"><div>a</div><div>b</div><div>c</div><div>d</div>
+  <div class="o fill"></div><div class="o corner"></div><div class="o static"></div></div>
+<div class="g"><div>a</div><div>b</div><div>c</div>
+  <div class="o auto-end"></div><div class="o outside"></div><div class="o static-end"></div></div>
+<div class="g rtl"><div>a</div><div>b</div><div>c</div><div class="o fill"></div><div class="o corner"></div></div>
+<div class="g vert"><div>上</div><div>中</div><div>下</div><div class="o fill"></div><div class="o static"></div></div>
+</body>
+</html>

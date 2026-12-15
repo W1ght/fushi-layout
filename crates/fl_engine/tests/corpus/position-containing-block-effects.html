@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>为定位后代建立包含块的属性：filter、backdrop-filter、perspective、独立变换属性、will-change、contain、content-visibility；container-type 不建立</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.cb { margin: 6px 0; height: 40px; width: 240px; background: #eef; }
+.abs { position: absolute; top: 4px; right: 6px; width: 30px; height: 12px; background: #c66; }
+.fix { position: fixed; bottom: 3px; left: 5px; width: 20px; height: 10px; background: #66c; }
+</style>
+</head>
+<body>
+<div class="cb" style="filter: blur(1px)"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="filter: drop-shadow(1px 1px 0 #000)"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="backdrop-filter: blur(2px)"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="perspective: 100px"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="translate: 0"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="will-change: transform"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="will-change: position"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="contain: layout"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="contain: paint"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="content-visibility: auto"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="container-type: inline-size"><span class="abs"></span><span class="fix"></span></div>
+<div class="cb" style="transform-style: preserve-3d"><span class="abs"></span><span class="fix"></span></div>
+<p>Some <span style="filter: opacity(0.5)">filtered inline <span class="abs"></span></span> text.</p>
+</body>
+</html>

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>字体匹配：同族多面按描述符分组，宽度先于倾斜、倾斜先于字重</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face { font-family: "FMR"; src: url("../../../../conformance/fonts/files/NotoSerif.ttf"); font-weight: 200 350; font-stretch: 62.5% 80%; }
+@font-face { font-family: "FMR"; src: url("../../../../conformance/fonts/files/NotoSerif.ttf"); font-weight: 650; font-style: italic; }
+@font-face { font-family: "FMR"; src: url("../../../../conformance/fonts/files/NotoSerif.ttf"); font-weight: 900; font-stretch: auto; font-style: oblique -20deg 0deg; }
+body { margin: 8px; font-family: "FMR", var(--fl-font-latin); }
+</style>
+</head>
+<body>
+<div>default request</div>
+<div style="font-stretch:70%">narrow request keeps light range</div>
+<div style="font-stretch:70%;font-style:italic;font-weight:900">narrow beats italic and heavy</div>
+<div style="font-style:italic">italic face without slant</div>
+<div style="font-style:oblique -10deg">negative oblique range</div>
+<div style="font-weight:300;font-style:oblique 20deg">oblique prefers italic group</div>
+<!-- 回退族不受首族匹配影响：数字与标点仍走同一个面。 -->
+<div style="font-weight:800">heavy 0123 &amp; punctuation!</div>
+</body>
+</html>

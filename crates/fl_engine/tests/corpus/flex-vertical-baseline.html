@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>竖排弹性容器的基线对齐（Blink DetermineBaselineWritingMode：row 为平行上下文读项目 central 基线，column 为非平行上下文按 horizontal-tb 读取或合成）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; }
+.v { writing-mode: vertical-rl; height: 200px; border: 1px solid; margin-bottom: 8px; display: flex; align-items: baseline; }
+.v > div { border: 1px solid; }
+.lr { writing-mode: vertical-lr; }
+.htb { writing-mode: horizontal-tb; width: 4em; }
+.last { align-items: last baseline; }
+.wr { flex-wrap: wrap-reverse; }
+.col { flex-direction: column; width: 160px; }
+.big { font-size: 28px; }
+.pad { padding-right: 9px; }
+.mg { margin-right: 5px; }
+.self-first { align-self: first baseline; }
+.inner { display: flex; align-items: baseline; }
+</style>
+</head>
+<body>
+<div class="v"><div>小さな字</div><div class="big">大きな字</div><div class="pad">余白付き</div></div>
+<div class="v last"><div>一行</div><div>二行目まで<br>続く文章</div><div class="big">大</div></div>
+<div class="v"><div>右から</div><div class="lr">左から読む</div><div class="big mg">外側余白</div></div>
+<div class="v"><div>縦の字</div><div class="htb">Side text</div><div class="big">大字</div></div>
+<div class="v wr"><div>折返し</div><div class="big">逆向き</div><div>行末</div></div>
+<div class="v col"><div>列の一</div><div class="htb">Row two</div><div class="big">列の三</div></div>
+<div class="v col last"><div class="htb">First<br>Second</div><div>縦書き</div></div>
+<div class="v"><div class="self-first">先頭</div><div class="inner"><div class="big">入れ子</div><div>の基線</div></div></div>
+</body>
+</html>

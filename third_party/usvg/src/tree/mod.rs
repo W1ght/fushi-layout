@@ -1252,6 +1252,8 @@ pub struct Path {
     pub(crate) abs_bounding_box: Rect,
     pub(crate) stroke_bounding_box: Rect,
     pub(crate) abs_stroke_bounding_box: Rect,
+    /// fushi-layout P2：`<circle>` / `<ellipse>` 的 `(cx, cy, rx, ry)`（用户坐标）。
+    pub(crate) oval: Option<[f32; 4]>,
 }
 
 impl Path {
@@ -1310,6 +1312,7 @@ impl Path {
             abs_bounding_box,
             stroke_bounding_box,
             abs_stroke_bounding_box,
+            oval: None,
         })
     }
 
@@ -1360,6 +1363,12 @@ impl Path {
     /// All segments are in absolute coordinates.
     pub fn data(&self) -> &tiny_skia_path::Path {
         self.data.as_ref()
+    }
+
+    /// fushi-layout P2：路径来自 `<circle>` / `<ellipse>` 时为 `(cx, cy, rx, ry)`（用户坐标），
+    /// 绘制端据此按 Skia `SkPath::addOval` 在设备坐标里重建填充轮廓。
+    pub fn oval(&self) -> Option<[f32; 4]> {
+        self.oval
     }
 
     /// Element's absolute transform.

@@ -1,13 +1,19 @@
 //! 锁定字体加载器、度量计算（对齐 Blink `line-height: normal`）与字体回退栈。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use rustybuzz::ttf_parser;
 use rustybuzz::{Direction as HbDirection, Face, Language, UnicodeBuffer};
+
+/// CSS Fonts 4 字体样式匹配与合成（族内按描述符选面、可变轴映射、合成粗斜体）。
+#[path = "font_match.rs"]
+pub mod font_match;
+use font_match::{FontCapabilities, FontInstance};
 
 /// Blink `HanKerning::CharType` 解析后的标点挤压类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +30,8 @@ pub(crate) enum HanPunctClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HanKerningFontData {
     pub has_alternate_spacing: bool,
+    /// 字体有 `chws`（竖排 `vchw`）：段内相邻标点交给字体特性（Blink `has_contextual_spacing`）。
+    pub has_contextual_spacing: bool,
     pub is_quote_fullwidth: bool,
     pub type_for_dot: HanPunctClass,
     pub type_for_colon: HanPunctClass,
@@ -34,6 +42,7 @@ impl Default for HanKerningFontData {
     fn default() -> Self {
         Self {
             has_alternate_spacing: false,
+            has_contextual_spacing: false,
             is_quote_fullwidth: false,
             type_for_dot: HanPunctClass::Other,
             type_for_colon: HanPunctClass::Other,
@@ -48,9 +57,221 @@ pub struct LoadedFont {
     pub family: String,
     pub data: Arc<Vec<u8>>,
     pub face_index: u32,
-    han_kerning_cache: Arc<Mutex<BTreeMap<(bool, String), HanKerningFontData>>>,
+    /// 只依赖字体字节的派生数据，与同一份字体数据的所有注册（含字体匹配得到的各个实例）共享
+    /// （见 [`FaceCaches`]）。
+    caches: Arc<FaceCaches>,
+    /// 字体匹配得到的实例（变体轴坐标与合成标记）；`None` 时沿用按字重设 `wght` 的旧行为。
+    pub instance: Option<Arc<FontInstance>>,
+}
+
+/// 整形缓存的容量上限：超过即整表清空（同 Blink `ShapeCache::kMaxSize` 的处理）。
+const SHAPE_CACHE_MAX_ENTRIES: usize = 10_000;
+/// 整形缓存按字节的上限（键与结果的堆内存估计之和）。条目数有界还不够：单条可以是整段
+/// 长文本，进程级共享的缓存要另按字节封顶，超过同样整表清空。
+const SHAPE_CACHE_MAX_BYTES: usize = 64 << 20;
+
+/// 一张字体的整形缓存与其占用字节数的估计。
+#[derive(Debug, Default)]
+struct ShapeCache {
+    map: HashMap<crate::text::ShapeKey, crate::text::ShapedRun>,
+    bytes: usize,
+}
+
+/// 只依赖字体文件字节的派生数据。
+///
+/// 对齐 Blink：`FontCache` 按平台字体数据共享 `SimpleFontData`，字形覆盖、字体特征探测与
+/// `ShapeCache`（按字体挂载的整形结果缓存）都随字体对象跨文档复用，不在每次排版时重建。
+/// 这些结果都是字体字节与输入的纯函数，共享不改变任何排版结果。
+#[derive(Debug, Default)]
+struct FaceCaches {
+    han_kerning: Mutex<BTreeMap<(bool, String), HanKerningFontData>>,
     /// 见 [`LoadedFont::advance_probe_face`]：`None` 表示字体没有 GPOS 连笔附着。
-    advance_probe: Arc<OnceLock<Option<Vec<u8>>>>,
+    /// 同一字节的字体在进程内共用一个 [`AdvanceProbe`]（见 [`AdvanceProbe::shared`]），
+    /// 这里只记住取到的那一个，免得每次都按内容哈希查找。
+    advance_probe: OnceLock<Option<Arc<AdvanceProbe>>>,
+    /// cmap 是否含某字符。
+    glyphs: Mutex<HashMap<char, bool>>,
+    /// 预组字符能否由同一字体的基字与附加符号整形得到（见 [`can_shape_decomposition`]）。
+    decompositions: Mutex<BTreeMap<char, bool>>,
+    /// 整形结果（`ShapedRun::font_family` 取用时按注册名改写）。键含实例的轴坐标，
+    /// 同一文件的不同匹配实例共用这张表而互不串用（见 [`crate::text::ShapeKey`]）。
+    shapes: Mutex<ShapeCache>,
+}
+
+/// 进程内已读入的字体文件：同一路径、同一长度与修改时间只读取、解码一次。
+///
+/// 对齐 Blink `FontCache`：同一字体文件在各文档、各次排版之间共享一份解码后的数据和
+/// [`FaceCaches`]。脚本同步布局每次读几何都要按新文档完整排一遍，若每次都重新读入
+/// 数十 MB 的锁定字体并丢掉整形缓存，单次排版的大半时间都耗在重复工作上。嵌套浏览上下文的
+/// 各个子文档注册表引用同一份锁定字体时也经这里共用（取代原先按单次渲染共享的 `FontFiles`）。
+type FileKey = (PathBuf, u64, Option<SystemTime>);
+
+/// 一个字体文件解码后的数据与其派生缓存。
+type SharedFile = (Arc<Vec<u8>>, Arc<FaceCaches>);
+
+fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
+    static FILES: OnceLock<Mutex<HashMap<FileKey, SharedFile>>> = OnceLock::new();
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    // `FL_FONT_CACHE=0` 关闭进程内共享（只供确定性比对：开与关的输出必须逐字节一致）。
+    if !*ENABLED.get_or_init(|| std::env::var_os("FL_FONT_CACHE").is_none_or(|v| v != "0")) {
+        let bytes =
+            fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+        let bytes = decode_checked(bytes)
+            .map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))?;
+        return Ok((Arc::new(bytes), Arc::default()));
+    }
+    let meta = fs::metadata(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+    // 键用规范化后的绝对路径：`@font-face` 的相对 URL 按各文档所在目录拼接，
+    // 不同目录的文档引用同一字体会得到 `a/../../fonts/x.ttf`、`b/c/../../../fonts/x.ttf` 这样
+    // 字面不同的路径。对齐 Blink 按解析后的 URL（已消去 `.` / `..` 段）共享字体资源，
+    // 否则每个新目录都会再解码并常驻一份数十 MB 的字体，批处理内存随目录数线性增长。
+    // canonicalize 失败（个别网络盘、虚拟文件系统）时退回按字面规范化，同一文件的两种写法仍得同一个键。
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| lexical_absolute(path));
+    let key: FileKey = (canonical, meta.len(), meta.modified().ok());
+    let files = FILES.get_or_init(Mutex::default);
+    if let Some(hit) = files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(hit.clone());
+    }
+    let bytes = fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
+    let bytes =
+        decode_checked(bytes).map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))?;
+    let entry = (Arc::new(bytes), Arc::new(FaceCaches::default()));
+    let mut files = files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 同一文件的旧版本（长度或修改时间已变）不再可能命中，移除以免常驻。
+    files.retain(|(p, _, _), _| *p != key.0);
+    Ok(files.entry(key).or_insert(entry).clone())
+}
+
+/// 不访问文件系统的路径规范化：`std::path::absolute` 补成绝对路径，再按字面消去 `.` 与 `..` 段
+/// （`..` 抵掉前一个普通段，到根为止）。只作 `fs::canonicalize` 失败时的回退：不解析符号链接，
+/// 所以「链接/..」与真实路径的 `..` 可能指向不同目录，但同一文件的字面写法（`a/../b`、`./b`）一定得同一结果。
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                // 根之上没有父目录；absolute 失败、仍是相对路径时开头的 `..` 原样保留。
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => out.push(".."),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 解开 WOFF / WOFF2 容器并确认是合法的 TrueType / OpenType。
+fn decode_checked(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let bytes = crate::woff::decode_font_container(bytes)?;
+    Face::from_slice(&bytes, 0).ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+    Ok(bytes)
+}
+
+/// 连笔附着探测（见 [`LoadedFont::advance_probe_face`]）的整形输入。探测结果只由这些输入
+/// 和字体本身决定（字号不参与：HarfBuzz 的前进量以设计单位比较），可以安全复用。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AdvanceProbeKey {
+    pub weight: u16,
+    pub text: String,
+    pub before: String,
+    pub after: String,
+    pub previous: Option<char>,
+    pub rtl: bool,
+    pub vertical: bool,
+    pub lang: Option<String>,
+    /// `font-language-override` 给出的 OpenType 语言系统（影响 `locl` 等查找，与 `lang` 分开）。
+    pub language_override: Option<String>,
+    /// 每个 OpenType 特性的 (tag, value, start, end)。
+    pub features: Vec<(u32, u32, u32, u32)>,
+}
+
+/// 探测位图缓存键：实例轴坐标（f32 按位）与整形输入。
+type ProbeMemoKey = (Vec<([u8; 4], u32)>, AdvanceProbeKey);
+
+/// 单个探测缓存最多保留的整形结果数，超过时整体清空（只影响速度，不影响结果）。
+const ADVANCE_PROBE_MEMO_LIMIT: usize = 1 << 15;
+/// 进程内最多保留的探测字体数，超过时整体清空。
+const ADVANCE_PROBE_FONT_LIMIT: usize = 32;
+
+/// 一个含 GPOS 连笔附着的字体的探测数据：探测字体字节，以及按整形输入缓存的
+/// 「哪些字形的前进被连笔附着改写」位图。
+///
+/// 只存字节、不存解析后的 `Face`，避免自引用：未命中时才从字节解析探测字体并整形。
+#[derive(Debug)]
+pub(crate) struct AdvanceProbe {
+    /// 原字体字节。指纹相同时逐字节比较，确认是同一字体。
+    source: Arc<Vec<u8>>,
+    face_index: u32,
+    /// 每个 `hmtx` 标称前进加 1 设计单位的字体字节。
+    data: Vec<u8>,
+    /// 键含实例的轴坐标（按位比较）：同一字节的不同匹配实例共用探测字体，但整形结果不同。
+    rewritten: Mutex<BTreeMap<ProbeMemoKey, Arc<[bool]>>>,
+}
+
+impl AdvanceProbe {
+    /// 取进程内与 `data` 逐字节相同的字体共用的探测数据；字体没有 GPOS 连笔附着时返回 `None`。
+    ///
+    /// 批量排版里每份文档各自读入字体文件，按内容而非指针共用，后续文档直接命中位图。
+    fn shared(data: &Arc<Vec<u8>>, face_index: u32) -> Option<Arc<Self>> {
+        use std::hash::{Hash, Hasher};
+        type Probes = Mutex<BTreeMap<(u64, usize, u32), Vec<Arc<AdvanceProbe>>>>;
+        static PROBES: OnceLock<Probes> = OnceLock::new();
+        if !has_cursive_attachment(data, face_index) {
+            return None;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        data.as_slice().hash(&mut hasher);
+        let key = (hasher.finish(), data.len(), face_index);
+        let mut probes = PROBES
+            .get_or_init(Probes::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = probes.get(&key).and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|probe| Arc::ptr_eq(&probe.source, data) || probe.source == *data)
+        }) {
+            return Some(Arc::clone(found));
+        }
+        let probe = Arc::new(Self {
+            source: Arc::clone(data),
+            face_index,
+            data: advance_probe_data(data, face_index)?,
+            rewritten: Mutex::default(),
+        });
+        if probes.values().map(Vec::len).sum::<usize>() >= ADVANCE_PROBE_FONT_LIMIT {
+            probes.clear();
+        }
+        probes.entry(key).or_default().push(Arc::clone(&probe));
+        Some(probe)
+    }
+
+    /// 解析探测字体并设置变体轴：有匹配实例时取实例的全部轴坐标，否则按字重设 `wght`
+    /// （与 [`LoadedFont::rustybuzz_face`] 相同）。
+    fn face(&self, weight: u16, instance: Option<&FontInstance>) -> Option<Face<'_>> {
+        let mut face = Face::from_slice(&self.data, self.face_index)?;
+        if face.is_variable() {
+            match instance {
+                Some(instance) => instance.apply(&mut face),
+                None => {
+                    let _ =
+                        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+                }
+            }
+        }
+        Some(face)
+    }
 }
 
 /// 从字体表按指定字号算出的垂直度量（CSS px）。
@@ -81,13 +302,39 @@ pub enum EmojiPresentation {
 }
 
 impl EmojiPresentation {
-    /// 取簇内第一个 VS15 / VS16 决定呈现方式；没有变体选择符时返回 `None`。
-    pub fn of_cluster(cluster: &str) -> Option<Self> {
-        cluster.chars().find_map(|c| match c {
+    /// U+FE0E / U+FE0F 对应的呈现方式，其他字符返回 `None`。
+    fn of_selector(c: char) -> Option<Self> {
+        match c {
             '\u{FE0E}' => Some(Self::Text),
             '\u{FE0F}' => Some(Self::Emoji),
             _ => None,
-        })
+        }
+    }
+
+    /// 该呈现方式对应的变体选择符。
+    pub fn selector(self) -> char {
+        match self {
+            Self::Text => '\u{FE0E}',
+            Self::Emoji => '\u{FE0F}',
+        }
+    }
+
+    /// 簇内全部 emoji 变体序列：`Emoji` 属性字符紧跟 VS15 / VS16（Blink
+    /// `unicode::IsEmojiVariationSequence`）。非 emoji 字符后的 VS15 / VS16 不约束字体选择。
+    /// 多个序列（如 ZWJ 组合里的 `❤️`）逐个返回，HarfBuzz 对每个基字分别取字形。
+    pub fn sequences_of_cluster(cluster: &str) -> Vec<(char, Self)> {
+        let emoji = icu_properties::sets::emoji();
+        let mut sequences = Vec::new();
+        let mut previous: Option<char> = None;
+        for c in cluster.chars() {
+            if let (Some(base), Some(presentation)) = (previous, Self::of_selector(c)) {
+                if emoji.contains(base) {
+                    sequences.push((base, presentation));
+                }
+            }
+            previous = Some(c);
+        }
+        sequences
     }
 }
 
@@ -96,28 +343,35 @@ impl EmojiPresentation {
 pub struct FontRegistry {
     /// 同一族可以按 Unicode 分片，重叠的范围按样式表逆序匹配。
     faces: BTreeMap<String, Vec<RegisteredFace>>,
+    /// `@font-feature-values` 按小写字族名登记的命名值。
+    feature_values: crate::font_features::FeatureValuesMap,
+    /// 字体匹配登记过的实例族（见 [`font_match::FontBindings`]）；登记新字体时清空。
+    bindings: font_match::FontBindings,
 }
 
 #[derive(Debug, Clone)]
 struct RegisteredFace {
     font: LoadedFont,
-    decompositions: Arc<Mutex<BTreeMap<char, bool>>>,
     /// 空表示未声明范围，即 U+0-10FFFF。
     ranges: Vec<(u32, u32)>,
+    /// `@font-face` 的 font-weight / font-stretch / font-style 描述符范围。
+    caps: FontCapabilities,
 }
 
 impl RegisteredFace {
     fn supports(&self, ch: char) -> bool {
-        let Ok(face) = ttf_parser::Face::parse(&self.font.data, self.font.face_index) else {
-            return false;
-        };
-        if face.glyph_index(ch).is_some() {
+        if self.font.has_glyph(ch) {
             return true;
         }
         if icu_properties::sets::nfd_inert().contains(ch) {
             return false;
         }
+        let Ok(face) = ttf_parser::Face::parse(&self.font.data, self.font.face_index) else {
+            return false;
+        };
         let mut cache = self
+            .font
+            .caches
             .decompositions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -140,6 +394,60 @@ impl FontRegistry {
         Self::default()
     }
 
+    /// 子文档的注册表：字体族各自独立（CSS 作用域按文档）；字体文件经进程内的
+    /// [`shared_font_file`] 与本注册表共用同一份解码数据与派生缓存。
+    pub(crate) fn sharing_files(&self) -> Self {
+        Self {
+            faces: BTreeMap::new(),
+            // `@font-feature-values` 与字体族一样按文档作用域，子文档从空表开始。
+            feature_values: Default::default(),
+            bindings: Default::default(),
+        }
+    }
+
+    /// 找一个与 `font` 字节和字体索引都相同、已注册的分片，返回其帧内键。
+    pub(crate) fn key_of(&self, font: &LoadedFont) -> Option<&str> {
+        self.faces
+            .values()
+            .flatten()
+            .map(|face| &face.font)
+            .find(|f| {
+                f.face_index == font.face_index
+                    && (Arc::ptr_eq(&f.data, &font.data) || f.data == font.data)
+                    // 同一文件的不同匹配实例（可变轴坐标、合成粗斜体）是不同的帧字体。
+                    && f.instance == font.instance
+            })
+            .map(|f| f.family.as_str())
+    }
+
+    /// 登记子文档帧里引用、本文档没有的字体。`key` 只作帧内键，不含 NUL，
+    /// 以控制字符开头，不会与作者样式里的任何族名相同，因而不参与本文档的字体匹配。
+    pub(crate) fn adopt(&mut self, key: &str, font: &LoadedFont) {
+        debug_assert!(!key.contains('\0'));
+        let mut font = font.clone();
+        font.family = key.to_owned();
+        self.bindings = font_match::FontBindings::default();
+        self.faces
+            .entry(normalize_family(key))
+            .or_default()
+            .push(RegisteredFace {
+                font,
+                ranges: Vec::new(),
+                // 子文档的字体已带匹配实例，本文档不再按描述符分组。
+                caps: FontCapabilities::default(),
+            });
+    }
+
+    /// 合并一条 `@font-feature-values` 规则。
+    pub(crate) fn add_feature_values(&mut self, prelude: &str, body: &str) {
+        crate::font_features::parse_feature_values_rule(prelude, body, &mut self.feature_values);
+    }
+
+    /// 当前登记的全部 `@font-feature-values`。
+    pub(crate) fn feature_values(&self) -> &crate::font_features::FeatureValuesMap {
+        &self.feature_values
+    }
+
     /// 注册一个 @font-face 字体文件（TrueType / OpenType / WOFF / WOFF2）。
     pub fn load_file(&mut self, family: &str, path: &Path) -> Result<(), String> {
         // 注册表 API 的再次加载替换旧族；样式表内部仍通过带范围的入口追加字体分片。
@@ -155,10 +463,21 @@ impl FontRegistry {
         path: &Path,
         ranges: &[(u32, u32)],
     ) -> Result<(), String> {
-        let bytes =
-            fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
-        self.load_bytes_with_ranges(family, bytes, ranges)
-            .map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))
+        self.load_file_with_capabilities(family, path, ranges, FontCapabilities::default())
+    }
+
+    /// 同 [`Self::load_file_with_ranges`]，并登记 `@font-face` 的样式描述符范围。
+    /// 解码后的字节与派生缓存按路径（+ 长度 + 修改时间）在进程内共用（[`shared_font_file`]）。
+    pub(crate) fn load_file_with_capabilities(
+        &mut self,
+        family: &str,
+        path: &Path,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) -> Result<(), String> {
+        let (data, caches) = shared_font_file(path)?;
+        self.push_face(family, data, caches, ranges, caps);
+        Ok(())
     }
 
     /// 从原始字节注册一个 @font-face 字体（供本地文件与 data: URL 共用）。
@@ -172,9 +491,31 @@ impl FontRegistry {
         bytes: Vec<u8>,
         ranges: &[(u32, u32)],
     ) -> Result<(), String> {
-        let bytes = crate::woff::decode_font_container(bytes)?;
-        Face::from_slice(&bytes, 0)
-            .ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+        self.load_bytes_with_capabilities(family, bytes, ranges, FontCapabilities::default())
+    }
+
+    /// 同 [`Self::load_bytes_with_ranges`]，并登记 `@font-face` 的样式描述符范围。
+    pub(crate) fn load_bytes_with_capabilities(
+        &mut self,
+        family: &str,
+        bytes: Vec<u8>,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) -> Result<(), String> {
+        let bytes = decode_checked(bytes)?;
+        self.push_face(family, Arc::new(bytes), Arc::default(), ranges, caps);
+        Ok(())
+    }
+
+    fn push_face(
+        &mut self,
+        family: &str,
+        data: Arc<Vec<u8>>,
+        caches: Arc<FaceCaches>,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) {
+        self.bindings = font_match::FontBindings::default();
         let faces = self.faces.entry(normalize_family(family)).or_default();
         // 字形 ID 只在对应字体内有意义。多分片时为每个分片保留独立的帧内键，
         // 使整形、度量和显示列表回查到同一个文件。CSS 输入的 NUL 不是合法族名字符。
@@ -189,15 +530,14 @@ impl FontRegistry {
         faces.push(RegisteredFace {
             font: LoadedFont {
                 family: name,
-                data: Arc::new(bytes),
+                data,
                 face_index: 0,
-                han_kerning_cache: Arc::new(Mutex::default()),
-                advance_probe: Arc::default(),
+                caches,
+                instance: None,
             },
             ranges: ranges.to_vec(),
-            decompositions: Default::default(),
+            caps,
         });
-        Ok(())
     }
 
     /// 按字体族或分片键查找已加载字体。
@@ -266,8 +606,9 @@ impl FontRegistry {
         self.resolve_for_presentation(stack, ch, None)
     }
 
-    /// 同 [`Self::resolve_for_char`]，但按变体选择符要求的呈现方式跳过字形彩色与否不符的字体。
-    /// 栈中没有符合呈现方式的字体时，退回第一个含该字符的字体（锁定字体之外不做系统回退）。
+    /// 同 [`Self::resolve_for_char`]，但按变体选择符要求的呈现方式跳过不接受该序列的字体
+    /// （规则见 [`LoadedFont::accepts_emoji_sequence`]）。栈中没有接受的字体时，与 Blink
+    /// 忽略变体选择符的第二轮相同，退回第一个含该字符的字体（锁定字体之外不做系统回退）。
     pub fn resolve_for_presentation(
         &self,
         stack: &[String],
@@ -284,8 +625,7 @@ impl FontRegistry {
             let Some(presentation) = presentation else {
                 return Some(&face.font);
             };
-            let wants_color = presentation == EmojiPresentation::Emoji;
-            if face.font.has_color_glyph(ch) == wants_color {
+            if face.font.accepts_emoji_sequence(ch, presentation) {
                 return Some(&face.font);
             }
             first_supporting.get_or_insert(&face.font);
@@ -303,12 +643,33 @@ impl FontRegistry {
 
 impl LoadedFont {
     /// 构建指定字重（可变字体 `wght` 轴）的 `rustybuzz::Face`。
+    /// 匹配得到的实例自带完整的轴坐标，此时忽略 `weight`。
     pub fn rustybuzz_face(&self, weight: u16) -> Option<Face<'_>> {
         let mut face = Face::from_slice(&self.data, self.face_index)?;
-        if face.is_variable() {
-            let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
-        }
+        self.apply_variations(&mut face, weight);
         Some(face)
+    }
+
+    fn apply_variations(&self, face: &mut Face<'_>, weight: u16) {
+        if !face.is_variable() {
+            return;
+        }
+        match &self.instance {
+            Some(instance) => instance.apply(face),
+            None => {
+                let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+            }
+        }
+    }
+
+    /// 匹配实例要求的合成粗体（Skia `setEmbolden`）。
+    pub fn synthetic_bold(&self) -> bool {
+        self.instance.as_ref().is_some_and(|i| i.synthetic_bold)
+    }
+
+    /// 匹配实例要求的合成斜体（Skia `setSkewX(-1/4)`）。
+    pub fn synthetic_italic(&self) -> bool {
+        self.instance.as_ref().is_some_and(|i| i.synthetic_italic)
     }
 
     /// 把每个 `hmtx` 标称前进加 1 设计单位的探测字体，只在字体含 GPOS 连笔附着
@@ -318,15 +679,49 @@ impl LoadedFont {
     /// 后一个字形），这些前进量不再含字体后端给的标称前进。对同一缓冲区用探测字体
     /// 再整形一次，前进量没有随之加 1 的字形就是被改写的字形。
     pub fn advance_probe_face(&self, weight: u16) -> Option<Face<'_>> {
-        let data = self
+        self.advance_probe()?.face(weight, self.instance.as_deref())
+    }
+
+    fn advance_probe(&self) -> Option<&AdvanceProbe> {
+        self.caches
             .advance_probe
-            .get_or_init(|| advance_probe_data(&self.data, self.face_index))
-            .as_ref()?;
-        let mut face = Face::from_slice(data, self.face_index)?;
-        if face.is_variable() {
-            let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+            .get_or_init(|| AdvanceProbe::shared(&self.data, self.face_index))
+            .as_deref()
+    }
+
+    /// 按整形输入取「各字形前进是否被连笔附着改写」的位图（下标与整形输出的字形一一对应）。
+    /// 字体没有 GPOS 连笔附着时返回 `None`。未命中缓存时用 `probe` 以探测字体整形并比较，
+    /// 结果按 `key` 缓存；同一输入的整形输出不变，所以命中与重算逐字节相同。
+    pub(crate) fn advance_rewrites(
+        &self,
+        key: AdvanceProbeKey,
+        probe: impl FnOnce(Face<'_>) -> Vec<bool>,
+    ) -> Option<Arc<[bool]>> {
+        let state = self.advance_probe()?;
+        let lock = || {
+            state
+                .rewritten
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let instance = self.instance.as_deref();
+        let axes = instance.map_or_else(Vec::new, |i| {
+            i.variations
+                .iter()
+                .map(|&(t, v)| (t, v.to_bits()))
+                .collect()
+        });
+        let key = (axes, key);
+        if let Some(hit) = lock().get(&key) {
+            return Some(Arc::clone(hit));
         }
-        Some(face)
+        let flags: Arc<[bool]> = probe(state.face(key.1.weight, instance)?).into();
+        let mut memo = lock();
+        if memo.len() >= ADVANCE_PROBE_MEMO_LIMIT {
+            memo.clear();
+        }
+        memo.insert(key, Arc::clone(&flags));
+        Some(flags)
     }
 
     /// 计算对齐 Blink `SimpleFontData::PlatformInit` 的垂直度量。
@@ -362,11 +757,12 @@ impl LoadedFont {
             ),
         };
 
-        // Blink `FontMetrics::Ascent/Descent/LineSpacing` 对 ascent、descent、line_gap 分别取整。
+        // Blink `FontMetrics::Ascent/Descent/LineSpacing` 对 ascent、descent、line_gap 分别取整；
+        // 字号为 0 时三者都是 0，`line-height: normal` 与文本片段高度也是 0。
         let ascent = (raw_asc * scale).round();
         let descent = (raw_desc * scale).round();
         let line_gap = (raw_gap * scale).round();
-        let line_height_normal = (ascent + descent + line_gap).max(1.0);
+        let line_height_normal = ascent + descent + line_gap;
 
         // 字体缓存先按 1/100 px 截断字号。Blink 的 SimpleFontData 把两段 typo
         // 度量按比例归一化到 1 em，再对总高和升部分别取最近的 LayoutUnit。
@@ -405,22 +801,85 @@ impl LoadedFont {
 
     /// 字体 cmap 是否含字符 `ch`。
     pub fn has_glyph(&self, ch: char) -> bool {
-        ttf_parser::Face::parse(&self.data, self.face_index)
-            .is_ok_and(|face| face.glyph_index(ch).is_some())
+        let mut glyphs = self
+            .caches
+            .glyphs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *glyphs.entry(ch).or_insert_with(|| {
+            ttf_parser::Face::parse(&self.data, self.face_index)
+                .is_ok_and(|face| face.glyph_index(ch).is_some())
+        })
     }
 
-    /// 字符 `ch` 的 cmap 字形是否为彩色字形：`COLR` 图层或绘制图、`SVG ` 文档、
-    /// 或 `sbix` / `CBDT` 等位图。同一彩色字体里的空格等普通轮廓字形不算彩色。
-    pub fn has_color_glyph(&self, ch: char) -> bool {
+    /// 取缓存的整形结果（字体族名改写为本次注册的名字）。
+    pub(crate) fn cached_shape(
+        &self,
+        key: &crate::text::ShapeKey,
+    ) -> Option<crate::text::ShapedRun> {
+        let shapes = self
+            .caches
+            .shapes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut run = shapes.map.get(key)?.clone();
+        run.font_family.clone_from(&self.family);
+        Some(run)
+    }
+
+    /// 记下整形结果；条目数或字节数到上限时先整表清空。单条超过字节上限的不缓存。
+    pub(crate) fn store_shape(&self, key: crate::text::ShapeKey, run: &crate::text::ShapedRun) {
+        let bytes = key.heap_bytes() + run.heap_bytes();
+        if bytes > SHAPE_CACHE_MAX_BYTES {
+            return;
+        }
+        let mut shapes = self
+            .caches
+            .shapes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shapes.map.len() >= SHAPE_CACHE_MAX_ENTRIES
+            || shapes.bytes + bytes > SHAPE_CACHE_MAX_BYTES
+        {
+            shapes.map.clear();
+            shapes.bytes = 0;
+        }
+        if let Some(old) = shapes.map.insert(key, run.clone()) {
+            shapes.bytes = shapes.bytes.saturating_sub(old.heap_bytes());
+        }
+        shapes.bytes += bytes;
+    }
+
+    /// 字体是否带 Skia 支持的彩色表，对齐 Blink
+    /// `ColorTableLookup::TypefaceHasAnySupportedColorTable`：含 `sbix`，或成对含
+    /// `COLR`+`CPAL`、`CBDT`+`CBLC`。只看整字体的表，不看单个字形，也不把 `SVG ` 算作彩色。
+    pub fn has_color_table(&self) -> bool {
+        let Ok(raw) = ttf_parser::RawFace::parse(&self.data, self.face_index) else {
+            return false;
+        };
+        let has = |tag: &[u8; 4]| {
+            let tag = ttf_parser::Tag::from_bytes(tag);
+            raw.table_records.into_iter().any(|r| r.tag == tag)
+        };
+        has(b"sbix") || (has(b"COLR") && has(b"CPAL")) || (has(b"CBDT") && has(b"CBLC"))
+    }
+
+    /// 字体能否为 emoji 变体序列 `base` + VS15 / VS16 给出字形，对齐 Blink
+    /// `HarfBuzzFontData` 取字形（`harfbuzz_face.cc`）：cmap format 14 收录该序列即接受，
+    /// 不论彩色与否；否则须有基字，且整字体有无彩色表（[`Self::has_color_table`]）与
+    /// 所求呈现一致——Blink 在此返回 `kUnmatchedVsGlyphId`，让回退继续找下一个字体。
+    pub fn accepts_emoji_sequence(&self, base: char, presentation: EmojiPresentation) -> bool {
         let Ok(face) = ttf_parser::Face::parse(&self.data, self.face_index) else {
             return false;
         };
-        let Some(glyph) = face.glyph_index(ch) else {
-            return false;
-        };
-        face.is_color_glyph(glyph)
-            || face.glyph_svg_image(glyph).is_some()
-            || face.glyph_raster_image(glyph, u16::MAX).is_some()
+        if face
+            .glyph_variation_index(base, presentation.selector())
+            .is_some_and(|id| id.0 != 0)
+        {
+            return true;
+        }
+        face.glyph_index(base).is_some()
+            && self.has_color_table() == (presentation == EmojiPresentation::Emoji)
     }
 
     /// 按 Blink `HanKerning::FontData` 探测当前字体在指定方向与语言下的 `halt`/`vhal` 支持及
@@ -432,7 +891,8 @@ impl LoadedFont {
     ) -> HanKerningFontData {
         let key = (vertical, lang.unwrap_or("").to_ascii_lowercase());
         if let Some(&cached) = self
-            .han_kerning_cache
+            .caches
+            .han_kerning
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
@@ -440,7 +900,8 @@ impl LoadedFont {
             return cached;
         }
         let computed = compute_han_kerning_font_data(&self.data, self.face_index, vertical, lang);
-        self.han_kerning_cache
+        self.caches
+            .han_kerning
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, computed);
@@ -503,6 +964,15 @@ fn compute_han_kerning_font_data(
     if !has_alternate_spacing {
         return HanKerningFontData::default();
     }
+    let chws_tag = if vertical {
+        ttf_parser::Tag::from_bytes(b"vchw")
+    } else {
+        ttf_parser::Tag::from_bytes(b"chws")
+    };
+    let has_contextual_spacing = face
+        .tables()
+        .gpos
+        .is_some_and(|gpos| gpos.features.index(chws_tag).is_some());
 
     // 与 Blink `HanKerning::FontData` 相同的 10 个探测字符：
     // 0..4 句读（、。，．）、4 冒号（：）、5 分号（；）、6..8 开弯引号（“‘）、8..10 闭弯引号（”’）。
@@ -564,6 +1034,7 @@ fn compute_han_kerning_font_data(
 
     HanKerningFontData {
         has_alternate_spacing: true,
+        has_contextual_spacing,
         is_quote_fullwidth,
         type_for_dot,
         type_for_colon,
@@ -571,35 +1042,55 @@ fn compute_han_kerning_font_data(
     }
 }
 
-fn normalize_family(family: &str) -> String {
-    family
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim()
-        .to_ascii_lowercase()
+/// 去掉字族名两侧的空白与引号，保留大小写（注册实例族名时用作显示部分）。
+pub(crate) fn unquote_family(family: &str) -> &str {
+    family.trim().trim_matches('"').trim_matches('\'').trim()
 }
+
+/// 字族名的规范形：去引号、去空白、ASCII 小写。注册表、`@font-feature-values` 等
+/// 按族查找的地方都用它。
+pub(crate) fn normalize_family(family: &str) -> String {
+    unquote_family(family).to_ascii_lowercase()
+}
+
+/// [`LoadedFont::family`] 对应的源字族名规范形：去掉同族多个字体文件的 `\0n` 后缀与
+/// 字体匹配实例的 `\u{1}N` 后缀（见 `font_match`），再规范化。
+pub(crate) fn source_family_key(family: &str) -> String {
+    let base = family.split(['\0', '\u{1}']).next().unwrap_or(family);
+    normalize_family(base)
+}
+
+/// Blink 允许的最大字号（`computed_style_constants.h` 的 `kMaximumAllowedFontSize`）：
+/// `FontBuilder::SetSize` 把指定字号截到它，过大的字号会让部分平台的字体栈崩溃。
+pub const MAXIMUM_ALLOWED_FONT_SIZE: f32 = 10000.0;
 
 /// Blink 字体缓存把有效字号截断到百分之一 CSS px。行盒度量和整形须命中同一个尺寸。
 /// 输入与返回值均为 CSS px；在乘以设备像素比以前只换算一次。
+/// 字号先截到 [`MAXIMUM_ALLOWED_FONT_SIZE`]，`× 100` 不会溢出成无穷。
 pub fn cached_font_size(px: f64) -> f64 {
-    f64::from((px as f32 * 100.0).floor()) / 100.0
+    let px = (px as f32).min(MAXIMUM_ALLOWED_FONT_SIZE);
+    f64::from((px * 100.0).floor()) / 100.0
 }
 
-/// 构建 [`LoadedFont::advance_probe_face`] 的字体数据；没有 GPOS 连笔附着时返回 `None`。
-fn advance_probe_data(data: &[u8], face_index: u32) -> Option<Vec<u8>> {
+/// 字体是否含 GPOS 连笔附着（LookupType 3）。
+fn has_cursive_attachment(data: &[u8], face_index: u32) -> bool {
     use ttf_parser::gpos::PositioningSubtable;
-    let face = ttf_parser::Face::parse(data, face_index).ok()?;
-    let gpos = face.tables().gpos?;
-    let cursive = gpos.lookups.into_iter().any(|lookup| {
-        lookup
-            .subtables
-            .into_iter::<PositioningSubtable>()
-            .any(|sub| matches!(sub, PositioningSubtable::Cursive(_)))
-    });
-    if !cursive {
-        return None;
-    }
+    let Ok(face) = ttf_parser::Face::parse(data, face_index) else {
+        return false;
+    };
+    face.tables().gpos.is_some_and(|gpos| {
+        gpos.lookups.into_iter().any(|lookup| {
+            lookup
+                .subtables
+                .into_iter::<PositioningSubtable>()
+                .any(|sub| matches!(sub, PositioningSubtable::Cursive(_)))
+        })
+    })
+}
+
+/// 构建 [`LoadedFont::advance_probe_face`] 的字体数据（调用方已确认含 GPOS 连笔附着）；
+/// 表结构不合法时返回 `None`。
+fn advance_probe_data(data: &[u8], face_index: u32) -> Option<Vec<u8>> {
     let raw = ttf_parser::RawFace::parse(data, face_index).ok()?;
     let record = |tag: &[u8; 4]| {
         let tag = ttf_parser::Tag::from_bytes(tag);
@@ -644,6 +1135,106 @@ mod tests {
         assert_eq!(cached_font_size(14.375), 14.37);
         assert_eq!(cached_font_size(16.0 * 1.2), 19.2);
         assert_eq!(cached_font_size(20.0), 20.0);
+        // 超大字号截到 Blink 上限，不溢出成无穷。
+        assert_eq!(cached_font_size(1e36), 10000.0);
+        assert_eq!(cached_font_size(f64::INFINITY), 10000.0);
+    }
+
+    #[test]
+    fn source_family_key_strips_instance_suffixes_and_case() {
+        assert_eq!(source_family_key("My Font"), "my font");
+        assert_eq!(source_family_key("\"My Font\""), "my font");
+        assert_eq!(source_family_key("My Font\u{1}12"), "my font");
+        assert_eq!(source_family_key("My Font\u{1}12\u{0}1"), "my font");
+        assert_eq!(source_family_key("My Font\u{0}3"), "my font");
+    }
+
+    /// 不同目录的文档以不同的相对路径引用同一字体文件时，必须命中同一份解码数据，
+    /// 否则批处理每遇到一个新目录就多常驻一份字体（内存随目录数线性增长）。
+    #[test]
+    fn font_cache_shares_one_file_across_path_spellings() {
+        let manifest = without_verbatim_prefix(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let direct = join_all(&manifest, &["tests", "corpus", "assets", "ahem.woff2"]);
+        let detour = join_all(
+            &manifest,
+            &[
+                "tests",
+                "corpus",
+                "..",
+                "..",
+                "src",
+                "..",
+                "tests",
+                "corpus",
+                "assets",
+                "ahem.woff2",
+            ],
+        );
+        // 两种写法必须确实不同，否则下面的共享断言是空转。
+        assert_ne!(direct, detour);
+        let (a, a_caches) = shared_font_file(&direct).unwrap();
+        let (b, b_caches) = shared_font_file(&detour).unwrap();
+        if std::env::var_os("FL_FONT_CACHE").is_none_or(|v| v != "0") {
+            assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a_caches, &b_caches));
+        } else {
+            assert_eq!(a, b);
+        }
+    }
+
+    /// canonicalize 失败时的回退键：同一文件的不同字面写法规范化后相同，且不访问文件系统。
+    #[test]
+    fn lexical_absolute_folds_dot_segments() {
+        let base = without_verbatim_prefix(&std::env::temp_dir());
+        let plain = join_all(&base, &["fl-no-such-dir", "fonts", "x.ttf"]);
+        let detour = join_all(
+            &base,
+            &[
+                "fl-no-such-dir",
+                ".",
+                "a",
+                "b",
+                "..",
+                "..",
+                "fonts",
+                ".",
+                "x.ttf",
+            ],
+        );
+        assert_ne!(plain, detour);
+        assert_eq!(lexical_absolute(&plain), lexical_absolute(&detour));
+        assert_eq!(lexical_absolute(&detour), plain);
+        // 根之上的 `..` 停在根。
+        let root: PathBuf = base
+            .components()
+            .take_while(|c| !matches!(c, Component::Normal(_)))
+            .collect();
+        assert_eq!(
+            lexical_absolute(&join_all(&root, &["..", "..", "y"])),
+            root.join("y")
+        );
+    }
+
+    /// 逐段拼接，不依赖 `/` 在各平台、各前缀下是否被当作分隔符。
+    fn join_all(base: &Path, parts: &[&str]) -> PathBuf {
+        let mut out = base.to_path_buf();
+        for part in parts {
+            out.push(part);
+        }
+        out
+    }
+
+    /// Windows 上 `CARGO_MANIFEST_DIR` 可能是 `\\?\D:\...` 这样的逐字路径：其中 `..` 不被系统解析，
+    /// 测试先换成等价的普通盘符路径再拼 `..`。其他平台原样返回。
+    fn without_verbatim_prefix(path: &Path) -> PathBuf {
+        let mut components = path.components();
+        if let Some(Component::Prefix(prefix)) = components.next() {
+            if let std::path::Prefix::VerbatimDisk(drive) = prefix.kind() {
+                let mut out = PathBuf::from(format!("{}:\\", char::from(drive)));
+                out.extend(components.filter(|c| !matches!(c, Component::RootDir)));
+                return out;
+            }
+        }
+        path.to_path_buf()
     }
 
     #[test]
@@ -668,20 +1259,28 @@ mod tests {
     }
 
     #[test]
-    fn emoji_presentation_reads_the_first_variation_selector() {
-        assert_eq!(EmojiPresentation::of_cluster("\u{263A}"), None);
+    fn emoji_variation_sequences_need_an_emoji_base() {
+        use EmojiPresentation::{Emoji, Text};
+        assert!(EmojiPresentation::sequences_of_cluster("\u{263A}").is_empty());
         assert_eq!(
-            EmojiPresentation::of_cluster("\u{263A}\u{FE0E}"),
-            Some(EmojiPresentation::Text)
+            EmojiPresentation::sequences_of_cluster("\u{263A}\u{FE0E}"),
+            [('\u{263A}', Text)]
         );
+        // 键帽：`#` 有 Emoji 属性。
         assert_eq!(
-            EmojiPresentation::of_cluster("\u{2764}\u{FE0F}\u{200D}\u{1F525}"),
-            Some(EmojiPresentation::Emoji)
+            EmojiPresentation::sequences_of_cluster("#\u{FE0F}\u{20E3}"),
+            [('#', Emoji)]
         );
+        // ZWJ 组合里的序列跟在中间的基字后面，不归首字。
         assert_eq!(
-            EmojiPresentation::of_cluster("#\u{FE0F}\u{20E3}"),
-            Some(EmojiPresentation::Emoji)
+            EmojiPresentation::sequences_of_cluster(
+                "\u{1F469}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F468}"
+            ),
+            [('\u{2764}', Emoji)]
         );
+        // 非 emoji 字符（拉丁字母、U+2192 右箭头）后的 VS16 不是 emoji 变体序列（Blink `IsEmojiVariationSequence`）。
+        assert!(EmojiPresentation::sequences_of_cluster("A\u{FE0F}").is_empty());
+        assert!(EmojiPresentation::sequences_of_cluster("\u{2192}\u{FE0F}").is_empty());
     }
 
     #[test]
@@ -695,9 +1294,13 @@ mod tests {
         fonts.load_file("mono", &dir.join("NotoEmoji.ttf")).unwrap();
         let color = fonts.get("color").unwrap();
         let mono = fonts.get("mono").unwrap();
-        // 彩色字体里的空格是普通字形，不算彩色。
-        assert!(color.has_color_glyph('\u{263A}') && !color.has_color_glyph(' '));
-        assert!(!mono.has_color_glyph('\u{263A}'));
+        // Blink 只看整字体有无彩色表：COLRv1 字体按彩色字体处理，单色字体没有彩色表。
+        assert!(color.has_color_table() && !mono.has_color_table());
+        // cmap format 14 只收录 VS16；VS15 序列靠「有基字且整字体无彩色表」匹配。
+        assert!(color.accepts_emoji_sequence('\u{2764}', EmojiPresentation::Emoji));
+        assert!(!color.accepts_emoji_sequence('\u{2764}', EmojiPresentation::Text));
+        assert!(mono.accepts_emoji_sequence('\u{2764}', EmojiPresentation::Text));
+        assert!(!mono.accepts_emoji_sequence('\u{2764}', EmojiPresentation::Emoji));
 
         for stack in [["color", "mono"], ["mono", "color"]] {
             let stack = stack.map(str::to_owned);

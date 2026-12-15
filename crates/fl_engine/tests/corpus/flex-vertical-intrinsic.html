@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>竖排弹性容器的行内方向内在尺寸（Blink ComputeMinMaxSizeOfRowContainer：确定基准且不能伸缩的项目贡献假设主尺寸）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; }
+.v { writing-mode: vertical-rl; display: flex; border: 1px dashed; margin-bottom: 8px; }
+.v > div { border: 1px solid; }
+.fixed { flex: 0 0 60px; min-height: 0; }
+.none { flex: none; height: 50px; }
+.grow { flex: 1 0 40px; }
+.shrink-only { flex: 0 1 90px; }
+.wrap { flex-wrap: wrap; }
+.lr { writing-mode: vertical-lr; }
+.htb { writing-mode: horizontal-tb; flex: 0 0 48px; }
+</style>
+</head>
+<body>
+<div class="v"><div class="fixed">固定基準より長い文章が入る</div><div>自由</div></div>
+<div class="v"><div class="none">高さ指定の項目</div><div>後続</div></div>
+<div class="v"><div class="grow">伸びる項目の内容</div><div>他</div></div>
+<div class="v"><div class="shrink-only">縮む</div><div>だけ</div></div>
+<div class="v wrap"><div class="fixed">折返し容器の固定項目</div><div>次の項目</div></div>
+<div class="v lr"><div class="fixed">左から右へ並ぶ固定項目</div></div>
+<div class="v"><div class="htb">Horizontal item text</div><div>縦</div></div>
+</body>
+</html>

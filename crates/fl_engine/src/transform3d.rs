@@ -1,0 +1,585 @@
+//! CSS Transforms 1/2 的矩阵代数：4×4 齐次矩阵、Blink 的展平规则、射影映射与命中区域。
+//!
+//! 约定与 Chromium `gfx::Transform` 一致：列向量右乘 `p' = M·p`，`pre_concat(B)` 即 `M = M·B`，
+//! 所以变换函数列表按书写顺序依次 `pre_concat`。坐标是 y 向下的 CSS px。
+//! 超越函数一律走 `libm`，保证各平台逐字节一致。
+use crate::fragments::Rect;
+
+/// 4×4 齐次矩阵，`m[行][列]`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Matrix4 {
+    pub m: [[f64; 4]; 4],
+}
+
+/// 展平到 z = 0 平面后的 3×3 射影矩阵，行主序：
+/// `X = m[0]·x + m[1]·y + m[2]`，`Y = m[3]·x + m[4]·y + m[5]`，`W = m[6]·x + m[7]·y + m[8]`，
+/// 结果点为 `(X/W, Y/W)`。`m[6] = m[7] = 0`、`m[8] = 1` 时退化为 2D 仿射。
+pub type Projective = [f64; 9];
+
+pub const PROJECTIVE_IDENTITY: Projective = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
+/// Blink `SinCosDegrees`：90° 的整数倍给出精确值，避免 `cos(90°)` 留下 6e-17 的残差，
+/// 使 `rotate(90deg)` 后的包围盒与 Chromium 一样是精确的整数。
+pub fn sin_cos_degrees(degrees: f64) -> (f64, f64) {
+    let quarter = degrees / 90.;
+    if quarter.fract() == 0. && quarter.is_finite() {
+        // rem_euclid 让负角度也落在 0..4。
+        return match (quarter as i64).rem_euclid(4) {
+            0 => (0., 1.),
+            1 => (1., 0.),
+            2 => (0., -1.),
+            _ => (-1., 0.),
+        };
+    }
+    libm::sincos(degrees.to_radians())
+}
+
+/// Blink `TanDegrees` 同样在 45° 的整数倍上给出精确值（skew 常用 45°）。
+fn tan_degrees(degrees: f64) -> f64 {
+    let eighth = degrees / 45.;
+    if eighth.fract() == 0. && eighth.is_finite() {
+        match (eighth as i64).rem_euclid(4) {
+            0 => return 0.,
+            1 => return 1.,
+            3 => return -1.,
+            // 90° 的正切按 libm 求出极大有限值，与 Chromium 一样不特判为无穷。
+            _ => {}
+        }
+    }
+    libm::tan(degrees.to_radians())
+}
+
+impl Default for Matrix4 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Matrix4 {
+    pub const IDENTITY: Self = Self {
+        m: [
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ],
+    };
+
+    pub fn is_identity(&self) -> bool {
+        *self == Self::IDENTITY
+    }
+
+    /// 列主序 16 个数（`matrix3d()` 的参数顺序）。
+    pub fn from_col_major(v: [f64; 16]) -> Self {
+        let mut m = [[0.; 4]; 4];
+        for (col, chunk) in v.chunks_exact(4).enumerate() {
+            for (row, value) in chunk.iter().enumerate() {
+                m[row][col] = *value;
+            }
+        }
+        Self { m }
+    }
+
+    /// `matrix(a, b, c, d, e, f)`。
+    pub fn affine(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Self {
+        let mut r = Self::IDENTITY;
+        r.m[0][0] = a;
+        r.m[1][0] = b;
+        r.m[0][1] = c;
+        r.m[1][1] = d;
+        r.m[0][3] = e;
+        r.m[1][3] = f;
+        r
+    }
+
+    pub fn translation(x: f64, y: f64, z: f64) -> Self {
+        let mut r = Self::IDENTITY;
+        r.m[0][3] = x;
+        r.m[1][3] = y;
+        r.m[2][3] = z;
+        r
+    }
+
+    pub fn scaling(x: f64, y: f64, z: f64) -> Self {
+        let mut r = Self::IDENTITY;
+        r.m[0][0] = x;
+        r.m[1][1] = y;
+        r.m[2][2] = z;
+        r
+    }
+
+    /// `skew(ax, ay)`（角度为度）：`m01 = tan(ax)`、`m10 = tan(ay)`。
+    pub fn skew(ax: f64, ay: f64) -> Self {
+        let mut r = Self::IDENTITY;
+        r.m[0][1] = tan_degrees(ax);
+        r.m[1][0] = tan_degrees(ay);
+        r
+    }
+
+    /// `perspective(d)`：`w = 1 - z/d`。CSS Transforms 2 §6.1 把小于 1px 的深度按 1px 处理；
+    /// `None` 表示 `perspective(none)`，即单位矩阵。
+    pub fn perspective(depth: Option<f64>) -> Self {
+        let mut r = Self::IDENTITY;
+        if let Some(d) = depth {
+            r.m[3][2] = -1. / d.max(1.);
+        }
+        r
+    }
+
+    /// `rotate3d(x, y, z, a)`（角度为度）。轴长为零时与 Blink 一样不旋转。
+    /// 绕坐标轴的旋转走精确的正余弦，保证 `rotateX(90deg)` 这类退化矩阵准确为零。
+    pub fn rotation(axis: [f64; 3], degrees: f64) -> Self {
+        let [x, y, z] = axis;
+        let len = (x * x + y * y + z * z).sqrt();
+        let mut r = Self::IDENTITY;
+        if len == 0. || !len.is_finite() {
+            return r;
+        }
+        let (s, c) = sin_cos_degrees(degrees);
+        let (x, y, z) = (x / len, y / len, z / len);
+        if x == 0. && y == 0. {
+            // 绕 z 轴：z 为负时角度取反。
+            let s = s * z.signum();
+            r.m[0][0] = c;
+            r.m[0][1] = -s;
+            r.m[1][0] = s;
+            r.m[1][1] = c;
+            return r;
+        }
+        if y == 0. && z == 0. {
+            let s = s * x.signum();
+            r.m[1][1] = c;
+            r.m[1][2] = -s;
+            r.m[2][1] = s;
+            r.m[2][2] = c;
+            return r;
+        }
+        if x == 0. && z == 0. {
+            let s = s * y.signum();
+            r.m[0][0] = c;
+            r.m[0][2] = s;
+            r.m[2][0] = -s;
+            r.m[2][2] = c;
+            return r;
+        }
+        let k = 1. - c;
+        r.m[0][0] = c + x * x * k;
+        r.m[0][1] = x * y * k - z * s;
+        r.m[0][2] = x * z * k + y * s;
+        r.m[1][0] = y * x * k + z * s;
+        r.m[1][1] = c + y * y * k;
+        r.m[1][2] = y * z * k - x * s;
+        r.m[2][0] = z * x * k - y * s;
+        r.m[2][1] = z * y * k + x * s;
+        r.m[2][2] = c + z * z * k;
+        r
+    }
+
+    pub fn mul(&self, other: &Self) -> Self {
+        let mut m = [[0.; 4]; 4];
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = (0..4).map(|k| self.m[i][k] * other.m[k][j]).sum();
+            }
+        }
+        Self { m }
+    }
+
+    /// `self = self · other`（Blink `PreConcat`）。
+    pub fn pre_concat(&mut self, other: &Self) {
+        *self = self.mul(other);
+    }
+
+    /// `self = other · self`（Blink `PostConcat`）。
+    pub fn post_concat(&mut self, other: &Self) {
+        *self = other.mul(self);
+    }
+
+    /// 围绕 `origin` 施加 `inner`：`T(origin) · inner · T(-origin)`。
+    pub fn about(inner: &Self, origin: [f64; 3]) -> Self {
+        let [x, y, z] = origin;
+        Self::translation(x, y, z)
+            .mul(inner)
+            .mul(&Self::translation(-x, -y, -z))
+    }
+
+    /// Blink `Matrix44::Flatten`：丢掉 z 的输入列与输出行，结果只描述 z = 0 平面上的映射。
+    /// 非 `preserve-3d` 的元素把继承来的变换在自身处展平。
+    pub fn flatten(&self) -> Self {
+        let mut r = *self;
+        for i in [0, 1, 3] {
+            r.m[i][2] = 0.;
+            r.m[2][i] = 0.;
+        }
+        r.m[2][2] = 1.;
+        r
+    }
+
+    /// z = 0 平面上的 3×3 射影矩阵（取第 0、1、3 行与列）。
+    pub fn projective(&self) -> Projective {
+        let m = &self.m;
+        [
+            m[0][0], m[0][1], m[0][3], m[1][0], m[1][1], m[1][3], m[3][0], m[3][1], m[3][3],
+        ]
+    }
+
+    /// 只含 2D 平移与轴向缩放时返回 `(sx, sy, tx, ty)`；旋转、斜切、z 分量或透视都会返回 `None`。
+    pub fn axis_aligned(&self) -> Option<(f64, f64, f64, f64)> {
+        let m = &self.m;
+        let flat = m[0][1] == 0.
+            && m[1][0] == 0.
+            && m[0][2] == 0.
+            && m[1][2] == 0.
+            && m[2][0] == 0.
+            && m[2][1] == 0.
+            && m[2][2] == 1.
+            && m[2][3] == 0.
+            && m[3] == [0., 0., 0., 1.];
+        flat.then_some((m[0][0], m[1][1], m[0][3], m[1][3]))
+    }
+
+    /// 只在 z = 0 平面上的 2D 仿射（含旋转、斜切），且不引入 z 分量。
+    pub fn is_flat_affine(&self) -> bool {
+        let m = &self.m;
+        m[0][2] == 0.
+            && m[1][2] == 0.
+            && m[2][0] == 0.
+            && m[2][1] == 0.
+            && m[2][2] == 1.
+            && m[2][3] == 0.
+            && m[3] == [0., 0., 0., 1.]
+    }
+
+    pub fn determinant(&self) -> f64 {
+        let m = &self.m;
+        let minor = |r: [usize; 3], c: [usize; 3]| -> f64 {
+            m[r[0]][c[0]] * (m[r[1]][c[1]] * m[r[2]][c[2]] - m[r[1]][c[2]] * m[r[2]][c[1]])
+                - m[r[0]][c[1]] * (m[r[1]][c[0]] * m[r[2]][c[2]] - m[r[1]][c[2]] * m[r[2]][c[0]])
+                + m[r[0]][c[2]] * (m[r[1]][c[0]] * m[r[2]][c[1]] - m[r[1]][c[1]] * m[r[2]][c[0]])
+        };
+        let rows = [1, 2, 3];
+        m[0][0] * minor(rows, [1, 2, 3]) - m[0][1] * minor(rows, [0, 2, 3])
+            + m[0][2] * minor(rows, [0, 1, 3])
+            - m[0][3] * minor(rows, [0, 1, 2])
+    }
+
+    /// 高斯–约当消元求逆（部分主元）。不可逆或出现非有限值时返回 `None`。
+    pub fn inverse(&self) -> Option<Self> {
+        let mut a = self.m;
+        let mut inv = Self::IDENTITY.m;
+        for col in 0..4 {
+            let pivot = (col..4).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+            if a[pivot][col] == 0. || !a[pivot][col].is_finite() {
+                return None;
+            }
+            a.swap(col, pivot);
+            inv.swap(col, pivot);
+            let p = a[col][col];
+            for k in 0..4 {
+                a[col][k] /= p;
+                inv[col][k] /= p;
+            }
+            for row in 0..4 {
+                if row != col {
+                    let f = a[row][col];
+                    if f != 0. {
+                        for k in 0..4 {
+                            a[row][k] -= f * a[col][k];
+                            inv[row][k] -= f * inv[col][k];
+                        }
+                    }
+                }
+            }
+        }
+        inv.iter()
+            .flatten()
+            .all(|v| v.is_finite())
+            .then_some(Self { m: inv })
+    }
+
+    /// Blink `Transform::IsBackFaceVisible`：法向 (0,0,1) 经逆转置变换后 z 为负即背面朝向观察者。
+    /// 等价于逆矩阵的 `[2][2]` 为负；不可逆时视为正面。
+    pub fn is_back_face_visible(&self) -> bool {
+        self.inverse().is_some_and(|inv| inv.m[2][2] < 0.)
+    }
+
+    /// 映射 z = 0 平面上的一点，返回齐次坐标 `(X, Y, W)`。
+    pub fn map_homogeneous(&self, x: f64, y: f64) -> [f64; 3] {
+        let m = &self.m;
+        [
+            m[0][0] * x + m[0][1] * y + m[0][3],
+            m[1][0] * x + m[1][1] * y + m[1][3],
+            m[3][0] * x + m[3][1] * y + m[3][3],
+        ]
+    }
+
+    /// 矩形四角映射后的包围盒（getBoundingClientRect 语义）。
+    pub fn map_rect_bounds(&self, r: Rect) -> Option<Rect> {
+        projective_rect_bounds(&self.projective(), r)
+    }
+}
+
+/// 射影矩阵乘法 `a · b`。
+pub fn projective_mul(a: &Projective, b: &Projective) -> Projective {
+    let mut r = [0.; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            r[i * 3 + j] = (0..3).map(|k| a[i * 3 + k] * b[k * 3 + j]).sum();
+        }
+    }
+    r
+}
+
+/// 3×3 射影矩阵求逆（伴随矩阵除以行列式）。
+pub fn projective_inverse(m: &Projective) -> Option<Projective> {
+    let [a, b, c, d, e, f, g, h, i] = *m;
+    let co = [
+        e * i - f * h,
+        c * h - b * i,
+        b * f - c * e,
+        f * g - d * i,
+        a * i - c * g,
+        c * d - a * f,
+        d * h - e * g,
+        b * g - a * h,
+        a * e - b * d,
+    ];
+    let det = a * co[0] + b * co[3] + c * co[6];
+    if det == 0. || !det.is_finite() {
+        return None;
+    }
+    let inv = co.map(|v| v / det);
+    inv.iter().all(|v| v.is_finite()).then_some(inv)
+}
+
+pub fn projective_is_identity(m: &Projective) -> bool {
+    *m == PROJECTIVE_IDENTITY
+}
+
+fn apply(m: &Projective, x: f64, y: f64) -> [f64; 3] {
+    [
+        m[0] * x + m[1] * y + m[2],
+        m[3] * x + m[4] * y + m[5],
+        m[6] * x + m[7] * y + m[8],
+    ]
+}
+
+/// 映射一点；落在投影中心后方（w ≤ 0）时返回 `None`。
+pub fn projective_map_point(m: &Projective, x: f64, y: f64) -> Option<[f64; 2]> {
+    let [px, py, w] = apply(m, x, y);
+    (w > 0.).then(|| [px / w, py / w])
+}
+
+/// 与 cc 的 `MathUtil` 相同，先在齐次空间里把多边形裁到 w ≥ ε 一侧，再做透视除法。
+/// 这样跨过投影中心的平面只保留观察者前方的部分，包围盒不会因 w 变号而翻到另一侧。
+const W_EPSILON: f64 = 1e-5;
+
+pub fn projective_rect_bounds(m: &Projective, r: Rect) -> Option<Rect> {
+    let corners = [
+        [r.x, r.y],
+        [r.x + r.width, r.y],
+        [r.x + r.width, r.y + r.height],
+        [r.x, r.y + r.height],
+    ];
+    let mapped: Vec<[f64; 3]> = corners.iter().map(|&[x, y]| apply(m, x, y)).collect();
+    let mut points: Vec<[f64; 2]> = Vec::with_capacity(8);
+    for i in 0..4 {
+        let a = mapped[i];
+        let b = mapped[(i + 1) % 4];
+        if a[2] >= W_EPSILON {
+            points.push([a[0] / a[2], a[1] / a[2]]);
+        }
+        if (a[2] >= W_EPSILON) != (b[2] >= W_EPSILON) {
+            let t = (W_EPSILON - a[2]) / (b[2] - a[2]);
+            let p = [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t);
+            points.push([p[0] / p[2], p[1] / p[2]]);
+        }
+    }
+    let first = points.first()?;
+    let (mut x0, mut y0, mut x1, mut y1) = (first[0], first[1], first[0], first[1]);
+    for p in &points[1..] {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    [x0, y0, x1, y1]
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+}
+
+/// 视口点反映射到局部平面：逆矩阵映射后 w 必须为正，否则点落在平面的背后（不命中）。
+fn unproject(inverse: &Projective, x: f64, y: f64) -> Option<[f64; 2]> {
+    projective_map_point(inverse, x, y)
+}
+
+fn contains(r: &Rect, [x, y]: [f64; 2]) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
+}
+
+/// 一个可命中的盒：局部（变换前）边框盒、局部到视口的逆矩阵，以及所有祖先裁剪。
+#[derive(Debug, Clone)]
+pub struct HitRegion {
+    pub node: crate::dom::NodeId,
+    pub rect: Rect,
+    inverse: Projective,
+    clips: Vec<(Projective, Rect)>,
+}
+
+/// CSS Transforms 1 §6：命中测试必须用变换后的实际形状，而不是 getBoundingClientRect 的轴对齐包围盒。
+/// 条目按绘制顺序排列，后绘制的在上层。
+#[derive(Debug, Clone, Default)]
+pub struct HitMap {
+    regions: Vec<HitRegion>,
+}
+
+impl HitMap {
+    /// `to_viewport` 把局部平面映射到视口；`clips` 是祖先 `overflow` 裁剪（各自的局部到视口矩阵与内边距盒）。
+    pub(crate) fn push(
+        &mut self,
+        node: crate::dom::NodeId,
+        rect: Rect,
+        to_viewport: &Projective,
+        clips: &[(Projective, Rect)],
+    ) {
+        let Some(inverse) = projective_inverse(to_viewport) else {
+            // 不可逆的变换不产生可见内容，也不可命中。
+            return;
+        };
+        let clips = clips
+            .iter()
+            .filter_map(|(m, r)| projective_inverse(m).map(|inv| (inv, *r)))
+            .collect();
+        self.regions.push(HitRegion {
+            node,
+            rect,
+            inverse,
+            clips,
+        });
+    }
+
+    pub fn regions(&self) -> &[HitRegion] {
+        &self.regions
+    }
+
+    /// 视口点命中的最上层元素（排版 DOM 的节点编号）。
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<crate::dom::NodeId> {
+        self.regions.iter().rev().find_map(|region| {
+            let local = unproject(&region.inverse, x, y)?;
+            if !contains(&region.rect, local) {
+                return None;
+            }
+            region
+                .clips
+                .iter()
+                .all(|(inv, clip)| unproject(inv, x, y).is_some_and(|p| contains(clip, p)))
+                .then_some(region.node)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn right_angles_are_exact() {
+        let m = Matrix4::about(&Matrix4::rotation([0., 0., 1.], 90.), [20., 10., 0.]);
+        let b = m.map_rect_bounds(rect(0., 0., 40., 20.)).unwrap();
+        assert_eq!((b.x, b.y, b.width, b.height), (10., -10., 20., 40.));
+        // rotateX(90deg) 把平面压成一条线，包围盒高度准确为零。
+        let edge = Matrix4::rotation([1., 0., 0.], 90.)
+            .map_rect_bounds(rect(0., 0., 10., 10.))
+            .unwrap();
+        assert_eq!(edge.height, 0.);
+    }
+
+    #[test]
+    fn skew_and_matrix_compose_in_order() {
+        let mut m = Matrix4::affine(1., 0., 0., 1., 5., 7.);
+        m.pre_concat(&Matrix4::skew(45., 0.));
+        let b = m.map_rect_bounds(rect(0., 0., 10., 10.)).unwrap();
+        assert_eq!((b.x, b.y, b.width, b.height), (5., 7., 20., 10.));
+    }
+
+    #[test]
+    fn flatten_drops_depth_but_keeps_projection() {
+        let mut m = Matrix4::perspective(Some(100.));
+        m.pre_concat(&Matrix4::translation(0., 0., 50.));
+        // z = 50 在 d = 100 下放大两倍。
+        let p = m.projective();
+        assert_eq!(projective_map_point(&p, 10., 4.), Some([20., 8.]));
+        let flat = m.flatten();
+        assert_eq!(flat.m[2], [0., 0., 1., 0.]);
+        assert_eq!(flat.projective(), p);
+    }
+
+    #[test]
+    fn rotate_y_beyond_90_shows_back_face() {
+        assert!(!Matrix4::rotation([0., 1., 0.], 45.).is_back_face_visible());
+        assert!(Matrix4::rotation([0., 1., 0.], 135.).is_back_face_visible());
+        assert!(Matrix4::scaling(-1., 1., 1.).flatten().inverse().is_some());
+    }
+
+    #[test]
+    fn plane_behind_viewer_is_clipped_before_division() {
+        // 平面一半越过投影中心：裁剪后包围盒仍是有限值，只包含观察者前方的部分。
+        let mut m = Matrix4::perspective(Some(10.));
+        m.pre_concat(&Matrix4::rotation([0., 1., 0.], 80.));
+        let b = m.map_rect_bounds(rect(-50., -5., 100., 10.)).unwrap();
+        assert!(b.width.is_finite() && b.height.is_finite());
+    }
+
+    #[test]
+    fn inverse_round_trips() {
+        let mut m = Matrix4::about(&Matrix4::rotation([1., 2., 3.], 33.), [4., 5., 6.]);
+        m.post_concat(&Matrix4::perspective(Some(300.)));
+        let id = m.mul(&m.inverse().unwrap());
+        for (i, row) in id.m.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                let want = if i == j { 1. } else { 0. };
+                assert!((v - want).abs() < 1e-12);
+            }
+        }
+        let p = m.flatten().projective();
+        let back = projective_mul(&p, &projective_inverse(&p).unwrap());
+        for (k, v) in back.iter().enumerate() {
+            assert!((v - PROJECTIVE_IDENTITY[k]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn hit_test_uses_rotated_shape_not_bounds() {
+        let m = Matrix4::about(&Matrix4::rotation([0., 0., 1.], 45.), [50., 50., 0.]);
+        let mut map = HitMap::default();
+        map.push(7, rect(0., 0., 100., 100.), &m.projective(), &[]);
+        assert_eq!(map.hit_test(50., 50.), Some(7));
+        // 包围盒的角落（菱形之外）不命中。
+        assert_eq!(map.hit_test(2., 2.), None);
+        // 裁剪按各自的局部坐标判断。
+        let mut clipped = HitMap::default();
+        clipped.push(
+            7,
+            rect(0., 0., 100., 100.),
+            &m.projective(),
+            &[(PROJECTIVE_IDENTITY, rect(0., 0., 50., 100.))],
+        );
+        assert_eq!(clipped.hit_test(60., 50.), None);
+        assert_eq!(clipped.hit_test(40., 50.), Some(7));
+    }
+}

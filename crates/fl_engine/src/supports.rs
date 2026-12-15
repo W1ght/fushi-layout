@@ -1,95 +1,206 @@
-//! CSS Conditional Rules：只承认确有对应解析和排版行为的声明。
-//! 限制递归深度；无效的条件和不支持的语法不会激活规则块。
+//! `@supports`（CSS Conditional Rules 3/4/5，对齐 Blink `CSSSupportsParser`，Chrome 158）。
+//!
+//! - 条件语法：`not X`、`X and Y …`、`X or Y …`（同层不能混用）、括号嵌套；
+//! - `(property: value)`：判定「本引擎能否解析这条声明」。不维护属性白名单，而是把声明
+//!   实际交给级联用的 [`apply_declaration`](super::apply_declaration) 去应用：属性名不被任何
+//!   分类认领则不支持；被认领时，再看它能否改变两份不同的基准样式（初始样式与一份
+//!   扰动样式）——合法值至少会让其中一份发生变化，解析失败的值两份都不变；有专门解析器的
+//!   属性（颜色、`color-scheme`、字体特性、字体匹配、`text-orientation` 等，见 `claimed`）
+//!   由该解析器直接裁定，取值等于初始值时扰动比较观察不到；
+//! - CSS 全局关键字、含 `var()` 的值：属性已知即为真（与 Blink 一致，`var()` 在解析期不校验）；
+//!   自定义属性 `--x: 任意` 恒真；
+//! - `selector(<complex-selector>)`：本引擎的选择器解析器是否接受；
+//! - `font-tech()` / `font-format()`：本引擎的字体管线能否使用；
+//! - 其余函数与无法识别的括号内容是 `<general-enclosed>`，求值为假（二值逻辑，`not` 后为真）。
 
-use super::{find_matching_paren, parse_color, parse_text_align, split_top_level_ws};
+use super::query_cond::{function_parts, paren_inner, parse_tokens, Cond};
+use super::selector_match::selector_supported;
+use super::{
+    apply_declaration, is_supported_font_format, split_top_level_ws, strip_important,
+    ComputedStyle, LineHeight, INITIAL_FONT_SIZE_PX,
+};
+use crate::css_math::LengthContext;
 
+/// 条件是否成立（语法错误时为假，整个 `@supports` 块不生效）。
 pub(super) fn enabled(input: &str) -> bool {
-    condition(input, 0).unwrap_or(false)
+    let tokens = split_top_level_ws(input.trim());
+    let Some(cond) = parse_tokens(&tokens, true, &mut leaf, 0) else {
+        return false;
+    };
+    eval(&cond)
 }
 
-fn condition(input: &str, depth: usize) -> Option<bool> {
-    if depth >= 32 {
-        return None;
+/// 二值求值：general-enclosed 为假。
+fn eval(c: &Cond<bool>) -> bool {
+    match c {
+        Cond::Leaf(b) => *b,
+        Cond::Not(c) => !eval(c),
+        Cond::And(v) => v.iter().all(eval),
+        Cond::Or(v) => v.iter().any(eval),
+        Cond::Unknown => false,
     }
-    let tokens = split_top_level_ws(input);
-    if let [not, group] = tokens.as_slice() {
-        if !not.eq_ignore_ascii_case("not") {
-            return None;
-        }
-        return Some(!term(group, depth)?);
-    }
-    let mut result = term(tokens.first()?, depth)?;
-    let mut op = None;
-    for pair in tokens[1..].chunks(2) {
-        let [key, group] = pair else { return None };
-        let and = match key.to_ascii_lowercase().as_str() {
-            "and" => true,
-            "or" => false,
-            _ => return None,
-        };
-        if op.replace(and).is_some_and(|old| old != and) {
-            return None;
-        }
-        let next = term(group, depth)?;
-        result = if and { result && next } else { result || next };
-    }
-    Some(result)
 }
 
-fn term(group: &str, depth: usize) -> Option<bool> {
-    let tail = group.strip_prefix('(')?;
-    if find_matching_paren(tail)? != tail.len() - 1 {
-        return None;
+fn leaf(token: &str) -> Option<Option<bool>> {
+    if let Some((name, arg)) = function_parts(token) {
+        return Some(Some(match name.as_str() {
+            "selector" => !arg.trim().is_empty() && selector_supported(arg.trim()),
+            "font-tech" => font_tech_supported(arg),
+            "font-format" => font_format_supported(arg),
+            _ => false,
+        }));
     }
-    let inner = tail.strip_suffix(')')?.trim();
-    if inner.starts_with('(')
-        || inner
-            .split_ascii_whitespace()
-            .next()?
-            .eq_ignore_ascii_case("not")
-    {
-        return condition(inner, depth + 1);
+    let inner = paren_inner(token)?;
+    let Some(colon) = super::find_top_level_byte(inner, b':') else {
+        return Some(None);
+    };
+    let name = inner[..colon].trim();
+    let value = inner[colon + 1..].trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return Some(None);
     }
-    let (name, value) = inner.split_once(':')?;
-    let name = name.trim().to_ascii_lowercase();
-    let value = value.trim().to_ascii_lowercase();
-    let value = value.as_str();
-    Some(match name.as_str() {
-        // Rustybuzz 默认按字体提供的 kerning 数据整形；尚未实现关闭 kerning。
-        "font-kerning" => matches!(value, "auto" | "normal"),
-        "font-size-adjust" => {
-            value == "none" || value.parse::<f64>().is_ok_and(|x| x.is_finite() && x >= 0.)
+    Some(Some(declaration_supported(name, value)))
+}
+
+/// `font-format(<ident>)`：与 `@font-face src` 的 `format()` 用同一张表。
+fn font_format_supported(arg: &str) -> bool {
+    let a = arg.trim();
+    // 只接受标识符（不接受字符串），与 Blink 一致。
+    !a.is_empty()
+        && !a.starts_with(['"', '\''])
+        && !a.contains("-variations")
+        && is_supported_font_format(a)
+}
+
+/// `font-tech(<ident>)`：rustybuzz 处理 OpenType / AAT 排版特性与可变字体；本引擎不渲染彩色字形表、
+/// 不支持 Graphite 与增量加载。
+fn font_tech_supported(arg: &str) -> bool {
+    matches!(
+        arg.trim().to_ascii_lowercase().as_str(),
+        "features-opentype" | "features-aat" | "variations"
+    )
+}
+
+/// 扰动基准：为本引擎已认领的属性给出偏离初始值的取值。只用来让「等于初始值的合法值」也能
+/// 被观察到改变，不决定任何声明是否合法；缺项只会让与初始值相同的合法值被误判为不支持。
+const PROBE_CSS: &str = "display: flex; float: left; clear: both; position: relative; \
+box-sizing: border-box; width: 1px; height: 1px; min-width: 1px; min-height: 1px; \
+max-width: 1px; max-height: 1px; margin: 1px; padding: 1px; border: 1px solid red; \
+border-radius: 1px; border-collapse: collapse; border-spacing: 1px; caption-side: bottom; \
+color: red; background-color: red; background-image: linear-gradient(red, blue); \
+font-family: probe; font-size: 1px; font-style: italic; font-weight: 100; \
+font-synthesis: none; font-size-adjust: 1; font-variation-settings: 'wght' 1; \
+line-height: 1px; letter-spacing: 1px; word-spacing: 1px; text-indent: 1px; \
+text-align: right; text-align-last: right; text-transform: uppercase; white-space: pre; \
+text-wrap-mode: nowrap; word-break: break-all; line-break: anywhere; overflow-wrap: anywhere; \
+hyphens: none; -webkit-hyphens: none; vertical-align: top; direction: rtl; \
+writing-mode: vertical-rl; text-combine-upright: all; text-orientation: upright; \
+text-decoration: underline wavy red 3px; text-underline-offset: 1px; text-underline-position: under; \
+text-decoration-skip-ink: none; text-emphasis-color: red; text-emphasis-position: under left; \
+text-spacing-trim: space-all; ruby-align: center; ruby-position: under; \
+list-style: square inside; counter-reset: probe; counter-increment: probe; counter-set: probe; \
+flex-direction: column; flex-wrap: wrap; justify-content: center; align-items: center; \
+align-self: center; flex-grow: 1; flex-shrink: 0; flex-basis: 1px; order: 1; row-gap: 1px; \
+column-gap: 1px; gap: 1px; column-count: 2; column-width: 1px; column-fill: auto; \
+break-inside: avoid; grid-template-columns: 1px; \
+opacity: 0.5; overflow: hidden; object-fit: contain; outline: 1px solid red; \
+box-shadow: 1px 1px red; text-shadow: 1px 1px red; filter: invert(1); \
+transform: rotate(1deg); transform-origin: 0 0; translate: 1px; rotate: 1deg; scale: 2; \
+z-index: 1; top: 1px; right: 1px; bottom: 1px; left: 1px; widows: 3; orphans: 3; \
+container-type: size; container-name: probe; color-scheme: dark; appearance: none; \
+-webkit-text-fill-color: red; fill: red; stroke: red; content: 'x'";
+
+/// 由专门解析器认领的属性：值由该解析器裁定（包括与初始值相同、扰动比较观察不到的合法值）。
+/// 返回 `None` 表示不认领，交给扰动比较。`lower` 已小写，`raw` 保留原大小写（特性标签区分大小写）。
+fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
+    Some(match name {
+        "color" | "background-color" | "border-color" => super::css_colors::is_color(lower),
+        "accent-color" => lower == "auto" || super::css_colors::is_color(lower),
+        "color-scheme" => super::color_scheme::parse(lower).is_some(),
+        "forced-color-adjust" => matches!(lower, "auto" | "none" | "preserve-parent-color"),
+        "text-orientation" | "unicode-bidi" => {
+            return crate::writing_modes::supports(name, lower);
         }
-        "display" => matches!(
-            value,
-            "block"
-                | "inline"
-                | "inline-block"
-                | "flex"
-                | "inline-flex"
-                | "grid"
-                | "inline-grid"
-                | "block grid"
-                | "inline grid"
-                | "none"
-                | "contents"
+        // Chrome 158 已发布的 CJK 间距属性。`hanging-punctuation` 与 `text-spacing` 简写
+        // 在 Blink 仍是 test 状态的运行时开关，Chrome 不认，这里同样不认。
+        "text-spacing-trim" => {
+            matches!(lower, "normal" | "space-all" | "space-first" | "trim-start")
+        }
+        "text-autospace" => matches!(lower, "normal" | "no-autospace"),
+        "text-justify" => matches!(
+            lower,
+            "auto" | "none" | "inter-word" | "inter-character" | "distribute"
         ),
-        "color" | "background-color" | "border-color" => {
-            value == "currentcolor" || parse_color(value).is_some()
+        // font-kerning、font-variant-*、font-feature-settings 等由 font_features 模块解析；
+        // 其余字体匹配负责的属性交给 font_match；两个模块认领的属性名互不相交。
+        other => {
+            return crate::font_features::supports(other, raw)
+                .or_else(|| crate::fonts::font_match::supports(other, lower));
         }
-        "text-align" => parse_text_align(value).is_some(),
-        "word-break" => matches!(value, "normal" | "keep-all" | "break-all" | "break-word"),
-        "overflow-wrap" | "word-wrap" => matches!(value, "normal" | "break-word" | "anywhere"),
-        "writing-mode" => matches!(value, "horizontal-tb" | "vertical-rl"),
-        "box-sizing" => matches!(value, "content-box" | "border-box"),
-        "direction" => matches!(value, "rtl" | "ltr"),
-        _ => false,
     })
+}
+
+/// 声明能否被本引擎解析。
+fn declaration_supported(name: &str, raw_value: &str) -> bool {
+    if name.starts_with("--") {
+        return true;
+    }
+    let name = name.to_ascii_lowercase();
+    let (value, _) = strip_important(raw_value);
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    let global = matches!(
+        lower.as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+    ) || lower.contains("var(");
+    if let Some(ok) = claimed(&name, value, &lower) {
+        // 属性已认领：全局关键字与 var() 恒真（var() 在解析期不校验）。
+        return ok || global;
+    }
+    let (base, probe) = bases();
+    let ctx = probe_ctx();
+    let mut scratch = base.clone();
+    if !apply_declaration(&mut scratch, &base, &name, value, ctx) {
+        return false;
+    }
+    if global {
+        return true;
+    }
+    if format!("{scratch:?}") != format!("{base:?}") {
+        return true;
+    }
+    let mut scratch = probe.clone();
+    apply_declaration(&mut scratch, &base, &name, value, ctx);
+    format!("{scratch:?}") != format!("{probe:?}")
+}
+
+fn probe_ctx() -> LengthContext {
+    LengthContext {
+        em: INITIAL_FONT_SIZE_PX,
+        root_fs: INITIAL_FONT_SIZE_PX,
+        viewport_w: 800.,
+        viewport_h: 600.,
+        percent_base: None,
+    }
+}
+
+/// 初始样式与扰动样式。
+fn bases() -> (ComputedStyle, ComputedStyle) {
+    let base = ComputedStyle::root_default(INITIAL_FONT_SIZE_PX, LineHeight::Normal);
+    let mut probe = base.clone();
+    for decl in super::parse_declarations(PROBE_CSS) {
+        apply_declaration(&mut probe, &base, &decl.key, &decl.value, probe_ctx());
+    }
+    (base, probe)
 }
 
 #[cfg(test)]
 mod tests {
     use super::enabled;
+
     #[test]
     fn conditions() {
         assert!(enabled("(display: flex) and (not (color: not-a-color))"));
@@ -100,7 +211,52 @@ mod tests {
         ));
         assert!(!enabled("(display: flex) and"));
         assert!(!enabled("not nonsense"));
-        assert!(!enabled("(font-kerning: none)"));
+        assert!(enabled("(font-kerning: none)"));
+        assert!(enabled("(font-variant-caps: all-small-caps)"));
+        assert!(enabled("(font-feature-settings: \"liga\" 0)"));
+        assert!(!enabled("(font-feature-settings: \"lig\")"));
+        assert!(!enabled("(font-kerning: bogus)"));
         assert!(!enabled("(bogus: bogus)"));
+        assert!(enabled("(color: color-mix(in oklch, currentColor, red))"));
+        assert!(enabled(
+            "(color: oklch(70% 0.1 200)) and (accent-color: auto)"
+        ));
+        assert!(enabled("(color-scheme: light dark)"));
+        assert!(!enabled("(color: oklch(70% 0.1 200%))"));
+        assert!(enabled("(font-kerning: auto)"));
+    }
+
+    #[test]
+    fn values_equal_to_initial_are_still_supported() {
+        assert!(enabled("(display: block)"));
+        assert!(enabled("(display: inline)"));
+        assert!(enabled("(float: none)"));
+        assert!(enabled("(margin: 0)"));
+        assert!(!enabled("(width: banana)"));
+        assert!(!enabled("(color: 12px)"));
+    }
+
+    #[test]
+    fn keywords_vars_and_custom_properties() {
+        assert!(enabled("(color: inherit)"));
+        assert!(enabled("(width: var(--x))"));
+        assert!(enabled("(--anything: {} [] 1)"));
+        assert!(!enabled("(not-a-property: inherit)"));
+        assert!(enabled("(color: red !important)"));
+    }
+
+    #[test]
+    fn functions_and_general_enclosed() {
+        assert!(enabled("selector(a > b)"));
+        assert!(enabled("selector(:has(> img))"));
+        assert!(!enabled("selector(a >>> b)"));
+        assert!(enabled("not selector(:nonsense)"));
+        assert!(enabled("font-format(woff2)"));
+        assert!(!enabled("font-format(embedded-opentype)"));
+        assert!(enabled("font-tech(variations)"));
+        assert!(!enabled("font-tech(color-COLRv1)"));
+        assert!(!enabled("unknown(1)"));
+        assert!(enabled("not unknown(1)"));
+        assert!(enabled("not (foo bar baz)"));
     }
 }

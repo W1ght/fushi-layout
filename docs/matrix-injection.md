@@ -34,6 +34,24 @@
 | `dark` | `dark` | `#121212` | `#eaeaea` | `#a0a0a0` | `#3a3a3a` | `#7cb7ff` |
 | `sepia` | `light` | `#f4ecd8` | `#3b2f1e` | `#6e5c45` | `#d2c2a3` | `#7a4b1e` |
 
+主题经根元素的 `color-scheme` 进入级联：后代继承使用配色，CSS 系统颜色（`Canvas`、`CanvasText`、`LinkText` 等）与 `light-dark()` 按它取浅色或深色值，根元素 `color` 的初值和画布底色（深色为 `#121212`）也随之变化。`sepia` 的配色是 `light`。参考端不模拟用户偏好，`prefers-color-scheme` 始终为 `light`，`forced-colors` 始终为 `none`。系统颜色的具体值随参考端平台变化：Linux 取 Chrome 的默认表，Windows 浅色模式取系统原生颜色，引擎按字形度量后端（`--glyph-metrics`）选择。
+
+## 媒体查询环境
+
+主题只经注入样式表改 `color-scheme` 属性与主题变量，参考端没有调用 `Emulation.setEmulatedMedia`，所以媒体查询看到的是无头浏览器的默认环境，与矩阵主题无关：`dark` 主题下 `(prefers-color-scheme: dark)` 仍不成立。被测端在 `MediaEnv::reference`（`crates/fl_engine/src/media.rs`）里固定同一组值：
+
+| 特性 | 取值 | 来源 |
+|---|---|---|
+| `width` / `height` / `device-width` / `device-height` | 矩阵视口 | `Emulation.setDeviceMetricsOverride`（未传屏幕尺寸，屏幕取仿真视图尺寸） |
+| `resolution` | 矩阵 `device_pixel_ratio`（dppx） | 同上 |
+| 媒体类型 | `screen` | 未仿真媒体类型 |
+| `prefers-color-scheme` / `prefers-reduced-motion` / `prefers-contrast` / `prefers-reduced-transparency` / `forced-colors` | `light` / `no-preference` / `no-preference` / `no-preference` / `none` | 未仿真用户偏好 |
+| `hover` / `any-hover` / `pointer` / `any-pointer` | `none` | CI 参考端是 Linux 无头 Chrome（Ozone headless），没有任何输入设备；本机 Windows Chrome 有鼠标，会得到 `hover` / `fine`，与 CI 不一致时以 CI 为准 |
+| `color` / `monochrome` / `color-gamut` / `dynamic-range` | `8` / `0` / `srgb` / `standard` | 无头屏幕 |
+| `scripting` / `update` / `display-mode` / `overflow-block` | `enabled` / `fast` / `browser` / `scroll` | 普通浏览器标签页 |
+
+改动参考端的仿真设置时必须同步这张表与 `MediaEnv::reference`。
+
 ## Variant ID 格式
 
 variant id **始终包含全部 7 个维度**，未指定的维度取默认值（`horizontal-tb` / `light` / `1`），同一次渲染只有一个 id：
@@ -42,4 +60,4 @@ variant id **始终包含全部 7 个维度**，未指定的维度取默认值�
 w<宽>-h<高>-dpr<dpr>-f<字号>-lh<行高>-<hor|vrl|vlr>-<theme>-s<ui_scale>
 ```
 
-例如 `w360-h640-dpr2-f16-lhnormal-hor-light-s1`、`w390-h844-dpr3-f20-lh1.5-vrl-dark-s1`。数值按 JavaScript `String(Number)` 输出（`2.0` 写作 `2`）。`fl-tree/1` 的 `meta.variant` 与输出文件名都用它。
+例如 `w360-h640-dpr2-f16-lhnormal-hor-light-s1`、`w390-h844-dpr3-f20-lh1.5-vrl-dark-s1`。数值按 JavaScript `String(Number)` 输出（`2.0` 写作 `2`）。`fl-tree/2` 的 `meta.variant` 与输出文件名都用它。

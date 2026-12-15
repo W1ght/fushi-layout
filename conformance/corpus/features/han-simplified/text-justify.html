@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-simplified/text-align-justify">
+<title>Simplified Chinese text-justify and CJK inter-character justification</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+p { margin: 0 0 8px; }
+.j { text-align: justify; width: 12.5em; }
+.ic { text-justify: inter-character; }
+.iw { text-justify: inter-word; }
+.none { text-justify: none; }
+.dist { text-justify: distribute; }
+.last { text-align-last: justify; }
+.as { text-autospace: normal; }
+.v { writing-mode: vertical-rl; height: 12.5em; text-align: justify; margin-bottom: 8px; }
+.tcy { text-combine-upright: all; }
+</style>
+</head>
+<body>
+<p class="j ">两端对齐的测试段落，只用全角汉字组成足够长的句子，让每一行都对齐到行尾。第二行也按同样规则分配。</p>
+<p class="j ">中文里夹杂 English words 时，空格和汉字之间都会分到额外的空间，这是 Mixed text 的例子。</p>
+<p class="j ic">两端对齐的测试段落，只用全角汉字组成足够长的句子，让每一行都对齐到行尾。第二行也按同样规则分配。</p>
+<p class="j ic">中文里夹杂 English words 时，空格和汉字之间都会分到额外的空间，这是 Mixed text 的例子。</p>
+<p class="j iw">两端对齐的测试段落，只用全角汉字组成足够长的句子，让每一行都对齐到行尾。第二行也按同样规则分配。</p>
+<p class="j iw">中文里夹杂 English words 时，空格和汉字之间都会分到额外的空间，这是 Mixed text 的例子。</p>
+<p class="j none">两端对齐的测试段落，只用全角汉字组成足够长的句子，让每一行都对齐到行尾。第二行也按同样规则分配。</p>
+<p class="j none">中文里夹杂 English words 时，空格和汉字之间都会分到额外的空间，这是 Mixed text 的例子。</p>
+<p class="j dist">两端对齐的测试段落，只用全角汉字组成足够长的句子，让每一行都对齐到行尾。第二行也按同样规则分配。</p>
+<p class="j dist">中文里夹杂 English words 时，空格和汉字之间都会分到额外的空间，这是 Mixed text 的例子。</p>
+<p class="j">汉字、标点与「引号」混排的行，同样均匀拉开字距使两端整齐。</p>
+<p class="j last">汉字、标点与「引号」混排的行，同样均匀拉开字距使两端整齐。</p>
+<p class="j as">中文里夹杂 English words 时，空格和汉字之间都会分到额外的空间，这是 Mixed text 的例子。</p>
+<p class="j ic"><span class="iw">两端对齐的测试段落，只用</span>全角汉字组成足够长的句子，让每一行都对齐到行尾。第二行也按同样规则分配。</p>
+<div class="v"><p>竖排两端对齐时，把剩余空间分配到字距中，使每列下端整齐。下一列同样处理。</p></div>
+<div class="v ic"><p>中文里夹杂 English words 时，空格和汉字之间都会分到额外的空间，这是 Mixed text 的例子。</p></div>
+<div class="v"><p>公元<span class="tcy">20</span>年的记录，第<span class="tcy">34</span>次会议用竖排对齐。</p></div>
+</body>
+</html>

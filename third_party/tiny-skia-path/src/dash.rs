@@ -75,6 +75,17 @@ impl StrokeDash {
             first_index,
         })
     }
+    /// The dash intervals, as given to [`StrokeDash::new`].
+    ///
+    /// fushi-layout 补丁 P2（PATCHES.md）：供 tiny-skia 把虚线交给 fl_aaa 的 `SkDashPathEffect` 移植。
+    pub fn intervals(&self) -> &[f32] {
+        &self.array
+    }
+
+    /// The dash offset, normalized into `[0, sum of intervals)`.
+    pub fn offset(&self) -> f32 {
+        self.offset
+    }
 }
 
 #[cfg(test)]

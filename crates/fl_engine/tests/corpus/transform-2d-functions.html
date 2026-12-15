@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS Transforms 1 全部 2D 函数：rotate、skew、matrix 与混合顺序（含子内容的盒）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 30px; font-family: var(--fl-font-latin); font-size: 14px; }
+.row { height: 90px; position: relative; }
+.card { width: 90px; height: 36px; padding: 4px; border: 2px solid #345; background: #dde6f0; }
+/* 1. 有文字子内容的旋转盒：包围盒是旋转后四角的外接矩形。 */
+.rot { transform: rotate(30deg); }
+/* 2. 90° 的整数倍按精确正余弦求值，包围盒是整数。 */
+.rot90 { transform: rotate(-90deg); transform-origin: 0 0; margin-left: 60px; }
+/* 3. skew 单参数、双参数与 skewX / skewY。 */
+.skew1 { transform: skew(20deg); }
+.skew2 { transform: skew(10deg, 15deg); }
+.skewx { transform: skewX(-0.25rad); }
+.skewy { transform: skewY(12grad); }
+/* 4. matrix() 与等价的函数链。 */
+.matrix { transform: matrix(0.8, 0.3, -0.3, 0.8, 12, -6); }
+/* 5. 顺序：先平移后旋转与先旋转后平移的位置不同。 */
+.tr { transform: translateX(40px) rotate(45deg); }
+.rt { transform: rotate(45deg) translateX(40px); }
+/* 6. 嵌套：外层旋转，内层斜切与缩放。 */
+.outer { transform: rotate(-15deg); width: 140px; }
+.inner { transform: skewX(20deg) scale(0.8); width: 60px; height: 20px; background: #f3d9b1; }
+/* 7. turn 单位与负缩放（镜像）。 */
+.turn { transform: rotate(0.125turn) scale(-1, 1); }
+</style>
+</head>
+<body>
+<div class="row"><div class="card rot">Rotated words</div></div>
+<div class="row"><div class="card rot90">Quarter turn</div></div>
+<div class="row"><div class="card skew1">Skew one</div></div>
+<div class="row"><div class="card skew2">Skew pair</div></div>
+<div class="row"><div class="card skewx">Skew x rad</div></div>
+<div class="row"><div class="card skewy">Skew y grad</div></div>
+<div class="row"><div class="card matrix">Matrix form</div></div>
+<div class="row"><div class="card tr">Shift, turn</div></div>
+<div class="row"><div class="card rt">Turn, shift</div></div>
+<div class="row"><div class="card outer">Outer <div class="inner">inner</div></div></div>
+<div class="row"><div class="card turn">Mirrored</div></div>
+</body>
+</html>

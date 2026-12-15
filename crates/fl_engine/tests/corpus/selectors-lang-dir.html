@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>:lang() 列表与通配扩展过滤、:dir() 按 HTML 方向性（dir=auto、bdi、继承）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-latin), var(--fl-font-hebrew), var(--fl-font-arabic); }
+div, bdi { display: block; height: 8px; width: 10px; background: #888; margin-bottom: 2px; overflow: hidden; color: transparent; font-size: 4px; }
+:lang(fr, "*-CH") { width: 40px; }
+:lang(de-CH) { height: 12px; }
+:dir(rtl) { background: #36c; }
+:dir(ltr) { border-left: 4px solid #c33; }
+</style>
+</head>
+<body>
+<div lang="de-Latn-CH"></div>
+<div lang="fr-CA"></div>
+<div lang="it-CH"></div>
+<div dir="rtl"><div></div></div>
+<div dir="auto">שלום abc</div>
+<div dir="auto">abc שלום</div>
+<bdi>مرحبا</bdi>
+<div dir="rtl"><div dir="ltr"></div></div>
+</body>
+</html>

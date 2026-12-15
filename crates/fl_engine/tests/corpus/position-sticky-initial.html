@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>position: sticky 按初始滚动位置求偏移（视口与元素滚动容器、容器边界限制、外边距内缩）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.spacer { height: 340px; background: #eef; }
+.foot { position: sticky; bottom: 12px; height: 24px; background: #fc9; }
+.box { margin-top: 30px; height: 70px; border: 2px solid #999; padding: 4px; }
+.box .tail { position: sticky; bottom: 6px; height: 18px; margin-bottom: 3px; background: #9cf; }
+.scroller { overflow: auto; height: 90px; width: 220px; border: 3px solid #555; padding: 6px; }
+.scroller .pin { position: sticky; top: 15px; height: 20px; background: #cf9; }
+.scroller .low { position: sticky; bottom: 0; height: 20px; background: #f9c; }
+.side { display: flex; width: 300px; }
+.side .lft { position: sticky; left: 40px; width: 50px; height: 20px; background: #ccc; }
+</style>
+</head>
+<body>
+<div class="spacer">Headword list</div>
+<div class="foot">Sticky footer pushed into view</div>
+<div class="box"><div style="height:10px"></div><div class="tail">limited by its block</div></div>
+<div class="scroller">
+  <div class="pin">pinned below the top edge</div>
+  <div style="height:40px">first sense</div>
+  <div style="height:120px">second sense</div>
+  <div class="low">bottom pin inside scroller</div>
+</div>
+<div class="side"><div class="lft">left</div><div style="width:60px">rest</div></div>
+<p><span style="position:sticky;top:300px;background:#ff9">inline sticky span</span> after text</p>
+</body>
+</html>

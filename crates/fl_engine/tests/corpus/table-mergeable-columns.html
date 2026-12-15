@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>可合并列：没有单元格起始、宽度为 0 / auto 的列不占宽度与间距，末尾的被裁掉（Blink Column::is_mergeable）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 10px; border-spacing: 5px; }
+td { border: 1px solid #333; padding: 1px; }
+</style>
+</head>
+<body>
+<!-- 第 2、3 列没有单元格起始：合并进跨列单元格，不分间距。 -->
+<table style="width: 260px">
+  <tr><td colspan="3">wide cell</td><td>end</td></tr>
+  <tr><td colspan="3">again</td><td>tail</td></tr>
+</table>
+<!-- auto 宽度的 col 不阻止合并；有宽度的 col 阻止合并。 -->
+<table style="width: 260px">
+  <col><col><col style="width: 40px">
+  <tr><td colspan="3">merged under cols</td><td>last</td></tr>
+</table>
+<!-- 网格之外的 auto col 被裁掉，不增加间距。 -->
+<table>
+  <col span="5">
+  <tr><td>solo</td><td>pair</td></tr>
+</table>
+<!-- 网格之外但指定了宽度的 col 保留，占据宽度与间距。 -->
+<table>
+  <col><col><col style="width: 30px">
+  <tr><td>left</td><td>right</td></tr>
+</table>
+<!-- 交错跨列：每列都有单元格起始，没有可合并列。 -->
+<table style="width: 300px">
+  <tr><td colspan="2">ab</td><td colspan="2">cd</td></tr>
+  <tr><td>a</td><td colspan="2">bc</td><td>d</td></tr>
+</table>
+</body>
+</html>

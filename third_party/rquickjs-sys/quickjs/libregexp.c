@@ -1732,7 +1732,20 @@ static int re_parse_alternative(REParseState *s, bool is_backward_dir)
     return 0;
 }
 
+static int re_parse_disjunction_body(REParseState *s, bool is_backward_dir);
+
+/* fushi-layout patch (PATCHES.md P13): charge the deterministic recursion budget */
 static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
+{
+    int ret;
+    if (lre_det_stack_push(s->opaque))
+        return re_parse_error(s, "stack overflow");
+    ret = re_parse_disjunction_body(s, is_backward_dir);
+    lre_det_stack_pop(s->opaque);
+    return ret;
+}
+
+static int re_parse_disjunction_body(REParseState *s, bool is_backward_dir)
 {
     int start, len, pos;
 
@@ -2037,10 +2050,18 @@ typedef struct {
     void *opaque; /* used for stack overflow check */
 
     size_t state_size;
+    /* fushi-layout patch (PATCHES.md P14): state size requested from the allocator */
+    size_t canon_state_size;
     uint8_t *state_stack;
     size_t state_stack_size;
     size_t state_stack_len;
 } REExecContext;
+
+/* fushi-layout patch (PATCHES.md P14): canonical (64-bit) size of REExecState */
+#define RE_CANON_STATE 32
+typedef char re_canon_state_check[sizeof(REExecState) <= RE_CANON_STATE &&
+                                  sizeof(void *) <= 8 &&
+                                  sizeof(StackInt) <= 8 ? 1 : -1];
 
 static int push_state(REExecContext *s,
                       uint8_t **capture,
@@ -2058,7 +2079,7 @@ static int push_state(REExecContext *s,
         new_size = s->state_stack_size * 3 / 2;
         if (new_size < 8)
             new_size = 8;
-        new_stack = lre_realloc(s->opaque, s->state_stack, new_size * s->state_size);
+        new_stack = lre_realloc(s->opaque, s->state_stack, new_size * s->canon_state_size);
         if (!new_stack)
             return -1;
         s->state_stack_size = new_size;
@@ -2537,6 +2558,10 @@ int lre_exec(uint8_t **capture,
     s->state_size = sizeof(REExecState) +
         s->capture_count * sizeof(capture[0]) * 2 +
         s->stack_size_max * sizeof(stack_buf[0]);
+    /* fushi-layout patch (PATCHES.md P14): the state stack is charged with the 64-bit
+       state size on every target (pointers and StackInt are 8 bytes) */
+    s->canon_state_size = RE_CANON_STATE +
+        s->capture_count * 8 * 2 + s->stack_size_max * 8;
     s->state_stack = NULL;
     s->state_stack_len = 0;
     s->state_stack_size = 0;

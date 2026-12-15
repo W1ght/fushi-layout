@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/animations">
+<!--
+  原创用例：脚本触发的 CSS 过渡与 CSS 动画事件。load 后 30ms 的定时器里给各元素加类名：
+  - #t1：width 过渡 → 终值 180px；
+  - #t2：background-color 与 height 两条过渡（后者带延迟）→ 终值；
+  - #t3：opacity 过渡，transitionend 里设 display: none（常见的「淡出后隐藏」）；
+  - #t4：transition: none，直接到终值、不产生过渡事件；
+  - #t5：combined duration 为 0，不产生过渡；
+  - #t6：加 .pop 触发 CSS 动画，animationend 里换成 .popped（宽 60px）；
+  - #log：document 上冒泡收到的 transitionend 条数 × 10px（t1 一条、t2 两条、t3 一条 → 40px），
+    animationstart / animationend 各加 2px 高。
+  参考端在定时器结算完之后 finish() 全部有限过渡与动画，再派发事件；处理器改了 DOM，就再结算一轮。
+-->
+<title>MDX entry: script-triggered transitions</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-latin) }
+div { height: 10px; width: 20px; margin: 2px 0; background-color: #1d4e89 }
+#t1 { transition: width 300ms ease-in }
+#t1.open { width: 180px }
+#t2 { background-color: #cccccc; transition: background-color .2s, height .4s .1s }
+#t2.on { background-color: #8e44ad; height: 40px }
+#t3 { opacity: 1; transition: opacity 250ms }
+#t3.gone { opacity: 0 }
+#t4 { transition: none }
+#t4.big { width: 90px }
+#t5 { transition: width 0s }
+#t5.big { width: 70px }
+@keyframes pop { from { transform: scale(0) } to { transform: scale(1) } }
+#t6.pop { animation: pop 200ms ease-out }
+#t6.popped { width: 60px }
+#log { width: 0; height: 4px; background-color: #7d3c98 }
+</style>
+</head>
+<body>
+<div id="t1"></div><div id="t2"></div><div id="t3"></div><div id="t4"></div>
+<div id="t5"></div><div id="t6"></div><div id="log"></div>
+<script>
+var $ = function (id) { return document.getElementById(id); };
+var ends = 0;
+var marks = 0;
+document.addEventListener('transitionend', function () {
+  ends++;
+  $('log').style.width = ends * 10 + 'px';
+});
+$('t3').addEventListener('transitionend', function () { $('t3').style.display = 'none'; });
+$('t6').addEventListener('animationstart', function () { marks++; $('log').style.height = 4 + marks * 2 + 'px'; });
+$('t6').addEventListener('animationend', function () {
+  marks++;
+  $('log').style.height = 4 + marks * 2 + 'px';
+  $('t6').className = 'popped';
+});
+window.addEventListener('load', function () {
+  setTimeout(function () {
+    $('t1').classList.add('open');
+    $('t2').classList.add('on');
+    $('t3').classList.add('gone');
+    $('t4').classList.add('big');
+    $('t5').classList.add('big');
+    $('t6').classList.add('pop');
+  }, 30);
+});
+</script>
+</body>
+</html>

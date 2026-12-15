@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/font-matching">
+<title>Latin synthetic bold and italic, variation settings and optical sizing</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+/* 字重上限低于 600 的面在粗体请求下合成粗体；轴坐标仍被描述符钳住。 */
+@font-face { font-family: "FS Light"; src: url("../../../fonts/files/NotoSerif.ttf"); font-weight: 100 500; }
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.light { font-family: "FS Light"; }
+.square { font-family: var(--fl-font-ahem); }
+</style>
+</head>
+<body>
+<p class="light">Plain text, <b>bold beyond the face</b>, <b style="font-synthesis:none">bold without synthesis</b>, <span style="font-weight:600;font-synthesis:style">semibold no weight synthesis</span>.</p>
+<p class="light"><i>synthetic italic slant</i> <i style="font-synthesis-style:none">italic upright</i> <span style="font-style:oblique 12deg">oblique below threshold</span></p>
+<p class="square">Ab <b>Ab</b> <i>Ab</i> <b><i>Ab</i></b></p>
+<p>Axis <span style="font-variation-settings:'wdth' 70">narrow by settings</span> and <b style="font-variation-settings:'wght' 250">bold request, light axis</b> plus <span style="font-variation-settings:'wght' 600, 'wght' 300">last wins</span>.</p>
+<p>Sizes <span style="font-optical-sizing:none;font-size:30px">optical none</span> <span style="font-optical-sizing:auto;font-size:9px">optical auto</span> <span style="font-stretch:condensed">condensed axis</span></p>
+</body>
+</html>

@@ -70,6 +70,25 @@ pub fn fill_path(
     paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
     paint.blend_mode = blend_mode;
 
+    // fushi-layout P2：圆 / 椭圆按 Skia 的方式填充。Blink 经 `SkPath::addOval` 建四段圆锥曲线，
+    // Skia 先把路径映射到设备坐标，再按 `SkAutoConicToQuads`（容差 0.25 设备像素）拆成二次曲线。
+    // 变换没有旋转 / 斜切时，映射后的圆锥曲线就是设备坐标里同一椭圆的 `addOval`，在设备坐标里
+    // 重建轮廓（着色器另行带上原变换）；其余情况仍用用户坐标里的路径。
+    if let Some(dev) = path
+        .oval()
+        .filter(|_| transform.kx == 0.0 && transform.ky == 0.0)
+        .and_then(|[cx, cy, rx, ry]| {
+            let (x0, x1) = (transform.sx * (cx - rx) + transform.tx, transform.sx * (cx + rx) + transform.tx);
+            let (y0, y1) = (transform.sy * (cy - ry) + transform.ty, transform.sy * (cy + ry) + transform.ty);
+            tiny_skia::Rect::from_ltrb(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+        })
+        .and_then(tiny_skia::PathBuilder::from_oval)
+    {
+        paint.shader.transform(transform);
+        pixmap.fill_path(&dev, &paint, rule, tiny_skia::Transform::identity(), None);
+        return Some(());
+    }
+
     pixmap.fill_path(path.data(), &paint, rule, transform, None);
     Some(())
 }

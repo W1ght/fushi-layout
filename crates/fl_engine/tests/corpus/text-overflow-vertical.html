@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>竖排 text-overflow：vertical-rl / vertical-lr 的省略号、行首字符保留、原子行内盒、未溢出不截断</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese), var(--fl-font-latin); }
+.v { writing-mode: vertical-rl; height: 120px; white-space: nowrap; overflow: hidden; border: 1px solid #999; margin-right: 4px; float: left; }
+.lr { writing-mode: vertical-lr; }
+.e { text-overflow: ellipsis; }
+</style>
+</head>
+<body>
+<div class="v e">見出し語の説明文が枠に収まらない場合</div>
+<div class="v e lr">左から右へ進む縦書きの長い説明文</div>
+<div class="v e">mixed 縦書き with latin words</div>
+<div class="v e">図<span style="display:inline-block;width:12px;height:30px;background:#c33"></span>の後に続く長い文章</div>
+<div class="v e" style="height:6px">単</div>
+<div class="v e">短い</div>
+<div class="v" style="text-overflow:'~'">記号の文字列で切り詰める長い文章</div>
+<div class="v e" style="padding:6px 0">内側に余白のある長い縦書き文章</div>
+</body>
+</html>

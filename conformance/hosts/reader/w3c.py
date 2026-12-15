@@ -12,8 +12,16 @@ from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 HERE = Path(__file__).resolve().parent
 WORK = HERE.parents[1] / "out" / "reader-w3c"
-LOCK = json.loads((HERE / "epub-tests.lock.json").read_text(encoding="utf-8"))
-ROOT = f"https://raw.githubusercontent.com/w3c/epub-tests/{LOCK['commit']}/"
+# 锁定清单只登记一次（conformance/corpus/epub/epub-tests.json），这里只取带 spine 检查的用例。
+MANIFEST = json.loads(
+    (HERE.parents[1] / "corpus" / "epub" / "epub-tests.json").read_text(encoding="utf-8"))
+UPSTREAM = MANIFEST["upstream"]
+ROOT = f"https://raw.githubusercontent.com/w3c/epub-tests/{UPSTREAM['commit']}/"
+LOCK = {UPSTREAM["license_notice"]: UPSTREAM["license_notice_sha256"]}
+for _case in MANIFEST["cases"]:
+    if "spine" in _case["checks"]:
+        for _rel, _sha in _case["files"].items():
+            LOCK[f"{_case['upstream']}/{_rel}"] = _sha
 
 
 def verified_source(path: str, offline: bool) -> bytes:
@@ -26,7 +34,7 @@ def verified_source(path: str, offline: bool) -> bytes:
     else:
         with urlopen(ROOT + path, timeout=60) as resp:
             data = resp.read()
-    if hashlib.sha256(data).hexdigest() != LOCK["sha256"][path]:
+    if hashlib.sha256(data).hexdigest() != LOCK[path]:
         raise ValueError(f"文件摘要不符 {path}")
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -55,8 +63,8 @@ def prepare(offline: bool) -> dict:
     """生成有确定顺序和时间戳的 EPUB。原始文档与许可不写入版本库。"""
     if not WORK.resolve().is_relative_to((HERE.parents[1] / "out").resolve()):
         raise ValueError("输出目录非法")
-    verified_source("LICENSE.md", offline)
-    cases = sorted({p.split("/")[1] for p in LOCK["sha256"] if p.startswith("tests/")})
+    verified_source(UPSTREAM["license_notice"], offline)
+    cases = sorted({p.split("/")[1] for p in LOCK if p.startswith("tests/")})
     if not cases:
         raise ValueError("测试集为空")
     output = WORK / "books"
@@ -65,7 +73,7 @@ def prepare(offline: bool) -> dict:
     for name in cases:
         prefix = f"tests/{name}/"
         files = {path.removeprefix(prefix): verified_source(path, offline)
-                 for path in LOCK["sha256"] if path.startswith(prefix)}
+                 for path in LOCK if path.startswith(prefix)}
         if files.get("mimetype") != b"application/epub+zip":
             raise ValueError(f"{name} 的 mimetype 无效")
         cases_expected[name] = expected(files["EPUB/package.opf"])
@@ -98,7 +106,9 @@ def check_host(host: Path, expected_books: dict) -> bool:
         }
     if set(results) != set(expected_books):
         raise ValueError("宿主没有导出全部用例")
-    print(json.dumps(results, ensure_ascii=False, indent=2))
+    # 结果格式 fl-epub-rs/1 见 docs/pagination.md「对照方式」。
+    report = {"schema": "fl-epub-rs/1", "commit": UPSTREAM["commit"], "results": results}
+    print(json.dumps(report, ensure_ascii=False, indent=2))
     return all(all(row.values()) for row in results.values())
 
 

@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/scripts,dict-mdx/script-clock">
+<!--
+  原创用例：只读不调用 postMessage（真值判断、typeof、in、反复取出）不影响虚拟时钟：页面看到的定时器 id
+  从 1 起连续编号，之后注册的定时器顺序不变。load 时与一个定时器回调里各读几次，再注册定时器并显示 id。
+-->
+<title>MDX entry: reading postMessage without calling it</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; font-size: 14px; }
+p { margin: 0 0 4px; }
+</style>
+</head>
+<body>
+<p id="order">waiting</p>
+<script>
+var order = [];
+function log(what) {
+  order.push(what);
+  document.getElementById('order').textContent = order.join(' ');
+}
+function look() {
+  var seen = 0;
+  if (window.postMessage) seen++;
+  if (typeof window.postMessage === 'function') seen++;
+  if ('postMessage' in window) seen++;
+  for (var i = 0; i < 4; i++) {
+    var f = window.postMessage;
+    if (f) seen++;
+  }
+  return seen;
+}
+window.addEventListener('load', function () {
+  var seen = look();
+  var a = setTimeout(function () {
+    var again = look();
+    var c = setTimeout(function () { log('c#' + c); }, 0);
+    log('a#' + a + ':' + again);
+  }, 0);
+  var b = setTimeout(function () { log('b#' + b); }, 0);
+  log('load:' + seen + ':' + a + ',' + b);
+});
+</script>
+</body>
+</html>

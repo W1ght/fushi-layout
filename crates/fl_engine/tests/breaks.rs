@@ -1,10 +1,25 @@
 use fl_engine::style::{LineBreak, WordBreak};
-use fl_engine::text::line_break_opportunities_for_lang;
+use fl_engine::text::{apply_overflow_cluster_floor, line_break_opportunities_for_lang};
 
 /// 返回包括行尾在内的可断片段，保留原文用于检查 UTF-8 偏移。
 fn fragments(text: &str, word: WordBreak) -> Vec<&str> {
     let mut start = 0;
     line_break_opportunities_for_lang(text, LineBreak::Auto, word, None)
+        .into_iter()
+        .map(|end| {
+            let part = &text[start..end];
+            start = end;
+            part
+        })
+        .collect()
+}
+
+/// 同 [`fragments`]，但按每一行都溢出（`width: 0`）时 Blink 实际取用的断点切分。
+fn zero_width_fragments(text: &str, word: WordBreak) -> Vec<&str> {
+    let mut breaks = line_break_opportunities_for_lang(text, LineBreak::Auto, word, None);
+    apply_overflow_cluster_floor(text, &mut breaks);
+    let mut start = 0;
+    breaks
         .into_iter()
         .map(|end| {
             let part = &text[start..end];
@@ -29,6 +44,10 @@ fn dictionary_uses_lookahead_and_preserves_surrounding_text() {
 fn break_all_protects_conjuncts_and_handles_sa_clusters() {
     assert_eq!(
         fragments("น้ำใจดี", WordBreak::BreakAll),
+        ["น", "้", "ำ", "ใ", "จ", "ด", "ี"]
+    );
+    assert_eq!(
+        zero_width_fragments("น้ำใจดี", WordBreak::BreakAll),
         ["น้", "ำ", "ใ", "จ", "ด", "ี"]
     );
     assert_eq!(fragments("नमस्ते", WordBreak::BreakAll), ["न", "म", "स्ते"]);
@@ -60,6 +79,10 @@ fn fragments_of_a_thai_cluster_share_one_dom_offset() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<!doctype html><html lang="th"><link rel="stylesheet" href="fonts.css">
         <style>div{font-family:var(--fl-font-thai);word-break:break-all}</style>
@@ -91,6 +114,10 @@ fn unitless_line_height_rounds_font_before_multiplication() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<!doctype html><html><link rel="stylesheet" href="fonts.css">
         <style>div{font-family:var(--fl-font-latin);line-height:1.75}</style>
@@ -150,13 +177,16 @@ fn khmer_dictionary_resynchronizes_at_independent_letters() {
 
 #[test]
 fn consecutive_complex_marks_across_graphemes_allow_only_a_final_split() {
-    assert_eq!(fragments("တေ", WordBreak::BreakAll), ["တ", "ေ"]);
-    assert_eq!(fragments("တော", WordBreak::BreakAll), ["တေ", "ာ"]);
-    assert_eq!(fragments("တော်", WordBreak::BreakAll), ["တော", "်"]);
+    let wb = WordBreak::BreakAll;
+    assert_eq!(zero_width_fragments("တေ", wb), ["တ", "ေ"]);
+    assert_eq!(zero_width_fragments("တော", wb), ["တေ", "ာ"]);
+    assert_eq!(zero_width_fragments("တော်", wb), ["တော", "်"]);
     assert_eq!(
-        fragments("ကျွန်တော်", WordBreak::BreakAll),
+        zero_width_fragments("ကျွန်တော်", wb),
         ["ကျ", "ွ", "န", "်", "တော", "်"]
     );
+    // 整段断行机会里每个 SA 标量前都可断，取舍交给字形簇。
+    assert_eq!(fragments("တော", wb), ["တ", "ေ", "ာ"]);
 }
 
 #[test]
@@ -205,6 +235,10 @@ fn hyphen_can_end_a_fitting_line_but_cannot_stand_alone_at_its_start() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
     let positions = |width: f64| {
@@ -239,4 +273,55 @@ fn adjacent_sa_scripts_do_not_break_at_the_script_change() {
         fragments("ภาษาไทยພາສາລາວ", WordBreak::Normal),
         ["ภาษา", "ไทยພາສາ", "ລາວ"]
     );
+}
+
+/// Chromium 160 `width: 0` 实测：段首、空格后、NBSP 后的连字符（含 Unicode 16.0 起属 HH 的
+/// U+2010、U+2013）不与后面的字母分开（UAX #14 LB20a），两侧都是 ASCII 时走 Blink 的快速表。
+#[test]
+fn hyphen_after_a_break_joins_the_following_letter() {
+    for mode in [WordBreak::Normal, WordBreak::KeepAll] {
+        assert_eq!(fragments("-ภาษาไทย", mode), ["-ภาษา", "ไทย"]);
+        assert_eq!(fragments("–éabc", mode), ["–éabc"]);
+        assert_eq!(fragments("ab ‐абв", mode), ["ab ", "‐абв"]);
+        assert_eq!(fragments("-abc", mode), ["-", "abc"]);
+    }
+    // break-all 下 ICU 在空格、NBSP 后的连字符前给出边界时同样不分开。
+    assert_eq!(
+        fragments("ab\u{a0}-éa", WordBreak::BreakAll),
+        ["a", "b\u{a0}-é", "a"]
+    );
+}
+
+/// ICU 78 `line_normal.txt` 的 LB20a 另两条：`OP SP+` 之后（空格后一律视为连字符前有断点，
+/// 自然覆盖）与 `CB $CM* ZWJ` 之后（LB8a 不在 ZWJ 后断，ICU 单列）的连字符同样不与字母分开。
+#[test]
+fn word_initial_hyphen_after_open_space_or_cb_zwj() {
+    assert_eq!(fragments("x( ‐абв", WordBreak::Normal), ["x( ", "‐абв"]);
+    let cb_zwj = "\u{FFFC}\u{200D}‐абв";
+    assert!(
+        !fragments(cb_zwj, WordBreak::Normal).contains(&"абв"),
+        "{:?}",
+        fragments(cb_zwj, WordBreak::Normal)
+    );
+}
+
+/// Blink `kAfterSpaceRun`：可断空格串之后无条件可断，不受 LB14 / LB15 约束。
+#[test]
+fn space_run_always_ends_with_a_break() {
+    assert_eq!(fragments("x( abc", WordBreak::Normal), ["x( ", "abc"]);
+    assert_eq!(fragments("x“ (y", WordBreak::Normal), ["x“ ", "(y"]);
+}
+
+/// Blink break-all 类对表：`.`、`:`、`%` 行没有 SA 列，回落到普通规则（LB29 / LB24 不断）；
+/// `+` 按 AL 处理；字母、SA 及部分标点后可在 HY 前断。均为 Chromium 160 `width: 0` 实测。
+#[test]
+fn break_all_follows_blink_class_pair_table() {
+    assert_eq!(
+        fragments("ไทย.ไทย%ไทย", WordBreak::BreakAll),
+        ["ไ", "ท", "ย.ไ", "ท", "ย%ไ", "ท", "ย"]
+    );
+    assert_eq!(fragments("x+é", WordBreak::BreakAll), ["x", "+", "é"]);
+    assert_eq!(fragments("b+中", WordBreak::BreakAll), ["b", "+中"]);
+    assert_eq!(fragments("b.-1", WordBreak::BreakAll), ["b.", "-", "1"]);
+    assert_eq!(fragments("b–-1", WordBreak::BreakAll), ["b–-", "1"]);
 }

@@ -1,8 +1,8 @@
-//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/1`）与可选显示列表 JSON，
+//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/2`）与可选 fl-display 帧 / PNG，
 //! 或运行 `line-breaks` 子命令批量导出断行点供探针与 Chromium 比对。
 //!
 //! ```text
-//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
 //!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype]
 //! fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
@@ -10,7 +10,7 @@
 //!
 //! `--matrix-injection` 必须与生成参考答案的提取器一致：main 的 `extract.mjs`（#22 合入后）用 `layer`（默认），
 //! #22 之前 main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
-//! 目录（`hyph-<locale>.hyb`），不给则不做 `hyphens: auto` 自动断字。`--glyph-metrics` 选择字形前进宽度
+//! 目录（`hyph-<locale>.hyb`），同名覆盖内置词典；不给则只用内置词典（见 data/hyphenation）。`--glyph-metrics` 选择字形前进宽度
 //! 模拟的 Chromium 字体后端（见 `glyph_metrics`），按生成参考答案的平台选：Linux / Android Chrome 为
 //! `freetype`，Windows Chrome 为 `directwrite`。默认取环境变量 `FL_GLYPH_METRICS`，未设置时固定为
 //! `freetype`，与引擎的编译平台无关。
@@ -25,9 +25,17 @@ use fl_engine::glyph_metrics::GlyphMetricsBackend;
 use fl_engine::pipeline;
 use fl_engine::style::{LineBreak, MatrixInjection, WhiteSpace, WordBreak};
 use fl_engine::text::{
-    line_break_opportunities_with_white_space, resegment_dictionary_at_line_start,
+    apply_overflow_cluster_floor, line_break_opportunities_with_white_space,
+    resegment_dictionary_at_line_start,
 };
 use fl_engine::RenderOptions;
+
+mod bitmap_glyph;
+mod bitmap_scale;
+mod bleed;
+mod border_sides;
+mod colr;
+mod glyph_mask;
 mod layers;
 #[path = "text/line_start.rs"]
 mod line_start;
@@ -35,6 +43,8 @@ mod painter;
 mod scripted;
 #[cfg(all(windows, feature = "windows-skia"))]
 mod skia_painter;
+mod styled_stroke;
+mod transform_raster;
 
 type Painter = fn(
     &fl_engine::frame::Frame,
@@ -46,6 +56,7 @@ type FrameBuilder = fn(
     &Path,
     &RenderOptions,
     &pipeline::Axes<'_>,
+    Option<&[Option<fl_engine::subframe::SubframeDoc>]>,
 ) -> Result<
     (
         fl_engine::layout::LayoutOutput,
@@ -57,9 +68,12 @@ type FrameBuilder = fn(
 
 fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
     match name {
-        "tiny-skia" => Ok((pipeline::render_parsed_frame, painter::draw)),
+        "tiny-skia" => Ok((pipeline::render_parsed_file_frame, painter::draw)),
         #[cfg(all(windows, feature = "windows-skia"))]
-        "windows-skia" => Ok((pipeline::render_parsed_frame_windows, skia_painter::draw)),
+        "windows-skia" => Ok((
+            pipeline::render_parsed_file_frame_windows,
+            skia_painter::draw,
+        )),
         #[cfg(not(all(windows, feature = "windows-skia")))]
         "windows-skia" => Err("windows-skia 需要 Windows 和 --features windows-skia 构建".into()),
         _ => Err(format!(
@@ -69,13 +83,23 @@ fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
 }
 
 const USAGE: &str = "用法：
-  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype]
+            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype] [--resource-root <目录>]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
+  已废弃：--display-list-out <dl.json> 输出旧版简化显示列表，请改用 --frame-out。
   fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
   默认导出整段候选断点；--zero-width 依次取最早可断位置，并像实际排版一样重判行首连字符。
-  此选项只模拟行首上下文，不度量字形；完整行结构由 layout_probe.mjs 验证。";
+  此选项只模拟行首上下文，不度量字形；完整行结构由 layout_probe.mjs 验证。
+  --resource-root 限定本地资源（子框架、样式表、@import、字体）必须位于的目录；命令行是开发者
+  工具，缺省取用例文件所在卷的根（只做 UNC / 设备路径 / 普通文件 / 字节上限检查）。产品宿主经库 API
+  调用，缺省资源根是文档基准目录（见 RenderOptions::resource_root）。";
+
+/// `path`（规范化后）所在卷的根目录（Windows 为 `\\?\D:\`，Unix 为 `/`）。
+fn volume_root(path: &Path) -> Option<std::path::PathBuf> {
+    let canonical = fs::canonicalize(path).ok()?;
+    canonical.ancestors().last().map(Path::to_path_buf)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -150,6 +174,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut line_height = "normal".to_owned();
     let mut matrix_injection = MatrixInjection::Layer;
     let mut hyphen_data_dir: Option<std::path::PathBuf> = None;
+    let mut resource_root: Option<std::path::PathBuf> = None;
     // 环境变量非法时报错退出，而不是在首次排版初始化线程后端时 panic。
     let mut glyph_metrics = fl_engine::glyph_metrics::try_initial_backend()?;
 
@@ -172,7 +197,10 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             "--frame-out" => frame_path = Some(next(&mut i)?),
             "--painter" => painter_name = Some(next(&mut i)?),
             "--png-out" => png_path = Some(next(&mut i)?),
-            "--display-list-out" => dl_out_path = Some(next(&mut i)?),
+            "--display-list-out" => {
+                warn_display_list_deprecated();
+                dl_out_path = Some(next(&mut i)?);
+            }
             "--host-row-groups" => row_groups = Some(next(&mut i)?),
             "--restore-nested-anchors" => {
                 restore_anchors = Some(
@@ -211,6 +239,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
                 })?;
             }
             "--hyphen-data" => hyphen_data_dir = Some(next(&mut i)?.into()),
+            "--resource-root" => resource_root = Some(next(&mut i)?.into()),
             "--glyph-metrics" => {
                 let raw = next(&mut i)?;
                 glyph_metrics = GlyphMetricsBackend::parse(raw).ok_or_else(|| {
@@ -245,6 +274,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         line_height,
         matrix_injection,
         hyphen_data_dir,
+        // 命令行缺省取用例文件所在卷的根：语料按 `../../../fonts/fonts.css` 引用仓库里的锁定字体。
+        resource_root: resource_root.or_else(|| volume_root(path)),
     };
 
     if ((step.is_some() || count_steps) && !scripts)
@@ -262,15 +293,19 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let html = fs::read_to_string(path)
         .map_err(|e| format!("读不到 HTML 文件 {}：{e}", path.display()))?;
     if count_steps {
-        return scripted::step_count(&html, path).map(Some);
+        return scripted::step_count(&html, path, &opts, &axes).map(Some);
     }
-    let html = if let Some(n) = step {
-        scripted::snapshot_step(&html, path, n)?
+    // 带脚本时子框架文档来自脚本协调器（脚本执行后的快照）；否则由流水线按 iframe 属性读取。
+    let (html, frames) = if let Some(n) = step {
+        let snap = scripted::snapshot_step(&html, path, n, &opts, &axes)?;
+        (snap.html, Some(snap.frames))
     } else if scripts {
-        scripted::snapshot(&html, path)?
+        let snap = scripted::snapshot(&html, path, &opts, &axes)?;
+        (snap.html, Some(snap.frames))
     } else {
-        html
+        (html, None)
     };
+    let frames = frames.as_deref();
     let base = path.parent().unwrap_or(Path::new("."));
     let mut dom = if let Some(count) = restore_anchors {
         parse_host_snapshot(&html, count)?
@@ -281,7 +316,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         host_rows::restore(&mut dom.dom, paths)?;
     }
     let mut output = if png_path.is_some() || frame_path.is_some() {
-        let (output, fonts, frame) = build_frame(dom, base, &opts, &axes)?;
+        // 主文档按文件路径渲染：子框架自引用判定把主文档计入祖先链。
+        let (output, fonts, frame) = build_frame(dom, path, &opts, &axes, frames)?;
         if let Some(path) = frame_path {
             if let Some(dir) = Path::new(path)
                 .parent()
@@ -301,7 +337,12 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         }
         output
     } else {
-        pipeline::render_parsed_dom(dom, base, &opts, &axes)?.0
+        match frames {
+            Some(frames) => {
+                pipeline::render_parsed_dom_with_frames(dom, base, &opts, &axes, frames)?.0
+            }
+            None => pipeline::render_parsed_file(dom, path, &opts, &axes)?.0,
+        }
     };
     if let Some(n) = step.filter(|&n| n > 0) {
         output
@@ -337,6 +378,17 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     }
 
     Ok(None)
+}
+
+/// `--display-list-out` 已废弃（docs/display.md「旧版显示列表的废弃」）：每个进程只提示一次，
+/// 输出内容保持不变，直到按废弃流程移除。
+fn warn_display_list_deprecated() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "警告：--display-list-out 已废弃，只输出简化命令，不描述图层与资源；请改用 --frame-out（fl-display 帧）。"
+        );
+    }
 }
 
 /// 零宽探针假设每个不可断片段都会溢出。保留最早的合法边界，再从新行起点
@@ -476,6 +528,9 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
         }
         if zero_width && !matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre) {
             apply_zero_width_dictionary_line_starts(text, lb, wb, lang, &mut breaks);
+            // 每一行都溢出：Blink 只在行首所在字形簇的最后一个字符之后找断点。探针不整形，
+            // 字形簇按不依赖字体的近似（见 fallback_glyph_cluster_ends）。
+            apply_overflow_cluster_floor(text, &mut breaks);
         }
         let indices: Vec<String> = breaks
             .into_iter()

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="bo">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="tibetan/line-break">
+<title>Tibetan tsheg break opportunities, non-breaking tsheg and shad in narrow columns</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-tibetan); }
+.col { width: 15em; }
+.narrow { width: 6em; border-left: 2px solid #999; padding-left: 4px; }
+.c { color: #a03028; }
+.big { font-size: 1.6em; }
+.bold { font-weight: 700; }
+.light { font-weight: 300; }
+.v { writing-mode: vertical-rl; height: 10em; }
+</style>
+</head>
+<body>
+<p class="narrow">ཉི་མ་ཤར་ནས་རི་བོའི་རྩེ་མོར་འོད་ཟེར་འཕྲོས། ཆུ་བོ་ཆེན་པོ་ཞིག་ཐང་ཆེན་གྱི་དཀྱིལ་ནས་འབབ།</p>
+<p class="narrow">ཀ༌ཁ༌ག༌ང༌ཅ༌ཆ༌ཇ༌ཉ་ཏ་ཐ་ད་ན་པ་ཕ་བ་མ</p>
+<p class="narrow">ཡིན་། ཡོད།། ༄༅། །བཀྲ་ཤིས་བདེ་ལེགས། སྒྲོན་མེ་དང་བརྙན་རིས༎</p>
+<p class="narrow" style="word-break: break-all">བསྒྲུབསབསྒྲུབསབསྒྲུབསབསྒྲུབས</p>
+<p class="narrow" style="white-space: nowrap">ཉི་མ་ཤར་ནས་རི་བོའི་རྩེ་མོར།</p>
+<p class="narrow" style="text-align: justify">ཉི་མ་ཤར་ནས་རི་བོའི་རྩེ་མོར་འོད་ཟེར་འཕྲོས། ཆུ་བོ་ཆེན་པོ་ཞིག</p>
+</body>
+</html>

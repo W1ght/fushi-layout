@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/scripts">
+<!--
+  原创用例：loading="lazy" 的 iframe 放在视口外很远处。Chromium 只对 http(s) 地址延迟加载
+  （HTMLFrameOwnerElement 的延迟加载判断要求 URL 属于 HTTP 家族），srcdoc 与同源本地文件
+  都照常立即加载（属性值大小写不敏感）：主框架的 load 在它们加载完之后才派发，各自的 load 监听器给顶部色块上色；
+  参考端取样不滚动，截图里看不到它们，但计数与内容可经脚本读到并写在顶部。
+  监听器在 iframe 插入之前、于文档的捕获阶段登记：iframe 的 load 不冒泡但经过捕获阶段。若在 iframe 之后的脚本里
+  再给元素登记，srcdoc 可能在该脚本等样式表（阻塞脚本的样式表）期间就已加载完，监听器错过它的 load，
+  计数随样式表与子框架谁先完成而变（CfT 158 实测各次提取得 1 或 2）。
+-->
+<title>MDX entry with deferred frames</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 340px; font-size: 14px; }
+p { margin: 0 0 4px; }
+.marks span { display: inline-block; width: 28px; height: 8px; margin-right: 4px; background: #d0d7de; vertical-align: top; }
+.marks span.on { background: #1d4e89; }
+.spacer { height: 3000px; background: #f3e9d2; }
+iframe { display: block; width: 200px; height: 40px; }
+</style>
+</head>
+<body>
+<p id="sum">pending</p>
+<div class="marks"><span id="m0"></span><span id="m1"></span></div>
+<div class="spacer"></div>
+<script>
+var loaded = [];
+var ids = ['doc', 'file'];
+document.addEventListener('load', function (e) {
+  var i = ids.indexOf(e.target.id);
+  if (e.target.localName !== 'iframe' || i < 0) return;
+  loaded.push(e.target.id);
+  document.getElementById('m' + i).className = 'on';
+}, true);
+window.addEventListener('load', function () {
+  var doc = document.getElementById('doc').contentDocument;
+  document.getElementById('sum').textContent =
+    loaded.length + ' ' + (doc ? doc.getElementById('w').textContent : 'none');
+});
+</script>
+<iframe id="doc" title="doc" loading="lazy" srcdoc="<p id='w'>far note</p>"></iframe>
+<iframe id="file" title="file" loading="LAZY" src="iframe-content-child.html"></iframe>
+</body>
+</html>

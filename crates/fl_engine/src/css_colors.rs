@@ -1,6 +1,30 @@
 //! CSS Color 常用颜色与 sRGB 表示。解析失败时整条声明失效，不把无效分量静默丢弃。
+//! 命名颜色与十六进制在这里查表，`rgb()` 等颜色函数与其余 CSS Color 4 / 5 语法统一交给
+//! [`super::color_parse`]（Blink `ColorFunctionParser` 的移植，只此一份）。
 
+/// 解析一个可直接求值的 `<color>`，量化为直通 RGBA8。含 `currentColor` 的颜色函数要到使用值
+/// 阶段才能求值，这里返回 `None`；需要它们的属性改用 `CascadedColor::parse`。
 pub(super) fn parse_color(raw: &str) -> Option<[u8; 4]> {
+    parse_basic(raw).or_else(|| match super::color_parse::parse(raw)? {
+        super::color_parse::Parsed::Color(c) => Some(c.to_rgba8()),
+        _ => None,
+    })
+}
+
+/// 值是否为语法有效的 `<color>`（含 `currentColor` 与依赖它的函数），供 `@supports` 使用。
+pub(super) fn is_color(raw: &str) -> bool {
+    parse_basic(raw).is_some() || super::color_parse::parse(raw).is_some()
+}
+
+/// 命名颜色、`transparent` 与十六进制颜色；不接受函数。
+pub(super) fn named_color(name: &str) -> Option<[u8; 4]> {
+    if name.contains('(') {
+        return None;
+    }
+    parse_basic(name)
+}
+
+fn parse_basic(raw: &str) -> Option<[u8; 4]> {
     let lower = raw.trim().to_ascii_lowercase();
     let rgb: u32 = match lower.as_str() {
         "transparent" => return Some([0, 0, 0, 0]),
@@ -162,53 +186,11 @@ pub(super) fn parse_color(raw: &str) -> Option<[u8; 4]> {
                 }
                 return Some(rgba);
             }
-            let inner = lower
-                .strip_prefix("rgb(")
-                .or_else(|| lower.strip_prefix("rgba("))?
-                .strip_suffix(')')?;
-            return rgb_function(inner);
+            return None;
         }
     };
     let [_, r, g, b] = rgb.to_be_bytes();
     Some([r, g, b, 255])
-}
-
-fn component(token: &str, max: f64) -> Option<u8> {
-    let (raw, scale) = token.strip_suffix('%').map_or((token, max), |v| (v, 100.));
-    let value = raw.parse::<f64>().ok().filter(|x| x.is_finite())?;
-    Some(((value / scale).clamp(0., 1.) * 255.).round() as u8)
-}
-
-fn rgb_function(inner: &str) -> Option<[u8; 4]> {
-    let mut rgb = [0, 0, 0, 255];
-    let legacy = inner.contains(',');
-    let (channels, alpha) = if legacy {
-        let mut fields: Vec<_> = inner.split(',').map(str::trim).collect();
-        let alpha = if fields.len() == 4 {
-            fields.pop()
-        } else {
-            None
-        };
-        (fields, alpha)
-    } else {
-        let (body, alpha) = inner
-            .split_once('/')
-            .map_or((inner, None), |(v, a)| (v, Some(a.trim())));
-        (body.split_ascii_whitespace().collect(), alpha)
-    };
-    if channels.len() != 3 {
-        return None;
-    }
-    for (i, token) in channels.iter().enumerate() {
-        if legacy && token.ends_with('%') != channels[0].ends_with('%') {
-            return None;
-        }
-        rgb[i] = component(token, 255.)?;
-    }
-    if let Some(a) = alpha {
-        rgb[3] = component(a, 1.)?;
-    }
-    Some(rgb)
 }
 
 #[cfg(test)]

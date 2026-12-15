@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>嵌套计数器：counter-reset / increment / set 的顺序与作用域，counters() 由外到内</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+.toc, .toc ol { list-style: none; margin: 0; padding-left: 1.5em; counter-reset: item; }
+.toc li { counter-increment: item; }
+.toc li::before { content: counters(item, ".") " "; }
+.roman li::before { content: counters(item, " - ", upper-roman) ") "; }
+.scope { counter-reset: s 10; }
+.scope span { counter-increment: s; }
+.scope span::after { content: "[" counter(s) "]"; }
+.scope .reset { counter-reset: s; }
+.order { counter-reset: o 1; counter-increment: o 5; counter-set: o 100; }
+.order::before { content: "order " counter(o) " / "; }
+.both::before { counter-increment: o 2; content: counter(o); }
+.implicit p { margin: 0; counter-increment: fresh 3; }
+.implicit p::before { content: counter(fresh) ":" counters(fresh, "|") " "; }
+.none::before { content: counter(missing) "|" counter(item, none) "|" counters(missing, "."); }
+.hidden { display: none; counter-increment: s 1000; }
+.neg { counter-reset: n -2147483647; }
+.neg i { counter-increment: n -5; }
+.neg i::before { content: counter(n) " "; }
+.huge { counter-reset: big 2147483646; }
+.huge b { counter-increment: big 5; }
+.huge b::before { content: counter(big) " "; }
+</style>
+</head>
+<body>
+<ol class="toc">
+  <li>Intro
+    <ol><li>Scope</li><li>Terms
+      <ol><li>Alpha</li><li>Beta</li></ol></li></ol></li>
+  <li>Body</li>
+</ol>
+<ol class="toc roman"><li>One<ol><li>One-one<ol><li>deep</li></ol></li></ol></li><li>Two</li></ol>
+<p class="scope"><span>a</span><span class="reset">b</span><span>c</span><em><span class="reset">d</span><span>e</span></em><span>f</span><span class="hidden">x</span><span>g</span></p>
+<p class="order"><span class="both"></span></p>
+<div class="implicit"><p>x</p><p>y</p></div>
+<p class="none">none</p>
+<p class="neg"><i>a</i><i>b</i></p>
+<p class="huge"><b>a</b><b>b</b></p>
+</body>
+</html>

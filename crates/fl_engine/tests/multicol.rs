@@ -18,6 +18,10 @@ fn layout(container: &str, children: &str) -> BoxNode {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let root = render_html(&html, Path::new("."), &opts)
         .unwrap()
@@ -97,6 +101,10 @@ fn tall_avoid_paragraph_splits_at_real_lines_with_paint_and_following_box() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let html = r#"<!doctype html><style>
@@ -133,7 +141,410 @@ fn tall_avoid_paragraph_splits_at_real_lines_with_paint_and_following_box() {
         }
     }
     assert_eq!(backgrounds, vec![40., 40.]);
+    // fl-tree/2（Issue #43）：跨两栏的段落按栏序导出两段，与按段绘制的背景一致。
+    let parts: Vec<(f64, f64)> = p.fragments.iter().map(|r| (r.x, r.width)).collect();
+    assert_eq!(parts, [(0., 40.), (50., 40.)]);
+    let bottom = p
+        .fragments
+        .iter()
+        .map(|r| r.y + r.height)
+        .fold(f64::MIN, f64::max);
+    assert_eq!(bottom, p.rect.y + p.rect.height);
+    assert!(section.fragments.is_empty());
     assert_eq!(glyphs.len(), 16);
     assert_eq!(glyphs[8].x, 50.);
     assert_eq!(glyphs[8].y, glyphs[0].y);
+}
+
+/// 取前两个子盒的 (x, y)。容器宽 320px、高 140px，两栏、栏距 20px，故第二栏起点 x = 170。
+fn positions(container: &str, children: &str) -> Vec<(f64, f64)> {
+    layout(container, children)
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect()
+}
+
+#[test]
+fn forced_column_breaks_use_every_spelling_and_ignore_page_values() {
+    let two = "columns:2;column-gap:20px";
+    for (first, second, expected) in [
+        ("", "break-before:column", (170., 0.)),
+        ("break-after:column", "", (170., 0.)),
+        ("-webkit-column-break-after:always", "", (170., 0.)),
+        ("", "-webkit-column-break-before:always", (170., 0.)),
+        // 分栏上下文里页级取值不构成强制断点（Blink IsForcedBreakValue）。
+        ("", "break-before:page", (0., 20.)),
+        ("page-break-after:always", "", (0., 20.)),
+        ("", "break-before:left", (0., 20.)),
+        // 更高优先级的避免值不会抹掉另一侧的强制断点。
+        ("break-after:avoid", "break-before:column", (170., 0.)),
+    ] {
+        let html = format!(
+            "<div style='height:20px;{first}'></div><div style='height:20px;{second}'></div>"
+        );
+        assert_eq!(positions(two, &html)[1], expected, "{first} | {second}");
+    }
+}
+
+#[test]
+fn forced_break_propagates_from_first_and_last_children() {
+    let two = "columns:2;column-gap:20px";
+    let section = layout(
+        two,
+        "<div style='height:20px'></div><div><div style='height:10px;break-before:column'></div></div>",
+    );
+    assert_eq!(
+        (section.children[1].rect.x, section.children[1].rect.y),
+        (170., 0.)
+    );
+    assert_eq!(section.children[1].children[0].rect.x, 170.);
+    let section = layout(
+        two,
+        "<div><div style='height:10px;break-after:column'></div></div><div style='height:20px'></div>",
+    );
+    assert_eq!(
+        (section.children[1].rect.x, section.children[1].rect.y),
+        (170., 0.)
+    );
+    // 传播到多栏容器本身的 break-before 不在碎片化根上生效。
+    assert_eq!(
+        positions(two, "<div style='height:10px;break-before:column'></div>")[0],
+        (0., 0.)
+    );
+}
+
+#[test]
+fn forced_break_inside_a_fitting_container_still_fragments_it() {
+    let section = layout(
+        "columns:2;column-gap:20px",
+        "<div><div style='height:10px'></div><div style='height:10px;break-before:column'></div></div>",
+    );
+    let outer = &section.children[0];
+    assert_eq!(
+        (outer.children[1].rect.x, outer.children[1].rect.y),
+        (170., 0.)
+    );
+    // 外层盒跨两栏，并集从第一栏顶到第二栏片段底。
+    assert_eq!((outer.rect.x, outer.rect.width), (0., 320.));
+}
+
+#[test]
+fn margin_after_a_forced_break_is_kept() {
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:20px'></div><div style='height:20px;margin-top:15px;break-before:column'></div>",
+    );
+    assert_eq!(p[1], (170., 15.));
+}
+
+#[test]
+fn avoid_after_heading_moves_it_with_the_following_box() {
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div style='height:20px;break-after:avoid'></div><div style='height:30px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[1], (170., 0.));
+    assert_eq!(p[2], (170., 20.));
+    // 两个连续的 avoid 一起回退到最近的可断点。
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:90px'></div><div style='height:10px;break-after:avoid'></div><div style='height:20px;break-after:avoid'></div><div style='height:30px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[1], (170., 0.));
+    assert_eq!(p[2], (170., 10.));
+    assert_eq!(p[3], (170., 30.));
+    // 回退到栏顶也找不到可断点时放宽 avoid，原地断开。
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:120px;break-after:avoid'></div><div style='height:30px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[0], (0., 0.));
+    assert_eq!(p[1], (170., 0.));
+    // avoid-page 在分栏上下文里不要求避免断开。
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div style='height:20px;break-after:avoid-page'></div><div style='height:30px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[1], (0., 100.));
+    assert_eq!(p[2], (170., 0.));
+}
+
+/// Ahem 10px、行高 10px、栏宽 40px（4 个字符一行）的段落排版，返回多栏容器。
+fn ahem_columns(section: &str, body: &str) -> BoxNode {
+    let opts = RenderOptions {
+        case_id: "unit/columns-ahem.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
+    };
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let html = format!(
+        r#"<!doctype html><style>
+      @font-face{{font-family:Test;src:url(assets/ahem.woff)}}
+      body{{margin:0}}
+      section{{columns:2;column-gap:10px;width:90px;{section}}}
+      p{{font-family:Test;font-size:10px;line-height:10px;word-break:break-all;margin:0}}
+    </style><section>{body}</section>"#
+    );
+    let out = render_html(&html, &base, &opts).unwrap();
+    out.layout_dump.root.children[1].children[0].clone()
+}
+
+#[test]
+fn auto_height_columns_balance_blocks_and_take_the_balanced_height() {
+    let balanced = "columns:2;column-gap:20px;height:auto;column-fill:balance";
+    let section = layout(balanced, &"<div style='height:30px'></div>".repeat(4));
+    assert_eq!(section.rect.height, 60.);
+    let p: Vec<_> = section
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect();
+    assert_eq!(p, vec![(0., 0.), (0., 30.), (170., 0.), (170., 30.)]);
+    // column-fill: auto（初始值）在块向尺寸不确定、外层也不分片时不平衡：内容依次排进第一栏，
+    // 多栏容器取内容高度（Blink ColumnLayoutAlgorithm：balance_columns 只在 column-fill:
+    // balance 或外层分片且分片容器块向尺寸未知时为真；CfT 158 实测同构用例一栏、高 90）。
+    let section = layout(
+        "columns:2;column-gap:20px;height:auto",
+        &"<div style='height:30px'></div>".repeat(4),
+    );
+    assert_eq!(section.rect.height, 120.);
+    let p: Vec<_> = section
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect();
+    assert_eq!(p, vec![(0., 0.), (0., 30.), (0., 60.), (0., 90.)]);
+}
+
+#[test]
+fn balancing_stretches_by_the_minimum_space_shortage() {
+    // 初始栏高取最高的不可分盒 50px；第三个盒落到第三栏，按最小缺口 10px 加高到 60px。
+    let section = layout(
+        "columns:2;column-gap:20px;height:auto;column-fill:balance",
+        "<div style='height:10px'></div><svg style='display:block' width='10' height='50'></svg><div style='height:10px'></div>",
+    );
+    assert_eq!(section.rect.height, 60.);
+    assert_eq!(
+        (section.children[1].rect.x, section.children[1].rect.y),
+        (0., 10.)
+    );
+    assert_eq!(
+        (section.children[2].rect.x, section.children[2].rect.y),
+        (170., 0.)
+    );
+}
+
+#[test]
+fn forced_breaks_split_content_runs_before_balancing() {
+    let section = layout(
+        "columns:2;column-gap:20px;height:auto;column-fill:balance",
+        "<div style='height:40px'></div><div style='height:20px;break-before:column'></div><div style='height:20px'></div><div style='height:20px'></div>",
+    );
+    // 两个内容段 40px 与 60px，没有剩余的隐式断点，栏高取较高的段。
+    assert_eq!(section.rect.height, 60.);
+    let p: Vec<_> = section
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect();
+    assert_eq!(p, vec![(0., 0.), (170., 0.), (170., 20.), (170., 40.)]);
+}
+
+#[test]
+fn explicit_height_balances_without_changing_the_container() {
+    // column-fill: balance 且 height 确定：栏高取平衡值，容器高度不变。
+    let section = layout(
+        "columns:2;column-gap:20px;column-fill:balance",
+        &"<div style='height:30px'></div>".repeat(4),
+    );
+    assert_eq!(section.rect.height, 140.);
+    assert_eq!(
+        (section.children[2].rect.x, section.children[2].rect.y),
+        (170., 0.)
+    );
+}
+
+#[test]
+fn balanced_lines_respect_widows_through_an_early_break() {
+    // 9 行：初始栏高 45px 放不下，加高到 50px；第一栏 5 行会让第二栏只剩 4 行（widows:5），
+    // 回退到第 4 行之前断开。
+    let section = ahem_columns("", &format!("<p style='widows:5'>{}</p>", "X".repeat(36)));
+    assert_eq!(section.rect.height, 50.);
+    let clusters = &section.children[0].texts[0].clusters;
+    assert_eq!(clusters[12].rects[0].x, 0.);
+    assert_eq!(clusters[16].rects[0].x, 50.);
+    assert_eq!(clusters[16].rects[0].y, clusters[0].rects[0].y);
+}
+
+#[test]
+fn avoid_after_a_split_paragraph_moves_its_last_lines() {
+    // 第二栏：p1 的末两行、标题（前后都 avoid）、p2 首行放不下第二行。最佳断点在 p1 的
+    // 末两行之间（orphans / widows 为 1），p1 末行与标题、p2 一起移到第三栏。
+    let section = ahem_columns(
+        "column-fill:auto;height:40px",
+        &format!(
+            "<p style='orphans:1;widows:1'>{}</p><div style='height:10px;break-before:avoid;break-after:avoid'></div><p>{}</p>",
+            "X".repeat(24),
+            "X".repeat(8)
+        ),
+    );
+    let p1 = &section.children[0];
+    let clusters = &p1.texts[0].clusters;
+    assert_eq!(
+        (clusters[16].rects[0].x, clusters[16].rects[0].y),
+        (50., 0.)
+    );
+    assert_eq!(
+        (clusters[20].rects[0].x, clusters[20].rects[0].y),
+        (100., 0.)
+    );
+    let heading = &section.children[1];
+    assert_eq!((heading.rect.x, heading.rect.y), (100., 10.));
+    let p2 = &section.children[2];
+    assert_eq!((p2.rect.x, p2.rect.y), (100., 20.));
+}
+
+#[test]
+fn cloned_decorations_take_space_in_every_column() {
+    let body = format!(
+        "<div style='box-decoration-break:clone;border-top:5px solid;padding-bottom:10px'><p>{}</p></div>",
+        "X".repeat(24)
+    );
+    // clone：每栏顶部重复 5px 边框、底部保留 10px 内边距，每栏只放两行。
+    let section = ahem_columns("column-fill:auto;height:40px", &body);
+    let clusters = &section.children[0].children[0].texts[0].clusters;
+    assert_eq!((clusters[8].rects[0].x, clusters[8].rects[0].y), (50., 5.));
+    assert_eq!(
+        (clusters[16].rects[0].x, clusters[16].rects[0].y),
+        (100., 5.)
+    );
+    // slice：只有首段有上边框，中间断开处不留内边距，第一栏放三行。
+    let section = ahem_columns(
+        "column-fill:auto;height:40px",
+        &body.replace("clone", "slice"),
+    );
+    let clusters = &section.children[0].children[0].texts[0].clusters;
+    assert_eq!((clusters[8].rects[0].x, clusters[8].rects[0].y), (0., 25.));
+    assert_eq!(
+        (clusters[12].rects[0].x, clusters[12].rects[0].y),
+        (50., 0.)
+    );
+}
+
+#[test]
+fn vertical_columns_break_along_the_block_axis() {
+    // vertical-rl：块轴向左，各栏沿行内方向（向下）排开。栏高（块向尺寸）30px，栏宽 40px。
+    let section = layout(
+        "writing-mode:vertical-rl;width:30px;height:90px;columns:2;column-gap:10px",
+        &"<div style='width:10px'></div>".repeat(4),
+    );
+    let p: Vec<_> = section
+        .children
+        .iter()
+        .map(|c| (c.rect.x, c.rect.y))
+        .collect();
+    assert_eq!(p, vec![(20., 0.), (10., 0.), (0., 0.), (20., 50.)]);
+    // vertical-lr 的块轴向右。
+    let section = layout(
+        "writing-mode:vertical-lr;width:30px;height:90px;columns:2;column-gap:10px",
+        &"<div style='width:10px'></div>".repeat(4),
+    );
+    assert_eq!(
+        (section.children[3].rect.x, section.children[3].rect.y),
+        (0., 50.)
+    );
+}
+
+#[test]
+fn empty_blocks_with_height_split_across_columns() {
+    // 只有高度的空块按块向尺寸拆开（Blink consumed block size），不整块挪到下一栏。
+    let section = layout(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div style='height:100px'></div><div style='height:10px'></div>",
+    );
+    let second = &section.children[1];
+    // 第 0 栏 y 100..140，第 1 栏 y 0..60：并集覆盖两栏。
+    assert_eq!(
+        (
+            second.rect.x,
+            second.rect.y,
+            second.rect.width,
+            second.rect.height
+        ),
+        (0., 0., 320., 140.)
+    );
+    assert_eq!(
+        (section.children[2].rect.x, section.children[2].rect.y),
+        (170., 60.)
+    );
+    // break-inside: avoid 的空块放不下时仍整体移到下一栏。
+    let p = positions(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div style='height:60px;break-inside:avoid'></div>",
+    );
+    assert_eq!(p[1], (170., 0.));
+}
+
+#[test]
+fn floats_do_not_stop_their_container_from_fragmenting() {
+    // 含浮动的块容器照常按块级子盒断开；浮动按块起点所在的栏放置。
+    let section = layout(
+        "columns:2;column-gap:20px",
+        "<div style='height:100px'></div><div><div style='float:left;width:10px;height:10px'></div><div style='height:100px'></div></div><div style='height:10px'></div>",
+    );
+    let outer = &section.children[1];
+    assert_eq!(
+        (outer.children[0].rect.x, outer.children[0].rect.y),
+        (0., 100.)
+    );
+    assert_eq!((outer.rect.x, outer.rect.width), (0., 320.));
+    assert_eq!(
+        (section.children[2].rect.x, section.children[2].rect.y),
+        (170., 60.)
+    );
+}
+
+#[test]
+fn vertical_inline_boxes_follow_their_own_lines_across_columns() {
+    // 竖排多栏：块向尺寸 40px 每栏四行（Ahem 10px），行内方向 4 字一行。span 占第 4、5 行，
+    // 分属两栏；各行片段跟随自己那一行，并集覆盖两栏。
+    let opts = RenderOptions {
+        case_id: "unit/columns-vertical-inline.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
+    };
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let html = r#"<!doctype html><style>
+      @font-face{font-family:Test;src:url(assets/ahem.woff)}
+      body{margin:0}
+      section{writing-mode:vertical-rl;columns:2;column-gap:10px;column-fill:auto;width:40px;height:90px}
+      p{font-family:Test;font-size:10px;line-height:10px;word-break:break-all;margin:0}
+      span{background:#123}
+    </style><section><p>XXXXXXXXXXXX<span>XXXXXXXX</span>XXXX</p></section>"#;
+    let out = render_html(html, &base, &opts).unwrap();
+    let section = &out.layout_dump.root.children[1].children[0];
+    let span = &section.children[0].children[0];
+    assert_eq!(
+        (span.rect.x, span.rect.y, span.rect.width, span.rect.height),
+        (0., 0., 40., 90.)
+    );
 }

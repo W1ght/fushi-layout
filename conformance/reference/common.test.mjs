@@ -67,10 +67,10 @@ test('outputBase：越界路径拒绝', () => {
   assert.throws(() => outputBase(out, 'a.html', '../../v'), /越界/);
 });
 
-test('buildDump：fl-tree/1 结构', () => {
+test('buildDump：fl-tree/2 结构', () => {
   const d = buildDump({ engine: 'e', caseId: 'c.html', variant: 'v', vw: 1, vh: 2, dpr: 3 }, { path: '' });
   assert.deepEqual(d, {
-    schema: 'fl-tree/1',
+    schema: 'fl-tree/2',
     meta: { engine: 'e', case_id: 'c.html', variant: 'v', viewport: { width: 1, height: 2 }, device_pixel_ratio: 3 },
     root: { path: '' },
   });

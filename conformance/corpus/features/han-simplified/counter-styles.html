@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-simplified/horizontal,han-simplified/counter-styles">
+<title>简体中文计数器样式：小写与大写数字、负数、范围外回退、引号</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+ol { margin: 0 0 6px; padding-left: 6em; }
+.informal { list-style-type: simp-chinese-informal; }
+.formal { list-style-type: simp-chinese-formal; }
+.stem { list-style-type: cjk-heavenly-stem; }
+.amount span::after { content: "（" counter(n, simp-chinese-formal) "元）"; }
+</style>
+</head>
+<body>
+<ol class="informal" start="-1"><li>负一</li><li>零</li><li>一</li></ol>
+<ol class="informal" start="10"><li>十</li><li>十一</li></ol>
+<ol class="informal" start="100"><li>一百</li><li>一百零一</li></ol>
+<ol class="informal" start="9999"><li>九千九百九十九</li><li>超出范围改用 cjk-decimal</li></ol>
+<ol class="formal" start="2026"><li>贰仟零贰拾陆</li></ol>
+<ol class="stem" start="9"><li>壬</li><li>癸</li><li>超出改用 cjk-decimal</li></ol>
+<p class="amount"><span style="counter-reset: n 1080">合计</span></p>
+<p>词条<q>释义<q>例句</q></q>。</p>
+</body>
+</html>

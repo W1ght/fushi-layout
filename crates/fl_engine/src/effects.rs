@@ -20,7 +20,9 @@ impl Overflow {
         self != Self::Visible
     }
 
-    fn scrollable(self) -> bool {
+    /// `ComputedStyle::IsOverflowValueScrollable*`：hidden / scroll / auto 可滚动（hidden 也能被
+    /// 脚本滚动），visible / clip 不能。全仓判定滚动容器都经这里。
+    pub(crate) fn scrollable(self) -> bool {
         matches!(self, Self::Hidden | Self::Scroll | Self::Auto)
     }
 
@@ -47,15 +49,39 @@ impl Overflow {
 type Radius = [LengthPercentage; 2];
 pub(super) const SQUARE: [Radius; 4] = [const { [LengthPercentage::ZERO; 2] }; 4];
 
+/// 两轴 overflow 的计算值，以及是否有一轴建立滚动容器（第三项）。
+///
+/// - 表格：CSS 2.2 §11.1.1（<https://www.w3.org/TR/CSS22/visufx.html#overflow>）与
+///   css-overflow-3 §3（<https://drafts.csswg.org/css-overflow-3/#overflow-control>）规定 overflow
+///   只适用于块容器（及 flex / grid 容器），表格盒不在其列。实测 Chrome for Testing 158 对表格
+///   只认「两轴都 hidden」这一种裁剪；两轴都是 visible / clip 时保持指定值，其余组合两轴都按
+///   visible（25 种指定值组合的 `getComputedStyle` 逐一核对）。
+/// - 随后（表格同样适用）按 css-overflow-3 §3 的计算值规则：一轴为 hidden / scroll / auto 时，
+///   另一轴的 visible 计算为 auto、clip 计算为 hidden。
+fn computed_overflow(is_table: bool, x: Overflow, y: Overflow) -> (Overflow, Overflow, bool) {
+    let visible_or_clip = |o: Overflow| matches!(o, Overflow::Visible | Overflow::Clip);
+    let (x, y) = if !is_table || (visible_or_clip(x) && visible_or_clip(y)) {
+        (x, y)
+    } else if x == Overflow::Hidden && y == Overflow::Hidden {
+        (Overflow::Hidden, Overflow::Hidden)
+    } else {
+        (Overflow::Visible, Overflow::Visible)
+    };
+    if x.scrollable() || y.scrollable() {
+        (x.computed_with_scroll(), y.computed_with_scroll(), true)
+    } else {
+        (x, y, false)
+    }
+}
+
 impl ComputedStyle {
     pub(super) fn compute_overflow(&mut self) {
-        // 两轴的指定值有一轴可滚动时，另一轴的 visible 计算为 auto，clip 计算为 hidden。
+        let is_table = self.table.role == super::TableRole::Table;
+        let (x, y, scroll_or_clip) = computed_overflow(is_table, self.overflow_x, self.overflow_y);
+        self.overflow_x = x;
+        self.overflow_y = y;
         // 布局侧的这个旧字段只用于 flex 自动最小尺寸，纯 clip 仍需保留内容下限。
-        self.overflow_scroll_or_clip = self.overflow_x.scrollable() || self.overflow_y.scrollable();
-        if self.overflow_scroll_or_clip {
-            self.overflow_x = self.overflow_x.computed_with_scroll();
-            self.overflow_y = self.overflow_y.computed_with_scroll();
-        }
+        self.overflow_scroll_or_clip = scroll_or_clip;
     }
 
     /// 返回边框外沿的四角半径，按左上、右上、右下、左下排列，单位 CSS px。
@@ -136,7 +162,7 @@ fn corners(input: &str, ctx: LengthContext) -> Option<[LengthPercentage; 4]> {
     Some(order.map(|i| values[i].clone()))
 }
 
-fn parse_radii(input: &str, ctx: LengthContext) -> Option<[Radius; 4]> {
+pub(super) fn parse_radii(input: &str, ctx: LengthContext) -> Option<[Radius; 4]> {
     let axes = split_top_level(input, b'/');
     let x = corners(axes.first()?, ctx)?;
     let y = match axes.as_slice() {
@@ -267,4 +293,80 @@ pub(super) fn apply(
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [Overflow; 5] = [
+        Overflow::Visible,
+        Overflow::Clip,
+        Overflow::Hidden,
+        Overflow::Scroll,
+        Overflow::Auto,
+    ];
+
+    /// 改写前的逐步赋值实现，只作对照：先把表格的非 hidden 轴压成 visible，再让两轴互相拉齐，
+    /// 最后按可滚动轴换算。
+    fn stepwise(is_table: bool, mut x: Overflow, mut y: Overflow) -> (Overflow, Overflow, bool) {
+        let clip_or_visible = |o: Overflow| matches!(o, Overflow::Clip | Overflow::Visible);
+        if is_table && !(clip_or_visible(x) && clip_or_visible(y)) {
+            if x != Overflow::Hidden {
+                x = Overflow::Visible;
+            }
+            if y != Overflow::Hidden {
+                y = Overflow::Visible;
+            }
+            if x == Overflow::Visible {
+                y = Overflow::Visible;
+            } else if y == Overflow::Visible {
+                x = Overflow::Visible;
+            }
+        }
+        let scroll = x.scrollable() || y.scrollable();
+        if scroll {
+            x = x.computed_with_scroll();
+            y = y.computed_with_scroll();
+        }
+        (x, y, scroll)
+    }
+
+    /// 穷举两轴 5 × 5 种指定值与是否表格，新写法与逐步赋值的结果逐一相同。
+    #[test]
+    fn computed_overflow_matches_stepwise_for_all_inputs() {
+        for is_table in [false, true] {
+            for x in ALL {
+                for y in ALL {
+                    assert_eq!(
+                        computed_overflow(is_table, x, y),
+                        stepwise(is_table, x, y),
+                        "table={is_table} x={x:?} y={y:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 表格只保留两轴都 hidden 的裁剪（Chrome for Testing 158 实测）。
+    #[test]
+    fn table_keeps_only_double_hidden() {
+        use Overflow::*;
+        assert_eq!(
+            computed_overflow(true, Hidden, Hidden),
+            (Hidden, Hidden, true)
+        );
+        assert_eq!(
+            computed_overflow(true, Hidden, Auto),
+            (Visible, Visible, false)
+        );
+        assert_eq!(
+            computed_overflow(true, Clip, Visible),
+            (Clip, Visible, false)
+        );
+        assert_eq!(
+            computed_overflow(false, Clip, Scroll),
+            (Hidden, Scroll, true)
+        );
+    }
 }

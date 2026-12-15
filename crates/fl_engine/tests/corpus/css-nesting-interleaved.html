@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>CSS 嵌套：&amp; 与相对选择器、交错声明成为独立规则（CSSNestedDeclarations）、嵌套条件规则里的裸声明</title>
+<style>
+body { margin: 0; }
+div { height: 8px; margin-bottom: 2px; background: #888; }
+/* 不含 & 的嵌套选择器按后代处理；开头的组合器相对父规则；&.b 为复合。 */
+.a {
+  width: 10px;
+  & .x { width: 20px; }
+  > .y { width: 30px; }
+  &.b { width: 40px; }
+}
+/* & 放在后面：.z .c。 */
+.c {
+  width: 50px;
+  .z & { width: 60px; }
+}
+/* 交错声明：嵌套规则之后的 width: 80px 成为更晚的规则，胜过同特异性的 & { 70px }。
+   若把声明全部提到父规则，结果会是 70px。 */
+.d {
+  & { width: 70px; }
+  width: 80px;
+}
+/* 嵌套 @media / @supports 里直接写的声明按父选择器生效。 */
+.e {
+  width: 90px;
+  @media (min-width: 1px) { width: 100px; }
+}
+.f {
+  width: 1px;
+  @supports (display: grid) { width: 110px; background: #070; }
+}
+/* 嵌套 @layer 里的声明落在层中：虽然出现得更晚，仍低于未分层的父规则本身。 */
+.g {
+  width: 120px;
+  @layer nested { width: 5px; }
+}
+/* 自定义属性值里的花括号不会被当成嵌套规则。 */
+.h { --blk: { a: b }; width: 130px; }
+</style>
+</head>
+<body>
+<div class="a"><div class="x"></div><div class="y"></div></div>
+<div class="a b"></div>
+<div class="c"></div>
+<div class="z"><div class="c"></div></div>
+<div class="d"></div>
+<div class="e"></div>
+<div class="f"></div>
+<div class="g"></div>
+<div class="h"></div>
+</body>
+</html>

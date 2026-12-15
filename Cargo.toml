@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crates/fl_script"]
+members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crates/fl_script", "crates/fl_blur", "crates/fl_aaa", "crates/fl_selectors"]
 # 内置的第三方 crate 只经下方 [patch] 使用，不作为工作区成员（不跑本仓的 fmt / clippy / lints）。
 exclude = [
     "third_party/kurbo",
@@ -58,3 +58,11 @@ svgtypes = { path = "third_party/svgtypes" }
 tiny-skia = { path = "third_party/tiny-skia" }
 tiny-skia-path = { path = "third_party/tiny-skia-path" }
 usvg = { path = "third_party/usvg" }
+
+# QuickJS 解释器（rquickjs-sys 用 cc 编译的 C 代码）在开发 / 测试构建里也按优化级别编译。
+# 每个脚本会话都要从源码编译约 270 KB 的 DOM / Web API 垫片（dom_shim.js + web_shim.js；
+# 预编译字节码只能经 rquickjs 的 unsafe `Module::load` 载入，本仓库禁 unsafe），-O0 的解释器
+# 编译这份源码要 40 ms 以上，使调试构建的会话初始化逼近测试里的墙钟预算。只影响 C 代码的
+# 优化级别：浮点确定性由 build.rs 固定的 /fp:precise、-ffp-contract=off 等选项保证，与发布构建一致。
+[profile.dev.package.rquickjs-sys]
+opt-level = 3

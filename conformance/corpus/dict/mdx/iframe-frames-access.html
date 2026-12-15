@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/iframe-content,dict-mdx/scripts">
+<!--
+  原创用例：同源框架之间的对象访问。主框架在 load 后经 frames / contentWindow / contentDocument 读写
+  子文档（srcdoc 与同源本地文件），子框架经 parent / top / frameElement 调主框架的函数、改主框架的 DOM；
+  不带 allow-same-origin 的沙箱子框架（不透明源）读 parent.document 得到 SecurityError，只能看到
+  跨源可见的属性（frames.length、parent === top）。各处把读到的结果写成文字，或给色块上色。
+-->
+<title>MDX entry with linked frames</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); width: 360px; font-size: 14px; }
+p { margin: 0 0 4px; }
+iframe { display: block; width: 240px; height: 40px; margin: 0 0 4px; }
+.marks span { display: inline-block; width: 28px; height: 8px; margin-right: 4px; background: #d0d7de; vertical-align: top; }
+.marks span.on { background: #7a4b1e; }
+</style>
+<script>
+var calls = [];
+function note(from, what) {
+  calls.push(from + ':' + what);
+  document.getElementById('log').textContent = calls.join(' | ');
+}
+</script>
+</head>
+<body>
+<p id="log">no calls</p>
+<p id="sum"></p>
+<div class="marks"><span id="m0"></span><span id="m1"></span><span id="m2"></span></div>
+<iframe id="ink" title="ink" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px}p{margin:0}</style><p id='w'>quill</p><script>var word = 'quill';parent.note('ink', (window.top === parent) + '/' + frameElement.id);parent.document.getElementById('m0').className = 'on';</script>"></iframe>
+<iframe id="sheet" title="sheet" src="iframe-content-child.html"></iframe>
+<iframe id="vault" title="vault" sandbox="allow-scripts" srcdoc="<link rel='stylesheet' href='../../../fonts/fonts.css'><style>body{font-family:var(--fl-font-latin);font-size:14px;margin:4px}p{margin:0}</style><p id='w'></p><script>var out = [];try { out.push(parent.document.title); } catch (e) { out.push(e.name); }try { out.push(parent.calls.length); } catch (e) { out.push(e.name); }out.push(parent === top, window.frameElement === null);document.getElementById('w').textContent = out.join(' ');</script>"></iframe>
+<script>
+window.addEventListener('load', function () {
+  var ink = document.getElementById('ink');
+  var sheet = document.getElementById('sheet');
+  var parts = [];
+  parts.push(frames.length);
+  parts.push(frames[0] === ink.contentWindow);
+  parts.push(frames[0].word);
+  parts.push(ink.contentWindow.parent === window);
+  ink.contentDocument.getElementById('w').textContent = 'quill, set by the entry';
+  var head = sheet.contentDocument.body.firstElementChild;
+  parts.push(head ? head.tagName.toLowerCase() : 'none');
+  sheet.contentDocument.body.style.background = '#e8dcc8';
+  var vault = document.getElementById('vault');
+  parts.push(vault.contentDocument === null);
+  try { vault.contentWindow.document; parts.push('open'); } catch (e) { parts.push(e.name); }
+  parts.push(vault.contentWindow === frames[2]);
+  document.getElementById('sum').textContent = parts.join(' ');
+  document.getElementById('m1').className = 'on';
+  setTimeout(function () {
+    frames[0].document.body.style.background = '#c9d6e4';
+    document.getElementById('m2').className = 'on';
+  }, 20);
+});
+</script>
+</body>
+</html>

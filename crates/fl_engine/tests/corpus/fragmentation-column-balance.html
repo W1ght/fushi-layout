@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>列平衡：强制断点切出内容段、隐式断点分配、最小空间缺口加高、显式高度与 max-height</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 15px; line-height: 20px; }
+section { columns: 3; column-gap: 16px; width: 520px; margin-bottom: 16px; outline: 1px solid #999; }
+p { margin: 0 0 6px; }
+.fixed { height: 180px; column-fill: balance; }
+.capped { max-height: 90px; }
+.auto-fill { column-fill: auto; }
+.tile { display: block; width: 60px; height: 70px; }
+.pair { columns: 2; }
+</style>
+</head>
+<body>
+<!-- 自动高度：栏高取平衡值，容器高度随之确定，后继内容紧接其后。 -->
+<section>
+  <p>The ferry left the harbour before dawn, carrying crates of lemons, two bicycles and a sleepy brass band.</p>
+  <p>By noon the wind had turned, and the captain read the clouds the way other people read timetables.</p>
+  <p>Nobody aboard minded the delay; the band rehearsed a march that grew slower with every verse.</p>
+</section>
+<!-- 强制断点把内容切成两段，剩余的一个隐式断点分给较高的那段。 -->
+<section>
+  <p>Inventory, first shelf: copper kettles, a box of mismatched keys, one umbrella with a carved heron.</p>
+  <p style="break-before: column">Second shelf: maps of rivers that changed course long ago, folded along their old banks.</p>
+  <p>Third shelf: letters waiting for addresses that no longer exist, tied with green ribbon.</p>
+  <p>Fourth shelf: a jar of buttons sorted by the weather on the day they were lost.</p>
+</section>
+<!-- 不可分的图块决定初始栏高下限；放不进三栏时按最小缺口逐次加高。 -->
+<section>
+  <p>Before the tiles.</p>
+  <svg class="tile"><rect width="60" height="70" fill="#7a9"/></svg>
+  <p>Between the tiles, a short caption explains nothing at all.</p>
+  <svg class="tile"><rect width="60" height="70" fill="#a97"/></svg>
+  <p>After the tiles.</p>
+</section>
+<!-- column-fill: balance 且 height 确定：栏高取平衡值，容器保持 180px。 -->
+<section class="fixed">
+  <p>A lighthouse keeper kept a diary of ships that never arrived, listing their cargo in careful detail.</p>
+  <p>Some carried pianos, some carried snow, and one carried a single chair for a very patient guest.</p>
+</section>
+<!-- max-height 限制平衡栏高；放不下的内容进入溢出栏。 -->
+<section class="capped">
+  <p>The orchard had seven gates, and each gate opened onto a different season of the same afternoon.</p>
+  <p>Visitors were advised to bring a coat, sandals and a reliable sense of humour.</p>
+  <p>The gardener insisted the eighth gate existed but was usually out for lunch.</p>
+</section>
+<!-- column-fill: auto 而高度不受限时同样平衡；嵌套多栏整体不可分。 -->
+<section class="auto-fill">
+  <p>Outer text runs ahead of a nested pair of columns.</p>
+  <div class="pair"><p>Inner left and inner right share one short story about a kite that preferred staying indoors.</p></div>
+  <p>Outer text closes the section.</p>
+</section>
+<p>Text after the last multicol container starts right below its balanced height.</p>
+</body>
+</html>

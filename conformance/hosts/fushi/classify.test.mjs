@@ -162,6 +162,23 @@ test('contentDiff 平移到内容根原点再比，宽度不同记阻断层', ()
   assert.deepEqual(wide.blockers, ['0']);
 });
 
+test('contentDiff 按段比对（fl-tree/2）：段数不同单独成类，段数相同逐段比', () => {
+  const tree = (/** @type {any} */ fragments) => ({
+    path: '', tag: 'html', rect: rect(0, 0, 480, 500),
+    children: [{ path: '0', tag: 'div', rect: rect(0, 0, 300, 100), children: [{ path: '0/0', tag: 'span', rect: rect(0, 0, 300, 40), fragments }] }],
+  });
+  const two = [rect(200, 0, 100, 20), rect(0, 20, 60, 20)];
+  assert.equal(contentDiff(tree(two), tree(two), ['0']).pass, true);
+  // 一段写出与省略等价。
+  assert.equal(contentDiff(tree(undefined), tree([rect(0, 0, 300, 40)]), ['0']).pass, true);
+  const count = contentDiff(tree(two), tree(undefined), ['0']);
+  assert.equal(count.pass, false);
+  assert.deepEqual(count.cause, { path: '0/0', aspect: 'position' });
+  const moved = contentDiff(tree(two), tree([two[0], rect(0, 20, 64, 20)]), ['0']);
+  assert.equal(moved.pass, false);
+  assert.deepEqual(moved.cause, { path: '0/0', aspect: 'position' });
+});
+
 test('scCssToken 白名单：丢弃 --* 自定义属性名与自定义计数样式名', () => {
   assert.equal(scCssToken('inline:font-size'), 'inline:font-size');
   assert.equal(scCssToken('styles.css:-webkit-text-stroke'), 'styles.css:-webkit-text-stroke');

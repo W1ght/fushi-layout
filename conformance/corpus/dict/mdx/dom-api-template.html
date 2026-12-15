@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/dom-api">
+<!--
+  原创用例：用 <template> 渲染义项。模板里的 .sense 不是文档的一部分：querySelectorAll 查不到，
+  也不占版面。脚本先数文档里的 .sense（只算正文那一条），再用 template.content 克隆出其余义项，
+  并把「克隆前 / 克隆后」的计数与模板自身的 childNodes 长度写进页脚。点击「更多」时，先改模板的
+  innerHTML（写进模板内容），再追加一条。
+-->
+<title>MDX entry: template senses</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px }
+.sense { padding: 2px 6px; margin: 2px 0; border-left: 3px solid #3a6ea5; background: #f3f6fa }
+.sense b { color: #1d4e89 }
+template, .sense.hidden-probe { border: 4px solid red }
+#foot { margin-top: 6px; color: #5a6470; font-size: 12px }
+#more { display: block; margin-top: 6px; width: 60px; height: 20px; padding: 0; border: 0; background: #c9d6e4 }
+</style>
+</head>
+<body>
+<div id="senses"><div class="sense"><b>1.</b> a small round fruit</div></div>
+<template id="tpl"><div class="sense"><b class="n"></b> <span class="t"></span></div></template>
+<div id="foot"></div>
+<button id="more" type="button"></button>
+<script>
+(function () {
+  var tpl = document.getElementById('tpl');
+  var list = document.getElementById('senses');
+  var defs = ['the plant bearing it', 'something resembling it in shape'];
+  var before = document.querySelectorAll('.sense').length;
+  function add(n, text) {
+    var frag = tpl.content.cloneNode(true);
+    frag.querySelector('.n').textContent = n + '.';
+    frag.querySelector('.t').textContent = text;
+    list.appendChild(frag);
+  }
+  for (var i = 0; i < defs.length; i++) add(i + 2, defs[i]);
+  function foot() {
+    document.getElementById('foot').textContent =
+      'before ' + before + ', after ' + document.querySelectorAll('.sense').length +
+      ', template children ' + tpl.childNodes.length +
+      ', content ' + tpl.content.querySelectorAll('.sense').length;
+  }
+  foot();
+  document.getElementById('more').addEventListener('click', function () {
+    tpl.innerHTML = '<div class="sense"><b class="n"></b> <i class="t"></i></div>';
+    add(list.children.length + 1, 'a quantity of such fruit');
+    foot();
+  });
+})();
+</script>
+<script type="application/fl-steps">
+[
+  { "click": "#more" }
+]
+</script>
+</body>
+</html>

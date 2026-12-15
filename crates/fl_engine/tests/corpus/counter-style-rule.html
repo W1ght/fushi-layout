@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>@counter-style：system、symbols、additive、range、pad、fallback、negative、prefix、suffix、speak-as 与 extends</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@counter-style thumbs { system: cyclic; symbols: "◆" "◇" "○"; suffix: " "; }
+@counter-style stamp { system: fixed 5; symbols: Ⓐ Ⓑ Ⓒ; suffix: "] "; fallback: lower-roman; }
+@counter-style stars { system: symbolic; symbols: "*" "†" "‡"; range: 1 7; speak-as: numbers; }
+@counter-style binary { system: numeric; symbols: "0" "1"; prefix: "0b"; pad: 4 "0"; }
+@counter-style tally { system: additive; additive-symbols: 10 "Ⅹ", 5 "Ⅴ", 1 "|", 0 "∅"; suffix: "; "; }
+@counter-style bracket-neg { system: extends decimal; negative: "(" ")"; prefix: "#"; suffix: ": "; }
+@counter-style padded-neg { system: extends bracket-neg; pad: 3 "0"; }
+@counter-style narrow { system: alphabetic; symbols: x y z; range: 1 5, 10 12; fallback: upper-roman; }
+@counter-style loop-a { system: extends loop-b; prefix: "A"; }
+@counter-style loop-b { system: extends loop-a; suffix: "~ "; }
+@counter-style fb-one { system: fixed; symbols: "壱"; fallback: fb-two; }
+@counter-style fb-two { system: fixed 2; symbols: "弐"; fallback: fb-one; }
+@counter-style CaseSensitive { system: cyclic; symbols: "C"; suffix: " "; }
+@counter-style decimal { system: cyclic; symbols: "不可覆盖"; }
+@counter-style lower-alpha { system: extends upper-alpha; suffix: ") "; }
+@counter-style bad-numeric { system: numeric; symbols: "0"; }
+@counter-style bad-extends { system: extends decimal; symbols: a b; }
+@layer base { @counter-style layered { system: cyclic; symbols: "L1"; suffix: " "; } }
+@counter-style layered { system: cyclic; symbols: "L2"; suffix: " "; }
+@media (min-width: 10000px) { @counter-style thumbs { system: cyclic; symbols: "不适用"; } }
+/* 标记与计数符号（◆ ○ Ⓐ Ⅴ ∅ ♠ → 甲 等）不在 Noto Serif 里，接日文栈兜住，避免落到系统字体。 */
+body { margin: 8px; font-family: var(--fl-font-latin), var(--fl-font-japanese); font-size: 16px; }
+ol { width: 320px; margin: 0 0 6px; padding-left: 4em; }
+.in { list-style-position: inside; }
+.c p { margin: 0; counter-increment: n; }
+.c p::before { content: counter(n, binary) " " counter(n, tally) "/" counter(n, stars) "/" counter(n, symbols(cyclic "♠" "♣")) " "; }
+</style>
+</head>
+<body>
+<ol style="list-style-type: thumbs"><li>one</li><li>two</li><li>three</li><li>four</li></ol>
+<ol style="list-style-type: stamp" start="4"><li>4 falls back</li><li>5</li><li>7</li><li>8 falls back</li></ol>
+<ol class="in" style="list-style-type: stars" start="2"><li>2</li><li>3</li><li>4</li><li>5</li><li>6</li><li>7</li><li>8 out of range</li></ol>
+<ol class="in" style="list-style-type: binary" start="-2"><li>-2</li><li>-1</li><li>0</li><li>1</li><li>18</li></ol>
+<ol class="in" style="list-style-type: tally" start="0"><li>0</li><li>1</li><li>7</li><li>23</li></ol>
+<ol class="in" style="list-style-type: bracket-neg" start="-3"><li>-3</li><li>-2</li></ol>
+<ol class="in" style="list-style-type: padded-neg" start="-4"><li>-4</li><li>-3</li></ol>
+<ol class="in" style="list-style-type: narrow" start="4"><li>4</li><li>5</li><li>6 roman</li><li>10</li></ol>
+<ol class="in" style="list-style-type: loop-a"><li>cycle → decimal</li></ol>
+<ol class="in" style="list-style-type: fb-one" start="3"><li>fallback cycle → decimal</li></ol>
+<ol class="in" style="list-style-type: casesensitive"><li>wrong case → decimal</li></ol>
+<ol class="in" style="list-style-type: CaseSensitive"><li>exact case</li></ol>
+<ol class="in" style="list-style-type: DECIMAL"><li>predefined name is case-insensitive</li></ol>
+<ol class="in" style="list-style-type: Lower-Alpha"><li>overridden predefined</li></ol>
+<ol class="in" style="list-style-type: bad-numeric"><li>invalid rule → decimal</li></ol>
+<ol class="in" style="list-style-type: bad-extends"><li>invalid rule → decimal</li></ol>
+<ol class="in" style="list-style-type: layered"><li>unlayered wins</li></ol>
+<ol class="in" style="list-style-type: symbols(alphabetic '甲' '乙')" start="3"><li>symbols()</li></ol>
+<div class="c"><p>a</p><p>b</p><p>c</p><p>d</p><p>e</p><p>f</p><p>g</p><p>h</p></div>
+</body>
+</html>

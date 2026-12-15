@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>行内内容中间的浮动：放得下时放在当前行顶边并收窄本行，放不下时放在下一行顶边；不拆开行内元素，也不多出换行（Blink LineBreaker::HandleFloat）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+p { width: 260px; margin: 0 0 10px; line-height: 18px; }
+.l { float: left; width: 40px; height: 30px; background: #cde; }
+.r { float: right; width: 70px; height: 24px; background: #edc; }
+.w { float: left; width: 200px; height: 20px; background: #dce; }
+.c { clear: left; }
+em { background: #ffd; }
+</style>
+</head>
+<body>
+<p>The kettle began to sing <span class="l"></span>while the bread was still warm on the board by the window.</p>
+<p>Lanterns hung along the pier swayed in the evening breeze and <span class="r"></span>the fishermen counted the day's catch.</p>
+<p>A short line <span class="w"></span>then the wide float cannot fit beside it and waits for the next line.</p>
+<p><em>Bees hummed <span class="l"></span>over the clover</em> as the afternoon slowly turned golden.</p>
+<p><span class="l"></span><span class="r"></span>Both floats lead the paragraph, so the very first line already sits between them.</p>
+<p>Snow fell all night <span class="l"></span>and by morning <span class="l c"></span>the path to the barn had vanished under it.</p>
+</body>
+</html>

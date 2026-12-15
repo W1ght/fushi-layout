@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>col / colgroup 的矩形：行内取列几何，块轴取行组并集（Blink LayoutTableColumn::QuadsInAncestorInternal）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 12px; border-spacing: 4px 6px; border: 3px solid #333; padding: 5px; }
+td { border: 1px solid #777; padding: 1px; }
+col, colgroup { background: #eef; }
+</style>
+</head>
+<body>
+<!-- 列组与其中的列；标题不计入列的块尺寸。 -->
+<table>
+  <caption>harbor log</caption>
+  <colgroup><col><col span="2"></colgroup>
+  <col>
+  <thead><tr><td>h1</td><td>h2</td><td>h3</td><td>h4</td></tr></thead>
+  <tbody><tr><td>a</td><td>bb</td><td>ccc</td><td>dddd</td></tr></tbody>
+</table>
+<!-- 没有子元素的列组用自身的 span。 -->
+<table>
+  <colgroup span="2"></colgroup>
+  <tr><td>one</td><td>two</td><td>three</td></tr>
+</table>
+<!-- 超出网格的 col 没有几何：空矩形位于表格原点。 -->
+<table>
+  <col><col span="3"><col>
+  <tr><td>left</td><td>right</td></tr>
+</table>
+<!-- 从右到左。 -->
+<table dir="rtl">
+  <col><col style="width: 50px">
+  <tr><td>alpha</td><td>beta</td></tr>
+</table>
+<!-- 合并边框：列偏移从表格半边框起算。 -->
+<table style="border-collapse: collapse; border: 6px solid #333">
+  <col><col>
+  <tr><td>c1</td><td>c2</td></tr>
+  <tr><td>c3</td><td>c4</td></tr>
+</table>
+<!-- 没有行：块尺寸为 0。 -->
+<table>
+  <col style="width: 20px">
+</table>
+<!-- 竖排表格：列沿竖直方向，块轴为水平方向。 -->
+<table style="writing-mode: vertical-rl">
+  <colgroup><col><col></colgroup>
+  <tr><td>up</td><td>down</td></tr>
+  <tr><td>left</td><td>row</td></tr>
+</table>
+</body>
+</html>

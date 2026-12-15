@@ -27,6 +27,10 @@ mod mask;
 mod path;
 mod render;
 
+/// fushi-layout 补丁 P2（PATCHES.md）：对已栅格化的预乘 RGBA 图层运行一个 SVG 滤镜，
+/// 供 CSS `filter: url(#id)` 引用文档里的 `<filter>`。与渲染 SVG 时是同一套滤镜图。
+pub use filter::apply as apply_filter;
+
 /// Renders a tree onto the pixmap.
 ///
 /// `transform` will be used as a root transform.

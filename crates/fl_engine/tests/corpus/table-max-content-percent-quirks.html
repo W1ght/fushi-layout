@@ -1,0 +1,26 @@
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>width: max-content 的表格不用列百分比推算最大宽度（Blink AllowColumnPercentages）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { margin-bottom: 10px; border-spacing: 2px; }
+td { border: 1px solid #333; padding: 2px; }
+</style>
+</head>
+<body>
+<!-- auto：百分比列推高表格最大宽度。 -->
+<table>
+  <tr><td style="width: 25%">maple</td><td>birch grove</td></tr>
+</table>
+<!-- max-content：百分比不参与，表格取各列最大宽度之和。 -->
+<table style="width: max-content">
+  <tr><td style="width: 25%">maple</td><td>birch grove</td></tr>
+</table>
+<!-- 放在弹性容器里同样不用百分比推算。 -->
+<div style="display: flex"><table>
+  <tr><td style="width: 25%">maple</td><td>birch grove</td></tr>
+</table></div>
+</body>
+</html>

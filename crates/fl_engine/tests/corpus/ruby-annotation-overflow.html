@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>注音溢出按行内各项的 em 盒计算</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-japanese); font-size: 16px; }
+p { margin: 0 0 8px; }
+.h rt { font-size: 100%; }
+.s { font-size: 12px; }
+.b { font-size: 24px; }
+.w { width: 6em; }
+.under ruby { ruby-position: under; }
+.box { border-top: 1px solid #888; }
+</style>
+</head>
+<body>
+<!-- 12px 的 span 里套 rt 为 100% 的 ruby。 -->
+<p class="h"><span class="s"><ruby>灯<rt>ともしび</rt></ruby></span></p>
+<p class="h"><span class="s">夜の<ruby>灯<rt>ともしび</rt></ruby>を見る</span></p>
+<p class="h">夜の<span class="s"><ruby>灯<rt>ともしび</rt></ruby></span>を見る</p>
+<!-- 多行：上一行的下方留白与下一行注音的借用。 -->
+<p class="h w"><span class="s">夜の<ruby>灯<rt>ともしび</rt></ruby>を見る。<ruby>星<rt>ほし</rt></ruby>を見る。<ruby>月<rt>つき</rt></ruby>を見る。</span></p>
+<!-- 只有小字号文本的行：内容不足段落字号时按空行保留半行距。 -->
+<p class="h box"><span class="s">夜の道</span></p>
+<p class="h box"><ruby>灯<rt>ともしび</rt></ruby></p>
+<p class="h box"><span class="s">夜の道</span><br><ruby>灯<rt>ともしび</rt></ruby></p>
+<!-- 同一行不同字号的基文：上置注音共用一条基线。 -->
+<p class="h"><span class="s"><ruby>灯<rt>ともし</rt></ruby></span><ruby>火<rt>ひ</rt></ruby><span class="b"><ruby>影<rt>かげ</rt></ruby></span></p>
+<p class="h under"><span class="s"><ruby>灯<rt>ともし</rt></ruby></span><ruby>火<rt>ひ</rt></ruby><span class="b"><ruby>影<rt>かげ</rt></ruby></span></p>
+</body>
+</html>

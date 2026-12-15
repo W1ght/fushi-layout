@@ -47,7 +47,8 @@ test('渲染请求：默认后端组不传 --glyph-metrics，产物路径按后�
   assert.equal(dw.stem, 'directwrite/w360-step2/corpus/dict/mdx/a');
   assert.deepEqual(dw.argv.slice(dw.argv.indexOf('--step'), dw.argv.indexOf('--step') + 2), ['--step', '2']);
   assert.equal(dw.argv[dw.argv.indexOf('--glyph-metrics') + 1], 'directwrite');
-  for (const flag of ['--out', '--display-list-out', '--frame-out', '--png-out']) assert.ok(dw.argv.includes(flag));
+  for (const flag of ['--out', '--frame-out', '--png-out']) assert.ok(dw.argv.includes(flag));
+  assert.ok(!dw.argv.includes('--display-list-out'));
 });
 
 test('相对仓库根的路径一律用 / 拼接，绝对路径保持原样', () => {

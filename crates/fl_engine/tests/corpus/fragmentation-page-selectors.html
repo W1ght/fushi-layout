@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>@page 选择器：:first、:left、:right 与命名页按特异性层叠，Blink 不支持的写法整条丢弃，页名变化处强制分页</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@page { size: 320px 220px; margin: 16px 24px; }
+@page :left { margin-left: 40px; margin-right: 16px; }
+@page :right { margin-left: 16px; margin-right: 40px; }
+@page :first { margin-top: 48px; }
+/* Blink 只接受「页名? 加至多一个伪类」：下面三条规则整条无效，空白页按 :left / :right 求页盒。 */
+@page :blank { margin: 60px; }
+@page :first, :left { margin-bottom: 60px; }
+@page plates:first:right { margin: 60px; }
+@page plates { size: 420px 220px; margin: 12px; }
+@page plates:first { margin-top: 30px; }
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px; }
+h2 { font-size: 16px; line-height: 22px; margin: 0 0 6px; break-before: right; }
+p { margin: 0 0 8px; }
+.plate { page: plates; border: 2px solid #654; padding: 6px; margin: 0 0 8px; }
+</style>
+</head>
+<body>
+<h2>The Lighthouse Keeper's Almanac</h2>
+<p>Every evening the keeper wrote one sentence about the sea. Most of the sentences were about the colour grey, which turned out to have more relatives than anyone had suspected.</p>
+<p>On Tuesdays the gulls held meetings on the railing. Nobody knew the agenda, but the minutes were long and loud.</p>
+<div class="plate">Plate one: a chart of the bay, with the sandbanks marked in pencil because they kept moving.</div>
+<div class="plate">Plate two: the keeper's cat, asleep on the logbook, drawn twice because it moved once.</div>
+<h2>Winter Notes</h2>
+<p>In winter the lamp was lit at four. The keeper counted ships, then clouds, then the stairs, which numbered one hundred and twelve on the way up and somehow one hundred and eleven on the way down.</p>
+</body>
+</html>

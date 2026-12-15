@@ -142,6 +142,133 @@ body { font-family: var(--fl-font-japanese); }
     assert!(f2.contains(&"font-fallback".to_owned()));
 }
 
+/// scripts.toml 后来登记的特性也由内容推断，且只落在登记了它的文字上。
+#[test]
+fn classify_infers_later_registered_features_from_css() {
+    let page = |font: &str, css: &str, body: &str| {
+        format!(
+            "<html><head><style>body {{ font-family: var(--fl-font-{font}); }} {css}</style></head><body>{body}</body></html>"
+        )
+    };
+    let has = |html: &str, feat: &str| fuzz::classify_html(html).1.contains(&feat.to_owned());
+
+    let latin = page(
+        "latin",
+        ".a { max-inline-size: 5em; font-variant-caps: small-caps; }",
+        "<p class=a>word</p>",
+    );
+    assert!(has(&latin, "max-inline-size"));
+    assert!(has(&latin, "opentype-features"));
+    assert!(has(
+        &page("latin", ".a { font-kerning: normal; }", "<p>x</p>"),
+        "opentype-features"
+    ));
+
+    // 绘制分支后来登记的 latin 特性同样按 CSS 推断。
+    let latin = page(
+        "latin",
+        ".a { text-underline-offset: 2px; -webkit-text-stroke: 1px red; font-stretch: 75%; }",
+        "<p class=a>word</p>",
+    );
+    for feat in ["text-decoration-geometry", "text-stroke", "font-matching"] {
+        assert!(has(&latin, feat), "{feat}");
+    }
+    let plain = page("latin", "", "<p>word</p>");
+    for feat in ["text-decoration-geometry", "text-stroke", "font-matching"] {
+        assert!(!has(&plain, feat), "{feat}");
+    }
+
+    // 定位与溢出分支登记的特性：latin 全部推断；japanese 只登记竖排截断两项。
+    let latin = page(
+        "latin",
+        ".a { position: sticky; overflow: clip; scrollbar-gutter: stable; text-overflow: ellipsis; \
+         -webkit-line-clamp: 2; contain: paint; }",
+        "<p class=a>word</p>",
+    );
+    let layout_feats = [
+        "positioning",
+        "overflow-clip",
+        "scrollbar-gutter",
+        "text-overflow",
+        "line-clamp",
+        "containment",
+    ];
+    for feat in layout_feats {
+        assert!(has(&latin, feat), "{feat}");
+        assert!(!has(&plain, feat), "{feat}");
+    }
+    let unpositioned = page(
+        "latin",
+        ".a { position: static; contain: none; overflow: visible; }",
+        "<p class=a>word</p>",
+    );
+    for feat in ["positioning", "containment", "overflow-clip"] {
+        assert!(!has(&unpositioned, feat), "{feat}");
+    }
+    let ja = page(
+        "japanese",
+        ".v { writing-mode: vertical-rl; text-overflow: ellipsis; -webkit-line-clamp: 2; position: relative; }",
+        "<p class=v>かな</p>",
+    );
+    assert!(has(&ja, "text-overflow"));
+    assert!(has(&ja, "line-clamp"));
+    assert!(!has(&ja, "positioning"));
+
+    let arabic = page("arabic", "", "<p>نص <bdi>abc</bdi></p>");
+    assert!(has(&arabic, "unicode-bidi"));
+    assert!(has(
+        &page("arabic", "b { unicode-bidi: isolate; }", "<p>نص</p>"),
+        "unicode-bidi"
+    ));
+
+    let ja = page(
+        "japanese",
+        ".v { writing-mode: sideways-rl; text-orientation: upright; max-inline-size: 50%; } \
+         ol { list-style-type: cjk-decimal; } p { text-spacing-trim: trim-start; text-autospace: normal; }",
+        "<div class=v><p>かな</p></div><ol><li>一</li></ol>",
+    );
+    for feat in [
+        "sideways-writing-mode",
+        "text-orientation",
+        "orthogonal-max-inline-size",
+        "counter-styles",
+        "line-edge-trim",
+        "text-autospace",
+    ] {
+        assert!(has(&ja, feat), "{feat}");
+    }
+    let ja_deco = page(
+        "japanese",
+        ".v { writing-mode: vertical-rl; text-decoration: underline; text-emphasis-style: open dot; }",
+        "<div class=v><p>かな</p></div>",
+    );
+    for feat in ["vertical-decoration", "emphasis-styles"] {
+        assert!(has(&ja_deco, feat), "{feat}");
+    }
+    assert!(!has(
+        &page(
+            "japanese",
+            "p { text-decoration: underline; }",
+            "<p>かな</p>"
+        ),
+        "vertical-decoration"
+    ));
+    // 日文没有登记横排的 max-inline-size 格子；竖排时才单列正交格子。
+    assert!(!has(&ja, "max-inline-size"));
+    assert!(!has(
+        &page("japanese", "p { max-inline-size: 5em; }", "<p>かな</p>"),
+        "orthogonal-max-inline-size"
+    ));
+    // 未登记的文字不会输出这些特性。
+    let cyr = page(
+        "cyrillic",
+        "p { font-feature-settings: 'liga' 0; list-style-type: decimal; }",
+        "<p>слово</p>",
+    );
+    assert!(!has(&cyr, "opentype-features"));
+    assert!(!has(&cyr, "counter-styles"));
+}
+
 #[test]
 fn reduce_html_shrinks_blocks_css_rules_declarations_and_text() {
     let full = r#"<!DOCTYPE html>
@@ -521,7 +648,7 @@ fn cli_fuzz_reduce_stops_on_tool_error_and_unreproduced_original() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// 假的参考端 / 被测端：写 fl-tree/1 转储。参考端在字体表解析不到时退出 1（不可信）；
+/// 假的参考端 / 被测端：写 fl-tree/2 转储。参考端在字体表解析不到时退出 1（不可信）；
 /// 被测端遇到 `<ruby` 时把根盒宽度算错（制造 L1 不一致），`crash` 模式退出 3（工具错误）。
 fn write_fake_sides(dir: &Path) -> PathBuf {
     let path = dir.join("sides.mjs");
@@ -538,7 +665,7 @@ if (role === 'ref') {
 }
 const width = role === 'engine-ruby-bug' && s.includes('<ruby') ? 200 : 100;
 writeFileSync(out, JSON.stringify({
-  schema: 'fl-tree/1',
+  schema: 'fl-tree/2',
   meta: { engine: role, case_id: caseId, variant: variant ?? 'v', viewport: { width: 360, height: 640 }, device_pixel_ratio: 2 },
   root: { path: '', tag: 'html', rect: { x: 0, y: 0, width, height: 10 } },
 }));

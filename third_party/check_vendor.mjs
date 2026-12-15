@@ -12,7 +12,8 @@
 // 受 locale 影响的数字解析、按目标平台选代码（cfg / 构建脚本读目标三元组 / C 预处理平台宏）；最后一类的个别处
 // 可登记到 platform_allow.json（写明理由，失效也报错）。
 // 全量检查（不带目录参数）还做 Cargo.lock 守卫：每个 crates.io 依赖都要在 dependency_audit.json 登记，范围按
-// `cargo metadata` 核对，进引擎二进制的从原包重新扫描、命中须与登记一致（需要 cargo）。
+// `cargo metadata` 核对，进引擎二进制的从原包重新扫描、命中须与登记一致（需要 cargo）；`workspace` 里登记的
+// 工作区移植 crate（如 crates/fl_blur）同样核对范围并重新扫描源码。
 // 退出码：0 通过，1 有不一致或禁用调用，2 工具错误。
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -794,6 +795,44 @@ export function checkLock(lock, audit, vendored, scopes) {
 }
 
 /**
+ * 工作区里编进引擎二进制、移植了第三方算法的库 crate（dependency_audit.json 的 `workspace`，例如移植 Skia
+ * 模糊核的 fl_blur）。与外部依赖同一套规则：要在 Cargo.lock 里（工作区成员没有 source）、范围与 cargo metadata
+ * 算出的一致、编译源码重新扫描后的命中汇总与登记一致、进引擎的结论只有 clean / allowed 通过；
+ * 登记了却已不在 Cargo.lock 里的条目也报错。
+ * @typedef {{ name: string, path: string, scope: DepScope, verdict?: string, hits?: HitSummary, note?: string }} WorkspaceEntry
+ * @param {LockPackage[]} lock
+ * @param {WorkspaceEntry[]} entries
+ * @param {Map<string, DepScope> | null} scopes classifyPackages 的结果（null：不核对范围）
+ * @param {(path: string) => Map<string, Buffer>} readCrate 读出 crate 目录（相对仓库根）下的全部文件
+ * @returns {string[]}
+ */
+export function checkWorkspace(lock, entries, scopes, readCrate) {
+  /** @type {string[]} */
+  const problems = [];
+  const seen = new Set();
+  for (const e of entries) {
+    if (seen.has(e.name)) problems.push(`dependency_audit.json：工作区 crate ${e.name} 重复登记`);
+    seen.add(e.name);
+    const p = lock.find((x) => x.name === e.name && !x.source);
+    if (!p) {
+      problems.push(`dependency_audit.json：工作区 crate ${e.name} 已不在 Cargo.lock 里，请删除这条登记`);
+      continue;
+    }
+    const want = scopes ? (scopes.get(`${p.name}@${p.version}`) ?? 'optional') : null;
+    if (want && e.scope !== want) problems.push(`dependency_audit.json：工作区 crate ${e.name} 登记为 ${e.scope}，按 cargo metadata 实际是 ${want}`);
+    if (e.scope === 'engine' && e.verdict !== 'clean' && e.verdict !== 'allowed') {
+      problems.push(`dependency_audit.json：工作区 crate ${e.name} 进引擎二进制，结论是「${e.verdict ?? '未写'}」（只有 clean / allowed 通过）`);
+    }
+    if (e.verdict === 'allowed' && !e.note) problems.push(`dependency_audit.json：工作区 crate ${e.name} 有命中但没写为什么不影响确定性（note）`);
+    const got = summarizeHits(readCrate(e.path));
+    if (canonHits(got) !== canonHits(e.hits)) {
+      problems.push(`dependency_audit.json：工作区 crate ${e.name}（${e.path}）的命中汇总与登记不一致，实测 ${JSON.stringify(got)}`);
+    }
+  }
+  return problems;
+}
+
+/**
  * 重新扫描进引擎二进制的外部 crate（crates.io 原包，按 Cargo.lock 的 checksum 校验），命中汇总须与登记一致。
  * @param {AuditEntry[]} audit
  * @returns {Promise<string[]>}
@@ -934,10 +973,11 @@ async function main() {
     const meta = cargoMetadata();
     const scopes = classifyPackages(meta, audit.root);
     problems.push(...checkLock(lock, audit.crates, manifest.crates, scopes));
+    problems.push(...checkWorkspace(lock, audit.workspace ?? [], scopes, (p) => readTree(join(dirname(here), p))));
     problems.push(...checkFeatures(meta, audit.crates));
     problems.push(...await rescanDeps(audit.crates));
     const engine = audit.crates.filter((/** @type {AuditEntry} */ e) => e.scope === 'engine').length;
-    depSummary = `；Cargo.lock 的 ${audit.crates.length} 个外部 crate 均已登记（进引擎 ${engine} 个，已重新扫描）`;
+    depSummary = `；Cargo.lock 的 ${audit.crates.length} 个外部 crate 均已登记（进引擎 ${engine} 个，已重新扫描），工作区移植 crate ${(audit.workspace ?? []).length} 个已重新扫描`;
   }
   for (const p of problems) console.log(p);
   console.log(problems.length ? `${problems.length} 处问题` : `${crates.length} 个内置 crate 与「原包 + 登记补丁」一致，编译源码里没有禁用调用${depSummary}`);

@@ -1,7 +1,7 @@
 //! WHATWG HTML5 解析与紧凑 Arena DOM 树。
 //!
 //! 直接使用 `html5ever` 解析 HTML，保证隐式 `<html>`/`<head>`/`<body>` 补全、自闭合标签、
-//! 字符实体（如 `&shy;`）及子节点顺序与 Chromium DOM 完全一致，从而天然对齐 `fl-tree/1` 的
+//! 字符实体（如 `&shy;`）及子节点顺序与 Chromium DOM 完全一致，从而天然对齐 `fl-tree/2` 的
 //! 元素 `path` 与文本 `node_index`。
 
 use std::borrow::Cow;
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{parse_document, Attribute, ParseOpts, QualName};
 
 /// DOM 节点在 Arena 中的索引。
@@ -57,6 +58,10 @@ pub struct DomTree {
 pub struct ParsedDocument {
     pub dom: DomTree,
     pub(crate) mode: QuirksMode,
+    /// 文档是否启用脚本（HTML「scripting flag」）。禁用时（不带 `allow-scripts` 的沙箱子框架）
+    /// `<noscript>` 的内容按标记解析，`<noscript>` 照常生成盒（Blink `HTMLNoScriptElement::LayoutObjectIsNeeded`）；
+    /// 启用时它的内容是原始文本、不生成盒。
+    pub(crate) scripting: bool,
 }
 
 impl From<DomTree> for ParsedDocument {
@@ -64,6 +69,7 @@ impl From<DomTree> for ParsedDocument {
         Self {
             dom,
             mode: QuirksMode::NoQuirks,
+            scripting: true,
         }
     }
 }
@@ -76,9 +82,23 @@ impl DomTree {
 
     /// 使用 HTML5 树构建器判定的模式，避免从 doctype 字符串再次猜测。
     pub fn parse_document(html: &str) -> ParsedDocument {
+        Self::parse_document_scripting(html, true)
+    }
+
+    /// 同 [`Self::parse_document`]，`scripting` 为假时按「脚本禁用」解析（`<noscript>` 的内容是标记）。
+    pub fn parse_document_scripting(html: &str, scripting: bool) -> ParsedDocument {
         let sink = ArenaSink::new();
-        let parser = parse_document(sink, ParseOpts::default());
-        parser.one(html)
+        let opts = ParseOpts {
+            tree_builder: TreeBuilderOpts {
+                scripting_enabled: scripting,
+                ..TreeBuilderOpts::default()
+            },
+            ..ParseOpts::default()
+        };
+        let mut parsed = parse_document(sink, opts).one(html);
+        parsed.scripting = scripting;
+        crate::style::animation::detach_marker(&mut parsed.dom);
+        parsed
     }
 
     pub fn node(&self, id: NodeId) -> &DomNode {
@@ -102,7 +122,16 @@ impl DomTree {
     /// 按文档顺序收集样式来源（`<link rel="stylesheet">` 与 `<style>` 交错时保持原顺序，
     /// 这是 CSS 层叠「出现顺序」的依据）。
     pub fn stylesheet_sources(&self) -> Vec<StyleSource> {
-        let mut out: Vec<StyleSource> = Vec::new();
+        self.stylesheet_owners()
+            .into_iter()
+            .map(|(_, source)| source)
+            .collect()
+    }
+
+    /// 同 [`Self::stylesheet_sources`]，并给出所属元素（`<link>` / `<style>`）：读 `media`
+    /// 属性、求无前导 `@scope` 的作用域根用。
+    pub fn stylesheet_owners(&self) -> Vec<(NodeId, StyleSource)> {
+        let mut out: Vec<(NodeId, StyleSource)> = Vec::new();
         self.walk_elements(self.document, &mut |id| {
             let NodeKind::Element { tag, attrs } = &self.nodes[id].kind else {
                 return;
@@ -114,7 +143,7 @@ impl DomTree {
                 })
             {
                 if let Some(href) = attrs.get("href") {
-                    out.push(StyleSource::Link(href.clone()));
+                    out.push((id, StyleSource::Link(href.clone())));
                 }
             } else if tag == "style" {
                 let mut text = String::new();
@@ -123,7 +152,7 @@ impl DomTree {
                         text.push_str(t);
                     }
                 }
-                out.push(StyleSource::Inline(text));
+                out.push((id, StyleSource::Inline(text)));
             }
         });
         out
@@ -206,6 +235,9 @@ struct ArenaSink {
     mode: Cell<QuirksMode>,
     nodes: RefCell<Vec<DomNode>>,
     qual_names: RefCell<Vec<Option<QualName>>>,
+    /// `<template>` → 它的模板内容片段（HTML §4.12.3：解析器把模板里的标记放进一个游离的
+    /// DocumentFragment，不作为模板元素的子节点；Blink `HTMLTemplateElement::content`）。
+    template_contents: RefCell<BTreeMap<NodeId, NodeId>>,
 }
 
 impl ArenaSink {
@@ -220,6 +252,7 @@ impl ArenaSink {
             mode: Cell::new(QuirksMode::NoQuirks),
             nodes: RefCell::new(vec![doc]),
             qual_names: RefCell::new(vec![None]),
+            template_contents: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -259,6 +292,7 @@ impl TreeSink for ArenaSink {
                 document: 0,
             },
             mode: self.mode.get(),
+            scripting: true,
         }
     }
 
@@ -347,7 +381,14 @@ impl TreeSink for ArenaSink {
     }
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
-        *target
+        if let Some(&content) = self.template_contents.borrow().get(target) {
+            return content;
+        }
+        // 模板内容是不连入文档树的片段（没有父节点，也不在任何节点的 children 里）：
+        // 排版、样式与 fl-tree 转储都从文档根往下走，自然看不到它，与 Chromium 的 DOM 一致。
+        let content = self.alloc(NodeKind::Document, None);
+        self.template_contents.borrow_mut().insert(*target, content);
+        content
     }
 
     fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
@@ -430,5 +471,29 @@ impl TreeSink for ArenaSink {
             nodes[c].parent = Some(*new_parent);
             nodes[*new_parent].children.push(c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_contents_stay_out_of_the_tree() {
+        // HTML §4.12.3：模板里的标记进游离的内容片段，模板元素本身没有子节点（Chromium 的 DOM 同样）。
+        let dom = DomTree::parse(
+            "<body><template id=t><div class=s><b>1</b></div></template><p>x</p></body>",
+        );
+        let template = (0..dom.nodes.len())
+            .find(|&i| dom.tag_name(i) == Some("template"))
+            .unwrap();
+        assert!(dom.node(template).children.is_empty());
+        let div = (0..dom.nodes.len())
+            .find(|&i| dom.tag_name(i) == Some("div"))
+            .unwrap();
+        let content = dom.node(div).parent.unwrap();
+        assert!(matches!(dom.node(content).kind, NodeKind::Document));
+        assert_eq!(dom.node(content).parent, None);
+        assert_ne!(content, dom.document);
     }
 }

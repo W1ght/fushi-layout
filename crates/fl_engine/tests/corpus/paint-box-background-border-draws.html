@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>绘制分解：背景与边框各自一次绘制（四边等宽直角描边、不等宽 DRRect、缺边的不透明逐边矩形与半透明合并路径、圆角与椭圆背景、圆角溢出裁剪叠图层透明度）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 7px; font-family: var(--fl-font-latin); background: #faf6ee; }
+.row { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 9px; }
+.row > div { width: 47px; height: 31px; }
+/* 背景 + 四边等宽直角实线：Blink 走 StrokeRect，背景是独立的 drawRect */
+.even { background: #2e6f8e; border: 3px solid #f1d27a; }
+.even1 { background: #7a2e3b; border: 1px solid #fefefe; }
+.even-alpha { background: #d9e8d0; border: 2px solid rgba(40, 20, 90, 0.55); }
+/* 四边可见但不等宽：drawDRRect（奇偶填充） */
+.uneven { background: #e3c4a8; border-style: solid; border-color: #34495e; border-width: 1px 4px 2px 5px; }
+/* 缺边：不透明逐边 FillRect（上、下、右、左），半透明合并成一条非零路径 */
+.partial { background: #fff4d6; border-style: solid; border-color: #5a3d7a; border-width: 3px 0 2px 4px; }
+.partial-alpha { background: #e6f0fa; border-style: solid; border-color: rgba(160, 30, 30, 0.5); border-width: 0 3px 3px 0; }
+/* 圆角背景与边框：drawRRect / drawDRRect；半径足够时退化为椭圆（SkPath::Oval 起点 1） */
+.round { background: #3b8b5a; border: 2px solid #f8f0e0; border-radius: 9px 4px 13px 0; }
+.pill { background: #b4562c; border-radius: 30px; }
+.oval { width: 40px !important; height: 26px !important; background: #4a5bb0; border-radius: 50%; }
+.simple { background: #ffd8e4; border: 3px solid #6d1f3a; border-radius: 7px; }
+/* 圆角溢出裁剪 + 图层透明度：裁剪覆盖率按 SkAAClipBlitter 与图层混合结果做插值 */
+.clip { overflow: hidden; border-radius: 11px 3px; opacity: 0.6; background: #1f3f66; }
+.clip > span { display: block; width: 60px; height: 14px; background: #f2b134; }
+.clip-rect { overflow: hidden; opacity: 0.8; background: #5b2a86; }
+.clip-rect > span { display: block; width: 70px; height: 40px; margin: 2px; background: #9ed0b2; }
+</style>
+</head>
+<body>
+<div class="row"><div class="even"></div><div class="even1"></div><div class="even-alpha"></div><div class="uneven"></div></div>
+<div class="row"><div class="partial"></div><div class="partial-alpha"></div><div class="round"></div><div class="simple"></div></div>
+<div class="row"><div class="pill"></div><div class="oval"></div><div class="clip"><span></span></div><div class="clip-rect"><span></span></div></div>
+</body>
+</html>

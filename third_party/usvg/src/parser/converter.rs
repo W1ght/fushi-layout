@@ -926,10 +926,12 @@ fn convert_path(
         path_transform,
     );
 
-    let path = match path {
+    let mut path = match path {
         Some(v) => v,
         None => return,
     };
+    // fushi-layout P2：记下圆 / 椭圆的几何，绘制端按 Skia `addOval` 在设备坐标里重建填充轮廓。
+    path.oval = super::shapes::oval(node, state);
 
     match (raw_paint_order.order, marker) {
         ([PaintOrderKind::Markers, _, _], Some(markers_node)) => {

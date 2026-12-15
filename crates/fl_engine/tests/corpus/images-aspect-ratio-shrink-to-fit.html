@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aspect-ratio：inline-block、浮动、绝对定位的宽高互推与内在尺寸贡献</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 12px; }
+.cb { width: 260px; border: 1px solid #456; margin-bottom: 6px; }
+.ib { display: inline-block; background: #cde; vertical-align: top; margin: 0 4px 4px 0; }
+.fl { float: left; background: #edc; margin: 0 4px 4px 0; }
+.clear { clear: both; }
+.abs-cb { position: relative; width: 260px; height: 100px; border: 1px solid #456; margin-bottom: 6px; }
+.abs { position: absolute; background: #dce; }
+.shrink { display: inline-block; border: 1px solid #89a; vertical-align: top; margin-right: 4px; }
+</style>
+</head>
+<body>
+<div class="cb">
+  <!-- inline-block：高度确定时 auto 宽度取比例值。 -->
+  <span class="ib" style="height: 20px; aspect-ratio: 3"></span>
+  <!-- inline-block：宽度确定时高度由比例换算。 -->
+  <span class="ib" style="width: 30px; aspect-ratio: 1 / 2"></span>
+  <!-- inline-block：宽高都 auto 时按内容收缩适应，高度再由宽度换算（内容更高时撑高）。 -->
+  <span class="ib" style="aspect-ratio: 4">fit</span>
+  <!-- inline-block：比例宽度小于不可断开的内容时取内容 min-content（自动最小尺寸）。 -->
+  <span class="ib" style="height: 14px; aspect-ratio: 1">Unbreakable</span>
+  <!-- inline-block：border-box 与 padding。 -->
+  <span class="ib" style="height: 30px; aspect-ratio: 2; box-sizing: border-box; padding: 4px; border: 2px solid #89a"></span>
+</div>
+<div class="cb">
+  <!-- 浮动：高度确定时宽度取比例值，后续行内内容绕排。 -->
+  <div class="fl" style="height: 24px; aspect-ratio: 5 / 2"></div>
+  <!-- 浮动：宽高都 auto 时收缩适应内容，高度由宽度换算。 -->
+  <div class="fl" style="aspect-ratio: 2">float text</div>
+  text flows beside the floats
+  <div class="clear"></div>
+</div>
+<div class="abs-cb">
+  <!-- 单侧偏移：高度确定时 fit-content 取比例宽度。 -->
+  <div class="abs" style="left: 4px; top: 4px; height: 20px; aspect-ratio: 3"></div>
+  <!-- 上下偏移都给定、左右单侧：以拉伸后的高度（100 - 50 - 10 = 40）换算宽度。 -->
+  <div class="abs" style="right: 4px; top: 50px; bottom: 10px; aspect-ratio: 1"></div>
+  <!-- 左右都给定、高度 auto：宽度拉伸，高度由宽度换算而不随上下偏移拉伸。 -->
+  <div class="abs" style="left: 100px; right: 100px; top: 30px; bottom: 0; aspect-ratio: 4"></div>
+  <!-- 左右都给定且高度确定：宽度改按比例而不拉伸。 -->
+  <div class="abs" style="left: 10px; right: 10px; top: 60px; height: 10px; aspect-ratio: 5"></div>
+</div>
+<div>
+  <!-- 内在尺寸贡献：收缩适应的父盒按子盒的比例宽度（由确定高度换算）计宽。 -->
+  <span class="shrink"><div style="height: 20px; aspect-ratio: 4; background: #cde"></div></span>
+  <!-- 子盒高度 auto 时贡献内容宽度，并受 max-height 转移的 max-width 约束。 -->
+  <span class="shrink"><div style="aspect-ratio: 1; max-height: 16px; background: #cde">long long text here</div></span>
+  <!-- 比例宽度小于内容 min-content 时，贡献取较大者。 -->
+  <span class="shrink"><div style="height: 10px; aspect-ratio: 1; background: #cde">Unbreakable</div></span>
+</div>
+</body>
+</html>

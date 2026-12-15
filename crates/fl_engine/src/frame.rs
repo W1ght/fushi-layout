@@ -1,4 +1,8 @@
-//! fl-display/1：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址。
+//! fl-display/2：与对照树独立的绘制协议。字体按文件摘要和 face index 寻址，
+//! 字体匹配得到的可变轴坐标与合成粗体随字体条目给出；`box` 与 `glyph_run` 可带可选的
+//! 光栅流水线源色 `source`（缺省时不写出，旧帧逐字节兼容）。
+//! 第 2 版对第 1 版只做加法（含按源矩形与插值质量绘制的 `image_rect` 和平铺的
+//! `image_pattern`），第 1 版的帧仍可原样绘制（见 [`ACCEPTED_SCHEMAS`]）。
 use crate::{
     display_list::{DisplayItem, PositionedGlyph},
     dom::NodeId,
@@ -22,12 +26,66 @@ pub(crate) mod tiles;
 #[cfg(all(windows, feature = "windows-skia"))]
 #[path = "windows_marks.rs"]
 mod windows_marks;
+// push_shadow 图层的出栈合成。两个绘制端共用同一份整数实现，结果全平台逐字节一致。
+#[path = "drop_shadow.rs"]
+pub mod drop_shadow;
+// 子文档帧按仿射嵌入父帧（平移、缩放、镜像、旋转、斜切），并把子文档的旧显示列表并入。
+#[path = "subframe_paint.rs"]
+mod subframe_paint;
+pub(crate) use subframe_paint::mirror_corners;
+// 仿射下命令几何的映射公式，绘制端的轴对齐空间与子帧嵌入共用。
+pub use subframe_paint::affine;
 
-pub const SCHEMA: &str = "fl-display/1";
+// 非实线边框按 Blink BoxBorderPainter 展开：直边的点线、虚线、双线、groove / ridge 落成填充，
+// 圆角与斜接用 fl-display/2 的多边形裁剪、圆角外裁剪和描边命令。
+#[path = "border_line.rs"]
+pub(crate) mod border_line;
+pub use border_line::{BorderEdge, BorderLine};
+#[path = "border_complex.rs"]
+mod border_complex;
+#[path = "border_measure.rs"]
+mod border_measure;
+
+// push_effect 图层：filter / backdrop-filter / mix-blend-mode，两个绘制端共用滤镜运算。
+#[path = "effect.rs"]
+pub mod effect;
+pub use effect::{BlendMode, FilterOp};
+
+/// fl-display/2 新增 `push_shadow`（文字投影图层）、`push_path`（路径裁剪图层，可选非抗锯齿）、
+/// `push_outside`（圆角矩形外裁剪图层）、`stroke`（圆角矩形描边）、`push_transform`（变换分组，
+/// 可选合成层标记）、`push_effect`（滤镜、背景滤镜与混合模式图层）与 `glyph_stroke`
+/// （`-webkit-text-stroke` 字形描边），以及 `push` 裁剪的可选仿射，迁移说明见 docs/display.md。
+pub const SCHEMA: &str = "fl-display/2";
+/// 绘制端接受的协议版本。第 2 版只新增命令，第 1 版的帧语义不变。
+pub const ACCEPTED_SCHEMAS: [&str; 2] = ["fl-display/1", SCHEMA];
+
+/// 图片插值质量，对应 `image-rendering` 的计算值与 Blink `InterpolationQuality`：
+/// `auto` 在桌面平台为 kInterpolationHigh（Android 为 Low），`-webkit-optimize-contrast`
+/// 为 Low，`pixelated` 为 None。绘制端再按 cc 的解码缓存规则换算为实际采样方式，
+/// 见 `images::sampling::plan`。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Interpolation {
+    #[default]
+    Default,
+    Low,
+    None,
+}
+
+impl Interpolation {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
 pub type Radii = [[f64; 2]; 4];
 pub type Linear = [f64; 4];
 pub(crate) const IDENTITY: Linear = [1., 0., 0., 1.];
 pub(crate) const SIDEWAYS: Linear = [0., 1., -1., 0.];
+
+/// serde 用：缺省值 `false` 不写入帧，保持旧帧逐字节不变。
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Frame {
@@ -44,6 +102,30 @@ pub struct FontKey {
     pub family: String,
     pub sha256: String,
     pub face_index: u32,
+    /// fl-display/2：可变字体实例的设计坐标，按轴去重、保持首次出现顺序。
+    /// 为空时由绘制端按 `glyph_run.font_weight` 设 `wght`（fl-display/1 行为）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variations: Vec<FontVariation>,
+    /// fl-display/2：合成粗体（Skia `SkFont::setEmbolden`）。前进量不变，轮廓按
+    /// `font_match::fake_bold_scale` 描边加粗。合成斜体已并入 `glyph_run.linear`。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic_bold: bool,
+}
+
+/// 单个变体轴的设计坐标（OpenType `fvar` 单位）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FontVariation {
+    /// 四字符轴标签，如 `wght`。
+    pub tag: String,
+    pub value: f32,
+}
+
+impl FontVariation {
+    /// 轴标签的四个字节；标签不是四个 ASCII 字符时返回 `None`。
+    pub fn tag_bytes(&self) -> Option<[u8; 4]> {
+        let bytes = self.tag.as_bytes();
+        (bytes.len() == 4).then(|| [bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
 }
 
 impl FontKey {
@@ -55,10 +137,62 @@ impl FontKey {
     }
 }
 
+/// 二维仿射 `[a, b, c, d, e, f]`，与 CSS `matrix()` 同序：`x' = a*x + c*y + e`，`y' = b*x + d*y + f`（CSS px）。
+pub type Affine = [f64; 6];
+pub(crate) const AFFINE_IDENTITY: Affine = [1., 0., 0., 1., 0., 0.];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Clip {
     pub rect: Rect,
     pub radii: Radii,
+    /// 裁剪圆角矩形所在的局部坐标到视口坐标的仿射（祖先带旋转、斜切等非轴对齐变换时）。
+    /// 缺省即 `rect` 已在视口坐标；序列化时省略，不带变换的帧与之前逐字节相同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<Affine>,
+}
+
+/// 单个投影。偏移与模糊半径为 CSS px；绘制端按 Blink `BlurRadiusToStdDev`
+/// 取标准差 σ = blur / 2，再与偏移一起乘 DPR 映射到设备像素。颜色为直通 RGBA8。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct DropShadow {
+    pub offset: [f64; 2],
+    pub blur: f64,
+    pub color: [u8; 4],
+}
+
+/// 路径裁剪的填充规则（CSS `<fill-rule>`）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FillRule {
+    Nonzero,
+    Evenodd,
+}
+
+/// 路径动词。坐标是视口中的绝对 CSS px；圆弧已由引擎展开为三次曲线。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "verb", rename_all = "snake_case")]
+pub enum PathVerb {
+    Move { to: [f64; 2] },
+    Line { to: [f64; 2] },
+    Quad { ctrl: [f64; 2], to: [f64; 2] },
+    Cubic { ctrl: [[f64; 2]; 2], to: [f64; 2] },
+    Close,
+}
+
+/// fl-display/2 背景 `box` 的可选字段 `bleed`：Blink `BoxDecorationData::ComputeBleedAvoidance`
+/// 在 frame 端求出的渗色规避方式（`kBackgroundBleedNone` 时省略该字段）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxBleed {
+    /// `kBackgroundBleedShrinkBackground`：背景按边框各边 `UsedWidth`（`widths`，上、右、下、左，
+    /// CSS px，与同一盒边框命令的宽度相同）乘 `fraction` 内缩后再画（实线等为 1/2，有双线边为
+    /// 1/6，`BackgroundContouredRectAdjustedForBleedAvoidance`）。
+    ShrinkBackground { widths: [f64; 4], fraction: f64 },
+    /// `kBackgroundBleedClipLayer`：按背景圆角矩形（吸附后的外框）抗锯齿裁剪并开透明图层，
+    /// 背景改画直角矩形；紧随其后的 `commands` 条命令（背景图、内阴影与边框）画在同一图层里，
+    /// 其中同色实线边框的快速路径改画内框的反向填充、复杂路径不再裁外框；图层在这些命令之后以
+    /// 透明度 1 按同一裁剪回写。
+    ClipLayer { commands: usize },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -67,17 +201,125 @@ pub enum Command {
     Push {
         opacity: f64,
         clip: Option<Clip>,
+        /// cc `PaintOpBuffer::PlaybackFoldingIterator` 的单次绘制折叠（fl-display/2 加法字段，缺省
+        /// `false`、为 `false` 时不写出）：本层没有裁剪，层内恰好是一条在 Blink 里录成单个绘制
+        /// op 的 `box`，随即 `pop`。绘制端不建图层，把 `opacity` 并进这条盒的颜色
+        /// （`ScopedRasterFlags`：`setAlphaf(getAlphaf() · opacity)`）。
+        #[serde(default, skip_serializing_if = "is_false")]
+        fold: bool,
+        /// 裁剪矩形经过了 frame 端的变换映射（缩放平移直接改写坐标，或子帧的非平移仿射），
+        /// 不在 Blink 的局部像素网格上，绘制端不做像素吸附（缺省 `false`、为 `false` 时不写出）。
+        #[serde(default, skip_serializing_if = "is_false")]
+        transformed: bool,
     },
     Pop,
+    /// 新透明图层（fl-display/2）。出栈时按 Blink 文字投影的合并滤镜合成：
+    /// 自列表末尾向前逐个画投影，最后覆盖图层本身，再整体覆盖到父层。
+    PushShadow {
+        shadows: Vec<DropShadow>,
+    },
+    /// 新透明图层（fl-display/2）。出栈时以路径蒙版裁剪，再覆盖到父层。
+    /// `antialias` 为 false 时蒙版按像素中心取舍、不抗锯齿（边框斜接的 Blink `ClipQuad`
+    /// 硬斜接用）；缺省为 true，序列化时省略。
+    PushPath {
+        fill_rule: FillRule,
+        path: Vec<PathVerb>,
+        #[serde(
+            default = "antialias_default",
+            skip_serializing_if = "is_antialias_default"
+        )]
+        antialias: bool,
+    },
+    /// 变换分组（fl-display/2）：`matrix` 是 3×3 射影矩阵，行主序，作用于 CSS px 坐标的列向量
+    /// `(x, y, 1)`，结果点为 `(X/W, Y/W)`。末行为 `(0, 0, 1)` 时就是 2D 仿射，
+    /// 与 `Clip::transform` 的 `[a, b, c, d, e, f]` 对应 `[a, c, e, b, d, f, 0, 0, 1]`。
+    /// 3D 变换已按 Blink 的展平规则投影到 z = 0 平面，透视时末行非零。
+    /// 分组内所有命令（含裁剪矩形）的坐标都在分组的局部坐标系中；与 `push` 共用 `pop` 出栈，
+    /// 本身不建立透明图层。
+    ///
+    /// `layer`（fl-display/2 加法字段，缺省 `false`，为 `false` 时不序列化）：Blink 给这个元素
+    /// 建立了独立合成层（3D 变换函数、3D 场景叶子、带 3D 后代的 `perspective` / `preserve-3d`
+    /// 容器）。合成层先在局部坐标按 cc 的栅格比例栅格化，再由合成器按矩阵双线性采样合成；
+    /// 其余分组把矩阵直接作用在路径、字形和图片上做矢量绘制。射影矩阵（末行非
+    /// `(0, 0, 1)`）总按合成层处理。
+    PushTransform {
+        matrix: [f64; 9],
+        #[serde(default, skip_serializing_if = "is_false")]
+        layer: bool,
+    },
+    /// 新透明图层（fl-display/2）。入栈时若 `backdrop` 非空，先读取父层当前像素中
+    /// `clip` 外包的区域，按镜像延拓运行背景滤镜，再以 `clip` 的圆角矩形裁剪画入本层底部。
+    /// 出栈时对整层依次运行 `filter`，乘 `opacity`，再按 `blend` 合成到父层。
+    PushEffect {
+        opacity: f64,
+        blend: BlendMode,
+        filter: Vec<FilterOp>,
+        backdrop: Vec<FilterOp>,
+        clip: Option<Clip>,
+    },
     Box {
         rect: Rect,
         radii: Radii,
         widths: Option<[f64; 4]>,
         color: [u8; 4],
+        /// 背景的渗色规避（见 [`BoxBleed`]），只出现在 `widths` 为空的背景盒上；缺省为
+        /// `kBackgroundBleedNone`，省略时不写出。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bleed: Option<BoxBleed>,
+        /// 盒的几何经过了 frame 端的变换映射，绘制端不按 Blink `ToPixelSnappedRect` 吸附
+        /// （缺省 `false`、为 `false` 时不写出）。
+        #[serde(default, skip_serializing_if = "is_false")]
+        transformed: bool,
+        /// Chrome 在这里走 Skia 光栅流水线（颜色越出 [0, 1]）时交给 Skia 的直通浮点色，
+        /// 绘制端按它先预乘再量化；走旧式绘制器时省略，按 `color` 绘制。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
     Image {
         resource: usize,
         rect: Rect,
+    },
+    /// 新透明图层，`pop` 时只保留圆角矩形之外的部分（抗锯齿），对应 Skia `ClipOp::kDifference`。
+    PushOutside {
+        clip: Clip,
+    },
+    /// 沿圆角矩形轮廓描边。路径与 Skia `SkPath::addRRect(rrect, kCW, 0)` 相同：从左上角圆弧
+    /// 之后的上沿起点出发顺时针一周并闭合，每个角是权重 √2/2 的圆锥。`width` 为线宽；
+    /// `dash` 为从起点、相位 0 开始的一对实段与空段长度，缺省时画整条；`round_cap` 为圆头端点
+    /// （零长度实段画成直径等于线宽的圆点），否则为平头。长度均为 CSS px。
+    Stroke {
+        rect: Rect,
+        radii: Radii,
+        width: f64,
+        color: [u8; 4],
+        dash: Option<[f64; 2]>,
+        round_cap: bool,
+        /// 同 `Box::source`（边框的点线、虚线）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
+    },
+    /// fl-display/2：把图片的 `source` 部分（图片自然坐标，缺省为整幅）绘制到 `rect`。
+    /// 对应 Skia `drawImageRect` 的快速源矩形约束：不做抗锯齿，像素中心落在 `rect` 内才绘制。
+    ImageRect {
+        resource: usize,
+        rect: Rect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Interpolation::is_default")]
+        interpolation: Interpolation,
+    },
+    /// fl-display/2：以 `tile` 为一个图块（位置决定平铺相位）在两个方向重复，图块之间
+    /// 留出 `gap`，结果裁剪到 `area`。`source` 先从图片中截出子图，再整块平铺。
+    ImagePattern {
+        resource: usize,
+        area: Rect,
+        tile: Rect,
+        #[serde(default, skip_serializing_if = "is_zero_gap")]
+        gap: [f64; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Interpolation::is_default")]
+        interpolation: Interpolation,
     },
     // 每个字形的原点已在视口坐标系中；线性变换只作用于相对原点的字形轮廓。
     GlyphRun {
@@ -87,7 +329,46 @@ pub enum Command {
         color: [u8; 4],
         linear: Linear,
         glyphs: Vec<PositionedGlyph>,
+        /// 同 `Box::source`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
     },
+    /// 字形轮廓描边（`-webkit-text-stroke`），紧跟在同一组字形的 `glyph_run` 之后绘制。
+    /// 字段与 `glyph_run` 相同；`width` 为 CSS px 笔宽，轮廓两侧各占一半，
+    /// 尖角连接（斜接上限 4）、平头端点，随 `linear` 一起变换。
+    GlyphStroke {
+        font: usize,
+        font_size: f64,
+        font_weight: u16,
+        color: [u8; 4],
+        width: f64,
+        linear: Linear,
+        glyphs: Vec<PositionedGlyph>,
+        /// 同 `Box::source`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<[f32; 4]>,
+    },
+}
+
+/// 竖排装饰线的矢量图样（虚线、圆点、波浪线）。资源与矩形在排版时生成，
+/// 物化时只按首个兼容矩形的最终位移平移，覆盖其后 `count` 个兼容矩形。
+pub(crate) struct VerticalPath {
+    pub uri: String,
+    pub rect: Rect,
+    pub anchor: [f64; 2],
+    pub count: usize,
+}
+
+fn antialias_default() -> bool {
+    true
+}
+
+fn is_antialias_default(antialias: &bool) -> bool {
+    *antialias
+}
+
+fn is_zero_gap(gap: &[f64; 2]) -> bool {
+    *gap == [0.; 2]
 }
 
 type RasterResult = Result<Option<(Rect, tiny_skia::Pixmap)>, String>;
@@ -115,7 +396,32 @@ pub(crate) struct Scene {
     dpr: f64,
     families: Vec<String>,
     rasters: Vec<(usize, RasterTask)>,
+    /// 子文档帧引用、本文档注册表里没有的字体（帧内键, 字体）。排版结束后由流水线并入注册表。
+    pub(crate) foreign_fonts: Vec<(String, LoadedFont)>,
+    /// 实际绘制了盒的元素，按绘制顺序（供命中测试确定上下层）。不进入帧。
+    pub(crate) paint_order: Vec<NodeId>,
 }
+/// 边框外框与各边宽度按 CSS 像素吸附：外沿与内沿各自对齐，宽度取两者之差。
+/// 变换已作用在局部 CSS 像素网格上，不能将映射后的半像素边缘再次取整。
+fn snapped_border(rect: Rect, widths: [f64; 4], transformed: bool) -> (Rect, [f64; 4]) {
+    let snap = |r| if transformed { r } else { snapped(r, 1.) };
+    let [t, r, b, l] = widths;
+    let inner = snap(Rect {
+        x: rect.x + l,
+        y: rect.y + t,
+        width: rect.width - l - r,
+        height: rect.height - t - b,
+    });
+    let rect = snap(rect);
+    let widths = [
+        inner.y - rect.y,
+        rect.x + rect.width - inner.x - inner.width,
+        rect.y + rect.height - inner.y - inner.height,
+        inner.x - rect.x,
+    ];
+    (rect, widths)
+}
+
 /// 分别对齐四条边，避免相邻盒出现缝隙。CSS 盒先对齐到 CSS 像素，
 /// 已经变换的盒保留映射后的精度，装饰线保留独立笔划坐标。
 pub(crate) fn snapped(rect: Rect, scale: f64) -> Rect {
@@ -151,6 +457,11 @@ impl Scene {
         opaque || self.dpr >= 1.5
     }
 
+    /// 本帧的设备像素比，供按 DPR 选图与设备像素对齐使用。
+    pub(crate) fn dpr(&self) -> f64 {
+        self.dpr
+    }
+
     pub fn new(dpr: f64, mode: RasterMode) -> Self {
         Self {
             dpr,
@@ -159,37 +470,196 @@ impl Scene {
         }
     }
 
+    /// 命令表当前长度（记下背景盒的下标，供 [`Scene::set_background_bleed`] 回填）。
+    pub fn command_count(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// 给 `index` 处的背景盒写入 `BoxDecorationData::ComputeBleedAvoidance` 的结果。
+    /// `rect` / `widths` 与随后的 [`Scene::border_item`] 相同（内缩按边框命令的吸附宽度）；
+    /// ClipLayer 包住背景之后到当前为止的全部命令（背景图、内阴影与边框），延迟栅格资源插入后
+    /// 在 `materialize` 里重算命令数。
+    pub fn set_background_bleed(
+        &mut self,
+        index: usize,
+        avoidance: crate::paint_hints::BleedAvoidance,
+        rect: Rect,
+        widths: [f64; 4],
+        transformed: bool,
+    ) {
+        use crate::paint_hints::BleedAvoidance;
+        let value = match avoidance {
+            BleedAvoidance::None => return,
+            BleedAvoidance::ShrinkBackground { fraction } => BoxBleed::ShrinkBackground {
+                widths: snapped_border(rect, widths, transformed).1,
+                fraction,
+            },
+            BleedAvoidance::ClipLayer => {
+                let commands = self.commands.len().saturating_sub(index + 1);
+                if commands == 0 {
+                    return;
+                }
+                BoxBleed::ClipLayer { commands }
+            }
+        };
+        if let Some(Command::Box {
+            widths: None,
+            bleed,
+            ..
+        }) = self.commands.get_mut(index)
+        {
+            *bleed = Some(value);
+        }
+    }
+
+    /// 把 `start` 之后录下的盒与裁剪标成「已经过 frame 端的变换映射」（fl-display/2 的
+    /// `transformed`）：绘制端不再按 Blink 的局部像素网格吸附。
+    pub fn mark_transformed(&mut self, start: usize) {
+        for command in self.commands.iter_mut().skip(start) {
+            match command {
+                Command::Box { transformed, .. } => *transformed = true,
+                Command::Push {
+                    transformed,
+                    clip: Some(_),
+                    ..
+                } => *transformed = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// 把另一次排版的场景接在后面，并裁剪到 `clip`（原生分页逐段重排后拼接，见
+    /// `layout/page_reflow.rs`）。字体与图片资源按名字重新编号，延迟栅格任务与竖排着重号的
+    /// 命令序号整体后移。旧协议没有裁剪指令，旧显示列表只保留 `keep` 选中的项。
+    /// 只用已有的 Push / Pop 指令，显示列表协议不变。
+    pub(crate) fn append_clipped(
+        &mut self,
+        mut other: Scene,
+        clip: Clip,
+        keep: impl Fn(&DisplayItem) -> bool,
+    ) {
+        #[cfg(all(windows, feature = "windows-skia"))]
+        let (isolate_scroll, vertical_marks) = (
+            other.isolate_scroll,
+            std::mem::take(&mut other.vertical_marks),
+        );
+        let legacy = std::mem::take(&mut other.legacy);
+        let commands = std::mem::take(&mut other.commands);
+        let images = std::mem::take(&mut other.images);
+        let families = std::mem::take(&mut other.families);
+        let rasters = std::mem::take(&mut other.rasters);
+        self.commands.push(Command::Push {
+            opacity: 1.,
+            clip: Some(clip),
+            fold: false,
+            transformed: false,
+        });
+        let base = self.commands.len();
+        for mut command in commands {
+            match &mut command {
+                Command::GlyphRun { font, .. } => {
+                    let family = &families[*font];
+                    *font = self
+                        .families
+                        .iter()
+                        .position(|f| f == family)
+                        .unwrap_or_else(|| {
+                            self.families.push(family.clone());
+                            self.families.len() - 1
+                        });
+                }
+                Command::Image { resource, .. } => {
+                    let src = &images[*resource];
+                    *resource = self
+                        .images
+                        .iter()
+                        .position(|s| s == src)
+                        .unwrap_or_else(|| {
+                            self.images.push(src.clone());
+                            self.images.len() - 1
+                        });
+                }
+                _ => {}
+            }
+            self.commands.push(command);
+        }
+        self.rasters.extend(
+            rasters
+                .into_iter()
+                .map(|(index, task)| (index + base, task)),
+        );
+        #[cfg(all(windows, feature = "windows-skia"))]
+        {
+            self.vertical_marks.extend(
+                vertical_marks
+                    .into_iter()
+                    .map(|(index, center)| (index + base, center)),
+            );
+            self.isolate_scroll |= isolate_scroll;
+        }
+        self.commands.push(Command::Pop);
+        self.legacy.extend(legacy.into_iter().filter(keep));
+    }
+
     pub fn background_item(&mut self, rect: Rect, radii: Radii, color: [u8; 4], transformed: bool) {
+        self.background_item_source(rect, radii, color, None, transformed);
+    }
+
+    /// 给 `start` 之后录下、尚无源色的盒与描边补上光栅流水线源色：颜色等于表中某个量化色时
+    /// 取对应的源色（见 docs/display.md「光栅流水线源色」）。边框按 Blink 展开成多条盒、分色带与
+    /// 点线描边，这些图元都用同一条边的颜色，Chrome 对它们一样按 `SkPaint` 的浮点色选绘制器；
+    /// 量化色只在本元素这一步的作用域内对应源色，不会误配别的元素。
+    pub(crate) fn fill_paint_sources(&mut self, start: usize, table: &[([u8; 4], [f32; 4])]) {
+        if table.is_empty() {
+            return;
+        }
+        let lookup = |color: &[u8; 4]| table.iter().find(|(c, _)| c == color).map(|(_, s)| *s);
+        for command in self.commands.iter_mut().skip(start) {
+            match command {
+                Command::Box { color, source, .. } | Command::Stroke { color, source, .. }
+                    if source.is_none() =>
+                {
+                    *source = lookup(color);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 同 [`Scene::background_item`]，并附上光栅流水线源色（`source`，见 docs/display.md）。
+    pub(crate) fn background_item_source(
+        &mut self,
+        rect: Rect,
+        radii: Radii,
+        color: [u8; 4],
+        source: Option<[f32; 4]>,
+        transformed: bool,
+    ) {
         let rect = if transformed { rect } else { snapped(rect, 1.) };
         self.box_item(rect, radii, None, color);
+        if let (Some(source), Some(Command::Box { source: slot, .. })) =
+            (source, self.commands.last_mut())
+        {
+            *slot = Some(source);
+        }
     }
 
     /// 同色边框保持一条命令。分色时只细分相邻边交界处，避免半透明角被画两遍。
+    /// 含点线、虚线、双线、groove、ridge 的边框先交给 border_line 按 Blink 的画法展开；
+    /// 只剩实线 / inset / outset 时按各边明暗后的颜色走实线路径。
     pub fn border_item(
         &mut self,
         rect: Rect,
         radii: Radii,
         widths: [f64; 4],
-        colors: [[u8; 4]; 4],
+        edges: [BorderEdge; 4],
         transformed: bool,
     ) {
-        // 变换已作用在局部 CSS 像素网格上，不能将映射后的半像素边缘再次取整。
-        let snap = |r| if transformed { r } else { snapped(r, 1.) };
-        let [t, r, b, l] = widths;
-        let inner = snap(Rect {
-            x: rect.x + l,
-            y: rect.y + t,
-            width: rect.width - l - r,
-            height: rect.height - t - b,
-        });
-        let rect = snap(rect);
-        let widths = [
-            inner.y - rect.y,
-            rect.x + rect.width - inner.x - inner.width,
-            rect.y + rect.height - inner.y - inner.height,
-            inner.x - rect.x,
-        ];
+        let (rect, widths) = snapped_border(rect, widths, transformed);
         let Some(first) = widths.iter().position(|w| *w > 0.) else {
+            return;
+        };
+        let Some(colors) = self.styled_border(rect, radii, widths, edges) else {
             return;
         };
         if (0..4).all(|i| widths[i] <= 0. || colors[i] == colors[first]) {
@@ -231,17 +701,23 @@ impl Scene {
                     clip: Some(Clip {
                         rect: band,
                         radii: [[0.; 2]; 4],
+                        transform: None,
                     }),
+                    fold: false,
+                    transformed: false,
                 });
                 self.commands.push(Command::Box {
                     rect,
                     radii,
                     widths: Some(widths),
                     color: colors[i],
+                    bleed: None,
+                    transformed: false,
+                    source: None,
                 });
                 self.commands.push(Command::Pop);
                 self.legacy.push(DisplayItem::FillRect {
-                    rect: band.into(),
+                    rect: band,
                     color: colors[i],
                 });
             }
@@ -351,14 +827,14 @@ impl Scene {
             radii,
             widths,
             color,
+            bleed: None,
+            transformed: false,
+            source: None,
         });
         self.legacy.push(match widths {
-            None => DisplayItem::FillRect {
-                rect: rect.into(),
-                color,
-            },
+            None => DisplayItem::FillRect { rect, color },
             Some(widths) => DisplayItem::BorderRect {
-                rect: rect.into(),
+                rect,
                 widths,
                 color,
             },
@@ -386,9 +862,12 @@ impl Scene {
             .into_iter()
             .enumerate()
             .peekable();
+        // 原命令下标 → 插入栅格资源后的下标。
+        let mut remap = Vec::with_capacity(pending.len());
         self.commands.reserve(pending.len() + self.rasters.len());
         for (index, task) in std::mem::take(&mut self.rasters) {
             while pending.peek().is_some_and(|(i, _)| *i < index) {
+                remap.push(self.commands.len());
                 self.commands.push(pending.next().unwrap().1);
             }
             let Some((rect, pixmap)) = task(dpr, viewport, mode)? else {
@@ -401,7 +880,30 @@ impl Scene {
             budget -= area;
             self.raster_tiles(rect, &pixmap)?;
         }
-        self.commands.extend(pending.map(|(_, cmd)| cmd));
+        for (_, cmd) in pending {
+            remap.push(self.commands.len());
+            self.commands.push(cmd);
+        }
+        // ClipLayer 包住的命令（背景盒之后到最后一条边框命令）里插进了背景图等栅格资源。
+        for (o, &p) in remap.iter().enumerate() {
+            let n = match self.commands.get(p) {
+                Some(Command::Box {
+                    bleed: Some(BoxBleed::ClipLayer { commands }),
+                    ..
+                }) => *commands,
+                _ => continue,
+            };
+            let Some(&end) = remap.get(o + n) else {
+                continue;
+            };
+            if let Some(Command::Box {
+                bleed: Some(BoxBleed::ClipLayer { commands }),
+                ..
+            }) = self.commands.get_mut(p)
+            {
+                *commands = end - p;
+            }
+        }
         Ok(())
     }
 
@@ -467,7 +969,10 @@ impl Scene {
                 clip: Some(Clip {
                     rect,
                     radii: [[0.; 2]; 4],
+                    transform: None,
                 }),
+                fold: false,
+                transformed: false,
             });
         }
         self.image(src, rect);
@@ -477,17 +982,69 @@ impl Scene {
     }
 
     pub fn image(&mut self, src: &str, rect: Rect) {
-        let resource = self
-            .images
+        let resource = self.resource(src);
+        self.commands.push(Command::Image { resource, rect });
+    }
+
+    /// 相同内容复用同一资源编号。
+    pub(crate) fn resource(&mut self, src: &str) -> usize {
+        self.images
             .iter()
             .position(|s| s == src)
             .unwrap_or_else(|| {
                 self.images.push(src.to_owned());
                 self.images.len() - 1
-            });
-        self.commands.push(Command::Image { resource, rect });
+            })
     }
-    pub fn text(&mut self, runs: &mut PaintRuns, id: NodeId) {
+
+    /// drawImageRect：按源矩形和插值质量绘制，见 [`Command::ImageRect`]。
+    pub(crate) fn image_rect(
+        &mut self,
+        src: &str,
+        rect: Rect,
+        source: Option<Rect>,
+        interpolation: Interpolation,
+    ) {
+        if !(rect.width > 0. && rect.height > 0.) {
+            return;
+        }
+        let resource = self.resource(src);
+        self.commands.push(Command::ImageRect {
+            resource,
+            rect,
+            source,
+            interpolation,
+        });
+    }
+
+    /// 平铺图片，见 [`Command::ImagePattern`]。
+    pub(crate) fn image_pattern(
+        &mut self,
+        src: &str,
+        area: Rect,
+        tile: Rect,
+        gap: [f64; 2],
+        source: Option<Rect>,
+        interpolation: Interpolation,
+    ) {
+        if !(area.width > 0. && area.height > 0. && tile.width > 0. && tile.height > 0.)
+            || gap.iter().any(|g| !g.is_finite() || *g < 0.)
+        {
+            return;
+        }
+        let resource = self.resource(src);
+        self.commands.push(Command::ImagePattern {
+            resource,
+            area,
+            tile,
+            gap,
+            source,
+            interpolation,
+        });
+    }
+    /// 带 `text-shadow` 的文字。与 Blink 逐个文字片段开带投影滤镜的图层一致，
+    /// 每个字形段和装饰线各占一个 `push_shadow` 图层；没有产出命令的图层不保留。
+    pub fn text_shadowed(&mut self, runs: &mut PaintRuns, id: NodeId, shadows: &[DropShadow]) {
         let Some(indices) = runs.indices.remove(&id) else {
             return;
         };
@@ -497,113 +1054,207 @@ impl Scene {
             let Some(item) = item.take() else {
                 continue;
             };
-            // 线性缩放或翻转时沿用已变换的矩形。普通平移则由 SVG 片段的锚点跟踪。
-            if let Some(vector) = runs.decoration_paths.remove(&index) {
-                if *linear == IDENTITY {
-                    if let Some(count) = vector.render(self, &item, self.dpr) {
-                        vector_end = index + count;
-                    }
+            let linear = *linear;
+            let layer = (!shadows.is_empty()).then(|| {
+                let start = (self.commands.len(), self.rasters.len());
+                self.commands.push(Command::PushShadow {
+                    shadows: shadows.to_vec(),
+                });
+                start
+            });
+            self.text_item(runs, index, linear, item, &mut vector_end);
+            if let Some((start, rasters)) = layer {
+                if self.commands.len() == start + 1 && self.rasters.len() == rasters {
+                    self.commands.pop();
+                } else {
+                    self.commands.push(Command::Pop);
                 }
             }
-            if index < vector_end {
-                self.legacy.push(item);
-                continue;
+        }
+    }
+
+    fn text_item(
+        &mut self,
+        runs: &mut PaintRuns,
+        index: usize,
+        linear: Linear,
+        item: DisplayItem,
+        vector_end: &mut usize,
+    ) {
+        let linear = &linear;
+        // 线性缩放或翻转时沿用已变换的矩形。普通平移则由 SVG 片段的锚点跟踪。
+        if let Some(vector) = runs.decoration_paths.remove(&index) {
+            if *linear == IDENTITY {
+                if let Some(count) = vector.render(self, &item, self.dpr) {
+                    *vector_end = index + count;
+                }
             }
-            match &item {
-                DisplayItem::GlyphRun {
-                    font_family,
-                    font_size,
-                    font_weight,
-                    color,
-                    glyphs,
-                    ..
-                } => {
-                    let font = self
-                        .families
-                        .iter()
-                        .position(|f| f == font_family)
-                        .unwrap_or_else(|| {
-                            self.families.push(font_family.clone());
-                            self.families.len() - 1
-                        });
-                    let line = runs
-                        .visual_lines
-                        .partition_point(|range| range.end <= index);
-                    if runs
-                        .visual_lines
-                        .get(line)
-                        .is_some_and(|range| range.contains(&index))
-                    {
-                        runs.emitted.push(EmittedGlyphs {
-                            line,
-                            visual: index,
-                            command: self.commands.len(),
-                            legacy: self.legacy.len(),
-                            raster: self.rasters.len(),
-                        });
-                    }
-                    #[cfg(all(windows, feature = "windows-skia"))]
-                    if let Some(center) = runs.vertical_marks.remove(&index) {
-                        self.vertical_marks.push((self.commands.len(), center));
-                    }
-                    self.commands.push(Command::GlyphRun {
+        }
+        if let Some(path) = runs.vertical_paths.remove(&index) {
+            if let (true, DisplayItem::TextDecoration { x, y, .. }) = (*linear == IDENTITY, &item) {
+                let rect = Rect {
+                    x: path.rect.x + x - path.anchor[0],
+                    y: path.rect.y + y - path.anchor[1],
+                    width: path.rect.width,
+                    height: path.rect.height,
+                };
+                self.image(&path.uri, rect);
+                *vector_end = index + path.count;
+            }
+        }
+        if index < *vector_end {
+            self.legacy.push(item);
+            return;
+        }
+        match &item {
+            DisplayItem::GlyphRun {
+                font_family,
+                font_size,
+                font_weight,
+                color,
+                glyphs,
+                source,
+                ..
+            } => {
+                let font = self
+                    .families
+                    .iter()
+                    .position(|f| f == font_family)
+                    .unwrap_or_else(|| {
+                        self.families.push(font_family.clone());
+                        self.families.len() - 1
+                    });
+                let line = runs
+                    .visual_lines
+                    .partition_point(|range| range.end <= index);
+                if runs
+                    .visual_lines
+                    .get(line)
+                    .is_some_and(|range| range.contains(&index))
+                {
+                    runs.emitted.push(EmittedGlyphs {
+                        line,
+                        visual: index,
+                        command: self.commands.len(),
+                        legacy: self.legacy.len(),
+                        raster: self.rasters.len(),
+                    });
+                }
+                #[cfg(all(windows, feature = "windows-skia"))]
+                if let Some(center) = runs.vertical_marks.remove(&index) {
+                    self.vertical_marks.push((self.commands.len(), center));
+                }
+                self.commands.push(Command::GlyphRun {
+                    font,
+                    font_size: *font_size,
+                    font_weight: *font_weight,
+                    color: *color,
+                    linear: *linear,
+                    glyphs: glyphs.clone(),
+                    source: *source,
+                });
+                // Blink 先填充后描边（`kFillStroke`）。
+                if let Some(&(width, stroke, stroke_source)) = runs.glyph_strokes.get(&index) {
+                    self.commands.push(Command::GlyphStroke {
                         font,
                         font_size: *font_size,
                         font_weight: *font_weight,
-                        color: *color,
+                        color: stroke,
+                        width,
                         linear: *linear,
                         glyphs: glyphs.clone(),
+                        source: stroke_source,
                     });
                 }
-                DisplayItem::TextDecoration {
-                    x,
-                    y,
-                    width,
-                    thickness,
-                    color,
-                } => {
-                    let clip = runs.ink_clips.remove(&index);
-                    let edge = |x: f64, clip: bool| {
-                        if clip {
-                            (x * self.dpr + 0.5).floor() / self.dpr
-                        } else {
-                            x
-                        }
-                    };
-                    let (left, right) = match clip {
-                        Some(InkClip::Segment([a, b])) => (edge(*x, a), edge(*x + *width, b)),
-                        Some(InkClip::Leading(offset)) => (*x, edge(*x + offset * linear[0], true)),
-                        None => (*x, *x + *width),
-                    };
-                    if right > left {
-                        self.commands.push(Command::Box {
-                            rect: Rect {
-                                x: left,
-                                // 实线矩形的 y 对齐独立于文字基线。不能把上标或
-                                // vertical-align 产生的分数偏移继续带入装饰线。
-                                y: if *linear == IDENTITY {
-                                    (*y + 0.5).floor()
-                                } else {
-                                    *y
-                                },
-                                width: right - left,
-                                height: *thickness,
-                            },
-                            radii: [[0.; 2]; 4],
-                            widths: None,
-                            color: *color,
-                        });
-                    }
-                    if matches!(clip, Some(InkClip::Leading(_))) {
-                        // 裁剪前的零宽占位仅用于追踪变换和盒位移，不向兼容显示列表输出。
-                        continue;
-                    }
-                }
-                _ => unreachable!("仅文字和装饰线在排版时记录"),
             }
-            self.legacy.push(item);
+            DisplayItem::TextDecoration {
+                x,
+                y,
+                width,
+                thickness,
+                color,
+                source,
+            } => {
+                if runs.vertical_rules.contains_key(&index) {
+                    // 竖排的线沿 y 延伸，线框的物理 x 等同横排的块向 y，按 CSS 像素吸附。
+                    self.commands.push(Command::Box {
+                        rect: Rect {
+                            x: if *linear == IDENTITY {
+                                (*x + 0.5).floor()
+                            } else {
+                                *x
+                            },
+                            y: *y,
+                            width: *width,
+                            height: *thickness,
+                        },
+                        radii: [[0.; 2]; 4],
+                        widths: None,
+                        color: *color,
+                        bleed: None,
+                        transformed: false,
+                        source: *source,
+                    });
+                    self.legacy.push(item);
+                    return;
+                }
+                let clip = runs.ink_clips.remove(&index);
+                let edge = |x: f64, clip: bool| {
+                    if clip {
+                        (x * self.dpr + 0.5).floor() / self.dpr
+                    } else {
+                        x
+                    }
+                };
+                let (left, right) = match clip {
+                    Some(InkClip::Segment([a, b])) => (edge(*x, a), edge(*x + *width, b)),
+                    Some(InkClip::Leading(offset)) => (*x, edge(*x + offset * linear[0], true)),
+                    None => (*x, *x + *width),
+                };
+                if right > left {
+                    self.commands.push(Command::Box {
+                        rect: Rect {
+                            x: left,
+                            // 实线矩形的 y 对齐独立于文字基线。不能把上标或
+                            // vertical-align 产生的分数偏移继续带入装饰线。
+                            y: if *linear == IDENTITY {
+                                (*y + 0.5).floor()
+                            } else {
+                                *y
+                            },
+                            width: right - left,
+                            height: *thickness,
+                        },
+                        radii: [[0.; 2]; 4],
+                        widths: None,
+                        color: *color,
+                        bleed: None,
+                        transformed: false,
+                        source: *source,
+                    });
+                }
+                if matches!(clip, Some(InkClip::Leading(_))) {
+                    // 裁剪前的零宽占位仅用于追踪变换和盒位移，不向兼容显示列表输出。
+                    return;
+                }
+            }
+            // ::first-line 的首行盒背景（Blink `LineBoxFragmentPainter`）随行内容记录。
+            DisplayItem::FillRect { rect, color } => {
+                self.commands.push(Command::Box {
+                    rect: *rect,
+                    radii: [[0.; 2]; 4],
+                    widths: None,
+                    color: *color,
+                    bleed: None,
+                    transformed: false,
+                    source: None,
+                });
+            }
+            _ => unreachable!("仅文字、装饰线与首行盒背景在排版时记录"),
         }
+        self.legacy.push(item);
     }
+
     pub fn frame(
         mut self,
         viewport: [f64; 2],
@@ -625,6 +1276,8 @@ impl Scene {
             // 半像素边框与文字的覆盖率都需要经历这一轮预乘颜色舍入。
             let backdrop = matches!(self.commands.first(),Some(Command::Box {
                 rect,color:[_,_,_,255],widths:None,radii,
+                source: None,
+                ..
             }) if rect.x==0. && rect.y==0. && rect.width>=viewport[0]
                 && rect.height>=viewport[1] && *radii==[[0.;2];4]);
             self.commands.insert(
@@ -632,10 +1285,14 @@ impl Scene {
                 Command::Push {
                     opacity: 1.,
                     clip: None,
+                    fold: false,
+                    transformed: false,
                 },
             );
             self.commands.push(Command::Pop);
         }
+        // cc 的单次绘制 alpha 折叠在最终命令表上标注（子帧嵌入、栅格资源插入之后）。
+        crate::paint_hints::annotate_folds(&mut self.commands);
         let fonts = self
             .families
             .into_iter()
@@ -643,10 +1300,26 @@ impl Scene {
                 let font = registry
                     .get(&family)
                     .ok_or_else(|| format!("字体未注册 {family}"))?;
+                let variations = font
+                    .instance
+                    .as_ref()
+                    .map(|instance| {
+                        instance
+                            .resolved_variations()
+                            .into_iter()
+                            .map(|(tag, value)| FontVariation {
+                                tag: String::from_utf8_lossy(&tag).into_owned(),
+                                value,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Ok::<_, String>(FontKey {
                     family,
                     face_index: font.face_index,
                     sha256: FontKey::digest(font),
+                    variations,
+                    synthetic_bold: font.synthetic_bold(),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -674,6 +1347,11 @@ pub(crate) struct PaintRuns {
     vertical_marks: BTreeMap<usize, [f64; 2]>,
     ink_clips: BTreeMap<usize, InkClip>,
     decoration_paths: BTreeMap<usize, crate::layout::decoration_paint::Vector>,
+    /// 字形 run 的描边宽度与颜色（`-webkit-text-stroke`）。
+    glyph_strokes: BTreeMap<usize, GlyphStrokePaint>,
+    /// 竖排装饰线；值为它跟随的字形 run，列原点吸附时一起平移。
+    vertical_rules: BTreeMap<usize, Option<usize>>,
+    vertical_paths: BTreeMap<usize, VerticalPath>,
     /// 横排字形段及其前后装饰。显式登记，避免将竖排和纵中横误当成普通横排。
     horizontal: Vec<(std::ops::Range<usize>, f64)>,
     /// 竖排各字形段的首字形相对整列起点的偏移。与横排基线独立，保留侧转文字的局部位置。
@@ -683,6 +1361,9 @@ pub(crate) struct PaintRuns {
     entries: Vec<(NodeId, Linear, Option<DisplayItem>)>,
     indices: BTreeMap<NodeId, Vec<usize>>,
 }
+/// 字形描边的宽度、量化色与光栅流水线源色。
+type GlyphStrokePaint = (f64, [u8; 4], Option<[f32; 4]>);
+
 /// 排版时的视觉顺序和两套输出中对应的槽位。不能跨越绘制层、延迟图片或行边界。
 struct EmittedGlyphs {
     line: usize,
@@ -696,6 +1377,32 @@ impl PaintRuns {
     #[cfg(all(windows, feature = "windows-skia"))]
     pub(crate) fn register_vertical_mark(&mut self, center: [f64; 2]) {
         self.vertical_marks.insert(self.entries.len(), center);
+    }
+
+    pub(crate) fn record_glyph_stroke(
+        &mut self,
+        index: usize,
+        width: f64,
+        color: [u8; 4],
+        source: Option<[f32; 4]>,
+    ) {
+        self.glyph_strokes.insert(index, (width, color, source));
+    }
+    /// 逐个列出字形 run 的槽位与所有者，供描边等按样式补登记。
+    pub(crate) fn glyph_runs(&self) -> Vec<(usize, NodeId)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (owner, _, item))| {
+                matches!(item, Some(DisplayItem::GlyphRun { .. })).then_some((i, *owner))
+            })
+            .collect()
+    }
+    pub(crate) fn register_vertical_rule(&mut self, index: usize, follows: Option<usize>) {
+        self.vertical_rules.insert(index, follows);
+    }
+    pub(crate) fn register_vertical_path(&mut self, index: usize, path: VerticalPath) {
+        self.vertical_paths.insert(index, path);
     }
 
     pub fn record_ink_clip(&mut self, index: usize, clip: InkClip) {
@@ -756,6 +1463,18 @@ impl PaintRuns {
             .push(self.entries.len());
         self.entries.push((owner, linear, Some(item)));
     }
+    /// 行内截断（`text-overflow` / line-clamp）需要就地隐藏一段区间内的字形与装饰线。
+    /// 置为 `None` 的项与 [`Self::discard`] 一样不再绘制。
+    pub(crate) fn items_mut(
+        &mut self,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (usize, &mut Option<DisplayItem>)> {
+        let start = range.start;
+        self.entries[range]
+            .iter_mut()
+            .enumerate()
+            .map(move |(i, (_, _, item))| (start + i, item))
+    }
     /// 中间的弹性项目重排时保留后续项目及其索引，避免撤销兄弟节点的绘制命令。
     pub fn discard(&mut self, range: std::ops::Range<usize>) {
         for (_, _, item) in &mut self.entries[range] {
@@ -793,11 +1512,49 @@ impl PaintRuns {
         }
     }
 
+    /// `sideways-lr` 的行内轴自下而上：把 `start` 起在排版阶段记录的文字与装饰线沿 y 轴镜像
+    /// （`y' = sum − y`）。侧转字形的线性变换同时把 `b`、`d` 取反（与 [`Self::transform`] 的
+    /// `sy = −1` 一致）；直立字形不翻转轮廓，只镜像原点。
+    pub fn mirror_y_from(&mut self, start: usize, sum: f64) {
+        for index in start..self.entries.len() {
+            let (_, linear, item) = &mut self.entries[index];
+            let Some(item) = item.as_mut() else {
+                continue;
+            };
+            let rotated = linear[1] != 0.0;
+            if rotated {
+                let [a, b, c, d] = *linear;
+                *linear = [a, -b, c, -d];
+            }
+            match item {
+                DisplayItem::GlyphRun {
+                    baseline_y, glyphs, ..
+                } => {
+                    // 竖排侧转 run 的 `baseline_y` 记的是物理 x 基线，不随 y 镜像。
+                    if !rotated {
+                        *baseline_y = sum - *baseline_y;
+                    }
+                    for g in glyphs {
+                        g.y = sum - g.y;
+                        if rotated {
+                            g.y_advance = -g.y_advance;
+                        }
+                    }
+                }
+                DisplayItem::TextDecoration { y, .. } => {
+                    *y = sum - *y;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// 先完成折叠、弹性布局及分栏平移，再在 CSS 像素上对齐基线。
     /// 整段只平移一次，保留基字与附标、装饰线的相对位置，不动 L1 几何。
     pub fn snap_line_origins(&mut self) {
         // 与 Blink ComputePhysicalBoxGeometry 一致，横竖排都只对齐物理 y 轴上的行框原点。
         // 先还原最终列顶再平移整段，不单独吸附每个字形，也不改变选择范围的几何。
+        let mut column_shift = BTreeMap::new();
         for (index, local_y) in std::mem::take(&mut self.vertical) {
             let Some(DisplayItem::GlyphRun { glyphs, .. }) = &mut self.entries[index].2 else {
                 continue;
@@ -807,6 +1564,16 @@ impl PaintRuns {
             let dy = (top + 0.5).floor() - top;
             for g in glyphs {
                 g.y += dy;
+            }
+            column_shift.insert(index, dy);
+        }
+        // 竖排装饰线与所属字形 run 同步平移。
+        for (&index, follows) in &self.vertical_rules {
+            let Some(dy) = follows.and_then(|run| column_shift.get(&run)) else {
+                continue;
+            };
+            if let Some(DisplayItem::TextDecoration { y, .. }) = &mut self.entries[index].2 {
+                *y += dy;
             }
         }
         for (range, local_baseline) in std::mem::take(&mut self.horizontal) {
@@ -843,6 +1610,15 @@ impl PaintRuns {
         }
         if !self.decoration_paths.is_empty() {
             self.decoration_paths.split_off(&n);
+        }
+        if !self.glyph_strokes.is_empty() {
+            self.glyph_strokes.split_off(&n);
+        }
+        if !self.vertical_rules.is_empty() {
+            self.vertical_rules.split_off(&n);
+        }
+        if !self.vertical_paths.is_empty() {
+            self.vertical_paths.split_off(&n);
         }
         while self.visual_lines.last().is_some_and(|range| range.end > n) {
             self.visual_lines.pop();
@@ -881,6 +1657,10 @@ impl PaintRuns {
                 Some(DisplayItem::TextDecoration { x, y, .. }) => {
                     *x += dx;
                     *y += dy;
+                }
+                Some(DisplayItem::FillRect { rect, .. }) => {
+                    rect.x += dx;
+                    rect.y += dy;
                 }
                 _ => {}
             }
@@ -921,7 +1701,15 @@ impl PaintRuns {
                     *width *= sx;
                     *thickness *= sy.abs();
                 }
-                _ => unreachable!("仅文字和装饰线在排版时记录"),
+                DisplayItem::FillRect { rect, .. } => {
+                    let (x0, x1) = (rect.x * sx + tx, (rect.x + rect.width) * sx + tx);
+                    let (y0, y1) = (rect.y * sy + ty, (rect.y + rect.height) * sy + ty);
+                    rect.x = x0.min(x1);
+                    rect.y = y0.min(y1);
+                    rect.width = (x1 - x0).abs();
+                    rect.height = (y1 - y0).abs();
+                }
+                _ => unreachable!("仅文字、装饰线与首行盒背景在排版时记录"),
             }
         }
     }
@@ -964,7 +1752,8 @@ mod ink_tests {
                 frame.commands[usize::from(outside)],
                 Command::Push {
                     opacity: 1.,
-                    clip: None
+                    clip: None,
+                    ..
                 }
             ));
             assert!(matches!(frame.commands.last(), Some(Command::Pop)));
@@ -984,11 +1773,12 @@ mod ink_tests {
                 width: 0.,
                 thickness: 1.,
                 color: [0, 0, 0, 255],
+                source: None,
             },
         ));
         // 模拟弹性布局中的最终平移。遮挡区的左界投到 20，而线起点在 19.96875。
         runs.translate_lines(0..1, 20. - 2. / 64., 4.);
-        scene.text(&mut runs, 0);
+        scene.text_shadowed(&mut runs, 0, &[]);
         assert!(scene.legacy.is_empty());
         let [Command::Box { rect, .. }] = scene.commands.as_slice() else {
             panic!("应保留裁剪处的首像素")

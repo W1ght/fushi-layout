@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>flex-wrap: wrap-reverse 的行序与交叉轴起止互换（CSS Flexbox 1 §5.2 / §8.3）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.box { display: flex; flex-wrap: wrap-reverse; width: 200px; border: 1px solid; margin-bottom: 8px; row-gap: 5px; }
+.box > div { width: 70px; border: 1px solid; }
+.tall { height: 46px; }
+.fs { align-items: flex-start; } .st { align-items: start; } .fe { align-items: flex-end; } .en { align-items: end; } .ce { align-items: center; }
+.fixed { height: 140px; }
+.fixed.ac-start { align-content: start; } .fixed.ac-fs { align-content: flex-start; } .fixed.ac-sb { align-content: space-between; }
+.max > div { max-height: 20px; }
+.rev { flex-direction: row-reverse; }
+</style>
+</head>
+<body>
+<div class="box"><div class="tall">one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box fs"><div class="tall">one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box st"><div class="tall">one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box fe"><div class="tall">one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box en"><div class="tall">one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box ce"><div class="tall">one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box fixed ac-start"><div>one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box fixed ac-fs"><div>one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box fixed ac-sb"><div>one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box max"><div class="tall">one</div><div>two</div><div>three</div><div>four</div></div>
+<div class="box rev"><div>one</div><div>two</div><div>three</div><div>four</div></div>
+</body>
+</html>

@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>text-overflow 按整形簇截断：连字整体舍弃、基字与组合附标同进同退、RTL 连写</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 20px; }
+.ar { font-family: var(--fl-font-arabic); }
+.t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border: 1px solid #999; margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<div class="t" style="width:58px">office affinity</div>
+<div class="t" style="width:64px">offline fiddle</div>
+<div class="t" style="width:70px">waffle shuffle</div>
+<div class="t" style="width:60px">cafe&#x301; re&#x301;sume&#x301; na&#x308;ive</div>
+<div class="t" style="width:52px">a&#x323;&#x302;e&#x323;&#x302;o&#x323;&#x302;u&#x31b;&#x309;</div>
+<div class="t" style="width:66px">Z&#x30c;&#x327;e&#x306;&#x328;n&#x303;i&#x308;t&#x30c;h&#x327;</div>
+<div class="t ar" style="width:70px" dir="rtl" lang="ar">&#x645;&#x64e;&#x639;&#x652;&#x646;&#x64e;&#x649; &#x627;&#x644;&#x652;&#x643;&#x64e;&#x644;&#x650;&#x645;&#x64e;&#x629;</div>
+<div class="t" style="width:12px">ffi</div>
+</body>
+</html>

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS Transforms 2：3D 函数、perspective、preserve-3d 与 backface-visibility 的展平绘制</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 30px; font-family: var(--fl-font-latin); font-size: 14px; }
+.stage { width: 200px; height: 90px; margin-bottom: 20px; border: 1px dashed #999; }
+.face { width: 120px; height: 40px; margin: 20px 30px; background: #c9d8f5; border: 2px solid #23458a; }
+/* 1. 无透视的 3D 旋转等价于压缩（展平后是 2D 仿射）。 */
+.flat-y { transform: rotateY(60deg); }
+.flat-x { transform: rotateX(70deg); }
+/* 2. 父元素的 perspective 与 perspective-origin 作用于子元素。 */
+.persp { perspective: 200px; }
+.persp-origin { perspective: 150px; perspective-origin: 0 0; }
+.tilt { transform: rotateY(45deg); }
+/* 3. perspective() 函数与 translateZ：靠近观察者时放大。 */
+.closer { transform: perspective(300px) translateZ(60px); }
+/* 4. rotate3d 与 matrix3d。 */
+.r3d { transform: perspective(400px) rotate3d(1, 1, 0, 40deg); }
+.m3d { transform: matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,-0.004, 0,0,0,1) rotateX(30deg); }
+/* 5. preserve-3d：子元素的 translateZ 在父元素的 3D 空间里累积，再由祖先的透视投影。 */
+.ctx { perspective: 250px; }
+.p3d { transform-style: preserve-3d; transform: rotateY(30deg); width: 140px; height: 50px; background: #eee; }
+.lift { transform: translateZ(40px); width: 60px; height: 24px; background: #f4c1c1; }
+/* 6. 平面化：父元素不保留 3D 时，子元素的 z 位移被展平，不受祖先透视影响。 */
+.flatctx { transform: rotateY(30deg); width: 140px; height: 50px; background: #eee; }
+/* 7. backface-visibility: hidden 的背面不绘制，但 getBoundingClientRect 仍是变换后的包围盒。 */
+.back { transform: rotateY(180deg); backface-visibility: hidden; }
+.back-visible { transform: rotateY(180deg); }
+</style>
+</head>
+<body>
+<div class="stage"><div class="face flat-y">rotateY</div></div>
+<div class="stage"><div class="face flat-x">rotateX</div></div>
+<div class="stage persp"><div class="face tilt">perspective</div></div>
+<div class="stage persp-origin"><div class="face tilt">origin 0 0</div></div>
+<div class="stage"><div class="face closer">closer</div></div>
+<div class="stage"><div class="face r3d">rotate3d</div></div>
+<div class="stage"><div class="face m3d">matrix3d</div></div>
+<div class="stage ctx"><div class="p3d"><div class="lift">lifted</div></div></div>
+<div class="stage ctx"><div class="flatctx"><div class="lift">flattened</div></div></div>
+<div class="stage"><div class="face back">hidden back</div></div>
+<div class="stage"><div class="face back-visible">visible back</div></div>
+</body>
+</html>

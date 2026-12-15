@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/text-wrap-pretty,latin/line-break">
+<title>Latin text-wrap: pretty (short last line, last four lines, hyphens, justify, br)</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.p { text-wrap: pretty; }
+.s { text-wrap-style: pretty; }
+.w9 { width: 9em; } .w13 { width: 13em; } .w17 { width: 17em; } .w24 { width: 24em; }
+.indent { text-indent: 2em; }
+.just { text-align: justify; }
+.h { hyphens: auto; }
+</style>
+</head>
+<body>
+<p class="p w13">The quiet harbour town woke slowly under a pale grey sky.</p>
+<p class="p w17">Every morning the baker opened his shop before the fishing boats returned to the harbour, and so he waited.</p>
+<p class="s w9">Small widths leave little room to move words.</p>
+<p class="p w24">A much longer paragraph keeps the greedy breaks for its early lines, because only the last four lines of each paragraph are scored, while the final lines are rearranged so that the paragraph does not end with one word.</p>
+<p class="p w13 indent">Indented first lines are part of the scored window when the paragraph is short enough.</p>
+<p class="p w17 just">Justified pretty text uses a smaller hyphen penalty and no line penalty when scoring the candidate breaks.</p>
+<p class="p w13">First paragraph ends here with words.<br>Second paragraph is scored on its own as well, ending short.</p>
+<p class="p w13 h" lang="en">Considerable hyphenation opportunities internationalize typographical arrangements.</p>
+<p class="p w17">A last line that already has several words stays as the greedy algorithm left it.</p>
+<p class="p w9">Unbreakableextraordinarilylongword makes the line overflow.</p>
+</body>
+</html>

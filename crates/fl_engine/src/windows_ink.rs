@@ -42,7 +42,18 @@ impl Ink {
             Entry::Vacant(e) => {
                 let base = FontMgr::new()
                     .new_from_data(Data::new_copy(&source.data), source.face_index)?;
-                e.insert(windows_face::weighted(&base, source.face_index, run.weight).ok()?)
+                // 字体匹配实例自带完整坐标，与整形和绘制用同一组轴值。
+                e.insert(
+                    match &source.instance {
+                        Some(instance) => windows_face::instanced(
+                            &base,
+                            source.face_index,
+                            &instance.resolved_variations(),
+                        ),
+                        None => windows_face::weighted(&base, source.face_index, run.weight),
+                    }
+                    .ok()?,
+                )
             }
         };
         let mut font = Font::new(face.clone(), cached_font_size(run.size) as f32);

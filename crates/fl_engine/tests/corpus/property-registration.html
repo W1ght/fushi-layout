@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>@property：inherits 决定是否继承、初始值、不匹配语法时回退、长度计算值先换成 px 再继承、非法注册被忽略</title>
+<style>
+@property --w-local {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 15px;
+}
+@property --w-inherit {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 25px;
+}
+@property --size {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+/* 初始值依赖上下文（em），整条注册无效，--bad 仍是未注册属性。 */
+@property --bad {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 2em;
+}
+body { margin: 0; }
+div { height: 8px; margin-bottom: 2px; background: #888; }
+.parent { --w-local: 99px; --w-inherit: 35px; height: auto; background: none; }
+/* 不继承：子元素拿到初始值 15px；继承：子元素拿到 35px。 */
+.c1 { width: var(--w-local); }
+.c2 { width: var(--w-inherit); }
+/* 值不匹配 <length>：按 unset，可继承属性取父值 35px。 */
+.c3 { --w-inherit: red; width: var(--w-inherit); }
+/* 未声明处取初始值。 */
+.c4 { width: var(--w-local); }
+/* 计算值：2em 在字号 20px 的元素上算成 40px，再被字号 10px 的子元素继承为 40px。 */
+.em { font-size: 20px; --size: 2em; height: auto; background: none; }
+.em > div { font-size: 10px; width: var(--size); }
+/* 未注册时 2em 原样继承，在子元素上按子元素字号算：20px。 */
+.em2 { font-size: 20px; --raw: 2em; height: auto; background: none; }
+.em2 > div { font-size: 10px; width: var(--raw); }
+/* 无效注册：--bad 未注册，照常继承。 */
+.bad { --bad: 45px; height: auto; background: none; }
+.bad > div { width: var(--bad, 1px); }
+</style>
+</head>
+<body>
+<div class="parent"><div class="c1"></div><div class="c2"></div><div class="c3"></div></div>
+<div class="c4"></div>
+<div class="em"><div></div></div>
+<div class="em2"><div></div></div>
+<div class="bad"><div></div></div>
+</body>
+</html>

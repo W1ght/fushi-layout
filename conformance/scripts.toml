@@ -38,8 +38,21 @@ features = [
   "combining-marks",     # 越南语叠加声调符、组合附加符定位
   "text-transform",      # 土耳其语 i/İ 等按 lang 的大小写映射
   "text-decoration",     # 下划线 / 删除线 / text-underline-position
+  "text-decoration-geometry", # 粗细、偏移、线型、skip-ink、跨盒传播（Blink DecorationGeometry）
+  "text-stroke",         # -webkit-text-stroke
   "letter-word-spacing",
   "text-align-justify",
+  "text-wrap-balance",   # text-wrap: balance（Blink 打分断行 / 二分平衡宽度）
+  "text-wrap-pretty",    # text-wrap: pretty（段末至多 4 行的打分断行）
+  "max-inline-size",     # flex 项（主轴冻结 / 交叉轴）与 inline-block 的行内轴上限及内在尺寸贡献
+  "opentype-features",   # font-kerning / font-variant-* / font-feature-settings / 合成小型大写
+  "font-matching",       # @font-face 描述符匹配、合成粗斜体、可变轴与光学尺寸
+  "positioning",         # 定位：包含块（ComputeIsFixedContainer 等）、静态位置、sticky、过约束 inset
+  "overflow-clip",       # overflow: clip / hidden 裁剪、overflow-clip-margin、paint 包含裁剪
+  "scrollbar-gutter",    # scrollbar-gutter / scrollbar-width 占位（块、弹性、网格、表格）
+  "text-overflow",       # text-overflow 省略号 / 字符串（LineTruncator，按簇截断）
+  "line-clamp",          # -webkit-line-clamp 旧式截断与 display: -webkit-box
+  "containment",         # contain size / inline-size / layout / paint、content-visibility
 ]
 owners = []
 
@@ -59,6 +72,7 @@ features = [
   "line-break",
   "text-align-justify",  # kashida 之外的拉伸对齐
   "numerals",            # 阿拉伯-印度数字与 bidi
+  "unicode-bidi",        # 行内 isolate / embed / bidi-override / isolate-override / plaintext 与 bdi / bdo
 ]
 owners = []
 
@@ -83,15 +97,40 @@ features = [
   "kinsoku",             # 行首行尾禁则（line-break: strict/normal/loose）
   "punctuation-trim",    # 标点挤压（text-spacing-trim）
   "tate-chu-yoko",       # 纵中横 text-combine-upright
+  "text-orientation",    # text-orientation mixed / upright / sideways 与竖排 central / alphabetic 基线
+  "sideways-writing-mode", # writing-mode: sideways-rl / sideways-lr
   "emphasis-marks",      # 着重号 text-emphasis
+  "emphasis-styles",     # 着重号全部形状、填充、字符串与位置组合（含竖排、纵中横）
+  "vertical-decoration", # 竖排装饰线：over/under 互换、left/right、线型
   "font-fallback",
+  "text-wrap-balance",   # text-wrap: balance（含 ruby 时走二分平衡宽度）
+  "text-wrap-pretty",    # text-wrap: pretty
+  "orthogonal-max-inline-size",  # 正交流里 max-inline-size 百分比按子盒行内轴方向的包含块尺寸解析
+  "counter-styles",      # 漢数字・かな計数器様式（CSS Counter Styles 3 §7.1.2）与鉤括弧引号
+  "line-edge-trim",      # text-spacing-trim 段首 / 折行行首 / 行末挤压（trim-start、space-first）
+  "text-autospace",      # 表意文字与西文字母、数字之间的自动间距
+  "text-align-justify",  # 两端对齐的字间扩展（text-justify）
+  "opentype-features",   # font-variant-east-asian、palt/vpal、竖排 vkrn / vert
+  "text-overflow",       # 竖排 text-overflow（行内轴为 y）
+  "line-clamp",          # 竖排 -webkit-line-clamp（截断列的块轴结束边定自动宽度）
 ]
 owners = []
 
 [scripts.han-simplified]
 name = "Han (Simplified Chinese)"
 tier = 0
-features = ["horizontal", "vertical", "ruby", "kinsoku", "punctuation-trim", "font-fallback"]
+features = [
+  "horizontal",
+  "vertical",
+  "ruby",
+  "kinsoku",
+  "punctuation-trim",
+  "font-fallback",
+  "counter-styles",      # simp-chinese-* 计数器样式（CSS Counter Styles 3 §7.1.3）与引号
+  "line-edge-trim",
+  "text-autospace",
+  "text-align-justify",
+]
 owners = []
 
 [scripts.han-traditional]
@@ -104,13 +143,24 @@ features = [
   "ruby",
   "kinsoku",
   "font-fallback",
+  "counter-styles",      # cjk-ideographic / trad-chinese-* / 地支天干计数器样式与引号
+  "line-edge-trim",
+  "text-autospace",
+  "text-align-justify",
 ]
 owners = []
 
 [scripts.hangul]
 name = "Hangul"
 tier = 0
-features = ["horizontal", "vertical", "word-break-keep-all", "line-break", "font-fallback"]
+features = [
+  "horizontal",
+  "vertical",
+  "word-break-keep-all",
+  "line-break",
+  "font-fallback",
+  "counter-styles",      # korean-* 计数器样式（CSS Counter Styles 3 §7.1.1）
+]
 owners = []
 
 # ---------------- tier 1 ----------------
@@ -178,7 +228,11 @@ features = ["shaping", "line-break"]
 [scripts.mongolian]
 name = "Mongolian"
 tier = 1
-features = ["vertical", "joining"]
+features = [
+  "vertical",
+  "joining",
+  "max-inline-size",     # vertical-lr 块、inline-block、flex 项与正交子块的行内轴上限
+]
 
 [scripts.greek]
 name = "Greek"
@@ -203,4 +257,4 @@ features = ["line-break"]
 [scripts.emoji]
 name = "Emoji"
 tier = 1
-features = ["zwj-sequences", "variation-selectors", "font-fallback"]
+features = ["zwj-sequences", "variation-selectors", "font-fallback", "bitmap-glyphs"]

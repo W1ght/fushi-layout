@@ -1,17 +1,51 @@
-//! 兼容输出与 fl-tree/1 适配层。只有导出时才计算元素路径、文本下标和转储元数据。
+//! 兼容输出与 fl-tree/2 适配层。只有导出时才计算元素路径、文本下标和转储元数据。
+//!
+//! 这是 fl_engine 里唯一依赖 `fl_tree` 的模块（Issue #58）：布局只产出引擎自己的
+//! [`FragmentTree`]，对照格式的类型与版本号都只在这里出现。
 
 use crate::display_list::DisplayList;
 use crate::dom::{NodeId, NodeKind};
 use crate::fragments::{FragmentTree, Rect};
 use crate::layout::LayoutConfig;
-pub(crate) use fl_tree::Rect as LegacyRect;
 use fl_tree::{BoxNode, Cluster, DumpMeta, LayoutDump, Size, TextRun, SCHEMA};
 
-/// 排版引擎完整输出：显示列表 + L1 布局树转储。
+/// 排版引擎完整输出：显示列表 + L1 布局树转储 + 脚本几何补充。
 #[derive(Debug, Clone)]
 pub struct LayoutOutput {
     pub display_list: DisplayList,
     pub layout_dump: LayoutDump,
+    /// 按绘制顺序排列的命中区域。带旋转、斜切或透视的元素按变换后的实际形状命中，
+    /// 而不是 `layout_dump` 里的轴对齐包围盒（CSS Transforms 1 §6）。
+    pub hit_map: crate::transform3d::HitMap,
+    /// 不进 `fl-tree` 公共契约（`crates/fl_tree`）的补充几何，供脚本的 CSSOM View 查询（`script_layout.rs`）。
+    pub script_geometry: ScriptGeometry,
+}
+
+/// 脚本几何补充，键为源 DOM 节点（排版前的文档节点，生成内容不在其中）。
+#[derive(Debug, Clone, Default)]
+pub struct ScriptGeometry {
+    /// 跨多个片段的盒的各片段 border box：行内元素折行时每个行盒片段一个（含首尾片段的
+    /// 行内边距 / 边框，即 Blink `LayoutInline::AbsoluteQuads` 的逐片段矩形），块盒跨列时
+    /// 每列一个。只有一个片段的盒不列出（`getClientRects` 用 border box）。
+    pub fragments: std::collections::BTreeMap<NodeId, Vec<Rect>>,
+    /// 滚动容器实际采用的滚动偏移（夹取后），见 `scroll_offset.rs`。
+    pub scroll_offsets: std::collections::BTreeMap<NodeId, [f64; 2]>,
+    /// 各滚动容器的滚动位置取值区间 `[[x_min, x_max], [y_min, y_max]]`（滚动原点在右 / 下侧的
+    /// 轴取非正值，见 `scroll_offset::scroll_origin`）。
+    pub scroll_ranges: std::collections::BTreeMap<NodeId, [[f64; 2]; 2]>,
+    /// 各滚动容器的可滚动溢出尺寸（`scrollWidth` / `scrollHeight`，Blink
+    /// `PaintLayerScrollableArea::ScrollWidth`）。
+    pub scroll_sizes: std::collections::BTreeMap<NodeId, [f64; 2]>,
+    /// 各滚动容器的滚动条与稳定槽（物理上、右、下、左；只列非零的），见 `scroll_offset.rs`。
+    pub scrollbars: std::collections::BTreeMap<NodeId, [f64; 4]>,
+    /// 视觉变换（`transform` 及独立变换属性）作用之前的 border box（已含滚动平移）。CSS Transforms 1
+    /// §1：变换不影响布局，`offset*` / `client*` 与 `width` / `height` 的已解析值取布局盒（Blink
+    /// `LayoutBox` 的几何），只有 `getBoundingClientRect` / `getClientRects` 取变换后的包围盒。
+    pub layout_rects: std::collections::BTreeMap<NodeId, Rect>,
+    /// 视口实际采用的滚动位置（`window.scrollX` / `scrollY`）。
+    pub viewport_scroll: [f64; 2],
+    /// 视口的滚动位置取值区间。
+    pub viewport_scroll_range: [[f64; 2]; 2],
 }
 
 impl From<Rect> for fl_tree::Rect {
@@ -83,7 +117,10 @@ fn build_box_node(tree: &mut FragmentTree<'_>, id: NodeId, path: String) -> BoxN
             }
             NodeKind::Element { .. } => {
                 // 标记层序的元素不计入路径，文本下标仍按全部 DOM 子节点计算。
-                if dom.attr(child, "data-fl-matrix-layer-order").is_some() {
+                if dom
+                    .attr(child, crate::script_layout::MATRIX_LAYER_MARKER)
+                    .is_some()
+                {
                     continue;
                 }
                 let index = children.len();
@@ -97,10 +134,16 @@ fn build_box_node(tree: &mut FragmentTree<'_>, id: NodeId, path: String) -> BoxN
             _ => {}
         }
     }
+    // 逐段矩形（Issue #43）：两段及以上才输出，与参考端 `getClientRects().length > 1` 的规则一致。
+    let fragments = match tree.box_fragments.remove(&id) {
+        Some(parts) if parts.len() >= 2 => parts.into_iter().map(Into::into).collect(),
+        _ => Vec::new(),
+    };
     BoxNode {
         path,
         tag: dom.tag_name(id).unwrap_or_default().to_owned(),
         rect: tree.box_rects.get(&id).copied().unwrap_or_default().into(),
+        fragments,
         texts,
         children,
     }
@@ -139,6 +182,7 @@ mod tests {
             dom: &dom,
             root,
             box_rects: BTreeMap::from([(p, first)]),
+            box_fragments: BTreeMap::new(),
             text_clusters: BTreeMap::from([(
                 text,
                 TextNodeClusters {
@@ -153,6 +197,8 @@ mod tests {
             viewport_width: 360.0,
             viewport_height: 640.0,
             device_pixel_ratio: 2.0,
+            scrollbar_theme: Default::default(),
+            mode: crate::document_mode::DocumentMode::NoQuirks,
         };
         let exported = dump(&cfg, tree);
         let parsed = LayoutDump::from_json(&exported.to_json()).unwrap();
@@ -177,5 +223,64 @@ mod tests {
         assert_eq!(clusters[1].offset, 2);
         assert_eq!(clusters[1].text, "e\u{301}");
         assert_eq!(clusters[1].rects, [first.into(), second.into()]);
+    }
+
+    #[test]
+    fn exports_box_fragments_only_when_split() {
+        let dom = DomTree::parse("<html><body><span>a</span><b>b</b></body></html>");
+        let root = dom.document_element().unwrap();
+        let body = dom.node(root).children[1];
+        let span = dom.node(body).children[0];
+        let bold = dom.node(body).children[1];
+        let line1 = Rect {
+            x: 100.0,
+            y: 0.0,
+            width: 20.0,
+            height: 18.0,
+        };
+        let line2 = Rect {
+            x: 0.0,
+            y: 18.0,
+            width: 40.0,
+            height: 18.0,
+        };
+        let union = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 120.0,
+            height: 36.0,
+        };
+        let tree = FragmentTree {
+            dom: &dom,
+            root,
+            box_rects: BTreeMap::from([(span, union), (bold, line1)]),
+            box_fragments: BTreeMap::from([(span, vec![line1, line2]), (bold, vec![line1])]),
+            text_clusters: BTreeMap::new(),
+        };
+        let cfg = LayoutConfig {
+            case_id: "fragments.html".to_owned(),
+            variant: "w360-h640-dpr2-f16-lhnormal-hor-light-s1".to_owned(),
+            viewport_width: 360.0,
+            viewport_height: 640.0,
+            device_pixel_ratio: 2.0,
+            scrollbar_theme: Default::default(),
+            mode: crate::document_mode::DocumentMode::NoQuirks,
+        };
+        let exported = dump(&cfg, tree);
+        let json = exported.to_json();
+        let parsed = LayoutDump::from_json(&json).unwrap();
+        let body = &parsed.root.children[1];
+        // 行序保留：第一段在第一行行尾，第二段在下一行行首。
+        assert_eq!(
+            body.children[0].fragments,
+            [fl_tree::Rect::from(line1), fl_tree::Rect::from(line2)]
+        );
+        assert_eq!(Rect::from(body.children[0].rect), union);
+        // 只有一段时省略，读回后仍视为 rect 这一段。
+        assert!(body.children[1].fragments.is_empty());
+        assert_eq!(
+            body.children[1].fragment_rects(),
+            [fl_tree::Rect::from(line1)]
+        );
     }
 }

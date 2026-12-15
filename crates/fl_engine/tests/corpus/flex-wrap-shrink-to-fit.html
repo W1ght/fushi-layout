@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>多行弹性容器在收缩适应上下文中的内在宽度（Blink ComputeMinMaxSizeOfRowContainer：未启用 max-content-sizing 时不按约束宽度预先分行）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.box { width: 230px; border: 1px dotted; margin-bottom: 8px; }
+.ib { display: inline-block; border: 1px dashed; }
+.float { float: left; border: 1px dashed; }
+.clear { clear: both; }
+.f { display: flex; flex-wrap: wrap; }
+.f > div { width: 90px; border: 1px solid; box-sizing: border-box; }
+.gap { gap: 6px 10px; }
+.fixed > div { flex: 0 0 70px; }
+.rev { flex-wrap: wrap-reverse; }
+.v { writing-mode: vertical-rl; height: 160px; }
+.v > div { width: auto; height: 70px; }
+</style>
+</head>
+<body>
+<div class="box"><div class="ib"><div class="f"><div>one</div><div>two</div><div>three</div></div></div></div>
+<div class="box"><div class="ib"><div class="f gap"><div>alpha</div><div>beta</div><div>gamma</div></div></div></div>
+<div class="box"><div class="float"><div class="f fixed"><div>first</div><div>second</div><div>third</div><div>fourth</div></div></div><div class="clear"></div></div>
+<div class="box"><div class="ib"><div class="f rev"><div>north</div><div>south</div><div>east</div></div></div></div>
+<div class="box"><div class="ib"><div class="f"><div>only one</div></div></div></div>
+<div class="v"><div class="f"><div>上</div><div>中</div><div>下</div></div></div>
+</body>
+</html>

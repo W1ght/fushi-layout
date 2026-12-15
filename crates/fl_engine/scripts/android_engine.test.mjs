@@ -10,7 +10,7 @@ test('设备 shell 单引号转义', () => {
 test('产物目录取自全部输出旗标，去重排序；绝对路径与反斜杠报错', () => {
   const dirs = outputDirs([
     ['x.html', '--out', 'o/default/v/a.l1.json', '--png-out', 'o/default/v/a.png', '--case-id', 'x.html'],
-    ['y.html', '--frame-out', 'o/directwrite/v/sub/y.frame.json', '--display-list-out', 'o/default/v/a.dl.json'],
+    ['y.html', '--frame-out', 'o/directwrite/v/sub/y.frame.json', '--png-out', 'o/default/v/a.png'],
   ]);
   assert.deepEqual(dirs, ['o/default/v', 'o/directwrite/v/sub']);
   assert.throws(() => outputDirs([['--out', '/abs/a.json']]), /相对仓库根/);

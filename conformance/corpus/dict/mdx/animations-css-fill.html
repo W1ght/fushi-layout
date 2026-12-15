@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/animations">
+<!--
+  原创用例：CSS 动画（@keyframes）在静止状态下的取值。参考端结算后对有限动画调用 finish()，取播完后的状态
+  （含 fill-mode）；引擎按同一语义取样：本地时间 = 结束时刻。每行一个机制：
+  - #a：forwards 填充，ease-in-out，终值 160px；
+  - #b：1.25 次迭代，停在第二次迭代的 25%（linear）→ 40px；
+  - #c：偶数次 alternate，终点回到 from → 0；
+  - #d：steps(4) 与 1.6 次迭代：第二次迭代的 60% 落在第 2 级 → 80px；
+  - #e：中间关键帧 + cubic-bezier 关键帧缓动，0.5 次迭代停在 40%–100% 区间内；
+  - #f：linear() 折线缓动，0.5 次迭代；
+  - #g：从一开始暂停、延迟期间的 backwards 填充 → 0；
+  - #h：没有 fill，播完不起效 → 声明值 33px；
+  - #i：-webkit- 前缀的 @keyframes 与简写，颜色终值；
+  - #j：margin 与 transform 列表（translateX + scale）从底层值插值到终值；
+  - #k：两条动画（reverse + 0.5 次迭代的颜色插值）同时起效；
+  - #l：!important 声明高于动画来源层 → 5px；
+  - #m：行内文字的 color 动画，终值红色。
+-->
+<title>MDX entry: CSS animation end states</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 14px; line-height: 16px }
+.r { height: 10px; margin: 2px 0; width: 20px; background-color: #1d4e89 }
+@keyframes widen { from { width: 0 } to { width: 160px } }
+@keyframes widen-mid { 0% { width: 10px } 40% { width: 90px; animation-timing-function: cubic-bezier(.1, .7, .3, 1) } 100% { width: 40px } }
+@-webkit-keyframes tint { from { background-color: #c0392b } to { background-color: #2e86c1 } }
+@keyframes shift { to { margin-left: 64px; transform: translateX(12px) scale(1.5) } }
+@keyframes ink { from { color: #1d4e89 } to { color: #c0392b } }
+#a { animation: widen 1s ease-in-out forwards }
+#b { animation: widen 1s linear 1.25 forwards }
+#c { animation: widen 1s linear 2 alternate both }
+#d { animation: widen 1s steps(4) 1.6 forwards }
+#e { animation: widen-mid 1s linear .5 forwards }
+#f { animation: widen 2s linear(0, 0.25 50%, 1) .5 forwards }
+#g { animation: widen 1s 2s paused backwards }
+#h { width: 33px; animation: widen 1s }
+#i { -webkit-animation: tint 1s forwards }
+#j { animation: shift .5s ease forwards }
+#k { animation: widen 1s reverse forwards, tint 1s linear .5 both }
+#l { width: 5px !important; animation: widen 1s forwards }
+#m { animation: ink 300ms forwards }
+</style>
+</head>
+<body>
+<div class="r" id="a"></div>
+<div class="r" id="b"></div>
+<div class="r" id="c"></div>
+<div class="r" id="d"></div>
+<div class="r" id="e"></div>
+<div class="r" id="f"></div>
+<div class="r" id="g"></div>
+<div class="r" id="h"></div>
+<div class="r" id="i"></div>
+<div class="r" id="j"></div>
+<div class="r" id="k"></div>
+<div class="r" id="l"></div>
+<p>headword <span id="m">label</span> sense</p>
+</body>
+</html>

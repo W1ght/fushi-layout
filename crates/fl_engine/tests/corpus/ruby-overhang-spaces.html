@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ruby-overhang: spaces 只探入空格与可挤压的标点</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-japanese); font-size: 16px; }
+p { margin: 0 0 8px; }
+.h rt { font-size: 100%; }
+.sp ruby { ruby-overhang: spaces; }
+.st ruby { ruby-align: start; }
+.ce ruby { ruby-align: center; }
+.none ruby { ruby-overhang: none; }
+.pre { white-space: pre; }
+</style>
+</head>
+<body>
+<!-- 相邻是假名：spaces 不探出（auto 对照行会探出）。 -->
+<p class="h">風<ruby>傘<rt>からかさ</rt></ruby>風</p>
+<p class="h sp">風<ruby>傘<rt>からかさ</rt></ruby>風</p>
+<!-- 相邻是全角空格：探入空格，不受注音半字宽限制。 -->
+<p class="h sp">風　<ruby>傘<rt>からかさ</rt></ruby>　風</p>
+<p class="h sp">風　　<ruby>傘<rt>からかさのほね</rt></ruby>　　風</p>
+<!-- 前面是闭括号、后面是开括号：可挤压的半个字宽也可探入。 -->
+<p class="h sp">「風」<ruby>傘<rt>からかさ</rt></ruby>「雪」</p>
+<!-- 居中标点给四分之一字宽。 -->
+<p class="h sp">風・<ruby>傘<rt>からかさ</rt></ruby>・雪</p>
+<!-- 句号不是闭类，不探入。 -->
+<p class="h sp">風。<ruby>傘<rt>からかさ</rt></ruby>雪</p>
+<!-- 半角空格与不换行空格。 -->
+<p class="h sp">風 <ruby>傘<rt>からかさ</rt></ruby> 風</p>
+<p class="h sp">風&nbsp;<ruby>傘<rt>からかさ</rt></ruby>&nbsp;風</p>
+<!-- 两个 ruby 之间共用空格：后者的首端扣除前者已探入的末端。 -->
+<p class="h sp"><ruby>傘<rt>からかさ</rt></ruby>　<ruby>笠<rt>かさがさ</rt></ruby></p>
+<!-- start 对齐：末端上限为基文内缩的两倍。 -->
+<p class="h sp st">風　<ruby>傘<rt>からかさ</rt></ruby>　　風</p>
+<p class="h sp ce">風　<ruby>傘<rt>からかさ</rt></ruby>　風</p>
+<!-- 保留的空白与制表符。 -->
+<p class="h sp pre">風	<ruby>傘<rt>からかさ</rt></ruby>	風</p>
+<!-- none 是 spaces 的旧值别名（Blink RubyOverhang::ParseSingleValue），探出按 spaces 计算。 -->
+<p class="h none">風<ruby>傘<rt>からかさ</rt></ruby>風</p>
+<!-- 默认半字号注音。 -->
+<p class="sp">風　<ruby>傘<rt>からかさのほねぐみ</rt></ruby>　風</p>
+</body>
+</html>

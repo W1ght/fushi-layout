@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>边框斜接：分色、点线 / 虚线与实线混排、双线相邻时的多边形裁剪与硬 / 软斜接</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+.grid { display: flex; flex-wrap: wrap; gap: 7px; }
+.grid > div { box-sizing: border-box; color: #24507a; width: 74px; height: 38px; }
+.dashSolid { border: 6px solid; border-top-style: dashed; border-bottom-style: dashed; }
+.dotSolid { border: 5px solid; border-left-style: dotted; }
+.fourColorsDashed { border: 6px dashed; border-color: #a33 #3a3 #33a #aa3; }
+.fourColorsDotted { border: 4px dotted; border-color: #2b6 #b26 #62b #888; }
+.dashDotted { border: 6px dashed; border-right-style: dotted; border-left-style: dotted; }
+.doubleSolid { border: 9px double; border-right-style: solid; border-left-style: solid; }
+.doubleDashed { border: 8px double; border-top-style: dashed; border-color: #7a2450 #24507a; }
+.unevenMix { border-style: dotted solid dashed double; border-width: 3px 7px 5px 9px; }
+.alphaMix { border: 6px solid rgba(160, 60, 20, 0.5); border-top: 6px dashed rgba(20, 60, 160, 0.8); }
+.roundMix { border: 7px solid #3a7d44; border-bottom: 7px dashed #7d3a63; border-radius: 14px; }
+.roundColors { border: 6px dashed; border-color: #c06020 #2060c0; border-radius: 10px 20px; }
+.thinMix { border: 1px solid #333; border-top: 2px dotted #c33; }
+</style>
+</head>
+<body>
+<div class="grid">
+<div class="dashSolid"></div><div class="dotSolid"></div><div class="fourColorsDashed"></div><div class="fourColorsDotted"></div>
+<div class="dashDotted"></div><div class="doubleSolid"></div><div class="doubleDashed"></div><div class="unevenMix"></div>
+<div class="alphaMix"></div><div class="roundMix"></div><div class="roundColors"></div><div class="thinMix"></div>
+</div>
+</body>
+</html>

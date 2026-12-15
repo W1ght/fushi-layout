@@ -5,12 +5,12 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
 /**
- * 每个用例 × 组合输出的四种产物：L1 转储、旧显示列表、fl-display/1 帧，以及可移植 CPU 绘制端（tiny-skia）
- * 画出的 PNG。帧里的 SVG 图片按矢量原样转交，滤镜与光栅化只在 CPU 绘制里发生，所以 PNG 也要逐字节相同。
+ * 每个用例 × 组合输出的三种产物：L1 转储、fl-display 帧，以及可移植 CPU 绘制端（tiny-skia）画出的 PNG。
+ * 帧里的 SVG 图片按矢量原样转交，滤镜与光栅化只在 CPU 绘制里发生，所以 PNG 也要逐字节相同。
+ * 已废弃的旧版显示列表（`--display-list-out`）不再比较，见 docs/display.md「旧版显示列表的废弃」。
  */
 export const ARTIFACTS = Object.freeze([
   { flag: '--out', ext: '.l1.json' },
-  { flag: '--display-list-out', ext: '.dl.json' },
   { flag: '--frame-out', ext: '.frame.json' },
   { flag: '--png-out', ext: '.png' },
 ]);

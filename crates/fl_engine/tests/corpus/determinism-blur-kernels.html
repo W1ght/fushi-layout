@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>跨平台确定性：box-shadow 的蒙版模糊（SkGaussFilter 小 σ、PlanGauss 大 σ、BlurRect 解析矩形、σ &lt; 1/3 不模糊）与 SVG 滤镜的 SkBlurEngine 模糊、linearRGB 逐像素转换</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); background: #f4f1ea; }
+.row { display: flex; gap: 22px; margin: 14px 6px; }
+.card { width: 64px; height: 38px; background: #fdfcf9; }
+/* 解析矩形：单个矩形、九宫格条件成立。 */
+.analytic { box-shadow: 4px 3px 13px rgba(31, 42, 68, 0.71); }
+/* 小 σ（0.7）：SkGaussFilter 整数高斯核，先纵向后横向。 */
+.small { border-radius: 7px; box-shadow: 1px 2px 1.4px #3b2f6d; }
+/* σ = 0.25 < 1/3：Skia 不模糊，直接画形状。 */
+.none { border-radius: 3px; box-shadow: 2px 2px 0.5px #8a2f2f; }
+/* 相对模糊太小的矩形：九宫格不成立，回到抗锯齿蒙版 + PlanGauss。 */
+.tiny { width: 9px; height: 9px; box-shadow: 0 0 23px 2px rgba(20, 110, 80, 0.8); }
+/* 圆角大 σ 与内阴影：A8 蒙版 + PlanGauss（内阴影模糊的是取反后的覆盖率）。 */
+.round { border-radius: 13px 5px; box-shadow: -3px 4px 9.3px 1px rgba(120, 60, 20, 0.66); }
+.inset { box-shadow: inset 3px 2px 5.7px rgba(10, 40, 90, 0.8), inset -1px -2px 1.1px #c33; }
+svg { display: block; }
+</style>
+</head>
+<body>
+<div class="row"><div class="card analytic"></div><div class="card small"></div><div class="card none"></div><div class="card tiny"></div><div class="card round"></div><div class="card inset"></div></div>
+<img alt="" width="140" height="70" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='70' viewBox='0 0 140 70'> <defs> <filter id='l' x='-0.2' y='-0.2' width='1.4' height='1.4' color-interpolation-filters='linearRGB'><feGaussianBlur stdDeviation='4.3 1.2'/></filter> <filter id='t' color-interpolation-filters='linearRGB'><feGaussianBlur stdDeviation='0.6'/></filter> <filter id='d' color-interpolation-filters='sRGB'><feDropShadow dx='2.5' dy='1.5' stdDeviation='1.7' flood-color='%23204a7a' flood-opacity='0.7'/></filter> </defs> <rect x='10' y='14' width='34' height='40' fill='%23d23f31' fill-opacity='0.57' filter='url(%23l)'/> <circle cx='70' cy='34' r='17' fill='%232f9fd1' fill-opacity='0.43' filter='url(%23t)'/> <path d='M 100 52 L 116 14 L 130 52 Z' fill='%23e8b93a' filter='url(%23d)'/> </svg>">
+<svg width="140" height="60" viewBox="0 0 140 60">
+<filter id="g" color-interpolation-filters="linearRGB"><feGaussianBlur stdDeviation="2.2"/></filter>
+<ellipse cx="40" cy="30" rx="27" ry="15" fill="#6a3fa0" fill-opacity="0.62" filter="url(#g)"/>
+<rect x="84" y="12" width="40" height="34" rx="6" fill="#3fa06a" filter="url(#g)"/>
+</svg>
+</body>
+</html>

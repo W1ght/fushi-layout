@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>::placeholder：值为空的文本控件显示占位文字，UA 颜色 #757575 与作者 ::placeholder / ::-webkit-input-placeholder 规则；有值时不显示</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face { font-family: "Ahem"; src: url("assets/ahem.woff") format("woff"); }
+body { margin: 0; font: 10px/14px "Ahem"; }
+input, textarea { display: block; margin: 0 0 4px; padding: 2px; border: 1px solid #888; width: 150px; height: 20px; font: inherit; background: #fff; appearance: none; }
+textarea { height: 40px; }
+.author::placeholder { color: #070; font-size: 14px; }
+.legacy::-webkit-input-placeholder { color: #007; letter-spacing: 2px; }
+</style>
+</head>
+<body>
+<input placeholder="Default">
+<input class="author" placeholder="Author">
+<input class="legacy" placeholder="Legacy">
+<input placeholder="Hidden" value="value">
+<input placeholder="Line&#10;break">
+<textarea placeholder="Area text placeholder that is long enough to wrap"></textarea>
+<textarea placeholder="Hidden">content</textarea>
+</body>
+</html>

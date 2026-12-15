@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>含浮动的块在分栏与分页中照常按块级子盒断开；浮动按块起点所在的碎片容器放置</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; line-height: 20px; }
+section { columns: 2; column-gap: 20px; column-fill: auto; width: 480px; height: 160px; }
+.pic { float: left; width: 60px; height: 50px; margin: 0 8px 4px 0; background: #8ac; }
+p { margin: 0 0 8px; }
+</style>
+</head>
+<body>
+<section>
+  <div>
+    <div class="pic"></div>
+    <p>The kite festival begins when the wind agrees to attend. Some years it sends a polite breeze instead, and the kites fly low and thoughtful, like dogs on a short lead.</p>
+    <p>Children paint faces on the kites so that the clouds have someone to talk to. The most popular face is a surprised fish.</p>
+    <p>At dusk the strings are wound back onto wooden spools. Each spool remembers how far its kite went and hums about it quietly on the walk home.</p>
+  </div>
+</section>
+</body>
+</html>

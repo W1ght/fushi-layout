@@ -9,15 +9,18 @@ use crate::ruby::vertical_rl_rt_horizontal_span;
 impl LayoutContext<'_> {
     pub(super) fn paint_emphasis(&mut self, item: &InlineItem, rect: Rect, vertical: bool) {
         let style = self.style(item.owner_elem);
-        let Some(mark) = style.text_emphasis.as_deref() else {
+        let Some(mark) = style.emphasis_mark() else {
             return;
         };
+        let mark: &str = &mark;
+        // Blink 按字素簇首字符判定是否接受着重号（`Character::CanReceiveTextEmphasis`）。
         if rect.width <= 0.
             || rect.height <= 0.
-            || item
+            || !item
                 .shaped_text
                 .chars()
-                .all(|c| c.is_whitespace() || c.is_control())
+                .next()
+                .is_some_and(crate::style::emphasis_style::can_receive_emphasis)
         {
             return;
         }
@@ -46,6 +49,7 @@ impl LayoutContext<'_> {
                 prev_char: None,
                 next_char: None,
                 extra_features: &[],
+                font: crate::font_features::FontContext::new(style, self.fonts),
             },
         );
         if shaped.glyphs.is_empty() {
@@ -91,6 +95,7 @@ impl LayoutContext<'_> {
                             x_advance: 0.,
                             y_advance: 0.,
                         }],
+                        source: None,
                     };
                     #[cfg(all(windows, feature = "windows-skia"))]
                     self.display_items.register_vertical_mark([ink_x, -ink_y]);
@@ -150,6 +155,7 @@ impl LayoutContext<'_> {
             color: style.emphasis_color.unwrap_or(style.color),
             baseline_y,
             glyphs,
+            source: None,
         };
         self.display_items.push((item.paint_owner(), run));
     }

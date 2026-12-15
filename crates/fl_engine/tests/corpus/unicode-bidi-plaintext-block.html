@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>unicode-bidi plaintext on block containers: per-paragraph base direction and alignment</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-hebrew); }
+div { width: 14em; margin: 6px 0; border: 1px solid #555; unicode-bidi: plaintext; }
+.end { direction: rtl; text-align: end; }
+.indent { text-indent: 2em; }
+/* UA 给 pre 的是通用族 monospace，会落到系统等宽字体；改回锁定的希伯来文栈。 */
+pre { font-family: var(--fl-font-hebrew); }
+</style>
+</head>
+<body>
+<div>שלום לכולם, this paragraph starts in Hebrew.<br>English first here, then עברית.<br>123 ? 456</div>
+<div class="end">Latin first then שלום and a wrapped second line keeps the same base.</div>
+<div class="indent">‏שלום with a leading mark<br>plain Latin line</div>
+<pre dir="auto">עברית קודם
+then Latin</pre>
+</body>
+</html>

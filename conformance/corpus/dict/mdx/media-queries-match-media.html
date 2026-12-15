@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/media-queries">
+<!--
+  原创用例：脚本里的 window.matchMedia(query).matches。与样式里的 @media 是同一套求值与同一个环境
+  （视口、设备像素比、用户偏好、输入设备、色域），结果随矩阵的视口与 DPR 变化：
+  宽高与方向、range 语法、em 长度、resolution、prefers-*、forced-colors、hover / pointer、
+  色彩相关特性、媒体类型与 not / only / 逗号并集、未知特性（unknown，顶层为假）与非法查询。
+  每条查询的结果写成 #out 的一行（1 命中、0 不命中），供 L1 对照；命中的行另加类名变色。
+-->
+<title>MDX entry: matchMedia</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-latin); font-size: 12px; line-height: 16px }
+#out { margin: 4px; padding: 0; list-style: none }
+#out .hit { color: #1d6b2a }
+</style>
+</head>
+<body>
+<ol id="out"></ol>
+<script>
+var queries = [
+  '(min-width: 300px)', '(max-width: 400px)', '(width: 360px)', '(min-height: 700px)',
+  '(orientation: portrait)', '(orientation: landscape)',
+  '(width >= 380px) and (height < 900px)', '(400px <= width <= 2000px)', '(min-width: 25em)',
+  '(aspect-ratio > 1/1)', '(min-aspect-ratio: 16/9)',
+  '(min-resolution: 2dppx)', '(resolution: 3dppx)', '(max-resolution: 1.5x)', '(-webkit-min-device-pixel-ratio: 2)',
+  '(prefers-color-scheme: dark)', '(prefers-color-scheme: light)', '(prefers-reduced-motion: reduce)',
+  '(prefers-reduced-motion)', '(prefers-contrast: no-preference)', '(prefers-reduced-transparency: reduce)',
+  '(forced-colors: active)', '(forced-colors: none)', '(inverted-colors: none)',
+  '(hover: hover)', '(hover)', '(any-hover: none)', '(pointer: fine)', '(pointer: none)', '(any-pointer: coarse)',
+  '(color)', '(min-color: 8)', '(monochrome)', '(color-gamut: srgb)', '(color-gamut: p3)', '(dynamic-range: high)',
+  '(display-mode: browser)', '(scripting: enabled)', '(update: fast)', '(grid)',
+  'screen', 'print', 'not print', 'only screen and (min-width: 380px)', 'all and (max-width: 100px)',
+  'print, (min-width: 1px)', 'not screen and (color)', '',
+  '(unknown-feature)', 'not (unknown-feature)', '(min-width: 10px) or (unknown-feature)', 'foo', 'not foo',
+  '(min-width: invalid)', 'and (color)', '(width: calc(300px + 60px))', '(min-device-width: 1000px)'
+];
+var out = document.getElementById('out');
+for (var i = 0; i < queries.length; i++) {
+  var q = matchMedia(queries[i]);
+  var li = document.createElement('li');
+  li.textContent = (q.matches ? '1 ' : '0 ') + JSON.stringify(queries[i]);
+  if (q.matches) li.className = 'hit';
+  out.appendChild(li);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>列表框式 select：行数决定高度、选项行高、选中与禁用配色、optgroup 缩进（ListBoxSelectType）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body {
+  margin: 8px;
+  font-family: var(--fl-font-latin);
+}
+select {
+  font-family: var(--fl-font-latin);
+  margin-right: 12px;
+}
+.dark {
+  color-scheme: dark;
+}
+</style>
+</head>
+<body>
+<p>
+<select size="3"><option>Harbor</option><option selected>Lantern</option><option>Orchard</option><option>Quarry</option></select>
+<select multiple><option selected>Amber</option><option>Birch</option><option selected>Cedar</option></select>
+<select size="5"><optgroup label="Rivers"><option>Delta</option><option disabled>Estuary</option></optgroup><hr><optgroup label="Peaks" disabled><option>Summit</option></optgroup></select>
+</p>
+<p>
+<select size="2" disabled><option selected>Locked row</option><option>Second row</option></select>
+<select size="4"><option label="Short label">Long hidden option text</option><option>  spaced   out  </option></select>
+<select size="3" class="dark"><option>Night</option><option selected>Dusk</option></select>
+<select size="2"></select>
+</p>
+<p>Text before <select size="2"><option>baseline</option><option>check</option></select> text after.</p>
+</body>
+</html>

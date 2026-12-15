@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-simplified/text-autospace">
+<title>Simplified Chinese text-autospace between ideographs and Latin letters or digits</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-simplified); }
+p { margin: 0 0 8px; }
+.as { text-autospace: normal; }
+.no { text-autospace: no-autospace; }
+.w8 { width: 8em; }
+.v { writing-mode: vertical-rl; height: 14em; margin-bottom: 8px; }
+.strict { line-break: strict; }
+.loose { line-break: loose; }
+</style>
+</head>
+<body>
+<p class="as">中文与English之间、版本2.0发布、全角ＡＢＣ不加间距。</p>
+<p class="as">这座塔高333米。Python很好用!真的吗?</p>
+<p>默认值不加间距：汉字abc汉字。</p>
+<p class="as">漢字<span>abc</span>漢字<span class="no">def</span>漢字<b>123</b>漢字</p>
+<p class="as">组合字符e&#x301;与汉字、café中文这样排列。</p>
+<p class="as">中文语境下ASCII标点也按窄字符处理:例如好!</p>
+<p class="as w8">在换行位置检查ABCDE之间间距的较长句子xyz</p>
+<p class="as w8 strict">在换行位置检查ABCDE之间间距的较长句子xyz</p>
+<p class="as w8 loose">在换行位置检查ABCDE之间间距的较长句子xyz</p>
+<p class="as" lang="en">这座塔高333米。Python很好用!真的吗?</p>
+<div class="v as"><p>竖排时ABC与123横躺也会加入间距。</p><p>中文与English之间、版本2.0发布、全角ＡＢＣ不加间距。</p></div>
+</body>
+</html>

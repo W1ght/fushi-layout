@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="latin/hyphens">
+<title>hyphenate-character 与 -webkit-hyphenate-character：自定义、空串、继承与无效值</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); }
+p { width: 8em; hyphens: auto; margin: 0 0 6px; }
+.eq { hyphenate-character: "="; }
+.two { hyphenate-character: "\2010\2010"; }
+.empty { hyphenate-character: ""; }
+.webkit { -webkit-hyphenate-character: "~"; }
+.reset { hyphenate-character: auto; }
+.bad { hyphenate-character: "="; hyphenate-character: "a" "b"; }
+.manual { hyphens: manual; hyphenate-character: "+"; }
+</style>
+<!--
+  原创语料。Blink：hyphenate-character 继承；auto 时主字体有 U+2010 用它，否则用 U+002D；
+  "" 表示断字处不插入字符；-webkit- 前缀是同一属性的别名；多个字符串整条声明无效。
+  软连字符（hyphens: manual）同样使用 hyphenate-character。
+-->
+</head>
+<body>
+<p class="eq">Silbentrennungsregeln vereinfachen Zeitschriftenredaktionen.</p>
+<p class="two" lang="en">Characteristically unpredictable configurations accumulate.</p>
+<p class="empty">Bahnhofsvorsteherinnen beaufsichtigen Fahrkartenautomaten.</p>
+<p class="webkit" lang="fr">Les correspondances internationales s'accumulent régulièrement.</p>
+<div class="eq"><p class="reset">Kinderbuchillustrationen begeistern Großeltern.</p></div>
+<p class="bad">Wetterbeobachtungsstationen dokumentieren Niederschläge.</p>
+<p class="manual">Schreib&shy;tisch&shy;lampen&shy;schirme und Kaffee&shy;tassen&shy;henkel.</p>
+</body>
+</html>

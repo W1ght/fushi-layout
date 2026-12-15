@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-yomitan/clip-path,dict-yomitan/styles-css,dict-yomitan/frequency-tags">
+<title>Yomitan clip-path basic shapes</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<!--
+  形态说明（内容原创）：词典 styles.css 用 clip-path 的基本形状裁出徽章、头像框、
+  箭头标签。覆盖：inset()（含四值与 round 圆角、百分比圆角）、circle()（默认 closest-side、
+  长度与百分比半径、at 定位）、ellipse()（closest-side / farthest-side、关键字加偏移的定位）、
+  polygon()（nonzero 与 evenodd 填充规则）。裁剪同时作用于背景、边框、盒阴影与子元素文字。
+-->
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 14px; line-height: 1.5; color: #222; }
+.row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+.tile { width: 72px; height: 48px; background: #3d6fb6; color: #fff; border: 3px solid #e8a33d; box-shadow: 2px 2px 0 #222; font-weight: bold; text-align: center; line-height: 48px; }
+.inset1 { clip-path: inset(6px); }
+.inset4 { clip-path: inset(4px 10% 8px 12px round 10px); }
+.inset-pct { clip-path: inset(0 round 50% / 30%); }
+.circle-default { clip-path: circle(); }
+.circle-len { clip-path: circle(20px at 30px 24px); }
+.circle-pct { clip-path: circle(40% at right bottom); }
+.ellipse-default { clip-path: ellipse(); }
+.ellipse-sides { clip-path: ellipse(farthest-side closest-side at left 20px top 10px); }
+.ellipse-len { clip-path: ellipse(30px 14px at 50% 60%); }
+.arrow { clip-path: polygon(0 0, 80% 0, 100% 50%, 80% 100%, 0 100%); }
+.star { clip-path: polygon(evenodd, 50% 0, 79% 90%, 2% 35%, 98% 35%, 21% 90%); background: #b03060; }
+.star-nz { clip-path: polygon(nonzero, 50% 0, 79% 90%, 2% 35%, 98% 35%, 21% 90%); background: #b03060; }
+</style>
+</head>
+<body>
+<div class="row">
+<div class="tile inset1">頻度</div>
+<div class="tile inset4">名詞</div>
+<div class="tile inset-pct">常用</div>
+</div>
+<div class="row">
+<div class="tile circle-default">円</div>
+<div class="tile circle-len">円</div>
+<div class="tile circle-pct">円</div>
+</div>
+<div class="row">
+<div class="tile ellipse-default">楕円</div>
+<div class="tile ellipse-sides">楕円</div>
+<div class="tile ellipse-len">楕円</div>
+</div>
+<div class="row">
+<div class="tile arrow">参照</div>
+<div class="tile star">星</div>
+<div class="tile star-nz">星</div>
+</div>
+</body>
+</html>

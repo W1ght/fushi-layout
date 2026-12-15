@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="han-traditional/line-edge-trim">
+<title>Traditional Chinese (HK) text-spacing-trim line-start and line-end trimming</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-han-traditional); }
+p { margin: 0 0 8px; }
+.w10 { width: 10em; }
+.w105 { width: 10.5em; }
+.nm { text-spacing-trim: normal; }
+.sa { text-spacing-trim: space-all; }
+.sf { text-spacing-trim: space-first; }
+.ts { text-spacing-trim: trim-start; }
+.strict { line-break: strict; }
+.loose { line-break: loose; }
+.v { writing-mode: vertical-rl; height: 10em; margin-bottom: 8px; }
+.v105 { writing-mode: vertical-rl; height: 10.5em; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<p class="w10 nm">清晨的陽光灑在窗台上「安靜的一天」就這樣開始了。</p>
+<p class="w10 nm">「段首的括號」從這裏開始。換行之後的行首<br>『同樣算段首』來處理。</p>
+<p class="w105 nm">「雨後的小路很是安靜」他說，我們慢慢走回家。</p>
+<p class="w10 sa">清晨的陽光灑在窗台上「安靜的一天」就這樣開始了。</p>
+<p class="w10 sa">「段首的括號」從這裏開始。換行之後的行首<br>『同樣算段首』來處理。</p>
+<p class="w105 sa">「雨後的小路很是安靜」他說，我們慢慢走回家。</p>
+<p class="w10 sf">清晨的陽光灑在窗台上「安靜的一天」就這樣開始了。</p>
+<p class="w10 sf">「段首的括號」從這裏開始。換行之後的行首<br>『同樣算段首』來處理。</p>
+<p class="w105 sf">「雨後的小路很是安靜」他說，我們慢慢走回家。</p>
+<p class="w10 ts">清晨的陽光灑在窗台上「安靜的一天」就這樣開始了。</p>
+<p class="w10 ts">「段首的括號」從這裏開始。換行之後的行首<br>『同樣算段首』來處理。</p>
+<p class="w105 ts">「雨後的小路很是安靜」他說，我們慢慢走回家。</p>
+<p class="w10 ts strict">早上七點出門趕去車站～跑著趕上了「早班車」。</p>
+<p class="w10 ts loose">早上七點出門趕去車站～跑著趕上了「早班車」。</p>
+<p class="w10 sf loose">早上七點出門趕去車站～跑著趕上了「早班車」。</p>
+<p class="w10 sf"><span class="sa">清晨的陽光灑在窗台上</span>「安靜的一天」就這樣開始了。</p>
+<div class="v nm"><p>清晨的陽光灑在窗台上「安靜的一天」就這樣開始了。</p><p>「段首的括號」從這裏開始。換行之後的行首<br>『同樣算段首』來處理。</p></div>
+<div class="v sf"><p>清晨的陽光灑在窗台上「安靜的一天」就這樣開始了。</p><p>「段首的括號」從這裏開始。換行之後的行首<br>『同樣算段首』來處理。</p></div>
+<div class="v ts"><p>清晨的陽光灑在窗台上「安靜的一天」就這樣開始了。</p><p>「段首的括號」從這裏開始。換行之後的行首<br>『同樣算段首』來處理。</p></div>
+<div class="v sa"><p>清晨的陽光灑在窗台上「安靜的一天」就這樣開始了。</p><p>「段首的括號」從這裏開始。換行之後的行首<br>『同樣算段首』來處理。</p></div>
+<div class="v105 nm"><p>「雨後的小路很是安靜」他說，我們慢慢走回家。</p></div>
+<div class="v105 sa"><p>「雨後的小路很是安靜」他說，我們慢慢走回家。</p></div>
+</body>
+</html>

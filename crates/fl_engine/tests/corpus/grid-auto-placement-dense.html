@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>网格：自动放置（行 / 列流向，sparse 与 dense，确定行或列的项目）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 14px; }
+.g { display: grid; grid-template-columns: repeat(4, 60px); grid-auto-rows: 22px; gap: 2px; margin-bottom: 10px; }
+.g > div { border: 1px solid; }
+.w2 { grid-column: span 2; } .w3 { grid-column: span 3; } .h2 { grid-row: span 2; }
+.dense { grid-auto-flow: row dense; }
+.col { grid-auto-flow: column; grid-template-rows: repeat(3, 22px); grid-auto-columns: 50px; grid-template-columns: none; }
+.col-dense { grid-auto-flow: column dense; grid-template-rows: repeat(3, 22px); grid-auto-columns: 50px; grid-template-columns: none; }
+.pin-row { grid-row: 2; } .pin-col { grid-column: 3; }
+</style>
+</head>
+<body>
+<div class="g"><div>1</div><div class="w3">2</div><div>3</div><div class="w2">4</div><div class="w3">5</div><div>6</div><div>7</div></div>
+<div class="g dense"><div>1</div><div class="w3">2</div><div>3</div><div class="w2">4</div><div class="w3">5</div><div>6</div><div>7</div></div>
+<div class="g"><div>1</div><div class="pin-row">r2</div><div class="pin-row">r2b</div><div class="pin-col">c3</div><div>5</div><div class="pin-col h2">c3t</div><div>7</div></div>
+<div class="g col"><div>1</div><div class="h2">2</div><div>3</div><div class="h2">4</div><div>5</div></div>
+<div class="g col-dense"><div>1</div><div class="h2">2</div><div>3</div><div class="h2">4</div><div>5</div></div>
+</body>
+</html>

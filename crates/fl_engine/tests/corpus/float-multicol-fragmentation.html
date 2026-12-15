@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>多栏顺序填充中的浮动：定高浮动跨栏拆开，续接部分在下一栏栏顶继续占据排除区，旁边的行随之收窄（CSS Fragmentation 3）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+.mc { columns: 2; column-gap: 16px; column-fill: auto; height: 120px; width: 320px; border: 1px solid; }
+.f { float: left; width: 50px; height: 64px; margin-right: 6px; background: #abc; }
+p { margin: 0; line-height: 16px; }
+</style>
+</head>
+<body>
+<div class="mc"><p>Morning fog lifted from the fields and the farmers walked out with their tools. <span class="f"></span>The tractor coughed twice before it started, and the dog ran ahead along the fence, barking at crows that rose from the furrows and settled again behind the plough.</p></div>
+<div class="mc"><div class="f"></div><div class="f" style="float:right;height:100px"></div><p>Two floats start the column; text flows between them and continues below.</p></div>
+</body>
+</html>

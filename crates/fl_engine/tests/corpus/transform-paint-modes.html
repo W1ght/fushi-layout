@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>变换分组的两种绘制方式：所属图层内矢量绘制与独立合成层采样</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 24px; font-family: var(--fl-font-latin); font-size: 15px; }
+.row { height: 96px; position: relative; }
+.tile { width: 110px; height: 40px; padding: 4px; border: 1px solid #253; background: #e4efe7; }
+.pic { width: 12px; height: 12px; }
+.pic2 { width: 30px; height: 18px; }
+/* 1. 2D 旋转：边框、背景、文字和原尺寸图片都带着矩阵直接光栅化，边缘与不变换时一样锐利。 */
+.spin { transform: rotate(23deg); }
+/* 2. 斜切加缩放、带圆角与溢出裁剪：裁剪轮廓随矩阵一起变换。 */
+.lean { transform: skewY(-9deg) scale(1.2); border-radius: 9px; overflow: hidden; }
+.lean span { display: block; width: 160px; height: 12px; background: #c8a24e; }
+/* 3. 旋转里的透明度组：opacity 不是合成原因，仍是设备空间的 saveLayerAlpha。 */
+.fade { transform: rotate(-12deg); opacity: 0.6; }
+/* 4. 独立属性的平移与缩放：轴对齐，等价于改写坐标。 */
+.shift { translate: 3.4px 1.6px; scale: 1.25 0.9; }
+/* 5. 3D 函数：自身获得合成层，按理想比例局部栅格化后双线性采样。 */
+.tilt { transform: perspective(260px) rotateY(32deg); }
+.flip { transform: rotateX(48deg); }
+/* 6. preserve-3d 场景：带 3D 后代的容器与场景叶子都有合成层。 */
+.stage { transform: rotate(4deg); transform-style: preserve-3d; width: 150px; height: 60px; }
+.leaf { transform: rotateY(-25deg) translateZ(10px); width: 90px; height: 30px; background: #9cc3e6; }
+/* 7. 大字号旋转文字：设备尺寸超过 256 px 时 Skia 改画路径，不量化字形相位。 */
+.huge { transform: rotate(8deg); font-size: 120px; line-height: 1; height: auto; width: auto; border: 0; background: none; }
+</style>
+</head>
+<body>
+<div class="row"><div class="tile spin">Turned words <img class="pic" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAYAAABWdVznAAAAJElEQVR42mPQiDrxH4ZP2GjAMS5xBtprIEYRsjgdNIyGEhEaAND9QLCghDE4AAAAAElFTkSuQmCC"> <img class="pic2" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAYAAABWdVznAAAAJElEQVR42mPQiDrxH4ZP2GjAMS5xBtprIEYRsjgdNIyGEhEaAND9QLCghDE4AAAAAElFTkSuQmCC"></div></div>
+<div class="row"><div class="tile lean">Leaning box<span></span></div></div>
+<div class="row"><div class="tile fade">Faded turn</div></div>
+<div class="row"><div class="tile shift">Moved and stretched</div></div>
+<div class="row"><div class="tile tilt">Tilted card</div></div>
+<div class="row"><div class="tile flip">Folded card</div></div>
+<div class="row"><div class="stage"><div class="leaf">Leaf plane</div></div></div>
+<div class="row" style="height:170px"><div class="tile huge">Ag</div></div>
+</body>
+</html>

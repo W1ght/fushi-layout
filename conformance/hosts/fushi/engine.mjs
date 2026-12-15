@@ -158,7 +158,7 @@ export function hasNestedAnchorSplit(live, snapshot) {
 
 /**
  * 保真差异是否全部是「脚本造出的无 tbody 行组 → 快照显式 tbody」带来的边框级几何差：
- * 只允许 box_rect / cluster_rect；只落在补出的 tbody 那一层，即原来在补出的 tbody 里、摘掉 tbody
+ * 只允许 box_rect / fragment_rect / cluster_rect；只落在补出的 tbody 那一层，即原来在补出的 tbody 里、摘掉 tbody
  * 后上提到表格下的行及其后代（hoisted，见 unwrapPaths），表格自身、同表里原有的 thead / tbody / 行
  * 与表格外都不算；且每个坐标与尺寸的差都不超过 maxDelta。结构差异或幅度更大的一律算失真。
  * @param {Array<{ kind: string, path?: string, reference?: any, actual?: any }>} mismatches 比对树（已摘 tbody）上的差异
@@ -173,7 +173,7 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
     r && a && ['x', 'y', 'width', 'height'].every((k) => Math.abs(Number(r[k]) - Number(a[k])) <= maxDelta);
   return mismatches.every((m) => {
     if (typeof m.path !== 'string' || !inRowGroup(m.path)) return false;
-    if (m.kind === 'box_rect') return rectOk(m.reference, m.actual);
+    if (m.kind === 'box_rect' || m.kind === 'fragment_rect') return rectOk(m.reference, m.actual);
     if (m.kind === 'cluster_rect') {
       const r = /** @type {any[]} */ (m.reference ?? []);
       const a = /** @type {any[]} */ (m.actual ?? []);

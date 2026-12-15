@@ -1,0 +1,31 @@
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>表格单元格宽度 quirk：求内容尺寸时图片与相邻文字不断开（sticky images）（quirks）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; line-height: 20px; }
+table { width: 1px; border-spacing: 2px; margin-bottom: 6px; }
+td { padding: 1px; border: 1px solid #999; }
+.ib { display: inline-block; width: 16px; height: 10px; background: #963; }
+</style>
+</head>
+<body>
+<!-- 两张相邻图片：quirk 下最小内容宽度是两张图片之和。 -->
+<table><tr><td><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='18'><rect width='24' height='18' fill='%23369'/></svg>"></td></tr></table>
+<!-- 图片之间有空格：可在空格处断开。 -->
+<table><tr><td><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"> <img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='18'><rect width='24' height='18' fill='%23369'/></svg>"></td></tr></table>
+<!-- 文字紧贴图片：图片与前后单词粘在一起。 -->
+<table><tr><td>moss<img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>">fern</td></tr></table>
+<!-- 文字与图片之间有空格：照常断开。 -->
+<table><tr><td>moss <img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"> fern</td></tr></table>
+<!-- 行内块之后可以断开，图片之后不可以。 -->
+<table><tr><td><span class="ib"></span><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"><span class="ib"></span></td></tr></table>
+<!-- 指定宽度的单元格不适用。 -->
+<table><tr><td style="width: 1px"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='18'><rect width='24' height='18' fill='%23369'/></svg>"></td></tr></table>
+<!-- 单元格内的块里不适用（行内格式化上下文属于 div）。 -->
+<table><tr><td><div><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='18'><rect width='24' height='18' fill='%23369'/></svg>"></div></td></tr></table>
+<!-- 真正排版断行不受影响：给定宽度的块里图片照常换行。 -->
+<div style="width: 30px; background: #eee"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'><rect width='20' height='30' fill='%23c63'/></svg>"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='18'><rect width='24' height='18' fill='%23369'/></svg>"></div>
+</body>
+</html>

@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>建立独立格式化上下文的块避让浮动：自动宽度在浮动旁收窄，定宽放不下时下移（CSS 2.1 §9.5）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-latin); font-size: 16px; }
+.f { float: left; width: 70px; height: 50px; background: #9bc; }
+.g { float: right; width: 40px; height: 30px; background: #cb9; }
+.wrap { width: 240px; border: 1px solid; margin-bottom: 8px; }
+.root { display: flow-root; background: #eed; }
+.clip { overflow: hidden; background: #dee; margin-left: 10px; }
+.fixed { display: flow-root; width: 160px; height: 12px; background: #ddf; }
+table { border-collapse: collapse; } td { border: 1px solid; padding: 2px; }
+</style>
+</head>
+<body>
+<div class="wrap"><div class="f"></div><div class="g"></div><div class="root">The root shrinks to the gap between both floats.</div></div>
+<div class="wrap"><div class="f"></div><div class="clip">Hidden overflow keeps its own margin.</div></div>
+<div class="wrap"><div class="f"></div><div class="g"></div><div class="fixed"></div><table><tr><td>cell</td><td>beside</td></tr></table></div>
+</body>
+</html>

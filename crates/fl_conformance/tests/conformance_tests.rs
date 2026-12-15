@@ -31,11 +31,13 @@ fn dump(engine: &str, cluster_x: f64) -> LayoutDump {
             path: String::new(),
             tag: "html".to_owned(),
             rect: rect(0.0, 0.0, 360.0, 640.0),
+            fragments: vec![],
             texts: vec![],
             children: vec![BoxNode {
                 path: "1".to_owned(),
                 tag: "body".to_owned(),
                 rect: rect(8.0, 8.0, 344.0, 20.0),
+                fragments: vec![],
                 texts: vec![TextRun {
                     node_index: 0,
                     clusters: vec![
@@ -71,6 +73,43 @@ fn within_one_64th_passes_beyond_fails() {
     let out = diff::compare(&r, &dump("t", 17.0 + 1.0 / 32.0), diff::DEFAULT_TOLERANCE);
     assert_eq!(out.len(), 1);
     assert!(matches!(&out[0], diff::Mismatch::ClusterRect { text, offset: 1, .. } if text == "b"));
+}
+
+#[test]
+fn fragment_count_and_per_fragment_rects_are_separate_kinds() {
+    // 参考端：body 跨两栏（两段），并集即 rect。
+    let split = |second_x: f64| {
+        let mut d = dump("chromium/x", 17.0);
+        d.root.children[0].fragments = vec![
+            rect(8.0, 8.0, 160.0, 10.0),
+            rect(second_x, 8.0, 160.0, 10.0),
+        ];
+        d
+    };
+    let r = split(192.0);
+    assert!(diff::compare(&r, &split(192.0), diff::DEFAULT_TOLERANCE).is_empty());
+    // 被测端没分段：只报段数，不逐段比。
+    let out = diff::compare(&r, &dump("t", 17.0), diff::DEFAULT_TOLERANCE);
+    assert_eq!(
+        out,
+        [diff::Mismatch::FragmentCount {
+            path: "1".to_owned(),
+            reference: 2,
+            actual: 1,
+        }]
+    );
+    // 段数一致、第二段偏了：只报那一段。
+    let out = diff::compare(&r, &split(193.0), diff::DEFAULT_TOLERANCE);
+    assert_eq!(out.len(), 1);
+    assert!(matches!(
+        &out[0],
+        diff::Mismatch::FragmentRect { path, index: 1, .. } if path == "1"
+    ));
+    assert_eq!(diff::max_rect_delta(&out), Some(1.0));
+    // 只写一段与省略等价。
+    let mut one = dump("t", 17.0);
+    one.root.children[0].fragments = vec![one.root.children[0].rect];
+    assert!(diff::compare(&dump("chromium/x", 17.0), &one, diff::DEFAULT_TOLERANCE).is_empty());
 }
 
 #[test]

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>属性选择器的 i / s 大小写标志与 HTML 遗留大小写不敏感属性</title>
+<style>
+body { margin: 0; }
+div { height: 8px; width: 10px; background: #888; margin-bottom: 2px; }
+[data-k="ABC" i] { width: 40px; }
+[data-k^="ab" i][data-k$="C"] { height: 12px; }
+/* type 在遗留列表里：未写标志时大小写不敏感 */
+[type="TEXT"] { width: 80px; }
+/* s 标志强制敏感，覆盖遗留列表 */
+[type="TEXT" s] { background: #c33; }
+/* data-* 不在遗留列表：默认敏感 */
+[data-k="abc"] { background: #36c; }
+[lang|="EN" i] { width: 120px; }
+</style>
+</head>
+<body>
+<div data-k="abC"></div>
+<div type="text"></div>
+<div data-k="abc"></div>
+<div lang="en-US"></div>
+</body>
+</html>

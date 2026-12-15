@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Central and alphabetic line baselines in vertical lines with replaced elements</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); writing-mode: vertical-rl; height: 240px; }
+p { margin: 0 8px; }
+svg { background: #4a7; }
+.side { text-orientation: sideways; }
+.srl { writing-mode: sideways-rl; }
+.slr { writing-mode: sideways-lr; }
+.mlr { margin: 2px 5px 3px 1px; }
+</style>
+</head>
+<body>
+<p>中央基線：図<svg width="20" height="14"></svg>と<svg width="40" height="20"></svg>大きい箱。</p>
+<p class="side">Alphabetic line: <svg width="20" height="14"></svg> and <svg class="mlr" width="44" height="20"></svg> tall.</p>
+<p class="srl">Sideways rl <svg width="36" height="18"></svg> box.</p>
+<p class="slr">Sideways lr <svg class="mlr" width="36" height="18"></svg> box.</p>
+<p>行高<span style="font-size: 2em">大</span>と<span style="font-size: 0.6em">小</span>の中央揃え。</p>
+<p class="side">Mixed <span style="font-size: 2em">Big</span> and <span style="font-size: 0.6em">tiny</span> share a baseline.</p>
+</body>
+</html>

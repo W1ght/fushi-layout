@@ -219,6 +219,28 @@ impl PixmapMut<'_> {
         transform: Transform,
         mask: Option<&Mask>,
     ) {
+        // fushi-layout 补丁 P4（PATCHES.md）：纯色、SrcOver、抗锯齿、无遮罩时 Skia 的
+        // `SkBlitter::Choose` 选传统 N32 blitter（`SkARGB32_Blitter` / `_Opaque_` / `_Black_`），
+        // 不走光栅流水线；覆盖率与混合整体交给 fl_aaa 里移植的同一套 blitter。
+        if let Some(rgba) = legacy_solid_color(paint, mask) {
+            let (w, h) = (self.width(), self.height());
+            let fill = fl_aaa::FillType {
+                even_odd: fill_rule == FillRule::EvenOdd,
+                inverse: false,
+            };
+            // 缓冲取自本 Pixmap，与传入的宽高同源，fl_aaa 的长度检查恒通过。
+            let _ = fl_aaa::fill_path_rgba(
+                self.data_mut(),
+                w,
+                h,
+                &fl_aaa::Path::from_tiny(path),
+                fill,
+                transform,
+                rgba,
+            );
+            return;
+        }
+
         if transform.is_identity() {
             // This is sort of similar to SkDraw::drawPath
 
@@ -335,6 +357,51 @@ impl PixmapMut<'_> {
         if stroke.width < 0.0 {
             log::warn!("negative stroke width isn't allowed");
             return;
+        }
+
+        // fushi-layout 补丁 P4（PATCHES.md）：纯色、SrcOver、抗锯齿、无遮罩时按 Skia 的
+        // `skcpu::Draw::drawPath` 描边——`SkDashPathEffect` → `SkStroke`（或细线改走 hairline）→
+        // AAA 填充，落到传统 N32 blitter；全部用 fl_aaa 的移植。`miter-clip` 不是 Skia 的连接方式，
+        // 仍走下面 tiny-skia 自己的描边器。
+        if let Some(rgba) = legacy_solid_color(paint, mask) {
+            let join = match stroke.line_join {
+                LineJoin::Miter => Some(fl_aaa::stroke::Join::Miter),
+                LineJoin::Round => Some(fl_aaa::stroke::Join::Round),
+                LineJoin::Bevel => Some(fl_aaa::stroke::Join::Bevel),
+                LineJoin::MiterClip => None,
+            };
+            if let Some(join) = join {
+                let cap = match stroke.line_cap {
+                    LineCap::Butt => fl_aaa::stroke::Cap::Butt,
+                    LineCap::Round => fl_aaa::stroke::Cap::Round,
+                    LineCap::Square => fl_aaa::stroke::Cap::Square,
+                };
+                let mut style = fl_aaa::stroke::StrokeStyle::new(stroke.width);
+                style.miter = stroke.miter_limit;
+                style.cap = cap;
+                style.join = join;
+                // `SkDashPathEffect::Make` 对无效间隔返回空效果：照实线描边。
+                let path_effect = stroke
+                    .dash
+                    .as_ref()
+                    .and_then(|d| fl_aaa::dash::Dash::new(d.intervals(), d.offset()));
+                let paint = fl_aaa::draw::Paint {
+                    color: rgba,
+                    stroke: Some(style),
+                    path_effect,
+                };
+                let clip = fl_aaa::draw::RasterClip::device(self.width(), self.height());
+                // 缓冲取自本 Pixmap，与传入的宽高同源，fl_aaa 的长度检查恒通过。
+                let _ = fl_aaa::draw::draw_path(
+                    self.data_mut(),
+                    &clip,
+                    &fl_aaa::Path::from_tiny(path),
+                    fl_aaa::FillType::WINDING,
+                    &paint,
+                    transform,
+                );
+                return;
+            }
         }
 
         let res_scale = PathStroker::compute_resolution_scale(&transform);
@@ -585,6 +652,27 @@ fn treat_as_hairline(paint: &Paint, stroke: &Stroke, mut ts: Transform) -> Optio
 /// small constants (e.g. 2,3,4). To try to preflight issues where these optionations could turn
 /// finite path values into infinities (or NaNs), we allow the upper drawing code to reject
 /// the path if its bounds (in device coordinates) is too close to max float.
+
+/// fushi-layout 补丁 P4（PATCHES.md）：Skia `SkBlitter::Choose` 对 N32 目标选传统 blitter 的条件——
+/// 抗锯齿、无着色器（纯色）、SrcOver、无遮罩。满足时返回非预乘 RGBA8 颜色
+/// （`SkColor4f::toSkColor` 的四舍五入）。
+fn legacy_solid_color(paint: &Paint, mask: Option<&Mask>) -> Option<[u8; 4]> {
+    if !paint.anti_alias
+        || mask.is_some()
+        || paint.blend_mode != BlendMode::SourceOver
+        || paint.force_hq_pipeline
+    {
+        return None;
+    }
+    match &paint.shader {
+        Shader::SolidColor(color) => {
+            let c = color.to_color_u8();
+            Some([c.red(), c.green(), c.blue(), c.alpha()])
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn is_too_big_for_math(path: &Path) -> bool {
     // This value is just a guess. smaller is safer, but we don't want to reject largish paths
     // that we don't have to.

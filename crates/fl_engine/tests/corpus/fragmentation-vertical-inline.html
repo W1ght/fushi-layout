@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>竖排分栏中跨栏的行内元素按行生成片段，背景与边框按 slice 在每栏裁开</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese); font-size: 16px; line-height: 28px; }
+section { writing-mode: vertical-rl; columns: 2; column-gap: 24px; column-fill: auto; width: 240px; height: 400px; }
+p { margin: 0; }
+mark { background: #fe8; border: 2px solid #a80; border-radius: 4px; padding: 0 2px; }
+</style>
+</head>
+<body>
+<section>
+<p>小さな駅の待合室には、誰も使わない本棚がある。<mark>旅人が一冊置いていくと、次の旅人がそれを持っていく。そうして本は少しずつ遠くへ運ばれ、いつか元の駅に帰ってくるのだと駅員は信じている。</mark>今日の棚には、地図の載っていない旅行案内が一冊だけ残っていた。</p>
+</section>
+</body>
+</html>

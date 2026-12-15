@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>line-break: anywhere 下 U+3000 与空白按 white-space 区分悬挂与断点（CSS Text 3 §4.1.3、§5.3；UAX #14 SP / BK）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-japanese), var(--fl-font-latin); }
+div { width: 3em; line-break: anywhere; margin-bottom: 4px; }
+.nw { white-space: normal; }
+.pl { white-space: pre-line; }
+.pw { white-space: pre-wrap; }
+.bs { white-space: break-spaces; }
+</style>
+</head>
+<body>
+<div class="nw">雪の&#x3000;&#x3000;朝に駅へ</div>
+<div class="nw">山 &#x3000;川と海</div>
+<div class="nw">空&#x3000; &#x3000;青い</div>
+<div class="pl">波の音
+&#x3000;遠く聞こえ</div>
+<div class="pw">月の&#x3000;  光る庭</div>
+<div class="pw">窓  &#x3000;開けて</div>
+<div class="bs">花の&#x3000;  咲く道</div>
+<div class="bs">朝  &#x3000;早く</div>
+</body>
+</html>

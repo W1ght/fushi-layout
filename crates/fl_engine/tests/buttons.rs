@@ -24,6 +24,10 @@ fn render(theme: &str, css: &str, body: &str) -> Frame {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (out, _, frame) = render_frame(
         DomTree::parse(&html),

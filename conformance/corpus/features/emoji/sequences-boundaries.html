@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="emoji/zwj-sequences,emoji/variation-selectors">
+<title>Emoji sequences in narrow columns, vertical text and across inline boundaries</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-emoji); }
+.col { width: 8em; }
+.c { color: #a03028; }
+.big { font-size: 1.5em; }
+.v { writing-mode: vertical-rl; height: 8em; }
+</style>
+</head>
+<body>
+<p class="col">👩‍👩‍👧 🧑‍💻 🏳️‍🌈 👍🏿 1️⃣ 🇰🇪🇯🇵 🏴󠁧󠁢󠁳󠁣󠁴󠁿</p>
+<div class="v">Go 🚲 then 👩‍💻 ❤️ ☀︎ 🇧🇷 #️⃣</div>
+<p class="col">👩<span class="c">‍💻</span> 👋<span class="c">🏽</span> ❤<span class="big">️</span> 🇯<span class="c">🇵</span></p>
+</body>
+</html>

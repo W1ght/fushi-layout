@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en" data-fl-theme="fixed">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="only only">
+<meta name="Color-Scheme" content="  dark  ">
+<meta name="color-scheme" content="light">
+<title>meta color-scheme：第一个有效的 meta 为 dark，根元素未写 color-scheme 时使用配色为深色：画布底色 #121212、color 初值白色、系统颜色与 light-dark() 取深色；显式 color-scheme: normal 的元素同样取页面配色，light 覆盖回浅色</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+body { margin: 10px; font-family: var(--fl-font-latin); font-size: 15px; }
+.panel { margin-top: 8px; padding: 6px; border: 3px solid ButtonBorder; background: light-dark(#f4efe2, #22303a); }
+.normal { color-scheme: normal; background: Canvas; color: CanvasText; padding: 4px; }
+.light { color-scheme: light; background: Canvas; color: CanvasText; padding: 4px; }
+.veil { margin-top: 8px; width: 140px; height: 18px; background: rgb(255 255 255 / 0.2); }
+</style>
+</head>
+<body>
+<p>The lanterns were lit one by one along the quay.</p>
+<div class="panel">A ferry horn, <span style="color: LinkText">twice</span>, then silence.</div>
+<div class="normal">Normal follows the page.</div>
+<div class="light">Light opts back out.</div>
+<div class="veil"></div>
+</body>
+</html>

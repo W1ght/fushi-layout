@@ -2,13 +2,14 @@
 //!
 //! 对齐 Blink `ruby_utils.cc` / `JustificationUtils` 与 CSS Ruby / Writing Modes 规范：
 //! - `ruby-align: space-around`：在 CJK 扩展机会之间均分间距，并在首尾各留半个间距（拉丁整词无内部机会时首尾各半居中）；
-//! - `ruby-overhang: auto`：当 `<rt>` 宽于基文时，允许首尾探出相邻普通文本最多 `min(base_inset, 注音整数像素字号 / 2)`；
+//! - `ruby-overhang: auto`：当 `<rt>` 宽于基文时，首尾可探出相邻普通文本（`start` 对齐只探末端），上限见 [`compute_ruby_overhang`]；
 //! - 纵中横：保留能放下的自然字宽，否则按顺序尝试窄字形，最后才等比压缩原始字形的横向尺寸。
 
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::Feature;
 
 use crate::fonts::{FontMetrics, LoadedFont};
+use crate::style::RubyAlign;
 use crate::text::{is_cjk_expansion_char, shape_run, ShapeOptions, ShapedGlyph, ShapedRun};
 
 /// 词间空格之后或中日韩文字的两侧可以分配额外间距。
@@ -64,22 +65,34 @@ pub fn distribute_ruby_space_around(
     (out, inset)
 }
 
-/// 计算 Ruby 首尾允许探出（overhang）量，对齐 Blink `GetOverhang`：上限
-/// `half_width_of_annotation_font = LayoutUnit(annotation.FontSize() / 2)`，其中
-/// `ComputedStyle::FontSize()` 是 `ComputedPixelSize()`（四舍五入到整数像素的 `int`），
-/// 再做整数除法；例如 8.75px 的注音取 `9 / 2 = 4`，不是 4.375。
+/// `ComputedStyle::FontSize()`：`ComputedPixelSize()`，四舍五入到整数像素。
+pub(crate) fn css_pixel_size(font_size: f64) -> f64 {
+    (font_size.max(0.0) + 0.5).floor()
+}
+
+/// 计算 Ruby 首尾可能探出（overhang）的上限，对齐 Blink `GetOverhang`（`ruby-overhang: auto`）：
+/// - `space-between` 不探出；
+/// - `start` 只在末端探出 `min(space, half)`，`space` 为柱宽减基文宽；
+/// - 其余对齐首尾各探出 `min(基文内缩, half)`。
+///
+/// `half = LayoutUnit(annotation.FontSize() / 2)`，`FontSize()` 是整数像素字号再做整数除法；
+/// 例如 8.75px 的注音取 `9 / 2 = 4`，不是 4.375。相邻文本是否允许探出由调用方判定。
 pub fn compute_ruby_overhang(
+    align: RubyAlign,
+    space: f64,
     base_inset: f64,
     rt_font_size: f64,
-    can_overhang_start: bool,
-    can_overhang_end: bool,
 ) -> (f64, f64) {
-    let pixel_size = (rt_font_size.max(0.0) + 0.5).floor();
-    let half_width = (pixel_size / 2.0).floor();
-    let limit = (base_inset.max(0.0).min(half_width) * 64.0).trunc() / 64.0;
-    let start = if can_overhang_start { limit } else { 0.0 };
-    let end = if can_overhang_end { limit } else { 0.0 };
-    (start, end)
+    let half_width = (css_pixel_size(rt_font_size) / 2.0).floor();
+    let layout_unit = |v: f64| (v.max(0.0) * 64.0).trunc() / 64.0;
+    match align {
+        RubyAlign::SpaceBetween => (0.0, 0.0),
+        RubyAlign::Start => (0.0, layout_unit(space.min(half_width))),
+        RubyAlign::Center | RubyAlign::SpaceAround => {
+            let limit = layout_unit(base_inset.min(half_width));
+            (limit, limit)
+        }
+    }
 }
 
 /// 计算水平排版下 `<rt>` 盒子的顶部 `y` 坐标与高度（空 `<rt>` 返回基线 `y` 与高度 `0`）。
@@ -234,6 +247,8 @@ pub(crate) fn fit_text_combine(
                 prev_char: None,
                 next_char: None,
                 extra_features: features,
+                // 这里没有元素样式；text-combine-upright 的宽度变体由调用方的特性列表给出。
+                font: crate::font_features::FontContext::normal(),
             },
         )
     };
@@ -328,13 +343,20 @@ mod tests {
         assert_eq!(even_advs, vec![even_col]);
 
         // 探出量上限亦向零截断至 1/64 px 网格。
-        let (s, e) = compute_ruby_overhang(17.0 / 64.0, 8.0, true, false);
-        assert_eq!((s, e), (17.0 / 64.0, 0.0));
+        let around = RubyAlign::SpaceAround;
+        let tiny = 17.0 / 64.0;
+        assert_eq!(compute_ruby_overhang(around, 1.0, tiny, 8.0), (tiny, tiny));
         // 上限按整数像素字号整除：7px → 3，8.75px → round(8.75) = 9 → 4，9.5px → 10 → 5。
-        let (s2, e2) = compute_ruby_overhang(5.0, 7.0, true, true);
-        assert_eq!((s2, e2), (3.0, 3.0));
-        assert_eq!(compute_ruby_overhang(8.75, 8.75, true, false), (4.0, 0.0));
-        assert_eq!(compute_ruby_overhang(8.75, 9.5, false, true), (0.0, 5.0));
+        assert_eq!(compute_ruby_overhang(around, 10.0, 5.0, 7.0), (3.0, 3.0));
+        let center = RubyAlign::Center;
+        assert_eq!(compute_ruby_overhang(center, 20.0, 8.75, 8.75), (4.0, 4.0));
+        assert_eq!(compute_ruby_overhang(around, 20.0, 8.75, 9.5), (5.0, 5.0));
+        // start 对齐不看基文内缩，只在末端探出 min(space, half)；space-between 不探出。
+        let start = RubyAlign::Start;
+        assert_eq!(compute_ruby_overhang(start, 48.0, 0.0, 16.0), (0.0, 8.0));
+        assert_eq!(compute_ruby_overhang(start, 3.5, 0.0, 16.0), (0.0, 3.5));
+        let between = RubyAlign::SpaceBetween;
+        assert_eq!(compute_ruby_overhang(between, 48.0, 0.0, 16.0), (0.0, 0.0));
     }
 
     #[test]
