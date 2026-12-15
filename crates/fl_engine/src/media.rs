@@ -63,11 +63,17 @@ pub struct MediaEnv {
     pub update: &'static str,
 }
 
+/// 参考端（`--headless=new`）的默认屏幕尺寸（CSS px），`device-width` / `device-height` 取它。
+const HEADLESS_SCREEN: [f64; 2] = [800., 600.];
+
 impl MediaEnv {
     /// 对照参考端的环境：Linux x64 Chrome for Testing 158，`--headless=new`。
     ///
     /// - 视口、DPR 来自 `Emulation.setDeviceMetricsOverride`（`mobile: false`），未传
-    ///   `screenWidth/Height`，屏幕尺寸取仿真视图尺寸；
+    ///   `screenWidth/Height`：屏幕尺寸保持无头模式的默认屏幕 800×600，与视口无关（CfT 158 实测：
+    ///   视口 1920×1080 与 360×640 下 `screen.width` / `height` 都是 800 / 600，
+    ///   `(min-device-width: 800px)` 命中、`(min-device-width: 801px)` 不命中，
+    ///   `(device-aspect-ratio: 4/3)` 命中）；
     /// - 无头 Linux（Ozone headless）没有任何输入设备：`pointer` / `any-pointer` 为 `none`，
     ///   `hover` / `any-hover` 为 `none`（Windows 本机 Chrome 有鼠标，会是 `fine` / `hover`，
     ///   因此本地 Windows 参考与 CI 在这些特性上不一致，以 CI 为准）；
@@ -79,8 +85,8 @@ impl MediaEnv {
             width,
             height,
             device_pixel_ratio,
-            device_width: width,
-            device_height: height,
+            device_width: HEADLESS_SCREEN[0],
+            device_height: HEADLESS_SCREEN[1],
             media_type: "screen",
             prefers_dark: false,
             reduced_motion: false,

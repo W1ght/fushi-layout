@@ -388,6 +388,17 @@ pub(crate) fn layout_for_script(
     Ok((output, styled.dom, computed))
 }
 
+/// 脚本 `matchMedia` 的媒体查询环境：与 [`layout_for_script`] 的样式级联同一份——级联不分页，视口取
+/// `opts` 的视口，`resolution` 取 `opts.device_pixel_ratio`（`FrameEnv::cascade` 设到
+/// `StyleEngine::device_pixel_ratio`），经同一个 [`StyleEngine::document_media_env`] 构造。
+pub(crate) fn script_media_env(opts: &RenderOptions) -> crate::style::MediaEnv {
+    StyleEngine::document_media_env(
+        opts.viewport_width,
+        opts.viewport_height,
+        opts.device_pixel_ratio,
+    )
+}
+
 /// 原生分页（新增 API，见 docs/pagination.md）。`opts` 的视口尺寸是 `@page { size: auto }`
 /// 时的页盒尺寸；排版用的视口是首页的页面区域（页盒减去页边距）。子框架按属性静态加载。
 pub fn render_paged(

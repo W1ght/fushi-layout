@@ -3,8 +3,9 @@
 //!
 //! 作为 `runtime` 的子模块，复用其私有的句柄解析与宿主状态访问（`with_node` / `with_inner`），
 //! 但状态（布局缓存）由这里的闭包自己持有，不往 `HostInner` 里加字段。
-//! 垫片侧见 `web_shim.js`：每个会改树的原生调用前后推进「布局代」，几何查询把当前代传进来，
-//! 代没变就读缓存，变了就同步重排（见 [`crate::layout_bridge`]）。
+//! 垫片侧见 `web_shim.js`：每个会改树的原生调用前后推进「布局代」，几何查询把当前代与当前动画状态
+//! （`anim_shim.js` 导出的 JSON，与渲染快照同一份）传进来，两者都没变就读缓存，变了就同步重排
+//! （见 [`crate::layout_bridge`]）。媒体查询求值（`matchMedia`）同样交给布局提供者。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -44,6 +45,7 @@ pub(super) fn extend_bridge<'js>(
         ("viewportScrollJson", native_viewport_scroll_json),
         ("setViewportScroll", native_set_viewport_scroll),
         ("specifiedValue", native_specified_value),
+        ("matchMedia", native_match_media),
     ];
     for &(name, f) in functions {
         let sh = Rc::clone(shared);
@@ -69,7 +71,16 @@ fn arg_epoch<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<u
     )
 }
 
-/// 在宿主状态上取 `epoch` 代的布局快照并计算结果。没有提供者时 `f` 收到 `None`。
+/// 读动画状态参数（`anim_shim.js` 导出的 JSON；缺省或不是字符串时为空串，即没有动画）。
+fn arg_animations<'js>(args: &[Value<'js>], idx: usize) -> String {
+    args.get(idx)
+        .and_then(|v| v.as_string())
+        .and_then(|s| s.to_string().ok())
+        .unwrap_or_default()
+}
+
+/// 在宿主状态上取 `epoch` 代、动画状态为 `animations` 的布局快照并计算结果。没有提供者时
+/// `f` 收到 `None`。
 /// 布局失败时记一条脚本错误（每次失败只记一次），退回近似几何。
 ///
 /// 「任务」以宿主每次调用重设的墙钟截止时刻区分（每个宿主调用就是一次脚本任务）；同一任务里
@@ -79,7 +90,7 @@ fn with_layout<R>(
     inner: &mut super::HostInner,
     guard: &super::Guard,
     cache: &RefCell<LayoutCache>,
-    epoch: u64,
+    (epoch, animations): (u64, &str),
     f: impl FnOnce(Option<&LayoutSnapshot>, &ScriptDom) -> R,
 ) -> R {
     let provider = inner.config.layout_provider.clone();
@@ -91,6 +102,7 @@ fn with_layout<R>(
     let had_error = cache.last_error.is_some();
     let outcome = cache.refresh(
         epoch,
+        animations,
         guard.deadline.get(),
         max,
         provider.as_ref(),
@@ -113,7 +125,7 @@ fn with_layout<R>(
     f(cache.current(), &inner.dom)
 }
 
-/// `layoutGeometryJson(handle, epoch)`：元素的完整几何（border box、片段、边框、滚动尺寸、
+/// `layoutGeometryJson(handle, epoch, animations)`：元素的完整几何（border box、片段、边框、滚动尺寸、
 /// 视口、`position` / `display`），供 `getBoundingClientRect` / `offset*` / `client*` / `scroll*`。
 fn native_layout_geometry_json<'js>(
     ctx: &Ctx<'js>,
@@ -123,12 +135,13 @@ fn native_layout_geometry_json<'js>(
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
+    let animations = arg_animations(args, 2);
     let reply = with_node(ctx, sh, h, |inner, id| {
         with_layout(
             inner,
             &sh.guard,
             cache,
-            epoch,
+            (epoch, &animations),
             |snapshot, dom| match snapshot {
                 Some(s) => geometry_from_snapshot(s, dom, id),
                 None => approximate_geometry(dom, id),
@@ -138,7 +151,7 @@ fn native_layout_geometry_json<'js>(
     json_value(ctx, &reply, "{}")
 }
 
-/// `getComputedStyleJson(handle, epoch)`：`{values, longhands}`。简化级联（简写已展开）打底、
+/// `getComputedStyleJson(handle, epoch, animations)`：`{values, longhands}`。简化级联（简写已展开）打底、
 /// 引擎已解析值覆盖，简写由长属性序列化（见 [`crate::shorthand`]）。
 fn native_computed_style_json<'js>(
     ctx: &Ctx<'js>,
@@ -148,15 +161,20 @@ fn native_computed_style_json<'js>(
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
+    let animations = arg_animations(args, 2);
     let map = with_node(ctx, sh, h, |inner, id| {
-        with_layout(inner, &sh.guard, cache, epoch, |snapshot, dom| {
-            computed_style_from_snapshot(snapshot, dom, id)
-        })
+        with_layout(
+            inner,
+            &sh.guard,
+            cache,
+            (epoch, &animations),
+            |snapshot, dom| computed_style_from_snapshot(snapshot, dom, id),
+        )
     })?;
     json_value(ctx, &map, "{\"values\":{},\"longhands\":[]}")
 }
 
-/// 兼容旧调用方的 `getRectJson(handle, epoch)`：只回 border box（DOMRect 形状）。
+/// 兼容旧调用方的 `getRectJson(handle, epoch, animations)`：只回变换后的 border box（DOMRect 形状，同 getBoundingClientRect）。
 fn native_rect_json<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
@@ -165,15 +183,16 @@ fn native_rect_json<'js>(
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
+    let animations = arg_animations(args, 2);
     let r = with_node(ctx, sh, h, |inner, id: NodeId| {
         with_layout(
             inner,
             &sh.guard,
             cache,
-            epoch,
+            (epoch, &animations),
             |snapshot, dom| match snapshot {
-                Some(s) => geometry_from_snapshot(s, dom, id).rect,
-                None => approximate_geometry(dom, id).rect,
+                Some(s) => geometry_from_snapshot(s, dom, id).client_rect,
+                None => approximate_geometry(dom, id).client_rect,
             },
         )
     })?;
@@ -186,7 +205,7 @@ fn native_rect_json<'js>(
     js_string(ctx, &json)
 }
 
-/// `viewportJson(epoch)`：视口宽高（`innerWidth` / `innerHeight`、根元素 `clientWidth`）。
+/// `viewportJson(epoch, animations)`：视口宽高（`innerWidth` / `innerHeight`、根元素 `clientWidth`）。
 /// 视口来自布局提供者；没有提供者时为旧的固定值 360×640。
 fn native_viewport_json<'js>(
     ctx: &Ctx<'js>,
@@ -195,10 +214,15 @@ fn native_viewport_json<'js>(
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let epoch = arg_epoch(ctx, args, 0)?;
+    let animations = arg_animations(args, 1);
     let viewport = with_inner(ctx, sh, |inner| {
-        with_layout(inner, &sh.guard, cache, epoch, |snapshot, _| {
-            snapshot.map_or([360.0, 640.0], |s| s.viewport)
-        })
+        with_layout(
+            inner,
+            &sh.guard,
+            cache,
+            (epoch, &animations),
+            |snapshot, _| snapshot.map_or([360.0, 640.0], |s| s.viewport),
+        )
     })?;
     json_value(ctx, &viewport, "[360,640]")
 }
@@ -293,7 +317,7 @@ fn native_set_scroll_offset<'js>(
     Ok(Value::new_undefined(ctx.clone()))
 }
 
-/// `viewportScrollJson(epoch)`：视口滚动状态 `{scroll: [x, y], range: [[x_min, x_max], [y_min, y_max]]}`
+/// `viewportScrollJson(epoch, animations)`：视口滚动状态 `{scroll: [x, y], range: [[x_min, x_max], [y_min, y_max]]}`
 /// （`window.scrollX` / `scrollY`、根元素的 `scrollTop` / `scrollLeft`，以及写入时的夹取区间）。
 fn native_viewport_scroll_json<'js>(
     ctx: &Ctx<'js>,
@@ -302,8 +326,15 @@ fn native_viewport_scroll_json<'js>(
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let epoch = arg_epoch(ctx, args, 0)?;
+    let animations = arg_animations(args, 1);
     let reply = with_inner(ctx, sh, |inner| {
-        with_layout(inner, &sh.guard, cache, epoch, viewport_scroll_reply)
+        with_layout(
+            inner,
+            &sh.guard,
+            cache,
+            (epoch, &animations),
+            viewport_scroll_reply,
+        )
     })?;
     json_value(ctx, &reply, "{\"scroll\":[0,0],\"range\":[[0,0],[0,0]]}")
 }
@@ -321,4 +352,19 @@ fn native_set_viewport_scroll<'js>(
     let y = arg_num(ctx, args, 1)?;
     with_inner(ctx, sh, |inner| inner.dom.set_viewport_scroll([x, y]))?;
     Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// `matchMedia(query)`：媒体查询列表是否命中（`MediaQueryList.matches`）。求值交给布局提供者
+/// （排版引擎唯一的一份媒体查询实现，环境与样式级联相同）。没有提供者时（单独使用 `fl_script`）
+/// 没有媒体环境，一律不命中。
+fn native_match_media<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let query = arg_str(ctx, args, 0)?;
+    let provider = with_inner(ctx, sh, |inner| inner.config.layout_provider.clone())?;
+    let matches = provider.is_some_and(|p| p.match_media(&query));
+    Ok(Value::new_bool(ctx.clone(), matches))
 }

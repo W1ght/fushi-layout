@@ -1516,7 +1516,17 @@ impl StyleEngine {
 
     /// 参考端环境下的媒体查询环境（见 [`MediaEnv::reference`]）。
     pub(crate) fn media_env(&self, viewport_w: f64, viewport_h: f64) -> MediaEnv {
-        MediaEnv::reference(viewport_w, viewport_h, self.device_pixel_ratio)
+        Self::document_media_env(viewport_w, viewport_h, self.device_pixel_ratio)
+    }
+
+    /// 文档的媒体查询环境：样式级联（[`Self::media_env`]）与脚本的 `matchMedia`
+    /// （`script_layout.rs` 的 `LayoutProvider::match_media`）共用这一个构造，视口、DPR 与各项偏好同源。
+    pub(crate) fn document_media_env(
+        viewport_w: f64,
+        viewport_h: f64,
+        device_pixel_ratio: f64,
+    ) -> MediaEnv {
+        MediaEnv::reference(viewport_w, viewport_h, device_pixel_ratio)
     }
 
     /// 每个条件编号在 `env` 下的媒体查询结果。媒体查询只在这里求值（`@media`、`@import` 与

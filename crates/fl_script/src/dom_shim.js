@@ -3811,6 +3811,8 @@ function installDom(global, native, options) {
       reportError,
       dispatch: originalDispatch,
       camelToKebab,
+      // 脚本同步布局带上的动画状态（web_shim.js 的 animationState）。
+      setLayoutAnimations: webHooks.setLayoutAnimations,
     },
     // 原生桥遇到无效节点句柄（伪造、越界、已回收或代际不符）时经它抛 DOMException。
     invalidNodeError(message) {

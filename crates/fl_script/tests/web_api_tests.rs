@@ -43,6 +43,7 @@ impl LayoutProvider for FakeLayout {
                             width: w,
                             height: h,
                         },
+                        layout_box: None,
                         fragments: Vec::new(),
                         border: [border; 4],
                         scroll_size: [w - 2.0 * border, h - 2.0 * border + 40.0],
@@ -139,12 +140,26 @@ impl LayoutProvider for FakeLayout {
                 e.border_box.y -= viewport_scroll[1];
             }
         }
+        // 动画快照标记：把第一条动画的当前时间写成根元素的自定义属性 `--anim-time`
+        // （检验同步布局与渲染快照带的是同一份动画状态）。
+        if let Some(at) = html.find("&quot;time&quot;:") {
+            let rest = &html[at + "&quot;time&quot;:".len()..];
+            let end = rest.find([',', '}']).unwrap();
+            if let Some(root) = elements.get_mut("") {
+                root.style
+                    .insert("--anim-time".to_owned(), rest[..end].to_owned());
+            }
+        }
         Ok(LayoutSnapshot {
             viewport: [320.0, 480.0],
             elements,
             viewport_scroll,
             viewport_scroll_range,
         })
+    }
+
+    fn match_media(&self, query: &str) -> bool {
+        query == "(fake-feature)"
     }
 }
 
@@ -195,6 +210,46 @@ fn geometry_comes_from_layout_provider() {
     let out = eval(&mut s, "bar.setAttribute('data-wide', ''); bar.offsetWidth");
     assert_eq!(out, "240");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn match_media_is_evaluated_by_layout_provider() {
+    let (mut s, _) = layout_session(GEOMETRY_DOC);
+    let out = eval(
+        &mut s,
+        "var q = matchMedia('(fake-feature)'); \
+         [q.matches, matchMedia('(min-width: 1px)').matches, q.media].join()",
+    );
+    assert_eq!(out, "true,false,(fake-feature)");
+    // 没有布局提供者（单独使用 fl_script）时没有媒体环境，一律不命中。
+    let mut bare = session(GEOMETRY_DOC);
+    assert_eq!(eval(&mut bare, "String(matchMedia('').matches)"), "false");
+}
+
+#[test]
+fn sync_layout_carries_current_animation_state() {
+    let (mut s, calls) = layout_session(GEOMETRY_DOC);
+    let style = "getComputedStyle(document.documentElement).getPropertyValue('--anim-time')";
+    let out = eval(
+        &mut s,
+        &format!(
+            "var a = document.getElementById('bar').animate([{{opacity: 0}}, {{opacity: 1}}], 1000); \
+             a.currentTime = 250; {style}"
+        ),
+    );
+    assert_eq!(out, "250");
+    let laid = calls.load(Ordering::SeqCst);
+    // DOM 没变、动画时间变了：同步布局重新排版，读到新的时刻。
+    assert_eq!(
+        eval(&mut s, &format!("a.currentTime = 600; {style}")),
+        "600"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), laid + 1);
+    // 时间不变时复用缓存。
+    assert_eq!(eval(&mut s, style), "600");
+    assert_eq!(calls.load(Ordering::SeqCst), laid + 1);
+    // 取消后没有仍有效果的动画，快照不带标记。
+    assert_eq!(eval(&mut s, &format!("a.cancel(); {style}")), "");
 }
 
 #[test]

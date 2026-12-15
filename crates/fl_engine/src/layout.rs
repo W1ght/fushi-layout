@@ -1030,6 +1030,13 @@ fn layout_run(
     ctx.display_items.snap_line_origins();
     // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
     ctx.subframes = ctx.layout_subframes(embed)?;
+    // 脚本的 offset* / client* 取变换前的布局盒（见 ScriptGeometry::layout_rects）。
+    let layout_rects: BTreeMap<NodeId, Rect> = ctx
+        .box_rects
+        .iter()
+        .filter(|(id, _)| **id < env.source_len)
+        .map(|(id, r)| (*id, *r))
+        .collect();
     ctx.apply_visual_transforms(root_id);
     // 被剔除的行内盒改用后代片段项，须在所有几何调整之后取最终矩形。
     ctx.resolve_culled_inline_fragments();
@@ -1082,6 +1089,7 @@ fn layout_run(
             .into_iter()
             .filter(|(id, _)| *id < source_len)
             .collect(),
+        layout_rects,
         viewport_scroll: scroll.viewport_offset,
         viewport_scroll_range: scroll.viewport_range,
     };

@@ -89,8 +89,8 @@
       "total": 6
     },
     "dict-mdx/animations": {
-      "pass": 9,
-      "total": 9
+      "pass": 12,
+      "total": 12
     },
     "dict-mdx/blend-modes": {
       "pass": 0,
@@ -149,8 +149,8 @@
       "total": 3
     },
     "dict-mdx/media-queries": {
-      "pass": 3,
-      "total": 3
+      "pass": 6,
+      "total": 6
     },
     "dict-mdx/positioning": {
       "pass": 9,

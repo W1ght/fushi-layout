@@ -47,8 +47,12 @@ pub struct ElementLayout {
     /// 是否生成盒子（自身与祖先都不是 `display: none`，自身不是 `display: contents`）。
     /// 不生成盒子的元素 `getClientRects()` 为空、`offsetParent` 为 `null`、几何全为 0。
     pub has_box: bool,
-    /// border box。
+    /// border box（视觉变换之后的包围盒，`getBoundingClientRect` 的取值）。
     pub border_box: LayoutRect,
+    /// 视觉变换之前的 border box（布局盒）：`offset*` / `client*` / `scroll*` 的依据（CSS Transforms 1
+    /// §1：变换不影响布局，Blink 的这些属性取 `LayoutBox` 几何）。`None` 表示与 `border_box` 相同
+    /// （元素不在变换子树里）。
+    pub layout_box: Option<LayoutRect>,
     /// 各片段的 border box（行内元素跨行时每行一个、跨列的块每列一个，供 `getClientRects`）；
     /// 空时只用 `border_box`。
     pub fragments: Vec<LayoutRect>,
@@ -86,13 +90,22 @@ pub struct LayoutSnapshot {
     pub viewport_scroll_range: [[f64; 2]; 2],
 }
 
-/// 由宿主（排版引擎）实现的同步布局。
+/// 由宿主（排版引擎）实现的脚本↔布局接口：同步布局与媒体查询求值。
 ///
 /// 在会话的工作线程里同步调用，期间不经过 QuickJS 轮询点：实现应当只做有界的排版工作。
-/// 结果必须只由 `html` 决定（全平台逐字节一致），不得读真实时间或宿主环境。
+/// 结果必须只由参数与构造时给定的环境决定（全平台逐字节一致），不得读真实时间或宿主环境。
 pub trait LayoutProvider: Send + Sync + Debug {
-    /// 排版一份完整文档（[`ScriptDom::serialize_document`] 的输出）。
+    /// 排版一份完整文档。`html` 与渲染快照同一形式（`anim::document_with_marker`）：
+    /// 序列化的文档，脚本侧有仍有效果的动画时 `<head>` 末尾带 `<meta name="fushi-layout-animations">`
+    /// 标记（当前虚拟时间与各动画的当前时间）。实现须在样式重算时把这些动画效果算进计算样式
+    /// （Blink `Document::UpdateStyleAndLayout` → `StyleResolver::ApplyAnimatedStyle`），
+    /// `getComputedStyle` 与几何读取因此反映当前时刻的动画值。
     fn layout(&self, html: &str) -> Result<LayoutSnapshot, String>;
+
+    /// 媒体查询列表求值（`window.matchMedia(query).matches`，Blink `MediaQueryMatcher::Evaluate`）。
+    /// 求值环境（视口、设备像素比、`prefers-color-scheme`、`forced-colors` 等）必须与 [`Self::layout`]
+    /// 样式级联用的是同一份。
+    fn match_media(&self, query: &str) -> bool;
 }
 
 /// 节点在主文档里的元素路径（`fl-tree/1` 口径）；不是元素或未连入主文档时为 `None`。
@@ -150,6 +163,8 @@ pub(crate) enum Refresh {
 #[derive(Debug, Default)]
 pub(crate) struct LayoutCache {
     epoch: Option<u64>,
+    /// 与 `epoch` 同时记下的动画状态（垫片导出的 JSON）：DOM 没变而虚拟时钟推进时动画值也会变。
+    animations: String,
     /// 最近一次交给提供者的排版快照（序列化文档）。
     html: Option<String>,
     snapshot: Option<LayoutSnapshot>,
@@ -162,11 +177,13 @@ pub(crate) struct LayoutCache {
 }
 
 impl LayoutCache {
-    /// 确保缓存是 `epoch` 代的布局：代没变直接复用；变了先序列化，快照与上次相同也复用，
-    /// 否则同步调用提供者重排（受每任务 `max_layouts` 次的上限约束）。
+    /// 确保缓存是 `epoch` 代、动画状态为 `animations` 的布局：两者都没变直接复用；变了先序列化
+    /// （带动画标记，与渲染快照同一形式），快照与上次相同也复用，否则同步调用提供者重排
+    /// （受每任务 `max_layouts` 次的上限约束）。
     pub(crate) fn refresh(
         &mut self,
         epoch: u64,
+        animations: &str,
         task: Option<Instant>,
         max_layouts: usize,
         provider: &dyn LayoutProvider,
@@ -177,12 +194,13 @@ impl LayoutCache {
             self.layouts_in_task = 0;
             self.capped_in_task = false;
         }
-        if self.epoch == Some(epoch) {
+        if self.epoch == Some(epoch) && self.animations == animations {
             return Refresh::Reused;
         }
-        let html = dom.serialize_document();
+        let html = crate::anim::document_with_marker(dom, animations);
         if self.html.as_deref() == Some(html.as_str()) {
             self.epoch = Some(epoch);
+            animations.clone_into(&mut self.animations);
             return Refresh::Reused;
         }
         if self.layouts_in_task >= max_layouts && self.html.is_some() {
@@ -193,6 +211,7 @@ impl LayoutCache {
         }
         self.layouts_in_task += 1;
         self.epoch = Some(epoch);
+        animations.clone_into(&mut self.animations);
         match provider.layout(&html) {
             Ok(snapshot) => {
                 self.snapshot = Some(snapshot);
@@ -218,7 +237,10 @@ impl LayoutCache {
 pub(crate) struct GeometryReply {
     /// 是否生成盒子。
     pub has_box: bool,
+    /// 布局盒（变换之前），供 `offset*` / `client*` / `scroll*`。
     pub rect: LayoutRect,
+    /// 变换之后的包围盒，供 `getBoundingClientRect`（`getClientRects` 无片段时同样用它）。
+    pub client_rect: LayoutRect,
     pub fragments: Vec<LayoutRect>,
     /// 上、右、下、左边框宽度。
     pub border: [f64; 4],
@@ -246,14 +268,16 @@ pub(crate) fn approximate_geometry(dom: &ScriptDom, id: NodeId) -> GeometryReply
     let rendered = dom.is_rendered(id);
     let (w, h) = if rendered { (100.0, 20.0) } else { (0.0, 0.0) };
     let style = dom.computed_style_map(id);
+    let rect = LayoutRect {
+        x: 0.0,
+        y: 0.0,
+        width: w,
+        height: h,
+    };
     GeometryReply {
         has_box: rendered,
-        rect: LayoutRect {
-            x: 0.0,
-            y: 0.0,
-            width: w,
-            height: h,
-        },
+        rect,
+        client_rect: rect,
         fragments: Vec::new(),
         border: [0.0; 4],
         scrollbar: [0.0; 4],
@@ -302,7 +326,8 @@ pub(crate) fn geometry_from_snapshot(
     match entry {
         Some(e) if e.has_box => GeometryReply {
             has_box: true,
-            rect: e.border_box,
+            rect: e.layout_box.unwrap_or(e.border_box),
+            client_rect: e.border_box,
             fragments: e.fragments.clone(),
             border: e.border,
             scrollbar: e.scrollbar,

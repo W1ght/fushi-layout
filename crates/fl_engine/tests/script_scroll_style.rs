@@ -279,3 +279,53 @@ fn sticky_boxes_follow_the_script_scroll_position() {
     assert_eq!(rel("1/1", "1/1/0/0"), -10.0);
     assert_eq!(rel("1/2", "1/2/1"), 25.0);
 }
+
+#[test]
+fn script_reads_see_animation_state_at_the_current_time() {
+    // 与语料 animations-script-sync.html 同一机制：暂停在活动时间 250ms 的 CSS 动画、立即读的负延迟过渡、
+    // 设了 currentTime 的 element.animate()。期望值是 Chrome 158 对同样写法的取值（见该语料的参考答案）：
+    // getBoundingClientRect 含变换，offset* 与已解析的 width 取变换前的布局盒。
+    let mut s = scripted(
+        "<!doctype html><html><head><style>\
+         body{margin:0} div{height:10px;width:20px}\
+         @keyframes grow{from{width:20px;transform:translateX(0px);opacity:1}\
+         to{width:220px;transform:translateX(100px);opacity:.2}}\
+         #c.on{animation:grow 1000ms linear -250ms paused}\
+         #t{transition:width 1000ms linear -400ms} #t.on{width:220px}\
+         </style></head><body><div id=c></div><div id=t></div><div id=w></div></body></html>",
+    );
+    let out = s
+        .eval_script(
+            "var c = document.getElementById('c'); c.classList.add('on'); \
+             var cs = getComputedStyle(c); \
+             var r = [cs.width, cs.transform, cs.opacity, c.getBoundingClientRect().left, c.offsetLeft, c.offsetWidth]; \
+             var t = document.getElementById('t'); t.offsetWidth; t.classList.add('on'); \
+             r.push(getComputedStyle(t).width, t.offsetWidth); \
+             var w = document.getElementById('w'); \
+             var a = w.animate([{transform: 'rotate(0deg)'}, {transform: 'rotate(90deg)'}], 1000); \
+             a.currentTime = 250; \
+             r.push(getComputedStyle(w).transform, getComputedStyle(w).width, w.offsetWidth, w.offsetHeight); \
+             a.cancel(); r.push(getComputedStyle(w).transform); r.join(' | ')",
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        "70px | matrix(1, 0, 0, 1, 25, 0) | 0.8 | 25 | 0 | 70 | 100px | 100 | \
+         matrix(0.92388, 0.382683, -0.382683, 0.92388, 0, 0) | 20px | 20 | 10 | none"
+    );
+}
+
+#[test]
+fn match_media_uses_the_cascade_media_environment() {
+    // 视口 400×300、DPR 1（options()），环境与样式里的 @media 相同（MediaEnv::reference）。
+    let mut s = scripted("<!doctype html><html><head></head><body></body></html>");
+    let out = s
+        .eval_script(
+            "['(min-width: 400px)', '(width > 400px)', '(orientation: landscape)', \
+              '(resolution: 1dppx)', '(prefers-color-scheme: dark)', '(hover: hover)', \
+              '(pointer: none)', 'print', 'not print', '(unknown)', ''] \
+             .map(function (q) { return matchMedia(q).matches ? 1 : 0; }).join('')",
+        )
+        .unwrap();
+    assert_eq!(out, "10110010101");
+}
