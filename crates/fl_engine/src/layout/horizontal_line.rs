@@ -331,9 +331,13 @@ impl<'a> LayoutContext<'a> {
             }
         }
 
+        // 断字片段由断点决定。空连字符串没有字形，仍需向两侧范围
+        // 暴露零宽矩形；未找到字体的非空串不能据此伪造片段。
         let hyphen = hyphen_owner
             .map(|owner| (owner, self.shaped_hyphen(owner)))
-            .filter(|(_, runs)| !runs.is_empty());
+            .filter(|(owner, runs)| {
+                !runs.is_empty() || self.hyphen_text(self.style(*owner)).0.is_empty()
+            });
         if let Some((_, runs)) = &hyphen {
             line_width += ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>());
         }
@@ -352,7 +356,10 @@ impl<'a> LayoutContext<'a> {
         // 表意文字 / 符号前后都有机会）。Blink 的 ShapeResultSpacing 以 16.16 定点均分额外空间，
         // 最后一处领取余数；余数按视觉片段顺序归最后一处，与原有按片段领取一致。
         let justify_slots = if should_justify {
-            self.justification_slots(line_items, hyphen.is_some())
+            self.justification_slots(
+                line_items,
+                hyphen.as_ref().is_some_and(|(_, runs)| !runs.is_empty()),
+            )
         } else {
             Vec::new()
         };

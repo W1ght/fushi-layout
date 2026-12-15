@@ -49,7 +49,7 @@
       "total": 6
     },
     "cyrillic/hyphens": {
-      "pass": 6,
+      "pass": 9,
       "total": 9
     },
     "cyrillic/line-break": {
@@ -537,7 +537,7 @@
       "total": 6
     },
     "latin/hyphens": {
-      "pass": 15,
+      "pass": 18,
       "total": 18
     },
     "latin/letter-word-spacing": {
