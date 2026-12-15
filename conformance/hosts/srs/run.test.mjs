@@ -48,4 +48,5 @@ test('未能对应原始模板、遗漏复测和绘制失败不能误报通过',
   assert.equal(resultCode({ ...data, filled: { ...data.filled, retested: 0 } }, 1), 2);
   assert.equal(resultCode({ ...data, live: { ...data.live, nonUniform: 1 } }, 1), 1);
   assert.equal(resultCode({ ...data, live: { ...data.live, errors: 1 } }, 1), 1);
+  assert.equal(resultCode({ ...data, live: { ...data.live, mediaDenied: 1 } }, 1), 1);
 });

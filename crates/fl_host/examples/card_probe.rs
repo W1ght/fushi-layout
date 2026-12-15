@@ -27,12 +27,13 @@ struct Face {
 
 fn measure(face: Face, fonts: &Arc<Fonts>) -> Result<Value, &'static str> {
     let config = ScriptConfig {
+        media_requests: true,
         script_sources: Some(Default::default()),
         ..Default::default()
     };
     let mut js = ScriptSession::new(&face.html, config).map_err(|_| "init")?;
     let report = js.run_document_scripts().map_err(|_| "execution")?;
-    let mut result = json!({"errors":report.errors.len(),"calls":report.dom_gaps});
+    let mut result = json!({"errors":report.errors.len(),"calls":report.dom_gaps,"mediaDenied":report.media_denied});
     for (key, name) in [
         ("reference", "ReferenceError:"),
         ("syntax", "SyntaxError:"),
@@ -168,8 +169,9 @@ mod tests {
     #[test]
     fn cards_are_isolated_and_output_has_no_private_text() {
         let fonts = Arc::new(Fonts(Vec::new()));
-        let first=measure(Face{html:"<body>private<script>localStorage.setItem('secret','data'); new Audio('private')</script>".into(), paint:false},&fonts).unwrap();
-        assert_eq!(first["calls"]["Audio"], 1);
+        let first=measure(Face{html:"<body>private<script>localStorage.setItem('secret','data'); new Audio('private').play().catch(()=>{});new WebSocket('private')</script>".into(), paint:false},&fonts).unwrap();
+        assert_eq!(first["calls"]["WebSocket"], 1);
+        assert_eq!(first["mediaDenied"], 1);
         assert!(first.get("paint").is_none());
         assert!(!first.to_string().contains("private"));
         let second=measure(Face{html:"<body><div style='width:30px;height:50px;background:red'></div><script>if(localStorage.getItem('secret'))throw Error()</script>".into(),paint:true},&fonts).unwrap();

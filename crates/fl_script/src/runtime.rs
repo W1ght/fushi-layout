@@ -261,6 +261,8 @@ pub struct ScriptConfig {
     /// 建 DOM 与垫片（同源的父框架仍可经 `contentDocument` 访问、在其上监听事件），但文档里的
     /// `<script>` 不执行、内联事件处理器不编译，`<noscript>` 的内容按标记解析。
     pub scripting: bool,
+    /// 仅允许在宿主激活期间请求离线音频。默认不安装媒体接口，保持现有对照环境。
+    pub media_requests: bool,
     /// 同步布局提供者（排版引擎）：设置后 `getBoundingClientRect` / `offset*` / `client*` /
     /// `scroll*` / `getComputedStyle` 读引擎的真实排版结果（DOM 变过才重排），见
     /// [`crate::layout_bridge`]；`None` 时退回近似几何与简化级联。
@@ -308,6 +310,7 @@ impl Default for ScriptConfig {
             clock: None,
             host_driven: false,
             scripting: true,
+            media_requests: false,
             layout_provider: None,
             max_sync_layouts: 64,
             device_pixel_ratio: 1.0,
@@ -638,6 +641,8 @@ fn fire_due_timers(
 pub struct ScriptReport {
     /// 顶层脚本异常中能按调用点定位的候选缺口。键限内置 API 名，无法识别的异常仍保留在 errors。
     pub dom_gaps: BTreeMap<&'static str, usize>,
+    /// 脚本加载期间，未获宿主激活或来源不支持的媒体播放请求数。
+    pub media_denied: usize,
     /// 按发生顺序记录的错误文本。
     pub errors: Vec<String>,
 }
@@ -1375,6 +1380,7 @@ struct HostInner {
     pending_external: VecDeque<NodeId>,
     /// 当前用户激活剩余可产生的宿主动作数；`None` 表示不在用户点击中。
     activation: Option<usize>,
+    media_denied: usize,
     /// 样式变更事件之间保存的动画 / 过渡状态。
     anim: crate::anim::AnimState,
 }
@@ -1930,6 +1936,7 @@ impl Worker {
                 started_scripts,
                 pending_external: VecDeque::new(),
                 activation: None,
+                media_denied: 0,
                 anim: crate::anim::AnimState::default(),
             }),
         });
@@ -2302,6 +2309,7 @@ impl Worker {
 
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
         self.gaps.clear();
+        self.shared.state.borrow_mut().media_denied = 0;
         let (errors_before, dropped_before) = {
             let inner = self.shared.state.borrow();
             (inner.errors.len(), inner.errors_dropped)
@@ -2343,6 +2351,7 @@ impl Worker {
         Ok(ScriptReport {
             errors,
             dom_gaps: std::mem::take(&mut self.gaps),
+            media_denied: self.shared.state.borrow().media_denied,
         })
     }
 
@@ -3010,14 +3019,19 @@ fn record_host_action(inner: &mut HostInner, href: &str) {
     let Some(action) = parse_host_href(href) else {
         return;
     };
+    queue_action(inner, action);
+}
+
+fn queue_action(inner: &mut HostInner, action: HostAction) -> bool {
     let Some(remaining) = inner.activation.as_mut() else {
-        return;
+        return false;
     };
     if *remaining == 0 || inner.host_actions.len() >= inner.config.max_host_actions {
-        return;
+        return false;
     }
     *remaining -= 1;
     inner.host_actions.push(action);
+    true
 }
 
 /// JS 数值能精确表示的最大整数（2^53 - 1）；节点句柄不会超过它。
@@ -3195,7 +3209,21 @@ fn install_shim<'js>(
     max_error_bytes: usize,
 ) -> JsResult<(HostEntry, Persistent<Function<'static>>)> {
     let bridge = build_native_bridge(ctx, shared)?;
-    let source = dom_shim_source(&shared.state.borrow().config);
+    let mut source = dom_shim_source(&shared.state.borrow().config);
+    // 只组合编译时内置的代码。未启用的会话不分配新增类、闭包或原生桥。
+    if shared.state.borrow().config.media_requests {
+        source = std::borrow::Cow::Owned(
+            source
+                .replace("/* HOST_MEDIA_INTERFACES */", include_str!("media_shim.js"))
+                .replace(
+                    "/* HOST_MEDIA_WRAPPER */",
+                    r#"
+              if (info.tag === 'audio') objectSetPrototypeOf(inst, HTMLAudioElement.prototype);
+              if (info.tag === 'video') objectSetPrototypeOf(inst, HTMLVideoElement.prototype);
+            "#,
+                ),
+        );
+    }
     let init: Function = ctx.eval_with_options(&*source, shim_eval_options())?;
     drop(source);
     let options = Object::new(ctx.clone())?;
@@ -3314,7 +3342,13 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("postMessage", native_post_message),
     ];
     let bridge = Object::new(ctx.clone())?;
-    for &(name, f) in functions {
+    let media = shared
+        .state
+        .borrow()
+        .config
+        .media_requests
+        .then_some(("playMedia", native_play_media as NativeFn));
+    for (name, f) in functions.iter().copied().chain(media) {
         let sh = Rc::clone(shared);
         let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             f(&ctx, &sh, &args.0)
@@ -3878,6 +3912,45 @@ fn native_activate_anchor<'js>(
         }
     })?;
     Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// 只允许音频元素在宿主点击中提交一个 sound:// 动作。页面给出的 URL 不用于打开文件或网络。
+fn native_play_media<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let handle = arg_node(ctx, args, 0)?;
+    let accepted = with_node(ctx, sh, handle, |inner, id| {
+        let accepted = media_action(inner, id).is_some_and(|action| queue_action(inner, action));
+        if !accepted {
+            inner.media_denied = inner.media_denied.saturating_add(1);
+        }
+        accepted
+    })?;
+    Ok(Value::new_bool(ctx.clone(), accepted))
+}
+
+fn media_action(inner: &HostInner, id: NodeId) -> Option<HostAction> {
+    if inner.activation? == 0 || inner.dom.tag_name(id) != Some("audio") {
+        return None;
+    }
+    let src = inner.dom.attr(id, "src").or_else(|| {
+        inner.dom.nodes[id]
+            .children
+            .iter()
+            .filter(|&&child| inner.dom.tag_name(child) == Some("source"))
+            .find_map(|&child| inner.dom.attr(child, "src"))
+    })?;
+    if src.len() > inner.config.max_host_action_bytes {
+        return None;
+    }
+    match parse_host_href(src)? {
+        HostAction::PlaySound(sound) if !sound.trim().is_empty() => {
+            Some(HostAction::PlaySound(sound))
+        }
+        _ => None,
+    }
 }
 
 fn native_navigate<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {

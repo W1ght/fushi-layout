@@ -5,7 +5,7 @@ use fl_script::{
 };
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io::{self, Read},
 };
 
@@ -32,7 +32,8 @@ fn signals(text: &str, out: &mut BTreeSet<&'static str>) {
 
 fn scan(html: &str, run: bool, repo: bool) -> Option<serde_json::Value> {
     let config = ScriptConfig {
-        script_sources: Some(BTreeMap::new()),
+        media_requests: true,
+        script_sources: Some(Default::default()),
         ..ScriptConfig::default()
     };
     let limits = DomLimits {
@@ -92,7 +93,7 @@ fn scan(html: &str, run: bool, repo: bool) -> Option<serde_json::Value> {
                 return json!({"failure":reason});
             }
         };
-        json!({"calls":report.dom_gaps,"errors":report.errors.len()})
+        json!({"calls":report.dom_gaps,"errors":report.errors.len(),"mediaDenied":report.media_denied})
     });
     Some(json!({"features":features,"scripts":has_script,"external":external,"runtime":runtime}))
 }
@@ -114,6 +115,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_autoplay_stays_visible_in_measurements() {
+        let report = scan(
+            "<script>new Audio('sound://private').play().catch(()=>{})</script>",
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report["runtime"]["mediaDenied"], 1);
+        assert_eq!(report["runtime"]["errors"], 0);
+        assert!(!report.to_string().contains("private"));
+    }
 
     #[test]
     fn text_and_errors_are_not_exported() {

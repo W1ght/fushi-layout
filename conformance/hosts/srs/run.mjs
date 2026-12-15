@@ -47,7 +47,7 @@ export function counts(output) {
   const allowed = new Set(('sides oversize incomplete measured gaps reference syntax type errors ' +
     'paintRequested painted nonUniform text empty renderFailed retested resolved selected missing ' +
     'notCallable nullReceiver undefinedReceiver notConstructor readOnly invalidReceiver listener ' +
-    'questionFailures answerFailures nativeFailures rendered native matched originals').split(' '));
+    'mediaDenied questionFailures answerFailures nativeFailures rendered native matched originals').split(' '));
   const out = {};
   for (const group of ['raw', 'filled', 'live']) {
     out[group] = {};
@@ -66,7 +66,7 @@ export function resultCode(data, selected) {
       Object.values(data).some(r => !r.sides || r.measured !== r.sides ||
         r.oversize || r.incomplete || r.missing || r.renderFailed ||
         r.painted !== r.paintRequested)) return 2;
-  if (live.errors || filled.errors || live.empty || filled.empty ||
+  if (live.errors || filled.errors || live.mediaDenied || filled.mediaDenied || live.empty || filled.empty ||
       filled.resolved !== filled.retested ||
       [filled, live].some(r => r.nonUniform !== r.painted)) return 1;
   return 0;

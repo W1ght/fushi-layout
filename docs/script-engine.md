@@ -198,3 +198,11 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 - 去掉了 Boa 的 `fuzz` 特性借用（PR #33 用它做指令计数）。
 - iframe 子框架（多 realm）新增：`ScriptSession::open_frame(owner, html, config, origin)` 在主框架的工作线程与 QuickJS `Runtime` 里为子框架开一个新 realm（新 `Context`、独立 DOM 与垫片），返回共享该线程的子会话句柄；`OriginPolicy`（`Inherit` / `File` / `Opaque`）决定 realm 的源。同一页的全部 realm 共用一个中断守卫，每次宿主调用按目标 realm 的 `call_time_limit` 设截止；子句柄析构只放下自己的发送端，主句柄析构关闭整个线程（先释放各 realm 登记的 `Persistent`，再从后往前销毁 realm）。`ScriptConfig::scripting`（默认 `true`）为假时文档按「脚本禁用」解析（`<noscript>` 内容是标记，序列化时其文本按普通文本转义）、`<script>` 不执行、内联事件处理器不编译。`FrameElement` 增加 `loading`。跨 realm 的原生桥（`frameRealm` / `parentRealm` / `topRealm` / `childRealmsJson` / `realmWindow` / `realmOrigin` / `frameElement` / `postMessage`）只在私有 native 对象上，参数校验同其余桥。语义见 [interaction-steps.md](interaction-steps.md) 子框架一节。
 - `ScriptDom` 序列化按 HTML 片段序列化算法：`script` / `style` / `xmp` / `iframe` / `noembed` / `noframes` / `plaintext` 的文本子节点原样输出，`noscript` 只在文档启用脚本时原样输出；新增 `ScriptDom::parse_document_limited_scripting`。
+
+## 宿主可选的离线媒体请求（S2）
+
+设置 `ScriptConfig.media_requests` 才安装媒体元素接口和内部桥。默认会话保留既有接口和分配序列，原有 P14 内存计费和 GC 时机断言继续生效。卡面复测与独立 HTML 探针启用该能力，仓库词典对照保持原配置。
+
+`new Audio(src)` 创建普通音频元素。音频与视频的 `play()` 返回 Promise。只在宿主点击期间，音频元素的 src 或直接 source 子元素提供了非空 sound:// 目标时，允许申请 `HostAction::PlaySound`。和 entry://、sound:// 链接共享单次点击额度、动作队列与长度限制。宿主仍须核验目标归属，不能把目标直接当作地址或路径。空来源、视频、外部地址和无激活的请求均拒绝并返回 NotAllowedError。页面加载、计时器与合成点击不能自行获得播放权限。
+
+Promise 成功只表示请求进入宿主队列。当前没有媒体解码、进度、暂停或结束事件反馈。媒体对象本身保持未加载状态。`ScriptReport.media_denied` 记录文档脚本执行阶段被拒绝的播放次数。本机工具的 mediaDenied 统计涉及的卡面或文档数，单列在脚本异常之外。拒绝仍使运行时复测返回 1。

@@ -4081,3 +4081,87 @@ fn subframes_share_the_page_dom_quota_and_step_budget() {
     );
     assert!(r.is_err(), "超出页面配额的子框架文档应被拒绝");
 }
+
+/// 不能把页面发出的自动播放、定时器或其它协议转成宿主操作。
+#[test]
+fn media_play_requires_host_activation_and_a_sound_source() {
+    let mut s = ScriptSession::new(
+        r#"<audio id="a"><source src="sound://allowed.ogg"></audio>
+    <video id="v" src="sound://movie"></video><button id="b">play</button>
+    <script>
+    const a = document.querySelector('audio');
+    const v = document.querySelector('video');
+    let state = '';
+    a.play().catch(e=>state=e.name);
+    document.getElementById('b').onclick = () => {
+      v.play().catch(()=>{});
+      new Audio('entry://forbidden').play().catch(()=>{});
+      new Audio('file:///bad').play().catch(()=>{});
+      new Audio('https://example.org/test.mp3').play().catch(()=>{});
+      a.play().then(()=>state='queued');
+      new Audio('sound://duplicate').play().catch(()=>{});
+      setTimeout(()=>a.play().catch(()=>{}),0);
+    };
+    </script>"#,
+        ScriptConfig {
+            media_requests: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = s.run_document_scripts().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.media_denied, 1);
+    assert_eq!(s.eval_script("state").unwrap(), "NotAllowedError");
+    assert_eq!(
+        s.eval_script(concat!(
+            "a instanceof HTMLMediaElement && a instanceof HTMLAudioElement",
+            " && v instanceof HTMLVideoElement && !(v instanceof HTMLAudioElement)",
+            " && !('play' in document.body)"
+        ))
+        .unwrap(),
+        "true"
+    );
+    s.eval_script("document.getElementById('b').click()")
+        .unwrap();
+    s.settle_timers().unwrap();
+    assert!(s.take_host_actions().unwrap().is_empty());
+    assert_eq!(s.eval_script("state").unwrap(), "NotAllowedError");
+    assert_eq!(
+        s.eval_script("new Audio('sound://ok').src").unwrap(),
+        "sound://ok"
+    );
+    assert!(s.host_actions().unwrap().is_empty());
+    assert!(s.click("#b").unwrap());
+    assert_eq!(s.eval_script("state").unwrap(), "queued");
+    assert_eq!(
+        s.take_host_actions().unwrap(),
+        vec![HostAction::PlaySound("allowed.ogg".into())]
+    );
+}
+
+#[test]
+fn media_requests_share_limits_with_links() {
+    let mut s = ScriptSession::new(
+        r#"<button id="b">play</button>
+      <script>document.getElementById('b').onclick = () => {
+        new Audio('sound://way-too-long').play().catch(()=>{});
+        new Audio('sound://ok').play().catch(()=>{});
+        location.href='entry://x';
+      };</script>"#,
+        ScriptConfig {
+            media_requests: true,
+            max_host_action_bytes: 12,
+            max_host_actions: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(s.run_document_scripts().unwrap().errors.is_empty());
+    assert!(s.click("#b").unwrap());
+    assert!(s.click("#b").unwrap());
+    assert_eq!(
+        s.take_host_actions().unwrap(),
+        vec![HostAction::PlaySound("ok".into())]
+    );
+}

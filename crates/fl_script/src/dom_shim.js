@@ -966,6 +966,7 @@ function installDom(global, native, options) {
     set open(flag) { setOpen(this._id, Boolean(flag)); }
   }
 
+  /* HOST_MEDIA_INTERFACES */
   class Document extends Node {
     constructor(id) {
       super(id, 9, '#document');
@@ -2428,6 +2429,7 @@ function installDom(global, native, options) {
       inst = new Document(id);
     } else if (info.nodeType === 1) {
       inst = new HTMLElement(id, info.tag);
+      /* HOST_MEDIA_WRAPPER */
       if (info.tag === 'form') {
         weakMapSet(wrapperIds, inst, id);
         inst = formWrapper(id, inst);

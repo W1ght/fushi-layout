@@ -59,6 +59,7 @@ fn script_counts_require_an_executed_document() {
     let data: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
     assert_eq!(data["dom_calls"], 0);
     assert_eq!(data["script_errors"], 0);
+    assert_eq!(data["media_denied"], 0);
     assert_eq!(data["render_succeeded"], true);
     fs::remove_dir_all(dir).unwrap();
 }

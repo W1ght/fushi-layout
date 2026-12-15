@@ -14,6 +14,7 @@ pub struct Report {
     pub dom_calls: Option<usize>,
     pub dom_apis: BTreeMap<&'static str, usize>,
     pub script_errors: Option<usize>,
+    pub media_denied: Option<usize>,
     pub render_succeeded: Option<bool>,
 }
 
@@ -51,6 +52,7 @@ pub fn script_report(report: &fl_script::ScriptReport) {
     ACTIVE.with(|state| {
         if let Some(c) = state.borrow_mut().as_mut() {
             let r = &mut c.report;
+            *r.media_denied.get_or_insert(0) += report.media_denied;
             *r.dom_calls.get_or_insert(0) += report.dom_gaps.values().sum::<usize>();
             for (&name, &count) in &report.dom_gaps {
                 *r.dom_apis.entry(name).or_default() += count;

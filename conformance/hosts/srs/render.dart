@@ -49,6 +49,7 @@ class Probe {
       return false;
     }
     add(counts, 'measured');
+    if ((data['mediaDenied'] as int) > 0) add(counts, 'mediaDenied');
     if ((data['calls'] as Map).isNotEmpty) add(counts, 'gaps');
     for (final key in [
       'reference',

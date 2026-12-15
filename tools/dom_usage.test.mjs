@@ -7,7 +7,7 @@ import { scan, summarize } from './dom_usage.mjs';
 
 function record(calls) {
   return { features: ['canvas', 'canvas'], scripts: true, external: false,
-    runtime: { calls, errors: Object.keys(calls).length } };
+    runtime: { calls, mediaDenied: 0, errors: Object.keys(calls).length } };
 }
 
 test('按受影响文档数优先，其次按次数；缺测和超限不计成功', () => {
@@ -19,6 +19,9 @@ test('按受影响文档数优先，其次按次数；缺测和超限不计成�
   assert.equal(summary.runtime.measured, 2);
   assert.equal(summary.runtime.affected, 2);
   assert.equal(summary.runtime.errors, 2);
+  const denied = summarize([{...record({}), runtime:{calls:{}, errors:0, mediaDenied:3}}], true);
+  assert.equal(denied.runtime.mediaDenied, 1);
+  assert.equal(denied.runtime.errors, 0);
   assert.equal(summary.runtime.failures.budget, 1);
   assert.deepEqual(summary.runtime.ranking, [
     { api: 'getContext', documents: 2, calls: 2 },

@@ -37,7 +37,7 @@ export function summarize(records, run) {
   const counts = Object.fromEntries(features.map(key => [key, 0]));
   const gaps = new Map();
   let documents = 0, failed = 0, scripts = 0, external = 0;
-  let measured = 0, errors = 0, affected = 0;
+  let measured = 0, errors = 0, affected = 0, mediaDenied = 0;
   const failures = { init: 0, execution: 0, render: 0, budget: 0, timeout: 0 };
   for (const record of records) {
     documents++;
@@ -60,6 +60,8 @@ export function summarize(records, run) {
     measured++;
     check(Number.isSafeInteger(record.runtime.errors) && record.runtime.errors >= 0);
     if (record.runtime.errors > 0) errors++;
+    check(Number.isSafeInteger(record.runtime.mediaDenied) && record.runtime.mediaDenied >= 0);
+    if (record.runtime.mediaDenied > 0) mediaDenied++;
     const calls = Object.entries(record.runtime.calls);
     if (calls.length) affected++;
     for (const [api, n] of calls) {
@@ -73,7 +75,7 @@ export function summarize(records, run) {
   const ranking = [...gaps.values()].sort((a, b) =>
     b.documents - a.documents || b.calls - a.calls || (a.api < b.api ? -1 : 1));
   return { documents, failed, scripts, external, features: counts,
-    runtime: run ? { measured, errors, affected, failures, ranking } : null };
+    runtime: run ? { measured, errors, affected, mediaDenied, failures, ranking } : null };
 }
 
 export function scan(root, run, probe) {
@@ -113,7 +115,7 @@ function runCorpus(engine, path) {
     const data = JSON.parse(readFileSync(summary, 'utf8'));
     if (data.dom_calls === null || data.script_errors === null ||
         (result.status !== 0 && !data.script_errors)) return { failure: 'render' };
-    return { calls: data.dom_apis, errors: data.script_errors };
+    return { calls: data.dom_apis, errors: data.script_errors, mediaDenied: data.media_denied };
   } catch {
     return { failure: 'render' };
   } finally {
@@ -159,7 +161,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(JSON.stringify(report, null, 2));
     if (!report.documents || report.failed || (run && report.runtime.measured !== report.documents)) {
       process.exitCode = 2;
-    } else if (run && (report.runtime.errors || report.external || report.runtime.affected)) {
+    } else if (run && (report.runtime.errors || report.runtime.mediaDenied || report.external || report.runtime.affected)) {
       process.exitCode = 1;
     }
   } catch {
