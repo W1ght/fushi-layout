@@ -130,7 +130,8 @@ fn table_glyph<'a>(
     cblc_glyph(font, glyph, size).or_else(|| eblc_glyph(font, glyph, size))
 }
 
-/// `has_bitmap_glyph`：任一 strike 里有这个字形（不按字号挑选）。
+/// `has_bitmap_glyph`：首个 strike 里有这个字形（不按字号挑选；Skia fontations
+/// `bitmap.rs` 同样在未给字号时取 `strikes.get(0)` / `strikes.next()`，不遍历其余 strike）。
 fn has_bitmap_glyph(font: &FontRef<'_>, glyph: GlyphId) -> bool {
     sbix_glyph(font, glyph, None).is_some() || table_glyph(font, glyph, None).is_some()
 }

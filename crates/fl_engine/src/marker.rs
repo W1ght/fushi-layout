@@ -67,17 +67,29 @@ impl LayoutContext<'_> {
             .concat();
             transformed.as_str()
         };
-        let mut runs: Vec<ShapedRun> = self
+        // Blink 把标记文字（prefix + 表示 + suffix，逻辑次序）当作方向为 `direction` 的段落
+        // 做 UAX #9：数字等弱 LTR 字符在 RTL 标记里仍从左到右，后缀按双向规则落到视觉左侧。
+        // 字体分段再按嵌入层级切开，每段以自己的方向整形。
+        let levels = bidi_levels(text, rtl);
+        let pieces: Vec<(Range<usize>, &LoadedFont, u8)> = self
             .marker_segments(style, text)
             .into_iter()
-            .map(|(range, font)| {
-                shape_run(
+            .flat_map(|(range, font)| {
+                split_by_level(range, &levels)
+                    .into_iter()
+                    .map(move |(r, level)| (r, font, level))
+            })
+            .collect();
+        let shaped: Vec<(u8, ShapedRun)> = pieces
+            .into_iter()
+            .map(|(range, font, level)| {
+                let run = shape_run(
                     &text[range.clone()],
                     font,
                     ShapeOptions {
                         font_size: style.font_size,
                         font_weight: style.font_weight,
-                        rtl,
+                        rtl: level % 2 == 1,
                         vertical: false,
                         lang: lang.as_deref(),
                         letter_spacing: style.letter_spacing,
@@ -88,16 +100,15 @@ impl LayoutContext<'_> {
                         extra_features: &[],
                         font: crate::font_features::FontContext::new(style, self.fonts),
                     },
-                )
+                );
+                (level, run)
             })
             .collect();
-        if runs.is_empty() {
+        if shaped.is_empty() {
             return None;
         }
-        // 从右到左整形时每段的字形已是视觉次序，段与段之间也要倒过来。
-        if rtl {
-            runs.reverse();
-        }
+        // 段内字形已是视觉次序；段与段之间按 UAX #9 L2 重排。
+        let runs = reorder_visual(shaped);
         let total_advance = runs.iter().map(|r| r.total_advance).sum();
         Some(MarkerRuns {
             runs,
@@ -119,17 +130,15 @@ impl LayoutContext<'_> {
 
     /// 标记文字（`::marker` 的 content 字符串或计数器表示 + 后缀）。
     fn marker_text(style: &ComputedStyle) -> Option<String> {
-        let (marker, text) = style.marker_content();
+        let (_, text) = style.marker_content();
         if let Some(value) = text {
             return Some(value.to_owned());
         }
         let (body, suffix) = style.marker_counter.as_ref()?;
-        // Blink `ListMarker::MarkerText`：prefix + 表示 + suffix；从右到左时 suffix 落在视觉左侧。
-        Some(if marker.direction == Direction::Rtl {
-            format!("{}{body}", suffix.chars().rev().collect::<String>())
-        } else {
-            format!("{body}{suffix}")
-        })
+        // Blink `CounterStyle::GenerateRepresentationWithPrefixAndSuffix`：逻辑次序的
+        // prefix + 表示 + suffix，不按方向预先翻转；视觉次序交给双向算法（见 marker_shape）。
+        // 先翻转后缀再整串按 RTL 整形会翻转两次（CfT 158 实测 RTL 的 decimal 标记为「.1」）。
+        Some(format!("{body}{suffix}"))
     }
 
     fn marker_run(&self, id: NodeId, style: &ComputedStyle) -> Option<MarkerRuns> {
@@ -452,4 +461,79 @@ fn triangle(scene: &mut Scene, rect: Rect, open: bool, rtl: bool, [r, g, b, a]: 
         &format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg)),
         rect,
     );
+}
+
+/// 标记文字每个字节的双向嵌入层级（段落方向由标记的 `direction` 给定）。
+fn bidi_levels(text: &str, rtl: bool) -> Vec<u8> {
+    let base = if rtl {
+        unicode_bidi::Level::rtl()
+    } else {
+        unicode_bidi::Level::ltr()
+    };
+    let info = unicode_bidi::BidiInfo::new(text, Some(base));
+    info.levels.iter().map(|l| l.number()).collect()
+}
+
+/// 把字节区间按层级切成层级不变的子区间。
+fn split_by_level(range: Range<usize>, levels: &[u8]) -> Vec<(Range<usize>, u8)> {
+    let mut out: Vec<(Range<usize>, u8)> = Vec::new();
+    for i in range {
+        let level = levels.get(i).copied().unwrap_or(0);
+        match out.last_mut() {
+            Some((r, l)) if *l == level && r.end == i => r.end = i + 1,
+            _ => out.push((i..i + 1, level)),
+        }
+    }
+    out
+}
+
+/// UAX #9 L2：从最高层级到最低奇数层级，依次把层级不低于它的连续段整体反转。
+fn reorder_visual<T>(mut runs: Vec<(u8, T)>) -> Vec<T> {
+    let max = runs.iter().map(|(l, _)| *l).max().unwrap_or(0);
+    let min_odd = runs
+        .iter()
+        .map(|(l, _)| *l)
+        .filter(|l| l % 2 == 1)
+        .min()
+        .unwrap_or(max + 1);
+    let mut level = max;
+    while level >= min_odd && level > 0 {
+        let mut i = 0;
+        while i < runs.len() {
+            if runs[i].0 >= level {
+                let start = i;
+                while i < runs.len() && runs[i].0 >= level {
+                    i += 1;
+                }
+                runs[start..i].reverse();
+            } else {
+                i += 1;
+            }
+        }
+        level -= 1;
+    }
+    runs.into_iter().map(|(_, t)| t).collect()
+}
+
+#[cfg(test)]
+mod bidi_tests {
+    use super::*;
+
+    #[test]
+    fn rtl_decimal_marker_puts_the_suffix_visually_left() {
+        // 「1. 」在 RTL 段落里：数字层级 2，句点与空格层级 1。
+        let text = "1. ";
+        let levels = bidi_levels(text, true);
+        assert_eq!(levels, [2, 1, 1]);
+        let runs = split_by_level(0..text.len(), &levels);
+        assert_eq!(runs, [(0..1, 2), (1..3, 1)]);
+        // 视觉次序：后缀在左、数字在右（CfT 158 实测「.1」）。
+        let visual = reorder_visual(runs.into_iter().map(|(r, l)| (l, &text[r])).collect());
+        assert_eq!(visual, [". ", "1"]);
+        // LTR 标记保持逻辑次序。
+        let levels = bidi_levels(text, false);
+        let runs = split_by_level(0..text.len(), &levels);
+        let visual = reorder_visual(runs.into_iter().map(|(r, l)| (l, &text[r])).collect());
+        assert_eq!(visual, ["1. "]);
+    }
 }
