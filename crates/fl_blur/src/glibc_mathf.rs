@@ -7,16 +7,27 @@
 //! 的单精度实现相同，而不是与「正确舍入」或 musl 系 `libm` crate 相同。引擎里其余不复现
 //! Chrome / Skia 运算的超越函数照旧用 `libm` crate（见 `clippy.toml` 与 docs/conformance.md）。
 //!
-//! - `powf` / `sinf` / `cosf` / `expf` / `log2f`：glibc 2.43 仍是 Arm optimized-routines 的实现
-//!   （`powf` 最大误差 0.82 ULP，`sinf` / `cosf` 0.56 ULP，`expf` 0.502 ULP，`log2f` 0.752 ULP），
+//! - `powf` / `sinf` / `cosf` / `expf` / `log2f`：glibc 2.43 用的是 Arm 贡献的 Arm optimized-routines
+//!   实现（`powf` 最大误差 0.82 ULP，`sinf` / `cosf` 0.56 ULP，`expf` 0.502 ULP，`log2f` 0.752 ULP），
 //!   **不是**正确舍入；`libm` crate（FreeBSD 系）的舍入误差落在不同的输入上，两者末位会不同。
-//!   这里逐行移植 Arm optimized-routines（<https://github.com/ARM-software/optimized-routines>，
-//!   提交 `38b7e2becbc24c8818186f66497bbe3578e8162c`）的 `math/scalar/ha/powf.c`、
-//!   `powf_log2_data.c`、`exp2f_data.c`、`expf.c`、`log2f.c`、`log2f_data.c`、`sinf.c`、`cosf.c`
-//!   与 `math/scalar/sincosf.h`、`sincosf_data.c`（Copyright (c) 2017-2026 / 2018-2026, Arm Limited；
+//!   **代码来源只有** Arm optimized-routines（<https://github.com/ARM-software/optimized-routines>，
+//!   提交 `38b7e2becbc24c8818186f66497bbe3578e8162c`；Copyright (c) 2017-2026 / 2018-2026, Arm Limited；
 //!   SPDX-License-Identifier: MIT OR Apache-2.0 WITH LLVM-exception，本仓按 MIT 使用，全文见
-//!   `crates/fl_blur/LICENSE-ARM-OPTIMIZED-ROUTINES`，登记在仓库根 THIRD_PARTY_NOTICES）。
-//!   glibc `sysdeps/ieee754/flt-32/` 里的同名实现由 Arm 贡献、与之同源（算法与表相同）。
+//!   `crates/fl_blur/LICENSE-ARM-OPTIMIZED-ROUTINES`，登记在仓库根 THIRD_PARTY_NOTICES）。glibc 只是
+//!   逐位核对输出的对象，不取其源码。逐项对应（路径相对该提交的仓库根）：
+//!   - `LOG2_TAB` / `LOG2_POLY`：`math/scalar/ha/powf_log2_data.c`（`POWF_SCALE` = 1）；`LOG2_TAB` 同时
+//!     等于 `math/scalar/ha/log2f_data.c` 的 `tab`。`LOG2F_POLY`：`math/scalar/ha/log2f_data.c` 的 `poly`。
+//!   - `EXP2F_TAB` / `EXP2F_POLY` / `EXP2F_SHIFT_SCALED` / `EXP2F_SHIFT`，以及 `expf` 的 `invln2_scaled`、
+//!     `poly_scaled`：`math/scalar/ha/exp2f_data.c`（`N == 32` 分支）。
+//!   - `log2_inline` / `exp2_inline` / `powf`：`math/scalar/ha/powf.c`；`checkint` / `zeroinfnan`：
+//!     `math/powf_common.h`；`is_signaling`：`math/math_config.h` 的 `issignalingf_inline`。
+//!   - `SinCos` / `sincos_table` / `INV_PIO4`：`math/scalar/sincosf.h` 的 `sincos_t` 与
+//!     `math/scalar/sincosf_data.c` 的 `__sincosf_table`、`__inv_pio4`（无 `TOINT_INTRINSICS` 分支）。
+//!   - `PI63` / `PIO4_BITS` / `abstop12` / `sinf_poly` / `reduce_fast` / `reduce_large`：`math/scalar/sincosf.h`。
+//!   - `sinf` / `cosf`（共用 `sincos_one`）：`math/scalar/ha/sinf.c`、`math/scalar/ha/cosf.c`。
+//!   - `expf`：`math/scalar/ha/expf.c`。`log2f`：`math/scalar/ha/log2f.c`。
+//!   - 溢出 / 下溢 / 非法输入只取 `math/math_config.h` 里 `__math_oflowf` / `__math_uflowf` /
+//!     `__math_divzerof` / `__math_invalidf` 在舍入到最近时的返回值，不设 `errno`。
 //! - `atan2f` / `acosf` / `cbrtf`：glibc 2.41 起换成 CORE-MATH 的正确舍入实现，正确舍入的结果
 //!   唯一，所以转给同样正确舍入的内置 `pxfm`。
 //!
@@ -187,7 +198,7 @@ fn signed(sign_bias: u32, v: f32) -> f32 {
     }
 }
 
-/// glibc 2.43 `powf`（Arm optimized-routines `powf.c`，`WANT_ROUNDING`，舍入到最近）。
+/// `powf`（optimized-routines `math/scalar/ha/powf.c`，`WANT_ROUNDING`，舍入到最近）。
 pub fn powf(x: f32, y: f32) -> f32 {
     let mut sign_bias = 0u32;
     let mut ix = x.to_bits();
@@ -353,7 +364,7 @@ fn reduce_large(xi: u32) -> (f64, i32) {
     (x * d(PI63), n as i32)
 }
 
-/// glibc 2.43 `sinf` / `cosf` 的公共部分；`cos` 为真时象限加一（`n ^ 1`）。
+/// `sinf` / `cosf` 的公共部分；`cos` 为真时象限加一（`n ^ 1`）。
 fn sincos_one(y: f32, cos: bool) -> f32 {
     let bits = y.to_bits();
     let x = f64::from(y);
@@ -383,12 +394,12 @@ fn sincos_one(y: f32, cos: bool) -> f32 {
     sinf_poly(x * s, x * x, &p, n)
 }
 
-/// glibc 2.43 `sinf`（Arm optimized-routines `sinf.c`）。
+/// `sinf`（optimized-routines `math/scalar/ha/sinf.c`）。
 pub fn sinf(y: f32) -> f32 {
     sincos_one(y, false)
 }
 
-/// glibc 2.43 `cosf`（Arm optimized-routines `cosf.c`）。
+/// `cosf`（optimized-routines `math/scalar/ha/cosf.c`）。
 pub fn cosf(y: f32) -> f32 {
     sincos_one(y, true)
 }
@@ -402,7 +413,7 @@ pub fn atan2f(y: f32, x: f32) -> f32 {
 /// `exp2f_data.shift`：0x1.8p+52，舍入到整数用。
 const EXP2F_SHIFT: u64 = 0x4338000000000000;
 
-/// glibc 2.43 `expf`（Arm optimized-routines `expf.c`，x86-64 没有 `TOINT_INTRINSICS`）。
+/// `expf`（optimized-routines `math/scalar/ha/expf.c`，x86-64 没有 `TOINT_INTRINSICS`）。
 /// x·N/ln2 = k + r，exp(x) = 2^(k/N) · 2^(r/N)，2^(r/N) 用三次多项式。
 pub fn expf(x: f32) -> f32 {
     let xd = f64::from(x);
@@ -453,7 +464,7 @@ const LOG2F_POLY: [u64; 4] = [
     0x3ff715475f35c8b8,
 ];
 
-/// glibc 2.43 `log2f`（Arm optimized-routines `log2f.c`，`WANT_ROUNDING`）。`log2f_data.tab` 与
+/// `log2f`（optimized-routines `math/scalar/ha/log2f.c`，`WANT_ROUNDING`）。`log2f_data.tab` 与
 /// `powf_log2_data.tab`（`POWF_SCALE` = 1）是同一张 (invc, log2(c)) 表。
 pub fn log2f(x: f32) -> f32 {
     const OFF: u32 = 0x3f33_0000;
@@ -473,7 +484,7 @@ pub fn log2f(x: f32) -> f32 {
             return x;
         }
         if (ix & 0x8000_0000) != 0 || ix.wrapping_mul(2) >= 0xff00_0000 {
-            // __math_invalidf(x)：glibc 算 (x - x) / (x - x)，NaN 的符号与载荷随指令集而变；
+            // __math_invalidf(x)：上游算 (x - x) / (x - x)，NaN 的符号与载荷随指令集而变；
             // 这里统一返回规范 NaN，保证各平台逐位相同（下游只按 NaN 处理）。
             return f32::NAN;
         }
