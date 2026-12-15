@@ -518,7 +518,7 @@ fn border(
     // outer_.IsRounded()
     let rounded = !matches!(outer.kind, RRectType::Rect | RRectType::Empty);
     // PaintBorderFastPath 要求 inner_.IsRenderable()（Blink 半径语义）；否则走复杂路径。
-    if !border_sides::inner_is_renderable(dpr, bounds, radii, widths) {
+    if !paint_hints::inner_is_renderable(dpr, bounds, radii, widths) {
         border_sides::paint_complex(
             surface,
             clip,
@@ -1313,28 +1313,6 @@ mod tests {
         assert_eq!(fold_color([1, 2, 3, 128], Some(0.3)), [1, 2, 3, 38]);
         assert_eq!(fold_color([1, 2, 3, 77], None), [1, 2, 3, 77]);
         assert_eq!(fold_color([1, 2, 3, 77], Some(1.)), [1, 2, 3, 77]);
-    }
-
-    /// frame 端（`paint_hints`）判断单次绘制 op 用的内框可渲染性，与边框绘制
-    /// （`border_sides::Painter`）构造的内框一致。单次绘制 op 本身的用例随判断移到了
-    /// `paint_hints::tests::single_draw_op_matches_the_border_fast_path`。
-    #[test]
-    fn frame_side_inner_renderability_matches_the_border_painter() {
-        for dpr in [1., 1.25, 1.5, 2.] {
-            for w in [3., 8., 10.5, 20.] {
-                for rad in [0., 1., 4., 6., 9.] {
-                    for width in [[0.5; 4], [2.; 4], [1., 3., 0., 2.], [4., 0., 4., 0.]] {
-                        let bounds = [0., 0., w, 12.];
-                        let radii = [[rad, rad], [rad, 0.], [rad * 2., rad], [0., rad]];
-                        assert_eq!(
-                            paint_hints::inner_is_renderable(dpr, bounds, radii, width),
-                            border_sides::inner_is_renderable(dpr, bounds, radii, width),
-                            "{dpr} {bounds:?} {radii:?} {width:?}"
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[test]

@@ -350,4 +350,24 @@ mod tests {
         // 圆角缺边走复杂路径（save / clip / 多次绘制）。
         assert!(!op(round, Some([2., 0., 0., 0.]), [0, 0, 0, 255]));
     }
+
+    #[test]
+    fn inner_renderable_follows_blink_tolerance_and_per_dimension_outset() {
+        let b = [0., 0., 20., 20.];
+        let none = [0.; 4];
+        // `FloatRoundedRect::IsRenderable` 的 1.0001 容差：上边两角水平半径之和 20.001 ≤ 20.002。
+        let radii = |tl: f64| [[tl, 5.], [10., 5.], [0.; 2], [0.; 2]];
+        assert!(inner_is_renderable(1., b, radii(10.001), none));
+        assert!(!inner_is_renderable(1., b, radii(10.01), none));
+        // `Radii::Outset` 逐维减边宽：左边宽 12 把左上、左下角的水平半径减到 0，竖直半径 10 − 2 = 8；
+        // 宽 20 时内框宽 8 放不下上边两角水平半径之和 10，宽 40 时内框 28 × 16 放得下。
+        let radii = [[10., 10.], [10., 10.], [10., 10.], [10., 10.]];
+        assert!(!inner_is_renderable(1., b, radii, [2., 0., 2., 12.]));
+        assert!(inner_is_renderable(
+            1.,
+            [0., 0., 40., 20.],
+            radii,
+            [2., 0., 2., 12.]
+        ));
+    }
 }

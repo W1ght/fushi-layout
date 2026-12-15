@@ -30,6 +30,7 @@ use fl_aaa::{
     draw::{self, ClipOp, Paint, RasterClip},
     FillType, Path, RRect,
 };
+use fl_engine::{paint_hints, pixel_snap};
 use tiny_skia::{Pixmap, Transform};
 
 type Bounds = [f64; 4];
@@ -224,16 +225,6 @@ impl RoundedRect {
         !self.radii.iter().all(|&c| corner_is_zero(c))
     }
 
-    /// `FloatRoundedRect::IsRenderable`。
-    fn is_renderable(&self) -> bool {
-        const TOL: f32 = 1.0001;
-        let r = &self.radii;
-        r[TL][0] + r[TR][0] <= self.rect.w * TOL
-            && r[BL][0] + r[BR][0] <= self.rect.w * TOL
-            && r[TL][1] + r[BL][1] <= self.rect.h * TOL
-            && r[TR][1] + r[BR][1] <= self.rect.h * TOL
-    }
-
     /// `SkRRect(FloatRoundedRect)` → `setRectRadii`。
     fn sk(&self) -> RRect {
         RRect::new(self.rect.ltrb(), self.radii)
@@ -301,22 +292,13 @@ impl Ctx<'_> {
     }
 }
 
-/// `StyleBuilderConverter::ConvertBorderWidth` 的设备像素吸附。
-fn snap_width(css: f64, dpr: f64) -> i32 {
-    let w = css * dpr;
-    if w.is_nan() || w <= 0. {
-        return 0;
-    }
-    if w < 1. {
-        return 1;
-    }
-    w.floor().min(f64::from(i32::MAX)) as i32
-}
-
 /// 同色、同为实线的一组边框（一条 `box` 命令）。
 struct Painter {
     outer: RoundedRect,
     inner: RoundedRect,
+    /// `inner_.IsRenderable()`，由 `paint_hints::inner_is_renderable` 判断（与 frame 端的单次
+    /// 绘制 op、非实线边框共用一份）。
+    inner_renderable: bool,
     /// 上、右、下、左的边宽（`BorderEdge::Width()`，经 `ClampWidth`）。
     widths: [i32; 4],
     visible: u8,
@@ -340,7 +322,8 @@ impl Painter {
             rect: outer_rect,
             radii: radii_dev,
         };
-        let style_widths = css_widths.map(|v| snap_width(v, dpr));
+        // `StyleBuilderConverter::ConvertBorderWidth` 的设备像素吸附。
+        let style_widths = css_widths.map(|v| pixel_snap::device_border_width(v, dpr));
         // PixelSnappedContouredInnerBorder：整数边宽内缩外框矩形（gfx::Rect::Inset 宽高不小于 0）。
         let [t, r, b, l] = style_widths;
         let inner_rect = RectF::new(
@@ -383,6 +366,7 @@ impl Painter {
             }
         }
         Painter {
+            inner_renderable: paint_hints::inner_is_renderable(dpr, bounds, radii, css_widths),
             is_rounded: outer.is_rounded(),
             outer,
             inner,
@@ -437,7 +421,7 @@ impl Painter {
             if !bleed_clipping {
                 ctx.clip_contoured(&self.outer, ClipOp::Intersect);
             }
-            if self.inner.is_renderable() && !self.inner.rect.is_empty() {
+            if self.inner_renderable && !self.inner.rect.is_empty() {
                 ctx.clip_contoured(&self.inner, ClipOp::Difference);
             }
         }
@@ -526,7 +510,7 @@ impl Painter {
             };
             let saved = ctx.clip.clone();
             self.clip_side_polygon(ctx, side, m1, m2);
-            if !self.inner.is_renderable() {
+            if !self.inner_renderable {
                 let adjusted = adjusted_inner_border(&self.inner, side);
                 if !adjusted.rect.is_empty() {
                     ctx.clip_contoured(&adjusted, ClipOp::Difference);
@@ -824,7 +808,7 @@ impl Painter {
         if first == second {
             let aa = first == Miter::Soft;
             match pentagon {
-                Some(pent) if !self.inner.is_renderable() => ctx.clip_polygon(&pent, aa),
+                Some(pent) if !self.inner_renderable => ctx.clip_polygon(&pent, aa),
                 _ => ctx.clip_polygon(&q, aa),
             }
             return;
@@ -974,18 +958,6 @@ fn draw_line_for_box_side(ctx: &mut Ctx, r: IRect, side: Side, color: [u8; 4], a
         ],
     };
     ctx.fill_quad(quad, color);
-}
-
-/// 内框（Blink 语义）是否可渲染；`layers::border` 用它判断快速路径是否成立。
-pub(crate) fn inner_is_renderable(
-    dpr: f64,
-    bounds: Bounds,
-    radii: Radii,
-    widths: [f64; 4],
-) -> bool {
-    Painter::new(dpr, bounds, radii, widths, [0, 0, 0, 255])
-        .inner
-        .is_renderable()
 }
 
 /// 走 `BoxBorderPainter` 复杂路径画一组同色实线边框。输入为 CSS px（或已吸附的设备像素，

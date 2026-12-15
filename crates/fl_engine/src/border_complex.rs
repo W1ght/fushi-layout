@@ -111,12 +111,18 @@ impl ComplexBorder {
         self.radii.iter().any(|&[x, y]| x > 0. && y > 0.)
     }
 
-    /// Blink `FloatRoundedRect::IsRenderable`：内轮廓的圆角在每条边上互不重叠。
+    /// Blink `inner_.IsRenderable()`：与绘制端的边框复杂路径、frame 的单次绘制 op 判断共用
+    /// `paint_hints::inner_is_renderable`（`PixelSnappedContouredInnerBorder` 的内框：半径按
+    /// `Radii::Outset` 逐维减边宽，`FloatRoundedRect::IsRenderable` 带 1.0001 容差）。几何已在
+    /// 设备像素里，`dpr` 取 1。
     pub(super) fn inner_renderable(&self) -> bool {
-        let [l, t, r, b] = self.inner();
-        let (w, h) = ((r - l) as f64, (b - t) as f64);
-        let [tl, tr, br, bl] = self.inner_radii();
-        tl[0] + tr[0] <= w && bl[0] + br[0] <= w && tl[1] + bl[1] <= h && tr[1] + br[1] <= h
+        let [l, t, r, b] = self.outer.map(|v| v as f64);
+        crate::paint_hints::inner_is_renderable(
+            1.,
+            [l, t, r - l, b - t],
+            self.radii,
+            self.widths.map(|w| w as f64),
+        )
     }
 
     fn css(&self, v: f64) -> f64 {
@@ -953,6 +959,26 @@ mod tests {
             false,
         );
         scene.commands
+    }
+
+    #[test]
+    fn inner_renderable_uses_the_shared_blink_check() {
+        // 与 `paint_hints::inner_is_renderable` 同一份判断：相邻半径之和 20.001 落在
+        // `IsRenderable` 的 1.0001 容差之内。
+        let border = ComplexBorder {
+            outer: [0, 0, 20, 20],
+            widths: [0; 4],
+            edges: [edge(BorderLine::Dashed, [0, 0, 0, 255], TOP); 4],
+            visible: [false; 4],
+            radii: [[10.001, 5.], [10., 5.], [0.; 2], [0.; 2]],
+            scale: 1.,
+        };
+        assert!(border.inner_renderable());
+        let border = ComplexBorder {
+            radii: [[10.01, 5.], [10., 5.], [0.; 2], [0.; 2]],
+            ..border
+        };
+        assert!(!border.inner_renderable());
     }
 
     fn balanced(commands: &[Command]) -> bool {
