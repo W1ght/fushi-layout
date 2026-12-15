@@ -479,7 +479,7 @@ impl HitMap {
         &self.regions
     }
 
-    /// 视口点命中的最上层元素（排版 DOM 的节点编号）。
+    /// 视口点命中的最上层源元素。排版生成的内部盒指向所属源元素。
     pub fn hit_test(&self, x: f64, y: f64) -> Option<crate::dom::NodeId> {
         self.regions.iter().rev().find_map(|region| {
             let local = unproject(&region.inverse, x, y)?;

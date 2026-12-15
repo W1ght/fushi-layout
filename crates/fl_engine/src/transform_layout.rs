@@ -253,14 +253,28 @@ impl LayoutContext<'_> {
     }
 
     /// 绘制结束后把 L1 几何映射为变换后的包围盒，并生成命中区域。
-    pub(super) fn map_general_geometry(&mut self, root: NodeId, paint_order: &[NodeId]) -> HitMap {
+    pub(super) fn map_general_geometry(
+        &mut self,
+        root: NodeId,
+        paint_order: &[NodeId],
+        source_len: usize,
+    ) -> HitMap {
         let mut regions: GeometryRegions = BTreeMap::new();
         let mut clips = Vec::new();
         self.walk_geometry(root, Matrix4::IDENTITY, false, &mut clips, &mut regions);
         let mut map = HitMap::default();
         for id in paint_order {
             if let Some((rect, m, clips)) = regions.remove(id) {
-                map.push(*id, rect, &m, &clips);
+                // 表单影子、伪元素和匿名盒只在排版树中。保留局部几何、变换和裁剪，
+                // 将命中目标交给最近的源元素，避免把内部节点编号暴露给宿主。
+                let mut target = Some(*id);
+                while let Some(node) = target {
+                    if node < source_len {
+                        map.push(node, rect, &m, &clips);
+                        break;
+                    }
+                    target = self.dom.node(node).parent;
+                }
             }
         }
         map

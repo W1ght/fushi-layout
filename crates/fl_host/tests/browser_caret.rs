@@ -106,6 +106,16 @@ fn browser_caret_and_ranges() {
 #[test]
 #[ignore = "需提供 FL_CHROME"]
 fn browser_float_hit_order() {
+    compare_hits("float", include_str!("float_hit.html"), 200, 120);
+}
+
+#[test]
+#[ignore = "需提供 FL_CHROME"]
+fn browser_control_and_pseudo_hit_targets() {
+    compare_hits("controls", include_str!("form_hit.html"), 140, 150);
+}
+
+fn compare_hits(name: &str, html: &str, width: usize, height: usize) {
     let chrome = std::env::var_os("FL_CHROME").expect("请设置 FL_CHROME");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -115,11 +125,10 @@ fn browser_float_hit_order() {
         .join("conformance/out/hit-order")
         .join(std::process::id().to_string());
     fs::create_dir_all(&root).unwrap();
-    let sample = root.join("float.html");
-    let html = include_str!("float_hit.html");
+    let sample = root.join(format!("{name}.html"));
     let probe = r#"<script>
       const rows=[];
-      for(let y=3;y<120;y+=10)for(let x=3;x<200;x+=10){
+      for(let y=3;y<height;y+=10)for(let x=3;x<width;x+=10){
         const path=[];
         let el=document.elementFromPoint(x,y);
         while(el && el.parentElement){
@@ -130,6 +139,9 @@ fn browser_float_hit_order() {
       }
       document.body.textContent=JSON.stringify(rows);
     </script>"#;
+    let probe = probe
+        .replace("height", &height.to_string())
+        .replace("width", &width.to_string());
     fs::write(&sample, format!("{html}{probe}")).unwrap();
     let result = Command::new(chrome)
         .args(["--headless", "--dump-dom", "--window-size=360,640"])
@@ -148,7 +160,7 @@ fn browser_float_hit_order() {
             .0,
     )
     .unwrap();
-    assert_eq!(rows.len(), 240);
+    assert_eq!(rows.len(), width / 10 * (height / 10));
     let mut host = Session::default();
     let v = host.load(html, &root, View::default()).unwrap();
     for (x, y, path) in rows {
