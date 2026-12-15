@@ -16,13 +16,25 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.repository != 'hajisensai/fushi-layout' }}
 
+# 本机自托管 runner（都带标签 fl-local；注册到主仓库的另带 fl-main，与 ubuntu-latest 对齐的那台 Linux 另带 fl-ref）。
+# - 主仓库：只有 push（只推 main / pr-*，须有写权限）与本仓库分支发起的 PR 用自托管，各 job 的 runs-on 里条件为
+#     github.repository == 'hajisensai/fushi-layout'
+#     && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+#     && vars.FL_SELF_HOSTED != 'false'
+#   fork 来的 PR 的 head 仓库是 fork（fork 已删除时为空），条件不成立，一律用 GitHub 托管 runner：不受信任的代码不落到本机。
+#   runner 离线、job 一直排队时，把主仓库的仓库变量 FL_SELF_HOSTED 设为 'false' 即全部回到托管 runner。
+#   Linux 普通 job → fl-main 的 Linux；Chrome 参考端、提取、glibc 哨兵等须与 ubuntu-latest 对齐的 job → fl-ref；
+#   Windows job → fl-main 的 Windows；macOS、arm64、Android 等本机没有的平台仍用托管 runner。
+# - W1ght fork：只有 determinism 矩阵在 push 且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管（见该 job）。
+# 自托管上工作区与工具链跨 job 保留、每台一次只跑一个 job：checkout 清掉未跟踪文件，cargo 的 target 放到工作区之外
+# 按缓存键持久保留，不用 rust-cache（runner.environment == 'self-hosted' 的步骤）；runner 用户没有 sudo。
 jobs:
   # 是否需要跑跨平台确定性矩阵：只看本 PR 改了哪些路径（crates/fl_engine/scripts/determinism_paths.mjs）。
   # main 上的 push 始终跑；拿不到差异也按「要跑」处理。
   # 主仓库的 PR 不跑跨平台矩阵与 webkit-host（Actions 并发名额按仓库所有者计，主仓库排队是瓶颈）：
   # 维护者把 PR head 推到 fork 的 pr-<编号> 分支，在 fork 的名额里跑（tools/ci_offload.mjs、docs/conformance.md）。
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       engine: ${{ steps.paths.outputs.engine == 'true' && steps.route.outputs.full == 'true' }}
@@ -61,15 +73,19 @@ jobs:
           fi
 
   rust:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/rust" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # fl_blur（模糊核）承诺 no_std：只依赖 core / alloc / libm。在无 std 的目标上单独编一次，防止误引 std。
@@ -103,17 +119,21 @@ jobs:
   # 它直接读入 fl_script 的垫片并为 Boa 自建原生桥，fl_script 改桥或垫片后容易漂移，
   # 所以这里跑格式、lint 和一次两引擎的 jQuery 端到端冒烟（debug，不跑耗时的计时轮）。
   script-engine-bench:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: tools/script-engine-bench
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/script-engine-bench" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
         with:
           workspaces: tools/script-engine-bench -> target
       - run: cargo fmt --check
@@ -121,15 +141,19 @@ jobs:
       - run: cargo test --locked
 
   windows-painter:
-    runs-on: windows-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Windows","X64","fl-main"]') || 'windows-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: '"CARGO_TARGET_DIR=$(Split-Path $env:RUNNER_WORKSPACE)\fl-target\windows-painter" >> $env:GITHUB_ENV'
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
       - name: Windows 原生绘制端 clippy
         run: cargo clippy --locked --all-targets --features fl_engine/windows-skia -- -D warnings
       - name: Windows 原生绘制与字体轴测试
@@ -173,7 +197,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # local：维护者 fork 上 push 时可改用本机自托管 runner 的系统标签（Windows / Linux），见下面的 runs-on。
+        # local：可改用本机自托管 runner 时的系统标签（Windows / Linux），见下面的 runs-on。
         include:
           - { name: linux-x86_64, os: ubuntu-latest, local: Linux, target: '', features: '' }
           - { name: linux-i686, os: ubuntu-latest, local: Linux, target: i686-unknown-linux-gnu, features: '' }
@@ -182,15 +206,15 @@ jobs:
           - { name: windows-i686, os: windows-latest, local: Windows, target: i686-pc-windows-msvc, features: '' }
           - { name: windows-x86_64-skia, os: windows-latest, local: Windows, target: '', features: fl_engine/windows-skia }
           - { name: macos-arm64, os: macos-latest, local: '', target: '', features: '' }
-    # 只在 W1ght fork 的 push、且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管 runner（标签 fl-local）；
-    # runner 不在线、job 一直排队时把变量改掉即回到 GitHub 托管 runner。pull_request 事件一律不用自托管。
-    runs-on: ${{ (matrix.local != '' && github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') && fromJSON(format('["self-hosted","{0}","X64","fl-local"]', matrix.local)) || matrix.os }}
+    # W1ght fork 只在 push、且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管 runner（标签 fl-local），其 pull_request 事件一律不用；
+    # runner 不在线、job 一直排队时把变量改掉即回到 GitHub 托管 runner。主仓库按文件头的条件（本 job 在主仓库只随 main 的 push 运行）。
+    runs-on: ${{ (matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false'))) && fromJSON(format('["self-hosted","{0}","X64","fl-local"]', matrix.local)) || matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
-      FL_LOCAL: ${{ matrix.local != '' && github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true' }}
+      FL_LOCAL: ${{ matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false')) }}
       TARGET_ARGS: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
       FEATURE_ARGS: ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
       BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
@@ -404,7 +428,7 @@ jobs:
   determinism-compare:
     needs: [changes, determinism, determinism-android]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -565,13 +589,18 @@ jobs:
   # 最后由必需检查 reference 汇总判定。各步骤的命令、参数与语料不变；浏览器提取在每台机器上仍是单浏览器、
   # --concurrency 1，不与编译或其它提取争 CPU（#41：并发时序可能影响参考答案）。
   # 前置 job 共用 shared-key 为 reference 的 rust-cache（与拆分前同一个缓存键），只有 engine-build 写回缓存。
+# 自托管时这一组都派到 fl-ref（只有一台、依次运行），共用同一个持久 target 目录（fl-target/reference）代替 rust-cache；
+# engine-build 不打包上传构建产物，reference 直接在该目录里由 cargo 按源码时间戳增量构建（不改检出文件的时间戳）。
 
   # JS 与真浏览器单测、虚拟时钟确定性（原 reference 中提取语料之前的步骤，Math.tanh 移到 engine-build）。
   reference-tests:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/reference" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -579,6 +608,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
         with:
           shared-key: reference
           save-if: false
@@ -633,7 +663,7 @@ jobs:
   # 参考端自检：全部语料的两组提取各占一台 runner。两片的截图由 reference 合并成原来的 reference-smoke-wpt。
   reference-extract:
     name: reference-extract (${{ matrix.part }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       # 一片失败时另一片照常跑完并上传截图，便于看差异图。
@@ -684,13 +714,16 @@ jobs:
   # 片数取自 strategy.job-total；各片提取参数与不分片时逐项相同，并起来恰为全部组合。
   engine-extract:
     name: engine-extract (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       matrix:
         shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/reference" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -698,6 +731,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
         with:
           shared-key: reference
           save-if: false
@@ -732,27 +766,33 @@ jobs:
   # 引擎 release 构建与 Math.tanh 哨兵。构建命令与 reference 里 conformance.mjs、cargo test 的完全一致，
   # 打包 target 交给 reference 复用；只有本 job 写回 rust-cache，缓存覆盖全部前置 job 的依赖。
   engine-build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/reference" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
         with:
           shared-key: reference
       - name: 构建引擎对照用的 release 二进制与测试
         run: |
           cargo build --locked --release -q -p fl_engine -p fl_conformance
           cargo test --release --locked -p fl_engine --no-run
-      # tar 保留构建时的时间戳，reference 里 cargo 据此判为最新、不再编译。
+      # tar 保留构建时的时间戳，reference 里 cargo 据此判为最新、不再编译。自托管时 reference 直接用持久 target 目录。
       - name: 打包 release 构建产物
+        if: runner.environment != 'self-hosted'
         run: |
           set -euo pipefail
           tar -C "$GITHUB_WORKSPACE" --exclude=target/debug -cf - target | zstd -T0 -3 -q -o "$RUNNER_TEMP/engine-target.tar.zst"
           ls -l "$RUNNER_TEMP/engine-target.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.environment != 'self-hosted'
         with:
           name: engine-target
           path: ${{ runner.temp }}/engine-target.tar.zst
@@ -792,7 +832,7 @@ jobs:
     if: ${{ !cancelled() }}
     outputs:
       l1_report: ${{ steps.l1.outputs.report }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - name: 前置 job 全部成功
@@ -806,6 +846,9 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 自托管 runner 的持久 target 目录
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/reference" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -813,16 +856,20 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
         with:
           shared-key: reference
           save-if: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: runner.environment != 'self-hosted'
         with:
           name: engine-target
           path: ${{ runner.temp }}/engine-target
       # 产物保留 engine-build 的时间戳；检出文件的时间戳改为提交时间（早于构建），cargo 按时间戳判定源码未变。
       # 两边是同一提交、同一工具链；若判定不成立，cargo 只会照常重新编译，结果不变。
+      # 自托管不走这一步：持久 target 目录里可能是别的提交的产物，改时间戳会让 cargo 误判为最新。
       - name: 复用 engine-build 的 release 构建产物
+        if: runner.environment != 'self-hosted'
         run: |
           set -euo pipefail
           zstd -dc "$RUNNER_TEMP/engine-target/engine-target.tar.zst" | tar -C "$GITHUB_WORKSPACE" -xf -
@@ -852,10 +899,10 @@ jobs:
             *) exit "$status" ;;
           esac
           cat conformance/out/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
-          FL_ENGINE="$PWD/target/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
+          FL_ENGINE="${CARGO_TARGET_DIR:-$PWD/target}/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
           FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
             cargo test --release --locked -p fl_engine -- --ignored
-          target/release/fl-conformance ratchet check conformance/ratchet.json conformance/out/engine-results.json
+          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json
       - name: L1 差异摘要（供主线建单，PR 上演练）
         id: l1
         run: |
@@ -886,7 +933,7 @@ jobs:
   l1-issues-dry-run:
     needs: [reference]
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -908,7 +955,7 @@ jobs:
   sync-l1-issues:
     needs: [rust, reference]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'hajisensai/fushi-layout'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     # 多次主线推送的同步串行执行，不中途取消；排队中的旧结果由脚本写前的主线提交检查拦下。
     concurrency:
