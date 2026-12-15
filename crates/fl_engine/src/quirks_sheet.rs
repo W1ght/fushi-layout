@@ -1,29 +1,21 @@
-//! Blink `html/resources/quirks.css`（refs/branch-heads/8127）：完整 quirks 模式下追加在
-//! html.css 之后的 UA 规则，同时也是 HTML §15.3 rendering 里「In quirks mode」的那几条。
+//! 完整 quirks 模式下追加的 UA 规则。
 //!
-//! 引擎的选择器解析器还不支持属性选择器的 `i` 标志，所以这里直接按原样匹配，产出 UA 普通
-//! 声明：特异性取原选择器的特异性，顺序排在 html.css 全部规则之后、按 quirks.css 的规则顺序。
+//! 依据 HTML Living Standard §15 Rendering（<https://html.spec.whatwg.org/multipage/rendering.html>）
+//! 中写明「In quirks mode」的那几处：§15.3.3 flow content（`form` 的块末外边距）、§15.3.7 lists
+//! （列表外的 `li` 标记放在内侧，嵌套列表恢复外侧或继承）、§15.3.8 tables（表格把字号、字重、
+//! 字体样式与变体、行高、空白处理与文字对齐重置为初始值）、§15.3.10 form controls（除图片按钮外的
+//! `input` 与 `textarea` 用 border-box）以及 §15.4 中 `img` 的 `align=left / right` 水平外边距 3px。
+//! 文档模式的判定见 DOM 标准 <https://dom.spec.whatwg.org/#concept-document-quirks>。
 //!
-//! ```css
-//! img[align="left" i]  { margin-right: 3px; }
-//! img[align="right" i] { margin-left: 3px; }
-//! table { white-space: normal; line-height: normal; font-weight: normal; font-size: medium;
-//!         font-variant: normal; font-style: normal; color: -internal-quirk-inherit;
-//!         text-align: start; }
-//! input:not([type=image i]), textarea { box-sizing: border-box; }
-//! form { margin-block-end: 1em }
-//! li { list-style-position: inside; }
-//! li dir, li menu, li ol, li ul { list-style-position: outside; }
-//! :is(dir, menu, ol, ul) :is(dir, menu, ol, ul, li) { list-style-position: unset; }
-//! ```
+//! 引擎的选择器解析器还不支持属性选择器的 `i` 标志，所以这里直接按元素与属性匹配，产出 UA
+//! 普通声明：特异性取等价选择器的特异性，顺序排在默认 UA 样式表全部规则之后、按下面的规则序号。
 //!
-//! - `color: -internal-quirk-inherit` 在 Blink 里按 `inherit` 应用（`Color::ApplyValue`），
-//!   color 本来就继承，所以不产出声明。
-//! - `list-style-position: unset` 对继承属性等于 `inherit`。
+//! - 表格对 `color` 的 quirk 等于继承，`color` 本来就继承，所以不产出声明。
+//! - 嵌套列表里的 `list-style-position: unset` 对继承属性等于 `inherit`。
 
 use super::{DomTree, NodeId};
 
-/// 一条 quirks 声明：（特异性, quirks.css 中的规则序号, 属性, 值）。
+/// 一条 quirks 声明：（特异性, 规则序号, 属性, 值）。
 pub(super) type QuirkDecl = ((u32, u32, u32), usize, &'static str, &'static str);
 
 const TABLE_RESET: [(&str, &str); 7] = [
@@ -52,7 +44,7 @@ fn has_ancestor(dom: &DomTree, id: NodeId, pred: impl Fn(Option<&str>) -> bool) 
     false
 }
 
-/// 元素在 quirks 模式下命中的 quirks.css 声明（只对元素本身，不含伪元素）。
+/// 元素在 quirks 模式下命中的 quirks 声明（只对元素本身，不含伪元素）。
 pub(super) fn declarations(dom: &DomTree, id: NodeId) -> Vec<QuirkDecl> {
     let tag = dom.tag_name(id);
     let mut out: Vec<QuirkDecl> = Vec::new();

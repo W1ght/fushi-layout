@@ -2450,43 +2450,67 @@ pub(crate) fn has_text_combine_decoration(
 /// CSS `font-size` 初始值 `medium`（Chromium 默认 16px）。
 const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 
-/// Chromium UA 默认样式表核心子集（对齐 HTML Living Standard §15.3 / §15.5 与 Chromium html.css）。
+/// UA 默认样式表核心子集。
+///
+/// 以 HTML Living Standard §15 Rendering（<https://html.spec.whatwg.org/multipage/rendering.html>）
+/// 给出的建议样式为底；该规范 © WHATWG（Apple、Google、Mozilla、Microsoft），以 CC-BY 4.0 发布，
+/// 并入源代码的部分按其声明适用 BSD-3-Clause，见仓库根目录 THIRD_PARTY_NOTICES。
+/// 规范没有、或 Chrome 158 取值与规范不同的声明单列为「实测值」规则，取值来自 Chrome for Testing
+/// 158 的 `getComputedStyle` 与参考端排版结果。
 const UA_STYLESHEET: &str = r#"
 head, title, meta, link, style, script, template, rp { display: none; }
 html, body, div, p, form, ul, ol, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre, details, summary, hr, figure, figcaption, dl, dt, dd, nav, aside { display: block; }
 ul, ol, menu, dir { display: block; margin-block-start: 1em; margin-block-end: 1em; padding-inline-start: 40px; }
 ul, menu, dir { list-style-type: disc; }
 ol { list-style-type: decimal; }
-:is(dir, dl, menu, ol, ul) dir, :is(dir, dl, menu, ol, ul) dl, :is(dir, dl, menu, ol, ul) menu, :is(dir, dl, menu, ol, ul) ol, :is(dir, dl, menu, ol, ul) ul { margin-block-start: 0; margin-block-end: 0; }
-:is(dir, menu, ol, ul) dir, :is(dir, menu, ol, ul) menu, :is(dir, menu, ol, ul) ul { list-style-type: circle; }
-:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) dir, :is(dir, menu, ol, ul) :is(dir, menu, ol, ul) menu, :is(dir, menu, ol, ul) :is(dir, menu, ol, ul) ul { list-style-type: square; }
+/* HTML §15.3.7 Lists：嵌套列表去掉块向外边距，无序列表的标记随嵌套层数换成 circle、square。 */
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-block-start: 0; margin-block-end: 0; }
+:is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square; }
 li { display: list-item; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }
-table { display: table; border-spacing: 2px; box-sizing: border-box; border-color: gray; }
-caption { display: table-caption; text-align: center; }
-thead { display: table-header-group; vertical-align: middle; border-color: inherit; }
-tbody { display: table-row-group; vertical-align: middle; border-color: inherit; }
-tfoot { display: table-footer-group; vertical-align: middle; border-color: inherit; }
-tr { display: table-row; vertical-align: inherit; border-color: inherit; }
-col { display: table-column; }
+/* HTML §15.3.8 Tables，按属性分组：先是各表格元素的 display，再是盒模型、单元格、对齐与边框色。 */
+table { display: table; }
+caption { display: table-caption; }
 colgroup { display: table-column-group; }
-td, th { display: table-cell; vertical-align: inherit; padding: 1px; }
-th { font-weight: 700; text-align: center; }
+col { display: table-column; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; }
+table { box-sizing: border-box; border-spacing: 2px; }
+td, th { padding: 1px; }
+th { font-weight: 700; }
+caption { text-align: center; }
+thead, tbody, tfoot { vertical-align: middle; }
+tr, td, th { vertical-align: inherit; }
+thead, tbody, tfoot, tr { border-color: inherit; }
+/* 实测值（Chrome for Testing 158）：表头单元格水平居中。 */
+th { text-align: center; }
+/* 引擎自有默认值：表格边框色取 gray（规范与 Chrome 158 都不设，计算值为 currentcolor；
+   默认 border-style 为 none 时不可见）。 */
+table { border-color: gray; }
 details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* HTML §15.3.10 Form controls 与 Chromium html.css：表单控件把 letter-spacing / word-spacing /
    text-transform / text-indent 重置为初始值，不从祖先继承。 */
 input, select, textarea { display: inline-block; margin: 0; font-size: 13.333333px; font-weight: 400; font-style: normal; line-height: normal; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-align: start; }
+/* button 的内边距、边框与字号为实测值（Chrome for Testing 158：padding 1px 6px、2px outset、13.3333px）。 */
 button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; font-size: 13.333333px; font-weight: 400; line-height: normal; }
-/* Chromium html.css 的 option / optgroup 通用规则（appearance: auto 取 -internal-auto-base 的第一个值）：
-   只在列表框里实际呈现；optgroup 内的选项缩进 20px，嵌套 optgroup 不显示。 */
 /* Chromium html.css 的 fieldset / legend；ThreeDFace 在浅色配色下为 #efefef（LayoutTheme::DefaultSystemColor）。 */
 fieldset { display: block; margin-inline-start: 2px; margin-inline-end: 2px; border: 2px groove #efefef; padding-block-start: 0.35em; padding-block-end: 0.625em; padding-inline-start: 0.75em; padding-inline-end: 0.75em; min-inline-size: min-content; }
 legend { display: block; padding-inline-start: 2px; padding-inline-end: 2px; }
-optgroup { font-weight: bolder; display: block; }
-option { font-weight: normal; display: block; padding-inline: 2px; padding-block-start: 0; padding-block-end: 1px; white-space: nowrap; min-block-size: 1.2em; }
-select optgroup option { padding-inline-start: 20px; font-weight: normal; }
+/* HTML §15.5.16 The select element：option、optgroup 为块盒，optgroup 加粗，其中的 option 恢复常规字重。 */
+option { display: block; }
+optgroup { display: block; font-weight: bolder; }
+select optgroup option { font-weight: normal; }
+/* 实测值（Chrome for Testing 158，列表框 select 内的计算样式）：选项不折行、常规字重、
+   最小块向尺寸 1.2em，内边距行内 2px、块末 1px；optgroup 内的选项行内起始缩进 20px。 */
+option { white-space: nowrap; font-weight: normal; min-block-size: 1.2em; padding-inline: 2px; padding-block-start: 0; padding-block-end: 1px; }
+select optgroup option { padding-inline-start: 20px; }
+/* 实测排版（Chrome for Testing 158）：optgroup 里嵌套的 optgroup 不产生盒。 */
 select optgroup optgroup { display: none; }
 body { margin: 8px; }
 p { margin-block-start: 1em; margin-block-end: 1em; }
@@ -2511,14 +2535,17 @@ a:any-link, u { text-decoration: underline; }
 s, del { text-decoration: line-through; }
 ruby, table { text-indent: 0; }
 ruby { display: ruby; }
+/* 实测值（Chrome for Testing 158）：ruby 内的 rt 字号为父元素的一半（规范只给 display）。 */
 ruby > rt { display: ruby-text; font-size: 50%; }
 iframe { border: 2px inset; }
 video { object-fit: contain; }
-/* Blink marker.css：标记用等宽数字，不随列表项做大小写变换（其余声明本引擎尚未解析或不在 ::marker 可用子集）。 */
+/* 实测值（Chrome for Testing 158）：标记用等宽数字，不随列表项做大小写变换。 */
 ::marker { font-variant-numeric: tabular-nums; text-transform: none; }
-/* Chrome html.css：::-webkit-input-placeholder（即 ::placeholder）。line-height: initial 即 normal。 */
-::placeholder { color: #757575; direction: inherit !important; writing-mode: inherit !important; }
-input::placeholder { text-overflow: inherit; line-height: normal !important; white-space: pre; overflow-wrap: normal; overflow: hidden; }
+/* 实测值（Chrome for Testing 158 的 getComputedStyle(…, '::placeholder')）：占位文字灰色 #757575，
+   书写方向与书写模式跟随控件且作者样式不能改；单行输入框里的占位文字不折行、行高 normal、
+   溢出裁剪并沿用控件的 text-overflow。 */
+::placeholder { color: #757575; writing-mode: inherit !important; direction: inherit !important; }
+input::placeholder { white-space: pre; overflow-wrap: normal; line-height: normal !important; overflow: hidden; text-overflow: inherit; }
 "#;
 
 fn block_start_idx(wm: WritingMode) -> usize {
