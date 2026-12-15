@@ -64,3 +64,9 @@ Windows x64，Rust 1.97.1，2026-12-15。本次有其他测试并行，数值作
 只复用排版的中间版本，往返 P95 仍需 42.479 ms。增加条带拼接与字体摘要缓存后，首次进入新位置的 P95 仍需 24.934 ms。最后使用已变换字形路径的实际设备边界跳过屏外蒙版采样，保留 LCD 滤波两侧像素。测试计时至解码或位图拼接完成，未包括实际屏幕呈现和真机帧调度。不能从这里推算设备帧率。
 
 在 bindings/flutter/example 中执行 `flutter test --no-pub -r expanded tool/live_benchmark.dart`。可设置 FL_TEST_EXE 和 FL_TEST_FONTS 指向对应程序与字体。运行 `tool/scroll_pixels_test.dart` 时可另设 FL_TEST_FULL_RENDERER 指向 #170 旧版，对照横排、右起与左起竖排的 42 帧，逐像素检查首次移动、补片、折返、跨屏、变更字号和主题。
+
+## 实时采样的桌面开发桥
+
+Windows x64，release 的 fl_view_host，通过 Flutter 测试宿主渲染 400 × 240 CSS px、DPR 1 的日出示例。按单调时钟和 60 Hz 时间栅格连续运行三轮，错过的节拍不补发。在 bindings/flutter/example 中运行 flutter test --no-pub -r expanded tool/realtime_benchmark.dart。采样从首帧解码完成后开始，含标准流与 PNG 解码，未计入 GPU 合成或显示器呈现。
+
+首次测量三轮分别推进 78、79、79 次，共 236 帧。请求到解码 P50 / P95 为 23.299 / 26.115 ms，解码帧间隔 P50 / P95 为 40.992 / 50.121 ms。该结果高于 60 Hz 的单帧预算，不能代替 P1 同设备对照。

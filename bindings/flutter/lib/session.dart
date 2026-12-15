@@ -192,6 +192,39 @@ final class FlSession {
   Future<FlRaster> loadInteractive(String html, FlSettings view) =>
       _render({'op': 'load_interactive', 'html': html, 'view': view.toJson()});
 
+  /// 加载后在 0 毫秒绘制首帧，后续由宿主的单调时钟驱动。
+  Future<FlRaster> loadRealtime(String html, FlSettings view) =>
+      _render({'op': 'load_realtime', 'html': html, 'view': view.toJson()},
+          validate: (page, data) {
+        if (page.version.revision != 0 ||
+            page.timeline?.elapsed != Duration.zero ||
+            data.containsKey('action')) {
+          throw const FormatException('实时首帧无效');
+        }
+      });
+
+  /// 只推进当前文档。elapsed 从实时首帧开始累计，精确到毫秒。
+  Future<FlRaster> tick(FlRaster current, Duration elapsed) {
+    final clock = current.timeline;
+    if (clock == null || elapsed.isNegative || elapsed < clock.elapsed) {
+      throw ArgumentError('需要实时帧和单调时间');
+    }
+    final ms = elapsed.inMilliseconds;
+    final version = current.version;
+    final expected =
+        version.revision + (ms == clock.elapsed.inMilliseconds ? 0 : 1);
+    return _render(
+        {'op': 'tick', 'version': _version(version), 'elapsed_ms': ms},
+        validate: (page, data) {
+      if (page.version.document != version.document ||
+          page.version.revision != expected ||
+          page.timeline?.elapsed.inMilliseconds != ms ||
+          data.containsKey('action')) {
+        throw const FormatException('实时帧版本或时间无效');
+      }
+    });
+  }
+
   /// 只传真实用户点击在当前帧里的 CSS 坐标。
   Future<({FlRaster page, FlAction? action})> activate(
       FlVersion version, ui.Offset point) async {

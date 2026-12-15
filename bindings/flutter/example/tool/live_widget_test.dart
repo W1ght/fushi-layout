@@ -4,11 +4,78 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fl_view_example/live.dart';
 import 'package:fl_view_example/dictionary.dart';
+import 'package:fl_view_example/time_demo.dart';
 import 'package:fushi_layout/session.dart';
 import 'package:fl_view_example/preview_transport.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 
 void main() {
+  testWidgets('实时时钟显示中间帧，暂停、恢复、结束和重播', (tester) async {
+    final base = Directory.current.parent.parent.parent.path;
+    final exe = Platform.environment['FL_TEST_EXE'] ??
+        '$base/target/release/examples/fl_view_host${Platform.isWindows ? '.exe' : ''}';
+    await tester.pumpWidget(MaterialApp(home: TimeDemo(executable: exe)));
+    final view = find.byType(FlView);
+    FlRaster current() => tester.widget<FlView>(view).raster;
+    Future<void> until(bool Function() ready) async {
+      final elapsed = Stopwatch()..start();
+      while (!ready()) {
+        if (elapsed.elapsed > const Duration(seconds: 12)) {
+          fail(
+              '未收到时钟帧 ${tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).join(" ")}');
+        }
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)));
+        // 让异步管道的零延迟任务出队，同时不改变用于采样的帧时间。
+        await tester.pump(Duration.zero);
+      }
+    }
+
+    Future<List<int>> pixels() async {
+      final data = await tester.runAsync(() => current().image.toByteData());
+      return data!.buffer.asUint8List().toList();
+    }
+
+    Future<void> advance(int ms) async {
+      final previous = current().version;
+      await tester.pump(Duration(milliseconds: ms));
+      await until(() => current().version != previous);
+    }
+
+    await until(() => view.evaluate().isNotEmpty);
+    final first = current().version;
+    final dark = await pixels();
+    expect(current().timeline!.elapsed, Duration.zero);
+    await advance(500);
+    expect(find.textContaining('等待定时器'), findsOneWidget);
+    await advance(1300);
+    final half = current();
+    final middle = await pixels();
+    expect(middle, isNot(orderedEquals(dark)));
+    expect(half.timeline!.elapsed, const Duration(milliseconds: 1800));
+    await tester.tap(find.text('暂停'));
+    await tester.pump(const Duration(seconds: 5));
+    expect(current().version, half.version);
+    expect(find.textContaining('已暂停'), findsOneWidget);
+    await tester.tap(find.text('继续'));
+    await tester.pump();
+    await advance(1200);
+    expect(current().timeline!.elapsed, const Duration(milliseconds: 3000));
+    expect(await pixels(), isNot(orderedEquals(middle)));
+    if (current().timeline!.next != null) await advance(16);
+    expect(current().timeline!.next, isNull);
+    final end = current().version;
+    await tester.pump(const Duration(seconds: 2));
+    expect(current().version, end);
+    await tester.tap(find.text('重播'));
+    await until(() => current().version.document != first.document);
+    expect(current().timeline!.elapsed, Duration.zero);
+    expect(await pixels(), orderedEquals(dark));
+    await tester.pumpWidget(const SizedBox());
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)));
+    await tester.pump();
+  });
   testWidgets('练习卡输入、显示答案和脚本滚动反馈串起同一会话', (tester) async {
     await tester.binding.setSurfaceSize(const Size(940, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));

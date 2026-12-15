@@ -44,6 +44,9 @@ final class FlReadingNode {
   }
 }
 
+/// 文档加载后经过的时间。next 为空表示没有需要推进的任务。
+typedef FlTimeline = ({Duration elapsed, Duration? next});
+
 /// 解析帧元数据，在第一帧之前拒绝错误协议、缩放和尺寸。
 final class FlRaster {
   FlRaster.fromFrame(this.version, this.image, Map<String, dynamic> frame) {
@@ -90,6 +93,23 @@ final class FlRaster {
           offset = Offset.zero;
           limits = Rect.zero;
         }
+        final clock = frame['timeline'];
+        if (clock == null) {
+          timeline = null;
+        } else if (clock case {'elapsed_ms': int now, 'next_ms': final next}) {
+          if (now < 0 ||
+              now > 9005499254740991 ||
+              (next != null &&
+                  (next is! int || next <= now || next > 9007199254740991))) {
+            throw const FormatException('实时帧时间非法');
+          }
+          timeline = (
+            elapsed: Duration(milliseconds: now),
+            next: next is int ? Duration(milliseconds: next) : null
+          );
+        } else {
+          throw const FormatException('缺少实时帧时间');
+        }
         final Object? nodes = frame['semantics'] ?? const [];
         if (nodes is! List) throw const FormatException('阅读节点应为数组');
         semantics =
@@ -102,6 +122,7 @@ final class FlRaster {
   final FlVersion version;
   final ui.Image image;
   late final List<FlReadingNode> semantics;
+  late final FlTimeline? timeline;
   late final Offset offset;
   late final Rect limits;
   late final Size size;

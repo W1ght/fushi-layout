@@ -60,3 +60,9 @@ cargo run --locked -p fl_host --example flutter_fixture
 桌面程序的 `--package` 模式在一条命令执行期间可以逐行发出 resource 请求，带 kind、key 和 limit。每次响应先给四字节小端无符号长度，随后紧跟二进制正文，无额外换行。0xffffffff 代表缺失，0 代表空文件。Dart 每条命令最多响应 512 次、合计 128 MiB，等待回复和回调共用 30 秒。协议错误终止预览进程。此协议仅用于桌面联调，正式移动端 ABI 另行评审。
 
 [联调测试](example/tool/live_session_test.dart)用同一份字体、CSS 和带空格的日文文件名分别走 Dart 回调和目录，比较最终 RGBA，并确认缺图后发生像素变化。
+
+## 实时时钟
+
+在主界面选择“实时时钟”查看日出。云层由 CSS 关键帧驱动。600 毫秒后 setTimeout 改变类名，触发太阳、天空和湖面的过渡。可以暂停、继续和重播。画面由 Rust 端渲染，Flutter 负责显示和计时。
+
+FlSession.loadRealtime 和 tick 提供手动时钟，FlRaster.timeline 返回经过时间和下一次唤醒时间。FlPlayback 独占会话和位图，使用 Flutter Ticker 驱动，最多保留一个在途采样请求。等待中跳过的节拍不补发，空闲后停止。控件销毁时释放 FlPlayback，不另行释放它提供的图像。
