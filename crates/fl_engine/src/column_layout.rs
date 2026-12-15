@@ -59,6 +59,15 @@ pub(super) struct Tracks {
     pub forced_line_starts: BTreeMap<NodeId, usize>,
     /// 排版期按栏坐标排行盒的顺序填充分栏容器（含浮动，见 floats.rs 的 `Fragmentainer`）。
     pub aligned: BTreeSet<NodeId>,
+    /// 碎片化取用的子盒列表（只依赖文档与样式，一次排版里不变）。
+    pub child_cache: RefCell<ChildCache>,
+}
+
+/// `column_blocks` / `float_children` 的结果缓存。
+#[derive(Default)]
+pub(super) struct ChildCache {
+    blocks: BTreeMap<NodeId, Option<Vec<NodeId>>>,
+    floats: BTreeMap<NodeId, Vec<NodeId>>,
 }
 
 impl Tracks {
@@ -251,6 +260,7 @@ impl Stride {
 const PREAMBLE_OFFSET: f64 = 8_388_608.;
 
 /// 接续排版：从真实页序号 `first`（k ≥ 1）起，按第 k 页的行内尺寸重排后碎片化。
+#[derive(Clone)]
 pub(super) struct Resume {
     pub first: usize,
     /// 之前的排版已经确定的页（真实序号 0..=k），接续胶片带位置与页名。第 k 页也沿用：它是参照
@@ -1102,6 +1112,20 @@ impl LayoutContext<'_> {
     // 混合匿名块与独立格式化上下文不拆开，避免以 DOM 顺序替代实际阅读顺序。
     // 浮动不在块流里，另由 `place_floats` 放置。
     fn column_blocks(&self, id: NodeId) -> Option<Vec<NodeId>> {
+        // 文档与样式在一次排版里不变：按节点缓存（碎片化的每遍试排都要反复取同一个盒的子盒）。
+        if let Some(hit) = self.tracks.child_cache.borrow().blocks.get(&id) {
+            return hit.clone();
+        }
+        let blocks = self.column_blocks_uncached(id);
+        self.tracks
+            .child_cache
+            .borrow_mut()
+            .blocks
+            .insert(id, blocks.clone());
+        blocks
+    }
+
+    fn column_blocks_uncached(&self, id: NodeId) -> Option<Vec<NodeId>> {
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         let mut blocks = Vec::new();
         let mut inline = false;
@@ -1131,6 +1155,19 @@ impl LayoutContext<'_> {
 
     /// 以 `id` 为包含块的浮动：直接子盒，以及经过行内盒（不建立新块容器）的后代。
     fn float_children(&self, id: NodeId) -> Vec<NodeId> {
+        if let Some(hit) = self.tracks.child_cache.borrow().floats.get(&id) {
+            return hit.clone();
+        }
+        let floats = self.float_children_uncached(id);
+        self.tracks
+            .child_cache
+            .borrow_mut()
+            .floats
+            .insert(id, floats.clone());
+        floats
+    }
+
+    fn float_children_uncached(&self, id: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         for child in self.flatten_display_contents_readonly(&self.dom.node(id).children) {
             if !matches!(self.dom.node(child).kind, NodeKind::Element { .. }) {
@@ -1464,15 +1501,16 @@ impl LayoutContext<'_> {
             if pass.aborted() {
                 return;
             }
-            let junction = prev.map_or(BreakBetween::Auto, |p| {
-                self.break_after(p, cols.wm)
-                    .join(self.break_before(child, cols.wm))
-            });
-            let renamed = prev.is_some_and(|p| self.page_name_changes(p, child, cols.kind));
-            prev = Some(child);
+            let before = prev.replace(child);
+            // 没有排版的兄弟（分页续排时按摘要跳过或在窗口之外的块）不参与碎片化。
             let Some(&r) = self.box_rects.get(&child) else {
                 continue;
             };
+            let junction = before.map_or(BreakBetween::Auto, |p| {
+                self.break_after(p, cols.wm)
+                    .join(self.break_before(child, cols.wm))
+            });
+            let renamed = before.is_some_and(|p| self.page_name_changes(p, child, cols.kind));
             // 接续排版的前导区里强制断点不生效，只在接续的起点断开。
             let forced = index > 0
                 && (junction.forces(cols.kind) || renamed)
@@ -1543,8 +1581,8 @@ impl LayoutContext<'_> {
         }
         let split = !atom
             && (y + size > cols.end_at(pos.column)
-                || self.has_forced_break(id, cols)
-                || pass.early.iter().any(|&at| self.early_within(id, at)));
+                || pass.early.iter().any(|&at| self.early_within(id, at))
+                || self.has_forced_break(id, cols));
         let children = if split { self.column_blocks(id) } else { None };
         let Some(children) = children else {
             if !atom {

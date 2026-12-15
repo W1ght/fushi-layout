@@ -441,6 +441,8 @@ struct LayoutContext<'a> {
     vertical_exclusions: floats::ExclusionSpace,
     /// 当前竖排容器内容区块起始边在所属竖排 BFC 中的块向偏移。
     vertical_flow_base: f64,
+    /// 原生分页的续排状态（page_reflow.rs）：首段记下兄弟块的排版摘要，续排段只排窗口内的块。
+    reflow: Option<page_reflow::Reflow>,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -483,6 +485,7 @@ impl MarginStrut {
 }
 
 /// 单个水平块盒排版后的外边距折叠摘要。
+#[derive(Clone, Copy)]
 struct BlockResult {
     /// 不含本盒外边距的 border-box 高度。
     border_height: f64,
@@ -852,8 +855,14 @@ fn layout_scene_pass(
         // 各页行内尺寸不同时逐段重排后拼接（Blink 每页按自己的页面区域排版）。
         return page_reflow::layout_pages(&env, source_dom, cfg, model, embed);
     }
-    let run = layout_run(&env, [cfg.viewport_width, cfg.viewport_height], None, embed)?
-        .expect("不分页的排版没有接续起点");
+    let run = layout_run(
+        &env,
+        [cfg.viewport_width, cfg.viewport_height],
+        None,
+        embed,
+        None,
+    )?
+    .expect("不分页的排版没有接续起点");
     let mut scene = run.scene;
     let display_list = DisplayList {
         width: run.doc_size.0,
@@ -912,15 +921,23 @@ pub(super) struct RunOutput {
     hit_map: crate::transform3d::HitMap,
     script_geometry: export::ScriptGeometry,
     observations: PassObservations,
+    /// 续排窗口截掉了块流末尾的兄弟（本次排版没有排到文档末尾）。
+    cut: bool,
 }
 
 /// 按视口 `viewport` 排版整份文档。分页时（`env` 之外另给 `model`）碎片化到页，`resume` 给出时
 /// 从第 k 页起接续（见 `column_layout::Resume`）；接续的起点在本次排版里找不到时返回 `Ok(None)`。
+///
+/// `reflow` 为原生分页的续排状态（各段共用的摘要，与本段的窗口），见 `page_reflow::Window`。
 fn layout_run(
     env: &RunEnv<'_>,
     viewport: [f64; 2],
     paged: Option<(&crate::paged::PageModel, Option<&column_layout::Resume>)>,
     embed: &mut Embed<'_>,
+    reflow: Option<(
+        std::rc::Rc<page_reflow::Shared>,
+        Option<page_reflow::Window>,
+    )>,
 ) -> Result<Option<RunOutput>, String> {
     let (dom, styles, root_id) = (env.dom, env.styles, env.root);
     // 分栏（顺序填充或平衡）与原生分页都要记录行盒，供碎片化按行断开。
@@ -936,13 +953,16 @@ fn layout_run(
         }
     }
 
-    // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
-    // fl-tree/2 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
-    ctx.init_text_clusters(root_id, false);
-
     // CSS Writing Modes §8：若 <html> 为默认 horizontal-tb 而 <body> 为竖排，则将 <body> 的
     // 书写方向传播到初始包含块（<html>）。分页时根元素按同一个使用值参与碎片化。
     let root_wm = column_layout::principal_writing_mode(dom, styles, root_id).0;
+    if let Some((shared, window)) = reflow {
+        ctx.attach_reflow(shared, window, root_id, root_wm);
+    }
+
+    // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
+    // fl-tree/2 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
+    ctx.init_text_clusters(root_id, false);
 
     let (doc_width, doc_height) = if root_wm.is_vertical() {
         let res =
@@ -960,6 +980,7 @@ fn layout_run(
     };
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
+    ctx.seal_reflow();
     ctx.fragment_columns();
     let fragments = match paged {
         Some((model, resume)) => match ctx.fragment_pages(root_id, model, resume) {
@@ -1044,7 +1065,9 @@ fn layout_run(
         viewport_scroll: scroll.viewport_offset,
         viewport_scroll_range: scroll.viewport_range,
     };
+    let cut = ctx.reflow.as_ref().is_some_and(|r| r.cut);
     Ok(Some(RunOutput {
+        cut,
         scene,
         box_rects: ctx.box_rects,
         fragments: ctx.tracks.fragments,
@@ -1128,6 +1151,7 @@ impl<'a> LayoutContext<'a> {
             pending_column_height: None,
             vertical_exclusions: floats::ExclusionSpace::default(),
             vertical_flow_base: 0.,
+            reflow: None,
         }
     }
 
@@ -1199,6 +1223,8 @@ impl<'a> LayoutContext<'a> {
                     self.text_clusters
                         .insert(c, TextNodeClusters { slices, rects });
                 }
+                // 分页接续排版里本段可能不排的块，等真正排版时再切分（page_reflow.rs）。
+                NodeKind::Element { .. } if self.reflow_defers(id, c) => {}
                 NodeKind::Element { .. } => self.init_text_clusters(c, skip),
                 _ => {}
             }
@@ -1681,6 +1707,9 @@ impl<'a> LayoutContext<'a> {
     /// 按后序遍历对可变换元素的可见子树应用 2D 仿射变换
     /// （百分比 `translate` 相对自身 border box、`scale()` 与 `transform-origin`）。
     fn apply_visual_transforms(&mut self, id: NodeId) {
+        if self.reflow_absent(id) {
+            return;
+        }
         let display = self.style(id).display;
         if display == Display::None {
             return;
@@ -1694,13 +1723,15 @@ impl<'a> LayoutContext<'a> {
         if !self.transformable(id) {
             return;
         }
-        let style = self.style(id).clone();
+        // 先看有没有变换再复制计算值：绝大多数元素没有变换，逐个复制整份样式很费。
+        let style = self.style(id);
         if style.transforms.is_empty()
             && style.rotated_surface.is_none()
             && !style.has_general_transform()
         {
             return;
         }
+        let style = style.clone();
         let Some(border_rect) = self.box_rects.get(&id).copied() else {
             return;
         };
@@ -2742,6 +2773,10 @@ impl<'a> LayoutContext<'a> {
         }
 
         for entry in entries {
+            // 分页接续排版的窗口末端：其后的兄弟属于后面的页，本段不排（page_reflow.rs）。
+            if self.reflow_cuts(container_id, &entry) {
+                break;
+            }
             let (mut child_x, mut child_width) = (content_x, content_width);
             // 清除间隙或浮动避让把边框盒顶固定在的位置（相对临时原点）。此时上方的外边距
             // 不再与该子盒折叠。
@@ -2858,48 +2893,91 @@ impl<'a> LayoutContext<'a> {
             } else {
                 None
             };
-            let checkpoint = self.flow_checkpoint();
-            let floats_before = self.exclusions.len();
-            let (mut res, mut actual_top) = self.layout_flow_entry(
-                container_id,
-                &entry,
-                child_x,
-                start_guess,
-                child_width,
-                marker,
-            );
-            let mut rel_y = entry_rel_y(
-                forced_rel,
-                collapses_with_self,
-                cursor,
-                strut.joined(res.margin_top),
-            );
-            let dy = temp_origin_y + rel_y - actual_top;
-            if dy.abs() > FLOW_EPS
-                && self
-                    .exclusions
-                    .reaches_below(floats_before, actual_top.min(actual_top + dy))
-            {
-                // 事后平移会让已排的行盒与此前的浮动错位：在最终位置重排一次。
-                self.restore_flow(checkpoint);
-                (res, actual_top) = self.layout_flow_entry(
-                    container_id,
-                    &entry,
-                    child_x,
-                    start_guess + dy,
-                    child_width,
-                    marker,
-                );
-                rel_y = entry_rel_y(
+            // 分页接续排版：完全在断点记号之前、与位置无关的兄弟块按同一视口下记下的排版摘要
+            // 推进块流，不再排版（page_reflow.rs）。摘要的适用条件见 `reflow_slot`。
+            let slot = if forced_rel.is_none() && marker.is_none() {
+                let floats_above = self.exclusions.is_empty()
+                    || (!collapses_with_self
+                        && !independent_fc
+                        && self.exclusions.max_bottom().is_none_or(|bottom| {
+                            bottom
+                                <= temp_origin_y
+                                    + cursor
+                                    + strut
+                                        .joined(MarginStrut::from_margin(child_mt))
+                                        .value()
+                                        .min(0.)
+                        }));
+                self.reflow_slot(container_id, &entry, child_width, floats_above)
+            } else {
+                None
+            };
+            let replayed = slot.as_ref().and_then(|s| self.reflow_replay(s));
+            let (res, rel_y, actual_top, nodes) = if let Some(summary) = replayed {
+                // 按摘要推进：没有要平移或登记的几何，其余与排版后的处理相同。
+                self.horizontal_annotation_end = summary.annotation_end;
+                self.anonymous_after_sibling = summary.after_sibling;
+                let res = summary.result;
+                let rel_y = entry_rel_y(
                     forced_rel,
                     collapses_with_self,
                     cursor,
                     strut.joined(res.margin_top),
                 );
-            }
-            let nodes = match entry {
-                FlowEntry::Block(child) => vec![child],
-                FlowEntry::Anonymous(nodes) => nodes,
+                (res, rel_y, temp_origin_y + rel_y, Vec::new())
+            } else {
+                self.reflow_prepare(&entry);
+                let checkpoint = self.flow_checkpoint();
+                let floats_before = self.exclusions.len();
+                let (mut res, mut actual_top) = self.layout_flow_entry(
+                    container_id,
+                    &entry,
+                    child_x,
+                    start_guess,
+                    child_width,
+                    marker,
+                );
+                let mut rel_y = entry_rel_y(
+                    forced_rel,
+                    collapses_with_self,
+                    cursor,
+                    strut.joined(res.margin_top),
+                );
+                let dy = temp_origin_y + rel_y - actual_top;
+                let mut relaid = false;
+                if dy.abs() > FLOW_EPS
+                    && self
+                        .exclusions
+                        .reaches_below(floats_before, actual_top.min(actual_top + dy))
+                {
+                    // 事后平移会让已排的行盒与此前的浮动错位：在最终位置重排一次。
+                    self.restore_flow(checkpoint);
+                    (res, actual_top) = self.layout_flow_entry(
+                        container_id,
+                        &entry,
+                        child_x,
+                        start_guess + dy,
+                        child_width,
+                        marker,
+                    );
+                    rel_y = entry_rel_y(
+                        forced_rel,
+                        collapses_with_self,
+                        cursor,
+                        strut.joined(res.margin_top),
+                    );
+                    relaid = true;
+                }
+                if let Some(slot) =
+                    slot.filter(|_| !relaid && self.exclusions.len() == floats_before)
+                {
+                    self.reflow_record(slot, &res);
+                }
+                let nodes = match entry {
+                    FlowEntry::Block(child) => vec![child],
+                    FlowEntry::Anonymous(nodes) => nodes,
+                };
+                (res, rel_y, actual_top, nodes)
             };
 
             // 独立格式化上下文内部的行不向外留下注解空白。空块同样隔断；只含可折叠空白、
@@ -5118,6 +5196,9 @@ impl<'a> LayoutContext<'a> {
     }
 
     fn collect_paint_layers(&self, root: NodeId, out: &mut Vec<(i32, NodeId)>) {
+        if self.reflow_absent(root) {
+            return;
+        }
         if self.vector_images.contains_key(&root) || self.skips_contents(root) {
             return;
         }
@@ -5156,6 +5237,10 @@ impl<'a> LayoutContext<'a> {
         in_flow: bool,
         background_done: bool,
     ) {
+        // 分页续排时本段没有排版的子树（按摘要跳过或在窗口之外）没有任何几何。
+        if self.reflow_absent(id) {
+            return;
+        }
         if matches!(self.dom.node(id).kind, NodeKind::Text(_)) {
             if self.text_paints(id) {
                 // text-shadow 是继承属性，文字节点用所在元素的计算值。
@@ -5585,6 +5670,9 @@ impl<'a> LayoutContext<'a> {
 
     /// 水平平移可见子树（跳过 `display: none` 节点），用于竖排右对齐与水平外边距折叠对齐。
     fn shift_subtree_x(&mut self, root: NodeId, dx: f64) {
+        if self.reflow_absent(root) {
+            return;
+        }
         self.display_items.transform(root, 1., 1., dx, 0.);
         self.exclusions.shift_node(root, dx, 0.);
         if self.style(root).display == Display::None {
@@ -5627,6 +5715,9 @@ impl<'a> LayoutContext<'a> {
 
     /// 垂直平移整个可见子树（跳过 `display: none` 节点），用于外边距折叠对齐。
     fn shift_subtree_y(&mut self, root: NodeId, dy: f64) {
+        if self.reflow_absent(root) {
+            return;
+        }
         self.display_items.transform(root, 1., 1., 0., dy);
         self.exclusions.shift_node(root, 0., dy);
         if self.style(root).display == Display::None {
