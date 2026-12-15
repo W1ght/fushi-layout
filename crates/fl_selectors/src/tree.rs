@@ -856,6 +856,10 @@ pub fn compound_basics_match<T: Tree>(t: &T, id: T::Id, c: &Compound, quirks_mod
     // 命名空间判定要沿祖先走，只在大小写会影响结果时才求（惰性缓存）。
     let mut html_cache: Option<bool> = None;
     let mut html = || *html_cache.get_or_insert_with(|| t.is_html_element(id));
+    // `|div`：无命名空间的类型选择器。文档里的元素都在 HTML / SVG / MathML 命名空间，恒不匹配。
+    if c.no_namespace {
+        return false;
+    }
     if let (Some(lower), Some(raw)) = (&c.tag, &c.raw_tag) {
         let ok = if lower == raw {
             // 书写全小写：外来元素的本地名若含大写（`foreignObject`）只能按原样比。
@@ -866,8 +870,6 @@ pub fn compound_basics_match<T: Tree>(t: &T, id: T::Id, c: &Compound, quirks_mod
         if !ok {
             return false;
         }
-    } else if c.no_namespace {
-        return false;
     }
     if !c.ids.is_empty() {
         let Some(actual) = t.attr(id, "id") else {
