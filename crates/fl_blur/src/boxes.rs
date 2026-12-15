@@ -1,6 +1,7 @@
-//! 级联盒式滑窗：SkBlurEngine 的 `ThreeBoxApproxPass` / `TentPass` 与 SkMaskBlurFilter 的
-//! `PlanGauss::Scan` 共用的累加结构。三者的窗口、缓冲长度与 border 完全相同，只有最后
-//! 把累加和换算成 8 位的方式不同（见 [`Scale`]）。
+//! 三级级联盒式滑窗：SkBlurEngine 的 `ThreeBoxApproxPass` 与 SkMaskBlurFilter 的
+//! `PlanGauss::Scan` 共用的累加结构。两者的窗口、缓冲长度与 border 完全相同，只有最后
+//! 把累加和换算成 8 位的方式不同（见 [`Scale`]）。SkBlurEngine 的 `TentPass`（两次盒式）只服务
+//! 旧式模糊：非旧式模糊 σ > 135 时先缩放，低分辨率上窗口不超过 254，永远是三次盒式，所以不移植。
 //!
 //! 每读入一个前沿值：`sum0 += 前沿; sum1 += sum0; sum2 += sum1`，按最高一级的和输出，
 //! 再在本轮减去下一轮要离开各级窗口的尾部（尾部存在各级的环形缓冲里）。偶数窗口时
@@ -53,12 +54,11 @@ impl Scale {
     }
 }
 
-/// 一维级联盒式滤波的参数。
+/// 一维三级级联盒式滤波的参数。
 #[derive(Clone, Debug)]
 pub(crate) struct Boxes {
     /// 各级环形缓冲的长度（不存窗口内最新的前沿值，所以比盒宽少一）。
     sizes: [usize; 3],
-    levels: usize,
     /// 输出与输入的偏移：第 i 个输出取自读入第 i + border 个输入之后的累加和。
     pub(crate) border: usize,
     scale: Scale,
@@ -84,7 +84,6 @@ impl Boxes {
                 window - 1,
                 if odd { window - 1 } else { window },
             ],
-            levels: 3,
             border,
             scale: if mask {
                 Scale::weight(divisor)
@@ -94,41 +93,28 @@ impl Boxes {
         }
     }
 
-    /// 两次盒式（`TentPass`）：border 为 `window - 1`，除数 `window²`。
-    pub(crate) fn tent(window: usize) -> Self {
-        let w = window as u32;
-        Self {
-            sizes: [window - 1, window - 1, 0],
-            levels: 2,
-            border: window - 1,
-            scale: Scale::divider(w * w),
-        }
-    }
-
     /// 一行（或一列）的模糊，`dst` 与 `src` 等长且逐格对齐；区域外按透明（0）补齐，
     /// 与 Skia `Pass::blur` 的 decal 语义相同：先读入 border 个输入不输出，越过末尾后
     /// 以 0 作前沿继续推出剩余的输出。`rings` 是可复用的环形缓冲。
     pub(crate) fn run(&self, src: &[u8], dst: &mut [u8], rings: &mut [Vec<u32>; 3]) {
         let n = src.len().min(dst.len());
-        let levels = self.levels;
         let mut cursors = [0usize; 3];
-        for (ring, &size) in rings.iter_mut().zip(&self.sizes).take(levels) {
+        for (ring, &size) in rings.iter_mut().zip(&self.sizes) {
             ring.clear();
             ring.resize(size, 0);
         }
         let mut sums = [0u32; 3];
-        sums[levels - 1] = self.scale.initial();
+        sums[2] = self.scale.initial();
         for j in 0..n + self.border {
             let lead = src.get(j).map_or(0, |&v| u32::from(v));
             sums[0] = sums[0].wrapping_add(lead);
-            for s in 1..levels {
-                sums[s] = sums[s].wrapping_add(sums[s - 1]);
-            }
+            sums[1] = sums[1].wrapping_add(sums[0]);
+            sums[2] = sums[2].wrapping_add(sums[1]);
             if j >= self.border && j - self.border < n {
-                dst[j - self.border] = self.scale.apply(sums[levels - 1]);
+                dst[j - self.border] = self.scale.apply(sums[2]);
             }
             // 从最高一级往下：高一级的尾部是低一级尚未扣减的和。
-            for s in (0..levels).rev() {
+            for s in (0..3).rev() {
                 let input = if s == 0 { lead } else { sums[s - 1] };
                 let ring = &mut rings[s];
                 let cursor = &mut cursors[s];
@@ -164,11 +150,7 @@ mod tests {
     #[test]
     fn kernels_are_symmetric_and_preserve_full_coverage() {
         for window in 2..40 {
-            for boxes in [
-                Boxes::three(window, false),
-                Boxes::three(window, true),
-                Boxes::tent(window),
-            ] {
+            for boxes in [Boxes::three(window, false), Boxes::three(window, true)] {
                 let dst = impulse(&boxes);
                 assert!(
                     dst.iter().eq(dst.iter().rev()),
@@ -186,6 +168,5 @@ mod tests {
     fn border_matches_skia() {
         assert_eq!(Boxes::three(7, false).border, 9);
         assert_eq!(Boxes::three(6, false).border, 8);
-        assert_eq!(Boxes::tent(6).border, 5);
     }
 }

@@ -4,9 +4,12 @@
 //! 1. Chromium 定义了 `SK_AVOID_SLOW_RASTER_PIPELINE_BLURS`，跳过 σ < 2 的浮点 `GaussianPass`；
 //! 2. `ThreeBoxApproxPass`：窗口 `BoxBlurWindow(σ) < 255`（σ ≲ 135）；窗口为 1 的一轴是恒等变换，
 //!    `eval_blur_passes` 直接跳过；
-//! 3. `TentPass`：窗口 `3·window/2 < 4104`。只有旧式（legacy）模糊会走到：非旧式模糊的
+//! 3. `TentPass`（两次盒式）：只有旧式（legacy）模糊会走到，不移植。非旧式模糊的
 //!    `maxSigma()` 是 135，任一轴 σ > 135 时 `FilterResult::rescale` 先缩小图像，低分辨率上的
-//!    σ' ≤ 135，仍是三次盒式（见 [`crate::rescale`]）。
+//!    σ' ≤ 135，窗口 ≤ 254，仍是三次盒式（见 [`crate::rescale`]）。
+//!
+//! 入口处的 σ 先按 `SkBlurImageFilter::mapSigma` 处理（[`map_sigma`]）：截到 `kMaxSigma` = 532，
+//! 非有限值与近似恒等的 σ 视为这一轴不模糊。外扩宽度因此有界（每侧至多 `ceil(3·532)` = 1596）。
 //!
 //! `eval_blur_passes` 先横向后纵向，两趟之间结果量化为 8 位（就地写回 8888 图层）；区域外按
 //! 透明处理（decal）。8888 的四个通道在 skvx 四路向量里互不影响，逐通道运行同一滑窗结果相同。
@@ -16,8 +19,10 @@ use crate::boxes::{rings, Boxes};
 
 /// `ThreeBoxApproxPass` 的窗口上限：三级累加和的峰值约为 window³·255，必须放得进 u32。
 const THREE_BOX_WINDOW_LIMIT: usize = 255;
-/// `TentPass` 的窗口上限，超出时按上限截断（Skia 在这之前已经缩放）。
-const TENT_WINDOW_LIMIT: usize = 4104;
+
+/// `SkBlurImageFilter.cpp` 的 `kMaxSigma`：图层空间 σ 的上限（光栅盒式核最宽约 1000 像素，
+/// 与 WebKit / Firefox 一致）。
+pub const MAX_SIGMA: f32 = 532.0;
 
 /// `SK_MaxS32FitsInFloat`：f32 能精确表示的最大 i32。
 const MAX_S32_FITS_IN_FLOAT: f32 = 2_147_483_520.0;
@@ -43,6 +48,19 @@ pub fn is_effectively_identity(sigma: f32) -> bool {
     sigma <= 0.03
 }
 
+/// `SkBlurImageFilter::mapSigma` 的一轴：先 `std::min(σ, kMaxSigma)`（+∞ 截成 532，NaN 原样保留），
+/// 再把非有限（`!SkIsFinite`）或近似恒等的 σ 置 0。负 σ 在 Skia 里由 `SkImageFilters::Blur`
+/// 拒绝（不建滤镜），这里同样不模糊。所有图像模糊入口都先经过它。
+pub fn map_sigma(sigma: f32) -> f32 {
+    // std::min(a, b) 即 `b < a ? b : a`：NaN 比较为假，保留 a。
+    let sigma = if MAX_SIGMA < sigma { MAX_SIGMA } else { sigma };
+    if !sigma.is_finite() || is_effectively_identity(sigma) {
+        0.0
+    } else {
+        sigma
+    }
+}
+
 /// `SkBlurEngine::SigmaToRadius`：Skia 为一轴模糊额外分配的行数（`ceil(3σ)`）。
 pub fn sigma_to_radius(sigma: f32) -> usize {
     if is_effectively_identity(sigma) {
@@ -52,27 +70,26 @@ pub fn sigma_to_radius(sigma: f32) -> usize {
     }
 }
 
-/// 一轴的滑窗；`None` 表示这一轴不模糊。
+/// 一轴的滑窗；`None` 表示这一轴不模糊。只用于不缩放的路径：σ ≤ 135，窗口 ≤ 254。
 fn pass(sigma: f32) -> Option<Boxes> {
-    if !sigma.is_finite() || is_effectively_identity(sigma) {
+    let sigma = map_sigma(sigma);
+    if sigma == 0.0 {
         return None;
     }
     let window = box_blur_window(sigma);
     if window <= 1 {
         return None;
     }
-    if window < THREE_BOX_WINDOW_LIMIT {
-        return Some(Boxes::three(window, false));
-    }
-    // 高斯窗口的有效覆盖约为 3 倍窗口，两次盒式约为 2 倍，故取 3/2。
-    let tent = (3 * window / 2).min(TENT_WINDOW_LIMIT - 1);
-    Some(Boxes::tent(tent))
+    // σ > 135 已在调用方转去缩放路径；窗口超限只可能来自内部误用，截到上限保证累加和不溢出。
+    debug_assert!(window < THREE_BOX_WINDOW_LIMIT, "σ = {sigma} 应先缩放");
+    Some(Boxes::three(window.min(THREE_BOX_WINDOW_LIMIT - 1), false))
 }
 
 /// 模糊核单侧影响的像素数（Skia 的 border）。这一轴不模糊时为 0。
 /// 调用方按它给输入四周补透明边（decal）或镜像延拓（`backdrop-filter` 的 kMirror）。
 /// σ > 135 走缩放路径，输出区每侧比输入多 `ceil(3σ − 1e-3)`（`Builder::blur` 的半径），之外为 0。
 pub fn border(sigma: f32) -> usize {
+    let sigma = map_sigma(sigma);
     if sigma > crate::rescale::MAX_SIGMA {
         return crate::rescale::radius(sigma);
     }
@@ -90,6 +107,7 @@ pub fn blur(pixels: &mut [u8], width: usize, height: usize, channels: usize, sig
     if width == 0 || height == 0 || channels == 0 || pixels.len() != width * height * channels {
         return;
     }
+    let sigma = sigma.map(map_sigma);
     if crate::rescale::needs_rescale(sigma) {
         let bounds = crate::rescale::IRect::new(0, 0, width as i32, height as i32);
         let layer = crate::rescale::Layer {
@@ -165,6 +183,38 @@ mod tests {
         assert_eq!(box_blur_window(3.), 6);
         assert_eq!(box_blur_window(10.), 19);
         assert_eq!(box_blur_window(135.), 254);
+    }
+
+    #[test]
+    fn sigma_is_mapped_like_skia_blur_image_filter() {
+        // std::min(σ, 532)：+∞ 截成 532；NaN 保留后被 !SkIsFinite 置 0；负数与 ≤ 0.03 不模糊。
+        assert_eq!(map_sigma(1.0e5), MAX_SIGMA);
+        assert_eq!(map_sigma(f32::INFINITY), MAX_SIGMA);
+        assert_eq!(map_sigma(f32::NAN), 0.0);
+        assert_eq!(map_sigma(f32::NEG_INFINITY), 0.0);
+        assert_eq!(map_sigma(-3.0), 0.0);
+        assert_eq!(map_sigma(0.03), 0.0);
+        assert_eq!(map_sigma(531.5), 531.5);
+        // 外扩宽度有界：每侧至多 ceil(3·532 − 1e-3) = 1596。
+        assert_eq!(border(1.0e5), 1596);
+        assert_eq!(border(f32::INFINITY), 1596);
+        assert_eq!(border(f32::NAN), 0);
+        assert_eq!(crate::rescale::radius(f32::MAX), 1596);
+        assert!(!crate::rescale::needs_rescale([f32::NAN, 0.0]));
+    }
+
+    #[test]
+    fn huge_sigma_blurs_like_the_clamped_sigma() {
+        let (w, h) = (24, 24);
+        let mut src = vec![0u8; w * h * 4];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = (i * 37 % 251) as u8;
+        }
+        let mut huge = src.clone();
+        blur(&mut huge, w, h, 4, [1.0e6, f32::INFINITY]);
+        let mut capped = src;
+        blur(&mut capped, w, h, 4, [MAX_SIGMA, MAX_SIGMA]);
+        assert_eq!(huge, capped);
     }
 
     #[test]

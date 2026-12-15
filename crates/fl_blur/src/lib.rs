@@ -5,7 +5,7 @@
 //!
 //! | 路径 | 用在哪里 | σ 的分界 | 卷积 | 取整 |
 //! |---|---|---|---|---|
-//! | [`image`]：`SkBlurEngine` 的 `Raster8888BlurAlgorithm` | `SkImageFilters::Blur` / `DropShadow`：CSS `blur()`、`drop-shadow()`、`text-shadow`、`backdrop-filter`，SVG `feGaussianBlur` / `feDropShadow` | 窗口 `BoxBlurWindow(σ)`（f32）为 1 时恒等；< 255 三次盒式；否则两次盒式（Tent） | 三级累加和一趟完成 | 累加和预置 `(除数+1)/2`，乘 32 位定点倒数后取高 32 位 |
+//! | [`image`]：`SkBlurEngine` 的 `Raster8888BlurAlgorithm` | `SkImageFilters::Blur` / `DropShadow`：CSS `blur()`、`drop-shadow()`、`text-shadow`、`backdrop-filter`，SVG `feGaussianBlur` / `feDropShadow` | σ 先截到 532；窗口 `BoxBlurWindow(σ)`（f32）为 1 时恒等；σ ≤ 135 三次盒式；σ > 135 先缩放（[`rescale`]） | 三级累加和一趟完成 | 累加和预置 `(除数+1)/2`，乘 32 位定点倒数后取高 32 位 |
 //! | [`mask`]：`SkMaskBlurFilter` | `SkMaskFilter::MakeBlur`：`box-shadow`（Blink 的 DrawLooper） | σ < 1/3 不模糊；σ < 2 用离散高斯核（贝塞尔函数）；σ ≥ 2 三次盒式（窗口按 f64 计算） | 高斯核 8.8 定点逐项截断；盒式同上 | 高斯：每个输出加一次 0x80 后取高字节；盒式：`(权重·和 + 2³¹) >> 32` |
 //!
 //! Chromium 在 `skia/config/SkUserConfig.h` 定义了 `SK_AVOID_SLOW_RASTER_PIPELINE_BLURS`，

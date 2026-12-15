@@ -910,12 +910,13 @@ fn axis_scale(sigma: f32) -> f32 {
 
 /// 是否有一轴需要走缩放路径。
 pub fn needs_rescale(sigma: [f32; 2]) -> bool {
-    sigma.iter().any(|&s| s > MAX_SIGMA)
+    sigma.iter().any(|&s| image::map_sigma(s) > MAX_SIGMA)
 }
 
 /// `Builder::blur` 的输出半径 `ceil(3σ − 1e-3)`：σ > 135 时输出区比输入图层每侧多出这么多，之外为 0。
 pub fn radius(sigma: f32) -> usize {
-    if !sigma.is_finite() || image::is_effectively_identity(sigma) {
+    let sigma = image::map_sigma(sigma);
+    if sigma == 0.0 {
         return 0;
     }
     ceil_size(3.0 * sigma).max(0) as usize
@@ -923,7 +924,8 @@ pub fn radius(sigma: f32) -> usize {
 
 /// σ 任一轴超过 135 时的完整路径：缩小 → 低分辨率模糊 → 按 `post` 平移后放大画到 `output`。
 ///
-/// - `sigma`：图层空间的 `[横向, 纵向]` 标准差（`SkBlurImageFilter::mapSigma` 之后，已截到 532）。
+/// - `sigma`：图层空间的 `[横向, 纵向]` 标准差，先按 `SkBlurImageFilter::mapSigma`（[`image::map_sigma`]）
+///   截到 532，非有限值置 0。
 /// - `post`：模糊之后在图层空间追加的平移（投影的 `SkImageFilters::Offset`，没有就传 0）。
 /// - `output`：要画到的设备区域（图层空间，等同 Skia 的目标图层与裁剪）。
 ///
@@ -937,7 +939,7 @@ pub fn blur(layer: &Layer<'_>, sigma: [f32; 2], post: [f32; 2], output: IRect) -
     {
         return None;
     }
-    let sigma = sigma.map(|s| if s.is_finite() { s } else { 0.0 });
+    let sigma = sigma.map(image::map_sigma);
     let radii = sigma.map(|s| radius(s) as i32);
     // Offset 的 onGetInputLayerBounds：把所需输出反向平移后向外取整。
     let desired = Matrix::translate(post[0], post[1]).inverse_map_irect(output)?;

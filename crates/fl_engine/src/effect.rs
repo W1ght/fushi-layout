@@ -333,4 +333,44 @@ mod tests {
         );
         assert!(flat.iter().all(|&v| v == 200));
     }
+
+    #[test]
+    fn huge_backdrop_blur_is_clamped_to_skia_max_sigma() {
+        // backdrop-filter: blur(100000px)：σ 按 SkBlurImageFilter 的 kMaxSigma 截到 532，镜像延拓
+        // 每侧至多 ceil(3·532) = 1596 像素，缓冲区有界（未截断时每侧 30 万像素、约 360 GB）。
+        let border = drop_shadow::blur_border(100_000.);
+        assert_eq!(border, drop_shadow::blur_border(532.));
+        assert_eq!(border, 1596);
+        assert_eq!(drop_shadow::blur_border(f64::INFINITY), border);
+        assert_eq!(drop_shadow::blur_border(f64::NAN), 0);
+        let (w, h) = (16, 16);
+        let mut flat = vec![200u8; w * h * 4];
+        apply(
+            &mut flat,
+            w,
+            h,
+            2.,
+            &[FilterOp::Blur {
+                std_dev: [100_000., 100_000.],
+            }],
+            &[],
+            [0, 0, w, h],
+            Edge::Mirror,
+        );
+        // 与截到上限的 σ 结果逐位相同。
+        let mut capped = vec![200u8; w * h * 4];
+        apply(
+            &mut capped,
+            w,
+            h,
+            1.,
+            &[FilterOp::Blur {
+                std_dev: [532., 532.],
+            }],
+            &[],
+            [0, 0, w, h],
+            Edge::Mirror,
+        );
+        assert_eq!(flat, capped);
+    }
 }
