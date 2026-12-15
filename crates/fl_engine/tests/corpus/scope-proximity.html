@@ -2,7 +2,7 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
-<title>@scope：起点与排他的终点、隐式 :where(:scope) 前缀、作用域接近度先于特异性、无前导 @scope</title>
+<title>@scope：起点与排他的终点、隐式 :where(:scope) 前缀、特异性先于作用域接近度、无前导 @scope</title>
 <style>
 body { margin: 0; }
 div { height: 8px; margin-bottom: 2px; width: 1px; background: #888; }
@@ -12,7 +12,7 @@ div { height: 8px; margin-bottom: 2px; width: 1px; background: #888; }
   .t { width: 10px; }
   :scope > .d { width: 20px; }
 }
-/* 接近度：内层的 .alt 更近，胜过特异性更高但更远的 .card 作用域规则。 */
+/* CSS Cascade 6：先比特异性，再比接近度。更远的 .card 规则特异性更高，胜过更近的 .alt。 */
 @scope (.card) { div.p.p { width: 999px; } }
 @scope (.alt) { .p { width: 30px; } }
 /* & 等于 :where(:scope)（特异性为零），与后出现的同特异性 .q 比较：无作用域规则的接近度

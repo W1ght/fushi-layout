@@ -1118,7 +1118,7 @@ const BAND_TRANSITION: u8 = 7;
 
 /// 级联声明的排序键：`(来源段, 层序, 作用域接近度, 特异性, 出现顺序, 声明序号)`，升序即优先级升序。
 /// 作用域接近度不在 `@scope` 里为 0（CSS Cascade 6 §6.5「Scope Proximity」）。
-type DeclKey = (u8, u32, u32, (u32, u32, u32), usize, usize);
+type DeclKey = (u8, u32, (u32, u32, u32), u32, usize, usize);
 
 /// 呈现提示（SVG 呈现属性、HTML 表格与 `<img align>` 属性）的层序：作者来源里最低的层，
 /// 与特异性 0、出现顺序 0 一起排在所有作者规则之前（CSS Cascade 5 §6.4.1「presentational hints」）。
@@ -1596,8 +1596,9 @@ impl StyleEngine {
         }
 
         // CSS Cascade 5/6 §6：每条声明独立按
-        // (priority_band, layer_rank, scope_proximity, specificity, order, decl_idx) 排序。
-        // scope_proximity：不在 @scope 里为 0，否则离作用域根越近越大（见 rule_applies）。
+        // (priority_band, layer_rank, specificity, scope_proximity, order, decl_idx) 排序。
+        // CSS Cascade 6 §6.1：作用域接近度排在特异性之后、出现顺序之前（Blink
+        // `CascadePriority` 同序）。不在 @scope 里为 0，否则离作用域根越近越大（见 rule_applies）。
         // priority_band 见 BAND_* 常量：UA 普通 < 作者普通 < 行内普通 < 动画 < 作者 !important
         // < 行内 !important < UA !important < 过渡。
         // SVG 呈现属性：作者层、最低层级、特异性 0，排在所有作者规则之前（CSS Cascade 5 §6.4.1）。
@@ -1610,7 +1611,7 @@ impl StyleEngine {
         let mut decl_stream: Vec<(DeclKey, &str, &str)> = Vec::new();
         for (di, (key, value)) in svg_hints.iter().enumerate() {
             decl_stream.push((
-                (BAND_AUTHOR, PRESENTATIONAL_HINT_LAYER, 0, (0, 0, 0), 0, di),
+                (BAND_AUTHOR, PRESENTATIONAL_HINT_LAYER, (0, 0, 0), 0, 0, di),
                 key,
                 value.as_str(),
             ));
@@ -1628,8 +1629,8 @@ impl StyleEngine {
                         (
                             band,
                             layer_rank,
-                            proximity,
                             (sp.0, sp.1, sp.2),
+                            proximity,
                             rule.order,
                             di,
                         ),
@@ -1651,7 +1652,7 @@ impl StyleEngine {
                 BAND_INLINE
             };
             decl_stream.push((
-                (band, UNLAYERED, 0, (0, 0, 0), usize::MAX, di),
+                (band, UNLAYERED, (0, 0, 0), 0, usize::MAX, di),
                 d.key.as_str(),
                 d.value.as_str(),
             ));
@@ -1664,7 +1665,7 @@ impl StyleEngine {
         };
         for (di, (key, value)) in table_hints.iter().enumerate() {
             decl_stream.push((
-                (BAND_AUTHOR, PRESENTATIONAL_HINT_LAYER, 0, (0, 0, 0), 0, di),
+                (BAND_AUTHOR, PRESENTATIONAL_HINT_LAYER, (0, 0, 0), 0, 0, di),
                 *key,
                 value.as_str(),
             ));
@@ -1672,7 +1673,7 @@ impl StyleEngine {
         if self.quirks && pseudo.is_none() {
             let (start, end) = quirks::margins(dom, id);
             // 排在 UA 普通声明末尾，优先级低于所有作者层，包括同值的显式 1em。
-            let key: DeclKey = (BAND_UA, UNLAYERED, 0, (0, 0, 2), usize::MAX, 0);
+            let key: DeclKey = (BAND_UA, UNLAYERED, (0, 0, 2), 0, usize::MAX, 0);
             if start {
                 decl_stream.push((key, "margin-block-start", "0"));
             }
@@ -1687,8 +1688,8 @@ impl StyleEngine {
                     (
                         BAND_UA,
                         UNLAYERED,
-                        0,
                         specificity,
+                        0,
                         usize::MAX / 2 + rule,
                         di,
                     ),
@@ -1763,7 +1764,7 @@ impl StyleEngine {
                 style.custom_props.insert(k.clone(), v.clone());
             } else {
                 decl_stream.push((
-                    (*band, UNLAYERED, 0, (0, 0, 0), usize::MAX, i),
+                    (*band, UNLAYERED, (0, 0, 0), 0, usize::MAX, i),
                     k.as_str(),
                     v.as_str(),
                 ));
@@ -1822,7 +1823,7 @@ impl StyleEngine {
                     BAND_UA
                 };
                 decl_stream.push((
-                    (band, UNLAYERED, 0, (0, 1, 1), usize::MAX - 1, i),
+                    (band, UNLAYERED, (0, 1, 1), 0, usize::MAX - 1, i),
                     key,
                     value,
                 ));
@@ -1850,7 +1851,7 @@ impl StyleEngine {
                         BAND_UA
                     };
                     decl_stream.push((
-                        (band, UNLAYERED, 0, (0, 2, 2), usize::MAX - 1, i),
+                        (band, UNLAYERED, (0, 2, 2), 0, usize::MAX - 1, i),
                         key,
                         value,
                     ));
@@ -1870,7 +1871,7 @@ impl StyleEngine {
                 .enumerate()
             {
                 decl_stream.push((
-                    (BAND_UA, UNLAYERED, 0, (0, 1, 1), usize::MAX - 1, i),
+                    (BAND_UA, UNLAYERED, (0, 1, 1), 0, usize::MAX - 1, i),
                     key,
                     value,
                 ));

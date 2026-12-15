@@ -784,7 +784,8 @@ mod tests {
               <div class="alt"><div class="p" id="p"></div></div></div>"#,
             &["a", "b", "in", "out", "p"],
         );
-        assert_eq!(w, vec![10., 50., 20., -1., 30.]);
+        // 特异性先于作用域接近度（CfT 158 对 scope-proximity.html 的实测：`div.p.p` 胜，999px）。
+        assert_eq!(w, vec![10., 50., 20., -1., 99.]);
     }
 
     #[test]
