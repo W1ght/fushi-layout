@@ -573,7 +573,8 @@ impl<'a> FrameEnv<'a> {
 
     /// 容器查询与容器单位（css-conditional-5 §2、§6）要用容器的排版尺寸：排版一遍，量出各容器
     /// 内容盒，带着尺寸重新级联，直到尺寸不再变化。尺寸包含让容器尺寸只取决于祖先，每轮至少确定
-    /// 一层嵌套容器。轮数上限为 [`MAX_CONTAINER_PASSES`]，达到上限时以最后一轮的样式为准。
+    /// 一层嵌套容器。轮数上限与脚本结算的静止轮数共用 [`fl_script::REST_MAX_ROUNDS`]，达到上限时
+    /// 以最后一轮的样式为准。
     ///
     /// 量尺寸的各遍不嵌入子框架：iframe 的尺寸只由父文档的样式决定，子文档内容不影响容器尺寸，
     /// 也就不必消耗子框架预算（`subframe::MAX_FRAMES`）。最终排版由 [`Self::layout_styled`] 完成。
@@ -585,7 +586,7 @@ impl<'a> FrameEnv<'a> {
     ) -> Result<(), String> {
         let env = engine.media_env(styled.viewport[0], styled.viewport[1]);
         let mut sizes = ContainerSizes::new();
-        for _ in 0..MAX_CONTAINER_PASSES {
+        for _ in 0..fl_script::REST_MAX_ROUNDS {
             if !engine.container_dependent() {
                 break;
             }
@@ -819,6 +820,3 @@ impl<'a> FrameEnv<'a> {
         }))
     }
 }
-
-/// 容器查询的最多重排轮数（嵌套容器每层一轮；超过时以最后一轮为准）。
-const MAX_CONTAINER_PASSES: usize = 8;

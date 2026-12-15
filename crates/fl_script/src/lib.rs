@@ -23,6 +23,8 @@ pub mod selector;
 pub mod shorthand;
 mod steps;
 
+/// 结算「定时器 → 静止」的轮数上限；排版引擎的容器查询多轮级联共用同一上限。
+pub use anim::REST_MAX_ROUNDS;
 pub use layout_bridge::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot};
 pub use node_state::{SCROLL_OFFSET_ATTR, VIEWPORT_SCROLL_ATTR};
 pub use runtime::{

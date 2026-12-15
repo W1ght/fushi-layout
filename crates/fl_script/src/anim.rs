@@ -25,7 +25,7 @@ use crate::dom::{NodeHandle, NodeId, ScriptDom};
 use crate::selector::MatchContext;
 
 /// 一次结算里「定时器 → 静止」最多重复的轮数（与参考端 `REST_MAX_ROUNDS` 一致）。
-pub(crate) const REST_MAX_ROUNDS: usize = 8;
+pub const REST_MAX_ROUNDS: usize = 8;
 
 /// 快照标记 `<meta name=…>`（与 `fl_engine` 的 `MARKER_NAME` 一致）。
 pub(crate) const MARKER_NAME: &str = "fushi-layout-animations";
