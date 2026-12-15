@@ -660,6 +660,24 @@ document.getElementById('b').addEventListener('click', function () {
     );
 }
 
+/// `<area href>` 与 `<a href>` 同是超链接（HTML §4.6.1）：用户点击产生宿主动作；没有 `href` 的不产生。
+#[test]
+fn h2_area_hyperlinks_activate_like_anchors() {
+    let html = r##"<!DOCTYPE html><html><body>
+<img src="x.png" usemap="#m" width="10" height="10">
+<map name="m"><area id="ar" shape="rect" coords="0,0,10,10" href="entry://atlas"><area id="nohref" shape="rect" coords="0,0,1,1"></map>
+</body></html>"##;
+    let mut sess = session(html);
+    sess.run_document_scripts().unwrap();
+    assert!(sess.click("#nohref").unwrap());
+    assert!(sess.take_host_actions().unwrap().is_empty());
+    assert!(sess.click("#ar").unwrap());
+    assert_eq!(
+        sess.take_host_actions().unwrap(),
+        vec![HostAction::OpenEntry("atlas".to_owned())]
+    );
+}
+
 // ---------- H3：宿主入口不可篡改 ----------
 
 #[test]

@@ -3779,7 +3779,8 @@ fn native_get_rect_json<'js>(
     js_string(ctx, &json)
 }
 
-/// 点击事件未被取消时的 `<a href>` 默认动作：沿祖先找最近的 `<a>`，在用户激活期间记录宿主动作。
+/// 点击事件未被取消时超链接（`<a href>` / `<area href>`）的默认动作：沿祖先找最近的 `<a>` / `<area>`，
+/// 它是超链接时在用户激活期间记录宿主动作。
 fn native_activate_anchor<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
@@ -3790,9 +3791,11 @@ fn native_activate_anchor<'js>(
         let mut cur = Some(id);
         while let Some(nid) = cur {
             match inner.dom.tag_name(nid) {
-                Some("a") => {
-                    if let Some(href) = inner.dom.attr(nid, "href").map(str::to_owned) {
-                        record_host_action(inner, &href);
+                Some("a" | "area") => {
+                    if fl_selectors::tree::is_hyperlink(&inner.dom, nid) {
+                        if let Some(href) = inner.dom.attr(nid, "href").map(str::to_owned) {
+                            record_host_action(inner, &href);
+                        }
                     }
                     break;
                 }

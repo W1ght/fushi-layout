@@ -256,9 +256,14 @@ pub fn is_empty<T: Tree>(t: &T, id: T::Id) -> bool {
 
 // ---------------------------------------------------------------- 链接
 
-/// `:any-link`：带 `href` 的 `<a>` / `<area>`（Blink 也把带 `href` 的 `<link>` 记为链接）。
+/// 超链接（HTML §4.6.1）：带 `href` 的 `<a>` / `<area>`。它们的激活行为是跟随链接（点击产生宿主动作）。
+pub fn is_hyperlink<T: Tree>(t: &T, id: T::Id) -> bool {
+    matches!(t.local_name(id), Some("a" | "area")) && t.attr(id, "href").is_some()
+}
+
+/// `:any-link`：超链接（[`is_hyperlink`]），另外 Blink 也把带 `href` 的 `<link>` 记为链接（它没有激活行为）。
 pub fn is_link<T: Tree>(t: &T, id: T::Id) -> bool {
-    matches!(t.local_name(id), Some("a" | "area" | "link")) && t.attr(id, "href").is_some()
+    is_hyperlink(t, id) || (t.local_name(id) == Some("link") && t.attr(id, "href").is_some())
 }
 
 // ---------------------------------------------------------------- 表单
