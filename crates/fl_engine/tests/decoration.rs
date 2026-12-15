@@ -593,3 +593,19 @@ fn vertical_text_gets_vertical_rules() {
     // 竖排的线沿 y 延伸：宽为线粗，高为文字长度。
     assert_eq!(rules[0], (2., 80.));
 }
+
+#[test]
+fn thick_dotted_line_exactly_two_dots_long_is_a_round_capped_stroke() {
+    // 片段长 8px、笔宽 4px：Blink `SelectBestDashGap` 的间隔为无穷，Skia 拒绝虚线效果，
+    // 画成整段的圆头实线（CfT 158 实测横排、竖排都是 8×4 的胶囊形），不是单个圆点。
+    let css = "body{font-size:8px} span{text-decoration:underline dotted 4px}";
+    let horizontal = marks(css, "<span>X</span>");
+    assert_eq!(horizontal.len(), 1, "{horizontal:?}");
+    assert_eq!((horizontal[0].width, horizontal[0].thickness), (8., 4.));
+    let vertical = marks(
+        &format!("{css} body{{writing-mode:vertical-rl}}"),
+        "<span>X</span>",
+    );
+    assert_eq!(vertical.len(), 1, "{vertical:?}");
+    assert_eq!((vertical[0].width, vertical[0].thickness), (4., 8.));
+}

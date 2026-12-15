@@ -138,8 +138,10 @@ fn rule(
             let center = -points.mid;
             let pen = points.pen.max(1.);
             let mut marks = Vec::new();
+            let mut capsule = None;
             match geometry::dash(line.pattern, points.pen, points.length) {
                 Dash::Solid => marks.push((points.start, points.end, false)),
+                Dash::RoundSolid => capsule = Some((points.start, points.end)),
                 Dash::Intervals { dash, gap } => {
                     for (a, b) in geometry::dash_segments(points.start, points.end, dash, gap) {
                         marks.push((a, b, false));
@@ -163,6 +165,23 @@ fn rule(
             let mut dots = String::new();
             let half = (t / 2. + 1.).ceil();
             let (x0, y0) = (center - half, points.start);
+            // 圆头实线：与圆点一样被缺口触及时整段略去；端点内收半个笔宽，两端半圆补满。
+            if let Some((a, b)) = capsule.filter(|&(a, b)| visible(a, b, gaps) == [(a, b)]) {
+                let r = t / 2.;
+                rects.push(DisplayItem::TextDecoration {
+                    x: center - r,
+                    y: a,
+                    width: 2. * r,
+                    thickness: b - a,
+                    color,
+                    source,
+                });
+                let (from, to) = (a + pen / 2. - y0, b - pen / 2. - y0);
+                let (l, rr) = (half - r, half + r);
+                dots.push_str(&format!(
+                    "M{l} {to}V{from}A{r} {r} 0 0 1 {rr} {from}V{to}A{r} {r} 0 0 1 {l} {to}Z"
+                ));
+            }
             for (a, b, dot) in marks {
                 if dot {
                     if visible(a, b, gaps) != [(a, b)] {

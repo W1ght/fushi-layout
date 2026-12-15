@@ -491,6 +491,9 @@ pub(crate) enum Dash {
     Intervals { dash: f64, gap: f64 },
     /// 粗点线：零长度笔画加圆头，圆心间距为 `period`，首个圆心在起点。
     Dots { period: f64 },
+    /// 圆头实线：粗点线的虚线效果被 Skia 拒绝时（见 [`dash`]），笔画仍带圆头，
+    /// 从起点内收半个笔宽画到终点内收半个笔宽，两端圆头恰好补满整段长度。
+    RoundSolid,
 }
 
 /// Skia `SkDashPath::InternalFilter` 对直线（`SpecialLineRec`）的展开：间隔是 `SkScalar`
@@ -567,10 +570,11 @@ pub(crate) fn dash(pattern: Pattern, pen: f64, length: f64) -> Dash {
     let gap = best_gap(length, pen, pen);
     let period = gap + pen - EPSILON;
     // 长度恰为两个点宽时 `SelectBestDashGap` 只能放一个点，间隔除以零得到无穷（Blink 也如此）。
-    // Skia `SkDashPath::ValidDashPath` 拒绝非有限的间隔、不加虚线效果；这里退回只画首个
-    // 点（同上方「放不下两个点」的分支），不让无穷周期在排布里变成 NaN 坐标。
+    // cc `DashPathEffect::GetSkPathEffect` 经 `SkDashPathEffect::Make`（`ValidDashPath`）
+    // 遇非有限的间隔返回空，笔画没有虚线效果；但 `SetupPaintDashPathEffect` 已把笔头设为
+    // 圆头，画出一段圆头实线（CfT 158 实测横排、竖排都是 8×4 的胶囊形）。
     if !period.is_finite() {
-        return Dash::Dots { period: per_dot };
+        return Dash::RoundSolid;
     }
     Dash::Dots { period }
 }
@@ -662,11 +666,13 @@ mod tests {
         );
         assert!(matches!(dash(Pattern::Dotted, 4., 40.), Dash::Dots { .. }));
         assert_eq!(dash(Pattern::Dashed, 1., 2.), Dash::Solid);
-        // 长度恰为两个点宽：只放得下一个点，周期不能是无穷（否则排布出 NaN 坐标）。
-        match dash(Pattern::Dotted, 4., 8.) {
-            Dash::Dots { period } => assert!(period.is_finite() && period > 8. - 4.),
-            other => panic!("{other:?}"),
-        }
+        // 长度恰为两个点宽：间隔为无穷，Skia 不加虚线效果，画圆头实线（Blink 8127）。
+        assert_eq!(dash(Pattern::Dotted, 4., 8.), Dash::RoundSolid);
+        // 稍长一点就是有限周期的圆点。
+        assert!(matches!(
+            dash(Pattern::Dotted, 4., 8.5),
+            Dash::Dots { period } if period.is_finite()
+        ));
     }
 
     #[test]

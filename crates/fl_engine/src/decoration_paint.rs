@@ -115,6 +115,18 @@ fn dash_path(
                 }
             }
         }
+        Dash::RoundSolid => {
+            // 圆头笔画：端点向内收半个笔宽，两端半圆的直径为实际粗细（填充成胶囊形）。
+            let r = line.width / 2.;
+            let from = points.start + points.pen / 2. - left;
+            let to = points.end - points.pen / 2. - left;
+            let (top, bottom) = (half - r, half + r);
+            write!(
+                dots,
+                "M{from} {top}H{to}A{r} {r} 0 0 1 {to} {bottom}H{from}A{r} {r} 0 0 1 {from} {top}Z"
+            )
+            .ok()?;
+        }
         Dash::Dots { period } => {
             // 零长度笔画加圆头：端点向内收半个笔宽，圆的直径为实际粗细。
             let r = line.width / 2.;
@@ -560,6 +572,13 @@ impl Stroke {
                 let y = points.mid - pen / 2.;
                 match geometry::dash(self.pattern, points.pen, points.length) {
                     Dash::Solid => emit(points.start, points.end, y, pen),
+                    // 胶囊形取外接矩形。
+                    Dash::RoundSolid => emit(
+                        points.start,
+                        points.end,
+                        points.mid - self.width / 2.,
+                        self.width,
+                    ),
                     Dash::Intervals { dash, gap } => {
                         for (x, end) in geometry::dash_segments(points.start, points.end, dash, gap)
                         {
