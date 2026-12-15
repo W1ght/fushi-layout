@@ -369,6 +369,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "fl_engine",
+ "fl_script",
  "fl_tree",
  "serde",
  "serde_json",

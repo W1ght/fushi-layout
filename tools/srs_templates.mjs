@@ -39,7 +39,17 @@ export function templateSides(row) {
   return [data.front, data.back].map(text => Buffer.from(text, 'utf8'));
 }
 
-export async function readTemplates(root) {
+// 只替换 fld: 后的 UUID，保留模板其他字节。跨集合不可复用别名。
+export function canonicalSide(side, lookup) {
+  return Buffer.from(side.toString('utf8').replace(/fld:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![0-9a-f-])/g, (raw, id) => {
+    const canon = lookup(Buffer.from(id.replaceAll('-', ''), 'hex'));
+    if (!canon) return raw;
+    valid(canon.length === 16);
+    return 'fld:' + Buffer.from(canon).toString('hex').replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+  }));
+}
+
+export async function readTemplates(root, canonical = false) {
   valid(typeof root === 'string' && isAbsolute(root));
   const dir = realpathSync(root);
   valid(readdirSync(dir, { withFileTypes: true }).some(e => e.isFile() && e.name === 'srs4.db'));
@@ -48,7 +58,8 @@ export async function readTemplates(root) {
   try {
     db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
     // R_WINNER = 2，NoteType = 2，tmplDef 前缀 = 3。只看模板，不读取笔记和复习记录。
-    const rows = db.prepare("SELECT r.key, o.kind, o.fmt, o.flags, o.body FROM reg_ix r " +
+    const aliases = canonical ? db.prepare('SELECT canon FROM alias_ix WHERE col=? AND id=?') : null;
+    const rows = db.prepare("SELECT r.key, " + (canonical ? "r.col, " : "") + "o.kind, o.fmt, o.flags, o.body FROM reg_ix r " +
       "JOIN ops o ON r.k=o.k WHERE r.ekind=2 AND r.state=2 AND substr(r.key,1,1)=x'03'");
     const sides = [];
     let deleted = 0, total = 0;
@@ -58,7 +69,7 @@ export async function readTemplates(root) {
       for (const side of pair) {
         total += side.length;
         valid(total <= 64 * 1024 * 1024 && sides.length < 10000);
-        sides.push(side);
+        sides.push(aliases ? canonicalSide(side, id => aliases.get(row.col, id)?.canon) : side);
       }
     }
     return { sides, deleted };

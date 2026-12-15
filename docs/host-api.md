@@ -53,6 +53,12 @@
 
 兼容原版仅传位置的请求。可复用的快照另给 generation，即最近一次真实重排的修订号。版本中的 revision 每次移动仍递增，过期请求仍拒绝。客户端在 scroll 中通过 retained 传回同一文档与 generation 的 offsets 数组，按最近使用顺序排列。回复中的 reuse.index 指向该次请求的数组，delta 为旧图在新视口中的设备像素位移，strip 给出新图补片的左、上、宽、高。完全重合时不再传 PNG。未提供 reuse 时必须按整图处理。客户端应校验索引、范围、版本和物理尺寸。参见 [Flutter 实现](../bindings/flutter/README.md)。
 
+## 文档级后备字体（H8 原型）
+
+包宿主通过 `ResourceProvider::fallback_fonts` 提供已验证的字体列表，缺省为空。按宿主顺序在作者声明的族栈之后尝试，覆盖普通元素、伪元素和子文档。字体字节由 LoadedFont 共享，后备注册名为文档内私有键，无需把系统路径开放给页面。目录和命令行的对照配置不自动添加字体。
+
+`cargo test --locked -p fl_host --example card_probe -- --include-ignored` 使用已下载的锁定字体检查日、中、阿拉伯文和混合文字的字形编号。另有作者字体优先及跨会话隔离测试。尚未完成系统字体枚举、用户选择页和各平台真机验证。
+
 ## 按文档读取资源（H7 原型）
 
 `Session::load_package(html, provider, view)` 保存本次文档的提供方。重排复用该对象，加载新文档成功后才换源。使用命令层时用 `Endpoint::package`，每个包单独建端点，消息无法切换资源根。目录模式继续使用 `Session::load` 和 `Endpoint::new`。命令行的资源边界保持原样。
