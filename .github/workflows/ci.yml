@@ -10,6 +10,16 @@ on:
 permissions:
   contents: read
 
+env:
+  # 自托管 runner 每个 job 的并行度上限：自托管的「持久 target 目录」步骤把它写进 CARGO_BUILD_JOBS、
+  # RUST_TEST_THREADS 与 FL_JOBS（conformance.mjs / determinism_dump.mjs 的 --jobs），托管 runner 不受影响。
+  # 依据：两台 Linux runner（fl-main 的 WSL 与 fl-ref）在同一个 WSL2 虚拟机的两个发行版里（.wslconfig：12 核、
+  # 18 GB、swap 4 GB），各自一次只跑一个 job，但两边可能同时满载编译；cargo 默认按 nproc 开 12 个 rustc，
+  # 两边合计 24 个，CPU 满载且 release 编译与链接的内存峰值可能超出 18 GB，虚拟机卡死时 runner 报
+  # 「lost communication」（曾在 fl-main 的 WSL 跑 rust、fl-ref 同时编译 reference 组时发生）。每台 4 个合计 8 个，给 runner 进程、Chrome 提取与系统留出约 4 核和内存余量。
+  # Windows runner 在宿主上（16 线程，其中 12 给了虚拟机），同样取 4。改机器配置时按「两台同时满载不超出虚拟机」重算。
+  FL_LOCAL_JOBS: '4'
+
 # 同一个 PR 的新提交取消旧运行（PR 的 ref 是 refs/pull/<n>/merge）；主仓库 main 上的 push 不取消，每个合并提交都跑完。
 # fork 上同一个镜像分支的新 push 取消旧运行。
 concurrency:
@@ -21,20 +31,30 @@ concurrency:
 #     github.repository == 'hajisensai/fushi-layout'
 #     && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
 #     && vars.FL_SELF_HOSTED != 'false'
-#   fork 来的 PR 的 head 仓库是 fork（fork 已删除时为空），条件不成立，一律用 GitHub 托管 runner：不受信任的代码不落到本机。
+#     && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
+#   fork 来的 PR 的 head 仓库是 fork（fork 已删除时为空），条件不成立，用 GitHub 托管 runner。
+#   dependabot 的 PR 虽是本仓库分支，内容（新版第三方 action 等）没人看过，同样走托管：actor 与 PR 作者都要排除，
+#   因为有人往 dependabot 分支追加提交或重跑时 actor 会变成那个人，PR 作者仍是 dependabot[bot]。
+#   注意：runs-on 表达式本身不是安全边界——它写在工作流里，PR 作者改了工作流，改后的版本就会生效。真正的边界是
+#   （1）只有有写权限的成员能在本仓库开分支；（2）仓库设置要求所有外部贡献者的 fork PR 经维护者审批才运行，
+#   且维护者审批前必须先看这个 PR 是否改了 .github/（GOVERNANCE.md「维护流程」）。
 #   runner 离线、job 一直排队时，把主仓库的仓库变量 FL_SELF_HOSTED 设为 'false' 即全部回到托管 runner。
+#   有写权限令牌的 job（determinism-compare 的 actions: write、sync-l1-issues 的 issues: write）固定用托管 runner，
+#   不与跑过 PR 代码的本机共用工作区与用户目录。
 #   Linux 普通 job → fl-main 的 Linux；Chrome 参考端、提取、glibc 哨兵等须与 ubuntu-latest 对齐的 job → fl-ref；
 #   Windows job → fl-main 的 Windows；macOS、arm64、Android 等本机没有的平台仍用托管 runner。
 # - W1ght fork：只有 determinism 矩阵在 push 且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管（见该 job）。
 # 自托管上工作区与工具链跨 job 保留、每台一次只跑一个 job：checkout 清掉未跟踪文件，cargo 的 target 放到工作区之外
-# 按缓存键持久保留，不用 rust-cache（runner.environment == 'self-hosted' 的步骤）；runner 用户没有 sudo。
+# 按「事件 / 缓存键」持久保留（fl-target/<push|pull_request>/<键>），不用 rust-cache（runner.environment == 'self-hosted'
+# 的步骤）；runner 用户没有 sudo。按事件分开只防 PR 的构建产物被之后 main 的 push 复用（意外污染），不防恶意代码：
+# 同一台机器上 PR 与 push 的 job 是同一个系统用户，rustup 工具链（~/.rustup、~/.cargo）与用户目录仍共用。
 jobs:
   # 是否需要跑跨平台确定性矩阵：只看本 PR 改了哪些路径（crates/fl_engine/scripts/determinism_paths.mjs）。
   # main 上的 push 始终跑；拿不到差异也按「要跑」处理。
   # 主仓库的 PR 不跑跨平台矩阵与 webkit-host（Actions 并发名额按仓库所有者计，主仓库排队是瓶颈）：
   # 维护者把 PR head 推到 fork 的 pr-<编号> 分支，在 fork 的名额里跑（tools/ci_offload.mjs、docs/conformance.md）。
   changes:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       engine: ${{ steps.paths.outputs.engine == 'true' && steps.route.outputs.full == 'true' }}
@@ -73,13 +93,15 @@ jobs:
           fi
 
   rust:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: 自托管 runner 的持久 target 目录
         if: runner.environment == 'self-hosted'
-        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/rust" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/rust" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -88,7 +110,8 @@ jobs:
         if: runner.environment != 'self-hosted'
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      # fl_blur（模糊核）承诺 no_std：只依赖 core / alloc / libm。在无 std 的目标上单独编一次，防止误引 std。
+      # fl_blur（模糊核）承诺 no_std：只依赖 core / alloc / libm——前提是不开 correctly-rounded feature
+      # （它引入的 pxfm 依赖 std）。在无 std 的目标上按默认 feature 单独编一次，防止误引 std。
       - name: fl_blur 的 no_std 构建
         run: |
           rustup target add thumbv7em-none-eabihf
@@ -119,7 +142,7 @@ jobs:
   # 它直接读入 fl_script 的垫片并为 Boa 自建原生桥，fl_script 改桥或垫片后容易漂移，
   # 所以这里跑格式、lint 和一次两引擎的 jQuery 端到端冒烟（debug，不跑耗时的计时轮）。
   script-engine-bench:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: tools/script-engine-bench
@@ -127,7 +150,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: 自托管 runner 的持久 target 目录
         if: runner.environment == 'self-hosted'
-        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/script-engine-bench" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/script-engine-bench" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -141,13 +166,15 @@ jobs:
       - run: cargo test --locked
 
   windows-painter:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Windows","X64","fl-main"]') || 'windows-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Windows","X64","fl-main"]') || 'windows-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: 自托管 runner 的持久 target 目录
         if: runner.environment == 'self-hosted'
-        run: '"CARGO_TARGET_DIR=$(Split-Path $env:RUNNER_WORKSPACE)\fl-target\windows-painter" >> $env:GITHUB_ENV'
+        run: |
+          "CARGO_TARGET_DIR=$(Split-Path $env:RUNNER_WORKSPACE)\fl-target\$env:GITHUB_EVENT_NAME\windows-painter" >> $env:GITHUB_ENV
+          "CARGO_BUILD_JOBS=$env:FL_LOCAL_JOBS", "RUST_TEST_THREADS=$env:FL_LOCAL_JOBS", "FL_JOBS=$env:FL_LOCAL_JOBS" >> $env:GITHUB_ENV
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -208,13 +235,13 @@ jobs:
           - { name: macos-arm64, os: macos-latest, local: '', target: '', features: '' }
     # W1ght fork 只在 push、且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管 runner（标签 fl-local），其 pull_request 事件一律不用；
     # runner 不在线、job 一直排队时把变量改掉即回到 GitHub 托管 runner。主仓库按文件头的条件（本 job 在主仓库只随 main 的 push 运行）。
-    runs-on: ${{ (matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false'))) && fromJSON(format('["self-hosted","{0}","X64","fl-local"]', matrix.local)) || matrix.os }}
+    runs-on: ${{ (matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'))) && fromJSON(format('["self-hosted","{0}","X64","fl-local"]', matrix.local)) || matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
-      FL_LOCAL: ${{ matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false')) }}
+      FL_LOCAL: ${{ matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]')) }}
       TARGET_ARGS: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
       FEATURE_ARGS: ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
       BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
@@ -231,10 +258,11 @@ jobs:
           TRIPLE: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          dir=$(node -e 'console.log(require("node:path").resolve(process.argv[1], "..", "fl-target", process.argv[2]))' "$RUNNER_WORKSPACE" "$NAME")
+          dir=$(node -e 'console.log(require("node:path").resolve(process.argv[1], "..", "fl-target", process.argv[2], process.argv[3]))' "$RUNNER_WORKSPACE" "$GITHUB_EVENT_NAME" "$NAME")
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
           echo "BIN_DIR=$dir/${TRIPLE:+$TRIPLE/}release" >> "$GITHUB_ENV"
           echo "target 目录：$dir"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -290,7 +318,7 @@ jobs:
       - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
         run: >-
           node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
-          --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance"
+          --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance" ${FL_JOBS:+--jobs "$FL_JOBS"}
       # 先只上传摘要；全量产物暂存进本次运行专用的缓存，只有摘要不一致时 determinism-compare 才取回。
       # 缓存键带上摘要的哈希（不用 run_attempt）：只重跑某一路时，内容不变就是同一个键，内容变了就是新键；
       # determinism-compare 由摘要算出同样的键取回。
@@ -428,7 +456,8 @@ jobs:
   determinism-compare:
     needs: [changes, determinism, determinism-android]
     if: ${{ !cancelled() }}
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    # 持有 actions: write（删缓存），固定用托管 runner，见文件头。
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
@@ -475,14 +504,32 @@ jobs:
           pattern: determinism-hash-*
           path: determinism-hash
           merge-multiple: true
+      # 某一路的摘要缺失时不在这里失败（否则后面的诊断全被跳过）：跳过它、写出缺了哪一路，
+      # 由下一步摘要比较判红；取回全量与清理缓存只处理有键的平台。
       - name: 各平台全量缓存的键（由摘要算出）
         id: keys
         if: steps.gate.outputs.run == 'true'
+        env:
+          RUN_ID: ${{ github.run_id }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          missing=()
+          all=()
           for n in linux-x86_64 linux-i686 linux-aarch64 windows-x86_64 windows-i686 windows-x86_64-skia macos-arm64 android-x86_64; do
-            echo "$n=determinism-full-${{ github.run_id }}-$n-$(node crates/fl_engine/scripts/determinism_dump.mjs digest "determinism-hash/$n.json")" >> "$GITHUB_OUTPUT"
+            f="determinism-hash/$n.json"
+            if [ -f "$f" ] && digest="$(node crates/fl_engine/scripts/determinism_dump.mjs digest "$f")"; then
+              key="determinism-full-$RUN_ID-$n-$digest"
+              echo "$n=$key" >> "$GITHUB_OUTPUT"
+              all+=("$key")
+            else
+              missing+=("$n")
+            fi
           done
+          echo "all=${all[*]}" >> "$GITHUB_OUTPUT"
+          echo "missing=${missing[*]}" >> "$GITHUB_OUTPUT"
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::缺少以下平台的输出摘要（determinism-hash/<平台>.json）：${missing[*]}；摘要比较将判红"
+          fi
       - name: 先比各平台输出摘要
         id: hash
         if: steps.gate.outputs.run == 'true'
@@ -490,56 +537,56 @@ jobs:
           FL_DIFFERING=differing.txt node crates/fl_engine/scripts/determinism_dump.mjs compare-manifests
           determinism-hash/linux-x86_64.json determinism-hash/linux-i686.json determinism-hash/linux-aarch64.json determinism-hash/windows-x86_64.json determinism-hash/windows-i686.json determinism-hash/windows-x86_64-skia.json determinism-hash/macos-arm64.json determinism-hash/android-x86_64.json
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.linux-x86_64 != ''
         with:
           path: determinism-full/linux-x86_64
           key: ${{ steps.keys.outputs.linux-x86_64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.linux-i686 != ''
         with:
           path: determinism-full/linux-i686
           key: ${{ steps.keys.outputs.linux-i686 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.linux-aarch64 != ''
         with:
           path: determinism-full/linux-aarch64
           key: ${{ steps.keys.outputs.linux-aarch64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.windows-x86_64 != ''
         with:
           path: determinism-full/windows-x86_64
           key: ${{ steps.keys.outputs.windows-x86_64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.windows-i686 != ''
         with:
           path: determinism-full/windows-i686
           key: ${{ steps.keys.outputs.windows-i686 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.windows-x86_64-skia != ''
         with:
           path: determinism-full/windows-x86_64-skia
           key: ${{ steps.keys.outputs.windows-x86_64-skia }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.macos-arm64 != ''
         with:
           path: determinism-full/macos-arm64
           key: ${{ steps.keys.outputs.macos-arm64 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: failure() && steps.hash.outcome == 'failure'
+        if: failure() && steps.hash.outcome == 'failure' && steps.keys.outputs.android-x86_64 != ''
         with:
           path: determinism-full/android-x86_64
           key: ${{ steps.keys.outputs.android-x86_64 }}
@@ -547,9 +594,20 @@ jobs:
           fail-on-cache-miss: true
       - name: 摘要不一致：取回全量逐字节比较，列出首处差异
         if: failure() && steps.hash.outcome == 'failure'
+        env:
+          MISSING: ${{ steps.keys.outputs.missing }}
         run: |
           set -uo pipefail
-          node crates/fl_engine/scripts/determinism_dump.mjs compare determinism-full/linux-x86_64 determinism-full/linux-i686 determinism-full/linux-aarch64 determinism-full/windows-x86_64 determinism-full/windows-i686 determinism-full/windows-x86_64-skia determinism-full/macos-arm64 determinism-full/android-x86_64
+          [ -z "$MISSING" ] || echo "::error::以下平台没有摘要、也没有全量可比，不参与逐字节比较：$MISSING"
+          dirs=()
+          for n in linux-x86_64 linux-i686 linux-aarch64 windows-x86_64 windows-i686 windows-x86_64-skia macos-arm64 android-x86_64; do
+            if [ -d "determinism-full/$n" ]; then dirs+=("determinism-full/$n"); fi
+          done
+          if [ "${#dirs[@]}" -ge 2 ]; then
+            node crates/fl_engine/scripts/determinism_dump.mjs compare "${dirs[@]}"
+          else
+            echo "::error::取回的全量不足两份（${dirs[*]:-无}），无法逐字节比较"
+          fi
           mkdir -p determinism-diff
           for d in determinism-full/*; do
             while IFS= read -r f; do
@@ -570,13 +628,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FROM_FORK: ${{ github.event.pull_request.head.repo.fork || false }}
+          KEYS: ${{ steps.keys.outputs.all }}
         run: |
           if [ "$FROM_FORK" = true ]; then
             echo "::notice::来自 fork 的 PR 没有删除缓存的权限，跳过清理"
             exit 0
           fi
-          for n in linux-x86_64 linux-i686 linux-aarch64 windows-x86_64 windows-i686 windows-x86_64-skia macos-arm64 android-x86_64; do
-            key="determinism-full-${{ github.run_id }}-$n-$(node crates/fl_engine/scripts/determinism_dump.mjs digest "determinism-hash/$n.json")"
+          for key in $KEYS; do
             if ! out=$(gh cache delete "$key" -R "$GITHUB_REPOSITORY" 2>&1); then
               case "$out" in
                 *"not found"*|*"Could not find"*|*"No caches"*) ;;
@@ -589,18 +647,22 @@ jobs:
   # 最后由必需检查 reference 汇总判定。各步骤的命令、参数与语料不变；浏览器提取在每台机器上仍是单浏览器、
   # --concurrency 1，不与编译或其它提取争 CPU（#41：并发时序可能影响参考答案）。
   # 前置 job 共用 shared-key 为 reference 的 rust-cache（与拆分前同一个缓存键），只有 engine-build 写回缓存。
-# 自托管时这一组都派到 fl-ref（只有一台、依次运行），共用同一个持久 target 目录（fl-target/reference）代替 rust-cache；
+# 自托管时这一组都派到 fl-ref（只有一台、依次运行），共用同一个持久 target 目录（fl-target/<事件>/reference）代替 rust-cache；
+# 每个 job 检出后先跑 .github/actions/reference-host：自托管时 glibc 版本与 CPU 指令集须与登记的参考机器等价，不符判红；
 # engine-build 不打包上传构建产物，reference 直接在该目录里由 cargo 按源码时间戳增量构建（不改检出文件的时间戳）。
 
   # JS 与真浏览器单测、虚拟时钟确定性（原 reference 中提取语料之前的步骤，Math.tanh 移到 engine-build）。
   reference-tests:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
       - name: 自托管 runner 的持久 target 目录
         if: runner.environment == 'self-hosted'
-        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/reference" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -663,7 +725,7 @@ jobs:
   # 参考端自检：全部语料的两组提取各占一台 runner。两片的截图由 reference 合并成原来的 reference-smoke-wpt。
   reference-extract:
     name: reference-extract (${{ matrix.part }})
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       # 一片失败时另一片照常跑完并上传截图，便于看差异图。
@@ -672,6 +734,7 @@ jobs:
         part: [horizontal-wpt, vertical-dark]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -714,7 +777,7 @@ jobs:
   # 片数取自 strategy.job-total；各片提取参数与不分片时逐项相同，并起来恰为全部组合。
   engine-extract:
     name: engine-extract (${{ matrix.shard }})
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       matrix:
@@ -723,7 +786,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: 自托管 runner 的持久 target 目录
         if: runner.environment == 'self-hosted'
-        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/reference" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -742,14 +807,9 @@ jobs:
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
       # 光栅流水线的指令集档位（docs/conformance.md「参考端光栅流水线的指令集档位」）：Skia 按 CPU 选
-      # 基线 / ML3（HSW）/ ML4（SKX）阶段，引擎按 fl_blur::pipeline::RASTER_PIPELINE_TIER 对齐。记录这台
-      # 提取参考帧的 runner 的型号与相关标志（ci-speed 拆分后参考帧在本 job 提取），参考答案出现可疑的末位差时据此核对。只记录，不判红。
-      - name: 记录参考机器 CPU 指令集
-        run: |
-          grep -m1 'model name' /proc/cpuinfo || true
-          for f in sse4_2 avx f16c fma bmi1 bmi2 avx2 avx512f avx512dq avx512cd avx512bw avx512vl avx512_vbmi2; do
-            if grep -m1 '^flags' /proc/cpuinfo | grep -qw "$f"; then echo "$f: yes"; else echo "$f: no"; fi
-          done
+      # 基线 / ML3（HSW）/ ML4（SKX）阶段，引擎按 fl_blur::pipeline::RASTER_PIPELINE_TIER 对齐。参考帧在本 job 提取：
+      # 记录这台 runner 的型号、指令集标志与 glibc；自托管（fl-ref）时 glibc 与登记值不符、或缺 HSW 档指令集即判红。
+      - uses: ./.github/actions/reference-host
       - name: 提取引擎对照的串行参考帧（核心矩阵分片）
         env:
           SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
@@ -766,13 +826,16 @@ jobs:
   # 引擎 release 构建与 Math.tanh 哨兵。构建命令与 reference 里 conformance.mjs、cargo test 的完全一致，
   # 打包 target 交给 reference 复用；只有本 job 写回 rust-cache，缓存覆盖全部前置 job 的依赖。
   engine-build:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
       - name: 自托管 runner 的持久 target 目录
         if: runner.environment == 'self-hosted'
-        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/reference" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -832,7 +895,7 @@ jobs:
     if: ${{ !cancelled() }}
     outputs:
       l1_report: ${{ steps.l1.outputs.report }}
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - name: 前置 job 全部成功
@@ -846,9 +909,12 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
       - name: 自托管 runner 的持久 target 目录
         if: runner.environment == 'self-hosted'
-        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/reference" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -892,7 +958,7 @@ jobs:
           # 故字形度量后端为 freetype，与本机提取时按 Linux 推断的相同），不与参考端自检产物混用。
           status=0
           node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --glyph-metrics freetype \
-            --jobs "$(nproc)" --reference conformance/out/engine-reference || status=$?
+            --jobs "${FL_JOBS:-$(nproc)}" --reference conformance/out/engine-reference || status=$?
           case "$status" in
             0) ;;
             1) echo '::warning::三层对照尚未全过，不能切换宿主。详见 engine-checks.json' ;;
@@ -933,7 +999,7 @@ jobs:
   l1-issues-dry-run:
     needs: [reference]
     if: github.event_name == 'pull_request'
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -951,11 +1017,12 @@ jobs:
           L1_REPORT: ${{ needs.reference.outputs.l1_report }}
         run: node crates/fl_engine/scripts/conformance_issues.mjs --dry-run
 
-  # 唯一有写权限的 job：只在本仓库 main 的推送上、两个只读 job 都成功后运行；fork 与 PR 不运行。
+  # 唯一有写入工单权限的 job：只在本仓库 main 的推送上、两个只读 job 都成功后运行；fork 与 PR 不运行。
   sync-l1-issues:
     needs: [rust, reference]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'hajisensai/fushi-layout'
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    # 持有 issues: write，固定用托管 runner：不与跑过 PR 代码的本机共用工作区、用户目录与工具链（见文件头）。
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     # 多次主线推送的同步串行执行，不中途取消；排队中的旧结果由脚本写前的主线提交检查拦下。
     concurrency:

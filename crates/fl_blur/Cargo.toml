@@ -1,6 +1,6 @@
 [package]
 name = "fl_blur"
-description = "fushi-layout 的模糊核：按 Chromium 锁定的 Skia 移植 SkBlurEngine（图像模糊）、SkMaskBlurFilter 与 SkBlurMask::BlurRect（蒙版模糊），整数卷积、no_std、无 unsafe。"
+description = "fushi-layout 的模糊核：按 Chromium 锁定的 Skia 移植 SkBlurEngine（图像模糊）、SkMaskBlurFilter 与 SkBlurMask::BlurRect（蒙版模糊），整数卷积、无 unsafe；不开 correctly-rounded feature 时 no_std。"
 version.workspace = true
 edition.workspace = true
 # 移植自 Skia（BSD-3-Clause，版权声明见 LICENSE-SKIA），本仓的修改以 MPL-2.0 发布。

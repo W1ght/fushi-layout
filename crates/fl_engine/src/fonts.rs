@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -115,7 +115,8 @@ fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
     // 不同目录的文档引用同一字体会得到 `a/../../fonts/x.ttf`、`b/c/../../../fonts/x.ttf` 这样
     // 字面不同的路径。对齐 Blink 按解析后的 URL（已消去 `.` / `..` 段）共享字体资源，
     // 否则每个新目录都会再解码并常驻一份数十 MB 的字体，批处理内存随目录数线性增长。
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // canonicalize 失败（个别网络盘、虚拟文件系统）时退回按字面规范化，同一文件的两种写法仍得同一个键。
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| lexical_absolute(path));
     let key: FileKey = (canonical, meta.len(), meta.modified().ok());
     let files = FILES.get_or_init(Mutex::default);
     if let Some(hit) = files
@@ -135,6 +136,29 @@ fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
     // 同一文件的旧版本（长度或修改时间已变）不再可能命中，移除以免常驻。
     files.retain(|(p, _, _), _| *p != key.0);
     Ok(files.entry(key).or_insert(entry).clone())
+}
+
+/// 不访问文件系统的路径规范化：`std::path::absolute` 补成绝对路径，再按字面消去 `.` 与 `..` 段
+/// （`..` 抵掉前一个普通段，到根为止）。只作 `fs::canonicalize` 失败时的回退：不解析符号链接，
+/// 所以「链接/..」与真实路径的 `..` 可能指向不同目录，但同一文件的字面写法（`a/../b`、`./b`）一定得同一结果。
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                // 根之上没有父目录；absolute 失败、仍是相对路径时开头的 `..` 原样保留。
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => out.push(".."),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// 解开 WOFF / WOFF2 容器并确认是合法的 TrueType / OpenType。
@@ -1094,9 +1118,25 @@ mod tests {
     /// 否则批处理每遇到一个新目录就多常驻一份字体（内存随目录数线性增长）。
     #[test]
     fn font_cache_shares_one_file_across_path_spellings() {
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let direct = manifest.join("tests/corpus/assets/ahem.woff2");
-        let detour = manifest.join("tests/corpus/../../src/../tests/corpus/assets/ahem.woff2");
+        let manifest = without_verbatim_prefix(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let direct = join_all(&manifest, &["tests", "corpus", "assets", "ahem.woff2"]);
+        let detour = join_all(
+            &manifest,
+            &[
+                "tests",
+                "corpus",
+                "..",
+                "..",
+                "src",
+                "..",
+                "tests",
+                "corpus",
+                "assets",
+                "ahem.woff2",
+            ],
+        );
+        // 两种写法必须确实不同，否则下面的共享断言是空转。
+        assert_ne!(direct, detour);
         let (a, a_caches) = shared_font_file(&direct).unwrap();
         let (b, b_caches) = shared_font_file(&detour).unwrap();
         if std::env::var_os("FL_FONT_CACHE").is_none_or(|v| v != "0") {
@@ -1104,6 +1144,62 @@ mod tests {
         } else {
             assert_eq!(a, b);
         }
+    }
+
+    /// canonicalize 失败时的回退键：同一文件的不同字面写法规范化后相同，且不访问文件系统。
+    #[test]
+    fn lexical_absolute_folds_dot_segments() {
+        let base = without_verbatim_prefix(&std::env::temp_dir());
+        let plain = join_all(&base, &["fl-no-such-dir", "fonts", "x.ttf"]);
+        let detour = join_all(
+            &base,
+            &[
+                "fl-no-such-dir",
+                ".",
+                "a",
+                "b",
+                "..",
+                "..",
+                "fonts",
+                ".",
+                "x.ttf",
+            ],
+        );
+        assert_ne!(plain, detour);
+        assert_eq!(lexical_absolute(&plain), lexical_absolute(&detour));
+        assert_eq!(lexical_absolute(&detour), plain);
+        // 根之上的 `..` 停在根。
+        let root: PathBuf = base
+            .components()
+            .take_while(|c| !matches!(c, Component::Normal(_)))
+            .collect();
+        assert_eq!(
+            lexical_absolute(&join_all(&root, &["..", "..", "y"])),
+            root.join("y")
+        );
+    }
+
+    /// 逐段拼接，不依赖 `/` 在各平台、各前缀下是否被当作分隔符。
+    fn join_all(base: &Path, parts: &[&str]) -> PathBuf {
+        let mut out = base.to_path_buf();
+        for part in parts {
+            out.push(part);
+        }
+        out
+    }
+
+    /// Windows 上 `CARGO_MANIFEST_DIR` 可能是 `\\?\D:\...` 这样的逐字路径：其中 `..` 不被系统解析，
+    /// 测试先换成等价的普通盘符路径再拼 `..`。其他平台原样返回。
+    fn without_verbatim_prefix(path: &Path) -> PathBuf {
+        let mut components = path.components();
+        if let Some(Component::Prefix(prefix)) = components.next() {
+            if let std::path::Prefix::VerbatimDisk(drive) = prefix.kind() {
+                let mut out = PathBuf::from(format!("{}:\\", char::from(drive)));
+                out.extend(components.filter(|c| !matches!(c, Component::RootDir)));
+                return out;
+            }
+        }
+        path.to_path_buf()
     }
 
     #[test]

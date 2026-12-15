@@ -1,0 +1,53 @@
+name: 核对参考机器
+description: >-
+  记录参考端机器的 CPU 型号、指令集标志与 glibc 版本；在自托管 runner（fl-ref）上另做硬校验：
+  glibc 版本与 docs/conformance.md 登记的参考机器一致、CPU 满足参考端光栅流水线档位要求的指令集，
+  不符即判红。托管 runner（ubuntu-latest）只记录，不判红。
+runs:
+  using: composite
+  steps:
+    - name: 核对参考机器（glibc 与 CPU 指令集）
+      shell: bash
+      env:
+        RUNNER_ENV: ${{ runner.environment }}
+        # 与 docs/conformance.md「跨平台确定性」登记的参考机器一致：Ubuntu 26.04，glibc 2.43
+        # （Blink 颜色路径的 powf / sinf / cosf 与 Math.tanh 依赖它）。改登记值时两处一起改。
+        EXPECTED_GLIBC: '2.43'
+        # SkOpts 的 ML3（AVX2 | BMI1 | BMI2 | F16C | FMA）与 skcms 的 HSW（再加 SSE4.2、AVX）：
+        # fl_blur::pipeline::RASTER_PIPELINE_TIER = Hsw 按融合乘加移植 highp 阶段，参考机器必须至少到这一档。
+        REQUIRED_CPU_FLAGS: 'sse4_2 avx f16c fma bmi1 bmi2 avx2'
+      run: |
+        set -euo pipefail
+        flags="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+        has_flag() { grep -qw -- "$1" <<< "$flags"; }
+        grep -m1 'vendor_id' /proc/cpuinfo || true
+        grep -m1 'model name' /proc/cpuinfo || true
+        for f in sse4_2 avx f16c fma bmi1 bmi2 avx2 avx512f avx512dq avx512cd avx512bw avx512vl avx512_vbmi2; do
+          if has_flag "$f"; then echo "$f: yes"; else echo "$f: no"; fi
+        done
+        libc6="$(dpkg-query -W -f='${Version}' libc6 2>/dev/null || true)"
+        printf 'libc6: %s（%s）\n' "${libc6:-未知}" "$(getconf GNU_LIBC_VERSION 2>/dev/null || echo 'getconf 不可用')"
+        if [[ "$RUNNER_ENV" != self-hosted ]]; then
+          echo "托管 runner：只记录，不判红。"
+          exit 0
+        fi
+        bad=0
+        if [[ "$(uname -m)" != x86_64 ]]; then
+          echo "::error::参考机器须为 x86_64，这台是 $(uname -m)"
+          bad=1
+        fi
+        # Debian 版本号形如 2.43-2ubuntu2.7：去掉修订号后与登记的上游版本逐字比较。
+        upstream="${libc6%%-*}"
+        if [[ "$upstream" != "$EXPECTED_GLIBC" ]]; then
+          echo "::error::参考机器的 glibc 是 ${libc6:-未知}，与 docs/conformance.md 登记的 $EXPECTED_GLIBC 不符：参考答案（颜色路径的 powf / sinf / cosf、Math.tanh）依赖 glibc 版本，换版本前须重新穷举核对并改登记值"
+          bad=1
+        fi
+        missing=()
+        for f in $REQUIRED_CPU_FLAGS; do
+          has_flag "$f" || missing+=("$f")
+        done
+        if (( ${#missing[@]} )); then
+          echo "::error::参考机器 CPU 缺少指令集 ${missing[*]}：参考端 Skia 会退到低于 RASTER_PIPELINE_TIER（HSW：$REQUIRED_CPU_FLAGS）的档位，乘加舍入方式不同（docs/conformance.md「参考端光栅流水线的指令集档位」）"
+          bad=1
+        fi
+        exit "$bad"

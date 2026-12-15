@@ -20,6 +20,13 @@
 //!
 //! 卷积本身全部是整数运算；只有窗口宽度、高斯核权重、矩形轮廓这类参数推导按 Skia 原样
 //! 用 f32 / f64，超越函数走纯 Rust 的 `libm`，不经平台 C 库，全平台逐字节一致。
+//!
+//! ## no_std 的范围
+//!
+//! 本 crate 自身是 `no_std`（只用 `core` / `alloc` / `libm`），但这一承诺只在**不开**
+//! `correctly-rounded` feature 时成立：该 feature 为 [`glibc_mathf`] 的 `atan2f` / `acosf` / `cbrtf`
+//! 引入 `pxfm`，而 `pxfm` 依赖 `std`，开了之后整个依赖图就需要 std 目标。CI 的「fl_blur 的 no_std
+//! 构建」只按默认 feature 在 `thumbv7em-none-eabihf` 上编译，守的也只是默认 feature 的情形。
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;

@@ -10,6 +10,7 @@ runs:
       env:
         CHROME_VERSION: '158.0.8127.88'
         CHROME_SHA256: '59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e'
+        RUNNER_ENV: ${{ runner.environment }}
       run: |
         set -euo pipefail
         install_dir="$(mktemp -d "$RUNNER_TEMP/chrome-for-testing.XXXXXX")"
@@ -23,8 +24,14 @@ runs:
         # Ubuntu 的 AppArmor 配置只覆盖系统 Chrome，使用同包的沙箱辅助程序。
         sandbox=/usr/local/libexec/fushi-layout-chrome-sandbox
         # 自托管 runner（fl-ref）的 runner 用户没有 sudo，沙箱由 root 预装：已是 root 所有的 setuid 且与本包逐字节相同时沿用。
-        if [[ -u "$sandbox" && "$(stat -c %u "$sandbox")" == 0 ]] && cmp -s "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"; then
+        # -u、cmp 都跟随符号链接，stat 也用 -L 看链接指向的文件。
+        if [[ -u "$sandbox" && "$(stat -L -c %u "$sandbox")" == 0 ]] && cmp -s "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"; then
           printf '沿用已安装的沙箱 %s\n' "$sandbox"
+        elif [[ "$RUNNER_ENV" == self-hosted ]]; then
+          # 升级 CHROME_VERSION 后预装的沙箱与新包不一致：runner 用户无法自行替换，给出由 root 执行的重装命令。
+          printf '::error::%s 缺失、不是 root 所有的 setuid，或与 Chrome for Testing %s 的 chrome_sandbox 不一致；自托管 runner 没有 sudo，需 root 重装 chrome-sandbox：\n' "$sandbox" "$CHROME_VERSION"
+          printf '  sudo bash -c '\''set -euo pipefail; d=$(mktemp -d); curl -fsSL -o "$d/c.zip" %s && echo "%s  $d/c.zip" | sha256sum -c --strict && unzip -p "$d/c.zip" chrome-linux64/chrome_sandbox > "$d/chrome_sandbox" && install -D -o root -g root -m 4755 "$d/chrome_sandbox" %s; rm -rf "$d"'\''\n' "$url" "$CHROME_SHA256" "$sandbox"
+          exit 1
         else
           sudo install -D -o root -g root -m 4755 "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"
         fi
