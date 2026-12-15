@@ -137,7 +137,7 @@ CSS Fragmentation 3 §4 的三类断点，引擎都在块流里实现：
 |---|---|
 | `fl_engine::render_html_paged(html, base_dir, &RenderOptions, &PageOptions) -> Result<PagedOutput, String>` | 原生分页渲染。`RenderOptions` 的视口尺寸在这里是 `@page { size: auto }` 时的页盒尺寸 |
 | `fl_engine::pipeline::render_paged(..., &Axes, &PageOptions)` | 同上，带书写模式 / 主题 / 缩放轴 |
-| `fl_engine::paged::PageOptions { page_gap, margin }` | 页间距（缺省 0，页盒首尾相接）；`margin: Some([上, 右, 下, 左])` 覆盖 `@page` 的页边距 |
+| `fl_engine::paged::PageOptions { page_gap, margin }` | 页间距（缺省 0，页盒首尾相接）；`margin: Some([上, 右, 下, 左])` 覆盖 `@page` 的页边距。`#[non_exhaustive]`：crate 外用 `PageOptions::new().with_page_gap(..).with_margin(..)`（或 `Default`）构造 |
 | `fl_engine::paged::PagedOutput { output, pages }` | `output` 与 `render_html` 的输出格式相同（显示列表 + `fl-tree/2`），`pages` 是各页信息 |
 | `fl_engine::paged::Page { index, side, name, page_box, page_area }` | 页序号、左右页、页名（命名页）、页盒与页面区域矩形 |
 

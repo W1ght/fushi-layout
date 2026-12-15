@@ -76,10 +76,9 @@ fn caller_margins_and_gap_override_the_page_rule() {
         "@page { margin: 30px }",
         // break-inside: avoid 让第二个盒整体移到下一页，便于读出页间距。
         &"<div style='height:60px;break-inside:avoid'></div>".repeat(2),
-        &PageOptions {
-            page_gap: 8.,
-            margin: Some([0., 0., 0., 0.]),
-        },
+        &PageOptions::new()
+            .with_page_gap(8.)
+            .with_margin(Some([0., 0., 0., 0.])),
     );
     assert_eq!(out.pages.len(), 2);
     let body = &out.output.layout_dump.root.children[1];

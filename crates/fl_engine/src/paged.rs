@@ -17,13 +17,38 @@ use crate::style::{ComputedStyle, Direction, Display};
 use std::collections::BTreeMap;
 
 /// 原生分页的调用选项。
+///
+/// 以后可能加字段，所以标了 `#[non_exhaustive]`：crate 外用 [`PageOptions::new`]（或 `Default`）
+/// 再链式调用 `with_*` 构造，不能写结构体字面量。
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct PageOptions {
     /// 相邻两页页盒之间的间距（CSS px）。缺省 0：页盒首尾相接。
     pub page_gap: f64,
     /// 覆盖 `@page` 的页边距 `[上, 右, 下, 左]`（CSS px）。`None` 时取 `@page` 的 `margin`，
     /// 文档没有声明时为 0（阅读器通常由宿主样式提供版心边距）。
     pub margin: Option<[f64; 4]>,
+}
+
+impl PageOptions {
+    /// 缺省选项：页间距 0，页边距取 `@page`。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 设定相邻两页页盒之间的间距（CSS px）。
+    #[must_use]
+    pub fn with_page_gap(mut self, page_gap: f64) -> Self {
+        self.page_gap = page_gap;
+        self
+    }
+
+    /// 设定覆盖 `@page` 的页边距 `[上, 右, 下, 左]`（CSS px）；`None` 取 `@page` 的 `margin`。
+    #[must_use]
+    pub fn with_margin(mut self, margin: Option<[f64; 4]>) -> Self {
+        self.margin = margin;
+        self
+    }
 }
 
 /// 页在跨页展开里的一侧（css-page-3 §3.3）。
@@ -33,8 +58,9 @@ pub enum PageSide {
     Right,
 }
 
-/// 分页结果里的一页。
+/// 分页结果里的一页。以后可能加字段（`#[non_exhaustive]`），crate 外只读。
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Page {
     /// 页序号，从 0 起。
     pub index: usize,
@@ -50,6 +76,8 @@ pub struct Page {
 }
 
 /// 原生分页的输出：与 [`crate::render_html`] 相同的显示列表与布局树，外加各页信息。
+/// 以后可能加字段（`#[non_exhaustive]`），crate 外只读。
+#[non_exhaustive]
 pub struct PagedOutput {
     pub output: LayoutOutput,
     pub pages: Vec<Page>,
