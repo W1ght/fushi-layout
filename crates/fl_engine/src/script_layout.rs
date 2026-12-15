@@ -564,6 +564,8 @@ fn resolved_style(
     put("display", display.clone());
     // visibility 的计算值由引擎唯一的一份实现（visibility.rs，含表格的 collapse）求出。
     put("visibility", s.visibility.keyword().to_owned());
+    put("user-select", s.user_select.keyword().to_owned());
+    put("-webkit-user-select", s.user_select.keyword().to_owned());
     put(
         "pointer-events",
         if s.pointer_events { "auto" } else { "none" }.to_owned(),

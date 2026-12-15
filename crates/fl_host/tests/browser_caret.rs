@@ -174,3 +174,71 @@ fn compare_hits(name: &str, html: &str, width: usize, height: usize) {
         assert_eq!(hit.path, path, "({x},{y})");
     }
 }
+
+#[test]
+#[ignore = "需提供 FL_CHROME"]
+fn browser_selected_text_skips_non_selectable_descendants() {
+    use fl_host::endpoint::{Endpoint, PROTOCOL};
+    use serde_json::json;
+    let chrome = std::env::var_os("FL_CHROME").expect("请设置 FL_CHROME");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let dir = root
+        .join("conformance/out/selection")
+        .join(std::process::id().to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let page = dir.join("selection.html");
+    let html = include_str!("selection_policy.html").replace(
+        "../../../crates/fl_engine/tests/corpus/assets/ahem.woff",
+        "ahem.woff",
+    );
+    let assets = root.join("crates/fl_engine/tests/corpus/assets");
+    fs::copy(assets.join("ahem.woff"), dir.join("ahem.woff")).unwrap();
+    let script = r#"<script>
+    const row=document.getElementById('row');
+    const range=document.createRange();range.selectNodeContents(row);
+    const selected=window.getSelection();selected.addRange(range);
+    document.body.textContent=JSON.stringify([row.textContent,selected.toString()]);
+    </script>"#;
+    fs::write(&page, html.replace("</body>", &format!("{script}</body>"))).unwrap();
+    let out = Command::new(chrome)
+        .args(["--headless", "--dump-dom", "--window-size=340,200"])
+        .arg(page)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let (full, expected): (String, String) = serde_json::from_str(
+        text.split_once("<body>")
+            .unwrap()
+            .1
+            .split_once("</body>")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    let mut host = Endpoint::new(&assets).unwrap();
+    let mut call = |msg| {
+        host.dispatch(PROTOCOL, &serde_json::to_vec(&msg).unwrap())
+            .unwrap()
+            .metadata
+    };
+    let frame = call(
+        json!({"op":"load","html":html,"view":{"width":340,"height":200,"dpr":1,"font_size":16,"writing_mode":"horizontal-tb","theme":"light"}}),
+    );
+    let hit = call(
+        json!({"op":"hit","version":{"document":frame["document"],"revision":0},"x":8,"y":10}),
+    );
+    let selected: String = hit["overlay"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|cmd| cmd["rect"]["x"].as_f64())
+        .map(|x| full.chars().nth((x / 16.).round() as usize).unwrap())
+        .collect();
+    assert_eq!(expected, "AbGhIjKlMnQr");
+    assert_eq!(selected, expected);
+}

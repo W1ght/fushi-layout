@@ -267,3 +267,42 @@ fn pointer_events_skip_overlays_but_allow_explicit_descendants() {
         json!({"kind":"entry","target":"under"})
     );
 }
+
+#[test]
+fn user_selection_respects_disabled_and_atomic_groups_without_losing_search() {
+    let html = include_str!("selection_policy.html").replace(
+        "../../../crates/fl_engine/tests/corpus/assets/ahem.woff",
+        "a.woff",
+    );
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let page = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":view(340)}),
+    )
+    .unwrap();
+    let mut hit = |index: u32| {
+        call(
+            &mut host,
+            json!({"op":"hit","version":version(&page),"x":index*16+8,"y":10}),
+        )
+        .unwrap()
+        .metadata
+    };
+    for i in [2, 4, 14] {
+        let blocked = hit(i);
+        assert_eq!(blocked["matches"], 0, "{i}");
+        assert_eq!(blocked["overlay"], json!([]));
+    }
+    for i in [0, 6, 8, 16] {
+        let allowed = hit(i);
+        assert_eq!(allowed["matches"], 1);
+        assert_eq!(allowed["overlay"].as_array().unwrap().len(), 14);
+    }
+    for i in [10, 12] {
+        let all = hit(i);
+        assert_eq!(all["matches"], 1);
+        assert_eq!(all["overlay"].as_array().unwrap().len(), 6);
+    }
+    assert!(has_text(&mut host, &page, "CdEf"));
+    assert!(page.metadata["semantics"].to_string().contains("CdEf"));
+}

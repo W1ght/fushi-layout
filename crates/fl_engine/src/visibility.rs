@@ -9,6 +9,35 @@
 
 use super::ComputedStyle;
 
+/// 选择策略与可见性、指针命中分开。沿用 Chromium 的继承行为。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UserSelect {
+    #[default]
+    Auto,
+    Text,
+    None,
+    All,
+}
+impl UserSelect {
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "none" => Some(Self::None),
+            "text" => Some(Self::Text),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+    pub(crate) fn keyword(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::Text => "text",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Visibility {
     #[default]
@@ -50,6 +79,19 @@ pub(super) fn apply(
     key: &str,
     val: &str,
 ) -> bool {
+    if matches!(key, "user-select" | "-webkit-user-select") {
+        let lower = val.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "inherit" | "unset" => style.user_select = parent.user_select,
+            "initial" => style.user_select = UserSelect::Auto,
+            value => {
+                if let Some(parsed) = UserSelect::parse(value) {
+                    style.user_select = parsed
+                }
+            }
+        }
+        return true;
+    }
     if key == "pointer-events" {
         match val.trim().to_ascii_lowercase().as_str() {
             "inherit" | "unset" => style.pointer_events = parent.pointer_events,
@@ -82,12 +124,18 @@ mod tests {
     fn explicit_values_can_restore_interaction_after_inheritance() {
         let mut parent = ComputedStyle::root_default(16., super::super::LineHeight::Normal);
         parent.pointer_events = false;
+        parent.user_select = UserSelect::None;
         let mut style = parent.clone();
         apply(&mut style, &parent, "pointer-events", "inherit");
+        apply(&mut style, &parent, "user-select", "unset");
         assert!(!style.pointer_events);
+        assert_eq!(style.user_select, UserSelect::None);
         apply(&mut style, &parent, "pointer-events", "initial");
+        apply(&mut style, &parent, "-webkit-user-select", "text");
+        apply(&mut style, &parent, "user-select", "invalid");
         apply(&mut style, &parent, "pointer-events", "invalid");
         assert!(style.pointer_events);
+        assert_eq!(style.user_select, UserSelect::Text);
     }
 
     #[test]

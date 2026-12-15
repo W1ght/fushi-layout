@@ -243,25 +243,20 @@ impl Endpoint {
                 let hit = self.session.hit(version, x, y)?;
                 let s = self.session.snapshot(version)?;
                 let position = hit.as_ref().and_then(|h| h.position);
-                let (track, range) = if let Some(range) = position
-                    .and_then(|p| s.text.body.offset(p))
-                    .and_then(|i| s.text.body.sentence(i))
+                let (track, ranges) = if let Some(i) = position.and_then(|p| s.text.body.offset(p))
                 {
-                    (Track::Body, Some(range))
+                    (Track::Body, s.text.body.user_ranges(i))
                 } else {
-                    (
-                        Track::Ruby,
-                        position
-                            .and_then(|p| s.text.ruby.offset(p))
-                            .and_then(|i| s.text.ruby.sentence(i)),
-                    )
+                    let ranges = position
+                        .and_then(|p| s.text.ruby.offset(p))
+                        .map(|i| s.text.ruby.user_ranges(i))
+                        .unwrap_or_default();
+                    (Track::Ruby, ranges)
                 };
-                let mut result = self.highlight(
-                    version,
-                    track,
-                    range.into_iter().collect(),
-                    [241, 177, 37, 92],
-                )?;
+                let selected = !ranges.is_empty();
+                let mut result = self.highlight(version, track, ranges, [241, 177, 37, 92])?;
+                // 排除不可选片段后可能留下几段矩形，仍是一次点选。
+                result.metadata["matches"] = json!(usize::from(selected));
                 if let Some(h) = hit {
                     result.metadata["path"] = json!(h.path);
                     if matches!(self.scripts, Scripts::Running(..)) {

@@ -1,7 +1,7 @@
 //! 在布局转储与源 DOM 间建立文本映射。宿主偏移与 DOM Range 一样按 UTF-16 计数。
 use crate::{Error, Session, Version};
 use fl_engine::dom::{DomTree, NodeId, NodeKind};
-use fl_engine::style::{ComputedStyle, Direction, TextCombineUpright, Visibility};
+use fl_engine::style::{ComputedStyle, Direction, TextCombineUpright, UserSelect, Visibility};
 use fl_tree::{BoxNode, Rect};
 use std::collections::BTreeMap;
 use std::{collections::HashMap, ops::Range};
@@ -20,6 +20,15 @@ pub struct Span {
     pub source: Position,
     pub rects: Vec<Rect>,
     axis: Axis,
+    selection: Selection,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Selection {
+    None,
+    #[default]
+    Text,
+    All(NodeId),
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -39,7 +48,14 @@ pub struct Text {
 }
 
 impl Text {
-    fn push(&mut self, value: &str, source: Position, rects: &[Rect], axis: Axis) {
+    fn push(
+        &mut self,
+        value: &str,
+        source: Position,
+        rects: &[Rect],
+        axis: Axis,
+        selection: Selection,
+    ) {
         let start = self.len;
         self.len += value.encode_utf16().count();
         self.value.push_str(value);
@@ -48,6 +64,7 @@ impl Text {
             source,
             rects: rects.to_vec(),
             axis,
+            selection,
         });
     }
 
@@ -82,6 +99,52 @@ impl Text {
     /// 按 Unicode 句界取句子，坐标同 DOM Range。
     pub fn sentence(&self, offset: usize) -> Option<Range<usize>> {
         self.context(offset, &self.sentences)
+    }
+
+    /// 用户点选受选择策略约束。保留全文偏移，搜索、朗读和脚本范围不裁剪。
+    pub(crate) fn user_ranges(&self, offset: usize) -> Vec<Range<usize>> {
+        let i = self.spans.partition_point(|s| s.range.end <= offset);
+        let Some(span) = self.spans.get(i) else {
+            return Vec::new();
+        };
+        let bounds = match span.selection {
+            Selection::None => return Vec::new(),
+            Selection::All(_) => {
+                let mut first = i;
+                let mut last = i;
+                while first > 0 && self.spans[first - 1].selection == span.selection {
+                    first -= 1;
+                }
+                while last + 1 < self.spans.len()
+                    && self.spans[last + 1].selection == span.selection
+                {
+                    last += 1;
+                }
+                self.spans[first].range.start..self.spans[last].range.end
+            }
+            Selection::Text => {
+                let Some(sentence) = self.sentence(offset) else {
+                    return Vec::new();
+                };
+                sentence
+            }
+        };
+        let start = self.spans.partition_point(|s| s.range.end <= bounds.start);
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for s in self.spans[start..]
+            .iter()
+            .take_while(|s| s.range.start < bounds.end)
+        {
+            if s.selection == Selection::None {
+                continue;
+            }
+            if let Some(last) = ranges.last_mut().filter(|r| r.end == s.range.start) {
+                last.end = s.range.end;
+            } else {
+                ranges.push(s.range.clone());
+            }
+        }
+        ranges
     }
 
     /// 从字素起点查 DOM 位置，拒绝落入代理对或组合字素中间的偏移。
@@ -174,7 +237,14 @@ impl Model {
     ) -> Self {
         let mut model = Self::default();
         if let Some(id) = dom.document_element() {
-            model.walk(dom, id, root, crate::semantics::Context::default(), styles);
+            model.walk(
+                dom,
+                id,
+                root,
+                crate::semantics::Context::default(),
+                styles,
+                Selection::Text,
+            );
         }
         model.semantics.retain(|e| !e.label.trim().is_empty());
         model.body.finish_paragraph();
@@ -189,8 +259,20 @@ impl Model {
         node: &'a BoxNode,
         parent: crate::semantics::Context<'a>,
         styles: &BTreeMap<NodeId, ComputedStyle>,
+        inherited: Selection,
     ) {
         let style = styles.get(&id);
+        let selection = match style.map(|s| s.user_select) {
+            Some(UserSelect::None) => Selection::None,
+            Some(UserSelect::All) => {
+                if matches!(inherited, Selection::All(_)) {
+                    inherited
+                } else {
+                    Selection::All(id)
+                }
+            }
+            _ => Selection::Text,
+        };
         let visible = style.is_none_or(|s| s.visibility == Visibility::Visible);
         let axis = style
             .map(|s| Axis {
@@ -237,6 +319,7 @@ impl Model {
                 },
                 node.fragment_rects(),
                 axis,
+                selection,
             );
             text.finish_paragraph();
         }
@@ -248,7 +331,7 @@ impl Model {
                     if dom.attr(child, "data-fl-matrix-layer-order").is_none() =>
                 {
                     if let Some(next) = elements.next() {
-                        self.walk(dom, child, next, ctx, styles)
+                        self.walk(dom, child, next, ctx, styles, selection)
                     }
                 }
                 NodeKind::Text(_) if visible => {
@@ -272,6 +355,7 @@ impl Model {
                                 },
                                 &cluster.rects,
                                 axis,
+                                selection,
                             );
                         }
                     }

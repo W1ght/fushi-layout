@@ -64,3 +64,24 @@ node tools/css_usage.mjs --mdx
 - usage 统计原始声明和选择器组成，字体简写在展开前只计一次。取值只输出固定关键字、单位、函数和类型。属性名受 [清单](../crates/fl_engine/examples/css_properties.txt) 限制，类名、ID、选择器原文、私有属性名、资源地址和正文均不输出。
 - gaps 使用引擎对实际匹配声明的诊断，每份文档内按不同属性和值组合去重。at 规则按解析次数计。选择器失败按解析失败的规则列表计。每行的 documents 是涉及文档数，occurrences 为组内累计出现次数，先按文档数再按次数排序。
 - 空集、解码或探针失败、输入过大返回 2。成功生成诊断返回 0，即使仍有缺口。命令不执行上线判定。
+
+## 首批修复后复测
+
+上表保留修复前的排序。本次优先验证有明确用户交互结果的两组声明。输入文件和采样顺序相同，三组的 usage 汇总在改动前后逐项相等。
+
+| 诊断涉及的文档数 | 复习卡面 | 本机弹窗 | 原创 MDX |
+|---|---:|---:|---:|
+| user-select | 6,983 → 0 | 12 → 0 | 0 → 0 |
+| -webkit-user-select | 5,498 → 0 | 14 → 0 | 0 → 0 |
+| pointer-events | 0 → 0 | 12 → 0 | 0 → 0 |
+
+静态声明与匹配诊断有明显区别。9,976 个卡面里共有 37,856 条 user-select:none，实际匹配后 6,983 面报告缺口。6,974 个卡面含 pointer-events，当前视口下只有规则出现记录，没有对应的未识别诊断。14 份弹窗快照共有 84 条 pointer-events:none 和 14 条 auto。缺口数下降不代表这些页面已全部通过交互验收。
+
+在 [遮罩用例](../crates/fl_host/tests/pointer_layers.html) 中，修复前 Chrome 在 (3,3) 命中下层链接，引擎命中隐藏层。修复后 240 个位置的元素路径全部一致，显式恢复命中的子元素可点击。另在 [选择用例](../crates/fl_host/tests/selection_policy.html) 中对比 Chrome 的可选文本和宿主高亮的字素范围，验证禁止选择、嵌套恢复、整组选择以及搜索保留。两份原创用例的 Q1 几何和 Q2 均为 2/2，布局转储字节未变。未声称 Q1 新增通过或实际设备回归完成。
+
+```sh
+cargo test --locked -p fl_host --test events
+cargo test --locked -p fl_host --test browser_caret -- --ignored
+```
+
+第二条需设置 FL_CHROME 并准备锁定字体。两份用例可用 conformance/reference/extract.mjs 指定 --case-root crates/fl_host/tests 提取参考，再用 fl-engine 指定相同 case_id 与平台度量，最后运行 fl-conformance diff 的 --quality 模式。

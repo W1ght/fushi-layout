@@ -10,6 +10,38 @@ import 'package:fushi_layout/session.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('遮罩不抢点击，禁止点选的正文仍可查找', () async {
+    final base = Directory.current.parent.parent.parent.path;
+    final exe = Platform.environment['FL_TEST_EXE'] ??
+        '$base/target/release/examples/fl_view_host${Platform.isWindows ? '.exe' : ''}';
+    final fonts =
+        Platform.environment['FL_TEST_FONTS'] ?? '$base/conformance/fonts';
+    final host = FlSession(await PreviewTransport.start(
+        executable: exe,
+        interactive: true,
+        read: (kind, key, limit) async {
+          if (kind != 'font' || key != 'face.ttf') return null;
+          return File('$fonts/files/NotoSerif.ttf').readAsBytes();
+        }));
+    addTearDown(host.close);
+    const html = '''<!doctype html><style>
+      @font-face{font-family:Face;src:url(face.ttf)}
+      body{margin:0;font:18px/30px Face;user-select:none}
+      p{margin:0}#yes{-webkit-user-select:text}
+      #cover{position:absolute;top:0;left:0;width:200px;height:140px;pointer-events:none;background:#bbb2}
+      </style><body><p>Locked</p><p id="yes">Allowed</p><a href="entry://word">Entry</a><div id="cover"></div>''';
+    final page = await host.loadInteractive(
+        html, const FlSettings(size: ui.Size(240, 160)));
+    addTearDown(page.image.dispose);
+    ui.Offset center(String label) =>
+        page.semantics.firstWhere((s) => s.label == label).bounds.center;
+    expect((await host.hit(page.version, center('Locked'))).matches, 0);
+    expect((await host.search(page.version, 'Locked')).matches, 1);
+    expect((await host.hit(page.version, center('Allowed'))).matches, 1);
+    final clicked = await host.activate(page.version, center('Entry'));
+    addTearDown(clicked.page.image.dispose);
+    expect(clicked.action, (kind: FlActionKind.entry, target: 'word'));
+  });
   test('交互页面按最后一次提交更新输入和视口，拒绝旧事件', () async {
     final base = Directory.current.parent.parent.parent.path;
     final exe = Platform.environment['FL_TEST_EXE'] ??

@@ -66,7 +66,7 @@ mod quirks_sheet;
 pub(crate) mod quotes;
 #[path = "visibility.rs"]
 mod visibility;
-pub use visibility::Visibility;
+pub use visibility::{UserSelect, Visibility};
 #[path = "selector_match.rs"]
 mod selector_match;
 #[path = "shadow.rs"]
@@ -609,6 +609,7 @@ pub struct ComputedStyle {
     pub table: TableStyle,
     /// `visibility`（继承），见 visibility.rs。
     pub visibility: Visibility,
+    pub user_select: UserSelect,
     /// HTML 盒的 pointer-events，继承后仍允许后代显式恢复 auto。
     pub(crate) pointer_events: bool,
     pub box_sizing: BoxSizing,
@@ -801,6 +802,7 @@ impl ComputedStyle {
             inset: [const { None }; 4],
             table: TableStyle::default(),
             visibility: Visibility::Visible,
+            user_select: UserSelect::Auto,
             pointer_events: true,
             box_sizing: BoxSizing::ContentBox,
             list_style_type: ListStyleType::Disc,
@@ -970,6 +972,7 @@ impl ComputedStyle {
             inset: [const { None }; 4],
             table: parent.table.inherited(),
             visibility: parent.visibility,
+            user_select: parent.user_select,
             pointer_events: parent.pointer_events,
             box_sizing: BoxSizing::ContentBox,
             list_style_type: parent.list_style_type.clone(),
