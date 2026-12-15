@@ -5,8 +5,8 @@
       "total": 6
     },
     "arabic/joining": {
-      "pass": 9,
-      "total": 9
+      "pass": 12,
+      "total": 12
     },
     "arabic/line-break": {
       "pass": 9,
@@ -605,7 +605,7 @@
       "total": 6
     },
     "mongolian/joining": {
-      "pass": 6,
+      "pass": 9,
       "total": 15
     },
     "mongolian/max-inline-size": {
