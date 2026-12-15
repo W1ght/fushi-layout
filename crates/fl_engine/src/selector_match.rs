@@ -8,7 +8,7 @@
 //! - 交互状态伪类（`:hover` 等）在静态排版里恒假，`:focus` 匹配首个生效的 `autofocus` 元素。
 
 use fl_selectors::tree::{self, Tree};
-use fl_selectors::{Combinator, Complex, Compound, Dialect, ParseOptions, PseudoClass};
+use fl_selectors::{Combinator, Complex, Compound, ParseOptions, PseudoClass};
 
 use super::button;
 use crate::dom::{DomTree, NodeId, NodeKind};
@@ -58,14 +58,7 @@ pub(super) fn parse_rule_selectors(
     text: &str,
     nest_parent: Option<&[Complex]>,
 ) -> Option<Vec<Complex>> {
-    fl_selectors::parse_selector_list(
-        text,
-        &ParseOptions {
-            dialect: Dialect::Css,
-            nest_parent,
-        },
-    )
-    .ok()
+    fl_selectors::parse_selector_list(text, &ParseOptions { nest_parent }).ok()
 }
 
 /// `@supports selector(...)`：选择器在本引擎里是否合法。
@@ -183,7 +176,6 @@ fn matches_pseudo(dom: &DomTree, id: NodeId, p: &PseudoClass, env: &MatchEnv) ->
                 return v;
             }
             // 其余（表单状态、`:dir()`、`:defined`、`:open` 等）与环境无关。
-            // Sizzle 扩展不会出现在 Css 方言的结果里，兜底为不匹配。
             tree::element_state(dom, id, p).unwrap_or(false)
         }
     }

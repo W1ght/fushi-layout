@@ -8,36 +8,18 @@
 //!   特异性为零的 `:scope`。
 
 use crate::ast::{
-    AttrCase, AttrOp, AttrSelector, Combinator, Complex, Compound, Dir, NthKind, Positional,
-    PseudoClass, PseudoElement,
+    AttrCase, AttrOp, AttrSelector, Combinator, Complex, Compound, Dir, NthKind, PseudoClass,
+    PseudoElement,
 };
 use crate::ident::{is_ws, Cursor};
 use crate::nth::Nth;
 
-/// 选择器方言。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dialect {
-    /// 标准 CSS（样式表、`querySelectorAll`、`matches`）：与 Chrome 一致，jQuery 扩展伪类非法。
-    Css,
-    /// jQuery Sizzle：在 CSS 之上接受 `:visible`、`:eq()`、`:contains()`、`[a!=v]` 等扩展。
-    Sizzle,
-}
-
-/// 解析参数。
-#[derive(Debug, Clone, Copy)]
+/// 解析参数。只有标准 CSS 一种语法（样式表、`querySelectorAll`、`matches` 共用，与 Chrome
+/// 一致）：jQuery 扩展伪类（`:visible`、`:eq()` 等）与 `[a!=v]` 一律非法。
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ParseOptions<'a> {
-    pub dialect: Dialect,
     /// CSS 嵌套的父规则选择器列表（见模块文档）。
     pub nest_parent: Option<&'a [Complex]>,
-}
-
-impl Default for ParseOptions<'_> {
-    fn default() -> Self {
-        ParseOptions {
-            dialect: Dialect::Css,
-            nest_parent: None,
-        }
-    }
 }
 
 /// 解析失败（DOM 查询据此抛 `SyntaxError`）。
@@ -386,7 +368,6 @@ impl Parser<'_> {
                     '^' => AttrOp::Prefix,
                     '$' => AttrOp::Suffix,
                     '*' => AttrOp::Substring,
-                    '!' if self.opts.dialect == Dialect::Sizzle => AttrOp::NotEquals,
                     _ => return err("不支持的属性选择器操作符"),
                 };
                 cur.bump();
@@ -404,18 +385,6 @@ impl Parser<'_> {
             _ => {
                 if let Some(v) = cur.try_ident() {
                     v
-                } else if self.opts.dialect == Dialect::Sizzle {
-                    // Sizzle 的 identifier 正则允许以数字开头（`[data-x=1]`）。
-                    let start = cur.pos;
-                    while cur.peek().is_some_and(|c| {
-                        c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii()
-                    }) {
-                        cur.bump();
-                    }
-                    if cur.pos == start {
-                        return err("属性值缺失");
-                    }
-                    cur.slice(start, cur.pos)
                 } else {
                     return err("属性值必须是标识符或字符串");
                 }
@@ -545,29 +514,6 @@ impl Parser<'_> {
             | "active-view-transition"
             | "has-slotted"
             | "-webkit-drag" => P::Never,
-            _ if self.opts.dialect == Dialect::Sizzle => match name {
-                "visible" => P::Visible,
-                "hidden" => P::Hidden,
-                "header" => P::Header,
-                "input" => P::Input,
-                "button" => P::Button,
-                "text" => P::InputType("text"),
-                "checkbox" => P::InputType("checkbox"),
-                "radio" => P::InputType("radio"),
-                "file" => P::InputType("file"),
-                "password" => P::InputType("password"),
-                "image" => P::InputType("image"),
-                "submit" => P::ButtonType("submit"),
-                "reset" => P::ButtonType("reset"),
-                "parent" => P::Parent,
-                "selected" => P::Selected,
-                "animated" => P::Animated,
-                "first" => P::Position(Positional::First),
-                "last" => P::Position(Positional::Last),
-                "even" => P::Position(Positional::Even),
-                "odd" => P::Position(Positional::Odd),
-                _ => return err(format!("不支持的伪类：:{name}")),
-            },
             _ => return err(format!("不支持的伪类：:{name}")),
         })
     }
@@ -672,13 +618,6 @@ impl Parser<'_> {
                 P::Never
             }
             "state" | "active-view-transition-type" => P::Never,
-            _ if self.opts.dialect == Dialect::Sizzle => match name {
-                "contains" => P::Contains(sizzle_text_arg(arg)),
-                "eq" | "nth" => P::Position(Positional::Eq(sizzle_int(arg)?)),
-                "lt" => P::Position(Positional::Lt(sizzle_int(arg)?)),
-                "gt" => P::Position(Positional::Gt(sizzle_int(arg)?)),
-                _ => return err(format!("不支持的伪类：:{name}()")),
-            },
             _ => return err(format!("不支持的伪类：:{name}()")),
         })
     }
@@ -843,58 +782,12 @@ fn split_nth_of(arg: &str) -> (&str, Option<&str>) {
     (arg, None)
 }
 
-/// Sizzle `:contains()` 的参数：可带引号；反斜杠转义按 Sizzle `funescape` 处理。
-fn sizzle_text_arg(arg: &str) -> String {
-    let t = arg.trim_matches(is_ws);
-    let mut cur = Cursor::new(t);
-    if matches!(cur.peek(), Some('"') | Some('\'')) {
-        if let Some(s) = cur.consume_string() {
-            cur.skip_ws();
-            if cur.at_end() {
-                return s;
-            }
-        }
-    }
-    // 不带引号：去掉反斜杠转义。
-    let mut out = String::new();
-    let mut chars = t.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(n) = chars.next() {
-                out.push(n);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Sizzle 位置伪类的整数参数（允许符号）。
-fn sizzle_int(arg: &str) -> PResult<i64> {
-    let t = arg.trim_matches(is_ws);
-    t.strip_prefix('+')
-        .unwrap_or(t)
-        .parse::<i64>()
-        .map_err(|_| ParseError(format!("无效的位置参数：{arg}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn css(s: &str) -> PResult<Vec<Complex>> {
         parse_selector_list(s, &ParseOptions::default())
-    }
-
-    fn sizzle(s: &str) -> PResult<Vec<Complex>> {
-        parse_selector_list(
-            s,
-            &ParseOptions {
-                dialect: Dialect::Sizzle,
-                nest_parent: None,
-            },
-        )
     }
 
     #[test]
@@ -923,8 +816,8 @@ mod tests {
         assert!(css("::-webkit-scrollbar").is_ok());
         assert!(css("::bogus").is_err());
         assert!(css(":visible").is_err());
-        assert!(sizzle("div:visible:eq(-1)").is_ok());
-        assert!(sizzle("[data-x!=1]").is_ok());
+        assert!(css("li:eq(0)").is_err());
+        assert!(css("[data-x!=1]").is_err());
         assert!(css("ns|p").is_err());
         assert!(css("*|p").is_ok());
         assert!(css("p,").is_err());
@@ -936,7 +829,6 @@ mod tests {
     fn nesting_desugars_to_is() {
         let parent = css(".card").unwrap();
         let opts = ParseOptions {
-            dialect: Dialect::Css,
             nest_parent: Some(&parent),
         };
         let a = parse_selector_list("> p", &opts).unwrap();

@@ -1572,8 +1572,8 @@ impl ScriptDom {
         self.is_rendered_with(id, &rules, &mut cx)
     }
 
-    /// 同 [`ScriptDom::is_rendered`]，用调用方预先编译的样式表与匹配上下文（Sizzle `:visible`
-    /// 对整个候选集反复判定时共用一份）。`cx` 应是样式表语义（无作用域）的上下文。
+    /// 同 [`ScriptDom::is_rendered`]，用调用方预先编译的样式表与匹配上下文（需要对多个节点反复
+    /// 判定时可共用一份）。`cx` 应是样式表语义（无作用域）的上下文。
     pub(crate) fn is_rendered_with(
         &self,
         id: NodeId,

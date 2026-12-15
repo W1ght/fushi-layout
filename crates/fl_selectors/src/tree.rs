@@ -282,13 +282,6 @@ pub fn is_empty<T: Tree>(t: &T, id: T::Id) -> bool {
     })
 }
 
-/// Sizzle `:empty`：任何元素或文本子节点（含空文本）都算内容。
-pub fn sizzle_is_empty<T: Tree>(t: &T, id: T::Id) -> bool {
-    t.children(id)
-        .iter()
-        .all(|&c| !t.is_element(c) && t.text(c).is_none())
-}
-
 // ---------------------------------------------------------------- 链接
 
 /// `:any-link`：带 `href` 的 `<a>` / `<area>`（Blink 也把带 `href` 的 `<link>` 记为链接）。
@@ -790,38 +783,10 @@ pub fn is_open<T: Tree>(t: &T, id: T::Id) -> bool {
     matches!(t.local_name(id), Some("details" | "dialog")) && t.attr(id, "open").is_some()
 }
 
-// ---------------------------------------------------------------- Sizzle
-
-/// Sizzle 的表单类伪类（`:input` / `:button` / `:text` / ...）与 `:header`。
-pub fn sizzle_form_pseudo<T: Tree>(t: &T, id: T::Id, p: &PseudoClass) -> Option<bool> {
-    let tag = t.local_name(id)?.to_ascii_lowercase();
-    Some(match p {
-        PseudoClass::Header => matches!(tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"),
-        PseudoClass::Input => matches!(tag.as_str(), "input" | "select" | "textarea" | "button"),
-        PseudoClass::Button => tag == "button" || (tag == "input" && input_type(t, id) == "button"),
-        PseudoClass::InputType(want) => {
-            tag == "input"
-                && input_type(t, id) == *want
-                && (*want != "text"
-                    || t.attr(id, "type")
-                        .is_none_or(|a| a.eq_ignore_ascii_case("text")))
-        }
-        PseudoClass::ButtonType(want) => match tag.as_str() {
-            "input" => input_type(t, id) == *want,
-            "button" => button_type(t, id) == *want,
-            _ => false,
-        },
-        PseudoClass::Parent => !sizzle_is_empty(t, id),
-        PseudoClass::Selected => option_selected(t, id),
-        PseudoClass::Animated => false,
-        _ => return None,
-    })
-}
-
 // ---------------------------------------------------------------- 汇总
 
 /// 不依赖调用方环境的伪类判定。返回 `None` 表示该伪类需要调用方处理
-/// （`:root`、结构 / 逻辑组合 / `:scope` / `:focus` / `:target` / Sizzle 的可见性与集合位置等）。
+/// （`:root`、结构 / 逻辑组合 / `:scope` / `:focus` / `:target` 等）。
 pub fn element_state<T: Tree>(t: &T, id: T::Id, p: &PseudoClass) -> Option<bool> {
     use PseudoClass as P;
     Some(match p {
@@ -850,15 +815,6 @@ pub fn element_state<T: Tree>(t: &T, id: T::Id, p: &PseudoClass) -> Option<bool>
             Some(tag) => ranges.iter().any(|r| lang_matches(&tag, r)),
             None => false,
         },
-        P::Header
-        | P::Input
-        | P::Button
-        | P::InputType(_)
-        | P::ButtonType(_)
-        | P::Parent
-        | P::Selected
-        | P::Animated => return sizzle_form_pseudo(t, id, p),
-        P::Contains(text) => text_content(t, id).contains(text.as_str()),
         _ => return None,
     })
 }

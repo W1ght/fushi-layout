@@ -47,7 +47,7 @@ pub enum Combinator {
     SubsequentSibling,
 }
 
-/// 属性选择器操作符。`NotEquals` 只在 Sizzle 方言里出现（`[a!=v]` ≡ `:not([a=v])`）。
+/// 属性选择器操作符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttrOp {
     Exists,
@@ -57,7 +57,6 @@ pub enum AttrOp {
     Prefix,
     Suffix,
     Substring,
-    NotEquals,
 }
 
 /// 属性值大小写标志（Selectors 4 §6.3）。
@@ -102,13 +101,6 @@ impl AttrSelector {
                 html_element && crate::tree::legacy_case_insensitive_attr(&self.name)
             }
         };
-        if self.op == AttrOp::NotEquals {
-            // Sizzle：属性缺失也算「不等于」。
-            return match actual {
-                None => true,
-                Some(a) => !eq(a, &self.value, insensitive),
-            };
-        }
         let Some(a) = actual else {
             return false;
         };
@@ -148,7 +140,6 @@ impl AttrSelector {
                         a.contains(v)
                     }
             }
-            AttrOp::NotEquals => unreachable!("前面已返回"),
         }
     }
 }
@@ -180,47 +171,6 @@ pub enum NthKind {
     LastChild,
     OfType,
     LastOfType,
-}
-
-/// Sizzle 的集合位置伪类（`:eq()` / `:first` / ...）。它们按「当前已匹配集合」里的下标过滤，
-/// 不是元素自身的性质，由脚本端的集合求值器处理（见 `fl_script::selector`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Positional {
-    /// `:eq(n)` / `:nth(n)`：负数从末尾数。
-    Eq(i64),
-    First,
-    Last,
-    Even,
-    Odd,
-    /// `:lt(n)`：负数从末尾换算。
-    Lt(i64),
-    /// `:gt(n)`：负数从末尾换算。
-    Gt(i64),
-}
-
-impl Positional {
-    /// 0 起下标 `i` 在长度 `len` 的集合里是否保留（Sizzle `setFilters` 的语义）。
-    pub fn keeps(self, i: usize, len: usize) -> bool {
-        let len_i = len as i64;
-        let i = i as i64;
-        let norm = |n: i64| if n < 0 { n + len_i } else { n };
-        match self {
-            Positional::Eq(n) => i == norm(n),
-            Positional::First => i == 0,
-            Positional::Last => i == len_i - 1,
-            Positional::Even => i % 2 == 0,
-            Positional::Odd => i % 2 == 1,
-            Positional::Lt(n) => {
-                // Sizzle：argument < 0 时 +length；> length 时取 length。
-                let n = norm(n).min(len_i);
-                i < n
-            }
-            Positional::Gt(n) => {
-                let n = if n < 0 { n + len_i } else { n.min(len_i) };
-                i > n
-            }
-        }
-    }
 }
 
 /// 伪类。动态交互状态在静态排版里恒不匹配，但仍是合法选择器（Blink 不会丢弃规则）。
@@ -284,31 +234,6 @@ pub enum PseudoClass {
     /// 静态无交互渲染里恒假的其余合法伪类（`:fullscreen`、`:modal`、`:popover-open`、
     /// `:autofill`、`:user-invalid`、`:host` 等）。
     Never,
-    // ---- Sizzle 扩展（只在 `Dialect::Sizzle` 下解析出来） ----
-    /// `:visible`：`offsetWidth || offsetHeight || getClientRects().length`。
-    Visible,
-    /// `:hidden`：`!:visible`。
-    Hidden,
-    /// `:contains(text)`：`textContent` 含该子串。
-    Contains(String),
-    /// `:header`：`h1`–`h6`。
-    Header,
-    /// `:input`：`input` / `select` / `textarea` / `button`。
-    Input,
-    /// `:button`：`button` 元素或 `input[type=button]`。
-    Button,
-    /// `:text` / `:checkbox` / `:radio` / `:file` / `:password` / `:image`：`input` 且 `type` 属性（规范化后）等于该值。
-    InputType(&'static str),
-    /// `:submit` / `:reset`：`input` 或 `button` 且 `type`（`button` 默认 `submit`）等于该值。
-    ButtonType(&'static str),
-    /// `:parent`：`!:empty`（Sizzle 语义：任何元素或文本子节点都算内容）。
-    Parent,
-    /// `:selected`：`option` 的选中状态。
-    Selected,
-    /// `:animated`：没有 jQuery 动画队列可查，恒假。
-    Animated,
-    /// `:eq()` 等集合位置伪类。
-    Position(Positional),
 }
 
 /// 伪元素。
@@ -450,11 +375,6 @@ impl Complex {
     /// 选择器（含嵌套参数）里是否出现 `:has()`。
     pub fn contains_has(&self) -> bool {
         self.any_pseudo(&|p| matches!(p, PseudoClass::Has(_)))
-    }
-
-    /// 选择器（含嵌套参数）里是否出现 Sizzle 集合位置伪类。
-    pub fn contains_positional(&self) -> bool {
-        self.any_pseudo(&|p| matches!(p, PseudoClass::Position(_)))
     }
 
     /// 深度优先检查所有伪类（含 `:is()` / `:not()` / `:has()` / `of S` 的参数）。
