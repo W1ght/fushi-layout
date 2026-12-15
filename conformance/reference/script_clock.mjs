@@ -376,13 +376,18 @@ function installScriptClock(cfg) {
 
     // postMessage（HTML §9.3.3）：消息是目标窗口事件循环里的任务，纳入虚拟时钟——与引擎一样按（到期时刻, 序号）
     // 与定时器交错，到期时刻是发送那一刻的虚拟时间，load 前不投递。
-    // - 来源窗口：浏览器按调用那一刻的 incumbent realm（HTML「incumbent settings object」，V8 取栈顶 JS 帧的
-    //   realm）定 event.source。包装层的 JS 函数一旦留在调用栈上，来源就成了包装层所在的目标窗口（实测
-    //   CfT 158：子框架里回信 e.source.postMessage 发回了自己）。所以 postMessage 是无陷阱函数的 Proxy：
-    //   handler 的 apply 是访问器，getter 在 [[Call]] 取陷阱时运行（实参已求值、原生调用之前），只做预留，
-    //   返回原生 Reflect.apply，原生 postMessage 运行时栈顶仍是调用方的帧。
-    // - 预留：同源窗口调用的是目标窗口自己的 postMessage（Window 的方法是实例上的属性），getter 在调用那一刻
-    //   预留（到期时刻, 序号），并在原生调用前、调用后（微任务）各给目标窗口发一个标记消息。同一事件循环的
+    // - 来源窗口：浏览器按调用那一刻的 incumbent realm（HTML「incumbent settings object」）定 event.source：
+    //   V8 取栈顶 JS 帧的 realm，JSC（WebKit callerGlobalObject）取原生 postMessage 下面紧挨的那一帧——有
+    //   字节码取其代码所属 realm，宿主函数取被调函数的 realm。所以原生 postMessage 被调用时，调用方和它之间
+    //   不能夹任何属于目标窗口的帧：包装函数、Proxy 的陷阱都不行，连原生 Reflect.apply 也不行（JSC 的
+    //   Reflect.apply / Function.prototype.apply 是 JS 实现的内建函数，帧属于取它的那个 realm，实测 WebKit：
+    //   主框架发给子框架的消息 source 成了子框架自己，子框架回信一直发回自己）。
+    //   因此 postMessage 改成实例上的访问器：getter 在属性读取那一刻（调用之前、实参求值之前）做预留，返回
+    //   原生 postMessage 本身；随后的调用是调用方的帧直接调原生函数，两个引擎都取到调用方的 realm。
+    //   页面给 postMessage 赋值时 setter 把属性改回数据属性，不再预留。
+    // - 预留：同源窗口读到的是目标窗口自己的 postMessage（Window 的方法是实例上的属性），getter 在读取那一刻
+    //   预留（到期时刻, 序号），并在原生调用前、调用后（微任务）各给目标窗口发一个标记消息。只读不调（如
+    //   typeof、先取出留待以后调用）时后标记先到，预留随之撤销，消息照常在到达那一刻取序号。同一事件循环的
     //   posted message 任务按入队顺序送达，「前标记 → 本条消息（若投递）→ 后标记」的先后确定：前标记到达后
     //   第一条同源消息就是这次调用发出的；后标记到达时还没等到它，说明这次没有投递（targetOrigin 不匹配、
     //   序列化抛错），撤销预留。getter 看不到实参，不靠解析 targetOrigin 判断是否投递。
@@ -412,18 +417,22 @@ function installScriptClock(cfg) {
         settleSlot(slots.get(id));
       }
     };
-    const handler = {};
-    Object.defineProperty(handler, 'apply', {
+    const postDesc = Object.getOwnPropertyDescriptor(w, 'postMessage');
+    Object.defineProperty(w, 'postMessage', {
+      configurable: postDesc?.configurable ?? true,
+      enumerable: postDesc?.enumerable ?? true,
       get: () => {
         const slot = { due: core.elapsed, id: core.nextId++ };
         slots.set(slot.id, slot);
         core.reserved++;
         sendMarker('before', slot.id);
         w.queueMicrotask(() => sendMarker('after', slot.id));
-        return reflectApply;
+        return nativePost;
+      },
+      set: (value) => {
+        Object.defineProperty(w, 'postMessage', { value, writable: true, enumerable: true, configurable: true });
       },
     });
-    w.postMessage = new Proxy(nativePost, handler);
     const sameOriginSource = (source) => {
       try {
         return source !== null && Object.hasOwn(source, key);
