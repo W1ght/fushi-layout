@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>initial-letter 越过前一段伸出的首字下沉盒：以首字下沉开头的段落把首行推到先前下沉盒之下，普通段落只让开不越过（Blink InlineLayoutAlgorithm InitialLetterClearanceOffset）</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face { font-family: "Ahem"; src: url("assets/ahem.woff") format("woff"); }
+body { margin: 0; font: 10px/15px "Ahem"; }
+p { margin: 0 0 4px; width: 200px; }
+.big::first-letter { initial-letter: 5; color: #600; }
+.mid::first-letter { initial-letter: 3; }
+.two::first-letter { initial-letter: 2; }
+.lh13 { line-height: 13px; }
+.lh20 { line-height: 20px; }
+</style>
+</head>
+<body>
+<p class="big">Short one.</p>
+<p class="two">Next drop must start below the big letter.</p>
+<p class="mid lh13">Tall three.</p>
+<p>A plain paragraph only flows around the letter.</p>
+<p class="two lh20">This drop clears the letter above it.</p>
+<p class="big lh13">Five again.</p>
+<p class="mid lh20">Then three.</p>
+</body>
+</html>

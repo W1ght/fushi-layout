@@ -1,14 +1,22 @@
 //! CSS Inline 3 §7 首字下沉（`::first-letter { initial-letter: <size> [<sink>] }`）。
 //!
 //! 对齐 Blink（分支 refs/branch-heads/8127）：
-//! - 字号：`StyleResolver::ComputeInitialLetterFont`——目标大写字母高度为
+//! - 字号：`StyleResolver::ComputeInitialLetterFont`（style_resolver.cc）——目标大写字母高度为
 //!   `段落行高 × (size − 1) + 段落大写字母高度`，按首字母字体的大写高度比例换算字号，
-//!   实际大写高度仍超出时逐次减 1px；
+//!   实际大写高度仍超出时逐次减 1px。全程是 float 运算；大写高度取 Skia 字体度量的
+//!   `fCapHeight`，CfT 158 的 Web 字体走 Fontations（skrifa `Metrics`）：先算
+//!   `scale = 字号 / unitsPerEm`，再乘设计单位，两步都按 f32 舍入（见 `cap_height`）；
+//! - 首字盒内的文字：`AdjustInitialLetterInTextPosition`——行盒度量取墨迹的上下沿，
+//!   文字片段的块向偏移是 `−首字字体 ascent`（相对基线），片段高度沿用首字盒根行盒的
+//!   文字高度（`InlineBoxState::text_height`，即 ::first-letter 计算字号的 ascent + descent）；
 //! - 盒尺寸：`CalculateInitialLetterBoxInlineSize` / `AdjustInitialLetterInTextPosition`——行内尺寸为
 //!   text-indent 加字形墨迹宽度，块尺寸为墨迹高度，字形按墨迹左上角对齐；
 //! - 块方向位置：`ComputeInitialLetterBoxBlockOffset`（`InitialLetterBlockPositioning` 已稳定）——
 //!   size ≥ sink 时周围文字整体下移 `行高 × (size − sink)`，字母基线落在第 size 行的基线；
-//!   size < sink 时文字不动，盒占满 sink 行；
+//!   size < sink 时文字不动，盒占满 sink 行；段落行距取 `CalculateLeadingSpace`（line_utils.cc），
+//!   上半行距向下取整到整像素；
+//! - 越过先前的首字下沉盒：`InlineLayoutAlgorithm::Layout` 里以首字下沉开头的行内格式化上下文
+//!   把首行的 BFC 块向偏移推到 `ExclusionSpace::InitialLetterClearanceOffset(kBoth)` 之下；
 //! - 排除区：`CreateExclusionSpaceForInitialLetterBox`——外边距盒位于首行行首（含段落 text-indent），
 //!   登记在本块格式化上下文的排除区（floats.rs 的 `ExclusionSpace`）里，与浮动共用逐行避让
 //!   （`break_lines_around_floats` 的逐行区间）；它不参与 `clear`，所在段落的高度也不包含它：
@@ -17,6 +25,7 @@
 use super::{line_indent, LayoutContext, NodeId, PositionedGlyph, ShapeOptions};
 use crate::display_list::DisplayItem;
 use crate::dom::NodeKind;
+use crate::fonts::cached_font_size;
 use crate::fragments::Rect;
 use crate::style::{ComputedStyle, Direction, FloatSide};
 
@@ -25,8 +34,130 @@ fn layout_unit(v: f64) -> f64 {
     (v * 64.).trunc() / 64.
 }
 
+/// 收集轮廓所有点（含控制点）的包围盒，同 `SkPath::getBounds`。y 向上（字体坐标）。
+struct BoundsPen {
+    min: (f32, f32),
+    max: (f32, f32),
+}
+
+impl BoundsPen {
+    fn add(&mut self, x: f32, y: f32) {
+        self.min = (self.min.0.min(x), self.min.1.min(y));
+        self.max = (self.max.0.max(x), self.max.1.max(y));
+    }
+}
+
+impl skrifa::outline::OutlinePen for BoundsPen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.add(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.add(x, y);
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.add(cx0, cy0);
+        self.add(x, y);
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.add(cx0, cy0);
+        self.add(cx1, cy1);
+        self.add(x, y);
+    }
+    fn close(&mut self) {}
+}
+
+/// 字形墨迹的整数边界（px，基线为原点，y 向下）：`[left, top, right, bottom]`。
+///
+/// Blink `ShapeResult::ComputeInkBounds` 逐字形取 `SkFontGetBoundsForGlyph` → `SkFont::getBounds`，
+/// 即 `SkGlyph` 的整数边界：Fontations 按平台 hinting 画出轮廓，路径包围盒 roundOut。
+/// hinting 配置与绘制端（main.rs 的 glyph_mask.rs `FaceState::instance`）一致：Linux（FreeType 度量
+/// 后端对应的参考端）fontconfig hintslight → glyf 字体强制 skrifa 自动 hinting、`SmoothMode::Light`；
+/// Windows（DirectWrite）SkFont 默认 kNormal → `Engine::AutoFallback`、`SmoothMode::Normal`；
+/// 依赖指令的字体用 `HintingMode::Strong`。例如 Ahem 66.25px 的「F」下沿 13.25px 经 light 自动
+/// hinting 对齐到 13px，墨迹高 66（CfT 158：行高 15px、initial-letter 4 的下沉盒底边不越过
+/// 下一段，后者首行不下推）。
+fn hinted_glyph_bounds(
+    font: &crate::fonts::LoadedFont,
+    glyph_id: u16,
+    size: f32,
+    weight: u16,
+) -> Option<[f64; 4]> {
+    use crate::glyph_metrics::GlyphMetricsBackend;
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::{
+        DrawSettings, Engine, GlyphStyles, HintingInstance, HintingMode, HintingOptions,
+        SmoothMode, Target,
+    };
+    use skrifa::{FontRef, GlyphId, MetadataProvider};
+
+    let face = FontRef::from_index(&font.data, font.face_index).ok()?;
+    let location = match &font.instance {
+        Some(instance) => face.axes().location(
+            instance
+                .resolved_variations()
+                .into_iter()
+                .map(|(tag, value)| (skrifa::Tag::new(&tag), value)),
+        ),
+        None => face.axes().location([("wght", f32::from(weight))]),
+    };
+    let coords = LocationRef::new(location.coords());
+    let outlines = face.outline_glyphs();
+    let outline = outlines.get(GlyphId::new(u32::from(glyph_id)))?;
+    let size = Size::new(size);
+    let instance = if outlines.require_interpreter() {
+        HintingInstance::new(&outlines, size, coords, HintingMode::Strong).ok()
+    } else {
+        let (engine, mode) = match crate::glyph_metrics::backend() {
+            GlyphMetricsBackend::FreeType => (
+                match outlines.format() {
+                    Some(skrifa::outline::OutlineGlyphFormat::Glyf) => {
+                        Engine::Auto(Some(GlyphStyles::new(&outlines)))
+                    }
+                    _ => Engine::AutoFallback,
+                },
+                SmoothMode::Light,
+            ),
+            GlyphMetricsBackend::DirectWrite => (Engine::AutoFallback, SmoothMode::Normal),
+        };
+        let options = HintingOptions {
+            engine,
+            target: Target::Smooth {
+                mode,
+                symmetric_rendering: true,
+                preserve_linear_metrics: false,
+            },
+        };
+        HintingInstance::new(&outlines, size, coords, options).ok()
+    };
+    let settings = match &instance {
+        Some(instance) => DrawSettings::hinted(instance, false),
+        None => DrawSettings::unhinted(size, coords),
+    };
+    let mut pen = BoundsPen {
+        min: (f32::INFINITY, f32::INFINITY),
+        max: (f32::NEG_INFINITY, f32::NEG_INFINITY),
+    };
+    outline.draw(settings, &mut pen).ok()?;
+    if !(pen.min.0 <= pen.max.0 && pen.min.1 <= pen.max.1) {
+        return None;
+    }
+    Some([
+        f64::from(pen.min.0.floor()),
+        f64::from((-pen.max.1).floor()),
+        f64::from(pen.max.0.ceil()),
+        f64::from((-pen.min.1).ceil()),
+    ])
+}
+
 impl LayoutContext<'_> {
-    /// 主字体的大写字母高度（OS/2 sCapHeight；缺失时取 `H` 的字形上沿）。
+    /// 主字体的大写字母高度（Blink `FontMetrics::CapHeight()` = Skia `SkFontMetrics::fCapHeight`；
+    /// OS/2 sCapHeight，缺失时取 `H` 的字形上沿）。
+    ///
+    /// CfT 158 的 Web 字体由 Fontations 后端（skrifa `Metrics::new`）给出度量：
+    /// `scale = 字号 / unitsPerEm`、`cap = sCapHeight × scale`，均为 f32。舍入顺序决定
+    /// `ComputeInitialLetterFont` 的 `actual_cap_height <= desired_cap_height` 能否成立：
+    /// 例如 Ahem 37.5px 的 `800 × f32(0.0375)` 略大于 30，CfT 158 实测字号减到 36.5px
+    /// （行高 22px、initial-letter 2，截图墨迹高 36.5）。字号按字体缓存截断到 1/100 px。
     fn cap_height(&self, style: &ComputedStyle, size: f32) -> f32 {
         self.fonts
             .primary_font(&style.font_family)
@@ -41,7 +172,8 @@ impl LayoutContext<'_> {
                             .and_then(|g| face.glyph_bounding_box(g))
                             .map(|b| i32::from(b.y_max))
                     })?;
-                Some(units as f32 * size / face.units_per_em() as f32)
+                let scale = cached_font_size(f64::from(size)) as f32 / face.units_per_em() as f32;
+                Some(units as f32 * scale)
             })
             .unwrap_or(size * 0.7)
     }
@@ -49,6 +181,7 @@ impl LayoutContext<'_> {
     /// 放置首字下沉盒并登记排除区；不适用时返回 false，由调用方按普通浮动处理。
     ///
     /// `content_x` / `width` 为段落内容区（绝对坐标），`top` 为首行行盒的顶边（绝对坐标）。
+    /// 交给后续行内内容的首行下移量（`self.lines.initial_letter`）含越过先前首字下沉盒的距离。
     pub(super) fn place_initial_letter(
         &mut self,
         id: NodeId,
@@ -133,11 +266,13 @@ impl LayoutContext<'_> {
                 font: crate::font_features::FontContext::new(&glyph_style, self.fonts),
             },
         );
-        // 墨迹边界（基线为原点，y 向下为正），按 LayoutUnit 外扩取整。
+        // 墨迹边界（基线为原点，y 向下为正）：逐字形取 `SkGlyph` 整数边界（`hinted_glyph_bounds`），
+        // 按字形位置并起来（Blink `ShapeResult::ComputeInkBounds`）。字号取字体缓存的有效字号。
+        let ink_size = cached_font_size(glyph_style.font_size) as f32;
         let face = font.rustybuzz_face(glyph_style.font_weight);
         let scale = face
             .as_ref()
-            .map_or(0., |f| glyph_style.font_size / f64::from(f.units_per_em()));
+            .map_or(0., |f| f64::from(ink_size) / f64::from(f.units_per_em()));
         let (mut x0, mut x1, mut y0, mut y1) = (
             f64::INFINITY,
             f64::NEG_INFINITY,
@@ -148,14 +283,24 @@ impl LayoutContext<'_> {
         let mut pens = Vec::with_capacity(run.glyphs.len());
         for g in &run.glyphs {
             let gx = pen + g.x_offset;
-            if let Some(b) = face
-                .as_ref()
-                .and_then(|f| f.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(g.glyph_id)))
-            {
-                x0 = x0.min(gx + f64::from(b.x_min) * scale);
-                x1 = x1.max(gx + f64::from(b.x_max) * scale);
-                y0 = y0.min(-g.y_offset - f64::from(b.y_max) * scale);
-                y1 = y1.max(-g.y_offset - f64::from(b.y_min) * scale);
+            // 没有轮廓的字形（位图 / COLR 字形图）退回设计单位包围盒按字号缩放后 roundOut。
+            let bounds = hinted_glyph_bounds(font, g.glyph_id, ink_size, glyph_style.font_weight)
+                .or_else(|| {
+                    let b = face
+                        .as_ref()?
+                        .glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(g.glyph_id))?;
+                    Some([
+                        (f64::from(b.x_min) * scale).floor(),
+                        (-f64::from(b.y_max) * scale).floor(),
+                        (f64::from(b.x_max) * scale).ceil(),
+                        (-f64::from(b.y_min) * scale).ceil(),
+                    ])
+                });
+            if let Some([l, t, r, b]) = bounds {
+                x0 = x0.min(gx + l);
+                x1 = x1.max(gx + r);
+                y0 = y0.min(-g.y_offset + t);
+                y1 = y1.max(-g.y_offset + b);
             }
             pens.push(gx);
             pen += g.x_advance;
@@ -165,9 +310,11 @@ impl LayoutContext<'_> {
             // 没有墨迹（空白字形）：退回字体的前进宽度与 ascent / descent。
             (x0, x1, y0, y1) = (0., pen, -metrics.ascent, metrics.descent);
         }
-        // Blink `InitialLetterUtils` 取字形墨迹的外接整数矩形（`gfx::ToEnclosingRect`）：
-        // CfT 158 实测 Ahem 47.5px 的「T」盒宽 48、28.75px 的「S」盒宽 29。
-        let (x0, x1, y0, y1) = (x0.floor(), x1.ceil(), y0.floor(), y1.ceil());
+        // Blink `ComputeTextInkBounds`：`LogicalRect::EnclosingRect`（左上向下、右下向上取到
+        // LayoutUnit）。逐字形边界已是整数：CfT 158 实测 Ahem 47.5px 的「T」盒宽 48、28.75px 的
+        // 「S」盒宽 29；只有多字形且笔位带小数时才出现 1/64 的边。
+        let enclose = |lo: f64, hi: f64| ((lo * 64.).floor() / 64., (hi * 64.).ceil() / 64.);
+        let ((x0, x1), (y0, y1)) = (enclose(x0, x1), enclose(y0, y1));
         let ink_width = x1 - x0;
         let ascent = -y0;
         let indent = line_indent(&style, width, true);
@@ -190,10 +337,11 @@ impl LayoutContext<'_> {
                 None,
             )
         };
-        // 段落字体高度加半行距后的 descent（Blink `CalculateLeadingSpace`）。
+        // 段落字体高度加半行距后的 descent（Blink `CalculateLeadingSpace`：上半行距
+        // `((line_height − 字体高度) / 2).Floor()`，其余归下半行距）。
         let pm = self.resolve_font_metrics(&para);
         let leading = line_height - (pm.ascent + pm.descent);
-        let ascent_leading = layout_unit(leading / 2.);
+        let ascent_leading = layout_unit(leading / 2.).floor();
         let descent = pm.descent + (leading - ascent_leading);
         let offset =
             layout_unit(line_height * f64::from(letter.size)) - baseline_in_box - descent + mt;
@@ -203,6 +351,15 @@ impl LayoutContext<'_> {
         };
         let margin_box_width = (border_width + ml + mr).max(0.);
         let margin_box_height = (block_size + mt + mb).max(0.);
+        // 以首字下沉开头的行内格式化上下文先越过本 BFC 里已有的首字下沉盒（Blink
+        // `InlineLayoutAlgorithm::Layout`：`HasInitialLetterBox()` 时按 `EClear::kBoth` 取
+        // `InitialLetterClearanceOffset`，大于首行 BFC 块向偏移就把它推下去）。首行行盒与
+        // 下沉盒都相对推下后的首行顶边定位。
+        let clearance = self
+            .exclusions
+            .initial_letter_clearance_offset()
+            .map_or(0., |clear| (clear - top).max(0.));
+        let top = top + clearance;
         let para_indent = line_indent(&para, width, true);
         let rtl = para.direction == Direction::Rtl;
         let local_top = offset - mt;
@@ -229,7 +386,7 @@ impl LayoutContext<'_> {
             (exclusion_top, exclusion_bottom),
         );
         // 首行起始处已由下沉盒占据（含段落 text-indent），首行不再另加缩进。
-        self.lines.initial_letter = Some(adjust);
+        self.lines.initial_letter = Some(clearance + adjust);
 
         // 盒与字形。字形墨迹左上角对齐内容区（加上首字母自身的 text-indent）。
         let box_x = content_x + border_left;
@@ -259,16 +416,16 @@ impl LayoutContext<'_> {
                 y_advance: g.y_advance,
             })
             .collect();
-        // 字素簇矩形：横向取各簇前进范围（末簇到墨迹外接矩形的右缘）；纵向按 ::first-letter 的
-        // 计算样式（字号不随下沉放大，CfT 158 的 getComputedStyle 仍是段落字号）排在首行里，
-        // 再整像素地退回首行的下移量：首行文字顶边（行顶加半行距）减去按半舍入取整的 `adjust`。
-        // CfT 158 实测（Ahem 10px，行高 13/15/17/20px，initial-letter 1.25–5）：小数部分保留，
-        // 如 15px 行高、2.5 的下移 7.5 → 文字顶边 9.5，首字矩形 y = 9.5 − 7 = 2.5；2.25 → 5.75 − 4。
+        // 字素簇矩形（Range.getClientRects → `LayoutText::AbsoluteQuadsForRange` 取首字盒内的
+        // 文字片段）：横向取各簇前进范围（末簇到墨迹外接矩形的右缘）。纵向按 Blink
+        // `AdjustInitialLetterInTextPosition`：首字盒的行盒基线在墨迹上沿之下 `ascent`
+        // （`MoveInBlockDirection(adjusted_metrics.ascent)`），文字片段的块向偏移是
+        // `−首字字体 ascent`（`style.GetFontHeight().ascent`，放大后的字号）；片段高度是首字盒
+        // 根行盒的 `text_height`——首字盒自身样式（::first-letter 计算字号，getComputedStyle 仍是
+        // 段落字号）的 ascent + descent，不随放大。
         let fm = self.resolve_font_metrics(&style);
         let text_height = fm.ascent + fm.descent;
-        let snapped_adjust = (adjust - 0.5).ceil();
-        let text_top =
-            top + layout_unit((line_height - text_height) / 2.).floor() + adjust - snapped_adjust;
+        let text_top = box_y + border[0] + pad[0] + ascent - metrics.ascent;
         let box_end = content_x + ink_width;
         let dom = self.dom;
         let skipped = match &dom.node(text_node).kind {

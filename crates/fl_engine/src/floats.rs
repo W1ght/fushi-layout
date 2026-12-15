@@ -185,6 +185,17 @@ impl ExclusionSpace {
         }
     }
 
+    /// 已登记的首字下沉盒的最低底边（Blink `ExclusionSpace::InitialLetterClearanceOffset(kBoth)`，
+    /// 即 `initial_letter_left/right_clear_offset_` 的较大者）。以首字下沉开头的行内格式化上下文
+    /// 要越过它（`InlineLayoutAlgorithm::Layout` 的 initial letter clearance）。
+    pub(super) fn initial_letter_clearance_offset(&self) -> Option<f64> {
+        self.list
+            .iter()
+            .filter(|a| a.initial_letter)
+            .map(|a| a.bottom)
+            .reduce(f64::max)
+    }
+
     /// CSS 2.1 §9.5.1 规则 5：浮动的顶边不能高于此前任何浮动的顶边。
     pub(super) fn last_float_top(&self) -> Option<f64> {
         self.list
@@ -939,6 +950,10 @@ mod tests {
         assert_eq!(space.clearance_offset(FloatSide::Both), None);
         assert_eq!(space.last_float_top(), None);
         assert_eq!(space.max_bottom(), Some(36.));
+        // 只有下一个以首字下沉开头的段落越过它（InitialLetterClearanceOffset）。
+        assert_eq!(space.initial_letter_clearance_offset(), Some(36.));
+        space.push_box(NodeId::default(), FloatSide::Left, (0., 10.), (0., 90.));
+        assert_eq!(space.initial_letter_clearance_offset(), Some(36.));
     }
 
     #[test]
