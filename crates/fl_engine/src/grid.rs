@@ -324,13 +324,18 @@ fn track_positions(
     gap: f64,
     space: f64,
     align: ContentAlign,
+    safe: bool,
     rtl: bool,
 ) -> (Vec<f64>, Vec<f64>) {
     let visible = (0..sizes.len())
         .filter(|&i| !collapsed.get(i).copied().unwrap_or(false))
         .count();
     let used = sizes.iter().sum::<f64>() + gap * visible.saturating_sub(1) as f64;
-    let (offset, extra) = content_offsets(align, space - used, visible, rtl);
+    // `safe` 溢出对齐：剩余空间为负时按 0，内容不越过起边（Blink `ComputeSetGeometry` 的
+    // `FreeSpace`；分布值不带 safe，解析器不会产出）。
+    let free = space - used;
+    let free = if safe { free.max(0.) } else { free };
+    let (offset, extra) = content_offsets(align, free, visible, rtl);
     let mut starts = Vec::with_capacity(sizes.len());
     let mut ends = Vec::with_capacity(sizes.len());
     let mut pos = offset;
@@ -1304,6 +1309,7 @@ impl LayoutContext<'_> {
             col_gap,
             available,
             style.grid.justify_content,
+            style.grid.justify_content_safe,
             rtl,
         );
 
@@ -1483,6 +1489,7 @@ impl LayoutContext<'_> {
             row_gap,
             height.unwrap_or(natural),
             style.grid.align_content,
+            style.grid.align_content_safe,
             false,
         );
         // 以本容器为包含块的脱流子元素：记下其网格区域（物理边到内边距盒的距离）。
@@ -1813,6 +1820,7 @@ impl LayoutContext<'_> {
             col_gap,
             inline,
             style.grid.justify_content,
+            style.grid.justify_content_safe,
             false,
         );
         // ---- 行内轴：项目排在 x = 0，物理纵向就位。
@@ -2029,6 +2037,7 @@ impl LayoutContext<'_> {
             row_gap,
             total,
             style.grid.align_content,
+            style.grid.align_content_safe,
             false,
         );
         self.grid_record_out_of_flow(
@@ -2340,6 +2349,33 @@ mod tests {
         assert_eq!(implicit_track(&auto, 3), b);
         assert_eq!(implicit_track(&auto, -1), b);
         assert_eq!(implicit_track(&auto, -2), a);
+    }
+
+    #[test]
+    fn safe_content_alignment_does_not_overflow_the_start_edge() {
+        // 100px 的轨道放进 50px：center 两侧溢出，safe center 从起点开始。
+        let (unsafe_start, _) = track_positions(
+            &[100.],
+            &[false],
+            0.,
+            50.,
+            ContentAlign::Center,
+            false,
+            false,
+        );
+        let (safe_start, _) = track_positions(
+            &[100.],
+            &[false],
+            0.,
+            50.,
+            ContentAlign::Center,
+            true,
+            false,
+        );
+        assert_eq!((unsafe_start[0], safe_start[0]), (-25., 0.));
+        // 不溢出时 safe 不起作用。
+        let (start, _) = track_positions(&[30.], &[false], 0., 50., ContentAlign::End, true, false);
+        assert_eq!(start[0], 20.);
     }
 
     #[test]

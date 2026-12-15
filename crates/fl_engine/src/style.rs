@@ -25,6 +25,8 @@ mod columns;
 #[path = "page_style.rs"]
 mod page_style;
 pub(crate) use columns::{BoxDecorationBreak, BreakBetween, ColumnStride, FragmentationKind};
+#[path = "box_align.rs"]
+pub(crate) mod box_align;
 #[path = "counters.rs"]
 mod counters;
 #[path = "css_position.rs"]
@@ -360,7 +362,7 @@ pub enum JustifyContent {
 }
 
 /// 项目自身对齐 `align-items / align-self / justify-items / justify-self` 的计算值
-/// （CSS Box Alignment 3 §6），弹性与网格共用同一个枚举与同一份解析（`flex_style::parse_self_alignment`）。
+/// （CSS Box Alignment 3 §6），弹性与网格共用同一个枚举与同一份解析（`box_align`）。
 ///
 /// - `Auto` 只用于 `*-self`，取容器的 `*-items`；
 /// - `Normal`：弹性布局按 `stretch`（Blink `FlexLayoutAlgorithm::ResolvedAlignSelf`）；网格按各轴的自动

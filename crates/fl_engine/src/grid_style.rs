@@ -10,9 +10,8 @@
 //!
 //! 百分比轨道保留到包含块尺寸已知时再解析；em 等相对单位在计算期按 `LengthContext` 解析。
 use super::{
-    apply_flex_declaration, columns, eval_length_px, flex_style::parse_self_alignment,
-    parse_length_percentage, split_top_level, AlignItems, ComputedStyle, LengthContext,
-    LengthPercentage,
+    apply_flex_declaration, box_align, columns, eval_length_px, parse_length_percentage,
+    split_top_level, AlignItems, ComputedStyle, LengthContext, LengthPercentage,
 };
 
 /// 单个轨道尺寸函数的「宽度」部分。
@@ -261,6 +260,10 @@ pub(crate) struct Grid {
     pub justify_self: AlignItems,
     pub justify_content: ContentAlign,
     pub align_content: ContentAlign,
+    /// `justify-content / align-content` 的 `safe` 溢出对齐：溢出时剩余空间按 0
+    /// （Blink `ComputeSetGeometry` 的 `FreeSpace`）。
+    pub justify_content_safe: bool,
+    pub align_content_safe: bool,
     /// 行 / 列间距的原始值；百分比要按网格容器内容盒解析，`None` 表示 `normal`。
     pub row_gap: Option<LengthPercentage>,
     pub column_gap: Option<LengthPercentage>,
@@ -282,6 +285,8 @@ impl Default for Grid {
             justify_self: AlignItems::Auto,
             justify_content: ContentAlign::Normal,
             align_content: ContentAlign::Normal,
+            justify_content_safe: false,
+            align_content_safe: false,
             row_gap: None,
             column_gap: None,
         }
@@ -895,57 +900,36 @@ fn parse_area(value: &str) -> Option<Placement> {
 
 // ---------------------------------------------------------------- 对齐
 
-fn strip_overflow(value: &str) -> String {
-    let lower = value.trim().to_ascii_lowercase();
-    for prefix in ["unsafe ", "safe "] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            return rest.trim().to_owned();
-        }
+/// 内容对齐的网格语义（共用解析见 [`box_align`]）：基线内容对齐回退为 start，`flex-start /
+/// flex-end` 等同 `start / end`。返回（对齐，是否 safe）。
+fn grid_content(value: box_align::ContentValue) -> (ContentAlign, bool) {
+    use box_align::{ContentDistribution as D, ContentPosition as P, ContentValue as V};
+    match value {
+        V::Normal => (ContentAlign::Normal, false),
+        V::Baseline => (ContentAlign::Start, false),
+        V::Distribution(D::Stretch) => (ContentAlign::Stretch, false),
+        V::Distribution(D::SpaceBetween) => (ContentAlign::SpaceBetween, false),
+        V::Distribution(D::SpaceAround) => (ContentAlign::SpaceAround, false),
+        V::Distribution(D::SpaceEvenly) => (ContentAlign::SpaceEvenly, false),
+        V::Position { position, safe } => (
+            match position {
+                P::Start | P::FlexStart => ContentAlign::Start,
+                P::End | P::FlexEnd => ContentAlign::End,
+                P::Center => ContentAlign::Center,
+                P::Left => ContentAlign::Left,
+                P::Right => ContentAlign::Right,
+            },
+            safe,
+        ),
     }
-    lower
 }
 
-/// `justify-*` 的取值：共用 [`parse_self_alignment`]；`legacy` 只影响继承，对网格项目等同 normal。
-fn parse_self(value: &str) -> Option<AlignItems> {
-    if strip_overflow(value).starts_with("legacy") {
-        return Some(AlignItems::Normal);
+/// 自身对齐的网格语义：`legacy` 只影响继承，对网格项目等同 normal。
+fn grid_self(value: box_align::SelfValue) -> AlignItems {
+    match value {
+        box_align::SelfValue::Item { align, .. } => align,
+        box_align::SelfValue::Legacy(_) => AlignItems::Normal,
     }
-    parse_self_alignment(value).map(|(a, _)| a)
-}
-
-fn parse_content(value: &str) -> Option<ContentAlign> {
-    Some(match strip_overflow(value).as_str() {
-        "normal" => ContentAlign::Normal,
-        "stretch" => ContentAlign::Stretch,
-        "start" | "flex-start" | "baseline" | "first baseline" => ContentAlign::Start,
-        "end" | "flex-end" | "last baseline" => ContentAlign::End,
-        "center" => ContentAlign::Center,
-        "space-between" => ContentAlign::SpaceBetween,
-        "space-around" => ContentAlign::SpaceAround,
-        "space-evenly" => ContentAlign::SpaceEvenly,
-        "left" => ContentAlign::Left,
-        "right" => ContentAlign::Right,
-        _ => return None,
-    })
-}
-
-/// `place-*` 简写的两个分量：第二个省略时取第一个。`first baseline` 等双词值整体识别。
-fn split_pair(value: &str) -> Option<(String, String)> {
-    let words: Vec<&str> = value.split_ascii_whitespace().collect();
-    let joined = |w: &[&str]| w.join(" ");
-    let is_single =
-        |w: &[&str]| parse_self(&joined(w)).is_some() || parse_content(&joined(w)).is_some();
-    if is_single(&words) {
-        let v = joined(&words);
-        return Some((v.clone(), v));
-    }
-    for cut in 1..words.len() {
-        let (a, b) = words.split_at(cut);
-        if is_single(a) && is_single(b) {
-            return Some((joined(a), joined(b)));
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------- 应用
@@ -1231,58 +1215,76 @@ pub(super) fn apply(
                     src.justify_self
                 })
             } else {
-                parse_self(value)
+                let property = if key == "justify-items" {
+                    box_align::SelfProperty::JustifyItems
+                } else {
+                    box_align::SelfProperty::JustifySelf
+                };
+                box_align::parse_self(value, property).map(grid_self)
             };
             match parsed {
-                // `justify-items: auto` 不合法。
-                Some(AlignItems::Auto) if key == "justify-items" => {}
                 Some(a) if key == "justify-items" => g.justify_items = a,
                 Some(a) => g.justify_self = a,
                 None => {}
             }
         }
         "justify-content" | "align-content" => {
+            let justify = key == "justify-content";
             let parsed = if keyword {
-                Some(if key == "justify-content" {
-                    src.justify_content
+                Some(if justify {
+                    (src.justify_content, src.justify_content_safe)
                 } else {
-                    src.align_content
+                    (src.align_content, src.align_content_safe)
                 })
             } else {
-                parse_content(value)
-            };
-            if let Some(a) = parsed {
-                if key == "justify-content" {
-                    g.justify_content = a;
+                let axis = if justify {
+                    box_align::ContentAxis::Justify
                 } else {
-                    g.align_content = a;
+                    box_align::ContentAxis::Align
+                };
+                box_align::parse_content(value, axis).map(grid_content)
+            };
+            if let Some((a, safe)) = parsed {
+                if justify {
+                    (g.justify_content, g.justify_content_safe) = (a, safe);
+                } else {
+                    (g.align_content, g.align_content_safe) = (a, safe);
                 }
             }
             // 弹性布局按 flex_style 自己的取值表写入同名属性。
             return false;
         }
         "place-items" | "place-self" | "place-content" => {
-            let Some((a, b)) = split_pair(&lower) else {
-                return true;
-            };
+            // 交叉 / 块轴的 `align-items / align-self` 由 flex_style 写入 `ComputedStyle`，
+            // 这里只取行内轴分量；整个简写按共用解析校验。
             match key {
-                // 交叉 / 块轴分量（`align-*`）由 flex_style 写入 `ComputedStyle`，这里只取行内轴分量。
                 "place-items" => {
-                    if let (Some(x), Some(y)) = (parse_self(&a), parse_self(&b)) {
-                        if x != AlignItems::Auto && y != AlignItems::Auto {
-                            g.justify_items = y;
-                        }
+                    if keyword {
+                        g.justify_items = src.justify_items;
+                    } else if let Some((_, j)) = box_align::parse_place_self(&lower, true) {
+                        g.justify_items = grid_self(j);
                     }
                 }
                 "place-self" => {
-                    if let (Some(_), Some(y)) = (parse_self(&a), parse_self(&b)) {
-                        g.justify_self = y;
+                    if keyword {
+                        g.justify_self = src.justify_self;
+                    } else if let Some((_, j)) = box_align::parse_place_self(&lower, false) {
+                        g.justify_self = grid_self(j);
                     }
                 }
                 _ => {
-                    if let (Some(x), Some(y)) = (parse_content(&a), parse_content(&b)) {
-                        g.align_content = x;
-                        g.justify_content = y;
+                    let parsed = if keyword {
+                        Some((
+                            (src.align_content, src.align_content_safe),
+                            (src.justify_content, src.justify_content_safe),
+                        ))
+                    } else {
+                        box_align::parse_place_content(&lower)
+                            .map(|(a, j)| (grid_content(a), grid_content(j)))
+                    };
+                    if let Some(((a, a_safe), (j, j_safe))) = parsed {
+                        (g.align_content, g.align_content_safe) = (a, a_safe);
+                        (g.justify_content, g.justify_content_safe) = (j, j_safe);
                     }
                 }
             }
