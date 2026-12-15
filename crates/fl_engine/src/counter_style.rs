@@ -1,10 +1,11 @@
 //! CSS Counter Styles 3：`@counter-style` 规则、`symbols()` 匿名样式与全部预定义计数器样式。
 //! https://drafts.csswg.org/css-counter-styles-3/
 //!
-//! 生成算法逐条对齐 Blink `core/css/counter_style.cc`：
-//! - 六种基本 system（cyclic / fixed / symbolic / alphabetic / numeric / additive）；
-//! - 复杂 system（Blink `internal-*`）：中文简繁正式 / 非正式、韩文谚文正式、韩文汉字正式 / 非正式、
-//!   亚美尼亚文大小写、埃塞俄比亚数字、希伯来文；
+//! 生成算法按规范实现；规范没有规定、或 Chrome 158 与规范不同的地方（范围、长度上限、回退）
+//! 按对照用例里观察到的 Chrome 行为补足，并在相应位置写明：
+//! - 六种基本 system（cyclic / fixed / symbolic / alphabetic / numeric / additive，§3.1）；
+//! - 复杂 system（§6.1、§7）：中文简繁正式 / 非正式、韩文谚文正式、韩文汉字正式 / 非正式、
+//!   亚美尼亚文大小写、埃塞俄比亚数字、希伯来文，Chrome 把它们的范围扩到规范之外；
 //! - `range` 越界或算法无表示时走 `fallback`，回退链成环时改用 decimal；
 //! - `negative` 只对 symbolic / alphabetic / numeric / additive 与复杂 system 生效；
 //! - `pad` 按字素簇计长（含负号前后缀），超过 120 直接回退；
@@ -19,7 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// 表示长度上限（Blink `kCounterLengthLimit`）；超过即视为无表示、走回退。
+/// 表示长度上限：Chrome 在表示超过 120 个符号（或 pad 超过 120）时放弃，视为无表示、走回退。
 const LENGTH_LIMIT: usize = 120;
 
 /// `system` 描述符（解析后的 `extends` 在 [`CounterStyleMap`] 中被替换成被继承样式的 system）。
@@ -591,9 +592,8 @@ fn with(mut r: CounterStyleRule, f: impl FnOnce(&mut CounterStyleRule)) -> Count
 const IDEOGRAPHIC_COMMA: &str = "\u{3001}";
 
 /// 中文与韩文复杂样式的公共描述符：fallback cjk-decimal，range 取 auto。
-/// 规范把范围定为 -9999..9999，但允许实现支持更大范围；Blink `ua_counter_style_map.cc`
-/// 不写 range（`CounterStyle::RangeContains` 对这些内部系统恒为真），
-/// `CJKIdeoGraphicAlgorithm` 按四位一组处理到第 4 组。日文两种是普通 additive，仍限 -9999..9999。
+/// 规范把范围定为 -9999..9999；Chrome 对这些样式不限范围（实测 10000 仍按万进写出），这里同样
+/// 取 auto，见 [`longhand`]。日文两种是普通 additive，仍限 -9999..9999。
 fn cjk(name: &str, system: System, negative: &str, suffix: &str) -> CounterStyleRule {
     CounterStyleRule {
         range: Some(Vec::new()),
@@ -1288,13 +1288,13 @@ fn initial_representation(style: &CounterStyle, value: i32) -> Option<String> {
         System::Alphabetic => indexes(style, alphabetic_algorithm(abs, n))?,
         System::Additive => indexes(style, additive_algorithm(abs, &style.weights))?,
         System::Hebrew => hebrew(abs)?,
-        System::SimpChineseInformal => cjk_ideographic(abs, &SIMP_CHINESE_INFORMAL, Cjk::Informal),
-        System::SimpChineseFormal => cjk_ideographic(abs, &SIMP_CHINESE_FORMAL, Cjk::Formal),
-        System::TradChineseInformal => cjk_ideographic(abs, &TRAD_CHINESE_INFORMAL, Cjk::Informal),
-        System::TradChineseFormal => cjk_ideographic(abs, &TRAD_CHINESE_FORMAL, Cjk::Formal),
-        System::KoreanHangulFormal => cjk_ideographic(abs, &KOREAN_HANGUL_FORMAL, Cjk::Formal),
-        System::KoreanHanjaInformal => cjk_ideographic(abs, &KOREAN_HANJA_INFORMAL, Cjk::Informal),
-        System::KoreanHanjaFormal => cjk_ideographic(abs, &KOREAN_HANJA_FORMAL, Cjk::Formal),
+        System::SimpChineseInformal => longhand(abs, &SIMP_CHINESE_INFORMAL),
+        System::SimpChineseFormal => longhand(abs, &SIMP_CHINESE_FORMAL),
+        System::TradChineseInformal => longhand(abs, &TRAD_CHINESE_INFORMAL),
+        System::TradChineseFormal => longhand(abs, &TRAD_CHINESE_FORMAL),
+        System::KoreanHangulFormal => longhand(abs, &KOREAN_HANGUL_FORMAL),
+        System::KoreanHanjaInformal => longhand(abs, &KOREAN_HANJA_INFORMAL),
+        System::KoreanHanjaFormal => longhand(abs, &KOREAN_HANJA_FORMAL),
         System::LowerArmenian => armenian(abs, false)?,
         System::UpperArmenian => armenian(abs, true)?,
         System::EthiopicNumeric => ethiopic(abs)?,
@@ -1369,203 +1369,243 @@ fn additive_algorithm(mut value: u32, weights: &[u32]) -> Option<Vec<usize>> {
     (value == 0).then_some(out)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Cjk {
-    Formal,
-    Informal,
+// ---------------------------------------------------------------------------
+// 复杂 system（CSS Counter Styles 3 §7）
+// ---------------------------------------------------------------------------
+
+/// 中文与韩文的长写数字：CSS Counter Styles 3 §7.1.2 / §7.1.3 各样式给出的数字 0–9、位记号（十 / 百 / 千）与写法规则。
+///
+/// 规范只定义到 ±9999；Chrome 不限 range，把更大的数按万进分组，组后写组记号
+/// （10^4、10^8），这里按同样的行为扩展。输入至多 2^31，不会到 10^12。
+struct Longhand {
+    digits: [char; 10],
+    /// 十、百、千位的位记号。
+    units: [char; 3],
+    /// 10^4、10^8 的组记号。
+    groups: [char; 2],
+    korean: bool,
+    informal: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CjkLang {
-    Chinese,
-    Korean,
-}
-
-/// Blink 表格布局：下标 1–6 为三个两码位的组记号（万 / 亿 / 兆），7–9 为十 / 百 / 千，
-/// 10–19 为数字 0–9；码位 0 表示不输出。
-struct CjkTable {
-    lang: CjkLang,
-    chars: [u32; 20],
-}
-
-const SIMP_CHINESE_INFORMAL: CjkTable = CjkTable {
-    lang: CjkLang::Chinese,
-    chars: [
-        0, 0x4E07, 0x0000, 0x4EBF, 0x0000, 0x4E07, 0x4EBF, 0x5341, 0x767E, 0x5343, 0x96F6, 0x4E00,
-        0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D,
-    ],
-};
-const SIMP_CHINESE_FORMAL: CjkTable = CjkTable {
-    lang: CjkLang::Chinese,
-    chars: [
-        0, 0x4E07, 0x0000, 0x4EBF, 0x0000, 0x4E07, 0x4EBF, 0x62FE, 0x4F70, 0x4EDF, 0x96F6, 0x58F9,
-        0x8D30, 0x53C1, 0x8086, 0x4F0D, 0x9646, 0x67D2, 0x634C, 0x7396,
-    ],
-};
-const TRAD_CHINESE_INFORMAL: CjkTable = CjkTable {
-    lang: CjkLang::Chinese,
-    chars: [
-        0, 0x842C, 0x0000, 0x5104, 0x0000, 0x5146, 0x0000, 0x5341, 0x767E, 0x5343, 0x96F6, 0x4E00,
-        0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D,
-    ],
-};
-const TRAD_CHINESE_FORMAL: CjkTable = CjkTable {
-    lang: CjkLang::Chinese,
-    chars: [
-        0, 0x842C, 0x0000, 0x5104, 0x0000, 0x5146, 0x0000, 0x62FE, 0x4F70, 0x4EDF, 0x96F6, 0x58F9,
-        0x8CB3, 0x53C3, 0x8086, 0x4F0D, 0x9678, 0x67D2, 0x634C, 0x7396,
-    ],
-};
-const KOREAN_HANGUL_FORMAL: CjkTable = CjkTable {
-    lang: CjkLang::Korean,
-    chars: [
-        0, 0xB9CC, 0x0000, 0xC5B5, 0x0000, 0xC870, 0x0000, 0xC2ED, 0xBC31, 0xCC9C, 0xC601, 0xC77C,
-        0xC774, 0xC0BC, 0xC0AC, 0xC624, 0xC721, 0xCE60, 0xD314, 0xAD6C,
-    ],
-};
-const KOREAN_HANJA_INFORMAL: CjkTable = CjkTable {
-    lang: CjkLang::Korean,
-    chars: [
-        0, 0x842C, 0x0000, 0x5104, 0x0000, 0x5146, 0x0000, 0x5341, 0x767E, 0x5343, 0x96F6, 0x4E00,
-        0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D,
-    ],
-};
-const KOREAN_HANJA_FORMAL: CjkTable = CjkTable {
-    lang: CjkLang::Korean,
-    chars: [
-        0, 0x842C, 0x0000, 0x5104, 0x0000, 0x5146, 0x0000, 0x62FE, 0x767E, 0x4EDF, 0x96F6, 0x58F9,
-        0x8CB3, 0x53C3, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D,
-    ],
-};
-
-/// Blink `CJKIdeoGraphicAlgorithm`（CSS Counter Styles 3 §7.1.1 / §7.1.3）。
-/// 每四位一组，从低位组向高位组处理；组内非零位加位记号，中文非正式体 10–19 省略十位的「一」，
-/// 韩文非正式体省略各位上的「一」；连续的零折叠成一个，末尾的零丢弃。
-fn cjk_ideographic(mut number: u32, table: &CjkTable, style: Cjk) -> String {
-    const NO: usize = 0;
-    const SECOND_GROUP: usize = 1;
-    const THIRD_GROUP: usize = 3;
-    const FOURTH_GROUP: usize = 5;
-    const SECOND_DIGIT: usize = 7;
-    const THIRD_DIGIT: usize = 8;
-    const FOURTH_DIGIT: usize = 9;
-    const DIGIT0: usize = 10;
-    const GROUP_LEN: usize = 9;
-    let ch = |i: usize| char::from_u32(table.chars[i]).unwrap_or('\u{fffd}');
-    if number == 0 {
-        return ch(DIGIT0).to_string();
+const fn chinese_longhand(
+    digits: [char; 10],
+    units: [char; 3],
+    groups: [char; 2],
+    informal: bool,
+) -> Longhand {
+    Longhand {
+        digits,
+        units,
+        groups,
+        korean: false,
+        informal,
     }
-    let chinese = table.lang == CjkLang::Chinese;
-    let korean_informal = table.lang == CjkLang::Korean && style == Cjk::Informal;
-    let mut buffer = [NO; 4 * GROUP_LEN];
-    for i in 0..4usize {
-        let group_value = number % 10000;
-        number /= 10000;
-        let base = (3 - i) * GROUP_LEN;
-        let group = &mut buffer[base..base + GROUP_LEN];
-        if group_value != 0 && i != 0 {
-            group[8] = SECOND_GROUP + i;
-            group[7] = SECOND_GROUP - 1 + i;
-        }
-        let mut digit = (group_value % 10) as usize;
-        let mut trailing_zero = chinese && digit == 0;
-        if digit != 0 {
-            let drop_one = korean_informal && digit == 1 && i > 0;
-            if !drop_one {
-                group[6] = DIGIT0 + digit;
-            }
-        }
-        if number != 0 || group_value > 9 {
-            digit = ((group_value / 10) % 10) as usize;
-            let drop_one = korean_informal && digit == 1;
-            if (digit != 0 && !drop_one) || (digit == 0 && !trailing_zero) {
-                group[4] = DIGIT0 + digit;
-            }
-            trailing_zero &= digit == 0;
-            if digit != 0 {
-                group[5] = SECOND_DIGIT;
-            }
-        }
-        if number != 0 || group_value > 99 {
-            digit = ((group_value / 100) % 10) as usize;
-            let drop_one = korean_informal && digit == 1;
-            if (digit != 0 && !drop_one) || (digit == 0 && !trailing_zero) {
-                group[2] = DIGIT0 + digit;
-            }
-            trailing_zero &= digit == 0;
-            if digit != 0 {
-                group[3] = THIRD_DIGIT;
-            }
-        }
-        if number != 0 || group_value > 999 {
-            digit = (group_value / 1000) as usize;
-            let drop_one = korean_informal && digit == 1;
-            if (digit != 0 && !drop_one) || (digit == 0 && !trailing_zero) {
-                group[0] = DIGIT0 + digit;
-            }
-            if digit != 0 {
-                group[1] = FOURTH_DIGIT;
-            }
-        }
-        if trailing_zero && i > 0 {
-            group[6] = group[7];
-            group[7] = group[8];
-            group[8] = DIGIT0;
-        }
-        // 中文非正式体：组值小于 20 时去掉十位数字，保留「十」。
-        if chinese && style == Cjk::Informal && group_value < 20 {
-            group[4] = NO;
-        }
-        if number == 0 {
-            break;
-        }
+}
+
+const fn korean_longhand(
+    digits: [char; 10],
+    units: [char; 3],
+    groups: [char; 2],
+    informal: bool,
+) -> Longhand {
+    Longhand {
+        digits,
+        units,
+        groups,
+        korean: true,
+        informal,
     }
-    let mut out: Vec<char> = Vec::new();
-    let mut last = NO;
-    for &a in &buffer {
-        if a == NO {
+}
+
+const SIMP_CHINESE_INFORMAL: Longhand = chinese_longhand(
+    ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'],
+    ['十', '百', '千'],
+    ['万', '亿'],
+    true,
+);
+const SIMP_CHINESE_FORMAL: Longhand = chinese_longhand(
+    ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖'],
+    ['拾', '佰', '仟'],
+    ['万', '亿'],
+    false,
+);
+const TRAD_CHINESE_INFORMAL: Longhand = chinese_longhand(
+    ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'],
+    ['十', '百', '千'],
+    ['萬', '億'],
+    true,
+);
+const TRAD_CHINESE_FORMAL: Longhand = chinese_longhand(
+    ['零', '壹', '貳', '參', '肆', '伍', '陸', '柒', '捌', '玖'],
+    ['拾', '佰', '仟'],
+    ['萬', '億'],
+    false,
+);
+const KOREAN_HANGUL_FORMAL: Longhand = korean_longhand(
+    ['영', '일', '이', '삼', '사', '오', '육', '칠', '팔', '구'],
+    ['십', '백', '천'],
+    ['만', '억'],
+    false,
+);
+const KOREAN_HANJA_INFORMAL: Longhand = korean_longhand(
+    ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'],
+    ['十', '百', '千'],
+    ['萬', '億'],
+    true,
+);
+const KOREAN_HANJA_FORMAL: Longhand = korean_longhand(
+    ['零', '壹', '貳', '參', '四', '五', '六', '七', '八', '九'],
+    ['拾', '百', '仟'],
+    ['萬', '億'],
+    false,
+);
+
+/// 长写数字的中间记号：先按规范写出带位记号的数字串，再按语言处理零。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LonghandPart {
+    Digit(u32),
+    Zero,
+    /// 十 / 百 / 千（下标 0–2）。
+    Unit(usize),
+    /// 10^4 / 10^8（下标 0–1）。
+    Group(usize),
+}
+
+/// CSS Counter Styles 3 §7.1.3（中文）与 §7.1.2（韩文）的长写算法，按万进分组扩展到 10^4 以上：
+/// 1. 0 写作该样式的零；
+/// 2. 每个非零数字后写位记号（个位没有），非最低组之后写组记号；
+/// 3. 非正式中文：组值在 10–19 时省去十位的「一」，只留「十」；非正式韩文：后面跟位记号或
+///    组记号的「一」都省去；
+/// 4. 中文：组内末尾的零不写，其余连续的零并成一个，结尾的零去掉；韩文：零一律不写，组记号后
+///    加一个空格（结尾的空格去掉）。
+///
+/// 以下两点是 Chrome 在规范范围之外的行为，按行为复现：非最高组若整组为零只记一个零；中文非
+/// 最低组若后三位全是零（如 `1000`），组记号后再补一个零（于是 `10001234` 写作「一千万零一千…」）。
+fn longhand(value: u32, style: &Longhand) -> String {
+    if value == 0 {
+        return style.digits[0].to_string();
+    }
+    let mut groups = Vec::new();
+    let mut rest = value;
+    while rest > 0 {
+        groups.push(rest % 10_000);
+        rest /= 10_000;
+    }
+    let top = groups.len() - 1;
+    let mut parts: Vec<LonghandPart> = Vec::new();
+    for k in (0..=top).rev() {
+        let g = groups[k];
+        if g == 0 {
+            parts.push(LonghandPart::Zero);
             continue;
         }
-        if (a != DIGIT0 || (chinese && last != DIGIT0)) && table.chars[a] != 0 {
-            out.push(ch(a));
-            if table.lang == CjkLang::Korean
-                && matches!(a, SECOND_GROUP | THIRD_GROUP | FOURTH_GROUP)
-            {
-                out.push(' ');
+        let digit_at = |p: u32| (g / 10u32.pow(p)) % 10;
+        // 最高组从首个非零数字写起，其余组四位都写（前导零按零处理）。
+        let highest = if k == top { g.ilog10() } else { 3 };
+        let lowest = (0..=3).find(|&p| digit_at(p) != 0).unwrap_or(0);
+        for p in (0..=highest).rev() {
+            let d = digit_at(p);
+            if d == 0 {
+                if style.korean || p > lowest {
+                    parts.push(LonghandPart::Zero);
+                }
+                continue;
+            }
+            let has_marker = p > 0 || k > 0;
+            let omit = style.informal
+                && if style.korean {
+                    d == 1 && has_marker
+                } else {
+                    p == 1 && (10..20).contains(&g)
+                };
+            if !omit {
+                parts.push(LonghandPart::Digit(d));
+            }
+            if p > 0 {
+                parts.push(LonghandPart::Unit(p as usize - 1));
             }
         }
-        last = a;
+        if k > 0 {
+            parts.push(LonghandPart::Group(k - 1));
+            if !style.korean && g % 1000 == 0 {
+                parts.push(LonghandPart::Zero);
+            }
+        }
     }
-    if (chinese && last == DIGIT0) || out.last() == Some(&' ') {
+    let mut out = String::new();
+    let mut prev = None;
+    for &part in &parts {
+        match part {
+            LonghandPart::Digit(d) => out.push(style.digits[d as usize]),
+            LonghandPart::Unit(u) => out.push(style.units[u]),
+            LonghandPart::Group(g) => {
+                out.push(style.groups[g]);
+                if style.korean {
+                    out.push(' ');
+                }
+            }
+            LonghandPart::Zero => {
+                if !style.korean && prev != Some(LonghandPart::Zero) {
+                    out.push(style.digits[0]);
+                }
+            }
+        }
+        prev = Some(part);
+    }
+    if style.korean {
+        if out.ends_with(' ') {
+            out.pop();
+        }
+    } else if prev == Some(LonghandPart::Zero) {
         out.pop();
     }
-    out.into_iter().collect()
+    out
 }
 
-fn hebrew_under_1000(mut number: u32, out: &mut String) {
-    let push = |out: &mut String, c: u32| out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
-    for _ in 0..number / 400 {
-        push(out, 1511 + 3);
-    }
-    number %= 400;
-    if number / 100 != 0 {
-        push(out, 1511 + number / 100 - 1);
-    }
-    number %= 100;
-    if number == 15 || number == 16 {
-        push(out, 1487 + 9);
-        push(out, 1487 + number - 9);
-    } else {
-        const TENS: [u32; 9] = [1497, 1499, 1500, 1502, 1504, 1505, 1506, 1508, 1510];
-        if number / 10 != 0 {
-            push(out, TENS[(number / 10 - 1) as usize]);
-        }
-        if number % 10 != 0 {
-            push(out, 1487 + number % 10);
+/// 规范 §3.1.6 的 additive 算法，用于下面几张按规范 `additive-symbols` 写出的表。
+fn additive_from(mut value: u32, table: &[(u32, &str)], out: &mut String) {
+    for &(weight, symbol) in table {
+        while value >= weight {
+            out.push_str(symbol);
+            value -= weight;
         }
     }
 }
 
+/// CSS Counter Styles 3 §6.1 `hebrew` 的 `additive-symbols` 中 1–999 的部分（15–19 规范单列，
+/// 使 15、16 写作 9+6、9+7）。
+const HEBREW_BELOW_1000: [(u32, &str); 27] = [
+    (400, "\u{05EA}"),
+    (300, "\u{05E9}"),
+    (200, "\u{05E8}"),
+    (100, "\u{05E7}"),
+    (90, "\u{05E6}"),
+    (80, "\u{05E4}"),
+    (70, "\u{05E2}"),
+    (60, "\u{05E1}"),
+    (50, "\u{05E0}"),
+    (40, "\u{05DE}"),
+    (30, "\u{05DC}"),
+    (20, "\u{05DB}"),
+    (19, "\u{05D9}\u{05D8}"),
+    (18, "\u{05D9}\u{05D7}"),
+    (17, "\u{05D9}\u{05D6}"),
+    (16, "\u{05D8}\u{05D6}"),
+    (15, "\u{05D8}\u{05D5}"),
+    (10, "\u{05D9}"),
+    (9, "\u{05D8}"),
+    (8, "\u{05D7}"),
+    (7, "\u{05D6}"),
+    (6, "\u{05D5}"),
+    (5, "\u{05D4}"),
+    (4, "\u{05D3}"),
+    (3, "\u{05D2}"),
+    (2, "\u{05D1}"),
+    (1, "\u{05D0}"),
+];
+
+/// 希伯来数字。规范按 additive 定义到 10999；Chrome 的范围是 0–999999：0 写作「אפס」，
+/// 1000 以上写作「千位部分 + 格雷什 U+05F3 + 余下部分」，两部分都用 1–999 的写法。
 fn hebrew(number: u32) -> Option<String> {
     if number > 999_999 {
         return None;
@@ -1574,98 +1614,144 @@ fn hebrew(number: u32) -> Option<String> {
         return Some("\u{05D0}\u{05E4}\u{05E1}".into());
     }
     let mut out = String::new();
-    if number <= 999 {
-        hebrew_under_1000(number, &mut out);
-    } else {
-        hebrew_under_1000(number / 1000, &mut out);
+    if number >= 1000 {
+        additive_from(number / 1000, &HEBREW_BELOW_1000, &mut out);
         out.push('\u{05F3}');
-        hebrew_under_1000(number % 1000, &mut out);
     }
+    additive_from(number % 1000, &HEBREW_BELOW_1000, &mut out);
     Some(out)
 }
 
-fn armenian_under_10000(number: u32, upper: bool, circumflex: bool, out: &mut String) {
-    let lower = if upper { 0 } else { 0x30 };
-    let mut push = |c: u32| {
-        out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
-        if circumflex {
-            out.push('\u{0302}');
+/// CSS Counter Styles 3 §6.1 `upper-armenian` 的 `additive-symbols`：千、百、十、个位各九个字母，
+/// 依次是 U+054C–U+0554、U+0543–U+054B、U+053A–U+0542、U+0531–U+0539（`lower-armenian` 各加 0x30）。
+fn armenian_below_10000(number: u32, upper: bool, combining: Option<char>, out: &mut String) {
+    let case = if upper { 0 } else { 0x30 };
+    for (scale, first) in [(1000, 0x054C), (100, 0x0543), (10, 0x053A), (1, 0x0531)] {
+        let d = (number / scale) % 10;
+        if d != 0 {
+            out.push(char::from_u32(first + case + d - 1).unwrap_or('\u{fffd}'));
+            if let Some(mark) = combining {
+                out.push(mark);
+            }
         }
-    };
-    let thousands = number / 1000;
-    if thousands != 0 {
-        if thousands == 7 {
-            push(0x0552 + lower);
-        } else {
-            push(0x054C - 1 + lower + thousands);
-        }
-    }
-    let hundreds = (number / 100) % 10;
-    if hundreds != 0 {
-        push(0x0543 - 1 + lower + hundreds);
-    }
-    let tens = (number / 10) % 10;
-    if tens != 0 {
-        push(0x053A - 1 + lower + tens);
-    }
-    let ones = number % 10;
-    if ones != 0 {
-        push(0x0531 - 1 + lower + ones);
     }
 }
 
+/// 亚美尼亚数字。规范到 9999；Chrome 到 99999999：万以上的部分同样写法，每个字母后加
+/// U+0302 组合抑扬符表示乘一万。
 fn armenian(number: u32, upper: bool) -> Option<String> {
     if number == 0 || number > 99_999_999 {
         return None;
     }
     let mut out = String::new();
-    armenian_under_10000(number / 10000, upper, true, &mut out);
-    armenian_under_10000(number % 10000, upper, false, &mut out);
+    armenian_below_10000(number / 10_000, upper, Some('\u{0302}'), &mut out);
+    armenian_below_10000(number % 10_000, upper, None, &mut out);
     Some(out)
 }
 
-/// CSS Counter Styles 3 §7.2 / Blink `EthiopicNumericAlgorithm`。
-fn ethiopic(mut value: u32) -> Option<String> {
-    const HUNDRED: char = '\u{137B}';
-    const TEN_THOUSAND: char = '\u{137C}';
-    let unit = |d: u32| char::from_u32(0x1369 + d - 1).unwrap_or('\u{fffd}');
-    let ten = |d: u32| char::from_u32(0x1372 + d - 1).unwrap_or('\u{fffd}');
+/// CSS Counter Styles 3 §7.2 `ethiopic-numeric` 的算法：
+/// 1. 1 写作 ፩；
+/// 2. 从低位起两位一组，组号从 0 起；
+/// 3. 组值为 0、或最高组的值为 1、或奇数组的值为 1 时，去掉这组的数字（组仍保留）；
+/// 4. 剩下的十位、个位换成 U+1372–U+137A、U+1369–U+1371；
+/// 5. 奇数组（原值非 0）后加 ፻（U+137B），除 0 号外的偶数组后加 ፼（U+137C）；
+/// 6. 从高位组到低位组连起来。
+fn ethiopic(value: u32) -> Option<String> {
     if value == 0 {
         return None;
     }
-    if value < 10 {
-        return Some(unit(value).to_string());
+    if value == 1 {
+        return Some("\u{1369}".into());
     }
-    let mut out: Vec<char> = Vec::new();
-    let mut odd = false;
-    while value > 0 {
-        let group = value % 100;
-        value /= 100;
-        if !odd {
-            out.push(TEN_THOUSAND);
-        } else if group != 0 {
-            out.push(HUNDRED);
-        }
-        let most_significant = value == 0;
-        let remove = group == 0 || (group == 1 && most_significant) || (group == 1 && odd);
-        if !remove {
-            if group % 10 != 0 {
-                out.push(unit(group % 10));
-            }
-            if group / 10 != 0 {
-                out.push(ten(group / 10));
-            }
-        }
-        odd = !odd;
+    let mut pairs = Vec::new();
+    let mut rest = value;
+    while rest > 0 {
+        pairs.push(rest % 100);
+        rest /= 100;
     }
-    out.reverse();
-    out.pop();
-    Some(out.into_iter().collect())
+    let top = pairs.len() - 1;
+    let mut out = String::new();
+    for (index, &pair) in pairs.iter().enumerate().rev() {
+        let odd = index % 2 == 1;
+        let drop = pair == 0 || (pair == 1 && (index == top || odd));
+        if !drop {
+            if pair / 10 != 0 {
+                out.push(char::from_u32(0x1372 + pair / 10 - 1).unwrap_or('\u{fffd}'));
+            }
+            if pair % 10 != 0 {
+                out.push(char::from_u32(0x1369 + pair % 10 - 1).unwrap_or('\u{fffd}'));
+            }
+        }
+        if odd && pair != 0 {
+            out.push('\u{137B}');
+        } else if !odd && index != 0 {
+            out.push('\u{137C}');
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 复杂 system 的取样：0–120000 全部、按万进分组拼出的边界组合与伪随机大数。
+    fn complex_samples() -> Vec<u32> {
+        let mut out: Vec<u32> = (0..=120_000).collect();
+        let mut group: Vec<u32> = (0..=21).collect();
+        for c in [100, 110, 1000, 1010, 1100, 2000] {
+            group.extend(c - 1..=c + 1);
+        }
+        group.push(9999);
+        // 最高组不超过 42（输入至多 2^32 - 1）。
+        for &a in group.iter().filter(|&&a| a <= 42) {
+            for &b in &group {
+                for &c in &group {
+                    out.push(a * 100_000_000 + b * 10_000 + c);
+                }
+            }
+        }
+        let mut x: u32 = 0x2545_f491;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            out.push(x >> 1);
+        }
+        out.push(1 << 31);
+        out
+    }
+
+    /// 复杂 system（中文 / 韩文长写、希伯来、亚美尼亚、埃塞俄比亚）在取样上全部输出的 FNV-1a 64 摘要：
+    /// 按规范独立改写前后逐位相同的证据；摘要变了说明这些计数器的输出变了。
+    #[test]
+    fn complex_systems_output_is_unchanged() {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |s: Option<String>| {
+            let bytes = s.map_or_else(|| vec![0xff], String::into_bytes);
+            for b in bytes.into_iter().chain([0]) {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for v in complex_samples() {
+            for style in [
+                &SIMP_CHINESE_INFORMAL,
+                &SIMP_CHINESE_FORMAL,
+                &TRAD_CHINESE_INFORMAL,
+                &TRAD_CHINESE_FORMAL,
+                &KOREAN_HANGUL_FORMAL,
+                &KOREAN_HANJA_INFORMAL,
+                &KOREAN_HANJA_FORMAL,
+            ] {
+                feed(Some(longhand(v, style)));
+            }
+            feed(hebrew(v));
+            feed(armenian(v, false));
+            feed(armenian(v, true));
+            feed(ethiopic(v));
+        }
+        assert_eq!(hash, 0x08aa_2b0d_4646_4388);
+    }
 
     fn rule(name: &str, decls: &[(&str, &str)]) -> CounterStyleRule {
         let d: Vec<(String, String)> = decls
@@ -1720,7 +1806,7 @@ mod tests {
             "貳仟零貳拾陸"
         );
         assert_eq!(m.representation("cjk-ideographic", 15), "十五");
-        // Blink 不限 range：10000 仍按四位一组生成（CfT 158 实测 cjk-ideographic 10000 为两字）。
+        // Chrome 不限 range：10000 仍按万进写出（CfT 158 实测 cjk-ideographic 10000 为两字）。
         assert_eq!(m.representation("trad-chinese-informal", 10000), "一萬");
         assert_eq!(m.representation("simp-chinese-informal", -10000), "负一万");
         // 日文两种是 additive，range -9999..9999 之外回退 cjk-decimal。
