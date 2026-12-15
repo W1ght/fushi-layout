@@ -157,7 +157,7 @@ fn bounds(r: &Bounds) -> [f64; 4] {
     [r.x, r.y, r.width, r.height]
 }
 
-/// 同尺寸 PNG 无需插值；按预乘 RGBA8 做 source-over，保留低透明度阴影的整数覆盖率。
+/// 同尺寸 PNG 无需插值；按预乘 RGBA8 做 source-over（[`layers::src_over_s32a`]），保留低透明度阴影的整数覆盖率。
 fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
     let sx = x.saturating_neg().max(0) as usize;
     let sy = y.saturating_neg().max(0) as usize;
@@ -179,15 +179,9 @@ fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
         let source = &src.data()[i..i + 4 * width];
         let target = &mut data[j..j + 4 * width];
         for (s, d) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
-            match s[3] {
-                0 => {}
-                255 => d.copy_from_slice(s),
-                alpha => {
-                    let inverse = 256 - u16::from(alpha);
-                    for c in 0..4 {
-                        d[c] = s[c] + ((u16::from(d[c]) * inverse) >> 8) as u8;
-                    }
-                }
+            // 预乘输入下 alpha 为 0 的源全零，跳过与混合结果相同。
+            if s[3] != 0 {
+                layers::src_over_s32a(d, [s[0], s[1], s[2], s[3]]);
             }
         }
     }
@@ -1694,6 +1688,26 @@ mod tests {
         // 边框带（设备 y ≈ 2）中段：红背景 + 半透明蓝。
         let band = out.pixel(9, 2).unwrap();
         assert!(band.red() > 0 && band.blue() > 0);
+    }
+
+    #[test]
+    fn shared_src_over_matches_the_former_native_png_blend() {
+        // image_at 原先的逐通道式：alpha 255 直接复制，其余 s + ((d·(256 − a)) >> 8)。
+        // 预乘输入（s ≤ a）下与 layers::src_over_s32a 逐值相同。
+        for a in 1..=255_u16 {
+            for c in 0..=a {
+                for d in 0..=255_u16 {
+                    let former = if a == 255 {
+                        c as u8
+                    } else {
+                        (c + ((d * (256 - a)) >> 8)) as u8
+                    };
+                    let mut px = [d as u8, 0, 0, 255];
+                    layers::src_over_s32a(&mut px, [c as u8, 0, 0, a as u8]);
+                    assert_eq!(px[0], former, "a={a} c={c} d={d}");
+                }
+            }
+        }
     }
 
     #[test]

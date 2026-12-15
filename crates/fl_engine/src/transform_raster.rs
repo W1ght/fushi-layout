@@ -14,8 +14,10 @@
 use fl_engine::{
     fonts::LoadedFont,
     fragments::Rect as Bounds,
-    frame::{Affine, BoxBleed, Clip, Command, DropShadow, FilterOp, PathVerb},
-    transform3d::{projective_inverse, projective_mul, Projective, PROJECTIVE_IDENTITY},
+    frame::{affine, Affine, BoxBleed, Command, DropShadow, FilterOp},
+    transform3d::{
+        projective_inverse, projective_mul, projective_rect_bounds, Projective, PROJECTIVE_IDENTITY,
+    },
 };
 use tiny_skia::{Pixmap, Transform};
 
@@ -136,19 +138,14 @@ impl Space {
     /// 行列式绝对值的平方根缩放（与 `subframe_paint` 相同：平移、等比缩放、旋转下精确，
     /// 非等比缩放与斜切下按面积等效的各向同性半径表达）。
     pub(crate) fn map_shadows(&self, shadows: &[DropShadow]) -> Vec<DropShadow> {
+        let m = self.affine();
+        shadows.iter().map(|s| affine::map_shadow(&m, s)).collect()
+    }
+
+    /// 仿射部分，按 `[a, b, c, d, e, f]`（`x' = a·x + c·y + e`）排列。
+    fn affine(&self) -> Affine {
         let m = &self.0;
-        let k = (m[0] * m[4] - m[1] * m[3]).abs().sqrt();
-        shadows
-            .iter()
-            .map(|s| {
-                let [dx, dy] = s.offset;
-                DropShadow {
-                    offset: [m[0] * dx + m[1] * dy, m[3] * dx + m[4] * dy],
-                    blur: s.blur * k,
-                    color: s.color,
-                }
-            })
-            .collect()
+        [m[0], m[3], m[1], m[4], m[2], m[5]]
     }
 
     /// 滤镜函数映射到画布 CSS px（`push_effect` 的滤镜与背景滤镜在局部坐标里）：
@@ -156,33 +153,8 @@ impl Space {
     /// [`Space::map_shadows`] 的面积等效半径；`drop-shadow()` 同投影；SVG 滤镜的用户空间原点
     /// 按完整仿射映射（滤镜图本身仍按 DPR 栅格化，不随旋转、斜切变形）。
     pub(crate) fn map_filters(&self, ops: &[FilterOp]) -> Vec<FilterOp> {
-        let m = &self.0;
-        let axis = m[1] == 0. && m[3] == 0.;
-        let k = (m[0] * m[4] - m[1] * m[3]).abs().sqrt();
-        ops.iter()
-            .map(|op| match op {
-                FilterOp::Matrix { values } => FilterOp::Matrix {
-                    values: values.clone(),
-                },
-                FilterOp::Blur { std_dev: [a, b] } => FilterOp::Blur {
-                    std_dev: if axis {
-                        [a * m[0].abs(), b * m[4].abs()]
-                    } else {
-                        [a * k, b * k]
-                    },
-                },
-                FilterOp::DropShadow { shadow } => FilterOp::DropShadow {
-                    shadow: self.map_shadows(std::slice::from_ref(shadow))[0],
-                },
-                FilterOp::Svg {
-                    resource,
-                    origin: [x, y],
-                } => FilterOp::Svg {
-                    resource: *resource,
-                    origin: [m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]],
-                },
-            })
-            .collect()
+        let m = self.affine();
+        ops.iter().map(|op| affine::map_filter(&m, op)).collect()
     }
 
     /// 局部矩形（可带裁剪自身的仿射）映射到画布 CSS px 后的轴对齐包围盒。
@@ -395,13 +367,11 @@ fn scaling(kx: f64, ky: f64) -> Projective {
 /// 带仿射的裁剪把轴变换并进仿射；投影偏移按轴缩放、模糊按 √(sx·sy)（见 [`Space::map_shadows`]）；
 /// 描边的线宽与虚线段长按 √(sx·sy) 缩放，只在等比时精确（绘制端在非等比空间里改用矩阵描边）。
 pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
-    let rect = |r: &Bounds| Bounds {
-        x: r.x * sx + tx,
-        y: r.y * sy + ty,
-        width: r.width * sx,
-        height: r.height * sy,
-    };
-    let radii = |r: &[[f64; 2]; 4]| r.map(|[h, v]| [h * sx, v * sy]);
+    // 正缩放加平移是 `subframe_paint` 轴对齐仿射的特例，几何公式共用 [`affine`]。
+    let m: Affine = [sx, 0., 0., sy, tx, ty];
+    let rect = |r: &Bounds| affine::axis_rect(&m, r);
+    let radii = |r: &[[f64; 2]; 4]| affine::axis_radii(&m, r);
+    let widths_of = |w: [f64; 4]| affine::axis_widths(&m, w);
     match cmd {
         Command::Box {
             rect: r,
@@ -414,15 +384,15 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
         } => Command::Box {
             rect: rect(r),
             radii: radii(k),
-            widths: widths.map(|[t, r, b, l]| [t * sy, r * sx, b * sy, l * sx]),
+            widths: widths.map(widths_of),
             color: *color,
             // 渗色规避的内缩宽度与边框宽度一样按轴缩放；`transformed` 原样保留。
             bleed: bleed.map(|b| match b {
                 BoxBleed::ShrinkBackground {
-                    widths: [t, r, b, l],
+                    widths: shrink,
                     fraction,
                 } => BoxBleed::ShrinkBackground {
-                    widths: [t * sy, r * sx, b * sy, l * sx],
+                    widths: widths_of(shrink),
                     fraction,
                 },
                 other => other,
@@ -468,57 +438,43 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             font_weight,
             color,
             width,
-            linear: [a, b, c, d],
+            linear,
             glyphs,
             source,
-        } => Command::GlyphStroke {
-            source: *source,
-            font: *font,
-            font_size: *font_size,
-            font_weight: *font_weight,
-            color: *color,
-            width: *width,
-            linear: [a * sx, b * sy, c * sx, d * sy],
-            glyphs: glyphs
-                .iter()
-                .map(|g| {
-                    let mut g = g.clone();
-                    g.x = g.x * sx + tx;
-                    g.y = g.y * sy + ty;
-                    g.x_advance *= sx;
-                    g.y_advance *= sy;
-                    g
-                })
-                .collect(),
-        },
+        } => {
+            let (linear, glyphs) = affine::map_glyphs(&m, *linear, glyphs);
+            Command::GlyphStroke {
+                source: *source,
+                font: *font,
+                font_size: *font_size,
+                font_weight: *font_weight,
+                color: *color,
+                width: *width,
+                linear,
+                glyphs,
+            }
+        }
         Command::GlyphRun {
             font,
             font_size,
             font_weight,
             color,
-            linear: [a, b, c, d],
+            linear,
             glyphs,
             source,
-        } => Command::GlyphRun {
-            source: *source,
-            font: *font,
-            font_size: *font_size,
-            font_weight: *font_weight,
-            color: *color,
+        } => {
             // 字形偏移 (a·x + c·y, b·x + d·y) 的两个分量分别按 sx、sy 缩放。
-            linear: [a * sx, b * sy, c * sx, d * sy],
-            glyphs: glyphs
-                .iter()
-                .map(|g| {
-                    let mut g = g.clone();
-                    g.x = g.x * sx + tx;
-                    g.y = g.y * sy + ty;
-                    g.x_advance *= sx;
-                    g.y_advance *= sy;
-                    g
-                })
-                .collect(),
-        },
+            let (linear, glyphs) = affine::map_glyphs(&m, *linear, glyphs);
+            Command::GlyphRun {
+                source: *source,
+                font: *font,
+                font_size: *font_size,
+                font_weight: *font_weight,
+                color: *color,
+                linear,
+                glyphs,
+            }
+        }
         Command::Push {
             opacity,
             clip,
@@ -526,7 +482,7 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             transformed,
         } => Command::Push {
             opacity: *opacity,
-            clip: clip.as_ref().map(|c| clip_axis(c, [sx, sy, tx, ty])),
+            clip: clip.as_ref().map(|c| affine::map_clip(&m, c)),
             fold: *fold,
             transformed: *transformed,
         },
@@ -537,31 +493,13 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             fill_rule,
             path,
             antialias,
-        } => {
-            let p = |[x, y]: [f64; 2]| [x * sx + tx, y * sy + ty];
-            Command::PushPath {
-                fill_rule: *fill_rule,
-                path: path
-                    .iter()
-                    .map(|verb| match *verb {
-                        PathVerb::Move { to } => PathVerb::Move { to: p(to) },
-                        PathVerb::Line { to } => PathVerb::Line { to: p(to) },
-                        PathVerb::Quad { ctrl, to } => PathVerb::Quad {
-                            ctrl: p(ctrl),
-                            to: p(to),
-                        },
-                        PathVerb::Cubic { ctrl, to } => PathVerb::Cubic {
-                            ctrl: ctrl.map(p),
-                            to: p(to),
-                        },
-                        PathVerb::Close => PathVerb::Close,
-                    })
-                    .collect(),
-                antialias: *antialias,
-            }
-        }
+        } => Command::PushPath {
+            fill_rule: *fill_rule,
+            path: affine::map_path(&m, path),
+            antialias: *antialias,
+        },
         Command::PushOutside { clip } => Command::PushOutside {
-            clip: clip_axis(clip, [sx, sy, tx, ty]),
+            clip: affine::map_clip(&m, clip),
         },
         Command::PushEffect {
             opacity,
@@ -576,7 +514,7 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
                 blend: *blend,
                 filter: space.map_filters(filter),
                 backdrop: space.map_filters(backdrop),
-                clip: clip.as_ref().map(|c| clip_axis(c, [sx, sy, tx, ty])),
+                clip: clip.as_ref().map(|c| affine::map_clip(&m, c)),
             }
         }
         Command::Stroke {
@@ -608,27 +546,6 @@ pub(crate) fn map_axis(cmd: &Command, [sx, sy, tx, ty]: [f64; 4]) -> Command {
             layer: *layer,
         },
         Command::Pop => Command::Pop,
-    }
-}
-
-/// 裁剪按轴变换映射：不带仿射时直接映射矩形与圆角；带仿射时把轴变换并进仿射，局部圆角矩形不动。
-fn clip_axis(c: &Clip, [sx, sy, tx, ty]: [f64; 4]) -> Clip {
-    match c.transform {
-        Some([a, b, cc, d, e, f]) => Clip {
-            rect: c.rect,
-            radii: c.radii,
-            transform: Some([sx * a, sy * b, sx * cc, sy * d, sx * e + tx, sy * f + ty]),
-        },
-        None => Clip {
-            rect: Bounds {
-                x: c.rect.x * sx + tx,
-                y: c.rect.y * sy + ty,
-                width: c.rect.width * sx,
-                height: c.rect.height * sy,
-            },
-            radii: c.radii.map(|[h, v]| [h * sx, v * sy]),
-            transform: None,
-        },
     }
 }
 

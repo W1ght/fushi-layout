@@ -67,16 +67,16 @@ pub(crate) fn compose(outer: Affine, inner: Affine) -> Affine {
     ]
 }
 
-fn axis_aligned(m: &Affine) -> bool {
+pub fn axis_aligned(m: &Affine) -> bool {
     m[1] == 0. && m[2] == 0.
 }
 
-fn point(m: &Affine, x: f64, y: f64) -> [f64; 2] {
+pub fn point(m: &Affine, x: f64, y: f64) -> [f64; 2] {
     [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
 }
 
 /// 字形原点经复合仿射映射，线性变换与仿射的线性部分复合（轴对齐时逐轴缩放）。
-fn map_glyphs(
+pub fn map_glyphs(
     m: &Affine,
     linear: Linear,
     glyphs: &[PositionedGlyph],
@@ -137,7 +137,7 @@ pub(crate) fn mirror_corners(mut radii: Radii, [x, y]: [bool; 2]) -> Radii {
 }
 
 /// 轴对齐仿射下的矩形；镜像后仍取正宽高。不镜像时与逐项 `e + x*a`、`w*a` 的旧映射逐位相同。
-fn axis_rect(m: &Affine, r: &Rect) -> Rect {
+pub fn axis_rect(m: &Affine, r: &Rect) -> Rect {
     let [a, _, _, d, e, f] = *m;
     let (x, width) = if a < 0. {
         (e + (r.x + r.width) * a, r.width * -a)
@@ -157,14 +157,14 @@ fn axis_rect(m: &Affine, r: &Rect) -> Rect {
     }
 }
 
-fn axis_radii(m: &Affine, radii: &Radii) -> Radii {
+pub fn axis_radii(m: &Affine, radii: &Radii) -> Radii {
     let (a, d) = (m[0], m[3]);
     let (sx, sy) = (a.abs(), d.abs());
     mirror_corners(radii.map(|[x, y]| [x * sx, y * sy]), [a < 0., d < 0.])
 }
 
 /// 边宽依次为上、右、下、左；镜像时对边互换。
-fn axis_widths(m: &Affine, [t, r, b, l]: [f64; 4]) -> [f64; 4] {
+pub fn axis_widths(m: &Affine, [t, r, b, l]: [f64; 4]) -> [f64; 4] {
     let (a, d) = (m[0], m[3]);
     let (sx, sy) = (a.abs(), d.abs());
     let mut widths = [t * sy, r * sx, b * sy, l * sx];
@@ -177,7 +177,8 @@ fn axis_widths(m: &Affine, [t, r, b, l]: [f64; 4]) -> [f64; 4] {
     widths
 }
 
-fn map_clip(m: &Affine, clip: &Clip) -> Clip {
+/// 裁剪映射：轴对齐仿射且裁剪不带自身仿射时直接映射矩形与圆角，否则把仿射复合进裁剪。
+pub fn map_clip(m: &Affine, clip: &Clip) -> Clip {
     match clip.transform {
         None if axis_aligned(m) => Clip {
             rect: axis_rect(m, &clip.rect),
@@ -190,6 +191,78 @@ fn map_clip(m: &Affine, clip: &Clip) -> Clip {
             transform: Some(compose(*m, inner.unwrap_or(AFFINE_IDENTITY))),
         },
     }
+}
+
+/// 投影映射：偏移是向量，经仿射的线性部分映射；模糊半径是标量，按线性部分行列式绝对值的
+/// 平方根缩放（见模块说明）。
+pub fn map_shadow(m: &Affine, shadow: &DropShadow) -> DropShadow {
+    let [ma, mb, mc, md, ..] = *m;
+    let scale = (ma * md - mb * mc).abs().sqrt();
+    let [dx, dy] = shadow.offset;
+    DropShadow {
+        offset: [ma * dx + mc * dy, mb * dx + md * dy],
+        blur: shadow.blur * scale,
+        color: shadow.color,
+    }
+}
+
+/// 滤镜函数的几何映射：颜色矩阵不变；`blur()` 两轴标准差在轴对齐仿射下按两轴缩放、否则按
+/// [`map_shadow`] 的面积等效半径；`drop-shadow()` 同投影；SVG 滤镜的用户空间原点按完整仿射
+/// 映射（资源下标原样保留，换图片表由调用方负责）。
+pub fn map_filter(m: &Affine, op: &FilterOp) -> FilterOp {
+    let [ma, mb, mc, md, ..] = *m;
+    match op {
+        FilterOp::Matrix { values } => FilterOp::Matrix {
+            values: values.clone(),
+        },
+        FilterOp::Blur { std_dev: [x, y] } => FilterOp::Blur {
+            std_dev: if axis_aligned(m) {
+                [x * ma.abs(), y * md.abs()]
+            } else {
+                let scale = (ma * md - mb * mc).abs().sqrt();
+                [x * scale, y * scale]
+            },
+        },
+        FilterOp::DropShadow { shadow } => FilterOp::DropShadow {
+            shadow: map_shadow(m, shadow),
+        },
+        FilterOp::Svg {
+            resource,
+            origin: [x, y],
+        } => FilterOp::Svg {
+            resource: *resource,
+            origin: point(m, *x, *y),
+        },
+    }
+}
+
+/// 路径（直线、二次与三次曲线）在仿射下逐控制点映射即精确。
+pub fn map_path(m: &Affine, path: &[PathVerb]) -> Vec<PathVerb> {
+    let map = |[x, y]: [f64; 2]| point(m, x, y);
+    path.iter()
+        .map(|verb| match *verb {
+            PathVerb::Move { to } => PathVerb::Move { to: map(to) },
+            PathVerb::Line { to } => PathVerb::Line { to: map(to) },
+            PathVerb::Quad { ctrl, to } => PathVerb::Quad {
+                ctrl: map(ctrl),
+                to: map(to),
+            },
+            PathVerb::Cubic { ctrl, to } => PathVerb::Cubic {
+                ctrl: ctrl.map(map),
+                to: map(to),
+            },
+            PathVerb::Close => PathVerb::Close,
+        })
+        .collect()
+}
+
+/// 仿射下的绘制命令几何映射：子帧嵌入与绘制端的轴对齐空间（`transform_raster::map_axis`）
+/// 共用同一份公式。
+pub mod affine {
+    pub use super::{
+        axis_aligned, axis_radii, axis_rect, axis_widths, map_clip, map_filter, map_glyphs,
+        map_path, map_shadow, point,
+    };
 }
 
 /// 圆角矩形轮廓（SVG 路径，顺时针）。任一分量为零的角按直角处理（CSS Backgrounds 3 §5.1）。
@@ -385,37 +458,11 @@ impl Scene {
     /// 旧显示列表不能表达旋转与斜切（与旋转盒一样不输出）。
     /// 子帧的滤镜函数换到本帧坐标与图片表（见模块说明）。
     fn map_filters(&mut self, images: &[String], m: &Affine, ops: &[FilterOp]) -> Vec<FilterOp> {
-        let [ma, mb, mc, md, ..] = *m;
-        let scale = (ma * md - mb * mc).abs().sqrt();
-        let axis = axis_aligned(m);
         ops.iter()
             .filter_map(|op| {
-                Some(match op {
-                    FilterOp::Matrix { values } => FilterOp::Matrix {
-                        values: values.clone(),
-                    },
-                    FilterOp::Blur { std_dev: [x, y] } => FilterOp::Blur {
-                        std_dev: if axis {
-                            [x * ma.abs(), y * md.abs()]
-                        } else {
-                            [x * scale, y * scale]
-                        },
-                    },
-                    FilterOp::DropShadow { shadow } => {
-                        let [dx, dy] = shadow.offset;
-                        FilterOp::DropShadow {
-                            shadow: DropShadow {
-                                offset: [ma * dx + mc * dy, mb * dx + md * dy],
-                                blur: shadow.blur * scale,
-                                color: shadow.color,
-                            },
-                        }
-                    }
-                    FilterOp::Svg {
-                        resource,
-                        origin: [x, y],
-                    } => {
-                        let src = images.get(*resource)?;
+                Some(match map_filter(m, op) {
+                    FilterOp::Svg { resource, origin } => {
+                        let src = images.get(resource)?;
                         let resource = match self.images.iter().position(|s| s == src) {
                             Some(i) => i,
                             None => {
@@ -423,11 +470,9 @@ impl Scene {
                                 self.images.len() - 1
                             }
                         };
-                        FilterOp::Svg {
-                            resource,
-                            origin: point(m, *x, *y),
-                        }
+                        FilterOp::Svg { resource, origin }
                     }
+                    mapped => mapped,
                 })
             })
             .collect()
@@ -489,7 +534,7 @@ impl Scene {
         // 非平移的仿射（缩放、镜像）：子帧的盒与裁剪不再在 Blink 的局部像素网格上，
         // 绘制端不做像素吸附（fl-display/2 的 `transformed`）。
         let scaled = !(m[0] == 1. && m[1] == 0. && m[2] == 0. && m[3] == 1.);
-        let [ma, mb, mc, md, ..] = m;
+        let [ma, _, _, md, ..] = m;
         let mut run = VectorRun::default();
         // 子帧命令 o 处理完后本帧命令表的长度，用来重算 ClipLayer 的命令数（镜像时丢弃的图片等
         // 会让子帧与本帧的命令不再一一对应）。
@@ -554,21 +599,8 @@ impl Scene {
                 }
                 Command::PushShadow { shadows } => {
                     run.flush(self, &m);
-                    // 投影偏移是向量，经仿射的线性部分映射；模糊半径是标量，按线性部分行列式
-                    // 绝对值的平方根缩放（见模块说明）。
-                    let scale = (ma * md - mb * mc).abs().sqrt();
                     self.commands.push(Command::PushShadow {
-                        shadows: shadows
-                            .iter()
-                            .map(|s| {
-                                let [dx, dy] = s.offset;
-                                DropShadow {
-                                    offset: [ma * dx + mc * dy, mb * dx + md * dy],
-                                    blur: s.blur * scale,
-                                    color: s.color,
-                                }
-                            })
-                            .collect(),
+                        shadows: shadows.iter().map(|s| map_shadow(&m, s)).collect(),
                     });
                 }
                 Command::PushPath {
@@ -577,26 +609,9 @@ impl Scene {
                     antialias,
                 } => {
                     run.flush(self, &m);
-                    // 路径（直线、二次与三次曲线）在仿射下逐控制点映射即精确。
-                    let map = |[x, y]: [f64; 2]| point(&m, x, y);
                     self.commands.push(Command::PushPath {
                         fill_rule: *fill_rule,
-                        path: path
-                            .iter()
-                            .map(|verb| match *verb {
-                                PathVerb::Move { to } => PathVerb::Move { to: map(to) },
-                                PathVerb::Line { to } => PathVerb::Line { to: map(to) },
-                                PathVerb::Quad { ctrl, to } => PathVerb::Quad {
-                                    ctrl: map(ctrl),
-                                    to: map(to),
-                                },
-                                PathVerb::Cubic { ctrl, to } => PathVerb::Cubic {
-                                    ctrl: ctrl.map(map),
-                                    to: map(to),
-                                },
-                                PathVerb::Close => PathVerb::Close,
-                            })
-                            .collect(),
+                        path: map_path(&m, path),
                         antialias: *antialias,
                     });
                 }

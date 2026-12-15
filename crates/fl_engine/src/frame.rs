@@ -33,6 +33,8 @@ pub mod drop_shadow;
 #[path = "subframe_paint.rs"]
 mod subframe_paint;
 pub(crate) use subframe_paint::mirror_corners;
+// 仿射下命令几何的映射公式，绘制端的轴对齐空间与子帧嵌入共用。
+pub use subframe_paint::affine;
 
 // 非实线边框按 Blink BoxBorderPainter 展开：直边的点线、虚线、双线、groove / ridge 落成填充，
 // 圆角与斜接用 fl-display/2 的多边形裁剪、圆角外裁剪和描边命令。

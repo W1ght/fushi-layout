@@ -809,7 +809,7 @@ fn alpha_mul_inv256(value: u32, alpha256: u32) -> u32 {
 /// `SkOpts::blit_row_s32a_opaque`（`src/opts/SkBlitRow_opts.h` 的 `SkPMSrcOver_SSE2` /
 /// `SkPMSrcOver_AVX2`，标量尾部 `SkPMSrcOver` 结果相同）：逐通道
 /// `d' = sat_u8(s + ((d · (256 - sa)) >> 8))`。`_mm_mullo_epi16` 的积不超过 255·256，不会回绕。
-fn src_over_s32a(dst: &mut [u8], src: [u8; 4]) {
+pub(crate) fn src_over_s32a(dst: &mut [u8], src: [u8; 4]) {
     let scale = 256 - u32::from(src[3]);
     for c in 0..4 {
         let scaled = ((u32::from(dst[c]) * scale) >> 8) as u8;
