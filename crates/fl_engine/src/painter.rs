@@ -489,6 +489,23 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     draw_on(frame, fonts, Some(Color::WHITE))
 }
 
+/// 帧入口的结构校验（两个绘制端共用）：`bleed.clip_layer` 的命令数是帧里的不可信输入，
+/// 必须落在其后的命令表之内，绘制时的结束下标 `index + 1 + n` 才不会溢出或越界。
+pub(crate) fn validate_commands(commands: &[Command]) -> Result<(), String> {
+    for (index, command) in commands.iter().enumerate() {
+        if let Command::Box {
+            bleed: Some(BoxBleed::ClipLayer { commands: n }),
+            ..
+        } = command
+        {
+            if *n > commands.len() - index - 1 {
+                return Err(format!("第 {index} 条命令的 clip_layer 越过命令表末尾"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `background` 为 `None` 时从透明画布开始（取覆盖率用）。
 fn draw_on(
     frame: &Frame,
@@ -498,6 +515,7 @@ fn draw_on(
     if !ACCEPTED_SCHEMAS.contains(&frame.schema.as_str()) {
         return Err("未知绘制协议".into());
     }
+    validate_commands(&frame.commands)?;
     let faces = frame
         .fonts
         .iter()
@@ -859,6 +877,7 @@ pub(crate) fn render(
                         else {
                             unreachable!("映射保持命令种类");
                         };
+                        // 帧入口已校验 n 不越过整帧命令表；分组内的子切片再截到切片末尾。
                         let end = (index + 1 + n).min(commands.len());
                         if let Some(draws) =
                             clip_layer_borders(&commands[index + 1..end], raw_rect, raw_radii)

@@ -1022,6 +1022,8 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
     if !ACCEPTED_SCHEMAS.contains(&frame.schema.as_str()) {
         return Err("未知绘制协议".into());
     }
+    // 与通用 CPU 端同一入口校验：clip_layer 的命令数不越过命令表末尾。
+    crate::painter::validate_commands(&frame.commands)?;
     let dpr = frame.dpr;
     let [w, h] = frame.viewport.map(|v| (v * dpr).round() as u32);
     let pixels = u64::from(w) * u64::from(h);
@@ -1321,6 +1323,7 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                     canvas.save_layer(&skia_safe::canvas::SaveLayerRec::default());
                     let _raster_pipeline = RasterPipelineSource::enter(canvas, command);
                     draw_box(canvas, dpr, *rect, [[0.; 2]; 4], None, *color);
+                    // 帧入口已校验 n 不越过命令表末尾，结束下标不会溢出。
                     clip_layer = Some((index + 1 + n, count, *rect, *radii));
                     continue;
                 }
@@ -1622,6 +1625,24 @@ mod tests {
             bleed: None,
             transformed: false,
             source: None,
+        }
+    }
+
+    #[test]
+    fn clip_layer_count_past_the_end_is_rejected_at_frame_entry() {
+        let rect = Bounds {
+            x: 1.,
+            y: 1.,
+            width: 8.,
+            height: 8.,
+        };
+        for n in [2, usize::MAX] {
+            let mut bg = fill(rect, [255, 0, 0, 255], None);
+            if let Command::Box { bleed, .. } = &mut bg {
+                *bleed = Some(BoxBleed::ClipLayer { commands: n });
+            }
+            let border = fill(rect, [0, 0, 255, 128], Some([2.; 4]));
+            assert!(draw(&sample(vec![bg, border]), &FontRegistry::new()).is_err());
         }
     }
 
