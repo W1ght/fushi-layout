@@ -23,6 +23,7 @@ use tiny_skia::{Pixmap, Transform};
 
 /// 一次绘制共享的资源与画布参数。
 pub(crate) struct Target<'a> {
+    pub cache: Option<&'a crate::RasterCache>,
     pub images: &'a [String],
     pub faces: &'a [&'a LoadedFont],
     /// 帧里的字体条目（与 `faces` 同下标），带合成粗体等协议字段。

@@ -97,6 +97,7 @@ pub struct Snapshot {
     pub text: text::Model,
     scroll_plan: Option<fl_engine::ScrollPlan>,
     layout_revision: u64,
+    rasters: fl_engine::RasterCache,
 }
 
 impl Snapshot {
@@ -115,6 +116,7 @@ impl Snapshot {
             fonts: self.fonts.clone(),
             scroll_plan: self.scroll_plan.clone(),
             layout_revision: self.layout_revision,
+            rasters: self.rasters.clone(),
         })
     }
 }
@@ -151,6 +153,7 @@ fn render(
     view: View,
     version: Version,
     scroll: [f64; 2],
+    rasters: fl_engine::RasterCache,
 ) -> Result<Snapshot, Error> {
     let opts = RenderOptions {
         case_id: format!("host/{}", version.document),
@@ -184,6 +187,7 @@ fn render(
         .map_err(Error::Render)?;
     Ok(Snapshot {
         layout_revision: version.revision,
+        rasters,
         scroll_plan,
         text: text::Model::build(&parsed.dom, &layout.layout_dump.root, &styles),
         version,
@@ -281,7 +285,7 @@ impl Session {
             document,
             revision: 0,
         };
-        let snapshot = render(&parsed, &root, view, version, [0., 0.])?;
+        let snapshot = render(&parsed, &root, view, version, [0., 0.], Default::default())?;
         let reply = prepare(&snapshot)?;
         self.document = Some(Document {
             parsed,
@@ -374,7 +378,14 @@ impl Session {
         };
         let snapshot = match projected {
             Some(snapshot) => snapshot,
-            None => render(&doc.parsed, &doc.root, view, next, scroll)?,
+            None => render(
+                &doc.parsed,
+                &doc.root,
+                view,
+                next,
+                scroll,
+                doc.snapshot.rasters.clone(),
+            )?,
         };
         let reply = prepare(&snapshot)?;
         self.document.as_mut().ok_or(Error::Empty)?.snapshot = snapshot;
@@ -562,7 +573,15 @@ mod tests {
             v = s.scroll_to(v, offset).unwrap();
             assert_ne!(v, previous);
             let doc = s.current(v).unwrap();
-            let full = render(&doc.parsed, &doc.root, view.clone(), v, offset).unwrap();
+            let full = render(
+                &doc.parsed,
+                &doc.root,
+                view.clone(),
+                v,
+                offset,
+                Default::default(),
+            )
+            .unwrap();
             let fast = s.snapshot(v).unwrap();
             assert_eq!(fast.layout.script_geometry.viewport_scroll, offset);
             assert_eq!(fast.layout.layout_dump, full.layout.layout_dump);

@@ -183,3 +183,44 @@ fn a_float_is_above_in_flow_block_backgrounds_but_below_positioned_content() {
     assert_eq!(hit(140., 12.), "1/0/2");
     assert_eq!(hit(50., 30.), "1/0/1");
 }
+
+#[test]
+fn cached_rasters_match_direct_paint_after_reflow_and_document_replacement() {
+    fn compare(s: &Session, v: fl_host::Version) -> Vec<u8> {
+        let snap = s.snapshot(v).unwrap();
+        let direct = fl_engine::rasterize(&snap.frame, &snap.fonts)
+            .unwrap()
+            .encode_png()
+            .unwrap();
+        assert!(snap.png().unwrap() == direct);
+        assert!(snap.png().unwrap() == direct);
+        direct
+    }
+    let mut s = Session::default();
+    let html = r#"<!doctype html><style>body{margin:0;height:800px;background:linear-gradient(#023,#fa7)}img{width:50vw;height:35px;opacity:.65}</style>
+        <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='30'%3E%3Crect width='20' height='20' fill='red'/%3E%3C/svg%3E">"#;
+    let mut view = View {
+        width: 180.,
+        height: 150.,
+        ..Default::default()
+    };
+    let v = s
+        .load_package(html, Arc::new(Book::default()), view.clone())
+        .unwrap();
+    let first = compare(&s, v);
+    let v = s.scroll_to(v, [0., 12.]).unwrap();
+    assert!(first != compare(&s, v));
+    let v = s.scroll_to(v, [0., 0.]).unwrap();
+    assert!(first == compare(&s, v));
+    view.dpr = 2.;
+    let v = s.reflow(v, view.clone()).unwrap();
+    let red = compare(&s, v);
+    let v = s
+        .load_package(
+            &html.replace("red", "blue"),
+            Arc::new(Book::default()),
+            view,
+        )
+        .unwrap();
+    assert!(red != compare(&s, v));
+}

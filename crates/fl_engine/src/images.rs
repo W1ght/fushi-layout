@@ -370,6 +370,20 @@ impl Image {
         }
     }
 
+    pub(crate) fn into_bitmap(
+        self,
+        width: u32,
+        height: u32,
+    ) -> Result<crate::raster_cache::Bitmap, String> {
+        use crate::raster_cache::Bitmap;
+        match self.0 {
+            Source::Png(bitmap) if bitmap.width() == width && bitmap.height() == height => {
+                Ok(Bitmap::Native(bitmap))
+            }
+            _ => self.rasterize(width, height).map(Bitmap::Rendered),
+        }
+    }
+
     /// 原尺寸 PNG 保留已解码的预乘通道；SVG 与缩放图片仍走栅格化。
     pub fn native_png(&self, width: u32, height: u32) -> Option<&Pixmap> {
         match &self.0 {

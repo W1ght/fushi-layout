@@ -293,6 +293,7 @@ fn publish(session: &mut Session, version: Version, html: &str) -> Result<Reply,
         doc.snapshot.view.clone(),
         next,
         [0., 0.],
+        doc.snapshot.rasters.clone(),
     )?;
     // 当帧使用脚本序列化的滚动值。后续重排从最新快照取偏移，防止旧属性覆盖零位置。
     parsed

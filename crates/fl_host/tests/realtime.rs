@@ -106,3 +106,20 @@ fn suspended_clock_cannot_leak_click_privileges_into_timers() {
     assert!(later.metadata.get("action").is_none());
     assert!(later.png == reference(100));
 }
+
+#[test]
+fn replacing_the_same_image_slot_does_not_reuse_old_pixels() {
+    let mut host = Endpoint::interactive(Arc::new(Empty));
+    let mut oracle = Endpoint::package(Arc::new(Empty));
+    let picture = r#"<!doctype html><style>body{margin:0;background:#5ab}img{width:96px;height:42px;opacity:.7}</style><img id="art" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E%3Ccircle cx='14' cy='16' r='11' fill='red'/%3E%3C/svg%3E">"#;
+    let red = load(&mut oracle, picture, "load").png;
+    let blue = load(&mut oracle, &picture.replace("red", "blue"), "load").png;
+    assert!(red != blue);
+    let live=format!("{picture}<script>const art=document.getElementById('art'), first=art.src;setTimeout(()=>art.src=first.replace('red','blue'),50);setTimeout(()=>art.src=first,100);</script>");
+    let mut page = load(&mut host, &live, "load_realtime");
+    assert!(page.png == red);
+    for (ms, expected) in [(30, &red), (50, &blue), (80, &blue), (100, &red)] {
+        page = tick(&mut host, &page, ms).unwrap();
+        assert!(&page.png == expected, "资源更新时刻 {ms}");
+    }
+}

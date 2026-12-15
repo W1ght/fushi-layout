@@ -207,6 +207,7 @@ fn composite_in_space(
             render(
                 local,
                 &transform_raster::Target {
+                    cache: target.cache,
                     images: target.images,
                     faces: target.faces,
                     keys: target.keys,
@@ -532,7 +533,15 @@ fn draw_raster_pipeline(
 }
 
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
-    draw_on(frame, fonts, Some(Color::WHITE))
+    draw_on(frame, fonts, Some(Color::WHITE), None)
+}
+
+pub(crate) fn draw_cached(
+    frame: &Frame,
+    fonts: &FontRegistry,
+    cache: &crate::RasterCache,
+) -> Result<Pixmap, String> {
+    draw_on(frame, fonts, Some(Color::WHITE), Some(cache))
 }
 
 /// 帧入口的结构校验（两个绘制端共用）：`bleed.clip_layer` 的命令数是帧里的不可信输入，
@@ -557,6 +566,7 @@ fn draw_on(
     frame: &Frame,
     fonts: &FontRegistry,
     background: Option<Color>,
+    cache: Option<&crate::RasterCache>,
 ) -> Result<Pixmap, String> {
     if !ACCEPTED_SCHEMAS.contains(&frame.schema.as_str()) {
         return Err("未知绘制协议".into());
@@ -573,6 +583,7 @@ fn draw_on(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let target = transform_raster::Target {
+        cache,
         images: &frame.images,
         faces: &faces,
         keys: &frame.fonts,
@@ -961,12 +972,23 @@ pub(crate) fn render(
                 );
                 if iw > 0 && ih > 0 {
                     let src = target.images.get(*resource).ok_or("图片索引越界")?;
-                    let image = Image::from_data_url(src)?;
-                    if let Some(bitmap) = image.native_png(iw, ih) {
-                        image_at(&mut surface, bitmap, x, y);
-                        continue;
-                    }
-                    let image = image.rasterize(iw, ih)?;
+                    use crate::raster_cache::Bitmap;
+                    let owned;
+                    let cached;
+                    let bitmap = if let Some(cache) = target.cache {
+                        cached = cache.image(src, iw, ih)?;
+                        cached.as_ref()
+                    } else {
+                        owned = Image::from_data_url(src)?.into_bitmap(iw, ih)?;
+                        &owned
+                    };
+                    let image = match bitmap {
+                        Bitmap::Native(bitmap) => {
+                            image_at(&mut surface, bitmap, x, y);
+                            continue;
+                        }
+                        Bitmap::Rendered(bitmap) => bitmap,
+                    };
                     surface.draw_pixmap(
                         x,
                         y,

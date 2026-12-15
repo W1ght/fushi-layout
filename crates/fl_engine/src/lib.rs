@@ -11,6 +11,8 @@ mod colr;
 mod glyph_mask;
 mod layers;
 mod painter;
+mod raster_cache;
+pub use raster_cache::RasterCache;
 #[cfg(all(windows, feature = "windows-skia"))]
 mod skia_painter;
 mod styled_stroke;

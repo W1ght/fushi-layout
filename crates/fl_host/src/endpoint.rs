@@ -150,7 +150,8 @@ impl Snapshot {
     }
 
     pub fn png(&self) -> Result<Vec<u8>, Error> {
-        fl_engine::rasterize(&self.frame, &self.fonts)
+        self.rasters
+            .rasterize(&self.frame, &self.fonts)
             .map_err(Error::Render)?
             .encode_png()
             .map_err(|e| Error::Render(e.to_string()))
@@ -348,7 +349,8 @@ impl Endpoint {
             let Some(part) = plan.strip(&s.frame, strip) else {
                 return Self::frame(s);
             };
-            fl_engine::rasterize(&part, &s.fonts)
+            s.rasters
+                .rasterize(&part, &s.fonts)
                 .map_err(Error::Render)?
                 .encode_png()
                 .map_err(|e| Error::Render(e.to_string()))?
