@@ -392,7 +392,7 @@ impl StyleEngine {
             .any(|r| r.pseudo == Some(kind) && self.rule_applies(tree, id, r, props).is_some())
     }
 
-    /// 在 `compute_node` 计算完元素自身与子树之后调用：补上 `::placeholder`、`::first-line`
+    /// 在 `compute_branch` 计算完元素自身与子树之后调用：补上 `::placeholder`、`::first-line`
     /// （含首行上各后代的派生样式）与 `::first-letter`。
     pub(super) fn compute_line_pseudos(
         &self,
@@ -412,7 +412,7 @@ impl StyleEngine {
             && self.has_pseudo_rule(tree, id, Pseudo::Placeholder, &style.custom_props)
         {
             if let Some((_, mut placeholder)) =
-                self.compute_node(tree, id, style, root_fs, out, Some(Pseudo::Placeholder))
+                self.compute_pseudo(tree, id, style, root_fs, Pseudo::Placeholder)
             {
                 // Blink 以内联 `display: block !important` 显示占位元素。
                 if placeholder.display != Display::None {
@@ -429,7 +429,7 @@ impl StyleEngine {
             return;
         }
         let first_line = if self.has_pseudo_rule(tree, id, Pseudo::FirstLine, &style.custom_props) {
-            self.compute_node(tree, id, style, root_fs, out, Some(Pseudo::FirstLine))
+            self.compute_pseudo(tree, id, style, root_fs, Pseudo::FirstLine)
                 .map(|(_, s)| s)
         } else {
             None
@@ -440,7 +440,7 @@ impl StyleEngine {
                 for kind in [Pseudo::Before, Pseudo::After] {
                     if style.pseudo_entry(kind).is_some() {
                         if let Some((text, variant)) =
-                            self.compute_node(tree, id, &line, root_fs, out, Some(kind))
+                            self.compute_pseudo(tree, id, &line, root_fs, kind)
                         {
                             line.generated.push((kind, text, variant));
                         }
@@ -526,7 +526,7 @@ impl StyleEngine {
             }
         };
         if let Some((_, mut letter)) =
-            self.compute_node(tree, id, &inherit, root_fs, out, Some(Pseudo::FirstLetter))
+            self.compute_pseudo(tree, id, &inherit, root_fs, Pseudo::FirstLetter)
         {
             adjust_first_letter(&mut letter, style.direction == super::Direction::Rtl);
             style
