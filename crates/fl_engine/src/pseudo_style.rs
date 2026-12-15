@@ -14,7 +14,7 @@
 //! - `::placeholder` 以控件为继承来源；UA 规则对齐 Chrome html.css。
 //! - `::selection` 静态渲染没有选区：规则被接受并保留在规则表里，但从不计算或绘制。
 use super::generated::{self, Pseudo};
-use super::{CascadeTree, ComputedStyle, Display, FloatSide, NodeId, NodeKind, StyleEngine};
+use super::{CascadeTree, ComputedStyle, Display, FirstLinePass, FloatSide, NodeId, StyleEngine};
 use std::collections::BTreeMap;
 
 /// Blink `StyleInitialLetter`：`initial-letter: <size> [<sink>]`。
@@ -452,12 +452,13 @@ impl StyleEngine {
         };
         if let Some(line) = &first_line {
             // 首行上的后代以首行样式为继承来源整棵重新级联；排版只取首行行内内容用到的那部分。
+            // 只走首行可达的部分（行内后代与首个流内块子盒链），不再处理后代的行伪元素。
             let mut variants = BTreeMap::new();
-            for &child in &dom.node(id).children {
-                if matches!(dom.node(child).kind, NodeKind::Element { .. }) {
-                    self.compute_node(tree, child, line, root_fs, &mut variants, None);
-                }
-            }
+            let pass = CascadeTree {
+                first_line: FirstLinePass::Open,
+                ..*tree
+            };
+            self.compute_children(&pass, id, line, root_fs, &mut variants);
             for (node, variant) in variants {
                 if let Some(target) = out.get_mut(&node) {
                     // 嵌套的首行容器先处理，内层的派生样式优先。

@@ -1198,6 +1198,48 @@ struct CascadeTree<'a> {
     layer_ranks: &'a [u32],
     /// 容器查询的祖先栈与上一轮排版测得的容器尺寸。
     containers: &'a container_query::CascadeContainers<'a>,
+    /// 是否处在 `::first-line` 派生样式的重算里，以及本节点能否位于首个格式化行上。
+    first_line: FirstLinePass,
+}
+
+/// `::first-line` 派生样式重算（`compute_line_pseudos`）的范围。
+///
+/// 首个格式化行只含行内后代与首个流内块子盒链（CSS Pseudo 4 §2.2，排版侧见
+/// `inline_lines::first_line_for`），重算只走这部分，也不再处理后代自己的行伪元素；
+/// 否则每层带 `::first-line` 的嵌套块都把整棵子树重算一遍，层数一深即指数级。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FirstLinePass {
+    /// 普通级联。
+    Off,
+    /// 重算中，本节点之前没有流内兄弟：是块时仍可承载首行。
+    Open,
+    /// 重算中，本节点之前已有流内兄弟：是块时不在首行上，只算自身不下行。
+    Closed,
+}
+
+impl FirstLinePass {
+    /// 在本模式下，样式为 `style` 的元素是否继续重算其子树。
+    fn descends(self, style: &ComputedStyle) -> bool {
+        match self {
+            FirstLinePass::Off => true,
+            _ if matches!(
+                style.display,
+                Display::Inline | Display::Contents | Display::Ruby | Display::RubyText
+            ) =>
+            {
+                true
+            }
+            FirstLinePass::Open => first_line_in_flow(style),
+            FirstLinePass::Closed => false,
+        }
+    }
+}
+
+/// 参与正常流（可成为首个流内子盒）的元素：显示、不浮动、不脱流。
+fn first_line_in_flow(style: &ComputedStyle) -> bool {
+    style.display != Display::None
+        && style.float == FloatSide::None
+        && !style.position.out_of_flow()
 }
 
 /// 已解析的样式表集合（含收集到的 `@font-face` 与规则列表）。
@@ -1476,6 +1518,7 @@ impl StyleEngine {
                 media_ok: &media_ok,
                 layer_ranks: &layer_ranks,
                 containers: &cq,
+                first_line: FirstLinePass::Off,
             };
             self.compute_node(
                 &tree,
@@ -1568,6 +1611,31 @@ impl StyleEngine {
                 stylesheet::RuleCondition::Container(_) => true,
             })
             .collect()
+    }
+
+    /// 依次级联 `id` 的元素子节点。处在首行重算里时，按文档顺序记下是否已有流内兄弟：
+    /// 其后的块子盒不在首个格式化行上（见 [`FirstLinePass`]）。
+    fn compute_children(
+        &self,
+        tree: &CascadeTree<'_>,
+        id: NodeId,
+        style: &ComputedStyle,
+        root_font_size: f64,
+        out: &mut BTreeMap<NodeId, ComputedStyle>,
+    ) {
+        let dom = tree.dom;
+        let mut child_tree = *tree;
+        for &child in &dom.node(id).children {
+            if !matches!(dom.node(child).kind, NodeKind::Element { .. }) {
+                continue;
+            }
+            self.compute_node(&child_tree, child, style, root_font_size, out, None);
+            if child_tree.first_line == FirstLinePass::Open
+                && out.get(&child).is_some_and(first_line_in_flow)
+            {
+                child_tree.first_line = FirstLinePass::Closed;
+            }
+        }
     }
 
     fn compute_node(
@@ -2121,10 +2189,8 @@ impl StyleEngine {
         if pseudo.is_none() {
             // 本元素是容器时压栈：子孙与本元素的伪元素以它为查询容器。
             let pushed_container = tree.containers.push(id, &style, is_root);
-            for &child in &dom.node(id).children {
-                if matches!(dom.node(child).kind, NodeKind::Element { .. }) {
-                    self.compute_node(tree, child, &style, cur_root_fs, out, None);
-                }
+            if tree.first_line.descends(&style) {
+                self.compute_children(tree, id, &style, cur_root_fs, out);
             }
             // 伪元素以宿主为继承来源，独立级联，不复制宿主的行内声明。
             if style.display != Display::None
@@ -2168,7 +2234,10 @@ impl StyleEngine {
                 }
             }
             // ::placeholder、::first-line（含首行派生样式）与 ::first-letter。
-            self.compute_line_pseudos(tree, id, &mut style, cur_root_fs, out);
+            // 首行派生样式的重算里不再处理后代自己的行伪元素（见 `FirstLinePass`）。
+            if tree.first_line == FirstLinePass::Off {
+                self.compute_line_pseudos(tree, id, &mut style, cur_root_fs, out);
+            }
             if pushed_container {
                 tree.containers.pop();
             }

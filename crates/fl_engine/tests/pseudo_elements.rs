@@ -174,3 +174,51 @@ fn marker_drops_box_properties() {
     );
     assert_eq!(plain.display_list, boxed.display_list);
 }
+
+/// 沿首个子盒一路向下，取第一个带文本的盒里首个字素簇的宽度。
+fn first_text_width(mut node: &BoxNode) -> f64 {
+    loop {
+        if let Some(text) = node.texts.first() {
+            return text.clusters[0].rects[0].width;
+        }
+        node = &node.children[0];
+    }
+}
+
+#[test]
+fn nested_first_line_blocks_cascade_in_polynomial_time() {
+    // 每层 div 都带 ::first-line：首行派生样式的重算若再递归处理后代的行伪元素，
+    // 25 层即 2^25 次子树级联。首行沿首个流内块子盒链传到最内层文字。
+    let css = "div::first-line{font-size:20px}";
+    let depth = 25;
+    let body_html = format!(
+        "{}aa{}<p>after</p>",
+        "<div>".repeat(depth),
+        "</div>".repeat(depth)
+    );
+    // 25 层块的排版递归在未优化构建下超出测试线程默认的 2 MiB 栈（与 ::first-line 无关），
+    // 另开大栈线程只测级联的工作量。
+    let width = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || first_text_width(body(&render(css, &body_html))))
+        .expect("线程")
+        .join()
+        .expect("排版");
+    assert_eq!(width, 20.);
+}
+
+#[test]
+fn first_line_reaches_only_the_first_in_flow_block_chain() {
+    let css = ".o::first-line{font-size:20px}";
+    // 首个流内块子盒链上的行内后代取首行样式。
+    let out = render(css, "<div class=o><div><span>bb</span></div></div>");
+    assert_eq!(first_text_width(body(&out)), 20.);
+    // 已有流内内容之后的块不在首个格式化行上。
+    let out = render(
+        css,
+        "<div class=o><span>aa</span><div><span>bb</span></div></div>",
+    );
+    let outer = &body(&out).children[0];
+    let later = outer.children.last().expect("后一个块");
+    assert_eq!(first_text_width(later), 10.);
+}
