@@ -91,3 +91,13 @@ Chrome 命中对照新增 210 个表单与伪元素坐标，覆盖输入框、�
 定时器在 100 ms 启动线性宽度过渡，核对 0、99、100、150、200、250、300、301 ms 共 8 帧。每张 PNG 与独立静态宽度参考完全相同。CSS 与脚本关键帧的起点、中点、终点也分别对照静态帧。另验取消、暂停、重复时间、过期版本、连续定时器预算和宿主权限。
 
 解压 Windows 预览后通过 5 项组件测试、1 项静态示例和 10 项进程与界面联调。模拟显示节拍推进到 1800 ms，暂停 5 秒不换帧，恢复后至终点停止，重播首帧像素与起始帧相同。真实单调时钟下的往返开销另见[性能记录](performance.md)。
+
+## 第九批验证（X3 容错首帧）
+
+Windows 桌面包经 Flutter [词典首帧回归](../bindings/flutter/example/tool/diagnostics_test.dart)测试。固定 410 × 580 CSS px、DPR 1、字号 16、横排、浅色，资源表仅提供三份锁定字体、相应字体样式和 jQuery。比较 PNG 字节与语义节点。
+
+- 仓库 59 页原创 MDX 均生成首帧。53 页与严格交互加载一致。严格交互加载失败的 6 页均与原始静态文档一致，包括 iframe-frames-access、iframe-post-message-removed、iframe-post-message、iframe-sandbox-tokens、script-clock-cap 和 script-clock-order。
+- 49 页有语义节点。回退页中前 3 页各有 1 个节点，后 3 页没有。静态结果不能证明子框架交互、动态脚本或无障碍已达标。
+- [端点测试](../crates/fl_host/tests/endpoint.rs)另验未知元素与无效样式仍保留正文、拒绝越权开启脚本、错误后丢弃脚本变更和事件、损坏的 SVG 和 PNG 不阻断首帧。Flutter 验证了错误计数、诊断弹窗与静态加载的未测标记。
+
+此次比较只检验同一宿主的加载策略。真实 Fushi 的开发模式、真机与 WebView 对照待验收。

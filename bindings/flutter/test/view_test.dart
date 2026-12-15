@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi_layout/fushi_layout.dart';
+import 'package:fushi_layout/session.dart';
 
 Future<(FlRaster, FlOverlay)> fixture(String name) async {
   final String base = 'example/assets/$name';
@@ -33,6 +34,40 @@ Widget host(Widget child) => Directionality(
                 key: const ValueKey<String>('page'), child: child))));
 
 void main() {
+  test('加载诊断拒绝缺项、任意文本、非法计数与不一致的脚本状态', () {
+    const valid = <String, dynamic>{
+      'unknown_properties': 1,
+      'unsupported_values': 2,
+      'unknown_at_rules': 3,
+      'rejected_selectors': 4,
+      'resource_errors': 5,
+      'permission_denied': 6,
+      'script_errors': null,
+      'static_fallback': false,
+    };
+    expect(FlDiagnostics.fromJson(valid, scripts: false).permissionDenied, 6);
+    for (final bad in [
+      {...valid}..remove('script_errors'),
+      {...valid, 'url': 'private'},
+      {...valid, 'unknown_properties': -1},
+      {...valid, 'resource_errors': 1.5},
+      {...valid, 'permission_denied': '1'},
+      {...valid, 'script_errors': 0},
+      {...valid, 'static_fallback': true},
+    ]) {
+      expect(() => FlDiagnostics.fromJson(bad, scripts: false),
+          throwsFormatException);
+    }
+    for (final errors in [null, 0]) {
+      expect(
+          () => FlDiagnostics.fromJson({
+                ...valid,
+                'script_errors': errors,
+                'static_fallback': true,
+              }, scripts: true),
+          throwsFormatException);
+    }
+  });
   for (final String name in ['horizontal', 'vertical']) {
     testWidgets('$name 的高亮与原帧', (WidgetTester tester) async {
       await tester.binding.setSurfaceSize(const Size(400, 700));

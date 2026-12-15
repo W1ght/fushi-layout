@@ -61,6 +61,12 @@ cargo run --locked -p fl_host --example flutter_fixture
 
 [联调测试](example/tool/live_session_test.dart)用同一份字体、CSS 和带空格的日文文件名分别走 Dart 回调和目录，比较最终 RGBA，并确认缺图后发生像素变化。
 
+## 容错与诊断
+
+预览内打开词条或练习卡，点右上角的信息图标查看当前文档首帧的 [加载诊断](../../docs/host-api.md)。`FlSession.loadResilient` 返回 page 和 diagnostics。默认静态，只有明确授权的交互包才传 `scripts: true`。遇脚本回退时保留可滚动正文，禁用脚本操作。计数按加载阶段统计，不能代表后续事件的状态。
+
+构建 release 版 fl_view_host、准备锁定字体并安装示例依赖后，在 example 下运行 `flutter test --no-pub tool/diagnostics_test.dart`。可用 FL_TEST_EXE 和 FL_TEST_FONTS 指定绝对路径，复核 Windows 开发包。测试只加载仓库原创词典页和随库锁定的 jQuery。
+
 ## 实时时钟
 
 在主界面选择“实时时钟”查看日出。云层由 CSS 关键帧驱动。600 毫秒后 setTimeout 改变类名，触发太阳、天空和湖面的过渡。可以暂停、继续和重播。画面由 Rust 端渲染，Flutter 负责显示和计时。

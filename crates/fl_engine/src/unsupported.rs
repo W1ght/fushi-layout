@@ -10,6 +10,9 @@ pub struct Report {
     pub unknown_properties: BTreeMap<String, usize>,
     pub unsupported_values: BTreeMap<String, usize>,
     pub unknown_at_rules: BTreeMap<String, usize>,
+    pub rejected_selectors: usize,
+    pub resource_errors: usize,
+    pub permission_denied: usize,
     /// 只有拿到脚本文档运行报告才提供计数。未测不能计零。
     pub dom_calls: Option<usize>,
     pub dom_apis: BTreeMap<&'static str, usize>,
@@ -65,6 +68,30 @@ pub fn script_errors(count: usize) {
     ACTIVE.with(|state| {
         if let Some(c) = state.borrow_mut().as_mut() {
             *c.report.script_errors.get_or_insert(0) += count;
+        }
+    });
+}
+
+pub(crate) fn resource_error() {
+    ACTIVE.with(|state| {
+        if let Some(c) = state.borrow_mut().as_mut() {
+            c.report.resource_errors += 1;
+        }
+    });
+}
+
+pub(crate) fn denied() {
+    ACTIVE.with(|state| {
+        if let Some(c) = state.borrow_mut().as_mut() {
+            c.report.permission_denied += 1;
+        }
+    });
+}
+
+pub(super) fn rejected_selector() {
+    ACTIVE.with(|state| {
+        if let Some(c) = state.borrow_mut().as_mut() {
+            c.report.rejected_selectors += 1;
         }
     });
 }

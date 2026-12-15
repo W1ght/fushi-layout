@@ -15,6 +15,57 @@ abstract interface class FlTransport {
   Future<void> close();
 }
 
+/// 仅限加载阶段。静态文档不运行脚本，scriptErrors 为 null。
+final class FlDiagnostics {
+  const FlDiagnostics._(
+      this.unknownProperties,
+      this.unsupportedValues,
+      this.unknownAtRules,
+      this.rejectedSelectors,
+      this.resourceErrors,
+      this.permissionDenied,
+      this.scriptErrors,
+      this.staticFallback);
+  final int unknownProperties,
+      unsupportedValues,
+      unknownAtRules,
+      rejectedSelectors,
+      resourceErrors,
+      permissionDenied;
+  final int? scriptErrors;
+  final bool staticFallback;
+
+  factory FlDiagnostics.fromJson(Object? value, {required bool scripts}) {
+    if (value is! Map<String, dynamic> ||
+        value.length != 8 ||
+        !value.containsKey('script_errors')) {
+      throw const FormatException('无效的加载诊断');
+    }
+    int count(String key) {
+      final n = value[key];
+      if (n is! int || n < 0) throw const FormatException('无效的诊断计数');
+      return n;
+    }
+
+    final fallback = value['static_fallback'];
+    final errors = scripts ? count('script_errors') : null;
+    if (fallback is! bool ||
+        fallback != ((errors ?? 0) > 0) ||
+        (!scripts && value['script_errors'] != null)) {
+      throw const FormatException('脚本诊断与加载模式不符');
+    }
+    return FlDiagnostics._(
+        count('unknown_properties'),
+        count('unsupported_values'),
+        count('unknown_at_rules'),
+        count('rejected_selectors'),
+        count('resource_errors'),
+        count('permission_denied'),
+        errors,
+        fallback);
+  }
+}
+
 final class FlSession {
   FlSession(this._transport, {this.retainedBytes = 16 * 1024 * 1024});
   final FlTransport _transport;
@@ -187,6 +238,28 @@ final class FlSession {
   /// 位图由调用者持有。应用只应在成功换帧后释放旧图。
   Future<FlRaster> load(String html, FlSettings view) =>
       _render({'op': 'load', 'html': html, 'view': view.toJson()});
+
+  /// 脚本准备失败时用原文静态重排。脚本权限仍由宿主包决定。
+  Future<({FlRaster page, FlDiagnostics diagnostics})> loadResilient(
+      String html, FlSettings view,
+      {bool scripts = false}) async {
+    late final FlDiagnostics diagnostics;
+    final page = await _render({
+      'op': 'load_resilient',
+      'html': html,
+      'view': view.toJson(),
+      'scripts': scripts
+    }, validate: (page, data) {
+      if (page.version.revision != 0 ||
+          page.timeline != null ||
+          data.containsKey('action')) {
+        throw const FormatException('无效的容错首帧');
+      }
+      diagnostics =
+          FlDiagnostics.fromJson(data['diagnostics'], scripts: scripts);
+    });
+    return (page: page, diagnostics: diagnostics);
+  }
 
   /// 仅可用于显式允许交互脚本的包会话。
   Future<FlRaster> loadInteractive(String html, FlSettings view) =>

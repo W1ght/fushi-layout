@@ -219,11 +219,17 @@ impl StyleEngine {
         base_dir: &Path,
     ) -> Option<(Rc<str>, PathBuf, Option<PathBuf>)> {
         if is_data_url(href) {
-            let data = parse_data_url(href).ok()?;
+            let data = parse_data_url(href)
+                .map_err(|_| super::unsupported::resource_error())
+                .ok()?;
+            if data.media_type != "text/css" {
+                super::unsupported::resource_error();
+            }
             return (data.media_type == "text/css")
                 .then(|| (Rc::from(data.decode_text()), base_dir.to_path_buf(), None));
         }
         if is_remote_or_unsupported_scheme(href) {
+            super::unsupported::denied();
             return None;
         }
         let path = resolve_local_path(base_dir, href);
@@ -240,7 +246,11 @@ impl StyleEngine {
                         &canonical,
                         crate::local_resource::MAX_DOCUMENT_BYTES,
                     )
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .and_then(|bytes| {
+                        String::from_utf8(bytes)
+                            .map_err(|_| super::unsupported::resource_error())
+                            .ok()
+                    })
                     .map(Rc::from);
                 self.sheet_cache.insert(canonical.clone(), text.clone());
                 text
@@ -569,6 +579,9 @@ impl StyleEngine {
             Mode::Scoped => css_scope::parse_scoped_selectors(prelude),
         };
         let Some(list) = list else {
+            if ctx.origin == Origin::Author {
+                super::unsupported::rejected_selector();
+            }
             return;
         };
         self.nested_body(&list, body, &Self::deeper(ctx), fonts);

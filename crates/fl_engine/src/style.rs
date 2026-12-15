@@ -2590,9 +2590,11 @@ fn load_font_face_rule(
                     return;
                 }
             }
+            unsupported::resource_error();
             continue;
         }
         if is_remote_or_unsupported_scheme(&url) {
+            unsupported::denied();
             continue;
         }
         // 本地字体同样限定在资源根之下（UNC、设备路径、根外的文件按加载失败跳过）。
@@ -2609,6 +2611,7 @@ fn load_font_face_rule(
                 {
                     return;
                 }
+                unsupported::resource_error();
             }
             continue;
         }
@@ -2622,6 +2625,7 @@ fn load_font_face_rule(
         {
             return;
         }
+        unsupported::resource_error();
     }
 }
 

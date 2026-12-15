@@ -41,6 +41,22 @@ void main() {
     final clicked = await host.activate(page.version, center('Entry'));
     addTearDown(clicked.page.image.dispose);
     expect(clicked.action, (kind: FlActionKind.entry, target: 'word'));
+    const view = FlSettings(size: ui.Size(240, 160));
+    const broken = '''$html<link rel="stylesheet" href="missing.css">
+      <script src="https://example.invalid/no.js"></script>
+      <script>document.getElementById("yes").textContent="partial";throw Error("private")</script>''';
+    final loaded = await host.loadResilient(broken, view, scripts: true);
+    addTearDown(loaded.page.image.dispose);
+    expect(loaded.diagnostics.staticFallback, isTrue);
+    expect(loaded.diagnostics.scriptErrors, greaterThan(0));
+    expect(loaded.diagnostics.permissionDenied, greaterThan(0));
+    expect(loaded.diagnostics.resourceErrors, greaterThan(0));
+    expect(
+        loaded.page.semantics.any((node) => node.label == 'Allowed'), isTrue);
+    final plain = await host.loadResilient(broken, view);
+    addTearDown(plain.page.image.dispose);
+    expect(plain.diagnostics.scriptErrors, isNull);
+    expect(plain.diagnostics.staticFallback, isFalse);
   });
   test('交互页面按最后一次提交更新输入和视口，拒绝旧事件', () async {
     final base = Directory.current.parent.parent.parent.path;

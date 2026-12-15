@@ -64,6 +64,11 @@ enum Request {
         html: String,
         view: Settings,
     },
+    LoadResilient {
+        html: String,
+        view: Settings,
+        scripts: bool,
+    },
     LoadInteractive {
         html: String,
         view: Settings,
@@ -203,6 +208,11 @@ impl Endpoint {
                 self.scripts.reset();
                 Ok(reply)
             }
+            Request::LoadResilient {
+                html,
+                view,
+                scripts,
+            } => self.load_resilient(&html, view.checked()?, scripts),
             Request::LoadInteractive { html, view } => {
                 self.load_interactive(&html, view.checked()?, false)
             }

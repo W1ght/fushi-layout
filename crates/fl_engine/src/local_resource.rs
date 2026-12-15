@@ -15,6 +15,7 @@
 //! 资源根的定义见 [`crate::RenderOptions::resource_root`]：缺省为顶层文档的基准目录，同一次渲染里的
 //! 子框架文档共用顶层的资源根。
 
+use crate::style::unsupported::{denied, resource_error};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -52,6 +53,7 @@ pub struct ResourceRoot {
     canonical: Option<PathBuf>,
     provider: Option<std::sync::Arc<dyn ResourceProvider>>,
     images: bool,
+    validate_images: bool,
 }
 
 impl std::fmt::Debug for ResourceRoot {
@@ -73,6 +75,7 @@ impl ResourceRoot {
             canonical,
             provider: None,
             images: false,
+            validate_images: false,
         }
     }
 
@@ -88,6 +91,7 @@ impl ResourceRoot {
             canonical: None,
             provider: Some(provider),
             images: true,
+            validate_images: false,
         }
     }
 
@@ -95,6 +99,20 @@ impl ResourceRoot {
         self.provider
             .as_deref()
             .map_or(&[], ResourceProvider::fallback_fonts)
+    }
+
+    /// 容错文档在选图时排除解码失败的来源。后续重排继承这一策略。
+    pub fn with_image_validation(mut self) -> Self {
+        self.validate_images = true;
+        self
+    }
+
+    pub(crate) fn valid_image(&self, url: &str) -> bool {
+        if self.validate_images && crate::images::Image::from_data_url(url).is_err() {
+            resource_error();
+            return false;
+        }
+        true
     }
 
     pub(crate) fn host_images(&self) -> bool {
@@ -117,10 +135,16 @@ impl ResourceRoot {
                 }
                 Component::CurDir => (),
                 Component::ParentDir if key.pop() => (),
-                _ => return None,
+                _ => {
+                    denied();
+                    return None;
+                }
             }
         }
-        (!key.as_os_str().is_empty()).then_some(key)
+        (!key.as_os_str().is_empty()).then_some(key).or_else(|| {
+            denied();
+            None
+        })
     }
 
     pub(crate) fn bytes(&self, kind: ResourceKind, path: &Path, max: u64) -> Option<Vec<u8>> {
@@ -128,8 +152,16 @@ impl ResourceRoot {
             None => self.read(path, max).map(|(bytes, _)| bytes),
             Some(provider) => {
                 let key = self.key(path, max)?;
-                let bytes = provider.read(kind, &key.to_str()?.replace('\\', "/"), max)?;
-                (bytes.len() as u64 <= max).then_some(bytes)
+                let bytes = provider
+                    .read(kind, &key.to_str()?.replace('\\', "/"), max)
+                    .or_else(|| {
+                        resource_error();
+                        None
+                    })?;
+                (bytes.len() as u64 <= max).then_some(bytes).or_else(|| {
+                    resource_error();
+                    None
+                })
             }
         }
     }
@@ -139,6 +171,7 @@ impl ResourceRoot {
         if !matches!(kind, ResourceKind::Audio | ResourceKind::Script)
             || crate::data_url::is_remote_or_unsupported_scheme(href)
         {
+            denied();
             return None;
         }
         self.bytes(
@@ -151,10 +184,12 @@ impl ResourceRoot {
     pub(crate) fn image(&self, dir: &Path, href: &str, remaining: &mut u64) -> Option<String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
         if !self.images || crate::data_url::is_remote_or_unsupported_scheme(href) {
+            denied();
             return None;
         }
         let path = crate::style::resolve_local_path(dir, href);
         if *remaining == 0 {
+            resource_error();
             return None;
         }
         let bytes = self.bytes(
@@ -163,7 +198,10 @@ impl ResourceRoot {
             (*remaining).min(crate::images::MAX_BYTES as u64),
         )?;
         *remaining -= bytes.len() as u64;
-        let mime = crate::images::mime(&bytes, &path)?;
+        let mime = crate::images::mime(&bytes, &path).or_else(|| {
+            resource_error();
+            None
+        })?;
         Some(format!(
             "data:image/{mime};base64,{}",
             STANDARD.encode(bytes)
@@ -178,16 +216,28 @@ impl ResourceRoot {
 
     /// 检查已解析的本地路径 `path`：返回其规范路径（见模块文档的约束）。
     pub fn check(&self, path: &Path, max_bytes: u64) -> Option<PathBuf> {
-        let root = self.canonical.as_ref()?;
+        let root = self.canonical.as_ref().or_else(|| {
+            denied();
+            None
+        })?;
         if !is_plain_local(path) {
+            denied();
             return None;
         }
-        let canonical = path.canonicalize().ok()?;
+        let canonical = path.canonicalize().map_err(record_io).ok()?;
         if !canonical.starts_with(root) {
+            denied();
             return None;
         }
-        let meta = canonical.metadata().ok()?;
-        (meta.is_file() && meta.len() <= max_bytes).then_some(canonical)
+        let meta = canonical.metadata().map_err(record_io).ok()?;
+        if !meta.is_file() {
+            denied();
+            return None;
+        }
+        (meta.len() <= max_bytes).then_some(canonical).or_else(|| {
+            resource_error();
+            None
+        })
     }
 
     /// 读取已解析的本地路径 `path`（约束同 [`Self::check`]），返回字节与规范路径。
@@ -195,11 +245,26 @@ impl ResourceRoot {
         let canonical = self.check(path, max_bytes)?;
         let mut bytes = Vec::new();
         File::open(&canonical)
+            .map_err(record_io)
             .ok()?
             .take(max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
+            .map_err(record_io)
             .ok()?;
-        (bytes.len() as u64 <= max_bytes).then_some((bytes, canonical))
+        (bytes.len() as u64 <= max_bytes)
+            .then_some((bytes, canonical))
+            .or_else(|| {
+                resource_error();
+                None
+            })
+    }
+}
+
+fn record_io(err: std::io::Error) {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        denied();
+    } else {
+        resource_error();
     }
 }
 

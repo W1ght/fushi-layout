@@ -214,3 +214,80 @@ fn interactive_script_is_package_scoped_and_failed_replacement_keeps_clicks() {
         Err(Error::Closed)
     ));
 }
+
+const FONT: &str = "<style>@font-face{font-family:A;src:url(ahem.woff)}body{font-family:A}</style>";
+struct TestFonts;
+impl fl_host::ResourceProvider for TestFonts {
+    fn read(&self, _: fl_host::ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+        (key == "ahem.woff")
+            .then(|| include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec())
+    }
+}
+#[test]
+fn resilient_load_keeps_text_and_only_reports_counts() {
+    let mut host = Endpoint::package(std::sync::Arc::new(TestFonts));
+    let load = |body: &str, scripts: bool| json!({"op":"load_resilient","scripts":scripts,"html":body.replace("<!doctype html>",&format!("<!doctype html>{FONT}")),"view":settings(16,"horizontal-tb")});
+    let clean = "<!doctype html><body><my-word>Visible</my-word>";
+    let html = r#"<!doctype html><link rel=stylesheet href="private.css"><link rel=stylesheet href="https://invalid.example/private">
+    <style>@private-rule{} my-word:private-selector{display:none} my-word{private-key:private-value;color:private-color}</style><body><my-word>Visible</my-word><script>throw Error("private")</script>"#;
+    assert!(matches!(
+        call(&mut host, load(html, true)),
+        Err(Error::InvalidRequest)
+    ));
+    let expected = call(&mut host, load(clean, false)).unwrap();
+    let page = call(&mut host, load(html, false)).unwrap();
+    assert_eq!(page.metadata["semantics"][0]["label"], "Visible");
+    assert_eq!(page.png, expected.png);
+    assert_eq!(
+        page.metadata["diagnostics"],
+        json!({"unknown_properties":1,"unsupported_values":1,
+        "unknown_at_rules":1,"rejected_selectors":1,"resource_errors":1,"permission_denied":1,
+        "script_errors":null,"static_fallback":false})
+    );
+}
+
+#[test]
+fn script_fallback_discards_mutations_and_handlers() {
+    let mut host = Endpoint::interactive(std::sync::Arc::new(TestFonts));
+    let request = |script: &str| json!({"op":"load_resilient","scripts":true,"html":format!("<!doctype html>{FONT}<body><p id=p>Original</p><script>const p=document.getElementById('p');p.textContent='Changed';p.onclick=()=>p.textContent='Clicked';{script}</script>"),"view":settings(16,"horizontal-tb")});
+    let good = call(&mut host, request("")).unwrap();
+    assert_eq!(good.metadata["semantics"][0]["label"], "Changed");
+    assert_eq!(good.metadata["diagnostics"]["script_errors"], 0);
+    let page = call(&mut host, request("throw Error('secret')")).unwrap();
+    assert_eq!(page.metadata["semantics"][0]["label"], "Original");
+    let diag = &page.metadata["diagnostics"];
+    assert_eq!(diag["script_errors"], 1);
+    assert_eq!(diag["static_fallback"], true);
+    assert!(!diag.to_string().contains("secret"));
+    let v = json!({"document":page.metadata["document"],"revision":0});
+    assert!(matches!(
+        call(
+            &mut host,
+            json!({"op":"activate","version":v,"x":12,"y":20})
+        ),
+        Err(Error::InvalidRequest)
+    ));
+    assert_eq!(
+        call(&mut host, json!({"op":"frame","version":v}))
+            .unwrap()
+            .png,
+        page.png
+    );
+}
+
+#[test]
+fn broken_image_does_not_abort_resilient_load() {
+    let mut host = Endpoint::package(std::sync::Arc::new(TestFonts));
+    for url in ["data:image/svg+xml,broken", "data:image/png;base64,AA=="] {
+        let html =
+            format!("<!doctype html>{FONT}<p>Still here</p><img width=40 height=40 src='{url}'>");
+        let page=call(&mut host,json!({"op":"load_resilient","scripts":false,"html":html,"view":settings(16,"horizontal-tb")})).unwrap();
+        assert_eq!(page.metadata["semantics"][0]["label"], "Still here");
+        assert!(
+            page.metadata["diagnostics"]["resource_errors"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    }
+}

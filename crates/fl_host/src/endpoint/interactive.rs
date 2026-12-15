@@ -1,7 +1,10 @@
 //! 脚本仅由宿主以包模式显式启用。页面不能自行打开脚本或跳转到文件系统。
 use super::{Endpoint, Reply};
 use crate::{Error, Session, Version, View};
-use fl_engine::dom::DomTree;
+use fl_engine::{
+    dom::{DomTree, ParsedDocument},
+    style::unsupported,
+};
 use fl_script::{HostAction, ScriptConfig, ScriptSession};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -68,6 +71,60 @@ impl Endpoint {
         view: View,
         realtime: bool,
     ) -> Result<Reply, Error> {
+        let (parsed, scripts) = self.prepare_interactive(html, &view, realtime)?;
+        let reply = self
+            .session
+            .load_parsed(parsed, self.root.clone(), view, Self::frame)?;
+        self.scripts = scripts;
+        Ok(reply)
+    }
+
+    /// 只处理脚本准备阶段的失败。无效请求、布局与栅格错误保持原来的事务语义。
+    pub(super) fn load_resilient(
+        &mut self,
+        html: &str,
+        view: View,
+        scripts: bool,
+    ) -> Result<Reply, Error> {
+        let mut root = self.root.clone();
+        root.source = root.source.with_image_validation();
+        let mut fallback = false;
+        let (result, report) = unsupported::collect(|| {
+            if scripts {
+                match self.prepare_interactive(html, &view, false) {
+                    Ok((parsed, running)) => {
+                        let reply = self.session.load_parsed(parsed, root, view, Self::frame)?;
+                        self.scripts = running;
+                        return Ok(reply);
+                    }
+                    Err(Error::Render(_)) => fallback = true,
+                    Err(err) => return Err(err),
+                }
+            }
+            let reply = self.session.load_in(html, root, view, Self::frame)?;
+            self.scripts.reset();
+            Ok(reply)
+        });
+        let mut reply = result?;
+        reply.metadata["diagnostics"] = json!({
+            "unknown_properties": report.unknown_properties.values().sum::<usize>(),
+            "unsupported_values": report.unsupported_values.values().sum::<usize>(),
+            "unknown_at_rules": report.unknown_at_rules.values().sum::<usize>(),
+            "rejected_selectors": report.rejected_selectors,
+            "resource_errors": report.resource_errors,
+            "permission_denied": report.permission_denied + report.media_denied.unwrap_or_default(),
+            "script_errors": scripts.then(|| report.script_errors.unwrap_or_default().max(usize::from(fallback))),
+            "static_fallback": fallback,
+        });
+        Ok(reply)
+    }
+
+    fn prepare_interactive(
+        &self,
+        html: &str,
+        view: &View,
+        realtime: bool,
+    ) -> Result<(ParsedDocument, Scripts), Error> {
         if self.session.closed {
             return Err(Error::Closed);
         }
@@ -119,6 +176,8 @@ impl Endpoint {
         js.sync_viewport([view.width, view.height], [[0.; 2]; 2], [0.; 2])
             .map_err(failed)?;
         let report = js.run_document_scripts().map_err(failed)?;
+        unsupported::script_report(&report);
+        unsupported::script_errors(report.errors.len());
         if !report.errors.is_empty() {
             return Err(Error::Render("页面脚本加载失败".into()));
         }
@@ -135,11 +194,7 @@ impl Endpoint {
             None
         };
         let parsed = DomTree::parse_document_scripting(&snapshot(&mut js)?, true);
-        let reply = self
-            .session
-            .load_parsed(parsed, self.root.clone(), view, Self::frame)?;
-        self.scripts = Scripts::Running(Box::new(js), timeline);
-        Ok(reply)
+        Ok((parsed, Scripts::Running(Box::new(js), timeline)))
     }
 
     pub(super) fn tick(&mut self, version: Version, elapsed_ms: u64) -> Result<Reply, Error> {

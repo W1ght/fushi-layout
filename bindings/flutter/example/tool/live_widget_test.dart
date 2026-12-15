@@ -106,6 +106,12 @@ void main() {
     }
 
     await until(() => view.evaluate().isNotEmpty);
+    await tester.tap(find.byTooltip('加载诊断'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('脚本错误 0'), findsOneWidget);
+    expect(find.textContaining('资源失败 0'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
     final front = page().version;
     Rect bounds(String label) => page()
         .semantics

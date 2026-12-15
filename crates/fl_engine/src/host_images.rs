@@ -64,7 +64,13 @@ impl StyleEngine {
             let Some((url, density)) = value.pick(self.device_pixel_ratio) else {
                 return;
             };
-            if is_data_url(url) || url.starts_with('#') || url.is_empty() {
+            if is_data_url(url) {
+                if !self.resource_root.valid_image(url) {
+                    value.options.clear();
+                }
+                return;
+            }
+            if url.starts_with('#') || url.is_empty() {
                 return;
             }
             let (dir, href) = match url
@@ -76,7 +82,11 @@ impl StyleEngine {
                 None => (base, url),
             };
             if let Some(data) = self.resource_root.image(dir, href, &mut remaining) {
-                value.options = vec![(data, density)];
+                if self.resource_root.valid_image(&data) {
+                    value.options = vec![(data, density)];
+                } else {
+                    value.options.clear();
+                }
             }
         };
         for style in styles.values_mut() {

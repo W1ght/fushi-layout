@@ -72,7 +72,9 @@ pub(crate) fn select_all(
                 };
                 sel.url = url;
             }
-            out.insert(node.id, sel);
+            if resources.is_none_or(|(root, _)| root.valid_image(&sel.url)) {
+                out.insert(node.id, sel);
+            }
         }
     }
     out

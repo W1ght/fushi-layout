@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -28,6 +29,7 @@ class DictionaryPage extends StatefulWidget {
 class _DictionaryPageState extends State<DictionaryPage> {
   FlSession? session;
   FlRaster? page;
+  FlDiagnostics? diagnostics;
   String status = '正在加载词条…';
   bool busy = true;
   String answer = '';
@@ -45,13 +47,26 @@ class _DictionaryPageState extends State<DictionaryPage> {
     final fontDir = widget.fonts ?? '$base/fonts';
     final entries = <String, Uint8List>{};
     Future<Uint8List?> read(String kind, String key, int limit) async {
+      const faces = {'files/NotoSerif.ttf', 'files/NotoSansSC.ttf'};
       if (!(kind == 'stylesheet' && key == 'fonts.css') &&
-          !(kind == 'font' &&
-              const {'files/NotoSerif.ttf', 'files/NotoSansSC.ttf'}
-                  .contains(key))) return null;
+          !(kind == 'font' && faces.contains(key))) return null;
       final file = File('$fontDir/$key');
-      if (await file.length() > limit) return null;
-      return entries[key] ??= await file.readAsBytes();
+      try {
+        if (await file.length() > limit) return null;
+        if (kind == 'stylesheet') {
+          // 锁定字体表每行声明一个字族。只声明这个示例包允许读取的字体。
+          final lines = await file.readAsLines();
+          final css = lines
+              .where((line) =>
+                  !line.startsWith('@font-face') || faces.any(line.contains))
+              .join('\n');
+          final bytes = utf8.encode(css);
+          return bytes.length <= limit ? bytes : null;
+        }
+        return entries[key] ??= await file.readAsBytes();
+      } on FileSystemException {
+        return null;
+      }
     }
 
     try {
@@ -70,16 +85,23 @@ class _DictionaryPageState extends State<DictionaryPage> {
         return;
       }
       session = host;
-      final next = await host.loadInteractive(
-          source.replaceFirst('../../../fonts/fonts.css', 'fonts.css'), view);
+      final loaded = await host.loadResilient(
+          source.replaceFirst('../../../fonts/fonts.css', 'fonts.css'), view,
+          scripts: true);
+      final next = loaded.page;
       if (!mounted) {
         next.image.dispose();
         return;
       }
       setState(() {
+        diagnostics = loaded.diagnostics;
         page = next;
         busy = false;
-        status = widget.practice ? '点按输入框，提交读音后显示答案' : '点按 CN 切换译文，或点按词条和发音链接';
+        status = loaded.diagnostics.staticFallback
+            ? '脚本加载失败，已显示静态正文'
+            : widget.practice
+                ? '点按输入框，提交读音后显示答案'
+                : '点按 CN 切换译文，或点按词条和发音链接';
       });
     } catch (_) {
       if (mounted)
@@ -194,14 +216,18 @@ class _DictionaryPageState extends State<DictionaryPage> {
           action?.kind == FlActionKind.pycmd &&
           action?.target == 'showAnswer') {
         next.page.image.dispose();
-        final back = await host.loadInteractive(practiceBack, view);
+        final back =
+            await host.loadResilient(practiceBack, view, scripts: true);
+        diagnostics = back.diagnostics;
         _replace(
-            back,
-            answer.trim().isEmpty
-                ? '已显示答案'
-                : answer.trim() == 'はる'
-                    ? '回答正确'
-                    : '再试一次，读音是 はる');
+            back.page,
+            back.diagnostics.staticFallback
+                ? '脚本加载失败，已显示静态正文'
+                : answer.trim().isEmpty
+                    ? '已显示答案'
+                    : answer.trim() == 'はる'
+                        ? '回答正确'
+                        : '再试一次，读音是 はる');
         if (mounted) widget.onAction?.call(action!);
         return;
       }
@@ -243,8 +269,28 @@ class _DictionaryPageState extends State<DictionaryPage> {
   @override
   Widget build(BuildContext context) {
     final current = page;
+    final d = diagnostics;
     return Scaffold(
-      appBar: AppBar(title: Text(widget.practice ? '练习卡' : '词典交互预览')),
+      appBar: AppBar(title: Text(widget.practice ? '练习卡' : '词典交互预览'), actions: [
+        if (d != null)
+          IconButton(
+              tooltip: '加载诊断',
+              icon: const Icon(Icons.info_outline),
+              onPressed: () => showDialog<void>(
+                  context: context,
+                  builder: (context) => AlertDialog(
+                          title: const Text('加载诊断'),
+                          content: Text(
+                              '未知属性 ${d.unknownProperties} · 不支持的值 ${d.unsupportedValues}\n'
+                              '未知规则 ${d.unknownAtRules} · 无效选择器 ${d.rejectedSelectors}\n'
+                              '资源失败 ${d.resourceErrors} · 权限拒绝 ${d.permissionDenied}\n'
+                              '脚本错误 ${d.scriptErrors ?? "未运行"}${d.staticFallback ? " · 已回退静态正文" : ""}'),
+                          actions: [
+                            TextButton(
+                                onPressed: () => Navigator.pop(context),
+                                child: const Text('关闭'))
+                          ])))
+      ]),
       body: SafeArea(
           child: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
@@ -258,7 +304,7 @@ class _DictionaryPageState extends State<DictionaryPage> {
                 height: 580,
                 child: FlView(
                     raster: current,
-                    onTap: _tap,
+                    onTap: d?.staticFallback == true ? null : _tap,
                     onScroll: widget.practice ? _wheel : null))
           else if (busy)
             const CircularProgressIndicator(),
