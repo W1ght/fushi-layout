@@ -155,11 +155,11 @@ Fushi (Dart)                        fushi-layout (Rust)
 
 ### T 泳道：文本与排版质量
 
-T0 先拆模块。T1 先独立评估，T2、T4、T5 不等库迁移。T3 跟随对应的日文修复，T7 在中日文达标后复核。剩余格子清单见 README 的认领表。
+T0 已将 `layout.rs` 从 14,637 行拆到 1,820 行，新增 16 个模块。36 页横竖排共 72 份布局和 72 份帧逐字节一致。T1 见[隔离试验](performance.md)。T1 先独立评估，T2、T4、T5 不等库迁移。T3 跟随对应的日文修复，T7 在中日文达标后复核。剩余格子清单见 README 的认领表。
 
 | 编号 | 做什么 | 文件 | 依赖 | 完成判据 | 代理 |
 |---|---|---|---|---|---|
-| T0 | 拆分 `layout.rs`（14 637 行）：按行内、块、竖排、绘制记录等拆成模块，纯移动不改行为。这是并发的前提，否则所有排版任务都撞同一个文件。开工前协调在途 PR | `crates/fl_engine/src/layout.rs` | 可先做，协调同文件改动 | 确定性转储逐字节不变；单文件不超过约 2 000 行 | architect |
+| T0 | 拆分基线中的 `layout.rs`（14 637 行）：按行内、块、竖排、绘制记录等拆成模块，纯移动不改行为。这是并发的前提，否则所有排版任务都撞同一个文件。开工前协调在途 PR | `crates/fl_engine/src/layout.rs` | 可先做，协调同文件改动 | 确定性转储逐字节不变；单文件不超过约 2 000 行 | architect |
 | T1 | 独立分支评估 rustybuzz → HarfRust，对比整形输出、跨文字 Q2、性能和依赖许可 | 试验分支、`docs/performance.md` | 可先做 | 按文字记录差异、成本和收益，给出是否迁移的结论 | architect |
 | T1b | 仅在评估通过后收拢整形适配层并迁移 | `Cargo.toml`、相关整形调用点、`third_party/dependency_audit.json` | T0、T1、迁移评审 | 逐格 Q2 不降，关键回归通过，差异逐条说明 | architect |
 | T2 | 日文剩余 10 格：`horizontal`、`vertical`、`vertical-ruby`、`punctuation-trim`、`text-wrap-balance`、`orthogonal-max-inline-size`、`line-edge-trim`、`text-autospace`、`text-align-justify`、`opentype-features` | 拆分后的行内 / 竖排模块 | T0 | 每格 Q2 全过，ratchet 上调 | 每格一个 architect |
