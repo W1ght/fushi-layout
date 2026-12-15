@@ -38,6 +38,11 @@ pub enum ResourceKind {
 
 /// 仅接收相对包根的规范键。实现方须在解压或分配前限制大小，且同一文档内内容应稳定。
 pub trait ResourceProvider: Send + Sync {
+    /// 宿主预先验证并加载的后备字体。按顺序追加到作者族栈之后，不能通过资源路径读取。
+    fn fallback_fonts(&self) -> &[crate::fonts::LoadedFont] {
+        &[]
+    }
+
     fn read(&self, kind: ResourceKind, key: &str, max_bytes: u64) -> Option<Vec<u8>>;
 }
 
@@ -84,6 +89,12 @@ impl ResourceRoot {
             provider: Some(provider),
             images: true,
         }
+    }
+
+    pub(crate) fn fallback_fonts(&self) -> &[crate::fonts::LoadedFont] {
+        self.provider
+            .as_deref()
+            .map_or(&[], ResourceProvider::fallback_fonts)
     }
 
     pub(crate) fn host_images(&self) -> bool {

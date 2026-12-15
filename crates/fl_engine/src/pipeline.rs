@@ -635,6 +635,7 @@ impl<'a> FrameEnv<'a> {
             css: axes.css(opts.font_size_px, &opts.line_height),
             predeclared_layer: Some(MatrixInjection::LAYER_NAME),
         });
+        font_registry.add_fallback_fonts(self.root.fallback_fonts());
         let mut style_engine = load_document_styles_in(
             &dom,
             base_dir,

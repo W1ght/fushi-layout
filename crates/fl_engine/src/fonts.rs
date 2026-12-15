@@ -343,6 +343,8 @@ impl EmojiPresentation {
 /// 文档级字体注册表（只加载 `@font-face` 声明的锁定字体，不做系统字体回退）。
 #[derive(Debug, Default, Clone)]
 pub struct FontRegistry {
+    /// 只在宿主提供字体时有值，各子文档独立注册，共享字体字节。
+    fallback: Vec<String>,
     /// 同一族可以按 Unicode 分片，重叠的范围按样式表逆序匹配。
     faces: BTreeMap<String, Vec<RegisteredFace>>,
     /// `@font-feature-values` 按小写字族名登记的命名值。
@@ -396,11 +398,20 @@ impl FontRegistry {
         Self::default()
     }
 
+    pub(crate) fn add_fallback_fonts(&mut self, fonts: &[LoadedFont]) {
+        for font in fonts {
+            let key = format!("\u{3}host-{}", self.fallback.len());
+            self.adopt(&key, font);
+            self.fallback.push(key);
+        }
+    }
+
     /// 子文档的注册表：字体族各自独立（CSS 作用域按文档）；字体文件经进程内的
     /// [`shared_font_file`] 与本注册表共用同一份解码数据与派生缓存。
     pub(crate) fn sharing_files(&self) -> Self {
         Self {
             faces: BTreeMap::new(),
+            fallback: Vec::new(),
             // `@font-feature-values` 与字体族一样按文档作用域，子文档从空表开始。
             feature_values: Default::default(),
             bindings: Default::default(),

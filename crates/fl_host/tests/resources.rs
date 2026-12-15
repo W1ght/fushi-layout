@@ -125,3 +125,45 @@ fn package_rejects_escaping_and_remote_keys_before_callback() {
     }
     assert!(book.calls.lock().unwrap().is_empty());
 }
+
+#[test]
+fn host_fallback_rescues_missing_families_without_overriding_author_fonts() {
+    use fl_engine::fonts::{FontRegistry, LoadedFont};
+    struct Package(Vec<LoadedFont>);
+    impl ResourceProvider for Package {
+        fn fallback_fonts(&self) -> &[LoadedFont] {
+            &self.0
+        }
+        fn read(&self, kind: Kind, key: &str, _: u64) -> Option<Vec<u8>> {
+            (kind == Kind::Font && key == "author.woff")
+                .then(|| include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec())
+        }
+    }
+    let mut registry = FontRegistry::new();
+    registry
+        .load_bytes(
+            "host",
+            include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec(),
+        )
+        .unwrap();
+    let fallback = Arc::new(Package(vec![registry.get("host").unwrap().clone()]));
+    let render = |family: &str, package: Arc<Package>| {
+        let mut s = Session::default();
+        let v=s.load_package(&format!("<!doctype html><style>@font-face{{font-family:Author;src:url(author.woff)}}p{{font:24px {family}}}p::after{{content:'B'}}</style><p>A</p>"),package,View::default()).unwrap();
+        let page = s.snapshot(v).unwrap();
+        (
+            page.text.body.value.clone(),
+            page.png().unwrap(),
+            page.frame.clone(),
+        )
+    };
+    let named = render("Author", Arc::new(Package(vec![])));
+    let missing = render("Unavailable, sans-serif", fallback.clone());
+    assert!(missing.0.contains('A'));
+    assert_eq!(named.1, missing.1);
+    assert_eq!(named.2, render("Author", fallback).2);
+    assert_ne!(
+        missing.1,
+        render("Unavailable, sans-serif", Arc::new(Package(vec![]))).1
+    );
+}
