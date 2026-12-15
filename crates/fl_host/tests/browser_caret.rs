@@ -115,6 +115,12 @@ fn browser_control_and_pseudo_hit_targets() {
     compare_hits("controls", include_str!("form_hit.html"), 140, 150);
 }
 
+#[test]
+#[ignore = "需提供 FL_CHROME"]
+fn browser_pointer_layers() {
+    compare_hits("pointer", include_str!("pointer_layers.html"), 200, 120);
+}
+
 fn compare_hits(name: &str, html: &str, width: usize, height: usize) {
     let chrome = std::env::var_os("FL_CHROME").expect("请设置 FL_CHROME");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))

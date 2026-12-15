@@ -121,6 +121,7 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
         }
         "writing-mode" => crate::writing_modes::parse_writing_mode(raw).is_some(),
         "direction" => matches!(lower, "rtl" | "ltr"),
+        "pointer-events" => matches!(lower, "auto" | "none"),
         "color" | "background-color" | "border-color" => super::css_colors::is_color(lower),
         "accent-color" => lower == "auto" || super::css_colors::is_color(lower),
         "color-scheme" => super::color_scheme::parse(lower).is_some(),
@@ -254,6 +255,13 @@ mod tests {
         assert!(enabled("(--anything: {} [] 1)"));
         assert!(!enabled("(not-a-property: inherit)"));
         assert!(enabled("(color: red !important)"));
+    }
+
+    #[test]
+    fn interaction_keywords_require_recognized_values() {
+        assert!(enabled("(pointer-events: none)"));
+        assert!(enabled("(pointer-events: auto)"));
+        assert!(!enabled("(pointer-events: nonsense)"));
     }
 
     #[test]

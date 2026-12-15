@@ -609,6 +609,8 @@ pub struct ComputedStyle {
     pub table: TableStyle,
     /// `visibility`（继承），见 visibility.rs。
     pub visibility: Visibility,
+    /// HTML 盒的 pointer-events，继承后仍允许后代显式恢复 auto。
+    pub(crate) pointer_events: bool,
     pub box_sizing: BoxSizing,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
@@ -799,6 +801,7 @@ impl ComputedStyle {
             inset: [const { None }; 4],
             table: TableStyle::default(),
             visibility: Visibility::Visible,
+            pointer_events: true,
             box_sizing: BoxSizing::ContentBox,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
@@ -967,6 +970,7 @@ impl ComputedStyle {
             inset: [const { None }; 4],
             table: parent.table.inherited(),
             visibility: parent.visibility,
+            pointer_events: parent.pointer_events,
             box_sizing: BoxSizing::ContentBox,
             list_style_type: parent.list_style_type.clone(),
             list_style_position: parent.list_style_position,

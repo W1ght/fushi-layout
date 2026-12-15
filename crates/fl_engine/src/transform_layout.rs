@@ -264,6 +264,11 @@ impl LayoutContext<'_> {
         self.walk_geometry(root, Matrix4::IDENTITY, false, &mut clips, &mut regions);
         let mut map = HitMap::default();
         for id in paint_order {
+            // 按各个盒的计算值决定能否命中。不能跳过整个子树，后代可以恢复 visible 或 auto。
+            let style = self.style(*id);
+            if !style.pointer_events || !style.visibility.paints() {
+                continue;
+            }
             if let Some((rect, m, clips)) = regions.remove(id) {
                 // 表单影子、伪元素和匿名盒只在排版树中。保留局部几何、变换和裁剪，
                 // 将命中目标交给最近的源元素，避免把内部节点编号暴露给宿主。

@@ -565,6 +565,10 @@ fn resolved_style(
     // visibility 的计算值由引擎唯一的一份实现（visibility.rs，含表格的 collapse）求出。
     put("visibility", s.visibility.keyword().to_owned());
     put(
+        "pointer-events",
+        if s.pointer_events { "auto" } else { "none" }.to_owned(),
+    );
+    put(
         "position",
         match s.position {
             Position::Static => "static",

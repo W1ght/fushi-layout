@@ -50,6 +50,15 @@ pub(super) fn apply(
     key: &str,
     val: &str,
 ) -> bool {
+    if key == "pointer-events" {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "inherit" | "unset" => style.pointer_events = parent.pointer_events,
+            "initial" | "auto" => style.pointer_events = true,
+            "none" => style.pointer_events = false,
+            _ => (),
+        }
+        return true;
+    }
     if key != "visibility" {
         return false;
     }
@@ -68,6 +77,18 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_values_can_restore_interaction_after_inheritance() {
+        let mut parent = ComputedStyle::root_default(16., super::super::LineHeight::Normal);
+        parent.pointer_events = false;
+        let mut style = parent.clone();
+        apply(&mut style, &parent, "pointer-events", "inherit");
+        assert!(!style.pointer_events);
+        apply(&mut style, &parent, "pointer-events", "initial");
+        apply(&mut style, &parent, "pointer-events", "invalid");
+        assert!(style.pointer_events);
+    }
 
     #[test]
     fn parses_keywords() {

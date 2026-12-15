@@ -238,3 +238,32 @@ fn card_commands_require_explicit_scope_and_real_click() {
         json!({"kind":"pycmd","target":"showAnswer"})
     );
 }
+
+#[test]
+fn pointer_events_skip_overlays_but_allow_explicit_descendants() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let html = include_str!("pointer_layers.html");
+    let page = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":view(300)}),
+    )
+    .unwrap();
+    let paths = [(12, 10, "1/0"), (61, 35, "1/1/0/0"), (20, 88, "1/2/0")];
+    for (x, y, path) in paths {
+        let hit = call(
+            &mut host,
+            json!({"op":"hit","version":version(&page),"x":x,"y":y}),
+        )
+        .unwrap();
+        assert_eq!(hit.metadata["path"], path);
+    }
+    let activated = call(
+        &mut host,
+        json!({"op":"activate","version":version(&page),"x":12,"y":10}),
+    )
+    .unwrap();
+    assert_eq!(
+        activated.metadata["action"],
+        json!({"kind":"entry","target":"under"})
+    );
+}
