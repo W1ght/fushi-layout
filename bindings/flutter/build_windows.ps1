@@ -33,6 +33,7 @@ try {
     Copy-Item -LiteralPath "$target/release/examples/fl_view_host.exe", 'LICENSE', 'THIRD_PARTY_NOTICES' -Destination $pack
     New-Item -ItemType Directory -Path "$pack/fonts/files" -Force | Out-Null
     Copy-Item -LiteralPath 'conformance/fonts/fonts.css' -Destination "$pack/fonts"
+    Copy-Item -LiteralPath 'conformance/corpus/dict/mdx/styled-entry.html' -Destination $pack
     $manifest = Get-Content conformance/fonts/fonts.json -Raw -Encoding utf8 | ConvertFrom-Json
     $required = @('NotoSansJP.ttf', 'NotoSansSC.ttf', 'NotoSerif.ttf')
     foreach ($name in $required) {

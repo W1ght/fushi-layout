@@ -21,15 +21,23 @@ final class PreviewTransport implements FlTransport {
   final StreamIterator<String> _responses;
   bool _ended = false;
   static Future<PreviewTransport> start(
-      {String? executable, String? resourceRoot, ReadResource? read}) async {
+      {String? executable,
+      String? resourceRoot,
+      ReadResource? read,
+      bool interactive = false}) async {
     final String base = File(Platform.resolvedExecutable).parent.path;
     final String exe = executable ?? '$base/fl_view_host.exe';
     final String fonts = resourceRoot ?? '$base/fonts';
     if (!File(exe).isAbsolute || !Directory(fonts).isAbsolute)
       throw ArgumentError('预览需要绝对路径');
     if (read != null && resourceRoot != null) throw ArgumentError('资源根与包回调互斥');
-    return PreviewTransport._(
-        await Process.start(exe, [read == null ? fonts : '--package']), read);
+    if (interactive && read == null) throw ArgumentError('交互预览必须使用包回调');
+    final source = interactive
+        ? '--interactive'
+        : read == null
+            ? fonts
+            : '--package';
+    return PreviewTransport._(await Process.start(exe, [source]), read);
   }
 
   @override

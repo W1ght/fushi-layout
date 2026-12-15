@@ -140,7 +140,7 @@ Fushi (Dart)                        fushi-layout (Rust)
 | H5 | `fl_ffi`：C ABI、句柄生命周期、错误码、`panic` 不跨边界、ABI 版本握手；头文件自动生成 | 新增 `crates/fl_ffi/` | H1a、D5、unsafe 边界 issue 评审 | Windows / Linux / Android 能构建；C 测试程序跑通加载、取帧、释放 | architect |
 | H6 | Flutter 包：FFI 绑定、按 H0 选定方式上屏、滚动、缩放、手势转命中测试。可以先对着仓库里的帧 JSON 开发，不等 H5 | 新增 `bindings/flutter/` | 原型等 H0，完成等 D6、H2、H5 | 示例应用显示仓库冒烟语料；golden 测试入库 | general |
 | H7 | 资源供给：字体、图片、样式表、脚本、音频改由宿主回调提供（EPUB 包内文件、MDD、Anki 媒体库），保留现有 `resource_root` 作为命令行路径 | `crates/fl_engine/src/local_resource.rs`、`images.rs`、`fonts.rs`、`fl_host` | H1a | 同一页面经回调与经文件系统渲染结果逐字节相同 | architect |
-| H8 | 设备字体：系统字体枚举与回退链（Android / iOS / Windows / macOS / Linux）、用户自选字体、缺字回退。对照只用锁定字体，这块现在是空白 | `crates/fl_engine/src/font_match.rs`、`fonts.rs`，平台代码在 `bindings/flutter` | H1a | 每个平台：未指定字体的日文、中文、阿拉伯文页面无豆腐块 | architect |
+| H8 | 设备字体：系统字体枚举与回退链（Android / iOS / Windows / macOS / Linux）、用户自选字体、缺字回退。对照只用锁定字体，已提供[文档级回退接口](host-api.md)，系统枚举待接入 | `crates/fl_engine/src/font_match.rs`、`fonts.rs`，平台代码在 `bindings/flutter` | H1a | 每个平台：未指定字体的日文、中文、阿拉伯文页面无豆腐块 | architect |
 | H9 | 增量：视口 / 字号变化只重排不重新解析；脚本改 DOM 后局部重排；分块取帧，长文档不一次出全帧 | `crates/fl_host/`、`fl_engine/src/pipeline.rs` | H1a、P1 | P1 基准上，改字号后的重排时间达到预算 | architect |
 | H10 | 实时时钟：现在脚本定时器和 CSS 动画只取静止终态。宿主模式下按真实时间推进，逐帧输出过渡与动画的中间状态 | `crates/fl_script/src/`、`fl_engine/src/animation/` | H1a、H6 | 示例页的 `transition` 和 `setTimeout` 在示例应用里按时间播放 | architect |
 | H11 | 移动端构建：Android（各 ABI）、iOS 静态库并入 Fushi 的 `fushi_ios_umbrella`；QuickJS 的 C 代码在各目标编译通过；包体积统计 | `crates/fl_ffi/`、CI，Fushi 的 `native/` | H5、H6 | 两个平台示例应用显示冒烟语料，记录库体积 | general |
@@ -186,7 +186,7 @@ T0 已将 `layout.rs` 从 14,637 行拆到 1,820 行，新增 16 个模块。36 
 | S1 | 用量统计：静态扫描真实 MDX 脚本与 Anki 模板，加运行时记录未实现调用，得到 DOM / Web API 缺口清单。重点确认 MathJax、`<canvas>`、`localStorage`、`<audio>` 的出现比例 | 新增 `tools/dom_usage.mjs`，产出 [DOM 缺口清单](dom-gaps.md) | G3 | 清单入库，按影响文档数排序 | general |
 | S2 | 按 S1 清单补 DOM / Web API | `crates/fl_script/src/dom_shim.js`、`web_shim.js`、`dom.rs` | S1 | 每项附用例；相关语料 Q0 的未实现调用数下降 | 视难度 |
 | S3 | 脚本与宿主的事件通路：点击、输入、滚动事件进脚本；`sound://`、`entry://`、Anki 的 `pycmd` 等回调出到宿主 | `fl_script`、`fl_host` | H1a、H6 | 示例应用里点击 MDX 词条的展开按钮生效，点击发音触发宿主回调 | architect |
-| S4 | 不可信内容的沙箱复核：Anki 模板和导入词典的脚本默认无网络、无文件访问，时间 / 内存 / 栈上限在宿主模式下生效；写成威胁模型文档 | `fl_script`、新增 `docs/script-sandbox.md` | S3、H6、H7 | 恶意脚本用例（死循环、内存炸弹、深递归）在示例应用里被中止且不崩溃 | reviewer |
+| S4 | 不可信内容的沙箱复核：Anki 模板和导入词典的脚本默认无网络、无文件访问，时间 / 内存 / 栈上限在宿主模式下生效；写成威胁模型文档 | `fl_script`、[脚本沙箱复核](script-sandbox.md) | S3、H6、H7 | 恶意脚本用例（死循环、内存炸弹、深递归）在示例应用里被中止且不崩溃 | reviewer |
 | S5 | 若 S1 显示 MathJax / canvas 占比高：单独立项评估（MathJax 走预渲染为 SVG，还是补齐它依赖的 DOM） | — | S1 | 一份评估结论 | architect |
 
 ### C 泳道：内容类型切换

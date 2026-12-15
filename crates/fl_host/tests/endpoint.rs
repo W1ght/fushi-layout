@@ -112,3 +112,105 @@ fn scrolling_updates_geometry_pixels_and_rejects_stale_coordinates() {
     let top = call(&mut host, json!({"op":"scroll","version":next,"x":0,"y":0})).unwrap();
     assert_eq!(top.png, first.png);
 }
+
+#[test]
+fn interactive_click_renders_then_delivers_one_action() {
+    struct NoFiles;
+    impl fl_host::ResourceProvider for NoFiles {
+        fn read(&self, _: fl_host::ResourceKind, _: &str, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+    let html = r#"<!doctype html><style>body{margin:0}#tap{display:block;width:100px;height:80px;background:red}</style>
+    <div id=tap></div><script>
+    const tap=document.getElementById('tap');
+    tap.onclick=()=>{tap.style.background='green';new Audio('sound://lamp').play();location.href='entry://ignored'};
+    </script>"#;
+    let load = json!({"op":"load_interactive","html":html,"view":settings(16,"horizontal-tb")});
+    let mut disabled = Endpoint::package(std::sync::Arc::new(NoFiles));
+    assert!(matches!(
+        call(&mut disabled, load.clone()),
+        Err(Error::InvalidRequest)
+    ));
+    let mut host = Endpoint::interactive(std::sync::Arc::new(NoFiles));
+    let initial = call(&mut host, load).unwrap();
+    let v = json!({"document":initial.metadata["document"],"revision":0});
+    let click = json!({"op":"activate","version":v,"x":24,"y":36});
+    assert!(matches!(
+        call(
+            &mut host,
+            json!({"op":"activate","version":v,"x":-1,"y":36})
+        ),
+        Err(Error::InvalidPoint)
+    ));
+    let reply = call(&mut host, click.clone()).unwrap();
+    assert_ne!(initial.png, reply.png);
+    assert_eq!(reply.metadata["revision"], 1);
+    assert_eq!(
+        reply.metadata["action"],
+        json!({"kind":"sound","target":"lamp"})
+    );
+    assert!(matches!(call(&mut host, click), Err(Error::Stale)));
+    let normal = call(
+        &mut host,
+        json!({"op":"load","html":html,"view":settings(16,"horizontal-tb")}),
+    )
+    .unwrap();
+    let version = json!({"document":normal.metadata["document"],"revision":0});
+    assert!(matches!(
+        call(
+            &mut host,
+            json!({"op":"activate","version":version,"x":24,"y":36})
+        ),
+        Err(Error::InvalidRequest)
+    ));
+}
+
+#[test]
+fn interactive_script_is_package_scoped_and_failed_replacement_keeps_clicks() {
+    struct Assets;
+    impl fl_host::ResourceProvider for Assets {
+        fn read(&self, kind: fl_host::ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+            assert_eq!(kind, fl_host::ResourceKind::Script);
+            assert_eq!(key, "js/one.js");
+            Some(
+                b"document.getElementById('tap').onclick=()=>{location.href='entry://checked'}"
+                    .to_vec(),
+            )
+        }
+    }
+    let mut host = Endpoint::interactive(std::sync::Arc::new(Assets));
+    let settings = settings(16, "horizontal-tb");
+    let init=call(&mut host,json!({"op":"load_interactive","html":"<!doctype html><body style='margin:0'><div id=tap style='width:50px;height:50px'></div><script src='js/one.js?v'></script>","view":settings})).unwrap();
+    let v = json!({"document":init.metadata["document"],"revision":0});
+    for html in [
+        "<script src='../bad.js'></script>",
+        "<script src='https://example.org'></script>",
+        "<script>throw Error('private')</script>",
+    ] {
+        assert!(matches!(
+            call(
+                &mut host,
+                json!({"op":"load_interactive","html":html,"view":settings})
+            ),
+            Err(Error::Render(_))
+        ));
+    }
+    let reply = call(
+        &mut host,
+        json!({"op":"activate","version":v,"x":12,"y":12}),
+    )
+    .unwrap();
+    assert_eq!(
+        reply.metadata["action"],
+        json!({"kind":"entry","target":"checked"})
+    );
+    call(&mut host, json!({"op":"close"})).unwrap();
+    assert!(matches!(
+        call(
+            &mut host,
+            json!({"op":"load_interactive","html":"<p>A</p>","view":settings})
+        ),
+        Err(Error::Closed)
+    ));
+}

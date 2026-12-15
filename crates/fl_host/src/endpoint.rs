@@ -8,6 +8,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{ops::Range, path::Path};
 
+mod interactive;
+use interactive::Scripts;
+
 pub const PROTOCOL: u32 = 1;
 
 #[derive(Deserialize)]
@@ -60,6 +63,15 @@ enum Request {
     Load {
         html: String,
         view: Settings,
+    },
+    LoadInteractive {
+        html: String,
+        view: Settings,
+    },
+    Activate {
+        version: Version,
+        x: f64,
+        y: f64,
     },
     Reflow {
         version: Version,
@@ -132,6 +144,7 @@ impl Snapshot {
 }
 
 pub struct Endpoint {
+    scripts: Scripts,
     session: Session,
     root: crate::Resources,
 }
@@ -140,6 +153,7 @@ impl Endpoint {
     pub fn new(root: &Path) -> Result<Self, Error> {
         let root = crate::Resources::directory(root)?;
         Ok(Self {
+            scripts: Scripts::Disabled,
             session: Session::default(),
             root,
         })
@@ -148,6 +162,7 @@ impl Endpoint {
     /// 资源提供方由宿主指定，协议内的文档无法更改。
     pub fn package(provider: std::sync::Arc<dyn crate::ResourceProvider>) -> Self {
         Self {
+            scripts: Scripts::Disabled,
             session: Session::default(),
             root: crate::Resources::package(provider),
         }
@@ -164,9 +179,16 @@ impl Endpoint {
         let cmd = serde_json::from_slice(request).map_err(|_| Error::InvalidRequest)?;
         match cmd {
             Request::Load { html, view } => {
-                self.session
-                    .load_in(&html, self.root.clone(), view.checked()?, Self::frame)
+                let reply =
+                    self.session
+                        .load_in(&html, self.root.clone(), view.checked()?, Self::frame)?;
+                self.scripts.reset();
+                Ok(reply)
             }
+            Request::LoadInteractive { html, view } => {
+                self.load_interactive(&html, view.checked()?)
+            }
+            Request::Activate { version, x, y } => self.activate(version, x, y),
             Request::Reflow { version, view } => {
                 self.session
                     .reflow_with(version, view.checked()?, Self::frame)
@@ -228,6 +250,7 @@ impl Endpoint {
                 self.highlight(version, Track::Body, ranges, [81, 178, 235, 105])
             }
             Request::Close => {
+                self.scripts.reset();
                 self.session.close();
                 Ok(Reply {
                     metadata: json!({"closed":true}),

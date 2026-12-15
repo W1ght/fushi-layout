@@ -4,6 +4,11 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'fushi_layout.dart';
 
+/// 动作始终只是请求。应用须核对目标是否属于当前包，不能将它交给系统直接打开。
+enum FlActionKind { sound, entry }
+
+typedef FlAction = ({FlActionKind kind, String target});
+
 /// 同一会话按到达顺序发送命令，生产端与离线试验共用消息格式。
 abstract interface class FlTransport {
   Future<Map<String, dynamic>> send(Map<String, dynamic> message);
@@ -150,7 +155,9 @@ final class FlSession {
     throw const FormatException('无法解析视口复用指令');
   }
 
-  Future<FlRaster> _render(Map<String, dynamic> request) => _serial(() async {
+  Future<FlRaster> _render(Map<String, dynamic> request,
+          {void Function(FlRaster, Map<String, dynamic>)? validate}) =>
+      _serial(() async {
         final List<ui.Offset> sources = [];
         if (request['op'] == 'scroll' &&
             request['version']['document'] == _document &&
@@ -168,6 +175,7 @@ final class FlSession {
         try {
           final FlRaster page =
               FlRaster.fromFrame(_readVersion(data), image, data);
+          validate?.call(page, data);
           _remember(page, data['generation'] as int?);
           return page;
         } catch (_) {
@@ -179,6 +187,43 @@ final class FlSession {
   /// 位图由调用者持有。应用只应在成功换帧后释放旧图。
   Future<FlRaster> load(String html, FlSettings view) =>
       _render({'op': 'load', 'html': html, 'view': view.toJson()});
+
+  /// 仅可用于显式允许交互脚本的包会话。
+  Future<FlRaster> loadInteractive(String html, FlSettings view) =>
+      _render({'op': 'load_interactive', 'html': html, 'view': view.toJson()});
+
+  /// 只传真实用户点击在当前帧里的 CSS 坐标。
+  Future<({FlRaster page, FlAction? action})> activate(
+      FlVersion version, ui.Offset point) async {
+    FlAction? action;
+    final page = await _render({
+      'op': 'activate',
+      'version': _version(version),
+      'x': point.dx,
+      'y': point.dy
+    }, validate: (page, data) {
+      if (page.version.document != version.document ||
+          page.version.revision != version.revision + 1) {
+        throw const FormatException('动作回复已过期');
+      }
+      final raw = data['action'];
+      if (raw == null) return;
+      if (raw case {'kind': String kind, 'target': String target}) {
+        if (target.isNotEmpty &&
+            utf8.encode(target).length <= 4096 &&
+            (kind == 'sound' || kind == 'entry')) {
+          action = (
+            kind: kind == 'sound' ? FlActionKind.sound : FlActionKind.entry,
+            target: target
+          );
+          return;
+        }
+      }
+      throw const FormatException('无效的宿主动作');
+    });
+    return (page: page, action: action);
+  }
+
   Future<FlRaster> reflow(FlVersion v, FlSettings view) =>
       _render({'op': 'reflow', 'version': _version(v), 'view': view.toJson()});
 

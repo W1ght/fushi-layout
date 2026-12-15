@@ -258,12 +258,29 @@ impl Session {
         if self.closed {
             return Err(Error::Closed);
         }
+        self.load_parsed(
+            DomTree::parse_document_scripting(html, false),
+            root,
+            view,
+            prepare,
+        )
+    }
+
+    fn load_parsed<T>(
+        &mut self,
+        parsed: ParsedDocument,
+        root: Resources,
+        view: View,
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
         let document = allocate_document(&NEXT_DOCUMENT)?;
         let version = Version {
             document,
             revision: 0,
         };
-        let parsed = DomTree::parse_document_scripting(html, false);
         let snapshot = render(&parsed, &root, view, version, [0., 0.])?;
         let reply = prepare(&snapshot)?;
         self.document = Some(Document {

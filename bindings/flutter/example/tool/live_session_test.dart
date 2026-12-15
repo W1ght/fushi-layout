@@ -10,6 +10,49 @@ import 'package:fushi_layout/session.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('交互词条超限后保留旧帧，隔离文件、网络与过期点击', () async {
+    final base = Directory.current.parent.parent.parent.path;
+    final exe = Platform.environment['FL_TEST_EXE'] ??
+        '$base/target/release/examples/fl_view_host${Platform.isWindows ? '.exe' : ''}';
+    final reads = <String>[];
+    final session = FlSession(await PreviewTransport.start(
+        executable: exe,
+        interactive: true,
+        read: (kind, key, limit) async {
+          reads.add(kind);
+          return null;
+        }));
+    addTearDown(session.close);
+    const settings = FlSettings(size: ui.Size(120, 120));
+    const html =
+        '<!doctype html><body style="margin:0"><div id="a" style="background:red;width:60px;height:60px"></div>'
+        '<script>if(typeof fetch!=="undefined"||typeof XMLHttpRequest!=="undefined"||typeof WebSocket!=="undefined"||typeof require!=="undefined")throw Error();'
+        'document.getElementById("a").onclick=()=>new Audio("sound://ok").play()</script>';
+    final initial = await session.loadInteractive(html, settings);
+    addTearDown(initial.image.dispose);
+    for (final invalid in [
+      '<script src="../outside.js"></script>',
+      '<script src="file:///outside.js"></script>',
+      '<script src="https://example.org/test.js"></script>',
+      '<script>for(;;){}</script>',
+      '<script>new ArrayBuffer(80*1024*1024)</script>',
+      '<script>function recurse(){return 1+recurse()}recurse()</script>',
+    ]) {
+      await expectLater(
+          session.loadInteractive(invalid, settings), throwsStateError);
+    }
+    expect(reads, isEmpty);
+    const pos = ui.Offset(18, 18);
+    final next = await session.activate(initial.version, pos);
+    addTearDown(next.page.image.dispose);
+    expect(next.action, (kind: FlActionKind.sound, target: 'ok'));
+    expect(next.page.version.revision, 1);
+    await expectLater(session.activate(initial.version, pos), throwsStateError);
+    final ok = await session.loadInteractive(html, settings);
+    addTearDown(ok.image.dispose);
+    expect(ok.version.document, isNot(next.page.version.document));
+  });
+
   test('包响应区分缺失与空文件，截断和超限时拒绝继续解析', () async {
     final String base = Directory.current.parent.parent.parent.path;
     final String suffix = Platform.isWindows ? '.exe' : '';

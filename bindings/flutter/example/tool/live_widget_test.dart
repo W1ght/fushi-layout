@@ -3,10 +3,74 @@ import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fl_view_example/live.dart';
+import 'package:fl_view_example/dictionary.dart';
+import 'package:fushi_layout/session.dart';
 import 'package:fl_view_example/preview_transport.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 
 void main() {
+  testWidgets('词典切换译文并把跳转和发音请求交给宿主', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(940, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final base = Directory.current.parent.parent.parent.path;
+    final exe = Platform.environment['FL_TEST_EXE'] ??
+        '$base/target/release/examples/fl_view_host${Platform.isWindows ? '.exe' : ''}';
+    final source = Platform.environment.containsKey('FL_TEST_EXE')
+        ? '${File(exe).parent.path}/styled-entry.html'
+        : '$base/conformance/corpus/dict/mdx/styled-entry.html';
+    final callbacks = <FlAction>[];
+    await tester.pumpWidget(MaterialApp(
+        home: DictionaryPage(
+      executable: exe,
+      source: source,
+      fonts: Platform.environment['FL_TEST_FONTS'] ?? '$base/conformance/fonts',
+      onAction: callbacks.add,
+    )));
+    final view = find.byType(FlView);
+    FlRaster page() => tester.widget<FlView>(view).raster;
+    Future<void> until(bool Function() ready) async {
+      final elapsed = Stopwatch()..start();
+      while (!ready()) {
+        if (elapsed.elapsed > const Duration(seconds: 15)) {
+          fail(
+              '等待词典帧超时 ${tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).join(" ")}');
+        }
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)));
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+    }
+
+    await until(() => view.evaluate().isNotEmpty);
+    final initial = page();
+    bool translated() =>
+        page().semantics.any((node) => node.label.contains('灯笼'));
+    Future<void> activate(String label) async {
+      final v = page().version;
+      final node = page().semantics.firstWhere((e) => e.label.trim() == label);
+      await tester.tapAt(tester.getTopLeft(view) + node.bounds.center);
+      await until(() => page().version != v);
+      expect(page().version.document, initial.version.document);
+      expect(page().version.revision, v.revision + 1);
+    }
+
+    expect(translated(), isTrue);
+    await activate('CN');
+    expect(translated(), isFalse);
+    await activate('CN');
+    expect(translated(), isTrue);
+    expect(callbacks, isEmpty);
+    await activate('lamp');
+    await activate('UK audio');
+    expect(callbacks, [
+      (kind: FlActionKind.entry, target: 'lamp'),
+      (kind: FlActionKind.sound, target: 'lantern_uk.mp3')
+    ]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)));
+    await tester.pump();
+  });
   testWidgets('真实预览页使用随包进程渲染输入，搜索、切换方向、缩放和翻屏', (WidgetTester tester) async {
     await tester.binding.setSurfaceSize(const Size(1152, 840));
     addTearDown(() => tester.binding.setSurfaceSize(null));

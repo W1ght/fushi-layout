@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 import 'package:fushi_layout/session.dart';
 import 'preview_transport.dart';
+import 'dictionary.dart';
 
 const String sample =
     '朝の｜東京《とうきょう》は、まだ静かだった。\n窓を開けると、遠くで電車の音がした。\n\n雨停了。河岸的灯光落在水面上。\n\n｜東京《とうきょう》の空に、雲が流れていく。';
@@ -298,7 +299,14 @@ class _LivePageState extends State<LivePage> {
                     overlay: overlay,
                     onTap: (FlVersion v, Offset pos) => _mark(pos))));
     return Scaffold(
-        appBar: AppBar(title: const Text('Fushi 实时排版')),
+        appBar: AppBar(title: const Text('Fushi 实时排版'), actions: [
+          TextButton.icon(
+              icon: const Icon(Icons.menu_book_outlined),
+              label: const Text('词典交互'),
+              onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                      builder: (_) => const DictionaryPage()))),
+        ]),
         body: SafeArea(child:
             LayoutBuilder(builder: (BuildContext context, BoxConstraints box) {
           final bool narrow = box.maxWidth < 850;

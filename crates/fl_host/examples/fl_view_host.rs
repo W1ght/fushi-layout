@@ -87,7 +87,9 @@ fn main() -> io::Result<()> {
     let root = std::env::args_os()
         .nth(1)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut host = if root == "--package" {
+    let mut host = if root == "--interactive" {
+        Endpoint::interactive(std::sync::Arc::new(Package))
+    } else if root == "--package" {
         Endpoint::package(std::sync::Arc::new(Package))
     } else {
         Endpoint::new(Path::new(&root)).map_err(|_| io::ErrorKind::InvalidInput)?

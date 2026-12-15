@@ -64,3 +64,16 @@ cargo run -p fl_conformance -- ratchet check conformance/ratchet.json conformanc
 [资源会话](host-api.md)在 360 和 250 CSS px 宽度分别用目录和包回调读取同一原创文档。嵌套导入、字体、背景候选、边框图片、正文图片和 iframe 均有回调记录。只归一化由会话分配的 case_id，布局 JSON、帧与 PNG 一致。切换到缺图的包后像素发生变化，旧版媒体请求失效。音频和脚本只核对原始字节。另验包根越界、远程路径和提供方返回超限数据。
 
 从 Windows 预览压缩包解压到含中文和空格的目录，用随包进程与 Dart 回调对比 RGBA，覆盖中文路径、带空格的图片名、字体二进制、缺文件和协议异常。组件 5 项、静态示例 1 项和进程联调 5 项通过。未使用真实词典、书籍或卡片，没有测量真机延时和解压峰值。
+
+## 第六批验证（宿主交互与卡面）
+
+[卡面记录](dom-gaps.md)单列原始定义、严格填充模板、真实卡片的脚本报告和抽样绘制。卡面复测使用包级后备字体。样本文字包含日文、中文、阿拉伯文和混排，检查字形编号、正文及 PNG。无系统字体枚举或移动设备覆盖。
+
+[原创 MDX 词条](../conformance/corpus/dict/mdx/styled-entry.html)的 CN 浮动控件原先点击会落到外层容器。按块背景绘制阶段登记命中区域，保留上层定位元素的优先级。用 Chrome 对照浮动、普通块和定位元素重叠处的 240 个视口点，目标元素路径逐一相同。复跑方式如下。
+
+```powershell
+$env:FL_CHROME = '<chrome-headless-shell 绝对路径>'
+cargo test --locked -p fl_host --test browser_caret -- --ignored
+```
+
+Windows 预览包解压至含中文和空格的目录，复核随包宿主与原始 HTML，运行组件 5 项、静态示例 1 项、随包联调 7 项。译文初始可见，点 CN 收起，再点展开。lamp 和 UK audio 分别产生词条与发音回调。另测脚本超限后的旧帧保留和新会话恢复。没有播放录音，未在手机或 Fushi 应用上复核，不能计作 Q3 或生产切换。
