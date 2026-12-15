@@ -10,10 +10,13 @@
 //! - `powf` / `sinf` / `cosf` / `expf` / `log2f`：glibc 2.43 仍是 Arm optimized-routines 的实现
 //!   （`powf` 最大误差 0.82 ULP，`sinf` / `cosf` 0.56 ULP，`expf` 0.502 ULP，`log2f` 0.752 ULP），
 //!   **不是**正确舍入；`libm` crate（FreeBSD 系）的舍入误差落在不同的输入上，两者末位会不同。
-//!   这里逐行移植 Arm optimized-routines（`math/scalar/ha/powf.c`、`powf_log2_data.c`、
-//!   `exp2f_data.c`、`expf.c`、`log2f.c`、`log2f_data.c`、`math/scalar/sincosf.h`、
-//!   `sincosf_data.c`、`sinf.c`、`cosf.c`；Copyright (c) 2017-2026 Arm Limited，
-//!   MIT OR Apache-2.0 WITH LLVM-exception），glibc `sysdeps/ieee754/flt-32/` 里是同一份算法与表。
+//!   这里逐行移植 Arm optimized-routines（<https://github.com/ARM-software/optimized-routines>，
+//!   提交 `38b7e2becbc24c8818186f66497bbe3578e8162c`）的 `math/scalar/ha/powf.c`、
+//!   `powf_log2_data.c`、`exp2f_data.c`、`expf.c`、`log2f.c`、`log2f_data.c`、`sinf.c`、`cosf.c`
+//!   与 `math/scalar/sincosf.h`、`sincosf_data.c`（Copyright (c) 2017-2026 / 2018-2026, Arm Limited；
+//!   SPDX-License-Identifier: MIT OR Apache-2.0 WITH LLVM-exception，本仓按 MIT 使用，全文见
+//!   `crates/fl_blur/LICENSE-ARM-OPTIMIZED-ROUTINES`，登记在仓库根 THIRD_PARTY_NOTICES）。
+//!   glibc `sysdeps/ieee754/flt-32/` 里的同名实现由 Arm 贡献、与之同源（算法与表相同）。
 //! - `atan2f` / `acosf` / `cbrtf`：glibc 2.41 起换成 CORE-MATH 的正确舍入实现，正确舍入的结果
 //!   唯一，所以转给同样正确舍入的内置 `pxfm`。
 //!

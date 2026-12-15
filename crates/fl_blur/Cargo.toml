@@ -3,8 +3,10 @@ name = "fl_blur"
 description = "fushi-layout 的模糊核：按 Chromium 锁定的 Skia 移植 SkBlurEngine（图像模糊）、SkMaskBlurFilter 与 SkBlurMask::BlurRect（蒙版模糊），整数卷积、无 unsafe；不开 correctly-rounded feature 时 no_std。"
 version.workspace = true
 edition.workspace = true
-# 移植自 Skia（BSD-3-Clause，版权声明见 LICENSE-SKIA），本仓的修改以 MPL-2.0 发布。
-license = "MPL-2.0 AND BSD-3-Clause"
+# 模糊核移植自 Skia（BSD-3-Clause，版权声明见 LICENSE-SKIA）；glibc_mathf 的 powf / sinf / cosf /
+# expf / log2f 移植自 Arm optimized-routines（MIT OR Apache-2.0 WITH LLVM-exception，按 MIT 使用，
+# 全文见 LICENSE-ARM-OPTIMIZED-ROUTINES）。本仓的修改以 MPL-2.0 发布。
+license = "MPL-2.0 AND BSD-3-Clause AND MIT"
 repository.workspace = true
 rust-version.workspace = true
 publish = false

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 生成仓库根目录的 THIRD_PARTY_NOTICES：汇总引擎二进制（fl_engine 及其 normal 依赖）中
 // 全部第三方 crate 的名字、版本、SPDX 许可、版权行与许可证全文，外加内置与移植代码里的额外声明
-// （QuickJS-ng、V8、Sun fdlibm、Skia 模糊核与颜色转换移植、Skia 路径光栅化移植）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
+// （QuickJS-ng、V8、Sun fdlibm、Skia 模糊核与颜色转换移植、Skia 路径光栅化移植、Arm optimized-routines 单精度数学函数移植）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
 //
 // 用法（在仓库根目录或任意位置）：
 //   node tools/third_party_notices.mjs            # 重写 THIRD_PARTY_NOTICES
@@ -439,6 +439,17 @@ const extras = [
     ],
     note: "全文取自 crates/fl_aaa/LICENSE-SKIA（Skia 上游 LICENSE 原文）",
     id: addText(readText(join(ROOT, "crates", "fl_aaa", "LICENSE-SKIA")), "BSD-3-Clause", "Skia（fl_aaa 的移植代码）"),
+  },
+  {
+    name: "Arm optimized-routines 单精度数学函数移植（https://github.com/ARM-software/optimized-routines 提交 38b7e2becbc24c8818186f66497bbe3578e8162c：crates/fl_blur/src/glibc_mathf.rs 的 powf / sinf / cosf / expf / log2f 移植自 math/scalar/ha/powf.c、powf_log2_data.c、exp2f_data.c、expf.c、log2f.c、log2f_data.c、sinf.c、cosf.c 与 math/scalar/sincosf.h、sincosf_data.c）",
+    spdx: "MIT OR Apache-2.0 WITH LLVM-exception（按 MIT 使用）",
+    copyrights: [
+      "Copyright (c) 2017-2026, Arm Limited.",
+      "Copyright (c) 2018-2026, Arm Limited.",
+      "Copyright (c) 1999-2022, Arm Limited.",
+    ],
+    note: "全文取自 crates/fl_blur/LICENSE-ARM-OPTIMIZED-ROUTINES（上游同一提交的 LICENSE 原文，含 MIT 与 Apache-2.0 WITH LLVM-exception 两段）",
+    id: addText(readText(join(ROOT, "crates", "fl_blur", "LICENSE-ARM-OPTIMIZED-ROUTINES")), "MIT OR Apache-2.0 WITH LLVM-exception", "Arm optimized-routines（fl_blur glibc_mathf 的移植代码）"),
   },
 ];
 
