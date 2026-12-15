@@ -6461,6 +6461,7 @@ impl<'a> LayoutContext<'a> {
             &container_style,
             origin_x,
             max_width,
+            first_line.as_ref().map(|f| &f.overlay),
         );
 
         for (id, parts) in fragments {
@@ -8974,6 +8975,7 @@ impl<'a> LayoutContext<'a> {
         container_style: &ComputedStyle,
         origin_x: f64,
         max_width: f64,
+        first_line: Option<&BTreeMap<NodeId, ComputedStyle>>,
     ) {
         let line_count = lines.len();
         for (line_idx, line) in lines.iter().enumerate() {
@@ -9058,8 +9060,16 @@ impl<'a> LayoutContext<'a> {
                     ..
                 } = ws.payload
                 {
-                    let m = self.resolve_font_metrics(self.style(ws.owner_elem));
+                    // 行尾的零宽矩形属于本行：首行按首行样式（`::first-line`）取字体度量；
+                    // 下一行行首的矩形取普通样式。
+                    let line_style = first_line
+                        .filter(|_| line_idx == 0)
+                        .and_then(|o| o.get(&ws.owner_elem))
+                        .unwrap_or_else(|| self.style(ws.owner_elem));
+                    let m = self.resolve_font_metrics(line_style);
                     let height = snap_layout_unit(m.ascent + m.descent);
+                    let m_next = self.resolve_font_metrics(self.style(ws.owner_elem));
+                    let height_next = snap_layout_unit(m_next.ascent + m_next.descent);
                     // 单独包裹在行内元素里的折行空白不产生文本矩形，但行内盒本身
                     // 仍在上一行的逻辑光标处有零宽片段。非空片段会在定位结束时覆盖它。
                     if previous != Some(text_node_id)
@@ -9097,9 +9107,9 @@ impl<'a> LayoutContext<'a> {
                         if next == Some(text_node_id) {
                             let rect = Rect {
                                 x: next_start_x,
-                                y: snap_layout_unit(geoms[line_idx + 1].baseline - m.ascent),
+                                y: snap_layout_unit(geoms[line_idx + 1].baseline - m_next.ascent),
                                 width: 0.0,
-                                height,
+                                height: height_next,
                             };
                             tc.rects[cluster_idx].push(rect);
                             // 下一行首个文字子项被省略号截断时另有一份截断副本片段，
