@@ -1761,10 +1761,12 @@ impl StyleEngine {
 
         // CSS Animations / Transitions / Web Animations：取样结果作为动画来源与过渡来源的声明插回级联。
         let animated = self.animated_declarations(
-            anim,
-            tree.media_ok,
-            id,
-            pseudo,
+            AnimationTarget {
+                anim,
+                media_ok: tree.media_ok,
+                id,
+                pseudo,
+            },
             &decl_stream,
             &style,
             parent_style,
@@ -2210,19 +2212,29 @@ impl StyleEngine {
     }
 }
 
+/// 动画取样的对象：哪棵树（脚本侧动画状态与媒体条件）里的哪个元素 / 伪元素。
+struct AnimationTarget<'a> {
+    anim: &'a animation::TreeState,
+    media_ok: &'a [bool],
+    id: NodeId,
+    pseudo: Option<Pseudo>,
+}
+
 impl StyleEngine {
     /// 元素（或伪元素）上 CSS 动画、脚本动画与脚本触发过渡的取样结果：`(来源段, 属性, 值)`。
-    #[allow(clippy::too_many_arguments)]
     fn animated_declarations(
         &self,
-        anim: &animation::TreeState,
-        media_ok: &[bool],
-        id: NodeId,
-        pseudo: Option<Pseudo>,
+        target: AnimationTarget<'_>,
         decl_stream: &[(DeclKey, &str, &str)],
         style: &ComputedStyle,
         parent: &ComputedStyle,
     ) -> Vec<(u8, String, String)> {
+        let AnimationTarget {
+            anim,
+            media_ok,
+            id,
+            pseudo,
+        } = target;
         let pseudo_name = match pseudo {
             None => "",
             Some(Pseudo::Before) => "::before",
@@ -3369,13 +3381,6 @@ impl ComputedStyle {
     /// 元素的使用配色是否为深色（`color-scheme`）。
     pub(crate) fn dark_color_scheme(&self) -> bool {
         self.dark_scheme
-    }
-
-    /// `accent-color` 的使用值；`auto` 返回 `None`，由控件绘制取平台默认强调色。
-    /// 引擎尚未绘制表单控件，目前只有样式层使用它。
-    #[allow(dead_code)]
-    pub(crate) fn used_accent_color(&self) -> Option<[u8; 4]> {
-        self.accent_color.map(|c| self.used(c))
     }
 
     /// 每条边最终用于绘制的颜色，依次为上、右、下、左。inset / outset 按 Blink
