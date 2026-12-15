@@ -70,6 +70,43 @@ class _LivePageState extends State<LivePage> {
     }
   }
 
+  Offset? _desired;
+  bool _scrolling = false;
+
+  // 在途时只更新目标位置，不为积压的每一格滚轮重画一帧。
+  void _wheel(FlVersion version, Offset delta) {
+    final FlRaster? current = page;
+    if (current == null ||
+        current.version != version ||
+        loaded != text.text ||
+        (busy && !_scrolling)) return;
+    final Offset base = _desired ?? current.offset;
+    final double distance = delta.dy == 0 ? delta.dx : delta.dy;
+    final Rect bounds = current.limits;
+    _desired = vertical
+        ? Offset(
+            (base.dx - distance).clamp(bounds.left, bounds.right).toDouble(),
+            base.dy)
+        : Offset(base.dx,
+            (base.dy + distance).clamp(bounds.top, bounds.bottom).toDouble());
+    if (!_scrolling) unawaited(_drainScroll());
+  }
+
+  Future<void> _drainScroll() async {
+    _scrolling = true;
+    try {
+      while (mounted && session != null && _desired != null) {
+        final Offset target = _desired!;
+        if (page?.offset == target) break;
+        await _render(scroll: target);
+        if (_desired == target) break;
+      }
+    } finally {
+      _desired = null;
+      _scrolling = false;
+    }
+  }
+
   Future<void> _turn(bool forward) async {
     final FlRaster? current = page;
     if (current == null || loaded != text.text || busy) return;
@@ -84,7 +121,7 @@ class _LivePageState extends State<LivePage> {
     if (busy) return;
     setState(() {
       busy = true;
-      status = '排版中…';
+      if (scroll == null) status = '排版中…';
     });
     try {
       final String input = text.text;
@@ -257,6 +294,7 @@ class _LivePageState extends State<LivePage> {
                         : const Text('等待排版'))
                 : FlView(
                     raster: current,
+                    onScroll: _wheel,
                     overlay: overlay,
                     onTap: (FlVersion v, Offset pos) => _mark(pos))));
     return Scaffold(

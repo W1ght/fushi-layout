@@ -60,5 +60,12 @@ void main() {
         'scroll',
         (int i) async => swap(await session.scrollTo(
             page.version, ui.Offset(0, i.isEven ? 300 : 0))));
+    // 单向移动到未缓存过的位置，与往返复用分开统计。
+    swap(await session.load(buildDocument(sample * 6), view));
+    await bench(
+        'scroll_unique_9px',
+        (int i) async => swap(
+            await session.scrollTo(page.version, ui.Offset(0, (i + 1) * 9.0))));
+    expect(page.offset.dy, 279.0);
   }, timeout: const Timeout(Duration(minutes: 2)));
 }

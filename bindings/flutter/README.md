@@ -1,14 +1,20 @@
 # Flutter 宿主原型
 
-`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。整张位图未做分块，尚未接入正式 FFI、Fushi 页面、设备字体或连续章节。
+`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。符合平移条件的页面可以在滚动时只绘制新露出的区域。正式 FFI、Fushi 页面、设备字体和连续章节尚未接入。
 
 ## Windows 实时示例
 
 从仓库根目录运行 `./bindings/flutter/build_windows.ps1`。需要 Windows x64、PowerShell 7、Node、Rust、Flutter 和 C++ 桌面工具链。可传 `-Flutter <flutter.bat 绝对路径>` 指定 SDK，`-Offline` 仅限制 pub 使用已有缓存。构建会核对锁定字体，并从同一上游提交获取对应许可。脚本生成独立桌面工程，验证实际随包进程，再输出压缩包路径和 SHA-256。解压整个目录后启动 `fl_view_example.exe`，不要单独复制 EXE。
 
-示例允许编辑中日文，注音写作 `｜東京《とうきょう》`。提交后使用实时会话重新排版，调整字号、横竖排或深色模式复用当前解析树，点按高亮整句，搜索在正文中匹配，上一屏与下一屏按实际滚动范围移动。竖排向左使用负的 x 坐标。输入转义后再插入受控的 ruby 标记，资源限预览字体目录。长文目前按视口重排，不是增量分块。搜索报告匹配总数，未自动跳到屏外命中。
+示例允许编辑中日文，注音写作 `｜東京《とうきょう》`。提交后使用实时会话重新排版，调整字号、横竖排或深色模式复用当前解析树，点按高亮整句，搜索在正文中匹配，上一屏与下一屏按实际滚动范围移动。竖排向左使用负的 x 坐标。输入转义后再插入受控的 ruby 标记，资源限预览字体目录。滚轮按阅读方向移动文档，连续输入合并到最新位置。首次加载仍排版完整文档，滚动复用规则见下文。搜索报告匹配总数，未自动跳到屏外命中。
 
 `FlSession` 将命令串行化，经 `FlTransport` 收发版本化消息。桌面开发桥 `PreviewTransport` 只和同目录的 `fl_view_host.exe` 通过标准流通信，不监听网络端口。该传输用于开发与测试，不作为移动端生产接口。界面不再用预生成图片模拟实时操作；原来的固定样本保留作金图与控件回归。
+
+## 视口复用
+
+静态页面的普通文字和纯色盒可以保留排版。滚动量必须同时对齐 CSS 像素和设备像素；固定或粘性定位、变换、图像、分层与依赖视口交叉观察的内容仍完整渲染。文档代号与排版代号同时匹配时，Flutter 才能使用保留位图。缩放、换字号、换方向、切主题及文档替换时使旧缓存失效。默认最多保留 8 张、合计 16 MiB 的已解码位图，按宽 × 高 × 4 计算，不含当前应用持有的图像及图形驱动开销。构造 FlSession 时传入 retainedBytes 为 0 可禁用复用。
+
+单轴移动时选覆盖面积最大的位图。完全重合就复用已有句柄，部分重合则按设备像素拼接新条带。没有重叠时回传整帧。新图始终由正文和无高亮的旧图拼接，高亮与语义按最新版本单独更新。该方式仍复制文档级几何，长文首次布局与局部 DOM 重排另需验证。
 
 ## 输入和所有权
 
@@ -21,7 +27,7 @@
 
 从本目录执行 `flutter pub get`、`flutter analyze --no-pub lib test example/lib` 和 `flutter test --no-pub`。测试对比两张高亮截图、清空后与原帧逐像素比较、验证坐标变换、过期手势、协议拒绝和分段语义。进入 `example/` 后再运行 `flutter test --no-pub`，验证真实资源包加载、横竖切换和首句高亮。正常测试不要传更新参考图的参数。
 
-联调时在根目录运行 `cargo build --locked --release -p fl_host --example fl_view_host`，再在 `example/` 执行 `flutter test --no-pub tool/live_session_test.dart tool/live_widget_test.dart`。测试默认使用工作区构建与锁定字体。打包脚本另用 FL_TEST_EXE 和 FL_TEST_FONTS 指向随包进程和字体，真实界面不接收这两个测试参数。
+联调时在根目录运行 `cargo build --locked --release -p fl_host --example fl_view_host`，再在 `example/` 执行 `flutter test --no-pub tool/live_session_test.dart tool/live_widget_test.dart tool/scroll_pixels_test.dart`。测试默认使用工作区构建与锁定字体。打包脚本另用 FL_TEST_EXE 和 FL_TEST_FONTS 指向随包进程和字体，真实界面不接收这两个测试参数。
 
 ## 重建样本
 

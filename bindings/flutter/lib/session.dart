@@ -11,7 +11,7 @@ abstract interface class FlTransport {
 }
 
 final class FlSession {
-  FlSession(this._transport);
+  FlSession(this._transport, {this.retainedBytes = 16 * 1024 * 1024});
   final FlTransport _transport;
   Future<void> _tail = Future<void>.value();
   bool _closed = false;
@@ -35,20 +35,144 @@ final class FlSession {
   static FlVersion _readVersion(Map<String, dynamic> data) =>
       (document: data['document'] as int, revision: data['revision'] as int);
 
-  Future<FlRaster> _render(Map<String, dynamic> request) => _serial(() async {
-        final Map<String, dynamic> data = await _send(request);
-        final Uint8List bytes = base64Decode(data['png'] as String);
-        final ui.Codec codec = await ui.instantiateImageCodec(bytes);
+  // 只保留同一份排版的位图。调用者有独立图像句柄，释放显示帧不会提前销毁缓存。
+  final int retainedBytes;
+  final Map<ui.Offset, ui.Image> _frames = {};
+  int? _document;
+  int? _generation;
+  int _bytes = 0;
+
+  void _clear() {
+    for (final ui.Image image in _frames.values) {
+      image.dispose();
+    }
+    _frames.clear();
+    _bytes = 0;
+    _generation = null;
+    _document = null;
+  }
+
+  void _remember(FlRaster page, int? generation) {
+    if (generation == null ||
+        generation != _generation ||
+        page.version.document != _document) _clear();
+    final ui.Image image = page.image;
+    final int cost = image.width * image.height * 4;
+    if (generation == null || cost > retainedBytes) return;
+    _generation = generation;
+    _document = page.version.document;
+    void drop(ui.Offset key) {
+      final ui.Image? old = _frames.remove(key);
+      if (old != null) {
+        _bytes -= old.width * old.height * 4;
+        old.dispose();
+      }
+    }
+
+    drop(page.offset);
+    while (_frames.isNotEmpty &&
+        (_bytes + cost > retainedBytes || _frames.length >= 8)) {
+      drop(_frames.keys.first);
+    }
+    _frames[page.offset] = image.clone();
+    _bytes += cost;
+  }
+
+  static Future<ui.Image> _decode(String encoded) async {
+    final Uint8List bytes = base64Decode(encoded);
+    final ui.Codec codec = await ui.instantiateImageCodec(bytes);
+    try {
+      return (await codec.getNextFrame()).image;
+    } finally {
+      codec.dispose();
+    }
+  }
+
+  Future<ui.Image> _compose(
+      Map<String, dynamic> data, List<ui.Offset> sources) async {
+    final Object? patch = data['reuse'];
+    if (patch == null) return _decode(data['png'] as String);
+    if (patch
+        case {
+          'index': int index,
+          'delta': [num dx, num dy],
+          'strip': [num x, num y, num w, num h]
+        }) {
+      if (data['document'] != _document ||
+          data['generation'] != _generation ||
+          index < 0 ||
+          index >= sources.length ||
+          ![dx, dy, x, y, w, h]
+              .every((num v) => v.isFinite && v == v.round()) ||
+          (dx != 0 && dy != 0)) {
+        throw const FormatException('视口复用参数无效');
+      }
+      final ui.Offset source = sources[index];
+      final ui.Image previous = _frames[source]!;
+      final double dpr = (data['dpr'] as num).toDouble();
+      final List<dynamic> scroll = data['scroll'] as List<dynamic>;
+      if ((source.dx - (scroll[0] as num)) * dpr != dx ||
+          (source.dy - (scroll[1] as num)) * dpr != dy) {
+        throw const FormatException('滚动量与复用源不匹配');
+      }
+      if (dx == 0 && dy == 0) return previous.clone();
+      final int width = previous.width, height = previous.height;
+      if (dx.abs() >= width ||
+          dy.abs() >= height ||
+          x != (dx < 0 ? width + dx : 0) ||
+          y != (dy < 0 ? height + dy : 0) ||
+          w != (dx == 0 ? width : dx.abs()) ||
+          h != (dy == 0 ? height : dy.abs())) {
+        throw const FormatException('视口补片越界');
+      }
+      final ui.Image stripe = await _decode(data['png'] as String);
+      try {
+        if (stripe.width != w || stripe.height != h)
+          throw const FormatException('补片尺寸不符');
+        final ui.PictureRecorder recorder = ui.PictureRecorder();
+        final ui.Canvas canvas = ui.Canvas(recorder);
+        final ui.Paint copy = ui.Paint()
+          ..blendMode = ui.BlendMode.src
+          ..filterQuality = ui.FilterQuality.none;
+        canvas.drawImage(
+            previous, ui.Offset(dx.toDouble(), dy.toDouble()), copy);
+        canvas.drawImage(stripe, ui.Offset(x.toDouble(), y.toDouble()), copy);
+        final ui.Picture picture = recorder.endRecording();
         try {
-          final ui.Image image = (await codec.getNextFrame()).image;
-          try {
-            return FlRaster.fromFrame(_readVersion(data), image, data);
-          } catch (_) {
-            image.dispose();
-            rethrow;
-          }
+          return await picture.toImage(width, height);
         } finally {
-          codec.dispose();
+          picture.dispose();
+        }
+      } finally {
+        stripe.dispose();
+      }
+    }
+    throw const FormatException('无法解析视口复用指令');
+  }
+
+  Future<FlRaster> _render(Map<String, dynamic> request) => _serial(() async {
+        final List<ui.Offset> sources = [];
+        if (request['op'] == 'scroll' &&
+            request['version']['document'] == _document &&
+            _generation != null) {
+          sources.addAll(_frames.keys.toList().reversed);
+          request['retained'] = {
+            'generation': _generation,
+            'offsets': [
+              for (final ui.Offset p in sources) [p.dx, p.dy]
+            ]
+          };
+        }
+        final Map<String, dynamic> data = await _send(request);
+        final ui.Image image = await _compose(data, sources);
+        try {
+          final FlRaster page =
+              FlRaster.fromFrame(_readVersion(data), image, data);
+          _remember(page, data['generation'] as int?);
+          return page;
+        } catch (_) {
+          image.dispose();
+          rethrow;
         }
       });
 
@@ -91,6 +215,7 @@ final class FlSession {
     try {
       await _send({'op': 'close'});
     } finally {
+      _clear();
       await _transport.close();
     }
   }

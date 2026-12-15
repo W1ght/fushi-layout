@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fl_view_example/live.dart';
 import 'package:fl_view_example/preview_transport.dart';
@@ -57,6 +58,18 @@ void main() {
     expect(current().raster.offset.dx, lessThan(0));
     await change(find.text('上一屏'));
     expect(current().raster.offset.dx, 0);
+    Future<void> wheel(double distance) async {
+      await tester.sendEventToBinding(PointerScrollEvent(
+          position: tester.getCenter(find.byType(FlView)),
+          scrollDelta: Offset(0, distance)));
+    }
+
+    await wheel(18);
+    await wheel(30);
+    await until(() => current().raster.offset.dx == -48);
+    await change(find.text('切到横排'));
+    await wheel(24);
+    await until(() => current().raster.offset.dy == 24);
     await tester.pumpWidget(const SizedBox());
     await tester
         .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 80)));

@@ -1,0 +1,102 @@
+import 'dart:io';
+import 'dart:ui' as ui;
+import 'package:fl_view_example/live.dart';
+import 'package:fl_view_example/preview_transport.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi_layout/fushi_layout.dart';
+import 'package:fushi_layout/session.dart';
+
+class RecordingTransport implements FlTransport {
+  RecordingTransport(this.transport);
+  final FlTransport transport;
+  int complete = 0, partial = 0, reused = 0;
+  @override
+  Future<Map<String, dynamic>> send(Map<String, dynamic> request) async {
+    final Map<String, dynamic> data = await transport.send(request);
+    if (request['request']['op'] == 'scroll') {
+      if (data['reuse'] == null) {
+        complete++;
+      } else if (data['png'] == null) {
+        reused++;
+      } else {
+        partial++;
+      }
+    }
+    return data;
+  }
+
+  @override
+  Future<void> close() => transport.close();
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('首次滚动补片、往返复用、跨屏换页和重排后均与整帧逐像素相同', () async {
+    final String base = Directory.current.parent.parent.parent.path;
+    final String suffix = Platform.isWindows ? '.exe' : '';
+    Future<PreviewTransport> start({String? executable}) =>
+        PreviewTransport.start(
+            executable: executable ??
+                Platform.environment['FL_TEST_EXE'] ??
+                '$base/target/release/examples/fl_view_host$suffix',
+            resourceRoot: Platform.environment['FL_TEST_FONTS'] ??
+                '$base/conformance/fonts');
+    final RecordingTransport record = RecordingTransport(await start());
+    final FlSession fast = FlSession(record);
+    final FlSession full = FlSession(
+        await start(executable: Platform.environment['FL_TEST_FULL_RENDERER']),
+        retainedBytes: 0);
+    addTearDown(fast.close);
+    addTearDown(full.close);
+    const ui.Size size = ui.Size(260, 310);
+    for (final String mode in ['horizontal-tb', 'vertical-rl', 'vertical-lr']) {
+      final FlSettings settings =
+          FlSettings(size: size, dpr: 2, fontSize: 18, mode: mode);
+      final String html = buildDocument(sample * 5);
+      FlRaster a = await fast.load(html, settings);
+      FlRaster b = await full.load(html, settings);
+      Future<void> check() async {
+        expect(a.offset, b.offset);
+        final Uint8List aa = (await a.image.toByteData())!.buffer.asUint8List();
+        final Uint8List bb = (await b.image.toByteData())!.buffer.asUint8List();
+        expect(listEquals(aa, bb), isTrue, reason: '$mode ${a.offset} 的像素不一致');
+        a.image.dispose();
+        b.image.dispose();
+      }
+
+      await check();
+      for (final double v in [
+        13,
+        73,
+        0,
+        122,
+        500,
+        421,
+        733,
+        492,
+        600,
+        150,
+        0
+      ]) {
+        final ui.Offset p = mode == 'horizontal-tb'
+            ? ui.Offset(0, v)
+            : ui.Offset(mode == 'vertical-rl' ? -v : v, 0);
+        a = await fast.scrollTo(a.version, p);
+        b = await full.scrollTo(b.version, p);
+        await check();
+      }
+      final FlSettings changed = FlSettings(
+          size: size, dpr: 2, fontSize: 20, theme: 'dark', mode: mode);
+      a = await fast.reflow(a.version, changed);
+      b = await full.reflow(b.version, changed);
+      await check();
+      a = await fast.scrollTo(a.version, ui.Offset.zero);
+      b = await full.scrollTo(b.version, ui.Offset.zero);
+      await check();
+    }
+    expect(record.partial, greaterThanOrEqualTo(9));
+    expect(record.reused, greaterThanOrEqualTo(3));
+    expect(record.complete, greaterThanOrEqualTo(3));
+  }, timeout: const Timeout(Duration(minutes: 2)));
+}

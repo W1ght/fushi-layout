@@ -53,7 +53,7 @@ try {
         $env:FL_TEST_FONTS = "$pack/fonts"
         & $Flutter @pubArgs
         Assert-PreviewStep '准备联调测试'
-        & $Flutter test --no-pub tool/live_session_test.dart tool/live_widget_test.dart
+        & $Flutter test --no-pub tool/live_session_test.dart tool/live_widget_test.dart tool/scroll_pixels_test.dart
         Assert-PreviewStep '随包进程与界面联调'
     } finally {
         $env:FL_TEST_EXE = $priorExe

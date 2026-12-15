@@ -3,6 +3,7 @@ library;
 
 import 'dart:ui' as ui;
 import 'package:flutter/widgets.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/semantics.dart';
 
 typedef FlVersion = ({int document, int revision});
@@ -162,12 +163,16 @@ class FlView extends StatefulWidget {
       this.overlay,
       this.onTap,
       this.onLongPress,
+      this.onScroll,
       this.onActivateLink,
       this.controller});
   final FlRaster raster;
   final FlOverlay? overlay;
   final FlTap? onTap;
   final FlTap? onLongPress;
+
+  /// 设置时滚轮交由宿主处理文档滚动，缩放仍可用双指手势。
+  final void Function(FlVersion version, Offset cssDelta)? onScroll;
   final void Function(FlVersion version, String path)? onActivateLink;
   final TransformationController? controller;
   @override
@@ -214,45 +219,64 @@ class _FlViewState extends State<FlView> {
           ? null
           : (LongPressStartDetails d) =>
               _point(d.localPosition, widget.onLongPress),
-      child: InteractiveViewer(
-        constrained: false,
-        alignment: Alignment.topLeft,
-        transformationController: _controller,
-        minScale: 1,
-        maxScale: 5,
-        child: SizedBox.fromSize(
-            size: page.size,
-            child: ClipRect(
-                child: Stack(fit: StackFit.expand, children: [
-              RepaintBoundary(
-                  child: RawImage(
-                      image: page.image,
-                      scale: page.dpr,
-                      fit: BoxFit.none,
-                      alignment: Alignment.topLeft,
-                      filterQuality: FilterQuality.low)),
-              if (overlay != null)
-                IgnorePointer(
-                    child: CustomPaint(painter: _HighlightPainter(overlay))),
-              for (final (int i, FlReadingNode node) in page.semantics.indexed)
-                Positioned.fromRect(
-                    rect: node.bounds,
-                    child: Semantics(
-                      container: true,
-                      sortKey: OrdinalSortKey(i.toDouble()),
-                      label: node.label,
-                      headingLevel: node.role == 'heading' ? node.level : null,
-                      link: node.role == 'link',
-                      image: node.role == 'image',
-                      onTap: node.role == 'link' &&
-                              widget.onActivateLink != null
-                          ? () =>
-                              widget.onActivateLink!(page.version, node.path)
-                          : null,
-                      child: const SizedBox.expand(),
-                    )),
-            ]))),
-      ),
+      child: Listener(
+          onPointerSignal: (PointerSignalEvent event) {
+            final callback = widget.onScroll;
+            if (callback == null || event is! PointerScrollEvent) return;
+            GestureBinding.instance.pointerSignalResolver.register(event,
+                (PointerSignalEvent _) {
+              final Offset delta =
+                  _controller.toScene(event.localPosition + event.scrollDelta) -
+                      _controller.toScene(event.localPosition);
+              callback(page.version, delta);
+            });
+          },
+          child: InteractiveViewer(
+            scaleFactor: widget.onScroll == null
+                ? kDefaultMouseScrollToScaleFactor
+                : double.infinity,
+            trackpadScrollCausesScale: widget.onScroll != null,
+            constrained: false,
+            alignment: Alignment.topLeft,
+            transformationController: _controller,
+            minScale: 1,
+            maxScale: 5,
+            child: SizedBox.fromSize(
+                size: page.size,
+                child: ClipRect(
+                    child: Stack(fit: StackFit.expand, children: [
+                  RepaintBoundary(
+                      child: RawImage(
+                          image: page.image,
+                          scale: page.dpr,
+                          fit: BoxFit.none,
+                          alignment: Alignment.topLeft,
+                          filterQuality: FilterQuality.low)),
+                  if (overlay != null)
+                    IgnorePointer(
+                        child:
+                            CustomPaint(painter: _HighlightPainter(overlay))),
+                  for (final (int i, FlReadingNode node)
+                      in page.semantics.indexed)
+                    Positioned.fromRect(
+                        rect: node.bounds,
+                        child: Semantics(
+                          container: true,
+                          sortKey: OrdinalSortKey(i.toDouble()),
+                          label: node.label,
+                          headingLevel:
+                              node.role == 'heading' ? node.level : null,
+                          link: node.role == 'link',
+                          image: node.role == 'image',
+                          onTap: node.role == 'link' &&
+                                  widget.onActivateLink != null
+                              ? () => widget.onActivateLink!(
+                                  page.version, node.path)
+                              : null,
+                          child: const SizedBox.expand(),
+                        )),
+                ]))),
+          )),
     );
   }
 }
