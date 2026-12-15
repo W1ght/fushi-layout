@@ -459,3 +459,14 @@ fn tab_stops_count_from_text_indent_and_float_offset() {
     ));
     assert_eq!(xs, [50.0, 128.0]);
 }
+
+#[test]
+fn plaintext_paragraph_direction_holds_across_wrapped_lines() {
+    // unicode-bidi: plaintext 每段按首个强字符定方向，段内折出的各行沿用同一方向
+    // （按段缓存后仍须如此）。宽 40px 时每行只放得下一个 16px 的 X：
+    // 第一段以 RLM 开头 → RTL，4 行都靠右（x = 24）；第二段 LTR 靠左；第三段又是 RTL。
+    let body = "<div style=\"width:40px;unicode-bidi:plaintext\">\u{200F}X X X X<br>X X<br>\u{200F}X</div>";
+    let xs = glyph_xs(render("", body));
+    // RLM 是零宽字形，在 RTL 行里落在视觉右端（x = 40）。
+    assert_eq!(xs, [24., 40., 24., 24., 24., 0., 0., 24., 40.]);
+}
