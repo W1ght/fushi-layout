@@ -477,6 +477,17 @@ fn ruby_overhang_into_a_following_tab_terminates() {
     // ruby。量制表符位置只看它之前的项，二者不能互相回调（曾无穷递归、栈溢出）。
     let css = "pre{margin:0; font:16px/1 test} ruby{ruby-overhang:spaces}";
     let xs = glyph_xs(render(css, "<pre>X<ruby>X<rt>XXXXXX</rt></ruby>\tX</pre>"));
-    // 末尾的 X 落在第一个制表位 128。
-    assert_eq!(xs.last().copied(), Some(128.0), "{xs:?}");
+    // 期望值取自本机 Chrome 对同一页面的提取（制表符后的 X 在 112）。
+    assert_eq!(xs.last().copied(), Some(112.0), "{xs:?}");
+}
+
+#[test]
+fn tab_position_excludes_ruby_end_overhang_into_the_tab() {
+    // Blink 量到制表符时，前面 ruby 探入它的末端探出尚未提交：制表位按 ruby 列的全宽
+    // 起算，探出只在视觉上让制表符左移。期望值取自本机 Chrome 对同一页面的提取。
+    let css = "pre{margin:0; font:16px/1 test} ruby{ruby-overhang:spaces}";
+    let body =
+        "<pre><span style=\"font-size:12px\">XXXXXXX</span><ruby>X<rt>XXXXX</rt></ruby>\tX</pre>";
+    let xs = glyph_xs(render(css, body));
+    assert_eq!(xs.last().copied(), Some(244.0), "{xs:?}");
 }

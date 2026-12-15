@@ -10451,6 +10451,25 @@ impl<'a> LayoutContext<'a> {
         // `total` 只累加内容尺寸；`edge_prefix` 为 `line_items[..edge_upto]` 的盒边之和。
         let mut total = 0.0;
         let (mut edge_prefix, mut edge_upto) = (0.0, 0_usize);
+        // 各项之后的下一个制表符下标（横排且行内有制表符时才需要）。
+        let next_tab: Vec<Option<usize>> =
+            if vertical || !line_items.iter().any(tab_stops::is_preserved_tab) {
+                Vec::new()
+            } else {
+                let mut next = vec![None; line_items.len()];
+                let mut upcoming = None;
+                for k in (0..line_items.len()).rev() {
+                    next[k] = upcoming;
+                    if tab_stops::is_preserved_tab(&line_items[k]) {
+                        upcoming = Some(k);
+                    }
+                }
+                next
+            };
+        // 制表符位置不计其前 ruby 探入该制表符（及其后）的末端探出：Blink 断行器量到制表符
+        // 时，前面 ruby 的末端探出尚未提交。记下「只看到下一个制表符之前」与「看到整行」
+        // 两种量法之差，加到下一个制表符的位置上；整行尺寸仍按后者累加。
+        let mut tab_overhang = 0.0;
         let mut i: usize = 0;
         while i < line_items.len() {
             if !vertical && tab_stops::is_preserved_tab(&line_items[i]) {
@@ -10458,7 +10477,11 @@ impl<'a> LayoutContext<'a> {
                     edge_prefix += edges_of(&line_items[edge_upto]);
                     edge_upto += 1;
                 }
-                let position = para.tab_origin + edge_prefix + total + line_items[i].edge_width(3);
+                let position = para.tab_origin
+                    + edge_prefix
+                    + total
+                    + std::mem::take(&mut tab_overhang)
+                    + line_items[i].edge_width(3);
                 let distance = self.tab_distance(&line_items[i], position);
                 if let Some(tabs) = tabs.as_deref_mut() {
                     tabs[i] = distance;
@@ -10538,6 +10561,11 @@ impl<'a> LayoutContext<'a> {
                 }
                 InlinePayload::RubyColumn { .. } => {
                     let m = self.measure_ruby_column(line_items, i, vertical, para.after);
+                    if let Some(&Some(tab)) = next_tab.get(i) {
+                        let before_tab =
+                            self.measure_ruby_column(&line_items[..tab], i, vertical, &[]);
+                        tab_overhang += before_tab.advance - m.advance;
+                    }
                     total += m.advance;
                     i += 1;
                 }
