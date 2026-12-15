@@ -196,7 +196,8 @@ pub(crate) fn setup_paint(
 /// `GraphicsContext::DrawRect(SkRect, fill_flags)`：首尾点（整数矩形，抗锯齿与否结果相同）。
 fn draw_dot(surface: &mut Pixmap, clip: &RasterClip, rect: [f32; 4], color: [u8; 4]) {
     let paint = Paint::solid(color, None);
-    fl_aaa::draw::draw_rect(
+    // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+    let _ = fl_aaa::draw::draw_rect(
         surface.data_mut(),
         clip,
         rect,
@@ -357,7 +358,8 @@ pub(crate) fn draw_line_with_style(
             p2.1 += 0.5;
         }
     }
-    fl_aaa::draw::draw_line(
+    // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+    let _ = fl_aaa::draw::draw_line(
         surface.data_mut(),
         clip,
         p1,
@@ -458,7 +460,8 @@ pub(crate) fn stroke_rrect(
         stroke: Some(stroke),
         path_effect: dash.and_then(|[on, off]| Dash::new(&[s(on), s(off)], 0.)),
     };
-    fl_aaa::draw::draw_path(
+    // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+    let _ = fl_aaa::draw::draw_path(
         surface.data_mut(),
         clip,
         &path,

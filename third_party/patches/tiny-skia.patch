@@ -470,10 +470,10 @@ index 38de1cb234239f15e6eeba3367ac72783185fada..941a33f5e8cd2706eb68f881ad8905d2
  mod blend_mode;
  mod blitter;
 diff --git a/src/painter.rs b/src/painter.rs
-index a0ff12304b564c0fb111ff5945205c3954af0182..22aca67ee1b481554b1b1b706216d0c2d5eca69c 100644
+index a0ff12304b564c0fb111ff5945205c3954af0182..780d919fe3fcfccf6674daf6a6d81a122cffdd7b 100644
 --- a/src/painter.rs
 +++ b/src/painter.rs
-@@ -219,6 +219,27 @@ impl PixmapMut<'_> {
+@@ -219,6 +219,28 @@ impl PixmapMut<'_> {
          transform: Transform,
          mask: Option<&Mask>,
      ) {
@@ -486,7 +486,8 @@ index a0ff12304b564c0fb111ff5945205c3954af0182..22aca67ee1b481554b1b1b706216d0c2
 +                even_odd: fill_rule == FillRule::EvenOdd,
 +                inverse: false,
 +            };
-+            fl_aaa::fill_path_rgba(
++            // 缓冲取自本 Pixmap，与传入的宽高同源，fl_aaa 的长度检查恒通过。
++            let _ = fl_aaa::fill_path_rgba(
 +                self.data_mut(),
 +                w,
 +                h,
@@ -501,7 +502,7 @@ index a0ff12304b564c0fb111ff5945205c3954af0182..22aca67ee1b481554b1b1b706216d0c2
          if transform.is_identity() {
              // This is sort of similar to SkDraw::drawPath
  
-@@ -337,6 +358,50 @@ impl PixmapMut<'_> {
+@@ -337,6 +359,51 @@ impl PixmapMut<'_> {
              return;
          }
  
@@ -537,7 +538,8 @@ index a0ff12304b564c0fb111ff5945205c3954af0182..22aca67ee1b481554b1b1b706216d0c2
 +                    path_effect,
 +                };
 +                let clip = fl_aaa::draw::RasterClip::device(self.width(), self.height());
-+                fl_aaa::draw::draw_path(
++                // 缓冲取自本 Pixmap，与传入的宽高同源，fl_aaa 的长度检查恒通过。
++                let _ = fl_aaa::draw::draw_path(
 +                    self.data_mut(),
 +                    &clip,
 +                    &fl_aaa::Path::from_tiny(path),
@@ -552,7 +554,7 @@ index a0ff12304b564c0fb111ff5945205c3954af0182..22aca67ee1b481554b1b1b706216d0c2
          let res_scale = PathStroker::compute_resolution_scale(&transform);
  
          let dash_path;
-@@ -585,6 +650,27 @@ fn treat_as_hairline(paint: &Paint, stroke: &Stroke, mut ts: Transform) -> Optio
+@@ -585,6 +652,27 @@ fn treat_as_hairline(paint: &Paint, stroke: &Stroke, mut ts: Transform) -> Optio
  /// small constants (e.g. 2,3,4). To try to preflight issues where these optionations could turn
  /// finite path values into infinities (or NaNs), we allow the upper drawing code to reject
  /// the path if its bounds (in device coordinates) is too close to max float.

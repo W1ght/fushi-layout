@@ -228,7 +228,8 @@ impl PixmapMut<'_> {
                 even_odd: fill_rule == FillRule::EvenOdd,
                 inverse: false,
             };
-            fl_aaa::fill_path_rgba(
+            // 缓冲取自本 Pixmap，与传入的宽高同源，fl_aaa 的长度检查恒通过。
+            let _ = fl_aaa::fill_path_rgba(
                 self.data_mut(),
                 w,
                 h,
@@ -390,7 +391,8 @@ impl PixmapMut<'_> {
                     path_effect,
                 };
                 let clip = fl_aaa::draw::RasterClip::device(self.width(), self.height());
-                fl_aaa::draw::draw_path(
+                // 缓冲取自本 Pixmap，与传入的宽高同源，fl_aaa 的长度检查恒通过。
+                let _ = fl_aaa::draw::draw_path(
                     self.data_mut(),
                     &clip,
                     &fl_aaa::Path::from_tiny(path),

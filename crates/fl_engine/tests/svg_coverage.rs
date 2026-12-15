@@ -89,7 +89,8 @@ fn tiny_skia_solid_paint_matches_skia_legacy_blitter() {
             fill,
             ts,
             color,
-        );
+        )
+        .unwrap();
         assert_eq!(got.data(), want.data());
 
         let mut stroke = tiny_skia::Stroke {
@@ -117,7 +118,8 @@ fn tiny_skia_solid_paint_matches_skia_legacy_blitter() {
             fl_aaa::FillType::WINDING,
             &sk,
             ts,
-        );
+        )
+        .unwrap();
         assert_eq!(got.data(), want.data());
     }
 }

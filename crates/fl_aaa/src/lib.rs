@@ -44,6 +44,47 @@ mod test_pixmap;
 pub use blit::{MaskRef, Sink};
 use tiny_skia_path::Transform;
 
+/// 传入的像素缓冲放不下设备尺寸：位图要求 `width × height × 4` 字节（预乘 RGBA8、行优先、
+/// 无行填充）。公共绘制入口先检查长度，不满足时返回此错误而不是在写像素时越界 panic。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixmapTooSmall {
+    /// 需要的字节数；`width × height × 4` 在 `usize` 上溢出时为 `None`。
+    pub required: Option<usize>,
+    /// 实际传入的字节数。
+    pub actual: usize,
+}
+
+impl core::fmt::Display for PixmapTooSmall {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.required {
+            Some(n) => write!(
+                f,
+                "像素缓冲只有 {} 字节，设备尺寸需要 {n} 字节",
+                self.actual
+            ),
+            None => write!(f, "设备尺寸的字节数溢出 usize（缓冲 {} 字节）", self.actual),
+        }
+    }
+}
+
+impl std::error::Error for PixmapTooSmall {}
+
+/// 检查 `pixmap` 是否放得下 `width × height` 的 RGBA8 位图。
+fn check_pixmap(pixmap: &[u8], width: i32, height: i32) -> Result<(), PixmapTooSmall> {
+    let required = usize::try_from(width.max(0))
+        .ok()
+        .zip(usize::try_from(height.max(0)).ok())
+        .and_then(|(w, h)| w.checked_mul(h))
+        .and_then(|n| n.checked_mul(4));
+    match required {
+        Some(n) if pixmap.len() >= n => Ok(()),
+        _ => Err(PixmapTooSmall {
+            required,
+            actual: pixmap.len(),
+        }),
+    }
+}
+
 const FIXED1: i32 = 1 << 16;
 const FIXED_HALF: i32 = 1 << 15;
 /// `SK_MaxS32`。
@@ -4419,7 +4460,8 @@ fn device_clip(width: u32, height: u32) -> IRect {
 
 /// 以纯色 SrcOver 抗锯齿填充路径到 N32 位图：`SkCanvas::drawPath` → `skcpu::Draw::drawPath`，
 /// 真实 blitter 为 `SkARGB32_*_Blitter`。`color` 为非预乘 RGBA；alpha 为 0 时按
-/// `SkPaint::nothingToDraw` 不画。
+/// `SkPaint::nothingToDraw` 不画。`pixmap` 放不下 `pixmap_width × pixmap_height` 时返回
+/// [`PixmapTooSmall`]，不画。
 pub fn fill_path_rgba(
     pixmap: &mut [u8],
     pixmap_width: u32,
@@ -4428,86 +4470,22 @@ pub fn fill_path_rgba(
     fill: FillType,
     transform: Transform,
     color: [u8; 4],
-) {
-    if color[3] == 0 {
-        return;
-    }
+) -> Result<(), PixmapTooSmall> {
     let clip = device_clip(pixmap_width, pixmap_height);
     let (w, h) = (clip.r, clip.b);
+    check_pixmap(pixmap, w, h)?;
+    if color[3] == 0 {
+        return Ok(());
+    }
     let mut sink = blit::Argb::new(pixmap, w, h, color);
     draw_path(path, transform, fill, clip, &mut sink, false);
+    Ok(())
 }
 
 /// `SkRectPriv::FitsInFixed`：四边都在 ±32767 内。
 fn fits_in_fixed(r: [f32; 4]) -> bool {
     const MAX: f32 = 32767.;
     r.iter().all(|&v| (-MAX..=MAX).contains(&v))
-}
-
-/// 以纯色 SrcOver 抗锯齿描边矩形：`skcpu::Draw::drawRect` 的 `kStroke` 分支（斜接、无路径效果、
-/// `transform` 为缩放平移）。`rect` 为本地坐标的描边中线矩形，`width` 为本地描边宽度。
-/// 返回 false 表示 Skia 在此改走 `draw_rect_as_path`（空矩形或越出定点范围），调用方不应把它
-/// 当作已绘制。带裁剪与 `SkStroke` 回落的完整分派见 `draw::draw_rect`，绘制端已改用它；
-/// 本函数保留给扫描器自身的单元测试。
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn frame_rect(
-    pixmap: &mut [u8],
-    pixmap_width: u32,
-    pixmap_height: u32,
-    rect: [f32; 4],
-    width: f32,
-    transform: Transform,
-    color: [u8; 4],
-) -> bool {
-    // ComputeRectType → easy_rect_join：空矩形走路径。
-    if !(rect[0] < rect[2] && rect[1] < rect[3]) || width <= 0. {
-        return false;
-    }
-    if color[3] == 0 {
-        return true;
-    }
-    let clip = device_clip(pixmap_width, pixmap_height);
-    if clip.is_empty() {
-        return true;
-    }
-    let ts = transform;
-    // compute_stroke_size：mapVector(w, w) 取绝对值。
-    let stroke = [
-        (width * ts.sx + width * ts.kx).abs(),
-        (width * ts.ky + width * ts.sy).abs(),
-    ];
-    // fCTM->mapPoints(rect_points(devRect)) 后 sort。
-    let map = |x: f32, y: f32| -> (f32, f32) {
-        if ts.kx == 0. && ts.ky == 0. {
-            (x * ts.sx + ts.tx, y * ts.sy + ts.ty)
-        } else {
-            (x * ts.sx + y * ts.kx + ts.tx, x * ts.ky + y * ts.sy + ts.ty)
-        }
-    };
-    let (x0, y0) = map(rect[0], rect[1]);
-    let (x1, y1) = map(rect[2], rect[3]);
-    let dev = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
-    // 描边外扩后的包围盒做快速剔除。
-    let bbox = [
-        dev[0] - stroke[0] / 2.,
-        dev[1] - stroke[1] / 2.,
-        dev[2] + stroke[0] / 2.,
-        dev[3] + stroke[1] / 2.,
-    ];
-    if too_big_for_math(bbox) {
-        return true;
-    }
-    if !fits_in_fixed(bbox) {
-        return false;
-    }
-    let ir = round_out(bbox);
-    if ir.is_empty() || clip.intersect(&ir).is_none() {
-        return true;
-    }
-    let (w, h) = (clip.r, clip.b);
-    let mut sink = blit::Argb::new(pixmap, w, h, color);
-    blit::anti_frame_rect(dev, stroke, &clip, &mut sink);
-    true
 }
 
 /// 裁剪路径的覆盖率：`SkAAClip::setPath`——反向填充时 `ibounds` 取整个裁剪，否则
@@ -4545,6 +4523,44 @@ pub fn clip_coverage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_path_rgba_rejects_short_buffer() {
+        let mut path = Path::new();
+        path.move_to(0., 0.);
+        path.line_to(4., 0.);
+        path.line_to(4., 4.);
+        path.close();
+        let mut buf = [0u8; 15];
+        let r = fill_path_rgba(
+            &mut buf,
+            2,
+            2,
+            &path,
+            FillType::WINDING,
+            Transform::identity(),
+            [0, 0, 0, 255],
+        );
+        assert_eq!(
+            r,
+            Err(PixmapTooSmall {
+                required: Some(16),
+                actual: 15
+            })
+        );
+        assert_eq!(buf, [0; 15]);
+        // 尺寸乘积溢出 usize 时同样报错。
+        let r = fill_path_rgba(
+            &mut buf,
+            u32::MAX,
+            u32::MAX,
+            &path,
+            FillType::WINDING,
+            Transform::identity(),
+            [0, 0, 0, 255],
+        );
+        assert!(r.is_err());
+    }
 
     fn poly(points: &[(f32, f32)]) -> tiny_skia_path::Path {
         let mut pb = tiny_skia_path::PathBuilder::new();
@@ -4676,7 +4692,8 @@ mod tests {
             FillType::EVEN_ODD,
             Transform::identity(),
             [0, 0, 0, 255],
-        );
+        )
+        .unwrap();
         let a = |x: usize, y: usize| pm.data()[(y * 8 + x) * 4 + 3];
         assert_eq!(a(0, 0), 255);
         assert_eq!(a(4, 4), 0);
@@ -4690,7 +4707,8 @@ mod tests {
             FillType::WINDING,
             Transform::identity(),
             [0, 0, 0, 255],
-        );
+        )
+        .unwrap();
         assert_eq!(pm.data()[(4 * 8 + 4) * 4 + 3], 255);
     }
 
@@ -4711,7 +4729,8 @@ mod tests {
             fill,
             Transform::identity(),
             [0, 0, 0, 255],
-        );
+        )
+        .unwrap();
         let a = |x: usize, y: usize| pm.data()[(y * 8 + x) * 4 + 3];
         assert_eq!(a(0, 0), 255);
         assert_eq!(a(7, 7), 255);
@@ -4824,7 +4843,8 @@ mod tests {
             FillType::WINDING,
             Transform::identity(),
             [0, 0, 0, 255],
-        );
+        )
+        .unwrap();
         assert_eq!(pm.data()[(8400 + 10) * 4 + 3], 255);
         // 反向填充：路径外整块补齐。
         let mut pm = rgba(8400, 4);
@@ -4841,7 +4861,8 @@ mod tests {
             inverse,
             Transform::identity(),
             [0, 0, 0, 255],
-        );
+        )
+        .unwrap();
         assert_eq!(pm.data()[(8400 + 10) * 4 + 3], 0);
         assert_eq!(pm.data()[(3 * 8400 + 10) * 4 + 3], 255);
     }
@@ -4906,39 +4927,5 @@ mod tests {
         ring.add_rrect(&RRect::new([4., 2., 16., 8.], [[1.; 2]; 4]), 6);
         let raw = RawPath::new(&ring, Transform::from_scale(1.5, 1.5), FillType::EVEN_ODD).unwrap();
         assert!(!raw.convex);
-    }
-
-    #[test]
-    fn frame_rect_strokes_outer_and_inner_edges() {
-        // 中线 (2.5, 2.5)–(9.5, 9.5)、宽 1：外沿 2..10、内沿 3..9 都落在整数上。
-        let mut pm = rgba(12, 12);
-        let (pw, ph) = (12, 12);
-        assert!(frame_rect(
-            pm.data_mut(),
-            pw,
-            ph,
-            [2.5, 2.5, 9.5, 9.5],
-            1.,
-            Transform::identity(),
-            [0, 0, 0, 255]
-        ));
-        let a = |x: usize, y: usize| pm.data()[(y * 12 + x) * 4 + 3];
-        assert_eq!(a(2, 5), 255);
-        assert_eq!(a(9, 5), 255);
-        assert_eq!(a(5, 2), 255);
-        assert_eq!(a(5, 9), 255);
-        assert_eq!(a(5, 5), 0);
-        assert_eq!(a(1, 5), 0);
-        assert_eq!(a(10, 5), 0);
-        // 空中线矩形交回调用方（Skia 走 SkStroke）。
-        assert!(!frame_rect(
-            pm.data_mut(),
-            pw,
-            ph,
-            [2., 2., 2., 9.],
-            1.,
-            Transform::identity(),
-            [0, 0, 0, 255]
-        ));
     }
 }

@@ -271,7 +271,8 @@ impl Ctx<'_> {
     /// `GraphicsContext::FillRect(gfx::Rect, color)`。
     fn fill_rect(&mut self, r: IRect, color: [u8; 4]) {
         let paint = Paint::solid(color, None);
-        draw::draw_rect(
+        // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+        let _ = draw::draw_rect(
             self.target.data_mut(),
             &self.clip,
             r.as_f32(),
@@ -288,7 +289,8 @@ impl Ctx<'_> {
             path.line_to(v.x, v.y);
         }
         let paint = Paint::solid(color, None);
-        draw::draw_path(
+        // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+        let _ = draw::draw_path(
             self.target.data_mut(),
             &self.clip,
             &path,

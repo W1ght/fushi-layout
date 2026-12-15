@@ -46,9 +46,8 @@ const ONE_OVER_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 // ───────────────────────────── 画笔参数 ─────────────────────────────
 
-/// `SkPaint::Cap`。边框的实线描边只用平头；圆头 / 方头留给点线、虚线描边（`stroke` 命令）集成。
+/// `SkPaint::Cap`。边框的实线描边只用平头；圆头 / 方头用于点线、虚线与 SVG 描边。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub enum Cap {
     Butt,
     Round,

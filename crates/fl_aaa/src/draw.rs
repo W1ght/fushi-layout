@@ -27,13 +27,14 @@
 use super::{
     anti_fill_path, blit,
     blit::{MaskRef, Sink},
+    check_pixmap,
     dash::{Dash, StrokeRec},
     fits_in_fixed, hair, rect_contour, round_out, scan,
     stroke::{
         fill_path_with_paint, hairline_alpha, res_scale_for_stroking, treat_as_hairline, Cap, Join,
         RecStyle, StrokeStyle,
     },
-    too_big_for_math, FillType, IRect, Path, Pt, RRect, RRectType, RawPath,
+    too_big_for_math, FillType, IRect, Path, PixmapTooSmall, Pt, RRect, RRectType, RawPath,
 };
 use tiny_skia_path::Transform;
 
@@ -58,14 +59,11 @@ fn nearly_integral(x: f32) -> bool {
     x - x.floor() < domain
 }
 
-/// `sk_float_round2int`：先转 double 求 `floor(x + 0.5)`，再饱和到 int。
+/// `sk_float_round2int(x)` = `sk_float_saturate2int(sk_float_round(x))`：`sk_float_round` 先转
+/// double 求 `floor(x + 0.5)` 再转回 float，饱和规则（含 NaN 落到 `SK_MaxS32FitsInFloat`）与
+/// `sk_float_saturate2int` 共用一份。
 fn round2int(x: f32) -> i32 {
-    let v = (f64::from(x) + 0.5).floor();
-    if v.is_nan() {
-        i32::MAX
-    } else {
-        v.clamp(-2_147_483_520.0, 2_147_483_520.0) as i32
-    }
+    crate::saturate2int((f64::from(x) + 0.5).floor() as f32)
 }
 
 /// `SkMatrix::isScaleTranslate`（无透视仿射）。
@@ -642,7 +640,7 @@ impl Paint {
 }
 
 /// `skcpu::Draw::drawPath`（无遮罩滤镜、抗锯齿）。
-pub fn draw_path(
+fn draw_path_impl(
     pixmap: &mut [u8],
     clip: &RasterClip,
     path: &Path,
@@ -754,7 +752,7 @@ enum RectType {
 }
 
 /// `SkCanvas::drawRect` → `skcpu::Draw::drawRect`。`rect` 为本地坐标。
-pub fn draw_rect(
+fn draw_rect_impl(
     pixmap: &mut [u8],
     clip: &RasterClip,
     rect: [f32; 4],
@@ -799,7 +797,7 @@ pub fn draw_rect(
         }
     };
     let as_path = |pixmap: &mut [u8]| {
-        draw_path(
+        draw_path_impl(
             pixmap,
             clip,
             &Path::rect(rect),
@@ -908,7 +906,7 @@ fn anti_hair_lines(clip: &RasterClip, sink: &mut dyn Sink, pts: &[Pt]) {
 /// - 其余情形走 `drawDevicePoints`：有路径效果时先试 `asPoints`（首尾不完整段画成填充矩形
 ///   路径，中间的点在 `fSize` 为正方形时按 `kPoints` 画成填充矩形，否则逐个画矩形）；
 ///   不行就回退为 `drawPath(SkPath::Line, 描边画笔)`。
-pub fn draw_line(
+fn draw_line_impl(
     pixmap: &mut [u8],
     clip: &RasterClip,
     p0: (f32, f32),
@@ -981,7 +979,7 @@ pub fn draw_line(
         if let Some(pd) = pe.as_points(src, &rec, &ts, cull) {
             let fill = Paint::solid(paint.color, None);
             for r in [pd.first, pd.last].into_iter().flatten() {
-                draw_path(pixmap, clip, &Path::rect(r), FillType::WINDING, &fill, ts);
+                draw_path_impl(pixmap, clip, &Path::rect(r), FillType::WINDING, &fill, ts);
             }
             if pd.size.x == pd.size.y {
                 // 余下的实段画成点：drawDevicePoints(kPoints)，平头按正方形填充矩形。
@@ -1002,7 +1000,7 @@ pub fn draw_line(
                     } else {
                         let l = p.x - radius;
                         let t = p.y - radius;
-                        draw_rect(pixmap, clip, [l, t, l + s.width, t + s.width], &fill, ts);
+                        draw_rect_impl(pixmap, clip, [l, t, l + s.width, t + s.width], &fill, ts);
                     }
                 }
             } else {
@@ -1013,7 +1011,7 @@ pub fn draw_line(
                         p.x + pd.size.x,
                         p.y + pd.size.y,
                     ];
-                    draw_rect(pixmap, clip, r, &fill, ts);
+                    draw_rect_impl(pixmap, clip, r, &fill, ts);
                 }
             }
             return;
@@ -1027,11 +1025,11 @@ pub fn draw_line(
     if stroked.stroke.is_none() {
         stroked.stroke = Some(StrokeStyle::new(0.));
     }
-    draw_path(pixmap, clip, &line, FillType::WINDING, &stroked, ts);
+    draw_path_impl(pixmap, clip, &line, FillType::WINDING, &stroked, ts);
 }
 
 /// `SkCanvas::drawOval` → `skcpu::Draw::drawOval` → `drawPath(SkPath::Oval)`。
-pub fn draw_oval(
+fn draw_oval_impl(
     pixmap: &mut [u8],
     clip: &RasterClip,
     oval: [f32; 4],
@@ -1044,27 +1042,132 @@ pub fn draw_oval(
         oval[0].max(oval[2]),
         oval[1].max(oval[3]),
     ];
-    draw_path(pixmap, clip, &Path::oval(r), FillType::WINDING, paint, ts);
+    draw_path_impl(pixmap, clip, &Path::oval(r), FillType::WINDING, paint, ts);
 }
 
 /// `SkCanvas::drawRRect`：矩形改走 `drawRect`、椭圆改走 `drawOval`，否则
 /// `skcpu::Draw::drawRRect` → `drawPath(SkPath::RRect)`。
-pub fn draw_rrect(pixmap: &mut [u8], clip: &RasterClip, rr: &RRect, paint: &Paint, ts: Transform) {
+fn draw_rrect_impl(pixmap: &mut [u8], clip: &RasterClip, rr: &RRect, paint: &Paint, ts: Transform) {
     match rr.kind {
-        RRectType::Rect => draw_rect(pixmap, clip, rr.rect, paint, ts),
-        RRectType::Oval => draw_oval(pixmap, clip, rr.rect, paint, ts),
+        RRectType::Rect => draw_rect_impl(pixmap, clip, rr.rect, paint, ts),
+        RRectType::Oval => draw_oval_impl(pixmap, clip, rr.rect, paint, ts),
         RRectType::Empty => {
             // SkRRect 为空时 isRect / isOval 都不成立：走 drawRRect → drawPath(SkPath::RRect)，
             // 后者退化为 SkPath::Rect（空矩形描边仍可能有面积）。
-            draw_path(pixmap, clip, &Path::rrect(rr), FillType::WINDING, paint, ts);
+            draw_path_impl(pixmap, clip, &Path::rrect(rr), FillType::WINDING, paint, ts);
         }
-        _ => draw_path(pixmap, clip, &Path::rrect(rr), FillType::WINDING, paint, ts),
+        _ => draw_path_impl(pixmap, clip, &Path::rrect(rr), FillType::WINDING, paint, ts),
     }
+}
+
+/// `skcpu::Draw::drawPath`（无遮罩滤镜、抗锯齿）。`pixmap` 放不下 `clip` 的设备尺寸时返回
+/// [`PixmapTooSmall`]，不画。
+pub fn draw_path(
+    pixmap: &mut [u8],
+    clip: &RasterClip,
+    path: &Path,
+    fill: FillType,
+    paint: &Paint,
+    ts: Transform,
+) -> Result<(), PixmapTooSmall> {
+    check_pixmap(pixmap, clip.w, clip.h)?;
+    draw_path_impl(pixmap, clip, path, fill, paint, ts);
+    Ok(())
+}
+
+/// `SkCanvas::drawRect`（`rect` 为本地坐标）。`pixmap` 放不下 `clip` 的设备尺寸时返回
+/// [`PixmapTooSmall`]，不画。
+pub fn draw_rect(
+    pixmap: &mut [u8],
+    clip: &RasterClip,
+    rect: [f32; 4],
+    paint: &Paint,
+    ts: Transform,
+) -> Result<(), PixmapTooSmall> {
+    check_pixmap(pixmap, clip.w, clip.h)?;
+    draw_rect_impl(pixmap, clip, rect, paint, ts);
+    Ok(())
+}
+
+/// `SkCanvas::drawLine`。`pixmap` 放不下 `clip` 的设备尺寸时返回 [`PixmapTooSmall`]，不画。
+pub fn draw_line(
+    pixmap: &mut [u8],
+    clip: &RasterClip,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    paint: &Paint,
+    ts: Transform,
+) -> Result<(), PixmapTooSmall> {
+    check_pixmap(pixmap, clip.w, clip.h)?;
+    draw_line_impl(pixmap, clip, p0, p1, paint, ts);
+    Ok(())
+}
+
+/// `SkCanvas::drawOval`。`pixmap` 放不下 `clip` 的设备尺寸时返回 [`PixmapTooSmall`]，不画。
+pub fn draw_oval(
+    pixmap: &mut [u8],
+    clip: &RasterClip,
+    oval: [f32; 4],
+    paint: &Paint,
+    ts: Transform,
+) -> Result<(), PixmapTooSmall> {
+    check_pixmap(pixmap, clip.w, clip.h)?;
+    draw_oval_impl(pixmap, clip, oval, paint, ts);
+    Ok(())
+}
+
+/// `SkCanvas::drawRRect`。`pixmap` 放不下 `clip` 的设备尺寸时返回 [`PixmapTooSmall`]，不画。
+pub fn draw_rrect(
+    pixmap: &mut [u8],
+    clip: &RasterClip,
+    rr: &RRect,
+    paint: &Paint,
+    ts: Transform,
+) -> Result<(), PixmapTooSmall> {
+    check_pixmap(pixmap, clip.w, clip.h)?;
+    draw_rrect_impl(pixmap, clip, rr, paint, ts);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round2int_saturates_nan_like_skia() {
+        // sk_float_saturate2int：NaN 与超出范围的值落到 ±SK_MaxS32FitsInFloat。
+        assert_eq!(round2int(f32::NAN), 2_147_483_520);
+        assert_eq!(round2int(f32::INFINITY), 2_147_483_520);
+        assert_eq!(round2int(f32::NEG_INFINITY), -2_147_483_520);
+        assert_eq!(round2int(2.5), 3);
+        assert_eq!(round2int(-2.5), -2);
+    }
+
+    #[test]
+    fn public_entries_reject_short_buffer() {
+        let c = RasterClip::device(3, 3);
+        let paint = Paint::solid([0, 0, 0, 255], None);
+        let ts = Transform::identity();
+        let mut buf = [0u8; 35];
+        let err = Err(PixmapTooSmall {
+            required: Some(36),
+            actual: 35,
+        });
+        let path = Path::rect([0., 0., 3., 3.]);
+        assert_eq!(
+            draw_path(&mut buf, &c, &path, FillType::WINDING, &paint, ts),
+            err
+        );
+        assert_eq!(draw_rect(&mut buf, &c, [0., 0., 3., 3.], &paint, ts), err);
+        assert_eq!(draw_line(&mut buf, &c, (0., 0.), (3., 3.), &paint, ts), err);
+        assert_eq!(draw_oval(&mut buf, &c, [0., 0., 3., 3.], &paint, ts), err);
+        let rr = RRect::new([0., 0., 3., 3.], [[1.; 2]; 4]);
+        assert_eq!(draw_rrect(&mut buf, &c, &rr, &paint, ts), err);
+        assert_eq!(buf, [0; 35]);
+        let mut ok = [0u8; 36];
+        assert_eq!(draw_rect(&mut ok, &c, [0., 0., 3., 3.], &paint, ts), Ok(()));
+        assert_eq!(ok[3], 255);
+    }
 
     fn px(p: &crate::test_pixmap::Pixmap, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * p.width() + x) * 4) as usize;
@@ -1142,7 +1245,8 @@ mod tests {
             [2., 2., 8., 8.],
             &paint,
             Transform::identity(),
-        );
+        )
+        .unwrap();
         assert_eq!(px(&p, 4, 4), [0, 0, 0, 255]);
         assert_eq!(px(&p, 5, 4), [0, 0, 0, 0]);
     }
@@ -1159,7 +1263,8 @@ mod tests {
             [2., 2., 8., 8.],
             &paint,
             Transform::identity(),
-        );
+        )
+        .unwrap();
         assert_eq!(px(&p, 1, 1), [0, 0, 0, 255]);
         assert_eq!(px(&p, 4, 4), [0, 0, 0, 0]);
         assert_eq!(px(&p, 0, 0), [0, 0, 0, 0]);
@@ -1172,7 +1277,7 @@ mod tests {
         let c = RasterClip::device(24, 24);
         let rr = RRect::new([2., 2., 22., 22.], [[6., 6.]; 4]);
         let paint = Paint::solid([0, 0, 0, 255], Some(StrokeStyle::new(2.)));
-        draw_rrect(p.data_mut(), &c, &rr, &paint, Transform::identity());
+        draw_rrect(p.data_mut(), &c, &rr, &paint, Transform::identity()).unwrap();
         assert_eq!(px(&p, 12, 2), [0, 0, 0, 255]);
         assert_eq!(px(&p, 12, 12), [0, 0, 0, 0]);
         assert_eq!(px(&p, 2, 12)[3], 255);
@@ -1190,7 +1295,8 @@ mod tests {
             [2.5, 2.5, 8.5, 6.5],
             &paint,
             Transform::identity(),
-        );
+        )
+        .unwrap();
         assert_eq!(px(&p, 5, 2)[3], 255);
         assert_eq!(px(&p, 2, 4)[3], 255);
         assert_eq!(px(&p, 8, 4)[3], 255);
@@ -1217,7 +1323,8 @@ mod tests {
             [2.5, 2.5, 8.5, 6.5],
             &paint,
             Transform::identity(),
-        );
+        )
+        .unwrap();
         assert_eq!(px(&p, 4, 2)[3], 255);
         assert!((120..=135).contains(&px(&p, 5, 2)[3]));
         assert_eq!(px(&p, 6, 2)[3], 0);
@@ -1240,7 +1347,8 @@ mod tests {
             (12., 2.),
             &paint,
             Transform::identity(),
-        );
+        )
+        .unwrap();
         assert_eq!(px(&p, 0, 1)[3], 255);
         assert_eq!(px(&p, 1, 2)[3], 255);
         assert_eq!(px(&p, 2, 2)[3], 0);
@@ -1265,7 +1373,8 @@ mod tests {
             (12., 2.),
             &paint,
             Transform::identity(),
-        );
+        )
+        .unwrap();
         assert_eq!(px(&p, 2, 2)[3], 255);
         assert_eq!(px(&p, 3, 2)[3], 0);
         assert_eq!(px(&p, 4, 2)[3], 255);
@@ -1295,7 +1404,7 @@ mod tests {
                 stroke: Some(stroke),
                 path_effect: Dash::new(&[0., 10.], 0.),
             };
-            draw_line(p.data_mut(), &c, p0, p1, &paint, Transform::identity());
+            draw_line(p.data_mut(), &c, p0, p1, &paint, Transform::identity()).unwrap();
 
             let info = ImageInfo::new(
                 (w as i32, h as i32),

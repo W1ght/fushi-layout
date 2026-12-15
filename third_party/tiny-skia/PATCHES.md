@@ -42,7 +42,7 @@
 - `PixmapMut::fill_path` 直接调用 `fl_aaa::fill_path_rgba`（`skcpu::Draw::drawPath` → AAA → `SkARGB32_*_Blitter` 的整数混合），不再建 `RasterPipelineBlitter`；
 - `PixmapMut::stroke_path` 调用 `fl_aaa::draw::draw_path`：虚线按 `SkDashPathEffect`、描边轮廓按 `SkStroke`（Chrome 158 的 Skia）、细于 1 设备像素的描边按 Skia 的 hairline 规则（覆盖率折进透明度后走 `SkScan::AntiHairPath`），再走同一套 blitter。`stroke-linejoin: miter-clip`（Skia 没有这种连接）仍走 tiny-skia 自己的描边器。
 
-颜色按 `Color::to_color_u8`（`c·255 + 0.5` 截断，即 `SkColor4f::toSkColor` 的四舍五入）转成非预乘 RGBA8。其余情形（渐变、图案、非 SrcOver、带遮罩、关闭抗锯齿）照旧走光栅流水线，覆盖率经 P3 也来自 AAA。
+颜色按 `Color::to_color_u8`（`c·255 + 0.5` 截断，即 `SkColor4f::toSkColor` 的四舍五入）转成非预乘 RGBA8。`fl_aaa` 的公共绘制入口先检查缓冲长度、返回 `Result<(), PixmapTooSmall>`；这里的缓冲取自 `Pixmap` 本身、与宽高同源，检查恒通过，结果按 `let _` 忽略。其余情形（渐变、图案、非 SrcOver、带遮罩、关闭抗锯齿）照旧走光栅流水线，覆盖率经 P3 也来自 AAA。
 
 原因：Chromium 在 CPU 上画纯色 SrcOver 路径时，Skia 选的是传统 N32 blitter，不是光栅流水线：前者按 `SkAlphaMulQ` / `SkBlendARGB32` 的 8 位整数运算（`SkAlpha255To256` 后右移 8 位）混合，后者（tiny-skia 的 lowp 流水线）按 `div255` 近似插值，半透明边缘像素常差 1 级；描边轮廓上 tiny-skia 的描边器、虚线与 hairline 也与 Chrome 158 的 Skia 有出入（圆头端点、虚线相位、细线覆盖率）。引擎自己的盒、边框与裁剪早已经 fl_aaa 走这套 blitter，这里让 resvg 绘制的 SVG 图片与 SVG 背景的纯色填充、描边与之一致。
 

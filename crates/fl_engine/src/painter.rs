@@ -1064,7 +1064,8 @@ pub(crate) fn render(
                             fl_aaa::FillType::WINDING,
                             transform,
                             *color,
-                        );
+                        )
+                        .map_err(|e| e.to_string())?;
                         embolden_glyph(&mut surface, gid, transform);
                     }
                     continue;
@@ -1106,7 +1107,8 @@ pub(crate) fn render(
                         fl_aaa::FillType::WINDING,
                         transform,
                         *color,
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                     embolden_glyph(&mut surface, gid, transform);
                 }
             }

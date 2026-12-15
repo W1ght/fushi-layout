@@ -56,7 +56,8 @@ fn draw_rect(
     color: [u8; 4],
 ) {
     let paint = fl_aaa::draw::Paint::solid(color, None);
-    fl_aaa::draw::draw_rect(surface.data_mut(), clip, r, &paint, ctm(dpr, xf));
+    // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+    let _ = fl_aaa::draw::draw_rect(surface.data_mut(), clip, r, &paint, ctm(dpr, xf));
 }
 
 /// `SkCanvas::drawRRect`：`onDrawRRect` 把矩形交给 `drawRect`、椭圆交给 `drawOval`
@@ -73,7 +74,8 @@ fn draw_rrect(
         return;
     }
     let paint = fl_aaa::draw::Paint::solid(color, None);
-    fl_aaa::draw::draw_rrect(surface.data_mut(), clip, rr, &paint, ctm(dpr, xf));
+    // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+    let _ = fl_aaa::draw::draw_rrect(surface.data_mut(), clip, rr, &paint, ctm(dpr, xf));
 }
 
 /// `SkCanvas::drawDRRect`：外框为空不画；内框为空退化为 `drawRRect(outer)`；外框包围盒不含
@@ -104,7 +106,8 @@ fn draw_drrect(
     path.add_rrect(outer, 6);
     path.add_rrect(inner, 6);
     let paint = fl_aaa::draw::Paint::solid(color, None);
-    fl_aaa::draw::draw_path(
+    // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+    let _ = fl_aaa::draw::draw_path(
         surface.data_mut(),
         clip,
         &path,
@@ -133,7 +136,8 @@ fn draw_inverse_inner(
         inverse: true,
     };
     let paint = fl_aaa::draw::Paint::solid(color, None);
-    fl_aaa::draw::draw_path(surface.data_mut(), clip, &path, fill, &paint, ctm(dpr, xf));
+    // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+    let _ = fl_aaa::draw::draw_path(surface.data_mut(), clip, &path, fill, &paint, ctm(dpr, xf));
 }
 
 /// 盒命令的绘制选项：cc 折叠进来的图层透明度与渗色规避方式。
@@ -543,13 +547,15 @@ fn border(
             let (valid_w, valid_h) = (sr[2] - sr[0] > 0., sr[3] - sr[1] > 0.);
             let paint = stroke_paint(t as f32, paint_color);
             if valid_w && valid_h {
-                fl_aaa::draw::draw_rect(surface.data_mut(), clip, sr, &paint, ctm(dpr, xf));
+                // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+                let _ = fl_aaa::draw::draw_rect(surface.data_mut(), clip, sr, &paint, ctm(dpr, xf));
             } else if valid_w || valid_h {
                 let mut path = fl_aaa::Path::new();
                 path.move_to(sr[0], sr[1]);
                 path.line_to(sr[2], sr[3]);
                 path.close();
-                fl_aaa::draw::draw_path(
+                // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+                let _ = fl_aaa::draw::draw_path(
                     surface.data_mut(),
                     clip,
                     &path,
@@ -580,7 +586,8 @@ fn border(
         }
         if let Some(sw) = simple_drrect_stroke((o_rect, o_radii), (i_rect, i_radii)) {
             let stroke_rr = fl_aaa::stroke::rrect_inset(&outer, sw / 2., sw / 2.);
-            fl_aaa::draw::draw_rrect(
+            // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+            let _ = fl_aaa::draw::draw_rrect(
                 surface.data_mut(),
                 clip,
                 &stroke_rr,
@@ -609,7 +616,8 @@ fn border(
                 }
             }
             let paint = fl_aaa::draw::Paint::solid(paint_color, None);
-            fl_aaa::draw::draw_path(
+            // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
+            let _ = fl_aaa::draw::draw_path(
                 surface.data_mut(),
                 clip,
                 &path,
