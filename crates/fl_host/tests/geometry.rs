@@ -47,3 +47,18 @@ fn vertical_ruby_and_range_round_trip() {
     assert_eq!(hit.position, model.body.position(1));
     assert!(model.body.rects(0..99).is_none());
 }
+
+#[test]
+fn sentence_crosses_inline_boundaries_but_not_paragraphs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut session = Session::default();
+    let v=session.load(r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-japanese)}</style><p>一<span>二</span>。三</p><p>四<ruby>五<rt>ご</rt></ruby>。</p>"#,&root,View::default()).unwrap();
+    let text = &session.snapshot(v).unwrap().text.body;
+    assert_eq!(text.value, "一二。三四五。");
+    assert_eq!(text.sentence(1), Some(0..3));
+    assert_eq!(text.sentence(3), Some(3..4));
+    assert_eq!(text.paragraph(3), Some(0..4));
+    assert_eq!(text.paragraph(4), Some(4..7));
+    assert_eq!(text.sentence(5), Some(4..7));
+    assert_eq!(text.sentence(7), None);
+}

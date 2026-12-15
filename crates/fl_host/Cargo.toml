@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+unicode-segmentation.workspace = true
 fl_tree = { path = "../fl_tree" }
 fl_engine = { path = "../fl_engine" }
 

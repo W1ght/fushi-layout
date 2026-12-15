@@ -3,6 +3,7 @@ use crate::{Error, Session, Version};
 use fl_engine::dom::{DomTree, NodeId, NodeKind};
 use fl_tree::{BoxNode, Rect};
 use std::{collections::HashMap, ops::Range};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Position {
@@ -23,6 +24,9 @@ pub struct Text {
     pub value: String,
     pub spans: Vec<Span>,
     len: usize,
+    paragraphs: Vec<Range<usize>>,
+    sentences: Vec<Range<usize>>,
+    paragraph_byte_start: usize,
 }
 
 impl Text {
@@ -35,6 +39,39 @@ impl Text {
             source,
             rects: rects.to_vec(),
         });
+    }
+
+    /// 只在段落结束时切句，行内元素和注音不能提前打断句子。
+    fn finish_paragraph(&mut self) {
+        let start = self.paragraphs.last().map_or(0, |p| p.end);
+        if start == self.len {
+            return;
+        }
+        let byte_start = self.paragraph_byte_start;
+        self.paragraph_byte_start = self.value.len();
+        let mut pos = start;
+        for sentence in self.value[byte_start..].split_sentence_bounds() {
+            let end = pos + sentence.encode_utf16().count();
+            self.sentences.push(pos..end);
+            pos = end;
+        }
+        self.paragraphs.push(start..self.len);
+    }
+
+    fn context(&self, offset: usize, ranges: &[Range<usize>]) -> Option<Range<usize>> {
+        self.position(offset)?;
+        let i = ranges.partition_point(|range| range.end <= offset);
+        ranges.get(i).cloned()
+    }
+
+    /// 返回包含给定字素的语义段落。CSS 自动折行不产生新段落。
+    pub fn paragraph(&self, offset: usize) -> Option<Range<usize>> {
+        self.context(offset, &self.paragraphs)
+    }
+
+    /// 按 Unicode 句界取句子，坐标同 DOM Range。
+    pub fn sentence(&self, offset: usize) -> Option<Range<usize>> {
+        self.context(offset, &self.sentences)
     }
 
     /// 从字素起点查 DOM 位置，拒绝落入代理对或组合字素中间的偏移。
@@ -85,11 +122,33 @@ impl Model {
         if let Some(id) = dom.document_element() {
             model.walk(dom, id, root, false);
         }
+        model.body.finish_paragraph();
+        model.ruby.finish_paragraph();
         model
     }
 
     fn walk(&mut self, dom: &DomTree, id: NodeId, node: &BoxNode, annotation: bool) {
         self.paths.insert(id, node.path.clone());
+        let paragraph = matches!(
+            node.tag.as_str(),
+            "p" | "div"
+                | "li"
+                | "blockquote"
+                | "section"
+                | "article"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "pre"
+                | "td"
+                | "th"
+        );
+        if paragraph {
+            self.body.finish_paragraph();
+        }
         let annotation = annotation || node.tag == "rt";
         if node.tag == "br" && (node.rect.width > 0. || node.rect.height > 0.) {
             let text = if annotation {
@@ -106,6 +165,7 @@ impl Model {
                 },
                 node.fragment_rects(),
             );
+            text.finish_paragraph();
         }
         let mut elements = node.children.iter();
         let mut runs = node.texts.iter().peekable();
@@ -143,6 +203,12 @@ impl Model {
                 }
                 _ => {}
             }
+        }
+        if paragraph {
+            self.body.finish_paragraph();
+        }
+        if node.tag == "rt" {
+            self.ruby.finish_paragraph();
         }
     }
 }
