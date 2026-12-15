@@ -50,6 +50,9 @@ pub(super) struct LineStruts<'l> {
     /// 已有度量的盒（Blink `InlineBoxState::HasMetrics`）。子盒的度量在闭标签处并入父盒，
     /// 所以放入内容时把它到根盒的整条祖先链都记为有度量。
     has_metrics: BTreeSet<NodeId>,
+    /// 在本行有非空（行内方向有边框或内边距）盒边的盒；首次用到时扫一遍本行求出，
+    /// 之后每次判定只查集合（原先每个项、每层祖先都重扫整行）。
+    quirky_edges: Option<BTreeSet<NodeId>>,
 }
 
 impl<'l> LineStruts<'l> {
@@ -59,6 +62,7 @@ impl<'l> LineStruts<'l> {
             items,
             seen: BTreeSet::new(),
             has_metrics: BTreeSet::new(),
+            quirky_edges: None,
         }
     }
 }
@@ -103,7 +107,7 @@ impl LayoutContext<'_> {
             if e == container_id {
                 break;
             }
-            if !struts.seen.contains(&e) && self.quirky_edge_on_line(e, struts.items) {
+            if !struts.seen.contains(&e) && self.quirky_edge_on_line(e, struts) {
                 struts.seen.insert(e);
                 ext.unite(self.shifted_strut(e, container_id));
             }
@@ -272,12 +276,22 @@ impl LayoutContext<'_> {
     }
 
     /// `elem` 的某个非空（行内方向有边框或内边距）盒边是否落在本行。
-    fn quirky_edge_on_line(&self, elem: NodeId, items: &[InlineItem]) -> bool {
-        let style = self.style(elem);
-        items.iter().flat_map(|it| it.edges.iter()).any(|edge| {
-            edge.elem == elem
-                && (style.padding[edge.side] != 0. || style.border_width[edge.side] != 0.)
-        })
+    fn quirky_edge_on_line(&self, elem: NodeId, struts: &mut LineStruts<'_>) -> bool {
+        let items = struts.items;
+        struts
+            .quirky_edges
+            .get_or_insert_with(|| {
+                items
+                    .iter()
+                    .flat_map(|it| it.edges.iter())
+                    .filter(|edge| {
+                        let style = self.style(edge.elem);
+                        style.padding[edge.side] != 0. || style.border_width[edge.side] != 0.
+                    })
+                    .map(|edge| edge.elem)
+                    .collect()
+            })
+            .contains(&elem)
     }
 
     fn mark_has_metrics(&self, struts: &mut LineStruts<'_>, owner: NodeId, container_id: NodeId) {

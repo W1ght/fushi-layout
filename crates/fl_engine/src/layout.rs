@@ -6284,6 +6284,8 @@ impl<'a> LayoutContext<'a> {
         let mut track = Vec::new();
         let mut track_starts = Vec::new();
         let mut line_edges: Vec<(f64, f64)> = Vec::with_capacity(line_count);
+        // `unicode-bidi: plaintext` 各段的基础方向：同一段的各行共用（见 plaintext_line_direction）。
+        let mut plaintext_paragraph = None;
         for (line_idx, line) in lines.iter().enumerate() {
             if self.tracks.enabled {
                 track.push((geoms[line_idx].top - origin_y, self.display_items.len()));
@@ -6309,16 +6311,20 @@ impl<'a> LayoutContext<'a> {
             // `unicode-bidi: plaintext`：每段按首个强字符决定本行的基础方向，
             // text-align 的 start / end 与缩进随之翻转（Blink `LineInfo::BaseDirection`）。
             let line_style_owned;
-            let container_style =
-                match self.plaintext_line_direction(&items, line.range.start, base_style) {
-                    Some(dir) if dir != base_style.direction => {
-                        let mut flipped = base_style.clone();
-                        flipped.direction = dir;
-                        line_style_owned = flipped;
-                        &line_style_owned
-                    }
-                    _ => base_style,
-                };
+            let container_style = match self.plaintext_line_direction(
+                &items,
+                line.range.start,
+                base_style,
+                &mut plaintext_paragraph,
+            ) {
+                Some(dir) if dir != base_style.direction => {
+                    let mut flipped = base_style.clone();
+                    flipped.direction = dir;
+                    line_style_owned = flipped;
+                    &line_style_owned
+                }
+                _ => base_style,
+            };
             let indent = line_indent(container_style, max_width, line_idx == 0);
             // 制表位原点：缩进 + 浮动让出的偏移（与断行一致，见 `tab_stops`）。
             let tab_origin = indent
@@ -11151,14 +11157,23 @@ impl<'a> LayoutContext<'a> {
     /// `unicode-bidi: plaintext` 块容器中一行的基础方向（Blink `LineBreaker::ComputeBaseDirection`）：
     /// 段落以强制断行（`<br>`、保留的换行）分隔，取段首到段尾首个强字符，没有时为 LTR；
     /// 首段按 UAX #9 P2 跳过隔离内容。非 plaintext 容器返回 `None`。
+    ///
+    /// `paragraph` 记住上一次求得的段 `[start, end]` 与方向：同一段的后续行直接复用，不再
+    /// 每行回扫到段首、重拼整段文本（行数 × 段长）。
     fn plaintext_line_direction(
         &self,
         items: &[InlineItem],
         line_start: usize,
         container_style: &ComputedStyle,
+        paragraph: &mut Option<(usize, usize, Direction)>,
     ) -> Option<Direction> {
         if container_style.unicode_bidi != crate::writing_modes::UnicodeBidi::Plaintext {
             return None;
+        }
+        if let Some((start, end, dir)) = *paragraph {
+            if (start..=end).contains(&line_start) {
+                return Some(dir);
+            }
         }
         let is_break = |it: &InlineItem| it.is_forced_break() || it.shaped_text.contains('\n');
         let start = items[..line_start.min(items.len())]
@@ -11173,10 +11188,10 @@ impl<'a> LayoutContext<'a> {
             .iter()
             .map(|it| it.shaped_text.as_str())
             .collect();
-        Some(
-            crate::writing_modes::first_strong_direction(&text, start == 0)
-                .unwrap_or(Direction::Ltr),
-        )
+        let dir = crate::writing_modes::first_strong_direction(&text, start == 0)
+            .unwrap_or(Direction::Ltr);
+        *paragraph = Some((start, end, dir));
+        Some(dir)
     }
 
     /// 排布一行（不含注音列）：UAX #9 视觉重排、逐段整形、对齐与两端对齐、原子盒与 `<br>`、

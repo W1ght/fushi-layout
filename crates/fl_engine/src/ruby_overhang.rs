@@ -425,12 +425,12 @@ impl LayoutContext<'_> {
         start.min(floor_layout_unit(prev_size / 2.0))
     }
 
-    /// 末端探出之后的段落内容：本行余下的项，再接后续行。
-    fn items_after<'a>(q: &RubyOverhangQuery<'a>) -> Vec<&'a InlineItem> {
-        q.line_items[q.idx + 1..]
-            .iter()
-            .chain(q.following)
-            .collect()
+    /// 末端探出之后的段落内容：本行余下的项，再接后续行。惰性迭代：提交探出只看紧随其后的
+    /// 几项，不必每次把整段剩余行内项收集成数组。
+    fn items_after<'a>(
+        q: &RubyOverhangQuery<'a>,
+    ) -> std::iter::Chain<std::slice::Iter<'a, InlineItem>, std::slice::Iter<'a, InlineItem>> {
+        q.line_items[q.idx + 1..].iter().chain(q.following.iter())
     }
 
     /// 相邻文本是否允许末端探出（字号与着重号条件）。
@@ -447,17 +447,16 @@ impl LayoutContext<'_> {
         if pending <= 0.0 || !q.is_last_in_ruby {
             return 0.0;
         }
-        let after = Self::items_after(q);
-        let Some(first) = after.first().copied() else {
+        let mut after = Self::items_after(q).peekable();
+        let Some(first) = after.peek().copied() else {
             return 0.0;
         };
         if !is_text(first) || !self.end_neighbor_allows(q, first) {
             return 0.0;
         }
         let next: Vec<InlineItem> = after
-            .iter()
             .take_while(|it| is_text(it) && it.owner_elem == first.owner_elem)
-            .map(|it| (*it).clone())
+            .cloned()
             .collect();
         let next_size = self
             .shape_ruby_run(&next, q.vertical)
@@ -474,7 +473,7 @@ impl LayoutContext<'_> {
         if pending <= 0.0 || !q.is_last_in_ruby {
             return 0.0;
         }
-        let after = Self::items_after(q);
+        let mut after = Self::items_after(q).peekable();
         // 段落文本中注音排在基文之后，紧随 ruby 的文本的前一字符是注音的末字符。
         let mut prev_char = q
             .rt_items
@@ -484,9 +483,12 @@ impl LayoutContext<'_> {
             .find_map(|it| it.shaped_text.chars().next_back());
         let mut total = 0.0;
         let mut k = 0;
-        while pending > 0.0 && k < after.len() {
-            let it = after[k];
+        while pending > 0.0 {
+            let Some(it) = after.peek().copied() else {
+                break;
+            };
             if is_control(it) {
+                after.next();
                 k += 1;
                 if !self.end_neighbor_allows(q, it) {
                     prev_char = it.shaped_text.chars().next_back();
@@ -518,11 +520,10 @@ impl LayoutContext<'_> {
                 break;
             }
             let owner = it.owner_elem;
-            let run: Vec<InlineItem> = after[k..]
-                .iter()
-                .take_while(|x| is_text(x) && x.owner_elem == owner)
-                .map(|x| (*x).clone())
-                .collect();
+            let mut run: Vec<InlineItem> = Vec::new();
+            while let Some(x) = after.next_if(|x| is_text(x) && x.owner_elem == owner) {
+                run.push(x.clone());
+            }
             k += run.len();
             if !self.end_neighbor_allows(q, it) {
                 prev_char = run.last().and_then(|x| x.shaped_text.chars().next_back());
