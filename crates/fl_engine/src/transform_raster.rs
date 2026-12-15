@@ -266,16 +266,19 @@ fn content_bounds(commands: &[Command]) -> Option<[f64; 4]> {
                 }
             }
             Command::PushTransform { matrix, .. } => {
-                // 嵌套分组的范围经它自己的矩阵映射回本层。
+                // 嵌套分组的范围经它自己的矩阵映射回本层。透视下部分角落在投影中心后方
+                // （w ≤ 0）时按 cc `MathUtil::MapClippedRect` 先在齐次空间裁到 w ≥ ε 一侧，
+                // 只保留观察者前方的部分，不整组排除。
                 let end = group_end(commands, i).unwrap_or(commands.len() - 1);
                 if let Some([x0, y0, x1, y1]) = content_bounds(&commands[i + 1..end]) {
-                    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-                    let mapped: Option<Vec<[f64; 2]>> =
-                        corners.iter().map(|&[x, y]| map(matrix, x, y)).collect();
-                    if let Some(points) = mapped {
-                        for [x, y] in points {
-                            union(&mut acc, [x, y, x, y]);
-                        }
+                    let local = Bounds {
+                        x: x0,
+                        y: y0,
+                        width: x1 - x0,
+                        height: y1 - y0,
+                    };
+                    if let Some(r) = projective_rect_bounds(matrix, local) {
+                        union(&mut acc, rect_box(&r));
                     }
                 }
                 skip_to = end + 1;
@@ -624,17 +627,45 @@ pub(crate) fn composite_group(
     dpr: f64,
     render: &mut RenderLayer<'_>,
 ) -> Result<(), String> {
-    let Some([x0, y0, x1, y1]) = content_bounds(commands) else {
+    let Some(mut bounds) = content_bounds(commands) else {
         return Ok(());
     };
     // 不可逆的矩阵不产生可见内容（CSS Transforms 1 §6）。
     let Some(inverse) = projective_inverse(device) else {
         return Ok(());
     };
+    let (sw, sh) = (f64::from(surface.width()), f64::from(surface.height()));
+    let k = raster_scale(device, dpr);
+    let area =
+        |[x0, y0, x1, y1]: [f64; 4]| (x1.ceil() - x0.floor()) * (y1.ceil() - y0.floor()) * k * k;
+    // 超出预算的层（透视下裁到 w = ε 的分组可以很大）先按 cc 只栅格化可见区域
+    // （`visible_layer_rect`：画布经逆矩阵映射回局部、同样裁到 w ≥ ε）的做法收窄范围。
+    if area(bounds) > MAX_GROUP_PIXELS {
+        let canvas = Bounds {
+            x: 0.,
+            y: 0.,
+            width: sw,
+            height: sh,
+        };
+        let Some(visible) = projective_rect_bounds(&inverse, canvas) else {
+            return Ok(());
+        };
+        let [x0, y0, x1, y1] = bounds;
+        bounds = [
+            x0.max(visible.x),
+            y0.max(visible.y),
+            x1.min(visible.x + visible.width),
+            y1.min(visible.y + visible.height),
+        ];
+        if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+            return Ok(());
+        }
+    }
+    let [x0, y0, x1, y1] = bounds;
     // cc 的层边界是局部坐标里的整数矩形；内容按理想比例栅格化。
     let (ox, oy) = (x0.floor(), y0.floor());
     let (lw, lh) = (x1.ceil() - ox, y1.ceil() - oy);
-    let mut k = raster_scale(device, dpr);
+    let mut k = k;
     let area = lw * lh * k * k;
     if area > MAX_GROUP_PIXELS {
         k *= (MAX_GROUP_PIXELS / area).sqrt();
@@ -658,7 +689,6 @@ pub(crate) fn composite_group(
         &inverse,
     );
     let quad = [[0., 0.], [tw, 0.], [tw, th], [0., th]].map(|[x, y]| map(&to_device, x, y));
-    let (sw, sh) = (f64::from(surface.width()), f64::from(surface.height()));
     // 四角都在投影中心前方时用四边形的包围盒与边缘抗锯齿；否则扫描整张画布，按纹理范围取舍。
     let (range, aa) = match quad {
         [Some(a), Some(b), Some(c), Some(d)] => {
@@ -844,6 +874,36 @@ mod tests {
         assert_eq!(glyph_phase(1.12), 1.);
         assert_eq!(glyph_phase(1.13), 1.25);
         assert_eq!(glyph_phase(-0.13), -0.25);
+    }
+
+    #[test]
+    fn perspective_group_partly_behind_the_viewer_keeps_its_visible_part() {
+        // w = 1 − x/10：x > 10 的部分在投影中心后方。旧做法只要有一角 w ≤ 0 就整组排除。
+        let commands = [
+            Command::PushTransform {
+                matrix: [1., 0., 0., 0., 1., 0., -0.1, 0., 1.],
+                layer: true,
+            },
+            square(0., 0., 20.),
+            Command::Pop,
+        ];
+        let [x0, y0, x1, y1] = content_bounds(&commands).unwrap();
+        // 前方部分从原点开始，裁到 w = ε 处向 +x、+y 延伸到很远。
+        assert_eq!([x0, y0], [0., 0.]);
+        assert!(x1 > 1.0e4 && y1 > 1.0e4);
+
+        // 套在合成层里绘制：外层范围很大，按可见区域收窄后照常画出前方部分（此前整层为空）。
+        let fonts = fl_engine::fonts::FontRegistry::new();
+        let mut nested = vec![Command::PushTransform {
+            matrix: PROJECTIVE_IDENTITY,
+            layer: true,
+        }];
+        nested.extend(commands);
+        nested.push(Command::Pop);
+        let out = crate::painter::draw(&frame(nested), &fonts).unwrap();
+        // 局部 (2, 2) 处 w = 0.8，映射到设备 (2.5, 2.5)，在方块内。
+        assert_eq!(out.pixel(2, 2).unwrap().red(), 0);
+        assert_eq!(out.pixel(2, 2).unwrap().alpha(), 255);
     }
 
     #[test]
