@@ -1172,6 +1172,12 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright (c) 2023-2025 Saúl Ibarra Corretgé
     许可证全文：[T9]（全文取自 third_party/rquickjs-sys/quickjs/LICENSE（与上文 QuickJS-ng 条目同一份））
 
+--- WHATWG HTML Living Standard §15 Rendering 的建议样式（https://html.spec.whatwg.org/multipage/rendering.html：crates/fl_engine/src/style.rs 的 UA_STYLESHEET 以其列表、表格、表单控件与 select 等规则为底，crates/fl_engine/src/quirks_sheet.rs 按其 quirks 模式规则实现）
+    许可：CC-BY-4.0（规范文本）；并入源代码的部分按 WHATWG 声明改用 BSD-3-Clause
+    版权：
+      Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
+    许可证全文：[T21]（规范页脚声明：本作品以 Creative Commons Attribution 4.0 International License（https://creativecommons.org/licenses/by/4.0/）发布，并入源代码的部分改按 BSD 3-Clause License；此处附 BSD-3-Clause 全文，署名行取规范页脚）
+
 ==============================================================================
 5. 编入二进制的数据文件（crates/fl_engine/data/*，按各目录 LICENSE / LICENSE.*）
 ==============================================================================
@@ -2962,7 +2968,7 @@ For more information, please refer to <http://unlicense.org/>
    limitations under the License.
 
 [T21] BSD-3-Clause
-适用于：pxfm 0.1.30、Skia（windows-skia 预编译库）
+适用于：pxfm 0.1.30、WHATWG HTML 规范（fl_engine UA 样式表）、Skia（windows-skia 预编译库）
 ------------------------------------------------------------------------------
 <版权行：见引用本文本的各条目>
 

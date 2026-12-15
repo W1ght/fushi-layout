@@ -2,7 +2,8 @@
 // 生成仓库根目录的 THIRD_PARTY_NOTICES：汇总引擎二进制（fl_engine 及其 normal 依赖）中
 // 全部第三方 crate 的名字、版本、SPDX 许可、版权行与许可证全文，外加内置与移植代码里的额外声明
 // （QuickJS-ng、V8、Sun fdlibm、Skia 模糊核与颜色转换移植、Skia 路径光栅化与绘制移植、Chromium / Blink 移植、
-// Arm optimized-routines 单精度数学函数移植、libjpeg-turbo（IJG）与 libwebp 解码移植、QuickJS-ng 日期解析移植）
+// Arm optimized-routines 单精度数学函数移植、libjpeg-turbo（IJG）与 libwebp 解码移植、QuickJS-ng 日期解析移植、
+// WHATWG HTML 规范渲染章节的建议样式）
 // 与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
 //
 // 用法（在仓库根目录或任意位置）：
@@ -531,6 +532,17 @@ const extras = [
     copyrights: copyrightLines(quickjsText),
     note: "全文取自 third_party/rquickjs-sys/quickjs/LICENSE（与上文 QuickJS-ng 条目同一份）",
     id: addText(quickjsText, "MIT", "QuickJS-ng（fl_script dom_shim.js 的移植代码）"),
+  },
+  {
+    name: "WHATWG HTML Living Standard §15 Rendering 的建议样式（https://html.spec.whatwg.org/multipage/rendering.html：crates/fl_engine/src/style.rs 的 UA_STYLESHEET 以其列表、表格、表单控件与 select 等规则为底，crates/fl_engine/src/quirks_sheet.rs 按其 quirks 模式规则实现）",
+    spdx: "CC-BY-4.0（规范文本）；并入源代码的部分按 WHATWG 声明改用 BSD-3-Clause",
+    copyrights: ["Copyright © WHATWG (Apple, Google, Mozilla, Microsoft)."],
+    note: "规范页脚声明：本作品以 Creative Commons Attribution 4.0 International License（https://creativecommons.org/licenses/by/4.0/）发布，并入源代码的部分改按 BSD 3-Clause License；此处附 BSD-3-Clause 全文，署名行取规范页脚",
+    id: addText(
+      SPDX_BSD3.replace("Copyright (c) <year> <owner>.", "Copyright © WHATWG (Apple, Google, Mozilla, Microsoft)."),
+      "BSD-3-Clause",
+      "WHATWG HTML 规范（fl_engine UA 样式表）",
+    ),
   },
 ];
 
