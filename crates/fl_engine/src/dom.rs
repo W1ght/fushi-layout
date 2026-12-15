@@ -64,6 +64,22 @@ pub struct ParsedDocument {
     pub(crate) scripting: bool,
 }
 
+impl ParsedDocument {
+    /// 宿主视口沿用脚本快照的滚动入口，排版时由 CSSOM View 范围夹取。
+    pub fn set_viewport_scroll(&mut self, offset: [f64; 2]) -> Result<(), String> {
+        if !offset.iter().all(|v| v.is_finite()) {
+            return Err("滚动坐标必须有限".into());
+        }
+        let root = self.dom.document_element().ok_or("缺少文档根")?;
+        let NodeKind::Element { attrs, .. } = &mut self.dom.nodes[root].kind else {
+            return Err("缺少文档根".into());
+        };
+        let name = fl_script::reserved_name(fl_script::VIEWPORT_SCROLL_ATTR);
+        attrs.insert(name.to_owned(), format!("{} {}", offset[0], offset[1]));
+        Ok(())
+    }
+}
+
 impl From<DomTree> for ParsedDocument {
     fn from(dom: DomTree) -> Self {
         Self {

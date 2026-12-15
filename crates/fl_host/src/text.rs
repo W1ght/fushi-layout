@@ -100,6 +100,28 @@ impl Text {
             .map(|s| s.range.start)
     }
 
+    /// 精确查找，不跨段落，不把代理对或组合字素切开。返回的范围可直接用于高亮。
+    pub fn find_ranges(&self, query: &str) -> Vec<Range<usize>> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        let mut byte = 0;
+        let mut offset = 0;
+        let length = query.encode_utf16().count();
+        for (pos, _) in self.value.match_indices(query) {
+            offset += self.value[byte..pos].encode_utf16().count();
+            byte = pos;
+            let end = offset + length;
+            if self.paragraph(offset).is_some_and(|p| end <= p.end)
+                && (end == self.len || self.position(end).is_some())
+            {
+                matches.push(offset..end);
+            }
+        }
+        matches
+    }
+
     pub fn rects(&self, range: Range<usize>) -> Option<Vec<Rect>> {
         if range.start > range.end
             || [range.start, range.end]

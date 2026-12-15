@@ -1,4 +1,5 @@
 //! 静态文档会话原型，公共契约评审见 #144。所有操作由所属窗口串行调用。
+pub mod endpoint;
 pub mod overlay;
 pub mod semantics;
 pub mod text;
@@ -33,7 +34,8 @@ fn allocate_document(counter: &AtomicU64) -> Result<u64, Error> {
 }
 
 /// 同一文档重排后保留 document，递增 revision。不可跨会话复用。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Version {
     pub document: u64,
     pub revision: u64,
@@ -49,6 +51,9 @@ pub enum Error {
     InvalidPoint,
     InvalidRange,
     QueueFull,
+    InvalidView,
+    InvalidRequest,
+    UnsupportedVersion,
     Render(String),
 }
 
@@ -100,6 +105,7 @@ fn render(
     root: &Path,
     view: View,
     version: Version,
+    scroll: [f64; 2],
 ) -> Result<Snapshot, Error> {
     let opts = RenderOptions {
         case_id: format!("host/{}", version.document),
@@ -117,12 +123,18 @@ fn render(
         theme: &view.theme,
         scale: view.scale,
     };
+    let mut document = parsed.clone();
+    if scroll != [0., 0.] {
+        document
+            .set_viewport_scroll(scroll)
+            .map_err(Error::Render)?;
+    }
     let HostFrame {
         layout,
         fonts,
         frame,
         styles,
-    } = render_host_frame(parsed.clone(), root, &opts, &axes).map_err(Error::Render)?;
+    } = render_host_frame(document, root, &opts, &axes).map_err(Error::Render)?;
     Ok(Snapshot {
         text: text::Model::build(&parsed.dom, &layout.layout_dump.root, &styles),
         version,
@@ -149,6 +161,17 @@ pub struct Session {
 impl Session {
     /// 仅接受宿主为当前内容指定的资源目录。脚本关闭，加载失败不改变已发布状态。
     pub fn load(&mut self, html: &str, root: &Path, view: View) -> Result<Version, Error> {
+        self.load_with(html, root, view, |s| Ok(s.version))
+    }
+
+    // 帧的序列化和绘制也可能失败。在产出回复之前始终保留上一版。
+    fn load_with<T>(
+        &mut self,
+        html: &str,
+        root: &Path,
+        view: View,
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         if self.closed {
             return Err(Error::Closed);
         }
@@ -162,14 +185,15 @@ impl Session {
             revision: 0,
         };
         let parsed = DomTree::parse_document_scripting(html, false);
-        let snapshot = render(&parsed, &root, view, version)?;
+        let snapshot = render(&parsed, &root, view, version, [0., 0.])?;
+        let reply = prepare(&snapshot)?;
         self.document = Some(Document {
             parsed,
             root,
             snapshot,
         });
         self.inputs.clear();
-        Ok(version)
+        Ok(reply)
     }
 
     fn current(&self, version: Version) -> Result<&Document, Error> {
@@ -189,18 +213,69 @@ impl Session {
 
     /// 复用解析后的文档。新快照成功后才废弃旧坐标系的事件。
     pub fn reflow(&mut self, version: Version, view: View) -> Result<Version, Error> {
+        self.reflow_with(version, view, |s| Ok(s.version))
+    }
+
+    fn reflow_with<T>(
+        &mut self,
+        version: Version,
+        view: View,
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let doc = self.current(version)?;
         if view == doc.snapshot.view {
-            return Ok(version);
+            return prepare(&doc.snapshot);
         }
+        let scroll = if view.writing_mode == doc.snapshot.view.writing_mode {
+            doc.snapshot.layout.script_geometry.viewport_scroll
+        } else {
+            [0., 0.]
+        };
+        self.update(version, view, scroll, prepare)
+    }
+
+    /// 视口绝对坐标，竖排从右向左的 x 范围为负数。沿用排版端的滚动原点。
+    pub fn scroll_to(&mut self, version: Version, offset: [f64; 2]) -> Result<Version, Error> {
+        self.scroll_with(version, offset, |s| Ok(s.version))
+    }
+
+    fn scroll_with<T>(
+        &mut self,
+        version: Version,
+        mut offset: [f64; 2],
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let snap = self.snapshot(version)?;
+        let geometry = &snap.layout.script_geometry;
+        for (value, [min, max]) in offset.iter_mut().zip(geometry.viewport_scroll_range) {
+            if !value.is_finite() {
+                return Err(Error::InvalidPoint);
+            }
+            *value = value.clamp(min, max);
+        }
+        if offset == geometry.viewport_scroll {
+            return prepare(snap);
+        }
+        self.update(version, snap.view.clone(), offset, prepare)
+    }
+
+    fn update<T>(
+        &mut self,
+        version: Version,
+        view: View,
+        scroll: [f64; 2],
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let doc = self.current(version)?;
         let next = Version {
             revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
             ..version
         };
-        let snapshot = render(&doc.parsed, &doc.root, view, next)?;
+        let snapshot = render(&doc.parsed, &doc.root, view, next, scroll)?;
+        let reply = prepare(&snapshot)?;
         self.document.as_mut().ok_or(Error::Empty)?.snapshot = snapshot;
         self.inputs.clear();
-        Ok(next)
+        Ok(reply)
     }
 
     pub fn enqueue(&mut self, version: Version, input: Input) -> Result<(), Error> {
@@ -291,6 +366,31 @@ mod tests {
         assert_eq!(v.document, next.document);
         assert_eq!(s.next_input(next), Ok(None));
         assert_eq!(s.enqueue(v, TAP), Err(Error::Stale));
+    }
+
+    #[test]
+    fn failed_frame_encoding_does_not_publish_a_revision() {
+        let mut session = Session::default();
+        let old = load(&mut session);
+        session.enqueue(old, TAP).unwrap();
+        fn fail(_: &Snapshot) -> Result<(), Error> {
+            Err(Error::Render("模拟编码失败".into()))
+        }
+        assert!(session
+            .reflow_with(
+                old,
+                View {
+                    font_size: 26.,
+                    ..View::default()
+                },
+                fail
+            )
+            .is_err());
+        assert!(session
+            .load_with("replace", Path::new("."), View::default(), fail)
+            .is_err());
+        assert_eq!(session.snapshot(old).unwrap().view, View::default());
+        assert_eq!(session.next_input(old), Ok(Some(TAP)));
     }
 
     #[test]

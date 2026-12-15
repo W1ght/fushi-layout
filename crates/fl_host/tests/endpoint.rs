@@ -1,0 +1,114 @@
+use fl_host::{
+    endpoint::{Endpoint, PROTOCOL},
+    Error,
+};
+use serde_json::{json, Value};
+use std::path::Path;
+fn call(host: &mut Endpoint, request: Value) -> Result<fl_host::endpoint::Reply, Error> {
+    host.dispatch(PROTOCOL, &serde_json::to_vec(&request).unwrap())
+}
+fn settings(size: u32, mode: &str) -> Value {
+    json!({"width":320,"height":380,"dpr":1,"font_size":size,"writing_mode":mode,"theme":"light"})
+}
+#[test]
+fn load_reflow_hit_and_search_on_the_same_session() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut host = Endpoint::new(&dir).unwrap();
+    let html = r#"<!doctype html><html data-fl-flow="neutral"><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-japanese);margin:0}</style><p>東京へ。東京へ。</p><p>続き</p>"#;
+    let a = call(
+        &mut host,
+        json!({"op":"load","html":html,"view":settings(16,"horizontal-tb")}),
+    )
+    .unwrap();
+    assert!(a.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let v = json!({"document":a.metadata["document"],"revision":0});
+    assert_eq!(a.metadata["semantics"][0]["label"], "東京へ。東京へ。");
+    let mark = call(&mut host, json!({"op":"search","version":v,"query":"東京"})).unwrap();
+    assert!(mark.png.is_empty());
+    assert_eq!(mark.metadata["matches"], 2);
+    assert_eq!(mark.metadata["overlay"].as_array().unwrap().len(), 6);
+    let split = call(&mut host, json!({"op":"search","version":v,"query":"。続"})).unwrap();
+    assert_eq!(split.metadata["matches"], 0);
+    let r = &mark.metadata["overlay"][1]["rect"];
+    let hit=call(&mut host,json!({"op":"hit","version":v,"x":r["x"].as_f64().unwrap()+2.,"y":r["y"].as_f64().unwrap()+3.})).unwrap();
+    assert_eq!(hit.metadata["caret"]["offset"], 0);
+    assert_eq!(hit.metadata["matches"], 1);
+    let b = call(
+        &mut host,
+        json!({"op":"reflow","version":v,"view":settings(22,"vertical-rl")}),
+    )
+    .unwrap();
+    assert_ne!(a.png, b.png);
+    assert_eq!(a.metadata["document"], b.metadata["document"]);
+    assert_eq!(b.metadata["revision"], 1);
+    assert_eq!(
+        call(&mut host, json!({"op":"frame","version":v})).err(),
+        Some(Error::Stale)
+    );
+    let new = json!({"document":a.metadata["document"],"revision":1});
+    let mut large = settings(22, "vertical-rl");
+    large["width"] = json!(120000);
+    assert_eq!(
+        call(&mut host, json!({"op":"reflow","version":new,"view":large})).err(),
+        Some(Error::InvalidView)
+    );
+    assert_eq!(
+        call(&mut host, json!({"op":"frame","version":new}))
+            .unwrap()
+            .png,
+        b.png
+    );
+    call(&mut host, json!({"op":"close"})).unwrap();
+    assert_eq!(
+        call(&mut host, json!({"op":"frame","version":new})).err(),
+        Some(Error::Closed)
+    );
+}
+
+#[test]
+fn reject_unsupported_protocol_and_root_override() {
+    let mut host = Endpoint::new(Path::new(".")).unwrap();
+    assert_eq!(
+        host.dispatch(0, b"{}").err(),
+        Some(Error::UnsupportedVersion)
+    );
+    assert_eq!(
+        host.dispatch(PROTOCOL, b"{").err(),
+        Some(Error::InvalidRequest)
+    );
+    assert_eq!(
+        call(
+            &mut host,
+            json!({"op":"load","html":"","root":"..","view":settings(20,"vertical-rl")})
+        )
+        .err(),
+        Some(Error::InvalidRequest)
+    );
+}
+
+#[test]
+fn scrolling_updates_geometry_pixels_and_rejects_stale_coordinates() {
+    let mut host = Endpoint::new(Path::new(".")).unwrap();
+    let html = r#"<!doctype html><style>body{margin:0}div{height:600px;background:red}section{height:180px;background:green}</style><div></div><section></section>"#;
+    let first = call(
+        &mut host,
+        json!({"op":"load","html":html,"view":settings(16,"horizontal-tb")}),
+    )
+    .unwrap();
+    let v = json!({"document":first.metadata["document"],"revision":0});
+    let bottom = call(
+        &mut host,
+        json!({"op":"scroll","version":v,"x":0,"y":99999}),
+    )
+    .unwrap();
+    assert_eq!(bottom.metadata["scroll"], json!([0., 400.]));
+    assert_ne!(bottom.png, first.png);
+    assert_eq!(bottom.metadata["revision"], 1);
+    assert_eq!(
+        call(&mut host, json!({"op":"scroll","version":v,"x":0,"y":0})).err(),
+        Some(Error::Stale)
+    );
+    let next = json!({"document":v["document"],"revision":1});
+    let top = call(&mut host, json!({"op":"scroll","version":next,"x":0,"y":0})).unwrap();
+    assert_eq!(top.png, first.png);
+}

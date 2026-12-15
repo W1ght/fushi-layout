@@ -11,9 +11,11 @@ publish = false
 unicode-segmentation.workspace = true
 fl_tree = { path = "../fl_tree" }
 fl_engine = { path = "../fl_engine" }
+serde_json.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+base64 = "0.22"
 
 [lints]
 workspace = true

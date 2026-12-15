@@ -30,18 +30,13 @@ fn main() -> Result<(), String> {
         let overlay = session
             .overlay_commands(v, &layers)
             .map_err(|e| format!("{e:?}"))?;
-        let entries:Vec<_>=snap.text.semantics.iter().map(|e|{
-            use fl_host::semantics::Role;
-            let (role,level)=match e.role{
-                Role::Text=>("text",0),Role::Heading(n)=>("heading",n),Role::Link=>("link",0),Role::Image=>("image",0)
-            };
-            serde_json::json!({"role":role,"level":level,"label":e.label,"path":e.path,"rect":e.bounds})
-        }).collect();
-        let data = serde_json::json!({
-            "semantics":entries,
-            "document":v.document,"revision":v.revision,"schema":snap.frame.schema,
-            "viewport":snap.frame.viewport,"dpr":snap.frame.dpr,"overlay":overlay,
-        });
+        let mut data = snap.metadata();
+        data["overlay"] = serde_json::json!(overlay);
+        fs::write(
+            out.join(format!("{name}.png")),
+            snap.png().map_err(|e| format!("{e:?}"))?,
+        )
+        .map_err(|e| e.to_string())?;
         fs::write(
             out.join(format!("{name}.json")),
             serde_json::to_vec(&data).map_err(|e| e.to_string())?,

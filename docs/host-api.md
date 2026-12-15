@@ -10,8 +10,9 @@
 |---|---|---|
 | load(html, root, view) | HTML5 解析一次，返回进程内唯一文档代号及修订号 0 | 仅宿主可指定每本文档的资源目录。无效目录或渲染错误保持旧状态 |
 | reflow(version, view) | 复用解析树，统一更新宽高、字号、行高、主题、书写方向、缩放和 DPR | 视图相同不重排。成功换帧才递增修订号并清空旧坐标事件 |
+| scroll_to(version, offset) | 使用现有视口滚动原点，夹取后重排。固定元素按引擎规则保留位置 | 越界夹取，非有限数报错，无变化保留版本。切换书写方向时回到新原点 |
 | snapshot(version) | 只读借用同次排版的几何、滚动范围、字体和 fl-display 帧 | 拒绝空会话、跨窗口、旧版本和已关闭请求，借用期间不能销毁 |
-| enqueue / next_input | 按序接收或取出点击与滚动量 | 非有限坐标、队列超过 256 项返回错误。暂不执行脚本或滚动 |
+| enqueue / next_input | 按序接收或取出点击与滚动量 | 非有限坐标、队列超过 256 项返回错误。仅接收输入，视口移动通过 scroll_to 显式提交 |
 | hit(version, x, y) | 沿现有 HitMap 取变换和裁剪后的最上层元素、链接、图片及字素起点 | 视口外返回空，非有限输入报错，不自动导航 |
 | snapshot.text | 基文和注音分别映射到 UTF-16 字素起点，可取范围矩形、Unicode 句界和 HTML 语义段落 | 省略无矩形字素，br 用合成换行。已核对浏览器插入点与跨栏样例，混合双向文字尚待验证 |
 | overlay_commands / highlighted_frame | 按每层 UTF-16 范围、正文或注音通道及 RGBA 生成独立高亮或完整帧 | 字素内偏移、越界与过期版本整批拒绝。同层共享透明度，移除后原文档和原帧不变 |
@@ -41,3 +42,9 @@
 令 `FL_CHROME` 指向安装的 chrome-headless-shell，在仓库根目录运行 `node conformance/fonts/fetch_fonts.mjs` 和 `cargo test -p fl_host --test browser_caret -- --ignored`。普通单测不启动浏览器，须另跑这条命令。Windows Chrome for Testing 158、DirectWrite，横排、日文竖排 ruby 基文与注音、跨栏四组共 27 个字素矩形和 54 个文内插入点通过。每个字素在行进方向 20% 和 80% 处各取一次 `caretPositionFromPoint`，按 DOM 路径和 UTF-16 偏移比对，范围取 `Range.getClientRects`，矩形沿用 1/64 CSS px。真实字体加载来自同一份锁定 CSS。
 
 `hit.position` 表示命中字素的起点，`hit.caret` 表示靠近的编辑边界。后者按级联书写方向、文本组合和基础方向选取，尚未覆盖混合双向文本的重排层级、旋转变换下的斜边以及行外空白处的最近光标。高亮沿用视口矩形，尚未恢复祖先任意裁剪路径。不得据此宣称阅读器选区或最终画面完成验收。
+
+## 安全 Rust 命令层与桌面试验
+
+`Endpoint::dispatch` 接收协议版本 1 和 UTF-8 JSON 请求。load 由调用方提供 HTML 与 view，资源根只在端点创建时指定。reflow、scroll、frame、search、hit 和 highlight 都要传入 document 与 revision，旧版拒绝。静态会话关闭脚本。close 释放文档。一次请求上限 1 MiB，限制 DPR、字号和视口面积；这些上限不能代替不可信内容的完整沙箱。
+
+加载、重排和滚动在绘制、PNG 编码成功后才发布快照。返回元数据和 PNG，搜索、点击与选区只回传覆盖层，减少重复绘制。搜索按字素边界匹配，不跨语义段。桌面试验用一行一条 JSON 的标准流传输，PNG 经 Base64 包装。正式 C ABI 的句柄、所有权、错误码和跨端测试仍需按 #145 实施。进程桥不计作 ABI 通过。
