@@ -18,6 +18,7 @@ import base64
 import io
 import struct
 import sys
+from pathlib import Path
 
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
@@ -348,12 +349,23 @@ p {{ margin: 0 0 4px; }}
 """
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def output_path(arg: str) -> Path:
+    """输出只允许写到仓库内的 .html 文件（语料目录等），拒绝 `..` 或绝对路径逃出仓库。"""
+    out = (Path.cwd() / arg).resolve()
+    if out.suffix != ".html" or not out.is_relative_to(REPO_ROOT):
+        sys.exit(f"输出必须是仓库 {REPO_ROOT} 内的 .html 文件：{arg}")
+    return out
+
+
 def main():
     if len(sys.argv) != 2:
-        sys.exit("用法：python tools/bitmap_glyph_fonts.py <输出 HTML>")
+        sys.exit("用法：python tools/bitmap_glyph_fonts.py <仓库内的输出 HTML>")
+    out = output_path(sys.argv[1])
     html = PAGE.format(cbdt=data_url(cbdt_font()), sbix=data_url(sbix_font()), gray=data_url(gray_font()))
-    with open(sys.argv[1], "w", encoding="utf-8", newline="\n") as f:
-        f.write(html)
+    out.write_text(html, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
