@@ -376,6 +376,73 @@ pub(crate) fn wave(thickness: f64) -> (f64, f64) {
     (wavelength, control)
 }
 
+/// 波浪线路径的段数上限（防止异常长度展开过多段）。
+const WAVE_MAX_SEGMENTS: usize = 1 << 16;
+
+/// 波浪线中线上各三次曲线段的 `(中点, 终点)`：从 `from` 起每段一个周期，直到起点不小于
+/// `until`。三处绘制（横排、竖排、Windows 瓦片）共用这一条曲线（Blink `MakeWave`）。
+pub(crate) fn wave_segments(
+    from: f64,
+    until: f64,
+    period: f64,
+) -> impl Iterator<Item = (f64, f64)> {
+    let mut x = from;
+    std::iter::from_fn(move || {
+        if !(x < until) {
+            return None;
+        }
+        let mid = x + period / 2.;
+        x += period;
+        Some((mid, x))
+    })
+    .take(WAVE_MAX_SEGMENTS)
+}
+
+/// 把波浪线写成 SVG 路径：中线在横坐标（竖排为纵坐标）`center`，首个控制点偏离中线
+/// `control`（第二个控制点反向），行内方向从 `from` 到 `until`。`vertical` 时行内方向为 y。
+pub(crate) fn write_wave_path(
+    d: &mut String,
+    from: f64,
+    until: f64,
+    period: f64,
+    center: f64,
+    control: f64,
+    vertical: bool,
+) {
+    use std::fmt::Write;
+    let (c1, c2) = (center + control, center - control);
+    if vertical {
+        let _ = write!(d, "M{center} {from}");
+        for (mid, end) in wave_segments(from, until, period) {
+            let _ = write!(d, "C{c1} {mid} {c2} {mid} {center} {end}");
+        }
+    } else {
+        let _ = write!(d, "M{from} {center}");
+        for (mid, end) in wave_segments(from, until, period) {
+            let _ = write!(d, "C{mid} {c1} {mid} {c2} {end} {center}");
+        }
+    }
+}
+
+/// 兼容显示列表用法向笔宽切片近似波浪线时的切片长度（`length` 为要覆盖的行内长度）。
+pub(crate) fn wave_slice_step(period: f64, length: f64) -> f64 {
+    (period / 24.).clamp(0.25, 0.5).max(length / 8192.)
+}
+
+/// 行内位置 `at` 起、长 `step` 的切片：相对中线的偏移（朝首个控制点一侧为正）与沿法向
+/// 换算的笔宽。相位以 `origin` 为零点；三次曲线的振幅为控制点距离的 `1/(2√3)`。
+pub(crate) fn wave_slice(at: f64, step: f64, origin: f64, thickness: f64) -> (f64, f64) {
+    let (period, control) = wave(thickness);
+    let amplitude = control / (2. * libm::sqrt(3.));
+    let frequency = std::f64::consts::TAU / period;
+    let phase = (at + step / 2. - origin) * frequency;
+    let slope = amplitude * frequency * libm::cos(phase);
+    (
+        libm::sin(phase) * amplitude,
+        thickness * libm::hypot(slope, 1.),
+    )
+}
+
 /// 波浪带相对路径原点（中线在 +0.5）的上下界：三次曲线的极值为
 /// 控制点距离的 `1/(2√3)`，加上半个笔宽后向外取整（Blink `ComputeWavyPatternRect`）。
 pub(crate) fn wavy_band(thickness: f64) -> (f64, f64) {

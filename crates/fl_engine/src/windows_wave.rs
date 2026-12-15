@@ -14,20 +14,20 @@ impl Tile {
         if !(0.0..=128.).contains(&thickness) || thickness == 0. {
             return None;
         }
-        let t = thickness.max(1.);
-        let period = 2. * (2. * t).floor() + 3.;
-        let amplitude = (3. * t).floor() + 1.5;
+        // 与横排 / 竖排绘制同一条曲线（`decoration_geometry::wave`、`wave_segments`）。
+        let (period, control) = super::geometry::wave(f64::from(thickness));
         // 周期两端各多绘一段，裁取中段，避免接缝处出现端帽。
+        let (from, until) = (-period, 2. * period);
         let mut path = PathBuilder::new();
-        path.move_to((-period, 0.5));
-        for start in [-period, 0., period] {
-            let mid = start + period * 0.5;
+        path.move_to((from as f32, 0.5));
+        for (mid, end) in super::geometry::wave_segments(from, until, period) {
             path.cubic_to(
-                (mid, 0.5 + amplitude),
-                (mid, 0.5 - amplitude),
-                (start + period, 0.5),
+                (mid as f32, (0.5 + control) as f32),
+                (mid as f32, (0.5 - control) as f32),
+                (end as f32, 0.5),
             );
         }
+        let period = period as f32;
         let curve = path.detach();
         let mut brush = Paint::default();
         brush
@@ -44,20 +44,16 @@ impl Tile {
         let height = bounds.bottom.ceil() - top;
         let size = Rect::from_wh(period, height);
         // 将同一段曲线变换到图案的局部坐标，目标端只需录制一次透明度蒙版。
-        use std::fmt::Write;
-        let y = 0.5 - top;
-        let mut path = format!("M{} {y}", -period);
-        for x in [-period, 0., period] {
-            let m = x + period / 2.;
-            write!(
-                path,
-                "C{m} {} {m} {} {} {y}",
-                y + amplitude,
-                y - amplitude,
-                x + period
-            )
-            .ok()?;
-        }
+        let mut path = String::new();
+        super::geometry::write_wave_path(
+            &mut path,
+            from,
+            until,
+            f64::from(period),
+            f64::from(0.5 - top),
+            control,
+            false,
+        );
         Some(Self { path, top, size })
     }
 

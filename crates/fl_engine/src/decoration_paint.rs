@@ -271,19 +271,15 @@ impl Vector {
                 // Blink `MakeWave` 与 `WavyCenterlinePath`：首个控制点总在中线下方，
                 // 上划线不翻转曲线方向。
                 let (period, control) = geometry::wave(line.width);
-                let mut x = -((self.left - line.left).rem_euclid(period)) - period;
-                write!(path, "M{x} {half}").ok()?;
-                while x < width + period {
-                    let mid = x + period / 2.;
-                    x += period;
-                    write!(
-                        path,
-                        "C{mid} {} {mid} {} {x} {half}",
-                        half + control,
-                        half - control
-                    )
-                    .ok()?;
-                }
+                geometry::write_wave_path(
+                    &mut path,
+                    -((self.left - line.left).rem_euclid(period)) - period,
+                    width + period,
+                    period,
+                    half,
+                    control,
+                    false,
+                );
                 // 重复波形的笔宽间距先吸附到设备像素；路径本身保留原始粗细。
                 // 删除线的波浪不偏移；中线位于路径原点下方半像素。
                 let spacing = (line.width * dpr).round() / dpr;
@@ -589,23 +585,19 @@ impl Stroke {
                 }
             }
             Pattern::Wavy => {
-                // 从 Blink 的波长和控制点推导：三次曲线的振幅为控制点距离的 1/(2√3)。
-                let (period, control) = geometry::wave(self.width);
-                let amplitude = control / (2. * libm::sqrt(3.));
+                // 从 Blink 的波长和控制点推导（见 `geometry::wave_slice`）。
+                let (period, _) = geometry::wave(self.width);
                 let center = self.y + self.wavy_offset + 0.5;
                 // 在局部切线上按法向笔宽求竖直切片，避免波峰附近变粗、斜段变细。
-                let step = (period / 24.).clamp(0.25, 0.5).max(length / 8192.);
-                let frequency = std::f64::consts::TAU / period;
+                let step = geometry::wave_slice_step(period, length);
                 let first = ((left - self.left) / step).floor() as usize;
                 for i in first..8192 {
                     let x = self.left + i as f64 * step;
                     if x >= right {
                         break;
                     }
-                    let phase = (x + step / 2. - self.left) * frequency;
-                    let y = center + libm::sin(phase) * amplitude;
-                    let slope = amplitude * frequency * libm::cos(phase);
-                    let span = self.width * libm::hypot(slope, 1.);
+                    let (offset, span) = geometry::wave_slice(x, step, self.left, self.width);
+                    let y = center + offset;
                     emit(x, x + step, y - span / 2., span);
                 }
             }

@@ -236,27 +236,22 @@ fn rule(
             let center = line_over - (line.offset + line.wavy_offset + 0.5);
             let (band_top, band_bottom) = geometry::wavy_band(t);
             let half = (-band_top).max(band_bottom).ceil() + 1.;
-            let amplitude = control / (2. * libm::sqrt(3.));
             for (a, b) in segments {
                 let height = b - a;
                 if !(height > 0. && height <= 16384.) || half > 128. {
                     continue;
                 }
                 // 相位以整段起点为原点，缺口不重置相位。
-                let mut y = -((a - top).rem_euclid(period)) - period;
-                let mut d = format!("M{half} {y}");
-                for _ in 0..8192 {
-                    if y >= height + period {
-                        break;
-                    }
-                    let mid = y + period / 2.;
-                    y += period;
-                    d.push_str(&format!(
-                        "C{} {mid} {} {mid} {half} {y}",
-                        half - control,
-                        half + control
-                    ));
-                }
+                let mut d = String::new();
+                geometry::write_wave_path(
+                    &mut d,
+                    -((a - top).rem_euclid(period)) - period,
+                    height + period,
+                    period,
+                    half,
+                    -control,
+                    true,
+                );
                 let body = format!(
                     r#"<path d="{d}" fill="none" stroke="{}" stroke-width="{t}" stroke-opacity="{}"/>"#,
                     hex(color),
@@ -264,17 +259,14 @@ fn rule(
                 );
                 // 兼容列表以法向笔宽的横向切片近似曲线。
                 let mut rects = Vec::new();
-                let step = (period / 24.).clamp(0.25, 0.5).max(height / 8192.);
-                let frequency = std::f64::consts::TAU / period;
+                let step = geometry::wave_slice_step(period, height);
                 let mut s = a;
                 for _ in 0..8192 {
                     if s >= b {
                         break;
                     }
-                    let phase = (s + step / 2. - top) * frequency;
-                    let x = center - libm::sin(phase) * amplitude;
-                    let slope = amplitude * frequency * libm::cos(phase);
-                    let span = t * libm::hypot(slope, 1.);
+                    let (offset, span) = geometry::wave_slice(s, step, top, t);
+                    let x = center - offset;
                     rects.push(DisplayItem::TextDecoration {
                         x: x - span / 2.,
                         y: s,
