@@ -48,6 +48,7 @@ pub struct RunOutcome {
     pub case_id: String,
     pub variant: String,
     pub passed: bool,
+    pub quality: Option<diff::Quality>,
     pub mismatch_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -60,6 +61,8 @@ pub struct RunOutcome {
 pub struct BatchReport {
     pub total_runs: usize,
     pub passed_runs: usize,
+    pub q1_geometry_runs: usize,
+    pub q2_passed_runs: usize,
     pub failed_runs: usize,
     pub ratchet: Ratchet,
     pub failures: Vec<RunOutcome>,
@@ -304,6 +307,8 @@ pub fn run_batch(
     }
 
     let mut total_runs: usize = 0;
+    let mut q1_geometry_runs = 0;
+    let mut q2_passed_runs = 0;
     let mut passed_runs: usize = 0;
     let mut failures: Vec<RunOutcome> = Vec::new();
     let mut case_errors: Vec<CaseError> = Vec::new();
@@ -339,6 +344,10 @@ pub fn run_batch(
             let actual_path = actual_dir.join(case_stem).join(format!("{variant}.json"));
             let outcome =
                 compare_single(&case.case_id, &variant, &ref_path, &actual_path, tolerance);
+            if let Some(quality) = outcome.quality {
+                q1_geometry_runs += usize::from(quality.q1_geometry);
+                q2_passed_runs += usize::from(quality.q2);
+            }
             let passed = outcome.passed;
             if passed {
                 passed_runs += 1;
@@ -360,6 +369,8 @@ pub fn run_batch(
     Ok(BatchReport {
         total_runs,
         passed_runs,
+        q1_geometry_runs,
+        q2_passed_runs,
         failed_runs: total_runs - passed_runs,
         ratchet: Ratchet { cells },
         failures,
@@ -381,6 +392,7 @@ fn compare_single(
                 case_id: case_id.to_owned(),
                 variant: variant.to_owned(),
                 passed: false,
+                quality: None,
                 mismatch_count: 0,
                 error: Some(msg),
                 first_mismatch: None,
@@ -394,6 +406,7 @@ fn compare_single(
                 case_id: case_id.to_owned(),
                 variant: variant.to_owned(),
                 passed: false,
+                quality: None,
                 mismatch_count: 0,
                 error: Some(msg),
                 first_mismatch: None,
@@ -401,6 +414,12 @@ fn compare_single(
         }
     };
     let mismatches = diff::compare(&ref_dump, &actual_dump, tolerance);
+    let quality = Some(diff::quality(
+        &ref_dump,
+        &actual_dump,
+        tolerance,
+        &mismatches,
+    ));
     let passed = mismatches.is_empty();
     let mismatch_count = mismatches.len();
     let first_mismatch = mismatches.into_iter().next();
@@ -408,6 +427,7 @@ fn compare_single(
         case_id: case_id.to_owned(),
         variant: variant.to_owned(),
         passed,
+        quality,
         mismatch_count,
         error: None,
         first_mismatch,
