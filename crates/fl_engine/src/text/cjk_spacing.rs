@@ -251,10 +251,23 @@ fn is_gc_mark(ch: char) -> bool {
     GeneralCategoryGroup::Mark.contains(maps::general_category().get(ch))
 }
 
+/// 判断相邻字素间是否存在自动间距机会，组合标记不单独参与分类。
+pub(crate) fn autospace_boundary(left: &str, right: &str, is_chinese: bool) -> bool {
+    let Some(a) = left.chars().rev().find(|&c| !is_gc_mark(c)) else {
+        return false;
+    };
+    let Some(b) = right.chars().find(|&c| !is_gc_mark(c)) else {
+        return false;
+    };
+    let classify = |c: char| resolve_conditional(east_asian_spacing_type(c), is_chinese);
+    use EastAsianSpacing::{Narrow, Wide};
+    matches!((classify(a), classify(b)), (Wide, Narrow) | (Narrow, Wide))
+}
+
 /// 求一段同样式文本内需要插入 `text-autospace` 间距的位置（Blink `TextAutoSpace::Apply`）。
 ///
 /// 返回 `text` 内的字节偏移 `o`（`0 < o <= text.len()`），表示把间距加在 `text[..o]` 最后一个
-/// 字素的前进量上（LTR 时边界间距归前一项）。`o == text.len()` 是本段与 `next` 之间的边界，
+/// 字素的前进量上（跨项的最终归属由布局层按文本项游标调整）。`o == text.len()` 是本段与 `next` 之间的边界，
 /// 调用方须确认 `next` 所在的项同样启用了 `text-autospace`。段首与前文的边界归前一段，这里
 /// 不返回。组合标记（gc=M）跳过，不改变前一个字符的类别。
 pub(crate) fn autospace_offsets(text: &str, next: Option<char>, is_chinese: bool) -> Vec<usize> {
@@ -281,6 +294,26 @@ pub(crate) fn autospace_offsets(text: &str, next: Option<char>, is_chinese: bool
         is_last_wide = is_wide;
     }
     out
+}
+
+/// 间距属于右侧文本项时，移动簇的首个字形原点，同时增加前进量。
+/// 后续字形会由光标自然平移，不能再次移动。
+pub(crate) fn leading_autospace(
+    run: &mut crate::text::ShapedRun,
+    offset: usize,
+    spacing: f64,
+    vertical: bool,
+) {
+    if let Some(g) = run.glyphs.iter_mut().find(|g| g.cluster_byte == offset) {
+        if vertical {
+            g.y_offset -= spacing;
+            g.y_advance -= spacing;
+        } else {
+            g.x_offset += spacing;
+            g.x_advance += spacing;
+        }
+        run.total_advance += spacing;
+    }
 }
 
 /// 把 `autospace_offsets` 求得的间距加到整形结果上（Blink `ShapeResult::ApplyTextAutoSpacing`）：

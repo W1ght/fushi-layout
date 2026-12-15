@@ -2583,3 +2583,31 @@ fn percent_translate_scale_and_transform_origin() {
     assert_eq!(rect("1/6"), (0.0, 186.0, 180.0, 45.0));
     assert_eq!(rect("1/6/0"), (30.0, 186.0, 60.0, 30.0));
 }
+
+/// 跨过禁用自动间距的文本和无机会的中间项，空隙随右侧数字进入新盒。
+#[test]
+fn autospace_tracks_the_owning_text_item_across_disabled_runs() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-japanese);text-autospace:normal}p{margin:0}.off{text-autospace:no-autospace}</style><body><p>山<span class="off">abc</span>林<b>123</b>海</p><p>林<b>123</b>海</p>"#;
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    for backend in [
+        GlyphMetricsBackend::FreeType,
+        GlyphMetricsBackend::DirectWrite,
+    ] {
+        let d = with_backend(backend, || {
+            render_html(html, &fonts, &unit_opts("unit/spacing.html"))
+        })
+        .unwrap()
+        .layout_dump;
+        let after_disabled = node(&d, "1/0");
+        let direct = node(&d, "1/1");
+        let left = after_disabled.texts[1].clusters[0].rects[0].width;
+        let first = direct.texts[0].clusters[0].rects[0].width;
+        // 两种平台的标称前进量经 LayoutUnit 吸附后不同，间距归属转移恰好 1/8 em。
+        assert_eq!(first - left, 2.);
+        assert_eq!(
+            after_disabled.children[1].rect.width - direct.children[0].rect.width,
+            2.
+        );
+    }
+}

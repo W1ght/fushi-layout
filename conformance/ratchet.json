@@ -333,7 +333,7 @@
       "total": 6
     },
     "han-simplified/text-autospace": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "han-simplified/vertical": {
@@ -373,7 +373,7 @@
       "total": 6
     },
     "han-traditional/text-autospace": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "han-traditional/vertical": {
@@ -477,7 +477,7 @@
       "total": 6
     },
     "japanese/text-autospace": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "japanese/text-orientation": {
