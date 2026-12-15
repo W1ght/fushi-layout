@@ -129,6 +129,9 @@ pub(crate) struct Extras {
     pub(crate) preserve_3d: bool,
     pub(crate) will_change_position: bool,
     pub(crate) will_change_contain: bool,
+    /// `container-type` 隐含的包含（级联收尾时由 [`ComputedStyle::finish_overflow_extras`]
+    /// 写入；不进 `contain` 的计算值）。
+    pub(crate) container_contain: u8,
 }
 
 impl Extras {
@@ -136,7 +139,7 @@ impl Extras {
     /// `content-visibility` 非 visible 时追加 style + layout + paint；
     /// 跳过内容时追加 size（由布局侧判断是否跳过）。
     pub(crate) fn effective_contain(&self) -> u8 {
-        let mut c = self.contain;
+        let mut c = self.contain | self.container_contain;
         if self.content_visibility != ContentVisibility::Visible {
             c |= CONTAIN_STYLE | CONTAIN_LAYOUT | CONTAIN_PAINT;
         }
@@ -185,7 +188,8 @@ impl ComputedStyle {
     }
 
     pub(crate) fn contains_inline_size(&self) -> bool {
-        self.overflow_ext.contain & CONTAIN_INLINE_SIZE != 0 && self.eligible_for_size_containment()
+        self.overflow_ext.effective_contain() & CONTAIN_INLINE_SIZE != 0
+            && self.eligible_for_size_containment()
     }
 
     /// Blink `LayoutObject::ComputeIsFixedContainer`（文档根元素另行排除）：
@@ -245,8 +249,20 @@ impl ComputedStyle {
             self.flex_grow = x.box_flex;
             self.flex_shrink = x.box_flex;
         }
-        // 建立独立格式化上下文：layout / paint 包含（含 content-visibility 非 visible）。
-        if (self.contains_layout() || self.contains_paint())
+        // 尺寸查询容器（Blink `ComputedStyle::EffectiveContainment`）：`size` / `inline-size`
+        // 追加 style 包含与对应的尺寸包含，不含 layout 包含（不成为绝对定位的包含块）。
+        let size_container = match self.container.kind {
+            super::container_query::ContainerKind::Normal => 0,
+            super::container_query::ContainerKind::Size => CONTAIN_STYLE | CONTAIN_SIZE,
+            super::container_query::ContainerKind::InlineSize => {
+                CONTAIN_STYLE | CONTAIN_INLINE_SIZE
+            }
+        };
+        self.overflow_ext.container_contain = size_container;
+        // 建立独立格式化上下文：layout / paint 包含（含 content-visibility 非 visible），以及
+        // 尺寸查询容器（css-contain-3 §container-type：建立独立格式化上下文；Blink
+        // `LayoutBlock::CreatesNewFormattingContext` 的 `IsContainerForSizeContainerQueries`）。
+        if (self.contains_layout() || self.contains_paint() || size_container != 0)
             && matches!(
                 self.display,
                 Display::Block | Display::ListItem | Display::InlineBlock
