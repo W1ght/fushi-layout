@@ -101,15 +101,9 @@ pub(crate) fn render(run: &ColorGlyphRun<'_>) -> Option<Option<ColorImage>> {
     let Some(bounds) = bounds else {
         return Some(None);
     };
-    let left = libm::floorf(bounds.left()) as i32;
-    let top = libm::floorf(bounds.top()) as i32;
-    let right = libm::ceilf(bounds.right()) as i32;
-    let bottom = libm::ceilf(bounds.bottom()) as i32;
-    if left >= right || top >= bottom {
+    let Some((left, top, width, height)) = image_bounds(bounds) else {
         return Some(None);
-    }
-    let width = (right - left) as usize;
-    let height = (bottom - top) as usize;
+    };
     let palette: Vec<[u8; 4]> = run
         .font
         .color_palettes()
@@ -133,8 +127,10 @@ pub(crate) fn render(run: &ColorGlyphRun<'_>) -> Option<Option<ColorImage>> {
         transforms: vec![ctm],
         clips: vec![None],
         layers: Vec::new(),
+        work: 0,
     };
-    if color_glyph.paint(run.coords, &mut canvas).is_err() {
+    // 超出工作量预算的字形放弃绘制（同绘制失败）。
+    if color_glyph.paint(run.coords, &mut canvas).is_err() || canvas.over_budget() {
         return None;
     }
     Some(Some(ColorImage {
@@ -143,6 +139,41 @@ pub(crate) fn render(run: &ColorGlyphRun<'_>) -> Option<Option<ColorImage>> {
         width,
         pixels: canvas.pixels,
     }))
+}
+
+/// 字形图的像素上限（4096 × 4096）。Skia 把大于图集尺寸的字形改走路径 / 绘制对象，不生成
+/// 这么大的掩码；这里逐字形生成位图，超出上限按空字形处理，避免巨额分配。
+const MAX_IMAGE_PIXELS: u64 = 1 << 24;
+
+/// 一枚字形全部填充、裁剪与图层合成累计处理的像素数上限。skrifa 的遍历最多访问 16384 个
+/// 节点（`MAX_NODES`），但每个节点都要扫一遍整张字形图；预算按 4096 次整图操作 × 上限面积
+/// 的 1/16 取值，正常字形（几十层、百像素见方）远达不到。
+const MAX_WORK_PIXELS: u64 = 1 << 32;
+
+/// 累计一次处理 `area` 像素的整图操作，返回累计量是否仍在 [`MAX_WORK_PIXELS`] 之内。
+fn charge_work(work: &mut u64, area: u64) -> bool {
+    *work = work.saturating_add(area);
+    *work <= MAX_WORK_PIXELS
+}
+
+/// `roundOut` 后的整数字形图边界 `(left, top, width, height)`；空或超出上限时为 `None`。
+///
+/// 对齐 Skia `SkScalerContext::SaturateGlyphBounds`：左上角饱和到 int16，宽高饱和到 uint16
+/// （`SkGlyph` 的字段宽度）。宽高按 i64 求差，极大的边界不会在 i32 上溢出。
+fn image_bounds(bounds: tiny_skia::Rect) -> Option<(i32, i32, usize, usize)> {
+    // f32 → i64 的 `as` 转换饱和（NaN 为 0）。
+    let left = libm::floorf(bounds.left()) as i64;
+    let top = libm::floorf(bounds.top()) as i64;
+    let right = libm::ceilf(bounds.right()) as i64;
+    let bottom = libm::ceilf(bounds.bottom()) as i64;
+    let saturate_i16 = |v: i64| v.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
+    let saturate_u16 = |v: i64| v.clamp(0, i64::from(u16::MAX)) as usize;
+    let width = saturate_u16(right.saturating_sub(left));
+    let height = saturate_u16(bottom.saturating_sub(top));
+    if width == 0 || height == 0 || (width as u64) * (height as u64) > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    Some((saturate_i16(left), saturate_i16(top), width, height))
 }
 
 /// `SkMatrix::mapRect`：四角映射后取轴对齐包围盒。
@@ -286,6 +317,9 @@ struct Canvas<'a> {
     clips: Vec<Option<Vec<u8>>>,
     /// `saveLayer` 时压下的底层像素与恢复时的混合模式。
     layers: Vec<(Vec<u8>, CompositeMode)>,
+    /// 已处理的像素数（每次填充、裁剪、图层各计整张图）；超过 [`MAX_WORK_PIXELS`] 后
+    /// 其余操作都跳过，整枚字形按绘制失败处理。
+    work: u64,
 }
 
 /// 渐变的一种几何。
@@ -317,6 +351,15 @@ struct Gradient {
 }
 
 impl Canvas<'_> {
+    /// 记一次整图操作；预算用尽时返回 `false`，调用方跳过这次操作。
+    fn charge(&mut self) -> bool {
+        charge_work(&mut self.work, (self.width as u64) * (self.height as u64))
+    }
+
+    fn over_budget(&self) -> bool {
+        self.work > MAX_WORK_PIXELS
+    }
+
     fn ctm(&self) -> tiny_skia::Transform {
         *self
             .transforms
@@ -335,6 +378,11 @@ impl Canvas<'_> {
 
     /// `clipPath(path, AA)` 的交集：新覆盖率与旧裁剪逐像素 `SkMulDiv255Round`。
     fn push_clip_path(&mut self, path: Option<tiny_skia::Path>) {
+        if !self.charge() {
+            // 只保持栈平衡；整枚字形随后按失败丢弃。
+            self.clips.push(None);
+            return;
+        }
         let mut mask = match path {
             Some(p) => self.coverage(&p, self.ctm()),
             None => vec![0; self.width * self.height],
@@ -376,7 +424,7 @@ impl Canvas<'_> {
             mul_div255_round(unpremul[2], a),
             a,
         ];
-        let clip = self.clip().cloned();
+        let clip = self.clips.last().and_then(|c| c.as_deref());
         for i in 0..self.width * self.height {
             let mut aa = cover.as_ref().map_or(255, |c| u32::from(c[i]));
             if let Some(clip) = &clip {
@@ -404,7 +452,7 @@ impl Canvas<'_> {
 
     /// 渐变填充（光栅管线，f32 计算，SrcOver 后按覆盖率插值）。
     fn fill_gradient(&mut self, gradient: &Gradient, cover: Option<Vec<u8>>) {
-        let clip = self.clip().cloned();
+        let clip = self.clips.last().and_then(|c| c.as_deref());
         for y in 0..self.height {
             for x in 0..self.width {
                 let i = y * self.width + x;
@@ -435,6 +483,9 @@ impl Canvas<'_> {
         cover: Option<Vec<u8>>,
         brush_transform: tiny_skia::Transform,
     ) {
+        if !self.charge() {
+            return;
+        }
         let (geometry, stops, extend) = match brush {
             Brush::Solid {
                 palette_index,
@@ -535,7 +586,7 @@ impl Canvas<'_> {
     /// `restore()` 合并 `saveLayer`：图层以混合模式画回底层，当前裁剪作覆盖率。
     fn pop_layer_into(&mut self, below: Vec<u8>, mode: CompositeMode) {
         let src = std::mem::replace(&mut self.pixels, below);
-        let clip = self.clip().cloned();
+        let clip = self.clips.last().and_then(|c| c.as_deref());
         for i in 0..self.width * self.height {
             let aa = clip.as_ref().map_or(255, |c| u32::from(c[i]));
             if aa == 0 {
@@ -613,6 +664,9 @@ impl ColorPainter for Canvas<'_> {
         let Some(path) = glyph_path(self.outlines, self.coords, glyph) else {
             return;
         };
+        if !self.charge() {
+            return;
+        }
         let cover = self.coverage(&path, self.ctm());
         let paint_transform = brush_transform
             .as_ref()
@@ -621,14 +675,27 @@ impl ColorPainter for Canvas<'_> {
     }
 
     fn push_layer(&mut self, composite_mode: CompositeMode) {
+        if !self.charge() {
+            // 空的底层表示没有真正分出图层（预算已用尽），恢复时什么也不做。
+            self.layers.push((Vec::new(), composite_mode));
+            return;
+        }
         let below = std::mem::replace(&mut self.pixels, vec![0; self.width * self.height * 4]);
         self.layers.push((below, composite_mode));
     }
 
     fn pop_layer(&mut self) {
-        if let Some((below, mode)) = self.layers.pop() {
-            self.pop_layer_into(below, mode);
+        let Some((below, mode)) = self.layers.pop() else {
+            return;
+        };
+        if below.is_empty() {
+            return;
         }
+        if !self.charge() {
+            self.pixels = below;
+            return;
+        }
+        self.pop_layer_into(below, mode);
     }
 }
 
@@ -1066,6 +1133,44 @@ pub(crate) fn blit_argb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_bounds_saturate_like_skia_and_reject_huge_canvases() {
+        let r = |l, t, rr, b| tiny_skia::Rect::from_ltrb(l, t, rr, b).unwrap();
+        assert_eq!(
+            image_bounds(r(-0.5, -10.2, 20.1, 3.)),
+            Some((-1, -11, 22, 14))
+        );
+        // 极大的边界：旧实现 `as i32` 饱和后 `right - left` 溢出；现在按 i64 求差，宽高饱和到
+        // uint16 后超出像素上限，按空字形处理。
+        assert_eq!(image_bounds(r(-3e9, -3e9, 3e9, 3e9)), None);
+        // 宽度饱和到 uint16 上限 65535，单行面积仍在像素上限内。
+        assert_eq!(
+            image_bounds(r(-1e38, 0., 1e38, 1.)),
+            Some((-32768, 0, 65535, 1))
+        );
+        // 一维很大、面积仍在上限内：左缘饱和到 int16。
+        assert_eq!(
+            image_bounds(r(-1e6, 0., -1e6 + 100., 1.)),
+            Some((-32768, 0, 100, 1))
+        );
+        // 不足一像素的退化矩形仍是一像素（roundOut）；零面积为空。
+        assert_eq!(image_bounds(r(0.2, 0.2, 0.3, 0.3)), Some((0, 0, 1, 1)));
+    }
+
+    #[test]
+    fn work_budget_stops_after_the_pixel_limit() {
+        let area = 1024 * 1024;
+        let mut work = 0;
+        let allowed = MAX_WORK_PIXELS / area;
+        for _ in 0..allowed {
+            assert!(charge_work(&mut work, area));
+        }
+        assert!(!charge_work(&mut work, area));
+        // 累计饱和，不回绕。
+        assert!(!charge_work(&mut work, u64::MAX));
+        assert!(!charge_work(&mut work, 1));
+    }
 
     #[test]
     fn conical_gradient_picks_larger_root() {
