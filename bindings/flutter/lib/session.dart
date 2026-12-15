@@ -242,13 +242,15 @@ final class FlSession {
   /// 脚本准备失败时用原文静态重排。脚本权限仍由宿主包决定。
   Future<({FlRaster page, FlDiagnostics diagnostics})> loadResilient(
       String html, FlSettings view,
-      {bool scripts = false}) async {
+      {bool scripts = false, List<String> scriptPreloads = const []}) async {
     late final FlDiagnostics diagnostics;
     final page = await _render({
       'op': 'load_resilient',
       'html': html,
       'view': view.toJson(),
-      'scripts': scripts
+      'scripts': scripts,
+      if (scriptPreloads.isNotEmpty)
+        'script_preloads': List<String>.of(scriptPreloads),
     }, validate: (page, data) {
       if (page.version.revision != 0 ||
           page.timeline != null ||
@@ -262,13 +264,26 @@ final class FlSession {
   }
 
   /// 仅可用于显式允许交互脚本的包会话。
-  Future<FlRaster> loadInteractive(String html, FlSettings view) =>
-      _render({'op': 'load_interactive', 'html': html, 'view': view.toJson()});
+  Future<FlRaster> loadInteractive(String html, FlSettings view,
+          {List<String> scriptPreloads = const []}) =>
+      _render({
+        'op': 'load_interactive',
+        'html': html,
+        'view': view.toJson(),
+        if (scriptPreloads.isNotEmpty)
+          'script_preloads': List<String>.of(scriptPreloads)
+      });
 
   /// 加载后在 0 毫秒绘制首帧，后续由宿主的单调时钟驱动。
-  Future<FlRaster> loadRealtime(String html, FlSettings view) =>
-      _render({'op': 'load_realtime', 'html': html, 'view': view.toJson()},
-          validate: (page, data) {
+  Future<FlRaster> loadRealtime(String html, FlSettings view,
+          {List<String> scriptPreloads = const []}) =>
+      _render({
+        'op': 'load_realtime',
+        'html': html,
+        'view': view.toJson(),
+        if (scriptPreloads.isNotEmpty)
+          'script_preloads': List<String>.of(scriptPreloads)
+      }, validate: (page, data) {
         if (page.version.revision != 0 ||
             page.timeline?.elapsed != Duration.zero ||
             data.containsKey('action')) {

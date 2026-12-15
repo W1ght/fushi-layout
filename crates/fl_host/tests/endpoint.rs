@@ -291,3 +291,74 @@ fn broken_image_does_not_abort_resilient_load() {
         );
     }
 }
+
+#[test]
+fn dynamic_script_preloads_are_bounded_and_document_scoped() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Assets(Mutex<Vec<String>>);
+    impl fl_host::ResourceProvider for Assets {
+        fn read(&self, kind: fl_host::ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+            assert_eq!(kind, fl_host::ResourceKind::Script);
+            self.0.lock().unwrap().push(key.into());
+            match key {
+                "lib.js" => Some(b"document.body.style.background='green'".to_vec()),
+                "unused.js" => Some(b"throw Error('not inserted')".to_vec()),
+                "invalid.js" => Some(vec![0xff]),
+                _ => None,
+            }
+        }
+    }
+    let assets = Arc::new(Assets::default());
+    let mut host = Endpoint::interactive(assets.clone());
+    let view = settings(16, "horizontal-tb");
+    let html = r#"<!doctype html><body><script>
+    const s=document.createElement('script');s.src='lib.js?v';document.head.appendChild(s)
+    </script>"#;
+    let request = |preloads: Value| json!({"op":"load_interactive","html":html,"view":view,"script_preloads":preloads});
+    let page = call(
+        &mut host,
+        request(json!(["lib.js?v", "lib.js?v", "unused.js"])),
+    )
+    .unwrap();
+    assert_eq!(*assets.0.lock().unwrap(), ["lib.js", "unused.js"]);
+    let expected = call(
+        &mut host,
+        json!({"op":"load","html":"<!doctype html><body style='background:green'>","view":view}),
+    )
+    .unwrap();
+    assert_eq!(page.png, expected.png);
+    assert!(matches!(
+        call(&mut host, request(json!([]))),
+        Err(Error::Render(_))
+    ));
+    assert!(matches!(
+        call(
+            &mut host,
+            request(json!(["../lib.js", "https://invalid.example/lib.js"]))
+        ),
+        Err(Error::Render(_))
+    ));
+    assert!(matches!(
+        call(&mut host, request(json!(vec!["lib.js"; 33]))),
+        Err(Error::InvalidRequest)
+    ));
+    let mut overflow = request(json!((0..32)
+        .map(|i| format!("{i}.js"))
+        .collect::<Vec<_>>()));
+    overflow["html"] = json!("<script src='one.js'></script>");
+    assert!(matches!(
+        call(&mut host, overflow),
+        Err(Error::InvalidRequest)
+    ));
+    let mut disabled = request(json!(["lib.js?v"]));
+    disabled["op"] = json!("load_resilient");
+    disabled["scripts"] = json!(false);
+    assert!(matches!(
+        call(&mut host, disabled),
+        Err(Error::InvalidRequest)
+    ));
+    assert_eq!(assets.0.lock().unwrap().len(), 2);
+    let bad=call(&mut host,json!({"op":"load_resilient","html":"<script src='invalid.js'></script>","scripts":true,"view":view})).unwrap();
+    assert_eq!(bad.metadata["diagnostics"]["static_fallback"], true);
+}

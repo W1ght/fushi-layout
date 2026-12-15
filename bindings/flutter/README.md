@@ -67,6 +67,15 @@ cargo run --locked -p fl_host --example flutter_fixture
 
 构建 release 版 fl_view_host、准备锁定字体并安装示例依赖后，在 example 下运行 `flutter test --no-pub tool/diagnostics_test.dart`。可用 FL_TEST_EXE 和 FL_TEST_FONTS 指定绝对路径，复核 Windows 开发包。测试只加载仓库原创词典页和随库锁定的 jQuery。
 
+动态插入的外链脚本由调用方通过 `scriptPreloads` 指定候选地址，仍须包回调按 script 用途授权。可在仓库根目录用下面的 PowerShell 命令生成 Chrome 参考图，再进入 example 运行测试。未指定参考目录时只运行首帧测试。
+
+```powershell
+node conformance/reference/extract.mjs --chrome $env:CHROME --out target/preload-cft conformance/corpus/dict/mdx/script-clock-cap.html conformance/corpus/dict/mdx/script-clock-order.html
+$env:FL_TEST_CLOCK_REFERENCE = (Resolve-Path target/preload-cft).Path
+Set-Location bindings/flutter/example
+flutter test --no-pub tool/diagnostics_test.dart
+```
+
 ## 实时时钟
 
 在主界面选择“实时时钟”查看日出。云层由 CSS 关键帧驱动。600 毫秒后 setTimeout 改变类名，触发太阳、天空和湖面的过渡。可以暂停、继续和重播。画面由 Rust 端渲染，Flutter 负责显示和计时。

@@ -7,7 +7,7 @@ use fl_engine::{
 };
 use fl_script::{HostAction, ScriptConfig, ScriptSession};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) enum Scripts {
     Disabled,
@@ -70,8 +70,9 @@ impl Endpoint {
         html: &str,
         view: View,
         realtime: bool,
+        preloads: &[String],
     ) -> Result<Reply, Error> {
-        let (parsed, scripts) = self.prepare_interactive(html, &view, realtime)?;
+        let (parsed, scripts) = self.prepare_interactive(html, &view, realtime, preloads)?;
         let reply = self
             .session
             .load_parsed(parsed, self.root.clone(), view, Self::frame)?;
@@ -85,13 +86,17 @@ impl Endpoint {
         html: &str,
         view: View,
         scripts: bool,
+        preloads: &[String],
     ) -> Result<Reply, Error> {
+        if !scripts && !preloads.is_empty() {
+            return Err(Error::InvalidRequest);
+        }
         let mut root = self.root.clone();
         root.source = root.source.with_image_validation();
         let mut fallback = false;
         let (result, report) = unsupported::collect(|| {
             if scripts {
-                match self.prepare_interactive(html, &view, false) {
+                match self.prepare_interactive(html, &view, false, preloads) {
                     Ok((parsed, running)) => {
                         let reply = self.session.load_parsed(parsed, root, view, Self::frame)?;
                         self.scripts = running;
@@ -124,6 +129,7 @@ impl Endpoint {
         html: &str,
         view: &View,
         realtime: bool,
+        preloads: &[String],
     ) -> Result<(ParsedDocument, Scripts), Error> {
         if self.session.closed {
             return Err(Error::Closed);
@@ -134,22 +140,26 @@ impl Endpoint {
         // 外链只可来自当前包。按原始 src 交给脚本运行时，缺失时不回退到磁盘。
         let mut sources = BTreeMap::new();
         let mut bytes_left = 4 * 1024 * 1024usize;
-        let mut requests = 0;
+        if preloads.len() > 32 {
+            return Err(Error::InvalidRequest);
+        }
         let dom = DomTree::parse_document(html).dom;
-        for node in &dom.nodes {
-            if dom.tag_name(node.id) != Some("script") {
-                continue;
-            }
-            let Some(src) = dom.attr(node.id, "src") else {
-                continue;
-            };
-            if sources.contains_key(src) {
-                continue;
-            }
-            requests += 1;
-            if requests > 32 {
-                return Err(Error::InvalidRequest);
-            }
+        let declared = dom
+            .nodes
+            .iter()
+            .filter(|n| dom.tag_name(n.id) == Some("script"))
+            .filter_map(|n| dom.attr(n.id, "src"));
+        // 动态创建的脚本没有初始节点。宿主只登记候选源码，执行时机仍由 DOM 决定。
+        let mut seen = BTreeSet::new();
+        let requested: Vec<_> = declared
+            .chain(preloads.iter().map(String::as_str))
+            .filter(|src| seen.insert(*src))
+            .take(33)
+            .collect();
+        if requested.len() > 32 {
+            return Err(Error::InvalidRequest);
+        }
+        for src in requested {
             if let Some(bytes) =
                 self.root
                     .source
@@ -158,10 +168,10 @@ impl Endpoint {
                 bytes_left = bytes_left
                     .checked_sub(bytes.len())
                     .ok_or(Error::InvalidRequest)?;
-                sources.insert(
-                    src.to_owned(),
-                    String::from_utf8(bytes).map_err(|_| Error::InvalidRequest)?,
-                );
+                // 编码无效与缺失同样处理。只有实际执行相应脚本时才产生脚本错误。
+                if let Ok(code) = String::from_utf8(bytes) {
+                    sources.insert(src.to_owned(), code);
+                }
             }
         }
         let config = ScriptConfig {

@@ -101,3 +101,11 @@ Windows 桌面包经 Flutter [词典首帧回归](../bindings/flutter/example/to
 - [端点测试](../crates/fl_host/tests/endpoint.rs)另验未知元素与无效样式仍保留正文、拒绝越权开启脚本、错误后丢弃脚本变更和事件、损坏的 SVG 和 PNG 不阻断首帧。Flutter 验证了错误计数、诊断弹窗与静态加载的未测标记。
 
 此次比较只检验同一宿主的加载策略。真实 Fushi 的开发模式、真机与 WebView 对照待验收。
+
+## 第十批验证（动态外链脚本）
+
+以第九批相同资源表和视口复跑，宿主在每份文档的候选清单中登记随库 jQuery。59 页全部生成首帧，严格交互加载成功从 53 页升到 55 页。仍有 49 页产生语义节点。两页恢复的是色块和按钮行为。剩余 4 页静态回退涉及 iframe-frames-access、iframe-post-message-removed、iframe-post-message 和 iframe-sandbox-tokens，尚缺宿主的子框架加载、来源隔离和跨窗口消息联调。
+
+另用 Chrome 重新提取 360 × 640 CSS px、DPR 2 的 [三帧参考图](../bindings/flutter/README.md)。script-clock-order 的五个色块依次宽 6、12、18、24、30 px。script-clock-cap 初始蓝条高 256 px，点击后为 512 px，外链执行后的灰条宽 120 px。每帧解码为 720 × 1280 RGBA，Flutter 随包宿主与 Chrome 的不同像素均为 0。
+
+用例注释里 257 px 的推算没有计入 jQuery 初始化占用的一次计时器回调。在宿主端把同一地址的源码临时换成空操作，实测才是 257 和 513 px。未改语料、时钟预算或对照阈值。

@@ -65,15 +65,21 @@ enum Request {
         view: Settings,
     },
     LoadResilient {
+        #[serde(default)]
+        script_preloads: Vec<String>,
         html: String,
         view: Settings,
         scripts: bool,
     },
     LoadInteractive {
+        #[serde(default)]
+        script_preloads: Vec<String>,
         html: String,
         view: Settings,
     },
     LoadRealtime {
+        #[serde(default)]
+        script_preloads: Vec<String>,
         html: String,
         view: Settings,
     },
@@ -212,13 +218,18 @@ impl Endpoint {
                 html,
                 view,
                 scripts,
-            } => self.load_resilient(&html, view.checked()?, scripts),
-            Request::LoadInteractive { html, view } => {
-                self.load_interactive(&html, view.checked()?, false)
-            }
-            Request::LoadRealtime { html, view } => {
-                self.load_interactive(&html, view.checked()?, true)
-            }
+                script_preloads,
+            } => self.load_resilient(&html, view.checked()?, scripts, &script_preloads),
+            Request::LoadInteractive {
+                html,
+                view,
+                script_preloads,
+            } => self.load_interactive(&html, view.checked()?, false, &script_preloads),
+            Request::LoadRealtime {
+                html,
+                view,
+                script_preloads,
+            } => self.load_interactive(&html, view.checked()?, true, &script_preloads),
             Request::Tick {
                 version,
                 elapsed_ms,
