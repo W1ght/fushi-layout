@@ -396,24 +396,21 @@ pub trait FrameSet {
     fn after_task(&mut self, index: usize) -> Result<(), String>;
 }
 
-/// 在共用 `clock` 的全部框架之间结算一次定时器，语义与单个会话的 `settle_timers` 相同
-/// （`docs/interaction-steps.md`「结算」）：先执行各框架排队的动态外链脚本；再按（到期时刻, 全局注册序号）
+/// 在共用 `clock` 的全部框架之间结算一次，语义与单个会话的 `settle_timers` 相同（同一个 [`settle`]，
+/// `docs/interaction-steps.md`「结算」）：先执行各框架排队的动态外链脚本；再按（到期时刻, 全局注册序号）
 /// 逐个触发到期时刻不晚于「本次结算起点 + `settle_max_ms`」的定时器，时钟跳到该时刻；没有这样的定时器、
-/// 或已触发 `settle_max_steps` 个即停止。上限对整组框架计数。返回触发的回调数。
+/// 或已触发 `settle_max_steps` 个即进入静止阶段。上限对整组框架、整次结算的各轮累计。返回触发的回调数。
 pub fn settle_frames(
     frames: &mut dyn FrameSet,
     clock: &SharedClock,
     config: &ScriptConfig,
 ) -> Result<usize, String> {
     let deadline = clock.now_ms().saturating_add(config.settle_max_ms);
-    let mut counts = SettleCounts::default();
-    fire_due_timers(
+    settle(
         &mut FrameTasks { frames, clock },
         deadline,
         SettleLimits::of(config),
-        &mut counts,
-    )?;
-    Ok(counts.fired)
+    )
 }
 
 /// 一次结算的次数上限（取自 [`ScriptConfig`]）。
@@ -462,6 +459,10 @@ trait TaskHost {
     fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String>;
     /// 第 `index` 个框架执行完一个任务之后（宿主据此加载新插入的子框架）。
     fn after_task(&mut self, index: usize) -> Result<(), String>;
+    /// 第 `index` 个框架的静止阶段（[`ScriptSession::rest`]）：返回这期间页面是否有变化。
+    fn rest(&mut self, index: usize) -> Result<bool, String>;
+    /// 结算失败（静止阶段轮数用尽）记一条脚本错误，记在主框架上。
+    fn report(&mut self, message: String) -> Result<(), String>;
 }
 
 /// [`settle_frames`] 的 [`TaskHost`]：每个框架经自己的会话执行任务，时钟由宿主推进。
@@ -500,6 +501,55 @@ impl TaskHost for FrameTasks<'_> {
     fn after_task(&mut self, index: usize) -> Result<(), String> {
         self.frames.after_task(index)
     }
+
+    fn rest(&mut self, index: usize) -> Result<bool, String> {
+        self.frames.session(index).rest()
+    }
+
+    fn report(&mut self, message: String) -> Result<(), String> {
+        self.frames.session(0).report_error(message)
+    }
+}
+
+/// 一次结算（引擎与参考端 `settleScriptClock` 的共同语义，`docs/interaction-steps.md`「结算」）：
+/// 每一轮先 [`fire_due_timers`]，再进入静止阶段——各框架播完有限动画、派发动画事件（[`TaskHost::rest`]）；
+/// 静止阶段里页面有变化（DOM 变动、新动画、新的外链脚本、未达次数上限时截止前仍有到期的定时器），就再来
+/// 一轮，最多 [`crate::anim::REST_MAX_ROUNDS`] 轮，仍未静止记一条错误（参考端判失败）。截止时刻与次数上限
+/// 在各轮间共用。外链脚本超过上限时直接结束（错误已记，与参考端判失败一致）。返回触发的回调数。
+fn settle(host: &mut dyn TaskHost, deadline: u64, limits: SettleLimits) -> Result<usize, String> {
+    let mut counts = SettleCounts::default();
+    for _ in 0..crate::anim::REST_MAX_ROUNDS {
+        if fire_due_timers(host, deadline, limits, &mut counts)? {
+            return Ok(counts.fired);
+        }
+        let capped = counts.fired >= limits.max_steps;
+        if !rest_phase(host, deadline, capped)? {
+            return Ok(counts.fired);
+        }
+    }
+    host.report(format!(
+        "结算后页面在 {} 轮内仍未静止（动画结束事件等持续改动页面）",
+        crate::anim::REST_MAX_ROUNDS
+    ))?;
+    Ok(counts.fired)
+}
+
+/// 结算的静止阶段：逐个框架做 [`TaskHost::rest`]（之后照常加载新插入的子框架），再看截止前是否还有到期的
+/// 定时器（`capped` 时不算：已达次数上限，就地取样）。返回页面是否有变化（要不要再来一轮）。
+fn rest_phase(host: &mut dyn TaskHost, deadline: u64, capped: bool) -> Result<bool, String> {
+    let mut changed = false;
+    let mut index = 0;
+    while index < host.frame_count() {
+        changed |= host.rest(index)?;
+        host.after_task(index)?;
+        index += 1;
+    }
+    if !capped {
+        for index in 0..host.frame_count() {
+            changed |= host.next_timer(index, deadline)?.is_some();
+        }
+    }
+    Ok(changed)
 }
 
 /// 按（到期时刻, 全局注册序号）触发截止前到期的定时器，直到没有到期的或达到次数上限。
@@ -847,6 +897,24 @@ impl ScriptSession {
         }
     }
 
+    /// 结算的静止阶段（[`settle_frames`] 对每个框架调用）：做一次样式变更事件，把有限动画播完
+    /// （`finish()`，兑现 `finished`），再派发排队的动画事件。返回这期间页面是否有变化：DOM 变动、
+    /// 出现了新动画，或有新排队的动态外链脚本。
+    pub fn rest(&mut self) -> Result<bool, String> {
+        match self.call(Request::Rest)? {
+            Reply::Bool(Ok(changed)) => Ok(changed),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 记一条脚本错误（宿主驱动的结算失败时由 [`settle_frames`] 记在主框架上）。
+    pub fn report_error(&mut self, message: String) -> Result<(), String> {
+        match self.call(Request::ReportError(message))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
     /// 推进虚拟时钟以确定性结算待执行的 `setTimeout` / `requestAnimationFrame` / 动画。
     pub fn settle_timers(&mut self) -> Result<usize, String> {
         match self.call(Request::Settle)? {
@@ -1002,6 +1070,10 @@ enum Request {
     NextTimer(u64),
     FireTimer(u64),
     PendingExternal(bool),
+    /// 结算的静止阶段（[`ScriptSession::rest`]）。
+    Rest,
+    /// 记一条脚本错误（[`ScriptSession::report_error`]）。
+    ReportError(String),
     /// 在同一运行时里为子框架建立新的 realm（[`ScriptSession::open_frame`]）。
     OpenRealm {
         owner: u64,
@@ -1824,6 +1896,13 @@ impl Worker {
             Request::PendingExternal(allowed) => {
                 self.pending_external_step(allowed).map(Reply::Pending)
             }
+            Request::Rest => self
+                .animations_rest()
+                .map(|changed| Reply::Bool(Ok(changed))),
+            Request::ReportError(message) => {
+                self.push_error(message);
+                Ok(Reply::Count(0))
+            }
             Request::StepCount => Ok(Reply::StepCount(
                 crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
             )),
@@ -2005,9 +2084,10 @@ impl Worker {
         }
     }
 
-    /// 结算的静止阶段（与参考端 `script_clock.mjs` 的 `rest` 同语义）：播完有限动画、派发动画事件，
-    /// 报告这期间页面是否有变化（DOM 变动、出现新动画、截止前新到期的定时器、新的外链脚本）。
-    fn animations_rest(&mut self, deadline: u64, capped: bool) -> Result<bool, String> {
+    /// 本 realm 的静止阶段（与参考端 `script_clock.mjs` 的 `rest` 同语义）：播完有限动画、派发动画事件，
+    /// 报告这期间页面是否有变化（DOM 变动、出现新动画、新的外链脚本）。「截止前仍有到期的定时器」
+    /// 由 [`rest_phase`] 对整组框架统一判断。
+    fn animations_rest(&mut self) -> Result<bool, String> {
         let before = self.shared.state.borrow().dom.serialize_document();
         let rest = self.entry.animations_rest.clone();
         self.call_entry_text(&rest)?;
@@ -2015,8 +2095,7 @@ impl Worker {
         let seen = self.call_entry_text(&flush)?.parse::<f64>().unwrap_or(0.0);
         let inner = self.shared.state.borrow();
         let mutated = inner.dom.serialize_document() != before;
-        let due = !capped && inner.timers.values().any(|t| t.fire_at_ms <= deadline);
-        Ok(mutated || seen > 0.0 || due || !inner.pending_external.is_empty())
+        Ok(mutated || seen > 0.0 || !inner.pending_external.is_empty())
     }
 
     /// 导出 HTML，并把仍有效果的动画写进 `<head>` 末尾的快照标记（见 [`crate::anim::marker_json`]）。
@@ -2259,8 +2338,7 @@ impl Worker {
         self.call_entry(&func, &[handle as f64, if loaded { 1.0 } else { 0.0 }])
     }
 
-    /// 一次结算：触发到期定时器，再进入静止阶段（动画播完、事件派发）；静止阶段里页面有变化就再来一轮，
-    /// 最多 [`crate::anim::REST_MAX_ROUNDS`] 轮（与参考端 `settleScriptClock` 一致）。
+    /// 一次结算（[`settle`]，与 [`settle_frames`] 同一套流程）：本 realm 是唯一的框架。
     fn settle_timers(&mut self) -> Result<usize, String> {
         let (deadline, limits) = {
             let inner = self.shared.state.borrow();
@@ -2272,21 +2350,7 @@ impl Worker {
                 SettleLimits::of(&inner.config),
             )
         };
-        let mut counts = SettleCounts::default();
-        for _ in 0..crate::anim::REST_MAX_ROUNDS {
-            if fire_due_timers(self, deadline, limits, &mut counts)? {
-                // 外链脚本超过上限：本次结算到此为止（与参考端判失败一致，不再进入静止阶段）。
-                return Ok(counts.fired);
-            }
-            if !self.animations_rest(deadline, counts.fired >= limits.max_steps)? {
-                return Ok(counts.fired);
-            }
-        }
-        self.push_error(format!(
-            "结算后页面在 {} 轮内仍未静止（动画结束事件等持续改动页面）",
-            crate::anim::REST_MAX_ROUNDS
-        ));
-        Ok(counts.fired)
+        settle(self, deadline, limits)
     }
 }
 
@@ -2321,6 +2385,15 @@ impl TaskHost for Worker {
     }
 
     fn after_task(&mut self, _index: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn rest(&mut self, _index: usize) -> Result<bool, String> {
+        self.animations_rest()
+    }
+
+    fn report(&mut self, message: String) -> Result<(), String> {
+        self.push_error(message);
         Ok(())
     }
 }

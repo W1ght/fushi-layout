@@ -1,6 +1,6 @@
 //! Web Animations、CSS 动画与脚本触发的 CSS 过渡：与参考端 `script_clock.mjs` 同一时间模型——
 //! 定时器结算完之后的静止阶段里有限动画一律 finish()，动画事件在此派发；快照带上仍有效果的动画。
-use fl_script::ScriptSession;
+use fl_script::{settle_frames, FrameSet, ScriptConfig, ScriptSession, SharedClock};
 
 fn run(html: &str) -> (String, Vec<String>) {
     let mut s = ScriptSession::new(html, Default::default()).unwrap();
@@ -104,4 +104,71 @@ fn keyframe_validation_throws_type_error() {
     </script></body></html>"#,
     );
     assert!(html.contains(r#"title="TypeError,TypeError""#), "{html}");
+}
+
+/// 共用一个时钟的若干框架（测试用宿主）。
+struct Frames(Vec<ScriptSession>);
+
+impl FrameSet for Frames {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn session(&mut self, index: usize) -> &mut ScriptSession {
+        &mut self.0[index]
+    }
+    fn after_task(&mut self, _: usize) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// 宿主驱动的多框架结算（快照走的路径）与单会话结算是同一套：每轮定时器之后各框架都做静止阶段，
+/// 子框架里 finished 回调改了 DOM、又排了新定时器，就再结算一轮。
+#[test]
+fn settle_frames_runs_the_rest_phase_in_every_frame() {
+    let clock = SharedClock::new(ScriptConfig::default().random_seed);
+    let config = || ScriptConfig {
+        clock: Some(clock.clone()),
+        host_driven: true,
+        ..ScriptConfig::default()
+    };
+    let mut main = ScriptSession::new(
+        r#"<!doctype html><html><head></head><body><p id="p"></p><script>
+      var p = document.getElementById('p');
+      setTimeout(function () {
+        p.animate({ opacity: [0, 1] }, 300).finished.then(function () { p.title = 'main@' + performance.now(); });
+      }, 10);
+    </script></body></html>"#,
+        config(),
+    )
+    .unwrap();
+    main.run_document_scripts().unwrap();
+    let mut child = ScriptSession::new(
+        r#"<!doctype html><html><head></head><body><b id="b"></b><script>
+      var b = document.getElementById('b');
+      b.animate({ opacity: [0, 1] }, 500).finished.then(function () {
+        b.title = 'child@' + performance.now();
+        setTimeout(function () { b.className = 'later@' + performance.now(); }, 40);
+      });
+    </script></body></html>"#,
+        config(),
+    )
+    .unwrap();
+    child.run_document_scripts().unwrap();
+    main.fire_load().unwrap();
+    child.fire_load().unwrap();
+    let mut frames = Frames(vec![main, child]);
+    // 第 1 轮：10 ms 定时器；静止阶段两边的动画都播完（不推进虚拟时钟），子框架排了 40 ms 定时器。
+    // 第 2 轮：50 ms 触发它；静止阶段没有变化，结算结束。
+    assert_eq!(
+        settle_frames(&mut frames, &clock, &ScriptConfig::default()),
+        Ok(2)
+    );
+    let main_html = frames.0[0].serialize_html().unwrap();
+    let child_html = frames.0[1].serialize_html().unwrap();
+    assert!(main_html.contains(r#"title="main@10""#), "{main_html}");
+    assert!(child_html.contains(r#"title="child@10""#), "{child_html}");
+    assert!(child_html.contains(r#"class="later@50""#), "{child_html}");
+    for session in &mut frames.0 {
+        assert_eq!(session.take_script_errors().unwrap(), Vec::<String>::new());
+    }
 }
