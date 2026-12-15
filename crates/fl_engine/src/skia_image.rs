@@ -11,15 +11,14 @@ use fl_engine::{
     },
 };
 use skia_safe::{
-    canvas::SrcRectConstraint, images, AlphaType, Canvas, ColorType, CubicResampler, Data,
-    FilterMode, ImageInfo, Matrix, MipmapMode, Paint, Rect, SamplingOptions, TileMode,
+    canvas::SrcRectConstraint, images, AlphaType, Canvas, ColorType, Data, FilterMode, ImageInfo,
+    Matrix, MipmapMode, Paint, Rect, SamplingOptions, TileMode,
 };
 
 fn sampling_options(filter: Filter) -> SamplingOptions {
     match filter {
         Filter::Nearest => SamplingOptions::new(FilterMode::Nearest, MipmapMode::None),
         Filter::Linear => SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
-        Filter::CatmullRom => SamplingOptions::from(CubicResampler::catmull_rom()),
     }
 }
 

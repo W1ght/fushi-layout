@@ -46,8 +46,6 @@ use tiny_skia::Pixmap;
 pub enum Filter {
     Nearest,
     Linear,
-    /// Skia `SkCubicResampler::CatmullRom()`，B = 0、C = 1/2。
-    CatmullRom,
 }
 
 /// 一次绘制的采样计划：先取第 `mip_level` 层（0 为原图），再用 `filter` 采样。
@@ -408,8 +406,13 @@ pub fn bilinear(texel: impl Fn(i64, i64) -> [f64; 4], u: f64, v: f64) -> [f64; 4
 }
 
 /// 夹边取样的 [`bilinear`]。
+///
+/// 坐标先在浮点域夹到 `[−1, 尺寸 + 1]`（Skia `ix_and_ptr` 的 `clamp_ex` 先夹后取整）：有限坐标的
+/// 结果不变，±∞ 不再在 [`bilinear`] 取整后 `+ 1` 溢出。
 pub fn bilinear_clamp(src: &Pixmap, u: f64, v: f64) -> [f64; 4] {
     let (w, h) = (i64::from(src.width()), i64::from(src.height()));
+    let u = u.clamp(-1., w as f64 + 1.);
+    let v = v.clamp(-1., h as f64 + 1.);
     let data = src.data();
     bilinear(
         |x, y| {
@@ -486,55 +489,45 @@ impl<'a> Sampler<'a> {
         [p[0], p[1], p[2], p[3]].map(f32::from)
     }
 
+    /// Skia 在浮点域里先平铺再取整（`SkRasterPipeline_opts.h` 的 `tile` / `exclusive_repeat` 与
+    /// `ix_and_ptr` 里的 `clamp_ex`），坐标转成整数前一定落在图片范围内。这里同样先在浮点域处理：
+    /// 回绕时把越出 `[lo, hi)` 的坐标按 `v − floor((v − lo) / n)·n` 折回（±∞ 得 NaN，与 Skia 的
+    /// `exclusive_repeat` 一致）；夹边时夹到 `[lo − 1, hi + 1]`——两个抽头都落在边缘像素上，结果与
+    /// 原坐标相同，但 ±∞ 不再在 `floor() as i64` 后 `+ 1` 溢出。NaN 原样保留，`as i64` 得 0，
+    /// 权重为 NaN，量化后为透明（Skia `clamp_ex` 把 NaN 落到 0 号像素，权重同为 NaN）。
+    fn tile(&self, v: f64, lo: i64, hi: i64) -> f64 {
+        let (lo, hi) = (lo as f64, hi as f64);
+        if self.wrap {
+            if (lo..hi).contains(&v) {
+                v
+            } else {
+                lo + (v - lo).rem_euclid(hi - lo)
+            }
+        } else {
+            v.clamp(lo - 1., hi + 1.)
+        }
+    }
+
     fn sample(&self, u: f64, v: f64) -> [u8; 4] {
+        let [x0, y0, x1, y1] = self.bounds;
+        let (u, v) = (self.tile(u, x0, x1), self.tile(v, y0, y1));
         let acc = match self.filter {
             Filter::Nearest => self.texel(u.floor() as i64, v.floor() as i64),
             Filter::Linear => {
                 bilinear(|x, y| self.texel(x, y).map(f64::from), u, v).map(|c| c as f32)
             }
-            Filter::CatmullRom => {
-                let (fx, fy) = (u - 0.5, v - 0.5);
-                let (ix, iy) = (fx.floor(), fy.floor());
-                let wx = catmull_rom((fx - ix) as f32);
-                let wy = catmull_rom((fy - iy) as f32);
-                let (ix, iy) = (ix as i64, iy as i64);
-                let mut out = [0f32; 4];
-                for (j, wyj) in wy.iter().enumerate() {
-                    let mut row = [0f32; 4];
-                    for (i, wxi) in wx.iter().enumerate() {
-                        let t = self.texel(ix - 1 + i as i64, iy - 1 + j as i64);
-                        for c in 0..4 {
-                            row[c] += t[c] * wxi;
-                        }
-                    }
-                    for c in 0..4 {
-                        out[c] += row[c] * wyj;
-                    }
-                }
-                out
-            }
         };
-        // 三次插值会过冲：先夹住透明度，再把颜色限制在预乘范围内。
-        let a = acc[3].round_ties_even().clamp(0., 255.);
+        // 量化：先夹住透明度，再把颜色限制在预乘范围内。按 Skia `to_unorm` 的 `max(0, v)` 写成
+        // 比较式，NaN（非有限坐标得到的 NaN 权重）落到 0；`f32::clamp` 遇 NaN 上界会 panic。
+        let pin = |v: f32, hi: f32| if v > 0. { v.min(hi) } else { 0. };
+        let a = pin(acc[3].round_ties_even(), 255.);
         let mut px = [0u8; 4];
         for c in 0..3 {
-            px[c] = acc[c].round_ties_even().clamp(0., a) as u8;
+            px[c] = pin(acc[c].round_ties_even(), a) as u8;
         }
         px[3] = a as u8;
         px
     }
-}
-
-/// Catmull-Rom（B = 0、C = 1/2）四个抽头的权重，t ∈ [0, 1) 是到左侧第二抽头的距离。
-fn catmull_rom(t: f32) -> [f32; 4] {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    [
-        (-t3 + 2. * t2 - t) * 0.5,
-        (3. * t3 - 5. * t2 + 2.) * 0.5,
-        (-3. * t3 + 4. * t2 + t) * 0.5,
-        (t3 - t2) * 0.5,
-    ]
 }
 
 /// 绘制前的准备结果，坐标均为设备像素（源矩形为所给位图的像素坐标）。
@@ -644,6 +637,40 @@ pub fn prepare<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_coordinates_tile_in_float_before_rounding() {
+        // ±∞ 的采样坐标先在浮点域夹边 / 回绕，`floor() as i64 + 1` 不再溢出。
+        let mut img = Pixmap::new(2, 1).unwrap();
+        img.data_mut()
+            .copy_from_slice(&[255, 0, 0, 255, 0, 0, 255, 255]);
+        let right = [0., 0., 255., 255.];
+        let left = [255., 0., 0., 255.];
+        assert_eq!(bilinear_clamp(&img, f64::INFINITY, 0.5), right);
+        assert_eq!(bilinear_clamp(&img, f64::NEG_INFINITY, 0.5), left);
+        assert_eq!(bilinear_clamp(&img, 0.5, f64::INFINITY), left);
+        assert!(bilinear_clamp(&img, f64::NAN, 0.5)
+            .iter()
+            .all(|c| c.is_nan()));
+        for filter in [Filter::Nearest, Filter::Linear] {
+            let clamp = Sampler::new(&img, [0., 0., 2., 1.], filter, false);
+            assert_eq!(clamp.sample(f64::INFINITY, 0.5), [0, 0, 255, 255]);
+            assert_eq!(clamp.sample(f64::NEG_INFINITY, 0.5), [255, 0, 0, 255]);
+            assert_eq!(clamp.sample(f64::MAX, f64::MIN), [0, 0, 255, 255]);
+            // Skia exclusive_repeat：±∞ 折回得 NaN；最近邻取 0 号像素，双线性权重为 NaN 得透明。
+            let wrap = Sampler::new(&img, [0., 0., 2., 1.], filter, true);
+            let nan = if filter == Filter::Nearest {
+                [255, 0, 0, 255]
+            } else {
+                [0; 4]
+            };
+            assert_eq!(wrap.sample(f64::INFINITY, 0.5), nan);
+            assert_eq!(wrap.sample(0.5, f64::NEG_INFINITY), nan);
+            // 有限的越界坐标按整周期折回，结果与图块内的对应坐标相同。
+            assert_eq!(wrap.sample(1e17, 0.5), wrap.sample(0., 0.5));
+            assert_eq!(wrap.sample(-3.5, 0.5), wrap.sample(0.5, 0.5));
+        }
+    }
 
     #[test]
     fn plan_follows_cc_software_decode_cache() {
