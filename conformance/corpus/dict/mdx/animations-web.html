@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="dict-mdx/animations">
+<!--
+  原创用例：脚本里的 Web Animations（element.animate / Animation 对象）。参考端结算后对有限动画 finish()，
+  引擎侧 fl_script 在同一个静止阶段做同样的事，并把仍有效果的动画随快照带给排版引擎：
+  - #w1：fill forwards、ease-out，终值 120px；
+  - #w2：属性索引形式的三值宽度与两值颜色，1.5 次迭代、fill both → 宽度停在 50%（50px）、颜色停在中点；
+  - #w3：没有 fill 的不透明度动画；finished 兑现后脚本把高改成 24px；
+  - #w4：建立后立即 pause()，停在起点（宽 200px）；
+  - #w5：延迟 + playbackRate = 2，播完后 margin-left 80px；
+  - #w6：cancel() 之后不起效（声明宽 30px）；
+  - #w7：200ms 定时器里建立的 transform 动画，onfinish 里加类名（类名把高改成 20px）；
+  - #count：建立后立即 document.getAnimations() 的条数 × 10px（w1–w5 共 5 条）。
+-->
+<title>MDX entry: Web Animations</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 0; font-family: var(--fl-font-latin) }
+div { height: 10px; width: 30px; margin: 2px 0; background-color: #1d4e89 }
+#w7.done { height: 20px }
+#count { background-color: #7d3c98 }
+</style>
+</head>
+<body>
+<div id="w1"></div><div id="w2"></div><div id="w3"></div><div id="w4"></div>
+<div id="w5"></div><div id="w6"></div><div id="w7"></div><div id="count"></div>
+<script>
+var $ = function (id) { return document.getElementById(id); };
+$('w1').animate([{ width: '0px' }, { width: '120px' }], { duration: 800, fill: 'forwards', easing: 'ease-out' });
+$('w2').animate({ width: ['10px', '50px', '150px'], backgroundColor: ['#c0392b', '#27ae60'] },
+  { duration: 600, iterations: 1.5, fill: 'both' });
+var a3 = $('w3').animate([{ opacity: 1 }, { opacity: 0.2 }], 500);
+a3.finished.then(function () { $('w3').style.height = '24px'; });
+var a4 = $('w4').animate([{ width: '200px' }, { width: '0px' }], { duration: 1000, fill: 'forwards' });
+a4.pause();
+var a5 = $('w5').animate({ marginLeft: ['0px', '80px'] }, { duration: 400, delay: 100, fill: 'forwards' });
+a5.playbackRate = 2;
+var a6 = $('w6').animate({ width: ['0px', '100px'] }, { duration: 1000, fill: 'backwards', direction: 'reverse' });
+a6.cancel();
+$('count').style.width = document.getAnimations().length * 10 + 'px';
+setTimeout(function () {
+  var a7 = $('w7').animate([{ transform: 'translateX(0px)' }, { transform: 'translateX(40px)' }],
+    { duration: 300, fill: 'forwards' });
+  a7.onfinish = function () { $('w7').classList.add('done'); };
+}, 200);
+</script>
+</body>
+</html>

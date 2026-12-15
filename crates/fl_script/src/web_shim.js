@@ -4508,5 +4508,8 @@ function installWebApis(api) {
     runScrollSteps,
     setCheckedness,
     setControlValue,
+    // anim_shim.js 派发 CSS 动画 / 过渡事件用同一组事件类（与 createEvent、全局构造器一致）。
+    AnimationEvent,
+    TransitionEvent,
   };
 }

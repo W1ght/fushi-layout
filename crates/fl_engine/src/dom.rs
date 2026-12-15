@@ -97,6 +97,7 @@ impl DomTree {
         };
         let mut parsed = parse_document(sink, opts).one(html);
         parsed.scripting = scripting;
+        crate::style::animation::detach_marker(&mut parsed.dom);
         parsed
     }
 

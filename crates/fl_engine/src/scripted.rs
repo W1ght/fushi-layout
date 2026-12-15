@@ -110,11 +110,12 @@ pub(crate) fn validate_path(path: &Path) -> Result<(), String> {
 mod css_comments;
 
 /// 快照内联样式允许的 at-rule（`@font-face` 另按锁定字体逐条校验）。这些规则只组织或条件化
-/// 样式（媒体 / 容器 / 特性查询、级联层与作用域、动画关键帧、自定义属性注册、计数器样式），
+/// 样式（媒体 / 容器 / 特性查询、级联层与作用域、动画关键帧（含 `-webkit-` 别名）、自定义属性注册、计数器样式），
 /// 本身不引入外部资源；只放宽规则种类，规则内的 `url()` 仍按下面的锁定字体清单校验。
-const SNAPSHOT_AT_RULES: [&str; 8] = [
+const SNAPSHOT_AT_RULES: [&str; 9] = [
     "media",
     "keyframes",
+    "-webkit-keyframes",
     "container",
     "scope",
     "layer",

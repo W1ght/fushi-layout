@@ -12,7 +12,7 @@
 //!   `text-align` 与 `vertical-align`（Blink html.css 的 `@page`）。
 use super::{
     apply_declaration, parse_declarations, parse_font_size, resolve_vars, ComputedStyle,
-    Declaration, Display, LengthContext, Origin, StyleEngine,
+    Declaration, Display, LengthContext, StyleEngine,
 };
 use crate::page_margins::{content_alignment, MarginSlot};
 use crate::paged::{MarginBoxSpec, PageEntry, PageKey, PageModel, PageOptions, PageSetup};
@@ -225,12 +225,7 @@ impl StyleEngine {
                     .collect(),
             };
             for (i, d) in decls.into_iter().enumerate() {
-                let (band, layer_rank) = match (rule.origin, d.important) {
-                    (Origin::Ua, false) => (0u8, rule.layer),
-                    (Origin::Author, false) => (1u8, rule.layer),
-                    (Origin::Author, true) => (3u8, u32::MAX - rule.layer),
-                    (Origin::Ua, true) => (5u8, u32::MAX - rule.layer),
-                };
+                let (band, layer_rank) = super::rule_band(rule.origin, d.important, rule.layer);
                 stream.push(((band, layer_rank, specificity, rule.order, i), d));
             }
         }

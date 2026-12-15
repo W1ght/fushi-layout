@@ -69,6 +69,8 @@ const DOM_SHIM_JS: &str = concat!(
     include_str!("dom_shim.js"),
     "\n);\n})()"
 );
+/// Web Animations / CSS 动画与过渡垫片（见 `anim_shim.js` 与 [`crate::anim`]），在 DOM 垫片之后安装。
+const ANIM_SHIM_JS: &str = concat!("(", include_str!("anim_shim.js"), "\n)");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
 /// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`，内置补丁 P8 从上游的 1 万
@@ -394,51 +396,204 @@ pub trait FrameSet {
     fn after_task(&mut self, index: usize) -> Result<(), String>;
 }
 
-/// 在共用 `clock` 的全部框架之间结算一次定时器，语义与单个会话的 `settle_timers` 相同
-/// （`docs/interaction-steps.md`「结算」）：先执行各框架排队的动态外链脚本；再按（到期时刻, 全局注册序号）
+/// 在共用 `clock` 的全部框架之间结算一次，语义与单个会话的 `settle_timers` 相同（同一个 [`settle`]，
+/// `docs/interaction-steps.md`「结算」）：先执行各框架排队的动态外链脚本；再按（到期时刻, 全局注册序号）
 /// 逐个触发到期时刻不晚于「本次结算起点 + `settle_max_ms`」的定时器，时钟跳到该时刻；没有这样的定时器、
-/// 或已触发 `settle_max_steps` 个即停止。上限对整组框架计数。返回触发的回调数。
+/// 或已触发 `settle_max_steps` 个即进入静止阶段。上限对整组框架、整次结算的各轮累计。返回触发的回调数。
 pub fn settle_frames(
     frames: &mut dyn FrameSet,
     clock: &SharedClock,
     config: &ScriptConfig,
 ) -> Result<usize, String> {
     let deadline = clock.now_ms().saturating_add(config.settle_max_ms);
-    let mut fired = 0usize;
-    let mut scripts = 0usize;
+    settle(
+        &mut FrameTasks { frames, clock },
+        deadline,
+        SettleLimits::of(config),
+    )
+}
+
+/// 一次结算的次数上限（取自 [`ScriptConfig`]）。
+#[derive(Debug, Clone, Copy)]
+struct SettleLimits {
+    /// `settle_max_steps`：定时器回调数。
+    max_steps: usize,
+    /// `settle_max_scripts`：动态外链脚本数。
+    max_scripts: usize,
+}
+
+impl SettleLimits {
+    fn of(config: &ScriptConfig) -> Self {
+        Self {
+            max_steps: config.settle_max_steps,
+            max_scripts: config.settle_max_scripts,
+        }
+    }
+}
+
+/// 一次结算里已触发的定时器回调数与已执行的动态外链脚本数（分别对照 `settle_max_steps` /
+/// `settle_max_scripts`）。
+#[derive(Debug, Default, Clone, Copy)]
+struct SettleCounts {
+    fired: usize,
+    scripts: usize,
+}
+
+/// 结算时执行任务的一方：单个会话的工作线程（[`Worker`]，`ScriptSession::settle_timers`）或共用时钟的
+/// 一组框架（[`settle_frames`]）。两者走同一个 [`fire_due_timers`]，只在「怎样执行一个任务」上不同。
+/// `index` 是框架下标；单个会话只有下标 0。
+trait TaskHost {
+    /// 框架数（结算中可以增加）。
+    fn frame_count(&self) -> usize;
+    /// 会话是否已作废（墙钟 / 执行步耗尽）；作废时返回致命错误。
+    fn check_live(&self) -> Result<(), String>;
+    /// 执行第 `index` 个框架排队的一个动态外链脚本（`allowed` 为假时只记错误、不执行）。
+    fn run_pending_external(
+        &mut self,
+        index: usize,
+        allowed: bool,
+    ) -> Result<PendingScript, String>;
+    /// 第 `index` 个框架里到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局注册序号）。
+    fn next_timer(&mut self, index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String>;
+    /// 把时钟推进到 `at` 并触发第 `index` 个框架的定时器 `id`。
+    fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String>;
+    /// 第 `index` 个框架执行完一个任务之后（宿主据此加载新插入的子框架）。
+    fn after_task(&mut self, index: usize) -> Result<(), String>;
+    /// 第 `index` 个框架的静止阶段（[`ScriptSession::rest`]）：返回这期间页面是否有变化。
+    fn rest(&mut self, index: usize) -> Result<bool, String>;
+    /// 结算失败（静止阶段轮数用尽）记一条脚本错误，记在主框架上。
+    fn report(&mut self, message: String) -> Result<(), String>;
+}
+
+/// [`settle_frames`] 的 [`TaskHost`]：每个框架经自己的会话执行任务，时钟由宿主推进。
+struct FrameTasks<'a> {
+    frames: &'a mut dyn FrameSet,
+    clock: &'a SharedClock,
+}
+
+impl TaskHost for FrameTasks<'_> {
+    fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn check_live(&self) -> Result<(), String> {
+        // 每个会话调用自己检查工作线程是否作废（`ScriptSession::call`）。
+        Ok(())
+    }
+
+    fn run_pending_external(
+        &mut self,
+        index: usize,
+        allowed: bool,
+    ) -> Result<PendingScript, String> {
+        self.frames.session(index).run_pending_external(allowed)
+    }
+
+    fn next_timer(&mut self, index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String> {
+        self.frames.session(index).next_timer(deadline)
+    }
+
+    fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String> {
+        self.clock.advance_to(at);
+        self.frames.session(index).fire_timer(id)
+    }
+
+    fn after_task(&mut self, index: usize) -> Result<(), String> {
+        self.frames.after_task(index)
+    }
+
+    fn rest(&mut self, index: usize) -> Result<bool, String> {
+        self.frames.session(index).rest()
+    }
+
+    fn report(&mut self, message: String) -> Result<(), String> {
+        self.frames.session(0).report_error(message)
+    }
+}
+
+/// 一次结算（引擎与参考端 `settleScriptClock` 的共同语义，`docs/interaction-steps.md`「结算」）：
+/// 每一轮先 [`fire_due_timers`]，再进入静止阶段——各框架播完有限动画、派发动画事件（[`TaskHost::rest`]）；
+/// 静止阶段里页面有变化（DOM 变动、新动画、新的外链脚本、未达次数上限时截止前仍有到期的定时器），就再来
+/// 一轮，最多 [`crate::anim::REST_MAX_ROUNDS`] 轮，仍未静止记一条错误（参考端判失败）。截止时刻与次数上限
+/// 在各轮间共用。外链脚本超过上限时直接结束（错误已记，与参考端判失败一致）。返回触发的回调数。
+fn settle(host: &mut dyn TaskHost, deadline: u64, limits: SettleLimits) -> Result<usize, String> {
+    let mut counts = SettleCounts::default();
+    for _ in 0..crate::anim::REST_MAX_ROUNDS {
+        if fire_due_timers(host, deadline, limits, &mut counts)? {
+            return Ok(counts.fired);
+        }
+        let capped = counts.fired >= limits.max_steps;
+        if !rest_phase(host, deadline, capped)? {
+            return Ok(counts.fired);
+        }
+    }
+    host.report(format!(
+        "结算后页面在 {} 轮内仍未静止（动画结束事件等持续改动页面）",
+        crate::anim::REST_MAX_ROUNDS
+    ))?;
+    Ok(counts.fired)
+}
+
+/// 结算的静止阶段：逐个框架做 [`TaskHost::rest`]（之后照常加载新插入的子框架），再看截止前是否还有到期的
+/// 定时器（`capped` 时不算：已达次数上限，就地取样）。返回页面是否有变化（要不要再来一轮）。
+fn rest_phase(host: &mut dyn TaskHost, deadline: u64, capped: bool) -> Result<bool, String> {
+    let mut changed = false;
+    let mut index = 0;
+    while index < host.frame_count() {
+        changed |= host.rest(index)?;
+        host.after_task(index)?;
+        index += 1;
+    }
+    if !capped {
+        for index in 0..host.frame_count() {
+            changed |= host.next_timer(index, deadline)?.is_some();
+        }
+    }
+    Ok(changed)
+}
+
+/// 按（到期时刻, 全局注册序号）触发截止前到期的定时器，直到没有到期的或达到次数上限。
+/// 动态插入的外链脚本按「异步脚本」语义在下一个任务执行，先于推进虚拟时钟；与浏览器一致，脚本加载执行
+/// 不是定时器回调，不计入 `settle_max_steps`，达到上限后也照常执行。互相插入的脚本链由
+/// `settle_max_scripts` 确定地截停：超出即记错误并返回 `true`（本次结算终止）。
+fn fire_due_timers(
+    host: &mut dyn TaskHost,
+    deadline: u64,
+    limits: SettleLimits,
+    counts: &mut SettleCounts,
+) -> Result<bool, String> {
     'settle: loop {
-        for index in 0..frames.len() {
-            let allowed = scripts < config.settle_max_scripts;
-            match frames.session(index).run_pending_external(allowed)? {
+        host.check_live()?;
+        for index in 0..host.frame_count() {
+            let allowed = counts.scripts < limits.max_scripts;
+            match host.run_pending_external(index, allowed)? {
                 PendingScript::None => {}
                 PendingScript::Ran => {
-                    scripts += 1;
-                    frames.after_task(index)?;
+                    counts.scripts += 1;
+                    host.after_task(index)?;
                     continue 'settle;
                 }
-                PendingScript::Blocked => break 'settle,
+                PendingScript::Blocked => return Ok(true),
             }
         }
-        if fired >= config.settle_max_steps {
-            break;
+        if counts.fired >= limits.max_steps {
+            return Ok(false);
         }
         let mut earliest: Option<(u64, u64, usize)> = None;
-        for index in 0..frames.len() {
-            if let Some((at, id)) = frames.session(index).next_timer(deadline)? {
+        for index in 0..host.frame_count() {
+            if let Some((at, id)) = host.next_timer(index, deadline)? {
                 if earliest.is_none_or(|(a, i, _)| (at, id) < (a, i)) {
                     earliest = Some((at, id, index));
                 }
             }
         }
         let Some((at, id, index)) = earliest else {
-            break;
+            return Ok(false);
         };
-        clock.advance_to(at);
-        frames.session(index).fire_timer(id)?;
-        fired += 1;
-        frames.after_task(index)?;
+        host.fire_timer(index, at, id)?;
+        counts.fired += 1;
+        host.after_task(index)?;
     }
-    Ok(fired)
 }
 
 /// 一次文档脚本运行的结果：脚本 / 监听器 / 定时器报出的错误（不中断后续脚本，与浏览器一致）。
@@ -742,6 +897,24 @@ impl ScriptSession {
         }
     }
 
+    /// 结算的静止阶段（[`settle_frames`] 对每个框架调用）：做一次样式变更事件，把有限动画播完
+    /// （`finish()`，兑现 `finished`），再派发排队的动画事件。返回这期间页面是否有变化：DOM 变动、
+    /// 出现了新动画，或有新排队的动态外链脚本。
+    pub fn rest(&mut self) -> Result<bool, String> {
+        match self.call(Request::Rest)? {
+            Reply::Bool(Ok(changed)) => Ok(changed),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 记一条脚本错误（宿主驱动的结算失败时由 [`settle_frames`] 记在主框架上）。
+    pub fn report_error(&mut self, message: String) -> Result<(), String> {
+        match self.call(Request::ReportError(message))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
     /// 推进虚拟时钟以确定性结算待执行的 `setTimeout` / `requestAnimationFrame` / 动画。
     pub fn settle_timers(&mut self) -> Result<usize, String> {
         match self.call(Request::Settle)? {
@@ -897,6 +1070,10 @@ enum Request {
     NextTimer(u64),
     FireTimer(u64),
     PendingExternal(bool),
+    /// 结算的静止阶段（[`ScriptSession::rest`]）。
+    Rest,
+    /// 记一条脚本错误（[`ScriptSession::report_error`]）。
+    ReportError(String),
     /// 在同一运行时里为子框架建立新的 realm（[`ScriptSession::open_frame`]）。
     OpenRealm {
         owner: u64,
@@ -1101,6 +1278,8 @@ struct HostInner {
     pending_external: VecDeque<NodeId>,
     /// 当前用户激活剩余可产生的宿主动作数；`None` 表示不在用户点击中。
     activation: Option<usize>,
+    /// 样式变更事件之间保存的动画 / 过渡状态。
+    anim: crate::anim::AnimState,
 }
 
 impl HostInner {
@@ -1265,6 +1444,14 @@ struct HostEntry {
     dispatch_script_event: Persistent<Function<'static>>,
     /// 投递一条 `message` 事件（`postMessage` 排队的任务到期）。
     deliver_message: Persistent<Function<'static>>,
+    /// 样式变更事件（CSS 动画 / 过渡对账）。
+    animations_sync: Persistent<Function<'static>>,
+    /// 结算的静止阶段：有限动画 finish()（兑现 finished promise）。
+    animations_rest: Persistent<Function<'static>>,
+    /// 静止阶段里排队的动画事件派发；返回出现过的动画数。
+    animations_flush: Persistent<Function<'static>>,
+    /// 快照用的动画导出（JSON，节点以句柄标识；没有动画时为空串）。
+    export_animations: Persistent<Function<'static>>,
 }
 
 /// 脚本执行失败的分类。
@@ -1556,6 +1743,7 @@ impl Worker {
                 started_scripts,
                 pending_external: VecDeque::new(),
                 activation: None,
+                anim: crate::anim::AnimState::default(),
             }),
         });
         if base.is_none() {
@@ -1700,56 +1888,26 @@ impl Worker {
                 }
                 Ok(Reply::Count(0))
             }
-            Request::NextTimer(deadline) => {
-                let inner = self.shared.state.borrow();
-                Ok(Reply::Timer(
-                    inner
-                        .timers
-                        .iter()
-                        .filter(|(_, t)| t.fire_at_ms <= deadline)
-                        .map(|(&id, t)| (t.fire_at_ms, id))
-                        .min(),
-                ))
-            }
-            Request::FireTimer(id) => {
-                let due = {
-                    let mut inner = self.shared.state.borrow_mut();
-                    let entry = inner.timers.get(&id).cloned();
-                    if let Some(entry) = &entry {
-                        inner.dequeue_timer(id, entry);
-                    }
-                    entry
-                };
-                if let Some(entry) = due {
-                    self.run_task(id, entry.message)?;
-                }
-                Ok(Reply::Count(0))
-            }
+            Request::NextTimer(deadline) => Ok(Reply::Timer(self.earliest_timer(deadline))),
+            Request::FireTimer(id) => self.fire_queued_timer(id).map(|()| Reply::Count(0)),
             Request::OpenRealm { .. } | Request::Shutdown => {
                 Err("脚本工作线程收到了错位的请求".to_owned())
             }
             Request::PendingExternal(allowed) => {
-                let pending = self.shared.state.borrow_mut().pending_external.pop_front();
-                let Some(script_id) = pending else {
-                    return Ok(Reply::Pending(PendingScript::None));
-                };
-                if !allowed {
-                    let mut inner = self.shared.state.borrow_mut();
-                    inner.pending_external.push_front(script_id);
-                    let max = inner.config.settle_max_scripts;
-                    inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max}"));
-                    return Ok(Reply::Pending(PendingScript::Blocked));
-                }
-                self.run_external(script_id)?;
-                Ok(Reply::Pending(PendingScript::Ran))
+                self.pending_external_step(allowed).map(Reply::Pending)
+            }
+            Request::Rest => self
+                .animations_rest()
+                .map(|changed| Reply::Bool(Ok(changed))),
+            Request::ReportError(message) => {
+                self.push_error(message);
+                Ok(Reply::Count(0))
             }
             Request::StepCount => Ok(Reply::StepCount(
                 crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
             )),
             Request::Settle => self.settle_timers().map(Reply::Count),
-            Request::Serialize => Ok(Reply::Html(
-                self.shared.state.borrow().dom.serialize_document(),
-            )),
+            Request::Serialize => self.serialize_with_animations().map(Reply::Html),
             Request::Snapshot => Ok(Reply::Dom(Box::new(self.shared.state.borrow().dom.clone()))),
             Request::HostActions { take } => {
                 let mut inner = self.shared.state.borrow_mut();
@@ -1838,6 +1996,7 @@ impl Worker {
         self.call_entry_with_value(func, args, None)
     }
 
+    /// 调用一个宿主入口（一个宿主任务），任务结束后做一次样式变更事件（CSS 动画 / 过渡对账）。
     fn call_entry_with_value(
         &mut self,
         func: &Persistent<Function<'static>>,
@@ -1862,13 +2021,37 @@ impl Worker {
         }
     }
 
-    /// 调用宿主入口：先传数值参数，再传字符串参数。
+    /// 调用一个宿主入口（一个宿主任务），任务结束后做一次样式变更事件（CSS 动画 / 过渡对账）。
     fn call_entry_strings(
         &mut self,
         func: &Persistent<Function<'static>>,
         args: &[f64],
         strings: &[&str],
     ) -> Result<(), String> {
+        self.invoke_entry::<()>(func, args, strings)?;
+        let sync = self.entry.animations_sync.clone();
+        self.invoke_entry::<()>(&sync, &[], &[]).map(drop)
+    }
+
+    /// 调用一个无参宿主入口并取回字符串结果（不做样式变更事件）；脚本异常记错误后返回空串。
+    fn call_entry_text(&mut self, func: &Persistent<Function<'static>>) -> Result<String, String> {
+        Ok(self
+            .invoke_entry::<Coerced<String>>(func, &[], &[])?
+            .map(|text| text.0)
+            .unwrap_or_default())
+    }
+
+    /// 调用宿主入口（先传数值参数，再传字符串参数），之后跑完微任务。所有宿主入口调用都经过这里。
+    /// 脚本异常（入口或微任务里）记进错误列表：入口抛出时返回 `Ok(None)`；会话作废时返回 `Err`。
+    fn invoke_entry<R>(
+        &mut self,
+        func: &Persistent<Function<'static>>,
+        args: &[f64],
+        strings: &[&str],
+    ) -> Result<Option<R>, String>
+    where
+        R: for<'js> FromJs<'js>,
+    {
         let shared = Rc::clone(&self.shared);
         let outcome = self.context.with(|ctx| {
             let result = func.clone().restore(&ctx).and_then(|f| {
@@ -1879,27 +2062,55 @@ impl Worker {
                 for value in strings {
                     args.push(js_string(&ctx, value)?);
                 }
-                f.call::<_, ()>((Rest(args),))
+                f.call::<_, R>((Rest(args),))
             });
             result.map_err(|e| classify(&ctx, &shared, e))
         });
-        let outcome = match outcome {
-            Ok(()) => Ok(()),
+        let value = match outcome {
+            Ok(value) => Some(value),
             Err(ExecError::Script(msg)) => {
                 self.push_error(msg);
-                Ok(())
+                None
             }
-            Err(ExecError::Fatal(msg)) => Err(msg),
+            Err(ExecError::Fatal(msg)) => return Err(msg),
         };
-        outcome?;
         match self.run_jobs() {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(value),
             Err(ExecError::Fatal(msg)) => Err(msg),
             Err(ExecError::Script(msg)) => {
                 self.push_error(msg);
-                Ok(())
+                Ok(value)
             }
         }
+    }
+
+    /// 本 realm 的静止阶段（与参考端 `script_clock.mjs` 的 `rest` 同语义）：播完有限动画、派发动画事件，
+    /// 报告这期间页面是否有变化（DOM 变动、出现新动画、新的外链脚本）。「截止前仍有到期的定时器」
+    /// 由 [`rest_phase`] 对整组框架统一判断。
+    fn animations_rest(&mut self) -> Result<bool, String> {
+        let before = self.shared.state.borrow().dom.serialize_document();
+        let rest = self.entry.animations_rest.clone();
+        self.call_entry_text(&rest)?;
+        let flush = self.entry.animations_flush.clone();
+        let seen = self.call_entry_text(&flush)?.parse::<f64>().unwrap_or(0.0);
+        let inner = self.shared.state.borrow();
+        let mutated = inner.dom.serialize_document() != before;
+        Ok(mutated || seen > 0.0 || !inner.pending_external.is_empty())
+    }
+
+    /// 导出 HTML，并把仍有效果的动画写进 `<head>` 末尾的快照标记（见 [`crate::anim::marker_json`]）。
+    fn serialize_with_animations(&mut self) -> Result<String, String> {
+        let func = self.entry.export_animations.clone();
+        let exported = self.call_entry_text(&func)?;
+        let inner = self.shared.state.borrow();
+        let html = inner.dom.serialize_document();
+        let Some(json) = (!exported.is_empty())
+            .then(|| crate::anim::marker_json(&inner.dom, &exported))
+            .flatten()
+        else {
+            return Ok(html);
+        };
+        Ok(crate::anim::insert_marker(&html, &json))
     }
 
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
@@ -2057,21 +2268,57 @@ impl Worker {
         let max_scripts = self.shared.state.borrow().config.settle_max_scripts;
         let mut ran = 0usize;
         loop {
-            if self.shared.guard.expired() {
-                return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
+            self.check_live()?;
+            match self.pending_external_step(ran < max_scripts)? {
+                PendingScript::Ran => ran += 1,
+                PendingScript::None | PendingScript::Blocked => return Ok(()),
             }
-            let pending = self.shared.state.borrow_mut().pending_external.pop_front();
-            let Some(script_id) = pending else {
-                return Ok(());
-            };
-            if ran >= max_scripts {
-                let mut inner = self.shared.state.borrow_mut();
-                inner.pending_external.push_front(script_id);
-                inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max_scripts}"));
-                return Ok(());
+        }
+    }
+
+    /// 取出一个排队的动态外链脚本执行；`allowed` 为假（已到上限）时放回队首、记一条错误。
+    fn pending_external_step(&mut self, allowed: bool) -> Result<PendingScript, String> {
+        let pending = self.shared.state.borrow_mut().pending_external.pop_front();
+        let Some(script_id) = pending else {
+            return Ok(PendingScript::None);
+        };
+        if !allowed {
+            let mut inner = self.shared.state.borrow_mut();
+            inner.pending_external.push_front(script_id);
+            let max = inner.config.settle_max_scripts;
+            inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max}"));
+            return Ok(PendingScript::Blocked);
+        }
+        self.run_external(script_id)?;
+        Ok(PendingScript::Ran)
+    }
+
+    /// 本 realm 到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局注册序号）。
+    fn earliest_timer(&self, deadline: u64) -> Option<(u64, u64)> {
+        self.shared
+            .state
+            .borrow()
+            .timers
+            .iter()
+            .filter(|(_, t)| t.fire_at_ms <= deadline)
+            .map(|(&id, t)| (t.fire_at_ms, id))
+            .min()
+    }
+
+    /// 触发一个定时器（时钟已推进到它的到期时刻）：一次性的移出队列，周期性的按当前时刻重排。
+    /// 已被取消的什么都不做。
+    fn fire_queued_timer(&mut self, id: u64) -> Result<(), String> {
+        let due = {
+            let mut inner = self.shared.state.borrow_mut();
+            let entry = inner.timers.get(&id).cloned();
+            if let Some(entry) = &entry {
+                inner.dequeue_timer(id, entry);
             }
-            self.run_external(script_id)?;
-            ran += 1;
+            entry
+        };
+        match due {
+            Some(entry) => self.run_task(id, entry.message),
+            None => Ok(()),
         }
     }
 
@@ -2091,63 +2338,63 @@ impl Worker {
         self.call_entry(&func, &[handle as f64, if loaded { 1.0 } else { 0.0 }])
     }
 
+    /// 一次结算（[`settle`]，与 [`settle_frames`] 同一套流程）：本 realm 是唯一的框架。
     fn settle_timers(&mut self) -> Result<usize, String> {
-        let (start_ms, max_ms, max_steps) = {
+        let (deadline, limits) = {
             let inner = self.shared.state.borrow();
             (
-                inner.clock.now_ms(),
-                inner.config.settle_max_ms,
-                inner.config.settle_max_steps,
+                inner
+                    .clock
+                    .now_ms()
+                    .saturating_add(inner.config.settle_max_ms),
+                SettleLimits::of(&inner.config),
             )
         };
-        let deadline = start_ms.saturating_add(max_ms);
-        let max_scripts = self.shared.state.borrow().config.settle_max_scripts;
-        let mut fired = 0usize;
-        let mut scripts = 0usize;
+        settle(self, deadline, limits)
+    }
+}
 
-        loop {
-            if self.shared.guard.expired() {
-                return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
-            }
-            // 动态插入的外链脚本按「异步脚本」语义在下一个任务执行，先于推进虚拟时钟。
-            // 与浏览器一致：脚本加载执行不是定时器回调，不计入 settle_max_steps，达到上限后也照常执行
-            // （浏览器不会因为定时器多而不执行已插入的脚本）。互相插入的脚本链由 settle_max_scripts
-            // 确定地截停：超出即记错误并结束本次结算。
-            let pending = self.shared.state.borrow_mut().pending_external.pop_front();
-            if let Some(script_id) = pending {
-                if scripts >= max_scripts {
-                    let mut inner = self.shared.state.borrow_mut();
-                    inner.pending_external.push_front(script_id);
-                    inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max_scripts}"));
-                    break;
-                }
-                self.run_external(script_id)?;
-                scripts += 1;
-                continue;
-            }
-            if fired >= max_steps {
-                break;
-            }
-            let next = {
-                let mut inner = self.shared.state.borrow_mut();
-                let earliest = inner
-                    .timers
-                    .iter()
-                    .filter(|(_, t)| t.fire_at_ms <= deadline)
-                    .min_by_key(|(&id, t)| (t.fire_at_ms, id))
-                    .map(|(&id, t)| (id, t.clone()));
-                let Some((id, entry)) = earliest else {
-                    break;
-                };
-                inner.clock.advance_to(entry.fire_at_ms);
-                inner.dequeue_timer(id, &entry);
-                (id, entry.message)
-            };
+/// 单个会话的结算：只有本 realm 一个框架，时钟是本会话的（可能与其它框架共用）。
+impl TaskHost for Worker {
+    fn frame_count(&self) -> usize {
+        1
+    }
 
-            self.run_task(next.0, next.1)?;
-            fired += 1;
+    fn check_live(&self) -> Result<(), String> {
+        if self.shared.guard.expired() {
+            return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
         }
-        Ok(fired)
+        Ok(())
+    }
+
+    fn run_pending_external(
+        &mut self,
+        _index: usize,
+        allowed: bool,
+    ) -> Result<PendingScript, String> {
+        self.pending_external_step(allowed)
+    }
+
+    fn next_timer(&mut self, _index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String> {
+        Ok(self.earliest_timer(deadline))
+    }
+
+    fn fire_timer(&mut self, _index: usize, at: u64, id: u64) -> Result<(), String> {
+        self.shared.state.borrow().clock.advance_to(at);
+        self.fire_queued_timer(id)
+    }
+
+    fn after_task(&mut self, _index: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn rest(&mut self, _index: usize) -> Result<bool, String> {
+        self.animations_rest()
+    }
+
+    fn report(&mut self, message: String) -> Result<(), String> {
+        self.push_error(message);
+        Ok(())
     }
 }
 
@@ -2766,7 +3013,14 @@ fn install_shim<'js>(
             1.0
         },
     )?;
-    let entry: Object = init.call((ctx.globals(), bridge, options))?;
+    let entry: Object = init.call((ctx.globals(), bridge.clone(), options))?;
+    let hooks: Object = entry.get("animationHooks")?;
+    let anim_init: Function = ctx.eval_with_options(ANIM_SHIM_JS, script_eval_options())?;
+    let anim_entry: Object = anim_init.call((ctx.globals(), bridge, hooks))?;
+    let get_anim_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
+        let f: Function = anim_entry.get(name)?;
+        Ok(Persistent::save(ctx, f))
+    };
     let get_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = entry.get(name)?;
         Ok(Persistent::save(ctx, f))
@@ -2781,6 +3035,10 @@ fn install_shim<'js>(
         invoke_timer: get_fn("invokeTimer")?,
         dispatch_script_event: get_fn("dispatchScriptEvent")?,
         deliver_message: get_fn("deliverMessage")?,
+        animations_sync: get_anim_fn("sync")?,
+        animations_rest: get_anim_fn("rest")?,
+        animations_flush: get_anim_fn("flush")?,
+        export_animations: get_anim_fn("exportJson")?,
     };
     let wrap_node = get_fn("wrapNode")?;
     // 最后一步才存进 Shared：之后 Worker 一定建成，由它的 Drop 负责清空。
@@ -2830,6 +3088,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("queryAllJson", native_query_all_json),
         ("matches", native_matches),
         ("getComputedStyleJson", native_get_computed_style_json),
+        ("animSyncJson", native_anim_sync_json),
         ("getRectJson", native_get_rect_json),
         ("activateAnchor", native_activate_anchor),
         ("navigate", native_navigate),
@@ -3358,6 +3617,18 @@ fn native_get_computed_style_json<'js>(
     let h = arg_node(ctx, args, 0)?;
     let map = read_node(ctx, sh, h, |dom, id| dom.computed_style_map(id))?;
     json_value(ctx, &map, "{}")
+}
+
+/// 样式变更事件：全文档级联一次，返回 CSS 动画列表与新触发的过渡（见 [`crate::anim::sync`]）。
+fn native_anim_sync_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let report = with_inner(ctx, sh, |inner| {
+        crate::anim::sync(&inner.dom, &mut inner.anim)
+    })?;
+    json_value(ctx, &report, "{\"unchanged\":true}")
 }
 
 fn native_get_rect_json<'js>(

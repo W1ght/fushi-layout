@@ -13,7 +13,7 @@
   - #ticks：setInterval(100) 每次高 +1px：load 后的 2000ms 窗口里 20 次，第 1 步后再 20 次；
   - #late：3000ms 后才到期，load 后的窗口里不触发，第 1 步的窗口（2000–4000ms）里触发 → 50px；
   - #clock：500ms 时按 Date.now() / new Date() 设高 / 宽（虚拟时钟起点 + 500）→ 50px / 50px；
-  - #tr：load 时改宽，带 1s 过渡；静止状态是终值 300px（引擎不实现过渡，直接是终值）；
+  - #tr：load 时改宽，带 1s 过渡；两端都在结算的静止阶段把过渡播完，静止状态是终值 300px；
   - #box：第 1 步点击 #go 后用 requestAnimationFrame 跑 160ms 动画，高 0 → 80px。
 -->
 <title>MDX entry: script timers</title>
