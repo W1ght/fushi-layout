@@ -1061,17 +1061,50 @@ enum Origin {
 /// 未分层规则的层序（CSS Cascade 5：普通声明里未分层规则高于任何具名层）。
 const UNLAYERED: u32 = u32::MAX;
 
-/// 级联来源段（CSS Cascade 5 §6.1，升序即优先级升序）。
+// 级联来源段（CSS Cascade 5 §6.1「Cascade Sorting Order」的来源与重要性，升序即优先级升序）。
+// 声明排序键 `(段, 层序, 特异性, 出现顺序, 声明序号)` 的第一位，只用这些常量，不写字面量。
+
+/// UA 普通声明（html.css / quirks.css 与按元素状态注入的 UA 规则）。
 const BAND_UA: u8 = 0;
+/// 作者普通声明（样式表与呈现提示）。
 const BAND_AUTHOR: u8 = 1;
+/// 行内 `style` 普通声明：作者来源里高于样式表（CSS Style Attributes §3）。
 const BAND_INLINE: u8 = 2;
-/// 动画来源：作者普通声明之上、`!important` 之下。
+/// 动画来源：作者普通声明之上、`!important` 之下（CSS Cascade 5 §6.1 的 Animation declarations）。
 const BAND_ANIMATION: u8 = 3;
+/// 作者 `!important`。
 const BAND_AUTHOR_IMPORTANT: u8 = 4;
+/// 行内 `style` 的 `!important`。
 const BAND_INLINE_IMPORTANT: u8 = 5;
+/// UA `!important`：高于所有作者声明。
 const BAND_UA_IMPORTANT: u8 = 6;
-/// 过渡来源：高于所有来源。
+/// 过渡来源：高于所有来源（CSS Cascade 5 §6.1 的 Transition declarations）。
 const BAND_TRANSITION: u8 = 7;
+
+/// 呈现提示（SVG 呈现属性、HTML 表格与 `<img align>` 属性）的层序：作者来源里最低的层，
+/// 与特异性 0、出现顺序 0 一起排在所有作者规则之前（CSS Cascade 5 §6.4.1「presentational hints」）。
+const PRESENTATIONAL_HINT_LAYER: u32 = 0;
+
+/// 作者明确写出的声明所在的段：作者 / 行内的普通与 `!important`。动画与过渡是独立来源
+/// （CSS Cascade 5 §6.1），不算作者样式；控件据此判断原生外观是否让位（Blink 只看匹配结果里的
+/// 作者声明，动画插值另行分析）。
+fn is_author_band(band: u8) -> bool {
+    matches!(
+        band,
+        BAND_AUTHOR | BAND_INLINE | BAND_AUTHOR_IMPORTANT | BAND_INLINE_IMPORTANT
+    )
+}
+
+/// 样式表规则里一条声明的 `(段, 层序)`。普通声明里后声明的层优先、未分层最高；`!important`
+/// 反过来，先声明的层优先、未分层最低（CSS Cascade 5 §6.4），所以层序取反。
+fn rule_band(origin: Origin, important: bool, layer: u32) -> (u8, u32) {
+    match (origin, important) {
+        (Origin::Ua, false) => (BAND_UA, layer),
+        (Origin::Author, false) => (BAND_AUTHOR, layer),
+        (Origin::Author, true) => (BAND_AUTHOR_IMPORTANT, u32::MAX - layer),
+        (Origin::Ua, true) => (BAND_UA_IMPORTANT, u32::MAX - layer),
+    }
+}
 
 /// 单条 CSS 声明（含是否携带 `!important`）。
 #[derive(Debug, Clone)]
@@ -1629,7 +1662,11 @@ impl StyleEngine {
         };
         let mut decl_stream: Vec<(DeclKey, &str, &str)> = Vec::new();
         for (di, (key, value)) in svg_hints.iter().enumerate() {
-            decl_stream.push(((1, 0, (0, 0, 0), 0, di), key, value.as_str()));
+            decl_stream.push((
+                (BAND_AUTHOR, PRESENTATIONAL_HINT_LAYER, (0, 0, 0), 0, di),
+                key,
+                value.as_str(),
+            ));
         }
         for rule in &self.rules {
             if rule.pseudo == pseudo
@@ -1640,12 +1677,7 @@ impl StyleEngine {
                 && matches_selector(dom, id, &rule.selector)
             {
                 for (di, d) in rule.decls.iter().enumerate() {
-                    let (band, layer_rank) = match (rule.origin, d.important) {
-                        (Origin::Ua, false) => (BAND_UA, rule.layer),
-                        (Origin::Author, false) => (BAND_AUTHOR, rule.layer),
-                        (Origin::Author, true) => (BAND_AUTHOR_IMPORTANT, u32::MAX - rule.layer),
-                        (Origin::Ua, true) => (BAND_UA_IMPORTANT, u32::MAX - rule.layer),
-                    };
+                    let (band, layer_rank) = rule_band(rule.origin, d.important, rule.layer);
                     decl_stream.push((
                         (band, layer_rank, rule.selector.specificity, rule.order, di),
                         d.key.as_str(),
@@ -1678,12 +1710,16 @@ impl StyleEngine {
             Vec::new()
         };
         for (di, (key, value)) in table_hints.iter().enumerate() {
-            decl_stream.push(((1, 0, (0, 0, 0), 0, di), *key, value.as_str()));
+            decl_stream.push((
+                (BAND_AUTHOR, PRESENTATIONAL_HINT_LAYER, (0, 0, 0), 0, di),
+                *key,
+                value.as_str(),
+            ));
         }
         if self.quirks && pseudo.is_none() {
             let (start, end) = quirks::margins(dom, id);
             // 排在 UA 普通声明末尾，优先级低于所有作者层，包括同值的显式 1em。
-            let key: DeclKey = (0, UNLAYERED, (0, 0, 2), usize::MAX, 0);
+            let key: DeclKey = (BAND_UA, UNLAYERED, (0, 0, 2), usize::MAX, 0);
             if start {
                 decl_stream.push((key, "margin-block-start", "0"));
             }
@@ -1694,7 +1730,11 @@ impl StyleEngine {
             for (di, (specificity, rule, k, v)) in
                 quirks_sheet::declarations(dom, id).into_iter().enumerate()
             {
-                decl_stream.push(((0, UNLAYERED, specificity, usize::MAX / 2 + rule, di), k, v));
+                decl_stream.push((
+                    (BAND_UA, UNLAYERED, specificity, usize::MAX / 2 + rule, di),
+                    k,
+                    v,
+                ));
             }
         }
         decl_stream.sort_by_key(|&(key, _, _)| key);
@@ -1826,11 +1866,7 @@ impl StyleEngine {
                 id,
                 kind,
                 decl_stream.iter().filter_map(|&((band, ..), key, val)| {
-                    matches!(
-                        band,
-                        BAND_AUTHOR | BAND_INLINE | BAND_AUTHOR_IMPORTANT | BAND_INLINE_IMPORTANT
-                    )
-                    .then_some((key, val))
+                    is_author_band(band).then_some((key, val))
                 }),
             );
         }
@@ -1861,7 +1897,11 @@ impl StyleEngine {
                 .into_iter()
                 .enumerate()
             {
-                decl_stream.push(((0, UNLAYERED, (0, 1, 1), usize::MAX - 1, i), key, value));
+                decl_stream.push((
+                    (BAND_UA, UNLAYERED, (0, 1, 1), usize::MAX - 1, i),
+                    key,
+                    value,
+                ));
             }
             decl_stream.sort_by_key(|&(key, _, _)| key);
         }
@@ -1876,7 +1916,7 @@ impl StyleEngine {
                 dom,
                 id,
                 decl_stream.iter().filter_map(|&((band, ..), key, val)| {
-                    matches!(band, BAND_AUTHOR..=BAND_INLINE_IMPORTANT).then_some((key, val))
+                    is_author_band(band).then_some((key, val))
                 }),
             );
         }
