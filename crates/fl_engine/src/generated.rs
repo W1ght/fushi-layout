@@ -170,7 +170,7 @@ fn format_counter(value: i32, style: &str) -> String {
     if style == "none" {
         return String::new();
     }
-    crate::counter_style::CounterStyleMap::predefined().representation(style, value)
+    crate::counter_style::CounterStyleMap::predefined_ref().representation(style, value)
 }
 
 impl<F: Fn(&str) -> i32> Resolver for PageCounters<F> {

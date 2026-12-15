@@ -16,7 +16,7 @@
 //! decimal、disc、square、circle、disclosure-open、disclosure-closed 不可被作者覆盖。
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -47,17 +47,6 @@ pub enum System {
     EthiopicNumeric,
 }
 
-/// `speak-as` 描述符。只影响无障碍文本（[`CounterStyleMap::text_alternative`]），不影响绘制。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpeakAs {
-    Auto,
-    Bullets,
-    Numbers,
-    Words,
-    /// 引用另一个计数器样式的读法；不存在时按 `auto`。
-    Reference(String),
-}
-
 /// 一条 `@counter-style` 规则的描述符；`None` 表示未声明（`extends` 时从被继承样式取值）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CounterStyleRule {
@@ -74,7 +63,6 @@ pub struct CounterStyleRule {
     /// (最小长度, 补位符号)。
     pub pad: Option<(usize, String)>,
     pub fallback: Option<String>,
-    pub speak_as: Option<SpeakAs>,
 }
 
 /// 解析完 `extends` 之后的计数器样式。
@@ -92,7 +80,6 @@ pub struct CounterStyle {
     pub range: Vec<(i32, i32)>,
     pub pad: (usize, String),
     pub fallback: String,
-    pub speak_as: SpeakAs,
 }
 
 /// 不可被 `@counter-style` 覆盖的名字（CSS Counter Styles 3 §3）。
@@ -174,15 +161,6 @@ pub fn normalize_name(name: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(name)
     }
-}
-
-/// 只把 disc / circle / square / disclosure-* 本身当作「预定义符号标记」（Blink
-/// `IsPredefinedSymbolMarker`）：列表标记按图形绘制，不经文字整形。
-pub fn is_symbol_marker(name: &str) -> bool {
-    matches!(
-        name,
-        "disc" | "circle" | "square" | "disclosure-open" | "disclosure-closed"
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -434,22 +412,6 @@ impl CounterStyleRule {
                     if let Some(n) = counter_name(t) {
                         self.fallback = Some(n);
                     }
-                }
-            }
-            "speak-as" => {
-                if let [Tok::Ident(s)] = toks.as_slice() {
-                    self.speak_as = Some(match s.to_ascii_lowercase().as_str() {
-                        "auto" => SpeakAs::Auto,
-                        "bullets" => SpeakAs::Bullets,
-                        "numbers" => SpeakAs::Numbers,
-                        "words" => SpeakAs::Words,
-                        // spell-out 未实现，Blink 同样不接受。
-                        "spell-out" => return,
-                        _ if is_custom_ident(s) && !s.eq_ignore_ascii_case("none") => {
-                            SpeakAs::Reference(normalize_name(s).into_owned())
-                        }
-                        _ => return,
-                    });
                 }
             }
             _ => {}
@@ -921,7 +883,6 @@ fn base_style(rule: &CounterStyleRule) -> CounterStyle {
         range: rule.range.clone().unwrap_or_default(),
         pad: rule.pad.clone().unwrap_or((0, String::new())),
         fallback: rule.fallback.clone().unwrap_or_else(|| "decimal".into()),
-        speak_as: rule.speak_as.clone().unwrap_or(SpeakAs::Auto),
     }
 }
 
@@ -949,9 +910,6 @@ fn inherit(rule: &CounterStyleRule, parent: &CounterStyle) -> CounterStyle {
     if rule.suffix.is_none() {
         s.suffix = parent.suffix.clone();
     }
-    if rule.speak_as.is_none() {
-        s.speak_as = parent.speak_as.clone();
-    }
     s
 }
 
@@ -973,56 +931,69 @@ fn extends_of(rule: &CounterStyleRule) -> Option<&str> {
 /// 沿 `extends` 链走，能回到自身即处于环上（Blink `ResolveExtendsFor`）。
 /// 只是通向环、自身不在环上的样式照常继承它的目标。
 fn in_extends_cycle(name: &str, rules: &BTreeMap<String, CounterStyleRule>) -> bool {
-    let mut seen: Vec<&str> = vec![name];
+    let mut seen: HashSet<&str> = HashSet::from([name]);
     let mut cur = rules.get(name).and_then(extends_of);
     while let Some(next) = cur {
         if next == name {
             return true;
         }
-        if seen.contains(&next) {
+        if !seen.insert(next) {
             return false;
         }
-        seen.push(next);
         cur = rules.get(next).and_then(extends_of);
     }
     false
 }
 
+/// 解析 `name` 的 `extends` 链。沿链迭代到已解析或无 `extends` 的样式，再自底向上逐个继承；
+/// 几千级的链也不会递归耗尽栈（Windows 主线程只有 1 MiB）。
 fn resolve(
     name: &str,
     rules: &BTreeMap<String, CounterStyleRule>,
     out: &mut BTreeMap<String, CounterStyle>,
 ) {
-    if out.contains_key(name) {
-        return;
+    // `(样式, 它实际继承的样式)`，按链上从近到远的顺序。
+    let mut chain: Vec<(&str, &str)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut cur = name;
+    loop {
+        if out.contains_key(cur) || !seen.insert(cur) {
+            break;
+        }
+        let Some((key, rule)) = rules.get_key_value(cur) else {
+            break;
+        };
+        let Some(parent) = extends_of(rule) else {
+            out.insert(key.clone(), base_style(rule));
+            break;
+        };
+        // 成环或指向不存在的样式时按 `extends decimal` 处理。
+        let target = if in_extends_cycle(cur, rules) || !rules.contains_key(parent) {
+            "decimal"
+        } else {
+            parent
+        };
+        chain.push((key.as_str(), target));
+        cur = target;
     }
-    let Some(rule) = rules.get(name) else {
-        return;
-    };
-    let Some(parent) = extends_of(rule) else {
-        out.insert(name.to_owned(), base_style(rule));
-        return;
-    };
-    // 成环或指向不存在的样式时按 `extends decimal` 处理。
-    let target = if in_extends_cycle(name, rules) || !rules.contains_key(parent) {
-        "decimal"
-    } else {
-        parent
-    };
-    resolve(target, rules, out);
-    if let Some(p) = out.get(target).cloned() {
-        out.insert(name.to_owned(), inherit(rule, &p));
+    for &(name, target) in chain.iter().rev() {
+        if let Some(p) = out.get(target).cloned() {
+            out.insert(name.to_owned(), inherit(&rules[name], &p));
+        }
     }
 }
 
-fn predefined_map() -> &'static BTreeMap<String, CounterStyle> {
-    static MAP: OnceLock<BTreeMap<String, CounterStyle>> = OnceLock::new();
+/// 只含预定义样式的进程级共享表。
+fn predefined_shared() -> &'static CounterStyleMap {
+    static MAP: OnceLock<CounterStyleMap> = OnceLock::new();
     MAP.get_or_init(|| {
         let rules: BTreeMap<String, CounterStyleRule> = predefined_rules()
             .into_iter()
             .map(|r| (r.name.clone(), r))
             .collect();
-        build(&rules)
+        CounterStyleMap {
+            styles: build(&rules),
+        }
     })
 }
 
@@ -1035,9 +1006,12 @@ impl Default for CounterStyleMap {
 impl CounterStyleMap {
     /// 只含预定义样式。
     pub fn predefined() -> Self {
-        CounterStyleMap {
-            styles: predefined_map().clone(),
-        }
+        predefined_shared().clone()
+    }
+
+    /// 只含预定义样式的共享表（只读查询不必克隆整张表）。
+    pub fn predefined_ref() -> &'static Self {
+        predefined_shared()
     }
 
     /// 预定义样式加上作者 `@counter-style` 规则（按出现顺序，后者覆盖同名前者）。
@@ -1083,94 +1057,57 @@ impl CounterStyleMap {
     /// 计数器表示（不含 prefix / suffix），含 negative、pad 与 fallback（`counter()` / `counters()` 用）。
     pub fn representation(&self, name: &str, value: i32) -> String {
         let style = self.get(name);
-        self.generate(&style, value, &mut Vec::new())
+        self.generate(&style, value)
     }
 
     /// 列表标记文字：(prefix + 表示, suffix)。
     pub fn marker_text(&self, name: &str, value: i32) -> (String, String) {
         let style = self.get(name);
-        let repr = self.generate(&style, value, &mut Vec::new());
+        let repr = self.generate(&style, value);
         (format!("{}{repr}", style.prefix), style.suffix.clone())
     }
 
-    /// Blink `GenerateRepresentation` + `GenerateFallbackRepresentation`。
-    fn generate(&self, style: &CounterStyle, value: i32, visited: &mut Vec<String>) -> String {
-        if style.pad.0 <= LENGTH_LIMIT {
-            if let Some(initial) = initial_representation(style, value) {
-                let negative = needs_negative_sign(&style.system, value);
-                let mut len = initial.graphemes(true).count();
-                if negative {
-                    len += style.negative.0.graphemes(true).count();
-                    len += style.negative.1.graphemes(true).count();
-                }
-                let mut out = String::new();
-                if negative {
-                    out.push_str(&style.negative.0);
-                }
-                for _ in len..style.pad.0 {
-                    out.push_str(&style.pad.1);
-                }
-                out.push_str(&initial);
-                if negative {
-                    out.push_str(&style.negative.1);
-                }
+    /// Blink `GenerateRepresentation` + `GenerateFallbackRepresentation`。沿 fallback 链迭代：
+    /// 链上再次遇到同一样式时改用 decimal（Blink `is_in_fallback_`），decimal 总能表示。
+    fn generate(&self, style: &CounterStyle, value: i32) -> String {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut style = Cow::Borrowed(style);
+        loop {
+            if let Some(out) = Self::generate_own(&style, value) {
                 return out;
             }
-        }
-        // 回退链再次遇到同一样式时改用 decimal（Blink `is_in_fallback_`）。
-        if visited.contains(&style.name) {
-            let decimal = &self.styles["decimal"];
-            return self.generate(decimal, value, &mut vec![decimal.name.clone()]);
-        }
-        visited.push(style.name.clone());
-        let fallback = self.get(&style.fallback);
-        self.generate(&fallback, value, visited)
-    }
-
-    /// 计数器的无障碍文本（Blink `GenerateTextAlternative`，按 `speak-as`）。
-    pub fn text_alternative(&self, name: &str, value: i32) -> String {
-        let style = self.get(name);
-        let speak = self.effective_speak_as(&style, &mut Vec::new());
-        let text = self.alternative_body(&style, value, &mut Vec::new());
-        if speak == SpeakAs::Bullets {
-            return format!("{text} ");
-        }
-        format!("{}{text}{}", style.prefix, style.suffix)
-    }
-
-    fn effective_speak_as(&self, style: &CounterStyle, seen: &mut Vec<String>) -> SpeakAs {
-        match &style.speak_as {
-            SpeakAs::Reference(name) if self.contains(name) && !seen.contains(name) => {
-                seen.push(name.clone());
-                let target = self.get(name);
-                self.effective_speak_as(&target, seen)
+            if !visited.insert(style.name.clone()) {
+                let decimal = &self.styles["decimal"];
+                return Self::generate_own(decimal, value).unwrap_or_else(|| value.to_string());
             }
-            SpeakAs::Bullets => SpeakAs::Bullets,
-            SpeakAs::Numbers => SpeakAs::Numbers,
-            SpeakAs::Words => SpeakAs::Words,
-            _ => match style.system {
-                System::Cyclic => SpeakAs::Bullets,
-                System::Alphabetic => SpeakAs::Words,
-                _ => SpeakAs::Numbers,
-            },
+            style = Cow::Owned(self.get(&style.fallback).into_owned());
         }
     }
 
-    fn alternative_body(&self, style: &CounterStyle, value: i32, seen: &mut Vec<String>) -> String {
-        if let SpeakAs::Reference(name) = &style.speak_as {
-            if self.contains(name) && !seen.contains(name) {
-                seen.push(name.clone());
-                let target = self.get(name);
-                return self.alternative_body(&target, value, seen);
-            }
+    /// 样式自身能表示 `value` 时的表示（含 negative 与 pad），否则 `None`（需走 fallback）。
+    fn generate_own(style: &CounterStyle, value: i32) -> Option<String> {
+        if style.pad.0 > LENGTH_LIMIT {
+            return None;
         }
-        match self.effective_speak_as(style, &mut Vec::new()) {
-            SpeakAs::Numbers => self.representation("decimal", value),
-            SpeakAs::Bullets if !is_symbol_marker(&style.name) => {
-                self.representation("disc", value)
-            }
-            _ => self.generate(style, value, &mut Vec::new()),
+        let initial = initial_representation(style, value)?;
+        let negative = needs_negative_sign(&style.system, value);
+        let mut len = initial.graphemes(true).count();
+        if negative {
+            len += style.negative.0.graphemes(true).count();
+            len += style.negative.1.graphemes(true).count();
         }
+        let mut out = String::new();
+        if negative {
+            out.push_str(&style.negative.0);
+        }
+        for _ in len..style.pad.0 {
+            out.push_str(&style.pad.1);
+        }
+        out.push_str(&initial);
+        if negative {
+            out.push_str(&style.negative.1);
+        }
+        Some(out)
     }
 }
 
@@ -1762,6 +1699,42 @@ mod tests {
     }
 
     #[test]
+    fn long_extends_and_fallback_chains_resolve_without_recursion() {
+        // 几千级的 extends / fallback 链：旧实现逐级递归，在小栈线程上溢出。
+        const N: usize = 5000;
+        let mut rules = Vec::with_capacity(2 * N + 2);
+        rules.push(rule("e0", &[("system", "cyclic"), ("symbols", "'*'")]));
+        for i in 1..=N {
+            rules.push(rule(
+                &format!("e{i}"),
+                &[("system", &format!("extends e{}", i - 1))],
+            ));
+        }
+        // fallback 链末端回到链首，成环后改用 decimal。
+        for i in 0..=N {
+            let next = format!("f{}", (i + 1) % (N + 1));
+            rules.push(rule(
+                &format!("f{i}"),
+                &[("system", "fixed"), ("symbols", "x"), ("fallback", &next)],
+            ));
+        }
+        let result = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let m = CounterStyleMap::with_rules(rules.iter());
+                (
+                    m.representation(&format!("e{N}"), 3),
+                    m.representation("f0", 1),
+                    m.representation("f0", 7),
+                )
+            })
+            .expect("线程")
+            .join()
+            .expect("不应栈溢出");
+        assert_eq!(result, ("*".into(), "x".into(), "7".into()));
+    }
+
+    #[test]
     fn predefined_representations() {
         let m = CounterStyleMap::predefined();
         assert_eq!(m.representation("decimal", -12), "-12");
@@ -1900,10 +1873,8 @@ mod tests {
         assert_eq!(m.representation("f1", 9), "9");
         assert_eq!(m.representation("star", 3), "**");
         assert_eq!(m.representation("star", 4), "††");
-        assert_eq!(m.text_alternative("star", 4), "4. ");
         assert_eq!(m.representation("add", 7), "VII");
         assert_eq!(m.representation("add", 0), "∅");
-        assert_eq!(m.text_alternative("disc", 1), "• ");
         // 保留名不能被覆盖。
         assert!(CounterStyleRule::parse("decimal", &[]).is_none());
         // numeric 少于两个符号无效。
