@@ -117,7 +117,10 @@ fn build_box_node(tree: &mut FragmentTree<'_>, id: NodeId, path: String) -> BoxN
             }
             NodeKind::Element { .. } => {
                 // 标记层序的元素不计入路径，文本下标仍按全部 DOM 子节点计算。
-                if dom.attr(child, "data-fl-matrix-layer-order").is_some() {
+                if dom
+                    .attr(child, crate::script_layout::MATRIX_LAYER_MARKER)
+                    .is_some()
+                {
                     continue;
                 }
                 let index = children.len();

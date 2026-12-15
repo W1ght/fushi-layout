@@ -31,8 +31,8 @@ use crate::style::{
 };
 use crate::RenderOptions;
 
-/// 与 `fl_engine::export` 相同：标记层序的注入元素不计入元素路径。
-const MATRIX_LAYER_MARKER: &str = "data-fl-matrix-layer-order";
+/// 矩阵层序注入元素的标记属性：它不计入元素路径（export、script_layout、container_query 共用）。
+pub(crate) const MATRIX_LAYER_MARKER: &str = "data-fl-matrix-layer-order";
 
 /// 记住最近这么多份文档的布局（布局是 HTML 的纯函数；交互步骤每步都从头重放脚本，
 /// 前面步骤的中间状态会反复出现）。

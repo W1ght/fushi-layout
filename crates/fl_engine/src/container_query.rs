@@ -574,7 +574,9 @@ fn walk(
     let mut boxes = node.children.iter();
     for &child in &dom.node(id).children {
         if !matches!(dom.node(child).kind, NodeKind::Element { .. })
-            || dom.attr(child, "data-fl-matrix-layer-order").is_some()
+            || dom
+                .attr(child, crate::script_layout::MATRIX_LAYER_MARKER)
+                .is_some()
         {
             continue;
         }
