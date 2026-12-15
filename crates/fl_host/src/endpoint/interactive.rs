@@ -1,5 +1,5 @@
 //! 脚本仅由宿主以包模式显式启用。页面不能自行打开脚本或跳转到文件系统。
-use super::{Endpoint, Reply};
+use super::{frames::Page, Endpoint, Reply};
 use crate::{Error, Session, Version, View};
 use fl_engine::{
     dom::{DomTree, ParsedDocument},
@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) enum Scripts {
     Disabled,
     Ready,
-    Running(Box<ScriptSession>, Option<Timeline>),
+    Running(Box<Page>, Option<Timeline>),
 }
 
 #[derive(Clone, Copy)]
@@ -35,16 +35,8 @@ impl Scripts {
     }
 }
 
-fn failed(_: String) -> Error {
+pub(super) fn failed(_: String) -> Error {
     Error::Render("脚本会话失败".into())
-}
-
-fn snapshot(js: &mut ScriptSession) -> Result<String, Error> {
-    let html = js.serialize_html().map_err(failed)?;
-    if html.len() > 4 * 1024 * 1024 {
-        return Err(Error::InvalidRequest);
-    }
-    Ok(html)
 }
 
 impl Endpoint {
@@ -71,11 +63,12 @@ impl Endpoint {
         view: View,
         realtime: bool,
         preloads: &[String],
+        frames: Option<String>,
     ) -> Result<Reply, Error> {
-        let (parsed, scripts) = self.prepare_interactive(html, &view, realtime, preloads)?;
-        let reply = self
-            .session
-            .load_parsed(parsed, self.root.clone(), view, Self::frame)?;
+        let mut root = self.root.clone();
+        let (parsed, scripts) =
+            self.prepare_interactive(html, &view, realtime, preloads, frames, &mut root)?;
+        let reply = self.session.load_parsed(parsed, root, view, Self::frame)?;
         self.scripts = scripts;
         Ok(reply)
     }
@@ -87,8 +80,9 @@ impl Endpoint {
         view: View,
         scripts: bool,
         preloads: &[String],
+        frames: Option<String>,
     ) -> Result<Reply, Error> {
-        if !scripts && !preloads.is_empty() {
+        if !scripts && (frames.is_some() || !preloads.is_empty()) {
             return Err(Error::InvalidRequest);
         }
         let mut root = self.root.clone();
@@ -96,7 +90,7 @@ impl Endpoint {
         let mut fallback = false;
         let (result, report) = unsupported::collect(|| {
             if scripts {
-                match self.prepare_interactive(html, &view, false, preloads) {
+                match self.prepare_interactive(html, &view, false, preloads, frames, &mut root) {
                     Ok((parsed, running)) => {
                         let reply = self.session.load_parsed(parsed, root, view, Self::frame)?;
                         self.scripts = running;
@@ -130,6 +124,8 @@ impl Endpoint {
         view: &View,
         realtime: bool,
         preloads: &[String],
+        frames: Option<String>,
+        root: &mut crate::Resources,
     ) -> Result<(ParsedDocument, Scripts), Error> {
         if self.session.closed {
             return Err(Error::Closed);
@@ -137,6 +133,19 @@ impl Endpoint {
         if matches!(self.scripts, Scripts::Disabled) {
             return Err(Error::InvalidRequest);
         }
+        // 用包内规范键为主文档定位并初始化祖先链，防止自引用多展开一层。
+        let key = if let Some(name) = frames {
+            if name.contains(['\\', ':', '\0', '?', '#'])
+                || name.split('/').any(|s| matches!(s, "" | "." | ".."))
+            {
+                return Err(Error::InvalidRequest);
+            }
+            let key = std::path::PathBuf::from(name);
+            root.dir = key.parent().ok_or(Error::InvalidRequest)?.to_owned();
+            Some(key)
+        } else {
+            None
+        };
         // 外链只可来自当前包。按原始 src 交给脚本运行时，缺失时不回退到磁盘。
         let mut sources = BTreeMap::new();
         let mut bytes_left = 4 * 1024 * 1024usize;
@@ -160,10 +169,9 @@ impl Endpoint {
             return Err(Error::InvalidRequest);
         }
         for src in requested {
-            if let Some(bytes) =
-                self.root
-                    .source
-                    .media(crate::ResourceKind::Script, &self.root.dir, src)
+            if let Some(bytes) = root
+                .source
+                .media(crate::ResourceKind::Script, &root.dir, src)
             {
                 bytes_left = bytes_left
                     .checked_sub(bytes.len())
@@ -182,15 +190,12 @@ impl Endpoint {
             device_pixel_ratio: view.dpr,
             ..ScriptConfig::default()
         };
-        let mut js = ScriptSession::new(html, config).map_err(failed)?;
+        let mut page = Page::new(html, config, root, key).map_err(failed)?;
+        let js = page.main();
         js.sync_viewport([view.width, view.height], [[0.; 2]; 2], [0.; 2])
             .map_err(failed)?;
-        let report = js.run_document_scripts().map_err(failed)?;
-        unsupported::script_report(&report);
-        unsupported::script_errors(report.errors.len());
-        if !report.errors.is_empty() {
-            return Err(Error::Render("页面脚本加载失败".into()));
-        }
+        page.load().map_err(failed)?;
+        let js = page.main();
         let timeline = if realtime {
             let next_ms = js.advance_frame(0).map_err(failed)?;
             if !js.take_script_errors().map_err(failed)?.is_empty() {
@@ -203,8 +208,8 @@ impl Endpoint {
         } else {
             None
         };
-        let parsed = DomTree::parse_document_scripting(&snapshot(&mut js)?, true);
-        Ok((parsed, Scripts::Running(Box::new(js), timeline)))
+        let parsed = page.snapshot(root)?;
+        Ok((parsed, Scripts::Running(Box::new(page), timeline)))
     }
 
     pub(super) fn tick(&mut self, version: Version, elapsed_ms: u64) -> Result<Reply, Error> {
@@ -273,6 +278,7 @@ impl Endpoint {
         }
         // 脚本快照经 HTML5 重解析，树形可能变化。元素类型、标识和链接也必须与画面一致。
         let verified = js
+            .main()
             .with_dom(|live| {
                 let id = live
                     .query_selector(live.document, &selector)
@@ -307,32 +313,31 @@ impl Endpoint {
         let current = self.session.snapshot(version)?;
         let g = &current.layout.script_geometry;
         // 脚本执行后若绘制失败，保留旧快照并停用已发生变更的脚本会话。
-        let Scripts::Running(mut js, mut timeline) =
+        let Scripts::Running(mut page, mut timeline) =
             std::mem::replace(&mut self.scripts, Scripts::Ready)
         else {
             unreachable!()
         };
+        let js = page.main();
         js.sync_viewport(
             [current.view.width, current.view.height],
             g.viewport_scroll_range,
             g.viewport_scroll,
         )
         .map_err(failed)?;
-        if !run(&mut js).map_err(failed)? {
+        if !run(js).map_err(failed)? {
             return Err(Error::InvalidRequest);
         }
         if let Some(t) = &mut timeline {
             t.elapsed_ms = advance.unwrap_or(t.elapsed_ms);
             t.next_ms = js.advance_frame(t.elapsed_ms).map_err(failed)?;
         }
-        if !js.take_script_errors().map_err(failed)?.is_empty() {
-            return Err(Error::Render("脚本事件未完成".into()));
-        }
-        let actions = js.take_host_actions().map_err(failed)?;
+        page.finish().map_err(failed)?;
+        let actions = page.main().take_host_actions().map_err(failed)?;
         if !activated && !actions.is_empty() {
             return Err(Error::InvalidRequest);
         }
-        let mut reply = publish(&mut self.session, version, &snapshot(&mut js)?)?;
+        let mut reply = publish(&mut self.session, version, &mut page)?;
         if let Some(action) = actions.first() {
             reply.metadata["action"] = match action {
                 HostAction::PlaySound(key) => json!({"kind":"sound","target":key}),
@@ -340,21 +345,27 @@ impl Endpoint {
                 HostAction::CardCommand(key) => json!({"kind":"pycmd","target":key}),
             };
         }
-        self.scripts = Scripts::Running(js, timeline);
+        self.scripts = Scripts::Running(page, timeline);
         Ok(reply)
     }
 }
 
-fn publish(session: &mut Session, version: Version, html: &str) -> Result<Reply, Error> {
+fn publish(session: &mut Session, version: Version, page: &mut Page) -> Result<Reply, Error> {
     let doc = session.current(version)?;
     let next = Version {
         revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
         ..version
     };
-    let mut parsed = DomTree::parse_document_scripting(html, true);
+    // 旧子树保留到新帧提交。只复制资源句柄，避免再克隆一次所有子文档。
+    let mut root = crate::Resources {
+        dir: doc.root.dir.clone(),
+        source: doc.root.source.clone(),
+        frames: None,
+    };
+    let mut parsed = page.snapshot(&mut root)?;
     let snapshot = crate::render(
         &parsed,
-        &doc.root,
+        &root,
         doc.snapshot.view.clone(),
         next,
         [0., 0.],
@@ -366,6 +377,7 @@ fn publish(session: &mut Session, version: Version, html: &str) -> Result<Reply,
         .map_err(Error::Render)?;
     let reply = Endpoint::frame(&snapshot)?;
     let current = session.document.as_mut().ok_or(Error::Empty)?;
+    current.root = root;
     current.parsed = parsed;
     current.snapshot = snapshot;
     session.inputs.clear();

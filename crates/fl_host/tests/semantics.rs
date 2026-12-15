@@ -24,3 +24,27 @@ fn semantics_respect_dom_order_and_separate_actions() {
         .iter()
         .all(|e| e.bounds.width > 0. && e.bounds.height > 0.));
 }
+
+#[test]
+fn line_wrap_keeps_spoken_word_boundaries_without_extra_targets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl_engine/tests/corpus/assets");
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let html = format!(
+            r#"<!doctype html><style>@font-face{{font-family:A;src:url(ahem.woff)}}body{{font:16px/20px A}}p{{writing-mode:{mode};inline-size:70px;margin:0}}</style><p>word next</p><p><a href="entry://x">word next</a></p>"#
+        );
+        let mut session = Session::default();
+        let version = session.load(&html, &root, View::default()).unwrap();
+        let snap = session.snapshot(version).unwrap();
+        let entries = &snap.text.semantics;
+        assert_eq!(entries.len(), 2);
+        for e in entries {
+            assert_eq!(e.label, "word next", "{mode}");
+            assert!(if mode == "horizontal-tb" {
+                e.bounds.height > 20.
+            } else {
+                e.bounds.width > 20.
+            });
+        }
+        assert_eq!(entries[1].role, Role::Link);
+    }
+}

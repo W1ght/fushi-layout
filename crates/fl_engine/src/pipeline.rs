@@ -211,11 +211,31 @@ pub fn render_host_frame_in(
     axes: &Axes<'_>,
     root: crate::local_resource::ResourceRoot,
 ) -> Result<HostFrame, String> {
+    render_host_tree(document, base_dir, opts, axes, root, None)
+}
+
+/// 用脚本宿主已结算的各层文档绘制。缺少快照的槽位不再按静态地址读取。
+pub fn render_host_tree(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+    children: Option<&[Option<SubframeDoc>]>,
+) -> Result<HostFrame, String> {
     check_matrix(opts, axes)?;
+    let root = if children.is_some_and(|list| !list.is_empty()) {
+        root.share_tree_fonts()
+    } else {
+        root
+    };
     let env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
-    let frames = Frames::Static {
-        ancestors: Vec::new(),
-        sandbox: crate::subframe::Sandbox::NONE,
+    let frames = match children {
+        Some(list) => Frames::Given(list),
+        None => Frames::Static {
+            ancestors: Vec::new(),
+            sandbox: crate::subframe::Sandbox::NONE,
+        },
     };
     let (layout, styled, scene) =
         env.layout_document(document, base_dir, opts, &frames, FontRegistry::new())?;

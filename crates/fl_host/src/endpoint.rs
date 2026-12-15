@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{ops::Range, path::Path};
 
+mod frames;
 mod interactive;
 use interactive::Scripts;
 
@@ -66,12 +67,16 @@ enum Request {
     },
     LoadResilient {
         #[serde(default)]
+        frame_document: Option<String>,
+        #[serde(default)]
         script_preloads: Vec<String>,
         html: String,
         view: Settings,
         scripts: bool,
     },
     LoadInteractive {
+        #[serde(default)]
+        frame_document: Option<String>,
         #[serde(default)]
         script_preloads: Vec<String>,
         html: String,
@@ -215,21 +220,35 @@ impl Endpoint {
                 Ok(reply)
             }
             Request::LoadResilient {
+                frame_document,
                 html,
                 view,
                 scripts,
                 script_preloads,
-            } => self.load_resilient(&html, view.checked()?, scripts, &script_preloads),
+            } => self.load_resilient(
+                &html,
+                view.checked()?,
+                scripts,
+                &script_preloads,
+                frame_document,
+            ),
             Request::LoadInteractive {
+                frame_document,
                 html,
                 view,
                 script_preloads,
-            } => self.load_interactive(&html, view.checked()?, false, &script_preloads),
+            } => self.load_interactive(
+                &html,
+                view.checked()?,
+                false,
+                &script_preloads,
+                frame_document,
+            ),
             Request::LoadRealtime {
                 html,
                 view,
                 script_preloads,
-            } => self.load_interactive(&html, view.checked()?, true, &script_preloads),
+            } => self.load_interactive(&html, view.checked()?, true, &script_preloads, None),
             Request::Tick {
                 version,
                 elapsed_ms,

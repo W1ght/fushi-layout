@@ -9,7 +9,7 @@ use fl_engine::{
     frame::Frame,
     layout::LayoutOutput,
     local_resource::ResourceRoot,
-    pipeline::{render_host_frame_in, Axes, HostFrame},
+    pipeline::{render_host_tree, Axes, HostFrame},
     style::MatrixInjection,
     RenderOptions,
 };
@@ -125,18 +125,24 @@ impl Snapshot {
 struct Resources {
     dir: PathBuf,
     source: ResourceRoot,
+    frames: Option<Vec<Option<fl_engine::subframe::SubframeDoc>>>,
 }
 
 impl Resources {
     fn directory(root: &Path) -> Result<Self, Error> {
         let (dir, source) = ResourceRoot::directory(root).ok_or(Error::InvalidRoot)?;
-        Ok(Self { dir, source })
+        Ok(Self {
+            dir,
+            source,
+            frames: None,
+        })
     }
 
     fn package(provider: std::sync::Arc<dyn ResourceProvider>) -> Self {
         Self {
             dir: PathBuf::new(),
             source: ResourceRoot::package(provider),
+            frames: None,
         }
     }
 }
@@ -183,8 +189,15 @@ fn render(
         fonts,
         frame,
         styles,
-    } = render_host_frame_in(document, &root.dir, &opts, &axes, root.source.clone())
-        .map_err(Error::Render)?;
+    } = render_host_tree(
+        document,
+        &root.dir,
+        &opts,
+        &axes,
+        root.source.clone(),
+        root.frames.as_deref(),
+    )
+    .map_err(Error::Render)?;
     Ok(Snapshot {
         layout_revision: version.revision,
         rasters,

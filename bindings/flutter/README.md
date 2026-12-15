@@ -67,13 +67,28 @@ cargo run --locked -p fl_host --example flutter_fixture
 
 构建 release 版 fl_view_host、准备锁定字体并安装示例依赖后，在 example 下运行 `flutter test --no-pub tool/diagnostics_test.dart`。可用 FL_TEST_EXE 和 FL_TEST_FONTS 指定绝对路径，复核 Windows 开发包。测试只加载仓库原创词典页和随库锁定的 jQuery。
 
-动态插入的外链脚本由调用方通过 `scriptPreloads` 指定候选地址，仍须包回调按 script 用途授权。可在仓库根目录用下面的 PowerShell 命令生成 Chrome 参考图，再进入 example 运行测试。未指定参考目录时只运行首帧测试。
+动态插入的外链脚本由调用方通过 `scriptPreloads` 指定候选地址，仍须包回调按 script 用途授权。可在仓库根目录用下面的 PowerShell 命令生成 Chrome 参考图，再进入 example 运行测试。未指定参考目录时跳过对应的 Chrome 对照。传入 frameDocument 可启用[交互子文档](../../docs/host-api.md)，同时指定顶层文档的包键。
 
 ```powershell
 node conformance/reference/extract.mjs --chrome $env:CHROME --out target/preload-cft conformance/corpus/dict/mdx/script-clock-cap.html conformance/corpus/dict/mdx/script-clock-order.html
 $env:FL_TEST_CLOCK_REFERENCE = (Resolve-Path target/preload-cft).Path
+node conformance/reference/extract.mjs --chrome $env:CHROME --out target/frames-cft conformance/corpus/dict/mdx/iframe-frames-access.html conformance/corpus/dict/mdx/iframe-sandbox-tokens.html conformance/corpus/dict/mdx/iframe-post-message.html conformance/corpus/dict/mdx/iframe-post-message-removed.html conformance/corpus/dict/mdx/iframe-content-self.html conformance/corpus/dict/mdx/iframe-content-script.html conformance/corpus/dict/mdx/iframe-event-handler-attributes.html
+$env:FL_TEST_FRAME_REFERENCE = (Resolve-Path target/frames-cft).Path
 Set-Location bindings/flutter/example
 flutter test --no-pub tool/diagnostics_test.dart
+```
+
+另设 `FL_TEST_MDX_REFERENCE` 后，[整组首帧对照](example/tool/mdx_comparison.dart)读取该目录下 dict/mdx 的 360 × 640、DPR 2 横排浅色参考 JSON 与 PNG。测试还会执行本仓库 release 版 fl-engine，逐页记录宿主相对命令行的不同像素数。只运行受版本控制的原创语料，测试用的包键清单不应用于真实词典。
+
+```powershell
+# 仓库根目录
+cargo build --locked --release -p fl_engine --bin fl-engine
+cargo build --locked --release -p fl_host --example fl_view_host
+$pages = (Get-ChildItem conformance/corpus/dict/mdx -File -Filter '*.html').FullName
+node conformance/reference/extract.mjs --chrome $env:CHROME --out target/mdx-cft @pages
+$env:FL_TEST_MDX_REFERENCE = (Resolve-Path target/mdx-cft).Path
+Set-Location bindings/flutter/example
+flutter test --no-pub -r expanded tool/diagnostics_test.dart
 ```
 
 ## 实时时钟

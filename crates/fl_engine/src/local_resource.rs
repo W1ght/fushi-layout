@@ -47,6 +47,46 @@ pub trait ResourceProvider: Send + Sync {
     fn read(&self, kind: ResourceKind, key: &str, max_bytes: u64) -> Option<Vec<u8>>;
 }
 
+/// 同一次绘制的文档树共用字体原始字节。只有宿主明确返回的正向结果可以复用。
+#[derive(Default)]
+struct FontBytes {
+    entries: std::collections::BTreeMap<String, Vec<u8>>,
+    used: usize,
+}
+
+struct TreeProvider {
+    source: std::sync::Arc<dyn ResourceProvider>,
+    fonts: std::sync::Mutex<FontBytes>,
+}
+
+impl ResourceProvider for TreeProvider {
+    fn fallback_fonts(&self) -> &[crate::fonts::LoadedFont] {
+        self.source.fallback_fonts()
+    }
+
+    fn read(&self, kind: ResourceKind, key: &str, max: u64) -> Option<Vec<u8>> {
+        if kind != ResourceKind::Font {
+            return self.source.read(kind, key, max);
+        }
+        if let Some(data) = self.fonts.lock().ok()?.entries.get(key) {
+            return (data.len() as u64 <= max).then(|| data.clone());
+        }
+        // 调用包提供方时不持有锁。容量只限制缓存，超出时仍按原规则读取。
+        let data = self.source.read(kind, key, max)?;
+        let mut fonts = self.fonts.lock().ok()?;
+        if !data.is_empty()
+            && data.len() as u64 <= max
+            && fonts.entries.len() < 64
+            && data.len() <= 32 * 1024 * 1024 - fonts.used
+            && !fonts.entries.contains_key(key)
+        {
+            fonts.used += data.len();
+            fonts.entries.insert(key.to_owned(), data.clone());
+        }
+        Some(data)
+    }
+}
+
 /// 文件根与宿主包互斥。包内资源不可交给文件系统。
 #[derive(Clone)]
 pub struct ResourceRoot {
@@ -115,6 +155,16 @@ impl ResourceRoot {
         true
     }
 
+    pub(crate) fn share_tree_fonts(mut self) -> Self {
+        self.provider = self.provider.map(|source| {
+            std::sync::Arc::new(TreeProvider {
+                source,
+                fonts: Default::default(),
+            }) as std::sync::Arc<dyn ResourceProvider>
+        });
+        self
+    }
+
     pub(crate) fn host_images(&self) -> bool {
         self.images
     }
@@ -164,6 +214,25 @@ impl ResourceRoot {
                 })
             }
         }
+    }
+
+    /// 交互子文档只允许从当前包取值。路径由 frame_source 解析，返回规范键供子资源定位。
+    pub fn package_frame(
+        &self,
+        path: &Path,
+        remaining: u64,
+        ancestors: &[PathBuf],
+    ) -> Option<(PathBuf, String)> {
+        self.provider.as_ref()?;
+        let limit = remaining.min(MAX_DOCUMENT_BYTES);
+        let key = self.key(path, limit)?;
+        if !crate::subframe::recursion_allowed(&key, ancestors) {
+            return None;
+        }
+        let bytes = self.bytes(ResourceKind::Frame, &key, limit)?;
+        let html = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
+            .into_owned();
+        Some((key, html))
     }
 
     /// 静态会话仅提供脚本和音频原始字节，执行与播放由调用方控制。

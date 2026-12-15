@@ -7,8 +7,107 @@ import 'package:fl_view_example/preview_transport.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi_layout/session.dart';
 
+import 'mdx_comparison.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  final frames = Platform.environment['FL_TEST_FRAME_REFERENCE'];
+  test('Chrome 子框架正文、消息顺序、移除和再交互', () async {
+    final root = Directory.current.parent.parent.parent.path;
+    final corpus = '$root/conformance/corpus/dict/mdx';
+    final dir =
+        Platform.environment['FL_TEST_FONTS'] ?? '$root/conformance/fonts';
+    const fontKey = 'files/NotoSerif.ttf';
+    const frameFiles = [
+      'iframe-content-child.html',
+      'iframe-content-script-child.html',
+      'iframe-content-self.html'
+    ];
+    Future<String> source(String file) async =>
+        (await File('$corpus/$file').readAsString())
+            .replaceAll('../../../fonts/', '');
+    final assets = {
+      ('font', fontKey): await File('$dir/$fontKey').readAsBytes(),
+      ('stylesheet', 'fonts.css'): utf8.encode(
+          (await File('$dir/fonts.css').readAsLines())
+              .where((line) =>
+                  !line.startsWith('@font-face') || line.contains(fontKey))
+              .join('\n')),
+      for (final child in frameFiles)
+        ('frame', child): utf8.encode(await source(child))
+    };
+    final session = FlSession(await PreviewTransport.start(
+        executable: Platform.environment['FL_TEST_EXE'] ??
+            '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
+        interactive: true,
+        read: (kind, key, limit) async {
+          final bytes = assets[(kind, key)];
+          return bytes != null && bytes.length <= limit ? bytes : null;
+        }));
+    addTearDown(session.close);
+    const view = FlSettings(size: ui.Size(360, 640), dpr: 2);
+    for (final name in [
+      'iframe-post-message',
+      'iframe-post-message-removed',
+      'iframe-frames-access',
+      'iframe-sandbox-tokens',
+      'iframe-content-self',
+      'iframe-content-script',
+      'iframe-event-handler-attributes'
+    ]) {
+      Future<List<ui.Offset>> compare(FlRaster frame, String step) async {
+        final path =
+            '$frames/dict/mdx/$name/w360-h640-dpr2-f16-lhnormal-hor-light-s1$step';
+        final tree = jsonDecode(await File('$path.json').readAsString())
+            as Map<String, dynamic>;
+        final body = (tree['root']['children'] as List).last;
+        final children = body['children'] as List;
+        final expected = [
+          for (final p in children)
+            if (p['tag'] == 'p')
+              [
+                for (final text in p['texts'])
+                  for (final cluster in text['clusters']) cluster['text']
+              ].join()
+        ];
+        expect(frame.semantics.map((s) => s.label), expected,
+            reason: '$name$step');
+        final buttons = <ui.Offset>[];
+        void collect(Map<String, dynamic> element) {
+          if (element['tag'] == 'button') {
+            final rect = element['rect'];
+            buttons.add(ui.Offset((rect['x'] as num).toDouble() + 3,
+                (rect['y'] as num).toDouble() + 3));
+          }
+          for (final child in element['children'] ?? const []) {
+            collect(child as Map<String, dynamic>);
+          }
+        }
+
+        collect(body as Map<String, dynamic>);
+        return buttons;
+      }
+
+      final page = await session.loadInteractive(
+          await source('$name.html'), view,
+          frameDocument: '$name.html');
+      addTearDown(page.image.dispose);
+      var buttons = await compare(page, '');
+      final clicks = switch (name) {
+        'iframe-post-message' || 'iframe-content-script' => const [0],
+        'iframe-event-handler-attributes' => const [0, 1, 0],
+        _ => const <int>[],
+      };
+      var version = page.version;
+      for (var step = 0; step < clicks.length; step++) {
+        final next = await session.activate(version, buttons[clicks[step]]);
+        addTearDown(next.page.image.dispose);
+        expect(next.action, isNull);
+        buttons = await compare(next.page, '-step${step + 1}');
+        version = next.page.version;
+      }
+    }
+  }, skip: frames == null ? '设置 FL_TEST_FRAME_REFERENCE 后复核子框架' : false);
   final reference = Platform.environment['FL_TEST_CLOCK_REFERENCE'];
   test('Chrome 脚本顺序、定时器上限和点击后三帧逐像素一致', () async {
     final root = Directory.current.parent.parent.parent.path;
@@ -131,12 +230,17 @@ void main() {
           return bytes != null && bytes.length <= limit ? bytes : null;
         });
     addTearDown(host.close);
-    const known = {
-      'iframe-frames-access.html',
-      'iframe-post-message-removed.html',
-      'iframe-post-message.html',
-      'iframe-sandbox-tokens.html'
-    };
+    // 仅登记语料内直接引用的文档。包根对应原语料的 fonts 目录。
+    for (final child in [
+      'iframe-content-child.html',
+      'iframe-content-script-child.html',
+      'iframe-content-self.html',
+      'iframe-default-size.html'
+    ]) {
+      files[('frame', child)] = utf8.encode(
+          (await File('${corpus.path}/$child').readAsString())
+              .replaceAll('../../../fonts/', ''));
+    }
     final pages = corpus
         .listSync(followLinks: false)
         .whereType<File>()
@@ -144,11 +248,21 @@ void main() {
         .toList()
       ..sort((a, b) => a.path.compareTo(b.path));
     expect(pages.length, greaterThanOrEqualTo(59));
-    var fallback = 0, readable = 0;
+    final referenceDir = Platform.environment['FL_TEST_MDX_REFERENCE'];
+    MdxComparison? comparison;
+    if (referenceDir != null) {
+      final temp = await Directory.systemTemp.createTemp('fl-mdx-');
+      addTearDown(() => temp.delete(recursive: true));
+      comparison = MdxComparison(
+          referenceDir,
+          '$root/target/release/fl-engine${Platform.isWindows ? ".exe" : ""}',
+          temp);
+    }
+    var readable = 0;
     for (final file in pages) {
       final name = file.uri.pathSegments.last;
-      final html = (await file.readAsString())
-          .replaceAll('../../../fonts/fonts.css', 'fonts.css');
+      final html =
+          (await file.readAsString()).replaceAll('../../../fonts/', '');
       Future<Map<String, dynamic>> load(String op, [String? source]) =>
           host.send({
             'protocol': 1,
@@ -156,6 +270,7 @@ void main() {
               'op': op,
               'html': source ?? html,
               if (op != 'load') 'script_preloads': const [jquery],
+              if (op != 'load') 'frame_document': name,
               if (op == 'load_resilient') 'scripts': true,
               'view': {
                 'width': 410,
@@ -167,18 +282,49 @@ void main() {
               }
             }
           });
+      if (comparison != null) {
+        final probe = await host.send({
+          'protocol': 1,
+          'request': {
+            'op': 'load_resilient',
+            'html': html,
+            'scripts': true,
+            'frame_document': name,
+            'script_preloads': const [jquery],
+            'view': const FlSettings(size: ui.Size(360, 640), dpr: 2).toJson()
+          }
+        });
+        final stats =
+            FlDiagnostics.fromJson(probe['diagnostics'], scripts: true);
+        expect(stats.staticFallback, isFalse, reason: name);
+        expect(stats.resourceErrors + stats.permissionDenied, 0, reason: name);
+        await comparison.check(file, probe);
+      }
       final page = await load('load_resilient');
       expect(page['png'], isA<String>().having((v) => v.isNotEmpty, '非空', true),
           reason: name);
       final diag = FlDiagnostics.fromJson(page['diagnostics'], scripts: true);
       final strict = await load('load_interactive');
       expect(diag.staticFallback, strict['error'] != null, reason: name);
-      if (diag.staticFallback) {
-        expect(known, contains(name));
-        expect(strict['error'], 'render_failed');
-        fallback++;
+      expect(diag.staticFallback, isFalse, reason: name);
+      expect(diag.scriptErrors, 0, reason: name);
+      expect(diag.resourceErrors, 0, reason: name);
+      expect(diag.permissionDenied, 0, reason: name);
+      final reference = strict;
+      final labels =
+          (page['semantics'] as List).map((n) => n['label']).toList();
+      switch (name) {
+        case 'iframe-frames-access.html':
+          expect(labels,
+              ['ink:true/ink', '3 true quill true p true SecurityError true']);
+        case 'iframe-sandbox-tokens.html':
+          expect(labels, ['true shared true ran 31']);
+        case 'iframe-post-message-removed.html':
+          expect(labels, ['t1 kept-re:first t2:none t3']);
+        case 'iframe-post-message.html':
+          expect(labels,
+              ['sent1 a1 b1 reply1', 'back 4 kept 3 from frame true true']);
       }
-      final reference = diag.staticFallback ? await load('load') : strict;
       expect(page['png'] == reference['png'], isTrue, reason: name);
       expect(page['semantics'], reference['semantics'], reason: name);
       if ((page['semantics'] as List).isNotEmpty) readable++;
@@ -221,6 +367,7 @@ void main() {
         }
       }
     }
-    print('MDX ${pages.length} 页，回退 $fallback 页，有语义节点 $readable 页');
+    comparison?.report(pages.length);
+    print('MDX ${pages.length} 页，无静态回退，有语义节点 $readable 页');
   }, timeout: const Timeout(Duration(minutes: 3)));
 }

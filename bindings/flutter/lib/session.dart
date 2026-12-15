@@ -242,13 +242,16 @@ final class FlSession {
   /// 脚本准备失败时用原文静态重排。脚本权限仍由宿主包决定。
   Future<({FlRaster page, FlDiagnostics diagnostics})> loadResilient(
       String html, FlSettings view,
-      {bool scripts = false, List<String> scriptPreloads = const []}) async {
+      {bool scripts = false,
+      String? frameDocument,
+      List<String> scriptPreloads = const []}) async {
     late final FlDiagnostics diagnostics;
     final page = await _render({
       'op': 'load_resilient',
       'html': html,
       'view': view.toJson(),
       'scripts': scripts,
+      if (frameDocument != null) 'frame_document': frameDocument,
       if (scriptPreloads.isNotEmpty)
         'script_preloads': List<String>.of(scriptPreloads),
     }, validate: (page, data) {
@@ -265,9 +268,10 @@ final class FlSession {
 
   /// 仅可用于显式允许交互脚本的包会话。
   Future<FlRaster> loadInteractive(String html, FlSettings view,
-          {List<String> scriptPreloads = const []}) =>
+          {String? frameDocument, List<String> scriptPreloads = const []}) =>
       _render({
         'op': 'load_interactive',
+        if (frameDocument != null) 'frame_document': frameDocument,
         'html': html,
         'view': view.toJson(),
         if (scriptPreloads.isNotEmpty)

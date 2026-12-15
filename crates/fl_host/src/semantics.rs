@@ -78,6 +78,22 @@ impl<'a> Context<'a> {
             return;
         }
         let (path, role) = self.group.unwrap_or(("", Role::Text));
+        // 折行的空格只留下两端的插入点。保留同一朗读组内的分词边界，
+        // 不为零面积矩形创建新节点，也不扩大原有命中范围。
+        if rects.len() >= 2
+            && text.chars().all(char::is_whitespace)
+            && rects
+                .iter()
+                .all(|r| (r.width == 0. && r.height > 0.) || (r.height == 0. && r.width > 0.))
+        {
+            if let Some(prev) = entries
+                .last_mut()
+                .filter(|e| e.role == role && e.path == path)
+            {
+                prev.label.push_str(text);
+            }
+            return;
+        }
         let mut added = false;
         for r in rects.iter().filter(|r| r.width > 0. && r.height > 0.) {
             if let Some(prev) = entries
