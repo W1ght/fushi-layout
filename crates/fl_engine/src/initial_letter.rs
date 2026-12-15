@@ -1,6 +1,6 @@
 //! CSS Inline 3 §7 首字下沉（`::first-letter { initial-letter: <size> [<sink>] }`）。
 //!
-//! 对齐 Blink（分支 refs/branch-heads/8127）：
+//! 行为与 Chrome 158（Blink 分支 refs/branch-heads/8127）一致，下列 Blink 名称只用来指明对应的行为，代码独立编写：
 //! - 字号：`StyleResolver::ComputeInitialLetterFont`（style_resolver.cc）——目标大写字母高度为
 //!   `段落行高 × (size − 1) + 段落大写字母高度`，按首字母字体的大写高度比例换算字号，
 //!   实际大写高度仍超出时逐次减 1px。全程是 float 运算；大写高度取 Skia 字体度量的

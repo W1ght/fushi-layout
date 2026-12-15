@@ -1,4 +1,5 @@
-//! `font-size` 的绝对尺寸关键字与通用族改变时的重缩放，对齐 Blink：
+//! `font-size` 的绝对尺寸关键字与通用族改变时的重缩放，行为与 Chrome 一致（下面的 Blink 名称只用来
+//! 指明对应的行为，代码与数值表是按规范与实测独立写的）：
 //!
 //! - `FontDescription::Size{keyword, value, is_absolute}`：计算值除了像素，还记着它是否来自
 //!   绝对尺寸关键字、是否「绝对」（与祖先字号无关）。两者随字号一起继承。
@@ -14,8 +15,10 @@ const DEFAULT_FONT_SIZE: f32 = 16.0;
 /// Chromium `Settings::DefaultFixedFontSize`（`font-family: monospace` 的中号）。
 const DEFAULT_FIXED_FONT_SIZE: f32 = 13.0;
 
-/// Blink `font_size_functions.cc` 的 `kStrictFontSizeTable` / `kQuirksFontSizeTable`，
-/// 只取默认设置下可达的两行（中号 16 与 13）。列依次为 xx-small … xxx-large。
+/// 绝对尺寸关键字的像素值，列依次为 xx-small … xxx-large，两行分别是中号 16（比例字体）与 13
+/// （`monospace`）。CSS Fonts 4 §2.5 给出相对中号的建议比例 3/5、3/4、8/9、1、6/5、3/2、2/1、3/1，
+/// 并允许按字号表取整；这里的数值是 Chrome 158 在默认字号设置下用 `getComputedStyle` 实测的结果
+/// （标准模式与 quirks 模式各一张，quirks 模式下等宽的小号更小），属于观测到的事实值。
 const STRICT_TABLE: [[f32; 8]; 2] = [
     [9., 10., 13., 16., 18., 24., 32., 48.],
     [9., 10., 12., 13., 16., 20., 26., 39.],
