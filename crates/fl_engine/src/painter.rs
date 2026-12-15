@@ -1588,6 +1588,7 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: fl_engine::style::MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
         };
         let html = format!(
             "<!doctype html><style>@font-face{{font-family:Probe;src:url(tests/corpus/assets/ahem.woff)}}\
