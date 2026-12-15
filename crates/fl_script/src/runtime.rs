@@ -53,7 +53,7 @@ use rquickjs::{
 };
 use serde::Serialize;
 
-use crate::dom::{DomError, DomLimits, NodeHandle, NodeId, ScriptDom};
+use crate::dom::{DomError, DomLimits, DomPool, NodeHandle, NodeId, ScriptDom};
 use crate::interrupt;
 use crate::steps::Step;
 
@@ -187,7 +187,9 @@ pub struct ScriptConfig {
     /// 整个会话生命周期内可执行的 QuickJS 执行步总数：引擎轮询中断的计数点（函数调用、循环回跳、
     /// 正则回溯步），同步 / 异步、回调内外都计数，按 1000 步粒度扣减；Rust 侧长操作（HTML 解析按
     /// 字节、选择器匹配与树遍历按迭代）按 1024 步粒度计入同一预算。耗尽后会话作废。
-    /// DOM 子集垫片的编译与安装不计入（另受固定上限 `SHIM_INSTALL_STEP_LIMIT` 约束）。
+    /// 主框架 DOM 子集垫片的编译与安装不计入（另受固定上限 `SHIM_INSTALL_STEP_LIMIT` 约束）；
+    /// 子框架（[`ScriptSession::open_frame`]）的垫片安装实际消耗从本预算扣除，所以框架数也受它约束。
+    /// 预算对整个页面（全部框架）共用。
     pub instruction_budget: u64,
     /// JS 堆上限（字节，`JS_SetMemoryLimit`）；超限抛 `InternalError: out of memory`。
     pub memory_limit: usize,
@@ -199,7 +201,8 @@ pub struct ScriptConfig {
     /// 8 倍时才会先触发，作为兜底。
     pub max_stack_size: usize,
     /// DOM 存活节点总数上限（含解析出的初始文档；脚本创建节点超限时抛 `QuotaExceededError`）。
-    /// 被 `textContent` / `innerHTML` 替换掉、脚本已无法触及的节点会回收。
+    /// 本项与 `max_dom_string_bytes`、`max_dom_attributes` 都是整个页面（主框架与全部子框架的文档合计）
+    /// 的上限。被 `textContent` / `innerHTML` 替换掉、脚本已无法触及的节点会回收。
     pub max_dom_nodes: usize,
     /// 脚本插入节点后允许的最大 DOM 嵌套深度。
     pub max_dom_depth: usize,
@@ -216,6 +219,11 @@ pub struct ScriptConfig {
     /// 待触发定时器（`setTimeout` / `setInterval` / `requestAnimationFrame`）个数上限；
     /// 超限时这些函数抛 `QuotaExceededError`。
     pub max_timers: usize,
+    /// 整个页面（全部框架）排队待投递的 `postMessage` 消息（结构化克隆的序列化结果与来源串）UTF-8
+    /// 字节总量上限：消息投递（或随框架销毁丢弃）后额度归还。超限时 `postMessage` 与 Chrome 的
+    /// 序列化器分配失败一样抛 `DataCloneError`（HTML §9.3.3 的 StructuredSerialize 失败）。
+    /// 这部分内存在 Rust 侧，不受 `memory_limit` 约束。
+    pub max_message_bytes: usize,
     /// 单个宿主动作链接（`entry://` / `sound://`）的最大字节数，超过的链接不记录。
     pub max_host_action_bytes: usize,
     /// 单个本地脚本文件的最大字节数。
@@ -279,6 +287,7 @@ impl Default for ScriptConfig {
             max_errors: 256,
             max_error_bytes: 1024 * 1024,
             max_timers: 10_000,
+            max_message_bytes: 32 * 1024 * 1024,
             max_host_action_bytes: 4096,
             max_script_bytes: 4 * 1024 * 1024,
             max_host_actions: 64,
@@ -1167,6 +1176,21 @@ struct MessageTask {
     origin: String,
     /// 来源窗口的 realm。
     source: usize,
+    /// 占用的页面消息额度（[`ScriptConfig::max_message_bytes`]）：最后一份引用释放时归还。
+    _quota: Rc<MessageQuota>,
+}
+
+/// 一条排队消息占用的页面消息额度；析构（投递完毕、被取消或随框架销毁）时归还。
+#[derive(Debug)]
+struct MessageQuota {
+    bytes: usize,
+    pool: Rc<Cell<usize>>,
+}
+
+impl Drop for MessageQuota {
+    fn drop(&mut self) {
+        self.pool.set(self.pool.get().saturating_sub(self.bytes));
+    }
 }
 
 /// 子框架文档的源（[`ScriptSession::open_frame`]）。参考端 Chromium 带
@@ -1205,6 +1229,15 @@ struct AgentState {
     /// 宿主一次请求只驱动一个框架的任务，任务里的脚本调用谁的 `postMessage`，来源都是这个框架）。
     current: Cell<usize>,
     next_opaque: Cell<u32>,
+    /// 全部框架里排队待投递的消息占用的字节数（[`MessageQuota`]）。
+    message_bytes: Rc<Cell<usize>>,
+    /// [`ScriptConfig::max_message_bytes`]（取主框架的配置）。
+    max_message_bytes: usize,
+    /// 全部框架的 DOM 共用的配额记账：`max_dom_nodes` / `max_dom_string_bytes` / `max_dom_attributes`
+    /// 是整个页面的上限，子框架不各拿一整份。
+    dom_pool: Arc<DomPool>,
+    /// 整个页面的 DOM 上限（取主框架的配置）。
+    page_dom_limits: DomLimits,
 }
 
 /// 一个 realm 的登记项。
@@ -1566,6 +1599,15 @@ fn worker_main(
         realms: RefCell::new(Vec::new()),
         current: Cell::new(0),
         next_opaque: Cell::new(0),
+        message_bytes: Rc::new(Cell::new(0)),
+        max_message_bytes: config.max_message_bytes,
+        dom_pool: Arc::new(DomPool::default()),
+        page_dom_limits: DomLimits {
+            max_nodes: config.max_dom_nodes,
+            max_depth: config.max_dom_depth,
+            max_string_bytes: config.max_dom_string_bytes,
+            max_attributes: config.max_dom_attributes,
+        },
     });
     let root = match Worker::new(&html, config, cancel, &agent, None) {
         Ok(w) => w,
@@ -1760,17 +1802,26 @@ impl Worker {
             }
         };
 
-        let limits = DomLimits {
-            max_nodes: config.max_dom_nodes,
-            max_depth: config.max_dom_depth,
-            max_string_bytes: config.max_dom_string_bytes,
-            max_attributes: config.max_dom_attributes,
+        // 整个页面共用主框架配置的 DOM 上限（子框架的配置不能放宽它）。
+        let limits = agent.page_dom_limits;
+        // DOM 配额按整个页面记账：子框架文档只能用其余框架剩下的额度。
+        let [used_nodes, used_bytes, used_attrs] = agent.dom_pool.usage();
+        let parse_limits = DomLimits {
+            max_nodes: limits.max_nodes.saturating_sub(used_nodes),
+            max_string_bytes: limits.max_string_bytes.saturating_sub(used_bytes),
+            max_attributes: limits.max_attributes.saturating_sub(used_attrs),
+            ..limits
         };
-        let mut dom = ScriptDom::parse_document_limited_scripting(html, &limits, config.scripting)
-            .map_err(|e| match e {
-                DomError::Interrupted => guard.tripped.get().unwrap_or(Trip::Deadline).message(),
-                other => format!("文档超出会话配额：{other}"),
-            })?;
+        let mut dom =
+            ScriptDom::parse_document_limited_scripting(html, &parse_limits, config.scripting)
+                .map_err(|e| match e {
+                    DomError::Interrupted => {
+                        guard.tripped.get().unwrap_or(Trip::Deadline).message()
+                    }
+                    other => format!("文档超出会话配额：{other}"),
+                })?;
+        dom.set_dom_limits(limits);
+        dom.join_pool(Arc::clone(&agent.dom_pool));
         // 文档节点（脚本经 `document` 持有）永不回收。
         let document = dom.document;
         dom.mark_exposed(document);
@@ -1857,8 +1908,11 @@ impl Worker {
         // 文档解析与页面脚本；垫片仍受确定性的执行步预算与宿主取消约束。否则垫片编译在机器高负载
         // 时就能单独吃满一次调用的墙钟上限（会话初始化与 open_frame 都经过这里）。
         // 执行步预算按同一原则处理：安装期间换用独立的固定额度 SHIM_INSTALL_STEP_LIMIT（JS 轮询点与
-        // Rust 侧计费都从它扣），装完恢复页面预算原值，所以 instruction_budget / steps_used 只反映
-        // 文档解析与页面脚本；超出固定额度时中断并作废会话（Trip::ShimLimit）。
+        // Rust 侧计费都从它扣），装完恢复页面预算原值；超出固定额度时中断并作废会话（Trip::ShimLimit）。
+        // 主框架的垫片是会话的固定开销，不计入页面预算；子框架的垫片由页面（建 iframe）引起，实际消耗
+        // 装完后从页面预算扣除，预算不够时与页面脚本耗尽预算一样作废会话（Trip::Budget）。所以框架数
+        // 受 instruction_budget 约束，整页的执行步总量不超过 instruction_budget + 一次垫片安装。
+        let is_subframe = base.is_some();
         let shim_started = Instant::now();
         let paused_deadline = shared.guard.deadline.take();
         let page_steps = shared.guard.steps_left.replace(SHIM_INSTALL_STEP_LIMIT);
@@ -1883,12 +1937,15 @@ impl Worker {
                 .deadline
                 .set(Some(deadline + shim_started.elapsed()));
         }
-        shared
-            .shim_steps
-            .set(SHIM_INSTALL_STEP_LIMIT - shared.guard.steps_left.get());
+        let shim_steps = SHIM_INSTALL_STEP_LIMIT - shared.guard.steps_left.get();
+        shared.shim_steps.set(shim_steps);
         shared.guard.steps_left.set(page_steps);
         if tripped_before.is_none() && shared.guard.tripped.get() == Some(Trip::Budget) {
             shared.guard.tripped.set(Some(Trip::ShimLimit));
+        }
+        if is_subframe {
+            // 预算不足时 charge_native 记下 Trip::Budget，会话随即作废。
+            let _exhausted = shared.guard.charge_native(shim_steps);
         }
         let (entry, wrap_node, global) = match installed {
             Ok(parts) => parts,
@@ -4066,6 +4123,15 @@ fn native_post_message<'js>(
     let Some(dst) = sh.agent.shared(target) else {
         return Ok(Value::new_undefined(ctx.clone()));
     };
+    let bytes = data.len() + source_origin.serialize().len();
+    let pool = &sh.agent.message_bytes;
+    if pool.get().saturating_add(bytes) > sh.agent.max_message_bytes {
+        // 与 Chrome 的 V8 序列化器分配失败时同一异常与措辞。
+        return js_string(
+            ctx,
+            "DataCloneError:Failed to execute 'postMessage' on 'Window': Data cannot be cloned, out of memory.",
+        );
+    }
     let queued = {
         let mut inner = dst
             .state
@@ -4087,6 +4153,13 @@ fn native_post_message<'js>(
                         data,
                         origin: source_origin.serialize().to_owned(),
                         source,
+                        _quota: {
+                            pool.set(pool.get() + bytes);
+                            Rc::new(MessageQuota {
+                                bytes,
+                                pool: Rc::clone(pool),
+                            })
+                        },
                     }),
                 },
             );

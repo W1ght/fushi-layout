@@ -26,6 +26,8 @@ use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -225,6 +227,54 @@ impl DomLimits {
     };
 }
 
+/// 同一页面（一个脚本会话的全部框架 realm）里各文档共用的 DOM 配额记账：存活节点数、字符串字节数、
+/// 属性条数三项的合计。加入同一记账的文档（[`ScriptDom::join_pool`]）按 [`DomLimits`] 检查的是合计，
+/// 所以子框架不会各自再拿一整份配额。
+#[derive(Debug, Default)]
+pub struct DomPool {
+    used: [AtomicUsize; 3],
+}
+
+impl DomPool {
+    /// 当前合计 `[节点数, 字符串字节数, 属性条数]`。
+    pub fn usage(&self) -> [usize; 3] {
+        self.used.each_ref().map(|u| u.load(Ordering::Relaxed))
+    }
+
+    /// 把一个文档上报的用量从 `old` 换成 `new`。
+    fn replace(&self, old: [usize; 3], new: [usize; 3]) {
+        for ((slot, old), new) in self.used.iter().zip(old).zip(new) {
+            let cur = slot.load(Ordering::Relaxed);
+            slot.store(
+                cur.saturating_sub(old).saturating_add(new),
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
+/// 文档与共用记账的连接：记下最近一次上报的用量。克隆出的文档（快照副本）不在记账里；
+/// 文档析构时撤回上报的用量。
+#[derive(Debug, Default)]
+struct PoolLink {
+    pool: Option<Arc<DomPool>>,
+    published: [usize; 3],
+}
+
+impl Clone for PoolLink {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Drop for PoolLink {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            pool.replace(self.published, [0; 3]);
+        }
+    }
+}
+
 /// 一个节点自身占用的字符串字节数与属性条数（不含子节点）。
 pub(crate) fn kind_cost(kind: &NodeKind) -> (usize, usize) {
     match kind {
@@ -266,6 +316,8 @@ pub struct ScriptDom {
     pub(crate) template_contents: BTreeMap<NodeId, NodeId>,
     /// 滚动容器 → 脚本写入的滚动偏移 `(x, y)`（见 `node_state.rs`）。
     pub(crate) scroll_offsets: BTreeMap<NodeId, [f64; 2]>,
+    /// 页面级共用的配额记账（[`ScriptDom::join_pool`]）；不在记账里时只按本文档计。
+    pool: PoolLink,
 }
 
 /// 按原样写回 DOCTYPE（含公共 / 系统标识符），使重新解析得到同一文档模式。
@@ -376,6 +428,49 @@ impl ScriptDom {
         self.limits
     }
 
+    /// 加入页面级共用的配额记账：此后 [`DomLimits`] 的节点数、字符串字节与属性条数上限按记账里全部
+    /// 文档的合计检查（深度仍按本文档）。
+    pub fn join_pool(&mut self, pool: Arc<DomPool>) {
+        if let Some(old) = &self.pool.pool {
+            old.replace(self.pool.published, [0; 3]);
+        }
+        self.pool = PoolLink {
+            pool: Some(pool),
+            published: [0; 3],
+        };
+        self.sync_pool();
+    }
+
+    /// 本文档自身的用量 `[节点数, 字符串字节数, 属性条数]`。
+    fn own_usage(&self) -> [usize; 3] {
+        [self.live_nodes(), self.string_bytes, self.attributes]
+    }
+
+    /// 配额检查用的用量：在共用记账里时是全部文档的合计（本文档取实时值），否则是本文档的用量。
+    fn quota_usage(&self) -> [usize; 3] {
+        let own = self.own_usage();
+        match &self.pool.pool {
+            Some(pool) => {
+                let total = pool.usage();
+                std::array::from_fn(|i| {
+                    total[i]
+                        .saturating_sub(self.pool.published[i])
+                        .saturating_add(own[i])
+                })
+            }
+            None => own,
+        }
+    }
+
+    /// 把本文档当前的用量上报给共用记账（每次改动记账之后调用）。
+    fn sync_pool(&mut self) {
+        let own = self.own_usage();
+        if let Some(pool) = &self.pool.pool {
+            pool.replace(self.pool.published, own);
+            self.pool.published = own;
+        }
+    }
+
     /// 存活节点数（不含已回收待复用或已退役的槽位）。
     pub fn live_nodes(&self) -> usize {
         self.nodes.len() - self.free.len() - self.retired
@@ -422,13 +517,14 @@ impl ScriptDom {
 
     /// 在现有记账上再加 `nodes` 个节点、`bytes` 字节、`attrs` 条属性是否仍在上限内。
     fn check_room(&self, nodes: usize, bytes: usize, attrs: usize) -> Result<(), DomError> {
-        if self.live_nodes().saturating_add(nodes) > self.limits.max_nodes {
+        let [used_nodes, used_bytes, used_attrs] = self.quota_usage();
+        if used_nodes.saturating_add(nodes) > self.limits.max_nodes {
             return Err(DomError::NodeLimit(self.limits.max_nodes));
         }
-        if self.string_bytes.saturating_add(bytes) > self.limits.max_string_bytes {
+        if used_bytes.saturating_add(bytes) > self.limits.max_string_bytes {
             return Err(DomError::StringLimit(self.limits.max_string_bytes));
         }
-        if self.attributes.saturating_add(attrs) > self.limits.max_attributes {
+        if used_attrs.saturating_add(attrs) > self.limits.max_attributes {
             return Err(DomError::AttributeLimit(self.limits.max_attributes));
         }
         Ok(())
@@ -481,6 +577,7 @@ impl ScriptDom {
         max_height: usize,
     ) -> Result<Vec<NodeId>, DomError> {
         let status = Rc::new(SinkStatus::default());
+        let [used_nodes, used_bytes, used_attrs] = self.quota_usage();
         // 片段 Arena 自带根节点与隐式 `<html>` 容器（不导入），配额上为它们多留余量。
         let sink = ArenaSink::new(
             NodeKind::DocumentFragment,
@@ -488,14 +585,14 @@ impl ScriptDom {
                 max_nodes: self
                     .limits
                     .max_nodes
-                    .saturating_sub(self.live_nodes())
+                    .saturating_sub(used_nodes)
                     .saturating_add(2),
                 max_bytes: self
                     .limits
                     .max_string_bytes
-                    .saturating_sub(self.string_bytes)
+                    .saturating_sub(used_bytes)
                     .saturating_add(4),
-                max_attrs: self.limits.max_attributes.saturating_sub(self.attributes),
+                max_attrs: self.limits.max_attributes.saturating_sub(used_attrs),
                 max_depth: max_height,
                 depth_offset: 1,
             },
@@ -609,6 +706,7 @@ impl ScriptDom {
             kind,
         };
         self.exposed[id] = false;
+        self.sync_pool();
         Ok(id)
     }
 
@@ -656,6 +754,7 @@ impl ScriptDom {
                 self.free.push(id);
             }
         }
+        self.sync_pool();
     }
 
     pub fn node(&self, id: NodeId) -> Option<&DomNode> {
@@ -830,6 +929,7 @@ impl ScriptDom {
                 self.attributes += 1;
             }
         }
+        self.sync_pool();
         Ok(())
     }
 
@@ -840,6 +940,7 @@ impl ScriptDom {
                 attrs.remove(&key);
                 self.string_bytes -= key.len() + old;
                 self.attributes -= 1;
+                self.sync_pool();
             }
         }
     }
@@ -1125,6 +1226,7 @@ impl ScriptDom {
                     *s = value.to_owned();
                 }
                 self.string_bytes = self.string_bytes - old_len + value.len();
+                self.sync_pool();
             }
             NodeKind::Element { .. } | NodeKind::DocumentFragment => {
                 // 先确认新文本放得下：可回收的旧子树会腾出配额，但只有确认成功后才真正替换。
@@ -2180,6 +2282,7 @@ impl TreeSink for ArenaSink {
             quirks_mode: self.quirks_mode.get(),
             template_contents: self.template_contents.into_inner(),
             scroll_offsets: BTreeMap::new(),
+            pool: PoolLink::default(),
         };
         dom.recount();
         dom

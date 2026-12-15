@@ -155,6 +155,8 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
   - DOM 节点总数 `max_dom_nodes`（默认 20 万，含初始文档）、脚本插入后的嵌套深度 `max_dom_depth`（默认 512，按插入点的实际深度计）；
   - DOM 中属性名 / 值与文本 / 注释的 UTF-8 字节总量 `max_dom_string_bytes`（默认 32 MiB）、属性总条数 `max_dom_attributes`（默认 20 万），覆盖写按增量记账，移除 / 回收时退还；
   - 待触发定时器个数 `max_timers`（默认 1 万）；宿主协议 URL 长度 `max_host_action_bytes`（默认 4096，超长的不记录）。
+  - 上面三项 DOM 配额是**整个页面**的上限：主框架与全部子框架（`ScriptSession::open_frame`）的文档共用一份记账（`dom::DomPool`），子框架文档只能用其余框架剩下的额度，解析放不下时 `open_frame` 失败；子框架的配置不能放宽主框架的上限。子框架垫片安装的实际执行步从页面的 `instruction_budget` 扣除（主框架的垫片是会话固定开销，不计），所以框架数也受执行步预算约束，整页执行步总量不超过 `instruction_budget` 加一次垫片安装；
+  - 排队待投递的 `postMessage` 消息（结构化克隆的序列化串与来源串）的字节总量 `max_message_bytes`（默认 32 MiB，整页共用），投递或随框架销毁后归还；超限时 `postMessage` 抛 `DataCloneError`（与 Chrome 的 V8 序列化器分配失败同一异常与措辞），不改变已排队消息的投递顺序。
   - 错误列表：最多 `max_errors`（默认 256）条、`max_error_bytes`（默认 1 MiB）字节；垫片先按该长度截断异常文本再交给 Rust，超额部分截断或只计数，`take_script_errors` / 报告末尾附「另有 N 条已丢弃」，取走后额度重置。这里**不抛异常**：错误来自监听器 / 定时器回调，抛给谁都会打断后续监听器。
   - 被替换的子树（`textContent` / `innerHTML` 覆写、节点移除后不可达）在脚本从未拿到其中任何节点的包装对象时立即回收，槽位复用（代际加一，旧句柄失效），不再计入 `max_dom_nodes`；拿到过包装的节点保留（旧引用仍可用）。`with_dom` 克隆一份 DOM 交给宿主，大小同样受上述配额约束（宿主侧最多再多一倍）。
 

@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use fl_script::dom::ScriptDom;
 use fl_script::{
-    settle_frames, FrameSet, HostAction, PendingScript, ScriptConfig, ScriptSession, SharedClock,
+    settle_frames, FrameSet, HostAction, OriginPolicy, PendingScript, ScriptConfig, ScriptSession,
+    SharedClock,
 };
 
 fn session(html: &str) -> ScriptSession {
@@ -3977,4 +3978,85 @@ document.getElementById('p').addEventListener('click', function (e) { e.preventD
         assert_eq!(dom.text_content(t), "new");
     })
     .unwrap();
+}
+
+/// 排队待投递的 `postMessage` 消息受页面级字节配额约束：超限抛 `DataCloneError`（Chrome 序列化器
+/// 分配失败时的同一异常），投递后额度归还，可以再发。
+#[test]
+fn pending_post_messages_are_byte_capped_and_released_on_delivery() {
+    let config = ScriptConfig {
+        max_message_bytes: 4096,
+        ..ScriptConfig::default()
+    };
+    let mut s = ScriptSession::new("<!DOCTYPE html><html><body></body></html>", config).unwrap();
+    let first = s
+        .eval_script(
+            "window.got = 0; window.addEventListener('message', function (e) { got += e.data.length; });\
+             var big = 'x'.repeat(1500); var r = [];\
+             for (var i = 0; i < 4; i++) {\
+               try { postMessage(big, '*'); r.push('ok'); } catch (e) { r.push(e.name + ':' + (e instanceof DOMException)); }\
+             }\
+             r.join()",
+        )
+        .unwrap();
+    assert_eq!(first, "ok,ok,DataCloneError:true,DataCloneError:true");
+    s.settle_timers().unwrap();
+    assert_eq!(s.eval_script("String(got)").unwrap(), "3000");
+    // 投递后额度归还。
+    let again = s
+        .eval_script(
+            "try { postMessage(big, '*'); postMessage(big, '*'); 'ok' } catch (e) { e.name }",
+        )
+        .unwrap();
+    assert_eq!(again, "ok");
+}
+
+/// 子框架不各拿一整份 DOM 配额：节点 / 字节 / 属性上限按整个页面（全部框架的文档合计）计；
+/// 子框架的垫片安装消耗从页面执行步预算扣除。
+#[test]
+fn subframes_share_the_page_dom_quota_and_step_budget() {
+    let config = ScriptConfig {
+        max_dom_nodes: 60,
+        ..ScriptConfig::default()
+    };
+    let mut page = ScriptSession::new(
+        "<!DOCTYPE html><html><body><iframe></iframe><iframe></iframe></body></html>",
+        config.clone(),
+    )
+    .unwrap();
+    page.run_document_scripts().unwrap();
+    let owner = page.frame_elements().unwrap()[0].handle;
+    let before = page.steps_used().unwrap();
+    // 子框架文档 40 个节点：单独看放得下，加上主文档也放得下。
+    let small: String = (0..36).map(|_| "<i></i>").collect();
+    let mut child = page
+        .open_frame(
+            owner,
+            &format!("<html><body>{small}</body></html>"),
+            config.clone(),
+            OriginPolicy::Inherit,
+        )
+        .unwrap();
+    assert!(
+        page.steps_used().unwrap() - before > 10_000,
+        "子框架垫片的安装消耗计入页面预算"
+    );
+    // 页面合计已近上限：任一框架再建节点都超限。
+    let err = child
+        .eval_script("try { for (var i = 0; i < 30; i++) document.body.appendChild(document.createElement('b')); 'ok' } catch (e) { e.name }")
+        .unwrap();
+    assert_eq!(err, "QuotaExceededError");
+    let err = page
+        .eval_script("try { for (var i = 0; i < 30; i++) document.body.appendChild(document.createElement('b')); 'ok' } catch (e) { e.name }")
+        .unwrap();
+    assert_eq!(err, "QuotaExceededError");
+    // 第二个子框架的文档放不进剩余额度。
+    let owner2 = page.frame_elements().unwrap()[1].handle;
+    let r = page.open_frame(
+        owner2,
+        &format!("<html><body>{small}</body></html>"),
+        config,
+        OriginPolicy::Inherit,
+    );
+    assert!(r.is_err(), "超出页面配额的子框架文档应被拒绝");
 }
