@@ -153,7 +153,9 @@ pub fn vertical_rl_rt_horizontal_span(
         central_x + base_em_half - rt_leading
     };
     if rt_is_empty {
-        (rt_x + rt_width / 2.0, 0.0)
+        // 空注音没有字形盒，起点取整数中央基线。保留列本身的亚像素位置，
+        // 只对字体盒的半宽向下取整，奇数宽度时与几何中心相差半像素。
+        (rt_x + (rt_width / 2.0).floor(), 0.0)
     } else {
         (rt_x, rt_width)
     }
@@ -403,6 +405,11 @@ mod tests {
                 vertical_rl_rt_horizontal_span(base_x, base_w, base_fs, rt_fs, m, false, false);
             let (under_x, under_w) =
                 vertical_rl_rt_horizontal_span(base_x, base_w, base_fs, rt_fs, m, false, true);
+            for (under, origin) in [(false, over_x), (true, under_x)] {
+                let empty =
+                    vertical_rl_rt_horizontal_span(base_x, base_w, base_fs, rt_fs, m, true, under);
+                assert_eq!(empty, (origin + (rt_w / 2.0).floor(), 0.0));
+            }
             assert_eq!(over_w, rt_w);
             assert_eq!(under_w, rt_w);
             assert_eq!(over_x - central, expected_gap, "over base_fs={base_fs}");

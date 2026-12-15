@@ -2611,3 +2611,49 @@ fn autospace_tracks_the_owning_text_item_across_disabled_runs() {
         );
     }
 }
+
+#[test]
+fn vertical_justification_expands_the_wrapper_not_the_digits() {
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let html = std::fs::read_to_string(corpus.join("text-justify.html")).unwrap();
+    let mut opts = unit_opts("features/japanese/text-justify.html");
+    opts.font_size_px = 20.;
+    opts.viewport_width = 390.;
+    opts.viewport_height = 844.;
+    opts.line_height = "1.5".into();
+    let d = render_html(&html, &corpus, &opts).unwrap().layout_dump;
+    assert_eq!(node(&d, "1/16/0").children.len(), 2);
+    for child in &node(&d, "1/16/0").children {
+        let digit = &child.texts[0].clusters[0].rects[0];
+        assert_eq!(digit.height, 20.);
+        assert_eq!(child.rect.height, 20.171875);
+        assert_eq!(child.rect.y, digit.y);
+    }
+}
+
+#[test]
+fn column_flex_reflows_vertical_children_to_the_final_main_size() {
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let html = std::fs::read_to_string(corpus.join("orthogonal-max-inline-size.html")).unwrap();
+    let d = render_html(
+        &html,
+        &corpus,
+        &unit_opts("features/japanese/orthogonal-max-inline-size.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    let root = node(&d, "1/4");
+    let children = &root.children;
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].rect.height, 74.);
+    assert_eq!(children[1].rect.height, 106.);
+    for child in children {
+        for c in &child.texts[0].clusters {
+            assert_eq!(c.rects.len(), 1);
+            let r = &c.rects[0];
+            assert!(r.y >= child.rect.y && r.y + r.height <= child.rect.y + child.rect.height);
+        }
+    }
+}

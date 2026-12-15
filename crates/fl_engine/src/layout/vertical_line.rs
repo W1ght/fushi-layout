@@ -112,15 +112,19 @@ impl<'a> LayoutContext<'a> {
                 InlinePayload::TextCombine { .. } => {
                     // 纵中横按 U+3042 参与两端对齐（Blink `kTextCombineItemMarker`）。
                     let (before, after) = justify_at(i);
-                    cursor_y += before;
+                    // 前一个文本片段的宽度向上吸附，原子项的扩展量则从
+                    // 16.16 截断到 LayoutUnit。外盒包含扩展，内部字形仍在 1em 内排版。
+                    let origin = ceil_layout_unit(cursor_y);
+                    let extra = floor_layout_unit(before + after);
                     let h = self.place_vertical_text_combine(
                         &col_items[i],
                         text_x,
                         box_w,
-                        cursor_y,
+                        origin,
+                        [floor_layout_unit(before), extra],
                         inline_elem_bounds,
                     );
-                    cursor_y += h + after;
+                    cursor_y = origin + h + extra;
                     k += 1;
                 }
                 InlinePayload::RubyColumn { .. } => {
@@ -721,6 +725,7 @@ impl<'a> LayoutContext<'a> {
         text_x: f64,
         box_w: f64,
         cur_y: f64,
+        expansion: [f64; 2],
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> f64 {
         let InlinePayload::TextCombine {
@@ -733,12 +738,13 @@ impl<'a> LayoutContext<'a> {
         };
         let style = self.style(*elem_id).clone();
         let em = style.font_size;
-        let y0 = floor_layout_unit(cur_y);
+        let [before, extra] = expansion;
+        let y0 = cur_y + before;
         let tcy_rect = Rect {
             x: text_x,
-            y: y0,
+            y: cur_y,
             width: box_w,
-            height: snap_layout_unit(em),
+            height: snap_layout_unit(em) + extra,
         };
         // 从文本段的父元素到声明纵中横的元素，每层行内盒都包含这个组合盒。
         let mut owner = *elem_id;
