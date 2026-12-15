@@ -31,3 +31,16 @@ cargo run -p fl_conformance -- ratchet check conformance/ratchet.json conformanc
 ## 交付状态
 
 未切换任何产品入口。已有[旧宿主基线](host-inventory/baseline.md)、[静态会话](host-api.md)、[离屏渲染](display.md)、[性能记录](performance.md)和[分组汇总](../conformance/hosts/corpus/README.md)。D1–D7、[#144](https://github.com/hajisensai/fushi-layout/issues/144)、[#145](https://github.com/hajisensai/fushi-layout/issues/145) 尚待评审。下一阶段按[工作包依赖](roadmap.md#6-工作包)推进。尚未取得移动端 ABI、真实设备最终画面、性能、独立审查或发布周期证据。
+
+## 第二批验证（Windows Skia）
+
+与第一批相同的 Chrome for Testing 158、DirectWrite、核心三组合。Windows Skia 和 tiny-skia 是不同的绘制路径，L2 各自记录。复用参考时同时传 `--chrome` 和 `--reference`，让比对工具载入同一份 hyphen-data。省略该路径会缺少参考端自带的断字词典。
+
+| 阶段 | L1 | L2 Windows Skia | L3 |
+|---|---:|---:|---:|
+| 宿主查询和覆盖层接入后 | 1,635 / 1,728 | 1,242 / 1,728 | 96 / 99 |
+| 空断字符与均衡换行修复后 | 1,647 / 1,728 | 1,245 / 1,728 | 96 / 99 |
+
+第二批完整输出 3,555 项中仍有 567 项不一致，工具错误 0 项。逐例比较第一批和本批 L1，新增 12 项通过、无新增失败。拉丁文和西里尔文的断字格子分别从 15/18、6/9 到 18/18、9/9。日文和拉丁文的均衡换行各从 3/6 到 6/6。日文横排从 18/21 到 21/21，日文竖排从 21/27 到 24/27。拉丁文 line-break 的 Windows 实测从 24/33 到 27/33，旧引擎已高于 Linux 基线，须在同平台确认后再同步该混合格子。原来的八个跨环境差异仍在，未下调任何基线。
+
+用 `cargo test -p fl_host --test browser_caret -- --ignored` 单独运行 [Chrome 插入点测试](host-api.md)，在 27 个字素上核对范围和 54 个插入点。Flutter 位图宿主及其示例的 6 项测试均通过，包含横竖排金图和语义。未连接 Android 或 iOS 真机。以上数据不代表产品切换。

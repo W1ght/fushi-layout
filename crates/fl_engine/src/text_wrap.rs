@@ -193,7 +193,7 @@ impl LayoutContext<'_> {
                     &probe,
                     width,
                     float_band,
-                    first.start == 0,
+                    first.start,
                     vertical,
                     true,
                 ) {
@@ -259,15 +259,7 @@ impl LayoutContext<'_> {
                 continue;
             }
             if let Some(optimal) = self.score_line_breaks(
-                style,
-                items,
-                window,
-                &probe,
-                width,
-                float_band,
-                start == 0,
-                vertical,
-                false,
+                style, items, window, &probe, width, float_band, start, vertical, false,
             ) {
                 lines[start..para.end].clone_from_slice(&optimal);
             }
@@ -363,10 +355,66 @@ impl LayoutContext<'_> {
             && window[n - 3].hyphen_owner.is_some()
     }
 
+    /// 计算不在候选点断行时的整段位置，保留跨边界字偶距。
+    fn unbroken_positions(&self, items: &[InlineItem], vertical: bool) -> Option<Vec<f32>> {
+        if vertical
+            || items.iter().any(|item| {
+                !item.is_plain_text()
+                    || !item.edges.is_empty()
+                    || self.style(item.owner_elem).direction == crate::style::Direction::Rtl
+            })
+        {
+            return None;
+        }
+        // 候选断开时需重整形行尾，不断开时则取整段整形的簇位置。
+        // 对含原子项、非单调字形或未绘制项的段落沿用逐候选测量。
+        let mut positions = Vec::with_capacity(items.len() + 1);
+        positions.push(0.);
+        let mut total = 0.;
+        let indices: Vec<_> = (0..items.len()).collect();
+        for sub in self.split_indexed_style_font_runs(items, &indices, false) {
+            let first = sub.item_indices[0];
+            let end = *sub.item_indices.last()? + 1;
+            let (before, after) = super::line_shape_context(
+                items,
+                first,
+                end,
+                ParagraphContext::around(items, 0, items.len()),
+            );
+            let mut shaped = self.measure_subrun(
+                &sub,
+                false,
+                super::prev_line_char(items, first),
+                super::next_line_char(items, end),
+                &items[first],
+                (&before, &after),
+                false,
+            );
+            self.apply_text_autospace(&mut shaped, &sub, items, end, false, false);
+            if shaped
+                .glyphs
+                .windows(2)
+                .any(|p| p[0].cluster_byte > p[1].cluster_byte)
+            {
+                return None;
+            }
+            let advances =
+                super::distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, false, false);
+            for (&li, adv) in sub.item_indices.iter().zip(advances) {
+                total += adv;
+                if positions.len() != li + 1 {
+                    return None;
+                }
+                positions.push(super::ceil_layout_unit(total) as f32);
+            }
+        }
+        (positions.len() == items.len() + 1).then_some(positions)
+    }
+
     /// Blink `ScoreLineBreaker::Optimize`：对 `window`（同一段落相连的几行，末行是段尾）求总分
     /// 最低的断点。行数与贪心相同时返回新的行，否则返回 `None`（退回贪心）。
     ///
-    /// `at_block_start` 表示窗口首行是块的首行（扣首行缩进，Blink `first_line_indent_`）；
+    /// `window_start` 是本窗口相对于块首行的行号（扣首行缩进，Blink `first_line_indent_`）；
     /// `balanced` 对应 `BalanceBreakPoints`（末行与其他行同样计宽度分）。
     #[allow(clippy::too_many_arguments)]
     fn score_line_breaks(
@@ -377,7 +425,7 @@ impl LayoutContext<'_> {
         probe: &BreakProbe,
         width: f64,
         float_band: Option<f64>,
-        at_block_start: bool,
+        window_start: usize,
         vertical: bool,
         balanced: bool,
     ) -> Option<Vec<LineInfo>> {
@@ -425,10 +473,13 @@ impl LayoutContext<'_> {
                 ParagraphContext::around(items, s, end),
             ) as f32
         };
+        let unbroken = self.unbroken_positions(&items[s..e], vertical);
         let candidate = |offset: usize, hyphen: Option<NodeId>| -> Candidate {
-            let pos_no_break = measure(offset);
+            let pos_no_break = unbroken
+                .as_ref()
+                .map_or_else(|| measure(offset), |positions| positions[offset - s]);
             let trimmed = trim_trailing_spaces(items, s, offset);
-            let mut pos_if_break = if trimmed == offset {
+            let mut pos_if_break = if trimmed == offset && unbroken.is_none() {
                 pos_no_break
             } else {
                 measure(trimmed)
@@ -454,6 +505,21 @@ impl LayoutContext<'_> {
             hyphen: None,
         }];
         for (&offset, &hyphen) in probe.candidates.range(s + 1..e) {
+            // Blink LineBreaker::AppendCandidates 在切换样式前把下一文本项开头的
+            // 折叠空格并入前项。若该空格只占据行尾，则沿用该行已确定的断点。
+            let prev = offset - 1;
+            if prev > s
+                && items[prev - 1].is_plain_text()
+                && items[prev].is_space()
+                && items[prev].paint_owner() != items[prev - 1].paint_owner()
+                && matches!(
+                    self.style(items[prev - 1].owner_elem).white_space,
+                    WhiteSpace::Nowrap | WhiteSpace::Pre
+                )
+                && !window.iter().any(|line| line.range.end == offset)
+            {
+                continue;
+            }
             candidates.push(candidate(offset, hyphen));
         }
         candidates.push(candidate(e, window[window.len() - 1].hyphen_owner));
@@ -471,14 +537,15 @@ impl LayoutContext<'_> {
         }
 
         // `ComputeLineWidths` / `AvailableWidthToFit`：只有首行扣缩进，另加 1 个 LayoutUnit。
-        let first_line_indent = if at_block_start {
+        let first_line_indent = if window_start == 0 {
             lu(line_indent(style, width, true))
         } else {
             0
         };
         // LayoutUnit 原始值，比较时不经浮点。
         let available_to_fit = |line_index: usize| -> i64 {
-            let mut raw = lu(width);
+            // 分数和贪心断行必须使用同一行的浮动排除区，pretty 的窗口可能从段中开始。
+            let mut raw = lu(self.line_width_at(window_start + line_index, width));
             if line_index == 0 {
                 raw -= first_line_indent;
             }

@@ -433,7 +433,7 @@
       "total": 9
     },
     "japanese/horizontal": {
-      "pass": 18,
+      "pass": 21,
       "total": 21
     },
     "japanese/kinsoku": {
@@ -489,7 +489,7 @@
       "total": 3
     },
     "japanese/text-wrap-balance": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "japanese/text-wrap-pretty": {
@@ -497,7 +497,7 @@
       "total": 6
     },
     "japanese/vertical": {
-      "pass": 21,
+      "pass": 24,
       "total": 27
     },
     "japanese/vertical-decoration": {
@@ -597,7 +597,7 @@
       "total": 6
     },
     "latin/text-wrap-balance": {
-      "pass": 3,
+      "pass": 6,
       "total": 6
     },
     "latin/text-wrap-pretty": {

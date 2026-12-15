@@ -2657,3 +2657,66 @@ fn column_flex_reflows_vertical_children_to_the_final_main_size() {
         }
     }
 }
+
+/// Chrome 158，360 × 640，16px。检查断点本身，避免只比较行数而漏掉移词。
+#[test]
+fn balance_respects_nowrap_trailing_space_and_float_line_slots() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/latin");
+    let html = std::fs::read_to_string(corpus.join("text-wrap-balance.html")).unwrap();
+    let d = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html(
+            &html,
+            &corpus,
+            &unit_opts("features/latin/text-wrap-balance.html"),
+        )
+    })
+    .unwrap()
+    .layout_dump;
+    let starts = |path: &str, index: u32| -> Vec<u32> {
+        let mut prev = None;
+        node(&d, path)
+            .texts
+            .iter()
+            .find(|t| t.node_index == index)
+            .unwrap()
+            .clusters
+            .iter()
+            .filter_map(|c| {
+                let y = c.rects.first()?.y;
+                (prev.replace(y) != Some(y)).then_some(c.offset)
+            })
+            .collect()
+    };
+    assert_eq!(starts("1/9", 2), [0, 7, 32]);
+    assert_eq!(starts("1/11/1", 0), [0, 21, 40, 63]);
+}
+
+/// 段内字偶距会改变候选位置；真正断开后，行尾应独立重整形。
+#[test]
+fn balance_preserves_kerning_for_unbroken_offsets() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let html = std::fs::read_to_string(corpus.join("text-wrap-balance.html")).unwrap();
+    let d = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html(
+            &html,
+            &corpus,
+            &unit_opts("features/japanese/text-wrap-balance.html"),
+        )
+    })
+    .unwrap()
+    .layout_dump;
+    let clusters = &node(&d, "1/3").texts[0].clusters;
+    let mut y = None;
+    let starts: Vec<_> = clusters
+        .iter()
+        .filter_map(|c| {
+            let next = c.rects.first()?.y;
+            (y.replace(next) != Some(next)).then_some(c.offset)
+        })
+        .collect();
+    assert_eq!(starts, [0, 11, 21]);
+}
