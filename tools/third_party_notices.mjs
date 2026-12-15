@@ -2,7 +2,8 @@
 // 生成仓库根目录的 THIRD_PARTY_NOTICES：汇总引擎二进制（fl_engine 及其 normal 依赖）中
 // 全部第三方 crate 的名字、版本、SPDX 许可、版权行与许可证全文，外加内置与移植代码里的额外声明
 // （QuickJS-ng、V8、Sun fdlibm、Skia 模糊核与颜色转换移植、Skia 路径光栅化与绘制移植、Chromium / Blink 移植、
-// Arm optimized-routines 单精度数学函数移植）与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
+// Arm optimized-routines 单精度数学函数移植、libjpeg-turbo（IJG）与 libwebp 解码移植、QuickJS-ng 日期解析移植）
+// 与 crates/fl_engine/data/*/LICENSE（及按文件分许可的 LICENSE.*）下的数据许可。
 //
 // 用法（在仓库根目录或任意位置）：
 //   node tools/third_party_notices.mjs            # 重写 THIRD_PARTY_NOTICES
@@ -486,7 +487,7 @@ const extras = [
     id: addText(readText(join(ROOT, "crates", ENGINE, "LICENSE-BLINK-FILE-HEADERS")), "BSD-2-Clause / BSD-3-Clause（逐文件）", "Blink 文件头声明（fl_engine 的移植代码）"),
   },
   {
-    name: "Arm optimized-routines 单精度数学函数移植（https://github.com/ARM-software/optimized-routines 提交 38b7e2becbc24c8818186f66497bbe3578e8162c：crates/fl_blur/src/glibc_mathf.rs 的 powf / sinf / cosf / expf / log2f 移植自 math/scalar/ha/powf.c、powf_log2_data.c、exp2f_data.c、expf.c、log2f.c、log2f_data.c、sinf.c、cosf.c 与 math/scalar/sincosf.h、sincosf_data.c）",
+    name: "Arm optimized-routines 单精度数学函数移植（https://github.com/ARM-software/optimized-routines 提交 38b7e2becbc24c8818186f66497bbe3578e8162c：crates/fl_blur/src/glibc_mathf.rs 的 powf / sinf / cosf / expf / log2f 移植自 math/scalar/ha/powf.c、powf_log2_data.c、exp2f_data.c、expf.c、log2f.c、log2f_data.c、sinf.c、cosf.c，math/scalar/sincosf.h、sincosf_data.c 与 math/powf_common.h、math/math_config.h）",
     spdx: "MIT OR Apache-2.0 WITH LLVM-exception（按 MIT 使用）",
     copyrights: [
       "Copyright (c) 2017-2026, Arm Limited.",
@@ -495,6 +496,41 @@ const extras = [
     ],
     note: "全文取自 crates/fl_blur/LICENSE-ARM-OPTIMIZED-ROUTINES（上游同一提交的 LICENSE 原文，含 MIT 与 Apache-2.0 WITH LLVM-exception 两段）",
     id: addText(readText(join(ROOT, "crates", "fl_blur", "LICENSE-ARM-OPTIMIZED-ROUTINES")), "MIT OR Apache-2.0 WITH LLVM-exception", "Arm optimized-routines（fl_blur glibc_mathf 的移植代码）"),
+  },
+  {
+    name: "libjpeg-turbo 解码移植（Chromium 分支 8127 的 DEPS 钉的 chromium/deps/libjpeg_turbo 提交 640f254ad0fa03f6b1f29f89b7dd9366f2f6e533：crates/fl_engine/src/image_decode.rs 移植 src/jidctint.c、jdsample.c、jdcolor.c、jdmaster.c；crates/fl_engine/src/image_jpeg_progressive.rs 移植 src/jdphuff.c、jdinput.c、jdcoefct.c）。This software is based in part on the work of the Independent JPEG Group.",
+    spdx: "IJG",
+    copyrights: [
+      "jidctint.c：Copyright (C) 1991-1998, Thomas G. Lane.；Modification developed 2002-2018 by Guido Vollbeding.；libjpeg-turbo Modifications: Copyright (C) 2015, 2020, 2022, D. R. Commander.",
+      "jdsample.c：Copyright (C) 1991-1996, Thomas G. Lane.；libjpeg-turbo Modifications: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB；Copyright (C) 2010, 2015-2016, 2022, 2024, D. R. Commander.；Copyright (C) 2014, MIPS Technologies, Inc., California.；Copyright (C) 2015, Google, Inc.；Copyright (C) 2019-2020, Arm Limited.",
+      "jdcolor.c：Copyright (C) 1991-1997, Thomas G. Lane.；Modified 2011 by Guido Vollbeding.；libjpeg-turbo Modifications: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB；Copyright (C) 2009, 2011-2012, 2014-2015, 2022, 2024, D. R. Commander.；Copyright (C) 2013, Linaro Limited.",
+      "jdmaster.c：Copyright (C) 1991-1997, Thomas G. Lane.；Modified 2002-2009 by Guido Vollbeding.；Lossless JPEG Modifications: Copyright (C) 1999, Ken Murchison.；libjpeg-turbo Modifications: Copyright (C) 2009-2011, 2016, 2019, 2022-2024, D. R. Commander.；Copyright (C) 2013, Linaro Limited.；Copyright (C) 2015, Google, Inc.",
+      "jdphuff.c：Copyright (C) 1995-1997, Thomas G. Lane.；Lossless JPEG Modifications: Copyright (C) 1999, Ken Murchison.；libjpeg-turbo Modifications: Copyright (C) 2015-2016, 2018-2022, D. R. Commander.",
+      "jdinput.c：Copyright (C) 1991-1997, Thomas G. Lane.；Lossless JPEG Modifications: Copyright (C) 1999, Ken Murchison.；libjpeg-turbo Modifications: Copyright (C) 2010, 2016, 2018, 2022, 2024, D. R. Commander.；Copyright (C) 2015, Google, Inc.",
+      "jdcoefct.c：Copyright (C) 1994-1997, Thomas G. Lane.；libjpeg-turbo Modifications: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB；Copyright (C) 2010, 2015-2016, 2019-2020, 2022-2023, D. R. Commander.；Copyright (C) 2015, 2020, Google, Inc.",
+    ],
+    note: "全文取自 crates/fl_engine/LICENSE-IJG（上游同一提交的 README.ijg 原文，IJG 许可要求随源码附带）；移植是用 Rust 重写，对原文件的改动即上述逐文件对应",
+    id: addText(readText(join(ROOT, "crates", ENGINE, "LICENSE-IJG")), "IJG", "libjpeg-turbo（fl_engine JPEG 解码的移植代码）"),
+  },
+  {
+    name: "libwebp 解码移植（Chromium 分支 8127 的 DEPS 钉的 webm/libwebp 提交 68dd1c3040d500f56fe7ffb754b1813fb64b5887：crates/fl_engine/src/image_webp.rs 移植 src/demux/demux.c、src/dec/vp8_dec.c、tree_dec.c、quant_dec.c、frame_dec.c、vp8l_dec.c、alpha_dec.c，src/dsp/dec.c、upsampling.c、yuv.h、lossless.c、filters.c、alpha_processing.c 与 src/utils/huffman_utils.c）",
+    spdx: "BSD-3-Clause",
+    copyrights: [
+      "Copyright (c) 2010, Google Inc. All rights reserved.",
+      "Copyright 2010 Google Inc. All Rights Reserved.",
+      "Copyright 2011 Google Inc. All Rights Reserved.",
+      "Copyright 2012 Google Inc. All Rights Reserved.",
+      "Copyright 2013 Google Inc. All Rights Reserved.",
+    ],
+    note: "全文取自 crates/fl_engine/LICENSE-LIBWEBP（上游同一提交的 COPYING 原文）",
+    id: addText(readText(join(ROOT, "crates", ENGINE, "LICENSE-LIBWEBP")), "BSD-3-Clause", "libwebp（fl_engine WebP 解码的移植代码）"),
+  },
+  {
+    name: "QuickJS-ng 日期串解析移植（crates/fl_script/src/dom_shim.js 的日期串解析移植自 QuickJS-ng 0.11 quickjs.c 的 js_Date_parse 及其时区缩写表）",
+    spdx: "MIT",
+    copyrights: copyrightLines(quickjsText),
+    note: "全文取自 third_party/rquickjs-sys/quickjs/LICENSE（与上文 QuickJS-ng 条目同一份）",
+    id: addText(quickjsText, "MIT", "QuickJS-ng（fl_script dom_shim.js 的移植代码）"),
   },
 ];
 

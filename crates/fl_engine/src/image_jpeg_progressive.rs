@@ -1,5 +1,7 @@
 //! 渐进式 JPEG（SOF2，哈夫曼编码）解码：逐位对应 Chromium 158 所用 libjpeg-turbo 3.1 的
-//! 缓冲图像（buffered-image）路径。
+//! 缓冲图像（buffered-image）路径。移植自 Chromium 158 DEPS 钉的 libjpeg-turbo（chromium/deps/libjpeg_turbo
+//! 提交 640f254a）`src/` 下的下列文件，IJG 许可，全文见 `crates/fl_engine/LICENSE-IJG`，登记在仓库根
+//! THIRD_PARTY_NOTICES。This software is based in part on the work of the Independent JPEG Group.
 //!
 //! - 熵解码照 `jdphuff.c`：DC 首扫 / DC 精化 / AC 首扫 / AC 精化四种 MCU 解码、EOB 游程、
 //!   重启间隔、`insufficient_data`（数据段提前结束后余下 MCU 保持不变）与 `coef_bits` 进度表。

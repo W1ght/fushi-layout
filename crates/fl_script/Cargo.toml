@@ -2,7 +2,9 @@
 name = "fl_script"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# dom_shim.js 的日期串解析移植自 QuickJS-ng 的 js_Date_parse（MIT，全文见
+# third_party/rquickjs-sys/quickjs/LICENSE，登记在仓库根 THIRD_PARTY_NOTICES）；其余代码以 MPL-2.0 发布。
+license = "MPL-2.0 AND MIT"
 publish = false
 repository.workspace = true
 rust-version.workspace = true

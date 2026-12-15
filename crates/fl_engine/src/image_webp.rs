@@ -1,5 +1,6 @@
 //! WebP 解码（纯 Rust、无 unsafe），逐位对应 Chromium `WEBPImageDecoder` 所用 libwebp
-//! （commit 68dd1c3040d500f56fe7ffb754b1813fb64b5887）的默认解码路径。
+//! （commit 68dd1c3040d500f56fe7ffb754b1813fb64b5887）的默认解码路径。下列 libwebp 文件的移植以 BSD-3-Clause
+//! 使用（Copyright (c) 2010, Google Inc.），全文见 `crates/fl_engine/LICENSE-LIBWEBP`，登记在仓库根 THIRD_PARTY_NOTICES。
 //!
 //! - 容器：RIFF 内的 `VP8 `（简单有损）、`VP8L`（无损）与 `VP8X`（扩展：ALPH + VP8、VP8L、
 //!   ANIM / ANMF 动画），块的切分与合法性按 libwebp demux（src/demux/demux.c 的 StoreFrame、

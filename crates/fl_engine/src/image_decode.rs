@@ -5,7 +5,10 @@
 //! `JDCT_ISLOW` 整数 IDCT、`do_fancy_upsampling` 三角形上采样与 `ycc_rgb_convert` 定点转换。
 //! WebP 见 [`super::webp`]。算术编码、CMYK 与嵌入色彩配置不支持，解码失败时图片按损坏处理。
 //!
-//! 参考 libjpeg-turbo 的 jidctint.c、jdsample.c、jdcolor.c 与 jdmaster.c（prepare_range_limit_table）。
+//! JPEG 部分移植自 Chromium 158 DEPS 钉的 libjpeg-turbo（chromium/deps/libjpeg_turbo 提交 640f254a）的
+//! `src/jidctint.c`、`jdsample.c`、`jdcolor.c` 与 `jdmaster.c`（prepare_range_limit_table），IJG 许可，全文见
+//! `crates/fl_engine/LICENSE-IJG`，登记在仓库根 THIRD_PARTY_NOTICES。This software is based in part on the
+//! work of the Independent JPEG Group.
 
 use tiny_skia::Pixmap;
 

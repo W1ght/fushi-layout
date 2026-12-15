@@ -2512,7 +2512,8 @@ function installDom(global, native, options) {
   const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-  // ---- 日期串解析：逐字移植 QuickJS-ng 0.11 的 `js_Date_parse`（ISO 格式与 toString /
+  // ---- 日期串解析：逐字移植 QuickJS-ng 0.11 的 `js_Date_parse`（MIT，Copyright (c) 2017-2024 Fabrice Bellard、
+  // Charlie Gordon 等，全文见 third_party/rquickjs-sys/quickjs/LICENSE，登记在仓库根 THIRD_PARTY_NOTICES；ISO 格式与 toString /
   // toUTCString 等其他格式、时区缩写表与字段范围检查都相同），唯一区别是「不带时区」的串按 UTC
   // 解释，而原生实现按宿主本地时间解释（Windows 上还不认 TZ 环境变量）。不再先按本地解析再扣
   // 宿主偏移，因此时区缩写（PST、EST 等）、夏令时边界都与宿主无关。

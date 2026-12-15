@@ -5,8 +5,9 @@ version.workspace = true
 edition.workspace = true
 # 部分绘制、颜色与几何代码移植自 Chromium / Blink（BSD-3-Clause，见 LICENSE-CHROMIUM；个别 Blink 文件的
 # Apple / Adobe BSD-2-Clause 与 Google BSD-3-Clause 文件头见 LICENSE-BLINK-FILE-HEADERS）与 Skia
-# （BSD-3-Clause，见 LICENSE-SKIA）；本仓的代码与修改以 MPL-2.0 发布。登记见仓库根 THIRD_PARTY_NOTICES 第 4 节。
-license = "MPL-2.0 AND BSD-3-Clause AND BSD-2-Clause"
+# （BSD-3-Clause，见 LICENSE-SKIA）；JPEG 解码移植自 libjpeg-turbo（IJG 许可，见 LICENSE-IJG），WebP 解码移植自
+# libwebp（BSD-3-Clause，见 LICENSE-LIBWEBP）。本仓的代码与修改以 MPL-2.0 发布。登记见仓库根 THIRD_PARTY_NOTICES 第 4 节。
+license = "MPL-2.0 AND BSD-3-Clause AND BSD-2-Clause AND IJG"
 repository.workspace = true
 rust-version.workspace = true
 publish = false
