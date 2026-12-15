@@ -105,6 +105,8 @@ function installScriptClock(cfg) {
       arrivals: 0,
       /** 各同源窗口安装时钟时取下的原生 postMessage（发位置标记与冲刷标记用）。 */
       posts: new Map(),
+      /** 已确认能收到标记（安装时发给自己的问候标记已到达）的窗口；冲刷只等这些窗口。 */
+      receiving: new Set(),
       /** 正在进行的冲刷收到某窗口的冲刷标记时调用。 */
       flushAck: null,
       flushToken: 0,
@@ -411,6 +413,7 @@ function installScriptClock(cfg) {
     //   跨框架同样先进先出）。到期时刻取到达那一刻的虚拟时间：驱动每次选下一个任务前都先冲刷（见下），
     //   同一任务里发出的消息在时钟前进之前全部到达，到达时刻的虚拟时间就是发送时刻的。
     // - 冲刷：给每个同源窗口发一个冲刷标记，等它们各自到达（先进先出：在此之前发出的消息都已排进队列）。
+    //   只等已确认能收到标记的窗口（见下面的问候标记）。
     //   目标窗口已不再活跃（iframe 被移除、导航走）时标记永远到不了，冲刷不等它（逐帧复查）；发给这种窗口的
     //   消息浏览器同样不投递、不抛异常，引擎亦然（`fully_active`）。
     // - 接收方：捕获阶段第一个监听器截下浏览器投递的 message（数据已按结构化克隆复制），停止传播；标记只用来
@@ -435,6 +438,7 @@ function installScriptClock(cfg) {
         if (mark) {
           if (mark[marker] === 'seq') lastSeq = Math.max(lastSeq, mark.seq);
           else if (mark[marker] === 'flush') core.flushAck?.(w, mark.token);
+          else if (mark[marker] === 'hello') core.receiving.add(w);
           return;
         }
         const doc = w.document;
@@ -459,6 +463,14 @@ function installScriptClock(cfg) {
       },
       true,
     );
+    // 问候标记：到达后冲刷才等这个窗口。禁用脚本的文档（不带 allow-scripts 的同源沙箱，由父框架经
+    // contentDocument 补装时钟）不执行任何监听器，标记永远收不到，冲刷不能等它；页面发给它的消息同样
+    // 不会被处理。还没到达时发给它的消息排在问候标记之后（同一事件循环先进先出），不会被冲刷漏掉。
+    try {
+      reflectApply(w.postMessage, w, [{ [marker]: 'hello' }, '*']);
+    } catch {
+      // 窗口正在销毁。
+    }
 
     // 主框架里取 contentWindow / contentDocument 时，给还没装时钟的同源子框架（初始 about:blank）补装。
     const frameProto = w.HTMLIFrameElement.prototype;
@@ -604,7 +616,7 @@ function installScriptClock(cfg) {
         };
         for (const [win, post] of core.posts) {
           try {
-            if (win.closed) continue;
+            if (win.closed || !core.receiving.has(win)) continue;
             const doc = win.document;
             reflectApply(post, win, [{ [marker]: 'flush', token }, '*']);
             waiting.set(win, doc);
