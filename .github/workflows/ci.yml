@@ -779,12 +779,22 @@ jobs:
           --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5
           --writing-mode vertical-rl --theme dark --ui-scale 1 conformance/corpus
       # 失败时也上传截图；reference 把两片合并为 reference-smoke-wpt（保留 14 天）。
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # 自托管参考端（WSL）到产物存储的连接偶尔被重置（ECONNRESET / BlobNotFound），第一次失败时整体重传一次。
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
+        continue-on-error: true
         with:
           name: reference-smoke-wpt-${{ matrix.part }}
           path: conformance/out/reference
           retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.upload.outcome == 'failure'
+        with:
+          name: reference-smoke-wpt-${{ matrix.part }}
+          path: conformance/out/reference
+          retention-days: 1
+          overwrite: true
 
   # 引擎对照用的串行参考帧：核心矩阵按组合分片（conformance.mjs --extract-only --shard i/n），每片一台 runner。
   # 片数取自 strategy.job-total；各片提取参数与不分片时逐项相同，并起来恰为全部组合。
@@ -830,12 +840,23 @@ jobs:
         run: >-
           node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1
           --extract-only --shard "$SHARD" --reference conformance/out/engine-reference
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # 同 reference-extract：上传被重置时整体重传一次。
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
         with:
           name: engine-reference-${{ matrix.shard }}
           path: conformance/out/engine-reference
           if-no-files-found: error
           retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.upload.outcome == 'failure'
+        with:
+          name: engine-reference-${{ matrix.shard }}
+          path: conformance/out/engine-reference
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
 
   # 引擎 release 构建与 Math.tanh 哨兵。构建命令与 reference 里 conformance.mjs、cargo test 的完全一致，
   # 打包 target 交给 reference 复用；只有本 job 写回 rust-cache，缓存覆盖全部前置 job 的依赖。
