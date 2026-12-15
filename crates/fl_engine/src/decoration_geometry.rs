@@ -497,9 +497,14 @@ pub(crate) fn dash(pattern: Pattern, pen: f64, length: f64) -> Dash {
     }
     const EPSILON: f64 = 1.0e-2;
     let gap = best_gap(length, pen, pen);
-    Dash::Dots {
-        period: gap + pen - EPSILON,
+    let period = gap + pen - EPSILON;
+    // 长度恰为两个点宽时 `SelectBestDashGap` 只能放一个点，间隔除以零得到无穷（Blink 也如此）。
+    // Skia `SkDashPath::ValidDashPath` 拒绝非有限的间隔、不加虚线效果；这里退回只画首个
+    // 点（同上方「放不下两个点」的分支），不让无穷周期在排布里变成 NaN 坐标。
+    if !period.is_finite() {
+        return Dash::Dots { period: per_dot };
     }
+    Dash::Dots { period }
 }
 
 /// Blink `GetSnappedPointsForTextLine` 与 `DrawLineAsStroke` 的端点：
@@ -589,6 +594,11 @@ mod tests {
         );
         assert!(matches!(dash(Pattern::Dotted, 4., 40.), Dash::Dots { .. }));
         assert_eq!(dash(Pattern::Dashed, 1., 2.), Dash::Solid);
+        // 长度恰为两个点宽：只放得下一个点，周期不能是无穷（否则排布出 NaN 坐标）。
+        match dash(Pattern::Dotted, 4., 8.) {
+            Dash::Dots { period } => assert!(period.is_finite() && period > 8. - 4.),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
