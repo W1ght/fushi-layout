@@ -111,7 +111,12 @@ fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
         return Ok((Arc::new(bytes), Arc::default()));
     }
     let meta = fs::metadata(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
-    let key: FileKey = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    // 键用规范化后的绝对路径：`@font-face` 的相对 URL 按各文档所在目录拼接，
+    // 不同目录的文档引用同一字体会得到 `a/../../fonts/x.ttf`、`b/c/../../../fonts/x.ttf` 这样
+    // 字面不同的路径。对齐 Blink 按解析后的 URL（已消去 `.` / `..` 段）共享字体资源，
+    // 否则每个新目录都会再解码并常驻一份数十 MB 的字体，批处理内存随目录数线性增长。
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key: FileKey = (canonical, meta.len(), meta.modified().ok());
     let files = FILES.get_or_init(Mutex::default);
     if let Some(hit) = files
         .lock()
@@ -128,7 +133,7 @@ fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // 同一文件的旧版本（长度或修改时间已变）不再可能命中，移除以免常驻。
-    files.retain(|(p, _, _), _| p != path);
+    files.retain(|(p, _, _), _| *p != key.0);
     Ok(files.entry(key).or_insert(entry).clone())
 }
 
@@ -1083,6 +1088,22 @@ mod tests {
         assert_eq!(cached_font_size(14.375), 14.37);
         assert_eq!(cached_font_size(16.0 * 1.2), 19.2);
         assert_eq!(cached_font_size(20.0), 20.0);
+    }
+
+    /// 不同目录的文档以不同的相对路径引用同一字体文件时，必须命中同一份解码数据，
+    /// 否则批处理每遇到一个新目录就多常驻一份字体（内存随目录数线性增长）。
+    #[test]
+    fn font_cache_shares_one_file_across_path_spellings() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let direct = manifest.join("tests/corpus/assets/ahem.woff2");
+        let detour = manifest.join("tests/corpus/../../src/../tests/corpus/assets/ahem.woff2");
+        let (a, a_caches) = shared_font_file(&direct).unwrap();
+        let (b, b_caches) = shared_font_file(&detour).unwrap();
+        if std::env::var_os("FL_FONT_CACHE").is_none_or(|v| v != "0") {
+            assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a_caches, &b_caches));
+        } else {
+            assert_eq!(a, b);
+        }
     }
 
     #[test]
