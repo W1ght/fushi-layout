@@ -442,8 +442,8 @@ impl LbUnit {
 /// - `base_lb`：LB1 + [`profile_override_lb`] 后的类（`SA` 中 `Mn`/`Mc` 归为 `CM`，其余归为 `AL`）；
 /// - `eff_lb`：`word-break: break-all` 时按 CSS Text 3 §5.2 将「解析为 `NU`、`AL` 或 `SA` 的字符」
 ///   视为 `ID`。规范这里点名的是 `SA` 类本身（LB1 之前的原始类），因此 `SA` 里的 `Mn`/`Mc`
-///   组合标记同样转为 `ID`、不被 LB9 折叠；这与 Blink `kBreakAllLineBreakClassTable` 一致：
-///   该表按 ICU 原始 `Line_Break` 取类，`SA` 行对 `SA` 列可断，只有原始类为 `CM` 的字符才
+///   组合标记同样转为 `ID`、不被 LB9 折叠；这与 Chrome 的行为一致：
+///   break-all 按原始 `Line_Break` 取类（[`break_all_pair_breaks`]），`SA` 后接 `SA` 可断，只有原始类为 `CM` 的字符才
 ///   不更新左侧类（Chromium 实测 `word-break: break-all` 下 `ข|ี`、`ก|ั`、`ด|ี` 均可断）。
 ///   原始 `LB=CM` 的组合标记（如 U+0301、希伯来点）与 `ZWJ` 不受影响，仍由 LB9 折叠进基字符。
 fn compute_effective_lb(
@@ -950,68 +950,58 @@ fn blocked_by_lb30(left: LbUnit, right: LbUnit) -> bool {
     blocked_by_lb30_open || blocked_by_lb30_close
 }
 
-/// Blink `kBreakAllLineBreakClassTable`（third_party/blink/renderer/platform/text/
-/// text_break_iterator.cc，Chromium 158）：`word-break: break-all` 在表中置位的类对之间额外断行，
-/// 未置位时不是禁断，而是回落到普通 ICU 规则。行、列都按 ICU `ULineBreak` 取值排列（与
-/// `icu_properties::LineBreak` 相同），第 `c` 列在第 `c / 8` 个字节的 `0x80 >> (c % 8)` 位。
-#[rustfmt::skip]
-const BREAK_ALL_TABLE: [[u8; 7]; 49] = [
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // XX
-    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // AI
-    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // AL
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // B2
-    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // BA
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // BB
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // BK
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // CB
-    [0b01101000, 0b00000100, 0b00010010, 0b00000000, 0b00000010, 0b00000000, 0b00000000], // CL
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // CM
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // CR
-    [0b01101000, 0b00000100, 0b00010110, 0b00000000, 0b00000010, 0b00000000, 0b00000000], // EX
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // GL
-    [0b00000000, 0b00000000, 0b00010000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // HY
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // ID
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // IN
-    [0b01101000, 0b00000100, 0b00010000, 0b00000000, 0b00000010, 0b00000000, 0b00000000], // IS
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // LF
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // NS
-    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // NUx
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // OP
-    [0b01101000, 0b00000100, 0b00010110, 0b00000000, 0b00000010, 0b00000000, 0b00000000], // PO
-    [0b00000000, 0b00000000, 0b00000100, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // PR
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // QU
-    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // SA
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // SG
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // SP
-    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // SY
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // ZW
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // NL
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // WJ
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // H2
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // H3
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // JL
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // JT
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // JV
-    [0b01101000, 0b00000100, 0b00010010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // CP
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // CJ
-    [0b01101000, 0b00000100, 0b00011010, 0b10000000, 0b00000010, 0b00000000, 0b00000000], // HL
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // RI
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // EB
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // EM
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // ZWJ
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // AK
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // AP
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // AS
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // VF
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // VI
-    [0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000, 0b00000000], // HH
-];
+/// `word-break: break-all` 下额外放开的行断类对（左类 `row`、右类 `col`，取值为 ICU `ULineBreak`，
+/// 与 `icu_properties::LineBreak` 相同，HH 取 [`BREAK_ALL_HH`]）。返回 `false` 不是禁断，而是回落到
+/// 普通 UAX #14 规则。
+///
+/// 依据：CSS Text 3 §5.2 规定 break-all 把字母、数字与 `SA` 视为 `ID`，于是 UAX #14 里只因两侧是
+/// 字母数字才禁断的规则不再成立。下面按类组写出被放开的规则（括号内为 UAX #14 规则号）；组的边界
+/// （哪些标点行、哪些列被放开）按 Chrome 158 在对照用例与逐类对探测中的行为确定，不是规范条文：
+/// - 字母数字组 `AI` / `AL` / `HL` / `NU` / `SA`，以及在其后常见的 `BA`、`SY` 作左侧时：右侧为字母数字
+///   （LB23 / LB28 / LB29 / LB30）、`BA` / `HY`（LB21）、`PR`（LB24 / LB25）或 `OP`（LB30）都可断；
+/// - `CP` 作左侧：同上但 `OP` 不放开；`CL` 作左侧：再去掉 `SA`；
+/// - `EX` / `PO` 作左侧：同 `CL`，另放开 `PO`；`IS` 作左侧：同 `CL` 再去掉 `PR`；
+/// - `HY` 后接 `NU`（LB25）、`PR` 后接 `PO` 可断；其余类对一律回落。
+fn break_all_pair_breaks(row: usize, col: usize) -> bool {
+    let is = |v: usize, classes: &[UaxLb]| classes.iter().any(|c| usize::from(c.0) == v);
+    let alnum = [
+        UaxLb::Ambiguous,
+        UaxLb::Alphabetic,
+        UaxLb::HebrewLetter,
+        UaxLb::Numeric,
+        UaxLb::ComplexContext,
+    ];
+    // 字母数字之后可断的右侧：字母数字本身，以及 BA / HY / PR。
+    let after_alnum = is(col, &alnum)
+        || is(
+            col,
+            &[UaxLb::BreakAfter, UaxLb::Hyphen, UaxLb::PrefixNumeric],
+        );
+    let col_sa = is(col, &[UaxLb::ComplexContext]);
+    if is(row, &alnum) || is(row, &[UaxLb::BreakAfter, UaxLb::BreakSymbols]) {
+        after_alnum || is(col, &[UaxLb::OpenPunctuation])
+    } else if is(row, &[UaxLb::CloseParenthesis]) {
+        after_alnum
+    } else if is(row, &[UaxLb::ClosePunctuation]) {
+        after_alnum && !col_sa
+    } else if is(row, &[UaxLb::Exclamation, UaxLb::PostfixNumeric]) {
+        (after_alnum && !col_sa) || is(col, &[UaxLb::PostfixNumeric])
+    } else if is(row, &[UaxLb::InfixNumeric]) {
+        after_alnum && !col_sa && !is(col, &[UaxLb::PrefixNumeric])
+    } else if is(row, &[UaxLb::Hyphen]) {
+        is(col, &[UaxLb::Numeric])
+    } else if is(row, &[UaxLb::PrefixNumeric]) {
+        is(col, &[UaxLb::PostfixNumeric])
+    } else {
+        false
+    }
+}
 
-/// ICU 78 `ULineBreak` 中 `U_LB_UNAMBIGUOUS_HYPHEN`（HH）的取值，即 [`BREAK_ALL_TABLE`] 的最后一行。
+/// ICU 78 `ULineBreak` 中 `U_LB_UNAMBIGUOUS_HYPHEN`（HH）的取值（`icu_properties` 1.5 尚无此常量）。
 const BREAK_ALL_HH: usize = 48;
 
-/// Blink `LineBreakPropertyValue` 给出的表下标：break-all 下 `+` 按 IE 的做法视为 AL；
-/// Unicode 16.0 起属 HH 的字符（底盘 ICU4X 1.5 的数据仍记为 BA）取 HH；其余取原始行断类。
+/// break-all 查类用的下标：`+` 按 Chrome 的行为视为 AL；Unicode 16.0 起属 HH 的字符（底盘 ICU4X 1.5
+/// 的数据仍记为 BA）取 HH；其余取原始行断类。
 fn break_all_class(unit: LbUnit) -> usize {
     if unit.base_char == '+' {
         usize::from(UaxLb::Alphabetic.0)
@@ -1022,14 +1012,10 @@ fn break_all_class(unit: LbUnit) -> usize {
     }
 }
 
-/// Blink `ShouldBreakAfterBreakAll`：左侧取跳过 CM 后的类（行断单元已按 LB9 折叠），查
-/// [`BREAK_ALL_TABLE`]；右侧为 BA 时按 LB21 仍不断（`|` 与 loose 除外）。
+/// break-all 额外断行：左侧取跳过 CM 后的类（行断单元已按 LB9 折叠），按 [`break_all_pair_breaks`]
+/// 判定；右侧为 BA 时按 LB21 仍不断（`|` 与 loose 除外）。
 fn break_all_table_breaks(left: LbUnit, right: LbUnit, profile: LineBreakProfile) -> bool {
-    let (row, col) = (break_all_class(left), break_all_class(right));
-    let set = BREAK_ALL_TABLE
-        .get(row)
-        .and_then(|bits| bits.get(col / 8))
-        .is_some_and(|byte| byte & (0x80 >> (col % 8)) != 0);
+    let set = break_all_pair_breaks(break_all_class(left), break_all_class(right));
     set && !(right.raw_lb == UaxLb::BreakAfter
         && right.base_char != '|'
         && !matches!(profile, LineBreakProfile::Loose | LineBreakProfile::LooseCj))
@@ -1184,10 +1170,10 @@ pub fn line_break_opportunities(
 
 /// break-all 下字素簇内部的断行机会：相邻两个标量的原始行断类都是 `SA` 的位置。
 ///
-/// Blink `LazyLineBreakIterator` 的 break-all 路径逐个 UTF-16 码元查 `kBreakAllLineBreakClassTable`，
-/// 行断类取 ICU 原始 `Line_Break`，`SA` 行对 `SA` 列置位，所以泰、老挝、缅、高棉文的依附元音、
+/// Chrome 的 break-all 逐个 UTF-16 码元按原始 `Line_Break` 判定类对（见 [`break_all_pair_breaks`]），
+/// `SA` 后接 `SA` 可断，所以泰、老挝、缅、高棉文的依附元音、
 /// 声调与隐形叠加符（`Mn`/`Mc` 但 `LB=SA`）前后都是断行机会（`น|้|ำ`、`ក|្|ក`）。原始类为 `CM`
-/// 的标记不更新左侧类且列不置位，回落 ICU 后由 LB9 粘住，不在此列。
+/// 的标记不更新左侧类、作右侧也不放开，回落 ICU 后由 LB9 粘住，不在此列。
 ///
 /// 这些机会是否真的被取用由整形结果决定（见 [`apply_overflow_cluster_floor`] 与排版的
 /// `overflow_break_floor`）：Blink 溢出时只在候选偏移之后找断点，候选偏移是与行首同一 x 位置的
@@ -1281,6 +1267,29 @@ pub fn apply_overflow_cluster_floor(text: &str, breaks: &mut BTreeSet<usize>) {
 
 #[cfg(test)]
 mod tests {
+    use super::break_all_pair_breaks;
+
+    /// [`break_all_pair_breaks`] 的全部 49×49 结果按「第 c 列在第 c/8 字节的 0x80>>(c%8) 位」打包后的
+    /// FNV-1a 64 摘要与置位数。改写前后逐位相同的证据；摘要变了说明 break-all 断行行为变了。
+    #[test]
+    fn break_all_pair_set_is_unchanged() {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut ones = 0u32;
+        for row in 0..49 {
+            let mut bytes = [0u8; 7];
+            for col in 0..49 {
+                if break_all_pair_breaks(row, col) {
+                    bytes[col / 8] |= 0x80 >> (col % 8);
+                    ones += 1;
+                }
+            }
+            for b in bytes {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        assert_eq!((hash, ones), (0xaedc_cb58_6795_d3e1, 102));
+    }
+
     use super::{
         apply_overflow_cluster_floor, capitalize_boundaries, capitalize_cluster,
         complex_break_offsets, fallback_glyph_cluster_ends, joins_initial_hyphen,
@@ -1918,9 +1927,8 @@ pub fn line_break_opportunities_with_white_space(
                 continue;
             }
         }
-        // Blink 的 break-all 不改写行断类：只在 `kBreakAllLineBreakClassTable` 置位的类对之间
-        // 额外断行，其余回落到普通 ICU 规则。该表的 SA 列只在少数行置位（见
-        // `BREAK_ALL_TABLE`），如 `.`（IS）、`%`（PO）后接 SA 时按普通规则判定：
+        // Chrome 的 break-all 不改写行断类：只在 [`break_all_pair_breaks`] 放开的类对之间
+        // 额外断行，其余回落到普通 ICU 规则。右侧为 SA 只在部分左类后放开，如 `.`（IS）、`%`（PO）后接 SA 时按普通规则判定：
         // SA 经 LB1 归为 AL，LB29 / LB24 不断。
         if word_break == WordBreak::BreakAll
             && right.raw_lb == UaxLb::ComplexContext
