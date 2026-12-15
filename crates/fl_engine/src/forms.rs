@@ -517,10 +517,15 @@ pub(super) fn adjust(style: &mut ComputedStyle) {
 }
 
 /// range 的值位置（HTML §4.10.5.1.13：默认取中点，按步长对齐后夹在 [min, max]）。
+///
+/// 对齐 Blink `RangeInputType::CreateStepRange` 与 `StepRange::ClampValue`：步长基准取
+/// 合法的 min，否则取 value 属性，否则为 0；先夹进 [min, max]，按基准四舍五入到步长倍数，
+/// 越界时只回退或前进一步，仍越界（步长过大或超出浮点精度）就用夹取后的原值。
 fn range_position(dom: &DomTree, id: NodeId) -> f64 {
     let min = float_attr(dom, id, "min").unwrap_or(0.);
+    // EnsureMaximum：max 小于 min 时取 min。
     let max = float_attr(dom, id, "max").unwrap_or(100.).max(min);
-    let mut value = float_attr(dom, id, "value")
+    let in_range = float_attr(dom, id, "value")
         .unwrap_or(min + (max - min) / 2.)
         .clamp(min, max);
     let step = match dom.attr(id, "step") {
@@ -531,17 +536,37 @@ fn range_position(dom: &DomTree, id: NodeId) -> f64 {
                 .unwrap_or(1.),
         ),
     };
-    if let Some(step) = step {
-        value = min + ((value - min) / step).round() * step;
-        while value > max {
-            value -= step;
+    let value = match step {
+        None => in_range,
+        Some(step) => {
+            // FindStepBase：min 属性 → value 属性 → 默认 0。
+            let base = float_attr(dom, id, "min")
+                .or_else(|| float_attr(dom, id, "value"))
+                .unwrap_or(0.);
+            clamp_to_step(in_range, base, step, min, max)
         }
-        value = value.max(min);
-    }
+    };
     if max > min {
         (value - min) / (max - min)
     } else {
         0.
+    }
+}
+
+/// `StepRange::ClampValue` 的有步长分支：`in_range` 已在 [min, max] 内。
+fn clamp_to_step(in_range: f64, base: f64, step: f64, min: f64, max: f64) -> f64 {
+    let rounded = base + ((in_range - base) / step).round() * step;
+    let clamped = if rounded > max {
+        rounded - step
+    } else if rounded < min {
+        rounded + step
+    } else {
+        rounded
+    };
+    if clamped < min || clamped > max || !clamped.is_finite() {
+        in_range
+    } else {
+        clamped
     }
 }
 
@@ -1891,6 +1916,26 @@ mod tests {
         assert_eq!(range_position(&d, find(&d, "input")), 0.5);
         let d = dom("<input type=range min=0 max=10 step=3 value=8>");
         assert_eq!(range_position(&d, find(&d, "input")), 0.9);
+    }
+
+    #[test]
+    fn range_step_below_value_ulp_terminates_and_keeps_clamped_value() {
+        // 步长小于 value 量级的 ulp：减一步不改变值，旧实现在此死循环。
+        let d = dom("<input type=range min=-0.3 step=0.3 max=1e17 value=1e17>");
+        assert_eq!(range_position(&d, find(&d, "input")), 1.);
+    }
+
+    #[test]
+    fn range_step_base_falls_back_to_value_attribute() {
+        // 没有 min 时步长基准取 value 属性：7 本身就在步长网格上，不再对齐到 5 的倍数。
+        let d = dom("<input type=range step=5 value=7>");
+        assert_eq!(range_position(&d, find(&d, "input")), 0.07);
+        // 对齐后越过 max 时只回退一步。
+        let d = dom("<input type=range min=0 max=10 step=4 value=10>");
+        assert_eq!(range_position(&d, find(&d, "input")), 0.8);
+        // 步长大于区间：基准 50 的网格在 [0, 10] 内没有点，回退后仍越界，用夹取后的 10。
+        let d = dom("<input type=range max=10 step=30 value=50>");
+        assert_eq!(range_position(&d, find(&d, "input")), 1.);
     }
 
     #[test]
