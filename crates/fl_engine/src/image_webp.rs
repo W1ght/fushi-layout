@@ -41,6 +41,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Pixmap, String> {
         && f.height == c.canvas_height;
     let mut out = Pixmap::new(c.canvas_width, c.canvas_height).ok_or("创建图片画布失败")?;
     let dst = out.data_mut();
+    // 无 ALPHA_FLAG 时帧按 MODE_BGRA（非预乘）输出，且原样写进预乘画布：Blink
+    // `WEBPImageDecoder::DecodeSingleFrame` 把 libwebp 输出缓冲直接指向 kPremul 的 ImageFrame，
+    // 帧未覆盖画布时 `frame_background_has_alpha_` 为真、不改写 alpha。这里逐字节保持一致。
     for (row_index, row) in rgba.chunks_exact(frame_w * 4).enumerate() {
         let start = ((f.y_offset as usize + row_index) * canvas_w + f.x_offset as usize) * 4;
         dst[start..start + frame_w * 4].copy_from_slice(row);
@@ -2394,6 +2397,14 @@ impl<'a> LBitReader<'a> {
         self.buf.len().max(8) * 8
     }
 
+    /// `(br->len - br->pos) * 8 + VP8L_LBITS`：libwebp 的 `pos` 是已装入 64 位预取窗口的
+    /// 下一个字节（ShiftBytes 让窗口内已消费位数保持在 8 以下，`pos = min(len, 已读位 / 8 + 8)`），
+    /// 所以这是从当前字节起剩余位数的上界。
+    fn remaining_bits_bound(&self) -> u64 {
+        let pos = (self.bit_pos / 8 + 8).min(self.buf.len());
+        (self.buf.len() - pos) as u64 * 8 + 64
+    }
+
     /// VP8LIsEndOfStream。
     fn is_eos(&self) -> bool {
         self.eos || self.bit_pos > self.limit_bits()
@@ -2881,6 +2892,11 @@ fn read_huffman_codes(
     }
     if br.is_eos() {
         return Err("VP8L 元前缀码被截断".into());
+    }
+    // ReadHuffmanCodesHelper：每组 5 个前缀码、每个至少 4 位，剩余位数（上界）不足
+    // num_htree_groups_max × 20 即判为损坏，先于任何按组数的分配与读取。
+    if br.remaining_bits_bound() < num_groups as u64 * 20 {
+        return Err("VP8L 前缀码组数超出剩余数据".into());
     }
     // 组号过多（> 200 或多于元图像像素）时 libwebp 重映射，只保存被引用的组。
     let remap = num_groups > 200 || (huffman_bits > 0 && num_groups > huffman_image.len());
@@ -3977,6 +3993,48 @@ mod tests {
         let bytes = [0xff, 0x00];
         let mut br = LBitReader::new(&bytes);
         assert_eq!(read_symbol(&t, &mut br), 8);
+    }
+
+    #[test]
+    fn meta_huffman_groups_must_fit_remaining_bits() {
+        // 元前缀码图像 1×1，像素的红 / 绿字节给出组号；子图像 5 个简单码（绿、红为 8 位符号）。
+        let stream = |red: u32, green: u32, groups: usize| {
+            let mut bits: Vec<(u32, u32)> = vec![(1, 1), (0, 3), (0, 1)];
+            for sym in [green, red] {
+                bits.extend([(1, 1), (0, 1), (1, 1), (sym, 8)]);
+            }
+            for _ in 0..3 {
+                bits.extend([(1, 1), (0, 1), (0, 1), (0, 1)]);
+            }
+            // 每组 5 个单符号简单码（各 4 位）。
+            for _ in 0..groups * 5 {
+                bits.extend([(1, 1), (0, 1), (0, 1), (0, 1)]);
+            }
+            let mut out = vec![0u8; 16];
+            let mut pos = 0usize;
+            for (v, n) in bits {
+                for k in 0..n {
+                    if out.len() * 8 <= pos {
+                        out.push(0);
+                    }
+                    out[pos / 8] |= (((v >> k) & 1) as u8) << (pos % 8);
+                    pos += 1;
+                }
+            }
+            out
+        };
+        // 组号 0xFFFF：需要 65536 × 20 位，16 字节的流在读任何组之前就被拒。
+        let bytes = stream(0xFF, 0xFF, 0);
+        let mut br = LBitReader::new(&bytes);
+        assert_eq!(
+            read_huffman_codes(&mut br, 4, 4, 0, true).err().as_deref(),
+            Some("VP8L 前缀码组数超出剩余数据")
+        );
+        // 组号 1：两组，正常读完。
+        let bytes = stream(0, 1, 2);
+        let mut br = LBitReader::new(&bytes);
+        let meta = read_huffman_codes(&mut br, 4, 4, 0, true).unwrap();
+        assert_eq!(meta.groups.len(), 2);
     }
 
     #[test]
