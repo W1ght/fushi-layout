@@ -113,7 +113,7 @@ groove / ridge / inset / outset 的明暗由引擎按 Blink `CalculateBorderStyl
 - 新增 `push_shadow`、`push_path`、`push_outside` 和 `push_effect` 四种入栈命令。它们和 `push` 共用同一个图层栈，都由 `pop` 结束。绘制端需要记录每层的种类，才能在出栈时选择合成方式。
 - `push_path` 有可选字段 `antialias`。缺省为 `true`，序列化时省略。边框的硬斜接会写 `false`，绘制端必须据此关闭蒙版抗锯齿。
 - 新增绘制命令 `stroke`。绘制端要按上文的起点、方向和相位构造路径，再套虚线效果描边。通用 CPU 端用移植的 Skia `SkStroke` / `SkDashPathEffect`（`styled_stroke::stroke_rrect`），Windows Skia 端用 `SkDashPathEffect`。
-- `box` 新增可选字段 `bleed`、`transformed`，`push` 新增可选字段 `fold`、`transformed`（见「绘制判断字段」）。取缺省值时不写出，旧帧按缺省值读入。
+- `box` 新增可选字段 `bleed`、`transformed`，`push` 新增可选字段 `fold`、`transformed`（见「绘制判断字段」）。取缺省值时不写出，旧帧按缺省值读入。fl-display/1 帧没有 `transformed`，一律按 `false` 读入：引擎当时已把轴对齐缩放改写进盒与裁剪坐标而不作标注，通用 CPU 端会把这些盒和裁剪当作未变换的几何，四边落在 CSS 整数网格时照常吸附、按 `ClampLineWidth` 收缩边宽，与 /1 时代的绘制结果可能相差一次吸附。绘制端不按协议版本另设分支；需要与参考端一致时重新导出 /2 帧。
 - 新增绘制命令 `glyph_stroke`（`-webkit-text-stroke`），紧跟同一组字形的 `glyph_run`。笔宽在字形线性变换之前给出，与轮廓一起按 `linear` 及所在变换分组的矩阵变换。tiny-skia 端用 `Stroke`，Windows Skia 端用描边画笔绘制字形。
 - 新增变换分组 `push_transform`，同样由 `pop` 结束，但不建立透明图层，只改变分组内命令的坐标系，详见「变换」。
 - 原有命令的字段与语义没有变化。不含投影、路径裁剪、效果属性、变换、文字描边和非实线边框的页面，除版本号外与 fl-display/1 帧逐字节相同。实线边框的命令不变。含点线、虚线、双线、groove、ridge 边框的页面会改用上述命令。
