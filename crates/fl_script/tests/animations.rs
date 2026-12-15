@@ -176,6 +176,41 @@ fn settle_frames_runs_the_rest_phase_in_every_frame() {
     }
 }
 
+/// 移出文档的元素上的过渡按确定的顺序取消（节点句柄序，与解析顺序一致），不随进程的哈希种子变化。
+#[test]
+fn removed_elements_cancel_transitions_in_deterministic_order() {
+    let mut items = String::new();
+    for i in 0..24 {
+        items.push_str(&format!("<div class=t data-n={i}></div>"));
+    }
+    let html = format!(
+        r#"<!doctype html><html><head><style>
+      .t {{ opacity: 1; transition: opacity 500ms linear }}
+      .t.off {{ opacity: 0 }}
+    </style></head><body><section id=box>{items}</section><script>
+      var log = [];
+      window.addEventListener('load', function () {{
+        var list = document.querySelectorAll('.t');
+        for (var i = 0; i < list.length; i++) list[i].classList.add('off');
+        getComputedStyle(list[0]).opacity;
+        document.getAnimations().forEach(function (a) {{
+          var n = a.effect.target.getAttribute('data-n');
+          a.oncancel = function () {{ log.push(n); document.body.title = log.join(','); }};
+        }});
+        document.getElementById('box').remove();
+        getComputedStyle(document.body).opacity;
+      }});
+    </script></body></html>"#
+    );
+    let expected: Vec<String> = (0..24).map(|i| i.to_string()).collect();
+    let expected = format!(r#"title="{}""#, expected.join(","));
+    for _ in 0..4 {
+        let (out, errors) = run(&html);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(out.contains(&expected), "{out}");
+    }
+}
+
 /// 快照标记在序列化遍历到 `<head>` 的结束标签时写入：`<head>` 里内联脚本 / 样式 / 注释的文本含
 /// `<body` 或 `</head>` 时，标记既不会跑到 DOCTYPE 前（引擎进怪异模式），也不会插进脚本文本。
 /// 页面自写的同名 `<meta>` 照常输出，不是标记（名字没有随机后缀）。

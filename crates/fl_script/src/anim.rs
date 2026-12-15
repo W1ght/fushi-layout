@@ -34,7 +34,7 @@ pub(crate) const MARKER_NAME: &str = crate::node_state::ANIMATION_MARKER_NAME;
 #[derive(Debug, Default)]
 pub(crate) struct AnimState {
     /// 上一次样式变更事件时各元素的属性值（过渡的「变更前样式」）。
-    before: HashMap<NodeHandle, BTreeMap<String, String>>,
+    before: BTreeMap<NodeHandle, BTreeMap<String, String>>,
     /// 上一次样式变更事件时整份文档的序列化摘要：文档没变时不必重新级联。
     last_digest: Option<u64>,
 }
