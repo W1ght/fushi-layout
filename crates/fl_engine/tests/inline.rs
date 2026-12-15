@@ -470,3 +470,13 @@ fn plaintext_paragraph_direction_holds_across_wrapped_lines() {
     // RLM 是零宽字形，在 RTL 行里落在视觉右端（x = 40）。
     assert_eq!(xs, [24., 40., 24., 24., 24., 0., 0., 24., 40.]);
 }
+
+#[test]
+fn ruby_overhang_into_a_following_tab_terminates() {
+    // ruby-overhang: spaces 的末端探出要量紧随其后的制表符；制表符的位置又要量此前的
+    // ruby。量制表符位置只看它之前的项，二者不能互相回调（曾无穷递归、栈溢出）。
+    let css = "pre{margin:0; font:16px/1 test} ruby{ruby-overhang:spaces}";
+    let xs = glyph_xs(render(css, "<pre>X<ruby>X<rt>XXXXXX</rt></ruby>\tX</pre>"));
+    // 末尾的 X 落在第一个制表位 128。
+    assert_eq!(xs.last().copied(), Some(128.0), "{xs:?}");
+}

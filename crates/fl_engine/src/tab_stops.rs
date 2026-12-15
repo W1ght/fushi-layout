@@ -78,11 +78,21 @@ impl LayoutContext<'_> {
     }
 
     /// 横排行内 `line_items[k]`（制表符）的字形前进量（未取整，见 [`Self::tab_distance`]）。
-    /// 位置由 `line_items[..=k]` 从左到右一趟累加（见 `measure_line_with_tabs`），行首为
-    /// 制表位原点；需要整行各制表符时用 `line_tab_distances` 一次求齐。
+    /// 位置为 `line_items[..k]` 一趟从左到右累加的行内尺寸（见 `measure_line_with_tabs`，
+    /// 其中的制表符就地求出、不再回调本函数），再加本项起始侧的盒边；行首为制表位原点。
+    /// 只测到 `k` 之前：前缀里的 ruby 看不到这个制表符，不提交其后才出现的末端探出，
+    /// 也就不会从 ruby 探出回到同一个制表符形成无穷递归。
+    /// 需要整行各制表符时用 `line_tab_distances` 一次求齐。
     pub(super) fn tab_distance_in_line(&self, line_items: &[InlineItem], k: usize) -> f64 {
-        let upto = &line_items[..=k];
-        self.line_tab_distances(upto, ParagraphContext::around(upto, 0, upto.len()), false)[k]
+        let before = &line_items[..k];
+        let prefix = self.measure_line_with_tabs(
+            before,
+            false,
+            ParagraphContext::around(before, 0, k),
+            false,
+            None,
+        );
+        self.tab_distance(&line_items[k], prefix + line_items[k].edge_width(3))
     }
 
     /// 横排行内 `line_items[k]`（制表符）作为文本项的行内尺寸（`SnappedWidth()`）。
