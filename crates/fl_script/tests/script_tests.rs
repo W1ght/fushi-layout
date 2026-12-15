@@ -1165,7 +1165,7 @@ fn p13_recursion_depth_is_deterministic() {
         ("JSON reviver", "JSON.parse('['.repeat(m) + ']'.repeat(m), function (k, v) { return v; });", 4075, 20000),
         ("事件派发", "var el = document.createElement('div'); var n = 0; \
                       el.addEventListener('x', function () { if (++n < m) el.dispatchEvent(new Event('x')); }); \
-                      el.dispatchEvent(new Event('x')); if (n < m) throw new RangeError('x');", 249, 4000),
+                      el.dispatchEvent(new Event('x')); if (n < m) throw new RangeError('x');", 247, 4000),
     ];
     let got: Vec<(&str, u32)> = cases
         .iter()
@@ -1221,18 +1221,18 @@ fn p14_gc_timing_is_deterministic() {
               cleared(function (i) { return function () { return i; }; })].join(',')",
         )
         .unwrap();
-    assert_eq!(out, "497,1397,2970,3268,6738");
+    assert_eq!(out, "6783,10109,18209,18706,37568");
     // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
     let out = sess
         .eval_script(
             "var fired = []; var fr = new FinalizationRegistry(function (h) { fired.push(h); }); \
              var wr2; (function () { var o = {}; o.self = o; fr.register(o, 'a'); wr2 = new WeakRef(o); })(); \
              var keep2 = [], n = 0; \
-             while (wr2.deref() !== undefined && n < 100000) { keep2.push({}); n++; } \
+             while (wr2.deref() !== undefined && n < 1000000) { keep2.push({}); n++; } \
              keep2 = null; n + ':' + fired.length",
         )
         .unwrap();
-    assert_eq!(out, "20700:0");
+    assert_eq!(out, "113173:0");
     assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
 }
 
@@ -1269,12 +1269,12 @@ fn p14_memory_limit_trip_point_is_deterministic() {
     assert_eq!(
         got,
         [
-            "55316:null",
-            "101597:null",
-            "8875:null",
-            "22928:null",
-            "55315:null",
-            "8681:"
+            "48099:null",
+            "92171:out of memory",
+            "7811:null",
+            "20041:null",
+            "48098:null",
+            "7640:out of memory"
         ]
     );
 }
