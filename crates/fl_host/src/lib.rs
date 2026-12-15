@@ -20,6 +20,18 @@ use std::{
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
 const MAX_EVENTS: usize = 256;
 
+/// 文档代号只用于判等，不能在耗尽后回绕。失败时用竞争者写入的最新值重新计算。
+fn allocate_document(counter: &AtomicU64) -> Result<u64, Error> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1).ok_or(Error::Exhausted)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(id) => return Ok(id),
+            Err(value) => current = value,
+        }
+    }
+}
+
 /// 同一文档重排后保留 document，递增 revision。不可跨会话复用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version {
@@ -144,9 +156,7 @@ impl Session {
         if !root.is_dir() {
             return Err(Error::InvalidRoot);
         }
-        let document = NEXT_DOCUMENT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| Error::Exhausted)?;
+        let document = allocate_document(&NEXT_DOCUMENT)?;
         let version = Version {
             document,
             revision: 0,
@@ -228,6 +238,30 @@ mod tests {
     const TAP: Input = Input::Tap { x: 2., y: 3. };
     fn load(s: &mut Session) -> Version {
         s.load(HTML, Path::new("."), View::default()).unwrap()
+    }
+
+    #[test]
+    fn document_ids_are_unique_and_never_wrap() {
+        let counter = AtomicU64::new(u64::MAX - 128);
+        let mut ids = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..16)
+                            .map(|_| allocate_document(&counter).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        ids.sort_unstable();
+        assert_eq!(ids, (u64::MAX - 128..u64::MAX).collect::<Vec<_>>());
+        assert_eq!(allocate_document(&counter), Err(Error::Exhausted));
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]
