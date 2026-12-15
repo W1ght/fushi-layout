@@ -23,7 +23,7 @@ use resvg::usvg::{self, roxmltree};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+pub const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
 fn check_size(w: u32, h: u32) -> Result<(), String> {
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {

@@ -98,8 +98,7 @@ fn transformed_image(
     let bitmap = match natural {
         Some(bitmap) => bitmap,
         None => {
-            let iw = ((w * scale).round() as u32).max(1);
-            let ih = ((h * scale).round() as u32).max(1);
+            let [iw, ih] = raster_size(w, h, scale);
             owned = match image.native_png(iw, ih) {
                 Some(bitmap) => bitmap.clone(),
                 None => image.rasterize(iw, ih)?,
@@ -131,6 +130,27 @@ fn transformed_image(
         surface.fill_rect(dest, &brush, xf, None);
     }
     Ok(())
+}
+
+/// 变换下栅格化图片的位图尺寸：设备尺寸乘矩阵列缩放，面积超出图片像素预算
+/// （[`fl_engine::images::MAX_PIXELS`]）时按面积等比降低栅格比例（与 `transform_raster::composite_group`
+/// 限制分组画布的做法相同），只损失清晰度，不让整帧失败。
+fn raster_size(w: f64, h: f64, scale: f64) -> [u32; 2] {
+    let budget = fl_engine::images::MAX_PIXELS as f64;
+    let area = w * h * scale * scale;
+    let k = if area > budget {
+        scale * (budget / area).sqrt()
+    } else {
+        scale
+    };
+    let size = |v: f64, round: fn(f64) -> f64| (round(v * k) as u32).max(1);
+    let rounded = [size(w, f64::round), size(h, f64::round)];
+    // 两边都向上取整可能略超预算，退回向下取整（乘积不超过 w·h·k² ≤ 预算）。
+    if u64::from(rounded[0]) * u64::from(rounded[1]) > fl_engine::images::MAX_PIXELS {
+        [size(w, f64::floor), size(h, f64::floor)]
+    } else {
+        rounded
+    }
 }
 
 fn bounds(r: &Bounds) -> [f64; 4] {
@@ -171,6 +191,38 @@ fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
             }
         }
     }
+}
+
+/// 局部坐标（`space` 映射到画布 CSS px）里的一段命令在透明画布上栅格化，再按屏幕矩阵
+/// 采样合成（[`transform_raster::composite_group`]）。用于合成层、射影分组，以及旋转、斜切下
+/// 只实现了轴对齐设备空间的图元。
+fn composite_in_space(
+    surface: &mut Pixmap,
+    target: &transform_raster::Target<'_>,
+    space: &Space,
+    commands: &[Command],
+) -> Result<(), String> {
+    let dpr = target.dpr;
+    let device = projective_mul(&[dpr, 0., 0., 0., dpr, 0., 0., 0., 1.], &space.0);
+    transform_raster::composite_group(
+        surface,
+        commands,
+        &device,
+        dpr,
+        &mut |local, viewport, scale| {
+            render(
+                local,
+                &transform_raster::Target {
+                    images: target.images,
+                    faces: target.faces,
+                    keys: target.keys,
+                    viewport,
+                    dpr: scale,
+                },
+                None,
+            )
+        },
+    )
 }
 
 /// 栈上的一层：设备空间图层（`push` 系列），或矢量绘制的 `push_transform` 进入前的空间。
@@ -646,29 +698,8 @@ pub(crate) fn render(
                 // 合成层或射影矩阵：局部栅格化后按屏幕矩阵采样合成。
                 // 当前空间乘分组矩阵得到局部 CSS px 到设备像素的映射。
                 let end = transform_raster::group_end(commands, index)?;
-                let device = projective_mul(
-                    &[dpr, 0., 0., 0., dpr, 0., 0., 0., 1.],
-                    &projective_mul(&space.0, matrix),
-                );
-                transform_raster::composite_group(
-                    &mut surface,
-                    &commands[index + 1..end],
-                    &device,
-                    dpr,
-                    &mut |local, viewport, scale| {
-                        render(
-                            local,
-                            &transform_raster::Target {
-                                images: target.images,
-                                faces,
-                                keys: target.keys,
-                                viewport,
-                                dpr: scale,
-                            },
-                            None,
-                        )
-                    },
-                )?;
+                let inner = Space(projective_mul(&space.0, matrix));
+                composite_in_space(&mut surface, target, &inner, &commands[index + 1..end])?;
                 skip_to = end + 1;
             }
             // 图层种类记录原始命令：`pop` 时绘制空间已回到同一层，在那里统一映射。
@@ -958,15 +989,24 @@ pub(crate) fn render(
                 source,
                 interpolation,
             } => {
-                let src = target.images.get(*resource).ok_or("图片索引越界")?;
-                let image = Image::from_data_url(src)?;
                 if !xf.is_identity() {
-                    // 旋转、斜切下的整幅绘制按普通图片的变换路径；带源矩形的子图尚未覆盖。
+                    // 旋转、斜切下的整幅绘制按普通图片的变换路径；带源矩形的子图在局部坐标按
+                    // 轴对齐路径栅格化后按屏幕矩阵合成（Skia 端由带矩阵的画布绘制同一命令）。
                     if source.is_none() {
-                        transformed_image(&mut surface, dpr, r, &image, xf)?;
+                        let src = target.images.get(*resource).ok_or("图片索引越界")?;
+                        transformed_image(&mut surface, dpr, r, &Image::from_data_url(src)?, xf)?;
+                    } else {
+                        composite_in_space(
+                            &mut surface,
+                            target,
+                            &space,
+                            std::slice::from_ref(raw),
+                        )?;
                     }
                     continue;
                 }
+                let src = target.images.get(*resource).ok_or("图片索引越界")?;
+                let image = Image::from_data_url(src)?;
                 let prepared = sampling::prepare(&image, dpr, *r, *source, None, *interpolation)?;
                 if let Some(p) = prepared {
                     sampling::draw(&mut surface, &p.bitmap, p.source, p.dst, p.filter, None);
@@ -980,8 +1020,10 @@ pub(crate) fn render(
                 source,
                 interpolation,
             } => {
-                // 旋转、斜切下的平铺尚未覆盖（images2 的采样只实现了轴对齐的设备空间）。
+                // 旋转、斜切下的平铺：images2 的采样只实现轴对齐的设备空间，所以在局部坐标
+                // 栅格化后按屏幕矩阵合成（Skia 端由带矩阵的画布绘制同一命令）。
                 if !xf.is_identity() {
+                    composite_in_space(&mut surface, target, &space, std::slice::from_ref(raw))?;
                     continue;
                 }
                 let src = target.images.get(*resource).ok_or("图片索引越界")?;
@@ -1454,6 +1496,185 @@ mod tests {
             .pixels()
             .iter()
             .all(|p| p.red() == p.green() || p.green() == 0));
+    }
+
+    #[test]
+    fn transformed_image_over_the_pixel_budget_lowers_the_raster_scale() {
+        // 旋转下 4096×4096 CSS px、DPR 3 的矢量图：按原比例需 1.5 亿像素，超出图片预算。
+        let [iw, ih] = raster_size(4096. * 3., 4096. * 3., 1.);
+        assert!(u64::from(iw) * u64::from(ih) <= fl_engine::images::MAX_PIXELS);
+        assert_eq!(iw, ih);
+        // 预算之内保持原比例。
+        assert_eq!(raster_size(30., 20., 1.5), [45, 30]);
+        // 整帧照常绘制，不报错。
+        let src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect width='20' height='20' fill='red'/%3E%3C/svg%3E";
+        let image = Image::from_data_url(src).unwrap();
+        let mut surface = Pixmap::new(16, 16).unwrap();
+        let r = Bounds {
+            x: -2048.,
+            y: -2048.,
+            width: 4096.,
+            height: 4096.,
+        };
+        transformed_image(&mut surface, 3., &r, &image, Transform::from_rotate(30.)).unwrap();
+        assert_eq!(surface.pixel(8, 8).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn rotated_sub_images_and_patterns_are_drawn() {
+        // 旋转 30° 的就地变换分组里，带源矩形的子图与平铺都要画出（此前被跳过）。
+        let red = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect width='20' height='20' fill='red'/%3E%3C/svg%3E";
+        let (c, s) = (
+            libm::cos(30_f64.to_radians()),
+            libm::sin(30_f64.to_radians()),
+        );
+        let rect = Bounds {
+            x: -6.,
+            y: -6.,
+            width: 12.,
+            height: 12.,
+        };
+        let half = Bounds {
+            x: 0.,
+            y: 0.,
+            width: 10.,
+            height: 10.,
+        };
+        for command in [
+            Command::ImageRect {
+                resource: 0,
+                rect,
+                source: Some(half),
+                interpolation: Default::default(),
+            },
+            Command::ImagePattern {
+                resource: 0,
+                area: rect,
+                tile: Bounds {
+                    width: 4.,
+                    height: 4.,
+                    ..rect
+                },
+                gap: [0.; 2],
+                source: Some(half),
+                interpolation: Default::default(),
+            },
+        ] {
+            let frame = Frame {
+                schema: SCHEMA.into(),
+                viewport: [20., 20.],
+                dpr: 1.5,
+                fonts: Vec::new(),
+                images: vec![red.into()],
+                commands: vec![
+                    Command::PushTransform {
+                        matrix: [c, -s, 10., s, c, 10., 0., 0., 1.],
+                        layer: false,
+                    },
+                    command,
+                    Command::Pop,
+                ],
+            };
+            let out = draw(&frame, &FontRegistry::new()).unwrap();
+            // 分组中心（10, 10 CSS px → 15, 15 设备像素）是红色，远角仍是白底。
+            let center = out.pixel(15, 15).unwrap();
+            assert_eq!((center.red(), center.green(), center.blue()), (255, 0, 0));
+            assert_eq!(out.pixel(0, 0).unwrap().green(), 255);
+        }
+    }
+
+    /// Ahem 的 `X` 是整个 em 方块：字号决定设备里的字形边长。
+    fn ahem_frame(font_size: f64) -> (FontRegistry, Frame) {
+        let options = fl_engine::RenderOptions {
+            case_id: "probe.html".into(),
+            viewport_width: 160.,
+            viewport_height: 100.,
+            device_pixel_ratio: 2.,
+            font_size_px: 20.,
+            line_height: "normal".into(),
+            matrix_injection: fl_engine::style::MatrixInjection::Layer,
+            hyphen_data_dir: None,
+        };
+        let html = format!(
+            "<!doctype html><style>@font-face{{font-family:Probe;src:url(tests/corpus/assets/ahem.woff)}}\
+             body{{margin:0;font-family:Probe;font-size:{font_size}px;line-height:1}}</style>X"
+        );
+        let (_, fonts, frame) = fl_engine::pipeline::render_frame(
+            fl_engine::dom::DomTree::parse(&html),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            &options,
+            &fl_engine::pipeline::Axes::default(),
+        )
+        .unwrap();
+        (fonts, frame)
+    }
+
+    #[test]
+    fn oversized_outline_glyphs_leave_the_mask_pipeline_as_paths() {
+        // 字号 100px × DPR 2 = 200 设备像素仍画蒙版；150px × 2 = 300 超过 256，轮廓字形改画路径。
+        for (font_size, as_path) in [(100., false), (150., true)] {
+            let (fonts, frame) = ahem_frame(font_size);
+            let Some(Command::GlyphRun {
+                font,
+                font_size,
+                font_weight,
+                color,
+                glyphs,
+                linear,
+                ..
+            }) = frame
+                .commands
+                .iter()
+                .find(|c| matches!(c, Command::GlyphRun { .. }))
+            else {
+                panic!("没有字形命令");
+            };
+            let run = glyph_mask::Run {
+                font: fonts.get(&frame.fonts[*font].family).unwrap(),
+                font_index: *font,
+                font_weight: *font_weight,
+                font_size: *font_size,
+                dpr: frame.dpr,
+                linear: *linear,
+                glyphs,
+                color: *color,
+                opaque_target: true,
+            };
+            let mut cache = glyph_mask::Cache::new(glyph_mask::Platform::Linux);
+            let mut canvas = Pixmap::new(320, 200).unwrap();
+            let outcome = glyph_mask::draw(&mut canvas, &mut cache, &run).unwrap();
+            if as_path {
+                assert_eq!(outcome, glyph_mask::Outcome::Paths(glyphs.clone()));
+                // 蒙版管线没有画任何东西，整帧由轮廓路径画出完整的方块。
+                assert!(canvas.pixels().iter().all(|p| p.alpha() == 0));
+                let out = draw(&frame, &fonts).unwrap();
+                // 文字色 #111；方块占设备 x ∈ [0, 300)，纵向铺满 200 像素高的视口。
+                let ink = out.pixels().iter().filter(|p| p.red() == 17).count();
+                assert_eq!(ink, 300 * 200);
+            } else {
+                assert_eq!(outcome, glyph_mask::Outcome::Drawn);
+            }
+        }
+    }
+
+    #[test]
+    fn clip_layer_count_past_the_end_is_rejected_at_frame_entry() {
+        let border = rounded(Some([2.; 4]), [0, 0, 255, 128]);
+        for n in [2, usize::MAX] {
+            let mut bg = rounded(None, [255, 0, 0, 255]);
+            if let Command::Box { bleed, .. } = &mut bg {
+                *bleed = Some(BoxBleed::ClipLayer { commands: n });
+            }
+            let frame = Frame {
+                schema: SCHEMA.into(),
+                viewport: [12., 12.],
+                dpr: 1.5,
+                fonts: Vec::new(),
+                images: Vec::new(),
+                commands: vec![bg, border.clone()],
+            };
+            assert!(draw(&frame, &FontRegistry::new()).is_err());
+        }
     }
 
     #[test]
