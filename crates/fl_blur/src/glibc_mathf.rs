@@ -253,19 +253,16 @@ pub fn powf(x: f32, y: f32) -> f32 {
 
     // |y·log2(x)| >= 126。
     if ((ylogx.to_bits() >> 47) & 0xffff) >= (126.0f64.to_bits() >> 47) {
+        if ylogx > d(0x405fffffffd1d571) {
+            // |x^y| > 0x1.ffffffp127：__math_oflowf，0x1p97f * 0x1p97f 上溢为 ±∞。
+            return signed(sign_bias, f32::INFINITY);
+        }
+        // powf.c 接着的 `ylogx > 0x1.fffffffa3aae2p+6` 分支只在 WANT_ERRNO 时编译，且只在向外舍入的
+        // 模式下才报上溢；舍入到最近时这一窗口（|x^y| 在 0x1.fffffep127 与 0x1.ffffffp127 之间）
+        // 照常交给 exp2_inline，双精度结果转单精度时自己决定是 FLT_MAX 还是 ∞。
         if ylogx <= -150.0 {
             // __math_uflowf：0x1p-95f * 0x1p-95f 下溢为 ±0。
             return signed(sign_bias, 0.0);
-        }
-        if ylogx > d(0x405fffffffa3aae2) {
-            if ylogx > d(0x405fffffffd1d571) {
-                return signed(sign_bias, f32::INFINITY);
-            }
-            // 舍入到最近时 1 + 2^-25 == 1，不向外舍入。
-            if ylogx != d(0x405fffffffa3aae3) {
-                return signed(sign_bias, f32::INFINITY);
-            }
-            return signed(sign_bias, f32::MAX);
         }
     }
     exp2_inline(ylogx, sign_bias) as f32
@@ -541,6 +538,20 @@ mod tests {
         // 次正规数底数。
         assert_eq!(powf(f32::from_bits(1), 0.0), 1.0);
         assert!(powf(f32::from_bits(1 << 20), 0.5) > 0.0);
+    }
+
+    #[test]
+    fn powf_overflow_window_goes_through_exp2_inline() {
+        // ylogx 落在 (0x1.fffffffa3aae2p+6, 0x1.fffffffd1d571p+6]：glibc 2.43 经 exp2_inline 得 ±FLT_MAX
+        // （样本取自 tests/data/glibc_mathf/powf.txt）。
+        let x = f32::from_bits(0x4c38_7069);
+        let y = f32::from_bits(0x40a0_7522);
+        assert_eq!(powf(x, y).to_bits(), 0x7f7f_ffff);
+        let (x, y) = (f32::from_bits(0x0d8e_5968), f32::from_bits(0xbfa4_176f));
+        assert_eq!(powf(x, y).to_bits(), 0x7f7f_ffff);
+        // 越过窗口上界才直接上溢。
+        assert_eq!(powf(2.0, 128.0), f32::INFINITY);
+        assert_eq!(powf(-2.0, 129.0), f32::NEG_INFINITY);
     }
 
     #[test]
