@@ -212,3 +212,9 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 `new Audio(src)` 创建普通音频元素。音频与视频的 `play()` 返回 Promise。只在宿主点击期间，音频元素的 src 或直接 source 子元素提供了非空 sound:// 目标时，允许申请 `HostAction::PlaySound`。和 entry://、sound:// 链接共享单次点击额度、动作队列与长度限制。宿主仍须核验目标归属，不能把目标直接当作地址或路径。空来源、视频、外部地址和无激活的请求均拒绝并返回 NotAllowedError。页面加载、计时器与合成点击不能自行获得播放权限。
 
 Promise 成功只表示请求进入宿主队列。当前没有媒体解码、进度、暂停或结束事件反馈。媒体对象本身保持未加载状态。`ScriptReport.media_denied` 记录文档脚本执行阶段被拒绝的播放次数。本机工具的 mediaDenied 统计涉及的卡面或文档数，单列在脚本异常之外。拒绝仍使运行时复测返回 1。
+
+## 实时采样与对照终态
+
+独立文档设置 ScriptConfig.realtime 后，加载与交互不再自动进入 rest。调用 advance_frame 只执行截止该毫秒的到期任务。任务按到期时间、排队顺序运行，再按宿主时刻处理当前动画和结束通知，派发排队的 CSS 与播放事件。定时器与动态脚本的单帧上限沿用原有预算，积压超限会中止该会话，宿主保留此前发布的画面。跳过显示节拍时只取当前状态，跨越多轮迭代不会重放每一帧。
+
+默认会话继续结算至静止状态，实时入口仅对独立时钟安装。对照环境的内存与 GC 基准保持原值。运行 cargo test --locked -p fl_script -p fl_host --test realtime 检查定时、动画、版本和像素。

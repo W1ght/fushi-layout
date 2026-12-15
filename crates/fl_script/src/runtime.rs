@@ -78,6 +78,8 @@ const SHIM_FILENAME: &str = "<host-native>";
 /// Web Animations / CSS 动画与过渡垫片（见 `anim_shim.js` 与 [`crate::anim`]），在 DOM 垫片之后安装。
 const ANIM_SHIM_JS: &str = concat!("(", include_str!("anim_shim.js"), "\n)");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
+/// 保证时间原点加上帧时间仍能在 JavaScript 中精确表示。
+pub const MAX_FRAME_MS: u64 = MAX_SAFE_INTEGER as u64 - VIRTUAL_EPOCH_MS;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
 /// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`，内置补丁 P8 从上游的 1 万
 /// 降到 1000，必须与这两个 C 常量一致），执行步预算按此粒度扣减。内置补丁把 BigInt 运算等原生
@@ -259,6 +261,8 @@ pub struct ScriptConfig {
     /// 子框架加载完之后经 [`ScriptSession::fire_load`] 派发，定时器由 [`settle_frames`] 在共用时钟的
     /// 全部框架之间统一结算。
     pub host_driven: bool,
+    /// 独立文档由宿主按单调时钟推进，不自动结算到终态。
+    pub realtime: bool,
     /// 文档是否启用脚本（HTML「scripting flag」）。不带 `allow-scripts` 的沙箱子框架为假：文档照常
     /// 建 DOM 与垫片（同源的父框架仍可经 `contentDocument` 访问、在其上监听事件），但文档里的
     /// `<script>` 不执行、内联事件处理器不编译，`<noscript>` 的内容按标记解析。
@@ -313,6 +317,7 @@ impl Default for ScriptConfig {
             random_seed: 0x5eed_f1a5,
             clock: None,
             host_driven: false,
+            realtime: false,
             scripting: true,
             media_requests: false,
             card_commands: Default::default(),
@@ -756,6 +761,9 @@ impl ScriptSession {
     /// 名额已满返回 [`SessionError::Saturated`]（这里只是准入检查；名额在真正丢弃线程时原子预占，
     /// 见 [`Self::abandon`]，所以并发新建、并发超时都不会让计数越过上限）。
     pub fn try_new(html: &str, config: ScriptConfig) -> Result<Self, SessionError> {
+        if config.realtime && (config.host_driven || config.clock.is_some()) {
+            return Err(SessionError::Failed("实时会话需要独立时钟".into()));
+        }
         let abandoned = abandoned_worker_count();
         if abandoned >= MAX_ABANDONED_WORKERS {
             return Err(SessionError::Saturated { abandoned });
@@ -1016,6 +1024,14 @@ impl ScriptSession {
         }
     }
 
+    /// 推进到加载后的绝对毫秒数，返回下一次需唤醒的毫秒数。空闲返回 None。
+    pub fn advance_frame(&mut self, elapsed_ms: u64) -> Result<Option<u64>, String> {
+        match self.call(Request::AdvanceFrame(elapsed_ms))? {
+            Reply::NextFrame(result) => result,
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
     /// 导出脚本执行后的完整 HTML 文档字符串。
     pub fn serialize_html(&mut self) -> Result<String, String> {
         match self.call(Request::Serialize)? {
@@ -1164,6 +1180,7 @@ enum Request {
     Step(usize),
     StepCount,
     Settle,
+    AdvanceFrame(u64),
     FireLoad,
     Frames,
     DispatchLoad(u64),
@@ -1209,6 +1226,7 @@ enum Stall {
 }
 
 enum Reply {
+    NextFrame(Result<Option<u64>, String>),
     Text(Result<String, String>),
     Report(ScriptReport),
     Bool(Result<bool, String>),
@@ -1631,6 +1649,7 @@ struct HostEntry {
     animations_rest: Persistent<Function<'static>>,
     /// 静止阶段里排队的动画事件派发；返回出现过的动画数。
     animations_flush: Persistent<Function<'static>>,
+    animations_sample: Option<Persistent<Function<'static>>>,
     /// 快照用的动画导出（JSON，节点以句柄标识；没有动画时为空串）。
     export_animations: Persistent<Function<'static>>,
 }
@@ -2131,7 +2150,7 @@ impl Worker {
             Request::ScrollTo(offset) => {
                 let scroll = self.entry.scroll_to.clone();
                 self.call_entry(&scroll, &offset)?;
-                if !self.shared.state.borrow().config.host_driven {
+                if self.auto_settle() {
                     self.settle_timers()?;
                 }
                 Ok(Reply::Count(0))
@@ -2191,6 +2210,7 @@ impl Worker {
                 crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
             )),
             Request::Settle => self.settle_timers().map(Reply::Count),
+            Request::AdvanceFrame(ms) => self.advance_frame(ms).map(Reply::NextFrame),
             Request::Serialize => self.serialize_with_animations().map(Reply::Html),
             Request::Snapshot => Ok(Reply::Dom(Box::new(self.shared.state.borrow().dom.clone()))),
             Request::HostActions { take } => {
@@ -2421,7 +2441,9 @@ impl Worker {
         if !self.shared.state.borrow().config.host_driven {
             let load = self.entry.fire_load.clone();
             self.call_entry(&load, &[])?;
-            self.settle_timers()?;
+            if self.auto_settle() {
+                self.settle_timers()?;
+            }
         }
         let mut errors = {
             let inner = self.shared.state.borrow();
@@ -2542,7 +2564,7 @@ impl Worker {
         let outcome = self.call_entry_with_value(&func, &[handle as f64], value);
         self.shared.state.borrow_mut().activation = None;
         outcome?;
-        if !self.shared.state.borrow().config.host_driven {
+        if self.auto_settle() {
             self.settle_timers()?;
         }
         Ok(Ok(true))
@@ -2630,6 +2652,43 @@ impl Worker {
         self.run_source(source)?;
         let func = self.entry.dispatch_script_event.clone();
         self.call_entry(&func, &[handle as f64, if loaded { 1.0 } else { 0.0 }])
+    }
+
+    fn auto_settle(&self) -> bool {
+        let inner = self.shared.state.borrow();
+        !inner.config.host_driven && !inner.config.realtime
+    }
+
+    fn advance_frame(&mut self, elapsed: u64) -> Result<Result<Option<u64>, String>, String> {
+        let Some(sample) = self.entry.animations_sample.clone() else {
+            return Ok(Err("未启用实时模式".into()));
+        };
+        let (clock, limits) = {
+            let inner = self.shared.state.borrow();
+            (inner.clock.clone(), SettleLimits::of(&inner.config))
+        };
+        let deadline = VIRTUAL_EPOCH_MS.saturating_add(elapsed);
+        if deadline < clock.now_ms() || elapsed > MAX_FRAME_MS {
+            return Ok(Err("帧时间越界或回退".into()));
+        }
+        let mut counts = SettleCounts::default();
+        if fire_due_timers(self, deadline, limits, &mut counts)?
+            || self.earliest_timer(deadline).is_some()
+        {
+            return Err("单帧任务超过预算".into());
+        }
+        clock.advance_to(deadline);
+        let active = self.call_entry_text(&sample)? == "1";
+        let flush = self.entry.animations_flush.clone();
+        self.call_entry_text(&flush)?;
+        let pending = !self.shared.state.borrow().pending_external.is_empty();
+        let next = if active || pending {
+            Some(elapsed + 1)
+        } else {
+            self.earliest_timer(u64::MAX)
+                .map(|(at, _)| at.saturating_sub(VIRTUAL_EPOCH_MS).max(elapsed + 1))
+        };
+        Ok(Ok(next))
     }
 
     /// 一次结算（[`settle`]，与 [`settle_frames`] 同一套流程）：本 realm 是唯一的框架。
@@ -3340,7 +3399,16 @@ fn install_shim<'js>(
     )?;
     let entry: Object = init.call((ctx.globals(), bridge.clone(), options))?;
     let hooks: Object = entry.get("animationHooks")?;
-    let anim_init: Function = ctx.eval_with_options(ANIM_SHIM_JS, shim_eval_options())?;
+    let realtime = shared.state.borrow().config.realtime;
+    let animation_source = if realtime {
+        std::borrow::Cow::Owned(ANIM_SHIM_JS.replace(
+            "/* HOST_ANIMATION_FRAME */",
+            concat!("sample:", include_str!("frame_sample.js"), ","),
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(ANIM_SHIM_JS)
+    };
+    let anim_init: Function = ctx.eval_with_options(&*animation_source, shim_eval_options())?;
     let anim_entry: Object = anim_init.call((ctx.globals(), bridge, hooks))?;
     let get_anim_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = anim_entry.get(name)?;
@@ -3365,6 +3433,7 @@ fn install_shim<'js>(
         animations_sync: get_anim_fn("sync")?,
         animations_rest: get_anim_fn("rest")?,
         animations_flush: get_anim_fn("flush")?,
+        animations_sample: realtime.then(|| get_anim_fn("sample")).transpose()?,
         export_animations: get_anim_fn("exportJson")?,
     };
     let wrap_node = get_fn("wrapNode")?;

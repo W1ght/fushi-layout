@@ -9,10 +9,22 @@ use std::collections::BTreeMap;
 pub(super) enum Scripts {
     Disabled,
     Ready,
-    Running(Box<ScriptSession>),
+    Running(Box<ScriptSession>, Option<Timeline>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Timeline {
+    elapsed_ms: u64,
+    next_ms: Option<u64>,
 }
 
 impl Scripts {
+    pub(super) fn annotate(&self, reply: &mut Reply) {
+        if let Self::Running(_, Some(t)) = self {
+            reply.metadata["timeline"] = json!({"elapsed_ms":t.elapsed_ms,"next_ms":t.next_ms});
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         if !matches!(self, Self::Disabled) {
             *self = Self::Ready;
@@ -50,7 +62,12 @@ impl Endpoint {
         host
     }
 
-    pub(super) fn load_interactive(&mut self, html: &str, view: View) -> Result<Reply, Error> {
+    pub(super) fn load_interactive(
+        &mut self,
+        html: &str,
+        view: View,
+        realtime: bool,
+    ) -> Result<Reply, Error> {
         if self.session.closed {
             return Err(Error::Closed);
         }
@@ -92,6 +109,7 @@ impl Endpoint {
         }
         let config = ScriptConfig {
             script_sources: Some(sources),
+            realtime,
             media_requests: true,
             card_commands: self.card_commands.clone(),
             device_pixel_ratio: view.dpr,
@@ -104,12 +122,38 @@ impl Endpoint {
         if !report.errors.is_empty() {
             return Err(Error::Render("页面脚本加载失败".into()));
         }
+        let timeline = if realtime {
+            let next_ms = js.advance_frame(0).map_err(failed)?;
+            if !js.take_script_errors().map_err(failed)?.is_empty() {
+                return Err(Error::Render("首帧脚本失败".into()));
+            }
+            Some(Timeline {
+                elapsed_ms: 0,
+                next_ms,
+            })
+        } else {
+            None
+        };
         let parsed = DomTree::parse_document_scripting(&snapshot(&mut js)?, true);
         let reply = self
             .session
             .load_parsed(parsed, self.root.clone(), view, Self::frame)?;
-        self.scripts = Scripts::Running(Box::new(js));
+        self.scripts = Scripts::Running(Box::new(js), timeline);
         Ok(reply)
+    }
+
+    pub(super) fn tick(&mut self, version: Version, elapsed_ms: u64) -> Result<Reply, Error> {
+        let current = self.session.snapshot(version)?;
+        let Scripts::Running(_, Some(t)) = &self.scripts else {
+            return Err(Error::InvalidRequest);
+        };
+        if elapsed_ms < t.elapsed_ms || elapsed_ms > fl_script::runtime::MAX_FRAME_MS {
+            return Err(Error::InvalidRequest);
+        }
+        if elapsed_ms == t.elapsed_ms {
+            return Self::frame(current);
+        }
+        self.event(version, false, Some(elapsed_ms), |_| Ok(true))
     }
 
     pub(super) fn scroll_interactive(
@@ -128,7 +172,9 @@ impl Endpoint {
         if offset == g.viewport_scroll {
             return Self::frame(current);
         }
-        self.event(version, false, |js| js.scroll_to(offset).map(|_| true))
+        self.event(version, false, None, |js| {
+            js.scroll_to(offset).map(|_| true)
+        })
     }
 
     pub(super) fn interact(
@@ -146,7 +192,7 @@ impl Endpoint {
             .to_owned();
         // 只用宿主排版命中的元素下标。页面不能用 JSON 指定选择器或脚本。
         let selector = selector(&path)?;
-        let Scripts::Running(js) = &mut self.scripts else {
+        let Scripts::Running(js, _) = &mut self.scripts else {
             return Err(Error::InvalidRequest);
         };
         let doc = self.session.current(version)?;
@@ -180,7 +226,7 @@ impl Endpoint {
         if verified.as_deref() != Some(path.as_str()) {
             return Err(Error::InvalidPoint);
         }
-        self.event(version, value.is_none(), |js| match value {
+        self.event(version, value.is_none(), None, |js| match value {
             Some(value) => js.set_value(&selector, &value),
             None => js.click(&selector),
         })
@@ -190,12 +236,15 @@ impl Endpoint {
         &mut self,
         version: Version,
         activated: bool,
+        advance: Option<u64>,
         run: impl FnOnce(&mut ScriptSession) -> Result<bool, String>,
     ) -> Result<Reply, Error> {
         let current = self.session.snapshot(version)?;
         let g = &current.layout.script_geometry;
         // 脚本执行后若绘制失败，保留旧快照并停用已发生变更的脚本会话。
-        let Scripts::Running(mut js) = std::mem::replace(&mut self.scripts, Scripts::Ready) else {
+        let Scripts::Running(mut js, mut timeline) =
+            std::mem::replace(&mut self.scripts, Scripts::Ready)
+        else {
             unreachable!()
         };
         js.sync_viewport(
@@ -204,7 +253,14 @@ impl Endpoint {
             g.viewport_scroll,
         )
         .map_err(failed)?;
-        if !run(&mut js).map_err(failed)? || !js.take_script_errors().map_err(failed)?.is_empty() {
+        if !run(&mut js).map_err(failed)? {
+            return Err(Error::InvalidRequest);
+        }
+        if let Some(t) = &mut timeline {
+            t.elapsed_ms = advance.unwrap_or(t.elapsed_ms);
+            t.next_ms = js.advance_frame(t.elapsed_ms).map_err(failed)?;
+        }
+        if !js.take_script_errors().map_err(failed)?.is_empty() {
             return Err(Error::Render("脚本事件未完成".into()));
         }
         let actions = js.take_host_actions().map_err(failed)?;
@@ -219,7 +275,7 @@ impl Endpoint {
                 HostAction::CardCommand(key) => json!({"kind":"pycmd","target":key}),
             };
         }
-        self.scripts = Scripts::Running(js);
+        self.scripts = Scripts::Running(js, timeline);
         Ok(reply)
     }
 }

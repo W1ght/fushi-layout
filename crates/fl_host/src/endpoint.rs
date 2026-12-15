@@ -68,6 +68,14 @@ enum Request {
         html: String,
         view: Settings,
     },
+    LoadRealtime {
+        html: String,
+        view: Settings,
+    },
+    Tick {
+        version: Version,
+        elapsed_ms: u64,
+    },
     Activate {
         version: Version,
         x: f64,
@@ -186,7 +194,7 @@ impl Endpoint {
             return Err(Error::InvalidRequest);
         }
         let cmd = serde_json::from_slice(request).map_err(|_| Error::InvalidRequest)?;
-        match cmd {
+        let mut reply = match cmd {
             Request::Load { html, view } => {
                 let reply =
                     self.session
@@ -195,8 +203,15 @@ impl Endpoint {
                 Ok(reply)
             }
             Request::LoadInteractive { html, view } => {
-                self.load_interactive(&html, view.checked()?)
+                self.load_interactive(&html, view.checked()?, false)
             }
+            Request::LoadRealtime { html, view } => {
+                self.load_interactive(&html, view.checked()?, true)
+            }
+            Request::Tick {
+                version,
+                elapsed_ms,
+            } => self.tick(version, elapsed_ms),
             Request::Activate { version, x, y } => self.interact(version, x, y, None),
             Request::SetValue {
                 version,
@@ -214,7 +229,7 @@ impl Endpoint {
                 y,
                 retained,
             } => {
-                if matches!(self.scripts, Scripts::Running(_)) {
+                if matches!(self.scripts, Scripts::Running(..)) {
                     self.scroll_interactive(version, [x, y])
                 } else {
                     self.session.scroll_with(version, [x, y], |snapshot| {
@@ -248,7 +263,7 @@ impl Endpoint {
                 )?;
                 if let Some(h) = hit {
                     result.metadata["path"] = json!(h.path);
-                    if matches!(self.scripts, Scripts::Running(_)) {
+                    if matches!(self.scripts, Scripts::Running(..)) {
                         let doc = self.session.current(version)?;
                         if let Some(kind) = s
                             .layout
@@ -289,7 +304,11 @@ impl Endpoint {
                     png: vec![],
                 })
             }
+        }?;
+        if !reply.png.is_empty() {
+            self.scripts.annotate(&mut reply);
         }
+        Ok(reply)
     }
 
     fn scrolled(s: &Snapshot, retained: Option<&Retained>) -> Result<Reply, Error> {
