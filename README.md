@@ -4,6 +4,57 @@
 
 It takes HTML and CSS and lays them out: line breaking, shaping, bidi, vertical writing, ruby. Hosts can draw the positioned glyphs and rectangles in the display list with their own renderer. The command-line tool also includes CPU renderers for pixel comparisons.
 
+## 项目进度 Progress
+
+**总体交付进度　0/4 类内容通过切换验收**　·　2026-12-15 快照
+
+首个目标是查词弹窗，接下来是歌词、Anki 模板和阅读器。按[切换门槛](GOVERNANCE.md#切换门槛)，每类内容须在全矩阵、全部 T0 格子上通过 L1、L2、L3。T0 三层验收清单已勾选 **0/83** 格。下面分别列出已完成的工程检查和待验证项。
+
+| 验证层级 | 主线 [`abb9f71`](https://github.com/hajisensai/fushi-layout/tree/abb9f71815f6d3f20e5aa44eb95b16fc7d4a097f) · 核心 3 组 | Windows Skia · 30 组 | tiny-skia · 30 组 |
+|---|---|---:|---:|
+| L1 · 布局几何 | 1619/1713（94.5%） | 3000/3000（100%） | 3000/3000（100%） |
+| L2 · 整帧像素 | 749/1713（43.7%），Flutter 最终画面待验收 | 3000/3000（100%） | 41/3000（1.4%） |
+| L3 · 原始 WPT | 92/99（92.9%） | 958/990（96.8%） | 958/990（96.8%） |
+| **三层检查合计** | **2460/3525（69.8%）** | **6958/6990（99.5%）** | **3999/6990（57.2%）** |
+
+主线列取自 [`c83a6c9`](https://github.com/hajisensai/fushi-layout/commit/c83a6c9688f6eab07db4c834cff7c7738f32ed41) 提交说明中的全量对照：Chrome for Testing 158、Linux、tiny-skia、核心矩阵 3 组，与 CI 必需检查同口径。右两列是 [#85](https://github.com/hajisensai/fushi-layout/pull/85) 在 Windows 上跑的 [30 组矩阵](https://github.com/hajisensai/fushi-layout/blob/abb9f71815f6d3f20e5aa44eb95b16fc7d4a097f/crates/fl_engine/README.md)（2026-12-12），已随 [#130](https://github.com/hajisensai/fushi-layout/pull/130) 合入主线，合入后未重跑。合计按检查次数计算，L2 用 CPU 绘制，不能代替 Flutter 验收。主线核心矩阵 L1 还差 **94 次**，L2 还差 **964 帧**，L3 还差 **7 项**。30 组矩阵两个绘制端的 L3 都还差 **32 项**，其中可用尺寸 14 项、字体分段 14 项、着重号 4 项。tiny-skia 另有 **2959 帧** L2 未通过。
+
+### 认领与主线目标
+
+**23 个格子有认领记录，均已有相关 PR 合入**。[参与认领 →](CONTRIBUTING.md)
+
+全仓 issue　[10 个已完成](https://github.com/hajisensai/fushi-layout/issues?q=is%3Aissue+is%3Aclosed+reason%3Acompleted) · [25 个仍开放](https://github.com/hajisensai/fushi-layout/issues?q=is%3Aissue+is%3Aopen) · [1 个不再计划处理](https://github.com/hajisensai/fushi-layout/issues/63)
+
+| 主线目标 | L1 全过格子 | 进度 | 距目标还差 |
+|---|---:|---|---|
+| [T0 · 8 种界面文字](docs/scripts.md) | 62/83 | `███████░░░` 74.7% | 21 格，70 项检查 |
+| ↳ 其中东亚排版（日、中、韩） | 33/49 | `███████░░░` 67.3% | 16 格，43 项检查 |
+| [T1 · 18 种扩展文字](https://github.com/hajisensai/fushi-layout/issues/99) | 31/40 | `████████░░` 77.5% | 9 格，39 项检查 |
+| [词典 · 4 种格式](docs/dictionaries.md) | 46/47 | `██████████` 97.9% | 1 格，9 项检查 |
+| **合计** | **139/170** | `████████░░` **81.8%** | **31 格未全过，118 项检查** |
+
+[主线基线 `abb9f71`](https://github.com/hajisensai/fushi-layout/blob/abb9f71815f6d3f20e5aa44eb95b16fc7d4a097f/conformance/ratchet.json) 中有 **1286/1404** 项 L1 检查通过。每格代表一项文字特性或词典能力，至少有一项检查且全部通过才算全过。`0/0` 记为待测。[Linux 和 Windows 的差异](https://github.com/hajisensai/fushi-layout/issues/111)仍需复核。
+
+<details>
+<summary>展开查看认领人、已合并的工作和剩余格子</summary>
+
+按下列 issue 中明确认领的格子去重，同一格的多次修复只计一次。认领记录包含已交付的子任务，接手前请查看对应讨论。
+
+| 讨论 | 认领人及相关工作（链接指向已合并 PR） | L1 全过 | 仍有差异的特性 |
+|---|---|---:|---|
+| [拉丁 #9](https://github.com/hajisensai/fushi-layout/issues/9) | Hanwill-3139 [大小写](https://github.com/hajisensai/fushi-layout/pull/73)<br>jiongzzzz214-spec [文本装饰](https://github.com/hajisensai/fushi-layout/pull/83)、[断行](https://github.com/hajisensai/fushi-layout/pull/88) | 16/20 | `line-break`、`hyphens`、`text-wrap-balance`、`font-matching` |
+| [西里尔 #10](https://github.com/hajisensai/fushi-layout/issues/10) | Hanwill-3139 [组合符](https://github.com/hajisensai/fushi-layout/pull/77)<br>jiongzzzz214-spec [文本装饰](https://github.com/hajisensai/fushi-layout/pull/82) | 3/4 | `hyphens` |
+| [阿拉伯 #11](https://github.com/hajisensai/fushi-layout/issues/11) | Hanwill-3139 [附标](https://github.com/hajisensai/fushi-layout/pull/93)、[双向排版](https://github.com/hajisensai/fushi-layout/pull/95)<br>jiongzzzz214-spec [两端对齐](https://github.com/hajisensai/fushi-layout/pull/90) | 7/7 | — |
+| [泰文 #12](https://github.com/hajisensai/fushi-layout/issues/12) | Hanwill-3139 [词典断行](https://github.com/hajisensai/fushi-layout/pull/86) | 3/3 | — |
+| [日文 #13](https://github.com/hajisensai/fushi-layout/issues/13) | Hanwill-3139 [横排](https://github.com/hajisensai/fushi-layout/pull/68)、[纵中横](https://github.com/hajisensai/fushi-layout/pull/74)、[注音](https://github.com/hajisensai/fushi-layout/pull/72)<br>jiongzzzz214-spec [着重号](https://github.com/hajisensai/fushi-layout/pull/89)、[竖排注音](https://github.com/hajisensai/fushi-layout/pull/92)、[标点挤压](https://github.com/hajisensai/fushi-layout/pull/98) | 13/23 | `horizontal`、`vertical`、`vertical-ruby`、`punctuation-trim`、`text-wrap-balance`、`orthogonal-max-inline-size`、`line-edge-trim`、`text-autospace`、`text-align-justify`、`opentype-features` |
+| [简中 #14](https://github.com/hajisensai/fushi-layout/issues/14) | zitons [禁则](https://github.com/hajisensai/fushi-layout/pull/40)<br>Hanwill-3139 [字体回退](https://github.com/hajisensai/fushi-layout/pull/75)<br>jiongzzzz214-spec [竖排](https://github.com/hajisensai/fushi-layout/pull/84)、[注音](https://github.com/hajisensai/fushi-layout/pull/94) | 7/10 | `line-edge-trim`、`text-autospace`、`text-align-justify` |
+| [繁中 #15](https://github.com/hajisensai/fushi-layout/issues/15) | jiongzzzz214-spec [注音](https://github.com/hajisensai/fushi-layout/pull/97) | 7/10 | `line-edge-trim`、`text-autospace`、`text-align-justify` |
+| [韩文 #16](https://github.com/hajisensai/fushi-layout/issues/16) | Hanwill-3139 [字体回退](https://github.com/hajisensai/fushi-layout/pull/76) | 6/6 | — |
+| [T1 #99](https://github.com/hajisensai/fushi-layout/issues/99) | samutw [希腊文大小写](https://github.com/hajisensai/fushi-layout/pull/102) | 31/40 | 高棉文、老挝文、缅文、藏文各 1 格，蒙古文 2 格，Emoji 3 格 |
+| [词典 #6](https://github.com/hajisensai/fushi-layout/issues/6) | jiongzzzz214-spec [MDX 网页字体语料](https://github.com/hajisensai/fushi-layout/pull/80) | 46/47 | MDX `dom-api` |
+
+</details>
+
 ## Why
 
 A WebView is a whole browser. Using one just to show your own HTML costs a lot:
@@ -35,7 +86,7 @@ Fonts are pinned and hash-checked. A test that falls back to a system font fails
 
 ## Status
 
-HTML parsing, style, shaping, layout and CPU painting run end to end. The [versioned display frame](docs/display.md) and the `fl-tree/2` conformance export share a layout pass. The offline dictionary harness can run scripts in [fl_script](crates/fl_script/README.md). See [engine verification](crates/fl_engine/README.md) for the full matrix, optional Windows renderer and remaining limitations. [WPT diagnostic runs](conformance/corpus/wpt/isolate_reftests.md) are reported separately.
+HTML parsing, style, shaping, layout and CPU painting run end to end. The [versioned display frame](docs/display.md) and the `fl-tree/2` conformance export share a layout pass. The offline dictionary harness can run scripts in [fl_script](crates/fl_script/README.md). See [engine verification](crates/fl_engine/README.md) for the full matrix, optional Windows renderer and remaining limitations. [WPT diagnostic runs](conformance/corpus/wpt/isolate_reftests.md) are reported separately. See [project progress](#项目进度-progress) for the current L1 baseline and separate L2 and L3 results.
 
 ## Quick start
 
@@ -78,7 +129,7 @@ Third-party code and data keep their original licenses:
 
 ## 中文简介
 
-用 Rust 写的原生 HTML/CSS 排版引擎，目标是覆盖所有主要文字，包括竖排、注音和词典条目，并且全自动地与真实浏览器对照验证。引擎已接入七维布局、绘制和 WPT 对照，宿主切换仍需通过所有验收项。欢迎认领文字或特性，中英文 issue / PR 都可以。本项目代码以 MPL-2.0 发布；`third_party/*` 下内置的 crate（含 QuickJS-ng 及移植自 V8 / fdlibm 的数学代码）、`crates/fl_blur` / `crates/fl_aaa` / `crates/fl_engine` 里移植自 Skia、Chromium / Blink 与 Arm optimized-routines 的代码，以及 `crates/fl_engine/data/*` 下的词典数据各自保留原许可（默认编入的断字词典为 MIT / Unicode-DFS-2015 / FSFAP / BSD-3-Clause 等，LGPL-2.1 的俄语断字词典只在开启 `hyphenation-lgpl` feature 时编入），汇总见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
+用 Rust 写的原生 HTML/CSS 排版引擎，目标是覆盖所有主要文字，包括竖排、注音和词典条目，并且全自动地与真实浏览器对照验证。引擎已接入七维布局、绘制和 WPT 对照，宿主切换仍需通过所有验收项，三层对照和切换门槛见[项目进度](#项目进度-progress)。欢迎认领文字或特性，中英文 issue / PR 都可以。本项目代码以 MPL-2.0 发布；`third_party/*` 下内置的 crate（含 QuickJS-ng 及移植自 V8 / fdlibm 的数学代码）、`crates/fl_blur` / `crates/fl_aaa` / `crates/fl_engine` 里移植自 Skia、Chromium / Blink 与 Arm optimized-routines 的代码，以及 `crates/fl_engine/data/*` 下的词典数据各自保留原许可（默认编入的断字词典为 MIT / Unicode-DFS-2015 / FSFAP / BSD-3-Clause 等，LGPL-2.1 的俄语断字词典只在开启 `hyphenation-lgpl` feature 时编入），汇总见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
 
 ---
 
