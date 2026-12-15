@@ -146,42 +146,14 @@ pub fn lang_of<T: Tree>(t: &T, id: T::Id) -> Option<String> {
     None
 }
 
-/// Selectors 4 §7.2 / RFC 4647 §3.3.2 扩展过滤：语言标签 `tag` 是否匹配范围 `range`（均已小写）。
+/// `:lang()` 的匹配（Blink `SelectorChecker` kPseudoLang，Chrome 158）：元素语言 `tag` 以
+/// 参数 `range` 开头（ASCII 不区分大小写，两者均已小写），且恰好相等或后面紧跟 `-`。
+/// 不做 Selectors 4 / RFC 4647 的扩展过滤：`:lang(de-CH)` 不匹配 `de-Latn-CH`。
 pub fn lang_matches(tag: &str, range: &str) -> bool {
-    if range.is_empty() {
-        // `:lang("")` 匹配语言显式为空的元素。
-        return tag.is_empty();
-    }
-    if tag.is_empty() {
+    if tag.is_empty() || !tag.starts_with(range) {
         return false;
     }
-    let mut r = range.split('-');
-    let mut g = tag.split('-');
-    let (Some(r0), Some(g0)) = (r.next(), g.next()) else {
-        return false;
-    };
-    if r0 != "*" && r0 != g0 {
-        return false;
-    }
-    let mut cur_g = g.next();
-    for sub in r {
-        if sub == "*" {
-            continue;
-        }
-        loop {
-            match cur_g {
-                None => return false,
-                Some(x) if x == sub => {
-                    cur_g = g.next();
-                    break;
-                }
-                // 单字符子标签（扩展 / 私用）之后不再跳过。
-                Some(x) if x.len() == 1 => return false,
-                Some(_) => cur_g = g.next(),
-            }
-        }
-    }
-    true
+    tag.len() == range.len() || tag.as_bytes()[range.len()] == b'-'
 }
 
 // ---------------------------------------------------------------- 方向性
@@ -916,13 +888,12 @@ mod tests {
     use super::lang_matches;
 
     #[test]
-    fn extended_language_filtering() {
+    fn blink_prefix_language_matching() {
         assert!(lang_matches("de-ch", "de"));
-        assert!(lang_matches("de-latn-ch", "de-ch"));
-        assert!(lang_matches("de-ch-1996", "*-ch"));
+        assert!(lang_matches("de-ch", "de-ch"));
+        assert!(!lang_matches("de-latn-ch", "de-ch"));
         assert!(!lang_matches("de", "de-ch"));
-        assert!(!lang_matches("de-x-ch", "de-ch"));
-        assert!(lang_matches("en", "*"));
+        assert!(!lang_matches("deu", "de"));
         assert!(!lang_matches("", "en"));
     }
 }

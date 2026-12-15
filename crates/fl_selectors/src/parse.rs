@@ -570,31 +570,18 @@ impl Parser<'_> {
                 P::Nth { kind, nth, of }
             }
             "lang" => {
-                let mut ranges = Vec::new();
-                for item in split_top_level_commas(arg) {
-                    let mut c = Cursor::new(item);
-                    c.skip_ws();
-                    let v = match c.peek() {
-                        Some('"') | Some('\'') => c.consume_string(),
-                        _ => c.try_ident().or_else(|| {
-                            // `*-CH` 这类以通配开头的范围。
-                            let start = c.pos;
-                            while c.peek().is_some_and(|ch| !is_ws(ch)) {
-                                c.bump();
-                            }
-                            (c.pos > start).then(|| c.slice(start, c.pos))
-                        }),
-                    };
-                    c.skip_ws();
-                    match v {
-                        Some(v) if c.at_end() => ranges.push(v.to_ascii_lowercase()),
-                        _ => return err(format!("无效 :lang() 参数：{arg}")),
-                    }
+                // Blink（Chrome 158）`CSSSelectorParser::ConsumePseudo` 的 kPseudoLang：参数只能是
+                // 单个标识符；逗号列表、字符串与 `*-CH` 这类通配范围都使整个选择器无效。
+                let mut c = Cursor::new(arg);
+                c.skip_ws();
+                let Some(v) = c.try_ident() else {
+                    return err(format!("无效 :lang() 参数：{arg}"));
+                };
+                c.skip_ws();
+                if !c.at_end() {
+                    return err(format!("无效 :lang() 参数：{arg}"));
                 }
-                if ranges.is_empty() {
-                    return err(":lang() 缺少参数");
-                }
-                P::Lang(ranges)
+                P::Lang(vec![v.to_ascii_lowercase()])
             }
             "dir" => {
                 let mut c = Cursor::new(arg);
@@ -821,7 +808,9 @@ mod tests {
         assert!(css("ns|p").is_err());
         assert!(css("*|p").is_ok());
         assert!(css("p,").is_err());
-        assert!(css(":lang(de, \"*-CH\")").is_ok());
+        assert!(css(":lang(de-CH)").is_ok());
+        assert!(css(":lang(de, fr)").is_err());
+        assert!(css(":lang(\"*-CH\")").is_err());
         assert!(css(":dir(ltr)").is_ok());
     }
 
