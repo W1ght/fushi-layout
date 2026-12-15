@@ -21,8 +21,6 @@ use crate::style::{FloatSide, WritingMode};
 const EPS: f64 = 1e-9;
 /// 断列与逐列区间互相依赖，迭代到不动点的最大轮数（同横排）。
 const MAX_COLUMN_ROUNDS: usize = 6;
-/// 外推逐列区间时最多预备的列数。
-const MAX_EXTRAPOLATED_COLUMNS: usize = 4096;
 
 /// 进入竖排块容器前保存的外层排除区与块向基准。
 pub(super) struct SavedVerticalSpace(Option<(ExclusionSpace, f64)>);
@@ -171,7 +169,18 @@ impl LayoutContext<'_> {
         for &(f, _) in &anchors[..leading] {
             place(self, f, base, &mut placed);
         }
-        let mut slots = self.extrapolate_columns(Vec::new(), base, default_width, max_height);
+        // 外推的假设列宽（与横排的支柱行高同理），至少一个 LayoutUnit 以保证前进。
+        let column = default_width.max(1. / 64.);
+        let floats_end = |this: &Self, b: f64| this.vertical_exclusions.max_bottom().unwrap_or(b);
+        let end = floats_end(self, base);
+        let mut slots = self.vertical_exclusions.extrapolate_slots(
+            Vec::new(),
+            base,
+            column,
+            0.,
+            max_height,
+            end,
+        );
         let mut result = Vec::new();
         for round in 0..MAX_COLUMN_ROUNDS {
             self.line_slots = Some(slots.clone());
@@ -243,7 +252,10 @@ impl LayoutContext<'_> {
             for &(f, _) in &anchors[a.min(anchors.len())..] {
                 place(self, f, b, &mut placed);
             }
-            let next = self.extrapolate_columns(next, b, default_width, max_height);
+            let end = floats_end(self, b);
+            let next = self
+                .vertical_exclusions
+                .extrapolate_slots(next, b, column, 0., max_height, end);
             let converged = next == slots;
             result = lines;
             if converged || round + 1 == MAX_COLUMN_ROUNDS {
@@ -263,26 +275,6 @@ impl LayoutContext<'_> {
         let merged = rejoin_cluster_fragments(&items[start..trim_end]);
         let para = super::ParagraphContext::around(items, start, trim_end);
         self.measure_line_inline_size(merged.as_ref(), true, para)
-    }
-
-    /// 在已有逐列区间后补上假设列宽的列，直到越过所有浮动。
-    fn extrapolate_columns(
-        &self,
-        mut slots: Vec<LineSlot>,
-        mut b: f64,
-        width: f64,
-        max_height: f64,
-    ) -> Vec<LineSlot> {
-        let end = self.vertical_exclusions.max_bottom().unwrap_or(b);
-        let width = width.max(1. / 64.);
-        while b < end && slots.len() < MAX_EXTRAPOLATED_COLUMNS {
-            let slot = self
-                .vertical_exclusions
-                .line_slot(b, width, 0., max_height, None);
-            b += slot.skip + width;
-            slots.push(slot);
-        }
-        slots
     }
 
     /// 各列的块向尺寸：支柱列宽与列内原子盒外边距盒宽度取大（与 `layout_inline_vertical`

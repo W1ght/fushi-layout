@@ -30,7 +30,7 @@ use std::collections::HashMap;
 const EPS: f64 = 1e-9;
 /// 断行与逐行区间互相依赖（行高决定下一行的位置），迭代到不动点的最大轮数。
 const MAX_LINE_ROUNDS: usize = 6;
-/// 外推逐行区间时最多预备的行数（远超任何浮动高度内的行数）。
+/// 外推逐行（竖排为逐列）区间时最多预备的行数（远超任何浮动高度内的行数）。
 const MAX_EXTRAPOLATED_LINES: usize = 4096;
 
 /// 一个浮动的排除区：外边距盒，加可选的 shape-outside 几何。
@@ -312,6 +312,26 @@ impl ExclusionSpace {
             .map(|a| a.bottom)
             .filter(|&b| b > top + EPS)
             .reduce(f64::min)
+    }
+
+    /// 在已有逐行区间 `slots` 后，从块向位置 `from` 起按假设的块向尺寸 `size` 补上行，直到越过
+    /// `until`（其后各行不受浮动影响，取整个 [`start`, `end`) 区间）。坐标是排除区自己的逻辑
+    /// 坐标，横排的行与竖排的列共用（`vertical_floats` 的排除区块向沿 x 轴）。
+    pub(super) fn extrapolate_slots(
+        &self,
+        mut slots: Vec<LineSlot>,
+        mut from: f64,
+        size: f64,
+        start: f64,
+        end: f64,
+        until: f64,
+    ) -> Vec<LineSlot> {
+        while from < until && slots.len() < MAX_EXTRAPOLATED_LINES {
+            let slot = self.line_slot(from, size, start, end, None);
+            from += slot.skip + size;
+            slots.push(slot);
+        }
+        slots
     }
 
     /// Blink `NGInlineLayoutAlgorithm`：在 [top, top + height) 求行盒的可用区间；`used` 是
@@ -631,8 +651,14 @@ impl LayoutContext<'_> {
         let floats_end = |this: &Self| this.exclusions.max_bottom().unwrap_or(origin_y);
         // 初始假设：每行都是支柱行高，从 origin_y 依次排下。
         let end = floats_end(self);
-        let mut slots =
-            self.extrapolate_slots(Vec::new(), origin_y, default_height, end, left, right);
+        let mut slots = self.exclusions.extrapolate_slots(
+            Vec::new(),
+            origin_y,
+            default_height,
+            left,
+            right,
+            end,
+        );
         let mut result = Vec::new();
         for round in 0..MAX_LINE_ROUNDS {
             if round > 0 {
@@ -737,7 +763,9 @@ impl LayoutContext<'_> {
                 self.place_float(f, left, max_width, tail_y);
             }
             let end = floats_end(self);
-            let next = self.extrapolate_slots(next, tail_y, default_height, end, left, right);
+            let next =
+                self.exclusions
+                    .extrapolate_slots(next, tail_y, default_height, left, right, end);
             let converged = next == slots;
             result = lines;
             if converged {
@@ -782,24 +810,6 @@ impl LayoutContext<'_> {
         let merged = rejoin_cluster_fragments(&items[start..trim_end]);
         let para = super::ParagraphContext::around(items, start, trim_end);
         self.measure_line_inline_size(merged.as_ref(), false, para)
-    }
-
-    /// 在已有逐行区间后补上假设行高的行，直到越过所有浮动（其后各行不受影响，取整宽）。
-    fn extrapolate_slots(
-        &self,
-        mut slots: Vec<LineSlot>,
-        mut y: f64,
-        height: f64,
-        floats_end: f64,
-        left: f64,
-        right: f64,
-    ) -> Vec<LineSlot> {
-        while y < floats_end && slots.len() < MAX_EXTRAPOLATED_LINES {
-            let slot = self.exclusions.line_slot(y, height, left, right, None);
-            y += slot.skip + height;
-            slots.push(slot);
-        }
-        slots
     }
 }
 
