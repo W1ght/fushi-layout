@@ -21,6 +21,7 @@ use fl_tree::BoxNode;
 
 use crate::dom::{DomTree, NodeId, NodeKind};
 use crate::export::ScriptGeometry;
+use crate::fragments::Rect;
 use crate::glyph_metrics::{self, GlyphMetricsBackend};
 use crate::pipeline::{layout_for_script, Axes};
 use crate::style::{
@@ -92,7 +93,7 @@ impl EngineLayout {
                 dom: &styled_dom,
                 geometry: &output.script_geometry,
             },
-            true,
+            (true, false),
             &mut elements,
         );
         Ok(LayoutSnapshot {
@@ -119,6 +120,13 @@ impl LayoutProvider for EngineLayout {
             memo.push((html.to_owned(), snapshot.clone()));
         }
         Ok(snapshot)
+    }
+
+    /// `matchMedia`：与样式级联同一份媒体查询实现（`style::media`）与同一个环境
+    /// （[`crate::pipeline::script_media_env`]）。
+    fn match_media(&self, query: &str) -> bool {
+        crate::style::media::MediaQueryList::parse(query)
+            .matches(&crate::pipeline::script_media_env(&self.opts))
     }
 }
 
@@ -148,6 +156,20 @@ fn element_paths(dom: &DomTree) -> HashMap<String, NodeId> {
         out.insert(path, id);
     }
     out
+}
+
+/// `getBoundingClientRect` / `getClientRects` 的取值精度：Blink 由 `AbsoluteQuads` 的 `gfx::QuadF`
+/// 求包围盒（`QuadF::BoundingBox`，四边与宽高都是 `float`），再由 `DOMRect::FromRectF` 转成 double。
+/// 布局单位（1/64 px）的坐标在 `f32` 里精确，只有旋转、斜切等一般变换映射出的边会被舍入。
+fn client_rect_f32(r: &LayoutRect) -> LayoutRect {
+    let (left, top) = (r.x as f32, r.y as f32);
+    let (right, bottom) = ((r.x + r.width) as f32, (r.y + r.height) as f32);
+    LayoutRect {
+        x: f64::from(left),
+        y: f64::from(top),
+        width: f64::from(right - left),
+        height: f64::from(bottom - top),
+    }
 }
 
 fn rect(r: &fl_tree::Rect) -> LayoutRect {
@@ -216,10 +238,18 @@ struct Inputs<'a> {
     geometry: &'a ScriptGeometry,
 }
 
+/// 元素自身带视觉变换（`transform` 列表、独立变换属性或旋转表面）。
+fn has_visual_transform(s: &ComputedStyle) -> bool {
+    !s.transforms.is_empty()
+        || s.rotated_surface.is_some()
+        || s.transform3d().is_some_and(|t| t.has_transform())
+}
+
+/// `(ancestors_rendered, in_transform)`：祖先都生成盒子；祖先（含自身之上）有视觉变换。
 fn collect(
     node: &BoxNode,
     inp: &Inputs<'_>,
-    ancestors_rendered: bool,
+    (ancestors_rendered, ancestors_transformed): (bool, bool),
     out: &mut HashMap<String, ElementLayout>,
 ) {
     let id = inp.paths.get(&node.path).copied();
@@ -227,12 +257,25 @@ fn collect(
     let rendered = ancestors_rendered && style.is_some_and(|s| s.display != Display::None);
     let has_box = rendered && style.is_some_and(|s| s.display != Display::Contents);
     let border = style.map_or([0.0; 4], |s| s.border_width);
-    let border_box = rect(&node.rect);
+    let client_box = rect(&node.rect);
+    // 变换子树里的元素：offset* / client* / 已解析的 width、height 取变换前的布局盒
+    // （ScriptGeometry::layout_rects）；getBoundingClientRect 仍取转储里变换后的包围盒。
+    let transformed = ancestors_transformed || style.is_some_and(has_visual_transform);
+    let layout_box = id
+        .filter(|_| transformed && has_box)
+        .and_then(|id| inp.geometry.layout_rects.get(&id))
+        .map(|r| LayoutRect {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        });
+    let border_box = layout_box.unwrap_or(client_box);
     let padding_w = (border_box.width - border[1] - border[3]).max(0.0);
     let padding_h = (border_box.height - border[0] - border[2]).max(0.0);
     let (cr, cb) = content_extent(node, inp.paths, inp.styles);
-    let origin_x = border_box.x + border[3];
-    let origin_y = border_box.y + border[0];
+    let origin_x = client_box.x + border[3];
+    let origin_y = client_box.y + border[0];
     // 引擎已把被滚动的后代平移 (−x, −y)：可滚动溢出按未滚动的位置算，要把偏移加回来。
     let scroll_offset = id
         .and_then(|id| inp.geometry.scroll_offsets.get(&id))
@@ -255,11 +298,13 @@ fn collect(
     let fragments = match id.and_then(|id| inp.geometry.fragments.get(&id)) {
         Some(parts) if has_box && parts.len() > 1 => parts
             .iter()
-            .map(|r| LayoutRect {
-                x: r.x,
-                y: r.y,
-                width: r.width,
-                height: r.height,
+            .map(|r| {
+                client_rect_f32(&LayoutRect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                })
             })
             .collect(),
         _ => Vec::new(),
@@ -273,10 +318,11 @@ fn collect(
         ElementLayout {
             has_box,
             border_box: if has_box {
-                border_box
+                client_rect_f32(&client_box)
             } else {
                 LayoutRect::default()
             },
+            layout_box,
             fragments,
             border,
             scroll_size,
@@ -291,7 +337,7 @@ fn collect(
         },
     );
     for child in &node.children {
-        collect(child, inp, rendered, out);
+        collect(child, inp, (rendered, transformed), out);
     }
 }
 
@@ -464,6 +510,43 @@ fn max_size(v: MaxSize) -> String {
     }
 }
 
+/// `transform` 的已解析值（Blink `ComputedStyleUtils::ResolvedTransform`）：没有盒子或没有变换函数时为
+/// `none`；否则以参照盒（`transform-box`）解析百分比，只取 `transform` 列表本身（不含 `transform-origin`
+/// 与独立的 `translate` / `rotate` / `scale`），二维矩阵写成 `matrix()`，否则 `matrix3d()`
+/// （`ComputedStyleUtils::ValueForTransform`）。动画中的值来自级联里插回的动画声明。
+fn resolved_transform(s: &ComputedStyle, border_box: Option<&LayoutRect>) -> String {
+    let Some(t) = s.transform3d().filter(|t| !t.functions.is_empty()) else {
+        return "none".to_owned();
+    };
+    let Some(b) = border_box else {
+        return "none".to_owned();
+    };
+    let border = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: b.width,
+        height: b.height,
+    };
+    let content = Rect {
+        x: s.border_width[3] + s.padding[3],
+        y: s.border_width[0] + s.padding[0],
+        width: (b.width - s.border_width[1] - s.border_width[3] - s.padding[1] - s.padding[3])
+            .max(0.0),
+        height: (b.height - s.border_width[0] - s.border_width[2] - s.padding[0] - s.padding[2])
+            .max(0.0),
+    };
+    let m = t.function_matrix(border, content);
+    let v = &m.m;
+    if m.is_flat_affine() {
+        let parts = [v[0][0], v[1][0], v[0][1], v[1][1], v[0][3], v[1][3]].map(css_number);
+        format!("matrix({})", parts.join(", "))
+    } else {
+        // `matrix3d()` 的参数按列主序。
+        let parts: Vec<String> = (0..16).map(|i| css_number(v[i % 4][i / 4])).collect();
+        format!("matrix3d({})", parts.join(", "))
+    }
+}
+
 /// `getComputedStyle` 的已解析值，全部取自引擎的真实级联（含继承、`var()` 代入、`!important`
 /// 与层叠层）。只列本引擎能精确给出计算值的属性；引擎不保存、或保存的是使用值而不能还原计算值的
 /// 属性（见 docs/script-engine.md「计算样式来源」）由 `fl_script` 的简化级联补。
@@ -619,6 +702,7 @@ fn resolved_style(
         .to_owned(),
     );
     put("opacity", css_number(s.opacity));
+    put("transform", resolved_transform(s, border_box));
     let ox = overflow_keyword(s.overflow_x);
     let oy = overflow_keyword(s.overflow_y);
     put("overflow-x", ox.to_owned());

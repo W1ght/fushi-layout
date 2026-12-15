@@ -697,6 +697,23 @@ pub(crate) fn insert_marker(html: &str, json: &str) -> String {
     out
 }
 
+/// 交给排版引擎的文档：序列化 HTML，有仍有效果的动画时在 `<head>` 末尾带上快照标记。
+///
+/// 渲染快照与脚本同步布局（[`crate::layout_bridge`]）共用这一个入口，动画状态只有垫片里的一份
+/// （`exported` 是 `anim_shim.js` 导出的当前状态，空串表示没有动画）：引擎在样式重算时把动画效果
+/// 算进计算样式（Blink `StyleResolver::ApplyAnimatedStyle`，见 `fl_engine::style::animation`），
+/// 快照与 `getComputedStyle` / 几何读取因此看到同一时刻的动画值。
+pub(crate) fn document_with_marker(dom: &ScriptDom, exported: &str) -> String {
+    let html = dom.serialize_document();
+    match (!exported.is_empty())
+        .then(|| marker_json(dom, exported))
+        .flatten()
+    {
+        Some(json) => insert_marker(&html, &json),
+        None => html,
+    }
+}
+
 /// 把垫片导出的动画（`{"now", "animations": [{"h": 句柄, …}]}`）换成快照标记的 JSON：
 /// 句柄换成元素先序序号，目标已移出文档的动画丢弃。没有动画时返回 `None`。
 pub(crate) fn marker_json(dom: &ScriptDom, exported: &str) -> Option<String> {

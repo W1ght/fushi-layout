@@ -38,6 +38,10 @@ pub struct ScriptGeometry {
     pub scroll_sizes: std::collections::BTreeMap<NodeId, [f64; 2]>,
     /// 各滚动容器的滚动条与稳定槽（物理上、右、下、左；只列非零的），见 `scroll_offset.rs`。
     pub scrollbars: std::collections::BTreeMap<NodeId, [f64; 4]>,
+    /// 视觉变换（`transform` 及独立变换属性）作用之前的 border box（已含滚动平移）。CSS Transforms 1
+    /// §1：变换不影响布局，`offset*` / `client*` 与 `width` / `height` 的已解析值取布局盒（Blink
+    /// `LayoutBox` 的几何），只有 `getBoundingClientRect` / `getClientRects` 取变换后的包围盒。
+    pub layout_rects: std::collections::BTreeMap<NodeId, Rect>,
     /// 视口实际采用的滚动位置（`window.scrollX` / `scrollY`）。
     pub viewport_scroll: [f64; 2],
     /// 视口的滚动位置取值区间。

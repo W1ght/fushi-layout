@@ -2103,14 +2103,7 @@ impl Worker {
         let func = self.entry.export_animations.clone();
         let exported = self.call_entry_text(&func)?;
         let inner = self.shared.state.borrow();
-        let html = inner.dom.serialize_document();
-        let Some(json) = (!exported.is_empty())
-            .then(|| crate::anim::marker_json(&inner.dom, &exported))
-            .flatten()
-        else {
-            return Ok(html);
-        };
-        Ok(crate::anim::insert_marker(&html, &json))
+        Ok(crate::anim::document_with_marker(&inner.dom, &exported))
     }
 
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {

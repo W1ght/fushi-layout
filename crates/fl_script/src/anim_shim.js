@@ -1094,6 +1094,74 @@ function installAnimations(global, native, hooks) {
     });
   }
 
+  // ---------- 动画状态导出（渲染快照与脚本同步布局共用） ----------
+  /** 仍有效果的动画（当前虚拟时间与各动画的当前时间），以节点句柄标识；没有时为空串。 */
+  function exportState() {
+    const list = sortedRegistry();
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const r = rec(list[i]);
+      if (r.effectRec === null || r.effectRec.target === null) continue;
+      let h;
+      try {
+        h = idOf(r.effectRec.target, 'elt');
+      } catch (_) {
+        continue;
+      }
+      const time = currentTime(r);
+      const pseudo = r.effectRec.pseudo === null ? '' : r.effectRec.pseudo;
+      if (r.kind === 'css') {
+        // 只导出元素当前的 CSS 动画（被样式替换掉的旧对象不参与取样）。
+        const current = mget(cssByHandle, r.handle);
+        let isCurrent = false;
+        for (let k = 0; current !== undefined && k < current.length; k++) {
+          if (current[k] === list[i]) isCurrent = true;
+        }
+        if (isCurrent) push(out, { h, kind: 'css', pseudo, name: r.name, index: r.index, time });
+        continue;
+      }
+      if (time === null) continue;
+      const t = r.effectRec.timing;
+      const frames = [];
+      for (let k = 0; k < r.effectRec.frames.length; k++) {
+        const f = r.effectRec.frames[k];
+        push(frames, { offset: f.computedOffset, easing: f.easing, props: f.props });
+      }
+      push(out, {
+        h,
+        kind: r.kind,
+        pseudo,
+        time,
+        rate: r.rate,
+        timing: {
+          delay: t.delay,
+          endDelay: t.endDelay,
+          fill: t.fill,
+          iterationStart: t.iterationStart,
+          iterations: t.iterations === INF ? null : t.iterations,
+          duration: timingDuration(t),
+          direction: t.direction,
+          easing: t.easing,
+        },
+        keyframes: frames,
+      });
+    }
+    if (out.length === 0) return '';
+    return jsonStringify({ now: perfNow(), animations: out });
+  }
+
+  // 脚本同步布局（getComputedStyle、几何读取）带上的动画状态：Blink 读布局前先做样式重算，CSS 动画 /
+  // 过渡在这次重算里建立或更新，动画效果算进计算样式。布局代变了（DOM 有变化）才需要重新做样式变更事件；
+  // 代没变时只按当前虚拟时间重新导出（时钟推进后动画值会变）。
+  let syncedEpoch = -1;
+  hooks.setLayoutAnimations(function layoutAnimations(epoch) {
+    if (epoch !== syncedEpoch) {
+      syncedEpoch = epoch;
+      sync();
+    }
+    return exportState();
+  });
+
   // ---------- 宿主入口 ----------
   return {
     /** 宿主任务之后的样式变更事件。 */
@@ -1153,57 +1221,7 @@ function installAnimations(global, native, hooks) {
     /** 快照：仍有效果的动画，以节点句柄标识（Rust 换成元素序号写进标记）。 */
     exportJson() {
       sync();
-      const list = sortedRegistry();
-      const out = [];
-      for (let i = 0; i < list.length; i++) {
-        const r = rec(list[i]);
-        if (r.effectRec === null || r.effectRec.target === null) continue;
-        let h;
-        try {
-          h = idOf(r.effectRec.target, 'elt');
-        } catch (_) {
-          continue;
-        }
-        const time = currentTime(r);
-        const pseudo = r.effectRec.pseudo === null ? '' : r.effectRec.pseudo;
-        if (r.kind === 'css') {
-          // 只导出元素当前的 CSS 动画（被样式替换掉的旧对象不参与取样）。
-          const current = mget(cssByHandle, r.handle);
-          let isCurrent = false;
-          for (let k = 0; current !== undefined && k < current.length; k++) {
-            if (current[k] === list[i]) isCurrent = true;
-          }
-          if (isCurrent) push(out, { h, kind: 'css', pseudo, name: r.name, index: r.index, time });
-          continue;
-        }
-        if (time === null) continue;
-        const t = r.effectRec.timing;
-        const frames = [];
-        for (let k = 0; k < r.effectRec.frames.length; k++) {
-          const f = r.effectRec.frames[k];
-          push(frames, { offset: f.computedOffset, easing: f.easing, props: f.props });
-        }
-        push(out, {
-          h,
-          kind: r.kind,
-          pseudo,
-          time,
-          rate: r.rate,
-          timing: {
-            delay: t.delay,
-            endDelay: t.endDelay,
-            fill: t.fill,
-            iterationStart: t.iterationStart,
-            iterations: t.iterations === INF ? null : t.iterations,
-            duration: timingDuration(t),
-            direction: t.direction,
-            easing: t.easing,
-          },
-          keyframes: frames,
-        });
-      }
-      if (out.length === 0) return '';
-      return jsonStringify({ now: perfNow(), animations: out });
+      return exportState();
     },
   };
 }

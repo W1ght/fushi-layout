@@ -213,6 +213,13 @@ function installWebApis(api) {
     }
     return layoutEpoch;
   }
+  // 动画状态（Blink：强制样式重算时把动画效果算进计算样式，getComputedStyle 与几何读取都看到当前时刻的
+  // 动画值）。anim_shim.js 安装时经 setLayoutAnimations 换成它的导出函数：传入当前布局代，代变了先做一次
+  // 样式变更事件（CSS 动画 / 过渡的建立），再导出与渲染快照同一份的动画状态 JSON（没有动画时为空串）。
+  // Rust 侧把它与序列化文档一起交给排版引擎（layout_bridge.rs）。
+  let animationState = function (epoch) {
+    return '';
+  };
 
   const raw = {
     __proto__: null,
@@ -716,11 +723,13 @@ function installWebApis(api) {
   }
 
   function geometryOf(el) {
-    return jsonParse(native.layoutGeometryJson(thisId(el), currentEpoch()));
+    const epoch = currentEpoch();
+    return jsonParse(native.layoutGeometryJson(thisId(el), epoch, animationState(epoch)));
   }
 
   function viewport() {
-    return jsonParse(native.viewportJson(currentEpoch()));
+    const epoch = currentEpoch();
+    return jsonParse(native.viewportJson(epoch, animationState(epoch)));
   }
 
   // Blink `SnapSizeToPixel`：尺寸按「终点取整 − 起点取整」对齐像素网格。
@@ -814,13 +823,14 @@ function installWebApis(api) {
   defineMethod(elementProto, 'getBoundingClientRect', function getBoundingClientRect() {
     const g = geometryOf(this);
     if (!g.has_box) return new DOMRect(0, 0, 0, 0);
-    return new DOMRect(g.rect.x, g.rect.y, g.rect.width, g.rect.height);
+    // 变换之后的包围盒（offset* / client* 用 g.rect，即变换之前的布局盒）。
+    return new DOMRect(g.client_rect.x, g.client_rect.y, g.client_rect.width, g.client_rect.height);
   });
 
   defineMethod(elementProto, 'getClientRects', function getClientRects() {
     const g = geometryOf(this);
     if (!g.has_box) return rectList([]);
-    const src = g.fragments.length > 0 ? g.fragments : [g.rect];
+    const src = g.fragments.length > 0 ? g.fragments : [g.client_rect];
     const out = new NativeArray(src.length);
     for (let i = 0; i < src.length; i++) out[i] = new DOMRect(src[i].x, src[i].y, src[i].width, src[i].height);
     return rectList(out);
@@ -918,7 +928,8 @@ function installWebApis(api) {
     return clampToRange(g.scroll_range[axis], value);
   }
   function viewportScroll() {
-    return jsonParse(native.viewportScrollJson(currentEpoch()));
+    const epoch = currentEpoch();
+    return jsonParse(native.viewportScrollJson(epoch, animationState(epoch)));
   }
 
   // ---- scroll 事件（HTML「更新渲染」的 run the scroll steps）----
@@ -1100,82 +1111,8 @@ function installWebApis(api) {
     pixelDepth: 24,
   });
 
-  // matchMedia：只认视口宽高、方向、prefers-color-scheme（light）、prefers-reduced-motion
-  // （no-preference）与 screen / all 媒体类型；其余特性按不匹配处理。
-  function evalMediaFeature(feature) {
-    const colon = sIndexOf(feature, ':');
-    const name = sTrim(asciiLower(colon < 0 ? feature : sSlice(feature, 0, colon)));
-    const value = colon < 0 ? '' : sTrim(asciiLower(sSlice(feature, colon + 1)));
-    const vp = viewport();
-    const px = (v) => {
-      if (sSlice(v, -2) === 'px') return +sSlice(v, 0, -2);
-      if (sSlice(v, -2) === 'em') return +sSlice(v, 0, -2) * 16;
-      return +v;
-    };
-    if (name === 'min-width') return vp[0] >= px(value);
-    if (name === 'max-width') return vp[0] <= px(value);
-    if (name === 'width') return colon < 0 ? vp[0] > 0 : vp[0] === px(value);
-    if (name === 'min-height') return vp[1] >= px(value);
-    if (name === 'max-height') return vp[1] <= px(value);
-    if (name === 'height') return colon < 0 ? vp[1] > 0 : vp[1] === px(value);
-    if (name === 'orientation') return value === (vp[1] >= vp[0] ? 'portrait' : 'landscape');
-    if (name === 'prefers-color-scheme') return value === 'light';
-    if (name === 'prefers-reduced-motion') return colon < 0 ? false : value === 'no-preference';
-    if (name === 'hover') return colon < 0 ? true : value === 'hover';
-    if (name === 'pointer') return colon < 0 ? true : value === 'fine';
-    return false;
-  }
-
-  function evalMediaQuery(q) {
-    let s = sTrim(asciiLower(q));
-    if (s === '') return true;
-    let negate = false;
-    if (sSlice(s, 0, 4) === 'not ') {
-      negate = true;
-      s = sTrim(sSlice(s, 4));
-    } else if (sSlice(s, 0, 5) === 'only ') {
-      s = sTrim(sSlice(s, 5));
-    }
-    let ok = true;
-    let rest = s;
-    while (rest !== '') {
-      let part;
-      const andAt = sIndexOf(rest, ' and ');
-      if (andAt < 0) {
-        part = rest;
-        rest = '';
-      } else {
-        part = sSlice(rest, 0, andAt);
-        rest = sTrim(sSlice(rest, andAt + 5));
-      }
-      part = sTrim(part);
-      if (part === 'all' || part === 'screen') continue;
-      if (part === 'print' || part === 'speech') {
-        ok = false;
-        continue;
-      }
-      if (sCharCodeAt(part, 0) === 40 && sCharCodeAt(part, part.length - 1) === 41) {
-        if (!evalMediaFeature(sSlice(part, 1, -1))) ok = false;
-      } else {
-        ok = false;
-      }
-    }
-    return negate ? !ok : ok;
-  }
-
-  function evalMediaList(media) {
-    const parts = list();
-    let start = 0;
-    for (let i = 0; i <= media.length; i++) {
-      if (i === media.length || sCharCodeAt(media, i) === 44) {
-        listPush(parts, sSlice(media, start, i));
-        start = i + 1;
-      }
-    }
-    for (let i = 0; i < parts.length; i++) if (evalMediaQuery(parts[i])) return true;
-    return parts.length === 0;
-  }
-
+  // matchMedia：媒体查询求值交给排版引擎（style::media，全仓唯一的一份实现；环境与样式级联同一个
+  // MediaEnv），经原生桥 matchMedia 调布局提供者（layout_bridge.rs 的 LayoutProvider::match_media）。
   class MediaQueryList extends EventTarget {
     constructor(token, media) {
       super();
@@ -1187,7 +1124,7 @@ function installWebApis(api) {
       return this._media;
     }
     get matches() {
-      return evalMediaList(this._media);
+      return native.matchMedia(this._media);
     }
     addListener(fn) {
       this.addEventListener('change', fn);
@@ -1255,17 +1192,19 @@ function installWebApis(api) {
   // Rust 侧回 `{values, longhands}`：values 含长属性与由它们序列化的简写（margin、border、
   // font、flex……，Blink ComputedStyleUtils 的规则），longhands 是枚举顺序（只列长属性）。
   function createComputedStyle(nodeId) {
-    const cache = { __proto__: null, epoch: -1, map: null, names: null, keys: null };
+    const cache = { __proto__: null, epoch: -1, animations: '', map: null, names: null, keys: null };
     function current() {
       const epoch = currentEpoch();
-      if (cache.epoch !== epoch) {
-        const reply = jsonParse(native.getComputedStyleJson(nodeId, epoch));
+      const animations = animationState(epoch);
+      if (cache.epoch !== epoch || cache.animations !== animations) {
+        const reply = jsonParse(native.getComputedStyleJson(nodeId, epoch, animations));
         const m = reply.values;
         objectSetProto(m, null);
         cache.map = m;
         cache.names = reply.longhands;
         cache.keys = null;
         cache.epoch = epoch;
+        cache.animations = animations;
       }
       return cache.map;
     }
@@ -4505,6 +4444,10 @@ function installWebApis(api) {
     clickElement,
     onAbort,
     epoch: currentEpoch,
+    // anim_shim.js 交出动画状态的导出函数（见 animationState）。
+    setLayoutAnimations(fn) {
+      animationState = fn;
+    },
     runScrollSteps,
     setCheckedness,
     setControlValue,

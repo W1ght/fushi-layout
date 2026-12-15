@@ -176,19 +176,27 @@ impl Transform3d {
             m.pre_concat(&Matrix4::scaling(x, y, z));
         }
         for f in &self.functions {
-            let step = match f {
-                TransformFn::Matrix(v) => *v,
-                TransformFn::Translate(x, y, z) => {
-                    Matrix4::translation(x.resolve(Some(w)), y.resolve(Some(h)), *z)
-                }
-                TransformFn::Scale(x, y, z) => Matrix4::scaling(*x, *y, *z),
-                TransformFn::Rotate(axis, angle) => Matrix4::rotation(*axis, *angle),
-                TransformFn::Skew(x, y) => Matrix4::skew(*x, *y),
-                TransformFn::Perspective(d) => Matrix4::perspective(*d),
-            };
-            m.pre_concat(&step);
+            m.pre_concat(&function_step(f, w, h));
         }
         Matrix4::about(&m, [ox, oy, self.origin_z])
+    }
+
+    /// 只含 `transform` 列表的矩阵（Blink `ComputedStyle::ApplyTransform` 带
+    /// `kExcludeTransformOrigin`、`kExcludeIndependentTransformProperties`，供 `getComputedStyle`
+    /// 的已解析值 `ComputedStyleUtils::ResolvedTransform`）：百分比按参照盒（`transform-box`）解析，
+    /// 不绕 `transform-origin`，不含独立的 `translate` / `rotate` / `scale`。
+    pub fn function_matrix(&self, border: Rect, content: Rect) -> Matrix4 {
+        let reference = if self.uses_border_box() {
+            border
+        } else {
+            content
+        };
+        let (w, h) = (reference.width, reference.height);
+        let mut m = Matrix4::IDENTITY;
+        for f in &self.functions {
+            m.pre_concat(&function_step(f, w, h));
+        }
+        m
     }
 
     /// 容器的 `perspective` 作用于子元素：`T(po) · perspective(d) · T(-po)`，
@@ -198,6 +206,20 @@ impl Transform3d {
         let px = border.x + self.perspective_origin.x.resolve(border.width);
         let py = border.y + self.perspective_origin.y.resolve(border.height);
         Some(Matrix4::about(&Matrix4::perspective(Some(d)), [px, py, 0.]))
+    }
+}
+
+/// 单个变换函数的矩阵；百分比平移按参照盒宽高 `w` × `h` 解析。
+fn function_step(f: &TransformFn, w: f64, h: f64) -> Matrix4 {
+    match f {
+        TransformFn::Matrix(v) => *v,
+        TransformFn::Translate(x, y, z) => {
+            Matrix4::translation(x.resolve(Some(w)), y.resolve(Some(h)), *z)
+        }
+        TransformFn::Scale(x, y, z) => Matrix4::scaling(*x, *y, *z),
+        TransformFn::Rotate(axis, angle) => Matrix4::rotation(*axis, *angle),
+        TransformFn::Skew(x, y) => Matrix4::skew(*x, *y),
+        TransformFn::Perspective(d) => Matrix4::perspective(*d),
     }
 }
 
