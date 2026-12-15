@@ -131,6 +131,12 @@ jobs:
           node tools/third_party_notices.mjs --check
       - name: CI 分流脚本单测
         run: node --test tools/ci_offload.test.mjs
+      # fl_engine 的 cargo 级回归（如 cascade-important 的 Ahem 断言）读锁定字体，字体文件不入库。
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
       - run: cargo test
       - name: 覆盖守卫 CLI 自检
