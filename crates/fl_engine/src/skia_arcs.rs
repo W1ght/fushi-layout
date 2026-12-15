@@ -1,9 +1,8 @@
 //! 圆角裁剪和填充共用设备坐标的轮廓。
 use super::{shape, Bounds, Canvas, Radii};
-use skia_safe::{ClipOp, M44};
-#[path = "skia_contour.rs"]
-mod skia_contour;
+use crate::frame::skia_contour;
 use skia_contour::contour;
+use skia_safe::{ClipOp, M44};
 
 pub(in crate::skia_painter) fn clip(canvas: &Canvas, r: Bounds, radii: Radii, op: ClipOp) {
     clip_contour(canvas, r, radii, op, true);

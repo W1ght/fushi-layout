@@ -476,7 +476,9 @@ async function pixelSteps(opt, fontsReady) {
   const L = 'cargo';
   await fontsReady;
   await step(L, 'Windows 原生绘制与字体轴测试（windows-skia）', ({ run }) =>
-    run('cargo', ['test', '--locked', '--release', '-p', 'fl_engine', '--features', 'windows-skia', '--bin', 'fl-engine', '--', '--include-ignored']), { retries: 2 });
+    run('cargo', ['test', '--locked', '--release', '-p', 'fl_engine', '--features', 'windows-skia', '--lib', '--bin', 'fl-engine']), { retries: 2 });
+  await step(L, 'Windows 原生绘制锁定字体测试', ({ run }) =>
+    run('cargo', ['test', '--locked', '--release', '-p', 'fl_engine', '--features', 'windows-skia', '--lib', 'skia_painter::tests::', '--', '--ignored']), { retries: 2 });
   if (opt.chrome || opt.reference) await step(L, '像素基准（windows-skia，FL_GLYPH_METRICS=directwrite）', (ctx) => pixelBench(opt, ctx));
   else skip(L, '像素基准', '未给 --chrome / --reference（或 CHROME 环境变量），只跑了绘制端测试');
 }

@@ -194,7 +194,9 @@ jobs:
         run: |
           node conformance/fonts/fetch_fonts.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine -- --include-ignored
+          cargo test --locked --release -p fl_engine --features windows-skia --lib --bin fl-engine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p fl_engine --features windows-skia --lib skia_painter::tests:: -- --ignored
 
   # WebKit 参考端：编译 WKWebView 宿主，跑虚拟时钟真浏览器测试的 WebKit 部分。
   # runner 的系统 WebKit 与维护者的 Mac 版本不同，结论以真机为准；这里守住宿主能编译、守卫与时钟在 WebKit 上成立。

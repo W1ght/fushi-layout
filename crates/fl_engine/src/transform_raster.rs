@@ -11,7 +11,7 @@
 //!   `SkCanvas::experimental_DrawEdgeAAQuad`）。见 [`composite_group`]。
 //!
 //! 超越函数不参与，结果全平台一致。
-use fl_engine::{
+use crate::{
     fonts::LoadedFont,
     fragments::Rect as Bounds,
     frame::{affine, Affine, BoxBleed, Command, DropShadow, FilterOp},
@@ -26,7 +26,7 @@ pub(crate) struct Target<'a> {
     pub images: &'a [String],
     pub faces: &'a [&'a LoadedFont],
     /// 帧里的字体条目（与 `faces` 同下标），带合成粗体等协议字段。
-    pub keys: &'a [fl_engine::frame::FontKey],
+    pub keys: &'a [crate::frame::FontKey],
     /// CSS px 的画布尺寸。
     pub viewport: [f64; 2],
     /// 每 CSS px 的画布像素数。
@@ -734,7 +734,7 @@ pub(crate) fn composite_group(
                 continue;
             }
             // 双线性与图片平铺共用 images::sampling::bilinear（瓦片纹理夹边）。
-            let s = fl_engine::images::sampling::bilinear_clamp(&layer, u, v).map(|c| c * coverage);
+            let s = crate::images::sampling::bilinear_clamp(&layer, u, v).map(|c| c * coverage);
             let alpha = s[3];
             if alpha <= 0. {
                 continue;
@@ -753,7 +753,7 @@ pub(crate) fn composite_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fl_engine::frame::{Frame, SCHEMA};
+    use crate::frame::{Frame, SCHEMA};
 
     fn frame(commands: Vec<Command>) -> Frame {
         Frame {
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn translation_group_matches_direct_drawing() {
-        let fonts = fl_engine::fonts::FontRegistry::new();
+        let fonts = crate::fonts::FontRegistry::new();
         let direct = crate::painter::draw(&frame(vec![square(6., 4., 8.)]), &fonts).unwrap();
         let grouped = crate::painter::draw(
             &frame(vec![
@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn singular_group_draws_nothing_and_unbalanced_group_errors() {
-        let fonts = fl_engine::fonts::FontRegistry::new();
+        let fonts = crate::fonts::FontRegistry::new();
         let blank = crate::painter::draw(&frame(vec![]), &fonts).unwrap();
         let singular = crate::painter::draw(
             &frame(vec![
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn quarter_turn_draws_in_place_like_the_rotated_geometry() {
         // 绕 (10, 8) 转 90°：8×8 方块正好落回同一组整像素，矢量绘制不经重采样，逐字节相同。
-        let fonts = fl_engine::fonts::FontRegistry::new();
+        let fonts = crate::fonts::FontRegistry::new();
         let direct = crate::painter::draw(&frame(vec![square(6., 4., 8.)]), &fonts).unwrap();
         let rotated = crate::painter::draw(
             &frame(vec![
@@ -852,7 +852,7 @@ mod tests {
     #[test]
     fn composited_translation_samples_texel_centers_exactly() {
         // 合成层：理想比例 1，纹素中心与像素中心重合，层边缘的解析抗锯齿在像素中心处为 0 或 1。
-        let fonts = fl_engine::fonts::FontRegistry::new();
+        let fonts = crate::fonts::FontRegistry::new();
         let direct = crate::painter::draw(&frame(vec![square(6., 4., 8.)]), &fonts).unwrap();
         let layered = crate::painter::draw(
             &frame(vec![
@@ -893,7 +893,7 @@ mod tests {
         assert!(x1 > 1.0e4 && y1 > 1.0e4);
 
         // 套在合成层里绘制：外层范围很大，按可见区域收窄后照常画出前方部分（此前整层为空）。
-        let fonts = fl_engine::fonts::FontRegistry::new();
+        let fonts = crate::fonts::FontRegistry::new();
         let mut nested = vec![Command::PushTransform {
             matrix: PROJECTIVE_IDENTITY,
             layer: true,

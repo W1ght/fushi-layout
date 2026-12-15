@@ -1,7 +1,7 @@
 //! Windows 原生 CPU 对照端。沿用布局给出的字形编号、原点和字体，不再分词或整形。
 //! Skia 的 Windows 字形预混使用 Chromium 的 sRGB 和对比度配置。
 //! https://chromium.googlesource.com/chromium/src/+/main/skia/BUILD.gn
-use fl_engine::{
+use crate::{
     display_list::PositionedGlyph,
     fonts::FontRegistry,
     fragments::Rect as Bounds,
@@ -436,8 +436,7 @@ fn draw_image(
     Ok(())
 }
 
-#[path = "windows_face.rs"]
-mod windows_face;
+use crate::windows_face;
 use windows_face::{instanced, weighted};
 
 #[path = "skia_glyphs.rs"]
@@ -451,7 +450,7 @@ mod skia_glyphs;
 #[allow(clippy::too_many_arguments)]
 fn align_vertical_ink(
     face: &Typeface,
-    source: &fl_engine::fonts::LoadedFont,
+    source: &crate::fonts::LoadedFont,
     weight: u16,
     size: f64,
     ids: &[u16],
@@ -514,7 +513,7 @@ fn draw_glyphs(
     linear: Linear,
     glyphs: &[PositionedGlyph],
     color: [u8; 4],
-    source: &fl_engine::fonts::LoadedFont,
+    source: &crate::fonts::LoadedFont,
     weight: u16,
     embolden: bool,
 ) -> Result<(), String> {
@@ -524,7 +523,7 @@ fn draw_glyphs(
     // 横排绘制与整形使用同一份缓存字号，保留 CSS 尺寸和设备像素之间的换算次序。
     let horizontal = linear[1] == 0. && glyphs.iter().all(|g| g.y_advance == 0.);
     let size = if horizontal {
-        fl_engine::fonts::cached_font_size(size)
+        crate::fonts::cached_font_size(size)
     } else {
         size
     };
@@ -941,7 +940,7 @@ fn draw_glyph_stroke(
 fn instance_face<'m>(
     instances: &'m mut BTreeMap<(usize, u16), Typeface>,
     faces: &[Typeface],
-    key: &fl_engine::frame::FontKey,
+    key: &crate::frame::FontKey,
     font: usize,
     weight: u16,
 ) -> Result<&'m Typeface, String> {
@@ -983,9 +982,9 @@ fn composite_layer(
     // 画布矩阵把「CSS px × DPR」映射到设备像素，行主序与 `Projective` 一致。
     let ctm = canvas.local_to_device_as_3x3();
     let ctm: [f64; 9] = std::array::from_fn(|i| f64::from(ctm[i]));
-    let device = fl_engine::transform3d::projective_mul(
+    let device = crate::transform3d::projective_mul(
         &ctm,
-        &fl_engine::transform3d::projective_mul(&[dpr, 0., 0., 0., dpr, 0., 0., 0., 1.], matrix),
+        &crate::transform3d::projective_mul(&[dpr, 0., 0., 0., dpr, 0., 0., 0., 1.], matrix),
     );
     let mut layer = Pixmap::new(dims.0 as u32, dims.1 as u32).ok_or("无法分配合成层")?;
     crate::transform_raster::composite_group(
@@ -1609,8 +1608,8 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fl_engine::frame::SCHEMA;
-    use fl_engine::{dom::DomTree, pipeline, style::MatrixInjection, RenderOptions};
+    use crate::frame::SCHEMA;
+    use crate::{dom::DomTree, pipeline, style::MatrixInjection, RenderOptions};
     use std::path::Path;
 
     fn sample(commands: Vec<Command>) -> Frame {

@@ -3,6 +3,19 @@
 //! 流水线对齐 `docs/architecture.md`：
 //! `HTML5 解析 (html5ever) → 样式级联与自定义属性 → 锁定字体加载与度量 → ICU4X 切分 / Bidi / HarfBuzz 整形 → 块与行内排版 → 显示列表 + L1 布局树 (fl-tree/2)`。
 
+mod bitmap_glyph;
+mod bitmap_scale;
+mod bleed;
+mod border_sides;
+mod colr;
+mod glyph_mask;
+mod layers;
+mod painter;
+#[cfg(all(windows, feature = "windows-skia"))]
+mod skia_painter;
+mod styled_stroke;
+mod transform_raster;
+
 pub mod case_map;
 pub mod counter_style;
 pub mod css_math;
@@ -16,6 +29,7 @@ pub mod fonts;
 pub mod fragments;
 pub mod frame;
 pub mod glyph_metrics;
+mod gradient_noise;
 mod grapheme;
 mod greek_upper_data;
 pub mod hyphenation;
@@ -47,6 +61,49 @@ use std::path::{Path, PathBuf};
 
 use layout::LayoutOutput;
 use style::MatrixInjection;
+
+pub type Painter =
+    fn(&crate::frame::Frame, &crate::fonts::FontRegistry) -> Result<tiny_skia::Pixmap, String>;
+
+pub type FrameBuilder = fn(
+    crate::dom::ParsedDocument,
+    &Path,
+    &RenderOptions,
+    &pipeline::Axes<'_>,
+    Option<&[Option<crate::subframe::SubframeDoc>]>,
+) -> Result<
+    (
+        crate::layout::LayoutOutput,
+        crate::fonts::FontRegistry,
+        crate::frame::Frame,
+    ),
+    String,
+>;
+
+/// 命令行和宿主共用绘制端，返回匹配的帧生成与绘制函数。
+pub fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
+    match name {
+        "tiny-skia" => Ok((pipeline::render_parsed_file_frame, painter::draw)),
+        #[cfg(all(windows, feature = "windows-skia"))]
+        "windows-skia" => Ok((
+            pipeline::render_parsed_file_frame_windows,
+            skia_painter::draw,
+        )),
+        #[cfg(not(all(windows, feature = "windows-skia")))]
+        "windows-skia" => Err("windows-skia 需要 Windows 和 --features windows-skia 构建".into()),
+        _ => Err(format!(
+            "未知绘制端 {name}，仅支持 tiny-skia 或 windows-skia"
+        )),
+    }
+}
+
+/// 用同一次排版的字体和图元生成可移植 CPU 位图，不重新解析或整形。
+pub fn rasterize(
+    frame: &frame::Frame,
+    fonts: &fonts::FontRegistry,
+) -> Result<tiny_skia::Pixmap, String> {
+    painter::draw(frame, fonts)
+}
 
 /// 单次渲染的矩阵视口参数。
 #[derive(Debug, Clone)]

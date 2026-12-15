@@ -4,8 +4,7 @@
 //! 为触及分界或远离原点的圆角重放局部绘制，复用固定大小的 N32 暂存区。
 use skia_safe::{surfaces, AlphaType, Canvas, ImageInfo, Rect};
 
-#[path = "skia_tiles.rs"]
-mod tiles;
+use crate::frame::tiles;
 use tiles::SIDE;
 
 pub(super) fn paint(canvas: &Canvas, rect: Rect, draw: impl Fn(&Canvas)) -> Result<(), String> {

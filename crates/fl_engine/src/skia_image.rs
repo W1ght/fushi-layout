@@ -2,7 +2,7 @@
 //! 可移植端共用 `images::sampling::prepare`——解码缓存的预缩放是 `SkPixmap::scalePixels` 的逐位移植
 //! （`images::sampling::scale_pixels`，windows-skia 单测与真实 Skia 逐位对比），两端用同一份；
 //! 最终采样交给 Skia，采样选项按 cc `PaintFlags::FilterQualityToSkSamplingOptions` 设置。
-use fl_engine::{
+use crate::{
     fragments::Rect as Bounds,
     frame::Interpolation,
     images::{

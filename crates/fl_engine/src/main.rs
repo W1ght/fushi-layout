@@ -30,57 +30,10 @@ use fl_engine::text::{
 };
 use fl_engine::RenderOptions;
 
-mod bitmap_glyph;
-mod bitmap_scale;
-mod bleed;
-mod border_sides;
-mod colr;
-mod glyph_mask;
-mod layers;
 #[path = "text/line_start.rs"]
 mod line_start;
-mod painter;
 mod scripted;
-#[cfg(all(windows, feature = "windows-skia"))]
-mod skia_painter;
-mod styled_stroke;
-mod transform_raster;
-
-type Painter = fn(
-    &fl_engine::frame::Frame,
-    &fl_engine::fonts::FontRegistry,
-) -> Result<tiny_skia::Pixmap, String>;
-
-type FrameBuilder = fn(
-    fl_engine::dom::ParsedDocument,
-    &Path,
-    &RenderOptions,
-    &pipeline::Axes<'_>,
-    Option<&[Option<fl_engine::subframe::SubframeDoc>]>,
-) -> Result<
-    (
-        fl_engine::layout::LayoutOutput,
-        fl_engine::fonts::FontRegistry,
-        fl_engine::frame::Frame,
-    ),
-    String,
->;
-
-fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
-    match name {
-        "tiny-skia" => Ok((pipeline::render_parsed_file_frame, painter::draw)),
-        #[cfg(all(windows, feature = "windows-skia"))]
-        "windows-skia" => Ok((
-            pipeline::render_parsed_file_frame_windows,
-            skia_painter::draw,
-        )),
-        #[cfg(not(all(windows, feature = "windows-skia")))]
-        "windows-skia" => Err("windows-skia 需要 Windows 和 --features windows-skia 构建".into()),
-        _ => Err(format!(
-            "未知绘制端 {name}，仅支持 tiny-skia 或 windows-skia"
-        )),
-    }
-}
+use fl_engine::select_painter;
 
 const USAGE: &str = "用法：
   fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]

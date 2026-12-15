@@ -6,9 +6,9 @@
 //! 交给 `fl_aaa` 的 Skia 扫描器映射到设备，每次绘制都走移植来的扫描器。
 use crate::bleed::{self, Bleed};
 use crate::border_sides;
+use crate::paint_hints;
+use crate::style::inset_radii;
 use fl_aaa::{draw::RasterClip, RRect, RRectType};
-use fl_engine::paint_hints;
-use fl_engine::style::inset_radii;
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 type Bounds = [f64; 4];
@@ -1029,12 +1029,12 @@ pub(crate) fn composite_path(
     surface: &mut Pixmap,
     child: &Pixmap,
     dpr: f64,
-    rule: fl_engine::frame::FillRule,
-    path: &[fl_engine::frame::PathVerb],
+    rule: crate::frame::FillRule,
+    path: &[crate::frame::PathVerb],
     antialias: bool,
     xf: Transform,
 ) {
-    use fl_engine::frame::{FillRule as Rule, PathVerb};
+    use crate::frame::{FillRule as Rule, PathVerb};
     let px = |[x, y]: [f64; 2]| ((x * dpr) as f32, (y * dpr) as f32);
     let mut dev = fl_aaa::Path::new();
     for verb in path {

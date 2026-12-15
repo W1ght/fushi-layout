@@ -30,8 +30,8 @@
 //!   `gfx::FontRenderParams` 在没有 ClearType 调校注册表项时原样交给 `SkSurfaceProps`，即 sRGB 亮度曲线、对比度 1。
 
 use crate::bitmap_glyph::BitmapGlyph;
-use fl_engine::display_list::PositionedGlyph;
-use fl_engine::frame::Linear;
+use crate::display_list::PositionedGlyph;
+use crate::frame::Linear;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{
     DrawSettings, Engine, GlyphStyles, HintingInstance, HintingMode, HintingOptions,
@@ -293,7 +293,7 @@ impl<'a> FaceState<'a> {
         data: &'a [u8],
         index: u32,
         weight: u16,
-        instance: Option<&fl_engine::fonts::font_match::FontInstance>,
+        instance: Option<&crate::fonts::font_match::FontInstance>,
     ) -> Option<FaceState<'a>> {
         let font = FontRef::from_index(data, index).ok()?;
         // 字体匹配得到实例时取实例的全部轴坐标（fl-display/2 字体条目的 `variations`），
@@ -364,7 +364,7 @@ impl<'a> FaceState<'a> {
 /// 一次文字绘制的参数。字体与缓存同寿命（`'a`）；字形列表只在本次绘制里借用（`'g`），
 /// 变换分组按轴改写坐标时传入的是临时映射的字形。
 pub(crate) struct Run<'a, 'g> {
-    pub(crate) font: &'a fl_engine::fonts::LoadedFont,
+    pub(crate) font: &'a crate::fonts::LoadedFont,
     /// 帧内字体下标，用作缓存键。
     pub(crate) font_index: usize,
     pub(crate) font_weight: u16,
@@ -684,7 +684,7 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     let horizontal = b == 0. && run.glyphs.iter().all(|g| g.y_advance == 0.);
     // Blink 字体缓存把字号截断到 1/100 CSS px；竖排直立的字形由画布逆旋转，不经过这一步。
     let size = if horizontal {
-        fl_engine::fonts::cached_font_size(run.font_size)
+        crate::fonts::cached_font_size(run.font_size)
     } else {
         run.font_size
     } as f32;

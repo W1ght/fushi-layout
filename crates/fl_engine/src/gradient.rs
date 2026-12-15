@@ -32,8 +32,7 @@ pub(crate) use layers::Backgrounds;
 use layers::{BoxArea, BoxInput, LayerGeometry, LayerImage, Mode, Natural};
 use resolve::{Geometry, Resolved};
 
-#[path = "gradient_noise.rs"]
-mod noise;
+use crate::gradient_noise as noise;
 use noise::dither;
 
 /// 是否有需要绘制的背景图片层（渐变或 url）。
